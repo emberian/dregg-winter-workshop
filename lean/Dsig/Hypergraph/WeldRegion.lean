@@ -221,6 +221,53 @@ def widthOf (x : Lv) : Except String Nat :=
   | some b => if b ≤ maxBits then .ok b else .error "word wire wider than 59 bits"
   | none => .error "an unbounded field value reached a word operation"
 
+/-! ## Witness hints
+
+Every witness wire gets one hint (`Hint`), attached by the lowering right after the gadget that
+created it: `annot hs st0 st1` gives the witnesses created between `st0` and `st1`, oldest first,
+the hints `hs`, and attaches nothing when the counts differ (the emission check `hintsOk` then
+refuses the circuit). The hints follow the honest values of the Rust `Lower`. -/
+
+/-- The witnesses created between `st0` and `st1`, oldest first. -/
+def newWit (st0 st1 : LSt) : List Nat := (st1.wit.take (st1.wit.length - st0.wit.length)).reverse
+
+def annot (hs : List Hint) (st0 st1 : LSt) : LSt :=
+  { st1 with hints :=
+      if (newWit st0 st1).length = hs.length then ((newWit st0 st1).zip hs).reverse ++ st1.hints
+      else st1.hints }
+
+/-- Hints are invisible to the constraints: `annot` keeps edges, zero checks and constants. -/
+theorem Ext.annot_right {a b : LSt} (h : Ext a b) (hs : List Hint) (st0 : LSt) : Ext a (annot hs st0 b) := h
+theorem Ext.annot_left {b c : LSt} (h : Ext b c) (hs : List Hint) (st0 : LSt) : Ext (annot hs st0 b) c := h
+theorem Inv.annot {b : LSt} (h : Inv b) (hs : List Hint) (st0 : LSt) : Inv (annot hs st0 b) := h
+theorem sat_annot (hs : List Hint) (st0 b : LSt) (v : Assign) : Sat (annot hs st0 b) v ↔ Sat b v := Iff.rfl
+theorem constOf_annot (hs : List Hint) (st0 b : LSt) (w : Nat) : constOf (annot hs st0 b) w = constOf b w := rfl
+theorem annot_edges (hs : List Hint) (st0 b : LSt) : (annot hs st0 b).edges = b.edges := rfl
+theorem annot_zeros (hs : List Hint) (st0 b : LSt) : (annot hs st0 b).zeros = b.zeros := rfl
+theorem annot_wit (hs : List Hint) (st0 b : LSt) : (annot hs st0 b).wit = b.wit := rfl
+theorem annot_sorts (hs : List Hint) (st0 b : LSt) : (annot hs st0 b).sorts = b.sorts := rfl
+theorem annot_one (hs : List Hint) (st0 b : LSt) : (annot hs st0 b).one = b.one := rfl
+theorem annot_nw (hs : List Hint) (st0 b : LSt) : (annot hs st0 b).nw = b.nw := rfl
+
+/-- The limbs of `allocRanged bits` holding `v` (`Lower::alloc_ranged`): limb `i` of the fitted
+value, and for a top limb of `k < 8` bits also `limb + 2^8 - 2^k`. -/
+def rangeHints (v : HExpr) (bits : Nat) : List Hint :=
+  if bits = 0 then []
+  else (List.range ((bits + 7) / 8)).flatMap fun i =>
+    let limb := HExpr.band (.shr (.fit bits v) (8 * i)) 255
+    if bits - 8 * i < 8 then [.val limb, .val (.addc limb (256 - 2 ^ (bits - 8 * i)))] else [.val limb]
+
+/-- The booleans of `bitsW x w` (`Lower::bits_of`): bit `i` of `x`, none for a constant or `w = 1`. -/
+def bitsHints (st : LSt) (x w : Nat) : List Hint :=
+  if w = 1 then []
+  else match constOf st x with
+    | some _ => []
+    | none => (List.range w).map fun i => .val (.band (.shr (.wire x) i) 1)
+
+def eqHints (x y : Nat) : List Hint := [.val (.eq (.wire x) (.wire y)), .invDiff x y]
+
+def ltuHints (x y w : Nat) : List Hint := .val (.lt (.wire x) (.wire y)) :: rangeHints (.gap (.wire x) (.wire y)) w
+
 /-- `Lower::split`: `x = q 2^k + r`. -/
 def splitL (x : Lv) (k : Nat) (act : Option Nat) : LM (Lv × Lv) := fun st => do
   let bx ← widthOf x
@@ -404,6 +451,59 @@ def armActs (nz : Nat) (act : Option Nat) (st : LSt) : (Nat × Nat) × LSt :=
     let (ae, st) := subW a an st
     ((an, ae), st)
 
+/-- The hints of `splitL x k` (none when `k` covers the width). -/
+def splitHints (x : Lv) (k : Nat) : List Hint :=
+  let bx := x.bits.getD 0
+  if bx ≤ k then [] else
+    rangeHints (.shr (.wire x.wire) k) (bx - k) ++ rangeHints (.band (.wire x.wire) (2 ^ k - 1)) k
+
+/-- The hints of `divremL x d` on `st`: quotient, remainder, and the gap `d - 1 - r`. -/
+def divHints (x d : Lv) (st : LSt) : List Hint :=
+  let bx := x.bits.getD 0
+  let bd := d.bits.getD 0
+  let (bq, br) := match constOf st d.wire with
+    | some c => if 0 < c.val then (bitlen ((2 ^ bx - 1) / c.val), bitlen (c.val - 1)) else (bx, bd)
+    | none => (bx, bd)
+  let xe := HExpr.wire x.wire
+  let de := HExpr.wire d.wire
+  rangeHints (.div xe de) bq ++ rangeHints (.mod xe de) br ++
+    rangeHints (.satSub (.satSub de (.lit 1)) (.fit br (.mod xe de))) bd
+
+/-- The hints of `wordOpL op x y` on `st`, case for case. -/
+def wordHints (op : WOp) (x y : Lv) (st : LSt) : List Hint :=
+  let bx := x.bits.getD 0
+  let by_ := y.bits.getD 0
+  let bits := bitsHints st x.wire bx ++ bitsHints st y.wire by_
+  match op with
+  | .bin .add | .bin .mul => []
+  | .bin .sub => rangeHints (.satSub (.wire x.wire) (.wire y.wire)) bx
+  | .bin .and =>
+    match maskOf st y.wire with
+    | some k => splitHints x k
+    | none =>
+      match maskOf st x.wire with
+      | some k => splitHints y k
+      | none => bits
+  | .bin .or | .bin .xor => bits
+  | .cmp .equal | .cmp .notEqual => eqHints x.wire y.wire
+  | .cmp .less | .cmp .lower | .cmp .notLess | .cmp .notLower => ltuHints x.wire y.wire (max bx by_)
+  | .div | .rem => divHints x y st
+
+/-- `wordOpL` with the hints of its witnesses. -/
+def wordOpH (op : WOp) (x y : Lv) (act : Option Nat) : LM Lv := fun st => do
+  let (l, st1) ← wordOpL op x y act st
+  pure (l, annot (wordHints op x y st) st st1)
+
+/-- `splitL` with the hints of its witnesses. -/
+def splitH (x : Lv) (k : Nat) (act : Option Nat) : LM (Lv × Lv) := fun st => do
+  let (qr, st1) ← splitL x k act st
+  pure (qr, annot (splitHints x k) st st1)
+
+/-- `nonzeroL` with the hints of its witnesses (the zero constant it compares with is `st.nw`). -/
+def nonzeroH (p : Lv) (act : Option Nat) (st : LSt) : Nat × LSt :=
+  let r := nonzeroL p act st
+  (r.1, annot (if p.bits = some 1 then [] else eqHints p.wire st.nw) st r.2)
+
 def iterateL (f : List Lv → LM (List Lv)) : Nat → List Lv → LM (List Lv)
   | 0, c, st => .ok (c, st)
   | n + 1, c, st => do
@@ -434,7 +534,7 @@ def lowerNode : Node → List Lv → Option Nat → List (List Lv) → LM (List 
   | .word op a b, ins, act, vals, st => do
     let x ← getL ins vals a
     let y ← getL ins vals b
-    let (l, st) ← wordOpL op x y act st
+    let (l, st) ← wordOpH op x y act st
     pure ([l], st)
   | .shift op a k, ins, act, vals, st => do
     let x ← getL ins vals a
@@ -447,7 +547,7 @@ def lowerNode : Node → List Lv → Option Nat → List (List Lv) → LM (List 
           let (w, st) := scaleW (Fp61.ofNat (2 ^ k)) x.wire st
           pure ([⟨w, some (bx + k)⟩], st)
       | .lsr | .asr => do
-        let ((q, _), st) ← splitL x k act st
+        let ((q, _), st) ← splitH x k act st
         pure ([q], st)
   | .embed a, ins, _, vals, st => do
     let x ← getL ins vals a
@@ -458,11 +558,11 @@ def lowerNode : Node → List Lv → Option Nat → List (List Lv) → LM (List 
     else match x.bits with
       | some b =>
         if b ≤ bits then pure ([x], st)
-        else pure ([⟨x.wire, some bits⟩], checkRange x.wire bits act st)
-      | none => pure ([⟨x.wire, some bits⟩], checkRange x.wire bits act st)
+        else pure ([⟨x.wire, some bits⟩], annot (rangeHints (.wire x.wire) bits) st (checkRange x.wire bits act st))
+      | none => pure ([⟨x.wire, some bits⟩], annot (rangeHints (.wire x.wire) bits) st (checkRange x.wire bits act st))
   | .gamma pred args t e, ins, act, vals, st => do
     let p ← getL ins vals pred
-    let (nz, st) := nonzeroL p act st
+    let (nz, st) := nonzeroH p act st
     let ((at_, ae), st) := armActs nz act st
     let argv ← args.mapM (getL ins vals)
     let (tv, st) ← lowerRegion t argv (some at_) st
@@ -512,6 +612,8 @@ structure RegionCircuit where
   inputBits : List Nat
   outputBits : List (Option Nat)
   rangeLookups : Nat
+  /-- One hint per witness wire, in the order of the witness inputs (`hintsOk`). -/
+  hints : List (Nat × Hint)
   deriving Repr
 
 /-- The public input wires: one fresh wire per input, `Index`-sorted for `Index` inputs; word
@@ -545,7 +647,12 @@ def lowerTop (r : Region) (inputBits : List Nat) : Except String RegionCircuit :
     inputTys := r.inputs
     inputBits := inputBits
     outputBits := outputBits
-    rangeLookups := (st.wit.filter fun w => st.sorts.reverse[w]? = some .index).length }
+    rangeLookups := (st.wit.filter fun w => st.sorts.reverse[w]? = some .index).length
+    hints := st.hints.reverse }
+
+/-- Every witness input has exactly one hint, in input order. -/
+def RegionCircuit.hintsOk (c : RegionCircuit) : Bool :=
+  c.hints.map (·.1) == c.net.inputs.drop c.nPublic
 
 /-- `dedup_lookup_params`: payloads laid out in edge order, one shared copy of every identical
 `Lookup` table; edges without a payload keep their op. -/

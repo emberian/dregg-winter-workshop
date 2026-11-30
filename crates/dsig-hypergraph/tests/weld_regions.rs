@@ -9,6 +9,7 @@
 //! them with `lowerChecked` into the pinned `weld_circuits` bundle, and the tests here read
 //! every region back from its key and compare the Rust lowering with the pinned circuit.
 
+use dsig_field::Fp;
 use dsig_hypergraph::pancake_catena_weld::*;
 
 fn pan_cases() -> Vec<(&'static str, Region, Vec<u32>)> {
@@ -116,4 +117,64 @@ fn tooth_weld_bundle_pin() {
     bytes[last] ^= 1;
     assert!(load_pinned_region_circuits(&bytes, WELD_CIRCUITS_PIN).is_err());
     assert!(load_pinned_region_circuits(WELD_CIRCUITS_CBOR, WELD_CIRCUITS_PIN).is_ok());
+}
+
+/// SplitMix64, for sample inputs.
+fn mix(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// Sample public inputs within the pinned widths: words below `2^bits`, field elements below 16 (the
+/// narrowest `Narrow` of the hand regions is 4 bits), table indices `0` or `1` (the smallest table
+/// of the hand regions has two entries).
+fn sample(r: &Region, spec: &ProofSpec, seed: u64) -> Vec<Val> {
+    let mut st = seed;
+    r.inputs
+        .iter()
+        .zip(&spec.input_bits)
+        .map(|(t, b)| match t {
+            Ty::Word => Val::W(if *b == 0 { 0 } else { mix(&mut st) >> (64 - b) }),
+            Ty::Field => Val::F(Fp::new(mix(&mut st) & 0xf)),
+            Ty::Index => Val::W(mix(&mut st) & 1),
+        })
+        .collect()
+}
+
+/// The hint table is complete: on sample inputs the witness it fills is the Rust prover's
+/// witness, it satisfies the circuit (every zero check `0`), and the circuit's outputs are the
+/// region's semantics.
+#[test]
+fn hint_table_fills_the_honest_witness() {
+    for (name, r, spec) in pinned_regions().unwrap() {
+        let p = pinned_region(&r, &spec).unwrap();
+        let mut filled = 0;
+        for seed in 0..24u64 {
+            let ins = sample(&r, &spec, seed.wrapping_mul(0x1234_5678_9abc_def1) ^ name.len() as u64);
+            let Ok(rust) = region_witness(&r, &spec, &ins) else { continue };
+            let lean = fill_witness(p, &ins).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            assert_eq!(lean, rust, "{name}: hint-filled witness differs from the Rust prover's");
+            let out = p.circuit.hg.eval(&lean).unwrap();
+            assert!(p.circuit.zero_outputs.iter().all(|&z| out[z] == Fp::ZERO), "{name}: a zero check fails");
+            let want: Vec<Fp> = r.eval(&ins).unwrap().iter().map(|v| v.as_fp()).collect();
+            assert_eq!(&out[..p.circuit.n_outputs], &want[..], "{name}: outputs differ from Region::eval");
+            filled += 1;
+        }
+        assert!(filled >= 4, "{name}: only {filled} sample inputs have an honest witness");
+    }
+}
+
+/// A hint that reads a wire created after its witness is refused, not evaluated on a default.
+#[test]
+fn tooth_hint_reading_a_later_wire_is_refused() {
+    use dsig_field::dcbor::Cbor;
+    let (_, r, spec) = pinned_regions().unwrap().into_iter().find(|(n, _, _)| n == "divrem").unwrap();
+    let mut p = pinned_region(&r, &spec).unwrap().clone();
+    let last = p.circuit.hg.num_wires() as u64 - 1;
+    p.hints[0].1 = Cbor::Array(vec![Cbor::Uint(0), Cbor::Array(vec![Cbor::Uint(0), Cbor::Uint(last)])]);
+    let ins = sample(&r, &spec, 1);
+    assert!(fill_witness(&p, &ins).is_err());
 }

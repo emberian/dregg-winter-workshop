@@ -1072,6 +1072,45 @@ def NodeOk (act : Option Nat) (st st' : LSt) (ins : List Lv) (vals : List (List 
   Ext st st' ∧ Inv st' ∧ ∀ v xs ys, Sat st' v → On v act → Forall2 (R v) ins xs →
     Forall2 (Forall2 (R v)) vals ys → ∃ zs, sem xs ys = some zs ∧ Forall2 (R v) o zs
 
+/-! ## The hinted wrappers: hints change no constraint -/
+
+theorem wordOpH_sound (op : WOp) (x y : Lv) (act : Option Nat) (st st' : LSt) (l : Lv)
+    (h : wordOpH op x y act st = .ok (l, st')) (hi : Inv st) :
+    Ext st st' ∧ Inv st' ∧ WordOk act x y l st' op.eval := by
+  unfold wordOpH at h
+  simp only [bind, Except.bind] at h
+  split at h
+  · cases h
+  rename_i r hr
+  obtain ⟨l1, st1⟩ := r
+  simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+  obtain ⟨rfl, rfl⟩ := h
+  obtain ⟨e1, i1, hw⟩ := wordOpL_sound op x y act st st1 l1 hr hi
+  exact ⟨e1.annot_right _ _, i1.annot _ _, fun v X Y hs => hw v X Y hs⟩
+
+theorem splitH_sound (x : Lv) (k : Nat) (act : Option Nat) (st st' : LSt) (q r : Lv)
+    (h : splitH x k act st = .ok ((q, r), st')) (hi : Inv st) :
+    Ext st st' ∧ Inv st' ∧ ∀ (v : Assign) (X : Val), Sat st' v → On v act → R v x X →
+      R v q (.w (X.asWord / 2 ^ k)) ∧ R v r (.w (X.asWord % 2 ^ k)) := by
+  unfold splitH at h
+  simp only [bind, Except.bind] at h
+  split at h
+  · cases h
+  rename_i res hr
+  obtain ⟨⟨q1, r1⟩, st1⟩ := res
+  simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+  obtain ⟨⟨rfl, rfl⟩, rfl⟩ := h
+  obtain ⟨e1, i1, hs⟩ := splitL_sound x k act st st1 q1 r1 hr hi
+  exact ⟨e1.annot_right _ _, i1.annot _ _, fun v X hsat => hs v X hsat⟩
+
+theorem nonzeroH_good (p : Lv) (act : Option Nat) : Good (nonzeroH p act) := fun st hi =>
+  ⟨(nonzeroL_good p act st hi).1.annot_right _ _, (nonzeroL_good p act st hi).2.annot _ _⟩
+
+theorem nonzeroH_sound (p : Lv) (act : Option Nat) (st : LSt) (hi : Inv st) (v : Assign) (P : Val)
+    (hs : Sat (nonzeroH p act st).2 v) (hon : On v act) (hp : R v p P) :
+    IsBit v (nonzeroH p act st).1 ∧ (iv (v (nonzeroH p act st).1) = 1 ↔ P.asWord ≠ 0) :=
+  nonzeroL_sound p act st hi v P hs hon hp
+
 theorem node_const (c : Nat) (ins : List Lv) (act : Option Nat) (vals : List (List Lv)) (st st' : LSt)
     (o : List Lv) (h : lowerNode (.const c) ins act vals st = .ok (o, st')) (hi : Inv st) :
     NodeOk act st st' ins vals o (evalNode (.const c)) := by
@@ -1106,7 +1145,7 @@ theorem node_word (op : WOp) (a b : Port) (ins : List Lv) (act : Option Nat) (va
   obtain ⟨l, st1⟩ := r
   simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
   obtain ⟨rfl, rfl⟩ := h
-  obtain ⟨e1, i1, hw⟩ := wordOpL_sound op x y act st st1 l hr hi
+  obtain ⟨e1, i1, hw⟩ := wordOpH_sound op x y act st st1 l hr hi
   refine ⟨e1, i1, fun v xs ys hs hon hin hv => ?_⟩
   obtain ⟨X, hX, hrx⟩ := getL_sound v ins xs vals ys hin hv a x hx
   obtain ⟨Y, hY, hry⟩ := getL_sound v ins xs vals ys hin hv b y hy
@@ -1163,7 +1202,7 @@ theorem node_shift (op : PShift) (a : Port) (k : Nat) (ins : List Lv) (act : Opt
     obtain ⟨⟨q, rr⟩, st1⟩ := r
     simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
     obtain ⟨rfl, rfl⟩ := h
-    obtain ⟨e1, i1, hsp⟩ := splitL_sound x k act st st1 q rr hr hi
+    obtain ⟨e1, i1, hsp⟩ := splitH_sound x k act st st1 q rr hr hi
     refine ⟨e1, i1, fun v xs ys hs hon hin hv => ?_⟩
     obtain ⟨X, hX, hrx⟩ := getL_sound v ins xs vals ys hin hv a x hx
     obtain ⟨hbx, hXb, _⟩ := hrx.width hw
@@ -1204,12 +1243,13 @@ theorem node_narrow (bits : Nat) (a : Port) (ins : List Lv) (act : Option Nat) (
   have ev : ∀ v xs ys X, Sat st' v → Forall2 (R v) ins xs → Forall2 (Forall2 (R v)) vals ys →
       getV xs ys a = some X → evalNode (.narrow bits a) xs ys = some [.w X.asFp.val] := by
     intro v xs ys X _ _ _ hX; simp [evalNode, hX]
-  have checked : st' = checkRange x.wire bits act st →
+  have checked : ∀ hs0, st' = annot hs0 st (checkRange x.wire bits act st) →
       NodeOk act st st' ins vals [⟨x.wire, some bits⟩] (evalNode (.narrow bits a)) := by
-    intro hst
+    intro hs0 hst
     subst hst
     obtain ⟨e1, i1⟩ := checkRange_good x.wire bits act st hi
-    refine ⟨e1, i1, fun v xs ys hs hon hin hv => ?_⟩
+    refine ⟨e1.annot_right _ _, i1.annot _ _, fun v xs ys hs hon hin hv => ?_⟩
+    rw [sat_annot] at hs
     obtain ⟨X, hX, hrx⟩ := getL_sound v ins xs vals ys hin hv a x hx
     have hlt := checkRange_sound x.wire bits act st hi v hs hon (by omega)
     refine ⟨_, ev v xs ys X hs hin hv hX, .cons ⟨?_, fun b hb' => ?_⟩ .nil⟩
@@ -1219,7 +1259,7 @@ theorem node_narrow (bits : Nat) (a : Port) (ins : List Lv) (act : Option Nat) (
   | none =>
     simp only [hxb, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
     obtain ⟨rfl, rfl⟩ := h
-    exact checked rfl
+    exact checked _ rfl
   | some b =>
     simp only [hxb] at h
     split at h
@@ -1232,7 +1272,7 @@ theorem node_narrow (bits : Nat) (a : Port) (ins : List Lv) (act : Option Nat) (
       · rw [Val.asWord_w, asFp_val hrx.lt_p]; exact hrx.2 b' hb'
     · simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
       obtain ⟨rfl, rfl⟩ := h
-      exact checked rfl
+      exact checked _ rfl
 
 theorem node_box (hg : Net) (args : List Port) (ins : List Lv) (act : Option Nat) (vals : List (List Lv))
     (st st' : LSt) (o : List Lv) (h : lowerNode (.box hg args) ins act vals st = .ok (o, st'))
@@ -1330,9 +1370,9 @@ theorem lowerNode_sound : ∀ (n : Node) (ins : List Lv) (act : Option Nat) (val
     | error err => simp [hp, ha] at h
     | ok argv =>
     simp only [hp, ha] at h
-    let s1 := nonzeroL p act st
+    let s1 := nonzeroH p act st
     let s2 := armActs s1.1 act s1.2
-    obtain ⟨e1, i1⟩ := nonzeroL_good p act st hi
+    obtain ⟨e1, i1⟩ := nonzeroH_good p act st hi
     obtain ⟨e2, i2⟩ := armActs_good s1.1 act s1.2 i1
     split at h
     · cases h
@@ -1359,7 +1399,7 @@ theorem lowerNode_sound : ∀ (n : Node) (ins : List Lv) (act : Option Nat) (val
     have hs1 : Sat s1.2 v := Sat.of_ext e2 hs2
     obtain ⟨P, hP, hrp⟩ := getL_sound v ins xs vals ys hin hv pred p hp
     obtain ⟨zs, hzs, hrz⟩ := mapM_getL_sound v ins xs vals ys hin hv args argv ha
-    obtain ⟨hbit, hnz⟩ := nonzeroL_sound p act st hi v P hs1 hon hrp
+    obtain ⟨hbit, hnz⟩ := nonzeroH_sound p act st hi v P hs1 hon hrp
     obtain ⟨hat, hae⟩ := armActs_sound s1.1 act s1.2 i1 v hs2 hon hbit
     have hl : tv.length = ev.length := by simpa using hlen
     by_cases hP0 : P.asWord ≠ 0

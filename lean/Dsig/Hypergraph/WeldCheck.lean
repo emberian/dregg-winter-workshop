@@ -380,7 +380,7 @@ def shortPayloadCircuit : RegionCircuit :=
              edges := [⟨.lookup 2 0, [Fp61.ofNat 7], [0], [1]⟩, ⟨.lookup 2 0, [Fp61.ofNat 9, Fp61.ofNat 5], [2], [3]⟩],
              inputs := [0, 2], outputs := [1, 3] },
     nPublic := 2, nOutputs := 2, inputTys := [.index, .index], inputBits := [0, 0],
-    outputBits := [none, none], rangeLookups := 0 }
+    outputBits := [none, none], rangeLookups := 0, hints := [] }
 
 def shortVals : Assign := fun w =>
   if w = 0 then Fp61.ofNat 1 else if w = 1 then Fp61.ofNat 9 else if w = 2 then Fp61.ofNat 0 else Fp61.ofNat 9

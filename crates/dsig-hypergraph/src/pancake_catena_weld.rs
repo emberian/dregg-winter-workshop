@@ -2793,14 +2793,17 @@ pub fn verify_region(
 /// region lowered by `lowerChecked`, the lowering `lowerChecked_sound` is about).
 pub const WELD_CIRCUITS_CBOR: &[u8] = include_bytes!("../descriptors/weld_circuits.dsig.cbor");
 /// TurboSHAKE256 pin of [`WELD_CIRCUITS_CBOR`].
-pub const WELD_CIRCUITS_PIN: &str = "e98fa62c6c80e837cc2c20a274ebe2d67aa625474875864794c5805cf9ea6edd";
+pub const WELD_CIRCUITS_PIN: &str = "8131ac4c97ba3eea149cab24b859be28d3be8ad2a6ec37f92a95ffc288eafe33";
 
-/// One pinned region circuit: the region's name, its key ([`region_lean_term`]) and its circuit.
+/// One pinned region circuit: the region's name, its key ([`region_lean_term`]), its circuit, and
+/// the hint of every witness input in input order (`Dsig.Hypergraph.Weld.encodeHint`, kept as the
+/// dCBOR value and read by [`fill_witness`]).
 #[derive(Clone, Debug)]
 pub struct PinnedRegionCircuit {
     pub name: String,
     pub key: String,
     pub circuit: RegionCircuit,
+    pub hints: Vec<(u32, dsig_field::dcbor::Cbor)>,
 }
 
 /// Load a pinned weld bundle `[[name, key, input_bits, hg, n_public, n_outputs, output_bits,
@@ -2821,7 +2824,8 @@ pub fn load_pinned_region_circuits(bytes: &[u8], pin_hex: &str) -> Result<Vec<Pi
     array(&item)?
         .iter()
         .map(|entry| {
-            let [name, key, bits, g, n_public, n_outputs, output_bits, input_tys, range_lookups] = array(entry)? else {
+            let [name, key, bits, g, n_public, n_outputs, output_bits, input_tys, range_lookups, hints] = array(entry)?
+            else {
                 return Err(LoadError::Shape);
             };
             let hg = hypergraph_of(g)?;
@@ -2854,6 +2858,16 @@ pub fn load_pinned_region_circuits(bytes: &[u8], pin_hex: &str) -> Result<Vec<Pi
             {
                 return Err(LoadError::Shape);
             }
+            let hints = array(hints)?
+                .iter()
+                .map(|h| match array(h)? {
+                    [w, hint] => Ok((u32::try_from(uint(w)?).map_err(|_| LoadError::Shape)?, hint.clone())),
+                    _ => Err(LoadError::Shape),
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            if hints.iter().map(|(w, _)| *w).ne(hg.inputs[n_public..].iter().copied()) {
+                return Err(LoadError::Shape);
+            }
             let zero_outputs = (n_outputs..hg.outputs.len()).collect();
             Ok(PinnedRegionCircuit {
                 name: text(name)?,
@@ -2868,6 +2882,7 @@ pub fn load_pinned_region_circuits(bytes: &[u8], pin_hex: &str) -> Result<Vec<Pi
                     output_bits,
                     range_lookups: count(range_lookups)?,
                 },
+                hints,
             })
         })
         .collect()
@@ -2881,14 +2896,103 @@ pub fn pinned_region_circuits() -> &'static [PinnedRegionCircuit] {
     })
 }
 
-/// The pinned circuit of `region` at the widths of `spec`; an unpinned region is refused.
-pub fn pinned_region_circuit(region: &Region, spec: &ProofSpec) -> Result<&'static RegionCircuit, LoadError> {
+/// The pinned entry of `region` at the widths of `spec`; an unpinned region is refused.
+pub fn pinned_region(region: &Region, spec: &ProofSpec) -> Result<&'static PinnedRegionCircuit, LoadError> {
     let key = region_lean_term(region);
     pinned_region_circuits()
         .iter()
         .find(|p| p.key == key && p.circuit.input_bits == spec.input_bits)
-        .map(|p| &p.circuit)
         .ok_or(LoadError::Unpinned)
+}
+
+/// The pinned circuit of `region` at the widths of `spec`; an unpinned region is refused.
+pub fn pinned_region_circuit(region: &Region, spec: &ProofSpec) -> Result<&'static RegionCircuit, LoadError> {
+    pinned_region(region, spec).map(|p| &p.circuit)
+}
+
+/// The prover's input vector (`public ++ witness`) of a pinned circuit on `inputs`: the public
+/// values as [`check_public`] reads them, then every witness from its hint, in creation order
+/// (wire ids): each edge is evaluated once its sources are known, each hint once the wires it
+/// reads are. A hint that reads a wire not yet known, or a malformed hint, is an error. The hints
+/// only feed the honest prover; the circuit's constraints decide what verifies.
+pub fn fill_witness(p: &PinnedRegionCircuit, inputs: &[Val]) -> Result<Vec<Fp>, WeldError> {
+    use dsig_field::dcbor::Cbor;
+    let circ = &p.circuit;
+    let g = &circ.hg;
+    let public = check_public(circ, inputs)?;
+    let mut vals: Vec<Option<Fp>> = vec![None; g.num_wires()];
+    for (w, v) in g.inputs.iter().zip(&public) {
+        vals[*w as usize] = Some(*v);
+    }
+    let bad = |what: &str| WeldError::Witness(format!("witness hint: {what}"));
+    fn nat(c: &Cbor) -> Option<u64> {
+        match c {
+            Cbor::Uint(n) => Some(*n),
+            _ => None,
+        }
+    }
+    fn expr(c: &Cbor, vals: &[Option<Fp>]) -> Option<u64> {
+        let Cbor::Array(xs) = c else { return None };
+        let (tag, rest) = xs.split_first()?;
+        let e = |i: usize| rest.get(i).and_then(|c| expr(c, vals));
+        let n = |i: usize| rest.get(i).and_then(nat);
+        Some(match (nat(tag)?, rest.len()) {
+            (0, 1) => vals.get(usize::try_from(n(0)?).ok()?).copied().flatten()?.value(),
+            (1, 1) => n(0)?,
+            (2, 2) => e(0)?.saturating_sub(e(1)?),
+            (3, 2) => e(0)?.checked_div(e(1)?).unwrap_or(0),
+            (4, 2) => e(0)?.checked_rem(e(1)?).unwrap_or(0),
+            (5, 2) => e(0)?.checked_shr(u32::try_from(n(1)?).ok()?).unwrap_or(0),
+            (6, 2) => e(0)? & n(1)?,
+            (7, 2) => e(0)?.checked_add(n(1)?)?,
+            (8, 2) => u64::from(e(0)? < e(1)?),
+            (9, 2) => u64::from(e(0)? == e(1)?),
+            (10, 2) => {
+                let (a, b) = (e(0)?, e(1)?);
+                if a < b { b - 1 - a } else { a - b }
+            }
+            (11, 2) => {
+                let (bits, a) = (n(0)?, e(1)?);
+                if bits < 64 && a >> bits != 0 { 0 } else { a }
+            }
+            _ => return None,
+        })
+    }
+    let hint = |c: &Cbor, vals: &[Option<Fp>]| -> Option<Fp> {
+        let Cbor::Array(xs) = c else { return None };
+        match xs.as_slice() {
+            [Cbor::Uint(0), e] => Some(Fp::new(expr(e, vals)?)),
+            [Cbor::Uint(1), x, y] => {
+                let get = |c: &Cbor| vals.get(usize::try_from(nat(c)?).ok()?).copied().flatten();
+                let d = get(x)? - get(y)?;
+                Some(if d == Fp::ZERO { Fp::ZERO } else { d.inverse() })
+            }
+            _ => None,
+        }
+    };
+    let mut next = 0;
+    for e in 0..=g.ops.len() {
+        let first_target = if e < g.ops.len() { g.targets(e).first().copied().unwrap_or(u32::MAX) } else { u32::MAX };
+        while next < p.hints.len() && p.hints[next].0 < first_target {
+            let (w, h) = &p.hints[next];
+            vals[*w as usize] = Some(hint(h, &vals).ok_or_else(|| bad("reads an unknown wire or is malformed"))?);
+            next += 1;
+        }
+        if e == g.ops.len() {
+            break;
+        }
+        let ins: Vec<Fp> = g
+            .sources(e)
+            .iter()
+            .map(|w| vals[*w as usize].ok_or_else(|| bad("an edge reads a wire before it is known")))
+            .collect::<Result<_, _>>()?;
+        let mut outs = vec![Fp::ZERO; g.targets(e).len()];
+        g.ops[e].eval(g.payload(e), &ins, &mut outs, e)?;
+        for (w, o) in g.targets(e).iter().zip(outs) {
+            vals[*w as usize] = Some(o);
+        }
+    }
+    g.inputs.iter().map(|w| vals[*w as usize].ok_or_else(|| bad("a witness input has no hint"))).collect()
 }
 
 /// The regions of the pinned weld bundle, read back from their keys ([`region_of_lean_term`]),
