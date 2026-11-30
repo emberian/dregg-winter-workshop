@@ -598,7 +598,9 @@ impl DpfRam {
     /// the next round; each party checks the peer's opening against the peer's commitment and against its own sketch.
     ///
     /// What it catches: a custodian whose stored copy of a component differs from its co-holder's and who reports
-    /// the sketch of the copy it stores (a corrupted or wrongly updated copy), except with probability `2 / p61`
+    /// the sketch of the copy it stores, where the copies already differ when the coin is tossed (a corrupted or
+    /// wrongly updated copy), except with probability `2 / p61`; a change made after the coin is known can be chosen
+    /// to cancel in the sketch,
     /// over the coin. Binding the commitment to the sender stops a custodian from echoing its co-holder's sketch
     /// without computing one. What it does not catch: a malicious custodian that keeps an honest copy for the check
     /// and uses another in reads and writes; read outputs are not authenticated, so the backend's security against
