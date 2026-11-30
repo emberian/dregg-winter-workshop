@@ -86,7 +86,9 @@ def vOkP : Nat := 25 + sh.pw
 def vOkJ : Nat := 26 + sh.pw
 def vCp (i : Nat) : Nat := 27 + sh.pw + i
 def vM (i : Nat) : Nat := 27 + 2 * sh.pw + i
-def firstReq : Nat := 32 + 2 * sh.pw
+/-- The clientDataJSON word holding its last byte. -/
+def vLast : Nat := 32 + 2 * sh.pw
+def firstReq : Nat := 33 + 2 * sh.pw
 
 end Shape
 
@@ -186,6 +188,9 @@ def mismatch : FExp :=
     [ n (.cmp .NotEqual nextByte (k 0x7D)) (.cmp .NotEqual nextByte (k 0x2C)) ] ++
     -- the key commitment
     ((List.range 4).map fun i => x (v (sh.vKH i)) (v (vKC i))) ++
+    -- the clientDataJSON's last byte is not 0: the automaton reads it padded with zeros, so a
+    -- text that ends in 0 would be read as a shorter one (`cdjDfa_sound`'s `hlast`)
+    [ .cmp .Equal (n (shr (v sh.vLast) (8 * ((sh.cdjLen - 1) % 8))) (k 0xFF)) (k 0) ] ++
     -- the answers of the P-256 and clientDataJSON coprocessors
     [ x (v sh.vOkP) (k 1), x (v sh.vOkJ) (k 1) ]
 
@@ -201,7 +206,8 @@ def plan : List Ev :=
     .call 4 ((List.range sh.cdjCells).map cC) [sh.cOkJ] ] ++
   ((List.range 4).map fun i => .load (sh.vKH i) (sh.cKH i)) ++
   [ .load sh.vOkP sh.cOkP, .load sh.vOkJ sh.cOkJ ] ++
-  ((List.range sh.pw).map fun i => .load (sh.vCp i) (cC i))
+  ((List.range sh.pw).map fun i => .load (sh.vCp i) (cC i)) ++
+  [ .load sh.vLast (cC ((sh.cdjLen - 1) / 8)) ]
 
 def nReq : Nat := (sh.plan.map Ev.requests).sum
 def nResp : Nat := (sh.plan.map Ev.responses).sum
@@ -241,7 +247,7 @@ def calls (sh : Shape) (p256Ok : List UInt8 → List UInt8 → Bool) (jsonOk : L
 
 /-- The shape of a statement and a clientDataJSON length. -/
 def shapeOf (st : Statement) (cdjLen : Nat) : Shape :=
-  { cdjLen := cdjLen, prefixLen := (limitedExpected st.challenge st.origin).length }
+  { cdjLen := cdjLen, prefixLen := (limitedExpected st.challenge st.originCps).length }
 
 /-- The words of `bs` padded with zeros to `n` words. -/
 def wordsN (bs : List UInt8) (n : Nat) : List Word := (bytesWords (bs ++ List.replicate (8 * n) 0)).take n
@@ -251,7 +257,7 @@ responses at their variables. -/
 def inputVars (sh : Shape) (st : Statement) (base : Word) (resp : List Word) : List Word :=
   let pub : List Word := [base] ++ wordsN (sha256 st.rpId) 4 ++ wordsN st.keyCommitment.toList 4 ++
     [BitVec.ofNat 64 st.storedSignCount.toNat, if st.requireUV then 1 else 0, 0] ++
-    wordsN (limitedExpected st.challenge st.origin) sh.pw
+    wordsN (limitedExpected st.challenge st.originCps) sh.pw
   pub ++ List.replicate (sh.firstResp - pub.length) 0 ++ resp
 
 /-- The secret input as the first `inputCells` cells, then zeros. -/

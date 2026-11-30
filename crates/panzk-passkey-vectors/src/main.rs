@@ -372,6 +372,20 @@ async fn main() {
         &["clientData"],
     ));
 
+    // As long as `valid_chrome_member`: a 240-byte JSON text, then a 0 byte. Padded with zeros it is
+    // the same word as the text alone, which the automaton accepts; it is not JSON.
+    let mut x = chrome.clone();
+    let head = ",\"x\":\"";
+    let fill = chrome.cdj.len() - 1 - (base.cdj.len() - 1) - head.len() - 2;
+    x.cdj = with_tail(&base.cdj, &format!("{head}{}\"}}", "a".repeat(fill)));
+    x.cdj.push(0);
+    assert_eq!(x.cdj.len(), chrome.cdj.len());
+    v.push(x.resign(&key).vector(
+        "trailing_zero_chrome_length",
+        "a JSON text followed by a 0 byte, re-signed: as long as `valid_chrome_member`",
+        &["clientData"],
+    ));
+
     std::fs::write(json_out, serde_json::to_string_pretty(&v).expect("json") + "\n").expect("write the vectors");
     std::fs::write(lean_out, lean(&v)).expect("write the Lean vectors");
 }
@@ -403,7 +417,7 @@ fn lean(v: &[Vector]) -> String {
         let _ = writeln!(out, "def {name}_st : Statement where");
         let _ = writeln!(out, "  rpId := ascii {}", lean_string(&st.rp_id));
         let _ = writeln!(out, "  challenge := {}", lean_bytes(&st.challenge));
-        let _ = writeln!(out, "  origin := codePoints (ascii {})", lean_string(&st.origin));
+        let _ = writeln!(out, "  origin := {}", lean_string(&st.origin));
         let _ = writeln!(out, "  storedSignCount := {}", st.stored_sign_count);
         let _ = writeln!(out, "  requireUV := {}", st.require_uv);
         let _ = writeln!(out, "  keyCommitment := #v{}\n", lean_bytes(&st.key_commitment));
