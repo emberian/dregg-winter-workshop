@@ -161,6 +161,48 @@ fn tuple_of_128_entries_loads_and_129_is_rejected() {
     schema_error(widen_pull_tuples(129), "tuple arity must be 1..=128");
 }
 
+/// The Kripke box descriptor with `n` extra source terms on `logup_pulls[1]`, each a copy of the
+/// pull's own source term passed through `f`.
+fn with_extra_sources(n: usize, f: impl Fn(&mut Cbor)) -> Result<PiopDescriptor, DescriptorError> {
+    mutate_cbor(BOX_CBOR, |c| {
+        let pull = &mut arr_mut(map_mut(c, "logup_pulls"))[1];
+        let mut term = Cbor::Map(vec![
+            (txt("table"), map_get(pull, "source").clone()),
+            (txt("tuple"), map_get(pull, "source_tuple").clone()),
+            (txt("selector"), map_get(pull, "selector").clone()),
+        ]);
+        f(&mut term);
+        let Cbor::Map(kvs) = pull else { panic!() };
+        kvs.push((txt("extra_sources"), Cbor::Array(vec![term; n])));
+    })
+}
+
+#[test]
+fn extra_sources_join_the_pull_bus_between_source_and_target() {
+    let base = PiopDescriptor::from_canonical_dcbor(BOX_CBOR, &pin(BOX_PIN)).unwrap();
+    let d = with_extra_sources(2, |_| {}).expect("two extra sources load");
+    let (b0, b) = (&base.buses()[1], &d.buses()[1]);
+    assert_eq!((b.kind(), b.terms().len()), (BusKind::Logup, 4));
+    // The extra terms repeat the source term; the target term stays last.
+    for k in 1..3 {
+        assert_eq!(b.terms()[k].table(), b0.terms()[0].table());
+        assert_eq!(b.terms()[k].tuple().len(), b0.terms()[0].tuple().len());
+    }
+    assert_eq!(b.terms()[3].table(), b0.terms()[1].table());
+    // A pull may have 4096 source terms, not 4097.
+    assert_eq!(with_extra_sources(4095, |_| {}).unwrap().buses()[1].terms().len(), 4097);
+    schema_error(with_extra_sources(4096, |_| {}), "at most 4096 source terms");
+}
+
+#[test]
+fn extra_source_violations_rejected() {
+    schema_error(with_extra_sources(0, |_| {}), "an empty list is encoded by omitting the key");
+    schema_error(with_extra_sources(1, |t| *map_mut(t, "table") = txt("nope")), "extra_sources[0].table: unknown table");
+    schema_error(with_extra_sources(1, |t| *map_mut(t, "selector") = Cbor::Array(vec![txt("const"), Cbor::Uint(2)])), "source-side numerator");
+    schema_error(with_extra_sources(1, |t| { arr_mut(map_mut(t, "tuple")).pop(); }), "same tuple arity");
+    schema_error(with_extra_sources(1, |t| { let Cbor::Map(kvs) = t else { panic!() }; kvs.pop(); }), "expected exactly the keys");
+}
+
 #[test]
 fn before_and_keccak_violations_rejected() {
     schema_error(mutate_cbor(MU_CBOR, |c| *map_mut(map_mut(&mut arr_mut(map_mut(c, "before_bounds"))[0], "range"), "column") = txt("m")), "preprocessed index column");

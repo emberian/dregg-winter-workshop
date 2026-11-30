@@ -28,6 +28,9 @@ const MAX_POW: u64 = 16;
 const MAX_ARITY: usize = 128;
 const MAX_NAME: usize = 64;
 const MAX_BUS_TERMS: usize = 64;
+/// Most source terms of one LogUp pull (Lean `maxPullSources`): its source rows stay below
+/// `4096 * 2^24 = 2^36 < p`, so a tuple's source count never wraps.
+const MAX_PULL_SOURCES: usize = 4096;
 const MAX_EVAL_TERMS: usize = 4096;
 /// Largest degree of an eval check (`Dsig.Ir.evalDegreeMax`).
 pub const MAX_EVAL_DEGREE: u64 = 1 << 24;
@@ -270,11 +273,29 @@ fn build_with(v: &Value, pin: [u8; 32], unit_numerators: bool) -> R<PiopDescript
 
     for (i, p) in array(logup, "logup_pulls")?.iter().enumerate() {
         let path = format!("logup_pulls[{i}]");
-        let [mult, name, sel, src, src_tuple, tgt, tgt_tuple] = fields(
-            p,
-            &path,
-            ["multiplicity", "name", "selector", "source", "source_tuple", "target", "target_tuple"],
-        )?;
+        // `extra_sources` is present only when non-empty (`Dsig.Ir.encodeExtraSources`).
+        let has_extra = matches!(p, Value::Obj(fs) if fs.iter().any(|(k, _)| k == "extra_sources"));
+        let ([mult, name, sel, src, src_tuple, tgt, tgt_tuple], extra) = if has_extra {
+            let [extra, mult, name, sel, src, src_tuple, tgt, tgt_tuple] = fields(
+                p,
+                &path,
+                ["extra_sources", "multiplicity", "name", "selector", "source", "source_tuple", "target", "target_tuple"],
+            )?;
+            ([mult, name, sel, src, src_tuple, tgt, tgt_tuple], array(extra, &format!("{path}.extra_sources"))?)
+        } else {
+            let fs = fields(
+                p,
+                &path,
+                ["multiplicity", "name", "selector", "source", "source_tuple", "target", "target_tuple"],
+            )?;
+            (fs, &[][..])
+        };
+        if has_extra && extra.is_empty() {
+            return schema(&format!("{path}.extra_sources"), "an empty list is encoded by omitting the key");
+        }
+        if extra.len() >= MAX_PULL_SOURCES {
+            return schema(&format!("{path}.extra_sources"), format_args!("a pull has at most {MAX_PULL_SOURCES} source terms"));
+        }
         let name = ident(name, &format!("{path}.name"))?;
         let src = table_ref(&d, src, &format!("{path}.source"))?;
         let tgt = table_ref(&d, tgt, &format!("{path}.target"))?;
@@ -287,13 +308,24 @@ fn build_with(v: &Value, pin: [u8; 32], unit_numerators: bool) -> R<PiopDescript
             numerator: Expr(selector),
             tuple: tuple(src_tuple, &d.tables[src], &format!("{path}.source_tuple"))?,
         };
+        let mut terms = vec![source];
+        for (j, x) in extra.iter().enumerate() {
+            let xp = format!("{path}.extra_sources[{j}]");
+            let [sel, tbl, tup] = fields(x, &xp, ["selector", "table", "tuple"])?;
+            let table = table_ref(&d, tbl, &format!("{xp}.table"))?;
+            let selector = affine(sel, &d.tables[table], &format!("{xp}.selector"))?;
+            if unit_numerators {
+                unit_numerator(&d, table, &selector, &format!("{xp}.selector"))?;
+            }
+            terms.push(BusTerm { table, numerator: Expr(selector), tuple: tuple(tup, &d.tables[table], &format!("{xp}.tuple"))? });
+        }
         let m = column_ref(&d.tables[tgt], mult, &format!("{path}.multiplicity"))?;
-        let target = BusTerm {
+        terms.push(BusTerm {
             table: tgt,
             numerator: Expr(Node::Neg(Box::new(Node::Col(m)))),
             tuple: tuple(tgt_tuple, &d.tables[tgt], &format!("{path}.target_tuple"))?,
-        };
-        push_bus(&mut d, name, BusKind::Logup, vec![source, target], &path)?;
+        });
+        push_bus(&mut d, name, BusKind::Logup, terms, &path)?;
     }
 
     for (i, b) in array(linmem, "linmem_buses")?.iter().enumerate() {
@@ -529,7 +561,8 @@ fn bit_table(d: &PiopDescriptor, v: &Value, path: &str) -> R<(usize, usize)> {
 
 fn push_bus(d: &mut PiopDescriptor, name: String, kind: BusKind, terms: Vec<BusTerm>, path: &str) -> R<()> {
     let Some(first) = terms.first() else { return schema(path, "a bus needs at least one term") };
-    if terms.len() > MAX_BUS_TERMS {
+    // A pull's terms are bounded by `MAX_PULL_SOURCES` when it is read; the others here.
+    if kind != BusKind::Logup && terms.len() > MAX_BUS_TERMS {
         return schema(path, format_args!("a bus has at most {MAX_BUS_TERMS} terms"));
     }
     let arity = first.tuple.len();
@@ -553,7 +586,7 @@ fn boolean(d: &PiopDescriptor, table: usize, c: usize) -> bool {
 /// Source-side numerators (LogUp and Before selectors, every LinMem multiplicity) must take
 /// values in `{0, 1}`: the constants 0 and 1, or `c` or `1 - c` for a [`boolean`] column `c`.
 /// Then each tuple's count on each side is an integer in `[0, rows]`, every bus has at most
-/// `64 * 2^24 < p` rows, so a count that vanishes mod `p` vanishes over the integers and no two
+/// `4097 * 2^24 < p` rows (a pull's 4096 source terms and its target; 64 terms elsewhere), so a count that vanishes mod `p` vanishes over the integers and no two
 /// rows can cancel. Target-side LogUp multiplicities stay arbitrary: they only have to match.
 fn unit_numerator(d: &PiopDescriptor, table: usize, n: &Node, path: &str) -> R<()> {
     let ok = match n {
