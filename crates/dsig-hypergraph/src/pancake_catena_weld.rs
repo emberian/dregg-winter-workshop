@@ -1982,7 +1982,9 @@ pub fn box_region(label: &str, hg: OpenHypergraph) -> Result<Region, WeldError> 
 // 5. Arrow 1: one OpenHypergraph, proved with Optic + Shout
 // ============================================================================
 
-/// Per-public-input widths for the proof (ignored for `Field` and `Index` inputs).
+/// Per-public-input widths for the proof: the bound of each word input. A circuit is pinned at
+/// exact widths, so a `Field` or `Index` input's entry (`0` in the pinned regions) is part of
+/// the lookup key too.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProofSpec {
     pub input_bits: Vec<u32>,
@@ -2043,6 +2045,9 @@ pub fn lower_region_to_circuit(
 }
 
 fn check_public(circ: &RegionCircuit, inputs: &[Val]) -> Result<Vec<Fp>, WeldError> {
+    if circ.input_tys.len() != circ.n_public || circ.input_bits.len() != circ.n_public {
+        return Err(WeldError::Port("the circuit has the wrong number of input types or widths".into()));
+    }
     if inputs.len() != circ.n_public {
         return Err(WeldError::Port(format!(
             "{} public inputs for {}",
