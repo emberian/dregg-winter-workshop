@@ -1,6 +1,6 @@
 //! Hiding-mode prove, verify and proof bytes of a pinned ML-DSA-65 descriptor on the first KAT
 //! signature (`tests/kat/mldsa65.kat.txt`), per group size `k` (bus terms per committed inverse,
-//! `dsig_piop::zk::prove_zk_grouped`; default `dsig_piop::zk::PSI_GROUP`), with the WHIR opening
+//! `dsig_piop::zk::prove_zk_grouped`; default `dsig_piop::zk::psi_group_size`), with the WHIR opening
 //! bytes (batch, psi; batch alone when both share one opening) beside the total.
 //!
 //! Build with `RUSTFLAGS="-C target-cpu=native"`; time on a quiet box.
@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use dsig_field::Transcript;
 use dsig_field::rng::XofRng;
-use dsig_piop::zk::{PSI_GROUP, prove_zk_grouped, verify_zk_closed_grouped};
+use dsig_piop::zk::{prove_zk_grouped, psi_group_size, verify_zk_closed_grouped};
 use dsig_realcrypto::hex;
 use dsig_realcrypto::mldsa65::{format_message, verify_trace};
 use dsig_realcrypto::mldsa65_circuit::{Choices, MlDsaCircuit, Statement};
@@ -42,7 +42,7 @@ fn main() {
     };
     let ks: Vec<usize> = match args.get(3) {
         Some(list) => list.split(',').map(|k| k.parse().expect("a group size")).collect(),
-        None => vec![PSI_GROUP],
+        None => Vec::new(),
     };
     let (pk, m_prime, sig) = first_kat();
     let tr = verify_trace(&pk, &m_prime, &sig).expect("decodes");
@@ -54,7 +54,8 @@ fn main() {
         let t_witness = t0.elapsed();
         let w = c.witness(&a);
         let public = c.public_inputs(&st);
-        for &k in &ks {
+        let auto = psi_group_size(w.descriptor());
+        for &k in if ks.is_empty() { core::slice::from_ref(&auto) } else { &ks } {
             let t0 = Instant::now();
             let (proof, keccak) =
                 prove_zk_grouped(&w, k, &mut XofRng::from_seed([run as u8; 32]), &mut Transcript::new(protocol)).expect("complete witness");
@@ -63,7 +64,7 @@ fn main() {
             let t0 = Instant::now();
             verify_zk_closed_grouped(&public, &proof, k, &mut Transcript::new(protocol)).expect("honest proof verifies");
             let t_verify = t0.elapsed();
-            if k == PSI_GROUP {
+            if k == auto {
                 c.verify(&st, &proof).expect("the default group size is the public verifier's");
             }
             let (wb, wp) = proof.whir_bytes();
