@@ -28,3 +28,4 @@ import Hfhss.RssWeights
 import Hfhss.MaxFreeSoftmax
 import Hfhss.GdnChunk
 import Hfhss.PcgSacrifice
+import Hfhss.RnsBconvBytes
