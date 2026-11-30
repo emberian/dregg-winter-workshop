@@ -101,22 +101,23 @@ accepts `counter_replay` (`GlueSoundTooth.lean`).
 
 ## 5. Measurements
 
-`RUSTFLAGS='-C target-cpu=native' cargo run --release -p panzk-passkey --example passkey -- valid 3`
-on bb2 (AMD EPYC-Milan, 32 cores, `clmul: Inline`), at `2fffd96`, median of 3. The box was shared
-with another lane's job (load about 10), so the timings are noisy. The runs set
-`RAYON_NUM_THREADS`, which dsig does not read (its variable is `DSIG_THREADS`), so all of them used
-32 threads; a thread sweep is queued.
+`RUSTFLAGS='-C target-cpu=native' cargo run --release -p panzk-passkey --example passkey -- VECTOR 3`,
+median of 3, with dsig's thread count set by `DSIG_THREADS`. Proof sizes are deterministic.
+The timings come from shared boxes and are noisy.
 
 | | `valid` (132-byte clientDataJSON) | `valid_chrome_member` (241 bytes) |
 | --- | --- | --- |
-| prove | 33.5 s | (from the test run) |
-| verify | 0.55 s | |
 | proof | 5,969,674 bytes | 6,281,342 bytes |
-| committed table | 2^24 bits | |
-| peak RSS | 10.7 GB | |
+| committed table | 2^24 bits | 2^24 bits |
+| glue gates | 45,193 | 50,569 |
+| prove, bb2 (EPYC-Milan, 32 threads, load ≈ 10, `2fffd96`) | 33.5 s | |
+| prove, hbox (i9-12900 pinned to 16 threads, load 6 → 23, `43dfe85`), 1 / 4 / 32 threads | 115.5 / 63.9 / 42.0 s | 76.3 s (32 threads) |
+| verify | 0.40–0.55 s | 0.81 s |
+| peak RSS | 10.7–11.2 GB | |
 
-Prover by phase (`valid`): P-256 19.1 s, SHA-256 (7 blocks) 8.6 s, automaton 3.4 s, opening
-0.84 s, witness 0.74 s, wiring 0.59 s, commit 0.12 s, glue 0.04 s, Twist 0.03 s.
+Prover by phase (`valid`, bb2): P-256 19.1 s, SHA-256 (7 blocks) 8.6 s, automaton 3.4 s, opening
+0.84 s, witness 0.74 s, wiring 0.59 s, commit 0.12 s, glue 0.04 s, Twist 0.03 s. At one thread
+(hbox) P-256 is 90.7 s of 115.5 s; it scales 2.9× to 32 threads, the SHA-256 blocks 1.8×.
 
 Proof by part: P-256 2,738,856; SHA-256 2,070,174; opening 730,732; automaton 418,112; Twist
 7,160; glue 2,680; wiring 1,960.
