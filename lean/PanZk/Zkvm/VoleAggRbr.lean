@@ -43,6 +43,7 @@ open PanZk.Zkvm.VoleQs PanZk.Zkvm.VoleQsRbr
 
 set_option autoImplicit false
 set_option linter.unusedSectionVars false
+set_option exponentiation.threshold 400
 
 variable {F : Type} [Lean.Grind.Field F] [Lean.Grind.IsCharP F 2]
 
