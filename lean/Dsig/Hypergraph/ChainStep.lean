@@ -25,6 +25,14 @@ def linkHyps (step : Net) : Bool :=
   step.ordered && step.inputs.all (· < step.wires.length) &&
     step.edges.all (fun ed => ed.tgts.all (· < step.wires.length)) && step.outputs.all (· < step.wires.length)
 
+/-- `linkHyps` with the wire count computed once: the compiled `linkHyps` (`linkHyps_eq_fast`). -/
+def linkHypsFast (step : Net) : Bool :=
+  let nw := step.wires.length
+  step.ordered && step.inputs.all (· < nw) && step.edges.all (fun ed => ed.tgts.all (· < nw)) &&
+    step.outputs.all (· < nw)
+
+@[csimp] theorem linkHyps_eq_fast : @linkHyps = @linkHypsFast := rfl
+
 /-- **The link.** If `step` (with `p + d + o` inputs and `o + 1 + 2p + d` outputs, passing
 `linkHyps`) evaluates on `W ++ xt` to `v`, the link evaluates on `W ++ W_next ++ xt` and outputs
 the step's output `o` followed by `W' + (-1) W_next`, `W'` the step's outputs from `o + 1 + p + d`

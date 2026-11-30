@@ -1810,6 +1810,19 @@ def opticHyps (net : Net) : Bool :=
     decide ed.tgts.Nodup && ed.srcs.all (· < net.wires.length) && ed.tgts.all (· < net.wires.length) &&
     (ed.op.lookupLen?.isSome || (ed.srcs.length == ed.op.arity.1 && ed.tgts.length == ed.op.arity.2))
 
+/-- `opticHyps` with the wire count computed once and the duplicate checks hashed: the compiled
+`opticHyps` (`opticHyps_eq_fast`). -/
+def opticHypsFast (net : Net) : Bool :=
+  let nw := net.wires.length
+  nodupHash net.inputs && net.inputs.all (· < nw) && net.outputs.all (· < nw) &&
+  net.edges.all fun ed =>
+    nodupHash ed.tgts && ed.srcs.all (· < nw) && ed.tgts.all (· < nw) &&
+    (ed.op.lookupLen?.isSome || (ed.srcs.length == ed.op.arity.1 && ed.tgts.length == ed.op.arity.2))
+
+@[csimp] theorem opticHyps_eq_fast : @opticHyps = @opticHypsFast := by
+  funext net
+  simp only [opticHyps, opticHypsFast, nodupHash_eq]
+
 theorem opticHyps_spec (net : Net) (h : opticHyps net = true) :
     net.inputs.Nodup ∧ (∀ w ∈ net.inputs, w < net.wires.length) ∧ (∀ w ∈ net.outputs, w < net.wires.length) ∧
       ∀ ed ∈ net.edges, EdgeShaped net.wires.length ed := by

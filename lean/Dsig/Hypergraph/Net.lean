@@ -56,13 +56,13 @@ def Net.ordered (n : Net) : Bool :=
 /-- `Net.ordered` with the defined wires in a hash set; the compiled `Net.ordered`
 (`ordered_eq_hash`), so emission checks large netlists in linear time. -/
 def Net.orderedHash (n : Net) : Bool :=
-  decide n.inputs.Nodup && orderedFrom n.edges n.inputs &&
+  nodupHash n.inputs && orderedFrom n.edges n.inputs &&
   let h := Std.HashSet.ofList (definedAfter n.edges n.inputs)
   (List.range n.wires.length).all fun w => h.contains w
 
 @[csimp] theorem Net.ordered_eq_hash : @Net.ordered = @Net.orderedHash := by
   funext n
-  simp only [Net.ordered, Net.orderedHash, Std.HashSet.contains_ofList, List.contains_iff_mem, List.elem_eq_mem]
+  simp only [Net.ordered, Net.orderedHash, nodupHash_eq, Std.HashSet.contains_ofList, List.elem_eq_mem]
 
 def Net.Holds (n : Net) (v : Assign) : Prop := ∀ ed ∈ n.edges, edgeOk ed v = true
 

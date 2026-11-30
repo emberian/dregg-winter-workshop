@@ -238,9 +238,73 @@ def wf (g : Hg) : Bool :=
     (g.srcs e).all (fun w => g.wires.getD w WSort.field == op.sourceSort) &&
     (g.tgts e).all (fun w => g.wires.getD w WSort.index == WSort.field)
 
+/-- `wf` over arrays: the compiled `wf` (`wf_eq_arr`). The list form indexes `ops`, `wires` and
+the CSR offsets by position, which is quadratic in the size of the graph. -/
+def csrOkArr (ne nw : Nat) (off : Array Nat) (ws : List Nat) : Bool :=
+  off.size == ne + 1 && off.toList.head? == some 0 &&
+  (List.range ne).all (fun e => decide (off.getD e 0 ≤ off.getD (e + 1) 0)) &&
+  off.getD ne 0 == ws.length && ws.all (· < nw)
+
+def wfArr (g : Hg) : Bool :=
+  let ne := g.ops.length
+  let nw := g.wires.length
+  let wa := g.wires.toArray
+  let oa := g.ops.toArray
+  let so := g.sOffsets.toArray
+  let sw := g.sWires.toArray
+  let to := g.tOffsets.toArray
+  let tw := g.tWires.toArray
+  let np := g.params.length
+  u32 nw && u32 ne && csrOkArr ne nw so g.sWires && csrOkArr ne nw to g.tWires &&
+  u32 g.sWires.length && u32 g.tWires.length && u32 np &&
+  (g.inputs ++ g.outputs).all (· < nw) &&
+  (List.range ne).all fun e =>
+    let op := oa.getD e .add
+    let ss := (sw.extract (so.getD e 0) (so.getD (e + 1) 0)).toList
+    let ts := (tw.extract (to.getD e 0) (to.getD (e + 1) 0)).toList
+    opBounded op &&
+    ss.length == op.arity.1 && ts.length == op.arity.2 &&
+    decide (op.payloadAt + op.payloadLen ≤ np) &&
+    ss.all (fun w => wa.getD w WSort.field == op.sourceSort) &&
+    ts.all (fun w => wa.getD w WSort.index == WSort.field)
+
+@[csimp] theorem wf_eq_arr : @wf = @wfArr := by
+  funext g
+  simp only [wf, wfArr, csrOk, csrOkArr, srcs, tgts, slice, Array.getD_eq_getD_getElem?,
+    List.getD_eq_getElem?_getD, Array.toList_extract, List.size_toArray,
+    List.getElem?_toArray, List.toList_toArray]
+
 end Hg
 
 /-! ## Order and the evaluator -/
+
+/-- `decide l.Nodup` with a hash set: the compiled check of large wire lists (`nodupHash_eq`). -/
+def nodupH : List Nat → Std.HashSet Nat → Bool
+  | [], _ => true
+  | x :: xs, h => !h.contains x && nodupH xs (h.insert x)
+
+private theorem all_ne_and (x : Nat) (p : Nat → Bool) : ∀ xs : List Nat,
+    (xs.all fun y => !x == y && p y) = (!decide (x ∈ xs) && xs.all p)
+  | [] => by simp
+  | y :: ys => by
+    rw [List.all_cons, List.all_cons, all_ne_and x p ys]
+    have hm : decide (x ∈ y :: ys) = ((x == y) || decide (x ∈ ys)) := by
+      by_cases h : x = y <;> simp [h]
+    rw [hm]
+    cases (x == y) <;> cases decide (x ∈ ys) <;> cases p y <;> cases ys.all p <;> rfl
+
+theorem nodupH_spec : ∀ (l : List Nat) (h : Std.HashSet Nat),
+    nodupH l h = (decide l.Nodup && l.all fun x => !h.contains x)
+  | [], _ => by simp [nodupH]
+  | x :: xs, h => by
+    rw [nodupH, nodupH_spec xs]
+    simp only [Std.HashSet.contains_insert, Bool.not_or, all_ne_and, List.nodup_cons, List.all_cons]
+    by_cases hx : h.contains x <;> by_cases hm : x ∈ xs <;> by_cases hn : xs.Nodup <;> simp [hx, hm, hn]
+
+def nodupHash (l : List Nat) : Bool := nodupH l ∅
+
+theorem nodupHash_eq (l : List Nat) : nodupHash l = decide l.Nodup := by
+  simp [nodupHash, nodupH_spec]
 
 /-- Every source is defined before its edge, every target is fresh and driven once. -/
 def orderedFrom : List Edge → List Nat → Bool
@@ -254,7 +318,7 @@ def orderedFrom : List Edge → List Nat → Bool
 def orderedFromH : List Edge → Std.HashSet Nat → Bool
   | [], _ => true
   | ed :: es, h =>
-    ed.srcs.all (fun w => h.contains w) && ed.tgts.all (fun w => !h.contains w) && decide ed.tgts.Nodup &&
+    ed.srcs.all (fun w => h.contains w) && ed.tgts.all (fun w => !h.contains w) && nodupHash ed.tgts &&
     orderedFromH es (h.insertMany ed.tgts)
 
 theorem orderedFromH_spec : ∀ (es : List Edge) (d : List Nat) (h : Std.HashSet Nat),
@@ -264,7 +328,7 @@ theorem orderedFromH_spec : ∀ (es : List Edge) (d : List Nat) (h : Std.HashSet
     simp only [orderedFromH, orderedFrom]
     rw [orderedFromH_spec es (ed.tgts ++ d) _ (fun w => by
       rw [Std.HashSet.contains_insertMany_list, hh, List.contains_append, Bool.or_comm])]
-    simp [hh]
+    simp [hh, nodupHash_eq]
 
 def orderedFromHash (es : List Edge) (d : List Nat) : Bool := orderedFromH es (Std.HashSet.ofList d)
 
