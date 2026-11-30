@@ -321,12 +321,14 @@ pub fn custodian(p: &mut Party, seeds: &mut RepSeeds, sh: &GdnShape, inp: &[u64]
             p.net.set_stage("gdn_end_check");
             chk_s.verify(p);
             p.net.set_stage("gdn_end");
-            // K^T delta' at 2^(FK + FV) -> 2^FS; |.| = |S_C - E_C[0] S_0| < 2^(SB + 1)
-            let kd = tv(p, &zs, FK + FV + SB + 2, FK + FV - FS);
+            // S_C = E_C[0] S_0 + K^T delta' with one truncation: E_C[0] S_0 is at 2^(FA + FS), K^T delta' at
+            // 2^(FK + FV) is lifted by the public 2^(FA + FS - FK - FV) (a local linear map), and |S_C| < 2^SB.
             let s_all = cat(&s0.iter().collect::<Vec<_>>());
             let gs0 = p.mul_rows(&s_all, &gam, dk * dv);
-            let gs0 = tv(p, &gs0, FA + FS + SB + 1, FA);
-            let s_new = Au { v: vadd(&gs0.v, &kd.v), m: vadd(&gs0.m, &kd.m) };
+            let lift = 1u64 << (FA + FS - FK - FV);
+            let kd = zs.lin(|x| x.iter().map(|&a| fp61_mul(a, lift)).collect());
+            let raw = Au { v: vadd(&gs0.v, &kd.v), m: vadd(&gs0.m, &kd.m) };
+            let s_new = tv(p, &raw, FA + FS + SB + 1, FA);
             let s_rep_all = replicate(p, seeds, &s_new, "gdn_state_forward", 0);
             s0 = (0..h).map(|i| s_new.range(i * dk * dv..(i + 1) * dk * dv)).collect();
             s0_rep = (0..h).map(|i| s_rep_all.range(i * dk * dv..(i + 1) * dk * dv)).collect();
