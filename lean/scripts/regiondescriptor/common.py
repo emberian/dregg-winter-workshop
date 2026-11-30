@@ -23,6 +23,17 @@ def usage(doc):
     return args == ["--check"]
 
 
+def index_once(text, marker, start=0):
+    """The position of `marker` in `text` at or after `start`; exits unless it occurs exactly once
+    in all of `text`, so a section boundary cannot match the wrong place."""
+    if text.count(marker) != 1:
+        sys.exit(f"section marker occurs {text.count(marker)} times, not once: {marker!r}")
+    i = text.index(marker)
+    if i < start:
+        sys.exit(f"section marker before the start of its section: {marker!r}")
+    return i
+
+
 def finish(target, new, check):
     target = Path(target)
     if not check:

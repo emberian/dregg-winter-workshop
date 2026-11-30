@@ -4,13 +4,13 @@ doc comment of `wDataCols` as they are.
 
 Usage: python3 lean/scripts/regiondescriptor/gendesc.py [--check]"""
 
-from common import RD, finish, usage
+from common import RD, finish, index_once, usage
 
 CHECK = usage(__doc__)
 p = RD / "WordDescriptor.lean"
 s = p.read_text()
-a=s.index('/-- `2^32`. -/')
-b=s.index('/-- The public columns hold the halves of the wire values on every public row. -/')
+a=index_once(s, '/-- `2^32`. -/')
+b=index_once(s, '/-- The public columns hold the halves of the wire values on every public row. -/')
 def q(xs): return '[' + ', '.join(f'"{x}"' for x in xs) + ']'
 L=lambda w: [f'{w}{k}' for k in range(4)]
 data = L('o')+L('t')+L('u')+['v0','v1']+L('x')+L('y')+L('z')+['c0','c1','e']+L('xb')+L('yb')+[f'a{k}' for k in range(8)]
@@ -47,8 +47,8 @@ for sl in sels:
   | some ({selg[sl]}) => 1
   | _ => 0''')
 s1='\n'.join(out)+'\n'
-mid_a=s.index('def wRows (c : WCircuit)')
-mid_b=s.index('/-- The committed data columns of `w`')
+mid_a=index_once(s, 'def wRows (c : WCircuit)')
+mid_b=index_once(s, '/-- The committed data columns of `w`')
 mid=s[mid_a:mid_b]
 pre_cols=['xi','yi','zi','ip','klo','khi']+sels
 pc=[]

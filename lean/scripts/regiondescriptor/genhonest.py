@@ -3,13 +3,13 @@ comment of `wGatesCore` to the doc comment of `wHonest_pub`, inside `section Hon
 
 Usage: python3 lean/scripts/regiondescriptor/genhonest.py [--check]"""
 
-from common import RD, finish, usage
+from common import RD, finish, index_once, usage
 
 CHECK = usage(__doc__)
 p = RD / "WordWitness.lean"
 s = p.read_text()
-a=s.index('/-- The gates of `w` other than the two public-row gates. -/')
-b=s.index('end Honest')
+a=index_once(s, '/-- The gates of `w` other than the two public-row gates. -/')
+b=index_once(s, 'end Honest', a)
 old=s[a:b]
 L=lambda w: [f'{w}{k}' for k in range(4)]
 data = L('o')+L('t')+L('u')+['v0','v1']+L('x')+L('y')+L('z')+['c0','c1','e']+L('xb')+L('yb')+[f'a{k}' for k in range(8)]
@@ -182,6 +182,6 @@ theorem wHonest_core (hwf : WGatesWF c.gates) (r : Nat) (hr : r < wRows c) :
 '''
 new=new.replace('FACTS',Fs)
 # keep remaining parts of old (wHonest_pub, wHonest_copy, complete) after wHonest_core
-rest=old[old.index('/-- On the honest witness the public-row gates hold'):]
+rest=old[index_once(old, '/-- On the honest witness the public-row gates hold'):]
 s=s[:a]+new+rest+s[b:]
 finish(p, s, CHECK)
