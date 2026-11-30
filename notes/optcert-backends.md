@@ -222,7 +222,7 @@ Kirchhoff row per chord, integer data. 50 buses: 90 variables, 79 rows, 339–42
 and raises every load by 10%; the step optimum is 1.46–2.41× the base optimum at 50 buses and 1.21–1.29× at 300. 50-bus seed 6's
 stepped case is infeasible, certified by the elastic relaxation at 54.64 MW, and is excluded below.
 
-Measured on hbox at load ~30 (`examples/optcert_dcopf*`, 9fded82–d4afb62). Pivot and iteration
+Measured on hbox at load ~30 (`examples/optcert_dcopf*`, 9fded82–8eb78c0). Pivot and iteration
 counts do not depend on load; times are upper bounds. The `--timing` run on a quiet bb2 core
 is queued.
 
@@ -244,37 +244,42 @@ the previous basis's factorization instead of a fresh lift, or certifying with a
 
 **PDHG**, iterations to a certificate passing the exact check at a 0.5% relative gap. The solver
 runs on the LP with line limits tightened by the margin and is certified against the true LP.
-Cap 5000 (50 buses) and 3000 (300 buses). Cells: certified/seeds, then iteration counts.
+Cap 5000 (50 buses) and 3000 (300 buses). Run at 8eb78c0 (primal weight started at PDLP's
+`‖c̃‖/‖b̃‖`). Cells: certified/seeds, then median iterations and range. "fixed weight" is PDLP's
+adaptive steps and restarts with the primal-weight update switched off.
 
-| buses | margin | start | f64, PDLP heuristics | f64, vanilla | fixed point 2^-16 / 2^-32 |
-|---|---|---|---|---|---|
-| 50 | 0.1% | cold | 6/7: 432–2112, median 960 | 6/7: 1440–3376 | 4/7: 1920–2960 |
-| 50 | 0.1% | warm | 6/7: 416–3088, median 648 | 6/7: 1216–4848 | 3/7: 1904–2400 |
-| 50 | 0.2% | cold | 5/7: 528–2096 | 6/7: 1600–3744 | 4/7: 1904–2960 |
-| 50 | 0.2% | warm | 5/7: 560–1344 | 5/7: 1056–3872 | 4/7: 2032–4944 |
-| 50 | 1% | cold | 2/7: 656–848 | 2/7 | 1/7 |
-| 300 | 0.1% | cold | 2/2: 1008, 1232 | 0/2 | 0/2 |
-| 300 | 0.1% | warm | 2/2: 672, 960 | 0/2 | 0/2 |
-| 300 | 1% | cold | 2/2: 1264, 2144 | 0/2 | 0/2 |
+| buses | margin | start | PDLP | PDLP, fixed weight | vanilla | fixed point 2^-16 = 2^-32 |
+|---|---|---|---|---|---|---|
+| 50 | 0.1% | cold | 6/7: 536 (304–912) | 7/7: 544 (304–2224) | 7/7: 1184 (672–3744) | 6/7: 1704 (1280–3296) |
+| 50 | 0.1% | warm | 6/7: 456 (320–912) | 7/7: 512 (336–2848) | 6/7: 1056 (688–1584) | 6/7: 2048 (944–3184) |
+| 50 | 0.2% | cold | 6/7: 536 (304–912) | 7/7: 560 (320–2000) | 7/7: 1184 (672–3584) | 6/7: 2008 (1280–3296) |
+| 50 | 1% | cold | 2/7 | 2/7 | 2/7 | 1/7 |
+| 300 | 0.1% | cold | 3/3: 768 (704–912) | 2/3: 1984, 2272 | 0/3 | 0/3 |
+| 300 | 0.1% | warm | 3/3: 640 (512–800) | 3/3: 1264 (640–1664) | 1/3: 1824 | 0/3 |
+| 300 | 0.2% | cold | 3/3: 768 (768–928) | 3/3: 1984 (1920–2880) | 0/3 | 0/3 |
+| 300 | 1% | cold | 2/3: 1024, 1824 | 0/3 | 0/3 | 0/3 |
 
-The 2^-16 and 2^-32 grids gave identical iteration counts.
+Crossover: at 50 buses the primal-weight update is what stalls seed 0. Ablating each heuristic
+on that seed, only switching the update off let it certify. Holding the weight certifies 7/7.
+At 300 buses the update halves the count, 768 against 1984 cold. Neither setting wins at both
+sizes. The fixed-point grids 2^-16 and 2^-32 gave identical counts throughout.
 
 What the failures are, from the run's own diagnostics (`NoCertificateWithin` carries them):
-* Margins of 0.5% and above mostly fail for a structural reason. Tightening the binding lines
-  raises the tightened optimum by about the margin, so the certified primal is 0.24–0.48% over the
-  optimum before any solver error, and the 0.5% budget is spent.
-* At 0.1–0.2%, 50-bus seed 0 fails with f64 PDLP: the extracted certificate is refused on the gap.
-  It certifies with the vanilla schedule (3040 iterations) and in fixed point (1904–2144). Open:
-  why the adaptive run's iterates stall above the gap there.
+* At 1% margin most seeds fail for a structural reason. Tightening the binding lines raises the
+  tightened optimum by about the margin, so the certified primal is about 0.5% over the optimum
+  before any solver error, and the 0.5% budget is spent.
 * Extraction needed feasibility polishing. Before the room-weighted least-norm correction of the
   equality residual (2c3486f), every 50-bus seed-0 extraction was refused `OutOfBox`: the exact
-  repair put the whole residual on line flows sitting at the tightened limit.
+  repair put the whole residual on line flows sitting at the tightened limit. A polishing pass
+  is kept only if it adds no inequality violation, and the unpolished point is tried second
+  (308b4a7, 4e3a145).
 * The constant-step variants (vanilla, and fixed point with its guaranteed `√(‖Ã‖₁‖Ã‖∞)` step and
-  doubling restarts) finish 3000 iterations at 300 buses with no iterate inside the float gap
-  screen. Their step is 2–4× below the adaptive one.
+  doubling restarts) mostly finish 3000 iterations at 300 buses with no iterate inside the float
+  gap screen. Their step is 2–4× below the adaptive one. Open: a public step schedule for the
+  fixed-point variant that keeps the adaptive rule's speed (for example, a step computed once in
+  the clear from public `A` by the adaptive rule on a public proxy instance).
 
-Warm start helps PDHG less than the simplex: median 648 against 960 at 50 buses, and 672–960
-against 1008–1232 at 300.
+Warm start from the base optimum helps PDHG by 10–20%, against 8–40× for the simplex.
 
 **Where the time goes (Amdahl).** One PDHG iteration costs about 12 µs at 300 buses: 3000
 vanilla iterations ran in 37 ms. The certified PDLP runs took 1.3–5.4 s, so exact extraction
@@ -305,8 +310,8 @@ flops and about 2·nnz·12 bytes (f64 value plus u32 index), plus 5(n + m) vecto
 * At 48-bit comparisons of about 48 AND gates each: 50 buses is 180 comparisons and 169
   truncations, about 8.6k AND gates per iteration. 300 buses is 1060 comparisons and 1001
   truncations, about 51k per iteration.
-* At the measured 1900–3000 fixed-point iterations on 50 buses, that is about 1.6–2.6×10⁷ AND
-  gates. The adaptive heuristics would add secret inner products and a division per step, which is
+* At the measured 1280–3300 fixed-point iterations on 50 buses (median about 1700), that is about
+  1.1–2.8×10⁷ AND gates. The adaptive heuristics would add secret inner products and a division per step, which is
   why the fixed variant drops them.
 * Not built: extraction in MPC. The exact repair and the check are run in the clear here. In the
   dark setting they need either an MPC linear solve or a proof (`lp_bound`) that consumes a
