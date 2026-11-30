@@ -20,6 +20,7 @@ pub struct PiopDescriptor {
     before: Vec<BeforeBound>,
     keccak: Vec<KeccakGkrCall>,
     evals: Vec<EvalCheck>,
+    second: Option<SecondPhase>,
 }
 
 impl PiopDescriptor {
@@ -63,6 +64,38 @@ impl PiopDescriptor {
     /// The polynomial identities checked at a verifier challenge (`Dsig.Ir.EvalCheck`).
     pub fn eval_checks(&self) -> &[EvalCheck] {
         &self.evals
+    }
+
+    /// The columns bound after a challenge (`Dsig.Ir.SecondPhase`), if any.
+    pub fn second_phase(&self) -> Option<&SecondPhase> {
+        self.second.as_ref()
+    }
+
+    /// Whether column `column` of table `table` is a second-phase column.
+    pub fn is_second_phase(&self, table: usize, column: usize) -> bool {
+        self.tables.get(table).and_then(|t| t.columns.get(column)).is_some_and(|c| c.second)
+    }
+}
+
+/// The second phase of a descriptor (`Dsig.Ir.SecondPhase`): committed and public columns whose
+/// values are fixed only after the challenge named `challenge`, which is drawn once every other
+/// column is bound. A second-phase committed column is a function of the challenge in the
+/// statement `piop_sound_phase2` proves; every other column is fixed before it.
+#[derive(Debug)]
+pub struct SecondPhase {
+    challenge: String,
+    columns: Vec<(usize, usize)>,
+}
+
+impl SecondPhase {
+    /// The challenge's name.
+    pub fn challenge(&self) -> &str {
+        &self.challenge
+    }
+
+    /// The `(table, column)` pairs, strictly increasing.
+    pub fn columns(&self) -> &[(usize, usize)] {
+        &self.columns
     }
 }
 
@@ -132,6 +165,7 @@ pub struct Column {
     name: String,
     kind: ColumnKind,
     fill: Fill,
+    second: bool,
 }
 
 #[derive(Debug)]
@@ -148,6 +182,11 @@ impl Column {
 
     pub fn kind(&self) -> ColumnKind {
         self.kind
+    }
+
+    /// Whether the column belongs to the descriptor's [`SecondPhase`].
+    pub fn second_phase(&self) -> bool {
+        self.second
     }
 
     /// Whether this is a preprocessed column holding its row index.

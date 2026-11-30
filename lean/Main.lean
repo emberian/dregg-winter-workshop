@@ -22,6 +22,7 @@ import Dsig.Emit.P256EcdsaDescriptor
 import Dsig.Hypergraph.Artifacts
 import Dsig.Emit.SharedPullRange
 import Dsig.Ir.EvalCheck
+import Dsig.Ir.SecondPhase
 import Dsig.Emit.MlDsa65ResidueDescriptor
 
 open Dsig.Ir
@@ -34,8 +35,8 @@ Writes every Lean-emitted artifact under `WORKSPACE_ROOT/crates` (default: the r
 `lean/` directory belongs to):
 * `dsig-piop/descriptors/<name>.dsig.cbor` for each of `allEmittedDescriptors` and
   `wotsMerkleEmittedDescriptors`, and `eval_product` (`Dsig.Ir.productDescriptor`, the eval-check
-  fixture), and `shared_pull_range` (`Dsig.Emit.SharedPull`, the shared-multiplicity pull
-  fixture);
+  fixture), `shared_pull_range` (`Dsig.Emit.SharedPull`, the shared-multiplicity pull
+  fixture), and `phase2_parity` (`Dsig.Ir.phase2ParityDescriptor`, the second-phase fixture);
 * `dsig-piop/tests/kat/lean_kat.txt`;
 * `dsig-dark-coord/descriptors/clearing_r1cs.dsig.cbor`;
 * `dsig-dark-coord/tests/kat/clearing_r1cs.kat.txt`;
@@ -92,6 +93,9 @@ private def descriptorArtifact (name : String) (desc : CanonicalDescriptor) :
   match validateEvalChecks desc with
   | .error err => throw s!"eval check error in {name}: {err}"
   | .ok () => pure ()
+  match validateSecondPhase desc with
+  | .error err => throw s!"second phase error in {name}: {err}"
+  | .ok () => pure ()
   unless Dcbor.WF (encodeDescriptor desc) do
     throw s!"non-canonical CBOR in {name}"
   unless decodeDescriptorBytes (encodeDescriptorBytes desc) == some desc do
@@ -121,7 +125,8 @@ private def allArtifacts (root : System.FilePath) :
   let mut report : List String := []
   for (name, desc) in allEmittedDescriptors ++ wotsMerkleEmittedDescriptors ++
       [("eval_product", Dsig.Ir.productDescriptor "i"),
-       ("shared_pull_range", Dsig.Emit.SharedPull.sharedPullRangeDescriptor)] do
+       ("shared_pull_range", Dsig.Emit.SharedPull.sharedPullRangeDescriptor),
+       ("phase2_parity", Dsig.Ir.phase2ParityDescriptor)] do
     let (bytes, pin) ← descriptorArtifact name desc
     files := files ++ [(piop / "descriptors" / s!"{name}.dsig.cbor", bytes)]
     report := report ++ [s!"{name}\tcbor_bytes={bytes.size}\tcbor_pin={pin}"]
