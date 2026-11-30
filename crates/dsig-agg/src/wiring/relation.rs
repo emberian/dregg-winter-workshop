@@ -62,7 +62,6 @@ pub(super) struct PermInfo {
 }
 
 /// One byte (8 rows) of the public columns of one table of one permutation.
-#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct PubByte {
     /// Bit `f` is flag column `f` of the table's encoding (on all 8 rows).
@@ -118,7 +117,6 @@ pub(super) struct WiringPub {
 
 impl WiringPub {
     /// Byte `c` of table `side` (`0` input, `1` output) of permutation `p`.
-    #[cfg(test)]
     pub fn byte(&self, side: usize, p: usize, c: usize) -> PubByte {
         let runs = if side == IN { &self.kin } else { &self.kout };
         runs.of(p)

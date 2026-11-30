@@ -53,8 +53,9 @@ use std::sync::OnceLock;
 use dsig_binfield::poly::eq_table;
 use dsig_binfield::{BinExt, BinTranscript};
 use dsig_field::keccak::{RATE, permutations};
-use dsig_field::par;
-use dsig_piop::PiopDescriptor;
+use dsig_field::{Fp, par};
+use dsig_piop::ir::ColumnKind;
+use dsig_piop::{PiopDescriptor, Witness};
 
 mod relation;
 use relation::{KIN_COPY, KIN_IS_CONST, KIN_SPONGE, KOUT_DIGEST, KOUT_IS_ROOT, KOUT_NEXT, NO_BITS, PermInfo, Relation, Run, Runs, WiringPub};
@@ -67,7 +68,8 @@ const STATE_BYTES: usize = 200;
 const LANES: usize = 25;
 const WORDS_PER_STATE: usize = 32;
 const PROTOCOL: &[u8] = b"dsig-agg/wiring/v2";
-const WOTS_MERKLE_CBOR: &[u8] = include_bytes!("../../dsig-piop/descriptors/wots_merkle_wiring.dsig.cbor");
+/// The pinned descriptor bytes.
+pub const WOTS_MERKLE_CBOR: &[u8] = include_bytes!("../../dsig-piop/descriptors/wots_merkle_wiring.dsig.cbor");
 const WOTS_MERKLE_PIN: &str = "ca5a5e1ab4c7806fcba466fc33d40e7da8c22b24d9c44f437bcb06afd5803008";
 
 /// The pinned Lean relation implemented by the layout-specialized GF(2) sumcheck below.
@@ -357,6 +359,50 @@ fn public_columns(calls: &[Call], instances: usize) -> Result<WiringPub, WiringE
     columns.kin.first.push(columns.kin.runs.len() as u32);
     columns.kout.first.push(columns.kout.runs.len() as u32);
     Ok(columns)
+}
+
+/// Public column `col` of table `side` (`0` input, `1` output) at row `r` (`2048 p + 8 c + k`).
+fn public_value(columns: &WiringPub, side: usize, col: &str, r: usize) -> Option<u64> {
+    let (p, c, k) = (r / 2048, (r % 2048) / 8, r % 8);
+    let b = if c < STATE_BYTES && p < columns.perms { columns.byte(side, p, c) } else { relation::PubByte::default() };
+    let flag = |f: u8| u64::from(b.flags >> f & 1);
+    Some(match (side, col) {
+        (0, "is_const") => flag(KIN_IS_CONST),
+        (0, "const") | (1, "root") => u64::from(b.bits >> k & 1),
+        (0, "copy") => flag(KIN_COPY),
+        (0, "copy_src") | (1, "next_id") => u64::from(b.link),
+        (0, "copy_slot") => 8 * u64::from(b.link_byte) + k as u64,
+        (0, "sponge") => flag(KIN_SPONGE),
+        (_, "id") => p as u64,
+        (_, "slot") => (r % 2048) as u64,
+        (1, "digest") => flag(KOUT_DIGEST),
+        (1, "next") => flag(KOUT_NEXT),
+        (1, "is_root") => flag(KOUT_IS_ROOT),
+        _ => return None,
+    })
+}
+
+/// The public columns `calls` fill, row by row, in a witness of [`wots_merkle_descriptor`] whose
+/// committed columns are left unset. The wiring proof never builds them (it reads the run
+/// encoding); they are for evaluating the descriptor itself on a statement.
+pub fn public_witness(calls: &[Call], instances: usize) -> Result<Witness<'static>, WiringError> {
+    let columns = public_columns(calls, instances)?;
+    let d = wots_merkle_descriptor();
+    let mut w = Witness::new(d);
+    for (side, name) in ["kin", "kout"].into_iter().enumerate() {
+        let (_, t) = d.table(name).ok_or(WiringError::TableShape)?;
+        if t.rows() != instances << ROW_VARS {
+            return Err(WiringError::TableShape);
+        }
+        for c in t.columns().iter().filter(|c| c.kind() == ColumnKind::Public) {
+            let values = (0..t.rows())
+                .map(|r| public_value(&columns, side, c.name(), r).map(Fp::new))
+                .collect::<Option<Vec<Fp>>>()
+                .ok_or_else(|| WiringError::Descriptor("a public column the run encoding does not fill".into()))?;
+            w.set(name, c.name(), values).map_err(|_| WiringError::TableShape)?;
+        }
+    }
+    Ok(w)
 }
 
 /// The wiring relation of the pinned descriptor.
@@ -1353,35 +1399,12 @@ mod tests {
         let (calls, trace) = fixture();
         let instances = 128;
         let words = table(&trace, instances);
-        let columns = public_columns(&calls, instances).unwrap();
         let d = wots_merkle_descriptor();
         let rows = instances * 2048;
         let tbit = |hi: usize, r: usize| (words[hi * WORDS_PER_STATE + r / 64] >> (r % 64)) & 1;
         let side_of = |name: &str| usize::from(name == "kout");
-        // Public value of `col` at row `r` of side `side`.
-        let public = |side: usize, col: &str, r: usize| -> u64 {
-            let (p, c, k) = (r / 2048, (r % 2048) / 8, r % 8);
-            let b = if c < STATE_BYTES && p < columns.perms {
-                columns.byte(side, p, c)
-            } else {
-                relation::PubByte::default()
-            };
-            let flag = |f: u8| (b.flags >> f & 1) as u64;
-            match (side, col) {
-                (0, "is_const") => flag(KIN_IS_CONST),
-                (0, "const") | (1, "root") => (b.bits >> k & 1) as u64,
-                (0, "copy") => flag(KIN_COPY),
-                (0, "copy_src") | (1, "next_id") => b.link as u64,
-                (0, "copy_slot") => 8 * b.link_byte as u64 + k as u64,
-                (0, "sponge") => flag(KIN_SPONGE),
-                (_, "id") => p as u64,
-                (_, "slot") => (r % 2048) as u64,
-                (1, "digest") => flag(KOUT_DIGEST),
-                (1, "next") => flag(KOUT_NEXT),
-                (1, "is_root") => flag(KOUT_IS_ROOT),
-                _ => panic!("unknown public column {col}"),
-            }
-        };
+        let pw = public_witness(&calls, instances).unwrap();
+        let public = |side: usize, col: &str, r: usize| pw.get(["kin", "kout"][side], col).unwrap()[r].value();
         // Honest auxiliaries: `prev` is the previous output on continuation rows, `block` the
         // constant, the copied digest bit, or what makes the row's input bit come out.
         let prev = |r: usize| if public(0, "sponge", r) == 1 { tbit(instances + r / 2048 - 1, r % 2048) } else { 0 };
