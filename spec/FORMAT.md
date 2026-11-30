@@ -1,7 +1,7 @@
 # Canonical S-expression interchange format
 
-One format is shared by the HOL4 exporter (`hol4/`), the Lean port (`lean/PanZk/`) and the Rust
-compiler (`crates/panzk-compiler`). HOL4 is the source of truth: every vector file in `vectors/`
+One format is shared by the HOL4 exporter (`hol4/`), the Lean port (`lean/PanZk/`) and the Lean
+emitters (`panzk-emit`, `panzk-zkvm-emit`), which read programs and states in it. HOL4 is the source of truth: every vector file in `vectors/`
 is printed by HOL4 from terms it evaluated with the upstream CakeML Pancake definitions.
 
 ## Lexical layer
