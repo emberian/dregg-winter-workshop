@@ -55,6 +55,58 @@ What `lean/PanZk/HolMeta` proves about the OpenTheory checker in
 - Not covered: type definitions. An export that records one is refused
   (`prove_base_assums` is, for its `itself` type).
 
+## Streaming and the shared store
+
+- `checkLines`/`checkFile` (Stream): one line is lexed and run at a time;
+  neither the article's text nor its token list is kept. `checkLines_ok`:
+  on the lines of a text it accepts with a report exactly when `checkText`
+  accepts the text with that report (the two can reject with different
+  messages). `panzk-art` uses `checkFile`; `--whole` keeps the old path.
+  `remove` already erases dictionary entries. The store's intern tables
+  still keep every term the article ever built, so memory is bounded by
+  the terms built, not by the live dictionary.
+- Why the link check ran out of memory: `eraseTm` copies a constant's
+  whole right-hand side, and a defined type's predicate, at every
+  occurrence, as a tree. An article's terms are small DAGs (at most about
+  2,200 distinct term nodes reachable from the exports of one Pancake
+  article; at most about 2.4 million nodes as trees, not counting types)
+  but the provenance copies nest.
+- `linkFast` (LinkFast, LinkFastCheck): every export is re-interned into one
+  store shared by all articles, memoised by the article's own ids
+  (`xTm_ok`, `xF_ok`). There equal erasures are equal ids (`id_eq_iff`).
+  The checks of `linkValidate` run on ids, with earlier exports looked up
+  by the id of their conclusion. `linkFast_sound`: when it returns a
+  definition list `Lx` and open axioms `u`, `linkValidate (eL Lx)` returns
+  `u`'s axioms, so `linked_validated` applies; `linkFast_bool` is
+  `linked_bool` for it. It is not complete for one case that `linkValidate`
+  accepts: a constant defined under a base constant's name at a type the
+  base constant cannot have (tests/base_name_definitions_link.sh).
+
+## Type definitions in linking (open, design)
+
+Every Pancake article defines datatypes, so the verified link check
+refuses the Pancake closure at `defOkB` whatever its memory. Two gaps:
+
+1. An export that records a type definition: its sequents mention the
+   predicate as a term, which relabeling changes, and inside the type's
+   provenance, which it does not. When the predicate mentions an imported
+   constant the two readings can differ.
+2. An imported type: a later article has `num` as an undefined operator,
+   the defining article has it with its predicate, so their sequents
+   never compare equal, and every axiom about an imported type stays open.
+
+Relabeling types syntactically, as constants are, does not keep
+derivability: it can merge two variables of the same name whose types
+differed only in provenance, and `absThm`'s freshness condition then
+fails. The design that avoids this is semantic: choose the base so that
+an imported constant is read as the denotation of its definition and an
+imported type operator as its defined subset, and show that a term and
+its relabeling denote alike in that model. Checked theorems are true
+there by `checkText_tdModel_axs` without relabeling any derivation, and
+an axiom is covered by an export whose relabeled sequent is the same.
+The base has to be coherent under type instantiation, and it is built by
+recursion along the definition list. Not started.
+
 ## The base
 
 - `primPat` (Check) gives the base constants (`=`, `T`, `F`, `~`, `/\`,
