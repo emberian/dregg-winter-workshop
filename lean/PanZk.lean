@@ -1,4 +1,5 @@
 import PanZk.OpenTheory.Check
+import PanZk.OpenTheory.Stream
 import PanZk.OpenTheory.Tooth
 import PanZk.HolMeta.Intern
 import PanZk.HolMeta.Sem
