@@ -64,8 +64,9 @@ theorem sum_map_mul_right (L : List F) (g : F → Nat) (k : Nat) :
 accepts, any first-phase public and committed columns `pub`, `C1` (fixed before the challenge),
 any second-phase public columns `pub2` and committed columns `C2` (functions of the challenge)
 and any prover `P`: the runs on `1 + numChallenges d` challenges from `S` that accept with every
-claim holding on the merged columns number at most `piopErr d · |S|^(n+1) / |S|` plus `|S|^(n+1)`
-for each challenge `c ∈ S` at which `SatAt d pub pub2 C1 C2 c` holds. -/
+claim holding on the merged columns number at most `piopErr d · |S|^n` plus `|S|^n` for each
+challenge `c ∈ S` at which `SatAt d pub pub2 C1 C2 c` holds (`n = numChallenges d`; the statement
+bounds that count times `|S|`). -/
 theorem piop_sound_phase2 (hι : FpHom ι) (hval : validateDescriptor d = .ok ()) (S : List F)
     (hS : S.Nodup) (pub C1 : TableAssignment) (pub2 C2 : F → TableAssignment) :
     ((tuples S (numChallenges d + 1)).filter (RunGood2 ι P d pub C1 pub2 C2)).length * S.length
