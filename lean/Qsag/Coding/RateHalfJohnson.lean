@@ -278,7 +278,7 @@ theorem check_queries (w : Witness) (h : check w = true) {I : Type} [DecidableEq
 /-! ## The rate-1/2 table -/
 
 /-- The certified rate-1/2 Stage-0 witness for `2^logCells` cells. -/
-def table (logCells : Nat) : Witness :=
+@[expose] def table (logCells : Nat) : Witness :=
   match logCells with
   | 16 => ⟨16, 5848, [(5795, 70, 1166), (11588, 40, 675), (23173, 27, 609), (46344, 27, 519)], 54, 527⟩
   | 17 => ⟨17, 5848, [(5795, 70, 1166), (11588, 40, 675), (23173, 27, 609), (46344, 27, 519), (92685, 22, 570)], 54, 528⟩
@@ -300,7 +300,7 @@ theorem table_certified :
   decide +kernel
 
 /-- Stage-0 query budget of the certified table. -/
-def queries (logCells : Nat) : Nat := (table logCells).queries
+@[expose] def queries (logCells : Nat) : Nat := (table logCells).queries
 
 theorem queries_table :
     (List.range 13).map (fun i => queries (16 + i)) =
