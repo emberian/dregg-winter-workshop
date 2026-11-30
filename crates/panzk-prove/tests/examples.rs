@@ -302,8 +302,9 @@ fn the_fixed_columns_are_the_bits_of_the_row() {
     }
 }
 
-/// A file without a line for a column the descriptor commits is refused, and so is a header whose
-/// counts overflow or whose row count is not the gate table's.
+/// A file without a line for a column the descriptor commits is refused, and so are a short line,
+/// a line for a preprocessed column, and a header whose counts overflow or whose row count is not
+/// the gate table's.
 #[test]
 fn incomplete_files_and_bad_headers_are_refused() {
     let e = &examples()[0];
@@ -323,6 +324,28 @@ fn incomplete_files_and_bad_headers_are_refused() {
         Err(ColumnsError::Witness(WitnessError::Missing { column, .. })) if column == "o0"
     ));
     assert!(parse_columns("rows 0 gates 0 ports 9223372036854775808\n").is_err());
+    let mut c = columns(e);
+    c.committed[0].values.pop();
+    assert!(matches!(
+        witness(&desc, &c),
+        Err(ColumnsError::Witness(WitnessError::WrongLength { .. }))
+    ));
+    for (table, column) in [(RANGE_TABLE, "v"), ("w", "idx")] {
+        let mut c = columns(e);
+        let rows = desc.table(table).unwrap().1.rows();
+        c.committed.push(Column {
+            table: table.into(),
+            column: column.into(),
+            values: (0..rows as u64).collect(),
+        });
+        assert!(
+            matches!(
+                witness(&desc, &c),
+                Err(ColumnsError::Witness(WitnessError::NotAssignable { .. }))
+            ),
+            "{table}.{column}"
+        );
+    }
     let mut c = columns(e);
     c.rows *= 2;
     assert!(matches!(
