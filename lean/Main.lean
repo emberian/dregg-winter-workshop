@@ -8,6 +8,7 @@ import Dsig.ZkStripe.CallTree
 import Dsig.Emit.CertDescriptors
 import Dsig.Emit.NfaSpec
 import Dsig.Emit.DatalogDescriptor
+import Dsig.Emit.FarkasSpec
 import Dsig.Emit.CertLpDescriptors
 import Dsig.Emit.RealCryptoDescriptors
 import Dsig.Emit.Aes128GcmDescriptor
@@ -43,6 +44,7 @@ Writes every Lean-emitted artifact under `WORKSPACE_ROOT/crates` (default: the r
 * for each of `Dsig.Emit.Datalog.datalogFixtures`: `dsig-certs/descriptors/<name>.dsig.cbor` and
   `dsig-certs/tests/kat/<name>.{dl,dlprog,kat.txt}` (the program, its manifest and the canonical
   witness);
+* `dsig-certs/tests/kat/farkas_r8_v3.kat.txt` (`Dsig.Emit.Certs.farkasKatLines`);
 * `dsig-realcrypto/descriptors/<name>.dsig.cbor` for each of
   `Dsig.Emit.RealCrypto.realCryptoEmittedDescriptors`,
   `Dsig.Emit.Aes128Gcm.aes128GcmEmittedDescriptors`, `Dsig.Emit.P256.p256EmittedDescriptors` and
@@ -57,7 +59,8 @@ Writes every Lean-emitted artifact under `WORKSPACE_ROOT/crates` (default: the r
 `dsig-emit nfa SPEC OUT` instead compiles one user NFA spec (see `Dsig.Emit.NfaSpec`).
 `dsig-emit datalog SPEC OUT` compiles one `.dl` program (see `Dsig.Emit.DatalogDescriptor`),
 writing the descriptor to `OUT` and the program manifest the Rust witness builder reads to
-`OUT.dlprog`, and printing both pins.
+`OUT.dlprog`, and printing both pins. `dsig-emit farkas SPEC OUT` compiles the dimensions of a
+Farkas certificate (see `Dsig.Emit.FarkasSpec`).
 
 With `--check` nothing is written: the files on disk must be byte-identical to what would be
 emitted, otherwise the exit code is `1`. -/
@@ -178,6 +181,8 @@ private def allArtifacts (root : System.FilePath) :
       (kdir / s!"{name}.dl", text.toUTF8), (kdir / s!"{name}.dlprog", spec.manifest.toUTF8),
       (kdir / s!"{name}.kat.txt", (Kat.renderLines kat).toUTF8)]
     report := report ++ [s!"{name}\tcbor_bytes={bytes.size}\tcbor_pin={pin}\tmanifest_pin={spec.manifestPin}"]
+  files := files ++ [(certs / "tests" / "kat" / "farkas_r8_v3.kat.txt",
+    (Kat.renderLines Dsig.Emit.Certs.farkasKatLines).toUTF8)]
   let realcrypto := root / "crates" / "dsig-realcrypto"
   for (name, desc) in Dsig.Emit.RealCrypto.realCryptoEmittedDescriptors ++
       Dsig.Emit.Aes128Gcm.aes128GcmEmittedDescriptors ++ Dsig.Emit.P256.p256EmittedDescriptors ++
@@ -261,11 +266,31 @@ private def emitDatalogSpec (spec out : System.FilePath) : IO UInt32 := do
       IO.println s!"{out}\tcbor_bytes={bytes.size}\tcbor_pin={pin}\tmanifest_pin={s.manifestPin}"
       return 0
 
+/-- `dsig-emit farkas SPEC OUT`: compile the dimensions in a Farkas spec
+(`Dsig.Emit.Certs.parseFarkasSpec`) with `compileFarkasDescriptor`, write the descriptor to `OUT`,
+and print its size and pin. -/
+private def emitFarkasSpec (spec out : System.FilePath) : IO UInt32 := do
+  match Dsig.Emit.Certs.parseFarkasSpec (← IO.FS.readFile spec) with
+  | .error err =>
+    IO.eprintln s!"dsig-emit farkas: {spec}: {err}"
+    return 1
+  | .ok s =>
+    match descriptorArtifact "farkas_spec" s.descriptor with
+    | .error err =>
+      IO.eprintln s!"dsig-emit farkas: {err}"
+      return 1
+    | .ok (bytes, pin) =>
+      IO.FS.writeBinFile out bytes
+      IO.println s!"{out}\tcbor_bytes={bytes.size}\tcbor_pin={pin}"
+      return 0
+
 def main (args : List String) : IO UInt32 := do
   if let "nfa" :: spec :: out :: _ := args then
     return ← emitNfaSpec spec out
   if let "datalog" :: spec :: out :: _ := args then
     return ← emitDatalogSpec spec out
+  if let "farkas" :: spec :: out :: _ := args then
+    return ← emitFarkasSpec spec out
   let check := args.contains "--check"
   let root ← resolveRoot (args.filter (· != "--check"))
   match allArtifacts root with
