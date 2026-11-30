@@ -159,33 +159,47 @@ pub fn gemm2_nt(x: &[u64], a: &[u64], x2: &[u64], b: &[u64], t: usize, k: usize,
         o
     };
     let (xt, x2t) = (transpose(x), transpose(x2));
+    // A block of NB weight rows is produced together, one KC-column slice at a time, so the slice of the
+    // activations (KC x tp x 16 bytes) stays in cache for all NB rows instead of being re-read for each row.
     const NB: usize = 16;
+    const KC: usize = 512;
     let blocks = par_map(n.div_ceil(NB), |cb| {
         let (n0, n1) = (cb * NB, ((cb + 1) * NB).min(n));
-        let mut out = vec![0u64; t * (n1 - n0)];
-        for j in n0..n1 {
-            let (ar, br) = (&a[j * k..(j + 1) * k], &b[j * k..(j + 1) * k]);
-            for r0 in (0..tp).step_by(TB) {
-                let mut res = [0u64; TB];
-                let mut c0 = 0;
-                while c0 < k {
-                    let c1 = (c0 + 16).min(k);
-                    let mut acc = [0u128; TB];
-                    for c in c0..c1 {
-                        let (av, bv) = (ar[c] as u128, br[c] as u128);
-                        let (xs, x2s) = (&xt[c * tp + r0..c * tp + r0 + TB], &x2t[c * tp + r0..c * tp + r0 + TB]);
-                        for q in 0..TB {
-                            acc[q] += xs[q] as u128 * av + x2s[q] as u128 * bv;
+        let nb = n1 - n0;
+        let mut res = vec![0u64; nb * tp];
+        for k0 in (0..k).step_by(KC) {
+            let k1 = (k0 + KC).min(k);
+            for jj in 0..nb {
+                let j = n0 + jj;
+                let (ar, br) = (&a[j * k..(j + 1) * k], &b[j * k..(j + 1) * k]);
+                for r0 in (0..tp).step_by(TB) {
+                    let mut part = [0u64; TB];
+                    let mut c0 = k0;
+                    while c0 < k1 {
+                        let c1 = (c0 + 16).min(k1);
+                        let mut acc = [0u128; TB];
+                        for c in c0..c1 {
+                            let (av, bv) = (ar[c] as u128, br[c] as u128);
+                            let (xs, x2s) = (&xt[c * tp + r0..c * tp + r0 + TB], &x2t[c * tp + r0..c * tp + r0 + TB]);
+                            for q in 0..TB {
+                                acc[q] += xs[q] as u128 * av + x2s[q] as u128 * bv;
+                            }
                         }
+                        for q in 0..TB {
+                            part[q] = fp61_add(part[q], fp61_reduce128(acc[q]));
+                        }
+                        c0 = c1;
                     }
                     for q in 0..TB {
-                        res[q] = fp61_add(res[q], fp61_reduce128(acc[q]));
+                        res[jj * tp + r0 + q] = fp61_add(res[jj * tp + r0 + q], part[q]);
                     }
-                    c0 = c1;
                 }
-                for q in 0..TB.min(t.saturating_sub(r0)) {
-                    out[(r0 + q) * (n1 - n0) + (j - n0)] = res[q];
-                }
+            }
+        }
+        let mut out = vec![0u64; t * nb];
+        for jj in 0..nb {
+            for r in 0..t {
+                out[r * nb + jj] = res[jj * tp + r];
             }
         }
         out
@@ -506,7 +520,8 @@ mod tests {
     #[test]
     fn gemm2_nt_matches_entrywise_products_for_a_ragged_token_count() {
         // t = 5 is not a multiple of the token block; compare with one fp61_mul per term.
-        let (t, k, n) = (5, 37, 18);
+        // k > KC exercises the column slices, n > NB the row blocks.
+        let (t, k, n) = (5, 1100, 18);
         let mut st = Stream::new(&seeded(4), "test/g", 0);
         let (x, x2, a, b) = (st.fps(t * k), st.fps(t * k), st.fps(n * k), st.fps(n * k));
         let y = gemm2_nt(&x, &a, &x2, &b, t, k, n);
