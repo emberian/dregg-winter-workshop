@@ -22,6 +22,9 @@ pub struct Plan {
     pub regime: Regime,
     pub log_domain0: usize,
     pub folds: &'static [usize],
+    /// Proof-of-work bits on every query challenge
+    /// ([`crate::schedule::Schedule::from_plan_grinding`]).
+    pub grind_bits: usize,
 }
 
 /// One shipped pair plan (zero knowledge): round-0 fold `k0`, then the folds of the stacked
@@ -33,6 +36,9 @@ pub struct PairPlan {
     pub log_domain0: usize,
     pub k0: usize,
     pub g_folds: &'static [usize],
+    /// Proof-of-work bits on every query challenge
+    /// ([`crate::schedule::PairSchedule::with_grinding`]).
+    pub grind_bits: usize,
 }
 
 pub fn plan(num_vars: usize, zk: bool) -> Option<&'static Plan> {
@@ -105,78 +111,78 @@ pub fn pair_plan(num_vars: usize) -> Option<&'static PairPlan> {
 // n = 30, zk = false: 2590904 -> 2394916 bytes (bound), UniqueDecoding
 // n = 30, zk = true: 2868104 -> 2524034 bytes (bound), UniqueDecoding
 pub const PLANS: &[Plan] = &[
-    Plan { num_vars: 7, zk: false, regime: Regime::UniqueDecoding, log_domain0: 8, folds: &[5] },
-    Plan { num_vars: 8, zk: false, regime: Regime::UniqueDecoding, log_domain0: 9, folds: &[6] },
-    Plan { num_vars: 8, zk: true, regime: Regime::JohnsonLinear, log_domain0: 15, folds: &[3, 2] },
-    Plan { num_vars: 9, zk: false, regime: Regime::UniqueDecoding, log_domain0: 10, folds: &[7] },
-    Plan { num_vars: 9, zk: true, regime: Regime::JohnsonLinear, log_domain0: 15, folds: &[3, 2] },
-    Plan { num_vars: 10, zk: false, regime: Regime::UniqueDecoding, log_domain0: 11, folds: &[7] },
-    Plan { num_vars: 10, zk: true, regime: Regime::JohnsonLinear, log_domain0: 15, folds: &[3, 2] },
-    Plan { num_vars: 11, zk: false, regime: Regime::UniqueDecoding, log_domain0: 12, folds: &[7] },
-    Plan { num_vars: 11, zk: true, regime: Regime::JohnsonLinear, log_domain0: 15, folds: &[3, 3] },
-    Plan { num_vars: 12, zk: false, regime: Regime::UniqueDecoding, log_domain0: 13, folds: &[7] },
-    Plan { num_vars: 12, zk: true, regime: Regime::JohnsonLinear, log_domain0: 15, folds: &[3, 3] },
-    Plan { num_vars: 13, zk: false, regime: Regime::UniqueDecoding, log_domain0: 14, folds: &[7] },
-    Plan { num_vars: 13, zk: true, regime: Regime::JohnsonLinear, log_domain0: 16, folds: &[4, 2] },
-    Plan { num_vars: 14, zk: false, regime: Regime::JohnsonLinear, log_domain0: 15, folds: &[4, 2] },
-    Plan { num_vars: 14, zk: true, regime: Regime::JohnsonLinear, log_domain0: 16, folds: &[4, 3] },
-    Plan { num_vars: 15, zk: false, regime: Regime::JohnsonLinear, log_domain0: 16, folds: &[4, 3] },
-    Plan { num_vars: 15, zk: true, regime: Regime::JohnsonLinear, log_domain0: 17, folds: &[4, 4] },
-    Plan { num_vars: 16, zk: false, regime: Regime::JohnsonLinear, log_domain0: 17, folds: &[5, 3] },
-    Plan { num_vars: 16, zk: true, regime: Regime::JohnsonLinear, log_domain0: 18, folds: &[4, 3, 2] },
-    Plan { num_vars: 17, zk: false, regime: Regime::JohnsonLinear, log_domain0: 18, folds: &[4, 3, 2] },
-    Plan { num_vars: 17, zk: true, regime: Regime::JohnsonLinear, log_domain0: 18, folds: &[4, 3, 3] },
-    Plan { num_vars: 18, zk: false, regime: Regime::JohnsonLinear, log_domain0: 19, folds: &[4, 3, 3] },
-    Plan { num_vars: 18, zk: true, regime: Regime::JohnsonLinear, log_domain0: 19, folds: &[4, 3, 4] },
-    Plan { num_vars: 19, zk: false, regime: Regime::JohnsonLinear, log_domain0: 20, folds: &[5, 3, 3] },
-    Plan { num_vars: 19, zk: true, regime: Regime::JohnsonLinear, log_domain0: 20, folds: &[4, 3, 3, 2] },
-    Plan { num_vars: 20, zk: false, regime: Regime::JohnsonLinear, log_domain0: 21, folds: &[5, 3, 4] },
-    Plan { num_vars: 20, zk: true, regime: Regime::JohnsonLinear, log_domain0: 21, folds: &[4, 3, 3, 3] },
-    Plan { num_vars: 21, zk: false, regime: Regime::JohnsonLinear, log_domain0: 22, folds: &[5, 4, 4] },
-    Plan { num_vars: 21, zk: true, regime: Regime::JohnsonLinear, log_domain0: 22, folds: &[5, 3, 3, 3] },
-    Plan { num_vars: 22, zk: false, regime: Regime::JohnsonLinear, log_domain0: 23, folds: &[5, 3, 3, 3] },
-    Plan { num_vars: 22, zk: true, regime: Regime::JohnsonLinear, log_domain0: 23, folds: &[5, 3, 4, 3] },
-    Plan { num_vars: 23, zk: false, regime: Regime::JohnsonLinear, log_domain0: 24, folds: &[5, 4, 3, 3] },
-    Plan { num_vars: 23, zk: true, regime: Regime::JohnsonLinear, log_domain0: 24, folds: &[5, 4, 4, 3] },
-    Plan { num_vars: 24, zk: false, regime: Regime::JohnsonLinear, log_domain0: 25, folds: &[5, 3, 4, 4] },
-    Plan { num_vars: 24, zk: true, regime: Regime::JohnsonLinear, log_domain0: 25, folds: &[5, 4, 4, 4] },
-    Plan { num_vars: 25, zk: false, regime: Regime::JohnsonLinear, log_domain0: 26, folds: &[5, 3, 3, 3, 3] },
-    Plan { num_vars: 25, zk: true, regime: Regime::JohnsonLinear, log_domain0: 26, folds: &[5, 3, 3, 3, 4] },
-    Plan { num_vars: 26, zk: false, regime: Regime::JohnsonLinear, log_domain0: 27, folds: &[5, 3, 3, 2, 2, 3] },
-    Plan { num_vars: 26, zk: true, regime: Regime::JohnsonLinear, log_domain0: 27, folds: &[5, 3, 3, 2, 2, 4] },
-    Plan { num_vars: 27, zk: false, regime: Regime::JohnsonLinear, log_domain0: 28, folds: &[5, 3, 2, 2, 2, 5] },
-    Plan { num_vars: 27, zk: true, regime: Regime::JohnsonLinear, log_domain0: 28, folds: &[5, 3, 2, 2, 2, 6] },
-    Plan { num_vars: 28, zk: false, regime: Regime::JohnsonLinear, log_domain0: 29, folds: &[4, 3, 2, 2, 2, 7] },
-    Plan { num_vars: 28, zk: true, regime: Regime::UniqueDecoding, log_domain0: 29, folds: &[5, 4, 4, 4, 4] },
-    Plan { num_vars: 29, zk: false, regime: Regime::UniqueDecoding, log_domain0: 30, folds: &[5, 4, 4, 4, 4] },
-    Plan { num_vars: 29, zk: true, regime: Regime::UniqueDecoding, log_domain0: 30, folds: &[6, 4, 4, 4, 4] },
-    Plan { num_vars: 30, zk: false, regime: Regime::UniqueDecoding, log_domain0: 31, folds: &[6, 4, 4, 4, 4] },
-    Plan { num_vars: 30, zk: true, regime: Regime::UniqueDecoding, log_domain0: 31, folds: &[5, 3, 4, 3, 4, 4] },
+    Plan { num_vars: 7, zk: false, regime: Regime::UniqueDecoding, log_domain0: 8, folds: &[5], grind_bits: 0 },
+    Plan { num_vars: 8, zk: false, regime: Regime::UniqueDecoding, log_domain0: 9, folds: &[6], grind_bits: 0 },
+    Plan { num_vars: 8, zk: true, regime: Regime::JohnsonLinear, log_domain0: 15, folds: &[3, 2], grind_bits: 0 },
+    Plan { num_vars: 9, zk: false, regime: Regime::UniqueDecoding, log_domain0: 10, folds: &[7], grind_bits: 0 },
+    Plan { num_vars: 9, zk: true, regime: Regime::JohnsonLinear, log_domain0: 15, folds: &[3, 2], grind_bits: 0 },
+    Plan { num_vars: 10, zk: false, regime: Regime::UniqueDecoding, log_domain0: 11, folds: &[7], grind_bits: 0 },
+    Plan { num_vars: 10, zk: true, regime: Regime::JohnsonLinear, log_domain0: 15, folds: &[3, 2], grind_bits: 0 },
+    Plan { num_vars: 11, zk: false, regime: Regime::UniqueDecoding, log_domain0: 12, folds: &[7], grind_bits: 0 },
+    Plan { num_vars: 11, zk: true, regime: Regime::JohnsonLinear, log_domain0: 15, folds: &[3, 3], grind_bits: 0 },
+    Plan { num_vars: 12, zk: false, regime: Regime::UniqueDecoding, log_domain0: 13, folds: &[7], grind_bits: 0 },
+    Plan { num_vars: 12, zk: true, regime: Regime::JohnsonLinear, log_domain0: 15, folds: &[3, 3], grind_bits: 0 },
+    Plan { num_vars: 13, zk: false, regime: Regime::UniqueDecoding, log_domain0: 14, folds: &[7], grind_bits: 0 },
+    Plan { num_vars: 13, zk: true, regime: Regime::JohnsonLinear, log_domain0: 16, folds: &[4, 2], grind_bits: 0 },
+    Plan { num_vars: 14, zk: false, regime: Regime::JohnsonLinear, log_domain0: 15, folds: &[4, 2], grind_bits: 0 },
+    Plan { num_vars: 14, zk: true, regime: Regime::JohnsonLinear, log_domain0: 16, folds: &[4, 3], grind_bits: 0 },
+    Plan { num_vars: 15, zk: false, regime: Regime::JohnsonLinear, log_domain0: 16, folds: &[4, 3], grind_bits: 0 },
+    Plan { num_vars: 15, zk: true, regime: Regime::JohnsonLinear, log_domain0: 17, folds: &[4, 4], grind_bits: 0 },
+    Plan { num_vars: 16, zk: false, regime: Regime::JohnsonLinear, log_domain0: 17, folds: &[5, 3], grind_bits: 0 },
+    Plan { num_vars: 16, zk: true, regime: Regime::JohnsonLinear, log_domain0: 18, folds: &[4, 3, 2], grind_bits: 0 },
+    Plan { num_vars: 17, zk: false, regime: Regime::JohnsonLinear, log_domain0: 18, folds: &[4, 3, 2], grind_bits: 0 },
+    Plan { num_vars: 17, zk: true, regime: Regime::JohnsonLinear, log_domain0: 18, folds: &[4, 3, 3], grind_bits: 0 },
+    Plan { num_vars: 18, zk: false, regime: Regime::JohnsonLinear, log_domain0: 19, folds: &[4, 3, 3], grind_bits: 0 },
+    Plan { num_vars: 18, zk: true, regime: Regime::JohnsonLinear, log_domain0: 19, folds: &[4, 3, 4], grind_bits: 0 },
+    Plan { num_vars: 19, zk: false, regime: Regime::JohnsonLinear, log_domain0: 20, folds: &[5, 3, 3], grind_bits: 0 },
+    Plan { num_vars: 19, zk: true, regime: Regime::JohnsonLinear, log_domain0: 20, folds: &[4, 3, 3, 2], grind_bits: 0 },
+    Plan { num_vars: 20, zk: false, regime: Regime::JohnsonLinear, log_domain0: 21, folds: &[5, 3, 4], grind_bits: 0 },
+    Plan { num_vars: 20, zk: true, regime: Regime::JohnsonLinear, log_domain0: 21, folds: &[4, 3, 3, 3], grind_bits: 0 },
+    Plan { num_vars: 21, zk: false, regime: Regime::JohnsonLinear, log_domain0: 22, folds: &[5, 4, 4], grind_bits: 0 },
+    Plan { num_vars: 21, zk: true, regime: Regime::JohnsonLinear, log_domain0: 22, folds: &[5, 3, 3, 3], grind_bits: 0 },
+    Plan { num_vars: 22, zk: false, regime: Regime::JohnsonLinear, log_domain0: 23, folds: &[5, 3, 3, 3], grind_bits: 0 },
+    Plan { num_vars: 22, zk: true, regime: Regime::JohnsonLinear, log_domain0: 23, folds: &[5, 3, 4, 3], grind_bits: 0 },
+    Plan { num_vars: 23, zk: false, regime: Regime::JohnsonLinear, log_domain0: 24, folds: &[5, 4, 3, 3], grind_bits: 0 },
+    Plan { num_vars: 23, zk: true, regime: Regime::JohnsonLinear, log_domain0: 24, folds: &[5, 4, 4, 3], grind_bits: 0 },
+    Plan { num_vars: 24, zk: false, regime: Regime::JohnsonLinear, log_domain0: 25, folds: &[5, 3, 4, 4], grind_bits: 0 },
+    Plan { num_vars: 24, zk: true, regime: Regime::JohnsonLinear, log_domain0: 25, folds: &[5, 4, 4, 4], grind_bits: 0 },
+    Plan { num_vars: 25, zk: false, regime: Regime::JohnsonLinear, log_domain0: 26, folds: &[5, 3, 3, 3, 3], grind_bits: 0 },
+    Plan { num_vars: 25, zk: true, regime: Regime::JohnsonLinear, log_domain0: 26, folds: &[5, 3, 3, 3, 4], grind_bits: 0 },
+    Plan { num_vars: 26, zk: false, regime: Regime::JohnsonLinear, log_domain0: 27, folds: &[5, 3, 3, 2, 2, 3], grind_bits: 0 },
+    Plan { num_vars: 26, zk: true, regime: Regime::JohnsonLinear, log_domain0: 27, folds: &[5, 3, 3, 2, 2, 4], grind_bits: 0 },
+    Plan { num_vars: 27, zk: false, regime: Regime::JohnsonLinear, log_domain0: 28, folds: &[5, 3, 2, 2, 2, 5], grind_bits: 0 },
+    Plan { num_vars: 27, zk: true, regime: Regime::JohnsonLinear, log_domain0: 28, folds: &[5, 3, 2, 2, 2, 6], grind_bits: 0 },
+    Plan { num_vars: 28, zk: false, regime: Regime::JohnsonLinear, log_domain0: 29, folds: &[4, 3, 2, 2, 2, 7], grind_bits: 0 },
+    Plan { num_vars: 28, zk: true, regime: Regime::UniqueDecoding, log_domain0: 29, folds: &[5, 4, 4, 4, 4], grind_bits: 0 },
+    Plan { num_vars: 29, zk: false, regime: Regime::UniqueDecoding, log_domain0: 30, folds: &[5, 4, 4, 4, 4], grind_bits: 0 },
+    Plan { num_vars: 29, zk: true, regime: Regime::UniqueDecoding, log_domain0: 30, folds: &[6, 4, 4, 4, 4], grind_bits: 0 },
+    Plan { num_vars: 30, zk: false, regime: Regime::UniqueDecoding, log_domain0: 31, folds: &[6, 4, 4, 4, 4], grind_bits: 0 },
+    Plan { num_vars: 30, zk: true, regime: Regime::UniqueDecoding, log_domain0: 31, folds: &[5, 3, 4, 3, 4, 4], grind_bits: 0 },
 ];
 pub const PAIR_PLANS: &[PairPlan] = &[
-    PairPlan { num_vars: 8, regime: Regime::JohnsonLinear, log_domain0: 15, k0: 3, g_folds: &[3] }, // 141544 bytes (bound), two singles 162884
-    PairPlan { num_vars: 9, regime: Regime::JohnsonLinear, log_domain0: 15, k0: 3, g_folds: &[3] }, // 150812 bytes (bound), two singles 171940
-    PairPlan { num_vars: 10, regime: Regime::JohnsonLinear, log_domain0: 15, k0: 3, g_folds: &[3] }, // 165492 bytes (bound), two singles 187860
-    PairPlan { num_vars: 11, regime: Regime::JohnsonLinear, log_domain0: 15, k0: 3, g_folds: &[2, 2] }, // 212584 bytes (bound), two singles 232404
-    PairPlan { num_vars: 12, regime: Regime::JohnsonLinear, log_domain0: 15, k0: 3, g_folds: &[2, 2] }, // 257726 bytes (bound), two singles 282188
-    PairPlan { num_vars: 13, regime: Regime::JohnsonLinear, log_domain0: 16, k0: 4, g_folds: &[3] }, // 254478 bytes (bound), two singles 284748
-    PairPlan { num_vars: 14, regime: Regime::JohnsonLinear, log_domain0: 16, k0: 3, g_folds: &[3, 2] }, // 377450 bytes (bound), two singles 402868
-    PairPlan { num_vars: 15, regime: Regime::JohnsonLinear, log_domain0: 17, k0: 4, g_folds: &[3, 2] }, // 397014 bytes (bound), two singles 472048
-    PairPlan { num_vars: 16, regime: Regime::JohnsonLinear, log_domain0: 18, k0: 4, g_folds: &[3, 3] }, // 433934 bytes (bound), two singles 521660
-    PairPlan { num_vars: 17, regime: Regime::JohnsonLinear, log_domain0: 18, k0: 4, g_folds: &[3, 4] }, // 749494 bytes (bound), two singles 834140
-    PairPlan { num_vars: 18, regime: Regime::JohnsonLinear, log_domain0: 19, k0: 4, g_folds: &[3, 3, 2] }, // 808250 bytes (bound), two singles 936780
-    PairPlan { num_vars: 19, regime: Regime::JohnsonLinear, log_domain0: 20, k0: 4, g_folds: &[3, 3, 3] }, // 880850 bytes (bound), two singles 1036352
-    PairPlan { num_vars: 20, regime: Regime::JohnsonLinear, log_domain0: 21, k0: 4, g_folds: &[3, 3, 4] }, // 972310 bytes (bound), two singles 1131872
-    PairPlan { num_vars: 21, regime: Regime::JohnsonLinear, log_domain0: 22, k0: 4, g_folds: &[3, 3, 3, 2] }, // 1068446 bytes (bound), two singles 1234488
-    PairPlan { num_vars: 22, regime: Regime::JohnsonLinear, log_domain0: 23, k0: 4, g_folds: &[3, 3, 3, 3] }, // 1157176 bytes (bound), two singles 1349120
-    PairPlan { num_vars: 23, regime: Regime::JohnsonLinear, log_domain0: 24, k0: 4, g_folds: &[3, 3, 4, 3] }, // 1264646 bytes (bound), two singles 1468024
-    PairPlan { num_vars: 24, regime: Regime::JohnsonLinear, log_domain0: 25, k0: 4, g_folds: &[3, 4, 3, 4] }, // 1374096 bytes (bound), two singles 1592848
-    PairPlan { num_vars: 25, regime: Regime::JohnsonLinear, log_domain0: 26, k0: 4, g_folds: &[3, 3, 3, 2, 4] }, // 1514862 bytes (bound), two singles 1738740
-    PairPlan { num_vars: 26, regime: Regime::JohnsonLinear, log_domain0: 27, k0: 4, g_folds: &[3, 3, 2, 2, 2, 4] }, // 1679758 bytes (bound), two singles 1948672
-    PairPlan { num_vars: 27, regime: Regime::JohnsonLinear, log_domain0: 28, k0: 4, g_folds: &[3, 2, 2, 2, 2, 6] }, // 1982608 bytes (bound), two singles 2309444
-    PairPlan { num_vars: 28, regime: Regime::UniqueDecoding, log_domain0: 29, k0: 5, g_folds: &[3, 3, 3, 4, 4] }, // 2952432 bytes (bound), two singles 4284316
-    PairPlan { num_vars: 29, regime: Regime::UniqueDecoding, log_domain0: 30, k0: 5, g_folds: &[3, 3, 4, 4, 4] }, // 3156182 bytes (bound), two singles 4701240
-    PairPlan { num_vars: 30, regime: Regime::UniqueDecoding, log_domain0: 31, k0: 5, g_folds: &[3, 4, 4, 4, 4] }, // 3361282 bytes (bound), two singles 5048068
+    PairPlan { num_vars: 8, regime: Regime::JohnsonLinear, log_domain0: 15, k0: 3, g_folds: &[3], grind_bits: 0 }, // 141544 bytes (bound), two singles 162884
+    PairPlan { num_vars: 9, regime: Regime::JohnsonLinear, log_domain0: 15, k0: 3, g_folds: &[3], grind_bits: 0 }, // 150812 bytes (bound), two singles 171940
+    PairPlan { num_vars: 10, regime: Regime::JohnsonLinear, log_domain0: 15, k0: 3, g_folds: &[3], grind_bits: 0 }, // 165492 bytes (bound), two singles 187860
+    PairPlan { num_vars: 11, regime: Regime::JohnsonLinear, log_domain0: 15, k0: 3, g_folds: &[2, 2], grind_bits: 0 }, // 212584 bytes (bound), two singles 232404
+    PairPlan { num_vars: 12, regime: Regime::JohnsonLinear, log_domain0: 15, k0: 3, g_folds: &[2, 2], grind_bits: 0 }, // 257726 bytes (bound), two singles 282188
+    PairPlan { num_vars: 13, regime: Regime::JohnsonLinear, log_domain0: 16, k0: 4, g_folds: &[3], grind_bits: 0 }, // 254478 bytes (bound), two singles 284748
+    PairPlan { num_vars: 14, regime: Regime::JohnsonLinear, log_domain0: 16, k0: 3, g_folds: &[3, 2], grind_bits: 0 }, // 377450 bytes (bound), two singles 402868
+    PairPlan { num_vars: 15, regime: Regime::JohnsonLinear, log_domain0: 17, k0: 4, g_folds: &[3, 2], grind_bits: 0 }, // 397014 bytes (bound), two singles 472048
+    PairPlan { num_vars: 16, regime: Regime::JohnsonLinear, log_domain0: 18, k0: 4, g_folds: &[3, 3], grind_bits: 0 }, // 433934 bytes (bound), two singles 521660
+    PairPlan { num_vars: 17, regime: Regime::JohnsonLinear, log_domain0: 18, k0: 4, g_folds: &[3, 4], grind_bits: 0 }, // 749494 bytes (bound), two singles 834140
+    PairPlan { num_vars: 18, regime: Regime::JohnsonLinear, log_domain0: 19, k0: 4, g_folds: &[3, 3, 2], grind_bits: 0 }, // 808250 bytes (bound), two singles 936780
+    PairPlan { num_vars: 19, regime: Regime::JohnsonLinear, log_domain0: 20, k0: 4, g_folds: &[3, 3, 3], grind_bits: 0 }, // 880850 bytes (bound), two singles 1036352
+    PairPlan { num_vars: 20, regime: Regime::JohnsonLinear, log_domain0: 21, k0: 4, g_folds: &[3, 3, 4], grind_bits: 0 }, // 972310 bytes (bound), two singles 1131872
+    PairPlan { num_vars: 21, regime: Regime::JohnsonLinear, log_domain0: 22, k0: 4, g_folds: &[3, 3, 3, 2], grind_bits: 0 }, // 1068446 bytes (bound), two singles 1234488
+    PairPlan { num_vars: 22, regime: Regime::JohnsonLinear, log_domain0: 23, k0: 4, g_folds: &[3, 3, 3, 3], grind_bits: 0 }, // 1157176 bytes (bound), two singles 1349120
+    PairPlan { num_vars: 23, regime: Regime::JohnsonLinear, log_domain0: 24, k0: 4, g_folds: &[3, 3, 4, 3], grind_bits: 0 }, // 1264646 bytes (bound), two singles 1468024
+    PairPlan { num_vars: 24, regime: Regime::JohnsonLinear, log_domain0: 25, k0: 4, g_folds: &[3, 4, 3, 4], grind_bits: 0 }, // 1374096 bytes (bound), two singles 1592848
+    PairPlan { num_vars: 25, regime: Regime::JohnsonLinear, log_domain0: 26, k0: 4, g_folds: &[3, 3, 3, 2, 4], grind_bits: 0 }, // 1514862 bytes (bound), two singles 1738740
+    PairPlan { num_vars: 26, regime: Regime::JohnsonLinear, log_domain0: 27, k0: 4, g_folds: &[3, 3, 2, 2, 2, 4], grind_bits: 0 }, // 1679758 bytes (bound), two singles 1948672
+    PairPlan { num_vars: 27, regime: Regime::JohnsonLinear, log_domain0: 28, k0: 4, g_folds: &[3, 2, 2, 2, 2, 6], grind_bits: 0 }, // 1982608 bytes (bound), two singles 2309444
+    PairPlan { num_vars: 28, regime: Regime::UniqueDecoding, log_domain0: 29, k0: 5, g_folds: &[3, 3, 3, 4, 4], grind_bits: 0 }, // 2952432 bytes (bound), two singles 4284316
+    PairPlan { num_vars: 29, regime: Regime::UniqueDecoding, log_domain0: 30, k0: 5, g_folds: &[3, 3, 4, 4, 4], grind_bits: 0 }, // 3156182 bytes (bound), two singles 4701240
+    PairPlan { num_vars: 30, regime: Regime::UniqueDecoding, log_domain0: 31, k0: 5, g_folds: &[3, 4, 4, 4, 4], grind_bits: 0 }, // 3361282 bytes (bound), two singles 5048068
 ];
 
 #[cfg(test)]
@@ -194,6 +200,7 @@ mod tests {
             assert_eq!(s.rounds[0].log_domain, p.log_domain0, "{p:?}");
             assert_eq!(s.config.regime, p.regime, "{p:?}");
             assert_eq!(s.rounds.iter().map(|r| r.fold_vars).collect::<Vec<_>>(), p.folds, "{p:?}");
+            assert!(s.rounds.iter().all(|r| r.grind_bits == p.grind_bits), "{p:?}");
             assert!(s.qrom_bits >= DEFAULT_TARGET_BITS && s.rbr_bits >= s.required_rbr_bits, "{p:?}");
         }
         for p in PAIR_PLANS {
@@ -202,6 +209,7 @@ mod tests {
             assert_eq!(s.single.rounds[0].log_domain, p.log_domain0, "{p:?}");
             assert_eq!((s.config.regime, s.single.rounds[0].fold_vars), (p.regime, p.k0), "{p:?}");
             assert_eq!(s.g_rounds.iter().map(|r| r.fold_vars).collect::<Vec<_>>(), p.g_folds, "{p:?}");
+            assert!(s.g_rounds.iter().chain(&s.single.rounds).all(|r| r.grind_bits == p.grind_bits), "{p:?}");
             assert!(s.qrom_bits >= DEFAULT_TARGET_BITS && s.rbr_bits >= s.required_rbr_bits, "{p:?}");
             // The pair keeps the single plan's domain: the prover's codewords do not grow.
             assert_eq!(Some(p.log_domain0), plan(p.num_vars, true).map(|q| q.log_domain0), "{p:?}");
