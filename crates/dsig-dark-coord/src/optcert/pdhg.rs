@@ -571,7 +571,7 @@ pub fn extract_with(lp: &Lp, x: &[f64], y: &[f64], bits: u32, polish: bool) -> R
 /// from `x_j` to the nearer bound of the true box. Variables at a bound do not move, and the
 /// residual is spread over every variable in proportion to its room, instead of landing on
 /// the few basic columns of the exact repair. Up to two passes, clamped to the box after each,
-/// each kept only if it lowers the equality residual and adds no inequality violation. The exact repair that follows then only corrects float rounding.
+/// each kept only if it adds no inequality violation. The exact repair that follows then only corrects float rounding.
 fn polish_equalities(lp: &Lp, x: &[f64]) -> Vec<f64> {
     let n = lp.vars();
     let eq: Vec<usize> = (0..lp.rows.len()).filter(|&i| lp.rows[i].sense == Sense::Eq).collect();
@@ -584,15 +584,16 @@ fn polish_equalities(lp: &Lp, x: &[f64]) -> Vec<f64> {
     }
     let rows: Vec<Vec<(usize, f64)>> = eq.iter().map(|&i| lp.rows[i].coeffs.iter().map(|(j, a)| (*j, to_f64(a))).collect()).collect();
     let rhs: Vec<f64> = eq.iter().map(|&i| to_f64(&lp.rows[i].rhs)).collect();
-    // a pass is kept only if it lowers the equality residual without adding any inequality
-    // violation, so polishing never returns a point worse than its input on either count
+    // a pass is kept only if it adds no inequality violation. A pass may raise the equality
+    // residual after clamping; requiring it to fall lost certificates the exact repair would
+    // have reached (50-bus seed 0, fixed point), and the caller falls back to the unpolished
+    // point anyway
     let le: Vec<(Vec<(usize, f64)>, f64)> = lp
         .rows
         .iter()
         .filter(|r| r.sense == Sense::Le)
         .map(|r| (r.coeffs.iter().map(|(j, a)| (*j, to_f64(a))).collect(), to_f64(&r.rhs)))
         .collect();
-    let eq_res = |x: &[f64]| -> f64 { (0..me).map(|k| (rhs[k] - rows[k].iter().map(|&(j, a)| a * x[j]).sum::<f64>()).powi(2)).sum() };
     let le_viol = |x: &[f64]| -> f64 { le.iter().map(|(r, b)| (r.iter().map(|&(j, a)| a * x[j]).sum::<f64>() - b).max(0.0)).sum() };
     for _ in 0..2 {
         let w: Vec<f64> = (0..n).map(|j| (x[j] - lo[j]).min(hi[j] - x[j]).max(0.0).powi(2)).collect();
@@ -627,7 +628,7 @@ fn polish_equalities(lp: &Lp, x: &[f64]) -> Vec<f64> {
                 next[j] = (x[j] + w[j] * d).clamp(lo[j], hi[j]);
             }
         }
-        if !next.iter().all(|v| v.is_finite()) || eq_res(&next) >= eq_res(&x) || le_viol(&next) > le_viol(&x) {
+        if !next.iter().all(|v| v.is_finite()) || le_viol(&next) > le_viol(&x) {
             return x;
         }
         x = next;
