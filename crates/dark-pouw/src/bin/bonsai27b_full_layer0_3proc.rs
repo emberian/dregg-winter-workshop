@@ -815,10 +815,15 @@ fn client_main(args: &[String]) -> Result<(), String> {
     let m = Layer0::load(&dir)?;
     let tok = hfhss_benches::qwen35_bridge::QwenBpeTokenizer::from_file(&dir.join("tokenizer.json"))?;
     let ids = tok.encode_with_specials(&chat_render(None, PROMPT))?;
+    let tree = arg(args, "--tree");
+    // with --tree, --t may exceed the prompt: the draft nodes' ids then cycle through it
+    let ids: Vec<u32> = match (&tree, arg(args, "--t")) {
+        (Some(_), Some(tv)) => (0..tv.parse::<usize>().map_err(|_| "bad --t")?).map(|i| ids[i % ids.len()]).collect(),
+        _ => ids,
+    };
     let t: usize = arg(args, "--t").map(|s| s.parse().unwrap()).unwrap_or(ids.len()).min(ids.len());
     // `--tree SHAPE --draft B`: the first `t - B` tokens are the prompt chain, the last `B` a draft tree after it (their
     // ids are the prompt's next tokens; the layer's arithmetic does not depend on which), verified in one pass.
-    let tree = arg(args, "--tree");
     let parents = match &tree {
         Some(shape) => {
             let b: usize = arg(args, "--draft").ok_or("--tree needs --draft B")?.parse().map_err(|_| "bad --draft")?;
