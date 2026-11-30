@@ -52,6 +52,8 @@ mod dealerfree;
 mod vgates;
 #[path = "rnsgates.rs"]
 pub mod rnsgates;
+#[path = "rnsspline.rs"]
+pub mod rnsspline;
 #[path = "ring.rs"]
 pub mod ring;
 #[path = "ringmpc.rs"]
