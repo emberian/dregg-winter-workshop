@@ -9,8 +9,9 @@ open Aikwua.Envelope
 * `aikwua-emit envelope [--check] LT OUT`: write `OUT`, the canonical dCBOR of `envDescriptor LT`,
   whose step table has `2^LT` rows: one per byte of the encoded batch and of its zero padding.
   With `--check` nothing is written and the file must already hold exactly those bytes. Prints
-  the automaton's state count, the delta table's rows, the byte count and the pin (the SHA-256
-  the Rust loader checks).
+  the automaton's state count, the delta table's rows, the byte count and the pin
+  (`descriptorCborBytesAndPin`: a domain-separated TurboSHAKE256 of the bytes, which dsig-piop's
+  loader recomputes and compares).
 
 `envDescriptor_sound` says what a satisfying assignment of the descriptor proves. -/
 

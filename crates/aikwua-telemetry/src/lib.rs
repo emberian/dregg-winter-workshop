@@ -12,8 +12,9 @@
 //!
 //! **Not zero-knowledge.** The spine's commitment and these coprocessors' provers are not hiding
 //! (`dsig_spine`: "Zero knowledge. None."), so a proof must be assumed to reveal the samples. What
-//! the proof gives today is soundness: a verifier that accepts has been shown a signed batch inside
-//! the envelope, without being handed the batch. Hiding waits on the spine's zero-knowledge mode.
+//! the proof gives today is soundness: a verifier that accepts has been shown that a batch the key
+//! signed is inside the envelope. The verifier's API does not take the samples, but the proof
+//! leaks them; until the spine's zero-knowledge mode lands, the construction hides nothing.
 //!
 //! **What is proved and what is tested.** Each coprocessor's descriptor carries a Lean soundness
 //! theorem (SHA-256: `sha256_xorand_sound` in panzk; P-256: `p256Ecdsa_sound` in dsig-v2; the
