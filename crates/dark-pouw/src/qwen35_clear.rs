@@ -157,7 +157,7 @@ impl ClearLayer {
         proj_f32_rm(&act, m_tok, down_w, QWEN35_D_MODEL, QWEN35_D_FF)
     }
 
-    fn mlp_weights(&self) -> (&[f32], &[f32], &[f32], &[f32]) {
+    pub fn mlp_weights(&self) -> (&[f32], &[f32], &[f32], &[f32]) {
         match self {
             Self::Gdn { post_ln_w, gate_w, up_w, down_w, .. } | Self::FullAttn { post_ln_w, gate_w, up_w, down_w, .. } => {
                 (post_ln_w, gate_w, up_w, down_w)
