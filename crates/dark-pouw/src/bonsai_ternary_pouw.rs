@@ -35,7 +35,7 @@
 use crate::barrett::Barrett;
 use crate::cheater::{denoise_plane_honest, mine_plane_honest};
 use crate::chain::{block_hash, verify_block, Block, BlockTemplate, GENESIS_PARENT};
-use crate::weight_binding::WeightTree;
+use crate::weight_binding::{derandomize_product, WeightTree};
 use crate::compact_mlwe::{noise_stream, sample_noise, SampleCapExceeded};
 use crate::field::Prime;
 use crate::limb_gemm::{gemm_at_w, split_limbs_transposed, transpose};
@@ -830,6 +830,10 @@ pub struct Proj5Stats {
     pub settle_ok: bool,
     pub download_y5_bytes: usize,
     pub settle_claim_z_bytes: usize,
+    /// Weight tree, registry record and randomized weight `W S` (one-time per registered weight in a deployment).
+    pub randomize_ms: f64,
+    /// `C S^{-1}` on every plane, once per job.
+    pub derandomize_ms: f64,
 }
 
 /// Miner output of one projection: the settled `T` active rows of `Y5` (centered) and the lift `Z`.
@@ -867,8 +871,17 @@ pub fn mine_and_settle5_on(ct: &Mlwe5Ct, w: &IntWeight, w_planes: &[Vec<u8>], pa
 
     let d = Dims { m: m_pad, k: w.k, n: w.n, r: TILE_R5 };
     st.dims = (d.m, d.k, d.n);
+    // The miner's tree over the weight planes, and the randomized weight W~_t = W_t S_t the job mines (a one-time cost
+    // per registered weight in a deployment; timed here per call). The registry record comes from the weight itself
+    // (`w.residue_planes`), not from the caller's planes or the job.
+    let tr = Instant::now();
+    let wtree = WeightTree::commit(d.k, d.n, TILE_R5, &primes, w_planes);
+    let reg_planes = w.residue_planes(&primes);
+    let registered = if reg_planes.as_slice() == w_planes { wtree.record.clone() } else { WeightTree::commit(d.k, d.n, TILE_R5, &primes, &reg_planes).record };
+    let w_rand = wtree.randomized_planes(&primes);
+    st.randomize_ms = tr.elapsed().as_secs_f64() * 1e3;
     let tc = Instant::now();
-    let job = Job::commit(d, primes.clone(), b_planes, w_planes.to_vec());
+    let job = Job::commit(d, primes.clone(), b_planes, w_rand);
     st.commit_ms = tc.elapsed().as_secs_f64() * 1e3;
 
     let subtiles = (primes.len() * d.transcript_subtiles()) as u64;
@@ -907,13 +920,16 @@ pub fn mine_and_settle5_on(ct: &Mlwe5Ct, w: &IntWeight, w_planes: &[Vec<u8>], pa
     let c_primes = std::mem::take(&mut outs);
     outs = par_map(primes.len(), |t| denoise_plane_honest(&job, &hdr, t, c_primes[t].clone()));
     st.denoise_ms = tdn.elapsed().as_secs_f64() * 1e3;
+    // A W~_t -> A W_t mod p_t on every plane, before the CRT.
+    let tdr = Instant::now();
+    let root_w = wtree.record.root;
+    outs = (0..primes.len()).map(|t| derandomize_product(&outs[t], d.m, d.n, TILE_R5, &primes[t], &root_w, t)).collect();
+    st.derandomize_ms = tdr.elapsed().as_secs_f64() * 1e3;
     let (_, bt, at) = best;
     let tp = Instant::now();
     let proof = prove_winning_tile(&job, &hdr, bt, at.0 as usize, at.1 as usize, at.2 as usize, at.3 as usize, at.4 as usize);
-    let opening = WeightTree::from_job(&job).open(&proof);
+    let opening = wtree.open(&proof);
     st.prove_tile_ms = tp.elapsed().as_secs_f64() * 1e3;
-    // The registry record comes from the weight itself (`w.residue_planes`), not from the caller's planes or the job.
-    let registered = WeightTree::commit(d.k, d.n, TILE_R5, &primes, &w.residue_planes(&primes)).record;
     let tv = Instant::now();
     let block = Block { template: tmpl, eta: hdr.eta, root: hdr.root, proof: proof.clone(), opening };
     let (parent_hash, parent_height) = match parent {

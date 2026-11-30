@@ -92,7 +92,9 @@ fn sweep_shape(label: &str, m: usize, k: usize, n: usize, rs: &[usize], planes: 
             continue;
         }
         let d = Dims { m, k, n, r };
-        let job = Job::commit(d, primes.clone(), a_pl.clone(), b_pl.clone());
+        // The bench's "registered" weight is the B it generated; jobs mine its randomized form W S (weight_binding).
+        let wtree = WeightTree::commit(k, n, r, &primes, &b_pl);
+        let job = Job::commit(d, primes.clone(), a_pl.clone(), wtree.randomized_planes(&primes));
         // Target fixed before the first nonce (E[winners] = 4 per nonce); timings use nonce 1 of the same template.
         let tmpl = BlockTemplate {
             prev_hash: GENESIS_PARENT, height: 0, target: u64::MAX / ((planes * d.transcript_subtiles()) as u64 / 4).max(1),
@@ -114,8 +116,6 @@ fn sweep_shape(label: &str, m: usize, k: usize, n: usize, rs: &[usize], planes: 
         let c_primes: Vec<Vec<u32>> = par_map(planes, |t| mine_plane_honest(&job, &h, t, TranscriptMode::ProductTile, DigestMode::TurboShake256, 0, false).0);
         let t_den = min_ms(reps, || { let _ = par_map(planes, |t| denoise_plane_honest(&job, &h, t, c_primes[t].clone())); });
 
-        // The bench's "registered" weight is the B it generated; the record is built from those planes, not the job.
-        let wtree = WeightTree::commit(k, n, r, &primes, &b_pl);
         let (blk, nonces) = mine_block(&tmpl, &job, &wtree, DigestMode::TurboShake256);
         let pf = blk.proof.clone();
         let cbor = pf.to_deterministic_cbor();

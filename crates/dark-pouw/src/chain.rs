@@ -127,7 +127,7 @@ mod tests {
         let a: Vec<Vec<u8>> = primes.iter().map(|f| (0..d.m * d.k).map(|_| next(f.p)).collect()).collect();
         let w: Vec<Vec<u8>> = primes.iter().map(|f| (0..d.k * d.n).map(|_| next(f.p)).collect()).collect();
         let wtree = WeightTree::commit(d.k, d.n, d.r, &primes, &w);
-        let job = Job::commit(d, primes.clone(), a, w);
+        let job = Job::commit(d, primes.clone(), a, wtree.randomized_planes(&primes));
         (d, primes, job, wtree)
     }
 

@@ -8,7 +8,7 @@ use dark_pouw::cheater::{denoise_plane_honest, mine_plane_honest, mine_plane_hon
 use dark_pouw::par::{num_threads, set_num_threads};
 use dark_pouw::pouw::{DigestMode, Dims, Header, Job, MineStats, TranscriptMode};
 use dark_pouw::proof_freivalds::{prove_winning_tile, verify_winning_tile};
-use dark_pouw::weight_binding::{verify_winning_tile_registered, WeightTree};
+use dark_pouw::weight_binding::{derandomize_product, verify_winning_tile_registered, WeightTree};
 use dark_pouw::primes18;
 use hfhss_benches::SplitMix64;
 use std::time::Instant;
@@ -71,20 +71,29 @@ fn main() {
         let mut rng = SplitMix64::new(0xc0de ^ (m * k * n) as u64);
         let a = vec![(0..m * k).map(|_| (rng.next_u64() % p) as u8).collect::<Vec<u8>>()];
         let w = vec![(0..k * n).map(|_| (rng.next_u64() % p) as u8).collect::<Vec<u8>>()];
+        // Registry side, once per weight: tree, and the randomized weight W S every valid job mines.
+        let t_reg = Instant::now();
         let wtree = WeightTree::commit(k, n, 128, &primes, &w);
+        let tree_ms = t_reg.elapsed().as_secs_f64() * 1e3;
+        let (rand_ms, w_rand) = min_ms(|| wtree.randomized_planes(&primes));
         let subtiles = d.transcript_subtiles() as u64;
         let target = u64::MAX / (subtiles / 4).max(1);
         let sigma = [0x5a; 32];
-        let job = Job::commit(d, primes.clone(), a.clone(), w.clone());
+        let job = Job::commit(d, primes.clone(), a.clone(), w_rand.clone());
         let zjob = Job::commit(d, primes.clone(), vec![vec![0u8; m * k]], vec![vec![0u8; k * n]]);
-        let ajob = Job::commit(d, primes.clone(), vec![vec![0u8; m * k]], w.clone());
+        let ajob = Job::commit(d, primes.clone(), vec![vec![0u8; m * k]], w_rand.clone());
         let (h, hz, ha) = (
             Header { sigma, eta: 1, root: job.root() },
             Header { sigma, eta: 1, root: zjob.root() },
             Header { sigma, eta: 1, root: ajob.root() },
         );
         let (hon_ms, (c_prime, hon_st, _)) = min_ms(|| mine_plane_honest(&job, &h, 0, tm, dm, target, true));
-        let (den_ms, _) = min_ms(|| denoise_plane_honest(&job, &h, 0, c_prime.clone()));
+        let (den_ms, c_den) = min_ms(|| denoise_plane_honest(&job, &h, 0, c_prime.clone()));
+        let (derand_ms, _) = min_ms(|| derandomize_product(&c_den, m, n, 128, &primes[0], &wtree.record.root, 0));
+        // Pre-randomizer baseline: the same honest miner on the raw weight (what the randomizer changes per nonce).
+        let rawjob = Job::commit(d, primes.clone(), a.clone(), w.clone());
+        let hraw = Header { sigma, eta: 1, root: rawjob.root() };
+        let (raw_ms, _) = min_ms(|| mine_plane_honest_reassoc(&rawjob, &hraw, 0, tm, dm, target, true));
         let (stk_ms, stk_st) = min_ms(|| solve_plane_stacked_cheater(&d, &primes[0], &hz, 0, tm, dm, target, true));
         let (za_ms, (_, za_st, _)) = min_ms(|| mine_plane_honest(&ajob, &ha, 0, tm, dm, target, true));
         // The same tiles without dense B': X W + (X F_L) F_R, for the honest job and the zero-activation job.
@@ -104,6 +113,8 @@ fn main() {
         rows.push(format!(
             "    {{\"m\": {m}, \"k\": {k}, \"n\": {n}, \"r\": 128, \"subtiles_per_nonce\": {subtiles}, \"target\": {target}, \
 \"honest_mine_ms_per_nonce\": {hon_ms:.3}, \"honest_reassoc_ms_per_nonce\": {hr_ms:.3}, \"honest_denoise_ms_once\": {den_ms:.3}, \
+\"raw_weight_reassoc_ms_per_nonce\": {raw_ms:.3}, \"registry_tree_ms_once_per_weight\": {tree_ms:.3}, \"randomize_w_s_ms_once_per_weight\": {rand_ms:.3}, \
+\"derandomize_ms_once_per_job\": {derand_ms:.3}, \
 \"stacked_zero_job_ms_per_nonce\": {stk_ms:.3}, \"best_honest_over_stacked\": {:.4}, \"stacked_proof_root_only_valid\": {}, \"stacked_proof_registered_valid\": {}, \
 \"zero_a_ms_per_nonce\": {za_ms:.3}, \"zero_a_reassoc_ms_per_nonce\": {zr_ms:.3}, \"best_honest_over_best_zero_a\": {:.4}, \"zero_a_proof_registered_valid\": {}, \
 \"honest_proof_registered_valid\": {}, \"validity_nonces\": [{}, {}, {}]}}",
