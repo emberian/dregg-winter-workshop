@@ -97,8 +97,13 @@ fn stacked_columns_open_per_column() {
 
 // ---- teeth: each plants one specific defect and must be rejected ----
 
+/// A size whose shipped schedule has a second round with at least two sumcheck variables and
+/// Merkle siblings in both settings (`2^14`: folds 4,2 and 4,3), which the teeth below tamper with.
 fn teeth_case(zk: bool) -> Case {
-    case(12, zk, 2, 40 + zk as u8)
+    let c = case(14, zk, 2, 40 + zk as u8);
+    let r = &c.params.schedule.rounds;
+    assert!(r.len() >= 2 && r[1].fold_vars >= 2, "zk={zk}: the teeth need a second round of two or more variables");
+    c
 }
 
 #[test]
