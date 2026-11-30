@@ -54,7 +54,7 @@ The phase is never opened, so the decryption noise `E W` stays hidden and Mode B
 
 ## 4. Results
 
-### Mode B suite (`bonsai27b_full_layer0_3proc --suite-modeb`, real processes, 2 tokens, real layer-0 weights)
+### Mode B suite (`bonsai27b_full_layer0_3proc --suite-modeb`, real processes, 2 tokens, real layer-0 weights; result of record from hbox at `1c275c1`)
 
 Honest: `cos(y, f64) = 0.99998`, about `11.5 s` per run on 2 threads per process. That is in line with the unchecked Mode B run on the same laptop (`29.5 s` under heavier load), but the two are not back-to-back measurements.
 
@@ -71,7 +71,7 @@ Honest: `cos(y, f64) = 0.99998`, about `11.5 s` per run on 2 threads per process
 | `k` | accepted |
 |---|---:|
 | 2 | 8/8 |
-| 3 | 2/8 |
+| 3 | 5/8 |
 | 4 | 0/8 |
 
 The decoder sees only noise plus shift, so this ramp is its acceptance as a function of the noise of that entry. The MPC truncations' probabilistic carries spread the boundary over about `Delta / 4`. The acceptance probability falls by about `4 / Delta` per unit of phase, so a deviation placed mid-ramp leaks a soft bias of order `8 sigma / Delta` between noise values `sigma` apart. That is small, but not zero. The fingerprint check removes it.
