@@ -1,0 +1,37 @@
+import Dsig.Hypergraph.WeldRegion
+
+/-! # `Dsig.Hypergraph.WeldHandRegions`: the weld's hand-written test regions
+
+Regions the weld's tests lower that no Pancake program gives: division and remainder by a wire
+and by constants, a `Gamma` merging arms of different widths, and `Box` nodes (a field netlist,
+and a table lookup on an `Index` input). They are written here, in the form `Region.term` renders
+(`WeldEmit.lean`), so the Rust test reads each one back from its key in the pinned bundle
+(`region_of_lean_term`). The Pancake-derived regions are generated (`WeldRegions.lean`).
+-/
+namespace Dsig.Hypergraph.Weld
+
+open Dsig.Piop
+open Dsig.Hypergraph
+
+/-- `a / b + a % b` and `a / 7 + a % 5`. -/
+def weldDivrem : Region :=
+  (Region.mk [.word, .word] [(.const 7), (.const 5), (.word .div (.inp 0) (.inp 1)), (.word .rem (.inp 0) (.inp 1)), (.word .div (.inp 0) (.out 0 0)), (.word .rem (.inp 0) (.out 1 0)), (.word (.bin .add) (.out 2 0) (.out 3 0)), (.word (.bin .add) (.out 4 0) (.out 5 0))] [(.out 6 0), (.out 7 0)])
+
+/-- A `Gamma` whose arms narrow one field input to 4 and to 8 bits; the merge is 8 bits wide. -/
+def weldGammaWidth : Region :=
+  (Region.mk [.word, .field] [(.gamma (.inp 0) [(.inp 1)] (Region.mk [.field] [(.narrow 4 (.inp 0))] [(.out 0 0)]) (Region.mk [.field] [(.narrow 8 (.inp 0))] [(.out 0 0)])), (.shift .lsr (.out 0 0) 4)] [(.out 1 0)])
+
+/-- `2 x^2` in a field netlist, on an embedded word. -/
+def weldBoxSquare : Region :=
+  (Region.mk [.word] [(.embed (.inp 0)), (.box ({ wires := [.field, .field, .field], edges := [⟨.mul, [], [0, 0], [1]⟩, ⟨(.scale (Fp61.ofNat 2)), [], [1], [2]⟩], inputs := [0], outputs := [2] } : Net) [(.out 0 0)]), (.narrow 20 (.out 1 0))] [(.out 2 0), (.out 1 0)])
+
+/-- `[10, 20][i] + b`: a table lookup on an `Index` input inside a `Box`, beside range checks. -/
+def weldBoxLookup : Region :=
+  (Region.mk [.index, .word] [(.box ({ wires := [.index, .field], edges := [⟨(.lookup 2 0), [(Fp61.ofNat 10), (Fp61.ofNat 20)], [0], [1]⟩], inputs := [0], outputs := [1] } : Net) [(.inp 0)]), (.narrow 8 (.out 0 0)), (.word (.bin .add) (.out 1 0) (.inp 1))] [(.out 2 0)])
+
+/-- `(name, region, input widths)`. -/
+def weldHandRegions (_u : Unit := ()) : List (String × Region × List Nat) :=
+  [("divrem", weldDivrem, [20, 12]), ("gamma_width", weldGammaWidth, [1, 0]),
+   ("box_square", weldBoxSquare, [8]), ("box_lookup", weldBoxLookup, [0, 8])]
+
+end Dsig.Hypergraph.Weld

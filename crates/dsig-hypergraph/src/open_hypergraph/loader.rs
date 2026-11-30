@@ -100,7 +100,7 @@ fn parse_pin(hex: &str) -> Result<[u8; 32], LoadError> {
 }
 
 /// Pin check, then canonical decode.
-fn pinned_cbor(bytes: &[u8], pin_hex: &str) -> Result<Cbor, LoadError> {
+pub(crate) fn pinned_cbor(bytes: &[u8], pin_hex: &str) -> Result<Cbor, LoadError> {
     let want = parse_pin(pin_hex)?;
     let mut got = [0u8; 32];
     turboshake256(bytes, 0x21, &mut got);
@@ -117,7 +117,7 @@ fn pinned_cbor(bytes: &[u8], pin_hex: &str) -> Result<Cbor, LoadError> {
     Ok(item)
 }
 
-fn uint(c: &Cbor) -> Result<u64, LoadError> {
+pub(crate) fn uint(c: &Cbor) -> Result<u64, LoadError> {
     match c {
         Cbor::Uint(n) => Ok(*n),
         _ => Err(LoadError::Shape),
@@ -132,7 +132,7 @@ fn fp_of(c: &Cbor) -> Result<Fp, LoadError> {
     Fp::from_canonical(uint(c)?).ok_or(LoadError::Shape)
 }
 
-fn array(c: &Cbor) -> Result<&[Cbor], LoadError> {
+pub(crate) fn array(c: &Cbor) -> Result<&[Cbor], LoadError> {
     match c {
         Cbor::Array(xs) => Ok(xs),
         _ => Err(LoadError::Shape),
@@ -185,7 +185,7 @@ const KEYS: [&str; 10] =
     ["ops", "wires", "inputs", "params", "outputs", "s_wires", "t_wires", "version", "s_offsets", "t_offsets"];
 
 /// One `Dsig.Hypergraph.encodeHg` map.
-fn hypergraph_of(c: &Cbor) -> Result<OpenHypergraph, LoadError> {
+pub(crate) fn hypergraph_of(c: &Cbor) -> Result<OpenHypergraph, LoadError> {
     let Cbor::Map(kvs) = c else { return Err(LoadError::Shape) };
     if kvs.len() != KEYS.len() || kvs.iter().zip(KEYS).any(|((k, _), want)| *k != Cbor::Text(want.as_bytes().to_vec())) {
         return Err(LoadError::Shape);

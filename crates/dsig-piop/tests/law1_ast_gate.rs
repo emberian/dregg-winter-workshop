@@ -120,8 +120,10 @@ const TAPE_HOME: &[(&str, &[&str], &str)] = &[
 const AUTHORING_ALLOWLIST: &[(&str, &[&str], &str)] = &[
     ("dsig-hypergraph/src/chained_training.rs", &["chain_step"], "pinned lookup of the Lean-emitted training step and chain link"),
     ("dsig-hypergraph/src/open_hypergraph/loader.rs", &["bench_circuit", "bench_circuits", "bench_optics", "chain_links", "hypergraph_of", "link_of", "load_pinned_bundle", "load_pinned_links", "load_pinned_optics", "load_pinned_steps", "model_circuit", "model_circuits", "model_optics", "op_of", "optic_of", "optic_of_entry", "pinned_circuit", "step_of", "test_circuit", "test_circuits", "test_optic", "test_optics", "training_steps"], "pinned loader of Lean-emitted hypergraphs, optics, training steps and chain links: builds values only from the pinned bytes"),
+    ("dsig-hypergraph/src/pancake_catena_weld.rs", &["load_pinned_region_circuits", "pinned_region_circuit", "pinned_region_circuits", "pinned_regions", "region_of_lean_term"], "pinned loader of the Lean-lowered weld circuits, and the reader of their keys (the Lean terms of the pinned regions): builds values only from the pinned bytes"),
     ("dsig-hypergraph/src/reverse_ad_grad.rs", &["hypergraph", "training_step"], "pinned lookups of the Lean-emitted LoRA circuit and training step"),
     ("dsig-hypergraph/tests/chained_training.rs", &["setup"], "test helper: the pinned lookup of the Lean-emitted chain step"),
+    ("dsig-hypergraph/tests/weld_regions.rs", &["pan_cases"], "test helper: Pancake programs through the Rust front end `pan_to_region`, the source of the generated Lean region file"),
     ("dsig-keccak-gkr/src/layers.rs", &["ChiGate"], "fixed FIPS 202 Keccak-f[1600] round layers of the GKR coprocessor"),
     ("dsig-piop/src/logup.rs", &["layer_sum", "verify"], "fixed fractional-sum layer (p0 q1 + p1 q0, q0 q1) of the generic LogUp GKR argument"),
     ("dsig-piop/src/protocol.rs", &["gate_combination"], "descriptor interpreter: batches descriptor gates, authors none"),
