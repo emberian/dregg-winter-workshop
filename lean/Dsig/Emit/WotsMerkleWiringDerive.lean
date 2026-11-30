@@ -5,8 +5,8 @@ import Dsig.Emit.WotsMerkleWiringStmt
 `deriveWiring s` is the run-wise pass of the aggregate's wiring verifier written out byte by byte:
 it resolves the `digest_copy` and `sponge_copy` pointers of the statement `s` (by sorting the
 named byte keys against the active byte keys), refuses malformed runs, and derives one
-`WiringPermInfo` per permutation (`deriveInfo`), refusing every byte the sumcheck layout cannot
-express. `deriveWiring_accepted` proves that whatever it returns meets `WiringStmtAccepted`, so
+`WiringPermInfo` per permutation (`deriveInfoRaw`: with previous-permutation sources in the chain
+term, else with every source a lane copy), refusing every byte the sumcheck layout cannot express. `deriveWiring_accepted` proves that whatever it returns meets `WiringStmtAccepted`, so
 `deriveWiring_sound` is `wiringStmt_sound` for the derivation's own output: a table satisfying
 the derived equations has the extracted witness `stmtWitness` satisfying the descriptor.
 
