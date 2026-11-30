@@ -225,10 +225,12 @@ structure ZkHemV2MigrationWireProof (D : Type) where
     and the blinding residues are each `CoinBijectionSimulated` over a separate coin space.
 
     This is not a joint simulation of the wire view, and the statement does not mention the secret
-    key. A joint reading does not follow: when the residues and the first fold claim come from one
-    shared polynomial, `shared_polynomial_views_obstruct_full_sim` (`ZkHemV2ComposedZkAndCerts.lean`)
-    shows that no simulator exists. The joint Stage-0 and mask-line simulator is
-    `all_fold_projected_four_view_sim` in that file. -/
+    key. A joint reading does not follow from separate ones: for the family
+    `p = secret :: 0 :: blinders`, the full residues and the first fold claim of one shared
+    polynomial recover `secret`, so `shared_polynomial_views_obstruct_full_sim`
+    (`ZkHemV2ComposedZkAndCerts.lean`) shows no simulator exists for that coupling. The joint
+    Stage-0 and mask-line simulator, over projected residues, is `all_fold_projected_four_view_sim`
+    in that file. -/
 theorem zkHemV2Migration_wire_perfectly_simulated {ι κ : Type}
     (β : QuinticGoldilocks) (hβ : β ≠ CommRingOps.zero)
     (ℓ : ZkHem.LinForm ι QuinticGoldilocks)
