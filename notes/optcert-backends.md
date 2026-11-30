@@ -44,7 +44,7 @@ lookups at secret indices (`EXP2[φ]` and `2^{−k}`), **`2n²` secret×secret p
 the logs; certificate extraction adds one more tropical mat-vec (`n²` comparisons for
 `column_min`). The polish is data-dependent (Dijkstra searches) and is not costed for MPC here.
 
-**Measurement.** A shared 24-core build box ( load average ~30 from other jobs during the run, so wall times
+**Measurement.** A shared 24-core build box (load average ~30 from other jobs during the run, so wall times
 are upper bounds; an exclusive `--timing` run at 543f7b0 is queued and has not run
 yet), release, `-C target-cpu=native`, scalar code (no SIMD written). Instances
 `Assignment::generate(n, family, seed)`, seeds 0–4. Schedule `β_k = min(β₀·g^k, κ·ln n)`,
