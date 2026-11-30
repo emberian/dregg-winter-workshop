@@ -138,7 +138,8 @@ class Model(nn.Module):
             return None
         return self.loops * sum(b.products() for b in self.blocks)
 
-    def forward(self, x):
+    def forward(self, x, rms=None):
+        """rms: if a list, receives the residual stream's RMS after every block application."""
         e = self.emb(x)
         z = e
         inj = self.Win(e) if self.inject else None
@@ -147,6 +148,8 @@ class Model(nn.Module):
                 z = z + self.c * inj
             for b in self.blocks:
                 z = b(z)
+                if rms is not None:
+                    rms.append(z.pow(2).mean().sqrt().item())
         return self.head(self.final(z))
 
 
@@ -276,6 +279,11 @@ def main():
         windows = []
         rec["test_bpb"], rec["test_worst_window_bpb"] = evaluate(model, test, args.T, 10**9, windows)
         rec["test_window_bpb"] = windows
+        rms = []
+        with torch.no_grad():
+            model.eval()
+            model(test[: 16 * args.T].view(16, args.T), rms)
+        rec["residual_rms_per_application"] = rms
     rec["seconds"] = time.time() - t0
     finite = lambda v: None if isinstance(v, float) and not math.isfinite(v) else v
     clean = lambda o: {k: clean(v) for k, v in o.items()} if isinstance(o, dict) else \
