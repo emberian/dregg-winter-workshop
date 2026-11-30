@@ -876,9 +876,9 @@ and zero custom `axiom` declarations.
 #guard_msgs in
 #print axioms Hfhss.PcgSacrifice.sacrifice_coin_accepts_le_one
 
-/-- info: 'Hfhss.PcgSacrifice.sacrifice_value_only_error_never_accepted' does not depend on any axioms -/
+/-- info: 'Hfhss.PcgSacrifice.sacrifice_value_only_error_residual_nonzero' does not depend on any axioms -/
 #guard_msgs in
-#print axioms Hfhss.PcgSacrifice.sacrifice_value_only_error_never_accepted
+#print axioms Hfhss.PcgSacrifice.sacrifice_value_only_error_residual_nonzero
 
 /-- info: 'Hfhss.PcgSacrifice.sacrifice_accepts_error_chosen_after_coin' does not depend on any axioms -/
 #guard_msgs in
@@ -920,3 +920,11 @@ and zero custom `axiom` declarations.
 /-- info: 'Hfhss.RnsBconvBytes.offset_sum_fits_one_reduction' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
 #print axioms Hfhss.RnsBconvBytes.offset_sum_fits_one_reduction
+
+/-- info: 'Hfhss.PcgSacrifice.sacrifice_mac_test_accepts_le_entrywise' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.PcgSacrifice.sacrifice_mac_test_accepts_le_entrywise
+
+/-- info: 'Hfhss.PcgSacrifice.sacrifice_mac_accepts_error_chosen_after_coin' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.PcgSacrifice.sacrifice_mac_accepts_error_chosen_after_coin

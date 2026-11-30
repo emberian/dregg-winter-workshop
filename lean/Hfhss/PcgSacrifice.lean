@@ -11,15 +11,20 @@ product `Z = X Y` and a sacrifice product `Z₂ = X₂ Y`, both MAC'd. A corrupt
 
 * `sacResidual_errors`: the tested residual is exactly `t δ - δ'`; the honest parts cancel.
 * `sacrifice_coin_accepts_le_one`: if `δ ≠ 0` and `(δ, δ')` is fixed before the coin, at most one coin accepts.
-* `sacrifice_value_only_error_never_accepted`: `δ = 0`, `δ' ≠ 0` is rejected by every coin.
+* `sacrifice_value_only_error_residual_nonzero`: for `δ = 0`, `δ' ≠ 0` the value residual is nonzero for every coin.
 * `sacrifice_accepts_error_chosen_after_coin`: an error chosen after seeing the coin (`δ' = t δ`) passes for every
   `t` and every `δ`. This is the attack the release order of `pcg_sacrifice` excludes (`pcg_oracle`, `pcg_rush`):
   the coin must be fixed only after every share is bound.
 
-* `sacResidual_errors_linear`: the same for any product linear in `X` (matrix, Gram, forward substitution).
+* `sacResidual_errors_linear`: the same at one entry of any product, given its linearity in `X` at that entry as the
+  hypothesis `hlin` (`F(ρ,Y)_e = t F(X,Y)_e - F(X₂,Y)_e`; true for every product bilinear in `(X, Y)`, which the
+  matrix, Gram and forward-substitution products are; not proved here for them).
 * `weighted_residual_zero_le`: the per-entry residuals are combined with weights `τ_e`; over the coin and the
   weight of a coordinate with `δ_j ≠ 0`, at most `2 N` of `N²` pairs zero the weighted residual
   (`ActiveFhe.fingerprint_forgery_le_one` per coin).
+* `sacrifice_mac_test_accepts_le_entrywise`: the same with the residual vector built entrywise from `sacResidual`
+  (`residualVec`), discharging the coordinate hypothesis; `sacrifice_mac_accepts_error_chosen_after_coin` is the
+  attack at the MAC level.
 * `sacrifice_mac_test_accepts_le`: the test is MAC-only (`record_test`); adding the MAC key part the cheater does
   not hold, at most `3 N²` of `N³` (coin, weight, key part) triples accept, for any MAC error the cheater derives
   from the coin and the weights.
@@ -50,6 +55,10 @@ theorem add_add_add_comm' (a b c d : E) : F.add (F.add a b) (F.add c d) = F.add 
 theorem add_right_comm' (x y z : E) : F.add (F.add x y) z = F.add (F.add x z) y := by
   rw [F.add_assoc, F.add_comm y z, ← F.add_assoc]
 
+theorem neg_zero' : F.neg F.zero = F.zero := by
+  have h0 : F.add F.zero (F.neg F.zero) = F.zero := F.add_neg _
+  rwa [FinFieldSpec.zero_add] at h0
+
 /-- `((A + C) - (B + D)) - (A - B) = C - D`. -/
 theorem sub_cancel4 (A B C D : E) :
     F.sub (F.sub (F.add A C) (F.add B D)) (F.sub A B) = F.sub C D := by
@@ -66,8 +75,8 @@ theorem sacResidual_errors (t x x₂ y δ δ' : E) :
   rw [F.left_distrib, ← F.mul_assoc, FinFieldSpec.sub_mul]
   exact sub_cancel4 F _ _ _ _
 
-/-- The same for any product `F(X, Y)` linear in `X` (matrix, Gram and forward-substitution products): at one entry
-    `fx = F(X,Y)_e`, `fx₂ = F(X₂,Y)_e`, and linearity gives `F(ρ,Y)_e = t fx - fx₂`. -/
+/-- The same at one entry of a product `F(X, Y)`: `fx = F(X,Y)_e`, `fx₂ = F(X₂,Y)_e`, and `hlin` is its linearity in
+    `X` at that entry, `F(ρ,Y)_e = t fx - fx₂` for `ρ = t X - X₂`. -/
 theorem sacResidual_errors_linear (t fx fx₂ fρ δ δ' : E) (hlin : fρ = F.sub (F.mul t fx) fx₂) :
     sacResidual F t (F.add fx δ) (F.add fx₂ δ') fρ = F.sub (F.mul t δ) δ' := by
   unfold sacResidual
@@ -90,8 +99,9 @@ theorem sacrifice_coin_accepts_le_one (x x₂ y δ δ' : E) (hδ : δ ≠ F.zero
   rw [hfun]
   exact FinFieldSpec.affine_roots_le_one F δ (F.neg δ') hδ
 
-/-- An error only in the sacrifice product is rejected by every coin. -/
-theorem sacrifice_value_only_error_never_accepted (t x x₂ y δ' : E) (hδ' : δ' ≠ F.zero) :
+/-- An error only in the sacrifice product leaves a nonzero value residual for every coin (the MAC-level count for
+    it is `sacrifice_mac_test_accepts_le` with `δ = 0`, `δ' ≠ 0`). -/
+theorem sacrifice_value_only_error_residual_nonzero (t x x₂ y δ' : E) (hδ' : δ' ≠ F.zero) :
     sacResidual F t (F.add (F.mul x y) F.zero) (F.add (F.mul x₂ y) δ') (F.mul (F.sub (F.mul t x) x₂) y)
       ≠ F.zero := by
   rw [sacResidual_errors, F.mul_comm, FinFieldSpec.zero_mul, F.sub_eq_add_neg, FinFieldSpec.zero_add]
@@ -137,7 +147,8 @@ def weightedResidual (rvec : E → List E) (ξ : List E) (j : Nat) (t τ : E) : 
 
 /-- **Coin and weight.** If coordinate `j` of the per-entry residual vector is `t δ - δ'` with `δ ≠ 0`
     (`sacResidual_errors_linear`), at most `2 N` of the `N²` pairs `(t, τ_j)` make the weighted residual zero. -/
-theorem weighted_residual_zero_le (rvec : E → List E) (ξ : List E) (j : Nat) (δ δ' : E) (hδ : δ ≠ F.zero)
+theorem weighted_residual_zero_le (rvec : E → List E) (ξ : List E) (j : Nat) (δ δ' : E)
+    (hδ : δ ≠ F.zero ∨ δ' ≠ F.zero)
     (hr : ∀ t, (rvec t).getD j F.zero = F.sub (F.mul t δ) δ') (hj : j < ξ.length) :
     finCount (F.card * F.card) (fun i =>
       weightedResidual F rvec ξ j (eltOf F (i.val / F.card)) (eltOf F (i.val % F.card)) == F.zero)
@@ -154,11 +165,19 @@ theorem weighted_residual_zero_le (rvec : E → List E) (ξ : List E) (j : Nat) 
     intro i hi
     cases hb : bad (i.val / F.card) <;> simp [hi]
   have hbad : finCount F.card (fun q => bad q.val) ≤ 1 := by
-    have h := FinFieldSpec.affine_roots_le_one F δ (F.neg δ') hδ
     have hfun : (fun q : Fin F.card => bad q.val) = (fun x => F.add (F.mul δ (F.ofFin x)) (F.neg δ') == F.zero) := by
       funext q
       simp only [bad, eltOf_fin, sub_as_affine]
-    rw [hfun]; exact h
+    rw [hfun]
+    rcases hδ with hδ | hδ'
+    · exact FinFieldSpec.affine_roots_le_one F δ (F.neg δ') hδ
+    · -- `δ = 0`: the coordinate is `-δ' ≠ 0` for every coin.
+      by_cases h0 : δ = F.zero
+      · refine Nat.le_trans (finCount_mono (Q := fun _ => false) ?_) (by rw [ActiveFhe.finCount_false_const]; exact Nat.zero_le _)
+        intro x hx
+        simp only [h0, FinFieldSpec.zero_mul, FinFieldSpec.zero_add, beq_iff_eq] at hx
+        exact absurd (by rw [← neg_neg' F δ', hx]; exact neg_zero' F) hδ'
+      · exact FinFieldSpec.affine_roots_le_one F δ (F.neg δ') h0
   have c1 : finCount (F.card * F.card) (fun i => bad (i.val / F.card) && (fun _ => true) (i.val % F.card)) ≤ F.card := by
     rw [ActiveFhe.finCount_div_mod_mul F.card hN bad (fun _ => true) F.card, finCount_const_true]
     calc finCount F.card (fun q => bad q.val) * F.card ≤ 1 * F.card := Nat.mul_le_mul_right _ hbad
@@ -193,7 +212,7 @@ theorem macTest_affine (K D R e : E) : macTest F K D R e = F.add (F.mul R D) (F.
     committed errors (`δ_j ≠ 0`), at most `3 N²` of the `N³` triples pass the MAC-only test, for any MAC error
     `err` the cheater derives from the coin and the weights: acceptance probability `≤ 3 / |F|`. -/
 theorem sacrifice_mac_test_accepts_le (rvec : E → List E) (ξ : List E) (j : Nat) (δ δ' K : E)
-    (hδ : δ ≠ F.zero) (hr : ∀ t, (rvec t).getD j F.zero = F.sub (F.mul t δ) δ') (hj : j < ξ.length)
+    (hδ : δ ≠ F.zero ∨ δ' ≠ F.zero) (hr : ∀ t, (rvec t).getD j F.zero = F.sub (F.mul t δ) δ') (hj : j < ξ.length)
     (err : Nat → E) :
     finCount (F.card * F.card * F.card) (fun i =>
       macTest F K (eltOf F (i.val % F.card))
@@ -238,6 +257,41 @@ theorem sacrifice_mac_test_accepts_le (rvec : E → List E) (ξ : List E) (j : N
   have hm : 2 * F.card * F.card = 2 * (F.card * F.card) := Nat.mul_assoc 2 _ _
   have hm1 : F.card * F.card * 1 = F.card * F.card := Nat.mul_one _
   omega
+
+
+/-- The per-entry residual vector the Rust test weights, built from `sacResidual`: entry `e` has the main product
+    `fx e + δs e`, the sacrifice product `fx₂ e + δs' e` and `F(ρ, Y)_e = fρ t e`. -/
+def residualVec {n : Nat} (fx fx₂ δs δs' : Fin n → E) (fρ : E → Fin n → E) (t : E) : List E :=
+  List.ofFn (fun e => sacResidual F t (F.add (fx e) (δs e)) (F.add (fx₂ e) (δs' e)) (fρ t e))
+
+theorem residualVec_getD {n : Nat} (fx fx₂ δs δs' : Fin n → E) (fρ : E → Fin n → E)
+    (hlin : ∀ t e, fρ t e = F.sub (F.mul t (fx e)) (fx₂ e)) (t : E) (j : Fin n) :
+    (residualVec F fx fx₂ δs δs' fρ t).getD j.val F.zero = F.sub (F.mul t (δs j)) (δs' j) := by
+  unfold residualVec
+  simp only [List.getD_eq_getElem?_getD, List.getElem?_ofFn, j.isLt]
+  exact sacResidual_errors_linear F t (fx j) (fx₂ j) (fρ t j) (δs j) (δs' j) (hlin t j)
+
+/-- **End to end, entrywise.** `sacrifice_mac_test_accepts_le` for the residual vector of an `n`-entry product with
+    committed errors `δs`, `δs'` that are not both zero at entry `j`: at most `3 N²` of the `N³` (coin, weight of
+    entry `j`, missing key part) triples pass the MAC-only test. -/
+theorem sacrifice_mac_test_accepts_le_entrywise {n : Nat} (fx fx₂ δs δs' : Fin n → E) (fρ : E → Fin n → E)
+    (hlin : ∀ t e, fρ t e = F.sub (F.mul t (fx e)) (fx₂ e)) (ξ : List E) (j : Fin n) (hj : j.val < ξ.length)
+    (hδ : δs j ≠ F.zero ∨ δs' j ≠ F.zero) (K : E) (err : Nat → E) :
+    finCount (F.card * F.card * F.card) (fun i =>
+      macTest F K (eltOf F (i.val % F.card))
+        (weightedResidual F (residualVec F fx fx₂ δs δs' fρ) ξ j.val (eltOf F (i.val / F.card / F.card))
+          (eltOf F (i.val / F.card % F.card)))
+        (err (i.val / F.card)) == F.zero)
+      ≤ 3 * (F.card * F.card) :=
+  sacrifice_mac_test_accepts_le F (residualVec F fx fx₂ δs δs' fρ) ξ j.val (δs j) (δs' j) K hδ
+    (residualVec_getD F fx fx₂ δs δs' fρ hlin · j) hj err
+
+/-- The post-coin attack at the MAC level: with `δ' = t δ` the value residual is `0`, so a cheater with no MAC error
+    passes the MAC-only test for every missing key part. -/
+theorem sacrifice_mac_accepts_error_chosen_after_coin (t x x₂ y δ K D : E) :
+    macTest F K D (sacResidual F t (F.add (F.mul x y) δ) (F.add (F.mul x₂ y) (F.mul t δ))
+      (F.mul (F.sub (F.mul t x) x₂) y)) F.zero = F.zero := by
+  rw [sacrifice_accepts_error_chosen_after_coin, macTest, F.mul_comm, FinFieldSpec.zero_mul, F.add_zero]
 
 end PcgSacrifice
 end Hfhss
