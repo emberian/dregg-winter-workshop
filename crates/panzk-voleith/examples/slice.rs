@@ -202,7 +202,11 @@ fn main() {
         compress(&mut hc, blk);
     }
     let w = c.eval(&pin);
-    assert_eq!(&w[..p_in], &sys.wires(&pin_words)[..p_in]);
+    // The program's rows inside the merged circuit compute what panzk-zkvm's own forward run
+    // computes, wire for wire.
+    let sys_w = sys.wires(&pin_words);
+    assert_eq!(sys_w.len(), prog.wires());
+    assert!((0..prog.wires()).all(|i| w[pw(i)] == sys_w[i]), "the merged program wires agree");
 
     let inst = Instance { circuit: &c, fixed, claims };
     println!(
@@ -216,6 +220,7 @@ fn main() {
     let bad: Vec<usize> = inst.claims.iter().enumerate().filter(|(_, (l, b))| l.eval(&w) != *b).map(|(i, _)| i).collect();
     let fixed_ok = inst.fixed.iter().all(|&(i, b)| w[i as usize] == b);
     println!("honest assignment: rows hold {}, fixed agree {fixed_ok}, failing claims {:?}", c.sat(&w), &bad[..bad.len().min(8)]);
+    assert!(c.sat(&w) && fixed_ok && bad.is_empty(), "the honest assignment satisfies the instance");
     for &i in bad.iter().take(4) {
         println!("  claim {i}: {:?} expected {} (wire values {:?})", inst.claims[i].0, inst.claims[i].1, inst.claims[i].0.ws.iter().map(|&x| w[x as usize]).collect::<Vec<_>>());
     }
