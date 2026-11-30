@@ -340,6 +340,12 @@ impl<'r> GpuFhe<'r> {
         Ok(())
     }
 
+    /// Replaces `ntt.comp` (the in-place transform) with another build of it, for timing experiments.
+    pub fn load_ntt(&mut self, spv: &[u8]) -> Result<(), String> {
+        self.p_ntt = self.vk.add_pipeline(&spv_words(spv), 3, 40)?;
+        Ok(())
+    }
+
     /// Replaces `ks_ntt.comp` with another build of it (another `KS_LS` workgroup size).
     pub fn load_ks_ntt(&mut self, spv: &[u8]) -> Result<(), String> {
         self.p_ks_ntt = self.vk.add_pipeline(&spv_words(spv), 15, 36)?;
@@ -573,11 +579,15 @@ impl<'r> GpuFhe<'r> {
                 }
                 let d = self.alloc(coef.len)?;
                 self.pointwise("convert", OP_CONVERT, &coef, &d, i, j, [0, 0])?;
-                if last_cols {
-                    self.fwd(j, shape, &d)?;
-                } else {
+                if shape == Shape::R2 {
+                    // The digit's column pass has its own label, so it can be counted and stubbed on its own.
                     self.slot("slot", j, &d, self.plane(shape), false)?;
                     self.ntt("ntt_rows", j, &d, false, false)?;
+                    if last_cols {
+                        self.ntt("ntt_cols_digit", j, &d, true, false)?;
+                    }
+                } else {
+                    self.fwd(j, shape, &d)?;
                 }
                 row.push(Some(d));
             }
@@ -685,10 +695,13 @@ impl<'r> GpuFhe<'r> {
             self.slot_conv(&coef, i, one(i, self), &targets, plane)?;
             self.free(coef);
             for (&j, d) in js.iter().zip(&outs) {
-                if last_cols {
-                    self.fwd_xz(j, shape, d, NttIo::InPlace)?;
-                } else {
+                if shape == Shape::R2 {
                     self.ntt("ntt_rows", j, d, false, false)?;
+                    if last_cols {
+                        self.ntt("ntt_cols_digit", j, d, true, false)?;
+                    }
+                } else {
+                    self.fwd_xz(j, shape, d, NttIo::InPlace)?;
                 }
             }
             let mut it = outs.into_iter();
@@ -1761,12 +1774,12 @@ pub mod gate {
         let mut runs = Vec::new();
         for (fuse_ip, fuse) in [(false, false), (true, false), (true, true)] {
             (g.fuse_ip, g.fuse) = (fuse_ip, fuse);
-            let before = ["ks_ip", "ks_ntt", "ntt_cols"].map(|l| count(g, l));
+            let before = ["ks_ip", "ks_ntt", "ntt_cols_digit", "ntt_cols"].map(|l| count(g, l));
             let u = g.batched(|g| g.relin_accumulate(&c2, &c3, &keys.k_z, &keys.k_xz));
             (g.fuse_ip, g.fuse) = (saved_ip, saved_fuse);
             let u = u?;
-            let after = ["ks_ip", "ks_ntt", "ntt_cols"].map(|l| count(g, l));
-            runs.push([0, 1, 2].map(|k| after[k] - before[k]));
+            let after = ["ks_ip", "ks_ntt", "ntt_cols_digit", "ntt_cols"].map(|l| count(g, l));
+            runs.push([0, 1, 2, 3].map(|k| after[k] - before[k]));
             let tag = match (fuse_ip, fuse) {
                 (false, _) => "separate inner product",
                 (true, false) => "inner product in ks_ntt",
@@ -1787,9 +1800,9 @@ pub mod gate {
         rep.checks.push(Check { name: format!("fused relin_accumulate ({mode}) dispatches ks_ip.comp zero times"), len: 1, mismatches: expect(fused[0] == 0 && sep[0] > 0) });
         rep.checks.push(Check { name: format!("fused relin_accumulate ({mode}) dispatches ks_ntt.comp once per prime"), len: 1, mismatches: expect(fused[1] == (L as u64 + 1) && sep[1] == 0) });
         rep.checks.push(Check {
-            name: format!("fused relin_accumulate ({mode}) runs {} fewer column NTT passes", r2_keys * L * L),
+            name: format!("fused relin_accumulate ({mode}) runs none of the {} digit column passes, the other column passes unchanged", r2_keys * L * L),
             len: 1,
-            mismatches: expect(sep[2] == fused[2] + (r2_keys * L * L) as u64),
+            mismatches: expect(sep[2] == (r2_keys * L * L) as u64 && fused[2] == 0 && sep[3] == fused[3]),
         });
         // One word of k_XZ's resident a half (digit 1, prime P) off by one: the fused accumulation must differ.
         let a = &keys.k_xz.a.as_ref().expect("resident a")[1][L];
@@ -2672,44 +2685,37 @@ pub mod bench {
                 push(&format!("relinearize, key a-halves resident, one submission, key inner product in the digit column NTT (ks_ntt), {how}"), Some(cpu), Some(gp), None);
             }
             g.fuse = false;
-            // Interleaved A/B of the two inner-product schedules: 10 runs each, alternating, summed GPU timestamp
-            // intervals of the one submission.
-            let mut t = [Vec::new(), Vec::new()];
-            let mut kern: [Vec<(&'static str, f64, u64)>; 2] = Default::default();
+            // Interleaved, on one clock (the sum of the GPU timestamp intervals of one submission): the two
+            // inner-product schedules and Amdahl stubs (named kernels not dispatched, output wrong). 10 rounds;
+            // each row reports the minimum with that run's kernel breakdown, and the median and maximum.
+            let variants: [(&str, bool, &[&'static str]); 6] = [
+                ("separate inner product (ks_ip)", false, &[]),
+                ("inner product in the digit column NTT (ks_ntt)", true, &[]),
+                ("Amdahl, separate, ks_ip + the converted digits' column passes not run (the region ks_ntt replaces)", false, &["ks_ip", "ntt_cols_digit"]),
+                ("Amdahl, separate, ks_ip not run", false, &["ks_ip"]),
+                ("Amdahl, separate, every NTT pass and ks_ip not run", false, &["ks_ip", "ntt_rows", "ntt_cols", "ntt_cols_digit"]),
+                ("Amdahl, separate, slot + convert + copy + md_fin not run", false, &["slot", "convert", "copy", "md_fin"]),
+            ];
+            let mut t: Vec<Vec<(f64, Vec<(&'static str, f64, u64)>)>> = vec![Vec::new(); variants.len()];
             for _ in 0..10 {
-                for (side, fuse_ip) in [(0, false), (1, true)] {
-                    g.fuse_ip = fuse_ip;
+                for (v, (_, fuse_ip, stub)) in variants.iter().enumerate() {
+                    g.fuse_ip = *fuse_ip;
+                    g.skip = stub.to_vec();
                     g.prof = Profile::default();
-                    g.batched(|g| g.relinearize(c, &keys.0, &keys.1, fhe.t()))?;
-                    t[side].push(g.prof.total());
-                    kern[side] = g.prof.0.iter().map(|(k, v)| (*k, v.0, v.1)).collect();
+                    let r = g.batched(|g| g.relinearize(c, &keys.0, &keys.1, fhe.t()));
+                    g.skip.clear();
+                    r?;
+                    t[v].push((g.prof.total(), g.prof.0.iter().map(|(k, e)| (*k, e.0, e.1)).collect()));
                 }
             }
-            for (side, what) in [(0, "separate inner product (ks_ip)"), (1, "inner product in the digit column NTT (ks_ntt)")] {
-                let v = &mut t[side];
-                v.sort_by(f64::total_cmp);
-                let mut k = std::mem::take(&mut kern[side]);
-                k.push(("median", v[v.len() / 2], 1));
-                k.push(("max", v[v.len() - 1], 1));
-                push(&format!("relinearize, {what}, 10 interleaved runs, sum of GPU kernel intervals (min)"), None, Some((v[0], k)), None);
-            }
-            // Amdahl: the same submission with some kernels not run at all (the output is wrong). What is left
-            // bounds what speeding those kernels up can gain.
-            for (fuse_ip, stub) in [
-                (false, &["ks_ip"][..]),
-                (false, &["ks_ip", "ntt_cols"][..]),
-                (false, &["ntt_rows", "ntt_cols"][..]),
-                (false, &["slot", "convert", "copy", "md_fin"][..]),
-                (true, &["ks_ntt"][..]),
-                (true, &["ntt_rows", "ntt_cols", "ks_ntt"][..]),
-            ] {
-                g.fuse_ip = fuse_ip;
-                g.skip = stub.to_vec();
-                let gp = best_gpu(g, reps, |g| g.batched(|g| g.relinearize(c, &keys.0, &keys.1, fhe.t())));
-                g.skip.clear();
-                let gp = gp?;
-                let path = if fuse_ip { "ks_ntt" } else { "separate inner product" };
-                push(&format!("Amdahl: relinearize ({path}, one submission) with {} not run (output wrong)", stub.join(" + ")), None, Some(gp), None);
+            for (v, (what, _, _)) in variants.iter().enumerate() {
+                let runs = &mut t[v];
+                runs.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let (med, max) = (runs[runs.len() / 2].0, runs[runs.len() - 1].0);
+                let (min, mut k) = runs.swap_remove(0);
+                k.push(("median", med, 1));
+                k.push(("max", max, 1));
+                push(&format!("relinearize, {what}, 10 interleaved runs, sum of GPU kernel intervals (min)"), None, Some((min, k)), None);
             }
             g.fuse_ip = saved_ip;
             g.fuse = saved;

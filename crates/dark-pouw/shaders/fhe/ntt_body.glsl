@@ -97,7 +97,7 @@ void main() {
                 uint64_t u = sm[iu], v = sm[iv];
                 uint64_t s = u + v;
                 sm[iu] = s >= p2 ? s - p2 : s;
-                sm[iv] = mul_lazy(u + p2 - v, w, ws, p);
+                sm[iv] = NTT_MUL(u + p2 - v, w, ws, p);
             }
             memoryBarrierShared();
             barrier();
@@ -105,7 +105,7 @@ void main() {
         }
         uint64_t ni = tab[pc.pb + TAB_NINV], nis = tab[pc.pb + TAB_NINV + 1u];
         for (uint q = tid; q < total; q += 256u) {
-            uint64_t x = mul_lazy(sm[q], ni, nis, p);
+            uint64_t x = NTT_MUL(sm[q], ni, nis, p);
             x = x >= p2 ? x - p2 : x;
             store(a0 + (q >> pc.logs) * estride + (q & cm) * cstride, x >= p ? x - p : x, p);
         }
