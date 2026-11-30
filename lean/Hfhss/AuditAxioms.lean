@@ -15,6 +15,7 @@ import Hfhss.WeightRandomizer
 import Hfhss.PcgSacrifice
 import Hfhss.RnsBconvBytes
 import Hfhss.RnsTruncation
+import Hfhss.RnsCompare
 
 /-!
 # Kernel Axiom Audit (`seL4` Verification Bar)
@@ -954,3 +955,24 @@ and zero custom `axiom` declarations.
 /-- info: 'Hfhss.RnsTruncation.range_rns_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms Hfhss.RnsTruncation.range_rns_sound
+
+-- RnsCompare: sarvam's exact comparison with trunc_rns's two-unit error
+/-- info: 'Hfhss.RnsCompare.greater_exact' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.RnsCompare.greater_exact
+
+/-- info: 'Hfhss.RnsCompare.greater_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.RnsCompare.greater_sound
+
+/-- info: 'Hfhss.RnsCompare.old_middle_bound_fails' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.RnsCompare.old_middle_bound_fails
+
+/-- info: 'Hfhss.RnsCompare.greater_wrong_with_upward_shift' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.RnsCompare.greater_wrong_with_upward_shift
+
+/-- info: 'Hfhss.RnsCompare.greater_wrong_with_two_tick_shift' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.RnsCompare.greater_wrong_with_two_tick_shift
