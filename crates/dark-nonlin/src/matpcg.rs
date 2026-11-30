@@ -412,6 +412,25 @@ impl Layout {
         &self.members[self.starts[b] as usize..self.starts[b + 1] as usize]
     }
 
+    /// Adds bucket-major leaf words (bucket `b`'s padded sub-domain after bucket `b - 1`'s) into `out` with the
+    /// partitioned pattern of [`spfss_eval_add`], without the point-function evaluation.
+    pub fn scatter_add_for_bench(&self, buf: &[u64], out: &mut [u64]) {
+        let shift = (out.len().trailing_zeros() as usize).min(PART_BITS);
+        let mut parts: Vec<Vec<(u32, u64)>> = vec![Vec::new(); out.len() >> shift];
+        let mut off = 0;
+        for b in 0..self.buckets {
+            for (&x, &v) in self.bucket(b).iter().zip(&buf[off..]) {
+                parts[(x as usize) >> shift].push((x, v));
+            }
+            off += 1 << self.bits[b];
+        }
+        for part in &parts {
+            for &(x, v) in part {
+                out[x as usize] = fp61_add(out[x as usize], v);
+            }
+        }
+    }
+
     /// Leaf words one full evaluation of a product touches.
     pub fn eval_words(&self) -> usize {
         self.bits.iter().map(|&b| 1usize << b).sum()
@@ -469,14 +488,47 @@ fn spfss_gen(g: &AesGgm, lay: &Layout, points: &[(usize, u64)], prg: &mut CtrPrg
     Ok((SpfssHalf { keys: h0 }, SpfssHalf { keys: h1 }))
 }
 
-/// Full evaluation, added into a dense algebra share.
-pub fn spfss_eval_add(g: &AesGgm, lay: &Layout, half: &SpfssHalf, out: &mut [u64], sc: &mut VdpfScratch, tmp: &mut Vec<u64>) {
+/// Buffers for [`spfss_eval_add`]. Leaf words are not added straight into the `|G|`-long share: every index
+/// receives three words from buckets spread over the whole domain, and those read-modify-writes miss the
+/// cache once `|G|` outgrows it. Words are first appended to one stream per `2^PART_BITS`-index partition
+/// (sequential writes), and each partition is then added while it sits in cache.
+pub struct EvalScratch {
+    sc: VdpfScratch,
+    tmp: Vec<u64>,
+    parts: Vec<Vec<(u32, u64)>>,
+}
+
+const PART_BITS: usize = 20;
+
+impl EvalScratch {
+    pub fn new() -> Self {
+        Self { sc: VdpfScratch::new(), tmp: Vec::new(), parts: Vec::new() }
+    }
+}
+
+impl Default for EvalScratch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Full evaluation of one party's half, added into a dense algebra share.
+pub fn spfss_eval_add(g: &AesGgm, lay: &Layout, half: &SpfssHalf, out: &mut [u64], es: &mut EvalScratch) {
+    let shift = (out.len().trailing_zeros() as usize).min(PART_BITS);
+    let nparts = out.len() >> shift;
+    es.parts.resize_with(nparts, Vec::new);
     for (b, k) in half.keys.iter().enumerate() {
-        tmp.resize(1 << k.domain_bits, 0);
-        vdpf_eval_full_into(g, k, tmp, sc);
-        for (&x, &v) in lay.bucket(b).iter().zip(tmp.iter()) {
+        es.tmp.resize(1 << k.domain_bits, 0);
+        vdpf_eval_full_into(g, k, &mut es.tmp, &mut es.sc);
+        for (&x, &v) in lay.bucket(b).iter().zip(es.tmp.iter()) {
+            es.parts[(x as usize) >> shift].push((x, v));
+        }
+    }
+    for part in es.parts.iter_mut() {
+        for &(x, v) in part.iter() {
             out[x as usize] = fp61_add(out[x as usize], v);
         }
+        part.clear();
     }
 }
 
@@ -630,7 +682,7 @@ pub fn expand(pb: &Public, key: &PartyKey, times: &mut ExpandTimes) -> TripleSha
     times.matmul += t0.elapsed().as_secs_f64();
     // The public a_b are the same in every oriented product, so the halves of all four products are summed per
     // (b, g) before Psi and the public multiplications: c^2 - 1 products per party, not 4 (c^2 - 1).
-    let (mut sc, mut tmp) = (VdpfScratch::new(), Vec::new());
+    let mut es = EvalScratch::new();
     let mut sum = vec![0u64; p.len()];
     let mut inner = vec![0u64; p.len()];
     for bi in 0..p.c {
@@ -639,7 +691,7 @@ pub fn expand(pb: &Public, key: &PartyKey, times: &mut ExpandTimes) -> TripleSha
             let t0 = now();
             sum.iter_mut().for_each(|v| *v = 0);
             for o in &key.oriented {
-                spfss_eval_add(&g, &pb.layout, &o.products[bi][gi], &mut sum, &mut sc, &mut tmp);
+                spfss_eval_add(&g, &pb.layout, &o.products[bi][gi], &mut sum, &mut es);
             }
             times.spfss += t0.elapsed().as_secs_f64();
             let t0 = now();
@@ -754,9 +806,9 @@ mod tests {
         let lay = Layout::new(&p, 11);
         let (h0, h1) = spfss_gen(&g, &lay, &ordered_product_points(&p, &e, &f), &mut prg).unwrap();
         let (mut s0, mut s1) = (vec![0u64; p.len()], vec![0u64; p.len()]);
-        let (mut sc, mut tmp) = (VdpfScratch::new(), Vec::new());
-        spfss_eval_add(&g, &lay, &h0, &mut s0, &mut sc, &mut tmp);
-        spfss_eval_add(&g, &lay, &h1, &mut s1, &mut sc, &mut tmp);
+        let mut es = EvalScratch::new();
+        spfss_eval_add(&g, &lay, &h0, &mut s0, &mut es);
+        spfss_eval_add(&g, &lay, &h1, &mut s1, &mut es);
         let sum: Vec<u64> = s0.iter().zip(&s1).map(|(a, b)| fp61_add(*a, *b)).collect();
         assert_eq!(sum, twisted_mul_dense(&p, &sparse_dense_vec(&p, &e), &sparse_dense_vec(&p, &f)));
     }
