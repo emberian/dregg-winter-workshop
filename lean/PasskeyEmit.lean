@@ -1,0 +1,67 @@
+import PanZk.Passkey.Program
+import PanZk.Zkvm.BinaryCircuit
+import PanZk.Compile.Recognize
+
+open PanZk.Compile PanZk.Zkvm PanZk.Zkvm.BinaryCircuit PanZk.Passkey
+open Dsig.Compiler.RegionDescriptor
+
+/-! `panzk-passkey-emit`, for the passkey glue program of shape `CDJLEN PREFIXLEN`
+(`PanZk.Passkey.Shape`):
+
+* `panzk-passkey-emit gates CDJLEN PREFIXLEN`: the binary gate table of the externalized program,
+  in the format of `panzk-zkvm-emit gates` (`gates N inputs I outputs O`, then one row per gate).
+* `panzk-passkey-emit schedule CDJLEN PREFIXLEN`: the memory schedule the prover's wiring needs,
+  read off the program's plan (`Shape.plan`) with the variable numbering of `lower`:
+
+      shape CDJLEN PREFIXLEN cdjCells pw nvars firstReq firstResp cellsUsed inputCells
+      load X Q R CELL          -- one per load: loaded variable, request, response, cell
+      store Q QV CELL          -- one per store: request, value variable, cell
+      read F Q CELL            -- one per cell a call reads
+      write F Q CELL WORD      -- one per cell a call writes, with the index of the output word
+
+  in program order. -/
+
+def bitStr (b : Bool) : String := if b then "1" else "0"
+
+/-- A gate row as `panzk-zkvm-emit gates` prints it. -/
+def renderRow (g : GateRow) : String :=
+  s!"{bitStr g.live} {bitStr g.c0} {bitStr g.c1x} {bitStr g.c1y} {bitStr g.c2} {g.opx} {g.opy}"
+
+def PanZk.Passkey.Shape.gateTable (sh : Shape) : String :=
+  let L : Layout := sh.layout 0
+  let gs := regionGatesBit (fragRegion L (externalize sh.program))
+  let header := s!"gates {gs.length} inputs {64 * nPorts L} outputs {64 * nPorts L}"
+  String.intercalate "\n" (header :: (rows gs).map renderRow) ++ "\n"
+
+/-- The schedule lines of a plan, with requests from `q` and responses from `r`. -/
+def scheduleLines : List Ev → Nat → Nat → List String
+  | [], _, _ => []
+  | .load x c :: rest, q, r => s!"load {x} {q} {r} {c}" :: scheduleLines rest (q + 1) (r + 1)
+  | .store qv c _ :: rest, q, r => s!"store {q} {qv} {c}" :: scheduleLines rest (q + 1) r
+  | .call f ins outs :: rest, q, r =>
+    (ins.zipIdx.map fun (c, i) => s!"read {f} {q + i} {c}") ++
+    (outs.zipIdx.map fun (c, j) => s!"write {f} {q + ins.length + j} {c} {j}") ++
+    scheduleLines rest (q + ins.length + outs.length) r
+
+def PanZk.Passkey.Shape.schedule (sh : Shape) : String :=
+  let head := s!"shape {sh.cdjLen} {sh.prefixLen} {sh.cdjCells} {sh.pw} {sh.nvars} {sh.firstReq} {sh.firstResp} {sh.cellsUsed} {sh.inputCells}"
+  String.intercalate "\n" (head :: scheduleLines sh.plan sh.firstReq sh.firstResp) ++ "\n"
+
+def parseShape (a b : String) : Option Shape := do
+  let cdjLen ← a.toNat?
+  let prefixLen ← b.toNat?
+  if prefixLen < cdjLen then some { cdjLen, prefixLen } else none
+
+def main (args : List String) : IO UInt32 := do
+  match args with
+  | [mode, a, b] =>
+    match parseShape a b with
+    | none => IO.eprintln "CDJLEN and PREFIXLEN must be natural numbers with PREFIXLEN < CDJLEN"; return 2
+    | some sh =>
+      match mode with
+      | "gates" => IO.print sh.gateTable; return 0
+      | "schedule" => IO.print sh.schedule; return 0
+      | _ => IO.eprintln s!"unknown mode {mode}"; return 2
+  | _ =>
+    IO.eprintln "usage: panzk-passkey-emit (gates | schedule) CDJLEN PREFIXLEN"
+    return 2

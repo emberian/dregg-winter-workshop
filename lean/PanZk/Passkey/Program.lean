@@ -101,8 +101,10 @@ inductive Ev where
   /-- Call coprocessor `f` on the cells `ins`, writing the cells `outs`. -/
   | call (f : Nat) (ins outs : List Nat)
 
-/-- The address of a cell. -/
-def cellAddr (c : Nat) : FExp := at_ (8 * c)
+/-- The address of a cell: `base ||| 8 c`. The statement requires `base` to be a multiple of the
+memory size in bytes, and then this is `base + 8 c` without a carry chain in the circuit (the
+glue's 123 address computations are most of its gates otherwise). -/
+def cellAddr (c : Nat) : FExp := if c = 0 then .var 0 else .op .Or (.var 0) (.const (BitVec.ofNat 64 (8 * c)))
 
 /-- `q := addr c₀; q + 1 := addr c₁; …`. -/
 def assignCells (q : Nat) : List Nat → List FStmt
