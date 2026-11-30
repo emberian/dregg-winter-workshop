@@ -1287,6 +1287,8 @@ mod tests {
         }
         wide.extend((0..4).map(|i| (acc >> (8 * i)) as u8));
         assert!(unpack_wide(&wide, 3).is_none());
-        assert!(pack_wide(&[i64::MAX]).is_none());
+        // 64-bit fields carry i64::MAX; i64::MIN would need 65 bits as a magnitude and is refused.
+        assert_eq!(unpack_wide(&pack_wide(&[i64::MAX, -i64::MAX]).unwrap(), 2).unwrap(), vec![i64::MAX, -i64::MAX]);
+        assert!(pack_wide(&[i64::MIN]).is_none());
     }
 }

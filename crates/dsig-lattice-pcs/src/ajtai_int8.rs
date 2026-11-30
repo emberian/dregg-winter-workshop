@@ -31,6 +31,7 @@ pub const A_PLANES: usize = 8;
 pub const S_PLANES: usize = 2;
 /// Output rows of the GEMM: `(r, c, pa)`.
 pub const M_ROWS: usize = SIS_RANK * RING_DIM * A_PLANES;
+const _: () = assert!(M_ROWS % 64 == 0);
 /// `k`-quads accumulated in `i32` before a flush to `i64`: each quad adds at most
 /// `4 * 255 * 128 < 2^17` in magnitude, so `2^13` quads stay below `2^30`.
 const QUAD_FLUSH: usize = 1 << 13;
@@ -85,30 +86,28 @@ impl Int8Ajtai {
         let k = cols * RING_DIM;
         let kq = k.div_ceil(4);
         let coeffs: Vec<Vec<[Fp; RING_DIM]>> = mat.iter().map(|row| row.iter().map(|a| a.to_coeff().0).collect()).collect();
-        let mut packed = vec![0u8; kq * M_ROWS * 4];
-        par::for_each_chunk_mut(&mut packed, M_ROWS * 4, |off, chunk| {
-            // One chunk per k-quad (the chunk size is a multiple of a quad's bytes).
-            debug_assert_eq!(off % (M_ROWS * 4), 0);
-            for (qi, quad) in chunk.chunks_mut(M_ROWS * 4).enumerate() {
-                let q = off / (M_ROWS * 4) + qi;
-                for kk in 0..4 {
-                    let kidx = 4 * q + kk;
-                    if kidx >= k {
-                        continue;
-                    }
-                    let (j, t) = (kidx / RING_DIM, kidx % RING_DIM);
-                    for r in 0..SIS_RANK {
-                        for c in 0..RING_DIM {
-                            let v = negacyclic_entry(&coeffs[r][j], c, t);
-                            for pa in 0..A_PLANES {
-                                let m = (r * RING_DIM + c) * A_PLANES + pa;
-                                quad[m * 4 + kk] = (v >> (8 * pa)) as u8;
-                            }
+        // One k-quad per task: `M_ROWS * 4` bytes, written in place.
+        let quads: Vec<Vec<u8>> = par::map_range(kq, 1, |q| {
+            let mut quad = vec![0u8; M_ROWS * 4];
+            for kk in 0..4 {
+                let kidx = 4 * q + kk;
+                if kidx >= k {
+                    continue;
+                }
+                let (j, t) = (kidx / RING_DIM, kidx % RING_DIM);
+                for r in 0..SIS_RANK {
+                    for c in 0..RING_DIM {
+                        let v = negacyclic_entry(&coeffs[r][j], c, t);
+                        for pa in 0..A_PLANES {
+                            let m = (r * RING_DIM + c) * A_PLANES + pa;
+                            quad[m * 4 + kk] = (v >> (8 * pa)) as u8;
                         }
                     }
                 }
             }
+            quad
         });
+        let packed = quads.concat();
         Self { cols, kq, packed }
     }
 
@@ -148,21 +147,22 @@ impl Int8Ajtai {
     pub fn gemm(&self, b: &[i8], n_cols: usize, kernel: Kernel) -> Vec<i64> {
         assert!(kernel.available(), "kernel {kernel:?} is not available on this CPU");
         assert_eq!(b.len(), n_cols * self.kq * 4);
-        let mut c = vec![0i64; M_ROWS * n_cols];
-        // Parallel over blocks of 64 rows; each block owns its rows of C.
-        par::for_each_chunk_mut(&mut c, 64 * n_cols, |off, rows| {
-            let m0 = off / n_cols;
+        // One task per block of 64 rows; each returns its rows of C.
+        let blocks: Vec<Vec<i64>> = par::map_range(M_ROWS / 64, 1, |blk| {
+            let mut rows = vec![0i64; 64 * n_cols];
+            let m0 = 64 * blk;
             match kernel {
-                Kernel::Scalar => gemm_scalar(&self.packed, self.kq, b, n_cols, m0, rows),
+                Kernel::Scalar => gemm_scalar(&self.packed, self.kq, b, n_cols, m0, &mut rows),
                 #[cfg(target_arch = "x86_64")]
-                Kernel::Avx512Vnni => unsafe { x86::gemm_avx512(&self.packed, self.kq, b, n_cols, m0, rows) },
+                Kernel::Avx512Vnni => unsafe { x86::gemm_avx512(&self.packed, self.kq, b, n_cols, m0, &mut rows) },
                 #[cfg(target_arch = "x86_64")]
-                Kernel::AvxVnni => unsafe { x86::gemm_avxvnni(&self.packed, self.kq, b, n_cols, m0, rows) },
+                Kernel::AvxVnni => unsafe { x86::gemm_avxvnni(&self.packed, self.kq, b, n_cols, m0, &mut rows) },
                 #[cfg(not(target_arch = "x86_64"))]
                 _ => unreachable!("checked available above"),
             }
+            rows
         });
-        c
+        blocks.concat()
     }
 
     /// `A s` for every slice, in NTT form: the leaf commitments of [`crate::commit::commit_fp`].
