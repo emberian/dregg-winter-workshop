@@ -26,8 +26,9 @@ set_option autoImplicit false
 
 /-! ## The binary path, to `mexec` -/
 
-/-- The output rows of a satisfied binary table hold `mexec` of the statement from the state on
-its input rows, and `ok = 1` on them means that run ended normally. -/
+/-- The output rows of a satisfied binary table decode to the variables of `mexec` of the
+statement from the state on its input rows, and `ok = 1` on them means that run ended normally.
+(The full output encoding is `encode` of that run; the chain needs only the variables and `ok`.) -/
 theorem binary_mexec (L : Layout) (p : FStmt) (hwf : p.WF L) (hb : p.BoundsWord) (o x y : Nat → Bool)
     (hsat : RowSat (rows (regionGatesBit (fragRegion L p))) o o x y)
     (hokIn : decodeWords o 0 (nPorts L) (okPort L) = 1) :
@@ -217,8 +218,8 @@ theorem plan_wfv (sh : Shape) : ∀ ev ∈ sh.plan, ev.WFv sh.nvars := by
          simp only [wfB, Bool.and_eq_true, decide_eq_true_eq, Shape.vA, Shape.vH] <;>
          (repeat' apply And.intro) <;> (try apply decide_eq_true) <;> first | omega | exact True.intro)
 
-/-- The externalized passkey statement is well formed and has no loop, at any layout with the
-program's variables. -/
+/-- The externalized passkey statement is well formed (`WF`, and `BoundsWord`, which holds because
+it is only assignments in sequence), at any layout with the program's variables. -/
 theorem externalize_wf (sh : Shape) (L : Layout) (hL : L.nvars = sh.nvars) :
     (externalize sh.program).WF L ∧ (externalize sh.program).BoundsWord := by
   apply wf_of_wfS L
