@@ -5,7 +5,7 @@
 //! miner chooses its own job, and `B = 0` makes every transcript tile factor as
 //! `M_{i,l,j} = E_{L,i} (E_{R,l} F_{L,l}) F_{R,j} = H_{i,l} F_{R,j}`, with a right factor `F_{R,j}` that does not depend
 //! on `l` (`cheater::solve_plane_stacked_cheater`). That miner skips the useful product and keeps an `r x N` right
-//! operand cache-resident; on skinny shapes it measured up to 1.64x the honest miner's ticket rate. With `B` the registered
+//! operand cache-resident; on skinny shapes its wall-clock ratio `c_eff` against the honest miner measured up to 1.64. With `B` the registered
 //! weight `W`, every tile is `A'_{i,l} W_{l,j} + (A'_{i,l} F_{L,l}) F_{R,j}`, the computation an honest miner does,
 //! whatever left operand the miner picks.
 //!
@@ -45,8 +45,8 @@ pub struct RegisteredWeight {
 }
 
 /// Rank deficit a registered weight's blocks may have (real Bonsai 27B layer-0 blocks have rank `>= 127` of 128). It
-/// bounds what a zero-row or low-rank block removes from the stacked factorization; it is not a bound on the cost of a
-/// structured full-rank block (see the module doc).
+/// excludes zero blocks, where the stacked factorization is exact, and blocks of rank below `r - 8`; it is not a bound on
+/// the cost of a structured block that passes it (see the module doc).
 pub const RANK_SLACK: usize = 8;
 
 impl RegisteredWeight {

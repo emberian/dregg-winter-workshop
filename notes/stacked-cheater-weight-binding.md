@@ -43,7 +43,7 @@ The public copy said "you cannot win without doing the multiply". For this miner
 - **Why the rank rule.** Binding only the winning strip is not enough when the registered weight itself has zero blocks:
   on those tiles the stacked factorization is exact (a low-rank block instead makes the `X W` half cheap). The identity matrix is full rank, yet seven in
   eight of its `128 x 128` blocks are zero at `K = N = 1024`. The rule excludes exactly that shape.
-- **What the rank rule does not do.** It does not bound the cost of `X W`. A full-rank structured block makes that
+- **What the rank rule does not do.** It does not bound the cost of `X W`. A structured block that passes the rule makes that
   product cheap for every miner of the weight, honest or not: a permutation, a diagonal with up to 8 zeros,
   `I + u v^T`, or a banded matrix. At `(16, 1024, 3584, 128)` that is about 1.9x fewer multiply-adds per nonce. Such a
   weight is a cheap job, not a cheat, but it is cheaper work per ticket. No check on a weight certifies that its product
@@ -59,7 +59,7 @@ miner commits. Two remaining degrees of freedom do not help:
 - **Choosing `A`.** `A` cannot cancel the noise: the noise is a hash of the root, which already commits to `A`.
 - **Reusing work across nonces.** The noise absorbs the nonce.
 
-Structure a full-rank weight still has, such as ternary entries and zeros, is available to every miner of that weight, honest
+Structure an admissible weight still has, such as ternary entries and zeros, is available to every miner of that weight, honest
 or not. It changes the work per ticket for that weight, not the honest miner's position against a cheater.
 
 A miner may still commit its own zero activations against the registered weight. That is a valid job with the same
@@ -70,7 +70,7 @@ What this is not: a lower bound. It does not prove that no algorithm computes th
 miner. It shows that the one structural shortcut found, choosing a degenerate `B`, is no longer a valid way to mine. Any
 faster algorithm for the tiles `A'_{i,l} W_{l,j}` is open to the honest miner too.
 
-## 3. The honest miner, measured fairly
+## 3. The honest miner on a fair footing (operation counts)
 
 For skinny jobs the old comparison measured a weak honest baseline. That miner formed the dense `B'` every nonce, which
 costs `K N r` multiply-adds. It also ran the denoise every nonce, although the product is needed once, for the winning nonce.
@@ -129,7 +129,7 @@ A template only commits to the target; it does not set it.
 
 - The step from TurboSHAKE256 to uniform noise and tickets is the random-oracle model. It is not mechanized.
 - The registry is a trust anchor: who may register a weight is not specified here. With permissionless registration, a
-  structured full-rank weight (section 2) is a cheap job. The design that removes the dependence on the weight's
+  structured weight that passes the rule (section 2) is a cheap job. The design that removes the dependence on the weight's
   structure is a dense, invertible, per-block right randomizer `S_j`, derived from `sigma` and the root but not the
   nonce. The miner mines `A' (W S + F_L F_R)`, computes `W S` once per block, and the useful product is
   `(A W S) S^{-1}`. It changes the proof (the verifier needs the `r x r` block `W_{l,j}`, not one strip), the C++ and
