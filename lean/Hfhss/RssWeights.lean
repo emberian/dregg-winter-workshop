@@ -20,7 +20,10 @@ Models `crates/dark-pouw/src/bin/bonsai27b_full_layer0_3proc/rss.rs`. The owner 
    (its two weight shares and the forwarded activation share `x_{c+1} + f - k`) has an explicit
    two-sided inverse (`rss_view_bijective`); hence for any two secrets there is a bijection of the
    randomness carrying one view onto the other (`rss_view_same_law`): the view under uniform
-   randomness has the same law for every `(w, x_{c+1})`.
+   randomness has the same law for every `(w, x_{c+1})`. The check's messages (hand-offs to the Beaver pair, the
+   zero test's MAC share) are the sender's share plus a mask the receiver lacks; with them the whole view still has
+   a secret-independent law (`rss_full_view_same_law`). The independence and uniformity of the masks (PRF outputs of
+   pair seeds the receiver does not hold, dealt Beaver masks) is the modelling assumption, not proved here.
 3. **Batched Freivalds.** The zero test of `RssBatch::verify` accepts the coin `c = (s, r)` iff
    `s^T D r = 0` for the error matrix `D`. If `D ≠ 0`, at most `2 p^(T+N-1)` coins of `GF(p)^(T+N)`
    are accepted (`freivalds_batch_count`), probability `≤ 2/p` (`freivalds_batch_sound_ratProb`);
@@ -137,6 +140,27 @@ theorem rss_view_same_law (c : Fin 3) (w x w' x' k : Fp61) :
   · intro rf; simp only [h2', h1]
   · intro rf; simp only [h2, h1']
   · intro rf; exact h2' _
+
+/-- The messages custodian `a` receives in `RssBatch::verify`, entry `i`: the sender's share `h i` (any function of
+    the secrets and of what `a` knows) plus the sender's zero-sharing term `g i - e i`, with `g i = F(s_{d+2,d})`
+    the mask `a` does not hold and `e i = F(s_{d,d+1})` the one it does (`Party::rss_handoff`; the zero test's MAC
+    share has the same form). Under `--weaken rss_mask` the message is `h i` alone, and for the shares of `W^T r`
+    `h` determines `Δ_1` (`rss.rs`, `rss_curious`). -/
+def handoffView {m : Nat} (h e g : Fin m → Fp61) : Fin m → Fp61 := fun i => h i + g i - e i
+
+/-- The whole view of one product and its check: weight shares, forwarded activation share, check hand-offs. For
+    any two values of the secrets (`w, x, h` against `w', x', h'`) a bijection of the randomness (dealing seeds,
+    forwarding mask, hand-off masks) carries one view onto the other, so with independent uniform masks the view's
+    law does not depend on the weight, the activation or the sender's shares. -/
+theorem rss_full_view_same_law {m : Nat} (c : Fin 3) (w x w' x' k : Fp61) (h h' e : Fin m → Fp61) :
+    ∃ σ τ : ((Fp61 × Fp61) × Fp61) × (Fin m → Fp61) → ((Fp61 × Fp61) × Fp61) × (Fin m → Fp61),
+      (∀ q, τ (σ q) = q) ∧ (∀ q, σ (τ q) = q) ∧
+      (∀ q, (view c w' x' k (σ q).1, handoffView h' e (σ q).2) = (view c w x k q.1, handoffView h e q.2)) := by
+  obtain ⟨σ0, τ0, hl, hr, hv⟩ := rss_view_same_law c w x w' x' k
+  refine ⟨fun q => (σ0 q.1, fun i => q.2 i + h i - h' i), fun q => (τ0 q.1, fun i => q.2 i - h i + h' i), ?_, ?_, ?_⟩
+  · intro ⟨a, g⟩; simp only [hl, Prod.mk.injEq, true_and]; funext i; grind
+  · intro ⟨a, g⟩; simp only [hr, Prod.mk.injEq, true_and]; funext i; grind
+  · intro ⟨a, g⟩; simp only [hv, Prod.mk.injEq, true_and]; funext i; simp only [handoffView]; grind
 
 /-! ## 3. Batched Freivalds -/
 
@@ -305,3 +329,7 @@ end Hfhss.RssWeights
 /-- info: 'Hfhss.RssWeights.freivalds_batch_rejects_example' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
 #print axioms Hfhss.RssWeights.freivalds_batch_rejects_example
+
+/-- info: 'Hfhss.RssWeights.rss_full_view_same_law' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.RssWeights.rss_full_view_same_law

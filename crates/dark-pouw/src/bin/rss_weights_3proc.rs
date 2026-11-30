@@ -368,10 +368,11 @@ fn run(dims: &Dims, threads: usize, tamper: Option<(&str, usize)>, weaken: Optio
 }
 
 /// Deviation classes: (tamper class, deviating custodian, what it does).
-const CLASSES: [(&str, usize, &str); 3] = [
+const CLASSES: [(&str, usize, &str); 4] = [
     ("rss_local", 1, "adds 2^8 to one entry of its local product share before authenticating it"),
     ("rss_forward", 2, "forwards its re-randomized activation share with 2^8 added to one entry"),
     ("rss_weight_copy", 0, "computes with W_p[0] + 2^8 (and S_p accordingly) and uses the same wrong copy in the check"),
+    ("rss_weight_copy_product", 2, "computes with W_p[0] + 2^8 (and S_p accordingly) and checks with the dealt copy"),
 ];
 
 fn bench_main(args: &[String]) -> Result<(), String> {
@@ -432,6 +433,16 @@ fn bench_main(args: &[String]) -> Result<(), String> {
             strong.as_ref().err().cloned().unwrap_or_else(|| "ACCEPTED".into()),
         ));
     }
+    // Detection-only row: a deviation inside the check (the product is honest) must make the real checker abort by
+    // a check, with no wrong output to compare (there is no weakened run: without the check the deviation never runs).
+    let inside = run(&suite_dims, threads, Some(("rss_check_wr", 2)), None);
+    let inside_ok = matches!(&inside, Err(e) if e.starts_with("CUSTODIAN_ABORT") && e.contains("MAC check with custodian"));
+    all_ok &= inside_ok;
+    println!("rss_check_wr (custodian 2 shifts its share of W^T r inside the check): real checker {} -> {}", if inside_ok { "REJECTS by check" } else { "does not reject by check" }, if inside_ok { "ok" } else { "FAIL" });
+    suite.push(format!(
+        "{{\"class\":\"rss_check_wr\",\"custodian\":2,\"deviation\":\"adds 2^8 to its value share of W^T r inside the check (product honest)\",\"real_checker_rejects_by_check\":{inside_ok},\"real_outcome\":{:?},\"ok\":{inside_ok}}}",
+        inside.as_ref().err().cloned().unwrap_or_else(|| "ACCEPTED".into())
+    ));
     // Privacy row: custodian 1, honest but curious, solves the shares of `W^T r` it receives from custodian 0 in the
     // check for its own missing key part. With the hand-off re-randomized the candidate must miss `Delta_1`; with
     // the 7ee5127 hand-off (`--weaken rss_mask`) it must hit it exactly.

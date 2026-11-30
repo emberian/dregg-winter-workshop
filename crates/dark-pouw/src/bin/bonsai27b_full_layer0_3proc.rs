@@ -99,6 +99,9 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     let mut p = Party::new(net, pair, urandom32());
     p.tamper_onehot = args.iter().any(|a| a == "--tamper-onehot") && id == 0;
     p.tamper = arg(args, "--tamper");
+    if secret && p.tamper.as_deref() == Some("linear") {
+        return Err("--tamper linear deviates in the public projection, which mode s does not run (its product deviations are rss_local, rss_forward, rss_weight_copy, rss_weight_copy_product)".into());
+    }
     // A rushing custodian that deviates in a Beaver opening and echoes its peers' MAC-check digests back.
     if p.tamper.as_deref() == Some("echo_mul_open") {
         p.tamper = Some("mul_open".into());
