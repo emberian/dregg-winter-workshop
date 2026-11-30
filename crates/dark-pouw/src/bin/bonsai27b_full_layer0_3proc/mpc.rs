@@ -249,6 +249,9 @@ pub struct Party {
     /// Test only: run each primitive's own sacrifice on PCG products too (the 78e1e4e construction).
     #[cfg(test)]
     pub force_prim_sac: bool,
+    /// Test only: take dealer-free truncation masks without rejecting `u >= p - 1` (the 5c0efdc construction).
+    #[cfg(test)]
+    pub no_mask_reject: bool,
     /// `pcg_rush` exploit: the coin contributions `a` already used.
     rush_coin: Option<([u8; 32], Option<Vec<u8>>)>,
 }
@@ -294,6 +297,8 @@ impl Party {
             e_views: Vec::new(),
             #[cfg(test)]
             force_prim_sac: false,
+            #[cfg(test)]
+            no_mask_reject: false,
             echo_digests: false,
             hide_shift: None,
             trunc_dual: false,

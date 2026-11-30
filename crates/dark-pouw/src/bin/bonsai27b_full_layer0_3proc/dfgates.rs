@@ -47,6 +47,50 @@ impl Party {
         self.to_pair(&bits, d)
     }
 
+    /// `n` dealer-free truncation masks as 61 authenticated bits each (element `e`'s bit `i` at `e * 61 + i`), pair-held
+    /// by `d`'s evaluators, each mask uniform on `[0, p - 1)`.
+    ///
+    /// `df_bits` gives `u` uniform on `[0, 2^61)`, but `p = 2^61 - 2^54 + 1`: reduced mod `p`, the values below `2^54 - 1`
+    /// would carry twice the weight, and `z = x + u` would leak `x` at statistical distance about `2^-7` per element.
+    /// So `n + n/16 + 128` masks are drawn and a mask is rejected when its top 7 bits are all 1 (`u >= p - 1`): the
+    /// product of those bits is computed with verified products and opened (MAC-checked) to `d`'s evaluators, which
+    /// reveals only the rejection. Running out of masks (negligible probability) aborts.
+    pub(super) fn df_mask_bits(&mut self, d: usize, n: usize) -> Au {
+        const NB: usize = 61;
+        let m = n + n / 16 + 128;
+        let bits = self.df_bits(d, NB * m);
+        #[cfg(test)]
+        if self.no_mask_reject {
+            return bits.range(0..NB * n);
+        }
+        // Top bits 54..=60 of every mask, multiplied pairwise down to one value per mask.
+        let mut fs: Vec<Au> = (54..NB).map(|i| bits.gather(&(0..m).map(|e| e * NB + i).collect::<Vec<_>>())).collect();
+        while fs.len() > 1 {
+            let pairs = fs.len() / 2;
+            let (mut l, mut r) = (Au::zeros(0), Au::zeros(0));
+            for k in 0..pairs {
+                l.extend(&fs[2 * k]);
+                r.extend(&fs[2 * k + 1]);
+            }
+            let ident: Vec<u32> = (0..(pairs * m) as u32).collect();
+            let prod = self.mul_map_at(&l, &r, &ident, Some(d));
+            let rest = if fs.len() % 2 == 1 { fs.pop() } else { None };
+            fs = (0..pairs).map(|k| prod.range(k * m..(k + 1) * m)).collect();
+            if let Some(f) = rest {
+                fs.push(self.to_pair(&f, d));
+            }
+        }
+        let top = self.to_pair(&fs[0], d);
+        let opened = self.open_pair(d, &top, "dfmask_top");
+        if self.id == d {
+            return Au::zeros(NB * n);
+        }
+        let keep: Vec<usize> = (0..m).filter(|&e| opened[e] == 0).take(n).collect();
+        assert!(opened.iter().all(|&c| c <= 1), "df_mask_bits: top-bit product is not a bit");
+        assert_eq!(keep.len(), n, "df_mask_bits: {} of {m} masks rejected; aborting", m - keep.len());
+        bits.gather(&keep.iter().flat_map(|&e| (e * NB..(e + 1) * NB)).collect::<Vec<_>>())
+    }
+
     /// `prod_r (x - r)` by a tree of verified products; returns the value and the dealer whose evaluators hold it.
     pub(super) fn df_poly_roots(&mut self, x: &Au, roots: &[i64]) -> (Au, usize) {
         assert!(roots.len() >= 2, "df_poly_roots: degree {}", roots.len());
