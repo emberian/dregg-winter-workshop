@@ -90,18 +90,21 @@ def xF : Term → XM Term
       let T ← liftG (internTm K)
       modify fun xs => { xs with mF := xs.mF.insert i T }
       return T
-/-- A node with its constants' provenance forgotten. A constant that some
-article defined under the name of a base constant is refused, since the
-forgotten constant would have to be at an instance of the base constant's
-type. -/
+/-- A node with its constants' provenance forgotten. The forgotten constant
+of a base constant's name must be at an instance of the base constant's
+type, which a defined constant of that name need not be; such a constant
+is refused unless its type matches. -/
 def xFKind : TKind → XM TKind
   | .const n p ty =>
     match p with
     | .undef => return .const n .undef (← xTy ty)
-    | _ =>
-      if (primPat n).isSome then
-        throw s!"a defined constant has the name of a base constant: {n.comps}"
-      else return .const n .undef (← xTy ty)
+    | _ => do
+      let TY ← xTy ty
+      match primPat n with
+      | none => return .const n .undef TY
+      | some pat =>
+        if (tyMatchE pat (eraseTy TY) []).isSome then return .const n .undef TY
+        else throw s!"a defined constant has the name of a base constant, at a type that is not an instance of the base constant's: {n.comps}"
   | .fvar n ty => return .fvar n (← xTy ty)
   | .bvar j ty => return .bvar j (← xTy ty)
   | .app f a ty => return .app (← xF f) (← xF a) (← xTy ty)
@@ -427,15 +430,26 @@ theorem xF_ok {s : Store} (hs : StoreOk s) : (t : Term) → ∀ {xs xs' : XS} {T
             · simp only [eraseTm, eraseTKind, eraseCProv, forgetC, hTYe]
           | _ =>
             simp only [xFKind] at hK
-            split at hK
-            · cases hK
-            · rename_i hpn
-              obtain ⟨TY, s₃, hTY, hK⟩ := xbind_ok hK
-              obtain ⟨hx₁, he₁, hTYok, hTYe⟩ := xTy_ok hs ty hx hnode.2.1 hTY
+            obtain ⟨TY, s₃, hTY, hK⟩ := xbind_ok hK
+            obtain ⟨hx₁, he₁, hTYok, hTYe⟩ := xTy_ok hs ty hx hnode.2.1 hTY
+            cases hpn : primPat n with
+            | none =>
+              rw [hpn] at hK
               obtain ⟨rfl, rfl⟩ := xpure_ok hK
-              refine ⟨hx₁, he₁, ⟨trivial, hTYok, instE_undef_of_none ?_⟩, ?_⟩
-              · simpa using hpn
-              · simp only [eraseTm, eraseTKind, eraseCProv, forgetC, hTYe]
+              exact ⟨hx₁, he₁, ⟨trivial, hTYok, instE_undef_of_none hpn⟩,
+                by simp only [eraseTm, eraseTKind, eraseCProv, forgetC, hTYe]⟩
+            | some pat =>
+              rw [hpn] at hK
+              by_cases hm : (tyMatchE pat (eraseTy TY) []).isSome = true
+              · simp only [hm, ite_true] at hK
+                obtain ⟨rfl, rfl⟩ := xpure_ok hK
+                refine ⟨hx₁, he₁, ⟨trivial, hTYok, ?_⟩,
+                  by simp only [eraseTm, eraseTKind, eraseCProv, forgetC, hTYe]⟩
+                obtain ⟨σ, hσ⟩ := Option.isSome_iff_exists.mp hm
+                simp only [InstE, genTyE, hpn]
+                exact tyMatchE_inst hσ
+              · simp only [hm, Bool.false_eq_true, ite_false] at hK
+                cases hK
         | fvar n ty =>
           simp only [xFKind] at hK
           obtain ⟨TY, s₃, hTY, hK⟩ := xbind_ok hK
