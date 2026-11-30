@@ -206,7 +206,8 @@ its own it is weak evidence against the owner.
   certifier built with FLI that fingerprints a cluster's traffic.
 - **Recomputation and fingerprints.** TOPLOC ([arXiv:2501.16007](https://arxiv.org/abs/2501.16007))
   and DiFR ([arXiv:2511.20621](https://arxiv.org/abs/2511.20621)) compare a provider's outputs or
-  activations with a trusted re-execution, within thresholds. Both name speculative decoding as a gap.
+  activations with a trusted re-execution, within thresholds. TOPLOC says it is "not capable of
+  detecting speculative decoding"; DiFR lists speculative decoding as not evaluated.
 - **Tolerance is a channel.** Zamir ([arXiv:2602.15756](https://arxiv.org/abs/2602.15756)) shows that
   layerwise approximate checks admit functionally equivalent networks whose output can be steered
   arbitrarily by errors of the permitted size. Hush-Up ([arXiv:2611.01097](https://arxiv.org/abs/2611.01097))
@@ -223,9 +224,10 @@ its own it is weak evidence against the owner.
 - Certificate Transparency's Merkle logs ([RFC 9162](https://www.rfc-editor.org/rfc/rfc9162)) prove
   append-only consistency. The RFC says a log showing split views "must be treated as a trusted third
   party" unless gossip catches it. No log covers events that never reach it.
-- Agent-logging systems from 2026, such as Tracekit ([arXiv:2609.35659](https://arxiv.org/abs/2609.35659),
-  witness cosigning) and Agent Flight Recorder ([arXiv:2609.01931](https://arxiv.org/abs/2609.01931)),
-  state the same limit: "a signer can sign only what reaches it".
+- Agent-logging systems from 2026 add hash chains, Merkle batching and witness cosigning: Tracekit
+  ([arXiv:2609.35659](https://arxiv.org/abs/2609.35659)) and Agent Flight Recorder
+  ([arXiv:2609.01931](https://arxiv.org/abs/2609.01931)). Tracekit states the limit directly: "a
+  signer can sign only what reaches it".
 - Audit sampling with `1-(1-f)^k` detection (Peigné et al., SASH, Plan A) assumes the sample is
   unpredictable to the prover before it commits (VRFs, [RFC 9381](https://www.rfc-editor.org/rfc/rfc9381);
   public beacons such as drand) and that the population is complete.
@@ -347,8 +349,8 @@ automaton, and the SHA-256, ECDSA and automaton checks on one committed table.
 - **Upstream soundness links** (§4.3). "Verifier accepts ⇒ `Sat`" for descriptors with deferred
   columns, the opening's soundness, Fiat–Shamir, and a proof of the wiring.
 - **Aggregation.** One proof per quarter instead of one per batch. A cumulative budget ("at most
-  N joules of training-like intervals") needs arithmetic over all batches, not an automaton; it
-  would use a Lean-emitted gate circuit (panzk's `CircuitCo`) or recursion.
+  N joules of training-like intervals") needs arithmetic over all batches, not an automaton.
+  (Speculation: a Lean-emitted gate circuit, as panzk's `CircuitCo` loads, or recursion.)
 - **Signature schemes.** Only P-256 (and ML-DSA-65) circuits exist. A meter or attestation report
   signed with another curve needs another descriptor.
 
@@ -471,7 +473,24 @@ hand-transcribed Lean model. There is no mechanical link between the RTL and the
 as a tap that hashes flow headers, or a meter that signs only what it measured. Our current RTL is
 not that, and the missing RTL-to-Lean equivalence is the same gap such a device would face.
 
-### 3.8 Where our work does not help
+### 3.8 Releasing a key on evidence of violation (witness encryption)
+
+A sibling probe in this repository ([`notes/probe-witness-encryption.md`](notes/probe-witness-encryption.md))
+tested Praxis witness encryption ([ePrint 2026/2971](https://eprint.iacr.org/2026/2971)) on our
+relations. The idea is a custodian-free escrow: an inspection key encrypted so that anyone holding
+evidence of a violation can decrypt it. The probe measured one SHA-256 preimage statement, encrypted
+directly to its Boolean quadratic system with no trusted setup: 0.56 GiB of ciphertext and about
+53 CPU-minutes to decrypt. Its estimate is that a P-256 signature check is far past the scheme's
+size ceiling. The Groth16 route that would fit it reintroduces a trusted setup holder who can
+decrypt everything.
+
+The statement "a leaf under a meter-signed SHA-256 Merkle root is a batch outside the envelope" fits
+at small depth, at about 7–8 GiB. The probe's verdict is "needs X": a treaty party that wants such
+a commitment device, a meter that signs Merkle roots, and acceptance of a non-post-quantum
+generic-group assumption. Its own observation is that the use is thin, since whoever holds the
+violating batch can usually just show it to the inspector.
+
+### 3.9 Where our work does not help
 
 - **Location.** Delay-based location is physics and key management. Nothing of ours bears on it.
 - **Physical tampering and key extraction.** These are the open problem in every hardware
@@ -600,11 +619,38 @@ for a build box):
     beside a violating signed batch are refused by the wiring.
   - A proof does not verify for another epoch.
 
-TESTRESULTS
+**Results.** At `771ad21` on a shared 32-core build box, all 7 proving tests and all 13 table and
+unit tests passed (`--include-ignored --test-threads=1`). The seven proofs took 704 s at a load
+of about 110. That is a correctness run, not a timing. One proof's prover holds about 9 GB
+resident: two at once reached 18.4 GB before another box's out-of-memory guard stopped them.
 
 ### 4.4 Cost
 
-COSTS
+Counts first: they are exact, and they are what any timing has to be explained by
+(`table_composition_by_coprocessor` in [`tests/table.rs`](crates/aikwua-telemetry/tests/table.rs)).
+
+| Committed bits | N = 16 | N = 128 |
+|---|---|---|
+| P-256 ECDSA (`ec`, `fin`, `key`) | 8,421,376 | 8,421,376 |
+| SHA-256, one 2^15-bit XOR-AND segment per block | 32,768 (1 block) | 163,840 (5 blocks) |
+| envelope automaton (256 steps, 4,096-row transition table) | 155,648 | 155,648 |
+| glue | 4,096 | 4,096 |
+| table (next power of two) | 2^24 | 2^24 |
+
+The signature check is 97% of the committed bits at either size. The envelope, which is the part
+that says anything about the samples, is under 2%. The table is 2^24 bits only because P-256 alone
+is 2^23 + 2^15 bits: everything else fits in the second half, which is otherwise empty. So the
+protocol's cost is essentially independent of `N` across 1–128 samples. Proving and verifying
+time should be close to one P-256 verification on the spine. The passkey verifier measured that
+at 18.9 s of a 24.8 s proof on the same kind of box.
+
+Two design consequences follow, and the second agrees with the witness-encryption probe (§3.8):
+
+- Batching more samples per signature is nearly free up to the automaton's 256 symbols.
+- A meter that signs one SHA-256 Merkle root per window of batches pays the P-256 cost once per
+  window. Each batch then costs a Merkle path (a few compressions) plus the automaton.
+
+TIMING
 
 ### 4.5 What is still open
 
@@ -633,6 +679,8 @@ lean/Emit.lean              aikwua-emit: writes or checks the descriptor artifac
 lean/Axioms.lean            #print axioms for the three headline theorems
 crates/aikwua-telemetry/    the proof system, its tests and a cost example
 scripts/dsig_pin_drift.py   checks the Lean and Rust dsig-v2 pins agree on what is used
+notes/probe-*.md, probe/    exploratory probes by a sibling lane (witness encryption, garbled RAM),
+                            each with its own verdict
 ```
 
 Lean (v4.36.0, dsig-v2 as a Lake dependency; the dependency's import closure is large, so build
