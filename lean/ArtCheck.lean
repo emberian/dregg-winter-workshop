@@ -160,12 +160,16 @@ def main (args : List String) : IO UInt32 := do
         IO.println s!"VLINK verified: definitions={L.length} open={U.length} distinct={distinct.length}"
         let base := PanZk.HolMeta.baseOpenB L U
         if base then
-          IO.println "BASE every open axiom is one of bool_defs' axioms: linked_bool applies, so every export holds in the base with no hypothesis"
+          IO.println "BASE every open axiom is one of bool_defs' axioms: linked_bool applies, so every export's sequent holds in the base, with no assumption beyond these checks"
         else
           let off := U.filter fun a => !(a.hyps.isEmpty &&
             PanZk.HolMeta.BoolDefs.axioms.any fun b =>
               PanZk.HolMeta.tmBeq (PanZk.HolMeta.forgetC (PanZk.HolMeta.eraseTm a.concl)) b)
-          IO.println s!"BASE {off.length} open axioms are not among bool_defs' axioms"
+          let undefTop := U.filter fun a => !PanZk.HolMeta.topDefB L (PanZk.HolMeta.eraseTm a.concl)
+          let clash := PanZk.HolMeta.BoolDefs.axioms.filter fun b =>
+            !(PanZk.HolMeta.leafAllB (fun n p _ => (match p with | .undef => true | _ => false) &&
+              !(L.any (·.1 == n))) (fun _ _ => true) (fun _ => true) b)
+          IO.println s!"BASE does not apply: {off.length} open axioms are not among bool_defs' axioms, {undefTop.length} mention a defined constant the list lacks, and {clash.length} of bool_defs' axioms mention a constant the list defines"
         if args.contains "--lean-axioms" then
           let mut out : Array String := #[]
           for (hs, c) in distinct.reverse do

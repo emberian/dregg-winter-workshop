@@ -46,9 +46,11 @@ What `lean/PanZk/HolMeta` proves about the OpenTheory checker in
   axioms as generated Lean terms, and `BoolDefsTrue` proves each true in
   every model reading the base standardly, hence `boolDefs_sat`.
 - `linked_bool`: when the verified link check leaves only those axioms
-  open (`baseOpenB`, a computation), every export holds in the base's model
-  with no further hypothesis. It applies to `bool_defs` alone: its 10
-  exports are true unconditionally. `panzk-art --link` exits 0 exactly then.
+  open (`baseOpenB`, a computation), every export's sequent holds in the
+  base's model with no further assumption. `panzk-art --link` evaluates
+  those computations by running their compiled code, and exits 0 exactly
+  when they succeed; it does so on `bool_defs` alone, so its 10 exports
+  hold. The run is not a kernel-checked certificate.
 - To get the vendored articles there, the HOL4 theories proving their
   other open axioms must be exported (bool, relation, sum, option, pair,
   num, quotient) and linked; with marker and combin after bool_defs, 198 of
