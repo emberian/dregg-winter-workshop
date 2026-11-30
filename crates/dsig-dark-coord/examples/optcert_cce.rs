@@ -14,6 +14,9 @@ use dsig_dark_coord::optcert::solver::{Backend, Tighten};
 use std::time::Instant;
 
 const PIVOT_CAP: usize = 200_000;
+/// PDHG iteration cap for the measurement (a certificate extraction, with an exact solve, every
+/// 32 iterations).
+const PDHG_CAP: usize = 4096;
 
 fn ms(t: Instant) -> f64 {
     (t.elapsed().as_secs_f64() * 1e3 * 1000.0).round() / 1000.0
@@ -103,7 +106,7 @@ fn run(n: usize, m: usize, kind: GameKind, seed: u64, rounds: usize) {
         Err(e) => out += &format!(",\"margin_error\":\"{e:?}\""),
     }
     let t = Instant::now();
-    let backend = Backend::Pdhg { options: pdhg::Options::default(), margin: q(0), tighten: Tighten::None, row_margin: q_frac(1, 8) };
+    let backend = Backend::Pdhg { options: pdhg::Options { max_iters: PDHG_CAP, check_every: 32, ..pdhg::Options::default() }, margin: q(0), tighten: Tighten::None, row_margin: q_frac(1, 8) };
     match solve_margin(&mlp, &backend, &GapBound::Relative(q_frac(1, 20))) {
         Ok(r) => {
             out += &format!(",\"pdhg_iters\":{},\"pdhg_ms\":{},\"pdhg_cert_bits\":{},", r.steps, ms(t), r.cert_bits);
