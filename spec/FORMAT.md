@@ -1,8 +1,11 @@
 # Canonical S-expression interchange format
 
 One format is shared by the HOL4 exporter (`hol4/`), the Lean port (`lean/PanZk/`) and the Lean
-emitters (`panzk-emit`, `panzk-zkvm-emit`), which read programs and states in it. HOL4 is the source of truth: every vector file in `vectors/`
-is printed by HOL4 from terms it evaluated with the upstream CakeML Pancake definitions.
+emitters (`panzk-emit`, `panzk-zkvm-emit`), which read programs and states in it. HOL4 is the source of truth: `vectors/crep.sexp`,
+`vectors/pan.sexp` and `vectors/compile.sexp` are printed by HOL4 (`hol4/pancakeVectorScript.sml`)
+from terms it evaluated with the upstream CakeML Pancake definitions. `vectors/teeth/` holds a
+hand-written mutant (a store of 99 recorded with final memory 100) that HOL4 did not print; no
+checker in the tree reads it yet.
 
 ## Lexical layer
 
