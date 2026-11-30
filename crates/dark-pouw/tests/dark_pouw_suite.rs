@@ -817,7 +817,7 @@ fn stacked_cheater_proof_rejected_by_registered_weight() {
     let mut other = registered.clone();
     other.primes[0] += 2;
     assert!(!verify_winning_tile_registered(&h, &d, &job.primes, &pf, dm, target, &other, &opening));
-    assert!(!verify_winning_tile_registered(&h, &d, &job.primes, &pf, dm, target, &registered, &WeightOpening { path: vec![] }));
+    assert!(!verify_winning_tile_registered(&h, &d, &job.primes, &pf, dm, target, &registered, &WeightOpening { strips: vec![], paths: vec![] }));
 
     // Zeroing one B strip of W: a win on that strip is rejected, wins on intact strips are accepted.
     let (zl, zj, zsv) = (1usize, 2usize, 1usize);
