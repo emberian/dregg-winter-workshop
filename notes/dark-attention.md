@@ -215,7 +215,10 @@ against the decode's 1.9 MB per head per token at `C = 64`.
 ## 6. Tested: deviation suites
 
 Each class is one custodian deviating once; the real checker must abort at the check that targets it, and the
-weakened checker must let the same deviation through. Run at full width on bb2 and at small shapes on the Mac.
+weakened checker must let the same deviation through. Run at full width on bb2 (attention: `D = 256`, `T = 64`,
+row-maximum mode, at eb1b653, `validation/results/dark_attention_3proc_suite_bb2.json`; GDN: 4 heads, `d = 128`,
+`C = 8`, at 8a3e9b6, `validation/results/dark_gdn_3proc_suite_bb2.json`), all classes passing, and at small shapes on
+the Mac after every change.
 
 * Attention (`--suite`, 9 classes): forged forwards of the cached keys, cached values, new key, new value, query and
   exp weights; forged local score and value products; and `final_bit_dealer`. Every forward and product class is
