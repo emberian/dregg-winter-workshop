@@ -29,6 +29,7 @@ import Dsig.Piop.PiopVerifier
 import Dsig.Piop.PiopFs
 import Dsig.Ir.SecondPhase
 import Dsig.Piop.PiopZkVerifier
+import Dsig.Piop.PiopZkGroup
 import Dsig.Piop.PiopZkSound
 import Dsig.Piop.PiopSound
 import Dsig.Piop.PiopSoundTeeth
@@ -160,6 +161,7 @@ import Dsig.Emit.Aes128GcmTeethGates
 import Dsig.Emit.Aes128GcmTeethGhBool
 import Dsig.Emit.P256EcdsaDescriptor
 import Dsig.Emit.P256EcdsaSound
+import Dsig.Emit.P256EcdsaASound
 import Dsig.Emit.P256EcdsaASound
 import Dsig.Emit.P256.EcdsaKeyTeeth
 import Dsig.Emit.P256.Link
