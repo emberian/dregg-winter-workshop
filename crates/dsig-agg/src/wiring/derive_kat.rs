@@ -77,7 +77,7 @@ impl KStmt {
     fn text(&self) -> String {
         let mut s = format!("stmt {} {}\n", self.name, self.perms);
         for r in &self.runs {
-            let bits = r.bits.as_ref().map_or("-".to_string(), |b| hex(b));
+            let bits = r.bits.as_ref().filter(|b| !b.is_empty()).map_or("-".to_string(), |b| hex(b));
             s += &format!("r {} {} {} {} {} {} {} {}\n", if r.input { "i" } else { "o" }, r.perm, r.start, r.len, r.flags, r.link_byte, r.link, bits);
         }
         s + "end\n"
@@ -185,7 +185,7 @@ fn mutate(rng: &mut Rng, s: &KStmt, k: usize) -> KStmt {
     }
     let i = rng.below(m.runs.len());
     let step = |rng: &mut Rng, x: u8| -> u8 { [x.wrapping_sub(8), x.wrapping_sub(1), x.wrapping_add(1), x.wrapping_add(8)][rng.below(4)] };
-    match rng.below(8) {
+    match rng.below(11) {
         0 => m.runs[i].flags ^= 1 << rng.below(3),
         1 => m.runs[i].link = rng.below(m.perms + 1) as u32,
         2 => m.runs[i].link_byte = step(rng, m.runs[i].link_byte),
@@ -208,10 +208,13 @@ fn mutate(rng: &mut Rng, s: &KStmt, k: usize) -> KStmt {
         6 => {
             m.runs.remove(i);
         }
-        _ => {
+        7 => {
             let r = m.runs[i].clone();
             m.runs.insert(i, r);
         }
+        8 => m.runs[i].bits = None,
+        9 => m.runs[i].perm = rng.below(m.perms),
+        _ => m.runs[i].input = !m.runs[i].input,
     }
     m
 }
@@ -278,6 +281,19 @@ fn edge_cases() -> Vec<KStmt> {
         st("run-empty", 1, vec![r(true, 0, 0, 0, k, 0, 0)]),
         st("run-past-state", 1, vec![r(true, 0, 196, 8, k, 0, 0)]),
         st("free-runs", 2, vec![r(true, 0, 0, 200, 0, 0, 0), r(false, 1, 0, 200, 0, 0, 0)]),
+        st("no-permutations", 0, vec![]),
+        st("next-and-root", 2, vec![{
+            let mut x = root.clone();
+            x.flags |= nx;
+            x.link = 1;
+            x
+        }, r(false, 0, 16, 184, nx, 0, 1), r(true, 1, 0, 200, k | sp, 0, 0)]),
+        st("digest-next-root", 3, vec![{
+            let mut x = root.clone();
+            x.flags |= nx | dg;
+            x.link = 1;
+            x
+        }, r(false, 0, 16, 184, nx, 0, 1), r(true, 1, 0, 200, k | sp, 0, 0), r(true, 2, 0, 16, c, 0, 0)]),
     ]
 }
 
@@ -336,15 +352,22 @@ fn parse(text: &str) -> Vec<(KStmt, Vec<String>)> {
             }
             let w: Vec<&str> = l.split(' ').collect();
             assert_eq!((w[0], w.len()), ("r", 9), "line {l}");
+            let bits = (w[8] != "-").then(|| unhex(w[8]));
+            let len: u8 = w[4].parse().expect("len");
+            assert!(bits.as_ref().is_none_or(|b| b.len() == len as usize), "bit-column bytes of line {l}");
             s.runs.push(KRun {
-                input: w[1] == "i",
+                input: match w[1] {
+                    "i" => true,
+                    "o" => false,
+                    side => panic!("side {side} in line {l}"),
+                },
                 perm: w[2].parse().expect("perm"),
                 start: w[3].parse().expect("start"),
-                len: w[4].parse().expect("len"),
+                len,
                 flags: w[5].parse().expect("flags"),
                 link_byte: w[6].parse().expect("link byte"),
                 link: w[7].parse().expect("link"),
-                bits: (w[8] != "-").then(|| unhex(w[8])),
+                bits,
             });
         }
         let mut verdict = Vec::new();

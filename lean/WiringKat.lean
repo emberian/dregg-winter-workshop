@@ -62,6 +62,7 @@ def addRun (b : StmtBuild) (ws : List String) : Except String StmtBuild := do
     let flags ← natArg flags
     let linkByte ← natArg linkByte
     let link ← natArg link
+    unless bits == "-" || bytes.size == len do throw s!"{bytes.size} bit-column bytes on a run of {len}"
     let r : WiringRun := { start, len, flags, linkByte, link, bits := fun i => bytes.getD i 0 }
     match side with
     | "i" => return { b with kin := b.kin.modify p (· ++ [r]) }
