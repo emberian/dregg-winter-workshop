@@ -136,10 +136,10 @@ def ext5Limb (l : Nat) : Ext5 :=
    if l = 4 then Fp61.one else Fp61.zero⟩
 
 /-- The Lean verdict on a proof prefix: parse, the shape checks of `verify_zk`, then `verifyZk`
-on the Fiat-Shamir channel. With a second phase, `external` is the caller's bytes and `pub2` the
+on the Fiat-Shamir channel, with `K` bus terms per committed inverse. With a second phase, `external` is the caller's bytes and `pub2` the
 verifier's second-phase public columns at the challenge. -/
 def verifyZkBytes (protocol descBytes : List UInt8) (d : CanonicalDescriptor) (pub : TableAssignment)
-    (external : List UInt8) (pub2 : Ext5 → TableAssignment) (proof : List UInt8) :
+    (K : Nat) (external : List UInt8) (pub2 : Ext5 → TableAssignment) (proof : List UInt8) :
     Except ZErr (ZClaims Ext5) := do
   let p ← parseProof proof
   let bus := !(gkrTables d).isEmpty
@@ -147,6 +147,6 @@ def verifyZkBytes (protocol descBytes : List UInt8) (d : CanonicalDescriptor) (p
       p.channel.isSome ≠ bus || p.psi.isSome ≠ bus ||
       p.phase2.isSome ≠ !(secondColumns d isCommittedCol).isEmpty then throw .shape
   let ext := if d.secondPhase.isSome then some external else none
-  verifyZk ext5Base ext5Limb zfsChan d pub pub2 (initState protocol descBytes d pub [] [], items p ext)
+  verifyZk ext5Base ext5Limb zfsChan d pub K pub2 (initState protocol descBytes d pub [] [], items p ext)
 
 end Dsig.Piop.PiopZkFs

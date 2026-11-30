@@ -28,7 +28,7 @@ def render (d : CanonicalDescriptor) : Except ZErr (ZClaims Ext5) → String
     "ok" ++
     String.join (c.cols.map (fun e => s!";c{e.table}.{e.column}@{hexExts e.point}={hexExts [e.value]}")) ++
     String.join (c.libra.map (fun e => s!";l{e.slot}.{e.ell}@{hexExts [e.r]}={hexExts [e.value]}")) ++
-    String.join (c.psi.map (fun e => s!";p{e.term}.{e.limb}@{hexExts e.point}={hexExts [e.value]}"))
+    String.join (c.psi.map (fun e => s!";p{e.group}.{e.limb}@{hexExts e.point}={hexExts [e.value]}"))
   | .error e =>
     let tn := fun (ti : Nat) => (d.tables.getD ti ⟨"", 0, []⟩).name
     match e with
@@ -54,14 +54,14 @@ def phase2Pub (late : TableAssignment) (c : Ext5) : TableAssignment := fun tn cn
 and the second-phase public columns that are not functions of the challenge. -/
 def runCase (line : String) : String × String × String :=
   match line.splitOn " " with
-  | ["case", name, proto, cbor, pubs, proof, want] =>
+  | ["case", name, k, proto, cbor, pubs, proof, want] =>
     match decodeDescriptorBytes (unhex cbor) with
-    | some d => (name, render d (verifyZkBytes (unhex proto) (unhex cbor) d (parsePub d pubs) []
+    | some d => (name, render d (verifyZkBytes (unhex proto) (unhex cbor) d (parsePub d pubs) k.toNat! []
         (fun _ _ _ _ => Fp61.ofNat 0) (unhex proof)), want)
     | none => (name, "descriptor does not decode", want)
-  | ["case2", name, proto, cbor, pubs, ext, late, proof, want] =>
+  | ["case2", name, k, proto, cbor, pubs, ext, late, proof, want] =>
     match decodeDescriptorBytes (unhex cbor) with
-    | some d => (name, render d (verifyZkBytes (unhex proto) (unhex cbor) d (parsePub d pubs) (unhex ext)
+    | some d => (name, render d (verifyZkBytes (unhex proto) (unhex cbor) d (parsePub d pubs) k.toNat! (unhex ext)
         (phase2Pub (parsePub d late)) (unhex proof)), want)
     | none => (name, "descriptor does not decode", want)
   | _ => (line.take 40 |>.toString, "malformed line", "")
@@ -82,6 +82,9 @@ def firstDiff (a b : String) : Nat :=
   (n, i, (got.drop (i - min i 40)).take 200 |>.toString, (want.drop (i - min i 40)).take 200 |>.toString))
 #guard katLines.length ≥ 25
 #guard mismatches.isEmpty
+-- both one term per `psi` and groups of several
+#guard katLines.any (·.startsWith "case box/")
+#guard katLines.any (·.startsWith "case box_k1/")
 -- the second phase: an accepting case and rejections
 #guard (katLines.filter (·.startsWith "case2 ")).length ≥ 4
 #guard (katLines.filter (·.startsWith "case2 ")).any (fun l => (runCase l).2.2.startsWith "ok")

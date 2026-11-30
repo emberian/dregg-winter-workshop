@@ -519,7 +519,7 @@ def hatTab (ti c : Nat) : Nat → F :=
 def ZkClaimsOk (cls : ZClaims F) : Prop :=
   (∀ cl ∈ cls.cols, cl.value = mle (hatTab ι d pub Chat cl.table cl.column) cl.point) ∧
   (∀ cl ∈ cls.libra, cl.value = libraEval ι limb Gc cl.slot cl.ell cl.r) ∧
-  (∀ cl ∈ cls.psi, cl.value = mle (fun j => ι (Psi cl.term cl.limb j)) cl.point)
+  (∀ cl ∈ cls.psi, cl.value = mle (fun j => ι (Psi cl.group cl.limb j)) cl.point)
 
 instance (cls : ZClaims F) : Decidable (ZkClaimsOk ι limb d pub Chat Gc Psi cls) := by
   unfold ZkClaimsOk; exact inferInstance
