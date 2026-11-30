@@ -12,6 +12,7 @@ import Hfhss.ThreeCustodianNoise
 import Hfhss.AuthenticatedShares
 import Hfhss.ActiveFhe
 import Hfhss.VerifiedGates
+import Hfhss.BitTruncation
 import Hfhss.ValidationLiftAndRounding
 import Hfhss.SettlementSoundness
 import Hfhss.ScalarOneHot
