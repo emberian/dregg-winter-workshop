@@ -2,51 +2,52 @@ import PanZk.OpenTheory.Check
 import PanZk.OpenTheory.Link
 import PanZk.HolMeta.LinkCheck
 import PanZk.HolMeta.BoolDefsTrue
+import PanZk.HolMeta.LinkFastBase
 
 open PanZk.OpenTheory
 
-/-- The names of the constants at a term's leaves. -/
-def leafConsts : Term → List OTName
-  | .mk _ (.const n _ _) => [n]
-  | .mk _ (.fvar _ _) => []
-  | .mk _ (.bvar _ _) => []
-  | .mk _ (.app f a _) => leafConsts f ++ leafConsts a
-  | .mk _ (.abs _ x _) => leafConsts x
+/-- The defined names among a term's leaf constants, each node visited once. -/
+partial def leafNamesInto (dm : Std.HashMap OTName Term) (t : Term)
+    (st : Std.HashSet Nat × Std.HashSet OTName) : Std.HashSet Nat × Std.HashSet OTName :=
+  if st.1.contains t.id then st else
+  let st := (st.1.insert t.id, st.2)
+  match t.kind with
+  | .const n _ _ => if dm.contains n then (st.1, st.2.insert n) else st
+  | .app f a _ => leafNamesInto dm a (leafNamesInto dm f st)
+  | .abs _ x _ => leafNamesInto dm x st
+  | _ => st
 
-/-- The constant definitions the exports record, first definition of each
-name only, with ids erased and provenance forgotten, ordered latest first
-so that each right-hand side mentions only names further down. The order
-is found here and checked by `linkValidate`. -/
-def defList (rs : List Report) : List (OTName × Term) := Id.run do
-  let mut seen : Std.HashSet OTName := {}
-  let mut found : Array (OTName × Term) := #[]
-  for r in rs do
-    for th in r.exports do
-      for d in th.defs do
-        match d with
-        | .cdef n rhs =>
-          if !seen.contains n then
-            seen := seen.insert n
-            found := found.push (n, PanZk.HolMeta.forgetC (PanZk.HolMeta.eraseTm rhs))
-        | .tdef .. => pure ()
-  -- emit an entry once every defined name it mentions is emitted
+/-- An order of the defined names, latest definition first, so that each
+right-hand side mentions only names further down: names in dependency
+order, reversed. Untrusted: `linkFast` checks it. Names on a cycle are
+put first, where the check refuses them. -/
+def orderOf (ls : List (List PanZk.HolMeta.XThm)) : List OTName := Id.run do
+  let dm := PanZk.HolMeta.defMapOf ls
+  let mut deps : Std.HashMap OTName (List OTName) := {}
+  let mut users : Std.HashMap OTName (List OTName) := {}
+  let mut indeg : Std.HashMap OTName Nat := {}
+  for (n, T) in dm.toList do
+    let ds := ((leafNamesInto dm T ({}, {})).2.erase n).toList
+    deps := deps.insert n ds
+    indeg := indeg.insert n ds.length
+    for m in ds do
+      users := users.insert m (n :: users.getD m [])
+  let mut queue := (dm.toList.map Prod.fst).filter fun n => indeg.getD n 0 == 0
+  let mut emitted : Array OTName := #[]
   let mut done : Std.HashSet OTName := {}
-  let mut acc : List (OTName × Term) := []
-  let mut pending := found.toList
-  let mut progress := true
-  while progress && !pending.isEmpty do
-    progress := false
-    let mut rest := []
-    for (n, F) in pending do
-      if (leafConsts F).all (fun m => !seen.contains m || done.contains m) then
-        done := done.insert n
-        acc := (n, F) :: acc
-        progress := true
-      else
-        rest := rest ++ [(n, F)]
-    pending := rest
-  -- anything left is cyclic; append it so that the check reports it
-  return pending.reverse ++ acc
+  while !queue.isEmpty do
+    match queue with
+    | [] => pure ()
+    | n :: rest =>
+      queue := rest
+      emitted := emitted.push n
+      done := done.insert n
+      for u in users.getD n [] do
+        let d := indeg.getD u 0 - 1
+        indeg := indeg.insert u d
+        if d == 0 then queue := u :: queue
+  let cyclic := (dm.toList.map Prod.fst).filter fun n => !done.contains n
+  return cyclic ++ emitted.toList.reverse
 
 def nameLean (n : OTName) : String :=
   "⟨[" ++ ", ".intercalate (n.comps.map fun c =>
@@ -74,29 +75,12 @@ partial def tmLean : Term → Option String
   | .mk _ (.abs b x ty) => do return s!"(lm {← tyLean b} {← tmLean x} {← tyLean ty})"
 end
 
-/-- Why the verified link check refused, for the message. -/
-def vlinkReason (L : List (OTName × Term)) (rs : List (String × Report)) : String := Id.run do
-  if !PanZk.HolMeta.envOkB L then
-    return "the definition list is not well formed (a right-hand side mentions a later or equal name, a name repeats, or = is defined)"
-  for (path, r) in rs do
-    for th in r.exports do
-      for d in th.defs do
-        if !PanZk.HolMeta.defOkB L d then
-          let what := match d with
-            | .cdef n _ => s!"constant {n.comps}"
-            | .tdef n .. => s!"type {n.comps} (type definitions are not covered)"
-          return s!"{path}: an export records {what}, which disagrees with the definition list"
-  if !PanZk.HolMeta.exportsInstB L (rs.map Prod.snd) then
-    return "a defined constant occurs in an export at a type that is not an instance of its definition's type"
-  if !PanZk.HolMeta.recordedB L (rs.map Prod.snd) then
-    return "an entry of the definition list is not a constant definition any export records"
-  return "unknown"
-
 /-- Replay OpenTheory articles and print the theorems they export. With
 `--link`, also link them in the order given (see `PanZk.OpenTheory.Link`)
-and list every axiom no earlier article exports. The verified check `PanZk.HolMeta.linkValidate` also runs and
-prints its own count of open axioms (`VLINK`); that count is the one
-`linked_validated` is about, and `BASE` says whether `linked_bool` applies.
+and list every axiom no earlier article exports. The verified check `PanZk.HolMeta.linkFast` also runs and
+prints its own count of open axioms (`VLINK`); `linkFast_sound` makes that
+count the one `linked_validated` is about, and `BASE` says whether
+`linkFast_bool` (so `linked_bool`) applies.
 Exit status: 0 when everything checks (and, with `--link`, the verified
 check succeeds and every open axiom is one of `bool_defs`' axioms, so
 `linked_bool` applies), 1 on a checker failure, a name-linker failure or
@@ -147,53 +131,51 @@ def main (args : List String) : IO UInt32 := do
       IO.println s!"LINK total open axioms: {total}"
     do
       let rs := reports.toList.map Prod.snd
-      let L := defList rs
-      match PanZk.HolMeta.linkValidate L rs with
-      | some U =>
-        let key (a : Ax) : List Term × Term :=
-          (a.hyps.map (PanZk.HolMeta.forgetC ∘ PanZk.HolMeta.eraseTm),
-            PanZk.HolMeta.forgetC (PanZk.HolMeta.eraseTm a.concl))
-        let same (p q : List Term × Term) : Bool :=
-          PanZk.HolMeta.tmBeq p.2 q.2 && p.1.length == q.1.length &&
-            (p.1.zip q.1).all fun (x, y) => PanZk.HolMeta.tmBeq x y
-        let distinct := U.foldl (fun acc a =>
-          let k := key a
-          if acc.any (same k) then acc else k :: acc) ([] : List (List Term × Term))
-        IO.println s!"VLINK verified: definitions={L.length} open={U.length} distinct={distinct.length}"
-        let base := PanZk.HolMeta.baseOpenB L U
+      match PanZk.HolMeta.linkFast rs orderOf with
+      | .ok (Lx, _, u) =>
+        -- distinct open axioms, compared by the ids of their forgotten sequents
+        let mut seenK : Std.HashSet (List Nat × Nat) := {}
+        let mut distinct : Array PanZk.HolMeta.XAx := #[]
+        for a in u do
+          let k := (a.hs.map (·.f.id), a.c.f.id)
+          if !seenK.contains k then
+            seenK := seenK.insert k
+            distinct := distinct.push a
+        IO.println s!"VLINK verified: definitions={Lx.length} open={u.length} distinct={distinct.size}"
+        let base := PanZk.HolMeta.baseOpenF Lx u
+        let lm := PanZk.HolMeta.lmapOf Lx
         if base then
           IO.println "BASE every open axiom is one of bool_defs' axioms: linked_bool applies, so every export's sequent holds in the base, with no assumption beyond these checks"
         else
-          let off := U.filter fun a => !(a.hyps.isEmpty &&
-            PanZk.HolMeta.BoolDefs.axioms.any fun b =>
-              PanZk.HolMeta.tmBeq (PanZk.HolMeta.forgetC (PanZk.HolMeta.eraseTm a.concl)) b)
-          let undefTop := U.filter fun a => !PanZk.HolMeta.topDefB L (PanZk.HolMeta.eraseTm a.concl)
+          let off := u.filter fun a => !(a.hs.isEmpty &&
+            PanZk.HolMeta.BoolDefs.axioms.any fun b => PanZk.HolMeta.tmEqE a.c.f b)
+          let undefTop := u.filter fun a => !PanZk.HolMeta.topF lm a.c.e
           let clash := PanZk.HolMeta.BoolDefs.axioms.filter fun b =>
-            !(PanZk.HolMeta.leafAllB (fun n p _ => (match p with | .undef => true | _ => false) &&
-              !(L.any (·.1 == n))) (fun _ _ => true) (fun _ => true) b)
+            !(PanZk.HolMeta.leafAllB (fun n p _ => PanZk.HolMeta.isUndefB p && !(lm.contains n))
+              (fun _ _ => true) (fun _ => true) b)
           IO.println s!"BASE does not apply: {off.length} open axioms are not among bool_defs' axioms, {undefTop.length} mention a defined constant the list lacks, and {clash.length} of bool_defs' axioms mention a constant the list defines"
         if args.contains "--lean-axioms" then
           let mut out : Array String := #[]
-          for (hs, c) in distinct.reverse do
-            if !hs.isEmpty then
+          for a in distinct do
+            if !a.hs.isEmpty then
               IO.eprintln "an open axiom has hypotheses; the base covers only theorems"
               return 1
-            match tmLean c with
+            match tmLean a.c.f with
             | some src => out := out.push src
             | none =>
-              IO.eprintln s!"an open axiom is outside the base fragment: {ppThm { hyps := [], concl := c, axioms := [], defs := [] }}"
+              IO.eprintln s!"an open axiom is outside the base fragment: {ppThm { hyps := [], concl := a.ax.concl, axioms := [], defs := [] }}"
               return 1
           for (src, i) in out.toList.zipIdx do
             IO.println s!"def ax{i} : Term :=\n  {src}\n"
           IO.println ("def axioms : List Term :=\n  [" ++
             ", ".intercalate ((List.range out.size).map fun i => s!"ax{i}") ++ "]")
         if args.contains "--open" then
-          for (hs, c) in distinct.reverse do
-            IO.println s!"  vopen: {ppThm { hyps := hs, concl := c, axioms := [], defs := [] }}"
+          for a in distinct do
+            IO.println s!"  vopen: {ppThm { hyps := a.ax.hyps, concl := a.ax.concl, axioms := [], defs := [] }}"
         if nameFail then return 1
         -- 0: linked_bool applies; 3: verified, but some open axioms are not the base's
         return if base then 0 else 3
-      | none =>
-        IO.println s!"VLINK rejected: {vlinkReason L reports.toList}"
+      | .error e =>
+        IO.println s!"VLINK rejected: {e}"
         return 1
   return if failed then 1 else 0
