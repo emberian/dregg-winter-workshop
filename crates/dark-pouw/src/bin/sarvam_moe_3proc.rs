@@ -68,6 +68,7 @@ fn arg(args: &[String], k: &str) -> Option<String> {
 
 pub fn strategy(name: &str) -> Result<Box<dyn ExpertAccess>, String> {
     Ok(match name {
+        "stub" => Box::new(moe::Stub),
         "leaky" => Box::new(moe::Leaky),
         "dense" => Box::new(moe::Dense),
         "dlsn" => Box::new(moe::Dlsn { cols: None }),
