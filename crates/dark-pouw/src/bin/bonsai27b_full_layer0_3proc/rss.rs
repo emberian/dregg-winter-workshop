@@ -142,30 +142,50 @@ impl RssWeight {
     }
 }
 
-/// `y = x a^T + x2 b^T` for `x`, `x2` (`t x k`) and `a`, `b` (`n x k`), over `Fp61`. Lazy reduction: 32 products
-/// below `2^122` each stay below `2^127`.
+/// `y = x a^T + x2 b^T` for `x`, `x2` (`t x k`) and `a`, `b` (`n x k`), over `Fp61`. Each weight row is streamed
+/// once per block of [`TB`] tokens (the activations are transposed so that block is contiguous); lazy reduction:
+/// 16 steps of two products below `2^122` each stay below `2^127`.
 pub fn gemm2_nt(x: &[u64], a: &[u64], x2: &[u64], b: &[u64], t: usize, k: usize, n: usize) -> Vec<u64> {
     assert!(x.len() == t * k && x2.len() == t * k && a.len() == n * k && b.len() == n * k);
+    let tp = t.div_ceil(TB) * TB;
+    // `xt[c * tp + r] = x[r][c]`, zero-padded to a whole number of token blocks.
+    let transpose = |m: &[u64]| -> Vec<u64> {
+        let mut o = vec![0u64; k * tp];
+        for r in 0..t {
+            for c in 0..k {
+                o[c * tp + r] = m[r * k + c];
+            }
+        }
+        o
+    };
+    let (xt, x2t) = (transpose(x), transpose(x2));
     const NB: usize = 16;
     let blocks = par_map(n.div_ceil(NB), |cb| {
         let (n0, n1) = (cb * NB, ((cb + 1) * NB).min(n));
         let mut out = vec![0u64; t * (n1 - n0)];
         for j in n0..n1 {
             let (ar, br) = (&a[j * k..(j + 1) * k], &b[j * k..(j + 1) * k]);
-            for r in 0..t {
-                let (xr, x2r) = (&x[r * k..(r + 1) * k], &x2[r * k..(r + 1) * k]);
-                let mut res = 0u64;
+            for r0 in (0..tp).step_by(TB) {
+                let mut res = [0u64; TB];
                 let mut c0 = 0;
                 while c0 < k {
                     let c1 = (c0 + 16).min(k);
-                    let mut acc = 0u128;
+                    let mut acc = [0u128; TB];
                     for c in c0..c1 {
-                        acc += xr[c] as u128 * ar[c] as u128 + x2r[c] as u128 * br[c] as u128;
+                        let (av, bv) = (ar[c] as u128, br[c] as u128);
+                        let (xs, x2s) = (&xt[c * tp + r0..c * tp + r0 + TB], &x2t[c * tp + r0..c * tp + r0 + TB]);
+                        for q in 0..TB {
+                            acc[q] += xs[q] as u128 * av + x2s[q] as u128 * bv;
+                        }
                     }
-                    res = fp61_add(res, fp61_reduce128(acc));
+                    for q in 0..TB {
+                        res[q] = fp61_add(res[q], fp61_reduce128(acc[q]));
+                    }
                     c0 = c1;
                 }
-                out[r * (n1 - n0) + (j - n0)] = res;
+                for q in 0..TB.min(t.saturating_sub(r0)) {
+                    out[(r0 + q) * (n1 - n0) + (j - n0)] = res[q];
+                }
             }
         }
         out
@@ -179,6 +199,9 @@ pub fn gemm2_nt(x: &[u64], a: &[u64], x2: &[u64], b: &[u64], t: usize, k: usize,
     }
     y
 }
+
+/// Token block of [`gemm2_nt`].
+const TB: usize = 4;
 
 /// `(a^T r, b^T r)` for `a`, `b` (`n x k`) and `r` (`n`): the `k`-vectors `sum_j r_j a_j`.
 fn gemv2_t(a: &[u64], b: &[u64], r: &[u64], n: usize, k: usize) -> (Vec<u64>, Vec<u64>) {
@@ -378,6 +401,8 @@ impl<'w> RssBatch<'w> {
 }
 
 /// What [`RssBatch::verify`] did: products checked, and the `rss_curious` probe's key candidate (custodian 1 only).
+/// Read by the `rss_weights_3proc` bench; the layer binary ignores it.
+#[allow(dead_code)]
 pub struct VerifyReport {
     pub checked: usize,
     pub curious_delta: Option<u64>,
@@ -444,6 +469,21 @@ mod tests {
         let off = 16 + 1 + 32 + 1;
         m[off..off + 8].copy_from_slice(&P61.to_le_bytes());
         assert!(RssWeight::from_message(&m).is_err());
+    }
+
+    #[test]
+    fn gemm2_nt_matches_entrywise_products_for_a_ragged_token_count() {
+        // t = 5 is not a multiple of the token block; compare with one fp61_mul per term.
+        let (t, k, n) = (5, 37, 18);
+        let mut st = Stream::new(&seeded(4), "test/g", 0);
+        let (x, x2, a, b) = (st.fps(t * k), st.fps(t * k), st.fps(n * k), st.fps(n * k));
+        let y = gemm2_nt(&x, &a, &x2, &b, t, k, n);
+        for r in 0..t {
+            for j in 0..n {
+                let want = (0..k).fold(0u64, |acc, c| fp61_add(acc, fp61_add(fp61_mul(x[r * k + c], a[j * k + c]), fp61_mul(x2[r * k + c], b[j * k + c]))));
+                assert_eq!(y[r * n + j], want, "entry ({r}, {j})");
+            }
+        }
     }
 
     #[test]
