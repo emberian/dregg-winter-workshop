@@ -10,8 +10,6 @@
 
 use std::collections::HashSet;
 
-use dsig_realcrypto::p256_ecdsa::U256;
-use dsig_realcrypto::p256_ecdsa_circuit::{Choices, EcdsaCircuit, Pt};
 use panzk_passkey::artifacts;
 use panzk_passkey::statement::{Assertion, Statement};
 use dsig_twist::ColumnId;
@@ -234,31 +232,29 @@ fn tooth_counter_replay() {
     forged_result("counter_replay");
 }
 
-/// A tampered `s` with the right key and digest: the ECDSA descriptor rejects; without it the
-/// table is accepted.
+/// A wrong ECDSA witness: the honest run of `valid` with one bit of the ladder's slope `lam` (row
+/// 3) flipped. No copy or constant names that bit, so the wiring still holds; the ECDSA descriptor
+/// rejects, and without it the table is accepted.
 #[test]
 #[ignore = "proves"]
-fn tooth_tampered_signature() {
-    let (stmt, a) = vector("tampered_signature");
+fn tooth_wrong_ecdsa_witness() {
+    let (stmt, a) = vector("valid");
     let sys = system(&stmt);
-    let (_, valid) = vector("valid");
-    // The honest run of the valid assertion, then the tampered signature's (unsatisfiable)
-    // assignment in place of the valid one.
-    let mut run = sys.run(&stmt, &valid).unwrap();
-    let c = EcdsaCircuit::get();
-    let x = U256::from_be_bytes(a.cose_key[10..42].try_into().unwrap());
-    let y = U256::from_be_bytes(a.cose_key[45..77].try_into().unwrap());
-    let q = Pt::affine(x, y);
-    let mut msg = a.auth_data.clone();
-    msg.extend(dsig_realcrypto::sha256::sha256(&a.client_data_json));
-    let e = U256::from_be_bytes(&dsig_realcrypto::sha256::sha256(&msg));
-    let (r, s) = (U256::from_be_bytes(&a.sig_r), U256::from_be_bytes(&a.sig_s));
-    run.p256 = c.assign(&q, &e, &Choices::honest(&q, &e, &r, &s));
+    let mut run = sys.run(&stmt, &a).unwrap();
+    // Flip the bit in the assignment, so the table and the prover's witness agree on it.
+    let v = run.p256.ec.get("lam_b5", 3).value();
+    run.p256.ec.set("lam_b5", 3, dsig_field::Fp::new(1 - v));
+    let words = sys.table(&run).unwrap();
     let checks = sys.checks(&stmt).unwrap();
-    assert_eq!(coprocessor(outcome(&sys, &stmt, &run, &checks)), "p256");
+    assert!(sys.wiring_holds(&checks, &words), "the flipped bit is not wired");
+    let outcome_words = |checks: &Checks| -> Result<(), PasskeyError> {
+        let (proof, _) = sys.prove_table(&stmt, &run, words.clone(), checks, seed(7))?;
+        sys.verify_with(&stmt, &proof, checks)
+    };
+    assert_eq!(coprocessor(outcome_words(&checks)), "p256");
     let mut weak = checks.clone();
     weak.p256 = false;
-    assert_eq!(coprocessor(outcome(&sys, &stmt, &run, &weak)), "accepted");
+    assert_eq!(coprocessor(outcome_words(&weak)), "accepted");
 }
 
 /// Swapped key: the memory holds key B's COSE_Key (which the commitment opens), the ECDSA
