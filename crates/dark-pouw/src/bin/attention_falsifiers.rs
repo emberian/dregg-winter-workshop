@@ -33,6 +33,9 @@
 //! The normalizer is computed in `f64` from the rounded weights; the run reports the smallest row sum, which sets
 //! the domain a scalar reciprocal gate must cover.
 //!
+//! `--dump L:t:path[,...]` writes one KV head of a full-attention layer for `dark_attention_3proc --data` (`dump_layer`);
+//! with `--dump-only` nothing else runs.
+//!
 //! `--gdn-stats` adds, for every Gated-DeltaNet layer on the first eval window under the exact model, the magnitudes
 //! that fix a dark recurrent decode's fixed point (`gdn_stats`).
 //!
@@ -659,6 +662,47 @@ fn gdn_stats(model: &Model, ids: &[u32]) -> Vec<String> {
     out
 }
 
+/// `--dump L:t:path`: one KV head (head 0) of full-attention layer `L` on the first `t + 1` tokens of the first eval
+/// window under the exact model, for `dark_attention_3proc --data`: little-endian `u32` `t`, `g` (query heads per KV
+/// head), `d`, then `f32` arrays `q` (`g x d`, the query heads of KV head 0 at position `t`), `K` and `V` (`(t + 1) x d`,
+/// positions `0..=t`), `1 + q_norm`, `1 + k_norm` (`d` each). `q`, `k` are after their RMSNorm and gains, before
+/// RoPE (the protocol applies RoPE itself).
+fn dump_layer(model: &Model, ids: &[u32], l: usize, t: usize, path: &str) -> Result<(), String> {
+    let ClearLayer::FullAttn { ln_w, q_w, k_w, v_w, q_norm, k_norm, .. } = &model.layers[l] else { return Err(format!("layer {l} is not full attention")) };
+    let ids = &ids[..t + 1];
+    let n = ids.len();
+    let h = model.run(model.embed(ids), 0, l, &NO_SHIFTS, &mut Default::default());
+    let x1 = rmsnorm_zero_centred(&h, ln_w, D);
+    let qg = proj(&x1, n, q_w, 2 * HQ * HD, D);
+    let kr = proj(&x1, n, k_w, HK * HD, D);
+    let vr = proj(&x1, n, v_w, HK * HD, D);
+    let g = HQ / HK;
+    let mut out: Vec<u8> = Vec::new();
+    for v in [t as u32, g as u32, HD as u32] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    let mut put = |xs: &[f32]| {
+        for x in xs {
+            out.extend_from_slice(&x.to_le_bytes());
+        }
+    };
+    for hq in 0..g {
+        put(&rmsnorm_zero_centred(&qg[t * 2 * HQ * HD + hq * 2 * HD..t * 2 * HQ * HD + hq * 2 * HD + HD], q_norm, HD));
+    }
+    for r in 0..n {
+        put(&rmsnorm_zero_centred(&kr[r * HK * HD..r * HK * HD + HD], k_norm, HD));
+    }
+    for r in 0..n {
+        put(&vr[r * HK * HD..r * HK * HD + HD]);
+    }
+    put(&q_norm.iter().map(|g| 1.0 + g).collect::<Vec<f32>>());
+    put(&k_norm.iter().map(|g| 1.0 + g).collect::<Vec<f32>>());
+    std::fs::write(path, out).map_err(|e| format!("{path}: {e}"))?;
+    let vmax = vr.chunks(HK * HD).flat_map(|r| r[..HD].iter()).fold(0.0f32, |m, x| m.max(x.abs()));
+    println!("dumped layer {l}, kv head 0, t = {t}, to {path} (max |v| {vmax:.3})");
+    Ok(())
+}
+
 fn arg<'a>(args: &'a [String], k: &str) -> Option<&'a str> {
     args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).map(|s| s.as_str())
 }
@@ -798,6 +842,16 @@ fn real_main() -> Result<(), String> {
     };
     let evals: Vec<Vec<u32>> = eval_paths.iter().map(|p| window(p)).collect::<Result<_, _>>()?;
     let calib = window(calib_path)?;
+    if let Some(spec) = arg(&args, "--dump") {
+        for one in spec.split(',') {
+            let p: Vec<&str> = one.splitn(3, ':').collect();
+            let (l, t, path) = (p[0].parse::<usize>().map_err(|e| format!("--dump: {e}"))?, p[1].parse::<usize>().map_err(|e| format!("--dump: {e}"))?, p[2]);
+            dump_layer(&model, &evals[0], l, t, path)?;
+        }
+        if args.iter().any(|a| a == "--dump-only") {
+            return Ok(());
+        }
+    }
     let gdn_json = if args.iter().any(|a| a == "--gdn-stats") {
         let t0 = Instant::now();
         let g = gdn_stats(&model, &evals[0]);
