@@ -1,36 +1,107 @@
-# `dsig-v2` — Proof-Producing Relational, Modal & Hypergraph-to-PIOP Engine
+# `dsig-v2`: the coprocessor and commitment layer of a semantic zkVM
 
-`dsig-v2` unifies formal logic/automata compilation, open-hypergraph reverse-adjoint sumchecks, post-quantum hash/binary-tower commitments, and verifiable dark coordination into a zero-external-dependency Lean `4.36.0` + Rust workspace (`MIT OR Apache-2.0`).
+`dsig-v2` is a Lean 4.36.0 + Rust workspace (`MIT OR Apache-2.0`). It is the proof backend of the
+Pancake semantic zkVM in [`panzk`](https://github.com/emberian/panzk): application logic is a
+Pancake (CakeML fork) program that panzk compiles through a verified compiler, and the parts that
+an instruction-by-instruction zkVM pays most for (hashes, ciphers, signatures, parsers, policy
+checks, tensor arithmetic) run here as coprocessors over one shared commitment.
 
----
+Every constraint system is authored in Lean, proved sound there, and emitted as a canonical
+RFC 8949 §4.2 dCBOR descriptor (`.dsig.cbor`) whose digest Rust pins before it loads it. Rust
+interprets descriptors and runs the prover; it does not author relations (Law #1, enforced by
+`crates/dsig-piop/tests/law1_ast_gate.rs`; open moves in [`notes/law1-inventory.md`](notes/law1-inventory.md)).
 
-## Core Architecture: Proving Relational, Modal & Hypergraph Structure Directly
+Dependencies are welcome where they serve: the Catena front end is upstream
+[`hellas-ai/catena-lang`](https://github.com/hellas-ai/catena-lang) with `hexpr`, `metacat` and
+`open-hypergraphs`, and Mathlib may be used in Lean wherever it shortens a proof.
 
-General-purpose von Neumann zkVMs force the prover to commit to sequential instruction fetch, decode, and register/jump routing (`PC`, `fp`, `JUMP`, `DEREF`). `dsig-v2` compiles domain structure directly—with machine-checked Lean `4.36.0` soundness, completeness, and `#tooth` mutation-refutation proofs—into multi-sorted polynomial IOPs and specialized algebraic coprocessors serialized as deterministic RFC 8949 §4.2 `dCBOR` (`.dsig.cbor`) descriptors:
+## The systems this is for
 
-1. **Succinct Kripke, Modal $\mu$-Calculus, Parity Games & Coalition ATL (`Dsig.Kripke`)**:
-   - Sparse indexed-adjacency Kripke frames $\mathcal{M} = (W, \{R_a\}_{a \in A}, V)$ anchored to caller-supplied wide commitments:
-     - **Existential ($\Diamond_a \varphi$)**: $O(1)$ witness target discharged via a single cleared-polynomial `LogUp` pull.
-     - **Universal ($\Box_a \varphi$) without Omission**: Strict target-order non-omission matched against committed `out_deg[w]`, blocking both omitted-world and duplicate-neighbor-pull forgeries.
-     - **Fixpoints, Jurdziński Parity Progress & 2-Player ATL**: Least fixpoints ($\mu X.\,\Phi(X)$) via range-safe `Before` rank descent $\tau(u) < \tau(w)$, greatest fixpoints ($\nu X.\,\Phi(X)$) via post-fixpoint closure $S \subseteq \Phi(S)$, alternating parity games via single-word mixed-radix Jurdziński small progress measures (`O(|V| ⌈d/2⌉)`), and coalition strategy certificates $\langle\!\langle A \rangle\!\rangle \mu X.\,\Phi(X)$ + tropical Bellman–Ford dual potentials.
+Each line names what exists today and what the target is. "Target" means not built.
 
-2. **Compositional Automata, `dCBOR` Tree Automata & Stratified Datalog (`Dsig.Automata`, `Dsig.Datalog`)**:
-   - **Regular, NFA-Subset & Fresh-Register Automata**: Brzozowski complement DFAs, NFA upper-closed subset absence witnesses (avoiding $2^{|Q|}$ subset blowup), and fresh-register automata on `Shape B` multiplicity-carrying `LogUp` buses.
-   - **Call-Epoch `DetVpa` & `dCBOR` Hedge `TreeAut`**: Alur–Madhusudan visibly pushdown stacks on `LinMem` with Blum `call_epoch` frame tags (blocking sibling-subtree stack swaps) and bottom-up deterministic CBOR tree automata (`checkRun_sound` + `annotate_complete`).
-   - **Checked SCC Stratification & CALM Exact-Count Closure**: Verified Tarjan/SCC topological stratification and sorted-gap negative guards.
+- **zkTLS.** `dsig-realcrypto` implements FIPS 180-4 SHA-256, SP 800-38D AES-128-GCM and FIPS 186-5
+  P-256 ECDSA from their standards, with witness traces and Lean-emitted circuits whose soundness
+  theorems conclude the standard's equation (`Emit/Sha256CompressSound.lean`,
+  `Emit/Aes128GcmSound.lean`, `Emit/P256EcdsaSound.lean`). Target: a TLS 1.3 transcript statement
+  composed from those coprocessors on one commitment.
+- **Passkeys.** WebAuthn assertion verification is being built in panzk (`panzk-passkey`).
+  Target: run its SHA-256 and P-256 steps on these coprocessors.
+- **ML-DSA.** FIPS 204 ML-DSA-65 reference and circuit. Its Keccak permutations are an undischarged
+  obligation, and `tests/attack_mldsa65_forgery.rs` is a keyless forgery that `verify_zk` accepts
+  today. Target: discharge `KeccakPermutationRelation` with a Keccak-GKR proof over the same bits.
+- **Post-quantum signature aggregation.** `dsig-agg` has byte-exact leanSPHINCS / leanXMSS
+  verification and a Keccak-GKR-wired aggregate; `dsig-compress` wraps its bit-table opening in an
+  Akita/LaBRADOR lattice proof ([`notes/compress.md`](notes/compress.md)).
+- **Guardrailed agents.** `dsig-zkstripe` produces notarized receipts for a three-hop agent call
+  tree: escape-safe JSON, a dCBOR refund policy, and a no-exfiltration proof, all over
+  Lean-emitted descriptors.
+- **Private model work.** `dsig-hypergraph` proves open-hypergraph tensor programs (Ternary
+  Bonsai 27B Hadamard layers, LoRA training steps, chained steps) from Lean-emitted circuits.
+  Private LoRA and dark inference across custodians live in
+  [`hfhss`](https://github.com/emberian/hfhss).
+- **Dark coordination.** `dsig-dark-coord` clears a batch auction among three custodians with a
+  collaborative Spartan + Libra + WHIR proof, and runs a private unit-commitment dispatch with
+  Bellman lower bounds. The custody model is passive (1-of-3 semi-honest). Target: malicious
+  security with MAC'd triples and a DKG.
 
-3. **Open Hypergraphs, `Optic` Reverse-Adjoints & `Law #1` Dual-Characteristic Rust Engine (`crates/`)**:
-   - **`dsig-field` & `dsig-whir`**: Riesel prime $p_{61} = 2^{61} - 2^{54} + 1$, irreducible quintic extension `Ext5` ($X^5 - X - 5$, $|E| \approx 2^{304.94}$), 4-way SIMD `TurboSHAKE256` (400-bit / 336-bit QROM Merkle digests with Steiner-deduplicated Octopus multiproofs), `[DKT26]` linear-$n$ Johnson + non-uniform fold schedules (`~281–310 KiB` at $n = 20$), and Frobenius-CRT PCS masking.
-   - **`dsig-piop`**: Zero-Rust-constraint (`Law #1` AST-gated) `.dsig.cbor` relational interpreter with `Libra` sumcheck HVZK, `Shape B` `LogUp`, `LinMem`, and `Before` buses.
-   - **`dsig-binfield` & `dsig-keccak-gkr`**: Hardware `PCLMULQDQ`/`PMULL` `GF(2^64)` and recursive Wiedemann binary tower `GF(2) -> ... -> GF(2^256)` + `GF(2^320)` extension, 1-bit-per-bit Lin–Chung–Han additive-subspace BaseFold (`BinPcs`), and batched `Keccak-f[1600]` GKR.
-   - **`dsig-hypergraph`**: Flat CSR open hypergraphs, functorial `Optic` reverse-mode cotangent sumcheck (`0` committed intermediate wires on linear layers; $2d$ rank-1 state on bilinear updates), and tensorized `Shout` one-hot lookups.
-   - **`dsig-twist`**: the Twist read/write memory argument over bit columns and `GF(2^320)` challenges (one read and one write per cycle, `K` cells, `d` address digits), reduced to claims on one bit commitment; construction, measurements and open items in [`notes/twist.md`](notes/twist.md).
-   - **`dsig-agg` & `dsig-dark-coord`**: Byte-exact `leanSPHINCS` verifier/signer, prefix-confined 2-of-3 bitsliced MPC threshold signing (`open_prefix`), succinct batch verification, and `< 500 KiB` WHIR-backed dark batch clearing (`dark_fba`) & convex dual-decomposition dispatch (`dark_dispatch`).
+## Hardware-native targets
 
----
+The prover's heavy loops are meant to run where the hardware is fastest: carry-less multiply
+(`PCLMULQDQ` / `PMULL`) for the binary tower, int8 matrix units for lattice commitments and FHE
+datapaths, and Vulkan compute. `dsig-vulkan` already reproduces the Keccak GKR trace, the
+TurboSHAKE256 Merkle tree, the Fp61 Ring64 NTT and Akita tier-1 commitments bit for bit on the
+GPU. Timing builds use `-C target-cpu=native`; without it the binary-field multiply runs in
+software.
 
-## Repository Layout
+## Certificate checkers
 
-- [`GROUNDING.md`](GROUNDING.md) — Primary-source lineage map, soundness invariants, and architectural tradeoffs.
-- `lean/` — Zero-Mathlib Lean `4.36.0` (`0 sorry`, `0 native_decide`) formalization and `lake exe dsig-emit` `.dsig.cbor` emitter.
-- `crates/` — 10-crate Rust workspace (`dsig-field`, `dsig-binfield`, `dsig-whir`, `dsig-piop`, `dsig-keccak-gkr`, `dsig-hypergraph`, `dsig-lattice-pcs`, `dsig-ring-switch`, `dsig-agg`, `dsig-dark-coord`).
+Older work that still builds and is still sound, used where a statement is a certificate check:
+Kripke frames, modal μ-calculus, parity games and coalition ATL (`Dsig.Kripke`); regular, register,
+visibly pushdown and dCBOR tree automata (`Dsig.Automata`); stratified Datalog and policy
+(`Dsig.Datalog`, `Dsig.Policy`); and LRAT, Farkas/LP and tropical certificates (`dsig-certs`,
+`Dsig.CertCheckers`).
+
+## Crates
+
+| crate | role |
+|---|---|
+| `dsig-field` | `F_p`, `p = 2^61 - 2^54 + 1`; `Ext5 = F_p[X]/(X^5 - X - 5)`; Keccak-p, TurboSHAKE256, 400-bit Merkle trees, transcripts, dCBOR |
+| `dsig-binfield` | `GF(2^64)` by carry-less multiply, the `GF(2^320)` extension, additive FFT, `BinPcs` bit-table commitment |
+| `dsig-whir` | multilinear WHIR over `F_p` with `Ext5` challenges, HVZK by default, the round schedule calculator |
+| `dsig-piop` | the Law #1 descriptor loader and interpreter, Libra-masked sumcheck, LogUp, memory and ordering buses |
+| `dsig-keccak-gkr` | batched `Keccak-p[1600]` GKR over `GF(2^320)` on `BinPcs` commitments |
+| `dsig-spine` | one committed bit table shared by many coprocessors: layout, claim lifting, one batched opening |
+| `dsig-twist` | the Twist read/write memory argument over bit columns ([`notes/twist.md`](notes/twist.md)) |
+| `dsig-ring-switch` | cross-characteristic bit-vector opening between `F_p`/`Ext5` and `GF(2^64)`/`GF(2^320)` |
+| `dsig-lattice-pcs` | Akita/LaBRADOR lattice commitment over `Z_p[X]/(X^64 + 1)` (binding, not hiding) |
+| `dsig-compress` | the lattice wrap of a committed Keccak-GKR proof ([`notes/compress.md`](notes/compress.md)) |
+| `dsig-hypergraph` | open hypergraphs, optic reverse-mode sumcheck, Shout lookups, Row-SIS, pinned model circuits |
+| `dsig-catena` | proves Catena kernels compiled by upstream catena-lang ([`notes/catena-coverage.md`](notes/catena-coverage.md)) |
+| `dsig-realcrypto` | SHA-256, AES-128-GCM, ML-DSA-65, P-256 ECDSA references, traces and circuits |
+| `dsig-certs` | certificate synthesizers and checkers mirroring the Lean checkers, proved through emitted descriptors |
+| `dsig-agg` | leanSPHINCS / leanXMSS, threshold signing, batch verification, capability and guardrail envelopes |
+| `dsig-zkstripe` | notarized agent call-tree receipts |
+| `dsig-dark-coord` | dark batch clearing and dispatch ([`crates/dsig-dark-coord/README.md`](crates/dsig-dark-coord/README.md)) |
+| `dsig-vulkan` | Vulkan compute runtime and bit-exact GPU kernels |
+
+## Lean
+
+`lean/` holds 194 modules, about 5,100 `theorem`/`lemma` declarations and 153 `#tooth`
+mutation refutations, with no `sorry` and no `native_decide`. `lake exe dsig-emit` writes the 39
+tracked `.dsig.cbor` descriptors and their KAT files; `lake exe dsig-emit --check` fails unless
+every checked-in artifact is byte-identical to the emitter's output.
+
+Which end-to-end claims are proved, tested only, missing or broken, link by link, is in
+[`notes/theorem-chain.md`](notes/theorem-chain.md). Read it before citing a theorem as covering a
+shipped verifier.
+
+## Figures
+
+Measured figures name their machine, command and commit. Figures from a schedule calculator or
+a paper's bound are modeled and say so: for example, the WHIR proof size of about 281-310 KiB at
+`n = 20` is modeled from the preprint `[DKT26]` linear-`n` Johnson schedule, not measured.
+
+## More
+
+- [`GROUNDING.md`](GROUNDING.md): the assurance laws.
+- [`notes/single-source.md`](notes/single-source.md): one implementation of each shared engine.
