@@ -23,16 +23,16 @@
 use super::*;
 use dark_pcg_custody::silent_pcg::{PairKey, PublicParams, RING_N};
 
-/// One product of a correlation: masked input `X` (`nx` entries), output `Z = F(X, Y)` (`nz` entries), with or
-/// without MACs (sacrifice pairs have none).
+/// One product of a correlation: masked input `X` (`nx` entries), output `Z = F(X, Y)` (`nz` entries), both MAC'd.
+/// A sacrifice product names the main product it checks (`checks: Some(k)`; same `F`, same sizes).
 pub(super) struct ProdSpec<'a> {
     pub nx: usize,
     pub nz: usize,
-    pub mac: bool,
+    pub checks: Option<usize>,
     pub f: &'a (dyn Fn(&[u64], &[u64]) -> Vec<u64> + Sync),
 }
 
-/// A pair-held product: shares of `X`, its MAC, `Z`, its MAC (MACs empty when not requested).
+/// A pair-held product: shares of `X`, its MAC, `Z`, its MAC.
 pub(super) struct PairProd {
     pub x: Vec<u64>,
     pub mx: Vec<u64>,
@@ -167,7 +167,7 @@ impl Party {
         // Exploit test (review finding, Grok P0): evaluator `a` shifts its share of the MAC'd product by `delta` before
         // the re-share (so the computed MAC follows it) and its unauthenticated sacrifice share by `t delta`, with `t`
         // read from the coin seed it shares with `b`. The sacrifice residual is unchanged.
-        let oracle = me == a && prods.len() >= 2 && prods[0].mac && !prods[1].mac && self.fire("pcg_oracle");
+        let oracle = me == a && prods.len() >= 2 && prods[1].checks == Some(0) && self.fire("pcg_oracle");
         let t_coin = if oracle { Stream::new(&self.pair[b], coin, c).fp() } else { 0 };
         for (k, p) in prods.iter().enumerate() {
             let xr = &xs[k];
@@ -182,7 +182,7 @@ impl Party {
             if oracle && k == 1 {
                 z[0] = fp61_add(z[0], fp61_mul(t_coin, TAMPER_DELTA));
             }
-            if p.mac {
+            {
                 // Delta_me z_me needs a re-share: rho from the seed of S_me (known to me + 1), z_me - rho to me + 2.
                 let rho = Stream::new(&self.pair[(me + 1) % 3], &format!("pcg/rho{k}"), c).fps(p.nz);
                 reshare_to.extend(vsub(&z, &rho));
@@ -199,7 +199,7 @@ impl Party {
         for (k, p) in prods.iter().enumerate() {
             let xr = &xs[k];
             let x = xr.own.clone();
-            let (mx, mz) = if p.mac {
+            let (mx, mz) = {
                 let mx = self.rep_mac(c, cur, &format!("x{k}"), xr);
                 let z = &zs[k];
                 // Local Delta_k z_me for k != me; Delta_{me-1} rho_{me-1} (me is (me-1) + 1); Delta_{me+1} w_{me+1}
@@ -212,8 +212,6 @@ impl Party {
                 off += p.nz;
                 add_into(&mut mz, &self.zero_share(c, cur, &format!("mz{k}"), p.nz));
                 (mx, mz)
-            } else {
-                (Vec::new(), Vec::new())
             };
             out.push(PairProd { x, mx, z: zs[k].clone(), mz });
         }
@@ -252,7 +250,66 @@ impl Party {
             }
             assert_eq!(o, v.len(), "PCG hand-off length");
         }
+        if self.checks.pcg_verify {
+            self.pcg_sacrifice(c, d, prods, &my, &out);
+        }
         Some(PairCorr { y, my, prods: out })
+    }
+
+    /// Sacrifice of every main product against its sacrifice product, run by `a` and `b` once every share is fixed.
+    ///
+    /// A custodian is bound to its share of `Z` once it has sent its MAC re-share: changing the share later needs a
+    /// MAC shift by `Delta_i`, which it does not hold. But through the re-share it can give its share any value with a
+    /// consistent MAC, so the sacrifice is what binds `Z` to `F(X, Y)`. Its coin is fixed only after that: `a` and `b`
+    /// swap fresh OS randomness now and hash both contributions with the call index, so the coin comes from no
+    /// party's seed. A cheater whose errors `delta`, `delta'` are already fixed passes only if the coin `t` satisfies
+    /// `delta' = t delta`, a hash preimage even when it sends its contribution last. The evaluators open
+    /// `rho = t X - X_2` (MAC-checked) and zero-test, by MACs alone, `sum_e tau_e (t Z - Z_2 - F(rho, Y))_e`. A
+    /// value-only test would let the cheater cancel the residual in the share it reports.
+    fn pcg_sacrifice(&mut self, c: u64, d: usize, prods: &[ProdSpec], my: &[u64], out: &[PairProd]) {
+        let (a, b) = ((d + 1) % 3, (d + 2) % 3);
+        let me = self.id;
+        let other = if me == a { b } else { a };
+        let mut mine = [0u8; 32];
+        {
+            use std::io::Read;
+            std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut mine)).expect("urandom");
+        }
+        let theirs = self.net.exchange(vec![(other, mine.to_vec())], &[other], Traffic::Offline).pop().unwrap();
+        assert_eq!(theirs.len(), 32, "PCG sacrifice coin length");
+        let (ra, rb) = if me == a { (&mine[..], &theirs[..]) } else { (&theirs[..], &mine[..]) };
+        let mut seed = [0u8; 32];
+        dark_nonlin::turboshake::turboshake256(&[&b"bonsai27b-3proc/pcg/sacrifice-coin/v1"[..], &c.to_le_bytes(), ra, rb].concat(), 0x1F, &mut seed);
+        let mut coin = Stream::new(&seed, "pcg/sacrifice", c);
+        let mut rho_sh = Vec::new();
+        let mut checks = Vec::new();
+        for (s, p) in prods.iter().enumerate() {
+            let Some(k) = p.checks else { continue };
+            assert!(prods[k].checks.is_none() && (prods[k].nx, prods[k].nz) == (p.nx, p.nz), "sacrifice product does not match its main product");
+            let t = coin.fp();
+            let tau = coin.fps(p.nz);
+            let (xk, xs) = (&out[k], &out[s]);
+            rho_sh.extend((0..p.nx).map(|i| fp61_sub(fp61_mul(t, xk.x[i]), xs.x[i])));
+            checks.push((s, k, t, tau));
+        }
+        let th = dec_u64(&self.net.exchange(vec![(other, enc_u64(&rho_sh))], &[other], Traffic::Offline).pop().unwrap());
+        assert_eq!(th.len(), rho_sh.len(), "PCG sacrifice opening length");
+        let mut off = 0;
+        for (s, k, t, tau) in checks {
+            let p = &prods[s];
+            let (xk, xs) = (&out[k], &out[s]);
+            let rho: Vec<u64> = (0..p.nx).map(|i| fp61_add(rho_sh[off + i], th[off + i])).collect();
+            let mrho: Vec<u64> = (0..p.nx).map(|i| fp61_sub(fp61_mul(t, xk.mx[i]), xs.mx[i])).collect();
+            off += p.nx;
+            self.record(d, &rho, &mrho);
+            let f_my = (p.f)(&rho, my);
+            let mut mres = 0u64;
+            for e in 0..p.nz {
+                let r = fp61_sub(fp61_sub(fp61_mul(t, xk.mz[e]), xs.mz[e]), f_my[e]);
+                mres = fp61_add(mres, fp61_mul(tau[e], r));
+            }
+            self.record_test(d, &[mres]);
+        }
     }
 }
 

@@ -107,6 +107,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
             "fingerprint" => p.checks.fingerprint = false,
             "settle" => p.checks.settle = false,
             "msg" => p.checks.msg = false,
+            "pcg_verify" => p.checks.pcg_verify = false,
             _ => return Err(format!("unknown --weaken {w}")),
         }
     }

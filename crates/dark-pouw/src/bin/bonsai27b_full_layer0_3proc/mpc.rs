@@ -156,6 +156,9 @@ pub struct Checks {
     pub msg: bool,
     /// Sender/receiver-labelled MAC-check digests (off: the old unlabelled digest, which a rushing peer can echo).
     pub digest_labels: bool,
+    /// Sacrifice of PCG products under a coin fixed after the shares (off: the old PCG construction, in which the
+    /// primitive's own pair-seed coin is the only sacrifice).
+    pub pcg_verify: bool,
 }
 
 pub struct Party {
@@ -218,7 +221,7 @@ impl Party {
             dk,
             sig: [Vec::new(), Vec::new(), Vec::new()],
             flushes: 0,
-            checks: Checks { mac: true, sacrifice: true, dual: true, range: true, freivalds: true, fingerprint: true, settle: true, msg: true, digest_labels: true },
+            checks: Checks { mac: true, sacrifice: true, dual: true, range: true, freivalds: true, fingerprint: true, settle: true, msg: true, digest_labels: true, pcg_verify: true },
             ggm: AesGgm::new(),
             one_hot_gates: 0,
             spline_gates: 0,
@@ -653,7 +656,7 @@ impl Party {
         // only hands over its input shares below. Default --dealer-free: dealt, then shifted by the pair (rerand.rs).
         let pcg = if self.dealer_free && self.pcg_triples {
             let f = |x: &[u64], y: &[u64]| -> Vec<u64> { (0..x.len()).map(|i| fp61_mul(x[i], y[map[i] as usize])).collect() };
-            let specs = [pcgcorr::ProdSpec { nx: n, nz: n, mac: true, f: &f }, pcgcorr::ProdSpec { nx: n, nz: n, mac: false, f: &f }];
+            let specs = [pcgcorr::ProdSpec { nx: n, nz: n, checks: None, f: &f }, pcgcorr::ProdSpec { nx: n, nz: n, checks: Some(0), f: &f }];
             self.pcg_corr(c, d, Some(m), &specs, "mul/coin")
         } else {
             None
@@ -807,7 +810,7 @@ impl Party {
         // With BONSAI3P_PCG_TRIPLES only (insecure): (alpha, alpha^2) and (alpha', alpha' alpha) from the PCG (Y = X).
         let pcg = if self.dealer_free && self.pcg_triples {
             let f = |x: &[u64], y: &[u64]| -> Vec<u64> { x.iter().zip(y).map(|(&u, &v)| fp61_mul(u, v)).collect() };
-            let specs = [pcgcorr::ProdSpec { nx: n, nz: n, mac: true, f: &f }, pcgcorr::ProdSpec { nx: n, nz: n, mac: false, f: &f }];
+            let specs = [pcgcorr::ProdSpec { nx: n, nz: n, checks: None, f: &f }, pcgcorr::ProdSpec { nx: n, nz: n, checks: Some(0), f: &f }];
             self.pcg_corr(c, d, None, &specs, "sq/coin")
         } else {
             None
@@ -977,7 +980,7 @@ impl Party {
                 let yk = if gram { m * k } else { k * n };
                 (0..h).flat_map(|hh| matmul(&x[hh * m * k..(hh + 1) * m * k], &y[hh * yk..(hh + 1) * yk], gram)).collect()
             };
-            let specs = [pcgcorr::ProdSpec { nx: h * m * k, nz: h * m * n, mac: true, f: &f }, pcgcorr::ProdSpec { nx: h * m * k, nz: h * m * n, mac: false, f: &f }];
+            let specs = [pcgcorr::ProdSpec { nx: h * m * k, nz: h * m * n, checks: None, f: &f }, pcgcorr::ProdSpec { nx: h * m * k, nz: h * m * n, checks: Some(0), f: &f }];
             self.pcg_corr(c, d, if gram { None } else { Some(h * k * n) }, &specs, "mm/coin")
         } else {
             None
@@ -1189,10 +1192,10 @@ impl Party {
             let f1 = |x: &[u64], y: &[u64]| -> Vec<u64> { (0..h).flat_map(|hh| cprod(&x[hh * tt..(hh + 1) * tt], &y[hh * thd..(hh + 1) * thd], false)).collect() };
             let f2 = |x: &[u64], y: &[u64]| -> Vec<u64> { (0..h).flat_map(|hh| cprod(&x[hh * tt..(hh + 1) * tt], &y[hh * thd..(hh + 1) * thd], true)).collect() };
             let specs = [
-                pcgcorr::ProdSpec { nx: h * tt, nz: h * thd, mac: true, f: &f1 },
-                pcgcorr::ProdSpec { nx: h * tt, nz: h * thd, mac: true, f: &f2 },
-                pcgcorr::ProdSpec { nx: h * tt, nz: h * thd, mac: false, f: &f1 },
-                pcgcorr::ProdSpec { nx: h * tt, nz: h * thd, mac: false, f: &f2 },
+                pcgcorr::ProdSpec { nx: h * tt, nz: h * thd, checks: None, f: &f1 },
+                pcgcorr::ProdSpec { nx: h * tt, nz: h * thd, checks: None, f: &f2 },
+                pcgcorr::ProdSpec { nx: h * tt, nz: h * thd, checks: Some(0), f: &f1 },
+                pcgcorr::ProdSpec { nx: h * tt, nz: h * thd, checks: Some(1), f: &f2 },
             ];
             self.pcg_corr(c, d, Some(h * thd), &specs, "fs/coin")
         } else {
