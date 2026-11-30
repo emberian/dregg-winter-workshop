@@ -3,9 +3,11 @@ import Dsig.Crypto.ZkBitPcs
 /-!
 # `Dsig.Crypto.ZkSpine`
 
-The simulator of a whole zero-knowledge spine proof (`crates/dsig-spine/src/zk.rs`), composed
-from the simulators of its parts, and the ring switch's packing identity that the bit-table
-opening's simulator assumed.
+The simulator of a whole zero-knowledge spine proof (`crates/dsig-spine/src/zk.rs`), and the
+ring switch's packing identity that the bit-table opening's simulator assumed. The spine's
+simulator uses the BaseFold and masked-sumcheck simulators directly; in place of the per-lane
+flip of `zk_bitpcs_simulator` it flips all random bits jointly, because table-blinded claims read
+the same blinding half as the lanes.
 
 ## The packing identity
 
@@ -28,7 +30,11 @@ of segments and the blinding half; `isRand` says which positions):
 * the transcript of every masked sumcheck (the coprocessors' and the batching one), each
   `ZkSumcheckChar2.transcript` of its honest round polynomials under its mask,
 * the zero-knowledge BaseFold view of the table's opening (`ZkBaseFold.view` of the packed table),
-* the zero-knowledge BaseFold view of the mask bank's opening.
+* the zero-knowledge BaseFold view of the mask bank's opening,
+* the leaf salts both openings reveal (uniform and independent of the witness; `Ψ` keeps them).
+
+Sumcheck rounds are in coefficient form here; the Rust sends evaluations at `deg + 1` nodes,
+which determine them.
 
 `spine_simulator`: for two data tables `d, d'` that both satisfy the relation, the map
 `Ψ(R, G, c_T, c_M) = (R ⊕ fl, G + δ, φ_T c_T, φ_M c_M)` sends the view of `d` to the view of
@@ -56,6 +62,12 @@ Under uniform random bits, masks and coins the two views are identically distrib
   that it reveals nothing else).
 * `hbankQ`: the mask bank's opening query reads only the mask values the transcripts reveal (the
   bank layout of `zk_masks.rs`).
+* Every claim point, claim weight `Wc`, the random positions `isRand` and the sumcheck shapes
+  are public functions of the verifier's coins (they are fields of `Pub`). In `zk.rs` every
+  claim point is a lift of sumcheck challenges; a coprocessor whose claim point depended on the
+  witness would be outside this theorem.
+* `hd`, `hd'`: the relation does not read random positions (blinding rows carry no equation);
+  a relation that did would make these hypotheses false.
 * Unit challenges (`hrho`, `hpinv`): fail with probability at most `n / |F|` per sumcheck
   (`ZkSumcheckChar2.zero_challenge_count`).
 * The model of `Dsig.Crypto.ZkBaseFold`: interactive, ideal commitments (roots and authentication
@@ -341,12 +353,15 @@ def JointSpans : Prop :=
     (∀ i, i < P.nc → claimVal P c i = tc i) ∧ (∀ u, u < P.U → laneOf P.Yw P.e c u = tl u)
 
 /-- The prover's randomness: random table bits, the masks (`G j k c`: coefficient `c` of round
-`k` of sumcheck `j`), and the two BaseFold openings' pads and masks. -/
+`k` of sumcheck `j`), the two BaseFold openings' pads and masks, and the leaf salts of the two
+openings' committed codewords (`zk_pcs` opens the salts of the queried stage-0 fibers). -/
 structure SCoins (F : Type) where
   R : Nat → Nat → Bool
   G : Nat → Nat → Nat → F
   cT : Coins F
   cM : Coins F
+  saltsT : Nat → F
+  saltsM : Nat → F
 
 /-- What the verifier sees. -/
 structure SView (F : Type) (J : Nat) (n : Nat → Nat) where
@@ -355,6 +370,9 @@ structure SView (F : Type) (J : Nat) (n : Nat → Nat) where
   sumchecks : (j : Fin J) → Transcript F (n j.val)
   table : ZkBaseFold.View F
   bank : ZkBaseFold.View F
+  /-- The opened leaf salts (all of them; the queried ones are a projection). -/
+  saltsT : Nat → F
+  saltsM : Nat → F
 
 /-- The view of data `d` under coins `c`. `Wsc j tb` are sumcheck `j`'s honest round polynomials
 on table `tb`; `bankMsg G` is the mask bank's message. -/
@@ -366,7 +384,9 @@ def view (Wsc : Nat → (Nat → Nat → Bool) → Nat → Nat → F)
     lanes := laneVec P tb
     sumchecks := fun j => transcript (P.n j.val) (P.deg j.val) (P.r j.val) (P.rho j.val) (Wsc j.val tb) (c.G j.val)
     table := ZkBaseFold.view P.ST P.αT (word P.U P.β tb) c.cT.p c.cT.a c.cT.b
-    bank := ZkBaseFold.view P.SM P.αM (bankMsg c.G) c.cM.p c.cM.a c.cM.b }
+    bank := ZkBaseFold.view P.SM P.αM (bankMsg c.G) c.cM.p c.cM.a c.cM.b
+    saltsT := c.saltsT
+    saltsM := c.saltsM }
 
 /-- The flip: random bits whose claims and lanes are the difference of the two data tables'. -/
 noncomputable def flipOf (hspan : JointSpans P) (d d' : Nat → Nat → Bool) : Nat → Nat → Bool :=
@@ -462,7 +482,9 @@ noncomputable def spineCoins (hspan : JointSpans P) (d d' : Nat → Nat → Bool
   { R := R'
     G := G'
     cT := phi P.ST AinvT P.αT (word P.U P.β tb) (word P.U P.β tb') c.cT
-    cM := phi P.SM AinvM P.αM (bankMsg c.G) (bankMsg G') c.cM }
+    cM := phi P.SM AinvM P.αM (bankMsg c.G) (bankMsg G') c.cM
+    saltsT := c.saltsT
+    saltsM := c.saltsM }
 
 /-- Its inverse. -/
 noncomputable def spineCoinsInv (hspan : JointSpans P) (d d' : Nat → Nat → Bool) (c' : SCoins F) : SCoins F :=
@@ -473,7 +495,9 @@ noncomputable def spineCoinsInv (hspan : JointSpans P) (d d' : Nat → Nat → B
   { R := R
     G := G
     cT := phiInv P.ST AinvT P.αT (word P.U P.β tb) (word P.U P.β tb') c'.cT
-    cM := phiInv P.SM AinvM P.αM (bankMsg G) (bankMsg c'.G) c'.cM }
+    cM := phiInv P.SM AinvM P.αM (bankMsg G) (bankMsg c'.G) c'.cM
+    saltsT := c'.saltsT
+    saltsM := c'.saltsM }
 
 theorem shiftMasks_twice (h2 : (2 : F) = 0) (tb tb' : Nat → Nat → Bool) (G : Nat → Nat → Nat → F) :
     shiftMasks P Wsc rhoInv pinv tb tb' (shiftMasks P Wsc rhoInv pinv tb tb' G) = G := by
@@ -487,7 +511,7 @@ theorem spineCoinsInv_spineCoins (h2 : (2 : F) = 0) (hspan : JointSpans P) (d d'
     spineCoinsInv P Wsc bankMsg rhoInv pinv AinvT AinvM hspan d d'
       (spineCoins P Wsc bankMsg rhoInv pinv AinvT AinvM hspan d d' c) = c := by
   cases c with
-  | mk R G cT cM =>
+  | mk R G cT cM sT sM =>
     simp only [spineCoins, spineCoinsInv, xorT_xorT, shiftMasks_twice P Wsc rhoInv pinv h2,
       phi_left_inverse]
 
@@ -496,7 +520,7 @@ theorem spineCoins_spineCoinsInv (h2 : (2 : F) = 0) (hspan : JointSpans P) (d d'
     spineCoins P Wsc bankMsg rhoInv pinv AinvT AinvM hspan d d'
       (spineCoinsInv P Wsc bankMsg rhoInv pinv AinvT AinvM hspan d d' c) = c := by
   cases c with
-  | mk R G cT cM =>
+  | mk R G cT cM sT sM =>
     simp only [spineCoins, spineCoinsInv, xorT_xorT, shiftMasks_twice P Wsc rhoInv pinv h2,
       phi_right_inverse]
 

@@ -27,9 +27,16 @@
 //! and the lanes jointly, the joint rank condition of [`table_blinding_holds`]. The verifier
 //! accepts only the commitments bound before the first challenge.
 //!
-//! **What is not here.** Lean: the composition of the masked sumchecks' simulators
-//! (`Dsig.Crypto.ZkSumcheckChar2`), the blinding flips (`Dsig.Crypto.ZkBitPcs`) and the openings'
-//! (`Dsig.Crypto.ZkBaseFold`) into one simulator for a whole spine proof is not mechanised.
+//! **Lean.** `Dsig.Crypto.ZkSpine.spine_simulator` composes the masked sumchecks' simulators
+//! (`Dsig.Crypto.ZkSumcheckChar2`), a joint flip of the random bits and the two openings'
+//! (`Dsig.Crypto.ZkBaseFold`) into one coin bijection for a whole spine proof. That is honest-verifier
+//! zero knowledge in the interactive model with ideal commitments and fixed coins. It holds under
+//! hypotheses listed there:
+//! - that the run-time checks above give its `JointSpans` (not mechanised);
+//! - Diamond's Lemma 4.4;
+//! - each coprocessor's completeness.
+//!
+//! The salted Merkle layer and Fiat–Shamir are not modelled.
 
 use dsig_binfield::poly::{eq_eval, eq_table, fold};
 use dsig_binfield::zk_bitpcs::{self, LANE_VARS, ZkBitCommitment, ZkBitParams, ZkBitProof, ZkBitState};
