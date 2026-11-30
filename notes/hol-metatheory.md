@@ -25,8 +25,10 @@ What `lean/PanZk/HolMeta` proves about the OpenTheory checker in
   holds in the model of definitions at every instance, given the relabeled
   open axioms.
 - `linkValidate` / `linked_validated` (LinkCheck): a computable check whose
-  success gives `linked_sat`'s hypotheses, and every constant the
-  environment names is read as the definition an export records.
+  success gives `linked_sat`'s linking hypothesis (not the truth of the
+  axioms it leaves open, which stays a hypothesis); every constant the
+  environment names is the definition an export records, and occurs in
+  every export's sequent at an instance of that definition's type.
   `panzk-art --link` runs it (`VLINK`); `--open` lists what stays open;
   `--lean-axioms` writes it as Lean terms.
 - On the eight vendored articles: 70 definitions, 125 distinct open axioms
@@ -55,10 +57,10 @@ What `lean/PanZk/HolMeta` proves about the OpenTheory checker in
   other open axioms must be exported (bool, relation, sum, option, pair,
   num, quotient) and linked; with marker and combin after bool_defs, 198 of
   440 open axioms are not the base's.
-- A relabeled constant is read by its definition only where it occurs at an
-  instance of the definition's type; the validator does not yet check that
-  for every occurrence (the theorem stays true; the reading is then an
-  arbitrary element).
+- The validator checks that every relabeled constant in an export's
+  sequent occurs at an instance of its definition's type (tooth: LinkTooth).
+  Occurrences inside the derivation or inside recorded axioms are not
+  checked; they do not affect the truth of the conclusion.
 
 ## Type definitions (open)
 

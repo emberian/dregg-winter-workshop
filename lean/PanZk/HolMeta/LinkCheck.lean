@@ -22,8 +22,10 @@ constant in every export to occur at such an instance, and
 The checks work on terms with ids erased and every constant's own
 provenance forgotten (`forgetC`). When each defined constant at a term's
 leaves is listed in `L`, relabeling the forgotten term gives the same term
-as relabeling the term itself (`relTm_forgetC`), so nothing inside a
-provenance has to be compared. Equality is `tmBeq`, a structural test
+as relabeling the term itself (`relTm_forgetC`), so constants' right-hand
+sides are not compared. Types are kept whole, so a defined type's
+predicate inside a type is still compared: two terms that differ only
+there fail to match, which can only leave an axiom open. Equality is `tmBeq`, a structural test
 proved sound. The environment of `L` gives each listed constant its
 relabeled right-hand side (`envOf_entry`), because a right-hand side may
 mention only constants listed below it.
