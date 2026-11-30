@@ -103,7 +103,7 @@ def Dsig.ConcreteSecurity.Whir.setNames (l : List (String × Schedule)) : List S
 /--
 info: WHIR, unique decoding: every round-by-round term
   theorem: Dsig.ConcreteSecurity.Whir.shippedUD_terms_le
-  parameter sets (46): default n=7 zk=0, default n=8 zk=0, default n=8 zk=1, default n=9 zk=0, default n=9 zk=1, default n=10 zk=0, default n=10 zk=1, default n=11 zk=1, default n=12 zk=0, default n=12 zk=1, default n=13 zk=0, default n=13 zk=1, default n=14 zk=0, default n=14 zk=1, default n=15 zk=0, default n=15 zk=1, default n=16 zk=0, default n=16 zk=1, default n=17 zk=0, default n=17 zk=1, default n=18 zk=0, default n=18 zk=1, default n=19 zk=0, default n=19 zk=1, default n=20 zk=0, default n=20 zk=1, default n=21 zk=0, default n=21 zk=1, default n=22 zk=0, default n=22 zk=1, default n=23 zk=0, default n=23 zk=1, default n=24 zk=0, default n=24 zk=1, default n=25 zk=0, default n=25 zk=1, default n=26 zk=0, default n=26 zk=1, default n=27 zk=0, default n=27 zk=1, default n=28 zk=0, default n=28 zk=1, default n=29 zk=0, default n=29 zk=1, default n=30 zk=0, default n=30 zk=1
+  parameter sets (12): shipped n=7 zk=0, shipped n=8 zk=0, shipped n=9 zk=0, shipped n=10 zk=0, shipped n=11 zk=0, shipped n=12 zk=0, shipped n=13 zk=0, shipped n=28 zk=1, shipped n=29 zk=0, shipped n=29 zk=1, shipped n=30 zk=0, shipped n=30 zk=1
   for all: (p : String × Schedule)
   given: p ∈ shippedUD
   proved: (∀ (t : Frac), t ∈ terms p.snd → t ≤ budget (kBound p.snd)) ∧ budget (kBound p.snd) ≤ Frac.twoNeg 264
@@ -138,46 +138,9 @@ WHIR, unique decoding: 2^64 classical queries
   proved: U.rom p.snd logQueryBudget ≤ Frac.twoNeg 200
   named hypotheses: Dsig.ConcreteSecurity.Whir.BCIKS20_Thm1_4_UniqueDecoding, Dsig.ConcreteSecurity.Whir.ACFY24_Thm5_2_RbrTerms, Dsig.ConcreteSecurity.Whir.RomEnvelope_AsStated
   axioms: Quot.sound, propext
-WHIR, Johnson: every round-by-round term
-  theorem: Dsig.ConcreteSecurity.Whir.shippedJ_terms_le
-  parameter sets (1): default n=11 zk=0
-  for all: (p : String × Schedule)
-  given: p ∈ shippedJ
-  proved: (∀ (t : Frac), t ∈ terms p.snd → t ≤ budget (kBound p.snd)) ∧ budget (kBound p.snd) ≤ Frac.twoNeg 264
-  named hypotheses: none
-  axioms: Quot.sound, propext
-WHIR, Johnson: round-by-round soundness error
-  theorem: Dsig.ConcreteSecurity.Whir.shippedJ_rbr
-  for all: (U : Unmodelled) (p : String × Schedule)
-  given: BCIKS20_Thm1_5_Johnson U
-  given: ACFY24_Thm5_2_RbrTerms U
-  given: p ∈ shippedJ
-  proved: U.rbr p.snd ≤ Frac.twoNeg 264
-  named hypotheses: Dsig.ConcreteSecurity.Whir.BCIKS20_Thm1_5_Johnson, Dsig.ConcreteSecurity.Whir.ACFY24_Thm5_2_RbrTerms
-  axioms: Quot.sound, propext
-WHIR, Johnson: 2^64 quantum queries
-  theorem: Dsig.ConcreteSecurity.Whir.shippedJ_qrom
-  for all: (U : Unmodelled) (p : String × Schedule)
-  given: BCIKS20_Thm1_5_Johnson U
-  given: ACFY24_Thm5_2_RbrTerms U
-  given: CDHZ25_QromEnvelope U
-  given: p ∈ shippedJ
-  proved: U.qrom p.snd logQueryBudget ≤ Frac.twoNeg targetBits
-  named hypotheses: Dsig.ConcreteSecurity.Whir.BCIKS20_Thm1_5_Johnson, Dsig.ConcreteSecurity.Whir.ACFY24_Thm5_2_RbrTerms, Dsig.ConcreteSecurity.Whir.CDHZ25_QromEnvelope
-  axioms: Quot.sound, propext
-WHIR, Johnson: 2^64 classical queries
-  theorem: Dsig.ConcreteSecurity.Whir.shippedJ_rom
-  for all: (U : Unmodelled) (p : String × Schedule)
-  given: BCIKS20_Thm1_5_Johnson U
-  given: ACFY24_Thm5_2_RbrTerms U
-  given: RomEnvelope_AsStated U
-  given: p ∈ shippedJ
-  proved: U.rom p.snd logQueryBudget ≤ Frac.twoNeg 200
-  named hypotheses: Dsig.ConcreteSecurity.Whir.BCIKS20_Thm1_5_Johnson, Dsig.ConcreteSecurity.Whir.ACFY24_Thm5_2_RbrTerms, Dsig.ConcreteSecurity.Whir.RomEnvelope_AsStated
-  axioms: Quot.sound, propext
 WHIR, Johnson linear-n (preprint): every round-by-round term
   theorem: Dsig.ConcreteSecurity.Whir.shippedJL_terms_le
-  parameter sets (33): regime n=8 zk=1, regime n=9 zk=1, regime n=10 zk=1, regime n=11 zk=1, regime n=12 zk=1, regime n=13 zk=1, regime n=14 zk=1, regime n=15 zk=1, regime n=16 zk=1, regime n=17 zk=1, regime n=18 zk=1, regime n=19 zk=1, regime n=20 zk=1, regime n=21 zk=1, regime n=22 zk=1, regime n=23 zk=1, optimized n=11 zk=1, optimized n=12 zk=1, optimized n=13 zk=1, optimized n=14 zk=1, optimized n=15 zk=1, optimized n=16 zk=1, optimized n=17 zk=1, optimized n=18 zk=1, optimized n=19 zk=1, optimized n=20 zk=1, optimized n=21 zk=1, optimized n=22 zk=1, optimized n=23 zk=1, optimized n=24 zk=1, optimized n=25 zk=1, optimized n=26 zk=1, optimized n=27 zk=1
+  parameter sets (68): shipped n=8 zk=1, shipped n=9 zk=1, shipped n=10 zk=1, shipped n=11 zk=1, shipped n=12 zk=1, shipped n=13 zk=1, shipped n=14 zk=0, shipped n=14 zk=1, shipped n=15 zk=0, shipped n=15 zk=1, shipped n=16 zk=0, shipped n=16 zk=1, shipped n=17 zk=0, shipped n=17 zk=1, shipped n=18 zk=0, shipped n=18 zk=1, shipped n=19 zk=0, shipped n=19 zk=1, shipped n=20 zk=0, shipped n=20 zk=1, shipped n=21 zk=0, shipped n=21 zk=1, shipped n=22 zk=0, shipped n=22 zk=1, shipped n=23 zk=0, shipped n=23 zk=1, shipped n=24 zk=0, shipped n=24 zk=1, shipped n=25 zk=0, shipped n=25 zk=1, shipped n=26 zk=0, shipped n=26 zk=1, shipped n=27 zk=0, shipped n=27 zk=1, shipped n=28 zk=0, regime n=8 zk=1, regime n=9 zk=1, regime n=10 zk=1, regime n=11 zk=1, regime n=12 zk=1, regime n=13 zk=1, regime n=14 zk=1, regime n=15 zk=1, regime n=16 zk=1, regime n=17 zk=1, regime n=18 zk=1, regime n=19 zk=1, regime n=20 zk=1, regime n=21 zk=1, regime n=22 zk=1, regime n=23 zk=1, optimized n=11 zk=1, optimized n=12 zk=1, optimized n=13 zk=1, optimized n=14 zk=1, optimized n=15 zk=1, optimized n=16 zk=1, optimized n=17 zk=1, optimized n=18 zk=1, optimized n=19 zk=1, optimized n=20 zk=1, optimized n=21 zk=1, optimized n=22 zk=1, optimized n=23 zk=1, optimized n=24 zk=1, optimized n=25 zk=1, optimized n=26 zk=1, optimized n=27 zk=1
   for all: (p : String × Schedule)
   given: p ∈ shippedJL
   proved: (∀ (t : Frac), t ∈ terms p.snd → t ≤ budget (kBound p.snd)) ∧ budget (kBound p.snd) ≤ Frac.twoNeg 264
@@ -212,6 +175,29 @@ WHIR, Johnson linear-n (preprint): 2^64 classical queries
   proved: U.rom p.snd logQueryBudget ≤ Frac.twoNeg 200
   named hypotheses: Dsig.ConcreteSecurity.Whir.DKT26_Thm5_12_JohnsonLinear_Preprint, Dsig.ConcreteSecurity.Whir.ACFY24_Thm5_2_RbrTerms, Dsig.ConcreteSecurity.Whir.RomEnvelope_AsStated
   axioms: Quot.sound, propext
+WHIR pairs: every pair passes the check
+  theorem: Dsig.ConcreteSecurity.Whir.shippedPairs_checked
+  proved: shippedPairs.all pairCheck = true
+  named hypotheses: none
+  axioms: none
+WHIR pairs, unique decoding: round-by-round soundness error
+  theorem: Dsig.ConcreteSecurity.Whir.shippedPairsUD_rbr
+  for all: (U : Unmodelled) (rbrPair : PairSchedule → Frac) (p : PairSchedule)
+  given: BCIKS20_Thm1_4_UniqueDecoding U
+  given: PairRbrTerms_AsAnalysed U rbrPair
+  given: p ∈ shippedPairsUD
+  proved: rbrPair p ≤ Frac.twoNeg 264
+  named hypotheses: Dsig.ConcreteSecurity.Whir.BCIKS20_Thm1_4_UniqueDecoding, Dsig.ConcreteSecurity.Whir.PairRbrTerms_AsAnalysed
+  axioms: Quot.sound, propext
+WHIR pairs, Johnson linear-n: round-by-round soundness error
+  theorem: Dsig.ConcreteSecurity.Whir.shippedPairsJL_rbr
+  for all: (U : Unmodelled) (rbrPair : PairSchedule → Frac) (p : PairSchedule)
+  given: DKT26_Thm5_12_JohnsonLinear_Preprint U
+  given: PairRbrTerms_AsAnalysed U rbrPair
+  given: p ∈ shippedPairsJL
+  proved: rbrPair p ≤ Frac.twoNeg 264
+  named hypotheses: Dsig.ConcreteSecurity.Whir.DKT26_Thm5_12_JohnsonLinear_Preprint, Dsig.ConcreteSecurity.Whir.PairRbrTerms_AsAnalysed
+  axioms: Quot.sound, propext
 WHIR: the query term as a count
   theorem: Dsig.ConcreteSecurity.Whir.query_term_count
   for all: (n : Nat) (t : Nat) (agree : Nat → Bool) (theta : Frac)
@@ -219,32 +205,47 @@ WHIR: the query term as a count
   proved: List.countP (fun w => w.all agree) (words n t) * theta.den ^ t ≤ theta.num ^ t * n ^ t
   named hypotheses: none
   axioms: Classical.choice, Quot.sound, propext
-WHIR tooth: one query fewer
+WHIR negative check: one query fewer
   theorem: Dsig.ConcreteSecurity.Whir.shipped_one_fewer_query_fails
-  proved: ((shippedUD ++ shippedJ ++ shippedJL).all fun p => queriesTight p.snd) = true
+  proved: ((shippedUD ++ shippedJL).all fun p => queriesTight p.snd) = true
   named hypotheses: none
   axioms: none
-WHIR tooth: one out-of-domain sample fewer
+WHIR negative check: one out-of-domain sample fewer
   theorem: Dsig.ConcreteSecurity.Whir.shipped_one_fewer_ood_sample_fails
-  proved: ((shippedUD ++ shippedJ ++ shippedJL).all fun p => oodTight p.snd) = true
+  proved: ((shippedUD ++ shippedJL).all fun p => oodTight p.snd) = true
   named hypotheses: none
   axioms: none
-WHIR tooth: Johnson schedule without its initial out-of-domain sample
-  theorem: Dsig.ConcreteSecurity.Whir.shippedJ_without_ood0_fails
-  proved: (shippedJ.all fun p => !termsOk (fewerOod0 p.snd)) = true
+WHIR negative check: Johnson-linear, one query fewer fails check
+  theorem: Dsig.ConcreteSecurity.Whir.shippedJL_check_fails_with_one_fewer_query
+  proved: (shippedJL.all fun p => check p.snd && (List.range p.snd.rounds.length).all fun i => !check (fewerQueries p.snd i)) = true
   named hypotheses: none
   axioms: none
-WHIR tooth: 129-bit target
+WHIR negative check: Johnson-linear, eta one lower
+  theorem: Dsig.ConcreteSecurity.Whir.shippedJL_smaller_eta_fails
+  proved: ((List.filter (fun p => !(p.fst == "regime" && p.snd.numVars == 23)) shippedJL).all fun p => etaTight p.snd) = true
+  named hypotheses: none
+  axioms: Classical.choice, Quot.sound, propext
+WHIR: the one round with eta slack
+  theorem: Dsig.ConcreteSecurity.Whir.shippedJLRegime_n23_eta_slack
+  proved: ((List.filter (fun p => p.snd.numVars == 23) shippedJLRegime).all fun p => termsOk (smallerEta p.snd 0) && (List.range' 1 (p.snd.rounds.length - 1)).all fun i => !termsOk (smallerEta p.snd i)) = true
+  named hypotheses: none
+  axioms: none
+WHIR negative check: pairs, one query fewer
+  theorem: Dsig.ConcreteSecurity.Whir.shippedPairs_one_fewer_query_fails
+  proved: (shippedPairs.all fun p => (List.range (p.g.length + 1)).all fun i => !pairCheck (p.fewerQueries i)) = true
+  named hypotheses: none
+  axioms: none
+WHIR negative check: 129-bit target
   theorem: Dsig.ConcreteSecurity.Whir.shipped_envelope_fails_at_129_bits
-  proved: ((shippedUD ++ shippedJ ++ shippedJL).all fun p => !decide (qromEnvelope logQueryBudget (challengeRounds p.snd) (budget (kBound p.snd)) ≤ Frac.twoNeg (targetBits + 1))) = true
+  proved: ((shippedUD ++ shippedJL).all fun p => !decide (qromEnvelope logQueryBudget (challengeRounds p.snd) (budget (kBound p.snd)) ≤ Frac.twoNeg (targetBits + 1))) = true
   named hypotheses: none
   axioms: none
-WHIR tooth: Johnson schedules under the unique-decoding analysis
-  theorem: Dsig.ConcreteSecurity.Whir.shippedJ_and_JL_fail_as_uniqueDecoding
-  proved: ((shippedJ ++ shippedJL).all fun p => !check (asRegime Regime.uniqueDecoding p.snd)) = true
+WHIR negative check: Johnson-linear schedules under the unique-decoding analysis
+  theorem: Dsig.ConcreteSecurity.Whir.shippedJL_fails_as_uniqueDecoding
+  proved: (shippedJL.all fun p => !check (asRegime Regime.uniqueDecoding p.snd)) = true
   named hypotheses: none
   axioms: none
-WHIR tooth: envelope slack one unit lower
+WHIR negative check: envelope slack one unit lower
   theorem: Dsig.ConcreteSecurity.Whir.slack_minus_one_is_below
   proved: ¬2 ^ 23 * (10 ^ 6) ^ 1000 ≤ (slackNum - 1) ^ 1000
   named hypotheses: none
