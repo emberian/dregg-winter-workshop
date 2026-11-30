@@ -1,8 +1,9 @@
 //! The protocol on a five-row circuit: completeness, the simulator, and one rejection per
 //! check of the verifier.
 
-use panzk_voleith::gf128::Gf;
-use panzk_voleith::{Instance, Masking, Params, VoleError, challenges, prove, prove_unchecked, simulate, verify, verify_core};
+use panzk_voleith::field::Gf;
+use panzk_voleith::vole::SeedLen;
+use panzk_voleith::{Chall3, Instance, Level, Masking, Params, VoleError, challenges, prove, prove_unchecked, simulate, verify, verify_core};
 use panzk_xorand::{Circuit, Lin};
 
 /// Inputs `x0 x1 x2 x3`; `w4 = x0 x1 + x2`; `w5 = w4 + x0` (linear, derived);
@@ -27,8 +28,8 @@ fn instance<'a>(c: &'a Circuit, pin: &[bool]) -> Instance<'a> {
     Instance { circuit: c, fixed: vec![(3, pin[3])], claims }
 }
 
-fn params() -> [Params; 2] {
-    [Params::faest_128f(), Params::faest_128s()]
+fn params() -> [Params; 4] {
+    [Params::faest_128f(), Params::faest_128s(), Params::qrom_f(), Params::qrom_s()]
 }
 
 #[test]
@@ -105,13 +106,13 @@ fn each_tampered_message_is_rejected_by_its_check() {
     let inst = instance(&c, &pin);
     let proof = prove(inst.clone(), &p, c.eval(&pin), [4; 32]).unwrap();
     let (c1, c2, c3) = challenges(&inst, &p, &proof).unwrap();
-    let core = |pr: &panzk_voleith::Proof| verify_core(&inst, &p, &pr.msg1, &pr.msg2, &pr.msg3, &pr.openings, &c1, &c2, c3, Masking::Full);
+    let core = |pr: &panzk_voleith::Proof| verify_core(&inst, &p, &pr.msg1, &pr.msg2, &pr.msg3, &pr.openings, &c1, &c2, &c3, Masking::Full);
     assert_eq!(core(&proof), Ok(()));
 
     // A correction enters the keys only through the columns whose hidden-index bit is set, so
     // the tampered trees are ones with a nonzero hidden index (tree i's correction is
     // corrections[i - 1]).
-    let (hidden, _) = panzk_voleith::decode_delta(&p, c3);
+    let (hidden, _) = panzk_voleith::decode_delta(&p, &c3);
     let used: Vec<usize> = (1..p.tau()).filter(|&i| hidden[i] != 0).collect();
     assert!(used.len() >= 2);
     let mut t = proof.clone();
@@ -129,6 +130,16 @@ fn each_tampered_message_is_rejected_by_its_check() {
     let mut t = proof.clone();
     t.openings[10].com[31] ^= 0x80;
     assert_eq!(core(&t), Err(VoleError::Commitment));
+
+    let mut t = proof.clone();
+    t.openings[10].com[49] ^= 0x01;
+    assert_eq!(core(&t), Err(VoleError::Commitment));
+
+    // A 128-bit key with a nonzero byte past its length: AES-128 and the leaf oracle read only
+    // the first 16 bytes, so only the shape check refuses this second encoding of the opening.
+    let mut t = proof.clone();
+    t.openings[1].siblings[0][20] ^= 1;
+    assert_eq!(core(&t), Err(VoleError::Shape("openings")));
 
     let mut t = proof.clone();
     t.msg1.h_com[0] ^= 1;
@@ -154,7 +165,7 @@ fn each_tampered_message_is_rejected_by_its_check() {
     assert_eq!(core(&t), Err(VoleError::Quicksilver));
 
     let mut t = proof.clone();
-    t.msg3.a_tilde += Gf::X;
+    t.msg3.a_tilde += Gf::Y;
     assert_eq!(core(&t), Err(VoleError::Quicksilver));
 
     // Padding past `ell` and past `lhat` must be zero.
@@ -190,20 +201,21 @@ fn the_statement_is_bound() {
 #[test]
 fn simulated_transcripts_pass_the_interactive_verifier() {
     let c = circuit();
-    let p = Params::faest_128s();
-    let inst = instance(&c, &[true, true, false, true]);
-    for s in 0..4u8 {
-        let c1 = [s; 32];
-        let c2 = [s ^ 0x55; 32];
-        let c3 = u128::from_le_bytes([s.wrapping_mul(37) ^ 0xa5; 16]) & ((1 << p.n_delta()) - 1);
-        let (m1, m2, m3, op) = simulate(&inst, &p, &c1, &c2, c3, [s; 32]).unwrap();
-        assert_eq!(verify_core(&inst, &p, &m1, &m2, &m3, &op, &c1, &c2, c3, Masking::Full), Ok(()));
-        // The simulator's transcript is built for its challenges: under another chall2 the
-        // Quicksilver equation fails, under another chall1 the consistency check.
-        let c2x = [s ^ 0xaa; 32];
-        assert_eq!(verify_core(&inst, &p, &m1, &m2, &m3, &op, &c1, &c2x, c3, Masking::Full), Err(VoleError::Quicksilver));
-        let c1x = [s ^ 1; 32];
-        assert_eq!(verify_core(&inst, &p, &m1, &m2, &m3, &op, &c1x, &c2, c3, Masking::Full), Err(VoleError::Consistency));
+    for p in [Params::faest_128s(), Params::qrom_s()] {
+        let inst = instance(&c, &[true, true, false, true]);
+        for s in 0..4u8 {
+            let c1 = [s; 50];
+            let c2 = [s ^ 0x55; 50];
+            let c3: Chall3 = core::array::from_fn(|i| (s as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(7 * i as u32));
+            let (m1, m2, m3, op) = simulate(&inst, &p, &c1, &c2, &c3, [s; 32]).unwrap();
+            assert_eq!(verify_core(&inst, &p, &m1, &m2, &m3, &op, &c1, &c2, &c3, Masking::Full), Ok(()), "{}", p.name);
+            // The simulator's transcript is built for its challenges: under another chall2 the
+            // Quicksilver equation fails, under another chall1 the consistency check.
+            let c2x = [s ^ 0xaa; 50];
+            assert_eq!(verify_core(&inst, &p, &m1, &m2, &m3, &op, &c1, &c2x, &c3, Masking::Full), Err(VoleError::Quicksilver));
+            let c1x = [s ^ 1; 50];
+            assert_eq!(verify_core(&inst, &p, &m1, &m2, &m3, &op, &c1x, &c2, &c3, Masking::Full), Err(VoleError::Consistency));
+        }
     }
 }
 
@@ -220,19 +232,45 @@ fn malformed_instances_are_refused() {
     assert_eq!(panzk_voleith::Shape::new(&twice, &p).err(), Some(VoleError::Fixed));
     let past = Instance { circuit: &c, fixed: vec![], claims: vec![(Lin { c: false, ws: vec![9] }, true)] };
     assert_eq!(panzk_voleith::Shape::new(&past, &p).err(), Some(VoleError::Claim));
-    // One tree of depth 16 is a 2^16 key space; it needs w_grind = 112, which is refused.
-    let weak = Params { name: "weak", k: vec![16], w_grind: 112 };
-    assert_eq!(panzk_voleith::Shape::new(&Instance { circuit: &c, fixed: vec![], claims: vec![] }, &weak).err(), Some(VoleError::Params));
-    let short = Params { name: "short", k: vec![8; 15], w_grind: 7 };
-    assert_eq!(panzk_voleith::Shape::new(&Instance { circuit: &c, fixed: vec![], claims: vec![] }, &short).err(), Some(VoleError::Params));
+    let empty = Instance { circuit: &c, fixed: vec![], claims: vec![] };
+    // One tree of depth 16 with the most grinding is a 2^32 space of challenges.
+    let weak = Params { name: "weak", k: vec![16], w_grind: 16, ..Params::faest_128s() };
+    assert_eq!(panzk_voleith::Shape::new(&empty, &weak).err(), Some(VoleError::Params));
+    let short = Params { name: "short", k: vec![8; 15], w_grind: 7, ..Params::faest_128s() };
+    assert_eq!(panzk_voleith::Shape::new(&empty, &short).err(), Some(VoleError::Params));
+    let deep = Params { name: "deep", k: vec![17; 8], ..Params::faest_128s() };
+    assert_eq!(panzk_voleith::Shape::new(&empty, &deep).err(), Some(VoleError::Params));
 }
 
-/// With no grinding, `Delta` takes all 128 bits of `chall3`.
+/// Each of the QROM level's conditions, broken by one parameter, is refused; the shipped sets
+/// meet all of them.
+#[test]
+fn qrom_sets_below_any_round_bound_are_refused() {
+    let q = Params::qrom_s();
+    assert_eq!(q.check(), Ok(()));
+    assert_eq!(Params::qrom_f().check(), Ok(()));
+    assert!(q.rbr_bits().iter().all(|&b| b >= 265), "{:?}", q.rbr_bits());
+    // Delta round: n_Delta + w_grind = 265 leaves 2 * 2^-265 = 2^-264.
+    let mut k = q.k.clone();
+    k[0] -= 1;
+    assert_eq!(Params { k, ..q.clone() }.check(), Err(VoleError::Params));
+    // Consistency round: three rows are 960 bits < 3 * 250 + 263.
+    assert_eq!(Params { hash_rows: 3, ..q.clone() }.check(), Err(VoleError::Params));
+    // FAEST-128s's two rows meet the classical round but not the QROM one.
+    assert_eq!(Params { level: Level::Qrom, seed: SeedLen::L256, ..Params::faest_128s() }.check(), Err(VoleError::Params));
+    // 128-bit keys are refused at the QROM level.
+    assert_eq!(Params { seed: SeedLen::L128, ..q.clone() }.check(), Err(VoleError::Params));
+    // FAEST-128s with a 144-bit hash, as shipped before, fails its own (classical) consistency
+    // round: 3 * 121 + 125 bits are needed.
+    assert_eq!(Params { hash_rows: 1, ..Params::faest_128s() }.check(), Err(VoleError::Params));
+}
+
+/// With no grinding, every counter is accepted.
 #[test]
 fn a_parameter_set_without_grinding_proves() {
     let c = circuit();
     let pin = [true, true, false, true];
-    let p = Params { name: "no-grind", k: vec![8; 16], w_grind: 0 };
+    let p = Params { name: "no-grind", k: vec![8; 16], w_grind: 0, ..Params::faest_128s() };
     let inst = instance(&c, &pin);
     let proof = prove(inst.clone(), &p, c.eval(&pin), [6; 32]).unwrap();
     assert_eq!(proof.ctr, 0);

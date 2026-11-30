@@ -6,7 +6,7 @@
 //! (`Masking::NoQsMask`) that sum is `A~` itself, so the distinguisher names the secret inputs;
 //! with the mask, `A~` is offset by the uniform `u*` and matches no guess.
 
-use panzk_voleith::gf128::Gf;
+use panzk_voleith::field::{Gf, and_bit};
 use panzk_voleith::{Instance, Masking, Params, prove_with, verifier_view, verify_with};
 use panzk_xorand::{Circuit, Lin};
 
@@ -25,7 +25,7 @@ fn sum_a1(c: &Circuit, w: &[bool], tag: &[Gf], chi: &[Gf]) -> Gf {
     let rows = c.rows().iter().filter(|r| !r.a.ws.is_empty() && !r.b.ws.is_empty());
     rows.zip(chi).fold(Gf::ZERO, |acc, (r, &x)| {
         let ((a, va), (b, vb), (_, vc)) = (form(&r.a), form(&r.b), form(&r.c));
-        acc + x * (vb.and_bit(a) + va.and_bit(b) + vc + tag[r.out as usize])
+        acc + x * (and_bit(vb, a) + and_bit(va, b) + vc + tag[r.out as usize])
     })
 }
 
@@ -36,7 +36,7 @@ fn distinguish(c: &Circuit, inst: &Instance<'_>, p: &Params, proof: &panzk_volei
     for g in 0..8u8 {
         let guess = [g & 1 == 1, g & 2 == 2, g & 4 == 4];
         let w = c.eval(&[guess[0], guess[1], guess[2], x3]);
-        let tag: Vec<Gf> = key.iter().zip(&w).map(|(&q, &b)| q + delta.and_bit(b)).collect();
+        let tag: Vec<Gf> = key.iter().zip(&w).map(|(&q, &b)| q + and_bit(delta, b)).collect();
         if sum_a1(c, &w, &tag, &chi) == proof.msg3.a_tilde {
             hits.push(guess);
         }
@@ -47,17 +47,22 @@ fn distinguish(c: &Circuit, inst: &Instance<'_>, p: &Params, proof: &panzk_volei
 #[test]
 fn without_the_mask_the_distinguisher_names_the_secret_and_with_it_names_nothing() {
     let c = Circuit::parse(TEXT).unwrap();
-    let p = Params::faest_128f();
+    for p in [Params::faest_128f(), Params::qrom_f()] {
+        distinguisher_against(&c, &p);
+    }
+}
+
+fn distinguisher_against(c: &Circuit, p: &Params) {
     let x3 = true;
-    let inst = Instance { circuit: &c, fixed: vec![(3, x3)], claims: vec![] };
+    let inst = Instance { circuit: c, fixed: vec![(3, x3)], claims: vec![] };
     for g in 0..8u8 {
         let secret = [g & 1 == 1, g & 2 == 2, g & 4 == 4];
         let w = c.eval(&[secret[0], secret[1], secret[2], x3]);
-        let leaky = prove_with(inst.clone(), &p, w.clone(), [g; 32], Masking::NoQsMask).unwrap();
-        assert_eq!(verify_with(&inst, &p, &leaky, Masking::NoQsMask), Ok(()), "the leaky variant is still a working protocol");
-        assert_eq!(distinguish(&c, &inst, &p, &leaky, x3), vec![secret], "the leaky variant gives the secret away");
-        let hiding = prove_with(inst.clone(), &p, w, [g; 32], Masking::Full).unwrap();
-        assert_eq!(verify_with(&inst, &p, &hiding, Masking::Full), Ok(()));
-        assert_eq!(distinguish(&c, &inst, &p, &hiding, x3), Vec::<[bool; 3]>::new(), "the mask hides the sum");
+        let leaky = prove_with(inst.clone(), p, w.clone(), [g; 32], Masking::NoQsMask).unwrap();
+        assert_eq!(verify_with(&inst, p, &leaky, Masking::NoQsMask), Ok(()), "the leaky variant is still a working protocol");
+        assert_eq!(distinguish(c, &inst, p, &leaky, x3), vec![secret], "the leaky variant gives the secret away");
+        let hiding = prove_with(inst.clone(), p, w, [g; 32], Masking::Full).unwrap();
+        assert_eq!(verify_with(&inst, p, &hiding, Masking::Full), Ok(()));
+        assert_eq!(distinguish(c, &inst, p, &hiding, x3), Vec::<[bool; 3]>::new(), "the mask hides the sum");
     }
 }
