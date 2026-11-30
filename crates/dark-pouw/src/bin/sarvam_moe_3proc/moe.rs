@@ -539,3 +539,113 @@ pub fn moe_forward(p: &mut Party, seeds: &mut RepSeeds, tabs: &Tables, w: &MoeWe
     let out = tv(p, &y, FA + FW + b.y, FA + FW - FY);
     (out, rep)
 }
+
+/// DPF-PIR expert fetch: each selected expert's weight block is read by [`super::pir::pir_lookup`] at its secret index
+/// `sum_e e O_ie` (an authenticated row of the `E x (2f d + d f)` expert table, from a local scan of every block), then
+/// replicated (`k (3 f d)` elements per token, the reshare the cost model prices) so that the gate/up and down
+/// products of a secret weight with a secret activation are local; each is checked by `rep::ProdCheck` against the
+/// authenticated fetched block and activation. Lookups rotate over the three dealers. `E` must be a power of two.
+pub struct PirExperts {
+    pub own: super::net::Stream,
+    /// expert table: row `e` = `gate_up_e` (`2f x d`) then `down_e` (`d x f`), built on first use
+    table: Option<Vec<i32>>,
+}
+
+impl PirExperts {
+    pub fn new(seed: [u8; 32]) -> Self {
+        Self { own: super::net::Stream::new(&seed, "pir/own", 0), table: None }
+    }
+}
+
+impl ExpertAccess for PirExperts {
+    fn name(&self) -> &'static str {
+        "pir"
+    }
+    fn routed(&mut self, p: &mut Party, seeds: &mut RepSeeds, tabs: &Tables, w: &MoeWeights, b: &Bounds, x: &Au, r: &Routing, t: usize) -> (Au, AccessReport) {
+        let sh = w.sh;
+        let (d, f, e, k) = (sh.d, sh.f, sh.e, sh.k);
+        assert!(e.is_power_of_two(), "pir: E must be a power of two");
+        let n = e.trailing_zeros() as usize;
+        let width = 3 * f * d;
+        let table = self.table.get_or_insert_with(|| {
+            let mut tb = Vec::with_capacity(e * width);
+            for ex in 0..e {
+                tb.extend_from_slice(&w.gate_up[ex * 2 * f * d..(ex + 1) * 2 * f * d]);
+                for j in 0..d {
+                    tb.extend_from_slice(&w.down[j * e * f + ex * f..j * e * f + (ex + 1) * f]);
+                }
+            }
+            tb
+        });
+        p.stage("pir_fetch");
+        // index of slot (t, i): sum_e e O[t, i, e]
+        let idx = r.o.lin(|v| v.chunks_exact(e).map(|row| row.iter().enumerate().fold(0u64, |acc, (j, &o)| fp61_add(acc, fp61_mul(j as u64, o)))).collect());
+        let l = t * k;
+        let mut blocks = Au { v: vec![0; l * width], m: vec![0; l * width] };
+        for dealer in 0..3 {
+            let sel: Vec<usize> = (0..l).filter(|q| q % 3 == dealer).collect();
+            if sel.is_empty() {
+                continue;
+            }
+            let (got, _) = super::pir::pir_lookup(p, table, n, width, &idx.gather(&sel), dealer, &mut self.own);
+            for (z, &q) in sel.iter().enumerate() {
+                blocks.v[q * width..(q + 1) * width].copy_from_slice(&got.v[z * width..(z + 1) * width]);
+                blocks.m[q * width..(q + 1) * width].copy_from_slice(&got.m[z * width..(z + 1) * width]);
+            }
+        }
+        // ---- gate / up: W_gu_sel (2f x d) x_t ----
+        p.stage("pir_gate_up");
+        let gu_of = |q: usize| -> Au { blocks.range(q * width..q * width + 2 * f * d) };
+        let dn_of = |q: usize| -> Au { blocks.range(q * width + 2 * f * d..(q + 1) * width) };
+        let gus: Vec<Au> = (0..l).map(gu_of).collect();
+        let xs: Vec<Au> = (0..t).map(|ti| x.range(ti * d..(ti + 1) * d)).collect();
+        let mut pc = ProdCheck::new(p, "moe/pir-gate-up");
+        let mut gu_all = Au::default();
+        for g in &gus {
+            gu_all.extend(g);
+        }
+        let wr = replicate(p, seeds, &gu_all, "pir_block_forward", 1 << FW);
+        let xr = replicate(p, seeds, x, "x_forward", 1 << FX);
+        let mut zl = Vec::with_capacity(l * 2 * f);
+        for q in 0..l {
+            let ti = q / k;
+            let wq = wr.range(q * 2 * f * d..(q + 1) * 2 * f * d);
+            let xq = xr.range(ti * d..(ti + 1) * d);
+            zl.extend(local_product(p, seeds, &wq, &xq, Layout::Rows, 2 * f, d, 1, "pir_gate_up_local", 1 << FG, 0));
+        }
+        let z = p.auth3(&zl); // l x 2f at 2^FG
+        for q in 0..l {
+            pc.items.push(Item { x: &gus[q], y: &xs[q / k], layout: Layout::Rows, z: z.range(q * 2 * f..(q + 1) * 2 * f), m: 2 * f, k: d, n: 1 });
+        }
+        let c1 = pc.verify(p);
+        p.stage("pir_swiglu");
+        let (gate, up) = split_gu(&z, l, f);
+        let act = swiglu(p, tabs, b, &gate, &up);
+        let hw = weigh(p, b, &act, &r.g, f); // l x f
+        // ---- down: W_down_sel (d x f) hw_q ----
+        p.stage("pir_down");
+        let dns: Vec<Au> = (0..l).map(dn_of).collect();
+        let hs: Vec<Au> = (0..l).map(|q| hw.range(q * f..(q + 1) * f)).collect();
+        let mut pc2 = ProdCheck::new(p, "moe/pir-down");
+        let mut dn_all = Au::default();
+        for g in &dns {
+            dn_all.extend(g);
+        }
+        let dr = replicate(p, seeds, &dn_all, "pir_block_forward", 1 << FW);
+        let hr = replicate(p, seeds, &hw, "hw_forward", 1 << FA);
+        let mut yl = Vec::with_capacity(l * d);
+        for q in 0..l {
+            let dq = dr.range(q * d * f..(q + 1) * d * f);
+            let hq = hr.range(q * f..(q + 1) * f);
+            yl.extend(local_product(p, seeds, &dq, &hq, Layout::Rows, d, f, 1, "pir_down_local", 1 << (FA + FW), 0));
+        }
+        let yq = p.auth3(&yl); // l x d at 2^(FA + FW)
+        for q in 0..l {
+            pc2.items.push(Item { x: &dns[q], y: &hs[q], layout: Layout::Rows, z: yq.range(q * d..(q + 1) * d), m: d, k: f, n: 1 });
+        }
+        let c2 = pc2.verify(p);
+        // sum the k slots of each token
+        let y = yq.lin(|v| (0..t).flat_map(|ti| (0..d).map(move |j| (0..k).fold(0u64, |acc, i| fp61_add(acc, v[(ti * k + i) * d + j])))).collect());
+        (y, AccessReport { opened_experts: Vec::new(), checked: c1 + c2 })
+    }
+}

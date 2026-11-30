@@ -26,8 +26,8 @@
 use crate::{
     add_p61, dkop27_round_to_p61, eval_mle_ext5, prove_sumcheck_ext5, sub_p61,
     verify_head_epoch_reverse_adjoint, verify_sumcheck_ext5, B61Ext5, BeaverRank1Corr, Dkop27Corr,
-    HeadEpochTrace, RieselLiftCorr, SplitMix64, Step3PartyOut, SumcheckProofExt5, TmHssHeadState,
-    TmSubringCt, C127_DEG, GDN_DIM, GDN_EPOCH_STEPS, GDN_HEADS, GDN_NY, P61, Q27P61, QUARTER27,
+    Draw64, HeadEpochTrace, RieselLiftCorr, SplitMix64, Step3PartyOut, SumcheckProofExt5, TmClientKey,
+    TmHssHeadState, TmRng, TmRowCapExceeded, TmSubringCt, GDN_DIM, GDN_EPOCH_STEPS, GDN_HEADS, P61, Q27P61, QUARTER27,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
@@ -1366,7 +1366,7 @@ pub struct StepCorrelations {
 }
 
 impl StepCorrelations {
-    pub fn sample(rng: &mut SplitMix64) -> Box<Self> {
+    pub fn sample(rng: &mut TmRng) -> Box<Self> {
         Box::new(Self {
             cr_p: std::array::from_fn(|_| Dkop27Corr::sample(rng)),
             cr_y: std::array::from_fn(|_| Dkop27Corr::sample(rng)),
@@ -1382,7 +1382,7 @@ pub struct ReadoutCorrelations {
 }
 
 impl ReadoutCorrelations {
-    pub fn sample(rng: &mut SplitMix64) -> Box<Self> {
+    pub fn sample(rng: &mut TmRng) -> Box<Self> {
         Box::new(Self {
             cr_y: std::array::from_fn(|_| Dkop27Corr::sample(rng)),
         })
@@ -1439,23 +1439,23 @@ pub fn open_signed(sh: &[[u64; GDN_DIM]; 3]) -> [i64; GDN_DIM] {
 
 /// One head: the client's RLWE secret and the three custodians' share state.
 pub struct DarkGdnHead {
-    client_key: Box<[[Q27P61; GDN_NY]; C127_DEG]>,
+    client_key: TmClientKey,
     pub custodians: TmHssHeadState,
 }
 
 impl DarkGdnHead {
     /// Enrolls `S_0 = 0`.
-    pub fn enroll_zero(rng: &mut SplitMix64) -> Self {
+    pub fn enroll_zero(rng: &mut TmRng) -> Self {
         let (key, custodians) = TmHssHeadState::enroll(&vec![0i64; GDN_DIM * GDN_DIM], rng);
         Self {
-            client_key: Box::new(key),
+            client_key: key,
             custodians,
         }
     }
 
-    pub fn client_encrypt(&self, inp: &HeadStepInput, rng: &mut SplitMix64) -> ClientStepMsg {
-        let ct_k = TmSubringCt::encrypt(&self.client_key, &inp.k, rng);
-        let ct_q = TmSubringCt::encrypt(&self.client_key, &inp.q, rng);
+    pub fn client_encrypt(&self, inp: &HeadStepInput, rng: &mut TmRng) -> Result<ClientStepMsg, TmRowCapExceeded> {
+        let ct_k = self.client_key.encrypt(&inp.k, rng)?;
+        let ct_q = self.client_key.encrypt(&inp.q, rng)?;
         let mut v_sh = [[0u64; GDN_DIM]; 3];
         for (j, &vj) in inp.v.iter().enumerate() {
             let v0 = rng.next_p61();
@@ -1464,11 +1464,11 @@ impl DarkGdnHead {
             v_sh[1][j] = v1;
             v_sh[2][j] = sub_p61(sub_p61(signed_to_p61(vj), v0), v1);
         }
-        ClientStepMsg { ct_k, ct_q, v_sh }
+        Ok(ClientStepMsg { ct_k, ct_q, v_sh })
     }
 
-    pub fn client_encrypt_query(&self, q: &[i64; GDN_DIM], rng: &mut SplitMix64) -> TmSubringCt {
-        TmSubringCt::encrypt(&self.client_key, q, rng)
+    pub fn client_encrypt_query(&self, q: &[i64; GDN_DIM], rng: &mut TmRng) -> Result<TmSubringCt, TmRowCapExceeded> {
+        self.client_key.encrypt(q, rng)
     }
 
     /// One 3-custodian step; consumes its correlations.
@@ -1909,7 +1909,10 @@ impl<'a> AddressBook<'a> {
 pub struct ExperimentConfig {
     pub addressing: Addressing,
     pub heads: usize,
+    /// Public seed (printed): the verifier's coins.
     pub seed: u64,
+    /// Master seed of every key, share, correlation and encryption: secret, never printed.
+    pub secret_seed: [u8; 32],
     pub forget: usize,
 }
 
@@ -1954,6 +1957,12 @@ fn ms_since(t0: Instant) -> f64 {
     t0.elapsed().as_secs_f64() * 1e3
 }
 
+/// Secret randomness of one (purpose, head, step): keys, custodian shares, dealer correlations, encryptions.
+fn secret_rng(master: &[u8; 32], tag: u8, head: usize, step: usize) -> TmRng {
+    TmRng::child(master, tag, head, u32::try_from(step).expect("step index fits u32"))
+}
+
+/// Public randomness from the run's printed seed: the verifier's coins only.
 fn child_rng(seed: u64, tag: u64, head: usize, step: usize) -> SplitMix64 {
     let mut r = SplitMix64::new(seed ^ tag.rotate_left(48) ^ ((head as u64) << 32) ^ step as u64);
     SplitMix64::new(r.next_u64())
@@ -2239,7 +2248,7 @@ pub fn run_continual_experiment(
     // Enrollment of S_0 = 0 (client key + custodian shares) per head.
     let t0 = Instant::now();
     let mut mem: Vec<DarkGdnHead> = par_heads(heads, |h| {
-        DarkGdnHead::enroll_zero(&mut child_rng(seed, 1, h, 0))
+        DarkGdnHead::enroll_zero(&mut secret_rng(&cfg.secret_seed, 1, h, 0))
     });
     let enroll_ms = ms_since(t0);
     let mut clear = vec![ClearGdnHead::default(); heads];
@@ -2253,14 +2262,17 @@ pub fn run_continual_experiment(
         for (p, &w) in pw.iter().enumerate() {
             let t0 = Instant::now();
             let corr = par_heads(heads, |h| {
-                ReadoutCorrelations::sample(&mut child_rng(seed, 2, h, w))
+                ReadoutCorrelations::sample(&mut secret_rng(&cfg.secret_seed, 2, h, w))
             });
             baseline_ms.dealer += ms_since(t0);
             let t0 = Instant::now();
             let qk = &probe_keys[e][p];
             let cts = par_heads(heads, |h| {
-                mem[h].client_encrypt_query(&qk[h], &mut child_rng(seed, 3, h, w))
-            });
+                mem[h].client_encrypt_query(&qk[h], &mut secret_rng(&cfg.secret_seed, 3, h, w))
+            })
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("client query refused: {e:?}"))?;
             baseline_ms.client += ms_since(t0);
             let t0 = Instant::now();
             let y_sh: Vec<[[u64; GDN_DIM]; 3]> = thread::scope(|sc| {
@@ -2295,13 +2307,16 @@ pub fn run_continual_experiment(
         let mut ms = PhaseMs::default();
         let t0 = Instant::now();
         let corr = par_heads(heads, |h| {
-            StepCorrelations::sample(&mut child_rng(seed, 4, h, s))
+            StepCorrelations::sample(&mut secret_rng(&cfg.secret_seed, 4, h, s))
         });
         ms.dealer = ms_since(t0);
         let t0 = Instant::now();
         let msgs = par_heads(heads, |h| {
-            mem[h].client_encrypt(&row[h], &mut child_rng(seed, 5, h, s))
-        });
+            mem[h].client_encrypt(&row[h], &mut secret_rng(&cfg.secret_seed, 5, h, s))
+        })
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("client step refused: {e:?}"))?;
         ms.client = ms_since(t0);
         let t0 = Instant::now();
         let step_out: Vec<Step3PartyOut> = thread::scope(|sc| {
@@ -2617,7 +2632,7 @@ mod tests {
 
     #[test]
     fn custodian_step_matches_clear_recurrence_and_unlearns() {
-        let mut rng = SplitMix64::new(0x51);
+        let mut rng = TmRng::from_secret_seed([0x51; 32]);
         let mut head = DarkGdnHead::enroll_zero(&mut rng);
         let mut clear = ClearGdnHead::default();
         let v: [i64; GDN_DIM] = std::array::from_fn(|j| (j as i64 * 37) % 2001 - 1000);
@@ -2652,7 +2667,7 @@ mod tests {
             },
         ];
         for inp in &schedule {
-            let msg = head.client_encrypt(inp, &mut rng);
+            let msg = head.client_encrypt(inp, &mut rng).unwrap();
             let out = head.custodian_step(inp, &msg, StepCorrelations::sample(&mut rng));
             let (p, u, y) = clear.step(inp);
             assert_eq!(
@@ -2749,6 +2764,7 @@ mod tests {
             addressing: Addressing::Directory { tau: 0.99 },
             heads: 2,
             seed: 0x7e57,
+            secret_seed: TmRng::fresh_seed(),
             forget: 1,
         };
         let r = run_continual_experiment(&ck, &cfg).unwrap();
