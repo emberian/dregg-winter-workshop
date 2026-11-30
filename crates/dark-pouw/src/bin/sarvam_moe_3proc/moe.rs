@@ -26,7 +26,7 @@ use super::gates::{int_table, topk_tournament, CmpTables};
 use super::mpc::{fp_from_i128, Au, Party, SplineSpec};
 use super::ops::Rsqrt;
 use super::rep::{local_product, replicate, transpose, vadd, Item, Layout, ProdCheck, Rep, RepSeeds};
-use super::weights::MoeWeights;
+use super::weights::{MoeWeights, QMat};
 use dark_nonlin::field61::{fp61_add, fp61_mul, fp61_reduce128, P61};
 use dark_nonlin::vec_spline3pc::VecSplineTable;
 
@@ -142,14 +142,79 @@ pub fn gemm_au(w: &[i32], rows: usize, d: usize, x: &Au, t: usize) -> Au {
     Au { v: gemm_pub(w, rows, d, &x.v, t), m: gemm_pub(w, rows, d, &x.m, t) }
 }
 
-/// `w^T r` for public `w` (`rows x d`) and field `r` (`rows`): `d` entries.
-fn wt_r(w: &[i32], rows: usize, d: usize, r: &[u64]) -> Vec<u64> {
-    let mut acc = vec![0i128; d];
-    for j in 0..rows {
+/// `out[r][j] = sum_c W[rows[j], c] x[r][c]` for the listed rows of a [`QMat`] and field `x` (`t x cols`). Exact
+/// (`i128` accumulators, terms below `2^92`).
+pub fn gemm_q(m: &QMat, rows: &[usize], x: &[u64], t: usize) -> Vec<u64> {
+    let c = m.cols;
+    assert_eq!(x.len(), t * c);
+    const RB: usize = 64;
+    let n = rows.len();
+    let blocks = n.div_ceil(RB);
+    let parts = dark_pouw::par::par_map(blocks * t, |bi| {
+        let (r, b) = (bi / blocks, bi % blocks);
+        let xr = &x[r * c..(r + 1) * c];
+        let hi = ((b + 1) * RB).min(n);
+        rows[b * RB..hi]
+            .iter()
+            .map(|&row| {
+                let (codes, lut) = m.row(row);
+                let mut acc: i128 = 0;
+                for (&q, &xv) in codes.iter().zip(xr) {
+                    acc += lut[q as usize] as i128 * xv as i128;
+                }
+                to_fp(acc)
+            })
+            .collect::<Vec<u64>>()
+    });
+    let mut out = Vec::with_capacity(t * n);
+    for p in parts {
+        out.extend(p);
+    }
+    out
+}
+
+/// [`gemm_q`] on value and MAC shares.
+pub fn gemm_q_au(m: &QMat, rows: &[usize], x: &Au, t: usize) -> Au {
+    Au { v: gemm_q(m, rows, &x.v, t), m: gemm_q(m, rows, &x.m, t) }
+}
+
+/// The gate and up rows of the experts `cols`, in order (`cols.len() 2f` row indices of `w.gate_up`).
+pub fn gu_rows(w: &MoeWeights, cols: &[usize]) -> Vec<usize> {
+    let f2 = 2 * w.sh.f;
+    cols.iter().flat_map(|&x| x * f2..(x + 1) * f2).collect()
+}
+
+/// `y_t = sum_(i < u) W_down_(cols[i]) s_t[i]` for `s` (`t x u x f`): `t x d`, over value and MAC shares.
+pub fn down_sum_au(w: &MoeWeights, cols: &[usize], s: &Au, t: usize) -> Au {
+    let (d, f) = (w.sh.d, w.sh.f);
+    let u = cols.len();
+    assert_eq!(s.len(), t * u * f);
+    let one = |v: &[u64]| -> Vec<u64> {
+        let rows = dark_pouw::par::par_map(t * d, |q| {
+            let (r, j) = (q / d, q % d);
+            let mut acc: i128 = 0;
+            for (i, &x) in cols.iter().enumerate() {
+                let (codes, lut) = w.down.row(x * d + j);
+                let sv = &v[(r * u + i) * f..(r * u + i + 1) * f];
+                for (&c, &a) in codes.iter().zip(sv) {
+                    acc += lut[c as usize] as i128 * a as i128;
+                }
+            }
+            to_fp(acc)
+        });
+        rows
+    };
+    Au { v: one(&s.v), m: one(&s.m) }
+}
+
+/// `sum_j r_j W[rows[j], :]` for public rows of a [`QMat`] and field `r`: `cols` entries.
+fn qt_r(m: &QMat, rows: &[usize], r: &[u64]) -> Vec<u64> {
+    let mut acc = vec![0i128; m.cols];
+    for (j, &row) in rows.iter().enumerate() {
         let rj = r[j] as i128;
-        let wr = &w[j * d..(j + 1) * d];
-        for c in 0..d {
-            acc[c] += wr[c] as i128 * rj;
+        let (codes, lut) = m.row(row);
+        for (a, &b) in acc.iter_mut().zip(codes) {
+            *a += lut[b as usize] as i128 * rj;
         }
         if j % (1 << 20) == (1 << 20) - 1 {
             for a in acc.iter_mut() {
@@ -336,8 +401,7 @@ impl ExpertAccess for Leaky {
             let xt = x.range(ti * d..(ti + 1) * d);
             for i in 0..k {
                 let ex = sel[ti * k + i];
-                let wr = &w.gate_up[ex * 2 * f * d..(ex + 1) * 2 * f * d];
-                z.extend(&gemm_au(wr, 2 * f, d, &xt, 1));
+                z.extend(&gemm_q_au(&w.gate_up, &gu_rows(w, &[ex]), &xt, 1));
             }
         }
         p.stage("leaky_swiglu");
@@ -351,8 +415,8 @@ impl ExpertAccess for Leaky {
                 let ex = sel[ti * k + i];
                 let h = hw.range((ti * k + i) * f..(ti * k + i + 1) * f);
                 // W_down_ex (d x f) h
-                let blk: Vec<i32> = (0..d).flat_map(|j| w.down[j * e * f + ex * f..j * e * f + (ex + 1) * f].iter().copied()).collect();
-                let yo = gemm_au(&blk, d, f, &h, 1);
+                let rows: Vec<usize> = (ex * d..(ex + 1) * d).collect();
+                let yo = gemm_q_au(&w.down, &rows, &h, 1);
                 for j in 0..d {
                     y.v[ti * d + j] = fp61_add(y.v[ti * d + j], yo.v[j]);
                     y.m[ti * d + j] = fp61_add(y.m[ti * d + j], yo.m[j]);
@@ -373,9 +437,10 @@ impl ExpertAccess for Dense {
     }
     fn routed(&mut self, p: &mut Party, _seeds: &mut RepSeeds, tabs: &Tables, w: &MoeWeights, b: &Bounds, x: &Au, r: &Routing, t: usize) -> (Au, AccessReport) {
         let sh = w.sh;
-        let (d, f, e, k) = (sh.d, sh.f, sh.e, sh.k);
+        let (f, e, k) = (sh.f, sh.e, sh.k);
         p.stage("dense_gate_up");
-        let z = gemm_au(&w.gate_up, e * 2 * f, d, x, t); // t x e x 2f
+        let all: Vec<usize> = (0..e).collect();
+        let z = gemm_q_au(&w.gate_up, &gu_rows(w, &all), x, t); // t x e x 2f
         p.stage("dense_swiglu");
         let (gate, up) = split_gu(&z, t * e, f);
         let act = swiglu(p, tabs, b, &gate, &up);
@@ -394,7 +459,7 @@ impl ExpertAccess for Dense {
         }
         let hw = weigh(p, b, &act, &c, f); // t x e x f
         p.stage("dense_down");
-        (gemm_au(&w.down, d, e * f, &hw, t), AccessReport::default())
+        (down_sum_au(w, &all, &hw, t), AccessReport::default())
     }
 }
 
@@ -407,31 +472,17 @@ impl Dlsn {
     /// The core: `cols` the experts it runs over (ascending), `o` the one-hot rows restricted to them.
     fn run(&self, p: &mut Party, seeds: &mut RepSeeds, tabs: &Tables, w: &MoeWeights, b: &Bounds, x: &Au, o: &Au, g: &Au, cols: &[usize], t: usize) -> (Au, AccessReport) {
         let sh = w.sh;
-        let (d, f, e, k) = (sh.d, sh.f, sh.e, sh.k);
+        let (d, f, k) = (sh.d, sh.f, sh.k);
         let u = cols.len();
         assert_eq!(o.len(), t * k * u);
-        // Public weights of the column subset.
-        let sub_gu: Vec<i32>;
-        let gu: &[i32] = if u == e {
-            &w.gate_up
-        } else {
-            sub_gu = cols.iter().flat_map(|&ex| w.gate_up[ex * 2 * f * d..(ex + 1) * 2 * f * d].iter().copied()).collect();
-            &sub_gu
-        };
-        let sub_dn: Vec<i32>;
-        let dn: &[i32] = if u == e {
-            &w.down
-        } else {
-            sub_dn = (0..d).flat_map(|j| cols.iter().flat_map(move |&ex| w.down[j * e * f + ex * f..j * e * f + (ex + 1) * f].iter().copied())).collect();
-            &sub_dn
-        };
+        let rows = gu_rows(w, cols);
         // ---- selection O_t G_t ----
         p.stage("dlsn_select");
         let check = LinCheck::new(p, "moe/select");
         let xr = replicate(p, seeds, x, "x_forward", 1 << FX);
         let or = replicate(p, seeds, o, "onehot_forward", 1);
-        let g_own = gemm_pub(gu, u * 2 * f, d, &xr.own, t);
-        let g_next = gemm_pub(gu, u * 2 * f, d, &xr.next, t);
+        let g_own = gemm_q(&w.gate_up, &rows, &xr.own, t);
+        let g_next = gemm_q(&w.gate_up, &rows, &xr.next, t);
         let g_sum = vadd(&g_own, &g_next);
         let mut zl = Vec::with_capacity(t * k * 2 * f);
         let gw = u * 2 * f;
@@ -447,7 +498,7 @@ impl Dlsn {
         let checked = if p.checks.freivalds {
             let r = &coin[t * k..];
             // M[c] = sum_j r_j W_c[j, :] over the 2f gate/up rows of expert c (u x d)
-            let m: Vec<u64> = (0..u).flat_map(|c| wt_r(&gu[c * 2 * f * d..(c + 1) * 2 * f * d], 2 * f, d, r)).collect();
+            let m: Vec<u64> = (0..u).flat_map(|c| qt_r(&w.gate_up, &rows[c * 2 * f..(c + 1) * 2 * f], r)).collect();
             let mut uu = Au::default();
             let mut ww = Au::default();
             let mut zs = Au::zeros(1);
@@ -494,7 +545,7 @@ impl Dlsn {
         let checked2 = pc.verify(p);
         // ---- down projection over the subset (local) ----
         p.stage("dlsn_down");
-        let y = gemm_au(dn, d, u * f, &s, t);
+        let y = down_sum_au(w, cols, &s, t);
         (y, AccessReport { opened_experts: Vec::new(), checked: checked + checked2 })
     }
 }
@@ -558,10 +609,10 @@ pub fn moe_forward(p: &mut Party, seeds: &mut RepSeeds, tabs: &Tables, w: &MoeWe
     let (mut y, rep) = access.routed(p, seeds, tabs, w, b, x, &r, t);
     if sh.fs > 0 {
         p.stage("shared");
-        let z = gemm_au(&w.sh_gate_up, 2 * sh.fs, d, x, t);
+        let z = gemm_q_au(&w.sh_gate_up, &(0..2 * sh.fs).collect::<Vec<_>>(), x, t);
         let (gate, up) = split_gu(&z, t, sh.fs);
         let act = swiglu(p, tabs, b, &gate, &up);
-        let ys = gemm_au(&w.sh_down, d, sh.fs, &act, t);
+        let ys = gemm_q_au(&w.sh_down, &(0..d).collect::<Vec<_>>(), &act, t);
         y = y.add(&ys);
     }
     p.stage("output");
@@ -599,10 +650,8 @@ impl ExpertAccess for PirExperts {
         let table = self.table.get_or_insert_with(|| {
             let mut tb = Vec::with_capacity(e * width);
             for ex in 0..e {
-                tb.extend_from_slice(&w.gate_up[ex * 2 * f * d..(ex + 1) * 2 * f * d]);
-                for j in 0..d {
-                    tb.extend_from_slice(&w.down[j * e * f + ex * f..j * e * f + (ex + 1) * f]);
-                }
+                tb.extend(w.gate_up.decode_rows(ex * 2 * f, (ex + 1) * 2 * f));
+                tb.extend(w.down.decode_rows(ex * d, (ex + 1) * d));
             }
             tb
         });

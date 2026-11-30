@@ -9,11 +9,17 @@
 //! gap exceeds twice [`RefOut::score_err`] (otherwise two orders are both within the gates' error).
 
 use super::moe::{sigmoid, silu, Tables, FA, FG, FS, FW, FY};
-use super::weights::MoeWeights;
+use super::weights::{MoeWeights, QMat};
 
 /// `w x` exactly, for one row of `i32` weights and integer `x`.
 fn dot_i(w: &[i32], x: &[i64]) -> i128 {
     w.iter().zip(x).map(|(&a, &b)| a as i128 * b as i128).sum()
+}
+
+/// Row `r` of a [`QMat`] times integer `x`, exactly.
+fn dot_q(m: &QMat, r: usize, x: &[i64]) -> i128 {
+    let (codes, lut) = m.row(r);
+    codes.iter().zip(x).map(|(&c, &b)| lut[c as usize] as i128 * b as i128).sum()
 }
 
 pub struct RefOut {
@@ -75,12 +81,13 @@ pub fn reference(w: &MoeWeights, x: &[i64], t: usize, tabs: &Tables) -> RefOut {
         let yt = &mut y[ti * d..(ti + 1) * d];
         let et = &mut err[ti * d..(ti + 1) * d];
         // one FFN: gate weight gw with error dg; adds its output and its error bound
-        let mut ffn = |gate_up: &[i32], down: &dyn Fn(usize, usize) -> i32, ff: usize, gw: f64, dg: f64, mx: &mut [f64; 5]| {
+        // gate_up rows g0.. (ff gate rows then ff up rows); down(o, j) the down weight
+        let mut ffn = |gate_up: &QMat, g0: usize, down: &dyn Fn(usize, usize) -> i32, ff: usize, gw: f64, dg: f64, mx: &mut [f64; 5]| {
             let mut h = vec![0f64; ff];
             let mut dh = vec![0f64; ff];
             for j in 0..ff {
-                let g = dot_i(&gate_up[j * d..(j + 1) * d], xt) as f64 * g_scale;
-                let u = dot_i(&gate_up[(ff + j) * d..(ff + j + 1) * d], xt) as f64 * g_scale;
+                let g = dot_q(gate_up, g0 + j, xt) as f64 * g_scale;
+                let u = dot_q(gate_up, g0 + ff + j, xt) as f64 * g_scale;
                 mx[1] = mx[1].max(g.abs());
                 mx[2] = mx[2].max(u.abs());
                 let sv = silu(g);
@@ -104,13 +111,12 @@ pub fn reference(w: &MoeWeights, x: &[i64], t: usize, tabs: &Tables) -> RefOut {
         for (i, &ex) in chosen.iter().enumerate() {
             let gw = scale * ws[i] / sum;
             let dg = gw * (dw / ws[i] + k as f64 * dw / sum + 4.0 * ua) + ua;
-            let gu = &w.gate_up[ex * 2 * f * d..(ex + 1) * 2 * f * d];
-            let dn = |o: usize, j: usize| w.down[o * e * f + ex * f + j];
-            ffn(gu, &dn, f, gw, dg, &mut mx);
+            let dn = |o: usize, j: usize| w.down.get(ex * d + o, j);
+            ffn(&w.gate_up, ex * 2 * f, &dn, f, gw, dg, &mut mx);
         }
         if sh.fs > 0 {
-            let dn = |o: usize, j: usize| w.sh_down[o * sh.fs + j];
-            ffn(&w.sh_gate_up, &dn, sh.fs, 1.0, 0.0, &mut mx);
+            let dn = |o: usize, j: usize| w.sh_down.get(o, j);
+            ffn(&w.sh_gate_up, 0, &dn, sh.fs, 1.0, 0.0, &mut mx);
         }
         for &v in yt.iter() {
             mx[4] = mx[4].max(v.abs());
