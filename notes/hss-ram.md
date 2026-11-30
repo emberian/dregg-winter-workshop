@@ -95,6 +95,50 @@ What would change this: an AES rate an order of magnitude above `5e10` blocks/s 
 GPU-friendly PRG for the GGM tree. The DPF's security argument holds for any PRG, so swapping the PRG is a
 construction change with its own tests, not a measurement change.
 
+## Backend (a) measured on CPU
+
+`validation/results/dark_ram_bench_shared/` (commit `6c6c205`, `bench_dark_ram`, `-C target-cpu=native`, bb2 through
+the dispatcher's shared queue: load 11 to 29 on 32 threads, 8 threads used; the timing queue had not started a job
+for hours). Calibrated in the same run: one thread's read bandwidth 33 GB/s, eight threads 51–100 GB/s; the GGM's
+MMO path costs 3.1–4.8 ns per AES block on one thread (`X86AesNi`).
+
+One custodian's read pass (`role 0`, batches start at access 0 so the role mix is A, H, B), `W = 1`:
+
+| `n` | batch | threads | s per pass | ns per record per read | memory floor s | AES floor s |
+|---|---|---|---|---|---|---|
+| 20 | 1 | 8 | 0.0064 | 6.1 | 0.0002 | 0.0009 |
+| 24 | 1 | 8 | 0.044 | 2.6 | 0.0030 | 0.015 |
+| 24 | 8 | 8 | 0.280 | 2.1 | 0.0030 | 0.105 |
+| 28 | 1 | 1 | 3.33 | 12.4 | 0.129 | 1.92 |
+| 28 | 1 | 8 | 0.615 | 2.3 | 0.047 | 0.240 |
+| 28 | 8 | 8 | 2.84 | 1.3 | 0.047 | 1.68 |
+| 28 | 32 | 8 | 15.2 | 1.8 | 0.047 | 6.48 |
+
+The pass is bound by DPF evaluation, not memory: the AES floor exceeds the memory floor 15x to 140x and the
+measured time is 1.6x to 2.9x the AES floor. The AES floor itself is the MMO wrapper's rate (3.1 ns/block against
+well under 1 ns for pipelined AES-NI on this core), so the next speedup is in `Aes128::mmo_blocks` and the
+per-level copies of `AesGgm::expand`, not in the scan. The add pass (`X += u + c t`, reading and writing both
+components) costs 1.5x to 2.5x the read pass at the same size.
+
+Three custodians end to end (`Cluster`, three threads each with `th` workers on one box, so the parties compete for
+cores), per read:
+
+| `n` | path | batch | ms per read | online bytes per custodian | rounds | dealer bytes per custodian |
+|---|---|---|---|---|---|---|
+| 20 | 1D | 8 | 5.4 | 40 | 2 | 744 |
+| 20 | tensor `2^10 x 2^10` | 8 | 0.76 | 27,392 | 3 | 848 |
+| 24 | 1D | 1 | 98.6 | 40 | 2 | 872 |
+| 24 | 1D | 8 | 71.9 | 40 | 2 | 872 |
+| 24 | tensor `2^14 x 2^10` | 1 | 11.2 | 27,392 | 3 | 976 |
+| 24 | 1D, dealer-free | 1 | 488 | 3,096–4,104 (preprocessing included) | 27 | 0 |
+
+Measured bytes match the exact counts (`32 + 8 W` per read, `32 + 32 W` per add, `3 x 27,392 = 5 * 8 * 2^10 * 2` plus
+the shifts for the tensor path). On CPU the tensor path is 6x to 12x faster per read at `2^20` and `2^24` for 685x
+the bytes and one more round; writes have only the 1D path (an add at `2^24`, batch 8: 145 ms per add). Dealer-free
+preprocessing costs 2.3x to 5x a dealer-preprocessed read at these sizes (A and B each expand the whole tree once
+more) and its rounds grow as `2 (n - 3)` per batch. Not yet measured: `2^30` (16 GiB per custodian; separate job),
+quiet-core timings, and the cluster on three machines over a real link.
+
 ## Backend (c): garbled RAM from HSS in the three-custodian setting
 
 The construction is Fickes, He, Lin, ePrint 2026/1998 (no implementation in the paper). Its setting is a garbler
