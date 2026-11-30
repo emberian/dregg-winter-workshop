@@ -58,6 +58,8 @@ use dsig_piop::ir::ColumnKind;
 use dsig_piop::{PiopDescriptor, Witness};
 
 mod relation;
+#[cfg(test)]
+mod derive_kat;
 use relation::{KIN_COPY, KIN_IS_CONST, KIN_SPONGE, KOUT_DIGEST, KOUT_IS_ROOT, KOUT_NEXT, NO_BITS, PermInfo, Relation, Run, Runs, WiringPub};
 
 /// Bytes of a truncated digest (`n`).
