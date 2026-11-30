@@ -33,17 +33,18 @@
 //! Semi-honest, one corrupt custodian out of three. No custodian can deal the preprocessing (keys, `r`- and
 //! `beta`-shares), because every DPF pair is evaluated by all three. Two sources exist: [`TrustedDealer`], an
 //! ideal functionality for tests and benchmarks, and [`crate::dkg::access_preps`], where `A` and `B` generate each
-//! pair jointly with `H`'s commodity randomness (semi-honest too: a malicious `H` can make the keys wrong). Against a
-//! malicious custodian only the stored state is checked: [`DpfRam::check_replicas`] lets the two holders of each
-//! component compare a sketch, which catches a party whose copy of a component diverged (for example by a wrong
-//! write increment). A malicious party can still change its own read output share or its opened contributions
-//! undetected; read outputs are not authenticated.
+//! pair jointly with `H`'s commodity randomness (semi-honest too: a malicious `H` can make the keys wrong).
+//! [`DpfRam::check_replicas`] compares the two copies of every component; it catches a custodian whose stored copy
+//! diverged and who reports it (a fault or a wrong write increment), not a malicious one that keeps an honest copy
+//! for the check. Read outputs and opened contributions are not authenticated, so no security against a malicious
+//! custodian is claimed.
 //!
 //! ## Engine
 //! Memory is visited in chunks of `C = 2^(sub + 3)` records. For a key with shift `s`, chunk `[c0, c0 + C)` needs
 //! DPF points `[c0 - s, c0 - s + C)`, which lie in two consecutive aligned DPF blocks; each key keeps a window of
-//! two blocks and evaluates one new block per chunk, so every DPF block is evaluated once per pass and every
-//! memory chunk is read once for all the keys of a batch.
+//! two blocks and evaluates one new block per chunk, so a pass evaluates each DPF block once plus one extra block
+//! at the start of each thread's range, and reads every memory chunk once for all the keys of a batch. Indices are
+//! taken mod `2^n` (the opened shift is reduced mod `2^n`).
 
 use crate::dpf::{self, block_points, DpfKey, DpfScratch, LEAF_BITS};
 use crate::rss::{PartyCtx, RssVec, RssWord};
@@ -191,6 +192,9 @@ pub struct RssMem {
 
 impl RssMem {
     pub fn zeros(me: usize, n_bits: usize, w: usize) -> Self {
+        assert!(me < 3, "party {me}");
+        assert!((LEAF_BITS..=crate::dpf::MAX_DOMAIN_BITS).contains(&n_bits), "memory of 2^{n_bits} records: the DPF domain is 2^3..2^35");
+        assert!(w >= 1, "records need at least one word");
         let n = (1usize << n_bits) * w;
         Self { me, n_bits, w, a: vec![0; n], b: vec![0; n] }
     }
@@ -386,6 +390,8 @@ pub enum RamError {
     ReplicaMismatch { component: usize },
     /// A peer's coin contribution does not match its commitment.
     CoinMismatch,
+    /// A peer's replica sketch opening does not match the commitment it sent as itself.
+    DigestCommitMismatch { peer: usize },
 }
 
 /// One party's DPF-scan RAM.
@@ -397,11 +403,14 @@ pub struct DpfRam {
     pub t: u64,
     /// Worker pool for passes with `cfg.threads > 1`, built once per thread count.
     pool: Option<(usize, rayon::ThreadPool)>,
+    /// Test-only deviation in [`DpfRam::check_replicas`]: echo the peers' messages instead of sketching.
+    #[doc(hidden)]
+    pub fault_echo_replica: bool,
 }
 
 impl DpfRam {
     pub fn new(mem: RssMem, cfg: ScanConfig) -> Self {
-        Self { mem, g: AesGgm::new(), cfg, t: 0, pool: None }
+        Self { mem, g: AesGgm::new(), cfg, t: 0, pool: None, fault_echo_replica: false }
     }
 
     pub(crate) fn pool_threads(&self) -> Option<usize> {
@@ -581,20 +590,29 @@ impl DpfRam {
         Ok(())
     }
 
-    /// Replica check, three rounds. A joint coin is tossed by commit-then-reveal (each party's contribution is
-    /// fixed before it sees another's), then each party sends each peer its sketch of the component they share and
-    /// compares it with its own. A party that changed its copy of a component is caught by the honest co-holder,
-    /// except with probability `2 / p61` over the coin.
-    pub fn check_replicas(&self, ctx: &mut PartyCtx, chan: &mut impl Chan3, contribution: [u8; 16]) -> Result<(), RamError> {
+    /// Replica check, four rounds. A joint coin is tossed by commit-then-reveal (each party's contribution is
+    /// fixed before it sees another's); then each party commits to the sketch of the component it shares with each
+    /// peer, bound to its own identity and the peer's (`H(label, sender, receiver, digest, salt)`), and opens it in
+    /// the next round; each party checks the peer's opening against the peer's commitment and against its own sketch.
+    ///
+    /// What it catches: a custodian whose stored copy of a component differs from its co-holder's and who reports
+    /// the sketch of the copy it stores (a corrupted or wrongly updated copy), except with probability `2 / p61`
+    /// over the coin. Binding the commitment to the sender stops a custodian from echoing its co-holder's sketch
+    /// without computing one. What it does not catch: a malicious custodian that keeps an honest copy for the check
+    /// and uses another in reads and writes; read outputs are not authenticated, so the backend's security against
+    /// a malicious custodian is not claimed.
+    pub fn check_replicas(&self, ctx: &mut PartyCtx, chan: &mut impl Chan3, contribution: [u8; 16], salt: [u8; 16]) -> Result<(), RamError> {
         use dark_nonlin::turboshake::turboshake256;
-        let commit = |c: &[u8; 16], who: usize| -> Vec<u8> {
-            let mut m = b"dark-ram/replica-coin".to_vec();
-            m.push(who as u8);
-            m.extend_from_slice(c);
+        let h = |label: &[u8], parts: &[&[u8]]| -> Vec<u8> {
+            let mut m = label.to_vec();
+            for p in parts {
+                m.extend_from_slice(p);
+            }
             let mut out = vec![0u8; 32];
             turboshake256(&m, 0x1F, &mut out);
             out
         };
+        let commit = |c: &[u8; 16], who: usize| h(b"dark-ram/replica-coin", &[&[who as u8], c]);
         let [cn, cp] = ctx.broadcast(chan, commit(&contribution, ctx.me));
         let [on, op] = ctx.broadcast(chan, contribution.to_vec());
         let (n, p) = (ctx.next(), ctx.prev());
@@ -604,20 +622,37 @@ impl DpfRam {
             return Err(RamError::CoinMismatch);
         }
         let coin = (u128::from_le_bytes(contribution) ^ u128::from_le_bytes(on) ^ u128::from_le_bytes(op)).to_le_bytes();
-        let dn = self.replica_digest(n, coin);
-        let dp = self.replica_digest(p, coin);
-        ctx.stats.rounds += 1;
-        chan.send(n, crate::rss::words_to_bytes(&dn));
-        chan.send(p, crate::rss::words_to_bytes(&dp));
-        ctx.stats.sent_bytes += 32;
-        ctx.stats.sent_msgs += 2;
-        let (gn, gp) = (crate::rss::bytes_to_words(&chan.recv(n)), crate::rss::bytes_to_words(&chan.recv(p)));
-        // The component shared with peer q is X_{3 - me - q}.
-        if gn != dn {
-            return Err(RamError::ReplicaMismatch { component: 3 - ctx.me - n });
+        let me = ctx.me;
+        let dcommit = |sender: usize, receiver: usize, d: &[u8], salt: &[u8]| h(b"dark-ram/replica-digest", &[&[sender as u8, receiver as u8], d, salt]);
+        if self.fault_echo_replica {
+            // Test-only deviation: send back whatever the peers send, computing no sketch.
+            ctx.stats.rounds += 2;
+            let (gn, gp) = (chan.recv(n), chan.recv(p));
+            chan.send(n, gn);
+            chan.send(p, gp);
+            let (rn, rp) = (chan.recv(n), chan.recv(p));
+            chan.send(n, rn);
+            chan.send(p, rp);
+            return Ok(());
         }
-        if gp != dp {
-            return Err(RamError::ReplicaMismatch { component: 3 - ctx.me - p });
+        let dn = crate::rss::words_to_bytes(&self.replica_digest(n, coin));
+        let dp = crate::rss::words_to_bytes(&self.replica_digest(p, coin));
+        // Round 3: commitments; round 4: openings.
+        ctx.stats.rounds += 2;
+        ctx.send_to(chan, n, dcommit(me, n, &dn, &salt));
+        ctx.send_to(chan, p, dcommit(me, p, &dp, &salt));
+        let (kn, kp) = (chan.recv(n), chan.recv(p));
+        ctx.send_to(chan, n, [dn.clone(), salt.to_vec()].concat());
+        ctx.send_to(chan, p, [dp.clone(), salt.to_vec()].concat());
+        let (gn, gp) = (chan.recv(n), chan.recv(p));
+        for (q, k, g, mine) in [(n, kn, gn, dn), (p, kp, gp, dp)] {
+            if g.len() != 32 || dcommit(q, me, &g[..16], &g[16..]) != k {
+                return Err(RamError::DigestCommitMismatch { peer: q });
+            }
+            if g[..16] != mine[..] {
+                // The component shared with peer q is X_{3 - me - q}.
+                return Err(RamError::ReplicaMismatch { component: 3 - me - q });
+            }
         }
         Ok(())
     }
@@ -646,3 +681,28 @@ impl DpfRam {
         acc
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rss::{local_own_seed, local_pair_seeds};
+    use dark_nonlin::dpf_dkg3::mem_mesh;
+
+    /// Read-only preprocessing (payload `(1)`) cannot drive an add: it is refused before any message is sent.
+    #[test]
+    fn rejects_read_only_preprocessing_for_an_add() {
+        let mut d = TrustedDealer::new(3);
+        let preps = d.deal(0, 6, 1, AccessKind::Read);
+        let mut ram = DpfRam::new(RssMem::zeros(0, 6, 1), ScanConfig::default());
+        let mut ctx = PartyCtx::new(0, local_pair_seeds(1)[0], local_own_seed(1, 0));
+        let mut chans = mem_mesh();
+        let r = ram.add_batch(&mut ctx, &mut chans[0], &[RssWord::default()], &[RssVec::zeros(1)], &[preps[0].clone()]);
+        assert_eq!(r, Err(RamError::PrepMismatch("read-only preprocessing for a modifying access")));
+        assert_eq!(ctx.stats.sent_msgs, 0);
+        // Preprocessing for another access number is refused too.
+        let other = d.deal(5, 6, 1, AccessKind::Modify);
+        let r = ram.add_batch(&mut ctx, &mut chans[0], &[RssWord::default()], &[RssVec::zeros(1)], &[other[0].clone()]);
+        assert_eq!(r, Err(RamError::PrepMismatch("access number")));
+    }
+}
+

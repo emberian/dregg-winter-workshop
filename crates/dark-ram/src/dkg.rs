@@ -149,7 +149,7 @@ fn e_slot_coeffs(slot: usize) -> [u64; 8] {
 }
 
 /// Generate `count` DPF pairs on `[0, 2^n_bits)` with payload length `l` (`(1, beta_1..beta_{l-1})`). `parties`
-/// are `[A, B, H]`; `batch` must be distinct for every call that uses the same pair seeds. Returns the pairs' shares
+/// are `[A, B, H]`; `batch` must never repeat for the same pair seeds (use [`PartyCtx::next_dkg_batch`]). Returns the pairs' shares
 /// at `A` and `B`, nothing at `H`.
 pub fn dkg_pairs(ctx: &mut PartyCtx, chan: &mut impl Chan3, g: &AesGgm, parties: [usize; 3], n_bits: usize, l: usize, count: usize, batch: u64) -> Vec<PairShare> {
     assert!((LEAF_BITS..=crate::dpf::MAX_DOMAIN_BITS).contains(&n_bits));
@@ -495,8 +495,7 @@ pub fn access_preps(ctx: &mut PartyCtx, chan: &mut impl Chan3, g: &AesGgm, t0: u
         }
         let parties = roles(ts[0]);
         let [pa, pb, ph] = parties;
-        // Distinct per (t0, rotation): t0 advances by at least count >= 1 between calls.
-        let batch = (t0 << 2) | rot;
+        let batch = ctx.next_dkg_batch();
         let pairs = dkg_pairs(ctx, chan, g, parties, n_bits, l, 2 * ts.len(), batch);
         let zeros = vec![0u64; if kind == AccessKind::Modify { w } else { 0 }];
         if ctx.me == ph {
@@ -505,6 +504,7 @@ pub fn access_preps(ctx: &mut PartyCtx, chan: &mut impl Chan3, g: &AesGgm, t0: u
             let (mut oa, mut ob) = (0usize, 0usize);
             let klen = DpfKey::wire_bytes(n_bits, l);
             for &t in ts.iter() {
+                assert_eq!((ma.len(), mb.len()), (ts.len() * klen, ts.len() * klen), "key copy length");
                 let ka = DpfKey::from_bytes(&ma[oa..oa + klen], n_bits, l).expect("alpha key from A");
                 let kb = DpfKey::from_bytes(&mb[ob..ob + klen], n_bits, l).expect("beta key from B");
                 oa += klen;
@@ -532,7 +532,7 @@ pub fn access_preps(ctx: &mut PartyCtx, chan: &mut impl Chan3, g: &AesGgm, t0: u
 
 /// Dealer-free preprocessing of tensor reads `t0 .. t0 + count`: per role rotation, one DKG batch of row pairs and
 /// one of column pairs (two of each per access, `alpha` then `beta`), then `A` sends `H` its `alpha` keys and `B`
-/// its `beta` keys. Batch tags are disjoint from [`access_preps`]'s.
+/// its `beta` keys. Batch identifiers come from [`PartyCtx::next_dkg_batch`].
 pub fn tensor_preps(ctx: &mut PartyCtx, chan: &mut impl Chan3, g: &AesGgm, t0: u64, count: usize, shape: crate::tensor::TensorShape) -> Vec<crate::tensor::TensorPrep> {
     use crate::tensor::TensorPrep;
     let mut out: Vec<Option<TensorPrep>> = (0..count).map(|_| None).collect();
@@ -543,9 +543,10 @@ pub fn tensor_preps(ctx: &mut PartyCtx, chan: &mut impl Chan3, g: &AesGgm, t0: u
         }
         let parties = roles(ts[0]);
         let [pa, pb, ph] = parties;
-        let base = (1u64 << 57) | (t0 << 3) | (rot << 1);
-        let rows = dkg_pairs(ctx, chan, g, parties, shape.r_bits, 1, 2 * ts.len(), base);
-        let cols = dkg_pairs(ctx, chan, g, parties, shape.c_bits, 1, 2 * ts.len(), base | 1);
+        let rb = ctx.next_dkg_batch();
+        let rows = dkg_pairs(ctx, chan, g, parties, shape.r_bits, 1, 2 * ts.len(), rb);
+        let cb = ctx.next_dkg_batch();
+        let cols = dkg_pairs(ctx, chan, g, parties, shape.c_bits, 1, 2 * ts.len(), cb);
         if ctx.me == ph {
             ctx.stats.rounds += 1;
             let (ma, mb) = (chan.recv(pa), chan.recv(pb));
@@ -624,4 +625,38 @@ mod tests {
             }
         }
     }
+
+    /// Preprocessing the same access numbers twice (as after an aborted access) draws fresh points: batch
+    /// identifiers come from a counter, not from the access numbers.
+    #[test]
+    fn repeated_preprocessing_for_same_accesses_draws_fresh_points() {
+        let seeds = local_pair_seeds(41);
+        let chans = mem_mesh();
+        let g = AesGgm::new();
+        let g = &g;
+        let outs: Vec<(Vec<AccessPrep>, Vec<AccessPrep>)> = std::thread::scope(|sc| {
+            let hs: Vec<_> = chans
+                .into_iter()
+                .enumerate()
+                .map(|(me, mut ch)| {
+                    sc.spawn(move || {
+                        let mut ctx = PartyCtx::new(me, seeds[me], local_own_seed(41, me));
+                        let first = access_preps(&mut ctx, &mut ch, g, 0, 3, 12, 1, AccessKind::Read);
+                        let again = access_preps(&mut ctx, &mut ch, g, 0, 3, 12, 1, AccessKind::Read);
+                        (first, again)
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let point = |which: usize, t: usize, pair: usize| -> u64 { (0..3).fold(0u64, |acc, p| acc.wrapping_add(if which == 0 { outs[p].0[t].r_share[pair] } else { outs[p].1[t].r_share[pair] })) & 0xfff };
+        let mut same = 0;
+        for t in 0..3 {
+            for pair in 0..2 {
+                same += (point(0, t, pair) == point(1, t, pair)) as usize;
+            }
+        }
+        assert!(same <= 1, "{same} of 6 points repeated");
+    }
 }
+

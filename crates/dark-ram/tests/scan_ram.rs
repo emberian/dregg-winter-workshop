@@ -132,3 +132,16 @@ fn dealer_free_preprocessing_reads_adds_and_writes() {
     assert_eq!(c.dealer_bytes, [0, 0, 0], "no dealer traffic");
     c.check_replicas().unwrap();
 }
+
+/// A custodian that sends back its co-holder's replica sketch instead of computing one (here with a corrupted
+/// copy) is refused: its commitment opens as the peer's, not as its own. Without commitments the echo passed.
+#[test]
+fn rejects_replica_digest_echoed_from_peer() {
+    let (n_bits, w) = (6, 1);
+    let mut c = Cluster::new(n_bits, w, ScanConfig::default(), 12);
+    c.load(&random_memory(n_bits, w, 6));
+    c.check_replicas().unwrap();
+    c.parties[1].ram.mem.a[7] ^= 0xff;
+    c.parties[1].ram.fault_echo_replica = true;
+    assert_eq!(c.check_replicas(), Err(RamError::DigestCommitMismatch { peer: 1 }));
+}
