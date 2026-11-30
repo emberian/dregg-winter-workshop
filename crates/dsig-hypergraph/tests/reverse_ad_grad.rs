@@ -59,6 +59,49 @@ fn step_gradients_match_the_forward_mode_oracle() {
     }
 }
 
+/// The bench steps (too large for the full oracle, which runs one forward-mode pass per input):
+/// `y`, `L` and `W'` directly, and the gradient against forward mode in random directions and on
+/// sampled coordinates.
+#[test]
+fn bench_steps_match_forward_mode_on_samples() {
+    let mut rng = SplitMix64::new(9);
+    let eta = Fp::new(1 << 10).inverse();
+    for block in [
+        LoraBonsaiBlock { rows: 64, cols: 256, seed: 3, rank: 4, block: 256, square: true },
+        LoraBonsaiBlock { rows: 256, cols: 1024, seed: 3, rank: 16, block: 1024, square: true },
+    ] {
+        let f = block.hypergraph().unwrap();
+        let p = block.n_params();
+        let step = training_step(&f, p, eta).unwrap();
+        let (w, x, t) = (sample(&mut rng, p), sample(&mut rng, block.d_in()), sample(&mut rng, block.d_out()));
+        let got = step.eval(&w, &x, &t).unwrap();
+        let ins = [w.clone(), x.clone()].concat();
+        let y = f.eval(&ins).unwrap();
+        let dy: Vec<Fp> = y.iter().zip(&t).map(|(a, b)| *a - *b).collect();
+        let half = Fp::new(2).inverse();
+        assert_eq!(got.y, y);
+        assert_eq!(got.loss, dy.iter().fold(Fp::ZERO, |acc, d| acc + half * *d * *d));
+        let grad = [got.grad_params.clone(), got.grad_data.clone()].concat();
+        assert!(got.grad_params.iter().any(|g| *g != Fp::ZERO));
+        let params_next: Vec<Fp> = w.iter().zip(&got.grad_params).map(|(a, g)| *a - eta * *g).collect();
+        assert_eq!(got.params_next, params_next);
+        let along = |dx: &[Fp]| -> Fp {
+            let (_, jdx) = jvp(&f, &ins, dx).unwrap();
+            dy.iter().zip(&jdx).fold(Fp::ZERO, |acc, (a, b)| acc + *a * *b)
+        };
+        for _ in 0..3 {
+            let dx: Vec<Fp> = (0..ins.len()).map(|_| rng.fp()).collect();
+            assert_eq!(grad.iter().zip(&dx).fold(Fp::ZERO, |acc, (g, d)| acc + *g * *d), along(&dx), "{}", block.name());
+        }
+        for _ in 0..8 {
+            let j = (rng.next_u64() % ins.len() as u64) as usize;
+            let mut e = vec![Fp::ZERO; ins.len()];
+            e[j] = Fp::ONE;
+            assert_eq!(grad[j], along(&e), "{} coordinate {j}", block.name());
+        }
+    }
+}
+
 #[test]
 fn lora_block_base_is_the_bonsai_forward() {
     let block = lora(false);
