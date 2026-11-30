@@ -1,9 +1,10 @@
 //! Bounded dark coordination & optimization protocols with succinct (`< 500 KiB`) collaborative
 //! `dsig-whir` + Libra-masked quadratic sumcheck proofs.
 //!
-//! Independent custodian roles communicate over authenticated private ring links (`UnixRing`),
-//! preserving 1-of-3 passive share confidentiality while emitting a succinct public Rung-5
-//! integrity proof that rejects all forged clearings (`377 / 1,125` `residual_trust` alternatives).
+//! Independent custodian roles communicate over authenticated private ring links (`UnixRing`).
+//! The batch-auction evaluation is secure with abort against one actively deviating custodian
+//! (every multiplication verified before any opening, `active`); the collaborative prover
+//! still trusts each custodian's products. The public proof rejects forged clearings.
 #![forbid(unsafe_code)]
 #![deny(warnings)]
 

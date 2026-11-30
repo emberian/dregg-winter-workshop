@@ -27,7 +27,40 @@ and the Lean-emitted circuits loaded by `tape_loader`.
    ones are rejected. It checks the relation the proof attests, not the collaborative prover; its
    name and comment say 1,125 candidates, but its loops visit fewer, and the count is not pinned. The clearing R1CS tape is generated and proved sound in Lean
    (`compileClearingR1cs_sound`) and loaded pinned (`load_pinned_clearing_tape`).
-4. **Dark dispatch with unit commitment (`src/dark_dispatch.rs`).** Each provider solves a
+
+   **Admission by sketch.** A slot's cell vector `x` must be `qty e_index` for its sealed word.
+   The custodians check the total `Σ x = qty` and the first moment `Σ k x_k = qty index`
+   (converted once each to the boolean domain), and three one-hot sketches
+   `s_j^2 - z t_j = -Σ_{a<b} x_a x_b (r_ja - r_jb)^2` under challenge rows drawn after the
+   admission log closes. Each sketch vanishes on a vector with two or more nonzero cells with
+   probability at most `2/p`, plus `1/p` for its mask. This costs O(1) MPC multiplications per
+   order, independent of the price grid: 90,694 nonlinear gates for the 64-order bench book
+   (pinned by `admission_gates_are_independent_of_the_grid`), about 1,417 per order and mostly
+   the Poseidon2 seal check, against 552,902 (8,639 per order) for the per-cell check it
+   replaced (measured at `8d66f89~1`). The teeth: an order split into two half-orders keeps
+   both moments and is refused only by the sketch (with the sketch dropped, the book clears
+   volume 2 instead of 3); a one-hot vector at the wrong tick is refused only by the first
+   moment; at a sell at tick 0 only the total binds the quantity.
+4. **Security against one actively deviating custodian (`src/active.rs`).** `evaluate_role`
+   (and `evaluate_active` in process) runs the evaluation through `Checked`. It records every
+   word `AND` and `Fp` product and verifies them before every opening, and at least every
+   `2^16` products, with sacrificed triples. The triples come from the same semi-honest
+   multiplication; coins opened after they are fixed permute them; `B` are opened and checked
+   in the clear (cut and choose); the rest form `max(m, 4096)` buckets whose heads are checked
+   against every member; the `q`-th product is checked with the head of bucket `q`. Every
+   opening, in `Checked` and in the plain engines, completes the missing component from one
+   holder and compares it against the other holder's hash chain. A deviation escapes only if
+   the erroneous triples miss the opened ones and form whole buckets, with probability
+   `C(M, k) / C(MB + B, kB)` maximised over `k`; `bucket_size` picks `B` for `2^-64` per chunk
+   (`B = 5` at `2^16`), and an exhaustive enumeration checks the formula. The teeth (simulated
+   deviations): a flipped bit in one `AND` message from each custodian, an error in one triple,
+   an offset `Fp` product, a lie in a forwarded component, and one error added to every
+   multiplication, which only the opened triples refuse. Each is refused, and accepted with the
+   matching check dropped. A lie in the masks opening stops the run before the dependent
+   opening (which would carry `δ b_0`); with that comparison dropped the run is still refused,
+   but only after the dependent opening has happened. On the auction, a one-bit deviation in a crossing gate makes the semi-honest
+   evaluation open a wrong clearing, and the active one refuses it.
+5. **Dark dispatch with unit commitment (`src/dark_dispatch.rs`).** Each provider solves a
    three-period, two-bus unit-commitment problem with minimum output and up/down times, computes
    its backward Bellman table privately, and certifies a lower bound on its cost that holds even
    when its submitted plan has a positive duality gap. The aggregate balance proof opens only the
@@ -36,13 +69,37 @@ and the Lean-emitted circuits loaded by `tape_loader`.
 
 The mechanism reveals `(tick*, volume*)` and each owner's own fill by design.
 
+### Who learns what (batch auction, one corrupt custodian)
+
+- **Submission.** Each custodian receives its two components of the order's cells and words.
+  They are uniform given the third, so a custodian learns nothing about the order.
+- **Admission.** Opened: the sketch challenge coins (public randomness), the masked
+  boolean-to-field conversions of the seal check (uniform), six masked seal differences per
+  order (zero for a correct seal, uniform otherwise), the bit "every moment matches", and `ρ (s_j^2 - z t_j)` per slot (zero for a well-formed slot, and for a
+  malformed one a uniform value that depends only on the malformed slot).
+- **Verification (`Checked`).** Opened: permutation coins, the opened triples (discarded
+  random values), and `ρ, σ` (a product input or a triple value masked by a triple value used
+  once). The checks are zero unless a custodian deviated, and then they are that custodian's
+  own error.
+- **Crossing and settlement.** Opened: `(tick*, volume*)` and one one-time-padded note per slot
+  (padded by the owner's key, so the custodians learn nothing per order).
+- **Not covered.** The collaborative prover's products are not verified, so its privacy
+  against an *active* custodian is open (its openings compare views, so honest custodians
+  abort together). The order count, the epoch and timing are public.
+
 ## Targets
 
-- **Malicious-secure custody.** Confidentiality and correctness of the MPC hold today against one
-  passively corrupt custodian (1-of-3 semi-honest replicated shares). The target is security
-  against one actively corrupt custodian: MAC'd multiplication triples checked by sacrifice, and
-  a DKG for the custodian keys, with a tooth in which a custodian that deviates in a
-  multiplication is caught.
+- **Malicious-secure proving.** The evaluation is secure with abort against one actively
+  deviating custodian (item 4). The collaborative prover (`proof.rs`) still trusts each
+  custodian's products, so its privacy against an active custodian is open. No custodian key
+  exists for a DKG to generate: the pairwise tape seeds are exchanged in `Role::new`, and the
+  traders' channels to the custodians are the caller's.
+- **Larger grids and compact submissions.** Admission is now independent of `K`, but a packet
+  still carries `2K` field elements per custodian, and the pinned templates fix `K = 64`. A
+  DPF-key submission (two evaluators expanding keys, resharing aggregates and per-order
+  sketches to the third) would carry `O(log K)` bytes. Not built.
+- **Optimization by certificate.** Running a fixed-step solver (Sinkhorn or Chambolle-Pock) in
+  MPC for dispatch and accepting only a vertex with a checked duality certificate. Not built.
 - **Every relation emitted from Lean.** The batch-auction relation, the Poseidon2 seal rows and the
   gadgets are still written in Rust (`proof.rs` `Tape`, `gadgets.rs`, `BatchRelation::synthesize`;
   items M1-M4 of [`notes/law1-inventory.md`](../../notes/law1-inventory.md)).

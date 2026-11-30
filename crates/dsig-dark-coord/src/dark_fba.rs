@@ -1149,6 +1149,17 @@ mod tests {
         let mut c = Replicated::new(&mut rng);
         assert!(evaluate_inner([7, 9], shifted.each_ref().map(Some), &mut c, Admit::WithoutFirstMoment).is_ok());
     }
+    /// The admission's gate count for the 64-order bench book (`bench_fba_admission`'s orders),
+    /// pinned: the README quotes it, and a per-cell check would grow it with `K`.
+    #[test]
+    fn admission_gates_are_independent_of_the_grid() {
+        let mut rng = XofRng::from_seed([5; 32]);
+        let orders: Vec<(bool, u8, u16)> =
+            (0..64).map(|i| (i % 2 == 0, ((i * 29 + i / 64) % 64) as u8, (1 + (i * 17) % 31) as u16)).collect();
+        let (_, _, ps) = fixture(&orders, &mut rng);
+        let cand = evaluate([7, 9], ps.each_ref(), &mut rng).unwrap();
+        assert_eq!(cand.admission_and_gates, 90_694);
+    }
     /// Tooth of the total: at index 0 (a sell at tick 0) the first moment is zero whatever the
     /// cell holds, so only the total binds the quantity. The sealed sell of 4 carrying 3 lots is
     /// refused, and admitted without the total check.

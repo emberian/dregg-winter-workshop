@@ -436,8 +436,11 @@ impl<C: Physical> Physical for Checked<'_, C> {
     fn coin_word(&mut self) -> Shares<u64> {
         self.inner.coin_word()
     }
-    fn complete(&mut self, ws: &[Shares<u64>]) -> Vec<Shares<u64>> {
-        self.inner.complete(ws)
+    /// Not an opening path: a completion here would release values while products are still
+    /// unverified. Openings go through [`Physical::reveal_vec`] and [`Physical::reveal_fp_vec`],
+    /// which verify first; the verification itself completes on the inner engine.
+    fn complete(&mut self, _: &[Shares<u64>]) -> Vec<Shares<u64>> {
+        panic!("Checked opens only through reveal_vec / reveal_fp_vec, which verify first")
     }
     fn compare_views(&mut self) -> Result<(), Error> {
         self.views()
