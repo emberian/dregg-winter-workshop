@@ -29,7 +29,10 @@
 //!   ([`Backend`]): [`Backend::Fp`], the pinned descriptor of `dsig-realcrypto` over `F_p` with
 //!   `H_out` (and, after the first block, `H_in`) deferred to the table and bridged back by BitZ;
 //!   or [`Backend::XorAnd`], the AND-constraint circuit `PanZk.Zkvm.Sha256XorAnd.shaCircuit` over
-//!   `GF(2)` on a `2^15` segment ([`panzk_xorand`]), with no bridge.
+//!   `GF(2)` on a `2^15` segment ([`panzk_xorand`]), with no bridge. Under [`Backend::XorAnd`]
+//!   `prog` is also checked as XOR-AND rows: the gate table lowered by
+//!   `PanZk.Zkvm.GatesXorAnd.lower` (`panzk-zkvm-emit xorand`), whose rows read their operands as
+//!   forms, so the wiring has no operand copies.
 //! * `ram`: Twist. The first `k + 2` cycles write the message into zeroed memory (the secret
 //!   input), then one cycle per event of the program, in program order.
 //! * wiring: a response variable is the read value of its cycle; a request variable's cell bits
@@ -161,7 +164,8 @@ pub enum SliceError {
 pub enum Backend {
     /// The `F_p` descriptor of `dsig-realcrypto` through `dsig-piop`, bridged by BitZ.
     Fp,
-    /// The AND-constraint circuit of `panzk-xorand` over `GF(2)`.
+    /// The AND-constraint circuit of `panzk-xorand` over `GF(2)` for SHA-256, and the program's
+    /// gate table lowered to the same rows.
     XorAnd,
 }
 
@@ -178,9 +182,30 @@ enum Sha {
 pub struct System {
     shape: Shape,
     circuit: CircuitTable,
+    /// Under [`Backend::XorAnd`], the gate table lowered to XOR-AND rows
+    /// (`PanZk.Zkvm.GatesXorAnd.lower`), which is what `prog` then checks.
+    lowered: Option<XorAndCircuit>,
     sha: Sha,
     layout: Layout,
     ram: TwistCo,
+}
+
+/// The proof of the program's gates.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProgProof {
+    /// The gate rows with operand copies ([`Backend::Fp`]).
+    Gates(CircuitProof),
+    /// The lowered XOR-AND rows ([`Backend::XorAnd`]).
+    XorAnd(XorAndProof),
+}
+
+impl ProgProof {
+    pub fn byte_len(&self) -> usize {
+        match self {
+            ProgProof::Gates(p) => p.byte_len(),
+            ProgProof::XorAnd(p) => p.byte_len(),
+        }
+    }
 }
 
 /// The proof of one block's compression.
@@ -211,7 +236,7 @@ impl ShaProof {
 pub struct SliceProof {
     pub opening: SpineOpening,
     /// Absent only under [`Checks`] with `prog` off.
-    pub prog: Option<CircuitProof>,
+    pub prog: Option<ProgProof>,
     /// One per block.
     pub sha: Vec<ShaProof>,
     /// Absent only under [`Checks`] with `ram` off.
@@ -224,7 +249,7 @@ impl SliceProof {
     pub fn byte_len(&self) -> (usize, [usize; 5]) {
         let parts = [
             self.opening.byte_len(),
-            self.prog.as_ref().map_or(0, CircuitProof::byte_len),
+            self.prog.as_ref().map_or(0, ProgProof::byte_len),
             self.sha.iter().map(ShaProof::byte_len).sum(),
             self.ram.as_ref().map_or(0, |p| p.to_bytes().len()),
             self.wiring.byte_len(),
@@ -272,13 +297,13 @@ impl System {
 
     /// [`System::embedded`] with the SHA-256 backend given.
     pub fn embedded_with(k: usize, backend: Backend) -> Result<Self, SliceError> {
-        let gates = match k {
-            4 => include_str!("../artifacts/sha_msg.gates"),
-            8 => include_str!("../artifacts/sha_msg_k8.gates"),
-            16 => include_str!("../artifacts/sha_msg_k16.gates"),
+        let (gates, lowered) = match k {
+            4 => (include_str!("../artifacts/sha_msg.gates"), include_str!("../artifacts/sha_msg.xorand")),
+            8 => (include_str!("../artifacts/sha_msg_k8.gates"), include_str!("../artifacts/sha_msg_k8.xorand")),
+            16 => (include_str!("../artifacts/sha_msg_k16.gates"), include_str!("../artifacts/sha_msg_k16.xorand")),
             _ => return Err(SliceError::Artifact(format!("no embedded gate table for k = {k}"))),
         };
-        Self::new(Shape::new(k), gates, backend)
+        Self::new(Shape::new(k), gates, backend, (backend == Backend::XorAnd).then_some(lowered))
     }
 
     /// The columns `panzk-emit` wrote for the embedded run with `k = 4`: the honest run that the
@@ -288,13 +313,25 @@ impl System {
         parse_columns(include_str!("../artifacts/sha_msg.wit")).map_err(SliceError::Artifact)
     }
 
-    /// The system of a gate table emitted by `panzk-zkvm-emit gates` for `shape`.
-    pub fn new(shape: Shape, gates: &str, backend: Backend) -> Result<Self, SliceError> {
+    /// The system of a gate table emitted by `panzk-zkvm-emit gates` for `shape`. Under
+    /// [`Backend::XorAnd`], `lowered` is the same table as `panzk-zkvm-emit xorand` prints it.
+    pub fn new(shape: Shape, gates: &str, backend: Backend, lowered: Option<&str>) -> Result<Self, SliceError> {
         let err = |e: String| SliceError::Artifact(e);
         let circuit = CircuitTable::parse(gates).map_err(|e| err(format!("{e:?}")))?;
         if circuit.inputs() != 64 * shape.io_words() || circuit.outputs() != 64 * shape.io_words() {
             return Err(err("the gate table does not have the program's interface".into()));
         }
+        let lowered = match (backend, lowered) {
+            (Backend::Fp, None) => None,
+            (Backend::XorAnd, Some(text)) => {
+                let c = XorAndCircuit::parse(text).map_err(|e| err(format!("{e:?}")))?;
+                if c.inputs() != circuit.inputs() || c.wires() != circuit.rows().len() {
+                    return Err(err("the lowered table does not have the gate table's wires".into()));
+                }
+                Some(c)
+            }
+            _ => return Err(err("a lowered gate table is given exactly for the XOR-AND backend".into())),
+        };
         let names: Vec<String> = (0..shape.blocks()).map(|b| format!("sha{b}")).collect();
         let sha = match backend {
             Backend::Fp => {
@@ -320,7 +357,8 @@ impl System {
         };
         let params = twist::params(shape.log_cells(), shape.log_cycles()).map_err(|e| err(format!("{e:?}")))?;
         let ram_names: Vec<(String, usize)> = twist::segments(&params).iter().map(|(s, v)| (format!("ram/{s}"), *v)).collect();
-        let mut specs = vec![("prog", circuit.segment_vars())];
+        let prog_vars = lowered.as_ref().map_or(circuit.segment_vars(), XorAndCircuit::segment_vars);
+        let mut specs = vec![("prog", prog_vars)];
         match &sha {
             Sha::Fp(maps) => maps.iter().for_each(|m| specs.extend(m.segments())),
             Sha::XorAnd(c) => specs.extend(names.iter().map(|n| (n.as_str(), c.segment_vars()))),
@@ -328,7 +366,7 @@ impl System {
         specs.extend(ram_names.iter().map(|(n, v)| (n.as_str(), *v)));
         let layout = Layout::new(&specs).map_err(|e| err(format!("{e:?}")))?;
         let ram = TwistCo::new(&layout, "ram", params, Init::Zero).map_err(|e| err(format!("{e:?}")))?;
-        Ok(Self { shape, circuit, sha, layout, ram })
+        Ok(Self { shape, circuit, lowered, sha, layout, ram })
     }
 
     pub fn backend(&self) -> Backend {
@@ -363,14 +401,26 @@ impl System {
     }
 
     /// Table position of bit `bit` of word `word` of the program's input state.
+    fn prog_xorand(&self) -> Option<XorAndCo<'_>> {
+        self.lowered.as_ref().map(|c| XorAndCo::new(&self.layout, "prog", c).expect("the layout has the circuit's segment"))
+    }
+
+    /// Table position of the program's wire `wire` (gate `wire`'s output).
+    fn prog_wire(&self, wire: usize) -> usize {
+        match self.prog_xorand() {
+            Some(co) => co.position(&self.layout, wire),
+            None => self.prog().position(&self.layout, Wire::O, wire),
+        }
+    }
+
     fn input_bit(&self, word: usize, bit: usize) -> usize {
-        self.prog().position(&self.layout, Wire::O, 64 * word + bit)
+        self.prog_wire(64 * word + bit)
     }
 
     /// Table position of bit `bit` of word `word` of the program's output state.
     fn output_bit(&self, word: usize, bit: usize) -> usize {
         let first = self.gates() - 64 * self.shape.io_words();
-        self.prog().position(&self.layout, Wire::O, first + 64 * word + bit)
+        self.prog_wire(first + 64 * word + bit)
     }
 
     fn ram_bit(&self, column: ColumnId, cycle: usize, bit: usize) -> usize {
@@ -416,7 +466,10 @@ impl System {
         let log_cells = sh.log_cells();
         let mut w = Wiring::default();
         let digest = le_words(&stmt.digest);
-        self.prog().copies(&self.layout, &mut w);
+        if self.lowered.is_none() {
+            // The lowered rows read their operands as forms: no copies.
+            self.prog().copies(&self.layout, &mut w);
+        }
 
         // The program's input state: `pub` words are constants, response variables are the
         // read values of their cycles.
@@ -561,7 +614,10 @@ impl System {
     pub fn wires(&self, input: &[u64]) -> Vec<bool> {
         assert_eq!(input.len(), self.shape.io_words(), "one word per port");
         let bits: Vec<bool> = (0..64 * input.len()).map(|i| (input[i / 64] >> (i % 64)) & 1 == 1).collect();
-        self.circuit.eval(&bits)
+        match &self.lowered {
+            Some(c) => c.eval(&bits),
+            None => self.circuit.eval(&bits),
+        }
     }
 
     /// The program's output state in `wires`.
@@ -590,7 +646,10 @@ impl System {
             return Err(fail("one compression per block".into()));
         }
         let mut words = vec![0u64; self.layout.words()];
-        self.prog().fill(&self.layout, wires, &mut words);
+        match self.prog_xorand() {
+            Some(co) => co.fill(&self.layout, wires, &mut words),
+            None => self.prog().fill(&self.layout, wires, &mut words),
+        }
         match &self.sha {
             Sha::Fp(maps) => {
                 let sha = Sha256Circuit::get();
@@ -720,7 +779,10 @@ impl System {
         let mut p = SpineProver::commit(self.layout.clone(), words, TARGET, &statement_bytes(stmt), &mut t).map_err(|e| fail(format!("{e:?}")))?;
         lap(&mut times.commit);
         let prog = match checks.prog {
-            true => Some(p.run(&self.prog(), &mut rng, &mut t).map_err(|e| fail(format!("prog: {e:?}")))?),
+            true => Some(match self.prog_xorand() {
+                Some(co) => ProgProof::XorAnd(p.run(&co, &mut rng, &mut t).map_err(|e| fail(format!("prog: {e:?}")))?),
+                None => ProgProof::Gates(p.run(&self.prog(), &mut rng, &mut t).map_err(|e| fail(format!("prog: {e:?}")))?),
+            }),
             false => None,
         };
         lap(&mut times.prog);
@@ -766,7 +828,11 @@ impl System {
         let mut v = SpineVerifier::new(self.layout.clone(), &proof.opening.commitment, TARGET, &statement_bytes(stmt), &mut t)
             .map_err(|e| SliceError::Opening(format!("{e:?}")))?;
         match (checks.prog, &proof.prog) {
-            (true, Some(prog)) => v.run(&self.prog(), prog, &mut t).map_err(|e| rejected("prog")(format!("{e:?}")))?,
+            (true, Some(prog)) => match (self.prog_xorand(), prog) {
+                (Some(co), ProgProof::XorAnd(pp)) => v.run(&co, pp, &mut t).map_err(|e| rejected("prog")(format!("{e:?}")))?,
+                (None, ProgProof::Gates(pp)) => v.run(&self.prog(), pp, &mut t).map_err(|e| rejected("prog")(format!("{e:?}")))?,
+                _ => return Err(SliceError::Rejected { coprocessor: "prog", reason: "proof of the other backend".into() }),
+            },
             (false, None) => {}
             _ => return Err(SliceError::Rejected { coprocessor: "prog", reason: "proof presence".into() }),
         }

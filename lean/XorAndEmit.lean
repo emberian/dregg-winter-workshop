@@ -17,16 +17,6 @@ is what this text means; `crates/panzk-xorand` checks it. `check PATH` exits `0`
 the file at `PATH` is this text byte for byte: it is how the committed artifact
 (`crates/panzk-xorand/artifacts/sha256.xorand`) is tied to `shaCircuit`. -/
 
-def renderLin (l : Lin) : String :=
-  String.intercalate " " ((if l.c then "1" else "0") :: l.ws.map toString)
-
-def renderRow (r : Row) : String :=
-  s!"{r.out} | {renderLin r.a} | {renderLin r.b} | {renderLin r.c}"
-
-def renderCircuit (C : Circuit) : String :=
-  let header := s!"xorand inputs {C.inputs} rows {C.rows.length} outputs {C.outputs.length}"
-  String.intercalate "\n" (header :: C.rows.map renderRow ++ C.outputs.map renderLin) ++ "\n"
-
 def main (args : List String) : IO UInt32 := do
   match args with
   | ["sha256"] => IO.print (renderCircuit shaCircuit); return 0
