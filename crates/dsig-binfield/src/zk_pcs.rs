@@ -321,8 +321,8 @@ fn sample_queries(params: &ZkPcsParams, t: &mut BinTranscript) -> Vec<usize> {
     seen.into_iter().collect()
 }
 
-/// Open the linear queries `<M, T_j> = s_j`. The caller has bound the queries' weights to its
-/// transcript (they are derived from it); the values are bound here.
+/// Open the linear queries `<M, T_j> = s_j`. Every query's weight and value is bound to `t`
+/// before `beta` ([`bind_statement`]).
 pub fn open(state: ZkProverState, queries: &[LinearQuery], t: &mut BinTranscript) -> Result<ZkPcsProof, BinPcsError> {
     let params = &state.params;
     let (l, v) = (params.vars, params.v());
