@@ -150,6 +150,54 @@ pub fn unpack_signed(bytes: &[u8], bits: u32, rings: usize) -> Option<Vec<[i64; 
     Some(out)
 }
 
+/// [`pack_signed`] for a flat list of coefficients: `bits`-bit two's complement, low bit first, the
+/// last byte padded with zero bits.
+pub fn pack_signed_flat(z: &[i64], bits: u32) -> Vec<u8> {
+    assert!((2..=40).contains(&bits));
+    let mask = (1u64 << bits) - 1;
+    let mut out = Vec::with_capacity((z.len() * bits as usize).div_ceil(8));
+    let (mut acc, mut n) = (0u64, 0u32);
+    for &v in z {
+        debug_assert!((-(1i64 << (bits - 1))..(1i64 << (bits - 1))).contains(&v));
+        // `n < 8` here and `bits <= 40`, so the window never exceeds 48 bits.
+        acc |= ((v as u64) & mask) << n;
+        n += bits;
+        while n >= 8 {
+            out.push(acc as u8);
+            acc >>= 8;
+            n -= 8;
+        }
+    }
+    if n > 0 {
+        out.push(acc as u8);
+    }
+    out
+}
+
+/// Inverse of [`pack_signed_flat`] for exactly `count` coefficients. `None` on a wrong length or a
+/// nonzero pad bit, so each list has one encoding.
+pub fn unpack_signed_flat(bytes: &[u8], bits: u32, count: usize) -> Option<Vec<i64>> {
+    assert!((2..=40).contains(&bits));
+    if bytes.len() != (count * bits as usize).div_ceil(8) {
+        return None;
+    }
+    let mask = (1u64 << bits) - 1;
+    let shift = 64 - bits;
+    let mut out = Vec::with_capacity(count);
+    let mut src = bytes.iter();
+    let (mut acc, mut n) = (0u64, 0u32);
+    for _ in 0..count {
+        while n < bits {
+            acc |= (*src.next()? as u64) << n;
+            n += 8;
+        }
+        out.push((((acc & mask) << shift) as i64) >> shift);
+        acc >>= bits;
+        n -= bits;
+    }
+    (acc == 0 && src.next().is_none()).then_some(out)
+}
+
 /// Wire encoding of the final witness, or `None` if some `|z| > FINAL_MAX_ABS`.
 pub fn pack_final_witness(z: &[[i64; RING_DIM]]) -> Option<Vec<u8>> {
     let max_abs = z.iter().flatten().map(|v| v.unsigned_abs()).max().unwrap_or(0);

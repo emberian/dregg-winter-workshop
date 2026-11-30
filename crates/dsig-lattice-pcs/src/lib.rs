@@ -8,6 +8,7 @@
 pub mod challenge;
 pub mod commit;
 pub mod fold_rel;
+pub mod lab;
 pub mod labrador;
 pub mod params;
 pub mod prover;
