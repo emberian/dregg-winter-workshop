@@ -762,7 +762,7 @@ impl Schedule {
     pub fn shipped(num_vars: usize, zk: bool) -> Result<Self, ScheduleError> {
         let p = crate::plans::plan(num_vars, zk).ok_or(ScheduleError::Size)?;
         let config = Config { num_vars, fold: DEFAULT_FOLD, regime: p.regime, target_bits: DEFAULT_TARGET_BITS, zk };
-        let s = Self::from_plan(config, p.log_domain0, p.folds.to_vec())?;
+        let s = Self::from_plan_grinding(config, p.log_domain0, p.folds.to_vec(), p.grind_bits)?;
         if s.rounds[0].log_domain != p.log_domain0 {
             return Err(ScheduleError::Blinding);
         }

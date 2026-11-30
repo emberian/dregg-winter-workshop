@@ -101,7 +101,7 @@ impl PairParams {
             target_bits: crate::schedule::DEFAULT_TARGET_BITS,
             zk: true,
         };
-        let params = Self::new(config, p.log_domain0, p.k0, p.g_folds.to_vec())?;
+        let params = Self::with_grinding(config, p.log_domain0, p.k0, p.g_folds.to_vec(), p.grind_bits)?;
         if params.schedule.single.rounds[0].log_domain != p.log_domain0 {
             return Err(ScheduleError::Blinding);
         }
