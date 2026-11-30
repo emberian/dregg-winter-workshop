@@ -209,6 +209,132 @@ def encodeWeldBundle (es : List (String × String × List Nat × RegionCircuit))
 def weldRoundtrips (b : List UInt8) : Bool :=
   (Dcbor.decode b).bind decodeWeldBundle == some ((weldEntries ()).map weldEntryOf)
 
+/-! ## The index of the bundle
+
+`weld_index.dsig.cbor` lets a lookup check and decode only the entry it needs: one header entry
+per bundle entry, in bundle order,
+
+  `[digest of key, input_bits, digest of entry, offset, length]`
+
+where a digest is `TurboSHAKE256(bytes, 0x21, 32)` (the pin function), the key's bytes are its
+UTF-8 text, and `offset`, `length` place the entry's encoding in `weld_circuits.dsig.cbor`
+(`weldIndex_slices`). The header is pinned; an entry's bytes are checked against its digest when
+it is looked up. -/
+
+def digest (bytes : List UInt8) : List UInt8 := turboShake256List bytes pinDomain 32
+
+/-- The offsets of the encodings of `xs` in `pre ++ Dcbor.encL xs`, from `start = pre.length`. -/
+def entryOffsets (start : Nat) : List Dcbor.Cbor → List Nat
+  | [] => []
+  | x :: xs => start :: entryOffsets (start + (Dcbor.enc x).length) xs
+
+theorem encL_slices (xs : List Dcbor.Cbor) (pre : List UInt8) :
+    ∀ p ∈ (entryOffsets pre.length xs).zip xs,
+      ((pre ++ Dcbor.encL xs).drop p.1).take (Dcbor.enc p.2).length = Dcbor.enc p.2 := by
+  induction xs generalizing pre with
+  | nil => simp [entryOffsets]
+  | cons x xs ih =>
+    intro p hp
+    simp only [entryOffsets, List.zip_cons_cons, List.mem_cons] at hp
+    rcases hp with rfl | hp
+    · simp [Dcbor.encL]
+    · have := ih (pre ++ Dcbor.enc x) p (by simpa using hp)
+      simpa [Dcbor.encL, List.append_assoc] using this
+
+/-- The offsets of the entries of `encodeWeldBundle es` in its encoding. -/
+def weldOffsets (es : List (String × String × List Nat × RegionCircuit)) : List Nat :=
+  entryOffsets (Dcbor.head 4 es.length).length (es.map encodeWeldEntry)
+
+def weldIndexEntry (o : Nat) (e : String × String × List Nat × RegionCircuit) : Dcbor.Cbor :=
+  let (_, k, bits, _) := e
+  let b := Dcbor.enc (encodeWeldEntry e)
+  .array [.bytes (digest k.toByteArray.data.toList), .array (bits.map .uint), .bytes (digest b), .uint o,
+    .uint b.length]
+
+def encodeWeldIndex (es : List (String × String × List Nat × RegionCircuit)) : Dcbor.Cbor :=
+  .array (List.zipWith weldIndexEntry (weldOffsets es) es)
+
+/-- Each header entry's `offset` and `length` cut exactly its entry's encoding out of the
+bundle's bytes. -/
+theorem weldIndex_slices (es : List (String × String × List Nat × RegionCircuit)) :
+    ∀ p ∈ (weldOffsets es).zip es,
+      ((Dcbor.enc (encodeWeldBundle es)).drop p.1).take (Dcbor.enc (encodeWeldEntry p.2)).length =
+        Dcbor.enc (encodeWeldEntry p.2) := by
+  intro p hp
+  have hp' : (p.1, encodeWeldEntry p.2) ∈ (weldOffsets es).zip (es.map encodeWeldEntry) := by
+    rw [List.zip_map_right]
+    exact List.mem_map.mpr ⟨p, hp, rfl⟩
+  have := encL_slices (es.map encodeWeldEntry) (Dcbor.head 4 es.length) _ hp'
+  simpa [encodeWeldBundle, Dcbor.enc, weldOffsets] using this
+
+/-- The header entries are told apart by key digest and widths, as the entries are by key and
+widths (`weldChecks`). -/
+def weldIndexChecks (_u : Unit := ()) : List (String × Bool) :=
+  [("weld index key digests and widths distinct",
+    decide ((weldEntries ()).map fun (_, k, b, _) => (digest k.toByteArray.data.toList, b)).Nodup)]
+
+/-- What one header entry decodes to. -/
+abbrev WeldIndexEntry := List UInt8 × List Nat × List UInt8 × Nat × Nat
+
+def weldIndexEntryOf (o : Nat) (e : String × String × List Nat × RegionCircuit) : WeldIndexEntry :=
+  let (_, k, bits, _) := e
+  let b := Dcbor.enc (encodeWeldEntry e)
+  (digest k.toByteArray.data.toList, bits, digest b, o, b.length)
+
+def decodeWeldIndexEntry : Dcbor.Cbor → Option WeldIndexEntry
+  | .array [.bytes k, .array bits, .bytes d, .uint o, .uint n] =>
+    (decodeUints bits).map fun bits => (k, bits, d, o, n)
+  | _ => none
+
+def weldIndexRoundtrips (b : List UInt8) : Bool :=
+  let es := weldEntries ()
+  (Dcbor.decode b).bind (fun c => match c with
+    | .array xs => Dsig.Ir.mapListOpt decodeWeldIndexEntry xs
+    | _ => none) == some (List.zipWith weldIndexEntryOf (weldOffsets es) es)
+
+/-! ## `Region.check` against the Rust, through emitted data
+
+`tests/kat/weld_check_kat.txt` has one line `name<TAB>ok|refused<TAB>term` per pinned region
+(every one passes, as `lowerChecked` ran `Region.check` on it) and per region of
+`weldCheckCases`, which `Region.check` refuses but for `box_index_arg` and `gamma_index`. The
+Rust test reads each `term` back with `region_of_lean_term` and requires `Region::check` to give
+the same verdict. -/
+
+/-- Regions for the differential check: one per refusal of `Region.check`, and two it accepts. -/
+def weldCheckCases : List (String × Region) :=
+  [("box_word_arg", rBoxWordArg),
+   ("box_index_arg", rBoxIndexArg),
+   ("gamma_index", rGammaIndex),
+   ("output_out_of_range", .mk [.word] [] [.out 0 0]),
+   ("used_before_definition", .mk [.word] [.word (.bin .add) (.out 0 0) (.inp 0)] [.out 0 0]),
+   ("word_op_on_field", .mk [.field] [.word (.bin .add) (.inp 0) (.inp 0)] [.out 0 0]),
+   ("shift_by_64", .mk [.word] [.shift .lsl (.inp 0) 64] [.out 0 0]),
+   ("narrow_60", .mk [.field] [.narrow 60 (.inp 0)] [.out 0 0]),
+   ("gamma_field_predicate", .mk [.field, .word]
+      [.gamma (.inp 0) [.inp 1] (.mk [.word] [] [.inp 0]) (.mk [.word] [] [.inp 0])] [.out 0 0]),
+   ("gamma_arm_inputs", .mk [.word, .word]
+      [.gamma (.inp 0) [.inp 1] (.mk [.field] [] [.inp 0]) (.mk [.word] [] [.inp 0])] [.out 0 0]),
+   ("gamma_arm_outputs", .mk [.word, .word]
+      [.gamma (.inp 0) [.inp 1] (.mk [.word] [] [.inp 0]) (.mk [.word] [.embed (.inp 0)] [.out 0 0])] [.out 0 0]),
+   ("gamma_arm_body", .mk [.word, .word]
+      [.gamma (.inp 0) [.inp 1] (.mk [.word] [.embed (.inp 1)] [.inp 0]) (.mk [.word] [] [.inp 0])] [.out 0 0]),
+   ("theta_carries", .mk [.word] [.theta 2 [.inp 0] (.mk [.word] [.embed (.inp 0)] [.out 0 0])] [.out 0 0]),
+   ("theta_body_inputs", .mk [.word] [.theta 2 [.inp 0] (.mk [.field] [] [.inp 0])] [.out 0 0]),
+   ("box_argument_count", .mk [.index, .index] [.box lookupBox [.inp 0, .inp 1]] [.out 0 0]),
+   ("box_index_output", .mk [.index]
+      [.box { wires := [.index], edges := [], inputs := [0], outputs := [0] } [.inp 0]] [.out 0 0])]
+
+def checkKatLine (n : String) (r : Region) : String :=
+  s!"{n}\t{if isOk r.check then "ok" else "refused"}\t{r.term}"
+
+def weldCheckKatLines (_u : Unit := ()) : List String :=
+  (weldTestRegions ()).map (fun (n, r, _) => checkKatLine n r) ++ weldCheckCases.map fun (n, r) => checkKatLine n r
+
+/-- The cases are what their names say: all but two are refused. -/
+#tooth tooth_weld_check_cases :
+    (weldCheckCases.map fun (n, r) => (n, isOk r.check)).filter (·.2) = [("box_index_arg", true), ("gamma_index", true)] := by
+  decide +kernel
+
 /-! ## Refusals the weld's tests rely on -/
 
 /-- The pinned Pancake region named `n`. -/

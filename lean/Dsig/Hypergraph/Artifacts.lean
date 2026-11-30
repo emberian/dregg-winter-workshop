@@ -61,7 +61,9 @@ def hgBundles (_u : Unit := ()) : List HgBundle :=
    ⟨"bench_circuits", fun _ => benchChecks, fun _ => encodeHgBundle benchBundle, hgRoundtrip benchBundle⟩,
    ⟨"bench_optics", fun _ => benchOpticChecks, fun _ => encodeOpticBundle benchOptics, opticRoundtrip benchOptics⟩,
    ⟨"weld_circuits", fun _ => Weld.weldChecks (), fun _ => Weld.encodeWeldBundle (Weld.weldEntries ()),
-      Weld.weldRoundtrips⟩]
+      Weld.weldRoundtrips⟩,
+   ⟨"weld_index", fun _ => Weld.weldIndexChecks (), fun _ => Weld.encodeWeldIndex (Weld.weldEntries ()),
+      Weld.weldIndexRoundtrips⟩]
 
 /-- One line per entry, each ending in a newline (as `Dsig.Emit.Kat.renderLines`). -/
 def renderKat (ls : List String) : String := String.join (ls.map fun l => l ++ "\n")
@@ -69,7 +71,8 @@ def renderKat (ls : List String) : String := String.join (ls.map fun l => l ++ "
 /-- The KAT files under `tests/kat/`. -/
 def hgKats (_u : Unit := ()) : List (String × (Unit → List String)) :=
   [("hypergraph_kat.txt", fun _ => hgKatLines), ("optic_kat.txt", fun _ => opticKatLines),
-   ("model_kat.txt", fun _ => modelKatLines), ("step_kat.txt", fun _ => stepKatLines)]
+   ("model_kat.txt", fun _ => modelKatLines), ("step_kat.txt", fun _ => stepKatLines),
+   ("weld_check_kat.txt", fun _ => Weld.weldCheckKatLines ())]
 
 /-- Every file under `dir` (`crates/dsig-hypergraph`) and the report lines. -/
 def hgArtifacts (dir : System.FilePath) :

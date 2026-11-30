@@ -15,6 +15,7 @@
 
 use dsig_field::rng::XofRng;
 use dsig_field::{Fp, Transcript};
+use dsig_hypergraph::LoadError;
 use dsig_hypergraph::pancake_catena_weld::*;
 
 fn pan_cases() -> Vec<(&'static str, Region, Vec<u32>)> {
@@ -130,6 +131,81 @@ fn tooth_weld_bundle_pin() {
     bytes[last] ^= 1;
     assert!(load_pinned_region_circuits(&bytes, WELD_CIRCUITS_PIN).is_err());
     assert!(load_pinned_region_circuits(WELD_CIRCUITS_CBOR, WELD_CIRCUITS_PIN).is_ok());
+}
+
+/// The pinned index lists every entry of the bundle, in order, and a lookup through it returns
+/// the entry the full load decodes.
+#[test]
+fn weld_index_lists_every_entry() {
+    let index = load_weld_index(WELD_INDEX_CBOR, WELD_INDEX_PIN).unwrap();
+    let all = pinned_region_circuits();
+    assert_eq!(index.len(), all.len());
+    for (e, p) in index.iter().zip(all) {
+        assert_eq!(e.input_bits, p.circuit.input_bits, "{}", p.name);
+        let q = indexed_region(WELD_CIRCUITS_CBOR, &index, &p.key, &p.circuit.input_bits).unwrap();
+        assert!(q.name == p.name && q.key == p.key && q.circuit == p.circuit && q.hints == p.hints, "{}", p.name);
+    }
+}
+
+/// A changed byte inside an entry is refused against the digest the index gives for it, while the
+/// other entries still load; a changed byte of the index fails the index's pin.
+#[test]
+fn tooth_tampered_entry_is_refused_against_the_index() {
+    let index = load_weld_index(WELD_INDEX_CBOR, WELD_INDEX_PIN).unwrap();
+    let all = pinned_region_circuits();
+    let (i, p) = all.iter().enumerate().find(|(_, p)| p.name == "divrem").unwrap();
+    let (j, other) = all.iter().enumerate().find(|(_, p)| p.name == "index_out").unwrap();
+    let mut bytes = WELD_CIRCUITS_CBOR.to_vec();
+    bytes[index[i].offset + index[i].len - 1] ^= 1;
+    assert_eq!(
+        indexed_region(&bytes, &index, &p.key, &p.circuit.input_bits).unwrap_err(),
+        LoadError::Pin,
+        "a tampered entry"
+    );
+    assert!(indexed_region(&bytes, &index, &other.key, &other.circuit.input_bits).is_ok(), "an untouched entry");
+    assert!(indexed_region(WELD_CIRCUITS_CBOR, &index, &p.key, &p.circuit.input_bits).is_ok());
+    // An index entry pointing at another entry's bytes is refused: their digests differ.
+    let mut moved = index.clone();
+    (moved[i].offset, moved[i].len) = (index[j].offset, index[j].len);
+    assert_eq!(indexed_region(WELD_CIRCUITS_CBOR, &moved, &p.key, &p.circuit.input_bits).unwrap_err(), LoadError::Pin);
+    // An entry whose digest matches but whose key is another is refused after decoding.
+    let mut relabelled = index.clone();
+    relabelled[i] = WeldIndexEntry { key_digest: index[i].key_digest, input_bits: index[i].input_bits.clone(), ..index[j].clone() };
+    assert_eq!(
+        indexed_region(WELD_CIRCUITS_CBOR, &relabelled, &p.key, &p.circuit.input_bits).unwrap_err(),
+        LoadError::Shape
+    );
+    let mut ix = WELD_INDEX_CBOR.to_vec();
+    let last = ix.len() - 1;
+    ix[last] ^= 1;
+    assert_eq!(load_weld_index(&ix, WELD_INDEX_PIN).unwrap_err(), LoadError::Pin);
+}
+
+/// `Region::check` agrees with Lean's `Region.check` (`Dsig.Hypergraph.Weld.weldCheckKatLines`) on
+/// every pinned region and on the regions of `weldCheckCases`, each read back from the Lean term
+/// the KAT gives; the KAT covers every entry of the bundle.
+#[test]
+fn region_check_agrees_with_lean() {
+    const KAT: &str = include_str!("kat/weld_check_kat.txt");
+    let mut names = Vec::new();
+    let mut refused = 0;
+    for line in KAT.lines() {
+        let [name, verdict, term] = line.splitn(3, '\t').collect::<Vec<_>>()[..] else { panic!("KAT line {line:?}") };
+        let r = region_of_lean_term(term).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert_eq!(region_lean_term(&r), term, "{name}: the term does not render back");
+        let ok = match verdict {
+            "ok" => true,
+            "refused" => false,
+            v => panic!("{name}: verdict {v:?}"),
+        };
+        assert_eq!(r.check().is_ok(), ok, "{name}: Rust {:?}, Lean {verdict}", r.check());
+        refused += usize::from(!ok);
+        names.push(name);
+    }
+    for p in pinned_region_circuits() {
+        assert!(names.contains(&p.name.as_str()), "{} is pinned but has no KAT line", p.name);
+    }
+    assert!(refused >= 12, "the KAT has {refused} refused regions");
 }
 
 /// SplitMix64, for sample inputs.
