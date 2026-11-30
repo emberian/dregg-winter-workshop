@@ -14,6 +14,7 @@ open Dsig.Compiler.RegionDescriptor
   read off the program's plan (`Shape.plan`) with the variable numbering of `lower`:
 
       shape CDJLEN PREFIXLEN cdjCells pw nvars firstReq firstResp cellsUsed inputCells
+      pub vBase vR0 vKC0 vStored vUV vResult vP0   -- the public variables, `Shape.vBase` ...
       load X Q R CELL          -- one per load: loaded variable, request, response, cell
       store Q QV CELL          -- one per store: request, value variable, cell
       read F Q CELL            -- one per cell a call reads
@@ -45,7 +46,8 @@ def scheduleLines : List Ev → Nat → Nat → List String
 
 def PanZk.Passkey.Shape.schedule (sh : Shape) : String :=
   let head := s!"shape {sh.cdjLen} {sh.prefixLen} {sh.cdjCells} {sh.pw} {sh.nvars} {sh.firstReq} {sh.firstResp} {sh.cellsUsed} {sh.inputCells}"
-  String.intercalate "\n" (head :: scheduleLines sh.plan sh.firstReq sh.firstResp) ++ "\n"
+  let pub := s!"pub {Shape.vBase} {Shape.vR 0} {Shape.vKC 0} {Shape.vStored} {Shape.vUV} {Shape.vResult} {Shape.vP 0}"
+  String.intercalate "\n" (head :: pub :: scheduleLines sh.plan sh.firstReq sh.firstResp) ++ "\n"
 
 def parseShape (a b : String) : Option Shape := do
   let cdjLen ← a.toNat?

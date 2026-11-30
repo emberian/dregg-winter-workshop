@@ -823,6 +823,7 @@ dependencies = [
  "dsig-piop 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=a7c2f0193b74c582668703c8964d32032b329e91)",
  "dsig-realcrypto 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=a7c2f0193b74c582668703c8964d32032b329e91)",
  "dsig-spine 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=a7c2f0193b74c582668703c8964d32032b329e91)",
+ "dsig-twist 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=a7c2f0193b74c582668703c8964d32032b329e91)",
 ]
 
 [[package]]
