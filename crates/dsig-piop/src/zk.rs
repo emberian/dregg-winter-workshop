@@ -174,24 +174,23 @@ pub enum WhirOpenings {
 }
 
 /// How a descriptor's commitments are made and opened: one shared-rounds pair when the `psi`
-/// stack has exactly the batch's variables and a shipped pair plan exists for that size, separate
-/// shipped schedules otherwise. Prover and verifier both derive it from the descriptor.
+/// stack has exactly the batch's variables, separate shipped schedules otherwise. Prover and
+/// verifier both derive it from the descriptor. A size without the schedule it needs (a pair plan
+/// for equal sizes, a single plan otherwise) is an error, never a different form.
 enum WhirPlan {
     Separate { batch: WhirParams, psi: Option<WhirParams> },
     Pair(PairParams),
 }
 
-fn whir_plan(batch_vars: usize, psi_vars: Option<usize>) -> Result<WhirPlan, dsig_whir::ScheduleError> {
+fn whir_plan(batch_vars: usize, psi_vars: Option<usize>) -> Result<WhirPlan, usize> {
     if psi_vars == Some(batch_vars) {
-        if let Ok(p) = PairParams::shipped(batch_vars) {
-            return Ok(WhirPlan::Pair(p));
-        }
+        return PairParams::shipped(batch_vars).map(WhirPlan::Pair).map_err(|_| batch_vars);
     }
     let psi = match psi_vars {
-        Some(v) => Some(WhirParams::new(v, true)?),
+        Some(v) => Some(WhirParams::new(v, true).map_err(|_| v)?),
         None => None,
     };
-    Ok(WhirPlan::Separate { batch: WhirParams::new(batch_vars, true)?, psi })
+    Ok(WhirPlan::Separate { batch: WhirParams::new(batch_vars, true).map_err(|_| batch_vars)?, psi })
 }
 
 impl WhirPlan {
@@ -953,7 +952,7 @@ pub fn prove_zk(
         }
     }
     let psi_lay = psi_layout(desc, &plan);
-    let whir_plan = whir_plan(layout.vars, psi_lay.as_ref().map(|l| l.vars)).expect("shipped WHIR ZK schedule");
+    let whir_plan = whir_plan(layout.vars, psi_lay.as_ref().map(|l| l.vars)).map_err(|vars| WitnessError::NoSchedule { vars })?;
     let batch_params = whir_plan.batch();
     #[cfg(test)]
     let tampered = teeth::TAMPER_BLOCK.get().map(|b| {
@@ -1328,7 +1327,7 @@ fn verify_zk(
     if proof.zerochecks.len() != plan.zerochecks.len()
         || proof.inv_checks.len() != plan.gkrs.len()
         || proof.channel_check.is_some() != (!plan.gkrs.is_empty())
-        || proof.psi_commit.is_some() != (!plan.gkrs.is_empty())
+        || proof.psi_commit.is_some() != psi_layout(desc, &plan).is_some()
     {
         return Err(ZkVerifyError::Shape);
     }
@@ -1626,7 +1625,10 @@ mod tests {
         assert!(matches!(whir_plan(25, None), Ok(WhirPlan::Separate { psi: None, .. })));
         let Ok(WhirPlan::Pair(p)) = whir_plan(25, Some(25)) else { unreachable!() };
         assert_eq!(p, dsig_whir::pair::PairParams::shipped(25).unwrap());
-        assert!(whir_plan(64, None).is_err(), "a size without a shipped schedule is refused");
+        assert_eq!(whir_plan(64, None).err(), Some(64), "a size without a shipped schedule is refused");
+        // Equal sizes return the pair or an error (no shipped size has a single plan without a
+        // pair plan, so the error is reached here only where neither exists).
+        assert_eq!(whir_plan(7, Some(7)).err(), Some(7));
     }
 
     use super::*;

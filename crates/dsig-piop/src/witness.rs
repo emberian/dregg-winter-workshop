@@ -14,6 +14,9 @@ pub enum WitnessError {
     Missing { table: String, column: String },
     /// A deferred-column list is not a strictly increasing list of public columns.
     Deferred,
+    /// The committed stack has `vars` variables, a size without a shipped hiding WHIR schedule
+    /// (`dsig_whir::plans`).
+    NoSchedule { vars: usize },
 }
 
 /// `[table][column] -> values`; unassigned columns are empty.
