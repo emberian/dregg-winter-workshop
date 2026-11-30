@@ -16,7 +16,9 @@ use crate::barrett::Barrett;
 use crate::field::Prime;
 use crate::par::{par_chunks_mut, par_map};
 use crate::proof_freivalds::{signed_operand_digest, weight_digest_i8, Settled, SettledRelation, SettlementMismatch};
+use crate::compact_mlwe::SampleCapExceeded;
 use crate::xof::{ds, BatchCounter, Digest, FieldStream, SeedSource, Ts};
+use std::sync::atomic::{AtomicU64, Ordering};
 use hfhss_benches::{add_p61, mul_p61, reduce_p61_u128, sub_p61, NegacyclicNtt, C127_DEG, P61};
 
 pub const PRIMES6_PT: [u32; 6] = [251, 241, 239, 233, 229, 227];
@@ -25,6 +27,20 @@ pub const NY_PT: usize = 128;
 /// `2,304`; `gcd(256, 127) = 1` (zero splitting). At `Q_PT6`, one corrupt custodian, this set estimates to
 /// 128.1 bits classical (`validation/concrete_lattice_estimator.py`): 0.1 bit of margin over 128.
 pub const RING_N_PT: usize = C127_DEG * NY_PT;
+/// Ciphertext entries (`b_tok * k` per encryption) one key, single or 3-custodian, may produce; the encryption
+/// that would cross it is refused before any seed is drawn. Each entry is an LWE sample in `RING_N_PT`
+/// unknowns, so with known plaintext (activations of a public prompt prefix under public weights) Arora-Ge
+/// linearisation needs `C(2304 + D, D)` of them: `2^49` against one corrupt custodian (`D = 5`), `2^30.9`
+/// against two (`D = 3`). At `2^40` entries the one-corrupt view needs XL at degree 12 (`2^105` monomials,
+/// `2^210` even at `omega = 2`); `validation/concrete_lattice_estimator.py` charges the Tier-1 rows at it.
+pub const PT6_KEY_ROW_CAP: u64 = 1 << 40;
+
+fn charge_rows(used: &AtomicU64, requested: u64) -> Result<(), SampleCapExceeded> {
+    used.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |u| u.checked_add(requested).filter(|&t| t <= PT6_KEY_ROW_CAP))
+        .map(|_| ())
+        .map_err(|rows_used| SampleCapExceeded { requested_rows: requested, rows_used, cap: PT6_KEY_ROW_CAP })
+}
+
 pub const DELTA_PT6: u64 = 1u64 << 20;         // 1,048,576: 0 worst-case INT8xINT8 failures at K <= 4096!
 /// Division-free reduction modulo `Q_PT6` for `|x| < 2^96`.
 const BQPT6: Barrett = Barrett::new(Q_PT6);
@@ -156,6 +172,8 @@ pub struct Pt6SecretKey {
     pub s_eval: Vec<u64>,
     pub l1_norm: usize,
     pub batches: BatchCounter,
+    /// Ciphertext entries encrypted under this key (see [`PT6_KEY_ROW_CAP`]).
+    pub rows_used: AtomicU64,
 }
 
 pub fn keygen_pt6(ctx: &SubringPt6Ctx, seeds: &SeedSource) -> Pt6SecretKey {
@@ -173,7 +191,7 @@ pub fn keygen_pt6(ctx: &SubringPt6Ctx, seeds: &SeedSource) -> Pt6SecretKey {
             })
             .collect();
         if l1 <= 1720 {
-            return Pt6SecretKey { s_eval: ctx.eval_ternary(&s), l1_norm: l1, batches: BatchCounter::default() };
+            return Pt6SecretKey { s_eval: ctx.eval_ternary(&s), l1_norm: l1, batches: BatchCounter::default(), rows_used: AtomicU64::new(0) };
         }
     }
     unreachable!()
@@ -217,8 +235,9 @@ impl SeededPt6ActCt {
         b_tok: usize,
         k: usize,
         seeds: &SeedSource,
-    ) -> Self {
+    ) -> Result<Self, SampleCapExceeded> {
         assert!(b_tok <= RING_N_PT && m_int8.len() == b_tok * k);
+        charge_rows(&sk.rows_used, (b_tok * k) as u64)?;
         let (seed_a, seed_e, batch) = (seeds.draw(b"pt6/seed_a"), seeds.draw(b"pt6/seed_e"), sk.batches.next());
         let cols = par_map(k, |col| {
             let sa = ctx.mul_mod_qpt6(&sk.s_eval, &expand_a_col(&seed_a, batch, col));
@@ -239,7 +258,7 @@ impl SeededPt6ActCt {
                 b_body[row * k + col] = bcol[row];
             }
         }
-        Self { b_tok, k, seed_a, batch, b_body }
+        Ok(Self { b_tok, k, seed_a, batch, b_body })
     }
 
     pub fn expand_6planes(&self, pad_multiple: usize) -> (Vec<Vec<u8>>, usize) {
@@ -348,6 +367,8 @@ fn powmod_p61(mut base: u64, mut exp: u64) -> u64 {
 pub struct Pt6CustodianKeys {
     pub shares: [Pt6SecretKey; 3],
     pub batches: BatchCounter,
+    /// Ciphertext entries encrypted under the joint key (see [`PT6_KEY_ROW_CAP`]).
+    pub rows_used: AtomicU64,
 }
 
 /// Custodian `party`'s key share from its own seed alone: sparse ternary `s_p in {-1, 0, 1}^{2304}` with
@@ -366,7 +387,7 @@ pub fn keygen_pt6_share(ctx: &SubringPt6Ctx, party: usize, own_seed: &Digest) ->
             })
             .collect();
         if (400..=570).contains(&l1) {
-            return Pt6SecretKey { s_eval: ctx.eval_ternary(&s), l1_norm: l1, batches: BatchCounter::default() };
+            return Pt6SecretKey { s_eval: ctx.eval_ternary(&s), l1_norm: l1, batches: BatchCounter::default(), rows_used: AtomicU64::new(0) };
         }
     }
     unreachable!()
@@ -375,7 +396,7 @@ pub fn keygen_pt6_share(ctx: &SubringPt6Ctx, party: usize, own_seed: &Digest) ->
 /// The three custodians' independent [`keygen_pt6_share`] calls, one seed each (single-process simulation).
 pub fn keygen_pt6_3custodian(ctx: &SubringPt6Ctx, seeds: &SeedSource) -> Pt6CustodianKeys {
     let own = seeds.draw3(b"pt6-3pc/keygen");
-    Pt6CustodianKeys { shares: std::array::from_fn(|p| keygen_pt6_share(ctx, p, &own[p])), batches: BatchCounter::default() }
+    Pt6CustodianKeys { shares: std::array::from_fn(|p| keygen_pt6_share(ctx, p, &own[p])), batches: BatchCounter::default(), rows_used: AtomicU64::new(0) }
 }
 
 /// Joint-rounding constants shared by every 3-custodian distributed decryption over `Z_{Q_PT6}`.
@@ -591,7 +612,7 @@ impl SeededPt6ActCt {
         b_tok: usize,
         k: usize,
         seeds: &SeedSource,
-    ) -> Self {
+    ) -> Result<Self, SampleCapExceeded> {
         Self::encrypt_3custodian_shares_with(ctx, keys, m_shares, b_tok, k, seeds, &JointRoundParams::pt6())
     }
 
@@ -604,9 +625,10 @@ impl SeededPt6ActCt {
         k: usize,
         seeds: &SeedSource,
         jr: &JointRoundParams,
-    ) -> Self {
+    ) -> Result<Self, SampleCapExceeded> {
         assert!(b_tok <= RING_N_PT && m_shares.len() == b_tok * k);
         assert_eq!(jr.q, Q_PT6);
+        charge_rows(&keys.rows_used, (b_tok * k) as u64)?;
         let delta = jr.delta() as i128;
         let (seed_a, seed_e, batch) = (seeds.draw(b"pt6-3pc/seed_a"), seeds.draw3(b"pt6-3pc/seed_e"), keys.batches.next());
         let cols = par_map(k, |col| {
@@ -634,7 +656,7 @@ impl SeededPt6ActCt {
                 b_body[row * k + col] = bcol[row];
             }
         }
-        Self { b_tok, k, seed_a, batch, b_body }
+        Ok(Self { b_tok, k, seed_a, batch, b_body })
     }
 
     /// 3-Custodian Distributed Decryption (`c_b + s_p * c_a` + rotating-dealer `Z_{Q_PT6} -> Z -> F_{p61}`
@@ -839,7 +861,7 @@ mod worstcase_noise_tests {
             let (a, b) = ((st.next_u64() >> 22) as i64 - (1 << 41), (st.next_u64() >> 22) as i64 - (1 << 41));
             [a, b, v - a - b]
         }).collect();
-        let ct = SeededPt6ActCt::encrypt_3custodian_shares_with(&ctx, &keys, &shares, b_tok, k, &seeds, &jr);
+        let ct = SeededPt6ActCt::encrypt_3custodian_shares_with(&ctx, &keys, &shares, b_tok, k, &seeds, &jr).unwrap();
         let rows = b_tok + RING_N_PT;
         let a = ct.stacked_centered(rows);
         let prod: Vec<i128> = (0..rows * n).map(|o| (0..k).map(|c| a[(o / n) * k + c] as i128 * w[c * n + o % n] as i128).sum()).collect();
@@ -878,6 +900,36 @@ mod tests {
         h.digest().iter().map(|b| format!("{b:02x}")).collect()
     }
 
+    /// Tooth: a key one encryption below [`PT6_KEY_ROW_CAP`] is served and charged; the next encryption is
+    /// refused, charges nothing and issues no batch. Before the cap both were served.
+    #[test]
+    fn pt6_encryptions_stop_at_the_key_row_cap() {
+        let ctx = SubringPt6Ctx::new();
+        let seeds = SeedSource::FixedForBenchmark(b"pt6-row-cap");
+        let (b_tok, k) = (3usize, 4usize);
+        let req = (b_tok * k) as u64;
+        let refused = SampleCapExceeded { requested_rows: req, rows_used: PT6_KEY_ROW_CAP, cap: PT6_KEY_ROW_CAP };
+
+        let keys = keygen_pt6_3custodian(&ctx, &seeds);
+        let shares = vec![[1i64, -2, 3]; b_tok * k];
+        SeededPt6ActCt::encrypt_3custodian_shares(&ctx, &keys, &shares, b_tok, k, &seeds).unwrap();
+        assert_eq!(keys.rows_used.load(Ordering::SeqCst), req);
+        keys.rows_used.store(PT6_KEY_ROW_CAP - req, Ordering::SeqCst);
+        SeededPt6ActCt::encrypt_3custodian_shares(&ctx, &keys, &shares, b_tok, k, &seeds).unwrap();
+        let issued = keys.batches.issued();
+        let err = SeededPt6ActCt::encrypt_3custodian_shares(&ctx, &keys, &shares, b_tok, k, &seeds).err().unwrap();
+        assert_eq!(err, refused);
+        assert_eq!((keys.rows_used.load(Ordering::SeqCst), keys.batches.issued()), (PT6_KEY_ROW_CAP, issued));
+
+        let sk = keygen_pt6(&ctx, &seeds);
+        let msg = vec![5i8; b_tok * k];
+        sk.rows_used.store(PT6_KEY_ROW_CAP - req, Ordering::SeqCst);
+        SeededPt6ActCt::encrypt(&ctx, &sk, &msg, b_tok, k, &seeds).unwrap();
+        let issued = sk.batches.issued();
+        assert_eq!(SeededPt6ActCt::encrypt(&ctx, &sk, &msg, b_tok, k, &seeds).err().unwrap(), refused);
+        assert_eq!((sk.rows_used.load(Ordering::SeqCst), sk.batches.issued()), (PT6_KEY_ROW_CAP, issued));
+    }
+
     /// Fixed-seed key evaluations, one ring product over edge and uniform inputs, and a 3-custodian
     /// encryption, pinned byte for byte.
     #[test]
@@ -904,7 +956,7 @@ mod tests {
                 [a, b, (i as i64 % 255) - 127 - a - b]
             })
             .collect();
-        let ct = SeededPt6ActCt::encrypt_3custodian_shares(&ctx, &keys, &m_shares, b_tok, k, &seeds);
+        let ct = SeededPt6ActCt::encrypt_3custodian_shares(&ctx, &keys, &m_shares, b_tok, k, &seeds).unwrap();
         let got = [digest_u64s(&s_eval), digest_u64s(&prod), digest_u64s(&ct.b_body)];
         let want = [
             "5c8e14447115250a57bf5ae10ee2ff82ab63c8a03a6a1c7622cac405191d1473",

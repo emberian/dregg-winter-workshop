@@ -187,7 +187,7 @@ fn end_to_end_tier1_6plane_subring_ct_pt_and_tier2_18plane_rlwe() {
     let (b_tok, k, n, r) = (64usize, 128usize, 96usize, 32usize);
     let m_int8: Vec<i8> = (0..b_tok * k).map(|_| ((rng.next_u64() % 255) as i16 - 127) as i8).collect();
     let w_int8: Vec<i8> = (0..k * n).map(|_| ((rng.next_u64() % 255) as i16 - 127) as i8).collect();
-    let ct_pt6 = SeededPt6ActCt::encrypt(&ctx_pt6, &sk_pt6, &m_int8, b_tok, k, &OS);
+    let ct_pt6 = SeededPt6ActCt::encrypt(&ctx_pt6, &sk_pt6, &m_int8, b_tok, k, &OS).unwrap();
     assert!(ct_pt6.wan_bytes() * 30 < ct_pt6.unseeded_wan_bytes(), "seeded upload >30x smaller at B_tok=64");
     let (a_planes6, rows_pad) = ct_pt6.expand_6planes(r);
     let primes6 = ctx_pt6.primes_vec();
@@ -303,7 +303,7 @@ fn freshness_tooth_pt6_noise_not_recomputable_and_default_encryptions_differ() {
 
     // Control: with a benchmark seed the noise IS public, and the recomputation reproduces it exactly.
     let bench = SeedSource::FixedForBenchmark(b"published-benchmark-seed");
-    let ct_fixed = SeededPt6ActCt::encrypt(&ctx6, &sk6, &msg, b_tok, k, &bench);
+    let ct_fixed = SeededPt6ActCt::encrypt(&ctx6, &sk6, &msg, b_tok, k, &bench).unwrap();
     let e_fixed = real_noise(&ct_fixed);
     let seed_e_pub = bench.draw(b"pt6/seed_e");
     for col in 0..k {
@@ -311,7 +311,7 @@ fn freshness_tooth_pt6_noise_not_recomputable_and_default_encryptions_differ() {
     }
 
     // #tooth (a): under OS entropy no public-only derivation reproduces the noise.
-    let ct = SeededPt6ActCt::encrypt(&ctx6, &sk6, &msg, b_tok, k, &OS);
+    let ct = SeededPt6ActCt::encrypt(&ctx6, &sk6, &msg, b_tok, k, &OS).unwrap();
     let e = real_noise(&ct);
     assert!(e.iter().flatten().all(|v| (-1..=1).contains(v)));
     for (col, cands) in recompute(&ct, None).iter().enumerate() {
@@ -321,17 +321,17 @@ fn freshness_tooth_pt6_noise_not_recomputable_and_default_encryptions_differ() {
     }
 
     // #tooth (b): two default encryptions with caller-identical arguments differ (seed_a and noise).
-    let ct2 = SeededPt6ActCt::encrypt(&ctx6, &sk6, &msg, b_tok, k, &OS);
+    let ct2 = SeededPt6ActCt::encrypt(&ctx6, &sk6, &msg, b_tok, k, &OS).unwrap();
     assert_ne!(ct.seed_a, ct2.seed_a);
     assert_ne!(ct.b_body, ct2.b_body);
     assert!(ct2.batch > ct.batch);
     // Same fixed seed, same key: the batch counter still separates them.
-    let ct_fixed2 = SeededPt6ActCt::encrypt(&ctx6, &sk6, &msg, b_tok, k, &bench);
+    let ct_fixed2 = SeededPt6ActCt::encrypt(&ctx6, &sk6, &msg, b_tok, k, &bench).unwrap();
     assert_eq!(ct_fixed.seed_a, ct_fixed2.seed_a);
     assert_ne!(ct_fixed.b_body, ct_fixed2.b_body);
     // Reproducible only when deliberately asked for: fresh key, same benchmark seeds, same call sequence.
     let sk6b = keygen_pt6(&ctx6, &SeedSource::FixedForBenchmark(b"fresh-pt6"));
-    let ct_rep = SeededPt6ActCt::encrypt(&ctx6, &sk6b, &msg, b_tok, k, &bench);
+    let ct_rep = SeededPt6ActCt::encrypt(&ctx6, &sk6b, &msg, b_tok, k, &bench).unwrap();
     assert_eq!(ct_rep.b_body, ct_fixed.b_body);
 }
 
@@ -497,7 +497,7 @@ fn custodian_3pc_threshold_rlwe_encrypt_and_distributed_decrypt_to_shares() {
         .collect();
     let w_int8: Vec<i8> = (0..k * n).map(|_| ((rng.next_u64() % 255) as i16 - 127) as i8).collect();
 
-    let ct = SeededPt6ActCt::encrypt_3custodian_shares(&ctx, &keys, &m_shares, b_tok, k, &OS);
+    let ct = SeededPt6ActCt::encrypt_3custodian_shares(&ctx, &keys, &m_shares, b_tok, k, &OS).unwrap();
     let (a_pl6, rows_pad) = ct.expand_6planes(r);
     let primes6 = ctx.primes_vec();
     let w_pl6: Vec<Vec<u8>> = primes6.iter().map(|f| w_int8.iter().map(|&w| f.from_i64(w as i64) as u8).collect()).collect();
@@ -710,8 +710,8 @@ fn tooth_tier1_tier2_settled_token_refuses_foreign_ciphertext_weight_and_padding
     let m1: Vec<i64> = (0..b_tok * k).map(|_| ((rng.next_u64() % 255) as i64) - 127).collect();
     let sh1: Vec<[i64; 3]> = m1.iter().map(|&v| random_shares(&mut rng, v)).collect();
     let sh2: Vec<[i64; 3]> = m1.iter().map(|&v| random_shares(&mut rng, -v)).collect();
-    let ct1 = SeededPt6ActCt::encrypt_3custodian_shares(&ctx, &keys, &sh1, b_tok, k, &OS);
-    let ct2 = SeededPt6ActCt::encrypt_3custodian_shares(&ctx, &keys, &sh2, b_tok, k, &OS);
+    let ct1 = SeededPt6ActCt::encrypt_3custodian_shares(&ctx, &keys, &sh1, b_tok, k, &OS).unwrap();
+    let ct2 = SeededPt6ActCt::encrypt_3custodian_shares(&ctx, &keys, &sh2, b_tok, k, &OS).unwrap();
     let cx = [0x7Eu8; 32];
     let settle = |ct: &SeededPt6ActCt, w: &[i8], rows: usize| {
         let a = ct.stacked_centered(rows);
