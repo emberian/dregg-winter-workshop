@@ -83,3 +83,11 @@ fn tooth_carry_row() {
     }
     assert!(found, "dropping the carry changes some hash");
 }
+
+/// A header whose counts exceed the text's lines is refused before anything is allocated.
+#[test]
+fn parse_refuses_counts_beyond_the_text() {
+    for header in ["xorand inputs 0 rows 1073741823 outputs 0\n", "xorand inputs 0 rows 0 outputs 4000000000\n"] {
+        assert!(matches!(Circuit::parse(header), Err(panzk_xorand::XorAndError::Parse { line: 0, what: "counts" })));
+    }
+}

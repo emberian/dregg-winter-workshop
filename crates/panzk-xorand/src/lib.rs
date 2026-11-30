@@ -129,7 +129,10 @@ impl Circuit {
             ["xorand", "inputs", i, "rows", r, "outputs", o] => (num(i)?, num(r)?, num(o)?),
             _ => return Err(err(0, "header")),
         };
-        if inputs.checked_add(n).is_none_or(|w| w > 1 << 30) {
+        // Every row and output is a line of the text, so a count above the number of lines is
+        // refused before anything is allocated for it.
+        let lines_left = text.bytes().filter(|&b| b == b'\n').count() + 1;
+        if inputs.checked_add(n).is_none_or(|w| w > 1 << 30) || n.checked_add(o).is_none_or(|l| l > lines_left) {
             return Err(err(0, "counts"));
         }
         let mut rows = Vec::with_capacity(n);
@@ -211,13 +214,15 @@ impl Circuit {
         w
     }
 
-    /// Whether `w` satisfies every row (Lean `Sat`).
+    /// Whether `w`, one bit per wire, satisfies every row (Lean `Sat`). An assignment of
+    /// another length is not one of this circuit and does not.
     pub fn sat(&self, w: &[bool]) -> bool {
-        self.rows.iter().all(|r| r.holds(w))
+        w.len() == self.wires() && self.rows.iter().all(|r| r.holds(w))
     }
 
-    /// The output forms on `w`.
+    /// The output forms on `w`, one bit per wire.
     pub fn output_bits(&self, w: &[bool]) -> Vec<bool> {
+        assert_eq!(w.len(), self.wires(), "one value per wire");
         self.outputs.iter().map(|f| f.eval(w)).collect()
     }
 }
