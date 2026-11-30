@@ -42,8 +42,26 @@ pub const FIELD_MILLIBITS: MilliBits = 319_998;
 /// `305` bits (`319.998 - 14`), over 40 bits above the Stage-0 query error.
 pub const V2_STAGE_LIST_CAP: u128 = 16_384;
 
+/// Charges the rate-half Stage 0 at the parameters of `Qsag.RateHalfJohnson.check`, which
+/// differ from the `stage_bound_v2` model: fold level `j` runs at threshold `2^j (A - 2) + 2`
+/// and degree `(n/2 + 3) 2^j - 1` (the antipodal lift).
+/// * queries: at most `A - 1` good fibers for a far final word (`check_queries`);
+/// * word list: the Johnson list at the top threshold and degree (`check_entry_list`);
+/// * fold rounds: the certificate proves at most `2^-266 |F|^2` exceptional pairs per level
+///   (`check_fold_levels`), charged as a list of `2^54` (`2^-265.998`).
+fn rate_half_certified_stage(st: &mut StageBound, a: u128) {
+    let s = st.step_vars as u32;
+    let pts = st.fibers << s;
+    let top_agree = (a - 2) * (1u128 << s) + 2;
+    let top_deg = (st.fibers / 2 + 3) * (1u128 << s) - 1;
+    st.query_bits = query_bits(st.fibers, a - 1, st.queries.min(st.fibers as usize));
+    st.word_list = johnson_list(pts, top_agree, top_deg).unwrap_or(u128::MAX);
+    st.list = 1 << 54;
+    st.fold_bits = FIELD_MILLIBITS - log2_hi(st.list);
+}
+
 /// Cap on the Stage-0 word list of the rate-half profiles. The Lean entry list of
-/// `Qsag.RateHalfJohnson.table` is at most 22 at every size; the lookup rounds are charged at
+/// `Qsag.RateHalfJohnson.table` is at most 23 at every size; the lookup rounds are charged at
 /// this cap ([`rate_half_lookup_supported`]) and the report refuses a larger list.
 pub const RATE_HALF_WORD_LIST_CAP: u128 = 32;
 
@@ -541,8 +559,7 @@ pub fn report_with_lookup(
             let mut st =
                 stage_bound_v2(spec.blowup, spec.step_vars, spec.num_queries, rem, pinned)?;
             if let Some(a) = pinned {
-                // `Qsag.RateHalfJohnson.check_queries`: at most `A - 1` good fibers.
-                st.query_bits = query_bits(st.fibers, a - 1, st.queries.min(st.fibers as usize));
+                rate_half_certified_stage(&mut st, a);
             }
             Some(st)
         })
@@ -1155,12 +1172,22 @@ mod tests {
             assert_eq!(st.agreement, RATE_HALF_STAGE0_AGREEMENT[l - MIN_LOG_CELLS]);
             assert_eq!(st.queries, RATE_HALF_STAGE0_QUERIES[l - MIN_LOG_CELLS]);
             assert_eq!(r.mask_m, RATE_HALF_MASK_MULTIPLICITY[l - MIN_LOG_CELLS]);
-            // The Lean entry list `pts (a - d) / (a^2 - pts d)` is below the cap the lookup
-            // rounds are charged at, and so is the list the report uses.
-            let pts = st.fibers << st.step_vars;
-            let (aw, dw) = (st.agreement << st.step_vars, pts / 2 + 2);
-            assert!(pts * (aw - dw) / (aw * aw - pts * dw) <= RATE_HALF_WORD_LIST_CAP);
-            assert!(st.word_list <= RATE_HALF_WORD_LIST_CAP);
+            // The report charges the Lean entry list (`entryOk` at `agreeAt s`, `degAt s`), the
+            // query bound at `A - 1` and the certified fold bound.
+            let s = st.step_vars as u32;
+            let pts = st.fibers << s;
+            let (aw, dw) = (
+                (st.agreement - 2) * (1u128 << s) + 2,
+                (st.fibers / 2 + 3) * (1u128 << s) - 1,
+            );
+            assert_eq!(st.word_list, pts * (aw - dw) / (aw * aw - pts * dw));
+            assert!(st.word_list <= 23);
+            const { assert!(23 <= RATE_HALF_WORD_LIST_CAP) };
+            assert_eq!(
+                st.query_bits,
+                query_bits(st.fibers, st.agreement - 1, st.queries)
+            );
+            assert_eq!(st.fold_bits, FIELD_MILLIBITS - log2_hi(1 << 54));
             let layout = Layout::for_profile(r.profile, shape, None).unwrap();
             assert!(layout.rate_half_fs_calls(1).unwrap() > 1024);
             let mut with_helper = layout.clone();
@@ -1317,7 +1344,7 @@ mod tests {
         }
     }
 
-    /// An adversary between the two radii. A codeword with `n/4 - 2` corrupted fibers lies just
+    /// An adversary between the two radii. A codeword with `n/4 - 1` corrupted fibers lies just
     /// outside the unique-decoding ball that tags 18-19 used to charge, so that analysis needs
     /// its acceptance below `2^-266`. At the Johnson budget it is accepted more often. It lies
     /// inside the Johnson list at the certified agreement, where the extractor receives it with
