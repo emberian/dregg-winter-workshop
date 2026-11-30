@@ -12,15 +12,16 @@ There are two dark paths, and their bottlenecks differ.
   Source: `notes/bonsai27b-mtp-dark-gpu.md` section 6.
 * **The fully dark 3-custodian layer.** In `bonsai27b_full_layer0_3proc` (verified, 48 tokens, one EPYC-Milan box,
   `validation/results/bonsai27b_3proc_bb2_dealer_native.json`) the ternary projections are local and cost 0 bytes
-  and 3.6 s. The spline nonlinearities take 77% of the 44.8 s: `silu_mlp` 14.7 s and 1.09 GB, `silu_conv` 6.3 s,
-  `gated_norm` 6.1 s, `decay_exp` 5.2 s. Each SwiGLU element costs about 1.3 KB of custodian-0 traffic, for three
+  and 3.6 s. The stages built on spline gates (SiLU, exp, rsqrt, sigmoid) take 35.6 s of the 44.7 s summed
+  stage time (80%); the four largest are `silu_mlp` 14.7 s and 1.09 GB, `silu_conv` 6.3 s, `gated_norm` 6.1 s and
+  `decay_exp` 5.2 s. Each SwiGLU element costs about 1.3 KB of custodian-0 traffic, for three
   verified field-to-ring truncations, one 256-bucket vector spline and one Beaver product.
 
 LPN masking with exact sparse-noise cancellation (Braverman-Newman, arXiv 2502.13060) attacks the first path's
 masking term, and this lane built it: `crates/dark-pouw/src/lpn_mask.rs`. On the same box, weights, input and
 thread count as the shipped five-plane Matrix-LWE path (section 4):
 
-* the miner's work is 4.8-6.4x smaller (one `i32 x i8 -> i64` GEMM against five residue planes plus a lift GEMM);
+* the miner's work is 4.7-6.4x smaller (one `i32 x i8 -> i64` GEMM against five residue planes plus a lift GEMM);
 * online latency without settlement is 6-10x smaller, because all custodian work is input-independent and moves
   offline;
 * total work, offline included, is 2.3-3.3x smaller;
@@ -60,9 +61,12 @@ centered lift returns the integer product.
   the count is non-adaptive, as the Lean statement assumes. Integrity is against the miner alone: the custodians
   hold the probes, so one that leaks `r` or `W r` lets the miner forge, and the shares carry no MACs, the same level
   as the hook's 3-party combine.
-* Binding: the hint owns its weight and records the `L` it was computed under. Custodians refuse a hint from
-  another `L`, because the probes involve only `W` and would not see the wrong correction (tooth
-  `offline_refuses_hint_of_another_l`).
+* Binding: the hint owns its weight and records the `L` it was computed under, in private fields set only by the
+  constructors. Custodians refuse a hint from another `L`, because the probes involve only `W` and would not see the
+  wrong correction (tooth `offline_refuses_hint_of_another_l`). Every message, partial and correction carries the
+  call id of its input sharing. `settle` refuses partials of different calls, which the probes alone would accept
+  as the product of a mixed `X'` (tooth `settle_refuses_partials_of_different_calls`), and `unmask` refuses another
+  call's or another batch's settlement.
 
 **Parameters, and the review finding that changed them.**
 * `n1 = 1024`. Any `n1 + 1` columns of `L^T` give a dual word `v` for free, and `v . X'` vanishes with probability
@@ -70,8 +74,8 @@ centered lift returns the integer product.
   (row, dual vector) pairs.
 * A random `[K, K - n1]` code over `F_p` also has lighter dual words: about `C(K, w) (p - 1)^(w - 1) / p^n1` of
   weight `w`. The first version sized `t` for weight `n1 + 1` only. An independent review (Grok) pointed out the
-  lighter words, which left `2^-115` to `2^-119` per check.
-* `t` is now sized at the floor `m*`, below which the expected number of dual words is at most `2^-40` (`m* = 913,
+  lighter words, which left `2^-109` to `2^-115` per check at the floors below.
+* `t` is now sized at the floor `m*`, below which dual words exist with probability at most `2^-40` over `L` (`m* = 913,
   905, 864` at `K = 5120, 6144, 17408`), treating the light words as free to find. That gives `t = 437, 539, 1681`
   and `q(m*) <= 2^-130`; the free weight-`n1 + 1` words sit at `2^-148` to `2^-155` (`deployed_free_words_ok`).
 * Lee-Brickell ISD, the best attack in `CryptographicEstimators`' `SDFqEstimator`, costs 178.2 / 179.7 / 187.0 bits
@@ -80,7 +84,7 @@ centered lift returns the integer product.
   (VOLE PCGs rest on it), but it has had less cryptanalysis at these sample counts than LWE. Section 5 lists what is
   still unverified.
 
-**Tests** (`cargo test --lib lpn_mask`, 11 tests, all on toy sizes):
+**Tests** (`cargo test --lib lpn_mask`, 12 tests, all on toy sizes):
 
 * exact round trip with `-128` inputs;
 * integrity tooth: `Y + 1` at one entry is rejected and retires the key; with zero probes it is accepted and the
@@ -88,7 +92,8 @@ centered lift returns the integer product.
 * partials out of order are refused;
 * a correction for another weight is refused, and so is a hint built under another `L`;
 * a wrapping column whose cached norm claims 1 is refused (the first version read the cache and accepted it);
-* a correction refuses another batch's settlement.
+* a correction refuses another batch's settlement;
+* partials of two different calls are refused.
 
 The two attacks behind the parameters are run and match their formulas:
 
@@ -119,7 +124,7 @@ our own code. No comparison with external systems is made.
 
 | Construction | Attacks | Cost model / measurement | Assumption | Verdict |
 |---|---|---|---|---|
-| **LPN-masked delegation** (built) | hook masking term | miner `1x`; custodians `3 (2 n1 (K + N) + t N)` `i32` MACs (the 16-bit limb split doubles the `n1` terms): `1.6x` for `gate\|up`, all offline; online `O(T (K + N))` | decisional LPN over `F_p` | Built. Measured 8x lower online latency and 3x less total work against Mlwe5. |
+| **LPN-masked delegation** (built) | hook masking term | miner `1x`; custodians `3 (2 n1 (K + N) + t N)` `i32` MACs (the 16-bit limb split doubles the `n1` terms): `1.6x` for `gate\|up`, all offline; online `O(T (K + N))` | decisional LPN over `F_p` | Built. Measured 6-10x lower online latency and 2.3-3.3x less total work against Mlwe5 (settlement excluded). |
 | Mlwe5 / CMLWE restructured: `A S_p` and `A U_p` moved offline (both are input-independent) | same | online = miner `6x` (five planes plus the lift; measured 47.7 ms vs LPN 8.8 ms at `T = 1`); custodians `3 * 2 d (K + N)` (`2.75x` for `gate\|up` at `d = 2048`; measured 25.5 ms vs LPN's 13.4 ms offline) | LWE (better studied) | Not built. It keeps planes, `Delta`, rounding and the sample cap, and LPN beats it 5.4x on the miner. It remains the fallback if LPN at these sample counts falls. |
 | Recursive trapdoored matrices (B-N Protocol 3; Vaikuntanathan-Zamir 2502.13065) | custodian offline term | would move the dense `H (L^T W)` term (about three quarters of custodian work) to the miner under another masking level, at one more round per level | LPN | Not built: the custodian work is already offline, so this buys throughput, not latency. |
 | FHE for the whole forward (our C127 `ct x ct` GPU datapath as the cost reference) | the client's cleartext ops | one relinearization 28-36 ms on the RX 6750 XT (`notes/gpu-fhe-rx6750xt.md`). Assuming 4608 slots, SiLU alone (about 5 levels on 4 ciphertexts per layer) is about 0.6 s per layer per token before any bootstrapping, so tens of s/token | RLWE | Lost: slower than either dark path before bootstrapping is counted. |

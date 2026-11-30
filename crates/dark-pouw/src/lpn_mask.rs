@@ -45,8 +45,8 @@
 //! counted over (row, dual vector) pairs: one `v` can be reused on every row, and sharing `L` across rows does not
 //! change the count because each row has its own `h` and `s`. Weight-`(n1 + 1)` words are free (one elimination on
 //! `n1 + 1` columns), but a random `[K, K - n1]` code over a large field also has lighter words, around weight
-//! `900`. [`LpnParams::dual_floor`] is the least weight `m*` for which the expected number of dual words of weight
-//! `< m*` is at most `2^-40` (first moment: `C(K, w) (p - 1)^(w - 1) / p^n1` projective words of weight `w`), and
+//! `900`. [`LpnParams::dual_floor`] is the weight `m*` below which dual words exist with probability at most `2^-40`
+//! over `L` (first moment: `C(K, w) (p - 1)^(w - 1) / p^n1` projective words of weight `w`), and
 //! `t` is chosen so that `q(m*) <= 2^-130`, treating the light words as free to find. Lee-Brickell
 //! information-set decoding, the best attack the `CryptographicEstimators` `SDFqEstimator` finds over `F_{M31}`,
 //! costs more (`spikes/lpn_mask_estimate.py`). Both attacks are run at small size in the tests below, and their
@@ -117,8 +117,9 @@ impl LpnParams {
         (0..m).map(|i| ((k - t - i as f64) / (k - i as f64)).log2()).sum()
     }
 
-    /// The least weight `m*` such that the expected number of projective dual words of `L^T` of weight `< m*`,
-    /// `sum_{w < m*} C(K, w) (p - 1)^(w - 1) / p^n1`, is at most `2^-DUAL_FLOOR_SLACK` for a uniform `L`.
+    /// The weight `m*` at which the running first-moment sum `sum_{w <= m*} C(K, w) (p - 1)^(w - 1) / p^n1` (expected
+    /// projective dual words of `L^T` for a uniform `L`) first exceeds `2^-DUAL_FLOOR_SLACK`: dual words of weight
+    /// `< m*` exist with probability at most `2^-DUAL_FLOOR_SLACK`, so `m*` is the lightest weight to size `t` for.
     pub fn dual_floor(&self) -> usize {
         let (lp, lp1) = ((P31 as f64).log2(), ((P31 - 1) as f64).log2());
         let mut lg_choose = 0f64; // log2 C(K, w)
@@ -163,9 +164,10 @@ impl LpnParams {
 }
 
 /// The public matrix `L^T` (`n1 x K`, entries in `[0, p)`).
+/// The fields are private: `generate` is the only constructor, so `seed` and `params` always name the matrix `lt`.
 pub struct LpnPublic {
-    pub params: LpnParams,
-    pub seed: Digest,
+    params: LpnParams,
+    seed: Digest,
     lt: Vec<i32>,
 }
 
@@ -188,6 +190,14 @@ impl LpnPublic {
     pub fn lt(&self) -> &[i32] {
         &self.lt
     }
+
+    pub fn params(&self) -> LpnParams {
+        self.params
+    }
+
+    pub fn seed(&self) -> &Digest {
+        &self.seed
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -208,17 +218,20 @@ pub enum LpnReject {
     Batch,
     /// The hint was built under a different public `L` (seed or parameters) than the one used to mask.
     Public,
+    /// The partials, or a correction and its settlement, belong to different calls (input sharings).
+    Call,
 }
 
 /// The weight `W` and `L^T W mod p` (`n1 x N`). Corrections and settlement keys are built from this one object,
 /// so they cannot refer to different weights.
+/// The fields are private: `precompute` is the only constructor, so the recorded `L` and weight are the ones `ltw`
+/// was computed from.
 pub struct LpnWeightHint {
-    pub w: Arc<IntWeight>,
+    w: Arc<IntWeight>,
     ltw: Vec<i32>,
-    pub w_digest: Digest,
-    /// The `L` this hint's `L^T W` was computed under.
-    pub l_seed: Digest,
-    pub params: LpnParams,
+    w_digest: Digest,
+    l_seed: Digest,
+    params: LpnParams,
 }
 
 impl LpnWeightHint {
@@ -244,6 +257,14 @@ impl LpnWeightHint {
 
     pub fn bytes(&self) -> usize {
         4 * self.ltw.len()
+    }
+
+    pub fn weight(&self) -> &Arc<IntWeight> {
+        &self.w
+    }
+
+    pub fn w_digest(&self) -> &Digest {
+        &self.w_digest
     }
 }
 
@@ -310,10 +331,11 @@ pub struct LpnOfflineShare {
     w_digest: Digest,
 }
 
-/// Custodian `party`'s message `x_c + M_c` of batch `batch` (row-major `T x K`).
+/// Custodian `party`'s message `x_c + M_c` of batch `batch` for call `call` (row-major `T x K`).
 pub struct MaskedMsg {
     pub party: usize,
     pub batch: u64,
+    pub call: Digest,
     pub data: Vec<u32>,
 }
 
@@ -321,6 +343,7 @@ pub struct MaskedMsg {
 pub struct LpnCorrection {
     pub party: usize,
     pub batch: u64,
+    pub call: Digest,
     pub t_tok: usize,
     pub n: usize,
     corr: Vec<u32>,
@@ -397,21 +420,34 @@ impl LpnCustodian {
 }
 
 impl LpnOfflineShare {
-    /// Online step: the message `x_c + M_c` to the miner, and the correction kept for [`LpnCorrection::unmask`].
-    pub fn mask(self, x_share: &[u32]) -> (MaskedMsg, LpnCorrection) {
+    /// Online step for call `call` (the [`SharedInput::call`] of the input being masked): the message `x_c + M_c` to
+    /// the miner, and the correction kept for [`LpnCorrection::unmask`].
+    pub fn mask(self, call: &Digest, x_share: &[u32]) -> (MaskedMsg, LpnCorrection) {
         assert_eq!(x_share.len(), self.t_tok * self.k);
         let data = x_share.iter().zip(&self.mask).map(|(&x, &m)| add31(x as u64, m as u64) as u32).collect();
         (
-            MaskedMsg { party: self.party, batch: self.batch, data },
-            LpnCorrection { party: self.party, batch: self.batch, t_tok: self.t_tok, n: self.n, corr: self.corr, w_digest: self.w_digest },
+            MaskedMsg { party: self.party, batch: self.batch, call: *call, data },
+            LpnCorrection { party: self.party, batch: self.batch, call: *call, t_tok: self.t_tok, n: self.n, corr: self.corr, w_digest: self.w_digest },
         )
     }
 }
 
-/// Additive shares mod `p` of an `int8` matrix: `x_1, x_2` from a seed drawn here, `x_0 = X - x_1 - x_2`. Every
-/// call under [`SeedSource::OsEntropy`] draws a fresh seed; a fixed benchmark source repeats its shares.
-pub fn share_input(x: &[i8], seeds: &SeedSource) -> [Vec<u32>; 3] {
+/// One input's three additive shares and the call identifier every message, partial and correction of this input
+/// carries.
+pub struct SharedInput {
+    pub call: Digest,
+    pub shares: [Vec<u32>; 3],
+}
+
+/// Additive shares mod `p` of an `int8` matrix: `x_1, x_2` from a seed drawn here, `x_0 = X - x_1 - x_2`, and a call
+/// identifier. Every call under [`SeedSource::OsEntropy`] draws a fresh seed; a fixed benchmark source repeats them.
+pub fn share_input(x: &[i8], seeds: &SeedSource) -> SharedInput {
     let seed = seeds.draw(b"lpn_mask/input_share_seed");
+    let call = {
+        let mut h = Ts::new(ds::NOISE);
+        h.absorb(&seed).absorb(b"lpn_mask/call");
+        h.digest()
+    };
     let draw = |c: u32| -> Vec<u32> {
         let mut h = Ts::new(ds::NOISE);
         h.absorb(&seed).absorb(b"lpn_mask/input_share").absorb_u32(c);
@@ -420,7 +456,7 @@ pub fn share_input(x: &[i8], seeds: &SeedSource) -> [Vec<u32>; 3] {
     };
     let (x1, x2) = (draw(1), draw(2));
     let x0 = x.iter().zip(x1.iter().zip(&x2)).map(|(&v, (&a, &b))| sub31(sub31(red31_i64(v as i64), a as u64), b as u64) as u32).collect();
-    [x0, x1, x2]
+    SharedInput { call, shares: [x0, x1, x2] }
 }
 
 /// Miner: `X' = sum_c msg_c` and `Y = X' W mod p` (one `i32 x i8 -> i64` GEMM; `K * 2^31 * 128 < 2^63`).
@@ -444,7 +480,8 @@ pub fn miner_product(msgs: [&[u32]; 3], t_tok: usize, w: &IntWeight) -> Vec<u32>
 pub struct SettledLpn {
     pub t_tok: usize,
     pub n: usize,
-    pub w_digest: Digest,
+    pub call: Digest,
+    w_digest: Digest,
     /// `batches[c]` is the batch of custodian `c`'s message this product was settled against.
     pub batches: [u64; 3],
     y: Vec<u32>,
@@ -455,6 +492,7 @@ pub struct SettledLpn {
 pub struct ProbePartial {
     pub party: usize,
     pub batch: u64,
+    pub call: Digest,
     pub t_tok: usize,
     dots: Vec<u64>,
 }
@@ -465,7 +503,7 @@ pub struct ProbePartial {
 pub struct LpnSettleKey {
     pub k: usize,
     pub n: usize,
-    pub w_digest: Digest,
+    w_digest: Digest,
     r: Vec<Vec<u32>>,
     wr: Vec<Vec<u32>>,
     retired: Mutex<bool>,
@@ -517,7 +555,7 @@ impl LpnSettleKey {
             self.wr.iter().map(|wrl| (m.data[i * k..(i + 1) * k].iter().zip(wrl).map(|(&a, &b)| a as u128 * b as u128).sum::<u128>() % P31 as u128) as u64).collect::<Vec<u64>>()
         })
         .concat();
-        Ok(ProbePartial { party: m.party, batch: m.batch, t_tok, dots })
+        Ok(ProbePartial { party: m.party, batch: m.batch, call: m.call, t_tok, dots })
     }
 
     /// Accepts `Y` iff `Y r_l = sum_c partial_c[l] mod p` for every row and probe, with one partial from each custodian
@@ -530,6 +568,9 @@ impl LpnSettleKey {
         let n = self.n;
         if partials.iter().enumerate().any(|(c, q)| q.party != c) {
             return Err(LpnReject::Parties);
+        }
+        if partials.iter().any(|q| q.call != partials[0].call) {
+            return Err(LpnReject::Call);
         }
         let probes = self.r.len();
         if y.len() != t_tok * n || partials.iter().any(|q| q.t_tok != t_tok || q.dots.len() != t_tok * probes) {
@@ -553,7 +594,7 @@ impl LpnSettleKey {
             return Err(LpnReject::Probe { row, probe });
         }
         let batches = [partials[0].batch, partials[1].batch, partials[2].batch];
-        Ok(SettledLpn { t_tok, n, w_digest: self.w_digest, batches, y })
+        Ok(SettledLpn { t_tok, n, call: partials[0].call, w_digest: self.w_digest, batches, y })
     }
 }
 
@@ -565,6 +606,9 @@ impl LpnCorrection {
         }
         if s.w_digest != self.w_digest {
             return Err(LpnReject::Weight);
+        }
+        if s.call != self.call {
+            return Err(LpnReject::Call);
         }
         if s.batches[self.party] != self.batch {
             return Err(LpnReject::Batch);
@@ -623,9 +667,9 @@ mod tests {
         let pubm = LpnPublic::generate(params, &[7u8; 32]);
         let hint = LpnWeightHint::precompute(&pubm, w).expect("in range");
         let cust: Vec<LpnCustodian> = (0..3).map(|c| LpnCustodian::new(c, seeds)).collect();
-        let xs = share_input(x, seeds);
+        let si = share_input(x, seeds);
         let (msgs, corr): (Vec<MaskedMsg>, Vec<LpnCorrection>) =
-            cust.iter().zip(&xs).map(|(c, xc)| c.offline(&pubm, &hint, t_tok).unwrap().mask(xc)).unzip();
+            cust.iter().zip(&si.shares).map(|(c, xc)| c.offline(&pubm, &hint, t_tok).unwrap().mask(&si.call, xc)).unzip();
         let msgs: [MaskedMsg; 3] = msgs.try_into().ok().unwrap();
         let y = miner_product([&msgs[0].data, &msgs[1].data, &msgs[2].data], t_tok, &hint.w);
         Run { hint, msgs, y, corr }
@@ -749,9 +793,9 @@ mod tests {
         let key = LpnSettleKey::generate(&hint, &seeds);
         let cust: Vec<LpnCustodian> = (0..3).map(|c| LpnCustodian::new(c, &seeds)).collect();
         let call = || {
-            let xs = share_input(&x, &seeds);
+            let si = share_input(&x, &seeds);
             let (msgs, corr): (Vec<MaskedMsg>, Vec<LpnCorrection>) =
-                cust.iter().zip(&xs).map(|(c, xc)| c.offline(&pubm, &hint, t_tok).unwrap().mask(xc)).unzip();
+                cust.iter().zip(&si.shares).map(|(c, xc)| c.offline(&pubm, &hint, t_tok).unwrap().mask(&si.call, xc)).unzip();
             let msgs: [MaskedMsg; 3] = msgs.try_into().ok().unwrap();
             let y = miner_product([&msgs[0].data, &msgs[1].data, &msgs[2].data], t_tok, &hint.w);
             (settle(&key, &msgs, y, t_tok).unwrap(), corr)
@@ -759,9 +803,32 @@ mod tests {
         let (s0, _) = call();
         let (s1, c1) = call();
         assert_eq!((s0.batches, s1.batches), ([0, 0, 0], [1, 1, 1]));
+        // The fixed benchmark source repeats the call id, so this isolates the batch check.
+        assert_eq!(s0.call, s1.call);
         for c in c1 {
             assert_eq!(c.unmask(&s0).err(), Some(LpnReject::Batch));
         }
+    }
+
+    /// Tooth (one call per settlement): custodian 0's message of one input with custodians 1 and 2's messages of
+    /// another. The probes alone accept it (`Y` is the product of the mixed `X'`), and the output would be
+    /// `(x_0 + x'_1 + x'_2) W`, neither input's product; `settle` refuses partials of different calls.
+    #[test]
+    fn settle_refuses_partials_of_different_calls() {
+        let (k, n, t_tok) = (256, 32, 1);
+        let seeds = SeedSource::FixedForBenchmark(b"lpn-mixed-calls");
+        let pubm = LpnPublic::generate(LpnParams { k, n1: 32, t: 24 }, &[5u8; 32]);
+        let hint = LpnWeightHint::precompute(&pubm, toy_weight(k, n, 14)).unwrap();
+        let key = LpnSettleKey::generate(&hint, &seeds);
+        let cust: Vec<LpnCustodian> = (0..3).map(|c| LpnCustodian::new(c, &seeds)).collect();
+        let (xa, xb) = (toy_x(t_tok, k, 21), toy_x(t_tok, k, 22));
+        let (sa, sb) = (share_input(&xa, &SeedSource::OsEntropy), share_input(&xb, &SeedSource::OsEntropy));
+        let (m0, _) = cust[0].offline(&pubm, &hint, t_tok).unwrap().mask(&sa.call, &sa.shares[0]);
+        let (m1, _) = cust[1].offline(&pubm, &hint, t_tok).unwrap().mask(&sb.call, &sb.shares[1]);
+        let (m2, _) = cust[2].offline(&pubm, &hint, t_tok).unwrap().mask(&sb.call, &sb.shares[2]);
+        let y = miner_product([&m0.data, &m1.data, &m2.data], t_tok, &hint.w);
+        let p = [key.partial(&m0).unwrap(), key.partial(&m1).unwrap(), key.partial(&m2).unwrap()];
+        assert_eq!(key.settle([&p[0], &p[1], &p[2]], y, t_tok).err(), Some(LpnReject::Call));
     }
 
     /// Deployed `(dual floor, t)` per Bonsai `K`, pinned to `spikes/lpn_mask_estimate.py` and `lean/Hfhss/LpnMask.lean`.
@@ -825,7 +892,7 @@ mod tests {
         let hint = LpnWeightHint::precompute(&pubm, toy_weight(params.k, 128, 11)).unwrap();
         let c = LpnCustodian::new(1, &SeedSource::FixedForBenchmark(seed));
         let off = c.offline(&pubm, &hint, rows).unwrap();
-        let (msg, _) = off.mask(&vec![0u32; rows * params.k]); // known plaintext `X = 0`: the message is the mask
+        let (msg, _) = off.mask(&[0u8; 32], &vec![0u32; rows * params.k]); // known plaintext `X = 0`: the message is the mask
         (pubm, msg.data.chunks(params.k).map(|r| r.iter().map(|&v| v as u64).collect()).collect())
     }
 
@@ -950,8 +1017,8 @@ mod tests {
         let hint = LpnWeightHint::precompute(&pubm, toy_weight(256, 32, 6)).unwrap();
         let c = LpnCustodian::new(0, &SeedSource::FixedForBenchmark(b"lpn-fresh"));
         let x = vec![0u32; 256];
-        let (m1, _) = c.offline(&pubm, &hint, 1).unwrap().mask(&x);
-        let (m2, _) = c.offline(&pubm, &hint, 1).unwrap().mask(&x);
+        let (m1, _) = c.offline(&pubm, &hint, 1).unwrap().mask(&[0u8; 32], &x);
+        let (m2, _) = c.offline(&pubm, &hint, 1).unwrap().mask(&[0u8; 32], &x);
         assert_eq!((m1.batch, m2.batch), (0, 1));
         assert!(m1.data.iter().zip(&m2.data).filter(|(a, b)| a == b).count() <= 1);
     }
