@@ -402,6 +402,7 @@ fn bench_main(args: &[String]) -> Result<(), String> {
         route_check = format!("{{\"tokens\":{},\"same_set\":{agree},\"differ_within_1e-3_gap\":{close}}}", t.min(stock.len()));
         eprintln!("route check vs the stock router: {route_check}");
     }
+    drop(w); // the custodians load their own copy; the client keeps only the reference
     let mut rows = Vec::new();
     for name in names.split(',') {
         strategy(name)?;
