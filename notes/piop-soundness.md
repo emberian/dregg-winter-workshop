@@ -144,9 +144,14 @@ soundness is a separate theorem, and the composition is a corollary.
    with deferred columns are `pubWith`'s without (`colTab_deferred`, from distinct table and
    column names, `names_of_validate`); a list `deferredOk` rejects gives no accepting run. No
    inhabitation lemma for a deferred run yet (the KAT has accepting deferred cases).
-2. **KAT gaps**: no deferred columns (`verify_deferring` with a nonempty list) and no LinMem
-   fixture (the `umem_rw` witness builder lives in `tests/dfa_and_umem.rs`); `ZeroDenominator`
-   never exercised.
+2. **KAT gaps.** Deferred columns and LinMem are now in the KAT (025365d: `box_deferred` honest
+   and tampered, `box_deferred_order`, `box_deferred_committed`, `box_deferred_other`, `umem`,
+   `umem_time_travel`, `umem_bad_final`); the Lean `initState` binds the deferred list as
+   `bind_statement` does. `ZeroDenominator` is not reachable from an honest or tampered proof
+   of an existing witness (the balance check sees true roots unless the leaf evaluations are
+   forged after `mu`, which needs a prover that re-derives the transcript); `balance_zero_root`
+   checks the Lean branch only. A forging prover in the Rust test (fake leaf tree with a zero
+   denominator, evaluations chosen after `mu`) would make it differential.
 3. **Hiding mode** (`verify_zk`, `crates/dsig-piop/src/zk.rs` as of 3aebd95): not started in Lean;
    design below ("The hiding mode"). Another workstream is changing `zk.rs` (WHIR fold plans,
    paired openings): model it at HEAD and announce on the bus before relying on it.
