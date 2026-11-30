@@ -297,7 +297,10 @@ fn powers<R: LabRing>(x: &R) -> Vec<R> {
 
 /// `sum_i x^i l_i` over the blocks of a padded linear form.
 fn fold_linear<R: LabRing>(l: &[R], bw: usize, x_pow: &[R]) -> Vec<R> {
-    par::map_range(bw, 64, |k| (0..R::ARITY).fold(R::zero(), |acc, a| acc.add(&l[a * bw + k].mul(&x_pow[a]))))
+    par::map_range(bw, 64, |k| {
+        let col: Vec<R> = (0..R::ARITY).map(|a| l[a * bw + k]).collect();
+        R::dot(&col, &x_pow[..R::ARITY])
+    })
 }
 
 fn fold_rhs<R: LabRing>(rhs: &R, cross: &[R], x_pow: &[R]) -> R {
@@ -315,8 +318,12 @@ fn fold_rhs<R: LabRing>(rhs: &R, cross: &[R], x_pow: &[R]) -> R {
 }
 
 fn fold_commitments<R: LabRing>(blocks: &[Commit<R>], x_pow: &[R]) -> Commit<R> {
+    let pows: Vec<R> = (0..blocks.len()).map(|b| x_pow[R::ARITY - 1 - b]).collect();
     (0..R::RANK)
-        .map(|r| blocks.iter().enumerate().fold(R::zero(), |acc, (b, t)| acc.add(&t[r].mul(&x_pow[R::ARITY - 1 - b]))))
+        .map(|r| {
+            let col: Vec<R> = blocks.iter().map(|t| t[r]).collect();
+            R::dot(&col, &pows)
+        })
         .collect()
 }
 
@@ -331,7 +338,8 @@ fn batch_into_lane<R: LabRing>(crs: &Crs<R>, lf: &[R], rhs_f: R, t_z: &Commit<R>
         cur = cur.mul(alpha);
     }
     let base: Vec<R> = par::map_range(lf.len(), 64, |p| {
-        (0..R::RANK).fold(lf[p], |acc, r| acc.add(&crs.mats[r][p].mul(&a_pows[r])))
+        let col: Vec<R> = (0..R::RANK).map(|r| crs.mats[r][p]).collect();
+        lf[p].add(&R::dot(&col, &a_pows))
     });
     let radix: Vec<Fp> = (0..R::LIMBS).map(|m| Fp::new(1u64 << (R::DIGIT_BITS as usize * m))).collect();
     let mut out = Vec::with_capacity(lf.len() * R::LIMBS);
@@ -427,8 +435,10 @@ pub fn prove<R: LabRing>(crs: &Crs<R>, tr: &mut Transcript, committed: Committed
         absorb_cross(tr, &cross);
         let x = R::fold_challenge(tr, &round_label(rnd, 0));
         let x_pow = powers(&x);
+        let z_pows: Vec<R> = (0..R::ARITY).map(|b| x_pow[R::ARITY - 1 - b]).collect();
         let z: Vec<R> = par::map_range(bw, 64, |j| {
-            (0..R::ARITY).fold(R::zero(), |acc, b| acc.add(&u[b * bw + j].mul(&x_pow[R::ARITY - 1 - b])))
+            let col: Vec<R> = (0..R::ARITY).map(|b| u[b * bw + j]).collect();
+            R::dot(&col, &z_pows)
         });
         let lf: Vec<Vec<R>> = lanes.iter().map(|l| fold_linear(l, bw, &x_pow)).collect();
         let rhs_f: Vec<R> = rhs.iter().zip(&cross).map(|(r, c)| fold_rhs(r, c, &x_pow)).collect();
