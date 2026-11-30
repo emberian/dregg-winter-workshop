@@ -20,6 +20,12 @@ mask `r = w - h`, `w ∈ [0, 2^K)`, `h = 2^(s-1)`, `d = 2^s = 2 h`, and its quot
    `min(|x - x'|, 2^K) / 2^K < 2^(vb + 1 - K)`. `opening_stat_dist_deployed`: at the deployed `K = 119` and `vb ≤ 48`
    that is below `2^-70`, i.e. `2^70 · l1 < 2 · 2^K`.
 
+7. **CRT gap** (`crt_gap`): an integer in `(-M/2, M/2)` that is `0` modulo `p61` and `δ ≠ 0` modulo `m61`,
+   `|δ| ≤ 4`, is at least `2^119` in size (eight kernel-checked constants).
+8. **Range check** (`range_rns_sound`, `Party::range_check_rns`): if the output of the truncation of `w + 2^k` by
+   `2^k` (`k ≥ 3`) is in `{0, …, 3}` modulo both primes, the two residues name the same integer, the output is that
+   integer, and `w` is congruent modulo `M` to an integer in `[-3 · 2^k + 3, 4 · 2^k)`, for any `w`.
+
 Every statement is over `Int` with `d`, `h`, `K`, `vb` as parameters; `p61`, `m61` are the deployed primes.
 -/
 
@@ -54,6 +60,11 @@ theorem dvd_sub_of_emod_eq {v w p : Int} (h : v % p = w % p) : p ∣ v - w := by
   have h1 := Int.mul_ediv_add_emod v p
   have h2 := Int.mul_ediv_add_emod w p
   rw [Int.mul_sub]; omega
+
+theorem emod_eq_of_dvd_sub {a b m : Int} (h : m ∣ a - b) : a % m = b % m := by
+  obtain ⟨t, ht⟩ := h
+  have e : a = b + m * t := by omega
+  rw [e, Int.add_mul_emod_self_left]
 
 theorem two_pow_mono (m n : Nat) (h : m ≤ n) : (2 : Int) ^ m ≤ 2 ^ n := by
   have := Nat.pow_le_pow_right (n := 2) (by decide) h
@@ -255,6 +266,139 @@ theorem opening_stat_dist_attained (vb K : Nat) (h c lo : Int) (n : Nat) (hvbK :
     rw [Int.natCast_pow]; exact two_pow_mono _ _ hvbK
   rw [l1_shift _ _ lo (2 ^ K) n ⟨by omega, by omega⟩ ⟨by omega, hhi⟩]
   split <;> omega
+
+/-! ## Range check over both planes (`Party::range_check_rns`) -/
+
+/-- **CRT gap.** An integer in `(-M/2, M/2)` that is `0` modulo `p61` and `δ ≠ 0` modulo `m61`, `|δ| ≤ 4`, has
+    size at least `2^119`: the per-plane values of a two-plane polynomial check with roots in `{0, …, 4}` can disagree
+    only on huge integers. -/
+theorem crt_gap (z δ : Int) (hδ : -4 ≤ δ ∧ δ ≤ 4 ∧ δ ≠ 0) (hp : z % p61 = 0) (hm : z % m61 = δ % m61)
+    (hz : -M < 2 * z ∧ 2 * z < M) : 2 ^ 119 ≤ z ∨ z ≤ -2 ^ 119 := by
+  have : δ = -4 ∨ δ = -3 ∨ δ = -2 ∨ δ = -1 ∨ δ = 1 ∨ δ = 2 ∨ δ = 3 ∨ δ = 4 := by omega
+  rcases this with hd | hd | hd | hd | hd | hd | hd | hd
+  · subst hd
+    have hc : (2213588141509953646993594544714247531 : Int) % p61 = 0 ∧ (2213588141509953646993594544714247531 : Int) % m61 = (-4 : Int) % m61 ∧
+        -M < 2 * (2213588141509953646993594544714247531 : Int) ∧ 2 * (2213588141509953646993594544714247531 : Int) < M := by decide
+    have := opening_determines z (2213588141509953646993594544714247531) hz ⟨hc.2.2.1, hc.2.2.2⟩ (by rw [hp, hc.1]) (by rw [hm, hc.2.1])
+    subst this; decide
+  · subst hd
+    have hc : (-2296339100071073417708553093212138991 : Int) % p61 = 0 ∧ (-2296339100071073417708553093212138991 : Int) % m61 = (-3 : Int) % m61 ∧
+        -M < 2 * (-2296339100071073417708553093212138991 : Int) ∧ 2 * (-2296339100071073417708553093212138991 : Int) < M := by decide
+    have := opening_determines z (-2296339100071073417708553093212138991) hz ⟨hc.2.2.1, hc.2.2.2⟩ (by rw [hp, hc.1]) (by rw [hm, hc.2.1])
+    subst this; decide
+  · subst hd
+    have hc : (-1530892733380715611805702062141425994 : Int) % p61 = 0 ∧ (-1530892733380715611805702062141425994 : Int) % m61 = (-2 : Int) % m61 ∧
+        -M < 2 * (-1530892733380715611805702062141425994 : Int) ∧ 2 * (-1530892733380715611805702062141425994 : Int) < M := by decide
+    have := opening_determines z (-1530892733380715611805702062141425994) hz ⟨hc.2.2.1, hc.2.2.2⟩ (by rw [hp, hc.1]) (by rw [hm, hc.2.1])
+    subst this; decide
+  · subst hd
+    have hc : (-765446366690357805902851031070712997 : Int) % p61 = 0 ∧ (-765446366690357805902851031070712997 : Int) % m61 = (-1 : Int) % m61 ∧
+        -M < 2 * (-765446366690357805902851031070712997 : Int) ∧ 2 * (-765446366690357805902851031070712997 : Int) < M := by decide
+    have := opening_determines z (-765446366690357805902851031070712997) hz ⟨hc.2.2.1, hc.2.2.2⟩ (by rw [hp, hc.1]) (by rw [hm, hc.2.1])
+    subst this; decide
+  · subst hd
+    have hc : (765446366690357805902851031070712997 : Int) % p61 = 0 ∧ (765446366690357805902851031070712997 : Int) % m61 = (1 : Int) % m61 ∧
+        -M < 2 * (765446366690357805902851031070712997 : Int) ∧ 2 * (765446366690357805902851031070712997 : Int) < M := by decide
+    have := opening_determines z (765446366690357805902851031070712997) hz ⟨hc.2.2.1, hc.2.2.2⟩ (by rw [hp, hc.1]) (by rw [hm, hc.2.1])
+    subst this; decide
+  · subst hd
+    have hc : (1530892733380715611805702062141425994 : Int) % p61 = 0 ∧ (1530892733380715611805702062141425994 : Int) % m61 = (2 : Int) % m61 ∧
+        -M < 2 * (1530892733380715611805702062141425994 : Int) ∧ 2 * (1530892733380715611805702062141425994 : Int) < M := by decide
+    have := opening_determines z (1530892733380715611805702062141425994) hz ⟨hc.2.2.1, hc.2.2.2⟩ (by rw [hp, hc.1]) (by rw [hm, hc.2.1])
+    subst this; decide
+  · subst hd
+    have hc : (2296339100071073417708553093212138991 : Int) % p61 = 0 ∧ (2296339100071073417708553093212138991 : Int) % m61 = (3 : Int) % m61 ∧
+        -M < 2 * (2296339100071073417708553093212138991 : Int) ∧ 2 * (2296339100071073417708553093212138991 : Int) < M := by decide
+    have := opening_determines z (2296339100071073417708553093212138991) hz ⟨hc.2.2.1, hc.2.2.2⟩ (by rw [hp, hc.1]) (by rw [hm, hc.2.1])
+    subst this; decide
+  · subst hd
+    have hc : (-2213588141509953646993594544714247531 : Int) % p61 = 0 ∧ (-2213588141509953646993594544714247531 : Int) % m61 = (4 : Int) % m61 ∧
+        -M < 2 * (-2213588141509953646993594544714247531 : Int) ∧ 2 * (-2213588141509953646993594544714247531 : Int) < M := by decide
+    have := opening_determines z (-2213588141509953646993594544714247531) hz ⟨hc.2.2.1, hc.2.2.2⟩ (by rw [hp, hc.1]) (by rw [hm, hc.2.1])
+    subst this; decide
+
+/-- **Range check soundness.** `d = 2h = 2^k` with `k ≥ 3`; masks `r_i = w_i - h` from words `w_i ∈ [0, 2^119)`;
+    `xhat` is the centered lift of the opening of `w + d + Σ r_i` (`xhat ≡ w + d + Σ r_i (mod M)`); the output
+    `y = ⌊(xhat + h)/d⌋ - Σ ⌊w_i / d⌋` is `i` modulo `p61` and `i'` modulo `m61` for `i, i' ∈ {0, …, 3}`. Then
+    `i = i'`, `y = i`, and `w` is congruent modulo `M` to an integer in `[-3 d + 3, 4 d)`. No assumption on `w`. -/
+theorem range_rns_sound (k : Nat) (hk : 3 ≤ k) (h w xhat w₁ w₂ w₃ i i' : Int) (hh : h = 2 ^ (k - 1))
+    (hw₁ : 0 ≤ w₁ ∧ w₁ < 2 ^ 119) (hw₂ : 0 ≤ w₂ ∧ w₂ < 2 ^ 119) (hw₃ : 0 ≤ w₃ ∧ w₃ < 2 ^ 119)
+    (hx : -M < 2 * xhat ∧ 2 * xhat ≤ M) (hmod : M ∣ xhat - (w + 2 * h + (w₁ - h) + (w₂ - h) + (w₃ - h)))
+    (hi : 0 ≤ i ∧ i ≤ 3) (hi' : 0 ≤ i' ∧ i' ≤ 3)
+    (hyp : ((xhat + h) / (2 * h) - (w₁ / (2 * h) + w₂ / (2 * h) + w₃ / (2 * h))) % p61 = i % p61)
+    (hyq : ((xhat + h) / (2 * h) - (w₁ / (2 * h) + w₂ / (2 * h) + w₃ / (2 * h))) % m61 = i' % m61) :
+    i = i' ∧ ∃ w', M ∣ w - w' ∧ -3 * (2 * h) + 3 ≤ w' ∧ w' < 4 * (2 * h) := by
+  have h4 : (4 : Int) ≤ h := by
+    have := two_pow_mono 2 (k - 1) (by omega); simp at this; omega
+  have hd : 0 < 2 * h := by omega
+  have hM : M = p61 * m61 := rfl
+  have hMv : (2 : Int) ^ 121 < M ∧ M < 2 ^ 122 := by decide
+  -- Size of y: |⌊(xhat + h)/d⌋| ≤ M / 8 + 1 and 0 ≤ Σ ⌊w_i / d⌋ < 3 · 2^119 / 8.
+  obtain ⟨y, hy⟩ : ∃ y, y = (xhat + h) / (2 * h) - (w₁ / (2 * h) + w₂ / (2 * h) + w₃ / (2 * h)) := ⟨_, rfl⟩
+  rw [← hy] at hyp hyq
+  have l := Int.mul_ediv_self_le (x := xhat + h) (k := 2 * h) (by omega)
+  have u := Int.lt_mul_ediv_self_add (x := xhat + h) hd
+  have q₁ := pair_mask_parts h w₁ (by omega) hw₁.1
+  have q₂ := pair_mask_parts h w₂ (by omega) hw₂.1
+  have q₃ := pair_mask_parts h w₃ (by omega) hw₃.1
+  simp only at q₁ q₂ q₃
+  obtain ⟨c, hc⟩ : ∃ c, c = (xhat + h) / (2 * h) := ⟨_, rfl⟩
+  rw [← hc] at hy l u
+  have b8 : 8 * c ≤ M / 2 + 8 ∧ -(M / 2) - 8 ≤ 8 * c := by
+    constructor
+    · rcases Int.lt_or_le c 1 with hc1 | hc1
+      · omega
+      · have m1 : 8 * (c - 1) ≤ 2 * h * (c - 1) := Int.mul_le_mul_of_nonneg_right (by omega) (by omega)
+        have e : 2 * h * (c - 1) = 2 * h * c - 2 * h := by rw [Int.mul_sub, Int.mul_one]
+        omega
+    · rcases Int.lt_or_le c 0 with hc1 | hc1
+      · have m1 : 2 * h * (c + 1) ≤ 8 * (c + 1) := Int.mul_le_mul_of_nonpos_right (by omega) (by omega)
+        have e : 2 * h * (c + 1) = 2 * h * c + 2 * h := by rw [Int.mul_add, Int.mul_one]
+        omega
+      · omega
+  have bq : ∀ wj : Int, 0 ≤ wj ∧ wj < 2 ^ 119 → 8 * (wj / (2 * h)) < 2 ^ 119 ∧ 0 ≤ wj / (2 * h) := by
+    intro wj hwj
+    have p := pair_mask_parts h wj (by omega) hwj.1
+    simp only at p
+    refine ⟨?_, p.2.2.1⟩
+    have : 8 * (wj / (2 * h)) ≤ 2 * h * (wj / (2 * h)) := Int.mul_le_mul_of_nonneg_right (by omega) p.2.2.1
+    omega
+  have e₁ := bq w₁ hw₁
+  have e₂ := bq w₂ hw₂
+  have e₃ := bq w₃ hw₃
+  -- So |y| < 2^119 - 4, and the CRT gap forces i = i'.
+  have hys : -M < 2 * (y - i) ∧ 2 * (y - i) < M := by omega
+  have hii : i = i' := by
+    by_cases hne : i = i'
+    · exact hne
+    exfalso
+    have hzp : (y - i) % p61 = 0 := by
+      have := dvd_sub_of_emod_eq hyp
+      exact Int.emod_eq_zero_of_dvd this
+    have hzm : (y - i) % m61 = (i' - i) % m61 := by
+      have hd' : m61 ∣ (y - i) - (i' - i) := by
+        have := dvd_sub_of_emod_eq hyq
+        have e : (y - i) - (i' - i) = y - i' := by omega
+        rw [e]; exact this
+      exact emod_eq_of_dvd_sub hd'
+    rcases crt_gap (y - i) (i' - i) (by omega) hzp hzm hys with hg | hg <;> omega
+  refine ⟨hii, ?_⟩
+  -- y = i: both residues agree, and y is small.
+  have hyi : y = i := by
+    have hzp : (y - i) % p61 = 0 := Int.emod_eq_zero_of_dvd (dvd_sub_of_emod_eq hyp)
+    have hzm : (y - i) % m61 = 0 := by subst hii; exact Int.emod_eq_zero_of_dvd (dvd_sub_of_emod_eq hyq)
+    have := opening_determines (y - i) 0 hys (by decide) (by rw [hzp]; decide) (by rw [hzm]; decide)
+    omega
+  -- w' := xhat - d - Σ r_i lies in [-3 d + 3, 4 d).
+  have hcs : 2 * h * c = 2 * h * i + (2 * h * (w₁ / (2 * h)) + 2 * h * (w₂ / (2 * h)) + 2 * h * (w₃ / (2 * h))) := by
+    rw [show c = i + (w₁ / (2 * h) + w₂ / (2 * h) + w₃ / (2 * h)) by omega, Int.mul_add, Int.mul_add, Int.mul_add]
+  have hib : 0 ≤ 2 * h * i ∧ 2 * h * i ≤ 2 * h * 3 :=
+    ⟨Int.mul_nonneg (by omega) hi.1, Int.mul_le_mul_of_nonneg_left hi.2 (by omega)⟩
+  refine ⟨xhat - 2 * h - (w₁ - h) - (w₂ - h) - (w₃ - h), ?_, ?_, ?_⟩
+  · obtain ⟨c, hc⟩ := hmod
+    exact ⟨-c, by rw [Int.mul_neg]; omega⟩
+  · omega
+  · omega
 
 end RnsTruncation
 end Hfhss
