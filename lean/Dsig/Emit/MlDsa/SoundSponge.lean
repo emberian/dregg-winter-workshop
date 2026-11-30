@@ -20,9 +20,10 @@ set_option autoImplicit false
 def kinState (pub wit : TableAssignment) (p : Nat) : Array UInt64 :=
   ofBits fun n => decide (rowZ (d := mlDsa65Descriptor) pub wit kinTable (2048 * p + n) "bit" = 1)
 
-/-- **The Keccak relation of the `keccak24` call** `mldsa_perm` (the obligation `prove_zk` returns
-    and a Keccak-GKR proof discharges): output bit `n < 1600` of each of the eight permutations is
-    bit `n` of Keccak-f[1600] of its input bits. The ideal check of `dsig-piop`
+/-- **The Keccak relation of the base descriptor's `keccak24` call** `mldsa_perm`: output bit
+    `n < 1600` of each of the eight permutations is bit `n` of Keccak-f[1600] of its input bits.
+    For the pinned descriptor `mlDsa65DescriptorK` it follows from `Sat`
+    (`Dsig.Emit.MlDsa.KF.keccakPermutationRelation_of_sat`). The ideal check of `dsig-piop`
     (`IdealOracle::keccak_relation`) also requires the bits `1600 ..` of each instance to be `0`,
     so it implies this relation. -/
 def KeccakPermutationRelation (pub wit : TableAssignment) : Prop :=

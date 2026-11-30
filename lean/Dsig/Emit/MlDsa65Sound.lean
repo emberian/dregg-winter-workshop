@@ -333,7 +333,8 @@ theorem w1Encode_congr (f g : Nat → Nat → Nat) (h : ∀ r j, r < kRows → j
       `kf` tables compute the permutations.
     * `hA`, `hT`, `hmu`: the public columns `m.pub` and `kin.mub` hold `A_hat`, `t1` and the bits
       of `mu`. In `mldsa65_circuit.rs` the verifier builds those columns itself
-      (`MlDsaCircuit::public_inputs`) from a `Statement` computed natively from the public key:
+      (`MlDsaCircuit::public_inputs`) from a `Statement`; `MlDsaCircuit::verify_message` computes
+      it natively from the public key and message, `MlDsaCircuit::verify` takes it as given:
       `Statement::new` decodes `t1` and computes `A_hat = ExpandA(rho)` (`mldsa65::expand_a_hat`),
       `Statement::for_message` computes `mu = H(H(pk, 64) || M', 64)`, `Statement::with_a_hat`
       refuses a supplied `A_hat` that is not `ExpandA(rho)`, and `MlDsaCircuit::verify` refuses

@@ -18,9 +18,10 @@ set_option autoImplicit false
 /-- **Soundness of `mldsa65_verify`, with the extracted signature.** A satisfying assignment whose
 public columns hold `A_hat`, `t1` and `mu` carries a signature `(ctildeOf, zOf, hintOf)` that
 ML-DSA-65 verification (`verifyDecoded 1`, Algorithm 8 with SampleInBall read from the first
-SHAKE256 block) accepts. `A_hat = ExpandA(rho)` and `mu = H(H(pk) || M')` are recomputed from
-the public key and message by the Rust verifier (`Statement::new`, `Statement::for_message` in
-`crates/dsig-realcrypto/src/mldsa65_circuit.rs`). -/
+SHAKE256 block) accepts. The public columns are whatever the verifier sets: in
+`crates/dsig-realcrypto/src/mldsa65_circuit.rs`, `MlDsaCircuit::verify_message` computes
+`A_hat = ExpandA(rho)`, `t1` and `mu = H(H(pk) || M')` from the public key and message
+(`Statement::for_message`), while `MlDsaCircuit::verify` takes a `Statement` as given. -/
 theorem mlDsa65K_sound_witness {pub wit : TableAssignment} (hsat : Sat mlDsa65DescriptorK pub wit)
     (aHat : Nat → Nat → Nat → Nat) (t1 : Nat → Nat → Nat) (mu : List UInt8)
     (hA : PublicAHat pub aHat) (hT : PublicT1 pub t1) (hmu : PublicMu pub mu) :

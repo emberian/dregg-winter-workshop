@@ -30,9 +30,11 @@ Each line names what exists today and what the target is. "Target" means not bui
   composed from those coprocessors on one commitment.
 - **Passkeys.** WebAuthn assertion verification is being built in panzk (`panzk-passkey`).
   Target: run its SHA-256 and P-256 steps on these coprocessors.
-- **ML-DSA.** FIPS 204 ML-DSA-65 reference and circuit. Its Keccak permutations are an undischarged
-  obligation, and `crates/dsig-realcrypto/tests/attack_mldsa65_forgery.rs` is a keyless forgery that `verify_zk` accepts
-  today. Target: discharge `KeccakPermutationRelation` with a Keccak-GKR proof over the same bits.
+- **ML-DSA.** FIPS 204 ML-DSA-65 reference and circuit. Its eight Keccak-f permutations are tables
+  of the pinned descriptor (`lean/Dsig/Emit/MlDsa/KeccakF.lean`), so `Sat` is the whole relation and
+  `mlDsa65K_sound_witness` (`lean/Dsig/Emit/MlDsa65KSound.lean`) has no Keccak hypothesis; the keyless
+  forgery in `crates/dsig-realcrypto/tests/attack_mldsa65_forgery.rs` is now rejected. SampleInBall
+  reads one SHAKE256 block, and the PIOP's own soundness is not a Lean theorem.
 - **Post-quantum signature aggregation.** `dsig-agg` has byte-exact leanSPHINCS / leanXMSS
   verification and a Keccak-GKR-wired aggregate; `dsig-compress` wraps its bit-table opening in an
   Akita/LaBRADOR lattice proof ([`notes/compress.md`](notes/compress.md)).
