@@ -35,7 +35,7 @@ Departures from Gemini's sketch, and why:
 | `crt_gap` | an integer in `(-M/2, M/2)` that is `0` mod `p61` and `delta != 0` mod `m61`, `|delta| <= 4`, has size `>= 2^119` |
 | `range_rns_sound` | `range_check_rns` accepting forces the output to be one integer in `{0..3}` and `w` congruent mod `M` to an integer in `[-3 2^k + 3, 4 2^k)`, for any `w` |
 
-The privacy statement is about the opening of one gate. A custodian's view also contains its own shares of the output, which are functions of its masks and the opening; the joint view adds nothing beyond `xhat` (the remainder of `x + R` modulo `2^s` is uniform because the missing `rho` covers a full residue system). That argument is on paper, not in Lean.
+The privacy statement covers a custodian's whole view of one gate. The dealer `d` receives nothing. An evaluator receives the dealer's padded hand-over and the other evaluator's half (uniform pads and masked values whose sum is `xhat`), and computes its output shares from `xhat` and its own seeds (`cpub` from `xhat`, the `q_ab` from its seeds). So its view is a function of its seeds and `xhat`, and `opening_stat_dist` bounds it. Composition across gates is the usual one: each later opening is masked by fresh pair masks.
 
 ## 3. Malicious security
 
@@ -55,6 +55,8 @@ The privacy statement is about the opening of one gate. A custodian's view also 
 | `trunc_v` (bit-dealt `trunc_x` + its range check, today's default) | `9,976.4` | 6 | most of it |
 | `trunc_x` alone (range check off) | `4,920.2` | 3 | |
 
+The unit most of the block is made of, a Beaver product followed by a truncation (`product_then_truncation_cost_per_element`, 1000 elements, `vb = 40`, `s = 10`, at 05d1259): `mul` + `trunc_v` `10,096.5` bytes and 8 rounds per element; `mul_map2` + `trunc_rns` `320.2` bytes and 4 rounds (`31.5x` fewer bytes). The two-plane product itself costs about twice the one-plane product (`~240` against `~120` bytes), as expected.
+
 Protocol ideal of `trunc_rns`: 10 words per element (dealer hand-over: value and MAC share to `a`, value to `b`, in each plane; the evaluators' halves, one per plane each way), 80 bytes; the measured `80.1` is that plus the flush digests. Gemini's `16 B` per element assumes a replicated sharing in which each component of `xhat` is already held by two custodians and no MAC is sent; with this path's 3-way additive MAC'd shares the dealer's share has to be handed over. A replicated layout would bring the opening to about 4 words.
 
 ## 5. Amdahl decomposition of the 48-token Bonsai baseline (from the existing run, not a new measurement)
@@ -67,7 +69,7 @@ Gemini's `3.93 MB` counts only `5,120` `down_proj` truncations per token (`245,7
 
 `trunc_rns` needs its input in both planes, and nothing lifts an `Fp61` value to `M` cheaply: a lift is itself the wrap computation the bit-dealt truncation pays for (pair masks inside `p61` are either wrapping or `2^-11`-private, Gemini's Version A/B). So the default needs the whole Mode A block in two planes:
 
-- every primitive over both planes: Beaver products with sacrifice, `mul_rows`, `to_pair`, `matmul_pair`, `gdn_forward_sub`, `auth3`, the client input mask, `open_to_client`, the output MACs (straight ports: `Z_M = F_p61 x F_m61`, a product tuple or MAC check is one per plane);
+- every primitive over both planes: Beaver products with sacrifice (`mul_map2` done, tested exact beyond `p61`, bad triple and wrong opening share rejected), `mul_rows`, `to_pair`, `matmul_pair`, `gdn_forward_sub`, `auth3`, the client input mask, `open_to_client`, the output MACs (straight ports: `Z_M = F_p61 x F_m61`, a product tuple or MAC check is one per plane);
 - the linear layers (ternary GEMM, Hadamard rotations, conv1d, dense `a`/`b`, row sums, column scales, the decay prefix sums) in the second field;
 - **splines**, which are the crux. A spline's output is a `DPF` payload evaluation; it must come out in both planes. Two ways:
   1. the bit-dealt spline over both planes: the 61 mask bits and the payload dealt in both planes, binding checks per plane, and the output's planes bound together by a `range_check_rns` on the output. Estimated `~12 KB` per gate against `6.2 KB` today (the bits are dealt twice);
@@ -79,5 +81,4 @@ Not done in this lane so far, each visibly open:
 - the two-plane pipeline and therefore any in-place measurement on the Bonsai block or on `sarvam_moe_3proc` (nothing outside the tests calls `trunc_rns`);
 - the two-plane spline (either option);
 - the `--trunc-bits` flag that would keep today's truncation for comparison;
-- the joint-view privacy argument in Lean (the per-opening bound is proved);
 - `sarvam_moe_3proc/gates.rs` relies on `trunc_v`'s error being in `{-1, 0, 1}` (its comparison reads `y_obs in {y, y - 1}`); `trunc_rns`'s error is in `(-2, 2)`, so that gate's argument has to be redone before it can switch.
