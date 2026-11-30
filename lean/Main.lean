@@ -8,6 +8,7 @@ import Dsig.ZkStripe.CallTree
 import Dsig.Emit.CertDescriptors
 import Dsig.Emit.NfaSpec
 import Dsig.Emit.DatalogDescriptor
+import Dsig.Horn.Emit
 import Dsig.Emit.FarkasSpec
 import Dsig.Emit.StratDescriptor
 import Dsig.Policy.AgentPolicy
@@ -218,6 +219,27 @@ private def emitDatalogSpec (spec out : System.FilePath) : IO UInt32 := do
       IO.println s!"{out}\tcbor_bytes={bytes.size}\tcbor_pin={pin}\tmanifest_pin={s.manifestPin}"
       return 0
 
+/-- `dsig-emit parity|ctl|ctl-nu SPEC OUT`: a Horn-layer spec (`Dsig.Horn.Emit.hornSpec`), compiled
+to the descriptor its soundness theorem names. Writes the descriptor to `OUT`, its manifest to
+`OUT.dlprog` and the parsed statement (with the subformula relations) to `OUT.horn`, and prints
+both pins. -/
+private def emitHornSpec (kind : String) (spec out : System.FilePath) : IO UInt32 := do
+  match Dsig.Horn.Emit.hornSpec kind (← IO.FS.readFile spec) with
+  | .error err =>
+    IO.eprintln s!"dsig-emit {kind}: {spec}: {err}"
+    return 1
+  | .ok a =>
+    match descriptorArtifact s!"{kind}_spec" a.descriptor with
+    | .error err =>
+      IO.eprintln s!"dsig-emit {kind}: {err}"
+      return 1
+    | .ok (bytes, pin) =>
+      IO.FS.writeBinFile out bytes
+      IO.FS.writeFile (out.toString ++ ".dlprog") a.spec.manifest
+      IO.FS.writeFile (out.toString ++ ".horn") (a.report ++ "\n")
+      IO.println s!"{out}\tcbor_bytes={bytes.size}\tcbor_pin={pin}\tmanifest_pin={a.spec.manifestPin}"
+      return 0
+
 /-- `dsig-emit farkas SPEC OUT`: compile the dimensions in a Farkas spec
 (`Dsig.Emit.Certs.parseFarkasSpec`) with `compileFarkasDescriptor`, write the descriptor to `OUT`,
 and print its size and pin. -/
@@ -285,6 +307,9 @@ def main (args : List String) : IO UInt32 := do
     return ← emitStratSpec spec out
   if let "policy" :: spec :: out :: _ := args then
     return ← emitPolicySpec spec out
+  if let kind :: spec :: out :: _ := args then
+    if ["parity", "ctl", "ctl-nu"].contains kind then
+      return ← emitHornSpec kind spec out
   let check := args.contains "--check"
   let root ← resolveRoot (args.filter (· != "--check"))
   match allArtifacts root with
