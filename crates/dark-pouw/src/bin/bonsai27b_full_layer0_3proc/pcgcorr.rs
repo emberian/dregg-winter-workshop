@@ -628,6 +628,10 @@ mod tests {
         assert_eq!(views[0], views[1]);
         let (a, b, c) = &views[0];
         assert!(a.iter().chain(b).chain(c).all(|&v| v <= 1));
-        assert!(a != b && b != c && a != c, "a mask was handed out twice");
+        // Every 61-bit mask handed out is distinct (a reused mask would repeat a chunk).
+        let chunks: Vec<&[u64]> = a.chunks_exact(61).chain(b.chunks_exact(61)).chain(c.chunks_exact(61)).collect();
+        assert_eq!(chunks.len(), 12);
+        let distinct: std::collections::BTreeSet<&[u64]> = chunks.iter().copied().collect();
+        assert_eq!(distinct.len(), 12, "a mask was handed out twice");
     }
 }
