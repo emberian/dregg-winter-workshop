@@ -16,7 +16,9 @@ use std::sync::OnceLock;
 use dsig_certs::atl_tropical::Edge;
 use dsig_certs::datalog::{self, Columns, DatalogCircuit, Fact};
 use dsig_certs::farkas_circuit::FarkasCircuit;
-use dsig_certs::horn::{self, CfgCertificate, CtlCertificate, ENode, EgraphCertificate, Kripke, NuCtlCertificate, build_gfp_witness};
+use dsig_certs::horn::{self, CfgCertificate, CtlCertificate, ENode, EgraphCertificate, Game, Kripke, NuCtlCertificate, ParityCertificate, build_gfp_witness};
+use dsig_certs::linear::{self, Firing, HeapCertificate, Instr, LinearCircuit, Mach, Row};
+use dsig_certs::lp_bound_circuit::{LpBoundCircuit, LpBoundStatement, LpBoundWitness};
 use dsig_certs::lrat_farkas::Inequality;
 use dsig_certs::nfa_absence::{NfaAbsenceCircuit, Trace, akia_class};
 use dsig_certs::regex::{ByteClasses, compile_search};
@@ -24,7 +26,7 @@ use dsig_certs::stratified::{self, StratCircuit};
 use dsig_certs::tropical_circuit::{TropicalAssignment, TropicalDualCircuit, TropicalStatement};
 use dsig_field::Fp;
 use dsig_field::rng::SplitMix64;
-use dsig_piop::Witness;
+use dsig_piop::{PiopDescriptor, Witness};
 
 use crate::{Breaks, Case, Cols, Entry, mutate};
 
@@ -50,6 +52,17 @@ circuit!(brackets: CfgCertificate = CfgCertificate::brackets());
 circuit!(ctl: CtlCertificate = CtlCertificate::ctl_fixture());
 circuit!(nu: NuCtlCertificate = NuCtlCertificate::nu_fixture());
 circuit!(ring: EgraphCertificate = EgraphCertificate::ring());
+circuit!(parity_d1: ParityCertificate = ParityCertificate::d1());
+circuit!(parity_d2: ParityCertificate = ParityCertificate::d2());
+circuit!(heap: HeapCertificate = HeapCertificate::fixture());
+circuit!(lin_cycle: LinearCircuit = LinearCircuit::load(
+    LIN_CYCLE_CBOR,
+    include_str!("../../dsig-certs/tests/kat/horn_linear_cycle.lprog"),
+    include_str!("../../dsig-certs/tests/kat/horn_linear_cycle.pins")
+)
+.expect("pinned horn_linear_cycle"));
+circuit!(lin_cycle_weak: PiopDescriptor = dsig_certs::pinned::load_user(LIN_WEAK_CBOR, &crate::unhex32(LIN_WEAK_PIN).expect("hex pin")).expect("pinned horn_linear_cycle_without_births"));
+circuit!(lp_bound: LpBoundCircuit = LpBoundCircuit::r16_v3());
 circuit!(gfp_tooth: DatalogCircuit = horn::load(GFP_TOOTH_CBOR, include_str!("../../dsig-certs/tests/kat/horn_ctl_lfp_rules_rank_free.dlprog"), GFP_TOOTH_PINS).expect("pinned horn_ctl_lfp_rules_rank_free"));
 
 // The Horn fixtures' bytes, each next to the descriptor pin `lean/scripts/HornFixtures.lean` wrote
@@ -64,14 +77,28 @@ const RING_CBOR: &[u8] = include_bytes!("../../dsig-certs/tests/kat/horn_egraph_
 const RING_PIN: &str = "110640554932a1aed8369a27e0ec79798655a71bd58cda8af649fbe78d6362f8";
 const GFP_TOOTH_CBOR: &[u8] = include_bytes!("../../dsig-certs/tests/kat/horn_ctl_lfp_rules_rank_free.dsig.cbor");
 const GFP_TOOTH_PIN: &str = "72d972fb4b1ec0966f07639ca84b7faea4fa091981b6eeeafe133eaa834ce978";
+const PARITY_D1_CBOR: &[u8] = include_bytes!("../../dsig-certs/tests/kat/horn_parity_d1.dsig.cbor");
+const PARITY_D1_PIN: &str = "9e36344facaefe5727eea0fcc8c49e65e1f000cf5ba2c2656e457c8bf3c84176";
+const PARITY_D2_CBOR: &[u8] = include_bytes!("../../dsig-certs/tests/kat/horn_parity_d2.dsig.cbor");
+const PARITY_D2_PIN: &str = "b5bf25fb472d8ae46202986871e233e8faaae0f27cb529f5c1a2584cc667ecd0";
+const HEAP_CBOR: &[u8] = include_bytes!("../../dsig-certs/tests/kat/horn_linear_heap.dsig.cbor");
+const HEAP_PIN: &str = "30a47ebd015cdbcaba51d0d26b77df361312661d6584bbcc9dd2c9240237861c";
+const LIN_CYCLE_CBOR: &[u8] = include_bytes!("../../dsig-certs/tests/kat/horn_linear_cycle.dsig.cbor");
+const LIN_CYCLE_PIN: &str = "ecb243a535ad4f76085e65e6a10ea6922e20d986a0ce7c03940e247adebd1408";
+const LIN_WEAK_CBOR: &[u8] = include_bytes!("../../dsig-certs/tests/kat/horn_linear_cycle_without_births.dsig.cbor");
+const LIN_WEAK_PIN: &str = "f8babc4923e47febba1df1152593d9667afd0444750c80527293d6aa900055d8";
 const GFP_TOOTH_PINS: &str = include_str!("../../dsig-certs/tests/kat/horn_ctl_lfp_rules_rank_free.pins");
 
 /// The descriptor of a Horn fixture, after checking it is the one pinned as `pin` in its `.pins`
 /// file (`pins`).
-fn horn_pinned(c: &'static DatalogCircuit, pin: &str, pins: &str) -> &'static dsig_piop::PiopDescriptor {
+fn horn_pinned(c: &'static DatalogCircuit, pin: &str, pins: &str) -> &'static PiopDescriptor {
+    fixture_pinned(c.descriptor(), pin, pins)
+}
+
+fn fixture_pinned(d: &'static PiopDescriptor, pin: &str, pins: &str) -> &'static PiopDescriptor {
     assert_eq!(pins.split_whitespace().next(), Some(pin), "pin constant differs from the .pins file");
-    assert_eq!(crate::hex(c.descriptor().pin()), pin, "the crate loaded other bytes");
-    c.descriptor()
+    assert_eq!(crate::hex(d.pin()), pin, "the crate loaded other bytes");
+    d
 }
 
 const AWS_CBOR: &[u8] = include_bytes!("../../dsig-certs/tests/kat/aws_access_key.dsig.cbor");
@@ -137,6 +164,42 @@ pub fn entries() -> Vec<Entry> {
             || horn_pinned(ring().circuit(), RING_PIN, include_str!("../../dsig-certs/tests/kat/horn_egraph_ring.pins")),
             ring_cases,
         ),
+        e(
+            "horn_parity_d1",
+            "crates/dsig-certs/tests/kat/horn_parity_d1.dsig.cbor",
+            PARITY_D1_CBOR,
+            || horn_pinned(parity_d1().circuit(), PARITY_D1_PIN, include_str!("../../dsig-certs/tests/kat/horn_parity_d1.pins")),
+            parity_d1_cases,
+        ),
+        e(
+            "horn_parity_d2",
+            "crates/dsig-certs/tests/kat/horn_parity_d2.dsig.cbor",
+            PARITY_D2_CBOR,
+            || horn_pinned(parity_d2().circuit(), PARITY_D2_PIN, include_str!("../../dsig-certs/tests/kat/horn_parity_d2.pins")),
+            parity_d2_cases,
+        ),
+        e(
+            "horn_linear_heap",
+            "crates/dsig-certs/tests/kat/horn_linear_heap.dsig.cbor",
+            HEAP_CBOR,
+            || fixture_pinned(heap().circuit().descriptor(), HEAP_PIN, include_str!("../../dsig-certs/tests/kat/horn_linear_heap.pins")),
+            heap_cases,
+        ),
+        e(
+            "horn_linear_cycle",
+            "crates/dsig-certs/tests/kat/horn_linear_cycle.dsig.cbor",
+            LIN_CYCLE_CBOR,
+            || fixture_pinned(lin_cycle().descriptor(), LIN_CYCLE_PIN, include_str!("../../dsig-certs/tests/kat/horn_linear_cycle.pins")),
+            lin_cycle_cases,
+        ),
+        e(
+            "horn_linear_cycle_without_births",
+            "crates/dsig-certs/tests/kat/horn_linear_cycle_without_births.dsig.cbor",
+            LIN_WEAK_CBOR,
+            || fixture_pinned(lin_cycle_weak(), LIN_WEAK_PIN, include_str!("../../dsig-certs/tests/kat/horn_linear_cycle_without_births.pins")),
+            lin_weak_cases,
+        ),
+        e("lp_bound_r16_v3", "crates/dsig-certs/descriptors/lp_bound_r16_v3.dsig.cbor", cbor(LpBoundR16V3), || lp_bound().descriptor(), lp_bound_cases),
     ]
 }
 
@@ -651,4 +714,186 @@ fn ring_cases() -> Vec<Case> {
     .chain(datalog_committed(&honest, 0))
     .chain([Case::honest(honest)])
     .collect()
+}
+
+// ---- parity games (`tests/horn.rs`) ----
+
+fn parity_d1_cases() -> Vec<Case> {
+    let cert = parity_d1();
+    let p = cert.circuit().program();
+    // Eve: 0 -> 1; 1 -> 0 or 2; 2 -> 2. Priority 2 at 1, 1 elsewhere: the 0-1 loop is fair, 2 is not.
+    let g = Game { eve: vec![true; 3], prio: vec![1, 2, 1], succs: vec![vec![1], vec![0, 2], vec![2]] };
+    let (edb, _) = cert.statement(&g, 3, 0).unwrap();
+    let honest = Cols::from_witness(&cert.witness(&g, 3, 0).expect("Eve wins from 0"));
+    let forged = p.fact("eve_wins", &[2]).unwrap();
+    let unfair = Game { eve: vec![true; 3], prio: vec![1, 1, 1], succs: g.succs.clone() };
+    let (unfair_edb, goal) = cert.statement(&unfair, 3, 0).unwrap();
+    vec![
+        // `parity_buchi_fair_loop`: the measure for position 0 with its goal moved to the losing 2,
+        restated(&honest, "forged_losing_position", Breaks::Constraint("logup:goal"), datalog::public_columns(p, &edb, &forged).unwrap()),
+        // and presented for the game where position 1 is no longer fair (its `pos` row differs).
+        restated(&honest, "transfer_to_unfair_game", Breaks::Constraint("gate:e_h2"), datalog::public_columns(p, &unfair_edb, &goal).unwrap()),
+        forged_body_multiplicity(&honest, 0),
+        Case::honest(honest),
+    ]
+}
+
+fn parity_d2_cases() -> Vec<Case> {
+    let cert = parity_d2();
+    let p = cert.circuit().program();
+    // `parity_d2_with_adam`: 0 (Eve, 3) -> 1 or 2; 1 (Adam, 4) -> 0; 2 (Eve, 1) -> 2; 3 (Adam, 1) -> 0 or 2.
+    let g = Game { eve: vec![true, false, true, false], prio: vec![3, 4, 1, 1], succs: vec![vec![1, 2], vec![0], vec![2], vec![0, 2]] };
+    let (edb, goal) = cert.statement(&g, 2, 0).unwrap();
+    let honest = Cols::from_witness(&cert.witness(&g, 2, 0).expect("Eve wins from 0"));
+    let forged = p.fact("eve_wins", &[3]).unwrap();
+    // Position 1 at priority 3: the play 0 1 0 1 … sees only 3, and Eve loses from 0.
+    let odd = Game { prio: vec![3, 3, 1, 1], eve: g.eve.clone(), succs: g.succs.clone() };
+    let (odd_edb, _) = cert.statement(&odd, 2, 0).unwrap();
+    vec![
+        // The measure for position 0 with its goal moved to Adam's losing position 3,
+        restated(&honest, "forged_losing_position", Breaks::Constraint("logup:goal"), datalog::public_columns(p, &edb, &forged).unwrap()),
+        // and presented for the game where Adam's position 1 has priority 3.
+        restated(&honest, "transfer_to_odd_loop", Breaks::Constraint("gate:e_h2"), datalog::public_columns(p, &odd_edb, &goal).unwrap()),
+        forged_body_multiplicity(&honest, 0),
+        Case::honest(honest),
+    ]
+}
+
+// ---- linear Horn clauses and the heap machine (`tests/linear_horn.rs`) ----
+
+/// `honest` with its public tables replaced by those of `(edb, init, fin)`.
+fn linear_restated(honest: &Cols, name: &'static str, breaks: Breaks, c: &LinearCircuit, edb: &[Fact], init: &[Fact], fin: &[Fact]) -> Case {
+    restated(honest, name, breaks, linear::public_columns(c.program(), edb, init, fin).unwrap())
+}
+
+/// `Dsig.Horn.Heap.safeProg`, `safeStart`, `safeEnd`.
+fn safe() -> (Vec<Instr>, Mach, Mach) {
+    (
+        vec![Instr::Alloc(0), Instr::Store(0, 1), Instr::Load(2, 0), Instr::Free(0), Instr::Halt],
+        Mach { pc: 0, regs: vec![0, 7, 0], heap: vec![None, None] },
+        Mach { pc: 4, regs: vec![0, 7, 7], heap: vec![None, None] },
+    )
+}
+
+fn heap_cases() -> Vec<Case> {
+    let cert = heap();
+    let c = cert.circuit();
+    let (prog, start, end) = safe();
+    let (firings, reached) = linear::heap_run(&prog, &start, 8).unwrap();
+    assert_eq!(reached, end);
+    let (edb, init, fin) = HeapCertificate::statement(&prog, &start, &end);
+    let honest = Cols::from_witness(&c.witness(&edb, &init, &fin, &firings).expect("the run replays"));
+    // `heap_proof_for_other_end_state_is_rejected`: the safe run presented with other end states
+    // and another program.
+    let (_, _, wrong_value) = HeapCertificate::statement(&prog, &start, &Mach { regs: vec![0, 7, 8], ..end.clone() });
+    let (_, _, leaked) = HeapCertificate::statement(&prog, &start, &Mach { heap: vec![Some(7), None], ..end.clone() });
+    let other_prog = vec![Instr::Alloc(0), Instr::Store(0, 1), Instr::Load(2, 0), Instr::Halt, Instr::Halt];
+    let (other_edb, _, _) = HeapCertificate::statement(&other_prog, &start, &end);
+    // `use_after_free_rows_reusing_a_freed_token_are_rejected`: allocate, free, then load from the
+    // freed cell by consuming the `pt(0, 0)` token `free` already consumed.
+    let uaf_prog = vec![Instr::Alloc(0), Instr::Free(0), Instr::Load(1, 0), Instr::Halt];
+    let uaf_start = Mach { pc: 0, regs: vec![0, 0], heap: vec![None] };
+    let rows = vec![
+        Row { firing: Firing { rule: 0, env: vec![0, 1, 0, 0, 0, 0, 0] }, births: vec![0, 0, 0] },
+        Row { firing: Firing { rule: 1, env: vec![1, 2, 0, 0, 0, 0, 0] }, births: vec![1, 1, 1] },
+        Row { firing: Firing { rule: 2, env: vec![2, 3, 1, 0, 0, 0, 0] }, births: vec![2, 0, 2, 1] },
+    ];
+    let halted = Mach { pc: 3, regs: vec![0, 0], heap: vec![Some(0)] };
+    let (uaf_edb, uaf_init, mut uaf_fin) = HeapCertificate::statement(&uaf_prog, &uaf_start, &halted);
+    uaf_fin.push(Fact { rel: 4, args: vec![0; 5] });
+    let uaf = c.witness_from_rows(&uaf_edb, &uaf_init, &uaf_fin, &rows, &[3, 3, 3, 3, 2]).unwrap();
+    vec![
+        linear_restated(&honest, "other_loaded_value", Breaks::Constraint("linmem:lin"), c, &edb, &init, &wrong_value),
+        linear_restated(&honest, "cell_still_allocated", Breaks::Constraint("linmem:lin"), c, &edb, &init, &leaked),
+        linear_restated(&honest, "program_without_free", Breaks::Constraint("logup:pers0"), c, &other_edb, &init, &fin),
+        case("use_after_free", Breaks::Constraint("linmem:lin"), uaf),
+        Case::honest(honest),
+    ]
+}
+
+/// The cycle program's facts: `a` (relation 1), `b` (2), `c` (3), arity 1.
+fn cyc(rel: u64) -> Fact {
+    Fact { rel, args: vec![0] }
+}
+
+/// `cycle_balances_without_births_and_is_rejected_with_them`: `a ⊸ b` then `b ⊸ a, c` from the
+/// empty state to `c`, step 0 consuming the `a` step 1 makes (birth 2). No run exists; pushes and
+/// pops balance.
+fn unborn_cycle(desc: &'static PiopDescriptor) -> Cols {
+    let p = lin_cycle().program();
+    let rows = vec![
+        Row { firing: Firing { rule: 0, env: vec![] }, births: vec![2] },
+        Row { firing: Firing { rule: 1, env: vec![] }, births: vec![1] },
+    ];
+    let fin = [cyc(3)];
+    let mut w = Witness::new(desc);
+    for (t, col, v) in linear::public_columns(p, &[], &[], &fin).unwrap().into_iter().chain(linear::assemble(p, &[], &rows, &[2]).unwrap()) {
+        w.set(&t, &col, v.into_iter().map(Fp::new).collect()).unwrap();
+    }
+    Cols::from_witness(&w)
+}
+
+fn lin_cycle_cases() -> Vec<Case> {
+    let c = lin_cycle();
+    // The real run from `a`: `a ⊸ b`, then `b ⊸ a, c`, ending with `a, c`.
+    let firings = [Firing { rule: 0, env: vec![] }, Firing { rule: 1, env: vec![] }];
+    let honest = Cols::from_witness(&c.witness(&[], &[cyc(1)], &[cyc(1), cyc(3)], &firings).expect("the run replays"));
+    vec![
+        // The cycle against the descriptor with births: the `born0` bound fails at step 0.
+        Case { name: "unborn_cycle", breaks: Breaks::Constraint("before:born0"), cols: unborn_cycle(c.descriptor()) },
+        // The run presented as ending with `c, c`: the bus pops a `c` nobody pushed.
+        linear_restated(&honest, "other_final_state", Breaks::Constraint("linmem:lin"), c, &[], &[cyc(1)], &[cyc(3), cyc(3)]),
+        Case::honest(honest),
+    ]
+}
+
+/// `horn_linear_cycle_without_births` is `horn_linear_cycle` without its birth bounds, a
+/// deliberately weakened descriptor (`LinearCircuit::load` refuses it). Its accepted case is the
+/// cycle that has no run, which `horn_linear_cycle/unborn_cycle` shows the real descriptor rejects;
+/// the bus and gates it keeps still refuse their forgeries.
+fn lin_weak_cases() -> Vec<Case> {
+    let accepted = unborn_cycle(lin_cycle_weak());
+    let p = lin_cycle().program();
+    vec![
+        // The same rows presented as ending with `a` instead of `c`.
+        restated(&accepted, "other_final_state", Breaks::Constraint("linmem:lin"), linear::public_columns(p, &[], &[], &[cyc(1)]).unwrap()),
+        // Step 0 also claims rule 1 (`b ⊸ a, c`), whose consumed slot must then hold a `b`; it
+        // holds the `a` rule 0 consumes.
+        mutate(&accepted, "two_rules_one_step", Breaks::Constraint("gate:g1_c0r"), |c| c.set("step", "r1", 0, Fp::new(1))),
+        Case { name: "cycle_accepted", breaks: Breaks::Nothing, cols: accepted },
+    ]
+}
+
+// ---- lp_bound_r16_v3 (`tests/lp_bound.rs`) ----
+
+/// `Dsig.Emit.Certs.lpBoundKatA` etc.: generators `g0` (cost 1) and `g1` (cost 3), a line `f`
+/// limited to 4, a load of 10 behind the line. Optimum `(4, 6, 4)`, cost 22.
+fn dispatch() -> (LpBoundStatement, LpBoundWitness) {
+    let a = vec![vec![-1, 0, 1], vec![0, -1, -1], vec![1, 0, 0], vec![-1, 0, 0], vec![0, 1, 0], vec![0, -1, 0], vec![0, 0, 1], vec![0, 0, -1]];
+    let s = LpBoundStatement { a, c: vec![1, 3, 0], claim: 22 };
+    let w = LpBoundWitness { b: vec![0, -10, 8, 0, 8, 0, 4, 4], y: vec![1, 3, 0, 0, 0, 0, 2, 0], y0: 1 };
+    (s, w)
+}
+
+fn lp_bound_cases() -> Vec<Case> {
+    let c = lp_bound();
+    let (s, w) = dispatch();
+    let mut flipped = w.clone();
+    flipped.y[6] = -2;
+    let high = LpBoundStatement { claim: 23, ..s.clone() };
+    let mut other_b = w.clone();
+    other_b.b[1] = -8;
+    let zero_s = LpBoundStatement { claim: 100, c: vec![0, 0, 0], ..s.clone() };
+    let zero_w = LpBoundWitness { y: vec![0; 8], y0: 0, ..w.clone() };
+    vec![
+        Case::honest(Cols::from_witness(&c.witness(&s, &w))),
+        // `lp_bound_flipped_dual_sign_rejected`: a negative row multiplier.
+        case("flipped_dual_sign", Breaks::Constraint("before:y_range"), c.witness(&s, &flipped)),
+        // `lp_bound_claim_above_optimum_rejected`: `yᵀb + 23 = 1 > 0`.
+        case("claim_above_optimum", Breaks::Constraint("before:fb_nonpositive"), c.witness(&high, &w)),
+        // `lp_bound_different_committed_b_rejected`: a load of 8, `yᵀb + 22 = 6 > 0`.
+        case("different_committed_b", Breaks::Constraint("before:fb_nonpositive"), c.witness(&s, &other_b)),
+        // `lp_bound_zero_objective_multiplier_rejected`: `y = 0`, `y0 = 0`.
+        case("zero_objective_multiplier", Breaks::Constraint("before:y0_range"), c.witness(&zero_s, &zero_w)),
+    ]
 }
