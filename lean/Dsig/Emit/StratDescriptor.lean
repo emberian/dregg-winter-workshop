@@ -299,6 +299,7 @@ slprog v1
 width <w> domain <N> pslots <p> nslots <q> log_h <n> log_g <n> log_range <n>
 rel <id> <name> <arity> <stratum>                       (one per relation)
 clause <nvars> <npos> <nneg> <head> <pos atoms> <neg atoms>   (atom = <rel> <nargs> <term>*, term = c<n> | v<n>)
+const <name> <value>                                    (policies: named constants)
 ```
 
 The Rust builder enumerates the Herbrand base and the ground instances in the order of
@@ -323,6 +324,13 @@ def StratSpec.manifest (s : StratSpec) : String :=
 
 def StratSpec.manifestPin (s : StratSpec) : String :=
   byteListToHexLower (turboShake256List s.manifest.toUTF8.data.toList Datalog.manifestPinDomain 32)
+
+/-- The manifest with named constants (`const <name> <value>` lines, used by policies). -/
+def StratSpec.manifestWith (s : StratSpec) (names : List (String × Nat)) : String :=
+  s.manifest ++ String.join (names.map fun (n, v) => s!"const {n} {v}\n")
+
+def pinOf (text : String) : String :=
+  byteListToHexLower (turboShake256List text.toUTF8.data.toList Datalog.manifestPinDomain 32)
 
 /-! ## The canonical witness
 

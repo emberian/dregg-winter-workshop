@@ -33,10 +33,9 @@ fn parse_kat(text: &str) -> (Vec<Fact>, Fact, Cols) {
     (edb, goal.expect("goal line"), cols)
 }
 
-#[test]
-fn kat_guard_matches_lean() {
-    let p = Program::from_manifest(include_str!("kat/strat_guard.slprog")).expect("manifest");
-    let (edb, goal, lean) = parse_kat(include_str!("kat/strat_guard.kat.txt"));
+fn check_kat(manifest: &str, kat: &str) {
+    let p = Program::from_manifest(manifest).expect("manifest");
+    let (edb, goal, lean) = parse_kat(kat);
     let (public, wit) = build_witness(&p, &edb, &goal).expect("allowed");
     let mut ours: Cols = BTreeMap::new();
     for (k, cols) in [("pub", public), ("wit", wit)] {
@@ -48,6 +47,64 @@ fn kat_guard_matches_lean() {
     for (key, v) in &lean {
         assert_eq!(&ours[key], v, "column {key:?}");
     }
+}
+
+#[test]
+fn kat_guard_matches_lean() {
+    check_kat(include_str!("kat/strat_guard.slprog"), include_str!("kat/strat_guard.kat.txt"));
+}
+
+#[test]
+fn kat_policy_tool_matches_lean() {
+    check_kat(include_str!("kat/policy_tool.slprog"), include_str!("kat/policy_tool.kat.txt"));
+}
+
+/// The tool policy's request facts, built by relation and constant names.
+fn tool_instance(c: &StratCircuit) -> (Vec<Fact>, Fact) {
+    let p = c.program();
+    let k = |n: &str| p.constant(n).expect("named constant");
+    let (assistant, read_file, payroll, ops) = (k("assistant"), k("read_file"), k("payroll"), k("ops"));
+    let edb = vec![
+        p.fact("call", &[assistant, read_file, payroll]).unwrap(),
+        p.fact("member", &[assistant, ops]).unwrap(),
+        p.fact("team_grant", &[ops, read_file]).unwrap(),
+        p.fact("sensitive", &[payroll]).unwrap(),
+        p.fact("approved", &[assistant, payroll]).unwrap(),
+    ];
+    (edb, p.fact("permitted", &[assistant, read_file, payroll]).unwrap())
+}
+
+/// The approval lifts the sensitive-resource deny; quarantine denies regardless; no grant, no allow.
+#[test]
+fn kat_policy_tool_decisions() {
+    let c = StratCircuit::policy_tool();
+    let p = c.program();
+    let (edb, goal) = tool_instance(&c);
+    assert!(build_witness(p, &edb, &goal).is_ok());
+    assert!(build_witness(p, &edb[..4], &goal).is_err(), "unapproved access to a sensitive resource");
+    let mut q = edb.clone();
+    q.push(p.fact("quarantined", &[p.constant("assistant").unwrap()]).unwrap());
+    assert!(build_witness(p, &q, &goal).is_err(), "quarantined agent");
+    let no_team: Vec<Fact> = edb.iter().filter(|f| f.rel != 4).cloned().collect();
+    assert!(build_witness(p, &no_team, &goal).is_err(), "no grant");
+}
+
+/// Prove the call, verify it, and check the verifier rejects the same proof without the approval,
+/// with the agent quarantined, and for a different tool.
+#[test]
+fn prove_policy_tool_round_trip_and_tamper() {
+    let c = StratCircuit::policy_tool();
+    let p = c.program();
+    let (edb, goal) = tool_instance(&c);
+    let proof = c.prove(&edb, &goal, &mut XofRng::from_seed([9; 32])).expect("prove");
+    c.verify(&edb, &goal, &proof).expect("honest proof verifies");
+    assert!(c.verify(&edb[..4], &goal, &proof).is_err(), "approval removed");
+    let mut q = edb.clone();
+    q.push(p.fact("quarantined", &[p.constant("assistant").unwrap()]).unwrap());
+    assert!(c.verify(&q, &goal, &proof).is_err(), "quarantined");
+    let k = |n: &str| p.constant(n).unwrap();
+    let other = p.fact("permitted", &[k("assistant"), k("send_email"), k("payroll")]).unwrap();
+    assert!(c.verify(&edb, &other, &proof).is_err(), "other tool");
 }
 
 fn guard_instance(c: &StratCircuit) -> (Vec<Fact>, Fact) {

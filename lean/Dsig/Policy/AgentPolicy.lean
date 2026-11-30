@@ -265,4 +265,11 @@ def toolEdbUnapproved : List Fact := toolEdb.take 4
   | .ok s => (buildStratWitness s.strat.circuit toolEdbUnapproved toolGoal).toOption.isNone
   | .error _ => false
 
+/-- The manifest `dsig-emit policy` writes: the stratified manifest and the named constants. -/
+def PolicySpec.manifest (s : PolicySpec) : String := s.strat.manifestWith s.names
+def PolicySpec.manifestPin (s : PolicySpec) : String := pinOf s.manifest
+
+def policyFixtures : List (String × String × List Fact × Fact) :=
+  [("policy_tool", toolPolicyText, toolEdb, toolGoal)]
+
 end Dsig.Policy.Agent

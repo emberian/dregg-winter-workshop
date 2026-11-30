@@ -55,6 +55,8 @@ pub struct Program {
     pub log_range: u32,
     pub relations: Vec<Relation>,
     pub clauses: Vec<Clause>,
+    /// Named constants (`const` lines; written by `dsig-emit policy`).
+    pub constants: Vec<(String, u64)>,
 }
 
 fn num<T: std::str::FromStr>(w: Option<&str>, what: &str) -> Result<T, String> {
@@ -91,6 +93,7 @@ impl Program {
             log_range: num(Some(d[13]), "log_range")?,
             relations: Vec::new(),
             clauses: Vec::new(),
+            constants: Vec::new(),
         };
         for line in lines {
             let mut ws = line.split_whitespace();
@@ -126,6 +129,10 @@ impl Program {
                     let pos = (0..npos).map(|_| atom()).collect::<Result<_, _>>()?;
                     let neg = (0..nneg).map(|_| atom()).collect::<Result<_, _>>()?;
                     p.clauses.push(Clause { nvars, head, pos, neg });
+                }
+                Some("const") => {
+                    let name = ws.next().ok_or("missing constant name")?.to_string();
+                    p.constants.push((name, num(ws.next(), "constant value")?));
                 }
                 _ => return Err(format!("unrecognised line: {line}")),
             }
@@ -166,10 +173,26 @@ impl Program {
                 }
             }
         }
+        // `Program.stratOk`: positive premises at most the head's stratum, negated ones below it
+        let st = |r: u64| self.relations[r as usize - 1].stratum;
+        for c in &self.clauses {
+            let h = st(c.head.rel);
+            if c.pos.iter().any(|a| st(a.rel) > h) || c.neg.iter().any(|a| st(a.rel) >= h) {
+                return Err("the manifest's strata do not stratify the program".into());
+            }
+        }
+        if self.constants.iter().any(|(_, v)| *v >= self.domain) {
+            return Err("a named constant lies outside the domain".into());
+        }
         if self.herbrand().len() > 1 << self.log_h || self.instances().len() > 1 << self.log_g {
             return Err("the tables are smaller than the Herbrand base or the instances".into());
         }
         Ok(())
+    }
+
+    /// The value of a named constant.
+    pub fn constant(&self, name: &str) -> Option<u64> {
+        self.constants.iter().find(|(n, _)| n == name).map(|&(_, v)| v)
     }
 
     /// The fact `name(args)`, padded to the width; values must lie in the domain.
@@ -445,6 +468,16 @@ impl StratCircuit {
             &hex32("e0c9dfa6dc0cc2c5976ff6a0a8b7a6c1db988472321155d1e71d47dbad6e3cce"),
         )
         .expect("pinned strat_guard")
+    }
+
+    /// `policy_tool`: the agent tool-call guardrail (`Dsig.Policy.Agent.toolPolicyText`).
+    pub fn policy_tool() -> Self {
+        Self::load(
+            pinned::Pinned::PolicyTool.load(),
+            include_str!("../tests/kat/policy_tool.slprog"),
+            &hex32("ea2eee49315d4ac943414e58fb4b03639e615118b3aba66a99e8f84eb69ba3a7"),
+        )
+        .expect("pinned policy_tool")
     }
 
     /// A descriptor loaded under its pin and the manifest `dsig-emit stratified` wrote next to it,
