@@ -668,7 +668,7 @@ theorem check_queries (w : Witness) (h : check w = true) (U : List QuinticGoldil
 /-! ## The rate-1/2 table -/
 
 /-- The certified rate-1/2 Stage-0 witness for `2^logCells` cells, `16 ≤ logCells ≤ 28`. Any other
-    size gets a witness with agreement `0`, which `check` rejects (`table_out_of_range`). -/
+    size gets a witness with agreement `0`, which `check` rejects (`check_two_le_A`). -/
 @[expose] def table (logCells : Nat) : Witness :=
   match logCells with
   | 16 => ⟨16, 5848, [(5795, 70, 1166), (11590, 40, 769), (23179, 33, 647), (46358, 27, 631)], 54, 526⟩
@@ -691,7 +691,13 @@ theorem table_certified :
     (List.range 13).all (fun i => check (table (16 + i))) = true := by
   decide +kernel
 
-/-- Sizes outside `2^16 … 2^28` have no certified witness. -/
+/-- `check` needs `A ≥ 2`, so the agreement-`0` witness `table` returns outside `16 … 28` is never
+    accepted. -/
+theorem check_two_le_A (w : Witness) (h : check w = true) : 2 ≤ w.A :=
+  (of_decide_eq_true (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp
+    (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp h).1).1).1).1).2.2
+
+/-- The witnesses just outside the table are rejected. -/
 theorem table_out_of_range : check (table 15) = false ∧ check (table 29) = false := by
   decide +kernel
 
