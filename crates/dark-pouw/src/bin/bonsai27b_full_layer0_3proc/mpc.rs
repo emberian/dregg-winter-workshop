@@ -50,6 +50,8 @@ use dark_pouw::par::par_map;
 mod dealerfree;
 #[path = "vgates.rs"]
 mod vgates;
+#[path = "rnsgates.rs"]
+pub mod rnsgates;
 pub(crate) use vgates::interp_coeffs;
 #[path = "pcgcorr.rs"]
 mod pcgcorr;
@@ -184,6 +186,8 @@ pub struct Party {
     call: u64,
     /// `Delta_i` for `i != id` (entry `id` is unused and zero).
     dk: [u64; 3],
+    /// Plane-`q` (`m61 = 2^61 - 1`) key parts `Delta'_i` for `i != id`, for two-plane wires ([`rnsgates`]).
+    dk_q: [u64; 3],
     /// Per-peer MAC-check stream for the pair `{id, j}`.
     sig: [Vec<u64>; 3],
     flushes: u64,
@@ -217,6 +221,8 @@ pub struct Party {
     pub trunc_dual: bool,
     /// Elements whose dealt mask bits were bit-checked.
     pub bit_checked: u64,
+    /// Elements truncated by the two-plane pair-seeded truncation ([`Party::trunc_rns`]).
+    pub rns_truncated: u64,
     /// Elements of dealt (dealer-MAC'd) correlations this custodian produced as a dealer: every dealt correlation
     /// passes through [`Party::mac_corr`]. Zero under `--dealer-free` (deleted-path counter).
     pub dealt_elements: std::sync::atomic::AtomicU64,
@@ -271,6 +277,7 @@ impl Party {
                 *k = Stream::new(&pair[3 - i - id], "mac/delta", i as u64).fp();
             }
         }
+        let dk_q = std::array::from_fn(|i| if i == id { 0 } else { rnsgates::plane_q_key_part(&pair, id, i) });
         Self {
             id,
             net,
@@ -278,6 +285,7 @@ impl Party {
             own,
             call: 0,
             dk,
+            dk_q,
             sig: [Vec::new(), Vec::new(), Vec::new()],
             flushes: 0,
             checks: Checks { mac: true, sacrifice: true, dual: true, bits: true, bind: true, range: true, freivalds: true, fingerprint: true, settle: true, msg: true, digest_labels: true, pcg_verify: true, rss_mask: true, pcg_order: true },
@@ -309,6 +317,7 @@ impl Party {
             hide_shift: None,
             trunc_dual: false,
             bit_checked: 0,
+            rns_truncated: 0,
             dealt_elements: std::sync::atomic::AtomicU64::new(0),
             comp_ms: std::collections::BTreeMap::new(),
             stubs: if cfg!(feature = "measure_stubs") {
