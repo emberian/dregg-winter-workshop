@@ -136,6 +136,8 @@ import Dsig.Emit.Sha256CompressExtract
 import Dsig.Emit.Aes128GcmDescriptor
 import Dsig.Emit.Aes128GcmPtDescriptor
 import Dsig.Emit.Aes128GcmPtSound
+import Dsig.Emit.Aes128GcmPtRows
+import Dsig.Emit.Aes128GcmPtGctr
 import Dsig.Emit.Aes128GcmBits
 import Dsig.Emit.Aes128GcmRows
 import Dsig.Emit.Aes128GcmSound
