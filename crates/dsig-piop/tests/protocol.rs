@@ -210,9 +210,19 @@ fn hiding_mode_keccak_obligations_cannot_be_dropped() {
     let pending = open();
     let names: Vec<&str> = pending.obligations().iter().map(|k| k.name.as_str()).collect();
     assert_eq!(names, ["permute24", "permute12"]);
-    assert_eq!(pending.discharge(|_| false), Err(ZkVerifyError::KeccakRejected));
-    assert_eq!(open().discharge(|obs| obs.len() == 2), Ok(()));
-    assert_eq!(open().into_obligations().len(), 2);
-    let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(open())));
-    assert!(dropped.is_err(), "dropping undischarged obligations must panic");
+    assert_eq!(pending.into_obligations().len(), 2);
+    // A forgotten pending set panics, whether it is dropped directly or by an early return.
+    fn early_return(p: impl Fn() -> dsig_piop::KeccakPending) -> Result<(), ()> {
+        let _held = p();
+        Err(())?;
+        Ok(())
+    }
+    for case in [0, 1] {
+        let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if case == 0 { drop(open()) } else { let _ = early_return(&open); }
+        }));
+        let msg = dropped.expect_err("dropping undischarged obligations must panic");
+        let text = msg.downcast_ref::<String>().map(String::as_str).unwrap_or("");
+        assert!(text.contains("Keccak obligation(s) of a verified proof were dropped undischarged"), "{text}");
+    }
 }

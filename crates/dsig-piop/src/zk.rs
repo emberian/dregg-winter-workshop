@@ -66,16 +66,17 @@ pub enum ZkVerifyError {
     /// The proof verified but leaves Keccak relations that the closed verifier cannot check
     /// ([`verify_zk_closed`]); use [`verify_zk_open`] and discharge them.
     UndischargedKeccak { count: usize },
-    /// [`KeccakPending::discharge`]'s check rejected the obligations.
-    KeccakRejected,
 }
 
 /// The Keccak-f relations a verified hiding-mode proof leaves to the caller: [`verify_zk`]
 /// checks the descriptor's constraints but not that the Keccak call tables hold real
-/// permutations. The obligations are only reachable through [`Self::discharge`] (accept after a
-/// check of all of them) or [`Self::into_obligations`] (the caller takes them, by name).
-/// Dropping a value that still holds obligations panics: a verifier that forgets them fails
-/// closed instead of accepting.
+/// permutations. Nothing in the hiding path can discharge them yet (no hiding-mode Keccak
+/// coprocessor exists), so there is deliberately no way to turn this value into acceptance: the
+/// obligations can be inspected, or taken by name with [`Self::into_obligations`], which makes
+/// the caller responsible for them. A `discharge` taking the coprocessor's verified evidence
+/// belongs here once that coprocessor exists; a closure-taking one would let `|_| true` waive
+/// them. Dropping a value that still holds obligations panics: a verifier that forgets them
+/// fails closed instead of accepting.
 #[must_use = "a proof with Keccak obligations is not verified until they are discharged"]
 #[derive(Debug, PartialEq, Eq)]
 pub struct KeccakPending {
@@ -87,13 +88,8 @@ impl KeccakPending {
         &self.obligations
     }
 
-    /// Accept iff `check` holds for every obligation (vacuously when there are none).
-    pub fn discharge(mut self, check: impl FnOnce(&[KeccakObligation]) -> bool) -> Result<(), ZkVerifyError> {
-        let obligations = std::mem::take(&mut self.obligations);
-        if check(&obligations) { Ok(()) } else { Err(ZkVerifyError::KeccakRejected) }
-    }
-
-    /// Take the obligations; the caller is now responsible for checking them.
+    /// Take the obligations; the caller is now responsible for checking them. A caller that
+    /// forwards them should keep them in a `KeccakPending` rather than a bare `Vec`.
     pub fn into_obligations(mut self) -> Vec<KeccakObligation> {
         std::mem::take(&mut self.obligations)
     }
@@ -111,12 +107,9 @@ impl Drop for KeccakPending {
 /// obligation is an error.
 pub fn verify_zk_closed(public: &PublicInputs, proof: &ZkPiopProof, t: &mut Transcript) -> Result<(), ZkVerifyError> {
     let pending = verify_zk_open(public, proof, t)?;
-    match pending.obligations.len() {
-        0 => pending.discharge(|_| true),
-        count => {
-            let _ = pending.into_obligations();
-            Err(ZkVerifyError::UndischargedKeccak { count })
-        }
+    match pending.into_obligations().len() {
+        0 => Ok(()),
+        count => Err(ZkVerifyError::UndischargedKeccak { count }),
     }
 }
 
