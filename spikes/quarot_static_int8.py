@@ -15,8 +15,10 @@ For an input `x` (row vector, length `K`) and weight `W` (`N x K`):
   offline; `x R` is a linear map, which each custodian applies to its own additive share without communication;
 * weights (`w8`): per output channel symmetric round-to-nearest int8, `s_w[j] = max_k |W'[j, k]| / 127`;
 * activations (`a8`): `q = clamp(floor(x' / s_x + u), -128, 127)` with `u` uniform in `[0, 1)` (stochastic rounding:
-  the truncation of a masked share yields `floor` plus the carry of the low bits against a uniform mask, which
-  is this distribution) and a static per-site scale `s_x` from a separate calibration text: `max` (`max|x'| / 127`)
+  the bit-dealt truncation of `lean/Hfhss/BitTruncation.lean`, `bit_trunc_exact`, yields `floor` plus a carry in
+  `{0, 1}` when the dropped bits are not all zero, which is this distribution; on an exact multiple it yields
+  `{-1, 0}`, which is not modeled here: for a fixed-point input with `s` dropped bits that case has probability
+  about `2^-s` per element and costs one step) and a static per-site scale `s_x` from a separate calibration text: `max` (`max|x'| / 127`)
   or `mse` (the clip ratio of `max|x'|` minimizing the calibration-sample quantization MSE). Sites reading the same
   tensor (`q, k, v`; `gate, up`) share one scale and one rounding: one conversion per activation. Elements beyond
   the clip are counted; in the dark path each needs a clamp, i.e. a comparison, which is not free;
@@ -25,7 +27,8 @@ For an input `x` (row vector, length `K`) and weight `W` (`N x K`):
   `2^c_j` is the largest with `128 ||Wq[j]||_1 2^c_j < 2^30`, so `g' = g 2^c_j + 2^30` is in `[0, 2^31)` for
   every int8 input; the bucket index is `floor(g' / 2^20 + u)` (in `[0, 2048]`), entry `b` is `silu` at
   `g' = b 2^20`, quantized to `[-63, 63]` or `[-511, 511]` at a static per-layer output scale (calibration max of
-  `|silu(g)|`), and multiplies `u = x W_u` (exact integer, dequantized). This is the gate of
+  `|silu(g)|` on the f32 reference gate, before any quantizer is installed; output clamps are counted), and
+  multiplies `u = x W_u` (exact integer, dequantized). This is the gate of
   `crates/dark-pouw/src/bin/nonlinear_falsifiers.rs` (`--mode lut`), here inside a full model.
 
 Not quantized here, and so not tested: embeddings, the LM head, norms, attention scores and softmax, the

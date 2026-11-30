@@ -187,6 +187,7 @@ fn time_rotation(t: usize, k: usize, signs: &[i8], st: &mut Stages) {
         for row in sh.chunks_exact_mut(k) {
             signed_fwht_fp61(row, &signs_row, HADAMARD_BLOCK);
         }
+        std::hint::black_box(&*sh);
     }
     st.add("rotate_3custodians", ms(t0));
 }
