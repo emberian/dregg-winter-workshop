@@ -38,6 +38,10 @@ open Hfhss.DarkPouw.LpnMask
 
 theorem p61_lit : p61 = 2287828610704211969 := by decide
 
+theorem finCount_all_false : ∀ N : Nat, finCount N (fun _ => false) = 0
+  | 0 => rfl
+  | n + 1 => by simp only [finCount, Bool.false_eq_true, ↓reduceIte, Nat.add_zero]; exact finCount_all_false n
+
 /-- The mask from its parts. -/
 def maskOf (rl rm rh : Nat) : Nat := rl + 2 ^ 20 * rm + 2 ^ 32 * rh
 
@@ -56,7 +60,7 @@ theorem no_wrap_of_ge (gp r : Nat) (hg : gp < 2 ^ 31) (hr : r < p61) (hge : 2 ^ 
     (gp + r) % p61 = gp + r := by
   rw [p61_lit] at *; omega
 
-/-- Tooth: without the test the sum can wrap (`g' = 2^31 - 1`, `r = p - 1`): the opened value is `2^31 - 2`. -/
+/-- Without the `2^31` test the sum can wrap (`g' = 2^31 - 1`, `r = p - 1`): the opened value is `2^31 - 2`. -/
 theorem wrap_without_test : (2 ^ 31 - 1 + (p61 - 1)) % p61 = 2 ^ 31 - 2 := by
   decide
 
@@ -82,7 +86,7 @@ theorem lut_index_faithful (gp rl rm rh : Nat) (hg : gp < 2 ^ 31) (hl : rl < 2 ^
   unfold lutIndex carry maskOf
   split <;> omega
 
-/-- Tooth: indexing with the full `floor(r / 2^20)` instead of `r_mid` alone would still be right modulo 4096, but
+/-- Indexing with the full `floor(r / 2^20)` instead of `r_mid` alone would still be right modulo 4096, but
     a DPF point at `r_mid + 1` (an off-by-one dealer) moves every index: at `g' = 0`, `r = 0` the index is `4095`. -/
 theorem lut_index_wrong_point : lutIndex ((0 + maskOf 0 0 0) % p61) 1 = 4095 := by
   decide
@@ -107,7 +111,7 @@ theorem index_faithful_unless_forged (K : Fp61) (errs : List (Fp61 × Fp61)) (ma
       obtain ⟨⟨_, hge⟩, hne⟩ := hi
       rw [htrue] at hge hne
       exact absurd (lut_index_faithful gp rl rm rh hg hl hm hh hge).1 hne
-    have h0 : finCount p61 (fun _ => false) = 0 := FinFieldSpec.finCount_false p61
+    have h0 : finCount p61 (fun _ => false) = 0 := finCount_all_false p61
     omega
   · have hne : fp61Field.sub gopen gtrue ≠ fp61Field.zero := fun h0 => heq (FinFieldSpec.eq_of_sub_eq_zero fp61Field h0)
     have hc := FinFieldSpec.mac_stream_forgery_le_one fp61Field K errs _ hmem (Or.inl hne)
