@@ -250,13 +250,13 @@ pub fn swiglu(p: &mut Party, tabs: &Tables, b: &Bounds, gate: &Au, up: &Au) -> A
 }
 
 /// `act` rows (`n x f`) times their gate weight (`n`), at `2^FA`.
-fn weigh(p: &mut Party, b: &Bounds, act: &Au, g: &Au, f: usize) -> Au {
+pub fn weigh(p: &mut Party, b: &Bounds, act: &Au, g: &Au, f: usize) -> Au {
     let pr = p.mul_rows(act, g, f);
     tv(p, &pr, 2 * FA + b.hw, FA)
 }
 
 /// Split `n x 2f` rows into gate and up halves.
-fn split_gu(z: &Au, n: usize, f: usize) -> (Au, Au) {
+pub fn split_gu(z: &Au, n: usize, f: usize) -> (Au, Au) {
     let gi: Vec<usize> = (0..n).flat_map(|r| (0..f).map(move |j| r * 2 * f + j)).collect();
     let ui: Vec<usize> = gi.iter().map(|&i| i + f).collect();
     (z.gather(&gi), z.gather(&ui))
