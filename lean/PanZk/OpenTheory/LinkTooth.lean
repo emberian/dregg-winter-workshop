@@ -8,8 +8,9 @@ Teeth for the article linker.
 second copy's axiom is the first copy's export, so it is resolved. `axF`
 exports `|- F` from the axiom `|- F`, which no earlier article exports; it
 stays open, and only `LinkOptions.weakResolveAll` hides it. `defC` defines
-`c` as `\x. x` and exports the definition; linking it twice is a
-redefinition. `twoDefs` defines `c` twice, differently, in one article, and
+`c` as `\x. x` and exports the definition; linked twice, the second
+definition is the same one and is accepted, but `defCT`, which defines `c`
+as `\x. T`, is rejected after it. `twoDefs` defines `c` twice, differently, in one article, and
 `defEq` defines a constant named `=`; both are rejected. `importC` takes
 `defC`'s theorem as an axiom about an undefined `c`, as an importing article
 does, and linked after `defC` its axiom is resolved. Every rejection is let
@@ -76,6 +77,15 @@ def defEq : String :=
     "\"=\"", "const", "3", "ref", "constTerm", "7", "ref", "1", "ref", "constTerm", "appTerm",
     "5", "ref", "appTerm", "thm", ""])
 
+/-- `c := \x. T` on its own, exporting its definition. -/
+def defCT : String :=
+  String.intercalate "\n" (preamble ++ [
+    "4", "ref", "\"T\"", "const", "0", "ref", "constTerm", "absTerm", "10", "def", "pop",
+    "\"c\"", "10", "ref", "defineConst", "8", "def", "pop", "9", "def", "pop",
+    "8", "ref", "nil",
+    "\"=\"", "const", "3", "ref", "constTerm", "9", "ref", "1", "ref", "constTerm", "appTerm",
+    "10", "ref", "appTerm", "thm", ""])
+
 def summary (r : Except String (List ArticleLink)) : Option (List (Nat × Nat × Nat)) :=
   match r with
   | .ok ls => some (ls.map fun a => (a.exports, a.axioms, a.open_.length))
@@ -92,7 +102,14 @@ def failsWith (r : Except String (List ArticleLink)) (frag : String) : Bool :=
 #guard summary (linkTexts [("a", example1), ("f", axF)] { weakResolveAll := true }) ==
   some [(1, 1, 0), (1, 1, 0)]
 #guard summary (linkTexts [("c", defC)]) == some [(1, 0, 0)]
-#guard failsWith (linkTexts [("c", defC), ("c2", defC)]) "constant c is already defined by c"
+-- the same definition in a later article is the same constant
+#guard summary (linkTexts [("c", defC), ("c2", defC)]) == some [(1, 0, 0), (1, 0, 0)]
+-- a different one is not
+#guard (okPp defCT).map List.length == some 1
+#guard failsWith (linkTexts [("c", defC), ("ct", defCT)])
+  "constant c is already defined differently by c"
+#guard summary (linkTexts [("c", defC), ("ct", defCT)] { weakAllowRedef := true }) ==
+  some [(1, 0, 0), (1, 0, 0)]
 #guard summary (linkTexts [("c", defC), ("c2", defC)] { weakAllowRedef := true }) ==
   some [(1, 0, 0), (1, 0, 0)]
 

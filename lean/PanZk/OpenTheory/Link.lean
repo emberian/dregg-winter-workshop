@@ -13,7 +13,8 @@ by article in the given order:
   theorem exported by an earlier article, or else it is listed as open;
 * a name never stands for two things: every defined constant or type
   operator met in an article's exported theorems and their axioms has one
-  definition within the article, was not defined by an earlier article, and
+  definition within the article, was not defined differently by an earlier
+  article, and
   is not one of the primitives `=`, `bool`, `->` that the semantics fixes.
 
 Sequents are compared by name: constants and type operators are identified
@@ -209,7 +210,9 @@ structure ArticleLink where
 structure State where
   tables : Tables := {}
   exported : HashSet SeqKey := {}
-  defined : HashMap Defined String := {}
+  /-- Each defined name, with the article that first defined it and the key
+  of that definition. -/
+  defined : HashMap Defined (String × NProv) := {}
 
 /-- Link already-checked articles, in order. Fails when a name stands for two
 things. -/
@@ -241,8 +244,11 @@ def linkReports (arts : List (String × Report)) (opt : LinkOptions := {}) :
       for (d, _) in defs do
         if primitives.contains d then
           throw s!"{name}: defines the primitive {d.pp}"
-        if let some other := st.defined.get? d then
-          throw s!"{name}: {d.pp} is already defined by {other}"
+        if let some (other, p') := st.defined.get? d then
+          -- the same definition again (OpenTheory gives every article its own
+          -- Unwanted.id, for instance) means the same thing; another one does not
+          if defs.get? d != some p' then
+            throw s!"{name}: {d.pp} is already defined differently by {other}"
     let mut opens : Array Ax := #[]
     for (ka, a) in axs do
       if !(opt.weakResolveAll || st.exported.contains ka) then
@@ -251,8 +257,8 @@ def linkReports (arts : List (String × Report)) (opt : LinkOptions := {}) :
       name, exports := r.exports.length, axioms := axs.size,
       resolved := axs.size - opens.size, open_ := opens.toList }
     let mut defined := st.defined
-    for (d, _) in defs do
-      if !defined.contains d then defined := defined.insert d name
+    for (d, p) in defs do
+      if !defined.contains d then defined := defined.insert d (name, p)
     let mut exported := st.exported
     for k in expKeys do
       exported := exported.insert k
