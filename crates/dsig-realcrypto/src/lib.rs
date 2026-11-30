@@ -18,6 +18,7 @@ pub mod mldsa65_circuit;
 pub mod p256_ecdsa;
 pub mod p256_ecdsa_circuit;
 pub mod pinned;
+pub mod proof_size;
 pub mod sha256;
 pub mod sha256_circuit;
 
