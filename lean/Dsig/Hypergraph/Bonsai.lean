@@ -46,7 +46,8 @@ def hadL : Nat → List Fp61 → List Fp61
 
 def sgn (s : Bool) (a : Fp61) : Fp61 := if s then a else Fp61.mul negOne a
 
-/-- `1 / sqrt(2^k)` for even `k` (Rust `inv_sqrt_block_fp`). -/
+/-- `1 / 2^(k/2)`: `1 / sqrt(2^k)` only for even `k`, the blocks Rust `inv_sqrt_block_fp` accepts
+(it asserts `k` even); `modelChecks` requires every emitted block to have even `k`. -/
 def invSqrt (k : Nat) : Fp61 := Fp61.inv (Fp61.ofNat (2 ^ (k / 2)))
 
 /-- The rotated Hadamard of one block: `s^{-1/2} H_k (signs ⊙ x)`. -/
@@ -600,12 +601,17 @@ def splitmixSigns (seed : UInt64) (n : Nat) : List Bool :=
   `SplitMix64::new(2026)`;
 * `lora_8x128_s77_r2_b64` (and `_sq`): `tests/reverse_ad_grad.rs`;
 * `lora_8x128_s77_r1_b64_sq`: `tests/chained_training.rs`;
-* `lora_64x256_s3_r4_b256_sq`: the default shape of `examples/bench_reverse_ad_grad.rs`. -/
-def modelNets : List (String × Net) :=
-  [("hadamard_1024_s2026", hadamardNet 10 (splitmixSigns 2026 1024)),
-   ("lora_8x128_s77_r2_b64", bonsaiLora 8 128 77 2 6 false),
-   ("lora_8x128_s77_r2_b64_sq", bonsaiLora 8 128 77 2 6 true),
-   ("lora_8x128_s77_r1_b64_sq", bonsaiLora 8 128 77 1 6 true),
-   ("lora_64x256_s3_r4_b256_sq", bonsaiLora 64 256 3 4 8 true)]
+* `lora_64x256_s3_r4_b256_sq`: the default shape of `examples/bench_reverse_ad_grad.rs`.
+
+Each with the exponent `k` of its Hadamard blocks (`2^k` wide); every `k` is even
+(`modelChecks`). -/
+def modelNetsK : List (String × Nat × Net) :=
+  [("hadamard_1024_s2026", 10, hadamardNet 10 (splitmixSigns 2026 1024)),
+   ("lora_8x128_s77_r2_b64", 6, bonsaiLora 8 128 77 2 6 false),
+   ("lora_8x128_s77_r2_b64_sq", 6, bonsaiLora 8 128 77 2 6 true),
+   ("lora_8x128_s77_r1_b64_sq", 6, bonsaiLora 8 128 77 1 6 true),
+   ("lora_64x256_s3_r4_b256_sq", 8, bonsaiLora 64 256 3 4 8 true)]
+
+def modelNets : List (String × Net) := modelNetsK.map fun (n, _, net) => (n, net)
 
 end Dsig.Hypergraph

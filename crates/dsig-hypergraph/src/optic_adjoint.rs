@@ -1,6 +1,8 @@
 //! The optic functor and the reverse-adjoint sumcheck.
 //!
-//! **Optics.** [`to_optic`] sends a functional hypergraph `f: A -> B` to a pair
+//! **Optics.** The optic functor (Lean `Dsig.Hypergraph.toOptic`; Rust derives no adjoint, it
+//! loads the emitted optics by pin, [`crate::optic_of`]) sends a functional hypergraph `f: A -> B`
+//! to a pair
 //! `fwd: A -> B (x) M` and `rev: M (x) B' -> A'` of hypergraphs over the same operations. It is
 //! defined per operation and extended along composition and tensor, so it is a strict monoidal
 //! functor into the category of optics; the residual object `M` is chosen per operation:
@@ -15,7 +17,8 @@
 //! | `Lookup` | none | none (`Index` wires carry no tangent) |
 //!
 //! Fan-out of a wire becomes a sum of cotangents (`Add` edges), wires with no consumers get a
-//! zero cotangent. So `rev(m, q) = J_f(x)^T q` exactly, over `F_p` or `E`.
+//! zero cotangent. So `rev(m, q) = J_f(x)^T q` exactly, over `F_p` or `E` (`toOptic_vjp`, with `J`
+//! the forward tangent map).
 //!
 //! **Proof.** Every operation but `Lookup` is a polynomial of degree at most two in its sources
 //! ([`Op::for_each_term`]). [`prove_optic_adjoint`] proves `outputs = f(inputs)` for committed
@@ -50,13 +53,11 @@ use dsig_field::rng::XofRng;
 use dsig_field::{Ext5, Fp, Transcript};
 use dsig_whir::{Commitment, WhirError, WhirParams, WhirProof, commit, open, verify};
 
-use crate::open_hypergraph::{Builder, HgError, Layers, Op, OpenHypergraph, QTerm, Sort, WireId};
+use crate::open_hypergraph::{HgError, Layers, OpenHypergraph, QTerm, Sort, WireId};
 use crate::scalar::Scalar;
 use dsig_field::libra::{MaskedSumcheck, RoundMask, prove_product_masked, verify_product_masked};
 use dsig_field::sumcheck::{DEFAULT_ROUND_LABEL, prove_product, verify_rounds};
 use dsig_field::ext5::limb_kronecker_point;
-
-const NONE: u32 = u32::MAX;
 
 /// The image of a hypergraph under the optic functor.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,124 +69,6 @@ pub struct OpticHypergraph {
     pub rev: OpenHypergraph,
     /// Wires of the source hypergraph saved for `rev`, in residual-port order.
     pub residual_wires: Vec<WireId>,
-}
-
-/// The optic functor on a functional hypergraph.
-pub fn to_optic(hg: &OpenHypergraph) -> Result<OpticHypergraph, HgError> {
-    let layers = hg.stratify_parallel_layers()?;
-    let mut rb = Builder::new();
-    let mut res_of = vec![NONE; hg.num_wires()];
-    let mut residual_wires = Vec::new();
-    let mut residual_ports = Vec::new();
-    let mut res = |rb: &mut Builder, w: WireId| -> WireId {
-        if res_of[w as usize] == NONE {
-            res_of[w as usize] = rb.wire(Sort::Field);
-            residual_wires.push(w);
-            residual_ports.push(res_of[w as usize]);
-        }
-        res_of[w as usize]
-    };
-    let mut contrib: Vec<Vec<WireId>> = vec![Vec::new(); hg.num_wires()];
-    let dys: Vec<WireId> = hg.outputs.iter().map(|_| rb.wire(Sort::Field)).collect();
-    for (w, dy) in hg.outputs.iter().zip(&dys) {
-        contrib[*w as usize].push(*dy);
-    }
-    let mut zero: Option<WireId> = None;
-    let mut zero_wire = |rb: &mut Builder| *zero.get_or_insert_with(|| rb.constant(Fp::ZERO));
-    let total = |rb: &mut Builder, parts: &[WireId]| -> Option<WireId> {
-        let mut it = parts.iter().copied();
-        let first = it.next()?;
-        Some(it.fold(first, |acc, p| rb.add(acc, p)))
-    };
-    for l in (1..layers.depth()).rev() {
-        for &e in layers.layer(l) {
-            let e = e as usize;
-            let op = hg.ops[e];
-            let cts: Vec<Option<WireId>> = hg.targets(e).iter().map(|w| total(&mut rb, &contrib[*w as usize])).collect();
-            if cts.iter().all(Option::is_none) || !matches!(hg.wires[hg.targets(e)[0] as usize], Sort::Field) {
-                continue;
-            }
-            let g: Vec<WireId> = cts.iter().map(|c| c.unwrap_or_else(|| zero_wire(&mut rb))).collect();
-            let s = hg.sources(e).to_vec();
-            let mut push = |w: WireId, ct: WireId| contrib[w as usize].push(ct);
-            match op {
-                Op::Const(_) | Op::Lookup { .. } => {}
-                Op::Add => {
-                    push(s[0], g[0]);
-                    push(s[1], g[0]);
-                }
-                Op::Scale(c) => {
-                    if c != Fp::ZERO {
-                        let d = rb.scale(c, g[0]);
-                        push(s[0], d);
-                    }
-                }
-                Op::Mul => {
-                    let (x, y) = (res(&mut rb, s[0]), res(&mut rb, s[1]));
-                    let dx = rb.mul(y, g[0]);
-                    let dy = rb.mul(x, g[0]);
-                    push(s[0], dx);
-                    push(s[1], dy);
-                }
-                Op::MatVec { rows, cols, .. } => {
-                    let (r, c) = (rows as usize, cols as usize);
-                    let m = hg.payload(e);
-                    let mt: Vec<Fp> = (0..c).flat_map(|j| (0..r).map(move |i| m[i * c + j])).collect();
-                    for (w, d) in s.iter().zip(rb.mat_vec(c, r, &mt, &g)) {
-                        push(*w, d);
-                    }
-                }
-                Op::VarMatVec { rows, cols, transpose } => {
-                    let (r, c) = (rows as usize, cols as usize);
-                    let m: Vec<WireId> = s[..r * c].iter().map(|w| res(&mut rb, *w)).collect();
-                    let v: Vec<WireId> = s[r * c..].iter().map(|w| res(&mut rb, *w)).collect();
-                    let (dm, dv) = if transpose {
-                        (rb.outer(&v, &g), rb.var_mat_vec(r, c, false, &m, &g))
-                    } else {
-                        (rb.outer(&g, &v), rb.var_mat_vec(r, c, true, &m, &g))
-                    };
-                    for (w, d) in s.iter().zip(dm.into_iter().chain(dv)) {
-                        push(*w, d);
-                    }
-                }
-                Op::Outer { rows, cols } => {
-                    let (r, c) = (rows as usize, cols as usize);
-                    let a: Vec<WireId> = s[..r].iter().map(|w| res(&mut rb, *w)).collect();
-                    let b: Vec<WireId> = s[r..].iter().map(|w| res(&mut rb, *w)).collect();
-                    let da = rb.var_mat_vec(r, c, false, &g, &b);
-                    let db = rb.var_mat_vec(r, c, true, &g, &a);
-                    for (w, d) in s.iter().zip(da.into_iter().chain(db)) {
-                        push(*w, d);
-                    }
-                }
-                Op::RankOneUpdate { d, alpha } => {
-                    let d = d as usize;
-                    let u: Vec<WireId> = s[d * d..d * d + d].iter().map(|w| res(&mut rb, *w)).collect();
-                    let k: Vec<WireId> = s[d * d + d..].iter().map(|w| res(&mut rb, *w)).collect();
-                    if alpha != Fp::ZERO {
-                        for (w, gi) in s[..d * d].iter().zip(&g) {
-                            let ds = if alpha == Fp::ONE { *gi } else { rb.scale(alpha, *gi) };
-                            push(*w, ds);
-                        }
-                    }
-                    let du = rb.var_mat_vec(d, d, false, &g, &k);
-                    let dk = rb.var_mat_vec(d, d, true, &g, &u);
-                    for (w, x) in s[d * d..].iter().zip(du.into_iter().chain(dk)) {
-                        push(*w, x);
-                    }
-                }
-            }
-        }
-    }
-    for w in &hg.inputs {
-        let ct = if hg.wires[*w as usize] == Sort::Field { total(&mut rb, &contrib[*w as usize]) } else { None };
-        let ct = ct.unwrap_or_else(|| zero_wire(&mut rb));
-        rb.output(ct);
-    }
-    rb.set_inputs([residual_ports.as_slice(), &dys].concat());
-    let mut fwd = hg.clone();
-    fwd.outputs.extend_from_slice(&residual_wires);
-    Ok(OpticHypergraph { fwd, rev: rb.finish(), residual_wires })
 }
 
 impl OpticHypergraph {
@@ -203,7 +86,7 @@ impl OpticHypergraph {
 }
 
 /// Forward-mode derivative `(f(x), J_f(x) dx)`, computed from the monomials of each operation:
-/// an oracle independent of [`to_optic`]. `Lookup` targets and `Index` wires have zero tangent.
+/// an oracle independent of the emitted optics. `Lookup` targets and `Index` wires have zero tangent.
 pub fn jvp<F: Scalar>(hg: &OpenHypergraph, x: &[F], dx: &[F]) -> Result<(Vec<F>, Vec<F>), HgError> {
     let layers = hg.stratify_parallel_layers()?;
     let vals = hg.eval_wires_with(&layers, x)?;
@@ -962,6 +845,7 @@ pub fn verify_optic_adjoint_zk(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::open_hypergraph::Builder;
     use dsig_field::rng::SplitMix64;
 
     /// An adaptive cheater: it claims `outputs + e_0`, and at the top bilinear layer announces

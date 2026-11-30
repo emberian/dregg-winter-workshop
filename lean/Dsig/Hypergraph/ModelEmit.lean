@@ -45,6 +45,7 @@ def allModelNets : List (String × Net) :=
 def modelBundle : List (String × Hg) := allModelNets.map fun (n, net) => (n, net.toHg)
 
 def modelChecks : List (String × Bool) :=
+  ("even Hadamard blocks", modelNetsK.all fun (_, k, _) => k % 2 == 0) ::
   allModelNets.map fun (n, net) => (n, net.payloadsOk && net.ordered && net.toHg.wf)
 
 def modelOptics : List (String × Net × Optic) := allModelNets.map fun (n, net) => (n, net, toOptic net)
@@ -203,5 +204,48 @@ def decodeLinkBundle : Dcbor.Cbor → Option (List (List UInt8 × List UInt8 × 
       | .array [.text n, .text s, g] => (decodeHg g).map fun g => (n, s, g)
       | _ => none) xs
   | _ => none
+
+/-! ## Bench circuits -/
+
+/-- `examples/bench.rs`'s layered circuit: each node of a layer is `Add` or `Mul` of two uniformly
+drawn nodes of the previous layer (draws `x`, `y`, then the operation bit, as the old Rust bench). -/
+def benchLayered (width depth : Nat) : Bld Unit := do
+  let mut layer : List Nat ← (List.range width).mapM fun _ => Bld.input .field
+  for _ in [0:depth] do
+    let pool := layer.toArray
+    layer ← (List.range width).mapM fun _ => do
+      let x ← Bld.pick pool
+      let y ← Bld.pick pool
+      let c ← Bld.next
+      let o ← Bld.edge (if c &&& 1 == 0 then .add else .mul) [] [x, y]
+      pure (o.headD 0)
+  for w in layer do
+    Bld.output w
+
+/-- The circuits of `examples/bench.rs` (`bench_circuits.dsig.cbor`): the rank-one recurrence
+`S_t = 3 S_(t-1) + u_t k_t^T` (`T = 32`, `d = 32`) without and with readouts, and a layered
+circuit of width 2048 and depth 16. (The bench used `T = 256` and width 4096; at those sizes the
+interpreted emission checks did not finish in 50 minutes.) -/
+def benchNets : List (String × Net) :=
+  [("bench_recurrence_t32_d32", recurrenceNet 32 32 (Fp61.ofNat 3) false),
+   ("bench_recurrence_t32_d32_readout", recurrenceNet 32 32 (Fp61.ofNat 3) true),
+   ("bench_layered_w2048_d16", (runBld 5 (benchLayered 2048 16)).1)]
+
+def benchBundle : List (String × Hg) := benchNets.map fun (n, net) => (n, net.toHg)
+
+def benchChecks : List (String × Bool) :=
+  benchNets.map fun (n, net) => (n, net.payloadsOk && net.ordered && net.toHg.wf)
+
+/-- The optic the bench reports on: the recurrence without readouts. -/
+def benchOptics : List (String × Net × Optic) :=
+  (benchNets.take 1).map fun (n, net) => (n, net, toOptic net)
+
+def benchOpticChecks : List (String × Bool) :=
+  benchOptics.map fun (n, net, o) =>
+    (n, opticHyps net && o.fwd.payloadsOk && o.fwd.ordered && o.fwd.toHg.wf &&
+      o.rev.payloadsOk && o.rev.ordered && o.rev.toHg.wf &&
+      o.fwd.outputs == net.outputs ++ o.residuals &&
+      o.rev.inputs.length == o.residuals.length + net.outputs.length &&
+      o.rev.outputs.length == net.inputs.length)
 
 end Dsig.Hypergraph
