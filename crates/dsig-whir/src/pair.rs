@@ -724,11 +724,19 @@ mod tests {
         for i in 0..proof.pow_nonces.len() {
             let mut bad = proof.clone();
             bad.pow_nonces[i] ^= 1;
-            assert!(check(&p, &c, &claims, &bad).is_err(), "nonce {i}");
+            assert_eq!(check(&p, &c, &claims, &bad), Err(WhirError::ProofOfWork { round: i }), "nonce {i}");
         }
         let mut bad = proof.clone();
         bad.pow_nonces.clear();
         assert_eq!(check(&p, &c, &claims, &bad), Err(WhirError::Shape));
+
+        // The descriptor binds the bits of every round of `G`, and is unchanged without grinding.
+        assert_eq!(plain.schedule.descriptor(), PairParams::shipped(n).unwrap().schedule.descriptor());
+        let mut g_changed = p.clone();
+        let last = g_changed.schedule.g_rounds.len() - 1;
+        g_changed.schedule.g_rounds[last].grind_bits += 1;
+        assert_ne!(g_changed.schedule.descriptor(), p.schedule.descriptor());
+        assert_eq!(check(&g_changed, &c, &claims, &proof), Err(WhirError::Shape), "not a canonical pair schedule");
 
         UNGROUND.with(|x| x.set(true));
         UNCHECKED.with(|x| x.set(true));

@@ -435,6 +435,15 @@ impl Proof {
     pub(crate) fn damage(&mut self) {
         self.w_eval.0[0] += Fp::ONE;
     }
+
+    /// The same proof with a proof-of-work nonce per WHIR round appended (an encoding this
+    /// verifier, which does not grind, must refuse).
+    #[cfg(test)]
+    pub(crate) fn with_pow_nonces(&mut self) {
+        let mut wp = WhirProof::from_bytes(&self.whir_bytes).expect("own encoding");
+        wp.pow_nonces = vec![0; wp.rounds.len()];
+        self.whir_bytes = wp.to_bytes();
+    }
 }
 
 pub(crate) fn take<const N: usize>(r: &mut impl std::io::Read) -> Result<[u8; N], Error> {
@@ -550,7 +559,14 @@ fn verify_collab_whir(
     let wp = WhirProof::from_bytes(&p.whir_bytes).map_err(|_| Error::Encoding)?;
     let parties = p.parties as usize;
     let m = s.vars;
-    if wp.ood.len() != s.ood0 || wp.rounds.len() != s.rounds.len() || wp.final_poly.len() != s.final_dim {
+    // This verifier has no proof-of-work step: a grinding schedule or a proof carrying nonces is
+    // refused rather than accepted with the nonces unchecked.
+    if wp.ood.len() != s.ood0
+        || wp.rounds.len() != s.rounds.len()
+        || wp.final_poly.len() != s.final_dim
+        || !wp.pow_nonces.is_empty()
+        || s.rounds.iter().any(|r| r.grind_bits != 0)
+    {
         return Err(Error::Shape);
     }
     t.absorb(b"whir/claims", &(claims.len() as u64).to_le_bytes());

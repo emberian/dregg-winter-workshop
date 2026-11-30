@@ -75,15 +75,16 @@ impl WhirParams {
         }
         put(s.final_vars);
         put(s.final_dim);
-        // Grinding bits (one value for every round), appended only when nonzero so a schedule
+        // Grinding bits of every round, appended only when some round grinds, so a schedule
         // without grinding keeps its descriptor. A parser tells the two apart after `final_dim`:
         // the tag `whir/pow` read as a word is far above any count that can follow there (the
-        // pair descriptor's `g_ood`), and the lengths differ by 16 bytes while round counts
-        // move them by multiples of 40.
-        let grind = s.rounds[0].grind_bits;
-        if grind > 0 {
+        // pair descriptor's `g_ood`), and the section's length, 8 + 8 * rounds bytes, is not a
+        // multiple of the 40 bytes a round adds.
+        if s.rounds.iter().any(|r| r.grind_bits > 0) {
             out.extend_from_slice(b"whir/pow");
-            out.extend_from_slice(&(grind as u64).to_le_bytes());
+            for r in &s.rounds {
+                out.extend_from_slice(&(r.grind_bits as u64).to_le_bytes());
+            }
         }
         out
     }

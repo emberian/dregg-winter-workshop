@@ -68,6 +68,7 @@ pub(crate) fn check_grinding(t: &mut Transcript, spec: &RoundSpec, nonce: Option
     match (spec.grind_bits, nonce) {
         (0, None) => Ok(()),
         (0, Some(_)) | (_, None) => Err(WhirError::Shape),
+        (g, _) if g > crate::schedule::MAX_GRIND_BITS => Err(WhirError::Shape),
         (g, Some(n)) => {
             t.absorb(b"whir/pow", &n.to_le_bytes());
             let w = t.next_u64();
@@ -81,13 +82,15 @@ pub(crate) fn check_grinding(t: &mut Transcript, spec: &RoundSpec, nonce: Option
 }
 
 /// The smallest nonce passing [`check_grinding`] from transcript state `t`, searched on
-/// `RAYON_NUM_THREADS` (else all available) threads in contiguous chunks so the result does not
-/// depend on the thread count; `None` without grinding. Expected work: `2^grind_bits` squeezes.
+/// `RAYON_NUM_THREADS` (else all available) threads, so the result does not depend on the thread
+/// count; `None` without grinding. Expected work: `2^grind_bits` squeezes. The thread count only
+/// sets the speed, so an unparsable `RAYON_NUM_THREADS` is ignored.
 pub(crate) fn find_grinding_nonce(t: &Transcript, spec: &RoundSpec) -> Option<u64> {
     let g = spec.grind_bits;
     if g == 0 {
         return None;
     }
+    assert!(g <= crate::schedule::MAX_GRIND_BITS, "grinding bits {g} above MAX_GRIND_BITS");
     #[cfg(test)]
     if grind_hooks::unground() {
         return Some(0);
@@ -98,28 +101,32 @@ pub(crate) fn find_grinding_nonce(t: &Transcript, spec: &RoundSpec) -> Option<u6
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|&n| n > 0)
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
-    let chunk: u64 = 1 << 12;
-    let mut base = 0u64;
-    loop {
-        let found = std::thread::scope(|sc| {
-            let handles: Vec<_> = (0..threads as u64)
-                .map(|j| {
-                    sc.spawn(move || {
-                        (base + j * chunk..base + (j + 1) * chunk).find(|&n| {
-                            let mut c = t.clone();
-                            c.absorb(b"whir/pow", &n.to_le_bytes());
-                            c.next_u64() & mask == 0
-                        })
-                    })
-                })
-                .collect();
-            handles.into_iter().map(|h| h.join().expect("grinding thread")).find_map(|x| x)
-        });
-        if found.is_some() {
-            return found;
+    // Chunk `c` holds nonces `c * CHUNK ..`; thread `j` scans chunks `j, j + threads, ...` in
+    // order and stops once its next chunk lies past the lowest chunk with a hit found so far, so
+    // every chunk below the answer's is fully scanned and the answer is the smallest nonce.
+    const CHUNK: u64 = 1 << 12;
+    let best = std::sync::atomic::AtomicU64::new(u64::MAX);
+    std::thread::scope(|sc| {
+        for j in 0..threads as u64 {
+            let best = &best;
+            sc.spawn(move || {
+                let mut c = j;
+                while c * CHUNK < best.load(std::sync::atomic::Ordering::Relaxed) {
+                    let hit = (c * CHUNK..(c + 1) * CHUNK).find(|&n| {
+                        let mut x = t.clone();
+                        x.absorb(b"whir/pow", &n.to_le_bytes());
+                        x.next_u64() & mask == 0
+                    });
+                    if let Some(n) = hit {
+                        best.fetch_min(n, std::sync::atomic::Ordering::Relaxed);
+                        return;
+                    }
+                    c += threads as u64;
+                }
+            });
         }
-        base += threads as u64 * chunk;
-    }
+    });
+    Some(best.into_inner())
 }
 
 pub(crate) fn sample_queries(t: &mut Transcript, spec: &RoundSpec) -> Vec<usize> {
@@ -303,6 +310,7 @@ pub fn verify(
 mod grinding_tests {
     use super::grind_hooks::{UNCHECKED, UNGROUND};
     use crate::schedule::{Config, DEFAULT_FOLD, DEFAULT_TARGET_BITS};
+    use super::check_grinding;
     use crate::{Commitment, WhirError, WhirParams, WhirProof, commit, open, verify};
     use dsig_field::poly::mle_eval_base;
     use dsig_field::rng::XofRng;
@@ -373,10 +381,13 @@ mod grinding_tests {
     fn changed_missing_or_extra_nonce_is_refused() {
         let p = params(10);
         let (c, claims, proof) = instance(&p, 3);
+        // A changed nonce is refused at its own round's zero-bits check, before the queries it
+        // moves are looked at (each flip passes the 10 bits with probability 2^-10; the seed is
+        // fixed).
         for i in 0..proof.pow_nonces.len() {
             let mut bad = proof.clone();
             bad.pow_nonces[i] ^= 1;
-            assert!(check(&p, &c, &claims, &bad).is_err(), "round {i}");
+            assert_eq!(check(&p, &c, &claims, &bad), Err(WhirError::ProofOfWork { round: i }), "round {i}");
         }
         let mut bad = proof.clone();
         bad.pow_nonces.pop();
@@ -422,5 +433,33 @@ mod grinding_tests {
         assert_eq!(plain.descriptor(), shipped.descriptor());
         assert_ne!(params(10).descriptor(), params(11).descriptor());
         assert_ne!(params(10).descriptor(), plain.descriptor());
+        // Every round's bits are bound, not only round 0's.
+        let mut mixed = params(10);
+        mixed.schedule.rounds[1].grind_bits = 11;
+        assert_ne!(mixed.descriptor(), params(10).descriptor());
+        let mut late = params(0);
+        late.schedule.rounds[1].grind_bits = 10;
+        assert_ne!(late.descriptor(), plain.descriptor());
+    }
+
+    #[test]
+    fn nonce_search_is_the_smallest_passing_nonce_for_any_thread_count() {
+        let p = params(12);
+        let spec = p.schedule.rounds[0];
+        let t = Transcript::new(b"search");
+        let passes = |n: u64| {
+            let mut x = t.clone();
+            check_grinding(&mut x, &spec, Some(n), 0).is_ok()
+        };
+        let smallest = (0..).find(|&n| passes(n)).unwrap();
+        for threads in ["1", "3", "8"] {
+            // SAFETY of the test: the variable is read by this thread only.
+            unsafe { std::env::set_var("RAYON_NUM_THREADS", threads) };
+            assert_eq!(super::find_grinding_nonce(&t, &spec), Some(smallest), "{threads} threads");
+        }
+        unsafe { std::env::remove_var("RAYON_NUM_THREADS") };
+        let mut over = spec;
+        over.grind_bits = crate::schedule::MAX_GRIND_BITS + 1;
+        assert_eq!(check_grinding(&mut t.clone(), &over, Some(0), 0), Err(WhirError::Shape));
     }
 }
