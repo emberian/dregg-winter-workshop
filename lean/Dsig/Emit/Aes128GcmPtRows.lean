@@ -556,15 +556,25 @@ theorem pull_row_d {d : CanonicalDescriptor} (hsat : Sat d pub w) {p : EmitLogUp
     (hs : d.tables.find? (fun t => t.name == p.source) = some src)
     (ht : d.tables.find? (fun t => t.name == p.target) = some tgt)
     (hlt : 1 <<< src.logRows < p61) (r : Nat) (hr : r < 1 <<< src.logRows)
-    (hsel : evalZ (rowZ (d := d) pub w src r) p.selector = 1) :
+    (hsel : evalZ (rowZ (d := d) pub w src r) p.selector = 1)
+    (hOne : p.extraSources = [] := by rfl) :
     ∃ j < 1 <<< tgt.logRows,
       p.targetTuple.map (fun e => ofInt (evalZ (rowZ (d := d) pub w tgt j) e)) =
         p.sourceTuple.map (fun e => ofInt (evalZ (rowZ (d := d) pub w src r) e)) := by
   have hact : evalEmitExpr (evalEmitColAt (d := d) pub w src r) p.selector = Fp61.ofNat 1 := by
     rw [evalEmitExpr_row, hsel]; exact (ofNat_eq_ofInt 1).symm
-  obtain ⟨j, hj, he, _⟩ := logupPullSat_sound_row hs ht hlt (hsat.2.1 p hp) r hr hact
+  obtain ⟨j, hj, he, _⟩ := logupPullSat_sound_row hs ht hlt (hsat.2.1 p hp) r hr hact hOne
   rw [evalEmitTuple_row, evalEmitTuple_row] at he
   exact ⟨j, hj, he⟩
+
+/-- Every pull of the GCTR half has one source term. -/
+theorem ctrPulls_one_source : ∀ p ∈ ctrPulls, p.extraSources = [] := by
+  intro p hp
+  rcases List.mem_append.mp hp with h | h
+  · simp only [List.mem_cons, List.not_mem_nil, or_false] at h
+    rcases h with rfl | rfl | rfl | rfl <;> rfl
+  · obtain ⟨i, _, rfl⟩ := List.mem_map.mp h
+    rfl
 
 theorem mem_ptPull {p : EmitLogUpPull} (h : p ∈ ctrPulls) : p ∈ (aes128GcmPtDescriptor m n).logupPulls :=
   List.mem_append_right _ h
@@ -586,6 +596,7 @@ theorem rk_row (hsat : Sat (aes128GcmPtDescriptor m n) pub w) (r : Nat) (hr : r 
         by_cases h0 : r = 0
         · subst h0; exact za_r0 m pub w
         · simp only [h0, ↓reduceIte]; exact za_rnd m pub w r (by omega) (by omega) hr)
+      (ctrPulls_one_source p hp)
     have hj' : j < 16 := hj
     rw [hpst, hptt] at he
     have he' : ((EmitExpr.col "idx" :: bytesOf (byteE "rk")).map fun e => ofInt (evalZ (zk m n pub w j) e)) =

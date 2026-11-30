@@ -560,14 +560,31 @@ def pullSourceEntries (d : CanonicalDescriptor) (pub : PublicAssign d) (w : Witn
       let env := evalEmitColAt pub w src r
       (evalEmitExpr env s.selector, evalEmitTuple env s.tuple)
 
-/-- The entries of every source term, concatenated in term order; `none` if a table is unknown. -/
-def pullSourcesEntries (d : CanonicalDescriptor) (pub : PublicAssign d) (w : WitnessAssign d) :
+/-- `f`'s entries of every source term, concatenated in term order; `none` if any is `none`. -/
+def pullSourcesEntriesWith (f : EmitPullSource → Option (List (Fp61 × List Fp61))) :
     List EmitPullSource → Option (List (Fp61 × List Fp61))
   | [] => some []
   | s :: ss =>
-    match pullSourceEntries d pub w s, pullSourcesEntries d pub w ss with
+    match f s, pullSourcesEntriesWith f ss with
     | some e, some es => some (e ++ es)
     | _, _ => none
+
+/-- The entries of every source term, concatenated in term order; `none` if a table is unknown.
+The recursion is over `pullSourceEntries d pub w`, which reads `d` only through `d.tables`, so
+two descriptors with the same tables have definitionally equal pull clauses. -/
+def pullSourcesEntries (d : CanonicalDescriptor) (pub : PublicAssign d) (w : WitnessAssign d)
+    (ss : List EmitPullSource) : Option (List (Fp61 × List Fp61)) :=
+  pullSourcesEntriesWith (pullSourceEntries d pub w) ss
+
+theorem pullSourcesEntries_nil (d : CanonicalDescriptor) (pub : PublicAssign d)
+    (w : WitnessAssign d) : pullSourcesEntries d pub w [] = some [] := rfl
+
+theorem pullSourcesEntries_cons (d : CanonicalDescriptor) (pub : PublicAssign d)
+    (w : WitnessAssign d) (s : EmitPullSource) (ss : List EmitPullSource) :
+    pullSourcesEntries d pub w (s :: ss) =
+      match pullSourceEntries d pub w s, pullSourcesEntries d pub w ss with
+      | some e, some es => some (e ++ es)
+      | _, _ => none := rfl
 
 /-- A LogUp pull holds when every source selector is `0` or `1` on every row of its table, and
 for every tuple the selector-weighted count over all source terms and rows equals the

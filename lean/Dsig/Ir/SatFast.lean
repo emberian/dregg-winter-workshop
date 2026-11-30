@@ -163,7 +163,7 @@ theorem pullSourcesEntriesFast_eq (d : CanonicalDescriptor) (pub : PublicAssign 
   induction ss with
   | nil => rfl
   | cons s ss ih =>
-    simp only [pullSourcesEntriesFast, pullSourcesEntries, pullSourceEntriesFast_eq, ih]
+    simp only [pullSourcesEntriesFast, pullSourcesEntries_cons, pullSourceEntriesFast_eq, ih]
     rfl
 
 def logupPullSatFast {d : CanonicalDescriptor}
