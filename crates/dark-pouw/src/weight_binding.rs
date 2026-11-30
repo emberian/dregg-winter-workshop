@@ -5,17 +5,17 @@
 //! miner chooses its own job, and `B = 0` makes every transcript tile factor as
 //! `M_{i,l,j} = E_{L,i} (E_{R,l} F_{L,l}) F_{R,j} = H_{i,l} F_{R,j}`, with a right factor `F_{R,j}` that does not depend
 //! on `l` (`cheater::solve_plane_stacked_cheater`). That miner skips the useful product and keeps an `r x N` right
-//! operand cache-resident, and gets more tickets per second than an honest miner. With `B` the registered
+//! operand cache-resident; on skinny shapes it measured up to 1.64x the honest miner's ticket rate. With `B` the registered
 //! weight `W`, every tile is `A'_{i,l} W_{l,j} + (A'_{i,l} F_{L,l}) F_{R,j}`, the computation an honest miner does,
 //! whatever left operand the miner picks.
 //!
-//! Binding only the winning strip is not enough on its own: on a tile whose block `W_{l,j}` is zero or of low rank the
-//! stacked factorization is valid there. The record therefore carries the smallest rank of any `r x r` block `W_{l,j}`
+//! Binding only the winning strip is not enough on its own: on a tile whose block `W_{l,j}` is zero the stacked
+//! factorization `H_{i,l} F_{R,j}` is exact there, and a low-rank block makes the `X W` half cheap. The record therefore carries the smallest rank of any `r x r` block `W_{l,j}`
 //! modulo any plane prime, and a record whose blocks fall below `r - RANK_SLACK` is not admissible:
 //! [`verify_winning_tile_registered`] rejects every proof against it.
 //!
 //! The rank rule only excludes the shape the stacked factorization needs. It does not bound the cost of `X W`: a
-//! full-rank structured block (a permutation, a partial identity of rank `r - 8`, `I + u v^T`, a banded matrix) makes that
+//! structured block that passes the rule (a permutation, a diagonal with up to 8 zeros, `I + u v^T`, a banded matrix) makes that
 //! product cheap for every miner of the weight, honest or not, so such a weight is a cheap job rather than a cheat. No
 //! check on the weight can certify that its product has no fast algorithm; which weights are registered is the
 //! registry's trust decision (published model weights). No such registry governance exists yet: with permissionless
@@ -55,9 +55,9 @@ impl RegisteredWeight {
     }
 }
 
-/// Rank of an `r x r` matrix (row-major residues `< p`) over `GF(p)`.
+/// Rank of an `r x r` matrix (row-major bytes, reduced mod `p` first) over `GF(p)`.
 pub fn rank_mod_p(m: &[u8], r: usize, f: &Prime) -> usize {
-    let mut a: Vec<u32> = m.iter().map(|&v| v as u32).collect();
+    let mut a: Vec<u32> = m.iter().map(|&v| f.red(v as u32)).collect();
     let mut rank = 0;
     for col in 0..r {
         let Some(piv) = (rank..r).find(|&row| a[row * r + col] != 0) else { continue };
@@ -189,7 +189,8 @@ mod tests {
         };
         let a = vec![(0..d.m * k).map(|_| rnd()).collect::<Vec<u8>>()];
         let base: Vec<u8> = (0..k * n).map(|_| rnd()).collect();
-        for (deficit, want) in [(RANK_SLACK + 1, false), (RANK_SLACK, true)] {
+        // Literal deficits: changing RANK_SLACK in either direction breaks one of the two cases.
+        for (deficit, want) in [(9usize, false), (8usize, true)] {
             // Block (0, 0): rows r - deficit .. r copy row 0, so its rank is r - deficit (row 0 nonzero, rest random).
             let mut w = base.clone();
             for row in r - deficit..r {
@@ -254,6 +255,8 @@ mod tests {
         let mut dup = id.clone();
         dup[r..2 * r].copy_from_slice(&id[..r].to_vec());
         assert_eq!(rank_mod_p(&dup, r, &f), r - 1);
+        // Entries are reduced first: diag(1, 1, 251) has rank 2 modulo 251.
+        assert_eq!(rank_mod_p(&[1, 0, 0, 0, 1, 0, 0, 0, 251], 3, &f), 2);
     }
 
     /// The identity weight is full rank overall but its off-diagonal blocks are zero, so the stacked factorization is
