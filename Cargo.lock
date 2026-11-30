@@ -836,6 +836,7 @@ dependencies = [
  "aes",
  "dsig-binfield",
  "dsig-field 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=a7c2f0193b74c582668703c8964d32032b329e91)",
+ "dsig-realcrypto",
  "panzk-xorand",
 ]
 

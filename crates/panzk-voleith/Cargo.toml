@@ -11,3 +11,6 @@ aes = "0.8"
 dsig-field = { git = "https://github.com/emberian/dsig-v2", rev = "a7c2f0193b74c582668703c8964d32032b329e91" }
 dsig-binfield = { git = "https://github.com/emberian/dsig-v2", rev = "a7c2f0193b74c582668703c8964d32032b329e91" }
 panzk-xorand = { path = "../panzk-xorand" }
+
+[dev-dependencies]
+dsig-realcrypto = { git = "https://github.com/emberian/dsig-v2", rev = "a7c2f0193b74c582668703c8964d32032b329e91" }
