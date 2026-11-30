@@ -4,7 +4,7 @@ import Dsig.Horn.ParityDescriptor
 import Dsig.Horn.CfgDescriptor
 import Dsig.Horn.CongruenceDescriptor
 
-/-! # `dsig-emit` kinds of the Horn layer: `parity`, `ctl`, `ctl-nu`
+/-! # `dsig-emit` kinds of the Horn layer: `parity`, `ctl`, `ctl-nu`, `cfg`, `egraph`
 
 Each spec names the circuit its soundness theorem is about, and `hornSpec` returns that circuit's
 descriptor and manifest:
@@ -36,7 +36,10 @@ rule 0 -> t1 n0 t2 n0
 ```
 
 A `cfg` rule is `rule A -> X…` with `tN` a terminal letter and `nN` a nonterminal. An `egraph` rule is
-`rule LHS = RHS` over patterns `?N` (variable), `(leaf c)` and `(op a b)`.
+an equation `rule LHS = RHS`, used in both directions, over patterns `?N` (variable), `(leaf c)` and
+`(op a b)` with `op` a number. Every variable of an equation must occur under an operator on some
+side (otherwise the rule equates everything and the circuit would read it for every value). An
+`egraph` spec may have no rules: congruence closure alone. Lines starting with `#` are comments.
 
 Formulas are s-expressions: `tt`, `(p n)`, `(np n)` (proposition `n` holds / fails), `(and a b)`,
 `(or a b)`, `(ex a)`, `(ax a)`, and for `ctl` `(eu a b)`, `(au a b)`, for `ctl-nu` `(eg a)`,
@@ -160,7 +163,6 @@ private def keyedRules (text header : String) (keys : List String) :
         kv := kv ++ [(k, v)]
     for k in keys do
       unless kv.any (·.1 == k) do throw s!"missing key {k}"
-    if rules.isEmpty then throw "no rule lines"
     pure (kv, rules)
 
 private def sym (t : String) : Except String Dsig.Horn.Cfg.Sym :=
@@ -241,6 +243,7 @@ def hornSpec (kind text : String) : Except String HornArtifact := do
       s!"ctl-nu {repr φ}; goal s{(Dsig.Horn.CtlNu.subs φ).idxOf φ}(w)\n" ++ "\n".intercalate subs⟩
   | "cfg" =>
     let (kv, rules) ← keyedRules text "cfg v1" ["log_rows", "log_range", "start"]
+    if rules.isEmpty then throw "no rule lines"
     let (lr, lg) ← dims kv
     let G : Dsig.Horn.Cfg.Grammar := ⟨← nat (get kv "start"), ← rules.mapM cfgRule⟩
     let c := Dsig.Horn.Cfg.cfgCircuit G lr lg
@@ -251,6 +254,10 @@ def hornSpec (kind text : String) : Except String HornArtifact := do
     let (kv, rules) ← keyedRules text "egraph v1" ["log_rows", "log_range"]
     let (lr, lg) ← dims kv
     let R ← rules.mapM egraphRule
+    for r in (Dsig.Horn.Congruence.eqProgram R).rules do
+      let bound := r.body.flatMap Dsig.Datalog.Positive.Atom.vars
+      unless r.head.vars.all bound.contains do
+        throw "an equation has a variable that occurs under no operator; it would equate everything"
     let c := Dsig.Horn.Congruence.eqCircuit R lr lg
     unless c.wf do throw "circuit not well formed (an operator or constant at or above p61?)"
     pure ⟨compileDatalogDescriptor c, ⟨c, Dsig.Horn.Congruence.eqNames⟩, s!"egraph {repr R}; goal eq(x, y)"⟩
@@ -291,6 +298,13 @@ def hornSpec (kind text : String) : Except String HornArtifact := do
 -- refusals
 #guard (hornSpec "cfg" "cfg v1\nlog_rows 6\nlog_range 6\nstart 0\nrule 0 -> x1\n").toOption.isNone
 #guard (hornSpec "egraph" "egraph v1\nlog_rows 7\nlog_range 6\nrule (1 ?0) = ?0\n").toOption.isNone
+#guard (hornSpec "egraph" "egraph v1\nlog_rows 7\nlog_range 6\nrule (1 ?0 (leaf 0)) = ?1\n").toOption.isNone
+#guard (hornSpec "egraph" "egraph v1\nlog_rows 7\nlog_range 6\nrule ?0 = ?1\n").toOption.isNone
+#guard (hornSpec "cfg" "cfg v1\nlog_rows 6\nlog_range 6\nstart 0\n").toOption.isNone
+#guard (hornSpec "cfg" "cfg v1\nlog_rows 6\nlog_range 6\nstart 0\nrule 0 t1\n").toOption.isNone
+#guard match hornSpec "egraph" "egraph v1\nlog_rows 7\nlog_range 6\n" with
+  | .ok a => a.descriptor == compileDatalogDescriptor (Dsig.Horn.Congruence.eqCircuit [] 7 6)
+  | .error _ => false
 #guard (hornSpec "ctl" "ctl v1\nlog_rows 6\nlog_range 6\nformula (p 1_0)\n").toOption.isNone
 #guard (hornSpec "parity" "parity v1\nd 2\nlog_rows 2_4\nlog_range 6\n").toOption.isNone
 #guard (hornSpec "ctl" "ctl v1\nlog_rows 6\nlog_range 6\nformula (eg (p 0))\n").toOption.isNone
