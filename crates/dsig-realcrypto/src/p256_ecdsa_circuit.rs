@@ -67,6 +67,9 @@ pub struct Layout {
     /// `ec` holds `Q` in committed columns pulled from row `0` of `key` (multiplicity `km`),
     /// not in public columns on every row.
     pub key_pull: bool,
+    /// One range pull `rng` whose source terms are all of `ec`'s range-checked columns, against
+    /// one multiplicity column `m` (instead of one pull per column).
+    pub shared_rng: bool,
 }
 
 impl Layout {
@@ -77,10 +80,13 @@ impl Layout {
 }
 
 /// `p256EcdsaCfg`: 13-bit limbs committed as bits.
-pub const LAYOUT: Layout = Layout { w: W, l: L, lq: LQ, lqe: LQ, group: GROUP, kbits: KBITS, uw: UW, pull: false, fold: false, key_pull: false };
+pub const LAYOUT: Layout = Layout { w: W, l: L, lq: LQ, lqe: LQ, group: GROUP, kbits: KBITS, uw: UW, pull: false, fold: false, key_pull: false, shared_rng: false };
 
 /// `p256EcdsaCfgA`: byte limbs aligned with `p`, `ec` range-checked by pulls, products folded.
-pub const LAYOUT_A: Layout = Layout { w: 8, l: 32, lq: 33, lqe: 3, group: 4, kbits: 8, uw: 32, pull: true, fold: true, key_pull: true };
+pub const LAYOUT_A: Layout = Layout { w: 8, l: 32, lq: 33, lqe: 3, group: 4, kbits: 8, uw: 32, pull: true, fold: true, key_pull: true, shared_rng: false };
+
+/// `p256EcdsaCfgAShared`: `LAYOUT_A` with one shared range pull.
+pub const LAYOUT_A_SHARED: Layout = Layout { shared_rng: true, ..LAYOUT_A };
 
 /// Unsigned integers of any size, little-endian 32-bit words, no trailing zero word.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -498,6 +504,28 @@ impl Fill {
         ok
     }
 
+    /// The multiplicity column `m` of a range table whose one pull `rng` has every range-checked
+    /// column of `src` as a source term: how often each value (row `v`) occurs, over every source
+    /// term and row, each term's tuple evaluated on `src`'s cells. Returns whether every value is
+    /// below the table's rows.
+    fn count_range_shared(&mut self, desc: &PiopDescriptor, src: &Fill) -> bool {
+        let bus = desc.buses().iter().find(|b| b.name() == "rng").expect("the shared range pull");
+        let m = self.col("m");
+        let mut counts = vec![0u64; self.rows];
+        let mut ok = true;
+        for term in bus.terms().iter().filter(|t| t.table() == src.table) {
+            let [value] = term.tuple() else { panic!("a range term has one entry") };
+            for row in 0..src.rows {
+                match counts.get_mut(value.eval(|c| src.cols[c][row]).value() as usize) {
+                    Some(c) => *c += 1,
+                    None => ok = false,
+                }
+            }
+        }
+        self.cols[m] = counts.into_iter().map(Fp::new).collect();
+        ok
+    }
+
     fn fill_witness(&self, desc: &PiopDescriptor, wit: &mut Witness<'_>) {
         let t = &desc.tables()[self.table];
         for (i, c) in t.columns().iter().enumerate() {
@@ -598,6 +626,9 @@ fn slack(x: &Big, m: &Big) -> (Big, bool) {
 /// Transcript label of variant A (`p256_ecdsa_a`).
 pub const PROTOCOL_A: &[u8] = b"dsig-realcrypto/p256-ecdsa-a";
 
+/// Transcript label of `p256_ecdsa_a_shared`.
+pub const PROTOCOL_A_SHARED: &[u8] = b"dsig-realcrypto/p256-ecdsa-a-shared";
+
 impl EcdsaCircuit {
     /// `p256_ecdsa`: 13-bit limbs committed as bits.
     pub fn get() -> &'static Self {
@@ -609,6 +640,12 @@ impl EcdsaCircuit {
     pub fn get_a() -> &'static Self {
         static CIRCUIT: OnceLock<EcdsaCircuit> = OnceLock::new();
         CIRCUIT.get_or_init(|| Self::new(Pinned::P256EcdsaA.load(), LAYOUT_A, PROTOCOL_A))
+    }
+
+    /// `p256_ecdsa_a_shared`: `p256_ecdsa_a` with one shared range pull.
+    pub fn get_a_shared() -> &'static Self {
+        static CIRCUIT: OnceLock<EcdsaCircuit> = OnceLock::new();
+        CIRCUIT.get_or_init(|| Self::new(Pinned::P256EcdsaAShared.load(), LAYOUT_A_SHARED, PROTOCOL_A_SHARED))
     }
 
     fn new(desc: PiopDescriptor, lay: Layout, protocol: &'static [u8]) -> Self {
@@ -847,7 +884,7 @@ impl EcdsaCircuit {
         ok &= key.solve_carries(&self.desc, lay.group);
         let rng = lay.pull.then(|| {
             let mut r = self.fill("rng");
-            ok &= r.count_range(&ec);
+            ok &= if lay.shared_rng { r.count_range_shared(&self.desc, &ec) } else { r.count_range(&ec) };
             r
         });
         Assignment { ec, fin, key, rng, closes: ok, result: acc }
@@ -857,6 +894,7 @@ impl EcdsaCircuit {
     /// range-checked value is in range (always true without pulls).
     pub fn recount_range(&self, a: &mut Assignment) -> bool {
         match a.rng.as_mut() {
+            Some(r) if self.lay.shared_rng => r.count_range_shared(&self.desc, &a.ec),
             Some(r) => r.count_range(&a.ec),
             None => true,
         }
