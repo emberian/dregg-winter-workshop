@@ -709,39 +709,39 @@ theorem queries_table :
       [526, 526, 536, 543, 547, 549, 552, 555, 558, 561, 564, 567, 570] := by
   decide +kernel
 
-/-! ## Teeth -/
+/-! ## Mutations the checker rejects -/
 
 /-- The unique-decoding analysis of the earlier rate-half profile (`checkWhirAboveJohnsonWitness`
     at agreement `3n/4 + 2`) rejects every query count of the table. -/
-theorem tooth_unique_analysis_rejects :
+theorem unique_decoding_checker_rejects_johnson_budget :
     (List.range 13).all (fun i => !checkWhirAboveJohnsonWitness
       { rateHalfWitness (16 + i) with queries := queries (16 + i) }) = true := by
   decide +kernel
 
 /-- One agreement fewer at `2^28` cells is rejected. -/
-theorem tooth_agreement_minus_one :
+theorem check_rejects_agreement_minus_one :
     ¬ (check { table 28 with A := (table 28).A - 1 } = true) := by
   decide +kernel
 
 /-- The unique-decoding mask multiplicity 16 does not cover the Johnson-radius agreement. -/
-theorem tooth_mask_sixteen :
+theorem check_rejects_mask_multiplicity_sixteen :
     ¬ (check { table 28 with maskM := 16 } = true) := by
   decide +kernel
 
 /-- An agreement at which the top-level Johnson denominator vanishes fails the entry check by
     itself. -/
-theorem tooth_entry_at_johnson_radius :
+theorem entryOk_rejects_agreement_at_johnson_radius :
     ¬ (entryOk { table 28 with A := 5931645 } = true) := by
   decide +kernel
 
 /-- One query fewer misses the exact query bound. -/
-theorem tooth_one_query_fewer :
+theorem check_rejects_one_query_fewer :
     ¬ (check { table 28 with queries := (table 28).queries - 1 } = true) := by
   decide +kernel
 
 /-- The interpolation parameters of the unique-decoding certificate (`m = 3`, `D_y = 14`) fail
     at the Johnson-radius thresholds. -/
-theorem tooth_unique_interpolation :
+theorem check_rejects_unique_decoding_interpolation :
     ¬ (check { table 28 with levels := (table 28).levels.map (fun p => (p.1, 3, 14)) } = true) := by
   decide +kernel
 
@@ -754,11 +754,11 @@ theorem tooth_unique_interpolation :
 #verify_constructive Qsag.RateHalfJohnson.check_entry_list
 #verify_constructive Qsag.RateHalfJohnson.check_queries
 #verify_constructive Qsag.RateHalfJohnson.table_certified
-#tooth_pair Qsag.RateHalfJohnson.table_certified vs Qsag.RateHalfJohnson.tooth_agreement_minus_one
-#tooth_pair Qsag.RateHalfJohnson.table_certified vs Qsag.RateHalfJohnson.tooth_mask_sixteen
-#tooth_pair Qsag.RateHalfJohnson.table_certified vs Qsag.RateHalfJohnson.tooth_one_query_fewer
-#tooth_pair Qsag.RateHalfJohnson.table_certified vs Qsag.RateHalfJohnson.tooth_unique_interpolation
-#tooth_pair Qsag.RateHalfJohnson.table_certified vs Qsag.RateHalfJohnson.tooth_entry_at_johnson_radius
+#tooth_pair Qsag.RateHalfJohnson.table_certified vs Qsag.RateHalfJohnson.check_rejects_agreement_minus_one
+#tooth_pair Qsag.RateHalfJohnson.table_certified vs Qsag.RateHalfJohnson.check_rejects_mask_multiplicity_sixteen
+#tooth_pair Qsag.RateHalfJohnson.table_certified vs Qsag.RateHalfJohnson.check_rejects_one_query_fewer
+#tooth_pair Qsag.RateHalfJohnson.table_certified vs Qsag.RateHalfJohnson.check_rejects_unique_decoding_interpolation
+#tooth_pair Qsag.RateHalfJohnson.table_certified vs Qsag.RateHalfJohnson.entryOk_rejects_agreement_at_johnson_radius
 
 end RateHalfJohnson
 end Qsag
