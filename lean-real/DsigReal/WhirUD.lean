@@ -9,13 +9,13 @@ import Dsig.ConcreteSecurity.WhirShipped
 
 `Dsig.ConcreteSecurity.Whir.BCIKS20_Thm1_4_UniqueDecoding U` is a statement about the
 uninterpreted list size `U.list` and mutual correlated agreement error `U.mca`. Here both are
-defined, over the field `E = GF(p^5)` of the WHIR calculator, as the worst case over all
-Reed-Solomon codes on `2^d` distinct points of `E` with rate at most `rho`:
+defined, over the field `E = GF(p^5)` of the WHIR calculator:
 
 * `rsList d rho theta`: the most codewords agreeing with one word on a `theta` fraction of the
-  points;
-* `rsMca d rho theta`: the largest fraction of challenges `α ∈ E` that are bad
-  (`ReedSolomon.badChallenges`) at agreement `theta`.
+  points, over all Reed-Solomon codes on `2^d` distinct points of `E` with rate at most `rho`;
+* `rsMca d k theta`: the largest fraction of challenges `α ∈ E` that are bad
+  (`ReedSolomon.badChallenges`) at agreement `theta`, over the Reed-Solomon codes of dimension
+  exactly `k` on `2^d` distinct points of `E` and all pairs of words.
 
 `ud_of_BCIKS20_Thm4_1` proves `BCIKS20_Thm1_4_UniqueDecoding` for every interpretation that uses
 these two quantities, from `ReedSolomon.BCIKS20_Thm4_1`: the list-size half needs nothing
@@ -74,11 +74,11 @@ noncomputable def rsList (d : ℕ) (rho theta : Frac) : ℕ :=
     m = #(univ.filter fun c => IsCodeword dom k c ∧ theta.num * 2 ^ d ≤ #(agreeSet w c) * theta.den)}
 
 /-- The largest fraction of challenges in `E` that are bad (`badChallenges`) at agreement
-`theta`, over Reed-Solomon codes on `2^d` points of `E` with rate at most `rho` and all pairs of
+`theta`, over the Reed-Solomon codes of dimension `k` on `2^d` points of `E` and all pairs of
 words. -/
-noncomputable def rsMca (d : ℕ) (rho theta : Frac) : Frac :=
-  overE (sSup {b | ∃ (dom : Fin (2 ^ d) ↪ E) (k : ℕ) (u₀ u₁ : Fin (2 ^ d) → E),
-    k * rho.den ≤ rho.num * 2 ^ d ∧ b = #(badChallenges dom k (agreeSize theta (2 ^ d)) u₀ u₁)})
+noncomputable def rsMca (d k : ℕ) (theta : Frac) : Frac :=
+  overE (sSup {b | ∃ (dom : Fin (2 ^ d) ↪ E) (u₀ u₁ : Fin (2 ^ d) → E),
+    b = #(badChallenges dom k (agreeSize theta (2 ^ d)) u₀ u₁)})
 
 /-- At `theta = (1 + rho)/2` and rate at most `rho < 1`, an agreement size `a` and a dimension `k`
 satisfy `2 e + k ≤ n` and `n - e ≤ a` for `e = (n - k)/2`. -/
@@ -117,15 +117,14 @@ theorem rsList_ud (d : ℕ) (rho : Frac) (h1 : rho.num < rho.den) : rsList d rho
   exact eq_of_close hek hc.1 hc'.1 he he'
 
 /-- **Unique decoding, mutual correlated agreement.** Under `BCIKS20_Thm4_1`, at agreement
-`(1 + rho)/2` at most `2^d` challenges of `E` are bad for any pair of words and any
-Reed-Solomon code on `2^d` points with rate at most `rho < 1`. -/
-theorem rsMca_ud (hBC : BCIKS20_Thm4_1) (d : ℕ) (rho : Frac) (h1 : rho.num < rho.den) :
-    rsMca d rho (udTheta rho) ≤ udMca d := by
-  have hb : sSup {b | ∃ (dom : Fin (2 ^ d) ↪ E) (k : ℕ) (u₀ u₁ : Fin (2 ^ d) → E),
-      k * rho.den ≤ rho.num * 2 ^ d ∧
+`(1 + rho)/2` at most `2^d` challenges of `E` are bad for any pair of words and the
+Reed-Solomon code of any dimension `k ≤ rho 2^d` on `2^d` points, `rho < 1`. -/
+theorem rsMca_ud (hBC : BCIKS20_Thm4_1) (d k : ℕ) (rho : Frac) (h1 : rho.num < rho.den)
+    (hk : k * rho.den ≤ rho.num * 2 ^ d) : rsMca d k (udTheta rho) ≤ udMca d := by
+  have hb : sSup {b | ∃ (dom : Fin (2 ^ d) ↪ E) (u₀ u₁ : Fin (2 ^ d) → E),
         b = #(badChallenges dom k (agreeSize (udTheta rho) (2 ^ d)) u₀ u₁)} ≤ 2 ^ d := by
     apply csSup_le'
-    rintro b ⟨dom, k, u₀, u₁, hk, rfl⟩
+    rintro b ⟨dom, u₀, u₁, rfl⟩
     obtain ⟨hek, he⟩ := ud_sizes h1 hk (le_agreeSize_mul _ _)
     exact badChallenges_card_le hBC dom hek he u₀ u₁
   show _ * fieldE ≤ 2 ^ d * fieldE
@@ -150,7 +149,7 @@ theorem rsModel_rom (rbr : Schedule → Frac) (qrom rom : Schedule → ℕ → F
 `BCIKS20_Thm4_1`. -/
 theorem ud_of_BCIKS20_Thm4_1 (hBC : BCIKS20_Thm4_1) (rbr : Schedule → Frac) (qrom rom : Schedule → ℕ → Frac) :
     BCIKS20_Thm1_4_UniqueDecoding (rsModel rbr qrom rom) :=
-  fun d rho _ h1 => ⟨rsList_ud d rho h1, rsMca_ud hBC d rho h1⟩
+  ⟨fun d rho _ h1 => rsList_ud d rho h1, fun d k rho _ h1 hk => rsMca_ud hBC d k rho h1 hk⟩
 
 /-- **Unique-decoding schedules, round-by-round.** For the 46 unique-decoding schedules, under
 `BCIKS20_Thm4_1` and the WHIR round-by-round claim for Reed-Solomon codes over `E`, the
