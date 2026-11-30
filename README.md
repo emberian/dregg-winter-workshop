@@ -1,4 +1,6 @@
-# aikwua: verifying what happens in AI datacenters, and where our research bears on it
+# aikwua: ai kW usage agreements
+
+verifying what happens in AI datacenters, and where our research bears on it
 
 This repository has three parts:
 
