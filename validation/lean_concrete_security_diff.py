@@ -3,7 +3,7 @@
 """Differential of the Lean lattice bounds against the Python estimator. Regression gate only.
 
 The Lean side is the source of truth: the numbers are read from the theorem statements in
-`lean/Hfhss/ConcreteSecurity/Shipped/*.lean` (which the Lean build checks), not from the certificate
+`lean/Hfhss/ConcreteSecurity/Shipped/**/*.lean` (which the Lean build checks), not from the certificate
 generator. For every row and cost model this recomputes the three attack costs with
 `spikes/compact_mlwe_lwe_estimate.py` (plain-LWE rows) or `validation/concrete_lattice_estimator.py`
 (ring rows: GSA primal, dual, ordered dual hybrid with the orbit credit) and requires
@@ -32,6 +32,7 @@ sys.path.insert(0, os.path.join(HERE, "..", "spikes"))
 import compact_mlwe_lwe_estimate as est  # noqa: E402
 sys.path.insert(0, HERE)
 import concrete_lattice_estimator as val  # noqa: E402
+from lattice_bound_certificates import PLANES_LOW_BITS  # noqa: E402
 
 LEAN_DIR = os.path.join(HERE, "..", "lean", "Hfhss", "ConcreteSecurity", "Shipped")
 SIEVE = {"spikeClassical": 0.292, "spikeQuantum": 0.265}
@@ -43,11 +44,18 @@ SLACK = 0.06  # estimator float noise and its 0.1-bit reporting
 # Ring rows (`validation/concrete_lattice_estimator.py`, GSA primal; its m grid has nine points).
 RING_COEFF = {"validationClassical": val.CLASSICAL, "validationQuantum": val.QUANTUM}
 RING_GAP = {"primal_beta": 2, "dual": 0.4, "hybrid_classical": 5.2, "hybrid_quantum": 8.2}
+# Every shipped row and model: 13 plain-LWE rows and 7 ring rows, two cost models each. A run over all
+# rows that finds a different number fails, so a moved or renamed file cannot empty the gate.
+EXPECTED_PAIRS = 40
+
+
+def lean_files():
+    return sorted(glob.glob(os.path.join(LEAN_DIR, "**", "*.lean"), recursive=True))
 
 
 def lean_rows():
     params, views, rows = {}, {}, []
-    for path in sorted(glob.glob(os.path.join(LEAN_DIR, "*.lean"))):
+    for path in lean_files():
         text = open(path).read()
         for m in re.finditer(r"def (\w+)\.params : LweParams := ⟨(\d+), (\d+), (\d+), (\d+), (\d+), (\d+)⟩", text):
             params[m.group(1)] = tuple(int(x) for x in m.groups()[1:])
@@ -66,7 +74,7 @@ def lean_rows():
 
 def lean_ring_rows():
     params, weights, rows = {}, {}, []
-    for path in sorted(glob.glob(os.path.join(LEAN_DIR, "*.lean"))):
+    for path in lean_files():
         text = open(path).read()
         for m in re.finditer(r"def (\w+)\.params : LweParams := ⟨(\d+), (\d+), (\d+), (\d+), (\d+), (\d+)⟩", text):
             params[m.group(1)] = tuple(int(x) for x in m.groups()[1:])
@@ -123,7 +131,8 @@ def main():
         py_dual = o["dual"]["quantum" if quantum else "classical"]
         py_hyb = (o["hybrid_q"] if quantum else o["hybrid"])["bits"]
         gap_h = GAP["hybrid_quantum" if quantum else "hybrid_classical"]
-        tight = not (r["dual"] == 128.0 and r["hybrid"] == 128.0)  # rows stated only at the 128-bit target
+        # rows stated at a fixed threshold (generator: planes 1-3 at PLANES_LOW_BITS), not at their optimum
+        tight = not (r["dual"] == r["hybrid"] == float(PLANES_LOW_BITS))
         checks = [
             ("primal", r["primal_beta"] <= py_beta, (not tight) or py_beta - r["primal_beta"] <= GAP["primal_beta"]),
             ("dual", r["dual"] <= py_dual + SLACK, (not tight) or py_dual - r["dual"] <= GAP["dual"]),
@@ -139,7 +148,7 @@ def main():
         out.append(dict(row=r["row"], model=r["tag"], n=r["n"], log2_q=math.log2(r["q"]), honest_shares=r["honest"],
                         lean=dict(primal_beta=r["primal_beta"], dual_bits=r["dual"], hybrid_bits=r["hybrid"]),
                         python=dict(primal_beta=py_beta, dual_bits=py_dual, hybrid_bits=py_hyb),
-                        stated_at_target_only=not tight))
+                        stated_at_fixed_threshold=not tight))
     for r in [r for r in lean_ring_rows() if args.row is None or r["row"] in args.row]:
         o = ring_oracle(r)
         gap_h = RING_GAP["hybrid_quantum" if r["tag"] == "quantum" else "hybrid_classical"]
@@ -164,6 +173,8 @@ def main():
         with open(os.path.join(HERE, "results", "lean_concrete_security_diff.json"), "w") as fh:
             json.dump(dict(gap_limits=GAP, ring_gap_limits=RING_GAP, rows=out, failures=bad), fh, indent=1)
             fh.write("\n")
+    if args.row is None and len(rows) != EXPECTED_PAIRS:
+        bad.append(f"found {len(rows)} row/model pairs in the Lean files, expected {EXPECTED_PAIRS}")
     for b in bad:
         print("FAIL", b)
     print("differential:", "FAIL" if bad else "ok", f"({len(rows)} row/model pairs)")

@@ -28,7 +28,7 @@
     "dual_bits": 153.59199999999998,
     "hybrid_bits": 152.28803429739023
    },
-   "stated_at_target_only": false
+   "stated_at_fixed_threshold": false
   },
   {
    "row": "pt6n2560Joint",
@@ -46,7 +46,7 @@
     "dual_bits": 139.39000000000001,
     "hybrid_bits": 137.59058316912805
    },
-   "stated_at_target_only": false
+   "stated_at_fixed_threshold": false
   },
   {
    "row": "q5n2048Joint",
@@ -64,7 +64,7 @@
     "dual_bits": 144.248,
     "hybrid_bits": 142.83654432932542
    },
-   "stated_at_target_only": false
+   "stated_at_fixed_threshold": false
   },
   {
    "row": "q5n2048Joint",
@@ -82,7 +82,7 @@
     "dual_bits": 130.91,
     "hybrid_bits": 128.95934028273683
    },
-   "stated_at_target_only": false
+   "stated_at_fixed_threshold": false
   },
   {
    "row": "planes1",
@@ -91,16 +91,16 @@
    "log2_q": 7.971543553950772,
    "honest_shares": 2,
    "lean": {
-    "primal_beta": 439,
-    "dual_bits": 128.0,
-    "hybrid_bits": 128.0
+    "primal_beta": 658,
+    "dual_bits": 192.0,
+    "hybrid_bits": 192.0
    },
    "python": {
     "primal_beta": 2394,
     "dual_bits": 692.6239999999999,
     "hybrid_bits": 655.3146557316504
    },
-   "stated_at_target_only": true
+   "stated_at_fixed_threshold": true
   },
   {
    "row": "planes1",
@@ -109,16 +109,16 @@
    "log2_q": 7.971543553950772,
    "honest_shares": 2,
    "lean": {
-    "primal_beta": 484,
-    "dual_bits": 128.0,
-    "hybrid_bits": 128.0
+    "primal_beta": 725,
+    "dual_bits": 192.0,
+    "hybrid_bits": 192.0
    },
    "python": {
     "primal_beta": 2394,
     "dual_bits": 628.58,
     "hybrid_bits": 561.0191345178
    },
-   "stated_at_target_only": true
+   "stated_at_fixed_threshold": true
   },
   {
    "row": "planes2",
@@ -127,16 +127,16 @@
    "log2_q": 15.884432890180733,
    "honest_shares": 2,
    "lean": {
-    "primal_beta": 439,
-    "dual_bits": 128.0,
-    "hybrid_bits": 128.0
+    "primal_beta": 658,
+    "dual_bits": 192.0,
+    "hybrid_bits": 192.0
    },
    "python": {
     "primal_beta": 1362,
     "dual_bits": 395.368,
     "hybrid_bits": 382.7955389590054
    },
-   "stated_at_target_only": true
+   "stated_at_fixed_threshold": true
   },
   {
    "row": "planes2",
@@ -145,16 +145,16 @@
    "log2_q": 15.884432890180733,
    "honest_shares": 2,
    "lean": {
-    "primal_beta": 484,
-    "dual_bits": 128.0,
-    "hybrid_bits": 128.0
+    "primal_beta": 725,
+    "dual_bits": 192.0,
+    "hybrid_bits": 192.0
    },
    "python": {
     "primal_beta": 1362,
     "dual_bits": 358.81,
     "hybrid_bits": 335.8016944547755
    },
-   "stated_at_target_only": true
+   "stated_at_fixed_threshold": true
   },
   {
    "row": "planes3",
@@ -163,16 +163,16 @@
    "log2_q": 23.78529969816148,
    "honest_shares": 2,
    "lean": {
-    "primal_beta": 439,
-    "dual_bits": 128.0,
-    "hybrid_bits": 128.0
+    "primal_beta": 658,
+    "dual_bits": 192.0,
+    "hybrid_bits": 192.0
    },
    "python": {
     "primal_beta": 894,
     "dual_bits": 259.88,
     "hybrid_bits": 254.41355119568775
    },
-   "stated_at_target_only": true
+   "stated_at_fixed_threshold": true
   },
   {
    "row": "planes3",
@@ -181,16 +181,16 @@
    "log2_q": 23.78529969816148,
    "honest_shares": 2,
    "lean": {
-    "primal_beta": 484,
-    "dual_bits": 128.0,
-    "hybrid_bits": 128.0
+    "primal_beta": 725,
+    "dual_bits": 192.0,
+    "hybrid_bits": 192.0
    },
    "python": {
     "primal_beta": 894,
     "dual_bits": 235.85000000000002,
     "hybrid_bits": 226.4031170232843
    },
-   "stated_at_target_only": true
+   "stated_at_fixed_threshold": true
   },
   {
    "row": "planes4",
@@ -199,16 +199,16 @@
    "log2_q": 31.649485842815764,
    "honest_shares": 2,
    "lean": {
-    "primal_beta": 439,
-    "dual_bits": 128.0,
-    "hybrid_bits": 128.0
+    "primal_beta": 640,
+    "dual_bits": 186.0,
+    "hybrid_bits": 181.6
    },
    "python": {
     "primal_beta": 640,
     "dual_bits": 186.296,
     "hybrid_bits": 183.622475189538
    },
-   "stated_at_target_only": true
+   "stated_at_fixed_threshold": false
   },
   {
    "row": "planes4",
@@ -217,16 +217,16 @@
    "log2_q": 31.649485842815764,
    "honest_shares": 2,
    "lean": {
-    "primal_beta": 484,
-    "dual_bits": 128.0,
-    "hybrid_bits": 128.0
+    "primal_beta": 640,
+    "dual_bits": 168.8,
+    "hybrid_bits": 160.3
    },
    "python": {
     "primal_beta": 640,
     "dual_bits": 169.07000000000002,
     "hybrid_bits": 164.7024807430899
    },
-   "stated_at_target_only": true
+   "stated_at_fixed_threshold": false
   },
   {
    "row": "planes5",
@@ -244,7 +244,7 @@
     "dual_bits": 141.328,
     "hybrid_bits": 139.72954322445108
    },
-   "stated_at_target_only": false
+   "stated_at_fixed_threshold": false
   },
   {
    "row": "planes5",
@@ -262,7 +262,7 @@
     "dual_bits": 128.26000000000002,
     "hybrid_bits": 125.93358474642655
    },
-   "stated_at_target_only": false
+   "stated_at_fixed_threshold": false
   },
   {
    "row": "planes6",
@@ -280,7 +280,7 @@
     "dual_bits": 150.672,
     "hybrid_bits": 149.5482901108424
    },
-   "stated_at_target_only": false
+   "stated_at_fixed_threshold": false
   },
   {
    "row": "planes6",
@@ -298,7 +298,7 @@
     "dual_bits": 136.74,
     "hybrid_bits": 134.83560167193298
    },
-   "stated_at_target_only": false
+   "stated_at_fixed_threshold": false
   },
   {
    "row": "planes7",
@@ -316,7 +316,7 @@
     "dual_bits": 158.26399999999998,
     "hybrid_bits": 157.017681180229
    },
-   "stated_at_target_only": false
+   "stated_at_fixed_threshold": false
   },
   {
    "row": "planes7",
@@ -334,7 +334,7 @@
     "dual_bits": 143.63,
     "hybrid_bits": 141.60010553320527
    },
-   "stated_at_target_only": false
+   "stated_at_fixed_threshold": false
   },
   {
    "row": "planes8",
@@ -352,7 +352,7 @@
     "dual_bits": 164.10399999999998,
     "hybrid_bits": 162.94769636326143
    },
-   "stated_at_target_only": false
+   "stated_at_fixed_threshold": false
   },
   {
    "row": "planes8",
@@ -370,7 +370,7 @@
     "dual_bits": 148.93,
     "hybrid_bits": 146.9894912916975
    },
-   "stated_at_target_only": false
+   "stated_at_fixed_threshold": false
   },
   {
    "row": "planes9",
@@ -388,7 +388,7 @@
     "dual_bits": 168.77599999999998,
     "hybrid_bits": 167.8638104815399
    },
-   "stated_at_target_only": false
+   "stated_at_fixed_threshold": false
   },
   {
    "row": "planes9",
@@ -406,7 +406,7 @@
     "dual_bits": 153.17000000000002,
     "hybrid_bits": 151.6417250525016
    },
-   "stated_at_target_only": false
+   "stated_at_fixed_threshold": false
   },
   {
    "row": "pt6n2560TwoCorrupt",
@@ -424,7 +424,7 @@
     "dual_bits": 146.584,
     "hybrid_bits": 144.90528946278533
    },
-   "stated_at_target_only": false
+   "stated_at_fixed_threshold": false
   },
   {
    "row": "pt6n2560TwoCorrupt",
@@ -442,7 +442,7 @@
     "dual_bits": 133.03,
     "hybrid_bits": 129.32176060629234
    },
-   "stated_at_target_only": false
+   "stated_at_fixed_threshold": false
   },
   {
    "row": "q5n2048TwoCorrupt",
@@ -460,7 +460,7 @@
     "dual_bits": 136.65599999999998,
     "hybrid_bits": 134.594176827956
    },
-   "stated_at_target_only": false
+   "stated_at_fixed_threshold": false
   },
   {
    "row": "q5n2048TwoCorrupt",
@@ -478,7 +478,79 @@
     "dual_bits": 124.02000000000001,
     "hybrid_bits": 119.94156416698704
    },
-   "stated_at_target_only": false
+   "stated_at_fixed_threshold": false
+  },
+  {
+   "row": "bonsai4Plane",
+   "model": "classical",
+   "n": 2304,
+   "log2_q": 31.79092424735536,
+   "aut": 2304,
+   "lean": {
+    "primal_beta": 749,
+    "dual_bits": 218.1,
+    "hybrid_bits": 212.2
+   },
+   "python": {
+    "primal_beta": 749,
+    "dual_bits": 218.416,
+    "hybrid_bits": 213.56323152645382
+   },
+   "estimator": "validation/concrete_lattice_estimator.py (GSA primal)"
+  },
+  {
+   "row": "bonsai4Plane",
+   "model": "quantum",
+   "n": 2304,
+   "log2_q": 31.79092424735536,
+   "aut": 2304,
+   "lean": {
+    "primal_beta": 749,
+    "dual_bits": 191.9,
+    "hybrid_bits": 182.2
+   },
+   "python": {
+    "primal_beta": 749,
+    "dual_bits": 192.23600000000002,
+    "hybrid_bits": 184.58323471586462
+   },
+   "estimator": "validation/concrete_lattice_estimator.py (GSA primal)"
+  },
+  {
+   "row": "tier2RingFhe",
+   "model": "classical",
+   "n": 4608,
+   "log2_q": 60.98868468677217,
+   "aut": 4608,
+   "lean": {
+    "primal_beta": 853,
+    "dual_bits": 248.7,
+    "hybrid_bits": 244.9
+   },
+   "python": {
+    "primal_beta": 854,
+    "dual_bits": 248.784,
+    "hybrid_bits": 245.8742778079515
+   },
+   "estimator": "validation/concrete_lattice_estimator.py (GSA primal)"
+  },
+  {
+   "row": "tier2RingFhe",
+   "model": "quantum",
+   "n": 4608,
+   "log2_q": 60.98868468677217,
+   "aut": 4608,
+   "lean": {
+    "primal_beta": 853,
+    "dual_bits": 218.9,
+    "hybrid_bits": 212.2
+   },
+   "python": {
+    "primal_beta": 854,
+    "dual_bits": 218.964,
+    "hybrid_bits": 213.84430361520086
+   },
+   "estimator": "validation/concrete_lattice_estimator.py (GSA primal)"
   },
   {
    "row": "tmhssN2304",
@@ -549,78 +621,6 @@
     "primal_beta": 506,
     "dual_bits": 130.042,
     "hybrid_bits": 128.24973702917808
-   },
-   "estimator": "validation/concrete_lattice_estimator.py (GSA primal)"
-  },
-  {
-   "row": "tier2RingFhe",
-   "model": "classical",
-   "n": 4608,
-   "log2_q": 60.98868468677217,
-   "aut": 4608,
-   "lean": {
-    "primal_beta": 853,
-    "dual_bits": 248.7,
-    "hybrid_bits": 244.9
-   },
-   "python": {
-    "primal_beta": 854,
-    "dual_bits": 248.784,
-    "hybrid_bits": 245.8742778079515
-   },
-   "estimator": "validation/concrete_lattice_estimator.py (GSA primal)"
-  },
-  {
-   "row": "tier2RingFhe",
-   "model": "quantum",
-   "n": 4608,
-   "log2_q": 60.98868468677217,
-   "aut": 4608,
-   "lean": {
-    "primal_beta": 853,
-    "dual_bits": 218.9,
-    "hybrid_bits": 212.2
-   },
-   "python": {
-    "primal_beta": 854,
-    "dual_bits": 218.964,
-    "hybrid_bits": 213.84430361520086
-   },
-   "estimator": "validation/concrete_lattice_estimator.py (GSA primal)"
-  },
-  {
-   "row": "bonsai4Plane",
-   "model": "classical",
-   "n": 2304,
-   "log2_q": 31.79092424735536,
-   "aut": 2304,
-   "lean": {
-    "primal_beta": 749,
-    "dual_bits": 218.1,
-    "hybrid_bits": 212.2
-   },
-   "python": {
-    "primal_beta": 749,
-    "dual_bits": 218.416,
-    "hybrid_bits": 213.56323152645382
-   },
-   "estimator": "validation/concrete_lattice_estimator.py (GSA primal)"
-  },
-  {
-   "row": "bonsai4Plane",
-   "model": "quantum",
-   "n": 2304,
-   "log2_q": 31.79092424735536,
-   "aut": 2304,
-   "lean": {
-    "primal_beta": 749,
-    "dual_bits": 191.9,
-    "hybrid_bits": 182.2
-   },
-   "python": {
-    "primal_beta": 749,
-    "dual_bits": 192.23600000000002,
-    "hybrid_bits": 184.58323471586462
    },
    "estimator": "validation/concrete_lattice_estimator.py (GSA primal)"
   },
