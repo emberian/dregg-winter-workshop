@@ -26,14 +26,16 @@ basis factors (`X_{2^l + j} = W_l · X_j`, so `w_i = W_l(u_i)` and `h_j = X_j`),
 degree `j` with a nonzero leading coefficient (it is a product of subspace polynomials of degrees
 `2^b` for the bits `b` of `j`), and that `W_l` has no zero on the evaluation domain (the domain
 `X^{d_0} + span(1, …, X^{d_0 - 1})` misses `span(1, …, X^{l-1})`, the zero set of `W_l`). The
-Rust tests `pads_factor_has_no_zero_on_the_domain` and `high_basis_is_the_factor_times_the_low_basis`
-in `crates/dsig-binfield/src/zk_pcs.rs` check the last two on the shipped domain; neither is
-proved here. Distinctness of the queried points is what `sample_queries` gives (distinct fibers,
+Rust tests in `crates/dsig-binfield/src/zk_pcs.rs` check these on the shipped domain:
+`pads_factor_has_no_zero_on_the_domain` (and that on the linear subspace its zeros are exactly
+`span(1, …, X^{l-1})`), `high_basis_is_the_factor_times_the_low_basis` (every pad `j < κ`, and
+`q = κ`), and `low_basis_has_degree_j` (`X_j` has degree exactly `j`, for the `j` it tries).
+None of these is proved here. Distinctness of the queried points is what `sample_queries` gives (distinct fibers,
 and the points of one fiber are distinct).
 
-`interpolation_needs_distinct_points`: with two equal points and different targets no polynomial
-fits; `pads_map_not_onto_with_a_zero_factor`: a zero `w_i` makes the target `1` at `i`
-unreachable.
+`no_right_inverse_with_repeated_points`: two equal queried points with equal weights give every
+pad vector the same value at both, so there is no right inverse; `pads_map_not_onto_with_a_zero_factor`:
+a zero `w_i` makes the target `1` at `i` unreachable.
 
 [Dia25] Diamond. Zero-knowledge polynomial commitment in binary fields. ePrint 2025/1015.
 -/
@@ -292,9 +294,29 @@ end Field
 
 /-! ## The hypotheses are needed -/
 
-/-- Two equal points with different targets: no function, polynomial or not, fits both. -/
-theorem interpolation_needs_distinct_points {F : Type} [Field F] (g : F → F) (x₀ : F) :
-    ¬ (g x₀ = 0 ∧ g x₀ = 1) := fun ⟨h0, h1⟩ => Field.zero_ne_one (h0.symm.trans h1)
+/-- **Repeated points.** If queried points `0` and `1` coincide with equal weights, every pad vector
+opens to the same value at both, so the target `(0, 1)` is not reached: the pads map has no right
+inverse, and `pads_right_inverse` needs `hdist`. -/
+theorem pads_map_not_onto_with_repeated_points {F : Type} [Field F] (S : Shape F) (C : Nat → Nat → F)
+    (x w : Nat → F) (hx : x 0 = x 1) (hw : w 0 = w 1)
+    (hH : ∀ j i, j < S.κ → i < 2 → S.H j i = w i * basis C j (x i)) :
+    ¬ ∃ p : Nat → F, high S p 0 = 0 ∧ high S p 1 = 1 := by
+  rintro ⟨p, h0, h1⟩
+  have : high S p 0 = high S p 1 := by
+    unfold high
+    exact psum_congr _ _ _ fun j hj => by rw [hH j 0 hj (by omega), hH j 1 hj (by omega), hx, hw]
+  rw [h0, h1] at this
+  exact Field.zero_ne_one this
+
+/-- With repeated points the shape has no right inverse at all. -/
+theorem no_right_inverse_with_repeated_points {F : Type} [Field F] (S : Shape F) (C : Nat → Nat → F)
+    (x w : Nat → F) (hq : 2 ≤ S.q) (hx : x 0 = x 1) (hw : w 0 = w 1)
+    (hH : ∀ j i, j < S.κ → i < 2 → S.H j i = w i * basis C j (x i)) :
+    ∀ Ainv : (Nat → F) → Nat → F, ¬ RightInverse S Ainv := by
+  intro Ainv hA
+  let v : Nat → F := fun i => if i = 0 then 0 else 1
+  exact pads_map_not_onto_with_repeated_points S C x w hx hw hH
+    ⟨Ainv v, by rw [hA v 0 (by omega)]; rfl, by rw [hA v 1 (by omega)]; rfl⟩
 
 /-- A zero weight `w_i` makes every pad vector contribute `0` at `i`, so the target `1` is not
 reached. -/
