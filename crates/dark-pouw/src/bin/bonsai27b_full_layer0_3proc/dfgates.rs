@@ -15,6 +15,16 @@
 
 use super::*;
 
+/// `nb` uniform bits from a stream, 128 per block.
+fn stream_bits(s: &mut Stream, nb: usize) -> Vec<u64> {
+    let mut out = Vec::with_capacity(nb);
+    while out.len() < nb {
+        let w = s.u128();
+        out.extend((0..128.min(nb - out.len())).map(|k| ((w >> k) & 1) as u64));
+    }
+    out
+}
+
 impl Party {
     /// `nb` random authenticated bits, pair-held by `d`'s evaluators (`d` gets zeros), with no dealer.
     pub(super) fn df_bits(&mut self, d: usize, nb: usize) -> Au {
@@ -25,7 +35,7 @@ impl Party {
         for (k, &(i, j)) in pairs.iter().enumerate() {
             let mut v = if me == i || me == j {
                 let mut s = self.ps(if me == i { j } else { i }, "dfb/bit", c);
-                Some((0..nb).map(|_| (s.u128() & 1) as u64).collect::<Vec<u64>>())
+                Some(stream_bits(&mut s, nb))
             } else {
                 None
             };
@@ -71,7 +81,7 @@ impl Party {
             None
         } else {
             let mut s = self.ps(if self.id == a { b } else { a }, "stub/bits", c);
-            Some((0..nb).map(|_| (s.u128() & 1) as u64).collect::<Vec<u64>>())
+            Some(stream_bits(&mut s, nb))
         };
         self.auth_known([a, b], v.as_deref(), nb)
     }
@@ -97,12 +107,13 @@ impl Party {
             let prod = self.mul_map_at(&l, &r, &ident, Some(d));
             let rest = if fs.len() % 2 == 1 { fs.pop() } else { None };
             fs = (0..pairs).map(|k| prod.range(k * m..(k + 1) * m)).collect();
+            // Every factor is already pair-held by `d`'s evaluators (`df_bits` ends in a hand-over, and each product
+            // here has dealer `d`), so no hand-over is needed.
             if let Some(f) = rest {
-                fs.push(self.to_pair(&f, d));
+                fs.push(f);
             }
         }
-        let top = self.to_pair(&fs[0], d);
-        let opened = self.open_pair(d, &top, "dfmask_top");
+        let opened = self.open_pair(d, &fs[0], "dfmask_top");
         if self.id == d {
             return Au::zeros(NB * n);
         }
