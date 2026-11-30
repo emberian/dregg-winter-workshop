@@ -875,9 +875,9 @@ pub fn mine_and_settle5_on(ct: &Mlwe5Ct, w: &IntWeight, w_planes: &[Vec<u8>], pa
     // per registered weight in a deployment; timed here per call). The registry record comes from the weight itself
     // (`w.residue_planes`), not from the caller's planes or the job.
     let tr = Instant::now();
-    let wtree = WeightTree::commit(d.k, d.n, TILE_R5, &primes, w_planes);
     let reg_planes = w.residue_planes(&primes);
     assert!(reg_planes.as_slice() == w_planes, "w_planes must be w.residue_planes: the randomizer is keyed by the registered root");
+    let wtree = WeightTree::commit(d.k, d.n, TILE_R5, &primes, w_planes);
     let registered = wtree.record.clone();
     let w_rand = wtree.randomized_planes(&primes);
     st.randomize_ms = tr.elapsed().as_secs_f64() * 1e3;

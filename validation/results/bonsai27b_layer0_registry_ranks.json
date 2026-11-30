@@ -3,9 +3,24 @@
   "command": "bonsai27b_dark_pouw_e2e --registry-only (lq = 12), built at b1c6244 plus the --registry-only flag of c498262",
   "machine": "shared 12-core Apple M2 Max development Mac (timings are indicative only)",
   "r": 128,
-  "rank_slack": 8,
+  "rank_slack": 1,
   "weights": [
-    {"name": "gate|up", "k": 5120, "n": 34816, "min_block_rank": 127, "admissible": true, "record_ms": 12005},
-    {"name": "down", "k": 17408, "n": 5120, "min_block_rank": 127, "admissible": true, "record_ms": 6268}
-  ]
+    {
+      "name": "gate|up",
+      "k": 5120,
+      "n": 34816,
+      "min_block_rank": 127,
+      "admissible": true,
+      "record_ms": 12005
+    },
+    {
+      "name": "down",
+      "k": 17408,
+      "n": 5120,
+      "min_block_rank": 127,
+      "admissible": true,
+      "record_ms": 6268
+    }
+  ],
+  "note": "min_block_rank is independent of the slack; measured when the slack was 8, admissible under the current slack 1 (127 >= 128 - 1)"
 }
