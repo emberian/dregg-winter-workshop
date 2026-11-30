@@ -881,7 +881,9 @@ impl PairSchedule {
         let final_vars = g_vars - g_total;
         // Per commitment: out-of-domain, gamma, `k0` sumcheck, mask; then `xi`; then `G`'s
         // out-of-domain, the round-0 queries, `gamma_G`; then per round of `G` its sumcheck,
-        // out-of-domain, queries and combination.
+        // out-of-domain, queries and combination (none after the final queries). That is
+        // `Schedule::challenge_rounds` of `G`'s rounds exactly: its `1 + 2 * rounds` is the
+        // round-0 queries, `gamma_G` and two per round, one short in the last.
         let k_bound = 2 * (k0 + 3) + 1 + 3 + g_folds.iter().sum::<usize>() + 3 * g_folds.len();
         let target = required_rbr_bits(config.target_bits, k_bound, LOG_QUERY_BUDGET);
 
@@ -935,8 +937,7 @@ impl PairSchedule {
         let rbr_bits = terms.iter().map(|t| t.bits).fold(f64::INFINITY, f64::min);
         let challenge_rounds = 2 * ((single.ood0 > 0) as usize + 1 + k0 + config.zk as usize)
             + 1
-            + Schedule::challenge_rounds(&g_rounds, g_ood, false)
-            + 1;
+            + Schedule::challenge_rounds(&g_rounds, g_ood, false);
         if challenge_rounds > k_bound {
             return Err(ScheduleError::QromHypotheses);
         }

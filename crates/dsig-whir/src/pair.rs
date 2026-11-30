@@ -219,7 +219,9 @@ pub fn open_pair(
     let xi = t.challenge_ext();
 
     let d1 = ra.coef.len();
-    debug_assert_eq!(rb.coef.len(), d1);
+    if rb.coef.len() != d1 || rb.hyp.len() != ra.hyp.len() {
+        return Err(WhirError::Shape);
+    }
     let mut coef = vec![Ext5::ZERO; 2 * d1];
     for i in 0..d1 {
         coef[2 * i] = ra.coef[i];

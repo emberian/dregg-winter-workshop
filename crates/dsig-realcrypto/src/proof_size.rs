@@ -73,7 +73,7 @@ pub fn breakdown(label: &str, proof: &ZkPiopProof) -> String {
     let mut lines = String::new();
     let batch = whir_lines(&mut lines, "batch WHIR", &proof.batch_whir_proof);
     let psi = proof.psi_whir_proof.as_ref().map_or(0, |p| whir_lines(&mut lines, "psi WHIR", p));
-    let rest = total - batch - psi - zc - ic - cc;
+    let rest = total.checked_sub(batch + psi + zc + ic + cc).expect("the counted parts exceed the proof's encoding");
     let pct = |x: usize| 100.0 * x as f64 / total as f64;
     let _ = writeln!(
         out,
