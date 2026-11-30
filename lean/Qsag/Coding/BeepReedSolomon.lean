@@ -511,10 +511,109 @@ theorem deepList_tooth_one_query_fewer :
       quinticGoldilocksOrder = true) := by
   decide +kernel
 
+/-! ## Out-of-domain samples pin a list -/
+
+/-- `c` answers `r` at every sampled point of `z`. -/
+def oodMatches [DecidableEq F] (m : Nat) (z : List F) (r : Nat → F) (c : F → F) : Bool :=
+  (List.range m).all (fun j => decide (c (z.getD j zero) = r j))
+
+/-- Union bound for a filter by an existential over a list. -/
+theorem len_filter_any_le {α β : Type} (g : β → α → Bool) (Zs : List α) :
+    ∀ L : List β, (Zs.filter (fun z => L.any (fun p => g p z))).length ≤
+      natSum (L.map (fun p => (Zs.filter (g p)).length))
+  | [] => by
+    rw [List.map_nil, natSum_nil]
+    refine Nat.le_of_eq ?_
+    refine Nat.eq_zero_of_le_zero (Nat.le_trans (len_filter_le_of_imp _ (fun _ => false) Zs
+      (fun z _ h => by rw [List.any_nil] at h; exact h)) (Nat.le_of_eq (len_filter_false Zs)))
+  | p :: L => by
+    rw [List.map_cons, natSum_cons]
+    have ih := len_filter_any_le g Zs L
+    have hsplit : (Zs.filter (fun z => (p :: L).any (fun p => g p z))).length ≤
+        (Zs.filter (g p)).length + (Zs.filter (fun z => L.any (fun p => g p z))).length := by
+      have h := len_filter_split (fun z => (p :: L).any (fun p => g p z)) (g p) Zs
+      have h1 : (Zs.filter (fun z => (p :: L).any (fun p => g p z) && g p z)).length ≤
+          (Zs.filter (g p)).length :=
+        len_filter_le_of_imp _ _ Zs (fun z _ hz => (Bool.and_eq_true_iff.mp hz).2)
+      have h2 : (Zs.filter (fun z => (p :: L).any (fun p => g p z) && !g p z)).length ≤
+          (Zs.filter (fun z => L.any (fun p => g p z))).length :=
+        len_filter_le_of_imp _ _ Zs (fun z _ hz => by
+          obtain ⟨ha, hn⟩ := Bool.and_eq_true_iff.mp hz
+          rw [List.any_cons] at ha
+          cases hg : g p z with
+          | true => rw [hg] at hn; exact Bool.noConfusion hn
+          | false => rw [hg, Bool.false_or] at ha; exact ha)
+      omega
+    omega
+
+/-- **Out-of-domain samples pin a list.** For any list `cs` of codewords of degree at most `d`
+    and any reply function `r`, at most `|cs|² d^m` of the `|F|^m` sample tuples admit two
+    distinct members of `cs` that both match the reply at all `m` points. Outside that set at
+    most one member of a decoded list is consistent with the prover's out-of-domain answers. -/
+theorem rs_ood_pins_list [DecidableEq F] (Fs : List F) (hFs : ∀ x : F, x ∈ Fs)
+    (hFsNd : Fs.Nodup) (d m : Nat) (cs : List (F → F)) (hcs : ∀ c ∈ cs, RsCode d c)
+    (r : List F → Nat → F) :
+    ((tuples Fs m).filter (fun z => cs.any (fun c => cs.any (fun c' =>
+        @decide (c ≠ c') (@instDecidableNot _ (funDecEq Fs hFs c c')) &&
+          oodMatches m z (r z) c && oodMatches m z (r z) c')))).length ≤
+      cs.length * cs.length * d ^ m := by
+  letI : DecidableEq (F → F) := funDecEq Fs hFs
+  let pairs := cs.flatMap (fun c => cs.map (fun c' => (c, c')))
+  let g : (F → F) × (F → F) → List F → Bool := fun p z =>
+    decide (p.1 ≠ p.2) && vanishes (List.range m) rsEval z (comb one (neg one) p.1 p.2)
+  have himp := len_filter_le_of_imp
+    (fun z => cs.any (fun c => cs.any (fun c' =>
+        decide (c ≠ c') && oodMatches m z (r z) c && oodMatches m z (r z) c')))
+    (fun z => pairs.any (fun p => g p z)) (tuples Fs m) (fun z _ hz => by
+      obtain ⟨c, hc, hz'⟩ := List.any_eq_true.mp hz
+      obtain ⟨c', hc', hzz⟩ := List.any_eq_true.mp hz'
+      obtain ⟨hab, hm'⟩ := Bool.and_eq_true_iff.mp hzz
+      obtain ⟨hne, hm⟩ := Bool.and_eq_true_iff.mp hab
+      refine List.any_eq_true.mpr ⟨(c, c'), List.mem_flatMap.mpr ⟨c, hc,
+        List.mem_map.mpr ⟨c', hc', rfl⟩⟩, ?_⟩
+      refine Bool.and_eq_true_iff.mpr ⟨hne, ?_⟩
+      unfold vanishes
+      refine List.all_eq_true.mpr (fun j hj => decide_eq_true ?_)
+      have e1 := of_decide_eq_true (List.all_eq_true.mp hm j hj)
+      have e2 := of_decide_eq_true (List.all_eq_true.mp hm' j hj)
+      show add (mul one (c (z.getD j zero))) (mul (neg one) (c' (z.getD j zero))) = zero
+      rw [e1, e2]
+      constructive_ring)
+  refine Nat.le_trans himp (Nat.le_trans (len_filter_any_le g (tuples Fs m) pairs) ?_)
+  have hterm : ∀ p ∈ pairs, ((tuples Fs m).filter (g p)).length ≤ d ^ m := by
+    intro p hp
+    obtain ⟨c, hc, hm⟩ := List.mem_flatMap.mp hp
+    obtain ⟨c', hc', rfl⟩ := List.mem_map.mp hm
+    by_cases hne : c = c'
+    · refine Nat.le_trans (len_filter_le_of_imp _ (fun _ => false) _ (fun z _ hz => ?_))
+        (Nat.le_trans (Nat.le_of_eq (len_filter_false _)) (Nat.zero_le _))
+      have := (Bool.and_eq_true_iff.mp hz).1
+      exact absurd hne (of_decide_eq_true this)
+    · have hmem := (rsCode_linear (F := F) d).comb_mem one (neg one) c c' (hcs c hc) (hcs c' hc')
+      have hz : comb one (neg one) c c' ≠ zeroW := by
+        intro h
+        apply hne
+        funext x
+        have hx := congrFun h x
+        change add (mul one (c x)) (mul (neg one) (c' x)) = zero at hx
+        have e : c x = add (add (mul one (c x)) (mul (neg one) (c' x))) (c' x) := by
+          constructive_ring
+        rw [e, hx, LawfulCommRing.zero_add]
+      refine Nat.le_trans (len_filter_le_of_imp _ _ _ (fun z _ hz' =>
+        (Bool.and_eq_true_iff.mp hz').2)) ?_
+      exact rs_evader_error Fs hFs hFsNd d m _ hmem hz
+  refine Nat.le_trans (natSum_map_le _ (fun _ => d ^ m) pairs hterm) ?_
+  rw [natSum_map_const]
+  have hl : pairs.length = cs.length * cs.length :=
+    flatMap_const_length cs.length _ cs (fun c _ => List.length_map _)
+  rw [hl]
+  exact Nat.le_refl _
+
 -- Owning-module audit certificates.
 #verify_constructive Qsag.Beep.rsCode_linear
 #verify_constructive Qsag.Beep.rs_evader_error
 #verify_constructive Qsag.Beep.rsClose_length_le
+#verify_constructive Qsag.Beep.rs_ood_pins_list
 #verify_constructive Qsag.Beep.beep_rs_deepList_level
 #verify_constructive Qsag.Beep.checkWhirDeepListWitness_sound
 #verify_constructive Qsag.Beep.deepList_rate_half_certified
