@@ -77,6 +77,7 @@ import Dsig.DarkCoord.R1csSubst
 import Dsig.DarkCoord.R1csPlace
 import Dsig.DarkCoord.Fba
 import Dsig.DarkCoord.FbaSound
+import Dsig.DarkCoord.FbaBatchSound
 import Dsig.DarkCoord.DispatchBalance
 import Dsig.DarkCoord.DispatchLocal
 import Dsig.DarkCoord.DispatchLocalSound
