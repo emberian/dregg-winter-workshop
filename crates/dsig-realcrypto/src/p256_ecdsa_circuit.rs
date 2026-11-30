@@ -723,6 +723,9 @@ impl EcdsaCircuit {
     /// [`EcdsaCircuit::violations`]; the buses and pulls are checked only by the verifier.
     pub fn assign(&self, q: &Pt, e: &U256, ch: &Choices) -> Assignment {
         let lay = self.lay;
+        // `lift` writes an abscissa as `x + p`, up to 257 bits; a layout of exactly 256 bits
+        // (`LAYOUT_A`) cannot hold it, so the mutation does not exist there.
+        assert!(!ch.lift || lay.w * lay.l > 256, "lift needs limbs above bit 256; this layout has {} bits", lay.w * lay.l);
         let (l, w, ul) = (lay.l, lay.w, lay.ul());
         let mut ok = true;
         let (pb, nbig, nb, qb) = (big(&P), big(&N), w * l, w * lay.lq);
