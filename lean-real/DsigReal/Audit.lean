@@ -90,7 +90,7 @@ WHIR, unique decoding: the proximity hypothesis for Reed-Solomon codes
   axioms: Classical.choice, Quot.sound, propext
 WHIR, unique decoding: round-by-round soundness error
   theorem: DsigReal.WhirUD.shippedUD_rbr_rs
-  parameter sets (46): default n=7 zk=0, default n=8 zk=0, default n=8 zk=1, default n=9 zk=0, default n=9 zk=1, default n=10 zk=0, default n=10 zk=1, default n=11 zk=1, default n=12 zk=0, default n=12 zk=1, default n=13 zk=0, default n=13 zk=1, default n=14 zk=0, default n=14 zk=1, default n=15 zk=0, default n=15 zk=1, default n=16 zk=0, default n=16 zk=1, default n=17 zk=0, default n=17 zk=1, default n=18 zk=0, default n=18 zk=1, default n=19 zk=0, default n=19 zk=1, default n=20 zk=0, default n=20 zk=1, default n=21 zk=0, default n=21 zk=1, default n=22 zk=0, default n=22 zk=1, default n=23 zk=0, default n=23 zk=1, default n=24 zk=0, default n=24 zk=1, default n=25 zk=0, default n=25 zk=1, default n=26 zk=0, default n=26 zk=1, default n=27 zk=0, default n=27 zk=1, default n=28 zk=0, default n=28 zk=1, default n=29 zk=0, default n=29 zk=1, default n=30 zk=0, default n=30 zk=1
+  parameter sets (12): shipped n=7 zk=0, shipped n=8 zk=0, shipped n=9 zk=0, shipped n=10 zk=0, shipped n=11 zk=0, shipped n=12 zk=0, shipped n=13 zk=0, shipped n=28 zk=1, shipped n=29 zk=0, shipped n=29 zk=1, shipped n=30 zk=0, shipped n=30 zk=1
   for all: (rbr : Schedule → Frac) (qrom : Schedule → ℕ → Frac) (rom : Schedule → ℕ → Frac) (p : String × Schedule)
   given: BCIKS20_Thm4_1
   given: ACFY24_Thm5_2_RbrTerms (rsModel rbr qrom rom)
@@ -100,7 +100,7 @@ WHIR, unique decoding: round-by-round soundness error
   axioms: Classical.choice, Quot.sound, propext
 WHIR, unique decoding: 2^64 quantum queries
   theorem: DsigReal.WhirUD.shippedUD_qrom_rs
-  parameter sets (46): default n=7 zk=0, default n=8 zk=0, default n=8 zk=1, default n=9 zk=0, default n=9 zk=1, default n=10 zk=0, default n=10 zk=1, default n=11 zk=1, default n=12 zk=0, default n=12 zk=1, default n=13 zk=0, default n=13 zk=1, default n=14 zk=0, default n=14 zk=1, default n=15 zk=0, default n=15 zk=1, default n=16 zk=0, default n=16 zk=1, default n=17 zk=0, default n=17 zk=1, default n=18 zk=0, default n=18 zk=1, default n=19 zk=0, default n=19 zk=1, default n=20 zk=0, default n=20 zk=1, default n=21 zk=0, default n=21 zk=1, default n=22 zk=0, default n=22 zk=1, default n=23 zk=0, default n=23 zk=1, default n=24 zk=0, default n=24 zk=1, default n=25 zk=0, default n=25 zk=1, default n=26 zk=0, default n=26 zk=1, default n=27 zk=0, default n=27 zk=1, default n=28 zk=0, default n=28 zk=1, default n=29 zk=0, default n=29 zk=1, default n=30 zk=0, default n=30 zk=1
+  parameter sets (12): shipped n=7 zk=0, shipped n=8 zk=0, shipped n=9 zk=0, shipped n=10 zk=0, shipped n=11 zk=0, shipped n=12 zk=0, shipped n=13 zk=0, shipped n=28 zk=1, shipped n=29 zk=0, shipped n=29 zk=1, shipped n=30 zk=0, shipped n=30 zk=1
   for all: (rbr : Schedule → Frac) (qrom : Schedule → ℕ → Frac) (rom : Schedule → ℕ → Frac) (p : String × Schedule)
   given: BCIKS20_Thm4_1
   given: ACFY24_Thm5_2_RbrTerms (rsModel rbr qrom rom)
@@ -111,7 +111,7 @@ WHIR, unique decoding: 2^64 quantum queries
   axioms: Classical.choice, Quot.sound, propext
 WHIR, unique decoding: 2^64 classical queries
   theorem: DsigReal.WhirUD.shippedUD_rom_rs
-  parameter sets (46): default n=7 zk=0, default n=8 zk=0, default n=8 zk=1, default n=9 zk=0, default n=9 zk=1, default n=10 zk=0, default n=10 zk=1, default n=11 zk=1, default n=12 zk=0, default n=12 zk=1, default n=13 zk=0, default n=13 zk=1, default n=14 zk=0, default n=14 zk=1, default n=15 zk=0, default n=15 zk=1, default n=16 zk=0, default n=16 zk=1, default n=17 zk=0, default n=17 zk=1, default n=18 zk=0, default n=18 zk=1, default n=19 zk=0, default n=19 zk=1, default n=20 zk=0, default n=20 zk=1, default n=21 zk=0, default n=21 zk=1, default n=22 zk=0, default n=22 zk=1, default n=23 zk=0, default n=23 zk=1, default n=24 zk=0, default n=24 zk=1, default n=25 zk=0, default n=25 zk=1, default n=26 zk=0, default n=26 zk=1, default n=27 zk=0, default n=27 zk=1, default n=28 zk=0, default n=28 zk=1, default n=29 zk=0, default n=29 zk=1, default n=30 zk=0, default n=30 zk=1
+  parameter sets (12): shipped n=7 zk=0, shipped n=8 zk=0, shipped n=9 zk=0, shipped n=10 zk=0, shipped n=11 zk=0, shipped n=12 zk=0, shipped n=13 zk=0, shipped n=28 zk=1, shipped n=29 zk=0, shipped n=29 zk=1, shipped n=30 zk=0, shipped n=30 zk=1
   for all: (rbr : Schedule → Frac) (qrom : Schedule → ℕ → Frac) (rom : Schedule → ℕ → Frac) (p : String × Schedule)
   given: BCIKS20_Thm4_1
   given: ACFY24_Thm5_2_RbrTerms (rsModel rbr qrom rom)
@@ -143,41 +143,9 @@ WHIR, Johnson-linear: the proximity hypothesis for Reed-Solomon codes
   proved: DKT26_Thm5_12_JohnsonLinear_Preprint (rsModel rbr qrom rom)
   named hypotheses: DsigReal.WhirJohnson.DKT26_Thm5_12_JohnsonLinearMca_Preprint
   axioms: Classical.choice, Quot.sound, propext
-WHIR, Johnson: round-by-round soundness error
-  theorem: DsigReal.WhirJohnson.shippedJ_rbr_rs
-  parameter sets (1): default n=11 zk=0
-  for all: (rbr : Schedule → Frac) (qrom : Schedule → ℕ → Frac) (rom : Schedule → ℕ → Frac) (p : String × Schedule)
-  given: BCGM25_L9_3_JohnsonMca
-  given: ACFY24_Thm5_2_RbrTerms (rsModel rbr qrom rom)
-  given: p ∈ shippedJ
-  proved: rbr p.2 ≤ Frac.twoNeg 264
-  named hypotheses: DsigReal.WhirJohnson.BCGM25_L9_3_JohnsonMca, Dsig.ConcreteSecurity.Whir.ACFY24_Thm5_2_RbrTerms
-  axioms: Classical.choice, Quot.sound, propext
-WHIR, Johnson: 2^64 quantum queries
-  theorem: DsigReal.WhirJohnson.shippedJ_qrom_rs
-  parameter sets (1): default n=11 zk=0
-  for all: (rbr : Schedule → Frac) (qrom : Schedule → ℕ → Frac) (rom : Schedule → ℕ → Frac) (p : String × Schedule)
-  given: BCGM25_L9_3_JohnsonMca
-  given: ACFY24_Thm5_2_RbrTerms (rsModel rbr qrom rom)
-  given: CDHZ25_QromEnvelope (rsModel rbr qrom rom)
-  given: p ∈ shippedJ
-  proved: qrom p.2 logQueryBudget ≤ Frac.twoNeg targetBits
-  named hypotheses: DsigReal.WhirJohnson.BCGM25_L9_3_JohnsonMca, Dsig.ConcreteSecurity.Whir.ACFY24_Thm5_2_RbrTerms, Dsig.ConcreteSecurity.Whir.CDHZ25_QromEnvelope
-  axioms: Classical.choice, Quot.sound, propext
-WHIR, Johnson: 2^64 classical queries
-  theorem: DsigReal.WhirJohnson.shippedJ_rom_rs
-  parameter sets (1): default n=11 zk=0
-  for all: (rbr : Schedule → Frac) (qrom : Schedule → ℕ → Frac) (rom : Schedule → ℕ → Frac) (p : String × Schedule)
-  given: BCGM25_L9_3_JohnsonMca
-  given: ACFY24_Thm5_2_RbrTerms (rsModel rbr qrom rom)
-  given: RomEnvelope_AsStated (rsModel rbr qrom rom)
-  given: p ∈ shippedJ
-  proved: rom p.2 logQueryBudget ≤ Frac.twoNeg 200
-  named hypotheses: DsigReal.WhirJohnson.BCGM25_L9_3_JohnsonMca, Dsig.ConcreteSecurity.Whir.ACFY24_Thm5_2_RbrTerms, Dsig.ConcreteSecurity.Whir.RomEnvelope_AsStated
-  axioms: Classical.choice, Quot.sound, propext
 WHIR, Johnson-linear: round-by-round soundness error
   theorem: DsigReal.WhirJohnson.shippedJL_rbr_rs
-  parameter sets (33): regime n=8 zk=1, regime n=9 zk=1, regime n=10 zk=1, regime n=11 zk=1, regime n=12 zk=1, regime n=13 zk=1, regime n=14 zk=1, regime n=15 zk=1, regime n=16 zk=1, regime n=17 zk=1, regime n=18 zk=1, regime n=19 zk=1, regime n=20 zk=1, regime n=21 zk=1, regime n=22 zk=1, regime n=23 zk=1, optimized n=11 zk=1, optimized n=12 zk=1, optimized n=13 zk=1, optimized n=14 zk=1, optimized n=15 zk=1, optimized n=16 zk=1, optimized n=17 zk=1, optimized n=18 zk=1, optimized n=19 zk=1, optimized n=20 zk=1, optimized n=21 zk=1, optimized n=22 zk=1, optimized n=23 zk=1, optimized n=24 zk=1, optimized n=25 zk=1, optimized n=26 zk=1, optimized n=27 zk=1
+  parameter sets (68): shipped n=8 zk=1, shipped n=9 zk=1, shipped n=10 zk=1, shipped n=11 zk=1, shipped n=12 zk=1, shipped n=13 zk=1, shipped n=14 zk=0, shipped n=14 zk=1, shipped n=15 zk=0, shipped n=15 zk=1, shipped n=16 zk=0, shipped n=16 zk=1, shipped n=17 zk=0, shipped n=17 zk=1, shipped n=18 zk=0, shipped n=18 zk=1, shipped n=19 zk=0, shipped n=19 zk=1, shipped n=20 zk=0, shipped n=20 zk=1, shipped n=21 zk=0, shipped n=21 zk=1, shipped n=22 zk=0, shipped n=22 zk=1, shipped n=23 zk=0, shipped n=23 zk=1, shipped n=24 zk=0, shipped n=24 zk=1, shipped n=25 zk=0, shipped n=25 zk=1, shipped n=26 zk=0, shipped n=26 zk=1, shipped n=27 zk=0, shipped n=27 zk=1, shipped n=28 zk=0, regime n=8 zk=1, regime n=9 zk=1, regime n=10 zk=1, regime n=11 zk=1, regime n=12 zk=1, regime n=13 zk=1, regime n=14 zk=1, regime n=15 zk=1, regime n=16 zk=1, regime n=17 zk=1, regime n=18 zk=1, regime n=19 zk=1, regime n=20 zk=1, regime n=21 zk=1, regime n=22 zk=1, regime n=23 zk=1, optimized n=11 zk=1, optimized n=12 zk=1, optimized n=13 zk=1, optimized n=14 zk=1, optimized n=15 zk=1, optimized n=16 zk=1, optimized n=17 zk=1, optimized n=18 zk=1, optimized n=19 zk=1, optimized n=20 zk=1, optimized n=21 zk=1, optimized n=22 zk=1, optimized n=23 zk=1, optimized n=24 zk=1, optimized n=25 zk=1, optimized n=26 zk=1, optimized n=27 zk=1
   for all: (rbr : Schedule → Frac) (qrom : Schedule → ℕ → Frac) (rom : Schedule → ℕ → Frac) (p : String × Schedule)
   given: DKT26_Thm5_12_JohnsonLinearMca_Preprint
   given: ACFY24_Thm5_2_RbrTerms (rsModel rbr qrom rom)
@@ -187,7 +155,7 @@ WHIR, Johnson-linear: round-by-round soundness error
   axioms: Classical.choice, Quot.sound, propext
 WHIR, Johnson-linear: 2^64 quantum queries
   theorem: DsigReal.WhirJohnson.shippedJL_qrom_rs
-  parameter sets (33): regime n=8 zk=1, regime n=9 zk=1, regime n=10 zk=1, regime n=11 zk=1, regime n=12 zk=1, regime n=13 zk=1, regime n=14 zk=1, regime n=15 zk=1, regime n=16 zk=1, regime n=17 zk=1, regime n=18 zk=1, regime n=19 zk=1, regime n=20 zk=1, regime n=21 zk=1, regime n=22 zk=1, regime n=23 zk=1, optimized n=11 zk=1, optimized n=12 zk=1, optimized n=13 zk=1, optimized n=14 zk=1, optimized n=15 zk=1, optimized n=16 zk=1, optimized n=17 zk=1, optimized n=18 zk=1, optimized n=19 zk=1, optimized n=20 zk=1, optimized n=21 zk=1, optimized n=22 zk=1, optimized n=23 zk=1, optimized n=24 zk=1, optimized n=25 zk=1, optimized n=26 zk=1, optimized n=27 zk=1
+  parameter sets (68): shipped n=8 zk=1, shipped n=9 zk=1, shipped n=10 zk=1, shipped n=11 zk=1, shipped n=12 zk=1, shipped n=13 zk=1, shipped n=14 zk=0, shipped n=14 zk=1, shipped n=15 zk=0, shipped n=15 zk=1, shipped n=16 zk=0, shipped n=16 zk=1, shipped n=17 zk=0, shipped n=17 zk=1, shipped n=18 zk=0, shipped n=18 zk=1, shipped n=19 zk=0, shipped n=19 zk=1, shipped n=20 zk=0, shipped n=20 zk=1, shipped n=21 zk=0, shipped n=21 zk=1, shipped n=22 zk=0, shipped n=22 zk=1, shipped n=23 zk=0, shipped n=23 zk=1, shipped n=24 zk=0, shipped n=24 zk=1, shipped n=25 zk=0, shipped n=25 zk=1, shipped n=26 zk=0, shipped n=26 zk=1, shipped n=27 zk=0, shipped n=27 zk=1, shipped n=28 zk=0, regime n=8 zk=1, regime n=9 zk=1, regime n=10 zk=1, regime n=11 zk=1, regime n=12 zk=1, regime n=13 zk=1, regime n=14 zk=1, regime n=15 zk=1, regime n=16 zk=1, regime n=17 zk=1, regime n=18 zk=1, regime n=19 zk=1, regime n=20 zk=1, regime n=21 zk=1, regime n=22 zk=1, regime n=23 zk=1, optimized n=11 zk=1, optimized n=12 zk=1, optimized n=13 zk=1, optimized n=14 zk=1, optimized n=15 zk=1, optimized n=16 zk=1, optimized n=17 zk=1, optimized n=18 zk=1, optimized n=19 zk=1, optimized n=20 zk=1, optimized n=21 zk=1, optimized n=22 zk=1, optimized n=23 zk=1, optimized n=24 zk=1, optimized n=25 zk=1, optimized n=26 zk=1, optimized n=27 zk=1
   for all: (rbr : Schedule → Frac) (qrom : Schedule → ℕ → Frac) (rom : Schedule → ℕ → Frac) (p : String × Schedule)
   given: DKT26_Thm5_12_JohnsonLinearMca_Preprint
   given: ACFY24_Thm5_2_RbrTerms (rsModel rbr qrom rom)
@@ -198,7 +166,7 @@ WHIR, Johnson-linear: 2^64 quantum queries
   axioms: Classical.choice, Quot.sound, propext
 WHIR, Johnson-linear: 2^64 classical queries
   theorem: DsigReal.WhirJohnson.shippedJL_rom_rs
-  parameter sets (33): regime n=8 zk=1, regime n=9 zk=1, regime n=10 zk=1, regime n=11 zk=1, regime n=12 zk=1, regime n=13 zk=1, regime n=14 zk=1, regime n=15 zk=1, regime n=16 zk=1, regime n=17 zk=1, regime n=18 zk=1, regime n=19 zk=1, regime n=20 zk=1, regime n=21 zk=1, regime n=22 zk=1, regime n=23 zk=1, optimized n=11 zk=1, optimized n=12 zk=1, optimized n=13 zk=1, optimized n=14 zk=1, optimized n=15 zk=1, optimized n=16 zk=1, optimized n=17 zk=1, optimized n=18 zk=1, optimized n=19 zk=1, optimized n=20 zk=1, optimized n=21 zk=1, optimized n=22 zk=1, optimized n=23 zk=1, optimized n=24 zk=1, optimized n=25 zk=1, optimized n=26 zk=1, optimized n=27 zk=1
+  parameter sets (68): shipped n=8 zk=1, shipped n=9 zk=1, shipped n=10 zk=1, shipped n=11 zk=1, shipped n=12 zk=1, shipped n=13 zk=1, shipped n=14 zk=0, shipped n=14 zk=1, shipped n=15 zk=0, shipped n=15 zk=1, shipped n=16 zk=0, shipped n=16 zk=1, shipped n=17 zk=0, shipped n=17 zk=1, shipped n=18 zk=0, shipped n=18 zk=1, shipped n=19 zk=0, shipped n=19 zk=1, shipped n=20 zk=0, shipped n=20 zk=1, shipped n=21 zk=0, shipped n=21 zk=1, shipped n=22 zk=0, shipped n=22 zk=1, shipped n=23 zk=0, shipped n=23 zk=1, shipped n=24 zk=0, shipped n=24 zk=1, shipped n=25 zk=0, shipped n=25 zk=1, shipped n=26 zk=0, shipped n=26 zk=1, shipped n=27 zk=0, shipped n=27 zk=1, shipped n=28 zk=0, regime n=8 zk=1, regime n=9 zk=1, regime n=10 zk=1, regime n=11 zk=1, regime n=12 zk=1, regime n=13 zk=1, regime n=14 zk=1, regime n=15 zk=1, regime n=16 zk=1, regime n=17 zk=1, regime n=18 zk=1, regime n=19 zk=1, regime n=20 zk=1, regime n=21 zk=1, regime n=22 zk=1, regime n=23 zk=1, optimized n=11 zk=1, optimized n=12 zk=1, optimized n=13 zk=1, optimized n=14 zk=1, optimized n=15 zk=1, optimized n=16 zk=1, optimized n=17 zk=1, optimized n=18 zk=1, optimized n=19 zk=1, optimized n=20 zk=1, optimized n=21 zk=1, optimized n=22 zk=1, optimized n=23 zk=1, optimized n=24 zk=1, optimized n=25 zk=1, optimized n=26 zk=1, optimized n=27 zk=1
   for all: (rbr : Schedule → Frac) (qrom : Schedule → ℕ → Frac) (rom : Schedule → ℕ → Frac) (p : String × Schedule)
   given: DKT26_Thm5_12_JohnsonLinearMca_Preprint
   given: ACFY24_Thm5_2_RbrTerms (rsModel rbr qrom rom)
