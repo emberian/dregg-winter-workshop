@@ -34,28 +34,41 @@ def headline_cases():
         yield ["gdn", mode, 128, 16, 64, cores, 31]
 
 
+def clamp_threads(case):
+    """Caps a case's thread count at the measurement set's size; the row records the count actually run."""
+    case = list(case)
+    i = {"network": 1, "gdn": 5, "matrix": 4}.get(case[0])
+    if i is not None:
+        case[i] = min(case[i], len(MEAS))
+    return case
+
+
 def cases():
     if SUBSET == "headline":
-        yield from headline_cases()
+        seen = []
+        for c in map(clamp_threads, headline_cases()):
+            if c not in seen:
+                seen.append(c)
+                yield c
         return
     if SUBSET != "full":
         raise SystemExit(f"unknown HFHSS_CASES={SUBSET!r} (full or headline)")
     for d in (32, 64, 128, 256, 512):
         for method in ("tm", "m1", "ozaki", "bsgs", "gemm"):
-            yield ["matrix", method, d, 16, 16, SAMPLES]
+            yield clamp_threads(["matrix", method, d, 16, 16, SAMPLES])
     for h in (1, 4, 8, 32):
         for method in ("tm", "m1", "ozaki", "bsgs"):
-            yield ["matrix", method, 128, h, 16, SAMPLES]
+            yield clamp_threads(["matrix", method, 128, h, 16, SAMPLES])
     for t in (1, 4, 16, 64, 256, 1024):
         for method in ("full", "adjoint"):
             yield ["epoch", method, t, SAMPLES]
     for cores in (1, 2, 4, 8, 16, 22):
         for rtt in (0, 250, 5000, 30000):
             for batch in (1, 32):
-                yield ["network", cores, rtt, batch, SAMPLES]
+                yield clamp_threads(["network", cores, rtt, batch, SAMPLES])
     for mode in ("pubk", "shk"):
         for cores in (3, 16, 22):
-            yield ["gdn", mode, 128, 16, 64, cores, 31]
+            yield clamp_threads(["gdn", mode, 128, 16, 64, cores, 31])
 
 
 def core_ticks():
@@ -86,20 +99,30 @@ def busy_fraction_by_core(window=5.0):
 
 
 def choose_cpus(spec):
-    """`auto:N` picks the N least busy cores (by busy fraction over 5 s) of this process's affinity mask, and
-    insists that at least one allowed core stays outside for the driver and the self-test intruder."""
+    """`auto` takes every allowed core that is at least IDLE_MIN idle over 5 s, keeps the busiest of those outside
+    for the driver, and caps the set at 22; it exits with status 75 (temporary failure) if fewer than 8 qualify.
+    `auto:N` takes the N least busy allowed cores. Anything else is an explicit core list."""
     if not spec.startswith("auto"):
         return parse_cpus(spec)
-    n = int(spec.partition(":")[2] or 22)
     allowed = sorted(os.sched_getaffinity(0))
-    if len(allowed) < n + 1:
-        raise SystemExit(f"HFHSS_CPUS={spec}: need {n} measurement cores plus one outside, allowed {allowed}")
     frac = busy_fraction_by_core()
-    return sorted(sorted(allowed, key=lambda c: (frac[c], c))[:n])
+    ranked = sorted(allowed, key=lambda c: (frac[c], c))
+    if spec == "auto":
+        idle = [c for c in ranked if 1 - frac[c] >= IDLE_MIN]
+        n = min(22, len(idle) - (1 if len(idle) == len(allowed) else 0))
+        if n < 8:
+            print(f"no idle core set: {len(idle)} of {len(allowed)} allowed cores are at least {IDLE_MIN} idle; "
+                  f"idle fraction by core {dict((c, round(1 - frac[c], 3)) for c in allowed)}", flush=True)
+            raise SystemExit(75)
+    else:
+        n = int(spec.partition(":")[2])
+        if len(allowed) < n + 1:
+            raise SystemExit(f"HFHSS_CPUS={spec}: need {n} measurement cores plus one outside, allowed {allowed}")
+    return sorted(ranked[:n])
 
 
-MEAS = choose_cpus(os.getenv("HFHSS_CPUS", "0-21"))
 IDLE_MIN = float(os.getenv("HFHSS_IDLE_MIN", "0.97"))  # per-core idle fraction each MEAS core needs before a case
+MEAS = choose_cpus(os.getenv("HFHSS_CPUS", "0-21"))
 IDLE_WINDOW = 2.0
 IDLE_TIMEOUT = float(os.getenv("HFHSS_IDLE_TIMEOUT", "600"))
 DEADLINE = time.monotonic() + float(os.getenv("HFHSS_DEADLINE", "5400"))  # whole run, idle waits included
@@ -243,7 +266,7 @@ def aggregate_rss():
 
 
 def case_cores(case):
-    n = {"network": lambda: case[1], "gdn": lambda: case[5], "matrix": lambda: 16}.get(case[0], lambda: 1)()
+    n = {"network": lambda: case[1], "gdn": lambda: case[5], "matrix": lambda: case[4]}.get(case[0], lambda: 1)()
     if n > len(MEAS):
         raise SystemExit(f"case {case} needs {n} cores; HFHSS_CPUS has {len(MEAS)}")
     return MEAS[:n]
@@ -324,11 +347,11 @@ def main():
     compiler = subprocess.check_output(["rustc", "+1.99.1", "-V"], text=True).strip()
     cpus = sorted(os.sched_getaffinity(0))
     mem_max = (GROUP / "memory.max").read_text().strip()
-    if BOX == "hbox":
+    if BOX == "hbox" and os.getenv("HFHSS_CPUS") is None:  # the original whole-scope hbox sweep
         if "i9-12900" not in cpu or cpus != list(range(22)) or mem_max != str(8 << 30):
             raise SystemExit("Expected the i9-12900 build scope with CPUs 0-21 and an 8 GiB cap")
-    elif not set(MEAS) <= set(cpus) or len(MEAS) < 22 or mem_max == "max":
-        raise SystemExit(f"Expected HFHSS_CPUS ({MEAS}, at least 22 cores) inside the affinity mask {cpus} "
+    elif not set(MEAS) <= set(cpus) or len(MEAS) < 8 or mem_max == "max":
+        raise SystemExit(f"Expected HFHSS_CPUS ({MEAS}, at least 8 cores) inside the affinity mask {cpus} "
                          f"and a finite cgroup memory cap")
     build = json.loads(subprocess.check_output([BINARY, "buildinfo"]))
     worker_build = json.loads(subprocess.check_output([BINARY.with_name("custodian_worker"), "buildinfo"]))
