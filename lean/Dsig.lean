@@ -197,3 +197,4 @@ import Dsig.BinField.ReducibleTooth
 import Dsig.BinField.TwistBinExt
 import Dsig.Crypto.ZkBaseFold
 import Dsig.Crypto.ZkBitPcs
+import Dsig.Crypto.RingSwitchSubfield
