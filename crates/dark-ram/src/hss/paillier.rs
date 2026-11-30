@@ -8,6 +8,11 @@
 //!   `<xy d_i>_b = DDLog((X^(i))^{<yd>_b}) + F(id, i)` mod `N`, which are subtractive shares over `Z` unless the
 //!   evaluator's share falls below the value (probability `value / N`).
 //!
+//! **Message bound.** Every memory value, including every product, must stay below `B_msg = 2^kappa` (OSY
+//! Def. 4.2: the program is undefined otherwise). Then `value * d_i < 2^{|N| - kappa - 1}` and each lifted share
+//! is exact except with probability below `2^{-kappa}`. Inputs are checked against the bound; memory values are
+//! secret-shared and cannot be, so the caller's program must respect it.
+//!
 //! Cost of one multiplication, per party: `ell + 1` exponentiations mod `N^2` with an exponent of about
 //! `(ell - 1) B_sk + |N|` bits, and `ell + 1` DDLogs (one inverse mod `N` each). A party that knows the
 //! factorization (the garbler, who generated `N`) may exponentiate by CRT mod `P^2` and `Q^2`
@@ -185,7 +190,10 @@ impl PaillierHss {
         (u - 1u32) / &self.n
     }
 
+    /// Input encoding of `x < 2^kappa` (the message bound `B_msg` the digit width was chosen for; larger values
+    /// make `d_i x` exceed `N / 2^kappa` and the share lifting fails).
     pub fn input(&self, x: &BigUint, rng: &mut impl RngCore) -> Input {
+        assert!(x.bits() <= self.kappa, "input exceeds the message bound 2^kappa");
         let xd = self
             .d_enc
             .iter()
@@ -255,6 +263,7 @@ impl PaillierHss {
 
     /// Mult(input x, memory y) for one party, plain exponentiation mod `N^2` (the evaluator's path).
     pub fn mul(&self, ek: &EvalKey, x: &Input, m: &Mem, id: u64) -> Mem {
+        assert_ne!(id, u64::MAX, "id u64::MAX is reserved for the memory value 1");
         let e = self.yd(m);
         let gs = std::iter::once(&x.x).chain(&x.xd).map(|b| self.pow_signed(b, &e)).collect::<Vec<_>>();
         self.finish(ek, gs.into_iter(), id)
@@ -262,6 +271,7 @@ impl PaillierHss {
 
     /// The same multiplication by CRT, for the party that knows the factorization.
     pub fn mul_crt(&self, sk: &PaillierSecret, ek: &EvalKey, x: &Input, m: &Mem, id: u64) -> Mem {
+        assert_ne!(id, u64::MAX, "id u64::MAX is reserved for the memory value 1");
         let e = self.yd(m);
         let gs = std::iter::once(&x.x).chain(&x.xd).map(|b| self.pow_signed_crt(sk, b, &e)).collect::<Vec<_>>();
         self.finish(ek, gs.into_iter(), id)
@@ -306,7 +316,8 @@ mod tests {
                 assert_eq!(&m1.yd[i] - &m0.yd[i], BigInt::from(di.clone()) * want, "digit {i} share");
             }
         };
-        for (t, (x, y, w)) in [(3u64, 5u64, 7u64), (0, 9, 1), (65535, 65521, 2)].into_iter().enumerate() {
+        // The last triple puts the product near the message bound 2^40 (x y w ~ 2^40 - 2^21).
+        for (t, (x, y, w)) in [(3u64, 5u64, 7u64), (0, 9, 1), (65535, 65521, 2), ((1 << 20) - 1, (1 << 19) - 1, 2)].into_iter().enumerate() {
             let ix = hss.input(&BigUint::from(x), &mut rng);
             let iy = hss.input(&BigUint::from(y), &mut rng);
             let iw = hss.input(&BigUint::from(w), &mut rng);
