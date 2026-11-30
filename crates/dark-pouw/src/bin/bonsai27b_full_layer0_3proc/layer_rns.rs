@@ -26,7 +26,13 @@
 //!   output). It exists because the bit-dealt truncation is only correct on `|x| < 2^vb`; `trunc_rns` is correct on the
 //!   whole `|x| < M / 2 - 3 2^119` and no later gate of the block needs these outputs in a window, except the spline
 //!   inputs below.
-//! - Kept, inside the splines: a spline's input window (its `DPF` domain), checked by `spline_v2` itself.
+//! - Dropped with it: the same range check on each spline's input truncation inside `spline_v` (`|x| < 2^val_bits`
+//!   with slack). It served the bit-dealt input truncation's correctness; `spline_v2` opens its input as `trunc_rns`
+//!   does, exact for any size. The table window itself (`[x_min, x_min + width - h)`) is, as today, a calibration
+//!   precondition that no gate enforces (vgates module doc: "nothing in the gate enforces the window"); outside it
+//!   `spline_v2` reads the table at `tr mod 2^R` without an abort, as `spline_x` reads a wrapped bucket. Enforcing it
+//!   would need a check whose accepted interval lies inside the window, i.e. honest inputs within about `0.57` of it
+//!   (`range_check_rns_split` at `j = 3`), tighter than the calibrated `val_bits` of the activation tables.
 //! - Kept: the decay window (`dlt > -8188`, the exp table's lower edge), as [`Party::range_check_rns_split`] with
 //!   `j = 2` ([`BlockRing::decay_window`]): `range_check_rns`'s `3 2^k` slack below zero would admit `dlt` down to
 //!   `-16380`.
@@ -37,7 +43,7 @@
 
 use super::layer::{Ancestry, IntProj, Plan, RsqrtSite, FCW, FDW, FN, FNW, FQ, FROT, FX, TREE_ROOT};
 use super::model::*;
-use super::mpc::ring::{linear, Aw, Fm61, Fp61, Ring};
+use super::mpc::ring::{linear, Arith, Aw, Fm61, Fp61, Ring, Zm};
 use super::mpc::*;
 use dark_pouw::bonsai_ternary_pouw::HADAMARD_BLOCK;
 
@@ -61,6 +67,23 @@ impl BlockRing for Fp61 {
         if p.checks.range {
             let w = p.add_const(&dlt.to_au(), (4092u64 << 20) - 1);
             p.range_check(&w, 32);
+        }
+    }
+}
+
+impl BlockRing for Zm {
+    /// `spline_to_v2` (rnsspline.rs): the input opened as `trunc_rns` opens it, the pair-seeded two-plane key, the output
+    /// truncated by `trunc_rns`. No input check is added: see the module doc on spline windows.
+    fn spline_to(p: &mut Party, spec: &SplineSpec, x: &Aw<Self>, out_frac: u32, out_int_bits: u32) -> Aw<Self> {
+        (&p.spline_to_v2(spec, &x.to_au2(), out_frac, out_int_bits)).into()
+    }
+    /// `w = dlt 2^20 + 4092 2^20 - 1`, `range_check_rns_split(w, 32, 2)`: honest `dlt in (-4092, 4)` gives
+    /// `w in [0, 2^32)`, accepted for every mask; anything accepted has `w > -3 2^30`, i.e. `dlt > -4092 - 3072 = -7164`,
+    /// inside the table's `-8188`. (`range_check_rns(w, 32)` would only give `w >= -3 2^32 + 3`, `dlt >= -16380`.)
+    fn decay_window(p: &mut Party, dlt: &Aw<Self>) {
+        if p.checks.range {
+            let w = p.add_const_r::<Zm>(dlt, Zm::from_i128((4092i128 << 20) - 1));
+            p.range_check_rns_split(&w, 32, 2);
         }
     }
 }
