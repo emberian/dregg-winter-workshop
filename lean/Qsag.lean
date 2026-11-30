@@ -134,6 +134,7 @@ public import Qsag.Protocol.Aggregation.UcGames
 public import Qsag.Protocol.Aggregation.WhirAssignmentRecovery
 public import Qsag.Protocol.Aggregation.ZkHemV2
 public import Qsag.Protocol.Aggregation.ZkHemV2RateHalfJohnson
+public import Qsag.Protocol.Aggregation.RateHalfFoldWeld
 public import Qsag.Protocol.Aggregation.ZkHemV2ComposedZkAndCerts
 public import Qsag.Protocol.Aggregation.ZkHemV2PackedFiberCerts
 public import Qsag.Protocol.Aggregation.ZkHemV2ScheduleCert
