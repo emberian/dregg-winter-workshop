@@ -2,6 +2,7 @@
 //! map do not. A `.wit` file that supplies a fixed column of the range table is refused.
 
 use dsig_field::Fp;
+use dsig_field::fp::P;
 use dsig_piop::ir::ColumnKind;
 use dsig_piop::{DescriptorError, WitnessError, ZkVerifyError};
 use panzk_prove::{
@@ -169,6 +170,57 @@ fn a_prover_cannot_claim_a_different_output() {
                 e.name
             );
         }
+    }
+}
+
+/// The verifier is given the low half of the first output port raised by `P`. Reduced mod `P` it
+/// is the honest field element, so the honest proof would verify a statement whose output half is
+/// not the program's (and not a 32-bit word); the value is refused before verifying.
+#[test]
+fn a_public_output_raised_by_p_is_refused() {
+    for e in examples() {
+        let c = columns(&e);
+        let cell = output_low(&ports(&e), None);
+        let mut claimed = c.clone();
+        let honest = *public_cell(&mut claimed, &cell);
+        *public_cell(&mut claimed, &cell) = honest + P;
+        let desc = load(e.cbor, &parse_pin(e.pin).expect("pin file")).expect("descriptor");
+        assert_eq!(
+            public_inputs(&desc, &claimed.public).err(),
+            Some(ColumnsError::NonCanonical {
+                table: cell.table.clone(),
+                column: cell.column.clone(),
+                row: cell.row,
+                value: honest + P,
+            }),
+            "{}",
+            e.name
+        );
+    }
+}
+
+/// A committed value of table `w` raised by `P` in the prover's file is refused too, so a `.wit`
+/// file names each field element once.
+#[test]
+fn a_committed_value_raised_by_p_is_refused() {
+    for e in examples() {
+        let mut c = columns(&e);
+        let row = c.ports + (c.gates - 2 * c.ports) / 2;
+        let cell = &mut c.committed_mut("w", "o0").expect("table w has column o0")[row];
+        let value = *cell + P;
+        *cell = value;
+        let desc = load(e.cbor, &parse_pin(e.pin).expect("pin file")).expect("descriptor");
+        assert_eq!(
+            witness(&desc, &c).err(),
+            Some(ColumnsError::NonCanonical {
+                table: "w".into(),
+                column: "o0".into(),
+                row,
+                value,
+            }),
+            "{}",
+            e.name
+        );
     }
 }
 
