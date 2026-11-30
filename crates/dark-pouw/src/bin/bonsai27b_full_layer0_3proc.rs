@@ -15,7 +15,12 @@
 //! - Mode B: as Mode A, but `out_proj` is outsourced to a fourth OS process (miner) as a `Q5` Matrix-LWE
 //!   `Dark-PoUW` job ([`modeb`]).
 //!
-//! Usage: `bonsai27b_full_layer0_3proc [--mode a|b|both] [--threads N] [--t N] [--trace] [--dealer-free] [--trunc-dual] [--spline-dual] [--json PATH]`
+//! - Mode s: as Mode A, but no custodian sees the projections: the client, as model owner, deals each of them
+//!   (rotation folded in) and `in_proj_a`/`in_proj_b` once as 2-of-3 replicated shares, and every projection stage
+//!   is an `rss_matmul` batch checked by one Freivalds test (`bonsai27b_full_layer0_3proc/rss.rs`). The norm, conv,
+//!   `A_log`/`dt_bias` and gated-norm weights are still loaded by every custodian.
+//!
+//! Usage: `bonsai27b_full_layer0_3proc [--mode a|b|s|as|both] [--threads N] [--t N] [--trace] [--dealer-free] [--trunc-dual] [--spline-dual] [--json PATH]`
 //! (`--dealer-free`: spline masks and `DPF` keys from `dark_nonlin::dpf_dkg3`, see `bonsai27b_full_layer0_3proc/dealerfree.rs`;
 //! `--trunc-dual`: the old two-dealer truncation with its carry check instead of the bit-dealt one; `--spline-dual`: the
 //! old two-dealer spline with its tolerance check instead of the bit-dealt one, see `vgates.rs`)
@@ -70,6 +75,8 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     let id: usize = arg(args, "--custodian").unwrap().parse().unwrap();
     let dir = PathBuf::from(arg(args, "--dir").unwrap());
     let mode_b = arg(args, "--mode").as_deref() == Some("b");
+    // `--mode s`: Mode A with secret weights (`layer::SecretWeights`), dealt by the client as model owner.
+    let secret = arg(args, "--mode").as_deref() == Some("s");
     let trace = args.iter().any(|a| a == "--trace");
     let threads: usize = arg(args, "--threads").map(|s| s.parse().unwrap()).unwrap_or(3);
     let fb: u32 = arg(args, "--fb").map(|s| s.parse().unwrap()).unwrap_or(10);
@@ -127,8 +134,15 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     if let Some(spec) = arg(args, "--lora") {
         return lora_custodian(p, threads, &spec, t_off);
     }
-    let m = Layer0::load(&model_dir())?;
-    let plan = layer::Plan::new(&m);
+    let m = if secret { Layer0::load_public(&model_dir())? } else { Layer0::load(&model_dir())? };
+    let mut plan = layer::Plan::new(&m);
+    // Secret weights: this custodian's replicated shares from the owner, before READY (setup).
+    let t_w = Instant::now();
+    if secret {
+        let msgs = (0..layer::SECRET_SHAPES.len()).map(|_| p.net.client.recv().map_err(|e| e.to_string())).collect::<Result<Vec<_>, _>>()?;
+        plan.secret = Some(layer::SecretWeights::from_messages(&msgs)?);
+    }
+    let secret_setup_ms = t_w.elapsed().as_secs_f64() * 1e3;
     // Preprocessing (input-independent, before the client's input exists): the public token count fixes the
     // spline schedule.
     let t_pub: usize = arg(args, "--tokens").ok_or("--tokens missing")?.parse().map_err(|_| "bad --tokens")?;
@@ -148,10 +162,12 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     drop(m);
     let offline_ms = t_off.elapsed().as_secs_f64() * 1e3;
     // Self-check of the limb GEMM against the exact i128 sum on a few entries of this share.
-    let xr = layer::rotate(&rho_p[..t.min(2) * D].to_vec(), t.min(2), &plan.gate.signs);
-    let probe = plan.gate.gemm(&xr, t.min(2));
-    for &(r, j) in &[(0usize, 0usize), (0, 1234), (t.min(2) - 1, 17407)] {
-        assert_eq!(probe[r * plan.gate.n + j], plan.gate.entry_ref(&xr, r, j), "limb GEMM self-check");
+    if !secret {
+        let xr = layer::rotate(&rho_p[..t.min(2) * D].to_vec(), t.min(2), &plan.gate.signs);
+        let probe = plan.gate.gemm(&xr, t.min(2));
+        for &(r, j) in &[(0usize, 0usize), (0, 1234), (t.min(2) - 1, 17407)] {
+            assert_eq!(probe[r * plan.gate.n + j], plan.gate.entry_ref(&xr, r, j), "limb GEMM self-check");
+        }
     }
     let t_on = Instant::now();
     // Masked client input: the custodians authenticate a random [rho] (each contributes rho_p), send their value and
@@ -193,7 +209,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
         .collect();
     let mbj = mb.as_ref().map(|m| format!(",\"mode_b\":{{\"hint_bytes\":{},\"fingerprint_bytes\":{},\"offline_ms\":{:.1},\"fb\":{},\"delta_bits\":{},\"fail_log2\":{:.1}}}", m.hint_bytes, m.fingerprint_bytes, m.offline_ms, m.fb, m.plan.jr.delta_bits, m.plan.fail_log2)).unwrap_or_default();
     let json = format!(
-        "{{\"id\":{id},\"threads\":{threads},\"offline_ms\":{offline_ms:.1},\"online_ms\":{online_ms:.1},\"spline_gates_as_any_role\":{},\"spline_gates_dual_checked\":{},\
+        "{{\"id\":{id},\"threads\":{threads},\"secret_weights\":{secret},\"secret_weight_setup_ms\":{secret_setup_ms:.1},\"offline_ms\":{offline_ms:.1},\"online_ms\":{online_ms:.1},\"spline_gates_as_any_role\":{},\"spline_gates_dual_checked\":{},\
 \"mac_checked_openings\":{},\"sacrifice_residuals\":{},\"reauthenticated_elements\":{},\"tamper\":{:?},\"tamper_fired\":{},\"dealer_free\":{},\"trunc\":\"{}\",\"bit_checked_elements\":{},\"spline\":\"{}\",\"spline_bound_elements\":{},\"preprocess_ms\":{preprocess_ms:.1},\"dkg_ms\":{:.1},\
 \"aes_backend\":\"{:?}\",\"peer_bytes\":[{}],\"client_bytes\":{{\"sent\":{},\"recv\":{}}},\"stages\":{{{}}}{mbj}}}",
         p.spline_gates,
@@ -280,6 +296,8 @@ struct RunCfg {
     trunc_dual: bool,
     /// Old spline construction (two dealers and a tolerance check; `--spline-dual`).
     spline_dual: bool,
+    /// `--mode s`: the owner's dealing of the secret matrices (`layer::secret_deals`), sent to every custodian at setup.
+    secret: Option<std::sync::Arc<Vec<mpc::rss::RssDeal>>>,
 }
 
 /// Client-side output check: `Delta_i` must agree between its two holders, and `sum_p m_p = Delta sum_p y_p`.
@@ -370,6 +388,14 @@ fn run_mode(mode: &str, threads: usize, trace: bool, x0: &[f32], t: usize, r: &R
         links[id] = Some(l);
     }
     let mut links: Vec<Link> = links.into_iter().map(Option::unwrap).collect();
+    if mode == "s" {
+        let deals = cfg.secret.as_ref().ok_or("mode s without the owner's dealing")?;
+        for (i, l) in links.iter_mut().enumerate() {
+            for d in deals.iter() {
+                l.send(&d.message(i)).map_err(|e| format!("CUSTODIAN_ABORT secret weight send: {e}"))?;
+            }
+        }
+    }
     // Every custodian finishes its preprocessing before the input exists.
     for l in links.iter_mut() {
         let r = l.recv().map_err(|e| format!("CUSTODIAN_ABORT before READY: {e}"))?;
@@ -715,6 +741,8 @@ fn client_main(args: &[String]) -> Result<(), String> {
     let modes: Vec<&str> = match arg(args, "--mode").as_deref() {
         Some("a") => vec!["a"],
         Some("b") => vec!["b"],
+        Some("s") => vec!["s"],
+        Some("as") => vec!["a", "s"],
         _ => vec!["a", "b"],
     };
     let threads: usize = arg(args, "--threads").map(|s| s.parse().unwrap()).unwrap_or(3);
@@ -769,6 +797,15 @@ fn client_main(args: &[String]) -> Result<(), String> {
     let l2max = gr.chunks_exact(VAL_DIM).map(|c| c.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt()).fold(0.0, f64::max);
     let fb = ((plan_b.x_l2_max / (2.0 * l2max)).log2().floor() as i64).clamp(4, 24) as u32;
     println!("mode B: Delta = 2^{}, x_l2_max {:.1}, calibration max row L2 {l2max:.3} -> high limb 2^{fb}, low limb +{} bits, failure bound 2^{:.1}", plan_b.jr.delta_bits, plan_b.x_l2_max, modeb::LIMB_BITS, plan_b.fail_log2);
+    // Mode s: the client deals the secret matrices once, as the model owner.
+    let deals = if modes.contains(&"s") {
+        let td = Instant::now();
+        let d = layer::secret_deals(&m, &mut || urandom32());
+        println!("mode s: dealt {} secret matrices ({} elements) in {:.0} ms", d.len(), d.iter().map(|x| x.n * x.k).sum::<usize>(), td.elapsed().as_secs_f64() * 1e3);
+        Some(std::sync::Arc::new(d))
+    } else {
+        None
+    };
     drop(m);
 
     let mut results = Vec::new();
@@ -776,10 +813,10 @@ fn client_main(args: &[String]) -> Result<(), String> {
         println!("== mode {mode}: spawning {} processes", if mode == "b" { 4 } else { 3 });
         // `--deviate CLASS:CUSTODIAN[:WEAKEN]` runs one malicious-custodian configuration instead of the honest one.
         let cfg = match arg(args, "--deviate") {
-            None => RunCfg { dealer_free, trunc_dual, spline_dual, input_scale: arg(args, "--input-scale").map(|v| v.parse().unwrap()).unwrap_or(0.0), weaken: arg(args, "--weaken"), ..Default::default() },
+            None => RunCfg { dealer_free, trunc_dual, spline_dual, input_scale: arg(args, "--input-scale").map(|v| v.parse().unwrap()).unwrap_or(0.0), weaken: arg(args, "--weaken"), secret: deals.clone(), ..Default::default() },
             Some(sp) => {
                 let f: Vec<&str> = sp.split(':').collect();
-                RunCfg { tamper: Some((f[0].into(), f[1].parse().map_err(|_| "bad --deviate")?)), weaken: f.get(2).map(|w| w.to_string()), dealer_free, trunc_dual, spline_dual, ..Default::default() }
+                RunCfg { tamper: Some((f[0].into(), f[1].parse().map_err(|_| "bad --deviate")?)), weaken: f.get(2).map(|w| w.to_string()), dealer_free, trunc_dual, spline_dual, secret: deals.clone(), ..Default::default() }
             }
         };
         let res = run_mode(mode, threads, trace, &x0, t, &r, fb, &cfg)?;
@@ -798,7 +835,7 @@ fn client_main(args: &[String]) -> Result<(), String> {
                 "{{\"mode\":\"{}\",\"client_output_mac_ok\":{},\"description\":\"{}\",\"wall_ms\":{:.1},\"online_wall_ms\":{:.1},\"cos_y_vs_f64_reference\":{:.7},\"max_abs_err_y\":{:.4e},\"stage_cosine\":{{{}}},\"custodians\":[{}]{}}}",
                 res.mode,
                 res.client_mac_ok.map(|b| b.to_string()).unwrap_or("null".into()),
-                if res.mode == "a" { "every projection local on each share (8 u8 x s8 byte-limb planes, 0 B); products and nonlinearities in dealer-assisted 3PC with one-round vector-payload AES-DPF splines and the one-hot check" } else { "as mode a, with out_proj outsourced to a miner OS process as a Q5 Matrix-LWE Dark-PoUW job (encrypt per custodian, mine + settle, joint decryption over sockets)" },
+                if res.mode == "a" { "every projection local on each share (8 u8 x s8 byte-limb planes, 0 B); products and nonlinearities in dealer-assisted 3PC with one-round vector-payload AES-DPF splines and the one-hot check" } else if res.mode == "s" { "as mode a, with the six ternary projections (rotations folded in) and in_proj_a/b secret: 2-of-3 replicated shares dealt once by the client, products by rss_matmul and one batched Freivalds check per projection stage; norm, conv, A_log/dt_bias and gated-norm weights still public" } else { "as mode a, with out_proj outsourced to a miner OS process as a Q5 Matrix-LWE Dark-PoUW job (encrypt per custodian, mine + settle, joint decryption over sockets)" },
                 res.wall_ms,
                 res.online_wall_ms,
                 res.cos_y,
