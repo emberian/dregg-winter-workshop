@@ -639,3 +639,13 @@ fn rep_r_at_fp61_is_byte_identical_to_rep() {
         assert_eq!(r.expect("a custodian aborted"), vec![true; 4], "custodian {i}: replicate traffic, copies, products, check traffic");
     }
 }
+
+/// `moe::SCORE_SLACK` covers the sigmoid table's error over both window cases (`< 2^-6` real) plus a truncation's two
+/// ulps, so `route`'s domain bound holds for every score either ring produces.
+#[test]
+fn sigmoid_table_error_fits_the_score_slack() {
+    let tabs = Tables::new(&Bounds::default());
+    let sup = tabs.sigmoid[0].sup_error(moe::sigmoid);
+    assert!(sup < 2f64.powi(-6), "sigmoid table error {sup}");
+    assert!((sup * (1u64 << moe::FS) as f64).ceil() as i64 + 2 <= moe::SCORE_SLACK);
+}
