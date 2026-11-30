@@ -189,6 +189,39 @@ table of §2; `qromS_ok`, `faest128s_ok` and `faest128f_ok` are checked by `deci
 
 ## 5. Measurements
 
+### 5.1 The QROM sets (`becbc7f`)
+
+Single-threaded, built with `-C target-cpu=native`, on a shared build box through the dispatcher's
+aux queue: **sizes are exact; times are indicative** (the box was not reserved). The spine column
+is `XorAndCo` + BinPcs, which is not zero-knowledge.
+
+| statement | `faest_128s` | `qrom_s` | `qrom_f` | spine |
+|---|---|---|---|---|
+| SHA-256, one compression | 36,067 B, 34 / 34 ms | 77,881 B, 104 / 92 ms | 112,751 B, 29 / 21 ms | 28,502 B, 37 / 10 ms |
+| zkVM slice, 32 B payload | 43,555 B, 42 / 41 ms | 92,849 B, 110 / 107 ms | 135,199 B, 31 / 25 ms | 108,538 B, 32 / 11 ms |
+| zkVM slice, 128 B payload | 113,069 B, 107 / 99 ms | 231,883 B, 262 / 258 ms | 343,753 B, 83 / 74 ms | 158,902 B, 76 / 19 ms |
+| 4 compressions (96k wires) | 131,970 B | 269,704 B, 318 / 299 ms | 400,494 B | 86,918 B |
+| 16 compressions (385k wires) | 514,782 B | 1,035,316 B, 1.29 / 1.20 s | 1,548,906 B | 205,064 B |
+| 64 compressions (1.5M wires) | 2,046,430 B, 2.6 / 2.3 s, 658 MB | 4,098,604 B, 6.0 / 5.8 s, 687 MB | 6,143,834 B, 2.8 / 2.7 s | 341,152 B, 1.8 / 0.26 s, 737 MB |
+
+(Times are prove / verify; the last column of the last row is peak RSS.)
+
+* **Cost of the QROM bar:** 2.76 B per committed wire at `qrom_s` (`tau = 22`), against 1.38 at
+  `faest_128s`, and about three times the prover time. Commitment dominates the time (90 of
+  104 ms on SHA-256), and grinding `2^16` adds 9 ms.
+* **Cost of the field and hash change at the classical level:** `faest_128s` on SHA-256 went
+  from 34,783 B at `2c58630` to 36,067 B (+3.7%). The new bytes are the wider consistency hash
+  and its mask, 400-bit digests and 320-bit `A~`/`B~`.
+* **Where it pays at the QROM level:** on the zkVM slice with a 32-byte payload, `qrom_s` is
+  smaller than the non-hiding spine (92,849 against 108,538 B) and zero-knowledge. At 128 bytes it
+  is larger (231,883 against 158,902). On SHA-256 alone the spine is smaller at every size. The
+  ZK comparison is against the hiding spine, which is about 0.9 to 1.1 MB through a `2^20`-bit
+  segment (`PASSKEY.md`). There `qrom_s`, at 2.76 B per committed wire, stays smaller up to about 3 to 4 × 10^5 committed wires.
+  That crossover is estimated from the two shapes, not measured on the same statement.
+* A box run with reserved cores is queued, and will replace the times.
+
+### 5.2 The protocol as of `2c58630`
+
 **These tables are the protocol as of `2c58630`**: `GF(2^128)`, the 144-bit hash and 32-byte
 digests, FAEST-128 sets only. The QROM sets' numbers replace them when the box run at `6449c0a`
 lands.
