@@ -38,6 +38,8 @@ pub const PT6_SINGLE_KEY_ROW_CAP: u64 = 1 << 24;
 /// [`SeededPt6ActCt::encrypt_3custodian_shares_with`] against one corrupt custodian (two honest per-party
 /// noises, `D = 5`): linearisation at `2^49`; at `2^40` entries XL needs degree 12 and `2^105` monomials
 /// (`2^249` at `omega = 2.37`, `2^210` at 2). `validation/concrete_lattice_estimator.py` charges both rows.
+/// Not covered: two colluding custodians face one honest share and its `D = 3` noise, so linearisation needs
+/// only `C(2307, 3) = 2^30.9` entries (`2^73.3`), far inside this cap.
 pub const PT6_JOINT_KEY_ROW_CAP: u64 = 1 << 40;
 
 fn charge_rows(used: &AtomicU64, requested: u64, cap: u64) -> Result<(), SampleCapExceeded> {
