@@ -82,9 +82,23 @@ statement:
 | `p256_ecdsa` | 2^24 bits | 3,362,046 B | 2,737,828 | 445,162 | 1,427,040 | 865,626 |
 | `p256_ecdsa_a` | 2^23 bits | 4,186,144 B | 3,656,446 | 1,092,736 | 1,497,760 | 1,065,950 |
 
-The table halves and the proof grows 24.5%: A's 548 bus terms each carry a fractional
-sumcheck. The switch is not landed; it waits for the shared-multiplicity pull (270 terms
-fewer) and for batching a table's terms into one sumcheck.
+The table halves and the proof grows 24.5%. The PIOP part is the bus terms: the LogUp GKR
+(`crates/dsig-piop/src/logup.rs`) runs one tree per table but sends 4 Ext5 per *term* at every
+layer.
+
+**Term-folded GKR** (prototype, not landed): one tree per table over (term, row), leaves
+term-major and padded with `0/1`, so every layer sends one fraction whatever the number of
+terms; the verifier forms the leaf claim `Σ_t eq(r_t, t) leaf_t` from the column evaluations
+it already has; buses are separated by `alpha - gamma (b + 1)` and one global balance replaces
+per-bus balance. Non-hiding PIOP bytes (ideal oracle, so no openings):
+
+| | bus terms | today | folded |
+| --- | --- | --- | --- |
+| `p256_ecdsa` | 8 | 441,228 B | 439,668 B |
+| `p256_ecdsa_a` | 550 | 1,086,424 B | 376,224 B |
+
+It lands with the Lean PIOP model and `piop_sound` (the global balance argument) and the
+differential KAT; the passkey switch waits for it and for the shared-multiplicity pull.
 
 ## Variant B: 128-step ladders need the group law
 
