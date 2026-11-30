@@ -168,6 +168,7 @@ import Dsig.Emit.WotsMerkleWiring
 import Dsig.Emit.WotsMerkleWiringStmt
 import Dsig.Emit.WotsMerkleWiringDerive
 import Dsig.Emit.Kat
+import Dsig.Emit.SharedPullRange
 import Dsig.Compiler.Rvsdg
 import Dsig.Compiler.SlottedEgraph
 import Dsig.Compiler.ProofcellCatena

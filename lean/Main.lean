@@ -20,6 +20,7 @@ import Dsig.Emit.Aes128GcmPtDescriptor
 import Dsig.Emit.MlDsa.KeccakF
 import Dsig.Emit.P256EcdsaDescriptor
 import Dsig.Hypergraph.Artifacts
+import Dsig.Emit.SharedPullRange
 import Dsig.Ir.EvalCheck
 
 open Dsig.Ir
@@ -32,6 +33,7 @@ Writes every Lean-emitted artifact under `WORKSPACE_ROOT/crates` (default: the r
 `lean/` directory belongs to):
 * `dsig-piop/descriptors/<name>.dsig.cbor` for each of `allEmittedDescriptors` and
   `wotsMerkleEmittedDescriptors`, and `eval_product` (`Dsig.Ir.productDescriptor`, the eval-check
+  fixture), and `shared_pull_range` (`Dsig.Emit.SharedPull`, the shared-multiplicity pull
   fixture);
 * `dsig-piop/tests/kat/lean_kat.txt`;
 * `dsig-dark-coord/descriptors/clearing_r1cs.dsig.cbor`;
@@ -115,7 +117,8 @@ private def allArtifacts (root : System.FilePath) :
   let mut files : List (System.FilePath × ByteArray) := []
   let mut report : List String := []
   for (name, desc) in allEmittedDescriptors ++ wotsMerkleEmittedDescriptors ++
-      [("eval_product", Dsig.Ir.productDescriptor "i")] do
+      [("eval_product", Dsig.Ir.productDescriptor "i"),
+       ("shared_pull_range", Dsig.Emit.SharedPull.sharedPullRangeDescriptor)] do
     let (bytes, pin) ← descriptorArtifact name desc
     files := files ++ [(piop / "descriptors" / s!"{name}.dsig.cbor", bytes)]
     report := report ++ [s!"{name}\tcbor_bytes={bytes.size}\tcbor_pin={pin}"]

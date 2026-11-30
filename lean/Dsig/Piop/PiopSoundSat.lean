@@ -16,6 +16,7 @@
 outside both, and the Keccak relations are the caller's obligations (`KeccakObligation`).
 -/
 import Dsig.Piop.PiopSoundBal
+import Dsig.Ir.LogUpBridge
 
 namespace Dsig.Piop.Verifier
 
@@ -75,7 +76,7 @@ structure Admissible (d : CanonicalDescriptor) : Prop where
     findTable d p.target = some tgt ∧ affineValidOn src p.selector = true ∧
     isUnitNumerator d src p.selector = true ∧ tupleValidOn src p.sourceTuple = true ∧
     tupleValidOn tgt p.targetTuple = true ∧ p.sourceTuple.length = p.targetTuple.length ∧
-    ∀ x ∈ p.extraSources, ∃ st, findTable d x.table = some st ∧
+    p.extraSources.length < maxPullSources ∧ ∀ x ∈ p.extraSources, ∃ st, findTable d x.table = some st ∧
       affineValidOn st x.selector = true ∧ isUnitNumerator d st x.selector = true ∧
       tupleValidOn st x.tuple = true ∧ x.tuple.length = p.targetTuple.length
   linmem : ∀ b ∈ d.linmemBuses, b.terms.length ≤ 64 ∧ ∃ first rest, b.terms = first :: rest ∧
@@ -127,11 +128,11 @@ theorem admissible_of_validate (d : CanonicalDescriptor) (h : validateDescriptor
           obtain ⟨_, hs⟩ := ite_jp hs
           obtain ⟨htup, hs⟩ := ite_jp hs
           obtain ⟨har, hs⟩ := ite_jp hs
-          obtain ⟨_, hs⟩ := ite_jp hs
+          obtain ⟨hmax, hs⟩ := ite_jp hs
           obtain ⟨_, hex, hs⟩ := bind_ok hs
           cases hs
-          simp only [Bool.and_eq_true, beq_iff_eq] at hsel htup har
-          refine ⟨⟨src, tgt, rfl, rfl, hsel.1, hsel.2, htup.1, htup.2, har, ?_⟩, rfl⟩
+          simp only [Bool.and_eq_true, beq_iff_eq] at hsel htup har hmax
+          refine ⟨⟨src, tgt, rfl, rfl, hsel.1, hsel.2, htup.1, htup.2, har, hmax, ?_⟩, rfl⟩
           exact forIn_ok_all _ _ (fun x s hs => by
             revert hs
             cases hst : findTable d x.table with
@@ -232,7 +233,7 @@ theorem Admissible.affine {d : CanonicalDescriptor} (ha : Admissible d) :
   intro tm htm
   simp only [buses, List.flatten_append, List.mem_append, List.mem_flatten, List.mem_map] at htm
   rcases htm with (⟨_, ⟨p, hp, rfl⟩, htm⟩ | ⟨_, ⟨b, hb, rfl⟩, htm⟩) | ⟨_, ⟨bb, hbb, rfl⟩, htm⟩
-  · obtain ⟨src, tgt, _, _, hsel, _, hst, htt, _, hex⟩ := ha.logup p hp
+  · obtain ⟨src, tgt, _, _, hsel, _, hst, htt, _, _, hex⟩ := ha.logup p hp
     simp only [pullTerms, EmitLogUpPull.sources, List.map_cons, List.cons_append, List.mem_cons,
       List.mem_append, List.mem_map, List.mem_nil_iff, or_false] at htm
     rcases htm with rfl | ⟨x, hx, rfl⟩ | rfl
@@ -1059,7 +1060,7 @@ theorem logup_hyps (hι : FpHom ι) (ha : Admissible d)
   have hbus := buses_getD_left d j hj
   have hmem := List.getElem_mem hj
   generalize d.logupPulls[j] = p at hbus hsat hmem
-  obtain ⟨src, tgt, hs, ht, _, hu, _, _, hlen, hex⟩ := ha.logup p hmem
+  obtain ⟨src, tgt, hs, ht, _, hu, _, _, hlen, _, hex⟩ := ha.logup p hmem
   have hsrcs : ∀ s ∈ p.sources, ∃ st, findTable d s.table = some st ∧
       isUnitNumerator d st s.selector = true ∧ s.tuple.length = p.targetTuple.length := by
     intro s hs'
@@ -1138,6 +1139,64 @@ theorem logup_hyps (hι : FpHom ι) (ha : Admissible d)
     exact embed_imbalance ι hι _ _ _ hne
 
 end SatLogUp
+
+/-! ## 7c. Row extraction for a pull of a validated descriptor -/
+
+section PullRows
+
+theorem sum_le_mul_of_le {α : Type} (f : α → Nat) (B : Nat) : ∀ l : List α,
+    (∀ x ∈ l, f x ≤ B) → (l.map f).sum ≤ l.length * B
+  | [], _ => by simp
+  | x :: l, h => by
+    rw [List.map_cons, List.sum_cons, List.length_cons, Nat.succ_mul]
+    have := sum_le_mul_of_le f B l (fun y hy => h y (List.mem_cons_of_mem _ hy))
+    have := h x List.mem_cons_self
+    omega
+
+/-- **A pull of a validated descriptor has fewer than `p61` source rows**: at most
+`maxPullSources` terms of at most `2^24` rows each. -/
+theorem pullSourceRows_lt {d : CanonicalDescriptor} (ha : Admissible d) {p : EmitLogUpPull}
+    (hp : p ∈ d.logupPulls) : pullSourceRows d p < p61 := by
+  obtain ⟨_, _, _, _, _, _, _, _, _, hmax, _⟩ := ha.logup p hp
+  have hrow : ∀ s ∈ p.sources, pullSourceRowCount d s ≤ 2 ^ 24 := by
+    intro s _
+    unfold pullSourceRowCount
+    cases ht : findTable d s.table with
+    | none => exact Nat.zero_le _
+    | some t =>
+      have hr := (ha.rows t (List.mem_of_find?_eq_some ht)).2
+      show 1 <<< t.logRows ≤ 2 ^ 24
+      rw [Nat.shiftLeft_eq, Nat.one_mul]
+      exact Nat.pow_le_pow_right (by omega) hr
+  have hsum := sum_le_mul_of_le (pullSourceRowCount d) (2 ^ 24) p.sources hrow
+  have hlen : p.sources.length ≤ 4096 := by
+    simp only [EmitLogUpPull.sources, List.length_cons]
+    unfold maxPullSources at hmax
+    omega
+  have : p.sources.length * 2 ^ 24 ≤ 4096 * 2 ^ 24 := Nat.mul_le_mul_right _ hlen
+  unfold pullSourceRows
+  exact Nat.lt_of_le_of_lt (Nat.le_trans hsum this) (by decide)
+
+/-- **Row extraction for a pull of a satisfied, validated descriptor
+(`logupPull_source_row_of_sat`)**: for a pull `p` of `d`, any source term `s` of `p` (the first
+or an extra one) and any row `r` of `s`'s table whose selector is `1`, some row `j` of `p`'s
+target table has `s`'s tuple at `r` as its target tuple, with nonzero multiplicity. -/
+theorem logupPull_source_row_of_sat {d : CanonicalDescriptor} {pub : PublicAssign d}
+    {w : WitnessAssign d} (hval : validateDescriptor d = .ok ()) (hSat : Sat d pub w)
+    {p : EmitLogUpPull} (hp : p ∈ d.logupPulls) {s : EmitPullSource} (hs : s ∈ p.sources)
+    {src : EmitTable} (hSrc : findTable d s.table = some src)
+    (r : Nat) (hr : r < 1 <<< src.logRows)
+    (hActive : evalEmitExpr (evalEmitColAt pub w src r) s.selector = Fp61.ofNat 1) :
+    ∃ tgt, findTable d p.target = some tgt ∧ ∃ j < 1 <<< tgt.logRows,
+      evalEmitTuple (evalEmitColAt pub w tgt j) p.targetTuple =
+        evalEmitTuple (evalEmitColAt pub w src r) s.tuple ∧
+      evalEmitExpr (evalEmitColAt pub w tgt j) (.col p.multiplicity) ≠ Fp61.ofNat 0 := by
+  have ha := admissible_of_validate d hval
+  obtain ⟨_, tgt, _, ht, _⟩ := ha.logup p hp
+  exact ⟨tgt, ht, logupPullSat_sound_source_row ht (pullSourceRows_lt ha hp) (hSat.2.1 p hp)
+    hs hSrc r hr hActive⟩
+
+end PullRows
 
 /-! ## 8. `piop_sound` -/
 
