@@ -328,6 +328,9 @@ impl System {
                 if c.inputs() != circuit.inputs() || c.wires() != circuit.rows().len() {
                     return Err(err("the lowered table does not have the gate table's wires".into()));
                 }
+                if let Some(r) = lowering_mismatch(&circuit, &c) {
+                    return Err(err(format!("row {r} of the lowered table is not the lowering of gate {r}")));
+                }
                 Some(c)
             }
             _ => return Err(err("a lowered gate table is given exactly for the XOR-AND backend".into())),
@@ -860,6 +863,31 @@ impl System {
         }
         v.run(&checks.wiring, &proof.wiring, &mut t).map_err(|e| rejected("wiring")(format!("{e:?}")))?;
         v.finish(&proof.opening.pcs, &mut t).map_err(|e| SliceError::Opening(format!("{e:?}")))
+    }
+}
+
+/// The first live gate whose row in `lowered` is not `PanZk.Zkvm.GatesXorAnd.lowerRow` of it:
+/// `out = r`, `A = [c2] opx`, `B = [c2] opy`, `C = c0 + [c1x] opx + [c1y] opy`. `None` when
+/// `lowered` is exactly the lowering of `gates`, which is what binds the two artifacts.
+pub fn lowering_mismatch(gates: &CircuitTable, lowered: &XorAndCircuit) -> Option<usize> {
+    use panzk_xorand::{Lin, Row};
+    let form = |b: bool, i: u32| if b { Lin { c: false, ws: vec![i] } } else { Lin { c: false, ws: vec![] } };
+    let mut live = gates.rows().iter().enumerate().filter(|(_, g)| g.live);
+    let mut rows = lowered.rows().iter();
+    loop {
+        match (live.next(), rows.next()) {
+            (None, None) => return None,
+            (Some((r, g)), Some(row)) => {
+                let mut c = form(g.c1x, g.opx).ws;
+                c.extend(form(g.c1y, g.opy).ws);
+                let want = Row { out: r as u32, a: form(g.c2, g.opx), b: form(g.c2, g.opy), c: Lin { c: g.c0, ws: c } };
+                if *row != want {
+                    return Some(r);
+                }
+            }
+            (Some((r, _)), None) => return Some(r),
+            (None, Some(row)) => return Some(row.out as usize),
+        }
     }
 }
 
