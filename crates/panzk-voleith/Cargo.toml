@@ -1,0 +1,13 @@
+[package]
+name = "panzk-voleith"
+description = "VOLE-in-the-head with a Quicksilver check for the XOR-AND rows of panzk-xorand: a zero-knowledge proof of about one bit per committed wire per repetition"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+aes = "0.8"
+dsig-field = { git = "https://github.com/emberian/dsig-v2", rev = "a7c2f0193b74c582668703c8964d32032b329e91" }
+dsig-binfield = { git = "https://github.com/emberian/dsig-v2", rev = "a7c2f0193b74c582668703c8964d32032b329e91" }
+panzk-xorand = { path = "../panzk-xorand" }
