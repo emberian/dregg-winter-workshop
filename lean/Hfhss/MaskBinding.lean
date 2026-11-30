@@ -15,12 +15,16 @@ them to `S`, and computes `W` from them. The evaluators check `∑_i ω^i u_i = 
 3. `bits_tie_top_eq`, `bits_tie_low_eq`: bits in `{0, 1}` with `∑_{i < R+2} 2^i b_i = S` have top bits
    `(S mod 2^R) / 2^F` and low bits `S mod 2^F`. `tooth_nonbit_breaks_uniqueness`: not without the square check.
 4. `wProd_eq`: the product `∏_t (1 + b_{F+t} (ν^{2^t} - 1))`, `ν = ω^{K-1}`, is `ω^{-r_top}` for bits.
-5. `mask_bound_key` (and `mask_bound_payload` for vector components): composition over everything the key dealer chooses (`u`, the bits). If the square checks, the
+5. `vector_support_sound`, `lambda_keeps_entry`: the vector one-hot check's `μ` term. With component 0 equal to
+   `e_α`, a payload part `w` with an entry off `α` gives residual `0` for at most `K |F|` of the pairs `(χ, μ)`,
+   and `w = w' + λ v` keeps `v`'s off-`α` entry for all but one `λ`.
+6. `mask_bound_key` (and `mask_bound_payload`, which uses item 5 for the payload support): composition
+   over everything the key dealer chooses (`u`, the bits). If the square checks, the
    tie and the binding check hold, then `u = e_{(K - r_top) % K}` for `r_top` from the authenticated `S`, or
    the one-hot check accepts `u` for at most `(2K - 1) p61` of the `p61^2` challenge pairs
    (`scalar_one_hot_sound`). The zero checks themselves are exact equalities here; that the opened values are the
    shares' values is the SPDZ MAC check, modelled elsewhere.
-6. Over `Fp61`: `omega4096 = 3^((p61 - 1) / 4096)` (`OMEGA_4096`), `omegaK k = omega4096^(2^(12-k))`
+7. Over `Fp61`: `omega4096 = 3^((p61 - 1) / 4096)` (`OMEGA_4096`), `omegaK k = omega4096^(2^(12-k))`
    primitive of order `2^k` (`omegaK_primitive`); concrete teeth at `K = 4`.
 
 What is not modelled: why `S mod 2^R` is the mask the honest evaluators used (the wire zero-checks, the bit-checked
@@ -235,6 +239,104 @@ theorem vector_mask_binding_sound {ω : E} {n : Nat} (hK : pow F ω (2 ^ (n + 1)
     rw [evalPoly_eq_of_single F ω v α hvz, hv1, ← hT, hβ, F.mul_comm w, sub_self F]
 
 end MaskBinding
+
+section VectorSupport
+variable {E : Type} [DecidableEq E] (F : FinFieldSpec E)
+
+/-- The vector gate's one-hot residual before the `ρ` weighting (`check_z_share` in `vec_spline3pc.rs`):
+    `(A_0^2 - B_0) + μ (A_w - C_w A_0) + ν (C_0 - 1)`, with `A, B, C` the sums `∑ x_i χ^i`, `∑ x_i χ^{2i}`, `∑ x_i`
+    of component 0 (`u`) and of `w = ∑_{m ≥ 1} λ_m v^{(m)}`. -/
+def vecResidual (u w : List E) (χ μ ν : E) : E :=
+  F.add (F.add (F.sub (F.mul (evalPoly F u χ) (evalPoly F u χ)) (evalPoly F u (F.mul χ χ)))
+      (F.mul μ (F.sub (evalPoly F w χ) (F.mul (w.foldr F.add F.zero) (evalPoly F u χ)))))
+    (F.mul ν (F.sub (u.foldr F.add F.zero) F.one))
+
+theorem coef_replicate_zero : ∀ (m j : Nat), coef F (List.replicate m F.zero) j = F.zero
+  | 0, _ => rfl
+  | _ + 1, 0 => rfl
+  | m + 1, j + 1 => coef_replicate_zero m j
+
+theorem coef_single_ne (c : E) (m : Nat) : ∀ (n i : Nat), i ≠ n →
+    coef F (List.replicate n F.zero ++ [c] ++ List.replicate m F.zero) i = F.zero
+  | 0, 0, h => absurd rfl h
+  | 0, j + 1, _ => coef_replicate_zero F m j
+  | _ + 1, 0, _ => rfl
+  | n + 1, j + 1, h => by
+    rw [List.replicate_succ, List.cons_append, List.cons_append, coef_cons_succ]
+    exact coef_single_ne c m n j (by omega)
+
+theorem coef_oneHot_ne (K α : Nat) (c : E) (i : Nat) (h : i ≠ α) : coef F (oneHot F K α c) i = F.zero :=
+  coef_single_ne F c (K - α - 1) α i h
+
+/-- For `u = e_α` the residual is `μ (A_w(χ) - C_w χ^α)`. -/
+theorem vecResidual_oneHot (K α : Nat) (hα : α < K) (w : List E) (χ μ ν : E) :
+    vecResidual F (oneHot F K α F.one) w χ μ ν =
+      F.mul μ (evalPoly F (polyAdd F w (polyScale F (F.neg (w.foldr F.add F.zero)) (oneHot F K α F.one))) χ) := by
+  have hc := (one_hot_sketch_complete F K α hα F.one χ).2
+  rw [foldr_add_oneHot, one_mul F] at hc
+  unfold vecResidual
+  rw [hc, foldr_add_oneHot, sub_self F, mul_zero F, F.add_zero, zero_add F, evalPoly_polyAdd, evalPoly_polyScale,
+    F.sub_eq_add_neg, ← neg_mul F, F.mul_comm (F.neg _) (evalPoly F _ χ)]
+
+/-- **Vector support soundness**: component 0 is `e_α` and `w` (length `≤ K`) has a non-zero entry at some `i ≠ α`.
+    Then for every `ν`, at most `K |F|` of the `|F|^2` pairs `(χ, μ)` give residual `0`: probability `≤ K / |F|`. -/
+theorem vector_support_sound (K α : Nat) (hα : α < K) (w : List E) (hw : w.length ≤ K) (i : Nat) (hi : i ≠ α)
+    (hwi : w.getD i F.zero ≠ F.zero) (ν : E) :
+    pairCount F (fun q r => vecResidual F (oneHot F K α F.one) w (F.ofFin q) (F.ofFin r) ν == F.zero) ≤ K * F.card := by
+  let P := polyAdd F w (polyScale F (F.neg (w.foldr F.add F.zero)) (oneHot F K α F.one))
+  have hroots : finCount F.card (fun q => evalPoly F P (F.ofFin q) == F.zero) ≤ K - 1 := by
+    apply poly_roots_count_le_deg F (K - 1) P
+    · show (polyAdd F w (polyScale F _ (oneHot F K α F.one))).length ≤ K - 1 + 1
+      rw [length_polyAdd]
+      have : (polyScale F (F.neg (w.foldr F.add F.zero)) (oneHot F K α F.one)).length = K := by
+        unfold polyScale; rw [List.length_map, length_oneHot F K α F.one hα]
+      omega
+    · apply mem_of_coef_ne_zero F (k := i)
+      show coef F (polyAdd F w (polyScale F _ (oneHot F K α F.one))) i ≠ F.zero
+      rw [coef_polyAdd, coef_polyScale, coef_oneHot_ne F K α F.one i hi, mul_zero F, F.add_zero]
+      exact hwi
+  have hfib : ∀ q : Fin F.card,
+      finCount F.card (fun r => vecResidual F (oneHot F K α F.one) w (F.ofFin q) (F.ofFin r) ν == F.zero) ≤
+        (if (evalPoly F P (F.ofFin q) == F.zero) then F.card else 1) := by
+    intro q
+    by_cases hq : evalPoly F P (F.ofFin q) = F.zero
+    · have hb : (evalPoly F P (F.ofFin q) == F.zero) = true := beq_iff_eq.mpr hq
+      rw [hb]; simp only [↓reduceIte]; exact finCount_le_card F _
+    · have hne : (evalPoly F P (F.ofFin q) == F.zero) = false := by simpa using hq
+      rw [hne]; simp only [Bool.false_eq_true, ↓reduceIte]
+      apply finCount_le_one_of_unique
+      intro r1 r2 h1 h2
+      rw [vecResidual_oneHot F K α hα] at h1 h2
+      have e1 := beq_iff_eq.mp h1
+      have e2 := beq_iff_eq.mp h2
+      apply ofFin_inj F
+      have z1 : F.mul (evalPoly F P (F.ofFin q)) (F.ofFin r1) = F.mul (evalPoly F P (F.ofFin q)) F.zero := by
+        rw [mul_zero F, F.mul_comm]; exact e1
+      have z2 : F.mul (evalPoly F P (F.ofFin q)) (F.ofFin r2) = F.mul (evalPoly F P (F.ofFin q)) F.zero := by
+        rw [mul_zero F, F.mul_comm]; exact e2
+      exact (mul_left_cancel F hq z1).trans (mul_left_cancel F hq z2).symm
+  unfold pairCount
+  calc sumFin F.card (fun q => finCount F.card (fun r => vecResidual F (oneHot F K α F.one) w (F.ofFin q) (F.ofFin r) ν == F.zero))
+      ≤ sumFin F.card (fun q => if (evalPoly F P (F.ofFin q) == F.zero) then F.card else 1) := sumFin_le _ _ _ hfib
+    _ ≤ F.card * finCount F.card (fun q => evalPoly F P (F.ofFin q) == F.zero) + F.card := sumFin_ite_le _ _ _
+    _ ≤ F.card * (K - 1) + F.card := Nat.add_le_add_right (Nat.mul_le_mul_left _ hroots) _
+    _ = K * F.card := by
+      rw [Nat.mul_comm, ← Nat.succ_mul, Nat.succ_eq_add_one, Nat.sub_add_cancel (by omega : 1 ≤ K)]
+
+/-- **The `λ` combination keeps an off-support entry**: with `w = w' + λ v` (the other components' part `w'` fixed)
+    and `v_i ≠ 0`, at most one `λ` makes `w_i = 0`. -/
+theorem lambda_keeps_entry (w' v : List E) (i : Nat) (hvi : v.getD i F.zero ≠ F.zero) :
+    finCount F.card (fun q => coef F (polyAdd F w' (polyScale F (F.ofFin q) v)) i == F.zero) ≤ 1 := by
+  apply finCount_le_one_of_unique
+  intro q r hq hr
+  rw [coef_polyAdd, coef_polyScale] at hq hr
+  have hq' : F.add (F.mul (coef F v i) (F.ofFin q)) (coef F w' i) = F.zero := by
+    rw [F.add_comm, F.mul_comm]; exact beq_iff_eq.mp hq
+  have hr' : F.add (F.mul (coef F v i) (F.ofFin r)) (coef F w' i) = F.zero := by
+    rw [F.add_comm, F.mul_comm]; exact beq_iff_eq.mp hr
+  exact ofFin_inj F (linear_unique F hvi hq' hr')
+
+end VectorSupport
 
 end FinFieldSpec
 
@@ -452,12 +554,13 @@ theorem mask_bound_key (n : Nat) (hn : n + 1 ≤ 12) (F : Nat) (hR : F + (n + 1)
   · right
     exact scalar_one_hot_sound fp61Field VectorSpline.fp61_two_ne_zero _ u hlen (Nat.two_pow_pos _) hunit
 
-/-- **The vector payload is bound too.** Same bits, square checks and tie as `mask_bound_key`, `α` the honest index
-    it yields, and a payload component `v` supported on `α` (what the vector one-hot check enforces). If the binding
+/-- **The vector payload, given its support.** Same bits, square checks and tie as `mask_bound_key`, `α` the honest
+    index it yields, and a payload component `v` supported on `α` (a hypothesis here; `mask_bound_payload` discharges
+    it with the one-hot check). If the binding
     check for component `m` holds against `W_m = W · [r_low]^m`, with `[r_low] = ∑_{i < F} 2^i b_i` computed from
     the same bits (as `mask_bind.rs` does), then `v_α = (S mod 2^F)^m`: the dealer's payload is the `r_low` of the
     authenticated mask. -/
-theorem mask_bound_payload (n : Nat) (hn : n + 1 ≤ 12) (F : Nat) (hR : F + (n + 1) + 2 ≤ 60)
+theorem mask_bound_payload_of_support (n : Nat) (hn : n + 1 ≤ 12) (F : Nat) (hR : F + (n + 1) + 2 ≤ 60)
     (b : Nat → Fp61) (S : Fp61)
     (hsq : ∀ i, i < F + (n + 1) + 2 → fp61Field.mul (b i) (b i) = b i)
     (htie : tieSum b (F + (n + 1) + 2) = S)
@@ -493,6 +596,39 @@ theorem mask_bound_payload (n : Nat) (hn : n + 1 ≤ 12) (F : Nat) (hR : F + (n 
     apply ne_zero_of_pow_succ_eq_one fp61Field (m := 2 ^ (n + 1) - 1)
     rw [Nat.sub_add_cancel (Nat.two_pow_pos _)]; exact hprim.1
   exact mul_left_cancel fp61Field (pow_ne_zero fp61Field hω α) hbind
+
+/-- **The vector payload is bound to the authenticated mask**, composed with the vector one-hot check. Same bits,
+    square checks and tie as `mask_bound_key`, `α` the honest index it yields (so component 0 is `e_α`), a payload
+    component `v` (length `≤ K`) and `w'`, the other components' part of `w = w' + λ v`. If the binding check for
+    component `m` holds, then either `v_α = (S mod 2^F)^m`, or `v` has an entry off `α` at some `i`, in which case
+    at most one `λ` hides it, and for every other `λ` the one-hot residual vanishes for at most `K p61` of the
+    `p61^2` pairs `(χ, μ)`. -/
+theorem mask_bound_payload (n : Nat) (hn : n + 1 ≤ 12) (F : Nat) (hR : F + (n + 1) + 2 ≤ 60)
+    (b : Nat → Fp61) (S : Fp61)
+    (hsq : ∀ i, i < F + (n + 1) + 2 → fp61Field.mul (b i) (b i) = b i)
+    (htie : tieSum b (F + (n + 1) + 2) = S)
+    (α : Nat) (hα : α = (2 ^ (n + 1) - (S.val % 2 ^ (F + (n + 1))) / 2 ^ F) % 2 ^ (n + 1))
+    (v w' : List Fp61) (hv : v.length ≤ 2 ^ (n + 1)) (hw' : w'.length ≤ 2 ^ (n + 1)) (m : Nat)
+    (hbind : evalPoly fp61Field v (omegaK (n + 1)) =
+      fp61Field.mul (wProd (omegaK (n + 1)) (2 ^ (n + 1)) F b (n + 1)) (fp61Field.pow (tieSum b F) m)) (ν : Fp61) :
+    v.getD α fp61Field.zero = fp61Field.pow ⟨S.val % 2 ^ F, Nat.lt_of_le_of_lt (Nat.mod_le _ _) S.isLt⟩ m ∨
+    ∃ i, i ≠ α ∧
+      finCount p61 (fun q => coef fp61Field (polyAdd fp61Field w' (polyScale fp61Field (fp61Field.ofFin q) v)) i == fp61Field.zero) ≤ 1 ∧
+      ∀ q : Fin p61, coef fp61Field (polyAdd fp61Field w' (polyScale fp61Field (fp61Field.ofFin q) v)) i ≠ fp61Field.zero →
+        pairCount fp61Field (fun x r => vecResidual fp61Field (oneHot fp61Field (2 ^ (n + 1)) α fp61Field.one)
+          (polyAdd fp61Field w' (polyScale fp61Field (fp61Field.ofFin q) v)) (fp61Field.ofFin x) (fp61Field.ofFin r) ν == fp61Field.zero)
+          ≤ 2 ^ (n + 1) * p61 := by
+  by_cases hsupp : ∀ i, i ≠ α → v.getD i fp61Field.zero = fp61Field.zero
+  · exact Or.inl (mask_bound_payload_of_support n hn F hR b S hsq htie α hα v hsupp m hbind)
+  · right
+    have hαlt : α < 2 ^ (n + 1) := by rw [hα]; exact Nat.mod_lt _ (Nat.two_pow_pos _)
+    have ⟨i, hi⟩ : ∃ i, ¬ (i ≠ α → v.getD i fp61Field.zero = fp61Field.zero) := Classical.not_forall.mp hsupp
+    have hiα : i ≠ α := fun h => hi (fun h' => absurd h h')
+    have hvi : v.getD i fp61Field.zero ≠ fp61Field.zero := fun h => hi (fun _ => h)
+    refine ⟨i, hiα, lambda_keeps_entry fp61Field w' v i hvi, fun q hq => ?_⟩
+    have hlen : (polyAdd fp61Field w' (polyScale fp61Field (fp61Field.ofFin q) v)).length ≤ 2 ^ (n + 1) := by
+      rw [length_polyAdd]; unfold polyScale; rw [List.length_map]; omega
+    exact vector_support_sound fp61Field _ α hαlt _ hlen i hiα hq ν
 
 /-- **#tooth (square check)**: without `b_i ∈ {0, 1}` the decomposition is not unique. With `F = 1`, `k = 1`,
     `(b_0, b_1) = (2, 0)` and `(0, 1)` both sum to `2` (wrap bits `0`), but their top bits are `0` and `1`. -/
@@ -601,8 +737,21 @@ end MaskBinding
 #guard_msgs (whitespace := lax) in
 #print axioms Hfhss.MaskBinding.tooth_nonbit_breaks_uniqueness
 
+/-- info: 'Hfhss.MaskBinding.mask_bound_payload_of_support' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms Hfhss.MaskBinding.mask_bound_payload_of_support
+
+
 /-- info: 'Hfhss.MaskBinding.mask_bound_payload' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs (whitespace := lax) in
 #print axioms Hfhss.MaskBinding.mask_bound_payload
+
+/-- info: 'Hfhss.FinFieldSpec.vector_support_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms Hfhss.FinFieldSpec.vector_support_sound
+
+/-- info: 'Hfhss.FinFieldSpec.lambda_keeps_entry' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms Hfhss.FinFieldSpec.lambda_keeps_entry
 
 end Hfhss
