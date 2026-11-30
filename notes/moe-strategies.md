@@ -78,12 +78,13 @@ load average 40-70 from other jobs: the times are not timing-quality; the bytes 
 
 **Correctness on the stock checkpoint.** Sarvam-30B layer 1, FP8 experts folded to `2^20`, inputs = the layer's real
 post-attention RMSNorm output on six-domain text (`spikes/sarvam_moe_inputs.py`, 384 tokens). The cleartext reference
-selects the same expert set as the stock PyTorch router on 383/384 tokens (the other at a top-k gap below `1e-3`,
-where the stock model's bf16 activations decide), and on 8/8 of the T = 8 batch. Every strategy's opened output is
-within 0.008-0.026 of the propagated gate-error bound (`reference.rs`) and its client MAC checks, at T = 1
-(stub, leaky, dlsn, dense, union, pir) and T = 8 (stub, leaky, dlsn, union). Measured maxima on those inputs:
-`|logit| 8.1`, `|gate| 6.9`, `|up| 2.1`, `|act| 3.8`, `|y| 1.7`, minimum routing sum 0.12; the runs use bounds
-`5,4,3,5,6,4` (about 2x margin; the SiLU table then covers `[-16, 16)`).
+selects the same expert set as the stock PyTorch router on 383/384 tokens
+(`moe_strategies_sarvam_l1_calib384_reference.json`, a reference-only run) (the other at a top-k gap below `1e-3`,
+where the stock model's bf16 activations decide), and on 8/8 of the T = 8 batch. Every strategy that computes the experts (all but `stub`, whose routed output is zero by design) opens an output
+within 0.006-0.026 of the propagated gate-error bound (`reference.rs`) and its client MAC checks, at T = 1
+(stub, leaky, dlsn, dense, union, pir) and T = 8 (stub, leaky, dlsn, union). Maxima over the 384 calibration tokens (same file):
+`|logit| 8.1`, `|gate| 6.9`, `|up| 2.1`, `|act| 3.8`, `|y| 1.7`, minimum routing sum 0.12; the runs use `--bounds
+5,4,3,5,6,4` (recorded in the result files from 917f313 on; the earlier files predate that field) (about 2x margin; the SiLU table then covers `[-16, 16)`).
 
 **Sarvam layer 1, per token, per custodian (mean over custodians).**
 
@@ -101,12 +102,12 @@ within 0.008-0.026 of the propagated gate-error bound (`reference.rs`) and its c
   them equally. The strategy-dependent part is dlsn's local GEMM.
 - **dlsn vs leaky.** +1.2 MB per token (selection `k (E + 2f)` and scatter `E f` resharded: the cost model's 2.3 MB
   at 16 B per element, ours sends 8 B), +47% wall at T = 1 and +75% at T = 8, all of it the local all-expert GEMM.
-  That GEMM is an `i128` field loop running at about 0.6 GMAC/s on 4 loaded threads; its roofline is the weight
+  That GEMM is an `i128` field loop running at about 0.25 G products/s (0.5 counting the value and MAC passes) on 4 loaded threads; its roofline is the weight
   bytes, 1.61 GB of FP8 codes per pass, about 30 ms at persvati's memory bandwidth, so the measured 4.5 s select is
   about 100x above the floor: a prototype gap, not a protocol cost.
 - **union.** At T = 8 the batch's union is 31 of 128 experts (E / |U| = 4.1 on this batch; probe-moe's capture gives
   the distribution over batch sizes and the leakage of opening `U`), which cuts dlsn's select from 27 s to 5.1 s and
-  puts union within 13% of leaky.
+  puts union within 13.5% of leaky.
 - **pir.** The block reshare is the cost, as priced: 604 of 681 MB.
 - **SwiGLU element cost.** 9.3 KB per element per custodian (online; as much again offline), about 7x the cost
   model's 1,304 B constant: each element goes through about five verified truncations (61 dealt bits and a range
@@ -114,8 +115,9 @@ within 0.008-0.026 of the propagated gate-error bound (`reference.rs`) and its c
 
 **After the split-`i64` GEMM (commits 906bec9, 6c3d596; same box, same inputs).** The public-weight products sum
 each share's 32-bit halves in `i64` runs instead of one `i128` multiply per term (exact; tested at the extreme
-values). Against the previous commit: dlsn's all-expert select 4,351 -> 450 ms and its down 943 -> 301 ms at T = 1,
-leaky's gate/up 277 -> 31 ms. Rerun of the four sparse strategies
+values). Against the previous commit, custodian 0, T = 1 (`..._t1_persvati.json` vs `..._t1_splitgemm_first_persvati.json`):
+dlsn's all-expert select 4,351 -> 450 ms and its down 943 -> 301 ms, leaky's gate/up 277 -> 31 ms (leaky wall
+19.3 -> 5.3 s, dlsn 28.4 -> 7.6 s; the box's load differed between the runs). Rerun of the four sparse strategies
 (`validation/results/moe_strategies_sarvam_l1_t{1,8}_splitgemm_persvati.json`), T = 8 batch, worst custodian:
 
 | strategy | wall | SwiGLU gates | top-k | strategy-only stages |
@@ -127,7 +129,7 @@ leaky's gate/up 277 -> 31 ms. Rerun of the four sparse strategies
 
 So at T = 8 on these CPU custodians dlsn's privacy over leaky costs about 6% of the layer (it was 75% with the `i128`
 loop), union about 1%, and the verified SwiGLU gates are more than half of every sparse strategy's time. The T = 1
-wall times of that rerun are dominated by the box's load swings (leaky 11.5 s against 5.3 s in the run before) and
+wall times of that rerun are dominated by the box's load swings (leaky 11.5 s against 5.3 s in `..._t1_splitgemm_first_persvati.json`) and
 are not used for comparisons. The check's `M` precompute (1.0-1.3 s, once per batch) is now dlsn's largest
 T-independent stage.
 
@@ -139,8 +141,9 @@ shelter scan (all positions opened in the epoch) costs more local work than dlsn
 Sarvam layer was not run under ORAM (memory, below).
 
 **DPF-PIR row lookup** (`--pir-bench`), Sarvam's embedding shape `2^18 x 4096`, 2 lookups: rows exact, client MAC
-ok; select (keys, opening, two EvalFulls of `2^18`, binding check) 120 ms; 1.6-2.6 KB online and 0.2-3.3 KB of
-keys per custodian per lookup; the scan 1.6-1.8 s per lookup per evaluator (2.1 GMAC in the `i128` loop). The fetched
+ok; select (keys, opening, two EvalFulls of `2^18` per lookup, binding check) 115-127 ms for the batch of two;
+1.6-2.6 KB online per custodian per lookup, and offline 0.1-1.7 KB per custodian per lookup (the dealer's keys are
+1.3 KB per lookup, the rest dealt values); the scan 1.6-1.8 s per lookup per evaluator (2.1 GMAC in the `i128` loop). The fetched
 row is already authenticated, so the lookup needs none of the `d`-element reshare the cost model priced (32 KB).
 
 ## Accelerator costing (public spec sheets; per custodian; field shares as 8 int8 byte limbs per 61-bit word)
@@ -174,7 +177,8 @@ leaky costs about one extra HBM pass over the experts per batch and 1.2 MB per t
 - **P1, comparison (fixed).** At `y = -2048` the dealer-forced one-tick read wrapped to the table's other end, so
   `greater` was not exact on its whole stated domain `|delta| < 2^20`. The domain is now `|delta| <= 2^20 - 2^10`, and
   `route` proves it from public bounds (verified sigmoid outputs in `[0, 1]`, the public bias spread, `TOPK_BIG`)
-  before the tournament runs; Sarvam's scores use under half of it.
+  before the tournament runs. For Sarvam layer 1 (bias spread 5,032 at `2^16`, recorded in the calibration file) the
+bound is `|delta| <= 403,285`, 38% of the domain.
 - **Tests tightened.** The ORAM test asserts the opened positions are not the selected experts; the routing scale
   2.5 is read from the checkpoint's `config.json` (with the router's other hyperparameters checked) instead of
   assumed. Not addressed: the open-count test counts `open_all` only (PIR's masked `z` opening goes through
