@@ -120,16 +120,21 @@ const TAPE_HOME: &[(&str, &[&str], &str)] = &[
     ),
 ];
 
-/// Item-scoped homes, as (file, items, the constraint-shaped types the items may name, reason).
-/// As for [`TAPE_HOME`], the authoring rules are waived only inside the named items (same item
-/// names, checked the same way: each needed, unique, waiving nothing outside itself). An item
-/// that names a constraint-shaped type outside its entry's list (through an alias too) gets no
-/// waiver, and each such name fails `scoped-home-foreign-type`, which no list waives. A file may
-/// have several entries (an IR and its translators); entries are sorted by file, and an item is
-/// in one entry. A value obtained without naming its type (`let g = lookup(..)?`) is not seen:
-/// the rule is about what an item can build, and building a circuit names its type, since the
-/// hypergraph's fields and builder are private to its own module. Relative to `crates/`.
-const SCOPED_HOMES: &[(&str, &[&str], &[&str], &str)] = &[
+/// Item-scoped homes, as (file, items, the constraint-shaped types the items may build, the ones
+/// they may only name, reason). As for [`TAPE_HOME`], the authoring rules are waived only inside
+/// the named items (same item names, checked the same way: each needed, unique, waiving nothing
+/// outside itself). An item gets no waiver, and each offending token fails
+/// `scoped-home-foreign-type` (which no list waives), when it
+/// * names a constraint-shaped type outside both lists (through an alias too);
+/// * uses a name-only type as a path (`OpenHypergraph::identity(..)`, outside patterns);
+/// * calls, as a method, a constructor of a shaped type it may not build: a method of that
+///   type's `impl` taking `self` and returning it or `Self` by value (`g.tensor(&h)`,
+///   `c.hg.restrict(..)`), unless a type it may build has a method of that name.
+/// A file may have several entries (an IR, its translators, its pinned lookups); entries are
+/// sorted by file, and an item is in one entry. What is not seen: a value built by a free
+/// function defined elsewhere and only called here (that function is scanned where it is
+/// defined), and constructors a type gets from derives or traits (`clone`). Relative to `crates/`.
+const SCOPED_HOMES: &[(&str, &[&str], &[&str], &[&str], &str)] = &[
     (
         "dsig-hypergraph/src/open_hypergraph.rs",
         &[
@@ -157,6 +162,7 @@ const SCOPED_HOMES: &[(&str, &[&str], &[&str], &str)] = &[
             "tests::tooth_netlist_payload_lengths",
         ],
         &["Builder", "ConsTable", "Op", "OpenHypergraph", "QTerm"],
+        &[],
         "the hypergraph IR (`Dsig.Hypergraph.Ir`: `Sort`, `Op`, `QTerm`, `Op.terms`, the CSR `Hg`, its relation and evaluator; the pinned loader is the only source of its circuits, tests/hypergraph_kat.rs checks Rust eval against Lean eval): its op and term types, `for_each_term` and the op accessors, the private `Builder`, the symmetric monoidal structure (`empty`, `identity`, `swap`, `singleton`), `restrict` and `specialize_and_cse`, and its unit tests",
     ),
     (
@@ -177,8 +183,16 @@ const SCOPED_HOMES: &[(&str, &[&str], &[&str], &str)] = &[
             "tests::pinned",
             "tests::tooth_port_and_carry_mismatches_rejected",
         ],
-        &["Node", "OpenHypergraph", "Region", "RegionBuilder"],
+        &["Node", "Region", "RegionBuilder"],
+        &["OpenHypergraph"],
         "the Region IR (`Dsig.Hypergraph.Weld.Region`; Rust `Region::check` agrees with Lean `Region.check` on every pinned region and on the refusal cases, tests/weld_regions.rs `region_check_agrees_with_lean`): its node type, its composition operations and builder, the single-box region around a given hypergraph, and its unit tests; a region is not a circuit, the circuits are the pinned Lean lowering (`lowerChecked`)",
+    ),
+    (
+        "dsig-hypergraph/src/pancake_catena_weld.rs",
+        &["indexed_entry", "indexed_region", "lora_forward", "lower_region_to_circuit", "pinned_entry", "prove_region", "weld_index"],
+        &[],
+        &["Op", "OpenHypergraph", "PinnedRegionCircuit", "Region", "RegionCircuit"],
+        "pinned lookups, which build nothing: the reader of the pinned index and its entries, the lookups that return a pinned circuit (`pinned_entry`, `lower_region_to_circuit`, `prove_region`), and the pinned LoRA model circuit (`lora_forward`)",
     ),
     (
         "dsig-hypergraph/src/pancake_catena_weld.rs",
@@ -223,6 +237,7 @@ const SCOPED_HOMES: &[(&str, &[&str], &[&str], &str)] = &[
             "tests::parser_follows_panlang_precedence",
         ],
         &["AgenticPipeline", "Flow", "Node", "PExp", "PFun", "PStmt", "PVal", "PanProgram", "Region", "RegionBuilder"],
+        &[],
         "translators, which build regions and never circuits: the Pancake front end (its AST `PExp`/`PStmt`, the parser, the reference interpreter `PanMachine` over `PVal`, and `pan_to_region` through `PanLower`), the agentic pipeline's composition of Pancake regions with a pinned training step, and their unit tests. The Arrow 2 emitter (`Emitter`, `emit_pancake_source`) reads regions and authors nothing the gate sees, so it has no entry",
     ),
     (
@@ -234,6 +249,7 @@ const SCOPED_HOMES: &[(&str, &[&str], &[&str], &str)] = &[
             "tensor_and_compose_denote_product_and_composite",
         ],
         &["Op", "OpenHypergraph"],
+        &[],
         "tests of the hypergraph IR's own operations on pinned circuits: `identity`, `swap` and `singleton` in the category laws, and `Op` patterns of specialized graphs",
     ),
 ];
@@ -244,7 +260,7 @@ const AUTHORING_ALLOWLIST: &[(&str, &[&str], &str)] = &[
     ("dsig-catena/tests/weld_pins.rs", &["edited_region_is_refused", "kernel", "pins", "pipeline"], "test generator: the regions dsig-catena proves, built as its tests build them (catena_to_region, agentic_pipeline), the source of the generated Lean region file; and a tooth editing one after pinning"),
     ("dsig-hypergraph/src/chained_training.rs", &["chain_step"], "pinned lookup of the Lean-emitted training step and chain link"),
     ("dsig-hypergraph/src/open_hypergraph/loader.rs", &["bench_circuit", "bench_circuits", "bench_optics", "chain_links", "hypergraph_of", "hypergraph_of_netlist", "link_of", "load_pinned_bundle", "load_pinned_links", "load_pinned_optics", "load_pinned_steps", "model_circuit", "model_circuits", "model_optics", "op_of", "optic_of", "optic_of_entry", "pinned_circuit", "step_of", "test_circuit", "test_circuits", "test_optic", "test_optics", "training_steps"], "pinned loader of Lean-emitted hypergraphs, optics, training steps and chain links: builds values only from the pinned bytes"),
-    ("dsig-hypergraph/src/pancake_catena_weld.rs", &["indexed_entry", "indexed_region", "load_pinned_region_circuits", "lora_forward", "lower_region_to_circuit", "pinned_entry", "pinned_region", "pinned_region_circuit", "pinned_region_circuits", "pinned_regions", "prove_region", "region_of_lean_term", "weld_entry", "weld_index"], "pinned loader of the Lean-lowered weld circuits and its index, the lookups that return them (`pinned_entry`, `lower_region_to_circuit`, `prove_region`) and the pinned LoRA model circuit (`lora_forward`), and the reader of their keys (the Lean terms of the pinned regions): builds values only from the pinned bytes"),
+    ("dsig-hypergraph/src/pancake_catena_weld.rs", &["load_pinned_region_circuits", "pinned_region", "pinned_region_circuit", "pinned_region_circuits", "pinned_regions", "region_of_lean_term", "weld_entry"], "pinned loader of the Lean-lowered weld circuits, and the reader of their keys (the Lean terms of the pinned regions): builds values only from the pinned bytes"),
     ("dsig-hypergraph/src/reverse_ad_grad.rs", &["hypergraph", "training_step"], "pinned lookups of the Lean-emitted LoRA circuit and training step"),
     ("dsig-hypergraph/tests/chained_training.rs", &["setup"], "test helper: the pinned lookup of the Lean-emitted chain step"),
     ("dsig-hypergraph/tests/common/mod.rs", &["patched"], "test helper: a pinned hypergraph with one encoded field edited, made by the pinned loader from re-pinned bytes (the mutated input of a tooth)"),
@@ -1497,13 +1513,94 @@ fn tape_items(t: &[Tok]) -> Vec<(String, usize, usize)> {
         .collect()
 }
 
+/// `(type, method, the names its return type holds by value)` for the methods of the `impl`
+/// blocks under `src/` of `krates` that take `self` (`Self` read as the type): a method returning a shaped
+/// type is a constructor of it, which [`SCOPED_HOMES`] items may call only for types they may
+/// build.
+fn ctor_methods(files: &[(String, String)], krates: &[&str]) -> Vec<(String, String, Vec<String>)> {
+    let mut out = Vec::new();
+    for (path, text) in files {
+        if path == SELF || !krates.contains(&path.split('/').next().unwrap_or("")) || !path.contains("/src/") {
+            continue;
+        }
+        let lines = lex(text);
+        let toks = tokens(&lines);
+        for (name, a, _) in tape_items(&toks) {
+            let segs: Vec<&str> = name.split("::").collect();
+            let [.., ty, m] = segs[..] else { continue };
+            let Some(k) = toks.iter().position(|x| x.line == a && x.s == "fn") else { continue };
+            let Some(open) = (k..toks.len()).find(|&j| toks[j].s == "{" || toks[j].s == ";") else { continue };
+            let takes_self = toks[k..open].iter().any(|x| x.s == "self");
+            let ret = return_type(&lines, a).unwrap_or_default();
+            let held: Vec<String> = words_of(&ret)
+                .iter()
+                .filter(|(p, _)| !ret[..*p].trim_end().trim_end_matches(['[', '(']).ends_with('&'))
+                .map(|(_, x)| if *x == "Self" { ty.to_string() } else { x.to_string() })
+                .collect();
+            if takes_self {
+                out.push((ty.to_string(), m.to_string(), held));
+            }
+        }
+    }
+    out
+}
+
+/// Whether `t[k]` is inside the parentheses of a `matches!(..)`.
+fn in_matches(t: &[Tok], k: usize) -> bool {
+    let mut depth = 0i32;
+    for j in (0..k).rev() {
+        match t[j].s.as_str() {
+            ")" | "]" | "}" => depth += 1,
+            "(" | "[" | "{" if depth > 0 => depth -= 1,
+            "(" => return j >= 2 && t[j - 1].s == "!" && t[j - 2].s == "matches",
+            "[" | "{" => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The lines in tokens `t` on lines `a..=b` where a [`SCOPED_HOMES`] item names a shaped type
+/// outside `builds` and `names`, uses a type of `names` (not of `builds`) as a path outside a
+/// pattern, or calls a method ([`ctor_methods`]) returning a visible shaped type outside
+/// `builds`, unless a type of `builds` has a method of that name.
+fn scoped_foreign(t: &[Tok], a: usize, b: usize, seen: &[String], builds: &[&str], names: &[&str], ctors: &[(String, String, Vec<String>)]) -> Vec<usize> {
+    let mut out = Vec::new();
+    for k in 0..t.len() {
+        if t[k].line < a || t[k].line > b {
+            continue;
+        }
+        let s = t[k].s.as_str();
+        let own = builds.contains(&s);
+        if seen.iter().any(|x| x == s) && !own {
+            let path_use = t.get(k + 1).is_some_and(|x| x.s == "::") && !in_use(t, k);
+            let end = path_end(t, k) + 1;
+            let end = if t.get(end).is_some_and(|x| x.s == "(" || x.s == "{") { close(t, end) } else { end };
+            if !names.contains(&s) || (path_use && !in_pattern(t, k, end) && !in_matches(t, k)) {
+                out.push(t[k].line);
+            }
+        }
+        if s == "." && t.get(k + 2).is_some_and(|x| x.s == "(") {
+            let m = t[k + 1].s.as_str();
+            let builds_other =
+                ctors.iter().any(|(_, n, held)| n == m && held.iter().any(|r| seen.contains(r) && !builds.contains(&r.as_str())));
+            let ambiguous = ctors.iter().any(|(ty, n, _)| n == m && builds.contains(&ty.as_str()));
+            if builds_other && !ambiguous {
+                out.push(t[k].line);
+            }
+        }
+    }
+    out
+}
+
 /// The exemption lists a scan honours (the constants, or variations of them in tests).
 #[derive(Clone)]
 struct Exempt<'a> {
     authoring: Vec<(&'a str, &'a str)>,
     tape_home: Vec<(&'a str, &'a str)>,
-    /// `(file, item, types it may name)` of the [`SCOPED_HOMES`] items (also in `tape_home`).
-    scoped: Vec<(&'a str, &'a str, &'a [&'a str])>,
+    /// `(file, item, types it may build, types it may only name)` of the [`SCOPED_HOMES`] items
+    /// (also in `tape_home`).
+    scoped: Vec<(&'a str, &'a str, &'a [&'a str], &'a [&'a str])>,
     ffi_transmute: Vec<&'a str>,
     fixtures: Vec<&'a str>,
     values: Vec<(&'a str, &'a str)>,
@@ -1516,9 +1613,12 @@ impl Exempt<'static> {
             tape_home: TAPE_HOME
                 .iter()
                 .flat_map(|(p, items, _)| items.iter().map(move |i| (*p, *i)))
-                .chain(SCOPED_HOMES.iter().flat_map(|(p, items, _, _)| items.iter().map(move |i| (*p, *i))))
+                .chain(SCOPED_HOMES.iter().flat_map(|(p, items, _, _, _)| items.iter().map(move |i| (*p, *i))))
                 .collect(),
-            scoped: SCOPED_HOMES.iter().flat_map(|(p, items, tys, _)| items.iter().map(move |i| (*p, *i, *tys))).collect(),
+            scoped: SCOPED_HOMES
+                .iter()
+                .flat_map(|(p, items, builds, names, _)| items.iter().map(move |i| (*p, *i, *builds, *names)))
+                .collect(),
             ffi_transmute: FFI_TRANSMUTE_ALLOWLIST.iter().map(|(p, _)| *p).collect(),
             fixtures: ENGINE_TEST_FIXTURES.iter().map(|(p, _)| *p).collect(),
             values: VALUE_TYPES.iter().map(|(p, n, _)| (*p, *n)).collect(),
@@ -1542,6 +1642,9 @@ fn scan_with(files: &[(String, String)], ex: &Exempt) -> Vec<Violation> {
     let fields = field_types(files);
     let ctx = Ctx { fields: &fields };
     let shaped = shaped_types(files, &ctx, &ex.values);
+    let mut krates: Vec<&str> = ex.scoped.iter().map(|(p, _, _, _)| p.split('/').next().unwrap_or("")).collect();
+    krates.dedup();
+    let ctors = ctor_methods(files, &krates);
     let mut out = Vec::new();
     for (path, text) in files {
         if path == SELF {
@@ -1576,17 +1679,13 @@ fn scan_with(files: &[(String, String)], ex: &Exempt) -> Vec<Violation> {
             }
             seen
         };
-        // Lines where a scoped-home item names a shaped type outside its entry's list.
+        // Lines where a scoped-home item names, path-uses or builds a shaped type its entry
+        // does not let it build.
         let mut foreign: Vec<usize> = Vec::new();
         for (name, a, b) in tape_items(&toks) {
             if ex.tape_home.contains(&(path.as_str(), name.as_str())) {
-                let allowed = ex.scoped.iter().find(|(p, i, _)| *p == path.as_str() && *i == name.as_str()).map(|x| x.2);
-                let outside: Vec<usize> = toks
-                    .iter()
-                    .filter(|x| a <= x.line && x.line <= b && seen.contains(&x.s))
-                    .filter(|x| allowed.is_some_and(|tys| !tys.contains(&x.s.as_str())))
-                    .map(|x| x.line)
-                    .collect();
+                let entry = ex.scoped.iter().find(|(p, i, _, _)| *p == path.as_str() && *i == name.as_str());
+                let outside = entry.map_or_else(Vec::new, |(_, _, builds, names)| scoped_foreign(&toks, a, b, &seen, builds, names, &ctors));
                 if outside.is_empty() {
                     waived.push((a, b));
                 }
@@ -1924,12 +2023,14 @@ fn allowlist_entries_exist_are_exact_and_each_is_needed() {
         sorted.dedup();
         assert_eq!(*items, sorted.as_slice(), "TAPE_HOME items of {p} must be sorted and duplicate-free");
     }
-    let scoped_paths: Vec<&str> = SCOPED_HOMES.iter().map(|(p, _, _, _)| *p).collect();
+    let scoped_paths: Vec<&str> = SCOPED_HOMES.iter().map(|(p, _, _, _, _)| *p).collect();
     let mut dedup = scoped_paths.clone();
     dedup.dedup();
     assert_sorted_exact(&dedup, &files, "SCOPED_HOMES");
-    for (p, items, tys, _) in SCOPED_HOMES {
-        for (what, xs) in [("items", items), ("types", tys)] {
+    for (p, items, builds, names, _) in SCOPED_HOMES {
+        assert!(!builds.iter().any(|t| names.contains(t)), "SCOPED_HOMES {p}: a type both built and only named");
+        let tys: Vec<&str> = builds.iter().chain(names.iter()).copied().collect();
+        for (what, xs) in [("items", items), ("built types", builds), ("named types", names)] {
             let mut sorted = xs.to_vec();
             sorted.sort();
             sorted.dedup();
@@ -1940,7 +2041,7 @@ fn allowlist_entries_exist_are_exact_and_each_is_needed() {
         let toks = tokens(&lex(text));
         let its = tape_items(&toks);
         // Every type an entry allows is named by one of its items.
-        for ty in *tys {
+        for ty in &tys {
             let named = its
                 .iter()
                 .filter(|(n, _, _)| items.contains(&n.as_str()))
@@ -1948,7 +2049,7 @@ fn allowlist_entries_exist_are_exact_and_each_is_needed() {
             assert!(named, "SCOPED_HOMES {p}: no item names {ty}");
         }
     }
-    let mut all_scoped: Vec<(&str, &str)> = real.scoped.iter().map(|(p, i, _)| (*p, *i)).collect();
+    let mut all_scoped: Vec<(&str, &str)> = real.scoped.iter().map(|(p, i, _, _)| (*p, *i)).collect();
     all_scoped.sort();
     let n = all_scoped.len();
     all_scoped.dedup();
@@ -2173,16 +2274,30 @@ fn planted_scoped_home_violations_fire() {
         let v = one_at(path, &planted);
         assert!(v.iter().any(|(line, r)| r == rule && *line > base), "{rule} did not fire on {src:?} appended to {path}: {v:?}");
     }
-    // Inside a translator: `pan_to_region` names a circuit type.
-    let sig = "pub fn pan_to_region(prog: &PanProgram, entry: &str) -> Result<Region, WeldError> {";
-    assert_eq!(real.matches(sig).count(), 1);
-    for line in ["    let _c: Option<RegionCircuit> = None;", "    let _c: Option<Circ> = None;"] {
-        let alias = if line.contains("Circ>") { "\ntype Circ = RegionCircuit;\n" } else { "" };
-        let planted = format!("{}{alias}", real.replace(sig, &format!("{sig}\n{line}")));
-        let at = planted.lines().position(|l| l == line).unwrap() + 1;
+    // Inside existing items: a translator naming a circuit type (directly or through an alias)
+    // or calling a hypergraph constructor method; the Region IR, which may name a hypergraph,
+    // building one by path or by method; a pinned lookup building one.
+    let pan = "pub fn pan_to_region(prog: &PanProgram, entry: &str) -> Result<Region, WeldError> {";
+    let agentic = "pub fn agentic_pipeline(w0: &[Fp], eta: Fp, catena: &Region) -> Result<AgenticPipeline, WeldError> {";
+    let boxr = "pub fn box_region(label: &str, hg: OpenHypergraph) -> Result<Region, WeldError> {";
+    let lora = "pub fn lora_forward(w0: &[Fp]) -> Result<OpenHypergraph, LoadError> {";
+    let inside: &[(&str, &str, &str)] = &[
+        (pan, "    let _c: Option<RegionCircuit> = None;", ""),
+        (pan, "    let _c: Option<Circ> = None;", "\ntype Circ = RegionCircuit;\n"),
+        (pan, "    let _t = lora_forward(&[]).unwrap().tensor(&lora_forward(&[]).unwrap());", ""),
+        (agentic, "    let _h = lora_forward(w0)?.compose(&lora_forward(w0)?);", ""),
+        (agentic, "    let _r = lower_region_to_circuit(catena, &ProofSpec { input_bits: vec![] })?.hg.restrict(&[]);", ""),
+        (boxr, "    let _i = OpenHypergraph::identity(&[]);", ""),
+        (boxr, "    let _t = hg.tensor(&hg);", ""),
+        (lora, "    let _s = OpenHypergraph::singleton(Op::Mul, &[]);", ""),
+    ];
+    for (sig, line, extra) in inside {
+        assert_eq!(real.matches(sig).count(), 1, "{sig}");
+        let planted = format!("{}{extra}", real.replace(sig, &format!("{sig}\n{line}")));
+        let at = planted.lines().position(|l| l == *line).unwrap() + 1;
         let v = one_at(path, &planted);
         assert!(v.contains(&(at, "scoped-home-foreign-type")), "{line}: {v:?}");
-        assert!(v.iter().any(|x| AUTHORING_RULES.contains(&x.1)), "{line}: the translator kept its exemption: {v:?}");
+        assert!(v.iter().any(|x| AUTHORING_RULES.contains(&x.1)), "{line}: the item kept its exemption: {v:?}");
     }
 }
 

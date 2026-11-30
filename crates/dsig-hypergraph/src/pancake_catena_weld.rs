@@ -2136,6 +2136,18 @@ pub fn prove_region(
     let p = pinned_entry(region, spec)?;
     check_public(&p.circuit, inputs)?;
     let reference = region.eval_honest(inputs)?;
+    let mut tables: Vec<&[Fp]> = Vec::new();
+    for e in (0..p.circuit.hg.ops().len()).filter(|&e| matches!(p.circuit.hg.ops()[e], Op::Lookup { .. })) {
+        if !tables.contains(&p.circuit.hg.payload(e)) {
+            tables.push(p.circuit.hg.payload(e));
+        }
+    }
+    if tables.len() > 1 {
+        return Err(WeldError::Unsupported(format!(
+            "the circuit reads {} lookup tables; the Optic + Shout prover proves one shared table",
+            tables.len()
+        )));
+    }
     let all_in = fill_witness(p, inputs)?;
     let circ = p.circuit.clone();
     let (full, inner) = prove_optic_with_shout(&circ.hg, &all_in, circ.n_public, t, rng)?;
@@ -2199,7 +2211,7 @@ pub fn verify_region(
 /// region lowered by `lowerChecked`, the lowering `lowerChecked_sound` is about).
 pub const WELD_CIRCUITS_CBOR: &[u8] = include_bytes!("../descriptors/weld_circuits.dsig.cbor");
 /// TurboSHAKE256 pin of [`WELD_CIRCUITS_CBOR`].
-pub const WELD_CIRCUITS_PIN: &str = "cf54cca1d17184c878737b626205e667891a653a1233b725aee7d8c01ddc2775";
+pub const WELD_CIRCUITS_PIN: &str = "d5e6ae42d15476751d7a019dafb39c454729a1905991124050079c4ce5d67a85";
 
 /// One pinned region circuit: the region's name, its key ([`region_lean_term`]), its circuit, and
 /// the hint of every witness input in input order (`Dsig.Hypergraph.Weld.encodeHint`, kept as the
@@ -2331,7 +2343,7 @@ pub fn pinned_region_circuits() -> &'static [PinnedRegionCircuit] {
 /// out exactly the entries' encodings).
 pub const WELD_INDEX_CBOR: &[u8] = include_bytes!("../descriptors/weld_index.dsig.cbor");
 /// TurboSHAKE256 pin of [`WELD_INDEX_CBOR`].
-pub const WELD_INDEX_PIN: &str = "837214b665e051c6402f36d3585922d92ab73834e7138687de573d94b4765664";
+pub const WELD_INDEX_PIN: &str = "5b1562195da80a2a480914544ae3b20758ca4f97e08fd629d6a89c56f2ad87b8";
 
 /// One entry of a weld index. A digest is `TurboSHAKE256(bytes, 0x21, 32)`, of the key's UTF-8
 /// text and of the entry's bytes.

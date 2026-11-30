@@ -29,10 +29,12 @@ def weldBoxSquare : Region :=
 def weldBoxLookup : Region :=
   (Region.mk [.index, .word] [(.box ({ wires := [.index, .field], edges := [⟨(.lookup 2 0), [(Fp61.ofNat 10), (Fp61.ofNat 20)], [0], [1]⟩], inputs := [0], outputs := [1] } : Net) [(.inp 0)]), (.narrow 8 (.out 0 0)), (.word (.bin .add) (.out 1 0) (.inp 1))] [(.out 2 0)])
 
-/-- `weldBoxLookup` returning its table index and the looked-up field element beside the word: one
-output of each type (word, index, field). -/
+/-- A table lookup on an `Index` input returning, beside the looked-up field element, the index
+and a word input: one output of each type (word, index, field). It has no range checks, so the
+circuit reads one lookup table (`weldBoxLookup`, which has range checks beside its lookup, reads
+two, and the Optic + Shout prover proves one shared table). -/
 def weldIndexOut : Region :=
-  (Region.mk [.index, .word] [(.box ({ wires := [.index, .field], edges := [⟨(.lookup 2 0), [(Fp61.ofNat 10), (Fp61.ofNat 20)], [0], [1]⟩], inputs := [0], outputs := [1] } : Net) [(.inp 0)]), (.narrow 8 (.out 0 0)), (.word (.bin .add) (.out 1 0) (.inp 1))] [(.out 2 0), (.inp 0), (.out 0 0)])
+  (Region.mk [.index, .word] [(.box ({ wires := [.index, .field], edges := [⟨(.lookup 2 0), [(Fp61.ofNat 10), (Fp61.ofNat 20)], [0], [1]⟩], inputs := [0], outputs := [1] } : Net) [(.inp 0)])] [(.inp 1), (.inp 0), (.out 0 0)])
 
 /-- `a / 65535`: a constant divisor. At 50 bits `q * 65535` stays below `p`; at 59 bits it does
 not, and the lowering refuses the region (`tooth_weld_width_refusals`). -/

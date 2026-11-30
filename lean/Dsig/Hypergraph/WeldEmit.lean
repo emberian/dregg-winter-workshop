@@ -136,6 +136,10 @@ def tyCode : Ty → Nat
 
 def text (s : String) : Dcbor.Cbor := .text s.toByteArray.data.toList
 
+/-- The pinned regions whose circuits read two lookup tables (a `Box` lookup beside range
+checks), which the prover refuses: `box_lookup`. -/
+def weldTwoTableRegions : List String := ["box_lookup"]
+
 def weldTestRegions (_u : Unit := ()) : List (String × Region × List Nat) :=
   weldPanRegions () ++ weldHandRegions () ++ catenaWeldRegions ()
 
@@ -192,16 +196,26 @@ def weldEntries (_u : Unit := ()) : List (String × String × List Nat × Region
   | .ok es => es
   | .error _ => []
 
+/-- Whether every `Lookup` edge of the circuit reads the same table. The Optic + Shout prover
+proves one shared table (Rust `collect_lookup_info` refuses two); a circuit with two cannot be
+proved. -/
+def RegionCircuit.oneTable (c : RegionCircuit) : Bool :=
+  match (c.net.edges.filter fun ed => match ed.op with | .lookup .. => true | _ => false).map (·.pl) with
+  | [] => true
+  | t :: ts => ts.all (· == t)
+
 /-- Every region lowers (`lowerChecked`, so `Region.check`, payload lengths and `Hg.wf c.hg`
 hold), its netlist is ordered, every witness has one hint, and the names are distinct, as are
-the `(key, widths)` pairs a circuit is looked up by. -/
+the `(key, widths)` pairs a circuit is looked up by. A region whose circuit reads two lookup
+tables is listed with `false` for `oneTable` only if it is in `weldTwoTableRegions`, the
+regions pinned to show the prover's refusal. -/
 def weldChecks (_u : Unit := ()) : List (String × Bool) :=
   match weldCircuits () with
   | .error e => [(e, false)]
   | .ok es =>
     ("weld region names distinct", decide (es.map (·.1)).Nodup) ::
     ("weld region keys and widths distinct", decide (es.map fun (_, k, b, _) => (k, b)).Nodup) ::
-    es.map fun (n, _, _, c) => (n, c.net.ordered && c.hg.wf && c.hintsOk)
+    es.map fun (n, _, _, c) => (n, c.net.ordered && c.hg.wf && c.hintsOk && (c.oneTable || weldTwoTableRegions.contains n))
 
 def encodeWeldBundle (es : List (String × String × List Nat × RegionCircuit)) : Dcbor.Cbor :=
   .array (es.map encodeWeldEntry)
@@ -349,6 +363,14 @@ at 50 bits, is refused at 59. -/
     (panRegion "lt59").map (fun r => isOk (lowerChecked r [60, 60])) = some false ∧
     (panRegion "sub59").map (fun r => isOk (lowerChecked r [60, 60])) = some false ∧
     isOk (lowerChecked weldConstDiv [59]) = false := by
+  decide +kernel
+
+/-- `box_lookup` lowers to a circuit reading two lookup tables (its box's `[10, 20]` and the
+range table of its `Narrow`); `index_out` and `lut16` read one. -/
+#tooth tooth_weld_two_tables :
+    (match lowerChecked weldBoxLookup [0, 8] with | .ok c => some c.oneTable | .error _ => none) = some false ∧
+    (match lowerChecked weldIndexOut [0, 8] with | .ok c => some c.oneTable | .error _ => none) = some true ∧
+    (match lowerChecked weldLut16 [0, 0] with | .ok c => some c.oneTable | .error _ => none) = some true := by
   decide +kernel
 
 end Dsig.Hypergraph.Weld

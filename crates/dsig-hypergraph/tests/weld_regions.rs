@@ -187,8 +187,8 @@ fn tooth_tampered_entry_is_refused_against_the_index() {
 #[test]
 fn region_check_agrees_with_lean() {
     const KAT: &str = include_str!("kat/weld_check_kat.txt");
-    let mut names = Vec::new();
-    let mut refused = 0;
+    let mut lines = Vec::new();
+    let mut refused = Vec::new();
     for line in KAT.lines() {
         let [name, verdict, term] = line.splitn(3, '\t').collect::<Vec<_>>()[..] else { panic!("KAT line {line:?}") };
         let r = region_of_lean_term(term).unwrap_or_else(|e| panic!("{name}: {e:?}"));
@@ -199,13 +199,32 @@ fn region_check_agrees_with_lean() {
             v => panic!("{name}: verdict {v:?}"),
         };
         assert_eq!(r.check().is_ok(), ok, "{name}: Rust {:?}, Lean {verdict}", r.check());
-        refused += usize::from(!ok);
-        names.push(name);
+        if !ok {
+            refused.push(name);
+        }
+        lines.push((name, term));
     }
+    // Every pinned entry has its line, with its key as the term.
     for p in pinned_region_circuits() {
-        assert!(names.contains(&p.name.as_str()), "{} is pinned but has no KAT line", p.name);
+        assert!(lines.contains(&(p.name.as_str(), p.key.as_str())), "{} is pinned but has no KAT line with its key", p.name);
     }
-    assert!(refused >= 12, "the KAT has {refused} refused regions");
+    let all_refusals = [
+        "box_word_arg",
+        "output_out_of_range",
+        "used_before_definition",
+        "word_op_on_field",
+        "shift_by_64",
+        "narrow_60",
+        "gamma_field_predicate",
+        "gamma_arm_inputs",
+        "gamma_arm_outputs",
+        "gamma_arm_body",
+        "theta_carries",
+        "theta_body_inputs",
+        "box_argument_count",
+        "box_index_output",
+    ];
+    assert_eq!(refused, all_refusals, "the refused regions of the KAT");
 }
 
 /// SplitMix64, for sample inputs.
@@ -299,8 +318,8 @@ fn tooth_hint_reading_a_later_wire_is_refused() {
     assert!(fill_witness(&p, &ins).is_err());
 }
 
-/// Completeness on an `Index` output (a proving test): `index_out` returns a word, its `Index`
-/// input and a field element. The honest proof verifies with the outputs `prove_region` returns
+/// Completeness on an `Index` output (a proving test): `index_out` returns a word input, its
+/// `Index` input and the field element it looks up. The honest proof verifies with the outputs `prove_region` returns
 /// (the index as `Val::W`, as public `Index` inputs are given); before the circuit carried its
 /// output types, the verifier read every width-less output as `Val::F` and refused this one.
 /// A wrong index, the index claimed as a field element, and an index at or above `p` are refused.
@@ -311,18 +330,33 @@ fn index_output_region_proves_and_verifies() {
     let ins = [Val::W(1), Val::W(5)];
     let (circ, outs, proof) =
         prove_region(&r, &spec, &ins, &mut Transcript::new(b"index out"), &mut XofRng::from_seed([7; 32])).unwrap();
-    assert_eq!(outs, vec![Val::W(25), Val::W(1), Val::F(Fp::new(20))]);
+    assert_eq!(outs, vec![Val::W(5), Val::W(1), Val::F(Fp::new(20))]);
     assert_eq!(circ.output_tys, r.output_tys());
     let verify = |o: &[Val]| verify_region(&circ, &ins, o, &proof, &mut Transcript::new(b"index out"));
     verify(&outs).unwrap();
     for bad in [
-        [Val::W(25), Val::W(0), Val::F(Fp::new(20))],
-        [Val::W(25), Val::F(Fp::new(1)), Val::F(Fp::new(20))],
-        [Val::W(25), Val::W(1 + FP_MODULUS), Val::F(Fp::new(20))],
-        [Val::W(25), Val::W(1), Val::W(20)],
-        [Val::W(24), Val::W(1), Val::F(Fp::new(20))],
+        [Val::W(5), Val::W(0), Val::F(Fp::new(20))],
+        [Val::W(5), Val::F(Fp::new(1)), Val::F(Fp::new(20))],
+        [Val::W(5), Val::W(1 + FP_MODULUS), Val::F(Fp::new(20))],
+        [Val::W(5), Val::W(1), Val::W(20)],
+        [Val::W(5), Val::W(1), Val::F(Fp::new(10))],
+        [Val::W(4), Val::W(1), Val::F(Fp::new(20))],
     ] {
         assert!(verify(&bad).is_err(), "{bad:?}");
+    }
+}
+
+/// A circuit reading two lookup tables (`box_lookup`: its box's table beside the range table of
+/// its `Narrow`) is refused by the prover before proving: the Optic + Shout prover proves one
+/// shared table. Lean `oneTable` and `tooth_weld_two_tables` mark the pinned ones.
+#[test]
+fn two_table_circuits_are_refused_by_the_prover() {
+    let (_, r, spec) = pinned_regions().unwrap().into_iter().find(|(n, _, _)| n == "box_lookup").unwrap();
+    let ins = [Val::W(1), Val::W(5)];
+    assert_eq!(r.eval_honest(&ins).unwrap(), vec![Val::W(25)]);
+    match prove_region(&r, &spec, &ins, &mut Transcript::new(b"two tables"), &mut XofRng::from_seed([7; 32])) {
+        Err(WeldError::Unsupported(m)) => assert_eq!(m, "the circuit reads 2 lookup tables; the Optic + Shout prover proves one shared table"),
+        other => panic!("{:?}", other.map(|(_, o, _)| o)),
     }
 }
 
@@ -335,7 +369,7 @@ fn tooth_output_types_are_shape_checked() {
     use dsig_field::dcbor::{Cbor, decode, encode_to_vec};
     let p = pinned_region_circuits().iter().find(|p| p.name == "index_out").unwrap();
     assert_eq!(p.circuit.output_tys, vec![Ty::Word, Ty::Index, Ty::Field]);
-    assert_eq!(p.circuit.output_bits, vec![Some(9), None, None]);
+    assert_eq!(p.circuit.output_bits, vec![Some(8), None, None]);
     let pin = |bytes: &[u8]| {
         let mut h = [0u8; 32];
         dsig_field::keccak::turboshake256(bytes, 0x21, &mut h);
