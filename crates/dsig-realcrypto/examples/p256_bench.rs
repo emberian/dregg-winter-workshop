@@ -7,7 +7,7 @@
 //!
 //! Build with `RUSTFLAGS="-C target-cpu=native"`; time on a quiet box.
 //!
-//! `cargo run --release -p dsig-realcrypto --example p256_bench -- [runs] [a|bits|both] [k,k,..]`
+//! `cargo run --release -p dsig-realcrypto --example p256_bench -- [runs] [a|shared|bits|both] [k,k,..]`
 
 use std::time::Instant;
 
@@ -15,7 +15,7 @@ use dsig_field::Transcript;
 use dsig_field::rng::XofRng;
 use dsig_piop::zk::{prove_zk_grouped, psi_group_size, verify_zk_closed_grouped};
 use dsig_realcrypto::p256_ecdsa::{PublicKey, U256, verify_prehash};
-use dsig_realcrypto::p256_ecdsa_circuit::{Choices, EcdsaCircuit, PROTOCOL, PROTOCOL_A, Pt};
+use dsig_realcrypto::p256_ecdsa_circuit::{Choices, EcdsaCircuit, PROTOCOL, PROTOCOL_A, PROTOCOL_A_SHARED, Pt};
 use dsig_realcrypto::sha256::sha256;
 
 fn u(h: &str) -> U256 {
@@ -73,10 +73,13 @@ fn main() {
         Some(list) => list.split(',').map(|k| k.parse().expect("a group size")).collect(),
         None => Vec::new(),
     };
-    if which != "a" {
+    if which == "both" || which == "bits" {
         run("p256_ecdsa", EcdsaCircuit::get(), PROTOCOL, runs, &ks);
     }
-    if which != "bits" {
+    if which == "both" || which == "a" {
         run("p256_ecdsa_a", EcdsaCircuit::get_a(), PROTOCOL_A, runs, &ks);
+    }
+    if which == "both" || which == "shared" {
+        run("p256_ecdsa_a_shared", EcdsaCircuit::get_a_shared(), PROTOCOL_A_SHARED, runs, &ks);
     }
 }

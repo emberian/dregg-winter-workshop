@@ -66,4 +66,5 @@ fn report(pinned: Pinned) {
 fn main() {
     report(Pinned::P256Ecdsa);
     report(Pinned::P256EcdsaA);
+    report(Pinned::P256EcdsaAShared);
 }

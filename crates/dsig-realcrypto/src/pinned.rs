@@ -28,6 +28,8 @@ pub enum Pinned {
     P256Ecdsa,
     /// `p256EcdsaDescriptorA`: byte limbs, range pulls, Solinas fold.
     P256EcdsaA,
+    /// `p256EcdsaDescriptorAShared`: `P256EcdsaA` with one shared range pull.
+    P256EcdsaAShared,
     /// `mlDsa65DescriptorK` (Keccak-f inside, `Dsig.Emit.MlDsa.KeccakF`).
     MlDsa65Verify,
     /// `mlDsa65ResidueDescriptor` (`w'_approx` by one eval check instead of the row machine).
@@ -39,7 +41,7 @@ pub enum Pinned {
 }
 
 impl Pinned {
-    pub const ALL: [Pinned; 14] = [
+    pub const ALL: [Pinned; 15] = [
         Pinned::Sha256Compress,
         Pinned::Aes128GcmM2,
         Pinned::Aes128GcmM4,
@@ -50,6 +52,7 @@ impl Pinned {
         Pinned::P256Modmul,
         Pinned::P256Ecdsa,
         Pinned::P256EcdsaA,
+        Pinned::P256EcdsaAShared,
         Pinned::MlDsa65Verify,
         Pinned::MlDsa65Residue,
         Pinned::P256Link1,
@@ -68,6 +71,7 @@ impl Pinned {
             Pinned::P256Modmul => "p256_modmul",
             Pinned::P256Ecdsa => "p256_ecdsa",
             Pinned::P256EcdsaA => "p256_ecdsa_a",
+            Pinned::P256EcdsaAShared => "p256_ecdsa_a_shared",
             Pinned::MlDsa65Verify => "mldsa65_verify",
             Pinned::MlDsa65Residue => "mldsa65_residue",
             Pinned::P256Link1 => "p256_link_r1",
@@ -117,6 +121,10 @@ impl Pinned {
             Pinned::P256EcdsaA => (
                 include_bytes!("../descriptors/p256_ecdsa_a.dsig.cbor"),
                 "927719aa7af728686c4e8eb7b48f64097a875a1c23d2467ac895ecd83705f11b",
+            ),
+            Pinned::P256EcdsaAShared => (
+                include_bytes!("../descriptors/p256_ecdsa_a_shared.dsig.cbor"),
+                "e2fac2914e48a619e2228366aeb4249e1bb997d89bc93dc9e99f9254ee1b52b0",
             ),
             Pinned::MlDsa65Verify => (
                 include_bytes!("../descriptors/mldsa65_verify.dsig.cbor"),

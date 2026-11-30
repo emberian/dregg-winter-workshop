@@ -17,7 +17,8 @@ open Dsig.Ir
 def p256EmittedDescriptors : List (String × CanonicalDescriptor) := [
   ("p256_modmul", p256ModmulDescriptor),
   ("p256_ecdsa", p256EcdsaDescriptor),
-  ("p256_ecdsa_a", p256EcdsaDescriptorA)
+  ("p256_ecdsa_a", p256EcdsaDescriptorA),
+  ("p256_ecdsa_a_shared", p256EcdsaDescriptorAShared)
 ]
 
 end Dsig.Emit.P256
