@@ -856,6 +856,7 @@ version = "0.1.0"
 dependencies = [
  "dsig-binfield 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=50949a966ccdb0a2f2ae6d61a29e26e3d7084650)",
  "dsig-field 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=50949a966ccdb0a2f2ae6d61a29e26e3d7084650)",
+ "dsig-piop 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=50949a966ccdb0a2f2ae6d61a29e26e3d7084650)",
  "dsig-realcrypto 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=50949a966ccdb0a2f2ae6d61a29e26e3d7084650)",
  "dsig-spine 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=50949a966ccdb0a2f2ae6d61a29e26e3d7084650)",
 ]
