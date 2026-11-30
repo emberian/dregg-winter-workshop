@@ -47,12 +47,23 @@ pub enum Event {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Shape {
     pub k: usize,
+    /// The trace has at least `2^min_log_cycles` cycles (idle cycles fill it).
+    min_log_cycles: usize,
 }
+
+/// Cycles of the zero-knowledge slice's trace: Twist in zero knowledge needs `2^log_t >= 640`
+/// for the joint rank of the two claims on each write-address column.
+pub const ZK_LOG_CYCLES: usize = 10;
 
 impl Shape {
     pub fn new(k: usize) -> Self {
         assert!(k >= 1, "a payload of at least one word");
-        Self { k }
+        Self { k, min_log_cycles: 0 }
+    }
+
+    /// The shape of the zero-knowledge slice: the trace padded to `2^ZK_LOG_CYCLES` cycles.
+    pub fn zero_knowledge(k: usize) -> Self {
+        Self { min_log_cycles: ZK_LOG_CYCLES, ..Self::new(k) }
     }
 
     /// Payload bytes.
@@ -129,7 +140,7 @@ impl Shape {
 
     /// `log2` of the number of cycles.
     pub fn log_cycles(&self) -> usize {
-        (self.digest_loads() + 4).next_power_of_two().trailing_zeros() as usize
+        ((self.digest_loads() + 4).next_power_of_two().trailing_zeros() as usize).max(self.min_log_cycles)
     }
 
     pub fn cycles(&self) -> usize {
