@@ -28,18 +28,22 @@ use crate::bonsai_ternary_pouw::IntWeight;
 /// Radix of the digit planes; digits are in `[-127, 127]`, so every plane is an `int8` weight without `-128`.
 pub const DIGIT_BASE: i64 = 255;
 const DIGIT_MAX: i64 = 127;
+/// Most planes a [`DigitWeight`] takes: `|X W| <= 128 K 127 (255^3 - 1) / 254 < 2^63` for `K < 2^24`.
+pub const MAX_PLANES: usize = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DigitReject {
     Shape,
     /// The entry at `(k, n)` needs more than the requested number of planes.
     TooWide { k: usize, n: usize, value: i64 },
-    /// No planes requested.
-    NoPlanes,
+    /// Zero planes, or more than [`MAX_PLANES`] (past three, `255^D` scales and the combined `i64` output stop being
+    /// safe for every `K < 2^24`).
+    Planes,
 }
 
-/// Largest `|w|` representable with `planes` balanced base-255 digits: `127 (255^D - 1) / 254`.
+/// Largest `|w|` representable with `planes <= MAX_PLANES` balanced base-255 digits: `127 (255^D - 1) / 254`.
 pub fn digit_abs_max(planes: usize) -> i64 {
+    assert!(planes <= MAX_PLANES);
     (0..planes).fold(0i64, |acc, d| acc + DIGIT_MAX * DIGIT_BASE.pow(d as u32))
 }
 
@@ -69,8 +73,8 @@ pub struct DigitWeight {
 impl DigitWeight {
     /// From an input-major `K x N` integer weight (`w[k * N + n]`) with per-column float scales.
     pub fn from_wide(name: &str, k: usize, n: usize, w: &[i32], col_scale: Vec<f32>, planes: usize) -> Result<Self, DigitReject> {
-        if planes == 0 {
-            return Err(DigitReject::NoPlanes);
+        if planes == 0 || planes > MAX_PLANES {
+            return Err(DigitReject::Planes);
         }
         if w.len() != k * n || col_scale.len() != n {
             return Err(DigitReject::Shape);
@@ -110,6 +114,8 @@ impl DigitWeight {
             n: m,
             w: sw,
             col_scale: stacked_scale,
+            // `lq` is the ternary group-scale resolution of `from_ternary`; these entries are not ternary codes.
+            // Nothing in `lpn_mask` reads it.
             lq: 1,
             col_l2sq_max: l2.into_iter().max().unwrap_or(0),
             wmax,
@@ -121,7 +127,7 @@ impl DigitWeight {
 
     /// `sum_d 255^d Y[:, d N + j]` for the exact stacked product `Y = X [W_0 | W_1 | ...]` (`T x planes N`, the
     /// output of `lpn_mask::reconstruct`): `X W` (`T x N`). Panics if a value does not fit `i64`, which cannot happen
-    /// for `|x| <= 128`, `K < 2^24` and two or three planes.
+    /// for `|x| <= 128`, `K < 2^24` and at most [`MAX_PLANES`] planes.
     pub fn combine(&self, y: &[i64]) -> Vec<i64> {
         let (n, m) = (self.n, self.planes * self.n);
         assert_eq!(y.len() % m, 0);
@@ -208,6 +214,7 @@ mod tests {
         w[3 * n + 2] = 128;
         assert!(matches!(DigitWeight::from_wide("w", k, n, &w, vec![1.0; n], 1), Err(DigitReject::TooWide { k: 3, n: 2, value: 128 })));
         assert!(DigitWeight::from_wide("w", k, n, &w, vec![1.0; n], 2).is_ok());
+        assert!(matches!(DigitWeight::from_wide("w", k, n, &w, vec![1.0; n], MAX_PLANES + 1), Err(DigitReject::Planes)));
     }
 
     /// The full `lpn_mask` protocol on the stacked two-plane weight returns `X W` exactly for 16-bit-class

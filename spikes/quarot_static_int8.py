@@ -14,11 +14,12 @@ For an input `x` (row vector, length `K`) and weight `W` (`N x K`):
   path's `HADAMARD_BLOCK`). `x R (W R)^T = x W^T`, so the model is unchanged before quantization. `W R` is computed
   offline; `x R` is a linear map, which each custodian applies to its own additive share without communication;
 * weights (`w8`): per output channel symmetric round-to-nearest int8, `s_w[j] = max_k |W'[j, k]| / 127`;
-* activations (`a8`): `q = clamp(floor(x' / s_x + u), -127, 127)` with `u` uniform in `[0, 1)` (stochastic rounding:
+* activations (`a8`): `q = clamp(floor(x' / s_x + u), -128, 127)` with `u` uniform in `[0, 1)` (stochastic rounding:
   the truncation of a masked share yields `floor` plus the carry of the low bits against a uniform mask, which
   is this distribution) and a static per-site scale `s_x` from a separate calibration text: `max` (`max|x'| / 127`)
-  or `mse` (the clip ratio of `max|x'|` minimizing the calibration-sample quantization MSE). Elements beyond the
-  clip are counted; in the dark path each needs a clamp, i.e. a comparison, which is not free;
+  or `mse` (the clip ratio of `max|x'|` minimizing the calibration-sample quantization MSE). Sites reading the same
+  tensor (`q, k, v`; `gate, up`) share one scale and one rounding: one conversion per activation. Elements beyond
+  the clip are counted; in the dark path each needs a clamp, i.e. a comparison, which is not free;
 * integer product: exact (`exact_int8_mm`), then `* s_x * s_w[j]`;
 * SiLU table (`lut63`, `lut511`), on top of `a8` for the MLP gate: per output column the public power of two
   `2^c_j` is the largest with `128 ||Wq[j]||_1 2^c_j < 2^30`, so `g' = g 2^c_j + 2^30` is in `[0, 2^31)` for
@@ -89,12 +90,13 @@ class Rotation:
 
 
 EXACT_CHUNK = 1024
-assert 127 * 127 * EXACT_CHUNK < 2**24
+assert 128 * 127 * EXACT_CHUNK < 2**24
 
 
 def exact_int8_mm(q, wq_t):
-    """`q W` for int8-valued `q` (`M x K`, float) and int8 `W` (`K x N`), exactly: each `K`-chunk of 1024 is an f32
-    product whose partial sums are integers of magnitude `<= 127^2 * 1024 < 2^24` (so every f32 addition is exact),
+    """`q W` for int8-valued `q` (`M x K`, float, `-128` included) and int8 `W` (`K x N`, `|w| <= 127`), exactly: each
+    `K`-chunk of 1024 is an f32 product whose partial sums are integers of magnitude `<= 128 * 127 * 1024 < 2^24` (so
+    every f32 addition is exact),
     and the chunks are summed in f64. (`torch._int_mm` is exact too but about 90x slower on CPU.)"""
     acc = None
     for c0 in range(0, q.shape[1], EXACT_CHUNK):
@@ -143,8 +145,31 @@ class Counters:
         self.lut_elements = 0
 
 
+class SharedQuant:
+    """One int8 conversion per activation: the sites that read the same tensor (`q, k, v`; `gate, up`) share one
+    static scale and one stochastic rounding, as one masked truncation of one shared value would give them. The
+    cached input is held by reference, so `is` cannot match a different tensor at a reused address."""
+
+    def __init__(self, s_x, rot, gen, ctr):
+        self.s_x, self.rot, self.gen, self.ctr = s_x, rot, gen, ctr
+        self.last_x, self.last_q = None, None
+
+    def quantize(self, x, rotate):
+        if x is self.last_x:
+            return self.last_q
+        xin = x.float()
+        if rotate:
+            xin = self.rot.apply(xin)
+        v = xin.reshape(-1, xin.shape[-1]) / self.s_x
+        q = torch.floor(v + torch.rand(v.shape, generator=self.gen))
+        self.ctr.elements += q.numel()
+        self.ctr.clamped += int(((q > 127) | (q < -128)).sum())
+        self.last_x, self.last_q = x, q.clamp(-128, 127)
+        return self.last_q
+
+
 class QLinear(nn.Module):
-    def __init__(self, lin, cfg, rot, s_x, gen, ctr):
+    def __init__(self, lin, cfg, rot, shared, gen, ctr):
         super().__init__()
         w = lin.weight.detach().float()
         self.n, self.k = w.shape
@@ -152,7 +177,7 @@ class QLinear(nn.Module):
         self.bias = None if lin.bias is None else lin.bias.detach().float()
         if cfg.rot:
             w = rot.apply(w)
-        self.s_x = s_x
+        self.shared = shared
         if cfg.w8:
             self.wq, self.s_w = quant_w8(w)
             self.wq_t = self.wq.t().contiguous()
@@ -163,25 +188,22 @@ class QLinear(nn.Module):
         self.out_dtype = out_dtype
 
     def int_product(self, x):
-        """`(q W_q^T as integer-valued f64, per-column scale)` for an input already in the rotated basis."""
-        shp = x.shape
-        x2 = x.reshape(-1, self.k).float()
-        v = x2 / self.s_x
-        u = torch.rand(v.shape, generator=self.gen)
-        q = torch.floor(v + u)
-        self.ctr.elements += q.numel()
-        self.ctr.clamped += int((q.abs() > 127).sum())
-        q = q.clamp(-127, 127)
-        return exact_int8_mm(q, self.wq_t), (self.s_x * self.s_w), shp
+        """`(q W_q^T as integer-valued f64, per-column scale)` for the raw input `x` (rotated and quantized by the
+        site group's shared conversion)."""
+        q = self.shared.quantize(x, self.cfg.rot)
+        return exact_int8_mm(q, self.wq_t), (self.shared.s_x * self.s_w), x.shape
 
     def forward(self, x):
+        if self.cfg.a8 is not None:
+            yi, sc, shp = self.int_product(x)
+            y = (yi.float() * sc).reshape(*shp[:-1], self.n)
+            if self.bias is not None:
+                y = y + self.bias
+            return y.to(x.dtype)
         xin = x.float()
         if self.cfg.rot:
             xin = self.rotation.apply(xin)
-        if self.cfg.a8 is not None:
-            yi, sc, shp = self.int_product(xin)
-            y = (yi.float() * sc).reshape(*shp[:-1], self.n)
-        elif self.cfg.w8:
+        if self.cfg.w8:
             y = (xin @ self.wq_t.float()) * self.s_w
         else:
             y = xin @ self.w.t()
@@ -216,10 +238,7 @@ class LutMlp(nn.Module):
 
     def forward(self, x):
         g = self.gate
-        xin = x.float()
-        if g.cfg.rot:
-            xin = g.rotation.apply(xin)
-        gi, sc, shp = g.int_product(xin)
+        gi, sc, shp = g.int_product(x)
         s = lut_silu(gi, sc, self.l1, self.omax, self.s_s, self.gen, self.ctr).reshape(*shp[:-1], g.n)
         return self.down((s * self.up(x).float()).to(x.dtype))
 
@@ -258,6 +277,35 @@ def get_sub(root, dotted):
     for p in dotted.split("."):
         obj = getattr(obj, p)
     return obj
+
+
+def site_groups(model, sites, row):
+    """`site -> leader`: sites whose input is the same tensor object in one forward (references held for that
+    forward, so object identity is not confused by address reuse)."""
+    seen = []
+    hooks = []
+
+    def pre(key):
+        def f(mod, args):
+            seen.append((key, args[0]))
+        return f
+
+    for key, layer, name, mod in sites:
+        hooks.append(mod.register_forward_pre_hook(pre(key)))
+    with torch.no_grad():
+        model(row[None, :])
+    for h in hooks:
+        h.remove()
+    leader = {}
+    for i, (key, x) in enumerate(seen):
+        if key in leader:
+            continue
+        leader[key] = key
+        for key2, x2 in seen[i + 1:]:
+            if x2 is x and key2 not in leader:
+                leader[key2] = key
+    assert set(leader) == {k for k, *_ in sites}, "a site was not reached by the forward"
+    return leader
 
 
 def calibrate(model, sites, ids, rot, samples_per_call, seed):
@@ -302,30 +350,32 @@ def mse_scale(samples, amax, gen):
     for r in torch.linspace(0.02, 1.0, 50).tolist():
         s = max(amax * r, 1e-12) / 127.0
         v = samples / s
-        q = torch.floor(v + torch.rand(v.shape, generator=gen)).clamp(-127, 127)
+        q = torch.floor(v + torch.rand(v.shape, generator=gen)).clamp(-128, 127)
         e = float(((q * s - samples) ** 2).mean())
         if best is None or e < best[0]:
             best = (e, s, r)
     return best[1], best[2]
 
 
-def install(model, cfg, sites, stats, silu_max, rot, seed, ctr):
+def install(model, cfg, sites, stats, leader, silu_max, rot, seed, ctr):
     gen = torch.Generator().manual_seed(seed)
     originals = {}
     scales = {}
+    shared = {}
     sgen = torch.Generator().manual_seed(seed + 1)
     for key, layer, name, mod in sites:
-        s_x = None
-        if cfg.a8 is not None:
-            st = stats[key]
+        lead = leader[key]
+        if cfg.a8 is not None and lead not in shared:
+            st = stats[lead]
             amax = st.amax[cfg.rot]
             if cfg.a8 == "max":
                 s_x, ratio = amax / 127.0, 1.0
             else:
                 s_x, ratio = mse_scale(torch.cat(st.samples[cfg.rot]), amax, sgen)
-            scales[key] = {"s_x": s_x, "clip_ratio": ratio, "amax": amax}
+            scales[lead] = {"s_x": s_x, "clip_ratio": ratio, "amax": amax}
+            shared[lead] = SharedQuant(s_x, rot, gen, ctr)
         originals[key] = (layer, name, mod)
-        set_sub(layer, name, QLinear(mod, cfg, rot, s_x, gen, ctr))
+        set_sub(layer, name, QLinear(mod, cfg, rot, shared.get(lead), gen, ctr))
     mlps = {}
     if cfg.lut is not None:
         for li, layer in enumerate(decoder_layers(model)):
@@ -343,18 +393,30 @@ def uninstall(model, originals, mlps):
         set_sub(layer, name, mod)
 
 
-def lpn_plane_report(sites):
+W16_LIM = 32512  # 127 (255^2 - 1) / 254: the two-plane range of `lpn_digits`
+
+
+def lpn_plane_report(sites, rot):
+    """`128 max_j ||Wq[j]||_1` of the weight each config delegates (plain and rotated `W R`), against `M31 / 2`:
+    int8, 16-bit as one plane, and 16-bit as the two base-255 digit planes of `lpn_digits` (each plane checked)."""
     rows = []
     for key, layer, name, mod in sites:
-        w = mod.weight.detach().float()
-        q8, _ = quant_w8(w)
-        l1_8 = int(q8.abs().sum(dim=1, dtype=torch.int64).max())
-        s16 = w.abs().amax(dim=1).clamp(min=1e-12) / 32767.0
-        q16 = torch.clamp(torch.round(w / s16[:, None]), -32767, 32767)
-        l1_16 = int(q16.abs().sum(dim=1, dtype=torch.float64).max())
-        rows.append({"site": key, "k": mod.in_features, "n": mod.out_features,
-                     "bound_w8": X_ABS_MAX * l1_8, "fits_m31_w8": 2 * X_ABS_MAX * l1_8 < M31,
-                     "bound_w16": X_ABS_MAX * l1_16, "fits_m31_w16": 2 * X_ABS_MAX * l1_16 < M31})
+        r = {"site": key, "k": mod.in_features, "n": mod.out_features}
+        for tag, w in (("plain", mod.weight.detach().float()), ("rot", rot.apply(mod.weight.detach().float()))):
+            q8, _ = quant_w8(w)
+            b8 = X_ABS_MAX * int(q8.abs().sum(dim=1, dtype=torch.int64).max())
+            s16 = w.abs().amax(dim=1).clamp(min=1e-12) / W16_LIM
+            q16 = torch.clamp(torch.round(w / s16[:, None]), -W16_LIM, W16_LIM).to(torch.int64)
+            b16 = X_ABS_MAX * int(q16.abs().sum(dim=1).max())
+            d0 = torch.remainder(q16, 255)
+            d0 = torch.where(d0 > 127, d0 - 255, d0)
+            d1 = (q16 - d0) // 255
+            assert int(d1.abs().max()) <= 127 and torch.equal(d0 + 255 * d1, q16)
+            bd = X_ABS_MAX * max(int(d0.abs().sum(dim=1).max()), int(d1.abs().sum(dim=1).max()))
+            r[f"bound_w8_{tag}"], r[f"fits_m31_w8_{tag}"] = b8, 2 * b8 < M31
+            r[f"bound_w16_{tag}"], r[f"fits_m31_w16_{tag}"] = b16, 2 * b16 < M31
+            r[f"bound_w16_digits2_{tag}"], r[f"fits_m31_w16_digits2_{tag}"] = bd, 2 * bd < M31
+        rows.append(r)
     return rows
 
 
@@ -399,7 +461,7 @@ PROMPTS = [
 
 def self_check():
     """Rotation leaves `x W^T` unchanged, and `exact_int8_mm` equals the int64 product at the worst-case
-    magnitudes (all entries `+-127`, `K` past one chunk)."""
+    magnitudes (inputs `-128` or `127`, weights `+-127`, `K` past one chunk)."""
     g = torch.Generator().manual_seed(5)
     rot = Rotation(3)
     for k in (1024, 3584, 4096, 14336):
@@ -409,10 +471,20 @@ def self_check():
         y1 = rot.apply(x) @ rot.apply(w).t()
         assert float((y0 - y1).abs().max()) < 1e-9 * k, f"rotation changed the product at K={k}"
     k = 3 * EXACT_CHUNK + 17
-    q = (torch.randint(0, 2, (16, k), generator=g) * 254 - 127).float()
+    q = (torch.randint(0, 2, (16, k), generator=g) * 255 - 128).float()
     w = (torch.randint(0, 2, (k, 24), generator=g) * 254 - 127).to(torch.int8)
     exact = q.long() @ w.long()
     assert torch.equal(exact_int8_mm(q, w).long(), exact), "exact_int8_mm is not exact"
+    # The table's index stays in [0, 2048] at the extreme gates g = +-128 ||Wq[j]||_1 with u -> 1, for L1 norms
+    # across magnitudes (a power of two among them, where `c` needs the strict-inequality fix-up).
+    l1 = torch.tensor([1, 127, 1000, 2**13, 2**13 + 1, 127 * 4096, 2**20, 127 * 17408], dtype=torch.int64)
+    g = torch.stack([X_ABS_MAX * l1, -X_ABS_MAX * l1]).double()
+    ctr = Counters()
+    lut_silu(g, torch.ones(l1.numel(), dtype=torch.float64), l1, 63, 1.0, torch.Generator().manual_seed(1), ctr)
+    c = torch.floor(torch.log2((2.0**30) / (X_ABS_MAX * l1.double())))
+    c = torch.where(X_ABS_MAX * l1.double() * torch.pow(2.0, c) >= 2.0**30, c - 1, c)
+    assert bool((X_ABS_MAX * l1.double() * torch.pow(2.0, c) < 2.0**30).all())
+    assert bool((X_ABS_MAX * l1.double() * torch.pow(2.0, c + 1) >= 2.0**30).all()), "c is not the largest"
 
 
 def main():
@@ -455,11 +527,14 @@ def main():
     sites = linear_sites(model)
     print(f"{len(sites)} linear sites in {len(decoder_layers(model))} layers", flush=True)
     rot = Rotation(a.seed)
+    leader = site_groups(model, sites, calib[0])
+    out_groups = sorted({v for v in leader.values()})
+    print(f"{len(out_groups)} shared activation conversions for {len(sites)} sites", flush=True)
     t0 = time.time()
     stats, silu_max = calibrate(model, sites, calib, rot, a.samples_per_call, a.seed)
     print(f"calibrated on {calib.numel()} tokens in {time.time() - t0:.1f}s", flush=True)
     out = {"model": a.model, "window": a.window, "calib_tokens": calib.numel(), "eval_windows": a.eval_windows,
-           "seed": a.seed, "torch": torch.__version__, "sites": len(sites),
+           "seed": a.seed, "torch": torch.__version__, "sites": len(sites), "activation_conversions": len(out_groups),
            "hadamard_blocks": {str(k): block_size(k) for k in sorted({m.in_features for _, _, _, m in sites})},
            "outlier_ratio_amax_over_rms": {}, "configs": []}
     for key in [s[0] for s in sites][:: max(1, len(sites) // 12)]:
@@ -469,10 +544,12 @@ def main():
             smp = torch.cat(st.samples[b])
             r["rot" if b else "plain"] = st.amax[b] / float(smp.pow(2).mean().sqrt())
         out["outlier_ratio_amax_over_rms"][key] = r
-    out["lpn_planes"] = lpn_plane_report(sites)
-    nfit8 = sum(r["fits_m31_w8"] for r in out["lpn_planes"])
-    nfit16 = sum(r["fits_m31_w16"] for r in out["lpn_planes"])
-    print(f"lpn M31 single plane: int8 weights fit {nfit8}/{len(sites)}, 16-bit {nfit16}/{len(sites)}", flush=True)
+    out["lpn_planes"] = lpn_plane_report(sites, rot)
+    for tag in ("plain", "rot"):
+        fit = {c: sum(r[f"fits_m31_{c}_{tag}"] for r in out["lpn_planes"]) for c in ("w8", "w16", "w16_digits2")}
+        worst = max(math.log2(r[f"bound_w8_{tag}"]) for r in out["lpn_planes"])
+        print(f"lpn M31 ({tag}): int8 fits {fit['w8']}/{len(sites)} (worst 2^{worst:.2f}), 16-bit one plane "
+              f"{fit['w16']}/{len(sites)}, 16-bit two digit planes {fit['w16_digits2']}/{len(sites)}", flush=True)
 
     ref_top1, ref_gens = None, None
     names = a.configs.split(",")
@@ -480,7 +557,7 @@ def main():
     for name in names:
         cfg = CONFIGS[name]
         ctr = Counters()
-        originals, mlps, scales = install(model, cfg, sites, stats, silu_max, rot, a.seed + 7, ctr)
+        originals, mlps, scales = install(model, cfg, sites, stats, leader, silu_max, rot, a.seed + 7, ctr)
         t0 = time.time()
         res, top1, gens = evaluate(model, evalw, ref_top1, prompts, a.gen_tokens)
         uninstall(model, originals, mlps)
