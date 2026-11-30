@@ -25,8 +25,11 @@
 //!   [`dsig_spine::circuit`]. Every load is a *request* variable holding the address and a
 //!   *response* variable holding the value; the call is `k + 4` request variables. The program's
 //!   input and output state are the wires of the circuit's input and output rows.
-//! * `sha{b}`: one pinned SHA-256 compression descriptor of `dsig-realcrypto` per block of the
-//!   padded payload, with `H_out` (and, after the first block, `H_in`) deferred to the table.
+//! * `sha{b}`: one SHA-256 compression per block of the padded payload, by one of two backends
+//!   ([`Backend`]): [`Backend::Fp`], the pinned descriptor of `dsig-realcrypto` over `F_p` with
+//!   `H_out` (and, after the first block, `H_in`) deferred to the table and bridged back by BitZ;
+//!   or [`Backend::XorAnd`], the AND-constraint circuit `PanZk.Zkvm.Sha256XorAnd.shaCircuit` over
+//!   `GF(2)` on a `2^15` segment ([`panzk_xorand`]), with no bridge.
 //! * `ram`: Twist. The first `k + 2` cycles write the message into zeroed memory (the secret
 //!   input), then one cycle per event of the program, in program order.
 //! * wiring: a response variable is the read value of its cycle; a request variable's cell bits
@@ -39,7 +42,8 @@
 //! This crate authors no gates: the gate table and the SHA-256 descriptor come from Lean. It does
 //! author the wiring ([`System::wiring`]), which is the statement's connection of the parts and
 //! is tested, not proved. What the gate table means is `binary_compile_sound`; what `sha` means is
-//! `Dsig.Emit.RealCrypto.Sound.sha256Compress_sound`. The program's wires are computed here, by
+//! `Dsig.Emit.RealCrypto.Sound.sha256Compress_sound` (`F_p`) or
+//! `PanZk.Zkvm.Sha256XorAnd.sha256_xorand_sound` (`GF(2)`). The program's wires are computed here, by
 //! running the gate table forward on the input state ([`System::wires`]), for any message.
 
 #![deny(warnings)]
@@ -54,6 +58,7 @@ use dsig_spine::twist::{self, TwistCo};
 use dsig_spine::wiring::{Wiring, WiringProof};
 use dsig_spine::{Layout, SpineOpening, SpineProver, SpineVerifier};
 use dsig_twist::{ColumnId, Cycle, Init, TwistProof, TwistWitness};
+use panzk_xorand::{Circuit as XorAndCircuit, XorAndCo, XorAndProof};
 
 pub mod program;
 
@@ -151,14 +156,55 @@ pub enum SliceError {
     Opening(String),
 }
 
-/// Everything fixed by the program: its shape, the gate table, the SHA-256 maps, the layout.
+/// How the SHA-256 compressions are proved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backend {
+    /// The `F_p` descriptor of `dsig-realcrypto` through `dsig-piop`, bridged by BitZ.
+    Fp,
+    /// The AND-constraint circuit of `panzk-xorand` over `GF(2)`.
+    XorAnd,
+}
+
+/// The SHA-256 coprocessors of a system.
+enum Sha {
+    /// One map per block; every block's `hout` is deferred, and after the first its `hin` too.
+    Fp(Vec<PiopMap>),
+    /// The circuit, on segments `sha0`, `sha1`, ...
+    XorAnd(XorAndCircuit),
+}
+
+/// Everything fixed by the program: its shape, the gate table, the SHA-256 coprocessors, the
+/// layout.
 pub struct System {
     shape: Shape,
     circuit: CircuitTable,
-    /// One per block; every block's `hout` is deferred, and after the first its `hin` too.
-    sha_maps: Vec<PiopMap>,
+    sha: Sha,
     layout: Layout,
     ram: TwistCo,
+}
+
+/// The proof of one block's compression.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShaProof {
+    Fp(PiopSpineProof),
+    XorAnd(XorAndProof),
+}
+
+impl ShaProof {
+    pub fn byte_len(&self) -> usize {
+        match self {
+            ShaProof::Fp(p) => p.byte_len(),
+            ShaProof::XorAnd(p) => p.byte_len(),
+        }
+    }
+
+    /// BitZ bridges in the proof (none for [`Backend::XorAnd`]).
+    pub fn bridges(&self) -> usize {
+        match self {
+            ShaProof::Fp(p) => p.groups.len(),
+            ShaProof::XorAnd(_) => 0,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -167,7 +213,7 @@ pub struct SliceProof {
     /// Absent only under [`Checks`] with `prog` off.
     pub prog: Option<CircuitProof>,
     /// One per block.
-    pub sha: Vec<PiopSpineProof>,
+    pub sha: Vec<ShaProof>,
     /// Absent only under [`Checks`] with `ram` off.
     pub ram: Option<TwistProof>,
     pub wiring: WiringProof,
@@ -179,7 +225,7 @@ impl SliceProof {
         let parts = [
             self.opening.byte_len(),
             self.prog.as_ref().map_or(0, CircuitProof::byte_len),
-            self.sha.iter().map(PiopSpineProof::byte_len).sum(),
+            self.sha.iter().map(ShaProof::byte_len).sum(),
             self.ram.as_ref().map_or(0, |p| p.to_bytes().len()),
             self.wiring.byte_len(),
         ];
@@ -218,15 +264,21 @@ fn sha_width(_: &str, column: &str) -> usize {
 }
 
 impl System {
-    /// The system for a payload of `k` words, from its embedded gate table (`k` = 4, 8 or 16).
+    /// The system for a payload of `k` words, from its embedded gate table (`k` = 4, 8 or 16),
+    /// with the `F_p` SHA-256 backend.
     pub fn embedded(k: usize) -> Result<Self, SliceError> {
+        Self::embedded_with(k, Backend::Fp)
+    }
+
+    /// [`System::embedded`] with the SHA-256 backend given.
+    pub fn embedded_with(k: usize, backend: Backend) -> Result<Self, SliceError> {
         let gates = match k {
             4 => include_str!("../artifacts/sha_msg.gates"),
             8 => include_str!("../artifacts/sha_msg_k8.gates"),
             16 => include_str!("../artifacts/sha_msg_k16.gates"),
             _ => return Err(SliceError::Artifact(format!("no embedded gate table for k = {k}"))),
         };
-        Self::new(Shape::new(k), gates)
+        Self::new(Shape::new(k), gates, backend)
     }
 
     /// The columns `panzk-emit` wrote for the embedded run with `k = 4`: the honest run that the
@@ -237,32 +289,60 @@ impl System {
     }
 
     /// The system of a gate table emitted by `panzk-zkvm-emit gates` for `shape`.
-    pub fn new(shape: Shape, gates: &str) -> Result<Self, SliceError> {
+    pub fn new(shape: Shape, gates: &str, backend: Backend) -> Result<Self, SliceError> {
         let err = |e: String| SliceError::Artifact(e);
         let circuit = CircuitTable::parse(gates).map_err(|e| err(format!("{e:?}")))?;
         if circuit.inputs() != 64 * shape.io_words() || circuit.outputs() != 64 * shape.io_words() {
             return Err(err("the gate table does not have the program's interface".into()));
         }
-        let sha = Sha256Circuit::get();
-        let mut sha_maps = Vec::with_capacity(shape.blocks());
-        for b in 0..shape.blocks() {
-            let mut cols: Vec<String> = (0..8).map(|i| format!("hout{i}")).collect();
-            if b > 0 {
-                cols.extend((0..8).map(|i| format!("hin{i}")));
+        let names: Vec<String> = (0..shape.blocks()).map(|b| format!("sha{b}")).collect();
+        let sha = match backend {
+            Backend::Fp => {
+                let desc = Sha256Circuit::get().descriptor();
+                let mut maps = Vec::with_capacity(shape.blocks());
+                for (b, name) in names.iter().enumerate() {
+                    let mut cols: Vec<String> = (0..8).map(|i| format!("hout{i}")).collect();
+                    if b > 0 {
+                        cols.extend((0..8).map(|i| format!("hin{i}")));
+                    }
+                    let deferred: Vec<(&str, &str)> = cols.iter().map(|c| (SHA_TABLE, c.as_str())).collect();
+                    maps.push(PiopMap::new(desc, name, &deferred, sha_width).map_err(|e| err(format!("{e:?}")))?);
+                }
+                Sha::Fp(maps)
             }
-            let deferred: Vec<(&str, &str)> = cols.iter().map(|c| (SHA_TABLE, c.as_str())).collect();
-            sha_maps.push(PiopMap::new(sha.descriptor(), &format!("sha{b}"), &deferred, sha_width).map_err(|e| err(format!("{e:?}")))?);
-        }
+            Backend::XorAnd => {
+                let c = XorAndCircuit::parse(panzk_xorand::SHA256).map_err(|e| err(format!("{e:?}")))?;
+                if (0..256).any(|j| c.output_wire(j).is_none()) {
+                    return Err(err("an output of the SHA-256 circuit is not a single wire".into()));
+                }
+                Sha::XorAnd(c)
+            }
+        };
         let params = twist::params(shape.log_cells(), shape.log_cycles()).map_err(|e| err(format!("{e:?}")))?;
         let ram_names: Vec<(String, usize)> = twist::segments(&params).iter().map(|(s, v)| (format!("ram/{s}"), *v)).collect();
         let mut specs = vec![("prog", circuit.segment_vars())];
-        for m in &sha_maps {
-            specs.extend(m.segments());
+        match &sha {
+            Sha::Fp(maps) => maps.iter().for_each(|m| specs.extend(m.segments())),
+            Sha::XorAnd(c) => specs.extend(names.iter().map(|n| (n.as_str(), c.segment_vars()))),
         }
         specs.extend(ram_names.iter().map(|(n, v)| (n.as_str(), *v)));
         let layout = Layout::new(&specs).map_err(|e| err(format!("{e:?}")))?;
         let ram = TwistCo::new(&layout, "ram", params, Init::Zero).map_err(|e| err(format!("{e:?}")))?;
-        Ok(Self { shape, circuit, sha_maps, layout, ram })
+        Ok(Self { shape, circuit, sha, layout, ram })
+    }
+
+    pub fn backend(&self) -> Backend {
+        match self.sha {
+            Sha::Fp(_) => Backend::Fp,
+            Sha::XorAnd(_) => Backend::XorAnd,
+        }
+    }
+
+    fn sha_co(&self, block: usize) -> Option<XorAndCo<'_>> {
+        match &self.sha {
+            Sha::XorAnd(c) => Some(XorAndCo::new(&self.layout, &format!("sha{block}"), c).expect("sha segment")),
+            Sha::Fp(_) => None,
+        }
     }
 
     pub fn shape(&self) -> Shape {
@@ -298,7 +378,35 @@ impl System {
     }
 
     fn sha_bit(&self, block: usize, column: &str, bit: usize, row: usize) -> usize {
-        self.sha_maps[block].position(&self.layout, SHA_TABLE, column, bit, row).expect("sha column")
+        match &self.sha {
+            Sha::Fp(maps) => maps[block].position(&self.layout, SHA_TABLE, column, bit, row).expect("sha column"),
+            Sha::XorAnd(_) => unreachable!("F_p columns of an XOR-AND system"),
+        }
+    }
+
+    /// Bit `j` of message word `W_t` (`t < 16`) of block `block`.
+    fn sha_w(&self, block: usize, t: usize, j: usize) -> usize {
+        match self.sha_co(block) {
+            None => self.sha_bit(block, &format!("w{j}"), 0, t),
+            Some(co) => co.position(&self.layout, panzk_xorand::sha256_block_wire(t, j)),
+        }
+    }
+
+    /// Bit `j` of word `i` of the `H_in` of block `block`; for [`Backend::Fp`] only after the first
+    /// block, whose `H_in` is a public input of the descriptor.
+    fn sha_hin(&self, block: usize, i: usize, j: usize) -> usize {
+        match self.sha_co(block) {
+            None => self.sha_bit(block, &format!("hin{i}"), j, FIN_ROW),
+            Some(co) => co.position(&self.layout, panzk_xorand::sha256_hin_wire(i, j)),
+        }
+    }
+
+    /// Bit `j` of word `i` of the `H_out` of block `block`.
+    fn sha_hout(&self, block: usize, i: usize, j: usize) -> usize {
+        match (&self.sha, self.sha_co(block)) {
+            (Sha::XorAnd(c), Some(co)) => co.position(&self.layout, c.output_wire(32 * i + j).expect("output wire")),
+            _ => self.sha_bit(block, &format!("hout{i}"), j, FIN_ROW),
+        }
     }
 
     /// Every copy and constant constraint of the statement. This is the whole of the verifier's
@@ -366,10 +474,11 @@ impl System {
         let len = sh.payload_bytes();
         let padded: Vec<u8> = pad(&vec![0u8; len]).concat();
         let rows = Sha256Circuit::get().rows();
+        let fp = self.backend() == Backend::Fp;
         for b in 0..sh.blocks() {
             for t in 0..16 {
                 for j in 0..32 {
-                    let p = self.sha_bit(b, &format!("w{j}"), 0, t);
+                    let p = self.sha_w(b, t, j);
                     let d = 64 * b + 4 * t + 3 - j / 8;
                     if d < len {
                         w.equal(p, self.ram_bit(ColumnId::Rv, sh.call_reads() + d / 8, 8 * (d % 8) + j % 8));
@@ -382,20 +491,28 @@ impl System {
                 let hout = format!("hout{i}");
                 let hin = format!("hin{i}");
                 for j in 0..32 {
-                    for row in (0..rows).filter(|&r| r != FIN_ROW) {
-                        w.fix(self.sha_bit(b, &hout, j, row), false);
-                        if b > 0 {
-                            w.fix(self.sha_bit(b, &hin, j, row), false);
+                    if fp {
+                        // The deferred columns are bits of a whole table column; only the final row
+                        // is the value.
+                        for row in (0..rows).filter(|&r| r != FIN_ROW) {
+                            w.fix(self.sha_bit(b, &hout, j, row), false);
+                            if b > 0 {
+                                w.fix(self.sha_bit(b, &hin, j, row), false);
+                            }
                         }
                     }
                     if b > 0 {
                         // Chaining: this block starts from the previous block's output.
-                        w.equal(self.sha_bit(b, &hin, j, FIN_ROW), self.sha_bit(b - 1, &hout, j, FIN_ROW));
+                        w.equal(self.sha_hin(b, i, j), self.sha_hout(b - 1, i, j));
+                    } else if !fp {
+                        // The first block starts from the FIPS 180-4 initial value (for `F_p`, a
+                        // public input of the descriptor).
+                        w.fix(self.sha_hin(0, i, j), (H0[i] >> j) & 1 == 1);
                     }
                     if b + 1 == sh.blocks() {
                         // The digest, big-endian words, is what the call's cycles write.
                         let d = 4 * i + 3 - j / 8;
-                        w.equal(self.sha_bit(b, &hout, j, FIN_ROW), self.ram_bit(ColumnId::Wv, sh.call_writes() + d / 8, 8 * (d % 8) + j % 8));
+                        w.equal(self.sha_hout(b, i, j), self.ram_bit(ColumnId::Wv, sh.call_writes() + d / 8, 8 * (d % 8) + j % 8));
                     }
                 }
             }
@@ -469,14 +586,27 @@ impl System {
     /// [`System::table_from`] with the compressions given, one per block, honest or not.
     pub fn table_with(&self, trace: &TwistWitness, wires: &[bool], compressions: &[CompressionTrace]) -> Result<Vec<u64>, SliceError> {
         let fail = |e: String| SliceError::Prove(e);
-        if compressions.len() != self.sha_maps.len() {
+        if compressions.len() != self.shape.blocks() {
             return Err(fail("one compression per block".into()));
         }
         let mut words = vec![0u64; self.layout.words()];
         self.prog().fill(&self.layout, wires, &mut words);
-        let sha = Sha256Circuit::get();
-        for (map, ct) in self.sha_maps.iter().zip(compressions) {
-            map.fill(&self.layout, &sha.witness(&sha.trace_of(ct)), &mut words).map_err(|e| fail(format!("{e:?}")))?;
+        match &self.sha {
+            Sha::Fp(maps) => {
+                let sha = Sha256Circuit::get();
+                for (map, ct) in maps.iter().zip(compressions) {
+                    map.fill(&self.layout, &sha.witness(&sha.trace_of(ct)), &mut words).map_err(|e| fail(format!("{e:?}")))?;
+                }
+            }
+            Sha::XorAnd(c) => {
+                // The circuit's wires are a function of its inputs: a compression's `H_in` and
+                // block. Its `vars` and `h_out` are not read.
+                for (b, ct) in compressions.iter().enumerate() {
+                    let m: [u32; 16] = ct.w[..16].try_into().expect("sixteen words");
+                    let wires = c.eval(&panzk_xorand::sha256_inputs_words(&ct.h_in, &m));
+                    self.sha_co(b).expect("xorand").fill(&self.layout, &wires, &mut words);
+                }
+            }
         }
         self.ram.fill(&self.layout, trace, &mut words).map_err(|e| fail(format!("{e:?}")))?;
         Ok(words)
@@ -496,7 +626,7 @@ impl System {
             for t in 0..16 {
                 for j in 0..32 {
                     if 64 * b + 4 * t + 3 - j / 8 < len {
-                        out.push(self.sha_bit(b, &format!("w{j}"), 0, t));
+                        out.push(self.sha_w(b, t, j));
                     }
                 }
             }
@@ -508,7 +638,7 @@ impl System {
     /// `H_out`.
     pub fn wiring_chain_positions(&self, b: usize) -> Vec<usize> {
         assert!(b >= 1 && b < self.shape.blocks(), "a chained block");
-        (0..8).flat_map(|i| (0..32).map(move |j| (i, j))).map(|(i, j)| self.sha_bit(b, &format!("hin{i}"), j, FIN_ROW)).collect()
+        (0..8).flat_map(|i| (0..32).map(move |j| (i, j))).map(|(i, j)| self.sha_hin(b, i, j)).collect()
     }
 
     /// Whether `words` satisfies the wiring of `checks`.
@@ -579,8 +709,13 @@ impl System {
         };
         let mut rng = XofRng::from_seed(seed);
         let mut t = BinTranscript::new(PROTOCOL);
-        let sha = Sha256Circuit::get();
-        let sha_witness: Vec<_> = compressions.iter().map(|ct| sha.witness(&sha.trace_of(ct))).collect();
+        let sha_witness: Vec<_> = match &self.sha {
+            Sha::Fp(_) => {
+                let sha = Sha256Circuit::get();
+                compressions.iter().map(|ct| sha.witness(&sha.trace_of(ct))).collect()
+            }
+            Sha::XorAnd(_) => Vec::new(),
+        };
         lap(&mut times.commit);
         let mut p = SpineProver::commit(self.layout.clone(), words, TARGET, &statement_bytes(stmt), &mut t).map_err(|e| fail(format!("{e:?}")))?;
         lap(&mut times.commit);
@@ -589,9 +724,19 @@ impl System {
             false => None,
         };
         lap(&mut times.prog);
-        let mut sha = Vec::with_capacity(self.sha_maps.len());
-        for (map, witness) in self.sha_maps.iter().zip(&sha_witness) {
-            sha.push(p.run(&PiopProver { map, witness }, &mut rng, &mut t).map_err(|e| fail(format!("sha: {e:?}")))?);
+        let mut sha = Vec::with_capacity(self.shape.blocks());
+        match &self.sha {
+            Sha::Fp(maps) => {
+                for (map, witness) in maps.iter().zip(&sha_witness) {
+                    sha.push(ShaProof::Fp(p.run(&PiopProver { map, witness }, &mut rng, &mut t).map_err(|e| fail(format!("sha: {e:?}")))?));
+                }
+            }
+            Sha::XorAnd(_) => {
+                for b in 0..self.shape.blocks() {
+                    let co = self.sha_co(b).expect("xorand");
+                    sha.push(ShaProof::XorAnd(p.run(&co, &mut rng, &mut t).map_err(|e| fail(format!("sha: {e:?}")))?));
+                }
+            }
         }
         lap(&mut times.sha);
         let ram = match checks.ram {
@@ -625,15 +770,22 @@ impl System {
             (false, None) => {}
             _ => return Err(SliceError::Rejected { coprocessor: "prog", reason: "proof presence".into() }),
         }
-        let sha = Sha256Circuit::get();
-        if proof.sha.len() != self.sha_maps.len() {
+        if proof.sha.len() != self.shape.blocks() {
             return Err(SliceError::Rejected { coprocessor: "sha", reason: "one proof per block".into() });
         }
-        for (b, (map, sp)) in self.sha_maps.iter().zip(&proof.sha).enumerate() {
-            // Block 0 starts from the FIPS 180-4 initial value; later blocks' `H_in` is deferred
-            // and chained by the wiring, so the value given here is not read.
-            let public = sha.public_inputs(if b == 0 { &H0 } else { &[0; 8] }, &[0; 8]);
-            v.run(&PiopVerifier { map, public: &public }, sp, &mut t).map_err(|e| rejected("sha")(format!("{e:?}")))?;
+        for (b, sp) in proof.sha.iter().enumerate() {
+            match (&self.sha, sp) {
+                (Sha::Fp(maps), ShaProof::Fp(sp)) => {
+                    // Block 0 starts from the FIPS 180-4 initial value; later blocks' `H_in` is
+                    // deferred and chained by the wiring, so the value given here is not read.
+                    let public = Sha256Circuit::get().public_inputs(if b == 0 { &H0 } else { &[0; 8] }, &[0; 8]);
+                    v.run(&PiopVerifier { map: &maps[b], public: &public }, sp, &mut t).map_err(|e| rejected("sha")(format!("{e:?}")))?;
+                }
+                (Sha::XorAnd(_), ShaProof::XorAnd(sp)) => {
+                    v.run(&self.sha_co(b).expect("xorand"), sp, &mut t).map_err(|e| rejected("sha")(format!("{e:?}")))?;
+                }
+                _ => return Err(SliceError::Rejected { coprocessor: "sha", reason: "proof of the other backend".into() }),
+            }
         }
         match (checks.ram, &proof.ram) {
             (true, Some(ram)) => v.run(&self.ram, ram, &mut t).map_err(|e| rejected("ram")(format!("{e:?}")))?,
