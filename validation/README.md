@@ -1,8 +1,8 @@
 # QSAG External Differential Validation & Specification Oracle Suite
 
-Standalone Cargo workspace (`validation/`) and `libFuzzer` harness workspace (`../fuzz/`) that cross-validate both the zero-dependency production `qsag-*` Rust crates and the Lean 4 executable specifications (`../lean/Qsag/*.lean`) against independent upstream cryptography implementations and standard test vectors.
+Standalone Cargo workspace (`validation/`) and `libFuzzer` harness workspace (`../fuzz/`) that cross-validate both the production `qsag-*` Rust crates and the Lean 4 executable specifications (`../lean/Qsag/*.lean`) against independent upstream cryptography implementations and standard test vectors.
 
-Keeping `validation/` and `fuzz/` as independent Cargo workspaces preserves the zero-dependency footprint of the core library crates (`#![no_std]` / WASM / embedded friendly) while testing every cryptographic primitive, hardware SIMD backend (`AVX-512`, `GFNI`, `VPCLMULQDQ`, `SHA-NI`, `AVX2`, `BMI2/ADX`, and portable scalar), threshold MPC engine, and wire decoder against external reference crates.
+`validation/` and `fuzz/` are separate Cargo workspaces because they are differential oracles: they depend on independent upstream implementations, which the crates under test must not share. The core crates may use community crates where they serve; `#![no_std]` / WASM support is what constrains them. The oracles test every cryptographic primitive, hardware SIMD backend (`AVX-512`, `GFNI`, `VPCLMULQDQ`, `SHA-NI`, `AVX2`, `BMI2/ADX`, and portable scalar), threshold MPC engine, and wire decoder against external reference crates.
 
 ## Independent Reference Crates
 
