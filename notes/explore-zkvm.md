@@ -189,6 +189,17 @@ opening (131,090 bytes): the next thing to cut is the opening, not a coprocessor
 the XOR-AND prover does not speed up on this shared box (load 20 to 44): its sumchecks are 2^15
 rows, too small to amortize the thread pool.
 
+The passkey (`examples/passkey.rs valid 3`, bb2, EPYC-Milan, 32 threads, load 5 to 15, `76c9961`,
+median of 3):
+
+| SHA-256 backend | prove | of which SHA-256 (7 blocks) | P-256 | verify | proof | of which SHA-256 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `F_p` + BitZ | 33.3 s | 8.71 s | 18.8 s | 573 ms | 5,969,674 | 2,070,174 |
+| XOR-AND | 24.8 s | 0.26 s | 18.9 s | 366 ms | 3,894,124 | 22,120 |
+
+SHA-256 goes from a quarter of the passkey prover to 1%; P-256 is now 76% of the prover and 70%
+of the proof (2,734,416 bytes), which is section 3's third point.
+
 ## 7. Open
 
 * The two sumchecks of `XorAndCo` in Lean (as links 16b and 17).
