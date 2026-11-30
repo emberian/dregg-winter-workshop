@@ -421,6 +421,17 @@ impl<'r> GpuFhe<'r> {
     }
 
     /// Releases every pooled vector's device memory.
+    /// Fills every pooled (freed) vector with `u64::MAX`, which is no residue: a later comparison whose kernel
+    /// fails to write its output cannot pass on a value an earlier run left in a reused buffer. For the gate.
+    pub fn poison_pool(&mut self) -> Result<(), String> {
+        let bufs: Vec<(usize, usize)> = self.pool.iter().flat_map(|(&len, v)| (0..v.len()).map(move |k| (len, k))).collect();
+        for (len, k) in bufs {
+            let junk = vec![u64::MAX; len];
+            self.vk.upload(&self.pool[&len][k].buf, as_bytes(&junk))?;
+        }
+        Ok(())
+    }
+
     pub fn trim(&mut self) {
         for v in std::mem::take(&mut self.pool).into_values().flatten() {
             self.vk.free(v.buf);
@@ -964,7 +975,13 @@ impl<'r> GpuFhe<'r> {
         let t = self.upload(&bc.table())?;
         let w = bc.byte_table();
         let packed: Vec<u64> = w.chunks(2).map(|c| c[0] as u64 | (c.get(1).copied().unwrap_or(0) as u64) << 32).collect();
-        let tb = self.upload(&packed)?;
+        let tb = match self.upload(&packed) {
+            Ok(tb) => tb,
+            Err(e) => {
+                self.free(t);
+                return Err(e);
+            }
+        };
         Ok(DevBconv { alpha: bc.alpha(), beta: bc.beta(), t, tb })
     }
 
@@ -1834,6 +1851,7 @@ pub mod gate {
         let (saved_ip, saved_fuse) = (g.fuse_ip, g.fuse);
         let mut runs = Vec::new();
         for (fuse_ip, fuse) in [(false, false), (true, false), (true, true)] {
+            g.poison_pool()?;
             (g.fuse_ip, g.fuse) = (fuse_ip, fuse);
             let before = ["ks_ip", "ks_ntt", "ntt_cols_digit", "ntt_cols"].map(|l| count(g, l));
             let u = g.batched(|g| g.relin_accumulate(&c2, &c3, &keys.k_z, &keys.k_xz));
@@ -1872,6 +1890,7 @@ pub mod gate {
         let pos = bad.len() / 2 + 3;
         bad[pos] = if bad[pos] == 0 { 1 } else { bad[pos] - 1 };
         g.write(a, &bad)?;
+        g.poison_pool()?;
         g.fuse_ip = true;
         let before = count(g, "ks_ntt");
         let u = g.batched(|g| g.relin_accumulate(&c2, &c3, &keys.k_z, &keys.k_xz));
@@ -1916,10 +1935,19 @@ pub mod gate {
             let db = g.upload_bconv(&bc)?;
             let dx = g.upload(&x)?;
             let dy = g.alloc(beta * npts)?;
+            // Every run starts from an output of words no residue can equal, so a kernel that writes nothing (or
+            // only part of y) cannot pass on what an earlier run left there.
+            let poison = vec![u64::MAX; beta * npts];
+            let count = |g: &GpuFhe, l: &str| g.prof.0.get(l).map_or(0, |e| e.1);
             for &int8 in &kernels {
+                let label = if int8 { "bconv_i8" } else { "bconv" };
+                g.write(&dy, &poison)?;
+                let before = count(g, label);
                 g.bconv(&db, &dx, &dy, npts, int8)?;
+                let ran = count(g, label) > before;
                 let name = format!("bconv alpha {alpha} beta {beta} ({})", if int8 { "int8 dot products" } else { "64-bit words" });
-                rep.check(name, &g.download(&dy)?[..beta * npts], &cpu);
+                rep.check(name.clone(), &g.download(&dy)?[..beta * npts], &cpu);
+                rep.checks.push(Check { name: format!("{name} dispatched {label}.comp"), len: 1, mismatches: (!ran) as usize });
             }
             if (alpha, beta) == (16, 17) {
                 // One M' word off by one: in the 64-bit table for bconv.comp, in its low byte for bconv_i8.comp.
@@ -1928,6 +1956,7 @@ pub mod gate {
                 let mut t = bc.table();
                 t[at] = if t[at] == 0 { 1 } else { t[at] - 1 };
                 g.write(&db.t, &t)?;
+                g.write(&dy, &poison)?;
                 g.bconv(&db, &dx, &dy, npts, false)?;
                 let mism = diff(&g.download(&dy)?[..beta * npts], &cpu);
                 g.write(&db.t, &bc.table())?;
@@ -1939,6 +1968,7 @@ pub mod gate {
                     w[k] ^= 1 << 24;
                     let packed: Vec<u64> = w.chunks(2).map(|c| c[0] as u64 | (c.get(1).copied().unwrap_or(0) as u64) << 32).collect();
                     g.write(&db.tb, &packed)?;
+                    g.write(&dy, &poison)?;
                     g.bconv(&db, &dx, &dy, npts, true)?;
                     let mism = diff(&g.download(&dy)?[..beta * npts], &cpu);
                     let w = bc.byte_table();
@@ -2395,6 +2425,9 @@ pub mod bench {
                 }
                 let macs = (alpha * beta * npts) as f64;
                 let bytes = 8 * (alpha + beta) * npts;
+                // The same buffers are converted 4 times per submission: when inputs and outputs fit the 96 MB
+                // Infinity Cache they need not cross DRAM each time, and the DRAM time is no lower bound.
+                let resident = bytes <= 96_000_000;
                 let floor = bytes as f64 / 432e9 * 1e3;
                 for (side, &int8) in kernels.iter().enumerate() {
                     let v = &mut t[side];
@@ -2403,10 +2436,12 @@ pub mod bench {
                     let kern = vec![("median", v[v.len() / 2], 1), ("max", v[v.len() - 1], 1)];
                     push(format!("bconv alpha {alpha} beta {beta}, {npts} points, {what}, GPU ms per conversion (min of 10 interleaved)"), Some((v[0], kern)), Some(bytes));
                     let slots = if int8 { SLOTS_I8 } else { SLOTS_NATIVE };
-                    let ideal = floor.max(macs * slots / LANE_HZ * 1e3);
-                    push(format!("roofline bconv alpha {alpha} beta {beta}, {npts} points, {what}: protocol ideal (max of bytes at 432 GB/s, issue slots)"), Some((ideal, Vec::new())), None);
+                    let issue = macs * slots / LANE_HZ * 1e3;
+                    let (ideal, how) = if resident { (issue, "issue slots; data cache-resident") } else { (floor.max(issue), "max of DRAM bytes and issue slots") };
+                    push(format!("roofline bconv alpha {alpha} beta {beta}, {npts} points, {what}: protocol ideal ({how})"), Some((ideal, Vec::new())), None);
                 }
-                push(format!("roofline bconv alpha {alpha} beta {beta}, {npts} points: physical floor (inputs and outputs once at 432 GB/s)"), Some((floor, Vec::new())), Some(bytes));
+                let what = if resident { "DRAM streaming reference, not a floor (data fits the 96 MB cache)" } else { "physical floor (inputs and outputs once through DRAM at 432 GB/s)" };
+                push(format!("roofline bconv alpha {alpha} beta {beta}, {npts} points: {what}"), Some((floor, Vec::new())), Some(bytes));
                 g.free(dx);
                 g.free(dy);
                 g.free_bconv(db);
