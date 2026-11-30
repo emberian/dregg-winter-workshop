@@ -950,3 +950,7 @@ and zero custom `axiom` declarations.
 /-- info: 'Hfhss.RnsTruncation.opening_stat_dist_deployed' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms Hfhss.RnsTruncation.opening_stat_dist_deployed
+
+/-- info: 'Hfhss.RnsTruncation.range_rns_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.RnsTruncation.range_rns_sound
