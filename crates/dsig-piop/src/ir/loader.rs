@@ -1,8 +1,8 @@
 //! The only constructor of the IR: pin check, deterministic CBOR (`dCBOR`) parse, schema validation.
 
 use super::{
-    Bus, BusKind, BusTerm, BeforeBound, Column, ColumnKind, Expr, Fill, KECCAK_BITS_PER_INSTANCE,
-    KeccakGkrCall, KeccakVariant, Node, PiopDescriptor, PolyGate, Table,
+    Bus, BusKind, BusTerm, BeforeBound, Column, ColumnKind, EvalCheck, EvalPoly, EvalTerm, Expr, Fill,
+    KECCAK_BITS_PER_INSTANCE, KeccakGkrCall, KeccakVariant, Node, PiopDescriptor, PolyGate, Table,
 };
 use crate::dcbor::{self, Cbor};
 use dsig_field::Fp;
@@ -28,6 +28,9 @@ const MAX_POW: u64 = 16;
 const MAX_ARITY: usize = 128;
 const MAX_NAME: usize = 64;
 const MAX_BUS_TERMS: usize = 64;
+const MAX_EVAL_TERMS: usize = 4096;
+/// Largest degree of an eval check (`Dsig.Ir.evalDegreeMax`).
+pub const MAX_EVAL_DEGREE: u64 = 1 << 24;
 
 enum Value {
     Null,
@@ -106,7 +109,7 @@ impl PiopDescriptor {
 }
 
 /// The canonical bytes of the descriptor `bytes` with the named constraints removed
-/// (`gate:NAME`, `logup:NAME`, `linmem:NAME`, `before:NAME`, `keccak:NAME`); `None` if `bytes`
+/// (`gate:NAME`, `logup:NAME`, `linmem:NAME`, `before:NAME`, `keccak:NAME`, `eval:NAME`); `None` if `bytes`
 /// is not a canonical descriptor map or a name does not match exactly one entry. This makes
 /// bytes, not a descriptor: loading them takes [`PiopDescriptor::from_canonical_dcbor`] and a
 /// pin. The satisfaction KAT (`dsig-satkat`) loads them under the pin Lean computed for the
@@ -120,6 +123,7 @@ pub fn canonical_dcbor_without(bytes: &[u8], drop: &[&str]) -> Option<Vec<u8>> {
             ("linmem", _) => b"linmem_buses",
             ("before", _) => b"before_bounds",
             ("keccak", _) => b"keccak_gkr_calls",
+            ("eval", _) => b"eval_checks",
             _ => return None,
         };
         let name = id.split_once(':')?.1.as_bytes();
@@ -132,6 +136,8 @@ pub fn canonical_dcbor_without(bytes: &[u8], drop: &[&str]) -> Option<Vec<u8>> {
         }
         items.retain(|it| !named(it));
     }
+    // An empty `eval_checks` array is not canonical (`Dsig.Ir.encodeDescriptor` omits the key).
+    kvs.retain(|(k, v)| !(matches!(k, Cbor::Text(t) if t == b"eval_checks") && matches!(v, Cbor::Array(a) if a.is_empty())));
     let mut out = Vec::with_capacity(bytes.len());
     dcbor::encode(&Cbor::Map(kvs), &mut out);
     Some(out)
@@ -206,11 +212,25 @@ fn build(v: &Value, pin: [u8; 32]) -> R<PiopDescriptor> {
 /// `unit_numerators = false` exists only so a unit test can exhibit the cancellation attack
 /// the check prevents; every public path passes `true`.
 fn build_with(v: &Value, pin: [u8; 32], unit_numerators: bool) -> R<PiopDescriptor> {
-    let [before, keccak, linmem, logup, gates, tables, version] = fields(
-        v,
-        "descriptor",
-        ["before_bounds", "keccak_gkr_calls", "linmem_buses", "logup_pulls", "poly_gates", "tables", "version"],
-    )?;
+    let has_evals = matches!(v, Value::Obj(fs) if fs.iter().any(|(k, _)| k == "eval_checks"));
+    let ([before, keccak, linmem, logup, gates, tables, version], evals) = if has_evals {
+        let [before, evals, keccak, linmem, logup, gates, tables, version] = fields(
+            v,
+            "descriptor",
+            ["before_bounds", "eval_checks", "keccak_gkr_calls", "linmem_buses", "logup_pulls", "poly_gates", "tables", "version"],
+        )?;
+        if array(evals, "eval_checks")?.is_empty() {
+            return schema("eval_checks", "an empty list is encoded by omitting the key");
+        }
+        ([before, keccak, linmem, logup, gates, tables, version], Some(evals))
+    } else {
+        let fs = fields(
+            v,
+            "descriptor",
+            ["before_bounds", "keccak_gkr_calls", "linmem_buses", "logup_pulls", "poly_gates", "tables", "version"],
+        )?;
+        (fs, None)
+    };
     if int(version, "version")? != 1 {
         return schema("version", "only version 1 is defined");
     }
@@ -224,7 +244,15 @@ fn build_with(v: &Value, pin: [u8; 32], unit_numerators: bool) -> R<PiopDescript
         .map(|(i, t)| table(t, &format!("tables[{i}]")))
         .collect::<R<Vec<_>>>()?;
     unique(tables.iter().map(|t| t.name.as_str()), "tables")?;
-    let mut d = PiopDescriptor { pin, tables, gates: Vec::new(), buses: Vec::new(), before: Vec::new(), keccak: Vec::new() };
+    let mut d = PiopDescriptor {
+        pin,
+        tables,
+        gates: Vec::new(),
+        buses: Vec::new(),
+        before: Vec::new(),
+        keccak: Vec::new(),
+        evals: Vec::new(),
+    };
 
     for (i, g) in array(gates, "poly_gates")?.iter().enumerate() {
         let path = format!("poly_gates[{i}]");
@@ -355,7 +383,70 @@ fn build_with(v: &Value, pin: [u8; 32], unit_numerators: bool) -> R<PiopDescript
         d.keccak.push(KeccakGkrCall { name, variant, input, midpoint, output, log_rows });
     }
     unique(d.keccak.iter().map(|k| k.name.as_str()), "keccak_gkr_calls")?;
+
+    if let Some(evals) = evals {
+        for (i, e) in array(evals, "eval_checks")?.iter().enumerate() {
+            let path = format!("eval_checks[{i}]");
+            let [name, terms_v] = fields(e, &path, ["name", "terms"])?;
+            let name = ident(name, &format!("{path}.name"))?;
+            let terms_v = array(terms_v, &format!("{path}.terms"))?;
+            if terms_v.is_empty() || terms_v.len() > MAX_EVAL_TERMS {
+                return schema(&format!("{path}.terms"), format_args!("expected 1..={MAX_EVAL_TERMS} terms"));
+            }
+            let mut terms = Vec::with_capacity(terms_v.len());
+            let mut degree = 0u64;
+            for (j, tm) in terms_v.iter().enumerate() {
+                let tp = format!("{path}.terms[{j}]");
+                let [coeff, factor, poly, shift] = fields(tm, &tp, ["coeff", "factor", "poly", "shift"])?;
+                let coeff = field_elem(coeff, &format!("{tp}.coeff"))?;
+                let shift = int(shift, &format!("{tp}.shift"))?;
+                let (poly, dv) = eval_poly(&d, poly, &format!("{tp}.poly"), false)?;
+                let (factor, df) = match factor {
+                    Value::Null => (None, 0),
+                    f => {
+                        let (f, df) = eval_poly(&d, f, &format!("{tp}.factor"), true)?;
+                        (Some(f), df)
+                    }
+                };
+                let dt = shift.checked_add(df).and_then(|x| x.checked_add(dv)).filter(|&x| x <= MAX_EVAL_DEGREE);
+                let Some(dt) = dt else { return schema(&tp, "degree above 2^24") };
+                degree = degree.max(dt);
+                terms.push(EvalTerm { coeff, shift, factor, poly });
+            }
+            d.evals.push(EvalCheck { name, terms, degree });
+        }
+        unique(d.evals.iter().map(|e| e.name.as_str()), "eval_checks")?;
+    }
     Ok(d)
+}
+
+/// An eval polynomial and the largest exponent its rows carry (`Dsig.Ir.validateEvalPoly`).
+fn eval_poly(d: &PiopDescriptor, v: &Value, path: &str, factor: bool) -> R<(EvalPoly, u64)> {
+    let [exponent, table_v, value, weight] = fields(v, path, ["exponent", "table", "value", "weight"])?;
+    let table = table_ref(d, table_v, &format!("{path}.table"))?;
+    let t = &d.tables[table];
+    let weight = column_ref(t, weight, &format!("{path}.weight"))?;
+    if preprocessed_max(t, weight).is_none() {
+        return schema(&format!("{path}.weight"), "must be a preprocessed column");
+    }
+    let exponent = column_ref(t, exponent, &format!("{path}.exponent"))?;
+    let Some(max_exp) = preprocessed_max(t, exponent) else {
+        return schema(&format!("{path}.exponent"), "must be a preprocessed column");
+    };
+    let value = Expr(affine(value, t, &format!("{path}.value"))?);
+    if factor && value.columns().iter().any(|&c| t.columns[c].kind == ColumnKind::Committed) {
+        return schema(&format!("{path}.value"), "a factor reads only public and preprocessed columns");
+    }
+    Ok((EvalPoly { table, weight, exponent, value }, max_exp))
+}
+
+/// The largest value of a preprocessed column (`Dsig.Ir.preprocessedMax`).
+fn preprocessed_max(t: &Table, c: usize) -> Option<u64> {
+    match &t.columns[c].fill {
+        Fill::Index => Some(t.rows() as u64 - 1),
+        Fill::Values(vs) => Some(vs.iter().map(|x| x.value()).max().unwrap_or(0)),
+        Fill::Witness => None,
+    }
 }
 
 fn table(v: &Value, path: &str) -> R<Table> {

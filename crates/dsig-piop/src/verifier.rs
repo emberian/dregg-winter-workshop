@@ -7,7 +7,7 @@ use crate::ir::{ColumnKind, PiopDescriptor};
 use crate::logup;
 use crate::oracle::{Claims, Commitment, EvalClaim};
 use crate::proof::{Proof, Reader};
-use crate::protocol::{self, LABEL_COMMIT, LABEL_EVALS, Schedule};
+use crate::protocol::{self, LABEL_COMMIT, LABEL_EVAL_SUM, LABEL_EVALS, Schedule};
 use crate::sumcheck;
 use crate::witness::{PublicInputs, WitnessError};
 use dsig_field::{Ext5, Fp, Transcript, poly};
@@ -31,6 +31,10 @@ pub enum VerifyError {
     ZeroDenominator { bus: String },
     /// These buses' fractional sums are nonzero.
     Unbalanced { buses: Vec<String> },
+    /// An eval-check sumcheck's final claim disagrees with the column evaluations.
+    EvalSumcheck { table: String },
+    /// The eval checks, combined at the verifier's challenge, are nonzero.
+    EvalCheck,
 }
 
 /// Verify `proof` against `public`. On success, returns the commitments and evaluation claims
@@ -95,7 +99,33 @@ pub fn verify_deferring(
             roots[b][k] = out.roots[i];
         }
     }
+    let mut eval_total = Ext5::ZERO;
+    if !plan.evals.is_empty() {
+        let rho = t.challenge_ext();
+        let cw = protocol::powers(t.challenge_ext(), desc.eval_checks().len());
+        let weights = protocol::eval_weights(desc, cols, &plan.evals, rho, &cw);
+        for (et, ws) in plan.evals.iter().zip(&weights) {
+            let table = &desc.tables()[et.table];
+            let sum = r.exts(t, LABEL_EVAL_SUM, 1)?[0];
+            eval_total += sum;
+            let (point, reduced) = sumcheck::verify(table.log_rows(), 2, sum, &mut r, t)?;
+            let vals = read_evals(desc, cols, deferred, et.table, &et.refs, &point, &mut r, t, &mut claims)?;
+            let slot = protocol::slots(table, &et.refs);
+            let expected: Ext5 = et
+                .groups
+                .iter()
+                .zip(ws)
+                .map(|(g, wg)| poly::mle_eval(wg, &point) * protocol::eval_value(desc, g[0]).eval(|c| vals[slot[c]]))
+                .sum();
+            if reduced != expected {
+                return Err(VerifyError::EvalSumcheck { table: table.name().into() });
+            }
+        }
+    }
     r.finish()?;
+    if eval_total != Ext5::ZERO {
+        return Err(VerifyError::EvalCheck);
+    }
 
     let mut unbalanced = Vec::new();
     for (bus, fractions) in desc.buses().iter().zip(&roots) {

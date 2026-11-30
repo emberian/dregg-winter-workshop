@@ -647,6 +647,17 @@ fn combine_ext5_limbs(limb_vals: &[Ext5; 5]) -> Ext5 {
     total
 }
 
+/// After the bus weights: `rho`, `eps` and the eval weights `W` of every eval table and group,
+/// with check `c` weighted by `eps^(c + 1)`. Draws nothing when there are no eval checks.
+fn eval_channel_weights(desc: &crate::ir::PiopDescriptor, cols: &[Vec<Vec<Fp>>], plan: &Schedule, t: &mut Transcript) -> Vec<Vec<Vec<Ext5>>> {
+    if plan.evals.is_empty() {
+        return Vec::new();
+    }
+    let rho = t.challenge_ext();
+    let cw = protocol::powers(t.challenge_ext(), desc.eval_checks().len() + 1).split_off(1);
+    protocol::eval_weights(desc, cols, &plan.evals, rho, &cw)
+}
+
 fn eval_line(
     lo: &[Ext5],
     step: &[Ext5],
@@ -925,7 +936,7 @@ pub fn prove_zk(
     let zc_rounds: usize = plan.zerochecks.iter().map(|zc| desc.tables()[zc.table].log_rows() + 2).sum();
     let inv_rounds: usize = plan.gkrs.iter().map(|g| desc.tables()[g.table].log_rows() + 2).sum();
     let n_max = desc.tables().iter().map(|tb| tb.log_rows()).max().unwrap_or(1);
-    let bus_rounds = if plan.gkrs.is_empty() { 0 } else { n_max + 2 };
+    let bus_rounds = if plan.gkrs.is_empty() && plan.evals.is_empty() { 0 } else { n_max + 2 };
     let total_sc_rounds = zc_rounds + inv_rounds + bus_rounds;
 
     // 1. One batched table holds every committed column `C_hat` and the Libra masks, one block
@@ -1160,8 +1171,14 @@ pub fn prove_zk(
     // `C_hat(x_0..x_{n_t-1}, z_0, z_1)` simply ignores `x_{n_t}..x_{n_max-1}` (replicated `2^(n_max - n_t)`
     // times along `x_{n_t..n_max}`), so at `(r_x[0..n_max], zeta_0, zeta_1)` its evaluation is
     // **EXACTLY `C_hat~(r_x[0..n_t], zeta_0, zeta_1)`**!!
-    let channel_check = if !plan.gkrs.is_empty() {
-        let lpows = protocol::powers(t.challenge_ext(), desc.buses().len());
+    //
+    // Eval checks join the same sum: after `rho` and `eps`, each group `g` on table `t` adds
+    // `mask_z01 * value_g * W_g` (`W_g` zero off `z_0 = z_1 = 0`), whose sum over the hypercube is
+    // `sum_rows W_g value_g`. The check weights are `eps, eps^2, ..`, so no eval check can cancel
+    // a bus (whose weights are `1, l, l^2, ..`).
+    let channel_check = if !plan.gkrs.is_empty() || !plan.evals.is_empty() {
+        let lpows = if plan.gkrs.is_empty() { Vec::new() } else { protocol::powers(t.challenge_ext(), desc.buses().len()) };
+        let eval_w = eval_channel_weights(desc, raw_cols, &plan, t);
         let max_rows = 1usize << n_max;
         let ones = vec![Fp::ONE; max_rows];
 
@@ -1184,10 +1201,30 @@ pub fn prove_zk(
                 lifts.push((lifts.len(), rows_t, 1usize << (n_max - n_t)));
             }
         }
+        // Eval groups: the value on all `4 rows_t` cells, `W` on the `rows_t` cells of `z = 0`.
+        let mut eval_vals: Vec<(Vec<Fp>, usize, usize)> = Vec::new();
+        let mut eval_ws: Vec<Vec<Ext5>> = Vec::new();
+        for (et, ws) in plan.evals.iter().zip(eval_w) {
+            let n_t = desc.tables()[et.table].log_rows();
+            let rows_t = 1usize << n_t;
+            let inv_rep = Ext5::from_base(Fp::TWO.pow((n_max - n_t) as u64).inverse());
+            for (g, mut wg) in et.groups.iter().zip(ws) {
+                let value = protocol::eval_value(desc, g[0]);
+                let vals: Vec<Fp> = (0..4 * rows_t).map(|i| value.eval(|c| hats.get(et.table, c, i))).collect();
+                wg.resize(4 * rows_t, Ext5::ZERO);
+                weights.push(inv_rep);
+                eval_vals.push((vals, rows_t, 1usize << (n_max - n_t)));
+                eval_ws.push(wg);
+            }
+        }
         let mut tables = vec![SumTable::plain(Cells::Base { vals: &ones, len: 4 * max_rows })];
         for (num, &(j, rows_t, rep)) in nums.iter().zip(&lifts) {
             tables.push(SumTable::lifted(Cells::Base { vals: num, len: num.len() }, rows_t, rep));
             tables.push(SumTable::lifted(psi_cells(j), rows_t, rep));
+        }
+        for ((vals, rows_t, rep), wg) in eval_vals.iter().zip(eval_ws) {
+            tables.push(SumTable::lifted(Cells::Base { vals, len: vals.len() }, *rows_t, *rep));
+            tables.push(SumTable::lifted(Cells::Owned(wg), *rows_t, *rep));
         }
 
         let raw_deg = 3; // `mask_z01 * num * psi`
@@ -1217,10 +1254,10 @@ pub fn prove_zk(
         );
 
         let zeta = &pt_bus[n_max..n_max + 2];
-        let lay = psi_lay.as_ref().expect("a bus term has a psi block");
-        let mut table_evals = Vec::with_capacity(plan.gkrs.len());
+        let mut table_evals = Vec::with_capacity(plan.gkrs.len() + plan.evals.len());
         let mut t_off = 0usize;
         for g in &plan.gkrs {
+            let lay = psi_lay.as_ref().expect("a bus term has a psi block");
             let table = &desc.tables()[g.table];
             let n_t = table.log_rows();
             let mut sub_pt = pt_bus[..n_t].to_vec();
@@ -1248,6 +1285,21 @@ pub fn prove_zk(
             t.absorb_ext(b"dsig-piop/zk/bus-psi-evals", &psi_evals);
             table_evals.push((comm_evals, psi_evals));
             t_off += g.terms.len();
+        }
+        for et in &plan.evals {
+            let table = &desc.tables()[et.table];
+            let mut sub_pt = pt_bus[..table.log_rows()].to_vec();
+            sub_pt.extend_from_slice(zeta);
+            let mut comm_evals = Vec::new();
+            for &c in &et.refs {
+                if table.columns()[c].kind() == ColumnKind::Committed {
+                    let val = poly::mle_eval_base(hats.committed(et.table, c).expect("committed"), &sub_pt);
+                    comm_evals.push(val);
+                    per_column_claims[col_block[et.table][c].expect("committed")].push((sub_pt.to_vec(), val));
+                }
+            }
+            t.absorb_ext(b"dsig-piop/zk/eval-col-evals", &comm_evals);
+            table_evals.push((comm_evals, Vec::new()));
         }
         Some(GlobalChannelProof { sumcheck: sc, table_evals })
     } else {
@@ -1336,7 +1388,7 @@ fn verify_zk(
 
     if proof.zerochecks.len() != plan.zerochecks.len()
         || proof.inv_checks.len() != plan.gkrs.len()
-        || proof.channel_check.is_some() != (!plan.gkrs.is_empty())
+        || proof.channel_check.is_some() != (!plan.gkrs.is_empty() || !plan.evals.is_empty())
         || proof.psi_commit.is_some() != psi_layout(desc, &plan).is_some()
     {
         return Err(ZkVerifyError::Shape);
@@ -1345,7 +1397,7 @@ fn verify_zk(
     let zc_rounds: usize = plan.zerochecks.iter().map(|zc| desc.tables()[zc.table].log_rows() + 2).sum();
     let inv_rounds: usize = plan.gkrs.iter().map(|g| desc.tables()[g.table].log_rows() + 2).sum();
     let n_max = desc.tables().iter().map(|tb| tb.log_rows()).max().unwrap_or(1);
-    let bus_rounds = if plan.gkrs.is_empty() { 0 } else { n_max + 2 };
+    let bus_rounds = if plan.gkrs.is_empty() && plan.evals.is_empty() { 0 } else { n_max + 2 };
     let total_sc_rounds = zc_rounds + inv_rounds + bus_rounds;
     let slot_vars = total_sc_rounds.max(1).next_power_of_two().trailing_zeros() as usize;
     let (layout, col_block) = BatchLayout::for_descriptor(desc, total_sc_rounds);
@@ -1493,10 +1545,11 @@ fn verify_zk(
     }
 
     if let Some(cc) = &proof.channel_check {
-        let lpows = protocol::powers(t.challenge_ext(), desc.buses().len());
+        let lpows = if plan.gkrs.is_empty() { Vec::new() } else { protocol::powers(t.challenge_ext(), desc.buses().len()) };
+        let eval_w = eval_channel_weights(desc, pub_cols, &plan, t);
         let m_bus = n_max + 2;
         let raw_deg = 3;
-        if cc.table_evals.len() != plan.gkrs.len() {
+        if cc.table_evals.len() != plan.gkrs.len() + plan.evals.len() {
             return Err(ZkVerifyError::Shape);
         }
         let (pt_bus, reduced_f) = replay_masked_sumcheck(
@@ -1512,11 +1565,11 @@ fn verify_zk(
 
         let zeta = &pt_bus[n_max..n_max + 2];
         let mask_val = (Ext5::ONE - zeta[0]) * (Ext5::ONE - zeta[1]);
-        let (_, lay) = psi_info.as_ref().ok_or(ZkVerifyError::Shape)?;
 
         let mut expected_sum = Ext5::ZERO;
         let mut t_off = 0usize;
         for (g, (comm_evals, psi_evals)) in plan.gkrs.iter().zip(&cc.table_evals) {
+            let (_, lay) = psi_info.as_ref().ok_or(ZkVerifyError::Shape)?;
             let table = &desc.tables()[g.table];
             let n_t = table.log_rows();
             let inv_rep = Ext5::from_base(Fp::TWO.pow((n_max - n_t) as u64).inverse());
@@ -1550,6 +1603,30 @@ fn verify_zk(
                 expected_sum += lpows[b] * inv_rep * num_v * psi_v;
             }
             t_off += g.terms.len();
+        }
+        // Eval groups: `mask * value * W`, with `W~(x, zeta) = W~(x) (1 - zeta_0)(1 - zeta_1)`.
+        for ((et, (comm_evals, psi_evals)), ws) in plan.evals.iter().zip(&cc.table_evals[plan.gkrs.len()..]).zip(&eval_w) {
+            let table = &desc.tables()[et.table];
+            let n_t = table.log_rows();
+            let inv_rep = Ext5::from_base(Fp::TWO.pow((n_max - n_t) as u64).inverse());
+            let mut sub_pt = pt_bus[..n_t].to_vec();
+            sub_pt.extend_from_slice(zeta);
+            let n_comm_refs = et.refs.iter().filter(|&&c| table.columns()[c].kind() == ColumnKind::Committed).count();
+            if comm_evals.len() != n_comm_refs || !psi_evals.is_empty() {
+                return Err(ZkVerifyError::Shape);
+            }
+            let mut sent_iter = comm_evals.iter();
+            let mut vals = Vec::with_capacity(et.refs.len());
+            for &c in &et.refs {
+                vals.push(eval_col_ext(et.table, c, &sub_pt, &mut sent_iter, &mut per_column_claims)?);
+            }
+            t.absorb_ext(b"dsig-piop/zk/eval-col-evals", comm_evals);
+            let slot = protocol::slots(table, &et.refs);
+            for (g, wg) in et.groups.iter().zip(ws) {
+                let w_v = poly::mle_eval(wg, &pt_bus[..n_t]) * mask_val;
+                let value_v = protocol::eval_value(desc, g[0]).eval(|c| vals[slot[c]]);
+                expected_sum += inv_rep * value_v * w_v;
+            }
         }
         if reduced_f != mask_val * expected_sum {
             return Err(ZkVerifyError::ChannelBalance);

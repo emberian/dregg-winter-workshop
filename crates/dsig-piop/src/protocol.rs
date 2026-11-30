@@ -2,7 +2,7 @@
 //! zerocheck, which run a GKR, which columns each phase evaluates, and the leaf and gate
 //! formulas both sides apply.
 
-use crate::ir::{BusTerm, ColumnKind, Cubic, PiopDescriptor, Table};
+use crate::ir::{BusTerm, ColumnKind, Cubic, EvalPoly, PiopDescriptor, Table};
 use dsig_field::{Ext5, Fp, Transcript};
 
 pub(crate) const LABEL_STATEMENT: &[u8] = b"dsig-piop/v1/statement";
@@ -10,6 +10,7 @@ pub(crate) const LABEL_PUBLIC: &[u8] = b"dsig-piop/public";
 pub(crate) const LABEL_DEFERRED: &[u8] = b"dsig-piop/deferred";
 pub(crate) const LABEL_COMMIT: &[u8] = b"dsig-piop/commit";
 pub(crate) const LABEL_EVALS: &[u8] = b"dsig-piop/evals";
+pub(crate) const LABEL_EVAL_SUM: &[u8] = b"dsig-piop/eval-check-sum";
 
 pub(crate) struct Zerocheck {
     pub(crate) table: usize,
@@ -26,10 +27,20 @@ pub(crate) struct Gkr {
     pub(crate) refs: Vec<usize>,
 }
 
+/// The eval-check terms whose polynomial `V` lives on one table, grouped by value expression:
+/// each group is one sum `sum_rows W(row) value(row)` with a weight `W` the verifier computes.
+pub(crate) struct EvalTable {
+    pub(crate) table: usize,
+    /// `(check, term)` members of each group; the group's value is the first member's.
+    pub(crate) groups: Vec<Vec<(usize, usize)>>,
+    pub(crate) refs: Vec<usize>,
+}
+
 pub(crate) struct Schedule {
     pub(crate) committed: Vec<usize>,
     pub(crate) zerochecks: Vec<Zerocheck>,
     pub(crate) gkrs: Vec<Gkr>,
+    pub(crate) evals: Vec<EvalTable>,
 }
 
 impl Schedule {
@@ -64,13 +75,119 @@ impl Schedule {
                 gkrs.push(Gkr { table: ti, terms, refs });
             }
         }
-        Self { committed, zerochecks, gkrs }
+        let mut evals: Vec<EvalTable> = Vec::new();
+        for (ti, _) in desc.tables().iter().enumerate() {
+            let mut groups: Vec<Vec<(usize, usize)>> = Vec::new();
+            for (c, check) in desc.eval_checks().iter().enumerate() {
+                for (k, term) in check.terms().iter().enumerate() {
+                    if term.poly().table() != ti {
+                        continue;
+                    }
+                    let value = term.poly().value();
+                    match groups.iter_mut().find(|g| desc.eval_checks()[g[0].0].terms()[g[0].1].poly().value() == value) {
+                        Some(g) => g.push((c, k)),
+                        None => groups.push(vec![(c, k)]),
+                    }
+                }
+            }
+            if !groups.is_empty() {
+                let mut refs: Vec<usize> =
+                    groups.iter().flat_map(|g| eval_value(desc, g[0]).columns()).collect();
+                refs.sort_unstable();
+                refs.dedup();
+                evals.push(EvalTable { table: ti, groups, refs });
+            }
+        }
+        Self { committed, zerochecks, gkrs, evals }
     }
 }
 
-/// Whether `deferred` is a strictly increasing list of public columns of `desc`.
+/// The value expression of eval term `(check, term)`.
+pub(crate) fn eval_value(desc: &PiopDescriptor, (c, k): (usize, usize)) -> &crate::ir::Expr {
+    desc.eval_checks()[c].terms()[k].poly().value()
+}
+
+/// `x^e` for every exponent `e <= max` when the table is small, else by squaring.
+struct Powers {
+    x: Ext5,
+    table: Vec<Ext5>,
+}
+
+impl Powers {
+    const TABLE_MAX: u64 = 1 << 20;
+
+    fn new(x: Ext5, max: u64) -> Self {
+        let table = if max <= Self::TABLE_MAX { powers(x, max as usize + 1) } else { Vec::new() };
+        Self { x, table }
+    }
+
+    fn get(&self, e: u64) -> Ext5 {
+        match self.table.get(e as usize) {
+            Some(v) => *v,
+            None => self.x.pow(e),
+        }
+    }
+}
+
+/// `sum_rows weight(row) value(row) rho^exponent(row)` over the public and preprocessed columns
+/// `cols` (the polynomial of a term's factor at `rho`).
+fn eval_poly_at(desc: &PiopDescriptor, cols: &[Vec<Vec<Fp>>], p: &EvalPoly, pw: &Powers) -> Ext5 {
+    let tc = &cols[p.table()];
+    (0..desc.tables()[p.table()].rows())
+        .map(|x| {
+            let wv = tc[p.weight()][x] * p.value().eval(|c| tc[c][x]);
+            if wv == Fp::ZERO { Ext5::ZERO } else { pw.get(tc[p.exponent()][x].value()).mul_base(wv) }
+        })
+        .sum()
+}
+
+/// For every eval table and group, the weight of each row:
+/// `W(row) = sum_{(c, k)} cw[c] coeff rho^shift F(rho) weight(row) rho^exponent(row)`, so that
+/// `sum_tables sum_groups sum_rows W value = sum_c cw[c] (check c at rho)`. Reads only public and
+/// preprocessed columns of `cols`.
+pub(crate) fn eval_weights(desc: &PiopDescriptor, cols: &[Vec<Vec<Fp>>], plan: &[EvalTable], rho: Ext5, cw: &[Ext5]) -> Vec<Vec<Vec<Ext5>>> {
+    let max_exp = desc.eval_checks().iter().map(|c| c.degree()).max().unwrap_or(0);
+    let pw = Powers::new(rho, max_exp);
+    plan.iter()
+        .map(|et| {
+            let rows = desc.tables()[et.table].rows();
+            let tc = &cols[et.table];
+            et.groups
+                .iter()
+                .map(|g| {
+                    let mut w = vec![Ext5::ZERO; rows];
+                    for &(c, k) in g {
+                        let term = &desc.eval_checks()[c].terms()[k];
+                        let f = term.factor().map_or(Ext5::ONE, |f| eval_poly_at(desc, cols, f, &pw));
+                        let scale = cw[c] * f * pw.get(term.shift()).mul_base(term.coeff());
+                        let p = term.poly();
+                        for (x, wx) in w.iter_mut().enumerate() {
+                            let wt = tc[p.weight()][x];
+                            if wt != Fp::ZERO {
+                                *wx += scale * pw.get(tc[p.exponent()][x].value()).mul_base(wt);
+                            }
+                        }
+                    }
+                    w
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// Whether some eval term's factor reads a column in `deferred` (its value at `rho` would not
+/// be computable by the verifier).
+pub(crate) fn factor_reads_deferred(desc: &PiopDescriptor, deferred: &[(usize, usize)]) -> bool {
+    desc.eval_checks().iter().flat_map(|c| c.terms()).filter_map(|t| t.factor()).any(|f| {
+        f.value().columns().iter().any(|&c| deferred.binary_search(&(f.table(), c)).is_ok())
+    })
+}
+
+/// Whether `deferred` is a strictly increasing list of public columns of `desc`, none of them
+/// read by an eval term's factor.
 pub(crate) fn deferred_ok(desc: &PiopDescriptor, deferred: &[(usize, usize)]) -> bool {
-    deferred.windows(2).all(|w| w[0] < w[1])
+    !factor_reads_deferred(desc, deferred)
+        && deferred.windows(2).all(|w| w[0] < w[1])
         && deferred.iter().all(|&(ti, ci)| {
             desc.tables().get(ti).and_then(|t| t.columns().get(ci)).is_some_and(|c| c.kind() == ColumnKind::Public)
         })
