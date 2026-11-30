@@ -506,4 +506,83 @@ theorem searchNfa_lang (r : Re Sym) (w : List Sym) :
   unfold searchNfa
   rw [toNfa_lang, compile_lang, matches_search]
 
+/-! ### Changing the alphabet -/
+
+/-- Relabel a regex's letter sets. -/
+def Re.mapSets {Sym' : Type} (g : (Sym → Bool) → (Sym' → Bool)) : Re Sym → Re Sym'
+  | .void => .void
+  | .eps => .eps
+  | .set p => .set (g p)
+  | .alt r s => .alt (r.mapSets g) (s.mapSets g)
+  | .cat r s => .cat (r.mapSets g) (s.mapSets g)
+  | .star r => .star (r.mapSets g)
+
+/-- Every letter set of `r` is read the same through `f` and `g`. -/
+def Re.Respects {Sym' : Type} (f : Sym → Sym') (g : (Sym → Bool) → (Sym' → Bool)) : Re Sym → Prop
+  | .void | .eps => True
+  | .set p => ∀ x, g p (f x) = p x
+  | .alt r s | .cat r s => r.Respects f g ∧ s.Respects f g
+  | .star r => r.Respects f g
+
+/-- If the relabelling respects every letter set, a word matches iff its image does. -/
+theorem matches_map {Sym' : Type} {f : Sym → Sym'} {g : (Sym → Bool) → (Sym' → Bool)} :
+    ∀ (r : Re Sym), r.Respects f g → ∀ (w : List Sym), Matches (r.mapSets g) (w.map f) ↔ Matches r w
+  | .void, _, w => ⟨fun h => (by cases h), fun h => (by cases h)⟩
+  | .eps, _, w => by
+    constructor
+    · intro h
+      generalize hw : w.map f = w' at h
+      cases h
+      rw [List.map_eq_nil_iff.mp hw]; exact .eps
+    · intro h; cases h; exact .eps
+  | .set p, hp, w => by
+    constructor
+    · intro h
+      generalize hw : w.map f = w' at h
+      cases h with
+      | @set _ x hx =>
+        obtain ⟨y, rfl, rfl⟩ := List.map_eq_singleton_iff.mp hw
+        exact .set (by rw [← hp y]; exact hx)
+    · intro h; cases h with | set hx => exact .set (by rw [hp]; exact hx)
+  | .alt r s, ⟨hr, hs⟩, w => by
+    constructor
+    · intro h; cases h with
+      | altL h => exact .altL ((matches_map r hr w).mp h)
+      | altR h => exact .altR ((matches_map s hs w).mp h)
+    · intro h; cases h with
+      | altL h => exact .altL ((matches_map r hr w).mpr h)
+      | altR h => exact .altR ((matches_map s hs w).mpr h)
+  | .cat r s, ⟨hr, hs⟩, w => by
+    show Matches (.cat _ _) _ ↔ _
+    rw [matches_cat_iff, matches_cat_iff]
+    constructor
+    · rintro ⟨u', v', huv, hu, hv⟩
+      obtain ⟨u, v, rfl, rfl, rfl⟩ := List.map_eq_append_iff.mp huv
+      exact ⟨u, v, rfl, (matches_map r hr u).mp hu, (matches_map s hs v).mp hv⟩
+    · rintro ⟨u, v, rfl, hu, hv⟩
+      exact ⟨u.map f, v.map f, List.map_append .., (matches_map r hr u).mpr hu, (matches_map s hs v).mpr hv⟩
+  | .star r, hr, w => by
+    have key : ∀ w', Matches (.star (r.mapSets g)) w' → ∀ w, w' = w.map f → Matches (.star r) w := by
+      intro w' h
+      generalize hrr : Re.star (r.mapSets g) = rr at h
+      induction h with
+      | starNil => intro w hw; cases w with | nil => exact .starNil | cons _ _ => simp at hw
+      | @starCons r' u' v' hu _ _ ihv =>
+        cases hrr
+        intro w hw
+        obtain ⟨u, v, rfl, rfl, rfl⟩ := List.map_eq_append_iff.mp hw.symm
+        exact .starCons ((matches_map r hr u).mp hu) (ihv rfl v rfl)
+      | _ => cases hrr
+    constructor
+    · intro h; exact key _ h w rfl
+    · intro h
+      generalize hrr : Re.star r = rr at h
+      induction h with
+      | starNil => cases hrr; exact .starNil
+      | @starCons r' u v hu _ _ ihv =>
+        cases hrr
+        rw [List.map_append]
+        exact .starCons ((matches_map r hr u).mpr hu) (ihv rfl)
+      | _ => cases hrr
+
 end Dsig.Automata.Regex
