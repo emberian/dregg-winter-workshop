@@ -69,6 +69,8 @@ import Dsig.DarkCoord.R1csBuilder
 import Dsig.DarkCoord.R1csGadgets
 import Dsig.DarkCoord.R1csCircuit
 import Dsig.DarkCoord.R1csSubst
+import Dsig.DarkCoord.R1csPlace
+import Dsig.DarkCoord.Fba
 import Dsig.DarkCoord.DispatchBalance
 import Dsig.DarkCoord.DispatchLocal
 import Dsig.DarkCoord.DispatchLocalSound
