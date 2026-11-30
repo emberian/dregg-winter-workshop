@@ -15,14 +15,16 @@ the descriptor of the translated body says the call returns `7`.
   So `pan_sound_strong` is false with the weakened check.
 * `tooth_pan_front_unchecked`: `panFrontUnchecked`, the front end before the check was added,
   accepts a vector for `f() { if (load 0) { z = 1; } return 7; }` whose run from memory `[0]`
-  returns `7`, while `panFront` rejects it. From memory `[1]` the descriptor of the accepted body
-  is satisfied for a statement with `ok` set, while the panLang call from a ready state holding
-  that memory fails: the conclusion of `emitted_pan_sound_decode_strong` is false for what the
-  old front end emitted.
+  returns `7`, while `panFront` rejects it. From memory `[1]` every hypothesis of
+  `pan_sound_strong` but `PanSafe` holds for the accepted body (a satisfied statement with `ok`
+  set, a ready state holding that memory), while the panLang call fails: the old front end
+  passed a body for which the conclusion that `emitted_pan_sound_decode_strong` draws from
+  `pan_sound_strong` is false.
 * `tooth_pan_safe_shape` and `tooth_pan_safe_field`: an assignment that changes a variable's
-  shape, and a field of a loaded structure whose other field lies outside memory, each fail in
+  shape but not its size, and a field of a loaded structure whose other field lies outside memory, each fail in
   panLang while the translated call returns; each is rejected by one clause of the check (the
-  shape test of an assignment, `memFree` under a field), with every other condition met. -/
+  shape test of an assignment, `memFree` under a field), with every other condition met. They
+  show the failure the translation hides; they do not build a descriptor. -/
 
 namespace PanZk.Compile.Proc.SafeTooth
 
@@ -110,15 +112,17 @@ theorem pan_stateZ_error :
 
 #tooth tooth_pan_safe_scope :
     PanSafeNoScope codeZ "f" ∧ ¬ PanSafe codeZ "f" ∧
-      panEntry codeZ "f" 1 = some bodyZ ∧ bodyZ.WF L0 [] ∧
+      panEntry codeZ "f" 1 = some bodyZ ∧ 1 < 2 ^ 64 ∧ bodyZ.WF L0 [] ∧
       regionCost (entryRegion L0 bodyZ) ≤ 2 ^ 24 ∧
       Sat (panDescriptor L0 bodyZ) (panStatement L0 bodyZ (stAt 1 true false 0) (stAt 0 true true 7))
         (regionWitness (entryRegion L0 bodyZ) (encodeP L0 (stAt 1 true false 0))) ∧
-      (stAt 0 true true 7).m.ok = true ∧
+      (stAt 1 true false 0).m.Shaped L0 ∧ (stAt 1 true false 0).run = true ∧
+      (stAt 0 true true 7).m.Shaped L0 ∧ (stAt 0 true true 7).m.ok = true ∧
       PanReady codeZ stateZ ∧ Holds L0 (stAt 1 true false 0) stateZ ∧
       Pan.evaluate (.Call none "f" []) stateZ = .ok (some .Error, Pan.decClock stateZ) ∧
       ¬ ∃ v s1, Pan.evaluate (.Call none "f" []) stateZ = .ok (some (.Return v), s1) := by
-  refine ⟨⟨_, rfl, rfl, by simp [progZ, safeProgNoScope, typeExp, Pan.sizeOfShape_one]⟩, ?_, panEntry_codeZ, bodyZ_wf, bodyZ_cost, ?_, rfl, ready_stateZ,
+  refine ⟨⟨_, rfl, rfl, by simp [progZ, safeProgNoScope, typeExp, Pan.sizeOfShape_one]⟩, ?_,
+    panEntry_codeZ, by decide, bodyZ_wf, bodyZ_cost, ?_, ⟨rfl, rfl⟩, rfl, ⟨rfl, rfl⟩, rfl, ready_stateZ,
     holds_stateZ, pan_stateZ_error, ?_⟩
   · rw [← panSafeB_iff]
     simp [panSafeB, codeZ, progZ, lookup, safeProg, typeExp]
@@ -291,10 +295,13 @@ rejects the vector. -/
       Sat (panDescriptor LI bodyI)
         (panStatement LI bodyI (panInput bodyI (mI 1)) (execEntry LI bodyI (panInput bodyI (mI 1))))
         (regionWitness (entryRegion LI bodyI) (encodeP LI (panInput bodyI (mI 1)))) ∧
+      (panInput bodyI (mI 1)).m.Shaped LI ∧ (panInput bodyI (mI 1)).run = true ∧
+      (execEntry LI bodyI (panInput bodyI (mI 1))).m.Shaped LI ∧
       (execEntry LI bodyI (panInput bodyI (mI 1))).m.ok = true ∧
       PanReady codeI (stateI 1) ∧ Holds LI (panInput bodyI (mI 1)) (stateI 1) ∧
       ¬ ∃ v s1, Pan.evaluate (.Call none "f" []) (stateI 1) = .ok (some (.Return v), s1) := by
-  refine ⟨front_unchecked_accepts, front_rejects, rfl, ?_, by rw [execEntry_bodyI_one], ?_,
+  refine ⟨front_unchecked_accepts, front_rejects, rfl, ?_, ⟨rfl, rfl⟩, rfl,
+    by rw [execEntry_bodyI_one]; exact ⟨rfl, rfl⟩, by rw [execEntry_bodyI_one], ?_,
     ⟨rfl, rfl, rfl⟩, ?_⟩
   · have hc := compileRegion_complete (entryRegion LI bodyI)
       (entryRegion_isWord LI bodyI bodyI_wf bodyI_boundsWord) bodyI_cost
@@ -317,10 +324,11 @@ rejects the vector. -/
 Two more programs that fail in panLang while the translated program returns, each rejected by a
 single clause of the check: every other condition of the clause holds. -/
 
-/-- `var x = 0; x = {1, 2}; return x;`: the assignment changes the shape of `x`. -/
+/-- `var x = 0; x = {1}; return x;`: the assignment changes the shape of `x` but not its size,
+so the translation's own length test does not catch it. -/
 def progS : Pan.Prog :=
   .Dec "x" .One (.Const 0#64)
-    (.Seq (.Assign .Local "x" (.Struct [.Const 1#64, .Const 2#64])) (.Return (.Var .Local "x")))
+    (.Seq (.Assign .Local "x" (.Struct [.Const 1#64])) (.Return (.Var .Local "x")))
 
 def codeS : List (Name × Pan.Function) := [("f", ⟨[], progS⟩)]
 
@@ -337,6 +345,13 @@ theorem pan_stateS_error : ∃ s1, Pan.evaluate (.Call none "f" []) stateS = .ok
   simp [Pan.eval, Pan.evalList, Pan.isValidValue, Pan.lookupKVar, lookup, Pan.shapeOf_val,
     Pan.shapeOf_struct, Pan.shapeEq, Pan.valWord, panCallRet, PanZk.Pancake.insert]
 
+theorem crep_evaluate_return (e : Crep.Exp) (t : CrepState) :
+    Crep.evaluate (.Return e) t = match Crep.eval t e with
+      | some r => .ok (some (.Return r), Crep.emptyLocals t)
+      | none => .ok (some .Error, t) := by
+  rw [Crep.evaluate]
+  cases Crep.eval t e <;> rfl
+
 theorem crep_stateS_returns :
     ∃ w t1, Crep.evaluate (.Call none "f" []) (crepOf stateS codeS) = .ok (some (.Return w), t1) := by
   rw [evaluate_call]
@@ -348,18 +363,20 @@ theorem crep_stateS_returns :
   simp [compileExp, lookup, PanZk.Pancake.insert, makeVarMap, withShape, genList,
     Pan.sizeOfShape_one, Pan.sizeOfShape_comb_cons, Pan.sizeOfShape_comb_nil, nestedSeq]
   simp [PanZk.Pancake.Compile.evaluate_dec, PanZk.Pancake.Compile.evaluate_seq, Crep.eval,
-    PanZk.Pancake.Compile.evaluate_skip, PanZk.Pancake.insert, crepCallRet]
-  rw [Crep.evaluate]
-  simp [Crep.eval, lookup, PanZk.Pancake.insert, Crep.fixClock, Crep.restoreLocal]
+    PanZk.Pancake.Compile.evaluate_skip, PanZk.Pancake.insert, crepCallRet,
+    PanZk.Pancake.Compile.evaluate_assign, lookup, distinctLists, varExp]
+  simp [crep_evaluate_return, Crep.eval, lookup, Crep.fixClock]
 
 #tooth tooth_pan_safe_shape :
-    typeExp [("x", .One)] (.Struct [.Const 1#64, .Const 2#64]) = some (.Comb [.One, .One]) ∧
+    typeExp [("x", .One)] (.Struct [.Const 1#64]) = some (.Comb [.One]) ∧
       lookup "x" ([("x", .One)] : ShapeEnv) = some .One ∧
-      Pan.shapeEq (.Comb [.One, .One]) .One = false ∧
+      Pan.shapeEq (.Comb [.One]) .One = false ∧
+      Pan.sizeOfShape (.Comb [.One]) = Pan.sizeOfShape .One ∧
       ¬ PanSafe codeS "f" ∧
       (∃ s1, Pan.evaluate (.Call none "f" []) stateS = .ok (some .Error, s1)) ∧
       ∃ w t1, Crep.evaluate (.Call none "f" []) (crepOf stateS codeS) = .ok (some (.Return w), t1) := by
-  refine ⟨by simp [typeExp, typeExps], by simp [lookup], by simp [Pan.shapeEq], ?_, pan_stateS_error,
+  refine ⟨by simp [typeExp, typeExps], by simp [lookup], by simp [Pan.shapeEq],
+    by simp [Pan.sizeOfShape_comb_cons, Pan.sizeOfShape_comb_nil], ?_, pan_stateS_error,
     crep_stateS_returns⟩
   rw [← panSafeB_iff]
   simp [panSafeB, codeS, progS, lookup, safeProg, typeExp, typeExps, PanZk.Pancake.insert,
