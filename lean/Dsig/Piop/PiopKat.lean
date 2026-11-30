@@ -69,23 +69,23 @@ def render (d : CanonicalDescriptor) : Except Err (List (Claim Ext5)) → String
     | .zeroDen bi => s!"zeroden:{bn bi}"
     | .unbalanced bs => "unbalanced:" ++ ",".intercalate (bs.map bn)
 
-/-- `ti.ci,ti.ci,…` (or `-`) as the deferred list. -/
-def parseDeferred (s : String) : List (Nat × Nat) :=
-  if s == "-" then [] else (s.splitOn ",").filterMap (fun e =>
+/-- `ti.ci,ti.ci,…` (or `-`) as the deferred list; `none` on any other token. -/
+def parseDeferred (s : String) : Option (List (Nat × Nat)) :=
+  if s == "-" then some [] else (s.splitOn ",").mapM (fun e =>
     match e.splitOn "." with
-    | [ti, ci] => some (ti.toNat!, ci.toNat!)
+    | [ti, ci] => if ti.isNat && ci.isNat then some (ti.toNat!, ci.toNat!) else none
     | _ => none)
 
 /-- The Lean verdict on one KAT line, and the Rust one. -/
 def runCase (line : String) : String × String × String :=
   match line.splitOn " " with
   | ["case", name, proto, cbor, pubs, dfr, proof, want] =>
-    match decodeDescriptorBytes (unhex cbor) with
-    | some d =>
+    match decodeDescriptorBytes (unhex cbor), parseDeferred dfr with
+    | some d, some deferred =>
       let pub := parsePub d pubs
-      (name, render d (verifyBytes (unhex proto) (unhex cbor) d pub (parseDeferred dfr)
-        (unhex proof)), want)
-    | none => (name, "descriptor does not decode", want)
+      (name, render d (verifyBytes (unhex proto) (unhex cbor) d pub deferred (unhex proof)), want)
+    | none, _ => (name, "descriptor does not decode", want)
+    | _, none => (name, "malformed deferred list", want)
   | _ => (line.take 40 |>.toString, "malformed line", "")
 
 /-- Every case on which the verdicts differ. -/
@@ -101,9 +101,11 @@ def verdicts : List String := katLines.map (fun l => (runCase l).2.2)
 -- compressed tuple; `balance` itself is checked on a zero root in `PiopSoundBusTeeth`).
 #guard verdicts.any (·.startsWith "ok")
 #guard verdicts.any (·.startsWith "deferred")
-#guard (katLines.filter (fun l => match l.splitOn " " with
-  | ["case", _, _, _, _, dfr, _, want] => dfr != "-" && want.startsWith "ok"
-  | _ => false)).length ≥ 1
+-- An honest proof with the deferred columns `0.1` and `0.4` accepts with claims on both.
+#guard katLines.any (fun l => match l.splitOn " " with
+  | ["case", "box_deferred/proof", _, _, _, "0.1,0.4", _, want] =>
+    want.startsWith "ok" && (want.splitOn ";0.1=").length > 1 && (want.splitOn ";0.4=").length > 1
+  | _ => false)
 #guard verdicts.any (·.startsWith "zerocheck:")
 #guard verdicts.any (·.startsWith "gkrlayer:")
 #guard verdicts.any (·.startsWith "gkrleaf:")
