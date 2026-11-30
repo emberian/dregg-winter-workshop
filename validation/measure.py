@@ -35,7 +35,8 @@ def headline_cases():
 
 
 def clamp_threads(case):
-    """Caps a case's thread count at the measurement set's size; the row records the count actually run."""
+    """Caps a case's thread count at the measurement set's size. Rows are keyed by the requested case and store
+    both it (`command_requested`) and what actually ran (`command`)."""
     case = list(case)
     i = {"network": 1, "gdn": 5, "matrix": 4}.get(case[0])
     if i is not None:
@@ -45,30 +46,26 @@ def clamp_threads(case):
 
 def cases():
     if SUBSET == "headline":
-        seen = []
-        for c in map(clamp_threads, headline_cases()):
-            if c not in seen:
-                seen.append(c)
-                yield c
+        yield from headline_cases()
         return
     if SUBSET != "full":
         raise SystemExit(f"unknown HFHSS_CASES={SUBSET!r} (full or headline)")
     for d in (32, 64, 128, 256, 512):
         for method in ("tm", "m1", "ozaki", "bsgs", "gemm"):
-            yield clamp_threads(["matrix", method, d, 16, 16, SAMPLES])
+            yield ["matrix", method, d, 16, 16, SAMPLES]
     for h in (1, 4, 8, 32):
         for method in ("tm", "m1", "ozaki", "bsgs"):
-            yield clamp_threads(["matrix", method, 128, h, 16, SAMPLES])
+            yield ["matrix", method, 128, h, 16, SAMPLES]
     for t in (1, 4, 16, 64, 256, 1024):
         for method in ("full", "adjoint"):
             yield ["epoch", method, t, SAMPLES]
     for cores in (1, 2, 4, 8, 16, 22):
         for rtt in (0, 250, 5000, 30000):
             for batch in (1, 32):
-                yield clamp_threads(["network", cores, rtt, batch, SAMPLES])
+                yield ["network", cores, rtt, batch, SAMPLES]
     for mode in ("pubk", "shk"):
         for cores in (3, 16, 22):
-            yield clamp_threads(["gdn", mode, 128, 16, 64, cores, 31])
+            yield ["gdn", mode, 128, 16, 64, cores, 31]
 
 
 def core_ticks():
@@ -248,7 +245,9 @@ def run_pinned(cmd, cores):
     stats = dict(measurement_cpus=list(cores), seconds=round(t1 - t0, 3), meas_busy_cpu_s=round(busy, 3),
                  own_cpu_s=round(ours_total, 3), foreign_mean_cores=round(mean_foreign, 3),
                  foreign_peak_cores=round(peak_foreign, 3), loadavg=os.getloadavg(), sampled_group_rss_kib=int(peak_rss))
-    stats["contested"] = mean_foreign > FOREIGN_MEAN_MAX or peak_foreign > FOREIGN_PEAK_MAX
+    # a strongly negative figure means our own tree ran off the measurement set: just as untrustworthy
+    stats["contested"] = (mean_foreign > FOREIGN_MEAN_MAX or peak_foreign > FOREIGN_PEAK_MAX
+                          or mean_foreign < -FOREIGN_MEAN_MAX)
     return stdout, stats
 
 
@@ -272,7 +271,8 @@ def case_cores(case):
     return MEAS[:n]
 
 
-def capture(case):
+def capture(requested):
+    case = clamp_threads(requested)
     idle = wait_idle()
     if idle is None:
         busy = running_on(set(MEAS))
@@ -282,7 +282,7 @@ def capture(case):
         print(f"Discarding contested capture {stats}", flush=True)
         return None
     row = json.loads(stdout)
-    row.update(command=case, pre_case_idle=idle, **{k: v for k, v in stats.items() if k != "contested"})
+    row.update(command=case, command_requested=list(requested), pre_case_idle=idle, **{k: v for k, v in stats.items() if k != "contested"})
     return row
 
 
@@ -297,6 +297,8 @@ def self_test_isolation():
     """Tooth for the isolation check. A busy loop pinned onto a measurement core, either one the workload does not use
     or one it does, must make the idle check refuse and the capture be discarded. With no intruder, and with the
     intruder on a core outside the measurement set, both must accept."""
+    if len(MEAS) < 5:
+        raise SystemExit(f"self-test needs at least 5 measurement cores, have {MEAS}")
     outside = pin_self()
     report = dict(measurement_cpus=MEAS, outside_cpus=outside)
     if wait_idle(timeout=120) is None:
@@ -322,6 +324,14 @@ def self_test_isolation():
     ok = all(report[w]["idle_check_refused"] == r and report[w]["capture"]["contested"] == r for w, r in want_refuse.items())
     # the refusals must come from the intruder's own core, not from noise elsewhere
     ok = ok and all(report[w]["intruder_core_idle"] < IDLE_MIN for w in ("inside_unused", "inside_workload"))
+    # the workload really burned its 4 x 3 s, and was counted as ours (not foreign) where nothing else ran
+    # (sharing a core with the intruder, the workload loses about half of one of its four 3 s spins)
+    own_min = {"baseline": 0.8 * 12, "outside": 0.8 * 12, "inside_unused": 0.8 * 12, "inside_workload": 0.6 * 12}
+    ok = ok and all(report[w]["capture"]["own_cpu_s"] >= m for w, m in own_min.items())
+    ok = ok and all(abs(report[w]["capture"]["foreign_mean_cores"]) <= FOREIGN_MEAN_MAX for w in ("baseline", "outside"))
+    # and the inside intruder shows up as foreign: about one core alone, about half a core when it shares
+    ok = ok and report["inside_unused"]["capture"]["foreign_mean_cores"] >= 0.7
+    ok = ok and report["inside_workload"]["capture"]["foreign_mean_cores"] >= 0.25
     report["passed"] = ok
     print(json.dumps(report), flush=True)
     if not ok:
@@ -348,8 +358,8 @@ def main():
     cpus = sorted(os.sched_getaffinity(0))
     mem_max = (GROUP / "memory.max").read_text().strip()
     if BOX == "hbox" and os.getenv("HFHSS_CPUS") is None:  # the original whole-scope hbox sweep
-        if "i9-12900" not in cpu or cpus != list(range(22)) or mem_max != str(8 << 30):
-            raise SystemExit("Expected the i9-12900 build scope with CPUs 0-21 and an 8 GiB cap")
+        if "i9-12900" not in cpu or not set(range(22)) < set(cpus) or mem_max != str(8 << 30):
+            raise SystemExit("Expected the i9-12900 build scope with CPUs 0-21 plus a driver core, and an 8 GiB cap")
     elif not set(MEAS) <= set(cpus) or len(MEAS) < 8 or mem_max == "max":
         raise SystemExit(f"Expected HFHSS_CPUS ({MEAS}, at least 8 cores) inside the affinity mask {cpus} "
                          f"and a finite cgroup memory cap")
@@ -405,7 +415,7 @@ def main():
                       requested_cases=len(jobs), validation=live, rows=[])
         save(result)
     for case in jobs:
-        if any(row["command"] == case for row in result["rows"]):
+        if any(row.get("command_requested", row["command"]) == case for row in result["rows"]):
             continue
         for attempt in range(5):
             print("Measuring", *case, flush=True)
