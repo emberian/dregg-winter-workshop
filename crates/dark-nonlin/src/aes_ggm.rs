@@ -20,12 +20,16 @@
 //! [`vdpf_gen`] shares `f(x) = beta * [x == alpha]` for a payload vector `beta in Fp61^L` with the BGI16
 //! structure of [`crate::dpf`] (early termination at `2^3` slots per leaf, one seed correction word per level,
 //! two control-bit corrections per level, one leaf correction of `8 L` field elements). Key bytes:
-//! `20 + 16 (n - 3) + 64 L`.
+//! `24 + 16 (n - 3) + 64 L` (root seed 16, packed control-bit corrections 8). Domains run up to
+//! [`VDPF_MAX_DOMAIN_BITS`]; [`vdpf_eval_subtree_into`] evaluates one aligned block of the domain, so a domain
+//! too large to materialise is evaluated block by block.
 
 use crate::field61::{fp61_add, fp61_reduce128, fp61_sub, P61};
 
 pub const VDPF_LEAF_BITS: usize = 3;
 pub const VDPF_LEAF_SLOTS: usize = 1 << VDPF_LEAF_BITS;
+/// Largest domain: `2 (n - 3)` control-bit corrections must fit the 64-bit `t_cw_packed`.
+pub const VDPF_MAX_DOMAIN_BITS: usize = VDPF_LEAF_BITS + 32;
 
 // ------------------------------------------------------------------------------------------------------
 // AES-128
@@ -339,19 +343,27 @@ pub struct VdpfKey {
     pub party: u8,
     pub root_seed: [u8; 16],
     pub s_cw: Vec<[u8; 16]>,
-    pub t_cw_packed: u32,
+    /// Control-bit corrections, bit `2 lvl` for the left child and `2 lvl + 1` for the right; bits at and above
+    /// `2 (domain_bits - 3)` are zero.
+    pub t_cw_packed: u64,
     /// `leaf_cw[slot * L + m]`.
     pub leaf_cw: Vec<u64>,
 }
 
 impl VdpfKey {
     pub fn key_bytes(domain_bits: usize, payload_len: usize) -> usize {
-        20 + 16 * (domain_bits - VDPF_LEAF_BITS) + 8 * VDPF_LEAF_SLOTS * payload_len
+        24 + 16 * (domain_bits - VDPF_LEAF_BITS) + 8 * VDPF_LEAF_SLOTS * payload_len
+    }
+
+    /// Control-bit corrections `(left, right)` of tree level `lvl`.
+    #[inline(always)]
+    pub fn t_cw(&self, lvl: usize) -> (bool, bool) {
+        (((self.t_cw_packed >> (2 * lvl)) & 1) != 0, ((self.t_cw_packed >> (2 * lvl + 1)) & 1) != 0)
     }
 
     /// Correction words only (identical in both parties' keys): what the dealer sends to both evaluators.
     pub fn cw_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(4 + 16 * self.s_cw.len() + 8 * self.leaf_cw.len());
+        let mut out = Vec::with_capacity(8 + 16 * self.s_cw.len() + 8 * self.leaf_cw.len());
         out.extend_from_slice(&self.t_cw_packed.to_le_bytes());
         for cw in &self.s_cw {
             out.extend_from_slice(cw);
@@ -362,14 +374,23 @@ impl VdpfKey {
         out
     }
 
-    /// Rebuild a key from a root seed and the dealer's correction words.
+    /// Rebuild a key from a root seed and the dealer's correction words. Refuses a domain outside
+    /// `[3, VDPF_MAX_DOMAIN_BITS]`, a party other than 0 or 1, an empty payload, a length that does not match the
+    /// shape, control-bit corrections set beyond the tree's depth, a root seed with its control bit set, and a
+    /// leaf word that is not a canonical `Fp61` element.
     pub fn from_cw_bytes(domain_bits: usize, payload_len: usize, party: u8, root_seed: [u8; 16], cw: &[u8]) -> Option<Self> {
-        let depth = domain_bits.checked_sub(VDPF_LEAF_BITS)?;
-        if cw.len() != 4 + 16 * depth + 8 * VDPF_LEAF_SLOTS * payload_len {
+        if !(VDPF_LEAF_BITS..=VDPF_MAX_DOMAIN_BITS).contains(&domain_bits) || party > 1 || payload_len == 0 || root_seed[0] & 1 != 0 {
             return None;
         }
-        let t_cw_packed = u32::from_le_bytes(cw[0..4].try_into().ok()?);
-        let mut off = 4;
+        let depth = domain_bits - VDPF_LEAF_BITS;
+        if cw.len() != 8 + 16 * depth + 8 * VDPF_LEAF_SLOTS * payload_len {
+            return None;
+        }
+        let t_cw_packed = u64::from_le_bytes(cw[0..8].try_into().ok()?);
+        if t_cw_packed.checked_shr(2 * depth as u32).unwrap_or(0) != 0 {
+            return None;
+        }
+        let mut off = 8;
         let mut s_cw = Vec::with_capacity(depth);
         for _ in 0..depth {
             s_cw.push(cw[off..off + 16].try_into().ok()?);
@@ -390,7 +411,7 @@ impl VdpfKey {
 
 /// Dealer: keys for `beta * [x == alpha]` on `x in [0, 2^domain_bits)`. Root seeds have their low bit cleared.
 pub fn vdpf_gen(g: &AesGgm, domain_bits: usize, alpha: usize, beta: &[u64], seed0: [u8; 16], seed1: [u8; 16]) -> (VdpfKey, VdpfKey) {
-    assert!((VDPF_LEAF_BITS..=20).contains(&domain_bits));
+    assert!((VDPF_LEAF_BITS..=VDPF_MAX_DOMAIN_BITS).contains(&domain_bits));
     assert!(alpha < (1usize << domain_bits));
     assert!(!beta.is_empty() && beta.iter().all(|&b| b < P61));
     let l = beta.len();
@@ -399,14 +420,14 @@ pub fn vdpf_gen(g: &AesGgm, domain_bits: usize, alpha: usize, beta: &[u64], seed
     let (r1, _) = split_t(seed1);
     let (mut s0, mut s1, mut t0, mut t1) = (r0, r1, false, true);
     let mut s_cw = Vec::with_capacity(depth);
-    let mut t_cw_packed = 0u32;
+    let mut t_cw_packed = 0u64;
     for lvl in 0..depth {
         let bit = ((alpha >> (domain_bits - 1 - lvl)) & 1) == 1;
         let (s0l, t0l, s0r, t0r) = g.children(&s0);
         let (s1l, t1l, s1r, t1r) = g.children(&s1);
         let cw_s = if bit { xor16(&s0l, &s1l) } else { xor16(&s0r, &s1r) };
         let (cw_tl, cw_tr) = (t0l ^ t1l ^ bit ^ true, t0r ^ t1r ^ bit);
-        t_cw_packed |= ((cw_tl as u32) << (2 * lvl)) | ((cw_tr as u32) << (2 * lvl + 1));
+        t_cw_packed |= ((cw_tl as u64) << (2 * lvl)) | ((cw_tr as u64) << (2 * lvl + 1));
         s_cw.push(cw_s);
         let (mut k0s, mut k0t) = if bit { (s0r, t0r) } else { (s0l, t0l) };
         let (mut k1s, mut k1t) = if bit { (s1r, t1r) } else { (s1l, t1l) };
@@ -464,17 +485,42 @@ impl VdpfScratch {
 
 /// Full-domain evaluation. Output layout is component-major: `out[m * 2^domain_bits + x]`.
 pub fn vdpf_eval_full_into(g: &AesGgm, key: &VdpfKey, out: &mut [u64], sc: &mut VdpfScratch) {
+    vdpf_eval_subtree_into(g, key, key.domain_bits - VDPF_LEAF_BITS, 0, out, sc);
+}
+
+/// Evaluation on one aligned block of the domain: the `2^(sub_depth + 3)` points
+/// `x = node * 2^(sub_depth + 3) + j`, `j < 2^(sub_depth + 3)`, which are the leaves under tree node `node` at
+/// level `depth - sub_depth`. The path from the root to that node costs two AES calls per level; the block then
+/// costs what a full evaluation of a `sub_depth + 3`-bit domain costs. Output is component-major over the block:
+/// `out[m * 2^(sub_depth + 3) + j]`.
+pub fn vdpf_eval_subtree_into(g: &AesGgm, key: &VdpfKey, sub_depth: usize, node: usize, out: &mut [u64], sc: &mut VdpfScratch) {
     let depth = key.domain_bits - VDPF_LEAF_BITS;
-    let (leaves, dom, l) = (1usize << depth, 1usize << key.domain_bits, key.payload_len);
-    assert_eq!(out.len(), dom * l);
+    assert!(sub_depth <= depth, "sub_depth {sub_depth} exceeds tree depth {depth}");
+    let top = depth - sub_depth;
+    assert!(top >= usize::BITS as usize || node >> top == 0, "node {node} is not on level {top}");
+    let (leaves, span, l) = (1usize << sub_depth, 1usize << (sub_depth + VDPF_LEAF_BITS), key.payload_len);
+    assert_eq!(out.len(), span * l);
     let VdpfScratch { seeds, ts, nl, nr, tmp, blk, words } = sc;
+    // Walk the root-to-node path, one seed at a time.
+    let (mut s, mut t) = (key.root_seed, key.party == 1);
+    for lvl in 0..top {
+        let bit = (node >> (top - 1 - lvl)) & 1 == 1;
+        let (sl, tl, sr, tr) = g.children(&s);
+        let (mut cs, mut ct) = if bit { (sr, tr) } else { (sl, tl) };
+        if t {
+            let (cwl, cwr) = key.t_cw(lvl);
+            cs = xor16(&cs, &key.s_cw[lvl]);
+            ct ^= if bit { cwr } else { cwl };
+        }
+        s = cs;
+        t = ct;
+    }
     seeds.clear();
-    seeds.push(key.root_seed);
+    seeds.push(s);
     ts.clear();
-    ts.push(key.party == 1);
-    for lvl in 0..depth {
-        let cwl = ((key.t_cw_packed >> (2 * lvl)) & 1) != 0;
-        let cwr = ((key.t_cw_packed >> (2 * lvl + 1)) & 1) != 0;
+    ts.push(t);
+    for lvl in top..depth {
+        let (cwl, cwr) = key.t_cw(lvl);
         let cws = &key.s_cw[lvl];
         g.expand(seeds, nl, nr, tmp);
         let len = seeds.len();
@@ -525,7 +571,7 @@ pub fn vdpf_eval_full_into(g: &AesGgm, key: &VdpfKey, out: &mut [u64], sc: &mut 
                 if t {
                     v = fp61_add(v, key.leaf_cw[idx]);
                 }
-                out[m * dom + x] = if is_p1 { fp61_sub(0, v) } else { v };
+                out[m * span + x] = if is_p1 { fp61_sub(0, v) } else { v };
             }
         }
     }
@@ -594,5 +640,96 @@ mod tests {
                 assert_eq!(k0b, k0);
             }
         }
+    }
+
+    fn recon(g: &AesGgm, k0: &VdpfKey, k1: &VdpfKey, sub_depth: usize, node: usize) -> Vec<u64> {
+        let span = (1usize << (sub_depth + VDPF_LEAF_BITS)) * k0.payload_len;
+        let (mut o0, mut o1) = (vec![0u64; span], vec![0u64; span]);
+        let mut sc = VdpfScratch::new();
+        vdpf_eval_subtree_into(g, k0, sub_depth, node, &mut o0, &mut sc);
+        vdpf_eval_subtree_into(g, k1, sub_depth, node, &mut o1, &mut sc);
+        o0.iter().zip(&o1).map(|(&a, &b)| fp61_add(a, b)).collect()
+    }
+
+    /// The case that failed with 32-bit control-bit packing: at 20 bits every one of the 2^20 slots was wrong.
+    #[test]
+    fn vdpf_full_domain_20_reconstructs_every_slot() {
+        let g = AesGgm::new();
+        let (bits, alpha, beta) = (20usize, 748_983usize, 0x0123_4567_89ab_cdefu64 % P61);
+        let (k0, k1) = vdpf_gen(&g, bits, alpha, &[beta], [7; 16], [9; 16]);
+        let (o0, o1) = (vdpf_eval_full(&g, &k0), vdpf_eval_full(&g, &k1));
+        let wrong = (0..1usize << bits).filter(|&x| fp61_add(o0[x], o1[x]) != if x == alpha { beta } else { 0 }).count();
+        assert_eq!(wrong, 0);
+    }
+
+    /// Every domain size up to the maximum: the block holding `alpha`, its neighbour block and the block at the
+    /// far end of the domain reconstruct `beta * [x == alpha]`.
+    #[test]
+    fn vdpf_subtree_reconstructs_at_every_domain_up_to_max() {
+        let g = AesGgm::new();
+        let beta = [fp61_reduce128(0xdead_beef_u128 << 70), 5];
+        for bits in VDPF_LEAF_BITS..=VDPF_MAX_DOMAIN_BITS {
+            let depth = bits - VDPF_LEAF_BITS;
+            let sub = depth.min(4);
+            let block = 1usize << (sub + VDPF_LEAF_BITS);
+            let last = (1usize << bits) - 1;
+            for alpha in [0usize, last, (0x9e37_79b9_7f4a_7c15usize >> 7) & last] {
+                let (k0, k1) = vdpf_gen(&g, bits, alpha, &beta, [bits as u8 ^ 0x5a; 16], [alpha as u8 ^ 0x33; 16]);
+                let home = alpha / block;
+                let nodes = (1usize << (depth - sub)) - 1;
+                for node in [home, home ^ 1, nodes - home] {
+                    if node > nodes {
+                        continue;
+                    }
+                    let r = recon(&g, &k0, &k1, sub, node);
+                    for m in 0..beta.len() {
+                        for j in 0..block {
+                            let x = node * block + j;
+                            let want = if x == alpha { beta[m] } else { 0 };
+                            assert_eq!(r[m * block + j], want, "bits {bits} alpha {alpha} node {node} m {m} j {j}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vdpf_subtree_blocks_concatenate_to_full_evaluation() {
+        let g = AesGgm::new();
+        let (k0, _) = vdpf_gen(&g, 12, 3001, &[11, 12, 13], [1; 16], [2; 16]);
+        let full = vdpf_eval_full(&g, &k0);
+        let (dom, sub) = (1usize << 12, 4usize);
+        let block = 1usize << (sub + VDPF_LEAF_BITS);
+        let mut sc = VdpfScratch::new();
+        let mut o = vec![0u64; block * 3];
+        for node in 0..dom / block {
+            vdpf_eval_subtree_into(&g, &k0, sub, node, &mut o, &mut sc);
+            for m in 0..3 {
+                assert_eq!(&o[m * block..(m + 1) * block], &full[m * dom + node * block..m * dom + (node + 1) * block]);
+            }
+        }
+    }
+
+    #[test]
+    fn from_cw_bytes_refuses_control_bit_correction_beyond_depth() {
+        let g = AesGgm::new();
+        let (k0, _) = vdpf_gen(&g, 10, 77, &[4], [3; 16], [4; 16]);
+        let mut cw = k0.cw_bytes();
+        assert!(VdpfKey::from_cw_bytes(10, 1, 0, k0.root_seed, &cw).is_some());
+        cw[1] |= 1 << 6; // bit 14 = 2 * depth(7)
+        assert!(VdpfKey::from_cw_bytes(10, 1, 0, k0.root_seed, &cw).is_none());
+    }
+
+    #[test]
+    fn from_cw_bytes_refuses_key_for_wrong_domain() {
+        let g = AesGgm::new();
+        let (k0, _) = vdpf_gen(&g, 10, 77, &[4], [3; 16], [4; 16]);
+        let cw = k0.cw_bytes();
+        for bits in [9usize, 11, 2, VDPF_MAX_DOMAIN_BITS + 1] {
+            assert!(VdpfKey::from_cw_bytes(bits, 1, 0, k0.root_seed, &cw).is_none(), "bits {bits}");
+        }
+        assert!(VdpfKey::from_cw_bytes(10, 2, 0, k0.root_seed, &cw).is_none());
+        assert!(VdpfKey::from_cw_bytes(10, 1, 2, k0.root_seed, &cw).is_none());
     }
 }
