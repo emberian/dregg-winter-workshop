@@ -671,23 +671,25 @@ mod tests {
     }
 
     /// Two claims on one region are accepted only with full joint rank: at two random points of a
-    /// 9-variable span (512 vectors) they reach 640; at the same point twice they reach 320.
+    /// 10-variable span (1024 vectors) they reach 640; at the same point twice they reach 320; on
+    /// a 9-variable span (512 vectors) two claims cannot reach 640.
     #[test]
     fn two_claims_on_one_region_need_joint_rank() {
         let mut rng = XofRng::from_seed([8; 32]);
-        let mut at = |p: &[BinExt]| {
-            let mut v: Vec<BinExt> = (0..9).map(|_| ext(&mut rng)).collect();
-            v.extend_from_slice(p);
+        let mut at = |span: usize| {
+            let mut v: Vec<BinExt> = (0..span).map(|_| ext(&mut rng)).collect();
+            v.push(BinExt::basis(4));
             v.push(BinExt::ZERO);
             v
         };
-        let tail = [BinExt::basis(4), BinExt::ZERO];
-        let (p1, p2) = (at(&tail), at(&tail));
-        assert_eq!(check_regions::<()>(&[claim(p1.clone(), 9, 0..9)], &[claim(p2, 9, 0..9)]), Ok(()));
+        let (p1, p2) = (at(10), at(10));
+        assert_eq!(check_regions::<()>(&[claim(p1.clone(), 10, 0..10)], &[claim(p2, 10, 0..10)]), Ok(()));
         assert_eq!(
-            check_regions::<()>(&[claim(p1.clone(), 9, 0..9)], &[claim(p1, 9, 0..9)]),
+            check_regions::<()>(&[claim(p1.clone(), 10, 0..10)], &[claim(p1, 10, 0..10)]),
             Err(ZkSpineError::BlindingReused)
         );
+        let (q1, q2) = (at(9), at(9));
+        assert_eq!(check_regions::<()>(&[claim(q1, 9, 0..9)], &[claim(q2, 9, 0..9)]), Err(ZkSpineError::BlindingReused));
     }
 
     /// Two claims with disjoint regions where the second weighs the first's region: claim `a`
