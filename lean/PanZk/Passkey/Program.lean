@@ -249,8 +249,8 @@ def wordsN (bs : List UInt8) (n : Nat) : List Word := (bytesWords (bs ++ List.re
 /-- The program's input state for `st` with the given responses: public words, zeros, the
 responses at their variables. -/
 def inputVars (sh : Shape) (st : Statement) (base : Word) (resp : List Word) : List Word :=
-  let pub : List Word := [base] ++ wordsN (sha256 st.rpId) 4 ++ wordsN st.keyCommitment 4 ++
-    [BitVec.ofNat 64 st.storedSignCount, if st.requireUV then 1 else 0, 0] ++
+  let pub : List Word := [base] ++ wordsN (sha256 st.rpId) 4 ++ wordsN st.keyCommitment.toList 4 ++
+    [BitVec.ofNat 64 st.storedSignCount.toNat, if st.requireUV then 1 else 0, 0] ++
     wordsN (limitedExpected st.challenge st.origin) sh.pw
   pub ++ List.replicate (sh.firstResp - pub.length) 0 ++ resp
 
