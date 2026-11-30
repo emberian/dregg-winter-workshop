@@ -93,12 +93,13 @@ One `2^25` zero-knowledge opening (the ML-DSA-65 size), calculator bound (KiB):
 | Johnson-linear, rate 1/4 (2x codeword) | 5,3,2,2,2,4 | 285,94,70,62,56,51 | 634.1 |
 
 Whole ML-DSA-65 proof, estimated from these and the measured breakdown (3,656,296 today; the
-pair rows add back the rate doubling of `G`, about 8% more queries in its rounds):
+pair rows add back the rate doubling of `G`, about 8% more queries in its rounds; the unique-decoding
+pair row is from the measured `2^25` pair):
 
 | change | assumption it adds | ML-DSA-65 |
 |---|---|---|
 | fold plan at the same domain | none | ~3.3 MB |
-| shared-rounds pair opening (section 4) | none | ~2.4 MB |
+| shared-rounds pair opening (section 4), measured at `2^25` | none | ~2.57 MB |
 | Johnson-linear, same domain, two openings | DKT26 (machine-checked) | ~1.8 MB |
 | Johnson-linear and the pair opening | DKT26 | ~1.45 MB |
 
@@ -143,7 +144,17 @@ Measured (`pair_bench`, two zero-knowledge tables, the shipped plan):
 | n | regime | two single openings | pair | ratio | prove | verify |
 |---|---|---|---|---|---|---|
 | 14 | UD (laptop) | 848,830 | 598,254 | 0.705 | 40.8 -> 30.2 ms | 10.7 -> 8.3 ms |
-| 22, 25 | UD, JL | box run pending | | | | |
+| 22 | UD | 2,822,294 | 1,861,896 | 0.660 | 39.3 -> 11.5 s | 52.8 -> 31.6 ms |
+| 22 | JL | 1,388,854 | 1,138,146 | 0.819 | 30.9 -> 13.6 s | 38.7 -> 36.9 ms |
+| 25 | UD | 3,547,464 | 2,467,686 | 0.696 | 86.8 -> 52.2 s | 64.5 -> 48.2 ms |
+| 25 | JL | the fixed-fold Johnson-linear schedule is infeasible at `2^25` (round 4); needs the other plan | | | | |
+
+hbox at `d7d2bea`, release, `-C target-cpu=native`, peak RSS 5.8 GB for the `2^25` run (both
+ways). Prove times are commit plus open, with the box at load 27 to 42 (other lanes), so they are
+indicative only; the byte counts are exact. With the pair in place of ML-DSA-65's two openings
+(3,557,314 bytes), the proof would be about 2.57 MB instead of 3.66 (-30%), under the proven
+unique-decoding regime with no new assumption. Under Johnson-linear the pair saves less
+(0.82 at `2^22`), because Johnson-linear rounds after the first are already small.
 
 ## 5. Open
 
@@ -152,6 +163,10 @@ Measured (`pair_bench`, two zero-knowledge tables, the shipped plan):
   commit `psi` at fewer variables and need a padded or unequal-size pair.
 - `PairProof` has `to_bytes` and no decoder.
 - The pair's soundness is a calculator, like the single schedule's; ACFY24 Thm 5.2 is not
-  mechanized for either.
+  mechanized for either. Reviews (Devin, Grok) found no hole in `verify_pair`'s transcript or
+  constraints; they flagged that `PairSchedule` keeps the single calculator's `Combine` term for
+  `G` (`2^16` claims, an overcharge) and that `add_shift_terms` allocates two half-size scratch
+  buffers (~160 MiB at `2^25`).
+- No tooth yet for the `b = 0` half (the code path is the same as `b = 1`'s).
 - The Lean concrete-security transcription of Johnson-linear (finding 2), and the `is_proven`
   decision (finding 3).
