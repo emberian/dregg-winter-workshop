@@ -88,11 +88,10 @@ fn amdahl_and_leaf(log_n: usize) {
     });
     let total = c_ms + p_ms;
     println!(
-        "amdahl 2^{log_n} (d0={} d1={} d2={}): commit_fp {c_ms:.1} ms = decompose {d_ms:.1} + leaf Ajtai {l_ms:.1} + rest {:.1}; prove_open {p_ms:.1} ms | leaf share {:.1}% of commit+prove, gain with a free leaf {:.3}x; with a free commit {:.3}x",
+        "amdahl 2^{log_n} (d0={} d1={} d2={}): commit_fp {c_ms:.1} ms (separately timed: decompose {d_ms:.1}, leaf Ajtai {l_ms:.1}); prove_open {p_ms:.1} ms | leaf share {:.1}% of commit+prove, gain with a free leaf {:.3}x; with a free commit {:.3}x",
         params.shape.d0,
         params.shape.d1,
         params.shape.d2,
-        c_ms - d_ms - l_ms,
         100.0 * l_ms / total,
         total / (total - l_ms),
         total / p_ms
