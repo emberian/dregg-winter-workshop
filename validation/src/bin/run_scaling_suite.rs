@@ -206,10 +206,10 @@ fn network(threads: usize, rtt: usize, b: usize, reps: usize) -> io::Result<()> 
     });
     let mut queries = vec![];
     let mut expected = vec![];
-    let mut s_conjs = vec![];
+    let mut secrets = vec![];
     let mut matrices = vec![];
     for head in 0..h {
-        let (s_slots, s_conj) = sample_subring_secret(d, &mut rng);
+        let (s_slots, secret) = sample_subring_secret(d, &mut rng);
         let w = (0..d * d)
             .map(|i| ((i * 71 + i / d + head) % 17) as i64 - 8)
             .collect::<Vec<_>>();
@@ -219,7 +219,7 @@ fn network(threads: usize, rtt: usize, b: usize, reps: usize) -> io::Result<()> 
         {
             out.extend_from_slice(&parts[2 * nsec..]);
         }
-        s_conjs.push(s_conj);
+        secrets.push(secret);
         matrices.push(w);
     }
     for user in 0..b {
@@ -227,7 +227,7 @@ fn network(threads: usize, rtt: usize, b: usize, reps: usize) -> io::Result<()> 
             let query = (0..d)
                 .map(|i| ((user + i * 11 + i / 9 + head) % 13) as i64 - 6)
                 .collect::<Vec<_>>();
-            let (bb, aa) = connector(&s_conjs[head], d, &query, &mut rng);
+            let (bb, aa) = secrets[head].connector(&query, &mut rng)?;
             queries.extend(bb.iter().chain(&aa).flat_map(|v| v.words()));
             expected.extend(matrices[head].chunks_exact(d).map(|w| {
                 w.iter()
@@ -377,11 +377,11 @@ fn gdn(mode_name: &str, d: usize, h: usize, t_epoch: usize, threads: usize, reps
         ]
     });
 
-    let mut s_conjs = Vec::with_capacity(h);
+    let mut secrets = Vec::with_capacity(h);
     let mut clear_states = Vec::with_capacity(h);
     let mut epoch_starts: Vec<Vec<u64>> = Vec::with_capacity(h);
     for head in 0..h {
-        let (s_slots, s_conj) = sample_subring_secret(d, &mut rng);
+        let (s_slots, secret) = sample_subring_secret(d, &mut rng);
         let w: Vec<i64> = (0..d * d)
             .map(|i| ((i * 37 + head) % 9) as i64 - 4)
             .collect();
@@ -391,7 +391,7 @@ fn gdn(mode_name: &str, d: usize, h: usize, t_epoch: usize, threads: usize, reps
         {
             out.extend_from_slice(&parts);
         }
-        s_conjs.push(s_conj);
+        secrets.push(secret);
         epoch_starts.push(w.iter().map(|&x| x.rem_euclid(P as i64) as u64).collect());
         clear_states.push(w);
     }
@@ -436,8 +436,8 @@ fn gdn(mode_name: &str, d: usize, h: usize, t_epoch: usize, threads: usize, reps
                 epoch_inputs[head].k.extend(field(&k_vec));
                 epoch_inputs[head].q.extend(field(&q_vec));
             }
-            let (bk, ak) = connector(&s_conjs[head], d, &k_vec, &mut rng);
-            let (bq, aq) = connector(&s_conjs[head], d, &q_vec, &mut rng);
+            let (bk, ak) = secrets[head].connector(&k_vec, &mut rng)?;
+            let (bq, aq) = secrets[head].connector(&q_vec, &mut rng)?;
             ct_k_all.extend(bk.iter().chain(&ak).flat_map(|v| v.words()));
             ct_q_all.extend(bq.iter().chain(&aq).flat_map(|v| v.words()));
 

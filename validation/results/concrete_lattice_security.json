@@ -15,8 +15,6 @@
   },
   "findings": [
     "hfhss_tmhss_c127_n2304_q2^27p61: best lattice attack (dual) costs 2^53.1 Core-SVP classical (< 128)",
-    "hfhss_tmhss_c127_n2304_q2^27p61: Arora-Ge linearisation over |supp(e)| = 3 costs 2^73.3 (omega = 2.37) given 2^30.9 known-plaintext samples under one secret",
-    "hfhss_tmhss_c127_n4608_q2^27p61: Arora-Ge linearisation over |supp(e)| = 3 costs 2^80.4 (omega = 2.37) given 2^33.9 known-plaintext samples under one secret",
     "darkpouw_tier1_pt6_n2304_joint: CKS26 IND-CPA-D imperfect-scaling bias nonzero under threshold decryption (q mod Delta = 297283)",
     "darkpouw_tier1_pt6_n2304_one_corrupt: Arora-Ge linearisation over |supp(e)| = 5 costs 2^116.0 (omega = 2.37) given 2^49.0 known-plaintext samples under one secret",
     "darkpouw_tier1_pt6_n2304_one_corrupt: CKS26 IND-CPA-D imperfect-scaling bias nonzero under threshold decryption (q mod Delta = 297283)",
@@ -24,20 +22,14 @@
     "darkpouw_tier1_pt6_n2304_two_corrupt: Arora-Ge linearisation over |supp(e)| = 3 costs 2^73.3 (omega = 2.37) given 2^30.9 known-plaintext samples under one secret",
     "darkpouw_tier1_pt6_n2304_two_corrupt: CKS26 IND-CPA-D imperfect-scaling bias nonzero under threshold decryption (q mod Delta = 297283)",
     "darkpouw_compact_mlwe_pt6_n2304_joint: CKS26 IND-CPA-D imperfect-scaling bias nonzero under threshold decryption (q mod Delta = 297283)",
-    "darkpouw_compact_mlwe_pt6_n2304_one_corrupt: Arora-Ge linearisation over |supp(e)| = 5 costs 2^116.0 (omega = 2.37) given 2^49.0 known-plaintext samples under one secret",
     "darkpouw_compact_mlwe_pt6_n2304_one_corrupt: CKS26 IND-CPA-D imperfect-scaling bias nonzero under threshold decryption (q mod Delta = 297283)",
     "darkpouw_compact_mlwe_pt6_n2304_two_corrupt: best lattice attack (hybrid_ordered_dual) costs 2^125.9 Core-SVP classical (< 128)",
-    "darkpouw_compact_mlwe_pt6_n2304_two_corrupt: Arora-Ge linearisation over |supp(e)| = 3 costs 2^73.3 (omega = 2.37) given 2^30.9 known-plaintext samples under one secret",
     "darkpouw_compact_mlwe_pt6_n2304_two_corrupt: CKS26 IND-CPA-D imperfect-scaling bias nonzero under threshold decryption (q mod Delta = 297283)",
     "darkpouw_compact_mlwe_pt6_n2560_joint: CKS26 IND-CPA-D imperfect-scaling bias nonzero under threshold decryption (q mod Delta = 297283)",
-    "darkpouw_compact_mlwe_pt6_n2560_one_corrupt: Arora-Ge linearisation over |supp(e)| = 5 costs 2^117.8 (omega = 2.37) given 2^49.7 known-plaintext samples under one secret",
     "darkpouw_compact_mlwe_pt6_n2560_one_corrupt: CKS26 IND-CPA-D imperfect-scaling bias nonzero under threshold decryption (q mod Delta = 297283)",
-    "darkpouw_compact_mlwe_pt6_n2560_two_corrupt: Arora-Ge linearisation over |supp(e)| = 3 costs 2^74.4 (omega = 2.37) given 2^31.4 known-plaintext samples under one secret",
     "darkpouw_compact_mlwe_pt6_n2560_two_corrupt: CKS26 IND-CPA-D imperfect-scaling bias nonzero under threshold decryption (q mod Delta = 297283)",
     "darkpouw_bonsai_q5_n2048_joint: CKS26 IND-CPA-D imperfect-scaling bias nonzero under threshold decryption (q mod Delta = 107553)",
-    "darkpouw_bonsai_q5_n2048_one_corrupt: Arora-Ge linearisation over |supp(e)| = 5 costs 2^114.0 (omega = 2.37) given 2^48.1 known-plaintext samples under one secret",
     "darkpouw_bonsai_q5_n2048_one_corrupt: CKS26 IND-CPA-D imperfect-scaling bias nonzero under threshold decryption (q mod Delta = 107553)",
-    "darkpouw_bonsai_q5_n2048_two_corrupt: Arora-Ge linearisation over |supp(e)| = 3 costs 2^72.1 (omega = 2.37) given 2^30.4 known-plaintext samples under one secret",
     "darkpouw_bonsai_q5_n2048_two_corrupt: CKS26 IND-CPA-D imperfect-scaling bias nonzero under threshold decryption (q mod Delta = 107553)"
   ],
   "parameter_sets": [
@@ -139,8 +131,13 @@
         "degree": 3,
         "log2_monomials": 30.92856762093001,
         "log2_samples_needed": 30.92856762093001,
-        "bits_omega_2_37": 73.30070526160412,
-        "bits_omega_2_81": 86.81648931195053
+        "bits_omega_2_37": 231.4540599232348,
+        "bits_omega_2_81": 274.1314540947342,
+        "sample_cap": 16777216,
+        "xl": {
+          "degree": 11,
+          "log2_monomials": 97.65994089587966
+        }
       },
       "henbane_2026_1460": {
         "applicable": true,
@@ -173,7 +170,7 @@
         "arora_ge_samples_log2": 30.92856762093001,
         "meets_128_classical_lattice": false
       },
-      "seconds": 8.988579988479614
+      "seconds": 8.376255989074707
     },
     {
       "name": "hfhss_tmhss_c127_n4608_q2^27p61",
@@ -273,8 +270,13 @@
         "degree": 3,
         "log2_monomials": 33.926690537337,
         "log2_samples_needed": 33.926690537337,
-        "bits_omega_2_37": 80.4062565734887,
-        "bits_omega_2_81": 95.23222033830497
+        "bits_omega_2_37": 432.2566369502822,
+        "bits_omega_2_81": 511.95965397444814,
+        "sample_cap": 16777216,
+        "xl": {
+          "degree": 20,
+          "log2_monomials": 182.38676664568868
+        }
       },
       "henbane_2026_1460": {
         "applicable": true,
@@ -298,8 +300,8 @@
         "divisible": true
       },
       "summary": {
-        "best_attack": "arora_ge_omega_2_37",
-        "classical_bits": 80.4062565734887,
+        "best_attack": "hybrid_ordered_dual",
+        "classical_bits": 146.5943609119508,
         "best_lattice_attack": "hybrid_ordered_dual",
         "lattice_classical_bits": 146.5943609119508,
         "lattice_quantum_bits_primal": 131.07,
@@ -307,7 +309,7 @@
         "arora_ge_samples_log2": 33.926690537337,
         "meets_128_classical_lattice": true
       },
-      "seconds": 14.090705871582031
+      "seconds": 10.846987009048462
     },
     {
       "name": "darkpouw_tier1_pt6_n2304_joint",
@@ -412,7 +414,9 @@
         "log2_monomials": 65.90778075045783,
         "log2_samples_needed": 65.90778075045783,
         "bits_omega_2_37": 156.20144037858506,
-        "bits_omega_2_81": 185.00314056653514
+        "bits_omega_2_81": 185.00314056653514,
+        "sample_cap": null,
+        "xl": null
       },
       "henbane_2026_1460": {
         "applicable": true,
@@ -447,7 +451,7 @@
         "arora_ge_samples_log2": 65.90778075045783,
         "meets_128_classical_lattice": true
       },
-      "seconds": 7.46890926361084
+      "seconds": 5.803664207458496
     },
     {
       "name": "darkpouw_tier1_pt6_n2304_one_corrupt",
@@ -550,7 +554,9 @@
         "log2_monomials": 48.95211949246648,
         "log2_samples_needed": 48.95211949246648,
         "bits_omega_2_37": 116.01652319714556,
-        "bits_omega_2_81": 137.4085994153534
+        "bits_omega_2_81": 137.4085994153534,
+        "sample_cap": null,
+        "xl": null
       },
       "henbane_2026_1460": {
         "applicable": true,
@@ -585,7 +591,7 @@
         "arora_ge_samples_log2": 48.95211949246648,
         "meets_128_classical_lattice": true
       },
-      "seconds": 4.553374290466309
+      "seconds": 3.4752557277679443
     },
     {
       "name": "darkpouw_tier1_pt6_n2304_two_corrupt",
@@ -686,7 +692,9 @@
         "log2_monomials": 30.92856762093001,
         "log2_samples_needed": 30.92856762093001,
         "bits_omega_2_37": 73.30070526160412,
-        "bits_omega_2_81": 86.81648931195053
+        "bits_omega_2_81": 86.81648931195053,
+        "sample_cap": null,
+        "xl": null
       },
       "henbane_2026_1460": {
         "applicable": true,
@@ -721,7 +729,7 @@
         "arora_ge_samples_log2": 30.92856762093001,
         "meets_128_classical_lattice": false
       },
-      "seconds": 6.219533205032349
+      "seconds": 3.3763539791107178
     },
     {
       "name": "darkpouw_tier2_ringfhe_n4608_p61",
@@ -822,7 +830,9 @@
         "log2_monomials": 348.266851723621,
         "log2_samples_needed": 348.266851723621,
         "bits_omega_2_37": 825.3924385849818,
-        "bits_omega_2_81": 977.5850527882042
+        "bits_omega_2_81": 977.5850527882042,
+        "sample_cap": null,
+        "xl": null
       },
       "henbane_2026_1460": {
         "applicable": true,
@@ -856,7 +866,7 @@
         "arora_ge_samples_log2": 348.266851723621,
         "meets_128_classical_lattice": true
       },
-      "seconds": 10.90487790107727
+      "seconds": 7.3275487422943115
     },
     {
       "name": "ternary_bonsai_4plane_n2304",
@@ -957,7 +967,9 @@
         "log2_monomials": 65.90778075045783,
         "log2_samples_needed": 65.90778075045783,
         "bits_omega_2_37": 156.20144037858506,
-        "bits_omega_2_81": 185.00314056653514
+        "bits_omega_2_81": 185.00314056653514,
+        "sample_cap": null,
+        "xl": null
       },
       "henbane_2026_1460": {
         "applicable": true,
@@ -991,7 +1003,7 @@
         "arora_ge_samples_log2": 65.90778075045783,
         "meets_128_classical_lattice": true
       },
-      "seconds": 7.907787084579468
+      "seconds": 4.813086032867432
     },
     {
       "name": "darkpouw_compact_mlwe_pt6_n2304_joint",
@@ -1095,8 +1107,13 @@
         "degree": 7,
         "log2_monomials": 65.90778075045783,
         "log2_samples_needed": 65.90778075045783,
-        "bits_omega_2_37": 156.20144037858506,
-        "bits_omega_2_81": 185.00314056653514
+        "bits_omega_2_37": 5033.847255156997,
+        "bits_omega_2_81": 5962.0292173948055,
+        "sample_cap": 65536,
+        "xl": {
+          "degree": 598,
+          "log2_monomials": 2123.986183610547
+        }
       },
       "henbane_2026_1460": {
         "applicable": false,
@@ -1122,7 +1139,7 @@
         "arora_ge_samples_log2": 65.90778075045783,
         "meets_128_classical_lattice": true
       },
-      "seconds": 7.040135860443115
+      "seconds": 4.528976917266846
     },
     {
       "name": "darkpouw_compact_mlwe_pt6_n2304_one_corrupt",
@@ -1224,8 +1241,13 @@
         "degree": 5,
         "log2_monomials": 48.95211949246648,
         "log2_samples_needed": 48.95211949246648,
-        "bits_omega_2_37": 116.01652319714556,
-        "bits_omega_2_81": 137.4085994153534
+        "bits_omega_2_37": 3048.798560837076,
+        "bits_omega_2_81": 3610.960995894376,
+        "sample_cap": 65536,
+        "xl": {
+          "degree": 284,
+          "log2_monomials": 1286.4128948679645
+        }
       },
       "henbane_2026_1460": {
         "applicable": false,
@@ -1242,8 +1264,8 @@
         "flag": "IND-CPA-D imperfect-scaling bias nonzero under threshold decryption"
       },
       "summary": {
-        "best_attack": "arora_ge_omega_2_37",
-        "classical_bits": 116.01652319714556,
+        "best_attack": "hybrid_ordered_dual",
+        "classical_bits": 130.07138238155767,
         "best_lattice_attack": "hybrid_ordered_dual",
         "lattice_classical_bits": 130.07138238155767,
         "lattice_quantum_bits_primal": 116.678,
@@ -1251,7 +1273,7 @@
         "arora_ge_samples_log2": 48.95211949246648,
         "meets_128_classical_lattice": true
       },
-      "seconds": 5.597815990447998
+      "seconds": 3.4287688732147217
     },
     {
       "name": "darkpouw_compact_mlwe_pt6_n2304_two_corrupt",
@@ -1351,8 +1373,13 @@
         "degree": 3,
         "log2_monomials": 30.92856762093001,
         "log2_samples_needed": 30.92856762093001,
-        "bits_omega_2_37": 73.30070526160412,
-        "bits_omega_2_81": 86.81648931195053
+        "bits_omega_2_37": 946.1005874084907,
+        "bits_omega_2_81": 1120.5503581669338,
+        "sample_cap": 65536,
+        "xl": {
+          "degree": 60,
+          "log2_monomials": 399.19856008797075
+        }
       },
       "henbane_2026_1460": {
         "applicable": false,
@@ -1369,8 +1396,8 @@
         "flag": "IND-CPA-D imperfect-scaling bias nonzero under threshold decryption"
       },
       "summary": {
-        "best_attack": "arora_ge_omega_2_37",
-        "classical_bits": 73.30070526160412,
+        "best_attack": "hybrid_ordered_dual",
+        "classical_bits": 125.94990578392523,
         "best_lattice_attack": "hybrid_ordered_dual",
         "lattice_classical_bits": 125.94990578392523,
         "lattice_quantum_bits_primal": 113.59400000000001,
@@ -1378,7 +1405,7 @@
         "arora_ge_samples_log2": 30.92856762093001,
         "meets_128_classical_lattice": false
       },
-      "seconds": 6.93395209312439
+      "seconds": 3.2831249237060547
     },
     {
       "name": "darkpouw_compact_mlwe_pt6_n2560_joint",
@@ -1482,8 +1509,13 @@
         "degree": 7,
         "log2_monomials": 66.9700527356214,
         "log2_samples_needed": 66.9700527356214,
-        "bits_omega_2_37": 158.7190249834227,
-        "bits_omega_2_81": 187.98493802888925
+        "bits_omega_2_37": 5592.103510259923,
+        "bits_omega_2_81": 6623.221330506161,
+        "sample_cap": 65536,
+        "xl": {
+          "degree": 664,
+          "log2_monomials": 2359.537346101233
+        }
       },
       "henbane_2026_1460": {
         "applicable": false,
@@ -1509,7 +1541,7 @@
         "arora_ge_samples_log2": 66.9700527356214,
         "meets_128_classical_lattice": true
       },
-      "seconds": 12.873240947723389
+      "seconds": 5.754710912704468
     },
     {
       "name": "darkpouw_compact_mlwe_pt6_n2560_one_corrupt",
@@ -1611,8 +1643,13 @@
         "degree": 5,
         "log2_monomials": 49.71119712273311,
         "log2_samples_needed": 49.71119712273311,
-        "bits_omega_2_37": 117.81553718087748,
-        "bits_omega_2_81": 139.53933032351185
+        "bits_omega_2_37": 3384.5779536183504,
+        "bits_omega_2_81": 4008.6541416905943,
+        "sample_cap": 65536,
+        "xl": {
+          "degree": 315,
+          "log2_monomials": 1428.0919635520465
+        }
       },
       "henbane_2026_1460": {
         "applicable": false,
@@ -1629,8 +1666,8 @@
         "flag": "IND-CPA-D imperfect-scaling bias nonzero under threshold decryption"
       },
       "summary": {
-        "best_attack": "arora_ge_omega_2_37",
-        "classical_bits": 117.81553718087748,
+        "best_attack": "hybrid_ordered_dual",
+        "classical_bits": 149.90110716752432,
         "best_lattice_attack": "hybrid_ordered_dual",
         "lattice_classical_bits": 149.90110716752432,
         "lattice_quantum_bits_primal": 134.668,
@@ -1638,7 +1675,7 @@
         "arora_ge_samples_log2": 49.71119712273311,
         "meets_128_classical_lattice": true
       },
-      "seconds": 8.299743413925171
+      "seconds": 3.761627197265625
     },
     {
       "name": "darkpouw_compact_mlwe_pt6_n2560_two_corrupt",
@@ -1738,8 +1775,13 @@
         "degree": 3,
         "log2_monomials": 31.384201560510007,
         "log2_samples_needed": 31.384201560510007,
-        "bits_omega_2_37": 74.38055769840872,
-        "bits_omega_2_81": 88.09545378035159
+        "bits_omega_2_37": 1056.341762234522,
+        "bits_omega_2_81": 1251.1187032035036,
+        "sample_cap": 65536,
+        "xl": {
+          "degree": 67,
+          "log2_monomials": 445.71382372764646
+        }
       },
       "henbane_2026_1460": {
         "applicable": false,
@@ -1756,8 +1798,8 @@
         "flag": "IND-CPA-D imperfect-scaling bias nonzero under threshold decryption"
       },
       "summary": {
-        "best_attack": "arora_ge_omega_2_37",
-        "classical_bits": 74.38055769840872,
+        "best_attack": "hybrid_ordered_dual",
+        "classical_bits": 145.15380724909326,
         "best_lattice_attack": "hybrid_ordered_dual",
         "lattice_classical_bits": 145.15380724909326,
         "lattice_quantum_bits_primal": 131.327,
@@ -1765,7 +1807,7 @@
         "arora_ge_samples_log2": 31.384201560510007,
         "meets_128_classical_lattice": true
       },
-      "seconds": 6.689790964126587
+      "seconds": 3.69087815284729
     },
     {
       "name": "darkpouw_bonsai_q5_n2048_joint",
@@ -1869,8 +1911,13 @@
         "degree": 7,
         "log2_monomials": 64.7204922940981,
         "log2_samples_needed": 64.7204922940981,
-        "bits_omega_2_37": 153.3875667370125,
-        "bits_omega_2_81": 181.67042186953336
+        "bits_omega_2_37": 4475.611091247465,
+        "bits_omega_2_81": 5300.860900055542,
+        "sample_cap": 65536,
+        "xl": {
+          "degree": 532,
+          "log2_monomials": 1888.443498416652
+        }
       },
       "henbane_2026_1460": {
         "applicable": false,
@@ -1896,7 +1943,7 @@
         "arora_ge_samples_log2": 64.7204922940981,
         "meets_128_classical_lattice": true
       },
-      "seconds": 6.655557155609131
+      "seconds": 4.725170135498047
     },
     {
       "name": "darkpouw_bonsai_q5_n2048_one_corrupt",
@@ -1998,8 +2045,13 @@
         "degree": 5,
         "log2_monomials": 48.10366657199123,
         "log2_samples_needed": 48.10366657199123,
-        "bits_omega_2_37": 114.00568977561923,
-        "bits_omega_2_81": 135.02699206757939
+        "bits_omega_2_37": 2713.036368884909,
+        "bits_omega_2_81": 3213.288222556936,
+        "sample_cap": 65536,
+        "xl": {
+          "degree": 253,
+          "log2_monomials": 1144.741083917683
+        }
       },
       "henbane_2026_1460": {
         "applicable": false,
@@ -2016,8 +2068,8 @@
         "flag": "IND-CPA-D imperfect-scaling bias nonzero under threshold decryption"
       },
       "summary": {
-        "best_attack": "arora_ge_omega_2_37",
-        "classical_bits": 114.00568977561923,
+        "best_attack": "hybrid_ordered_dual",
+        "classical_bits": 140.17462021071995,
         "best_lattice_attack": "hybrid_ordered_dual",
         "lattice_classical_bits": 140.17462021071995,
         "lattice_quantum_bits_primal": 126.444,
@@ -2025,7 +2077,7 @@
         "arora_ge_samples_log2": 48.10366657199123,
         "meets_128_classical_lattice": true
       },
-      "seconds": 4.647475957870483
+      "seconds": 3.2038300037384033
     },
     {
       "name": "darkpouw_bonsai_q5_n2048_two_corrupt",
@@ -2125,8 +2177,13 @@
         "degree": 3,
         "log2_monomials": 30.419261739165094,
         "log2_samples_needed": 30.419261739165094,
-        "bits_omega_2_37": 72.09365032182127,
-        "bits_omega_2_81": 85.38686770183642
+        "bits_omega_2_37": 848.3963084042487,
+        "bits_omega_2_81": 1004.8305644264665,
+        "sample_cap": 65536,
+        "xl": {
+          "degree": 54,
+          "log2_monomials": 357.97312590896564
+        }
       },
       "henbane_2026_1460": {
         "applicable": false,
@@ -2143,8 +2200,8 @@
         "flag": "IND-CPA-D imperfect-scaling bias nonzero under threshold decryption"
       },
       "summary": {
-        "best_attack": "arora_ge_omega_2_37",
-        "classical_bits": 72.09365032182127,
+        "best_attack": "hybrid_ordered_dual",
+        "classical_bits": 134.96528956510315,
         "best_lattice_attack": "hybrid_ordered_dual",
         "lattice_classical_bits": 134.96528956510315,
         "lattice_quantum_bits_primal": 122.33200000000001,
@@ -2152,8 +2209,8 @@
         "arora_ge_samples_log2": 30.419261739165094,
         "meets_128_classical_lattice": true
       },
-      "seconds": 4.692995071411133
+      "seconds": 2.965698003768921
     }
   ],
-  "seconds": 139.46653008460999
+  "seconds": 92.45044827461243
 }
