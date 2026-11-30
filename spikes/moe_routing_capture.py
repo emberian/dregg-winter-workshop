@@ -18,6 +18,7 @@ Usage (on a CPU box with ~12 GB free):
 """
 
 import argparse
+import gc
 import json
 import math
 import os
@@ -30,6 +31,11 @@ from transformers import AutoConfig, AutoTokenizer
 from transformers.dynamic_module_utils import get_class_from_dynamic_module
 
 SCALE_SUFFIXES = (".weight_scale", ".input_scale")
+
+
+def rss_gb():
+    with open("/proc/self/statm") as f:
+        return int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE") / 1e9
 
 
 class Ckpt:
@@ -85,11 +91,18 @@ def load_module(mod, ckpt, prefix, dtype, keep_fp32=()):
     return mod
 
 
+def no_meta(mod, what):
+    left = [n for n, t in list(mod.named_parameters()) + list(mod.named_buffers()) if t.is_meta]
+    if left:
+        raise RuntimeError(f"{what}: tensors never loaded: {left[:5]}")
+
+
 def build_layer(LayerCls, config, i, ckpt, dtype):
+    # built on the meta device and loaded with assign=True: no throwaway fp32 allocation of the whole layer
     with torch.device("meta"):
         layer = LayerCls(config, i)
-    layer = layer.to_empty(device="cpu")
     load_module(layer, ckpt, f"model.layers.{i}.", dtype, keep_fp32=("gate.weight", "gate.expert_bias"))
+    no_meta(layer, f"layer {i}")
     layer.eval()
     return layer
 
@@ -103,9 +116,9 @@ def tokenize_corpus(tok, corpus, per_domain, seq_len, eos):
             ids.append(eos)
             if len(ids) >= per_domain:
                 break
-        n = (min(len(ids), per_domain) // seq_len) * seq_len
-        if n == 0:
-            raise ValueError(f"domain {name} has fewer than {seq_len} tokens")
+        if len(ids) < per_domain:
+            raise ValueError(f"domain {name} has {len(ids)} tokens, fewer than the {per_domain} asked for")
+        n = (per_domain // seq_len) * seq_len
         arr = np.array(ids[:n], dtype=np.int64).reshape(-1, seq_len)
         seqs.append(arr)
         dom.extend([d_i] * arr.shape[0])
@@ -119,7 +132,7 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--tokens-per-domain", type=int, default=24000)
     ap.add_argument("--seq-len", type=int, default=512)
-    ap.add_argument("--batch", type=int, default=8)
+    ap.add_argument("--batch", type=int, default=16)
     ap.add_argument("--threads", type=int, default=16)
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args()
@@ -180,17 +193,18 @@ def main():
         cfg2._attn_implementation = "sdpa"
         with torch.device("meta"):
             ref = ModelCls(cfg2)
-        ref = ref.to_empty(device="cpu")
         ref.rotary_emb = RotCls(config=cfg2)
         load_module(ref.word_embeddings, ckpt, "model.word_embeddings.", dtype)
         load_module(ref.norm, ckpt, "model.norm.", dtype)
         for i in range(2):
             load_module(ref.layers[i], ckpt, f"model.layers.{i}.", dtype, keep_fp32=("gate.weight", "gate.expert_bias"))
+        no_meta(ref, "selftest reference")
         ref.eval()
         x = torch.from_numpy(seqs[:1])
         with torch.no_grad():
             want = ref(input_ids=x, use_cache=False).last_hidden_state
         del ref
+        gc.collect()
         h = emb[x]
         for i in range(2):
             h, _ = run_layer(build_layer(LayerCls, config, i, ckpt, dtype), h, False)
@@ -215,13 +229,14 @@ def main():
         moe = i >= config.first_k_dense_replace
         h_all, recs = run_layer(layer, h_all, moe)
         del layer
+        gc.collect()
         if moe:
             idx = torch.cat([r[0] for r in recs]).numpy()
             w = torch.cat([r[1] for r in recs]).numpy()
             lg = torch.cat([r[2] for r in recs]).numpy()
             np.savez(os.path.join(args.out, f"route_L{i:02d}.npz"), idx=idx, w=w, logits=lg)
             meta["layers"].append(i)
-        print(f"layer {i} {'moe' if moe else 'dense'} {time.time() - t0:.1f}s", flush=True)
+        print(f"layer {i} {'moe' if moe else 'dense'} {time.time() - t0:.1f}s rss {rss_gb():.1f} GB", flush=True)
 
     norm = NormCls(config.hidden_size, eps=config.rms_norm_eps)
     load_module(norm, ckpt, "model.norm.", dtype)

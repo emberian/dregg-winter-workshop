@@ -5,19 +5,19 @@ Inputs: <dir>/meta.json, <dir>/tokens.npz (seqs [S, L], dom [S]), <dir>/route_LX
 Measures
   load      per-layer expert load: normalised entropy, max/mean, experts under 0.1% of the load.
   leak1     what the k opened expert ids of one token reveal: variational lower bounds
-            I(Y; R) >= H(Y) - CE_test(Y | R) (the epoch is picked on a validation slice of the training set) for Y = the request's domain and Y = the token id (top-V tokens and
-            one "other" class), R = the multi-hot of one layer or of all MoE layers. A linear softmax classifier is
+            I(Y; R) >= H(Y) - CE_test(Y | R) (the epoch is picked on a validation slice of the training set) for
+            Y = the request's domain and Y = the token id (top-V tokens and one "other" class), R = the multi-hot of one layer or of all MoE layers. A linear softmax classifier is
             trained on sequences disjoint from the test sequences. A lower bound: a better attacker learns more.
   union     batch-union routing: T concurrent requests, one token each per decode step; the opened set is the
             per-layer union of their expert sets. Coverage |U| (mean, p99, max) per layer, averaged over layers.
-  leakT     what the union reveals about one victim request's domain, others drawn at random from all domains:
-            the same lower bound, with R = union multi-hots summed over s consecutive steps of the same batch.
+  leakT     what the union reveals about one victim request's domain, others drawn at random from all domains
+            (benign co-batched requests; an attacker who controls them learns the victim's sets exactly, see the
+            note): the same lower bound, R = the per-step union multi-hots of s consecutive steps, in step order,
+            with a linear attacker and with a one-hidden-layer MLP (which sees interactions between steps).
 
-Every bound is reported with a null: the same estimator on independently permuted labels (true MI 0); a leak is
-claimed only through `excess_bits` = bound - null.
-
-Kill criterion for the batch-union idea (fixed before running, notes/probe-moe-routing.md): killed if, at every T
-where the 16-step victim-domain excess is below 0.05 bits, E / mean|U| < 1.5.
+Every bound comes with `null_bits`: the same estimator, on labels permuted independently in train and test (true MI
+0), five times. A leak is `detected` when the bound exceeds every null by 0.02 bits. These are lower bounds on what a
+linear attacker extracts; a bound near zero does not show that the routing hides the label.
 """
 
 import argparse
@@ -34,8 +34,10 @@ def entropy_bits(p):
     return float(-(p * np.log2(p)).sum())
 
 
-def fit_bound(Xtr, ytr, Xte, yte, n_cls, epochs=60, lr=3e-3, wd=1e-4, seed=0):
-    """Train a linear softmax classifier; return H(Y_test) - CE_test in bits, test accuracy, CE in bits."""
+def fit_bound(Xtr, ytr, Xte, yte, n_cls, epochs=60, lr=3e-3, wd=1e-4, seed=0, hidden=0):
+    """Train a softmax classifier (linear, or one hidden ReLU layer of `hidden` units); return H(Y_test) - CE_test
+    in bits, test accuracy, CE in bits."""
+    torch.manual_seed(seed)
     g = torch.Generator().manual_seed(seed)
     nv = max(1, len(ytr) // 5)  # validation slice of the training set picks the epoch (no test-set selection)
     Xva, yva = torch.as_tensor(Xtr[:nv], dtype=torch.float32), torch.as_tensor(ytr[:nv], dtype=torch.long)
@@ -46,11 +48,12 @@ def fit_bound(Xtr, ytr, Xte, yte, n_cls, epochs=60, lr=3e-3, wd=1e-4, seed=0):
     yte = torch.as_tensor(yte, dtype=torch.long)
     mu, sd = Xtr.mean(0), Xtr.std(0) + 1e-3
     Xtr, Xte, Xva = (Xtr - mu) / sd, (Xte - mu) / sd, (Xva - mu) / sd
-    model = torch.nn.Linear(Xtr.shape[1], n_cls)
+    head = torch.nn.Linear(hidden if hidden else Xtr.shape[1], n_cls)
+    model = torch.nn.Sequential(torch.nn.Linear(Xtr.shape[1], hidden), torch.nn.ReLU(), head) if hidden else head
     prior = torch.bincount(ytr, minlength=n_cls).float() + 0.5
     with torch.no_grad():
-        model.weight.zero_()
-        model.bias.copy_(torch.log(prior / prior.sum()))
+        head.weight.zero_()
+        head.bias.copy_(torch.log(prior / prior.sum()))
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=wd)
     n = Xtr.shape[0]
     bs = 4096
@@ -77,13 +80,20 @@ def fit_bound(Xtr, ytr, Xte, yte, n_cls, epochs=60, lr=3e-3, wd=1e-4, seed=0):
     return dict(bound_bits=h - ce, H_bits=h, ce_bits=ce, acc=acc, n_test=int(len(yte)))
 
 
-def bound_with_null(Xtr, ytr, Xte, yte, n_cls, rng, **kw):
-    """The bound, and the same estimator on labels permuted independently in train and test (true MI 0)."""
+def bound_with_null(Xtr, ytr, Xte, yte, n_cls, rng, n_null=5, **kw):
+    """The bound, and the estimator on labels permuted independently in train and test (true MI 0), n_null times."""
     r = fit_bound(Xtr, ytr, Xte, yte, n_cls, **kw)
-    n = fit_bound(Xtr, rng.permutation(ytr), Xte, rng.permutation(yte), n_cls, **kw)
-    r["null_bits"] = n["bound_bits"]
-    r["excess_bits"] = r["bound_bits"] - n["bound_bits"]
+    nulls = [fit_bound(Xtr, rng.permutation(ytr), Xte, rng.permutation(yte), n_cls, **kw)["bound_bits"]
+             for _ in range(n_null)]
+    r["null_bits"] = nulls
+    r["detected"] = bool(r["bound_bits"] > max(nulls) + 0.02)
     return r
+
+
+def save(res, path):
+    with open(path + ".tmp", "w") as f:
+        json.dump(res, f, indent=1)
+    os.replace(path + ".tmp", path)
 
 
 def multihot(idx, E):
@@ -145,15 +155,17 @@ def main():
     probe_layers = sorted(set([layers[0], layers[len(layers) // 2], layers[-1]]))
     for l in probe_layers:
         Xtr, Xte = multihot(flat[l][tr], E), multihot(flat[l][te], E)
-        leak1[f"dom_L{l}"] = fit_bound(Xtr, y_dom[tr], Xte, y_dom[te], n_dom)
+        leak1[f"dom_L{l}"] = bound_with_null(Xtr, y_dom[tr], Xte, y_dom[te], n_dom, rng, n_null=2)
         print("leak1", l, leak1[f"dom_L{l}"], flush=True)
     Xtr = np.concatenate([multihot(flat[l][tr], E) for l in layers], 1)
     Xte = np.concatenate([multihot(flat[l][te], E) for l in layers], 1)
     leak1["dom_all"] = bound_with_null(Xtr, y_dom[tr], Xte, y_dom[te], n_dom, rng)
     print("leak1 dom_all", leak1["dom_all"], flush=True)
-    leak1["tok_all"] = bound_with_null(Xtr, y_tok[tr], Xte, y_tok[te], args.vocab_classes + 1, rng, epochs=40)
+    leak1["tok_all"] = bound_with_null(Xtr, y_tok[tr], Xte, y_tok[te], args.vocab_classes + 1, rng, n_null=2,
+                                       epochs=40)
     print("leak1 tok_all", leak1["tok_all"], flush=True)
     res["leak1"] = leak1
+    save(res, args.out)
 
     # union coverage
     union = {}
@@ -171,17 +183,22 @@ def main():
         print("union", T, union[T], flush=True)
     res["union"] = union
     res["union_mean"] = {str(T): union[T]["mean"] for T in Ts}
+    save(res, args.out)
 
     # union leak about a victim's domain
     leakT = {}
     test_pool, train_pool = np.flatnonzero(test_seqs), np.flatnonzero(~test_seqs)
-    for T in [2, 8, 32, 128]:
+    res["leakT_skipped"] = []
+    for T in [2, 8, 32, 64, 128]:
         for steps in [1, 16]:
-            if steps > L:
+            if T > len(test_pool) or steps > L:
+                res["leakT_skipped"].append(dict(T=T, steps=steps, test_pool=int(len(test_pool))))
+                print("leakT skipped", T, steps, "test pool", len(test_pool), flush=True)
                 continue
 
             def draw(pool, n):
-                X = np.zeros((n, len(layers) * E), dtype=np.float32)
+                nl = len(layers)
+                X = np.zeros((n, steps * nl * E), dtype=np.float32)
                 y = np.zeros(n, dtype=np.int64)
                 for i in range(n):
                     ss = rng.choice(pool, size=T, replace=False)
@@ -189,8 +206,8 @@ def main():
                     for j, l in enumerate(layers):
                         sel = idx[l][ss, p0 : p0 + steps]  # [T, steps, k]
                         for s in range(steps):
-                            u = np.unique(sel[:, s].reshape(-1))
-                            X[i, j * E + u] += 1.0
+                            u = np.unique(sel[:, s].reshape(-1)).astype(np.int64)
+                            X[i, (s * nl + j) * E + u] = 1.0
                     y[i] = dom[ss[0]]
                 return X, y
 
@@ -198,11 +215,13 @@ def main():
             Xtr, ytr = draw(train_pool, n)
             Xte, yte = draw(test_pool, n // 3)
             r = bound_with_null(Xtr, ytr, Xte, yte, n_dom, rng)
+            r["mlp"] = bound_with_null(Xtr, ytr, Xte, yte, n_dom, rng, n_null=3, hidden=256)
             leakT[f"T{T}_s{steps}"] = r
+            res["leakT"] = leakT
+            save(res, args.out)
             print("leakT", T, steps, r, flush=True)
     res["leakT"] = leakT
-    with open(args.out, "w") as f:
-        json.dump(res, f, indent=1)
+    save(res, args.out)
 
 
 if __name__ == "__main__":
