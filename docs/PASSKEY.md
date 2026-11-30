@@ -76,9 +76,9 @@ negatives that each break one check. Each vector carries a `#guard` that the rel
 exactly the recorded check. `ProgramVectors.lean` runs the glue's source semantics with the real
 automaton on every vector and finds that it accepts exactly the ones the relation accepts.
 
-## 4. Teeth
+## 4. Negative tests
 
-`crates/panzk-passkey/tests/passkey.rs`. Each tooth is a table with one thing wrong. The real
+`crates/panzk-passkey/tests/passkey.rs`. Each negative test is a table with one thing wrong. The real
 checks reject it: either the verifier rejects the proof, or the honest prover refuses to write
 one. Checks with exactly that constraint group removed prove and accept it.
 
@@ -95,7 +95,7 @@ one. Checks with exactly that constraint group removed prove and accept it.
 | a second origin padded to Chrome's length | automaton | the automaton |
 | the automaton's word continued into JSON in its padding | wiring | the pins of those padding symbols |
 
-The Lean side has its own teeth: the weak automaton without reserved-key tracking accepts a
+The Lean side has its own negative checks: the weak automaton without reserved-key tracking accepts a
 second `origin`, `"origin"` and a `topOrigin`, and the glue without its counter check
 accepts `counter_replay` (`GlueSoundTooth.lean`).
 
@@ -161,3 +161,74 @@ cheaper fix is fewer committed bit columns: the descriptor commits every limb as
    - authData only of exactly 37 bytes (no extensions);
    - top-level members of the client data past the fourth nest at most one level;
    - only ES256 keys, as the 5-entry COSE map.
+
+## 7. Zero knowledge: the design and what is built
+
+A zero-knowledge passkey proof is one whose transcript a simulator produces from the statement
+alone. Today's proof is not one, and `tests/hiding.rs` shows it: an ECDSA signature `(r, s)` and
+its twin `(r, n - s)` are two witnesses of one statement, the spine commits the table with no
+randomness, and a distinguisher holding both twins recomputes both commitments and names the one
+in the proof, which is whether `s` is above `n / 2`.
+
+**The binary half, built.** Everything but P-256 is one circuit of AND rows with XOR operands
+(`crates/panzk-passkey/src/vole.rs`):
+
+| part | rows | soundness |
+| --- | --- | --- |
+| the glue, its gate table lowered (`panzk-passkey-emit xorand`) | 30,793 | `binary_compile_sound_xorand` |
+| SHA-256, one compression per block (7 blocks) | 7 × 23,296 | `sha256_xorand_sound` |
+| the automaton on the clientDataJSON (`cdjCircuit`) | 138,996 | `cdjCircuit_sound`, through `dfaCircuit_sound` |
+
+The automaton circuit keeps the state one-hot over the 252 states that are not the rejecting
+sink, decodes each byte into 256 minterms (255 AND rows), forms the 51 byte classes as linear
+rows, and spends one AND row per pair of states some class connects (747 per byte). Acceptance
+after the zero padding is a linear form of the last state. `dfaCircuit_sound` is proved once for
+every automaton over bytes with an absorbing sink, so no automaton table is evaluated in the
+kernel.
+
+There is no RAM argument: the glue is oblivious, the schedule fixes every event's cell, and
+claims pin each request to its address. The builder replays the schedule over XOR forms, and
+each load and each byte a call reads is claimed equal to its cell's form at that event.
+`tests/vole.rs` checks the half on every vector of an emitted shape. It accepts exactly the
+vectors whose failing checks are all the signature (`tampered_signature`, `swapped_key`),
+because P-256 is not in it.
+
+Proved by VOLE-in-the-head (`panzk-voleith`), at `afbc734` on a 24-core box under load 42
+(times indicative; sizes exact). The FAEST sets are 128-bit classical; the QROM sets
+(`GF(2^320)` MAC field, `n_Delta = 250`) are `panzk-voleith`'s answer to the QROM bar.
+
+| shape | committed wires | FAEST-128s | FAEST-128f | QROM-s | QROM-f |
+| --- | --- | --- | --- | --- | --- |
+| 132 bytes | 327,454 | 454,498 B, 0.72 / 0.74 s | 701,262 B, 0.35 / 0.29 s | 914,752 B, 1.24 / 1.24 s | 1,368,062 B, 0.49 / 0.45 s |
+| 241 bytes | 465,630 | 644,570 B, 1.09 / 0.97 s | 995,014 B, 0.43 / 0.43 s | 1,294,904 B, 1.74 / 1.67 s | 1,938,294 B, 0.75 / 0.58 s |
+
+(prove / verify.) Peak RSS 206 to 292 MB. `tests/vole_zk.rs` gives a distinguisher the verifier's whole view
+(`Delta`, every key, `chi`) and two valid counters (43 and 44): against the variant that sends
+the Quicksilver sum unmasked it names the counter, and against the real protocol it names
+neither.
+
+**P-256, not built.** Its key `(x, y)` and digest `e` are secret, and they are bits of the
+binary half: `VoleSystem::shared` gives the 768 of them as forms. Two routes are open, and both
+need P-256 proved in zero knowledge over `F_p` with `x`, `y` and `e` committed rather than public:
+
+* *VOLE-in-the-head and a MAC link* (the design of `VOLEITH.md` §6, after Frigo and shelat
+  2024/2010, Protocol 3.8). Both proofs commit `x`, `y`, `e` and a uniform 128-bit mask `b`;
+  `a_1 .. a_6` in `GF(2^128)` are drawn after both commitments; the prover reveals
+  `m = sum a_j X_j + b` over the six 128-bit blocks `X_j`. On the VOLE side `m` is a `GF(2)`-linear
+  form of committed bits, so it costs 128 claims. On the `F_p` side each bit of `m` is a parity,
+  `S_t = sum_k M_{t,k}(a) x_k + b_t = 2 q_t + m_t`, a running sum and a 10-bit `q_t` per bit.
+  Hiding: `b` is uniform. Soundness: for different bits on the two sides, `sum a_j (X_j - X'_j)`
+  is uniform, so the MACs agree with probability `2^-128`. Missing: public inputs that arrive
+  after the commitment, in `panzk-voleith` (late claims) and in `dsig-piop`'s hiding mode, and a
+  P-256 descriptor with the key and digest committed, forced equal across the 512 rows of `ec`
+  that read them, and with the parity table.
+* *The hiding spine for everything* (`SEMANTIC_ZKVM.md` §2.1). The slice already runs there
+  (`System::embedded_zk`: `XorAndZkCo`, `TwistZkCo`, `WiringZk`), and this binary half's circuits
+  would run as `XorAndZkCo`. Missing: a zero-knowledge prime-field coprocessor, that is
+  `prove_zk` with deferred columns and zero-knowledge BitZ bridges onto the hiding table.
+
+Which route gives the smaller proof is not settled. At `n = 16` SHA-256 compressions (385,024
+wires) the plain spine's proof was 205 kB against VOLE-in-the-head's 513 kB (`VOLEITH.md` §5), and
+this half has 327,454 committed wires, so the hiding spine may well win the binary half. The
+hiding spine's masks and blinding add to that, and the measurement on this circuit is not made.
+
