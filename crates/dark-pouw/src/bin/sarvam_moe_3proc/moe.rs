@@ -299,6 +299,13 @@ pub fn route(p: &mut Party, tabs: &Tables, w: &MoeWeights, b: &Bounds, x: &Au, t
     let c = p.add_public_vec(&s, &bias);
     p.stage("router_topk");
     let big = (TOPK_BIG * (1u64 << FS) as f64) as i64;
+    // greater()'s domain, from public bounds: a score is a verified sigmoid-table output (in [0, 1] up to one output
+    // ulp), the bias is public, and a selected score is lowered by `big`. Every compared difference is at most
+    // 2^FS + 2 + (bias spread) + big, so |delta| <= 2 (that) + 1.
+    let (bmin, bmax) = (*w.bias.iter().min().unwrap(), *w.bias.iter().max().unwrap());
+    let spread = (1i64 << FS) + 2 + (bmax - bmin) + big;
+    assert!(2 * spread + 1 <= super::gates::CMP_DELTA_MAX, "router: score spread {spread} leaves greater()'s domain");
+    assert!(big > (1i64 << FS) + 2 + (bmax - bmin), "router: TOPK_BIG must exceed the score spread");
     let o = topk_tournament(p, &tabs.cmp, &c, t, e, k, big);
     p.stage("router_weights");
     // w_i = sum_e O_ie s_e

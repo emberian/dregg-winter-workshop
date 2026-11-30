@@ -36,7 +36,8 @@ trait object chosen by `--strategy`:
   check takes `G_t r = M x_t` with `M[e] = sum_j r_j W_e[j, :]`, a public matrix once the coin is known, so the
   all-expert pre-activations never carry MACs (`check.rs`). Both checks are against the authenticated operands.
 - **PIR.** `pir.rs`: the dealer's DPF keys carry payload `1` and `Delta_a + Delta_b`; one zero test binds the expanded
-  vectors to the unit vector at the authenticated mask (`sum_j rho^j e_j = rho^r`); the scan runs on value and MAC
+  vectors to the unit vector at the authenticated mask (the dealer's hiding offset is shifted past its range
+  check's slack so the opening never wraps, see the review findings below) (`sum_j rho^j e_j = rho^r`); the scan runs on value and MAC
   shares, so a fetched row is already an authenticated sharing every gate accepts: no reshare, not even the `d`
   elements the cost model priced for a lookup added into the residual stream. Expert fetch still needs `k (3 f d)` resharded for the secret-times-secret products.
 - **ORAM.** `oram.rs`: three-pass pair-permutation shuffle into replicated shares, digest check of every share's two
@@ -142,6 +143,24 @@ The compute side is small on any of them: dlsn's 3.2 G field MACs per Sarvam tok
 a few microseconds at 2-5 POPS of dense int8/FP8. On every listed device the per-layer cost of every sparse strategy
 is set by the verified gates (SwiGLU, top-k rounds) and the link, not by which experts are read: dlsn's privacy over
 leaky costs about one extra HBM pass over the experts per batch and 1.2 MB per token on the wire.
+
+## Review findings (Grok, 2026-11-30) and their fixes
+
+- **P0, PIR (fixed in code and tested).** The range check of the dealer's offset `h` proves it only up to its slack,
+  which includes `h = -1`; with `r = V - 1` the opening `z = i + V (h + 1) - r` went negative, wrapped `p61`, and
+  every row `i < V - 1` came back as row `i + 1` with no abort, while the module doc claimed a wrong row only with
+  probability `(V + 2) / p61`. The opening now adds `V (2^(k-1) + 2)`, which covers the slack, so `0 < z < p61` for
+  every accepted `h`; `a_dealer_choosing_h_inside_the_range_slack_cannot_shift_the_row` runs exactly that deviation
+  (with the old opening it returns row `i + 1`).
+- **P1, comparison (fixed).** At `y = -2048` the dealer-forced one-tick read wrapped to the table's other end, so
+  `greater` was not exact on its whole stated domain `|delta| < 2^20`. The domain is now `|delta| <= 2^20 - 2^10`, and
+  `route` proves it from public bounds (verified sigmoid outputs in `[0, 1]`, the public bias spread, `TOPK_BIG`)
+  before the tournament runs; Sarvam's scores use under half of it.
+- **Tests tightened.** The ORAM test asserts the opened positions are not the selected experts; the routing scale
+  2.5 is read from the checkpoint's `config.json` (with the router's other hyperparameters checked) instead of
+  assumed. Not addressed: the open-count test counts `open_all` only (PIR's masked `z` opening goes through
+  `open_pair` by design), and PIR's negative tests require an abort without naming the check stage.
+- Devin's review could not run (its weekly quota was exhausted).
 
 ## Open
 
