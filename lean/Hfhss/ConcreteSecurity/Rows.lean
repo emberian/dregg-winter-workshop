@@ -147,6 +147,37 @@ theorem rowBoundAut_of_checks {P : LweParams} {C : CostModel} {aut : Nat} {w : L
     fun d β hd hβ => dual_cost_ge R C hP hTd hdend hdual d β hd hβ,
     fun g d β N mass hd hβ hG => hybrid_cost_aut_ge_fast R C hP haut hhyb g d β N mass hd hβ hG⟩
 
+/-- `rowBound_of_checks` with the hybrid check in pieces (`hybridOK_of_parts`): the prefilter and
+    adjacency check `hpre`, and the per-block checks `hch`, which a row proves chunk by chunk with
+    `hybridChunkOK_append` so that no single kernel evaluation covers every block. -/
+theorem rowBound_of_parts {P : LweParams} {C : CostModel} {w : List Nat} {X : Nat} {Td Th : Nat × Nat}
+    {βd βh nr0 β0 : Nat} {blocks : List Block} (hP : P.WF)
+    (hprimal : allFrom (primalExcluded P C.kannan) 50 (X - 50) = true)
+    (hTd : 0 < Td.2) (hdend : 2000 * Td.1 ≤ C.sieveNum * βd * Td.2)
+    (hdual : allFrom (dualOK P C P.n Td.1 Td.2) 50 (βd - 50) = true)
+    (hpre : hybridPreOK P C Th.1 Th.2 w βh nr0 β0 blocks = true)
+    (hch : hybridChunkOK P C 0 Th.1 Th.2 w βh nr0 β0 blocks = true) :
+    RowBound P C w X Td Th := by
+  intro K _ _ _ _ _ _ R
+  exact ⟨fun m β hβ hs => primal_needs_beta R C hP hprimal m β hβ hs,
+    fun d β hd hβ => dual_cost_ge R C hP hTd hdend hdual d β hd hβ,
+    fun g d β N mass hd hβ hG => hybrid_cost_ge R C hP (hybridOK_of_parts hpre hch) g d β N mass hd hβ hG⟩
+
+/-- `rowBoundAut_of_checks` with the hybrid check in pieces. -/
+theorem rowBoundAut_of_parts {P : LweParams} {C : CostModel} {aut : Nat} {w : List Nat} {X : Nat}
+    {Td Th : Nat × Nat} {βd βh nr0 β0 : Nat} {blocks : List Block} (hP : P.WF) (haut : 0 < aut)
+    (hprimal : allFrom (primalExcluded P C.kannan) 50 (X - 50) = true)
+    (hTd : 0 < Td.2) (hdend : 2000 * Td.1 ≤ C.sieveNum * βd * Td.2)
+    (hdual : allFrom (dualOK P C P.n Td.1 Td.2) 50 (βd - 50) = true)
+    (hpre : hybridPreOK P C Th.1 Th.2 w βh nr0 β0 blocks = true)
+    (hch : hybridChunkOK P C (log2Hi aut) Th.1 Th.2 w βh nr0 β0 blocks = true) :
+    RowBoundAut P C aut w X Td Th := by
+  intro K _ _ _ _ _ _ R
+  exact ⟨fun m β hβ hs => primal_needs_beta R C hP hprimal m β hβ hs,
+    fun d β hd hβ => dual_cost_ge R C hP hTd hdend hdual d β hd hβ,
+    fun g d β N mass hd hβ hG =>
+      hybrid_cost_aut_ge R C hP haut (hybridOK_of_parts hpre hch) g d β N mass hd hβ hG⟩
+
 /-- An explicit primal attack point of the model: block size `β ≥ 50`, `m` samples, sieving cost
     `s β` below `bits`. -/
 def PrimalAttackBelow (P : LweParams) (C : CostModel) (bits : Nat) : Prop :=

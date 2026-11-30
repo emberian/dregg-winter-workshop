@@ -187,6 +187,83 @@ theorem hybridOKFast_eq (P : LweParams) (C : CostModel) (credit : Int) (Tnum Tde
     allTab_wTable, advLoA_eq, dualOKA_eq, blocksOKFast_eq, Bool.and_assoc]
   cases blocks <;> rfl
 
+/-! ## The hybrid check in pieces
+
+`hybridOKFast` is one Boolean, so a row's kernel evaluation is one declaration whose memory grows with
+the number of blocks. `hybridPreOK` (the scalar conditions, the prefilter scan and the adjacency of
+consecutive blocks) and `hybridChunkOK` (the per-block checks of a sublist) split it:
+`hybridOK_of_parts` recovers `hybridOK` from the two, and `hybridChunkOK_append` joins chunks, so a
+row checks its blocks in several declarations of bounded size. -/
+
+/-- Consecutive blocks leave `nrmin ≤ n - g` on the earlier one, and the last has `nrmin = 0`. -/
+def blocksAdj (n : Nat) : List Block → Bool
+  | [] => false
+  | [b] => decide (b.nrmin = 0)
+  | b :: b' :: rest => decide (b.nrmin + b'.ga ≤ n + 1) && blocksAdj n (b' :: rest)
+
+theorem blocksOK_eq_adj (P : LweParams) (C : CostModel) (credit : Int) (Tnum Tden : Nat) (w : List Nat)
+    (βT nr0 β0 : Nat) : ∀ blocks : List Block,
+      blocksOK P C credit Tnum Tden w βT nr0 β0 blocks
+        = (blocksAdj P.n blocks && blocks.all (blockOK P C credit Tnum Tden w βT nr0 β0))
+  | [] => rfl
+  | [b] => by simp only [blocksOK, blocksAdj, List.all_cons, List.all_nil, Bool.and_true]
+  | b :: b' :: rest => by
+    rw [blocksOK, blocksAdj, blocksOK_eq_adj P C credit Tnum Tden w βT nr0 β0 (b' :: rest)]
+    simp only [List.all_cons]
+    generalize decide (b.nrmin + b'.ga ≤ P.n + 1) = x
+    generalize blockOK P C credit Tnum Tden w βT nr0 β0 b = y
+    generalize blockOK P C credit Tnum Tden w βT nr0 β0 b' = y'
+    generalize blocksAdj P.n (b' :: rest) = z
+    generalize rest.all (blockOK P C credit Tnum Tden w βT nr0 β0) = u
+    cases x <;> cases y <;> cases y' <;> cases z <;> cases u <;> rfl
+
+/-- The per-block checks of the sublist `bs`, with the shared values forced once. -/
+def hybridChunkOK (P : LweParams) (C : CostModel) (credit : Int) (Tnum Tden : Nat) (w : List Nat)
+    (βT nr0 β0 : Nat) (bs : List Block) : Bool :=
+  forceInt credit fun credit => forceAtoms (atomsOf P) fun a => forceIv ivLogPi fun lpi =>
+    forceIv ivLogE fun le => forceIvList (wTableA lpi le 50 (βT - 50)) fun wtab =>
+      bs.all (blockOKFast C credit Tnum Tden w nr0 β0 a wtab)
+
+theorem hybridChunkOK_eq (P : LweParams) (C : CostModel) (credit : Int) (Tnum Tden : Nat) (w : List Nat)
+    (βT nr0 β0 : Nat) (bs : List Block) :
+    hybridChunkOK P C credit Tnum Tden w βT nr0 β0 bs = bs.all (blockOK P C credit Tnum Tden w βT nr0 β0) := by
+  simp only [hybridChunkOK, forceInt_eq, forceAtoms_eq, forceIv_eq, forceIvList_eq, wTableA_eq]
+  congr 1
+  funext b
+  exact blockOKFast_eq P C credit Tnum Tden w βT nr0 β0 b
+
+theorem hybridChunkOK_append {P : LweParams} {C : CostModel} {credit : Int} {Tnum Tden : Nat} {w : List Nat}
+    {βT nr0 β0 : Nat} {a b : List Block} (ha : hybridChunkOK P C credit Tnum Tden w βT nr0 β0 a = true)
+    (hb : hybridChunkOK P C credit Tnum Tden w βT nr0 β0 b = true) :
+    hybridChunkOK P C credit Tnum Tden w βT nr0 β0 (a ++ b) = true := by
+  rw [hybridChunkOK_eq] at ha hb ⊢
+  rw [List.all_append, ha, hb]; rfl
+
+/-- The scalar conditions, the prefilter scan and `blocksAdj`. -/
+def hybridPreOK (P : LweParams) (C : CostModel) (Tnum Tden : Nat) (w : List Nat) (βT nr0 β0 : Nat)
+    (blocks : List Block) : Bool :=
+  decide (0 < Tden) && decide (2000 * Tnum ≤ C.sieveNum * βT * Tden) && decide (0 < w.sum)
+    && decide ((Guess.sq w).sum ≤ w.sum * w.sum)
+    && (match blocks with | b :: _ => decide (b.ga = 0) | [] => false)
+    && blocksAdj P.n blocks
+    && forceAtoms (atomsOf P) fun a => forceIv ivLogPi fun lpi =>
+      forceIv ivLogE fun le => forceIvList (wTableA lpi le 50 (βT - 50)) fun wtab =>
+        allTab (fun β wβ => decide (β0 ≤ β) ||
+          forceInt (advLoA C nr0 β a wβ) fun adv => dualOKA C Tnum Tden β adv) 50 wtab
+
+theorem hybridOK_of_parts {P : LweParams} {C : CostModel} {credit : Int} {Tnum Tden : Nat} {w : List Nat}
+    {βT nr0 β0 : Nat} {blocks : List Block} (hpre : hybridPreOK P C Tnum Tden w βT nr0 β0 blocks = true)
+    (hch : hybridChunkOK P C credit Tnum Tden w βT nr0 β0 blocks = true) :
+    hybridOK P C credit Tnum Tden w βT nr0 β0 blocks = true := by
+  simp only [hybridPreOK, forceAtoms_eq, forceIv_eq, forceIvList_eq, forceInt_eq, wTableA_eq, allTab_wTable,
+    advLoA_eq, dualOKA_eq] at hpre
+  rw [hybridChunkOK_eq] at hch
+  unfold hybridOK
+  rw [blocksOK_eq_adj]
+  simp only [Bool.and_eq_true] at hpre ⊢
+  obtain ⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, h7⟩ := hpre
+  exact ⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h7⟩, h6, hch⟩
+
 section Field
 
 open Lean.Grind Std
