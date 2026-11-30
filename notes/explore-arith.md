@@ -202,7 +202,60 @@ same object `notes/piop-soundness.md`'s `piop_sound` produces, so no conversion 
   is not provable. That is a completeness limit, not a soundness one (`row_derives` needs only
   that ranks descend).
 
-## 6. Open (not done)
+## 6. Alternation: parity games as greatest fixpoints (2026-11-30)
+
+The outside suggestion was "alternation needs no new descriptor: an alternation-depth-`d`
+μ-calculus formula becomes one greatest fixpoint (`hornGfpDescriptor_sound`) with `d`-tuple ranks
+packed into one rank column". Half of it is right.
+
+* **Right:** one greatest fixpoint suffices. Jurdziński's progress measures turn "Eve wins a
+  parity game" into a post-fixpoint condition. Each position carries a rank, and every move
+  compares ranks lexicographically on the components of priority at least the position's,
+  strictly at odd priorities.
+* **Wrong:** "packed into one rank column". `gfpDescriptor` has no rank bounds and no arithmetic,
+  so a rank column there constrains nothing. Packing would need truncation (a division by
+  `B^j`) inside the circuit, which is a new descriptor.
+
+What works with no new descriptor puts the ranks in fact arguments and makes the comparisons
+Horn atoms over a public `lt(a, b)` / `num(a)` table up to `N`, with one rule per disjunct of the
+truncated comparison. The cost is `N(N - 1)/2 + N` public rows.
+
+Built (`lean/Dsig/Horn/{Lex,Parity,ParityDescriptor}.lean`):
+
+* `parityProgram_sound`: a post-fixpoint containing `eveWins(v₀)` gives Eve a positional strategy,
+  legal at every reachable Eve position. Every consistent play satisfies the standard parity
+  condition: some even priority recurs and no larger one does. The proof has three steps:
+  * lex-least ranks per position (`Lex.exists_lex_min`) make the strategy positional;
+  * pigeonhole gives a largest recurring priority;
+  * no infinite descent on the truncated rank prefix (`Lex.no_lex_descent`) makes it even.
+
+  Rank components are unbounded; `N` only limits which certificates exist.
+* `parityDescriptor_sound` composes it with `hornGfpDescriptor_sound`.
+* `fairEG_of_eveWins` (fair `EG p`, Büchi non-emptiness) and `allFair_of_eveWins` (`AGF F`) are the
+  one-player instances, stated with path semantics.
+* Negative results: `parityProgramWith` adds only the non-strict disjunct at odd priorities, and
+  the real program gets an EDB with a forged `lt(0, 0)`. Each accepts a priority-1 self-loop that
+  Eve loses, and the real program over the honest EDB rejects it.
+* Rust: `ParityCertificate` (d = 1, 2) proves through the existing gfp builder, whose greatest
+  model contains a progress measure whenever one exists below `N`. Winners are checked against
+  an independent Zielonka solver in the tests.
+
+This covers Büchi and parity conditions on public game graphs. Not covered: the translation from
+μ-calculus formulas (or LTL via automata, CTL\*) to parity games, with its correctness theorem.
+That theorem connects game winning to formula truth, and it is the large one; only the
+one-player fairness instances are stated directly against path semantics.
+`Dsig/Kripke/ParityProgress.lean` (another lane) has a bespoke progress-measure PIOP on the older
+IR. This layer's certificate goes through the shared Horn descriptor instead.
+
+## 7. `dsig-emit` kinds
+
+`dsig-emit parity|ctl|ctl-nu SPEC OUT` (`Dsig.Horn.Emit.hornSpec`) emits the descriptor each
+soundness theorem names, with its manifest and the parsed formula (`OUT.horn`). The specs of the
+committed fixtures are in `crates/dsig-certs/tests/kat/*.{parity,ctl,ctl-nu}`. `#guard`s check
+that they produce the fixtures' circuits, and a box job checks the emitted pins. `cfg` and
+`egraph` have no surface syntax yet.
+
+## 8. Open (not done)
 
 * **Private EDB.** The word, Kripke structure or e-graph is public, and the verifier's work is
   linear in it. Hiding the system (the ZK model-checking statement) or the e-graph needs committed
@@ -210,10 +263,17 @@ same object `notes/piop-soundness.md`'s `piop_sound` produces, so no conversion 
   e-node. A sound design: an e-node table with `id` the preprocessed row index (keys unique by
   construction), children below `id` by a before-bound, body atoms pulling from it. This is a new
   descriptor and a new proof, and it is not built.
-* **Alternation.** μ inside ν (`AG EF p`) needs ranked and unranked rows in one descriptor,
-  stratified by subformula. `NuCtl` excludes μ by type and `Ctl` excludes ν. Not built.
-* **dsig-emit kinds.** There is no `cfg`, `ctl`, `ctl-nu` or `egraph` surface syntax or `dsig-emit`
-  kind; fixtures come from `HornFixtures`. A gfp descriptor cannot be emitted from a `.dl` file.
+* **Alternation from formulas.** Parity games are certified (§6). The μ-calculus → parity game
+  translation and its correctness theorem (game winning ⇔ formula truth) are not built, so
+  `AG EF p`-style formulas still have no theorem. `NuCtl` excludes μ by type, `Ctl` excludes ν.
+* **dsig-emit kinds for `cfg` and `egraph`.** `parity`, `ctl` and `ctl-nu` exist (§7).
+* **Semiring provenance (weighted Horn).** Exact `⊕` over all derivations needs every derivation
+  enumerated, as the `stratified` kind does. The useful idempotent cases (min-cost, budgets: "a
+  derivation of cost `≤ B`") need arithmetic in rule heads. The design: a `Term.add` whose
+  results are range-checked like ranks. This changes `Dsig.Datalog.Positive`, which several
+  proofs share, and the descriptor and its proof. Not built. A public `add(a, b, c)` table would
+  avoid the descriptor change at `O(N²)` rows. It is the natural fix for aikwua's open
+  "cumulative budget" gap.
 * **Prover from egg explanations.** The Rust builder finds derivations by naive saturation,
   `O(|facts|^body)` per round. A builder taking egg's explanation (Flatt) as the derivation is not
   written.
