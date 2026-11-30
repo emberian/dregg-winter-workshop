@@ -1,7 +1,7 @@
 //! The aggregate: the corrections and `d` committed on the spine, the checks proved by the
 //! Quicksilver coprocessor. Completeness, a lying prover, and one rejection per message.
 
-use panzk_voleith::agg::{AggProof, prove_agg, prove_agg_unchecked, verify_agg};
+use panzk_voleith::agg::{AggProof, Lie, prove_agg, prove_agg_lying, verify_agg};
 use panzk_voleith::field::Gf;
 use panzk_voleith::{Instance, Params, VoleError};
 use panzk_xorand::Circuit;
@@ -46,10 +46,37 @@ fn a_broken_row_from_a_liar_is_rejected() {
     let claims = c.outputs().iter().map(|l| (l.clone(), l.eval(&w))).collect();
     let inst = Instance { circuit: &c, fixed: vec![(3, pin[3])], claims };
     let p = Params::qrom_f();
-    let proof = prove_agg_unchecked(inst.clone(), &p, w, [5; 32]).unwrap();
+    let proof = prove_agg_lying(inst.clone(), &p, w, [5; 32], Lie::None).unwrap();
     assert_eq!(verify_agg(&inst, &p, &proof), Err(VoleError::Quicksilver));
 }
 
+/// Lies made inside Fiat-Shamir, each caught by the check it targets.
+#[test]
+fn each_lie_is_rejected_by_its_check() {
+    let c = Circuit::parse(TEXT).unwrap();
+    let pin = [false, false, true, true];
+    let inst = instance(&c, &pin);
+    let p = Params::qrom_f();
+    let lie = |l: Lie| verify_agg(&inst, &p, &prove_agg_lying(inst.clone(), &p, c.eval(&pin), [9; 32], l).unwrap());
+    assert_eq!(lie(Lie::None), Ok(()));
+    // A wrong H(c_i): the consistency hash, if a column of tree i has its hidden-index bit set,
+    // and otherwise the inner sumcheck's batched hash claim.
+    for i in [0, 5, 31] {
+        assert!(matches!(lie(Lie::Hash(i)), Err(VoleError::Consistency | VoleError::Quicksilver)), "hash {i}");
+    }
+    // A wrong mask block moves q*, and with it the outer sumcheck's claim.
+    for i in [0, 17] {
+        assert_eq!(lie(Lie::Mask(i)), Err(VoleError::Quicksilver), "mask {i}");
+    }
+    // A committed table that differs from what the coprocessor proved: only the PCS opening sees
+    // the table itself.
+    for t in [0, 3, 5] {
+        assert_eq!(lie(Lie::TableBit(t)), Err(VoleError::Commitment), "table bit {t}");
+    }
+}
+
+/// Messages altered after the fact: those absorbed before the grinding counter change `Delta`
+/// and fail the grinding; the later ones reach their own checks.
 #[test]
 fn each_tampered_message_is_rejected() {
     let c = Circuit::parse(TEXT).unwrap();
@@ -59,23 +86,25 @@ fn each_tampered_message_is_rejected() {
     let proof = prove_agg(inst.clone(), &p, c.eval(&pin), [9; 32]).unwrap();
     let check = |t: &AggProof| verify_agg(&inst, &p, t);
     assert_eq!(check(&proof), Ok(()));
-
-    // H(c_i) enters the consistency hash of the columns whose hidden-index bit is set; for a
-    // tree whose bit pattern leaves it out there, the inner sumcheck's hash claim catches it.
-    for i in [0, 5, 31] {
+    let before_ctr: [fn(&mut AggProof); 4] = [
+        |t| t.hc[3][0] ^= 1,
+        |t| t.cstar[2] += Gf::ONE,
+        |t| t.u_hash[0] ^= 1,
+        |t| t.msg3.b_tilde += Gf::ONE,
+    ];
+    for (n, f) in before_ctr.iter().enumerate() {
         let mut t = proof.clone();
-        t.hc[i][2] ^= 1 << 7;
-        assert!(matches!(check(&t), Err(VoleError::Consistency | VoleError::Quicksilver)), "hc {i}");
+        f(&mut t);
+        assert!(matches!(check(&t), Err(VoleError::Grinding | VoleError::Commitment)), "message {n}");
     }
-    // A mask block moves q*, so the outer sum's claim.
-    let mut t = proof.clone();
-    t.cstar[4] += Gf::ONE;
-    assert_eq!(check(&t), Err(VoleError::Quicksilver));
     let mut t = proof.clone();
     t.qs.finals[1] += Gf::Y;
     assert_eq!(check(&t), Err(VoleError::Quicksilver));
     let mut t = proof.clone();
     t.qs.outer[0][1] += Gf::ONE;
+    assert_eq!(check(&t), Err(VoleError::Quicksilver));
+    let mut t = proof.clone();
+    t.qs.inner[2][0] += Gf::ONE;
     assert_eq!(check(&t), Err(VoleError::Quicksilver));
     // A column value: the inner check, or (if it is consistent with that) the PCS opening.
     let mut t = proof.clone();
@@ -87,12 +116,6 @@ fn each_tampered_message_is_rejected() {
     let mut t = proof.clone();
     t.openings[3].siblings[1][0] ^= 1;
     assert_eq!(check(&t), Err(VoleError::Commitment));
-    let mut t = proof.clone();
-    t.u_hash[0] ^= 1;
-    assert_eq!(check(&t), Err(VoleError::Consistency));
-    let mut t = proof.clone();
-    t.msg3.b_tilde += Gf::ONE;
-    assert!(matches!(check(&t), Err(VoleError::Quicksilver | VoleError::Grinding | VoleError::Commitment)));
     let mut t = proof.clone();
     t.ctr ^= 1;
     assert!(matches!(check(&t), Err(VoleError::Grinding | VoleError::Commitment)));
