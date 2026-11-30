@@ -145,6 +145,23 @@ theorem limb_and (A B C D : Nat) (hA : A < 256) (hB : B < 256) :
   simp only [show (2 : Nat) ^ 8 = 256 from rfl] at e
   rw [Nat.add_comm A, Nat.add_comm B, e, Nat.add_comm]
 
+/-- A byte pair splits into nibble pairs under `and`. -/
+theorem nib_and (A B C D : Nat) (hA : A < 16) (hB : B < 16) :
+    (A + 16 * C) &&& (B + 16 * D) = (A &&& B) + 16 * (C &&& D) := by
+  have e := and_split 4 A C B D hA hB
+  simp only [show (2 : Nat) ^ 4 = 16 from rfl] at e
+  rw [Nat.add_comm A, Nat.add_comm B, e, Nat.add_comm]
+
+/-- A 16-bit limb pair splits into four nibble pairs under `and`. -/
+theorem nib4_and (a0 a1 a2 a3 b0 b1 b2 b3 : Nat) (ha0 : a0 < 16) (ha1 : a1 < 16) (ha2 : a2 < 16)
+    (hb0 : b0 < 16) (hb1 : b1 < 16) (hb2 : b2 < 16) :
+    (a0 + 16 * a1 + 256 * a2 + 4096 * a3) &&& (b0 + 16 * b1 + 256 * b2 + 4096 * b3) =
+      (a0 &&& b0) + 16 * (a1 &&& b1) + 256 * (a2 &&& b2) + 4096 * (a3 &&& b3) := by
+  have ea : a0 + 16 * a1 + 256 * a2 + 4096 * a3 = a0 + 16 * (a1 + 16 * (a2 + 16 * a3)) := by omega
+  have eb : b0 + 16 * b1 + 256 * b2 + 4096 * b3 = b0 + 16 * (b1 + 16 * (b2 + 16 * b3)) := by omega
+  rw [ea, eb, nib_and _ _ _ _ ha0 hb0, nib_and _ _ _ _ ha1 hb1, nib_and _ _ _ _ ha2 hb2]
+  omega
+
 theorem and_lt_65536 (a b : Nat) (hb : b < 65536) : a &&& b < 65536 :=
   Nat.and_lt_two_pow a (n := 16) hb
 
