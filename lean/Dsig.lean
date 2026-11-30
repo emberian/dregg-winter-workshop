@@ -106,6 +106,8 @@ import Dsig.Crypto.BitzZkGkr
 import Dsig.Crypto.BitzZkGkrCompose
 import Dsig.Crypto.BitzZkLeaf
 import Dsig.Crypto.OuterWrap
+import Dsig.Crypto.Phi71Chal
+import Dsig.Crypto.Phi71Field
 import Dsig.Attacks.PaperAttacksAndDefenses
 import Dsig.Ir.LogUpBridge
 import Dsig.Ir.IntReflect
