@@ -130,6 +130,7 @@ import Dsig.Compiler.RegionDescriptor.CompileBit
 import Dsig.Compiler.RegionDescriptor.Compile
 import Dsig.Compiler.RegionDescriptor.WordCompile
 import Dsig.Compiler.RegionDescriptor.WordTeeth
+import Dsig.Compiler.RegionDescriptor.WordFixed
 import Dsig.ZkStripe.CallTree
 import Dsig.ConcreteSecurity.Frac
 import Dsig.ConcreteSecurity.Counting
