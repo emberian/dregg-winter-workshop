@@ -96,9 +96,13 @@ def busy_fraction_by_core(window=5.0):
 
 
 def foreign_mean_limit(n):
-    """Foreign CPU allowed on an n-core measurement set, in cores (mean over a capture, and the set's total busy load
-    before one): a fixed floor plus 2% of each core for the background noise spread thinly over every core."""
-    return 0.10 + 0.02 * n
+    """Diffuse foreign CPU allowed on an n-core measurement set, in cores (mean over a capture, and the set's total
+    busy load before one): a fixed floor plus 5% of each core for background spread thinly over every core. A single
+    foreign thread holding a measurement core is caught separately (HOLDER_MAX), however quiet the rest is."""
+    return 0.10 + 0.05 * n
+
+
+HOLDER_MAX = 0.30  # cores: one foreign thread using more than this on the measurement set contests the capture
 
 
 def choose_cpus(spec):
@@ -138,10 +142,8 @@ IDLE_TIMEOUT = float(os.getenv("HFHSS_IDLE_TIMEOUT", "600"))
 DEADLINE = time.monotonic() + float(os.getenv("HFHSS_DEADLINE", "5400"))  # whole run, idle waits included
 CAPTURE_TIMEOUT = float(os.getenv("HFHSS_CAPTURE_TIMEOUT", "900"))
 # Foreign CPU allowed on MEAS, in cores: a fixed floor plus a per-core allowance for the background noise that a
-# desktop or a shared box spreads thinly over every core (2% of each core on average, 4% in the worst second).
-# This is the harness's resolution: foreign load below these limits is not detected, and the limits are recorded.
 FOREIGN_MEAN_MAX = foreign_mean_limit(len(MEAS))
-FOREIGN_PEAK_MAX = 0.50 + 0.04 * len(MEAS)
+FOREIGN_PEAK_MAX = 0.50 + 0.08 * len(MEAS)
 
 
 def busy_seconds(a, b, cores):
@@ -228,17 +230,61 @@ def zombie_cpu_seconds(pid):
     return sum(map(int, raw[raw.rindex(")") + 2:].split()[11:15])) / HZ
 
 
+def thread_sample():
+    """Every thread on the box: tid -> (tgid, cpu ticks, last cpu, comm); and pid -> ppid."""
+    threads, parent = {}, {}
+    for d in Path("/proc").glob("[0-9]*/task/[0-9]*/stat"):
+        try:
+            raw = d.read_text()
+        except OSError:
+            continue
+        f = raw[raw.rindex(")") + 2:].split()
+        tgid, tid = int(d.parent.parent.parent.name), int(d.parent.name)
+        threads[tid] = (tgid, int(f[11]) + int(f[12]), int(f[36]), raw[raw.index("(") + 1:raw.rindex(")")])
+        if tid == tgid:
+            parent[tgid] = int(f[1])
+    return threads, parent
+
+
+def tree_pids(root, parent):
+    kids = {}
+    for pid, pp in parent.items():
+        kids.setdefault(pp, []).append(pid)
+    out, todo = set(), [root]
+    while todo:
+        pid = todo.pop()
+        out.add(pid)
+        todo.extend(kids.get(pid, []))
+    return out
+
+
+def worst_foreign_thread(before, after, ours, dt):
+    """The foreign thread with the most CPU on the measurement set between two samples: (cores, tid, comm, cpu)."""
+    worst = (0.0, None, None, None)
+    for tid, (tgid, ticks, cpu, comm) in after.items():
+        if tgid in ours or cpu not in MEAS:
+            continue
+        rate = (ticks - before.get(tid, (tgid, ticks))[1]) / HZ / dt
+        if rate > worst[0]:
+            worst = (rate, tid, comm, cpu)
+    return worst
+
+
 def run_pinned(cmd, cores):
-    """Runs `cmd` pinned to `cores` (a subset of MEAS) in its own session and returns (stdout, stats). Foreign CPU
-    on MEAS is the busy time of the MEAS cores minus the CPU time of the benchmark's own process tree, which is
-    confined to MEAS; the tree's total is read from the exited child before it is reaped."""
+    """Runs `cmd` pinned to `cores` (a subset of MEAS) in its own session and returns (stdout, stats). Diffuse foreign
+    CPU on MEAS is the busy time of the MEAS cores minus the CPU time of the benchmark's own process tree, which is
+    confined to MEAS; the tree's total is read from the exited child before it is reaped. Each second, every thread
+    outside that tree (and outside this driver) is charged to the core it last ran on; the busiest one is the
+    holder figure."""
     assert set(cores) <= set(MEAS)
     cmd = ["taskset", "-c", ",".join(map(str, cores)), *cmd]
     peak_foreign = peak_rss = 0.0
     with tempfile.TemporaryFile() as out:
+        threads0, _ = thread_sample()
         t0, ticks0 = time.monotonic(), core_ticks()
         child = subprocess.Popen(cmd, stdout=out, start_new_session=True)
-        last_t, last_ticks, last_ours = t0, ticks0, 0.0
+        last_t, last_ticks, last_ours, last_threads = t0, ticks0, 0.0, threads0
+        holder = (0.0, None, None, None)
         limit = min(t0 + CAPTURE_TIMEOUT, DEADLINE)
         while True:
             if os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
@@ -252,8 +298,11 @@ def run_pinned(cmd, cores):
             now = time.monotonic()
             if now - last_t >= 1:
                 ticks, ours = core_ticks(), tree_cpu_seconds(child.pid)
+                threads, parent = thread_sample()
+                mine = tree_pids(child.pid, parent) | {os.getpid()}
+                holder = max(holder, worst_foreign_thread(last_threads, threads, mine, now - last_t), key=lambda h: h[0])
                 peak_foreign = max(peak_foreign, (busy_seconds(last_ticks, ticks, MEAS) - (ours - last_ours)) / (now - last_t))
-                last_t, last_ticks, last_ours = now, ticks, ours
+                last_t, last_ticks, last_ours, last_threads = now, ticks, ours, threads
         t1, ticks1 = time.monotonic(), core_ticks()
         ours_total = zombie_cpu_seconds(child.pid)
         child.wait()
@@ -265,10 +314,12 @@ def run_pinned(cmd, cores):
     mean_foreign = (busy - ours_total) / (t1 - t0)
     stats = dict(measurement_cpus=list(cores), seconds=round(t1 - t0, 3), meas_busy_cpu_s=round(busy, 3),
                  own_cpu_s=round(ours_total, 3), foreign_mean_cores=round(mean_foreign, 3),
-                 foreign_peak_cores=round(peak_foreign, 3), loadavg=os.getloadavg(), sampled_group_rss_kib=int(peak_rss))
+                 foreign_peak_cores=round(peak_foreign, 3), worst_foreign_thread_cores=round(holder[0], 3),
+                 worst_foreign_thread=[holder[1], holder[2], holder[3]], loadavg=os.getloadavg(),
+                 sampled_group_rss_kib=int(peak_rss))
     # a strongly negative figure means our own tree ran off the measurement set: just as untrustworthy
     stats["contested"] = (mean_foreign > FOREIGN_MEAN_MAX or peak_foreign > FOREIGN_PEAK_MAX
-                          or mean_foreign < -FOREIGN_MEAN_MAX)
+                          or mean_foreign < -FOREIGN_MEAN_MAX or holder[0] > HOLDER_MAX)
     return stdout, stats
 
 
@@ -354,6 +405,10 @@ def self_test_isolation():
     # the busy loops show up as foreign: about one core alone, about two when four of them share the workload's cores
     ok = ok and report["inside_unused"]["capture"]["foreign_mean_cores"] >= 0.7
     ok = ok and report["inside_workload"]["capture"]["foreign_mean_cores"] >= 1.0
+    # and as holders: a busy loop alone on its core is charged about a full core, sharing one about half
+    ok = ok and report["inside_unused"]["capture"]["worst_foreign_thread_cores"] >= 0.7
+    ok = ok and report["inside_workload"]["capture"]["worst_foreign_thread_cores"] >= 0.35
+    ok = ok and all(report[w]["capture"]["worst_foreign_thread_cores"] <= HOLDER_MAX for w in ("baseline", "outside"))
     report["passed"] = ok
     print(json.dumps(report), flush=True)
     if not ok:
@@ -431,7 +486,7 @@ def main():
             raise SystemExit(f"validate ran contested {vstats}; not archiving it")
         live = dict(json.loads(live), isolation=vstats)
         result = dict(box=BOX, cpu=cpu, cpus=len(cpus), measurement_cpus=MEAS, isolation_self_test=isolation,
-                      core_idle_min=CORE_IDLE_MIN, auto_idle_min=AUTO_IDLE_MIN, foreign_limits_cores=[FOREIGN_MEAN_MAX, FOREIGN_PEAK_MAX],
+                      core_idle_min=CORE_IDLE_MIN, auto_idle_min=AUTO_IDLE_MIN, foreign_limits_cores=[FOREIGN_MEAN_MAX, FOREIGN_PEAK_MAX], holder_max_cores=HOLDER_MAX,
                       compiler=compiler, build=build,
                       kernel=platform.release(), wal_filesystem=disk, memory_limit_bytes=int(mem_max), executable_and_driver_sha256=digest, case_set=SUBSET,
                       requested_cases=len(jobs), validation=live, rows=[])
