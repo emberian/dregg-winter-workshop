@@ -35,6 +35,7 @@ the idea proposes, with float scalings (generous to the idea):
 | 64 | 100 | 2560 | 0.00/0.00/0.20/1.00 | 0.00/0.00/0.00/0.00 | 1.00 |
 | 64 | 1000 | 640 | 0.00/0.00/0.15/0.25 | 0.00/0.00/0.00/0.00 | 0.80 |
 | 64 | 1000 | 2560 | 0.00/0.00/0.00/0.85 | 0.00/0.00/0.00/0.00 | 1.00 |
+| 256 | 100 | 640 | 0.00/0.10/0.10/0.10 | 0.00/0.10/0.10/0.10 | 0.00 |
 | 256 | 100 | 2560 | 0.00/0.00/0.45/0.45 | 0.00/0.00/0.00/0.00 | 0.95 |
 
 The strongest variant is log-domain ε-scaling, with β annealed geometrically over the iteration
@@ -111,42 +112,53 @@ the last iterate and the running (ergodic) average are checked at every step. Fi
 public per-coordinate scales: box widths for `x`, a public price cap for `y`. Each cell is the best
 iteration count over all weights and restart settings.
 
-PTDF form, 1% margin, iterations to a certified 0.5% gap (`pdhg_margin_sweep.py`; `—` = not within
-3000):
+The solver's margin decides what can certify. If the tightened LP's optimum is already more than
+0.5% above the true one, only iterates that leave the tightened set can pass. A fixed 1% margin
+did that on 4 of 7 seeds (Grok review), which was unfair to PDHG. Each cell below therefore takes
+the **best margin per seed** from {0.1%, 0.2%, 0.3%, 0.5%, 1%}. This is an oracle choice in
+PDHG's favour, since the right margin depends on private data. Weights {1, 3, 10, 30, 100} and
+both restart settings are swept; a second sweep over weights {100, 300, 1000} found nothing
+better. Iterations to a certified 0.5% gap (`pdhg_margin_sweep.py`; `—` = not within 3000 at any
+margin):
 
 | buses / units / lines | seed | warm 16-bit | warm float | cold 16-bit | cold float |
 |---|---|---|---|---|---|
-| 50 / 12 / 78 | 0 | 551 | 412 | 768 | 344 |
-| | 1 | — | 993 | — | 1240 |
-| | 2 | — | 2681 | — | 1787 |
-| | 3 | 318 | 305 | 961 | 306 |
-| | 5 | — | 1498 | — | 1258 |
-| | 6 | — | 1283 | 1454 | 887 |
-| | 7 | 2558 | 818 | — | 771 |
-| 300 / 60 / 470 | 0 | 1751 | 494 | — | 1169 |
+| 50 / 12 / 78 | 0 | 364 | 364 | 405 | 337 |
+| | 1 | 1100 | 513 | 1039 | 597 |
+| | 2 | 898 | 688 | 1421 | 463 |
+| | 3 | 318 | 305 | 396 | 306 |
+| | 5 | 784 | 659 | 959 | 683 |
+| | 6 | 719 | 569 | 565 | 521 |
+| | 7 | 468 | 464 | 1043 | 613 |
+| 300 / 60 / 470 | 0 | 1751 | 494 | — | 1078 |
 | | 1 | — | 787 | 2404 | 950 |
-| | 2 | — | 893 | — | 1199 |
+| | 2 | — | 880 | — | 1142 |
 | | 3 | — | 529 | 2333 | 1032 |
 
-- At 3%, 5% and 10% margins nothing certifies 0.5% on any 50-bus seed. The only exception is one
-  16-bit run at 2319 iterations. The tightening costs more than the gap.
-- Warm-started 16-bit runs fail within 3000 iterations on 4/7 seeds at 50 buses and 3/4 at 300.
-  Counting a seed as failed only when both warm and cold 16-bit fail gives 3/7 and 1/4. Which
-  check fails (feasibility, dual bound, or clipping at the public scale) was not isolated.
-- At 50 buses, warm start is no better than cold across this step. Base and stepped optima each
-  have 11 active constraints, and their symmetric difference is 10–14 on seeds 0–3. At 300 buses
-  warm start halves the float count.
+- With the margin chosen per seed, every 50-bus seed certifies in 16 bits. An earlier version of
+  this note reported 16-bit failures at 50 buses; those came from the fixed margin. At 300 buses,
+  warm-started 16-bit fails on 3/4 seeds even at the best margin. Which check fails (feasibility,
+  dual bound, or clipping at the public scale) was not isolated.
+- The best margins (warm float, 50 buses) are 0.2–1%. At those margins the tightened optimum sits
+  0.08–0.41% above the true one.
+- At 50 buses, warm start is no better than cold across this step. At 300 buses it roughly halves
+  the float count.
 - The B-θ form (62 variables) needed ≥ 2048 iterations, or did not finish within 5000 on most
   seeds. That run predates the review fixes (±π box, last iterate only), so it is not reported as
   a number.
 
-The idea's threshold is 150. Vanilla PDHG with restarts and ergodic checking misses it on every
-seed at both sizes, by 2× to 18×. PDLP's full heuristic set (adaptive steps, primal-weight
-updates, feasibility polishing) usually gains 2–5×, which still misses on most seeds. I haven't
-run full PDLP. If someone wants to reopen this, that's the run to do.
+The idea's threshold is 150. Vanilla PDHG with restarts, ergodic checking and an oracle-chosen
+margin misses it on every seed at both sizes: by 2.0–4.6× (warm float, 50 buses) and 3.3–5.9×
+(warm float, 300 buses). *Unrun hypothesis:* PDLP's full heuristic set (adaptive steps,
+primal-weight updates, feasibility polishing) is often reported to gain 2–5×. A gain at the top
+of that range would put most 50-bus seeds under 150. So the kill is **of vanilla PDHG at this
+budget**. Full PDLP on these instances is the run that could reopen it, and it hasn't been done.
+The redirect stands either way, because the warm-started dual simplex needs one to two orders of
+magnitude fewer steps.
 
-**The redirect** (`warm_simplex_pivots.py`): HiGHS dual simplex (floating point) on the PTDF LP,
-with balance plus one two-sided row per line (79 rows at 50 buses, 471 at 300), warm-started from
+**The redirect** (`warm_simplex_pivots.py`): HiGHS dual simplex (floating point) on the PTDF LP
+with the true limits (margin 0: an exact method needs no margin), with balance plus one
+two-sided row per line (79 rows at 50 buses, 471 at 300), warm-started from
 the base case's optimal basis with presolve off. Pivots across the same step:
 
 | buses | seeds | warm pivots | cold pivots |
