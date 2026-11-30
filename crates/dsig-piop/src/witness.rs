@@ -26,6 +26,10 @@ pub enum WitnessError {
     FirstPhaseChanged { table: String, column: String },
     /// The witness given to [`crate::zk::ZkPhase2::finish`] is for another descriptor.
     DescriptorChanged,
+    /// A bus term's denominator `alpha - sum_k beta^k tuple_k` is zero on row `row` of `table` at
+    /// the drawn challenges, so the hiding prover's blinded inverse of it (or of a product of
+    /// denominators that includes it) does not exist.
+    BusDenominatorZero { table: String, row: usize },
 }
 
 /// `[table][column] -> values`; unassigned columns are empty.
