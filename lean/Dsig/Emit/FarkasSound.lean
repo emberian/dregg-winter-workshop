@@ -14,7 +14,10 @@ window) infeasible over the integers. The conclusion has the shape of
 The proof reads the `farkas_sum` bus as a chain (`s` of row `0` is zero, `s` of row `i + 1` is
 `t` of row `i`, `t` of the last row is `(0, …, 0, fb)`), so the field column sums are
 `Σ_i y_i a_j[i] = 0` and `Σ_i y_i b[i] = fb`; the range bounds make them integer identities, and
-`fb < 0`. A feasible `x` would give `0 = Σ_j x_j Σ_i y_i a_j[i] ≤ Σ_i y_i b[i] < 0`.
+`fb < 0`. `compileFarkasDescriptor_combination` states exactly these facts about the committed
+multipliers, as a `Dsig.CertCheckers.FarkasCombination` of `farkasSystem`; a feasible point,
+integer or rational, would give `0 = Σ_j x_j Σ_i y_i a_j[i] ≤ Σ_i y_i b[i] < 0`
+(`FarkasCombination.infeasible`, `FarkasCombination.infeasible_rat`).
 
 `tooth_farkas_drop_y_range`: without `y_range` a negative multiplier certifies the feasible
 system `0 ≤ 1`. -/
@@ -540,53 +543,6 @@ private theorem sum_zero {L : List Nat} {f : Nat → Int} (h : ∀ i ∈ L, f i 
   | cons a L ih => simp only [List.map_cons, List.sum_cons, h a List.mem_cons_self,
       ih fun i hi => h i (List.mem_cons_of_mem _ hi), Int.add_zero]
 
-private theorem sum_le_sum {L : List Nat} {f g : Nat → Int} (h : ∀ i ∈ L, f i ≤ g i) :
-    (L.map f).sum ≤ (L.map g).sum := by
-  induction L with
-  | nil => exact Int.le_refl 0
-  | cons a L ih =>
-    simp only [List.map_cons, List.sum_cons]
-    exact Int.add_le_add (h a List.mem_cons_self) (ih fun i hi => h i (List.mem_cons_of_mem _ hi))
-
-private theorem mul_sum (c : Int) (L : List Nat) (f : Nat → Int) :
-    c * (L.map f).sum = (L.map fun i => c * f i).sum := by
-  induction L with
-  | nil => simp
-  | cons a L ih => simp only [List.map_cons, List.sum_cons, Int.mul_add, ih]
-
-private theorem sum_add (L : List Nat) (f g : Nat → Int) :
-    (L.map fun i => f i + g i).sum = (L.map f).sum + (L.map g).sum := by
-  induction L with
-  | nil => simp
-  | cons a L ih => simp only [List.map_cons, List.sum_cons, ih]; omega
-
-private theorem sum_comm (L M : List Nat) (f : Nat → Nat → Int) :
-    (L.map fun i => (M.map fun j => f i j).sum).sum = (M.map fun j => (L.map fun i => f i j).sum).sum := by
-  induction L with
-  | nil => simp only [List.map_nil, List.sum_nil]; exact (sum_zero fun _ _ => rfl).symm
-  | cons a L ih =>
-    simp only [List.map_cons, List.sum_cons]
-    rw [ih, ← sum_add]
-
-private theorem dot_eq_sum : ∀ (as xs : List Int),
-    dot as xs = ((List.range as.length).map fun j => as.getD j 0 * xs.getD j 0).sum
-  | [], _ => by simp [dot]
-  | a :: as, [] => by
-    simp only [dot]
-    exact (sum_zero fun j _ => by simp).symm
-  | a :: as, x :: xs => by
-    simp only [dot, List.length_cons, List.range_succ_eq_map, List.map_cons, List.map_map,
-      List.sum_cons, List.getD_cons_zero]
-    rw [dot_eq_sum as xs]
-    congr 1
-
-private theorem dot_range (n : Nat) (f : Nat → Int) (xs : List Int) :
-    dot ((List.range n).map f) xs = ((List.range n).map fun j => f j * xs.getD j 0).sum := by
-  rw [dot_eq_sum, List.length_map, List.length_range]
-  refine congrArg List.sum (List.map_congr_left fun j hj => ?_)
-  rw [List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range (List.mem_range.mp hj)]
-  rfl
-
 /-! ### The theorem -/
 
 /-- The public system an assignment carries: row `i` is `Σ_j a{j}[i] x_j ≤ b[i]`, every entry read
@@ -601,13 +557,32 @@ private theorem budget {logRows logRange : Nat} (hR : 1 ≤ logRange) (hsz : log
   rw [Nat.shiftLeft_eq, Nat.shiftLeft_eq, Nat.one_mul, Nat.one_mul, ← Nat.pow_add, ← Nat.pow_add]
   exact Nat.pow_le_pow_right (by decide) (by omega)
 
-/-- **Soundness.** A satisfying assignment of `compileFarkasDescriptor logRows vars logRange`
-makes the public integer system it carries infeasible. -/
-theorem compileFarkasDescriptor_sound {logRows vars logRange : Nat} (hR : 1 ≤ logRange)
+private theorem farkasSystem_length (logRows vars : Nat) (pub : TableAssignment) :
+    (farkasSystem logRows vars pub).length = 1 <<< logRows := by
+  simp [farkasSystem]
+
+private theorem farkasSystem_rowAt {logRows vars : Nat} {pub : TableAssignment} {i : Nat}
+    (hi : i < 1 <<< logRows) :
+    rowAt (farkasSystem logRows vars pub) i =
+      ⟨(List.range vars).map fun j => readInt (pub "row" s!"a{j}" i), readInt (pub "row" "b" i)⟩ := by
+  unfold rowAt farkasSystem
+  rw [List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range hi]
+  rfl
+
+private theorem getD_range_map {n j : Nat} (f : Nat → Int) :
+    ((List.range n).map f).getD j 0 = if j < n then f j else 0 := by
+  rw [List.getD_eq_getElem?_getD, List.getElem?_map]
+  split
+  · rw [List.getElem?_range (by assumption)]; rfl
+  · rw [List.getElem?_eq_none (by rw [List.length_range]; omega)]; rfl
+
+/-- **The combination.** A satisfying assignment of `compileFarkasDescriptor logRows vars
+logRange` commits, in its `y` column, nonnegative integer multipliers that combine the public
+system `farkasSystem logRows vars pub` into `0 ≤ c` with `c < 0`. -/
+theorem compileFarkasDescriptor_combination {logRows vars logRange : Nat} (hR : 1 ≤ logRange)
     (hR24 : logRange ≤ 24) (hsz : logRows + 2 * logRange ≤ 60) (pub w : TableAssignment)
     (h : Sat (compileFarkasDescriptor logRows vars logRange) pub w) :
-    ¬ ∃ x : List Int, ∀ r ∈ farkasSystem logRows vars pub, dot r.coeff x ≤ r.bound := by
-  rintro ⟨x, hx⟩
+    FarkasCombination (farkasSystem logRows vars pub) (fun i => ((w "row" "y" i).val : Int)) := by
   have hc := chain h (by omega)
   let T := 1 <<< logRows
   let half := rangeHalf logRange
@@ -687,24 +662,33 @@ theorem compileFarkasDescriptor_sound {logRows vars logRange : Nat} (hR : 1 ≤ 
     have := eq_of_cong_small h1 (natAbs_sub_lt hga hb (by have := p61_big; omega))
     show ((List.range T).map fun i => Y i * readInt (pub "row" "b" i)).sum < 0
     omega
-  -- a feasible `x` would make the combination nonnegative
-  have hrow : ∀ i ∈ List.range T, Y i * ((List.range vars).map fun j => A i j * x.getD j 0).sum ≤ Y i * B i := by
-    intro i hi
-    have hxi := hx _ (List.mem_map.mpr ⟨i, hi, rfl⟩)
-    simp only at hxi
-    rw [dot_range] at hxi
-    exact Int.mul_le_mul_of_nonneg_left hxi (hY i (List.mem_range.mp hi)).1
-  have hle := sum_le_sum hrow
-  have hzero : ((List.range T).map fun i => Y i * ((List.range vars).map fun j => A i j * x.getD j 0).sum).sum = 0 := by
-    simp only [mul_sum]
-    rw [sum_comm]
-    refine sum_zero fun j hj => ?_
-    have : ((List.range T).map fun i => Y i * (A i j * x.getD j 0)).sum =
-        ((List.range T).map fun i => Y i * A i j).sum * x.getD j 0 := by
-      rw [Int.mul_comm, mul_sum]
-      exact congrArg List.sum (List.map_congr_left fun i _ => by rw [Int.mul_comm (x.getD j 0), Int.mul_assoc])
-    rw [this, hcol j (List.mem_range.mp hj), Int.zero_mul]
-  omega
+  refine ⟨fun i hi => (hY i (by rwa [farkasSystem_length] at hi)).1, fun j => ?_, ?_⟩
+  · unfold colCombination
+    rw [farkasSystem_length]
+    by_cases hj : j < vars
+    · refine Eq.trans (congrArg List.sum (List.map_congr_left fun i hi => ?_)) (hcol j hj)
+      rw [farkasSystem_rowAt (List.mem_range.mp hi), getD_range_map]; simp [hj]; rfl
+    · exact sum_zero fun i hi => by
+        rw [farkasSystem_rowAt (List.mem_range.mp hi), getD_range_map]; simp [hj]
+  · unfold boundCombination
+    rw [farkasSystem_length]
+    refine Int.lt_of_le_of_lt (Int.le_of_eq (congrArg List.sum (List.map_congr_left fun i hi => ?_))) hneg
+    rw [farkasSystem_rowAt (List.mem_range.mp hi)]
+
+/-- **Soundness.** A satisfying assignment of `compileFarkasDescriptor logRows vars logRange`
+makes the public integer system it carries infeasible. -/
+theorem compileFarkasDescriptor_sound {logRows vars logRange : Nat} (hR : 1 ≤ logRange)
+    (hR24 : logRange ≤ 24) (hsz : logRows + 2 * logRange ≤ 60) (pub w : TableAssignment)
+    (h : Sat (compileFarkasDescriptor logRows vars logRange) pub w) :
+    ¬ ∃ x : List Int, ∀ r ∈ farkasSystem logRows vars pub, dot r.coeff x ≤ r.bound :=
+  (compileFarkasDescriptor_combination hR hR24 hsz pub w h).infeasible
+
+/-- **Soundness over the rationals.** The same system has no rational solution either. -/
+theorem compileFarkasDescriptor_sound_rat {logRows vars logRange : Nat} (hR : 1 ≤ logRange)
+    (hR24 : logRange ≤ 24) (hsz : logRows + 2 * logRange ≤ 60) (pub w : TableAssignment)
+    (h : Sat (compileFarkasDescriptor logRows vars logRange) pub w) :
+    ¬ ∃ x : List Rat, ∀ r ∈ farkasSystem logRows vars pub, dotRat r.coeff x ≤ r.bound :=
+  (compileFarkasDescriptor_combination hR hR24 hsz pub w h).infeasible_rat
 
 /-- The emitted instance is covered. -/
 theorem farkasR8V3_sound (pub w : TableAssignment) (h : Sat farkasR8V3Descriptor pub w) :
