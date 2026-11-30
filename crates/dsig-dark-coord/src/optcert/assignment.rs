@@ -132,6 +132,23 @@ impl Assignment {
         Lp { c: self.c.iter().map(|&v| q(v)).collect(), lo: vec![Q::zero(); n * n], hi: vec![Q::one(); n * n], rows }
     }
 
+    /// The assignment instance whose [`Assignment::to_lp`] is exactly `lp` (same variable
+    /// order, rows, boxes, and integer costs that fit `i64`), or `None`. A backend that takes
+    /// this path certifies against `lp` itself, since the two programs are identical.
+    pub fn from_lp(lp: &Lp) -> Option<Self> {
+        use num_traits::ToPrimitive;
+        let nn = lp.vars();
+        let n = (nn as f64).sqrt().round() as usize;
+        if n * n != nn || lp.rows.len() != 2 * n {
+            return None;
+        }
+        let c = lp.c.iter().map(|v| v.is_integer().then(|| v.to_integer().to_i64()).flatten()).collect::<Option<Vec<i64>>>()?;
+        let a = Self { n, c };
+        let same_rows = lp.rows.iter().zip(&a.to_lp().rows).all(|(r, s)| r.sense == s.sense && r.rhs == s.rhs && r.coeffs == s.coeffs);
+        let boxes = lp.lo.iter().all(Q::is_zero) && lp.hi.iter().all(Q::is_one) && lp.lo.len() == nn && lp.hi.len() == nn;
+        (same_rows && boxes).then_some(a)
+    }
+
     /// `v_j = min_i (c_ij − u_i)`: the largest column potentials feasible with `u`.
     pub fn column_min(&self, u: &[i64]) -> Vec<i64> {
         let n = self.n;
@@ -384,6 +401,25 @@ mod tests {
         assert_ne!(Assignment::generate(16, f, 1).c, Assignment::generate(16, Family::Uniform { c_max: 1000 }, 1).c);
         let t = Assignment::generate(64, Family::Tied { levels: 3, step: 7 }, 0);
         assert!(t.c.iter().all(|&c| c == 0 || c == 7 || c == 14));
+    }
+
+    #[test]
+    fn from_lp_recovers_the_instance_and_refuses_a_changed_program() {
+        let a = Assignment::generate(9, Family::Uniform { c_max: 1000 }, 2);
+        let lp = a.to_lp();
+        assert_eq!(Assignment::from_lp(&lp), Some(a.clone()));
+        let mut rhs = lp.clone();
+        rhs.rows[4].rhs = q(2);
+        assert_eq!(Assignment::from_lp(&rhs), None);
+        let mut frac = lp.clone();
+        frac.c[3] = crate::optcert::lp::q_frac(1, 2);
+        assert_eq!(Assignment::from_lp(&frac), None);
+        let mut boxed = lp.clone();
+        boxed.hi[0] = q(2);
+        assert_eq!(Assignment::from_lp(&boxed), None);
+        let mut le = lp;
+        le.rows[11].sense = Sense::Le;
+        assert_eq!(Assignment::from_lp(&le), None);
     }
 
     // ---- negative tests: each certificate below is wrong in one named way ----
