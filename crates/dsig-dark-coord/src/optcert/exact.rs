@@ -133,17 +133,13 @@ pub fn solve(a: &[Vec<BigInt>], b: &[Q]) -> Option<(Vec<Q>, SolveStats)> {
     }
     let den = b.iter().fold(BigInt::one(), |l, v| l.lcm(v.denom()));
     let bi: Vec<BigInt> = b.iter().map(|v| (v * Q::from_integer(den.clone())).to_integer()).collect();
-    // Hadamard bound on every Cramer numerator and the determinant: Π over columns of the
-    // larger of the column's norm and |b|, in bits
-    let col_bits = |j: usize| -> f64 {
-        let s: f64 = a.iter().map(|r| r[j].to_f64().unwrap_or(f64::INFINITY).powi(2)).sum();
-        0.5 * s.max(1.0).log2()
-    };
-    let b_bits = 0.5 * bi.iter().map(|v| v.to_f64().unwrap_or(f64::INFINITY).powi(2)).sum::<f64>().max(1.0).log2();
-    let hadamard: f64 = (0..m).map(col_bits).sum::<f64>() + b_bits.max(0.0) + 1.0;
-    if !hadamard.is_finite() {
-        return None;
-    }
+    // Hadamard bound on every Cramer numerator and the determinant, in bits: a column of `m`
+    // entries below `2^k` has norm below `2^k √m`. Computed from exact bit lengths, so no entry
+    // size overflows it.
+    let half_log_m = 0.5 * (m as f64).log2();
+    let col_bits = |j: usize| -> f64 { a.iter().map(|r| r[j].bits()).max().unwrap_or(0) as f64 + half_log_m };
+    let b_bits = bi.iter().map(|v| v.bits()).max().unwrap_or(0) as f64 + half_log_m;
+    let hadamard: f64 = (0..m).map(col_bits).sum::<f64>() + b_bits + 1.0;
     let lu = PRIMES.iter().find_map(|&p| LuModP::new(a, p))?;
     let p = lu.p;
     let pb = BigInt::from(p);
@@ -233,6 +229,16 @@ mod tests {
             }
             assert!(!witness, "{a} witnesses that {n} is composite");
         }
+    }
+
+    #[test]
+    fn entries_beyond_f64_range_still_solve() {
+        // 2^512 squared overflows f64; the bound is computed from bit lengths
+        let big = BigInt::from(1) << 600u32;
+        let a = vec![vec![big.clone(), BigInt::from(0)], vec![BigInt::from(1), BigInt::from(1)]];
+        let (x, _) = solve(&a, &[q(1), q(1)]).unwrap();
+        assert_eq!(x[0], Q::new(BigInt::from(1), big.clone()));
+        assert_eq!(x[1], q(1) - Q::new(BigInt::from(1), big));
     }
 
     #[test]
