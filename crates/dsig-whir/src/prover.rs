@@ -151,7 +151,8 @@ enum Oracle<'a> {
 
 /// A later round's oracle, kept as its coefficients and its Merkle tree. The codeword is
 /// recomputed block by block ([`encode_block`]) to hash it and to read the cells a query needs,
-/// so no codeword of the round is ever held whole.
+/// so at most a wave of blocks is held at once ([`Streamed::wave`]); a round whose codeword is a
+/// single block holds that block, the whole (small) codeword.
 struct Streamed {
     coef: Vec<Ext5>,
     log_domain: usize,
@@ -215,11 +216,15 @@ impl Streamed {
     /// one of them once.
     fn cells(&self, positions: &[usize]) -> Vec<Ext5> {
         let (block, _) = encode_blocks(self.coef.len(), self.log_domain);
-        let mut needed: Vec<usize> = positions.iter().map(|p| p / block).collect();
-        needed.sort_unstable();
+        let mut order: Vec<usize> = (0..positions.len()).collect();
+        order.sort_unstable_by_key(|&i| positions[i]);
+        let mut needed: Vec<usize> = order.iter().map(|&i| positions[i] / block).collect();
         needed.dedup();
         let found = self.for_blocks(&needed, |b, blk| {
-            positions.iter().enumerate().filter(|(_, p)| **p / block == b).map(|(i, p)| (i, blk[p % block])).collect::<Vec<_>>()
+            // The requests in block `b` are a run of `order`, found by binary search.
+            let lo = order.partition_point(|&i| positions[i] / block < b);
+            let hi = order.partition_point(|&i| positions[i] / block <= b);
+            order[lo..hi].iter().map(|&i| (i, blk[positions[i] % block])).collect::<Vec<_>>()
         });
         let mut out = vec![Ext5::ZERO; positions.len()];
         for (i, v) in found.into_iter().flatten() {
