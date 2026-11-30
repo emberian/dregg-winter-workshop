@@ -1,13 +1,17 @@
-//! The weld's test regions as Lean terms, and the Lean-lowered circuits against the Rust builder.
+//! The weld's test regions as Lean terms, and the pinned Lean-lowered circuits the weld proves with.
 //!
 //! `pan_cases()` are the Pancake programs the weld's tests lower (bitwise, composition, loop,
 //! gated and plain subtraction, comparisons and shifts, `<` and `-` at the 59-bit limit, the packet
-//! and guardrail programs), through the Rust front end `pan_to_region`. `DSIG_WRITE_WELD_REGIONS=1` writes their regions, rendered by
-//! `region_lean_term`, into `lean/Dsig/Hypergraph/WeldRegions.lean`; without it the test checks
-//! that file is current. Regions no Pancake program gives (division, a `Gamma` width case,
-//! `Box` nodes) are written in Lean (`WeldHandRegions.lean`). The Lean emitter lowers all of
-//! them with `lowerChecked` into the pinned `weld_circuits` bundle, and the tests here read
-//! every region back from its key and compare the Rust lowering with the pinned circuit.
+//! and guardrail programs), through the Rust front end `pan_to_region`.
+//! `DSIG_WRITE_WELD_REGIONS=1` writes their regions, rendered by `region_lean_term`, into
+//! `lean/Dsig/Hypergraph/WeldRegions.lean`; without it the test checks that file is current.
+//! Regions no Pancake program gives (division, a `Gamma` width case, `Box` nodes, an `Index`
+//! output) are written in Lean (`WeldHandRegions.lean`); `dsig-catena` generates the regions it
+//! proves (`CatenaWeldRegions.lean`). The Lean emitter lowers all of them with `lowerChecked`
+//! into the pinned `weld_circuits` bundle, which is the only source of the weld's circuits
+//! (`lower_region_to_circuit`, `prove_region` and `region_witness` look a region up there). Until
+//! the Rust lowering was deleted, the tests here also checked each pinned circuit equal to it
+//! field for field and each hint-filled witness equal to its witness.
 
 use dsig_field::rng::XofRng;
 use dsig_field::{Fp, Transcript};
@@ -75,18 +79,18 @@ fn lean_region_file_is_current() {
     assert!(on_disk == text, "lean/Dsig/Hypergraph/WeldRegions.lean is stale: rerun with DSIG_WRITE_WELD_REGIONS=1");
 }
 
-/// Every pinned region, read back from its key, renders to that key; the Rust lowering of each is
-/// the pinned Lean circuit field for field; the Pancake regions are the generated ones.
+/// Every pinned region, read back from its key, renders to that key and is looked up to its own
+/// entry, which is what `lower_region_to_circuit` returns; the Pancake regions are the generated
+/// ones.
 #[test]
-fn pinned_lean_circuits_equal_the_rust_lowering() {
+fn pinned_regions_render_back_to_their_keys() {
     let pinned = pinned_regions().unwrap();
     for (name, r, spec) in &pinned {
         let key = region_lean_term(r);
         let p = pinned_region_circuits().iter().find(|p| p.name == *name).unwrap();
         assert_eq!(p.key, key, "{name}: the key does not render back");
-        let rust = lower_region_to_circuit(r, spec).unwrap();
-        assert!(p.circuit == rust, "{name}: the pinned Lean circuit differs from the Rust lowering");
         assert!(std::ptr::eq(pinned_region_circuit(r, spec).unwrap(), &p.circuit));
+        assert!(lower_region_to_circuit(r, spec).unwrap() == p.circuit, "{name}");
     }
     let pan = pan_cases();
     for (name, r, bits) in &pan {
@@ -168,9 +172,9 @@ fn sample(r: &Region, spec: &ProofSpec, seed: u64) -> Vec<Val> {
         .collect()
 }
 
-/// The hint table is complete: on sample inputs the witness it fills is the Rust prover's
-/// witness, it satisfies the circuit (every zero check `0`), and the circuit's outputs are the
-/// region's semantics.
+/// The hint table is complete: on sample inputs with an honest witness (`Region::eval_honest`)
+/// the witness it fills satisfies the circuit (every zero check `0`), and the circuit's outputs
+/// are the region's semantics.
 #[test]
 fn hint_table_fills_the_honest_witness() {
     for (name, r, spec) in pinned_regions().unwrap() {
@@ -178,9 +182,11 @@ fn hint_table_fills_the_honest_witness() {
         let mut filled = 0;
         for seed in 0..28u64 {
             let ins = sample(&r, &spec, seed);
-            let Ok(rust) = region_witness(&r, &spec, &ins) else { continue };
+            if r.eval_honest(&ins).is_err() {
+                continue;
+            }
             let lean = fill_witness(p, &ins).unwrap_or_else(|e| panic!("{name}: {e:?}"));
-            assert_eq!(lean, rust, "{name}: hint-filled witness differs from the Rust prover's");
+            assert_eq!(region_witness(&r, &spec, &ins).unwrap(), lean, "{name}");
             let out = p.circuit.hg.eval(&lean).unwrap();
             assert!(p.circuit.zero_outputs.iter().all(|&z| out[z] == Fp::ZERO), "{name}: a zero check fails");
             let want: Vec<Fp> = r.eval(&ins).unwrap().iter().map(|v| v.as_fp()).collect();
@@ -197,8 +203,10 @@ fn hint_table_fills_the_honest_witness() {
     for (name, seed) in [("cmp_shift", 2), ("cmp_shift", 1), ("gated_sub", 2), ("gamma_width", 3), ("divrem", 1)] {
         let (_, r, spec) = regions.iter().find(|(n, _, _)| n == name).unwrap();
         let ins = sample(r, spec, seed);
-        let rust = region_witness(r, spec, &ins).unwrap_or_else(|e| panic!("{name}/{seed}: {e:?}"));
-        assert_eq!(fill_witness(pinned_region(r, spec).unwrap(), &ins).unwrap(), rust, "{name}/{seed}");
+        let w = region_witness(r, spec, &ins).unwrap_or_else(|e| panic!("{name}/{seed}: {e:?}"));
+        let out = pinned_region_circuit(r, spec).unwrap().hg.eval(&w).unwrap();
+        let p = pinned_region(r, spec).unwrap();
+        assert!(p.circuit.zero_outputs.iter().all(|&z| out[z] == Fp::ZERO), "{name}/{seed}");
     }
 }
 

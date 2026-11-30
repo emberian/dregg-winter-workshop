@@ -23,9 +23,13 @@
 //! * Catena definitions enter as regions built by the `dsig-catena` crate, which lowers the
 //!   runtime graphs of the upstream catena-lang compiler (this crate parses no `.hex`).
 //! * Arrow 1 ([`lower_region_to_circuit`], [`prove_region`], [`verify_region`]): the whole
-//!   region becomes ONE [`OpenHypergraph`], proved by [`prove_optic_with_shout`]. Word operations
-//!   become exact `F_p` gadgets under a static bit-width discipline (every word wire carries a
-//!   constraint-enforced bound `< 2^bits`, `bits <= 60 < log2 p`, so no relation aliases mod `p`):
+//!   region becomes ONE [`OpenHypergraph`], proved by [`prove_optic_with_shout`]. The circuit is
+//!   not built here: Lean lowers each region (`Dsig.Hypergraph.Weld.lowerChecked`, with
+//!   `lowerChecked_sound`), the circuits are emitted as the pinned bundle [`WELD_CIRCUITS_CBOR`]
+//!   with a witness hint table, and a region is looked up by its Lean term and input widths; a
+//!   region that is not pinned has no circuit. The Lean lowering's word operations
+//!   are exact `F_p` gadgets under a static bit-width discipline (every word wire carries a
+//!   constraint-enforced bound `< 2^bits`, `bits <= 59 < log2 p`, so no relation aliases mod `p`):
 //!   range checks are 8-bit-limb Shout lookups into one shared 256-entry table, comparisons and Euclidean
 //!   division are witness + gap gadgets, bitwise operations decompose into Boolean witnesses.
 //!   `Gamma` arms are both lowered and multiplexed; every constraint inside an arm is gated by the
@@ -61,34 +65,8 @@ use crate::optic_shout::{
     OpticShoutError, OpticShoutProof, prove_optic_with_shout, verify_optic_with_shout,
 };
 
-/// Copy `g` into `b` with its input leg identified with `ins`; returns the images of its outputs
-/// (the lowering of a `Box` node; part of the M11 front end). Edges are copied in list order, as
-/// the Lean `spliceW` does; an edge reading a wire no earlier edge or input defines is refused.
-fn splice(b: &mut Builder, g: &OpenHypergraph, ins: &[WireId]) -> Result<Vec<WireId>, HgError> {
-    if ins.len() != g.inputs.len() {
-        return Err(HgError::InputLen);
-    }
-    let mut map: Vec<Option<WireId>> = vec![None; g.num_wires()];
-    for (w, i) in g.inputs.iter().zip(ins) {
-        map[*w as usize] = Some(*i);
-    }
-    for e in 0..g.ops.len() {
-        let srcs: Vec<WireId> = g
-            .sources(e)
-            .iter()
-            .map(|w| map[*w as usize].ok_or(HgError::NotFunctional { wire: *w as usize }))
-            .collect::<Result<_, _>>()?;
-        let outs = b.edge(g.ops[e], g.payload(e), &srcs);
-        for (w, o) in g.targets(e).iter().zip(outs) {
-            map[*w as usize] = Some(o);
-        }
-    }
-    g.outputs.iter().map(|w| map[*w as usize].ok_or(HgError::NotFunctional { wire: *w as usize })).collect()
-}
-
 /// The base-field modulus `p = 2^61 - 2^54 + 1`, as the emitted Pancake helpers see it.
 pub const FP_MODULUS: u64 = (1 << 61) - (1 << 54) + 1;
-/// Largest static width of a word wire in the proof regime.
 /// Largest static width of a word wire in the proof regime. Every gadget identity is a sum of at
 /// most three terms of magnitude `< 2^59` (or `q d + r < 2^59`), so it lies strictly inside
 /// `(-p, p)` and holds in `F_p` iff it holds in `Z` (`2^60 < p`). At 60 bits `x - y - d` can equal
@@ -121,6 +99,14 @@ pub enum WeldError {
     Witness(String),
     Graph(HgError),
     Proof(OpticShoutError),
+    /// The region has no pinned circuit at these widths, or the pinned bundle is malformed.
+    Load(LoadError),
+}
+
+impl From<LoadError> for WeldError {
+    fn from(e: LoadError) -> Self {
+        Self::Load(e)
+    }
 }
 
 impl From<HgError> for WeldError {
@@ -1365,6 +1351,20 @@ impl Region {
 
     /// Denotational semantics (Pancake word semantics; `F_p` inside boxes).
     pub fn eval(&self, ins: &[Val]) -> Result<Vec<Val>, WeldError> {
+        self.eval_in(ins, false)
+    }
+
+    /// [`Region::eval`], refusing what the circuit has no honest witness for on the path the
+    /// inputs take (untaken `Gamma` arms are not evaluated): a division or remainder by zero, a
+    /// subtraction that underflows, a `Narrow` of a value wider than its bound
+    /// ([`WeldError::Witness`]). These are the cases in which the circuit's gadgets cannot be
+    /// satisfied with the region's value (`divremW_sound`: `d > 0`; the subtraction gadget ranges
+    /// `x - y`; `checkRange_sound`: `< 2^bits`). Width errors are the lowering's, decided before.
+    pub fn eval_honest(&self, ins: &[Val]) -> Result<Vec<Val>, WeldError> {
+        self.eval_in(ins, true)
+    }
+
+    fn eval_in(&self, ins: &[Val], honest: bool) -> Result<Vec<Val>, WeldError> {
         if ins.len() != self.inputs.len() {
             return Err(WeldError::Port(format!(
                 "{} inputs for {}",
@@ -1382,16 +1382,36 @@ impl Region {
         for node in &self.nodes {
             let out = match node {
                 Node::Const(c) => vec![Val::W(*c)],
-                Node::Word(op, a, b) => vec![Val::W(
-                    op.eval(get(&vals, *a).as_word(), get(&vals, *b).as_word()),
-                )],
+                Node::Word(op, a, b) => {
+                    let (x, y) = (get(&vals, *a).as_word(), get(&vals, *b).as_word());
+                    if honest {
+                        match op {
+                            WOp::Div | WOp::Rem if y == 0 => {
+                                return Err(WeldError::Witness("division by zero".into()));
+                            }
+                            WOp::Bin(PBin::Sub) if x < y => {
+                                return Err(WeldError::Witness(format!(
+                                    "word subtraction underflow ({x} - {y})"
+                                )));
+                            }
+                            _ => {}
+                        }
+                    }
+                    vec![Val::W(op.eval(x, y))]
+                }
                 Node::Shift(op, a, k) => {
                     let w = eval_pshift(*op, get(&vals, *a).as_word(), *k)
                         .ok_or_else(|| WeldError::Port(format!("shift by {k} >= 64")))?;
                     vec![Val::W(w)]
                 }
                 Node::Embed(a) => vec![Val::F(Fp::new(get(&vals, *a).as_word()))],
-                Node::Narrow { arg, .. } => vec![Val::W(get(&vals, *arg).as_fp().value())],
+                Node::Narrow { arg, bits } => {
+                    let v = get(&vals, *arg).as_fp().value();
+                    if honest && bitlen(v) > *bits {
+                        return Err(WeldError::Witness(format!("narrow: {v} does not fit {bits} bits")));
+                    }
+                    vec![Val::W(v)]
+                }
                 Node::Gamma { pred, args, arms } => {
                     let a: Vec<Val> = args.iter().map(|p| get(&vals, *p)).collect();
                     let arm = if get(&vals, *pred).as_word() != 0 {
@@ -1399,12 +1419,12 @@ impl Region {
                     } else {
                         &arms[1]
                     };
-                    arm.eval(&a)?
+                    arm.eval_in(&a, honest)?
                 }
                 Node::Theta { trip, args, body } => {
                     let mut c: Vec<Val> = args.iter().map(|p| get(&vals, *p)).collect();
                     for _ in 0..*trip {
-                        c = body.eval(&c)?;
+                        c = body.eval_in(&c, honest)?;
                     }
                     c
                 }
@@ -1962,15 +1982,6 @@ pub fn box_region(label: &str, hg: OpenHypergraph) -> Result<Region, WeldError> 
 // 5. Arrow 1: one OpenHypergraph, proved with Optic + Shout
 // ============================================================================
 
-/// A lowered word/field value: its wire, its value (prover side), and its enforced width.
-#[derive(Clone, Copy, Debug)]
-struct Lv {
-    wire: WireId,
-    val: Option<Fp>,
-    /// `Some(b)`: the constraints force the value `< 2^b`. `None`: an arbitrary field element.
-    bits: Option<u32>,
-}
-
 /// Per-public-input widths for the proof (ignored for `Field` and `Index` inputs).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProofSpec {
@@ -1995,664 +2006,40 @@ pub struct RegionCircuit {
     pub range_lookups: usize,
 }
 
-struct Lower<'a> {
-    b: Builder,
-    table: &'a [Fp],
-    public: Vec<WireId>,
-    witness: Vec<(WireId, Fp)>,
-    zero_checks: Vec<WireId>,
-    honest: bool,
-    lookups: usize,
-    one: Option<WireId>,
-    consts: HashMap<WireId, Fp>,
-    /// The prover's current control path is taken (outside every untaken gamma arm).
-    active: bool,
-}
-
 fn bitlen(x: u64) -> u32 {
     64 - x.leading_zeros()
 }
 
-impl Lower<'_> {
-    fn wit(&mut self, sort: Sort, v: Fp) -> WireId {
-        let w = self.b.wire(sort);
-        self.witness
-            .push((w, if self.honest { v } else { Fp::ZERO }));
-        w
-    }
-
-    fn konst(&mut self, c: Fp) -> WireId {
-        let w = self.b.constant(c);
-        self.consts.insert(w, c);
-        w
-    }
-
-    fn one(&mut self) -> WireId {
-        if let Some(w) = self.one {
-            return w;
-        }
-        let w = self.konst(Fp::ONE);
-        self.one = Some(w);
-        w
-    }
-
-    fn sub(&mut self, a: WireId, b: WireId) -> WireId {
-        let nb = self.b.scale(Fp::ZERO - Fp::ONE, b);
-        self.b.add(a, nb)
-    }
-
-    /// `expr == 0`, gated by the activity wire (`act * expr == 0`).
-    fn zero(&mut self, expr: WireId, act: Option<WireId>) {
-        let z = match act {
-            Some(a) => self.b.mul(a, expr),
-            None => expr,
-        };
-        self.zero_checks.push(z);
-    }
-
-    fn lookup(&mut self, idx_val: u64) -> WireId {
-        self.lookups += 1;
-        let idx = self.wit(Sort::Index, Fp::new(idx_val));
-        self.b.table_read(self.table, idx)
-    }
-
-    /// A fresh witness `< 2^bits` (enforced): `RANGE_BITS`-bit Shout limbs, the top limb of
-    /// `k < RANGE_BITS` bits also checked as `limb + 2^RANGE_BITS - 2^k` in the table (both in
-    /// `[0, 2^RANGE_BITS)` as integers forces `limb < 2^k`). `v` must fit (else zero limbs).
-    fn alloc_ranged(&mut self, v: u64, bits: u32, act: Option<WireId>) -> (WireId, u64) {
-        if bits == 0 {
-            return (self.konst(Fp::ZERO), 0);
-        }
-        let v = if bits < 64 && v >> bits != 0 { 0 } else { v };
-        let n = bits.div_ceil(RANGE_BITS);
-        let mut acc: Option<WireId> = None;
-        for i in 0..n {
-            let limb_v = (v >> (RANGE_BITS * i)) & ((1 << RANGE_BITS) - 1);
-            let limb = self.lookup(limb_v);
-            let k = bits - RANGE_BITS * i;
-            if k < RANGE_BITS {
-                let off = (1u64 << RANGE_BITS) - (1u64 << k);
-                let shifted = self.lookup(limb_v + off);
-                let c = self.konst(Fp::new(off));
-                let lc = self.b.add(limb, c);
-                let d = self.sub(shifted, lc);
-                self.zero(d, act);
-            }
-            let term = if i == 0 {
-                limb
-            } else {
-                self.b.scale(Fp::new(1u64 << (RANGE_BITS * i)), limb)
-            };
-            acc = Some(match acc {
-                None => term,
-                Some(a) => self.b.add(a, term),
-            });
-        }
-        (acc.expect("bits > 0"), v)
-    }
-
-    fn check_range(&mut self, x: Lv, bits: u32, act: Option<WireId>) -> Lv {
-        let v = x.val.map_or(0, |f| f.value());
-        let (w, _) = self.alloc_ranged(v, bits, act);
-        let d = self.sub(x.wire, w);
-        self.zero(d, act);
-        Lv {
-            wire: x.wire,
-            val: x.val,
-            bits: Some(bits),
-        }
-    }
-
-    fn boolean(&mut self, v: bool, act: Option<WireId>) -> WireId {
-        let w = self.wit(Sort::Field, if v { Fp::ONE } else { Fp::ZERO });
-        let one = self.one();
-        let wm1 = self.sub(w, one);
-        let prod = self.b.mul(w, wm1);
-        self.zero(prod, act);
-        w
-    }
-
-    fn width(x: Lv) -> Result<u32, WeldError> {
-        x.bits.ok_or_else(|| {
-            WeldError::Width(
-                "an unbounded field value reached a word operation (insert Narrow)".into(),
-            )
-        })
-    }
-
-    fn val(x: Lv) -> u64 {
-        x.val.map_or(0, |f| f.value())
-    }
-
-    fn mk(&self, wire: WireId, val: Option<u64>, bits: u32) -> Result<Lv, WeldError> {
-        if bits > MAX_PROOF_BITS {
-            return Err(WeldError::Width(format!(
-                "word wire of {bits} bits exceeds {MAX_PROOF_BITS}"
-            )));
-        }
-        Ok(Lv {
-            wire,
-            val: val.map(Fp::new),
-            bits: Some(bits),
-        })
-    }
-
-    /// `x == y` as a Boolean wire.
-    fn eq(&mut self, x: Lv, y: Lv, act: Option<WireId>) -> WireId {
-        let (xv, yv) = (x.val.unwrap_or(Fp::ZERO), y.val.unwrap_or(Fp::ZERO));
-        let e = self.wit(Sort::Field, if xv == yv { Fp::ONE } else { Fp::ZERO });
-        let inv = self.wit(
-            Sort::Field,
-            if xv == yv {
-                Fp::ZERO
-            } else {
-                (xv - yv).inverse()
-            },
-        );
-        let d = self.sub(x.wire, y.wire);
-        let one = self.one();
-        let p = self.b.mul(d, inv);
-        let ome = self.sub(one, e);
-        let c1 = self.sub(p, ome);
-        self.zero(c1, act);
-        let c2 = self.b.mul(d, e);
-        self.zero(c2, act);
-        e
-    }
-
-    /// `x < y` (unsigned) as a Boolean wire: `(x - y - d) + c (2y - 2x - 1) == 0`, `d` ranged.
-    fn ltu(&mut self, x: Lv, y: Lv, act: Option<WireId>) -> Result<WireId, WeldError> {
-        let w = Self::width(x)?.max(Self::width(y)?);
-        let (xv, yv) = (Self::val(x), Self::val(y));
-        let lt = xv < yv;
-        let c = self.boolean(lt, act);
-        let gap = if lt { yv - 1 - xv } else { xv - yv };
-        let (d, _) = self.alloc_ranged(gap, w, act);
-        let xy = self.sub(x.wire, y.wire);
-        let e0 = self.sub(xy, d);
-        let two_y = self.b.scale(Fp::new(2), y.wire);
-        let two_x = self.b.scale(Fp::new(2), x.wire);
-        let one = self.one();
-        let t = self.sub(two_y, two_x);
-        let t = self.sub(t, one);
-        let ct = self.b.mul(c, t);
-        let z = self.b.add(e0, ct);
-        self.zero(z, act);
-        Ok(c)
-    }
-
-    /// Euclidean `x = q d + r`, `0 <= r < d` (so `d >= 1`).
-    fn divrem(&mut self, x: Lv, d: Lv, act: Option<WireId>) -> Result<(Lv, Lv), WeldError> {
-        let (bx, bd) = (Self::width(x)?, Self::width(d)?);
-        let (xv, dv) = (Self::val(x), Self::val(d));
-        // A constant divisor bounds the quotient: `q <= (2^bx - 1) / d`, so `q d + r < 2^bx`.
-        let (bq, br) = match self.consts.get(&d.wire).map(|f| f.value()) {
-            Some(c) if c > 0 => (bitlen(((1u64 << bx) - 1) / c), bitlen(c - 1)),
-            _ => (bx, bd),
-        };
-        // `x - (q d + r)` must stay inside `(-p, p)`: `q d < 2^(bq + bd)`.
-        if bq + bd > MAX_PROOF_BITS || bx > MAX_PROOF_BITS {
-            return Err(WeldError::Width(format!(
-                "division of {bx}-bit by {bd}-bit words ({bq}-bit quotient)"
-            )));
-        }
-        if dv == 0 && self.honest && self.active {
-            return Err(WeldError::Witness("division by zero".into()));
-        }
-        let (qv, rv) = xv.checked_div(dv).zip(xv.checked_rem(dv)).unwrap_or((0, 0));
-        let (q, qv) = self.alloc_ranged(qv, bq, act);
-        let (r, rv) = self.alloc_ranged(rv, br, act);
-        let (g, _) = self.alloc_ranged(dv.saturating_sub(1).saturating_sub(rv), bd, act);
-        let qd = self.b.mul(q, d.wire);
-        let qdr = self.b.add(qd, r);
-        let e1 = self.sub(x.wire, qdr);
-        self.zero(e1, act);
-        let one = self.one();
-        let dm1 = self.sub(d.wire, one);
-        let rg = self.b.add(r, g);
-        let e2 = self.sub(dm1, rg);
-        self.zero(e2, act);
-        Ok((self.mk(q, Some(qv), bq)?, self.mk(r, Some(rv), br)?))
-    }
-
-    /// Boolean decomposition of `x` (`bits(x)` witnesses, recomposition enforced).
-    fn bits_of(&mut self, x: Lv, act: Option<WireId>) -> Result<Vec<WireId>, WeldError> {
-        let w = Self::width(x)?;
-        if w == 1 {
-            return Ok(vec![x.wire]);
-        }
-        // A constant decomposes into constant wires: no witnesses, nothing to enforce.
-        if let Some(c) = self.consts.get(&x.wire).map(|f| f.value()) {
-            return Ok((0..w).map(|i| self.konst(Fp::new((c >> i) & 1))).collect());
-        }
-        if w == 0 {
-            return Ok(Vec::new());
-        }
-        let v = Self::val(x);
-        let bs: Vec<WireId> = (0..w)
-            .map(|i| self.boolean((v >> i) & 1 == 1, act))
-            .collect();
-        let mut acc = bs[0];
-        for (i, &bw) in bs.iter().enumerate().skip(1) {
-            let t = self.b.scale(Fp::new(1u64 << i), bw);
-            acc = self.b.add(acc, t);
-        }
-        let d = self.sub(x.wire, acc);
-        self.zero(d, act);
-        Ok(bs)
-    }
-
-    fn word_op(&mut self, op: WOp, x: Lv, y: Lv, act: Option<WireId>) -> Result<Lv, WeldError> {
-        let (bx, by) = (Self::width(x)?, Self::width(y)?);
-        let (xv, yv) = (Self::val(x), Self::val(y));
-        match op {
-            WOp::Bin(PBin::Add) => {
-                let w = self.b.add(x.wire, y.wire);
-                self.mk(w, Some(xv + yv), bx.max(by) + 1)
-            }
-            WOp::Bin(PBin::Mul) => {
-                if bx + by > MAX_PROOF_BITS {
-                    return Err(WeldError::Width(format!(
-                        "product of {bx}-bit and {by}-bit words"
-                    )));
-                }
-                let w = self.b.mul(x.wire, y.wire);
-                self.mk(w, Some(xv * yv), bx + by)
-            }
-            WOp::Bin(PBin::Sub) => {
-                if xv < yv && self.honest && self.active {
-                    return Err(WeldError::Witness(format!(
-                        "word subtraction underflow ({xv} - {yv})"
-                    )));
-                }
-                let (r, rv) = self.alloc_ranged(xv.saturating_sub(yv), bx, act);
-                let yr = self.b.add(y.wire, r);
-                let d = self.sub(x.wire, yr);
-                self.zero(d, act);
-                self.mk(r, Some(rv), bx)
-            }
-            WOp::Bin(bop @ (PBin::And | PBin::Or | PBin::Xor)) => {
-                // `x & (2^k - 1)` is a split, not a decomposition.
-                if bop == PBin::And {
-                    for (a, m) in [(x, y), (y, x)] {
-                        if let Some(mv) = self.consts.get(&m.wire).map(|f| f.value())
-                            && mv.checked_add(1).is_some_and(u64::is_power_of_two)
-                        {
-                            let k = bitlen(mv);
-                            let ba = Self::width(a)?;
-                            if k >= ba {
-                                return Ok(a);
-                            }
-                            let (_, r) = self.split(a, k, act)?;
-                            return Ok(r);
-                        }
-                    }
-                }
-                let xb = self.bits_of(x, act)?;
-                let yb = self.bits_of(y, act)?;
-                let n = xb.len().max(yb.len());
-                let zero = self.konst(Fp::ZERO);
-                let mut acc: Option<WireId> = None;
-                let width = match bop {
-                    PBin::And => bx.min(by),
-                    _ => bx.max(by),
-                } as usize;
-                for i in 0..n.min(width.max(1)) {
-                    let a = *xb.get(i).unwrap_or(&zero);
-                    let c = *yb.get(i).unwrap_or(&zero);
-                    let ac = self.b.mul(a, c);
-                    let bit = match bop {
-                        PBin::And => ac,
-                        PBin::Or => {
-                            let s = self.b.add(a, c);
-                            self.sub(s, ac)
-                        }
-                        _ => {
-                            let s = self.b.add(a, c);
-                            let two = self.b.scale(Fp::new(2), ac);
-                            self.sub(s, two)
-                        }
-                    };
-                    let t = if i == 0 {
-                        bit
-                    } else {
-                        self.b.scale(Fp::new(1u64 << i), bit)
-                    };
-                    acc = Some(match acc {
-                        None => t,
-                        Some(s) => self.b.add(s, t),
-                    });
-                }
-                let w = acc.unwrap_or(zero);
-                self.mk(w, Some(eval_pbin(bop, xv, yv)), width as u32)
-            }
-            WOp::Cmp(c) => {
-                let bitw = match c {
-                    PCmp::Equal => self.eq(x, y, act),
-                    PCmp::NotEqual => {
-                        let e = self.eq(x, y, act);
-                        let one = self.one();
-                        self.sub(one, e)
-                    }
-                    // Words of `<= 60` bits are non-negative as `i64`: signed = unsigned.
-                    PCmp::Less | PCmp::Lower => self.ltu(x, y, act)?,
-                    PCmp::NotLess | PCmp::NotLower => {
-                        let l = self.ltu(x, y, act)?;
-                        let one = self.one();
-                        self.sub(one, l)
-                    }
-                };
-                self.mk(bitw, Some(eval_pcmp(c, xv, yv)), 1)
-            }
-            WOp::Div => Ok(self.divrem(x, y, act)?.0),
-            WOp::Rem => Ok(self.divrem(x, y, act)?.1),
-        }
-    }
-
-    /// `x = q 2^k + r` with `r < 2^k`, `q < 2^(bits(x) - k)`.
-    fn split(&mut self, x: Lv, k: u32, act: Option<WireId>) -> Result<(Lv, Lv), WeldError> {
-        let bx = Self::width(x)?;
-        if k >= bx {
-            let z = self.konst(Fp::ZERO);
-            return Ok((self.mk(z, Some(0), 0)?, x));
-        }
-        let v = Self::val(x);
-        let (q, qv) = self.alloc_ranged(v >> k, bx - k, act);
-        let (r, rv) = self.alloc_ranged(v & ((1u64 << k) - 1), k, act);
-        let qs = self.b.scale(Fp::new(1u64 << k), q);
-        let s = self.b.add(qs, r);
-        let d = self.sub(x.wire, s);
-        self.zero(d, act);
-        Ok((self.mk(q, Some(qv), bx - k)?, self.mk(r, Some(rv), k)?))
-    }
-}
-
-impl Lower<'_> {
-    fn region(
-        &mut self,
-        r: &Region,
-        ins: &[Lv],
-        act: Option<WireId>,
-    ) -> Result<Vec<Lv>, WeldError> {
-        let mut vals: Vec<Vec<Lv>> = Vec::with_capacity(r.nodes.len());
-        let get = |vals: &Vec<Vec<Lv>>, p: Port| -> Lv {
-            match p {
-                Port::In(i) => ins[i as usize],
-                Port::Out(n, k) => vals[n as usize][k as usize],
-            }
-        };
-        for node in &r.nodes {
-            let out = match node {
-                Node::Const(c) => {
-                    if bitlen(*c) > MAX_PROOF_BITS {
-                        return Err(WeldError::Width(format!(
-                            "constant {c:#x} wider than {MAX_PROOF_BITS} bits"
-                        )));
-                    }
-                    let w = self.konst(Fp::new(*c));
-                    vec![self.mk(w, Some(*c), bitlen(*c))?]
-                }
-                Node::Word(op, a, b) => {
-                    vec![self.word_op(*op, get(&vals, *a), get(&vals, *b), act)?]
-                }
-                Node::Shift(op, a, k) => {
-                    let x = get(&vals, *a);
-                    let bx = Self::width(x)?;
-                    match op {
-                        PShift::Lsl => {
-                            if bx + k > MAX_PROOF_BITS {
-                                return Err(WeldError::Width(format!(
-                                    "{bx}-bit word shifted left by {k}"
-                                )));
-                            }
-                            let w = self.b.scale(Fp::new(1u64 << k), x.wire);
-                            vec![self.mk(w, Some(Self::val(x).wrapping_shl(*k)), bx + k)?]
-                        }
-                        // `< 2^60` words have a clear sign bit: arithmetic = logical shift.
-                        PShift::Lsr | PShift::Asr => vec![self.split(x, *k, act)?.0],
-                    }
-                }
-                Node::Embed(a) => vec![get(&vals, *a)],
-                Node::Narrow { bits, arg } => {
-                    let x = get(&vals, *arg);
-                    if x.bits.is_some_and(|b| b <= *bits) {
-                        vec![x]
-                    } else {
-                        if self.honest && self.active && bitlen(Self::val(x)) > *bits {
-                            return Err(WeldError::Witness(format!(
-                                "narrow: {} does not fit {bits} bits",
-                                Self::val(x)
-                            )));
-                        }
-                        vec![self.check_range(x, *bits, act)]
-                    }
-                }
-                Node::Gamma { pred, args, arms } => {
-                    let p = get(&vals, *pred);
-                    let taken = Self::val(p) != 0;
-                    let nz = if p.bits == Some(1) {
-                        p.wire
-                    } else {
-                        let z = self.konst(Fp::ZERO);
-                        let zl = Lv {
-                            wire: z,
-                            val: Some(Fp::ZERO),
-                            bits: Some(0),
-                        };
-                        let e = self.eq(p, zl, act);
-                        let one = self.one();
-                        self.sub(one, e)
-                    };
-                    let (act_t, act_e) = match act {
-                        None => {
-                            let one = self.one();
-                            (nz, self.sub(one, nz))
-                        }
-                        Some(a) => {
-                            let an = self.b.mul(a, nz);
-                            (an, self.sub(a, an))
-                        }
-                    };
-                    let argv: Vec<Lv> = args.iter().map(|p| get(&vals, *p)).collect();
-                    let saved = self.active;
-                    self.active = saved && taken;
-                    let t = self.region(&arms[0], &argv, Some(act_t))?;
-                    self.active = saved && !taken;
-                    let e = self.region(&arms[1], &argv, Some(act_e))?;
-                    self.active = saved;
-                    t.iter()
-                        .zip(&e)
-                        .map(|(tv, ev)| {
-                            // Only the taken arm's width is enforced (the other arm's checks
-                            // are gated off), so the merged bound is the max over both arms,
-                            // also when both arms return the same wire with different tags.
-                            let bits = match (tv.bits, ev.bits) {
-                                (Some(x), Some(y)) => Some(x.max(y)),
-                                _ => None,
-                            };
-                            if tv.wire == ev.wire {
-                                return Lv { bits, ..*tv };
-                            }
-                            let d = self.sub(tv.wire, ev.wire);
-                            let m = self.b.mul(nz, d);
-                            let o = self.b.add(m, ev.wire);
-                            Lv {
-                                wire: o,
-                                val: if taken { tv.val } else { ev.val },
-                                bits,
-                            }
-                        })
-                        .collect()
-                }
-                Node::Theta { trip, args, body } => {
-                    let mut c: Vec<Lv> = args.iter().map(|p| get(&vals, *p)).collect();
-                    for _ in 0..*trip {
-                        c = self.region(body, &c, act)?;
-                    }
-                    c
-                }
-                Node::Box { hg, args, .. } => {
-                    let argv: Vec<Lv> = args.iter().map(|p| get(&vals, *p)).collect();
-                    let ws: Vec<WireId> = argv.iter().map(|l| l.wire).collect();
-                    let outs = splice(&mut self.b, hg, &ws)?;
-                    let ov: Option<Vec<Fp>> = if self.honest {
-                        let a: Vec<Fp> = argv.iter().map(|l| l.val.unwrap_or(Fp::ZERO)).collect();
-                        match hg.eval(&a) {
-                            Ok(v) => Some(v),
-                            Err(e) if self.active => return Err(e.into()),
-                            Err(_) => None,
-                        }
-                    } else {
-                        None
-                    };
-                    outs.iter()
-                        .enumerate()
-                        .map(|(k, w)| Lv {
-                            wire: *w,
-                            val: ov.as_ref().map(|v| v[k]),
-                            bits: None,
-                        })
-                        .collect()
-                }
-            };
-            vals.push(out);
-        }
-        Ok(r.outputs.iter().map(|p| get(&vals, *p)).collect())
-    }
-}
-
-/// Share one copy of every identical `Lookup` payload (the edges keep their own `at`).
-fn dedup_lookup_params(hg: &mut OpenHypergraph) {
-    let mut params: Vec<Fp> = Vec::new();
-    let mut seen: HashMap<Vec<u64>, usize> = HashMap::new();
-    for e in 0..hg.ops.len() {
-        let op = hg.ops[e];
-        if op.payload_len() == 0 {
-            continue;
-        }
-        let pay = hg.payload(e).to_vec();
-        let at = if matches!(op, Op::Lookup { .. }) {
-            let key: Vec<u64> = pay.iter().map(|x| x.value()).collect();
-            *seen.entry(key).or_insert_with(|| {
-                params.extend_from_slice(&pay);
-                params.len() - pay.len()
-            })
-        } else {
-            params.extend_from_slice(&pay);
-            params.len() - pay.len()
-        };
-        hg.ops[e] = op.with_at(at);
-    }
-    hg.params = params;
-}
-
-fn range_table() -> Vec<Fp> {
-    (0..1u64 << RANGE_BITS).map(Fp::new).collect()
-}
-
-fn lower_impl(
-    region: &Region,
-    spec: &ProofSpec,
-    inputs: Option<&[Val]>,
-) -> Result<(RegionCircuit, Vec<Fp>), WeldError> {
+/// The pinned entry of `region` at the widths of `spec`, after the checks the Lean lowering
+/// starts with: [`Region::check`], one width per input, and word inputs of at most
+/// [`MAX_PROOF_BITS`] bits. A region the Lean lowering refuses, or one not in the bundle, has no
+/// entry ([`WeldError::Load`]).
+fn pinned_entry(region: &Region, spec: &ProofSpec) -> Result<&'static PinnedRegionCircuit, WeldError> {
     region.check()?;
     if spec.input_bits.len() != region.inputs.len() {
-        return Err(WeldError::Port(
-            "proof spec has the wrong number of input widths".into(),
-        ));
+        return Err(WeldError::Port("proof spec has the wrong number of input widths".into()));
     }
-    let table = range_table();
-    let mut lw = Lower {
-        b: Builder::new(),
-        table: &table,
-        public: Vec::new(),
-        witness: Vec::new(),
-        zero_checks: Vec::new(),
-        honest: inputs.is_some(),
-        lookups: 0,
-        one: None,
-        consts: HashMap::new(),
-        active: true,
-    };
-    let mut ins = Vec::with_capacity(region.inputs.len());
-    for (i, ty) in region.inputs.iter().enumerate() {
-        let sort = if *ty == Ty::Index {
-            Sort::Index
-        } else {
-            Sort::Field
-        };
-        let w = lw.b.wire(sort);
-        lw.public.push(w);
-        let val = inputs.map(|v| v[i].as_fp());
-        let bits = match ty {
-            Ty::Word => {
-                let b = spec.input_bits[i];
-                if b > MAX_PROOF_BITS {
-                    return Err(WeldError::Width(format!("input {i} declared {b} bits")));
-                }
-                Some(b)
-            }
-            Ty::Field | Ty::Index => None,
-        };
-        ins.push(Lv { wire: w, val, bits });
-    }
-    let outs = lw.region(region, &ins, None)?;
-    let output_bits: Vec<Option<u32>> = region
-        .output_tys()
+    if let Some((i, b)) = region
+        .inputs
         .iter()
-        .zip(&outs)
-        .map(|(t, l)| if *t == Ty::Word { l.bits } else { None })
-        .collect();
-    if region
-        .output_tys()
-        .iter()
-        .zip(&output_bits)
-        .any(|(t, b)| *t == Ty::Word && b.is_none())
+        .zip(&spec.input_bits)
+        .enumerate()
+        .find(|(_, (t, b))| **t == Ty::Word && **b > MAX_PROOF_BITS)
+        .map(|(i, (_, b))| (i, b))
     {
-        return Err(WeldError::Width("a word output has no static width".into()));
+        return Err(WeldError::Width(format!("input {i} declared {b} bits")));
     }
-    let n_outputs = outs.len();
-    for o in &outs {
-        lw.b.output(o.wire);
-    }
-    let zero_outputs: Vec<usize> = (n_outputs..n_outputs + lw.zero_checks.len()).collect();
-    for z in lw.zero_checks.clone() {
-        lw.b.output(z);
-    }
-    let all_in: Vec<WireId> = lw
-        .public
-        .iter()
-        .copied()
-        .chain(lw.witness.iter().map(|(w, _)| *w))
-        .collect();
-    let mut all_vals: Vec<Fp> = ins.iter().map(|l| l.val.unwrap_or(Fp::ZERO)).collect();
-    all_vals.extend(lw.witness.iter().map(|(_, v)| *v));
-    let lookups = lw.lookups;
-    let mut b = lw.b;
-    b.set_inputs(all_in);
-    let mut hg = b.finish();
-    dedup_lookup_params(&mut hg);
-    hg.validate()?;
-    let circ = RegionCircuit {
-        hg,
-        n_public: region.inputs.len(),
-        n_outputs,
-        zero_outputs,
-        input_tys: region.inputs.clone(),
-        input_bits: spec.input_bits.clone(),
-        output_tys: region.output_tys(),
-        output_bits,
-        range_lookups: lookups,
-    };
-    Ok((circ, all_vals))
+    Ok(pinned_region(region, spec)?)
 }
 
-/// The verifier's circuit for `region` (no witness values).
+/// The verifier's circuit for `region`: the Lean-lowered circuit pinned for it at the widths of
+/// `spec` (`Dsig.Hypergraph.Weld.lowerChecked`, the lowering `lowerChecked_sound` is about). A
+/// region that is not pinned is refused.
 pub fn lower_region_to_circuit(
     region: &Region,
     spec: &ProofSpec,
 ) -> Result<RegionCircuit, WeldError> {
-    Ok(lower_impl(region, spec, None)?.0)
+    Ok(pinned_entry(region, spec)?.circuit.clone())
 }
 
 fn check_public(circ: &RegionCircuit, inputs: &[Val]) -> Result<Vec<Fp>, WeldError> {
@@ -2715,20 +2102,25 @@ impl RegionProof {
 }
 
 /// The prover's full input vector (`public ++ witness`, in the order of the inputs of
-/// [`lower_region_to_circuit`]`(region, spec).hg`) for `region(inputs)`. [`prove_region`] proves
-/// exactly this vector; soundness tests forge entries of it.
+/// [`lower_region_to_circuit`]`(region, spec).hg`) for `region(inputs)`: the public inputs, then
+/// every witness from the pinned hint table ([`fill_witness`]). Refused, as the prover refuses,
+/// when the inputs are not public inputs of the circuit or the region has no honest witness on
+/// them ([`Region::eval_honest`]). [`prove_region`] proves exactly this vector; soundness tests
+/// forge entries of it.
 pub fn region_witness(
     region: &Region,
     spec: &ProofSpec,
     inputs: &[Val],
 ) -> Result<Vec<Fp>, WeldError> {
-    let (circ, all_in) = lower_impl(region, spec, Some(inputs))?;
-    check_public(&circ, inputs)?;
-    Ok(all_in)
+    let p = pinned_entry(region, spec)?;
+    check_public(&p.circuit, inputs)?;
+    region.eval_honest(inputs)?;
+    fill_witness(p, inputs)
 }
 
-/// Prove `region(inputs)`: one `Optic + Shout` proof of the whole lowered circuit. Returns the
-/// outputs (`Word` for word ports, `Field` for field ports), checked against [`Region::eval`].
+/// Prove `region(inputs)`: one `Optic + Shout` proof of the region's pinned circuit on the
+/// witness [`region_witness`] fills. Returns the outputs (`Word` for word and index ports,
+/// `Field` for field ports), checked against [`Region::eval_honest`].
 pub fn prove_region(
     region: &Region,
     spec: &ProofSpec,
@@ -2736,18 +2128,20 @@ pub fn prove_region(
     t: &mut Transcript,
     rng: &mut XofRng,
 ) -> Result<(RegionCircuit, Vec<Val>, RegionProof), WeldError> {
-    let (circ, all_in) = lower_impl(region, spec, Some(inputs))?;
-    check_public(&circ, inputs)?;
+    let p = pinned_entry(region, spec)?;
+    check_public(&p.circuit, inputs)?;
+    let reference = region.eval_honest(inputs)?;
+    let all_in = fill_witness(p, inputs)?;
+    let circ = p.circuit.clone();
     let (full, inner) = prove_optic_with_shout(&circ.hg, &all_in, circ.n_public, t, rng)?;
     if let Some(&z) = circ.zero_outputs.iter().find(|&&z| full[z] != Fp::ZERO) {
         return Err(WeldError::Witness(format!(
             "gadget constraint {z} unsatisfied"
         )));
     }
-    let tys = region.output_tys();
     let outs: Vec<Val> = full[..circ.n_outputs]
         .iter()
-        .zip(&tys)
+        .zip(&circ.output_tys)
         .map(|(f, t)| {
             if *t == Ty::Field {
                 Val::F(*f)
@@ -2756,10 +2150,9 @@ pub fn prove_region(
             }
         })
         .collect();
-    let reference = region.eval(inputs)?;
     let reference: Vec<Val> = reference
         .iter()
-        .zip(&tys)
+        .zip(&circ.output_tys)
         .map(|(v, t)| {
             if *t == Ty::Field {
                 Val::F(v.as_fp())
@@ -4547,7 +3940,8 @@ mod tests {
             )
             .unwrap();
         }
-        // Constant divisor: a 50-bit dividend by 65535 is fine, a 59-bit one overflows q d.
+        // Constant divisor: a 50-bit dividend by 65535 is fine, a 59-bit one overflows q d. The
+        // Lean lowering refuses it (`tooth_weld_width_refusals`), so it has no pinned circuit.
         let (r, spec) = pinned("const_div");
         assert_eq!(spec.input_bits, vec![50]);
         lower_region_to_circuit(&r, &spec).unwrap();
@@ -4558,7 +3952,7 @@ mod tests {
                     input_bits: vec![59]
                 }
             ),
-            Err(WeldError::Width(_))
+            Err(WeldError::Load(LoadError::Unpinned))
         ));
         let _ = prog;
     }
