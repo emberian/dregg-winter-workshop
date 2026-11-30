@@ -176,11 +176,11 @@ reasons in prose and is kept in sync with them.
   constants are still derived by the XOF rather than read from Lean: two derivations bound by a
   test, not one.
 
-* **Theorem-chain item 3 (PIOP verifier soundness against `Sat`), open.** Done: the model
-  `Dsig.Piop.PiopVerifier.verify`, its differential KAT against `verify` (`PiopKat.lean`, 31
-  cases, all verdicts equal), `zerocheck_sound` for one table and the gate clause of `Sat`
-  feeding it, with teeth; the gate clause over the whole run (`verify_gate_sound`), one table's
-  GKR (`gkrV_sound`), and the LogUp count of the balance check (`logup_count`). Open: placing
-  the GKRs in the run, balance on true roots, the bus clauses of `Sat`, `piop_sound` itself,
-  the hiding mode, teeth for the GKR leaf and balance checks. The list and the plan are in
-  `notes/piop-soundness.md` ("State and continuation").
+* **Theorem-chain item 3 (PIOP verifier soundness against `Sat`), open for the hiding mode.**
+  Done for `verify` (the non-hiding `verify_deferring`, no deferred columns): `piop_sound`
+  (`PiopSoundSat.lean`): a validated descriptor and committed tables `C` with `¬ Sat d pub C`
+  bound the accepting runs whose claims hold on `C` by `piopErr d` of `|S|`, any prover; the
+  model's differential KAT against Rust (`PiopKat.lean`, 31 cases); teeth for the gate
+  batching, final check, GKR leaf and balance checks. Open: deferred columns, the hiding mode
+  (`verify_zk`), the PCS composition, and the KAT gaps (deferred columns, LinMem,
+  `ZeroDenominator`). The list is in `notes/piop-soundness.md` ("State and continuation").
