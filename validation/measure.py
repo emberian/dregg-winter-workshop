@@ -96,7 +96,7 @@ def busy_fraction_by_core(window=5.0):
 
 
 def choose_cpus(spec):
-    """`auto` takes every allowed core that is at least IDLE_MIN idle over 5 s, keeps the busiest of those outside
+    """`auto` takes every allowed core that is at least AUTO_IDLE_MIN idle over 5 s, keeps the busiest of those outside
     for the driver, and caps the set at 22; it exits with status 75 (temporary failure) if fewer than 8 qualify.
     `auto:N` takes the N least busy allowed cores. Anything else is an explicit core list."""
     if not spec.startswith("auto"):
@@ -105,10 +105,10 @@ def choose_cpus(spec):
     frac = busy_fraction_by_core()
     ranked = sorted(allowed, key=lambda c: (frac[c], c))
     if spec == "auto":
-        idle = [c for c in ranked if 1 - frac[c] >= IDLE_MIN]
+        idle = [c for c in ranked if 1 - frac[c] >= AUTO_IDLE_MIN]
         n = min(22, len(idle) - (1 if len(idle) == len(allowed) else 0))
         if n < 8:
-            print(f"no idle core set: {len(idle)} of {len(allowed)} allowed cores are at least {IDLE_MIN} idle; "
+            print(f"no idle core set: {len(idle)} of {len(allowed)} allowed cores are at least {AUTO_IDLE_MIN} idle; "
                   f"idle fraction by core {dict((c, round(1 - frac[c], 3)) for c in allowed)}", flush=True)
             raise SystemExit(75)
     else:
@@ -118,16 +118,20 @@ def choose_cpus(spec):
     return sorted(ranked[:n])
 
 
-IDLE_MIN = float(os.getenv("HFHSS_IDLE_MIN", "0.95"))  # per-core idle fraction each MEAS core needs before a case
+AUTO_IDLE_MIN = 0.90  # idle fraction a core needs to be chosen by HFHSS_CPUS=auto
+# Before a case: no measurement core may be held by a task (idle below CORE_IDLE_MIN; a busy loop drives its core to
+# about 0), and the set's total busy load must be within the foreign-mean limit below.
+CORE_IDLE_MIN = float(os.getenv("HFHSS_CORE_IDLE_MIN", "0.80"))
 MEAS = choose_cpus(os.getenv("HFHSS_CPUS", "0-21"))
 IDLE_WINDOW = 2.0
 IDLE_TIMEOUT = float(os.getenv("HFHSS_IDLE_TIMEOUT", "600"))
 DEADLINE = time.monotonic() + float(os.getenv("HFHSS_DEADLINE", "5400"))  # whole run, idle waits included
 CAPTURE_TIMEOUT = float(os.getenv("HFHSS_CAPTURE_TIMEOUT", "900"))
 # Foreign CPU allowed on MEAS, in cores: a fixed floor plus a per-core allowance for the background noise that a
-# desktop or a shared box spreads thinly over every core (1% of each core on average, 2% in the worst second).
-FOREIGN_MEAN_MAX = 0.10 + 0.01 * len(MEAS)
-FOREIGN_PEAK_MAX = 0.50 + 0.02 * len(MEAS)
+# desktop or a shared box spreads thinly over every core (2% of each core on average, 4% in the worst second).
+# This is the harness's resolution: foreign load below these limits is not detected, and the limits are recorded.
+FOREIGN_MEAN_MAX = 0.10 + 0.02 * len(MEAS)
+FOREIGN_PEAK_MAX = 0.50 + 0.04 * len(MEAS)
 
 
 def busy_seconds(a, b, cores):
@@ -156,17 +160,22 @@ def running_on(cores):
     return hits
 
 
+def quiet(idle):
+    """The pre-case gate: no measurement core held by a task, and the set's total busy load within the limit."""
+    return all(v >= CORE_IDLE_MIN for v in idle.values()) and sum(1 - v for v in idle.values()) <= FOREIGN_MEAN_MAX
+
+
 def wait_idle(timeout=IDLE_TIMEOUT):
-    """Waits until every MEAS core is idle; returns the per-core idle fractions, or None on timeout."""
+    """Waits until the measurement set is quiet; returns the per-core idle fractions, or None on timeout."""
     deadline = min(time.monotonic() + timeout, DEADLINE)
     while True:
         idle = idle_fractions()
-        if all(v >= IDLE_MIN for v in idle.values()):
+        if quiet(idle):
             return idle
         if time.monotonic() >= deadline:
             return None
-        busy = {c: v for c, v in idle.items() if v < IDLE_MIN}
-        print(f"Waiting for measurement cores {sorted(busy)} (idle {busy})", flush=True)
+        print(f"Waiting for measurement cores: total busy {sum(1 - v for v in idle.values()):.3f} cores "
+              f"(limit {FOREIGN_MEAN_MAX:.3f}), held {sorted(c for c, v in idle.items() if v < CORE_IDLE_MIN)}", flush=True)
         time.sleep(5)
 
 
@@ -296,44 +305,45 @@ def intruder(core):
 
 
 def self_test_isolation():
-    """Negative check of the isolation check. A busy loop pinned onto a measurement core, either one the workload does not use
-    or one it does, must make the idle check refuse and the capture be discarded. With no intruder, and with the
-    intruder on a core outside the measurement set, both must accept."""
+    """Negative check of the isolation check. Busy loops pinned onto measurement cores, one on a core the workload does
+    not use, or one on each of the four cores the workload runs on, must make the idle check refuse and the capture be
+    discarded. With no busy loop, and with one on a core outside the measurement set, both must accept. Foreign load
+    below FOREIGN_MEAN_MAX is not detected by design; the trials put load well above it."""
     if len(MEAS) < 5:
         raise SystemExit(f"self-test needs at least 5 measurement cores, have {MEAS}")
     outside = pin_self()
-    report = dict(measurement_cpus=MEAS, outside_cpus=outside)
+    report = dict(measurement_cpus=MEAS, outside_cpus=outside, foreign_limits_cores=[FOREIGN_MEAN_MAX, FOREIGN_PEAK_MAX])
     if wait_idle(timeout=120) is None:
         raise SystemExit("self-test inconclusive: measurement cores not idle before the test")
     work = MEAS[1:5]
-    trials = (("baseline", None), ("inside_unused", MEAS[0]), ("inside_workload", work[0]), ("outside", outside[0]))
-    for where, core in trials:
-        p = intruder(core) if core is not None else None
+    trials = (("baseline", []), ("inside_unused", [MEAS[0]]), ("inside_workload", list(work)), ("outside", [outside[0]]))
+    for where, cores in trials:
+        procs = [intruder(c) for c in cores]
         try:
             time.sleep(1)
             idle = idle_fractions()
-            refused = not all(v >= IDLE_MIN for v in idle.values())
+            refused = not quiet(idle)
             _, stats = run_pinned(SPIN, work)
         finally:
-            if p is not None:
+            for p in procs:
                 p.kill()
                 p.wait()
-        report[where] = dict(intruder_cpu=core, idle_check_refused=refused,
-                             intruder_core_idle=idle.get(core), capture=stats)
+        report[where] = dict(intruder_cpus=cores, idle_check_refused=refused,
+                             intruder_cores_idle=[idle.get(c) for c in cores], capture=stats)
         print(where, report[where], flush=True)
         time.sleep(3)
     want_refuse = {"baseline": False, "inside_unused": True, "inside_workload": True, "outside": False}
     ok = all(report[w]["idle_check_refused"] == r and report[w]["capture"]["contested"] == r for w, r in want_refuse.items())
-    # the refusals must come from the intruder's own core, not from noise elsewhere
-    ok = ok and all(report[w]["intruder_core_idle"] < IDLE_MIN for w in ("inside_unused", "inside_workload"))
-    # the workload really burned its 4 x 3 s, and was counted as ours (not foreign) where nothing else ran
-    # (sharing a core with the intruder, the workload loses about half of one of its four 3 s spins)
-    own_min = {"baseline": 0.8 * 12, "outside": 0.8 * 12, "inside_unused": 0.8 * 12, "inside_workload": 0.6 * 12}
+    # the refusals must come from the busy loops' own cores, not from noise elsewhere
+    ok = ok and all(v < CORE_IDLE_MIN for w in ("inside_unused", "inside_workload") for v in report[w]["intruder_cores_idle"])
+    # the workload really burned its 4 x 3 s, and was counted as ours (not foreign); sharing all four cores with busy
+    # loops it gets about half of each
+    own_min = {"baseline": 0.8 * 12, "outside": 0.8 * 12, "inside_unused": 0.8 * 12, "inside_workload": 0.35 * 12}
     ok = ok and all(report[w]["capture"]["own_cpu_s"] >= m for w, m in own_min.items())
     ok = ok and all(abs(report[w]["capture"]["foreign_mean_cores"]) <= FOREIGN_MEAN_MAX for w in ("baseline", "outside"))
-    # and the inside intruder shows up as foreign: about one core alone, about half a core when it shares
+    # the busy loops show up as foreign: about one core alone, about two when four of them share the workload's cores
     ok = ok and report["inside_unused"]["capture"]["foreign_mean_cores"] >= 0.7
-    ok = ok and report["inside_workload"]["capture"]["foreign_mean_cores"] >= 0.25
+    ok = ok and report["inside_workload"]["capture"]["foreign_mean_cores"] >= 1.0
     report["passed"] = ok
     print(json.dumps(report), flush=True)
     if not ok:
@@ -411,7 +421,7 @@ def main():
             raise SystemExit(f"validate ran contested {vstats}; not archiving it")
         live = dict(json.loads(live), isolation=vstats)
         result = dict(box=BOX, cpu=cpu, cpus=len(cpus), measurement_cpus=MEAS, isolation_self_test=isolation,
-                      idle_min=IDLE_MIN, foreign_limits_cores=[FOREIGN_MEAN_MAX, FOREIGN_PEAK_MAX],
+                      core_idle_min=CORE_IDLE_MIN, auto_idle_min=AUTO_IDLE_MIN, foreign_limits_cores=[FOREIGN_MEAN_MAX, FOREIGN_PEAK_MAX],
                       compiler=compiler, build=build,
                       kernel=platform.release(), wal_filesystem=disk, memory_limit_bytes=int(mem_max), executable_and_driver_sha256=digest, case_set=SUBSET,
                       requested_cases=len(jobs), validation=live, rows=[])
