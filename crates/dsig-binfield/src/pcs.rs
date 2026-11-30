@@ -1180,14 +1180,18 @@ mod tests {
             let delta = proximity_radius(log_inv_rate);
             assert_eq!(delta, (1.0 - rho) / 2.0);
             assert!(delta < 1.0 - rho.sqrt(), "rate 2^-{log_inv_rate}");
-            let p = BinPcsParams::new(20, log_inv_rate, 4, BinTarget::Qrom128).unwrap();
-            let mca = BIN_FIELD_BITS - (p.word_vars + log_inv_rate) as f64;
-            let rounds = 4 + 2 * p.word_vars + p.fold_schedule.len();
-            let need = |per_query: f64| {
-                (1..).find(|&q| qrom_bits_at(sum_bits(q as f64 * per_query, mca), rounds) >= 128.0).unwrap()
-            };
-            assert_eq!(p.queries, need(-(1.0 - delta).log2()));
-            assert!(need(-rho.sqrt().log2()) < p.queries, "Johnson would claim fewer queries");
+            for target in [BinTarget::Qrom128, BinTarget::Classical128] {
+                let p = BinPcsParams::new(20, log_inv_rate, 4, target).unwrap();
+                let mca = BIN_FIELD_BITS - (p.word_vars + log_inv_rate) as f64;
+                let rounds = 4 + 2 * p.word_vars + p.fold_schedule.len();
+                let level = |rbr: f64| match target {
+                    BinTarget::Qrom128 => qrom_bits_at(rbr, rounds),
+                    BinTarget::Classical128 => classical_bits_at(rbr),
+                };
+                let need = |per_query: f64| (1..).find(|&q| level(sum_bits(q as f64 * per_query, mca)) >= 128.0).unwrap();
+                assert_eq!(p.queries, need(-(1.0 - delta).log2()), "{target:?}");
+                assert!(need(-rho.sqrt().log2()) < p.queries, "{target:?}: Johnson would claim fewer queries");
+            }
         }
     }
 
