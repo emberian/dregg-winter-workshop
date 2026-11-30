@@ -118,6 +118,12 @@ fn residue(coeffs: &[Fp], k: usize, mono: &[(usize, Ext5)]) -> Vec<Ext5> {
     })
 }
 
+/// The position in [`to_fibers`] order of entry `c` of a bit-reversed codeword on `2^log_domain`
+/// points with fibers of `2^k`: leaf `bitrev(c >> k)`, slot `bitrev(c mod 2^k)`.
+fn fiber_slot(c: usize, log_domain: usize, k: usize) -> usize {
+    (bit_reverse(c >> k, log_domain - k) << k) | bit_reverse(c & ((1 << k) - 1), k)
+}
+
 /// `sum_i c_i x^i` at every point: shared parallel chunks, recombined with `x^(chunk start)`.
 fn eval_base_polys(coeffs: &[Fp], xs: &[Ext5]) -> Vec<Ext5> {
     let chunk = 1usize << 14;
@@ -285,9 +291,10 @@ pub fn open(
         }
         if i + 1 < rounds.len() {
             let next = rounds[i + 1];
-            let code = encode(&coef, next.log_domain);
             let width = 1 << next.fold_vars;
-            let fibers = to_fibers(&code, next.fold_vars);
+            // The codeword in bit-reversed order is only read through its fibers below, so it is
+            // dropped as soon as they exist.
+            let fibers = to_fibers(&encode(&coef, next.log_domain), next.fold_vars);
             let tree = MerkleTree::new(hash_leaves(next.fibers(), |j| hash_leaf_ext(&fibers[j * width..(j + 1) * width])));
             let root: Digest = tree.root();
             t.absorb_digest(b"whir/root", &root);
@@ -298,7 +305,10 @@ pub fn open(
             let queries = sample_queries(t, spec);
             rp.opening = oracle.open(&queries);
             let ys: Vec<Fp> = queries.iter().map(|&q| fiber_point(spec.log_domain, spec.fold_vars, q)).collect();
-            let shift: Vec<Ext5> = queries.iter().map(|&q| code[bit_reverse(q << (spec.fold_vars - 1), next.log_domain)]).collect();
+            let shift: Vec<Ext5> = queries
+                .iter()
+                .map(|&q| fibers[fiber_slot(bit_reverse(q << (spec.fold_vars - 1), next.log_domain), next.log_domain, next.fold_vars)])
+                .collect();
             let gamma = t.challenge_ext();
             let cs = powers_from_one(gamma, omegas.len() + ys.len());
             sigma += cs.iter().zip(rp.next_ood.iter().chain(&shift)).map(|(c, v)| *c * *v).sum::<Ext5>();
@@ -323,6 +333,18 @@ pub fn open(
 mod tests {
     use super::*;
     use crate::verify;
+
+    /// `fiber_slot` inverts the [`to_fibers`] permutation.
+    #[test]
+    fn fiber_slot_inverts_to_fibers() {
+        for (log_domain, k) in [(6, 2), (9, 4), (5, 1), (4, 4)] {
+            let code: Vec<usize> = (0..1usize << log_domain).collect();
+            let fibers = to_fibers(&code, k);
+            for c in 0..1usize << log_domain {
+                assert_eq!(fibers[fiber_slot(c, log_domain, k)], c, "log_domain {log_domain}, k {k}");
+            }
+        }
+    }
 
     /// A committed word far from the code: half the initial fibers replaced by noise, the tree
     /// rebuilt over them, everything else honest. The shift queries land on corrupted fibers.
