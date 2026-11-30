@@ -943,22 +943,19 @@ mod tests {
             batch: &batch,
         };
         assert_eq!(rel.residual(&mut Clear, &witness), 0);
+        assert!(crate::proof::satisfied(&PinnedFba(&rel), &witness));
         witness[0] = 2;
         assert_ne!(rel.residual(&mut Clear, &witness), 0);
+        assert!(!crate::proof::satisfied(&PinnedFba(&rel), &witness));
         witness[0] = 1;
         batch.outcome = Outcome { tick: 2, volume: 2 };
         for (i, row) in witness[1..].chunks_exact_mut(WORDS + 1).enumerate() {
             row[WORDS] = 2;
             batch.notes[i] = row[1] ^ (row[0] << 16) ^ 2;
         }
-        assert_ne!(
-            BatchRelation {
-                manifest: &m,
-                batch: &batch
-            }
-            .residual(&mut Clear, &witness),
-            0
-        );
+        let forged = BatchRelation { manifest: &m, batch: &batch };
+        assert_ne!(forged.residual(&mut Clear, &witness), 0);
+        assert!(!crate::proof::satisfied(&PinnedFba(&forged), &witness));
     }
     #[test]
     fn malformed_histogram_fails_even_after_recommitment() {
@@ -1176,9 +1173,11 @@ mod tests {
         assert!(crate::tape_loader::batch_tape_pin(&[vec![Fp::ZERO; 62]], 0).is_none());
     }
     /// Teeth of the placed templates: the interface outputs of an order and the inlined note
-    /// bits are rows of the batch tape. Forging any of the nine output wires of an order, or
-    /// stating a note one bit off (a low bit, the top of the inlined 39, and a high bit carried by
-    /// the note's top parameter), is rejected, while a checker without those rows would accept.
+    /// bits are rows of the batch tape. Forging any of the nine output wires of an order is
+    /// rejected (its output row, and for the outputs read downstream also the next template's
+    /// rows, see it), and so is stating a note one bit off (a low bit, the top of the inlined 39,
+    /// and a high bit carried by the note's top parameter): the seal does not hash the note, so
+    /// only the key rows, with their inlined note bits, reject it.
     #[test]
     fn order_outputs_and_note_bits_bind() {
         let mut rng = XofRng::from_seed([99; 32]);
@@ -1205,9 +1204,11 @@ mod tests {
     }
     #[test]
     fn residual_trust_forged_clearing_rejected_across_1125_candidates() {
-        // Rung-5 public integrity check: on a crossed 3-order book, enumerate all `5 * 9 * 25 = 1125`
-        // `(tick in {0..4}, volume in {0..8}, fill_vec)` clearing tuples; every non-canonical tuple
-        // (including all feasible-looking suboptimal/rationing-violating clearings) is rejected!
+        // On a crossed 3-order book (two buys, one sell), every clearing `(tick in {1..4, 64},
+        // buy fills f0 <= 4, f1 <= 2, sell fill f0 + f1 <= 5)` is tried against the composed tape
+        // with every reference tick `d in 0..=4` (53 tuples): only the canonical one is accepted.
+        // The side fills are equal by construction, so this does not exercise the filled = volume
+        // rows; `order_outputs_and_note_bits_bind` forges the filled outputs directly.
         let mut rng = XofRng::from_seed([99; 32]);
         let orders = [(true, 3u8, 4u16), (true, 2, 2), (false, 1, 5)];
         let (m, _, ps) = fixture(&orders, &mut rng);
