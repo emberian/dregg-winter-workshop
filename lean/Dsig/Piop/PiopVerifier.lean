@@ -15,6 +15,13 @@ gate (gates in descriptor order), then one fractional-sum GKR per table with a b
 bus order: LogUp pulls, LinMem buses, Before bounds, as `ir/loader.rs` pushes them), then bus
 balance. Tables and columns are resolved by name to their first index, as the loader does (a
 validated descriptor has unique names).
+
+The model is the Rust verifier on descriptors `validateDescriptor` accepts (the only ones the
+loader builds). On others it is total where the Rust is not: a missing name resolves to an
+index past the end, a LinMem op other than `push` reads as a pop, and short message lists read
+as zeros through `getD`. The KAT (`PiopKat.lean`) is the evidence on real descriptors;
+`interactive` has no commitments, statement binding or trailing-byte check, which carry no
+soundness content.
 -/
 import Dsig.Piop.TwistInterp
 import Dsig.Ir.UnifiedSatAndDcbor
