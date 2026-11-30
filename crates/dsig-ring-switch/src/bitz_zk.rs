@@ -143,6 +143,11 @@
 //!   for `dsig_binfield::zk_pcs` (five times the `GF(2^64)` code). It needs 18 table variables:
 //!   the span condition alone needs 16, and the other two make room for the pads of its own
 //!   `zk_pcs` oracle.
+//! * **Symbols outside the subfield.** The `K`-valued oracle does not force the packed symbols
+//!   into `GF(2^64)`. The ring switch's rows are 64-bit words, so its query forces every row of the
+//!   committed symbols into `GF(2^64)` except for at most 319 of the `2^320` values of `alpha`, and
+//!   then certifies the table of limb 0, which is binary by construction
+//!   (`Dsig.Crypto.RingSwitchSubfield.binext_ring_switch_sound`; teeth in `bitz_bridge::zk`).
 //!
 //! # 5. Mask commitments
 //!
@@ -154,16 +159,13 @@
 //!
 //! # 6. Composition and cost
 //!
-//! Real view = masked round (Lean `bitz_masked_round_abort_distance`, distance
-//! `(5 2^l2 + 5) 2^-80`) + per GKR layer the uniform triples and §1 transcripts + leaf
-//! sumcheck transcripts with uniform final table values + the two hiding openings (simulated from
-//! their targets). Expected total distance: `(5 2^l2 + 5) 2^-80 + O(log_n^2) 2^-320 +` the span
-//! bound of §4. Expected cost against the non-zero-knowledge bridge: a GKR round still sends 3
-//! evaluations except the last round of each layer (5), plus the mask sum and openings; the data
-//! and mask tables double (blinding half), their codewords double again (pads), and each gets a
-//! `K`-valued mask codeword (five `GF(2^64)` limbs per symbol against one for packed bits), so the
-//! commitment work of a bit table grows by roughly an order of magnitude (an estimate for parts
-//! that do not exist yet); proof size grows by the mask openings.
+//! Real view of the built bridge (`bitz_bridge::zk`) = masked round (Lean
+//! `bitz_masked_round_abort_distance`, distance `(5 2^l2 + 5) 2^-80`) + per GKR layer the triples
+//! and §1 transcripts + the leaf sumcheck's transcript and four values + both tables' lanes + the
+//! one hiding opening of the shared oracle (simulated from its three query values). The
+//! per-component simulators are listed in the status table; the composition is not proved. The
+//! costs of the built bridge are measured in §7's tables below, against the plain bridge and the
+//! WHIR route.
 //!
 //! Measured (laptop, 2 threads, `bitz_gkr::tests::zk_gkr_cost_at_bridge_shapes`, log_n = 13
 //! shapes): hat products (batch 6, product 11) plain 15.4 KB / 22 ms prove / 0.1 ms verify,
@@ -242,6 +244,8 @@
 //! shared hiding opening). `examples/bench_bitz_zk_components` and `examples/bench_bitz_vs_whir_seam`
 //! at commit 1f56679, on a 16-thread build box with `-C target-cpu=native`; prove is one run, verify
 //! the median of five. Committed codewords are two `zk_pcs` codewords of `2^(vars + 1 + 2)` symbols.
+//! The WHIR proof at 13 is 502 KiB here and 506 KiB in the earlier table, which has no recorded
+//! commit; the comparisons below use this table only.
 //!
 //! | log_n | route | committed codewords | prove | verify | proof |
 //! |---|---|---|---|---|---|
@@ -259,8 +263,8 @@
 //! | 22 | BitZ bridge (not HVZK) | 2304 KiB | 5136 ms | 30.7 ms | 716 KiB |
 //!
 //! Against the WHIR route (neither has a composed zero-knowledge theorem):
-//! * **Proof size.** 8% larger at 13, then 34%, 35%, 26% and 18% smaller at 16 to 22; the margin
-//!   shrinks with log_n. The one opening is 86 to 90% of the proof.
+//! * **Proof size.** 8% larger at 13, then 34%, 35%, 26% and 18% smaller at 16 to 22; the KiB gap
+//!   is 287, 349, 298 and 231 at 16 to 22. The one opening is 86 to 90% of the proof.
 //! * **Prover time.** 1.5x to 4.3x faster at every measured size.
 //! * **Verifier time.** Slightly faster up to 18, about 2x and 2.6x slower at 20 and 22. The one
 //!   opening still evaluates three dense weight tables over the whole oracle; keeping the ring

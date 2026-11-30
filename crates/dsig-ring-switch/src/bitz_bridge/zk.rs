@@ -41,6 +41,20 @@
 //!
 //! No theorem composes them. The bridge is therefore not called HVZK; `crate::bitz_zk` lists what
 //! is open.
+//!
+//! # The table regions are not checked to be lifted words, and need not be
+//!
+//! Nothing in the commitment forces the data and mask regions to hold `GF(2^64)` words: a prover
+//! may commit any `GF(2^320)` symbols there. The ring switch already constrains them. Its rows are
+//! 64-bit words (`ring_query_at` packs lane bits into a `u64`), so the region's query is a
+//! polynomial identity in `alpha` whose coefficients are those rows on one side and the committed
+//! symbols' rows `sum_y [bit_k eq(z_hi, y)] P(y)` on the other. Unless the two agree, at most 319
+//! of the `2^320` values of `alpha` pass. If they agree, every row of the symbols is in `GF(2^64)`,
+//! and the lanes are those of the table `E(u, y)` = bit `u` of limb 0 of `P(y)`
+//! (Lean `Dsig.Crypto.RingSwitchSubfield.binext_ring_switch_sound`). That table is fixed at
+//! commitment and binary by construction, and it is the table every claim of the bridge is about.
+//! Teeth: `tooth_table_symbols_outside_the_subfield_are_rejected` and
+//! `ring_switch_certifies_the_limb_zero_table`.
 
 use dsig_binfield::poly::mle_eval_bits;
 use dsig_binfield::zk_bitpcs::{LANE_VARS, blinding_spans, check_lanes, lanes, ring_query_at};
@@ -135,7 +149,7 @@ pub struct ZkLayout {
 
 impl ZkLayout {
     pub fn new(params: &BitzParams) -> Result<Self, ZkBitzError> {
-        let shape = LeafShape::new(params).map_err(|_| ZkBitzError::Params)?;
+        let shape = LeafShape::new(params)?;
         let hat_vars = (K_VARS + params.l2_vars, params.l1_vars + 1);
         let corr_vars = (K_VARS, params.mask_vars());
         let (data_len, mask_len) = (1usize << (shape.data_vars() - 6), 1usize << (shape.mask_vars() - 6));
@@ -248,20 +262,33 @@ pub fn commit_and_open_zk(
     r_p: &[Ext5],
     rng: &mut XofRng,
 ) -> Result<(Ext5, ZkBitzProof), ZkBitzError> {
-    prove_inner(params, words, words, false, r_p, rng)
+    prove_inner(params, words, &Cheat::default(), r_p, rng)
 }
 
-/// The prover. Two soundness teeth use its knobs: the data table it commits (`committed`) may
-/// differ from the bits the integer round and the GKRs use (`words`), and with `other_masks` the
-/// GKRs run with masks other than the committed ones.
+/// Deviations from the honest prover, for soundness teeth.
+#[derive(Default)]
+struct Cheat<'a> {
+    /// Commit this data table instead of the bits the integer round and the GKRs use.
+    committed: Option<&'a [u64]>,
+    /// Run the GKRs with masks other than the committed ones.
+    other_masks: bool,
+    /// Add `x` to symbol `i` of the committed oracle (a table symbol outside `GF(2^64)`).
+    offset: Option<(usize, BinExt)>,
+    /// Change the leaf proof after it is made (given its honest claims), then continue on the
+    /// transcript of the changed proof: the leaf claims are re-derived by the verifier's
+    /// `verify_leaf`, and the opening is computed honestly for them.
+    adapt_leaf: Option<&'a dyn Fn(&mut ZkLeafProof, &LeafClaims)>,
+}
+
+/// The prover, with the deviations of `cheat`.
 fn prove_inner(
     params: &BitzParams,
     words: &[u64],
-    committed: &[u64],
-    other_masks: bool,
+    cheat: &Cheat,
     r_p: &[Ext5],
     rng: &mut XofRng,
 ) -> Result<(Ext5, ZkBitzProof), ZkBitzError> {
+    let committed = cheat.committed.unwrap_or(words);
     if r_p.len() != params.log_n || words.len() != (1 << params.log_n) / 64 || committed.len() != words.len() {
         return Err(ZkBitzError::Shape);
     }
@@ -288,9 +315,12 @@ fn prove_inner(
     let mut message: Vec<BinExt> = lift(&data).chain(lift(&mask)).collect();
     message.extend_from_slice(&bank.values);
     message.resize(layout.size(), BinExt::ZERO);
+    if let Some((i, x)) = cheat.offset {
+        message[i] += x;
+    }
     let (commitment, state) = zk_pcs::commit(&layout.pcs, &message, || ext(rng));
     drop(message);
-    let (hat_masks, corr_masks) = if other_masks {
+    let (hat_masks, corr_masks) = if cheat.other_masks {
         (ZkGkrMasks::random(layout.hat_vars.0, layout.hat_vars.1, || ext(rng)), ZkGkrMasks::random(layout.corr_vars.0, layout.corr_vars.1, || ext(rng)))
     } else {
         (hat_masks, corr_masks)
@@ -335,14 +365,20 @@ fn prove_inner(
         r_c: *corr_masks.lde.last().expect("layers"),
         sumcheck_mask: &leaf_mask,
     };
-    let (leaf, claims) = zk_leaf::prove_leaf(params, &public, &hat_claim, &corr_claim, &witness, &mut t)?;
+    let t_leaf = t.clone();
+    let (mut leaf, mut claims) = zk_leaf::prove_leaf(params, &public, &hat_claim, &corr_claim, &witness, &mut t)?;
+    if let Some(adapt) = cheat.adapt_leaf {
+        adapt(&mut leaf, &claims);
+        t = t_leaf;
+        claims = zk_leaf::verify_leaf(params, &public, &hat_claim, &corr_claim, &leaf, &mut t)?;
+    }
 
     // 5-6. Ring switching and the one opening.
     let data_lanes = lanes(&data, &claims.data.0[LANE_VARS..]);
     let mask_lanes = lanes(&mask, &claims.mask.0[LANE_VARS..]);
     debug_assert_eq!(mle_eval_bits(&data, &claims.data.0), claims.data.1);
     let sparse = bank_queries(&layout, &hat_q, &corr_q, &claims);
-    debug_assert!(other_masks || sparse.iter().all(|q| bank.evaluate(q) == q.value));
+    debug_assert!(cheat.other_masks || cheat.adapt_leaf.is_some() || sparse.iter().all(|q| bank.evaluate(q) == q.value));
     let queries = opening_queries(&layout, &sparse, &claims, &data_lanes, &mask_lanes, &mut t)?;
     let opening = zk_pcs::open(state, &queries, &mut t)?;
     let proof = ZkBitzProof {
@@ -453,9 +489,9 @@ mod tests {
         let (params, words, r_p) = statement(13, 5);
         let mut other = words.clone();
         other[3] ^= 1 << 9;
-        let (v_p, proof) = prove_inner(&params, &words, &other, false, &r_p, &mut XofRng::from_seed([6; 32])).unwrap();
+        let (v_p, proof) = prove_inner(&params, &words, &Cheat { committed: Some(&other), ..Cheat::default() }, &r_p, &mut XofRng::from_seed([6; 32])).unwrap();
         assert_eq!(verify_opening_zk(&params, &r_p, v_p, &proof), Err(ZkBitzError::Leaf(ZkLeafError::Final)));
-        let (v_p, proof) = prove_inner(&params, &words, &words, false, &r_p, &mut XofRng::from_seed([6; 32])).unwrap();
+        let (v_p, proof) = prove_inner(&params, &words, &Cheat::default(), &r_p, &mut XofRng::from_seed([6; 32])).unwrap();
         verify_opening_zk(&params, &r_p, v_p, &proof).unwrap();
     }
 
@@ -464,36 +500,128 @@ mod tests {
     #[test]
     fn tooth_uncommitted_gkr_masks_are_caught_by_the_opening() {
         let (params, words, r_p) = statement(13, 7);
-        let (v_p, proof) = prove_inner(&params, &words, &words, true, &r_p, &mut XofRng::from_seed([8; 32])).unwrap();
+        let (v_p, proof) = prove_inner(&params, &words, &Cheat { other_masks: true, ..Cheat::default() }, &r_p, &mut XofRng::from_seed([8; 32])).unwrap();
         assert!(matches!(verify_opening_zk(&params, &r_p, v_p, &proof), Err(ZkBitzError::Pcs(_))));
     }
 
     /// The leaf's final equation is one equation in its four values. Moving `R_a(r_0, r_1)` by
     /// `delta w_c` and `R_c(r_0, r_1)` by `delta w_a` keeps it (characteristic 2), and the lanes do
-    /// not read them: only the last-layer `R` queries in the one opening reject the pair.
+    /// not read them. The prover makes that change after the leaf, continues on the transcript of
+    /// the changed proof and opens honestly: the leaf passes, and only the last-layer `R` queries
+    /// of the one opening reject. The same run with the change undone verifies (the control).
     #[test]
     fn tooth_compensated_last_layer_values_are_caught_by_the_opening() {
         let (params, words, r_p) = statement(13, 9);
-        let (v_p, proof) = commit_and_open_zk(&params, &words, &r_p, &mut XofRng::from_seed([10; 32])).unwrap();
-        // Replay the verifier up to the leaf to read the public weights.
+        let run = |delta: BinExt| {
+            let adapt = move |leaf: &mut ZkLeafProof, claims: &LeafClaims| {
+                let (wa, wc) = claims.r_weights;
+                leaf.values[2] += delta * wc;
+                leaf.values[3] += delta * wa;
+            };
+            let cheat = Cheat { adapt_leaf: Some(&adapt), ..Cheat::default() };
+            let (v_p, proof) = prove_inner(&params, &words, &cheat, &r_p, &mut XofRng::from_seed([10; 32])).unwrap();
+            verify_opening_zk(&params, &r_p, v_p, &proof)
+        };
+        assert_eq!(run(BinExt::ZERO), Ok(()));
+        assert!(matches!(run(BinExt::ONE + BinExt::ONE.mul_gf64(GF2_64(5))), Err(ZkBitzError::Pcs(_))));
+    }
+
+    /// The leaf sumcheck's mask values enter its reduced claim only through
+    /// `sum_k e_k prod_(j != k) r_j`. Moving `e_0` by `d prod_(j != 1) r_j` and `e_1` by
+    /// `d prod_(j != 0) r_j` keeps that sum (characteristic 2), so the leaf passes with mask values
+    /// the committed mask does not have. The prover continues on the changed transcript and opens
+    /// honestly; only the leaf mask's queries in the one opening reject. Control: `d = 0` verifies.
+    #[test]
+    fn tooth_adaptive_leaf_mask_values_are_caught_by_the_opening() {
+        let (params, words, r_p) = statement(13, 17);
+        let run = |d: BinExt| {
+            let adapt = move |leaf: &mut ZkLeafProof, claims: &LeafClaims| {
+                let r = &claims.mask_queries.point;
+                let all_but = |i: usize| r.iter().enumerate().filter(|&(j, _)| j != i).fold(BinExt::ONE, |a, (_, &x)| a * x);
+                leaf.sumcheck.mask_evals[0] += d * all_but(1);
+                leaf.sumcheck.mask_evals[1] += d * all_but(0);
+            };
+            let cheat = Cheat { adapt_leaf: Some(&adapt), ..Cheat::default() };
+            let (v_p, proof) = prove_inner(&params, &words, &cheat, &r_p, &mut XofRng::from_seed([18; 32])).unwrap();
+            verify_opening_zk(&params, &r_p, v_p, &proof)
+        };
+        assert_eq!(run(BinExt::ZERO), Ok(()));
+        assert!(matches!(run(BinExt::ONE + BinExt::ONE.mul_gf64(GF2_64(3))), Err(ZkBitzError::Pcs(_))));
+    }
+
+    /// A table symbol outside `GF(2^64)`. The prover commits the lifted word plus `Y` (limb 1) in
+    /// one data-table symbol, and separately in one mask-table symbol, and runs the honest
+    /// protocol on the limb-0 bits. The ring switch certifies the limb-0 table
+    /// (`Dsig.Crypto.RingSwitchSubfield.binext_ring_switch_sound`); the extra limb puts a
+    /// coefficient outside `GF(2^64)` into the region's query, and the one opening rejects.
+    #[test]
+    fn tooth_table_symbols_outside_the_subfield_are_rejected() {
+        let (params, words, r_p) = statement(13, 11);
         let layout = ZkLayout::new(&params).unwrap();
-        let public = Public::new(&params, &r_p);
-        let mut t = BinTranscript::new(ZK_PROTOCOL);
-        t.absorb(b"bitz-zk/layout", &layout.descriptor());
-        bind(&params, &r_p, v_p, &mut t);
-        t.absorb_digest(b"bitz-zk/root", &proof.commitment.root);
-        absorb_integers(&mut t, &proof.hat, &proof.correction);
-        let (hb, hp) = layout.hat_vars;
-        let (hc, _) = bitz_gkr::verify_zk(&hat_outputs(&params, &proof.hat), hb, hp, b"bitz/hat-gkr", &proof.hat_gkr, &mut t).unwrap();
-        let (cb, cp) = layout.corr_vars;
-        let (cc, _) =
-            bitz_gkr::verify_zk(&correction_outputs(&proof.correction), cb, cp, b"bitz/correction-gkr", &proof.correction_gkr, &mut t).unwrap();
-        let claims = zk_leaf::verify_leaf(&params, &public, &hc, &cc, &proof.leaf, &mut t).unwrap();
-        let (wa, wc) = claims.r_weights;
-        let delta = BinExt::ONE + BinExt::ONE.mul_gf64(GF2_64(5));
-        let mut forged = proof.clone();
-        forged.leaf.values[2] += delta * wc;
-        forged.leaf.values[3] += delta * wa;
-        assert!(matches!(verify_opening_zk(&params, &r_p, v_p, &forged), Err(ZkBitzError::Pcs(_))));
+        let y = BinExt([GF2_64(0), GF2_64(1), GF2_64(0), GF2_64(0), GF2_64(0)]);
+        for i in [5, layout.data_len + 3] {
+            let (v_p, proof) =
+                prove_inner(&params, &words, &Cheat { offset: Some((i, y)), ..Cheat::default() }, &r_p, &mut XofRng::from_seed([12; 32])).unwrap();
+            assert!(matches!(verify_opening_zk(&params, &r_p, v_p, &proof), Err(ZkBitzError::Pcs(_))), "symbol {i}");
+        }
+    }
+
+    /// A nonzero `c` in `GF(2)^len` with `sum_y c_y e_y = 0`, by elimination in insertion order
+    /// (each basis vector is reduced against the earlier ones, so their pivots stay clear).
+    fn gf2_dependency(e: &[BinExt]) -> Vec<bool> {
+        let mut basis: Vec<(BinExt, Vec<bool>, usize)> = Vec::new();
+        for (y, &v) in e.iter().enumerate() {
+            let (mut x, mut comb) = (v, vec![false; e.len()]);
+            comb[y] = true;
+            for (b, bc, p) in &basis {
+                if x.bit(*p) == 1 {
+                    x += *b;
+                    comb.iter_mut().zip(bc).for_each(|(a, &q)| *a ^= q);
+                }
+            }
+            match (0..320).find(|&p| x.bit(p) == 1) {
+                None => return comb,
+                Some(p) => basis.push((x, comb, p)),
+            }
+        }
+        panic!("at most 320 vectors are independent");
+    }
+
+    /// The ring switch certifies the limb-0 table of whatever `GF(2^320)` symbols are committed
+    /// (Lean `Dsig.Crypto.RingSwitchSubfield.binext_ring_switch_sound`), and that table is binary
+    /// by construction. A prover that knows the claim point before committing adds `Y a` to every
+    /// symbol `y` with `c_y = 1`, where `c` is a nonzero `GF(2)` combination of the `eq(z_hi, y)`
+    /// summing to zero: the symbols leave `GF(2^64)`, every row of the query stays in it, and the
+    /// opening of the limb-0 table's lanes and value is accepted. Flipping one more coordinate of
+    /// `c` leaves the kernel, and the same opening is rejected.
+    #[test]
+    fn ring_switch_certifies_the_limb_zero_table() {
+        use dsig_binfield::poly::eq_table;
+        let n = 18;
+        let pcs = ZkPcsParams::qrom_128(n - LANE_VARS).unwrap();
+        let mut rng = XofRng::from_seed([13; 32]);
+        let words: Vec<u64> = (0..1usize << (n - LANE_VARS)).map(|_| rng.next_u64()).collect();
+        let z: Vec<BinExt> = (0..n).map(|_| ext(&mut rng)).collect();
+        let c = gf2_dependency(&eq_table(&z[LANE_VARS..]));
+        let high = BinExt([GF2_64(0), GF2_64(rng.next_u64() | 1), GF2_64(0), GF2_64(0), GF2_64(0)]);
+        let s = lanes(&words, &z[LANE_VARS..]);
+        let v = mle_eval_bits(&words, &z);
+        assert!(check_lanes(&z[..LANE_VARS], &s, v));
+        let mut open_and_verify = |c: &[bool]| {
+            let message: Vec<BinExt> = lift(&words).zip(c).map(|(m, &b)| if b { m + high } else { m }).collect();
+            assert!(message.iter().zip(c).any(|(m, &b)| b && m.0[1] != GF2_64(0)));
+            let (commitment, state) = zk_pcs::commit(&pcs, &message, || ext(&mut rng));
+            let mut t = BinTranscript::new(b"limb-zero");
+            t.absorb_digest(b"root", &commitment.root);
+            let proof = zk_pcs::open(state, &[ring_query_at(&z, &s, &mut t)], &mut t).unwrap();
+            let mut t = BinTranscript::new(b"limb-zero");
+            t.absorb_digest(b"root", &commitment.root);
+            zk_pcs::verify(&pcs, &commitment, &[ring_query_at(&z, &s, &mut t)], &proof, &mut t)
+        };
+        assert_eq!(open_and_verify(&c), Ok(()));
+        let mut off = c.clone();
+        let y0 = off.iter().position(|&b| !b).unwrap();
+        off[y0] = true;
+        assert!(open_and_verify(&off).is_err());
     }
 }
