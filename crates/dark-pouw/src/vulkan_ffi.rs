@@ -449,6 +449,15 @@ type FnDestroyPipelineLayout = unsafe extern "C" fn(Handle, U64Handle, *const c_
 type FnCreateComputePipelines =
     unsafe extern "C" fn(Handle, U64Handle, u32, *const ComputePipelineCreateInfo, *const c_void, *mut U64Handle) -> i32;
 type FnDestroyPipeline = unsafe extern "C" fn(Handle, U64Handle, *const c_void);
+type FnEnumerateDeviceExtensionProperties = unsafe extern "C" fn(Handle, *const c_char, *mut u32, *mut ExtensionProperties) -> i32;
+
+/// `VkExtensionProperties`.
+#[repr(C)]
+struct ExtensionProperties {
+    extension_name: [c_char; 256],
+    spec_version: u32,
+}
+
 type FnGetPipelineExecutableStatistics =
     unsafe extern "C" fn(Handle, *const PipelineExecutableInfo, *mut u32, *mut PipelineExecutableStatistic) -> i32;
 
@@ -850,6 +859,18 @@ impl VkCompute {
             return Err(format!("{device_name}: shaderIntegerDotProduct needs Vulkan 1.3, device reports {api_version:?}"));
         }
         let want_stats = std::env::var("DPW_VK_PIPELINE_STATS").is_ok_and(|v| v == "1");
+        if want_stats {
+            let enum_ext: FnEnumerateDeviceExtensionProperties = unsafe { inst_fn(gipa, instance, b"vkEnumerateDeviceExtensionProperties\0")? };
+            let mut count = 0u32;
+            check("vkEnumerateDeviceExtensionProperties", unsafe { enum_ext(pd, null(), &mut count, null_mut()) })?;
+            let mut ext: Vec<ExtensionProperties> = (0..count).map(|_| ExtensionProperties { extension_name: [0; 256], spec_version: 0 }).collect();
+            check("vkEnumerateDeviceExtensionProperties", unsafe { enum_ext(pd, null(), &mut count, ext.as_mut_ptr()) })?;
+            let want = &EXT_PIPELINE_EXECUTABLE_PROPERTIES[..EXT_PIPELINE_EXECUTABLE_PROPERTIES.len() - 1];
+            let has = ext[..count as usize].iter().any(|e| unsafe { std::ffi::CStr::from_ptr(e.extension_name.as_ptr()) }.to_bytes() == want);
+            if !has {
+                return Err(format!("DPW_VK_PIPELINE_STATS=1, but {device_name} has no VK_KHR_pipeline_executable_properties"));
+            }
+        }
         let mut exec_props = PipelineExecutablePropertiesFeatures {
             s_type: ST_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES,
             p_next: null_mut(),
