@@ -88,21 +88,90 @@ pub struct NetStats {
     pub sent_msgs: u64,
 }
 
-/// One party's network context: its index, the pairwise PRF keys, the shared counter and the stats.
+/// One party's network context: its index, its private PRG key, the pairwise PRF keys, the shared counter and
+/// the stats.
 pub struct PartyCtx {
     pub me: usize,
     /// `pair[j]`: PRF key shared with party `j` (`None` for `j == me`).
     pair: [Option<Aes128>; 3],
+    own: Aes128,
     ctr: u64,
     pub stats: NetStats,
 }
 
+/// A counter-mode stream of words under one AES key and a 64-bit tag (block `tag << 64 | i`).
+pub struct PrfStream {
+    aes: Aes128,
+    tag: u64,
+    i: u64,
+    buf: Vec<u64>,
+}
+
+impl PrfStream {
+    pub fn new(aes: Aes128, tag: u64) -> Self {
+        Self { aes, tag, i: 0, buf: Vec::new() }
+    }
+    fn refill(&mut self) {
+        let mut blocks: Vec<[u8; 16]> = (0..64u64).map(|j| (((self.tag as u128) << 64) | (self.i + j) as u128).to_le_bytes()).collect();
+        self.i += 64;
+        self.aes.encrypt_blocks(&mut blocks);
+        self.buf.clear();
+        for b in blocks.iter().rev() {
+            let v = u128::from_le_bytes(*b);
+            self.buf.push((v >> 64) as u64);
+            self.buf.push(v as u64);
+        }
+    }
+    pub fn word(&mut self) -> u64 {
+        if self.buf.is_empty() {
+            self.refill();
+        }
+        self.buf.pop().unwrap()
+    }
+    pub fn bit(&mut self) -> bool {
+        self.word() & 1 == 1
+    }
+    pub fn block(&mut self) -> [u8; 16] {
+        ((self.word() as u128) | ((self.word() as u128) << 64)).to_le_bytes()
+    }
+}
+
+/// Tags at and above this value are for [`PartyCtx::pair_stream`] and [`PartyCtx::own_stream`]; the zero-sharing
+/// counter stays below it.
+pub const STREAM_TAG_BASE: u64 = 1 << 63;
+
 impl PartyCtx {
-    /// `pair_seeds[j]` is the seed shared with party `j`; entry `me` is ignored.
-    pub fn new(me: usize, pair_seeds: [[u8; 16]; 3]) -> Self {
+    /// `pair_seeds[j]` is the seed shared with party `j` (entry `me` is ignored); `own_seed` is private.
+    pub fn new(me: usize, pair_seeds: [[u8; 16]; 3], own_seed: [u8; 16]) -> Self {
         assert!(me < 3);
         let pair = std::array::from_fn(|j| (j != me).then(|| Aes128::new(&pair_seeds[j])));
-        Self { me, pair, ctr: 0, stats: NetStats::default() }
+        Self { me, pair, own: Aes128::new(&own_seed), ctr: 0, stats: NetStats::default() }
+    }
+
+    /// Stream shared with `peer` (the peer gets the same stream for the same tag).
+    pub fn pair_stream(&self, peer: usize, tag: u64) -> PrfStream {
+        assert!(tag >= STREAM_TAG_BASE);
+        PrfStream::new(self.pair[peer].clone().expect("no PRF with self"), tag)
+    }
+
+    /// Private stream.
+    pub fn own_stream(&self, tag: u64) -> PrfStream {
+        assert!(tag >= STREAM_TAG_BASE);
+        PrfStream::new(self.own.clone(), tag)
+    }
+
+    /// Send `msg` to `peer` only (counts bytes; rounds are counted by the caller's protocol step).
+    pub fn send_to(&mut self, chan: &mut impl Chan3, peer: usize, msg: Vec<u8>) {
+        self.stats.sent_bytes += msg.len() as u64;
+        self.stats.sent_msgs += 1;
+        chan.send(peer, msg);
+    }
+
+    /// Simultaneous exchange with one peer (one round).
+    pub fn swap_with(&mut self, chan: &mut impl Chan3, peer: usize, msg: Vec<u8>) -> Vec<u8> {
+        self.stats.rounds += 1;
+        self.send_to(chan, peer, msg);
+        chan.recv(peer)
     }
 
     pub fn next(&self) -> usize {
@@ -188,6 +257,15 @@ pub fn bytes_to_words(b: &[u8]) -> Vec<u64> {
     b.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect()
 }
 
+/// Private seed of party `me` for an in-process cluster.
+pub fn local_own_seed(master: u64, me: usize) -> [u8; 16] {
+    let mut b = [0u8; 16];
+    b[..8].copy_from_slice(&master.to_le_bytes());
+    b[8] = me as u8;
+    b[10] = 0x3c;
+    b
+}
+
 /// Pairwise seeds for an in-process cluster: `seeds[i][j] == seeds[j][i]`.
 pub fn local_pair_seeds(master: u64) -> [[[u8; 16]; 3]; 3] {
     let s = |i: usize, j: usize| {
@@ -232,7 +310,7 @@ mod tests {
                 .map(|(me, mut ch)| {
                     let o = o[me].clone();
                     sc.spawn(move || {
-                        let mut ctx = PartyCtx::new(me, seeds[me]);
+                        let mut ctx = PartyCtx::new(me, seeds[me], local_own_seed(9, me));
                         let r = ctx.reshare(&mut ch, &o);
                         let opened = ctx.open_masked(&mut ch, &r.a);
                         (r, opened)
