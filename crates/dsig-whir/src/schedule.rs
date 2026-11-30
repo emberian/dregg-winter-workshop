@@ -161,6 +161,10 @@ pub struct RoundSpec {
     pub eta: f64,
     pub list: f64,
     pub per_query_bits: f64,
+    /// Proof-of-work bits on this round's query challenge: the prover absorbs a nonce before the
+    /// queries are squeezed and the squeeze must start with `grind_bits` zero bits (see
+    /// [`Schedule::from_plan_grinding`]). `0` is no nonce.
+    pub grind_bits: usize,
 }
 
 impl RoundSpec {
@@ -193,7 +197,13 @@ pub enum ScheduleError {
     Blinding,
     /// The schedule violates a hypothesis of the QROM envelope.
     QromHypotheses,
+    /// Grinding bits outside `0..=MAX_GRIND_BITS`.
+    Grinding,
 }
+
+/// The largest proof-of-work per round a schedule may ask for (the honest prover's expected work
+/// is `2^grind_bits` transcript squeezes per round).
+pub const MAX_GRIND_BITS: usize = 30;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Schedule {
@@ -357,11 +367,21 @@ pub fn radius(regime: Regime, rho: f64, log_domain: usize, eta: f64, total_folds
 
 /// The smallest `t` with `sum_bits(t * per_query, field) >= target`, if any.
 pub fn min_queries(per_query_bits: f64, field_bits: f64, target: f64) -> Option<usize> {
+    min_queries_grinding(per_query_bits, field_bits, target, 0)
+}
+
+/// The smallest `t` with `sum_bits(t * per_query + grind, field) >= target`, if any: the query
+/// part of the term is behind `grind` bits of proof of work, the field part is not.
+pub fn min_queries_grinding(per_query_bits: f64, field_bits: f64, target: f64, grind: usize) -> Option<usize> {
     if field_bits <= target || per_query_bits <= 0.0 {
         return None;
     }
-    let mut t = ((target / per_query_bits).ceil() as usize).max(1);
-    while sum_bits(t as f64 * per_query_bits, field_bits) < target {
+    let g = grind as f64;
+    let mut t = (((target - g) / per_query_bits).ceil().max(1.0)) as usize;
+    while t > 1 && sum_bits((t - 1) as f64 * per_query_bits + g, field_bits) >= target {
+        t -= 1;
+    }
+    while sum_bits(t as f64 * per_query_bits + g, field_bits) < target {
         t += 1;
     }
     Some(t)
@@ -388,6 +408,12 @@ pub fn max_siblings(q: usize, height: usize) -> usize {
     } else {
         q * (height - k - 2) + (1usize << (k + 1))
     }
+}
+
+/// Bytes of the proof-of-work nonces of `rounds` query challenges: none without grinding, else
+/// a count and one 8-byte nonce each (the trailing section of [`crate::WhirProof::to_bytes`]).
+pub fn grinding_nonce_bytes(rounds: usize, grind_bits: usize) -> usize {
+    if grind_bits == 0 { 0 } else { 4 + 8 * rounds }
 }
 
 fn ceil_div_pow2(x: usize, k: usize) -> usize {
@@ -444,6 +470,7 @@ fn choose_round(
     total_folds: usize,
     mask: bool,
     target: f64,
+    grind: usize,
 ) -> Option<(Radius, usize)> {
     let evaluate = |eta: f64| -> Option<(Radius, usize)> {
         let mut r = radius(regime, rho, log_domain, eta, total_folds);
@@ -462,7 +489,7 @@ fn choose_round(
         }
         // The shift combination term `l' (t + s' + 1) / |E|` is checked when all rounds are
         // known; here the query term carries a field share of `log2(2048 l)`.
-        let t = min_queries(r.per_query_bits, FIELD_BITS - (2048.0 * r.list).log2(), target)?;
+        let t = min_queries_grinding(r.per_query_bits, FIELD_BITS - (2048.0 * r.list).log2(), target, grind)?;
         Some((r, t))
     };
     match regime {
@@ -503,7 +530,7 @@ impl Schedule {
             let k = Self::challenge_round_bound(&folds, config.zk);
             let target = required_rbr_bits(config.target_bits, k, LOG_QUERY_BUDGET);
             let (log_domain0, b) = if config.zk {
-                Self::blinding_from(config.num_vars, config.num_vars + 1, folds[0], config.regime, total_folds, target)?
+                Self::blinding_from(config.num_vars, config.num_vars + 1, folds[0], config.regime, total_folds, target, 0)?
             } else {
                 (config.num_vars + 1, 0)
             };
@@ -516,12 +543,38 @@ impl Schedule {
     }
 
     /// Construct and verify a schedule for explicit `(min_log_domain0, folds)`.
-    pub fn from_plan(
+    pub fn from_plan(config: Config, min_log_domain0: usize, folds: Vec<usize>) -> Result<Self, ScheduleError> {
+        Self::from_plan_grinding(config, min_log_domain0, folds, 0)
+    }
+
+    /// [`Schedule::from_plan`] with `grind` bits of proof of work on every round's query
+    /// challenge.
+    ///
+    /// Accounting: grinding is the protocol whose round-`i` query challenge is `(w, queries)`
+    /// with `w` a uniform `grind`-bit string and the verifier rejecting unless `w = 0`. Taking
+    /// the round-by-round state function of the plain protocol and setting the state to 1 only
+    /// when also `w = 0`, the probability of moving from state 0 to state 1 at that challenge is
+    /// `eps_query * 2^-grind`: the query part of the round's Shift (or Final) term gains `grind`
+    /// bits and no other term changes form (the nonce is a prover message; `w` and the queries
+    /// come from one squeeze, so the challenge-round count `k` is unchanged). The other terms are
+    /// recomputed as always from the round's counts; with zero knowledge fewer round-0 queries
+    /// also mean fewer blinding cells, so dimensions and the terms that read them move too. The QROM envelope
+    /// ([`qrom_bits`], [CDHZ25]) is applied to those errors as to any other, so a quantum
+    /// adversary's Grover search for a nonce is already charged by its `t^2` factor: the
+    /// envelope's target stays `required_rbr_bits`, about 264 bits, and grinding lowers the
+    /// queries by `grind / per_query_bits`, not to a 128-bit classical count. Soundness needs no
+    /// completeness, so the interactive protocol rejecting honest provers with probability
+    /// `1 - 2^-grind` does not matter; the non-interactive prover retries nonces.
+    pub fn from_plan_grinding(
         config: Config,
         min_log_domain0: usize,
         folds: Vec<usize>,
+        grind: usize,
     ) -> Result<Self, ScheduleError> {
         let Config { num_vars: n, fold, regime, target_bits, zk } = config;
+        if grind > MAX_GRIND_BITS {
+            return Err(ScheduleError::Grinding);
+        }
         if !(1..=8).contains(&fold) || folds.is_empty() || folds.iter().any(|&kv| !(1..=8).contains(&kv)) {
             return Err(ScheduleError::Fold);
         }
@@ -533,7 +586,7 @@ impl Schedule {
         let k_bound = Self::challenge_round_bound(&folds, zk);
         let target = required_rbr_bits(target_bits, k_bound, LOG_QUERY_BUDGET);
         let (log_domain0, blind_cells) = if zk {
-            Self::blinding_from(n, min_log_domain0, folds[0], regime, total_folds, target)?
+            Self::blinding_from(n, min_log_domain0, folds[0], regime, total_folds, target, grind)?
         } else {
             (min_log_domain0, 0)
         };
@@ -554,7 +607,7 @@ impl Schedule {
                 return Err(ScheduleError::Size);
             }
             let rho = max_rate(dim, log_domain, kv);
-            let (r, t) = choose_round(regime, dim, rho, log_domain, kv, total_folds, zk && i == 0, target)
+            let (r, t) = choose_round(regime, dim, rho, log_domain, kv, total_folds, zk && i == 0, target, grind)
                 .ok_or(ScheduleError::Infeasible { round: i })?;
             rounds.push(RoundSpec {
                 fold_vars: kv,
@@ -567,6 +620,7 @@ impl Schedule {
                 eta: r.eta,
                 list: r.list,
                 per_query_bits: r.per_query_bits,
+                grind_bits: grind,
             });
             dim = ceil_div_pow2(dim, kv);
             log_domain -= 1;
@@ -677,6 +731,7 @@ impl Schedule {
         regime: Regime,
         total_folds: usize,
         target: f64,
+        grind: usize,
     ) -> Result<(usize, usize), ScheduleError> {
         let base = 1usize << n;
         'domains: for log_domain in min_d0.max(n + 1)..=(n + 7).min(dsig_field::fp::TWO_ADICITY) {
@@ -690,7 +745,7 @@ impl Schedule {
                 if rho > ZK_MAX_RATE {
                     continue 'domains;
                 }
-                let (_, t0) = choose_round(regime, base + b, rho, log_domain, k0, total_folds, true, target)
+                let (_, t0) = choose_round(regime, base + b, rho, log_domain, k0, total_folds, true, target, grind)
                     .ok_or(ScheduleError::Infeasible { round: 0 })?;
                 let next = (t0.min(fibers) + 5 * ZK_OOD) << k0;
                 if next == b {
@@ -764,7 +819,7 @@ impl Schedule {
                     codes_mca_bits(regime, ceil_div_pow2(r.dim, r.fold_vars), r.log_domain - r.fold_vars, 0, r.rate, r.eta, total_folds);
                 terms.push(RbrTerm { round: 0, kind: TermKind::MaskLine, bits: mask_term(&rad, folded) });
             }
-            let query = r.queries as f64 * r.per_query_bits;
+            let query = r.queries as f64 * r.per_query_bits + r.grind_bits as f64;
             if i < last {
                 let next = &rounds[i + 1];
                 let ood = ood_term(next.list, next.dim, r.ood_next);
@@ -807,7 +862,7 @@ impl Schedule {
             }
             bytes += DIGEST_BYTES * max_siblings(q, r.log_domain - r.fold_vars);
         }
-        bytes + 4 + EXT_BYTES * self.final_dim
+        bytes + 4 + EXT_BYTES * self.final_dim + grinding_nonce_bytes(self.rounds.len(), self.rounds[0].grind_bits)
     }
 
     /// The weakest term.
@@ -874,6 +929,16 @@ impl PairSchedule {
     /// `config` (zero knowledge or not) at initial domain `2^d0`, round-0 fold `k0` and the
     /// folds of `G`, which cover `vars - k0 + 1` variables down to `final_vars` in `2..=8`.
     pub fn new(config: Config, d0: usize, k0: usize, g_folds: Vec<usize>) -> Result<Self, ScheduleError> {
+        Self::with_grinding(config, d0, k0, g_folds, 0)
+    }
+
+    /// [`PairSchedule::new`] with `grind` bits of proof of work on every query challenge (the
+    /// shared round-0 queries and every round of `G`), accounted as in
+    /// [`Schedule::from_plan_grinding`].
+    pub fn with_grinding(config: Config, d0: usize, k0: usize, g_folds: Vec<usize>, grind: usize) -> Result<Self, ScheduleError> {
+        if grind > MAX_GRIND_BITS {
+            return Err(ScheduleError::Grinding);
+        }
         if g_folds.is_empty() || g_folds.iter().any(|&k| !(1..=8).contains(&k)) || !(1..=8).contains(&k0) {
             return Err(ScheduleError::Fold);
         }
@@ -887,7 +952,7 @@ impl PairSchedule {
         if single_folds.len() < 2 {
             return Err(ScheduleError::Size);
         }
-        let single = Schedule::from_plan(Config { target_bits: config.target_bits + 1.0, ..config }, d0, single_folds)?;
+        let single = Schedule::from_plan_grinding(Config { target_bits: config.target_bits + 1.0, ..config }, d0, single_folds, grind)?;
         let regime = config.regime;
         let r0 = single.rounds[0];
         let total_folds: usize = k0 + g_folds.iter().sum::<usize>();
@@ -913,7 +978,7 @@ impl PairSchedule {
                 return Err(ScheduleError::Size);
             }
             let rho = max_rate(dim, log_domain, kv);
-            let (r, t) = choose_round(regime, dim, rho, log_domain, kv, total_folds, false, target)
+            let (r, t) = choose_round(regime, dim, rho, log_domain, kv, total_folds, false, target, grind)
                 .ok_or(ScheduleError::Infeasible { round: i + 1 })?;
             g_rounds.push(RoundSpec {
                 fold_vars: kv,
@@ -926,6 +991,7 @@ impl PairSchedule {
                 eta: r.eta,
                 list: r.list,
                 per_query_bits: r.per_query_bits,
+                grind_bits: grind,
             });
             dim = ceil_div_pow2(dim, kv);
             log_domain -= 1;
@@ -944,7 +1010,7 @@ impl PairSchedule {
             .collect();
         terms.push(RbrTerm { round: 0, kind: TermKind::Batch, bits: FIELD_BITS - 2.0 * r0.list.log2() });
         let g0 = &g_rounds[0];
-        let query = r0.queries as f64 * r0.per_query_bits - 1.0;
+        let query = r0.queries as f64 * r0.per_query_bits - 1.0 + r0.grind_bits as f64;
         let comb = FIELD_BITS - (g0.list * (2 * r0.queries + g_ood + 1) as f64).log2();
         terms.push(RbrTerm { round: 0, kind: TermKind::Shift, bits: sum_bits(query, comb) });
         terms.extend(
@@ -1005,7 +1071,8 @@ impl PairSchedule {
             bytes += EXT_BYTES * (1usize << r.fold_vars) * q;
             bytes += DIGEST_BYTES * max_siblings(q, r.log_domain - r.fold_vars);
         }
-        bytes + 4 + EXT_BYTES * self.final_dim
+        // One nonce for the shared round-0 queries and one per round of `G`.
+        bytes + 4 + EXT_BYTES * self.final_dim + grinding_nonce_bytes(1 + self.g_rounds.len(), self.single.rounds[0].grind_bits)
     }
 
     /// The weakest term.
@@ -1189,5 +1256,52 @@ mod tests {
         let s24_jl = Schedule::optimized(24, Regime::JohnsonLinear, 128.0, false).unwrap();
         assert!(s24_jl.proof_bytes_max <= 535 * 1024, "n=24 JL opt={}", s24_jl.proof_bytes_max);
         assert!(s24_jl.qrom_bits >= 128.0);
+    }
+
+    #[test]
+    fn grinding_buys_its_bits_on_the_query_term_only() {
+        // Unique decoding at rate 1/2: 0.415 bits a query; 20 bits of work cover 49 queries.
+        let u = radius(Regime::UniqueDecoding, 0.5, 20, 0.0, 0).per_query_bits;
+        let inf = f64::INFINITY;
+        assert_eq!(min_queries_grinding(u, inf, 264.345, 0), min_queries(u, inf, 264.345));
+        assert_eq!(min_queries_grinding(u, inf, 264.345, 20), min_queries(u, inf, 244.345));
+        assert_eq!(min_queries(u, inf, 264.345), Some(637));
+        assert_eq!(min_queries(u, inf, 244.345), Some(589));
+        // The field share is not behind the proof of work.
+        assert_eq!(min_queries_grinding(u, 264.0, 264.345, 30), None);
+
+        // Without zero knowledge the dimensions do not depend on the queries, so every term but
+        // the query terms must stay put.
+        let p = crate::plans::plan(20, false).unwrap();
+        let cfg = Config { num_vars: 20, fold: DEFAULT_FOLD, regime: p.regime, target_bits: DEFAULT_TARGET_BITS, zk: false };
+        let plain = Schedule::from_plan(cfg, p.log_domain0, p.folds.to_vec()).unwrap();
+        assert_eq!(Schedule::from_plan_grinding(cfg, p.log_domain0, p.folds.to_vec(), 0).unwrap(), plain);
+        assert_eq!(Schedule::from_plan_grinding(cfg, p.log_domain0, p.folds.to_vec(), MAX_GRIND_BITS + 1), Err(ScheduleError::Grinding));
+        let g = Schedule::from_plan_grinding(cfg, p.log_domain0, p.folds.to_vec(), 20).unwrap();
+        assert!(g.rbr_bits >= g.required_rbr_bits && g.qrom_bits >= DEFAULT_TARGET_BITS);
+        assert_eq!(g.challenge_rounds, plain.challenge_rounds, "the nonce adds no challenge round");
+        for (a, b) in g.terms.iter().zip(&plain.terms) {
+            assert_eq!((a.round, a.kind), (b.round, b.kind));
+            match a.kind {
+                TermKind::Shift | TermKind::Final => {}
+                // Every other term is a field-size term and does not move.
+                _ => assert_eq!(a.bits, b.bits, "{a:?}"),
+            }
+        }
+        // Each round's query count is the least that meets the target with the 20 bits: one
+        // query fewer and the round's query term falls below it.
+        for (i, r) in g.rounds.iter().enumerate() {
+            let mut short = g.rounds.clone();
+            short[i].queries -= 1;
+            let terms = Schedule::terms(cfg.regime, &short, g.ood0, false, g.rounds.iter().map(|r| r.fold_vars).sum());
+            let rbr = terms.iter().map(|t| t.bits).fold(f64::INFINITY, f64::min);
+            assert!(rbr < g.required_rbr_bits, "round {i}: {} queries are not the least", r.queries);
+            // And without the grinding bits the round's own count is short of the target.
+            let mut unground = g.rounds.clone();
+            unground[i].grind_bits = 0;
+            let terms = Schedule::terms(cfg.regime, &unground, g.ood0, false, g.rounds.iter().map(|r| r.fold_vars).sum());
+            assert!(terms.iter().map(|t| t.bits).fold(f64::INFINITY, f64::min) < g.required_rbr_bits);
+        }
+        assert!(g.proof_bytes_max < plain.proof_bytes_max);
     }
 }
