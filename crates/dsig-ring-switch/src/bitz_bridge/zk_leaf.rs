@@ -359,10 +359,52 @@ pub(super) fn verify_leaf(
     let claim = claim_of(alpha, hat, corr);
     let (r, f_final, mask_queries) =
         zk_sumcheck::verify(claim, &proof.sumcheck, &shape.degrees(), b"bitz-zk-leaf/round", t).ok_or(ZkLeafError::Sumcheck)?;
-    if coincident(params, hat, corr, &r) {
+    let claims = check_final(params, public, &shape, hat, corr, alpha, &r, f_final, mask_queries, &proof.values)?;
+    t.absorb_ext(b"bitz-zk-leaf/values", &proof.values);
+    Ok(claims)
+}
+
+/// The verifier's checks after the leaf sumcheck, at its point `r` and reduced value `f_final`:
+/// the refusal of coincident coordinates, then the final equation in the four opened values.
+#[allow(clippy::too_many_arguments)]
+fn check_final(
+    params: &BitzParams,
+    public: &Public,
+    shape: &LeafShape,
+    hat: &ZkLeafClaim,
+    corr: &ZkLeafClaim,
+    alpha: BinExt,
+    r: &[BinExt],
+    f_final: BinExt,
+    mask_queries: MaskQueries,
+    values: &[BinExt; 4],
+) -> Result<LeafClaims, ZkLeafError> {
+    if coincident(params, hat, corr, r) {
         return Err(ZkLeafError::Coincident);
     }
-    let [v_d, v_m, ra, rc] = proof.values;
+    let (expected, r_weights) = final_value(params, public, shape, hat, corr, alpha, r, values);
+    if expected != f_final {
+        return Err(ZkLeafError::Final);
+    }
+    let [v_d, v_m, ra, rc] = *values;
+    let (z_d, z_m) = points(params, shape, hat, r);
+    Ok(LeafClaims { data: (z_d, v_d), mask: (z_m, v_m), r01: (r[0], r[1]), r_a: ra, r_c: rc, mask_queries, r_weights })
+}
+
+/// The reduced value the four opened values imply at `r`, and the public weights of the two `R`
+/// values in it.
+#[allow(clippy::too_many_arguments)]
+fn final_value(
+    params: &BitzParams,
+    public: &Public,
+    shape: &LeafShape,
+    hat: &ZkLeafClaim,
+    corr: &ZkLeafClaim,
+    alpha: BinExt,
+    r: &[BinExt],
+    values: &[BinExt; 4],
+) -> (BinExt, (BinExt, BinExt)) {
+    let [v_d, v_m, ra, rc] = *values;
     let hp = split_hat_point(params, &hat.point);
     let cp = split_corr_point(params, &corr.point);
     let (x, rb) = (&r[..shape.n], r[shape.n]);
@@ -376,12 +418,7 @@ pub(super) fn verify_leaf(
     let mask = ((rho_c * bw) ^ (alpha * wb)) * tail(x, shape.mvars) * v_m;
     let r_weights = (hat.kappa * eq_eval(&hp.i[..2], &x[..2]), alpha * corr.kappa * eq_eval(&cp.t[..2], &x[..2]));
     let lde = ((r_weights.0 * ra) ^ (r_weights.1 * rc)) * tail(x, 2);
-    if (BinExt::ONE ^ rb) * (data ^ mask ^ lde) != f_final {
-        return Err(ZkLeafError::Final);
-    }
-    t.absorb_ext(b"bitz-zk-leaf/values", &proof.values);
-    let (z_d, z_m) = points(params, &shape, hat, &r);
-    Ok(LeafClaims { data: (z_d, v_d), mask: (z_m, v_m), r01: (r[0], r[1]), r_a: ra, r_c: rc, mask_queries, r_weights })
+    ((BinExt::ONE ^ rb) * (data ^ mask ^ lde), r_weights)
 }
 
 #[cfg(test)]
@@ -521,6 +558,40 @@ mod tests {
         assert!(matches!(e, ZkLeafError::Sumcheck | ZkLeafError::Final), "{e:?}");
         let e = run(&s, |p| p.sumcheck.mask_sum ^= BinExt::ONE).unwrap_err();
         assert!(matches!(e, ZkLeafError::Sumcheck | ZkLeafError::Final), "{e:?}");
+    }
+
+    /// The verifier's checks after the leaf sumcheck (`check_final`, the code `verify_leaf` runs
+    /// on the sumcheck's point and reduced value), at an honest run's point with `r_b` replaced.
+    /// At `r_b = 1` the final equation reads `0 = f_final` for any four values (`final_value` is
+    /// 0), so the opened values would be unconstrained; at `r_b = 0` the tables are opened without
+    /// their blinding halves. Both are refused with `Coincident`. The prover refuses through the
+    /// same predicate (`coincident`, called by `prove_leaf`). Control: the honest point passes.
+    #[test]
+    fn verifier_refuses_r_b_in_0_1_after_the_sumcheck() {
+        let s = setup(13, 19, None);
+        let shape = LeafShape::new(&s.params).unwrap();
+        let (proof, claims) =
+            prove_leaf(&s.params, &s.public, &s.hat_claim, &s.corr_claim, &witness(&s), &mut s.t.clone()).unwrap();
+        assert!(verify_leaf(&s.params, &s.public, &s.hat_claim, &s.corr_claim, &proof, &mut s.t.clone()).is_ok());
+        let mut tv = s.t.clone();
+        absorb_claims(&shape, &s.hat_claim, &s.corr_claim, &mut tv);
+        let alpha = tv.challenge_ext();
+        let at = |r: &[BinExt], values: &[BinExt; 4]| final_value(&s.params, &s.public, &shape, &s.hat_claim, &s.corr_claim, alpha, r, values).0;
+        let check = |r: &[BinExt], f: BinExt, values: &[BinExt; 4]| {
+            check_final(&s.params, &s.public, &shape, &s.hat_claim, &s.corr_claim, alpha, r, f, claims.mask_queries.clone(), values)
+        };
+        let r = claims.mask_queries.point.clone();
+        assert!(check(&r, at(&r, &proof.values), &proof.values).is_ok());
+        let junk = [BinExt::ONE, BinExt::ZERO, BinExt::ONE, BinExt::ONE];
+        for (rb, values) in [(BinExt::ONE, &junk), (BinExt::ZERO, &proof.values)] {
+            let mut rr = r.clone();
+            *rr.last_mut().unwrap() = rb;
+            let f = at(&rr, values);
+            if rb == BinExt::ONE {
+                assert_eq!(f, BinExt::ZERO, "at r_b = 1 the final equation does not read the values");
+            }
+            assert_eq!(check(&rr, f, values).unwrap_err(), ZkLeafError::Coincident);
+        }
     }
 
     #[test]
