@@ -147,9 +147,9 @@ fn main() {
                 let prep: Vec<u64> = e.iter().map(|x| x.prep.bytes).collect();
                 let busiest = e.iter().map(|x| x.sent_bytes).max().unwrap() as f64;
                 let rounds_on = e[0].rounds - e[0].prep.rounds;
-                let rounds_prep = e[0].prep.rounds;
+                let rounds_prep = e.iter().map(|x| x.prep.rounds).max().unwrap();
                 let floor = busiest / link_bps;
-                let net = (e[0].rounds as f64) * a.rtt_us * 1e-6 + floor;
+                let net = (e.iter().map(|x| x.rounds).max().unwrap() as f64) * a.rtt_us * 1e-6 + floor;
                 let meas = median(times.clone());
                 let row = format!(
                     "{{\"backend\":\"tree\",\"n_bits\":{n},\"w\":{w},\"z\":{},\"stash\":{},\"pack_bits\":{},\"base_bits\":{},\"trees\":{},\"load_s\":{load_s:.3},\"measured_s\":{meas:.6},\"min_s\":{:.6},\"max_s\":{:.6},\"online_bytes\":{online:?},\"deal_bytes\":{deal:?},\"prep_bytes\":{prep:?},\"online_rounds\":{rounds_on},\"prep_rounds\":{rounds_prep},\"ideal_gates\":{},\"ideal_dcf_evals\":{},\"ideal_dpf_evals\":{},\"ideal_online_rounds\":{},\"reshare_words\":{},\"floor_link_s\":{floor:.6},\"net_model_s\":{net:.6},\"link_gbps\":{},\"rtt_us\":{},\"max_stash\":{max_stash:?}}}",
@@ -178,9 +178,10 @@ fn main() {
                 let load_s = t0.elapsed().as_secs_f64();
                 for op in ["read", "write"] {
                     let mut times = Vec::new();
-                    let mut last = (c.cost(), [0u64; 3], 0u64);
+                    let rounds_of = |c: &Cluster| -> [u64; 3] { std::array::from_fn(|j| c.parties[j].ctx.stats.rounds) };
+                    let mut last = (c.cost(), [0u64; 3], [0u64; 3]);
                     for (k, &i) in idx.iter().enumerate() {
-                        let before = (c.cost(), std::array::from_fn::<u64, 3, _>(|j| c.parties[j].ctx.stats.sent_bytes), c.parties[0].ctx.stats.rounds);
+                        let before = (c.cost(), std::array::from_fn::<u64, 3, _>(|j| c.parties[j].ctx.stats.sent_bytes), rounds_of(&c));
                         let t = Instant::now();
                         if op == "read" {
                             std::hint::black_box(c.read_batch(&[i]).expect("scan read"));
@@ -193,11 +194,12 @@ fn main() {
                         }
                         last = before;
                     }
-                    let after = (c.cost(), std::array::from_fn::<u64, 3, _>(|j| c.parties[j].ctx.stats.sent_bytes), c.parties[0].ctx.stats.rounds);
+                    let after = (c.cost(), std::array::from_fn::<u64, 3, _>(|j| c.parties[j].ctx.stats.sent_bytes), rounds_of(&c));
                     // The last access's deltas; with dealer-free preprocessing `sent_bytes` includes DPF generation.
                     let sent: Vec<u64> = (0..3).map(|j| after.1[j] - last.1[j]).collect();
                     let dealer: Vec<u64> = (0..3).map(|j| after.0.dealer_bytes[j] - last.0.dealer_bytes[j]).collect();
-                    let rounds = after.2 - last.2;
+                    // Rounds a party counts depend on its rotating role in the DPF generation: report the largest.
+                    let rounds = (0..3).map(|j| after.2[j] - last.2[j]).max().unwrap();
                     let passes = if op == "read" { 16.0 } else { 48.0 }; // bytes per record word: read 2 components; write adds a read-modify-write pass
                     let floor = 3.0 * passes * w as f64 * nrec as f64 / (mem_gbs * 1e9);
                     let meas = median(times.clone());
