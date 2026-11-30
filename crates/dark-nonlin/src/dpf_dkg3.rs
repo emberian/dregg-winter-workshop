@@ -687,6 +687,13 @@ fn sacrifice(chan: &mut impl Chan3, ev: &Ev, with_peer: &[u8; 32], base: u64) ->
 /// commodity product and OLE the helper completed is sacrificed against its shadow under challenges from the
 /// `A`-`B` seed, and a wrong one aborts ([`DkgAbort`]). `check = false` is the weakened protocol the tests compare
 /// against.
+/// Test only: evaluator `A`, in the run with gate base `.0`, flips a bit of its OT candidate `.2` at GGM level `.1`
+/// (a selective failure); `OT_CHEAT_SHARES` records `(gate, A's own bit at that level)`.
+#[cfg(test)]
+static OT_CHEAT: std::sync::Mutex<Option<(u64, usize, usize)>> = std::sync::Mutex::new(None);
+#[cfg(test)]
+static OT_CHEAT_SHARES: std::sync::Mutex<Vec<(usize, bool)>> = std::sync::Mutex::new(Vec::new());
+
 pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n: usize, seeds: Seeds, check: bool) -> Result<Vec<GateShare>, DkgAbort> {
     sh.check();
     let (is_a, own, with_h, with_peer, kshare) = match seeds {
@@ -984,7 +991,20 @@ pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n:
             let e = their_choices[gi * depth + lvl] as usize;
             let pads = ev.corr[gi].ot_send_r[lvl];
             for j in 0..2 {
-                msg.extend_from_slice(&xor16(&xor16(&side(j), &sel_masks[gi][lvl]), &pads[j ^ e]));
+                #[allow(unused_mut)]
+                let mut cand = xor16(&xor16(&side(j), &sel_masks[gi][lvl]), &pads[j ^ e]);
+                #[cfg(test)]
+                if is_a {
+                    if let Some((b, l, c)) = *OT_CHEAT.lock().unwrap() {
+                        if b == base && l == lvl && c == j {
+                            cand[0] ^= 1;
+                            if j == 0 {
+                                OT_CHEAT_SHARES.lock().unwrap().push((gi, mb));
+                            }
+                        }
+                    }
+                }
+                msg.extend_from_slice(&cand);
             }
         }
         let other = ev.swap(chan, msg);
@@ -1639,5 +1659,39 @@ mod tests {
             let alpha = (k - (r >> sh.frac_bits) as usize) & (k - 1);
             assert_eq!(full[2 * k + alpha] == fp61_mul(r_low, r_low), gi != 1, "gate {gi}");
         }
+    }
+    /// Selective failure by a malicious evaluator (open, not prevented): `A` corrupts only OT candidate 0 at the top
+    /// GGM level. `B` reads the candidate indexed by its own share bit, so a gate's keys break exactly when that bit
+    /// is 0, and `A`, which knows its own share, learns the top bit of the point `alpha` of every gate: from the abort
+    /// for a broken gate, and for every gate that survives, whose mask is then used on a real input with one bit known
+    /// to `A`. This test passes against the current construction; a fix must make it fail.
+    #[test]
+    fn evaluator_corrupting_one_ot_candidate_learns_the_point_bit() {
+        let g = AesGgm::new();
+        let sh = SHAPES[0];
+        let n = 64;
+        let base = 0x5e1ec7_u64;
+        *OT_CHEAT.lock().unwrap() = Some((base, 0, 0));
+        let (oa, ob, _) = run_local_with(sh, base, n, seeds(41), true, None);
+        *OT_CHEAT.lock().unwrap() = None;
+        let (oa, ob) = (oa.expect("no DKG check covers the OT candidates"), ob.expect("no DKG check covers the OT candidates"));
+        let shares: Vec<(usize, bool)> = std::mem::take(&mut *OT_CHEAT_SHARES.lock().unwrap());
+        assert_eq!(shares.len(), n);
+        let k = 1usize << sh.k_bits;
+        let (mut broken, mut learned) = (0, 0);
+        for &(gi, ma) in &shares {
+            let rmask = (1u64 << sh.ring_bits()) - 1;
+            let r = (oa[gi].r_share as u64 + ob[gi].r_share as u64) & rmask;
+            let alpha = (k - (r >> sh.frac_bits) as usize) & (k - 1);
+            let top = (alpha >> (sh.k_bits - 1)) & 1 == 1;
+            let (k0, _) = dealer_ref(&g, sh, &oa[gi], &ob[gi]);
+            let is_broken = oa[gi].key != k0;
+            broken += is_broken as usize;
+            // A's guess: B's bit is the corrupted index (0) iff the gate broke.
+            let guess = ma ^ !is_broken;
+            learned += (guess == top) as usize;
+        }
+        assert_eq!(learned, n, "the attacker should recover every gate's top point bit");
+        assert!((n / 4..=3 * n / 4).contains(&broken), "{broken} of {n} gates broke");
     }
 }
