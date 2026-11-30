@@ -9,8 +9,10 @@
 //!   `tick^j` at `Q54`, so `c_3` keeps `54 - 36 = 18` fractional bits and every output `|y| < 16` (domains up to
 //!   `[-16, 16)`) stays below `2^58`, the exact-unwrap bound of [`crate::convert`].
 //! - **Gate.** As in the quadratic gate: the dealer masks the input, a `DPF` at `-r_top` rotates the table,
-//!   evaluators `a`, `b` dot it with each coefficient column. The dealer also deals 2-of-2 shares of
-//!   `r_low, r_low^2, r_low^3`, so `[dx^j]` is local and the cubic costs three 2PC Beaver products in one round.
+//!   evaluators `a`, `b` dot it with each coefficient column, and the cubic in `dx = hat_low - r_low` is evaluated
+//!   inside the authenticated MPC of [`crate::mask_bind`] (step 6: `[r_low]` from the tied bits, three Beaver
+//!   products with the MAC preprocessor's triples). The earlier construction, where the dealer dealt 2-of-2 shares
+//!   of `r_low, r_low^2, r_low^3` and three 2PC triples, is [`FaultInjection::legacy_scalar_output`].
 //! - **Batched `EvalFull`.** Gates run in pairs and their four keys (`k_a`, `k_b` of each) expand together with
 //!   [`crate::dpf::dpf_eval_full_batch4`]: every GGM level uses the 4-way permutation, including the root.
 //! - **Valid domain.** `[x_min, x_min + width - h)`: an input in the top bucket whose low bits carry wraps
@@ -34,8 +36,9 @@ pub const RING_MASK64: u32 = (1u32 << RING_BITS64) - 1;
 pub const OUT_SCALE_BITS64: u32 = 54;
 /// `DPF` key bytes per evaluator per gate (`20 + 16 * (6 - 3) + 64`).
 pub const DPF_KEY_BYTES64: usize = 20 + 16 * (BUCKET_BITS64 - 3) + 64;
-/// Online bytes per gate: `u_c` to `a` and `b`, `u_a <-> u_b` (3-byte ring elements), the two blinded
-/// `Fp61` values the dealer sees, and three 2PC Beaver openings (`e, f` both ways, 8 bytes each).
+/// Online bytes per gate of the legacy output ([`FaultInjection::legacy_scalar_output`]): `u_c` to `a` and `b`,
+/// `u_a <-> u_b` (3-byte ring elements), the two blinded `Fp61` values the dealer sees, and three 2PC Beaver
+/// openings (`e, f` both ways, 8 bytes each). The default path's authenticated inputs and openings are not counted.
 pub const ONLINE_BYTES_PER_GATE64: usize = 2 * 3 + 2 * 3 + 2 * 8 + 3 * 2 * 2 * 8;
 
 fn silu(x: f64) -> f64 {

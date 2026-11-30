@@ -153,6 +153,13 @@ pub struct FaultInjection {
     /// The scalar output of 302a43b..03962f8: the key dealer deals the `r_low` shares and the 2PC Beaver triples of
     /// the output polynomial, unchecked.
     pub legacy_scalar_output: bool,
+    /// The scalar output of e86b0d7: the value shares of the authenticated `[y]`, the key dealer's included, leave
+    /// the MPC without their MACs.
+    pub legacy_output_shares: bool,
+    /// Malicious key dealer (scalar gates): add `delta` to its share of the output. With
+    /// [`Self::legacy_output_shares`]: to its value share of `[y]`. Otherwise: to its share of the re-sharing
+    /// opening of `y - rho`.
+    pub output_share_delta: Option<(usize, u64)>,
 }
 
 impl FaultInjection {

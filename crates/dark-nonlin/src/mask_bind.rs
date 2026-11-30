@@ -26,8 +26,9 @@
 //!    `[A^{(m)}_a] + [A^{(m)}_b] - [W_m]` is a zero check (it opens to `0` when everyone is honest).
 //! 6. Scalar gates only: the evaluators input their shares of the bucket's coefficients (their `DPF`-rotated table
 //!    dot products) and the MPC evaluates the output polynomial at `hat_low - [r_low]`, with `[r_low]` from step 4's
-//!    bits and `P`'s Beaver triples. The key dealer deals neither `r_low` shares nor triples; the gate's output
-//!    shares are the value shares of `[y]`.
+//!    bits and `P`'s Beaver triples. The key dealer deals neither `r_low` shares nor triples. `[y]` is then
+//!    re-shared to the evaluators through a MAC-checked opening of `y - rho` (`P` deals `[rho]`, `rho_a` to `a`,
+//!    `rho_b` to `b`), so the key dealer's output share is `0` and no unauthenticated share of it leaves the MPC.
 //!
 //! No party supplies `W`. With the bits in `{0, 1}`, `w < 4` and the tie, `sum_i 2^i b_i = S mod 2^R` for the
 //! field value `S` of `[r_a] + [r_b] + [r_c]`, so `W = omega^{-r_top}` with `r_top = (S mod 2^R) >> F`
@@ -36,7 +37,9 @@
 //! ## Assumptions and what is left
 //! - `P` is honest. The evaluators run the check as written; one corruption means that when an evaluator is
 //!   corrupt the dealer is honest, and a corrupt evaluator's inputs `A_p` can only make a zero check non-zero
-//!   (abort) unless it adds exactly `0`.
+//!   (abort) unless it adds exactly `0`. Its step-6 inputs, the coefficient shares `c_{j,p}` of a scalar gate, are
+//!   not checked against its `DPF` output: a corrupt evaluator can shift a scalar gate's output by misreporting
+//!   them, as it could misreport its local share in the 2PC output before. Binding those inputs is not done here.
 //! - `[r_a], [r_b]` are bound by the honest owners' wire zero-checks to the `r_a, r_b` they used. `[r_c]` is
 //!   bound by `c`'s own wire check to `u_c - x_c + 2^R carry_c` with `carry_c` bit-checked; `x_c` is a fresh
 //!   owner input here, not tied to an earlier layer, and no input is range-checked. So `c` can still move the
@@ -196,7 +199,9 @@ pub(crate) fn dealer_bits(spec: &BindSpec, gate: usize, s: u64, r_low: u64, faul
     if spec.payload_len == 1 && !faults.legacy_scalar_output {
         if let Some((g, d)) = faults.scalar_r_low_delta {
             if g == gate {
-                sv += d;
+                // Shift only the low `F` bits (mod 2^F), so `W` is unchanged and only the tie can catch it.
+                let low = (1u64 << spec.frac_bits) - 1;
+                sv = (sv & !low) | ((sv + d) & low);
             }
         }
     }
@@ -328,5 +333,32 @@ pub(crate) fn bind_finish_scalar_output(
         }
         acc = m.mul(acc, dx).add(cj);
     }
-    (m.zs, flags, acc.val)
+    let (c_p, a_p, b_p) = (gate % 3, (gate + 1) % 3, (gate + 2) % 3);
+    if faults.legacy_output_shares {
+        // e86b0d7: the value shares of `[y]` leave the MPC without their MACs, the key dealer's included.
+        let mut y = acc.val;
+        if let Some((g, d)) = faults.output_share_delta {
+            if g == gate {
+                y[c_p] = fp61_add(y[c_p], crate::field61::fp61_reduce_u64(d));
+            }
+        }
+        return (m.zs, flags, y);
+    }
+    // Re-share `[y]` to the evaluators: `P` deals `[rho]` and `rho_a` to `a`, `rho_b = rho - rho_a` to `b`; the MPC
+    // opens `y - rho` (a MAC-checked opening, uniform), `a` outputs `(y - rho) + rho_a`, `b` outputs `rho_b`, and the
+    // key dealer's output share is `0`. The dealer's only handle is its share of that opening.
+    let j = m.next();
+    let (rho_sh, rho) = ctx.dealer_auth_random_at(auth, b"dark-nonlin/bind/out-mask", m.k, j);
+    let rho_a = auth.fp61_at::<1>(b"dark-nonlin/bind/out-mask-a", m.k, j)[0];
+    if let Some((g, d)) = faults.output_share_delta {
+        if g == gate {
+            m.lie = Some(crate::field61::fp61_reduce_u64(d));
+        }
+    }
+    let opened = m.open(acc.sub(rho_sh));
+    let mut y = [0u64; 3];
+    y[c_p] = 0;
+    y[a_p] = fp61_add(opened, rho_a);
+    y[b_p] = fp61_sub(rho, rho_a);
+    (m.zs, flags, y)
 }

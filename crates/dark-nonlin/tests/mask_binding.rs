@@ -157,17 +157,18 @@ fn is_bit(e: &SplineError) -> bool {
     matches!(e, SplineError::BitCheckFailed { .. })
 }
 
-/// Honest layers pass every check. Their reconstructed outputs are bit-identical to those of the tree before any
-/// mask-binding check existed (`sums`, recorded there with the same inputs and context seeds). The output shares of
-/// the vector gates are bit-identical too (`shares`, recorded on that tree). The scalar gates' output shares changed
-/// once, deliberately: they are now the value shares of an authenticated `[y]` computed with the MAC preprocessor's
-/// randomness, not 2-of-2 shares built from the key dealer's `r_low` shares and triples; `shares` holds the new
-/// digests for those three.
+/// Honest layers pass every check. Their reconstructed outputs are bit-identical to those of the tree at 8edb8ad,
+/// whose outputs were themselves share-for-share identical to the tree before any mask-binding check (`sums`,
+/// recorded by running these inputs and context seeds at 8edb8ad). The vector gates' output shares are bit-identical
+/// to the pre-mask-binding tree (`shares[3..]`, recorded there before 302a43b). The scalar gates' output shares
+/// changed deliberately: they are now evaluator shares re-shared from an authenticated `[y]` with the MAC
+/// preprocessor's randomness, not 2-of-2 shares built from the key dealer's `r_low` shares and triples;
+/// `shares[..3]` holds the new digests.
 #[test]
 fn honest_outputs_unchanged_by_mask_binding() {
     let l = layers();
     let sums = [0xd04641ee8b0567d1u64, 0xf7a8ce524381f2da, 0x21c779b78e4e2500, 0xdac864b7baa07ff0, 0x5e981dda54cd83c6];
-    let shares = [0x752c5de22e54af64u64, 0xcb18ac544da1e542, 0xfe5b761bea71645e, 0x67b5db305afc59bb, 0xdaf36ce1b50a335d];
+    let shares = [0xa351a38d2bf34b30u64, 0x4e763e98cefcaed9, 0x706f33b65ff6e670, 0x67b5db305afc59bb, 0xdaf36ce1b50a335d];
     for (i, kind) in KINDS.into_iter().enumerate() {
         let (ys, y) = run(&l, kind, 0x61 + i as u8, &FaultInjection::default()).unwrap();
         assert_eq!(digest(&y.iter().map(|&v| [v, 0, 0]).collect::<Vec<_>>()), sums[i], "{kind:?} reconstructed outputs");
@@ -352,7 +353,43 @@ fn output_triple_old_accepts_new_rejects() {
             _ => eval_cubic64_spline_layer_3pc(&l.cubic, &sh, &mut ctx, &new).unwrap().0,
         };
         let got: Vec<u64> = ys.iter().map(|y| fp61_add(fp61_add(y[0], y[1]), y[2])).collect();
-        assert_ne!(got[6], honest[6], "{kind:?}: the lie must reach the output");
+        for i in 0..N {
+            assert_eq!(got[i] != honest[i], i == 6, "{kind:?} new construction, gate {i}: the lie reaches gate 6 only");
+        }
+        assert!(matches!(ctx.verify_layer_batch(b"mask-binding-test"), Err(SplineError::SpdzMacCheckFailed { .. })), "{kind:?}: MAC check must reject");
+    }
+}
+
+/// The scalar output shares. Old construction (e86b0d7, [`FaultInjection::legacy_output_shares`]): the value shares of
+/// `[y]` leave the MPC without MACs, so the key dealer adding `delta` to its own share passes every check and moves
+/// that gate's output. New construction: `[y]` is re-shared to the evaluators through a MAC-checked opening of
+/// `y - rho` and the dealer's output share is `0`; adding `delta` to its share of that opening moves the output too,
+/// the layer returns `Ok`, and the MAC check rejects.
+#[test]
+fn output_share_old_accepts_new_rejects() {
+    let l = layers();
+    for kind in [Kind::Linear, Kind::Quad, Kind::Cubic] {
+        let (_, honest) = run(&l, kind, 0x78, &FaultInjection::default()).unwrap();
+        let old = FaultInjection { output_share_delta: Some((8, 5)), legacy_output_shares: true, ..Default::default() };
+        let (_, got) = run(&l, kind, 0x78, &old).unwrap_or_else(|e| panic!("{kind:?}: old construction must accept, got {e:?}"));
+        for i in 0..N {
+            assert_eq!(got[i] != honest[i], i == 8, "{kind:?} old construction, gate {i}");
+        }
+        let mut ctx = SpdzLayerContext::new([0x78; 16]);
+        let new = FaultInjection { output_share_delta: Some((8, 5)), ..Default::default() };
+        let sh = kind.shares(&l);
+        let ys = match kind {
+            Kind::Linear => eval_spline_layer_3pc(&l.lin, &sh, &mut ctx, &new).unwrap().0,
+            Kind::Quad => eval_quad_spline_layer_3pc(&l.quad, &sh, &mut ctx, &new).unwrap().0,
+            _ => eval_cubic64_spline_layer_3pc(&l.cubic, &sh, &mut ctx, &new).unwrap().0,
+        };
+        for (g, y) in ys.iter().enumerate() {
+            assert_eq!(y[g % 3], 0, "{kind:?} gate {g}: the key dealer's output share is 0");
+        }
+        let got: Vec<u64> = ys.iter().map(|y| fp61_add(fp61_add(y[0], y[1]), y[2])).collect();
+        for i in 0..N {
+            assert_eq!(got[i] != honest[i], i == 8, "{kind:?} new construction, gate {i}");
+        }
         assert!(matches!(ctx.verify_layer_batch(b"mask-binding-test"), Err(SplineError::SpdzMacCheckFailed { .. })), "{kind:?}: MAC check must reject");
     }
 }
