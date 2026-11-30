@@ -86,6 +86,8 @@ def vlinkReason (L : List (OTName × Term)) (rs : List (String × Report)) : Str
             | .cdef n _ => s!"constant {n.comps}"
             | .tdef n .. => s!"type {n.comps} (type definitions are not covered)"
           return s!"{path}: an export records {what}, which disagrees with the definition list"
+  if !PanZk.HolMeta.exportsInstB L (rs.map Prod.snd) then
+    return "a defined constant occurs in an export at a type that is not an instance of its definition's type"
   if !PanZk.HolMeta.recordedB L (rs.map Prod.snd) then
     return "an entry of the definition list is not a constant definition any export records"
   return "unknown"
