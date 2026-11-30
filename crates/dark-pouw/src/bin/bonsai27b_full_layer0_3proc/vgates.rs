@@ -730,6 +730,8 @@ impl Party {
         let mut m = w.m.clone();
         if me == a {
             let md = dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Online).pop().unwrap());
+            #[cfg(test)]
+            self.zero_test_seen.push(md.clone());
             m = vadd(&m, &md);
         }
         self.record_test(d, &m);
@@ -1580,6 +1582,56 @@ mod tests {
             assert_eq!(reads_x, raw, "the input read off the dealer's share");
             assert_eq!(reads_bits, raw, "the mask bits read off the tuple dealer's share");
         }
+    }
+
+    /// The spline's MAC-only zero test hands the zero-test dealer's raw MAC shares to its successor. In the default
+    /// (single-run) spline the zero test's rotating dealer is the spline dealer `d` (three `begin`s after `d = call % 3`),
+    /// whose share of the unit test `C_0 - 1` is only the public-constant term `-kappa_d = -Delta_{d + 1}`: custodian
+    /// `a = d + 1` reads `Delta_a`, the one key part it must not know, so it holds `Delta` and can forge every MAC.
+    /// Holds on the current construction; fails once the dealer's share reaches `a` padded.
+    #[test]
+    fn spline_zero_test_hands_evaluator_its_missing_mac_key_part() {
+        let tag = "zt-key";
+        let dir = std::env::temp_dir().join(format!("vg-zt-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(dir.join("client.sock")).unwrap();
+        let client = std::thread::spawn(move || (0..3).map(|_| Link::new(listener.accept().unwrap().0).unwrap()).collect::<Vec<_>>());
+        let hs: Vec<_> = (0..3)
+            .map(|id| {
+                let dir = dir.clone();
+                std::thread::spawn(move || {
+                    let pair: [[u8; 32]; 3] = std::array::from_fn(|j| [(id.min(j) * 3 + id.max(j)) as u8 + 11; 32]);
+                    let mut p = Party::new(Mesh::start(id, &dir, false).unwrap(), pair, [id as u8 + 60; 32]);
+                    let xs: Vec<u64> = [-3i64 << 19, 1 << 18, 5 << 17].iter().map(|&x| if id == 0 { fp_from_i128(x as i128) } else { 0 }).collect();
+                    let xa = p.auth3(&xs);
+                    let tabs = std::slice::from_ref(spline_table());
+                    let spec = SplineSpec { tables: tabs, tab_of: None, in_frac: 19, val_bits: 21 };
+                    let _ = p.spline_v(&spec, &xa);
+                    p.flush();
+                    (std::mem::take(&mut p.zero_test_seen), p.dk)
+                })
+            })
+            .collect();
+        let per: Vec<(Vec<Vec<u64>>, [u64; 3])> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+        drop(client.join().unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+        // `Delta_i` from a custodian that holds it (`i + 1`).
+        let delta_part = |i: usize| per[(i + 1) % 3].1[i];
+        let delta = fp61_add(fp61_add(delta_part(0), delta_part(1)), delta_part(2));
+        let mut readers = Vec::new();
+        for (r, (seen, dk)) in per.iter().enumerate() {
+            assert_eq!(dk[r], 0, "custodian {r} holds no Delta_{r}");
+            let neg = fp61_sub(0, delta_part(r));
+            if seen.iter().flatten().any(|&m| m == neg) {
+                // Its own two parts plus the one read off the message: the whole key.
+                let mine = fp61_add(dk[(r + 1) % 3], dk[(r + 2) % 3]);
+                assert_eq!(fp61_add(mine, delta_part(r)), delta);
+                readers.push(r);
+            }
+        }
+        eprintln!("zero-test key leak: custodians that read their own missing Delta part: {readers:?}");
+        assert!(!readers.is_empty(), "no custodian read its missing MAC key part off a zero-test message");
     }
 
     /// Opening equivocation: a dealer that sends `b` an opening one off and pays for it in `a`'s MAC share passes the
