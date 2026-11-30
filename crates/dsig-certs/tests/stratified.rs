@@ -1,0 +1,104 @@
+//! The Rust stratified witness builder against the Lean emitter, and the proof round trip.
+//!
+//! `kat_*` (no proving) compare every public and committed column of [`build_witness`] with
+//! `Dsig.Emit.Strat.buildStratWitness` as written to `tests/kat/strat_guard.kat.txt`.
+//! `prove_*` run the HVZK prover and verifier.
+
+use dsig_certs::datalog::Fact;
+use dsig_certs::stratified::{Program, StratCircuit, build_witness, manifest_pin};
+use dsig_field::rng::XofRng;
+use std::collections::BTreeMap;
+
+type Cols = BTreeMap<(String, String, String), Vec<u64>>;
+
+fn parse_kat(text: &str) -> (Vec<Fact>, Fact, Cols) {
+    let mut edb = Vec::new();
+    let mut goal = None;
+    let mut cols = BTreeMap::new();
+    for line in text.lines() {
+        let ws: Vec<&str> = line.split_whitespace().collect();
+        let nums = |xs: &[&str]| xs.iter().map(|x| x.parse::<u64>().expect("number")).collect::<Vec<_>>();
+        match ws[0] {
+            "edb" | "goal" => {
+                let v = nums(&ws[1..]);
+                let f = Fact { rel: v[0], args: v[1..].to_vec() };
+                if ws[0] == "edb" { edb.push(f) } else { goal = Some(f) }
+            }
+            "pub" | "wit" => {
+                cols.insert((ws[0].to_string(), ws[1].to_string(), ws[2].to_string()), nums(&ws[3..]));
+            }
+            other => panic!("unexpected KAT line kind {other}"),
+        }
+    }
+    (edb, goal.expect("goal line"), cols)
+}
+
+#[test]
+fn kat_guard_matches_lean() {
+    let p = Program::from_manifest(include_str!("kat/strat_guard.slprog")).expect("manifest");
+    let (edb, goal, lean) = parse_kat(include_str!("kat/strat_guard.kat.txt"));
+    let (public, wit) = build_witness(&p, &edb, &goal).expect("allowed");
+    let mut ours: Cols = BTreeMap::new();
+    for (k, cols) in [("pub", public), ("wit", wit)] {
+        for (t, c, v) in cols {
+            ours.insert((k.to_string(), t, c), v);
+        }
+    }
+    assert_eq!(ours.keys().collect::<Vec<_>>(), lean.keys().collect::<Vec<_>>(), "same columns");
+    for (key, v) in &lean {
+        assert_eq!(&ours[key], v, "column {key:?}");
+    }
+}
+
+fn guard_instance(c: &StratCircuit) -> (Vec<Fact>, Fact) {
+    let p = c.program();
+    let edb = vec![p.fact("role", &[1, 2]).unwrap(), p.fact("grants", &[2, 3]).unwrap(), p.fact("request", &[1, 3]).unwrap()];
+    (edb, p.fact("allow", &[1, 3]).unwrap())
+}
+
+/// The deny rule fires for a blocked user, so `allow(1, 3)` leaves the perfect model; a request
+/// for an action the role does not grant is never allowed.
+#[test]
+fn kat_builder_refuses_denied_requests() {
+    let c = StratCircuit::guard();
+    let p = c.program();
+    let (mut edb, goal) = guard_instance(&c);
+    assert!(build_witness(p, &edb, &goal).is_ok());
+    assert!(build_witness(p, &edb, &p.fact("allow", &[1, 2]).unwrap()).is_err(), "action not granted");
+    edb.push(p.fact("blocked", &[1]).unwrap());
+    assert!(build_witness(p, &edb, &goal).is_err(), "blocked user");
+    assert!(build_witness(p, &edb, &p.fact("deny", &[1, 3]).unwrap()).is_ok(), "the deny is in the model");
+    assert!(p.fact("role", &[1, 4]).is_err(), "outside the domain [0, 4)");
+}
+
+#[test]
+fn kat_manifest_is_pinned() {
+    let text = include_str!("kat/strat_guard.slprog");
+    let lines: Vec<&str> = text.lines().collect();
+    let clauses: Vec<&str> = lines.iter().copied().filter(|l| l.starts_with("clause ")).collect();
+    let swapped: String = lines
+        .iter()
+        .map(|l| if *l == clauses[0] { clauses[1] } else if *l == clauses[1] { clauses[0] } else { l })
+        .map(|l| format!("{l}\n"))
+        .collect();
+    assert!(Program::from_manifest(&swapped).is_ok(), "the reordered manifest is well formed");
+    let desc = || dsig_certs::pinned::Pinned::StratGuard.load();
+    assert!(StratCircuit::load(desc(), text, &manifest_pin(text)).is_ok());
+    assert!(StratCircuit::load(desc(), &swapped, &manifest_pin(text)).is_err(), "reordered clauses");
+}
+
+/// Prove `allow(1, 3)`, verify it, and check the verifier rejects the same proof once `blocked(1)`
+/// is in the EDB, without `role(1, 2)`, and for another goal.
+#[test]
+fn prove_guard_round_trip_and_tamper() {
+    let c = StratCircuit::guard();
+    let p = c.program();
+    let (edb, goal) = guard_instance(&c);
+    let proof = c.prove(&edb, &goal, &mut XofRng::from_seed([5; 32])).expect("prove");
+    c.verify(&edb, &goal, &proof).expect("honest proof verifies");
+    let mut blocked = edb.clone();
+    blocked.push(p.fact("blocked", &[1]).unwrap());
+    assert!(c.verify(&blocked, &goal, &proof).is_err(), "blocked(1) added");
+    assert!(c.verify(&edb[1..], &goal, &proof).is_err(), "role(1, 2) removed");
+    assert!(c.verify(&edb, &p.fact("allow", &[1, 2]).unwrap(), &proof).is_err(), "other goal");
+}

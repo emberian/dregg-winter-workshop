@@ -18,16 +18,19 @@ pub enum Pinned {
     DatalogPath,
     /// `compileDatalogDescriptor` of `datalog_rbac.dl` (`Dsig.Emit.Datalog.datalogFixtures`).
     DatalogRbac,
+    /// `compileStratDescriptor` of `strat_guard.dl` (`Dsig.Emit.Strat.stratFixtures`).
+    StratGuard,
 }
 
 impl Pinned {
-    pub const ALL: [Pinned; 6] = [
+    pub const ALL: [Pinned; 7] = [
         Pinned::NfaAbsenceKth20,
         Pinned::NfaAbsenceAkia,
         Pinned::TropicalDualE16V8,
         Pinned::FarkasR8V3,
         Pinned::DatalogPath,
         Pinned::DatalogRbac,
+        Pinned::StratGuard,
     ];
 
     pub fn name(self) -> &'static str {
@@ -38,6 +41,7 @@ impl Pinned {
             Pinned::FarkasR8V3 => "farkas_r8_v3",
             Pinned::DatalogPath => "datalog_path",
             Pinned::DatalogRbac => "datalog_rbac",
+            Pinned::StratGuard => "strat_guard",
         }
     }
 
@@ -67,6 +71,10 @@ impl Pinned {
             Pinned::DatalogRbac => (
                 include_bytes!("../descriptors/datalog_rbac.dsig.cbor"),
                 "40fb78ac86eecea7589b16b166179b7489fd4f1e06c1e205444fb800ac1d4910",
+            ),
+            Pinned::StratGuard => (
+                include_bytes!("../descriptors/strat_guard.dsig.cbor"),
+                "c4952e5c26a0aa5af25dd66ce9bb176940551aebc177d690b93e3c0975345fc4",
             ),
         }
     }
