@@ -8,6 +8,51 @@ use dark_nonlin::field61::fp61_add;
 use dark_nonlin::matpcg::{batch_mm_acc, expand, gen3, ExpandTimes, Params, Public};
 use std::time::Instant;
 
+/// Per-primitive costs on this core: raw and MMO AES, one Fp61 word reduced from 128 bits, VDPF full
+/// evaluation per leaf word at several domain sizes, and the cuckoo scatter (three adds per index) at `|G|`.
+fn micro(p: &Params) {
+    use dark_nonlin::aes_ggm::{vdpf_eval_full_into, vdpf_gen, Aes128, AesGgm, VdpfScratch};
+    use dark_nonlin::field61::fp61_reduce128;
+    let g = AesGgm::new();
+    let a = Aes128::new(&[3; 16]);
+    let mut blocks = vec![[7u8; 16]; 1 << 16];
+    let t0 = Instant::now();
+    for _ in 0..64 {
+        a.encrypt_blocks(&mut blocks);
+    }
+    let raw = t0.elapsed().as_secs_f64() * 1e9 / (64 << 16) as f64;
+    let mut tmp = Vec::new();
+    let t0 = Instant::now();
+    for _ in 0..64 {
+        a.mmo_blocks(&mut blocks, &mut tmp);
+    }
+    let mmo = t0.elapsed().as_secs_f64() * 1e9 / (64 << 16) as f64;
+    let xs: Vec<u128> = (0..1u128 << 20).map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c835)).collect();
+    let t0 = Instant::now();
+    let red: u64 = xs.iter().fold(0, |acc, &x| acc ^ fp61_reduce128(x));
+    let red_ns = t0.elapsed().as_secs_f64() * 1e9 / (1u64 << 20) as f64;
+    println!("micro: backend {:?}  raw AES {raw:.2} ns/block  MMO {mmo:.2} ns/block  reduce128 {red_ns:.2} ns ({})", g.backend(), red & 1);
+    for bits in [6usize, 9, 11, 14] {
+        let (k0, _) = vdpf_gen(&g, bits, 1, &[5], [1; 16], [2; 16]);
+        let mut out = vec![0u64; 1 << bits];
+        let mut sc = VdpfScratch::new();
+        let reps = (1usize << 22) >> bits;
+        let t0 = Instant::now();
+        for _ in 0..reps {
+            vdpf_eval_full_into(&g, &k0, &mut out, &mut sc);
+        }
+        println!("micro: vdpf 2^{bits}: {:.2} ns/word", t0.elapsed().as_secs_f64() * 1e9 / (reps << bits) as f64);
+    }
+    let pb = Public::new(*p, [0x5a; 16]);
+    let l = p.len();
+    let words = pb.layout.eval_words();
+    let buf: Vec<u64> = (0..words as u64).map(|i| i % 1_000_003).collect();
+    let mut out = vec![0u64; l];
+    let t0 = Instant::now();
+    pb.layout.scatter_add_for_bench(&buf, &mut out);
+    println!("micro: cuckoo scatter at |G| = 2^{}: {:.2} ns per index ({} leaf words)", p.bits(), t0.elapsed().as_secs_f64() * 1e9 / l as f64, words);
+}
+
 fn arg(args: &[String], k: &str, d: usize) -> usize {
     args.iter().position(|a| a == k).map(|i| args[i + 1].parse().expect(k)).unwrap_or(d)
 }
@@ -17,6 +62,10 @@ fn main() {
     let p = Params { m: arg(&args, "--m", 7), e: arg(&args, "--e", 8), c: arg(&args, "--c", 2), t: arg(&args, "--t", 64) };
     p.validate().unwrap();
     let json = args.iter().position(|a| a == "--json").map(|i| args[i + 1].clone());
+    if args.iter().any(|a| a == "--micro") {
+        micro(&p);
+        return;
+    }
     let (n, nb) = (p.n(), p.big_n());
     let nn = n * n;
     eprintln!("params {p:?}: n = {n}, N = {nb}, |G| = 2^{}", p.bits());
