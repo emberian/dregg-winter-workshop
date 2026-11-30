@@ -178,7 +178,8 @@ def copyTerm (tout : Nat → Nat → Bool) : List (Nat × Nat × Nat) → Nat �
     else copyTerm tout es c j
 
 /-- The boundary table (`tin p i`, `tout p i`: bit `i` of the input/output state of permutation
-    `p`) satisfies the equations of `info`. -/
+    `p`) satisfies the equations of `info`. (`PermInfoOf` never sets `chain` on permutation `0`, so
+    `info.perm - 1` is the previous permutation wherever it is read.) -/
 def PermInfoHolds (tin tout : Nat → Nat → Bool) (info : WiringPermInfo) : Prop :=
   (∀ lane, lane < 25 → ∀ k, k < 8 → (info.masks lane).testBit k = true → ∀ j, j < 8 →
     tin info.perm (8 * (8 * lane + k) + j) =
@@ -759,6 +760,68 @@ theorem wiringStmt_accepts_a_copy :
   intro p hp
   have : p = 0 := by simp [oneCopyStmt] at hp; omega
   subst this; exact permInfoOf_oneCopy
+
+/-- Permutation 0 absorbs a constant block and continues into permutation 1, whose output is an
+    expected digest. -/
+def chainStmt : WiringStmt :=
+  { perms := 2
+    kin := fun p => if p = 0 then [{ start := 0, len := 200, flags := 1, linkByte := 0, link := 0, bits := fun _ => 0 }]
+      else [{ start := 0, len := 200, flags := 5, linkByte := 0, link := 0, bits := fun _ => 0 }]
+    kout := fun p => if p = 0 then [{ start := 0, len := 200, flags := 2, linkByte := 0, link := 1, bits := fun _ => 0 }]
+      else [{ start := 0, len := 16, flags := 4, linkByte := 0, link := 0, bits := fun _ => 255 }] }
+
+def chainInfo (p : Nat) : WiringPermInfo :=
+  { perm := p, chain := p == 1, masks := fun l => if l < 25 then 255 else 0, consts := fun _ => 0,
+    copies := [], expect := if p = 1 then some (fun _ => 255) else none }
+
+theorem permInfoOf_chain (p : Nat) (hp : p < 2) : PermInfoOf chainStmt p (chainInfo p) := by
+  have h : p = 0 ∨ p = 1 := by omega
+  rcases h with rfl | rfl
+  · unfold PermInfoOf
+    refine ⟨rfl, by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel,
+      by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel, ?_⟩
+    show ∀ c, c < 200 → chainStmt.isRoot 0 c = false
+    decide +kernel
+  · unfold PermInfoOf
+    refine ⟨rfl, by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel,
+      by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel, ?_⟩
+    show (∀ c, c < 16 → chainStmt.isRoot 1 c = true) ∧
+      ∀ c, c < 16 → ∀ j, j < 8 → ((255 : Nat).testBit j) = (chainStmt.byte false 1 c).bits.testBit j
+    decide +kernel
+
+set_option maxRecDepth 8000 in
+set_option synthInstance.maxSize 4096 in
+set_option synthInstance.maxHeartbeats 400000 in
+/-- The hypotheses of `wiringStmt_sound` are met by a sponge continuation into an expected
+    digest, on a table whose bits are not all zero: every output bit is one, so permutation 1's
+    input (zero block XOR permutation 0's output) is all ones and its output is the expected
+    all-ones digest. -/
+theorem wiringStmt_accepts_a_chain :
+    WiringStmtAccepted chainStmt chainInfo ∧
+    ∀ p, p < chainStmt.perms →
+      PermInfoHolds (fun p _ => p == 1) (fun _ _ => true) (chainInfo p) := by
+  have h2 : chainStmt.perms = 2 := rfl
+  refine ⟨⟨⟨by unfold DigestPtrInRange; rw [h2]; decide +kernel, by unfold DigestPtrNamed; rw [h2]; decide +kernel,
+    ?_, by unfold DigestPtrOnto; rw [h2]; decide +kernel⟩, by unfold SpongeCover; rw [h2]; decide +kernel,
+    fun p hp => permInfoOf_chain p (by rw [h2] at hp; exact hp)⟩, ?_⟩
+  · intro p₀ _ c₀ hc₀ _ _ _ _ a₀
+    exact absurd a₀ (by
+      have : p₀ < 2 := by assumption
+      have h : p₀ = 0 ∨ p₀ = 1 := by omega
+      rcases h with rfl | rfl <;> revert c₀ <;> decide +kernel)
+  · intro p hp
+    rw [h2] at hp
+    have h : p = 0 ∨ p = 1 := by omega
+    rcases h with rfl | rfl <;> (unfold PermInfoHolds; decide +kernel)
+
+/-- `wiringStmt_sound` applies to `chainStmt`: its extracted witness satisfies the descriptor. -/
+theorem wiringStmt_sound_on_a_chain :
+    Sat (compileWotsMerkleWiringDescriptor 12) (stmtPub chainStmt)
+      (stmtWitness chainStmt (fun p _ => p == 1) (fun _ _ => true)) ∧
+    SpongeCopiesCorrect 12 (stmtPub chainStmt) (stmtWitness chainStmt (fun p _ => p == 1) (fun _ _ => true)) :=
+  let h := wiringStmt_sound chainStmt 12 (by decide) (by decide) chainInfo _ _
+    wiringStmt_accepts_a_chain.1 wiringStmt_accepts_a_chain.2
+  ⟨h.2.2.1, h.2.2.2.2.1⟩
 
 theorem permInfoOf_dupCopy : PermInfoOf dupCopyStmt 0 dupCopyInfo := by
   unfold PermInfoOf
