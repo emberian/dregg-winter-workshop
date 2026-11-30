@@ -29,7 +29,9 @@
 //! - no custodian influences the output: every mask comes from a pair with an honest member, so there is no mask
 //!   choice through which a corrupt dealer picks the error (`trunc_x`'s bounded adversarial slack is gone);
 //! - the error is in `(-2, 2)` units (`trunc_x`: `{-1, 0, 1}`), mean `-2^-s` units;
-//! - privacy is statistical, `< 2^(vb + 1 - K)` per opening (`opening_stat_dist`), `<= 2^-70` at `vb <= 48`;
+//! - privacy is statistical, `< 2^(vb + 1 - K)` per opening (`opening_stat_dist`): `2^-70` at `vb = 48`, `2^-60` at
+//!   `vb = 58`. Over a run the bound adds up; [`Party::rns_stat_dist`] accumulates it (about `8.5 M` openings in a
+//!   48-token Bonsai block, so `2^-47` if every one had `vb = 48`);
 //! - correctness does not depend on the input bound: any authenticated input with `|x| < M/2 - 3 * 2^K` is
 //!   truncated within two units, so no range check is needed to keep the gate in its exact domain. An input beyond
 //!   `vb` costs privacy (the bound above with its actual size), never correctness.
@@ -40,6 +42,7 @@
 use super::*;
 use dark_nonlin::rns_trunc::{crt_centered, m61_add, m61_from_i128, m61_mul, m61_reduce128, m61_sub, output_public, p61_inv_mod_m61, pair_mask, PairMask, RnsTruncParams};
 use dark_nonlin::field61::fp61_sub;
+use dark_nonlin::rns_trunc::M61;
 
 /// A value in both planes: `p` modulo `p61`, `q` modulo `m61`, each with its MAC shares.
 #[derive(Clone, Debug, Default)]
@@ -57,6 +60,24 @@ impl Au2 {
     }
     pub fn add(&self, o: &Au2) -> Self {
         Self { p: self.p.add(&o.p), q: Au { v: qadd(&self.q.v, &o.q.v), m: qadd(&self.q.m, &o.q.m) } }
+    }
+}
+
+/// Abort on a received word that is not a reduced element of its plane: an honest sender only sends reduced words,
+/// and an unreduced one would take the receiver's field arithmetic outside its exact domain.
+fn check_words(v: &[u64], bound: u64, what: &str) {
+    if let Some(i) = v.iter().position(|&w| w >= bound) {
+        panic!("malformed {what}: word {i} = {} is not reduced", v[i]);
+    }
+}
+
+/// [`check_words`] for a message laid out as consecutive runs of `(length, plane bound)`.
+fn check_layout(v: &[u64], runs: &[(usize, u64)], what: &str) {
+    assert_eq!(v.len(), runs.iter().map(|r| r.0).sum::<usize>(), "malformed {what}: length {}", v.len());
+    let mut at = 0;
+    for &(k, b) in runs {
+        check_words(&v[at..at + k], b, what);
+        at += k;
     }
 }
 
@@ -159,14 +180,15 @@ impl Party {
     /// hand-overs (as `open_masked`). Returns the opened values and this side's MAC shares of them, per plane, at
     /// `a`/`b`; `d` gets empty vectors. The caller records both planes.
     pub(super) fn open2(&mut self, d: usize, x: &Au2) -> (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>) {
-        let (zp, mzp, zq, mzq, _) = self.open2_ex(d, x, &[]);
+        let (zp, mzp, zq, mzq, _) = self.open2_ex(d, x, &[], &[]);
         (zp, mzp, zq, mzq)
     }
 
-    /// [`Party::open2`] that also exchanges `extra` words between the evaluators in the same round (the other side's
-    /// words come back added to this side's: a sum of the pair's shares, not MAC-checked; the caller binds them by a
-    /// later zero test, as `open_masked`'s extra). Each word is reduced by the caller's plane.
-    fn open2_ex(&mut self, d: usize, x: &Au2, extra: &[u64]) -> (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>) {
+    /// [`Party::open2`] that also sends `extra` words to the other evaluator in the same round and returns the other
+    /// evaluator's extra words as received (the caller adds its own and binds the sum by a later relation, as
+    /// `open_masked`'s extra; they are not MAC-checked). `extra_planes` gives the plane of each run of extra words, so
+    /// received words are checked to be reduced.
+    fn open2_ex(&mut self, d: usize, x: &Au2, extra: &[u64], extra_planes: &[(usize, u64)]) -> (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>) {
         let n = x.len();
         let (a, b) = ((d + 1) % 3, (d + 2) % 3);
         let me = self.id;
@@ -262,6 +284,8 @@ impl Party {
         let xhat = x.add(&rsum);
         let (zp, mzp, zq, mzq) = self.open2(d, &xhat);
         self.rns_truncated += n as u64;
+        // Union bound over this run's openings: each adds `2^(vb + 1 - K)` for its declared `vb` (`opening_stat_dist`).
+        self.rns_stat_dist += n as f64 * 2f64.powi(prm.privacy_log2());
         let negq = Au2 { p: Au { v: vsub(&vec![0; n], &qsum.p.v), m: vsub(&vec![0; n], &qsum.p.m) }, q: Au { v: qsub(&vec![0; n], &qsum.q.v), m: qsub(&vec![0; n], &qsum.q.m) } };
         if me == d {
             return negq;
@@ -497,12 +521,16 @@ impl Party {
             self.deal_powers::<FQ>(a, b, c, n, kk, false, &mut off);
             self.dealt_elements.fetch_add((4 * kk * n) as u64, std::sync::atomic::Ordering::Relaxed);
             self.net.exchange(vec![(b, enc_u64(&off))], &[], Traffic::Offline);
-            self.open2_ex(d, x, &[]);
+            self.open2_ex(d, x, &[], &[]);
             return;
         }
         let lead = me == a;
         let other = if lead { b } else { a };
         let msg = if lead { Vec::new() } else { dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap()) };
+        if !lead {
+            let per = (4 * kk - 2) * n;
+            check_layout(&msg, &[(per, P61), (per, M61)], "power tuples");
+        }
         let mut pos = 0;
         let pp = self.recv_powers::<FP>(d, c, n, kk, &msg, &mut pos);
         let pq = self.recv_powers::<FQ>(d, c, n, kk, &msg, &mut pos);
@@ -517,7 +545,7 @@ impl Party {
         let rho_q: Vec<u64> = (0..n).map(|i| FQ::sub(FQ::mul(tq, pq.pw[0][i]), pq.pw2[0][i])).collect();
         let mut extra = rho_p.clone();
         extra.extend_from_slice(&rho_q);
-        let (ep, mep, eq, meq, ex) = self.open2_ex(d, &xma, &extra);
+        let (ep, mep, eq, meq, ex) = self.open2_ex(d, &xma, &extra, &[(n, P61), (n, M61)]);
         self.record(d, &ep, &mep);
         self.record_q(d, &eq, &meq);
         let rho_p = FP::vadd(&rho_p, &ex[..n]);
@@ -692,6 +720,9 @@ impl Party {
         let lead = me == a;
         let other = if lead { b } else { a };
         let off = if lead { Vec::new() } else { dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap()) };
+        if !lead {
+            check_layout(&off, &[(4 * n + m, P61), (4 * n + m, M61)], "product tuples");
+        }
         let mut pos = 0;
         let tp = self.recv_triple::<FP>(d, c, n, m, &off, &mut pos);
         let tq = self.recv_triple::<FQ>(d, c, n, m, &off, &mut pos);
@@ -701,6 +732,7 @@ impl Party {
         let mut ys = y.clone();
         if lead {
             let v = dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Online).pop().unwrap());
+            check_layout(&v, &[(2 * n + 2 * m, P61), (2 * n + 2 * m, M61)], "product hand-over");
             let mut at = 0;
             let mut fold = |dst: &mut Vec<u64>, q: bool| {
                 let k = dst.len();
@@ -740,6 +772,7 @@ impl Party {
         }
         let th = dec_u64(&self.net.exchange(vec![(other, enc_u64(&ef))], &[other], Traffic::Online).pop().unwrap());
         let w = 2 * n + m;
+        check_layout(&th, &[(w, P61), (w, M61)], "product opening half");
         let sum = |o: usize, k: usize, q: bool| -> Vec<u64> { (o..o + k).map(|i| if q { FQ::add(ef[i], th[i]) } else { FP::add(ef[i], th[i]) }).collect() };
         let (ep, fpv, rp) = (sum(0, n, false), sum(n, m, false), sum(n + m, n, false));
         let (eq, fq, rq) = (sum(w, n, true), sum(w + n, m, true), sum(w + n + m, n, true));
