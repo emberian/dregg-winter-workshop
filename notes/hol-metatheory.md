@@ -31,9 +31,27 @@ What `lean/PanZk/HolMeta` proves about the OpenTheory checker in
   every export's sequent at an instance of that definition's type.
   `panzk-art --link` runs it (`VLINK`); `--open` lists what stays open;
   `--lean-axioms` writes it as Lean terms.
-- On the eight vendored articles: 70 definitions, 125 distinct open axioms
-  (bool's definitions and theorems, combin's definitions, facts about sum,
-  option, pair, num and relation from theories that are not vendored).
+- On the eight vendored articles, linked in the order marker, combin, one,
+  sum, pair, option, num, panZkArticle:
+
+  ```
+  cd lean && .lake/build/bin/panzk-art --link ../articles/hol4/{marker,combin,one,sum,pair,option,num}.ot.art \
+      ../articles/panzk/panZkArticle.art
+  ```
+
+  prints, at 793b375 and since (the run is a few seconds and 65 MB):
+
+  | figure | line | what it counts |
+  |---|---|---|
+  | 310 | `LINK total open axioms` | name-based linker (`Link.linkReports`): for each article, the recorded axioms no earlier article's export proves, summed over articles. An axiom left open by several articles is counted once per article. |
+  | 70 | `VLINK verified: definitions` | entries of the definition list `defList` builds from the exports' constant definitions (first definition of each name). |
+  | 4114 | `VLINK ... open` | the list `linkValidate` returns: one entry per (export, recorded axiom) pair that no export of an earlier article covers. An export records every axiom its proof used, so the same axiom recurs across the exports of one article. |
+  | 125 | `VLINK ... distinct` | those 4114 deduplicated by structural equality of the erased, provenance-forgotten sequents (the equality `linkValidate` compares with). |
+
+  The 125 are bool's definitions and theorems, combin's definitions, and
+  facts about sum, option, pair, num and relation from theories that are
+  not vendored. The exit status is 3: the check succeeds, but 2428 of the
+  4114 are not among `bool_defs`' axioms, so `linked_bool` does not apply.
 - Not covered: type definitions. An export that records one is refused
   (`prove_base_assums` is, for its `itself` type).
 
