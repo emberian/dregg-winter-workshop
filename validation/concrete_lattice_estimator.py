@@ -56,6 +56,7 @@ Q_BONSAI4 = 257 * 251 * 241 * 239
 Q_TMHSS = (1 << 27) * P61
 Q5 = 251 * 241 * 239 * 233 * 229
 CMLWE_SAMPLE_CAP = 1 << 16
+TM_SECRET_ROW_CAP = 1 << 24  # validation/src/custody.rs: rows one connector secret may encrypt
 
 # Per-custodian share distributions (exact pmfs) and what each view leaves the attacker.
 UNIFORM_TERNARY_PMF = {-1: 1.0 / 3.0, 0: 1.0 / 3.0, 1: 1.0 / 3.0}
@@ -192,7 +193,7 @@ def param_sets() -> list[dict]:
             ring="C_127^(7)[Y]/(Y^%d+1)" % ny, ny=ny, n=n, q=Q_TMHSS,
             secret=dict(kind="uniform_ternary", var=2.0 / 3.0, p_nonzero=2.0 / 3.0, pmf=UNIFORM_TERNARY_PMF),
             error=dict(kind="bit_minus_bit", var=0.5, support=3),
-            plaintext=dict(t=P61, delta=1 << 27), threshold_decryption=True,
+            plaintext=dict(t=P61, delta=1 << 27), threshold_decryption=True, sample_cap=TM_SECRET_ROW_CAP,
             note="N = 2304 is the half-size C_127^(7) ring at the same 88-bit modulus" if n == 2304 else "deployed TM-HSS ring",
         ))
     # dark-pouw Tier-1: s = s_0 + s_1 + s_2, each sparse ternary (P(+-1) = 1/9 each, L1 in [400, 570]);
@@ -476,11 +477,22 @@ def ordered_dual_hybrid(n: int, logq: float, sec: dict, sigma_e: float, coeff: f
     return best
 
 
-def arora_ge(n: int, support: int) -> dict:
+def arora_ge(n: int, support: int, sample_cap: int | None = None) -> dict:
+    """Arora-Ge over `|supp(e)| = support`: linearise the degree-`support` equations (`C(n + D, D)` samples).
+
+    Under a per-key sample cap below that count, charge XL instead: the smallest degree `D >= support` at
+    which `cap * C(n + D - support, D - support)` products reach the `C(n + D, D)` monomials (independence
+    assumed, which favours the attacker), at `M^omega` for that monomial count."""
     deg = support
     lm = _log2_binom(n + deg, deg)
-    return dict(degree=deg, log2_monomials=lm, log2_samples_needed=lm,
-                bits_omega_2_37=2.37 * lm, bits_omega_2_81=2.807 * lm)
+    out = dict(degree=deg, log2_monomials=lm, log2_samples_needed=lm,
+               bits_omega_2_37=2.37 * lm, bits_omega_2_81=2.807 * lm, sample_cap=sample_cap, xl=None)
+    if sample_cap is not None and math.log2(sample_cap) < lm:
+        lc = math.log2(sample_cap)
+        D = next(D for D in range(deg, 100 * n) if lc + _log2_binom(n + D - deg, D - deg) >= _log2_binom(n + D, D))
+        lxm = _log2_binom(n + D, D)
+        out.update(xl=dict(degree=D, log2_monomials=lxm), bits_omega_2_37=2.37 * lxm, bits_omega_2_81=2.807 * lxm)
+    return out
 
 
 def henbane(ps: dict) -> dict:
@@ -545,7 +557,7 @@ def evaluate(ps: dict) -> dict:
     hyb_c["ordered_dual"] = ordered_dual_hybrid(n, logq, ps["secret"], sigma_e, CLASSICAL, aut_bits, cap)
     hyb_q = dict(ordered_dual=ordered_dual_hybrid(n, logq, ps["secret"], sigma_e, QUANTUM, aut_bits, cap,
                                                    quantum_search=True))
-    ag = arora_ge(n, ps["error"]["support"])
+    ag = arora_ge(n, ps["error"]["support"], cap)
     cands = {
         "primal_usvp": primal.get("classical_bits"),
         "dual": dual_c["bits"],

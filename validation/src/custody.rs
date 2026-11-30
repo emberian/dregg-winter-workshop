@@ -145,8 +145,90 @@ pub fn period_to_slots_q(per: &[Q; C127_DEG]) -> [Q; C127_DEG] {
     slots
 }
 
-/// Samples ternary secret `s in O_M[Y]/(Y^{ny}+1)`, returning `(s_slots, s_conj_slots)` (each `nsec` `Q`s).
-pub fn sample_subring_secret(d: usize, rng: &mut Entropy) -> (Vec<Q>, Vec<Q>) {
+/// Rows (connector outputs `b_l0[j]`) one client secret may encrypt. Every [`TmClientSecret::connector`] call
+/// spends `d` rows; the call that would cross the cap is refused before any sampling.
+///
+/// Each row is an LWE sample in `nsec = 4,608` unknowns with error in `{-1, 0, 1}`, so with known queries (a
+/// public prompt prefix gives them) Arora-Ge linearisation recovers `s` from `C(nsec + 3, 3) = 2^33.9` rows
+/// (`validation/attacks/arora_ge_reduced.py` runs it). At `2^24` rows XL has to reach degree 20 and
+/// `2^182.4` monomials (`2^365` even at `omega = 2`), while the lattice attacks use `m <= nsec` rows and are
+/// unchanged. `concrete_lattice_estimator.py` charges the TM-HSS rows at this cap.
+pub const TM_SECRET_ROW_CAP: u64 = 1 << 24;
+
+/// The connector call that would take a client secret past [`TM_SECRET_ROW_CAP`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowCapExceeded {
+    pub requested: u64,
+    pub used: u64,
+    pub cap: u64,
+}
+
+impl std::fmt::Display for RowCapExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "client secret row cap: {} used + {} requested > {}", self.used, self.requested, self.cap)
+    }
+}
+
+impl std::error::Error for RowCapExceeded {}
+
+impl From<RowCapExceeded> for io::Error {
+    fn from(e: RowCapExceeded) -> Self {
+        io::Error::new(io::ErrorKind::Other, e)
+    }
+}
+
+/// A client's connector secret `s_conj_slots` with the count of rows encrypted under it. The uncapped
+/// encryption is private to this module, so every ciphertext a caller can produce is charged here.
+pub struct TmClientSecret {
+    s_conj_slots: Vec<Q>,
+    d: usize,
+    cap: u64,
+    rows_used: std::sync::atomic::AtomicU64,
+}
+
+impl TmClientSecret {
+    fn new(s_conj_slots: Vec<Q>, d: usize) -> Self {
+        Self { s_conj_slots, d, cap: TM_SECRET_ROW_CAP, rows_used: std::sync::atomic::AtomicU64::new(0) }
+    }
+
+    pub fn rows_used(&self) -> u64 {
+        self.rows_used.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn d(&self) -> usize {
+        self.d
+    }
+
+    fn charge(&self) -> Result<(), RowCapExceeded> {
+        let req = self.d as u64;
+        self.rows_used
+            .fetch_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |used| {
+                used.checked_add(req).filter(|&t| t <= self.cap)
+            })
+            .map(|_| ())
+            .map_err(|used| RowCapExceeded { requested: req, used, cap: self.cap })
+    }
+
+    /// Encrypts `query` (`len == d`) and projects via `L_0`: `(b_l0[0..d], a_weighted[0..nsec])`.
+    pub fn connector(&self, query: &[i64], rng: &mut Entropy) -> Result<(Vec<Q>, Vec<Q>), RowCapExceeded> {
+        let (b, a, _) = self.connector_traced(query, rng)?;
+        Ok((b, a))
+    }
+
+    /// [`Self::connector`] that also returns the client's readout noise `ε_j = L_0(e_j)`, `|ε_j| <= 1`.
+    pub fn connector_traced(
+        &self,
+        query: &[i64],
+        rng: &mut Entropy,
+    ) -> Result<(Vec<Q>, Vec<Q>, Vec<i64>), RowCapExceeded> {
+        self.charge()?;
+        Ok(connector_traced(&self.s_conj_slots, self.d, query, rng))
+    }
+}
+
+/// Samples ternary secret `s in O_M[Y]/(Y^{ny}+1)`, returning `s_slots` (`nsec` `Q`s, for enrollment) and the
+/// client's connector secret over `s_conj_slots`.
+pub fn sample_subring_secret(d: usize, rng: &mut Entropy) -> (Vec<Q>, TmClientSecret) {
     let ny = ny_for(d);
     let nsec = C127_DEG * ny;
     let mut s_slots = vec![Q::default(); nsec];
@@ -166,19 +248,13 @@ pub fn sample_subring_secret(d: usize, rng: &mut Entropy) -> (Vec<Q>, Vec<Q>) {
             s_conj[base + y] = Q::default().minus(s_slots[base + ny - y]);
         }
     }
-    (s_slots, s_conj)
+    (s_slots, TmClientSecret::new(s_conj, d))
 }
 
-/// Encrypts `query` (`len == d`) under `s_conj_slots` (`len == nsec`) in `O_M[Y]/(Y^{ny}+1)`
-/// and projects via `L_0` weights to `(b_l0[0..d], a_weighted[0..nsec])`.
-pub fn connector(s_conj_slots: &[Q], d: usize, query: &[i64], rng: &mut Entropy) -> (Vec<Q>, Vec<Q>) {
-    let (b, a, _) = connector_traced(s_conj_slots, d, query, rng);
-    (b, a)
-}
-
-/// `connector` that also returns the client's effective readout noise `ε_j = L_0(e_j)` for `j < d`: the `W0`
-/// projection of the period-basis noise at `Y^j`, which is minus its `η_0` coefficient (`w0_functional_reads_minus_eta0`).
-pub fn connector_traced(
+/// Uncapped encryption of `query` (`len == d`) under `s_conj_slots` (`len == nsec`) in `O_M[Y]/(Y^{ny}+1)`,
+/// projected via `L_0` weights to `(b_l0[0..d], a_weighted[0..nsec])`, with the client's effective readout
+/// noise `ε_j = L_0(e_j)` for `j < d`: the `W0` projection of the period-basis noise at `Y^j`, which is minus its `η_0` coefficient (`w0_functional_reads_minus_eta0`).
+fn connector_traced(
     s_conj_slots: &[Q],
     d: usize,
     query: &[i64],
@@ -1498,6 +1574,48 @@ mod gate_tests {
         if x > P / 2 { x as i128 - P as i128 } else { x as i128 }
     }
 
+    fn log2_binom(n: u64, k: u64) -> f64 {
+        (0..k).map(|i| ((n - i) as f64).log2() - ((i + 1) as f64).log2()).sum()
+    }
+
+    /// Tooth: one call below the cap is served and charged; the next is refused and charges nothing. An
+    /// uncapped connector (the construction before the cap) serves both.
+    #[test]
+    fn connector_refuses_the_call_that_crosses_the_row_cap() {
+        let mut rng = Entropy::open().unwrap();
+        let d = 256;
+        let (_, secret) = sample_subring_secret(d, &mut rng);
+        let q = vec![1i64; d];
+        let (b, a) = secret.connector(&q, &mut rng).unwrap();
+        assert_eq!((b.len(), a.len(), secret.rows_used()), (d, nsec_for(d), d as u64));
+        secret.rows_used.store(TM_SECRET_ROW_CAP - d as u64, std::sync::atomic::Ordering::SeqCst);
+        assert!(secret.connector(&q, &mut rng).is_ok());
+        assert_eq!(secret.rows_used(), TM_SECRET_ROW_CAP);
+        let err = secret.connector_traced(&q, &mut rng).unwrap_err();
+        assert_eq!(err, RowCapExceeded { requested: d as u64, used: TM_SECRET_ROW_CAP, cap: TM_SECRET_ROW_CAP });
+        assert_eq!(secret.rows_used(), TM_SECRET_ROW_CAP);
+        let io_err: io::Error = err.into();
+        assert!(io_err.to_string().contains("row cap"));
+    }
+
+    /// The cap against the algebraic attacks on the deployed `nsec = 4,608`, ternary connector noise
+    /// (degree-3 equations): linearisation needs `C(nsec + 3, 3)` rows; XL at degree `D` multiplies each row by
+    /// the `C(nsec + D - 3, D - 3)` monomials of degree `<= D - 3` and needs that many equations per monomial of
+    /// degree `<= D`. At the cap no degree below 20 has enough, and degree 20 has `> 2^182` monomials.
+    #[test]
+    fn row_cap_is_below_the_arora_ge_and_xl_thresholds() {
+        let n = nsec_for(256) as u64;
+        assert_eq!(n, 4608);
+        let cap = (TM_SECRET_ROW_CAP as f64).log2();
+        let linearise = log2_binom(n + 3, 3);
+        assert!(linearise > cap + 9.0, "linearisation threshold 2^{linearise} vs cap 2^{cap}");
+        let first_d = (3u64..)
+            .find(|&d| cap + log2_binom(n + d - 3, d - 3) >= log2_binom(n + d, d))
+            .unwrap();
+        assert!(first_d >= 20, "XL degree {first_d}");
+        assert!(log2_binom(n + first_d, first_d) > 182.0);
+    }
+
     /// Hand-dealt lift pads `[pad16, rl_43, bl_43, rk_27, drk_43]` for one value, split over three parties.
     fn deal_lift(rl: u64, bl: u64, rk: u64, rng: &mut Entropy) -> [[u64; 5]; 3] {
         let full = [(rl + (bl << 15)) & 0xffff, rl, bl, rk, (rk << 16) & MASK43];
@@ -1675,7 +1793,7 @@ mod gate_tests {
         let mut rng = Entropy::open().unwrap();
         let d = 256;
         let (ny, nsec) = (ny_for(d), nsec_for(d));
-        let (s_slots, s_conj) = sample_subring_secret(d, &mut rng);
+        let (s_slots, secret) = sample_subring_secret(d, &mut rng);
         let big = (1i64 << 17) - 1;
         let mut rows: Vec<Vec<i64>> = [0usize, 1, 77, 255]
             .iter()
@@ -1688,7 +1806,7 @@ mod gate_tests {
             rows.push(vec![0; d]);
         }
         let k: Vec<i64> = (0..d).map(|j| ((j * 7) % 5) as i64 - 2).collect();
-        let (b_l0, a_w, eps) = connector_traced(&s_conj, d, &k, &mut rng);
+        let (b_l0, a_w, eps) = secret.connector_traced(&k, &mut rng).unwrap();
         assert_eq!(eps.len(), d);
         assert!(eps.iter().all(|e| e.abs() <= 1));
         assert!(eps.iter().any(|&e| e != 0), "all-zero noise would make the identity vacuous");

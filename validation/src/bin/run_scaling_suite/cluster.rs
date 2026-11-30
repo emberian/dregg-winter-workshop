@@ -271,7 +271,7 @@ fn range(c: &mut Cluster, starts: &[Vec<u64>; 3], r: &mut Entropy) -> io::Result
 /// `STEP_Y`) on the owner's inputs `w`, returning `(per_worker_all_openings, opened_z_y)`.
 fn run_epoch_steps(
     c: &mut Cluster,
-    s_conj: &[Q],
+    secret: &TmClientSecret,
     w: &Workload,
     epoch: u64,
     parent: u64,
@@ -298,8 +298,8 @@ fn run_epoch_steps(
         let base = step * d;
         let k_i64: Vec<i64> = w.k[base..base + d].iter().map(|&v| v as i64).collect();
         let q_i64: Vec<i64> = w.q[base..base + d].iter().map(|&v| v as i64).collect();
-        let (bk, ak) = connector(s_conj, d, &k_i64, r);
-        let (bq, aq) = connector(s_conj, d, &q_i64, r);
+        let (bk, ak) = secret.connector(&k_i64, r)?;
+        let (bq, aq) = secret.connector(&q_i64, r)?;
 
         // Secret-share v_t across the 3 workers (NEVER send u_t!)
         let mut v_sh: [Vec<u64>; 3] = std::array::from_fn(|_| Vec::with_capacity(d));
@@ -385,7 +385,7 @@ fn run_epoch_steps(
 #[allow(clippy::too_many_arguments)]
 fn verify_epoch(
     c: &mut Cluster,
-    s_conj: &[Q],
+    secret: &TmClientSecret,
     start: &[u64],
     w: &Workload,
     epoch: u64,
@@ -394,7 +394,7 @@ fn verify_epoch(
     r: &mut Entropy,
     interrupt_commit: bool,
 ) -> io::Result<(u64, Vec<u64>)> {
-    let (starts, z_y_all) = run_epoch_steps(c, s_conj, w, epoch, parent, mode, r)?;
+    let (starts, z_y_all) = run_epoch_steps(c, secret, w, epoch, parent, mode, r)?;
     let n = w.v.len();
     ensure(starts.iter().all(|v| v.len() == 2 * n), "epoch rejected")?;
     let bytes = range(c, &starts, r)?;
@@ -620,7 +620,7 @@ pub fn validate() -> io::Result<()> {
     let mut r = Entropy::open()?;
     let (d, t) = (16, 4);
     let mut state = small_state(d, 2);
-    let (s_slots, s_conj) = sample_subring_secret(d, &mut r);
+    let (s_slots, secret) = sample_subring_secret(d, &mut r);
     let w: Vec<i64> = state.iter().map(|&v| v as i64).collect();
     for (i, mut p) in enrollment(d, &w, &s_slots, &mut r).into_iter().enumerate() {
         p.insert(0, INIT);
@@ -630,12 +630,12 @@ pub fn validate() -> io::Result<()> {
 
     // Epoch 1: public-k / secret-shared-u (`mode = 0`) + Riesel lift + distributed ZK Adjoint
     let w1 = Workload::delta_rule(&state, d, t, 1);
-    let (mut proof, end) = verify_epoch(&mut c, &s_conj, &state, &w1, 1, 0, 0, &mut r, false)?;
+    let (mut proof, end) = verify_epoch(&mut c, &secret, &state, &w1, 1, 0, 0, &mut r, false)?;
     state = end;
 
     // Epoch 2: crash after every opening, then a replay with different inputs
     let w2 = Workload::delta_rule(&state, d, t, 2);
-    let (half_open, _) = run_epoch_steps(&mut c, &s_conj, &w2, 2, 1, 0, &mut r)?;
+    let (half_open, _) = run_epoch_steps(&mut c, &secret, &w2, 2, 1, 0, &mut r)?;
     ensure(
         half_open.iter().all(|v| v.len() == 2 * t * d),
         "no opening before fault",
@@ -648,7 +648,7 @@ pub fn validate() -> io::Result<()> {
     )?;
     let changed = Workload::delta_rule(&state, d, t, 6);
     ensure(
-        run_epoch_steps(&mut c, &s_conj, &changed, 2, 1, 0, &mut r)?
+        run_epoch_steps(&mut c, &secret, &changed, 2, 1, 0, &mut r)?
             .0
             .iter()
             .all(|v| v == &[STALE]),
@@ -658,7 +658,7 @@ pub fn validate() -> io::Result<()> {
 
     // Epoch 3: malicious worker 1 corrupts opening[0] = DELTA -> rejected by 27-bit range sumcheck!
     c.restart(1, false, true)?;
-    let (bad, _) = run_epoch_steps(&mut c, &s_conj, &w2, 3, 1, 0, &mut r)?;
+    let (bad, _) = run_epoch_steps(&mut c, &secret, &w2, 3, 1, 0, &mut r)?;
     ensure(
         bad[1][0] == DELTA
             && range(&mut c, &bad, &mut r).unwrap_err().to_string() == "range sumcheck rejected",
@@ -675,13 +675,13 @@ pub fn validate() -> io::Result<()> {
 
     // Epoch 4: dual-shared `(k_sh, u_sh)` (`mode = 1`) + SIGKILL during commit broadcast!
     let w4 = Workload::delta_rule(&state, d, t, 4);
-    let (b4, end) = verify_epoch(&mut c, &s_conj, &state, &w4, 4, 1, 1, &mut r, true)?;
+    let (b4, end) = verify_epoch(&mut c, &secret, &state, &w4, 4, 1, 1, &mut r, true)?;
     proof += b4;
     state = end;
 
     // Epoch 5: post-recovery public-k / shared-u (`mode = 0`) continuity check!
     let w5 = Workload::delta_rule(&state, d, t, 5);
-    let (b5, end) = verify_epoch(&mut c, &s_conj, &state, &w5, 5, 4, 0, &mut r, false)?;
+    let (b5, end) = verify_epoch(&mut c, &secret, &state, &w5, 5, 4, 0, &mut r, false)?;
     proof += b5;
     state = end;
     ensure(state.iter().all(|&x| x < QUARTER), "state left the opening range")?;
