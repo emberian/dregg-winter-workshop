@@ -46,7 +46,13 @@ inductive Ctl where
   deriving Repr, DecidableEq
 
 /-- CTL semantics. `EU` and `AU` are least fixpoints: the inductive definition admits only
-finite unfoldings. `AU` steps only from a world with a successor. -/
+finite unfoldings.
+
+At a deadlocked world (no successor) `AX a` holds vacuously and `EX a` fails, as usual. `A[a U b]`
+is read over maximal paths: at a deadlock it needs `b`, because `auStep` requires a successor.
+The fixpoint reading `μZ. b ∨ (a ∧ AX Z)` would accept `a` alone there. The two agree on every
+structure whose worlds all have a successor (the usual CTL assumption), and
+`tooth_ctl_au_deadlock` shows the circuit follows this reading. -/
 inductive Holds (M : Kripke) : Ctl → Nat → Prop where
   | tt {w : Nat} : Holds M .tt w
   | prop {w p : Nat} : M.label w p = true → Holds M (.prop p) w
@@ -114,7 +120,8 @@ def nodeRules (φ : Ctl) : Ctl → List Rule
                    ⟨chainRel φ (.au a b), [v 0, c 0]⟩]⟩] ++
       chainRules (chainRel φ (.au a b)) (satRel φ (.au a b))
 
-def ctlProgram (φ : Ctl) : Program := ⟨4, (subs φ).flatMap (nodeRules φ)⟩
+/-- One copy of each distinct subformula's rules (`subs` repeats shared subformulas). -/
+def ctlProgram (φ : Ctl) : Program := ⟨4, (subs φ).eraseDups.flatMap (nodeRules φ)⟩
 
 /-- The honest encoding of `M`. -/
 def kripkeEdb (M : Kripke) : List Fact :=
@@ -323,6 +330,7 @@ theorem rule_sound (M : Kripke) (φ : Ctl) {r : Rule} (hr : r ∈ (ctlProgram φ
     (env : Nat → Nat) (hb : ∀ a ∈ r.body, Meaning M φ (a.ground 4 env)) :
     Meaning M φ (r.head.ground 4 env) := by
   obtain ⟨ψ, hψ, hr⟩ := List.mem_flatMap.1 hr
+  rw [List.mem_eraseDups] at hψ
   have sat : ∀ {w : Nat}, Holds M ψ w → Meaning M φ (satRel φ ψ, [w, 0, 0, 0]) :=
     fun h => Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨ψ, hψ, _, rfl, h⟩))))
   have b0 : ∀ {a : Atom} {rest : List Atom}, r.body = a :: rest → Meaning M φ (a.ground 4 env) :=

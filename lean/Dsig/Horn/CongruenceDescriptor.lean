@@ -9,9 +9,10 @@ shows the decoded terms are equal modulo the rewrite system `R` with a private e
 rules fired where, the congruence steps and the transitivity chain. `egraphDescriptor_sound` is
 `Dsig.Horn.hornDescriptor_sound` followed by `dagEqProgram_sound`.
 
-`decode` is total: an id outside the DAG decodes to `.leaf 0`, so the conclusion is about the
-DAG's terms only when `x` and `y` are below its length. `dsig_certs::horn::EgraphCertificate`
-refuses other ids, and a DAG `dagWfB` refuses, before building the statement.
+`decode` is total: an id outside the DAG decodes to `.leaf 0`, so the theorem takes the
+verifier's statement check `egraphStatementOk` (DAG well formed, both ids inside it;
+`egraphStatementOk_ids`), which `dsig_certs::horn::EgraphCertificate` runs before building the
+statement.
 
 The public DAG must contain every e-node the explanation mentions, including the right-hand
 sides the rules produced, so the size of the e-graph is public. Hiding it needs e-nodes as private
@@ -53,16 +54,35 @@ theorem dagWf_of_dagWfB {nodes : List DNode} (h : dagWfB nodes = true) : DagWf n
   simp only [Bool.and_eq_true, decide_eq_true_eq] at this
   exact this
 
-/-- **Soundness of an e-graph certificate.** -/
-theorem egraphDescriptor_sound (R : Rules) (nodes : List DNode) (hdag : dagWfB nodes = true)
+/-- The statement check the verifier runs (`dsig_certs::horn::EgraphCertificate::statement`):
+children precede their parents and both claimed ids are e-nodes of the DAG. -/
+def egraphStatementOk (nodes : List DNode) (x y : Nat) : Bool :=
+  dagWfB nodes && decide (x < nodes.length) && decide (y < nodes.length)
+
+/-- **Soundness of an e-graph certificate.** For a statement the verifier accepts, the terms the
+two e-nodes denote are equal modulo `R`. -/
+theorem egraphDescriptor_sound (R : Rules) (nodes : List DNode) (x y : Nat)
+    (hok : egraphStatementOk nodes x y = true)
     (logRows logRange : Nat) (hwf : (eqCircuit R logRows logRange).wf = true)
     (pub w : TableAssignment) (h : Sat (compileDatalogDescriptor (eqCircuit R logRows logRange)) pub w)
-    (hedb : ∀ f ∈ edbFacts (eqCircuit R logRows logRange) pub, f ∈ dagEdb nodes) (x y : Nat)
+    (hedb : ∀ f ∈ edbFacts (eqCircuit R logRows logRange) pub, f ∈ dagEdb nodes)
     (hgoal : goalFact (eqCircuit R logRows logRange) pub = eqFact x y) :
     Equiv R (decode nodes x) (decode nodes y) := by
+  have hdag : dagWfB nodes = true := by
+    unfold egraphStatementOk at hok
+    simp only [Bool.and_eq_true] at hok
+    exact hok.1.1
   have hd := Dsig.Horn.hornDescriptor_sound _ logRows logRange hwf pub w h
   rw [← eqCircuit, hgoal] at hd
   exact dagEqProgram_sound R nodes (dagWf_of_dagWfB hdag) hedb hd
+
+/-- For an accepted statement, `decode` reads e-nodes of the DAG: neither id falls back to the
+out-of-range `.leaf 0`. -/
+theorem egraphStatementOk_ids {nodes : List DNode} {x y : Nat} (h : egraphStatementOk nodes x y = true) :
+    x < nodes.length ∧ y < nodes.length := by
+  unfold egraphStatementOk at h
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+  exact ⟨h.1.2, h.2⟩
 
 /-! ## Fixture: `a · (b + 0) ≈ a · b` -/
 

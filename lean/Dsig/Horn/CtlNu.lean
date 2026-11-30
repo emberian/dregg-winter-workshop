@@ -90,7 +90,8 @@ def nodeRules (φ : NuCtl) : NuCtl → List Rule
   | .ag a => ⟨⟨satRel φ (.ag a), [v 0]⟩, [⟨satRel φ a, [v 0]⟩, ⟨chainRel φ (.ag a), [v 0, c 0]⟩]⟩ ::
       chainRules (chainRel φ (.ag a)) (satRel φ (.ag a))
 
-def nuProgram (φ : NuCtl) : Program := ⟨4, (subs φ).flatMap (nodeRules φ)⟩
+/-- One copy of each distinct subformula's rules. -/
+def nuProgram (φ : NuCtl) : Program := ⟨4, (subs φ).eraseDups.flatMap (nodeRules φ)⟩
 
 def goalOf (φ : NuCtl) (w : Nat) : Fact := (satRel φ φ, [w, 0, 0, 0])
 
@@ -202,6 +203,7 @@ theorem S_unfold {ψ : NuCtl} (hψ : ψ ∈ subs φ) {f : Fact} (hf : S f)
       rcases hrel with h | h <;> rw [h] <;> simp [satRel, chainRel] <;> omega
     omega
   · obtain ⟨χ, hχ, hr⟩ := List.mem_flatMap.1 hr
+    rw [List.mem_eraseDups] at hχ
     have hrel' : r.head.rel = satRel φ ψ ∨ r.head.rel = chainRel φ ψ := by
       have := congrArg Prod.fst hhead; simp only [Atom.ground] at this; rw [this]; exact hrel
     -- the rule's head relation is `satRel φ χ` or `chainRel φ χ`, so `χ = ψ`
