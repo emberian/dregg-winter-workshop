@@ -61,7 +61,7 @@ def costModels : List (Name × String) :=
         ++ "validation/concrete_lattice_estimator.py (ePrint 2026/2117; orbit credit after ePrint 2026/1460)"),
    (``Hfhss.ConcreteSecurity.Lattice.primalHybridCost,
       "primal hybrid: guess g coordinates from a candidate list, then primal uSVP on the n - g others, "
-        ++ "one reduction per candidate: s beta + log2 N - log2 mass"),
+        ++ "one reduction per candidate: s beta + log2 N - log2 mass (log2 N / 2 under Grover)"),
    (``Hfhss.ConcreteSecurity.GuessList,
       "candidate lists: any N distinct vectors over the per-coordinate support"),
    (``Hfhss.ConcreteSecurity.PrangeSuccessLe,
@@ -243,8 +243,9 @@ def entries : List Name := Id.run do
     cs ++ `tooth_log2_one_ulp, cs ++ `tooth_log2_consistent, cs ++ `tooth_weigh_needs_distinct,
     cs ++ `tooth_hybrid_rejects_above, cs ++ `tooth_hybrid_needs_tail, cs ++ `tooth_primal_rejects_at_bound]
   for m in [`classical, `quantum] do
-    out := out ++ [sh ++ `planes6 ++ m ++ `ph, sh ++ `planes6 ++ m ++ `ph ++ `cost_fails_above,
-      sh ++ `planes6 ++ m ++ `ph ++ `scan0_tight]
+    out := out ++ [sh ++ `planes6 ++ m ++ `ph, sh ++ `planes6 ++ m ++ `ph ++ `check_fails_above,
+      sh ++ `planes6 ++ m ++ `ph ++ `first_block_attained]
+  out := out ++ [sh ++ `planes6 ++ `quantum ++ `ph ++ `rate_halved]
   return out
 
 elab "#concrete_security_audit" : command => do
@@ -266,6 +267,7 @@ cost model Lattice.primalSucceeds: primal uSVP success condition (ADPS16), Kanna
 cost model Lattice.dualCost: dual distinguisher, eps = 2^c exp(-2 pi^2 tau^2), 2^(0.2075 beta) vectors per sieve
 cost model Lattice.hybridCost: probability-ordered dual hybrid (third ingredient of ePrint 2026/2117, as accounted in spikes/compact_mlwe_lwe_estimate.py)
 cost model Lattice.hybridCostAut: probability-ordered dual hybrid with the automorphism-orbit credit of validation/concrete_lattice_estimator.py (ePrint 2026/2117; orbit credit after ePrint 2026/1460)
+cost model Lattice.primalHybridCost: primal hybrid: guess g coordinates from a candidate list, then primal uSVP on the n - g others, one reduction per candidate: s beta + log2 N - log2 mass (log2 N / 2 under Grover)
 cost model GuessList: candidate lists: any N distinct vectors over the per-coordinate support
 cost model PrangeSuccessLe: Prange ISD, error uniform among weight-w vectors: success C(n-w, k-w) / C(n, k) per iteration
 cost model aroraGeMonomials: Arora-Ge linearisation: C(n + D, D) monomials, as many samples
@@ -839,6 +841,35 @@ cost model aroraGeMonomials: Arora-Ge linearisation: C(n + D, D) monomials, as m
    rests on: cost models [none]; model assumptions [none]; axioms [propext]
 == tooth_primal_rejects_at_bound
    statement: primalExcluded Shipped.planes6.params false 518 = false
+   rests on: cost models [none]; model assumptions [none]; axioms [none]
+== Shipped.planes6.classical.ph
+   parameters: n = 2560, q = 175107974924611 (2^47 <= q < 2^48), var_s = 2/3, var_e = 1/2
+   per-coordinate secret weights: [1, 8, 18, 8, 1]
+   model: sieve 0.292 beta, vectors 0.2075 beta, dual length delta^(d-1), eps constant 2^2, kannan factor false, grover on list false
+   proved: primal hybrid cost >= 150.600 bits for every guess count, sample count, beta >= 50 solving the reduced instance, and candidate list
+   rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds, Lattice.primalHybridCost, GuessList]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
+== Shipped.planes6.classical.ph.check_fails_above
+   statement: phBlocksCheck Shipped.planes6.params spikeClassical 1507 10 1099511627775 Shipped.planes6.classical.ph.blocks = false
+   rests on: cost models [none]; model assumptions [none]; axioms [none]
+== Shipped.planes6.classical.ph.first_block_attained
+   parameters: n = 2553, q = 175107974924611 (2^47 <= q < 2^48), var_s = 2/3, var_e = 1/2
+   proved: BKZ-516 with m = 2366 samples satisfies the primal condition
+   rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
+== Shipped.planes6.quantum.ph
+   parameters: n = 2560, q = 175107974924611 (2^47 <= q < 2^48), var_s = 2/3, var_e = 1/2
+   per-coordinate secret weights: [1, 8, 18, 8, 1]
+   model: sieve 0.265 beta, vectors 0.2075 beta, dual length delta^(d-1), eps constant 2^2, kannan factor false, grover on list true
+   proved: primal hybrid cost >= 136.700 bits for every guess count, sample count, beta >= 50 solving the reduced instance, and candidate list
+   rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds, Lattice.primalHybridCost, GuessList]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
+== Shipped.planes6.quantum.ph.check_fails_above
+   statement: phBlocksCheck Shipped.planes6.params spikeQuantum 684 5 549755813887 Shipped.planes6.quantum.ph.blocks = false
+   rests on: cost models [none]; model assumptions [none]; axioms [none]
+== Shipped.planes6.quantum.ph.first_block_attained
+   parameters: n = 2553, q = 175107974924611 (2^47 <= q < 2^48), var_s = 2/3, var_e = 1/2
+   proved: BKZ-516 with m = 2366 samples satisfies the primal condition
+   rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
+== Shipped.planes6.quantum.ph.rate_halved
+   statement: ¬GuessRateOK spikeQuantum Shipped.planes6.weights 1099511627775
    rests on: cost models [none]; model assumptions [none]; axioms [none]
 -/
 #guard_msgs in
