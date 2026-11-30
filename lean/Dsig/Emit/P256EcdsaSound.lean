@@ -148,7 +148,7 @@ theorem ecdsa_sound (hwf : c.WF) (hpre : c.Pre) (h : Sat (ecdsaDescriptor c) pub
   · omega
   -- `fin`
   have hlast : c.rows - 1 < c.rows := by omega
-  have hbl := c.ec_basics hwf (E_range _) (ec_gatesZ h hlast)
+  have hbl := c.ec_basics hwf (E_range _) (ec_gatesZ h hlast) (ec_range hwf h hlast)
   have hxc := xc_bus hwf hpre h
   have heF := F_pub (w := w) hwf hpre hp.2.2.2
   have ff := c.fin_row hwf F_range (fin_gatesZ h) (c.num_ok_digits heF) (ok_transfer hxr hbl.x3)
@@ -302,6 +302,10 @@ theorem p256EcdsaCfg_wf : p256EcdsaCfg.WF where
   hUL := by decide +kernel
   hUWp := by decide +kernel
   hKn := by decide +kernel
+  hoffQE := by decide +kernel
+  hkPull := fun h => absurd h (by decide)
+  hfold := fun h => absurd h (by decide)
+  hfoldLen := fun h => absurd h (by decide)
 
 set_option maxHeartbeats 2000000 in
 theorem p256EcdsaCfg_pre : p256EcdsaCfg.Pre where

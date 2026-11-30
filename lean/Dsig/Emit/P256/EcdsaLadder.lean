@@ -60,7 +60,7 @@ theorem ok_of_eq_x3 (hwf : c.WF) (h : Sat (ecdsaDescriptor c) pub w) {r r' : Nat
   intro k hk
   have hm : E c pub w r k ∈ (limbCols b c.L).map (E c pub w r') := he ▸ List.mem_map_of_mem hk
   obtain ⟨k', hk', e⟩ := List.mem_map.mp hm
-  have hbas := c.ec_basics hwf (E_range r') (ec_gatesZ h hr')
+  have hbas := c.ec_basics hwf (E_range r') (ec_gatesZ h hr') (ec_range hwf h hr')
   rw [← e]
   rcases hb with rfl | rfl
   · exact hbas.x3 k' hk'
@@ -135,7 +135,7 @@ theorem row0_rep (hwf : c.WF) (hpre : c.Pre) (h : Sat (ecdsaDescriptor c) pub w)
   have hf := c.ec_flags hwf (E_range 0) hg hkd' hka' hkg'
   obtain ⟨hi1, hx1, hy1, hi2, hx2, hy2⟩ := c.ec_row0 hwf (E_range 0) hg hf hkd hka hkg
   obtain ⟨hQ, hqxo, hqyo⟩ := key_rep (w := w) hwf hpre hk h0
-  refine c.ec_add hwf (E_range 0) hg hkd' hka' hkg' (c.num_ok_digits hx1) (c.num_ok_digits hy1)
+  refine c.ec_add hwf (E_range 0) hg (ec_range hwf h h0) hkd' hka' hkg' (c.num_ok_digits hx1) (c.num_ok_digits hy1)
     (c.num_ok_congr hx2 hqxo) (c.num_ok_congr hy2 hqyo) ?_ ?_
   · rw [hi1, c.val_digits hwf (Nat.lt_trans hwf.hgx hwf.hpL) hx1, c.val_digits hwf (Nat.lt_trans hwf.hgy hwf.hpL) hy1]
     exact Rep.some_canon hwf.hgx hwf.hgy
@@ -176,7 +176,7 @@ theorem add_row_sel (hwf : c.WF) (hpre : c.Pre) (h : Sat (ecdsaDescriptor c) pub
   obtain ⟨hQ, hqxo, hqyo⟩ := key_rep (w := w) hwf hpre hk hr
   obtain ⟨hgi, hgx, hgy⟩ := gq_pull hwf hpre h hr hka
   have h0 : 0 < c.rows := by omega
-  have hb0 := c.ec_basics hwf (E_range 0) (ec_gatesZ h h0)
+  have hb0 := c.ec_basics hwf (E_range 0) (ec_gatesZ h h0) (ec_range hwf h h0)
   have hGQ := row0_rep (w := w) hwf hpre h hk
   have e : 2 * (c.K - 1 - (c.K - 1 - t)) + 1 = r := by show _ = 2 * t + 1; omega
   have := c.ec_p2_add hwf (E_range r) hg hf hkd hka hkg hQ hqxo hqyo
@@ -196,7 +196,7 @@ theorem add_step (hwf : c.WF) (hpre : c.Pre) (h : Sat (ecdsaDescriptor c) pub w)
   have hr : 2 * t + 1 < c.rows := by have := hwf.hrows; omega
   obtain ⟨hkd', hka', hkg'⟩ := kinds_bits (w := w) hwf hpre hr
   obtain ⟨-, -, hx2, hy2, hB⟩ := add_row_sel hwf hpre h hk ht
-  exact c.ec_add hwf (E_range _) (ec_gatesZ h hr) hkd' hka' hkg' hx1 hy1 hx2 hy2 hA hB
+  exact c.ec_add hwf (E_range _) (ec_gatesZ h hr) (ec_range hwf h hr) hkd' hka' hkg' hx1 hy1 hx2 hy2 hA hB
 
 /-- One doubling row. -/
 theorem dbl_step (hwf : c.WF) (hpre : c.Pre) (h : Sat (ecdsaDescriptor c) pub w) {t : Nat}
@@ -210,7 +210,7 @@ theorem dbl_step (hwf : c.WF) (hpre : c.Pre) (h : Sat (ecdsaDescriptor c) pub w)
   obtain ⟨hkd', hka', hkg'⟩ := kinds_bits (w := w) hwf hpre ht
   have hf := c.ec_flags hwf (E_range _) hg hkd' hka' hkg'
   obtain ⟨hi, hx, hy⟩ := c.ec_p2_dbl (E_range _) hg hf hkd hka hkg
-  refine c.ec_add hwf (E_range _) hg hkd' hka' hkg' hx1 hy1 (c.num_ok_congr hx hx1) (c.num_ok_congr hy hy1) hA ?_
+  refine c.ec_add hwf (E_range _) hg (ec_range hwf h ht) hkd' hka' hkg' hx1 hy1 (c.num_ok_congr hx hx1) (c.num_ok_congr hy hy1) hA ?_
   rw [hi, val_eq hx, val_eq hy]; exact hA
 
 /-- The accumulator limbs after `t` steps. -/

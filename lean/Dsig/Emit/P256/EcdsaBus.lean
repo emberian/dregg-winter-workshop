@@ -45,16 +45,33 @@ theorem find_ec : (ecdsaDescriptor c).tables.find? (fun t => t.name == "ec") = s
   List.find?_cons_of_pos (by rfl)
 
 theorem find_fin : (ecdsaDescriptor c).tables.find? (fun t => t.name == "fin") = some c.finTable := by
-  show [c.ecTable, c.finTable, c.keyTable].find? _ = _
-  rw [List.find?_cons_of_neg (p := fun t => t.name == "fin") (a := c.ecTable)
+  show ([c.ecTable, c.finTable, c.keyTable] ++ _).find? _ = _
+  rw [List.find?_append, List.find?_cons_of_neg (p := fun t => t.name == "fin") (a := c.ecTable)
     (by show ¬ ("ec" == "fin") = true; decide), List.find?_cons_of_pos (by rfl)]
+  rfl
 
 theorem find_key : (ecdsaDescriptor c).tables.find? (fun t => t.name == "key") = some c.keyTable := by
-  show [c.ecTable, c.finTable, c.keyTable].find? _ = _
-  rw [List.find?_cons_of_neg (p := fun t => t.name == "key") (a := c.ecTable)
+  show ([c.ecTable, c.finTable, c.keyTable] ++ _).find? _ = _
+  rw [List.find?_append, List.find?_cons_of_neg (p := fun t => t.name == "key") (a := c.ecTable)
     (by show ¬ ("ec" == "key") = true; decide),
     List.find?_cons_of_neg (p := fun t => t.name == "key") (a := c.finTable)
     (by show ¬ ("fin" == "key") = true; decide), List.find?_cons_of_pos (by rfl)]
+  rfl
+
+theorem find_rng (hp : c.pull = true) :
+    (ecdsaDescriptor c).tables.find? (fun t => t.name == "rng") = some c.rngTable := by
+  show ([c.ecTable, c.finTable, c.keyTable] ++ (if c.pull then [c.rngTable] else [])).find? _ = _
+  rw [if_pos hp, List.find?_append, List.find?_cons_of_neg (p := fun t => t.name == "rng") (a := c.ecTable)
+    (by show ¬ ("ec" == "rng") = true; decide),
+    List.find?_cons_of_neg (p := fun t => t.name == "rng") (a := c.finTable)
+    (by show ¬ ("fin" == "rng") = true; decide),
+    List.find?_cons_of_neg (p := fun t => t.name == "rng") (a := c.keyTable)
+    (by show ¬ ("key" == "rng") = true; decide), List.find?_nil, List.find?_cons_of_pos (by rfl)]
+  rfl
+
+theorem rng_v (j : Nat) : preVal c.rngTable j "v" = some j := by
+  unfold preVal ECfg.rngTable
+  rw [List.cons_append, List.nil_append, List.find?_cons_of_pos (by rfl)]
 
 theorem ecTable_rows : 1 <<< c.ecTable.logRows = c.rows := rfl
 
@@ -88,7 +105,9 @@ theorem ecGates_table : ∀ g ∈ c.ecGates, g.table = "ec" := by
   simp only [ecGates, List.mem_append] at hg
   rcases hg with ((((((hg | hg) | hg) | hg) | hg) | hg) | hg) | hg
   · exact boolGates_table g hg
-  · exact c.numGates_table g hg
+  · split at hg
+    · simp at hg
+    · exact c.numGates_table g hg
   · simp only [flagGates, List.mem_cons, List.mem_nil_iff, or_false] at hg
     rcases hg with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rfl
   · obtain ⟨_, _, hg⟩ := List.mem_flatMap.mp hg
@@ -518,6 +537,32 @@ theorem state_fin (hwf : c.WF) (hpre : c.Pre) (h : Sat (ecdsaDescriptor c) pub w
     obtain ⟨hx, -, hu, hv⟩ := append4 hrest l1 l2 l3
     exact ⟨hx, hu, hv⟩
   · exact absurd hop (by simp [stateFin])
+
+/-! ## `rng` -/
+
+/-- **Every row of `ec` has its range-checked columns in `[0, 2^W)`**, from the pulls into
+`rng` (vacuous without `pull`). -/
+theorem ec_range (hwf : c.WF) (h : Sat (ecdsaDescriptor c) pub w) {r : Nat} (hr : r < c.rows) :
+    c.RangeOk (E c pub w r) := by
+  intro k hk
+  cases hp : c.pull
+  · simp [ECfg.ecRangeCols, hp] at hk
+  · have hmem : ECfg.rngPull k ∈ (ecdsaDescriptor c).logupPulls :=
+      List.mem_cons_of_mem _ (List.mem_map.mpr ⟨k, hk, rfl⟩)
+    obtain ⟨j, hj, ht, _⟩ := logupPullSat_sound_row (p := ECfg.rngPull k) c.find_ec (c.find_rng hp) hwf.hrowsP
+      (h.2.1 _ hmem) r hr rfl
+    have hjW : j < 2 ^ c.cfg.W := by simpa [ECfg.rngTable, Nat.one_shiftLeft] using hj
+    have hjp : j < p61 := Nat.lt_trans hjW hwf.hB
+    have he := c.tuple_eq ht
+      (by intro e he; simp only [ECfg.rngPull, List.mem_cons, List.mem_nil_iff, or_false] at he
+          subst he; exact rowZ_range _ _ _ _ _)
+      (by intro e he; simp only [ECfg.rngPull, List.mem_cons, List.mem_nil_iff, or_false] at he
+          subst he; exact E_range r k)
+    simp only [ECfg.rngPull, List.map_cons, List.map_nil, col, evalZ, List.cons.injEq, and_true] at he
+    have hv : rowZ (d := ecdsaDescriptor c) pub w c.rngTable j "v" = j := pre_int (c.rng_v j) hjp
+    have hkj : E c pub w r k = j := he.symm.trans hv
+    rw [hkj]
+    exact ⟨Int.natCast_nonneg _, by exact_mod_cast hjW⟩
 
 /-! ## `ec_gq` and `fin_xc` -/
 
