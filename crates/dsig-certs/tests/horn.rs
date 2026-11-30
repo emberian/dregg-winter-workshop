@@ -12,11 +12,12 @@
 //!   not the row budget.
 //!
 //! The Lean theorems: `Dsig.Horn.Cfg.cfgDescriptor_sound`, `Dsig.Horn.Ctl.ctlDescriptor_sound`,
-//! `Dsig.Horn.Congruence.egraphDescriptor_sound`. These tests prove; run them on a build box
+//! `Dsig.Horn.Congruence.egraphDescriptor_sound`, and for invariants through the rank-free
+//! descriptor `Dsig.Horn.CtlNu.nuCtlDescriptor_sound`. These tests prove; run them on a build box
 //! (`--release`, `-C target-cpu=native`).
 
 use dsig_certs::datalog::{DatalogCircuit, DatalogVerifyError, Fact, PROTOCOL, Program, Term};
-use dsig_certs::horn::{CfgCertificate, CtlCertificate, ENode, EgraphCertificate, Kripke};
+use dsig_certs::horn::{CfgCertificate, CtlCertificate, ENode, EgraphCertificate, Kripke, NuCtlCertificate, build_gfp_witness, load};
 use dsig_field::rng::XofRng;
 use dsig_field::{Fp, Transcript};
 use dsig_piop::zk::prove_zk;
@@ -255,4 +256,106 @@ fn horn_egraph_distributivity_and_commutativity() {
     let (edb, _) = cert.statement(&dag, 4, 5).unwrap();
     let ab = cert.circuit().program().fact("eq", &[4, 5]).unwrap();
     assert_underivable(cert.circuit(), &edb, &ab, "a(b+c) = ab");
+}
+
+// ---- invariants through the greatest-fixpoint descriptor: AG (p | q) & EG p & AX true ----
+
+/// Subformula indices of `nuFixture`, pinned in `Dsig.Horn.CtlNuTeeth`.
+const AG_PQ: usize = 3;
+const EG_P: usize = 5;
+const AX_TT: usize = 7;
+const NU_ROOT: usize = 9;
+
+/// `EG p` by graph search, independent of the witness builder: repeatedly drop `p`-worlds with no
+/// successor left; what remains has an infinite `p`-path.
+fn eg_holds(m: &Kripke, w: usize) -> bool {
+    let mut alive: Vec<bool> = m.label.iter().map(|l| l[0]).collect();
+    loop {
+        let next: Vec<bool> = (0..alive.len()).map(|x| alive[x] && m.succs[x].iter().any(|&u| alive[u as usize])).collect();
+        if next == alive {
+            return alive[w];
+        }
+        alive = next;
+    }
+}
+
+fn nu_world() -> Kripke {
+    // 0 -> 1, 2; 1 -> 3; 2 -> 3; 3 -> 3. p everywhere; q at 3 only.
+    Kripke {
+        succs: vec![vec![1, 2], vec![3], vec![3], vec![3]],
+        label: vec![vec![true, false], vec![true, false], vec![true, false], vec![true, true]],
+    }
+}
+
+#[test]
+fn horn_ctl_nu_invariants() {
+    let cert = NuCtlCertificate::nu_fixture();
+    let c = cert.circuit();
+    let m = nu_world();
+    assert!(eg_holds(&m, 0));
+    for (sub, name) in [(AG_PQ, "AG"), (EG_P, "EG"), (AX_TT, "AX"), (NU_ROOT, "root")] {
+        let t = Instant::now();
+        let proof = cert.prove(&m, sub, 0, &mut rng()).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let tp = t.elapsed();
+        let t = Instant::now();
+        cert.verify(&m, sub, 0, &proof).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        report(&format!("horn_ctl_nu {name}"), cert.statement(&m, sub, 0).unwrap().0.len(), tp, t.elapsed(), proof.to_bytes().len());
+    }
+    // the least model of the EG rules is empty: the rank-bounded builder cannot certify the invariant
+    let (edb, goal) = cert.statement(&m, EG_P, 0).unwrap();
+    assert!(!least_model(c.program(), &edb).contains(&goal), "EG p is not a least-model fact");
+
+    // world 3 loses p: every path from 0 ends in it, so EG p fails at 0, and so does the root
+    let mut no_p = nu_world();
+    no_p.label[3][0] = false;
+    assert!(!eg_holds(&no_p, 0));
+    let (edb, goal) = cert.statement(&no_p, EG_P, 0).unwrap();
+    let e = build_gfp_witness(c.program(), &edb, &goal).err().expect("EG p refused");
+    assert_eq!(e, "goal not in the greatest model");
+    let proof = cert.prove(&m, NU_ROOT, 0, &mut rng()).unwrap();
+    assert_proof_rejected(cert.verify(&no_p, NU_ROOT, 0, &proof), "transfer to a structure where EG p fails");
+    // AG (p | q) fails once a reachable world has neither
+    let mut bad = nu_world();
+    bad.succs[3] = vec![4];
+    bad.succs.push(vec![4]);
+    bad.label.push(vec![false, false]);
+    let (edb, goal) = cert.statement(&bad, AG_PQ, 0).unwrap();
+    assert!(build_gfp_witness(c.program(), &edb, &goal).is_err(), "AG (p | q) refused");
+    // forged: the honest root witness with its goal moved to `EG p` at world 4 (not a world of m)
+    let (edb, _) = cert.statement(&m, NU_ROOT, 0).unwrap();
+    let forged = c.program().fact(&format!("s{EG_P}"), &[4]).unwrap();
+    let mut w = cert.witness(&m, NU_ROOT, 0).unwrap();
+    w.set("goal", "grel", vec![Fp::new(forged.rel), Fp::new(0)]).unwrap();
+    for (j, &a) in forged.args.iter().enumerate() {
+        w.set("goal", &format!("ga{j}"), vec![Fp::new(a), Fp::new(0)]).unwrap();
+    }
+    let proof = prove_zk(&w, &mut rng(), &mut Transcript::new(PROTOCOL)).unwrap().0;
+    assert_proof_rejected(c.verify(&edb, &forged, &proof), "forged EG at an absent world");
+}
+
+/// The circuit-level tooth of `tooth_gfp_admits_unfounded_eu`: the least-fixpoint CTL program
+/// under the rank-free descriptor accepts a self-justifying `E[p U q]` at a `p`-loop where `q`
+/// never holds; the same witness against the real (rank-bounded) `horn_ctl` descriptor is rejected.
+#[test]
+fn horn_tooth_rank_free_descriptor_accepts_unfounded_eu() {
+    let weak = load(
+        include_bytes!("kat/horn_ctl_gfp_tooth.dsig.cbor"),
+        include_str!("kat/horn_ctl_gfp_tooth.dlprog"),
+        include_str!("kat/horn_ctl_gfp_tooth.pins"),
+    )
+    .expect("pinned tooth");
+    let real = CtlCertificate::ctl_fixture();
+    let m = Kripke { succs: vec![vec![0]], label: vec![vec![true, false]] };
+    let (edb, goal) = real.statement(&m, EU_PQ, 0).unwrap();
+    assert!(!least_model(real.circuit().program(), &edb).contains(&goal), "E[p U q] is false at the loop");
+    let (public, wit) = build_gfp_witness(weak.program(), &edb, &goal).expect("in the greatest model");
+    let prove_on = |c: &DatalogCircuit| {
+        let mut w = dsig_piop::Witness::new(c.descriptor());
+        for (t, col, v) in public.iter().chain(&wit) {
+            w.set(t, col, v.iter().map(|&x| Fp::new(x)).collect()).unwrap();
+        }
+        prove_zk(&w, &mut rng(), &mut Transcript::new(PROTOCOL)).unwrap().0
+    };
+    weak.verify(&edb, &goal, &prove_on(&weak)).expect("the rank-free descriptor accepts the false claim");
+    assert_proof_rejected(real.circuit().verify(&edb, &goal, &prove_on(real.circuit())), "the rank-bounded descriptor");
 }

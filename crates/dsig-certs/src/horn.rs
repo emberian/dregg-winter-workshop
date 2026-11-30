@@ -9,13 +9,18 @@
 //! what the encoding cannot carry (values at or above `p61`) and, for e-graphs, what the theorem's
 //! `dagWfB` check refuses (a child that does not precede its parent) and ids outside the DAG.
 //!
-//! The fixtures (`brackets`, `ctl_fixture`, `ring`) are the circuits `lean/scripts/HornFixtures.lean`
+//! The greatest-fixpoint layer (`Dsig.Horn.Gfp`, `Dsig.Horn.CtlNu`) has no rank bounds and a
+//! different witness: [`build_gfp_witness`] lays out a committed invariant from [`greatest_model`].
+//!
+//! The fixtures (`brackets`, `ctl_fixture`, `nu_fixture`, `ring`) are the circuits `lean/scripts/HornFixtures.lean`
 //! emits, loaded under the pins it wrote.
 
-use crate::datalog::{DatalogCircuit, DatalogVerifyError, Fact};
+use crate::datalog::{Columns, DatalogCircuit, DatalogVerifyError, Fact, PROTOCOL, Program, Term, public_columns};
 use crate::pinned::load_user;
 use dsig_field::rng::XofRng;
-use dsig_piop::ZkPiopProof;
+use dsig_field::{Fp, Transcript};
+use dsig_piop::{Witness, ZkPiopProof, prove_zk};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 fn hex32(s: &str) -> Result<[u8; 32], String> {
     if s.len() != 64 {
@@ -136,13 +141,7 @@ impl CtlCertificate {
     /// A circuit `ctlCircuit φ` with relations `lab/2`, `nlab/2`, `edge/4`, `deg/2`, `s0/1`, `c0/2`,
     /// … (`ctlNames φ`).
     pub fn new(c: DatalogCircuit) -> Result<Self, String> {
-        let ok = relation_is(&c, 0, "lab", 2)
-            && relation_is(&c, 1, "nlab", 2)
-            && relation_is(&c, 2, "edge", 4)
-            && relation_is(&c, 3, "deg", 2);
-        if !ok {
-            return Err("not a ctlCircuit relation layout".into());
-        }
+        kripke_layout(&c)?;
         Ok(Self { c })
     }
 
@@ -152,31 +151,283 @@ impl CtlCertificate {
 
     /// `kripkeEdb m` and the goal `s{subformula}(world)`.
     pub fn statement(&self, m: &Kripke, subformula: usize, world: u64) -> Result<(Vec<Fact>, Fact), String> {
-        if m.succs.len() != m.label.len() {
-            return Err("succs and label cover different worlds".into());
-        }
-        let props = m.label.first().map_or(0, Vec::len);
-        if m.label.iter().any(|l| l.len() != props) {
-            return Err("every world labels the same propositions".into());
-        }
-        let p = self.c.program();
-        let mut edb = Vec::new();
-        for (w, ss) in m.succs.iter().enumerate() {
-            let w = w as u64;
-            for (q, &b) in m.label[w as usize].iter().enumerate() {
-                edb.push(p.fact(if b { "lab" } else { "nlab" }, &[w, q as u64])?);
-            }
-            for (k, &u) in ss.iter().enumerate() {
-                edb.push(p.fact("edge", &[w, k as u64, k as u64 + 1, u])?);
-            }
-            edb.push(p.fact("deg", &[w, ss.len() as u64])?);
-        }
-        Ok((edb, p.fact(&format!("s{subformula}"), &[world])?))
+        kripke_statement(&self.c, m, subformula, world)
     }
 
     pub fn prove(&self, m: &Kripke, subformula: usize, world: u64, rng: &mut XofRng) -> Result<ZkPiopProof, String> {
         let (edb, goal) = self.statement(m, subformula, world)?;
         self.c.prove(&edb, &goal, rng)
+    }
+
+    pub fn verify(&self, m: &Kripke, subformula: usize, world: u64, proof: &ZkPiopProof) -> Result<(), DatalogVerifyError> {
+        let (edb, goal) = self.statement(m, subformula, world).map_err(instance)?;
+        self.c.verify(&edb, &goal, proof)
+    }
+}
+
+/// `kripkeEdb m` and the goal `s{subformula}(world)` for a `ctlCircuit` or a `nuCircuit`.
+fn kripke_statement(c: &DatalogCircuit, m: &Kripke, subformula: usize, world: u64) -> Result<(Vec<Fact>, Fact), String> {
+    if m.succs.len() != m.label.len() {
+        return Err("succs and label cover different worlds".into());
+    }
+    let props = m.label.first().map_or(0, Vec::len);
+    if m.label.iter().any(|l| l.len() != props) {
+        return Err("every world labels the same propositions".into());
+    }
+    let p = c.program();
+    let mut edb = Vec::new();
+    for (w, ss) in m.succs.iter().enumerate() {
+        let w = w as u64;
+        for (q, &b) in m.label[w as usize].iter().enumerate() {
+            edb.push(p.fact(if b { "lab" } else { "nlab" }, &[w, q as u64])?);
+        }
+        for (k, &u) in ss.iter().enumerate() {
+            edb.push(p.fact("edge", &[w, k as u64, k as u64 + 1, u])?);
+        }
+        edb.push(p.fact("deg", &[w, ss.len() as u64])?);
+    }
+    Ok((edb, p.fact(&format!("s{subformula}"), &[world])?))
+}
+
+fn kripke_layout(c: &DatalogCircuit) -> Result<(), String> {
+    let ok = relation_is(c, 0, "lab", 2) && relation_is(c, 1, "nlab", 2) && relation_is(c, 2, "edge", 4) && relation_is(c, 3, "deg", 2);
+    if ok { Ok(()) } else { Err("not a ctlCircuit/nuCircuit relation layout".into()) }
+}
+
+// ---- invariants: the greatest-fixpoint layer ----
+
+/// A ground rule instance: the rule's index, its variable values, its body facts.
+type Instance = (usize, Vec<u64>, Vec<Fact>);
+
+/// Every ground instance of `p`'s rules whose body lies in `set`, with its head.
+fn instances(p: &Program, set: &HashSet<Fact>) -> Vec<(Fact, Instance)> {
+    let mut out = Vec::new();
+    for (ri, r) in p.rules.iter().enumerate() {
+        let mut partial: Vec<(Vec<Option<u64>>, Vec<Fact>)> = vec![(vec![None; p.vars], Vec::new())];
+        for a in &r.body {
+            let mut next = Vec::new();
+            for (env, body) in &partial {
+                'facts: for f in set.iter().filter(|f| f.rel == a.rel) {
+                    let mut e = env.clone();
+                    for j in 0..p.width {
+                        match a.args.get(j).copied().unwrap_or(Term::Const(0)) {
+                            Term::Const(c) if f.args[j] != c => continue 'facts,
+                            Term::Const(_) => {}
+                            Term::Var(v) => match e[v] {
+                                Some(x) if x != f.args[j] => continue 'facts,
+                                Some(_) => {}
+                                None => e[v] = Some(f.args[j]),
+                            },
+                        }
+                    }
+                    let mut b = body.clone();
+                    b.push(f.clone());
+                    next.push((e, b));
+                }
+            }
+            partial = next;
+        }
+        for (env, body) in partial {
+            let Some(args) = (0..p.width)
+                .map(|j| match r.head.args.get(j).copied().unwrap_or(Term::Const(0)) {
+                    Term::Const(c) => Some(c),
+                    Term::Var(v) => env[v],
+                })
+                .collect::<Option<Vec<u64>>>()
+            else {
+                continue; // a head variable the body does not bind: the parser refuses such rules
+            };
+            let vals = env.iter().map(|x| x.unwrap_or(0)).collect();
+            out.push((Fact { rel: r.head.rel, args }, (ri, vals, body)));
+        }
+    }
+    out
+}
+
+/// The greatest model of `p` over `edb` (`Dsig.Horn.GfpDerives`), with one supporting instance per
+/// derived fact. Range-restricted heads only use values of their bodies, so every fact of the
+/// greatest model is a fact over the active domain: start from all of those and remove the
+/// unsupported ones until nothing changes.
+pub fn greatest_model(p: &Program, edb: &[Fact]) -> HashMap<Fact, Option<Instance>> {
+    let mut dom: BTreeSet<u64> = edb.iter().flat_map(|f| f.args.iter().copied()).collect();
+    dom.insert(0);
+    for r in &p.rules {
+        for a in std::iter::once(&r.head).chain(&r.body) {
+            for t in &a.args {
+                if let Term::Const(c) = t {
+                    dom.insert(*c);
+                }
+            }
+        }
+    }
+    let dom: Vec<u64> = dom.into_iter().collect();
+    let heads: BTreeSet<u64> = p.rules.iter().map(|r| r.head.rel).collect();
+    let mut set: HashSet<Fact> = edb.iter().cloned().collect();
+    for &rel in &heads {
+        let arity = p.relations[rel as usize - 1].1;
+        let mut tuples: Vec<Vec<u64>> = vec![Vec::new()];
+        for _ in 0..arity {
+            tuples = tuples.iter().flat_map(|t| dom.iter().map(move |&x| [t.as_slice(), &[x]].concat())).collect();
+        }
+        for mut t in tuples {
+            t.resize(p.width, 0);
+            set.insert(Fact { rel, args: t });
+        }
+    }
+    let edb_set: HashSet<Fact> = edb.iter().cloned().collect();
+    loop {
+        let mut support: HashMap<Fact, Option<Instance>> = edb.iter().map(|f| (f.clone(), None)).collect();
+        for (head, inst) in instances(p, &set) {
+            if !edb_set.contains(&head) {
+                support.entry(head).or_insert(Some(inst));
+            }
+        }
+        if support.len() == set.len() {
+            return support;
+        }
+        set = support.keys().cloned().collect();
+    }
+}
+
+/// A witness of `gfpDescriptor`: the EDB rows, then the derived facts the goal's support reaches,
+/// each with its supporting instance; rows may support each other in a cycle. Ranks are `0` (the
+/// descriptor has no rank bounds).
+pub fn build_gfp_witness(p: &Program, edb: &[Fact], goal: &Fact) -> Result<(Columns, Columns), String> {
+    for f in edb.iter().chain(std::iter::once(goal)) {
+        p.check_fact(f)?;
+    }
+    let w = p.width;
+    let t_rows = 1usize << p.log_rows;
+    let rt = 1usize << p.log_range;
+    let model = greatest_model(p, edb);
+    if !model.contains_key(goal) {
+        return Err("goal not in the greatest model".into());
+    }
+    // the derived facts reachable from the goal through supports
+    let mut order: Vec<Fact> = Vec::new();
+    let mut seen: HashSet<Fact> = HashSet::new();
+    let mut stack = vec![goal.clone()];
+    while let Some(f) = stack.pop() {
+        if !seen.insert(f.clone()) {
+            continue;
+        }
+        if let Some(Some((_, _, body))) = model.get(&f) {
+            order.push(f.clone());
+            stack.extend(body.iter().rev().cloned());
+        }
+    }
+    let e = edb.len();
+    if e + order.len() > t_rows {
+        return Err(format!("needs {} rows, the circuit has {t_rows}", e + order.len()));
+    }
+    let row_of = |f: &Fact| -> usize {
+        match edb.iter().position(|g| g == f) {
+            Some(r) => r,
+            None => e + order.iter().position(|g| g == f).expect("support closure"),
+        }
+    };
+    // per row: rule and values, fact, body slots (fact, row)
+    let mut rows: Vec<(Option<(usize, Vec<u64>)>, Fact, Vec<(Fact, usize)>)> =
+        edb.iter().map(|f| (None, f.clone(), Vec::new())).collect();
+    for f in &order {
+        let Some(Some((ri, vals, body))) = model.get(f) else { unreachable!() };
+        rows.push((Some((*ri, vals.clone())), f.clone(), body.iter().map(|b| (b.clone(), row_of(b))).collect()));
+    }
+    let zero = Fact { rel: 0, args: vec![0; w] };
+    while rows.len() < t_rows {
+        rows.push((None, zero.clone(), Vec::new()));
+    }
+    let goal_row = row_of(goal);
+    let col = |f: &dyn Fn(usize) -> u64| -> Vec<u64> { (0..t_rows).map(f).collect() };
+    let s = |t: &str, c: String, v: Vec<u64>| (t.to_string(), c, v);
+    let public = public_columns(p, edb, goal)?;
+    let mut wit: Columns = Vec::new();
+    for i in 0..p.rules.len() {
+        wit.push(s("fact", format!("r{i}"), col(&|r| matches!(&rows[r].0, Some((ri, _)) if *ri == i) as u64)));
+    }
+    for v in 0..p.vars {
+        wit.push(s("fact", format!("x{v}"), col(&|r| rows[r].0.as_ref().map_or(0, |(_, vals)| vals[v]))));
+    }
+    wit.push(s("fact", "hr".into(), col(&|r| rows[r].1.rel)));
+    wit.push(s("fact", "rank".into(), vec![0; t_rows]));
+    wit.push(s("fact", "mg".into(), col(&|r| (r == goal_row) as u64)));
+    for j in 0..w {
+        wit.push(s("fact", format!("h{j}"), col(&|r| rows[r].1.args[j])));
+    }
+    for k in 0..p.slots {
+        wit.push(s("fact", format!("b{k}"), col(&|r| (k < rows[r].2.len()) as u64)));
+        wit.push(s("fact", format!("br{k}"), col(&|r| rows[r].2.get(k).map_or(0, |(f, _)| f.rel))));
+        wit.push(s("fact", format!("q{k}"), vec![0; t_rows]));
+        let mut m = vec![0u64; t_rows];
+        for row in &rows {
+            if let Some((_, target)) = row.2.get(k) {
+                m[*target] += 1;
+            }
+        }
+        wit.push(s("fact", format!("m{k}"), m));
+        for j in 0..w {
+            wit.push(s("fact", format!("ba{k}_{j}"), col(&|r| rows[r].2.get(k).map_or(0, |(f, _)| f.args[j]))));
+        }
+    }
+    wit.push(s("goal", "inv".into(), vec![Fp::new(goal.rel).inverse().value(), 0]));
+    let mut nr = vec![0u64; rt];
+    nr[0] = t_rows as u64;
+    wit.push(s("rng", "nr".into(), nr));
+    for k in 0..p.slots {
+        wit.push(s("rng", format!("nl{k}"), vec![0; rt]));
+    }
+    Ok((public, wit))
+}
+
+/// Invariant certificates (`EG`, `AG`, …) for the subformulas of one `ν`-formula, through
+/// `gfpDescriptor (nuCircuit φ)` (`Dsig.Horn.CtlNu.nuCtlDescriptor_sound`). The statement is as for
+/// [`CtlCertificate`].
+pub struct NuCtlCertificate {
+    c: DatalogCircuit,
+}
+
+impl NuCtlCertificate {
+    /// `AG (p ∨ q) ∧ EG p ∧ AX ⊤` (`Dsig.Horn.CtlNu.nuFixture`).
+    pub fn nu_fixture() -> Self {
+        let c = load(
+            include_bytes!("../tests/kat/horn_ctl_nu.dsig.cbor"),
+            include_str!("../tests/kat/horn_ctl_nu.dlprog"),
+            include_str!("../tests/kat/horn_ctl_nu.pins"),
+        )
+        .expect("pinned horn_ctl_nu");
+        Self::new(c).expect("nu layout")
+    }
+
+    /// A circuit whose descriptor is `gfpDescriptor (nuCircuit φ)`.
+    pub fn new(c: DatalogCircuit) -> Result<Self, String> {
+        kripke_layout(&c)?;
+        Ok(Self { c })
+    }
+
+    pub fn circuit(&self) -> &DatalogCircuit {
+        &self.c
+    }
+
+    pub fn statement(&self, m: &Kripke, subformula: usize, world: u64) -> Result<(Vec<Fact>, Fact), String> {
+        kripke_statement(&self.c, m, subformula, world)
+    }
+
+    /// The witness [`build_gfp_witness`] lays out for the statement.
+    pub fn witness(&self, m: &Kripke, subformula: usize, world: u64) -> Result<Witness<'_>, String> {
+        let (edb, goal) = self.statement(m, subformula, world)?;
+        let (public, wit) = build_gfp_witness(self.c.program(), &edb, &goal)?;
+        let mut w = Witness::new(self.c.descriptor());
+        for (t, c, v) in public.into_iter().chain(wit) {
+            w.set(&t, &c, v.iter().map(|&x| Fp::new(x)).collect()).map_err(|e| format!("{e:?}"))?;
+        }
+        Ok(w)
+    }
+
+    pub fn prove(&self, m: &Kripke, subformula: usize, world: u64, rng: &mut XofRng) -> Result<ZkPiopProof, String> {
+        let w = self.witness(m, subformula, world)?;
+        let (proof, keccak) = prove_zk(&w, rng, &mut Transcript::new(PROTOCOL)).map_err(|e| format!("{e:?}"))?;
+        debug_assert!(keccak.is_empty());
+        Ok(proof)
     }
 
     pub fn verify(&self, m: &Kripke, subformula: usize, world: u64, proof: &ZkPiopProof) -> Result<(), DatalogVerifyError> {
