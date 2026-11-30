@@ -73,9 +73,10 @@ What `lean/PanZk/HolMeta` proves about the OpenTheory checker in
   definitions whenever its recorded axioms do; no inhabitedness is
   assumed. If an article assumes its existence theorem as an axiom, the
   hypothesis contains it.
-- No vendored article uses `defineTypeOp`; the exported HOL4 articles that
-  do (fcp and others) check, but nothing kernel-checked runs this path on a
-  real article.
+- `articles/hol4/prove_base_assums.ot.art` is vendored for this path: it
+  defines a type (`itself`), checks (`cdefsOnly=false`), so its exports meet
+  `checkText_tdModel_axs`'s hypotheses on the checker's side. That run is
+  the compiled checker's, not a kernel-checked certificate.
 - The linker still refuses exports that record a type definition.
 
 ## DNE underivability (not started)

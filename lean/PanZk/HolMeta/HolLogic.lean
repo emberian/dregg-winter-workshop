@@ -316,9 +316,9 @@ noncomputable def fvRepl (n : OTName) (ty : HolType) (a : Term) : Term → Term
 noncomputable def fvSingle (n : OTName) (ty : HolType) (a : Term) (wa : Wt [] a ty) : FvMap :=
   fun n' ty' => if h : n' = n ∧ ty' = ty then some ⟨a, h.2 ▸ wa⟩ else none
 
-/-- `fvRepl` is `fvSubst` with one entry, whenever the replacement is a
-closed term of the variable's type. It is kept separately because its
-lemmas do not need that typing. -/
+/-- `fvRepl` is `fvSubst` with one entry, whenever the replacement is typed
+at the variable's type in the empty context (it may have free variables).
+It is kept separately because its lemmas do not need that typing. -/
 theorem fvRepl_eq_fvSubst {n : OTName} {ty : HolType} {a : Term} (wa : Wt [] a ty) :
     (t : Term) → fvRepl n ty a t = fvSubst (fvSingle n ty a wa) t
   | .mk _ (.fvar n' ty') => by
