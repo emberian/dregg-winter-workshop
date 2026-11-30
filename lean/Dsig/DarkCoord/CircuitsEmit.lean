@@ -1,4 +1,5 @@
 import Dsig.DarkCoord.DispatchLocalSound
+import Dsig.DarkCoord.Fba
 
 /-! # `Dsig.DarkCoord.CircuitsEmit` — the emitted dark-coord circuits and their known answers
 
@@ -8,8 +9,10 @@ the clearing tape: one `R1csCircuit` per relation and shape under
 `crates/dsig-dark-coord/tests/kat/dark_circuits.kat.txt`: pins; `sealWordsNat` on sample words
 (compared with `poseidon2::hash_u64s`); `headerStateNat` on sample headers (compared with
 `poseidon2::header_state`); and the parameter vectors `LocalStmt.params` / `BalanceStmt.params`
-of sample statements (compared with the Rust relations' parameter values), and the pins of those
-statements' instantiated tapes (compared with the Rust loader's instantiation).
+of sample statements (compared with the Rust relations' parameter values), the pins of those
+statements' instantiated tapes (compared with the Rust loader's instantiation), and the pins of
+sample batch-auction tapes (`Fba.batchTape` at two and three orders, compared with the Rust
+composition of the three pinned `Fba` templates).
 -/
 
 namespace Dsig.DarkCoord.CircuitsEmit
@@ -22,7 +25,8 @@ open Dsig.Emit
 /-- Every emitted circuit: file stem and circuit. The shapes are the ones the Rust relations
     load (`tape_loader::CIRCUITS`). -/
 def darkCircuits : List (String × R1csCircuit) :=
-  [("dispatch_balance_2", Dispatch.balanceCircuit 2), ("dispatch_local", Dispatch.localCircuit)]
+  [("dispatch_balance_2", Dispatch.balanceCircuit 2), ("dispatch_local", Dispatch.localCircuit),
+   ("fba_head", Fba.headCircuit), ("fba_order", Fba.orderCircuit), ("fba_tail", Fba.tailCircuit)]
 
 def circuitArtifact (name : String) (c : R1csCircuit) : Except String (ByteArray × String) := do
   unless Dcbor.WF (encodeR1csCircuit c) do
@@ -90,6 +94,26 @@ def instKatLines : List String :=
   [s!"inst dispatch_local {(r1csTapeCborBytesAndPin (instTape localSample.params Dispatch.localCircuit.tape)).2}",
    s!"inst dispatch_balance_2 {(r1csTapeCborBytesAndPin (instTape (balanceSample.params 2) (Dispatch.balanceCircuit 2).tape)).2}"]
 
+/-- Sample batch statements `(epoch, tick, volume, notes, digests)`: two orders at a positive
+    volume and three at none. -/
+def fbaCases : List (List Nat × Nat × Nat × List Nat × List (List Nat)) :=
+  [([7, 9], 3, 5, [0x5a5a5a5a5a5a5a5a, 18446744073709551615], [[1, 2, 3, 4, 5, 6], [7, 8, 9, 10, 11, 12]]),
+   ([2026, 18446744073709551615], 64, 0, [0, 1, 0x123456789abcdef0],
+     [[11, 12, 13, 14, 15, 16], [21, 22, 23, 24, 25, 26], [31, 32, 33, 34, 35, 36]])]
+
+def fbaStmt (epoch : List Nat) (tick volume : Nat) (notes : List Nat) (digests : List (List Nat)) :
+    Fba.FbaStmt :=
+  { orders := (notes.zip digests).zipIdx.map fun ((note, dg), slot) =>
+      { state := headerStateNat (limbPairs ([Fba.orderTag] ++ epoch ++ [slot])) 6, digest := dg, note := note }
+    tick := tick, volume := volume }
+
+/-- Pins of the sample batch tapes (`Fba.batchTape`), compared with the Rust composition of the
+    three pinned templates. -/
+def fbaKatLines : List String :=
+  fbaCases.map fun (epoch, tick, volume, notes, digests) =>
+    s!"fba {notes.length} {csv epoch} {tick} {volume} {csv notes} {csv digests.flatten} " ++
+      s!"{(r1csTapeCborBytesAndPin (Fba.batchTape (fbaStmt epoch tick volume notes digests))).2}"
+
 /-- Files (relative to `crates/dsig-dark-coord`) with contents, and report lines. -/
 def darkCircuitArtifacts :
     Except String (List (System.FilePath × ByteArray) × List String) := do
@@ -102,7 +126,7 @@ def darkCircuitArtifacts :
     report := report ++ [s!"{name}\tcbor_bytes={bytes.size}\tcbor_pin={pin}"]
     pins := pins ++ [s!"pin {name} {bytes.size} {pin}"]
   let kat := ["# Lean-computed known-answer vectors (written by `lake exe dsig-emit`; do not edit)."] ++
-    pins ++ sealKatLines ++ stateKatLines ++ paramKatLines ++ instKatLines
+    pins ++ sealKatLines ++ stateKatLines ++ paramKatLines ++ instKatLines ++ fbaKatLines
   files := files ++ [(System.FilePath.mk "tests" / "kat" / "dark_circuits.kat.txt",
     (String.join (kat.map (· ++ "\n"))).toUTF8)]
   pure (files, report)
