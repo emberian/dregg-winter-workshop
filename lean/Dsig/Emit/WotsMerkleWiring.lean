@@ -578,12 +578,12 @@ private theorem koutRowEnv_with (digest next isRoot root bit : Bool) (o : String
       rowGatesHold wotsMerkleWiringDescriptor "kout" (koutRowEnv digest next isRoot root bit) :=
   rfl
 
-private theorem bitOf_isBit (b : Bool) : IsBit (bitOf b) := by
+theorem bitOf_isBit (b : Bool) : IsBit (bitOf b) := by
   cases b
   · exact Or.inl rfl
   · exact Or.inr rfl
 
-private theorem bitOf_beq_one (b : Bool) : (bitOf b == Fp61.ofNat 1) = b := by
+theorem bitOf_beq_one (b : Bool) : (bitOf b == Fp61.ofNat 1) = b := by
   cases b <;> decide
 
 private theorem nodup_map_on {α β : Type} (f : α → β) :
@@ -598,7 +598,7 @@ private theorem nodup_map_on {α β : Type} (f : α → β) :
     have := hf x (by simp [hx]) a (by simp) hfx
     exact h.1 (this ▸ hx)
 
-private theorem termCollect_eq {d : CanonicalDescriptor} {pub w : TableAssignment}
+theorem termCollect_eq {d : CanonicalDescriptor} {pub w : TableAssignment}
     {term : EmitLinMemTerm} {t : EmitTable}
     (ht : d.tables.find? (fun t => t.name == term.table) = some t)
     (hb : ∀ r, r < 1 <<< t.logRows →
@@ -709,18 +709,18 @@ private theorem busSat_of_match {d : CanonicalDescriptor} {pub w : TableAssignme
   intro tup _
   exact decide_eq_true (hPerm.count_eq tup)
 
-private theorem colAt_pub {d : CanonicalDescriptor} {pub w : TableAssignment} {t : EmitTable}
+theorem colAt_pub {d : CanonicalDescriptor} {pub w : TableAssignment} {t : EmitTable}
     {r : Nat} {n : String} (h : t.columns.find? (fun c => c.name == n) = some (.pubCol n)) :
     evalEmitColAt (d := d) pub w t r n = pub t.name n r := by
   unfold evalEmitColAt; rw [h]
 
-private theorem colAt_com {d : CanonicalDescriptor} {pub w : TableAssignment} {t : EmitTable}
+theorem colAt_com {d : CanonicalDescriptor} {pub w : TableAssignment} {t : EmitTable}
     {r : Nat} {n : String} (h : t.columns.find? (fun c => c.name == n) = some (.committed n)) :
     evalEmitColAt (d := d) pub w t r n = w t.name n r := by
   unfold evalEmitColAt; rw [h]
 
-private theorem kinCols (logRows : Nat) : (wiringKinTable logRows).columns = (wiringKinTable 0).columns := rfl
-private theorem koutCols (logRows : Nat) : (wiringKoutTable logRows).columns = (wiringKoutTable 0).columns := rfl
+theorem kinCols (logRows : Nat) : (wiringKinTable logRows).columns = (wiringKinTable 0).columns := rfl
+theorem koutCols (logRows : Nat) : (wiringKoutTable logRows).columns = (wiringKoutTable 0).columns := rfl
 
 /-- The Boolean content of one input row: the eliminated equations give the row relation of
     `wiringKinRow_iff` for the eliminated `block` and `prev`. -/
@@ -731,7 +731,7 @@ private theorem kin_row_bool (K C S cn t a b : Bool) (hKC : ¬(K = true ∧ C = 
     (S = true → t = ((S && b) != (if C then a else if K then cn else (t != (S && b))))) := by
   revert hKC hK hC; revert K C S cn t a b; decide
 
-private theorem witness_kin (pub : TableAssignment) (tin tout : Nat → Bool) (cs ss : Nat → Nat)
+theorem witness_kin (pub : TableAssignment) (tin tout : Nat → Bool) (cs ss : Nat → Nat)
     (r : Nat) :
     elimWitness pub tin tout cs ss "kin" "bit" r = bitOf (tin r) ∧
     elimWitness pub tin tout cs ss "kin" "block" r = bitOf (elimBlock pub tin tout cs ss r) ∧
@@ -742,8 +742,8 @@ private theorem witness_kin (pub : TableAssignment) (tin tout : Nat → Bool) (c
 /-- **Completeness of the eliminated wiring equations.** If the public columns are bits, the
     active `copy` and `sponge` rows are matched one to one onto the active `digest` and `next`
     rows by their keys (`DigestCopyMatch`, `SpongeCopyMatch`), and the boundary bits satisfy the
-    eliminated equations, then some witness with exactly those boundary bits satisfies the
-    descriptor. With `compileWotsMerkleWiringDescriptor_sound` this is what a verifier that
+    eliminated equations, then the witness `elimWitness` (boundary bits `tin`/`tout`, `block`
+    and `prev` read off the matching) satisfies the descriptor. With `compileWotsMerkleWiringDescriptor_sound` this is what a verifier that
     checks only the eliminated equations on `kin.bit`/`kout.bit` proves. -/
 theorem compileWotsMerkleWiringDescriptor_complete (logRows : Nat) (pub : TableAssignment)
     (tin tout : Nat → Bool) (copySrc spongeSrc : Nat → Nat)
@@ -751,13 +751,11 @@ theorem compileWotsMerkleWiringDescriptor_complete (logRows : Nat) (pub : TableA
     (hDigest : DigestCopyMatch logRows pub copySrc)
     (hSponge : SpongeCopyMatch logRows pub spongeSrc)
     (hEqs : EliminatedWiringEqs logRows pub tin tout copySrc spongeSrc) :
-    ∃ wit : TableAssignment,
-      (∀ r, wit "kin" "bit" r = bitOf (tin r)) ∧ (∀ r, wit "kout" "bit" r = bitOf (tout r)) ∧
-      Sat (compileWotsMerkleWiringDescriptor logRows) pub wit := by
+    Sat (compileWotsMerkleWiringDescriptor logRows) pub
+      (elimWitness pub tin tout copySrc spongeSrc) := by
   let D := compileWotsMerkleWiringDescriptor logRows
   let w := elimWitness pub tin tout copySrc spongeSrc
-  refine ⟨w, fun r => (witness_kin pub tin tout copySrc spongeSrc r).1,
-    fun r => (witness_kin pub tin tout copySrc spongeSrc r).2.2.2, ?_⟩
+  show Sat D pub w
   have hFindKin : D.tables.find? (fun t => t.name == "kin") = some (wiringKinTable logRows) := by
     show [wiringKinTable logRows, wiringKoutTable logRows].find? _ = _
     simp only [List.find?]; rfl
@@ -930,16 +928,18 @@ def dupCopyPub : TableAssignment := fun tbl col r =>
   else if tbl == "kin" && r < 2 && col == "copy" then Fp61.ofNat 1
   else Fp61.ofNat 0
 
-private theorem dup_collect_length (wit : TableAssignment) (term : EmitLinMemTerm) (t : EmitTable)
-    (ht : (compileWotsMerkleWiringDescriptor 1).tables.find? (fun t => t.name == term.table) = some t)
-    (hlog : t.logRows = 1)
-    (B : Nat → Bool)
-    (hB : ∀ r, r < 2 → evalEmitExpr (evalEmitColAt (d := compileWotsMerkleWiringDescriptor 1) dupCopyPub wit t r)
-      term.multiplicity = bitOf (B r)) :
-    ∃ L, linmemTermCollect (compileWotsMerkleWiringDescriptor 1) dupCopyPub wit term = some L ∧
-      L.length = ((List.range 2).filter B).length := by
+/-- A LinMem term whose multiplicity is a 0/1 flag `B` collects one tuple per row with `B`. -/
+theorem collect_length_of_flags {logRows : Nat} (pub wit : TableAssignment) (term : EmitLinMemTerm)
+    (t : EmitTable)
+    (ht : (compileWotsMerkleWiringDescriptor logRows).tables.find? (fun t => t.name == term.table) = some t)
+    (hlog : t.logRows = logRows) (B : Nat → Bool)
+    (hB : ∀ r, r < 1 <<< logRows →
+      evalEmitExpr (evalEmitColAt (d := compileWotsMerkleWiringDescriptor logRows) pub wit t r)
+        term.multiplicity = bitOf (B r)) :
+    ∃ L, linmemTermCollect (compileWotsMerkleWiringDescriptor logRows) pub wit term = some L ∧
+      L.length = ((List.range (1 <<< logRows)).filter B).length := by
   have hb : ∀ r, r < 1 <<< t.logRows → IsBit (evalEmitExpr
-      (evalEmitColAt (d := compileWotsMerkleWiringDescriptor 1) dupCopyPub wit t r) term.multiplicity) := by
+      (evalEmitColAt (d := compileWotsMerkleWiringDescriptor logRows) pub wit t r) term.multiplicity) := by
     intro r hr; rw [hlog] at hr; rw [hB r hr]; exact bitOf_isBit _
   refine ⟨_, termCollect_eq ht hb, ?_⟩
   rw [List.length_map, hlog]
@@ -979,13 +979,13 @@ private theorem dup_collect_length (wit : TableAssignment) (term : EmitLinMemTer
       some (wiringKoutTable 1) := by
     show [wiringKinTable 1, wiringKoutTable 1].find? _ = _
     simp only [List.find?]; rfl
-  obtain ⟨Lp, hLp, hLpLen⟩ := dup_collect_length wit digestPushTerm (wiringKoutTable 1) hFindKout rfl
+  obtain ⟨Lp, hLp, hLpLen⟩ := collect_length_of_flags dupCopyPub wit digestPushTerm (wiringKoutTable 1) hFindKout rfl
     (pubFlag dupCopyPub "kout" "digest") (by
       intro r hr
       show evalEmitColAt (d := compileWotsMerkleWiringDescriptor 1) dupCopyPub wit (wiringKoutTable 1) r "digest" = _
       rw [colAt_pub (by rw [koutCols]; decide)]
       revert r; decide)
-  obtain ⟨Lq, hLq, hLqLen⟩ := dup_collect_length wit digestPopTerm (wiringKinTable 1) hFindKin rfl
+  obtain ⟨Lq, hLq, hLqLen⟩ := collect_length_of_flags dupCopyPub wit digestPopTerm (wiringKinTable 1) hFindKin rfl
     (pubFlag dupCopyPub "kin" "copy") (by
       intro r hr
       show evalEmitColAt (d := compileWotsMerkleWiringDescriptor 1) dupCopyPub wit (wiringKinTable 1) r "copy" = _
