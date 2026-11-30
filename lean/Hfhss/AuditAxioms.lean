@@ -14,6 +14,7 @@ import Hfhss.CompactMlweDistributions
 import Hfhss.WeightRandomizer
 import Hfhss.PcgSacrifice
 import Hfhss.RnsBconvBytes
+import Hfhss.RnsTruncation
 
 /-!
 # Kernel Axiom Audit (`seL4` Verification Bar)
@@ -936,3 +937,16 @@ and zero custom `axiom` declarations.
 /-- info: 'Hfhss.RnsBconvBytes.word_product_diagonals' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms Hfhss.RnsBconvBytes.word_product_diagonals
+
+-- RnsTruncation: wrap-free pair-seeded truncation over p61 * m61
+/-- info: 'Hfhss.RnsTruncation.trunc_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.RnsTruncation.trunc_sound
+
+/-- info: 'Hfhss.RnsTruncation.opening_determines' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.RnsTruncation.opening_determines
+
+/-- info: 'Hfhss.RnsTruncation.opening_stat_dist_deployed' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.RnsTruncation.opening_stat_dist_deployed
