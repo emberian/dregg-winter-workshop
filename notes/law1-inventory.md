@@ -179,3 +179,10 @@ reasons in prose and is kept in sync with them.
   constants equal that list in application order and that every output limb matches. The Rust
   constants are still derived by the XOF rather than read from Lean: two derivations bound by a
   test, not one.
+
+* **Theorem-chain item 3 (PIOP verifier soundness against `Sat`), open.** Done: the model
+  `Dsig.Piop.PiopVerifier.verify`, its differential KAT against `verify` (`PiopKat.lean`, 31
+  cases, all verdicts equal), `zerocheck_sound` for one table and the gate clause of `Sat`
+  feeding it, with teeth. Open: the whole-run composition, the GKR and bus-balance steps, the
+  bus clauses of `Sat`, `piop_sound` itself, the hiding mode. The list and the plan are in
+  `notes/piop-soundness.md` ("State and continuation").
