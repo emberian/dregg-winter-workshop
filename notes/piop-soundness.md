@@ -89,34 +89,53 @@ soundness is a separate theorem, and the composition is a corollary.
   deferred columns) gives `zerocheck_sound`'s hypothesis. `FpHom` holds for `ext5Base` and `id`.
 - `Dsig.Piop.PiopSoundTeeth`: hypotheses inhabited on a toy descriptor (honest run accepts,
   bad column satisfies `hbad`), the final-check tooth, and the claims tooth.
+- `Dsig.Piop.PiopSoundRun` (item 1, done): every phase on the interactive channel consumes a
+  static number of challenges and messages and keeps `pre ++ rest` fixed (`Adv`, `zcC`/`zcM`,
+  `gkrC`/`gkrM`, `mapM'_adv`, `mapM'_mid`); `numChallenges d = 2 + Σ_zc (1 + 2n) + Σ_gkr gkrC`.
+  `runGood_zc` places the zerocheck of `ti` at offset `2 + Σ_{l1} zcC`; `count_middle` bounds a
+  middle segment. `verify_gate_sound`: a gate nonzero on a row of `C` bounds the runs of
+  `verify` that accept with all claims holding on `C` by `(G - 1) + n + n · deg` of `|S|`
+  (`· |S| ≤ … · |S|^numChallenges d`); `verify_gate_sound_of_not_polyGateSat` from `Sat`'s gate
+  clause (no deferred columns).
+- `Dsig.Piop.PiopSoundGkr` (item 2, done for one table): the tree `up`/`upN` (node `x` from
+  children `2x`, `2x + 1`, cleared fraction addition `comb`), `trueCl`; `cubeSum_layerTerms`,
+  `evalMle_layerTerms`, `line_valsAll`, `batch_count` (`2K - 1`), `line_count` (`1`);
+  `gkrLayers_sound` (`Σ_{m'} (2K + 3m')`); `clOf_leaf` (affine terms); `gkrAcc_layers`;
+  `gkrV_sound`: if the roots of the top message differ from `trueRoots` of the true leaves
+  (`leafTab`: numerator and `alpha - Σ beta^j tuple_j` on rows of `C`), the accepting runs with
+  claims holding are at most `1 + Σ_{m=1}^{n-1} (2K + 3m)` of `|S|` over the table's `gkrC`
+  challenges, any prover, any prefix. Hypotheses `1 ≤ n` and `TermAffine` (validateDescriptor).
+- `Dsig.Piop.PiopSoundBus` (item 3, the counting half): `upN_frac`, `fracFold_frac` (balance on
+  true roots = no pole and `Σ w / (alpha - c) = 0`), `frac_distinct_count`, `regroup`,
+  `logup_count`: rows of one arity `A` with some tuple of nonzero total weight give at most
+  `(M (A - 1) + M - 1) · |S|` pairs `(alpha, beta)` with the balance event.
 
 ### Open, in order
 
-1. **Whole-run composition of `zerocheck_sound`.** Needed: each interactive phase consumes a
-   static number of challenges (`draw` 1, `drawN n` n, `sumcheckV` rounds, `readEvals` 0,
-   `zerocheckV` `1 + 2n`, `gkrLayers`/`gkrV` `1 + Σ_{m=1}^{n-1} (m + 2)`, `mapM'` the sum) and
-   keeps `pre ++ rest` fixed, so the zerocheck of `ti` starts at `pre = u.take o_ti` with
-   `o_ti = 2 + Σ_{zc tables before ti} (1 + 2 n)`; the message index there is any value, which
-   `zerocheck_sound` already allows. Then a count lemma for a predicate on the middle segment
-   whose value depends on the suffix only through `more` (sum over suffixes, each bounded by
-   `zerocheck_sound` with that `more`). Result: the gate clause of `piop_sound`.
-2. **`logup_gkr_sound`.** Per layer `m`: `lambda` batching (`2K - 1` roots), the degree-3
-   sum-check on `m` variables (`3m`, terms `eq · p q` products, `sumcheck_sound_terms_rust`),
-   the line at `mu` (1 root); the top `mu_0` (1). The leaf check needs the extension of an
-   affine expression of columns to be the affine expression of the extensions (the loader and
-   `validateDescriptor` force degree `≤ 1`). Per table: `1 + Σ_{m=1}^{n-1} (2K + 3m)`.
-3. **`bus_balance_sound` and the bus clauses of `Sat`.** The tree root of a term is its
-   fractional sum (cleared: `Q = Π q`, `P = Q Σ p/q`). For a bus whose per-tuple weights are
-   not all zero: `beta` collisions of the compressed tuple, at most `N (arity - 1)` over the
-   bus's `N` rows; then `Σ_c w_c Π_{c' ≠ c} (alpha - c')` is a nonzero polynomial of degree
-   `< N` (the `polySkip` machinery of `TwistNodes`), at most `N - 1` roots. Sat: LogUp and
-   Before need the per-tuple sums (`tupleWeightSum`) and selector booleanity (from the gates,
-   `isUnitNumerator`); LinMem needs the counts below `p` (`64 · 2^24 < p`).
-4. **`piop_sound`.** `¬ Sat d pub C` splits into a failing gate (item 1) or, all gates holding,
-   a failing bus (items 2 and 3, the bus's tables' GKRs plus `alpha`/`beta`). Numerator: the
-   maximum over the cases, at most
+1. **Whole-run GKR placement.** As `runGood_zc` for the second `mapM'`: the GKR of `ti` with
+   `gkrTables d = l1 ++ ti :: l2` runs at offset `2 + Σ_zc zcC + Σ_{l1} gkrC`, with `alpha`,
+   `beta` the first two challenges; an accepting run gives `GkrAcc` there (`ClaimsOk` on the
+   sub-list of claims). Then `count_middle` with `gkrV_sound` gives, per table, "roots false"
+   bounded.
+2. **Balance on true roots.** If every GKR table's top message has true roots, `rootOf bi k` is
+   `upN (leafTab (bi, k)) n 0` (the term's table is in `gkrTables` when it exists), so the
+   balance passing gives `BalEvent` on the bus's rows `(num(x), tuple(x))` over its terms
+   (`upN_frac`, `fracFold_frac`). `logup_count` is over the first two challenges, which needs
+   the event as a predicate on `u.take 2` (the other challenges only enter through the GKRs).
+3. **The bus clauses of `Sat`.** `tupleW` of the ι-embedded rows nonzero from a failing
+   `logupPullSat` / `beforeBoundSat` per-tuple check (`tupleWeightSum src τ ≠ tupleWeightSum
+   tgt τ`, the target numerator is `neg mult`), or `linmemBusSat` (push and pop counts differ;
+   below `p` since `64 · 2^24 < p`); selector/multiplicity booleanity from the gates
+   (`isUnitNumerator`, so the case "all gates hold"); arity equal across a bus
+   (validateDescriptor); `ι` injective so an `Fp61` sum nonzero stays nonzero.
+4. **`piop_sound`.** `¬ Sat` splits into a failing gate (`verify_gate_sound_of_not_polyGateSat`)
+   or, gates holding, a failing bus: union of the bus's tables' `gkrV_sound` bounds and
+   `logup_count`. Numerator, the maximum of
    `max_ti (G_ti - 1 + n_ti + n_ti deg_ti)` and
-   `max_b (N_b (arity_b - 1) + N_b - 1 + Σ_{ti in b} (1 + Σ_{m<n_ti} (2 K_ti + 3m)))`.
+   `max_b (N_b (A_b - 1) + N_b - 1 + Σ_{ti in b} (1 + Σ_{m=1}^{n_ti - 1} (2 K_ti + 3m)))`,
+   `N_b` the bus's rows (`Σ_{terms} 2^n`). Also the validation interface: lemmas from
+   `validateDescriptor d = .ok ()` to `hN`, `haff`, `hdeg`, equal arity and booleanity, so the
+   final statement takes one admissibility hypothesis.
 5. **Hiding mode** (`verify_zk`): not started.
 6. **Teeth for items 2 and 3**: a verifier without the GKR leaf check, and one without the
    balance check, each with a concrete accepting run on an unsatisfying `C`.

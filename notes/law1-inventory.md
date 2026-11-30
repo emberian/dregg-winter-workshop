@@ -183,6 +183,8 @@ reasons in prose and is kept in sync with them.
 * **Theorem-chain item 3 (PIOP verifier soundness against `Sat`), open.** Done: the model
   `Dsig.Piop.PiopVerifier.verify`, its differential KAT against `verify` (`PiopKat.lean`, 31
   cases, all verdicts equal), `zerocheck_sound` for one table and the gate clause of `Sat`
-  feeding it, with teeth. Open: the whole-run composition, the GKR and bus-balance steps, the
-  bus clauses of `Sat`, `piop_sound` itself, the hiding mode. The list and the plan are in
+  feeding it, with teeth; the gate clause over the whole run (`verify_gate_sound`), one table's
+  GKR (`gkrV_sound`), and the LogUp count of the balance check (`logup_count`). Open: placing
+  the GKRs in the run, balance on true roots, the bus clauses of `Sat`, `piop_sound` itself,
+  the hiding mode, teeth for the GKR leaf and balance checks. The list and the plan are in
   `notes/piop-soundness.md` ("State and continuation").
