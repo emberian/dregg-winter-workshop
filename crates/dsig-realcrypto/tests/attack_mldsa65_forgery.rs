@@ -1,14 +1,12 @@
-//! Attack: a full ML-DSA-65 forgery that `MlDsaCircuit::verify` accepts.
+//! Tooth (formerly an attack): a keyless ML-DSA-65 forgery that `MlDsaCircuit::verify` used to
+//! accept.
 //!
-//! `verify` runs `dsig_piop::verify_zk` for `Sat` of the pinned `mldsa65_verify` descriptor.
-//! `Dsig.Emit.MlDsa.mlDsa65_sound_witness` needs one more hypothesis, `hkeccak` (each `kout`
-//! instance is Keccak-f[1600] of its `kin` instance), which no verifier in the tree checks; it is
-//! returned as `KeccakPending`. This test builds a forger that uses no secret key and no
-//! signature: for a message the key never signed it takes `z = 0`, `h = 0` and Keccak outputs of
-//! its own choosing, so `c_tilde` and the challenge `c` are whatever it likes. The PIOP accepts.
-//! The signature read off the witness is rejected by FIPS 204 verification. The forgery stands
-//! against any caller that treats `Ok(_)` from `verify` as acceptance without discharging the
-//! returned obligation.
+//! The forger uses no secret key and no signature: for a message the key never signed it takes
+//! `z = 0`, `h = 0` and Keccak outputs of its own choosing, so `c_tilde` and the challenge `c` are
+//! whatever it likes. Against the descriptor without Keccak tables this assignment satisfied every
+//! constraint and `verify_zk` accepted its proof, leaving the Keccak relation as an obligation no
+//! verifier discharged. The pinned descriptor computes the permutations in its `kf` tables, so the
+//! forged outputs break the `kf_wout` link and the proof is rejected.
 
 use dsig_field::keccak::{State, keccak_f};
 use dsig_field::rng::XofRng;
@@ -43,7 +41,7 @@ fn ctilde_of(kout6: &State) -> [u8; CTILDE_BYTES] {
 }
 
 #[test]
-fn forged_signature_on_unsigned_message_is_accepted_by_verify() {
+fn tooth_forged_signature_on_unsigned_message_is_rejected() {
     let pk = kat_pk();
     let msg = b"this message was never signed by the holder of this key";
     let ctx = b"";
@@ -54,8 +52,8 @@ fn forged_signature_on_unsigned_message_is_accepted_by_verify() {
     let c = MlDsaCircuit::get();
     let a = c.assign(&st, &ch);
     assert!(a.closes, "the forged assignment fits every decomposition");
-    assert_eq!(c.violations(&a), Vec::<String>::new(), "the forged assignment satisfies the descriptor");
     assert!(!a.keccak_holds(), "the forged Keccak outputs are not Keccak-f of their inputs");
+    assert_eq!(c.violations(&a), ["bus/kf_wout"], "only the Keccak tables refuse the forgery");
 
     // Two readings of `c_tilde`: the claimed output `kout[6]` that the circuit compares and
     // SampleInBall reads, and `ctildeOf` of `mlDsa65_sound_witness`, the first 48 bytes of
@@ -75,14 +73,16 @@ fn forged_signature_on_unsigned_message_is_accepted_by_verify() {
     assert_ne!(ctilde_of(&kin6), ctilde_of(&ch.kout[PERMS - 2]), "the two readings differ without hkeccak");
 
     let proof = c.prove_assignment(&a, &mut XofRng::from_seed([0x5a; 32]));
-    let pending = c.verify(&st, &proof).expect("verify_zk accepts the forgery").into_obligations();
-    assert_eq!(pending.len(), 1, "only the undischarged mldsa_perm obligation stands between the proof and acceptance");
+    assert_eq!(
+        c.verify(&st, &proof),
+        Err(VerifyError::Proof(dsig_piop::ZkVerifyError::ChannelBalance)),
+        "the proof of the forged assignment is rejected"
+    );
 }
 
-/// The same forger, two different `c_tilde`: the forged signature is not even unique, so nothing
-/// about the accepted proof is tied to a value the public key determines.
+/// The same forger with other `c_tilde`: each forged assignment is refused by the same link.
 #[test]
-fn forged_assignment_is_free_in_ctilde() {
+fn tooth_forged_assignments_break_the_keccak_link() {
     let pk = kat_pk();
     let m_prime = format_message(b"another unsigned message", b"").expect("context length");
     let st = Statement::for_message(&pk, &m_prime).expect("public key");
@@ -90,6 +90,6 @@ fn forged_assignment_is_free_in_ctilde() {
     for seed in [1u8, 2, 3] {
         let a = c.assign(&st, &forged_choices(seed));
         assert!(a.closes, "seed {seed}");
-        assert_eq!(c.violations(&a), Vec::<String>::new(), "seed {seed}");
+        assert_eq!(c.violations(&a), ["bus/kf_wout"], "seed {seed}");
     }
 }
