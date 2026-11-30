@@ -122,17 +122,17 @@ pub enum Layout {
 }
 
 /// This custodian's share of `X Y` from replicated `X` (`m x k`) and `Y` (layout as given), plus a zero sharing:
-/// `x'_p (y'_p + y'_{p+1}) + x'_{p+1} y'_p`. `class` names the suite's deviation that adds `delta` to the first
-/// entry before authentication.
+/// `x'_p (y'_p + y'_{p+1}) + x'_{p+1} y'_p`. `class` names the suite's deviation that adds `delta` to entry `at`
+/// before authentication.
 #[allow(clippy::too_many_arguments)]
-pub fn local_product(p: &mut Party, seeds: &mut RepSeeds, x: &Rep, y: &Rep, layout: Layout, m: usize, k: usize, n: usize, class: &str, delta: u64) -> Vec<u64> {
+pub fn local_product(p: &mut Party, seeds: &mut RepSeeds, x: &Rep, y: &Rep, layout: Layout, m: usize, k: usize, n: usize, class: &str, delta: u64, at: usize) -> Vec<u64> {
     let z = match layout {
         Layout::Rows => gemm2_nn(&x.own, &y.sum, &x.next, &y.own, m, k, n),
         Layout::Transposed => super::mpc::rss::gemm2_nt(&x.own, &y.sum, &x.next, &y.own, m, k, n),
     };
     let mut z = vadd(&z, &seeds.zero("rep/z", m * n));
     if p.fire(class) {
-        z[0] = fp61_add(z[0], delta);
+        z[at] = fp61_add(z[at], delta);
     }
     z
 }

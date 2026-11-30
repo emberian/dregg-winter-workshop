@@ -103,16 +103,25 @@ pub fn softplus(x: f64) -> f64 {
 /// What a deviation of the GDN suite adds, at the scale of the element it hits (visible, inside every gate's range).
 pub fn tamper_delta(class: &str) -> u64 {
     match class {
+        // a state entry at 2^FS: +16
+        "gdn_setup_forward" | "gdn_state_forward" => 1 << (FS + 4),
+        // an S_0^T k or S_0^T q row entry at 2^FV, or a scaled delta' row entry: +64
+        "gdn_row_forward" | "gdn_update_forward" => 1 << (FV + 6),
+        // an inner product k_r . k_j at 2^(2 FK): +1/4
+        "gdn_inner_local" => 1 << (2 * FK - 2),
+        // a weighted-sum entry (u or o) at 2^(FA + FV): +4
+        "gdn_sum_local" | "gdn_out_local" => 1 << (FA + FV + 2),
         // a k or q entry at 2^FK: +1/4
         "gdn_key_forward" => 1 << (FK - 2),
         // a state product entry at 2^(FK + FS): +64, scaled down by the token's decay E_j[0] before it reaches u
         "gdn_state_local" => 1 << (FK + FS + 6),
         // a coefficient at 2^FA: +1/4
-        "gdn_coef_forward" => 1 << (FA - 2),
+        "gdn_coef_forward" | "gdn_coef_forward_o" => 1 << (FA - 2),
         // a delta entry at 2^FV: +1
         "gdn_delta_forward" => 1 << FV,
         // a state-update entry at 2^(FK + FV): +128 (the size of the state bound 2^SB; it reaches o through q only)
-        _ => 1 << (FK + FV + 7),
+        "gdn_update_local" => 1 << (FK + FV + 7),
+        _ => panic!("gdn tamper_delta: no delta for class {class}"),
     }
 }
 
@@ -157,7 +166,7 @@ pub fn custodian(p: &mut Party, seeds: &mut RepSeeds, sh: &GdnShape, inp: &[u64]
     // setup: the state S_0 (H x d_k x d_v at 2^FS), authenticated and replicated
     p.net.set_stage("gdn_setup");
     let s0_all = p.auth3(&inp[..h * dk * dv]);
-    let s0_rep_all = replicate(p, seeds, &s0_all, "gdn_setup_forward", 0);
+    let s0_rep_all = replicate(p, seeds, &s0_all, "gdn_setup_forward", tamper_delta("gdn_setup_forward"));
     let mut s0: Vec<Au> = (0..h).map(|i| s0_all.range(i * dk * dv..(i + 1) * dk * dv)).collect();
     let mut s0_rep: Vec<Rep> = (0..h).map(|i| s0_rep_all.range(i * dk * dv..(i + 1) * dk * dv)).collect();
     p.flush();
@@ -196,8 +205,8 @@ pub fn custodian(p: &mut Party, seeds: &mut RepSeeds, sh: &GdnShape, inp: &[u64]
         let mut chk_a = ProdCheck::new(p, "gdn/a");
         let mut zl = Vec::new();
         for i in 0..h {
-            zl.extend(local_product(p, seeds, &kq_rep[i], &s0_rep[i], Layout::Rows, 2, dk, dv, "gdn_state_local", tamper_delta("gdn_state_local")));
-            zl.extend(local_product(p, seeds, &kq_rep[i], &chunks[i].k_rep, Layout::Transposed, 2, dk, j, "gdn_inner_local", tamper_delta("gdn_state_local")));
+            zl.extend(local_product(p, seeds, &kq_rep[i], &s0_rep[i], Layout::Rows, 2, dk, dv, "gdn_state_local", tamper_delta("gdn_state_local"), 0));
+            zl.extend(local_product(p, seeds, &kq_rep[i], &chunks[i].k_rep, Layout::Transposed, 2, dk, j, "gdn_inner_local", tamper_delta("gdn_inner_local"), j));
         }
         let za = p.auth3(&zl);
         let per = 2 * dv + 2 * j;
@@ -239,7 +248,7 @@ pub fn custodian(p: &mut Party, seeds: &mut RepSeeds, sh: &GdnShape, inp: &[u64]
             c_o.push(cat(&[&e0, &pr.range(j - 1..2 * (j - 1)), &g.range(i * 2 * j + 2 * j - 1..i * 2 * j + 2 * j)]));
         }
         // rows: replicate y = [S_0^T k; S_0^T q] per head
-        let y_rep_all = replicate(p, seeds, &y, "gdn_row_forward", 0);
+        let y_rep_all = replicate(p, seeds, &y, "gdn_row_forward", tamper_delta("gdn_row_forward"));
         // u_j = c_u . [y_k; delta_1..delta_{j-1}]
         let mut chk_u = ProdCheck::new(p, "gdn/u");
         let cu_all = cat(&c_u.iter().collect::<Vec<_>>());
@@ -250,7 +259,7 @@ pub fn custodian(p: &mut Party, seeds: &mut RepSeeds, sh: &GdnShape, inp: &[u64]
             let mut rows = y_rep_all.range(i * 2 * dv..i * 2 * dv + dv);
             rows.extend(&chunks[i].d_rep);
             mu_au.push(cat(&[&y.range(i * 2 * dv..i * 2 * dv + dv), &chunks[i].d_au]));
-            zl.extend(local_product(p, seeds, &cu_rep_all.range(i * j..(i + 1) * j), &rows, Layout::Rows, 1, j, dv, "gdn_sum_local", tamper_delta("gdn_state_local")));
+            zl.extend(local_product(p, seeds, &cu_rep_all.range(i * j..(i + 1) * j), &rows, Layout::Rows, 1, j, dv, "gdn_sum_local", tamper_delta("gdn_sum_local"), 0));
         }
         let zu = p.auth3(&zl);
         for i in 0..h {
@@ -272,14 +281,14 @@ pub fn custodian(p: &mut Party, seeds: &mut RepSeeds, sh: &GdnShape, inp: &[u64]
         // o_j = c_o . [y_q; delta_1..delta_j]
         let mut chk_o = ProdCheck::new(p, "gdn/o");
         let co_all = cat(&c_o.iter().collect::<Vec<_>>());
-        let co_rep_all = replicate(p, seeds, &co_all, "gdn_coef_forward_o", tamper_delta("gdn_coef_forward"));
+        let co_rep_all = replicate(p, seeds, &co_all, "gdn_coef_forward_o", tamper_delta("gdn_coef_forward_o"));
         let mut mo_au: Vec<Au> = Vec::new();
         let mut zl = Vec::new();
         for i in 0..h {
             let mut rows = y_rep_all.range(i * 2 * dv + dv..(i + 1) * 2 * dv);
             rows.extend(&chunks[i].d_rep);
             mo_au.push(cat(&[&y.range(i * 2 * dv + dv..(i + 1) * 2 * dv), &chunks[i].d_au]));
-            zl.extend(local_product(p, seeds, &co_rep_all.range(i * (j + 1)..(i + 1) * (j + 1)), &rows, Layout::Rows, 1, j + 1, dv, "gdn_out_local", tamper_delta("gdn_state_local")));
+            zl.extend(local_product(p, seeds, &co_rep_all.range(i * (j + 1)..(i + 1) * (j + 1)), &rows, Layout::Rows, 1, j + 1, dv, "gdn_out_local", tamper_delta("gdn_out_local"), 0));
         }
         let zo = p.auth3(&zl);
         for i in 0..h {
@@ -305,14 +314,14 @@ pub fn custodian(p: &mut Party, seeds: &mut RepSeeds, sh: &GdnShape, inp: &[u64]
             // delta'_r = w_r delta_r (H C rows of d_v)
             let dw = p.mul_rows(&dall, &wv, dv);
             let dw = tv(p, &dw, FA + FV + RB + 1, FA);
-            let dw_rep_all = replicate(p, seeds, &dw, "gdn_update_forward", 0);
+            let dw_rep_all = replicate(p, seeds, &dw, "gdn_update_forward", tamper_delta("gdn_update_forward"));
             let mut chk_s = ProdCheck::new(p, "gdn/s");
             let kt_au: Vec<Au> = (0..h).map(|i| au_transpose(&chunks[i].k_au, c, dk)).collect();
             let dw_au: Vec<Au> = (0..h).map(|i| dw.range(i * c * dv..(i + 1) * c * dv)).collect();
             let mut zl = Vec::new();
             for i in 0..h {
                 let kt_rep = chunks[i].k_rep.transpose(c, dk);
-                zl.extend(local_product(p, seeds, &kt_rep, &dw_rep_all.range(i * c * dv..(i + 1) * c * dv), Layout::Rows, dk, c, dv, "gdn_update_local", tamper_delta("gdn_update_local")));
+                zl.extend(local_product(p, seeds, &kt_rep, &dw_rep_all.range(i * c * dv..(i + 1) * c * dv), Layout::Rows, dk, c, dv, "gdn_update_local", tamper_delta("gdn_update_local"), 0));
             }
             let zs = p.auth3(&zl);
             for i in 0..h {
@@ -329,7 +338,7 @@ pub fn custodian(p: &mut Party, seeds: &mut RepSeeds, sh: &GdnShape, inp: &[u64]
             let kd = zs.lin(|x| x.iter().map(|&a| fp61_mul(a, lift)).collect());
             let raw = Au { v: vadd(&gs0.v, &kd.v), m: vadd(&gs0.m, &kd.m) };
             let s_new = tv(p, &raw, FA + FS + SB + 1, FA);
-            let s_rep_all = replicate(p, seeds, &s_new, "gdn_state_forward", 0);
+            let s_rep_all = replicate(p, seeds, &s_new, "gdn_state_forward", tamper_delta("gdn_state_forward"));
             s0 = (0..h).map(|i| s_new.range(i * dk * dv..(i + 1) * dk * dv)).collect();
             s0_rep = (0..h).map(|i| s_rep_all.range(i * dk * dv..(i + 1) * dk * dv)).collect();
             for ch in chunks.iter_mut() {
@@ -350,6 +359,7 @@ pub fn custodian(p: &mut Party, seeds: &mut RepSeeds, sh: &GdnShape, inp: &[u64]
 /// `k`, `q`, `v`, `a`, `b`; and the `f64` reference outputs of the recurrence from those integers.
 pub struct GdnData {
     pub flat: Vec<i64>,
+    pub max_v: f64,
     pub reference: Vec<f64>,
     pub max_state: f64,
     pub max_row: f64,
@@ -444,7 +454,8 @@ pub fn draw(sh: &GdnShape, seed: &[u8; 32], warm: usize) -> GdnData {
         let bf: Vec<f64> = bq.iter().map(|&y| back(y, FG)).collect();
         reference.extend(stepf(&mut st, &kq, &qq, &vq, &af, &bf, &mut max_state, &mut max_row));
     }
-    GdnData { flat, reference, max_state, max_row }
+    let max_v = flat[h * dk * dv..].chunks(sh.tok_len()).flat_map(|t| t[2 * h * dk..2 * h * dk + h * dv].iter()).fold(0.0f64, |m, &x| m.max(back(x, FV).abs()));
+    GdnData { flat, max_v, reference, max_state, max_row }
 }
 
 pub struct GdnRun {
@@ -458,8 +469,8 @@ pub struct GdnRun {
 
 pub fn run(sh: &GdnShape, threads: usize, tamper: Option<(&str, usize)>, weaken: Option<&str>) -> Result<GdnRun, String> {
     let data = draw(sh, &urandom32(), 48);
-    if data.max_state >= 2f64.powi(SB as i32) || data.max_row >= 2f64.powi(RB as i32) {
-        return Err(format!("client: state {:.3} or rows {:.3} outside the public bounds 2^{SB}, 2^{RB}", data.max_state, data.max_row));
+    if data.max_v >= 2f64.powi(VB as i32) || data.max_state >= 2f64.powi(SB as i32) || data.max_row >= 2f64.powi(RB as i32) {
+        return Err(format!("client: v {:.3}, state {:.3} or rows {:.3} outside the public bounds 2^{VB}, 2^{SB}, 2^{RB}", data.max_v, data.max_state, data.max_row));
     }
     let (o, client_mac_ok, stats, online_ms) = run_procs(&sh.args(), &data.flat, sh.steps * sh.heads * sh.dv, "gdn_o", threads, tamper, weaken)?;
     let of: Vec<f64> = o.iter().map(|&x| fp_signed(x) as f64 / 2f64.powi(FV as i32)).collect();
@@ -473,10 +484,18 @@ pub fn run(sh: &GdnShape, threads: usize, tamper: Option<(&str, usize)>, weaken:
 }
 
 /// GDN deviation classes: (tamper class, deviating custodian, what it does).
-pub const CLASSES: [(&str, usize, &str); 5] = [
+pub const CLASSES: [(&str, usize, &str); 13] = [
+    ("gdn_setup_forward", 0, "forwards its re-randomized share of the initial state with 16 added to one entry"),
     ("gdn_key_forward", 1, "forwards its re-randomized share of [k; q] with 1/4 added to one entry"),
     ("gdn_state_local", 2, "adds 64 to one entry of its local [k; q] S_0 product before authenticating it"),
+    ("gdn_inner_local", 0, "adds 1/4 to q_j . k_1 in its local [k; q] K_c^T product before authenticating it"),
+    ("gdn_row_forward", 1, "forwards its re-randomized share of the rows [S_0^T k; S_0^T q] with 64 added to one entry"),
     ("gdn_coef_forward", 0, "forwards its re-randomized share of the u coefficients with 1/4 added to one entry"),
+    ("gdn_sum_local", 2, "adds 4 to one entry of its local u product before authenticating it"),
     ("gdn_delta_forward", 1, "forwards its re-randomized share of delta_j with 1 added to one entry"),
+    ("gdn_coef_forward_o", 2, "forwards its re-randomized share of the o coefficients with 1/4 added to one entry"),
+    ("gdn_out_local", 0, "adds 4 to one entry of its local o product before authenticating it"),
+    ("gdn_update_forward", 1, "forwards its re-randomized share of the chunk-end rows w_r delta_r with 64 added to one entry"),
     ("gdn_update_local", 2, "adds 128 to one entry of its local chunk-end K^T delta' product before authenticating it"),
+    ("gdn_state_forward", 0, "forwards its re-randomized share of the new state with 16 added to one entry (caught when the next chunk uses it)"),
 ];
