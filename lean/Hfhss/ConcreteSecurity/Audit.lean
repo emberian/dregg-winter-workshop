@@ -817,11 +817,11 @@ cost model aroraGeMonomials: Arora-Ge linearisation: C(n + D, D) monomials, as m
    statement: ¬Guess.lsum (Guess.wt [3]) (List.replicate 5 [0]) * 2 ≤ (List.replicate 5 [0]).length * (2 * 2) + (Guess.sq [3]).sum ^ 1
    rests on: cost models [none]; model assumptions [none]; axioms [propext]
 == tooth_hybrid_rejects_above
-   statement: hybridOKFast Shipped.planes6.params spikeClassical 0 1484 10 Shipped.planes6.weights 509 2359 460 Shipped.planes6.classical.blocks = false
-   rests on: cost models [none]; model assumptions [none]; axioms [none]
+   statement: hybridOK Shipped.planes6.params spikeClassical 0 1484 10 Shipped.planes6.weights 509 2359 460 Shipped.planes6.classical.blocks = false
+   rests on: cost models [none]; model assumptions [none]; axioms [propext, Quot.sound]
 == tooth_hybrid_needs_tail
-   statement: hybridOKFast Shipped.planes6.params spikeClassical 0 1483 10 Shipped.planes6.weights 508 2359 460 Shipped.planes6.classical.blocks.dropLast = false
-   rests on: cost models [none]; model assumptions [none]; axioms [none]
+   statement: hybridOK Shipped.planes6.params spikeClassical 0 1483 10 Shipped.planes6.weights 508 2359 460 Shipped.planes6.classical.blocks.dropLast = false
+   rests on: cost models [none]; model assumptions [none]; axioms [propext]
 == tooth_primal_rejects_at_bound
    statement: primalExcluded Shipped.planes6.params false 518 = false
    rests on: cost models [none]; model assumptions [none]; axioms [none]
