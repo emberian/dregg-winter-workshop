@@ -152,7 +152,7 @@ pub fn leaf_blocks(l: usize) -> usize {
 }
 
 #[inline(always)]
-fn ctr_block(seed: &[u8; 16], i: usize) -> [u8; 16] {
+pub(crate) fn ctr_block(seed: &[u8; 16], i: usize) -> [u8; 16] {
     let mut b = *seed;
     let c = (i as u32).to_le_bytes();
     for j in 0..4 {

@@ -104,3 +104,30 @@ fn rejects_tampered_write_share_in_high_half_only() {
     c.parties[0].ram.mem.a[63] ^= 1 << 63; // P0's copy of X_1
     assert_eq!(c.check_replicas(), Err(RamError::ReplicaMismatch { component: 1 }));
 }
+
+/// The same reads, adds and writes with the custodians generating every DPF pair themselves.
+#[test]
+fn dealer_free_preprocessing_reads_adds_and_writes() {
+    let (n_bits, w) = (7, 2);
+    let mut c = Cluster::new(n_bits, w, ScanConfig { sub_depth: 1, threads: 2 }, 17);
+    c.dealer_free = true;
+    let mut plain = random_memory(n_bits, w, 4);
+    c.load(&plain);
+    let idx = [0u64, 127, 64, 64, 3];
+    let got = c.read_batch(&idx).unwrap();
+    for (k, &i) in idx.iter().enumerate() {
+        assert_eq!(got[k], plain[i as usize * w..(i as usize + 1) * w]);
+    }
+    let delta: Vec<Vec<u64>> = (0..3u64).map(|k| vec![mix(k + 50), k]).collect();
+    c.add_batch(&[9, 9, 100], &delta).unwrap();
+    for (k, i) in [9usize, 9, 100].into_iter().enumerate() {
+        for j in 0..w {
+            plain[i * w + j] = plain[i * w + j].wrapping_add(delta[k][j]);
+        }
+    }
+    c.write(5, &[7, 8]).unwrap();
+    plain[10..12].copy_from_slice(&[7, 8]);
+    assert_eq!(c.open_memory().unwrap(), plain);
+    assert_eq!(c.dealer_bytes, [0, 0, 0], "no dealer traffic");
+    c.check_replicas().unwrap();
+}
