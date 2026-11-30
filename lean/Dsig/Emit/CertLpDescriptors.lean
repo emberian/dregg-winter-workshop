@@ -184,6 +184,91 @@ def compileFarkasDescriptor (logRows vars logRange : Nat) : CanonicalDescriptor 
       js.map (fun j => windowBound s!"a{j}_range" "row" s!"a{j}" half s!"m_a{j}")
     keccakCalls := [] }
 
+/-! ## `lp_bound`: a lower bound on a linear objective over a committed right-hand side
+
+`compileLpBoundDescriptor logRows vars logRange` proves `L < c · x` for every rational `x` with
+`A x ≤ b`, where the constraint matrix `A` (`2^logRows` rows over `vars` variables), the
+objective `c` and the claimed bound `L` are public and the right-hand side `b` is committed.
+The certificate is a Farkas combination of `{A x ≤ b, c · x ≤ L}`: committed multipliers `y ≥ 0`
+for the rows and `y0 ≥ 1` for the objective row, with `yᵀA + y0 c = 0` and `yᵀb + y0 L < 0`.
+Padding rows are `0 ≤ b` with `y = 0`.
+
+Use: in a dispatch problem the network (`A`) and the cost (`c`) are public, the loads and limits
+(`b`) are private, and the claim is that every dispatch meeting them costs more than `L`.
+
+Layout:
+* table `row` (`2^logRows` rows): public `a{j}`, committed `b`, `y`, and the running sums
+  `s{j}, sb` (before the row) and `t{j}, tb` (after it), gates `t_j = s_j + y · a_j`,
+  `tb = sb + y · b` as in `farkas`.
+* table `bnd` (two rows): row `0` holds the public objective `c{j}`, the claim `L` (column
+  `claim`) and the committed objective multiplier `y0`, with gates `o_j = y0 · c_j`,
+  `ob = y0 · L`; row `1` holds the final bound sum `fb`. The public columns of row `1` are
+  padding.
+* bus `lp_sum` pushes `(0, o, ob)` from `bnd` row `0`, `(i + 1, t, tb)` from each row, pops
+  `(i, s, sb)` from each row and `(2^logRows, 0, …, 0, fb)` from `bnd` row `1`; so
+  `Σ_i y_i a_j[i] + y0 c_j = 0` for every `j` and `Σ_i y_i b[i] + y0 L = fb` in the field.
+
+Checks: `y_range` (`0 ≤ y < 2^logRange`), `y0_range` (`1 ≤ y0 ≤ 2^logRange`, row `0` of `bnd`),
+windows `[-half, half)` on `a{j}`, `b`, `c{j}`, `claim`, and `fb_negative`.
+
+Side conditions as for `farkas`: `1 ≤ vars ≤ 62`, `logRows + 2 · logRange ≤ 60`. -/
+def compileLpBoundDescriptor (logRows vars logRange : Nat) : CanonicalDescriptor :=
+  let T := 1 <<< logRows
+  let half := rangeHalf logRange
+  let js := List.range vars
+  let zeros : List EmitExpr := js.map fun _ => .const 0
+  { tables := [
+      { name := "row"
+        logRows := logRows
+        columns := [.preprocessedIndex "i", .committed "b", .committed "y", .committed "sb",
+          .committed "tb"] ++ js.map (fun j => .pubCol s!"a{j}") ++
+          js.map (fun j => .committed s!"s{j}") ++ js.map (fun j => .committed s!"t{j}") },
+      { name := "bnd"
+        logRows := 1
+        columns := [.preprocessedValues "pos" [0, T], .preprocessedValues "push" [1, 0],
+          .preprocessedValues "pop" [0, 1], .pubCol "claim", .committed "y0", .committed "ob",
+          .committed "fb"] ++ js.map (fun j => .pubCol s!"c{j}") ++
+          js.map (fun j => .committed s!"o{j}") },
+      { name := "rng"
+        logRows := logRange
+        columns := [.preprocessedIndex "v", .committed "m_y", .committed "m_b", .committed "m_fb",
+          .committed "m_y0", .committed "m_claim"] ++ js.map (fun j => .committed s!"m_a{j}") ++
+          js.map (fun j => .committed s!"m_c{j}") }
+    ]
+    polyGates :=
+      js.map (fun j =>
+        { name := s!"acc{j}", table := "row",
+          expr := .sub (.col s!"t{j}") (.add [.col s!"s{j}", .mul [.col "y", .col s!"a{j}"]]) }) ++
+      [{ name := "acc_b", table := "row",
+         expr := .sub (.col "tb") (.add [.col "sb", .mul [.col "y", .col "b"]]) }] ++
+      js.map (fun j =>
+        { name := s!"obj{j}", table := "bnd",
+          expr := .sub (.col s!"o{j}") (.mul [.col "y0", .col s!"c{j}"]) }) ++
+      [{ name := "obj_b", table := "bnd", expr := .sub (.col "ob") (.mul [.col "y0", .col "claim"]) }]
+    logupPulls := []
+    linmemBuses := [
+      { name := "lp_sum"
+        terms := [
+          { op := "push", table := "row", multiplicity := .const 1,
+            tuple := .add [.col "i", .const 1] :: js.map (fun j => .col s!"t{j}") ++ [.col "tb"] },
+          { op := "pop", table := "row", multiplicity := .const 1,
+            tuple := .col "i" :: js.map (fun j => .col s!"s{j}") ++ [.col "sb"] },
+          { op := "push", table := "bnd", multiplicity := .col "push",
+            tuple := .col "pos" :: js.map (fun j => .col s!"o{j}") ++ [.col "ob"] },
+          { op := "pop", table := "bnd", multiplicity := .col "pop",
+            tuple := .col "pos" :: zeros ++ [.col "fb"] }
+        ] }
+    ]
+    beforeBounds :=
+      [rangeBound "y_range" "row" (.const 1) (.const 0) (.add [.col "y", .const 1]) "m_y",
+       windowBound "b_range" "row" "b" half "m_b",
+       rangeBound "fb_negative" "bnd" (.col "pop") (.col "fb") (.const 0) "m_fb",
+       rangeBound "y0_range" "bnd" (.col "push") (.const 0) (.col "y0") "m_y0",
+       windowBound "claim_range" "bnd" "claim" half "m_claim"] ++
+      js.map (fun j => windowBound s!"a{j}_range" "row" s!"a{j}" half s!"m_a{j}") ++
+      js.map (fun j => windowBound s!"c{j}_range" "bnd" s!"c{j}" half s!"m_c{j}")
+    keccakCalls := [] }
+
 /-! ### Emitted instances -/
 
 /-- 16 edge rows, 8 nodes, integers in `[-512, 512)`. -/
@@ -301,5 +386,67 @@ def lpGuardSystem : List (List Int × Int) := [([2, -1], 0), ([-1, 1], -1), ([-1
 #guard !farkasSmallSat [([1], 1), ([-1], 0)] [-1, -1]
 -- Cancelling coefficients with a non-negative combined bound.
 #guard !farkasSmallSat [([1], 1), ([-1], 1)] [1, 1]
+
+/-- Public and committed columns for `compileLpBoundDescriptor`: constraint rows `a` (padded
+with zero rows), committed right-hand side `b` (padded with `0`), objective `c`, claim `L`, row
+multipliers `y` (padded with `0`) and objective multiplier `y0`. -/
+def lpBoundAssign (logRows vars logRange : Nat) (a : List (List Int)) (b c : List Int) (L : Int)
+    (y : List Int) (y0 : Int) : FinAssign :=
+  let T := 1 <<< logRows
+  let R := 1 <<< logRange
+  let half : Int := rangeHalf logRange
+  let js := List.range vars
+  let is := List.range T
+  let av (i j : Nat) : Int := (a.getD i []).getD j 0
+  let bv (i : Nat) : Int := b.getD i 0
+  let cv (j : Nat) : Int := c.getD j 0
+  let yv (i : Nat) : Int := y.getD i 0
+  -- the running sums start at the objective row's contribution
+  let pre (start : Int) (f : Nat → Int) (k : Nat) : Int := start + ((List.range k).map fun i => yv i * f i).sum
+  let preA (j k : Nat) : Int := pre (y0 * cv j) (fun r => av r j) k
+  let preB (k : Nat) : Int := pre (y0 * L) bv k
+  ⟨js.map (fun j => ("row", s!"a{j}", is.map fun i => intFp (av i j))) ++
+   [("row", "b", is.map fun i => intFp (bv i)), ("row", "y", is.map fun i => intFp (yv i))] ++
+   js.map (fun j => ("row", s!"s{j}", is.map fun i => intFp (preA j i))) ++
+   js.map (fun j => ("row", s!"t{j}", is.map fun i => intFp (preA j (i + 1)))) ++
+   [("row", "sb", is.map fun i => intFp (preB i)), ("row", "tb", is.map fun i => intFp (preB (i + 1))),
+    ("bnd", "claim", [intFp L, intFp 0]), ("bnd", "y0", [intFp y0, intFp 0]),
+    ("bnd", "ob", [intFp (y0 * L), intFp 0]), ("bnd", "fb", [intFp 0, intFp (preB T)])] ++
+   js.map (fun j => ("bnd", s!"c{j}", [intFp (cv j), intFp 0])) ++
+   js.map (fun j => ("bnd", s!"o{j}", [intFp (y0 * cv j), intFp 0])) ++
+   [("rng", "m_y", countsOf R (is.map yv)),
+    ("rng", "m_b", countsOf R (is.map fun i => bv i + half)),
+    ("rng", "m_fb", countsOf R [-(preB T) - 1]),
+    ("rng", "m_y0", countsOf R [y0 - 1]),
+    ("rng", "m_claim", countsOf R [L + half, half])] ++
+   js.map (fun j => ("rng", s!"m_a{j}", countsOf R (is.map fun i => av i j + half))) ++
+   js.map (fun j => ("rng", s!"m_c{j}", countsOf R [cv j + half, half]))⟩
+
+#guard (validateDescriptor (compileLpBoundDescriptor 2 2 4)).isOk
+#guard (validateDescriptor (compileLpBoundDescriptor 4 3 10)).isOk
+
+def lpBoundSmallSat (a : List (List Int)) (b c : List Int) (L : Int) (y : List Int) (y0 : Int) : Bool :=
+  let x := (lpBoundAssign 2 2 4 a b c L y y0).toAssign
+  checkSatBool (compileLpBoundDescriptor 2 2 4) x x
+
+/-- `x₀ ≥ 1`, `x₁ ≥ 2` as `A x ≤ b`; the objective `x₀ + x₁` has minimum `3`. -/
+def lpBoundGuardA : List (List Int) := [[-1, 0], [0, -1]]
+def lpBoundGuardB : List Int := [-1, -2]
+
+-- `y = (1, 1)`, `y0 = 1`: `yᵀA + c = 0` and `yᵀb + 2 = -1 < 0`.
+#guard lpBoundSmallSat lpBoundGuardA lpBoundGuardB [1, 1] 2 [1, 1] 1
+-- The same certificate scaled by two.
+#guard lpBoundSmallSat lpBoundGuardA lpBoundGuardB [1, 1] 2 [2, 2] 2
+-- A claim equal to the optimum: `yᵀb + 3 = 0` is not negative.
+#guard !lpBoundSmallSat lpBoundGuardA lpBoundGuardB [1, 1] 3 [1, 1] 1
+-- A claim above the optimum, with any multipliers that cancel the objective.
+#guard !lpBoundSmallSat lpBoundGuardA lpBoundGuardB [1, 1] 4 [1, 1] 1
+-- One row multiplier with its sign flipped: the coefficients no longer cancel.
+#guard !lpBoundSmallSat lpBoundGuardA lpBoundGuardB [1, 1] 2 [-1, 1] 1
+-- Flipping the sign of the objective multiplier as well makes them cancel, but `y0 ≥ 1` fails.
+#guard !lpBoundSmallSat lpBoundGuardA lpBoundGuardB [1, 1] (-4) [-1, -1] (-1)
+-- A different committed right-hand side: with `b = (-1, -1)` the minimum is `2`, so the claim `2`
+-- needs `yᵀb + 2 < 0` and the honest multipliers give `0`.
+#guard !lpBoundSmallSat lpBoundGuardA [-1, -1] [1, 1] 2 [1, 1] 1
 
 end Dsig.Emit.Certs

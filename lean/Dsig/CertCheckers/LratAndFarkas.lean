@@ -435,41 +435,40 @@ theorem dotRat_eq_sum (as : List Int) (xs : List Rat) :
 
 end RatSums
 
+theorem rowAt_mem {rows : List Inequality} {i : Nat} (hi : i < rows.length) : rowAt rows i ∈ rows := by
+  unfold rowAt
+  rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hi]
+  exact List.getElem_mem _
+
+/-- Scaling row `i` by `y i ≥ 0` and summing keeps `≤`, against any rational right-hand side. -/
+theorem weightedRows_le {rows : List Inequality} {y : Nat → Int} (hy : ∀ i < rows.length, 0 ≤ y i)
+    (β : Nat → Rat) (x : List Rat) (hx : ∀ i < rows.length, dotRat (rowAt rows i).coeff x ≤ β i) :
+    ((List.range rows.length).map fun i => (y i : Rat) * dotRat (rowAt rows i).coeff x).sum ≤
+      ((List.range rows.length).map fun i => (y i : Rat) * β i).sum :=
+  ratSum_le_sum fun i hi => Rat.mul_le_mul_of_nonneg_left (hx i (List.mem_range.mp hi))
+    (by exact_mod_cast hy i (List.mem_range.mp hi))
+
+/-- The weighted sum of the rows' values at `x` regroups by column. -/
+theorem weightedRows_eq (rows : List Inequality) (y : Nat → Int) (x : List Rat) :
+    ((List.range rows.length).map fun i => (y i : Rat) * dotRat (rowAt rows i).coeff x).sum =
+      ((List.range x.length).map fun j => (colCombination rows y j : Rat) * x.getD j 0).sum := by
+  simp only [dotRat_eq_sum, ratMul_sum]
+  rw [ratSum_comm]
+  refine congrArg List.sum (List.map_congr_left fun j _ => ?_)
+  rw [colCombination, intCast_sum, ratSum_mul]
+  refine congrArg List.sum (List.map_congr_left fun i _ => ?_)
+  rw [Rat.intCast_mul]; grind
+
 /-- **Positional multipliers refute every rational point.** -/
 theorem FarkasCombination.infeasible_rat {rows : List Inequality} {y : Nat → Int}
     (h : FarkasCombination rows y) : ¬ ∃ x : List Rat, ∀ r ∈ rows, dotRat r.coeff x ≤ r.bound := by
   rintro ⟨x, hx⟩
-  let I := List.range rows.length
-  let J := List.range x.length
-  let a (i j : Nat) : Rat := ((rowAt rows i).coeff.getD j 0 : Rat)
-  have hmem : ∀ i ∈ I, rowAt rows i ∈ rows := fun i hi => by
-    unfold rowAt
-    rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (List.mem_range.mp hi)]
-    exact List.getElem_mem _
-  -- each row, scaled by its multiplier
-  have hrow : ∀ i ∈ I, (y i : Rat) * (J.map fun j => a i j * x.getD j 0).sum ≤
-      (y i : Rat) * ((rowAt rows i).bound : Rat) := by
-    intro i hi
-    have := hx _ (hmem i hi)
-    rw [dotRat_eq_sum] at this
-    exact Rat.mul_le_mul_of_nonneg_left this (by exact_mod_cast h.nonneg i (List.mem_range.mp hi))
-  have hle := ratSum_le_sum hrow
-  -- the left side regroups by column, and every column combination is zero
-  have hzero : (I.map fun i => (y i : Rat) * (J.map fun j => a i j * x.getD j 0).sum).sum = 0 := by
-    simp only [ratMul_sum]
-    rw [ratSum_comm]
-    refine ratSum_zero fun j _ => ?_
-    have hc : (I.map fun i => (y i : Rat) * (a i j * x.getD j 0)).sum =
-        (((colCombination rows y j : Int) : Rat)) * x.getD j 0 := by
-      rw [colCombination, intCast_sum, ratSum_mul]
-      refine congrArg List.sum (List.map_congr_left fun i _ => ?_)
-      rw [Rat.intCast_mul]; grind
-    rw [hc, h.coeff_zero j]
-    grind
+  have hle := weightedRows_le h.nonneg (fun i => ((rowAt rows i).bound : Rat)) x
+    fun i hi => hx _ (rowAt_mem hi)
+  rw [weightedRows_eq, ratSum_zero fun j _ => by rw [h.coeff_zero j]; grind] at hle
   have hneg : (((boundCombination rows y : Int) : Rat)) < 0 := by exact_mod_cast h.bound_neg
   rw [boundCombination, intCast_sum] at hneg
   simp only [Rat.intCast_mul] at hneg
-  rw [hzero] at hle
   grind
 
 /-- **Positional multipliers refute every integer point.** -/
@@ -479,5 +478,79 @@ theorem FarkasCombination.infeasible {rows : List Inequality} {y : Nat → Int}
   refine h.infeasible_rat ⟨x.map (fun v : Int => (v : Rat)), fun r hr => ?_⟩
   rw [dotRat_intCast]
   exact_mod_cast hx r hr
+
+/-! ## Lower bounds on a linear objective
+
+`LpBoundCertificate rows obj claim y y0` is a Farkas combination of the system
+`rows ∪ {obj · x ≤ claim}` in which the objective row has multiplier `y0 > 0`. It shows that
+`claim < obj · x` at every rational solution of `rows` (`lower_bound_rat`).
+
+That conclusion holds for `y0 = 0` too: a combination that leaves out the objective row shows
+that `rows` has no solution at all, and then every claim is vacuously a lower bound. Requiring
+`y0 > 0` does not exclude this case (an infeasible system whose objective is bounded below on
+every other right-hand side still admits certificates for every claim). What it buys is a
+statement about the objective: `-(y / y0)` is a feasible point of the dual, so `obj · x` is
+bounded below on the solutions of every right-hand side `β` (`dual_bound`,
+`objective_bounded`). A combination with `y0 = 0` says nothing about `obj`. -/
+
+/-- A lower-bound certificate for `obj · x` on the solutions of `rows`: multipliers `y ≥ 0` for
+the rows and `y0 > 0` for the objective row `obj · x ≤ claim`, with
+`Σ_i y i · rows[i] + y0 · obj = 0` columnwise and `Σ_i y i · bound i + y0 · claim < 0`. -/
+structure LpBoundCertificate (rows : List Inequality) (obj : List Int) (claim : Int) (y : Nat → Int)
+    (y0 : Int) : Prop where
+  nonneg : ∀ i < rows.length, 0 ≤ y i
+  obj_pos : 0 < y0
+  coeff : ∀ j, colCombination rows y j + y0 * obj.getD j 0 = 0
+  bound : boundCombination rows y + y0 * claim < 0
+
+/-- **Weak duality with the certificate's dual point.** For every right-hand side `β` and every
+rational `x` with `rows[i] · x ≤ β i`, `-Σ_i y i · β i ≤ y0 · (obj · x)`. -/
+theorem LpBoundCertificate.dual_bound {rows : List Inequality} {obj : List Int} {claim : Int}
+    {y : Nat → Int} {y0 : Int} (h : LpBoundCertificate rows obj claim y y0) (β : Nat → Rat)
+    (x : List Rat) (hx : ∀ i < rows.length, dotRat (rowAt rows i).coeff x ≤ β i) :
+    -((List.range rows.length).map fun i => (y i : Rat) * β i).sum ≤ (y0 : Rat) * dotRat obj x := by
+  have hle := weightedRows_le h.nonneg β x hx
+  have hcol : ∀ j, (colCombination rows y j : Rat) = -((y0 : Rat) * (obj.getD j 0 : Rat)) := by
+    intro j
+    have := h.coeff j
+    have : colCombination rows y j = -(y0 * obj.getD j 0) := by omega
+    rw [this, Rat.intCast_neg, Rat.intCast_mul]
+  rw [weightedRows_eq] at hle
+  simp only [hcol] at hle
+  have hobj : ((List.range x.length).map fun j => -((y0 : Rat) * (obj.getD j 0 : Rat)) * x.getD j 0).sum =
+      -((y0 : Rat) * dotRat obj x) := by
+    rw [dotRat_eq_sum, ratMul_sum]
+    have : ∀ L : List Nat, (L.map fun j => -((y0 : Rat) * (obj.getD j 0 : Rat)) * x.getD j 0).sum =
+        -(L.map fun j => (y0 : Rat) * ((obj.getD j 0 : Rat) * x.getD j 0)).sum := by
+      intro L
+      induction L with
+      | nil => rfl
+      | cons a L ih => simp only [List.map_cons, List.sum_cons, ih]; grind
+    exact this _
+  rw [hobj] at hle
+  grind
+
+/-- **The claim is a lower bound.** Every rational solution of `rows` has `claim < obj · x`. -/
+theorem LpBoundCertificate.lower_bound_rat {rows : List Inequality} {obj : List Int} {claim : Int}
+    {y : Nat → Int} {y0 : Int} (h : LpBoundCertificate rows obj claim y y0) (x : List Rat)
+    (hx : ∀ r ∈ rows, dotRat r.coeff x ≤ r.bound) : (claim : Rat) < dotRat obj x := by
+  have hd := h.dual_bound (fun i => ((rowAt rows i).bound : Rat)) x fun i hi => hx _ (rowAt_mem hi)
+  have hb : (((boundCombination rows y + y0 * claim : Int)) : Rat) < 0 := by exact_mod_cast h.bound
+  rw [Rat.intCast_add, Rat.intCast_mul, boundCombination, intCast_sum] at hb
+  simp only [Rat.intCast_mul] at hb
+  have hlt : (y0 : Rat) * claim < (y0 : Rat) * dotRat obj x := by grind
+  exact Rat.lt_of_mul_lt_mul_left hlt (by exact_mod_cast Int.le_of_lt h.obj_pos)
+
+/-- **The objective is bounded below for every right-hand side.** This is the content of
+`y0 > 0`; without it the certificate may only show that `rows` is infeasible. -/
+theorem LpBoundCertificate.objective_bounded {rows : List Inequality} {obj : List Int} {claim : Int}
+    {y : Nat → Int} {y0 : Int} (h : LpBoundCertificate rows obj claim y y0) (β : Nat → Rat) :
+    ∃ m : Rat, ∀ x : List Rat, (∀ i < rows.length, dotRat (rowAt rows i).coeff x ≤ β i) →
+      m ≤ dotRat obj x := by
+  have hy0 : (0 : Rat) < y0 := by exact_mod_cast h.obj_pos
+  refine ⟨-((List.range rows.length).map fun i => (y i : Rat) * β i).sum / y0, fun x hx => ?_⟩
+  refine Rat.le_of_mul_le_mul_left ?_ hy0
+  rw [Rat.mul_comm (y0 : Rat), Rat.div_mul_cancel (Rat.ne_of_gt hy0)]
+  exact h.dual_bound β x hx
 
 end Dsig.CertCheckers

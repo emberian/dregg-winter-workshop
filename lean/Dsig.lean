@@ -129,6 +129,7 @@ import Dsig.Emit.StratTeeth
 import Dsig.Emit.CertLpDescriptors
 import Dsig.Emit.FarkasSound
 import Dsig.Emit.FarkasSpec
+import Dsig.Emit.LpBoundSound
 import Dsig.Emit.RealCryptoDescriptors
 import Dsig.Emit.Sha256Words
 import Dsig.Emit.Sha256CompressTable
