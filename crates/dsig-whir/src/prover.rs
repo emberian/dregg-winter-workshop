@@ -20,8 +20,8 @@ use crate::zk::Blinding;
 /// Everything the prover keeps between [`commit`] and [`open`]. With zero knowledge, open a
 /// given state at most once: the blinding covers one opening.
 pub struct ProverState {
-    params: WhirParams,
-    commitment: Commitment,
+    pub(crate) params: WhirParams,
+    pub(crate) commitment: Commitment,
     /// Monomial coefficients `c_f || B` of the committed polynomial.
     coeffs: Vec<Fp>,
     /// The initial codeword in fiber order.
@@ -29,7 +29,7 @@ pub struct ProverState {
     blinding: Option<Blinding>,
     /// `R^(y_j)` per initial leaf (zero knowledge only).
     mask_values: Vec<Ext5>,
-    tree: MerkleTree,
+    pub(crate) tree: MerkleTree,
 }
 
 impl ProverState {
@@ -144,7 +144,7 @@ fn padded_zeta(coeffs: &[Ext5], vars: usize) -> Vec<Ext5> {
 }
 
 /// The oracle being queried in the current round.
-enum Oracle<'a> {
+pub(crate) enum Oracle<'a> {
     Initial(&'a ProverState),
     Later(Streamed),
 }
@@ -153,11 +153,11 @@ enum Oracle<'a> {
 /// recomputed block by block ([`encode_block`]) to hash it and to read the cells a query needs,
 /// so at most a wave of blocks is held at once ([`Streamed::wave`]); a round whose codeword is a
 /// single block holds that block, the whole (small) codeword.
-struct Streamed {
+pub(crate) struct Streamed {
     coef: Vec<Ext5>,
     log_domain: usize,
     fold_vars: usize,
-    tree: MerkleTree,
+    pub(crate) tree: MerkleTree,
 }
 
 impl Streamed {
@@ -187,7 +187,7 @@ impl Streamed {
 
     /// Hash every fiber, `fiber j = code[bitrev(j) 2^k + bitrev(x)]` for `x < 2^k` (the
     /// [`crate::domain::to_fibers`] order), a few blocks of the codeword at a time.
-    fn new(coef: Vec<Ext5>, log_domain: usize, fold_vars: usize) -> Self {
+    pub(crate) fn new(coef: Vec<Ext5>, log_domain: usize, fold_vars: usize) -> Self {
         let (block, s) = encode_blocks(coef.len(), log_domain);
         let width = 1usize << fold_vars;
         assert!(block % width == 0, "a block holds whole fibers");
@@ -214,7 +214,7 @@ impl Streamed {
 
     /// The codeword's cells (bit-reversed order) at `positions`, computing each block that holds
     /// one of them once.
-    fn cells(&self, positions: &[usize]) -> Vec<Ext5> {
+    pub(crate) fn cells(&self, positions: &[usize]) -> Vec<Ext5> {
         let (block, _) = encode_blocks(self.coef.len(), self.log_domain);
         let mut order: Vec<usize> = (0..positions.len()).collect();
         order.sort_unstable_by_key(|&i| positions[i]);
@@ -242,7 +242,7 @@ impl Streamed {
 }
 
 impl Oracle<'_> {
-    fn open(&self, queries: &[usize]) -> Opening {
+    pub(crate) fn open(&self, queries: &[usize]) -> Opening {
         match self {
             Oracle::Initial(st) => {
                 let width = 1 << st.params.schedule.rounds[0].fold_vars;
@@ -272,6 +272,9 @@ pub(crate) struct Round0 {
     pub hyp: Vec<Ext5>,
     pub w: Vec<Ext5>,
     pub sigma: Ext5,
+    /// The `k0` sumcheck challenges and, with zero knowledge, the mask-line challenge.
+    pub r: Vec<Ext5>,
+    pub beta: Option<Ext5>,
 }
 
 pub(crate) fn round0(params: &WhirParams, state: &mut ProverState, claims: &[(Vec<Ext5>, Ext5)], t: &mut Transcript) -> Round0 {
@@ -336,6 +339,7 @@ pub(crate) fn round0(params: &WhirParams, state: &mut ProverState, claims: &[(Ve
     for ((p, c), (_, te)) in points.iter().zip(&coefs).zip(&tables) {
         add_ext_term(&mut w, *c * te[0], &p[k0..]);
     }
+    let mut beta_used = None;
     if let Some(b) = &state.blinding {
         let mu = inner(&padded_zeta(&b.mask, rem0), &w);
         t.absorb_ext(b"whir/mask", &[mu]);
@@ -343,9 +347,10 @@ pub(crate) fn round0(params: &WhirParams, state: &mut ProverState, claims: &[(Ve
         first.mask_claim = Some(mu);
         coef.iter_mut().zip(&b.mask).for_each(|(c, r)| *c += beta * *r);
         sigma += beta * mu;
+        beta_used = Some(beta);
     }
     let hyp = padded_zeta(&coef, rem0);
-    Round0 { ood, first, coef, hyp, w, sigma }
+    Round0 { ood, first, coef, hyp, w, sigma, r: r_round, beta: beta_used }
 }
 
 /// Prove `f(point_i) = value_i` for every claim on the committed polynomial. Consumes `state`
@@ -365,7 +370,7 @@ pub fn open(
     let s = &params.schedule;
     let rounds = &s.rounds;
 
-    let Round0 { ood, first, mut coef, mut hyp, mut w, mut sigma } = round0(params, &mut state, claims, t);
+    let Round0 { ood, first, mut coef, mut hyp, mut w, mut sigma, .. } = round0(params, &mut state, claims, t);
 
     let mut proofs = Vec::with_capacity(rounds.len());
     let mut oracle = Oracle::Initial(&state);

@@ -402,12 +402,15 @@ fn max_rate(dim: usize, log_domain: usize, k: usize) -> f64 {
 /// the fixed agreement `1 - delta`. The correlated agreement bound is a per-code statement, and
 /// its size and rate both move with `j`, so the weakest code is taken rather than one code with
 /// the largest domain and the largest rate.
-fn codes_mca_bits(regime: Regime, dim: usize, log_domain: usize, k: usize, delta: f64, total_folds: usize) -> f64 {
+fn codes_mca_bits(regime: Regime, dim: usize, log_domain: usize, k: usize, rho: f64, eta: f64, total_folds: usize) -> f64 {
     (0..=k)
         .map(|j| {
             let rho_j = ceil_div_pow2(dim, j) as f64 / (1usize << (log_domain - j)) as f64;
+            // The agreement `sqrt(rho) + eta` is fixed; `eta_j = eta + (sqrt(rho) - sqrt(rho_j))`
+            // is exact when the rates are equal, where `1 - delta - sqrt(rho_j)` would round and
+            // move `ceil(sqrt(rho) / (2 eta))` across an integer.
             let eta_j = match regime {
-                Regime::Johnson | Regime::JohnsonLinear => 1.0 - delta - rho_j.sqrt(),
+                Regime::Johnson | Regime::JohnsonLinear => eta + (rho.sqrt() - rho_j.sqrt()),
                 _ => 0.0,
             };
             radius(regime, rho_j, log_domain - j, eta_j, total_folds).mca_bits
@@ -442,12 +445,12 @@ fn choose_round(
         if r.delta <= 0.0 {
             return None;
         }
-        r.mca_bits = codes_mca_bits(regime, dim, log_domain, fold_vars, r.delta, total_folds);
+        r.mca_bits = codes_mca_bits(regime, dim, log_domain, fold_vars, rho, r.eta, total_folds);
         if fold_term(&r) < target {
             return None;
         }
         if mask {
-            let folded = codes_mca_bits(regime, ceil_div_pow2(dim, fold_vars), log_domain - fold_vars, 0, r.delta, total_folds);
+            let folded = codes_mca_bits(regime, ceil_div_pow2(dim, fold_vars), log_domain - fold_vars, 0, rho, r.eta, total_folds);
             if mask_term(&r, folded) < target {
                 return None;
             }
@@ -734,13 +737,13 @@ impl Schedule {
         terms.push(RbrTerm { round: 0, kind: TermKind::Combine, bits: combine });
         for (i, r) in rounds.iter().enumerate() {
             let mut rad = radius(regime, r.rate, r.log_domain, r.eta, total_folds);
-            rad.mca_bits = codes_mca_bits(regime, r.dim, r.log_domain, r.fold_vars, rad.delta, total_folds);
+            rad.mca_bits = codes_mca_bits(regime, r.dim, r.log_domain, r.fold_vars, r.rate, r.eta, total_folds);
             for j in 0..r.fold_vars {
                 terms.push(RbrTerm { round: i, kind: TermKind::Fold(j), bits: fold_term(&rad) });
             }
             if zk && i == 0 {
                 let folded =
-                    codes_mca_bits(regime, ceil_div_pow2(r.dim, r.fold_vars), r.log_domain - r.fold_vars, 0, rad.delta, total_folds);
+                    codes_mca_bits(regime, ceil_div_pow2(r.dim, r.fold_vars), r.log_domain - r.fold_vars, 0, r.rate, r.eta, total_folds);
                 terms.push(RbrTerm { round: 0, kind: TermKind::MaskLine, bits: mask_term(&rad, folded) });
             }
             let query = r.queries as f64 * r.per_query_bits;
@@ -831,6 +834,7 @@ impl Schedule {
 ///   reported as rounds `1..`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct PairSchedule {
+    pub config: Config,
     /// The parameters both commitments are made with. Only round 0 is used by the pair; its
     /// queries are those of a schedule one target bit higher, which pays the union bound.
     pub single: Schedule,
@@ -942,6 +946,7 @@ impl PairSchedule {
             return Err(ScheduleError::QromHypotheses);
         }
         let mut s = Self {
+            config,
             single,
             g_rounds,
             g_ood,
@@ -1055,9 +1060,9 @@ mod tests {
         // The weakest code of a fold: at `dim = 2^9 + 1` on `2^10` points folded by 2, the
         // halved code has dimension 257 on 512 points, a larger rate (0.502 > 0.5005), and the
         // per-code minimum is below the round-0 code's own bound.
-        let delta = 1.0 - 0.75;
-        let round0 = radius(Regime::JohnsonLinear, 513.0 / 1024.0, 10, 0.75 - (513.0f64 / 1024.0).sqrt(), 0).mca_bits;
-        let all = codes_mca_bits(Regime::JohnsonLinear, 513, 10, 2, delta, 0);
+        let (rho, eta) = (513.0 / 1024.0, 0.75 - (513.0f64 / 1024.0).sqrt());
+        let round0 = radius(Regime::JohnsonLinear, rho, 10, eta, 0).mca_bits;
+        let all = codes_mca_bits(Regime::JohnsonLinear, 513, 10, 2, rho, eta, 0);
         assert!(all <= round0);
     }
 
