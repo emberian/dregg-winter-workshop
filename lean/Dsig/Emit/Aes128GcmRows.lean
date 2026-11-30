@@ -602,14 +602,15 @@ theorem pull_row (hsat : Sat (aes128GcmDescriptor m) pub w) {p : EmitLogUpPull}
     (hs : (aes128GcmDescriptor m).tables.find? (fun t => t.name == p.source) = some src)
     (ht : (aes128GcmDescriptor m).tables.find? (fun t => t.name == p.target) = some tgt)
     (hlt : 1 <<< src.logRows < p61) (r : Nat) (hr : r < 1 <<< src.logRows)
-    (hsel : evalZ (rowZ (d := aes128GcmDescriptor m) pub w src r) p.selector = 1) :
+    (hsel : evalZ (rowZ (d := aes128GcmDescriptor m) pub w src r) p.selector = 1)
+    (hOne : p.extraSources = [] := by rfl) :
     ∃ j < 1 <<< tgt.logRows,
       p.targetTuple.map (fun e => ofInt (evalZ (rowZ (d := aes128GcmDescriptor m) pub w tgt j) e)) =
         p.sourceTuple.map (fun e => ofInt (evalZ (rowZ (d := aes128GcmDescriptor m) pub w src r) e)) := by
   have hact : evalEmitExpr (evalEmitColAt (d := aes128GcmDescriptor m) pub w src r) p.selector =
       Fp61.ofNat 1 := by
     rw [evalEmitExpr_row, hsel]; exact (ofNat_eq_ofInt 1).symm
-  obtain ⟨j, hj, he, _⟩ := logupPullSat_sound_row hs ht hlt (hsat.2.1 p hp) r hr hact
+  obtain ⟨j, hj, he, _⟩ := logupPullSat_sound_row hs ht hlt (hsat.2.1 p hp) r hr hact hOne
   rw [evalEmitTuple_row, evalEmitTuple_row] at he
   exact ⟨j, hj, he⟩
 
