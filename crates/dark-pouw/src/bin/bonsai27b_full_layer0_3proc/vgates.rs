@@ -506,7 +506,8 @@ impl Party {
 
     /// Verified truncation without the nested range check (used by [`Party::range_check`] itself).
     fn trunc_v_inner(&mut self, x: &Au, vb: u32, s: u32, d1: usize) -> Au {
-        let y1 = self.trunc_lin(x, vb, s, false, d1, true);
+        // Neither run is `primary`: the suite's value-truncation deviations never land inside a range check.
+        let y1 = self.trunc_lin(x, vb, s, false, d1, false);
         let y2 = self.trunc_lin(x, vb, s, false, (d1 + 1) % 3, false);
         if self.checks.dual {
             // Dealer `d + 2` is neither truncation dealer: if it is corrupt, both runs are honest and `delta` is in
