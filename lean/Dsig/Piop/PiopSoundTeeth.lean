@@ -147,4 +147,41 @@ theorem tooth_zerocheck_claims :
       | .error _ => false) = true := by
   decide +kernel
 
+/-- The zerocheck with every gate weight `1` instead of `gamma^j`. -/
+def zerocheckNoGamma {F : Type} [LawfulField F] [DecidableEq F] (ι : Fp61 → F) {σ : Type}
+    (ch : Chan F σ) (d : CanonicalDescriptor) (pub : TableAssignment) (deferred : List (Nat × Nat))
+    (ti : Nat) (s : σ) : Except Err (List (Claim F) × σ) := do
+  let t := d.tables.getD ti ⟨"", 0, []⟩
+  let gs := gatesOf d ti
+  let (_, s) ← ch.draw s
+  let gp := List.replicate gs.length one
+  let (tau, s) ← zerocheckV.drawN ch t.logRows s
+  let deg := (gs.map (fun g => exprDegree g.expr)).foldr max 0 + 1
+  let ((pt, red), s) ← sumcheckV ι ch deg t.logRows zero [] s
+  let refs := refsOf t (gs.flatMap (fun g => exprNames g.expr))
+  let ((value, cls), s) ← readEvals ι ch d pub deferred ti refs pt s
+  if red = mul (eqPt tau pt) (gateComb ι gs gp (envOf t value)) then .ok (cls, s)
+  else .error (.zerocheck ti)
+
+/-- Two gates `x` and `-x`: unweighted they cancel on every row. -/
+def toyCancel : CanonicalDescriptor :=
+  { toy with polyGates := [⟨"g1", "t", .col "x"⟩, ⟨"g2", "t", .neg (.col "x")⟩] }
+
+theorem toyCancel_unsat : ¬ Sat toyCancel (colX []) (colX [1, 1]) := by decide
+
+/-- `x~(5)` for `x = [1, 1]`. -/
+def onesEval : Fp61 := f 1
+
+/-- **`gamma` batching tooth.** On `x = [1, 1]` (both gates nonzero), the unweighted zerocheck
+accepts the all-zero sum-check (the unweighted sum is identically zero) with a true claim; the
+real zerocheck rejects the same run (`(1 - gamma) x~(r) ≠ 0` at `gamma = 13`). -/
+theorem tooth_zerocheck_gamma :
+    (match zerocheckNoGamma id (interactive (toyP [zero, zero] onesEval)) toyCancel (colX []) [] 0 toyS2 with
+      | .ok (cls, _) => decide (ClaimsOk id toyCancel (colX []) (colX [1, 1]) [] cls)
+      | .error _ => false) = true ∧
+    (match zerocheckV id (interactive (toyP [zero, zero] onesEval)) toyCancel (colX []) [] 0 toyS2 with
+      | .error (.zerocheck 0) => true
+      | _ => false) = true := by
+  decide +kernel
+
 end Dsig.Piop.Verifier

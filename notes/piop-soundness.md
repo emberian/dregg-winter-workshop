@@ -63,3 +63,62 @@ soundness is a separate theorem, and the composition is a corollary.
    terms.
 5. Teeth: a verifier missing each step (no `gamma` batching, no leaf check, no balance check)
    has a concrete accepting run on an unsatisfying `C`.
+
+## State (2026-11-30) and continuation
+
+### Done
+
+- `Dsig.Piop.PiopVerifier.verify`: `verify_deferring` over a `CanonicalDescriptor`, written once
+  against a channel. `interactive P` is the channel of the theorems: message `k` is `P pre k`
+  for the challenges `pre` drawn before it. `Dsig.Piop.PiopFs.fsChan` is the Rust `Reader` and
+  `Transcript` (TurboSHAKE256 duplex, framed absorbs, rejection-sampled `Ext5` challenges,
+  `bind_statement`), used only by the KAT.
+- `Dsig.Piop.Ext5Inv`: `LawfulField Ext5`, `inv a = a^(p^5 - 2)`.
+- Differential KAT: `crates/dsig-piop/tests/piop_verifier_kat.rs` writes
+  `lean/Dsig/Piop/PiopKatData.lean` (honest, unsatisfying and tampered proofs of `kripke_box`
+  and `detvpa_json`, with the Rust verdict: the rejection reason with its table or bus, or every
+  claim's table, column and value); `lean/Dsig/Piop/PiopKat.lean` decodes each descriptor with
+  `decodeDescriptorBytes`, runs `verify` on the Fiat-Shamir channel over the proof bytes, and
+  `#guard`s that every verdict is the Rust one.
+- `Dsig.Piop.PiopSound.zerocheck_sound` (step 2, zerocheck): if some gate of table `ti` is
+  nonzero on some row of the true columns, the zerocheck's `1 + 2n` challenges on which it
+  accepts with its claims holding on `C` are at most
+  `(G - 1) + n + n · deg` out of `|S|` (count form: `· |S| ≤ … · |S|^(1+2n)`), any prover, any
+  prefix. `G` gates, `n = log_rows`, `deg = max gate degree + 1`.
+- `zerocheck_hbad_of_not_polyGateSat`: a gate `polyGateSat` rejects (on a table that exists, no
+  deferred columns) gives `zerocheck_sound`'s hypothesis. `FpHom` holds for `ext5Base` and `id`.
+- `Dsig.Piop.PiopSoundTeeth`: hypotheses inhabited on a toy descriptor (honest run accepts,
+  bad column satisfies `hbad`), the final-check tooth, and the claims tooth.
+
+### Open, in order
+
+1. **Whole-run composition of `zerocheck_sound`.** Needed: each interactive phase consumes a
+   static number of challenges (`draw` 1, `drawN n` n, `sumcheckV` rounds, `readEvals` 0,
+   `zerocheckV` `1 + 2n`, `gkrLayers`/`gkrV` `1 + Σ_{m=1}^{n-1} (m + 2)`, `mapM'` the sum) and
+   keeps `pre ++ rest` fixed, so the zerocheck of `ti` starts at `pre = u.take o_ti` with
+   `o_ti = 2 + Σ_{zc tables before ti} (1 + 2 n)`; the message index there is any value, which
+   `zerocheck_sound` already allows. Then a count lemma for a predicate on the middle segment
+   whose value depends on the suffix only through `more` (sum over suffixes, each bounded by
+   `zerocheck_sound` with that `more`). Result: the gate clause of `piop_sound`.
+2. **`logup_gkr_sound`.** Per layer `m`: `lambda` batching (`2K - 1` roots), the degree-3
+   sum-check on `m` variables (`3m`, terms `eq · p q` products, `sumcheck_sound_terms_rust`),
+   the line at `mu` (1 root); the top `mu_0` (1). The leaf check needs the extension of an
+   affine expression of columns to be the affine expression of the extensions (the loader and
+   `validateDescriptor` force degree `≤ 1`). Per table: `1 + Σ_{m=1}^{n-1} (2K + 3m)`.
+3. **`bus_balance_sound` and the bus clauses of `Sat`.** The tree root of a term is its
+   fractional sum (cleared: `Q = Π q`, `P = Q Σ p/q`). For a bus whose per-tuple weights are
+   not all zero: `beta` collisions of the compressed tuple, at most `N (arity - 1)` over the
+   bus's `N` rows; then `Σ_c w_c Π_{c' ≠ c} (alpha - c')` is a nonzero polynomial of degree
+   `< N` (the `polySkip` machinery of `TwistNodes`), at most `N - 1` roots. Sat: LogUp and
+   Before need the per-tuple sums (`tupleWeightSum`) and selector booleanity (from the gates,
+   `isUnitNumerator`); LinMem needs the counts below `p` (`64 · 2^24 < p`).
+4. **`piop_sound`.** `¬ Sat d pub C` splits into a failing gate (item 1) or, all gates holding,
+   a failing bus (items 2 and 3, the bus's tables' GKRs plus `alpha`/`beta`). Numerator: the
+   maximum over the cases, at most
+   `max_ti (G_ti - 1 + n_ti + n_ti deg_ti)` and
+   `max_b (N_b (arity_b - 1) + N_b - 1 + Σ_{ti in b} (1 + Σ_{m<n_ti} (2 K_ti + 3m)))`.
+5. **Hiding mode** (`verify_zk`): not started.
+6. **Teeth for items 2 and 3**: a verifier without the GKR leaf check, and one without the
+   balance check, each with a concrete accepting run on an unsatisfying `C`.
+7. **KAT gaps**: no deferred columns (`verify_deferring` with a nonempty list) and no LinMem
+   fixture (the `umem_rw` witness builder lives in `tests/dfa_and_umem.rs`).
