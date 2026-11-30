@@ -9,10 +9,13 @@ layer's communication rounds. Maps:
 * `jacobi`: `y_l <- F_l(y_{l-1})` (every layer reads the previous iterate).
 * `prefix`: `y_l <- y_0 + sum_{j <= l} D_j(y_{j-1})` (Parareal with the identity as coarse propagator; the prefix sum
   is linear, so local in the dark engine).
+* `parareal`: `y_l <- C_l(y_{l-1}^new) + F_l(y_{l-1}) - C_l(y_{l-1})` with an affine coarse propagator
+  `C_l(y) = y + y A_l + b_l` fitted by ridge regression on the exact trajectories of calibration text
+  (wikitext-2 train). `C_l` is linear, so its sequential pass is local in the dark engine (0 rounds).
 
 Either map may be Anderson-accelerated (type II, `m` most recent residual differences, Tikhonov-regularized).
 Starts: `cold` (`y_l = y_0`), `warm` (the previous token's trajectory), `shift` (previous trajectory plus the change
-in embedding).
+in embedding), `coarse` (the sequential pass of the fitted `C_l` from `y_0`).
 
 Modes:
 
@@ -63,6 +66,7 @@ class Stack:
         self.hd = a0.head_dim
         self.d = cfg.hidden_size
         self.apply_rope = sys.modules[type(a0).__module__].apply_rotary_pos_emb
+        self.coarse = None  # per layer (A [d, d], b [d]) once fitted
         for lay in self.layers:
             a = lay.self_attn
             if getattr(a, "sliding_window", None):
@@ -139,6 +143,64 @@ class Stack:
     def logits(self, h):
         return self.head(self.norm(h)).float()
 
+    def c(self, l, y):
+        A, b = self.coarse[l]
+        return y + y @ A + b
+
+    def coarse_pass(self, y0):
+        """`y0` [R, d] -> the sequential pass of the coarse propagators [R, L, d]."""
+        out, y = [], y0
+        for l in range(self.L):
+            y = self.c(l, y)
+            out.append(y)
+        return torch.stack(out, 1)
+
+
+def calib_windows(tok, split, n_tok, T):
+    from datasets import load_dataset
+
+    text = "\n\n".join(t for t in load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split=split)["text"]
+                       if len(t) > 200)
+    ids = tok(text[: 40 * n_tok])["input_ids"]
+    return [torch.tensor(ids[i : i + T]) for i in range(0, min(len(ids), n_tok) - T + 1, T)]
+
+
+def fit_coarse(st, tok, n_tok, ridge, report):
+    """Ridge fit of `D_l(y) ~ y A_l + b_l` on exact trajectories of wikitext-2 train; R^2 on a held-out window."""
+    wins = calib_windows(tok, "train", n_tok + 256, 256)
+    fit, held = wins[:-1], wins[-1]
+    d, L = st.d, st.L
+    xx = [torch.zeros(d, d, dtype=torch.float64) for _ in range(L)]
+    xt = [torch.zeros(d, d, dtype=torch.float64) for _ in range(L)]
+    sx = [torch.zeros(d, dtype=torch.float64) for _ in range(L)]
+    stt = [torch.zeros(d, dtype=torch.float64) for _ in range(L)]
+    n = 0
+    for w in fit:
+        traj = st.prefill(w)[3].double()
+        n += traj.shape[1]
+        for l in range(L):
+            x, t = traj[l], traj[l + 1] - traj[l]
+            xx[l] += x.T @ x
+            xt[l] += x.T @ t
+            sx[l] += x.sum(0)
+            stt[l] += t.sum(0)
+    coarse, r2 = [], []
+    htraj = st.prefill(held)[3].double()
+    for l in range(L):
+        mx, mt = sx[l] / n, stt[l] / n
+        cxx = xx[l] / n - torch.outer(mx, mx)
+        cxt = xt[l] / n - torch.outer(mx, mt)
+        lam = ridge * torch.diagonal(cxx).mean()
+        A = torch.linalg.solve(cxx + lam * torch.eye(d, dtype=cxx.dtype), cxt)
+        b = mt - mx @ A
+        x, t = htraj[l], htraj[l + 1] - htraj[l]
+        resid = t - (x @ A + b)
+        r2.append(1 - (resid.pow(2).sum() / (t - t.mean(0)).pow(2).sum()).item())
+        coarse.append((A.float(), b.float()))
+    st.coarse = coarse
+    report["coarse_fit"] = {"tokens": n, "ridge": ridge, "heldout_r2": r2}
+    print(f"coarse fit on {n} tokens: held-out R^2 per layer " + " ".join(f"{v:.2f}" for v in r2), flush=True)
+
 
 def validate(st, tok, report):
     """Our layer evaluation against the Hugging Face forward pass; abort on mismatch."""
@@ -182,6 +244,15 @@ class Iter:
         pre = torch.tensor([self.maps[r] == "prefix" for r in rows])
         if pre.any():
             G[pre] = y0[pre][:, None] + torch.cumsum(F[pre] - X[pre], 1)
+        par = torch.tensor([self.maps[r] == "parareal" for r in rows])
+        if par.any():
+            Xp, Fp = X[par], F[par]
+            prev = y0[par]
+            out = []
+            for l in range(st.L):
+                prev = st.c(l, prev) + Fp[:, l] - st.c(l, Xp[:, l])
+                out.append(prev)
+            G[par] = torch.stack(out, 1)
         res = []
         for i, r in enumerate(rows):
             g = G[i].reshape(-1).double()
@@ -216,18 +287,17 @@ def variants(names):
     return out
 
 
-def init_rows(var, L, y0, prev_y0, prev_Y):
-    rows = []
-    for _, _, init, _ in var:
-        if init == "cold":
-            rows.append(y0[None].expand(L, -1).clone())
-        elif init == "warm":
-            rows.append(prev_Y.clone())
-        elif init == "shift":
-            rows.append(prev_Y + (y0 - prev_y0)[None])
-        else:
-            raise SystemExit(f"unknown start {init}")
-    return torch.stack(rows)
+def init_one(st, init, y0, prev_y0, prev_Y):
+    """Starting trajectory [L, d] for one row."""
+    if init == "cold":
+        return y0[None].expand(st.L, -1).clone()
+    if init == "warm":
+        return prev_Y.clone()
+    if init == "shift":
+        return prev_Y + (y0 - prev_y0)[None]
+    if init == "coarse":
+        return st.coarse_pass(y0[None])[0]
+    raise SystemExit(f"unknown start {init}")
 
 
 def kl(p_logits, q_logits):
@@ -265,7 +335,7 @@ def converge(st, tok, args, report):
             ex_tok = ex_logits.argmax().item()
             R = len(var)
             it = Iter(st, [mp for _, mp, _, _ in var], [m for *_, m in var], y0[None].expand(R, -1).clone(),
-                      init_rows(var, L, y0, prev_y0, prev_Y), args.lam)
+                      torch.stack([init_one(st, init, y0, prev_y0, prev_Y) for _, _, init, _ in var]), args.lam)
             pos = torch.full((R,), pos_i)
             recs = [{"tok": [], "kl": [], "err": [], "res": []} for _ in var]
             rows = list(range(R))
@@ -331,6 +401,8 @@ def fixed(st, tok, args, report):
     text = "\n\n".join(t for t in load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split="test")["text"]
                        if len(t) > 200)
     all_ids = tok(text)["input_ids"]
+    if len(all_ids) < args.windows * (args.ctx + args.steps) * 3:
+        raise SystemExit("not enough test text for the requested windows")
     res = {f"{n}@K{K}": {"nll": 0.0, "top1": 0, "n": 0} for (n, _, _, _, K) in runs}
     exact = {"nll": 0.0, "n": 0}
     for w in range(args.windows):
@@ -350,10 +422,7 @@ def fixed(st, tok, args, report):
         for s in range(args.steps):
             p = args.ctx + s
             y0 = st.embed(ids[p : p + 1]).float()[0]
-            Y0 = torch.stack([
-                y0[None].expand(L, -1).clone() if init == "cold" else
-                prev_Y[r].clone() if init == "warm" else prev_Y[r] + (y0 - prev_y0[r])[None]
-                for r, (_, _, init, _, _) in enumerate(runs)])
+            Y0 = torch.stack([init_one(st, init, y0, prev_y0[r], prev_Y[r]) for r, (_, _, init, _, _) in enumerate(runs)])
             it = Iter(st, [mp for _, mp, _, _, _ in runs], [m for *_, m, _ in runs], y0[None].expand(R, -1).clone(),
                       Y0, args.lam)
             pos = torch.full((R,), p)
@@ -408,6 +477,8 @@ def main():
     ap.add_argument("--steps", type=int, default=64)
     ap.add_argument("--windows", type=int, default=2)
     ap.add_argument("--threads", type=int, default=8)
+    ap.add_argument("--calib-tokens", type=int, default=4096)
+    ap.add_argument("--ridge", type=float, default=1e-3)
     ap.add_argument("--json", required=True)
     args = ap.parse_args()
     torch.set_num_threads(args.threads)
@@ -418,6 +489,8 @@ def main():
     st = Stack(model)
     report = {"model": args.model, "L": st.L, "args": vars(args)}
     validate(st, tok, report)
+    if any(p in args.variants for p in ("parareal", "coarse")):
+        fit_coarse(st, tok, args.calib_tokens, args.ridge, report)
     t0 = time.time()
     (converge if args.mode == "converge" else fixed)(st, tok, args, report)
     report["seconds"] = time.time() - t0
