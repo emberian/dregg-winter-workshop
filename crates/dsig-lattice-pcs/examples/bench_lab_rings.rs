@@ -75,7 +75,7 @@ fn ring71(n0: usize) {
 
 fn tail_row<R: TailRing>(name: &str, n0: usize, t: Tail) {
     let mut rng = SplitMix64::new(n0 as u64);
-    let crs = tail::setup_crs::<R>(n0.div_ceil(R::ARITY), tail::crs_rows::<R>(n0, t), [4; 32]);
+    let crs = tail::setup_crs::<R>(tail::crs_width::<R>(n0, t), tail::crs_rows::<R>(n0, t), [4; 32]);
     let half = 1u64 << (R::DIGIT_BITS - 1);
     let w: Vec<R> = (0..n0)
         .map(|_| R::from_signed(&(0..R::DEG).map(|_| (rng.next_u64() % (2 * half + 1)) as i64 - half as i64).collect::<Vec<_>>()))

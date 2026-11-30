@@ -371,6 +371,12 @@ pub fn crs_rows<R: TailRing>(n0: usize, tail: Tail) -> usize {
     plan::<R>(n0, tail).map_or(R::RANK, |p| p.iter().map(|r| r.rank).max().unwrap_or(R::RANK))
 }
 
+/// Block width a CRS must cover for the plan of `n0` elements (tail folds of arity 2 have wider
+/// blocks than the ring's arity gives).
+pub fn crs_width<R: TailRing>(n0: usize, tail: Tail) -> usize {
+    plan::<R>(n0, tail).map_or(n0.div_ceil(R::ARITY), |p| p.iter().map(|r| r.bw).max().unwrap_or(1))
+}
+
 /// A CRS with `rows` commitment rows; its first `R::RANK` rows are [`Crs::setup`]'s.
 pub fn setup_crs<R: LabRing>(max_block_width: usize, rows: usize, seed: [u8; 32]) -> Crs<R> {
     let mut rng = XofRng::from_seed(seed);
@@ -1098,7 +1104,7 @@ mod tests {
         let mut rng = SplitMix64::new(seed);
         let bound = 1i64 << (R::DIGIT_BITS - 1);
         let witness = witness.unwrap_or_else(|| (0..n0).map(|_| short(&mut rng, bound)).collect());
-        let crs = setup_crs(n0.div_ceil(R::ARITY).max(1), crs_rows::<R>(n0, tail), [seed as u8; 32]);
+        let crs = setup_crs(crs_width::<R>(n0, tail).max(1), crs_rows::<R>(n0, tail), [seed as u8; 32]);
         let mut xrng = XofRng::from_seed([seed as u8 ^ 0x5a; 32]);
         let lanes: Vec<Vec<R>> = (0..R::LANES).map(|_| (0..n0).map(|_| R::random(&mut xrng)).collect()).collect();
         let rhs = lanes.iter().map(|l| R::dot(l, &witness)).collect();
