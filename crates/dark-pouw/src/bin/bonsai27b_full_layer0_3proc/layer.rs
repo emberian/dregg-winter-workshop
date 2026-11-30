@@ -138,7 +138,8 @@ fn row_sums(x: &[u64], group: usize) -> Vec<u64> {
     x.chunks_exact(group).map(|c| c.iter().fold(0, |s, &v| fp61_add(s, v))).collect()
 }
 
-/// Verified truncation `round(x / 2^s)` of `|x| < 2^vb` ([`Party::trunc_v`]: two dealers, carry check, range check).
+/// Verified truncation `round(x / 2^s) + e`, `e in {-1, 0, 1}`, of `|x| < 2^vb` ([`Party::trunc_v`]: bit-dealt mask, bit
+/// check, range check; `--trunc-dual`: two dealers and a carry check).
 fn tv(p: &mut Party, x: &Au, vb: u32, s: u32) -> Au {
     if s == 0 { x.clone() } else { p.trunc_v(x, vb, s, true, None) }
 }

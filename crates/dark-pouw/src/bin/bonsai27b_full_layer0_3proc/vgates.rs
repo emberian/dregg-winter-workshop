@@ -60,8 +60,9 @@
 //! `y in {0, ..., 2^j}`; honest values always pass, whatever the dealer's mask. Accepting proves
 //! `w in [-2^(k - j) - 1, (2^j + 2) 2^(k - j) - 1)` for any field value `w` (`bit_range_sound`: the identity behind
 //! `bit_trunc_exact` holds for the integer `z' - U` congruent to `w + 1 + 2^58`, in or out of the domain). The range
-//! check's own aborts are therefore data-independent as well: on honest (in-range) values only a detected deviation
-//! aborts. Under `--trunc-dual`: `floor(w / 2^(k - j))` by the old construction, proven interval
+//! check's own aborts are therefore data-independent as well: on honest in-range values only a detected deviation
+//! aborts. (A range check on a value that is honestly out of range, such as an out-of-calibration input, aborts by
+//! design; that abort depends on the value, as intended.) Under `--trunc-dual`: `floor(w / 2^(k - j))` by the old construction, proven interval
 //! `[-2^(k - j + 1), (2^j + 2) 2^(k - j))` (`range_check_sound`).
 
 use super::*;
@@ -330,7 +331,7 @@ impl Party {
                 if self.fire("bit_dealer") {
                     // Non-bit `b_0 + 2^(s + 8)`: `u` grows by `2^(s + 8)` while the floor `sum_(i >= s) 2^(i - s) b_i` does
                     // not, so the output moves by `TAMPER_DELTA`. Caught by the bit check alone.
-                    bits[0] = fp61_add(bits[0], TAMPER_DELTA << s);
+                    bits[0] = fp61_add(bits[0], fp_from_i128((TAMPER_DELTA as i128) << s));
                 }
                 if self.fire("bit_flip") {
                     bits[s as usize] ^= 1;
@@ -338,6 +339,16 @@ impl Party {
                 if self.fire("bit_shift") {
                     // `F_hi + 1` (the old floor bias) is `b_s + 1` here: a bit when `b_s = 0`, the non-bit `2` otherwise.
                     bits[s as usize] = fp61_add(bits[s as usize], 1);
+                }
+                if self.fire("bit_lowzero") {
+                    // Valid mask `u = 2^61 - 2^s >= p`: every opening wraps and the low part is 0, so the wrapped
+                    // branch's floor is one too high, the `e = -1` case of `bit_floor_error`, on every multiple of `2^s`.
+                    bits[..s as usize].fill(0);
+                    bits[s as usize..NB].fill(1);
+                }
+                if self.fire("bit_allones") {
+                    // Valid mask `u = 2^61 - 1 >= p`, which no honest dealer samples.
+                    bits[..NB].fill(1);
                 }
             }
             let sa = self.ps(a, "tx/a", c).fps(nb);
@@ -400,7 +411,8 @@ impl Party {
     }
 
     /// Verified truncation `round(x / 2^s) + e` (or the floor, `half = false`), pair-held by the dealer's evaluators,
-    /// followed by the range check of its output. By default one [`Party::trunc_x`] run (`e in {0, 1}`); with
+    /// followed by the range check of its output. By default one [`Party::trunc_x`] run (`e in {-1, 0, 1}`, `-1`
+    /// only when `2^s` divides `x + half`); with
     /// [`Party::trunc_dual`] the old construction, `trunc_lin` under dealers `d` and `d + 1` with `delta^3 = delta` on
     /// their difference. `dealer` fixes `d` (default: rotating).
     pub fn trunc_v(&mut self, x: &Au, vb: u32, s: u32, half: bool, dealer: Option<usize>) -> Au {
@@ -1095,6 +1107,24 @@ mod tests {
         assert!((rate(&sh[0]) - rate(&sh[1])).abs() < 0.15);
         for (k, &x) in xs.iter().enumerate() {
             assert!(errs(&sh[k], x).iter().all(|&e| in_range(e, x)));
+        }
+        // Valid masks a corrupt dealer may pick that an honest one (almost) never does: no abort, and the output stays in
+        // the stated range. Low part 0 with top bit 1 drives the wrapped branch's `e = -1` case on multiples of 2^S
+        // (`bit_floor_error`, `bit_floor_error_tight`); all ones is `u = 2^61 - 1 >= p`.
+        let xs_e = [X_HALF, X_ZERO, -X_ZERO, (1 << VB) - 1, -(1 << VB) + 1, -(1 << VB) + (1 << S)];
+        for (class, tag) in [("bit_lowzero", "new-lowzero"), ("bit_allones", "new-allones")] {
+            let r = run_trials(tag, Cfg { dual: false, range: true, bits: true, tamper: Some((class, 0)), vb: VB, s: S, half: false }, &xs_e, N / 3);
+            for (k, &x) in xs_e.iter().enumerate() {
+                assert_eq!(rate(&r[k]), 0.0, "{class}: a valid mask aborted (x = {x})");
+                let e = errs(&r[k], x);
+                assert!(e.iter().all(|&e| in_range(e, x)), "{class}: error out of range (x = {x}): {e:?}");
+                let neg = e.iter().filter(|&&e| e == -1).count();
+                eprintln!("tooth new {class}, x = {x}: 0 aborts, errors -1/0/1: {neg}/{}/{}", e.iter().filter(|&&e| e == 0).count(), e.iter().filter(|&&e| e == 1).count());
+                if class == "bit_lowzero" && x.rem_euclid(1 << S) == 0 {
+                    // The opening always wraps under this mask: e = -1 on every run.
+                    assert_eq!(neg, e.len(), "{class}: the e = -1 branch was not exercised (x = {x})");
+                }
+            }
         }
         // The bit check is load-bearing: without it the non-bit moves the output by TAMPER_DELTA and nothing aborts.
         let weak = run_trials("new-nonbit-weak", Cfg { dual: false, range: false, bits: false, tamper: Some(("bit_dealer", 0)), vb: VB, s: S, half: false }, &xs, N);

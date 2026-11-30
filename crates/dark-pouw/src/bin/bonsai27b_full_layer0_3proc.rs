@@ -98,6 +98,10 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     }
     p.dealer_free = args.iter().any(|a| a == "--dealer-free");
     p.trunc_dual = args.iter().any(|a| a == "--trunc-dual");
+    // These deviations exist only in the old construction; under the default they could never fire.
+    if !p.trunc_dual && matches!(p.tamper.as_deref(), Some("trunc_dealer" | "bias_and_hide" | "cube_tuple" | "floor_bias")) {
+        return Err(format!("--tamper {} targets the old two-dealer truncation: add --trunc-dual", p.tamper.as_deref().unwrap()));
+    }
     for w in arg(args, "--weaken").iter().flat_map(|w| w.split(',')) {
         match w {
             "mac" => p.checks.mac = false,
@@ -111,6 +115,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
             "settle" => p.checks.settle = false,
             "msg" => p.checks.msg = false,
             "pcg_verify" => p.checks.pcg_verify = false,
+            "pcg_order" => p.checks.pcg_order = false,
             _ => return Err(format!("unknown --weaken {w}")),
         }
     }
