@@ -1621,11 +1621,14 @@ mod tests {
     #[test]
     fn whir_plan_pairs_equal_sizes_only() {
         assert!(matches!(whir_plan(25, Some(25)), Ok(WhirPlan::Pair(_))));
-        assert!(matches!(whir_plan(25, Some(24)), Ok(WhirPlan::Separate { psi: Some(_), .. })));
+        let Ok(WhirPlan::Separate { batch, psi: Some(psi) }) = whir_plan(25, Some(24)) else { panic!("separate") };
+        assert_eq!((batch, psi), (WhirParams::new(25, true).unwrap(), WhirParams::new(24, true).unwrap()));
         assert!(matches!(whir_plan(25, None), Ok(WhirPlan::Separate { psi: None, .. })));
         let Ok(WhirPlan::Pair(p)) = whir_plan(25, Some(25)) else { unreachable!() };
         assert_eq!(p, dsig_whir::pair::PairParams::shipped(25).unwrap());
         assert_eq!(whir_plan(64, None).err(), Some(64), "a size without a shipped schedule is refused");
+        assert_eq!(whir_plan(64, Some(64)).err(), Some(64));
+        assert_eq!(whir_plan(25, Some(64)).err(), Some(64));
         // Equal sizes return the pair or an error (no shipped size has a single plan without a
         // pair plan, so the error is reached here only where neither exists).
         assert_eq!(whir_plan(7, Some(7)).err(), Some(7));
