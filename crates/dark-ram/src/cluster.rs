@@ -164,7 +164,7 @@ impl Cluster {
         };
         let [a, b, c] = self.run3(inputs, |p, ch, (ix, pr)| p.ram.read_batch_tensor(&mut p.ctx, ch, shape, &ix, &pr));
         let (a, b, c) = (a?, b?, c?);
-        Ok((0..idx.len()).map(|i| reconstruct(&[a[i].clone(), b[i].clone(), c[i].clone()]).expect("read output replicas disagree")).collect())
+        (0..idx.len()).map(|i| reconstruct(&[a[i].clone(), b[i].clone(), c[i].clone()]).map_err(|m| RamError::ReplicaMismatch { component: m.component })).collect()
     }
 
     /// Replica check run by the parties ([`DpfRam::check_replicas`]).

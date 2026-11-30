@@ -50,7 +50,7 @@ pub fn pointer_chase(c: &mut impl RamBackend, start: u64, d: usize) -> Result<Ve
     let mut out = Vec::with_capacity(d);
     for _ in 0..d {
         let r = c.read_batch_shared(idx)?;
-        out.push(reconstruct(&[r[0][0].clone(), r[1][0].clone(), r[2][0].clone()]).expect("replicas"));
+        out.push(reconstruct(&[r[0][0].clone(), r[1][0].clone(), r[2][0].clone()]).map_err(|m| RamError::ReplicaMismatch { component: m.component })?);
         idx = std::array::from_fn(|j| vec![r[j][0].word(0)]);
     }
     Ok(out)

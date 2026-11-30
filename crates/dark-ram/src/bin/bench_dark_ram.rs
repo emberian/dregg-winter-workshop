@@ -83,7 +83,7 @@ fn median(mut v: Vec<f64>) -> f64 {
 /// leaves, `leaf_blocks(l)` per leaf.
 fn aes_blocks(n_bits: usize, l: usize) -> f64 {
     let leaves = (1u64 << n_bits) as f64 / LEAF_SLOTS as f64;
-    2.0 * leaves + leaves * leaf_blocks(l) as f64
+    2.0 * (leaves - 1.0) + leaves * leaf_blocks(l) as f64
 }
 
 /// Read bandwidth (GB/s) of `threads` threads summing a 1 GiB array, best of three.
