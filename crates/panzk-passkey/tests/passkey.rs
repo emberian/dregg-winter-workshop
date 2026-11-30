@@ -1,0 +1,293 @@
+//! The passkey proof system on the vectors of `vectors/assertions.json` (written by
+//! `panzk-passkey-vectors` from a software client and authenticator).
+//!
+//! Tests marked `#[ignore]` prove; run them on a build box with `--ignored`. The others build the
+//! system and check tables against the wiring without proving.
+//!
+//! Every tooth is a table in which one thing is wrong, rejected by the real verifier and accepted by
+//! a verifier with exactly that check removed.
+
+use dsig_realcrypto::p256_ecdsa::U256;
+use dsig_realcrypto::p256_ecdsa_circuit::{Choices, EcdsaCircuit, Pt};
+use panzk_passkey::artifacts;
+use panzk_passkey::statement::{Assertion, Statement};
+use panzk_passkey::system::{CALL_P256, Checks, PasskeyError, Run, System};
+
+const BASE: u64 = 1 << 20;
+
+fn unhex(s: &str) -> Vec<u8> {
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex")).collect()
+}
+
+fn arr32(s: &str) -> [u8; 32] {
+    unhex(s).try_into().expect("32 bytes")
+}
+
+/// The statement and assertion of the named vector.
+fn vector(name: &str) -> (Statement, Assertion) {
+    let all: serde_json::Value = serde_json::from_str(include_str!("../vectors/assertions.json")).expect("json");
+    let v = all.as_array().unwrap().iter().find(|v| v["name"] == name).unwrap_or_else(|| panic!("no vector {name}"));
+    let (st, a) = (&v["statement"], &v["assertion"]);
+    let s = |x: &serde_json::Value| x.as_str().expect("string").to_string();
+    let cdj = unhex(&s(&a["client_data_json"]));
+    let stmt = Statement {
+        base: BASE,
+        rp_id: s(&st["rp_id"]).into_bytes(),
+        challenge: unhex(&s(&st["challenge"])),
+        origin: s(&st["origin"]),
+        stored_sign_count: st["stored_sign_count"].as_u64().unwrap() as u32,
+        require_uv: st["require_uv"].as_bool().unwrap(),
+        key_commitment: arr32(&s(&st["key_commitment"])),
+        cdj_len: cdj.len(),
+    };
+    let assertion = Assertion {
+        auth_data: unhex(&s(&a["authenticator_data"])),
+        client_data_json: cdj,
+        cose_key: unhex(&s(&a["credential_public_key"])),
+        blind: arr32(&s(&a["blind"])),
+        sig_r: arr32(&s(&a["sig_r"])),
+        sig_s: arr32(&s(&a["sig_s"])),
+    };
+    (stmt, assertion)
+}
+
+fn system(stmt: &Statement) -> System {
+    artifacts::system(stmt).expect("an emitted program for this shape")
+}
+
+fn seed(tag: u8) -> [u8; 32] {
+    [tag; 32]
+}
+
+/// Prove `run`'s table under `checks` and verify it under `checks`; a prover error counts as a
+/// rejection.
+fn outcome(sys: &System, stmt: &Statement, run: &Run, checks: &Checks) -> Result<(), PasskeyError> {
+    let words = sys.table(run)?;
+    let (proof, _) = sys.prove_table(stmt, run, words, checks, seed(7))?;
+    sys.verify_with(stmt, &proof, checks)
+}
+
+fn coprocessor(r: Result<(), PasskeyError>) -> &'static str {
+    match r {
+        Ok(()) => "accepted",
+        Err(PasskeyError::Rejected { coprocessor, .. }) => coprocessor,
+        // The prover may refuse an unsatisfiable witness instead of writing a proof the verifier
+        // rejects; its error names the coprocessor.
+        Err(PasskeyError::Prove(m)) => ["prog", "sha", "p256", "cdj", "ram", "wiring"]
+            .into_iter()
+            .find(|c| m.starts_with(&format!("{c}:")))
+            .unwrap_or_else(|| panic!("prover error without a coprocessor: {m}")),
+        Err(PasskeyError::Opening(_)) => "opening",
+        Err(e) => panic!("unexpected {e:?}"),
+    }
+}
+
+/// The checks with the wiring's constraints on `positions` removed.
+fn without(mut checks: Checks, positions: &[usize]) -> Checks {
+    checks.wiring.equal.retain(|(p, q)| !positions.contains(p) && !positions.contains(q));
+    checks.wiring.fixed.retain(|(p, _)| !positions.contains(p));
+    checks
+}
+
+/// Positions of the 64 bits of word `word` of the program's input state.
+fn input_word(sys: &System, word: usize) -> Vec<usize> {
+    (0..64).map(|b| sys.input_bit(word, b)).collect()
+}
+
+#[test]
+fn the_schedule_fits_the_statement() {
+    for name in ["valid", "valid_chrome_member"] {
+        let (stmt, _) = vector(name);
+        let sys = system(&stmt);
+        let sh = sys.schedule().shape;
+        assert_eq!(sh.cdj_len, stmt.cdj_len);
+        // Rust's §5.8.1.2 prefix has the length Lean's `limitedExpected` gave the program.
+        assert_eq!(stmt.prefix().len(), sh.prefix_len);
+    }
+}
+
+#[test]
+fn honest_tables_satisfy_the_wiring() {
+    for name in ["valid", "valid_uv_required", "valid_chrome_member"] {
+        let (stmt, a) = vector(name);
+        let sys = system(&stmt);
+        let run = sys.run(&stmt, &a).expect("an honest run");
+        assert!(sys.wiring_holds(&sys.checks(&stmt).unwrap(), &sys.table(&run).unwrap()), "{name}");
+    }
+}
+
+/// Each vector the glue rejects has no table that satisfies the wiring with its own run: the
+/// program's result is not 0.
+#[test]
+fn glue_rejections_violate_the_wiring() {
+    for name in ["wrong_challenge", "up_clear", "uv_missing", "bs_without_be", "counter_replay", "wrong_blind"] {
+        let (stmt, a) = vector(name);
+        let sys = system(&stmt);
+        let run = sys.run(&stmt, &a).expect("a run");
+        assert!(!sys.wiring_holds(&sys.checks(&stmt).unwrap(), &sys.table(&run).unwrap()), "{name}");
+        assert!(matches!(sys.prove(&stmt, &a, seed(1)), Err(PasskeyError::Witness(_))), "{name}");
+    }
+}
+
+#[test]
+#[ignore = "proves"]
+fn honest_assertions_verify() {
+    for name in ["valid", "valid_uv_required", "valid_chrome_member"] {
+        let (stmt, a) = vector(name);
+        let sys = system(&stmt);
+        let (proof, t) = sys.prove(&stmt, &a, seed(2)).expect("proves");
+        sys.verify(&stmt, &proof).expect("verifies");
+        let (total, parts) = proof.byte_len();
+        eprintln!("{name}: {total} bytes {parts:?}; {t:?}; gates {}", sys.gates());
+    }
+}
+
+/// An honest proof does not verify for another statement of the same shape.
+#[test]
+#[ignore = "proves"]
+fn proofs_are_bound_to_the_statement() {
+    let (stmt, a) = vector("valid");
+    let sys = system(&stmt);
+    let (proof, _) = sys.prove(&stmt, &a, seed(3)).expect("proves");
+    let mut other = stmt.clone();
+    other.stored_sign_count += 1;
+    assert!(sys.verify(&other, &proof).is_err());
+    let mut other = stmt.clone();
+    other.key_commitment[0] ^= 1;
+    assert!(sys.verify(&other, &proof).is_err());
+}
+
+/// Wrong RP ID: the honest table of `valid` under a statement naming another RP. The 256 constant
+/// bits of `SHA-256(rpId)` reject it; without them the glue compares against the table's own words.
+#[test]
+#[ignore = "proves"]
+fn tooth_wrong_rp_id() {
+    let (stmt, a) = vector("valid");
+    let sys = system(&stmt);
+    let run = sys.run(&stmt, &a).unwrap();
+    let mut evil = stmt.clone();
+    evil.rp_id = b"evil.example".to_vec();
+    let checks = sys.checks(&evil).unwrap();
+    assert_eq!(coprocessor(outcome(&sys, &evil, &run, &checks)), "wiring");
+    let rp = sys.schedule().vars.rp_id_hash;
+    let weak = without(checks, &(0..4).flat_map(|i| input_word(&sys, rp + i)).collect::<Vec<_>>());
+    assert_eq!(coprocessor(outcome(&sys, &evil, &run, &weak)), "accepted");
+}
+
+/// Wrong challenge (of the same length): the prefix words reject it; without them it is accepted.
+#[test]
+#[ignore = "proves"]
+fn tooth_wrong_challenge() {
+    let (stmt, a) = vector("valid");
+    let sys = system(&stmt);
+    let run = sys.run(&stmt, &a).unwrap();
+    let mut evil = stmt.clone();
+    evil.challenge[0] ^= 0xFF;
+    let checks = sys.checks(&evil).unwrap();
+    assert_eq!(coprocessor(outcome(&sys, &evil, &run, &checks)), "wiring");
+    let (p, pw) = (sys.schedule().vars.prefix, sys.schedule().shape.pw);
+    let weak = without(checks, &(0..pw).flat_map(|i| input_word(&sys, p + i)).collect::<Vec<_>>());
+    assert_eq!(coprocessor(outcome(&sys, &evil, &run, &weak)), "accepted");
+}
+
+/// The run of `name` with the program's output claiming `result = 0`: the gate rows reject it;
+/// without them it is accepted.
+fn forged_result(name: &str) {
+    let (stmt, a) = vector(name);
+    let sys = system(&stmt);
+    let mut run = sys.run(&stmt, &a).unwrap();
+    let first = sys.gates() - 64 * (sys.schedule().shape.nvars + 2);
+    let result = sys.schedule().vars.result;
+    for b in 0..64 {
+        run.wires[first + 64 * result + b] = false;
+    }
+    let checks = sys.checks(&stmt).unwrap();
+    assert_eq!(coprocessor(outcome(&sys, &stmt, &run, &checks)), "prog", "{name}");
+    let mut weak = checks.clone();
+    weak.prog = false;
+    assert_eq!(coprocessor(outcome(&sys, &stmt, &run, &weak)), "accepted", "{name}");
+}
+
+#[test]
+#[ignore = "proves"]
+fn tooth_up_clear() {
+    forged_result("up_clear");
+}
+
+#[test]
+#[ignore = "proves"]
+fn tooth_counter_replay() {
+    forged_result("counter_replay");
+}
+
+/// A tampered `s` with the right key and digest: the ECDSA descriptor rejects; without it the
+/// table is accepted.
+#[test]
+#[ignore = "proves"]
+fn tooth_tampered_signature() {
+    let (stmt, a) = vector("tampered_signature");
+    let sys = system(&stmt);
+    let (_, valid) = vector("valid");
+    // The honest run of the valid assertion, then the tampered signature's (unsatisfiable)
+    // assignment in place of the valid one.
+    let mut run = sys.run(&stmt, &valid).unwrap();
+    let c = EcdsaCircuit::get();
+    let x = U256::from_be_bytes(a.cose_key[10..42].try_into().unwrap());
+    let y = U256::from_be_bytes(a.cose_key[45..77].try_into().unwrap());
+    let q = Pt::affine(x, y);
+    let mut msg = a.auth_data.clone();
+    msg.extend(dsig_realcrypto::sha256::sha256(&a.client_data_json));
+    let e = U256::from_be_bytes(&dsig_realcrypto::sha256::sha256(&msg));
+    let (r, s) = (U256::from_be_bytes(&a.sig_r), U256::from_be_bytes(&a.sig_s));
+    run.p256 = c.assign(&q, &e, &Choices::honest(&q, &e, &r, &s));
+    let checks = sys.checks(&stmt).unwrap();
+    assert_eq!(coprocessor(outcome(&sys, &stmt, &run, &checks)), "p256");
+    let mut weak = checks.clone();
+    weak.p256 = false;
+    assert_eq!(coprocessor(outcome(&sys, &stmt, &run, &weak)), "accepted");
+}
+
+/// Swapped key: the memory holds key B's COSE_Key (which the commitment opens), the ECDSA
+/// assignment is key A's valid signature. The copies between the descriptor's key limbs and the
+/// COSE_Key bytes reject it; without them it is accepted.
+#[test]
+#[ignore = "proves"]
+fn tooth_swapped_key() {
+    let (stmt, a) = vector("swapped_key");
+    let (vstmt, valid) = vector("valid");
+    let sys = system(&stmt);
+    let honest = sys.run(&vstmt, &valid).unwrap();
+    let run = sys.run_with(&stmt, &a, Some(honest.p256)).unwrap();
+    let checks = sys.checks(&stmt).unwrap();
+    assert_eq!(coprocessor(outcome(&sys, &stmt, &run, &checks)), "wiring");
+    let key: Vec<usize> = (10..42).chain(45..77).flat_map(|d| (0..8).map(move |j| (d, j))).map(|(d, j)| sys.call_input_bit(CALL_P256, d, j)).collect();
+    let weak = without(checks, &key);
+    assert_eq!(coprocessor(outcome(&sys, &stmt, &run, &weak)), "accepted");
+}
+
+/// Malformed JSON a naive verifier accepts: the prefix, a comma, nothing more. The glue's prefix
+/// check passes (that is §5.8.1.2's limited verification); the automaton rejects it, and without
+/// the automaton the table is accepted.
+fn naive_parser_accepts(name: &str) {
+    let (stmt, a) = vector(name);
+    let sys = system(&stmt);
+    let run = sys.run(&stmt, &a).unwrap();
+    let checks = sys.checks(&stmt).unwrap();
+    assert!(sys.wiring_holds(&checks, &sys.table(&run).unwrap()), "{name}: the glue accepts");
+    assert_eq!(coprocessor(outcome(&sys, &stmt, &run, &checks)), "cdj", "{name}");
+    let mut weak = checks.clone();
+    weak.cdj = false;
+    assert_eq!(coprocessor(outcome(&sys, &stmt, &run, &weak)), "accepted", "{name}");
+}
+
+#[test]
+#[ignore = "proves"]
+fn tooth_truncated_json() {
+    naive_parser_accepts("truncated_after_prefix");
+}
+
+#[test]
+#[ignore = "proves"]
+fn tooth_duplicate_origin() {
+    naive_parser_accepts("duplicate_origin_chrome_length");
+}
