@@ -32,7 +32,10 @@
 //!    order (deterministic, public).
 //! 6. A failure word (blocks that found no stash slot, blocks not found, blocks an eviction had nowhere to place) is
 //!    opened; nonzero aborts the access with [`TreeError::Overflow`] or [`TreeError::Corrupt`]. It reveals nothing
-//!    else: it is zero unless the access fails.
+//!    else: it is zero unless the access fails. Before step 3 changes anything, a stash-full bit per tree (an equality
+//!    gate in step 1's batch, opened with the first leaf) aborts an access that starts with a full stash, so a block is
+//!    never removed from its path without a stash slot to return to; the insertion check of the failure word is then
+//!    a consistency check.
 //!
 //! ## Eviction (one path, all as rounds of products; `H = l + 1` levels plus the stash as level 0)
 //! - A DCF gate per slot (stash and path) on its leaf gives the thermometer `T_s[k] = [leaf in subtree of the path's
@@ -61,7 +64,9 @@
 //! Theorem 2 of the Circuit ORAM paper (deterministic eviction order, two evictions per access, `Z >= 4`):
 //! `Pr[stash > R after an access] <= 14 e^-R`. The stash holds one more block between the read and the evictions,
 //! so `S = R + 1` slots; the default `Z = 4`, `S = 32` fails with probability at most `14 e^-31 < 2^-40` per access
-//! and tree. `Z = 2` is supported but has only the paper's empirical bound. Overflow aborts visibly.
+//! and tree (the theorem is stated for a tree of `N` buckets, as here). `Z = 2` is supported but has only the
+//! paper's empirical bound. The failure event, a stash of `S` blocks after an access, makes the next access abort
+//! before it changes the state (step 6); no block is lost.
 //!
 //! ## Security model
 //! Semi-honest, one corrupt custodian of three (see [`crate::mpc`]); every key is dealt by a custodian, the scan
@@ -75,6 +80,8 @@ use crate::rss::{local_own_seed, local_pair_seeds, PartyCtx, RssVec, RssWord};
 use crate::scan::{AccessKind, DpfRam, RamError, RssMem, ScanConfig};
 use crate::{CostReport, RamBackend};
 use dark_nonlin::dpf_dkg3::{mem_mesh, Chan3, MemChan};
+use rand::{RngCore, SeedableRng};
+use rand_chacha::ChaCha20Rng;
 
 /// Slot fields.
 pub const F_VALID: usize = 0;
@@ -142,6 +149,7 @@ impl Layout {
         assert!(b >= 1 && b <= 8, "pack_bits {b}");
         assert!(p.z >= 1 && p.stash >= 1);
         assert!(p.n_bits >= b + 3, "n_bits {} needs at least pack_bits + 3", p.n_bits);
+        assert!(p.n_bits < crate::dpf::MAX_DOMAIN_BITS, "n_bits {}: block ids need an equality domain of n_bits + 1 <= {} bits", p.n_bits, crate::dpf::MAX_DOMAIN_BITS);
         let mut trees = Vec::new();
         loop {
             let nt = p.n_bits - trees.len() * b;
@@ -169,10 +177,10 @@ impl Layout {
         let slots: Vec<u64> = self.trees.iter().map(|sh| (s + sh.h() * z) as u64).collect();
         let sum_slots: u64 = slots.iter().sum();
         let hmax = self.trees.iter().map(|sh| sh.h()).max().unwrap();
-        // Gates: decomposition, one leaf reduction per tree, one equality per path/stash slot, one DCF per slot and
-        // eviction (two evictions).
-        let gates = 1 + tn + 3 * sum_slots;
-        let eq_parts = sum_slots;
+        // Gates: decomposition, per tree a leaf reduction and a stash-full test, one equality per path/stash slot,
+        // one DCF per slot and eviction (two evictions).
+        let gates = 1 + 2 * tn + 3 * sum_slots;
+        let eq_parts = sum_slots + tn;
         let dcf_parts = 2 * tn + 2 * sum_slots;
         // Two evaluators per gate; a DCF part evaluates p and two points per interval.
         let dec_points = tn * (1 + 2 * pk);
@@ -405,8 +413,13 @@ impl TreeParty {
         };
         let leaf_specs: Vec<Spec> = lay.trees.iter().map(|sh| Spec::modulo(sh.l)).collect();
         let rnd = self.gates.random(&self.ctx, tn);
+        // [stash full] per tree: an equality gate on (S - number of valid stash slots).
+        let s_cap = lay.p.stash;
+        let full_spec = Spec::eq((usize::BITS - s_cap.leading_zeros()) as usize + 1);
+        let stash_count: Vec<RssWord> = self.trees.iter().map(|tr| (0..tr.s).fold(cst(me, 0), |acc, k| acc + RssWord { a: tr.sa[k * tr.shape.f() + F_VALID], b: tr.sb[k * tr.shape.f() + F_VALID] })).collect();
         let mut items: Vec<(RssWord, &Spec)> = vec![(x, &dec)];
         items.extend((0..tn).map(|t| (rnd[t], &leaf_specs[t])));
+        items.extend((0..tn).map(|t| (cst(me, s_cap as u64) - stash_count[t], &full_spec)));
         let out = self.gates.eval_now(&mut self.ctx, chan, &items)?;
         // oh[t] (t = 1..=tn) and id[t].
         let mut oh: Vec<Vec<RssWord>> = vec![Vec::new()];
@@ -417,16 +430,16 @@ impl TreeParty {
             id.push(o[pk]);
         }
         let newleaf: Vec<RssWord> = (0..tn).map(|t| out[1 + t][0]).collect();
+        let stash_full: Vec<RssWord> = (0..tn).map(|t| out[1 + tn + t][0]).collect();
 
-        // 2. The scan RAM: read the record, take the entry, write the new leaf.
+        // 2. The scan RAM: read the record, take the entry; the new leaf is written once the stash check passed.
         let rec = self.base.read_batch(&mut self.ctx, chan, &[id[tn]], std::slice::from_ref(&prep_r))?.pop().unwrap();
         let mut r = Round::new();
         let hl = r.ip((0..pk).map(|j| (oh[tn][j], rec.word(j))));
         let hd: Vec<usize> = (0..pk).map(|j| r.mul(oh[tn][j], newleaf[tn - 1] - rec.word(j))).collect();
         let o = r.run(&mut self.ctx, chan, &mut self.gates.stats)?;
         let mut leaf_cur = o[hl];
-        let delta = RssVec { a: hd.iter().map(|&k| o[k].a).collect(), b: hd.iter().map(|&k| o[k].b).collect() };
-        self.base.add_batch(&mut self.ctx, chan, &[id[tn]], &[delta], std::slice::from_ref(&prep_m))?;
+        let mut delta = Some(RssVec { a: hd.iter().map(|&k| o[k].a).collect(), b: hd.iter().map(|&k| o[k].b).collect() });
 
         // 3. Read and remove the block in every tree, last tree first.
         let mut data: Vec<Vec<RssWord>> = vec![Vec::new(); tn];
@@ -434,7 +447,20 @@ impl TreeParty {
         for t in (0..tn).rev() {
             let sh = lay.trees[t];
             let f = sh.f();
-            let lv = open(&mut self.ctx, chan, &mut self.gates.stats, &[leaf_cur])?[0];
+            let lv = if t == tn - 1 {
+                // The first opening also carries the stash-full bits (zero unless the previous access left a stash
+                // of S blocks, the failure event of the stash bound): abort before anything is changed.
+                let mut v = vec![leaf_cur];
+                v.extend_from_slice(&stash_full);
+                let o = open(&mut self.ctx, chan, &mut self.gates.stats, &v)?;
+                if o[1..].iter().any(|&f| f != 0) {
+                    return Err(TreeError::Overflow("stash full before the access"));
+                }
+                self.base.add_batch(&mut self.ctx, chan, &[id[tn]], &[delta.take().unwrap()], std::slice::from_ref(&prep_m))?;
+                o[0]
+            } else {
+                open(&mut self.ctx, chan, &mut self.gates.stats, &[leaf_cur])?[0]
+            };
             if lv >> sh.l != 0 {
                 return Err(TreeError::Corrupt("opened leaf outside the tree"));
             }
@@ -927,7 +953,8 @@ impl TreeParty {
 pub struct TreeCluster {
     pub parties: [TreeParty; 3],
     pub lay: Layout,
-    rng: u64,
+    /// The client's randomness (input sharing, initial leaves): a CSPRNG the custodians cannot predict.
+    rng: ChaCha20Rng,
     /// Each party's work per access, in access order.
     pub access_log: Vec<[AccessWork; 3]>,
 }
@@ -937,32 +964,20 @@ impl TreeCluster {
     pub fn new(p: TreeParams, seed: u64) -> Self {
         let lay = Layout::new(p);
         let parties = std::array::from_fn(|me| TreeParty::new(&lay, me, seed));
-        let mut c = Self { parties, lay, rng: seed ^ 0x7ee0_5eed_0b1a_57a5, access_log: Vec::new() };
+        let mut c = Self { parties, lay, rng: ChaCha20Rng::seed_from_u64(seed ^ 0x7ee0_5eed_0b1a_57a5), access_log: Vec::new() };
         let zeros = vec![0u64; (1usize << p.n_bits) * p.w];
         c.load(&zeros);
         c
     }
 
     pub fn rnd(&mut self) -> u64 {
-        self.rng = self.rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.rng;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
+        self.rng.next_u64()
     }
 
     /// Share `plain` into the parties' `(a, b)` vectors without materialising the three share vectors.
     fn share_into(&mut self, plain: &[u64], dst: impl Fn(&mut TreeParty) -> (&mut Vec<u64>, &mut Vec<u64>)) {
         let n = plain.len();
-        let mut st = self.rng;
-        self.rng = self.rnd();
-        let mut next = move || {
-            st = st.wrapping_add(0x9e37_79b9_7f4a_7c15);
-            let mut z = st;
-            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            z ^ (z >> 31)
-        };
+        let rng = &mut self.rng;
         let [p0, p1, p2] = &mut self.parties;
         let (a0, b0) = dst(p0);
         let (a1, b1) = dst(p1);
@@ -972,7 +987,7 @@ impl TreeCluster {
             v.resize(n, 0);
         }
         for i in 0..n {
-            let (x1, x2) = (next(), next());
+            let (x1, x2) = (rng.next_u64(), rng.next_u64());
             let x0 = plain[i].wrapping_sub(x1).wrapping_sub(x2);
             // P0: (X1, X2), P1: (X2, X0), P2: (X0, X1).
             a0[i] = x1;
@@ -1240,12 +1255,12 @@ impl RamBackend for TreeCluster {
         self.access_shared(idx, [Op::Write(v0), Op::Write(v1), Op::Write(v2)])?;
         Ok(())
     }
+    /// Every byte the parties sent, including the dealt correction words and the scan RAM's DPF generation (both
+    /// produced by the custodians, as for the scan backend with dealer-free preprocessing); the split is in
+    /// [`TreeCluster::access_log`] and [`TreeCluster::prep_cost`]. Rounds exclude the DPF generation's.
     fn cost(&self) -> CostReport {
         CostReport {
-            online_bytes: std::array::from_fn(|j| {
-                let p = &self.parties[j];
-                p.ctx.stats.sent_bytes - p.gates.stats.deal_bytes - p.prep.bytes
-            }),
+            online_bytes: std::array::from_fn(|j| self.parties[j].ctx.stats.sent_bytes),
             rounds: self.parties[0].ctx.stats.rounds - self.parties[0].prep.rounds,
             dealer_bytes: [0; 3],
         }
