@@ -52,12 +52,14 @@
 //! `t^2 eps` per round (Grover makes that tight), and `dsig-whir`'s envelope needs
 //! `eps <= 2^-264.35` for 128 bits. The three rounds:
 //!
-//! * `chall1`, the consistency hash: `C(2^{n_Delta}, 3) 2^{-320 r}` (FAEST v3 Corollary 10.27);
+//! * `chall1`, the consistency hash: `(2^{n_Delta})^3 2^{-320 r}` (FAEST v3 Corollary 10.27,
+//!   over ordered triples);
 //! * `chall2`, the batching: `2^-320`;
 //! * `chall3`, `Delta` with grinding: `2 * 2^{-(n_Delta + w_grind)}` (a nonzero batched defect
 //!   leaves a degree-2 polynomial in `Delta`).
 //!
-//! Lean: `PanZk.Zkvm.VoleQs` states the same three conditions as `Params.ok`.
+//! Lean: `PanZk.Zkvm.VoleQsRbr.Params.ok` is the same three conditions, and the round theorems
+//! there take a parameter set satisfying it.
 
 pub mod field;
 pub mod ro;
@@ -108,9 +110,9 @@ fn split(total: usize, n: usize) -> Vec<usize> {
     (0..n).map(|i| total / n + usize::from(i < total % n)).collect()
 }
 
-/// The fewest hash rows that meet the consistency round at `level`: `320 r >= 3 n_Delta + B - 2`.
+/// The fewest hash rows that meet the consistency round at `level`: `320 r >= 3 n_Delta + B`.
 const fn rows_for(n_delta: usize, level: Level) -> usize {
-    (3 * n_delta + level.rbr_bits() - 2).div_ceil(FIELD_BITS)
+    (3 * n_delta + level.rbr_bits()).div_ceil(FIELD_BITS)
 }
 
 impl Params {
@@ -153,10 +155,11 @@ impl Params {
     }
 
     /// `-log2` of each challenge round's round-by-round error: `(chall1, chall2, chall3)`.
-    /// `chall1`'s is a lower bound, from `C(N, 3) <= N^3 / 4`.
+    /// `chall1`'s counts ordered triples of openings, `N^3` of them, as the Lean bound does
+    /// (`VoleQsRbr.kos_round`).
     pub fn rbr_bits(&self) -> [usize; 3] {
         let n = self.n_delta();
-        [(self.hash_bits() + 2).saturating_sub(3 * n), FIELD_BITS, (n + self.w_grind as usize).saturating_sub(1)]
+        [self.hash_bits().saturating_sub(3 * n), FIELD_BITS, (n + self.w_grind as usize).saturating_sub(1)]
     }
 
     /// The structural bounds (trees of depth 1 to 16, `n_Delta <= 320`, `w_grind <= 16`, so

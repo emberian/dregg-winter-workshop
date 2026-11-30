@@ -3,7 +3,7 @@ import PanZk.Zkvm.Sha256XorAnd
 /-! # `PanZk.Zkvm.VoleQs` — soundness of the VOLE-in-the-head + Quicksilver check
 
 The verifier of `crates/panzk-voleith` holds, for every committed wire `i`, a key `q i` in a
-field `F` of characteristic 2 (Rust: `GF(2^128)`), and accepts when one batched equation holds
+field `F` of characteristic 2 (Rust: `E = GF(2^320)`), and accepts when one batched equation holds
 at its key `Δ`. This file states what an accepting run means for the circuit, over any
 `Lean.Grind.Field F` with `Lean.Grind.IsCharP F 2`.
 
@@ -12,9 +12,10 @@ and tags `v0` such that for every `Δ` the verifier's keys are `q0 Δ i = v0 i +
 every wire that is not derived (committed or fixed); and the Quicksilver mask key is
 `qstar Δ = vstar + ustar · Δ`. This is the hypothesis `hcorr`/`hstar` of `voleqs_sound`. It is
 what the GGM commitments give in the random-oracle model (the extractor reads `w0, v0` from the
-oracle queries) once the consistency check has passed, and it is not proved here: the ROM
-extraction, the PRG, and the consistency check's `2^-144`-universal hash (`vole::VoleHash`,
-whose bound is argued in its docstring) are the named hypotheses below this file.
+oracle queries) once the consistency check has passed, and it is not proved here. `VoleQsRbr`
+proves the consistency check's part (`kos_line`, `kos_round`: the passing openings lie on one
+line except for a `2^-B` fraction of hash keys) and names what remains: the ROM extraction,
+the PRG, the hash family's universality, and the step from that line to bit-valued `w0`.
 
 **What is proved.**
 
@@ -40,6 +41,7 @@ whose bound is argued in its docstring) are the named hypotheses below this file
 Read with the probabilities of the protocol: the prover's messages up to `A~, B~` are fixed
 before `Δ`; if the extracted assignment fails a row or claim, then except with probability
 `1/|F|` over `χ` the batched defect is nonzero, and then at most 2 of the `2^{n_Δ}` keys accept.
+`VoleQsRbr` states these as counts over each round's challenges, from the parameter set.
 -/
 
 namespace PanZk.Zkvm.VoleQs
@@ -488,23 +490,11 @@ the claims. -/
 def constraints (C : Circuit) (claims : List (Lin × Bool)) : List Cons :=
   (C.rows.filter fun r => !linear r).map consRow ++ claims.map consClaim
 
-/-- An accepting run at three distinct keys, correlated on every wire that is not derived, with
-a batching vector that does not cancel a nonzero defect, gives an extended assignment that
-satisfies every row and every claim. -/
-theorem voleqs_sound (C : Circuit) (hord : Ordered C.inputs C.rows) (claims : List (Lin × Bool))
-    (q0 : F → Nat → F) (v0 : Nat → F) (w0 : Nat → Bool) (qstar : F → F) (vstar ustar : F)
-    (hcorr : ∀ Δ j, j ∉ derivedOuts C.rows → Corr (q0 Δ) v0 w0 Δ j) (hstar : ∀ Δ, qstar Δ = vstar + ustar * Δ)
-    (χ : Nat → F) (at' bt : F) (x y z : F) (hxy : x ≠ y) (hxz : x ≠ z) (hyz : y ≠ z)
-    (hacc : ∀ Δ ∈ [x, y, z], Accepts (keys Δ C.rows (q0 Δ)) (qstar Δ) Δ χ (constraints C claims) at' bt)
-    (hχ : (∀ k ∈ constraints C claims, k.defect (bits C.rows w0) = false) ∨
-      bsum χ (fun k => bit (k.defect (bits C.rows w0))) 0 (constraints C claims) ≠ 0) :
+/-- An assignment whose every constraint has a zero defect satisfies every row (derived rows by
+`bits_holds`) and every claim. -/
+theorem sat_of_defects (C : Circuit) (hord : Ordered C.inputs C.rows) (claims : List (Lin × Bool)) (w0 : Nat → Bool)
+    (hall : ∀ k ∈ constraints C claims, k.defect (bits C.rows w0) = false) :
     Sat C (bits C.rows w0) ∧ ∀ cl ∈ claims, cl.1.val (bits C.rows w0) = cl.2 := by
-  have hall : ∀ k ∈ constraints C claims, k.defect (bits C.rows w0) = false := by
-    rcases hχ with h | h
-    · exact h
-    · exact absurd (batch_zero_of_three (fun Δ => keys Δ C.rows (q0 Δ)) (tags C.rows v0) (bits C.rows w0) qstar vstar
-        ustar (fun Δ => keys_corr C.inputs Δ C.rows (q0 Δ) v0 w0 hord (hcorr Δ)) hstar χ _ at' bt x y z hxy hxz hyz
-        (hacc x (by simp)) (hacc y (by simp)) (hacc z (by simp))) h
   refine ⟨fun r hr => ?_, fun cl hcl => ?_⟩
   · by_cases hl : linear r = true
     · exact bits_holds C.inputs C.rows w0 hord r hr hl
@@ -516,6 +506,24 @@ theorem voleqs_sound (C : Circuit) (hord : Ordered C.inputs C.rows) (claims : Li
     apply hall
     simp only [constraints, List.mem_append, List.mem_map]
     exact Or.inr ⟨cl, hcl, rfl⟩
+
+/-- An accepting run at three distinct keys, correlated on every wire that is not derived, with
+a batching vector that does not cancel a nonzero defect, gives an extended assignment that
+satisfies every row and every claim. -/
+theorem voleqs_sound (C : Circuit) (hord : Ordered C.inputs C.rows) (claims : List (Lin × Bool))
+    (q0 : F → Nat → F) (v0 : Nat → F) (w0 : Nat → Bool) (qstar : F → F) (vstar ustar : F)
+    (hcorr : ∀ Δ j, j ∉ derivedOuts C.rows → Corr (q0 Δ) v0 w0 Δ j) (hstar : ∀ Δ, qstar Δ = vstar + ustar * Δ)
+    (χ : Nat → F) (at' bt : F) (x y z : F) (hxy : x ≠ y) (hxz : x ≠ z) (hyz : y ≠ z)
+    (hacc : ∀ Δ ∈ [x, y, z], Accepts (keys Δ C.rows (q0 Δ)) (qstar Δ) Δ χ (constraints C claims) at' bt)
+    (hχ : (∀ k ∈ constraints C claims, k.defect (bits C.rows w0) = false) ∨
+      bsum χ (fun k => bit (k.defect (bits C.rows w0))) 0 (constraints C claims) ≠ 0) :
+    Sat C (bits C.rows w0) ∧ ∀ cl ∈ claims, cl.1.val (bits C.rows w0) = cl.2 := by
+  apply sat_of_defects C hord claims w0
+  rcases hχ with h | h
+  · exact h
+  · exact absurd (batch_zero_of_three (fun Δ => keys Δ C.rows (q0 Δ)) (tags C.rows v0) (bits C.rows w0) qstar vstar
+      ustar (fun Δ => keys_corr C.inputs Δ C.rows (q0 Δ) v0 w0 hord (hcorr Δ)) hstar χ _ at' bt x y z hxy hxz hyz
+      (hacc x (by simp)) (hacc y (by simp)) (hacc z (by simp))) h
 
 /-! ## SHA-256 -/
 
@@ -529,6 +537,55 @@ theorem blockOf_bit (w : Nat → Bool) (i : Nat) (hi : i < 16) (j : Nat) (hj : j
   simp only [blockOf, Vector.getElem_ofFn, UInt32.toBitVec_ofBitVec, BitVec.getLsbD_cast,
     BitVec.getLsbD_ofBoolListLE]
   simp [hj]
+
+/-- The fixed `H_in` wires: keys `bit · Δ` at two distinct `Δ`, correlated with the extracted
+assignment, give that assignment's bits there (`vole_binding`). -/
+theorem fixed_bits (hord : Ordered shaCircuit.inputs shaCircuit.rows) (hin : Vector UInt32 8)
+    (q0 : F → Nat → F) (v0 : Nat → F) (w0 : Nat → Bool)
+    (hfix : ∀ Δ (i : Nat) (_ : i < 8) (j : Nat) (_ : j < 32), q0 Δ (32 * i + j) = bit (hin[i].toBitVec.getLsbD j) * Δ)
+    (hcorr : ∀ Δ j, j ∉ derivedOuts shaCircuit.rows → Corr (q0 Δ) v0 w0 Δ j) (x y : F) (hxy : x ≠ y) :
+    ∀ (i : Nat) (_ : i < 8) (j : Nat) (_ : j < 32), bits shaCircuit.rows w0 (32 * i + j) = hin[i].toBitVec.getLsbD j := by
+  -- The fixed wires are inputs, so not derived.
+  have hinput : ∀ j, j < shaCircuit.inputs → j ∉ derivedOuts shaCircuit.rows := by
+    intro j hj hm
+    simp only [derivedOuts, List.mem_map, List.mem_filter] at hm
+    obtain ⟨r, ⟨hr, _⟩, e⟩ := hm
+    have key : ∀ (rs : List Row), Ordered shaCircuit.inputs rs → ∀ r ∈ rs, shaCircuit.inputs ≤ r.out := by
+      intro rs
+      induction rs with
+      | nil => intro _ r hr; simp at hr
+      | cons r rs ih =>
+        intro ho r' hr'
+        rcases List.mem_cons.mp hr' with e | hr'
+        · exact e ▸ ho.1
+        · exact ih ho.2.2.2 r' hr'
+    have := key _ hord r hr
+    omega
+  intro i hi j hj
+  have hnd := hinput (32 * i + j) (by simp [shaCircuit, circuit]; omega)
+  have hb := vole_binding (v0 (32 * i + j)) 0 (w0 (32 * i + j)) (hin[i].toBitVec.getLsbD j) x y hxy
+    (by have := hcorr x _ hnd; unfold Corr at this; rw [← this, hfix x i hi j hj]; grind)
+    (by have := hcorr y _ hnd; unfold Corr at this; rw [← this, hfix y i hi j hj]; grind)
+  rw [show bits shaCircuit.rows w0 (32 * i + j) = w0 (32 * i + j) from bits_frame _ _ _ hnd]
+  exact hb.1
+
+/-- A satisfying assignment of `shaCircuit` with `H_in` on its first 256 wires and every output
+form equal to the claimed bit of `digest`: `digest` is the compression of `hin` and the block on
+wires `256 .. 767` (`sha256_xorand_sound`). -/
+theorem sha256_of_sat (hin digest : Vector UInt32 8) (claims : List (Lin × Bool))
+    (hclaims : ∀ (i : Nat) (_ : i < 8) (j : Nat) (hj : j < 32),
+      ((shaRun.val.getD i zeroW)[j], digest[i].toBitVec.getLsbD j) ∈ claims)
+    (w : Nat → Bool) (hsat : Sat shaCircuit w) (hcl : ∀ cl ∈ claims, cl.1.val w = cl.2)
+    (hH : ∀ (i : Nat) (_ : i < 8) (j : Nat) (_ : j < 32), w (32 * i + j) = hin[i].toBitVec.getLsbD j) :
+    digest = sha256Compress hin (blockOf w) := by
+  have hsha := sha256_xorand_sound w hsat hin (blockOf w) hH (fun i hi j hj => blockOf_bit w i hi j hj)
+  apply Vector.ext
+  intro i hi
+  apply UInt32.toBitVec_inj.mp
+  apply BitVec.eq_of_getLsbD_eq
+  intro j hj
+  rw [← hsha i hi j hj]
+  exact (hcl _ (hclaims i hi j hj)).symm
 
 /-- **The VOLE-in-the-head + Quicksilver proof of one SHA-256 compression.** The instance:
 `shaCircuit` with the `H_in` wires `32 i + j` fixed to `hin` (the verifier's keys there are
@@ -552,39 +609,6 @@ theorem voleqs_sha256 (hord : Ordered shaCircuit.inputs shaCircuit.rows) (hin di
     digest = sha256Compress hin (blockOf (bits shaCircuit.rows w0)) := by
   obtain ⟨hsat, hcl⟩ := voleqs_sound shaCircuit hord claims q0 v0 w0 qstar vstar ustar hcorr hstar χ at' bt x y z
     hxy hxz hyz hacc hχ
-  let w := bits shaCircuit.rows w0
-  -- The fixed wires are inputs, so not derived; binding at two keys gives their bits.
-  have hinput : ∀ j, j < shaCircuit.inputs → j ∉ derivedOuts shaCircuit.rows := by
-    intro j hj hm
-    simp only [derivedOuts, List.mem_map, List.mem_filter] at hm
-    obtain ⟨r, ⟨hr, _⟩, e⟩ := hm
-    have key : ∀ (rs : List Row), Ordered shaCircuit.inputs rs → ∀ r ∈ rs, shaCircuit.inputs ≤ r.out := by
-      intro rs
-      induction rs with
-      | nil => intro _ r hr; simp at hr
-      | cons r rs ih =>
-        intro ho r' hr'
-        rcases List.mem_cons.mp hr' with e | hr'
-        · exact e ▸ ho.1
-        · exact ih ho.2.2.2 r' hr'
-    have := key _ hord r hr
-    omega
-  have hH : ∀ (i : Nat) (_ : i < 8) (j : Nat) (_ : j < 32), w (32 * i + j) = hin[i].toBitVec.getLsbD j := by
-    intro i hi j hj
-    have hnd := hinput (32 * i + j) (by simp [shaCircuit, circuit]; omega)
-    have hb := vole_binding (v0 (32 * i + j)) 0 (w0 (32 * i + j)) (hin[i].toBitVec.getLsbD j) x y hxy
-      (by have := hcorr x _ hnd; unfold Corr at this; rw [← this, hfix x i hi j hj]; grind)
-      (by have := hcorr y _ hnd; unfold Corr at this; rw [← this, hfix y i hi j hj]; grind)
-    rw [show w (32 * i + j) = w0 (32 * i + j) from bits_frame _ _ _ hnd]
-    exact hb.1
-  have hsha := sha256_xorand_sound w hsat hin (blockOf w) hH
-    (fun i hi j hj => blockOf_bit w i hi j hj)
-  apply Vector.ext
-  intro i hi
-  apply UInt32.toBitVec_inj.mp
-  apply BitVec.eq_of_getLsbD_eq
-  intro j hj
-  rw [← hsha i hi j hj]
-  exact (hcl _ (hclaims i hi j hj)).symm
+  exact sha256_of_sat hin digest claims hclaims _ hsat hcl (fixed_bits hord hin q0 v0 w0 hfix hcorr x y hxy)
 
 end PanZk.Zkvm.VoleQs

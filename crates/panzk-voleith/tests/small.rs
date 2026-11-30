@@ -254,14 +254,14 @@ fn qrom_sets_below_any_round_bound_are_refused() {
     let mut k = q.k.clone();
     k[0] -= 1;
     assert_eq!(Params { k, ..q.clone() }.check(), Err(VoleError::Params));
-    // Consistency round: three rows are 960 bits < 3 * 250 + 263.
+    // Consistency round: three rows are 960 bits < 3 * 250 + 265.
     assert_eq!(Params { hash_rows: 3, ..q.clone() }.check(), Err(VoleError::Params));
     // FAEST-128s's two rows meet the classical round but not the QROM one.
     assert_eq!(Params { level: Level::Qrom, seed: SeedLen::L256, ..Params::faest_128s() }.check(), Err(VoleError::Params));
     // 128-bit keys are refused at the QROM level.
     assert_eq!(Params { seed: SeedLen::L128, ..q.clone() }.check(), Err(VoleError::Params));
     // FAEST-128s with a 144-bit hash, as shipped before, fails its own (classical) consistency
-    // round: 3 * 121 + 125 bits are needed.
+    // round: 3 * 121 + 127 bits are needed.
     assert_eq!(Params { hash_rows: 1, ..Params::faest_128s() }.check(), Err(VoleError::Params));
 }
 
@@ -275,4 +275,16 @@ fn a_parameter_set_without_grinding_proves() {
     let proof = prove(inst.clone(), &p, c.eval(&pin), [6; 32]).unwrap();
     assert_eq!(proof.ctr, 0);
     assert_eq!(verify(&inst, &p, &proof), Ok(()));
+}
+
+/// The shipped sets as Lean's `VoleQsRbr.Params` reads them (`nΔ, w, r, fieldBits, B`): the
+/// round theorems there are instantiated at `qromS`, `faest128s` and `faest128f`, whose `ok` is
+/// checked by `decide`. A change to a set here without the Lean instance fails this test.
+#[test]
+fn shipped_sets_are_the_lean_instances() {
+    let view = |p: &Params| (p.n_delta(), p.w_grind as usize, p.hash_rows, 320, p.level.rbr_bits());
+    assert_eq!(view(&Params::qrom_s()), (250, 16, 4, 320, 265));
+    assert_eq!(view(&Params::qrom_f()), (250, 16, 4, 320, 265));
+    assert_eq!(view(&Params::faest_128s()), (121, 7, 2, 320, 127));
+    assert_eq!(view(&Params::faest_128f()), (120, 8, 2, 320, 127));
 }
