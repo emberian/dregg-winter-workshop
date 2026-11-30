@@ -18,3 +18,7 @@ path = "src/bin/bench_vec_spline.rs"
 [[bin]]
 name = "bench_dpf_dkg3"
 path = "src/bin/bench_dpf_dkg3.rs"
+
+[[bin]]
+name = "bench_matpcg"
+path = "src/bin/bench_matpcg.rs"
