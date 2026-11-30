@@ -1,0 +1,98 @@
+{
+ "description": "Checks behind notes/distill-plan.md section 4 finding 4. eot_tail_*: spikes/distill_eot_tail.py on the students saved by the run_B runs of distill_feasibility_smollm2.json (static: commit c2f73f8; static_tok, poly_tok: 4c1182c). sink_tokens: spikes/distill_sink_tokens.py over the whole vocabulary.",
+ "eot_tail_one_per_window": {
+  "windows": 589,
+  "eots_per_window": 1,
+  "teacher_sink_at_every_eot": 589,
+  "skip": {
+   "windows": 589,
+   "mean": 0.5486420392990112,
+   "p99": 0.7546815872192383,
+   "max": 0.8983891010284424,
+   "argmax_window": 22,
+   "worse_than_skip": null
+  },
+  "static_tok": {
+   "windows": 589,
+   "mean": 0.019350852817296982,
+   "p99": 0.03533397614955902,
+   "max": 0.06509437412023544,
+   "argmax_window": 581,
+   "worse_than_skip": 0,
+   "nonfinite_windows": 0
+  },
+  "poly_tok": {
+   "windows": 589,
+   "mean": 0.031236907467246056,
+   "p99": 0.053885385394096375,
+   "max": 0.07116365432739258,
+   "argmax_window": 581,
+   "worse_than_skip": 0,
+   "nonfinite_windows": 0
+  },
+  "static": {
+   "windows": 589,
+   "mean": 2.509714365005493,
+   "p99": 4.6630730628967285,
+   "max": 5.654091835021973,
+   "argmax_window": 131,
+   "worse_than_skip": 589,
+   "nonfinite_windows": 0
+  }
+ },
+ "eot_tail_two_per_window": {
+  "windows": 589,
+  "eots_per_window": 2,
+  "teacher_sink_at_every_eot": 589,
+  "skip": {
+   "windows": 589,
+   "mean": 0.5442089438438416,
+   "p99": 0.7504838705062866,
+   "max": 0.9107881784439087,
+   "argmax_window": 22,
+   "worse_than_skip": null
+  },
+  "static_tok": {
+   "windows": 589,
+   "mean": 0.01984272338449955,
+   "p99": 0.03555860370397568,
+   "max": 0.05762792006134987,
+   "argmax_window": 581,
+   "worse_than_skip": 0,
+   "nonfinite_windows": 0
+  },
+  "poly_tok": {
+   "windows": 589,
+   "mean": 0.03174784407019615,
+   "p99": 0.05342023819684982,
+   "max": 0.06676724553108215,
+   "argmax_window": 581,
+   "worse_than_skip": 0,
+   "nonfinite_windows": 0
+  }
+ },
+ "sink_tokens": {
+  "teacher": "HuggingFaceTB/SmolLM2-135M",
+  "block_input": 12,
+  "T": 128,
+  "positions": [
+   9,
+   64,
+   120
+  ],
+  "contexts": 2,
+  "factor": 20.0,
+  "vocab": 49152,
+  "placements_checked": 294912,
+  "sink_tokens": 1,
+  "sink_in_every_case": 1,
+  "tokens": [
+   {
+    "id": 0,
+    "text": "<|endoftext|>",
+    "cases": 6,
+    "max_ratio": 133.3184356689453
+   }
+  ]
+ }
+}
