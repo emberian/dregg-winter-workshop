@@ -20,6 +20,7 @@ import Dsig.Emit.Aes128GcmPtDescriptor
 import Dsig.Emit.MlDsa.KeccakF
 import Dsig.Emit.P256EcdsaDescriptor
 import Dsig.Hypergraph.Artifacts
+import Dsig.Ir.EvalCheck
 
 open Dsig.Ir
 open Dsig.Emit
@@ -30,7 +31,8 @@ open Dsig.DarkCoord
 Writes every Lean-emitted artifact under `WORKSPACE_ROOT/crates` (default: the repository this
 `lean/` directory belongs to):
 * `dsig-piop/descriptors/<name>.dsig.cbor` for each of `allEmittedDescriptors` and
-  `wotsMerkleEmittedDescriptors`;
+  `wotsMerkleEmittedDescriptors`, and `eval_product` (`Dsig.Ir.productDescriptor`, the eval-check
+  fixture);
 * `dsig-piop/tests/kat/lean_kat.txt`;
 * `dsig-dark-coord/descriptors/clearing_r1cs.dsig.cbor`;
 * `dsig-dark-coord/tests/kat/clearing_r1cs.kat.txt`;
@@ -82,6 +84,9 @@ private def descriptorArtifact (name : String) (desc : CanonicalDescriptor) :
   match validateDescriptor desc with
   | .error err => throw s!"schema error in {name}: {err}"
   | .ok () => pure ()
+  match validateEvalChecks desc with
+  | .error err => throw s!"eval check error in {name}: {err}"
+  | .ok () => pure ()
   unless Dcbor.WF (encodeDescriptor desc) do
     throw s!"non-canonical CBOR in {name}"
   unless decodeDescriptorBytes (encodeDescriptorBytes desc) == some desc do
@@ -109,7 +114,8 @@ private def allArtifacts (root : System.FilePath) :
   let dark := root / "crates" / "dsig-dark-coord"
   let mut files : List (System.FilePath × ByteArray) := []
   let mut report : List String := []
-  for (name, desc) in allEmittedDescriptors ++ wotsMerkleEmittedDescriptors do
+  for (name, desc) in allEmittedDescriptors ++ wotsMerkleEmittedDescriptors ++
+      [("eval_product", Dsig.Ir.productDescriptor "i")] do
     let (bytes, pin) ← descriptorArtifact name desc
     files := files ++ [(piop / "descriptors" / s!"{name}.dsig.cbor", bytes)]
     report := report ++ [s!"{name}\tcbor_bytes={bytes.size}\tcbor_pin={pin}"]

@@ -19,6 +19,7 @@ pub struct PiopDescriptor {
     buses: Vec<Bus>,
     before: Vec<BeforeBound>,
     keccak: Vec<KeccakGkrCall>,
+    evals: Vec<EvalCheck>,
 }
 
 impl PiopDescriptor {
@@ -57,6 +58,11 @@ impl PiopDescriptor {
 
     pub fn keccak_gkr_calls(&self) -> &[KeccakGkrCall] {
         &self.keccak
+    }
+
+    /// The polynomial identities checked at a verifier challenge (`Dsig.Ir.EvalCheck`).
+    pub fn eval_checks(&self) -> &[EvalCheck] {
+        &self.evals
     }
 }
 
@@ -185,10 +191,10 @@ impl Scalar for Ext5 {
 }
 
 /// A polynomial over the columns of one table.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub struct Expr(Node);
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 enum Node {
     Col(usize),
     Const(Fp),
@@ -549,5 +555,85 @@ impl KeccakGkrCall {
 
     pub fn instances(&self) -> usize {
         (1 << self.log_rows) / KECCAK_BITS_PER_INSTANCE
+    }
+}
+
+/// The polynomial `sum_rows weight(row) * value(row) * X^exponent(row)` over the rows of `table`
+/// (`Dsig.Ir.EmitEvalPoly`): `weight` and `exponent` are preprocessed columns, `value` is affine.
+#[derive(Debug)]
+pub struct EvalPoly {
+    table: usize,
+    weight: usize,
+    exponent: usize,
+    value: Expr,
+}
+
+impl EvalPoly {
+    pub fn table(&self) -> usize {
+        self.table
+    }
+
+    pub fn weight(&self) -> usize {
+        self.weight
+    }
+
+    pub fn exponent(&self) -> usize {
+        self.exponent
+    }
+
+    pub fn value(&self) -> &Expr {
+        &self.value
+    }
+}
+
+/// `coeff * X^shift * F(X) * V(X)`, with `F` read from `factor` (public and preprocessed
+/// columns only; `None` is `1`) and `V` from `poly`.
+#[derive(Debug)]
+pub struct EvalTerm {
+    coeff: Fp,
+    shift: u64,
+    factor: Option<EvalPoly>,
+    poly: EvalPoly,
+}
+
+impl EvalTerm {
+    pub fn coeff(&self) -> Fp {
+        self.coeff
+    }
+
+    pub fn shift(&self) -> u64 {
+        self.shift
+    }
+
+    pub fn factor(&self) -> Option<&EvalPoly> {
+        self.factor.as_ref()
+    }
+
+    pub fn poly(&self) -> &EvalPoly {
+        &self.poly
+    }
+}
+
+/// The identity `sum_terms coeff * X^shift * F(X) * V(X) = 0` in `Fp[X]`, checked by the
+/// verifier at one random point (`Dsig.Ir.evalCheckSat` is the relation). `degree` bounds the
+/// identity's degree; it is the Schwartz-Zippel numerator of the check.
+#[derive(Debug)]
+pub struct EvalCheck {
+    name: String,
+    terms: Vec<EvalTerm>,
+    degree: u64,
+}
+
+impl EvalCheck {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn terms(&self) -> &[EvalTerm] {
+        &self.terms
+    }
+
+    pub fn degree(&self) -> u64 {
+        self.degree
     }
 }

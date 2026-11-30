@@ -6,7 +6,7 @@ use crate::ir::{ColumnKind, PiopDescriptor};
 use crate::logup;
 use crate::oracle::{Claims, Commitment, EvalClaim, Oracle};
 use crate::proof::{Proof, Writer};
-use crate::protocol::{self, LABEL_COMMIT, LABEL_EVALS, Schedule};
+use crate::protocol::{self, LABEL_COMMIT, LABEL_EVAL_SUM, LABEL_EVALS, Schedule};
 use crate::sumcheck;
 use crate::witness::{Witness, WitnessError};
 use dsig_field::{Ext5, Fp, Transcript, poly};
@@ -84,6 +84,33 @@ pub fn prove_deferring(
         let point = logup::prove(leaves, &mut w, t);
         let finals: Vec<Ext5> = g.refs.iter().map(|&c| poly::mle_eval_base(&tc[c], &point)).collect();
         emit_evals(desc, deferred, g.table, &g.refs, &finals, point, &mut w, t, &mut claims);
+    }
+
+    // Eval checks: `rho`, one weight per check, then per table the claimed sum
+    // `sum_rows sum_groups W value` and a degree-2 sumcheck of it.
+    if !plan.evals.is_empty() {
+        let rho = t.challenge_ext();
+        let cw = protocol::powers(t.challenge_ext(), desc.eval_checks().len());
+        let weights = protocol::eval_weights(desc, cols, &plan.evals, rho, &cw);
+        for (et, ws) in plan.evals.iter().zip(weights) {
+            let table = &desc.tables()[et.table];
+            let tc = &cols[et.table];
+            let slot = protocol::slots(table, &et.refs);
+            let ng = et.groups.len();
+            let sum: Ext5 = (0..table.rows())
+                .map(|x| {
+                    et.groups.iter().zip(&ws).map(|(g, wg)| wg[x].mul_base(protocol::eval_value(desc, g[0]).eval(|c| tc[c][x]))).sum::<Ext5>()
+                })
+                .sum();
+            w.exts(t, LABEL_EVAL_SUM, &[sum]);
+            let mut tables = ws;
+            tables.extend(et.refs.iter().map(|&c| tc[c].iter().map(|v| Ext5::from_base(*v)).collect()));
+            let f = |v: &[Ext5]| {
+                et.groups.iter().enumerate().map(|(i, g)| v[i] * protocol::eval_value(desc, g[0]).eval(|c| v[ng + slot[c]])).sum()
+            };
+            let (point, finals) = sumcheck::prove(tables, 2, f, &mut w, t);
+            emit_evals(desc, deferred, et.table, &et.refs, &finals[ng..], point, &mut w, t, &mut claims);
+        }
     }
     Ok((w.finish(), claims))
 }
