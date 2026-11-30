@@ -204,7 +204,7 @@ pub fn table_blinding_holds(points: &[&[BinExt]], rho: &[BinExt]) -> bool {
 /// The blinding region a segment-blinded claim reads, as a sub-cube: every coordinate outside
 /// the span is fixed (the blinding coordinate to `1`, the others to the claim point's value there,
 /// which must be a bit). `None` for a table-blinded claim; `Err` if a fixed coordinate is not a bit.
-fn region(c: &ZkClaim) -> Result<Option<Vec<(usize, bool)>>, ()> {
+pub fn region(c: &ZkClaim) -> Result<Option<Vec<(usize, bool)>>, ()> {
     match &c.blind {
         Blinding::Segment { coord, span } => {
             let mut fixed = vec![(*coord, true)];
@@ -241,6 +241,11 @@ fn overlap(a: &[(usize, bool)], b: &[(usize, bool)]) -> bool {
 ///   (its *support*, every coordinate outside its span and blinding coordinate fixed to the point's
 ///   bit there) is disjoint from every other group's region. Disjoint regions alone do not suffice:
 ///   claim `i` can weigh claim `j`'s region and so read two linear views of those bits.
+///
+/// The argument below takes as given that every declared region holds uniform bits that the
+/// honest prover drew for it and that no relation reads: a coprocessor's `fill` must make it so
+/// (`tests/zk_regions.rs` checks it for the gate circuit and Twist). A region that held data
+/// would hide nothing, whatever these checks say.
 ///
 /// With [`segment_blinding_holds`] for each claim and [`table_blinding_holds`] for the lanes and
 /// the table-blinded claims, the random bits can then be solved in order: each group's region for

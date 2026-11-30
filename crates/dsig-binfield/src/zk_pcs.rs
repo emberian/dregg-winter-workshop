@@ -713,11 +713,18 @@ mod tests {
         affine_ntt(&p, params.d0(), dom, 0)
     }
 
+    /// Domain point `i` of the shipped affine domain: `X^d0 + i` (its bits are the coordinates in
+    /// the basis `1, X, ..., X^(d0-1)`). Pinned by `low_basis_has_degree_j`.
+    fn domain_point(params: &ZkPcsParams, i: usize) -> BinExt {
+        BinExt::from_gf64(GF2_64((1u64 << params.d0()) | i as u64))
+    }
+
     /// Lemma 4.4 needs `W_l = X_(2^l)` (the first pad's basis polynomial, a factor of every pad's)
     /// to be nonzero at every point the query phase can open. On the shipped affine domain
     /// `X^d0 + span(1, ..., X^(d0-1))` it has no zero. On the linear subspace of the same
-    /// dimension, the same twiddle bases with every shift `0`, it vanishes on the `2^l` points
-    /// of `span(1, ..., X^(l-1))`, and an opened symbol there would carry no pad.
+    /// dimension, the same twiddle bases with every shift `0`, its zeros are exactly the `2^l`
+    /// points of `span(1, ..., X^(l-1))` (indices below `2^l`), where an opened symbol would carry
+    /// no pad.
     #[test]
     fn pads_factor_has_no_zero_on_the_domain() {
         let params = ZkPcsParams::qrom_128(L).unwrap();
@@ -725,22 +732,54 @@ mod tests {
         assert!(unit_encoding(&params, &dom, 1 << L).iter().all(|&x| x != BinExt::ZERO));
         let mut linear = AffineDomain::new(params.d0(), params.v());
         linear.sh.iter_mut().for_each(|s| *s = GF2_64(0));
-        let zeros = unit_encoding(&params, &linear, 1 << L).iter().filter(|&&x| x == BinExt::ZERO).count();
-        assert_eq!(zeros, 1 << L);
+        let zeros: Vec<usize> =
+            unit_encoding(&params, &linear, 1 << L).iter().enumerate().filter(|(_, x)| **x == BinExt::ZERO).map(|(i, _)| i).collect();
+        assert_eq!(zeros, (0..1usize << L).collect::<Vec<_>>());
     }
 
     /// The novel basis's high polynomials factor as `X_(2^l + j) = W_l X_j` for every pad
-    /// `j < kappa < 2^l`: the hypothesis `hH` of `Dsig.Crypto.PadsInterpolation.pads_right_inverse`,
-    /// pointwise on the shipped domain.
+    /// `j < kappa < 2^l`, pointwise on the shipped domain: the hypothesis `hH` of
+    /// `Dsig.Crypto.PadsInterpolation.pads_right_inverse`. Also `q = kappa`: the stage-0 symbols the
+    /// query phase opens, `queries * 2^fold_0`, are exactly as many as the pads.
     #[test]
     fn high_basis_is_the_factor_times_the_low_basis() {
         let params = ZkPcsParams::qrom_128(L).unwrap();
-        assert!(params.pads < 1 << L, "the pads stay below 2^(l+1)");
+        assert!(params.pads < 1 << L, "every pad index j stays below 2^l");
+        assert_eq!(params.pads, params.queries << params.fold_schedule[0], "q = kappa");
         let dom = AffineDomain::new(params.d0(), params.v());
         let w = unit_encoding(&params, &dom, 1 << L);
-        for j in [0, 1, 2, 7, 100, params.pads - 1] {
+        for j in 0..params.pads {
             let (hi, lo) = (unit_encoding(&params, &dom, (1 << L) + j), unit_encoding(&params, &dom, j));
             assert!(hi.iter().zip(&lo).zip(&w).all(|((&h, &x), &f)| h == f * x), "pad {j}");
+        }
+    }
+
+    /// The leading divided difference `f[x_0, ..., x_n]` of the points `xs` and values `ys`.
+    fn leading_divided_difference(xs: &[BinExt], ys: &[BinExt]) -> BinExt {
+        let mut d = ys.to_vec();
+        for k in 1..xs.len() {
+            for i in (k..xs.len()).rev() {
+                d[i] = (d[i] + d[i - 1]) * (xs[i] + xs[i - k]).inverse();
+            }
+        }
+        d[xs.len() - 1]
+    }
+
+    /// `X_j` has degree exactly `j` (the hypothesis `hlead` of `pads_right_inverse`, with
+    /// `C_(j,j)` its leading coefficient): on the first `j + 1` domain points its leading divided
+    /// difference is nonzero, and on the first `j + 2` it is zero. The domain's point order is
+    /// pinned first: `X_1 = X` evaluates to the point itself.
+    #[test]
+    fn low_basis_has_degree_j() {
+        let params = ZkPcsParams::qrom_128(L).unwrap();
+        let dom = AffineDomain::new(params.d0(), params.v());
+        let x1 = unit_encoding(&params, &dom, 1);
+        assert!((0..x1.len()).all(|i| x1[i] == domain_point(&params, i)), "point i is X^d0 + i");
+        for j in (0..=40).chain([63, 64, 65, 100, 255, 256, 257, params.pads - 1]) {
+            let e = unit_encoding(&params, &dom, j);
+            let xs: Vec<BinExt> = (0..j + 2).map(|i| domain_point(&params, i)).collect();
+            assert_ne!(leading_divided_difference(&xs[..j + 1], &e[..j + 1]), BinExt::ZERO, "degree of X_{j} is at least j");
+            assert_eq!(leading_divided_difference(&xs, &e[..j + 2]), BinExt::ZERO, "degree of X_{j} is at most j");
         }
     }
 }
