@@ -2,9 +2,10 @@
 //! Real `Qwen/Qwen3.5-0.8B-Base` continual-memory epoch over the 3-custodian `C_127^(7)` `TM-HSS`.
 //!
 //! Usage: `qwen35_dark_continual [--model-dir <snapshot>] [--layer <0|1|2>] [--heads <1|2|4|8|16>]
-//! [--seed <u64>] [--secret-seed <64 hex>] [--tau <cos>] [--dump-features <file>]`
+//! [--seed <u64>] [--secret-seed <64 hex> --row-ledger <dir>] [--tau <cos>] [--dump-features <file>]`
 //! (`--seed`: the verifier's public coins, printed; `--secret-seed`: every key, share and encryption, never
-//! printed, fresh from the OS by default)
+//! printed, fresh from the OS by default. A kept secret seed re-derives the same client keys on every run, so
+//! it needs `--row-ledger`, the directory where their sample counts persist across runs.)
 //! (`--model-dir` falls back to `$QWEN35_SNAPSHOT_DIR`).
 
 use hfhss_benches::qwen35_bridge::{
@@ -49,6 +50,8 @@ fn parse_args() -> Result<Args, String> {
     let mut heads = GDN_HEADS;
     let mut seed = RandomState::new().hash_one(Instant::now());
     let mut secret_seed = TmRng::fresh_seed();
+    let mut kept_seed = false;
+    let mut ledger_dir: Option<PathBuf> = None;
     let mut tau = DEFAULT_TAU;
     let mut layer = QWEN35_MAX_GDN_PREFIX_LAYER;
     let mut dump = None;
@@ -63,7 +66,11 @@ fn parse_args() -> Result<Args, String> {
                     .map_err(|e| format!("--heads: {e}"))?
             }
             "--seed" => seed = val("--seed")?.parse().map_err(|e| format!("--seed: {e}"))?,
-            "--secret-seed" => secret_seed = parse_secret_seed(&val("--secret-seed")?)?,
+            "--secret-seed" => {
+                secret_seed = parse_secret_seed(&val("--secret-seed")?)?;
+                kept_seed = true;
+            }
+            "--row-ledger" => ledger_dir = Some(PathBuf::from(val("--row-ledger")?)),
             "--tau" => tau = val("--tau")?.parse().map_err(|e| format!("--tau: {e}"))?,
             "--layer" => {
                 layer = val("--layer")?
@@ -73,6 +80,11 @@ fn parse_args() -> Result<Args, String> {
             "--dump-features" => dump = Some(PathBuf::from(val("--dump-features")?)),
             other => return Err(format!("unknown argument {other}")),
         }
+    }
+    match (kept_seed, &ledger_dir) {
+        (true, None) => return Err("--secret-seed re-derives the same client keys on every run: pass --row-ledger <dir> so their sample counts persist".into()),
+        (_, Some(dir)) => hfhss_benches::row_ledger::set_state_dir(dir).map_err(|e| format!("--row-ledger: {e}"))?,
+        (false, None) => {}
     }
     let model_dir = model_dir
         .or_else(snapshot_dir_from_env)

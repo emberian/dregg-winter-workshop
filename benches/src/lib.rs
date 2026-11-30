@@ -21,6 +21,7 @@
 //!        + 17-round Streaming `B61Ext5` Sumcheck bound to the epoch inner-product factors.
 
 pub mod qwen35_bridge;
+pub mod row_ledger;
 
 pub const P61: u64 = (1u64 << 61) - (1u64 << 54) + 1; // 0x1fc0_0000_0000_0001
 pub const TWO_P61: u64 = P61 << 1;
@@ -1801,13 +1802,10 @@ pub struct TmRowCapExceeded {
 }
 
 /// Row counter of one client secret, shared by every [`TmClientKey`] holding it: keyed by a SHA3-256 digest of
-/// the secret, so a key re-derived from the same seed charges the same count. The count lives in this process;
-/// keeping it across restarts needs it stored with the seed.
-fn tm_row_ledger(slots: &[[Q27P61; GDN_NY]; C127_DEG]) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+/// the secret, so a key re-derived from the same seed charges the same count, in this process and, with a
+/// [`row_ledger::set_state_dir`] directory, across restarts.
+fn tm_row_ledger(slots: &[[Q27P61; GDN_NY]; C127_DEG]) -> std::sync::Arc<row_ledger::RowLedger> {
     use sha3::Digest;
-    use std::collections::HashMap;
-    use std::sync::{Arc, Mutex, OnceLock};
-    static LEDGER: OnceLock<Mutex<HashMap<[u8; 32], Arc<std::sync::atomic::AtomicU64>>>> = OnceLock::new();
     let mut h = sha3::Sha3_256::new();
     h.update(b"hfhss tm-hss client secret row ledger");
     for row in slots {
@@ -1817,15 +1815,14 @@ fn tm_row_ledger(slots: &[[Q27P61; GDN_NY]; C127_DEG]) -> std::sync::Arc<std::sy
         }
     }
     let id: [u8; 32] = h.finalize().into();
-    let mut ledger = LEDGER.get_or_init(Default::default).lock().expect("row ledger poisoned");
-    ledger.entry(id).or_default().clone()
+    row_ledger::RowLedger::shared("tmhss", &id)
 }
 
 /// The client's TM-HSS secret `s_conj` (`18 x 256` slots), from [`TmHssHeadState::enroll`]. Not `Clone`; the slots
 /// are private; [`TmClientKey::encrypt`] is the only way to encrypt under it and charges every row.
 pub struct TmClientKey {
     s_conj_slots: Box<[[Q27P61; GDN_NY]; C127_DEG]>,
-    rows_used: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    rows_used: std::sync::Arc<row_ledger::RowLedger>,
 }
 
 impl TmClientKey {
@@ -1834,9 +1831,9 @@ impl TmClientKey {
         Self { s_conj_slots, rows_used }
     }
 
-    /// Rows this secret has encrypted in this process.
+    /// Rows this secret has encrypted (in this process, or under the state directory).
     pub fn rows_used(&self) -> u64 {
-        self.rows_used.load(std::sync::atomic::Ordering::SeqCst)
+        self.rows_used.used()
     }
 
     /// Encrypts `vec_in` with `a` and noise from `rng`, charging [`GDN_DIM`] rows; the call that would cross
@@ -1844,9 +1841,7 @@ impl TmClientKey {
     pub fn encrypt(&self, vec_in: &[i64; GDN_DIM], rng: &mut TmRng) -> Result<TmSubringCt, TmRowCapExceeded> {
         let req = GDN_DIM as u64;
         self.rows_used
-            .fetch_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |u| {
-                u.checked_add(req).filter(|&n| n <= TM_SECRET_ROW_CAP)
-            })
+            .charge(req, TM_SECRET_ROW_CAP)
             .map_err(|rows_used| TmRowCapExceeded { requested_rows: req, rows_used, cap: TM_SECRET_ROW_CAP })?;
         Ok(TmSubringCt::encrypt_with(&self.s_conj_slots, vec_in, rng))
     }
@@ -3056,7 +3051,7 @@ mod tests {
         let seed = [0xc4; 32];
         let (key, _st) = TmHssHeadState::enroll(&s0, &mut TmRng::from_secret_seed(seed));
         let req = GDN_DIM as u64;
-        key.rows_used.store(TM_SECRET_ROW_CAP - req, std::sync::atomic::Ordering::SeqCst);
+        key.rows_used.charge(TM_SECRET_ROW_CAP - req - key.rows_used(), TM_SECRET_ROW_CAP).unwrap();
         let mut r = TmRng::from_os_entropy();
         assert!(key.encrypt(&q, &mut r).is_ok());
         assert_eq!(key.rows_used(), TM_SECRET_ROW_CAP);
