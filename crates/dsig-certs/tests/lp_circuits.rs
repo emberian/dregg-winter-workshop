@@ -234,3 +234,46 @@ fn farkas_random_infeasible_systems_verify() {
     }
     assert_eq!(proved, 4);
 }
+
+/// The Rust Farkas witness equals `Dsig.Emit.Certs.farkasAssign` on `farkas_r8_v3.kat.txt`, column
+/// for column (no proving).
+#[test]
+fn kat_farkas_witness_matches_lean() {
+    let kat = include_str!("kat/farkas_r8_v3.kat.txt");
+    let mut system = Vec::new();
+    let mut y: Vec<i128> = Vec::new();
+    let mut columns = Vec::new();
+    for line in kat.lines() {
+        let ws: Vec<&str> = line.split_whitespace().collect();
+        match ws[0] {
+            "system" => {
+                let v: Vec<i128> = ws[1..].iter().map(|x| x.parse().unwrap()).collect();
+                let (bound, coeff) = v.split_last().unwrap();
+                system.push(Inequality { coeff: coeff.to_vec(), bound: *bound });
+            }
+            "y" => y = ws[1..].iter().map(|x| x.parse().unwrap()).collect(),
+            "pub" | "wit" => {
+                let vals: Vec<u64> = ws[3..].iter().map(|x| x.parse().unwrap()).collect();
+                columns.push((ws[1].to_string(), ws[2].to_string(), vals));
+            }
+            other => panic!("unexpected KAT line kind {other}"),
+        }
+    }
+    let c = FarkasCircuit::r8_v3();
+    y.resize(c.row_capacity(), 0);
+    let w = c.witness(&system, &y);
+    assert!(!columns.is_empty());
+    for (t, col, lean) in &columns {
+        let ours: Vec<u64> = w.get(t, col).unwrap_or_else(|| panic!("column {t}.{col}")).iter().map(|v| v.value()).collect();
+        assert_eq!(&ours, lean, "column {t}.{col}");
+    }
+}
+
+/// `dsig-emit farkas` on `log_rows 3, vars 3, log_range 10` writes the pinned `farkas_r8_v3`
+/// descriptor; `from_user` reads its dimensions back.
+#[test]
+fn kat_farkas_from_user_dimensions() {
+    let c = FarkasCircuit::from_user(dsig_certs::pinned::Pinned::FarkasR8V3.load()).expect("farkas descriptor");
+    assert_eq!((c.row_capacity(), c.var_capacity(), c.half()), (8, 3, 512));
+    assert!(FarkasCircuit::from_user(dsig_certs::pinned::Pinned::DatalogPath.load()).is_err());
+}

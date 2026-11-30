@@ -32,6 +32,19 @@ impl FarkasCircuit {
         Self::load(pinned::Pinned::FarkasR8V3.load(), 3, 10)
     }
 
+    /// A descriptor `dsig-emit farkas` wrote, loaded under the pin it printed (with
+    /// [`pinned::load_user`]). The dimensions are read from the descriptor.
+    pub fn from_user(desc: PiopDescriptor) -> Result<Self, String> {
+        let (_, row) = desc.table("row").ok_or("no row table")?;
+        let (_, rng) = desc.table("rng").ok_or("no rng table")?;
+        let vars = (0..).take_while(|j| row.column(&format!("a{j}")).is_some()).count();
+        let range_bits = rng.rows().trailing_zeros();
+        if vars == 0 || rng.rows() != 1 << range_bits || desc.table("bnd").is_none() {
+            return Err("not a farkas descriptor".into());
+        }
+        Ok(Self::load(desc, vars, range_bits))
+    }
+
     fn load(desc: PiopDescriptor, vars: usize, range_bits: u32) -> Self {
         let (_, row) = desc.table("row").expect("row table");
         let rows = row.rows();
