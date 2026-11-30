@@ -44,7 +44,7 @@ of the statement.
 
 | option | what it buys | cost | status |
 |---|---|---|---|
-| one-compression nodes (`NodeHash::Compress`) | about half the unknowns per level: depth 13 instead of 7 in one ciphertext | the meter must build its tree this way; the tree rests on the compression function | built, tested |
+| one-compression nodes (`NodeHash::Compress`) | about half the unknowns per level: depth 13 instead of 6 in one ciphertext (16 samples per batch; RFC 6962 depth 7 is N = 391,892, 199 over) | the meter must build its tree this way; the tree rests on the compression function | built, tested |
 | split at a cut level (`escrow::split`) | any depth: one ciphertext per subtree, same key | 2^(depth − cut) ciphertexts; the meter publishes the cut level's nodes, and the encryptor checks they hash to the root | built, tested |
 | a new certificate at larger N | up to the 1,209,788-unknown hard bound at 100 bits, about 3x | recompute conditions I1 to I6 of Lemma B.2 with new constants. This is the paper's own machinery, not implemented here | not built |
 | hash-based meter signature inside the statement | a ciphertext made before the root exists | Lamport over SHA-256 is about 256 compressions (6.8 M unknowns) and WOTS+ is hundreds. Neither fits even the hard bound | not built; per-epoch encryption after signing avoids it |

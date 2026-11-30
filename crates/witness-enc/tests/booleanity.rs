@@ -8,7 +8,7 @@ use rand_chacha::ChaCha20Rng;
 use witness_enc::bqs::{Bqs, Constraint};
 use witness_enc::params::Params;
 use witness_enc::scheme::ablation::{decrypt_field_without_booleanity, encrypt_without_booleanity};
-use witness_enc::scheme::{decrypt_field, encrypt, DecryptOptions, Outcome};
+use witness_enc::scheme::{decrypt_field, DecryptOptions, Outcome};
 
 /// `1 * (2 x_1) = 4`, plus `x_2 * x_2 = x_2` so a second unknown appears.
 fn statement() -> Bqs {
@@ -39,13 +39,11 @@ fn attack(ct: &[u8], ablated: bool) -> Outcome {
     r.unwrap().0
 }
 
+/// The other half, refusal by the real scheme, is `tests/non_boolean.rs`, which always runs.
 #[test]
-fn a_non_boolean_solution_is_refused_with_booleanity_and_opens_without_it() {
+fn a_non_boolean_solution_opens_the_scheme_without_booleanity_points() {
     let s = statement();
     let p = Params::insecure_toy();
-    let mut ct = vec![];
-    encrypt(&s, &p, b"x = 2", &mut ct, &mut ChaCha20Rng::seed_from_u64(31)).unwrap();
-    assert!(matches!(attack(&ct, false), Outcome::Refused));
     let mut ct = vec![];
     encrypt_without_booleanity(&s, &p, b"x = 2", &mut ct, &mut ChaCha20Rng::seed_from_u64(31)).unwrap();
     assert!(matches!(attack(&ct, true), Outcome::Message(ref m) if m == b"x = 2"), "the ablated scheme should open: the test has no teeth otherwise");
