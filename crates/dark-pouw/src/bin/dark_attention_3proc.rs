@@ -288,13 +288,23 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     let mut p = Party::new(net, pair, urandom32());
     let mut seeds = RepSeeds { id, pair: kvpair, call: 0 };
     p.tamper = arg(args, "--tamper");
+    // `final_flush`: the construction before the output gates were flushed (the opening follows them unchecked)
+    let mut final_flush = true;
     for w in arg(args, "--weaken").iter().flat_map(|w| w.split(',')) {
         match w {
             "freivalds" => p.checks.freivalds = false,
             "mac" => p.checks.mac = false,
             "range" => p.checks.range = false,
+            "bits" => p.checks.bits = false,
+            "final_flush" => final_flush = false,
             _ => return Err(format!("unknown --weaken {w}")),
         }
+    }
+    // `final_bit_dealer` (suite): the truncation dealer deviation `bit_dealer` of vgates.rs, armed only for the gates
+    // after the last Freivalds check, which only the final flush can catch
+    let late_bit = p.tamper.as_deref() == Some("final_bit_dealer");
+    if late_bit {
+        p.tamper = None;
     }
     if let Some(gs) = &gsh {
         let inp = dec_u64(&p.net.client.recv().map_err(|e| e.to_string())?);
@@ -303,7 +313,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
             return Err("expected GO".into());
         }
         let t_on = Instant::now();
-        let o = gdn::custodian(&mut p, &mut seeds, gs, &inp)?;
+        let o = gdn::custodian(&mut p, &mut seeds, gs, &inp, late_bit, final_flush)?;
         let mut ov = o.v.clone();
         if p.fire("output") {
             ov[0] = fp61_add(ov[0], 1 << gdn::FV);
@@ -386,10 +396,18 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     p.net.set_stage("dec_check_values");
     let checked2 = check2.verify(&mut p);
     p.net.set_stage("dec_output");
+    if late_bit {
+        p.tamper = Some("bit_dealer".into());
+    }
     // o' / S: o' at 2^(OF + FQ) -> 2^20 first (|o'| <= S max|v| <= rows 2^VMAX), then times 1 / S at 2^INV_F
     let o20 = p.trunc_v(&o1, OF + FQ + (rows as f64).log2().ceil() as u32 + VMAX_LOG2 + 1, OF + FQ - 20, true, None);
     let pr = p.mul_rows(&o20, &inv, d); // |o| <= max|v| at 2^(20 + INV_F)
     let o = p.trunc_v(&pr, 20 + INV_F + VMAX_LOG2 + 2, 20 + INV_F - OUT_F, true, None);
+    // The output gates' bit checks and the product's sacrifice are compared only at a flush: flush before opening.
+    p.net.set_stage("dec_output_check");
+    if final_flush {
+        p.flush();
+    }
     let mut ov = o.v.clone();
     if p.fire("output") {
         ov[0] = fp61_add(ov[0], 1 << OUT_F);
@@ -771,6 +789,38 @@ const CLASSES: [(&str, usize, &str); 8] = [
     ("value_local", 2, "adds 2 to one entry of its local value product before authenticating it"),
 ];
 
+/// The `final_bit_dealer` class: the custodian that deals the last truncation deals a non-bit mask bit with
+/// consistent MACs (vgates.rs `bit_dealer`), armed only after the last Freivalds check. The real checker must abort at
+/// the final flush before the opening; without that flush (`--weaken final_flush`, the construction before it
+/// existed) the run must complete with the deviation fired, and the client's output MAC accepts. The dealer of that
+/// truncation is found by trying each custodian under the weakened checker. Returns (report line, JSON, ok).
+fn final_gate_class(threads: usize, mut go: impl FnMut(usize, Option<&str>) -> Result<(Vec<String>, f64), String>) -> (String, String, bool) {
+    let _ = threads;
+    let fired = |c: &[String]| c.iter().any(|x| x.contains("\"tamper_fired\":true"));
+    let mut found = None;
+    for who in 0..3 {
+        if let Ok((c, err)) = go(who, Some("final_flush")) {
+            if fired(&c) {
+                found = Some((who, err));
+                break;
+            }
+        }
+    }
+    let Some((who, weak_err)) = found else {
+        return ("final_bit_dealer: no custodian's deviation fired under the weakened checker -> FAIL".into(), "{\"class\":\"final_bit_dealer\",\"ok\":false}".into(), false);
+    };
+    let strong = go(who, None);
+    let strong_by_check = matches!(&strong, Err(e) if e.starts_with("CUSTODIAN_ABORT") && e.contains("MAC check with custodian") && e.contains("output"));
+    let ok = strong_by_check;
+    let line = format!(
+        "final_bit_dealer (custodian {who}): real checker {}; without the final flush accepts (client MAC ok) with output error {weak_err:.3e} -> {}",
+        if strong_by_check { "rejects at the final flush".to_string() } else { format!("{:?}", strong.as_ref().err().map(|e| e.chars().take(200).collect::<String>())) },
+        if ok { "ok" } else { "FAIL" }
+    );
+    let js = format!("{{\"class\":\"final_bit_dealer\",\"custodian\":{who},\"deviation\":\"deals a non-bit mask bit with consistent MACs in a truncation after the last Freivalds check\",\"real_checker_rejects_at_final_flush\":{strong_by_check},\"weakened\":\"final_flush\",\"weakened_output_error\":{weak_err:.4e},\"ok\":{ok}}}");
+    (line, js, ok)
+}
+
 /// `--layer gdn`: the chunked Gated-DeltaNet decode (`gdn.rs`), per-token traffic and time, and its suite.
 fn gdn_bench(args: &[String]) -> Result<(), String> {
     let threads: usize = arg(args, "--threads").map(|s| s.parse().unwrap()).unwrap_or(2);
@@ -849,6 +899,13 @@ fn gdn_bench(args: &[String]) -> Result<(), String> {
                 "{{\"class\":\"{class}\",\"custodian\":{who},\"deviation\":\"{what}\",\"real_checker_rejects_by_check\":{strong_by_check},\"abort_stage\":\"{stage}\",\"weakened\":\"freivalds,range\",\"weakened_accepts\":{weak_ok},\"weakened_fired\":{weak_fired},\"weakened_output_error\":{weak_err:.4e},\"ok\":{ok}}}"
             ));
         }
+    }
+    if args.iter().any(|a| a == "--suite") {
+        let c = chunks[0];
+        let (line, js, ok) = final_gate_class(threads, |who, weaken| gdn::run(&shape(c, c + 1), threads, Some(("final_bit_dealer", who)), weaken).map(|r| (r.custodians, r.err)));
+        println!("{line}");
+        suite.push(js);
+        all_ok &= ok;
     }
     if let Some(path) = arg(args, "--json") {
         let json = format!(
@@ -941,6 +998,14 @@ fn bench_main(args: &[String]) -> Result<(), String> {
                 "{{\"class\":\"{class}\",\"custodian\":{who},\"deviation\":\"{what}\",\"real_checker_rejects_by_check\":{strong_by_check},\"weakened\":\"freivalds,range\",\"weakened_accepts\":{weak_ok},\"without_freivalds_only\":{only_freivalds:?},\"weakened_fired\":{weak_fired},\"weakened_output_error\":{weak_err:.4e},\"ok\":{ok}}}"
             ));
         }
+    }
+    if args.iter().any(|a| a == "--suite") {
+        let (line, js, ok) = final_gate_class(threads, |who, weaken| {
+            run(&shape(*ts.first().unwrap()), threads, Some(("final_bit_dealer", who)), weaken).map(|r| (r.custodians, r.err_maxfree))
+        });
+        println!("{line}");
+        suite.push(js);
+        all_ok &= ok;
     }
     if let Some(path) = arg(args, "--json") {
         let json = format!(
