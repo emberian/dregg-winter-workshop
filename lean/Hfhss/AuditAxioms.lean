@@ -12,6 +12,7 @@ import Hfhss.SettlementSoundness
 import Hfhss.ScalarOneHot
 import Hfhss.CompactMlweDistributions
 import Hfhss.WeightRandomizer
+import Hfhss.PcgSacrifice
 
 /-!
 # Kernel Axiom Audit (`seL4` Verification Bar)
@@ -863,3 +864,21 @@ and zero custom `axiom` declarations.
 /-- info: 'Hfhss.DarkPouw.WeightRandomizer.unitB_iff' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms Hfhss.DarkPouw.WeightRandomizer.unitB_iff
+
+
+-- PcgSacrifice: the post-commitment sacrifice of PCG products (pcgcorr.rs)
+/-- info: 'Hfhss.PcgSacrifice.sacResidual_errors' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.PcgSacrifice.sacResidual_errors
+
+/-- info: 'Hfhss.PcgSacrifice.sacrifice_coin_accepts_le_one' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.PcgSacrifice.sacrifice_coin_accepts_le_one
+
+/-- info: 'Hfhss.PcgSacrifice.sacrifice_value_only_error_never_accepted' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.PcgSacrifice.sacrifice_value_only_error_never_accepted
+
+/-- info: 'Hfhss.PcgSacrifice.sacrifice_accepts_error_chosen_after_coin' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.PcgSacrifice.sacrifice_accepts_error_chosen_after_coin
