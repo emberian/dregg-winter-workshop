@@ -120,7 +120,7 @@ fn honest_tables_satisfy_the_wiring() {
 /// program's result is not 0.
 #[test]
 fn glue_rejections_violate_the_wiring() {
-    for name in ["wrong_challenge", "up_clear", "uv_missing", "bs_without_be", "counter_replay", "wrong_blind"] {
+    for name in ["wrong_challenge", "up_clear", "uv_missing", "bs_without_be", "ed_without_extensions", "counter_replay", "wrong_blind"] {
         let (stmt, a) = vector(name);
         let sys = system(&stmt);
         let run = sys.run(&stmt, &a).expect("a run");

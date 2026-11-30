@@ -201,6 +201,29 @@
     }
   },
   {
+    "name": "ed_without_extensions",
+    "comment": "ED set on 37 bytes of authenticator data, re-signed",
+    "failing": [
+      "authDataShape"
+    ],
+    "statement": {
+      "rp_id": "example.com",
+      "challenge": "16c2dec9c888ca7641a56f64fc114f4571cce75c207dd22adf252735c6a6c918",
+      "origin": "https://example.com",
+      "stored_sign_count": 41,
+      "require_uv": false,
+      "key_commitment": "23d243bfd3cdb152030fcfd9d8806e5d058398a2e48216dab3f328e576ea3032"
+    },
+    "assertion": {
+      "authenticator_data": "a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce19479d0000002a",
+      "client_data_json": "7b2274797065223a22776562617574686e2e676574222c226368616c6c656e6765223a2246734c6579636949796e5a427057396b5f4246505258484d35317767666449713379556e4e63616d795267222c226f726967696e223a2268747470733a2f2f6578616d706c652e636f6d222c2263726f73734f726967696e223a66616c73657d",
+      "credential_public_key": "a5010203262001215820f8f13697e42392a80e21b1274431239a49cd28b64f4489337edd8523336043b92258208e94927250ae2178cfe0a1bbe946c4ed8c5f7675233fd18a65efbe81558cea38",
+      "blind": "9757304a0e8eada8606a093f2c43b0e825f520de83948ca88c1a84a8e4789bd9",
+      "sig_r": "c0d99b1ace9c084bb9dca439cb120c28d817a8607550d58ca77a1a78659e935a",
+      "sig_s": "fab159a728454338dd603dcec8a8a0ddbd4342036064116c7ea63d302a6291ed"
+    }
+  },
+  {
     "name": "counter_replay",
     "comment": "the RP already saw this counter value",
     "failing": [

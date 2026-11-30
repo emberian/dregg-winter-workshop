@@ -311,6 +311,10 @@ async fn main() {
     v.push(x.resign(&key).vector("bs_without_be", "BS set without BE, re-signed", &["backupState"]));
 
     let mut x = base.clone();
+    x.auth_data[32] = flags | 0x80;
+    v.push(x.resign(&key).vector("ed_without_extensions", "ED set on 37 bytes of authenticator data, re-signed", &["authDataShape"]));
+
+    let mut x = base.clone();
     x.stored = COUNTER_BEFORE + 1;
     v.push(x.vector("counter_replay", "the RP already saw this counter value", &["signCount"]));
 
