@@ -267,17 +267,32 @@ type ByRel = std::collections::HashMap<u64, Vec<usize>>;
 /// the atom's relation can match, so walking `by_rel` visits the same indices, in the same order,
 /// as walking every known fact.
 fn bindings(width: usize, known: &[Fact], by_rel: &ByRel, body: &[Atom], env: Vec<Option<u64>>) -> Vec<(Vec<Option<u64>>, Vec<usize>)> {
-    let Some((a, rest)) = body.split_first() else { return vec![(env, Vec::new())] };
     let mut out = Vec::new();
+    bindings_into(width, known, by_rel, body, env, &mut Vec::with_capacity(body.len()), &mut out);
+    out
+}
+
+/// Depth-first over the body atoms; `path` holds the indices matched so far, in body order.
+fn bindings_into(
+    width: usize,
+    known: &[Fact],
+    by_rel: &ByRel,
+    body: &[Atom],
+    env: Vec<Option<u64>>,
+    path: &mut Vec<usize>,
+    out: &mut Vec<(Vec<Option<u64>>, Vec<usize>)>,
+) {
+    let Some((a, rest)) = body.split_first() else {
+        out.push((env, path.clone()));
+        return;
+    };
     for &idx in by_rel.get(&a.rel).map_or(&[][..], |v| &v[..]) {
         if let Some(env2) = match_atom(width, a, &known[idx], env.clone()) {
-            for (e, mut is) in bindings(width, known, by_rel, rest, env2) {
-                is.insert(0, idx);
-                out.push((e, is));
-            }
+            path.push(idx);
+            bindings_into(width, known, by_rel, rest, env2, path, out);
+            path.pop();
         }
     }
-    out
 }
 
 /// `deriveRound`.
