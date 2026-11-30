@@ -55,11 +55,15 @@ fn vectors() -> Vec<(String, Statement, Assertion)> {
         .collect()
 }
 
-/// Whether the binary half accepts `a` for `stmt`: the statement checks pass, an honest
-/// assignment exists, and it satisfies every row, fixed wire and claim.
+/// Whether the binary half accepts `a` for `stmt`: a program exists for the statement's shape
+/// (a statement whose challenge and origin give another prefix length has none, and is rejected),
+/// the statement checks pass, and the honest assignment satisfies every row, fixed wire and
+/// claim. The assignment must exist for an assertion of the program's shape: a builder failure is
+/// a test failure, not a rejection.
 fn accepts(stmt: &Statement, a: &Assertion) -> bool {
     let Ok(sys) = VoleSystem::new(stmt) else { return false };
-    sys.check_statement(stmt).is_ok() && sys.witness(stmt, a).is_ok_and(|w| sys.holds(stmt, &w))
+    let w = sys.witness(stmt, a).expect("an assignment for an assertion of the program's shape");
+    sys.check_statement(stmt).is_ok() && sys.holds(stmt, &w)
 }
 
 /// The half accepts a vector exactly when every check it fails is the signature. The signature is
