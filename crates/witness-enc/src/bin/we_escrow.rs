@@ -5,6 +5,8 @@
 //! we_escrow shape  DEPTH SAMPLES
 //! we_escrow run    DEPTH SAMPLES toy|table4 CIPHERTEXT_PATH [--forced-non-witness]
 //!
+//! The node hash is RFC 6962 unless `WE_NODE=compress`.
+//!
 //! `run` writes the ciphertext to CIPHERTEXT_PATH (created; never overwritten) and reads it
 //! back for decryption. With `--forced-non-witness` it also pushes a within-envelope leaf
 //! through the truncating decryption path, which must refuse.
@@ -14,11 +16,11 @@ use rand::RngCore;
 use std::fs::File;
 use std::io::{BufReader, BufWriter};
 use std::time::Instant;
-use witness_enc::escrow::{batch_bytes, build, leaf_hash, levels, path, Evidence, Sample, Statement, DEMO_ENVELOPE};
+use witness_enc::escrow::{batch_bytes, build, leaf_hash, levels, path, Evidence, NodeHash, Sample, Statement, DEMO_ENVELOPE};
 use witness_enc::params::{ciphertext_bytes, Params};
 use witness_enc::scheme::{decrypt, decrypt_forced, encrypt, DecryptOptions, Outcome};
 
-fn tree(depth: usize, samples: usize, bad: u64) -> (Statement, Vec<Vec<Sample>>, Vec<Vec<[u8; 32]>>) {
+fn tree(node: NodeHash, depth: usize, samples: usize, bad: u64) -> (Statement, Vec<Vec<Sample>>, Vec<Vec<[u8; 32]>>) {
     let mut rng = OsRng;
     let mut batches: Vec<Vec<Sample>> = (0..1u64 << depth)
         .map(|_| {
@@ -30,8 +32,8 @@ fn tree(depth: usize, samples: usize, bad: u64) -> (Statement, Vec<Vec<Sample>>,
     batches[bad as usize][samples / 2].power = 231;
     let (meter, epoch) = (7, 1_790_000_000);
     let leaves: Vec<[u8; 32]> = batches.iter().map(|b| leaf_hash(&batch_bytes(meter, epoch, b))).collect();
-    let lv = levels(&leaves);
-    let st = Statement { root: lv[depth][0], depth, meter_id: meter, epoch, samples, envelope: DEMO_ENVELOPE };
+    let lv = levels(node, &leaves);
+    let st = Statement { root: lv[depth][0], depth, node, meter_id: meter, epoch, samples, envelope: DEMO_ENVELOPE };
     (st, batches, lv)
 }
 
@@ -39,8 +41,13 @@ fn main() -> Result<()> {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let depth: usize = a.get(1).context("DEPTH")?.parse()?;
     let samples: usize = a.get(2).context("SAMPLES")?.parse()?;
+    let node = match std::env::var("WE_NODE").as_deref() {
+        Ok("compress") => NodeHash::Compress,
+        Ok("rfc6962") | Err(_) => NodeHash::Rfc6962,
+        Ok(x) => bail!("WE_NODE: rfc6962 | compress, not {x}"),
+    };
     let bad = (1u64 << depth) - 2;
-    let (st, batches, lv) = tree(depth, samples, bad);
+    let (st, batches, lv) = tree(node, depth, samples, bad);
     let t = Instant::now();
     let (s, _) = build(&st, None)?;
     let build_s = t.elapsed().as_secs_f64();
@@ -49,7 +56,7 @@ fn main() -> Result<()> {
     match a.first().map(String::as_str) {
         Some("shape") => {
             println!(
-                "{{\"depth\":{depth},\"samples\":{samples},\"unknowns\":{},\"constraints\":{},\"fmax\":{},\"nonzeros\":{},\"table4_ciphertext_bytes\":{}}}",
+                "{{\"node\":\"{node:?}\",\"depth\":{depth},\"samples\":{samples},\"unknowns\":{},\"constraints\":{},\"fmax\":{},\"nonzeros\":{},\"table4_ciphertext_bytes\":{}}}",
                 sh.unknowns,
                 sh.constraints,
                 sh.fmax,
@@ -103,7 +110,7 @@ fn main() -> Result<()> {
                 );
             }
             println!(
-                "{{\"depth\":{depth},\"samples\":{samples},\"unknowns\":{},\"constraints\":{},\"fmax\":{},\"nonzeros\":{},\"build_s\":{build_s:.2},\"threads\":{},\"ciphertext_bytes\":{ct_len},\"g1\":{},\"g2\":{},\"encrypt_s\":{enc_s:.1},\"encrypt_qap_s\":{:.1},\"decrypt_s\":{dec_s:.1},\"decrypt_prepare_s\":{:.1},\"decrypt_combine_s\":{:.1},\"decrypt_search_s\":{:.1},\"baby_steps\":{},\"giant_steps\":{},\"full_checks\":{},\"t\":{},\"roundtrip\":{ok},\"forced_non_witness\":{forced_json}}}",
+                "{{\"node\":\"{node:?}\",\"depth\":{depth},\"samples\":{samples},\"unknowns\":{},\"constraints\":{},\"fmax\":{},\"nonzeros\":{},\"build_s\":{build_s:.2},\"threads\":{},\"ciphertext_bytes\":{ct_len},\"g1\":{},\"g2\":{},\"encrypt_s\":{enc_s:.1},\"encrypt_qap_s\":{:.1},\"decrypt_s\":{dec_s:.1},\"decrypt_prepare_s\":{:.1},\"decrypt_combine_s\":{:.1},\"decrypt_search_s\":{:.1},\"baby_steps\":{},\"giant_steps\":{},\"full_checks\":{},\"t\":{},\"roundtrip\":{ok},\"forced_non_witness\":{forced_json}}}",
                 sh.unknowns,
                 sh.constraints,
                 sh.fmax,
