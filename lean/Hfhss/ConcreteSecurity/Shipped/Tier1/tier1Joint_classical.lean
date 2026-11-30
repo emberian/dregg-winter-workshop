@@ -19,177 +19,138 @@ open Hfhss.ConcreteSecurity
 
 
 def tier1Joint.classical.blocks0 : List Block :=
-  [mkBlock tier1Joint.weights 0 2303 397 [],
-   mkBlock tier1Joint.weights 2 2301 397 [],
-   mkBlock tier1Joint.weights 4 2299 397 [],
-   mkBlock tier1Joint.weights 6 2297 397 [],
-   mkBlock tier1Joint.weights 8 2295 397 [],
-   mkBlock tier1Joint.weights 10 2293 397 [],
-   mkBlock tier1Joint.weights 12 2291 397 []]
+  [mkBlock tier1Joint.weights 0 2303 435 [],
+   mkBlock tier1Joint.weights 2 2301 435 [],
+   mkBlock tier1Joint.weights 4 2299 435 [],
+   mkBlock tier1Joint.weights 6 2297 435 [],
+   mkBlock tier1Joint.weights 8 2295 435 [],
+   mkBlock tier1Joint.weights 10 2293 435 [],
+   mkBlock tier1Joint.weights 12 2291 435 [],
+   mkBlock tier1Joint.weights 14 2289 435 [],
+   mkBlock tier1Joint.weights 16 2287 435 [],
+   mkBlock tier1Joint.weights 18 2285 435 [],
+   mkBlock tier1Joint.weights 20 2283 435 []]
 
 def tier1Joint.classical.blocks1 : List Block :=
-  [mkBlock tier1Joint.weights 14 2289 397 [],
-   mkBlock tier1Joint.weights 16 2287 397 [],
-   mkBlock tier1Joint.weights 18 2285 397 [],
-   mkBlock tier1Joint.weights 20 2283 397 [],
-   mkBlock tier1Joint.weights 22 2281 397 [],
-   mkBlock tier1Joint.weights 24 2279 397 [],
-   mkBlock tier1Joint.weights 26 2277 397 []]
+  [mkBlock tier1Joint.weights 22 2281 435 [],
+   mkBlock tier1Joint.weights 24 2279 435 [54],
+   mkBlock tier1Joint.weights 26 2277 435 [59],
+   mkBlock tier1Joint.weights 28 2275 435 [63],
+   mkBlock tier1Joint.weights 30 2273 435 [67],
+   mkBlock tier1Joint.weights 32 2271 435 [72],
+   mkBlock tier1Joint.weights 34 2269 435 [76],
+   mkBlock tier1Joint.weights 36 2267 435 [81],
+   mkBlock tier1Joint.weights 38 2265 435 [85],
+   mkBlock tier1Joint.weights 40 2263 435 [90],
+   mkBlock tier1Joint.weights 42 2261 435 [94]]
 
 def tier1Joint.classical.blocks2 : List Block :=
-  [mkBlock tier1Joint.weights 28 2275 397 [],
-   mkBlock tier1Joint.weights 30 2273 397 [],
-   mkBlock tier1Joint.weights 32 2271 397 [],
-   mkBlock tier1Joint.weights 34 2269 397 [],
-   mkBlock tier1Joint.weights 36 2267 397 [50],
-   mkBlock tier1Joint.weights 38 2265 397 [52],
-   mkBlock tier1Joint.weights 40 2263 397 [55]]
+  [mkBlock tier1Joint.weights 44 2259 435 [98],
+   mkBlock tier1Joint.weights 46 2257 435 [103],
+   mkBlock tier1Joint.weights 48 2255 435 [107],
+   mkBlock tier1Joint.weights 50 2253 435 [111],
+   mkBlock tier1Joint.weights 52 2251 435 [116],
+   mkBlock tier1Joint.weights 54 2249 435 [120],
+   mkBlock tier1Joint.weights 56 2247 435 [125],
+   mkBlock tier1Joint.weights 58 2245 435 [129],
+   mkBlock tier1Joint.weights 60 2243 435 [133],
+   mkBlock tier1Joint.weights 62 2241 435 [138],
+   mkBlock tier1Joint.weights 64 2239 435 [142]]
 
 def tier1Joint.classical.blocks3 : List Block :=
-  [mkBlock tier1Joint.weights 42 2261 397 [58],
-   mkBlock tier1Joint.weights 44 2259 397 [60],
-   mkBlock tier1Joint.weights 46 2257 397 [63],
-   mkBlock tier1Joint.weights 48 2255 397 [65],
-   mkBlock tier1Joint.weights 50 2253 397 [68],
-   mkBlock tier1Joint.weights 52 2251 397 [70],
-   mkBlock tier1Joint.weights 54 2249 397 [73]]
+  [mkBlock tier1Joint.weights 66 2237 435 [147],
+   mkBlock tier1Joint.weights 68 2235 435 [150],
+   mkBlock tier1Joint.weights 70 2233 435 [150],
+   mkBlock tier1Joint.weights 72 2231 435 [150],
+   mkBlock tier1Joint.weights 74 2229 435 [150],
+   mkBlock tier1Joint.weights 76 2227 435 [150],
+   mkBlock tier1Joint.weights 78 2225 435 [150],
+   mkBlock tier1Joint.weights 80 2223 435 [150],
+   mkBlock tier1Joint.weights 82 2221 435 [150],
+   mkBlock tier1Joint.weights 84 2219 435 [150],
+   mkBlock tier1Joint.weights 86 2217 435 [150]]
 
 def tier1Joint.classical.blocks4 : List Block :=
-  [mkBlock tier1Joint.weights 56 2247 397 [76],
-   mkBlock tier1Joint.weights 58 2245 397 [78],
-   mkBlock tier1Joint.weights 60 2243 397 [81],
-   mkBlock tier1Joint.weights 62 2241 397 [83],
-   mkBlock tier1Joint.weights 64 2239 397 [86],
-   mkBlock tier1Joint.weights 66 2237 397 [88],
-   mkBlock tier1Joint.weights 68 2235 397 [91]]
+  [mkBlock tier1Joint.weights 88 2215 435 [150],
+   mkBlock tier1Joint.weights 90 2213 435 [150],
+   mkBlock tier1Joint.weights 92 2211 435 [150],
+   mkBlock tier1Joint.weights 94 2209 435 [150],
+   mkBlock tier1Joint.weights 96 2207 435 [150],
+   mkBlock tier1Joint.weights 98 2205 435 [150],
+   mkBlock tier1Joint.weights 100 2203 435 [150],
+   mkBlock tier1Joint.weights 102 2201 435 [150],
+   mkBlock tier1Joint.weights 104 2199 435 [150],
+   mkBlock tier1Joint.weights 106 2197 435 [150],
+   mkBlock tier1Joint.weights 108 2195 435 [150]]
 
 def tier1Joint.classical.blocks5 : List Block :=
-  [mkBlock tier1Joint.weights 70 2233 397 [94],
-   mkBlock tier1Joint.weights 72 2231 397 [97],
-   mkBlock tier1Joint.weights 74 2229 397 [99],
-   mkBlock tier1Joint.weights 76 2227 397 [102],
-   mkBlock tier1Joint.weights 78 2225 397 [104],
-   mkBlock tier1Joint.weights 80 2223 397 [107],
-   mkBlock tier1Joint.weights 82 2221 397 [109]]
+  [mkBlock tier1Joint.weights 110 2193 435 [150],
+   mkBlock tier1Joint.weights 112 2191 435 [150],
+   mkBlock tier1Joint.weights 114 2189 435 [150],
+   mkBlock tier1Joint.weights 116 2187 435 [150],
+   mkBlock tier1Joint.weights 118 2185 435 [150],
+   mkBlock tier1Joint.weights 120 2183 435 [150],
+   mkBlock tier1Joint.weights 122 2181 435 [150],
+   mkBlock tier1Joint.weights 124 2179 435 [150],
+   mkBlock tier1Joint.weights 126 2177 435 [150]]
 
-def tier1Joint.classical.blocks6 : List Block :=
-  [mkBlock tier1Joint.weights 84 2219 397 [112],
-   mkBlock tier1Joint.weights 86 2217 397 [115],
-   mkBlock tier1Joint.weights 88 2215 397 [117],
-   mkBlock tier1Joint.weights 90 2213 397 [120],
-   mkBlock tier1Joint.weights 92 2211 397 [122],
-   mkBlock tier1Joint.weights 94 2209 397 [125],
-   mkBlock tier1Joint.weights 96 2207 397 [127]]
+def tier1Joint.classical.blocks6.b : Block :=
+  mkBlock tier1Joint.weights 128 0 50 [58, 74, 150]
 
-def tier1Joint.classical.blocks7 : List Block :=
-  [mkBlock tier1Joint.weights 98 2205 397 [130],
-   mkBlock tier1Joint.weights 100 2203 397 [133],
-   mkBlock tier1Joint.weights 102 2201 397 [136],
-   mkBlock tier1Joint.weights 104 2199 397 [138],
-   mkBlock tier1Joint.weights 106 2197 397 [141],
-   mkBlock tier1Joint.weights 108 2195 397 [143],
-   mkBlock tier1Joint.weights 110 2193 397 [143]]
-
-def tier1Joint.classical.blocks8 : List Block :=
-  [mkBlock tier1Joint.weights 112 2191 397 [143],
-   mkBlock tier1Joint.weights 114 2189 397 [143],
-   mkBlock tier1Joint.weights 116 2187 397 [143],
-   mkBlock tier1Joint.weights 118 2185 397 [143],
-   mkBlock tier1Joint.weights 120 2183 397 [143],
-   mkBlock tier1Joint.weights 122 2181 397 [143],
-   mkBlock tier1Joint.weights 124 2179 397 [143]]
-
-def tier1Joint.classical.blocks9 : List Block :=
-  [mkBlock tier1Joint.weights 126 2177 397 [143],
-   mkBlock tier1Joint.weights 128 2169 397 [143],
-   mkBlock tier1Joint.weights 136 2161 397 [143],
-   mkBlock tier1Joint.weights 144 2153 397 [143],
-   mkBlock tier1Joint.weights 152 2145 397 [143],
-   mkBlock tier1Joint.weights 160 2137 397 [143],
-   mkBlock tier1Joint.weights 168 2129 397 [143]]
-
-def tier1Joint.classical.blocks10 : List Block :=
-  [mkBlock tier1Joint.weights 176 2121 397 [143],
-   mkBlock tier1Joint.weights 184 2113 397 [143],
-   mkBlock tier1Joint.weights 192 2106 397 [143]]
-
-def tier1Joint.classical.blocks11.b : Block :=
-  mkBlock tier1Joint.weights 199 0 50 [57, 71, 143]
-
-def tier1Joint.classical.blocks11 : List Block := [tier1Joint.classical.blocks11.b]
+def tier1Joint.classical.blocks6 : List Block := [tier1Joint.classical.blocks6.b]
 
 def tier1Joint.classical.blocks : List Block :=
-  tier1Joint.classical.blocks0 ++ (tier1Joint.classical.blocks1 ++ (tier1Joint.classical.blocks2 ++ (tier1Joint.classical.blocks3 ++ (tier1Joint.classical.blocks4 ++ (tier1Joint.classical.blocks5 ++ (tier1Joint.classical.blocks6 ++ (tier1Joint.classical.blocks7 ++ (tier1Joint.classical.blocks8 ++ (tier1Joint.classical.blocks9 ++ (tier1Joint.classical.blocks10 ++ (tier1Joint.classical.blocks11)))))))))))
+  tier1Joint.classical.blocks0 ++ (tier1Joint.classical.blocks1 ++ (tier1Joint.classical.blocks2 ++ (tier1Joint.classical.blocks3 ++ (tier1Joint.classical.blocks4 ++ (tier1Joint.classical.blocks5 ++ (tier1Joint.classical.blocks6))))))
 
 theorem tier1Joint.classical.hyb0 :
-    hybridChunkOK tier1Joint.params validationClassical (log2Hi 2304) 646 5 tier1Joint.weights 443 2106 397 tier1Joint.classical.blocks0 = true := by decide +kernel
+    hybridChunkOK tier1Joint.params validationClassical (log2Hi 2304) 136 1 tier1Joint.weights 466 2177 435 tier1Joint.classical.blocks0 = true := by decide +kernel
 
 theorem tier1Joint.classical.hyb1 :
-    hybridChunkOK tier1Joint.params validationClassical (log2Hi 2304) 646 5 tier1Joint.weights 443 2106 397 tier1Joint.classical.blocks1 = true := by decide +kernel
+    hybridChunkOK tier1Joint.params validationClassical (log2Hi 2304) 136 1 tier1Joint.weights 466 2177 435 tier1Joint.classical.blocks1 = true := by decide +kernel
 
 theorem tier1Joint.classical.hyb2 :
-    hybridChunkOK tier1Joint.params validationClassical (log2Hi 2304) 646 5 tier1Joint.weights 443 2106 397 tier1Joint.classical.blocks2 = true := by decide +kernel
+    hybridChunkOK tier1Joint.params validationClassical (log2Hi 2304) 136 1 tier1Joint.weights 466 2177 435 tier1Joint.classical.blocks2 = true := by decide +kernel
 
 theorem tier1Joint.classical.hyb3 :
-    hybridChunkOK tier1Joint.params validationClassical (log2Hi 2304) 646 5 tier1Joint.weights 443 2106 397 tier1Joint.classical.blocks3 = true := by decide +kernel
+    hybridChunkOK tier1Joint.params validationClassical (log2Hi 2304) 136 1 tier1Joint.weights 466 2177 435 tier1Joint.classical.blocks3 = true := by decide +kernel
 
 theorem tier1Joint.classical.hyb4 :
-    hybridChunkOK tier1Joint.params validationClassical (log2Hi 2304) 646 5 tier1Joint.weights 443 2106 397 tier1Joint.classical.blocks4 = true := by decide +kernel
+    hybridChunkOK tier1Joint.params validationClassical (log2Hi 2304) 136 1 tier1Joint.weights 466 2177 435 tier1Joint.classical.blocks4 = true := by decide +kernel
 
 theorem tier1Joint.classical.hyb5 :
-    hybridChunkOK tier1Joint.params validationClassical (log2Hi 2304) 646 5 tier1Joint.weights 443 2106 397 tier1Joint.classical.blocks5 = true := by decide +kernel
+    hybridChunkOK tier1Joint.params validationClassical (log2Hi 2304) 136 1 tier1Joint.weights 466 2177 435 tier1Joint.classical.blocks5 = true := by decide +kernel
+
+theorem tier1Joint.classical.hyb6.s0 :
+    blockSliceOK tier1Joint.params validationClassical (log2Hi 2304) 136 1 tier1Joint.weights tier1Joint.classical.blocks6.b 50 208 = true := by decide +kernel
+
+theorem tier1Joint.classical.hyb6.s1 :
+    blockSliceOK tier1Joint.params validationClassical (log2Hi 2304) 136 1 tier1Joint.weights tier1Joint.classical.blocks6.b 258 208 = true := by decide +kernel
 
 theorem tier1Joint.classical.hyb6 :
-    hybridChunkOK tier1Joint.params validationClassical (log2Hi 2304) 646 5 tier1Joint.weights 443 2106 397 tier1Joint.classical.blocks6 = true := by decide +kernel
-
-theorem tier1Joint.classical.hyb7 :
-    hybridChunkOK tier1Joint.params validationClassical (log2Hi 2304) 646 5 tier1Joint.weights 443 2106 397 tier1Joint.classical.blocks7 = true := by decide +kernel
-
-theorem tier1Joint.classical.hyb8 :
-    hybridChunkOK tier1Joint.params validationClassical (log2Hi 2304) 646 5 tier1Joint.weights 443 2106 397 tier1Joint.classical.blocks8 = true := by decide +kernel
-
-theorem tier1Joint.classical.hyb9 :
-    hybridChunkOK tier1Joint.params validationClassical (log2Hi 2304) 646 5 tier1Joint.weights 443 2106 397 tier1Joint.classical.blocks9 = true := by decide +kernel
-
-theorem tier1Joint.classical.hyb10 :
-    hybridChunkOK tier1Joint.params validationClassical (log2Hi 2304) 646 5 tier1Joint.weights 443 2106 397 tier1Joint.classical.blocks10 = true := by decide +kernel
-
-theorem tier1Joint.classical.hyb11.s0 :
-    blockSliceOK tier1Joint.params validationClassical (log2Hi 2304) 646 5 tier1Joint.weights tier1Joint.classical.blocks11.b 50 196 = true := by decide +kernel
-
-theorem tier1Joint.classical.hyb11.s1 :
-    blockSliceOK tier1Joint.params validationClassical (log2Hi 2304) 646 5 tier1Joint.weights tier1Joint.classical.blocks11.b 246 197 = true := by decide +kernel
-
-theorem tier1Joint.classical.hyb11 :
-    hybridChunkOK tier1Joint.params validationClassical (log2Hi 2304) 646 5 tier1Joint.weights 443 2106 397 tier1Joint.classical.blocks11 = true :=
+    hybridChunkOK tier1Joint.params validationClassical (log2Hi 2304) 136 1 tier1Joint.weights 466 2177 435 tier1Joint.classical.blocks6 = true :=
   hybridChunkOK_singleton (blockOK_of_slice (by decide)
-    (blockSliceOK_join (s' := 246) (k₂ := 197) (k := 393)
-      tier1Joint.classical.hyb11.s0 tier1Joint.classical.hyb11.s1 rfl rfl))
+    (blockSliceOK_join (s' := 258) (k₂ := 208) (k := 416)
+      tier1Joint.classical.hyb6.s0 tier1Joint.classical.hyb6.s1 rfl rfl))
 
 theorem tier1Joint.classical.hybPre :
-    hybridPreOK tier1Joint.params validationClassical 646 5 tier1Joint.weights 443 2106 397 tier1Joint.classical.blocks = true := by decide +kernel
+    hybridPreOK tier1Joint.params validationClassical 136 1 tier1Joint.weights 466 2177 435 tier1Joint.classical.blocks = true := by decide +kernel
 
-/-- `tier1Joint`, classical: primal `β ≥ 453` (132.3 bits), dual `≥ 131.9`, hybrid `≥ 129.2` bits. -/
+/-- `tier1Joint`, classical: primal `β ≥ 473` (138.1 bits), dual `≥ 137.8`, hybrid `≥ 136.0` bits. -/
 theorem tier1Joint.classical :
-    RowBoundAut tier1Joint.params validationClassical 2304 tier1Joint.weights 453 (1319, 10) (646, 5) :=
-  rowBoundAut_of_parts (βd := 452) (βh := 443) (nr0 := 2106) (β0 := 397)
+    RowBoundAut tier1Joint.params validationClassical 2304 tier1Joint.weights 473 (689, 5) (136, 1) :=
+  rowBoundAut_of_parts (βd := 472) (βh := 466) (nr0 := 2177) (β0 := 435)
     (blocks := tier1Joint.classical.blocks) (by decide) (by decide) (by decide +kernel) (by decide) (by decide)
     (by decide +kernel) (by exact tier1Joint.classical.hybPre)
-    (by exact (hybridChunkOK_append (a := tier1Joint.classical.blocks0) (b := tier1Joint.classical.blocks1 ++ (tier1Joint.classical.blocks2 ++ (tier1Joint.classical.blocks3 ++ (tier1Joint.classical.blocks4 ++ (tier1Joint.classical.blocks5 ++ (tier1Joint.classical.blocks6 ++ (tier1Joint.classical.blocks7 ++ (tier1Joint.classical.blocks8 ++ (tier1Joint.classical.blocks9 ++ (tier1Joint.classical.blocks10 ++ (tier1Joint.classical.blocks11)))))))))))
-      tier1Joint.classical.hyb0 (hybridChunkOK_append (a := tier1Joint.classical.blocks1) (b := tier1Joint.classical.blocks2 ++ (tier1Joint.classical.blocks3 ++ (tier1Joint.classical.blocks4 ++ (tier1Joint.classical.blocks5 ++ (tier1Joint.classical.blocks6 ++ (tier1Joint.classical.blocks7 ++ (tier1Joint.classical.blocks8 ++ (tier1Joint.classical.blocks9 ++ (tier1Joint.classical.blocks10 ++ (tier1Joint.classical.blocks11))))))))))
-      tier1Joint.classical.hyb1 (hybridChunkOK_append (a := tier1Joint.classical.blocks2) (b := tier1Joint.classical.blocks3 ++ (tier1Joint.classical.blocks4 ++ (tier1Joint.classical.blocks5 ++ (tier1Joint.classical.blocks6 ++ (tier1Joint.classical.blocks7 ++ (tier1Joint.classical.blocks8 ++ (tier1Joint.classical.blocks9 ++ (tier1Joint.classical.blocks10 ++ (tier1Joint.classical.blocks11)))))))))
-      tier1Joint.classical.hyb2 (hybridChunkOK_append (a := tier1Joint.classical.blocks3) (b := tier1Joint.classical.blocks4 ++ (tier1Joint.classical.blocks5 ++ (tier1Joint.classical.blocks6 ++ (tier1Joint.classical.blocks7 ++ (tier1Joint.classical.blocks8 ++ (tier1Joint.classical.blocks9 ++ (tier1Joint.classical.blocks10 ++ (tier1Joint.classical.blocks11))))))))
-      tier1Joint.classical.hyb3 (hybridChunkOK_append (a := tier1Joint.classical.blocks4) (b := tier1Joint.classical.blocks5 ++ (tier1Joint.classical.blocks6 ++ (tier1Joint.classical.blocks7 ++ (tier1Joint.classical.blocks8 ++ (tier1Joint.classical.blocks9 ++ (tier1Joint.classical.blocks10 ++ (tier1Joint.classical.blocks11)))))))
-      tier1Joint.classical.hyb4 (hybridChunkOK_append (a := tier1Joint.classical.blocks5) (b := tier1Joint.classical.blocks6 ++ (tier1Joint.classical.blocks7 ++ (tier1Joint.classical.blocks8 ++ (tier1Joint.classical.blocks9 ++ (tier1Joint.classical.blocks10 ++ (tier1Joint.classical.blocks11))))))
-      tier1Joint.classical.hyb5 (hybridChunkOK_append (a := tier1Joint.classical.blocks6) (b := tier1Joint.classical.blocks7 ++ (tier1Joint.classical.blocks8 ++ (tier1Joint.classical.blocks9 ++ (tier1Joint.classical.blocks10 ++ (tier1Joint.classical.blocks11)))))
-      tier1Joint.classical.hyb6 (hybridChunkOK_append (a := tier1Joint.classical.blocks7) (b := tier1Joint.classical.blocks8 ++ (tier1Joint.classical.blocks9 ++ (tier1Joint.classical.blocks10 ++ (tier1Joint.classical.blocks11))))
-      tier1Joint.classical.hyb7 (hybridChunkOK_append (a := tier1Joint.classical.blocks8) (b := tier1Joint.classical.blocks9 ++ (tier1Joint.classical.blocks10 ++ (tier1Joint.classical.blocks11)))
-      tier1Joint.classical.hyb8 (hybridChunkOK_append (a := tier1Joint.classical.blocks9) (b := tier1Joint.classical.blocks10 ++ (tier1Joint.classical.blocks11))
-      tier1Joint.classical.hyb9 (hybridChunkOK_append (a := tier1Joint.classical.blocks10) (b := tier1Joint.classical.blocks11)
-      tier1Joint.classical.hyb10 tier1Joint.classical.hyb11))))))))))))
+    (by exact (hybridChunkOK_append (a := tier1Joint.classical.blocks0) (b := tier1Joint.classical.blocks1 ++ (tier1Joint.classical.blocks2 ++ (tier1Joint.classical.blocks3 ++ (tier1Joint.classical.blocks4 ++ (tier1Joint.classical.blocks5 ++ (tier1Joint.classical.blocks6))))))
+      tier1Joint.classical.hyb0 (hybridChunkOK_append (a := tier1Joint.classical.blocks1) (b := tier1Joint.classical.blocks2 ++ (tier1Joint.classical.blocks3 ++ (tier1Joint.classical.blocks4 ++ (tier1Joint.classical.blocks5 ++ (tier1Joint.classical.blocks6)))))
+      tier1Joint.classical.hyb1 (hybridChunkOK_append (a := tier1Joint.classical.blocks2) (b := tier1Joint.classical.blocks3 ++ (tier1Joint.classical.blocks4 ++ (tier1Joint.classical.blocks5 ++ (tier1Joint.classical.blocks6))))
+      tier1Joint.classical.hyb2 (hybridChunkOK_append (a := tier1Joint.classical.blocks3) (b := tier1Joint.classical.blocks4 ++ (tier1Joint.classical.blocks5 ++ (tier1Joint.classical.blocks6)))
+      tier1Joint.classical.hyb3 (hybridChunkOK_append (a := tier1Joint.classical.blocks4) (b := tier1Joint.classical.blocks5 ++ (tier1Joint.classical.blocks6))
+      tier1Joint.classical.hyb4 (hybridChunkOK_append (a := tier1Joint.classical.blocks5) (b := tier1Joint.classical.blocks6)
+      tier1Joint.classical.hyb5 tier1Joint.classical.hyb6)))))))
 
-/-- The primal block size `453` is attained with `m = 2096` samples. -/
-theorem tier1Joint.primalAttained : PrimalAttainedAt tier1Joint.params validationClassical 2096 453 :=
-  primalAttainedAt_of_witness (by decide) 2096 453 (by decide) (by decide +kernel)
+/-- The primal block size `473` is attained with `m = 2160` samples. -/
+theorem tier1Joint.primalAttained : PrimalAttainedAt tier1Joint.params validationClassical 2160 473 :=
+  primalAttainedAt_of_witness (by decide) 2160 473 (by decide) (by decide +kernel)
 
 end Hfhss.ConcreteSecurity.Shipped
