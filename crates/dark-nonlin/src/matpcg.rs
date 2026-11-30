@@ -17,16 +17,18 @@
 //! party holds sparse `e_L = (e_{L,0}, .., e_{L,c-1})` and `x_L = sum_b a_b e_{L,b}`; a right party holds `e_R`
 //! and `x_R = sum_b e_{R,b} a'_b`. Then `x_L x_R = sum_{b,g} a_b (e_{L,b} e_{R,g}) a'_g`, and each ordered sparse
 //! product `e_{L,b} e_{R,g}` has at most `t^2` terms, shared by a sum of point functions (SPFSS) through a
-//! public cuckoo batch code ([`Layout`]): `3 t^2 / 2` buckets, each index in three of them, one [`vdpf_gen`] key per
+//! public cuckoo batch code ([`Layout`]): `3 t^2` buckets for up to `2 t^2` points (both orientations of a pair, see
+//! below), each index in three of them, one [`vdpf_gen`] key per
 //! bucket, so full evaluation of a product is `3 L` leaf words before padding each bucket to a power of two, about
 //! `4.5 L` after (measured `4.46 L` to `4.50 L` at `L = 2^20 .. 2^26`, `t = 64`).
 //! Noise is regular: element `b`'s `t` nonzeros sit one per block of `L / t` consecutive indices.
 //!
 //! ## Three parties
-//! Party `p` holds `x_L^p` (its share `A_p = Psi(x_L^p)`) and `x_R^p` (`B_p = Psi(x_R^p)`). For each ordered
-//! pair `(i, j)`, `i != j`, the dealer emits one oriented product of `x_L^i x_R^j`, shared between `i` and `j`.
-//! `C_p = A_p B_p + sum_{j != p} [x_L^p x_R^j]_p + sum_{i != p} [x_L^i x_R^p]_p`, so `sum_p C_p = (sum A_p)(sum B_p)`
-//! slotwise. Each party evaluates four oriented products (two as left, two as right), sums their halves per
+//! Party `p` holds `x_L^p` (its share `A_p = Psi(x_L^p)`) and `x_R^p` (`B_p = Psi(x_R^p)`). The cross terms
+//! `x_L^i x_R^j` (`i != j`) are shared between `i` and `j`, the only parties whose noise they involve; both
+//! orientations of one pair are one sum of point functions per `(b, g)`: `e_{L,b}^i e_{R,g}^j + e_{L,b}^j e_{R,g}^i`,
+//! at most `2 t^2` points, so a party evaluates two (one per partner) per `(b, g)`.
+//! `C_p = A_p B_p + ` its halves, so `sum_p C_p = (sum A_p)(sum B_p)` slotwise. A party sums its two halves per
 //! `(b, g)` and then applies `Psi` and the public multiplications once: `c^2 - 1` dense products plus `A_p B_p`.
 //!
 //! ## Weight layout ([`Params::weights`])
@@ -154,9 +156,9 @@ impl Params {
         if self.t > 1 << 15 {
             return Err(format!("t above 2^15 at {self:?}"));
         }
-        // Each bucket is evaluated whole: mean sub-domain 3 |G| / (3 t^2 / 2) = 2 |G| / t^2 at most 2^19, so the
-        // padded buckets stay near 2^20 leaf words (8 MiB) whatever |G| is.
-        if (2usize << (2 * self.m + self.e)) / (self.t * self.t) > 1 << 19 {
+        // Each bucket is evaluated whole: mean sub-domain 3 |G| / (3 t^2) = |G| / t^2 at most 2^19, so the padded
+        // buckets stay near 2^20 leaf words (8 MiB) whatever |G| is.
+        if (1usize << (2 * self.m + self.e)) / (self.t * self.t) > 1 << 19 {
             return Err(format!("t = {} too small for |G| = 2^{}: buckets above 2^19 indices", self.t, 2 * self.m + self.e));
         }
         if self.split.is_some_and(|(ej, ei)| ej.checked_add(ei).is_none_or(|s| s > self.e)) {
@@ -447,6 +449,20 @@ pub fn ordered_product_points(p: &Params, e: &Sparse, f: &Sparse) -> Vec<(usize,
     out
 }
 
+/// Points of two sparse products on one domain, repeated positions merged, sorted by position.
+pub fn merge_points(a: &[(usize, u64)], b: &[(usize, u64)]) -> Vec<(usize, u64)> {
+    let mut pts: Vec<(usize, u64)> = a.iter().chain(b).copied().collect();
+    pts.sort_unstable_by_key(|&(x, _)| x);
+    let mut out: Vec<(usize, u64)> = Vec::with_capacity(pts.len());
+    for (x, v) in pts {
+        match out.last_mut() {
+            Some((y, w)) if *y == x => *w = fp61_add(*w, v),
+            _ => out.push((x, v)),
+        }
+    }
+    out
+}
+
 fn splitmix(mut z: u64) -> u64 {
     z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -454,8 +470,8 @@ fn splitmix(mut z: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// Public batch code for a sum of up to `w = t^2` point functions over `G` (cuckoo hashing, as in the paper's
-/// multi-point FSS): every index `x` lies in three distinct buckets out of `B = ceil(3w / 2)`, a bucket's
+/// Public batch code for a sum of up to `w = 2 t^2` point functions over `G` (cuckoo hashing, as in the paper's
+/// multi-point FSS): every index `x` lies in three distinct buckets out of `B = 3w / 2 = 3 t^2`, a bucket's
 /// sub-domain is the sorted list of its indices, and the dealer places each point in one of its three buckets,
 /// at most one point per bucket. One point function per bucket over its sub-domain (padded to a power of two)
 /// gives the whole sum; full evaluation is about `3 |G|` leaf words plus the scatter.
@@ -484,7 +500,7 @@ impl Layout {
 
     pub fn new(p: &Params, seed: u64) -> Self {
         let l = p.len();
-        let buckets = (3 * p.t * p.t).div_ceil(2).max(3);
+        let buckets = (3 * p.t * p.t).max(3);
         let mut me = Self { buckets, seed, starts: vec![0; buckets + 1], members: Vec::new(), bits: Vec::new() };
         // Two passes over the hashes (count, then fill) rather than storing |G| hash triples.
         for x in 0..l {
@@ -688,7 +704,7 @@ pub fn vdpf1_eval_full(g: &AesGgm, key: &VdpfKey, out: &mut [u64], sc: &mut Vdpf
 
 /// Buffers for [`spfss_eval_add`]. Leaf words are not added straight into the `|G|`-long share: every index
 /// receives three words from buckets spread over the whole domain, and those read-modify-writes miss the
-/// cache once `|G|` outgrows it. Words are first appended to one stream per `2^PART_BITS`-index partition
+/// cache once `|G|` outgrows it. Words are first appended to one stream per `2^PART_BITS`-index (1 MiB) partition
 /// (sequential writes), and each partition is then added while it sits in cache.
 pub struct EvalScratch {
     sc: Vdpf1Scratch,
@@ -696,10 +712,10 @@ pub struct EvalScratch {
     parts: Vec<Vec<(u32, u64)>>,
 }
 
-const PART_BITS: usize = 20;
+const PART_BITS: usize = 17;
 /// A partition stream is added into the share once it holds this many words, so the streams stay bounded
 /// (`|G| / 2^PART_BITS` streams of at most `PART_FLUSH` entries) instead of holding all `3 |G|` words.
-const PART_FLUSH: usize = 1 << 14;
+const PART_FLUSH: usize = 1 << 12;
 
 impl EvalScratch {
     pub fn new() -> Self {
@@ -778,11 +794,12 @@ impl Public {
     }
 }
 
-/// One party's half of the oriented product `x_L^i x_R^j`: `c^2` sums of point functions, `[b][g]`.
+/// One party's half of the cross terms of the pair `lo < hi`: `[b][g]` shares
+/// `e_{L,b}^lo e_{R,g}^hi + e_{L,b}^hi e_{R,g}^lo` (`lo` holds key half 0, `hi` half 1).
 #[derive(Clone, Debug)]
-pub struct OrientedHalf {
-    pub left: usize,
-    pub right: usize,
+pub struct PairHalf {
+    pub lo: usize,
+    pub hi: usize,
     pub products: Vec<Vec<SpfssHalf>>,
 }
 
@@ -793,26 +810,26 @@ pub struct PartyKey {
     pub p: Params,
     pub e_left: Vec<Sparse>,
     pub e_right: Vec<Sparse>,
-    /// The four oriented products this party takes part in.
-    pub oriented: Vec<OrientedHalf>,
+    /// The two pairs this party is in.
+    pub pairs: Vec<PairHalf>,
 }
 
 impl PartyKey {
     /// Stored bytes: sparse vectors at 4 + 8 bytes per term, each point-function key as [`VdpfKey::key_bytes`].
     pub fn seed_bytes(&self) -> usize {
         let sparse = (self.e_left.len() + self.e_right.len()) * self.p.t * 12;
-        sparse + self.oriented.iter().flat_map(|o| o.products.iter().flatten()).map(|h| h.bytes()).sum::<usize>()
+        sparse + self.pairs.iter().flat_map(|o| o.products.iter().flatten()).map(|h| h.bytes()).sum::<usize>()
     }
 
-    /// What the dealer sends for one Gen: the left samples and, for each of the four oriented products, every
+    /// What the dealer sends for one Gen: the left samples and, for each of the two pairs, every
     /// bucket key's root seed and correction words. The right samples are not included (they are sent once per
     /// weight, [`sparse_to_bytes`]); the shapes come from the public parameters.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = vec![self.id as u8];
         out.extend(sparse_to_bytes(&self.e_left));
-        for o in &self.oriented {
-            out.push(o.left as u8);
-            out.push(o.right as u8);
+        for o in &self.pairs {
+            out.push(o.lo as u8);
+            out.push(o.hi as u8);
             for k in o.products.iter().flatten().flat_map(|h| &h.keys) {
                 out.extend_from_slice(&k.root_seed);
                 out.extend(k.cw_bytes());
@@ -830,14 +847,14 @@ impl PartyKey {
         }
         let (e_left, mut off) = sparse_from_bytes(&p, &b[1..])?;
         off += 1;
-        let mut oriented = Vec::with_capacity(4);
-        for _ in 0..4 {
-            let (left, right) = (*b.get(off)? as usize, *b.get(off + 1)? as usize);
+        let mut pairs = Vec::with_capacity(2);
+        for _ in 0..2 {
+            let (lo, hi) = (*b.get(off)? as usize, *b.get(off + 1)? as usize);
             off += 2;
-            if left > 2 || right > 2 || left == right || (left != id && right != id) {
+            if hi > 2 || lo >= hi || (lo != id && hi != id) {
                 return None;
             }
-            let party = u8::from(right == id);
+            let party = u8::from(hi == id);
             let mut products = Vec::with_capacity(p.c);
             for _ in 0..p.c {
                 let mut row = Vec::with_capacity(p.c);
@@ -854,9 +871,9 @@ impl PartyKey {
                 }
                 products.push(row);
             }
-            oriented.push(OrientedHalf { left, right, products });
+            pairs.push(PairHalf { lo, hi, products });
         }
-        (off == b.len()).then_some(Self { id, p, e_left, e_right, oriented })
+        (off == b.len()).then_some(Self { id, p, e_left, e_right, pairs })
     }
 }
 
@@ -915,27 +932,22 @@ pub fn gen3_with_right(pb: &Public, er: &[Vec<Sparse>; 3], dealer_seed: [u8; 16]
     let mut prg = CtrPrg::new(&dealer_seed);
     let el: Vec<Vec<Sparse>> = (0..3).map(|_| (0..p.c).map(|_| Sparse::regular_in(p, p.left_free(), &mut prg)).collect()).collect();
     let mut keys: Vec<PartyKey> =
-        (0..3).map(|id| PartyKey { id, p: *p, e_left: el[id].clone(), e_right: er[id].clone(), oriented: Vec::new() }).collect();
-    for i in 0..3 {
-        for j in 0..3 {
-            if i == j {
-                continue;
+        (0..3).map(|id| PartyKey { id, p: *p, e_left: el[id].clone(), e_right: er[id].clone(), pairs: Vec::new() }).collect();
+    for (lo, hi) in [(0, 1), (0, 2), (1, 2)] {
+        let (mut hl, mut hh) = (Vec::new(), Vec::new());
+        for b in 0..p.c {
+            let (mut rl, mut rh) = (Vec::new(), Vec::new());
+            for gg in 0..p.c {
+                let pts = merge_points(&ordered_product_points(p, &el[lo][b], &er[hi][gg]), &ordered_product_points(p, &el[hi][b], &er[lo][gg]));
+                let (k0, k1) = spfss_gen(&g, &pb.layout, &pts, &mut prg)?;
+                rl.push(k0);
+                rh.push(k1);
             }
-            let (mut hi, mut hj) = (Vec::new(), Vec::new());
-            for b in 0..p.c {
-                let (mut ri, mut rj) = (Vec::new(), Vec::new());
-                for gg in 0..p.c {
-                    let pts = ordered_product_points(p, &el[i][b], &er[j][gg]);
-                    let (k0, k1) = spfss_gen(&g, &pb.layout, &pts, &mut prg)?;
-                    ri.push(k0);
-                    rj.push(k1);
-                }
-                hi.push(ri);
-                hj.push(rj);
-            }
-            keys[i].oriented.push(OrientedHalf { left: i, right: j, products: hi });
-            keys[j].oriented.push(OrientedHalf { left: i, right: j, products: hj });
+            hl.push(rl);
+            hh.push(rh);
         }
+        keys[lo].pairs.push(PairHalf { lo, hi, products: hl });
+        keys[hi].pairs.push(PairHalf { lo, hi, products: hh });
     }
     let [a, b, c]: [PartyKey; 3] = keys.try_into().unwrap();
     Ok([a, b, c])
@@ -998,8 +1010,8 @@ pub fn expand(pb: &Public, key: &PartyKey, times: &mut ExpandTimes) -> TripleSha
     let mut c = vec![0u64; p.len()];
     batch_mm_acc(p.n(), &a, &b, &mut c);
     times.matmul += t0.elapsed().as_secs_f64();
-    // The public a_b are the same in every oriented product, so the halves of all four products are summed per
-    // (b, g) before Psi and the public multiplications: c^2 - 1 products per party, not 4 (c^2 - 1).
+    // The public a_b, a'_g are the same for both pairs, so the two halves are summed per (b, g) before Psi and the
+    // public multiplications: c^2 - 1 products per party, not 2 (c^2 - 1).
     let mut es = EvalScratch::new();
     let mut sum = vec![0u64; p.len()];
     let mut inner = vec![0u64; p.len()];
@@ -1008,7 +1020,7 @@ pub fn expand(pb: &Public, key: &PartyKey, times: &mut ExpandTimes) -> TripleSha
         for gi in 0..p.c {
             let t0 = now();
             sum.iter_mut().for_each(|v| *v = 0);
-            for o in &key.oriented {
+            for o in &key.pairs {
                 spfss_eval_add(&g, &pb.layout, &o.products[bi][gi], &mut sum, &mut es);
             }
             times.spfss += t0.elapsed().as_secs_f64();
@@ -1109,7 +1121,7 @@ pub fn expand_weights(pb: &Public, key: &PartyKey, b_p: &[u64], rows: usize, tim
         for gi in 0..p.c {
             let t0 = now();
             sum.iter_mut().for_each(|v| *v = 0);
-            for o in &key.oriented {
+            for o in &key.pairs {
                 spfss_eval_add(&g, &pb.layout, &o.products[bi][gi], &mut sum, &mut es);
             }
             times.spfss += t0.elapsed().as_secs_f64();
@@ -1244,7 +1256,8 @@ mod tests {
 
     #[test]
     fn spfss_sums_correctly_across_partitions_and_early_flushes() {
-        // |G| = 2^21: two 2^20-index partitions, and each stream reaches PART_FLUSH many times.
+        // |G| = 2^21: sixteen 2^17-index partitions, each stream reaching PART_FLUSH many times; the points
+        // straddle the halves of the domain.
         let p = Params::independent(4, 13, 2, 16);
         let g = AesGgm::new();
         let mut prg = CtrPrg::new(&[13; 16]);
