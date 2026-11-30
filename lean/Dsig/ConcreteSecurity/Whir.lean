@@ -762,7 +762,9 @@ folding it, and the codes of `G`'s rounds, have the claimed list sizes and agree
 pair's round-by-round error is at most the largest of `pairTermsWith`. The pair is this
 repository's construction (`crates/dsig-whir/src/pair.rs`); the statement extends ACFY24
 Theorem 5.2 by the batching step and is not a theorem of a paper. `rbrPair` is not tied to the
-verifier `verify_pair`. -/
+verifier `verify_pair`. Like `ACFY24_Thm5_2_RbrTerms` it is stated for every pair with a round of
+`G`, including shapes `PairSchedule::new` refuses (fold sizes, final variables), which `pairCheck`
+does not test. -/
 def PairRbrTerms_AsAnalysed (U : Unmodelled) (rbrPair : PairSchedule → Frac) : Prop :=
   ∀ (p : PairSchedule) (x : Rad) (gs : List Rad) (eps : Frac), p.g ≠ [] → gs.length = p.g.length →
     RadOk U p.r0 x → (∀ q ∈ p.g.zip gs, RadOk U q.1 q.2) → (∀ t ∈ pairTermsWith p x gs, t ≤ eps) →

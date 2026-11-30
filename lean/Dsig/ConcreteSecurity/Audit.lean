@@ -198,6 +198,26 @@ WHIR pairs, Johnson linear-n: round-by-round soundness error
   proved: rbrPair p ≤ Frac.twoNeg 264
   named hypotheses: Dsig.ConcreteSecurity.Whir.DKT26_Thm5_12_JohnsonLinear_Preprint, Dsig.ConcreteSecurity.Whir.PairRbrTerms_AsAnalysed
   axioms: Quot.sound, propext
+WHIR pairs, unique decoding: 2^64 quantum queries
+  theorem: Dsig.ConcreteSecurity.Whir.shippedPairsUD_qrom
+  for all: (U : Unmodelled) (rbrPair : PairSchedule → Frac) (qromPair : PairSchedule → Nat → Frac) (p : PairSchedule)
+  given: BCIKS20_Thm1_4_UniqueDecoding U
+  given: PairRbrTerms_AsAnalysed U rbrPair
+  given: PairQromEnvelope rbrPair qromPair
+  given: p ∈ shippedPairsUD
+  proved: qromPair p logQueryBudget ≤ Frac.twoNeg targetBits
+  named hypotheses: Dsig.ConcreteSecurity.Whir.BCIKS20_Thm1_4_UniqueDecoding, Dsig.ConcreteSecurity.Whir.PairRbrTerms_AsAnalysed, Dsig.ConcreteSecurity.Whir.PairQromEnvelope
+  axioms: Quot.sound, propext
+WHIR pairs, Johnson linear-n: 2^64 quantum queries
+  theorem: Dsig.ConcreteSecurity.Whir.shippedPairsJL_qrom
+  for all: (U : Unmodelled) (rbrPair : PairSchedule → Frac) (qromPair : PairSchedule → Nat → Frac) (p : PairSchedule)
+  given: DKT26_Thm5_12_JohnsonLinear_Preprint U
+  given: PairRbrTerms_AsAnalysed U rbrPair
+  given: PairQromEnvelope rbrPair qromPair
+  given: p ∈ shippedPairsJL
+  proved: qromPair p logQueryBudget ≤ Frac.twoNeg targetBits
+  named hypotheses: Dsig.ConcreteSecurity.Whir.DKT26_Thm5_12_JohnsonLinear_Preprint, Dsig.ConcreteSecurity.Whir.PairRbrTerms_AsAnalysed, Dsig.ConcreteSecurity.Whir.PairQromEnvelope
+  axioms: Quot.sound, propext
 WHIR: the query term as a count
   theorem: Dsig.ConcreteSecurity.Whir.query_term_count
   for all: (n : Nat) (t : Nat) (agree : Nat → Bool) (theta : Frac)
@@ -240,6 +260,11 @@ WHIR negative check: 129-bit target
   proved: ((shippedUD ++ shippedJL).all fun p => !decide (qromEnvelope logQueryBudget (challengeRounds p.snd) (budget (kBound p.snd)) ≤ Frac.twoNeg (targetBits + 1))) = true
   named hypotheses: none
   axioms: none
+WHIR negative check: pairs, 129-bit target
+  theorem: Dsig.ConcreteSecurity.Whir.shippedPairs_envelope_fails_at_129_bits
+  proved: (shippedPairs.all fun p => !decide (qromEnvelope logQueryBudget (pairChallengeRounds p) (budget (pairKBound p)) ≤ Frac.twoNeg (targetBits + 1))) = true
+  named hypotheses: none
+  axioms: none
 WHIR negative check: Johnson-linear schedules under the unique-decoding analysis
   theorem: Dsig.ConcreteSecurity.Whir.shippedJL_fails_as_uniqueDecoding
   proved: (shippedJL.all fun p => !check (asRegime Regime.uniqueDecoding p.snd)) = true
@@ -253,6 +278,11 @@ WHIR negative check: envelope slack one unit lower
 WHIR: the hypotheses are jointly consistent
   theorem: Dsig.ConcreteSecurity.Whir.hypotheses_consistent
   proved: BCIKS20_Thm1_4_UniqueDecoding Unmodelled.zero ∧ BCIKS20_Thm1_5_Johnson Unmodelled.zero ∧ DKT26_Thm5_12_JohnsonLinear_Preprint Unmodelled.zero ∧ ACFY24_Thm5_2_RbrTerms Unmodelled.zero ∧ CDHZ25_QromEnvelope Unmodelled.zero ∧ RomEnvelope_AsStated Unmodelled.zero
+  named hypotheses: none
+  axioms: Quot.sound, propext
+WHIR pairs: the pair hypotheses are satisfiable
+  theorem: Dsig.ConcreteSecurity.Whir.pair_hypotheses_consistent
+  proved: (PairRbrTerms_AsAnalysed Unmodelled.zero fun x => 0) ∧ PairQromEnvelope (fun x => 0) fun x x_1 => 0
   named hypotheses: none
   axioms: Quot.sound, propext
 -/
