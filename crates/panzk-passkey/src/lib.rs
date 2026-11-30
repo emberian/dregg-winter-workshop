@@ -7,3 +7,4 @@
 //! heavy step a coprocessor on the same committed bit table.
 
 #![deny(warnings)]
+pub mod ecdsa;
