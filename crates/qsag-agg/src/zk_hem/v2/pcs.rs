@@ -2113,6 +2113,73 @@ pub(super) mod tests {
         }
     }
 
+    /// Folds a fiber with the formula of `Qsag.RateHalfJohnson.foldOut`, pairing the value at
+    /// point `p` with the value at `-p`; `swap` feeds the pair in the opposite order.
+    fn reference_fold(vals: &[Fp5], x0: Goldilocks, chals: &[[Fp5; 3]], swap: bool) -> Fp5 {
+        use crate::field::GoldilocksOps;
+        let two = Fp5::ONE + Fp5::ONE;
+        let mut cur = vals.to_vec();
+        let mut x = x0;
+        let mut zeta = Goldilocks::two_adic_generator(chals.len());
+        for &[theta, alpha, beta] in chals {
+            let half = cur.len() / 2;
+            // The partner of position `t` is `t + half`, at `p zeta^half = -p`.
+            let mut zeta_half = Goldilocks::ONE;
+            for _ in 0..half {
+                zeta_half = zeta_half.const_mul(zeta);
+            }
+            assert_eq!(Fp5::from_base(zeta_half), -Fp5::ONE);
+            let mut xt = x;
+            let mut next = Vec::with_capacity(half);
+            for t in 0..half {
+                let p = Fp5::from_base(xt);
+                let (a, b) = if swap {
+                    (cur[t + half], cur[t])
+                } else {
+                    (cur[t], cur[t + half])
+                };
+                let even = (a + b) * two.inv();
+                let odd = (a - b) * (two * p).inv();
+                next.push(odd + (alpha + beta * p * p) * (even + theta * odd));
+                xt = xt.const_mul(zeta);
+            }
+            cur = next;
+            x = x.square();
+            zeta = zeta.square();
+        }
+        cur[0]
+    }
+
+    /// `fold_fiber` pairs `vals[t]` with its antipode `vals[t + half]` at every level and folds
+    /// the pair as `odd + (α + β x²)(even + θ odd)` with `even = (a + b) / 2` and
+    /// `odd = (a - b) / (2x)`: the fold `Qsag.RateHalfJohnson` certifies
+    /// (`Qsag.RateHalfFoldWeld.hemVirtualFoldOracle_eq_foldOut`). Feeding each pair in the
+    /// opposite order gives a different value.
+    #[test]
+    fn fold_fiber_pairs_antipodes_at_every_level() {
+        let mut rng = Rng(0x5eed_f01d);
+        for steps in 1..=6usize {
+            for _ in 0..8 {
+                let vals: Vec<Fp5> = (0..1usize << steps).map(|_| rng.fp5()).collect();
+                let chals: Vec<[Fp5; 3]> = (0..steps)
+                    .map(|_| [rng.fp5(), rng.fp5(), rng.fp5()])
+                    .collect();
+                let x0 = rng.base();
+                let deployed = fold_fiber(vals.clone(), x0, &chals);
+                assert_eq!(
+                    deployed,
+                    reference_fold(&vals, x0, &chals, false),
+                    "steps = {steps}"
+                );
+                assert_ne!(
+                    deployed,
+                    reference_fold(&vals, x0, &chals, true),
+                    "steps = {steps}"
+                );
+            }
+        }
+    }
+
     struct FixedCoins {
         rng: Rng,
         indices: Vec<usize>,

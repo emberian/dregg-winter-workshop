@@ -12,6 +12,7 @@ import all QsagWhirVerified.WireBounds
 import all QsagWhirVerified.CanopyCount
 import all QsagWhirVerified.RowPolynomial
 import all QsagWhirVerified.Canonical
+import all QsagWhirVerified.RateHalfFold
 import all QsagWhirVerified.ProtocolWeld
 import all QsagWhirVerified.Proofs
 import all QsagWhirVerified.Arithmetic
