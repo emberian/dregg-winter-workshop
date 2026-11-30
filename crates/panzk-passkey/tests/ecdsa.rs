@@ -288,7 +288,7 @@ fn report(label: &str, sys: &System, proof: &Proof, times: &Timings, verify: Dur
         times.wiring,
         times.open,
         verify,
-        std::env::var("RAYON_NUM_THREADS").unwrap_or_else(|_| "default".into()),
+        std::env::var("DSIG_THREADS").unwrap_or_else(|_| "default".into()),
     );
     if let Some(ep) = &proof.ecdsa {
         let piop = ep.piop.as_bytes().len();
