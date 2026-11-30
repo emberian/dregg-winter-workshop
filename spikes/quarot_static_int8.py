@@ -182,13 +182,16 @@ class QLinear(nn.Module):
             w = rot.apply(w)
         self.shared = shared
         if cfg.w8:
-            self.wq, self.s_w = quant_w8(w)
-            self.wq_t = self.wq.t().contiguous()
+            wq, self.s_w = quant_w8(w)
+            self.wq_t = wq.t().contiguous()
+            del wq
             self.w = None
-        else:
+        elif cfg.rot:
             self.w = w
-        out_dtype = lin.weight.dtype
-        self.out_dtype = out_dtype
+        else:
+            # The checkpoint's own storage (bf16 for the models measured), upcast exactly per call: the f32 reference
+            # without a second f32 copy of every weight.
+            self.w = lin.weight.detach()
 
     def int_product(self, x):
         """`(q W_q^T as integer-valued f64, per-column scale)` for the raw input `x` (rotated and quantized by the
@@ -209,7 +212,7 @@ class QLinear(nn.Module):
         if self.cfg.w8:
             y = (xin @ self.wq_t.float()) * self.s_w
         else:
-            y = xin @ self.w.t()
+            y = xin @ self.w.float().t()
         if self.bias is not None:
             y = y + self.bias
         return y.to(x.dtype)
@@ -236,7 +239,7 @@ class LutMlp(nn.Module):
         super().__init__()
         self.gate, self.up, self.down = mlp.gate_proj, mlp.up_proj, mlp.down_proj
         assert isinstance(self.gate, QLinear) and self.gate.cfg.a8 is not None
-        self.l1 = self.gate.wq.abs().sum(dim=1, dtype=torch.int64)
+        self.l1 = self.gate.wq_t.abs().sum(dim=0, dtype=torch.int64)
         self.omax, self.s_s, self.gen, self.ctr = omax, s_s, gen, ctr
 
     def forward(self, x):
@@ -367,7 +370,7 @@ def install(model, cfg, sites, stats, leader, silu_max, rot, seed, ctr):
     shared = {}
     sgen = torch.Generator().manual_seed(seed + 1)
     for key, layer, name, mod in sites:
-        lead = leader[key]
+        lead = leader[key] if leader is not None else key
         if cfg.a8 is not None and lead not in shared:
             st = stats[lead]
             amax = st.amax[cfg.rot]
@@ -511,9 +514,22 @@ def main():
 
     tok = AutoTokenizer.from_pretrained(a.model)
     t0 = time.time()
-    model = AutoModelForCausalLM.from_pretrained(a.model, dtype=torch.float32)
+    model = AutoModelForCausalLM.from_pretrained(a.model, dtype="auto")
     model.eval()
-    print(f"loaded {a.model} ({type(model).__name__}) in {time.time() - t0:.1f}s", flush=True)
+    ckpt_dtype = str(next(model.parameters()).dtype)
+    print(f"loaded {a.model} ({type(model).__name__}, {ckpt_dtype}) in {time.time() - t0:.1f}s", flush=True)
+    # Everything but the decoder linears in f32 now; those stay in checkpoint storage and every `QLinear` computes in
+    # f32 from them (the reference included), so the model is evaluated in f32 throughout.
+    sites = linear_sites(model)
+    lin_ids = {id(m) for *_, m in sites}
+    for mod in model.modules():
+        if id(mod) in lin_ids:
+            continue
+        for p in mod.parameters(recurse=False):
+            p.data = p.data.float()
+        for b in mod.buffers(recurse=False):
+            if b.is_floating_point():
+                b.data = b.data.float()
 
     def windows(split, n):
         ds = load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split=split)
@@ -527,16 +543,20 @@ def main():
     evalw = windows("test", a.eval_windows)
     prompts = [tok(p, return_tensors="pt").input_ids[0] for p in PROMPTS]
 
-    sites = linear_sites(model)
     print(f"{len(sites)} linear sites in {len(decoder_layers(model))} layers", flush=True)
     rot = Rotation(a.seed)
-    leader = site_groups(model, sites, calib[0])
+    # Calibration runs the reference (`ref` QLinears installed), hooks on the installed modules.
+    originals, _, _ = install(model, CONFIGS["ref"], sites, None, None, None, rot, a.seed, Counters())
+    live = [(key, layer, name, get_sub(layer, name)) for key, layer, name, _ in sites]
+    leader = site_groups(model, live, calib[0])
     out_groups = sorted({v for v in leader.values()})
     print(f"{len(out_groups)} shared activation conversions for {len(sites)} sites", flush=True)
     t0 = time.time()
-    stats, silu_max = calibrate(model, sites, calib, rot, a.samples_per_call, a.seed)
+    stats, silu_max = calibrate(model, live, calib, rot, a.samples_per_call, a.seed)
+    uninstall(model, originals, {})
+    del live
     print(f"calibrated on {calib.numel()} tokens in {time.time() - t0:.1f}s", flush=True)
-    out = {"model": a.model, "window": a.window, "calib_tokens": calib.numel(), "eval_windows": a.eval_windows,
+    out = {"model": a.model, "checkpoint_dtype": ckpt_dtype, "window": a.window, "calib_tokens": calib.numel(), "eval_windows": a.eval_windows,
            "seed": a.seed, "torch": torch.__version__, "sites": len(sites), "activation_conversions": len(out_groups),
            "hadamard_blocks": {str(k): block_size(k) for k in sorted({m.in_features for _, _, _, m in sites})},
            "outlier_ratio_amax_over_rms": {}, "configs": []}
