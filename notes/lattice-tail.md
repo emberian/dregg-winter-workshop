@@ -72,7 +72,33 @@ the "slack" column of `notes/probe-lattice.md` (b). The statement is about the s
 
 ### Sizes and times
 
-MEASURED-TABLE
+`bench_lab_rings` (bb2, release, `target-cpu=native`, one thread, dispatcher timing queue at
+992d9eb; the dispatcher reported its reserved cores 28 to 96% busy, so times are upper bounds).
+The witness lengths are those of a `2^20`-bit opening in each design. `R = 0` is the shipped
+schedule through `tail.rs`. Sizes are exact; the plan picks the round count.
+
+| ring, witness | R | rounds: widths / arities / ranks | final bits | proof KiB | vs shipped |
+|---|---|---|---|---|---|
+| X^64+1, 6444 | 0 | 1611, 806, 403, 202 / 4,4,4,4 / 12 x4 | 21 | 159.0 | |
+| | 2 | 1611, 806, 806, 403 / 4,4,2,2 / 12 x4 | 19 | 155.6 | -2.1% |
+| | 3 | 1611, 806, 806, 403, 202 / 4,4,2,2,2 / 12 x5 | 21 | 145.4 | -8.6% |
+| | 4 | 1611, 1611, 806, 403, 202 / 4,2,2,2,2 / 12 x5 | 22 | **132.1** | **-16.9%** |
+| Phi_71, 2425 | 0 | 809, 540, 360, 240 / 3,3,3,3 / 12 x4 | 24 | 132.7 | |
+| | 2 | 809, 540, 540, 270 / 3,3,2,2 / 12 x4 | 24 | 128.9 | -2.9% |
+| | 3 | 809, 809, 405, 203 / 3,2,2,2 / 12,12,12,14 | 27 | 117.7 | -11.3% |
+| | 4 | 1213, 607, 304, 152 / 2,2,2,2 / 12,12,14,17 | 31 | **111.7** | **-15.8%** |
+
+(`labrador.rs`, the engine the opening ships, measures 160.5 KiB at 6444 elements; the 1.5 KiB
+difference from the `R = 0` row is the final witness's width at the other transcript's
+challenges.) These sizes carry the proven extraction loss: every tail rank meets
+`delta_0 <= 1.0045` at the Module-SIS norm of `fold_residual_bound`, with the JL slack, the
+three-batch projections and, for `Phi_71`, the geometry factor all charged. The probe's
+unproven "slack 1" model put `R = 2` at 141.6 / 113.3 KiB; the built protocol with proven bounds
+reaches 132.1 / 111.7 KiB at `R = 4`, because arity 2 keeps the loss weight at `1 + ||x||_1`.
+
+Prove and verify times after the fix: not yet measured (queued on bb2). The first run (992d9eb) had the tail at 0.7 to 1.8 s,
+against 55 and 21 ms shipped. The JL matrix decoded entry by entry; 0c4a5f4 decodes word by
+word and makes one pass for all three batches.
 
 ## 2. The int8 Ajtai path
 
@@ -96,7 +122,30 @@ goes through an inverse NTT there, and the bench charges it to the NTT side.
 
 ### Amdahl gate and CPU timings
 
-AMDAHL-TABLE
+`bench_ajtai_int8` on bb2 (EPYC Milan: no VNNI, so only the scalar reference kernels ran). The
+leaf product is the only part of `commit_fp` the int8 and int16 forms replace:
+
+| size, threads | commit_fp | of which leaf product (NTT path) | prove_open | leaf share of commit+prove | gain if the leaf were free | gain if all of commit were free |
+|---|---|---|---|---|---|---|
+| 2^16, 1 | 20.5 ms | 11.7 ms | 119.2 ms | 8.4% | 1.09x | 1.17x |
+| 2^20, 1 | 282.1 ms | 186.2 ms | 1146.7 ms | 13.0% | 1.15x | 1.25x |
+| 2^16, 4 | 20.8 ms | 9.0 ms | 90.9 ms | 8.0% | 1.09x | 1.23x |
+| 2^20, 4 | 138.4 ms | 88.6 ms | 626.4 ms | 11.6% | 1.13x | 1.22x |
+
+**The Amdahl gate fails:** even a free leaf product gains at most 1.15x end to end; the opening
+(`prove_open`, the sumcheck and tier folds over Ext5) dominates. No CPU kernel for the leaf can
+change the prover's speed, so the int8 and int16 forms stay off the CPU commit path; they are
+built, bit-exact and tested, for parts where the commitment is the critical path.
+
+The NTT path costs 29.6 ns per witness coefficient on one bb2 thread (about 100 cycles at the
+box's clock). The scalar reference kernels (27.9 us / 12.5 us per coefficient) are correctness
+references, not contenders. The VNNI kernels (persvati, Zen 5 with AVX-512 VNNI on a 256-bit
+datapath) are not yet measured (the persvati timing job is queued behind that box's load). At one 256-bit `vpdp*` per cycle the floors are 384 `vpdpbusd`
+(int8) and 192 `vpdpwssd` (int16) cycles per coefficient, against about 100 cycles for the NTT
+path. So on that CPU both forms lose by about 2x (int16) to 4x (int8) at their roofs, before any
+memory traffic: built, loses on 256-bit VNNI because the schoolbook form needs 3,072 to 12,288
+multiply-adds per coefficient against about 15 61-bit products; wins on AMX (2048 int8 ops per
+cycle per core: 12 cycles per coefficient) and on tensor and matrix units below.
 
 ### Accelerators, from public specs
 
