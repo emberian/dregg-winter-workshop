@@ -316,21 +316,27 @@ impl Party {
             let rel = self.net.recv_from(d, Traffic::Offline);
             assert_eq!(rel, vec![1], "PCG sacrifice release");
         }
-        let (ra, rb) = if let Some((ra, Some(rb))) = self.rush_coin.take() {
-            self.net.send_to(b, ra.to_vec(), Traffic::Offline);
-            (ra.to_vec(), rb)
-        } else if let Some((ra, None)) = self.rush_coin.take() {
-            let rb = self.net.exchange(vec![(b, ra.to_vec())], &[b], Traffic::Offline).pop().unwrap();
-            (ra.to_vec(), rb)
-        } else {
-            let mut mine = [0u8; 32];
-            {
-                use std::io::Read;
-                std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut mine)).expect("urandom");
+        let (ra, rb) = match self.rush_coin.take() {
+            // The rushing `a` (old order) already read `rb`; it only sends the `ra` it adapted to.
+            Some((ra, Some(rb))) => {
+                self.net.send_to(b, ra.to_vec(), Traffic::Offline);
+                (ra.to_vec(), rb)
             }
-            let theirs = self.net.exchange(vec![(other, mine.to_vec())], &[other], Traffic::Offline).pop().unwrap();
-            assert_eq!(theirs.len(), 32, "PCG sacrifice coin length");
-            if me == a { (mine.to_vec(), theirs) } else { (theirs, mine.to_vec()) }
+            // The rushing `a` under the release order: it committed against `ra` and a guessed `rb`, and must use that `ra`.
+            Some((ra, None)) => {
+                let rb = self.net.exchange(vec![(b, ra.to_vec())], &[b], Traffic::Offline).pop().unwrap();
+                (ra.to_vec(), rb)
+            }
+            None => {
+                let mut mine = [0u8; 32];
+                {
+                    use std::io::Read;
+                    std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut mine)).expect("urandom");
+                }
+                let theirs = self.net.exchange(vec![(other, mine.to_vec())], &[other], Traffic::Offline).pop().unwrap();
+                assert_eq!(theirs.len(), 32, "PCG sacrifice coin length");
+                if me == a { (mine.to_vec(), theirs) } else { (theirs, mine.to_vec()) }
+            }
         };
         let mut coin = sacrifice_coin(c, &ra, &rb);
         let mut rho_sh = Vec::new();
@@ -351,6 +357,8 @@ impl Party {
             let p = &prods[s];
             let (xk, xs) = (&out[k], &out[s]);
             let rho: Vec<u64> = (0..p.nx).map(|i| fp61_add(rho_sh[off + i], th[off + i])).collect();
+            #[cfg(test)]
+            self.sac_views.push((t, rho.clone()));
             let mrho: Vec<u64> = (0..p.nx).map(|i| fp61_sub(fp61_mul(t, xk.mx[i]), xs.mx[i])).collect();
             off += p.nx;
             self.record(d, &rho, &mrho);
@@ -368,6 +376,7 @@ impl Party {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dark_nonlin::field61::fp61_pow;
 
     /// The stream never repeats a slot: consecutive takes, also across block boundaries and past 2^20 blocks'
     /// worth of batch indices, give different values; two custodians sharing a pair read the same component.
@@ -389,5 +398,122 @@ mod tests {
         let (b0, _) = p0.expand_block(0);
         let (bw, _) = p0.expand_block(1 << 20);
         assert_ne!(b0, bw);
+    }
+
+    /// Three custodians on threads over a real `Mesh`; `f(party)` runs on each. `Err` for a custodian that panicked.
+    fn run3<R: Send + 'static>(tag: &str, f: impl Fn(&mut Party) -> R + Send + Sync + Copy + 'static) -> Vec<std::thread::Result<R>> {
+        let dir = std::env::temp_dir().join(format!("pcgcorr-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(dir.join("client.sock")).unwrap();
+        let client = std::thread::spawn(move || (0..3).map(|_| Link::new(listener.accept().unwrap().0).unwrap()).collect::<Vec<_>>());
+        let hs: Vec<_> = (0..3)
+            .map(|id| {
+                let dir = dir.clone();
+                std::thread::spawn(move || {
+                    let pair: [[u8; 32]; 3] = std::array::from_fn(|j| [(id.min(j) * 3 + id.max(j)) as u8 + 31; 32]);
+                    let mut p = Party::new(Mesh::start(id, &dir, false).unwrap(), pair, [id as u8 + 90; 32]);
+                    p.dealer_free = true;
+                    let r = f(&mut p);
+                    p.flush();
+                    r
+                })
+            })
+            .collect();
+        let out = hs.into_iter().map(|h| h.join()).collect();
+        drop(client.join());
+        let _ = std::fs::remove_dir_all(&dir);
+        out
+    }
+
+    fn share3(id: usize, xs: &[u64]) -> Vec<u64> {
+        xs.iter().enumerate().map(|(i, &x)| match id { 0 => fp61_sub(x, 1000 + i as u64), 1 => 1000 + i as u64, _ => 0 }).collect()
+    }
+
+    /// Opening of an arbitrary sharing to `d`'s evaluators (`None` at `d`).
+    fn reveal(p: &mut Party, y: &Au, d: usize) -> Option<Vec<u64>> {
+        let y = p.to_pair(y, d);
+        let o = p.open_pair(d, &y, "test/reveal");
+        (p.id != d).then_some(o)
+    }
+
+    /// The input of a dealer-free `mul_map` is hidden from each evaluator only if the PCG sacrifice mask is opened once.
+    /// With the primitive's own sacrifice also run (the 78e1e4e construction, `force_prim_sac`), an evaluator holds
+    /// `t X - X_2` and `t' X - X_2`, solves for the Beaver mask `X`, and adds it to the opened `x - X`.
+    #[test]
+    fn evaluator_recovers_mul_input_when_the_pcg_sacrifice_mask_is_opened_twice() {
+        const X0: u64 = 4_242_424_242;
+        let mut recovered = Vec::new();
+        for force in [true, false] {
+            let per = run3(if force { "twice" } else { "once" }, move |p| {
+                p.force_prim_sac = force;
+                let x = p.auth3(&share3(p.id, &[X0, 7]));
+                let y = p.auth3(&share3(p.id, &[3, 5]));
+                let _ = p.mul(&x, &y);
+                // The curious evaluator's best reading from what it saw.
+                if p.sac_views.len() < 2 || p.e_views.is_empty() {
+                    return false;
+                }
+                let ((t1, r1), (t2, r2)) = (&p.sac_views[0], &p.sac_views[1]);
+                let mask = fp61_mul(fp61_sub(r1[0], r2[0]), fp61_pow(fp61_sub(*t1, *t2), P61 - 2));
+                fp61_add(p.e_views[0][0], mask) == X0
+            });
+            recovered.push(per.into_iter().map(|r| r.expect("honest run must pass every check")).any(|b| b));
+        }
+        assert_eq!(recovered, vec![true, false], "input readable with the double opening, and only then");
+    }
+
+    /// `df_bits`: authenticated, pair-held values that open to bits (both values occur), with every check passing.
+    #[test]
+    fn dealer_free_bits_open_to_bits() {
+        let per = run3("bits", |p| {
+            let b = p.df_bits(0, 256);
+            reveal(p, &b, 0)
+        });
+        let opened: Vec<Vec<u64>> = per.into_iter().filter_map(|r| r.expect("honest run")).collect();
+        assert_eq!(opened.len(), 2);
+        assert_eq!(opened[0], opened[1]);
+        assert!(opened[0].iter().all(|&v| v <= 1), "a non-bit was produced");
+        let ones = opened[0].iter().filter(|&&v| v == 1).count();
+        assert!((64..=192).contains(&ones), "{ones} ones of 256");
+    }
+
+    /// A holder of a pair bit that authenticates the non-bit 2 is rejected by the MAC check (deviation `dfbit_pair`).
+    #[test]
+    fn pair_bit_holder_authenticating_a_non_bit_is_rejected() {
+        let per = run3("bitcheat", |p| {
+            p.tamper = Some("dfbit_pair".into());
+            let b = p.df_bits(0, 16);
+            let _ = reveal(p, &b, 0);
+        });
+        assert!(per.iter().any(|r| r.is_err()), "the non-bit pair input went undetected");
+    }
+
+    /// `prod_r (x - r) = 0` by the product tree: values among the roots pass, a value outside them aborts.
+    #[test]
+    fn dealer_free_root_check_rejects_a_value_outside_the_roots() {
+        for (tag, v, ok) in [("in", 2u64, true), ("out", 3u64, false)] {
+            let per = run3(tag, move |p| {
+                let x = p.auth3(&share3(p.id, &[0, 1, v, 1, 0]));
+                p.poly_check(&x, &[0, 1, 2], 0, true, "test/roots");
+            });
+            assert_eq!(per.iter().all(|r| r.is_ok()), ok, "value {v}");
+        }
+    }
+
+    /// Horner evaluation on verified products equals the cleartext polynomial.
+    #[test]
+    fn dealer_free_poly_eval_matches_cleartext() {
+        let xs = [0u64, 1, 2, 9, fp61_sub(0, 4)];
+        let coef = [5u64, 2, 0, 1]; // x^3 + 2x + 5
+        let per = run3("horner", move |p| {
+            let x = p.auth3(&share3(p.id, &xs));
+            let y = p.poly_eval(&x, &coef, "test/horner");
+            reveal(p, &y, 1)
+        });
+        let want: Vec<u64> = xs.iter().map(|&x| fp61_add(fp61_add(fp61_mul(fp61_mul(x, x), x), fp61_mul(2, x)), 5)).collect();
+        for o in per.into_iter().filter_map(|r| r.expect("honest run")) {
+            assert_eq!(o, want);
+        }
     }
 }

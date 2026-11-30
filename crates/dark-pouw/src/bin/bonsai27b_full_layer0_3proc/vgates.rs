@@ -405,11 +405,16 @@ impl Party {
         let n = x.len();
         // `s <= 54`: `p = 1 mod 2^s`, so the wrapped floor is off by one only when `2^s` divides `A` (`e = -1`).
         assert!(vb <= 58 && (1..=vb.min(54)).contains(&s), "trunc_x: vb {vb}, s {s}");
+        let nb = NB * n;
+        // --dealer-free: the mask bits come from `dfgates::df_bits` (no dealer, bits by construction).
+        let dfb = if self.dealer_free { Some(self.df_bits(d, nb)) } else { None };
         let (c, d, a, b) = self.begin(Some(d));
         let me = self.id;
-        let nb = NB * n;
         // Element `e`'s bit `i` sits at `e * NB + i`.
-        let (y, bits) = if me == d {
+        let (y, bits) = if me == d && dfb.is_some() {
+            self.open_masked_dealer(d, x);
+            (Au::zeros(n), Au::zeros(nb))
+        } else if me == d {
             let mut own = self.os("tx/u", c);
             let mut bits = Vec::with_capacity(nb);
             for _ in 0..n {
@@ -452,7 +457,10 @@ impl Party {
             (Au::zeros(n), Au::zeros(nb))
         } else {
             let lead = me == a;
-            let bits = self.deal_bits_eval(d, c, nb);
+            let bits = match dfb {
+                Some(bits) => bits,
+                None => self.deal_bits_eval(d, c, nb),
+            };
             // sum_(i >= lo) 2^(i - lo) w_(e NB + i) per element (field).
             let comb = |w: &[u64], lo: usize| -> Vec<u64> { w.chunks_exact(NB).map(|ch| ch[lo..].iter().enumerate().fold(0u64, |acc, (j, &v)| fp61_add(acc, fp61_mul(1u64 << j, v)))).collect() };
             let (uv, um) = (comb(&bits.v, 0), comb(&bits.m, 0));
@@ -486,9 +494,11 @@ impl Party {
         // `(b^2 - b) + (alpha_2 - alpha^2)`: a wrong tuple aborts whatever `b` is, a non-bit from the dealer aborts
         // whatever the honest tuple is, and `b` never depends on `x` (`bit_check_residual`). The weakened checker
         // (`--weaken bits`) computes the residual but does not test it.
-        self.poly_check_if(&bits, &[0, 1], (d + 2) % 3, false, "bit_tuple", self.checks.bits);
-        if self.checks.bits {
-            self.bit_checked += n as u64;
+        if !self.dealer_free {
+            self.poly_check_if(&bits, &[0, 1], (d + 2) % 3, false, "bit_tuple", self.checks.bits);
+            if self.checks.bits {
+                self.bit_checked += n as u64;
+            }
         }
         y
     }
@@ -555,6 +565,14 @@ impl Party {
 
     /// [`Party::poly_check`] whose zero test is recorded only if `test` (the weakened checker runs the same protocol).
     fn poly_check_if(&mut self, x: &Au, roots: &[i64], dealer: usize, sacrifice: bool, tclass: &str, test: bool) {
+        if self.dealer_free {
+            // No power tuple: the product tree of verified PCG multiplications (`dfgates`), zero-tested on its pair.
+            let (y, dd) = self.df_poly_roots(x, roots);
+            if test && self.id != dd {
+                self.record_test(dd, &y.m);
+            }
+            return;
+        }
         let y = self.poly_core(x, &root_poly(roots), dealer, sacrifice, tclass);
         if test && self.id != dealer {
             self.record_test(dealer, &y.m);
@@ -564,6 +582,9 @@ impl Party {
     /// Authenticated `P(x)` with a rotating dealer and no sacrifice: for values whose correctness a later check covers
     /// (the Mode B carry, checked end to end by the Freivalds test).
     pub fn poly_eval(&mut self, x: &Au, coef: &[u64], tclass: &str) -> Au {
+        if self.dealer_free {
+            return self.df_poly_eval(x, coef);
+        }
         let d = (self.call % 3) as usize;
         self.poly_core(x, coef, d, false, tclass)
     }

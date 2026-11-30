@@ -53,6 +53,8 @@ mod vgates;
 pub(crate) use vgates::interp_coeffs;
 #[path = "pcgcorr.rs"]
 mod pcgcorr;
+#[path = "dfgates.rs"]
+mod dfgates;
 #[path = "coheld5.rs"]
 pub mod coheld5;
 #[path = "rss.rs"]
@@ -232,6 +234,15 @@ pub struct Party {
     #[cfg(test)]
     pub views: Vec<Vec<u64>>,
     tamper_fired: bool,
+    /// Test only: every sacrifice-mask opening this custodian saw as an evaluator, `(coefficient t, t X - X_2)`.
+    #[cfg(test)]
+    pub sac_views: Vec<(u64, Vec<u64>)>,
+    /// Test only: the input-minus-mask openings `x - X` of `mul_map`.
+    #[cfg(test)]
+    pub e_views: Vec<Vec<u64>>,
+    /// Test only: run each primitive's own sacrifice on PCG products too (the 78e1e4e construction).
+    #[cfg(test)]
+    pub force_prim_sac: bool,
     /// `pcg_rush` exploit: the coin contributions `a` already used.
     rush_coin: Option<([u8; 32], Option<Vec<u8>>)>,
 }
@@ -271,6 +282,12 @@ impl Party {
             tamper: None,
             tamper_fired: false,
             rush_coin: None,
+            #[cfg(test)]
+            sac_views: Vec::new(),
+            #[cfg(test)]
+            e_views: Vec::new(),
+            #[cfg(test)]
+            force_prim_sac: false,
             echo_digests: false,
             hide_shift: None,
             trunc_dual: false,
@@ -729,9 +746,14 @@ impl Party {
 
     /// `z_i = x_i * y_{map(i)}` (no truncation; output scale is the sum of the input scales).
     pub fn mul_map(&mut self, x: &Au, y: &Au, map: &[u32]) -> Au {
+        self.mul_map_at(x, y, map, None)
+    }
+
+    /// [`Party::mul_map`] with dealer `dealer` (default: rotating); the product is pair-held by its evaluators.
+    pub(super) fn mul_map_at(&mut self, x: &Au, y: &Au, map: &[u32], dealer: Option<usize>) -> Au {
         let (n, m) = (x.len(), y.len());
         assert_eq!(map.len(), n);
-        let (c, d, a, b) = self.begin(None);
+        let (c, d, a, b) = self.begin(dealer);
         let me = self.id;
         let hc = self.next_hand();
         // --dealer-free: the correlation comes from the PCG, verified by `pcg_corr`, and `d` only hands over its input
@@ -783,6 +805,12 @@ impl Party {
         }
         let lead = me == a;
         let other = if lead { b } else { a };
+        // A PCG product is already sacrificed by `pcg_corr` (post-commitment coin, MAC-only test). Opening its
+        // sacrifice mask a second time under this call's pair coin would give the evaluators `(t - t') X`, i.e. the mask
+        // `X` and with it the input (review finding, Devin P1 on 78e1e4e), so this call's own sacrifice is skipped.
+        let sac = pcg.is_none();
+        #[cfg(test)]
+        let sac = sac || self.force_prim_sac;
         let (al, be, ga, a2, g2, mal, mbe, mga) = if let Some(pc) = pcg {
             let [p0, p1]: [pcgcorr::PairProd; 2] = pc.prods.try_into().ok().expect("two products");
             (p0.x, pc.y, p0.z, p1.x, p1.z, p0.mx, pc.my, p0.mz)
@@ -824,22 +852,30 @@ impl Party {
         let tau = coin.fps(n);
         let mut ef: Vec<u64> = vsub(&xv, &al);
         ef.extend(vsub(&yv, &be));
-        ef.extend((0..n).map(|i| fp61_sub(fp61_mul(tch, al[i]), a2[i])));
+        if sac {
+            ef.extend((0..n).map(|i| fp61_sub(fp61_mul(tch, al[i]), a2[i])));
+        }
         if lead && self.fire("mul_open") {
             ef[0] = fp61_add(ef[0], TAMPER_DELTA);
         }
         let th = dec_u64(&self.net.exchange(vec![(other, enc_u64(&ef))], &[other], Traffic::Online).pop().unwrap());
         let e: Vec<u64> = (0..n).map(|i| fp61_add(ef[i], th[i])).collect();
         let f: Vec<u64> = (0..m).map(|j| fp61_add(ef[n + j], th[n + j])).collect();
-        let rho: Vec<u64> = (0..n).map(|i| fp61_add(ef[n + m + i], th[n + m + i])).collect();
         self.record(d, &e, &vsub(&xm, &mal));
         self.record(d, &f, &vsub(&ym, &mbe));
-        let mut sres = 0u64;
-        for i in 0..n {
-            let r = fp61_sub(fp61_sub(fp61_mul(tch, ga[i]), g2[i]), fp61_mul(rho[i], be[map[i] as usize]));
-            sres = fp61_add(sres, fp61_mul(tau[i], r));
+        #[cfg(test)]
+        self.e_views.push(e.clone());
+        if sac {
+            let rho: Vec<u64> = (0..n).map(|i| fp61_add(ef[n + m + i], th[n + m + i])).collect();
+            #[cfg(test)]
+            self.sac_views.push((tch, rho.clone()));
+            let mut sres = 0u64;
+            for i in 0..n {
+                let r = fp61_sub(fp61_sub(fp61_mul(tch, ga[i]), g2[i]), fp61_mul(rho[i], be[map[i] as usize]));
+                sres = fp61_add(sres, fp61_mul(tau[i], r));
+            }
+            self.record_zero(d, sres);
         }
-        self.record_zero(d, sres);
         let k = self.kp(d);
         let mut z = Vec::with_capacity(n);
         let mut mz = Vec::with_capacity(n);
@@ -915,6 +951,10 @@ impl Party {
         }
         let lead = me == a;
         let other = if lead { b } else { a };
+        // A PCG product is already sacrificed by `pcg_corr` (post-commitment coin, MAC-only test). Opening its
+        // sacrifice mask a second time under this call's pair coin would give the evaluators `(t - t') X`, i.e. the mask
+        // `X` and with it the input (review finding, Devin P1 on 78e1e4e), so this call's own sacrifice is skipped.
+        let sac = pcg.is_none();
         let (al, a2, qs, w, mal, mq) = if let Some(pc) = pcg {
             let [p0, p1]: [pcgcorr::PairProd; 2] = pc.prods.try_into().ok().expect("two products");
             (p0.x, p1.x, p0.z, p1.z, p0.mx, p0.mz)
@@ -951,17 +991,21 @@ impl Party {
         let tch = coin.fp();
         let tau = coin.fps(n);
         let mut em: Vec<u64> = vsub(&xs, &al);
-        em.extend((0..n).map(|i| fp61_sub(fp61_mul(tch, al[i]), a2[i])));
+        if sac {
+            em.extend((0..n).map(|i| fp61_sub(fp61_mul(tch, al[i]), a2[i])));
+        }
         let th = dec_u64(&self.net.exchange(vec![(other, enc_u64(&em))], &[other], Traffic::Online).pop().unwrap());
         let e: Vec<u64> = (0..n).map(|i| fp61_add(em[i], th[i])).collect();
-        let rho: Vec<u64> = (0..n).map(|i| fp61_add(em[n + i], th[n + i])).collect();
         self.record(d, &e, &vsub(&xm, &mal));
-        let mut sres = 0u64;
-        for i in 0..n {
-            let r = fp61_sub(fp61_sub(fp61_mul(tch, qs[i]), w[i]), fp61_mul(rho[i], al[i]));
-            sres = fp61_add(sres, fp61_mul(tau[i], r));
+        if sac {
+            let rho: Vec<u64> = (0..n).map(|i| fp61_add(em[n + i], th[n + i])).collect();
+            let mut sres = 0u64;
+            for i in 0..n {
+                let r = fp61_sub(fp61_sub(fp61_mul(tch, qs[i]), w[i]), fp61_mul(rho[i], al[i]));
+                sres = fp61_add(sres, fp61_mul(tau[i], r));
+            }
+            self.record_zero(d, sres);
         }
-        self.record_zero(d, sres);
         let k = self.kp(d);
         let mut z = Vec::with_capacity(n);
         let mut mz = Vec::with_capacity(n);
@@ -1091,6 +1135,10 @@ impl Party {
         let lead = me == a;
         let other = if lead { b } else { a };
         let split = |v: Vec<u64>, w: usize| -> Vec<Vec<u64>> { v.chunks(w).map(|c| c.to_vec()).collect() };
+        // A PCG product is already sacrificed by `pcg_corr` (post-commitment coin, MAC-only test). Opening its
+        // sacrifice mask a second time under this call's pair coin would give the evaluators `(t - t') X`, i.e. the mask
+        // `X` and with it the input (review finding, Devin P1 on 78e1e4e), so this call's own sacrifice is skipped.
+        let sac = pcg.is_none();
         let (am, bm, a2, cm, c2, mam, mbm, mcm) = if let Some(pc) = pcg {
             let [p0, p1]: [pcgcorr::PairProd; 2] = pc.prods.try_into().ok().expect("two products");
             let (bm, mbm) = if gram { (Vec::new(), vec![Vec::new(); h]) } else { (split(pc.y, k * n), split(pc.my, k * n)) };
@@ -1145,13 +1193,15 @@ impl Party {
             if !gram {
                 msg.extend((0..k * n).map(|i| fp61_sub(ys[hh].v[i], bm[hh][i])));
             }
-            msg.extend((0..m * k).map(|i| fp61_sub(fp61_mul(tch, am[hh][i]), a2[hh][i])));
+            if sac {
+                msg.extend((0..m * k).map(|i| fp61_sub(fp61_mul(tch, am[hh][i]), a2[hh][i])));
+            }
         }
         if lead && self.fire("matmul_open") {
             msg[0] = fp61_add(msg[0], TAMPER_DELTA);
         }
         let th = dec_u64(&self.net.exchange(vec![(other, enc_u64(&msg))], &[other], Traffic::Online).pop().unwrap());
-        let per = if gram { 2 * m * k } else { 2 * m * k + k * n };
+        let per = if gram { m * k } else { m * k + k * n } + if sac { m * k } else { 0 };
         let kk = self.kp(d);
         let mut opened_e = Vec::with_capacity(h);
         let mut opened_f = Vec::with_capacity(h);
@@ -1160,20 +1210,24 @@ impl Party {
             let o = hh * per;
             let e: Vec<u64> = (0..m * k).map(|i| fp61_add(msg[o + i], th[o + i])).collect();
             let (f, ro) = if gram { (e.clone(), o + m * k) } else { ((0..k * n).map(|i| fp61_add(msg[o + m * k + i], th[o + m * k + i])).collect::<Vec<u64>>(), o + m * k + k * n) };
-            let rho: Vec<u64> = (0..m * k).map(|i| fp61_add(msg[ro + i], th[ro + i])).collect();
             self.record(d, &e, &vsub(&xs[hh].m, &mam[hh]));
             if !gram {
                 self.record(d, &f, &vsub(&ys[hh].m, &mbm[hh]));
             }
-            let rb = if gram { matmul(&rho, &am[hh], true) } else { matmul(&rho, &bm[hh], false) };
-            for i in 0..m * n {
-                let r = fp61_sub(fp61_sub(fp61_mul(tch, cm[hh][i]), c2[hh][i]), rb[i]);
-                sres = fp61_add(sres, fp61_mul(tau[hh][i], r));
+            if sac {
+                let rho: Vec<u64> = (0..m * k).map(|i| fp61_add(msg[ro + i], th[ro + i])).collect();
+                let rb = if gram { matmul(&rho, &am[hh], true) } else { matmul(&rho, &bm[hh], false) };
+                for i in 0..m * n {
+                    let r = fp61_sub(fp61_sub(fp61_mul(tch, cm[hh][i]), c2[hh][i]), rb[i]);
+                    sres = fp61_add(sres, fp61_mul(tau[hh][i], r));
+                }
             }
             opened_e.push(e);
             opened_f.push(f);
         }
-        self.record_zero(d, sres);
+        if sac {
+            self.record_zero(d, sres);
+        }
         let outs: Vec<Au> = par_map(h, |hh| {
             let (e, f) = (&opened_e[hh], &opened_f[hh]);
             let (ytrans, bmat, mbmat) = if gram { (true, &am[hh], &mam[hh]) } else { (false, &bm[hh], &mbm[hh]) };
@@ -1299,6 +1353,10 @@ impl Party {
         let other = if me == a { b } else { a };
         let lead = me == a;
         let split = |v: Vec<u64>, w: usize| -> Vec<Vec<u64>> { v.chunks(w).map(|c| c.to_vec()).collect() };
+        // A PCG product is already sacrificed by `pcg_corr` (post-commitment coin, MAC-only test). Opening its
+        // sacrifice mask a second time under this call's pair coin would give the evaluators `(t - t') X`, i.e. the mask
+        // `X` and with it the input (review finding, Devin P1 on 78e1e4e), so this call's own sacrifice is skipped.
+        let sac = pcg.is_none();
         let (am, ap, bm, a2, a3, cm, cpm, c2, c3, mam, map_, mbm, mcm, mcp) = if let Some(pc) = pcg {
             let [pa, pp, p2, p3]: [pcgcorr::PairProd; 4] = pc.prods.try_into().ok().expect("four products");
             (split(pa.x, tt), split(pp.x, tt), split(pc.y, thd), split(p2.x, tt), split(p3.x, tt), split(pa.z, thd), split(pp.z, thd), split(p2.z, thd), split(p3.z, thd), split(pa.mx, tt), split(pp.mx, tt), split(pc.my, thd), split(pa.mz, thd), split(pp.mz, thd))
@@ -1346,17 +1404,23 @@ impl Party {
         for hh in 0..h {
             msg.extend((0..tt).map(|i| fp61_sub(l[hh].v[i], am[hh][i])));
             msg.extend((0..tt).map(|i| fp61_sub(p[hh].v[i], ap[hh][i])));
-            msg.extend((0..tt).map(|i| fp61_sub(fp61_mul(tch, am[hh][i]), a2[hh][i])));
-            msg.extend((0..tt).map(|i| fp61_sub(fp61_mul(tch, ap[hh][i]), a3[hh][i])));
+            if sac {
+                msg.extend((0..tt).map(|i| fp61_sub(fp61_mul(tch, am[hh][i]), a2[hh][i])));
+                msg.extend((0..tt).map(|i| fp61_sub(fp61_mul(tch, ap[hh][i]), a3[hh][i])));
+            }
         }
         let th = dec_u64(&self.net.exchange(vec![(other, enc_u64(&msg))], &[other], Traffic::Online).pop().unwrap());
-        let opened = |blk: usize, hh: usize| -> Vec<u64> { (0..tt).map(|i| fp61_add(msg[(4 * hh + blk) * tt + i], th[(4 * hh + blk) * tt + i])).collect() };
+        let nblk = if sac { 4 } else { 2 };
+        let opened = |blk: usize, hh: usize| -> Vec<u64> { (0..tt).map(|i| fp61_add(msg[(nblk * hh + blk) * tt + i], th[(nblk * hh + blk) * tt + i])).collect() };
         let e: Vec<Vec<u64>> = (0..h).map(|hh| opened(0, hh)).collect();
         let ep: Vec<Vec<u64>> = (0..h).map(|hh| opened(1, hh)).collect();
         let mut sres = 0u64;
         for hh in 0..h {
             self.record(d, &e[hh], &vsub(&l[hh].m, &mam[hh]));
             self.record(d, &ep[hh], &vsub(&p[hh].m, &map_[hh]));
+            if !sac {
+                continue;
+            }
             let (r2, r3) = (opened(2, hh), opened(3, hh));
             let rb2 = cprod(&r2, &bm[hh], false);
             let rb3 = cprod(&r3, &bm[hh], true);
@@ -1366,7 +1430,9 @@ impl Party {
                 sres = fp61_add(sres, fp61_add(fp61_mul(tau2[hh][i], z2), fp61_mul(tau3[hh][i], z3)));
             }
         }
-        self.record_zero(d, sres);
+        if sac {
+            self.record_zero(d, sres);
+        }
         let kk = self.kp(d);
         let mut f: Vec<Vec<u64>> = (0..h).map(|_| vec![0u64; thd]).collect();
         let up = 1u64 << fl;

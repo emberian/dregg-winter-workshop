@@ -1,0 +1,89 @@
+//! Dealer-free random bits and polynomial checks for `--dealer-free`.
+//!
+//! In dealer mode the truncation masks ([`Party::trunc_x`]) are dealt bit by bit by the call's custodian `d`, and every
+//! polynomial check or evaluation ([`Party::poly_core`]) uses a power tuple `(alpha, .., alpha^K)` dealt by one
+//! custodian. Under `--dealer-free` neither is dealt:
+//!
+//! - **Bits.** Each pair `{i, j}` derives a bit `r_ij` from its pair seed; [`Party::auth_known`] authenticates it with
+//!   no messages (a holder that uses another value leaves a MAC error in the key part it does not hold). The bit is
+//!   `r_da xor r_ab xor r_bd`, two verified PCG products ([`Party::mul_map_at`]) on the arithmetic form
+//!   `x + y - 2xy`. Every custodian misses one of the three pair bits, so none knows the result. The result is a bit
+//!   by construction, so no bit check (and no power tuple) is needed; a non-bit input shows up as a MAC error at the
+//!   first product's opening (deviation `dfbit_pair`).
+//! - **Polynomials.** `prod_r (x - r)` is computed as a product tree of verified PCG multiplications and zero-tested
+//!   by MACs on the last product's pair; `sum_j c_j x^j` by Horner's rule.
+
+use super::*;
+
+impl Party {
+    /// `nb` random authenticated bits, pair-held by `d`'s evaluators (`d` gets zeros), with no dealer.
+    pub(super) fn df_bits(&mut self, d: usize, nb: usize) -> Au {
+        let (c, d, a, b) = self.begin(Some(d));
+        let me = self.id;
+        let pairs = [(d, a), (a, b), (b, d)];
+        let mut r: Vec<Au> = Vec::with_capacity(3);
+        for (k, &(i, j)) in pairs.iter().enumerate() {
+            let mut v = if me == i || me == j {
+                let mut s = self.ps(if me == i { j } else { i }, "dfb/bit", c);
+                Some((0..nb).map(|_| (s.u128() & 1) as u64).collect::<Vec<u64>>())
+            } else {
+                None
+            };
+            // Malicious-custodian test: `a`, the value holder of `r_ab`, authenticates the non-bit 2. Its MAC share is
+            // consistent with 2 but `b`'s is not, so the MAC check at the first product's opening rejects it.
+            if k == 1 && me == a && self.fire("dfbit_pair") {
+                v.as_mut().unwrap()[0] = 2;
+            }
+            r.push(self.auth_known([i, j], v.as_deref(), nb));
+        }
+        let ident: Vec<u32> = (0..nb as u32).collect();
+        let xor = |p: &mut Party, x: &Au, y: &Au| -> Au {
+            let xy = p.mul_map_at(x, y, &ident, Some(d));
+            let m2 = fp61_sub(0, 2);
+            x.add(y).add(&xy.lin(|w| w.iter().map(|&t| fp61_mul(m2, t)).collect()))
+        };
+        let x = xor(self, &r[0], &r[1]);
+        let bits = xor(self, &x, &r[2]);
+        self.to_pair(&bits, d)
+    }
+
+    /// `prod_r (x - r)` by a tree of verified products; returns the value and the dealer whose evaluators hold it.
+    pub(super) fn df_poly_roots(&mut self, x: &Au, roots: &[i64]) -> (Au, usize) {
+        assert!(roots.len() >= 2, "df_poly_roots: degree {}", roots.len());
+        let n = x.len();
+        let mut fs: Vec<Au> = roots.iter().map(|&r| self.add_const(x, fp_from_i128(-(r as i128)))).collect();
+        loop {
+            let pairs = fs.len() / 2;
+            let (mut l, mut r) = (Au::zeros(0), Au::zeros(0));
+            for k in 0..pairs {
+                l.extend(&fs[2 * k]);
+                r.extend(&fs[2 * k + 1]);
+            }
+            let ident: Vec<u32> = (0..(pairs * n) as u32).collect();
+            let d = (self.call % 3) as usize;
+            let prod = self.mul_map_at(&l, &r, &ident, Some(d));
+            let rest = if fs.len() % 2 == 1 { fs.pop() } else { None };
+            fs = (0..pairs).map(|k| prod.range(k * n..(k + 1) * n)).collect();
+            if let Some(f) = rest {
+                fs.push(f);
+            }
+            if fs.len() == 1 {
+                return (fs.pop().unwrap(), d);
+            }
+        }
+    }
+
+    /// `sum_j coef_j x^j` (field coefficients, degree `>= 2`) by Horner's rule on verified products.
+    pub(super) fn df_poly_eval(&mut self, x: &Au, coef: &[u64]) -> Au {
+        let kk = coef.len() - 1;
+        assert!(kk >= 2);
+        let ident: Vec<u32> = (0..x.len() as u32).collect();
+        let ck = coef[kk];
+        let mut y = self.add_const(&x.lin(|w| w.iter().map(|&t| fp61_mul(ck, t)).collect()), coef[kk - 1]);
+        for j in (0..kk - 1).rev() {
+            y = self.mul_map_at(&y, x, &ident, None);
+            y = self.add_const(&y, coef[j]);
+        }
+        y
+    }
+}
