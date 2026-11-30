@@ -13,9 +13,9 @@ import Hfhss.ConcreteSecurity.Rows
 With it every statement of `Hfhss.ConcreteSecurity` quantified over `RealLog` specialises to the
 real logarithm, `π` and `e` (`HfhssReal/Rows.lean`).
 
-Teeth: the enclosures of `realLog`'s `π` and `e` cannot be narrowed by one unit of `10^-15`
-(`tooth_realLog_*`), and the laws admit no structure with `π = 22/7`, with the natural logarithm as
-`log2`, or with `Real.exp` as `exp2` (`tooth_no_realLog_*`).
+Teeth (`tooth_no_realLog_*`): the laws admit no structure with `π` or `e` at either end of its
+15-digit window, with `π = 22/7`, with the natural logarithm as `log2`, or with `Real.exp` as
+`exp2`.
 -/
 
 namespace HfhssReal
@@ -64,28 +64,41 @@ noncomputable def realLog : RealLog ℝ where
 
 /-! ## Teeth
 
-The first four say the enclosures cannot be narrowed by one unit of `10^-15` at either end for
-`realLog`'s `π` and `e`: each is the negation of the bound with that end moved onto the other one. They
-follow from the opposite end because the interval is one unit wide; what they record is that the
-15-digit enclosures are the tightest at that precision, so `RealLog`'s constants are those of `ℝ`. The last three show that the
-`RealLog` laws reject wrong objects: no structure has `π = 22/7`, uses the natural logarithm for
-`log2`, or uses `Real.exp` for `exp2`. -/
+The laws of `RealLog` pin `π` and `e` to within `10^-15`: no structure has either constant at
+either end of its 15-digit window (the first four, values within `10^-15` of the true constants),
+so a weakened law (a non-strict bound, or a window one unit wider) would admit a wrong constant
+that these reject. `realLog` shows the window is not empty. The last three reject wrong objects
+outright: no structure has `π = 22/7`, uses the natural logarithm for `log2`, or uses `Real.exp`
+for `exp2`. -/
 
-/-- Raising the lower end of the `π` enclosure by one unit gives a false bound. -/
-theorem tooth_realLog_pi_not_above : ¬ ((3141592653589794 : ℝ) < 1000000000000000 * realLog.pi) := by
-  have := pi_hi; intro h; simp only [realLog_pi] at h; linarith
+/-- No `RealLog ℝ` has `π = 3.141592653589793`, the lower end of the window (`π` exceeds it by
+    less than `10^-15`). -/
+theorem tooth_no_realLog_with_pi_at_lower : ¬ ∃ R : RealLog ℝ, R.pi = 3141592653589793 / 1000000000000000 := by
+  rintro ⟨R, hR⟩
+  have h := R.pi_gt
+  rw [hR] at h
+  norm_num at h
 
-/-- Lowering the upper end of the `π` enclosure by one unit gives a false bound. -/
-theorem tooth_realLog_pi_not_below : ¬ ((1000000000000000 : ℝ) * realLog.pi < 3141592653589793) := by
-  have := pi_lo; intro h; simp only [realLog_pi] at h; linarith
+/-- No `RealLog ℝ` has `π = 3.141592653589794`, the upper end of the window. -/
+theorem tooth_no_realLog_with_pi_at_upper : ¬ ∃ R : RealLog ℝ, R.pi = 3141592653589794 / 1000000000000000 := by
+  rintro ⟨R, hR⟩
+  have h := R.pi_lt
+  rw [hR] at h
+  norm_num at h
 
-/-- Raising the lower end of the `e` enclosure by one unit gives a false bound. -/
-theorem tooth_realLog_e_not_above : ¬ ((2718281828459046 : ℝ) < 1000000000000000 * realLog.e) := by
-  have := e_hi; intro h; simp only [realLog_e] at h; linarith
+/-- No `RealLog ℝ` has `e = 2.718281828459045`, the lower end of the window. -/
+theorem tooth_no_realLog_with_e_at_lower : ¬ ∃ R : RealLog ℝ, R.e = 2718281828459045 / 1000000000000000 := by
+  rintro ⟨R, hR⟩
+  have h := R.e_gt
+  rw [hR] at h
+  norm_num at h
 
-/-- Lowering the upper end of the `e` enclosure by one unit gives a false bound. -/
-theorem tooth_realLog_e_not_below : ¬ ((1000000000000000 : ℝ) * realLog.e < 2718281828459045) := by
-  have := e_lo; intro h; simp only [realLog_e] at h; linarith
+/-- No `RealLog ℝ` has `e = 2.718281828459046`, the upper end of the window. -/
+theorem tooth_no_realLog_with_e_at_upper : ¬ ∃ R : RealLog ℝ, R.e = 2718281828459046 / 1000000000000000 := by
+  rintro ⟨R, hR⟩
+  have h := R.e_lt
+  rw [hR] at h
+  norm_num at h
 
 /-- No `RealLog ℝ` has `π = 22/7`: `22/7` is outside the enclosure `pi_lt`. -/
 theorem tooth_no_realLog_with_pi_22_7 : ¬ ∃ R : RealLog ℝ, R.pi = 22 / 7 := by
