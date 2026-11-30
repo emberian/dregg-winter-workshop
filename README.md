@@ -50,8 +50,8 @@ The prover's heavy loops are meant to run where the hardware is fastest: carry-l
 (`PCLMULQDQ` / `PMULL`) for the binary tower, int8 matrix units for lattice commitments and FHE
 datapaths, and Vulkan compute. `dsig-vulkan` already reproduces the Keccak GKR trace, the
 TurboSHAKE256 Merkle tree, the Fp61 Ring64 NTT and Akita tier-1 commitments bit for bit on the
-GPU. Timing builds use `-C target-cpu=native`; without it the binary-field multiply runs in
-software.
+GPU. Timing builds use `-C target-cpu=native`, so the carry-less multiply is compiled in rather than
+chosen by run-time detection (which falls back to software when the CPU lacks it).
 
 ## Certificate checkers
 
@@ -87,8 +87,8 @@ visibly pushdown and dCBOR tree automata (`Dsig.Automata`); stratified Datalog a
 ## Lean
 
 `lean/` holds 194 modules, about 5,100 `theorem`/`lemma` declarations and 153 `#tooth`
-mutation refutations, with no `sorry` and no `native_decide`. `lake exe dsig-emit` writes the 39
-tracked `.dsig.cbor` descriptors and their KAT files; `lake exe dsig-emit --check` fails unless
+mutation refutations, with no `sorry` and no `native_decide`. `lake exe dsig-emit` writes the
+`.dsig.cbor` descriptors and their KAT files; `lake exe dsig-emit --check` fails unless
 every checked-in artifact is byte-identical to the emitter's output.
 
 Which end-to-end claims are proved, tested only, missing or broken, link by link, is in

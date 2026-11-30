@@ -19,10 +19,11 @@ and the Lean-emitted circuits loaded by `tape_loader`.
 3. **Dark frequent batch auction (`src/dark_fba.rs`).** Each trader secret-shares a bounded order
    histogram across the custodians next to a sealed input commitment. Local aggregation sends no
    bytes between custodians; the MPC crossing opens only the clearing tuple `(tick*, volume*)` and
-   gives each owner private pro-rata fill shares. Without the joint proof, 377 of 1,125 alternative
-   `(tick, volume, fill)` outcomes pass every owner's local checks while violating global crossing
-   optimality (`residual_trust_forged_clearing_rejected_across_1125_candidates`); the collaborative
-   proof rejects every one of them. The clearing R1CS tape is generated and proved sound in Lean
+   gives each owner private pro-rata fill shares. Without the joint proof, an owner checking only its own receipt
+   cannot rule out feasible-looking clearings that violate global crossing optimality. The test
+   `residual_trust_forged_clearing_rejected_across_1125_candidates` enumerates 1,125 alternative
+   `(tick, volume, fill)` outcomes and asserts that the collaborative proof accepts only the
+   canonical clearing and rejects more than 50 feasible-looking ones; the exact count is not pinned. The clearing R1CS tape is generated and proved sound in Lean
    (`compileClearingR1cs_sound`) and loaded pinned (`load_pinned_clearing_tape`).
 4. **Dark dispatch with unit commitment (`src/dark_dispatch.rs`).** Each provider solves a
    three-period, two-bus unit-commitment problem with minimum output and up/down times, computes
