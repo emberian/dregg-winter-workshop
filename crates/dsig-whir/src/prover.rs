@@ -7,7 +7,7 @@ use dsig_field::sumcheck::quadratic_message;
 use dsig_field::rng::XofRng;
 use dsig_field::{Ext5, Fp, Transcript, par};
 
-use crate::domain::{bit_reverse, encode, fiber_point, into_fibers, mobius, mono_entries, mono_table, pow_point, zeta};
+use crate::domain::{bit_reverse, encode, encode_block, encode_blocks, fiber_point, into_fibers, mobius, mono_entries, mono_table, pow_point, zeta};
 use crate::merkle::{MerkleTree, hash_leaf0, hash_leaf_ext, hash_leaves};
 use crate::params::WhirParams;
 use crate::proof::{Commitment, Opening, RoundProof, WhirError, WhirProof};
@@ -118,12 +118,6 @@ fn residue(coeffs: &[Fp], k: usize, mono: &[(usize, Ext5)]) -> Vec<Ext5> {
     })
 }
 
-/// The position in [`crate::domain::to_fibers`] order of entry `c` of a bit-reversed codeword on `2^log_domain`
-/// points with fibers of `2^k`: leaf `bitrev(c >> k)`, slot `bitrev(c mod 2^k)`.
-fn fiber_slot(c: usize, log_domain: usize, k: usize) -> usize {
-    (bit_reverse(c >> k, log_domain - k) << k) | bit_reverse(c & ((1 << k) - 1), k)
-}
-
 /// `sum_i c_i x^i` at every point: shared parallel chunks, recombined with `x^(chunk start)`.
 fn eval_base_polys(coeffs: &[Fp], xs: &[Ext5]) -> Vec<Ext5> {
     let chunk = 1usize << 14;
@@ -152,7 +146,66 @@ fn padded_zeta(coeffs: &[Ext5], vars: usize) -> Vec<Ext5> {
 /// The oracle being queried in the current round.
 enum Oracle<'a> {
     Initial(&'a ProverState),
-    Later { fibers: Vec<Ext5>, tree: MerkleTree, fold_vars: usize },
+    Later(Streamed),
+}
+
+/// A later round's oracle, kept as its coefficients and its Merkle tree. The codeword is
+/// recomputed block by block ([`encode_block`]) to hash it and to read the cells a query needs,
+/// so no codeword of the round is ever held whole.
+struct Streamed {
+    coef: Vec<Ext5>,
+    log_domain: usize,
+    fold_vars: usize,
+    tree: MerkleTree,
+}
+
+impl Streamed {
+    /// Hash every fiber, `fiber j = code[bitrev(j) 2^k + bitrev(x)]` for `x < 2^k` (the
+    /// [`crate::domain::to_fibers`] order), one block of the codeword at a time.
+    fn new(coef: Vec<Ext5>, log_domain: usize, fold_vars: usize) -> Self {
+        let (block, s) = encode_blocks(coef.len(), log_domain);
+        let width = 1usize << fold_vars;
+        assert!(block % width == 0, "a block holds whole fibers");
+        let bits = log_domain - fold_vars;
+        let mut digests: Vec<Digest> = vec![[0u8; 50]; 1 << bits];
+        for b in 0..1usize << s {
+            let blk = encode_block(&coef, log_domain, b);
+            let leaves = par::map_range(block / width, 256, |t| {
+                let vals: Vec<Ext5> = (0..width).map(|x| blk[t * width + bit_reverse(x, fold_vars)]).collect();
+                hash_leaf_ext(&vals)
+            });
+            for (t, d) in leaves.into_iter().enumerate() {
+                digests[bit_reverse((b * block + t * width) >> fold_vars, bits)] = d;
+            }
+        }
+        Self { tree: MerkleTree::new(digests), coef, log_domain, fold_vars }
+    }
+
+    /// The codeword's cells (bit-reversed order) at `positions`, computing each block that holds
+    /// one of them once.
+    fn cells(&self, positions: &[usize]) -> Vec<Ext5> {
+        let (block, _) = encode_blocks(self.coef.len(), self.log_domain);
+        let mut order: Vec<usize> = (0..positions.len()).collect();
+        order.sort_by_key(|&i| positions[i]);
+        let mut out = vec![Ext5::ZERO; positions.len()];
+        let mut i = 0;
+        while i < order.len() {
+            let b = positions[order[i]] / block;
+            let blk = encode_block(&self.coef, self.log_domain, b);
+            while i < order.len() && positions[order[i]] / block == b {
+                out[order[i]] = blk[positions[order[i]] % block];
+                i += 1;
+            }
+        }
+        out
+    }
+
+    fn open(&self, queries: &[usize]) -> Opening {
+        let (k, bits) = (self.fold_vars, self.log_domain - self.fold_vars);
+        let positions: Vec<usize> =
+            queries.iter().flat_map(|&q| (0..1usize << k).map(move |x| (bit_reverse(q, bits) << k) | bit_reverse(x, k))).collect();
+        Opening { siblings: self.tree.open(queries), ext: self.cells(&positions), ..Opening::default() }
+    }
 }
 
 impl Oracle<'_> {
@@ -170,14 +223,7 @@ impl Oracle<'_> {
                 }
                 o
             }
-            Oracle::Later { fibers, tree, fold_vars } => {
-                let width = 1 << fold_vars;
-                let mut o = Opening { siblings: tree.open(queries), ..Opening::default() };
-                for &q in queries {
-                    o.ext.extend_from_slice(&fibers[q * width..(q + 1) * width]);
-                }
-                o
-            }
+            Oracle::Later(streamed) => streamed.open(queries),
         }
     }
 }
@@ -293,12 +339,8 @@ pub fn open(
         }
         if i + 1 < rounds.len() {
             let next = rounds[i + 1];
-            let width = 1 << next.fold_vars;
-            // The codeword in bit-reversed order is only read through its fibers below, so it is
-            // permuted into them in place.
-            let fibers = into_fibers(encode(&coef, next.log_domain), next.fold_vars);
-            let tree = MerkleTree::new(hash_leaves(next.fibers(), |j| hash_leaf_ext(&fibers[j * width..(j + 1) * width])));
-            let root: Digest = tree.root();
+            let streamed = Streamed::new(coef.clone(), next.log_domain, next.fold_vars);
+            let root: Digest = streamed.tree.root();
             t.absorb_digest(b"whir/root", &root);
             rp.next_root = Some(root);
             let omegas = t.challenge_exts(spec.ood_next);
@@ -307,10 +349,8 @@ pub fn open(
             let queries = sample_queries(t, spec);
             rp.opening = oracle.open(&queries);
             let ys: Vec<Fp> = queries.iter().map(|&q| fiber_point(spec.log_domain, spec.fold_vars, q)).collect();
-            let shift: Vec<Ext5> = queries
-                .iter()
-                .map(|&q| fibers[fiber_slot(bit_reverse(q << (spec.fold_vars - 1), next.log_domain), next.log_domain, next.fold_vars)])
-                .collect();
+            let shift_at: Vec<usize> = queries.iter().map(|&q| bit_reverse(q << (spec.fold_vars - 1), next.log_domain)).collect();
+            let shift = streamed.cells(&shift_at);
             let gamma = t.challenge_ext();
             let cs = powers_from_one(gamma, omegas.len() + ys.len());
             sigma += cs.iter().zip(rp.next_ood.iter().chain(&shift)).map(|(c, v)| *c * *v).sum::<Ext5>();
@@ -319,7 +359,7 @@ pub fn open(
                 add_ext_term(&mut w, *c, &pow_point(*x, rem));
             }
             add_base_pow_terms(&mut w, &cs[omegas.len()..], &ys);
-            oracle = Oracle::Later { fibers, tree, fold_vars: next.fold_vars };
+            oracle = Oracle::Later(streamed);
         } else {
             t.absorb_ext(b"whir/final", &coef);
             let queries = sample_queries(t, spec);
@@ -335,18 +375,6 @@ pub fn open(
 mod tests {
     use super::*;
     use crate::verify;
-
-    /// `fiber_slot` inverts the [`crate::domain::to_fibers`] permutation.
-    #[test]
-    fn fiber_slot_inverts_to_fibers() {
-        for (log_domain, k) in [(6, 2), (9, 4), (5, 1), (4, 4)] {
-            let code: Vec<usize> = (0..1usize << log_domain).collect();
-            let fibers = crate::domain::to_fibers(&code, k);
-            for c in 0..1usize << log_domain {
-                assert_eq!(fibers[fiber_slot(c, log_domain, k)], c, "log_domain {log_domain}, k {k}");
-            }
-        }
-    }
 
     /// A committed word far from the code: half the initial fibers replaced by noise, the tree
     /// rebuilt over them, everything else honest. The shift queries land on corrupted fibers.
