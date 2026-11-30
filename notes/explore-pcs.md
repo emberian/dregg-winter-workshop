@@ -1,0 +1,157 @@
+# Are we holding the commitment wrong? Proximity soundness and proof size
+
+Lane `explore-pcs`, 2026-11-29/30. Every number below is from our own code: the WHIR schedule
+calculator (`crates/dsig-whir/src/schedule.rs`, printed by `examples/size_breakdown.rs`), the
+measured breakdown of the shipped proofs (`dsig_realcrypto::proof_size::breakdown`, run on the
+build box at `8f2e27c`), and `examples/pair_bench.rs`.
+
+## 1. Soundness audit: what each shipped parameter set rests on
+
+| component | regime | proximity result used | status |
+|---|---|---|---|
+| `dsig-piop` batch and `psi` openings (`WhirParams::new` = `cheapest_proven`) | unique decoding, rate ~1/2 | BCIKS20 Thm 1.4 (line MCA `n/|E|` up to `(1-rho)/2`) | refereed; not mechanized here (`lean/Dsig/ConcreteSecurity/Whir.lean` takes it as a hypothesis) |
+| `dsig-ring-switch` (`RingSwitchParams::new`, used by `dsig-agg::symphony_tick`) | Johnson-linear | DKT26 (ePrint 2026/2056) Thm 5.12 | preprint, **machine-checked**: we built ArkLib `a5aa267` on hbox; `ReedSolomon.johnson_lineMCA_probability` depends on `propext, Classical.choice, Quot.sound` only, and `johnsonE0_lt_closed` gives `E0 < (8/3) n t^3 / rho_-` |
+| `dsig-binfield` `BinPcs` | unique decoding, `rho = 2^-log_inv_rate` | BCIKS20 Thm 1.4 over `GF(2^64)` codes, challenges in `GF(2^320)` | refereed |
+| `dsig-compress` outer wrap | lattice (LaBRADOR over `R_p61`) | no RS proximity result | out of scope of this audit |
+| qsag Stage 0 (owned by `qsag-listdec`) | Johnson, rate 1/2 | DKT26 (listed there as an assumption) | the same theorem as above; its ArkLib proof is now checked |
+| `Regime::ChaiFan` (2026/858) | above Johnson | never selected; dominated by unique decoding at every rate | n/a |
+
+Nothing shipped rests on a capacity or beyond-Johnson conjecture. Crites-Stewart (2025/2046)
+refutes the up-to-capacity conjectures over prime fields with smooth domains, our setting, so
+`Regime` must never gain a capacity branch; Gabizon (2026/2048) and DKT's capacity theorems
+(5.13, exceptional count `~1.3e6 n^2`) do not fit a 264-bit round-by-round target in a 305-bit
+field at `2^25` points, and their per-query gain below rate 1/4 is smaller than Johnson's.
+
+Findings and their fixes:
+
+1. **The Johnson-linear term divided by `rho` where the theorem has `rho_-`** (`a0dabe4`). DKT26
+   Thm 5.12 is stated for degree `D = dim - 1`, `rho_- = D/n`, agreement `sqrt(rho_-) + eta_0`,
+   `t = max(ceil(sqrt(rho_-)/(2 eta_0)), 3) + 1/2`. The calculator used `rho = dim/n` and
+   `m` from `sqrt(rho)/(2 eta)`, and evaluated the bound once, at the round's largest domain with
+   its largest rate, though it is a statement per code. Fixed: `radius` charges the theorem as
+   stated and `codes_mca_bits` takes the weakest of the `k + 1` codes met while folding. Tooth
+   `johnson_linear_charges_rho_minus` (hand value `2^20.79898` at rate 1/4 on `2^10` points; the
+   old formula gives `2^20.79333`). The per-code `eta_j` first lost an ulp and moved a ceiling; it
+   is now exact (`467afad`), and the Johnson lines the Lean gate pins match again.
+2. **Open, handed to the owner of `lean/Dsig/ConcreteSecurity/Whir.lean`** (board #3415): that
+   file transcribes the old Johnson-linear formula, so `tests/lean_concrete_security.rs` is red on
+   two Johnson-linear lines (an `eta` index of one round, and one sixteenth of a bit). The gate is
+   closed only by updating `johnsonLinearMca` to `rho_-`, `eta_0` and the per-code maximum, and
+   regenerating `WhirShipped.lean`.
+3. **A labelling inversion, for the owners to decide.** `Regime::is_proven` calls Johnson-linear
+   unproven because it is a preprint, while its proximity bound is the only one in the stack that is
+   machine-checked; unique decoding is refereed but unmechanized. Flipping it changes every shipped
+   schedule (section 3), so it is not flipped here.
+4. Not checked by anyone yet, for every regime: ACFY24 Thm 5.2 (WHIR round-by-round soundness from
+   MCA) and CDHZ25 (the QROM envelope that turns 128 QROM bits into 264.35 round-by-round bits).
+
+## 2. Why the proofs are big: measured
+
+Hiding-mode proofs at `8f2e27c` (hbox, release, native). WHIR is 94 to 97% of every proof.
+
+| circuit | proof | batch WHIR | psi WHIR | sumchecks |
+|---|---|---|---|---|
+| SHA-256 | 1,403,066 | 879,636 | 475,440 | 47,796 |
+| AES-128-GCM | 2,368,566 | 1,198,176 | 955,376 | 214,820 |
+| P-256 | 2,521,496 | not split (the print hook missed this test) | | |
+| ML-DSA-65 | 3,656,296 | 1,780,112 | 1,777,202 | 98,788 |
+
+ML-DSA-65's batch opening by round (bytes):
+
+| round | fold | leaves | fiber values | salts | Merkle siblings |
+|---|---|---|---|---|---|
+| 0 | 4 | 638 | 81,664 base + 25,520 mask | 20,416 | 379,100 |
+| 1 | 4 | 290 | 185,600 | | 173,650 |
+| 2 | 4 | 268 | 171,520 | | 149,200 |
+| 3 | 4 | 265 | 169,600 | | 132,350 |
+| 4 | 4 | 264 | 168,960 | | 119,150 |
+
+Four causes, in order of weight:
+
+1. **Unique decoding gains at most one bit per query.** With `delta = (1 - rho)/2 < 1/2`, a query is
+   worth `-log2(1 - delta) < 1` bit, so every round, at any rate, needs at least ~265 queries for
+   the 264.35 round-by-round bits; round 0 at rate 1/2 needs 638. Rounds 1..4 are 60% of an
+   opening, and each round past the first re-pays the whole query bill.
+2. **The target.** 128 QROM bits at `2^64` queries through CDHZ25 cost 264.35 round-by-round bits;
+   128 classical bits at the same budget would need 192. This is policy, not a defect.
+3. **Two openings of the same size.** ML-DSA-65's `psi` opening is the batch opening's twin (both
+   `2^25`), so its rounds 1..4 (1.32 MB over the two) are paid twice.
+4. **Merkle siblings are 55 to 65%**, at 50 bytes each. 400-bit digests are forced by the same QROM
+   envelope (`6380 t^3 / 2^400` at `t = 2^64`); 336 bits is the floor, which would save 16% of the
+   sibling bytes. Ext5 fiber values (40 bytes) are the rest of rounds 1..4.
+
+## 3. The levers, measured against our own construction
+
+One `2^25` zero-knowledge opening (the ML-DSA-65 size), calculator bound (KiB):
+
+| schedule | folds | queries | KiB |
+|---|---|---|---|
+| shipped (unique decoding, initial domain `2^26`) | 4,4,4,4,4 | 638,290,268,265,265 | 1807.2 |
+| unique decoding, best plan at the same domain | 5,3,4,3,3 | 638,277,268,265,265 | 1631.5 |
+| unique decoding, rate 1/8 (4x codeword) | 6,4,4,4 | 319,266,265,265 | 1439.6 |
+| Johnson-linear, best plan at the same domain | 5,3,3,3,4 | 581,111,79,62,51 | 849.0 |
+| Johnson-linear, rate 1/4 (2x codeword) | 5,3,2,2,2,4 | 285,94,70,62,56,51 | 634.1 |
+
+Whole ML-DSA-65 proof, estimated from these and the measured breakdown (3,656,296 today; the
+pair rows add back the rate doubling of `G`, about 8% more queries in its rounds):
+
+| change | assumption it adds | ML-DSA-65 |
+|---|---|---|
+| fold plan at the same domain | none | ~3.3 MB |
+| shared-rounds pair opening (section 4) | none | ~2.4 MB |
+| Johnson-linear, same domain, two openings | DKT26 (machine-checked) | ~1.8 MB |
+| Johnson-linear and the pair opening | DKT26 | ~1.45 MB |
+
+Considered and lost (summaries of the papers in `~/paperbin`, checked against our numbers):
+
+- **Blaze** (2024/1609): at its own 25-variable point it is larger than BaseFold, and its RAA
+  queries scale to ~2,800 at 264 bits; prime-field RAA is future work. Wins prover time only.
+- **BaseFold / UltraFold** (2026/266): the same Merkle-and-fold structure as WHIR without the
+  rate-reducing shift; more queries per round. UltraFold's leaf packing is what our fold already is.
+- **FRI-Binius, ring switching, Binius64, BinarySpartan (2026/1656), Frigo-Shelat bit packing
+  (2026/2770)**: they shrink committed data and prover work for bit-shaped witnesses; the opening is
+  still `~lambda / per-query-bits` Merkle paths, so the size problem is the same. Binius64's 16-byte
+  symbols would cut only fiber values, not siblings.
+- **Ligero**: `O(sqrt N)`; larger at `2^25`.
+- **Beyond-Johnson regimes** (Chai-Fan 2026/858, DKT capacity, Gabizon 2026/2048, affine combiners
+  2611.15128): either dominated at low rate or the `n^2` exceptional counts do not fit 264 bits in a
+  305-bit field; Crites-Stewart rules out the conjectured capacity bounds in our setting.
+- **Recursion** (`dsig-compress`, ~232 KiB for the aggregate) is the size floor, but it is another
+  system with its own soundness level; it does not make the inner proofs smaller.
+
+## 4. The prototype: one opening for two commitments (`crates/dsig-whir/src/pair.rs`)
+
+Round 0 runs per commitment exactly as in a single opening, with its own blinders, salts and mask
+line, and one set of fiber queries for both trees. A challenge `xi` adds the running claims; the
+prover commits `G(b, x) = (1 - b) g_A(x) + b g_B(x)` (coefficients interleaved, `b` the lowest
+variable), every query constrains `G~(0, pow(y))` and `G~(1, pow(y))` to the folds of the opened
+fibers, and every later round is plain WHIR on `G`. Hiding carries over: each round 0 is a single
+opening's, with fresh coins, and the rest is a function of `(g_A, g_B)`. `PairSchedule` adds a
+`Batch` term `l_0^2/|E|`, charges round 0's query part twice (one query set checks two oracles),
+and runs `Schedule::terms` over the rounds of `G`; the commitments take their round 0 from a
+schedule one target bit higher, which pays that union bound and sizes the blinding for it.
+
+Tests (`pair::tests`): honest pairs verify with and without zero knowledge, under unique decoding
+and Johnson-linear (whose lists make `G` take out-of-domain samples); false claims on either
+commitment, swapped commitments, tampered round-0 and `G` openings and messages are rejected.
+Tooth: a forging prover with a false claim on `B` moves `G`'s `b = 1` half by a constant so the
+sumcheck balances; a verifier without the `b = 1` query constraints accepts it, the real one
+rejects it.
+
+Measured (`pair_bench`, two zero-knowledge tables, the shipped plan):
+
+| n | regime | two single openings | pair | ratio | prove | verify |
+|---|---|---|---|---|---|---|
+| 14 | UD (laptop) | 848,830 | 598,254 | 0.705 | 40.8 -> 30.2 ms | 10.7 -> 8.3 ms |
+| 22, 25 | UD, JL | box run pending | | | | |
+
+## 5. Open
+
+- Wire `open_pair` into `dsig-piop` for the batch and `psi` openings (owner: `dsig-piop/src/zk.rs`).
+  It needs both commitments at the same parameters, which ML-DSA-65 has; SHA-256 and AES-128-GCM
+  commit `psi` at fewer variables and need a padded or unequal-size pair.
+- `PairProof` has `to_bytes` and no decoder.
+- The pair's soundness is a calculator, like the single schedule's; ACFY24 Thm 5.2 is not
+  mechanized for either.
+- The Lean concrete-security transcription of Johnson-linear (finding 2), and the `is_proven`
+  decision (finding 3).
