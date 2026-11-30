@@ -50,7 +50,7 @@ circuit!(brackets: CfgCertificate = CfgCertificate::brackets());
 circuit!(ctl: CtlCertificate = CtlCertificate::ctl_fixture());
 circuit!(nu: NuCtlCertificate = NuCtlCertificate::nu_fixture());
 circuit!(ring: EgraphCertificate = EgraphCertificate::ring());
-circuit!(gfp_tooth: DatalogCircuit = horn::load(GFP_TOOTH_CBOR, include_str!("../../dsig-certs/tests/kat/horn_ctl_gfp_tooth.dlprog"), GFP_TOOTH_PINS).expect("pinned horn_ctl_gfp_tooth"));
+circuit!(gfp_tooth: DatalogCircuit = horn::load(GFP_TOOTH_CBOR, include_str!("../../dsig-certs/tests/kat/horn_ctl_lfp_rules_rank_free.dlprog"), GFP_TOOTH_PINS).expect("pinned horn_ctl_lfp_rules_rank_free"));
 
 // The Horn fixtures' bytes, each next to the descriptor pin `lean/scripts/HornFixtures.lean` wrote
 // to its `.pins` file (`horn_pinned` checks the two agree and that the crate loaded these bytes).
@@ -62,9 +62,9 @@ const NU_CBOR: &[u8] = include_bytes!("../../dsig-certs/tests/kat/horn_ctl_nu.ds
 const NU_PIN: &str = "c0eb705dbae21c4ad00476dc77042a9b9465f4d0f118e0ac7ba9dbc0a9dd9b2b";
 const RING_CBOR: &[u8] = include_bytes!("../../dsig-certs/tests/kat/horn_egraph_ring.dsig.cbor");
 const RING_PIN: &str = "110640554932a1aed8369a27e0ec79798655a71bd58cda8af649fbe78d6362f8";
-const GFP_TOOTH_CBOR: &[u8] = include_bytes!("../../dsig-certs/tests/kat/horn_ctl_gfp_tooth.dsig.cbor");
+const GFP_TOOTH_CBOR: &[u8] = include_bytes!("../../dsig-certs/tests/kat/horn_ctl_lfp_rules_rank_free.dsig.cbor");
 const GFP_TOOTH_PIN: &str = "72d972fb4b1ec0966f07639ca84b7faea4fa091981b6eeeafe133eaa834ce978";
-const GFP_TOOTH_PINS: &str = include_str!("../../dsig-certs/tests/kat/horn_ctl_gfp_tooth.pins");
+const GFP_TOOTH_PINS: &str = include_str!("../../dsig-certs/tests/kat/horn_ctl_lfp_rules_rank_free.pins");
 
 /// The descriptor of a Horn fixture, after checking it is the one pinned as `pin` in its `.pins`
 /// file (`pins`).
@@ -117,8 +117,8 @@ pub fn entries() -> Vec<Entry> {
             ctl_cases,
         ),
         e(
-            "horn_ctl_gfp_tooth",
-            "crates/dsig-certs/tests/kat/horn_ctl_gfp_tooth.dsig.cbor",
+            "horn_ctl_lfp_rules_rank_free",
+            "crates/dsig-certs/tests/kat/horn_ctl_lfp_rules_rank_free.dsig.cbor",
             GFP_TOOTH_CBOR,
             || horn_pinned(gfp_tooth(), GFP_TOOTH_PIN, GFP_TOOTH_PINS),
             gfp_tooth_cases,
@@ -573,7 +573,7 @@ fn ctl_cases() -> Vec<Case> {
     .collect()
 }
 
-/// `horn_ctl_gfp_tooth` is `horn_ctl` without its rank bounds, a deliberately weakened descriptor.
+/// `horn_ctl_lfp_rules_rank_free` is `horn_ctl` without its rank bounds, a deliberately weakened descriptor.
 /// Its accepted case is the false claim the real descriptor rejects (`horn_ctl/unfounded_eu`);
 /// the goal and body buses it keeps still refuse their forgeries.
 fn gfp_tooth_cases() -> Vec<Case> {
