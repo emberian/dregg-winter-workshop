@@ -226,10 +226,21 @@ fn d_bits_not_of_the_mask_fail_tie() {
             let strict = FaultInjection { shift_alpha: Some((g, j)), bits_follow_key: true, ..Default::default() };
             tooth(&l, kind, g, weak, strict, is_tie, &format!("bits of shifted mask, shift {j}"));
         }
+        // A single flipped bit, key honest: the tie rejects. With the tie off, a top bit or (vector gates) a low
+        // bit also moves `W` or `W_m` and the binding check rejects; a low bit of a scalar gate feeds nothing else
+        // and is accepted with the output unchanged.
         let (frac, ring) = kind.ring();
+        let (_, honest) = run(&l, kind, 0x74, &FaultInjection::default()).unwrap();
         for i in [0, frac - 1, frac, ring - 1, ring] {
             let r = run(&l, kind, 0x74, &FaultInjection { flip_bit: Some((9, i)), ..Default::default() });
             assert!(matches!(r, Err(SplineError::MaskTieFailed { gate: 9 })), "{kind:?} flip bit {i}: {:?}", r.map(|_| ()));
+            let off = run(&l, kind, 0x74, &FaultInjection { flip_bit: Some((9, i)), skip_mask_tie: true, ..Default::default() });
+            let vector = matches!(kind, Kind::VecQuad | Kind::VecCubic);
+            if (frac..ring).contains(&i) || (vector && i < frac) {
+                assert!(matches!(off, Err(SplineError::MaskBindingFailed { gate: 9 })), "{kind:?} flip {i}, tie off: {:?}", off.map(|_| ()));
+            } else {
+                assert_eq!(off.unwrap().1, honest, "{kind:?} flip {i}, tie off: nothing else reads this bit");
+            }
         }
     }
 }
@@ -248,12 +259,13 @@ fn e_vector_payload_wrong_r_low_fails_binding() {
     }
 }
 
-/// What a corrupt key dealer can still do: change its own input share. `x_c' = x_c + j 2^F` with
+/// One thing a corrupt key dealer can still do: change its own input share. `x_c' = x_c + j 2^F` with
 /// `r_c' = r_c - j 2^F` keeps `u_c`, and an honest deal for that mask passes every check. The gate then outputs
-/// exactly what an honest run on the substituted shares outputs, so the effect is an input substitution of `c`'s own
-/// share, which this layer cannot rule out because `x_c` is a fresh input here (see `mask_bind` module docs).
+/// exactly what an honest run on the substituted shares outputs: an input substitution of `c`'s own share, which this
+/// layer cannot rule out because `x_c` is a fresh input here (see `mask_bind` module docs). One instance; it does not
+/// show that nothing else remains (`scalar_dealer_r_low_shares_still_unchecked` is another).
 #[test]
-fn own_share_substitution_is_all_that_remains() {
+fn own_share_substitution_passes_and_equals_substituted_input() {
     let l = layers();
     for kind in KINDS {
         let (frac, ring) = kind.ring();
@@ -268,6 +280,37 @@ fn own_share_substitution_is_all_that_remains() {
         assert_eq!(got, want, "{kind:?}");
         let (_, honest) = run(&l, kind, 0x75, &FaultInjection::default()).unwrap();
         assert_ne!(got[g], honest[g], "{kind:?}: the substitution must move the evaluation point");
+    }
+}
+
+/// The one-hot check is still needed: a non-unit key `e_alpha + delta e_alpha - delta omega^{alpha - i} e_i` has
+/// `sum_i omega^i u_i = omega^alpha`, so bits, tie and binding all pass. With the one-hot check off the layer and the
+/// MAC check accept and the output is wrong; with it on, the one-hot check rejects. Scalar gates.
+#[test]
+fn binding_preserving_non_unit_key_needs_one_hot() {
+    let l = layers();
+    for kind in [Kind::Linear, Kind::Quad, Kind::Cubic] {
+        for g in [3usize, 17] {
+            let weak = FaultInjection { blend_binding_preserving: Some((g, 99)), skip_one_hot: true, ..Default::default() };
+            let strict = FaultInjection { blend_binding_preserving: Some((g, 99)), ..Default::default() };
+            tooth(&l, kind, g, weak, strict, |e| matches!(e, SplineError::OneHotCheckFailed { .. }), "binding-preserving blend");
+        }
+    }
+}
+
+/// Documents an open hole, not a check: in the scalar gates the shares of `r_low` (and its powers) that feed the
+/// output polynomial are dealt by the key dealer and not tied to the bits, so shares of `r_low + delta` pass every
+/// check and move the output. The 2PC Beaver triples are dealt the same way (in-process the second share of each is
+/// derived from the first, so a bad triple is not modelled here).
+#[test]
+fn scalar_dealer_r_low_shares_still_unchecked() {
+    let l = layers();
+    for kind in [Kind::Linear, Kind::Quad, Kind::Cubic] {
+        let (_, honest) = run(&l, kind, 0x77, &FaultInjection::default()).unwrap();
+        let (_, got) = run(&l, kind, 0x77, &FaultInjection { scalar_r_low_delta: Some((6, 5)), ..Default::default() }).unwrap();
+        for i in 0..N {
+            assert_eq!(got[i] != honest[i], i == 6, "{kind:?} gate {i}");
+        }
     }
 }
 

@@ -38,10 +38,14 @@
 //!   owner input here, not tied to an earlier layer, and no input is range-checked. So `c` can still move the
 //!   effective mask by changing its own input share `x_c` along with `r_c`: the gate then evaluates `f` at
 //!   `x_a + x_b + x_c'`, an input substitution of its own share
-//!   (`own_share_substitution_is_all_that_remains` in `tests/mask_binding.rs`). Binding `x_c` to the previous
+//!   (`own_share_substitution_passes_and_equals_substituted_input` in `tests/mask_binding.rs`, one instance, not a
+//!   proof that nothing else remains). Binding `x_c` to the previous
 //!   layer's authenticated output is outside this module.
+//! - `P` also deals the one-hot check tuples (`(x, x^2)`, vector gates `(x, x^2, y, x y)`), so the one-hot
+//!   residual is the exact one `scalar_one_hot_sound` and `one_hot_sketch_soundness` count.
 //! - Scalar gates: the `r_low` shares and the 2PC Beaver triples of the output polynomial are still dealt by `c`
-//!   and not checked, so a corrupt `c` can still add an error to a scalar gate's output. The vector gate has no
+//!   and not checked, so a corrupt `c` can still add an error to a scalar gate's output
+//!   (`scalar_dealer_r_low_shares_still_unchecked`). The vector gate has no
 //!   such triples and its payload is bound by step 5.
 
 use crate::field61::{fp61_add, fp61_mul, fp61_neg, fp61_pow, fp61_root_of_unity, fp61_sub, AuthShare3};
@@ -246,7 +250,8 @@ pub(crate) fn bind_prepare(
     }
     let mut w = vec![w0];
     if l > 1 {
-        let rl = bits[1..f].iter().enumerate().fold(bits[0], |acc, (i, b)| acc.add(b.scale(1u64 << (i + 1))));
+        let zero = AuthShare3 { val: [0; 3], mac: [crate::field61::B61Ext5::ZERO; 3] };
+        let rl = bits[..f].iter().enumerate().fold(zero, |acc, (i, b)| acc.add(b.scale(1u64 << i)));
         for _ in 1..l {
             let prev = *w.last().unwrap();
             w.push(m.mul(prev, rl));

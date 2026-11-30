@@ -187,7 +187,8 @@ fn prep_gate(ctx: &SpdzLayerContext, rng: &DrawRange, auth: &DrawRange, gate: us
             blend_scalar_adjacent_leaf_slots(&mut k_a, &mut k_b, alpha_idx, delta);
         }
     }
-    let tw = rng.fp61::<3>(b"dark-nonlin/cspline64/one-hot-tuple", g64);
+    faults.scalar_key_faults(gate, BUCKET_BITS64, alpha_idx, &mut k_a, &mut k_b);
+    let tw = auth.fp61_at::<3>(b"dark-nonlin/bind/one-hot-tuple", 3 * g64, 0);
 
     let u_c = (xs[c] + r_c) & RING_MASK64;
     let u_a_honest = (xs[a] + r_a) & RING_MASK64;
@@ -238,7 +239,7 @@ fn finish_gate(table: &SplineTable64Cubic, f: &Fin, p: Prep, vec_a: &[u64; K64],
     let cb: [u64; 4] = std::array::from_fn(|j| fp61_dot_rot(vec_b, &table.c[j], hat_top));
     // Dealer's 2-of-2 shares of `r_low^j`, then local shares of `dx^j = (hl - r_low)^j`.
     let rs = rng.fp61::<3>(b"dark-nonlin/cspline64/rpow-shares", g64);
-    let r = p.r_low;
+    let r = f.faults.dealt_r_low(p.gate, p.r_low);
     let (r1, r2, r3) = (r, r * r, r * r * r);
     let (r1a, r2a, r3a) = (rs[0], rs[1], rs[2]);
     let (r1b, r2b, r3b) = (fp61_sub(r1, r1a), fp61_sub(r2, r2a), fp61_sub(r3, r3a));
@@ -269,7 +270,7 @@ pub fn eval_cubic64_spline_layer_3pc(
     ctx: &mut SpdzLayerContext,
     faults: &FaultInjection,
 ) -> SplineLayerResult {
-    run_gates(x_shares.len(), ctx, |ctx, rng, auth, pairs, lo, hi| {
+    run_gates(x_shares.len(), ctx, !faults.skip_one_hot, |ctx, rng, auth, pairs, lo, hi| {
         let omega_pw = omega_powers(BUCKET_BITS64);
         let fin = Fin { ctx, auth, rng, pairs, omega_pw: &omega_pw, faults };
         let mut out = Vec::with_capacity(hi - lo);

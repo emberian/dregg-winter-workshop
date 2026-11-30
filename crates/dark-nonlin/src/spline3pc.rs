@@ -1,13 +1,19 @@
 //! 3-Custodian Rotating-Dealer `DPF`-Shifted Taylor Splines with `B61Ext5` SPDZ Linear MACs.
 //!
 //! ## Model
-//! Semi-honest privacy against 1 corrupt custodian, with a trusted dealer per gate who knows the MAC key.
+//! Three custodians and a MAC preprocessor `P` ([`SpdzLayerContext`]), which holds the MAC key and is trusted;
+//! at most one custodian is corrupt. Privacy is argued for a semi-honest corrupt custodian. For integrity, the
+//! gate's key dealer `c` (a custodian) may deviate: the checks of [`crate::mask_bind`] bind its keys to its
+//! authenticated mask, under the assumptions listed there.
 //! - Role rotation per gate `g`: `(Dealer = c, EvalA = (c+1)%3, EvalB = (c+2)%3)`.
 //! - Dealer `c` sends `u_c = x_c + r_c (mod 2^32)` ONE-WAY to `EvalA` and `EvalB`.
 //! - `EvalA` and `EvalB` exchange `u_A, u_B` ONLY with each other, never back to Dealer `c`.
-//! - All correlated randomness (dealer masks, DPF root seeds, blinding pads, `r_low` shares, 2PC triples,
-//!   MAC preprocessing) comes from counters reserved on the context's [`crate::prg::DealerPrg`], so two
-//!   layers evaluated on one context never share a stream.
+//! - All correlated randomness comes from counters reserved on the context's [`crate::prg::DealerPrg`], so two
+//!   layers evaluated on one context never share a stream. In-process the streams are one PRG; by party:
+//!   `c` chooses the masks, the `DPF` root seeds, the `r_low` shares and the 2PC Beaver triples of the scalar
+//!   output polynomial; `P` deals the blinding pads, every authenticated value and the one-hot check tuples.
+//! - Every zero check is final only after [`SpdzLayerContext::verify_layer_batch`]; a caller that skips it does
+//!   not get the wire binding.
 //!
 //! ## What the MACs bind
 //! The dealer authenticates only values it sampled (`r_p + s_p`, and uniform `rho`s). Each wire's input share
@@ -126,6 +132,15 @@ pub struct FaultInjection {
     pub skip_square_check: bool,
     /// Weakened checker: skip the linear tie.
     pub skip_mask_tie: bool,
+    /// Weakened checker (scalar gates): skip the one-hot check.
+    pub skip_one_hot: bool,
+    /// Malicious key dealer (scalar gates): reconstruct `e_alpha + delta e_alpha - delta omega^{alpha - i} e_i` for
+    /// the next slot `i` of `alpha`'s leaf block. Not a unit vector, but `sum_i omega^i u_i = omega^alpha`, so the
+    /// binding check passes; only the one-hot check rejects it.
+    pub blend_binding_preserving: Option<(usize, u64)>,
+    /// Malicious key dealer (scalar gates): deal the evaluators shares of `r_low + delta` (and its powers) instead
+    /// of the mask's `r_low`. Not checked by anything in this crate (see the module docs).
+    pub scalar_r_low_delta: Option<(usize, u64)>,
 }
 
 impl FaultInjection {
@@ -142,6 +157,32 @@ impl FaultInjection {
         match self.shift_alpha {
             Some((g, j)) if g == gate => (alpha + j) & (buckets - 1),
             _ => alpha,
+        }
+    }
+
+    /// Apply the key-side scalar faults that need `alpha` to a key pair.
+    pub(crate) fn scalar_key_faults(&self, gate: usize, k_bits: usize, alpha: usize, k_a: &mut DpfKey, k_b: &mut DpfKey) {
+        if let Some((g, delta)) = self.blend_binding_preserving {
+            if g == gate {
+                let slots = crate::dpf::DPF_LEAF_SLOTS;
+                let (j0, j1) = (alpha % slots, (alpha + 1) % slots);
+                let i1 = alpha - j0 + j1;
+                let k = 1usize << k_bits;
+                let w = fp61_root_of_unity(k_bits);
+                let shift = crate::field61::fp61_pow(w, ((alpha + k - i1) % k) as u64);
+                let d = fp61_reduce_u64(delta);
+                k_a.leaf_cw[j0] = fp61_add(k_a.leaf_cw[j0], d);
+                k_a.leaf_cw[j1] = fp61_sub(k_a.leaf_cw[j1], fp61_mul(d, shift));
+                k_b.leaf_cw = k_a.leaf_cw;
+            }
+        }
+    }
+
+    /// The `r_low` whose shares the key dealer deals to the evaluators of a scalar gate.
+    pub(crate) fn dealt_r_low(&self, gate: usize, r_low: u64) -> u64 {
+        match self.scalar_r_low_delta {
+            Some((g, d)) if g == gate => fp61_add(r_low, fp61_reduce_u64(d)),
+            _ => r_low,
         }
     }
 
@@ -238,6 +279,7 @@ pub(crate) fn gate_wires(
 pub(crate) fn run_gates(
     n: usize,
     ctx: &mut SpdzLayerContext,
+    check_one_hot: bool,
     eval_chunk: impl Fn(&SpdzLayerContext, &DrawRange, &DrawRange, &PairSeeds, usize, usize) -> GateChunkResult + Sync,
 ) -> SplineLayerResult {
     if n == 0 {
@@ -275,7 +317,7 @@ pub(crate) fn run_gates(
         flags.push(fl);
     }
     ctx.record_zero_checks(&zs);
-    if residual != 0 {
+    if check_one_hot && residual != 0 {
         return Err(SplineError::OneHotCheckFailed { gates: n, residual });
     }
     check_bind_flags(&flags)?;
@@ -422,7 +464,7 @@ pub fn eval_spline_layer_3pc(
     ctx: &mut SpdzLayerContext,
     faults: &FaultInjection,
 ) -> SplineLayerResult {
-    run_gates(x_shares.len(), ctx, |ctx, rng, auth, pairs, lo, hi| {
+    run_gates(x_shares.len(), ctx, !faults.skip_one_hot, |ctx, rng, auth, pairs, lo, hi| {
         let omega_pw = omega_powers(BUCKET_BITS);
         let spec = BindSpec { k_bits: BUCKET_BITS, frac_bits: FRAC_BITS, payload_len: 1 };
         let mut vec_a = vec![0u64; K_BUCKETS];
@@ -456,7 +498,8 @@ pub fn eval_spline_layer_3pc(
             if let Some((fg, delta)) = faults.blend_adjacent_leaf_delta {
                 if fg == gate { blend_scalar_adjacent_leaf_slots(&mut k_a, &mut k_b, alpha_idx, delta); }
             }
-            let tw = rng.fp61::<3>(b"dark-nonlin/spline/one-hot-tuple", g64);
+            faults.scalar_key_faults(gate, BUCKET_BITS, alpha_idx, &mut k_a, &mut k_b);
+            let tw = auth.fp61_at::<3>(b"dark-nonlin/bind/one-hot-tuple", 3 * g64, 0);
 
             let (u_c, u_a_honest, u_b_honest) = (xs[c].wrapping_add(r_c), xs[a].wrapping_add(r_a), xs[b].wrapping_add(r_b));
             let u_a_wire = match faults.corrupt_eval_a_u_delta { Some((fg, d)) if fg == gate => u_a_honest.wrapping_add(d), _ => u_a_honest };
@@ -487,7 +530,7 @@ pub fn eval_spline_layer_3pc(
             // 4. `r_low` share and 2PC Beaver triple
             let rlow_sh0 = rng.fp61::<1>(b"dark-nonlin/spline/rlow-share", g64)[0];
             let bv = rng.fp61::<5>(b"dark-nonlin/spline/beaver-2pc", g64);
-            out.push((eval_linear_term(c, a, b, a0_a, a0_b, a1_a, a1_b, hat_low, r_low, rlow_sh0, &bv), view, zs, kb, rz, fl));
+            out.push((eval_linear_term(c, a, b, a0_a, a0_b, a1_a, a1_b, hat_low, faults.dealt_r_low(gate, r_low), rlow_sh0, &bv), view, zs, kb, rz, fl));
         }
         Ok(out)
     })
@@ -524,7 +567,7 @@ pub fn eval_quad_spline_layer_3pc(
     ctx: &mut SpdzLayerContext,
     faults: &FaultInjection,
 ) -> SplineLayerResult {
-    run_gates(x_shares.len(), ctx, |ctx, rng, auth, pairs, lo, hi| {
+    run_gates(x_shares.len(), ctx, !faults.skip_one_hot, |ctx, rng, auth, pairs, lo, hi| {
         let omega_pw = omega_powers(QUAD_BUCKET_BITS);
         let spec = BindSpec { k_bits: QUAD_BUCKET_BITS, frac_bits: QUAD_FRAC_BITS, payload_len: 1 };
         let mut vec_a = [0u64; K_QUAD_BUCKETS];
@@ -545,7 +588,6 @@ pub fn eval_quad_spline_layer_3pc(
             let r_top = (r_full >> QUAD_FRAC_BITS) as usize;
             let alpha_idx = faults.key_alpha(gate, (K_QUAD_BUCKETS - r_top) & (K_QUAD_BUCKETS - 1), K_QUAD_BUCKETS);
             let r_low = (r_full & frac_mask) as u64;
-            let r_low_sq = fp61_reduce_u64(r_low * r_low);
 
             let dpf_bytes = rng.bytes::<32>(b"dark-nonlin/qspline/dpf-seeds", g64);
             let seed0: [u8; 16] = dpf_bytes[0..16].try_into().unwrap();
@@ -558,7 +600,8 @@ pub fn eval_quad_spline_layer_3pc(
             if let Some((fg, delta)) = faults.blend_adjacent_leaf_delta {
                 if fg == gate { blend_scalar_adjacent_leaf_slots(&mut k_a, &mut k_b, alpha_idx, delta); }
             }
-            let tw = rng.fp61::<3>(b"dark-nonlin/qspline/one-hot-tuple", g64);
+            faults.scalar_key_faults(gate, QUAD_BUCKET_BITS, alpha_idx, &mut k_a, &mut k_b);
+            let tw = auth.fp61_at::<3>(b"dark-nonlin/bind/one-hot-tuple", 3 * g64, 0);
 
             let u_c = (xs[c] + r_c) & QUAD_RING_MASK;
             let u_a_honest = (xs[a] + r_a) & QUAD_RING_MASK;
@@ -596,6 +639,8 @@ pub fn eval_quad_spline_layer_3pc(
             let (c0_b, c1_b, c2_b) = (dot(&vec_b, &table.c0), dot(&vec_b, &table.c1), dot(&vec_b, &table.c2));
             let r_sh = rng.fp61::<2>(b"dark-nonlin/qspline/rlow-shares", g64);
             let bv = rng.fp61::<10>(b"dark-nonlin/qspline/beaver-quad", g64);
+            let r_low = faults.dealt_r_low(gate, r_low);
+            let r_low_sq = fp61_mul(r_low, r_low);
             let y = eval_quad_term(c, a, b, c0_a, c0_b, c1_a, c1_b, c2_a, c2_b, hat_low, r_low, r_low_sq, &r_sh, &bv);
             out.push((y, view, zs, kb, rz, fl));
         }
