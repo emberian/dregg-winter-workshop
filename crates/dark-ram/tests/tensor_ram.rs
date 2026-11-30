@@ -33,3 +33,22 @@ fn tensor_reads_match_cleartext_memory() {
         assert_eq!(again[0], plain[..w]);
     }
 }
+
+#[test]
+fn tensor_reads_with_dealer_free_preprocessing() {
+    let (r_bits, c_bits, w) = (5usize, 4usize, 2usize);
+    let n_bits = r_bits + c_bits;
+    let mut c = Cluster::new(n_bits, w, ScanConfig { sub_depth: 2, threads: 2 }, 23);
+    c.dealer_free = true;
+    let plain: Vec<u64> = (0..(1u64 << n_bits) * w as u64).map(|i| mix(i ^ 77)).collect();
+    c.load(&plain);
+    let shape = TensorShape { r_bits, c_bits };
+    let idx = vec![(31u64, 15u64), (0, 0), (7, 3), (7, 3)];
+    let mut unused = TensorDealer::new(1);
+    let got = c.read_batch_tensor(shape, &idx, &mut unused).unwrap();
+    for (k, &(h, l)) in idx.iter().enumerate() {
+        let i = (h * 16 + l) as usize;
+        assert_eq!(got[k], plain[i * w..(i + 1) * w]);
+    }
+    assert_eq!(c.dealer_bytes, [0, 0, 0]);
+}
