@@ -1,30 +1,48 @@
-# `dsig-v2` Grounding & Architectural Specification
+# `dsig-v2` assurance laws
 
-This document records the mathematical and systems inventory in `dsig-v2`, the concrete flaws retired from earlier prototypes, and the exact scope of each soundness invariant across `lean/` and `crates/`.
+These are the rules every verifier, descriptor and soundness claim in this repository follows.
+What each end-to-end claim actually rests on, link by link, is audited in
+[`notes/theorem-chain.md`](notes/theorem-chain.md).
 
----
+## L0: caller-supplied wide anchors
 
-## 1. Primary-Source Lineage & Constructions
+Every top-level verifier takes its verification key, descriptor pins and commitments from the
+caller, at full width. It never reads a verification key out of the proof it is checking, and
+never projects a root or digest down to a single field limb.
 
-| Domain | Prior Prototype Pattern | Concrete Flaw / Ceiling Retired | `dsig-v2` Construction |
-|---|---|---|---|
-| **Kripke, Modal Fixpoints & ATL** | Dense $O(|W|^2)$ Boolean relation matrices; `Classical.choose` witness helpers; $N^{\text{depth}}$ nested parity ranks. | Exponential/quadratic unrolling; omitted-world and duplicate-neighbor-pull soundness bugs when `out_deg` is unbound. | **`Dsig.Kripke` + `kripke_box` / `kripke_mu`**: Sparse indexed-adjacency frames anchored to caller-supplied wide commitments; degree-pinned $\Box_a \varphi$ non-omission and $\Diamond_a \varphi$ witness pulls (`compileKripkeBoxDiamondDescriptor_sound`); `Before` rank descent for $\mu$ (`compileMuRankDescentDescriptor_sound`); post-fixpoint closure for $\nu$; Jurdziński `ParityProgress`; and 2-player `AtlAndTropical`. |
-| **Automata, Parsers & Datalog** | Unit-capacity `Shape A` `exactPublicRows` (`1 + k·n` instance blowup, failing on repeated transitions); unproved `TreeAut` `annotate_complete`; positional Datalog strata; canonical JSON string-escaping bloat. | `Shape A` caps trace length and leaks transition counts; sibling VPA subtrees `[a][b]` allow frame swaps without call epochs; JSON aliases numbers and bloats descriptors `3.4×–5.2×`. | **`Dsig.Automata` + `Dsig.Datalog` + `Dsig.Emit.Dcbor`**: `Shape B` multiplicity `LogUp`; call-epoch `DetVpa` (`compileDetVpaDescriptor_sound`); `dCBOR` (`RFC 8949 §4.2`) codec with kernel-proved `decode_encode` & `encode_decode` (`0x21` `TurboSHAKE256` pin); `DcborTreeAut` (`compileCborTreeAutDescriptor_sat_iff`); and checked SCC stratification (`PolicyCompilerPass`). |
-| **Open Composition & Layered Circuits** | Bespoke per-pair `*Weld.lean` glue; full-wire witness commitment on layered graphs. | Ad-hoc welds miss cross-port collisions or wrap mod $p_{61}$; committing internal linear wires wastes witness columns. | **`Dsig.Category` + `dsig-hypergraph`**: Fractional-bus open cospans (`SafeResourceGrade` `< p61`), flat CSR open hypergraphs, forward layered degree-2 evaluation sumchecks (`optic_adjoint`), and `Shout` one-hot lookups over the internal CSR IR. |
-| **Commitments, WHIR & Keccak GKR** | `[BCIKS20]` $O(m^7 n^2)$ Johnson bound used uniformly across all rounds; simulating bitwise Keccak over odd prime fields (`225 perms/s`); unmasked PIOP sumchecks; `1600`-bit MPC state opening leaking `SK.seed`. | Overcounted Merkle siblings; `5:1` `Ext5`-vs-`Fp` leaf asymmetry ignored; full-state Keccak MPC opening allows inverse-permutation key recovery. | **`dsig-whir` + `dsig-binfield` + `dsig-piop` + `dsig-agg`**: WHIR schedule calculator supporting both peer-reviewed proximity regimes (`UniqueDecoding`, `Johnson` `[BCIKS20]`) and preprint linear-$n$ correlated agreement (`JohnsonLinear` `[DKT26]` ePrint 2026/2056 Thm 5.12, `~281–310 KiB` at $n=20$); `Libra` sumcheck HVZK; `CLMUL` Wiedemann `GF(2^256)`/`GF(2^320)` binary tower + `BinPcs` for fixed FIPS 202 `Keccak-f[1600]` GKR; `open_prefix` capacity-hiding threshold `leanSPHINCS`. |
-| **Dark Coordination & Dispatch** | Gate-level Boolean `ZKBoo` MPC transcripts (`0.713 GB` at $N=64$); grid-enumerated `lexMin`; unanchored `GuardedHole` `Nat` tags; nonconvex dark dual claims; `R_F=4` low-round algebraic hash with duplicated constant streams. | `0.713 GB` proofs exceed L1/L2 budgets; nonconvex unit commitment has a strictly positive Lagrangian duality gap; `4` full rounds is below statistical Poseidon2 bounds. | **`Dsig.DarkCoord` + `dsig-dark-coord`**: Proved Lean `4.36.0` batch-clearing `R1csTape` generator (`compileClearingR1cs_sound` → `clearing_r1cs.dsig.cbor`, `0x21`-pinned via `tape_loader`) proved & verified through the 3-custodian collaborative Spartan + Libra + `dsig-whir` (`< 500 KiB`) engine; width-16 `Poseidon2` over `Fp61` (`x^3` S-box, `rate = 12, capacity = 4`, `R_F = 8` full MDS rounds + `R_P = 22` partial internal rounds, single shared `TurboSHAKE256`-derived constant table, 48-byte `6 × Fp` output + 16-bit `TurboSHAKE256` tail tag) for algebraic seal/note commitments alongside `TurboSHAKE256` transcripts and Merkle trees; `ScoreV2-Q` wash invariance; convex dual-decomposition dispatch (with nonconvex `min_output` kept explicitly in Clear mode). |
+## Law #1: relations are authored in Lean
 
----
+A constraint system is written in Lean, proved sound in Lean, and emitted by `lake exe dsig-emit`
+as a canonical RFC 8949 §4.2 dCBOR descriptor. Rust obtains IR only from those bytes, after
+checking their `0x21` TurboSHAKE256 pin (`PiopDescriptor::from_canonical_dcbor` is the only
+constructor). `lake exe dsig-emit --check` fails unless every checked-in descriptor and KAT file
+is byte-identical to the emitter's output, and the Rust KAT tests recompute every Lean-computed
+value with the Rust field, hash, codec and interpreter.
 
-## 2. Assurance Laws & Exact Enforcement Scope
+There are no exemptions except the functions listed in `AUTHORING_ALLOWLIST`,
+`ENGINE_TEST_FIXTURES` and `VALUE_TYPES` in `crates/dsig-piop/tests/law1_ast_gate.rs`, each with
+its reason there. The gate is a lexical lint over the Rust sources, not a semantic proof. Rust
+code that still builds relations outside that list is open work, tracked item by item in
+[`notes/law1-inventory.md`](notes/law1-inventory.md); a new relation is never added to it.
 
-1. **Law `L0` (Caller-Supplied Wide Anchors)**: Every top-level verifier takes caller-supplied `expected_vk` / descriptor pins and full-width commitments—never reading verification keys from the proof envelope or projecting roots to a single limb.
-2. **Law `#1` (Lean-Emitted Pinned Descriptors & Exact Scope)**:
-   - **Structural enforcement (`dsig-piop` & `dsig-dark-coord::tape_loader`)**: In `dsig-piop`, private IR fields ensure `PiopDescriptor::from_canonical_dcbor` (`0x21` `TurboSHAKE256` pin verified before parsing) is the sole constructor for the 7 `.dsig.cbor` descriptors emitted directly by `lake exe dsig-emit` (`allEmittedDescriptors`). In `dsig-dark-coord::tape_loader`, `load_pinned_clearing_tape` enforces the same `0x21` `TurboSHAKE256` pin and canonical RFC 8949 §4.2 dCBOR re-encoding check when loading `clearing_r1cs.dsig.cbor` (`Dsig.DarkCoord.ClearingR1csEmit`) into `proof::Tape`.
-   - **Byte-identity & cross-language known-answer vectors**: `lake exe dsig-emit` writes the 7 descriptors, `clearing_r1cs.dsig.cbor`, and two KAT files (`crates/dsig-piop/tests/kat/lean_kat.txt`, `crates/dsig-dark-coord/tests/kat/clearing_r1cs.kat.txt`) whose every value is computed by the Lean definitions (`Fp61`, `turboShake256List`, `Dcbor.enc` / `Dcbor.decode`, `checkSatBool`, `buildClearingBaseWitness`, `completeR1csWitness`, `evalR1csTape`). `lake exe dsig-emit --check` fails unless every checked-in artifact is byte-identical to the emitter's output. `dsig-piop/tests/lean_kat.rs` and `dsig-dark-coord::tape_loader` tests recompute each vector with the Rust field, hash, dCBOR codec (one shared decoder, `dsig_piop::dcbor`), PIOP prover/verifier and R1CS tape, and compare pins, accept/reject verdicts and completed wires. The vectors are finite samples: they detect divergence between the proved model and the executed code, they do not prove the Rust interpreter equal to `checkSatBool`.
-   - **Scope of the per-descriptor Lean theorems (`Dsig.Emit.Relations`)**: `dfa_routing` has soundness and honest-witness completeness (`compileDfaRoutingDescriptor_sat_iff`); `kripke_box`, `kripke_mu`, `detvpa_json`, `umem_rw` and `keccak_calls` have soundness theorems plus mutant refutations; `treeaut_bool` has row-local soundness (`compileHedgeTreeAutDescriptor_sound`, `treeAut_child_label_eq`, `treeAut_root_q_eq_one`) and global soundness by induction on the tree (`compileHedgeTreeAutDescriptor_tree_sound`: if the public columns lay out an `OrderedTree` (`TreeEmbeddedIn`, a predicate over public columns only) and any witness satisfies the descriptor, then `evalHedgeTree A root = 1`); completeness is checked on a concrete tree only (`tooth_treeaut_embedded_true_tree_accepts`). `compileClearingR1cs_sound` is parametric soundness; completeness is checked on concrete books only.
-   - **Explicitly scoped Rust circuits & AST lint**: Fixed FIPS 202 `Keccak-f[1600]` layers (`dsig-keccak-gkr`), `dsig-hypergraph`'s internal CSR `Op` IR, and `dsig-dark-coord`'s composite protocol wrappers (`dark_fba`, `dark_dispatch`) evaluate Rust-defined circuit wiring. `crates/dsig-piop/tests/law1_ast_gate.rs` is a lexical CI lint guarding `dsig-piop`'s IR constructor boundary and descriptor pin discipline, not a semantic proof over arbitrary Rust identifiers. Its only `transmute` exemption is the exact file `dsig-vulkan/src/ffi.rs`: POSIX `dlsym` returns a data pointer, and this raw FFI boundary must convert `vkGetInstanceProcAddr` to its Vulkan-registry function-pointer type. The exemption covers no descriptor or IR-construction rule.
-3. **Law `L2` (Classical-ROM Mechanization vs. Analytic QROM Schedule)**:
-   - **Kernel-checked in Lean (`Dsig.Crypto.StraightLineExtractor`)**: Algebraic PIOP soundness over ideal functional oracles (`RatProb` root bounds) and deterministic `QueryLog` straight-line Fiat–Shamir extraction (`straightLine_fs_soundness_ratProb`) are mechanized in the **classical random-oracle model** with zero `P ∨ CommitCollision` pigeonhole disjuncts.
-   - **Analytic schedule accounting in Rust (`dsig-whir::schedule`)**: Post-quantum QROM round-by-round lifting (`[CDHZ25]` Thms 6.10, 8.3, 11.3 at query budget $t = 2^{64}$ over 400-bit `TurboSHAKE256` Merkle digests) is computed by `dsig-whir::schedule`, not mechanized against a quantum oracle in Lean.
-4. **Law `L3` (Paired Mutation & Forgery Refutations)**: `#tooth` is a theorem declaration macro used to pair soundness theorems with concrete mutant-descriptor or forged-witness refutations (such as dropping `box_degree`, `descent`, `mate_order`, `clk_step_bind`, `child_label`, or `stratum2_no_viol` in Lean, and 1,125-candidate clearing forgery enumeration in `dsig-dark-coord`).
+The KAT vectors are finite samples. They detect divergence between the proved Lean model and the
+executed Rust; they do not prove the Rust interpreter equal to the Lean `Sat`. That refinement is
+an open link in the theorem chain.
+
+## L2: what is mechanized and what is computed
+
+- Kernel-checked in Lean: algebraic PIOP soundness over ideal oracles and straight-line
+  Fiat–Shamir extraction in the classical random-oracle model
+  (`Dsig.Crypto.StraightLineExtractor`, `straightLine_fs_soundness_ratProb`).
+- Computed, not mechanized: the post-quantum QROM round-by-round bounds (`[CDHZ25]` Thms 6.10,
+  8.3, 11.3 at query budget `t = 2^64`, 400-bit TurboSHAKE256 digests) are evaluated by
+  `dsig-whir::schedule`. Schedules from preprint bounds (`[DKT26]` linear-`n` Johnson) are
+  labelled as such wherever their figures appear.
+
+A soundness claim states which of the two it rests on.
+
+## L3: every soundness claim has a tooth
+
+Each soundness theorem is paired with a concrete mutation, written with `#tooth`: a mutated
+descriptor or forged witness that the real checker rejects and that the checker with the guarded
+constraint removed would accept. A theorem without a tooth is not counted as covering a verifier.
