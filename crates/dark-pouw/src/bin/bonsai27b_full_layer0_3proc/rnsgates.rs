@@ -39,6 +39,7 @@
 
 use super::*;
 use dark_nonlin::rns_trunc::{crt_centered, m61_add, m61_from_i128, m61_mul, m61_reduce128, m61_sub, output_public, p61_inv_mod_m61, pair_mask, PairMask, RnsTruncParams};
+use dark_nonlin::field61::fp61_sub;
 
 /// A value in both planes: `p` modulo `p61`, `q` modulo `m61`, each with its MAC shares.
 #[derive(Clone, Debug, Default)]
@@ -158,6 +159,14 @@ impl Party {
     /// hand-overs (as `open_masked`). Returns the opened values and this side's MAC shares of them, per plane, at
     /// `a`/`b`; `d` gets empty vectors. The caller records both planes.
     pub(super) fn open2(&mut self, d: usize, x: &Au2) -> (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>) {
+        let (zp, mzp, zq, mzq, _) = self.open2_ex(d, x, &[]);
+        (zp, mzp, zq, mzq)
+    }
+
+    /// [`Party::open2`] that also exchanges `extra` words between the evaluators in the same round (the other side's
+    /// words come back added to this side's: a sum of the pair's shares, not MAC-checked; the caller binds them by a
+    /// later zero test, as `open_masked`'s extra). Each word is reduced by the caller's plane.
+    fn open2_ex(&mut self, d: usize, x: &Au2, extra: &[u64]) -> (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>) {
         let n = x.len();
         let (a, b) = ((d + 1) % 3, (d + 2) % 3);
         let me = self.id;
@@ -184,7 +193,7 @@ impl Party {
                 to_a[2 * n] = fp61_add(to_a[2 * n], self.dk[a]);
             }
             self.net.exchange(vec![(a, enc_u64(&to_a)), (b, enc_u64(&to_b))], &[], Traffic::Online);
-            return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            return (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         }
         let lead = me == a;
         let other = if lead { b } else { a };
@@ -200,9 +209,11 @@ impl Party {
         }
         let mut send = vadd(&mp, &kp);
         send.extend(qadd(&mq, &kq));
+        send.extend_from_slice(extra);
         let r = self.net.exchange(vec![(other, enc_u64(&send))], &[d, other], Traffic::Online);
         let (fd, th) = (dec_u64(&r[0]), dec_u64(&r[1]));
-        assert_eq!(th.len(), 2 * n);
+        assert_eq!(th.len(), 2 * n + extra.len());
+        let ex = th[2 * n..].to_vec();
         assert_eq!(fd.len(), if lead { 4 * n } else { 2 * n });
         let zp: Vec<u64> = (0..n).map(|i| fp61_add(fp61_add(mp[i], th[i]), fd[i])).collect();
         let zq: Vec<u64> = (0..n).map(|i| m61_add(m61_add(mq[i], th[n + i]), fd[n + i])).collect();
@@ -213,7 +224,7 @@ impl Party {
             let (kpm, kqm) = (s.fps(n), qrand(&mut s, n));
             (vadd(&x.p.m, &kpm), qadd(&x.q.m, &kqm))
         };
-        (zp, mzp, zq, mzq)
+        (zp, mzp, zq, mzq, ex)
     }
 
     /// Wrap-free truncation `floor((x + R + 2^(s-1)) / 2^s)` of a two-plane value, `R` the sum of the three pairs'
@@ -260,6 +271,296 @@ impl Party {
         let pinv = p61_inv_mod_m61();
         let cpub: Vec<i128> = (0..n).map(|i| output_public(crt_centered(zp[i], zq[i], pinv), s)).collect();
         self.add_pair_public(d, &negq, &cpub)
+    }
+}
+
+/// One plane's field: `p61` ([`FP`]) or `m61` ([`FQ`]).
+pub(super) trait Fld {
+    const TAG: &'static str;
+    fn add(a: u64, b: u64) -> u64;
+    fn sub(a: u64, b: u64) -> u64;
+    fn mul(a: u64, b: u64) -> u64;
+    fn from_i128(v: i128) -> u64;
+    fn rand(s: &mut Stream) -> u64;
+    fn rands(s: &mut Stream, n: usize) -> Vec<u64> {
+        (0..n).map(|_| Self::rand(s)).collect()
+    }
+    fn vadd(a: &[u64], b: &[u64]) -> Vec<u64> {
+        a.iter().zip(b).map(|(&x, &y)| Self::add(x, y)).collect()
+    }
+    fn vsub(a: &[u64], b: &[u64]) -> Vec<u64> {
+        a.iter().zip(b).map(|(&x, &y)| Self::sub(x, y)).collect()
+    }
+    fn pow(x: u64, e: usize) -> u64 {
+        (0..e).fold(1, |acc, _| Self::mul(acc, x))
+    }
+}
+
+pub(super) struct FP;
+pub(super) struct FQ;
+
+impl Fld for FP {
+    const TAG: &'static str = "p";
+    fn add(a: u64, b: u64) -> u64 {
+        fp61_add(a, b)
+    }
+    fn sub(a: u64, b: u64) -> u64 {
+        fp61_sub(a, b)
+    }
+    fn mul(a: u64, b: u64) -> u64 {
+        fp61_mul(a, b)
+    }
+    fn from_i128(v: i128) -> u64 {
+        fp_from_i128(v)
+    }
+    fn rand(s: &mut Stream) -> u64 {
+        s.fp()
+    }
+}
+
+impl Fld for FQ {
+    const TAG: &'static str = "q";
+    fn add(a: u64, b: u64) -> u64 {
+        m61_add(a, b)
+    }
+    fn sub(a: u64, b: u64) -> u64 {
+        m61_sub(a, b)
+    }
+    fn mul(a: u64, b: u64) -> u64 {
+        m61_mul(a, b)
+    }
+    fn from_i128(v: i128) -> u64 {
+        m61_from_i128(v)
+    }
+    fn rand(s: &mut Stream) -> u64 {
+        m61_reduce128(s.u128())
+    }
+}
+
+/// Integer coefficients `c_0..c_K` of `prod_r (x - r)`.
+fn root_poly_int(roots: &[i64]) -> Vec<i128> {
+    let mut c: Vec<i128> = vec![1];
+    for &r in roots {
+        let mut n = vec![0i128; c.len() + 1];
+        for (i, &v) in c.iter().enumerate() {
+            n[i + 1] += v;
+            n[i] -= v * r as i128;
+        }
+        c = n;
+    }
+    c
+}
+
+fn binom(n: usize, k: usize) -> u64 {
+    (0..k).fold(1u64, |acc, i| acc * (n - i) as u64 / (i as u64 + 1))
+}
+
+/// One plane's power tuples as an evaluator holds them: shares of `alpha^j` and `alpha'^j` (`j = 1..K`) and their MACs.
+struct Powers {
+    pw: Vec<Vec<u64>>,
+    pw2: Vec<Vec<u64>>,
+    mpw: Vec<Vec<u64>>,
+    mpw2: Vec<Vec<u64>>,
+}
+
+impl Party {
+    fn dkf<F: Fld>(&self, i: usize) -> u64 {
+        if F::TAG == "p" { self.dk[i] } else { self.dk_q[i] }
+    }
+
+    fn kpf<F: Fld>(&self, d: usize) -> u64 {
+        if F::TAG == "p" { self.kp(d) } else { self.kp_q(d) }
+    }
+
+    fn record_test_f<F: Fld>(&mut self, d: usize, mw: &[u64]) {
+        let (a, b) = ((d + 1) % 3, (d + 2) % 3);
+        let other = if self.id == a { b } else { a };
+        let neg = self.id == b;
+        self.sig[other].extend(mw.iter().map(|&m| if neg { F::sub(0, m) } else { m }));
+    }
+
+    /// Dealer side of one plane's power tuples `(alpha, ..., alpha^K)` and `(alpha', ..., alpha'^K)` for call `c`
+    /// (`a`'s shares and MAC bases from `seed(d, a)`, `b`'s shares from `seed(d, b)` and the message). `bad`: deal
+    /// `alpha^2 + TAMPER_DELTA` for element 0, with a consistent MAC.
+    fn deal_powers<F: Fld>(&self, a: usize, b: usize, c: u64, n: usize, kk: usize, bad: bool, off: &mut Vec<u64>) {
+        let mut sa = self.ps(a, &format!("pc2/a/{}", F::TAG), c);
+        let mut sb = self.ps(b, &format!("pc2/b/{}", F::TAG), c);
+        let (al_a, al2_a) = (F::rands(&mut sa, n), F::rands(&mut sa, n));
+        let (al_b, al2_b) = (F::rands(&mut sb, n), F::rands(&mut sb, n));
+        let (al, al2) = (F::vadd(&al_a, &al_b), F::vadd(&al2_a, &al2_b));
+        let mut pw = vec![al.clone()];
+        let mut pw2 = vec![al2.clone()];
+        for j in 1..kk {
+            pw.push((0..n).map(|i| F::mul(pw[j - 1][i], al[i])).collect());
+            pw2.push((0..n).map(|i| F::mul(pw2[j - 1][i], al2[i])).collect());
+        }
+        if bad {
+            pw[1][0] = F::add(pw[1][0], TAMPER_DELTA);
+        }
+        for j in 1..kk {
+            off.extend(F::vsub(&pw[j], &F::rands(&mut sa, n)));
+        }
+        for j in 1..kk {
+            off.extend(F::vsub(&pw2[j], &F::rands(&mut sa, n)));
+        }
+        let mut mu = self.ps(a, &format!("pc2/mac/{}", F::TAG), c);
+        let kd = F::add(self.dkf::<F>(a), self.dkf::<F>(b));
+        for v in pw.iter().chain(pw2.iter()) {
+            let m = F::rands(&mut mu, n);
+            off.extend(v.iter().zip(&m).map(|(&x, &u)| F::sub(F::mul(kd, x), u)));
+        }
+    }
+
+    /// Evaluator side of [`Party::deal_powers`]; `b` reads its part of the dealer's message from `msg` at `pos`.
+    fn recv_powers<F: Fld>(&self, d: usize, c: u64, n: usize, kk: usize, msg: &[u64], pos: &mut usize) -> Powers {
+        let lead = self.id == (d + 1) % 3;
+        let mut s = self.ps(d, &format!("pc2/{}/{}", if lead { "a" } else { "b" }, F::TAG), c);
+        let (al, al2) = (F::rands(&mut s, n), F::rands(&mut s, n));
+        let (mut pw, mut pw2) = (vec![al], vec![al2]);
+        let mut take = |pos: &mut usize| {
+            let v = msg[*pos..*pos + n].to_vec();
+            *pos += n;
+            v
+        };
+        let bases: Vec<Vec<u64>> = if lead {
+            for _ in 1..kk {
+                pw.push(F::rands(&mut s, n));
+            }
+            for _ in 1..kk {
+                pw2.push(F::rands(&mut s, n));
+            }
+            let mut mu = self.ps(d, &format!("pc2/mac/{}", F::TAG), c);
+            (0..2 * kk).map(|_| F::rands(&mut mu, n)).collect()
+        } else {
+            for _ in 1..kk {
+                pw.push(take(pos));
+            }
+            for _ in 1..kk {
+                pw2.push(take(pos));
+            }
+            (0..2 * kk).map(|_| take(pos)).collect()
+        };
+        let kd = self.dkf::<F>(d);
+        let mac = |base: &[u64], sh: &[u64]| -> Vec<u64> { base.iter().zip(sh).map(|(&u, &v)| F::add(u, F::mul(kd, v))).collect() };
+        let mpw = (0..kk).map(|j| mac(&bases[j], &pw[j])).collect();
+        let mpw2 = (0..kk).map(|j| mac(&bases[kk + j], &pw2[j])).collect();
+        Powers { pw, pw2, mpw, mpw2 }
+    }
+
+    /// One plane of the evaluators' side: MAC shares of `P(x) = sum_j coef_j x^j` from the opened `e = x - alpha`
+    /// (`x^j = sum_i binom(j, i) e^(j - i) alpha^i`), and the sacrifice residuals
+    /// `t^j alpha^j - sum_i binom(j, i) rho^(j - i) alpha'^i` (`j = 2..K`) from the opened `rho = t alpha - alpha'`.
+    fn poly_plane<F: Fld>(&self, d: usize, coef: &[u64], e: &[u64], rho: &[u64], t: u64, pw: &Powers) -> (Vec<u64>, Vec<u64>) {
+        let n = e.len();
+        let kk = coef.len() - 1;
+        let k = self.kpf::<F>(d);
+        let pm = |i: usize, idx: usize, m: &Vec<Vec<u64>>| -> u64 { if i == 0 { k } else { m[i - 1][idx] } };
+        let mut zm = Vec::with_capacity(n);
+        let mut sac = Vec::with_capacity(n * (kk - 1));
+        for idx in 0..n {
+            let ep: Vec<u64> = (0..=kk).map(|j| F::pow(e[idx], j)).collect();
+            let mut acc = 0u64;
+            for (j, &cj) in coef.iter().enumerate() {
+                for i in 0..=j {
+                    let w = F::mul(cj, F::mul(F::from_i128(binom(j, i) as i128), ep[j - i]));
+                    acc = F::add(acc, F::mul(w, pm(i, idx, &pw.mpw)));
+                }
+            }
+            zm.push(acc);
+            let rp: Vec<u64> = (0..=kk).map(|j| F::pow(rho[idx], j)).collect();
+            for j in 2..=kk {
+                let mut m = F::mul(F::pow(t, j), pw.mpw[j - 1][idx]);
+                for i in 0..=j {
+                    m = F::sub(m, F::mul(F::mul(F::from_i128(binom(j, i) as i128), rp[j - i]), pm(i, idx, &pw.mpw2)));
+                }
+                sac.push(m);
+            }
+        }
+        (zm, sac)
+    }
+
+    /// `prod_r (x - r) = 0` in both planes for every entry of a two-plane `x` (any sharing), with power tuples from
+    /// `dealer` sacrificed against a second tuple (coins from the evaluator pair's seed): the `poly_check` of
+    /// `vgates` run once over both planes, one opening round for `e = x - alpha` and `rho = t alpha - alpha'` in both.
+    /// The zero test of `P(x)` is recorded only if `test`.
+    pub(super) fn poly_check2(&mut self, x: &Au2, roots: &[i64], dealer: usize, tclass: &str, test: bool) {
+        let n = x.len();
+        let ci = root_poly_int(roots);
+        let kk = ci.len() - 1;
+        assert!(kk >= 2);
+        let (c, d, a, b) = self.begin(Some(dealer));
+        let me = self.id;
+        if me == d {
+            let bad = self.fire(tclass);
+            let mut off = Vec::with_capacity(2 * (4 * kk - 2) * n);
+            self.deal_powers::<FP>(a, b, c, n, kk, bad, &mut off);
+            self.deal_powers::<FQ>(a, b, c, n, kk, false, &mut off);
+            self.dealt_elements.fetch_add((4 * kk * n) as u64, std::sync::atomic::Ordering::Relaxed);
+            self.net.exchange(vec![(b, enc_u64(&off))], &[], Traffic::Offline);
+            self.open2_ex(d, x, &[]);
+            return;
+        }
+        let lead = me == a;
+        let other = if lead { b } else { a };
+        let msg = if lead { Vec::new() } else { dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap()) };
+        let mut pos = 0;
+        let pp = self.recv_powers::<FP>(d, c, n, kk, &msg, &mut pos);
+        let pq = self.recv_powers::<FQ>(d, c, n, kk, &msg, &mut pos);
+        assert_eq!(pos, msg.len());
+        let mut coin = Stream::new(&self.pair[other], "pc2/coin", c);
+        let (tp, tq) = (FP::rand(&mut coin), FQ::rand(&mut coin));
+        let xma = Au2 {
+            p: Au { v: FP::vsub(&x.p.v, &pp.pw[0]), m: FP::vsub(&x.p.m, &pp.mpw[0]) },
+            q: Au { v: FQ::vsub(&x.q.v, &pq.pw[0]), m: FQ::vsub(&x.q.m, &pq.mpw[0]) },
+        };
+        let rho_p: Vec<u64> = (0..n).map(|i| FP::sub(FP::mul(tp, pp.pw[0][i]), pp.pw2[0][i])).collect();
+        let rho_q: Vec<u64> = (0..n).map(|i| FQ::sub(FQ::mul(tq, pq.pw[0][i]), pq.pw2[0][i])).collect();
+        let mut extra = rho_p.clone();
+        extra.extend_from_slice(&rho_q);
+        let (ep, mep, eq, meq, ex) = self.open2_ex(d, &xma, &extra);
+        self.record(d, &ep, &mep);
+        self.record_q(d, &eq, &meq);
+        let rho_p = FP::vadd(&rho_p, &ex[..n]);
+        let rho_q = FQ::vadd(&rho_q, &ex[n..]);
+        let (zp, sp) = self.poly_plane::<FP>(d, &ci.iter().map(|&v| FP::from_i128(v)).collect::<Vec<_>>(), &ep, &rho_p, tp, &pp);
+        let (zq, sq) = self.poly_plane::<FQ>(d, &ci.iter().map(|&v| FQ::from_i128(v)).collect::<Vec<_>>(), &eq, &rho_q, tq, &pq);
+        if self.checks.sacrifice {
+            self.record_test_f::<FP>(d, &sp);
+            self.record_test_f::<FQ>(d, &sq);
+            self.sacrificed += (sp.len() + sq.len()) as u64;
+        }
+        if test {
+            self.record_test_f::<FP>(d, &zp);
+            self.record_test_f::<FQ>(d, &zq);
+        }
+    }
+
+    /// `x + c` for a public integer `c` known to every custodian (both planes).
+    pub fn add_const2(&self, x: &Au2, c: i128) -> Au2 {
+        let (cp, cq) = (fp_from_i128(c), m61_from_i128(c));
+        let p = self.add_const(&x.p, cp);
+        let kq = m61_mul(self.dk_q[(self.id + 1) % 3], cq);
+        let q = Au { v: x.q.v.iter().map(|&v| if self.id == 0 { m61_add(v, cq) } else { v }).collect(), m: x.q.m.iter().map(|&m| m61_add(m, kq)).collect() };
+        Au2 { p, q }
+    }
+
+    /// `w in [0, 2^k)` with slack, for any two-plane `w` (`3 <= k <= 56`): `y = trunc_rns(w + 2^k, s = k)` and
+    /// `y in {0, 1, 2, 3}` in both planes ([`Party::poly_check2`], tuples from the third custodian, sacrificed).
+    ///
+    /// Completeness: for `w in [0, 2^k)`, `y = floor((w + 2^k + R + 2^(k-1)) / 2^k)` with `R in [-3 2^(k-1), 3 2^(k-1))`
+    /// lies in `{0, ..., 3}` whatever the masks. Soundness: `y` is one integer in both planes (`trunc_rns` builds it
+    /// from public and pair-known integers) of size below `M / 2^(k+1) + 2^(121-k)`, and a value that is `i` modulo
+    /// `p61` and `i' != i` modulo `m61`, `i, i' in {0..3}`, has centered size at least `2^119.2`
+    /// (`range_crt_gap`), so passing both planes forces `y in {0..3}` as an integer; then the centered lift of `w` lies
+    /// in `[-3 2^k + 3, 4 2^k)` (`range_rns_sound`). This holds for any `w`, including one whose planes disagree (a
+    /// CRT mix of two small values is at least `2^68`), so the check also binds a dealt value's planes together.
+    pub fn range_check_rns(&mut self, w: &Au2, k: u32) {
+        assert!((3..=56).contains(&k), "range_check_rns: k = {k}");
+        let d1 = (self.call % 3) as usize;
+        let w1 = self.add_const2(w, 1i128 << k);
+        let y = self.trunc_rns(&w1, (k + 2).min(58), k, Some(d1));
+        self.poly_check2(&y, &[0, 1, 2, 3], (d1 + 2) % 3, "range_tuple2", true);
+        self.range_checked += w.len() as u64;
     }
 }
 
@@ -435,6 +736,93 @@ mod tests {
         assert_eq!(run("eq-real", Cfg { tamper: t, ..Default::default() }, &xs, vb, s), vec![Outcome::Abort]);
         assert_eq!(run("eq-noecho", Cfg { tamper: t, no_echo: true, ..Default::default() }, &xs, vb, s), vec![Outcome::Abort]);
         assert!(matches!(run("eq-weak", Cfg { tamper: t, weaken_mac: true, ..Default::default() }, &xs, vb, s)[..], [Outcome::Out(_)]));
+    }
+
+    /// One `range_check_rns(w, k)` per input, `w` held as a pair value of custodians 1 and 2 with plane `p` from the
+    /// first integer and plane `q` from the second (equal for a consistent value), then a flush. Per input: accepted?
+    fn run_range(tag: &str, cfg: Cfg, ws: &[(i128, i128)], k: u32) -> Vec<bool> {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let msg = info.payload().downcast_ref::<String>().cloned().unwrap_or_default();
+            if !msg.contains("MAC check with custodian") {
+                prev(info);
+            }
+        }));
+        let dir = std::env::temp_dir().join(format!("rns-gate-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(dir.join("client.sock")).unwrap();
+        let client = std::thread::spawn(move || (0..3).map(|_| Link::new(listener.accept().unwrap().0).unwrap()).collect::<Vec<_>>());
+        let tag = tag.to_string();
+        let hs: Vec<_> = (0..3)
+            .map(|id| {
+                let dir = dir.clone();
+                let ws = ws.to_vec();
+                let tag = tag.clone();
+                std::thread::spawn(move || {
+                    let pair: [[u8; 32]; 3] = std::array::from_fn(|j| if j == id { [0u8; 32] } else { seed(&tag, id, j) });
+                    let mut p = Party::new(Mesh::start(id, &dir, false).unwrap(), pair, seed(&tag, id, id + 10));
+                    p.checks.sacrifice = !cfg.weaken_mac;
+                    if let Some((class, who)) = cfg.tamper {
+                        if who == id {
+                            p.tamper = Some(class.into());
+                        }
+                    }
+                    ws.iter()
+                        .map(|&(wp, wq)| {
+                            p.tamper_fired = false;
+                            catch_unwind(AssertUnwindSafe(|| {
+                                let w = Au2 { p: p.pair_value(1, 2, &[wp]).p, q: p.pair_value(1, 2, &[wq]).q };
+                                p.range_check_rns(&w, k);
+                                p.flush();
+                            }))
+                            .is_ok()
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let per: Vec<Vec<bool>> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+        drop(client.join().unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::panic::take_hook();
+        (0..ws.len()).map(|i| per.iter().all(|v| v[i])).collect()
+    }
+
+    /// Honest values in `[0, 2^k)` pass for every mask; values outside the proven interval `[-3 2^k + 3, 4 2^k)`, a
+    /// huge value, and values whose two planes disagree (a CRT mix of two small integers) are rejected every time.
+    #[test]
+    fn range_check_rns_accepts_range_and_rejects_outside_and_mixed_planes() {
+        let k = 20u32;
+        let kk = 1i128 << k;
+        let honest: Vec<(i128, i128)> = [0, 1, kk / 2, kk - 1, 777_777].iter().map(|&w| (w, w)).collect();
+        let acc = run_range("range-honest", Cfg::default(), &[honest.clone(), honest.clone(), honest].concat(), k);
+        assert!(acc.iter().all(|&a| a), "an honest in-range value was rejected: {acc:?}");
+        let bad = [
+            (4 * kk, 4 * kk),
+            (4 * kk + 12_345, 4 * kk + 12_345),
+            (-3 * kk, -3 * kk),
+            (-3 * kk - 999, -3 * kk - 999),
+            (1i128 << 100, 1i128 << 100),
+            (-(1i128 << 90), -(1i128 << 90)),
+            // Planes disagree by 255 (the CRT mix is 128 p61 + 5 ~ 2^68) and by 1.
+            (5, 5 + 255),
+            (0, 1),
+            (kk - 1, kk),
+        ];
+        for rep in 0..3 {
+            let acc = run_range(&format!("range-bad-{rep}"), Cfg::default(), &bad, k);
+            assert!(acc.iter().all(|&a| !a), "an out-of-interval or mixed value was accepted: {acc:?}");
+        }
+    }
+
+    /// The tuple dealer deals `alpha^2 + delta` (consistent MAC): rejected on an in-range value.
+    #[test]
+    fn range_check_rns_rejects_a_bad_power_tuple() {
+        let k = 20u32;
+        // `range_check_rns` with `d1 = call mod 3 = 0` (the first call), tuple dealer `d1 + 2 = 2`.
+        let acc = run_range("range-tuple", Cfg { tamper: Some(("range_tuple2", 2)), ..Default::default() }, &[(1234, 1234)], k);
+        assert_eq!(acc, vec![false]);
     }
 
     /// Bytes and rounds per element for 1000 elements: trunc_rns against trunc_v (bit-dealt, with and without its
