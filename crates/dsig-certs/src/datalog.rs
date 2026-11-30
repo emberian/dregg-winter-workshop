@@ -178,7 +178,10 @@ impl Program {
 
     /// A fact the circuit can carry: a declared relation, `width` arguments below `p61`, zero past
     /// the relation's arity. The circuit reads values in the field, so a value at or above `p61`
-    /// would denote a different fact.
+    /// would denote a different fact. This is stricter than Lean's `buildDatalogWitness`, which
+    /// has no relation table and checks only the width, `1 ≤ rel < p61` and values below `p61`:
+    /// facts of undeclared relations, or with nonzero padding, cannot be named through the
+    /// program and are refused here.
     pub fn check_fact(&self, f: &Fact) -> Result<(), String> {
         let Some((name, arity)) = self.relations.get((f.rel as usize).wrapping_sub(1)) else {
             return Err(format!("undeclared relation {}", f.rel));
@@ -483,10 +486,11 @@ impl DatalogCircuit {
     }
 
     /// A descriptor (loaded under its pin, e.g. with [`pinned::load_user`]) and the manifest
-    /// `dsig-emit datalog` wrote next to it, loaded under the manifest pin it printed. The pin binds
-    /// the program [`Self::program`] reports (relation names and numbers, rules) to the `.dl` file the
-    /// descriptor was compiled from; the shape check catches a manifest paired with another
-    /// descriptor.
+    /// `dsig-emit datalog` wrote next to it, loaded under the manifest pin it printed. Trusting the
+    /// two pins as a pair from one emission binds the program [`Self::program`] reports (relation
+    /// names and numbers, rules) to the `.dl` file the descriptor was compiled from. The shape
+    /// check only catches a manifest whose dimensions differ from the descriptor's; it does not
+    /// compare rules with gates, so a mismatched pair under each one's own pin is not detected.
     pub fn load(desc: PiopDescriptor, manifest: &str, pin: &[u8; 32]) -> Result<Self, String> {
         if &manifest_pin(manifest) != pin {
             return Err("manifest does not match its pin".into());
