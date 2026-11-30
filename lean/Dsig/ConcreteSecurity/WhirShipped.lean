@@ -345,6 +345,15 @@ theorem shipped_envelope_fails_at_129_bits :
       !decide (qromEnvelope logQueryBudget (challengeRounds p.2) (budget (kBound p.2)) ≤ Frac.twoNeg (targetBits + 1)))
       = true := by decide +kernel
 
+/-- Every Johnson-linear pair's rounds of `G`, analysed at `eta` index one lower, fail the pair's
+term check, except round 2 of `G` at `n = 12`, which keeps slack (stated below). -/
+theorem shippedPairsJL_smaller_eta_fails :
+    (shippedPairsJL.filter (·.numVars != 12)).all pairEtaTight = true := by decide +kernel
+
+theorem shippedPairsJL_n12_eta_slack :
+    (shippedPairsJL.filter (·.numVars == 12)).all (fun p =>
+      !pairTermsOk (p.smallerEta 1) && pairTermsOk (p.smallerEta 2)) = true := by decide +kernel
+
 /-- Nor is the pairs' budget enough for 129 bits. -/
 theorem shippedPairs_envelope_fails_at_129_bits :
     shippedPairs.all (fun p =>

@@ -236,3 +236,21 @@ Two operational notes. `lake update` in `lean-arklib` rewrites its `lean-toolcha
 v4.36.0 (Lake adopts the newest dependency toolchain); restore v4.33.1 before building. And
 `lean-real` (v4.36) and `lean-arklib` (v4.33) both build `../lean` into the same `.lake`, so each
 switch rebuilds dsig (~2 min) and the two must not build concurrently in one checkout.
+
+**After the plan table (`241cddb`).** `WhirShipped.lean` pins every `plans::PLANS` row
+(`plan=shipped`, 47: unique decoding and Johnson-linear, none plain Johnson, so `shippedJ` and its
+theorems are gone), the 16 `with_regime` rows `dsig-ring-switch` still opens, the 17
+`Schedule::optimized` rows `dsig-dark-coord` still opens, and all 23 `PAIR_PLANS` pairs; the gate
+recomputes exactly those and requires every table row pinned. The pair is modelled as
+`PairSchedule::new` analyses it (`pairTermsWith`, `pairCheck`) under a new named hypothesis
+`PairRbrTerms_AsAnalysed` (the pair's batching analysis is this repository's, not a paper's);
+`lean-arklib` proves `shippedPairsJL_rbr_ark` for the 20 Johnson-linear pairs from it alone. The
+three unique-decoding pairs (`n = 28..30`) rest on `BCIKS20_Thm1_4_UniqueDecoding`, still a
+hypothesis for ArkLib's codes. Two rounding facts, both with Lean the more generous: at
+`shipped n=8 zk=1` Lean's exact level is 4232 sixteenths and the calculator's 4231 (`FIELD_BITS` is
+0.0024 bits below `log2 |E|`), so the gate allows Lean one sixteenth above and never below; and
+ring-switch `n=23` round 0 passes Lean's exact check at `eta` index 20 where the calculator needed
+21 (`shippedJLRegime_n23_eta_slack`). New negative check `shippedJL_smaller_eta_fails` exercises
+the agreement term (each Johnson-linear round at `eta` one lower fails), which the one-fewer-query
+checks did not; for the pairs the same holds for every round of `G` except `n = 12` round 2 (`shippedPairsJL_n12_eta_slack`), and round 0 has slack by construction (it is sized one target bit higher). The pairs' QROM level rests on a second new named hypothesis, `PairQromEnvelope` (the CDHZ25 envelope with the pair's counts). Box: `lean/` `WhirShipped` + `Audit` 4:56, 3.7 GB; `lean-arklib` incremental
+(rebuilding `../lean` under v4.33.1) 7:13, 4.9 GB.

@@ -309,6 +309,8 @@ open Dsig.ConcreteSecurity Dsig.ConcreteSecurity.Whir in
   "WHIR negative check: Johnson-linear, eta one lower" shippedJL_smaller_eta_fails
   "WHIR: the one round with eta slack" shippedJLRegime_n23_eta_slack
   "WHIR negative check: pairs, one query fewer" shippedPairs_one_fewer_query_fails
+  "WHIR negative check: pairs, eta one lower in a round of G" shippedPairsJL_smaller_eta_fails
+  "WHIR pairs: the one round of G with eta slack" shippedPairsJL_n12_eta_slack
   "WHIR negative check: 129-bit target" shipped_envelope_fails_at_129_bits
   "WHIR negative check: pairs, 129-bit target" shippedPairs_envelope_fails_at_129_bits
   "WHIR negative check: Johnson-linear schedules under the unique-decoding analysis" shippedJL_fails_as_uniqueDecoding
