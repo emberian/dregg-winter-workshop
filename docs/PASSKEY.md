@@ -132,6 +132,16 @@ and 7%. All three run over `F_p` and cross to the bit table through BitZ bridges
 the next work is, as §3.3 says: moving SHA-256 to `GF(2)` carry chains, and the automaton to a
 binary lookup.
 
+**Where P-256's cost is.** The P-256 coprocessor alone on a spine (`tests/ecdsa.rs`,
+`honest_fixed_statement_proves`, hbox, `DSIG_THREADS=4`, three runs): its proof is 3,362,046
+bytes, and the ECDSA part of it is 2,737,828. That part splits into the descriptor's PIOP (445,162
+bytes), the evaluations of its committed columns as bits (1,427,040), and the BitZ bridges
+(865,626). The PIOP alone (`prove_deferring`, without the bit evaluations or bridges) takes 1.5 to
+6.0 s of the 35 to 72 s that the coprocessor takes on that loaded box. So five sixths of the
+P-256 proof, and most of its prover time, is the adapter that moves an `F_p` descriptor's columns
+onto the bit table, not the ECDSA relation. A binary P-256 is too far off to count on, so the
+cheaper fix is fewer committed bit columns: the descriptor commits every limb as bits.
+
 ## 6. Open, in order of what it would take
 
 1. Zero knowledge: run on the hiding spine, and supply zero-knowledge modes for Twist, the
