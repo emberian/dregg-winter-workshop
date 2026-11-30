@@ -690,4 +690,287 @@ theorem gkrLayers_sound (hι : NodeEmb ι) (S : List F) (hS : S.Nodup) : ∀ (le
 
 end Layers
 
+/-! ## 6. The leaves: extensions of affine expressions -/
+
+section Leaf
+
+variable {F : Type} [LawfulField F] [DecidableEq F] (ι : Fp61 → F)
+
+theorem mle_zero' (rs : List F) : mle (fun _ => (zero : F)) rs = zero := mle_const zero rs
+
+theorem mle_sumMono (pt : List F) (tab : String → Nat → F) : ∀ ms : List (Mono F),
+    (∀ m ∈ ms, m.2.length ≤ 1) →
+    mle (fun x => sumMono (fun n => tab n x) ms) pt = sumMono (fun n => mle (tab n) pt) ms
+  | [], _ => mle_zero' pt
+  | (c, ns) :: ms, h => by
+    have ih := mle_sumMono pt tab ms (fun m hm => h m (List.mem_cons_of_mem _ hm))
+    show mle (fun x => add (mul c (lprodF (ns.map (fun n => tab n x)))) (sumMono (fun n => tab n x) ms)) pt
+      = add (mul c (lprodF (ns.map (fun n => mle (tab n) pt)))) (sumMono _ ms)
+    rw [mle_add, ih, mle_scale]
+    have hl : ns.length ≤ 1 := h (c, ns) List.mem_cons_self
+    match ns, hl with
+    | [], _ => show add (mul c (mle (fun _ => one) pt)) _ = add (mul c one) _; rw [mle_const]
+    | [n], _ =>
+      show add (mul c (mle (fun x => mul (tab n x) one) pt)) _ = add (mul c (mul (mle (tab n) pt) one)) _
+      rw [mle_scale_right]
+
+/-- **The extension of an affine expression of columns is the expression of the extensions.** -/
+theorem mle_evalF (pt : List F) (tab : String → Nat → F) (e : EmitExpr) (he : exprDegree e ≤ 1) :
+    mle (fun x => evalF ι (fun n => tab n x) e) pt = evalF ι (fun n => mle (tab n) pt) e := by
+  have h1 : (fun x => evalF ι (fun n => tab n x) e) = fun x => sumMono (fun n => tab n x) (expand ι e) := by
+    funext x; exact evalF_expand ι _ e
+  rw [h1, mle_sumMono pt tab _ (fun m hm => Nat.le_trans (expand_deg ι e m hm) he), ← evalF_expand]
+
+theorem mle_tupleSum (pt : List F) (tab : String → Nat → F) : ∀ l : List (EmitExpr × F),
+    (∀ eb ∈ l, exprDegree eb.1 ≤ 1) →
+    mle (fun x => (l.map (fun (e, b) => mul b (evalF ι (fun n => tab n x) e))).foldr add zero) pt
+      = (l.map (fun (e, b) => mul b (evalF ι (fun n => mle (tab n) pt) e))).foldr add zero
+  | [], _ => mle_zero' pt
+  | (e, b) :: l, h => by
+    simp only [List.map_cons, List.foldr_cons]
+    rw [mle_add, mle_scale, mle_evalF ι pt tab e (h (e, b) List.mem_cons_self),
+      mle_tupleSum pt tab l (fun eb heb => h eb (List.mem_cons_of_mem _ heb))]
+
+/-- A term is affine: numerator and tuple of degree at most 1 (`affineValidOn`). -/
+def TermAffine (tm : Term) : Prop := exprDegree tm.num ≤ 1 ∧ ∀ e ∈ tm.tuple, exprDegree e ≤ 1
+
+/-- **The leaf of an affine term on the columns' extensions is the extension of its leaf.** -/
+theorem clOf_leaf (pt : List F) (tab : String → Nat → F) (tm : Term) (alpha : F) (bp : List F)
+    (h : TermAffine tm) :
+    clOf (fun x => leaf ι tm alpha bp (fun n => tab n x)) pt
+      = leaf ι tm alpha bp (fun n => mle (tab n) pt) := by
+  unfold clOf leaf
+  simp only
+  rw [mle_evalF ι pt tab tm.num h.1]
+  congr 1
+  rw [mle_sub, mle_const, mle_tupleSum ι pt tab _ (fun eb heb => h.2 eb.1 (List.of_mem_zip heb).1)]
+
+theorem leaf_congr (tm : Term) (alpha : F) (bp : List F) (env₁ env₂ : String → F)
+    (h : ∀ n ∈ termNames tm, env₁ n = env₂ n) :
+    leaf ι tm alpha bp env₁ = leaf ι tm alpha bp env₂ := by
+  unfold leaf
+  rw [evalF_congr ι env₁ env₂ tm.num (fun n hn => h n (List.mem_append_left _ hn))]
+  congr 2
+  apply congrArg
+  apply List.map_congr_left
+  intro eb heb
+  have hmem : eb.1 ∈ tm.tuple := (List.of_mem_zip heb).1
+  obtain ⟨e, b⟩ := eb
+  show mul b _ = mul b _
+  rw [evalF_congr ι env₁ env₂ e (fun n hn => h n (List.mem_append_right _ ?_))]
+  clear h heb
+  generalize tm.tuple = es at hmem
+  induction es with
+  | nil => cases hmem
+  | cons e es ih =>
+    simp only [exprListNames]
+    rcases List.mem_cons.mp hmem with rfl | hm
+    · exact List.mem_append_left _ hn
+    · exact List.mem_append_right _ (ih hm)
+
+end Leaf
+
+/-! ## 7. One table's GKR -/
+
+section GkrTable
+
+variable {F : Type} [LawfulField F] [DecidableEq F] (ι : Fp61 → F) (P : List F → Nat → List F)
+
+theorem gkrLayers_length (ti K : Nat) : ∀ (left m : Nat) (cl : List (F × F)) (pt : List F)
+    (s s' : ISt F) (cl' : List (F × F)) (pt' : List F),
+    gkrLayers ι (interactive P) ti K left m cl pt s = .ok ((cl', pt'), s') → cl.length = K →
+      cl'.length = K
+  | 0, _, cl, pt, s, s', cl', pt', h, hl => by
+    simp only [gkrLayers] at h; cases h; exact hl
+  | left + 1, m, cl, pt, s, s', cl', pt', h, _ => by
+    unfold gkrLayers at h
+    obtain ⟨⟨lam, s1⟩, _, h⟩ := bind_ok h
+    obtain ⟨⟨⟨sp, red⟩, s2⟩, _, h⟩ := bind_ok h
+    obtain ⟨⟨vals, s3⟩, _, h⟩ := bind_ok h
+    dsimp only at h
+    split at h
+    · obtain ⟨⟨mu, s4⟩, _, h⟩ := bind_ok h
+      exact gkrLayers_length ti K left (m + 1) _ _ s4 s' cl' pt' h (line_length _ _ _)
+    · cases h
+
+theorem roots_cons (a b c d : F) (v : List F) (K : Nat) :
+    roots (a :: b :: c :: d :: v) (K + 1) = (add (mul a d) (mul b c), mul c d) :: roots v K := by
+  unfold roots
+  rw [List.range_succ_eq_map, List.map_cons, List.map_map]
+  congr 1
+
+theorem roots_valsAll : ∀ Ts : List (Nat → F × F),
+    roots (valsAll Ts []) Ts.length = Ts.map (fun T => up T 0)
+  | [] => rfl
+  | T :: Ts => by
+    show roots (_ :: _ :: _ :: _ :: valsAll Ts []) (Ts.length + 1) = _
+    rw [roots_cons, roots_valsAll Ts, List.map_cons]
+    rfl
+
+variable (d : CanonicalDescriptor) (pub C : TableAssignment) (deferred : List (Nat × Nat))
+  (alpha : F) (bp : List F) (ti : Nat)
+
+/-- The true leaf table of the bus term `bk` on table `ti`: its numerator and
+`alpha - Σ beta^j tuple_j` on row `x` of the true columns. -/
+def leafTab (bk : Nat × Nat) : Nat → F × F := fun x =>
+  leaf ι (termAt d bk) alpha bp
+    (fun nm => colTab ι d pub C deferred ti (colIdx (d.tables.getD ti ⟨"", 0, []⟩) nm) x)
+
+def leafTabs : List (Nat → F × F) := (termsOf d ti).map (leafTab ι d pub C deferred alpha bp ti)
+
+/-- The roots of the true trees. -/
+def trueRoots (N : Nat) (ls : List (Nat → F × F)) : List (F × F) := ls.map (fun L => upN L N 0)
+
+/-- Table `ti`'s GKR run from `pre0`, `k0` on `u ++ more` accepts and its claims hold on `C`. -/
+def GkrAcc (pre0 : List F) (k0 : Nat) (more u : List F) : Bool :=
+  match gkrV ι (interactive P) d pub deferred alpha bp ti ⟨pre0, u ++ more, k0⟩ with
+  | .ok ((_, cls), _) => decide (ClaimsOk ι d pub C deferred cls)
+  | .error _ => false
+
+/-- An accepting GKR run whose claims hold ends its layers with the true leaf claims. -/
+theorem gkrAcc_layers (pre0 : List F) (k0 : Nat) (more : List F) (mu : F) (v : List F)
+    (haff : ∀ bk ∈ termsOf d ti, TermAffine (termAt d bk))
+    (h : GkrAcc ι P d pub C deferred alpha bp ti pre0 k0 more (mu :: v) = true) :
+    (P pre0 k0).length = 4 * (termsOf d ti).length ∧
+    LGood ι P ti (d.tables.getD ti ⟨"", 0, []⟩).logRows (leafTabs ι d pub C deferred alpha bp ti)
+      ((d.tables.getD ti ⟨"", 0, []⟩).logRows - 1) 1
+      (line (P pre0 k0) mu (termsOf d ti).length) [mu] (pre0 ++ [mu]) (k0 + 1) more v = true := by
+  unfold GkrAcc at h
+  generalize hr : gkrV ι (interactive P) d pub deferred alpha bp ti ⟨pre0, mu :: v ++ more, k0⟩ = r at h
+  rcases r with e | ⟨⟨rs, cls⟩, s'⟩
+  · cases h
+  have hcl : ClaimsOk ι d pub C deferred cls := of_decide_eq_true h
+  unfold gkrV at hr
+  obtain ⟨⟨top, s1⟩, h1, hr⟩ := bind_ok hr
+  rw [interactive_recv] at h1
+  by_cases hl : (P pre0 k0).length = 4 * (termsOf d ti).length
+  · rw [ite_eq_left_of_eq_true _ _ (eq_true hl)] at h1
+    cases h1
+    refine ⟨hl, ?_⟩
+    obtain ⟨⟨mu', s2⟩, h2, hr⟩ := bind_ok hr
+    simp only [List.cons_append, interactive_draw] at h2
+    cases h2
+    obtain ⟨⟨⟨leaves, pt⟩, s3⟩, h3, hr⟩ := bind_ok hr
+    obtain ⟨⟨⟨value, cls'⟩, s4⟩, h4, hr⟩ := bind_ok hr
+    dsimp only at hr
+    split at hr
+    · rename_i hchk
+      injection hr with hr
+      injection hr with hr _
+      injection hr with _ hr
+      subst hr
+      unfold LGood
+      simp only [List.length_map, leafTabs] at h3 ⊢
+      rw [h3]
+      apply decide_eq_true
+      have hlen := gkrLayers_length ι P ti _ _ _ _ _ _ _ _ _ h3 (line_length _ _ _)
+      unfold trueCl
+      apply List.ext_getElem (by simp [hlen])
+      intro i hi _
+      have hit : i < (termsOf d ti).length := by rwa [hlen] at hi
+      simp only [List.getElem_map, lay, Nat.sub_self, upN]
+      unfold leafTab
+      rw [clOf_leaf ι pt _ _ alpha bp (haff _ (List.getElem_mem hit))]
+      have hc := List.all_eq_true.mp hchk ((termsOf d ti)[i], i)
+        (List.mk_mem_zipIdx_iff_getElem?.mpr (List.getElem?_eq_getElem hit))
+      have hc := of_decide_eq_true hc
+      simp only [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hi, Option.getD_some] at hc
+      rw [← hc]
+      apply leaf_congr
+      intro nm hnm
+      show value (colIdx _ nm) = _
+      apply (readEvals_true ι d pub C deferred P ti _ pt _ s4 value cls' h4 hcl _ _).1
+      by_cases hlt : colIdx (d.tables.getD ti ⟨"", 0, []⟩) nm < (d.tables.getD ti ⟨"", 0, []⟩).columns.length
+      · left
+        simp only [List.getD_eq_getElem?_getD] at hlt ⊢
+        simp only [refsOf, List.mem_filter, List.mem_range, hlt, true_and, List.contains_iff_mem,
+          List.mem_map]
+        exact ⟨nm, List.mem_flatMap.mpr ⟨_, List.getElem_mem hit, hnm⟩, rfl⟩
+      · right; simp only [List.getD_eq_getElem?_getD] at hlt ⊢; omega
+    · cases hr
+  · rw [ite_eq_right_of_eq_false _ _ (eq_false hl)] at h1
+    cases h1
+
+/-- **Soundness of one table's GKR.** If the roots the prover's top message gives differ from
+the roots of the true trees (leaves from `C`, `alpha` and `beta`), then for any prover and any
+prefix the GKR's `1 + Σ (m + 2)` challenges on which it accepts with its claims holding on `C`
+number at most `1 + Σ_{m=1}^{n-1} (2K + 3m)` in `|S|`. Needs `n ≥ 1` and affine terms, which
+`validateDescriptor` enforces. -/
+theorem gkrV_sound (hι : NodeEmb ι) (S : List F) (hS : S.Nodup) (pre0 : List F) (k0 : Nat)
+    (more : List F) (hN : 1 ≤ (d.tables.getD ti ⟨"", 0, []⟩).logRows)
+    (haff : ∀ bk ∈ termsOf d ti, TermAffine (termAt d bk))
+    (hroots : roots (P pre0 k0) (termsOf d ti).length
+      ≠ trueRoots (d.tables.getD ti ⟨"", 0, []⟩).logRows (leafTabs ι d pub C deferred alpha bp ti)) :
+    ((tuples S (gkrC d ti)).filter (GkrAcc ι P d pub C deferred alpha bp ti pre0 k0 more)).length
+        * S.length
+      ≤ (1 + gkrLE (termsOf d ti).length ((d.tables.getD ti ⟨"", 0, []⟩).logRows - 1) 1)
+        * S.length ^ gkrC d ti := by
+  generalize hNdef : (d.tables.getD ti ⟨"", 0, []⟩).logRows = N at hN hroots
+  generalize hls : leafTabs ι d pub C deferred alpha bp ti = ls at hroots
+  have hK : ls.length = (termsOf d ti).length := by rw [← hls]; simp [leafTabs]
+  let K := (termsOf d ti).length
+  let top := P pre0 k0
+  let Ts1 := ls.map (fun L => lay N L 1)
+  have hgc : gkrC d ti = 1 + gkrLC (N - 1) 1 := by unfold gkrC; rw [hNdef]
+  rw [hgc]
+  by_cases htl : top.length = 4 * K
+  · have htne : top ≠ valsAll Ts1 [] := by
+      intro e
+      apply hroots
+      show roots top K = _
+      rw [e, show K = Ts1.length by simp [Ts1, hK, K], roots_valsAll]
+      unfold trueRoots
+      simp only [Ts1, List.map_map]
+      apply List.map_congr_left
+      intro L _
+      show up (lay N L 1) 0 = upN L N 0
+      rw [← lay_succ N L 0 (by omega)]
+      show upN L (N - 0) 0 = _
+      rw [Nat.sub_zero]
+    let A : List F → Bool := fun u =>
+      decide (line top (u.getD 0 zero) K = trueCl N ls 1 [u.getD 0 zero])
+    have hA : ((tuples S 1).filter A).length * S.length ≤ 1 * S.length ^ 1 := by
+      rw [tuples_one_filter, Nat.pow_one]
+      apply Nat.mul_le_mul_right
+      have hc := line_count S hS K top (valsAll Ts1 []) htl
+        (by rw [valsAll_length]; simp [Ts1, hK, K]) htne
+      refine Nat.le_trans (length_filter_mono _ _ _ ?_) hc
+      intro mu _ h
+      have h := of_decide_eq_true h
+      apply decide_eq_true
+      simp only [List.getD_cons_zero] at h
+      rw [h, show K = Ts1.length by simp [Ts1, hK, K], line_valsAll]
+      simp [Ts1, trueCl]
+    have := count_compose S 1 (gkrLC (N - 1) 1) 1 (gkrLE K (N - 1) 1) A
+      (GkrAcc ι P d pub C deferred alpha bp ti pre0 k0 more) hA (fun p hp hAp => by
+        obtain ⟨mu, τ, rfl, hτ⟩ := tuples_cons_of_mem S 0 p hp
+        simp only [tuples, List.mem_singleton] at hτ
+        subst hτ
+        have hfalse : line top mu K ≠ trueCl N ls 1 [mu] := by
+          intro e
+          have : A [mu] = true := decide_eq_true e
+          rw [hAp] at this; cases this
+        have ih := gkrLayers_sound ι P ti N ls hι S hS (N - 1) 1 (line top mu K) [mu]
+          (pre0 ++ [mu]) (k0 + 1) more rfl (by omega) (by rw [line_length, hK]) hfalse
+        rw [hK] at ih
+        refine Nat.le_trans (Nat.mul_le_mul_right _ (length_filter_mono _ _ _ ?_)) ih
+        intro v _ hg
+        have := (gkrAcc_layers ι P d pub C deferred alpha bp ti pre0 k0 more mu v haff hg).2
+        rw [hNdef, hls] at this
+        exact this)
+    exact this
+  · have : (tuples S (1 + gkrLC (N - 1) 1)).filter
+        (GkrAcc ι P d pub C deferred alpha bp ti pre0 k0 more) = [] := by
+      apply List.filter_eq_nil_iff.mpr
+      intro u hu hg
+      have hul := tuples_length S _ u hu
+      obtain ⟨mu, v, rfl⟩ : ∃ mu v, u = mu :: v := by
+        cases u with
+        | nil => simp only [List.length_nil] at hul; omega
+        | cons mu v => exact ⟨mu, v, rfl⟩
+      exact htl (gkrAcc_layers ι P d pub C deferred alpha bp ti pre0 k0 more mu v haff hg).1
+    rw [this]; simp
+
+end GkrTable
+
 end Dsig.Piop.Verifier
