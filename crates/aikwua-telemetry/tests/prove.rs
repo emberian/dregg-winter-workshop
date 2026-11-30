@@ -129,3 +129,21 @@ fn another_meters_signature_is_refused_by_the_wiring() {
     let forged = sys.run(&theirs.statement(47, N), &theirs.sign(47, &samples)).unwrap();
     assert_eq!(refused_at(&sys, &stmt, &forged, &full, 8), "wiring");
 }
+
+/// The strongest forgery the automaton invites: the meter signed a batch outside the envelope, and
+/// the prover runs the automaton on a compliant word. Every coprocessor's own relation holds; the
+/// copy from the signed body into the automaton's symbols is what refuses it.
+#[test]
+#[ignore = "proves: run on a build box with --ignored"]
+fn compliant_word_beside_a_violating_signed_batch_is_refused_by_the_wiring() {
+    let meter = Meter::new(7, 1);
+    let mut signed = compliant(&mut Rng(18), N);
+    signed[10].power = 255;
+    assert!(!within(&DEMO_PARAMS, &signed));
+    let sys = System::new(N).unwrap();
+    let stmt = meter.statement(48, N);
+    let full = sys.checks(&stmt).unwrap();
+    let mut forged = sys.run(&stmt, &meter.sign(48, &signed)).unwrap();
+    forged.body = aikwua_telemetry::batch::encode(&compliant(&mut Rng(19), N));
+    assert_eq!(refused_at(&sys, &stmt, &forged, &full, 9), "wiring");
+}

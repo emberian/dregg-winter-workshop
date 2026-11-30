@@ -8,8 +8,9 @@ use aikwua_telemetry::system::System;
 use common::{Meter, Rng, compliant};
 use dsig_realcrypto::sha256::sha256;
 
-/// Batches that sit on the envelope's edges: powers around the cap, utilisations around the
-/// threshold, and runs of high intervals of every length up to seven.
+/// Batches that sit on the envelope's edges: runs of up to seven samples with powers around the
+/// cap (195 to 202) and utilisations around the threshold (63 to 66), separated by arbitrary
+/// samples. The exact boundaries are in `emitted_automaton_boundaries`.
 fn edge_batch(rng: &mut Rng, n: usize) -> Vec<Sample> {
     let mut out = Vec::with_capacity(n);
     while out.len() < n {
@@ -159,4 +160,37 @@ fn statement_with_wrong_count_or_invalid_key_is_refused() {
     bad.qy[31] ^= 1;
     assert!(sys.checks(&bad).is_err());
     assert!(sys.checks(&meter.statement(9, 16)).is_ok());
+}
+
+/// The table hashes and signs batch `a` (its SHA-256 trace, digest and ECDSA assignment are
+/// `a`'s), but the message bits in the glue, which the automaton reads, are batch `b`'s. Only the
+/// copy from the glue message into the compression's message schedule refuses it.
+#[test]
+fn wiring_refuses_a_message_other_than_the_one_hashed() {
+    let meter = Meter::new(7, 1);
+    let a = compliant(&mut Rng(8), 16);
+    let b = compliant(&mut Rng(9), 16);
+    let sys = System::new(16).unwrap();
+    let stmt = meter.statement(9, 16);
+    let mut forged = sys.run(&stmt, &meter.sign(9, &a)).unwrap();
+    forged.message = message(&stmt.header, &b);
+    forged.body = encode(&b);
+    assert!(!sys.wiring_holds(&sys.checks(&stmt).unwrap(), &sys.table(&forged).unwrap()));
+}
+
+/// The signed, hashed batch is outside the envelope; the automaton is run on a compliant word
+/// instead. Everything but the copy from the glue body into the automaton's symbols agrees.
+#[test]
+fn wiring_refuses_an_automaton_word_other_than_the_signed_body() {
+    let meter = Meter::new(7, 1);
+    let mut signed = compliant(&mut Rng(10), 16);
+    signed[3].power = 255;
+    assert!(!within(&DEMO_PARAMS, &signed));
+    let decoy = compliant(&mut Rng(11), 16);
+    let sys = System::new(16).unwrap();
+    let stmt = meter.statement(9, 16);
+    let mut forged = sys.run(&stmt, &meter.sign(9, &signed)).unwrap();
+    forged.body = encode(&decoy);
+    assert!(sys.envelope_accepts(&forged.body).unwrap());
+    assert!(!sys.wiring_holds(&sys.checks(&stmt).unwrap(), &sys.table(&forged).unwrap()));
 }
