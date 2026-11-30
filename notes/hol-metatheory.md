@@ -78,8 +78,10 @@ What `lean/PanZk/HolMeta` proves about the OpenTheory checker in
   Diaconescu's argument in `Deriv`; eta is not used.
   `completeness_select` and `completeness_classes_select` need no DNE
   hypothesis.
-- `select_consistent`, `exists_derivModel_select` (SelectModel): the
-  theory with `SELECT_AX` is consistent and has a general model.
+- `consistent_of_sat`, `exists_derivModel_of_sat` (SelectModel): a theory
+  containing `SELECT_AX` that some standard model satisfies is consistent
+  and has a general model; `select_consistent` is the case `[selectAx]`.
+  bool_defs' axioms hold in the base, so that theory qualifies too.
 - Restriction: completeness is about clean terms (identifier zero, arrows
   at identifier zero), which the erasure of every checker term is.
 
