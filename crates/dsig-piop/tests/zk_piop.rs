@@ -56,6 +56,20 @@ fn zk_piop_accepts_honest_and_rejects_bad_witness() {
     let vpa_w = detvpa_witness(&vpa_desc, r#"{"a":"secret"}"#, 6..12);
     let (vpa_proof, _) = prove_zk(&vpa_w, &mut rng, &mut Transcript::new(PROTOCOL)).unwrap();
     let _ = verify_zk_closed(&vpa_w.public_inputs(), &vpa_proof, &mut Transcript::new(PROTOCOL)).unwrap();
+    // A proof whose WHIR openings do not have the form the descriptor fixes is refused: the
+    // `LogUp` descriptor has a `psi` commitment, so dropping its opening is a shape error.
+    let mut no_psi = vpa_proof.clone();
+    match &mut no_psi.whir {
+        dsig_piop::zk::WhirOpenings::Separate { psi, .. } => {
+            assert!(psi.is_some(), "the LogUp descriptor opens psi");
+            *psi = None;
+        }
+        dsig_piop::zk::WhirOpenings::Pair(_) => panic!("this descriptor's psi stack is smaller than its batch"),
+    }
+    assert!(matches!(
+        verify_zk_closed(&vpa_w.public_inputs(), &no_psi, &mut Transcript::new(PROTOCOL)),
+        Err(dsig_piop::ZkVerifyError::Shape)
+    ));
 
     // Unsatisfying witness (claiming `box` holds at world 3 where successor 5 has `p = 0`) fails!
     let bad_w = box_witness(&desc, &BOX_EDGES, &[3]);
@@ -157,8 +171,8 @@ fn seeded_proof_bytes_are_pinned() {
     assert_eq!(
         got,
         [
-            "7e4ffba51cddd96a988143830af9057474ec2edd7ab7c6727c446a221ee298aa",
-            "8794d4b0d968c644570e6134b0635092f62b9af69ca6b53c13fbc9e4426e9935",
+            "d85e8c425aef8f24038606cb7e972bfc6ea2d542a5c67c00bffe6b7dbe266a5f",
+            "8e44791cd63cc409d3debfc83aaac64d4ffb03f1f6da898fbce4d4a44d31d38b",
         ]
     );
 }
