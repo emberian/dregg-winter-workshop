@@ -233,6 +233,9 @@ pub struct Party {
     /// Test only: per `open_masked` this custodian evaluated, its own share of `x` plus `d`'s message to it.
     #[cfg(test)]
     pub views: Vec<Vec<u64>>,
+    /// Test only: per [`Party::zero_test`] this custodian took as `a`, the dealer's MAC-share message to it.
+    #[cfg(test)]
+    pub zero_test_seen: Vec<Vec<u64>>,
     tamper_fired: bool,
     /// Test only: every sacrifice-mask opening this custodian saw as an evaluator, `(coefficient t, t X - X_2)`.
     #[cfg(test)]
@@ -299,6 +302,8 @@ impl Party {
             raw_handover: false,
             #[cfg(test)]
             views: Vec::new(),
+            #[cfg(test)]
+            zero_test_seen: Vec::new(),
             #[cfg(test)]
             no_open_echo: false,
         }

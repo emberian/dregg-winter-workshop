@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Three-custodian service for the nonlinear ops of a dark forward pass (`RMS_NORM`, `RMS_SCALE`, `SILU`, `SWIGLU`,
-//! `GEGLU`, `SOFT_MAX`, `SOFT_MAX_TREE`).
+//! Three-custodian service for the nonlinear ops of a dark forward pass (`RMS_NORM`, `SILU`, `SWIGLU`, `SOFT_MAX`).
 //!
 //! One OS process per custodian (`--custodian i --dir D`). The three form the `UnixStream` mesh of
 //! `bonsai27b_full_layer0_3proc/net.rs` under `D` and connect to the client at `D/client.sock`; the client is the
@@ -12,10 +11,7 @@
 //!
 //! Request frame (little-endian): `b"DNL2"`, `op: u8`, `rows: u32`, `cols: u32`, then the arrays of the op as
 //! `n: u64` + `n` shares (`u64`), and for `SOFT_MAX` the public mask (`rows cols` bits). Ops: 1 `RMS_NORM` (`x'` at
-//! `2^24`, `x'` at `2^20`, `c`), 2 `SILU` (`g`), 3 `SWIGLU` (`g`, `u`), 4 `SOFT_MAX` (`s`, mask), 5 `RMS_SCALE` (`x'` at
-//! `2^20`, `c`; the output is the `rows` per-row scalars, which the client multiplies in after its projection), 6
-//! `GEGLU` (`g`, `u`), 7 `SOFT_MAX_TREE` (`s`, then `b: u32` and `b` parent indices `u32`, `u32::MAX` for a node on the
-//! cached prefix: the custodians build the tree-attention mask themselves, [`ops::tree_mask`]), 0 quit (reply: stats
+//! `2^24`, `x'` at `2^20`, `c`), 2 `SILU` (`g`), 3 `SWIGLU` (`g`, `u`), 4 `SOFT_MAX` (`s`, mask), 0 quit (reply: stats
 //! JSON).
 //!
 //! `--selftest [--weaken C] [--tamper CLASS:CUSTODIAN]` runs the client side here: random inputs in the op windows,
@@ -41,10 +37,6 @@ pub const OP_RMS_NORM: u8 = 1;
 pub const OP_SILU: u8 = 2;
 pub const OP_SWIGLU: u8 = 3;
 pub const OP_SOFT_MAX: u8 = 4;
-pub const OP_RMS_SCALE: u8 = 5;
-pub const OP_GEGLU: u8 = 6;
-pub const OP_SOFT_MAX_TREE: u8 = 7;
-const OP_NAMES: [&str; 8] = ["quit", "rms_norm", "silu", "swiglu", "soft_max", "rms_scale", "geglu", "soft_max_tree"];
 
 fn arg(args: &[String], k: &str) -> Option<String> {
     args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned()
@@ -71,10 +63,6 @@ impl<'a> Reader<'a> {
     }
     fn u32(&mut self) -> u32 {
         u32::from_le_bytes(self.take(4).try_into().unwrap())
-    }
-    fn u32s(&mut self) -> Vec<u32> {
-        let n = self.u32() as usize;
-        self.take(4 * n).chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect()
     }
     fn arr(&mut self) -> Vec<u64> {
         let n = u64::from_le_bytes(self.take(8).try_into().unwrap()) as usize;
@@ -120,9 +108,9 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
         }
     }
     p.net.client.send(b"READY").map_err(|e| e.to_string())?;
-    let mut ops_done = [0u64; 8];
-    let mut elems = [0u64; 8];
-    let mut op_ms = [0f64; 8];
+    let mut ops_done = [0u64; 5];
+    let mut elems = [0u64; 5];
+    let mut op_ms = [0f64; 5];
     loop {
         let req = p.net.client.recv().map_err(|e| format!("client: {e}"))?;
         let mut r = Reader { b: &req, o: 0 };
@@ -135,16 +123,16 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
             return Err("empty shape".into());
         }
         // RMS_NORM and SOFT_MAX rows: the rsqrt keeps >= 18 fraction bits up to 8192 entries
-        if matches!(op, OP_RMS_NORM | OP_RMS_SCALE | OP_SOFT_MAX | OP_SOFT_MAX_TREE) && cols > 8192 {
+        if (op == OP_RMS_NORM || op == OP_SOFT_MAX) && cols > 8192 {
             return Err("rows longer than 8192 entries".into());
         }
         let t0 = Instant::now();
-        let name = OP_NAMES.get(op as usize).copied().ok_or("unknown op")?;
+        let name = ["quit", "rms_norm", "silu", "swiglu", "soft_max"].get(op as usize).copied().ok_or("unknown op")?;
         if op == OP_QUIT {
             p.stage("done");
             let stages: Vec<String> =
                 p.net.stats.iter().map(|(k, s)| format!("\"{k}\":{{\"ms\":{:.1},\"online_sent\":{},\"offline_sent\":{},\"rounds\":{}}}", s.ms, s.online_sent, s.offline_sent, s.rounds)).collect();
-            let per: Vec<String> = (1..OP_NAMES.len()).map(|o| format!("\"{}\":{{\"calls\":{},\"elements\":{},\"ms\":{:.1}}}", OP_NAMES[o], ops_done[o], elems[o], op_ms[o])).collect();
+            let per: Vec<String> = (1..5).map(|o| format!("\"{}\":{{\"calls\":{},\"elements\":{},\"ms\":{:.1}}}", ["", "rms_norm", "silu", "swiglu", "soft_max"][o], ops_done[o], elems[o], op_ms[o])).collect();
             let peer = p.net.peer_bytes();
             let json = format!(
                 "{{\"id\":{id},\"threads\":{threads},\"ops\":{{{}}},\"spline_gates\":{},\"mac_checked\":{},\"sacrificed\":{},\"range_checked\":{},\"tamper_fired\":{},\"peer_bytes\":[{}],\"client_bytes\":{{\"sent\":{},\"recv\":{}}},\"stages\":{{{}}}}}",
@@ -172,37 +160,6 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
                 let (xa, x20a, ca) = (p.auth3(&x), p.auth3(&x20), p.auth3(&c));
                 p.stage(name);
                 ops::rms_norm(&mut p, &xa, &x20a, &ca, cols)
-            }
-            OP_RMS_SCALE => {
-                let (x20, c) = (r.arr(), r.arr());
-                if x20.len() != rows * cols || c.len() != rows {
-                    return Err("rms_scale: shape".into());
-                }
-                let (x20a, ca) = (p.auth3(&x20), p.auth3(&c));
-                p.stage(name);
-                ops::rms_scale(&mut p, &x20a, &ca, cols)
-            }
-            OP_GEGLU => {
-                let (g, u) = (r.arr(), r.arr());
-                if g.len() != rows * cols || u.len() != rows * cols {
-                    return Err("geglu: shape".into());
-                }
-                let (ga, ua) = (p.auth3(&g), p.auth3(&u));
-                p.stage(name);
-                ops::geglu_op(&mut p, &ga, &ua)
-            }
-            OP_SOFT_MAX_TREE => {
-                let s = r.arr();
-                let parents = r.u32s();
-                if s.len() != rows * cols || parents.is_empty() || cols < parents.len() {
-                    return Err("soft_max_tree: shape".into());
-                }
-                // the custodians derive the mask from the public tree, so no row can see another branch's nodes;
-                // every row sees its own node (and, for a nonempty prefix, the cached tokens), so no row is fully masked
-                let masked = ops::tree_mask(&parents, cols - parents.len(), rows, cols)?;
-                let sa = p.auth3(&s);
-                p.stage(name);
-                ops::soft_max(&mut p, &sa, &masked, cols)
             }
             OP_SILU => {
                 let g = r.arr();
@@ -317,12 +274,6 @@ impl Client {
 
     /// Send one op, receive the opened output and check its MAC. `Err` on a custodian abort or a MAC mismatch.
     fn call(&mut self, op: u8, rows: usize, cols: usize, arrays: &[Vec<u64>], mask: Option<&[bool]>) -> Result<Vec<f64>, String> {
-        let tail = mask.map(enc_bits);
-        self.call_raw(op, rows, cols, arrays, tail.as_deref())
-    }
-
-    /// [`Client::call`] with the op's public tail (mask bits, tree parents) already encoded.
-    fn call_raw(&mut self, op: u8, rows: usize, cols: usize, arrays: &[Vec<u64>], tail: Option<&[u8]>) -> Result<Vec<f64>, String> {
         let shared: Vec<[Vec<u64>; 3]> = arrays.iter().map(|a| self.share(a)).collect();
         for i in 0..3 {
             let mut m = b"DNL2".to_vec();
@@ -333,8 +284,8 @@ impl Client {
                 m.extend_from_slice(&(s[i].len() as u64).to_le_bytes());
                 m.extend(enc_u64(&s[i]));
             }
-            if let Some(tl) = tail {
-                m.extend_from_slice(tl);
+            if let Some(mk) = mask {
+                m.extend(enc_bits(mk));
             }
             self.links[i].send(&m).map_err(|e| e.to_string())?;
         }
@@ -348,8 +299,7 @@ impl Client {
             Some((u32::from_le_bytes(m[4 + tl..8 + tl].try_into().ok()?), dec_u64(&m[8 + tl..])))
         };
         let parts: Vec<_> = outs.iter().map(|m| parse(m)).collect::<Option<Vec<_>>>().ok_or("CLIENT_FRAME_REJECT")?;
-        // RMS_SCALE opens one scalar per row; every other op one value per input entry
-        let n = if op == OP_RMS_SCALE { rows } else { rows * cols };
+        let n = rows * cols;
         if parts.iter().any(|p| p.1.len() != n) {
             return Err("CLIENT_SHAPE_REJECT".into());
         }
@@ -431,38 +381,13 @@ impl Lcg {
     }
 }
 
-/// The client's RMS_NORM / RMS_SCALE encoding of `rows x d` values: per row `x' = x 2^-e` at `2^24` and at `2^20`, and
-/// `c = d eps 2^-2e` at `2^32`, with `e = max(e_x, e_c)` as in the llama.cpp client (`max |x'|` in `(1/2, 1]`, or the
-/// smallest `e` with `c < d / 2`).
-fn rms_encode(x: &[f64], d: usize, eps: f64) -> (Vec<u64>, Vec<u64>, Vec<u64>) {
-    let (mut xs, mut x20, mut cs) = (Vec::new(), Vec::new(), Vec::new());
-    for row in x.chunks_exact(d) {
-        let amax = row.iter().fold(0f64, |m, v| m.max(v.abs()));
-        let ex = amax.log2().ceil() as i32;
-        let mut ec = (eps.log2() / 2.0).floor() as i32 + 1;
-        while d as f64 * eps * (2f64).powi(-2 * (ec - 1)) < d as f64 / 2.0 {
-            ec -= 1;
-        }
-        while d as f64 * eps * (2f64).powi(-2 * ec) >= d as f64 / 2.0 {
-            ec += 1;
-        }
-        let e = ex.max(ec);
-        let sc = (2f64).powi(-e);
-        xs.extend(row.iter().map(|&v| fp_of(v * sc, ops::X_FRAC)));
-        x20.extend(row.iter().map(|&v| fp_of(v * sc, 20)));
-        cs.push(fp_of(d as f64 * eps * sc * sc, 32));
-    }
-    (xs, x20, cs)
-}
-
-/// Every op named in `sel` on one batch: per op the max abs error against `f64`, and every output (concatenated).
-fn run_ops(c: &mut Client, seed: u64, sel: &[String]) -> Result<(Vec<(&'static str, f64, usize)>, Vec<f64>), String> {
-    let on = |n: &str| sel.iter().any(|x| x == n);
+/// The four ops on one batch: per op the max abs error against `f64`, and every output (concatenated).
+fn run_ops(c: &mut Client, seed: u64) -> Result<(Vec<(&'static str, f64, usize)>, Vec<f64>), String> {
     let mut g = Lcg(seed);
     let mut res = Vec::new();
     let mut outs: Vec<f64> = Vec::new();
-    // RMS_NORM and RMS_SCALE: 3 rows of 5120 with an outlier, one row of tiny values
-    if on("rms_norm") || on("rms_scale") {
+    // RMS_NORM: 3 rows of 5120 with an outlier, one row of tiny values
+    {
         let (rows, d) = (3usize, 5120usize);
         let eps: f64 = 1e-6;
         let mut x = vec![0f64; rows * d];
@@ -476,40 +401,50 @@ fn run_ops(c: &mut Client, seed: u64, sel: &[String]) -> Result<(Vec<(&'static s
         let rows = 5usize;
         x.extend((0..d).map(|_| (g.f() * 2.0 - 1.0) * 2.5e-4));
         x.extend((0..d).map(|j| if j == 77 { 1024.0 } else { 0.0 }));
-        let (xs, x20, cs) = rms_encode(&x, d, eps);
-        let err_of = |y: &[f64], name: &str| {
-            let mut err = 0f64;
-            for r in 0..rows {
-                let row = &x[r * d..(r + 1) * d];
-                let inv = 1.0 / (row.iter().map(|v| v * v).sum::<f64>() / d as f64 + eps).sqrt();
-                let (mut ra, mut big) = (0f64, 0f64);
-                for j in 0..d {
-                    ra = ra.max((y[r * d + j] - row[j] * inv).abs());
-                    big = big.max((row[j] * inv).abs());
-                }
-                if std::env::var("DNL_VERBOSE").is_ok() {
-                    eprintln!("{name} row {r}: max abs err {ra:.3e}, max |y| {big:.2}, scale ratio y/ref at j=0: {:.6}", y[r * d] / (row[0] * inv));
-                }
-                err = err.max(ra);
+        let mut xs = Vec::new();
+        let mut x20 = Vec::new();
+        let mut cs = Vec::new();
+        for r in 0..rows {
+            let row = &x[r * d..(r + 1) * d];
+            let amax = row.iter().fold(0f64, |m, v| m.max(v.abs()));
+            // e = max(e_x, e_c) as in the llama.cpp client: max |x'| in (1/2, 1], or the smallest e with c < d
+            let ex = amax.log2().ceil() as i32;
+            let mut ec = (eps.log2() / 2.0).floor() as i32 + 1;
+            // e_c: the smallest e with c = d eps 2^-2e < d/2
+            while d as f64 * eps * (2f64).powi(-2 * (ec - 1)) < d as f64 / 2.0 {
+                ec -= 1;
             }
-            err
-        };
-        if on("rms_norm") {
-            let y = c.call(OP_RMS_NORM, rows, d, &[xs.clone(), x20.clone(), cs.clone()], None)?;
-            res.push(("rms_norm", err_of(&y, "rms_norm"), rows * d));
-            outs.extend(&y);
+            while d as f64 * eps * (2f64).powi(-2 * ec) >= d as f64 / 2.0 {
+                ec += 1;
+            }
+            let e = ex.max(ec);
+            let sc = (2f64).powi(-e);
+            xs.extend(row.iter().map(|&v| fp_of(v * sc, ops::X_FRAC)));
+            x20.extend(row.iter().map(|&v| fp_of(v * sc, 20)));
+            cs.push(fp_of(d as f64 * eps * sc * sc, 32));
         }
-        if on("rms_scale") {
-            // the deferred norm: the custodians return s' = 2^e / rms(x) per row and the client multiplies its own x'
-            // (exact, it is the client's value) by it, here before a projection, in a model after one
-            let s = c.call(OP_RMS_SCALE, rows, d, &[x20, cs], None)?;
-            let y: Vec<f64> = (0..rows * d).map(|i| fp_signed(xs[i]) as f64 / (2f64).powi(ops::X_FRAC as i32) * s[i / d]).collect();
-            res.push(("rms_scale", err_of(&y, "rms_scale"), rows));
-            outs.extend(&s);
+        let y = c.call(OP_RMS_NORM, rows, d, &[xs, x20, cs], None)?;
+        let mut err = 0f64;
+        for r in 0..rows {
+            let row = &x[r * d..(r + 1) * d];
+            let inv = 1.0 / (row.iter().map(|v| v * v).sum::<f64>() / d as f64 + eps).sqrt();
+            let (mut re, mut ra, mut big) = (0f64, 0f64, 0f64);
+            for j in 0..d {
+                let e = (y[r * d + j] - row[j] * inv).abs();
+                ra = ra.max(e);
+                big = big.max((row[j] * inv).abs());
+                re = re.max(e / (row[j] * inv).abs().max(1e-3));
+            }
+            if std::env::var("DNL_VERBOSE").is_ok() {
+                eprintln!("rms_norm row {r}: max abs err {ra:.3e}, max |y| {big:.2}, scale ratio y/ref at j=0: {:.6}", y[r * d] / (row[0] * inv));
+            }
+            err = err.max(ra);
         }
+        res.push(("rms_norm", err, rows * d));
+        outs.extend(&y);
     }
-    // SILU, SWIGLU and GEGLU over the gate window
-    if on("silu") || on("swiglu") || on("geglu") {
+    // SILU and SWIGLU over the gate window
+    {
         let n = 4096usize;
         // the whole client window (|g| < GATE_WINDOW), its edges included
         let w = ops::GATE_WINDOW - 1e-3;
@@ -520,72 +455,17 @@ fn run_ops(c: &mut Client, seed: u64, sel: &[String]) -> Result<(Vec<(&'static s
         let uv: Vec<f64> = (0..n).map(|_| (g.f() * 2.0 - 1.0) * 255.0).collect();
         let gs: Vec<u64> = gv.iter().map(|&v| fp_of(v, ops::GATE_FRAC)).collect();
         let us: Vec<u64> = uv.iter().map(|&v| fp_of(v, ops::UP_FRAC)).collect();
-        if on("silu") {
-            let y = c.call(OP_SILU, 1, n, &[gs.clone()], None)?;
-            let err = (0..n).fold(0f64, |m, i| m.max((y[i] - ops::silu(gv[i])).abs()));
-            res.push(("silu", err, n));
-            outs.extend(&y);
-        }
-        if on("swiglu") {
-            let y = c.call(OP_SWIGLU, 1, n, &[gs.clone(), us.clone()], None)?;
-            let err = (0..n).fold(0f64, |m, i| m.max((y[i] - ops::silu(gv[i]) * uv[i]).abs()));
-            res.push(("swiglu", err, n));
-            outs.extend(&y);
-        }
-        if on("geglu") {
-            let y = c.call(OP_GEGLU, 1, n, &[gs, us], None)?;
-            let err = (0..n).fold(0f64, |m, i| m.max((y[i] - ops::gelu_tanh(gv[i]) * uv[i]).abs()));
-            res.push(("geglu", err, n));
-            outs.extend(&y);
-        }
-    }
-    // SOFT_MAX_TREE: 2 heads over a 9-node draft tree after 24 cached tokens. The reference walks each node's parent
-    // chain to the prefix and takes softmax over the cached tokens and that path only, so a mask that let a row see a
-    // sibling branch (or missed a node of its own path) would fail it.
-    if on("soft_max_tree") {
-        let parents: [u32; 9] = [ops::TREE_ROOT, 0, 0, 1, 1, 2, 3, ops::TREE_ROOT, 7];
-        let (heads, b, cached) = (2usize, parents.len(), 24usize);
-        let (rows, len) = (heads * b, cached + b);
-        let sv: Vec<f64> = (0..rows * len).map(|_| (g.f() * 2.0 - 1.0) * 12.0).collect();
-        let sees = |i: usize| -> Vec<usize> {
-            let mut v: Vec<usize> = (0..cached).collect();
-            let mut k = i as u32;
-            loop {
-                v.push(cached + k as usize);
-                k = parents[k as usize];
-                if k == ops::TREE_ROOT {
-                    break;
-                }
-            }
-            v
-        };
-        let mut sh = Vec::new();
-        for r in 0..rows {
-            let vis = sees(r % b);
-            let m = vis.iter().fold(f64::MIN, |a, &j| a.max(sv[r * len + j]));
-            // entries outside the path are the client's to fill; they are masked, so any in-window value works
-            sh.extend((0..len).map(|j| fp_of((sv[r * len + j] - m).clamp(ops::SCORE_MIN, 0.0), ops::SCORE_FRAC)));
-        }
-        let mut tail = (b as u32).to_le_bytes().to_vec();
-        for p in parents {
-            tail.extend_from_slice(&p.to_le_bytes());
-        }
-        let y = c.call_raw(OP_SOFT_MAX_TREE, rows, len, &[sh], Some(&tail))?;
-        let mut err = 0f64;
-        for r in 0..rows {
-            let vis = sees(r % b);
-            let m = vis.iter().fold(f64::MIN, |a, &j| a.max(sv[r * len + j]));
-            let z: f64 = vis.iter().map(|&j| (sv[r * len + j] - m).exp()).sum();
-            for j in 0..len {
-                let want = if vis.contains(&j) { (sv[r * len + j] - m).exp() / z } else { 0.0 };
-                err = err.max((y[r * len + j] - want).abs());
-            }
-        }
-        res.push(("soft_max_tree", err, rows * len));
+        let y = c.call(OP_SILU, 1, n, &[gs.clone()], None)?;
+        let err = (0..n).fold(0f64, |m, i| m.max((y[i] - ops::silu(gv[i])).abs()));
+        res.push(("silu", err, n));
+        outs.extend(&y);
+        let y = c.call(OP_SWIGLU, 1, n, &[gs, us], None)?;
+        let err = (0..n).fold(0f64, |m, i| m.max((y[i] - ops::silu(gv[i]) * uv[i]).abs()));
+        res.push(("swiglu", err, n));
         outs.extend(&y);
     }
     // SOFT_MAX: 8 rows of 40 with a causal mask
-    if on("soft_max") {
+    {
         let (rows, len) = (8usize, 40usize);
         let mut s = vec![0f64; rows * len];
         let mut mask = vec![false; rows * len];
@@ -619,124 +499,6 @@ fn run_ops(c: &mut Client, seed: u64, sel: &[String]) -> Result<(Vec<(&'static s
     Ok((res, outs))
 }
 
-/// Gemma 3 decoder shapes for `--bench`: `(name, d, query heads, KV heads, head dim, MLP width)`.
-const GEMMA3: [(&str, usize, usize, usize, usize, usize); 2] = [("gemma3-270m", 640, 4, 1, 256, 2048), ("gemma3-12b", 3840, 16, 8, 256, 15360)];
-
-/// Parents of a `b`-node draft tree: `chain`, or `tree:W` (the root has `W` children, every later node at most 2,
-/// filled breadth-first; Sequoia-like trees are wide at the top and narrow below).
-fn bench_tree(kind: &str, b: usize) -> Result<Vec<u32>, String> {
-    if kind == "chain" {
-        return Ok((0..b).map(|i| if i == 0 { ops::TREE_ROOT } else { (i - 1) as u32 }).collect());
-    }
-    let w: usize = kind.strip_prefix("tree:").and_then(|v| v.parse().ok()).ok_or(format!("--tree {kind}: chain or tree:W"))?;
-    let mut par = vec![ops::TREE_ROOT];
-    let mut kids = vec![0usize];
-    let mut next = 0usize;
-    while par.len() < b {
-        let cap = if next == 0 { w } else { 2 };
-        if kids[next] >= cap {
-            next += 1;
-            continue;
-        }
-        kids[next] += 1;
-        par.push(next as u32);
-        kids.push(0);
-    }
-    Ok(par)
-}
-
-/// `--bench`: the nonlinear ops of one Gemma 3 decoder layer for `b` draft nodes verified in one pass against `cached`
-/// tokens, through the three custodian processes: input, q, k, post-attention, pre-MLP and post-MLP norms (`full`:
-/// RMS_NORM, `deferred`: RMS_SCALE, the client applying `s` after or before its own projection), the tree-masked
-/// softmax and GEGLU. The linear maps are the client's (or the delegated miner's) and are not here. One fresh set of
-/// custodians per configuration; per op the client wall time and the custodians' rounds and bytes.
-fn bench_main(args: &[String]) -> Result<(), String> {
-    let threads: usize = arg(args, "--threads").map(|s| s.parse().unwrap()).unwrap_or(2);
-    let model = arg(args, "--bench").unwrap();
-    let &(_, d, nq, nkv, hd, im) = GEMMA3.iter().find(|m| m.0 == model).ok_or(format!("--bench {model}: one of gemma3-270m, gemma3-12b"))?;
-    let bs: Vec<usize> = arg(args, "--b").unwrap_or("1,8,64".into()).split(',').map(|v| v.parse().unwrap()).collect();
-    let cached: usize = arg(args, "--cached").map(|s| s.parse().unwrap()).unwrap_or(512);
-    let tree = arg(args, "--tree").unwrap_or("tree:8".into());
-    let norm = arg(args, "--norm").unwrap_or("full".into());
-    let reps: usize = arg(args, "--reps").map(|s| s.parse().unwrap()).unwrap_or(1);
-    if norm != "full" && norm != "deferred" {
-        return Err("--norm full|deferred".into());
-    }
-    let mut rows_json = Vec::new();
-    for &b in &bs {
-        let parents = if b == 1 { vec![ops::TREE_ROOT] } else { bench_tree(&tree, b)? };
-        let mut c = Client::start(threads, &[])?;
-        let mut g = Lcg(b as u64 * 7919 + 1);
-        let mut op_ms: Vec<(&str, f64)> = Vec::new();
-        let mut add = |k: &'static str, ms: f64| match op_ms.iter_mut().find(|e| e.0 == k) {
-            Some(e) => e.1 += ms,
-            None => op_ms.push((k, ms)),
-        };
-        let t_all = Instant::now();
-        let r = (|| -> Result<(), String> {
-            for _ in 0..reps {
-                // (rows, width) of the six norms of one layer
-                for (rows, w) in [(b, d), (b * nq, hd), (b * nkv, hd), (b, d), (b, d), (b, d)] {
-                    let x: Vec<f64> = (0..rows * w).map(|_| (g.f() * 2.0 - 1.0) * 4.0).collect();
-                    let (xs, x20, cs) = rms_encode(&x, w, 1e-6);
-                    let t = Instant::now();
-                    if norm == "full" {
-                        c.call(OP_RMS_NORM, rows, w, &[xs, x20, cs], None)?;
-                        add("rms_norm", t.elapsed().as_secs_f64() * 1e3);
-                    } else {
-                        c.call(OP_RMS_SCALE, rows, w, &[x20, cs], None)?;
-                        add("rms_scale", t.elapsed().as_secs_f64() * 1e3);
-                    }
-                }
-                let (rows, len) = (nq * b, cached + b);
-                // scores already shifted by the row maximum (the op's precondition): every row's own node scores 0
-                let mut sv: Vec<u64> = (0..rows * len).map(|_| fp_of(-g.f() * 20.0, ops::SCORE_FRAC)).collect();
-                for r in 0..rows {
-                    sv[r * len + cached + r % b] = 0;
-                }
-                let mut tail = (b as u32).to_le_bytes().to_vec();
-                for p in &parents {
-                    tail.extend_from_slice(&p.to_le_bytes());
-                }
-                let t = Instant::now();
-                c.call_raw(OP_SOFT_MAX_TREE, rows, len, &[sv], Some(&tail))?;
-                add("soft_max_tree", t.elapsed().as_secs_f64() * 1e3);
-                let gs: Vec<u64> = (0..b * im).map(|_| fp_of((g.f() * 2.0 - 1.0) * 8.0, ops::GATE_FRAC)).collect();
-                let us: Vec<u64> = (0..b * im).map(|_| fp_of((g.f() * 2.0 - 1.0) * 8.0, ops::UP_FRAC)).collect();
-                let t = Instant::now();
-                c.call(OP_GEGLU, b, im, &[gs, us], None)?;
-                add("geglu", t.elapsed().as_secs_f64() * 1e3);
-            }
-            Ok(())
-        })();
-        if let Err(e) = r {
-            let err = c.abort();
-            return Err(format!("bench b={b}: {e}\n{err}"));
-        }
-        let wall = t_all.elapsed().as_secs_f64() * 1e3 / reps as f64;
-        let stats = c.quit()?;
-        let unmasked: usize = (0..b).map(|i| {
-            let (mut k, mut n) = (parents[i], 1usize);
-            while k != ops::TREE_ROOT {
-                n += 1;
-                k = parents[k as usize];
-            }
-            cached + n
-        }).sum::<usize>() * nq;
-        let per: Vec<String> = op_ms.iter().map(|(k, ms)| format!("\"{k}\":{:.2}", ms / reps as f64)).collect();
-        println!("bench {model} b={b:>3} tree={} norm={norm}: {wall:.1} ms per layer ({}), exp entries {unmasked}", if b == 1 { "single" } else { &tree }, per.join(", "));
-        rows_json.push(format!("{{\"b\":{b},\"parents\":[{}],\"layer_wall_ms\":{wall:.2},\"client_ms\":{{{}}},\"exp_entries\":{unmasked},\"custodians\":[{}]}}", parents.iter().map(|p| if *p == ops::TREE_ROOT { "-1".to_string() } else { p.to_string() }).collect::<Vec<_>>().join(","), per.join(","), stats.join(",")));
-    }
-    if let Some(p) = arg(args, "--json") {
-        let json = format!("{{\"benchmark\":\"dark_custodiand_bench\",\"model\":\"{model}\",\"shape\":{{\"d\":{d},\"q_heads\":{nq},\"kv_heads\":{nkv},\"head_dim\":{hd},\"mlp\":{im}}},\"cached\":{cached},\"tree\":\"{tree}\",\"norm\":\"{norm}\",\"reps\":{reps},\"threads_per_process\":{threads},\"rows\":[{}]}}\n", rows_json.join(","));
-        std::fs::write(&p, json).map_err(|e| e.to_string())?;
-    }
-    Ok(())
-}
-
-/// GEGLU's absolute error budget: SWIGLU's, with the GELU table's two-window sup error (`--tables`) in place of SiLU's.
-const GEGLU_TOL: f64 = 5.3e-2;
-
 fn selftest_main(args: &[String]) -> Result<(), String> {
     let threads: usize = arg(args, "--threads").map(|s| s.parse().unwrap()).unwrap_or(2);
     let json_path = arg(args, "--json").map(PathBuf::from);
@@ -747,21 +509,12 @@ fn selftest_main(args: &[String]) -> Result<(), String> {
     // 2^-20 encoding of x' behind the sum of squares, on outputs up to sqrt(5120) = 71.6 (the sparse row): 1.5e-4;
     // outputs of O(1) see about 1e-6. SOFT_MAX: exp table and its rounding (2e-6 relative), 1/sum at
     // 2^-23 (relative 2.4e-7) on probabilities <= 1: 2.5e-6.
-    // RMS_SCALE: the client's product x' s' in f64 adds no rounding, so RMS_NORM's budget holds. GEGLU: SWIGLU's budget
-    // with the GELU table's sup error (`--tables`) in place of SiLU's. SOFT_MAX_TREE: SOFT_MAX's.
-    let tol = [("rms_norm", 1.5e-4), ("rms_scale", 1.5e-4), ("silu", 2.05e-4), ("swiglu", 5.3e-2), ("geglu", GEGLU_TOL), ("soft_max", 2.5e-6), ("soft_max_tree", 2.5e-6)];
-    let sel: Vec<String> = match arg(args, "--ops") {
-        Some(v) => v.split(',').map(String::from).collect(),
-        None => tol.iter().map(|t| t.0.to_string()).collect(),
-    };
-    if let Some(bad) = sel.iter().find(|n| !tol.iter().any(|t| t.0 == n.as_str())) {
-        return Err(format!("--ops: unknown op {bad}"));
-    }
+    let tol = [("rms_norm", 1.5e-4), ("silu", 2.05e-4), ("swiglu", 5.3e-2), ("soft_max", 2.5e-6)];
     // (RMS_NORM: the sum of squares from a 2^-20 copy of x' and one carry give relative 2^-19 on the sparse row's
     // sqrt(d) = 71.6 output, 1.4e-4, the bound above; dense rows see about 1e-6.)
     let t = Instant::now();
     let mut c = Client::start(threads, &[])?;
-    let res = match run_ops(&mut c, 7, &sel) {
+    let res = match run_ops(&mut c, 7) {
         Ok(r) => r.0,
         Err(e) => {
             let err = c.abort();
@@ -812,7 +565,7 @@ fn selftest_main(args: &[String]) -> Result<(), String> {
         // budget: > 1 means the accepted output is wrong beyond anything an honest run produces)
         let run = |extra: Vec<(usize, Vec<String>)>| -> (bool, bool, bool, f64) {
             let Ok(mut c) = Client::start(threads, &extra) else { return (false, false, false, f64::NAN) };
-            match run_ops(&mut c, 11, &sel) {
+            match run_ops(&mut c, 11) {
                 Ok((res, _)) => {
                     let st = c.quit().unwrap_or_default();
                     let ratio = res.iter().map(|(n, e, _)| e / tol.iter().find(|t| t.0 == *n).unwrap().1).fold(0f64, f64::max);
@@ -868,8 +621,6 @@ fn main() {
             let t = VecSplineTable::from_fn(k, f, deg, ob, -64.0, 128.0, ops::silu);
             println!("silu [-64, 64) k_bits {k:>2} frac {f} degree {deg} Q{ob}: sup err {:.3e}", t.sup_error(ops::silu));
         }
-        let t = ops::gelu_table();
-        println!("gelu [-64, 64) k_bits 9 frac 15 degree 2 Q46 (GEGLU's table): sup err {:.3e}", t.sup_error(ops::gelu_tanh));
         for (k, f, deg, ob) in [(11usize, 13usize, 2usize, 46u32), (8, 16, 3, 52), (7, 17, 3, 54)] {
             let t = VecSplineTable::from_fn(k, f, deg, ob, -63.0, 64.0, f64::exp);
             println!("exp  [-63, 1)  k_bits {k:>2} frac {f} degree {deg} Q{ob}: sup err {:.3e}", t.sup_error(f64::exp));
@@ -877,10 +628,8 @@ fn main() {
         Ok(())
     } else if args.iter().any(|a| a == "--selftest") {
         selftest_main(&args)
-    } else if args.iter().any(|a| a == "--bench") {
-        bench_main(&args)
     } else {
-        Err("usage: dark_custodiand --custodian I --dir D [--threads N] | --selftest [--threads N] [--ops LIST] [--json PATH] | --bench gemma3-270m|gemma3-12b [--b 1,8,64] [--cached T] [--tree chain|tree:W] [--norm full|deferred] [--reps N] [--json PATH]".into())
+        Err("usage: dark_custodiand --custodian I --dir D [--threads N] | --selftest [--threads N] [--json PATH]".into())
     };
     if let Err(e) = r {
         eprintln!("dark_custodiand: {e}");
