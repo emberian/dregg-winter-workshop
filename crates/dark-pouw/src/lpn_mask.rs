@@ -29,10 +29,11 @@
 //!   shares it holds. `X'` minus its own mask is masked by the other two custodians' masks.
 //! * Integrity against a malicious miner: [`LPN_PROBES`] secret probes, at most `p^-4 < 2^-123` per accepted
 //!   wrong product (`lpn_settlement_sound` and `lpn_wrong_output_rare` in `lean/Hfhss/LpnMask.lean`). The bound is
-//!   for a product fixed before the probes are used; a key that rejects once is retired
-//!   ([`LpnReject::Retired`]), so a miner cannot learn the probes from repeated rejections. The custodians are
-//!   trusted to follow the protocol for integrity (no MACs on the shares, as in the hook's 3-party combine); privacy
-//!   holds against one deviating custodian.
+//!   for a product fixed before the probes are used. A key that rejects once is retired ([`LpnReject::Retired`])
+//!   and settlements under one key are serialized, so the miner gets one wrong attempt per key and the chance that
+//!   any wrong product is ever accepted is at most `p^-4` per key generated. Integrity is against the miner alone:
+//!   the custodians hold `r` (a custodian that hands `r` or `W r` to the miner lets it forge), and their shares carry
+//!   no MACs, as in the hook's 3-party combine. Privacy holds against the miner plus one deviating custodian.
 //!
 //! ## Parameters
 //! `n1 = 1024`; `t` is the least weight for which every dual word of `L^T` that plausibly exists misses the noise
@@ -60,8 +61,7 @@ use crate::limb_gemm::gemm_at_w;
 use crate::par::{par_chunks_mut, par_map};
 use crate::proof_freivalds::weight_digest_i8;
 use crate::xof::{ds, BatchCounter, Digest, SeedSource, Ts};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// `M31 = 2^31 - 1`.
 pub const P31: u64 = (1 << 31) - 1;
@@ -112,6 +112,7 @@ impl LpnParams {
     /// `log2 q(m) = log2 (C(K - m, t) / C(K, t)) = sum_{i < m} log2 ((K - t - i) / (K - i))`: the probability that an
     /// exact-weight-`t` error misses a fixed `m`-set, the advantage of one dual check with a weight-`m` word.
     pub fn miss_log2(&self, m: usize) -> f64 {
+        assert!(m + self.t < self.k, "miss_log2 needs m + t < K");
         let (k, t) = (self.k as f64, self.t as f64);
         (0..m).map(|i| ((k - t - i as f64) / (k - i as f64)).log2()).sum()
     }
@@ -205,6 +206,8 @@ pub enum LpnReject {
     Parties,
     /// The settlement does not contain this correction's own message (another batch).
     Batch,
+    /// The hint was built under a different public `L` (seed or parameters) than the one used to mask.
+    Public,
 }
 
 /// The weight `W` and `L^T W mod p` (`n1 x N`). Corrections and settlement keys are built from this one object,
@@ -213,6 +216,9 @@ pub struct LpnWeightHint {
     pub w: Arc<IntWeight>,
     ltw: Vec<i32>,
     pub w_digest: Digest,
+    /// The `L` this hint's `L^T W` was computed under.
+    pub l_seed: Digest,
+    pub params: LpnParams,
 }
 
 impl LpnWeightHint {
@@ -233,7 +239,7 @@ impl LpnWeightHint {
         let c: Vec<i64> = gemm_at_w(&l, n1, k, &w.w, n);
         let ltw = c.into_iter().map(|v| red31_i64(v) as i32).collect();
         let w_digest = weight_digest_i8(&w.w, k, n);
-        Ok(Self { w, ltw, w_digest })
+        Ok(Self { w, ltw, w_digest, l_seed: pubm.seed, params: pubm.params })
     }
 
     pub fn bytes(&self) -> usize {
@@ -330,8 +336,12 @@ impl LpnCustodian {
     }
 
     /// `M_c = H_c L^T + S_c` (`T x K`) and `C_c = H_c (L^T W) + S_c W` (`T x N`) for the next batch, with `W` the
-    /// hint's own weight.
-    pub fn offline(&self, pubm: &LpnPublic, hint: &LpnWeightHint, t_tok: usize) -> LpnOfflineShare {
+    /// hint's own weight. Refuses a hint computed under another `L`: its `L^T W` would not cancel `H_c L^T` and the
+    /// output would be wrong, which no probe sees (the probes involve only `W`).
+    pub fn offline(&self, pubm: &LpnPublic, hint: &LpnWeightHint, t_tok: usize) -> Result<LpnOfflineShare, LpnReject> {
+        if hint.l_seed != pubm.seed || hint.params != pubm.params {
+            return Err(LpnReject::Public);
+        }
         let LpnParams { k, n1, t } = pubm.params;
         let w = &*hint.w;
         assert_eq!(w.k, k);
@@ -377,12 +387,12 @@ impl LpnCustodian {
                 *dst = add31(*dst, red31_i64(a));
             }
         }
-        LpnOfflineShare {
+        Ok(LpnOfflineShare {
             party: self.party, batch, t_tok, k, n,
             mask: mask.into_iter().map(|v| v as u32).collect(),
             corr: corr.into_iter().map(|v| v as u32).collect(),
             w_digest: hint.w_digest,
-        }
+        })
     }
 }
 
@@ -450,14 +460,15 @@ pub struct ProbePartial {
 }
 
 /// Secret probes `r_l in F_p^N` and `W r_l` (`K` entries each), held by the custodians, never by the miner. Retired
-/// after its first rejection.
+/// after its first rejection; settlements under one key run one at a time, so no second product is checked while a
+/// rejection is pending.
 pub struct LpnSettleKey {
     pub k: usize,
     pub n: usize,
     pub w_digest: Digest,
     r: Vec<Vec<u32>>,
     wr: Vec<Vec<u32>>,
-    retired: AtomicBool,
+    retired: Mutex<bool>,
 }
 
 impl LpnSettleKey {
@@ -489,7 +500,7 @@ impl LpnSettleKey {
             .iter()
             .map(|rl| par_map(k, |kk| red31_i64(w.w[kk * n..(kk + 1) * n].iter().zip(rl).map(|(&wv, &rv)| wv as i64 * rv as i64).sum()) as u32))
             .collect();
-        Self { k, n, w_digest: hint.w_digest, r, wr, retired: AtomicBool::new(false) }
+        Self { k, n, w_digest: hint.w_digest, r, wr, retired: Mutex::new(false) }
     }
 
     /// Custodian `m.party`'s partials from its own message.
@@ -512,7 +523,8 @@ impl LpnSettleKey {
     /// Accepts `Y` iff `Y r_l = sum_c partial_c[l] mod p` for every row and probe, with one partial from each custodian
     /// `0, 1, 2` in order. A failed probe retires the key.
     pub fn settle(&self, partials: [&ProbePartial; 3], y: Vec<u32>, t_tok: usize) -> Result<SettledLpn, LpnReject> {
-        if self.retired.load(Ordering::SeqCst) {
+        let mut retired = self.retired.lock().expect("settle key lock poisoned");
+        if *retired {
             return Err(LpnReject::Retired);
         }
         let n = self.n;
@@ -537,7 +549,7 @@ impl LpnSettleKey {
             None
         });
         if let Some((row, probe)) = bad.into_iter().enumerate().find_map(|(i, b)| b.map(|l| (i, l))) {
-            self.retired.store(true, Ordering::SeqCst);
+            *retired = true;
             return Err(LpnReject::Probe { row, probe });
         }
         let batches = [partials[0].batch, partials[1].batch, partials[2].batch];
@@ -613,7 +625,7 @@ mod tests {
         let cust: Vec<LpnCustodian> = (0..3).map(|c| LpnCustodian::new(c, seeds)).collect();
         let xs = share_input(x, seeds);
         let (msgs, corr): (Vec<MaskedMsg>, Vec<LpnCorrection>) =
-            cust.iter().zip(&xs).map(|(c, xc)| c.offline(&pubm, &hint, t_tok).mask(xc)).unzip();
+            cust.iter().zip(&xs).map(|(c, xc)| c.offline(&pubm, &hint, t_tok).unwrap().mask(xc)).unzip();
         let msgs: [MaskedMsg; 3] = msgs.try_into().ok().unwrap();
         let y = miner_product([&msgs[0].data, &msgs[1].data, &msgs[2].data], t_tok, &hint.w);
         Run { hint, msgs, y, corr }
@@ -711,6 +723,20 @@ mod tests {
         assert!(matches!(LpnWeightHint::precompute(&pubm, big), Err(LpnReject::OutputRange { .. })));
     }
 
+    /// Tooth (binding to `L`): a hint built under seed A is refused by custodians masking under seed B with the same
+    /// parameters. Without the check (the hint's `L_A^T W` against masks `H L_B^T`), the probes, which involve only
+    /// `W`, accept and the output is off by `sum_c H_c (L_B - L_A)^T W`.
+    #[test]
+    fn offline_refuses_hint_of_another_l() {
+        let (k, n, t_tok) = (256, 32, 1);
+        let params = LpnParams { k, n1: 32, t: 24 };
+        let (pub_a, pub_b) = (LpnPublic::generate(params, &[1u8; 32]), LpnPublic::generate(params, &[2u8; 32]));
+        let hint_a = LpnWeightHint::precompute(&pub_a, toy_weight(k, n, 13)).unwrap();
+        let c = LpnCustodian::new(0, &SeedSource::FixedForBenchmark(b"lpn-l-binding"));
+        assert_eq!(c.offline(&pub_b, &hint_a, t_tok).err(), Some(LpnReject::Public));
+        assert!(c.offline(&pub_a, &hint_a, t_tok).is_ok());
+    }
+
     /// Tooth (binding): a correction of batch 1 refuses the settlement of batch 0 (same shapes, same weight), which
     /// would otherwise subtract the wrong `C` from the wrong `Y`.
     #[test]
@@ -725,7 +751,7 @@ mod tests {
         let call = || {
             let xs = share_input(&x, &seeds);
             let (msgs, corr): (Vec<MaskedMsg>, Vec<LpnCorrection>) =
-                cust.iter().zip(&xs).map(|(c, xc)| c.offline(&pubm, &hint, t_tok).mask(xc)).unzip();
+                cust.iter().zip(&xs).map(|(c, xc)| c.offline(&pubm, &hint, t_tok).unwrap().mask(xc)).unzip();
             let msgs: [MaskedMsg; 3] = msgs.try_into().ok().unwrap();
             let y = miner_product([&msgs[0].data, &msgs[1].data, &msgs[2].data], t_tok, &hint.w);
             (settle(&key, &msgs, y, t_tok).unwrap(), corr)
@@ -750,8 +776,8 @@ mod tests {
             let p = LpnParams { k, n1: N1, t };
             assert!(p.miss_log2(m) <= -DUAL_BITS);
             assert!(LpnParams { t: t - 1, ..p }.miss_log2(m) > -DUAL_BITS);
-            // The free weight-`(n1 + 1)` words are far below the bound at these `t`.
-            assert!(p.miss_log2(N1 + 1) < -140.0);
+            // The free weight-`(n1 + 1)` words are far below the bound at these `t` (`deployed_free_words_ok`).
+            assert!(p.miss_log2(N1 + 1) < -148.0);
         }
         let py = include_str!("../../../spikes/lpn_mask_estimate.py");
         assert!(py.contains("DEPLOYED = [(5120, 1024, 913, 437), (6144, 1024, 905, 539), (17408, 1024, 864, 1681)]"));
@@ -798,7 +824,7 @@ mod tests {
         let pubm = LpnPublic::generate(params, &[3u8; 32]);
         let hint = LpnWeightHint::precompute(&pubm, toy_weight(params.k, 128, 11)).unwrap();
         let c = LpnCustodian::new(1, &SeedSource::FixedForBenchmark(seed));
-        let off = c.offline(&pubm, &hint, rows);
+        let off = c.offline(&pubm, &hint, rows).unwrap();
         let (msg, _) = off.mask(&vec![0u32; rows * params.k]); // known plaintext `X = 0`: the message is the mask
         (pubm, msg.data.chunks(params.k).map(|r| r.iter().map(|&v| v as u64).collect()).collect())
     }
@@ -924,8 +950,8 @@ mod tests {
         let hint = LpnWeightHint::precompute(&pubm, toy_weight(256, 32, 6)).unwrap();
         let c = LpnCustodian::new(0, &SeedSource::FixedForBenchmark(b"lpn-fresh"));
         let x = vec![0u32; 256];
-        let (m1, _) = c.offline(&pubm, &hint, 1).mask(&x);
-        let (m2, _) = c.offline(&pubm, &hint, 1).mask(&x);
+        let (m1, _) = c.offline(&pubm, &hint, 1).unwrap().mask(&x);
+        let (m2, _) = c.offline(&pubm, &hint, 1).unwrap().mask(&x);
         assert_eq!((m1.batch, m2.batch), (0, 1));
         assert!(m1.data.iter().zip(&m2.data).filter(|(a, b)| a == b).count() <= 1);
     }

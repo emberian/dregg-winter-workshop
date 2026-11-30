@@ -21,9 +21,9 @@ masking term, and this lane built it: `crates/dark-pouw/src/lpn_mask.rs`. On the
 thread count as the shipped five-plane Matrix-LWE path (section 4):
 
 * the miner's work is 4.8-6.4x smaller (one `i32 x i8 -> i64` GEMM against five residue planes plus a lift GEMM);
-* online latency without settlement is 6-9x smaller, because all custodian work is input-independent and moves
+* online latency without settlement is 6-10x smaller, because all custodian work is input-independent and moves
   offline;
-* total work, offline included, is 2.3-3.2x smaller;
+* total work, offline included, is 2.3-3.3x smaller;
 * the output is exact, with no `Delta`, no joint rounding, no decryption-failure budget and no `2^16`-row sample
   cap.
 
@@ -55,9 +55,14 @@ centered lift returns the integer product.
 * Custodian: a uniform input share, its own mask material, and `Y`. `Y` gives `X'` when `W` is injective, and `X'`
   is still masked by the other two custodians' masks.
 * Client: `X W`.
-* Integrity: against a malicious miner it is `p^-4` per product. A key retires after its first rejection, so the
-  count is non-adaptive, as the Lean statement assumes. Custodians are trusted for integrity: there are no MACs on
-  the shares, the same level as the hook's 3-party combine.
+* Integrity: against a malicious miner it is `p^-4` per product. A key retires after its first rejection and its
+  settlements run one at a time, so the miner gets one wrong attempt per key (at most `p^-4` per key generated), and
+  the count is non-adaptive, as the Lean statement assumes. Integrity is against the miner alone: the custodians
+  hold the probes, so one that leaks `r` or `W r` lets the miner forge, and the shares carry no MACs, the same level
+  as the hook's 3-party combine.
+* Binding: the hint owns its weight and records the `L` it was computed under. Custodians refuse a hint from
+  another `L`, because the probes involve only `W` and would not see the wrong correction (tooth
+  `offline_refuses_hint_of_another_l`).
 
 **Parameters, and the review finding that changed them.**
 * `n1 = 1024`. Any `n1 + 1` columns of `L^T` give a dual word `v` for free, and `v . X'` vanishes with probability
@@ -68,20 +73,20 @@ centered lift returns the integer product.
   lighter words, which left `2^-115` to `2^-119` per check.
 * `t` is now sized at the floor `m*`, below which the expected number of dual words is at most `2^-40` (`m* = 913,
   905, 864` at `K = 5120, 6144, 17408`), treating the light words as free to find. That gives `t = 437, 539, 1681`
-  and `q(m*) <= 2^-130`; the free weight-`n1 + 1` words sit at `2^-148` to `2^-155`.
+  and `q(m*) <= 2^-130`; the free weight-`n1 + 1` words sit at `2^-148` to `2^-155` (`deployed_free_words_ok`).
 * Lee-Brickell ISD, the best attack in `CryptographicEstimators`' `SDFqEstimator`, costs 178.2 / 179.7 / 187.0 bits
   (`spikes/lpn_mask_estimate.py --estimator`).
 * The assumption is decisional LPN over a large prime field in the few-samples regime. It is a standard assumption
   (VOLE PCGs rest on it), but it has had less cryptanalysis at these sample counts than LWE. Section 5 lists what is
   still unverified.
 
-**Tests** (`cargo test --lib lpn_mask`, 10 tests, all on toy sizes):
+**Tests** (`cargo test --lib lpn_mask`, 11 tests, all on toy sizes):
 
 * exact round trip with `-128` inputs;
 * integrity tooth: `Y + 1` at one entry is rejected and retires the key; with zero probes it is accepted and the
   client's output is wrong at exactly that entry;
 * partials out of order are refused;
-* a correction for another weight is refused;
+* a correction for another weight is refused, and so is a hint built under another `L`;
 * a wrapping column whose cached norm claims 1 is refused (the first version read the cache and accepted it);
 * a correction refuses another batch's settlement.
 
@@ -153,7 +158,7 @@ would pay a similar pass for public settlement. The ratios in section 1 therefor
 as shipped, the `T = 1` online gap is 314 vs 9 ms for `gate|up`.
 
 One-time costs per weight: Mlwe5 keygen, hints and planes take 6.7 s with 856 MB of hints for `gate|up`. LPN's
-`L^T W` takes 1.9 s and 143 MB (public, so the miner or anyone can compute it). Wire bytes: Mlwe5 sends `5 T K`
+`L^T W` takes 1.9 s and 143 MB (public, so the miner or anyone can compute it). Wire bytes: Mlwe5 sends `40 + 5 T K`
 to the miner and gets `9 T N` back. LPN sends `3 * 4 T K` (or `4 T K` aggregated at one custodian, plus `8 T K`
 between custodians) and gets `4 T N` back.
 

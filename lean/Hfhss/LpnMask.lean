@@ -24,7 +24,7 @@ Results:
    that accept number at most `p^(4N) / p^4`.
 4. `deployed_dual_ok`: at the deployed `(K, m*, t)`, `prod_{i < m*} (K - t - i) * 2^130 <= prod_{i < m*} (K - i)`, and
    `t - 1` does not satisfy it (`deployed_t_minimal`), as `LpnParams::deployed` and `spikes/lpn_mask_estimate.py`
-   compute; `deployed_free_words_ok` gives `2^-140` for the free weight-`(n1 + 1)` words. The left-hand ratio is the
+   compute; `deployed_free_words_ok` gives `2^-148`, `2^-149`, `2^-155` for the free weight-`(n1 + 1)` words. The left-hand ratio is the
    probability that an exact-weight-`t` error misses a fixed `m`-set (`C(K - m, t) / C(K, t)`); that identity is not
    mechanized here, and neither is the first-moment count that places the dual-weight floor `m*`. The Rust test
    `dual_distinguisher_rate_matches_miss_log2` measures the rate at small size.
@@ -276,9 +276,9 @@ theorem deployed_dual_ok :
   ⟨rfl, rfl, rfl⟩
 
 set_option maxRecDepth 100000 in
-/-- The free weight-`(n1 + 1)` words at the deployed `t`: `2^-140`. -/
+/-- The free weight-`(n1 + 1)` words at the deployed `t`: `2^-148`, `2^-149`, `2^-155`. -/
 theorem deployed_free_words_ok :
-    dualOk 5120 1025 437 140 = true ∧ dualOk 6144 1025 539 140 = true ∧ dualOk 17408 1025 1681 140 = true :=
+    dualOk 5120 1025 437 148 = true ∧ dualOk 6144 1025 539 149 = true ∧ dualOk 17408 1025 1681 155 = true :=
   ⟨rfl, rfl, rfl⟩
 
 set_option maxRecDepth 100000 in
