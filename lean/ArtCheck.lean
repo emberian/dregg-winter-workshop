@@ -1,6 +1,7 @@
 import PanZk.OpenTheory.Check
 import PanZk.OpenTheory.Link
 import PanZk.HolMeta.LinkCheck
+import PanZk.HolMeta.BoolDefsTrue
 
 open PanZk.OpenTheory
 
@@ -151,6 +152,13 @@ def main (args : List String) : IO UInt32 := do
           let k := key a
           if acc.any (same k) then acc else k :: acc) ([] : List (List Term × Term))
         IO.println s!"VLINK verified: definitions={L.length} open={U.length} distinct={distinct.length}"
+        if PanZk.HolMeta.baseOpenB L U then
+          IO.println "BASE every open axiom is one of bool_defs' axioms: linked_bool applies, so every export holds in the base with no hypothesis"
+        else
+          let off := U.filter fun a => !(a.hyps.isEmpty &&
+            PanZk.HolMeta.BoolDefs.axioms.any fun b =>
+              PanZk.HolMeta.tmBeq (PanZk.HolMeta.forgetC (PanZk.HolMeta.eraseTm a.concl)) b)
+          IO.println s!"BASE {off.length} open axioms are not among bool_defs' axioms"
         if args.contains "--lean-axioms" then
           let mut out : Array String := #[]
           for (hs, c) in distinct.reverse do
@@ -162,7 +170,10 @@ def main (args : List String) : IO UInt32 := do
             | none =>
               IO.eprintln s!"an open axiom is outside the base fragment: {ppThm { hyps := [], concl := c, axioms := [], defs := [] }}"
               return 1
-          IO.println ("  [" ++ ",\n   ".intercalate out.toList ++ "]")
+          for (src, i) in out.toList.zipIdx do
+            IO.println s!"def ax{i} : Term :=\n  {src}\n"
+          IO.println ("def axioms : List Term :=\n  [" ++
+            ", ".intercalate ((List.range out.size).map fun i => s!"ax{i}") ++ "]")
         if args.contains "--open" then
           for (hs, c) in distinct.reverse do
             IO.println s!"  vopen: {ppThm { hyps := hs, concl := c, axioms := [], defs := [] }}"
