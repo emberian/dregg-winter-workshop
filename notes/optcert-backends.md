@@ -357,8 +357,9 @@ file also holds a game whose penalty sum leaves 64 bits (two penalties of 2^63 �
 computed in `i128`, exact for every game `Polymatrix::new` accepts (n, m ≤ 2^16), so the Rust
 check is Lean's `Int` check there too.
 
-**Negative tests** (23 tests, `cargo test -p dsig-dark-coord --lib optcert::cce`, all pass on a shared build
-box). Each one rejects a specific mutation:
+**Negative tests** (27 tests, `cargo test -p dsig-dark-coord --lib optcert::cce`, all pass on a shared build
+box at 3ad0d76; verdicts compare against `ref_is_cce` / `ref_is_ce`, which evaluate the joint utility
+in `BigInt` by their own loops). Each one rejects a specific mutation:
 - `check_cce_rejects_mu_with_one_profile_dropped`
 - `check_cce_rejects_one_unit_moved_onto_a_profile_where_a_deviation_pays`
 - `check_cce_rejects_zero_total_weights`: every row reads 0 ≤ 0, so only the total rejects it.
@@ -369,6 +370,11 @@ box). Each one rejects a specific mutation:
   against agent j+1 instead of j changes some verdict relative to `IsCce` evaluated on `util` at
   the deviated profile, while the real check agrees on every weighting.
 - `check_ce_tells_apart_a_cce_that_is_not_a_ce`: rock–paper–scissors on the diagonal.
+- `check_cce_rejects_a_deviation_whose_gain_overflows_i64`: two penalties of 2^63 − 1, which an
+  `i64` sum wraps into an accepted non-CCE.
+- `margin_lp_refuses_a_positive_margin_on_a_row_zero_over_the_pool`.
+- The Lean side: with either guard flipped (the CCE fixture's or the overflow game's), elaborating
+  the fixture file fails.
 
 **Mediator.** `Mediator::new` refuses a μ that fails the check. In CCE mode every party must
 `commit` (Follow or Fixed(a')) before `recommend`, because CCE obedience is ex ante. In CE mode
