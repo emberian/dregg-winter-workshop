@@ -388,11 +388,12 @@ impl Party {
             }
             (y, bits)
         };
+        // `b^2 = b` for every dealt bit, with a power tuple from `d + 2` (not the bit dealer). The residual is
+        // `(b^2 - b) + (alpha_2 - alpha^2)`: a wrong tuple aborts whatever `b` is, a non-bit from the dealer aborts
+        // whatever the honest tuple is, and `b` never depends on `x` (`bit_check_residual`). The weakened checker
+        // (`--weaken bits`) computes the residual but does not test it.
+        self.poly_check_if(&bits, &[0, 1], (d + 2) % 3, false, "bit_tuple", self.checks.bits);
         if self.checks.bits {
-            // `b^2 = b` for every dealt bit, with a power tuple from `d + 2` (not the bit dealer). The residual is
-            // `(b^2 - b) + (alpha_2 - alpha^2)`: a wrong tuple aborts whatever `b` is, a non-bit aborts whatever the tuple
-            // dealer does unless it guesses the dealer's error, and `b` never depends on `x` (`bit_check_residual`).
-            self.poly_check(&bits, &[0, 1], (d + 2) % 3, false, "bit_tuple");
             self.bit_checked += n as u64;
         }
         y
@@ -407,13 +408,12 @@ impl Party {
         let y1 = if self.trunc_dual {
             let y1 = self.trunc_lin(x, vb, s, half, d1, true);
             let y2 = self.trunc_lin(x, vb, s, half, (d1 + 1) % 3, false);
-            if self.checks.dual {
-                // Dealer `d + 2` is neither truncation dealer: if it is corrupt, both runs are honest and `delta` is in
-                // `{-1, 0, 1}` whatever the data, so a bad tuple can only cause an abort; no sacrifice is needed.
-                // A corrupt truncation dealer, however, can make this abort depend on the data (`floor_bias`).
-                let delta = Au { v: vsub(&y1.v, &y2.v), m: vsub(&y1.m, &y2.m) };
-                self.poly_check(&delta, &[-1, 0, 1], (d1 + 2) % 3, false, "cube_tuple");
-            }
+            // Dealer `d + 2` is neither truncation dealer: if it is corrupt, both runs are honest and `delta` is in
+            // `{-1, 0, 1}` whatever the data, so a bad tuple can only cause an abort; no sacrifice is needed.
+            // A corrupt truncation dealer, however, can make this abort depend on the data (`floor_bias`). The
+            // weakened checker (`--weaken dual`) computes the residual but does not test it.
+            let delta = Au { v: vsub(&y1.v, &y2.v), m: vsub(&y1.m, &y2.m) };
+            self.poly_check_if(&delta, &[-1, 0, 1], (d1 + 2) % 3, false, "cube_tuple", self.checks.dual);
             y1
         } else {
             self.trunc_x(x, vb, s, half, d1, true)
@@ -430,8 +430,13 @@ impl Party {
 
     /// `prod_r (x - r) = 0` for every entry of `x` (any sharing), as a MAC-only zero test of [`Party::poly_core`].
     pub(super) fn poly_check(&mut self, x: &Au, roots: &[i64], dealer: usize, sacrifice: bool, tclass: &str) {
+        self.poly_check_if(x, roots, dealer, sacrifice, tclass, true);
+    }
+
+    /// [`Party::poly_check`] whose zero test is recorded only if `test` (the weakened checker runs the same protocol).
+    fn poly_check_if(&mut self, x: &Au, roots: &[i64], dealer: usize, sacrifice: bool, tclass: &str, test: bool) {
         let y = self.poly_core(x, &root_poly(roots), dealer, sacrifice, tclass);
-        if self.id != dealer {
+        if test && self.id != dealer {
             self.record_test(dealer, &y.m);
         }
     }
@@ -673,12 +678,9 @@ impl Party {
         // Neither run is `primary`: the suite's value-truncation deviations never land inside a range check.
         let y1 = self.trunc_lin(x, vb, s, false, d1, false);
         let y2 = self.trunc_lin(x, vb, s, false, (d1 + 1) % 3, false);
-        if self.checks.dual {
-            // Dealer `d + 2` is neither truncation dealer: if it is corrupt, both runs are honest and `delta` is in
-            // `{-1, 0, 1}` whatever the data, so a bad tuple can only cause an abort; no sacrifice is needed.
-            let delta = Au { v: vsub(&y1.v, &y2.v), m: vsub(&y1.m, &y2.m) };
-            self.poly_check(&delta, &[-1, 0, 1], (d1 + 2) % 3, false, "cube_tuple");
-        }
+        // As in [`Party::trunc_v`]'s old construction.
+        let delta = Au { v: vsub(&y1.v, &y2.v), m: vsub(&y1.m, &y2.m) };
+        self.poly_check_if(&delta, &[-1, 0, 1], (d1 + 2) % 3, false, "cube_tuple", self.checks.dual);
         y1
     }
 
@@ -1077,6 +1079,9 @@ mod tests {
         let tu = run_trials("new-tuple", Cfg { dual: false, range: false, bits: true, tamper: Some(("bit_tuple", 2)), vb: VB, s: S, half: false }, &xs, N);
         report("new bit_tuple (bad alpha^2 from the check dealer)", &tu);
         assert_eq!((rate(&tu[0]), rate(&tu[1])), (1.0, 1.0));
+        let tuw = run_trials("new-tuple-weak", Cfg { dual: false, range: false, bits: false, tamper: Some(("bit_tuple", 2)), vb: VB, s: S, half: false }, &xs, N / 3);
+        report("new bit_tuple, bit check off", &tuw);
+        assert_eq!((rate(&tuw[0]), rate(&tuw[1])), (0.0, 0.0), "the bit_tuple abort comes from the bit check");
         let fl = run_trials("new-flip", Cfg { dual: false, range: false, bits: true, tamper: Some(("bit_flip", 0)), vb: VB, s: S, half: false }, &xs, N);
         report("new bit_flip (a valid other mask)", &fl);
         assert_eq!((rate(&fl[0]), rate(&fl[1])), (0.0, 0.0));
