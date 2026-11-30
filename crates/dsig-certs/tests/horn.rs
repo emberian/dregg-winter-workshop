@@ -18,7 +18,7 @@
 
 use dsig_certs::datalog::{DatalogCircuit, DatalogVerifyError, Fact, PROTOCOL, Program, Term};
 use dsig_certs::datalog::{Atom, Rule};
-use dsig_certs::horn::{Game, ParityCertificate, CfgCertificate, CtlCertificate, ENode, EgraphCertificate, Kripke, NuCtlCertificate, build_gfp_witness, greatest_model, load};
+use dsig_certs::horn::{Dpa, Game, Nba, ParityCertificate, dpa_product, nba_product, CfgCertificate, CtlCertificate, ENode, EgraphCertificate, Kripke, NuCtlCertificate, build_gfp_witness, greatest_model, load};
 use dsig_field::rng::XofRng;
 use dsig_field::{Fp, Transcript};
 use dsig_piop::zk::prove_zk;
@@ -599,4 +599,51 @@ fn statements_refuse_ids_outside_the_game() {
     let mut m = nu_world();
     m.succs[3] = vec![7];
     assert!(nu.statement(&m, NU_ROOT, 0).is_err(), "successor 7 of a 4-world structure");
+}
+
+/// "Letter 0 recurs" (`Dsig.Horn.Omega.gf0`): the state is the last letter read.
+fn gf0() -> Dpa {
+    Dpa { init: 0, step: vec![vec![0, 1], vec![0, 1]], prio: vec![2, 1] }
+}
+
+#[test]
+fn ltl_all_paths_through_a_parity_automaton() {
+    let cert = ParityCertificate::d1();
+    let letters = [0u64, 1];
+    // 0 <-> 1: every path alternates, so letter 0 recurs on all of them
+    let alt = dpa_product(&[vec![1], vec![0]], &letters, &gf0()).unwrap();
+    assert!(eve_region(&alt)[0]);
+    let t = Instant::now();
+    let proof = cert.prove(&alt, 3, 0, &mut rng()).expect("A GF 0 holds");
+    let tp = t.elapsed();
+    let t = Instant::now();
+    cert.verify(&alt, 3, 0, &proof).expect("verifies");
+    report("ltl A GF0 (alternating)", cert.statement(&alt, 3, 0).unwrap().0.len(), tp, t.elapsed(), proof.to_bytes().len());
+    // forkLoop: 0 -> 0, 1 and 1 -> 1; the path 0 1 1 1 … never sees 0 again
+    let fork = dpa_product(&[vec![0, 1], vec![1]], &letters, &gf0()).unwrap();
+    assert!(!eve_region(&fork)[0], "Zielonka: Adam escapes to 1");
+    let (edb, goal) = cert.statement(&fork, 3, 0).unwrap();
+    assert!(build_gfp_witness(cert.circuit().program(), &edb, &goal).is_err(), "A GF 0 fails on forkLoop");
+    assert_proof_rejected(cert.verify(&fork, 3, 0, &proof), "transfer to forkLoop");
+}
+
+#[test]
+fn ltl_some_path_through_a_buchi_automaton() {
+    let cert = ParityCertificate::d1();
+    // Büchi automaton for "letter 1 recurs": state 1 (accepting) after reading 1
+    let gf1 = Nba { init: 0, step: vec![vec![vec![0], vec![1]], vec![vec![0], vec![1]]], accepting: vec![false, true] };
+    let letters = [0u64, 1];
+    // forkLoop: the path 0 1 1 1 … satisfies "letter 1 recurs"
+    let fork = nba_product(&[vec![0, 1], vec![1]], &letters, &gf1).unwrap();
+    assert!(eve_region(&fork)[0]);
+    let proof = cert.prove(&fork, 3, 0, &mut rng()).expect("E GF 1 holds");
+    cert.verify(&fork, 3, 0, &proof).expect("verifies");
+    // a self-loop at 0 only: no path sees 1
+    let stay = nba_product(&[vec![0], vec![1]], &letters, &gf1).unwrap();
+    assert!(!eve_region(&stay)[0]);
+    let (edb, goal) = cert.statement(&stay, 3, 0).unwrap();
+    assert!(build_gfp_witness(cert.circuit().program(), &edb, &goal).is_err(), "E GF 1 fails at a 0-loop");
+    // an automaton whose transition leaves its states is refused
+    let bad = Nba { init: 0, step: vec![vec![vec![2], vec![1]], vec![vec![0], vec![1]]], accepting: vec![false, true] };
+    assert!(nba_product(&[vec![0, 1], vec![1]], &letters, &bad).is_err());
 }
