@@ -55,11 +55,18 @@ fn borrow_byte(a: &mut Assignment, nm: &str, j: usize, row: usize) {
 }
 
 #[test]
-fn a_layout_matches_descriptor() {
+fn a_range_table_counts_existing_ec_columns() {
+    // The pinned descriptor's range table has a row per byte and one multiplicity column per
+    // range-checked column of `ec`: the 142 number limbs and 128 carry digits of a row.
     let c = EcdsaCircuit::get_a();
-    assert_eq!(*c.layout(), LAYOUT_A);
     let (_, rng) = c.descriptor().table("rng").expect("rng table");
+    let (_, ec) = c.descriptor().table("ec").expect("ec table");
     assert_eq!(rng.rows(), 256);
+    let counted: Vec<&str> = rng.columns().iter().filter_map(|col| col.name().strip_prefix("m_")).collect();
+    assert_eq!(counted.len(), 270);
+    for k in &counted {
+        assert!(ec.column(k).is_some(), "m_{k} counts no column of ec");
+    }
 }
 
 #[test]
@@ -110,8 +117,7 @@ fn a_rejects_slope_limb_above_byte() {
     assert!(c.resolve_carries(&mut a));
     assert!(c.violations(&a).is_empty(), "{:?}", c.violations(&a));
     assert!(!c.recount_range(&mut a), "lam_l0 is outside the range table");
-    let res = prove_then_verify(c, &qx, &qy, &e, &a, 8);
-    assert!(res.is_err() && !matches!(res, Err(ZkVerifyError::Zerocheck { .. })), "{res:?}");
+    assert_eq!(prove_then_verify(c, &qx, &qy, &e, &a, 8), Err(ZkVerifyError::ChannelBalance));
 }
 
 #[test]
@@ -124,8 +130,7 @@ fn a_rejects_carry_digit_above_byte() {
     borrow_byte(&mut a, &format!("s1_c{k}_"), 0, row);
     assert!(c.violations(&a).is_empty(), "{:?}", c.violations(&a));
     assert!(!c.recount_range(&mut a));
-    let res = prove_then_verify(c, &qx, &qy, &e, &a, 9);
-    assert!(res.is_err() && !matches!(res, Err(ZkVerifyError::Zerocheck { .. })), "{res:?}");
+    assert_eq!(prove_then_verify(c, &qx, &qy, &e, &a, 9), Err(ZkVerifyError::ChannelBalance));
 }
 
 #[test]
@@ -150,6 +155,5 @@ fn a_rejects_ec_key_differing_from_key_table() {
     assert_eq!(a.ec.get("kd", row), Fp::ONE, "row 2 doubles");
     a.ec.set("qx_l0", row, a.ec.get("qx_l0", row) + Fp::ONE);
     assert!(c.violations(&a).is_empty(), "{:?}", c.violations(&a));
-    let res = prove_then_verify(c, &qx, &qy, &e, &a, 11);
-    assert!(res.is_err() && !matches!(res, Err(ZkVerifyError::Zerocheck { .. })), "{res:?}");
+    assert_eq!(prove_then_verify(c, &qx, &qy, &e, &a, 11), Err(ZkVerifyError::ChannelBalance));
 }
