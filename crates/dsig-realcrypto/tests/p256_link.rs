@@ -124,8 +124,11 @@ fn honest_link_on_rfc6979_is_accepted() {
     }
 }
 
+/// A witness whose shared bits differ from the other proof's in one bit cannot reveal the other
+/// proof's MACs: the link binds by the comparison of the revealed MACs, so the flipped witness
+/// verifies only with its own MACs (checked below) and is rejected with the true key's.
 #[test]
-fn flipped_shared_bit_is_rejected() {
+fn one_flipped_shared_bit_cannot_reveal_the_true_macs() {
     // A P-256 side over a key one bit off, revealing the VOLE side's MACs: no `q` in range closes
     // the identity, and the integer halves leave it open.
     for reps in [1, 3] {
