@@ -531,7 +531,7 @@ mod tests {
     /// uses all eight byte planes), with signed group scales.
     #[test]
     fn plane_gemm_at_fp61_is_intproj_gemm() {
-        let (n, k, t) = (37, 2 * dark_pouw::bonsai_ternary_pouw::GROUP, 3);
+        let (n, k, t) = (37, 2 * HADAMARD_BLOCK, 3);
         let mut s = Stream::new(&[5u8; 32], "test/gemm", 0);
         let qint: Vec<i128> = (0..n * k / dark_pouw::bonsai_ternary_pouw::GROUP).map(|_| s.below(1 << 17) as i128 - (1 << 16)).collect();
         let proj = IntProj { codes: (0..n * k).map(|_| s.below(3) as i8 - 1).collect(), q: qint.iter().map(|&v| fp_from_i128(v)).collect(), signs: vec![1; k], n, k };
