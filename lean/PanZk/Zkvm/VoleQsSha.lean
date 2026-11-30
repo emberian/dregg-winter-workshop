@@ -31,7 +31,7 @@ theorem voleqs_sha256_ordered (hin digest : Vector UInt32 8) (claims : List (Lin
     (hacc : ∀ Δ ∈ [x, y, z], Accepts (keys Δ shaCircuit.rows (q0 Δ)) (qstar Δ) Δ χ (constraints shaCircuit claims) at' bt)
     (hχ : (∀ k ∈ constraints shaCircuit claims, k.defect (bits shaCircuit.rows w0) = false) ∨
       bsum χ (fun k => bit (k.defect (bits shaCircuit.rows w0))) 0 (constraints shaCircuit claims) ≠ 0) :
-    ∃ m : Vector UInt32 16, digest = sha256Compress hin m :=
+    digest = sha256Compress hin (blockOf (bits shaCircuit.rows w0)) :=
   voleqs_sha256 shaCircuit_ordered hin digest claims hclaims q0 v0 w0 qstar vstar ustar hfix hcorr hstar χ at' bt
     x y z hxy hxz hyz hacc hχ
 

@@ -55,6 +55,9 @@ use panzk_xorand::{Circuit, Lin};
 use ro::Ro;
 use vole::{Com, HASH_WORDS, Seed, VoleHash, words};
 
+/// The largest grinding parameter [`Params`] accepts.
+pub const MAX_GRIND: u32 = 16;
+
 /// The VOLE parameters: tree `i` has depth `k[i]`, and `sum k = 128 - w_grind`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Params {
@@ -87,9 +90,13 @@ impl Params {
         self.k.iter().sum()
     }
 
+    /// Trees of depth 1 to 16, `n_Delta + w_grind = 128`, and `w_grind <= 16`: the grinding
+    /// costs the honest prover `2^w_grind` hashes on average, and the bound keeps
+    /// `n_Delta >= 112`, so no accepted set has a key space an attacker can enumerate.
     fn check(&self) -> Result<(), VoleError> {
         let ok = !self.k.is_empty()
             && self.k.iter().all(|&k| (1..=16).contains(&k))
+            && self.w_grind <= MAX_GRIND
             && self.n_delta() + self.w_grind as usize == 128;
         ok.then_some(()).ok_or(VoleError::Params)
     }
@@ -493,9 +500,8 @@ struct View {
 fn check_shapes(shape: &Shape, params: &Params, msg1: &Msg1, msg2: &Msg2, openings: &[Opening]) -> Result<(), VoleError> {
     let nw = words(shape.lhat);
     let pad_ok = |x: &[u64], bits: usize| {
-        let mut y = x.to_vec();
-        vole::mask_tail(&mut y, bits);
-        y == x
+        let tail = if bits % 64 == 0 { 0 } else { x.get(bits / 64).map_or(0, |w| w >> (bits % 64)) };
+        tail == 0 && x.iter().skip(bits.div_ceil(64)).all(|&w| w == 0)
     };
     if msg1.corrections.len() + 1 != params.tau() || msg1.corrections.iter().any(|c| c.len() != nw || !pad_ok(c, shape.lhat)) {
         return Err(VoleError::Shape("corrections"));
@@ -681,7 +687,7 @@ pub fn prove(inst: Instance<'_>, params: &Params, w: Vec<bool>, seed: [u8; 32]) 
 #[doc(hidden)]
 pub fn prove_with(inst: Instance<'_>, params: &Params, w: Vec<bool>, seed: [u8; 32], masking: Masking) -> Result<Proof, VoleError> {
     let (msg1, st) = commit(inst, params, w, seed, masking)?;
-    let (msg2, msg3, ctr, openings) = finish(&msg1, &st, params);
+    let (msg2, msg3, ctr, openings, _) = finish(&msg1, &st, params)?;
     Ok(Proof { msg1, msg2, msg3, ctr, openings })
 }
 
@@ -689,40 +695,39 @@ pub fn prove_with(inst: Instance<'_>, params: &Params, w: Vec<bool>, seed: [u8; 
 /// transpose), the consistency hash and `d`, the Quicksilver sums, and the grinding with the
 /// openings.
 pub fn prove_timed(inst: Instance<'_>, params: &Params, w: Vec<bool>, seed: [u8; 32]) -> Result<(Proof, [std::time::Duration; 4]), VoleError> {
-    use std::time::Instant;
-    let t0 = Instant::now();
+    let t0 = std::time::Instant::now();
     let (msg1, st) = commit(inst, params, w, seed, Masking::Full)?;
-    let t1 = Instant::now();
-    let c1 = chall1(&st.shape, &msg1);
-    let msg2 = st.respond1(&c1);
-    let t2 = Instant::now();
-    let c2 = chall2(&c1, &msg2);
-    let msg3 = st.respond2(&c2);
-    let t3 = Instant::now();
-    let ctr = (0u32..).find(|&ctr| grinding_ok(params, chall3(&c2, &msg3, ctr))).expect("a counter within 2^32 tries");
-    let (hidden, _) = decode_delta(params, chall3(&c2, &msg3, ctr));
-    let openings = st.open(&hidden);
-    let t4 = Instant::now();
-    Ok((Proof { msg1, msg2, msg3, ctr, openings }, [t1 - t0, t2 - t1, t3 - t2, t4 - t3]))
+    let t1 = t0.elapsed();
+    let (msg2, msg3, ctr, openings, [t2, t3, t4]) = finish(&msg1, &st, params)?;
+    Ok((Proof { msg1, msg2, msg3, ctr, openings }, [t1, t2, t3, t4]))
 }
 
 /// A Fiat-Shamir proof from a prover that skips the witness check (soundness tests only).
 #[doc(hidden)]
 pub fn prove_unchecked(inst: Instance<'_>, params: &Params, w: Vec<bool>, seed: [u8; 32]) -> Result<Proof, VoleError> {
     let (msg1, st) = commit_unchecked(inst, params, w, seed, Masking::Full)?;
-    let (msg2, msg3, ctr, openings) = finish(&msg1, &st, params);
+    let (msg2, msg3, ctr, openings, _) = finish(&msg1, &st, params)?;
     Ok(Proof { msg1, msg2, msg3, ctr, openings })
 }
 
-fn finish(msg1: &Msg1, st: &ProverState<'_>, params: &Params) -> (Msg2, Msg3, u32, Vec<Opening>) {
+/// Rounds 2 to 4 under Fiat-Shamir, and the wall time of each.
+#[allow(clippy::type_complexity)]
+fn finish(msg1: &Msg1, st: &ProverState<'_>, params: &Params) -> Result<(Msg2, Msg3, u32, Vec<Opening>, [std::time::Duration; 3]), VoleError> {
+    let t = std::time::Instant::now();
     let c1 = chall1(&st.shape, msg1);
     let msg2 = st.respond1(&c1);
+    let t2 = t.elapsed();
+    let t = std::time::Instant::now();
     let c2 = chall2(&c1, &msg2);
     let msg3 = st.respond2(&c2);
-    let ctr = (0u32..).find(|&ctr| grinding_ok(params, chall3(&c2, &msg3, ctr))).expect("a counter within 2^32 tries");
+    let t3 = t.elapsed();
+    let t = std::time::Instant::now();
+    // With w_grind <= 16 a counter passes with probability 2^-16 per try, so 2^32 tries all
+    // fail with probability below e^-65536; that event is reported, not a panic.
+    let ctr = (0u32..=u32::MAX).find(|&ctr| grinding_ok(params, chall3(&c2, &msg3, ctr))).ok_or(VoleError::Grinding)?;
     let (hidden, _) = decode_delta(params, chall3(&c2, &msg3, ctr));
     let openings = st.open(&hidden);
-    (msg2, msg3, ctr, openings)
+    Ok((msg2, msg3, ctr, openings, [t2, t3, t.elapsed()]))
 }
 
 pub fn verify(inst: &Instance<'_>, params: &Params, proof: &Proof) -> Result<(), VoleError> {
@@ -756,6 +761,9 @@ pub fn verifier_view(inst: &Instance<'_>, params: &Params, proof: &Proof) -> Res
     let shape = Shape::new(inst, params)?;
     check_shapes(&shape, params, &proof.msg1, &proof.msg2, &proof.openings)?;
     let (_, c2, c3) = challenges(inst, params, proof)?;
+    if !grinding_ok(params, c3) {
+        return Err(VoleError::Grinding);
+    }
     let (hidden, delta) = decode_delta(params, c3);
     let v = view(&shape, params, &proof.msg1, &proof.openings, &hidden, delta)?;
     let (key, _) = v.wire_keys(inst, &shape, &proof.msg2.d);
