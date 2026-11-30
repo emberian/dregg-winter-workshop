@@ -13,12 +13,26 @@
 //! compare every column with the Lean emitter's.
 
 use crate::pinned;
+use dsig_field::keccak::turboshake256;
 use dsig_field::rng::XofRng;
 use dsig_field::{Fp, Transcript};
 use dsig_piop::{PiopDescriptor, PublicInputs, Witness, ZkPiopProof, ZkVerifyError, prove_zk, verify_zk};
 use std::collections::HashSet;
 
 pub const PROTOCOL: &[u8] = b"dsig-certs/datalog";
+
+/// TurboSHAKE256 domain of the manifest pin (`Dsig.Emit.Datalog.manifestPinDomain`); the descriptor
+/// pin uses `0x21`.
+pub const MANIFEST_PIN_DOMAIN: u8 = 0x23;
+
+/// The pin `dsig-emit datalog` prints for a manifest (`manifest_pin=`).
+pub fn manifest_pin(manifest: &str) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    turboshake256(manifest.as_bytes(), MANIFEST_PIN_DOMAIN, &mut out);
+    out
+}
+
+const P: u64 = dsig_field::fp::P;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Term {
@@ -127,7 +141,58 @@ impl Program {
                 return Err(format!("trailing words: {line}"));
             }
         }
+        p.validate()?;
         Ok(p)
+    }
+
+    /// What `DatalogCircuit.wf` and the descriptor's shape require of the program.
+    fn validate(&self) -> Result<(), String> {
+        if !(1..=24).contains(&self.log_rows) || !(1..=24).contains(&self.log_range) {
+            return Err("log_rows and log_range must be in 1..=24".into());
+        }
+        if self.relations.iter().any(|(_, a)| *a > self.width) {
+            return Err("a relation is wider than the width".into());
+        }
+        for r in &self.rules {
+            if r.body.len() > self.slots {
+                return Err("a rule has more body atoms than slots".into());
+            }
+            for a in std::iter::once(&r.head).chain(&r.body) {
+                let Some((_, arity)) = self.relations.get((a.rel as usize).wrapping_sub(1)) else {
+                    return Err(format!("undeclared relation {}", a.rel));
+                };
+                if a.args.len() != *arity {
+                    return Err(format!("relation {} has arity {arity}", a.rel));
+                }
+                for t in &a.args {
+                    match *t {
+                        Term::Const(c) if c >= P => return Err(format!("constant {c} is not below p61")),
+                        Term::Var(v) if v >= self.vars => return Err(format!("variable {v} out of range")),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A fact the circuit can carry: a declared relation, `width` arguments below `p61`, zero past
+    /// the relation's arity. The circuit reads values in the field, so a value at or above `p61`
+    /// would denote a different fact.
+    pub fn check_fact(&self, f: &Fact) -> Result<(), String> {
+        let Some((name, arity)) = self.relations.get((f.rel as usize).wrapping_sub(1)) else {
+            return Err(format!("undeclared relation {}", f.rel));
+        };
+        if f.args.len() != self.width {
+            return Err(format!("{name}: facts carry {} arguments", self.width));
+        }
+        if f.args.iter().any(|&x| x >= P) {
+            return Err(format!("{name}: arguments must be below p61"));
+        }
+        if f.args[*arity..].iter().any(|&x| x != 0) {
+            return Err(format!("{name}: arguments past its arity must be 0"));
+        }
+        Ok(())
     }
 
     /// The fact `name(args)`, padded to the program's width.
@@ -138,7 +203,9 @@ impl Program {
         }
         let mut a = args.to_vec();
         a.resize(self.width, 0);
-        Ok(Fact { rel: i as u64 + 1, args: a })
+        let f = Fact { rel: i as u64 + 1, args: a };
+        self.check_fact(&f)?;
+        Ok(f)
     }
 
     fn ground(&self, a: &Atom, vals: &[u64]) -> Fact {
@@ -190,13 +257,18 @@ fn match_atom(width: usize, a: &Atom, f: &Fact, mut env: Vec<Option<u64>>) -> Op
     Some(env)
 }
 
-/// `bindings`: every way to match the body atoms in order against the known facts.
-fn bindings(width: usize, known: &[Fact], body: &[Atom], env: Vec<Option<u64>>) -> Vec<(Vec<Option<u64>>, Vec<usize>)> {
+/// Known-fact indices of each relation, ascending.
+type ByRel = std::collections::HashMap<u64, Vec<usize>>;
+
+/// `bindings`: every way to match the body atoms in order against the known facts. Only facts of
+/// the atom's relation can match, so walking `by_rel` visits the same indices, in the same order,
+/// as walking every known fact.
+fn bindings(width: usize, known: &[Fact], by_rel: &ByRel, body: &[Atom], env: Vec<Option<u64>>) -> Vec<(Vec<Option<u64>>, Vec<usize>)> {
     let Some((a, rest)) = body.split_first() else { return vec![(env, Vec::new())] };
     let mut out = Vec::new();
-    for (idx, f) in known.iter().enumerate() {
-        if let Some(env2) = match_atom(width, a, f, env.clone()) {
-            for (e, mut is) in bindings(width, known, rest, env2) {
+    for &idx in by_rel.get(&a.rel).map_or(&[][..], |v| &v[..]) {
+        if let Some(env2) = match_atom(width, a, &known[idx], env.clone()) {
+            for (e, mut is) in bindings(width, known, by_rel, rest, env2) {
                 is.insert(0, idx);
                 out.push((e, is));
             }
@@ -208,8 +280,12 @@ fn bindings(width: usize, known: &[Fact], body: &[Atom], env: Vec<Option<u64>>) 
 /// `deriveRound`.
 fn derive_round(p: &Program, known: &mut Vec<Known>, seen: &mut HashSet<Fact>, t: u64) {
     let snap: Vec<Fact> = known.iter().map(|k| k.fact.clone()).collect();
+    let mut by_rel = ByRel::new();
+    for (i, f) in snap.iter().enumerate() {
+        by_rel.entry(f.rel).or_default().push(i);
+    }
     for (i, r) in p.rules.iter().enumerate() {
-        for (env, idxs) in bindings(p.width, &snap, &r.body, vec![None; p.vars]) {
+        for (env, idxs) in bindings(p.width, &snap, &by_rel, &r.body, vec![None; p.vars]) {
             let vals: Vec<u64> = env.iter().map(|x| x.unwrap_or(0)).collect();
             let head = p.ground(&r.head, &vals);
             if seen.insert(head.clone()) {
@@ -227,8 +303,8 @@ pub fn build_witness(p: &Program, edb: &[Fact], goal: &Fact) -> Result<(Columns,
     let w = p.width;
     let t_rows = 1usize << p.log_rows;
     let rt = 1usize << p.log_range;
-    if edb.iter().any(|f| f.args.len() != w) || goal.args.len() != w {
-        return Err("fact width mismatch".into());
+    for f in edb.iter().chain(std::iter::once(goal)) {
+        p.check_fact(f)?;
     }
     let mut known: Vec<Known> = Vec::new();
     let mut seen: HashSet<Fact> = HashSet::new();
@@ -364,6 +440,10 @@ pub fn build_witness(p: &Program, edb: &[Fact], goal: &Fact) -> Result<(Columns,
     Ok((public, wit))
 }
 
+fn hex32(hex: &str) -> [u8; 32] {
+    core::array::from_fn(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).expect("hex pin"))
+}
+
 fn fps(v: &[u64]) -> Vec<Fp> {
     v.iter().map(|&x| Fp::new(x)).collect()
 }
@@ -384,30 +464,49 @@ pub struct DatalogCircuit {
 impl DatalogCircuit {
     /// `datalog_path`: reachability over `edge`.
     pub fn path() -> Self {
-        Self::load(pinned::Pinned::DatalogPath.load(), include_str!("../tests/kat/datalog_path.dlprog"))
-            .expect("pinned datalog_path")
+        Self::load(
+            pinned::Pinned::DatalogPath.load(),
+            include_str!("../tests/kat/datalog_path.dlprog"),
+            &hex32("297c75ab7f43339fc8965b27d27edd9700d82952046607dbfc0662296dee9b10"),
+        )
+        .expect("pinned datalog_path")
     }
 
     /// `datalog_rbac`: `allow(user, action)` through roles and role inheritance.
     pub fn rbac() -> Self {
-        Self::load(pinned::Pinned::DatalogRbac.load(), include_str!("../tests/kat/datalog_rbac.dlprog"))
-            .expect("pinned datalog_rbac")
+        Self::load(
+            pinned::Pinned::DatalogRbac.load(),
+            include_str!("../tests/kat/datalog_rbac.dlprog"),
+            &hex32("e172152e16a177b702230ef33e0e964158e9f4ed7afe19cf72bf1749ed68dbf5"),
+        )
+        .expect("pinned datalog_rbac")
     }
 
     /// A descriptor (loaded under its pin, e.g. with [`pinned::load_user`]) and the manifest
-    /// `dsig-emit datalog` wrote next to it. Checks that the descriptor has the manifest's shape.
-    pub fn load(desc: PiopDescriptor, manifest: &str) -> Result<Self, String> {
+    /// `dsig-emit datalog` wrote next to it, loaded under the manifest pin it printed. The pin binds
+    /// the program [`Self::program`] reports (relation names and numbers, rules) to the `.dl` file the
+    /// descriptor was compiled from; the shape check catches a manifest paired with another
+    /// descriptor.
+    pub fn load(desc: PiopDescriptor, manifest: &str, pin: &[u8; 32]) -> Result<Self, String> {
+        if &manifest_pin(manifest) != pin {
+            return Err("manifest does not match its pin".into());
+        }
         let prog = Program::from_manifest(manifest)?;
         let (_, fact) = desc.table("fact").ok_or("no fact table")?;
         let (_, rng) = desc.table("rng").ok_or("no rng table")?;
         let has = |c: String| fact.column(&c).is_some();
         let edge = |pre: &str, n: usize| (n == 0 || has(format!("{pre}{}", n - 1))) && !has(format!("{pre}{n}"));
+        let (_, goal) = desc.table("goal").ok_or("no goal table")?;
         let shape = fact.rows() == 1 << prog.log_rows
             && rng.rows() == 1 << prog.log_range
+            && goal.rows() == 2
             && edge("r", prog.rules.len())
             && edge("x", prog.vars)
             && edge("h", prog.width)
-            && edge("b", prog.slots);
+            && edge("ea", prog.width)
+            && edge("b", prog.slots)
+            && (0..prog.width).all(|j| goal.column(&format!("ga{j}")).is_some())
+            && (0..prog.slots).all(|k| (0..prog.width).all(|j| has(format!("ba{k}_{j}"))));
         if !shape {
             return Err("descriptor shape does not match the manifest".into());
         }
@@ -459,8 +558,11 @@ impl DatalogCircuit {
 pub fn public_columns(p: &Program, edb: &[Fact], goal: &Fact) -> Result<Columns, String> {
     let w = p.width;
     let t_rows = 1usize << p.log_rows;
-    if edb.len() > t_rows || edb.iter().any(|f| f.args.len() != w) || goal.args.len() != w {
-        return Err("instance does not fit the circuit".into());
+    if edb.len() > t_rows {
+        return Err(format!("{} EDB facts, the circuit has {t_rows} rows", edb.len()));
+    }
+    for f in edb.iter().chain(std::iter::once(goal)) {
+        p.check_fact(f)?;
     }
     let at = |r: usize, f: &dyn Fn(&Fact) -> u64| edb.get(r).map_or(0, f);
     let col = |f: &dyn Fn(&Fact) -> u64| (0..t_rows).map(|r| at(r, f)).collect::<Vec<_>>();

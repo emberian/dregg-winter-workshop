@@ -4,7 +4,7 @@
 //! canonical witness `Dsig.Emit.Datalog.buildDatalogWitness` wrote to `tests/kat/<name>.kat.txt`.
 //! `prove_*` run the HVZK prover and verifier.
 
-use dsig_certs::datalog::{DatalogCircuit, Fact, Program, build_witness};
+use dsig_certs::datalog::{DatalogCircuit, Fact, Program, build_witness, manifest_pin};
 use dsig_field::rng::XofRng;
 use std::collections::BTreeMap;
 
@@ -93,6 +93,46 @@ fn kat_builder_rejects_underivable_goals() {
 fn kat_pinned_circuits_load() {
     assert_eq!(DatalogCircuit::path().program().rules.len(), 2);
     assert_eq!(DatalogCircuit::rbac().program().relations.len(), 5);
+}
+
+/// The manifest pin binds the program: Rust's TurboSHAKE256 agrees with the pin Lean printed (the
+/// pinned constructors would panic otherwise), and a manifest with its rules reordered, which has
+/// the same shape, is refused.
+#[test]
+fn kat_manifest_is_pinned() {
+    let text = include_str!("kat/datalog_path.dlprog");
+    let lines: Vec<&str> = text.lines().collect();
+    let rules: Vec<&str> = lines.iter().copied().filter(|l| l.starts_with("rule ")).collect();
+    assert_eq!(rules.len(), 2);
+    let swapped: String = lines
+        .iter()
+        .map(|l| if *l == rules[0] { rules[1] } else if *l == rules[1] { rules[0] } else { l })
+        .map(|l| format!("{l}\n"))
+        .collect();
+    assert!(Program::from_manifest(&swapped).is_ok(), "the reordered manifest is well formed");
+    let c = DatalogCircuit::path();
+    let pin = manifest_pin(text);
+    let desc = || dsig_certs::pinned::Pinned::DatalogPath.load();
+    assert!(DatalogCircuit::load(desc(), text, &pin).is_ok());
+    assert!(DatalogCircuit::load(desc(), &swapped, &pin).is_err(), "reordered rules");
+    assert_eq!(c.program(), &Program::from_manifest(text).unwrap());
+}
+
+/// Values the field would reduce, padding past an atom's arity and relation `0` are refused before
+/// any witness is built.
+#[test]
+fn kat_instance_outside_the_circuit_rejected() {
+    let c = DatalogCircuit::path();
+    let p = c.program();
+    let big = dsig_field::fp::P + 2;
+    assert!(p.fact("edge", &[1, big]).is_err());
+    let edb = vec![p.fact("edge", &[1, 2]).unwrap()];
+    let wrapped = Fact { rel: 2, args: vec![1, big] };
+    assert!(build_witness(p, &edb, &wrapped).is_err(), "goal argument at or above p61");
+    let zero_rel = Fact { rel: 0, args: vec![0, 0] };
+    assert!(build_witness(p, &edb, &zero_rel).is_err(), "relation 0");
+    let bad_edb = vec![Fact { rel: 1, args: vec![1, big] }];
+    assert!(build_witness(p, &bad_edb, &p.fact("path", &[1, 2]).unwrap()).is_err(), "EDB argument at or above p61");
 }
 
 /// Prove `allow(7, 42)`, verify it, and check that the verifier rejects the same proof against a
