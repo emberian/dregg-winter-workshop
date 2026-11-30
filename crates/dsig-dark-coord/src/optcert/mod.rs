@@ -7,6 +7,8 @@
 pub mod lp;
 pub mod exact;
 pub mod simplex;
+pub mod assignment;
+pub mod sinkhorn;
 pub mod dcopf;
 pub mod pdhg;
 pub mod solver;
