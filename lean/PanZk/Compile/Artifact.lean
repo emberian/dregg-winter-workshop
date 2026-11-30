@@ -1,6 +1,7 @@
 import PanZk.Compile.Recognize
 import PanZk.Compile.PortMap
 import PanZk.Compile.PanCorrect
+import PanZk.Compile.PanSafe
 import PanZk.Compile.ProcCheck
 import PanZk.Compile.FragCheck
 import PanZk.Pancake.Check
@@ -26,12 +27,14 @@ of table `r` that the row index fixes and writes the other columns of `r` sparse
 `fileWitness_eq` proves the assignment it describes is the honest witness on every cell. `emitted_sound` and `emitted_pan_sound`
 then say what a satisfying witness for the decoded bytes proves about the program, and
 `emitted_sound_decode` and `emitted_pan_sound_decode` say it for an arbitrary satisfying public
-assignment, read through the port cells of the `.ports` file.
+assignment, read through the port cells of the `.ports` file. For a `pan-eval` vector the front
+end also checks `PanSafe` (`buildPanArtifact_safe`), and `emitted_pan_sound_strong` and
+`emitted_pan_sound_decode_strong` say it with no panLang run assumed: the run returns.
 
 The checks left in the builders guard the hypotheses: the loop bound and memory shape of the
 recognised state, `wfB` (which decides `WF`), the row bound `2 ^ 24`, `Dcbor.WF` of the encoded
 descriptor (the hypothesis of `decodeDescriptorBytes_encodeDescriptorBytes`), the decidable parts
-of `PanReady`, and that the run ends normally (or returns a single word). Schema validation and
+of `PanReady`, `panSafeB` (which decides `PanSafe`), and that the run ends normally (or returns a single word). Schema validation and
 the agreement of the unrolled semantics with the evaluator are theorems here and are not checked.
 The comparisons with the vector's expected result and final state test the evaluator port, and
 the size bound is the Rust loader's. -/
@@ -384,7 +387,8 @@ def eshapesB (code : List (Name × Pan.Function)) (s : PanState) : Bool :=
     (progEids code).all (fun e => (lookup e.1 s.eshapes).isSome)
 
 /-- Read a `pan-eval` vector `Call none f []` on a parameterless `f` as an entry body and a
-memory state, check the decidable hypotheses of `pan_sound` and `pan_complete`, and check that
+memory state, check the decidable hypotheses of `pan_sound_strong`, `pan_sound` and
+`pan_complete`, and check that
 the panLang run agrees with the vector and returns a single word. -/
 def panFront (prog : Pan.Prog) (initial : PanState) (expectedResult : Option PanResult)
     (expectedFinal : PanState) : Except String (Proc.Stmt × Word × MSt) := do
@@ -396,6 +400,8 @@ def panFront (prog : Pan.Prog) (initial : PanState) (expectedResult : Option Pan
     throw "the program has 2^64 or more exception names"
   unless eshapesB initial.code initial do
     throw "the state's exception shapes do not name exactly the program's exceptions"
+  unless Proc.panSafeB initial.code start do
+    throw "the entry function fails the static check: a variable out of scope or at another shape, a non-word address, condition or operand, or a memory read the translation drops"
   let some body := Proc.panEntry initial.code start initial.clock
     | throw "entry function is not parameterless or is outside the compiled fragment"
   let some (base, m) := MSt.ofCrep (Proc.crepOf initial initial.code)
@@ -610,7 +616,8 @@ theorem panFront_spec {prog : Pan.Prog} {initial : PanState} {er : Option PanRes
       body.WF (panLayout body base m) [] ∧
       Pan.evaluate prog initial = .ok (some (.Return v), final) ∧
       (Pan.flatten v).head? =
-        some (.Word (Proc.execEntry (panLayout body base m) body (panInput body m)).rv) := by
+        some (.Word (Proc.execEntry (panLayout body base m) body (panInput body m)).rv) ∧
+      Proc.PanSafe initial.code start := by
   unfold panFront at h
   split at h
   · rename_i start
@@ -626,6 +633,9 @@ theorem panFront_spec {prog : Pan.Prog} {initial : PanState} {er : Option PanRes
     by_cases h4 : eshapesB initial.code initial = true
     case neg => simp only [h4, Bool.false_eq_true, ite_false] at h; simp [bind, Except.bind, throw, throwThe, MonadExceptOf.throw] at h
     simp only [h4, ite_true] at h
+    by_cases h4' : Proc.panSafeB initial.code start = true
+    case neg => simp only [h4', Bool.false_eq_true, ite_false] at h; simp [bind, Except.bind, throw, throwThe, MonadExceptOf.throw] at h
+    simp only [h4', ite_true] at h
     cases he : Proc.panEntry initial.code start initial.clock with
     | none => simp [he, throw, throwThe, MonadExceptOf.throw] at h
     | some body' =>
@@ -656,7 +666,8 @@ theorem panFront_spec {prog : Pan.Prog} {initial : PanState} {er : Option PanRes
       simp only [h7, ite_true, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
       obtain ⟨rfl, rfl, rfl⟩ := h
       refine ⟨start, v, f, rfl, ⟨rfl, by simpa using h1, by simpa using h2, by simpa using h3,
-        eshapesB_spec h4⟩, he, rfl, (Proc.Stmt.wfB_iff _ _ _).1 hw, rfl, of_decide_eq_true h7⟩
+        eshapesB_spec h4⟩, he, rfl, (Proc.Stmt.wfB_iff _ _ _).1 hw, rfl, of_decide_eq_true h7,
+        (Proc.panSafeB_iff _ _).1 h4'⟩
     · simp [throw, throwThe, MonadExceptOf.throw] at h
   · simp [throw, throwThe, MonadExceptOf.throw] at h
 
@@ -692,7 +703,7 @@ theorem buildPanArtifact_spec {name : String} {prog : Pan.Prog} {initial : PanSt
   | ok x =>
     obtain ⟨body, base, m⟩ := x
     simp only [hf, bind, Except.bind] at h
-    obtain ⟨start, v, final, rfl, hready, he, hs, hwf, hev, hrv⟩ := panFront_spec hf
+    obtain ⟨start, v, final, rfl, hready, he, hs, hwf, hev, hrv, -⟩ := panFront_spec hf
     obtain ⟨hcost, hcbor, hbytes, hsize, hpin, hwit, hports, hname⟩ := regionArtifact_spec h
     obtain ⟨hma, hmem, hclk, hclock, hok⟩ := MSt.ofCrep_facts hs
     have hclk' : (panInput body m).m.clock.toNat = initial.clock := by
@@ -856,6 +867,102 @@ theorem emitted_pan_sound_decode {name : String} {prog : Pan.Prog} {initial : Pa
     exact Proc.pan_sound initial.code start initial.clock body he hclk L hwf hcost s
       (Proc.execEntry L body s) hsh hrun (Proc.execEntry_shaped L body s hsh) hok _ hc ps hready
       hholds res s1 hev hres
+
+/-- An artifact is emitted only for an entry function that passes the static check. -/
+theorem buildPanArtifact_safe {name : String} {prog : Pan.Prog} {initial : PanState}
+    {er : Option PanResult} {ef : PanState} {a : Artifact}
+    (h : buildPanArtifact name prog initial er ef = .ok a) :
+    ∃ start, prog = .Call none start [] ∧ Proc.PanSafe initial.code start := by
+  unfold buildPanArtifact at h
+  cases hf : panFront prog initial er ef with
+  | error e => simp [hf, bind, Except.bind] at h
+  | ok x =>
+    obtain ⟨start, -, -, rfl, -, -, -, -, -, -, hsafe⟩ := panFront_spec hf
+    exact ⟨start, rfl, hsafe⟩
+
+/-- **What an emitted panLang artifact proves.** The bytes `panzk-emit` writes for a `pan-eval`
+vector decode to the descriptor of the entry body read from the vector, whose entry function
+passes the static check `PanSafe`, and a satisfying witness for it, with the vector's input state
+as public input and any state `sOut` with `ok` set as public output, exists only if the panLang
+run of the entry call from every ready state holding the input memory and clock returns, with
+`sOut`'s returned word (or a value that is not one word, and `sOut.rv = 0`), memory and clock. No
+run is assumed to exist or not to fail. -/
+theorem emitted_pan_sound_strong {name : String} {prog : Pan.Prog} {initial : PanState}
+    {er : Option PanResult} {ef : PanState} {a : Artifact}
+    (h : buildPanArtifact name prog initial er ef = .ok a) {d : CanonicalDescriptor}
+    (hd : decodeDescriptorBytes a.cbor.data.toList = some d) :
+    ∃ (start : Name) (body : Proc.Stmt) (base : Word) (m : MSt) (L : Layout) (sIn : Proc.St),
+      prog = .Call none start [] ∧ Proc.panEntry initial.code start initial.clock = some body ∧
+      MSt.ofCrep (Proc.crepOf initial initial.code) = some (base, m) ∧
+      L = panLayout body base m ∧ sIn = panInput body m ∧ d = Proc.panDescriptor L body ∧
+      Proc.PanReady initial.code initial ∧ Proc.Holds L sIn initial ∧
+      Proc.PanSafe initial.code start ∧
+      ∀ (sOut : Proc.St) (wit : TableAssignment), sOut.m.Shaped L → sOut.m.ok = true →
+        Sat d (Proc.panStatement L body sIn sOut) wit →
+        ∀ (s : PanState), Proc.PanReady initial.code s → Proc.Holds L sIn s →
+          ∃ v s1, Pan.evaluate prog s = .ok (some (.Return v), s1) ∧
+            ((Pan.flatten v).head? = some (.Word sOut.rv) ∨
+              (Pan.sizeOfShape (Pan.shapeOf v) ≠ 1 ∧ sOut.rv = 0)) ∧
+            s1.memaddrs = addrsFrom L.base sOut.m.mem.length ∧
+            s1.memory = memFrom L.base sOut.m.mem ∧ s1.clock = sOut.m.clock.toNat := by
+  obtain ⟨start', hstart, hsafe⟩ := buildPanArtifact_safe h
+  obtain ⟨start, body, base, m, L, sIn, _, rfl, hclk, he, hs, hL, hsIn, -, hready, hholds, hwf, -,
+    -, -, hin, hrun, -, -, -, hcost, -, -, hdec, -⟩ := buildPanArtifact_spec h
+  simp only [Pan.Prog.Call.injEq, true_and, and_true] at hstart
+  subst hstart
+  rw [hdec] at hd
+  cases hd
+  refine ⟨start, body, base, m, L, sIn, rfl, he, hs, hL, hsIn, rfl, hready, hholds, hsafe, ?_⟩
+  intro sOut wit hout hok hsat s hready' hholds'
+  exact Proc.pan_sound_strong initial.code start initial.clock body he hclk L hwf hcost sIn sOut
+    hin hrun hout hok wit hsat hsafe s hready' hholds'
+
+/-- **What an emitted panLang artifact proves, read through the port map, with no run
+assumed.** As `emitted_pan_sound_decode`, for an entry function that passes the static check:
+when the outputs of a satisfying public assignment are those of a running state `s` and its flag
+is set, the panLang run of the entry call from every ready state holding `s` returns with that
+state's returned word, memory and clock. -/
+theorem emitted_pan_sound_decode_strong {name : String} {prog : Pan.Prog} {initial : PanState}
+    {er : Option PanResult} {ef : PanState} {a : Artifact}
+    (h : buildPanArtifact name prog initial er ef = .ok a) {d : CanonicalDescriptor}
+    (hd : decodeDescriptorBytes a.cbor.data.toList = some d) :
+    ∃ (start : Name) (body : Proc.Stmt) (base : Word) (m : MSt) (L : Layout),
+      prog = .Call none start [] ∧ Proc.panEntry initial.code start initial.clock = some body ∧
+      MSt.ofCrep (Proc.crepOf initial initial.code) = some (base, m) ∧
+      L = panLayout body base m ∧ d = Proc.panDescriptor L body ∧
+      Proc.PanSafe initial.code start ∧
+      ∀ (pub wit : TableAssignment), Sat d pub wit →
+        decodeOutputs (Proc.entryRegion L body) pub =
+          (Proc.entryRegion L body).eval (decodeInputs (Proc.entryRegion L body) pub) ∧
+        ∀ s : Proc.St, s.m.Shaped L → s.run = true →
+          decodeInputs (Proc.entryRegion L body) pub = Proc.encodeP L s →
+          decodeOutputs (Proc.entryRegion L body) pub = Proc.encodeP L (Proc.execEntry L body s) ∧
+            ((Proc.execEntry L body s).m.ok = true →
+              ∀ (ps : PanState), Proc.PanReady initial.code ps → Proc.Holds L s ps →
+                ∃ v s1, Pan.evaluate prog ps = .ok (some (.Return v), s1) ∧
+                  ((Pan.flatten v).head? = some (.Word (Proc.execEntry L body s).rv) ∨
+                    (Pan.sizeOfShape (Pan.shapeOf v) ≠ 1 ∧ (Proc.execEntry L body s).rv = 0)) ∧
+                  s1.memaddrs = addrsFrom L.base (Proc.execEntry L body s).m.mem.length ∧
+                  s1.memory = memFrom L.base (Proc.execEntry L body s).m.mem ∧
+                  s1.clock = (Proc.execEntry L body s).m.clock.toNat) := by
+  obtain ⟨start', hstart, hsafe⟩ := buildPanArtifact_safe h
+  obtain ⟨start, body, base, m, L, -, -, rfl, hclk, he, hs, hL, -, -, -, -, hwf, hb,
+    -, -, -, -, -, -, -, hcost, -, -, hdec, -⟩ := buildPanArtifact_spec h
+  simp only [Pan.Prog.Call.injEq, true_and, and_true] at hstart
+  subst hstart
+  rw [hdec] at hd
+  cases hd
+  refine ⟨start, body, base, m, L, rfl, he, hs, hL, rfl, hsafe, fun pub wit hsat => ?_⟩
+  have hdecode := compileRegion_sound_decode (Proc.entryRegion L body)
+    (Proc.entryRegion_isWord L body hwf hb) hcost pub wit hsat
+  refine ⟨hdecode, fun s hsh hrun hin => ⟨?_, fun hok ps hready hholds => ?_⟩⟩
+  · rw [hdecode, hin, Proc.entryRegion_eval L body s hsh hwf hb]
+  · have hc := compileRegion_complete (Proc.entryRegion L body) (Proc.entryRegion_isWord L body hwf hb)
+      hcost (Proc.encodeP L s) (Proc.encodeP_lt L s)
+    rw [Proc.entryRegion_eval L body s hsh hwf hb] at hc
+    exact Proc.pan_sound_strong initial.code start initial.clock body he hclk L hwf hcost s
+      (Proc.execEntry L body s) hsh hrun (Proc.execEntry_shaped L body s hsh) hok _ hc hsafe ps
+      hready hholds
 
 /-! ## Teeth
 

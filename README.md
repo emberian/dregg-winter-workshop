@@ -36,21 +36,29 @@ region to a descriptor.
 | `Correct.lean` | `compile_sound`, `compile_complete`, `compile_valid` for the fragment |
 | `Proc.lean`, `ProcSem.lean` | procedure bodies: the fragment with scoped `Dec`, `Return`, `Break`, `Continue`, `Tick`, and the entry call of a parameterless function, with `execEntry_sound` / `execEntry_classify` against `Crep.evaluate` |
 | `ProcToRegion.lean` | bodies and the entry call as dsig regions (`entryRegion_eval`) |
-| `PanEntry.lean`, `PanCorrect.lean` | the panLang theorems `pan_sound`, `pan_complete`, `pan_valid` (below) |
+| `PanEntry.lean`, `PanCorrect.lean`, `PanSafe.lean` | the panLang theorems `pan_sound_strong`, `pan_sound`, `pan_complete`, `pan_valid` (below) |
 | `Recognize.lean`, `ProcRecognize.lean`, `FragCheck.lean`, `ProcCheck.lean` | reading programs and states from S-expressions, and decision procedures for the theorems' hypotheses |
 | `PortMap.lean` | where each bit of each port word lives in the public column, with proofs |
 | `FragmentSim.lean`, `FragmentSimMem.lean` | dsig's own Pancake fragment (`PanCatenaWeld`) against crepLang, with and without memory |
-| `Tooth.lean`, `PanTooth.lean` | counterexamples to weakened statements |
+| `Tooth.lean`, `PanTooth.lean`, `PanSafeTooth.lean` | counterexamples to weakened statements and checks |
 
 The panLang translation itself is `lean/PanZk/Pancake/Compile.lean`, proved correct in
 `lean/PanZk/Pancake/CompileProof.lean` (`pc_compile_correct`, `compile_prog_correct`), a port of
 CakeML's `pan_to_crep` correctness at one clock.
 
-`pan_sound`: if the descriptor of a panLang program's parameterless entry function is
+`pan_sound_strong`: if the descriptor of a panLang program's parameterless entry function is
 satisfiable for the statement that the call takes the state `sIn` to a state `sOut` with `ok`
-set, then every panLang run of the call from a state holding `sIn`'s memory and clock that does
-not fail returns a value whose first word is `sOut`'s returned word (or a value that is not one
-word, and then that word is `0`), and ends with `sOut`'s memory and clock. `pan_complete`: a run
+set, and the entry function passes the static check `PanSafe`, then the panLang call from every
+ready state holding `sIn`'s memory and clock returns a value whose first word is `sOut`'s
+returned word (or a value that is not one word, and then that word is `0`), and ends with
+`sOut`'s memory and clock. `PanSafe` (decided by `panSafeB`, which `panzk-emit` runs) checks that
+every variable is used in scope at its shape, that addresses, conditions and operands are words,
+and that memory is not read where the translation drops the read
+(`lean/PanZk/Pancake/CompileProof/SafeCheck.lean`). Under it the run is defined, and a run that
+fails, which can then only be a load or store outside the memory, makes the crepLang run of the
+translation fail too (`safe_error_reflected`, `entry_error_reflected`), which a satisfying
+witness rules out. `pan_sound` is the same conclusion without the check, for a run assumed to
+exist and not to fail. `pan_complete`: a run
 that returns, with its clock within the loop bound, has a final state of that form whose
 statement dsig's honest witness satisfies. `compile_sound` and `compile_complete` say the same
 for the crepLang fragment, with the whole final state. All of these, and `pan_valid` /
@@ -59,14 +67,17 @@ for the crepLang fragment, with the whole final state. All of these, and `pan_va
 
 Assumptions and limits, each stated in the theorems:
 
-* The run must not fail (`res ≠ some .Error`), as in upstream `pan_to_crep`. The ports'
-  evaluator returns an error for shared memory, which it does not model, so programs using it
-  are outside every theorem. Globals are excluded (`localisedProg`).
+* The translation is a forward simulation, as in upstream `pan_to_crep`: `pan_sound` and
+  `pan_complete` assume a run that does not fail (`res ≠ some .Error`). `pan_sound_strong`
+  assumes no run, for programs that pass `PanSafe`, which rejects shared memory (the ports'
+  evaluator does not model it) and the statements the compiled fragment does not contain.
+  Globals are excluded (`localisedProg`).
 * Loops are unrolled to a bound: completeness needs the initial clock within it.
 * The panLang and crepLang evaluators are Lean ports checked against HOL4-evaluated vectors
   (`vectors/`), not yet proved equal to HOL4's `panSem` and `crepSem`. `mexec_sound`,
-  `mexec_complete`, `execEntry_sound`, `execEntry_classify` and `compile_prog_correct` are the
-  theorems that mention the evaluators; replacing them by imported HOL4 definitions needs an
+  `mexec_complete`, `execEntry_sound`, `execEntry_classify`, `compile_prog_correct`,
+  `safe_total`, `typed_preserved` and `safe_error_reflected` are the theorems that mention the
+  evaluators; replacing them by imported HOL4 definitions needs an
   equation between the evaluators or those theorems again.
 * Not proved here: the soundness of the proof system that shows `Sat`.
 
