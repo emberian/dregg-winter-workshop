@@ -2,7 +2,7 @@
 
 Standalone Cargo workspace (`validation/`) and `libFuzzer` harness workspace (`../fuzz/`) that cross-validate both the production `qsag-*` Rust crates and the Lean 4 executable specifications (`../lean/Qsag/*.lean`) against independent upstream cryptography implementations and standard test vectors.
 
-`validation/` and `fuzz/` are separate Cargo workspaces because they are differential oracles: they depend on independent upstream implementations, which the crates under test must not share. The core crates may use community crates where they serve; `#![no_std]` / WASM support is what constrains them. The oracles test every cryptographic primitive, hardware SIMD backend (`AVX-512`, `GFNI`, `VPCLMULQDQ`, `SHA-NI`, `AVX2`, `BMI2/ADX`, and portable scalar), threshold MPC engine, and wire decoder against external reference crates.
+`validation/` and `fuzz/` are separate Cargo workspaces because they are differential oracles: they depend on independent upstream implementations, which the crates under test must not share. The core crates may use community crates where they serve; `#![no_std]`, which the core crates declare, is what constrains them. The oracles test every cryptographic primitive, hardware SIMD backend (`AVX-512`, `GFNI`, `VPCLMULQDQ`, `SHA-NI`, `AVX2`, `BMI2/ADX`, and portable scalar), threshold MPC engine, and wire decoder against external reference crates.
 
 ## Independent Reference Crates
 
