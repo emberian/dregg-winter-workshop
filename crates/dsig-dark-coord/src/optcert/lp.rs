@@ -143,6 +143,41 @@ impl Lp {
     }
 }
 
+impl Lp {
+    /// The elastic (phase-1) relaxation: original costs set to zero, and every row given
+    /// nonnegative slack variables with cost 1 and box `[0, cap]` (`+s⁺ − s⁻` on an equality,
+    /// `− s` on an inequality). Every feasible point of `self` is a point of the relaxation with
+    /// all slacks zero, at cost 0. So a certificate for the relaxation whose dual bound is
+    /// positive proves `self` infeasible, whatever `cap` is; `cap` only has to be large enough
+    /// for the relaxation itself to be feasible so that a solver can return one.
+    pub fn elastic(&self, cap: &Q) -> Lp {
+        let n = self.vars();
+        let mut e = self.clone();
+        e.c = vec![Q::zero(); n];
+        for row in e.rows.iter_mut() {
+            let k = e.c.len();
+            match row.sense {
+                Sense::Eq => {
+                    row.coeffs.push((k, Q::one()));
+                    row.coeffs.push((k + 1, -Q::one()));
+                    for _ in 0..2 {
+                        e.c.push(Q::one());
+                        e.lo.push(Q::zero());
+                        e.hi.push(cap.clone());
+                    }
+                }
+                Sense::Le => {
+                    row.coeffs.push((k, -Q::one()));
+                    e.c.push(Q::one());
+                    e.lo.push(Q::zero());
+                    e.hi.push(cap.clone());
+                }
+            }
+        }
+        e
+    }
+}
+
 /// How far the primal value may sit above the dual bound.
 #[derive(Clone, Debug)]
 pub enum GapBound {
@@ -360,5 +395,21 @@ mod tests {
         // at the optimum itself the system `cᵀx ≤ OPT` is feasible: the combination is `0 ≤ 0`
         let (rows, m) = c.farkas_rows(&lp, &q_frac(-14, 5)).unwrap();
         assert!(!dsig_certs::lrat_farkas::check_farkas_unsat(&rows, &m));
+    }
+
+    #[test]
+    fn elastic_relaxation_certifies_contradictory_rows_infeasible() {
+        // x0 = 1 and x0 = 2: the elastic optimum is 1, and its exact certificate's dual bound
+        // is positive, which proves the original rows have no common point
+        let mut lp = small();
+        lp.rows.push(Row { coeffs: vec![(0, q(1))], sense: Sense::Eq, rhs: q(1) });
+        lp.rows.push(Row { coeffs: vec![(0, q(1))], sense: Sense::Eq, rhs: q(2) });
+        let e = lp.elastic(&q(100));
+        let r = crate::optcert::simplex::solve(&e, None, 100).unwrap();
+        let v = r.certificate.check(&e, &GapBound::Absolute(q(0))).unwrap();
+        assert_eq!(v.dual, q(1));
+        // a feasible LP has elastic optimum 0, so no positive bound exists
+        let r = crate::optcert::simplex::solve(&small().elastic(&q(100)), None, 100).unwrap();
+        assert_eq!(r.certificate.check(&small().elastic(&q(100)), &GapBound::Absolute(q(0))).unwrap().dual, q(0));
     }
 }

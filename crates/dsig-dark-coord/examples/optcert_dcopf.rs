@@ -54,6 +54,19 @@ fn main() {
             }
             Err(e) => format!("\"{name}_error\":\"{e:?}\""),
         };
+        if matches!(cex, Err(simplex::SimplexError::Infeasible)) {
+            // certify the infeasibility: the elastic relaxation's exact optimum is the least
+            // total row violation, and its dual bound proves it
+            let e = ls.elastic(&dsig_dark_coord::optcert::lp::q(1_000_000));
+            match simplex::solve(&e, None, cap) {
+                Ok(r) => {
+                    let v = r.certificate.check(&e, &GapBound::Absolute(Zero::zero())).expect("solve returns only checked certificates");
+                    println!("{{\"buses\":{},\"seed\":{seed},\"step_infeasible_by\":{:.4}}}", size.buses, to_f64(&v.dual));
+                }
+                Err(e) => println!("{{\"buses\":{},\"seed\":{seed},\"step_elastic_error\":\"{e:?}\"}}", size.buses),
+            }
+            continue;
+        }
         println!(
             "{{\"buses\":{},\"seed\":{seed},\"vars\":{},\"rows\":{},\"nnz\":{},\"gen_ms\":{gen_ms:.1},\"base_ms\":{base_ms:.1},\"base_pivots\":{},\"base_opt\":{:.4},{},{}}}",
             size.buses,

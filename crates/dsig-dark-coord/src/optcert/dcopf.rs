@@ -13,7 +13,11 @@
 //! what the exact certificate and a rounded approximate dual want.
 //!
 //! The step across which warm starts are measured: the two zero-cost units are lost and every
-//! load rises by 10%.
+//! load rises by 10%. The generator keeps the base and the stepped case feasible (as the float
+//! phase judges it) whenever it caps a line, but it does not check the stepped case before any
+//! cap, so a stepped instance can be infeasible: 50-bus seed 6 is, by an exact phase-1 minimum
+//! of 54.6 MW. [`super::lp::Lp::elastic`] certifies that through the same certificate, and the examples
+//! report it instead of a solve.
 //!
 //! These are synthetic instances of the same shape as `scripts/probe_optcert/pdhg_dcopf.py`
 //! (50 buses / 78 lines / 12 units / 36 loads and 300 / 470 / 60 / 216), drawn from this crate's
