@@ -9,9 +9,10 @@ executed instruction by instruction.
 
 The target is one end-to-end theorem: an accepting verifier implies that the program ran under
 the upstream HOL4 `panSem` semantics and produced the public output, and the proof reveals
-nothing else. dsig-v2's
+nothing else. It is not proved. dsig-v2's
 [`notes/theorem-chain.md`](https://github.com/emberian/dsig-v2/blob/main/notes/theorem-chain.md),
-"Claim 1", records which links are proved, tested only or missing.
+"Claim 1", audits the links. That audit predates the vendored Pancake articles (below); the
+equation between the Lean port and HOL4's `panSem` is still missing.
 
 Licensed under `MIT OR Apache-2.0`.
 
@@ -20,13 +21,18 @@ Licensed under `MIT OR Apache-2.0`.
 - **A verified compiler** from panLang and crepLang to dsig descriptors (`lean/PanZk/Compile/`,
   below).
 - **The semantic zkVM slice** (`crates/panzk-zkvm`, [`docs/SEMANTIC_ZKVM.md`](docs/SEMANTIC_ZKVM.md)).
-  Memory and coprocessor calls are answered outside the compiled circuit. `lean/PanZk/Zkvm/`
-  proves that this agrees with real loads, stores and calls (`run_sound`). One program is proved
-  end to end: a message parser with a SHA-256 call.
+  Memory and coprocessor calls are answered outside the compiled circuit. When the handlers
+  accept, the externalized run agrees with real loads, stores and calls (`run_sound`,
+  `slice_sound`). One program, a message parser with a SHA-256 call, is built, and the Rust
+  prover proves and verifies its runs. The theorem from an accepting verifier to its semantics is open
+  (`SEMANTIC_ZKVM.md` §7, §9).
 - **A passkey verifier** (`crates/panzk-passkey`, [`docs/PASSKEY.md`](docs/PASSKEY.md)). It
-  proves that a WebAuthn assertion passes a relying party's checks (WebAuthn L3 §7.2). The glue
-  is a Pancake program. SHA-256, P-256 ECDSA and a clientDataJSON automaton are coprocessors.
-  It is sound by the chain in `lean/PanZk/Passkey/Chain.lean`, with its open links named. It is
+  proves `Relation st` (`lean/PanZk/Passkey/Relation.lean`): an assertion passing the WebAuthn
+  L3 §7.2 checks that file keeps, signed by the key behind a public commitment. The glue is a
+  Pancake program. SHA-256, P-256 ECDSA and a clientDataJSON automaton are coprocessors.
+  `passkey_sound` (`Chain.lean`) concludes `Relation st` when the handlers accept and the
+  externalized run returns 0. That the handlers accept follows from the coprocessors and wiring
+  is tested, not proved, and the proof-system links are open (`PASSKEY.md` §3, P6 and P8). It is
   **not zero-knowledge yet**: it uses the plain spine commitment and non-hiding provers.
 - **SHA-256 over `GF(2)`** (`crates/panzk-xorand`). The compression is 23,296 AND rows with XOR
   operands, emitted from Lean. `sha256_xorand_sound` proves that satisfying rows compute the
@@ -35,8 +41,10 @@ Licensed under `MIT OR Apache-2.0`.
   8.71 s and 2,070,174 bytes on the `F_p` descriptor (`[Measured]`, bb2, 32 threads, `76c9961`,
   `docs/PASSKEY.md` §5).
 - **VOLE-in-the-head with a Quicksilver check** (`crates/panzk-voleith`), a second prover for the
-  same XOR-AND rows. `PanZk.Zkvm.VoleQs` proves what an accepting run means, down to
-  `sha256_xorand_sound`.
+  same XOR-AND rows. `voleqs_sha256` (`PanZk.Zkvm.VoleQs`) concludes that the claimed digest is
+  `sha256Compress` of the committed block, given the VOLE correlation, distinct keys, a
+  non-cancelling batching vector and ordered rows. Extraction in the random-oracle model, the
+  PRG and the commitment hash are not proved.
 - **An OpenTheory checker** (`lean/PanZk/OpenTheory/`, [`notes/hol-metatheory.md`](notes/hol-metatheory.md)),
   proved sound in `lean/PanZk/HolMeta/`. The HOL4 articles of CakeML's Pancake semantics and
   their ancestors are vendored under `articles/`. Target: read `panSem` from those articles
@@ -71,22 +79,25 @@ proves it correct (`pc_compile_correct`, `compile_prog_correct`), porting CakeML
 correctness at one clock.
 
 **`pan_sound_strong`.** Suppose the descriptor of a panLang entry function is satisfiable for the
-statement "the call takes `sIn` to `sOut` with `ok` set", and the function passes the static
-check `PanSafe`. Then the panLang call, from every ready state holding `sIn`'s memory and clock,
-returns `sOut`'s returned word and ends with `sOut`'s memory and clock. (If the returned value is
-not one word, the word is `0`.) No run is assumed. `PanSafe` is decided by `panSafeB`, which
+statement "the call takes `sIn` to `sOut` with `ok` set", the function passes the static check
+`PanSafe`, the loop bound is below `2^64` and the region costs at most `2^24`. Then the panLang
+call, from every ready state holding `sIn`'s memory and clock, returns a value whose first word is
+`sOut`'s returned word (or a value that is not one word, and then that word is `0`), and ends with
+`sOut`'s memory and clock. No run is assumed. `PanSafe` is decided by `panSafeB`, which
 `panzk-emit` runs. It checks that variables are used in scope at their shape, that addresses,
 conditions and operands are words, and that memory is not read where the translation drops the
-read (`CompileProof/SafeCheck.lean`). A run that fails under it can only be an out-of-bounds load
-or store. That failure carries over to the crepLang run of the translation
+read (`CompileProof/SafeCheck.lean`). The failures it leaves are loads and stores outside the
+memory, and a body that ends without returning or with `break` or `continue`. Each carries over to the crepLang run of the translation
 (`safe_error_reflected`, `entry_error_reflected`), and a satisfying witness rules it out.
 
 `pan_sound` has the same conclusion without the check, for a run assumed to exist and not to
-fail. `pan_complete`: a run that returns, with its clock within the loop bound, has a final state
-whose statement dsig's honest witness satisfies. `compile_sound` and `compile_complete` say the
+fail. `pan_complete`: from an `ok` input state, a run that returns, with its clock within the loop
+bound, has a final state that matches its returned word, memory and clock, and whose statement
+dsig's honest witness satisfies. `compile_sound` and `compile_complete` say the
 same for the crepLang fragment, with the whole final state. `pan_valid` / `compile_valid` say the
-descriptor passes `validateDescriptor`. All of these use only `propext`, `Classical.choice` and
-`Quot.sound`.
+descriptor passes `validateDescriptor`. dsig-v2's theorem-chain audit printed the axioms of
+`pan_sound`, `compile_prog_correct` and the emitter theorems: `propext`, `Classical.choice` and
+`Quot.sound`. The other names here have not been printed.
 
 Limits, each stated in the theorems:
 
