@@ -1,0 +1,19 @@
+name = "dsig_arklib"
+version = "0.1.0"
+defaultTargets = ["DsigArk"]
+
+# The Johnson-linear agreement bound of the WHIR schedules, from ArkLib's proof of
+# Dao-Kominers-Thaler (ePrint 2026/2056) Theorem 5.12. ArkLib a5aa267 is on Lean v4.33.1 with its
+# own Mathlib, so this package is on that toolchain and builds `dsig` (`../lean`) with it; the
+# Mathlib package `lean-real` is on v4.36.0 and is not a dependency.
+[[require]]
+name = "dsig"
+path = "../lean"
+
+[[require]]
+name = "Arklib"
+git = "https://github.com/quangvdao/ArkLib"
+rev = "a5aa2677fee4e3a79d6bb05136631cce4a08587d"
+
+[[lean_lib]]
+name = "DsigArk"
