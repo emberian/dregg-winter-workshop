@@ -59,7 +59,47 @@ step reuse and its strongest alternative.
 
 ## 2. Large-T: what the cost model says
 
-Pending numbers in section 4.
+`spikes/flow_dark_cost_model.py` counts one forward of FLUX.2 [klein] 4B and prices it with our own measurements:
+a SwiGLU element at the `silu_mlp` stage of the 3-custodian layer (17.57 us online, 1304 B for custodian 0), a softmax
+score at the marginal cost of the measured max-free attention decode step between `T = 4096` and `8192`
+(`validation/results/dark_attention_3proc_bb2.json`: 7.1 KB for custodian 0, 18.4 KB for the heaviest custodian,
+1.09 ms online at 2 threads on a loaded box). A score pays the same protocol steps in a prefill as in a decode step.
+
+| side | T (img + 512 txt) | gates / token / block | gates / image token / block | exponent share of custodian-0 bytes | custodian-0 bytes / token / forward | LPN wire / token / forward |
+|---:|---:|---:|---:|---:|---:|---:|
+| 256 | 768 | 27,648 | 82,944 | 90.6% | 3.6 GB | 7.93 MB |
+| 512 | 1,536 | 46,080 | 69,120 | 95.1% | 6.9 GB | 7.93 MB |
+| 768 | 2,816 | 76,800 | 93,867 | 97.3% | 12.3 GB | 7.93 MB |
+| 1024 | 4,608 | 119,808 | 134,784 | 98.3% | 20.0 GB | 7.93 MB |
+
+Per image, fully dark (3PC), custodian 0: 42 TB at 512x512 with the 4-step distilled model and 1,059 TB with the
+base model's 100 forwards; about 1,700 hours for the distilled 512x512 image at the measured (loaded, 2-thread) score
+rate. LPN delegation sends 49 GB per distilled 512x512 image.
+
+* **3PC.** Gates per token per block are `9216 + 24 T`. The exponents equal SwiGLU in count at `T = 384` and in
+  custodian-0 bytes at `T = 70`. Per sequence token, cost rises with `T` at every `T` here; per image token (the
+  512 padded text tokens are a fixed offset) it falls from 256 to about 416 px and rises after, so inside the idea's
+  `T = 1,024-4,096` it rises too. Rounds per token do fall (they are fixed per forward), but at `T = 48` the SwiGLU
+  stage is already 36 rounds for 835K elements, and probe-spec's `T` sweep of the same layer (`T = 1..16`, one rep
+  series, 4 threads) gave 288, 256, 318, 263, 273 us per element: flat from `T = 1`. The `T = 1` penalty the idea
+  measured is the skinny GEMM, which the 3PC path does not pay (public weights make projections local).
+* **Matched baseline.** One query against `S` keys costs `H S` scores whether it is an autoregressive decode step at
+  context `S` or one token of a length-`S` image. Per token, FLUX at `T = 1,536` pays the attention of an AR decode
+  step at context 1,536. Image generation is not the regime where dark attention gets cheaper per token; it is the
+  regime where every token carries a long context.
+* **LPN delegation.** Wire bytes per token are constant in `T` (7.93 MB per forward: `12 K` up, `4 N` down per
+  weight row). Custodian offline MACs are 2.63x the miner's at every `T`, higher than Bonsai's 1.6x because `n1 =
+  1024` is fixed by security and FLUX's `K = 3072` is small. Time per token falls for both the miner and the
+  custodians while their GEMMs are below saturation; on Bonsai's `gate|up` the miner went 20, 58, 92, 108 GMAC/s at
+  `T = 1, 4, 16, 48`. Whether it is still falling at image `T` is measured by `flow_lpn_bench` (section 4).
+* **Verdict (a), at this scope.** For FLUX.2 [klein] 4B with softmax attention on our 3PC path, per-token dark
+  cost does not fall with `T`: it rises, and the exponents are 95% of the bytes at 512x512. The variants that change
+  the slope are architectural: linear attention (the SANA family; our Gated-DeltaNet chunk is about 30 MB per token
+  per layer and flat in context), a fixed attention window, or a score kernel near the price of a product (64 B
+  instead of 7.1 KB per score would move the byte crossover to `T` of about 7,800). A GPU DPF kernel or a fused
+  truncate-and-LUT gate lowers the constant, not the slope.
+
+The idea's question turned to (b): if most of the cost is the exponents, a step-reuse scheme has to cover them.
 
 ## 3. Step reuse: what the run says
 
