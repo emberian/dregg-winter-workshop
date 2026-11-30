@@ -81,7 +81,7 @@ missing.
 * `2026-zero-knowledge-model-checking-2605.00487.txt` (fetched): ZK model checking with a
   *private* system and a public ranking-function certificate (explicit `2^12` states, or a
   symbolic scheme with Farkas certificates). It proves a different statement from ours, where
-  the system is public and the witness private. A private system needs a private EDB (§6).
+  the system is public and the witness private. A private system needs a private EDB (§8).
 * `2026-flowlog-rethinking-datalog-differential-dataflow-static-analysis-2607.23971.txt`: Datalog
   as the analysis IR; supports Datalog as the semantic layer.
 

@@ -49,6 +49,8 @@ private def tokens (s : String) : List String :=
 private def trim (s : String) : String :=
   String.ofList ((s.toList.dropWhile Char.isWhitespace).reverse.dropWhile Char.isWhitespace).reverse
 
+/-- `partial`: the recursion depth is the formula's nesting depth, bounded only by the input. A
+deeply nested spec exhausts the stack of `dsig-emit` and nothing else. -/
 private partial def parseSExp : List String → Except String (SExp × List String)
   | [] => throw "unexpected end of formula"
   | "(" :: rest => do

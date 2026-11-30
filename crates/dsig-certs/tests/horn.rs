@@ -581,3 +581,22 @@ fn zielonka_agrees_on_small_games() {
     let eve_dead_end = Game { eve: vec![true], prio: vec![2], succs: vec![vec![]] };
     assert_eq!(eve_region(&eve_dead_end), vec![false]);
 }
+
+/// Statements refuse ids outside the game or structure, and a comparison table the circuit cannot
+/// hold. The theorems' encodings (`gameEdb`, `kripkeEdb`) only name positions and worlds the Rust
+/// values describe.
+#[test]
+fn statements_refuse_ids_outside_the_game() {
+    let cert = ParityCertificate::d1();
+    let g = Game { eve: vec![true; 2], prio: vec![1, 2], succs: vec![vec![1], vec![0]] };
+    assert!(cert.statement(&g, 2, 0).is_ok());
+    assert!(cert.statement(&g, 2, 2).is_err(), "goal position 2 of a 2-position game");
+    let dangling = Game { succs: vec![vec![1], vec![5]], ..Game { eve: g.eve.clone(), prio: g.prio.clone(), succs: vec![] } };
+    assert!(cert.statement(&dangling, 2, 0).is_err(), "successor 5 of a 2-position game");
+    assert!(cert.statement(&g, 64, 0).is_err(), "a comparison table of 2080 rows in a 128-row circuit");
+    let nu = NuCtlCertificate::nu_fixture();
+    assert!(nu.statement(&nu_world(), NU_ROOT, 4).is_err(), "world 4 of a 4-world structure");
+    let mut m = nu_world();
+    m.succs[3] = vec![7];
+    assert!(nu.statement(&m, NU_ROOT, 0).is_err(), "successor 7 of a 4-world structure");
+}
