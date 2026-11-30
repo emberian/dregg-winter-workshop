@@ -7,6 +7,50 @@ import PanZk.OpenTheory.Stream
 
 open PanZk.OpenTheory
 
+/-- A type, with each operator marked undefined (`?`) or defined (`!`). -/
+partial def ppTyP : HolType → String
+  | .mk _ (.var v) => v
+  | .mk _ (.op n p args) =>
+    let mark := match p with | .undef => "?" | .def _ _ => "!"
+    if args.isEmpty then n.pp ++ mark
+    else "(" ++ n.pp ++ mark ++ " " ++ " ".intercalate (args.map ppTyP) ++ ")"
+
+/-- For a refused link, the first few leaf constants of an export that are
+not at an instance of the definition list's type for their name, with the
+article. Untrusted diagnostics. -/
+def instOffenders (paths : List String) (rs : List Report)
+    (order : List (List PanZk.HolMeta.XThm) → List OTName) : List String := Id.run do
+  match PanZk.HolMeta.xReports rs PanZk.HolMeta.initXS with
+  | .error _ _ => return []
+  | .ok ls _ =>
+    let lm := PanZk.HolMeta.lmapOf (PanZk.HolMeta.defListX ls (order ls))
+    let mut out : Array String := #[]
+    let mut seen : Std.HashSet String := {}
+    for (path, l) in paths.zip ls do
+      for y in l do
+        for t in y.c.e :: y.hs.map (·.e) do
+          let mut stack := [t]
+          let mut vis : Std.HashSet Nat := {}
+          while !stack.isEmpty && out.size < 8 do
+            match stack with
+            | [] => pure ()
+            | u :: rest =>
+              stack := rest
+              if !vis.contains u.id then
+                vis := vis.insert u.id
+                match u.kind with
+                | .const n _ ty =>
+                  match lm.get? n with
+                  | some T =>
+                    if (PanZk.HolMeta.tyMatchG T.typeOf ty []).isNone && !seen.contains n.pp then
+                      seen := seen.insert n.pp
+                      out := out.push s!"{path}: {n.pp} at {ppTyP ty}, defined at {ppTyP T.typeOf}"
+                  | none => pure ()
+                | .app f a _ => stack := f :: a :: stack
+                | .abs _ x _ => stack := x :: stack
+                | _ => pure ()
+    return out.toList
+
 /-- The defined names among a term's leaf constants, each node visited once. -/
 partial def leafNamesInto (dm : Std.HashMap OTName Term) (t : Term)
     (st : Std.HashSet Nat × Std.HashSet OTName) : Std.HashSet Nat × Std.HashSet OTName :=
@@ -153,7 +197,7 @@ def main (args : List String) : IO UInt32 := do
         let base := PanZk.HolMeta.baseOpenF Lx u
         let lm := PanZk.HolMeta.lmapOf Lx
         if base then
-          IO.println "BASE every open axiom is one of bool_defs' axioms: linked_bool applies, so every export's sequent holds in the base, with no assumption beyond these checks"
+          IO.println "BASE every open axiom is one of bool_defs' axioms: linkFast_bool (so linked_bool) applies, so every export's sequent holds in the base, assuming only these checks and that each file's lines were read as String.splitOn cuts its text (checkFile's reading is not verified; --whole reads the text whole for checkText)"
         else
           let off := u.filter fun a => !(a.hs.isEmpty &&
             PanZk.HolMeta.BoolDefs.axioms.any fun b => PanZk.HolMeta.tmEqE a.c.f b)
@@ -185,5 +229,7 @@ def main (args : List String) : IO UInt32 := do
         return if base then 0 else 3
       | .error e =>
         IO.println s!"VLINK rejected: {e}"
+        for o in instOffenders (reports.toList.map Prod.fst) rs orderOf do
+          IO.println s!"  not at an instance: {o}"
         return 1
   return if failed then 1 else 0

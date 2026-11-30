@@ -5,11 +5,16 @@ The link check over the shared store.
 
 `linkFast` transfers every article's exports into one shared store
 (`LinkFast`) and runs the checks of `linkValidate` there: equal erasures
-are equal ids, so the terms are compared in constant time, and an
+are equal ids, so two terms are compared by one id comparison, and an
 article's open axioms are found by looking up the exports of earlier
-articles by the id of their conclusion. `linkFast_sound`: when it returns
-a definition list and open axioms, `linkValidate` returns the same open
-axioms for that list, so `linked_validated` and `linked_bool` apply.
+articles by the id of their conclusion. The leaf scans (`topF`, `instF`,
+`envWFG`) still walk each term's structure, without erasing it.
+`linkFast_sound`: when it returns `Lx` and open axioms `u`,
+`linkValidate (eL Lx)` returns `u`'s axioms. The list it is about is
+`eL Lx`, the right-hand sides erased; `linkValidate Lx` itself fails,
+since interned terms carry ids. So `linked_validated` applies to `eL Lx`;
+`linked_bool` needs `baseOpenB` too, which `LinkFastBase.linkFast_bool`
+takes from `baseOpenF`.
 -/
 
 namespace PanZk.HolMeta
