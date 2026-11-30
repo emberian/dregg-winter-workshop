@@ -139,6 +139,7 @@ import Dsig.Emit.MlDsa65Teeth
 import Dsig.Emit.MlDsa.Kat
 import Dsig.Emit.Relations
 import Dsig.Emit.WotsMerkleWiring
+import Dsig.Emit.WotsMerkleWiringStmt
 import Dsig.Emit.Kat
 import Dsig.Compiler.Rvsdg
 import Dsig.Compiler.SlottedEgraph
