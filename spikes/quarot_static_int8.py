@@ -218,12 +218,19 @@ class QLinear(nn.Module):
         return y.to(x.dtype)
 
 
-def lut_silu(g_int, col_scale, l1, omax, s_s, gen, ctr):
-    """The wrap-free 2,049-bucket SiLU table on the exact integer gate `g_int` (`M x N`, integer-valued f64)."""
+def lut_exponent(l1):
+    """Per column, the largest integer `c` with `128 ||Wq[j]||_1 2^c < 2^30`."""
     c = torch.floor(torch.log2((2.0**30) / (X_ABS_MAX * l1.double().clamp(min=1))))
-    c = torch.where(X_ABS_MAX * l1.double() * torch.pow(2.0, c) >= 2.0**30, c - 1, c)
+    return torch.where(X_ABS_MAX * l1.double() * torch.pow(2.0, c) >= 2.0**30, c - 1, c)
+
+
+def lut_silu(g_int, col_scale, l1, omax, s_s, gen, ctr, u=None):
+    """The wrap-free 2,049-bucket SiLU table on the exact integer gate `g_int` (`M x N`, integer-valued f64). `u`
+    (uniform in `[0, 1)`, the mask's low bits over `2^20`) is drawn from `gen` unless given."""
+    c = lut_exponent(l1)
     v = g_int.double() * torch.pow(2.0, c - 20) + 1024.0
-    u = torch.rand(v.shape, generator=gen, dtype=torch.float64)
+    if u is None:
+        u = torch.rand(v.shape, generator=gen, dtype=torch.float64)
     idx = torch.floor(v + u)
     assert idx.min() >= 0 and idx.max() <= 2048, "bucket index out of [0, 2048]: the wrap-free bound failed"
     g_center = (idx - 1024.0) * torch.pow(2.0, 20 - c) * col_scale.double()
@@ -487,10 +494,43 @@ def self_check():
     g = torch.stack([X_ABS_MAX * l1, -X_ABS_MAX * l1]).double()
     ctr = Counters()
     lut_silu(g, torch.ones(l1.numel(), dtype=torch.float64), l1, 63, 1.0, torch.Generator().manual_seed(1), ctr)
-    c = torch.floor(torch.log2((2.0**30) / (X_ABS_MAX * l1.double())))
-    c = torch.where(X_ABS_MAX * l1.double() * torch.pow(2.0, c) >= 2.0**30, c - 1, c)
-    assert bool((X_ABS_MAX * l1.double() * torch.pow(2.0, c) < 2.0**30).all())
-    assert bool((X_ABS_MAX * l1.double() * torch.pow(2.0, c + 1) >= 2.0**30).all()), "c is not the largest"
+    # `lut_exponent` against an integer search (the loop of `nonlinear_falsifiers.rs`).
+    for j, n1 in enumerate(l1.tolist()):
+        c = 30
+        while X_ABS_MAX * n1 * 2.0**c >= 2**30:
+            c -= 1
+        assert int(lut_exponent(l1)[j]) == c, f"lut_exponent wrong at l1 = {n1}"
+    # `lut_silu`'s outputs against an integer oracle of the gate for columns with `c >= 0`: `g' = g 2^c + 2^30`, index
+    # `(g' + r) >> 20` with mask low bits `r = u 2^20`, entry `silu((idx - 1024) 2^(20 - c) s)` rounded to the output
+    # grid. Gates sit on and next to bucket edges, and `r` on both sides of the carry.
+    l1s = torch.tensor([1000, 4097, 8191], dtype=torch.int64)
+    cs = [int(v) for v in lut_exponent(l1s).tolist()]
+    assert all(c >= 0 for c in cs)
+    # Buckets 0.01 wide in gate units and a fine unclamped output grid, so neighbouring buckets give different
+    # outputs and an index off by one is visible.
+    scale = torch.tensor([0.01 / 2.0 ** (20 - c) for c in cs], dtype=torch.float64)
+    rows_g, rows_r = [], []
+    for edge in (-700, -3, 0, 1, 5, 700):
+        for off_r in ((0, 0), (1, 2**20 - 1), (-1, 1), (0, 2**20 - 1)):
+            gr, rr = [], []
+            for j, c in enumerate(cs):
+                gp = (edge * 2**20 + off_r[0]) + 2**30  # g' near the bucket edge `edge + 1024`
+                gr.append((gp - 2**30) // 2**c)  # an integer gate whose g' is at most 2^c below
+                rr.append(off_r[1])
+            rows_g.append(gr)
+            rows_r.append(rr)
+    g = torch.tensor(rows_g, dtype=torch.float64)
+    r = torch.tensor(rows_r, dtype=torch.float64)
+    s_s, omax = 1e-5, 10**7
+    got = lut_silu(g, scale, l1s, omax, s_s, None, Counters(), u=r / 2**20)
+    for i in range(g.shape[0]):
+        for j, c in enumerate(cs):
+            gp = int(g[i, j]) * 2**c + 2**30
+            idx = (gp + int(r[i, j])) >> 20
+            assert 0 <= idx <= 2048
+            entry = F.silu(torch.tensor((idx - 1024) * 2.0 ** (20 - c) * float(scale[j]), dtype=torch.float32))
+            want = float(torch.round(entry / s_s).clamp(-omax, omax) * s_s)
+            assert abs(float(got[i, j]) - want) <= 1e-9 * max(1.0, abs(want)), f"lut_silu differs at {i},{j}"
 
 
 def main():
