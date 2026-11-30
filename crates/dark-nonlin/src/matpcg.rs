@@ -19,8 +19,8 @@
 //! product `e_{L,b} e_{R,g}` has at most `t^2` terms, shared by a sum of point functions (SPFSS) through a
 //! public cuckoo batch code ([`Layout`]): `3 t^2` buckets for up to `2 t^2` points (both orientations of a pair, see
 //! below), each index in three of them, one [`vdpf_gen`] key per
-//! bucket, so full evaluation of a product is `3 L` leaf words before padding each bucket to a power of two, about
-//! `4.5 L` after (measured `4.46 L` to `4.50 L` at `L = 2^20 .. 2^26`, `t = 64`).
+//! bucket. A bucket's domain is padded to a power of two, but only the prefix of the tree that covers its members
+//! is expanded ([`vdpf1_eval_prefix`]), so evaluating a product is about `3 L` leaf words.
 //! Noise is regular: element `b`'s `t` nonzeros sit one per block of `L / t` consecutive indices.
 //!
 //! ## Three parties
@@ -533,8 +533,8 @@ impl Layout {
         &self.members[self.starts[b] as usize..self.starts[b + 1] as usize]
     }
 
-    /// Adds bucket-major leaf words (bucket `b`'s padded sub-domain after bucket `b - 1`'s) into `out` with the
-    /// partitioned pattern of [`spfss_eval_add`], without the point-function evaluation.
+    /// Adds bucket-major leaf words (bucket `b`'s members, rounded up to whole leaves, after bucket `b - 1`'s) into
+    /// `out` with the partitioned pattern of [`spfss_eval_add`], without the point-function evaluation.
     pub fn scatter_add_for_bench(&self, buf: &[u64], out: &mut [u64]) {
         let shift = (out.len().trailing_zeros() as usize).min(PART_BITS);
         let mut parts: Vec<Vec<(u32, u64)>> = vec![Vec::with_capacity(PART_FLUSH); out.len() >> shift];
@@ -553,16 +553,17 @@ impl Layout {
                     flush(part, out);
                 }
             }
-            off += 1 << self.bits[b];
+            off += self.bucket(b).len().div_ceil(VDPF_LEAF_SLOTS) * VDPF_LEAF_SLOTS;
         }
         for part in parts.iter_mut() {
             flush(part, out);
         }
     }
 
-    /// Leaf words one full evaluation of a product touches.
+    /// Leaf words one evaluation of a product computes: each bucket's members, rounded up to whole leaves
+    /// (`3 |G|` plus at most 7 per bucket).
     pub fn eval_words(&self) -> usize {
-        self.bits.iter().map(|&b| 1usize << b).sum()
+        (0..self.buckets).map(|b| self.bucket(b).len().div_ceil(VDPF_LEAF_SLOTS) * VDPF_LEAF_SLOTS).sum()
     }
 }
 
@@ -638,10 +639,20 @@ fn u(b: &[u8; 16]) -> u128 {
 /// `payload_len = 1`): seeds handled as `u128`, one AES call per level and side, no per-level copies beyond the
 /// two AES input buffers.
 pub fn vdpf1_eval_full(g: &AesGgm, key: &VdpfKey, out: &mut [u64], sc: &mut Vdpf1Scratch) {
+    vdpf1_eval_prefix(g, key, out, sc)
+}
+
+/// [`vdpf1_eval_full`] on the first `out.len()` points of the domain only: at each tree level only the nodes whose
+/// subtree meets `[0, out.len())` are expanded, so a bucket of `s` indices in a domain padded to `2^bits` costs
+/// about `s` leaf words, not `2^bits`.
+pub fn vdpf1_eval_prefix(g: &AesGgm, key: &VdpfKey, out: &mut [u64], sc: &mut Vdpf1Scratch) {
     debug_assert_eq!(key.payload_len, 1);
     let depth = key.domain_bits - VDPF_LEAF_BITS;
-    let leaves = 1usize << depth;
-    assert_eq!(out.len(), leaves << VDPF_LEAF_BITS);
+    let len = out.len();
+    assert!(len >= 1 && len <= 1usize << key.domain_bits);
+    // Leaves needed at the bottom, and nodes needed at level `lvl` (ceil of the leaf count over the subtree size).
+    let leaves_needed = len.div_ceil(VDPF_LEAF_SLOTS);
+    let need = |lvl: usize| leaves_needed.div_ceil(1usize << (depth - lvl));
     let Vdpf1Scratch { seeds, next, ts, nts, l, r, blk } = sc;
     seeds.clear();
     seeds.push(key.root_seed);
@@ -659,6 +670,7 @@ pub fn vdpf1_eval_full(g: &AesGgm, key: &VdpfKey, out: &mut [u64], sc: &mut Vdpf
         g.right.encrypt_blocks(r);
         next.clear();
         nts.clear();
+        let keep = need(lvl + 1);
         for i in 0..seeds.len() {
             let s = u(&seeds[i]);
             let (mut cl, mut cr) = (u(&l[i]) ^ s, u(&r[i]) ^ s);
@@ -676,6 +688,8 @@ pub fn vdpf1_eval_full(g: &AesGgm, key: &VdpfKey, out: &mut [u64], sc: &mut Vdpf
             nts.push(tl);
             nts.push(tr);
         }
+        next.truncate(keep);
+        nts.truncate(keep);
         std::mem::swap(seeds, next);
         std::mem::swap(ts, nts);
     }
@@ -693,6 +707,9 @@ pub fn vdpf1_eval_full(g: &AesGgm, key: &VdpfKey, out: &mut [u64], sc: &mut Vdpf
     for (leaf, &t) in ts.iter().enumerate() {
         for slot in 0..VDPF_LEAF_SLOTS {
             let x = leaf * VDPF_LEAF_SLOTS + slot;
+            if x >= len {
+                break;
+            }
             let mut v = fp61_reduce128(u(&blk[x]) ^ u(&l[x]));
             if t {
                 v = fp61_add(v, key.leaf_cw[slot]);
@@ -741,9 +758,13 @@ pub fn spfss_eval_add(g: &AesGgm, lay: &Layout, half: &SpfssHalf, out: &mut [u64
         part.clear();
     };
     for (b, k) in half.keys.iter().enumerate() {
-        es.tmp.resize(1 << k.domain_bits, 0);
-        vdpf1_eval_full(g, k, &mut es.tmp, &mut es.sc);
-        for (&x, &v) in lay.bucket(b).iter().zip(es.tmp.iter()) {
+        let members = lay.bucket(b);
+        if members.is_empty() {
+            continue;
+        }
+        es.tmp.resize(members.len(), 0);
+        vdpf1_eval_prefix(g, k, &mut es.tmp, &mut es.sc);
+        for (&x, &v) in members.iter().zip(es.tmp.iter()) {
             let part = &mut es.parts[(x as usize) >> shift];
             part.push((x, v));
             if part.len() == PART_FLUSH {
@@ -1248,7 +1269,15 @@ mod tests {
                 for k in [&k0, &k1] {
                     let mut out = vec![0u64; 1 << bits];
                     vdpf1_eval_full(&g, k, &mut out, &mut sc);
-                    assert_eq!(out, crate::aes_ggm::vdpf_eval_full(&g, k), "bits {bits}");
+                    let full = crate::aes_ggm::vdpf_eval_full(&g, k);
+                    assert_eq!(out, full, "bits {bits}");
+                    // Prefixes that end inside a leaf, on a leaf boundary, and one short of the domain.
+                    for len in [1usize, 5, 8, 9, (1 << bits) / 3 + 1, (1 << bits) - 1] {
+                        let len = len.clamp(1, 1 << bits);
+                        let mut pre = vec![0u64; len];
+                        vdpf1_eval_prefix(&g, k, &mut pre, &mut sc);
+                        assert_eq!(pre[..], full[..len], "bits {bits} len {len}");
+                    }
                 }
             }
         }
