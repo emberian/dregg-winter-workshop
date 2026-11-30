@@ -68,10 +68,10 @@ private partial def parseSExp : List String → Except String (SExp × List Stri
   | ")" :: _ => throw "unexpected )"
   | a :: rest => pure (.atom a, rest)
 
+/-- A non-empty string of ASCII digits (`String.toNat?` also accepts `_` separators). -/
 private def nat (s : String) : Except String Nat :=
-  match s.toNat? with
-  | some n => pure n
-  | none => throw s!"expected a number, got {s}"
+  if s.isEmpty || !s.all Char.isDigit then throw s!"expected a number, got {s}"
+  else pure (s.foldl (fun n c => 10 * n + (c.toNat - '0'.toNat)) 0)
 
 private partial def toCtl : SExp → Except String Dsig.Horn.Ctl.Ctl
   | .atom "tt" => pure .tt
@@ -181,14 +181,22 @@ def hornSpec (kind text : String) : Except String HornArtifact := do
   | .error _ => false
 
 #guard match hornSpec "ctl-nu" "ctl-nu v1\nlog_rows 6\nlog_range 6\nformula (and (ag (or (p 0) (p 1))) (and (eg (p 0)) (ax tt)))\n" with
-  | .ok a => a.spec.circuit == Dsig.Horn.CtlNu.nuCircuit Dsig.Horn.CtlNu.nuFixture 6 6
+  | .ok a => a.spec.circuit == Dsig.Horn.CtlNu.nuCircuit Dsig.Horn.CtlNu.nuFixture 6 6 &&
+      a.descriptor == Dsig.Horn.gfpDescriptor (Dsig.Horn.CtlNu.nuCircuit Dsig.Horn.CtlNu.nuFixture 6 6)
   | .error _ => false
 
 #guard match hornSpec "ctl" "ctl v1\nlog_rows 6\nlog_range 6\nformula (or (and (eu (p 0) (p 1)) (and (ax (np 1)) (ex tt))) (au (p 0) (p 1)))\n" with
-  | .ok a => a.spec.circuit == Dsig.Horn.Ctl.ctlCircuit Dsig.Horn.Ctl.ctlFixture 6 6
+  | .ok a => a.spec.circuit == Dsig.Horn.Ctl.ctlCircuit Dsig.Horn.Ctl.ctlFixture 6 6 &&
+      a.descriptor == compileDatalogDescriptor (Dsig.Horn.Ctl.ctlCircuit Dsig.Horn.Ctl.ctlFixture 6 6)
+  | .error _ => false
+
+#guard match hornSpec "parity" "parity v1\nd 1\nlog_rows 7\nlog_range 6\n" with
+  | .ok a => a.descriptor == Dsig.Horn.gfpDescriptor (Dsig.Horn.Parity.parityCircuit 1 7 6)
   | .error _ => false
 
 -- refusals
+#guard (hornSpec "ctl" "ctl v1\nlog_rows 6\nlog_range 6\nformula (p 1_0)\n").toOption.isNone
+#guard (hornSpec "parity" "parity v1\nd 2\nlog_rows 2_4\nlog_range 6\n").toOption.isNone
 #guard (hornSpec "ctl" "ctl v1\nlog_rows 6\nlog_range 6\nformula (eg (p 0))\n").toOption.isNone
 #guard (hornSpec "ctl-nu" "ctl-nu v1\nlog_rows 6\nlog_range 6\nformula (eu (p 0) (p 1))\n").toOption.isNone
 #guard (hornSpec "parity" "parity v1\nd 2\nlog_rows 7\n").toOption.isNone

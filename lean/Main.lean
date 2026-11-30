@@ -307,9 +307,13 @@ def main (args : List String) : IO UInt32 := do
     return ← emitStratSpec spec out
   if let "policy" :: spec :: out :: _ := args then
     return ← emitPolicySpec spec out
-  if let kind :: spec :: out :: _ := args then
+  if let kind :: rest := args then
     if ["parity", "ctl", "ctl-nu"].contains kind then
-      return ← emitHornSpec kind spec out
+      match rest with
+      | spec :: out :: [] => return ← emitHornSpec kind spec out
+      | _ =>
+        IO.eprintln s!"usage: dsig-emit {kind} SPEC OUT"
+        return 2
   let check := args.contains "--check"
   let root ← resolveRoot (args.filter (· != "--check"))
   match allArtifacts root with
