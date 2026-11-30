@@ -273,10 +273,15 @@ fn inst_lin(l: &Lin, vals: &[Fp]) -> Lin {
 }
 
 impl LoadedCircuit {
-    /// `R1csSubst.instTape vals`: the template with its parameters fixed to `vals` (the caller
-    /// checks `vals.len() == num_params`).
+    /// `R1csSubst.instTape vals`: the template with its parameters fixed to `vals`. A vector of
+    /// the wrong length gives an invalid tape. (`load_pinned_circuit` checked that the parameters
+    /// are the first base wires and that no multiplication writes one, so every `dst >= k`.)
     pub(crate) fn instantiate(&self, vals: &[Fp], t: &mut Tape) {
         let k = vals.len();
+        if k != self.num_params {
+            t.invalid = true;
+            return;
+        }
         t.base_ids = self.tape.base_ids.iter().filter(|&&i| i as usize >= k).map(|&i| i - k as u32).collect();
         t.num_wires = self.tape.num_wires - k;
         t.wire_depth = self.tape.wire_depth[k..].to_vec();
@@ -366,7 +371,7 @@ impl<W: PinnedWitness> Relation for Pinned<'_, W> {
     /// The pinned template with its parameters fixed to the statement's values.
     fn build_tape(&self, t: &mut Tape) {
         match (pinned_circuit(W::NAME, self.0.shape()), self.0.param_values()) {
-            (Some(c), Some(v)) if v.len() == c.num_params => c.instantiate(&v, t),
+            (Some(c), Some(v)) => c.instantiate(&v, t),
             // No emitted circuit for this shape, or a malformed statement: nothing verifies.
             _ => t.invalid = true,
         }

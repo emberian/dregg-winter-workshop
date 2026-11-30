@@ -183,6 +183,10 @@ impl Local<'_> {
     /// The parameter values (`Dsig.DarkCoord.Dispatch.LocalStmt.params`). `None` if a digest is
     /// malformed.
     fn param_values(&self) -> Option<Vec<Fp>> {
+        // The header limb pair of the slot is `(slot, 0)` (`LocalStmt.WF`: `slot < 2^32`).
+        if self.slot >> 32 != 0 {
+            return None;
+        }
         Some(local_params(
             self.m.epoch,
             self.slot as u64,
@@ -946,8 +950,8 @@ mod tests {
     }
 
     /// The demand is a parameter fixed in the proved tape: a witness that balances against one
-    /// demand satisfies no row set of another (proving fails), and the honest proof for one
-    /// demand does not verify for another.
+    /// demand does not satisfy the tape instantiated for another demand with the same gap cap
+    /// (proving fails on the demand rows).
     #[test]
     fn balance_demand_is_fixed_in_the_proved_tape() {
         let mut rng = XofRng::from_seed([29; 32]);
@@ -969,9 +973,12 @@ mod tests {
             .flat_map(|s| (0..PORT).map(move |k| (s, k)))
             .map(|(s, k)| parties.iter().fold(0, |a, p| a ^ p.ports[s][k]))
             .collect();
+        // Move one unit of bus-1 demand from period 1 to period 2: the price is the same, so the
+        // gap cap is unchanged and only the demand rows can fail.
         let mut other = m.clone();
         other.demand[1][1] = 0;
-        other.demand[1][0] = 1;
+        other.demand[2][1] = 1;
+        assert_eq!(Balance { m: &other, locals: &locals }.gap_cap(), Balance { m: &m, locals: &locals }.gap_cap());
         let honest = proof::prove_local(&Pinned(&Balance { m: &m, locals: &locals }), &x, &mut rng).expect("honest");
         proof::verify(&Pinned(&Balance { m: &m, locals: &locals }), &honest).expect("honest balance verifies");
         assert!(proof::verify(&Pinned(&Balance { m: &other, locals: &locals }), &honest).is_err());
@@ -1188,8 +1195,6 @@ mod tests {
         c.instantiate(&vals, &mut t);
         assert_eq!(tape_pin(&t, c.shape[0], c.shape[1]), inst("dispatch_balance_2"));
         // The encoder reproduces the pinned template itself (it is the Lean encoder).
-        let mut t = crate::proof::Tape::new();
-        c.instantiate(&[], &mut t);
         let (_, _, _, bytes, _) = crate::tape_loader::CIRCUITS[0];
         let root = dsig_piop::dcbor::decode(bytes).unwrap();
         let dsig_piop::dcbor::Cbor::Map(kv) = root else { panic!() };
@@ -1197,7 +1202,11 @@ mod tests {
         dsig_piop::dcbor::encode(&kv[1].1, &mut tape_bytes);
         let mut want = [0u8; 32];
         dsig_field::keccak::turboshake256(&tape_bytes, 0x21, &mut want);
-        assert_eq!(tape_pin(&t, c.shape[0], c.shape[1]), want);
+        assert_eq!(tape_pin(&c.tape, c.shape[0], c.shape[1]), want);
+        // A parameter vector of the wrong length instantiates nothing that verifies.
+        let mut t = crate::proof::Tape::new();
+        c.instantiate(&vals[1..], &mut t);
+        assert!(t.invalid);
     }
     #[test]
     fn private_dp_matches_independent_trajectory_enumeration() {
