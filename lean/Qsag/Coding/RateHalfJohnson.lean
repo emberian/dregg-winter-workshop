@@ -10,19 +10,22 @@ import Qsag.Tactic.AssuranceKit
 # Rate-1/2 Stage 0 at the Johnson radius
 
 The rate-1/2 zk-Hem v2 profiles (wire tags 18–19) run Stage 0 on `n = 2^(logCells + 1 - s)`
-fibers with `s` binary affine folds. This module certifies a Stage-0 query budget at an
-agreement `A` between the Johnson radius and the unique-decoding radius, at `2^-266` per round,
-from proved statements over `F_{p^5}`:
+fibers with `s` binary affine folds (`cwyz_duet_fold_fp5`). This module certifies a Stage-0 query
+budget at a fiber agreement `A` between the Johnson radius and the unique-decoding radius, at
+`2^-266` per round, from proved statements over `F_{p^5}`:
 
-* every fold level `j < s` (virtual domain `n 2^j`, degree bound `n 2^j / 2 + 2`, agreement
-  `A 2^j`) passes `slicedParamsOk`, so `slicedParamsOk_sound` gives an `AffineFoldDecompBound`
-  over the whole challenge field, with at most `2^-266 |F|²` exceptional challenge pairs;
-* the Stage-0 word has a Johnson list of at most `L` codewords at agreement `A 2^s`
-  (`rsClose_length_le`), and the five out-of-domain points leave at most one of them consistent
-  except on a `2^-266` fraction of samples (`rs_ood_pins_list`);
-* the mask line meets the hypotheses of DKT26 Theorem 5.12 (cited, as for the unique-decoding
-  profile) at multiplicity `maskM`, with the joint-list term at agreement `A`;
-* the exact distinct-fiber query bound `(A + s)_Q 2^266 < (n)_Q`.
+* fold level `j < s` runs at degree `degAt j = (n/2 + 3) 2^j - 1` and threshold
+  `agreeAt j = 2^j (A - 2) + 2`, the degree and agreement of the antipodal lift
+  (`fold_pair_lift`); with `slicedParamsOk_sound`, a far parent word has a close fold output on at
+  most `2^-266 |F|²` challenge pairs, and is far at the next level down otherwise
+  (`check_fold_rounds`);
+* a Stage-0 word is either in a Johnson list of at most `L` codewords at the top level, which five
+  out-of-domain points pin to one member except on a `2^-266` fraction (`check_entry_list`), or
+  far at the top (`far_of_not_in_list`);
+* a far final word passes the queries with probability below `(A - 1)_Q / (n)_Q < 2^-266`
+  (`check_queries`);
+* the mask line meets the arithmetic hypotheses of DKT26 Theorem 5.12 (cited) at `maskM`
+  (`check_mask`).
 
 `quinticEnum` lists every element of `F_{p^5}` once, so the challenge set and the sample space in
 these statements are the whole field. The composition of the rounds into the v2 round-by-round
@@ -719,6 +722,12 @@ theorem tooth_mask_sixteen :
     ¬ (check { table 28 with maskM := 16 } = true) := by
   decide +kernel
 
+/-- An agreement at which the top-level Johnson denominator vanishes fails the entry check by
+    itself. -/
+theorem tooth_entry_at_johnson_radius :
+    ¬ (entryOk { table 28 with A := 5931645 } = true) := by
+  decide +kernel
+
 /-- One query fewer misses the exact query bound. -/
 theorem tooth_one_query_fewer :
     ¬ (check { table 28 with queries := (table 28).queries - 1 } = true) := by
@@ -743,6 +752,7 @@ theorem tooth_unique_interpolation :
 #tooth_pair Qsag.RateHalfJohnson.table_certified vs Qsag.RateHalfJohnson.tooth_mask_sixteen
 #tooth_pair Qsag.RateHalfJohnson.table_certified vs Qsag.RateHalfJohnson.tooth_one_query_fewer
 #tooth_pair Qsag.RateHalfJohnson.table_certified vs Qsag.RateHalfJohnson.tooth_unique_interpolation
+#tooth_pair Qsag.RateHalfJohnson.table_certified vs Qsag.RateHalfJohnson.tooth_entry_at_johnson_radius
 
 end RateHalfJohnson
 end Qsag
