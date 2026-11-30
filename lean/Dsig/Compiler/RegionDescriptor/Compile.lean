@@ -19,8 +19,8 @@ All three are for `IsWord` regions with `regionCost r ≤ 2 ^ 24`.
 Input word `i` is row `i` of table `w` and output word `j` is row `regionOutputRow r j`, the
 `j`-th of the last `b` rows of the circuit. Each port row holds the low and high 32-bit halves
 of its word in the public columns `plo` and `phi` (`regionInputCells`, `regionOutputCells`,
-`regionStatement_inputCells`, `regionStatement_outputCells`). On every other row both public
-columns are `0` (`regionStatement_other`), and no gate reads them there: the public-row gates
+`regionStatement_inputCells`, `regionStatement_outputCells`). On every other row of table `w`
+both public columns of the statement are `0` (`regionStatement_other`), and no gate reads them there: the public-row gates
 are multiplied by the preprocessed selector `ip`, which is `0` off the port rows.
 
 `decodeInputs` and `decodeOutputs` read the port words off any public assignment, and
