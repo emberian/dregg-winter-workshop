@@ -1,7 +1,7 @@
 //! The leaf-tier Ajtai product `A_2 s` of [`crate::commit::commit_fp`] as one int8 matrix product.
 //!
 //! For a rank-`SIS_RANK` matrix `A` of `cols` ring columns over `Z_p61[X] / (X^64 + 1)` and a short
-//! witness `s` (coefficients in `[-2^15, 2^15)`), coefficient `c` of row `r` of `A s` is
+//! witness `s` (coefficients in `[-2^14, 2^14)`), coefficient `c` of row `r` of `A s` is
 //! `sum_(j, t) a_(r, j, c - t) s_(j, t)` with the negacyclic sign folded into `A`: an entry
 //! `-a` is stored as `p - a`. So `A s = A_T s` for the public `(SIS_RANK * 64) x (64 cols)` matrix
 //! `A_T` with entries in `[0, p)`. Every entry is split into eight unsigned bytes and every witness
@@ -26,7 +26,8 @@ use crate::ring64::{RING_DIM, Ring64Coeff, Ring64Ntt, centered_fp};
 
 /// Unsigned byte planes of a 61-bit residue.
 pub const A_PLANES: usize = 8;
-/// Balanced signed byte planes of a witness coefficient in `[-2^15, 2^15)`.
+/// Balanced signed byte planes of a witness coefficient in `[-2^14, 2^14)` (`lo + 256 hi` with
+/// `lo` in `[-128, 128)` reaches `hi` in `[-64, 64)`, inside an `i8`).
 pub const S_PLANES: usize = 2;
 /// Output rows of the GEMM: `(r, c, pa)`.
 pub const M_ROWS: usize = SIS_RANK * RING_DIM * A_PLANES;
@@ -130,7 +131,7 @@ impl Int8Ajtai {
             for (j, e) in s.iter().enumerate() {
                 for (t, &v) in e.0.iter().enumerate() {
                     let x = centered_fp(v);
-                    assert!((-(1 << 15)..(1 << 15)).contains(&x), "witness coefficient outside [-2^15, 2^15)");
+                    assert!((-(1 << 14)..(1 << 14)).contains(&x), "witness coefficient outside [-2^14, 2^14)");
                     let lo = ((x + 128).rem_euclid(256) - 128) as i8;
                     let hi = ((x - lo as i64) >> 8) as i8;
                     let k = j * RING_DIM + t;
@@ -370,7 +371,7 @@ mod tests {
     }
 
     /// Every available kernel agrees with the NTT-domain product bit for bit, at the witness
-    /// extremes `-2^15` and `2^15 - 1` as well as on random short slices, including a slice
+    /// extremes `-2^14` and `2^14 - 1` as well as on random short slices, including a slice
     /// narrower than the matrix.
     #[test]
     fn int8_products_equal_the_ntt_ajtai_product() {
@@ -379,9 +380,9 @@ mod tests {
         let int8 = Int8Ajtai::new(&mat);
         let mut rng = SplitMix64::new(3);
         let mut slices: Vec<Vec<Ring64Coeff>> = (0..5).map(|_| short_slice(&mut rng, cols, 1 << 10)).collect();
-        slices.push(short_slice(&mut rng, cols, 1 << 15));
-        slices.push(vec![Ring64Coeff::from_signed([-(1 << 15); RING_DIM]); cols]);
-        slices.push(vec![Ring64Coeff::from_signed([(1 << 15) - 1; RING_DIM]); cols]);
+        slices.push(short_slice(&mut rng, cols, 1 << 14));
+        slices.push(vec![Ring64Coeff::from_signed([-(1 << 14); RING_DIM]); cols]);
+        slices.push(vec![Ring64Coeff::from_signed([(1 << 14) - 1; RING_DIM]); cols]);
         slices.push(short_slice(&mut rng, cols - 4, 1 << 10));
         let refs: Vec<&[Ring64Coeff]> = slices.iter().map(Vec::as_slice).collect();
         let want: Vec<[Ring64Ntt; SIS_RANK]> =
@@ -398,13 +399,14 @@ mod tests {
         assert!(ran >= 1);
     }
 
-    /// A witness coefficient outside the two signed byte planes is refused, not wrapped.
+    /// A witness coefficient outside the two signed byte planes is refused, not wrapped: at `2^14`
+    /// the high plane would still fit, so the guard is the range check, not the `i8` cast.
     #[test]
-    #[should_panic(expected = "outside [-2^15, 2^15)")]
+    #[should_panic(expected = "outside [-2^14, 2^14)")]
     fn refuses_a_witness_coefficient_past_two_byte_planes() {
         let mat = random_matrix(2, 4);
         let int8 = Int8Ajtai::new(&mat);
-        let s = vec![Ring64Coeff::from_signed([1 << 15; RING_DIM]); 2];
+        let s = vec![Ring64Coeff::from_signed([1 << 14; RING_DIM]); 2];
         int8.commit_slices(&[&s], Kernel::Scalar);
     }
 

@@ -20,6 +20,7 @@ use crate::ring64::{RING_DIM, RING_WIRE_BYTES, Ring64Coeff, Ring64Ntt, dot_ring_
 /// the evaluation of exactly one element (the ring splits completely), so no canonicity check is
 /// needed on construction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
 pub struct Ring64(pub Ring64Ntt);
 
 impl Ring64 {
@@ -59,10 +60,14 @@ impl LabRing for Ring64 {
     }
     fn dot(a: &[Self], b: &[Self]) -> Self {
         assert_eq!(a.len(), b.len());
-        // `Ring64` is `repr(Rust)` around one field; copy rather than transmute.
-        let a: Vec<Ring64Ntt> = a.iter().map(|x| x.0).collect();
-        let b: Vec<Ring64Ntt> = b.iter().map(|x| x.0).collect();
-        Self(dot_ring_ntt(&a, &b))
+        // SAFETY: `Ring64` is `repr(transparent)` over `Ring64Ntt`.
+        let (a, b) = unsafe {
+            (
+                core::slice::from_raw_parts(a.as_ptr().cast::<Ring64Ntt>(), a.len()),
+                core::slice::from_raw_parts(b.as_ptr().cast::<Ring64Ntt>(), b.len()),
+            )
+        };
+        Self(dot_ring_ntt(a, b))
     }
     fn from_signed(c: &[i64]) -> Self {
         Self(Ring64Coeff::from_signed(c.try_into().expect("64 coefficients")).to_ntt())
