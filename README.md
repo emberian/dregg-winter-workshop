@@ -30,8 +30,9 @@ Licensed under `MIT OR Apache-2.0`.
   proves `Relation st` (`lean/PanZk/Passkey/Relation.lean`): an assertion passing the WebAuthn
   L3 §7.2 checks that file keeps, signed by the key behind a public commitment. The glue is a
   Pancake program. SHA-256, P-256 ECDSA and a clientDataJSON automaton are coprocessors.
-  `passkey_sound` (`Chain.lean`) concludes `Relation st` when the handlers accept and the
-  externalized run returns 0. That the handlers accept follows from the coprocessors and wiring
+  `passkey_sound` (`Chain.lean`) concludes `Relation st` when the passkey's handlers (SHA-256,
+  P-256, the automaton) accept, the externalized run ends normally with result 0, and the
+  statement passes the shape and base checks the prover's statement check enforces. That the handlers accept follows from the coprocessors and wiring
   is tested, not proved, and the proof-system links are open (`PASSKEY.md` §3, P6 and P8). It is
   **not zero-knowledge yet**: it uses the plain spine commitment and non-hiding provers.
 - **SHA-256 over `GF(2)`** (`crates/panzk-xorand`). The compression is 23,296 AND rows with XOR
@@ -42,8 +43,9 @@ Licensed under `MIT OR Apache-2.0`.
   `docs/PASSKEY.md` §5).
 - **VOLE-in-the-head with a Quicksilver check** (`crates/panzk-voleith`), a second prover for the
   same XOR-AND rows. `voleqs_sha256` (`PanZk.Zkvm.VoleQs`) concludes that the claimed digest is
-  `sha256Compress` of the committed block, given the VOLE correlation, distinct keys, a
-  non-cancelling batching vector and ordered rows. Extraction in the random-oracle model, the
+  `sha256Compress` of the committed block, given accepting runs at three distinct keys, the VOLE
+  correlation, `H_in` wires keyed as constants, claims covering every digest bit, ordered rows,
+  and a batching vector that does not cancel the defects. Extraction in the random-oracle model, the
   PRG and the commitment hash are not proved.
 - **An OpenTheory checker** (`lean/PanZk/OpenTheory/`, [`notes/hol-metatheory.md`](notes/hol-metatheory.md)),
   proved sound in `lean/PanZk/HolMeta/`. The HOL4 articles of CakeML's Pancake semantics and
@@ -87,13 +89,15 @@ call, from every ready state holding `sIn`'s memory and clock, returns a value w
 `panzk-emit` runs. It checks that variables are used in scope at their shape, that addresses,
 conditions and operands are words, and that memory is not read where the translation drops the
 read (`CompileProof/SafeCheck.lean`). The failures it leaves are loads and stores outside the
-memory, and a body that ends without returning or with `break` or `continue`. Each carries over to the crepLang run of the translation
-(`safe_error_reflected`, `entry_error_reflected`), and a satisfying witness rules it out.
+memory, and a body that ends without returning or with `break` or `continue`. Each carries over
+to the crepLang run of the entry call (`entry_error_reflected`; `safe_error_reflected` for
+statements), and a satisfying witness rules it out.
 
 `pan_sound` has the same conclusion without the check, for a run assumed to exist and not to
 fail. `pan_complete`: from an `ok` input state, a run that returns, with its clock within the loop
-bound, has a final state that matches its returned word, memory and clock, and whose statement
-dsig's honest witness satisfies. `compile_sound` and `compile_complete` say the
+bound, has a final state whose statement dsig's honest witness satisfies. Its returned word is
+read as in `pan_sound_strong` (the first word, or `0` when the value is not one word), and its
+memory and clock match. It assumes the same `2^64` and `2^24` bounds. `compile_sound` and `compile_complete` say the
 same for the crepLang fragment, with the whole final state. `pan_valid` / `compile_valid` say the
 descriptor passes `validateDescriptor`. dsig-v2's theorem-chain audit printed the axioms of
 `pan_sound`, `compile_prog_correct` and the emitter theorems: `propext`, `Classical.choice` and
