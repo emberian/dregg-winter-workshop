@@ -129,6 +129,8 @@ pub enum TermKind {
     MaskLine,
     Shift,
     Final,
+    /// The challenge `xi` that adds the two round-0 claims of a [`PairSchedule`].
+    Batch,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -807,6 +809,203 @@ impl Schedule {
         let plain_cells = 1u64 << (self.config.num_vars + 1);
         let committed = (1u64 << r0.log_domain) as f64 * (1.0 + 5.0 / (1u64 << r0.fold_vars) as f64);
         committed / plain_cells as f64 - 1.0
+    }
+}
+
+/// The calculator of a shared-rounds opening of two commitments made with the same
+/// parameters ([`crate::pair`]).
+///
+/// Round 0 runs once per commitment, exactly as in a single opening ([`Schedule`] round 0:
+/// out-of-domain samples, claim combination, `k0` sumcheck variables, the mask line), with the
+/// same query positions for both trees. Then a challenge `xi` adds the two running claims, and
+/// the next oracle is the stacked `G(b, x) = (1 - b) g_A(x) + b g_B(x)` (`b` the lowest
+/// variable, code dimension `2 D_1`), and every later round is plain WHIR on `G`.
+///
+/// Error terms beyond the single schedule's round 0:
+/// * `Batch`: `xi` makes a false pair of claims true for some pair of list elements with
+///   probability at most `l_0^2 / |E|`;
+/// * round-0 `Shift`: one query set checks two oracles, so the query part is charged twice
+///   (`2 (1 - delta_0)^t`), and the combination of the `2 t + s + 1` new constraints on `G` costs
+///   `l_G (2 t + s + 1) / |E|`;
+/// * the terms of the rounds of `G` ([`Schedule`]'s, with `G`'s out-of-domain samples and lists,
+///   reported as rounds `1..`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PairSchedule {
+    /// The parameters both commitments are made with. Only round 0 is used by the pair; its
+    /// queries are those of a schedule one target bit higher, which pays the union bound.
+    pub single: Schedule,
+    /// Rounds of the stacked oracle `G`.
+    pub g_rounds: Vec<RoundSpec>,
+    /// Out-of-domain samples of `G`.
+    pub g_ood: usize,
+    pub final_vars: usize,
+    pub final_dim: usize,
+    pub terms: Vec<RbrTerm>,
+    pub required_rbr_bits: f64,
+    pub rbr_bits: f64,
+    pub qrom_bits: f64,
+    pub challenge_rounds: usize,
+    pub proof_bytes_max: usize,
+}
+
+impl PairSchedule {
+    /// `config` (zero knowledge or not) at initial domain `2^d0`, round-0 fold `k0` and the
+    /// folds of `G`, which cover `vars - k0 + 1` variables down to `final_vars` in `2..=8`.
+    pub fn new(config: Config, d0: usize, k0: usize, g_folds: Vec<usize>) -> Result<Self, ScheduleError> {
+        if g_folds.is_empty() || g_folds.iter().any(|&k| !(1..=8).contains(&k)) || !(1..=8).contains(&k0) {
+            return Err(ScheduleError::Fold);
+        }
+        let mut single_folds = vec![k0];
+        single_folds.extend_from_slice(&g_folds);
+        let last = single_folds.len() - 1;
+        single_folds[last] -= 1;
+        if single_folds[last] == 0 {
+            single_folds.pop();
+        }
+        if single_folds.len() < 2 {
+            return Err(ScheduleError::Size);
+        }
+        let single = Schedule::from_plan(Config { target_bits: config.target_bits + 1.0, ..config }, d0, single_folds)?;
+        let regime = config.regime;
+        let r0 = single.rounds[0];
+        let total_folds: usize = k0 + g_folds.iter().sum::<usize>();
+        let g_vars = single.vars - k0 + 1;
+        let g_total: usize = g_folds.iter().sum();
+        if g_total >= g_vars || !(2..=8).contains(&(g_vars - g_total)) {
+            return Err(ScheduleError::Size);
+        }
+        let final_vars = g_vars - g_total;
+        // Per commitment: out-of-domain, gamma, `k0` sumcheck, mask; then `xi`; then `G`'s
+        // out-of-domain, the round-0 queries, `gamma_G`; then per round of `G` its sumcheck,
+        // out-of-domain, queries and combination.
+        let k_bound = 2 * (k0 + 3) + 1 + 3 + g_folds.iter().sum::<usize>() + 3 * g_folds.len();
+        let target = required_rbr_bits(config.target_bits, k_bound, LOG_QUERY_BUDGET);
+
+        let mut g_rounds = Vec::with_capacity(g_folds.len());
+        let mut dim = 2 * ceil_div_pow2(r0.dim, k0);
+        let mut log_domain = r0.log_domain - 1;
+        for (i, &kv) in g_folds.iter().enumerate() {
+            if log_domain <= kv {
+                return Err(ScheduleError::Size);
+            }
+            let rho = max_rate(dim, log_domain, kv);
+            let (r, t) = choose_round(regime, dim, rho, log_domain, kv, total_folds, false, target)
+                .ok_or(ScheduleError::Infeasible { round: i + 1 })?;
+            g_rounds.push(RoundSpec {
+                fold_vars: kv,
+                log_domain,
+                dim,
+                queries: t,
+                ood_next: 0,
+                rate: rho,
+                delta: r.delta,
+                eta: r.eta,
+                list: r.list,
+                per_query_bits: r.per_query_bits,
+            });
+            dim = ceil_div_pow2(dim, kv);
+            log_domain -= 1;
+        }
+        let final_dim = dim;
+        let g_ood = ood_samples(g_rounds[0].list, g_rounds[0].dim, target, 0);
+        for i in 0..g_rounds.len() - 1 {
+            g_rounds[i].ood_next = ood_samples(g_rounds[i + 1].list, g_rounds[i + 1].dim, target, 0);
+        }
+
+        let mut terms: Vec<RbrTerm> = single
+            .terms
+            .iter()
+            .filter(|t| t.round == 0 && t.kind != TermKind::Shift && t.kind != TermKind::Final)
+            .copied()
+            .collect();
+        terms.push(RbrTerm { round: 0, kind: TermKind::Batch, bits: FIELD_BITS - 2.0 * r0.list.log2() });
+        let g0 = &g_rounds[0];
+        let query = r0.queries as f64 * r0.per_query_bits - 1.0;
+        let comb = FIELD_BITS - (g0.list * (2 * r0.queries + g_ood + 1) as f64).log2();
+        terms.push(RbrTerm { round: 0, kind: TermKind::Shift, bits: sum_bits(query, comb) });
+        terms.extend(
+            Schedule::terms(regime, &g_rounds, g_ood, false, total_folds)
+                .into_iter()
+                .map(|t| RbrTerm { round: t.round + 1, ..t }),
+        );
+        let rbr_bits = terms.iter().map(|t| t.bits).fold(f64::INFINITY, f64::min);
+        let challenge_rounds = 2 * ((single.ood0 > 0) as usize + 1 + k0 + config.zk as usize)
+            + 1
+            + Schedule::challenge_rounds(&g_rounds, g_ood, false)
+            + 1;
+        if challenge_rounds > k_bound {
+            return Err(ScheduleError::QromHypotheses);
+        }
+        let verifier_queries: usize = r0.queries + g_rounds.iter().map(|r| r.queries).sum::<usize>();
+        let max_depth = g_rounds.iter().map(|r| r.log_domain - r.fold_vars).chain([r0.log_domain - k0]).max().unwrap_or(0);
+        if challenge_rounds >= 1 << 9 || 2 * verifier_queries + challenge_rounds > 1 << 15 || max_depth > 28 {
+            return Err(ScheduleError::QromHypotheses);
+        }
+        let mut s = Self {
+            single,
+            g_rounds,
+            g_ood,
+            final_vars,
+            final_dim,
+            terms,
+            required_rbr_bits: target,
+            rbr_bits,
+            qrom_bits: qrom_bits(rbr_bits, challenge_rounds, LOG_QUERY_BUDGET),
+            challenge_rounds,
+            proof_bytes_max: 0,
+        };
+        s.proof_bytes_max = s.proof_bytes_bound();
+        if s.rbr_bits < s.required_rbr_bits || s.qrom_bits < config.target_bits {
+            return Err(ScheduleError::Infeasible { round: s.g_rounds.len() });
+        }
+        Ok(s)
+    }
+
+    /// An upper bound on [`crate::pair::PairProof::to_bytes`]: exact except for the Merkle
+    /// siblings, which take their worst case.
+    pub fn proof_bytes_bound(&self) -> usize {
+        let s = &self.single;
+        let zk = s.config.zk;
+        let r0 = s.rounds[0];
+        let q0 = r0.queries.min(r0.fibers());
+        let leaf0 = 1usize << r0.fold_vars;
+        let mut one = 4 + EXT_BYTES * s.ood0 + 4 + 2 * EXT_BYTES * r0.fold_vars + 1 + if zk { EXT_BYTES } else { 0 } + 16;
+        one += 8 * leaf0 * q0 + if zk { (EXT_BYTES + SALT_BYTES) * q0 } else { 0 };
+        one += DIGEST_BYTES * max_siblings(q0, r0.log_domain - r0.fold_vars);
+        let mut bytes = 2 * one + DIGEST_BYTES + 4 + EXT_BYTES * self.g_ood + 4;
+        let last = self.g_rounds.len() - 1;
+        for (i, r) in self.g_rounds.iter().enumerate() {
+            let q = r.queries.min(r.fibers());
+            bytes += 4 + 2 * EXT_BYTES * r.fold_vars + 1 + 1 + if i < last { DIGEST_BYTES } else { 0 };
+            bytes += 4 + EXT_BYTES * r.ood_next + 16;
+            bytes += EXT_BYTES * (1usize << r.fold_vars) * q;
+            bytes += DIGEST_BYTES * max_siblings(q, r.log_domain - r.fold_vars);
+        }
+        bytes + 4 + EXT_BYTES * self.final_dim
+    }
+
+    /// The weakest term.
+    pub fn weakest(&self) -> RbrTerm {
+        *self.terms.iter().min_by(|a, b| a.bits.total_cmp(&b.bits)).expect("terms")
+    }
+
+    /// Every number the pair protocol depends on.
+    pub fn descriptor(&self) -> Vec<u8> {
+        let mut out = b"dsig-whir/pair/v1".to_vec();
+        out.extend_from_slice(&crate::params::WhirParams { schedule: self.single.clone() }.descriptor());
+        let mut put = |x: usize| out.extend_from_slice(&(x as u64).to_le_bytes());
+        put(self.g_ood);
+        put(self.g_rounds.len());
+        for r in &self.g_rounds {
+            put(r.fold_vars);
+            put(r.log_domain);
+            put(r.dim);
+            put(r.queries);
+            put(r.ood_next);
+        }
+        put(self.final_vars);
+        put(self.final_dim);
+        out
     }
 }
 
