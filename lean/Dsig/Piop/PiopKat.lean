@@ -69,14 +69,22 @@ def render (d : CanonicalDescriptor) : Except Err (List (Claim Ext5)) → String
     | .zeroDen bi => s!"zeroden:{bn bi}"
     | .unbalanced bs => "unbalanced:" ++ ",".intercalate (bs.map bn)
 
+/-- `ti.ci,ti.ci,…` (or `-`) as the deferred list. -/
+def parseDeferred (s : String) : List (Nat × Nat) :=
+  if s == "-" then [] else (s.splitOn ",").filterMap (fun e =>
+    match e.splitOn "." with
+    | [ti, ci] => some (ti.toNat!, ci.toNat!)
+    | _ => none)
+
 /-- The Lean verdict on one KAT line, and the Rust one. -/
 def runCase (line : String) : String × String × String :=
   match line.splitOn " " with
-  | ["case", name, proto, cbor, pubs, proof, want] =>
+  | ["case", name, proto, cbor, pubs, dfr, proof, want] =>
     match decodeDescriptorBytes (unhex cbor) with
     | some d =>
       let pub := parsePub d pubs
-      (name, render d (verifyBytes (unhex proto) (unhex cbor) d pub (unhex proof)), want)
+      (name, render d (verifyBytes (unhex proto) (unhex cbor) d pub (parseDeferred dfr)
+        (unhex proof)), want)
     | none => (name, "descriptor does not decode", want)
   | _ => (line.take 40 |>.toString, "malformed line", "")
 
@@ -86,10 +94,16 @@ def mismatches : List (String × String × String) :=
 
 def verdicts : List String := katLines.map (fun l => (runCase l).2.2)
 
-#guard katLines.length ≥ 30
+#guard katLines.length ≥ 40
 #guard mismatches.isEmpty
--- The KAT reaches acceptance and these rejections (not `zeroden`, which needs a zero denominator).
+-- The KAT reaches acceptance and these rejections (not `zeroden`: an honest or tampered proof
+-- reaches the balance check only with true roots, whose denominators vanish only if `alpha` hits a
+-- compressed tuple; `balance` itself is checked on a zero root in `PiopSoundBusTeeth`).
 #guard verdicts.any (·.startsWith "ok")
+#guard verdicts.any (·.startsWith "deferred")
+#guard (katLines.filter (fun l => match l.splitOn " " with
+  | ["case", _, _, _, _, dfr, _, want] => dfr != "-" && want.startsWith "ok"
+  | _ => false)).length ≥ 1
 #guard verdicts.any (·.startsWith "zerocheck:")
 #guard verdicts.any (·.startsWith "gkrlayer:")
 #guard verdicts.any (·.startsWith "gkrleaf:")

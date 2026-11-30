@@ -96,23 +96,26 @@ def fsChan : Chan Ext5 FsSt where
   draw := challengeExt
   finish s := if s.proof.isEmpty then .ok () else .error (.parse "trailing")
 
-/-- `Transcript::new(protocol)` and `protocol::bind_statement` with no deferred columns. -/
+/-- `Transcript::new(protocol)` and `protocol::bind_statement`: the descriptor pin, the deferred
+list (when nonempty), and every public column that is not deferred. -/
 def initState (protocol : List UInt8) (descBytes : List UInt8) (d : CanonicalDescriptor)
-    (pub : TableAssignment) (proof : List UInt8) : FsSt :=
+    (pub : TableAssignment) (deferred : List (Nat × Nat)) (proof : List UInt8) : FsSt :=
   let s : FsSt := ⟨#[], [], proof⟩
   let s := absorb s "dsig-v2/transcript".toUTF8.toList protocol
   let s := absorb s "dsig-piop/v1/statement".toUTF8.toList
     (Dsig.Emit.turboShake256List descBytes 0x21 32)
-  d.tables.foldl (fun s t => t.columns.foldl (fun s c => match c with
-    | .pubCol n => absorb s "dsig-piop/public".toUTF8.toList
+  let s := if deferred.isEmpty then s else absorb s "dsig-piop/deferred".toUTF8.toList
+    (deferred.flatMap (fun (ti, ci) => le64 ti ++ le64 ci))
+  d.tables.zipIdx.foldl (fun s (t, ti) => t.columns.zipIdx.foldl (fun s (c, ci) => match c with
+    | .pubCol n => if deferred.contains (ti, ci) then s else absorb s "dsig-piop/public".toUTF8.toList
         (((List.range (2 ^ t.logRows)).map (fun j => le64 (pub t.name n j).val)).flatten)
     | _ => s) s) s
 
 def ext5Base (a : Fp61) : Ext5 := ⟨a, Fp61.zero, Fp61.zero, Fp61.zero, Fp61.zero⟩
 
-/-- The Lean verdict on a proof, with no deferred columns. -/
+/-- The Lean verdict on a proof (`verify_deferring` with the columns `deferred`). -/
 def verifyBytes (protocol descBytes : List UInt8) (d : CanonicalDescriptor) (pub : TableAssignment)
-    (proof : List UInt8) : Except Err (List (Claim Ext5)) :=
-  verify ext5Base fsChan d pub [] (initState protocol descBytes d pub proof)
+    (deferred : List (Nat × Nat)) (proof : List UInt8) : Except Err (List (Claim Ext5)) :=
+  verify ext5Base fsChan d pub deferred (initState protocol descBytes d pub deferred proof)
 
 end Dsig.Piop.PiopFs
