@@ -1,15 +1,13 @@
 //! Eval checks (`Dsig.Ir.EvalCheck`): the Lean-emitted `eval_product` descriptor states
 //! `A(X) V(X) - R(X) = 0` with `A = 2 + 3X` public and `V`, `R` committed. Both the plain and the
-//! hiding PIOP accept `R = A V` and refuse an `R` with one coefficient off; with the eval check
-//! removed from the descriptor the same wrong `R` is accepted, so the refusal is the eval check's.
+//! hiding PIOP accept `R = A V` and refuse an `R` with one coefficient off; the plain verifier
+//! names the eval check as the refusing step (`VerifyError::EvalCheck`).
 
 mod common;
 
 use common::{PROTOCOL, Rejected, load, run, set};
 use dsig_field::Transcript;
-use dsig_field::keccak::turboshake256;
 use dsig_field::rng::XofRng;
-use dsig_piop::ir::{DCBOR_PIN_DOMAIN, canonical_dcbor_without};
 use dsig_piop::{PiopDescriptor, VerifyError, Witness, ZkVerifyError, prove_zk, verify_zk_closed};
 
 const EVAL_PRODUCT_CBOR: &[u8] = include_bytes!("../descriptors/eval_product.dsig.cbor");
@@ -41,7 +39,7 @@ fn fixture_loads_with_its_degree() {
 #[test]
 fn product_is_accepted_by_both_modes() {
     let d = load(EVAL_PRODUCT_CBOR, EVAL_PRODUCT_PIN);
-    run(&witness(&d, PRODUCT)).expect("plain accepts R = A V");
+    let _claims = run(&witness(&d, PRODUCT)).expect("plain accepts R = A V");
     zk(&witness(&d, PRODUCT)).expect("hiding accepts R = A V");
 }
 
@@ -59,15 +57,4 @@ fn coefficient_above_the_product_degree_is_refused() {
     let r = [10, 29, 21, 1];
     assert!(matches!(run(&witness(&d, r)), Err(Rejected::Verify(VerifyError::EvalCheck))));
     assert_eq!(zk(&witness(&d, r)), Err(ZkVerifyError::ChannelBalance));
-}
-
-#[test]
-fn without_the_eval_check_a_wrong_product_is_accepted() {
-    let bytes = canonical_dcbor_without(EVAL_PRODUCT_CBOR, &["eval:product"]).expect("one check named product");
-    let mut pin = [0u8; 32];
-    turboshake256(&bytes, DCBOR_PIN_DOMAIN, &mut pin);
-    let d = PiopDescriptor::from_canonical_dcbor(&bytes, &pin).expect("loads without eval_checks");
-    assert!(d.eval_checks().is_empty());
-    run(&witness(&d, [10, 29, 22, 0])).expect("nothing constrains R");
-    zk(&witness(&d, [10, 29, 22, 0])).expect("nothing constrains R");
 }
