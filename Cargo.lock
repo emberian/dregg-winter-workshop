@@ -296,9 +296,9 @@ dependencies = [
 [[package]]
 name = "dsig-binfield"
 version = "0.1.0"
-source = "git+https://github.com/emberian/dsig-v2?rev=7bcb3222132858a276656b5ed5152d8308352bd6#7bcb3222132858a276656b5ed5152d8308352bd6"
+source = "git+https://github.com/emberian/dsig-v2?rev=c85f60d6f37369420de33dc4efd50178af08a22d#c85f60d6f37369420de33dc4efd50178af08a22d"
 dependencies = [
- "dsig-field 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=7bcb3222132858a276656b5ed5152d8308352bd6)",
+ "dsig-field 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=c85f60d6f37369420de33dc4efd50178af08a22d)",
 ]
 
 [[package]]
@@ -309,15 +309,15 @@ source = "git+https://github.com/emberian/dsig-v2?rev=563f7c438c8a6410b82f1b02ab
 [[package]]
 name = "dsig-field"
 version = "0.1.0"
-source = "git+https://github.com/emberian/dsig-v2?rev=7bcb3222132858a276656b5ed5152d8308352bd6#7bcb3222132858a276656b5ed5152d8308352bd6"
+source = "git+https://github.com/emberian/dsig-v2?rev=c85f60d6f37369420de33dc4efd50178af08a22d#c85f60d6f37369420de33dc4efd50178af08a22d"
 
 [[package]]
 name = "dsig-keccak-gkr"
 version = "0.1.0"
-source = "git+https://github.com/emberian/dsig-v2?rev=7bcb3222132858a276656b5ed5152d8308352bd6#7bcb3222132858a276656b5ed5152d8308352bd6"
+source = "git+https://github.com/emberian/dsig-v2?rev=c85f60d6f37369420de33dc4efd50178af08a22d#c85f60d6f37369420de33dc4efd50178af08a22d"
 dependencies = [
  "dsig-binfield",
- "dsig-field 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=7bcb3222132858a276656b5ed5152d8308352bd6)",
+ "dsig-field 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=c85f60d6f37369420de33dc4efd50178af08a22d)",
 ]
 
 [[package]]
@@ -332,42 +332,42 @@ dependencies = [
 [[package]]
 name = "dsig-piop"
 version = "0.1.0"
-source = "git+https://github.com/emberian/dsig-v2?rev=7bcb3222132858a276656b5ed5152d8308352bd6#7bcb3222132858a276656b5ed5152d8308352bd6"
+source = "git+https://github.com/emberian/dsig-v2?rev=c85f60d6f37369420de33dc4efd50178af08a22d#c85f60d6f37369420de33dc4efd50178af08a22d"
 dependencies = [
- "dsig-field 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=7bcb3222132858a276656b5ed5152d8308352bd6)",
- "dsig-whir 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=7bcb3222132858a276656b5ed5152d8308352bd6)",
+ "dsig-field 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=c85f60d6f37369420de33dc4efd50178af08a22d)",
+ "dsig-whir 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=c85f60d6f37369420de33dc4efd50178af08a22d)",
 ]
 
 [[package]]
 name = "dsig-realcrypto"
 version = "0.1.0"
-source = "git+https://github.com/emberian/dsig-v2?rev=7bcb3222132858a276656b5ed5152d8308352bd6#7bcb3222132858a276656b5ed5152d8308352bd6"
+source = "git+https://github.com/emberian/dsig-v2?rev=c85f60d6f37369420de33dc4efd50178af08a22d#c85f60d6f37369420de33dc4efd50178af08a22d"
 dependencies = [
- "dsig-field 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=7bcb3222132858a276656b5ed5152d8308352bd6)",
- "dsig-piop 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=7bcb3222132858a276656b5ed5152d8308352bd6)",
- "dsig-whir 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=7bcb3222132858a276656b5ed5152d8308352bd6)",
+ "dsig-field 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=c85f60d6f37369420de33dc4efd50178af08a22d)",
+ "dsig-piop 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=c85f60d6f37369420de33dc4efd50178af08a22d)",
+ "dsig-whir 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=c85f60d6f37369420de33dc4efd50178af08a22d)",
 ]
 
 [[package]]
 name = "dsig-ring-switch"
 version = "0.1.0"
-source = "git+https://github.com/emberian/dsig-v2?rev=7bcb3222132858a276656b5ed5152d8308352bd6#7bcb3222132858a276656b5ed5152d8308352bd6"
+source = "git+https://github.com/emberian/dsig-v2?rev=c85f60d6f37369420de33dc4efd50178af08a22d#c85f60d6f37369420de33dc4efd50178af08a22d"
 dependencies = [
  "dsig-binfield",
- "dsig-field 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=7bcb3222132858a276656b5ed5152d8308352bd6)",
+ "dsig-field 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=c85f60d6f37369420de33dc4efd50178af08a22d)",
  "dsig-keccak-gkr",
- "dsig-whir 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=7bcb3222132858a276656b5ed5152d8308352bd6)",
+ "dsig-whir 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=c85f60d6f37369420de33dc4efd50178af08a22d)",
 ]
 
 [[package]]
 name = "dsig-spine"
 version = "0.1.0"
-source = "git+https://github.com/emberian/dsig-v2?rev=7bcb3222132858a276656b5ed5152d8308352bd6#7bcb3222132858a276656b5ed5152d8308352bd6"
+source = "git+https://github.com/emberian/dsig-v2?rev=c85f60d6f37369420de33dc4efd50178af08a22d#c85f60d6f37369420de33dc4efd50178af08a22d"
 dependencies = [
  "dsig-binfield",
- "dsig-field 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=7bcb3222132858a276656b5ed5152d8308352bd6)",
+ "dsig-field 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=c85f60d6f37369420de33dc4efd50178af08a22d)",
  "dsig-keccak-gkr",
- "dsig-piop 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=7bcb3222132858a276656b5ed5152d8308352bd6)",
+ "dsig-piop 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=c85f60d6f37369420de33dc4efd50178af08a22d)",
  "dsig-ring-switch",
  "dsig-twist",
 ]
@@ -375,10 +375,10 @@ dependencies = [
 [[package]]
 name = "dsig-twist"
 version = "0.1.0"
-source = "git+https://github.com/emberian/dsig-v2?rev=7bcb3222132858a276656b5ed5152d8308352bd6#7bcb3222132858a276656b5ed5152d8308352bd6"
+source = "git+https://github.com/emberian/dsig-v2?rev=c85f60d6f37369420de33dc4efd50178af08a22d#c85f60d6f37369420de33dc4efd50178af08a22d"
 dependencies = [
  "dsig-binfield",
- "dsig-field 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=7bcb3222132858a276656b5ed5152d8308352bd6)",
+ "dsig-field 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=c85f60d6f37369420de33dc4efd50178af08a22d)",
 ]
 
 [[package]]
@@ -392,9 +392,9 @@ dependencies = [
 [[package]]
 name = "dsig-whir"
 version = "0.1.0"
-source = "git+https://github.com/emberian/dsig-v2?rev=7bcb3222132858a276656b5ed5152d8308352bd6#7bcb3222132858a276656b5ed5152d8308352bd6"
+source = "git+https://github.com/emberian/dsig-v2?rev=c85f60d6f37369420de33dc4efd50178af08a22d#c85f60d6f37369420de33dc4efd50178af08a22d"
 dependencies = [
- "dsig-field 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=7bcb3222132858a276656b5ed5152d8308352bd6)",
+ "dsig-field 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=c85f60d6f37369420de33dc4efd50178af08a22d)",
 ]
 
 [[package]]
@@ -834,8 +834,8 @@ name = "panzk-passkey"
 version = "0.1.0"
 dependencies = [
  "dsig-binfield",
- "dsig-field 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=7bcb3222132858a276656b5ed5152d8308352bd6)",
- "dsig-piop 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=7bcb3222132858a276656b5ed5152d8308352bd6)",
+ "dsig-field 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=c85f60d6f37369420de33dc4efd50178af08a22d)",
+ "dsig-piop 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=c85f60d6f37369420de33dc4efd50178af08a22d)",
  "dsig-realcrypto",
  "dsig-spine",
  "dsig-twist",
@@ -874,7 +874,7 @@ version = "0.1.0"
 dependencies = [
  "aes",
  "dsig-binfield",
- "dsig-field 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=7bcb3222132858a276656b5ed5152d8308352bd6)",
+ "dsig-field 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=c85f60d6f37369420de33dc4efd50178af08a22d)",
  "dsig-realcrypto",
  "dsig-spine",
  "panzk-xorand",
@@ -886,8 +886,8 @@ name = "panzk-xorand"
 version = "0.1.0"
 dependencies = [
  "dsig-binfield",
- "dsig-field 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=7bcb3222132858a276656b5ed5152d8308352bd6)",
- "dsig-piop 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=7bcb3222132858a276656b5ed5152d8308352bd6)",
+ "dsig-field 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=c85f60d6f37369420de33dc4efd50178af08a22d)",
+ "dsig-piop 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=c85f60d6f37369420de33dc4efd50178af08a22d)",
  "dsig-realcrypto",
  "dsig-spine",
 ]
@@ -897,8 +897,8 @@ name = "panzk-zkvm"
 version = "0.1.0"
 dependencies = [
  "dsig-binfield",
- "dsig-field 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=7bcb3222132858a276656b5ed5152d8308352bd6)",
- "dsig-piop 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=7bcb3222132858a276656b5ed5152d8308352bd6)",
+ "dsig-field 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=c85f60d6f37369420de33dc4efd50178af08a22d)",
+ "dsig-piop 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=c85f60d6f37369420de33dc4efd50178af08a22d)",
  "dsig-realcrypto",
  "dsig-spine",
  "dsig-twist",
