@@ -24,9 +24,13 @@ namespace Hfhss.DarkPouw.LpnDigits
 
 open Hfhss.DarkPouw Hfhss.DarkPouw.Settlement Hfhss.DarkPouw.LpnMask
 
+/-- `sum_d B^d Wd d`. -/
+def digitSum {K N D : Nat} (B : Int) (Wd : Fin D → Mat Int K N) : Mat Int K N :=
+  fun t c => ringSum D (fun d => B ^ d.val * Wd d t c)
+
 theorem mul_digit_sum {T K N D : Nat} (X : Mat Int T K) (Wd : Fin D → Mat Int K N) (B : Int)
     (i : Fin T) (j : Fin N) :
-    (X * (fun t c => ringSum D (fun d => B ^ d.val * Wd d t c) : Mat Int K N)) i j =
+    (X * digitSum B Wd) i j =
       ringSum D (fun d => B ^ d.val * (X * Wd d) i j) := by
   show ringSum K (fun t => X i t * ringSum D (fun d => B ^ d.val * Wd d t j)) =
     ringSum D (fun d => B ^ d.val * ringSum K (fun t => X i t * Wd d t j))
@@ -65,8 +69,7 @@ theorem lpn_digits_output_exact {T K N M D n1 : Nat} (B : Int) (X : Mat Int T K)
   intro i j
   have hex := lpn_output_exact X W Lt LtW X0 X1 X2 H0 H1 H2 S0 S1 S2 Xp Y C0 C1 C2 l1
     hY hXp hLtW hC0 hC1 hC2 hX hx hw hl1
-  have hW : Wwide = (fun t c => ringSum D (fun d => B ^ d.val * Wd d t c) : Mat Int K N) :=
-    mat_ext (fun t c => hdig t c)
+  have hW : Wwide = digitSum B Wd := mat_ext (fun t c => hdig t c)
   rw [hW, mul_digit_sum]
   exact ringSum_congr (fun d => by rw [hex i (ix d j), stacked_col X W Wd ix hstack d i j])
 
