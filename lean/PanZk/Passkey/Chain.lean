@@ -163,7 +163,7 @@ gate rows, memory argument with coprocessors, and wiring constants establish. -/
 theorem passkey_sound (sh : Shape) (st : Statement) (base : Word) (mem : List Word) (e : MSt)
     (resp : List Word) (k : Nat)
     (hpre : sh.prefixLen = (limitedExpected st.challenge st.originCps).length)
-    (hlt : sh.prefixLen < sh.cdjLen)
+    (hlt : sh.prefixLen < sh.cdjLen) (hlens : st.rpId.length < 2 ^ 61 ∧ sh.cdjLen < 2 ^ 61)
     (hmem : mem.length = sh.cellsUsed)
     (hbase : base.toNat % (8 * 2 ^ k) = 0) (hk : sh.cellsUsed ≤ 2 ^ k)
     (hfit : base.toNat + 8 * 2 ^ k ≤ 2 ^ 64)
@@ -178,7 +178,7 @@ theorem passkey_sound (sh : Shape) (st : Statement) (base : Word) (mem : List Wo
   let L : Layout := { nvars := sh.nvars, ncells := sh.cellsUsed, base := base }
   have hrun := run_sound (passkeyCalls sh) L sh.program (program_wf sh) e mem hhandlers
   rw [run_ext] at hrun
-  refine GlueSound.glue_relation sh st base mem (setMem e mem) resp k p256Spec dfaAnswer hpre hlt hmem hbase hk
+  refine GlueSound.glue_relation sh st base mem (setMem e mem) resp k p256Spec dfaAnswer hpre hlt hlens hmem hbase hk
     hfit (by simp [hvars]) hresp rfl ?_ ?_ ?_
   · intro cose ee h
     exact @of_decide_eq_true _ (Classical.propDecidable _) h

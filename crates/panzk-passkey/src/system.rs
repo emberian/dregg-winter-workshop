@@ -334,6 +334,10 @@ impl System {
         if sh.prefix_len >= sh.cdj_len {
             return bad("the clientDataJSON is not longer than the prefix");
         }
+        // `glue_sound`'s `hlens`: SHA-256 is defined on messages below 2^61 bytes.
+        if stmt.rp_id.len() as u128 >= 1 << 61 || sh.cdj_len as u128 >= 1 << 61 {
+            return bad("the RP ID or the clientDataJSON is too long for SHA-256");
+        }
         if !stmt.base.is_multiple_of(8 * self.cells() as u64) {
             return bad("base is not a multiple of the memory size");
         }
