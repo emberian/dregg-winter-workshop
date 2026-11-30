@@ -18,9 +18,8 @@ use crate::par::{par_chunks_mut, par_map};
 use crate::proof_freivalds::{signed_operand_digest, weight_digest_i8, Settled, SettledRelation, SettlementMismatch};
 use crate::compact_mlwe::SampleCapExceeded;
 use crate::xof::{ds, BatchCounter, Digest, FieldStream, SeedSource, Ts};
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
+use hfhss_benches::row_ledger::RowLedger;
 use hfhss_benches::{add_p61, mul_p61, reduce_p61_u128, sub_p61, NegacyclicNtt, C127_DEG, P61};
 
 pub const PRIMES6_PT: [u32; 6] = [251, 241, 239, 233, 229, 227];
@@ -59,25 +58,22 @@ pub const PT6_JOINT_KEY_ROW_CAP: u64 = 1 << 40;
 
 /// The row counter of one secret, shared by every key object holding it. Keygen is a pure function of its
 /// seed, so a key re-derived from the same seed (a restart, a second `keygen_pt6_share` call) holds the same
-/// secret; keying the counter on a digest of the secret, not on the object, keeps the cap per secret within
-/// the process. A count that must survive the process has to be stored with the seed; that is not done here.
-fn row_ledger(label: &[u8], parts: &[&[u64]]) -> Arc<AtomicU64> {
-    static LEDGER: OnceLock<Mutex<HashMap<(Vec<u8>, Digest), Arc<AtomicU64>>>> = OnceLock::new();
+/// secret; keying the counter on a digest of the secret, not on the object, keeps the cap per secret within the
+/// process and, with a `hfhss_benches::row_ledger::set_state_dir` directory, across restarts.
+fn row_ledger(label: &str, parts: &[&[u64]]) -> Arc<RowLedger> {
     let mut h = Ts::new(ds::KEYGEN);
-    h.absorb(b"pt6-row-ledger").absorb(label);
+    h.absorb(b"pt6-row-ledger").absorb(label.as_bytes());
     for part in parts {
         h.absorb_u64(part.len() as u64);
         for &v in *part {
             h.absorb_u64(v);
         }
     }
-    let id = h.digest();
-    let mut ledger = LEDGER.get_or_init(Default::default).lock().expect("row ledger poisoned");
-    ledger.entry((label.to_vec(), id)).or_insert_with(|| Arc::new(AtomicU64::new(0))).clone()
+    RowLedger::shared(&format!("pt6-{label}"), &h.digest())
 }
 
-fn charge_rows(used: &AtomicU64, requested: u64, cap: u64) -> Result<(), SampleCapExceeded> {
-    used.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |u| u.checked_add(requested).filter(|&t| t <= cap))
+fn charge_rows(used: &RowLedger, requested: u64, cap: u64) -> Result<(), SampleCapExceeded> {
+    used.charge(requested, cap)
         .map(|_| ())
         .map_err(|rows_used| SampleCapExceeded { requested_rows: requested, rows_used, cap })
 }
@@ -216,7 +212,7 @@ pub struct Pt6SecretKey {
     l1_norm: usize,
     batches: BatchCounter,
     /// Ciphertext entries [`SeededPt6ActCt::encrypt`] produced under this key ([`PT6_SINGLE_KEY_ROW_CAP`]).
-    rows_used: Arc<AtomicU64>,
+    rows_used: Arc<RowLedger>,
 }
 
 impl Pt6SecretKey {
@@ -229,7 +225,7 @@ impl Pt6SecretKey {
         self.l1_norm
     }
     pub fn rows_used(&self) -> u64 {
-        self.rows_used.load(Ordering::SeqCst)
+        self.rows_used.used()
     }
     pub fn batches_issued(&self) -> u64 {
         self.batches.issued()
@@ -252,7 +248,7 @@ pub fn keygen_pt6(ctx: &SubringPt6Ctx, seeds: &SeedSource) -> Pt6SecretKey {
             .collect();
         if l1 <= 1720 {
             let s_eval = ctx.eval_ternary(&s);
-            let rows_used = row_ledger(b"single", &[&s_eval]);
+            let rows_used = row_ledger("single", &[&s_eval]);
             return Pt6SecretKey { s_eval, l1_norm: l1, batches: BatchCounter::default(), rows_used };
         }
     }
@@ -430,7 +426,7 @@ pub struct Pt6CustodianKeys {
     shares: [Pt6SecretKey; 3],
     batches: BatchCounter,
     /// Ciphertext entries encrypted under the joint key ([`PT6_JOINT_KEY_ROW_CAP`]).
-    rows_used: Arc<AtomicU64>,
+    rows_used: Arc<RowLedger>,
 }
 
 impl Pt6CustodianKeys {
@@ -438,7 +434,7 @@ impl Pt6CustodianKeys {
         self.shares.each_ref().map(|s| s.l1_norm)
     }
     pub fn rows_used(&self) -> u64 {
-        self.rows_used.load(Ordering::SeqCst)
+        self.rows_used.used()
     }
     pub fn batches_issued(&self) -> u64 {
         self.batches.issued()
@@ -454,7 +450,7 @@ pub fn keygen_pt6_share(ctx: &SubringPt6Ctx, party: usize, own_seed: &Digest) ->
     let s: Vec<i8> = (0..RING_N_PT).map(|_| pt6_ternary(&mut st)).collect();
     let l1 = s.iter().filter(|&&v| v != 0).count();
     let s_eval = ctx.eval_ternary(&s);
-    let rows_used = row_ledger(b"single", &[&s_eval]);
+    let rows_used = row_ledger("single", &[&s_eval]);
     Pt6SecretKey { s_eval, l1_norm: l1, batches: BatchCounter::default(), rows_used }
 }
 
@@ -462,7 +458,7 @@ pub fn keygen_pt6_share(ctx: &SubringPt6Ctx, party: usize, own_seed: &Digest) ->
 pub fn keygen_pt6_3custodian(ctx: &SubringPt6Ctx, seeds: &SeedSource) -> Pt6CustodianKeys {
     let own = seeds.draw3(b"pt6-3pc/keygen");
     let shares: [Pt6SecretKey; 3] = std::array::from_fn(|p| keygen_pt6_share(ctx, p, &own[p]));
-    let rows_used = row_ledger(b"joint", &[&shares[0].s_eval, &shares[1].s_eval, &shares[2].s_eval]);
+    let rows_used = row_ledger("joint", &[&shares[0].s_eval, &shares[1].s_eval, &shares[2].s_eval]);
     Pt6CustodianKeys { shares, batches: BatchCounter::default(), rows_used }
 }
 
@@ -989,7 +985,7 @@ mod tests {
         let shares = vec![[1i64, -2, 3]; b_tok * k];
         SeededPt6ActCt::encrypt_3custodian_shares(&ctx, &keys, &shares, b_tok, k, &seeds).unwrap();
         assert_eq!(keys.rows_used(), req);
-        keys.rows_used.store(PT6_JOINT_KEY_ROW_CAP - req, Ordering::SeqCst);
+        keys.rows_used.charge(PT6_JOINT_KEY_ROW_CAP - req - keys.rows_used(), PT6_JOINT_KEY_ROW_CAP).unwrap();
         SeededPt6ActCt::encrypt_3custodian_shares(&ctx, &keys, &shares, b_tok, k, &seeds).unwrap();
         let issued = keys.batches_issued();
         let err = SeededPt6ActCt::encrypt_3custodian_shares(&ctx, &keys, &shares, b_tok, k, &seeds).err().unwrap();
@@ -1000,7 +996,7 @@ mod tests {
         for sk in [&keygen_pt6(&ctx, &seeds), &keys.shares[1]] {
             SeededPt6ActCt::encrypt(&ctx, sk, &msg, b_tok, k, &seeds).unwrap();
             assert_eq!(sk.rows_used(), req);
-            sk.rows_used.store(PT6_SINGLE_KEY_ROW_CAP - req, Ordering::SeqCst);
+            sk.rows_used.charge(PT6_SINGLE_KEY_ROW_CAP - req - sk.rows_used(), PT6_SINGLE_KEY_ROW_CAP).unwrap();
             SeededPt6ActCt::encrypt(&ctx, sk, &msg, b_tok, k, &seeds).unwrap();
             let issued = sk.batches_issued();
             assert_eq!(SeededPt6ActCt::encrypt(&ctx, sk, &msg, b_tok, k, &seeds).err().unwrap(), refused(PT6_SINGLE_KEY_ROW_CAP));
@@ -1107,19 +1103,19 @@ mod tests {
         let own = [0x5au8; 32];
         let (a, b) = (keygen_pt6_share(&ctx, 2, &own), keygen_pt6_share(&ctx, 2, &own));
         assert_eq!(a.s_eval(), b.s_eval());
-        a.rows_used.store(PT6_SINGLE_KEY_ROW_CAP - req, Ordering::SeqCst);
+        a.rows_used.charge(PT6_SINGLE_KEY_ROW_CAP - req - a.rows_used(), PT6_SINGLE_KEY_ROW_CAP).unwrap();
         SeededPt6ActCt::encrypt(&ctx, &a, &msg, b_tok, k, &enc).unwrap();
         assert!(SeededPt6ActCt::encrypt(&ctx, &b, &msg, b_tok, k, &enc).is_err());
         assert_eq!((a.rows_used(), b.rows_used()), (PT6_SINGLE_KEY_ROW_CAP, PT6_SINGLE_KEY_ROW_CAP));
 
         let seed = SeedSource::FixedForBenchmark(b"pt6-rederive-single");
         let (c, d) = (keygen_pt6(&ctx, &seed), keygen_pt6(&ctx, &seed));
-        c.rows_used.store(PT6_SINGLE_KEY_ROW_CAP, Ordering::SeqCst);
+        c.rows_used.charge(PT6_SINGLE_KEY_ROW_CAP - c.rows_used(), PT6_SINGLE_KEY_ROW_CAP).unwrap();
         assert!(SeededPt6ActCt::encrypt(&ctx, &d, &msg, b_tok, k, &enc).is_err());
 
         let seed = SeedSource::FixedForBenchmark(b"pt6-rederive-joint");
         let (j1, j2) = (keygen_pt6_3custodian(&ctx, &seed), keygen_pt6_3custodian(&ctx, &seed));
-        j1.rows_used.store(PT6_JOINT_KEY_ROW_CAP, Ordering::SeqCst);
+        j1.rows_used.charge(PT6_JOINT_KEY_ROW_CAP - j1.rows_used(), PT6_JOINT_KEY_ROW_CAP).unwrap();
         let shares = vec![[1i64, 0, -1]; b_tok * k];
         assert!(SeededPt6ActCt::encrypt_3custodian_shares(&ctx, &j2, &shares, b_tok, k, &enc).is_err());
         // a different secret has its own counter
