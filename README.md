@@ -1,7 +1,7 @@
 # hfhss
 
 **Fully homomorphic encryption, matrix homomorphic secret sharing and multi-custodian protocols
-for private AI, verified end to end.**
+for private AI, with end-to-end verification as the target.**
 
 `hfhss` runs model inference and adaptation on data that no single party sees: activations
 encrypted under lattice keys held by three custodians, matrix products mined on ciphertext, and
@@ -25,10 +25,12 @@ in `lean/Hfhss/` or `lean-real/`).
   [`notes/bonsai27b-mtp-dark-gpu.md`](notes/bonsai27b-mtp-dark-gpu.md),
   [`notes/vulkan-dark-pouw-rx6750xt.md`](notes/vulkan-dark-pouw-rx6750xt.md).
 - **Three custodian processes, malicious security.** The Bonsai 27B layer-0 path as three OS
-  processes with MAC'd `Fp61` wires, sacrifice-checked triples, verified truncation and range
-  gates, dealer-free correlations and custodian-local key shares, and an actively secure
-  threshold Matrix-LWE side (pair-derived keys, fingerprint-checked encryption and partial
-  decryption). `[Measured]` suites plus `[Mechanized]` bounds.
+  processes with MAC'd `Fp61` wires, sacrifice-checked triples, and verified truncation and range
+  gates (security with abort against one malicious custodian; the truncation has an open
+  selective-failure leak). Separate configurations, each with its own measured suite: dealer-free
+  correlations and custodian-local key shares (`--dealer-free`, opt-in; the default still uses a
+  rotating dealer), and the actively secure threshold Matrix-LWE side (Mode B, and the standalone
+  `crates/dark-fhe-active`). `[Measured]` suites plus `[Mechanized]` bounds.
   [`notes/bonsai27b-3proc-malicious.md`](notes/bonsai27b-3proc-malicious.md),
   [`notes/dealer-free-3custodian.md`](notes/dealer-free-3custodian.md),
   [`notes/fhe-active-3custodian.md`](notes/fhe-active-3custodian.md).
@@ -39,8 +41,11 @@ in `lean/Hfhss/` or `lean-real/`).
   [`notes/c127-ctct-private-lora.md`](notes/c127-ctct-private-lora.md),
   [`notes/gpu-fhe-rx6750xt.md`](notes/gpu-fhe-rx6750xt.md),
   [`notes/tier2-private-lora-protocol.md`](notes/tier2-private-lora-protocol.md).
-- **Real-model Dark-PoUW end to end.** `Qwen3.5-0.8B-Base` layer-0 SwiGLU and `Bonsai 27B`
-  layer-0 under Dark-PoUW with public Freivalds settlement and weight binding. `[Measured]`
+- **Real-model Dark-PoUW, one layer.** The layer-0 SwiGLU MLP of `Qwen3.5-0.8B-Base` (40 real
+  tokens) and of `Bonsai 27B` under Dark-PoUW with public Freivalds settlement and weight binding,
+  as a single-process simulation of three semi-honest custodians with a trusted dealer; every
+  other layer runs in cleartext `f32`, and the Bonsai run does not execute the layer-0 mixer.
+  `[Measured]`
   [`notes/dark-pouw-real-qwen35-e2e.md`](notes/dark-pouw-real-qwen35-e2e.md),
   [`notes/bonsai27b-ternary-dark-pouw-benchmark.md`](notes/bonsai27b-ternary-dark-pouw-benchmark.md),
   [`notes/stacked-cheater-weight-binding.md`](notes/stacked-cheater-weight-binding.md).
@@ -53,9 +58,11 @@ with dsig-v2's is in [`notes/theorem-chain.md`](notes/theorem-chain.md).
 
 These are modeled, and each names what would make it real.
 
-- **Gentry–Lee matrix FHE on matrix units.** `Tr_Z`-packed `u8 -> i32` diagonal GEMMs with Ozaki-II
-  CRT and hoisted key switching, as a roofline. Target: the C127 datapath on our GPU's int8 path,
-  measured against our own CPU and earlier versions.
+- **Gentry–Lee matrix FHE on matrix units at datapath rate.** The int8 dot-product GEMM of the
+  C127 pass already runs on the RX 6750 XT (section 1). What has not run: the `Tr_Z`-packed
+  diagonal schedule with Ozaki-II CRT and hoisted key switching, and any TPU-class matrix unit;
+  those are a roofline. Target: that schedule on our GPU, measured against our own CPU and earlier
+  versions.
   [`notes/tpu-mxu-matrix-fhe-datapath.md`](notes/tpu-mxu-matrix-fhe-datapath.md)
 - **Traced-axis bivariate matrix HSS (`TM-HSS`) and the Dark-GDN epoch.** `C_{127}^{(7)}` at
   `N_sec = 4,608`, the reversed-column `M1` readout, carry-extracted rounding (2026/1058). Target:
@@ -114,7 +121,8 @@ We treat published papers as untrusted specifications and verify the steps liste
   tickets, winning-tile proofs, public Freivalds settlement), C127 `ct x ct` and its Vulkan datapath,
   the Vulkan miner, the three-process Bonsai layer-0 binary and the custodian daemon.
 - `crates/dark-nonlin/`: 3-custodian `RMSNorm`, DPF/DCF spline `SiLU`, Beaver products and rescaling on
-  additive `Fp61` shares.
+  additive `Fp61` shares. The in-process layer the Qwen driver measures is semi-honest with a
+  trusted dealer (`vec_spline3pc`); `dpf_dkg3` is the dealer-free spline path.
 - `crates/dark-fhe-active/`: the actively secure threshold Matrix-LWE harness and bench.
 - `crates/dark-pcg-custody/`: silent sparse Ring-LPN / GGM correlation generation and revocable
   secret-shared template custody for three custodians.
