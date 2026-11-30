@@ -59,3 +59,50 @@ fn every_single_unknown_flip_breaks_a_constraint() {
     eprintln!("panzk SHA-256 compression as BQS: N = {}, n_c = {}, F_max = {}", s.unknowns, s.constraints.len(), s.fmax());
     assert_eq!(s.free_single_flips(&w.unwrap()).unwrap(), Vec::<usize>::new());
 }
+
+/// The Rust translation is the Lean definition `WitnessEnc.toBqs`, whose soundness
+/// `toBqs_sound` proves: run the Lean emitter (`lean/Emit.lean`, built with `lake build
+/// witnessenc-emit`) on panzk's SHA-256 artifact and compare every constraint.
+#[test]
+#[ignore = "needs WE_LEAN_EMIT, the path of the built witnessenc-emit executable"]
+fn agrees_with_the_lean_translation() {
+    use ark_ff::{BigInteger, PrimeField};
+    let exe = std::env::var("WE_LEAN_EMIT").expect("set WE_LEAN_EMIT to the witnessenc-emit executable");
+    let dir = std::env::temp_dir().join(format!("we-xorand-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let art = dir.join("sha256.xorand");
+    std::fs::write(&art, panzk_xorand::SHA256).unwrap();
+    let target = compress(&block(9));
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg(&art);
+    for w in IV.iter().chain(target.iter()) {
+        cmd.arg(w.to_string());
+    }
+    let out = cmd.output().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(out.status.success(), "emitter failed: {}", String::from_utf8_lossy(&out.stderr));
+    let lean = String::from_utf8(out.stdout).unwrap();
+    let (s, _) = build(&statement(&target), None).unwrap();
+    let form = |f: &witness_enc::bqs::Form| {
+        if f.is_empty() {
+            "-".to_string()
+        } else {
+            f.iter()
+                .map(|(i, c)| format!("{i}:{}", num_bigint::BigUint::from_bytes_le(&c.into_bigint().to_bytes_le())))
+                .collect::<Vec<_>>()
+                .join(" ")
+        }
+    };
+    let mut rust = vec![format!("unknowns {} constraints {}", s.unknowns, s.constraints.len())];
+    for c in &s.constraints {
+        let prods: Vec<String> = c.products.iter().map(|(a, b)| format!("{} ; {}", form(a), form(b))).collect();
+        rust.push(format!("{} = {}", prods.join(" | "), form(&c.c)));
+    }
+    let lean: Vec<&str> = lean.lines().collect();
+    assert_eq!(lean[0], rust[0], "sizes differ");
+    for (k, (l, r)) in lean.iter().zip(&rust).enumerate() {
+        assert_eq!(*l, r.as_str(), "line {k} differs");
+    }
+    assert_eq!(lean.len(), rust.len());
+    eprintln!("Rust and Lean agree on all {} constraints", s.constraints.len());
+}
