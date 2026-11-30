@@ -46,7 +46,7 @@ lines, and three proposals for renewable energy contracts. After a long discussi
 each department to write a short memo listing open questions, expected savings, and the next steps it would take \
 before the end of the year. Several members noted that the weather had delayed construction twice.";
 
-const EVAL_TEXTS: [&str; 4] = [
+const EVAL_TEXTS: [&str; 10] = [
     "A river begins as rain that falls on high ground. The water gathers in small streams, which join to form larger \
 ones, and the larger streams carry sand and stones down toward the valley. Over thousands of years the moving water \
 cuts a channel into the rock, and the shape of the valley records how much water has passed through it.",
@@ -57,6 +57,22 @@ is brown and the loaf sounds hollow when you tap the bottom.",
     "The library opens at nine in the morning and closes at six in the evening on weekdays. On Saturdays it opens at \
 ten and closes at four, and it is closed on Sundays and public holidays. Members may borrow up to eight books at a \
 time for three weeks, and they can renew a loan twice unless another member has reserved the book.",
+    "Photosynthesis takes place mainly in the leaves of a plant. Chlorophyll absorbs light, mostly in the red and \
+blue parts of the spectrum, and the plant uses that energy to turn carbon dioxide and water into sugar, releasing \
+oxygen as a by-product. The sugar is used for growth or stored as starch in roots, seeds and stems.",
+    "When the train left the station, Maria realized she had forgotten her umbrella on the bench. She looked out of \
+the window at the grey sky and sighed. By the time they reached the coast it was raining hard, and she had to run \
+from the platform to the small cafe across the street, where an old man was reading a newspaper by the door.",
+    "SELECT customer_id, COUNT(*) AS orders, SUM(total) AS revenue\nFROM orders\nWHERE created_at >= '2024-01-01'\nGROUP BY customer_id\nHAVING COUNT(*) > 3\nORDER BY revenue DESC\nLIMIT 20;\n",
+    "The bridge was designed to carry both road and rail traffic. Its main span is supported by two steel towers, \
+and the deck hangs from cables that are anchored in concrete blocks on each bank. Engineers inspect the cables \
+every year, measuring corrosion and tension, and replace sections when the measurements cross a safety limit.",
+    "Prime numbers have exactly two divisors: one and themselves. The first few are two, three, five, seven, eleven \
+and thirteen. Euclid proved that there are infinitely many of them: if there were only finitely many, multiplying \
+them all together and adding one would give a number that none of them divides.",
+    "Before the meeting, please read the attached report and note any figures that look wrong. We will discuss the \
+budget first, then the hiring plan for the spring, and finally the schedule for moving the office. If you cannot \
+attend, send your comments by email before Thursday so that we can include them in the minutes.",
 ];
 
 const PICARD_PROMPTS: [&str; 3] = [
@@ -83,7 +99,9 @@ impl Rng {
 enum Variant {
     Ref,
     Int8,
-    Lut(i32),
+    /// `(output bound, bucket shift)`: entries in `[-bound, bound]`, buckets of `2^shift` in `g'`
+    /// (`2^(31 - shift) + 1` buckets).
+    Lut(i32, u32),
 }
 
 impl Variant {
@@ -91,7 +109,7 @@ impl Variant {
         match self {
             Variant::Ref => "ref".into(),
             Variant::Int8 => "int8".into(),
-            Variant::Lut(m) => format!("lut{m}"),
+            Variant::Lut(m, sh) => format!("lut{m}/{}b", (1u64 << (31 - sh)) + 1),
         }
     }
 }
@@ -167,7 +185,7 @@ fn mlp_act(x: &[f32], t: usize, m: &IntMlp, s_x: f32, s_s: f32, var: Variant, rn
             let s = match var {
                 Variant::Ref => unreachable!(),
                 Variant::Int8 => silu((gi as f64 * per_unit) as f32),
-                Variant::Lut(omax) => {
+                Variant::Lut(omax, sh) => {
                     let bound = 128 * m.g_l1[j].max(1);
                     let mut c = 0u32;
                     while (bound << (c + 1)) < (1u64 << 30) {
@@ -176,15 +194,16 @@ fn mlp_act(x: &[f32], t: usize, m: &IntMlp, s_x: f32, s_s: f32, var: Variant, rn
                     assert!(bound << c < 1u64 << 30, "column bound {bound} exceeds 2^30");
                     let gp = ((gi << c) + (1i64 << 30)) as u64;
                     assert!(gp < 1u64 << 31);
-                    let carry = ((gp & ((1 << 20) - 1)) + (rng.next() & ((1 << 20) - 1))) >> 20;
-                    let idx = (gp >> 20) + carry;
-                    debug_assert!(idx <= 2048);
-                    let g_at = ((idx << 20) as f64 - (1u64 << 30) as f64) / (1u64 << c) as f64 * per_unit;
+                    let lo = (1u64 << sh) - 1;
+                    let carry = ((gp & lo) + (rng.next() & lo)) >> sh;
+                    let idx = (gp >> sh) + carry;
+                    debug_assert!(idx <= 1 << (31 - sh));
+                    let g_at = ((idx << sh) as f64 - (1u64 << 30) as f64) / (1u64 << c) as f64 * per_unit;
                     let q = (silu(g_at as f32) / s_s).round();
                     if q.abs() > omax as f32 {
                         st.s_clamped += 1;
                     }
-                    st.width_sum += (1u64 << 20) as f64 / (1u64 << c) as f64 * per_unit;
+                    st.width_sum += (1u64 << sh) as f64 / (1u64 << c) as f64 * per_unit;
                     st.absg_sum += (gi as f64 * per_unit).abs();
                     q.clamp(-omax as f32, omax as f32) * s_s
                 }
@@ -306,6 +325,18 @@ fn log_softmax_at(v: &[f32], i: usize) -> f64 {
     v[i] as f64 - m - s.ln()
 }
 
+/// `(variant, input headroom)`: `s_x = headroom * max|x| / 127` over the calibration text. With headroom 1 an
+/// evaluation input above the calibration max is clamped here; in the protocol its range check would abort.
+const CONFIGS: [(Variant, f32); 7] = [
+    (Variant::Ref, 1.0),
+    (Variant::Int8, 1.0),
+    (Variant::Int8, 2.0),
+    (Variant::Lut(511, 20), 1.0),
+    (Variant::Lut(511, 20), 2.0),
+    (Variant::Lut(511, 19), 2.0),
+    (Variant::Lut(63, 19), 2.0),
+];
+
 fn qwen_lut(json: &mut Vec<String>) -> Result<(), String> {
     let tl = Instant::now();
     let q = Qwen::load()?;
@@ -314,17 +345,20 @@ fn qwen_lut(json: &mut Vec<String>) -> Result<(), String> {
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     // Pass 1: input scales from the reference forward; pass 2: output scales from the int8 forward.
     let mut rec = vec![(0f32, 0f32); 24];
-    let mut cal = Cal::default();
-    q.forward(&calib, Variant::Ref, &cal, &mut rng, &mut LutStats::default(), Some(&mut rec));
-    cal.s_x = rec.iter().map(|r| r.0 / 127.0).collect();
-    q.forward(&calib, Variant::Int8, &cal, &mut rng, &mut LutStats::default(), Some(&mut rec));
-    let smax: Vec<f32> = rec.iter().map(|r| r.1).collect();
-    println!("calibration ({} tokens): s_x by layer {:?}", calib.len(), cal.s_x.iter().map(|v| format!("{v:.4}")).collect::<Vec<_>>());
-    let vars = [Variant::Ref, Variant::Int8, Variant::Lut(63), Variant::Lut(511)];
+    q.forward(&calib, Variant::Ref, &Cal::default(), &mut rng, &mut LutStats::default(), Some(&mut rec));
+    let xmax: Vec<f32> = rec.iter().map(|r| r.0).collect();
+    println!("calibration ({} tokens): max|x| by layer {:?}", calib.len(), xmax.iter().map(|v| format!("{v:.3}")).collect::<Vec<_>>());
+    // Output scales per headroom, from the int8 forward at that input scale.
+    let cal_for = |hr: f32, rng: &mut Rng| -> (Cal, Vec<f32>) {
+        let cal = Cal { s_x: xmax.iter().map(|m| hr * m / 127.0).collect(), s_s: Vec::new() };
+        let mut r2 = vec![(0f32, 0f32); 24];
+        q.forward(&calib, Variant::Int8, &cal, rng, &mut LutStats::default(), Some(&mut r2));
+        (cal, r2.iter().map(|r| r.1).collect())
+    };
     let mut ref_argmax: Vec<Vec<usize>> = Vec::new();
-    for var in vars {
-        let mut c = cal.clone();
-        if let Variant::Lut(om) = var {
+    for (var, hr) in CONFIGS {
+        let (mut c, smax) = if var == Variant::Ref { (Cal::default(), Vec::new()) } else { cal_for(hr, &mut rng) };
+        if let Variant::Lut(om, _) = var {
             c.s_s = smax.iter().map(|&m| m / om as f32).collect();
         }
         let (mut nll, mut cnt, mut agree, mut tot) = (0f64, 0usize, 0usize, 0usize);
@@ -350,11 +384,11 @@ fn qwen_lut(json: &mut Vec<String>) -> Result<(), String> {
         let agr = if tot > 0 { agree as f64 / tot as f64 } else { 1.0 };
         let width = if st.absg_sum > 0.0 { st.width_sum / st.absg_sum } else { 0.0 };
         println!(
-            "qwen {:>6}: ppl {ppl:8.3} over {cnt} tokens | top-1 agreement with ref {:.4} ({agree}/{tot}) | x clamped {} / s clamped {} of {} | bucket width / mean|g| {width:.3} | {:.0} ms",
+            "qwen {:>12} headroom {hr}: ppl {ppl:8.3} over {cnt} tokens | top-1 agreement with ref {:.4} ({agree}/{tot}) | x clamped (protocol aborts) {} / s clamped {} of {} | bucket width / mean|g| {width:.3} | {:.0} ms",
             var.name(), agr, st.x_clamped, st.s_clamped, st.elements, ms(tv)
         );
         json.push(format!(
-            "{{\"model\": \"qwen3.5-0.8b\", \"variant\": \"{}\", \"ppl\": {ppl:.4}, \"tokens\": {cnt}, \"top1_agreement\": {agr:.5}, \"agree\": {agree}, \"positions\": {tot}, \"x_clamped\": {}, \"s_clamped\": {}, \"elements\": {}, \"bucket_width_over_mean_abs_g\": {width:.4}}}",
+            "{{\"model\": \"qwen3.5-0.8b\", \"variant\": \"{}\", \"headroom\": {hr}, \"ppl\": {ppl:.4}, \"tokens\": {cnt}, \"top1_agreement\": {agr:.5}, \"agree\": {agree}, \"positions\": {tot}, \"x_clamped\": {}, \"s_clamped\": {}, \"elements\": {}, \"bucket_width_over_mean_abs_g\": {width:.4}}}",
             var.name(), st.x_clamped, st.s_clamped, st.elements
         ));
     }
@@ -490,14 +524,14 @@ fn bonsai_lut(json: &mut Vec<String>) -> Result<(), String> {
     };
     let calib = tok.encode(CALIB_TEXT)?;
     let xc = norm_rot(&bonsai_embed(&esh, &calib)?, calib.len());
-    let s_x = xc.iter().fold(0f32, |a, &v| a.max(v.abs())) / 127.0;
-    let mut st0 = LutStats::default();
+    let xmax = xc.iter().fold(0f32, |a, &v| a.max(v.abs()));
     let mut rng = Rng(0x2545_f491_4f6c_dd1d);
-    let _ = mlp_act(&xc, calib.len(), &int, s_x, 1.0, Variant::Int8, &mut rng, &mut st0);
-    let xqc: Vec<i32> = xc.iter().map(|&v| (v / s_x).round().clamp(-127.0, 127.0) as i32).collect();
-    let gc: Vec<i32> = gemm_at_w(&transpose(&xqc, calib.len(), BD), calib.len(), BD, &int.wg, BI);
-    let smax = gc.iter().enumerate().fold(0f32, |a, (e, &g)| a.max(silu(g as f32 * s_x * int.sg[e % BI]).abs()));
-    println!("bonsai layer 0: calibration {} tokens, s_x {s_x:.5}, max|silu(g)| {smax:.3}", calib.len());
+    let smax_for = |s_x: f32| -> f32 {
+        let xqc: Vec<i32> = xc.iter().map(|&v| (v / s_x).round().clamp(-127.0, 127.0) as i32).collect();
+        let gc: Vec<i32> = gemm_at_w(&transpose(&xqc, calib.len(), BD), calib.len(), BD, &int.wg, BI);
+        gc.iter().enumerate().fold(0f32, |a, (e, &g)| a.max(silu(g as f32 * s_x * int.sg[e % BI]).abs()))
+    };
+    println!("bonsai layer 0: calibration {} tokens, max|x| {xmax:.4}", calib.len());
     let ids: Vec<u32> = EVAL_TEXTS.iter().map(|t| tok.encode(t)).collect::<Result<Vec<_>, _>>()?.concat();
     let t = ids.len();
     let x = norm_rot(&bonsai_embed(&esh, &ids)?, t);
@@ -505,8 +539,9 @@ fn bonsai_lut(json: &mut Vec<String>) -> Result<(), String> {
     let u = proj_f32_rm(&x, t, &wu, BI, BD);
     let act_ref: Vec<f32> = g.iter().zip(&u).map(|(&a, &b)| silu(a) * b).collect();
     let y_ref = down_of(&act_ref, t, false);
-    for var in [Variant::Int8, Variant::Lut(63), Variant::Lut(511)] {
-        let s_s = match var { Variant::Lut(om) => smax / om as f32, _ => 1.0 };
+    for (var, hr) in CONFIGS.into_iter().filter(|c| c.0 != Variant::Ref) {
+        let s_x = hr * xmax / 127.0;
+        let s_s = match var { Variant::Lut(om, _) => smax_for(s_x) / om as f32, _ => 1.0 };
         let mut st = LutStats::default();
         let act = mlp_act(&x, t, &int, s_x, s_s, var, &mut rng, &mut st);
         let y = down_of(&act, t, true);
@@ -516,11 +551,11 @@ fn bonsai_lut(json: &mut Vec<String>) -> Result<(), String> {
         let (ca, rela) = cos_rel(&act, &act_ref);
         let width = if st.absg_sum > 0.0 { st.width_sum / st.absg_sum } else { 0.0 };
         println!(
-            "bonsai {:>6}: MLP output cos {c:.6} rel err {rel:.4} (min row cos {min_row:.5}) | activation cos {ca:.6} rel {rela:.4} | x clamped {} / s clamped {} of {} | bucket width / mean|g| {width:.3}",
+            "bonsai {:>12} headroom {hr}: MLP output cos {c:.6} rel err {rel:.4} (min row cos {min_row:.5}) | activation cos {ca:.6} rel {rela:.4} | x clamped (protocol aborts) {} / s clamped {} of {} | bucket width / mean|g| {width:.3}",
             var.name(), st.x_clamped, st.s_clamped, st.elements
         );
         json.push(format!(
-            "{{\"model\": \"bonsai27b-layer0-mlp\", \"variant\": \"{}\", \"tokens\": {t}, \"y_cos\": {c:.7}, \"y_rel_err\": {rel:.5}, \"y_min_row_cos\": {min_row:.6}, \"act_cos\": {ca:.7}, \"act_rel_err\": {rela:.5}, \"x_clamped\": {}, \"s_clamped\": {}, \"elements\": {}, \"bucket_width_over_mean_abs_g\": {width:.4}}}",
+            "{{\"model\": \"bonsai27b-layer0-mlp\", \"variant\": \"{}\", \"headroom\": {hr}, \"tokens\": {t}, \"y_cos\": {c:.7}, \"y_rel_err\": {rel:.5}, \"y_min_row_cos\": {min_row:.6}, \"act_cos\": {ca:.7}, \"act_rel_err\": {rela:.5}, \"x_clamped\": {}, \"s_clamped\": {}, \"elements\": {}, \"bucket_width_over_mean_abs_g\": {width:.4}}}",
             var.name(), st.x_clamped, st.s_clamped, st.elements
         ));
     }
