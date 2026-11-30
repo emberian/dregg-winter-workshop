@@ -18,15 +18,15 @@ namespace Hfhss.ConcreteSecurity.Shipped
 open Hfhss.ConcreteSecurity
 
 
-/-! ## `tier1Joint`: `subring_ct_pt.rs` Tier-1, `Q_PT6`, 3 honest shares (weights `1 : 7 : 1` each)
+/-! ## `tier1Joint`: `subring_ct_pt.rs` Tier-1, `Q_PT6`, 3 honest shares and per-party noises (weights `1 : 1 : 1` each)
 
 `q = 175107974924611`, `n = 2304`, `|Aut| = 2304`. -/
 
-def tier1Joint.params : LweParams := ⟨2304, 175107974924611, 2, 3, 3, 4⟩
-def tier1Joint.weights : List Nat := [1, 21, 150, 385, 150, 21, 1]
+def tier1Joint.params : LweParams := ⟨2304, 175107974924611, 2, 1, 2, 1⟩
+def tier1Joint.weights : List Nat := [1, 3, 6, 7, 6, 3, 1]
 
-theorem tier1Joint.dist : Views.VarOK tier1Joint.params tier1Joint.weights (Views.shareSum Views.cmlweNoise 3) := by decide
+theorem tier1Joint.dist : Views.VarOK tier1Joint.params tier1Joint.weights (Views.shareSum [1, 1, 1] 3) := by decide
 
-theorem tier1Joint.shares : tier1Joint.weights = Views.shareSum [1, 7, 1] 3 := by decide
+theorem tier1Joint.shares : tier1Joint.weights = Views.shareSum [1, 1, 1] 3 := by decide
 
 end Hfhss.ConcreteSecurity.Shipped
