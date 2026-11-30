@@ -1,0 +1,108 @@
+{
+ "inputs": {
+  "N_RING": 512,
+  "RELIN_R2_MS": 28.3,
+  "TENSOR_GEMM_MS_K5120": 38.8,
+  "DOWNLOAD_R2_MS": 57.7,
+  "UPLOAD_R2_MS": 18.3,
+  "R2_COMPONENT_BYTES": 37748736,
+  "GPU_BW": 432000000000.0,
+  "R_KEYSWITCH_MS": 0.0552734375,
+  "CTS_KEYSWITCHES": 44,
+  "CTS_HOISTED_MS": 1.3307421874999998,
+  "CTPT_FRACTION": 0.5,
+  "PRODUCTS_PER_SEGMENT": 2,
+  "HOISTED": true
+ },
+ "rows": [
+  {
+   "d": 1024,
+   "h": 2048,
+   "weights": "public",
+   "mixer": "router",
+   "block_ms": 12632.824810666665,
+   "sequential_products": 16,
+   "client_refreshes": 7,
+   "elementwise_share": 0.994507577544487,
+   "total_s": 104.25459848533332
+  },
+  {
+   "d": 1024,
+   "h": 2048,
+   "weights": "public",
+   "mixer": "dense",
+   "block_ms": 8354.784810666666,
+   "sequential_products": 8,
+   "client_refreshes": 3,
+   "elementwise_share": 0.992159605285939,
+   "total_s": 68.20627848533333
+  },
+  {
+   "d": 1024,
+   "h": 2048,
+   "weights": "secret",
+   "mixer": "router",
+   "block_ms": 13002.324810666665,
+   "sequential_products": 40,
+   "client_refreshes": 19,
+   "elementwise_share": 0.9662456662898761,
+   "total_s": 112.68259848533332
+  },
+  {
+   "d": 1024,
+   "h": 2048,
+   "weights": "secret",
+   "mixer": "dense",
+   "block_ms": 8748.704810666664,
+   "sequential_products": 32,
+   "client_refreshes": 15,
+   "elementwise_share": 0.9474865342231548,
+   "total_s": 76.82963848533332
+  },
+  {
+   "d": 2048,
+   "h": 4096,
+   "weights": "public",
+   "mixer": "router",
+   "block_ms": 25244.76962133333,
+   "sequential_products": 16,
+   "client_refreshes": 7,
+   "elementwise_share": 0.9901995690574947,
+   "total_s": 208.34215697066662
+  },
+  {
+   "d": 2048,
+   "h": 4096,
+   "weights": "public",
+   "mixer": "dense",
+   "block_ms": 16818.20962133333,
+   "sequential_products": 8,
+   "client_refreshes": 3,
+   "elementwise_share": 0.9857505866124212,
+   "total_s": 137.28167697066667
+  },
+  {
+   "d": 2048,
+   "h": 4096,
+   "weights": "secret",
+   "mixer": "router",
+   "block_ms": 26064.10962133333,
+   "sequential_products": 40,
+   "client_refreshes": 19,
+   "elementwise_share": 0.9590720866037102,
+   "total_s": 225.84087697066664
+  },
+  {
+   "d": 2048,
+   "h": 4096,
+   "weights": "secret",
+   "mixer": "dense",
+   "block_ms": 17714.68962133333,
+   "sequential_products": 32,
+   "client_refreshes": 15,
+   "elementwise_share": 0.9358651127612689,
+   "total_s": 155.39751697066666
+  }
+ ],
+ "hoisted_conversions": true
+}
