@@ -1,7 +1,7 @@
 //! Hiding-mode prove, verify and proof bytes of the pinned P-256 ECDSA descriptors on the RFC
 //! 6979 A.2.5 signature: `p256_ecdsa` (13-bit limbs committed as bits) and `p256_ecdsa_a` (byte
 //! limbs, range pulls, Solinas fold). One line per run and group size `k` (bus terms per
-//! committed inverse, `dsig_piop::zk::prove_zk_grouped`; default `dsig_piop::zk::PSI_GROUP`) with
+//! committed inverse, `dsig_piop::zk::prove_zk_grouped`; default `dsig_piop::zk::psi_group_size`) with
 //! the WHIR opening bytes (batch, psi; batch alone when both share one opening) beside the total,
 //! since the openings are most of a proof.
 //!
@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use dsig_field::Transcript;
 use dsig_field::rng::XofRng;
-use dsig_piop::zk::{PSI_GROUP, prove_zk_grouped, verify_zk_closed_grouped};
+use dsig_piop::zk::{prove_zk_grouped, psi_group_size, verify_zk_closed_grouped};
 use dsig_realcrypto::p256_ecdsa::{PublicKey, U256, verify_prehash};
 use dsig_realcrypto::p256_ecdsa_circuit::{Choices, EcdsaCircuit, PROTOCOL, PROTOCOL_A, Pt};
 use dsig_realcrypto::sha256::sha256;
@@ -37,7 +37,8 @@ fn run(name: &str, c: &EcdsaCircuit, protocol: &[u8], runs: usize, ks: &[usize])
         assert!(a.closes, "honest assignment closes");
         let w = c.witness(&a);
         let public = c.public_inputs(&qx, &qy, &e);
-        for &k in ks {
+        let auto = psi_group_size(w.descriptor());
+        for &k in if ks.is_empty() { core::slice::from_ref(&auto) } else { ks } {
             let mut rng = XofRng::from_seed([run as u8; 32]);
             let t0 = Instant::now();
             let (proof, keccak) = prove_zk_grouped(&w, k, &mut rng, &mut Transcript::new(protocol)).expect("complete witness");
@@ -46,7 +47,7 @@ fn run(name: &str, c: &EcdsaCircuit, protocol: &[u8], runs: usize, ks: &[usize])
             let t0 = Instant::now();
             verify_zk_closed_grouped(&public, &proof, k, &mut Transcript::new(protocol)).expect("honest proof verifies");
             let t_verify = t0.elapsed();
-            if k == PSI_GROUP {
+            if k == auto {
                 c.verify(&qx, &qy, &e, &proof).expect("the default group size is the public verifier's");
             }
             let (wb, wp) = proof.whir_bytes();
@@ -70,7 +71,7 @@ fn main() {
     let which = args.get(2).map(String::as_str).unwrap_or("both");
     let ks: Vec<usize> = match args.get(3) {
         Some(list) => list.split(',').map(|k| k.parse().expect("a group size")).collect(),
-        None => vec![PSI_GROUP],
+        None => Vec::new(),
     };
     if which != "a" {
         run("p256_ecdsa", EcdsaCircuit::get(), PROTOCOL, runs, &ks);

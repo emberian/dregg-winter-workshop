@@ -36,7 +36,7 @@
 //!    bound to the commitment by a single WHIR claim (see [`libra_claim`]).
 //! 3. **Zero-Leakage Cross-Table Fractional Sum**: After `(alpha, beta)` are drawn, the prover
 //!    commits blinded denominator inverses `psi_hat(x, z_0, z_1)` (`psi_hat(x, 0, 0) = q(x)^-1`,
-//!    random on `(z_0, z_1) != (0, 0)`), one per group of at most [`PSI_GROUP`] bus terms of a
+//!    random on `(z_0, z_1) != (0, 0)`), one per group of at most [`psi_group_size`] bus terms of a
 //!    table, `q` the product of the group's denominators ([`PsiGroups`]), checks
 //!    `(1 - z_0)(1 - z_1)(q * psi_hat - 1) = 0` per table (enforcing both `q(x) != 0` and exact
 //!    inversion), and runs **one** Libra-masked global
@@ -167,13 +167,13 @@ pub fn verify_zk2_open<'d>(
 ) -> Result<KeccakPending, ZkVerifyError> {
     let mut once = Some(phase2_public);
     let mut values = |c: Ext5, p: &mut Phase2Public<'d>| once.take().expect("the challenge is drawn once")(c, p);
-    verify_zk(public, proof, PSI_GROUP, Some((external, &mut values)), t).map(|obligations| KeccakPending { obligations })
+    verify_zk(public, proof, psi_group_size(public.descriptor()), Some((external, &mut values)), t).map(|obligations| KeccakPending { obligations })
 }
 
 /// [`verify_zk`] returning the Keccak obligations as a [`KeccakPending`] the caller must
 /// discharge.
 pub fn verify_zk_open(public: &PublicInputs, proof: &ZkPiopProof, t: &mut Transcript) -> Result<KeccakPending, ZkVerifyError> {
-    verify_zk(public, proof, PSI_GROUP, None, t).map(|obligations| KeccakPending { obligations })
+    verify_zk(public, proof, psi_group_size(public.descriptor()), None, t).map(|obligations| KeccakPending { obligations })
 }
 
 /// [`verify_zk_closed`] of a proof made by [`prove_zk_grouped`] with `k` bus terms per committed
@@ -620,17 +620,41 @@ impl BatchLayout {
     }
 }
 
-/// How many bus terms of one table share one committed blinded inverse in [`prove_zk`],
-/// [`commit_zk`] and the `verify_zk_*` entry points ([`PsiGroups`]).
+/// The group sizes [`psi_group_size`] chooses from, largest first.
+pub const PSI_GROUP_SIZES: [usize; 3] = [4, 2, 1];
+
+/// How many bus terms of one table share one committed blinded inverse ([`PsiGroups`]) in
+/// [`prove_zk`], [`commit_zk`] and the `verify_zk_*` entry points on `desc`: the largest of
+/// [`PSI_GROUP_SIZES`] whose `psi` stack has the batch's variables, so that the two share one
+/// WHIR opening ([`whir_plan`]); `4` when none has. A function of the descriptor alone, so prover
+/// and verifier agree.
 ///
-/// `4` is the largest size whose inverse check keeps the masked round degree of one term per
-/// inverse (`3 + 4 = 7 = 2^3 - 1`); the channel's rounds go from degree `3` to `7`. Measured
-/// with `p256_bench` and `mldsa65_bench` (proof bytes, `k = 1 / 2 / 4 / 8`): `p256_ecdsa_a`
-/// 1904807 / 1743109 / 1463780 / 1555875, `p256_ecdsa` 1414247 / 1397553 / 1394143 / 1362431,
-/// `mldsa65_residue` 1800220 / 1760030 / 1883955 / 1848185. Whether the `psi` stack has the
-/// batch's variables (and so shares its opening, [`whir_plan`]) moves these by more than the
-/// sum-check degree: `mldsa65_residue` loses the shared opening at `k = 4`.
-pub const PSI_GROUP: usize = 4;
+/// `4` is the largest size whose inverse check keeps the masked round degree of one inverse per
+/// term (`3 + 4 = 7 = 2^3 - 1`); the channel's rounds go from degree `3` to `7`. The shared
+/// opening is worth more than grouping where grouping would lose it. Proof bytes at
+/// `k = 1 / 2 / 4 / 8` (`p256_bench`, `mldsa65_bench`): `p256_ecdsa_a` 1904807 / 1743109 /
+/// 1463780 (shared) / 1555875, `p256_ecdsa` 1414247 / 1397553 / 1394143 / 1362431 (never
+/// shared), `mldsa65_residue` 1800220 (shared) / 1760030 (shared) / 1883955 / 1848185. This rule
+/// picks `4`, `4` and `2` on them, and `1` on `mldsa65_verify`, whose `psi` stack has the batch's
+/// `2^25` variables only at `k = 1`.
+pub fn psi_group_size(desc: &crate::ir::PiopDescriptor) -> usize {
+    let plan = Schedule::new(desc);
+    let batch_vars = BatchLayout::for_descriptor(desc, total_sc_rounds(desc, &plan)).0.vars;
+    PSI_GROUP_SIZES
+        .into_iter()
+        .find(|&k| psi_layout(desc, &plan, &PsiGroups::new(&plan, k)).is_some_and(|l| l.vars == batch_vars))
+        .unwrap_or(PSI_GROUP_SIZES[0])
+}
+
+/// The rounds of every masked sum-check (zerochecks, inverse checks, the channel check): the
+/// Libra mask bank's slots.
+fn total_sc_rounds(desc: &crate::ir::PiopDescriptor, plan: &Schedule) -> usize {
+    let zc_rounds: usize = plan.zerochecks.iter().map(|zc| desc.tables()[zc.table].log_rows() + 2).sum();
+    let inv_rounds: usize = plan.gkrs.iter().map(|g| desc.tables()[g.table].log_rows() + 2).sum();
+    let n_max = desc.tables().iter().map(|tb| tb.log_rows()).max().unwrap_or(1);
+    let bus_rounds = if plan.gkrs.is_empty() && plan.evals.is_empty() { 0 } else { n_max + 2 };
+    zc_rounds + inv_rounds + bus_rounds
+}
 
 /// The largest group size: the inverse check of a group of `k` terms has degree `k + 3`, and a
 /// Libra slot masks rounds of degree at most `2^LIMB_SLOT_VARS - 1`.
@@ -1215,11 +1239,11 @@ pub fn prove_zk(
     rng: &mut XofRng,
     t: &mut Transcript,
 ) -> Result<(ZkPiopProof, Vec<KeccakObligation>), WitnessError> {
-    prove_zk_grouped(witness, PSI_GROUP, rng, t)
+    prove_zk_grouped(witness, psi_group_size(witness.descriptor()), rng, t)
 }
 
 /// [`prove_zk`] with `k` bus terms per committed inverse ([`PsiGroups`]) instead of
-/// [`PSI_GROUP`]; verified by [`verify_zk_closed_grouped`] with the same `k`. For measuring the
+/// [`psi_group_size`]; verified by [`verify_zk_closed_grouped`] with the same `k`. For measuring the
 /// grouping. Panics unless `1 <= k <= PSI_GROUP_MAX`.
 #[doc(hidden)]
 pub fn prove_zk_grouped(
@@ -1245,7 +1269,7 @@ pub fn commit_zk<'d>(witness: &Witness<'d>, rng: &mut XofRng, t: &mut Transcript
     if witness.descriptor().second_phase().is_none() {
         return Err(WitnessError::SecondPhase);
     }
-    zk_commit(witness, PSI_GROUP, rng, t)
+    zk_commit(witness, psi_group_size(witness.descriptor()), rng, t)
 }
 
 /// A hiding-mode proof whose first-phase commitment is made and absorbed ([`commit_zk`]).
@@ -1455,11 +1479,7 @@ fn zk_commit<'d>(witness: &Witness<'d>, k: usize, rng: &mut XofRng, t: &mut Tran
     memstat::phase("zk/before-prove");
 
     // Count total sumcheck rounds across all phases to size `LibraPool`.
-    let zc_rounds: usize = plan.zerochecks.iter().map(|zc| desc.tables()[zc.table].log_rows() + 2).sum();
-    let inv_rounds: usize = plan.gkrs.iter().map(|g| desc.tables()[g.table].log_rows() + 2).sum();
-    let n_max = desc.tables().iter().map(|tb| tb.log_rows()).max().unwrap_or(1);
-    let bus_rounds = if plan.gkrs.is_empty() && plan.evals.is_empty() { 0 } else { n_max + 2 };
-    let total_sc_rounds = zc_rounds + inv_rounds + bus_rounds;
+    let total_sc_rounds = total_sc_rounds(desc, &plan);
 
     // 1. One batched table holds every first-phase committed column `C_hat` and the Libra masks,
     // one block each ([`BatchLayout`]). A committed column's block is its `4 rows` cells: the raw
@@ -2022,7 +2042,7 @@ pub struct ZkClaims {
 /// (`Dsig.Piop.PiopZkVerifier`), whose claims are these.
 #[doc(hidden)]
 pub fn verify_zk_unopened(public: &PublicInputs, proof: &ZkPiopProof, t: &mut Transcript) -> Result<ZkClaims, ZkVerifyError> {
-    verify_zk_piop(public, proof, PSI_GROUP, None, t).map(|half| half.claims)
+    verify_zk_piop(public, proof, psi_group_size(public.descriptor()), None, t).map(|half| half.claims)
 }
 
 /// [`verify_zk_unopened`] with `k` bus terms per committed inverse ([`prove_zk_grouped`]).
@@ -2040,7 +2060,7 @@ pub fn verify_zk2_unopened<'d>(
     phase2_public: Phase2Values<'_, 'd>,
     t: &mut Transcript,
 ) -> Result<ZkClaims, ZkVerifyError> {
-    verify_zk_piop(public, proof, PSI_GROUP, Some((external, phase2_public)), t).map(|half| half.claims)
+    verify_zk_piop(public, proof, psi_group_size(public.descriptor()), Some((external, phase2_public)), t).map(|half| half.claims)
 }
 
 /// What [`verify_zk_piop`] hands to the openings: the claims mapped onto each commitment.
@@ -2184,11 +2204,8 @@ fn verify_zk_piop<'d>(
         return Err(ZkVerifyError::Shape);
     }
 
-    let zc_rounds: usize = plan.zerochecks.iter().map(|zc| desc.tables()[zc.table].log_rows() + 2).sum();
-    let inv_rounds: usize = plan.gkrs.iter().map(|g| desc.tables()[g.table].log_rows() + 2).sum();
     let n_max = desc.tables().iter().map(|tb| tb.log_rows()).max().unwrap_or(1);
-    let bus_rounds = if plan.gkrs.is_empty() && plan.evals.is_empty() { 0 } else { n_max + 2 };
-    let total_sc_rounds = zc_rounds + inv_rounds + bus_rounds;
+    let total_sc_rounds = total_sc_rounds(desc, &plan);
     let slot_vars = total_sc_rounds.max(1).next_power_of_two().trailing_zeros() as usize;
     let (layout, col_block) = BatchLayout::for_descriptor(desc, total_sc_rounds);
     let libra_block = layout.blocks.len() - 1;
@@ -2579,7 +2596,7 @@ mod tests {
         let desc = common::load(common::DETVPA_CBOR, common::DETVPA_PIN);
         let w = common::detvpa_witness(&desc, r#"{"a":"secret"}"#, 6..12);
         let plan = Schedule::new(&desc);
-        let lay = psi_layout(&desc, &plan, &PsiGroups::new(&plan, PSI_GROUP)).expect("detvpa_json has bus terms");
+        let lay = psi_layout(&desc, &plan, &PsiGroups::new(&plan, psi_group_size(&desc))).expect("detvpa_json has bus terms");
         let widths: Vec<usize> = lay.blocks.iter().map(|b| b.0).collect();
         let small = (0..widths.len()).find(|&b| widths[b] < *widths.iter().max().unwrap()).expect("two psi block sizes");
         let large = (0..widths.len()).find(|&b| widths[b] == *widths.iter().max().unwrap()).unwrap();
@@ -2588,7 +2605,7 @@ mod tests {
             teeth::TAMPER_PSI_BLOCK.set(tamper);
             teeth::DROP_PSI_BLOCK.set(drop);
             let (proof, _) = prove_zk(&w, &mut XofRng::from_seed([4; 32]), &mut Transcript::new(common::PROTOCOL)).unwrap();
-            verify_zk(&w.public_inputs(), &proof, PSI_GROUP, None, &mut Transcript::new(common::PROTOCOL))
+            verify_zk(&w.public_inputs(), &proof, psi_group_size(w.descriptor()), None, &mut Transcript::new(common::PROTOCOL))
         };
         run(None, None).expect("honest proof verifies");
         for b in [small, large] {
@@ -2613,7 +2630,7 @@ mod tests {
             teeth::TAMPER_BLOCK.set(tamper);
             teeth::DROP_BLOCK.set(drop);
             let (proof, _) = prove_zk(&w, &mut XofRng::from_seed([3; 32]), &mut Transcript::new(common::PROTOCOL)).unwrap();
-            verify_zk(&w.public_inputs(), &proof, PSI_GROUP, None, &mut Transcript::new(common::PROTOCOL))
+            verify_zk(&w.public_inputs(), &proof, psi_group_size(w.descriptor()), None, &mut Transcript::new(common::PROTOCOL))
         };
         run(None, None).expect("honest proof verifies");
         for b in 0..blocks {
@@ -2695,7 +2712,7 @@ mod tests {
                 }
                 Ok(())
             };
-            verify_zk(&public, proof, PSI_GROUP, Some((external, &mut set)), &mut Transcript::new(common::PROTOCOL)).map(|_| ())
+            verify_zk(&public, proof, psi_group_size(public.descriptor()), Some((external, &mut set)), &mut Transcript::new(common::PROTOCOL)).map(|_| ())
         }
 
         /// A rejection by a check of the protocol, not by the proof's shape.

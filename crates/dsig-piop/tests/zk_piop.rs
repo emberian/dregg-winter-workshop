@@ -7,7 +7,7 @@ use common::*;
 use dsig_field::fp::P;
 use dsig_field::rng::XofRng;
 use dsig_field::{Ext5, Fp, Transcript};
-use dsig_piop::zk::{PSI_GROUP, prove_zk_grouped, verify_zk_closed_grouped};
+use dsig_piop::zk::{prove_zk_grouped, psi_group_size, verify_zk_closed_grouped};
 use dsig_piop::{IdealOracle, prove, prove_zk, verify_zk_closed};
 
 const BINS: usize = 16;
@@ -148,24 +148,29 @@ fn distinct_witnesses_for_same_public_statement_produce_indistinguishable_unifor
 
 /// The proof bytes under a seeded rng, pinned by their Keccak-256: the box descriptor (one table
 /// size) and `detvpa_json` (32- and 64-row tables on LogUp buses, so its smaller tables' bus terms
-/// are lifted in the channel sumcheck). A prover change that keeps these digests changes nothing a
-/// proof carries; one that changes them must say why and re-pin. Re-pinned when every committed
-/// table and the Libra masks moved into one batched commitment and opening, and (`detvpa_json`
-/// only: the box descriptor has one table size, so its `psi` layout did not move) when each `psi`
-/// limb column became a block at its own table's size, when every committed column became its
-/// own block of the batch, and when the public entry points moved to one `psi` per group of
-/// `PSI_GROUP = 4` bus terms (the digests of one `psi` per term are pinned by
-/// `group_of_one_reproduces_the_per_term_proof_bytes`).
-fn seeded_digests(k: usize) -> [String; 2] {
+/// are lifted in the channel sumcheck), with `k` bus terms per committed inverse (`None`: the
+/// public entry points' `psi_group_size`). A prover change that keeps these digests changes
+/// nothing a proof carries; one that changes them must say why and re-pin. Re-pinned when every
+/// committed table and the Libra masks moved into one batched commitment and opening, and
+/// (`detvpa_json` only: the box descriptor has one table size, so its `psi` layout did not move)
+/// when each `psi` limb column became a block at its own table's size, when every committed
+/// column became its own block of the batch, and when the public entry points moved to
+/// `psi_group_size` bus terms per committed inverse.
+fn seeded_digests(k: Option<usize>) -> [String; 2] {
     let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
     let digest = |w: &dsig_piop::Witness<'_>, seed: u8| {
-        let (proof, _) = prove_zk_grouped(w, k, &mut XofRng::from_seed([seed; 32]), &mut Transcript::new(PROTOCOL)).unwrap();
-        verify_zk_closed_grouped(&w.public_inputs(), &proof, k, &mut Transcript::new(PROTOCOL)).expect("honest proof verifies");
-        if k == PSI_GROUP {
-            let (same, _) = prove_zk(w, &mut XofRng::from_seed([seed; 32]), &mut Transcript::new(PROTOCOL)).unwrap();
-            assert_eq!(same.to_bytes(), proof.to_bytes(), "prove_zk is the default group size");
-            verify_zk_closed(&w.public_inputs(), &proof, &mut Transcript::new(PROTOCOL)).expect("honest proof verifies");
-        }
+        let proof = match k {
+            Some(k) => {
+                let (proof, _) = prove_zk_grouped(w, k, &mut XofRng::from_seed([seed; 32]), &mut Transcript::new(PROTOCOL)).unwrap();
+                verify_zk_closed_grouped(&w.public_inputs(), &proof, k, &mut Transcript::new(PROTOCOL)).expect("honest proof verifies");
+                proof
+            }
+            None => {
+                let (proof, _) = prove_zk(w, &mut XofRng::from_seed([seed; 32]), &mut Transcript::new(PROTOCOL)).unwrap();
+                verify_zk_closed(&w.public_inputs(), &proof, &mut Transcript::new(PROTOCOL)).expect("honest proof verifies");
+                proof
+            }
+        };
         hex(&dsig_field::keccak::keccak256(&proof.to_bytes()))
     };
     let desc = load(KRIPKE_BOX_CBOR, KRIPKE_BOX_PIN);
@@ -174,14 +179,19 @@ fn seeded_digests(k: usize) -> [String; 2] {
         digest(&box_witness(&desc, &BOX_EDGES, &[0, 4, 9]), 11),
         digest(&detvpa_witness(&vpa, r#"{"a":"secret"}"#, 6..12), 12),
     ];
-    println!("seeded proof digests at k = {k}: {got:?}");
+    println!("seeded proof digests at k = {k:?} (psi_group_size: box {}, detvpa {}): {got:?}", psi_group_size(&desc), psi_group_size(&vpa));
     got
 }
 
 #[test]
 fn seeded_proof_bytes_are_pinned() {
+    // Neither descriptor's `psi` stack reaches its batch's variables at any group size, so the
+    // public entry points group four bus terms per inverse.
+    for (cbor, pin) in [(KRIPKE_BOX_CBOR, KRIPKE_BOX_PIN), (DETVPA_CBOR, DETVPA_PIN)] {
+        assert_eq!(psi_group_size(&load(cbor, pin)), 4);
+    }
     assert_eq!(
-        seeded_digests(PSI_GROUP),
+        seeded_digests(None),
         [
             "3f267cdce774fa2453f36857db275f51549bff4f6b6464f3812eab5375db6c4e",
             "1b1a0f4086b54fcd983e6747475fb13ba5547a0944b371b775a280060ff547af",
@@ -193,7 +203,7 @@ fn seeded_proof_bytes_are_pinned() {
 #[test]
 fn group_of_one_reproduces_the_per_term_proof_bytes() {
     assert_eq!(
-        seeded_digests(1),
+        seeded_digests(Some(1)),
         [
             "d85e8c425aef8f24038606cb7e972bfc6ea2d542a5c67c00bffe6b7dbe266a5f",
             "8e44791cd63cc409d3debfc83aaac64d4ffb03f1f6da898fbce4d4a44d31d38b",
