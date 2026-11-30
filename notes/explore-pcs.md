@@ -170,3 +170,69 @@ unique-decoding regime with no new assumption. Under Johnson-linear the pair sav
 - No tooth yet for the `b = 0` half (the code path is the same as `b = 1`'s).
 - The Lean concrete-security transcription of Johnson-linear (finding 2), and the `is_proven`
   decision (finding 3).
+
+## 6. The Johnson-linear bound in Lean, from ArkLib (lane `explore-pcs-lean`)
+
+Finding 2 is closed, and DKT26 Thm 5.12 is now a kernel-checked corollary for our codes rather
+than a cited hypothesis.
+
+**What changed in `lean/Dsig/ConcreteSecurity/Whir.lean`.** `Unmodelled.mca` is per exact code,
+`mca d k theta` (dimension `k` on `2^d` points), because the agreement error is not monotone under
+subcodes and the DKT26 bound grows as the dimension falls; the old hypothesis bounded every code
+of rate at most `rho` by the `rho` formula, which the theorem does not imply. `RadOk` asks for a
+bound on each of a round's `fold + 1` codes (`foldCodes`) and on the folded code. The
+Johnson-linear term is `jlCodeMca d k theta = (2m+1)^3 n^2 / (3 (k-1) |E|)`, `m` from
+`sqrtHi((k-1)/n)` (an upper bound on `sqrt rho_-`), certified per code by `jlCodeCert`, and the
+round's `err*` is the largest over its codes, as `codes_mca_bits` charges it. Unique decoding and
+Johnson keep their term values (the Johnson regime now also requires every fold code to have the
+round's rate exactly, true of the one shipped Johnson schedule). `ACFY24_Thm5_2_RbrTerms` is
+stated for schedules with at least one round (Devin's review). The 33 Johnson-linear rows of
+`WhirShipped.lean` take the `eta` indices the calculator now picks; the 47 UD and J lines are byte
+for byte unchanged; `shippedJL_check_fails_with_one_fewer_query`: every shipped Johnson-linear
+schedule passes `check` and fails it with one query fewer in any one round.
+
+**What is proved in `lean-arklib/`** (Lean v4.33.1, ArkLib `a5aa267`, `dsig` by path):
+
+- `DsigArk.JL.arkMca d k theta`: the most challenges at which ArkLib's `IsMCA` event holds for the
+  affine line generator, `ReedSolomon.code dom k` over `E = GaloisField p 5` and a word pair,
+  over `|E|`; `arkMca_eq_mcaError` identifies it with `⨆ dom, mcaError (AffineLineGenerator E)
+  (code dom k) (1 - theta)`.
+- `arkMca_le_jlCodeMca`: under `jlCodeCert d k theta`, `arkMca d k theta ≤ jlCodeMca d k theta`,
+  from `ReedSolomon.johnson_lineMCA_probability` at `eta = theta - sqrt rho_-` and
+  `HiddenDerivative.johnsonE0_lt_closed`.
+- `arkModel_DKT26`: `DKT26_Thm5_12_JohnsonLinear_Preprint (arkModel rbr qrom rom)`, literally the
+  hypothesis `WhirShipped.shippedJL_rbr` consumes, the list half by the Johnson bound
+  (`Johnson.arkList_johnson`, the lean-real proof repeated over ArkLib's code).
+- `shippedJL_rbr_ark` / `_qrom_ark` / `_rom_ark`: the 33 shipped Johnson-linear schedules have
+  `rbr ≤ 2^-264` (QROM `2^-128`, ROM `2^-200` at `2^64` queries) for that model.
+- `fieldP_prime` (Lucas with a proved binary exponentiation; this Mathlib has no Lucas tactic).
+
+All of them depend on `propext, Classical.choice, Quot.sound` only, pinned with `#guard_msgs` in
+`DsigArk/Axioms.lean`.
+
+**What remains hypothesis.** `ACFY24_Thm5_2_RbrTerms` (WHIR round-by-round soundness from list
+size and MCA), `CDHZ25_QromEnvelope` and `RomEnvelope_AsStated` stay named hypotheses, and
+`rbr`/`qrom`/`rom` are fields no model of the verifier defines; so the corollaries are the
+arithmetic of the ACFY24 formula with its proximity input proved, not a bound on
+`crates/dsig-whir/src/verifier.rs`. In `lean-real`, `DKT26_Thm5_12_JohnsonLinearMca_Preprint`
+stays a hypothesis: its `rsMca` counts that package's own `badChallenges` event, which is not
+identified with ArkLib's `IsMCA`. Lean's `m` is computed at Lean's agreement
+`sHi (1 + j/1024)` with `sqrtHi`, both rounded up; it is a valid bound at that agreement (which
+the query term also uses), and it equals the calculator's on every shipped line, but that equality
+is checked by the gate, not proved.
+
+**Box cost (hbox, under swarm-build, peak = largest single process).**
+
+| step | wall | peak RSS |
+|---|---|---|
+| `dsig` `ConcreteSecurity.WhirShipped` under v4.33.1 (the precondition: it builds) | 2:11 | 2.7 GB |
+| `lean/` `WhirShipped` + `Audit` under v4.36.0 | 1:58 | 2.1 GB |
+| `lean-arklib` cold: `lake update` / `cache get` / `lake build DsigArk` (ArkLib closure, ~3,300 jobs) | 1:40 / 2:06 / 17:05 | 2.7 GB |
+| `lean-arklib` own files only (`JL.lean` the largest) | 0:44 | 3.7 GB |
+| `DsigArk.Axioms` (`#print axioms` of the eight theorems) | 11 s | within the above |
+| `lean-real` rebuild of its files | 1:47 | 2.9 GB |
+
+Two operational notes. `lake update` in `lean-arklib` rewrites its `lean-toolchain` to dsig's
+v4.36.0 (Lake adopts the newest dependency toolchain); restore v4.33.1 before building. And
+`lean-real` (v4.36) and `lean-arklib` (v4.33) both build `../lean` into the same `.lake`, so each
+switch rebuilds dsig (~2 min) and the two must not build concurrently in one checkout.
