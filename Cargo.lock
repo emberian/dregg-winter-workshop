@@ -327,6 +327,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "dsig-satkat"
+version = "0.1.0"
+dependencies = [
+ "dsig-field",
+ "dsig-piop",
+]
+
+[[package]]
 name = "dsig-spine"
 version = "0.1.0"
 dependencies = [
