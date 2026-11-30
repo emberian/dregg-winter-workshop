@@ -665,4 +665,381 @@ theorem defOkF_sound {g : Store} (hg : StoreOk g) {Lx : List (OTName × Term)}
       rw [tmBeq_iff, ← hd.2.2.2]
       exact (id_eq_iff hg (hL _ hmem) hd.2.1).mp hm
 
+/-! ## Checking the articles in order, with earlier exports indexed -/
+
+/-- Earlier exports indexed by the id of their forgotten conclusion. -/
+def addIdx (idx : HashMap Nat (List XThm)) (l : List XThm) : HashMap Nat (List XThm) :=
+  l.foldl (fun m y => m.insert y.c.f.id (y :: m.getD y.c.f.id [])) idx
+
+def IdxRel (g : Store) (idx : HashMap Nat (List XThm)) (prev : List Thm) : Prop :=
+  (∀ k y, y ∈ idx.getD k [] → y.th ∈ prev ∧ XThmOk g y ∧ y.c.f.id = k) ∧
+    ∀ th, th ∈ prev → ∃ y, y ∈ idx.getD y.c.f.id [] ∧ y.th = th ∧ XThmOk g y
+
+theorem IdxRel.empty (g : Store) : IdxRel g {} [] :=
+  ⟨fun k y h => by simp at h, fun th h => absurd h List.not_mem_nil⟩
+
+theorem IdxRel.insert {g : Store} {idx : HashMap Nat (List XThm)} {prev : List Thm} {y : XThm}
+    (h : IdxRel g idx prev) (hy : XThmOk g y) :
+    IdxRel g (idx.insert y.c.f.id (y :: idx.getD y.c.f.id [])) (prev ++ [y.th]) := by
+  refine ⟨fun k y' hy' => ?_, fun th hth => ?_⟩
+  · rw [HashMap.getD_insert] at hy'
+    split at hy'
+    · rename_i hk
+      rcases List.mem_cons.mp hy' with rfl | hy'
+      · exact ⟨List.mem_append_right _ List.mem_cons_self, hy, eq_of_beq hk⟩
+      · obtain ⟨h₁, h₂, h₃⟩ := h.1 _ y' hy'
+        exact ⟨List.mem_append_left _ h₁, h₂, h₃.trans (eq_of_beq hk)⟩
+    · obtain ⟨h₁, h₂, h₃⟩ := h.1 k y' hy'
+      exact ⟨List.mem_append_left _ h₁, h₂, h₃⟩
+  · rcases List.mem_append.mp hth with hth | hth
+    · obtain ⟨y₀, hy₀, he, hok⟩ := h.2 th hth
+      refine ⟨y₀, ?_, he, hok⟩
+      rw [HashMap.getD_insert]
+      split
+      · rename_i hk
+        rw [eq_of_beq hk]
+        exact List.mem_cons_of_mem _ hy₀
+      · exact hy₀
+    · rw [List.mem_singleton] at hth
+      subst hth
+      refine ⟨y, ?_, rfl, hy⟩
+      rw [HashMap.getD_insert, beq_self_eq_true, if_pos rfl]
+      exact List.mem_cons_self
+
+theorem addIdx_rel {g : Store} : (l : List XThm) → ∀ {idx : HashMap Nat (List XThm)} {prev : List Thm},
+    IdxRel g idx prev → (∀ y, y ∈ l → XThmOk g y) → IdxRel g (addIdx idx l) (prev ++ l.map XThm.th)
+  | [], idx, prev, h, _ => by simpa [addIdx] using h
+  | y :: ys, idx, prev, h, hl => by
+    have h₁ := h.insert (hl y List.mem_cons_self)
+    have h₂ := addIdx_rel ys h₁ (fun y' hy' => hl y' (List.mem_cons_of_mem _ hy'))
+    simpa [addIdx] using h₂
+
+theorem covered_eq {g : Store} (hg : StoreOk g) (Lx : List (OTName × Term))
+    {idx : HashMap Nat (List XThm)} {prev : List Thm} (hidx : IdxRel g idx prev) {a : XAx}
+    (ha : XAxOk g a) :
+    (prev.any fun th' => coversB (eL Lx) th' a.ax) =
+      (idx.getD a.c.f.id []).any fun y => coversF (lmapOf Lx) y a := by
+  rw [Bool.eq_iff_iff, List.any_eq_true, List.any_eq_true]
+  constructor
+  · rintro ⟨th, hth, hc⟩
+    obtain ⟨y, hy, rfl, hok⟩ := hidx.2 th hth
+    rw [coversF_eq hg Lx hok ha] at hc
+    have hid : y.c.f.id = a.c.f.id := by
+      simp only [coversF, sameRelF, Bool.and_eq_true, beq_iff_eq] at hc
+      exact hc.1.2
+    exact ⟨y, hid ▸ hy, hc⟩
+  · rintro ⟨y, hy, hc⟩
+    obtain ⟨hth, hok, _⟩ := hidx.1 _ y hy
+    exact ⟨y.th, hth, by rw [coversF_eq hg Lx hok ha]; exact hc⟩
+
+theorem flatMap_congr_mem {α β : Type} {f g : α → List β} : (l : List α) →
+    (∀ a, a ∈ l → f a = g a) → l.flatMap f = l.flatMap g
+  | [], _ => rfl
+  | a :: as, h => by
+    simp only [List.flatMap_cons, h a List.mem_cons_self,
+      flatMap_congr_mem as (fun x hx => h x (List.mem_cons_of_mem _ hx))]
+
+/-- `valArts` on transfers: earlier exports are looked up by conclusion. -/
+def valFast (lm : HashMap OTName Term) : HashMap Nat (List XThm) → List (List XThm) →
+    Option (List XAx)
+  | _, [] => some []
+  | idx, l :: ls =>
+    if l.all (fun y => y.defs.all (defOkF lm)) then
+      match valFast lm (addIdx idx l) ls with
+      | some u => some (l.flatMap (fun y => y.axs.filter fun a =>
+          !((idx.getD a.c.f.id []).any fun y' => coversF lm y' a)) ++ u)
+      | none => none
+    else none
+
+theorem valFast_sound {g : Store} (hg : StoreOk g) {Lx : List (OTName × Term)}
+    (hL : ∀ e, e ∈ Lx → tmImage g e.2) :
+    (ls : List (List XThm)) → (rs : List Report) → ∀ {idx : HashMap Nat (List XThm)}
+      {prev : List Thm} {u : List XAx}, IdxRel g idx prev → (∀ l, l ∈ ls → ∀ y, y ∈ l → XThmOk g y) →
+      ls.map (List.map XThm.th) = rs.map Report.exports → valFast (lmapOf Lx) idx ls = some u →
+      valArts (eL Lx) prev rs = some (u.map XAx.ax)
+  | [], [], idx, prev, u, _, _, _, h => by
+    simp only [valFast, Option.some.injEq] at h
+    subst h
+    rfl
+  | [], _ :: _, _, _, _, _, _, hm, _ => by simp at hm
+  | _ :: _, [], _, _, _, _, _, hm, _ => by simp at hm
+  | l :: ls, r :: rs, idx, prev, u, hidx, hok, hm, h => by
+    simp only [List.map_cons, List.cons.injEq] at hm
+    obtain ⟨hl, hrs⟩ := hm
+    simp only [valFast] at h
+    split at h
+    · rename_i hall
+      split at h
+      · rename_i u' hu'
+        cases h
+        have hokl : ∀ y, y ∈ l → XThmOk g y := hok l List.mem_cons_self
+        have hidx' := addIdx_rel l hidx hokl
+        rw [hl] at hidx'
+        have ih := valFast_sound hg hL ls rs hidx' (fun l' hl' => hok l' (List.mem_cons_of_mem _ hl'))
+          hrs hu'
+        have hdefs : r.exports.all (fun th => th.defs.all (defOkB (eL Lx))) = true := by
+          rw [← hl]
+          simp only [List.all_map, List.all_eq_true, Function.comp] at hall ⊢
+          intro y hy d hd
+          rw [← (hokl y hy).2.2.2.1] at hd
+          obtain ⟨d', hd', rfl⟩ := List.mem_map.mp hd
+          exact defOkF_sound hg hL ((hokl y hy).2.2.2.2.2.2.2 d' hd') (hall y hy d' hd')
+        simp only [valArts, hdefs, if_true, ih, List.map_append, Option.some.injEq]
+        congr 1
+        rw [← hl, List.flatMap_map, List.map_flatMap]
+        refine flatMap_congr_mem _ fun y hy => ?_
+        rw [← (hokl y hy).2.2.1, List.filter_map]
+        congr 1
+        refine List.filter_congr fun a ha => ?_
+        simp only [Function.comp]
+        rw [covered_eq hg Lx hidx ((hokl y hy).2.2.2.2.2.2.1 a ha)]
+      · cases h
+    · cases h
+
+/-! ## The definition list -/
+
+/-- `envWFB` with the later names in a set. -/
+def envWFG (later : HashSet OTName) : List (OTName × Term) → Bool
+  | [] => true
+  | (c, T) :: rest =>
+    !(later.contains c) &&
+      leafAllB (fun n _ _ => n != c && !(later.contains n)) (fun _ _ => true) (fun _ => true) T &&
+      envWFG (later.insert c) rest
+
+theorem envWFG_eq : (Lx : List (OTName × Term)) → ∀ {later : HashSet OTName} {laterL : List OTName},
+    (∀ n, later.contains n = laterL.contains n) → envWFG later Lx = envWFB laterL (eL Lx)
+  | [], _, _, _ => rfl
+  | (c, T) :: rest, later, laterL, h => by
+    simp only [envWFG, eL, List.map_cons, envWFB]
+    rw [h c, leafAllB_erase]
+    have hrest := envWFG_eq rest (later := later.insert c) (laterL := c :: laterL) (fun n => by
+      rw [HashSet.contains_insert, h n, List.contains_cons]
+      cases hb : (c == n) <;> cases hb' : (n == c) <;> simp_all [beq_iff_eq])
+    rw [hrest]
+    congr 2
+    exact leafAllB_congr (fun n _ _ => by rw [h n]) (fun _ _ => rfl) (fun _ => rfl) T
+
+theorem envWFB_nodup : (L : List (OTName × Term)) → ∀ {later : List OTName},
+    envWFB later L = true → (L.map Prod.fst).Nodup ∧ ∀ n, n ∈ L.map Prod.fst → later.contains n = false
+  | [], _, _ => ⟨List.nodup_nil, fun _ h => absurd h List.not_mem_nil⟩
+  | (c, F) :: rest, later, h => by
+    simp only [envWFB, Bool.and_eq_true, Bool.not_eq_true'] at h
+    obtain ⟨hnd, hlat⟩ := envWFB_nodup rest h.2
+    refine ⟨List.nodup_cons.mpr ⟨fun hm => ?_, hnd⟩, fun n hn => ?_⟩
+    · have := hlat c hm
+      simp at this
+    · simp only [List.map_cons, List.mem_cons] at hn
+      rcases hn with rfl | hn
+      · exact h.1.1
+      · have := hlat n hn
+        simp only [List.contains_cons, Bool.or_eq_false_iff] at this
+        exact this.2
+
+theorem eL_fst (Lx : List (OTName × Term)) : (eL Lx).map Prod.fst = Lx.map Prod.fst := by
+  simp [eL, Function.comp_def]
+
+/-- Every constant definition the transferred exports record. -/
+def allDefs (ls : List (List XThm)) : List XDef := ls.flatMap fun l => l.flatMap (·.defs)
+
+/-- Name to forgotten right-hand side, from the recorded definitions. -/
+def defMapOf (ls : List (List XThm)) : HashMap OTName Term :=
+  (allDefs ls).foldl (fun m d => match d with
+    | .cdef n r => m.insert n r.f
+    | .tdef _ => m) {}
+
+theorem foldl_defs_get {m : HashMap OTName Term} : (ds : List XDef) → ∀ {n T},
+    (ds.foldl (fun m d => match d with
+      | .cdef n r => m.insert n r.f
+      | .tdef _ => m) m).get? n = some T →
+      m.get? n = some T ∨ ∃ r, XDef.cdef n r ∈ ds ∧ r.f = T
+  | [], _, _, h => Or.inl h
+  | d :: ds, n, T, h => by
+    simp only [List.foldl_cons] at h
+    rcases foldl_defs_get ds h with h | ⟨r, hr, he⟩
+    · cases d with
+      | cdef n' r' =>
+        simp only at h
+        rw [HashMap.get?_insert] at h
+        split at h
+        · rename_i hb
+          cases h
+          exact Or.inr ⟨r', by rw [← eq_of_beq hb]; exact List.mem_cons_self, rfl⟩
+        · exact Or.inl h
+      | tdef => exact Or.inl h
+    · exact Or.inr ⟨r, List.mem_cons_of_mem _ hr, he⟩
+
+theorem defMapOf_get {ls : List (List XThm)} {n : OTName} {T : Term}
+    (h : (defMapOf ls).get? n = some T) : ∃ r, XDef.cdef n r ∈ allDefs ls ∧ r.f = T := by
+  rcases foldl_defs_get _ h with h | h
+  · simp at h
+  · exact h
+
+/-- The definition list for an order of names: each name with the forgotten
+right-hand side some export records for it. -/
+def defListX (ls : List (List XThm)) (order : List OTName) : List (OTName × Term) :=
+  let dm := defMapOf ls
+  order.filterMap fun n => (dm.get? n).map fun T => (n, T)
+
+theorem defListX_mem {ls : List (List XThm)} {order : List OTName} {e : OTName × Term}
+    (h : e ∈ defListX ls order) : ∃ r, XDef.cdef e.1 r ∈ allDefs ls ∧ r.f = e.2 := by
+  simp only [defListX, List.mem_filterMap, Option.map_eq_some_iff] at h
+  obtain ⟨n, _, T, hT, rfl⟩ := h
+  exact defMapOf_get hT
+
+/-! ## The exports' leaf instances -/
+
+def exportsInstF (lm : HashMap OTName Term) (ls : List (List XThm)) : Bool :=
+  ls.all fun l => l.all fun y => instF lm y.c.e && y.hs.all fun h => instF lm h.e
+
+theorem mem_of_map_eq {ls : List (List XThm)} {rs : List Report}
+    (hm : ls.map (List.map XThm.th) = rs.map Report.exports) :
+    (∀ l, l ∈ ls → ∃ r, r ∈ rs ∧ l.map XThm.th = r.exports) ∧
+      ∀ r, r ∈ rs → ∃ l, l ∈ ls ∧ l.map XThm.th = r.exports := by
+  constructor
+  · intro l hl
+    have : l.map XThm.th ∈ rs.map Report.exports := hm ▸ List.mem_map_of_mem hl
+    obtain ⟨r, hr, he⟩ := List.mem_map.mp this
+    exact ⟨r, hr, he.symm⟩
+  · intro r hr
+    have : r.exports ∈ ls.map (List.map XThm.th) := hm ▸ List.mem_map_of_mem hr
+    obtain ⟨l, hl, he⟩ := List.mem_map.mp this
+    exact ⟨l, hl, he⟩
+
+theorem exportsInstF_sound {g : Store} (hg : StoreOk g) {Lx : List (OTName × Term)}
+    (hnd : (Lx.map Prod.fst).Nodup) (hL : ∀ e, e ∈ Lx → tmImage g e.2) {ls : List (List XThm)}
+    {rs : List Report} (hok : ∀ l, l ∈ ls → ∀ y, y ∈ l → XThmOk g y)
+    (hm : ls.map (List.map XThm.th) = rs.map Report.exports)
+    (h : exportsInstF (lmapOf Lx) ls = true) : exportsInstB (eL Lx) rs = true := by
+  simp only [exportsInstF, List.all_eq_true, Bool.and_eq_true] at h
+  simp only [exportsInstB, List.all_eq_true, Bool.and_eq_true]
+  intro r hr th hth
+  obtain ⟨l, hl, he⟩ := (mem_of_map_eq hm).2 r hr
+  rw [← he] at hth
+  obtain ⟨y, hy, rfl⟩ := List.mem_map.mp hth
+  have hy' := hok l hl y hy
+  obtain ⟨hc, hh⟩ := h l hl y hy
+  refine ⟨?_, fun x hx => ?_⟩
+  · rw [← hy'.1, ← hy'.2.2.2.2.1.2.2.1]
+    exact instF_sound hg hnd hL _ hy'.2.2.2.2.1.1 hc
+  · rw [← hy'.2.1] at hx
+    obtain ⟨z, hz, rfl⟩ := List.mem_map.mp hx
+    have hz' := hy'.2.2.2.2.2.1 z hz
+    rw [← hz'.2.2.1]
+    exact instF_sound hg hnd hL _ hz'.1 (hh z hz)
+
+/-! ## The check -/
+
+def linkCheckX (Lx : List (OTName × Term)) (ls : List (List XThm)) : Except String (List XAx) :=
+  let lm := lmapOf Lx
+  if !envWFG {} Lx then
+    .error "the definition list is not well formed (a right-hand side mentions a later or equal name, or a name repeats)"
+  else if Lx.any (·.1 == eqName) then .error "the definition list defines ="
+  else if !exportsInstF lm ls then
+    .error "a defined constant occurs in an export at a type that is not an instance of its definition's type"
+  else match valFast lm {} ls with
+    | some u => .ok u
+    | none => .error "an export records a definition that disagrees with the definition list, or a type definition (type definitions are not covered)"
+
+theorem linkCheckX_sound {g : Store} (hg : StoreOk g) {Lx : List (OTName × Term)}
+    {ls : List (List XThm)} {rs : List Report} {u : List XAx}
+    (hLd : ∀ e, e ∈ Lx → ∃ r, XDef.cdef e.1 r ∈ allDefs ls ∧ r.f = e.2)
+    (hok : ∀ l, l ∈ ls → ∀ y, y ∈ l → XThmOk g y)
+    (hm : ls.map (List.map XThm.th) = rs.map Report.exports)
+    (h : linkCheckX Lx ls = .ok u) : linkValidate (eL Lx) rs = some (u.map XAx.ax) := by
+  -- where each entry comes from
+  have hsrc : ∀ e, e ∈ Lx → ∃ l, l ∈ ls ∧ ∃ y, y ∈ l ∧ ∃ r, XDef.cdef e.1 r ∈ y.defs ∧ r.f = e.2 := by
+    intro e he
+    obtain ⟨r, hr, hf⟩ := hLd e he
+    simp only [allDefs, List.mem_flatMap] at hr
+    obtain ⟨l, hl, y, hy, hd⟩ := hr
+    exact ⟨l, hl, y, hy, r, hd, hf⟩
+  have hL : ∀ e, e ∈ Lx → tmImage g e.2 := by
+    intro e he
+    obtain ⟨l, hl, y, hy, r, hd, hf⟩ := hsrc e he
+    rw [← hf]
+    exact ((hok l hl y hy).2.2.2.2.2.2.2 _ hd).2.1
+  simp only [linkCheckX] at h
+  split at h
+  · cases h
+  rename_i hwf
+  split at h
+  · cases h
+  rename_i heq
+  split at h
+  · cases h
+  rename_i hinst
+  split at h
+  · rename_i u' hu'
+    cases h
+    simp only [Bool.not_eq_true', Bool.not_eq_false] at hwf heq hinst
+    have hwf' : envWFB [] (eL Lx) = true := by
+      rw [← envWFG_eq Lx (later := {}) (fun n => by simp)]
+      exact hwf
+    have hnd : (Lx.map Prod.fst).Nodup := eL_fst Lx ▸ (envWFB_nodup _ hwf').1
+    have henv : envOkB (eL Lx) = true := by
+      simp only [envOkB, Bool.and_eq_true, Bool.not_eq_true']
+      refine ⟨⟨hwf', ?_⟩, ?_⟩
+      · simp only [List.all_eq_true, eL, List.mem_map]
+        rintro _ ⟨e', _, rfl⟩
+        exact tmBeq_iff.mpr (eraseTm_idem e'.2)
+      · have h0 : (Lx.any fun x => x.fst == eqName) = false := by
+          cases hc : (Lx.any fun x => x.fst == eqName) with
+          | false => rfl
+          | true => exact absurd hc heq
+        simpa [eL, List.any_map, Function.comp_def] using h0
+    have hrec : recordedB (eL Lx) rs = true := by
+      simp only [recordedB, List.all_eq_true, List.any_eq_true, eL, List.mem_map]
+      rintro _ ⟨e, he, rfl⟩
+      obtain ⟨l, hl, y, hy, r, hd, hf⟩ := hsrc e he
+      obtain ⟨rep, hrep, hre⟩ := (mem_of_map_eq hm).1 l hl
+      have hy' := hok l hl y hy
+      refine ⟨rep, hrep, y.th, hre ▸ List.mem_map_of_mem hy, .cdef e.1 r.o, ?_, ?_⟩
+      · rw [← hy'.2.2.2.1]
+        exact List.mem_map_of_mem (f := XDef.orig) hd
+      · simp only [beq_self_eq_true, Bool.true_and]
+        rw [tmBeq_iff, ← hf, ((hy'.2.2.2.2.2.2.2 _ hd)).2.2.2]
+    have hinst' := exportsInstF_sound hg hnd hL hok hm hinst
+    simp only [linkValidate, henv, hrec, hinst', Bool.and_self, ite_true]
+    exact valFast_sound hg hL ls rs (IdxRel.empty g) hok hm hu'
+  · cases h
+
+/-! ## From articles -/
+
+def initXS : XS := { g := Store.empty {}, mE := {}, mF := {}, mT := {} }
+
+/-- Transfer the articles' exports, build the definition list in the given
+order of names (latest definition first), and check. -/
+def linkFast (rs : List Report) (order : List (List XThm) → List OTName) :
+    Except String (List (OTName × Term) × List (List XThm) × List XAx) :=
+  match xReports rs initXS with
+  | .error e _ => .error e
+  | .ok ls _ =>
+    let Lx := defListX ls (order ls)
+    match linkCheckX Lx ls with
+    | .ok u => .ok (Lx, ls, u)
+    | .error e => .error e
+
+/-- The fast link check gives what `linkValidate` gives, for the definition
+list it built: so `linked_validated` and `linked_bool` apply to its result. -/
+theorem linkFast_sound {arts : List (String × Report)}
+    (hchk : ∀ p, p ∈ arts → checkText p.1 = .ok p.2) {order : List (List XThm) → List OTName}
+    {Lx : List (OTName × Term)} {ls : List (List XThm)} {u : List XAx}
+    (h : linkFast (arts.map Prod.snd) order = .ok (Lx, ls, u)) :
+    linkValidate (eL Lx) (arts.map Prod.snd) = some (u.map XAx.ax) := by
+  simp only [linkFast] at h
+  split at h
+  · cases h
+  rename_i ls' xs hx
+  split at h
+  · rename_i u' hu'
+    simp only [Except.ok.injEq, Prod.mk.injEq] at h
+    obtain ⟨rfl, rfl, rfl⟩ := h
+    have hrs : ∀ r, r ∈ arts.map Prod.snd → ∃ s, StoreOk s ∧ ∀ th, th ∈ r.exports → ThmOk s th := by
+      intro r hr
+      obtain ⟨p, hp, rfl⟩ := List.mem_map.mp hr
+      exact checkText_store (hchk p hp)
+    obtain ⟨hg, _, hok, hm⟩ := xReports_ok _ hrs (empty_storeOk {}) hx
+    exact linkCheckX_sound hg (fun e he => defListX_mem he) hok hm hu'
+  · cases h
+
 end PanZk.HolMeta
