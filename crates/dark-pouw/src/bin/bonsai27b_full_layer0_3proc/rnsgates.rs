@@ -1,0 +1,511 @@
+//! Wrap-free truncation over the two-plane modulus `M = p61 * m61` with pair-seeded masks ([`Party::trunc_rns`];
+//! arithmetic in `dark_nonlin::rns_trunc`, proofs in `lean/Hfhss/RnsTruncation.lean`).
+//!
+//! ## Two-plane wires
+//! An [`Au2`] holds a value in both planes: plane `p` modulo `p61` (an ordinary [`Au`]) and plane `q` modulo
+//! `m61 = 2^61 - 1`, each with its own MAC under its own replicated key. Plane `q`'s key parts `Delta'_i` come from the
+//! pair seed of `i + 1` and `i + 2` under a separate label, so custodian `p` again knows every part but `Delta'_p`.
+//!
+//! ## Pair-known values are authenticated for free
+//! A value `s` both custodians `i < j` of a pair compute from their seed is shared with no message: `i` holds the
+//! value `s`, `j` and the third custodian `k` hold `0`; the MAC shares are `(Delta_j + Delta_k) s` at `i`, `Delta_i s`
+//! at `j` and `0` at `k`, which sum to `Delta s` ([`Party::pair_value`]). A member of the pair that uses another `s'`
+//! (in its value share or in its MAC term) leaves a MAC error that is a nonzero multiple of its own missing key part
+//! (`Delta_i (s' - s)` either way), so the next MAC-checked opening that uses the value aborts except with
+//! probability `1/p` per plane. The third custodian holds zeros; changing them is an ordinary share error.
+//!
+//! ## The gate
+//! Each pair `{a, b}` expands, per element, a mask `r_ab` uniform on `[-2^(s-1), 2^K - 2^(s-1))` and its quotient
+//! `q_ab` from `seed(a, b)` (`dark_nonlin::rns_trunc::pair_mask`, `K = 119`). The custodians form
+//! `[xhat] = [x] + [r_01] + [r_12] + [r_20]` locally and the dealer `d`'s two evaluators open it in both planes in one
+//! round ([`Party::open2`], `d`'s shares handed over padded as in `open_masked`), MAC-checked in both planes, with the
+//! opened values themselves in the pair's stream so a lying or equivocating sender is caught by the stage digest.
+//! They lift `xhat` by CRT (wrap-free: `xhat_wrap_free`, `opening_determines`) and output
+//! `[y] = floor((xhat + 2^(s-1)) / 2^s) - [q_01] - [q_12] - [q_20]` in both planes: within two units of `x / 2^s`
+//! (`trunc_error_bound`).
+//!
+//! What changes against the bit-dealt `trunc_x`:
+//! - no dealer and nothing dealt, so no bit check and no offline bytes; online, one opening per plane;
+//! - no custodian influences the output: every mask comes from a pair with an honest member, so there is no mask
+//!   choice through which a corrupt dealer picks the error (`trunc_x`'s bounded adversarial slack is gone);
+//! - the error is in `(-2, 2)` units (`trunc_x`: `{-1, 0, 1}`), mean `-2^-s` units;
+//! - privacy is statistical, `< 2^(vb + 1 - K)` per opening (`opening_stat_dist`), `<= 2^-70` at `vb <= 48`;
+//! - correctness does not depend on the input bound: any authenticated input with `|x| < M/2 - 3 * 2^K` is
+//!   truncated within two units, so no range check is needed to keep the gate in its exact domain. An input beyond
+//!   `vb` costs privacy (the bound above with its actual size), never correctness.
+//!
+//! Every other primitive of this module is single-plane (`Fp61`); a pipeline that feeds `trunc_rns` must carry its
+//! values in both planes. See `notes/rns-truncation.md`.
+
+use super::*;
+use dark_nonlin::rns_trunc::{crt_centered, m61_add, m61_from_i128, m61_mul, m61_reduce128, m61_sub, output_public, p61_inv_mod_m61, pair_mask, PairMask, RnsTruncParams};
+
+/// A value in both planes: `p` modulo `p61`, `q` modulo `m61`, each with its MAC shares.
+#[derive(Clone, Debug, Default)]
+pub struct Au2 {
+    pub p: Au,
+    pub q: Au,
+}
+
+impl Au2 {
+    pub fn zeros(n: usize) -> Self {
+        Self { p: Au::zeros(n), q: Au::zeros(n) }
+    }
+    pub fn len(&self) -> usize {
+        self.p.len()
+    }
+    pub fn add(&self, o: &Au2) -> Self {
+        Self { p: self.p.add(&o.p), q: Au { v: qadd(&self.q.v, &o.q.v), m: qadd(&self.q.m, &o.q.m) } }
+    }
+}
+
+fn qadd(a: &[u64], b: &[u64]) -> Vec<u64> {
+    a.iter().zip(b).map(|(&x, &y)| m61_add(x, y)).collect()
+}
+
+fn qsub(a: &[u64], b: &[u64]) -> Vec<u64> {
+    a.iter().zip(b).map(|(&x, &y)| m61_sub(x, y)).collect()
+}
+
+/// Uniform `m61` elements from a stream (bias `< 2^-67`).
+fn qrand(s: &mut Stream, n: usize) -> Vec<u64> {
+    (0..n).map(|_| m61_reduce128(s.u128())).collect()
+}
+
+/// Plane-`q` key part `Delta'_i`, drawn from the pair seed of the two custodians other than `i`.
+pub(super) fn plane_q_key_part(pair: &[[u8; 32]; 3], id: usize, i: usize) -> u64 {
+    m61_reduce128(Stream::new(&pair[3 - i - id], "mac/delta/m61", i as u64).u128())
+}
+
+impl Party {
+    /// This custodian's half of plane `q`'s pair key for dealer `d` (as [`Party::kp`]).
+    fn kp_q(&self, d: usize) -> u64 {
+        let (a, b) = ((d + 1) % 3, (d + 2) % 3);
+        if self.id == a {
+            m61_add(self.dk_q[d], self.dk_q[b])
+        } else {
+            assert_eq!(self.id, b);
+            self.dk_q[a]
+        }
+    }
+
+    /// [`Party::record`] for plane `q`: the MAC residual `m - k w` modulo `m61`, then the opened values.
+    fn record_q(&mut self, d: usize, w: &[u64], mw: &[u64]) {
+        assert_eq!(w.len(), mw.len());
+        self.mac_checked += w.len() as u64;
+        if !self.checks.mac {
+            return;
+        }
+        let (a, b) = ((d + 1) % 3, (d + 2) % 3);
+        let other = if self.id == a { b } else { a };
+        let k = self.kp_q(d);
+        let neg = self.id == b;
+        let s = &mut self.sig[other];
+        s.reserve(2 * w.len());
+        for (&x, &m) in w.iter().zip(mw) {
+            let v = m61_sub(m, m61_mul(k, x));
+            s.push(if neg { m61_sub(0, v) } else { v });
+        }
+        #[cfg(test)]
+        let echo = !self.no_open_echo;
+        #[cfg(not(test))]
+        let echo = true;
+        if echo {
+            s.extend_from_slice(w);
+        }
+    }
+
+    /// Authenticated shares, in both planes, of integers `vals` that custodians `i` and `j` both computed (module doc).
+    /// Every custodian calls it; only `i` and `j` read `vals` (the third passes anything of the right length).
+    pub(super) fn pair_value(&self, i: usize, j: usize, vals: &[i128]) -> Au2 {
+        let (i, j) = (i.min(j), i.max(j));
+        let k = 3 - i - j;
+        let n = vals.len();
+        let me = self.id;
+        if me == k {
+            return Au2::zeros(n);
+        }
+        let (vp, vq): (Vec<u64>, Vec<u64>) = vals.iter().map(|&v| (fp_from_i128(v), m61_from_i128(v))).unzip();
+        let (cp, cq) = if me == i { (fp61_add(self.dk[j], self.dk[k]), m61_add(self.dk_q[j], self.dk_q[k])) } else { (self.dk[i], self.dk_q[i]) };
+        let p = Au { m: vp.iter().map(|&v| fp61_mul(cp, v)).collect(), v: if me == i { vp } else { vec![0; n] } };
+        let q = Au { m: vq.iter().map(|&v| m61_mul(cq, v)).collect(), v: if me == i { vq } else { vec![0; n] } };
+        Au2 { p, q }
+    }
+
+    /// `x + c` for a public integer vector `c` known to `d`'s evaluators only: `a` adds it to its value share, and the
+    /// pair splits the MAC term by the pair key (`k_a + k_b = Delta`). `d` returns `x` unchanged.
+    fn add_pair_public(&self, d: usize, x: &Au2, c: &[i128]) -> Au2 {
+        let (a, _b) = ((d + 1) % 3, (d + 2) % 3);
+        if self.id == d {
+            return x.clone();
+        }
+        let lead = self.id == a;
+        let (kp, kq) = (self.kp(d), self.kp_q(d));
+        let mut y = x.clone();
+        for (i, &ci) in c.iter().enumerate() {
+            let (cp, cq) = (fp_from_i128(ci), m61_from_i128(ci));
+            if lead {
+                y.p.v[i] = fp61_add(y.p.v[i], cp);
+                y.q.v[i] = m61_add(y.q.v[i], cq);
+            }
+            y.p.m[i] = fp61_add(y.p.m[i], fp61_mul(kp, cp));
+            y.q.m[i] = m61_add(y.q.m[i], m61_mul(kq, cq));
+        }
+        y
+    }
+
+    /// Opening of `x` in both planes between `d`'s evaluators in one round, `d`'s shares folded in through padded
+    /// hand-overs (as `open_masked`). Returns the opened values and this side's MAC shares of them, per plane, at
+    /// `a`/`b`; `d` gets empty vectors. The caller records both planes.
+    pub(super) fn open2(&mut self, d: usize, x: &Au2) -> (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>) {
+        let n = x.len();
+        let (a, b) = ((d + 1) % 3, (d + 2) % 3);
+        let me = self.id;
+        let hc = self.next_hand();
+        if me == d {
+            let pad = |j: usize| {
+                let mut s = Stream::new(&self.pair[j], "om2/k", hc);
+                let kp = s.fps(n);
+                (kp, qrand(&mut s, n))
+            };
+            let ((kap, kaq), (kbp, kbq)) = (pad(a), pad(b));
+            let mut kap_s = Stream::new(&self.pair[b], "om2/kappa", hc);
+            let (kpm, kqm) = (kap_s.fps(n), qrand(&mut kap_s, n));
+            let mut to_a = vsub(&x.p.v, &kbp);
+            to_a.extend(qsub(&x.q.v, &kbq));
+            to_a.extend(vsub(&x.p.m, &kpm));
+            to_a.extend(qsub(&x.q.m, &kqm));
+            let mut to_b = vsub(&x.p.v, &kap);
+            to_b.extend(qsub(&x.q.v, &kaq));
+            if self.fire("rns_equivocate") {
+                // `b` opens `xhat + 1` in plane `p` and `a`'s MAC share gains `Delta_a`, which `d` knows: the pair's MAC
+                // residuals still cancel (`k_b = Delta_a`); only the opened values in the stream differ.
+                to_b[0] = fp61_add(to_b[0], 1);
+                to_a[2 * n] = fp61_add(to_a[2 * n], self.dk[a]);
+            }
+            self.net.exchange(vec![(a, enc_u64(&to_a)), (b, enc_u64(&to_b))], &[], Traffic::Online);
+            return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        }
+        let lead = me == a;
+        let other = if lead { b } else { a };
+        let mut ks = Stream::new(&self.pair[d], "om2/k", hc);
+        let (kp, kq) = (ks.fps(n), qrand(&mut ks, n));
+        let mut mp = x.p.v.clone();
+        let mut mq = x.q.v.clone();
+        if lead && self.fire("rns_open") {
+            mp[0] = fp61_add(mp[0], TAMPER_DELTA);
+        }
+        if lead && self.fire("rns_open_q") {
+            mq[0] = m61_add(mq[0], TAMPER_DELTA);
+        }
+        let mut send = vadd(&mp, &kp);
+        send.extend(qadd(&mq, &kq));
+        let r = self.net.exchange(vec![(other, enc_u64(&send))], &[d, other], Traffic::Online);
+        let (fd, th) = (dec_u64(&r[0]), dec_u64(&r[1]));
+        assert_eq!(th.len(), 2 * n);
+        assert_eq!(fd.len(), if lead { 4 * n } else { 2 * n });
+        let zp: Vec<u64> = (0..n).map(|i| fp61_add(fp61_add(mp[i], th[i]), fd[i])).collect();
+        let zq: Vec<u64> = (0..n).map(|i| m61_add(m61_add(mq[i], th[n + i]), fd[n + i])).collect();
+        let (mzp, mzq) = if lead {
+            (vadd(&x.p.m, &fd[2 * n..3 * n]), qadd(&x.q.m, &fd[3 * n..4 * n]))
+        } else {
+            let mut s = Stream::new(&self.pair[d], "om2/kappa", hc);
+            let (kpm, kqm) = (s.fps(n), qrand(&mut s, n));
+            (vadd(&x.p.m, &kpm), qadd(&x.q.m, &kqm))
+        };
+        (zp, mzp, zq, mzq)
+    }
+
+    /// Wrap-free truncation `floor((x + R + 2^(s-1)) / 2^s)` of a two-plane value, `R` the sum of the three pairs'
+    /// remainders (module doc): within two units of `x / 2^s` for every `|x| < 2^vb`, `vb <= 58`. `dealer` fixes which
+    /// custodian does not see the opening (default: rotating). The output is held by all three custodians.
+    pub fn trunc_rns(&mut self, x: &Au2, vb: u32, s: u32, dealer: Option<usize>) -> Au2 {
+        let prm = RnsTruncParams::deployed(vb, s);
+        prm.validate().unwrap_or_else(|e| panic!("{e}"));
+        assert!(vb <= 58, "trunc_rns: vb {vb}");
+        let n = x.len();
+        let (c, d, _a, _b) = self.begin(dealer);
+        let me = self.id;
+        // Both of this custodian's pairs expand their masks for call `c`; the pair it is not in contributes zeros.
+        let mut rsum = Au2::zeros(n);
+        let mut qsum = Au2::zeros(n);
+        for (i, j) in [(0usize, 1usize), (1, 2), (0, 2)] {
+            let masks: Vec<PairMask> = if me == i || me == j {
+                let peer = if me == i { j } else { i };
+                let mut st = Stream::new(&self.pair[peer], "rns/mask", c);
+                (0..n).map(|_| pair_mask(st.u128(), &prm)).collect()
+            } else {
+                vec![PairMask { r: 0, q: 0 }; n]
+            };
+            let mut rs: Vec<i128> = masks.iter().map(|m| m.r).collect();
+            // A pair member that uses `r + 2^(s + 8)` for the pair's mask, `q` unchanged: as the value holder (`i`) the
+            // opening moves by `2^(s + 8)` and the output by `TAMPER_DELTA`; as the MAC-term holder (`j`) only its MAC
+            // term changes. Either leaves the MAC error `Delta_i 2^(s + 8)`.
+            if (me == i && self.fire("rns_pair_mask")) || (me == j && self.fire("rns_pair_mac")) {
+                rs[0] += (TAMPER_DELTA as i128) << s;
+            }
+            let qs: Vec<i128> = masks.iter().map(|m| m.q).collect();
+            rsum = rsum.add(&self.pair_value(i, j, &rs));
+            qsum = qsum.add(&self.pair_value(i, j, &qs));
+        }
+        let xhat = x.add(&rsum);
+        let (zp, mzp, zq, mzq) = self.open2(d, &xhat);
+        self.rns_truncated += n as u64;
+        let negq = Au2 { p: Au { v: vsub(&vec![0; n], &qsum.p.v), m: vsub(&vec![0; n], &qsum.p.m) }, q: Au { v: qsub(&vec![0; n], &qsum.q.v), m: qsub(&vec![0; n], &qsum.q.m) } };
+        if me == d {
+            return negq;
+        }
+        self.record(d, &zp, &mzp);
+        self.record_q(d, &zq, &mzq);
+        let pinv = p61_inv_mod_m61();
+        let cpub: Vec<i128> = (0..n).map(|i| output_public(crt_centered(zp[i], zq[i], pinv), s)).collect();
+        self.add_pair_public(d, &negq, &cpub)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dark_nonlin::rns_trunc::{m61_add, M61};
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    #[derive(Clone, Copy, Default)]
+    struct Cfg {
+        tamper: Option<(&'static str, usize)>,
+        weaken_mac: bool,
+        no_echo: bool,
+    }
+
+    fn seed(tag: &str, i: usize, j: usize) -> [u8; 32] {
+        let mut h = [0u8; 32];
+        turboshake128(format!("rns-gate/{tag}/{}/{}", i.min(j), i.max(j)).as_bytes(), 0x1F, &mut h);
+        h
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Outcome {
+        Abort,
+        /// Both evaluators opened this output integer.
+        Out(i128),
+        /// No abort, but the evaluators opened different outputs.
+        Disagree,
+    }
+
+    impl Outcome {
+        fn out(self) -> i128 {
+            match self {
+                Outcome::Out(y) => y,
+                o => panic!("expected an output, got {o:?}"),
+            }
+        }
+    }
+
+    /// One trunc_rns call per input under dealer 0 (input held as a pair value of custodians 1 and 2), then an opening
+    /// of the output to custodians 0 and 1 (MAC-checked in both planes, so a wrong output MAC aborts too) and a flush.
+    fn run(tag: &str, cfg: Cfg, xs: &[i128], vb: u32, s: u32) -> Vec<Outcome> {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let msg = info.payload().downcast_ref::<String>().cloned().unwrap_or_default();
+            if !msg.contains("MAC check with custodian") {
+                prev(info);
+            }
+        }));
+        let dir = std::env::temp_dir().join(format!("rns-gate-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(dir.join("client.sock")).unwrap();
+        let client = std::thread::spawn(move || (0..3).map(|_| Link::new(listener.accept().unwrap().0).unwrap()).collect::<Vec<_>>());
+        let tag = tag.to_string();
+        let hs: Vec<_> = (0..3)
+            .map(|id| {
+                let dir = dir.clone();
+                let xs = xs.to_vec();
+                let tag = tag.clone();
+                std::thread::spawn(move || {
+                    let pair: [[u8; 32]; 3] = std::array::from_fn(|j| if j == id { [0u8; 32] } else { seed(&tag, id, j) });
+                    let mut p = Party::new(Mesh::start(id, &dir, false).unwrap(), pair, seed(&tag, id, id + 10));
+                    p.checks.mac = !cfg.weaken_mac;
+                    p.no_open_echo = cfg.no_echo;
+                    if let Some((class, who)) = cfg.tamper {
+                        if who == id {
+                            p.tamper = Some(class.into());
+                        }
+                    }
+                    xs.iter()
+                        .map(|&x| {
+                            p.tamper_fired = false;
+                            catch_unwind(AssertUnwindSafe(|| {
+                                let xa = p.pair_value(1, 2, &[x]);
+                                let y = p.trunc_rns(&xa, vb, s, Some(0));
+                                // Open `y` to custodians 0 and 1 (dealer 2), MAC-checked in both planes.
+                                let (zp, mzp, zq, mzq) = p.open2(2, &y);
+                                if p.id != 2 {
+                                    p.record(2, &zp, &mzp);
+                                    p.record_q(2, &zq, &mzq);
+                                }
+                                p.flush();
+                                if p.id != 2 { Some((zp[0], zq[0])) } else { None }
+                            }))
+                            .ok()
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let per: Vec<Vec<Option<Option<(u64, u64)>>>> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+        drop(client.join().unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::panic::take_hook();
+        let pinv = p61_inv_mod_m61();
+        (0..xs.len())
+            .map(|k| match (per[0][k], per[1][k], per[2][k]) {
+                (Some(Some(o0)), Some(Some(o1)), Some(None)) if o0 == o1 => Outcome::Out(crt_centered(o0.0, o0.1, pinv)),
+                (Some(Some(_)), Some(Some(_)), Some(None)) => Outcome::Disagree,
+                _ => Outcome::Abort,
+            })
+            .collect()
+    }
+
+    /// The masks the three pairs expand for call `c` (each custodian's first call is `trunc_rns`, then `open2` takes
+    /// no call index, so input `k` runs at call `k`).
+    fn masks(tag: &str, c: u64, vb: u32, s: u32) -> [PairMask; 3] {
+        let prm = RnsTruncParams::deployed(vb, s);
+        [(0, 1), (1, 2), (0, 2)].map(|(i, j)| pair_mask(Stream::new(&seed(tag, i, j), "rns/mask", c).u128(), &prm))
+    }
+
+    const XS: [i128; 8] = [0, 1, -1, 1_234_567, -7_654_321, (1 << 40) - 1, -(1 << 40) + 1, 1 << 7];
+
+    /// Honest runs: the output is exactly `floor((x + R + 2^(s-1)) / 2^s)` for the masks the pairs expanded, the same
+    /// integer in both planes (the CRT lift of the opened output is that integer), and within two units of `x / 2^s`.
+    #[test]
+    fn honest_output_is_exact_in_both_planes() {
+        let (vb, s) = (40, 8);
+        let ys = run("honest", Cfg::default(), &XS, vb, s);
+        for (k, (&x, y)) in XS.iter().zip(&ys).enumerate() {
+            let y = y.out();
+            let ms = masks("honest", k as u64, vb, s);
+            let r: i128 = ms.iter().map(|m| m.r - (m.q << s)).sum();
+            assert_eq!(y, (x + r + (1 << (s - 1))) >> s, "x = {x}");
+            assert!(((y << s) - x).abs() < 1 << (s + 1));
+            assert_eq!(y, dark_nonlin::rns_trunc::trunc_reference(x, &ms, &RnsTruncParams::deployed(vb, s)));
+        }
+    }
+
+    /// Each deviation: the real checker aborts; the weakened checker (`--weaken mac`) accepts it, and the output
+    /// moves out of the honest two-unit band where the deviation changes a value.
+    #[test]
+    fn rejects_deviations_that_the_weakened_checker_accepts() {
+        let (vb, s) = (40, 8);
+        let xs = [1_234_567i128, -7_654_321];
+        let weak = Cfg { weaken_mac: true, ..Default::default() };
+        // (class, deviating custodian, does the deviation change a value)
+        for (class, who, moves) in [
+            // A pair member uses a different mask as the pair's value holder: pair {0, 1} by 0, pair {1, 2} by 1.
+            ("rns_pair_mask", 0usize, true),
+            ("rns_pair_mask", 1, true),
+            // ... or as its MAC-term holder (pair {0, 1} by 1, pair {1, 2} by 2): MAC only.
+            ("rns_pair_mac", 1, false),
+            ("rns_pair_mac", 2, false),
+            // A lying sender in either plane.
+            ("rns_open", 1, true),
+            ("rns_open_q", 1, true),
+        ] {
+            let tag = format!("dev-{class}-{who}");
+            let real = run(&tag, Cfg { tamper: Some((class, who)), ..Default::default() }, &xs, vb, s);
+            assert!(real.iter().all(|&o| o == Outcome::Abort), "{class} by {who}: the real checker did not abort: {real:?}");
+            let w = run(&tag, Cfg { tamper: Some((class, who)), ..weak }, &xs, vb, s);
+            let outside = |o: &Outcome, x: i128| ((o.out() << s) - x).abs() >= 1 << (s + 1);
+            assert!(w.iter().all(|o| matches!(o, Outcome::Out(_))), "{class} by {who}: the weakened checker did not accept: {w:?}");
+            // The deviation fires on the first input only.
+            assert_eq!(outside(&w[0], xs[0]), moves, "{class} by {who}: {w:?}");
+            assert!(!outside(&w[1], xs[1]));
+        }
+    }
+
+    /// The dealer sends `b` a share one higher in plane `p` and cancels the MAC residuals with `Delta_a`, which it
+    /// knows. Real checker: the opened values in the stream differ, abort. Without them in the stream
+    /// (`no_open_echo`) the opening's own check passes and the evaluators lift different integers; the output's next
+    /// MAC-checked opening still aborts, because their public parts differ. With the MAC check off: accepted (only
+    /// the lead evaluator's public part enters the value, so the opened output looks honest).
+    #[test]
+    fn rejects_dealer_equivocation_on_the_opened_values() {
+        let (vb, s) = (40, 8);
+        let xs = [1_234_567i128];
+        let t = Some(("rns_equivocate", 0usize));
+        assert_eq!(run("eq-real", Cfg { tamper: t, ..Default::default() }, &xs, vb, s), vec![Outcome::Abort]);
+        assert_eq!(run("eq-noecho", Cfg { tamper: t, no_echo: true, ..Default::default() }, &xs, vb, s), vec![Outcome::Abort]);
+        assert!(matches!(run("eq-weak", Cfg { tamper: t, weaken_mac: true, ..Default::default() }, &xs, vb, s)[..], [Outcome::Out(_)]));
+    }
+
+    /// Bytes and rounds per element for 1000 elements: trunc_rns against trunc_v (bit-dealt, with and without its
+    /// range check), the same three custodians and inputs. Prints the numbers; asserts the opening's exact count.
+    #[test]
+    fn rns_cost_per_element() {
+        const NE: usize = 1000;
+        let dir = std::env::temp_dir().join(format!("rns-gate-{}-cost", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(dir.join("client.sock")).unwrap();
+        let client = std::thread::spawn(move || (0..3).map(|_| Link::new(listener.accept().unwrap().0).unwrap()).collect::<Vec<_>>());
+        let hs: Vec<_> = (0..3)
+            .map(|id| {
+                let dir = dir.clone();
+                std::thread::spawn(move || {
+                    let pair: [[u8; 32]; 3] = std::array::from_fn(|j| [(id.min(j) * 3 + id.max(j)) as u8 + 1; 32]);
+                    let mut p = Party::new(Mesh::start(id, &dir, false).unwrap(), pair, [id as u8 + 100; 32]);
+                    let xs: Vec<i128> = (0..NE).map(|i| i as i128 * 977 - 400_000).collect();
+                    let x1: Vec<u64> = xs.iter().map(|&v| if id == 0 { fp_from_i128(v) } else { 0 }).collect();
+                    let xa = p.auth3(&x1);
+                    let x2 = p.pair_value(1, 2, &xs);
+                    let mut out = Vec::new();
+                    for what in ["trunc_rns", "trunc_v", "trunc_v_no_range"] {
+                        let (b0, r0) = (p.net.peer_bytes().iter().map(|x| x.0).sum::<u64>(), p.net.stats.values().map(|s| s.rounds).sum::<u64>());
+                        match what {
+                            "trunc_rns" => {
+                                p.trunc_rns(&x2, 24, 10, Some(0));
+                            }
+                            "trunc_v" => {
+                                p.trunc_v(&xa, 24, 10, true, Some(0));
+                            }
+                            _ => {
+                                p.checks.range = false;
+                                p.trunc_v(&xa, 24, 10, true, Some(0));
+                                p.checks.range = true;
+                            }
+                        }
+                        p.flush();
+                        let (b1, r1) = (p.net.peer_bytes().iter().map(|x| x.0).sum::<u64>(), p.net.stats.values().map(|s| s.rounds).sum::<u64>());
+                        out.push((b1 - b0, r1 - r0));
+                    }
+                    out
+                })
+            })
+            .collect();
+        let per: Vec<Vec<(u64, u64)>> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+        drop(client.join().unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut rows = Vec::new();
+        for (k, what) in ["trunc_rns", "trunc_v", "trunc_v_no_range"].iter().enumerate() {
+            let bytes: u64 = per.iter().map(|v| v[k].0).sum();
+            let rounds = per.iter().map(|v| v[k].1).max().unwrap();
+            eprintln!("cost {what}: {:.1} bytes per element (three custodians), {rounds} online rounds (max custodian, incl. flush)", bytes as f64 / NE as f64);
+            rows.push((bytes, rounds));
+        }
+        // The opening: d sends 4 words to a (value and MAC share, both planes) and 2 to b, a and b 2 each to the
+        // other: 10 words = 80 bytes per element, plus the flush digests (two 32-byte digests per pair per flush).
+        let flush = rows[0].0 - 80 * NE as u64;
+        assert!(flush <= 6 * 32 * 2, "trunc_rns bytes beyond the opening: {flush}");
+        assert!(rows[0].1 <= 2, "trunc_rns rounds: {}", rows[0].1);
+    }
+
+    #[test]
+    fn plane_q_key_parts_are_shared_by_exactly_the_two_holders() {
+        let pair_of = |id: usize| -> [[u8; 32]; 3] { std::array::from_fn(|j| if j == id { [0u8; 32] } else { seed("keys", id, j) }) };
+        for i in 0..3 {
+            let holders: Vec<u64> = (0..3).filter(|&id| id != i).map(|id| plane_q_key_part(&pair_of(id), id, i)).collect();
+            assert_eq!(holders[0], holders[1]);
+            assert!(holders[0] < M61 && holders[0] != 0);
+        }
+        let _ = m61_add(0, 0);
+    }
+}
