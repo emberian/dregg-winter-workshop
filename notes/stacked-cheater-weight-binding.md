@@ -112,9 +112,20 @@ mining target.
 | 32 | `(16, 1024, 3584)` | 10.94 | 13.20 | 10.19 (1.07x), rejected | 10.82 (1.01x), accepted |
 
 Measured against the faster honest schedule, the stacked miner on an unbound job is 0.57-1.76x as fast, and every one
-of its proofs is rejected. The registry-valid zero-activation miner runs at 0.96-1.06x. The randomizer's cost (the
-one-time `W S` and registry tree per weight, and the per-job `S^{-1}`) is measured in a second bb2 run at `1c4ab0f`.
-That run is queued; its numbers are not here yet.
+of its proofs is rejected. The registry-valid zero-activation miner runs at 0.96-1.06x. **With the randomizer** (`c440cd7`, interleaved rounds:
+every strategy is timed once per round, and each takes its minimum over 9 rounds;
+`validation/results/stacked_cheater_binding_bb2_t{1,8,32}_c440cd7.json`). An aux Lean build shared the host during
+this run, and the zero-activation miner, which does the same work as the honest one, measured 0.84-1.02x of it, so
+ratios within about 15% are noise. Within that:
+- mining on `W S` costs the same per nonce as mining the raw dense weight, as expected, since the Rust miner exploits no
+  weight structure;
+- the stacked miner on an unbound job was 0.59-1.54x the best honest time, with every proof rejected;
+- the one-time cost per registered weight is the `W S` product, 8-27 ms here (one to three nonces of mining), plus the
+  registry tree, 3-18 ms;
+- the per-job cost is `S^{-1}` on the product, 4-54 ms, about one more denoise (15-45 ms).
+
+For a miner that does exploit weight structure (the C++ fork's ternary kernel), the randomizer would cost one extra
+dense `r x r x r` product per tile. That port is not done.
 
 ## 4. Teeth
 
