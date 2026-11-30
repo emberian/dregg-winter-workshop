@@ -220,6 +220,135 @@ impl Ring71Coeff {
     }
 }
 
+/// Slots of the CRT evaluation domain on the subgroup of order 128.
+pub const CRT71_LO: usize = 128;
+/// Slots on the coset `G <w_16>`, `G = w_2048`.
+pub const CRT71_HI: usize = 16;
+/// `128 + 16 = 144` slots: the modulus `M = (X^128 - 1)(X^16 - C)`, `C = G^16 = w_128`, has
+/// degree 144, above the degree 138 of any sum of products of reduced elements. The two factors
+/// are coprime because a common root `r` would give `C^8 = r^128 = 1`, and `C^8 = w_16 != 1`.
+/// The bilinear complexity of multiplication in `F_{p^70}` is `2 * 70 - 1 = 139`, so no
+/// evaluation-based product of reduced elements needs fewer than 139 slots; the 256-slot NTT
+/// above uses 256.
+pub const CRT71_LEN: usize = CRT71_LO + CRT71_HI;
+
+struct CrtTables {
+    /// `G^j`, `j < 16`.
+    g_pow: [Fp; CRT71_HI],
+    /// `G^-j / (16 (C^8 - 1))`, `j < 16`: the coset interpolation and the CRT factor in one.
+    g_inv_pow: [Fp; CRT71_HI],
+    /// `C^k`, `k < 8`.
+    c_pow: [Fp; 8],
+    /// `1 / 128`.
+    inv_lo: Fp,
+    /// `1 / (C^8 - 1)`.
+    inv_c8m1: Fp,
+}
+
+fn crt_tables() -> &'static CrtTables {
+    static TAB: OnceLock<CrtTables> = OnceLock::new();
+    TAB.get_or_init(|| {
+        let g = Fp::two_adic_generator(11);
+        let c = g.pow(CRT71_HI as u64);
+        let c8m1 = c.pow(8) - Fp::ONE;
+        assert_ne!(c8m1, Fp::ZERO, "X^128 - 1 and X^16 - C must be coprime");
+        let inv_c8m1 = c8m1.inverse();
+        let ginv = g.inverse();
+        let inv_hi = Fp::new(CRT71_HI as u64).inverse();
+        CrtTables {
+            g_pow: core::array::from_fn(|j| g.pow(j as u64)),
+            g_inv_pow: core::array::from_fn(|j| ginv.pow(j as u64) * inv_hi * inv_c8m1),
+            c_pow: core::array::from_fn(|k| c.pow(k as u64)),
+            inv_lo: Fp::new(CRT71_LO as u64).inverse(),
+            inv_c8m1,
+        }
+    })
+}
+
+/// In-place cyclic NTT of length `a.len() = 2^stages.len()` (natural order in and out), with
+/// the stage twiddles of [`tables`].
+fn ntt_pow2(a: &mut [Fp], stages: &[Vec<Fp>]) {
+    let n = a.len();
+    debug_assert_eq!(n, 1 << stages.len());
+    let shift = usize::BITS - stages.len() as u32;
+    for i in 0..n {
+        let j = i.reverse_bits() >> shift;
+        if i < j {
+            a.swap(i, j);
+        }
+    }
+    for (s, tw) in stages.iter().enumerate() {
+        let half = 1usize << s;
+        for base in (0..n).step_by(2 * half) {
+            for j in 0..half {
+                let u = a[base + j];
+                let v = a[base + j + half] * tw[j];
+                a[base + j] = u + v;
+                a[base + j + half] = u - v;
+            }
+        }
+    }
+}
+
+/// The evaluation of a reduced element on the CRT domain: slots `0..128` are `a(w_128^i)`,
+/// slots `128..144` are `a(G w_16^i)`.
+pub fn crt_forward(a: &[Fp; DEG71]) -> [Fp; CRT71_LEN] {
+    let t = tables();
+    let ct = crt_tables();
+    let mut out = [Fp::ZERO; CRT71_LEN];
+    let (lo, hi) = out.split_at_mut(CRT71_LO);
+    lo[..DEG71].copy_from_slice(a);
+    ntt_pow2(lo, &t.stages[..7]);
+    // `a(G Y)` modulo `Y^16 - 1`: coefficient `16k + j` contributes `C^k G^j a_{16k+j}` to `Y^j`.
+    for (m, &v) in a.iter().enumerate() {
+        hi[m % CRT71_HI] += v * ct.c_pow[m / CRT71_HI];
+    }
+    for (h, &g) in hi.iter_mut().zip(&ct.g_pow) {
+        *h *= g;
+    }
+    ntt_pow2(hi, &t.stages[..4]);
+    out
+}
+
+/// The unique polynomial `h` of degree below 144 with the evaluations `v` on the CRT domain,
+/// reduced modulo `X^71 - 1` and by `Phi_71`. Exact for any sum of products of reduced elements.
+///
+/// `r1 = h mod (X^128 - 1)` and `r2 = h mod (X^16 - C)` are the two interpolations. Since
+/// `X^128 = C^8` modulo `X^16 - C`, `h = r1 + (X^128 - 1) t` with
+/// `t = (r2 - (r1 mod (X^16 - C))) / (C^8 - 1)`.
+pub fn crt_reduce(v: &[Fp; CRT71_LEN]) -> Ring71Coeff {
+    let tb = tables();
+    let ct = crt_tables();
+    let mut r1 = [Fp::ZERO; CRT71_LO];
+    r1.copy_from_slice(&v[..CRT71_LO]);
+    ntt_pow2(&mut r1, &tb.inv_stages[..7]);
+    for x in &mut r1 {
+        *x *= ct.inv_lo;
+    }
+    let mut u = [Fp::ZERO; CRT71_HI];
+    u.copy_from_slice(&v[CRT71_LO..]);
+    ntt_pow2(&mut u, &tb.inv_stages[..4]);
+    // `t_j = r2_j / (C^8 - 1) - sum_k C^k r1_{16k+j} / (C^8 - 1)`.
+    let mut t = [Fp::ZERO; CRT71_HI];
+    for j in 0..CRT71_HI {
+        let mut s = Fp::ZERO;
+        for k in 0..8 {
+            s += ct.c_pow[k] * r1[CRT71_HI * k + j];
+        }
+        t[j] = u[j] * ct.g_inv_pow[j] - s * ct.inv_c8m1;
+    }
+    // `h = r1 + X^128 t - t`, folded modulo `X^71 - 1`.
+    let mut h = [Fp::ZERO; IDX71];
+    for (k, &x) in r1.iter().enumerate() {
+        h[k % IDX71] += x;
+    }
+    for (j, &x) in t.iter().enumerate() {
+        h[j] -= x;
+        h[(CRT71_LO + j) % IDX71] += x;
+    }
+    reduce_cyclic(&h)
+}
+
 /// `h` modulo `X^71 - 1` (71 coefficients) reduced by `Phi_71`: `c_i = h_i - h_70`.
 fn reduce_cyclic(h: &[Fp; IDX71]) -> Ring71Coeff {
     let top = h[DEG71];
@@ -429,6 +558,62 @@ mod tests {
         }
         assert_eq!(pw, Ring71Coeff::one());
         assert!(sum.is_zero());
+    }
+
+    fn crt_mul(a: &Ring71Coeff, b: &Ring71Coeff) -> Ring71Coeff {
+        let (x, y) = (crt_forward(&a.0), crt_forward(&b.0));
+        crt_reduce(&core::array::from_fn(|i| x[i] * y[i]))
+    }
+
+    #[test]
+    fn crt_product_matches_schoolbook() {
+        let mut rng = SplitMix64::new(171);
+        for _ in 0..40 {
+            let (a, b) = (random(&mut rng), random(&mut rng));
+            assert_eq!(crt_mul(&a, &b), a.mul_schoolbook(&b));
+            assert_eq!(crt_reduce(&crt_forward(&a.0)), a);
+        }
+        // The extreme degrees: `X^69 * X^69 = X^138` and the all-ones element squared.
+        let mut x69 = [Fp::ZERO; DEG71];
+        x69[69] = Fp::ONE;
+        let x69 = Ring71Coeff(x69);
+        assert_eq!(crt_mul(&x69, &x69), x69.mul_schoolbook(&x69));
+        let ones = Ring71Coeff([Fp::ONE; DEG71]);
+        assert_eq!(crt_mul(&ones, &ones), ones.mul_schoolbook(&ones));
+        let neg = Ring71Coeff([-Fp::ONE; DEG71]);
+        assert_eq!(crt_mul(&neg, &ones), neg.mul_schoolbook(&ones));
+    }
+
+    #[test]
+    fn crt_sum_of_products_reduces_once() {
+        let mut rng = SplitMix64::new(172);
+        let mut acc = [Fp::ZERO; CRT71_LEN];
+        let mut want = Ring71Coeff::ZERO;
+        for _ in 0..100 {
+            let (a, b) = (random(&mut rng), random(&mut rng));
+            let (x, y) = (crt_forward(&a.0), crt_forward(&b.0));
+            for i in 0..CRT71_LEN {
+                acc[i] += x[i] * y[i];
+            }
+            want = want.add(&a.mul_schoolbook(&b));
+        }
+        assert_eq!(crt_reduce(&acc), want);
+    }
+
+    /// The coset slots carry the product's top: with them zeroed (only `X^128 - 1`, degree
+    /// 128 < 139), the product `X^69 * X^69 = X^138` wraps to `X^10` and is reduced wrongly.
+    #[test]
+    fn tooth_crt_without_the_coset_slots_is_wrong() {
+        let mut x69 = [Fp::ZERO; DEG71];
+        x69[69] = Fp::ONE;
+        let x = crt_forward(&x69);
+        let mut prod: [Fp; CRT71_LEN] = core::array::from_fn(|i| x[i] * x[i]);
+        let right = crt_reduce(&prod);
+        assert_eq!(right, Ring71Coeff(x69).mul_schoolbook(&Ring71Coeff(x69)));
+        for s in &mut prod[CRT71_LO..] {
+            *s = Fp::ZERO;
+        }
+        assert_ne!(crt_reduce(&prod), right);
     }
 
     #[test]
