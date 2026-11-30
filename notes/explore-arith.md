@@ -260,11 +260,10 @@ IR. This layer's certificate goes through the shared Horn descriptor instead.
 
 ## 7. `dsig-emit` kinds
 
-`dsig-emit parity|ctl|ctl-nu SPEC OUT` (`Dsig.Horn.Emit.hornSpec`) emits the descriptor each
+`dsig-emit parity|ctl|ctl-nu|cfg|egraph SPEC OUT` (`Dsig.Horn.Emit.hornSpec`) emits the descriptor each
 soundness theorem names, with its manifest and the parsed formula (`OUT.horn`). The specs of the
-committed fixtures are in `crates/dsig-certs/tests/kat/*.{parity,ctl,ctl-nu}`. `#guard`s check
-that they produce the fixtures' circuits, and a box job checks the emitted pins. `cfg` and
-`egraph` have no surface syntax yet.
+committed fixtures are in `crates/dsig-certs/tests/kat/*.{parity,ctl,ctl-nu,cfg,egraph}`. `#guard`s check
+that they produce the fixtures' descriptors, and a box job checks the emitted pins.
 
 ## 8. Open (not done)
 
@@ -277,7 +276,6 @@ that they produce the fixtures' circuits, and a box job checks the emitted pins.
 * **Alternation from formulas.** Parity games are certified (§6). The μ-calculus → parity game
   translation and its correctness theorem (game winning ⇔ formula truth) are not built, so
   `AG EF p`-style formulas still have no theorem. `NuCtl` excludes μ by type, `Ctl` excludes ν.
-* **dsig-emit kinds for `cfg` and `egraph`.** `parity`, `ctl` and `ctl-nu` exist (§7).
 * **Semiring provenance (weighted Horn).** Exact `⊕` over all derivations needs every derivation
   enumerated, as the `stratified` kind does. The useful idempotent cases (min-cost, budgets: "a
   derivation of cost `≤ B`") need arithmetic in rule heads. The design: a `Term.add` whose

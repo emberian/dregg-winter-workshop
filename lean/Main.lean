@@ -232,7 +232,7 @@ private def emitDatalogSpec (spec out : System.FilePath) : IO UInt32 := do
       IO.println s!"{out}\tcbor_bytes={bytes.size}\tcbor_pin={pin}\tmanifest_pin={s.manifestPin}"
       return 0
 
-/-- `dsig-emit parity|ctl|ctl-nu SPEC OUT`: a Horn-layer spec (`Dsig.Horn.Emit.hornSpec`), compiled
+/-- `dsig-emit parity|ctl|ctl-nu|cfg|egraph SPEC OUT`: a Horn-layer spec (`Dsig.Horn.Emit.hornSpec`), compiled
 to the descriptor its soundness theorem names. Writes the descriptor to `OUT`, its manifest to
 `OUT.dlprog` and the parsed statement (with the subformula relations) to `OUT.horn`, and prints
 both pins. -/
@@ -344,7 +344,7 @@ def main (args : List String) : IO UInt32 := do
   if let "linear" :: spec :: out :: _ := args then
     return ← emitLinearSpec spec out
   if let kind :: rest := args then
-    if ["parity", "ctl", "ctl-nu"].contains kind then
+    if ["parity", "ctl", "ctl-nu", "cfg", "egraph"].contains kind then
       match rest with
       | spec :: out :: [] => return ← emitHornSpec kind spec out
       | _ =>
