@@ -135,11 +135,13 @@ the spike only; `validation/` runs `C = 1` with `α_t = 1`.
    and fixed work within 10% of its time alone; nice-15 loops on the SMT siblings refused.
 
    **State on persvati.** The self-test passes when the box is quiet. What keeps landing on the measurement set is
-   another project's job (`/home/ember/mdpool/starkeeper/…/starkeeper_mesa`, a MESA sweep: nice 15, unpinned, one
-   full core). Whenever the outside cores are busy, the scheduler moves it onto the measurement cores, including the
-   SMT siblings of busy ones, and the harness then rightly refuses. A few rows were measured in one run with an
-   earlier version of the harness and are not archived (that version did not watch SMT siblings). A bounded retry
-   is running there. G5 stays OPEN until a run archives `validation/results/validation_headline_persvati.json`.
+   another project's job in the shared build pool (a MESA sweep: nice 15, unpinned, one full core). Whenever the
+   outside cores are busy, the scheduler moves it onto the measurement cores, including the SMT siblings of busy
+   ones, and the harness then rightly refuses. A few rows were measured in one run with an earlier version of the
+   harness and are not archived (that version did not watch SMT siblings). Six further attempts, ten minutes apart,
+   found no quiet core set at all (persvati's load rose to 28 on 24 threads). The two self-test transcripts are in
+   `validation/results/isolation_selftest_persvati.log`. G5 stays OPEN until a run archives
+   `validation/results/validation_headline_persvati.json`.
 2. The `66.5 s/step` reference is an earlier single-server prototype (`dark_gdn_continual.rs`, Apple M2 Max). It is
    not in this repository and was never re-measured, so every "speedup vs `66.5 s`" divides an `i9-12900` number by
    an external number from another machine.
@@ -162,9 +164,7 @@ the spike only; `validation/` runs `C = 1` with `α_t = 1`.
 
 - **G5.** Archive one uncontested `validation_headline_persvati.json`, with its transcript, from
   `validation/measure.py` at `d0af4f4` or later. Then mark the custody and benchmark notes' headline rows
-  measured, citing that file and the thread counts it ran at. A retry loop is running on persvati
-  (`/home/ember/mdpool/hfhss-gates/retry.pid`); its build products there are to be removed afterwards. If persvati
-  stays contested, the remaining options are confining the foreign niced job to the outside cores for one run
+  measured, citing that file and the thread counts it ran at. If persvati stays contested, the remaining options are confining the foreign niced job to the outside cores for one run
   (needs the owner's or the human's agreement) or a root-configured cpuset on one box.
 - **G1b.** Mechanize, or test, that `Z[ζ_{2 n_Y}] ⊗ O_M` admits no public splitting.
 - **G3b.** A simulation proof of one corrupted custodian's whole lift view; the PCG pads' uniformity is assumed.
