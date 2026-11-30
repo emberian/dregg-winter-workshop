@@ -20,7 +20,10 @@
 //!   is an `rss_matmul` batch checked by one Freivalds test (`bonsai27b_full_layer0_3proc/rss.rs`). The norm, conv,
 //!   `A_log`/`dt_bias` and gated-norm weights are still loaded by every custodian.
 //!
-//! Usage: `bonsai27b_full_layer0_3proc [--mode a|b|s|as|both] [--threads N] [--t N] [--trace] [--dealer-free] [--trunc-dual] [--spline-dual] [--json PATH]`
+//! Usage: `bonsai27b_full_layer0_3proc [--mode a|b|s|as|both] [--threads N] [--t N] [--trace] [--dealer-free] [--trunc-dual] [--spline-dual] [--fold-norm] [--tree chain|tree:W --draft B [--tree-leak-check]] [--json PATH]`
+//! (`--fold-norm`, mode s: the owner folds the RMSNorm and gated-norm weights into the dealt projections, so the norms
+//! make no product by a secret weight; `--tree`: the last `B` of the `--t` tokens are a draft tree verified in one pass,
+//! compared row by row with the per-path reference, see `layer::Ancestry`)
 //! (`--dealer-free`: spline masks and `DPF` keys from `dark_nonlin::dpf_dkg3`, see `bonsai27b_full_layer0_3proc/dealerfree.rs`;
 //! `--trunc-dual`: the old two-dealer truncation with its carry check instead of the bit-dealt one; `--spline-dual`: the
 //! old two-dealer spline with its tolerance check instead of the bit-dealt one, see `vgates.rs`)
@@ -145,6 +148,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     if secret {
         let msgs = (0..layer::SECRET_SHAPES.len()).map(|_| p.net.client.recv().map_err(|e| e.to_string())).collect::<Result<Vec<_>, _>>()?;
         plan.secret = Some(layer::SecretWeights::from_messages(&msgs)?);
+        plan.fold_norm = args.iter().any(|a| a == "--fold-norm");
     }
     let secret_setup_ms = t_w.elapsed().as_secs_f64() * 1e3;
     // Preprocessing (input-independent, before the client's input exists): the public token count fixes the
@@ -225,9 +229,11 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
         .collect();
     let mbj = mb.as_ref().map(|m| format!(",\"mode_b\":{{\"hint_bytes\":{},\"fingerprint_bytes\":{},\"offline_ms\":{:.1},\"fb\":{},\"delta_bits\":{},\"fail_log2\":{:.1}}}", m.hint_bytes, m.fingerprint_bytes, m.offline_ms, m.fb, m.plan.jr.delta_bits, m.plan.fail_log2)).unwrap_or_default();
     let json = format!(
-        "{{\"id\":{id},\"threads\":{threads},\"secret_weights\":{secret},\"secret_weight_setup_ms\":{secret_setup_ms:.1},\"offline_ms\":{offline_ms:.1},\"online_ms\":{online_ms:.1},\"spline_gates_as_any_role\":{},\"spline_gates_dual_checked\":{},\
+        "{{\"id\":{id},\"threads\":{threads},\"secret_weights\":{secret},\"fold_norm\":{},\"norm_weight_products\":{},\"secret_weight_setup_ms\":{secret_setup_ms:.1},\"offline_ms\":{offline_ms:.1},\"online_ms\":{online_ms:.1},\"spline_gates_as_any_role\":{},\"spline_gates_dual_checked\":{},\
 \"mac_checked_openings\":{},\"sacrifice_residuals\":{},\"reauthenticated_elements\":{},\"tamper\":{:?},\"tamper_fired\":{},\"dealer_free\":{},\"trunc\":\"{}\",\"bit_checked_elements\":{},\"spline\":\"{}\",\"spline_bound_elements\":{},\"preprocess_ms\":{preprocess_ms:.1},\"dkg_ms\":{:.1},\
 \"aes_backend\":\"{:?}\",\"peer_bytes\":[{}],\"client_bytes\":{{\"sent\":{},\"recv\":{}}},\"stages\":{{{}}}{mbj}}}",
+        plan.fold_norm,
+        layer::NORM_WEIGHT_PRODUCTS.load(std::sync::atomic::Ordering::Relaxed),
         p.spline_gates,
         p.one_hot_gates,
         p.mac_checked,
@@ -347,6 +353,8 @@ struct RunCfg {
     /// Every custodian adds one (token, non-ancestor) pair to the decay mask: the mask construction bug the per-path
     /// reference comparison must catch (`--tree-leak-check`).
     tree_leak: bool,
+    /// `--mode s --fold-norm`: the owner folded the norm weights into the dealt projections.
+    fold_norm: bool,
 }
 
 /// Client-side output check: `Delta_i` must agree between its two holders, and `sum_p m_p = Delta sum_p y_p`.
@@ -432,6 +440,9 @@ fn run_mode(mode: &str, threads: usize, trace: bool, x0: &[f32], t: usize, r: &R
         }
         if cfg.tree_leak {
             c.arg("--tree-leak-sibling");
+        }
+        if cfg.fold_norm {
+            c.arg("--fold-norm");
         }
         children.push(c.spawn().map_err(|e| e.to_string())?);
     }
@@ -808,6 +819,7 @@ fn client_main(args: &[String]) -> Result<(), String> {
     let dealer_free = args.iter().any(|a| a == "--dealer-free");
     let trunc_dual = args.iter().any(|a| a == "--trunc-dual");
     let spline_dual = args.iter().any(|a| a == "--spline-dual");
+    let fold_norm = args.iter().any(|a| a == "--fold-norm");
     let json_path = arg(args, "--json").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../validation/results/bonsai27b_full_layer0_3proc.json"));
     let dir = model_dir();
     dark_pouw::par::set_num_threads(threads.max(4));
@@ -891,7 +903,7 @@ fn client_main(args: &[String]) -> Result<(), String> {
     // Mode s: the client deals the secret matrices once, as the model owner.
     let deals = if modes.contains(&"s") {
         let td = Instant::now();
-        let d = layer::secret_deals(&m, &mut || urandom32());
+        let d = layer::secret_deals_with(&m, &mut || urandom32(), fold_norm);
         println!("mode s: dealt {} secret matrices ({} elements) in {:.0} ms", d.len(), d.iter().map(|x| x.n * x.k).sum::<usize>(), td.elapsed().as_secs_f64() * 1e3);
         Some(std::sync::Arc::new(d))
     } else {
@@ -904,10 +916,10 @@ fn client_main(args: &[String]) -> Result<(), String> {
         println!("== mode {mode}: spawning {} processes", if mode == "b" { 4 } else { 3 });
         // `--deviate CLASS:CUSTODIAN[:WEAKEN]` runs one malicious-custodian configuration instead of the honest one.
         let cfg = match arg(args, "--deviate") {
-            None => RunCfg { dealer_free, trunc_dual, spline_dual, input_scale: arg(args, "--input-scale").map(|v| v.parse().unwrap()).unwrap_or(0.0), weaken: arg(args, "--weaken"), secret: deals.clone(), tree_parents: tree_parents.clone(), ..Default::default() },
+            None => RunCfg { dealer_free, trunc_dual, spline_dual, input_scale: arg(args, "--input-scale").map(|v| v.parse().unwrap()).unwrap_or(0.0), weaken: arg(args, "--weaken"), secret: deals.clone(), tree_parents: tree_parents.clone(), fold_norm, ..Default::default() },
             Some(sp) => {
                 let f: Vec<&str> = sp.split(':').collect();
-                RunCfg { tamper: Some((f[0].into(), f[1].parse().map_err(|_| "bad --deviate")?)), weaken: f.get(2).map(|w| w.to_string()), dealer_free, trunc_dual, spline_dual, secret: deals.clone(), tree_parents: tree_parents.clone(), ..Default::default() }
+                RunCfg { tamper: Some((f[0].into(), f[1].parse().map_err(|_| "bad --deviate")?)), weaken: f.get(2).map(|w| w.to_string()), dealer_free, trunc_dual, spline_dual, secret: deals.clone(), tree_parents: tree_parents.clone(), fold_norm, ..Default::default() }
             }
         };
         let res = run_mode(mode, threads, trace, &x0, t, &r, fb, &cfg)?;
