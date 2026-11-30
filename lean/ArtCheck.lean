@@ -3,6 +3,7 @@ import PanZk.OpenTheory.Link
 import PanZk.HolMeta.LinkCheck
 import PanZk.HolMeta.BoolDefsTrue
 import PanZk.HolMeta.LinkFastBase
+import PanZk.OpenTheory.Stream
 
 open PanZk.OpenTheory
 
@@ -89,14 +90,21 @@ succeeds but some open axiom is not the base's. -/
 def main (args : List String) : IO UInt32 := do
   let link := args.contains "--link"
   let files := args.filter (fun a => a != "--link" && a != "--open" && a != "--lean-axioms")
+  let whole := args.contains "--whole"
+  let files := files.filter (· != "--whole")
   if files.isEmpty then
-    IO.eprintln "usage: panzk-art [--link] FILE..."
+    IO.eprintln "usage: panzk-art [--link] [--whole] FILE..."
     return 2
   let mut failed := false
   let mut reports : Array (String × Report) := #[]
   for path in files do
-    let text ← IO.FS.readFile path
-    match checkText text with
+    -- by default one line at a time (checkFile, equal to checkText by
+    -- checkLines_ok); --whole reads the text first, for comparison
+    let res ← if whole then do
+        let text ← IO.FS.readFile path
+        pure (checkText text)
+      else checkFile {} path
+    match res with
     | .error e =>
       failed := true
       IO.eprintln s!"FAIL {path}: {e}"
