@@ -1,18 +1,25 @@
 //! Prove and verify the embedded slice and print the measurements quoted in
 //! `docs/SEMANTIC_ZKVM.md`.
 //!
-//!     cargo run --release -p panzk-zkvm --example slice [K]
+//!     cargo run --release -p panzk-zkvm --example slice [K] [fp|xorand]
 //!
-//! `K` is the payload in words (4, 8 or 16: 32, 64 or 128 bytes; default 4).
+//! `K` is the payload in words (4, 8 or 16: 32, 64 or 128 bytes; default 4). The second
+//! argument picks the SHA-256 backend (default `fp`).
 
 use std::time::Instant;
 
 use dsig_realcrypto::sha256::sha256;
-use panzk_zkvm::{Message, Statement, System};
+use panzk_zkvm::{Backend, Message, Statement, System};
 
 fn main() {
     let k: usize = std::env::args().nth(1).map_or(4, |a| a.parse().expect("K is a number"));
-    let system = System::embedded(k).expect("artifacts");
+    let backend = match std::env::args().nth(2).as_deref() {
+        None | Some("fp") => Backend::Fp,
+        Some("xorand") => Backend::XorAnd,
+        Some(b) => panic!("unknown backend {b}"),
+    };
+    let system = System::embedded_with(k, backend).expect("artifacts");
+    println!("sha256 backend: {backend:?}");
     let payload: Vec<u8> = (0..8 * k).map(|i| (7 * i + 3) as u8).collect();
     let msg = Message::well_formed(&payload);
     println!("payload: {} bytes, {} SHA-256 blocks", payload.len(), system.shape().blocks());
@@ -47,7 +54,7 @@ fn main() {
     verify.sort();
     witness.sort();
     let proof = proof.unwrap();
-    println!("bridges: {} for sha256; the program is checked over GF(2) with none", proof.sha.iter().map(|p| p.groups.len()).sum::<usize>());
+    println!("bridges: {} for sha256; the program is checked over GF(2) with none", proof.sha.iter().map(panzk_zkvm::ShaProof::bridges).sum::<usize>());
     let (total, [opening, prog, sha, ram, wiring]) = proof.byte_len();
     println!("threads: {}, clmul: {:?}", dsig_field::par::threads(), dsig_binfield::clmul::backend());
     println!("prove:  median {:?} (min {:?}, max {:?}) over {runs} runs", prove[runs / 2], prove[0], prove[runs - 1]);

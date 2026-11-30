@@ -226,8 +226,24 @@ impl Circuit {
 /// (big-endian, FIPS 180-4 §5.2.1) bit `j` at `256 + 32 i + j`; bit `j` is the coefficient of
 /// `2^j`.
 pub fn sha256_inputs(h_in: &[u32; 8], block: &[u8; 64]) -> Vec<bool> {
-    let words = h_in.iter().copied().chain(block.chunks_exact(4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]])));
-    words.flat_map(|x| (0..32).map(move |j| (x >> j) & 1 == 1)).collect()
+    sha256_inputs_words(h_in, &core::array::from_fn(|t| u32::from_be_bytes(block[4 * t..4 * t + 4].try_into().unwrap())))
+}
+
+/// [`sha256_inputs`] from the block's message words `W_0 .. W_15`.
+pub fn sha256_inputs_words(h_in: &[u32; 8], m: &[u32; 16]) -> Vec<bool> {
+    h_in.iter().chain(m).flat_map(|&x| (0..32).map(move |j| (x >> j) & 1 == 1)).collect()
+}
+
+/// The input wire of bit `j` of `H_in` word `i` in [`SHA256`].
+pub fn sha256_hin_wire(i: usize, j: usize) -> usize {
+    assert!(i < 8 && j < 32);
+    32 * i + j
+}
+
+/// The input wire of bit `j` of message word `W_t` (`t < 16`) in [`SHA256`].
+pub fn sha256_block_wire(t: usize, j: usize) -> usize {
+    assert!(t < 16 && j < 32);
+    256 + 32 * t + j
 }
 
 /// The eight words of `H_out` from the 256 output bits of [`SHA256`].
