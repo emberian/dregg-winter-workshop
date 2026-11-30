@@ -21,9 +21,13 @@
 //!    `[b^2] - [b]` is a zero check.
 //! 3. Linear tie: `sum_i 2^i [b_i] + 2^R ([w_0] + 2 [w_1]) - ([r_a] + [r_b] + [r_c])` is a zero check.
 //! 4. `[W] = prod_{t < k} (1 + [b_{F+t}] (omega^{-2^t} - 1))`: `k - 1` Beaver products with `P`'s triples.
-//!    Vector payloads: `[r_low] = sum_{i < F} 2^i [b_i]`, `[W_m] = [r_low] [W_{m-1}]` (`d` more products).
+//!    `[r_low] = sum_{i < F} 2^i [b_i]`; vector payloads `[W_m] = [r_low] [W_{m-1}]` (`d` more products).
 //! 5. Binding: evaluator `p` inputs `A^{(m)}_p = sum_i omega^i v^{(m)}_{p,i}` from its own `EvalFull` output;
 //!    `[A^{(m)}_a] + [A^{(m)}_b] - [W_m]` is a zero check (it opens to `0` when everyone is honest).
+//! 6. Scalar gates only: the evaluators input their shares of the bucket's coefficients (their `DPF`-rotated table
+//!    dot products) and the MPC evaluates the output polynomial at `hat_low - [r_low]`, with `[r_low]` from step 4's
+//!    bits and `P`'s Beaver triples. The key dealer deals neither `r_low` shares nor triples; the gate's output
+//!    shares are the value shares of `[y]`.
 //!
 //! No party supplies `W`. With the bits in `{0, 1}`, `w < 4` and the tie, `sum_i 2^i b_i = S mod 2^R` for the
 //! field value `S` of `[r_a] + [r_b] + [r_c]`, so `W = omega^{-r_top}` with `r_top = (S mod 2^R) >> F`
@@ -43,10 +47,13 @@
 //!   layer's authenticated output is outside this module.
 //! - `P` also deals the one-hot check tuples (`(x, x^2)`, vector gates `(x, x^2, y, x y)`), so the one-hot
 //!   residual is the exact one `scalar_one_hot_sound` and `one_hot_sketch_soundness` count.
-//! - Scalar gates: the `r_low` shares and the 2PC Beaver triples of the output polynomial are still dealt by `c`
-//!   and not checked, so a corrupt `c` can still add an error to a scalar gate's output
-//!   (`scalar_dealer_r_low_shares_still_unchecked`). The vector gate has no
-//!   such triples and its payload is bound by step 5.
+//! - Scalar gates: step 6 replaced the earlier output, where `c` dealt the `r_low` shares and the 2PC Beaver triples
+//!   unchecked (kept as [`FaultInjection::legacy_scalar_output`] for the teeth
+//!   `scalar_r_low_old_accepts_new_rejects` and `output_triple_old_accepts_new_rejects`). The vector gate has no
+//!   triples and its payload is bound by step 5.
+//! - "Accepted" means the layer function returned `Ok` and [`SpdzLayerContext::verify_layer_batch`] passed. The
+//!   one-hot residual is checked in the layer only (both evaluators compute it); the openings of the Beaver
+//!   products and the wire checks are checked only by the MAC batch.
 
 use crate::field61::{fp61_add, fp61_mul, fp61_neg, fp61_pow, fp61_root_of_unity, fp61_sub, AuthShare3};
 use crate::prg::DrawRange;
@@ -82,11 +89,13 @@ pub(crate) struct GateMpc<'a> {
     k: u64,
     j: u32,
     pub(crate) zs: Vec<AuthShare3>,
+    /// Fault: the key dealer adds this to its broadcast share of the next opening.
+    lie: Option<u64>,
 }
 
 impl<'a> GateMpc<'a> {
     pub(crate) fn new(ctx: &'a SpdzLayerContext, auth: &'a DrawRange, k: u64) -> Self {
-        Self { ctx, auth, k, j: 0, zs: Vec::new() }
+        Self { ctx, auth, k, j: 0, zs: Vec::new(), lie: None }
     }
 
     fn next(&mut self) -> u32 {
@@ -108,6 +117,10 @@ impl<'a> GateMpc<'a> {
     /// Open `[y]` and record `[y] - y`.
     fn open(&mut self, y: AuthShare3) -> u64 {
         let v = fp61_add(fp61_add(y.val[0], y.val[1]), y.val[2]);
+        let v = match self.lie.take() {
+            Some(d) => fp61_add(v, d),
+            None => v,
+        };
         self.zs.push(self.public(y, fp61_neg(v)));
         v
     }
@@ -148,6 +161,8 @@ pub(crate) struct BindPrep {
     j: u32,
     zs: Vec<AuthShare3>,
     w: Vec<AuthShare3>,
+    /// `[r_low] = sum_{i < F} 2^i [b_i]` (legacy dealer-`W` mode: the dealer's input).
+    r_low: AuthShare3,
     flags: BindFlags,
 }
 
@@ -175,6 +190,13 @@ pub(crate) fn dealer_bits(spec: &BindSpec, gate: usize, s: u64, r_low: u64, faul
                 let mask = (1u64 << r) - 1;
                 let low = ((s & mask) + (1u64 << r) - (((j as u64) << f) & mask)) & mask;
                 sv = (s & !mask) | low;
+            }
+        }
+    }
+    if spec.payload_len == 1 && !faults.legacy_scalar_output {
+        if let Some((g, d)) = faults.scalar_r_low_delta {
+            if g == gate {
+                sv += d;
             }
         }
     }
@@ -223,7 +245,8 @@ pub(crate) fn bind_prepare(
             w.push(m.input(v));
             v = fp61_mul(v, payload_r_low);
         }
-        return BindPrep { k, j: m.j, zs: m.zs, w, flags };
+        let r_low = m.input(payload_r_low);
+        return BindPrep { k, j: m.j, zs: m.zs, w, r_low, flags };
     }
     let f = spec.frac_bits;
     let (bits_v, _) = dealer_bits(spec, gate, r_sum, r_low, faults);
@@ -248,21 +271,24 @@ pub(crate) fn bind_prepare(
         let ft = factor(&m, t);
         w0 = m.mul(w0, ft);
     }
+    let zero = AuthShare3 { val: [0; 3], mac: [crate::field61::B61Ext5::ZERO; 3] };
+    let rl = bits[..f].iter().enumerate().fold(zero, |acc, (i, b)| acc.add(b.scale(1u64 << i)));
     let mut w = vec![w0];
-    if l > 1 {
-        let zero = AuthShare3 { val: [0; 3], mac: [crate::field61::B61Ext5::ZERO; 3] };
-        let rl = bits[..f].iter().enumerate().fold(zero, |acc, (i, b)| acc.add(b.scale(1u64 << i)));
-        for _ in 1..l {
-            let prev = *w.last().unwrap();
-            w.push(m.mul(prev, rl));
-        }
+    for _ in 1..l {
+        let prev = *w.last().unwrap();
+        w.push(m.mul(prev, rl));
     }
-    BindPrep { k, j: m.j, zs: m.zs, w, flags }
+    BindPrep { k, j: m.j, zs: m.zs, w, r_low: rl, flags }
 }
 
 /// Step 5: the evaluators input `A^{(m)}_a`, `A^{(m)}_b` (`a_shares[m]`); returns the gate's zero checks and flags.
 pub(crate) fn bind_finish(ctx: &SpdzLayerContext, auth: &DrawRange, prep: &BindPrep, a_shares: &[(u64, u64)], faults: &FaultInjection) -> (Vec<AuthShare3>, BindFlags) {
-    let mut m = GateMpc { ctx, auth, k: prep.k, j: prep.j, zs: prep.zs.clone() };
+    let mut m = GateMpc { ctx, auth, k: prep.k, j: prep.j, zs: prep.zs.clone(), lie: None };
+    let flags = bind_inputs(&mut m, prep, a_shares, faults);
+    (m.zs, flags)
+}
+
+fn bind_inputs(m: &mut GateMpc, prep: &BindPrep, a_shares: &[(u64, u64)], faults: &FaultInjection) -> BindFlags {
     let mut flags = prep.flags;
     assert_eq!(a_shares.len(), prep.w.len());
     for (&(aa, ab), &w) in a_shares.iter().zip(&prep.w) {
@@ -271,5 +297,36 @@ pub(crate) fn bind_finish(ctx: &SpdzLayerContext, auth: &DrawRange, prep: &BindP
             flags.binding_failed |= !m.zero_check(ia.add(ib).sub(w));
         }
     }
-    (m.zs, flags)
+    flags
+}
+
+/// Step 5, then step 6 for a scalar gate: the evaluators input their shares `(c_{j,a}, c_{j,b})` of the bucket's
+/// polynomial coefficients (their `DPF`-rotated table dot products), and the MPC evaluates
+/// `[y] = sum_j [c_j] (hat_low - [r_low])^j` by Horner with `P`'s Beaver triples. Returns the zero checks, the
+/// flags and the value shares of `[y]` (one per party), which are the gate's output shares.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn bind_finish_scalar_output(
+    ctx: &SpdzLayerContext, auth: &DrawRange, prep: &BindPrep, a_shares: &[(u64, u64)], coeffs: &[(u64, u64)], hat_low: u64, gate: usize,
+    faults: &FaultInjection,
+) -> (Vec<AuthShare3>, BindFlags, [u64; 3]) {
+    let mut m = GateMpc { ctx, auth, k: prep.k, j: prep.j, zs: prep.zs.clone(), lie: None };
+    let flags = bind_inputs(&mut m, prep, a_shares, faults);
+    let c: Vec<AuthShare3> = coeffs.iter().map(|&(ca, cb)| {
+        let ia = m.input(ca);
+        let ib = m.input(cb);
+        ia.add(ib)
+    }).collect();
+    let dx = prep.r_low.scale(crate::field61::P61 - 1).add_public(hat_low, ctx.alpha_shares());
+    let mut acc = *c.last().unwrap();
+    for (t, &cj) in c.iter().rev().skip(1).enumerate() {
+        if t == 0 {
+            if let Some((g, d)) = faults.output_triple_delta {
+                if g == gate {
+                    m.lie = Some(crate::field61::fp61_reduce_u64(d));
+                }
+            }
+        }
+        acc = m.mul(acc, dx).add(cj);
+    }
+    (m.zs, flags, acc.val)
 }

@@ -50,12 +50,14 @@
 //! `m <= d`. Once the one-hot check holds, `v^{(m)} = beta_m e_alpha` with `beta_0 = 1`, so `A^{(m)} = beta_m
 //! omega^alpha`: the `m = 0` check holds iff `alpha = -r_top (mod K)` and, given that, the `m`-th iff
 //! `beta_m = r_low^m` for the `r_low` of the authenticated mask (`mask_bound_payload` in
-//! `lean/Hfhss/MaskBinding.lean`, which takes the support of `v^{(m)}` on `alpha` as a hypothesis: that part is the
-//! one-hot check's `mu` term,
-//! tested by `tooth_payload_component_off_support_rejected` but not mechanized). The
+//! `lean/Hfhss/MaskBinding.lean`: either the payload is `(S mod 2^F)^m`, or it has an entry off `alpha`, which the
+//! `mu` term catches except for at most one `lambda_m` and `K p61` of the `p61^2` pairs `(chi, mu)`:
+//! `vector_support_sound`; tooth `tooth_payload_component_off_support_rejected`, with a `mu = 0` control). The
 //! vector gate has no dealer-dealt Beaver triples, so its output is bound to the authenticated mask up to the
 //! assumptions in [`crate::mask_bind`] (honest MAC preprocessor; the key dealer may still substitute its own input
 //! share).
+//! "Accepted" means [`eval_vec_spline_layer_3pc`] returned `Ok` and [`SpdzLayerContext::verify_layer_batch`]
+//! passed: the one-hot residual is checked in the layer only, the binding zero checks in both.
 
 use crate::aes_ggm::{vdpf_eval_full_into, vdpf_gen, AesGgm, VdpfKey, VdpfScratch};
 use crate::field61::{fp61_add, fp61_dot_lazy, fp61_dot_rot, fp61_from_i64, fp61_mul, fp61_reduce128, fp61_reduce_u64, fp61_sub, P61};
@@ -749,6 +751,9 @@ mod tests {
         let (eb, db) = check_open_share(&sb, &tb);
         let (e, d) = (fp61_add(ea, eb), fp61_add(da, db));
         assert_ne!(fp61_add(check_z_share(true, &sa, &ta, e, d, &ch), check_z_share(false, &sb, &tb, e, d, &ch)), 0);
+        // Weakened checker: the same residual with `mu = 0` accepts the off-support payload.
+        let weak = GateCoeffs { mu: 0, ..ch.clone() };
+        assert_eq!(fp61_add(check_z_share(true, &sa, &ta, e, d, &weak), check_z_share(false, &sb, &tb, e, d, &weak)), 0);
     }
 
     /// A dealer who knows the pair seed fixes `chi` from `k_a` and then edits `k_b` only. The batch digest therefore

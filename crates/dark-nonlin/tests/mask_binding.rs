@@ -157,15 +157,21 @@ fn is_bit(e: &SplineError) -> bool {
     matches!(e, SplineError::BitCheckFailed { .. })
 }
 
-/// Honest layers pass every check, and their output shares are bit-identical to those of the tree before any
-/// mask-binding check existed (digests recorded there with the same inputs and context seeds).
+/// Honest layers pass every check. Their reconstructed outputs are bit-identical to those of the tree before any
+/// mask-binding check existed (`sums`, recorded there with the same inputs and context seeds). The output shares of
+/// the vector gates are bit-identical too (`shares`, recorded on that tree). The scalar gates' output shares changed
+/// once, deliberately: they are now the value shares of an authenticated `[y]` computed with the MAC preprocessor's
+/// randomness, not 2-of-2 shares built from the key dealer's `r_low` shares and triples; `shares` holds the new
+/// digests for those three.
 #[test]
 fn honest_outputs_unchanged_by_mask_binding() {
     let l = layers();
-    let golden = [0x430831ae04bae6a2u64, 0x66e0abb2923d4eee, 0x75fa7a36319c7199, 0x67b5db305afc59bb, 0xdaf36ce1b50a335d];
+    let sums = [0xd04641ee8b0567d1u64, 0xf7a8ce524381f2da, 0x21c779b78e4e2500, 0xdac864b7baa07ff0, 0x5e981dda54cd83c6];
+    let shares = [0x752c5de22e54af64u64, 0xcb18ac544da1e542, 0xfe5b761bea71645e, 0x67b5db305afc59bb, 0xdaf36ce1b50a335d];
     for (i, kind) in KINDS.into_iter().enumerate() {
-        let (ys, _) = run(&l, kind, 0x61 + i as u8, &FaultInjection::default()).unwrap();
-        assert_eq!(digest(&ys), golden[i], "{kind:?}");
+        let (ys, y) = run(&l, kind, 0x61 + i as u8, &FaultInjection::default()).unwrap();
+        assert_eq!(digest(&y.iter().map(|&v| [v, 0, 0]).collect::<Vec<_>>()), sums[i], "{kind:?} reconstructed outputs");
+        assert_eq!(digest(&ys), shares[i], "{kind:?} output shares");
     }
 }
 
@@ -227,8 +233,8 @@ fn d_bits_not_of_the_mask_fail_tie() {
             tooth(&l, kind, g, weak, strict, is_tie, &format!("bits of shifted mask, shift {j}"));
         }
         // A single flipped bit, key honest: the tie rejects. With the tie off, a top bit or (vector gates) a low
-        // bit also moves `W` or `W_m` and the binding check rejects; a low bit of a scalar gate feeds nothing else
-        // and is accepted with the output unchanged.
+        // bit also moves `W` or `W_m` and the binding check rejects; a low bit of a scalar gate moves `[r_low]` in
+        // the output polynomial and is accepted with that gate's output wrong; a wrap bit feeds nothing.
         let (frac, ring) = kind.ring();
         let (_, honest) = run(&l, kind, 0x74, &FaultInjection::default()).unwrap();
         for i in [0, frac - 1, frac, ring - 1, ring] {
@@ -239,7 +245,10 @@ fn d_bits_not_of_the_mask_fail_tie() {
             if (frac..ring).contains(&i) || (vector && i < frac) {
                 assert!(matches!(off, Err(SplineError::MaskBindingFailed { gate: 9 })), "{kind:?} flip {i}, tie off: {:?}", off.map(|_| ()));
             } else {
-                assert_eq!(off.unwrap().1, honest, "{kind:?} flip {i}, tie off: nothing else reads this bit");
+                let got = off.unwrap_or_else(|e| panic!("{kind:?} flip {i}, tie off: {e:?}")).1;
+                for g in 0..N {
+                    assert_eq!(got[g] != honest[g], g == 9 && i < frac, "{kind:?} flip {i}, tie off: gate {g}");
+                }
             }
         }
     }
@@ -263,7 +272,8 @@ fn e_vector_payload_wrong_r_low_fails_binding() {
 /// `r_c' = r_c - j 2^F` keeps `u_c`, and an honest deal for that mask passes every check. The gate then outputs
 /// exactly what an honest run on the substituted shares outputs: an input substitution of `c`'s own share, which this
 /// layer cannot rule out because `x_c` is a fresh input here (see `mask_bind` module docs). One instance; it does not
-/// show that nothing else remains (`scalar_dealer_r_low_shares_still_unchecked` is another).
+/// show that nothing else remains (the scalar teeth `scalar_r_low_old_accepts_new_rejects` and `output_triple_old_accepts_new_rejects` cover what
+/// the scalar output used to leave open).
 #[test]
 fn own_share_substitution_passes_and_equals_substituted_input() {
     let l = layers();
@@ -298,19 +308,52 @@ fn binding_preserving_non_unit_key_needs_one_hot() {
     }
 }
 
-/// Documents an open hole, not a check: in the scalar gates the shares of `r_low` (and its powers) that feed the
-/// output polynomial are dealt by the key dealer and not tied to the bits, so shares of `r_low + delta` pass every
-/// check and move the output. The 2PC Beaver triples are dealt the same way (in-process the second share of each is
-/// derived from the first, so a bad triple is not modelled here).
+/// The scalar output polynomial before and after it was moved into the MPC. Old construction
+/// ([`FaultInjection::legacy_scalar_output`]): the key dealer deals the evaluators shares of `r_low + delta`; every
+/// check passes and that gate's output is wrong. New construction: `[r_low]` is the low part of the tied bits, so
+/// the dealer's only handle is to input the bits of `r_a + r_b + r_c + delta`; with the tie off that is accepted and
+/// moves the output, with it on the tie rejects.
 #[test]
-fn scalar_dealer_r_low_shares_still_unchecked() {
+fn scalar_r_low_old_accepts_new_rejects() {
     let l = layers();
     for kind in [Kind::Linear, Kind::Quad, Kind::Cubic] {
-        let (_, honest) = run(&l, kind, 0x77, &FaultInjection::default()).unwrap();
-        let (_, got) = run(&l, kind, 0x77, &FaultInjection { scalar_r_low_delta: Some((6, 5)), ..Default::default() }).unwrap();
+        let (_, honest) = run(&l, kind, 0x71, &FaultInjection::default()).unwrap();
+        let old = FaultInjection { scalar_r_low_delta: Some((6, 5)), legacy_scalar_output: true, ..Default::default() };
+        let (_, got) = run(&l, kind, 0x71, &old).unwrap_or_else(|e| panic!("{kind:?}: old construction must accept, got {e:?}"));
         for i in 0..N {
-            assert_eq!(got[i] != honest[i], i == 6, "{kind:?} gate {i}");
+            assert_eq!(got[i] != honest[i], i == 6, "{kind:?} old construction, gate {i}");
         }
+        let weak = FaultInjection { scalar_r_low_delta: Some((6, 5)), skip_mask_tie: true, ..Default::default() };
+        let strict = FaultInjection { scalar_r_low_delta: Some((6, 5)), ..Default::default() };
+        tooth(&l, kind, 6, weak, strict, is_tie, "r_low + 5");
+    }
+}
+
+/// Old construction: the key dealer deals a 2PC Beaver triple whose product share is off by `delta`; every check
+/// passes and that gate's output is wrong. New construction: the triples are the MAC preprocessor's; the dealer's
+/// only handle on the output product is its broadcast share of an opening. Lying there by `delta` also moves the
+/// output, the layer returns `Ok` (openings are not flagged in-layer), and the MAC check rejects.
+#[test]
+fn output_triple_old_accepts_new_rejects() {
+    let l = layers();
+    for kind in [Kind::Linear, Kind::Quad, Kind::Cubic] {
+        let (_, honest) = run(&l, kind, 0x72, &FaultInjection::default()).unwrap();
+        let old = FaultInjection { output_triple_delta: Some((6, 5)), legacy_scalar_output: true, ..Default::default() };
+        let (_, got) = run(&l, kind, 0x72, &old).unwrap_or_else(|e| panic!("{kind:?}: old construction must accept, got {e:?}"));
+        for i in 0..N {
+            assert_eq!(got[i] != honest[i], i == 6, "{kind:?} old construction, gate {i}");
+        }
+        let mut ctx = SpdzLayerContext::new([0x72; 16]);
+        let new = FaultInjection { output_triple_delta: Some((6, 5)), ..Default::default() };
+        let sh = kind.shares(&l);
+        let ys = match kind {
+            Kind::Linear => eval_spline_layer_3pc(&l.lin, &sh, &mut ctx, &new).unwrap().0,
+            Kind::Quad => eval_quad_spline_layer_3pc(&l.quad, &sh, &mut ctx, &new).unwrap().0,
+            _ => eval_cubic64_spline_layer_3pc(&l.cubic, &sh, &mut ctx, &new).unwrap().0,
+        };
+        let got: Vec<u64> = ys.iter().map(|y| fp61_add(fp61_add(y[0], y[1]), y[2])).collect();
+        assert_ne!(got[6], honest[6], "{kind:?}: the lie must reach the output");
+        assert!(matches!(ctx.verify_layer_batch(b"mask-binding-test"), Err(SplineError::SpdzMacCheckFailed { .. })), "{kind:?}: MAC check must reject");
     }
 }
 
