@@ -171,6 +171,9 @@ pub struct Checks {
     /// ([`rss::RssBatch::verify`]; off: the 7ee5127 hand-off, in which custodian 1 reads custodian 0's MAC share of
     /// `W^T r` and solves it for its own missing key part).
     pub rss_mask: bool,
+    /// `b` reveals its coin contribution only after `d` releases it (off: the c25e107 order, in which `a` could read
+    /// the coin before sending its re-share).
+    pub pcg_order: bool,
 }
 
 pub struct Party {
@@ -235,6 +238,8 @@ pub struct Party {
     #[cfg(test)]
     pub views: Vec<Vec<u64>>,
     tamper_fired: bool,
+    /// `pcg_rush` exploit: the coin contributions `a` already used.
+    rush_coin: Option<([u8; 32], Option<Vec<u8>>)>,
 }
 
 impl Party {
@@ -255,7 +260,7 @@ impl Party {
             dk,
             sig: [Vec::new(), Vec::new(), Vec::new()],
             flushes: 0,
-            checks: Checks { mac: true, sacrifice: true, dual: true, bits: true, bind: true, range: true, freivalds: true, fingerprint: true, settle: true, msg: true, digest_labels: true, pcg_verify: true, rss_mask: true },
+            checks: Checks { mac: true, sacrifice: true, dual: true, bits: true, bind: true, range: true, freivalds: true, fingerprint: true, settle: true, msg: true, digest_labels: true, pcg_verify: true, rss_mask: true, pcg_order: true },
             ggm: AesGgm::new(),
             one_hot_gates: 0,
             spline_gates: 0,
@@ -272,6 +277,7 @@ impl Party {
             dkg_ms: 0.0,
             tamper: None,
             tamper_fired: false,
+            rush_coin: None,
             echo_digests: false,
             hide_shift: None,
             trunc_dual: false,

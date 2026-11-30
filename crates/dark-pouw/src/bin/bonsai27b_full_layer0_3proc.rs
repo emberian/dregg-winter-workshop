@@ -131,6 +131,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
             "settle" => p.checks.settle = false,
             "msg" => p.checks.msg = false,
             "pcg_verify" => p.checks.pcg_verify = false,
+            "pcg_order" => p.checks.pcg_order = false,
             _ => return Err(format!("unknown --weaken {w}")),
         }
     }

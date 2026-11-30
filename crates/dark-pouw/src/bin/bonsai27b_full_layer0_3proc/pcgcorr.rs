@@ -102,6 +102,13 @@ impl Pcg {
     }
 }
 
+/// The sacrifice coin of call `c` from both evaluators' contributions (`a`'s first).
+fn sacrifice_coin(c: u64, ra: &[u8], rb: &[u8]) -> Stream {
+    let mut seed = [0u8; 32];
+    dark_nonlin::turboshake::turboshake256(&[&b"bonsai27b-3proc/pcg/sacrifice-coin/v1"[..], &c.to_le_bytes(), ra, rb].concat(), 0x1F, &mut seed);
+    Stream::new(&seed, "pcg/sacrifice", c)
+}
+
 fn add_into(acc: &mut [u64], v: &[u64]) {
     for (a, &b) in acc.iter_mut().zip(v) {
         *a = fp61_add(*a, b);
@@ -162,7 +169,7 @@ impl Party {
         let mut y = yr.own.clone();
         let mut my = self.rep_mac(c, cur, "y", yr);
         let mut out: Vec<PairProd> = Vec::with_capacity(prods.len());
-        let mut reshare_to = Vec::new();
+        let mut reshare_to: Vec<u64> = Vec::new();
         let mut zs = Vec::with_capacity(prods.len());
         // Exploit test (review finding, Grok P0): evaluator `a` shifts its share of the MAC'd product by `delta` before
         // the re-share (so the computed MAC follows it) and its unauthenticated sacrifice share by `t delta`, with `t`
@@ -193,7 +200,35 @@ impl Party {
         if !reshare_to.is_empty() && self.fire("pcg_reshare") {
             reshare_to[0] = fp61_add(reshare_to[0], TAMPER_DELTA);
         }
-        let got = self.net.exchange(vec![((me + 2) % 3, enc_u64(&reshare_to))], &[(me + 1) % 3], Traffic::Offline).pop().unwrap();
+        // Exploit test (review finding, Grok P0 on c25e107): `a` withholds its re-share, reads `b`'s coin contribution
+        // first, and only then adapts its two errors to the coin and sends the re-share. Under the release ordering
+        // (`checks.pcg_order`) `b` reveals nothing before `a`'s re-share has reached `d`, so waiting would stall
+        // forever; the best `a` can do is commit its errors against a guessed coin, which the sacrifice rejects.
+        let rush = me == a && prods.len() >= 2 && prods[1].checks == Some(0) && self.fire("pcg_rush");
+        let got = if rush {
+            let ra = [0x5au8; 32];
+            let nz0 = prods[0].nz;
+            let adapt = |t: u64, zs: &mut Vec<Vec<u64>>, rt: &mut Vec<u64>| {
+                zs[0][0] = fp61_add(zs[0][0], TAMPER_DELTA);
+                zs[1][0] = fp61_add(zs[1][0], fp61_mul(t, TAMPER_DELTA));
+                rt[0] = fp61_add(rt[0], TAMPER_DELTA);
+                rt[nz0] = fp61_add(rt[nz0], fp61_mul(t, TAMPER_DELTA));
+            };
+            if self.checks.pcg_order {
+                adapt(sacrifice_coin(c, &ra, &[0u8; 32]).fp(), &mut zs, &mut reshare_to);
+                self.rush_coin = Some((ra, None));
+                self.net.exchange(vec![(d, enc_u64(&reshare_to))], &[b], Traffic::Offline).pop().unwrap()
+            } else {
+                let got = self.net.recv_from(b, Traffic::Offline);
+                let rb = self.net.recv_from(b, Traffic::Offline);
+                adapt(sacrifice_coin(c, &ra, &rb).fp(), &mut zs, &mut reshare_to);
+                self.net.send_to(d, enc_u64(&reshare_to), Traffic::Offline);
+                self.rush_coin = Some((ra, Some(rb)));
+                got
+            }
+        } else {
+            self.net.exchange(vec![((me + 2) % 3, enc_u64(&reshare_to))], &[(me + 1) % 3], Traffic::Offline).pop().unwrap()
+        };
         let got = dec_u64(&got);
         let mut off = 0;
         for (k, p) in prods.iter().enumerate() {
@@ -230,6 +265,11 @@ impl Party {
                 }
             }
             self.net.exchange(vec![(a, msg)], &[], Traffic::Offline);
+            // Release: `d` has `a`'s re-share (it arrived before the hand-off), so every product share is now bound and
+            // `b` may reveal its coin contribution.
+            if self.checks.pcg_verify && self.checks.pcg_order {
+                self.net.send_to(b, vec![1], Traffic::Offline);
+            }
             return None;
         }
         if me == a {
@@ -270,17 +310,29 @@ impl Party {
         let (a, b) = ((d + 1) % 3, (d + 2) % 3);
         let me = self.id;
         let other = if me == a { b } else { a };
-        let mut mine = [0u8; 32];
-        {
-            use std::io::Read;
-            std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut mine)).expect("urandom");
+        // `b` reveals its contribution only after `d`'s release, i.e. after `a`'s re-share has been delivered (`a` sees `b`'s
+        // re-share before its own contribution is due, so `b` is bound first in any case; `d` never sees the coin).
+        if me == b && self.checks.pcg_order {
+            let rel = self.net.recv_from(d, Traffic::Offline);
+            assert_eq!(rel, vec![1], "PCG sacrifice release");
         }
-        let theirs = self.net.exchange(vec![(other, mine.to_vec())], &[other], Traffic::Offline).pop().unwrap();
-        assert_eq!(theirs.len(), 32, "PCG sacrifice coin length");
-        let (ra, rb) = if me == a { (&mine[..], &theirs[..]) } else { (&theirs[..], &mine[..]) };
-        let mut seed = [0u8; 32];
-        dark_nonlin::turboshake::turboshake256(&[&b"bonsai27b-3proc/pcg/sacrifice-coin/v1"[..], &c.to_le_bytes(), ra, rb].concat(), 0x1F, &mut seed);
-        let mut coin = Stream::new(&seed, "pcg/sacrifice", c);
+        let (ra, rb) = if let Some((ra, Some(rb))) = self.rush_coin.take() {
+            self.net.send_to(b, ra.to_vec(), Traffic::Offline);
+            (ra.to_vec(), rb)
+        } else if let Some((ra, None)) = self.rush_coin.take() {
+            let rb = self.net.exchange(vec![(b, ra.to_vec())], &[b], Traffic::Offline).pop().unwrap();
+            (ra.to_vec(), rb)
+        } else {
+            let mut mine = [0u8; 32];
+            {
+                use std::io::Read;
+                std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut mine)).expect("urandom");
+            }
+            let theirs = self.net.exchange(vec![(other, mine.to_vec())], &[other], Traffic::Offline).pop().unwrap();
+            assert_eq!(theirs.len(), 32, "PCG sacrifice coin length");
+            if me == a { (mine.to_vec(), theirs) } else { (theirs, mine.to_vec()) }
+        };
+        let mut coin = sacrifice_coin(c, &ra, &rb);
         let mut rho_sh = Vec::new();
         let mut checks = Vec::new();
         for (s, p) in prods.iter().enumerate() {
