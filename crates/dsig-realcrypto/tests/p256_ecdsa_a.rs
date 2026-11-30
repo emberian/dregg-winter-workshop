@@ -99,16 +99,17 @@ fn a_honest_rfc6979_proves() {
 
 #[test]
 fn a_rejects_slope_limb_above_byte() {
-    // `lam` with limb `j` raised by 256 and limb `j + 1` lowered by 1 is the same integer, so
-    // every slot still closes once its carries are recomputed; only the range pull of `lam_l{j}`
-    // stands in the way.
+    // On a row whose first input is `O` (`fa = 1`) the slope `lam` is multiplied by `fd + fe = 0`
+    // in every slot, so no gate constrains it: `lam_l0 = 300` satisfies every gate, and only the
+    // range pull of `lam_l0`, which runs on every row, rejects it. (Moving 256 between two limbs
+    // on a chord row is not such a case: it keeps `lam` but moves its folded value by a multiple
+    // of `p`, so the slot's quotient no longer closes.)
     let (c, qx, qy, e, mut a) = honest();
-    let row = chord_row(&a);
-    let j = (0..31).find(|&j| a.ec.get(&format!("lam_l{}", j + 1), row) != Fp::ZERO).expect("nonzero limb");
-    borrow_byte(&mut a, "lam_l", j, row);
-    assert!(c.resolve_carries(&mut a), "the carries still fit their digits");
+    let row = (1..a.ec.rows()).find(|&r| a.ec.get("fa", r) == Fp::ONE).expect("a row with P1 = O");
+    a.ec.set("lam_l0", row, Fp::new(300));
+    assert!(c.resolve_carries(&mut a));
     assert!(c.violations(&a).is_empty(), "{:?}", c.violations(&a));
-    assert!(!c.recount_range(&mut a), "lam_l{j} is outside the range table");
+    assert!(!c.recount_range(&mut a), "lam_l0 is outside the range table");
     let res = prove_then_verify(c, &qx, &qy, &e, &a, 8);
     assert!(res.is_err() && !matches!(res, Err(ZkVerifyError::Zerocheck { .. })), "{res:?}");
 }
