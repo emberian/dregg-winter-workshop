@@ -43,13 +43,14 @@ theorem ghGates_table : ∀ g ∈ ghGates, g.table = ghT := by
 def BaseName (s : String) : Prop := s = aesT ∨ s = sbT ∨ s = ghT
 
 theorem base_pull_tables (m : Nat) :
-    ∀ p ∈ (aes128GcmDescriptor m).logupPulls, BaseName p.source ∧ BaseName p.target := by
+    ∀ p ∈ (aes128GcmDescriptor m).logupPulls,
+      BaseName p.source ∧ BaseName p.target ∧ p.extraSources = [] := by
   intro p hp
   simp only [aes128GcmDescriptor, aesPulls, ghPulls, List.mem_append, List.mem_map,
     List.mem_cons, List.not_mem_nil, or_false] at hp
   rcases hp with ((((rfl | rfl | rfl) | ⟨_, _, rfl⟩) | ⟨_, _, rfl⟩) | ⟨_, _, rfl⟩) | (rfl | rfl | rfl) <;>
     exact ⟨by first | exact Or.inl rfl | exact Or.inr (Or.inl rfl) | exact Or.inr (Or.inr rfl),
-      by first | exact Or.inl rfl | exact Or.inr (Or.inl rfl) | exact Or.inr (Or.inr rfl)⟩
+      by first | exact Or.inl rfl | exact Or.inr (Or.inl rfl) | exact Or.inr (Or.inr rfl), rfl⟩
 
 theorem find_pt (m n : Nat) {s : String} (hs : BaseName s) :
     (aes128GcmPtDescriptor m n).tables.find? (fun t => t.name == s) =
@@ -63,9 +64,12 @@ theorem polyGateSat_congr {d d' : CanonicalDescriptor} {pub w : TableAssignment}
 
 theorem logupPullSat_congr {d d' : CanonicalDescriptor} {pub w : TableAssignment} {p : EmitLogUpPull}
     (hs : d'.tables.find? (fun t => t.name == p.source) = d.tables.find? (fun t => t.name == p.source))
-    (ht : d'.tables.find? (fun t => t.name == p.target) = d.tables.find? (fun t => t.name == p.target)) :
-    logupPullSat d' pub w p = logupPullSat d pub w p := by
-  unfold logupPullSat; rw [hs, ht]; rfl
+    (ht : d'.tables.find? (fun t => t.name == p.target) = d.tables.find? (fun t => t.name == p.target))
+    (hOne : p.extraSources = []) :
+    logupPullSat d' pub w p = logupPullSat d pub w p :=
+  logupPullSat_congr_tables (fun s hs' => by
+    simp only [EmitLogUpPull.sources, hOne, List.mem_singleton] at hs'
+    subst hs'; exact hs) ht
 
 /-- A satisfying assignment of `aes128GcmPtDescriptor m n` satisfies the tag check. -/
 theorem sat_base {m n : Nat} {pub w : TableAssignment} (h : Sat (aes128GcmPtDescriptor m n) pub w) :
@@ -78,8 +82,8 @@ theorem sat_base {m n : Nat} {pub w : TableAssignment} (h : Sat (aes128GcmPtDesc
       · exact Or.inr (Or.inr (ghGates_table g h'))
     rw [← polyGateSat_congr (find_pt m n hn)]
     exact h.1 g (List.mem_append_left _ hg)
-  · obtain ⟨hs, ht⟩ := base_pull_tables m p hp
-    rw [← logupPullSat_congr (find_pt m n hs) (find_pt m n ht)]
+  · obtain ⟨hs, ht, hOne⟩ := base_pull_tables m p hp
+    rw [← logupPullSat_congr (find_pt m n hs) (find_pt m n ht) hOne]
     exact h.2.1 p (List.mem_append_left _ hp)
   · simp [aes128GcmDescriptor] at hb
   · simp [aes128GcmDescriptor] at hb
