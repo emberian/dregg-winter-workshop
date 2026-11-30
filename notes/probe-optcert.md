@@ -130,8 +130,9 @@ PTDF form, 1% margin, iterations to a certified 0.5% gap (`pdhg_margin_sweep.py`
 
 - At 3%, 5% and 10% margins nothing certifies 0.5% on any 50-bus seed. The only exception is one
   16-bit run at 2319 iterations. The tightening costs more than the gap.
-- 16-bit iterates fail within 3000 on 4/7 seeds at 50 buses and 3/4 at 300. Which check fails
-  (feasibility, dual bound, or clipping at the public scale) was not isolated.
+- Warm-started 16-bit runs fail within 3000 iterations on 4/7 seeds at 50 buses and 3/4 at 300.
+  Counting a seed as failed only when both warm and cold 16-bit fail gives 3/7 and 1/4. Which
+  check fails (feasibility, dual bound, or clipping at the public scale) was not isolated.
 - At 50 buses, warm start is no better than cold across this step. Base and stepped optima each
   have 11 active constraints, and their symmetric difference is 10–14 on seeds 0–3. At 300 buses
   warm start halves the float count.
