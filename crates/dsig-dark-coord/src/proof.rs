@@ -192,6 +192,15 @@ pub(crate) fn satisfied(rel: &impl Relation, input: &[u64]) -> bool {
     rel.fill_clear(input).is_ok_and(|base| t.complete_clear(base).is_ok())
 }
 
+/// Whether the base witness `base` (in `rel`'s allocation order) completes to a satisfying
+/// assignment of `rel`'s tape.
+#[cfg(test)]
+pub(crate) fn satisfied_base(rel: &impl Relation, base: Vec<Fp>) -> bool {
+    let mut t = Tape::new();
+    rel.build_tape(&mut t);
+    t.complete_clear(base).is_ok()
+}
+
 pub(crate) trait Relation {
     fn statement(&self) -> Digest;
     fn width(&self) -> usize;
