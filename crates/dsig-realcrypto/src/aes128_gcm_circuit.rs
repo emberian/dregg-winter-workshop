@@ -61,7 +61,8 @@ pub enum Aes128GcmError {
     Verify(ZkVerifyError),
     /// The ciphertext has more 16-byte blocks than the plaintext circuit encrypts.
     CiphertextBlocks { circuit: usize, message: usize },
-    /// A disclosure names a position past the end of the ciphertext.
+    /// The disclosure is longer than the ciphertext (the descriptor's `c_dx` gates refuse a
+    /// disclosed byte past its end; the statement API refuses the longer disclosure up front).
     DisclosureLength { disclosure: usize, ciphertext: usize },
 }
 
@@ -971,7 +972,7 @@ pub fn prove_plaintext(
 
 /// Check a proof that the committed key (`keyOf`) gives `(iv, aad, ct)` the tag `tag` and that
 /// the committed plaintext (`ptOf`, equal to `gctr keyOf iv ct`) has byte `v` wherever
-/// `disclosure` holds `Some(v)`.
+/// `disclosure` holds `Some(v)`. A disclosure longer than `ct` is refused before the proof is read.
 pub fn verify_plaintext(
     iv: &[u8; 12],
     aad: &[u8],
