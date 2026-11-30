@@ -272,3 +272,47 @@ fn numerator_cancellation_attack_verifies_without_the_check() {
     let claims = verify(&w.public_inputs(), &proof, &mut Transcript::new(b"attack")).unwrap();
     oracle.discharge(&claims).unwrap();
 }
+
+const PHASE2_CBOR: &[u8] = include_bytes!("../../../descriptors/phase2_parity.dsig.cbor");
+const PHASE2_PIN: &str = "c19202713963161dfa82c17664288829301057ff4d3cb51535a20353aacac03f";
+
+fn col(t: &str, c: &str) -> Cbor {
+    Cbor::Map(vec![(txt("table"), txt(t)), (txt("column"), txt(c))])
+}
+
+/// The second phase (`Dsig.Ir.validateSecondPhase`): the fixture loads with its columns marked,
+/// and every violation of the schema is refused.
+#[test]
+fn second_phase_loads_and_violations_rejected() {
+    let d = PiopDescriptor::from_canonical_dcbor(PHASE2_CBOR, &pin(PHASE2_PIN)).unwrap();
+    let sp = d.second_phase().expect("a second phase");
+    assert_eq!(sp.challenge(), "mac");
+    assert_eq!(sp.columns(), &[(0, 2), (0, 3), (0, 4), (0, 5), (0, 6), (1, 1)]);
+    assert!(!d.is_second_phase(0, 0) && d.is_second_phase(0, 5) && d.is_second_phase(1, 1));
+    fn cols(c: &mut Cbor) -> &mut Vec<Cbor> {
+        arr_mut(map_mut(map_mut(c, "second_phase"), "columns"))
+    }
+    schema_error(mutate_cbor(PHASE2_CBOR, |c| cols(c).clear()), "encoded by omitting the key");
+    schema_error(mutate_cbor(PHASE2_CBOR, |c| cols(c).push(col("bits", "v"))), "committed or public");
+    schema_error(mutate_cbor(PHASE2_CBOR, |c| cols(c).swap(0, 1)), "in table and column order");
+    schema_error(mutate_cbor(PHASE2_CBOR, |c| cols(c).push(col("bits", "mult"))), "in table and column order");
+    schema_error(mutate_cbor(PHASE2_CBOR, |c| cols(c).push(col("bits", "nope"))), "no column \"nope\"");
+    schema_error(mutate_cbor(PHASE2_CBOR, |c| *map_mut(map_mut(c, "second_phase"), "challenge") = txt("Mac")), "names are");
+    schema_error(mutate_cbor(PHASE2_CBOR, |c| { let Cbor::Map(m) = map_mut(c, "second_phase") else { panic!() }; m.push((txt("extra"), Cbor::Uint(0))); }), "expected exactly the keys");
+    // A Keccak bit column cannot wait for the challenge.
+    schema_error(
+        mutate_cbor(KECCAK_CBOR, |c| {
+            let input = map_get(&arr_mut(map_mut(c, "keccak_gkr_calls"))[0], "input").clone();
+            let Cbor::Map(m) = c else { panic!() };
+            m.push((txt("second_phase"), Cbor::Map(vec![(txt("challenge"), txt("mac")), (txt("columns"), Cbor::Array(vec![input]))])));
+        }),
+        "Keccak bit column",
+    );
+    // Without the key the same descriptor has no second phase.
+    let without = mutate_cbor(PHASE2_CBOR, |c| {
+        let Cbor::Map(m) = c else { panic!() };
+        m.retain(|(k, _)| *k != txt("second_phase"));
+    })
+    .unwrap();
+    assert!(without.second_phase().is_none() && !without.is_second_phase(0, 5));
+}

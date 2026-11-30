@@ -2,7 +2,7 @@
 
 use super::{
     Bus, BusKind, BusTerm, BeforeBound, Column, ColumnKind, EvalCheck, EvalPoly, EvalTerm, Expr, Fill,
-    KECCAK_BITS_PER_INSTANCE, KeccakGkrCall, KeccakVariant, Node, PiopDescriptor, PolyGate, Table,
+    KECCAK_BITS_PER_INSTANCE, KeccakGkrCall, KeccakVariant, Node, PiopDescriptor, PolyGate, SecondPhase, Table,
 };
 use crate::dcbor::{self, Cbor};
 use dsig_field::Fp;
@@ -160,6 +160,25 @@ fn fields<'v, const N: usize>(v: &'v Value, path: &str, keys: [&str; N]) -> R<[&
     Ok(core::array::from_fn(|i| &fs[i].1))
 }
 
+/// [`fields`] with optional keys: the values of an object whose keys are exactly `keys` and
+/// some of `optional` (each list sorted), with `None` for each optional key that is absent.
+fn fields_opt<'v, const N: usize, const M: usize>(
+    v: &'v Value,
+    path: &str,
+    keys: [&str; N],
+    optional: [&str; M],
+) -> R<([&'v Value; N], [Option<&'v Value>; M])> {
+    let Value::Obj(fs) = v else { return schema(path, "expected an object") };
+    let opt = core::array::from_fn(|j| fs.iter().find(|(k, _)| k == optional[j]).map(|(_, x)| x));
+    let mut want: Vec<&str> = keys.iter().copied().chain(optional.iter().copied().filter(|o| fs.iter().any(|(k, _)| k == o))).collect();
+    want.sort_unstable();
+    if fs.len() != want.len() || fs.iter().zip(&want).any(|((k, _), e)| k != e) {
+        return schema(path, format_args!("expected exactly the keys {keys:?} and some of {optional:?}"));
+    }
+    let req = core::array::from_fn(|i| &fs.iter().find(|(k, _)| k == keys[i]).expect("checked above").1);
+    Ok((req, opt))
+}
+
 fn array<'v>(v: &'v Value, path: &str) -> R<&'v [Value]> {
     match v {
         Value::Arr(items) => Ok(items),
@@ -215,25 +234,18 @@ fn build(v: &Value, pin: [u8; 32]) -> R<PiopDescriptor> {
 /// `unit_numerators = false` exists only so a unit test can exhibit the cancellation attack
 /// the check prevents; every public path passes `true`.
 fn build_with(v: &Value, pin: [u8; 32], unit_numerators: bool) -> R<PiopDescriptor> {
-    let has_evals = matches!(v, Value::Obj(fs) if fs.iter().any(|(k, _)| k == "eval_checks"));
-    let ([before, keccak, linmem, logup, gates, tables, version], evals) = if has_evals {
-        let [before, evals, keccak, linmem, logup, gates, tables, version] = fields(
-            v,
-            "descriptor",
-            ["before_bounds", "eval_checks", "keccak_gkr_calls", "linmem_buses", "logup_pulls", "poly_gates", "tables", "version"],
-        )?;
+    // `eval_checks` and `second_phase` are present only when nonempty (`Dsig.Ir.encodeDescriptor`).
+    let ([before, keccak, linmem, logup, gates, tables, version], [evals, second]) = fields_opt(
+        v,
+        "descriptor",
+        ["before_bounds", "keccak_gkr_calls", "linmem_buses", "logup_pulls", "poly_gates", "tables", "version"],
+        ["eval_checks", "second_phase"],
+    )?;
+    if let Some(evals) = evals {
         if array(evals, "eval_checks")?.is_empty() {
             return schema("eval_checks", "an empty list is encoded by omitting the key");
         }
-        ([before, keccak, linmem, logup, gates, tables, version], Some(evals))
-    } else {
-        let fs = fields(
-            v,
-            "descriptor",
-            ["before_bounds", "keccak_gkr_calls", "linmem_buses", "logup_pulls", "poly_gates", "tables", "version"],
-        )?;
-        (fs, None)
-    };
+    }
     if int(version, "version")? != 1 {
         return schema("version", "only version 1 is defined");
     }
@@ -255,6 +267,7 @@ fn build_with(v: &Value, pin: [u8; 32], unit_numerators: bool) -> R<PiopDescript
         before: Vec::new(),
         keccak: Vec::new(),
         evals: Vec::new(),
+        second: None,
     };
 
     for (i, g) in array(gates, "poly_gates")?.iter().enumerate() {
@@ -449,7 +462,43 @@ fn build_with(v: &Value, pin: [u8; 32], unit_numerators: bool) -> R<PiopDescript
         }
         unique(d.evals.iter().map(|e| e.name.as_str()), "eval_checks")?;
     }
+    if let Some(second) = second {
+        second_phase(&mut d, second)?;
+    }
     Ok(d)
+}
+
+/// The second phase (`Dsig.Ir.validateSecondPhase`): a named challenge and a nonempty, strictly
+/// increasing list of committed or public columns, none of them a Keccak bit column.
+fn second_phase(d: &mut PiopDescriptor, v: &Value) -> R<()> {
+    let path = "second_phase";
+    let [challenge, cols] = fields(v, path, ["challenge", "columns"])?;
+    let challenge = ident(challenge, &format!("{path}.challenge"))?;
+    let cols = array(cols, &format!("{path}.columns"))?;
+    if cols.is_empty() {
+        return schema(&format!("{path}.columns"), "an empty second phase is encoded by omitting the key");
+    }
+    let mut columns: Vec<(usize, usize)> = Vec::with_capacity(cols.len());
+    for (i, c) in cols.iter().enumerate() {
+        let cp = format!("{path}.columns[{i}]");
+        let (t, col) = column_pair(d, c, &cp)?;
+        if d.tables[t].columns[col].kind == ColumnKind::Preprocessed {
+            return schema(&cp, "a second-phase column is committed or public");
+        }
+        if columns.last().is_some_and(|&last| last >= (t, col)) {
+            return schema(&cp, "second-phase columns are listed once each, in table and column order");
+        }
+        let keccak_bit = d.keccak.iter().any(|k| [Some(k.input), k.midpoint, Some(k.output)].contains(&Some((t, col))));
+        if keccak_bit {
+            return schema(&cp, "a Keccak bit column cannot be a second-phase column");
+        }
+        columns.push((t, col));
+    }
+    for &(t, col) in &columns {
+        d.tables[t].columns[col].second = true;
+    }
+    d.second = Some(SecondPhase { challenge, columns });
+    Ok(())
 }
 
 /// An eval polynomial and the largest exponent its rows carry (`Dsig.Ir.validateEvalPoly`).
@@ -503,7 +552,7 @@ fn table(v: &Value, path: &str) -> R<Table> {
             "committed" | "public" => {
                 let [_, name] = fields(c, &cp, ["kind", "name"])?;
                 let kind = if kind == "committed" { ColumnKind::Committed } else { ColumnKind::Public };
-                Column { name: ident(name, &format!("{cp}.name"))?, kind, fill: Fill::Witness }
+                Column { name: ident(name, &format!("{cp}.name"))?, kind, fill: Fill::Witness, second: false }
             }
             "preprocessed" => {
                 let [_, name, values] = fields(c, &cp, ["kind", "name", "values"])?;
@@ -515,7 +564,7 @@ fn table(v: &Value, path: &str) -> R<Table> {
                     }
                     _ => return schema(&vp, "expected \"index\" or exactly 2^log_rows field elements"),
                 };
-                Column { name: ident(name, &format!("{cp}.name"))?, kind: ColumnKind::Preprocessed, fill }
+                Column { name: ident(name, &format!("{cp}.name"))?, kind: ColumnKind::Preprocessed, fill, second: false }
             }
             _ => return schema(&format!("{cp}.kind"), "expected committed, public or preprocessed"),
         };

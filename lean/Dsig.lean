@@ -26,6 +26,7 @@ import Dsig.Piop.TwistInterp
 import Dsig.Piop.Ext5Inv
 import Dsig.Piop.PiopVerifier
 import Dsig.Piop.PiopFs
+import Dsig.Ir.SecondPhase
 import Dsig.Piop.PiopZkVerifier
 import Dsig.Piop.PiopZkSound
 import Dsig.Piop.PiopSound
@@ -35,6 +36,7 @@ import Dsig.Piop.PiopSoundGkr
 import Dsig.Piop.PiopSoundBus
 import Dsig.Piop.PiopSoundBal
 import Dsig.Piop.PiopSoundSat
+import Dsig.Piop.PiopSoundPhase2
 import Dsig.Piop.PiopSoundBusTeeth
 import Dsig.Piop.TwistFirstCycle
 import Dsig.Piop.TwistMleAlgebra

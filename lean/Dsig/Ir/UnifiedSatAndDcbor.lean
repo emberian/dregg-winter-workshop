@@ -200,6 +200,15 @@ structure EmitEvalCheck where
   terms : List EmitEvalTerm
   deriving DecidableEq, Repr
 
+/-- The second phase of a descriptor: the committed and public columns (`(table, column)` names)
+    whose values are fixed only after the challenge named `challenge`, which the verifier draws
+    once every other column is bound. In the semantics a second-phase column is a function of the
+    challenge (`Dsig.Ir.SatAt`); the soundness statement is `Dsig.Piop.Verifier.piop_sound_phase2`. -/
+structure SecondPhase where
+  challenge : String
+  columns : List (String × String)
+  deriving DecidableEq, Repr
+
 structure CanonicalDescriptor where
   tables : List EmitTable
   polyGates : List EmitPolyGate
@@ -211,6 +220,9 @@ structure CanonicalDescriptor where
       `keccakCalls` are not): `Dsig.Ir.SatEval` is `Sat` together with them, and
       `validateEvalChecks` validates them. -/
   evalChecks : List EmitEvalCheck := []
+  /-- The columns bound after a challenge. Not part of `Sat`, which reads every column alike;
+      `validateSecondPhase` validates it. -/
+  secondPhase : Option SecondPhase := none
   deriving DecidableEq, Repr
 
 /-- Canonical booleanity gate `c * (1 - c)` recognized by `booleanityGateTarget`. -/
@@ -1091,23 +1103,52 @@ def decodeEvalCheck : Dcbor.Cbor → Option EmitEvalCheck
     else none
   | _ => none
 
-/-- Canonical `Dcbor.Cbor` encoding of `CanonicalDescriptor` with RFC 8949 §4.2.1 pre-ordered keys.
-    The key `eval_checks` is present exactly when `evalChecks` is nonempty, so a descriptor
-    without eval checks encodes to the same bytes as before the field existed. -/
-def encodeDescriptor (d : CanonicalDescriptor) : Dcbor.Cbor :=
-  .map ([(kText "tables", .array (d.tables.map encodeTable)),
-        (kText "version", .uint 1),
-        (kText "poly_gates", .array (d.polyGates.map encodePolyGate))] ++
-        (match d.evalChecks with
-         | [] => []
-         | es => [(kText "eval_checks", .array (es.map encodeEvalCheck))]) ++
-        [(kText "logup_pulls", .array (d.logupPulls.map encodeLogUpPull)),
-        (kText "linmem_buses", .array (d.linmemBuses.map encodeLinMemBus)),
-        (kText "before_bounds", .array (d.beforeBounds.map encodeBeforeBound)),
-        (kText "keccak_gkr_calls", .array (d.keccakCalls.map encodeKeccakCall))])
+/-- `encodeSecondPhase`: the keys `columns` and `challenge`, in RFC 8949 §4.2.1 order. -/
+def encodeSecondPhase (sp : SecondPhase) : Dcbor.Cbor :=
+  .map [(kText "columns", .array (sp.columns.map encodeColPair)),
+        (kText "challenge", encodeStr sp.challenge)]
 
-/-- Canonical `Dcbor.Cbor` decoder for `CanonicalDescriptor`. -/
-def decodeDescriptor : Dcbor.Cbor → Option CanonicalDescriptor
+def decodeSecondPhase : Dcbor.Cbor → Option SecondPhase
+  | .map [(k1, .array cs), (k2, vc)] =>
+    if cborTextEq k1 (kText "columns") && cborTextEq k2 (kText "challenge") then
+      match mapListOpt decodeColPair cs, decodeStr vc with
+      | some cols, some c => some ⟨c, cols⟩
+      | _, _ => none
+    else none
+  | _ => none
+
+/-- The entries of `encodeDescriptor` before the place of `second_phase`. The key `eval_checks`
+    is present exactly when `evalChecks` is nonempty. -/
+def descriptorHead (d : CanonicalDescriptor) : List (Dcbor.Cbor × Dcbor.Cbor) :=
+  [(kText "tables", .array (d.tables.map encodeTable)),
+   (kText "version", .uint 1),
+   (kText "poly_gates", .array (d.polyGates.map encodePolyGate))] ++
+  (match d.evalChecks with
+   | [] => []
+   | es => [(kText "eval_checks", .array (es.map encodeEvalCheck))]) ++
+  [(kText "logup_pulls", .array (d.logupPulls.map encodeLogUpPull)),
+   (kText "linmem_buses", .array (d.linmemBuses.map encodeLinMemBus))]
+
+/-- The entries of `encodeDescriptor` after the place of `second_phase`. -/
+def descriptorTail (d : CanonicalDescriptor) : List (Dcbor.Cbor × Dcbor.Cbor) :=
+  [(kText "before_bounds", .array (d.beforeBounds.map encodeBeforeBound)),
+   (kText "keccak_gkr_calls", .array (d.keccakCalls.map encodeKeccakCall))]
+
+/-- The `second_phase` entry, present exactly when there is a second phase. -/
+def secondPhaseEntry : Option SecondPhase → List (Dcbor.Cbor × Dcbor.Cbor)
+  | none => []
+  | some sp => [(kText "second_phase", encodeSecondPhase sp)]
+
+/-- Canonical `Dcbor.Cbor` encoding of `CanonicalDescriptor` with RFC 8949 §4.2.1 pre-ordered keys.
+    The keys `eval_checks` and `second_phase` are present exactly when there are eval checks and
+    a second phase, so a descriptor without them encodes to the same bytes as before those
+    fields existed. -/
+def encodeDescriptor (d : CanonicalDescriptor) : Dcbor.Cbor :=
+  .map (descriptorHead d ++ secondPhaseEntry d.secondPhase ++ descriptorTail d)
+
+/-- The decoder of a descriptor without a second phase: `encodeDescriptor`'s map without the
+    `second_phase` entry. -/
+def decodeDescriptorCore : Dcbor.Cbor → Option CanonicalDescriptor
   | .map [(k1, .array tbls), (k2, .uint 1), (k3, .array gates), (k4, .array pulls),
           (k5, .array buses), (k6, .array befs), (k7, .array keccs)] =>
     if cborTextEq k1 (kText "tables") && cborTextEq k2 (kText "version") &&
@@ -1118,7 +1159,7 @@ def decodeDescriptor : Dcbor.Cbor → Option CanonicalDescriptor
             mapListOpt decodeLogUpPull pulls, mapListOpt decodeLinMemBus buses,
             mapListOpt decodeBeforeBound befs, mapListOpt decodeKeccakCall keccs with
       | some t, some g, some p, some b, some bb, some kc =>
-        some ⟨t, g, p, b, bb, kc, []⟩
+        some ⟨t, g, p, b, bb, kc, [], none⟩
       | _, _, _, _, _, _ => none
     else none
   | .map [(k1, .array tbls), (k2, .uint 1), (k3, .array gates), (ke, .array (ev :: evs)),
@@ -1133,9 +1174,23 @@ def decodeDescriptor : Dcbor.Cbor → Option CanonicalDescriptor
             mapListOpt decodeBeforeBound befs, mapListOpt decodeKeccakCall keccs,
             mapListOpt decodeEvalCheck (ev :: evs) with
       | some t, some g, some p, some b, some bb, some kc, some es =>
-        some ⟨t, g, p, b, bb, kc, es⟩
+        some ⟨t, g, p, b, bb, kc, es, none⟩
       | _, _, _, _, _, _, _ => none
     else none
+  | _ => none
+
+/-- Canonical `Dcbor.Cbor` decoder for `CanonicalDescriptor`: the third entry from the end is
+    `second_phase` when there is one, and the rest is `decodeDescriptorCore`'s. -/
+def decodeDescriptor : Dcbor.Cbor → Option CanonicalDescriptor
+  | .map kvs =>
+    match kvs.reverse with
+    | e7 :: e6 :: (k, v) :: rest =>
+      if cborTextEq k (kText "second_phase") then
+        match decodeSecondPhase v, decodeDescriptorCore (.map (rest.reverse ++ [e6, e7])) with
+        | some sp, some d => some { d with secondPhase := some sp }
+        | _, _ => none
+      else decodeDescriptorCore (.map kvs)
+    | _ => decodeDescriptorCore (.map kvs)
   | _ => none
 
 def encodeDescriptorBytes (d : CanonicalDescriptor) : List UInt8 :=
@@ -1760,12 +1815,12 @@ theorem encodeEvalCheck_decodeEvalCheck {cb : Dcbor.Cbor} {e : EmitEvalCheck}
     · cases h
   · cases h
 
-/-- **AST-Level Roundtrip (`decodeDescriptor_encodeDescriptor`)**:
-    Every `CanonicalDescriptor` decodes uniquely from its `Dcbor.Cbor` AST representation. -/
-theorem decodeDescriptor_encodeDescriptor (d : CanonicalDescriptor) :
-    decodeDescriptor (encodeDescriptor d) = some d := by
+/-- `decodeDescriptorCore` inverts the encoding without a second phase. -/
+theorem decodeDescriptorCore_encode (d : CanonicalDescriptor) (hsp : d.secondPhase = none) :
+    decodeDescriptorCore (.map (descriptorHead d ++ descriptorTail d)) = some d := by
   cases d with
-  | mk t g p b bb kc es =>
+  | mk t g p b bb kc es sp =>
+    cases hsp
     have h1 : cborTextEq (kText "tables") (kText "tables") = true := by decide
     have h2 : cborTextEq (kText "version") (kText "version") = true := by decide
     have h3 : cborTextEq (kText "poly_gates") (kText "poly_gates") = true := by decide
@@ -1776,7 +1831,7 @@ theorem decodeDescriptor_encodeDescriptor (d : CanonicalDescriptor) :
     have he : cborTextEq (kText "eval_checks") (kText "eval_checks") = true := by decide
     cases es with
     | nil =>
-      simp [encodeDescriptor, decodeDescriptor, h1, h2, h3, h4, h5, h6, h7,
+      simp [descriptorHead, descriptorTail, decodeDescriptorCore, h1, h2, h3, h4, h5, h6, h7,
         mapListOpt_map_id encodeTable decodeTable decodeTable_encodeTable,
         mapListOpt_map_id encodePolyGate decodePolyGate decodePolyGate_encodePolyGate,
         mapListOpt_map_id encodeLogUpPull decodeLogUpPull decodeLogUpPull_encodeLogUpPull,
@@ -1786,7 +1841,7 @@ theorem decodeDescriptor_encodeDescriptor (d : CanonicalDescriptor) :
     | cons e es =>
       have hm := mapListOpt_map_id encodeEvalCheck decodeEvalCheck decodeEvalCheck_encodeEvalCheck (e :: es)
       simp only [List.map_cons] at hm
-      simp [encodeDescriptor, decodeDescriptor, h1, h2, h3, h4, h5, h6, h7, he, hm,
+      simp [descriptorHead, descriptorTail, decodeDescriptorCore, h1, h2, h3, h4, h5, h6, h7, he, hm,
         mapListOpt_map_id encodeTable decodeTable decodeTable_encodeTable,
         mapListOpt_map_id encodePolyGate decodePolyGate decodePolyGate_encodePolyGate,
         mapListOpt_map_id encodeLogUpPull decodeLogUpPull decodeLogUpPull_encodeLogUpPull,
@@ -1794,11 +1849,11 @@ theorem decodeDescriptor_encodeDescriptor (d : CanonicalDescriptor) :
         mapListOpt_map_id encodeBeforeBound decodeBeforeBound decodeBeforeBound_encodeBeforeBound,
         mapListOpt_map_id encodeKeccakCall decodeKeccakCall decodeKeccakCall_encodeKeccakCall]
 
-/-- **AST-Level Canonicity (`encodeDescriptor_decodeDescriptor`)**:
-    Every `Dcbor.Cbor` value accepted by `decodeDescriptor` re-encodes identically. -/
-theorem encodeDescriptor_decodeDescriptor {cb : Dcbor.Cbor} {d : CanonicalDescriptor}
-    (h : decodeDescriptor cb = some d) : encodeDescriptor d = cb := by
-  unfold decodeDescriptor at h
+/-- What `decodeDescriptorCore` accepts has no second phase and is its encoding. -/
+theorem decodeDescriptorCore_sound {cb : Dcbor.Cbor} {d : CanonicalDescriptor}
+    (h : decodeDescriptorCore cb = some d) :
+    d.secondPhase = none ∧ Dcbor.Cbor.map (descriptorHead d ++ descriptorTail d) = cb := by
+  unfold decodeDescriptorCore at h
   split at h
   · rename_i k1 tbls k2 k3 gates k4 pulls k5 buses k6 befs k7 keccs
     split at h <;> rename_i hk
@@ -1811,13 +1866,13 @@ theorem encodeDescriptor_decodeDescriptor {cb : Dcbor.Cbor} {d : CanonicalDescri
         cases hbb : mapListOpt decodeBeforeBound befs <;>
         cases hkc : mapListOpt decodeKeccakCall keccs <;>
         rw [ht, hg, hp, hb, hbb, hkc] at h <;> cases h
-      simp [encodeDescriptor,
+      exact ⟨rfl, by simp [descriptorHead, descriptorTail,
         map_eq_of_mapListOpt encodeTable decodeTable @encodeTable_decodeTable ht,
         map_eq_of_mapListOpt encodePolyGate decodePolyGate @encodePolyGate_decodePolyGate hg,
         map_eq_of_mapListOpt encodeLogUpPull decodeLogUpPull @encodeLogUpPull_decodeLogUpPull hp,
         map_eq_of_mapListOpt encodeLinMemBus decodeLinMemBus @encodeLinMemBus_decodeLinMemBus hb,
         map_eq_of_mapListOpt encodeBeforeBound decodeBeforeBound @encodeBeforeBound_decodeBeforeBound hbb,
-        map_eq_of_mapListOpt encodeKeccakCall decodeKeccakCall @encodeKeccakCall_decodeKeccakCall hkc]
+        map_eq_of_mapListOpt encodeKeccakCall decodeKeccakCall @encodeKeccakCall_decodeKeccakCall hkc]⟩
     · cases h
   · rename_i k1 tbls k2 k3 gates ke ev evs k4 pulls k5 buses k6 befs k7 keccs
     split at h <;> rename_i hk
@@ -1838,15 +1893,118 @@ theorem encodeDescriptor_decodeDescriptor {cb : Dcbor.Cbor} {d : CanonicalDescri
       | cons e es =>
         simp only [List.map_cons, List.cons.injEq] at hmap
         obtain ⟨rfl, rfl⟩ := hmap
-        simp [encodeDescriptor,
+        exact ⟨rfl, by simp [descriptorHead, descriptorTail,
           map_eq_of_mapListOpt encodeTable decodeTable @encodeTable_decodeTable ht,
           map_eq_of_mapListOpt encodePolyGate decodePolyGate @encodePolyGate_decodePolyGate hg,
           map_eq_of_mapListOpt encodeLogUpPull decodeLogUpPull @encodeLogUpPull_decodeLogUpPull hp,
           map_eq_of_mapListOpt encodeLinMemBus decodeLinMemBus @encodeLinMemBus_decodeLinMemBus hb,
           map_eq_of_mapListOpt encodeBeforeBound decodeBeforeBound @encodeBeforeBound_decodeBeforeBound hbb,
-          map_eq_of_mapListOpt encodeKeccakCall decodeKeccakCall @encodeKeccakCall_decodeKeccakCall hkc]
+          map_eq_of_mapListOpt encodeKeccakCall decodeKeccakCall @encodeKeccakCall_decodeKeccakCall hkc]⟩
     · cases h
   · cases h
+
+theorem decodeSecondPhase_encodeSecondPhase (sp : SecondPhase) :
+    decodeSecondPhase (encodeSecondPhase sp) = some sp := by
+  cases sp with
+  | mk c cols =>
+    have h1 : cborTextEq (kText "columns") (kText "columns") = true := by decide
+    have h2 : cborTextEq (kText "challenge") (kText "challenge") = true := by decide
+    simp [encodeSecondPhase, decodeSecondPhase, h1, h2, decodeStr_encodeStr,
+      mapListOpt_map_id encodeColPair decodeColPair decodeColPair_encodeColPair]
+
+theorem encodeSecondPhase_decodeSecondPhase {cb : Dcbor.Cbor} {sp : SecondPhase}
+    (h : decodeSecondPhase cb = some sp) : encodeSecondPhase sp = cb := by
+  unfold decodeSecondPhase at h
+  split at h
+  · rename_i k1 cs k2 vc
+    split at h <;> rename_i hk
+    · simp only [Bool.and_eq_true, cborTextEq_iff_kText] at hk
+      rcases hk with ⟨rfl, rfl⟩
+      cases hc : mapListOpt decodeColPair cs <;> cases hv : decodeStr vc <;> rw [hc, hv] at h <;> cases h
+      simp [encodeSecondPhase, encodeStr_decodeStr hv,
+        map_eq_of_mapListOpt encodeColPair decodeColPair @encodeColPair_decodeColPair hc]
+    · cases h
+  · cases h
+
+/-- The head always ends with the `linmem_buses` entry. -/
+theorem descriptorHead_last (d : CanonicalDescriptor) :
+    ∃ pre, descriptorHead d =
+      pre ++ [(kText "linmem_buses", .array (d.linmemBuses.map encodeLinMemBus))] := by
+  refine ⟨[(kText "tables", .array (d.tables.map encodeTable)),
+      (kText "version", .uint 1),
+      (kText "poly_gates", .array (d.polyGates.map encodePolyGate))] ++
+      (match d.evalChecks with
+       | [] => []
+       | es => [(kText "eval_checks", .array (es.map encodeEvalCheck))]) ++
+      [(kText "logup_pulls", .array (d.logupPulls.map encodeLogUpPull))], ?_⟩
+  simp [descriptorHead]
+
+/-- **AST-Level Roundtrip (`decodeDescriptor_encodeDescriptor`)**:
+    Every `CanonicalDescriptor` decodes uniquely from its `Dcbor.Cbor` AST representation. -/
+theorem decodeDescriptor_encodeDescriptor (d : CanonicalDescriptor) :
+    decodeDescriptor (encodeDescriptor d) = some d := by
+  have hlm : cborTextEq (kText "linmem_buses") (kText "second_phase") = false := by decide
+  have hsp : cborTextEq (kText "second_phase") (kText "second_phase") = true := by decide
+  obtain ⟨t, g, p, b, bb, kc, es, sp'⟩ := d
+  cases sp' with
+  | none =>
+    have hcore := decodeDescriptorCore_encode ⟨t, g, p, b, bb, kc, es, none⟩ rfl
+    obtain ⟨pre, hpre⟩ := descriptorHead_last ⟨t, g, p, b, bb, kc, es, none⟩
+    simp only [encodeDescriptor, secondPhaseEntry, List.append_nil]
+    unfold decodeDescriptor
+    rw [hpre] at hcore ⊢
+    simp only [descriptorTail] at hcore ⊢
+    simp only [List.append_assoc, List.reverse_append, List.reverse_cons,
+      List.reverse_nil, List.nil_append, List.cons_append] at hcore ⊢
+    simp only [hlm, Bool.false_eq_true, ite_false]
+    exact hcore
+  | some sp =>
+    have hcore := decodeDescriptorCore_encode ⟨t, g, p, b, bb, kc, es, none⟩ rfl
+    have hh : descriptorHead ⟨t, g, p, b, bb, kc, es, some sp⟩
+        = descriptorHead ⟨t, g, p, b, bb, kc, es, none⟩ := rfl
+    simp only [encodeDescriptor, secondPhaseEntry]
+    unfold decodeDescriptor
+    rw [hh]
+    simp only [descriptorTail] at hcore ⊢
+    simp only [List.append_assoc, List.reverse_append, List.reverse_cons,
+      List.reverse_nil, List.nil_append, List.cons_append, hsp, ite_true, List.reverse_reverse,
+      decodeSecondPhase_encodeSecondPhase, hcore]
+
+/-- **AST-Level Canonicity (`encodeDescriptor_decodeDescriptor`)**:
+    Every `Dcbor.Cbor` value accepted by `decodeDescriptor` re-encodes identically. -/
+theorem encodeDescriptor_decodeDescriptor {cb : Dcbor.Cbor} {d : CanonicalDescriptor}
+    (h : decodeDescriptor cb = some d) : encodeDescriptor d = cb := by
+  have core : ∀ cb' d', decodeDescriptorCore cb' = some d' → encodeDescriptor d' = cb' := by
+    intro cb' d' h'
+    obtain ⟨hn, he⟩ := decodeDescriptorCore_sound h'
+    simp [encodeDescriptor, hn, secondPhaseEntry, he]
+  unfold decodeDescriptor at h
+  split at h
+  · rename_i kvs
+    split at h
+    · rename_i e7 e6 k v rest hr
+      split at h
+      · rename_i hk
+        rw [cborTextEq_iff_kText] at hk
+        subst hk
+        cases hs : decodeSecondPhase v <;>
+          cases hc : decodeDescriptorCore (.map (rest.reverse ++ [e6, e7])) <;> rw [hs, hc] at h <;> cases h
+        rename_i sp d0
+        obtain ⟨hn, he⟩ := decodeDescriptorCore_sound hc
+        have hkvs : kvs = rest.reverse ++ [(kText "second_phase", v), e6, e7] := by
+          rw [← List.reverse_reverse kvs, hr]; simp
+        have hlen : (descriptorTail d0).length = [e6, e7].length := by simp [descriptorTail]
+        have hsplit := List.append_inj' (Dcbor.Cbor.map.inj he) hlen
+        rw [hkvs]
+        simp only [encodeDescriptor, secondPhaseEntry, encodeSecondPhase_decodeSecondPhase hs]
+        have h1 : descriptorHead { d0 with secondPhase := some sp } = descriptorHead d0 := rfl
+        have h2 : descriptorTail { d0 with secondPhase := some sp } = descriptorTail d0 := rfl
+        rw [h1, h2, hsplit.1, hsplit.2]
+        simp
+      · exact core _ _ h
+    · exact core _ _ h
+  · cases h
+
 
 /-- **Wire-Level Roundtrip (`decodeDescriptorBytes_encodeDescriptorBytes`)**:
     Composes `Dcbor.decode_encode` with `decodeDescriptor_encodeDescriptor` directly on `.dsig.cbor` bytes! -/
