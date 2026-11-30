@@ -7,7 +7,7 @@ import Dsig.Piop.Core
 Three reducers, each modelled at the bit level and proved equal to `x % p61`:
 
 * `rtlReduceP61Bv : BitVec 122 → BitVec 61` — the wire-concatenation reducer of
-  `rtl/p61_wire_reducer.v`, statement for statement: nine 7-bit slices of `x[121:61]`, 11-bit
+  hfhss `rtl/p61_wire_reducer.v`, statement for statement: nine 7-bit slices of `x[121:61]`, 11-bit
   suffix sums, the two concatenations `d_even` / `d_odd` with their slice truncations `s8[4:0]`
   and `s7[7:0]`, the shift-only division by 127, the signed 65-bit sum `raw_z` and the four-way
   canonical select. `rtlReduceP61Bv_toNat` holds for **every** 122-bit input;
