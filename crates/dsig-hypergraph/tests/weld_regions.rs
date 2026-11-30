@@ -128,18 +128,34 @@ fn mix(state: &mut u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// Sample public inputs within the pinned widths: words below `2^bits`, field elements below 16 (the
-/// narrowest `Narrow` of the hand regions is 4 bits), table indices `0` or `1` (the smallest table
-/// of the hand regions has two entries).
+/// Sample public inputs within the pinned widths. Seeds 0-3 are boundary vectors: all zero, all
+/// at their maximum (words `2^bits - 1`, field `15`, index `1`), all equal (`3` within the width,
+/// so comparisons see equal operands), and words `0` with field `200` (a `Gamma` on a zero
+/// predicate takes the 8-bit arm, and the untaken 4-bit arm sees a value that does not fit, the
+/// `fit` fallback of `alloc_ranged`). Other seeds: words below `2^bits`, field elements below 16
+/// (the narrowest `Narrow` of the hand regions is 4 bits), table indices `0` or `1`.
 fn sample(r: &Region, spec: &ProofSpec, seed: u64) -> Vec<Val> {
-    let mut st = seed;
+    let mut st = seed ^ 0x5eed;
     r.inputs
         .iter()
         .zip(&spec.input_bits)
-        .map(|(t, b)| match t {
-            Ty::Word => Val::W(if *b == 0 { 0 } else { mix(&mut st) >> (64 - b) }),
-            Ty::Field => Val::F(Fp::new(mix(&mut st) & 0xf)),
-            Ty::Index => Val::W(mix(&mut st) & 1),
+        .map(|(t, b)| {
+            let top = if *b == 0 { 0 } else { (1u64 << b) - 1 };
+            match (seed, t) {
+                (0, Ty::Field) => Val::F(Fp::ZERO),
+                (0, _) => Val::W(0),
+                (1, Ty::Word) => Val::W(top),
+                (1, Ty::Field) => Val::F(Fp::new(15)),
+                (1, Ty::Index) => Val::W(1),
+                (2, Ty::Word) => Val::W(3.min(top)),
+                (2, Ty::Field) => Val::F(Fp::new(3)),
+                (2, Ty::Index) => Val::W(1),
+                (3, Ty::Field) => Val::F(Fp::new(200)),
+                (3, _) => Val::W(0),
+                (_, Ty::Word) => Val::W(if *b == 0 { 0 } else { mix(&mut st) >> (64 - b) }),
+                (_, Ty::Field) => Val::F(Fp::new(mix(&mut st) & 0xf)),
+                (_, Ty::Index) => Val::W(mix(&mut st) & 1),
+            }
         })
         .collect()
 }
@@ -152,8 +168,8 @@ fn hint_table_fills_the_honest_witness() {
     for (name, r, spec) in pinned_regions().unwrap() {
         let p = pinned_region(&r, &spec).unwrap();
         let mut filled = 0;
-        for seed in 0..24u64 {
-            let ins = sample(&r, &spec, seed.wrapping_mul(0x1234_5678_9abc_def1) ^ name.len() as u64);
+        for seed in 0..28u64 {
+            let ins = sample(&r, &spec, seed);
             let Ok(rust) = region_witness(&r, &spec, &ins) else { continue };
             let lean = fill_witness(p, &ins).unwrap_or_else(|e| panic!("{name}: {e:?}"));
             assert_eq!(lean, rust, "{name}: hint-filled witness differs from the Rust prover's");
@@ -164,6 +180,15 @@ fn hint_table_fills_the_honest_witness() {
             filled += 1;
         }
         assert!(filled >= 4, "{name}: only {filled} sample inputs have an honest witness");
+    }
+    // The boundary vectors that must have an honest witness: equal operands of the comparisons,
+    // and the untaken arm's overflow.
+    let regions = pinned_regions().unwrap();
+    for (name, seed) in [("cmp_shift", 2), ("cmp_shift", 1), ("gated_sub", 2), ("gamma_width", 3), ("divrem", 1)] {
+        let (_, r, spec) = regions.iter().find(|(n, _, _)| n == name).unwrap();
+        let ins = sample(r, spec, seed);
+        let rust = region_witness(r, spec, &ins).unwrap_or_else(|e| panic!("{name}/{seed}: {e:?}"));
+        assert_eq!(fill_witness(pinned_region(r, spec).unwrap(), &ins).unwrap(), rust, "{name}/{seed}");
     }
 }
 

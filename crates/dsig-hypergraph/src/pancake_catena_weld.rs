@@ -2973,8 +2973,17 @@ pub fn fill_witness(p: &PinnedRegionCircuit, inputs: &[Val]) -> Result<Vec<Fp>, 
     };
     let mut next = 0;
     for e in 0..=g.ops.len() {
-        let first_target = if e < g.ops.len() { g.targets(e).first().copied().unwrap_or(u32::MAX) } else { u32::MAX };
-        while next < p.hints.len() && p.hints[next].0 < first_target {
+        // The hints of witnesses created before this edge: those below its first target, or, for
+        // an edge without targets, those it reads.
+        let bound = if e < g.ops.len() {
+            match g.targets(e).first() {
+                Some(t) => *t,
+                None => g.sources(e).iter().max().map_or(0, |w| w + 1),
+            }
+        } else {
+            u32::MAX
+        };
+        while next < p.hints.len() && p.hints[next].0 < bound {
             let (w, h) = &p.hints[next];
             vals[*w as usize] = Some(hint(h, &vals).ok_or_else(|| bad("reads an unknown wire or is malformed"))?);
             next += 1;
