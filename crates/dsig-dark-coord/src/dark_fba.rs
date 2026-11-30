@@ -205,6 +205,61 @@ pub(crate) fn field_value(c: &mut impl Physical, parts: [Fp; 3]) -> W {
     s
 }
 
+/// Independent one-hot sketches per slot. A cell vector with two nonzero cells passes one
+/// sketch with probability at most `3 / p` (see [`one_hot_sketches_vanish`]).
+const SKETCHES: usize = 3;
+type FpW = Shares<Fp>;
+
+/// Public challenge rows `r_j ∈ Fp^CELLS`, expanded from jointly drawn coins revealed after
+/// the admission root is fixed. Every role derives the same rows.
+fn sketch_rows<C: Physical>(c: &mut C, root: &Digest) -> Result<[[Fp; CELLS]; SKETCHES], Error> {
+    let coins: Vec<FpW> = (0..4).map(|_| c.coin_fp()).collect();
+    let opened = c.reveal_fp_vec(&coins);
+    c.status()?;
+    let mut data = b"dark-fba/one-hot-sketch/v1".to_vec();
+    data.extend(root);
+    for v in opened {
+        data.extend(v.to_bytes());
+    }
+    let mut seed = [0; 32];
+    seed.copy_from_slice(&hash_leaf(&data)[..32]);
+    let mut rng = XofRng::from_seed(seed);
+    Ok(array::from_fn(|_| array::from_fn(|_| rng.fp())))
+}
+
+/// Shares of `Σ_k w(k) x_k` over a slot's replicated cell vector; absent components are zero.
+fn moment(parts: [Option<&[Fp; CELLS]>; 3], w: impl Fn(usize) -> Fp) -> FpW {
+    Shares(parts.map(|x| x.map_or(Fp::ZERO, |x| (0..CELLS).map(|k| w(k) * x[k]).sum())))
+}
+
+/// Opens `ρ (s_j^2 - z t_j)` for every slot and sketch, with `z = Σ x_k`, `s_j = Σ r_jk x_k`,
+/// `t_j = Σ r_jk^2 x_k` and a fresh shared `ρ`, and reports whether all vanish.
+///
+/// `s_j^2 - z t_j = -Σ_{a<b} x_a x_b (r_ja - r_jb)^2`: identically zero when `x` has at most
+/// one nonzero cell, and otherwise a nonzero quadratic in `r_j` (its `r_ja r_jb` coefficient is
+/// `2 x_a x_b`), which vanishes at a uniform `r_j` with probability at most `2 / p`. The mask
+/// adds `1 / p`. Honest slots open zeros; a failing slot opens a uniform value.
+fn one_hot_sketches_vanish<C: Physical>(
+    c: &mut C,
+    slots: &[(FpW, [(FpW, FpW); SKETCHES])],
+) -> Result<bool, Error> {
+    let mut lhs = Vec::with_capacity(2 * SKETCHES * slots.len());
+    let mut rhs = Vec::with_capacity(lhs.capacity());
+    for (z, sketch) in slots {
+        for (s, t) in sketch {
+            lhs.extend([*s, *z]);
+            rhs.extend([*s, *t]);
+        }
+    }
+    let prods = c.mul_fp_vec(&lhs, &rhs);
+    let errs: Vec<FpW> = prods.chunks_exact(2).map(|p| poseidon2::sub_fp(p[0], p[1])).collect();
+    let masks: Vec<FpW> = errs.iter().map(|_| c.coin_fp()).collect();
+    let masked = c.mul_fp_vec(&errs, &masks);
+    let opened = c.reveal_fp_vec(&masked);
+    c.status()?;
+    Ok(opened.into_iter().all(|v| v == Fp::ZERO))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Outcome {
     pub tick: u8,
@@ -251,7 +306,7 @@ pub fn evaluate(
     parties: [&Custodian; 3],
     rng: &mut XofRng,
 ) -> Result<Candidate, Error> {
-    evaluate_inner(epoch, parties.map(Some), &mut Replicated::new(rng))
+    evaluate_inner(epoch, parties.map(Some), &mut Replicated::new(rng), Admit::Full)
 }
 
 pub fn evaluate_role<L: Channels>(
@@ -270,14 +325,28 @@ pub fn evaluate_role<L: Channels>(
     domain.extend(proof::to_words(&own.root));
     domain.extend(proof::to_words(&adjacent.root));
     role.agree(&domain)?;
-    evaluate_inner(epoch, views, role)
+    evaluate_inner(epoch, views, role, Admit::Full)
+}
+
+/// Which admission checks run. Only [`Admit::Full`] is reachable outside the tests; the
+/// weakened modes exist so the teeth can show what each dropped check would let through.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Admit {
+    Full,
+    #[cfg(test)]
+    WithoutSketch,
+    #[cfg(test)]
+    WithoutFirstMoment,
 }
 
 fn evaluate_inner<C: Physical>(
     epoch: Epoch,
     parties: [Option<&Custodian>; 3],
     c: &mut C,
+    admit: Admit,
 ) -> Result<Candidate, Error> {
+    #[cfg(not(test))]
+    let Admit::Full = admit;
     let first = parties.iter().flatten().next().ok_or(Error::Shape)?;
     let n = first.rows.len();
     if n == 0
@@ -290,8 +359,12 @@ fn evaluate_inner<C: Physical>(
         return Err(Error::Shape);
     }
     let start = c.count();
-    // Private admission is a separate communicating phase. Check every received cell
-    // against the salted compact order before reconstructing any economic output.
+    // Private admission is a separate communicating phase. Each slot's cell vector `x` must be
+    // `qty e_index` for its sealed word. The challenge rows are drawn after the admission log
+    // is closed, so no trader's cells depend on them.
+    let rows = sketch_rows(c, &first.root)?;
+    let squares = rows.map(|r| r.map(|v| v * v));
+    let mut sketches = Vec::with_capacity(n);
     let mut seal_items = Vec::with_capacity(n);
     let mut bad = W::default();
     for slot in 0..n {
@@ -315,17 +388,32 @@ fn evaluate_inner<C: Physical>(
         let extra = c.select(pad, row[0], W::default());
         bad = c.or(bad, extra);
         let index = tick.xor(buy.shl(6));
-        for k in 0..CELLS {
-            let parts = array::from_fn(|i| parties[i].map_or(Fp::ZERO, |p| p.admitted[slot].1[k]));
-            let actual = field_value(c, parts);
-            let present = c.eq(index, W::public(k as u64));
-            let expected = c.select(present, qty, W::default());
-            bad = c.or(bad, expected.xor(actual));
+        let cells = |i: usize| parties[i].map(|p| &*p.admitted[slot].1);
+        let parts: [Option<&[Fp; CELLS]>; 3] = array::from_fn(cells);
+        // The moments bind the support to the sealed word: `Σ x = qty`, `Σ k x_k = qty index`.
+        let total = field_value(c, moment(parts, |_| Fp::ONE).0);
+        let at = field_value(c, moment(parts, |k| Fp::new(k as u64)).0);
+        bad = c.or(bad, total.xor(qty));
+        let mut weighted = W::default();
+        for b in 0..7 {
+            let term = c.select(index.shr(b).mask(1), qty.shl(b), W::default());
+            weighted = c.add(weighted, term);
         }
+        #[cfg(test)]
+        let weighted = if admit == Admit::WithoutFirstMoment { at } else { weighted };
+        bad = c.or(bad, at.xor(weighted));
+        let sketch = array::from_fn(|j| {
+            (moment(parts, |k| rows[j][k]), moment(parts, |k| squares[j][k]))
+        });
+        sketches.push((moment(parts, |_| Fp::ONE), sketch));
     }
     let seals_ok = poseidon2::check_seals_mpc(c, WORDS, &seal_items);
     let valid = c.eq(bad, W::default());
-    if !seals_ok || c.reveal(valid) != 1 {
+    #[cfg(test)]
+    if admit == Admit::WithoutSketch {
+        sketches.clear();
+    }
+    if !seals_ok || c.reveal(valid) != 1 || !one_hot_sketches_vanish(c, &sketches)? {
         return Err(Error::Admission);
     }
     let admission_gates = c.count() - start;
@@ -988,6 +1076,95 @@ mod tests {
             evaluate([7, 9], p.each_ref(), &mut rng),
             Err(Error::Admission)
         ));
+    }
+    /// A book whose slot 0 is the sealed buy `(tick 5, qty 4)` but carries the cell vector
+    /// `cells` (plain values, re-shared and re-committed by the trader), next to an honest sell
+    /// of 3 at tick 5.
+    fn book_with_cells(cells: &[(usize, u64)], rng: &mut XofRng) -> [Custodian; 3] {
+        let mut p: [Custodian; 3] = array::from_fn(|i| Custodian::new(i).unwrap());
+        let (mut m, mut packets, _) =
+            submit([7, 9], 0, Order { buy: true, tick: 5, quantity: 4 }, rng).unwrap();
+        for k in 0..CELLS {
+            let v = cells.iter().find(|c| c.0 == k).map_or(Fp::ZERO, |c| Fp::new(c.1));
+            packets[2].cells[k] = v - packets[0].cells[k] - packets[1].cells[k];
+        }
+        m.packets[2] = packet_hash([7, 9], 0, 2, &packets[2]);
+        for (c, s) in p.iter_mut().zip(packets) {
+            c.ingest([7, 9], &m, s).unwrap();
+        }
+        let (m, packets, _) = submit([7, 9], 1, Order { buy: false, tick: 5, quantity: 3 }, rng).unwrap();
+        for (c, s) in p.iter_mut().zip(packets) {
+            c.ingest([7, 9], &m, s).unwrap();
+        }
+        p
+    }
+    const BUY5: usize = K + 5;
+    /// Tooth of the one-hot sketch: the sealed buy of 4 at tick 5 split into 2 at tick 4 and 2
+    /// at tick 6 has the sealed order's moments (`Σ x = 4`, `Σ k x_k = 4 (64 + 5)`), so the
+    /// moment checks alone admit it, and the crossing then runs on a demand curve that is not
+    /// the sealed book's: against a sell of 3 at tick 5 only 2 lots bid at tick 5, so it clears
+    /// volume 2 where the sealed book clears 3. The full admission refuses it.
+    #[test]
+    fn split_order_passes_the_moments_and_fails_the_sketch() {
+        let mut rng = XofRng::from_seed([41; 32]);
+        let honest = book_with_cells(&[(BUY5, 4)], &mut rng);
+        let cand = evaluate([7, 9], honest.each_ref(), &mut rng).unwrap();
+        assert_eq!(cand.public.outcome, Outcome { tick: 5, volume: 3 });
+        let split = book_with_cells(&[(BUY5 - 1, 2), (BUY5 + 1, 2)], &mut rng);
+        assert!(matches!(evaluate([7, 9], split.each_ref(), &mut rng), Err(Error::Admission)));
+        let weak = evaluate_inner([7, 9], split.each_ref().map(Some), &mut Replicated::new(&mut rng), Admit::WithoutSketch)
+            .unwrap();
+        assert_eq!(weak.public.outcome, Outcome { tick: 5, volume: 2 });
+    }
+    /// Tooth of the first moment: a one-hot vector at the wrong tick (the sealed buy of 4 at
+    /// tick 5 placed at tick 6) passes the sketch and the total, and the full admission refuses
+    /// it; without the first-moment check it is admitted.
+    #[test]
+    fn shifted_order_fails_the_first_moment() {
+        let mut rng = XofRng::from_seed([42; 32]);
+        let shifted = book_with_cells(&[(BUY5 + 1, 4)], &mut rng);
+        assert!(matches!(evaluate([7, 9], shifted.each_ref(), &mut rng), Err(Error::Admission)));
+        let mut c = Replicated::new(&mut rng);
+        assert!(evaluate_inner([7, 9], shifted.each_ref().map(Some), &mut c, Admit::WithoutFirstMoment).is_ok());
+    }
+    /// The total binds the quantity: one-hot at the right tick with 3 or `p - 4` lots (the
+    /// negated quantity) instead of 4, and the all-zero vector, are refused.
+    #[test]
+    fn wrong_quantity_and_empty_vector_fail_admission() {
+        let mut rng = XofRng::from_seed([43; 32]);
+        for cells in [vec![(BUY5, 3)], vec![(BUY5, P - 4)], vec![]] {
+            let book = book_with_cells(&cells, &mut rng);
+            assert!(matches!(evaluate([7, 9], book.each_ref(), &mut rng), Err(Error::Admission)), "{cells:?}");
+        }
+    }
+    /// The sketch on its own: zero on every one-hot vector and on zero, nonzero on each
+    /// two-cell vector tried, including two cells whose values cancel in the total.
+    #[test]
+    fn one_hot_sketch_separates_support_sizes() {
+        let mut rng = XofRng::from_seed([44; 32]);
+        let mut c = Replicated::new(&mut rng);
+        let rows = sketch_rows(&mut c, &[3; 50]).unwrap();
+        let squares = rows.map(|r| r.map(|v| v * v));
+        let slot = |cells: &[(usize, Fp)], rng: &mut XofRng| {
+            let mut x = [[Fp::ZERO; CELLS]; 3];
+            for k in 0..CELLS {
+                let v = cells.iter().find(|c| c.0 == k).map_or(Fp::ZERO, |c| c.1);
+                let (a, b) = (rng.fp(), rng.fp());
+                (x[0][k], x[1][k], x[2][k]) = (a, b, v - a - b);
+            }
+            let parts = [Some(&x[0]), Some(&x[1]), Some(&x[2])];
+            let sk = array::from_fn(|j| (moment(parts, |k| rows[j][k]), moment(parts, |k| squares[j][k])));
+            (moment(parts, |_| Fp::ONE), sk)
+        };
+        let one = Fp::ONE;
+        for cells in [vec![], vec![(0, one)], vec![(127, Fp::new(65535))], vec![(9, -one)]] {
+            let s = slot(&cells, &mut rng);
+            assert!(one_hot_sketches_vanish(&mut c, &[s]).unwrap(), "{cells:?}");
+        }
+        for cells in [vec![(0, one), (1, one)], vec![(3, one), (90, -one)], vec![(0, one), (64, one), (127, one)]] {
+            let s = slot(&cells, &mut rng);
+            assert!(!one_hot_sketches_vanish(&mut c, &[s]).unwrap(), "{cells:?}");
+        }
     }
     #[test]
     fn tamper_fails_local_admission() {
