@@ -20,6 +20,7 @@ pub mod spline3pc;
 pub mod spline64;
 pub mod tables;
 pub mod turboshake;
+pub mod vdpf2;
 pub mod vec_spline3pc;
 pub mod wrapfree_lut;
 

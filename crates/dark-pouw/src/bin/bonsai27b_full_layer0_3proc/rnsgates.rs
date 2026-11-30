@@ -72,7 +72,7 @@ fn check_words(v: &[u64], bound: u64, what: &str) {
 }
 
 /// [`check_words`] for a message laid out as consecutive runs of `(length, plane bound)`.
-fn check_layout(v: &[u64], runs: &[(usize, u64)], what: &str) {
+pub(super) fn check_layout(v: &[u64], runs: &[(usize, u64)], what: &str) {
     assert_eq!(v.len(), runs.iter().map(|r| r.0).sum::<usize>(), "malformed {what}: length {}", v.len());
     let mut at = 0;
     for &(k, b) in runs {
@@ -101,7 +101,7 @@ pub(super) fn plane_q_key_part(pair: &[[u8; 32]; 3], id: usize, i: usize) -> u64
 
 impl Party {
     /// This custodian's half of plane `q`'s pair key for dealer `d` (as [`Party::kp`]).
-    fn kp_q(&self, d: usize) -> u64 {
+    pub(super) fn kp_q(&self, d: usize) -> u64 {
         let (a, b) = ((d + 1) % 3, (d + 2) % 3);
         if self.id == a {
             m61_add(self.dk_q[d], self.dk_q[b])
@@ -112,7 +112,7 @@ impl Party {
     }
 
     /// [`Party::record`] for plane `q`: the MAC residual `m - k w` modulo `m61`, then the opened values.
-    fn record_q(&mut self, d: usize, w: &[u64], mw: &[u64]) {
+    pub(super) fn record_q(&mut self, d: usize, w: &[u64], mw: &[u64]) {
         assert_eq!(w.len(), mw.len());
         self.mac_checked += w.len() as u64;
         if !self.checks.mac {
@@ -188,7 +188,7 @@ impl Party {
     /// evaluator's extra words as received (the caller adds its own and binds the sum by a later relation, as
     /// `open_masked`'s extra; they are not MAC-checked). `extra_planes` gives the plane of each run of extra words, so
     /// received words are checked to be reduced.
-    fn open2_ex(&mut self, d: usize, x: &Au2, extra: &[u64], extra_planes: &[(usize, u64)]) -> (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>) {
+    pub(super) fn open2_ex(&mut self, d: usize, x: &Au2, extra: &[u64], extra_planes: &[(usize, u64)]) -> (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>) {
         let n = x.len();
         let (a, b) = ((d + 1) % 3, (d + 2) % 3);
         let me = self.id;
@@ -388,15 +388,15 @@ struct Powers {
 }
 
 impl Party {
-    fn dkf<F: Fld>(&self, i: usize) -> u64 {
+    pub(super) fn dkf<F: Fld>(&self, i: usize) -> u64 {
         if F::TAG == "p" { self.dk[i] } else { self.dk_q[i] }
     }
 
-    fn kpf<F: Fld>(&self, d: usize) -> u64 {
+    pub(super) fn kpf<F: Fld>(&self, d: usize) -> u64 {
         if F::TAG == "p" { self.kp(d) } else { self.kp_q(d) }
     }
 
-    fn record_test_f<F: Fld>(&mut self, d: usize, mw: &[u64]) {
+    pub(super) fn record_test_f<F: Fld>(&mut self, d: usize, mw: &[u64]) {
         let (a, b) = ((d + 1) % 3, (d + 2) % 3);
         let other = if self.id == a { b } else { a };
         let neg = self.id == b;
