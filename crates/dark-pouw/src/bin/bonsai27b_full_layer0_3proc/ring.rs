@@ -51,9 +51,7 @@ pub trait Arith: Sized + 'static {
 }
 
 /// One plane: a prime field of 61-bit words.
-pub trait Plane: Arith<E = u64> {
-    const MODULUS: u64;
-}
+pub trait Plane: Arith<E = u64> {}
 
 /// `F_p61`, `p61 = 2^61 - 2^54 + 1`.
 pub struct Fp61;
@@ -96,7 +94,6 @@ impl Arith for Fp61 {
 }
 
 impl Plane for Fp61 {
-    const MODULUS: u64 = P61;
 }
 
 impl Arith for Fm61 {
@@ -133,7 +130,6 @@ impl Arith for Fm61 {
 }
 
 impl Plane for Fm61 {
-    const MODULUS: u64 = M61;
 }
 
 impl Arith for Zm {
@@ -328,10 +324,6 @@ impl<R: Arith> Aw<R> {
     }
     pub fn neg(&self) -> Self {
         Self { v: R::vneg(&self.v), m: R::vneg(&self.m) }
-    }
-    /// Every element times the public `c`.
-    pub fn scale(&self, c: R::E) -> Self {
-        Self { v: self.v.iter().map(|&x| R::mul(x, c)).collect(), m: self.m.iter().map(|&x| R::mul(x, c)).collect() }
     }
     pub fn extend(&mut self, o: &Self) {
         self.v.extend_from_slice(&o.v);

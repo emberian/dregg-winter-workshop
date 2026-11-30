@@ -10,7 +10,6 @@
 //! and MAC check is one per plane under that plane's key.
 
 use super::ring::{Arith, Aw, Ring, Zm};
-use super::rnsgates::Au2;
 use super::*;
 
 /// `Delta` terms below are elements of the wire ring `R`; `E<R>` is its element type.
@@ -949,7 +948,7 @@ impl Party {
     /// the remainder sum `R in [-3 D / 2, 3 D / 2)` (three pairs, `rnsgates`), so `w in [0, 2^k)` gives
     /// `w + D + R + D / 2 in [0, 2^k + 3 D)` and `y in {0, ..., 2^j + 2}`. Soundness: `y` is one integer in both planes
     /// (built from public and pair-known integers) of size below `2^93` (`s >= 28`), and an integer that is `i` mod `p61`
-    /// and `i' != i` mod `m61`, `|i - i'| <= 2^j + 2`, has size at least `2^119` (test
+    /// and `i' != i` mod `m61`, `i, i' <= 2^j + 2`, has size above `2^115` (test
     /// `split_range_check_crt_gap_covers_its_roots`), so passing both planes forces `y in {0, ..., 2^j + 2}`, i.e.
     /// `0 <= w + D + R + D / 2 < (2^j + 3) D`, so `w > -3 D` and `w < 2^k + 3 D`.
     pub fn range_check_rns_split(&mut self, w: &Aw<Zm>, k: u32, j: u32) {
@@ -961,11 +960,6 @@ impl Party {
         let roots: Vec<i64> = (0..=(1i64 << j) + 2).collect();
         self.poly_check2(&y, &roots, (d1 + 2) % 3, "range_tuple2", true);
         self.range_checked += w.len() as u64;
-    }
-
-    /// Convenience: a two-plane wire in rnsgates' layout.
-    pub fn au2_of(x: &Aw<Zm>) -> Au2 {
-        x.to_au2()
     }
 }
 
@@ -1394,20 +1388,24 @@ mod tests {
     }
 
     /// An integer that is `i` mod `p61` and `i' != i` mod `m61`, `i, i' in {0, ..., 10}` (the roots of
-    /// `range_check_rns_split` for every `j <= 3`), has centered size at least `2^119`: far above the `2^93` bound on
-    /// the truncation output, so passing both planes' root checks forces one integer root.
+    /// `range_check_rns_split` for every `j <= 3`), has centered size above `2^115` (the smallest gap is at
+    /// `i' - i = +-7`, `2^115.99`): far above the `2^93` bound on the truncation output, so passing both planes' root
+    /// checks forces one integer root.
     #[test]
     fn split_range_check_crt_gap_covers_its_roots() {
         let pinv = p61_inv_mod_m61();
+        let mut min = u128::MAX;
         for i in 0..=10i128 {
             for i2 in 0..=10i128 {
                 if i == i2 {
                     continue;
                 }
                 let v = crt_centered(fp_from_i128(i), dark_nonlin::rns_trunc::m61_from_i128(i2), pinv);
-                assert!(v.unsigned_abs() >= 1u128 << 119, "({i}, {i2}) lifts to {v}");
+                min = min.min(v.unsigned_abs());
             }
         }
+        assert!(min > 1u128 << 115, "smallest CRT gap 2^{:.2}", (min as f64).log2());
+        assert!(min < 1u128 << 116, "the gap at +-7 moved: 2^{:.2}", (min as f64).log2());
         let _ = M61;
     }
 
