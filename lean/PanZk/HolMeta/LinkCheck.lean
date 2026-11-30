@@ -433,22 +433,65 @@ theorem valArts_sound {L : List (OTName × Term)} (hwf : EnvWF [] L) :
       · cases h
     · cases h
 
+/-- Every entry of `L` is a constant definition some export records. -/
+def recordedB (L : List (OTName × Term)) (rs : List Report) : Bool :=
+  L.all fun e => rs.any fun r => r.exports.any fun th => th.defs.any fun d =>
+    match d with
+    | .cdef n rhs => n == e.1 && tmBeq e.2 (forgetC (eraseTm rhs))
+    | .tdef .. => false
+
 /-- Validate a definition list against checked articles. -/
 def linkValidate (L : List (OTName × Term)) (rs : List Report) : Option (List Ax) :=
-  if envOkB L then valArts L [] rs else none
+  if envOkB L && recordedB L rs then valArts L [] rs else none
+
+theorem envOf_mem : {L : List (OTName × Term)} → {c : OTName} → {r : Term} →
+    envOf L c = some r → ∃ F, (c, F) ∈ L
+  | [], _, _, h => by cases h
+  | (c', F') :: rest, c, r, h => by
+    simp only [envOf] at h
+    split at h
+    · rename_i he
+      exact ⟨F', he ▸ List.mem_cons_self⟩
+    · obtain ⟨F, hm⟩ := envOf_mem h
+      exact ⟨F, List.mem_cons_of_mem _ hm⟩
+
+theorem valArts_defs {L : List (OTName × Term)} :
+    ∀ (prev : List Thm) (rs : List Report) (U : List Ax), valArts L prev rs = some U →
+      ∀ r, r ∈ rs → ∀ th, th ∈ r.exports → ∀ d, d ∈ th.defs → defOkB L d = true
+  | _, [], _, _ => fun _ h => absurd h List.not_mem_nil
+  | prev, r :: rs, U, h => by
+    simp only [valArts] at h
+    split at h
+    · rename_i hall
+      split at h
+      · rename_i u hu
+        intro r' hr' th hth d hd
+        rcases List.mem_cons.mp hr' with rfl | hr'
+        · simp only [List.all_eq_true] at hall
+          exact hall th hth d hd
+        · exact valArts_defs _ rs u hu r' hr' th hth d hd
+      · cases h
+    · cases h
 
 /-- The linking theorem for validated articles. Every export of every
 article, relabeled by the environment of `L`, holds in the model of
 definitions at every type instance and under every valuation, given that
-the axioms the validator reports open do. -/
+the returned axioms, relabeled the same way, do. And the environment names
+only constants some export defines, each with the relabeled right-hand
+side recorded there: an imported constant is read as the definition its
+ancestor gave it. -/
 theorem linked_validated {arts : List (String × Report)}
     (hchk : ∀ p, p ∈ arts → checkText p.1 = .ok p.2) {L : List (OTName × Term)} {U : List Ax}
     (hv : linkValidate L (arts.map Prod.snd) = some U) (B : DBase) (V : NeVar)
     (hOpen : Sat (U.map (relSeq (envOf L) ∘ axSeq)) (tdModel B V)) :
-    ∀ p, p ∈ arts → ∀ th, th ∈ p.2.exports → Sat [relThm (envOf L) th] (tdModel B V) := by
+    (∀ p, p ∈ arts → ∀ th, th ∈ p.2.exports → Sat [relThm (envOf L) th] (tdModel B V)) ∧
+    (∀ c r, envOf L c = some r → ∃ p, p ∈ arts ∧ ∃ th, th ∈ p.2.exports ∧
+      ∃ rhs, DefTag.cdef c rhs ∈ th.defs ∧ r = relTm (envOf L) (eraseTm rhs)) := by
   simp only [linkValidate] at hv
   split at hv
   · rename_i hok
+    simp only [Bool.and_eq_true] at hok
+    obtain ⟨hok, hrec⟩ := hok
     simp only [envOkB, Bool.and_eq_true, Bool.not_eq_true', List.any_eq_false,
       List.all_eq_true] at hok
     have hwf := envWFB_sound hok.1.1
@@ -457,8 +500,24 @@ theorem linked_validated {arts : List (String × Report)}
     have hq : envOf L eqName = none := envOf_none fun hm => by
       obtain ⟨e, he, hee⟩ := List.mem_map.mp hm
       exact absurd (by simp [hee]) (hok.2 e he)
-    exact linked_sat hEr hq B V hOpen arts [] hchk (fun _ h => absurd h List.not_mem_nil)
-      (valArts_sound hwf [] _ U hv _ fun a ha => List.mem_map_of_mem ha)
+    refine ⟨linked_sat hEr hq B V hOpen arts [] hchk (fun _ h => absurd h List.not_mem_nil)
+      (valArts_sound hwf [] _ U hv _ fun a ha => List.mem_map_of_mem ha), ?_⟩
+    intro c r hc
+    obtain ⟨F, hm⟩ := envOf_mem hc
+    have he := envOf_entry hwf c F hm
+    rw [hc, Option.some.injEq] at he
+    simp only [recordedB, List.all_eq_true, List.any_eq_true] at hrec
+    obtain ⟨r', hr', th, hth, d, hd, hdm⟩ := hrec (c, F) hm
+    obtain ⟨p, hp, rfl⟩ := List.mem_map.mp hr'
+    cases d with
+    | tdef => simp at hdm
+    | cdef n rhs =>
+      simp only [Bool.and_eq_true, beq_iff_eq] at hdm
+      obtain ⟨rfl, hF⟩ := hdm
+      have hok' := valArts_defs [] _ U hv p.2 (List.mem_map_of_mem hp) th hth _ hd
+      simp only [defOkB, Bool.and_eq_true] at hok'
+      refine ⟨p, hp, th, hth, rhs, hd, ?_⟩
+      rw [he, tmBeq_eq F _ hF, forgetC_idem, relTm_forgetC _ _ (topDefB_sound hok'.1)]
   · cases hv
 
 end PanZk.HolMeta
