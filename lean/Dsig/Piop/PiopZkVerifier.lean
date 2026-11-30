@@ -162,7 +162,7 @@ def mOf (d : CanonicalDescriptor) (ti : Nat) : Nat := (d.tables.getD ti ⟨"", 0
 /-- `xs` cut into consecutive runs of `K` (the last one shorter); `K = 0` is read as `1`
 (Rust refuses it before any proof is made or read). -/
 def groupsOf {α : Type} (K : Nat) (xs : List α) : List (List α) :=
-  if h : xs.length ≤ max K 1 then (if xs.isEmpty then [] else [xs])
+  if _h : xs.length ≤ max K 1 then (if xs.isEmpty then [] else [xs])
   else xs.take (max K 1) :: groupsOf K (xs.drop (max K 1))
 termination_by xs.length
 decreasing_by simp only [List.length_drop]; omega

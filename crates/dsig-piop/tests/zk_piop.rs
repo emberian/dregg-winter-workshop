@@ -7,6 +7,7 @@ use common::*;
 use dsig_field::fp::P;
 use dsig_field::rng::XofRng;
 use dsig_field::{Ext5, Fp, Transcript};
+use dsig_piop::zk::{PSI_GROUP, prove_zk_grouped, verify_zk_closed_grouped};
 use dsig_piop::{IdealOracle, prove, prove_zk, verify_zk_closed};
 
 const BINS: usize = 16;
@@ -151,14 +152,20 @@ fn distinct_witnesses_for_same_public_statement_produce_indistinguishable_unifor
 /// proof carries; one that changes them must say why and re-pin. Re-pinned when every committed
 /// table and the Libra masks moved into one batched commitment and opening, and (`detvpa_json`
 /// only: the box descriptor has one table size, so its `psi` layout did not move) when each `psi`
-/// limb column became a block at its own table's size, and when every committed column became its
-/// own block of the batch.
-#[test]
-fn seeded_proof_bytes_are_pinned() {
+/// limb column became a block at its own table's size, when every committed column became its
+/// own block of the batch, and when the public entry points moved to one `psi` per group of
+/// `PSI_GROUP = 4` bus terms (the digests of one `psi` per term are pinned by
+/// `group_of_one_reproduces_the_per_term_proof_bytes`).
+fn seeded_digests(k: usize) -> [String; 2] {
     let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
     let digest = |w: &dsig_piop::Witness<'_>, seed: u8| {
-        let (proof, _) = prove_zk(w, &mut XofRng::from_seed([seed; 32]), &mut Transcript::new(PROTOCOL)).unwrap();
-        verify_zk_closed(&w.public_inputs(), &proof, &mut Transcript::new(PROTOCOL)).expect("honest proof verifies");
+        let (proof, _) = prove_zk_grouped(w, k, &mut XofRng::from_seed([seed; 32]), &mut Transcript::new(PROTOCOL)).unwrap();
+        verify_zk_closed_grouped(&w.public_inputs(), &proof, k, &mut Transcript::new(PROTOCOL)).expect("honest proof verifies");
+        if k == PSI_GROUP {
+            let (same, _) = prove_zk(w, &mut XofRng::from_seed([seed; 32]), &mut Transcript::new(PROTOCOL)).unwrap();
+            assert_eq!(same.to_bytes(), proof.to_bytes(), "prove_zk is the default group size");
+            verify_zk_closed(&w.public_inputs(), &proof, &mut Transcript::new(PROTOCOL)).expect("honest proof verifies");
+        }
         hex(&dsig_field::keccak::keccak256(&proof.to_bytes()))
     };
     let desc = load(KRIPKE_BOX_CBOR, KRIPKE_BOX_PIN);
@@ -167,9 +174,26 @@ fn seeded_proof_bytes_are_pinned() {
         digest(&box_witness(&desc, &BOX_EDGES, &[0, 4, 9]), 11),
         digest(&detvpa_witness(&vpa, r#"{"a":"secret"}"#, 6..12), 12),
     ];
-    println!("seeded proof digests: {got:?}");
+    println!("seeded proof digests at k = {k}: {got:?}");
+    got
+}
+
+#[test]
+fn seeded_proof_bytes_are_pinned() {
     assert_eq!(
-        got,
+        seeded_digests(PSI_GROUP),
+        [
+            "3f267cdce774fa2453f36857db275f51549bff4f6b6464f3812eab5375db6c4e",
+            "1b1a0f4086b54fcd983e6747475fb13ba5547a0944b371b775a280060ff547af",
+        ]
+    );
+}
+
+/// One bus term per `psi` is the protocol before groups: the same bytes as it pinned.
+#[test]
+fn group_of_one_reproduces_the_per_term_proof_bytes() {
+    assert_eq!(
+        seeded_digests(1),
         [
             "d85e8c425aef8f24038606cb7e972bfc6ea2d542a5c67c00bffe6b7dbe266a5f",
             "8e44791cd63cc409d3debfc83aaac64d4ffb03f1f6da898fbce4d4a44d31d38b",

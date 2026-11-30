@@ -188,20 +188,18 @@ group's terms `(lambda^bus, leaf)`. -/
 
 section Model
 
-variable {F : Type} [LawfulField F] [DecidableEq F] (ι : Fp61 → F) (d : CanonicalDescriptor)
+variable {F : Type} [LawfulField F] (ι : Fp61 → F) (d : CanonicalDescriptor)
   (lp : List F) (alpha : F) (bp : List F) (env : String → F)
 
 /-- Term `(b, k)` as `(w, n, d)`: its bus weight and its leaf. -/
 def termTriple (bk : Nat × Nat) : F × F × F := (lp.getD bk.1 zero, leaf ι (termAt d bk) alpha bp env)
 
-omit [DecidableEq F] in
 theorem groupDen_eq (g : List (Nat × Nat)) :
     groupDen ι d alpha bp env g = denOf (g.map (termTriple ι d lp alpha bp env)) := by
   unfold groupDen
   rw [← one_mul (denOf _), ← foldl_mul_den, List.foldl_map]
   rfl
 
-omit [DecidableEq F] in
 theorem groupFrac_eq (g : List (Nat × Nat)) :
     groupFrac ι d lp alpha bp env g = (g.map (termTriple ι d lp alpha bp env)).foldl fracStep (zero, one) := by
   unfold groupFrac

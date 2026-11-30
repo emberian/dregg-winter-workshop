@@ -36,8 +36,10 @@
 //!    bound to the commitment by a single WHIR claim (see [`libra_claim`]).
 //! 3. **Zero-Leakage Cross-Table Fractional Sum**: After `(alpha, beta)` are drawn, the prover
 //!    commits blinded denominator inverses `psi_hat(x, z_0, z_1)` (`psi_hat(x, 0, 0) = q(x)^-1`,
-//!    random on `(z_0, z_1) != (0, 0)`), checks `(1 - z_0)(1 - z_1)(q * psi_hat - 1) = 0` per table
-//!    (enforcing both `q(x) != 0` and exact inversion), and runs **one** Libra-masked global
+//!    random on `(z_0, z_1) != (0, 0)`), one per group of at most [`PSI_GROUP`] bus terms of a
+//!    table, `q` the product of the group's denominators ([`PsiGroups`]), checks
+//!    `(1 - z_0)(1 - z_1)(q * psi_hat - 1) = 0` per table (enforcing both `q(x) != 0` and exact
+//!    inversion), and runs **one** Libra-masked global
 //!    sumcheck over `{0,1}^(n_max + 2)` across all fractional channels simultaneously, revealing
 //!    zero per-table sums and zero intermediate GKR tree layers.
 //! 4. **Second phase** (a descriptor with a [`crate::ir::SecondPhase`]): after the batch
@@ -620,7 +622,15 @@ impl BatchLayout {
 
 /// How many bus terms of one table share one committed blinded inverse in [`prove_zk`],
 /// [`commit_zk`] and the `verify_zk_*` entry points ([`PsiGroups`]).
-pub const PSI_GROUP: usize = 1;
+///
+/// `4` is the largest size whose inverse check keeps the masked round degree of one term per
+/// inverse (`3 + 4 = 7 = 2^3 - 1`); the channel's rounds go from degree `3` to `7`. Measured
+/// with `p256_bench` and `mldsa65_bench` (proof bytes, `k = 1 / 2 / 4 / 8`): `p256_ecdsa_a`
+/// 1904807 / 1743109 / 1463780 / 1555875, `p256_ecdsa` 1414247 / 1397553 / 1394143 / 1362431,
+/// `mldsa65_residue` 1800220 / 1760030 / 1883955 / 1848185. Whether the `psi` stack has the
+/// batch's variables (and so shares its opening, [`whir_plan`]) moves these by more than the
+/// sum-check degree: `mldsa65_residue` loses the shared opening at `k = 4`.
+pub const PSI_GROUP: usize = 4;
 
 /// The largest group size: the inverse check of a group of `k` terms has degree `k + 3`, and a
 /// Libra slot masks rounds of degree at most `2^LIMB_SLOT_VARS - 1`.
