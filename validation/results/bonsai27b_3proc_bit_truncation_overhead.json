@@ -1864,5 +1864,28 @@
     }
    ]
   }
- ]
+ ],
+ "mode_b_8_tokens": {
+  "what": "honest Mode B (out_proj outsourced, Freivalds-checked), 8 tokens, one run each, same binary",
+  "commit": "eccc275",
+  "box_load_average_before": [
+   5.32,
+   4.57,
+   7.15
+  ],
+  "bits": {
+   "wall_ms": 97055.4,
+   "cos_y_vs_f64_reference": 0.9999765,
+   "client_output_mac_ok": true,
+   "peer_bytes_sent_total": 19368309995,
+   "online_rounds_max_custodian": 1111
+  },
+  "dual": {
+   "wall_ms": 12692.4,
+   "cos_y_vs_f64_reference": 0.9999741,
+   "client_output_mac_ok": true,
+   "peer_bytes_sent_total": 1907277707,
+   "online_rounds_max_custodian": 1424
+  }
+ }
 }

@@ -61,8 +61,9 @@
 //! `w in [-2^(k - j) - 1, (2^j + 2) 2^(k - j) - 1)` for any field value `w` (`bit_range_sound`: the identity behind
 //! `bit_trunc_exact` holds for the integer `z' - U` congruent to `w + 1 + 2^58`, in or out of the domain). The range
 //! check's own aborts are therefore data-independent as well: on honest in-range values only a detected deviation
-//! aborts. (A range check on a value that is honestly out of range, such as an out-of-calibration input, aborts by
-//! design; that abort depends on the value, as intended.) Under `--trunc-dual`: `floor(w / 2^(k - j))` by the old construction, proven interval
+//! aborts. In the slack zone above the honest range (inside the proven interval) accepting depends on the value, and a
+//! corrupt truncation dealer can move the threshold within it through its mask (`range_check(w, 4)`: `u = 7` accepts
+//! `w = 15` and rejects `w = 16`, `u = 0` accepts both). Only data violating a calibrated precondition gets there. Under `--trunc-dual`: `floor(w / 2^(k - j))` by the old construction, proven interval
 //! `[-2^(k - j + 1), (2^j + 2) 2^(k - j))` (`range_check_sound`).
 
 use super::*;
@@ -1103,6 +1104,12 @@ mod tests {
         for (dual, what, b, r) in &rows {
             eprintln!("cost {}: {what}: {b:.0} bytes per element (three custodians), {r} online rounds (max custodian, incl. flush)", if *dual { "dual" } else { "bits" });
         }
+        // Regression bounds around the measured 9976 / 5056 (bits) and 649 / 392 (dual) bytes, 6 / 4 and 8 / 5 rounds.
+        let bound = [(false, "trunc_v", 10_500.0, 6), (false, "range_check", 5_400.0, 4), (true, "trunc_v", 700.0, 8), (true, "range_check", 420.0, 5)];
+        for ((dual, what, b, r), (bd, bw, bb, br)) in rows.iter().zip(bound) {
+            assert_eq!((*dual, *what), (bd, bw));
+            assert!(*b <= bb && *r <= br, "cost regression: {what} ({}) {b:.0} bytes, {r} rounds", if *dual { "dual" } else { "bits" });
+        }
     }
 
     #[test]
@@ -1164,18 +1171,23 @@ mod tests {
         // Valid masks a corrupt dealer may pick that an honest one (almost) never does: no abort, and the output stays in
         // the stated range. Low part 0 with top bit 1 drives the wrapped branch's `e = -1` case on multiples of 2^S
         // (`bit_floor_error`, `bit_floor_error_tight`); all ones is `u = 2^61 - 1 >= p`.
-        let xs_e = [X_HALF, X_ZERO, -X_ZERO, (1 << VB) - 1, -(1 << VB) + 1, -(1 << VB) + (1 << S)];
-        for (class, tag) in [("bit_lowzero", "new-lowzero"), ("bit_allones", "new-allones")] {
-            let r = run_trials(tag, Cfg { dual: false, range: true, bits: true, tamper: Some((class, 0)), vb: VB, s: S, half: false }, &xs_e, N / 3);
-            for (k, &x) in xs_e.iter().enumerate() {
-                assert_eq!(rate(&r[k]), 0.0, "{class}: a valid mask aborted (x = {x})");
-                let e = errs(&r[k], x);
-                assert!(e.iter().all(|&e| in_range(e, x)), "{class}: error out of range (x = {x}): {e:?}");
-                let neg = e.iter().filter(|&&e| e == -1).count();
-                eprintln!("tooth new {class}, x = {x}: 0 aborts, errors -1/0/1: {neg}/{}/{}", e.iter().filter(|&&e| e == 0).count(), e.iter().filter(|&&e| e == 1).count());
-                if class == "bit_lowzero" && x.rem_euclid(1 << S) == 0 {
-                    // The opening always wraps under this mask: e = -1 on every run.
-                    assert_eq!(neg, e.len(), "{class}: the e = -1 branch was not exercised (x = {x})");
+        // Both masks always wrap, so the error is a fixed function of `r = (x + half) mod 2^S` (`bit_floor_error` with
+        // `U = u - p`): `2^61 - 2^S` has low part 0 and `U mod 2^S = 2^S - 1`, so `e = -[r = 0]`; `2^61 - 1` has low part
+        // `2^S - 1 >= 1` and `U mod 2^S = 2^S - 2`, so `e = [r >= 2]`. An honest mask gives neither pattern.
+        let xs_e = [X_HALF, X_ZERO, -X_ZERO, (1 << VB) - 1, -(1 << VB) + 1, -(1 << VB) + (1 << S), X_ZERO + 1];
+        for half in [false, true] {
+            for (class, tag) in [("bit_lowzero", "new-lowzero"), ("bit_allones", "new-allones")] {
+                let tag = format!("{tag}-{half}");
+                let r = run_trials(&tag, Cfg { dual: false, range: true, bits: true, tamper: Some((class, 0)), vb: VB, s: S, half }, &xs_e, N / 3);
+                for (k, &x) in xs_e.iter().enumerate() {
+                    let a = x + if half { 1 << (S - 1) } else { 0 };
+                    let rr = a.rem_euclid(1 << S);
+                    let want = if class == "bit_lowzero" { -((rr == 0) as i64) } else { (rr >= 2) as i64 };
+                    assert_eq!(rate(&r[k]), 0.0, "{class}: a valid mask aborted (x = {x}, half {half})");
+                    let e = errs(&r[k], a);
+                    eprintln!("tooth new {class}, half {half}, x = {x}: 0 aborts, every error {want}: {}", e.iter().all(|&v| v == want));
+                    assert!(e.iter().all(|&v| v == want), "{class}: expected error {want} on every run (x = {x}, half {half}): {e:?}");
+                    assert!(in_range(want, a));
                 }
             }
         }

@@ -613,7 +613,8 @@ fn suite_main(args: &[String], threads: usize, x0: &[f32], r: &RefOut, t: usize)
             Ok(w) => (true, fired(w), max_abs_diff(&w.y, &h1.y), w.cos_y),
             Err(_) => (false, false, f64::NAN, f64::NAN),
         };
-        let ok = acc && f;
+        // Inside the honest envelope: no further from an honest run than three times the honest run-to-run difference.
+        let ok = acc && f && diff <= 3.0 * noise;
         all_ok &= ok;
         println!("suite: harmless {class:>9} (custodian {who}): real checker {} (fired {f}), cos {cos:.6}, max|dy| {diff:.3e} vs honest noise {noise:.3e} -> {}", if acc { "ACCEPTS" } else { "REJECTS" }, if ok { "ok" } else { "FAIL" });
         harmless_rows.push(format!(
