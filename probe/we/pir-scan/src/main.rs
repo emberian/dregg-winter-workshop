@@ -9,7 +9,7 @@ use std::time::Instant;
 fn main() {
     let g = AesGgm::new();
     eprintln!("aes backend: {:?}", g.backend());
-    for bits in [12usize, 14, 16, 18, 20] {
+    for bits in [12usize, 14, 16, 18, 19] {
         let n = 1usize << bits;
         let db: Vec<u64> = (0..n as u64).map(|i| (i.wrapping_mul(0x9E3779B97F4A7C15) >> 3) % P61).collect();
         let alpha = (n * 5 / 7) | 1;
