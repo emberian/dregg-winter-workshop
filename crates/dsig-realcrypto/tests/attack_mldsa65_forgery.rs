@@ -10,7 +10,7 @@
 //! against any caller that treats `Ok(_)` from `verify` as acceptance without discharging the
 //! returned obligation.
 
-use dsig_field::keccak::State;
+use dsig_field::keccak::{State, keccak_f};
 use dsig_field::rng::XofRng;
 use dsig_realcrypto::hex;
 use dsig_realcrypto::mldsa65::{CTILDE_BYTES, K, L, N, PK_BYTES, Signature, format_message, verify, verify_internal};
@@ -57,10 +57,22 @@ fn forged_signature_on_unsigned_message_is_accepted_by_verify() {
     assert_eq!(c.violations(&a), Vec::<String>::new(), "the forged assignment satisfies the descriptor");
     assert!(!a.keccak_holds(), "the forged Keccak outputs are not Keccak-f of their inputs");
 
-    // The signature the witness carries, as `mlDsa65_sound_witness` reads it off.
-    let sig = Signature { c_tilde: ctilde_of(&ch.kout[PERMS - 2]), z: ch.z.clone(), h: ch.h.clone() }.to_bytes();
-    assert!(!verify_internal(&pk, &m_prime, &sig), "FIPS 204 rejects the forged signature");
-    assert!(!verify(&pk, msg, ctx, &sig));
+    // Two readings of `c_tilde`: the claimed output `kout[6]` that the circuit compares and
+    // SampleInBall reads, and `ctildeOf` of `mlDsa65_sound_witness`, the first 48 bytes of
+    // Keccak-f of the committed `kin[6]`. They agree under `hkeccak` and differ here; FIPS 204
+    // rejects the signature under either.
+    let kin = a.fill("kin");
+    let mut kin6: State = [0u64; 25];
+    for i in 0..1600 {
+        kin6[i / 64] |= kin.u("bit", 2048 * (PERMS - 2) + i) << (i % 64);
+    }
+    keccak_f(&mut kin6);
+    for (reading, ctilde) in [("kout[6]", ctilde_of(&ch.kout[PERMS - 2])), ("ctildeOf", ctilde_of(&kin6))] {
+        let sig = Signature { c_tilde: ctilde, z: ch.z.clone(), h: ch.h.clone() }.to_bytes();
+        assert!(!verify_internal(&pk, &m_prime, &sig), "FIPS 204 rejects the forged signature ({reading})");
+        assert!(!verify(&pk, msg, ctx, &sig), "{reading}");
+    }
+    assert_ne!(ctilde_of(&kin6), ctilde_of(&ch.kout[PERMS - 2]), "the two readings differ without hkeccak");
 
     let proof = c.prove_assignment(&a, &mut XofRng::from_seed([0x5a; 32]));
     let pending = c.verify(&st, &proof).expect("verify_zk accepts the forgery");
