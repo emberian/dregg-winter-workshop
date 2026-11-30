@@ -153,7 +153,7 @@ struct HeadChunk {
 
 /// Runs the decode of `sh.steps` tokens; returns the authenticated outputs (`steps x H x d_v`, at `2^FV`). Stages:
 /// `gdn_tok*` (every token; `gdn_tok_check` is its Freivalds checks), `gdn_end*` (every `C`-th token).
-pub fn custodian(p: &mut Party, seeds: &mut RepSeeds, sh: &GdnShape, inp: &[u64]) -> Result<Au, String> {
+pub fn custodian(p: &mut Party, seeds: &mut RepSeeds, sh: &GdnShape, inp: &[u64], late_bit: bool, final_flush: bool) -> Result<Au, String> {
     let (h, dk, dv, c) = (sh.heads, sh.dk, sh.dv, sh.chunk);
     if inp.len() != sh.input_len() {
         return Err(format!("gdn input share has {} elements, expected {}", inp.len(), sh.input_len()));
@@ -297,6 +297,9 @@ pub fn custodian(p: &mut Party, seeds: &mut RepSeeds, sh: &GdnShape, inp: &[u64]
         p.net.set_stage("gdn_tok_check");
         chk_o.verify(p);
         p.net.set_stage("gdn_tok");
+        if late_bit && step + 1 == sh.steps {
+            p.tamper = Some("bit_dealer".into());
+        }
         outs.extend(&tv(p, &zo, FA + FV + RB + 1, FA));
         e_prev = e;
         if j == c {
@@ -347,7 +350,11 @@ pub fn custodian(p: &mut Party, seeds: &mut RepSeeds, sh: &GdnShape, inp: &[u64]
             e_prev = Au::zeros(0);
         }
     }
+    // the last gates' bit checks and sacrifices are compared only at a flush: flush before the caller opens
     p.net.set_stage("gdn_output");
+    if final_flush {
+        p.flush();
+    }
     Ok(outs)
 }
 
