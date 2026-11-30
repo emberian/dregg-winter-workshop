@@ -61,6 +61,10 @@ name = "lpn_delegate_bench"
 path = "src/bin/lpn_delegate_bench.rs"
 
 [[bin]]
+name = "flow_lpn_bench"
+path = "src/bin/flow_lpn_bench.rs"
+
+[[bin]]
 name = "nonlinear_falsifiers"
 path = "src/bin/nonlinear_falsifiers.rs"
 
