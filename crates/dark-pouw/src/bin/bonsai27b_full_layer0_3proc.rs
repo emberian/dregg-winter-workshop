@@ -270,7 +270,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     let json = format!(
         "{{\"id\":{id},\"threads\":{threads},\"secret_weights\":{secret},\"fold_norm\":{},\"norm_weight_products\":{},\"secret_weight_setup_ms\":{secret_setup_ms:.1},\"offline_ms\":{offline_ms:.1},\"online_ms\":{online_ms:.1},\"spline_gates_as_any_role\":{},\"spline_gates_dual_checked\":{},\
 \"mac_checked_openings\":{},\"sacrifice_residuals\":{},\"reauthenticated_elements\":{},\"tamper\":{:?},\"tamper_fired\":{},\"dealer_free\":{},\"block\":\"{:?}\",\"trunc\":\"{}\",\"rns_truncated_elements\":{},\"rns_stat_dist_bound\":{:e},\"range_checked_elements\":{},\"bit_checked_elements\":{},\"dealt_correlation_elements\":{},\"delay_us\":[{},{}],\"stubs\":{:?},\"components_inclusive_ms\":{{{}}},\"masks_used\":{:?},\"masks_inline\":{:?},\"spline\":\"{}\",\"spline_bound_elements\":{},\"preprocess_ms\":{preprocess_ms:.1},\"dkg_ms\":{:.1},\
-\"aes_backend\":\"{:?}\",\"peer_bytes\":[{}],\"client_bytes\":{{\"sent\":{},\"recv\":{}}},\"stages\":{{{}}}{mbj}}}",
+\"aes_backend\":\"{:?}\",\"peer_bytes\":[{}],\"client_bytes\":{{\"sent\":{},\"recv\":{}}},\"stages\":{{{}}},\"ops\":{}{mbj}}}",
         plan.fold_norm,
         layer::NORM_WEIGHT_PRODUCTS.load(std::sync::atomic::Ordering::Relaxed),
         p.spline_gates,
@@ -302,6 +302,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
         p.net.client.sent,
         p.net.client.recv,
         stages.join(","),
+        layer_rns::ops_json(),
     );
     p.net.client.send(format!("STATS{json}").as_bytes()).map_err(|e| e.to_string())?;
     Ok(())
