@@ -390,24 +390,29 @@ pub struct Plan {
 /// Deferred-scalar input RMSNorm (mode a): the projections read `x~ = x g sqrt(D)` (public `g`, a local scale and one
 /// truncation per element to `2^fi`) and the per-token `y = 1 / (sqrt(D) rms)` multiplies their outputs, `qkv = (x~ W)
 /// y`, one product per output (QKV + VAL_DIM + 2 NV = 16,480 per token) instead of `mul_rows`' D = 5,120 on the input.
-/// Field headroom: `(x~ W) y` is the normalized projection (`|.| < 2^6`, the conv and spline windows) at `2^(fi + 41)`,
-/// so `fi + 48 <= 60` bounds `fi` by 12, against 16 fraction bits on the normalized input today; `x~` loses
+/// Field headroom: `(x~ W) y` is the normalized projection at `2^(fi + 41)`, and the verified truncation that brings it
+/// back takes values below `2^58` ([`Party::trunc_v`]). With `|qkv|, |z|, |a|, |b| < 2^qbits` (a public calibration
+/// bound, not the conv window: that bounds the taps' sum, not each element) the product needs `fi + 42 + qbits <= 58`,
+/// so `qbits = 6` leaves `fi <= 10` fraction bits on `x~`, against 16 on the normalized input today; `x~` loses
 /// `log2(sqrt(D) rms)` more bits for small-norm tokens. `vbx` bounds `|x~| 2^32` (public calibration).
 #[derive(Clone, Copy, Debug)]
 pub struct NormDefer {
     pub fi: u32,
     pub vbx: u32,
+    /// Bound bits of the deferred product's truncation: `fi + 41 + qbits + 1`.
+    pub vbp: u32,
 }
 
 impl NormDefer {
-    pub fn new(fi: u32, vbx: u32) -> Result<Self, String> {
-        if fi + 48 > 60 {
-            return Err(format!("--norm-defer-in: {fi} fraction bits put the deferred product at 2^{} > 2^60", fi + 48));
+    pub fn new(fi: u32, vbx: u32, qbits: u32) -> Result<Self, String> {
+        let vbp = fi + 42 + qbits;
+        if vbp > 58 {
+            return Err(format!("--norm-defer-in: {fi} fraction bits with projections below 2^{qbits} put the deferred product at 2^{vbp}, past the truncation's 2^58 (at most {} bits)", 58u32.saturating_sub(42 + qbits)));
         }
         if vbx > 58 {
             return Err(format!("--norm-defer-in: |x g sqrt(D)| bound 2^{vbx} at 2^32 exceeds the truncation's 2^58"));
         }
-        Ok(Self { fi, vbx })
+        Ok(Self { fi, vbx, vbp })
     }
 }
 
@@ -622,8 +627,8 @@ pub fn run_block_tree(p: &mut Party, plan: &Plan, x0: &Au, anc: &Ancestry, trace
             for w in [QKV, VAL_DIM, NV, NV] {
                 map.extend((0..t * w).map(|i| (i / w) as u32));
             }
-            let pr = p.mul_map(&cat, &y, &map); // the normalized projections, |.| < 2^6, at 2^(fi + 41)
-            let pr = tv(p, &pr, nd.fi + 48, nd.fi + 4);
+            let pr = p.mul_map(&cat, &y, &map); // the normalized projections, |.| < 2^qbits, at 2^(fi + 41)
+            let pr = tv(p, &pr, nd.vbp, nd.fi + 4);
             let (o1, o2, o3) = (t * QKV, t * QKV + t * VAL_DIM, t * QKV + t * VAL_DIM + t * NV);
             (pr.range(0..o1), pr.range(o1..o2), pr.range(o2..o3), pr.range(o3..pr.len()))
         }
