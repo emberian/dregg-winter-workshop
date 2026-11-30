@@ -31,8 +31,8 @@
 //! # Zero knowledge
 //!
 //! Per component, at fixed verifier coins:
-//! - the integer round: `Dsig.Crypto.BitzMaskedRound.bitz_masked_round_hvzk`, a statistical
-//!   distance;
+//! - the integer round: `Dsig.Crypto.BitzMaskedRound.bitz_masked_round_abort_distance`, a
+//!   statistical distance;
 //! - the GKR views: `Dsig.Crypto.BitzZkGkrCompose.gkr_zk_composition`, a bijection;
 //! - the leaf transcript and both tables' lanes: `Dsig.Crypto.BitzZkLeaf.leaf_zk_simulator`, a
 //!   bijection, holding the two `R` values fixed;
@@ -41,7 +41,11 @@
 //!
 //! `Dsig.Crypto.BitzZkBridge.bridge_zk_composition` composes the last three after the integer
 //! round (interactive model, ideal commitments, fixed coins, named hypotheses; `crate::bitz_zk`
-//! states them). The integer round is not composed with it, so the bridge is not called HVZK.
+//! states them). `Dsig.Crypto.BitzZkHvzk.bridge_hvzk` composes the integer round with it: the
+//! whole view is within the round's statistical distance of a simulated one, in the interactive
+//! model with ideal commitments and no Fiat-Shamir, at fixed good coins, with \[Dia25, Lemma 4.4\],
+//! the honest-prover couplings and the simulator's post-round state as named hypotheses
+//! (`crate::bitz_zk` lists them). Only in that sense is the bridge called HVZK.
 //! The test `the_view_is_simulated_under_the_mask_maps` runs the maps of those theorems together
 //! at one run's coins: a second witness with the same statement, under the random
 //! choices the maps assign, has the same view except the root and the opening's internals, and
@@ -262,7 +266,8 @@ fn opening_queries(
 }
 
 /// Commit `words` (`2^log_n` packed bits) and prove `bits~(r_p) = v_p` over `Ext5` with the
-/// zero-knowledge construction of the module doc (no composed simulator theorem). `rng` must be a cryptographic generator seeded with fresh secret entropy: it draws
+/// zero-knowledge construction of the module doc (its whole-view simulator: Lean `bridge_hvzk`, in the sense of
+/// `crate::bitz_zk`). `rng` must be a cryptographic generator seeded with fresh secret entropy: it draws
 /// every mask, blinding bit and pad. Returns `(v_p, proof)`.
 pub fn commit_and_open_zk(
     params: &BitzParams,
