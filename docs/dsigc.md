@@ -12,6 +12,7 @@ accepts and the real one rejects, both checked by kernel evaluation of `checkSat
 | `datalog` | `.dl` program (Soufflé subset) | goal ∈ least model of the program over the public EDB (`Dsig.Datalog.Positive.Derives`) | `Dsig.Emit.Datalog.Sound.compileDatalogDescriptor_sound` | `tooth_datalog_drop_lt`, `tooth_datalog_drop_act` |
 | `farkas` | dimensions | the public integer system `A x ≤ b` is infeasible | `Dsig.Emit.Certs.FarkasSound.compileFarkasDescriptor_sound` (`FarkasSpec.sound` for every accepted spec) | `tooth_farkas_drop_y_range` |
 | `stratified` | `.dl` with `!negation`, `.circuit domain N` | goal ∈ perfect model of the stratified program over the public EDB (`Dsig.Datalog.Strat.perfectModel`) | `Dsig.Emit.Strat.Sound.compileStratDescriptor_sound` | `tooth_strat_misstratified`, `tooth_strat_drop_close`, `tooth_strat_drop_need`, `tooth_strat_drop_lt`, `tooth_strat_drop_edbok` |
+| `linear` | `linear v1` rules (persistent, consumed, produced atoms) | a run takes the public initial multiset of facts to exactly the public final one, reading persistent facts from the public EDB (`Dsig.Horn.Linear.Reaches`) | `Dsig.Horn.Linear.linearDescriptor_sound` (names the run `firings c w`); for the heap machine `Dsig.Horn.Heap.heapDescriptor_sound` | `balance_without_births_admits_cycle` (Lean) and the circuit test `cycle_balances_without_births_and_is_rejected_with_them` |
 | `policy` | agent policy (`allow if` / `deny if`) | the request is a public fact, some allow rule fires, no deny rule fires (in the perfect model) | `Dsig.Policy.AgentPolicySound.compilePolicy_sound` | `tooth_policy_shape` and the stratified teeth |
 
 Not yet programmable (see *Open* below): LRAT, register automata, ATL/tropical and parity.
@@ -246,6 +247,47 @@ theorem compileFarkasDescriptor_sound (hR : 1 ≤ logRange) (hR24 : logRange ≤
 The conclusion has the shape of `Dsig.CertCheckers.farkasUnsat_implies_infeasible`.
 `kat_farkas_witness_matches_lean` checks the Rust witness against `farkasAssign` column for
 column.
+
+## `linear`: multiset rewriting (linear Horn clauses)
+
+Positive Datalog never uses a fact up, so it cannot say "this cell is freed" or "this token was
+spent". A linear rule reads persistent facts from the public EDB, consumes linear facts from the
+state and produces new ones:
+
+```
+linear v1
+width 5
+vars 7
+slots 1 4 4
+logs 3 3 3 3
+rule
+pers 5 v0 c1 v2 c0 v1
+cons 1 v0
+cons 4 v4
+cons 2 v2 v6
+prod 1 v1
+prod 3 v4 c0
+prod 2 v2 v4
+…
+```
+
+(`pers|cons|prod REL TERM…`, terms `vN` / `cN`; facts are padded to `width`; `slots` bounds the
+persistent, consumed and produced atoms per rule; `logs` are the log sizes of the step, initial and
+final, EDB and range tables.) `dsig-emit linear SPEC OUT` writes `OUT` and `OUT.lprog` and prints
+both pins; it refuses a spec that is not well formed or not in canonical form
+(`Dsig.Horn.Linear.parseLinearSpec`). The circuit is one LinMem bus of `(fact, birth)` tokens:
+initial facts pushed at birth `0`, step `t`'s products at `t + 1`, each consumed fact popped with
+the birth it names, final facts popped. A before-bound keeps each consumed birth at most its
+step, which is what makes balance a run (`lrun_of_balanced`); without it a cycle balances from
+nothing (`balance_without_births_admits_cycle`). The run stays private; the initial, final and
+EDB facts are public.
+
+`dsig_certs::linear::HeapCertificate` uses it for memory safety of heap programs
+(`lean/Dsig/Horn/Heap.lean`): states are encoded one fact per register and per cell (`pt(l, v)`
+or `free(l)`), instructions are separation-logic small axioms, and `heap_sound` turns a linear run
+into a run of the machine, every access on an allocated cell. Read as positive Datalog, the same
+rules accept a load from a freed cell (`datalog_reading_accepts_use_after_free`); read linearly
+they do not (`linear_rejects_use_after_free`).
 
 ## `nfa`
 

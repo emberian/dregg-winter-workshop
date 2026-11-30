@@ -9,6 +9,7 @@ import Dsig.Emit.CertDescriptors
 import Dsig.Emit.NfaSpec
 import Dsig.Emit.DatalogDescriptor
 import Dsig.Horn.Emit
+import Dsig.Horn.LinearEmit
 import Dsig.Emit.FarkasSpec
 import Dsig.Emit.StratDescriptor
 import Dsig.Policy.AgentPolicy
@@ -240,6 +241,27 @@ private def emitHornSpec (kind : String) (spec out : System.FilePath) : IO UInt3
       IO.println s!"{out}\tcbor_bytes={bytes.size}\tcbor_pin={pin}\tmanifest_pin={a.spec.manifestPin}"
       return 0
 
+/-- `dsig-emit linear SPEC OUT`: a linear Horn spec (`Dsig.Horn.Linear.parseLinearSpec`, the
+manifest text itself), compiled with `compileLinearDescriptor`, whose satisfying assignments are
+runs (`Dsig.Horn.Linear.linearDescriptor_sound`). Writes the descriptor to `OUT` and the manifest
+to `OUT.lprog`, and prints both pins. -/
+private def emitLinearSpec (spec out : System.FilePath) : IO UInt32 := do
+  let text ← IO.FS.readFile spec
+  match Dsig.Horn.Linear.parseLinearSpec text with
+  | .error err =>
+    IO.eprintln s!"dsig-emit linear: {spec}: {err}"
+    return 1
+  | .ok c =>
+    match descriptorArtifact "linear_spec" (Dsig.Horn.Linear.compileLinearDescriptor c) with
+    | .error err =>
+      IO.eprintln s!"dsig-emit linear: {err}"
+      return 1
+    | .ok (bytes, pin) =>
+      IO.FS.writeBinFile out bytes
+      IO.FS.writeFile (out.toString ++ ".lprog") (Dsig.Horn.Linear.linearManifest c)
+      IO.println s!"{out}\tcbor_bytes={bytes.size}\tcbor_pin={pin}\tmanifest_pin={Dsig.Horn.Linear.linearManifestPin c}"
+      return 0
+
 /-- `dsig-emit farkas SPEC OUT`: compile the dimensions in a Farkas spec
 (`Dsig.Emit.Certs.parseFarkasSpec`) with `compileFarkasDescriptor`, write the descriptor to `OUT`,
 and print its size and pin. -/
@@ -307,6 +329,8 @@ def main (args : List String) : IO UInt32 := do
     return ← emitStratSpec spec out
   if let "policy" :: spec :: out :: _ := args then
     return ← emitPolicySpec spec out
+  if let "linear" :: spec :: out :: _ := args then
+    return ← emitLinearSpec spec out
   if let kind :: rest := args then
     if ["parity", "ctl", "ctl-nu"].contains kind then
       match rest with
