@@ -56,6 +56,7 @@ Q_BONSAI4 = 257 * 251 * 241 * 239
 Q_TMHSS = (1 << 27) * P61
 Q5 = 251 * 241 * 239 * 233 * 229
 CMLWE_SAMPLE_CAP = 1 << 16
+PT6_KEY_ROW_CAP = 1 << 40  # crates/dark-pouw/src/subring_ct_pt.rs: ciphertext entries one Tier-1 key may produce
 TM_SECRET_ROW_CAP = 1 << 24  # validation/src/custody.rs: rows one connector secret may encrypt
 
 # Per-custodian share distributions (exact pmfs) and what each view leaves the attacker.
@@ -207,7 +208,7 @@ def param_sets() -> list[dict]:
             secret=dict(kind=f"sum_of_{honest}_sparse_ternary_p2/9", var=honest * 2.0 / 9.0,
                         p_nonzero=1 - sec_pmf[0], pmf=sec_pmf),
             error=dict(kind=f"sum_of_{honest}_quarter_ternary", var=honest * 0.25, support=2 * honest + 1),
-            plaintext=dict(t=None, delta=1 << 20), threshold_decryption=True,
+            plaintext=dict(t=None, delta=1 << 20), threshold_decryption=True, sample_cap=PT6_KEY_ROW_CAP,
             note=VIEW_NOTES[view],
         ))
     sets.append(dict(

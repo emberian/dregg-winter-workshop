@@ -279,7 +279,7 @@ impl CustodianEncryptedBatch {
     ) -> Self {
         let t0 = Instant::now();
         let jr = JointRoundParams::worstcase_3c(k_pad);
-        let ct = SeededPt6ActCt::encrypt_3custodian_shares_with(ctx, keys, m_shares, m_tok, k_pad, seeds, &jr);
+        let ct = SeededPt6ActCt::encrypt_3custodian_shares_with(ctx, keys, m_shares, m_tok, k_pad, seeds, &jr).expect("within the pt6 key row cap");
         let enc_ms = t0.elapsed().as_secs_f64() * 1e3;
 
         let t1 = Instant::now();

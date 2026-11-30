@@ -144,7 +144,7 @@ fn bench_e2e_tiers(quick: bool) {
     let sk1 = keygen_pt6(&ctx1, &SeedSource::FixedForBenchmark(b"bench-pt6"));
     let x1: Vec<i8> = (0..bt1 * k1).map(|_| ((rng.next_u64() % 255) as i16 - 127) as i8).collect();
     let w1: Vec<i8> = (0..k1 * n1).map(|_| ((rng.next_u64() % 255) as i16 - 127) as i8).collect();
-    let (ct1, t_enc1) = ms(|| SeededPt6ActCt::encrypt(&ctx1, &sk1, &x1, bt1, k1, &SeedSource::OsEntropy));
+    let (ct1, t_enc1) = ms(|| SeededPt6ActCt::encrypt(&ctx1, &sk1, &x1, bt1, k1, &SeedSource::OsEntropy).expect("row cap"));
     let ((a_pl6, rpad1), t_exp1) = ms(|| ct1.expand_6planes(r1));
     let primes6 = ctx1.primes_vec();
     let w1_pl: Vec<Vec<u8>> = primes6.iter().map(|f| w1.iter().map(|&w| f.from_i64(w as i64) as u8).collect()).collect();
