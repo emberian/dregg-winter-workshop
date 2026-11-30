@@ -305,6 +305,17 @@ Each item is an obligation on the 3-custodian path, with the construction that c
   preprocessing phase is the next step if the `df_bits` stub shows the masks dominate.
 - **`--dealer-free` is opt-in.** It becomes the default once the study and the attack checks at the current commit
   are archived.
+- **Selective OT failure in the spline DKG (open; exploit test, no fix).** A malicious evaluator that corrupts only
+  one of its two OT candidates breaks the peer's correction word exactly when the peer's share bit selects it; with
+  its own share it learns that point bit of `alpha` from abort or survival
+  (`dpf_dkg3::tests::evaluator_corrupting_one_ot_candidate_learns_the_point_bit`, which recovers all 64 top bits
+  while 1/4..3/4 of the gates break). Cost to the attacker: an attacked gate survives with probability 1/2, so `L`
+  attacked gates give `L` bits of mask with probability `2^-L` of no abort; the expected leak is below one bit per
+  run, and an aborted run never sees an input. Checks considered and rejected: routing the candidates through the
+  helper reveals the choice (it knows the random-OT bit and would see the correction `e`), and doing it in both
+  directions gives a corrupt helper both shares of `alpha`; any check of the received candidate fires conditionally
+  on the choice. A fix needs the candidates verified independently of the choice (for example a 3-party generation
+  of the level correction words over replicated shares of `alpha`); not built.
 - **qwen35 range budget.** The gate/up messages fit the worst-case decryption window but exceed the range-proof budget
   at `Delta = 2^21`. Target: a range proof sized to the worst-case window, or a `Delta` that fits both, proved in
   `ThreeCustodianNoise.lean`.
