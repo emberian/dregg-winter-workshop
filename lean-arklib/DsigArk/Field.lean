@@ -1,5 +1,6 @@
 import Mathlib.FieldTheory.Finite.GaloisField
 import Mathlib.NumberTheory.LucasPrimality
+import Mathlib.Tactic.NormNum.Prime
 import Dsig.ConcreteSecurity.Whir
 
 /-!
@@ -34,8 +35,8 @@ theorem powMod_eq (m : ℕ) : ∀ (f a b : ℕ), b < 2 ^ f → powMod m f a b = 
     split
     · rename_i h1
       have : b = 2 * (b / 2) + 1 := by omega
-      conv_rhs => rw [this, pow_succ, Nat.mul_mod]
-      rw [Nat.mul_mod (a ^ (2 * (b / 2)) % m), Nat.mod_mod, Nat.mod_mod]
+      conv_rhs => rw [this, pow_succ]
+      exact Nat.mod_mul_mod _ _ _
     · rename_i h1
       have : b = 2 * (b / 2) := by omega
       conv_rhs => rw [this]
