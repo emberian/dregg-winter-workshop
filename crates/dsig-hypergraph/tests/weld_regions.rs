@@ -89,7 +89,8 @@ fn pinned_regions_render_back_to_their_keys() {
         let key = region_lean_term(r);
         let p = pinned_region_circuits().iter().find(|p| p.name == *name).unwrap();
         assert_eq!(p.key, key, "{name}: the key does not render back");
-        assert!(std::ptr::eq(pinned_region_circuit(r, spec).unwrap(), &p.circuit));
+        let looked_up = pinned_region(r, spec).unwrap();
+        assert!(looked_up.name == p.name && looked_up.circuit == p.circuit, "{name}: the lookup finds another entry");
         assert!(lower_region_to_circuit(r, spec).unwrap() == p.circuit, "{name}");
     }
     let pan = pan_cases();
