@@ -15,7 +15,8 @@ premise. `openDef` is `defineConst` of a term with a free variable.
 `selAtBool` uses HOL's choice constant `@` at `bool`, which is not an
 instance of `(a -> bool) -> a`; `selAtChoice` uses it at
 `(bool -> bool) -> bool`, which is. Choice is undefined in every article, and
-`primPat` gives it its generic type anyway.
+`primPat` gives it its generic type anyway. `tAtArrow` uses `T` at
+`bool -> bool` and `allAtBool` uses `!` at `bool`; both are rejected.
 -/
 
 namespace PanZk.OpenTheory
@@ -57,6 +58,18 @@ def selAtBool : String :=
 /-- `HOL4.min.@` at `(bool -> bool) -> bool`. -/
 def selAtChoice : String :=
   "\"HOL4.min.@\"\nconst\n\"bool\"\ntypeOp\nnil\nopType\n0\ndef\npop\n\"->\"\ntypeOp\n1\ndef\npop\n1\nref\n0\nref\n0\nref\nnil\ncons\ncons\nopType\n2\ndef\npop\n1\nref\n2\nref\n0\nref\nnil\ncons\ncons\nopType\nconstTerm\nrefl\n"
+
+/-- `HOL4.bool.T` at `bool -> bool`. -/
+def tAtArrow : String :=
+  "\"HOL4.bool.T\"\nconst\n\"bool\"\ntypeOp\nnil\nopType\n0\ndef\npop\n\"->\"\ntypeOp\n0\nref\n0\nref\nnil\ncons\ncons\nopType\nconstTerm\nrefl\n"
+
+/-- `HOL4.bool.T` at `bool`. -/
+def tAtBool : String :=
+  "\"HOL4.bool.T\"\nconst\n\"bool\"\ntypeOp\nnil\nopType\nconstTerm\nrefl\n"
+
+/-- `HOL4.bool.!` at `bool`. -/
+def allAtBool : String :=
+  "\"HOL4.bool.!\"\nconst\n\"bool\"\ntypeOp\nnil\nopType\nconstTerm\nrefl\n"
 
 /-- The theorem on top of the stack after the article has run. -/
 def topThm (text : String) (opt : CheckOptions := {}) : Option String :=
@@ -103,5 +116,10 @@ def errHas (text frag : String) (opt : CheckOptions := {}) : Bool :=
 #guard errHas selAtBool "not an instance of the constant's type"
 #guard (topThm selAtBool { weakConstTerm := true }).isSome
 #guard (topThm selAtChoice).isSome
+
+#guard errHas tAtArrow "not an instance of the constant's type"
+#guard (topThm tAtBool).isSome
+#guard errHas allAtBool "not an instance of the constant's type"
+#guard (topThm allAtBool { weakConstTerm := true }).isSome
 
 end PanZk.OpenTheory
