@@ -34,6 +34,8 @@ layout(push_constant) uniform Push {
 
 shared uint64_t sm[4096];
 
+#include "ntt_fwd_stages.glsl"
+
 void store(uint a, uint64_t x, uint64_t p) {
 #ifdef NTT_EPILOGUE
     aux[a] = montmul(submod(aux[a], x, p), pc.k, p, tab[pc.pb + TAB_MU]);
@@ -76,25 +78,7 @@ void main() {
     memoryBarrierShared();
     barrier();
     if (!inverse) {
-        uint tw = pc.pb + TAB_TW;
-        uint lt = pc.logn - 1u;
-        for (uint m = 1u; m < n; m <<= 1) {
-            uint t = 1u << lt;
-            for (uint q = tid; q < bfs; q += 256u) {
-                uint b = q >> pc.logs, c = q & cm;
-                uint i = b >> lt, j = b & (t - 1u);
-                uint iu = ((2u * i * t + j) << pc.logs) + c, iv = iu + (t << pc.logs);
-                uint64_t w = tab[tw + 2u * (m + i)], ws = tab[tw + 2u * (m + i) + 1u];
-                uint64_t u = sm[iu], v = sm[iv];
-                uint64_t uu = u >= p2 ? u - p2 : u;
-                uint64_t vv = mul_lazy(v, w, ws, p);
-                sm[iu] = uu + vv;
-                sm[iv] = uu + p2 - vv;
-            }
-            memoryBarrierShared();
-            barrier();
-            lt -= 1u;
-        }
+        ntt_fwd_stages(tid, n, pc.logn, pc.logs, pc.pb + TAB_TW, p);
         for (uint q = tid; q < total; q += 256u) {
             uint64_t x = sm[q];
             x = x >= p2 ? x - p2 : x;

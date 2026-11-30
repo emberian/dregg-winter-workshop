@@ -36,6 +36,7 @@ const SPV_SLOT: &[u8] = include_bytes!("../shaders/fhe/slot.spv");
 const SPV_SLOT_CONV: &[u8] = include_bytes!("../shaders/fhe/slot_conv.spv");
 const SPV_POINTWISE: &[u8] = include_bytes!("../shaders/fhe/pointwise.spv");
 const SPV_KS_IP: &[u8] = include_bytes!("../shaders/fhe/ks_ip.spv");
+const SPV_KS_NTT: &[u8] = include_bytes!("../shaders/fhe/ks_ntt.spv");
 const SPV_XOF_A: &[u8] = include_bytes!("../shaders/fhe/xof_a.spv");
 const SPV_GATHER: &[u8] = include_bytes!("../shaders/fhe/gather.spv");
 const SPV_GEMM: &[u8] = include_bytes!("../shaders/fhe/gemm.spv");
@@ -179,6 +180,25 @@ pub struct DevRVec {
 /// `[component][prime]` accumulators modulo `Q P`.
 pub type DevQp = [Vec<DVec>; 2];
 
+/// Runs a pipeline (`vk.run` arguments) and books its time under `label`, unless `label` is in
+/// `GpuFhe::skip`: `Result<(), String>`.
+macro_rules! dispatch {
+    ($s:ident, $label:expr, $($a:expr),+ $(,)?) => {{
+        let label: &'static str = $label;
+        if $s.skip.contains(&label) {
+            Ok(())
+        } else {
+            match $s.vk.run($($a),+) {
+                Ok(ms) => {
+                    $s.note(label, ms);
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            }
+        }
+    }};
+}
+
 pub struct GpuFhe<'r> {
     vk: VkCompute,
     pub ring: &'r C127Ring,
@@ -194,6 +214,11 @@ pub struct GpuFhe<'r> {
     p_slot: PipeId,
     p_pw: PipeId,
     p_ip: PipeId,
+    p_ks_ntt: PipeId,
+    /// `HybridR2` key inner products fused into the last forward NTT pass of the digits (`ks_ntt.comp`): the
+    /// converted digits are never written in the evaluation domain, the keys are read once and `u` is written
+    /// once per relinearization. Needs resident key `a` halves.
+    pub fuse_ip: bool,
     p_xof: PipeId,
     p_gather: PipeId,
     p_gemm: PipeId,
@@ -225,6 +250,9 @@ pub struct GpuFhe<'r> {
     /// Scratch for the expanded `a` tiles of the two digits.
     a_tile: Option<[DVec; 2]>,
     pub prof: Profile,
+    /// Dispatch labels that are not run at all (results are then wrong): the Amdahl measurement of what the
+    /// rest of a computation costs with those kernels at zero. Empty except in that benchmark.
+    pub skip: Vec<&'static str>,
     /// Bytes written host to device since creation.
     pub uploaded_bytes: u64,
 }
@@ -246,6 +274,7 @@ impl<'r> GpuFhe<'r> {
         let p_slot = vk.add_pipeline(&spv_words(SPV_SLOT), 2, 24)?;
         let p_pw = vk.add_pipeline(&spv_words(SPV_POINTWISE), 3, 40)?;
         let p_ip = vk.add_pipeline(&spv_words(SPV_KS_IP), 9, 24)?;
+        let p_ks_ntt = vk.add_pipeline(&spv_words(SPV_KS_NTT), 15, 36)?;
         let p_xof = vk.add_pipeline(&spv_words(SPV_XOF_A), 1, 112)?;
         let p_gather = vk.add_pipeline(&spv_words(SPV_GATHER), 2, 24)?;
         let p_gemm = vk.add_pipeline(&spv_words(SPV_GEMM), 7, 28)?;
@@ -257,7 +286,7 @@ impl<'r> GpuFhe<'r> {
         let t = tables(ring);
         let tab = vk.alloc(8 * t.len() as u64)?;
         vk.upload(&tab, as_bytes(&t))?;
-        Ok(Self { vk, ring, tab, p_ntt, p_ntt_from, p_ntt_md, p_slot_conv, fuse: false, p_slot, p_pw, p_ip, p_xof, p_gather, p_gemm, p_gemm_i8, gemm_i8: p_gemm_i8.is_some(), gemm_i8_tile: (32, 16), int8_unavailable, p_extract, p_ip_r, p_out, p_bsgs, pool: BTreeMap::new(), tile_rows: DEG_W * ring.n, col_strip: 8, row_strip: 1, batch_labels: None, a_tile: None, prof: Profile::default(), uploaded_bytes: 0 })
+        Ok(Self { vk, ring, tab, p_ntt, p_ntt_from, p_ntt_md, p_slot_conv, fuse: false, p_slot, p_pw, p_ip, p_ks_ntt, fuse_ip: false, p_xof, p_gather, p_gemm, p_gemm_i8, gemm_i8: p_gemm_i8.is_some(), gemm_i8_tile: (32, 16), int8_unavailable, p_extract, p_ip_r, p_out, p_bsgs, pool: BTreeMap::new(), tile_rows: DEG_W * ring.n, col_strip: 8, row_strip: 1, batch_labels: None, a_tile: None, prof: Profile::default(), skip: Vec::new(), uploaded_bytes: 0 })
     }
 
     /// Records a dispatch's time under `label`: its submit-to-fence time, or (inside a batch) a slot that
@@ -309,6 +338,30 @@ impl<'r> GpuFhe<'r> {
         self.p_gemm_i8 = Some(self.vk.add_pipeline(&spv_words(spv), 7, 28)?);
         self.gemm_i8_tile = tile;
         Ok(())
+    }
+
+    /// Replaces `ks_ntt.comp` with another build of it (another `KS_LS` workgroup size).
+    pub fn load_ks_ntt(&mut self, spv: &[u8]) -> Result<(), String> {
+        self.p_ks_ntt = self.vk.add_pipeline(&spv_words(spv), 15, 36)?;
+        Ok(())
+    }
+
+    /// Driver statistics (registers, spills, occupancy) of each kernel, by kernel name; needs
+    /// `DPW_VK_PIPELINE_STATS=1` in the environment when the device is opened.
+    pub fn kernel_stats(&self) -> Result<Vec<(&'static str, Vec<(String, String)>)>, String> {
+        let mut out = vec![
+            ("ntt", self.vk.pipeline_stats(self.p_ntt)?),
+            ("ks_ip", self.vk.pipeline_stats(self.p_ip)?),
+            ("ks_ntt", self.vk.pipeline_stats(self.p_ks_ntt)?),
+            ("slot", self.vk.pipeline_stats(self.p_slot)?),
+            ("slot_conv", self.vk.pipeline_stats(self.p_slot_conv)?),
+            ("ntt_md", self.vk.pipeline_stats(self.p_ntt_md)?),
+            ("gemm", self.vk.pipeline_stats(self.p_gemm)?),
+        ];
+        if let Some(p) = self.p_gemm_i8 {
+            out.push(("gemm_i8", self.vk.pipeline_stats(p)?));
+        }
+        Ok(out)
     }
 
     pub fn has_int_dot(&self) -> bool {
@@ -419,8 +472,7 @@ impl<'r> GpuFhe<'r> {
         };
         let mode = inverse as u32 | (cols as u32) << 1;
         let push = Push::default().u32s(&[n as u32, n.trailing_zeros(), mode, self.pb(j), 0, gx, ngroups as u32, logs]).u64s(&[k]);
-        let ms = self.vk.run(pipe, &[&v.buf, &self.tab, &aux.buf], &push.0, groups)?;
-        self.note(label, ms);
+        dispatch!(self, label, pipe, &[&v.buf, &self.tab, &aux.buf], &push.0, groups)?;
         Ok(())
     }
 
@@ -431,8 +483,7 @@ impl<'r> GpuFhe<'r> {
         let (gx, groups) = Self::grid(count, 64);
         let hoff = self.pb(j) + if inverse { TAB_SLOT_INV } else { TAB_SLOT_FWD } as u32;
         let push = Push::default().u32s(&[plane as u32, self.pb(j), hoff, 0, gx, count as u32]);
-        let ms = self.vk.run(self.p_slot, &[&v.buf, &self.tab], &push.0, groups)?;
-        self.note(label, ms);
+        dispatch!(self, label, self.p_slot, &[&v.buf, &self.tab], &push.0, groups)?;
         Ok(())
     }
 
@@ -475,8 +526,7 @@ impl<'r> GpuFhe<'r> {
         assert_eq!(a.len, b.len);
         let (gx, groups) = Self::grid(a.len, 64);
         let push = Push::default().u32s(&[op, a.len as u32, gx, self.pb(pi), self.pb(pj), 0]).u64s(&k);
-        let ms = self.vk.run(self.p_pw, &[&a.buf, &b.buf, &self.tab], &push.0, groups)?;
-        self.note(label, ms);
+        dispatch!(self, label, self.p_pw, &[&a.buf, &b.buf, &self.tab], &push.0, groups)?;
         Ok(())
     }
 
@@ -500,8 +550,15 @@ impl<'r> GpuFhe<'r> {
     /// RNS digits of `c` (`[prime]`, evaluation domain) modulo every prime of `Q P`: `[i][j]`, with `None` at
     /// `j == i` standing for `c[i]` itself (`C127CtCt::mod_up`).
     pub fn mod_up(&mut self, c: &[DVec], shape: Shape) -> Result<Vec<Vec<Option<DVec>>>, String> {
+        self.mod_up_ex(c, shape, true)
+    }
+
+    /// [`Self::mod_up`]; without `last_cols` (`R2` only) the converted digits stop before their forward column
+    /// NTT pass, which `ks_ntt.comp` runs.
+    fn mod_up_ex(&mut self, c: &[DVec], shape: Shape, last_cols: bool) -> Result<Vec<Vec<Option<DVec>>>, String> {
+        assert!(last_cols || shape == Shape::R2);
         if self.fuse {
-            return self.mod_up_fused(c, shape);
+            return self.mod_up_fused(c, shape, last_cols);
         }
         assert_eq!(c.len(), L);
         let mut out = Vec::with_capacity(L);
@@ -516,7 +573,12 @@ impl<'r> GpuFhe<'r> {
                 }
                 let d = self.alloc(coef.len)?;
                 self.pointwise("convert", OP_CONVERT, &coef, &d, i, j, [0, 0])?;
-                self.fwd(j, shape, &d)?;
+                if last_cols {
+                    self.fwd(j, shape, &d)?;
+                } else {
+                    self.slot("slot", j, &d, self.plane(shape), false)?;
+                    self.ntt("ntt_rows", j, &d, false, false)?;
+                }
                 row.push(Some(d));
             }
             self.free(coef);
@@ -595,8 +657,7 @@ impl<'r> GpuFhe<'r> {
         let push = Push::default()
             .u32s(&[plane as u32, count as u32, gx, self.pb(i), self.pb(targets[0].0), self.pb(t1.0), targets.len() as u32, 0])
             .u64s(&[k0, targets[0].1, t1.1]);
-        let ms = self.vk.run(self.p_slot_conv, &[&src.buf, &targets[0].2.buf, &t1.2.buf, &self.tab], &push.0, groups)?;
-        self.note("slot_conv", ms);
+        dispatch!(self, "slot_conv", self.p_slot_conv, &[&src.buf, &targets[0].2.buf, &t1.2.buf, &self.tab], &push.0, groups)?;
         Ok(())
     }
 
@@ -609,7 +670,7 @@ impl<'r> GpuFhe<'r> {
 
     /// [`Self::mod_up`] with the copy folded into the first inverse NTT pass and the inverse slot transform,
     /// digit conversion and forward slot transforms in one kernel.
-    fn mod_up_fused(&mut self, c: &[DVec], shape: Shape) -> Result<Vec<Vec<Option<DVec>>>, String> {
+    fn mod_up_fused(&mut self, c: &[DVec], shape: Shape, last_cols: bool) -> Result<Vec<Vec<Option<DVec>>>, String> {
         assert_eq!(c.len(), L);
         let plane = self.plane(shape);
         let mut out = Vec::with_capacity(L);
@@ -624,7 +685,11 @@ impl<'r> GpuFhe<'r> {
             self.slot_conv(&coef, i, one(i, self), &targets, plane)?;
             self.free(coef);
             for (&j, d) in js.iter().zip(&outs) {
-                self.fwd_xz(j, shape, d, NttIo::InPlace)?;
+                if last_cols {
+                    self.fwd_xz(j, shape, d, NttIo::InPlace)?;
+                } else {
+                    self.ntt("ntt_rows", j, d, false, false)?;
+                }
             }
             let mut it = outs.into_iter();
             for j in 0..=L {
@@ -730,8 +795,7 @@ impl<'r> GpuFhe<'r> {
             .u32s(&[n as u32, rows as u32, row0 as u32, gx, obase as u32, 0])
             .u64s(&[p, p.next_power_of_two().wrapping_sub(1)])
             .u64s(&Self::xof_template(seed, i, j));
-        let ms = self.vk.run(self.p_xof, &[&out.buf], &push.0, groups)?;
-        self.note("xof_a", ms);
+        dispatch!(self, "xof_a", self.p_xof, &[&out.buf], &push.0, groups)?;
         Ok(())
     }
 
@@ -751,8 +815,7 @@ impl<'r> GpuFhe<'r> {
                     &dig(0).buf, &dig(1).buf, &key.b[0][j].buf, &key.b[1][j].buf, &a[0][j].buf, &a[1][j].buf, &u[0][j].buf, &u[1][j].buf,
                     &self.tab,
                 ];
-                let ms = self.vk.run(self.p_ip, &bufs, &push.0, groups)?;
-                self.note("ks_ip", ms);
+                dispatch!(self, "ks_ip", self.p_ip, &bufs, &push.0, groups)?;
             }
             return Ok(());
         }
@@ -784,8 +847,8 @@ impl<'r> GpuFhe<'r> {
                     &dig(0, j).buf, &dig(1, j).buf, &key.b[0][j].buf, &key.b[1][j].buf, &a_tile[0].buf, &a_tile[1].buf, &u[0][j].buf,
                     &u[1][j].buf, &self.tab,
                 ];
-                match self.vk.run(self.p_ip, &bufs, &push.0, groups) {
-                    Ok(ms) => self.note("ks_ip", ms),
+                match dispatch!(self, "ks_ip", self.p_ip, &bufs, &push.0, groups) {
+                    Ok(()) => {}
                     Err(e) => {
                         result = Err(e);
                         break 'outer;
@@ -797,6 +860,47 @@ impl<'r> GpuFhe<'r> {
         result
     }
 
+    /// `ks_ntt.comp` for prime `j`: `u (+)= sum_s <src_s, key_s>` over `(data, kb, ka, needs column NTT)`
+    /// sources (at most four), `u` written without being read when `first`.
+    fn ks_ntt(&mut self, j: usize, srcs: &[(&DVec, &DVec, &DVec, bool)], u: [&DVec; 2], first: bool) -> Result<(), String> {
+        let n = self.ring.n;
+        assert!((1..=4).contains(&srcs.len()) && n * n.min(4096 / n) >= 256);
+        let logs = n.min(4096 / n).trailing_zeros();
+        let ngroups = DEG_W * (n >> logs);
+        let (gx, groups) = Self::grid(ngroups, 1);
+        let at = |k: usize| srcs[k.min(srcs.len() - 1)];
+        let mask = srcs.iter().enumerate().fold(0u32, |m, (k, s)| m | (s.3 as u32) << k);
+        let push = Push::default().u32s(&[n as u32, n.trailing_zeros(), self.pb(j), gx, ngroups as u32, logs, srcs.len() as u32, mask, first as u32]);
+        let bufs = [
+            &at(0).0.buf, &at(1).0.buf, &at(2).0.buf, &at(3).0.buf, &at(0).1.buf, &at(1).1.buf, &at(2).1.buf, &at(3).1.buf,
+            &at(0).2.buf, &at(1).2.buf, &at(2).2.buf, &at(3).2.buf, &u[0].buf, &u[1].buf, &self.tab,
+        ];
+        dispatch!(self, "ks_ntt", self.p_ks_ntt, &bufs, &push.0, groups)
+    }
+
+    /// The fused accumulation of the `R2` keys `keys[k]` over the digits `digits[k]` of `c[k]` (left by
+    /// [`Self::mod_up_ex`] before their column pass) into `u`, one `ks_ntt` dispatch per prime.
+    fn ks_acc_fused(&mut self, c: &[&[DVec]], digits: &[&Vec<Vec<Option<DVec>>>], keys: &[&DevKey], u: &DevQp, first: bool) -> Result<(), String> {
+        let mut a_of = Vec::new();
+        for k in keys {
+            a_of.push(k.a.as_ref().ok_or("ks_ntt.comp needs resident key a halves (upload_key(.., true))")?);
+        }
+        for j in 0..=L {
+            let mut srcs = Vec::with_capacity(2 * keys.len());
+            for (k, key) in keys.iter().enumerate() {
+                for i in 0..L {
+                    let (d, tr) = match &digits[k][i][j] {
+                        Some(d) => (d, true),
+                        None => (&c[k][i], false),
+                    };
+                    srcs.push((d, &key.b[i][j], &a_of[k][i][j], tr));
+                }
+            }
+            self.ks_ntt(j, &srcs, [&u[0][j], &u[1][j]], first)?;
+        }
+        Ok(())
+    }
+
     pub fn alloc_qp(&mut self, len: usize) -> Result<DevQp, String> {
         let mut mk = || (0..=L).map(|_| self.alloc(len)).collect::<Result<Vec<_>, _>>();
         Ok([mk()?, mk()?])
@@ -806,6 +910,26 @@ impl<'r> GpuFhe<'r> {
     /// `RelinMode::HybridR2`).
     pub fn relin_accumulate<'k>(&mut self, c2: &[DVec], c3: &[DVec], k_z: impl Into<SzKey<'k>>, k_xz: &DevKey) -> Result<DevQp, String> {
         let u = self.alloc_qp(self.ring.r2len())?;
+        if self.fuse_ip {
+            match k_z.into() {
+                SzKey::Hybrid(kz) => {
+                    let d2 = self.mod_up_ex(c2, Shape::R2, false)?;
+                    let d3 = self.mod_up_ex(c3, Shape::R2, false)?;
+                    let r = self.ks_acc_fused(&[c2, c3], &[&d2, &d3], &[kz, k_xz], &u, true);
+                    self.free_digits(d2);
+                    self.free_digits(d3);
+                    r?;
+                }
+                SzKey::Galois(gk) => {
+                    self.untwist_s_z(c2, gk, &u)?;
+                    let d3 = self.mod_up_ex(c3, Shape::R2, false)?;
+                    let r = self.ks_acc_fused(&[c3], &[&d3], &[k_xz], &u, false);
+                    self.free_digits(d3);
+                    r?;
+                }
+            }
+            return Ok(u);
+        }
         match k_z.into() {
             SzKey::Hybrid(kz) => {
                 let digits = self.mod_up(c2, Shape::R2)?;
@@ -851,8 +975,7 @@ impl GpuFhe<'_> {
         assert!(src.len == kdim * DEG_W * n && dst.len == DEG_W * rtot * kdim && row0 + nrows <= rtot && nrows <= n);
         let (gx, groups) = Self::grid(DEG_W * nrows * kdim, 64);
         let push = Push::default().u32s(&[n as u32, kdim as u32, rtot as u32, row0 as u32, nrows as u32, gx]);
-        let ms = self.vk.run(self.p_gather, &[&src.buf, &dst.buf], &push.0, groups)?;
-        self.note("gather", ms);
+        dispatch!(self, "gather", self.p_gather, &[&src.buf, &dst.buf], &push.0, groups)?;
         Ok(())
     }
 
@@ -868,8 +991,7 @@ impl GpuFhe<'_> {
         };
         let groups = [cols.div_ceil(tc) as u32, (2 * n).div_ceil(tr) as u32, DEG_W as u32];
         let bufs = [&gl.buf, &gr.buf, &out[0].buf, &out[1].buf, &out[2].buf, &out[3].buf, &self.tab];
-        let ms = self.vk.run(pipe, &bufs, &push.0, groups)?;
-        self.note(label, ms);
+        dispatch!(self, label, pipe, &bufs, &push.0, groups)?;
         Ok(())
     }
 
@@ -1057,8 +1179,7 @@ impl GpuFhe<'_> {
                 &dig(0).buf, &dig(1).buf, &key.b[0][j].buf, &key.b[1][j].buf, &key.a[0][j].buf, &key.a[1][j].buf, &u[0][j].buf, &u[1][j].buf,
                 &self.tab, kb,
             ];
-            let ms = self.vk.run(self.p_ip_r, &bufs, &push.0, groups)?;
-            self.note("ks_ip_r", ms);
+            dispatch!(self, "ks_ip_r", self.p_ip_r, &bufs, &push.0, groups)?;
         }
         Ok(())
     }
@@ -1069,8 +1190,7 @@ impl GpuFhe<'_> {
         let push = Push::default().u32s(&[dst.len as u32, gx, self.pb(j), self.ring.n as u32, (rot % DEG_W) as u32, 0, 1, 0]);
         // Mode 1 reads binding 0 and updates binding 6; the others only need to be valid buffers.
         let bufs = [&src.buf, &src.buf, &src.buf, &src.buf, &src.buf, &src.buf, &dst.buf, &src.buf, &self.tab, &self.tab];
-        let ms = self.vk.run(self.p_ip_r, &bufs, &push.0, groups)?;
-        self.note("rot_add", ms);
+        dispatch!(self, "rot_add", self.p_ip_r, &bufs, &push.0, groups)?;
         Ok(())
     }
 
@@ -1120,8 +1240,7 @@ impl GpuFhe<'_> {
         let out = self.alloc(r * rl)?;
         let (gx, groups) = Self::grid(r * rl, 64);
         let push = Push::default().u32s(&[n as u32, rl as u32, (r * rl) as u32, gx]);
-        let ms = self.vk.run(self.p_extract, &[&zc.buf, &out.buf], &push.0, groups)?;
-        self.note("extract", ms);
+        dispatch!(self, "extract", self.p_extract, &[&zc.buf, &out.buf], &push.0, groups)?;
         self.free(zc);
         Ok(out)
     }
@@ -1196,14 +1315,12 @@ impl GpuFhe<'_> {
             let (gx, groups) = Self::grid(rp.len, 64);
             let head = |op: u32, me: &Self| [op, rp.len as u32, gx, me.pb(0), me.pb(1), me.pb(L), me.pb(OUT), 0];
             let push = Push::default().u32s(&head(0, self)).u64s(&k_delta);
-            let ms = self.vk.run(self.p_out, &[&rp.buf, &r1.buf, &delta.buf, &self.tab], &push.0, groups)?;
-            self.note("out_switch", ms);
+            dispatch!(self, "out_switch", self.p_out, &[&rp.buf, &r1.buf, &delta.buf, &self.tab], &push.0, groups)?;
             self.inv(0, Shape::R2, &v0)?;
             self.pointwise("md_fin", OP_MD_FIN, &v0, &delta, 0, 0, [inv, 0])?;
             // The switch writes binding 1; `delta` is reused as its output.
             let push = Push::default().u32s(&head(1, self)).u64s(&k_switch);
-            let ms = self.vk.run(self.p_out, &[&v0.buf, &delta.buf, &rp.buf, &self.tab], &push.0, groups)?;
-            self.note("out_switch", ms);
+            dispatch!(self, "out_switch", self.p_out, &[&v0.buf, &delta.buf, &rp.buf, &self.tab], &push.0, groups)?;
             self.free(v0);
             self.free(r1);
             self.free(rp);
@@ -1311,8 +1428,7 @@ impl GpuFhe<'_> {
     fn bsgs(&mut self, op: u32, a: &DVec, b: &DVec, idx: &DVec, j: usize, count: usize, first: bool, k: u64) -> Result<(), String> {
         let (gx, groups) = Self::grid(count, 64);
         let push = Push::default().u32s(&[op, count as u32, gx, self.ring.n as u32, self.pb(j), first as u32]).u64s(&[k]);
-        let ms = self.vk.run(self.p_bsgs, &[&a.buf, &b.buf, &idx.buf, &self.tab], &push.0, groups)?;
-        self.note("bsgs_index", ms);
+        dispatch!(self, "bsgs_index", self.p_bsgs, &[&a.buf, &b.buf, &idx.buf, &self.tab], &push.0, groups)?;
         Ok(())
     }
 
@@ -1629,6 +1745,80 @@ pub mod gate {
 
     /// `RelinMode::GaloisBsgs`: the orbit untwist, `relin_accumulate` and `relinearize` against the CPU on a real
     /// tensor ciphertext. Tooth: one coefficient of one baby-step key off by one.
+    /// `relin_accumulate` with the key inner products fused into the digits' last NTT pass (`ks_ntt.comp`),
+    /// alone and with the fused ModUp, against the CPU; that the fused form dispatches `ks_ip.comp` zero times
+    /// and skips one column pass per converted digit; and a corrupted resident key word seen through it.
+    pub fn fused_key_inner_product(g: &mut GpuFhe, fhe: &C127CtCt, tc: &TensorCt, rep: &mut Report) -> Result<(), String> {
+        let ring = g.ring;
+        let keys = g.upload_keys(fhe, true)?;
+        let mode = format!("{:?}", fhe.mode);
+        // R2 keys whose digits go through ks_ntt.comp: k_Z and k_XZ, or k_XZ alone under GaloisBsgs.
+        let r2_keys = if fhe.mode == RelinMode::HybridR2 { 2 } else { 1 };
+        let (c2, c3) = (upload_rns(g, &tc.c[2])?, upload_rns(g, &tc.c[3])?);
+        let cpu_acc = fhe.relin_accumulate(&tc.c[2], &tc.c[3]);
+        let count = |g: &GpuFhe, l: &str| g.prof.0.get(l).map_or(0, |e| e.1);
+        let (saved_ip, saved_fuse) = (g.fuse_ip, g.fuse);
+        let mut runs = Vec::new();
+        for (fuse_ip, fuse) in [(false, false), (true, false), (true, true)] {
+            (g.fuse_ip, g.fuse) = (fuse_ip, fuse);
+            let before = ["ks_ip", "ks_ntt", "ntt_cols"].map(|l| count(g, l));
+            let u = g.batched(|g| g.relin_accumulate(&c2, &c3, &keys.k_z, &keys.k_xz));
+            (g.fuse_ip, g.fuse) = (saved_ip, saved_fuse);
+            let u = u?;
+            let after = ["ks_ip", "ks_ntt", "ntt_cols"].map(|l| count(g, l));
+            runs.push([0, 1, 2].map(|k| after[k] - before[k]));
+            let tag = match (fuse_ip, fuse) {
+                (false, _) => "separate inner product",
+                (true, false) => "inner product in ks_ntt",
+                (true, true) => "inner product in ks_ntt, fused ModUp",
+            };
+            let mut mism = 0;
+            for comp in 0..2 {
+                for j in 0..=L {
+                    mism += diff(&g.download(&u[comp][j])?, &cpu_acc[comp][j]);
+                }
+            }
+            rep.checks.push(Check { name: format!("relin_accumulate ({mode}, {tag})"), len: 2 * (L + 1) * ring.r2len(), mismatches: mism });
+            let [u0, u1] = u;
+            free_all(g, u0.into_iter().chain(u1));
+        }
+        let (sep, fused) = (runs[0], runs[1]);
+        let expect = |ok: bool| (!ok) as usize;
+        rep.checks.push(Check { name: format!("fused relin_accumulate ({mode}) dispatches ks_ip.comp zero times"), len: 1, mismatches: expect(fused[0] == 0 && sep[0] > 0) });
+        rep.checks.push(Check { name: format!("fused relin_accumulate ({mode}) dispatches ks_ntt.comp once per prime"), len: 1, mismatches: expect(fused[1] == (L as u64 + 1) && sep[1] == 0) });
+        rep.checks.push(Check {
+            name: format!("fused relin_accumulate ({mode}) runs {} fewer column NTT passes", r2_keys * L * L),
+            len: 1,
+            mismatches: expect(sep[2] == fused[2] + (r2_keys * L * L) as u64),
+        });
+        // One word of k_XZ's resident a half (digit 1, prime P) off by one: the fused accumulation must differ.
+        let a = &keys.k_xz.a.as_ref().expect("resident a")[1][L];
+        let good = g.download(a)?;
+        let mut bad = good.clone();
+        let pos = bad.len() / 2 + 3;
+        bad[pos] = if bad[pos] == 0 { 1 } else { bad[pos] - 1 };
+        g.write(a, &bad)?;
+        g.fuse_ip = true;
+        let before = count(g, "ks_ntt");
+        let u = g.batched(|g| g.relin_accumulate(&c2, &c3, &keys.k_z, &keys.k_xz));
+        g.fuse_ip = saved_ip;
+        let u = u?;
+        let ran = count(g, "ks_ntt") > before;
+        g.write(a, &good)?;
+        let mut mism = 0;
+        for comp in 0..2 {
+            for j in 0..=L {
+                mism += diff(&g.download(&u[comp][j])?, &cpu_acc[comp][j]);
+            }
+        }
+        rep.checks.push(Check { name: format!("corrupted-key run ({mode}) went through ks_ntt.comp"), len: 1, mismatches: expect(ran) });
+        rep.tooth(&format!("wrong resident key a word (k_XZ, digit 1, prime P, one word off by one) through ks_ntt ({mode})"), mism);
+        let [u0, u1] = u;
+        free_all(g, u0.into_iter().chain(u1).chain(c2).chain(c3));
+        g.free_keys(keys);
+        Ok(())
+    }
+
     pub fn galois(g: &mut GpuFhe, fhe: &C127CtCt, tc: &TensorCt, rep: &mut Report) -> Result<(), String> {
         let ring = g.ring;
         assert_eq!(fhe.mode, RelinMode::GaloisBsgs);
@@ -2473,7 +2663,75 @@ pub mod bench {
             g.fuse = true;
             let gp = best_gpu(g, reps, |g| g.batched(|g| g.relinearize(c, &keys.0, &keys.1, fhe.t())))?;
             push("relinearize, key a-halves resident, one submission, fused ModUp/ModDown", Some(cpu), Some(gp), None);
+            let saved_ip = g.fuse_ip;
+            g.fuse_ip = true;
+            for fuse in [false, true] {
+                g.fuse = fuse;
+                let gp = best_gpu(g, reps, |g| g.batched(|g| g.relinearize(c, &keys.0, &keys.1, fhe.t())))?;
+                let how = if fuse { "fused ModUp/ModDown" } else { "ModUp/ModDown as separate passes" };
+                push(&format!("relinearize, key a-halves resident, one submission, key inner product in the digit column NTT (ks_ntt), {how}"), Some(cpu), Some(gp), None);
+            }
+            g.fuse = false;
+            // Interleaved A/B of the two inner-product schedules: 10 runs each, alternating, summed GPU timestamp
+            // intervals of the one submission.
+            let mut t = [Vec::new(), Vec::new()];
+            let mut kern: [Vec<(&'static str, f64, u64)>; 2] = Default::default();
+            for _ in 0..10 {
+                for (side, fuse_ip) in [(0, false), (1, true)] {
+                    g.fuse_ip = fuse_ip;
+                    g.prof = Profile::default();
+                    g.batched(|g| g.relinearize(c, &keys.0, &keys.1, fhe.t()))?;
+                    t[side].push(g.prof.total());
+                    kern[side] = g.prof.0.iter().map(|(k, v)| (*k, v.0, v.1)).collect();
+                }
+            }
+            for (side, what) in [(0, "separate inner product (ks_ip)"), (1, "inner product in the digit column NTT (ks_ntt)")] {
+                let v = &mut t[side];
+                v.sort_by(f64::total_cmp);
+                let mut k = std::mem::take(&mut kern[side]);
+                k.push(("median", v[v.len() / 2], 1));
+                k.push(("max", v[v.len() - 1], 1));
+                push(&format!("relinearize, {what}, 10 interleaved runs, sum of GPU kernel intervals (min)"), None, Some((v[0], k)), None);
+            }
+            // Amdahl: the same submission with some kernels not run at all (the output is wrong). What is left
+            // bounds what speeding those kernels up can gain.
+            for (fuse_ip, stub) in [
+                (false, &["ks_ip"][..]),
+                (false, &["ks_ip", "ntt_cols"][..]),
+                (false, &["ntt_rows", "ntt_cols"][..]),
+                (false, &["slot", "convert", "copy", "md_fin"][..]),
+                (true, &["ks_ntt"][..]),
+                (true, &["ntt_rows", "ntt_cols", "ks_ntt"][..]),
+            ] {
+                g.fuse_ip = fuse_ip;
+                g.skip = stub.to_vec();
+                let gp = best_gpu(g, reps, |g| g.batched(|g| g.relinearize(c, &keys.0, &keys.1, fhe.t())));
+                g.skip.clear();
+                let gp = gp?;
+                let path = if fuse_ip { "ks_ntt" } else { "separate inner product" };
+                push(&format!("Amdahl: relinearize ({path}, one submission) with {} not run (output wrong)", stub.join(" + ")), None, Some(gp), None);
+            }
+            g.fuse_ip = saved_ip;
             g.fuse = saved;
+            // Roofline of the key inner product of one HybridR2 relinearization at 432 GB/s (RX 6750 XT GDDR6),
+            // in R2 components of `comp_bytes`. Floor: the key words (b and resident a, 2 keys x L digits x
+            // (L + 1) primes x 2 halves) read once. Ideal of each schedule: the bytes it must move.
+            //   separate: 2 L^2 converted digits' last column pass (read + write), then per prime ks_ip reads
+            //             L digits + 2 L key halves and writes u (first key) or reads and writes u (second key);
+            //   ks_ntt:   per prime 2 L digits (L^2 of them before their column pass) + 4 L key halves read,
+            //             u written once.
+            let gbs = 432e9;
+            let floor = (2 * L * (L + 1) * 2) as f64;
+            let sep = (2 * 2 * L * L + (L + 1) * ((3 * L + 2) + (3 * L + 4))) as f64;
+            let fused = ((L + 1) * (2 * L + 4 * L + 2)) as f64;
+            for (what, comps) in [
+                ("physical floor: key words read once", floor),
+                ("protocol ideal: last column pass of the converted digits + ks_ip (bytes)", sep),
+                ("protocol ideal: ks_ntt (bytes)", fused),
+            ] {
+                let bytes = comps * comp_bytes as f64;
+                push(&format!("roofline, key inner product of one relinearization, {what}, {comps} components at 432 GB/s"), None, Some((bytes / gbs * 1e3, Vec::new())), Some(bytes as usize));
+            }
             dkeys = Some(keys);
         }
         if let (Some(g), Some(c), Some((ka, kb))) = (g.as_deref_mut(), dc, dkeys) {

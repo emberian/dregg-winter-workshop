@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// Key inner product fused into the last forward NTT pass of the digits (HybridR2 relinearization, one RNS
+// prime p_j, R2 data, key `a` halves resident):
+//   u0 (+)= sum_s D_s kb_s 2^-64 mod p      u1 (+)= sum_s D_s ka_s 2^-64 mod p
+// over up to four sources s (both digits of c_2 under k_Z and of c_3 under k_XZ). Bit `s` of `nttmask` says
+// that D_s still needs the forward column NTT (a converted digit after its slot and row passes); otherwise D_s
+// is already in the evaluation domain (the digit c_i itself at j = i) and is read directly.
+//
+// A workgroup owns one column strip of ntt_body.glsl's column mode: S = 2^logs adjacent columns of one
+// n x n plane, n S <= 4096 points. Each invocation keeps the two accumulators of its n S / KS_LS points
+// in registers across the sources; a transformed digit lives only in workgroup memory, and the key words
+// are read once. Only u0 and u1 are written. Every term is reduced to a canonical residue, so the result
+// is the CPU's ks_acc_r2key word for word.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// KS_LS invocations per workgroup (256, 512 or 1024): each keeps 4096 / KS_LS accumulator pairs.
+#ifndef KS_LS
+#define KS_LS 256
+#endif
+#define NTT_LS uint(KS_LS)
+layout(local_size_x = KS_LS) in;
+layout(set = 0, binding = 0) readonly buffer D0 { uint64_t d0[]; };
+layout(set = 0, binding = 1) readonly buffer D1 { uint64_t d1[]; };
+layout(set = 0, binding = 2) readonly buffer D2 { uint64_t d2[]; };
+layout(set = 0, binding = 3) readonly buffer D3 { uint64_t d3[]; };
+layout(set = 0, binding = 4) readonly buffer KB0 { uint64_t kb0[]; };
+layout(set = 0, binding = 5) readonly buffer KB1 { uint64_t kb1[]; };
+layout(set = 0, binding = 6) readonly buffer KB2 { uint64_t kb2[]; };
+layout(set = 0, binding = 7) readonly buffer KB3 { uint64_t kb3[]; };
+layout(set = 0, binding = 8) readonly buffer KA0 { uint64_t ka0[]; };
+layout(set = 0, binding = 9) readonly buffer KA1 { uint64_t ka1[]; };
+layout(set = 0, binding = 10) readonly buffer KA2 { uint64_t ka2[]; };
+layout(set = 0, binding = 11) readonly buffer KA3 { uint64_t ka3[]; };
+layout(set = 0, binding = 12) buffer U0 { uint64_t u0[]; };
+layout(set = 0, binding = 13) buffer U1 { uint64_t u1[]; };
+layout(set = 0, binding = 14) readonly buffer Tab { uint64_t tab[]; };
+layout(push_constant) uniform Push {
+    uint n;
+    uint logn;
+    uint pb;
+    uint gx;
+    uint groups;
+    uint logs;
+    uint nsrc;
+    uint nttmask;
+    uint first;
+} pc;
+
+shared uint64_t sm[4096];
+
+#include "ntt_fwd_stages.glsl"
+
+// Point k of this invocation (q = tid + KS_LS k < n S <= 4096) is at a0 + (q >> logs) n + (q & cm). The
+// accumulators are separate variables, not arrays: AMDVLK keeps a per-invocation array of 64-bit words in
+// scratch memory even when every index is a constant.
+uint64_t ld(uint s, uint a) {
+    return s == 0u ? d0[a] : s == 1u ? d1[a] : s == 2u ? d2[a] : d3[a];
+}
+uint64_t ldb(uint s, uint a) {
+    return s == 0u ? kb0[a] : s == 1u ? kb1[a] : s == 2u ? kb2[a] : kb3[a];
+}
+uint64_t lda(uint s, uint a) {
+    return s == 0u ? ka0[a] : s == 1u ? ka1[a] : s == 2u ? ka2[a] : ka3[a];
+}
+
+uint addr(uint tid, uint k, uint a0, uint n, uint logs, uint cm) {
+    uint q = tid + k * NTT_LS;
+    return a0 + (q >> logs) * n + (q & cm);
+}
+
+void acc_step(uint s, bool tr, uint k, uint total, uint tid, uint a0, uint n, uint logs, uint cm, uint64_t p, uint64_t mu,
+              inout uint64_t c0, inout uint64_t c1) {
+    if (tid + k * NTT_LS >= total) {
+        return;
+    }
+    uint a = addr(tid, k, a0, n, logs, cm);
+    uint64_t x;
+    if (tr) {
+        uint64_t p2 = p << 1;
+        x = sm[tid + k * NTT_LS];
+        x = x >= p2 ? x - p2 : x;
+        x = x >= p ? x - p : x;
+    } else {
+        x = ld(s, a);
+    }
+    c0 = addmod(c0, montmul(x, ldb(s, a), p, mu), p);
+    c1 = addmod(c1, montmul(x, lda(s, a), p, mu), p);
+}
+
+void out_step(uint k, uint total, uint tid, uint a0, uint n, uint logs, uint cm, uint64_t p, uint64_t c0, uint64_t c1) {
+    if (tid + k * NTT_LS >= total) {
+        return;
+    }
+    uint a = addr(tid, k, a0, n, logs, cm);
+    if (pc.first != 0u) {
+        u0[a] = c0;
+        u1[a] = c1;
+    } else {
+        u0[a] = addmod(u0[a], c0, p);
+        u1[a] = addmod(u1[a], c1, p);
+    }
+}
+
+#if KS_LS == 1024
+#define ALLK(M) M(0) M(1) M(2) M(3)
+#elif KS_LS == 512
+#define ALLK(M) M(0) M(1) M(2) M(3) M(4) M(5) M(6) M(7)
+#else
+#define ALLK(M) M(0) M(1) M(2) M(3) M(4) M(5) M(6) M(7) M(8) M(9) M(10) M(11) M(12) M(13) M(14) M(15)
+#endif
+#define DECL(K) uint64_t x##K = 0ul, y##K = 0ul;
+#define STEP(K) acc_step(s, tr, uint(K), total, tid, a0, n, logs, cm, p, mu, x##K, y##K);
+#define OUT(K) out_step(uint(K), total, tid, a0, n, logs, cm, p, x##K, y##K);
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint g = gl_WorkGroupID.y * pc.gx + gl_WorkGroupID.x;
+    if (g >= pc.groups) {
+        return;
+    }
+    uint n = pc.n, logs = pc.logs, cm = (1u << logs) - 1u;
+    uint per = n >> logs;
+    uint l = g / per, zs = g - l * per;
+    uint a0 = l * n * n + (zs << logs);
+    uint total = n << logs;
+    uint64_t p = tab[pc.pb + TAB_P], mu = tab[pc.pb + TAB_MU];
+    ALLK(DECL)
+    for (uint s = 0u; s < pc.nsrc; s++) {
+        bool tr = ((pc.nttmask >> s) & 1u) != 0u;
+        if (tr) {
+            for (uint q = tid; q < total; q += NTT_LS) {
+                sm[q] = ld(s, a0 + (q >> logs) * n + (q & cm));
+            }
+            memoryBarrierShared();
+            barrier();
+            ntt_fwd_stages(tid, n, pc.logn, logs, pc.pb + TAB_TW, p);
+        }
+        ALLK(STEP)
+        // The next source's load overwrites sm.
+        memoryBarrierShared();
+        barrier();
+    }
+    ALLK(OUT)
+}

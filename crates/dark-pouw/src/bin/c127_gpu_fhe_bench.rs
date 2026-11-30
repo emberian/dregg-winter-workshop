@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Bit-exact gate and phase timings of the C127 `ct x ct` datapath on a Vulkan device against the CPU path.
 //!
-//! Usage: `c127_gpu_fhe_bench [--n 512] [--k1 8] [--rank 8] [--reps 5] [--tile-rows R] [--col-strip S] [--row-strip S] [--fuse] [--native-gemm] [--skip-gate]
+//! Usage: `c127_gpu_fhe_bench [--n 512] [--k1 8] [--rank 8] [--reps 5] [--tile-rows R] [--col-strip S] [--row-strip S] [--fuse] [--fuse-ip] [--native-gemm] [--skip-gate]
 //! [--tensor-only] [--cpu-only] [--relin hybrid|galois] [--json PATH]`
 //!
 //! The gate compares every device phase with its CPU function word for word and runs the mutation teeth; the
@@ -67,6 +67,20 @@ fn main() {
         if flag("--fuse") {
             g.fuse = true;
         }
+        if let Some(i) = args.iter().position(|a| a == "--ks-ntt-spv") {
+            // `--ks-ntt-spv PATH`: a ks_ntt.comp build with another workgroup size.
+            g.load_ks_ntt(&std::fs::read(&args[i + 1]).expect("read SPIR-V")).expect("load ks_ntt variant");
+        }
+        if flag("--kernel-stats") {
+            // Driver register / occupancy statistics of the main kernels (DPW_VK_PIPELINE_STATS=1), then exit.
+            for (name, st) in g.kernel_stats().expect("kernel statistics") {
+                println!("{name}: {}", st.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(", "));
+            }
+            return;
+        }
+        if flag("--fuse-ip") {
+            g.fuse_ip = true;
+        }
         if !flag("--skip-gate") {
             if !tensor_only {
                 gate::transforms(g, &mut rep).expect("transform gate");
@@ -74,6 +88,7 @@ fn main() {
                     RelinMode::HybridR2 => gate::key_switch(g, &fx.fhe, &fx.tc, &mut rep).expect("key-switch gate"),
                     RelinMode::GaloisBsgs => gate::galois(g, &fx.fhe, &fx.tc, &mut rep).expect("GaloisBsgs gate"),
                 }
+                gate::fused_key_inner_product(g, &fx.fhe, &fx.tc, &mut rep).expect("fused inner product gate");
             }
             gate::tensors(g, &fx, &mut rep).expect("tensor gate");
             gate::lora(g, &fx, &mut rep).expect("LoRA forward gate");
