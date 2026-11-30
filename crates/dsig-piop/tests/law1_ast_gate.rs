@@ -254,6 +254,29 @@ const SCOPED_HOMES: &[(&str, &[&str], &[&str], &[&str], &str)] = &[
     ),
 ];
 
+/// Constructor methods a [`SCOPED_HOMES`] item of the file may call although they return a type
+/// it may not build, as (file, `Type::method`, reason): a method of a type it may build has the
+/// same name, and the gate cannot tell the receivers apart. Each is checked to be such a
+/// collision and to be needed; a new collision (say a `Region::compose` beside
+/// `OpenHypergraph::compose`) is not excused until it is listed here.
+const SCOPED_COLLISIONS: &[(&str, &str, &str)] = &[
+    (
+        "dsig-hypergraph/src/open_hypergraph.rs",
+        "RegionBuilder::finish",
+        "the hypergraph `Builder::finish`; this file does not import the weld's `RegionBuilder`",
+    ),
+    (
+        "dsig-hypergraph/src/pancake_catena_weld.rs",
+        "Builder::finish",
+        "the regions' `RegionBuilder::finish`; the hypergraph `Builder` is private to open_hypergraph.rs",
+    ),
+    (
+        "dsig-hypergraph/src/pancake_catena_weld.rs",
+        "PanMachine::call",
+        "the regions' `RegionBuilder::call`; `PanMachine::call` returns a Pancake value, not a circuit",
+    ),
+];
+
 /// Functions allowed to contain fixed constraint polynomials, as (file, functions, reason); the
 /// waiver covers exactly those functions' lines. Relative to `crates/`.
 const AUTHORING_ALLOWLIST: &[(&str, &[&str], &str)] = &[
@@ -1530,8 +1553,23 @@ fn ctor_methods(files: &[(String, String)], krates: &[&str]) -> Vec<(String, Str
             let [.., ty, m] = segs[..] else { continue };
             let Some(k) = toks.iter().position(|x| x.line == a && x.s == "fn") else { continue };
             let Some(open) = (k..toks.len()).find(|&j| toks[j].s == "{" || toks[j].s == ";") else { continue };
-            let takes_self = toks[k..open].iter().any(|x| x.s == "self");
-            let ret = return_type(&lines, a).unwrap_or_default();
+            // `self` as the first parameter.
+            let Some(paren) = (k..open).find(|&j| toks[j].s == "(") else { continue };
+            let first_end = (paren + 1..open).find(|&j| toks[j].s == "," || toks[j].s == ")").unwrap_or(open);
+            let takes_self = toks[paren + 1..first_end].iter().any(|x| x.s == "self");
+            // Lifetimes dropped, so `&'a T` reads as a borrow.
+            let raw = return_type(&lines, a).unwrap_or_default();
+            let mut ret = String::new();
+            let mut chars = raw.chars().peekable();
+            while let Some(c) = chars.next() {
+                if c == '\'' {
+                    while chars.peek().is_some_and(|c| c.is_alphanumeric() || *c == '_') {
+                        chars.next();
+                    }
+                } else {
+                    ret.push(c);
+                }
+            }
             let held: Vec<String> = words_of(&ret)
                 .iter()
                 .filter(|(p, _)| !ret[..*p].trim_end().trim_end_matches(['[', '(']).ends_with('&'))
@@ -1547,12 +1585,15 @@ fn ctor_methods(files: &[(String, String)], krates: &[&str]) -> Vec<(String, Str
 
 /// Whether `t[k]` is inside the parentheses of a `matches!(..)`.
 fn in_matches(t: &[Tok], k: usize) -> bool {
+    // Only the pattern: after the scrutinee's top-level comma, and not inside a block.
     let mut depth = 0i32;
+    let mut comma = false;
     for j in (0..k).rev() {
         match t[j].s.as_str() {
             ")" | "]" | "}" => depth += 1,
             "(" | "[" | "{" if depth > 0 => depth -= 1,
-            "(" => return j >= 2 && t[j - 1].s == "!" && t[j - 2].s == "matches",
+            "," if depth == 0 => comma = true,
+            "(" => return comma && j >= 2 && t[j - 1].s == "!" && t[j - 2].s == "matches",
             "[" | "{" => return false,
             _ => {}
         }
@@ -1562,30 +1603,47 @@ fn in_matches(t: &[Tok], k: usize) -> bool {
 
 /// The lines in tokens `t` on lines `a..=b` where a [`SCOPED_HOMES`] item names a shaped type
 /// outside `builds` and `names`, uses a type of `names` (not of `builds`) as a path outside a
-/// pattern, or calls a method ([`ctor_methods`]) returning a visible shaped type outside
-/// `builds`, unless a type of `builds` has a method of that name.
-fn scoped_foreign(t: &[Tok], a: usize, b: usize, seen: &[String], builds: &[&str], names: &[&str], ctors: &[(String, String, Vec<String>)]) -> Vec<usize> {
+/// pattern (`T::f`, `<T as Tr>::f`, `<T>::f`, a literal `T { .. }`, and in `use`), or calls a
+/// method `.m(..)` or
+/// `.m::<..>(..)` ([`ctor_methods`]) returning a visible shaped type outside `builds`, unless
+/// that `Type::m` is one of the file's [`SCOPED_COLLISIONS`] (`excused`).
+#[allow(clippy::too_many_arguments)]
+fn scoped_foreign(
+    t: &[Tok],
+    a: usize,
+    b: usize,
+    seen: &[String],
+    builds: &[&str],
+    names: &[&str],
+    ctors: &[(String, String, Vec<String>)],
+    excused: &[&str],
+) -> Vec<usize> {
     let mut out = Vec::new();
-    for k in 0..t.len() {
-        if t[k].line < a || t[k].line > b {
-            continue;
-        }
+    let first = t.partition_point(|x| x.line < a);
+    for k in (first..t.len()).take_while(|&k| t[k].line <= b) {
         let s = t[k].s.as_str();
         let own = builds.contains(&s);
         if seen.iter().any(|x| x == s) && !own {
-            let path_use = t.get(k + 1).is_some_and(|x| x.s == "::") && !in_use(t, k);
+            let next = t.get(k + 1).map_or("", |x| x.s.as_str());
+            let qualified = next == "as" || (k > 0 && t[k - 1].s == "<" && next == ">" && t.get(k + 2).is_some_and(|x| x.s == "::"));
+            // A struct literal `T { .. }` (not a declaration, an impl head or a return type).
+            let prev = if k > 0 { t[k - 1].s.as_str() } else { "" };
+            let literal = next == "{" && !["->", "impl", "for", "struct", "enum", "union", "trait", "dyn"].contains(&prev);
+            let path_use = next == "::" || qualified || literal;
             let end = path_end(t, k) + 1;
             let end = if t.get(end).is_some_and(|x| x.s == "(" || x.s == "{") { close(t, end) } else { end };
-            if !names.contains(&s) || (path_use && !in_pattern(t, k, end) && !in_matches(t, k)) {
+            if !names.contains(&s) || qualified || in_use(t, k) || (path_use && !in_pattern(t, k, end) && !in_matches(t, k)) {
                 out.push(t[k].line);
             }
         }
-        if s == "." && t.get(k + 2).is_some_and(|x| x.s == "(") {
+        if s == "." && t.get(k + 2).is_some_and(|x| x.s == "(" || x.s == "::") {
             let m = t[k + 1].s.as_str();
-            let builds_other =
-                ctors.iter().any(|(_, n, held)| n == m && held.iter().any(|r| seen.contains(r) && !builds.contains(&r.as_str())));
-            let ambiguous = ctors.iter().any(|(ty, n, _)| n == m && builds.contains(&ty.as_str()));
-            if builds_other && !ambiguous {
+            let builds_other = ctors.iter().any(|(ty, n, held)| {
+                n == m
+                    && held.iter().any(|r| seen.contains(r) && !builds.contains(&r.as_str()))
+                    && !excused.contains(&format!("{ty}::{n}").as_str())
+            });
+            if builds_other {
                 out.push(t[k].line);
             }
         }
@@ -1601,6 +1659,8 @@ struct Exempt<'a> {
     /// `(file, item, types it may build, types it may only name)` of the [`SCOPED_HOMES`] items
     /// (also in `tape_home`).
     scoped: Vec<(&'a str, &'a str, &'a [&'a str], &'a [&'a str])>,
+    /// `(file, Type::method)` of [`SCOPED_COLLISIONS`].
+    collisions: Vec<(&'a str, &'a str)>,
     ffi_transmute: Vec<&'a str>,
     fixtures: Vec<&'a str>,
     values: Vec<(&'a str, &'a str)>,
@@ -1619,6 +1679,7 @@ impl Exempt<'static> {
                 .iter()
                 .flat_map(|(p, items, builds, names, _)| items.iter().map(move |i| (*p, *i, *builds, *names)))
                 .collect(),
+            collisions: SCOPED_COLLISIONS.iter().map(|(p, m, _)| (*p, *m)).collect(),
             ffi_transmute: FFI_TRANSMUTE_ALLOWLIST.iter().map(|(p, _)| *p).collect(),
             fixtures: ENGINE_TEST_FIXTURES.iter().map(|(p, _)| *p).collect(),
             values: VALUE_TYPES.iter().map(|(p, n, _)| (*p, *n)).collect(),
@@ -1685,7 +1746,9 @@ fn scan_with(files: &[(String, String)], ex: &Exempt) -> Vec<Violation> {
         for (name, a, b) in tape_items(&toks) {
             if ex.tape_home.contains(&(path.as_str(), name.as_str())) {
                 let entry = ex.scoped.iter().find(|(p, i, _, _)| *p == path.as_str() && *i == name.as_str());
-                let outside = entry.map_or_else(Vec::new, |(_, _, builds, names)| scoped_foreign(&toks, a, b, &seen, builds, names, &ctors));
+                let excused: Vec<&str> = ex.collisions.iter().filter(|(p, _)| *p == path.as_str()).map(|(_, m)| *m).collect();
+                let outside = entry
+                    .map_or_else(Vec::new, |(_, _, builds, names)| scoped_foreign(&toks, a, b, &seen, builds, names, &ctors, &excused));
                 if outside.is_empty() {
                     waived.push((a, b));
                 }
@@ -2054,6 +2117,22 @@ fn allowlist_entries_exist_are_exact_and_each_is_needed() {
     let n = all_scoped.len();
     all_scoped.dedup();
     assert_eq!(n, all_scoped.len(), "an item is in two SCOPED_HOMES entries");
+    // A listed collision is a constructor of a type some entry of the file may not build, a type
+    // that entry may build has a method of the same name, and dropping it adds violations.
+    let krates: Vec<&str> = SCOPED_HOMES.iter().map(|(p, _, _, _, _)| p.split('/').next().unwrap_or("")).collect();
+    let ctors = ctor_methods(&files, &krates);
+    for (k, (p, tm, _)) in SCOPED_COLLISIONS.iter().enumerate() {
+        let (ty, m) = tm.split_once("::").unwrap();
+        let real_collision = SCOPED_HOMES.iter().filter(|e| e.0 == *p).any(|(_, _, builds, _, _)| {
+            ctors.iter().any(|(t, n, held)| t == ty && n == m && held.iter().any(|r| !builds.contains(&r.as_str())))
+                && ctors.iter().any(|(t, n, _)| n == m && builds.contains(&t.as_str()))
+        });
+        assert!(real_collision, "{p} {tm} is not a constructor colliding with a method of a type the file may build");
+        let mut ex = real.clone();
+        ex.collisions.remove(k);
+        let v = added(&files, &base, &ex);
+        assert!(!v.is_empty() && v.iter().all(|x| x.path == *p), "{p} {tm} is listed but not needed, or reaches other files: {v:?}");
+    }
     assert!(!base.iter().any(|v| v.rule == "scoped-home-foreign-type"), "{:?}", base.iter().filter(|v| v.rule == "scoped-home-foreign-type").collect::<Vec<_>>());
     // A tape-home item waives only the authoring rules, only inside that item, and each needs
     // it: dropping one must add violations, all inside the item.
@@ -2281,6 +2360,7 @@ fn planted_scoped_home_violations_fire() {
     let agentic = "pub fn agentic_pipeline(w0: &[Fp], eta: Fp, catena: &Region) -> Result<AgenticPipeline, WeldError> {";
     let boxr = "pub fn box_region(label: &str, hg: OpenHypergraph) -> Result<Region, WeldError> {";
     let lora = "pub fn lora_forward(w0: &[Fp]) -> Result<OpenHypergraph, LoadError> {";
+    let entry = "fn pinned_entry(region: &Region, spec: &ProofSpec) -> Result<&'static PinnedRegionCircuit, WeldError> {";
     let inside: &[(&str, &str, &str)] = &[
         (pan, "    let _c: Option<RegionCircuit> = None;", ""),
         (pan, "    let _c: Option<Circ> = None;", "\ntype Circ = RegionCircuit;\n"),
@@ -2290,6 +2370,13 @@ fn planted_scoped_home_violations_fire() {
         (boxr, "    let _i = OpenHypergraph::identity(&[]);", ""),
         (boxr, "    let _t = hg.tensor(&hg);", ""),
         (lora, "    let _s = OpenHypergraph::singleton(Op::Mul, &[]);", ""),
+        (entry, "    let _f = PinnedRegionCircuit { name: String::new(), ..pinned_region(region, spec)?.clone() };", ""),
+        (boxr, "    let _q = <OpenHypergraph as Clone>::clone(&hg);", ""),
+        (boxr, "    let _u = matches!(OpenHypergraph::identity(&[]), _);", ""),
+        (boxr, "    use crate::open_hypergraph::OpenHypergraph as G;", ""),
+        // A method of a type the item may build with the name of a hypergraph constructor does
+        // not excuse the constructor: only listed collisions are excused.
+        (pan, "    let _k = lora_forward(&[]).unwrap().compose(&lora_forward(&[]).unwrap());", "\nimpl Region {\n    pub fn compose(&self, o: &Region) -> Option<Region> {\n        let _ = o;\n        None\n    }\n}\n"),
     ];
     for (sig, line, extra) in inside {
         assert_eq!(real.matches(sig).count(), 1, "{sig}");

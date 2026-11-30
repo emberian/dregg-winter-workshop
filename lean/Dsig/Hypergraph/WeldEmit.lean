@@ -215,6 +215,8 @@ def weldChecks (_u : Unit := ()) : List (String × Bool) :=
   | .ok es =>
     ("weld region names distinct", decide (es.map (·.1)).Nodup) ::
     ("weld region keys and widths distinct", decide (es.map fun (_, k, b, _) => (k, b)).Nodup) ::
+    ("weld two-table exceptions are pinned and read two tables",
+      weldTwoTableRegions.all fun n => es.any fun (m, _, _, c) => m == n && !c.oneTable) ::
     es.map fun (n, _, _, c) => (n, c.net.ordered && c.hg.wf && c.hintsOk && (c.oneTable || weldTwoTableRegions.contains n))
 
 def encodeWeldBundle (es : List (String × String × List Nat × RegionCircuit)) : Dcbor.Cbor :=
