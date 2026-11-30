@@ -34,12 +34,14 @@
 //!   is `-sum_j s^T E_j r_j`. If some `E_j != 0` it vanishes with probability `<= 2 / p61` over the coin
 //!   (`freivalds_batch_count`), and the MAC of the opened zero cannot be forged except with probability `1 / p61`
 //!   (`mac_stream_forgery_fp61`). The weight's MAC uses each custodian's own copies: a custodian that uses a wrong
-//!   copy of `W_p` in both the product and the check shifts the value of `w_j` without the `Delta_p` part of its
-//!   MAC, which only the other holders add, and is caught by the zero test's MAC.
+//!   copy `W_p + delta` in its check shifts the value of `w_j` without the `Delta_p` part of its MAC, which only the
+//!   other holders add (`rss_weight_copy_residual`). Its product cannot follow the same wrong copy everywhere: the
+//!   other holder of `W_p` computes `X'_{p+2} W_p` with the dealt copy, so the zero test's value is
+//!   `s^T X'_{p+2} delta r`, not zero, as well (the `rss_weight_copy` row).
 //!
 //! Who learns what: a custodian sees its two weight shares (uniform), the masked `X'_{p+1}` (uniform given its view),
-//! the `auth3` openings (uniform), the coin (public), the Beaver openings of the check (uniform masks) and the
-//! zero test's MAC shares (of a value that is zero when nobody deviates). The client sees only what the enclosing
+//! the `auth3` openings (uniform), the coin (public), and in the check the re-randomized hand-offs from dealer 0, the
+//! Beaver openings (dealt masks) and the zero test's re-randomized MAC share (`rss_full_view_same_law`). The client sees only what the enclosing
 //! protocol opens to it. A corrupt custodian can make the run abort; whether it aborts depends on the coin and on its
 //! own deviation, not on the secret inputs.
 

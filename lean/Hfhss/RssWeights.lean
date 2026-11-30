@@ -11,7 +11,8 @@ Models `crates/dark-pouw/src/bin/bonsai27b_full_layer0_3proc/rss.rs`. The owner 
 
 1. **Algebra of the formulas.** The local products `Z_p = X'_p S_p + X'_{p+1} W_p` of the three
    custodians sum to `X W` for any shares, and the two zero sharings cancel
-   (`rss_local_product_sum`, `rss_product_sum`, entrywise over matrices `rss_matmul_sum`). The local
+   (`rss_local_product_sum`, `rss_product_sum`, entrywise over matrices `rss_matmul_sum`, and with the
+   zero sharings over matrices `rss_matmul_sum_masked`). The local
    MAC share `Δ_{p+2} W_p + Δ_{p+1} S_p` sums to `Δ W` (`rss_weight_mac_sum`). A custodian that uses
    `W_p + δ` in both its value and MAC share leaves the MAC residual `-Δ_p δ`, whose key part it
    does not hold (`rss_weight_copy_residual`).
@@ -75,6 +76,34 @@ theorem rss_matmul_sum {t k n : Nat} (X0 X1 X2 : DarkPouw.Mat Fp61 t k) (W0 W1 W
   rw [← DarkPouw.ringSum_add, ← DarkPouw.ringSum_add]
   exact DarkPouw.ringSum_congr (fun c => rss_local_product_sum _ _ _ _ _ _)
 
+/-- `rss_matmul_sum` with both zero sharings as `rss_matmul` applies them: the activation shares are shifted by
+    matrices `F_p` with `F_0 + F_1 + F_2 = 0` entrywise, and each output share by `G_p` with `G_0 + G_1 + G_2 = 0`
+    (stated as `F_2 = -(F_0 + F_1)`, `G_2 = -(G_0 + G_1)`). -/
+theorem rss_matmul_sum_masked {t k n : Nat} (X0 X1 X2 F0 F1 F2 : DarkPouw.Mat Fp61 t k)
+    (W0 W1 W2 : DarkPouw.Mat Fp61 n k) (G0 G1 G2 : DarkPouw.Mat Fp61 t n)
+    (hF : ∀ i c, F2 i c = -(F0 i c + F1 i c)) (hG : ∀ i j, G2 i j = -(G0 i j + G1 i j)) (i : Fin t) (j : Fin n) :
+    (DarkPouw.ringSum k (fun c => localTerm (X0 i c + F0 i c) (X1 i c + F1 i c) (W0 j c) (W1 j c)) + G0 i j)
+      + (DarkPouw.ringSum k (fun c => localTerm (X1 i c + F1 i c) (X2 i c + F2 i c) (W1 j c) (W2 j c)) + G1 i j)
+      + (DarkPouw.ringSum k (fun c => localTerm (X2 i c + F2 i c) (X0 i c + F0 i c) (W2 j c) (W0 j c)) + G2 i j)
+      = DarkPouw.ringSum k (fun c => (X0 i c + X1 i c + X2 i c) * (W0 j c + W1 j c + W2 j c)) := by
+  let Y0 : DarkPouw.Mat Fp61 t k := fun i c => X0 i c + F0 i c
+  let Y1 : DarkPouw.Mat Fp61 t k := fun i c => X1 i c + F1 i c
+  let Y2 : DarkPouw.Mat Fp61 t k := fun i c => X2 i c + F2 i c
+  have hm := rss_matmul_sum Y0 Y1 Y2 W0 W1 W2 i j
+  have hs : DarkPouw.ringSum k (fun c => (Y0 i c + Y1 i c + Y2 i c) * (W0 j c + W1 j c + W2 j c))
+      = DarkPouw.ringSum k (fun c => (X0 i c + X1 i c + X2 i c) * (W0 j c + W1 j c + W2 j c)) :=
+    DarkPouw.ringSum_congr (fun c => by
+      have h := hF i c
+      show ((X0 i c + F0 i c) + (X1 i c + F1 i c) + (X2 i c + F2 i c)) * _ = _
+      rw [h]; grind)
+  have hg := hG i j
+  generalize hA : DarkPouw.ringSum k (fun c => localTerm (Y0 i c) (Y1 i c) (W0 j c) (W1 j c)) = A at hm
+  generalize hB : DarkPouw.ringSum k (fun c => localTerm (Y1 i c) (Y2 i c) (W1 j c) (W2 j c)) = B at hm
+  generalize hC : DarkPouw.ringSum k (fun c => localTerm (Y2 i c) (Y0 i c) (W2 j c) (W0 j c)) = C at hm
+  show (A + G0 i j) + (B + G1 i j) + (C + G2 i j) = _
+  rw [← hs, ← hm, hg]
+  grind
+
 /-- Local MAC share of a replicated weight (`RssBatch::verify`): custodian `p` holds
     `Δ_{p+2} w_p + Δ_{p+1} (w_p + w_{p+1})`. -/
 def weightMac (dn dnn wp wn : Fp61) : Fp61 := dnn * wp + dn * (wp + wn)
@@ -84,8 +113,10 @@ theorem rss_weight_mac_sum (Δ0 Δ1 Δ2 w0 w1 w2 : Fp61) :
       = (Δ0 + Δ1 + Δ2) * (w0 + w1 + w2) := by
   unfold weightMac; grind
 
-/-- Custodian 0 computes with `w_0 + δ` (value share and its own MAC share); custodian 2 still holds the
-    dealt `w_0`. The MAC residual is `-Δ_0 δ`, and `Δ_0` is the key part custodian 0 lacks. -/
+/-- Custodian 0 computes the MAC of its weight share with `w_0 + δ` (value share and its own MAC share); custodian 2
+    still holds the dealt `w_0`. The MAC residual of the weight vector is `-Δ_0 δ`, and `Δ_0` is the key part
+    custodian 0 lacks. In `rss_weight_copy` the zero test also sees a value residual (custodian 2's product term
+    `X'_2 W_0` uses the dealt copy); this theorem is the MAC part alone. -/
 theorem rss_weight_copy_residual (Δ0 Δ1 Δ2 w0 w1 w2 δ : Fp61) :
     (weightMac Δ1 Δ2 (w0 + δ) w1 + weightMac Δ2 Δ0 w1 w2 + weightMac Δ0 Δ1 w2 w0)
       - (Δ0 + Δ1 + Δ2) * ((w0 + δ) + w1 + w2) = -(Δ0 * δ) := by
@@ -333,3 +364,7 @@ end Hfhss.RssWeights
 /-- info: 'Hfhss.RssWeights.rss_full_view_same_law' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms Hfhss.RssWeights.rss_full_view_same_law
+
+/-- info: 'Hfhss.RssWeights.rss_matmul_sum_masked' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.RssWeights.rss_matmul_sum_masked
