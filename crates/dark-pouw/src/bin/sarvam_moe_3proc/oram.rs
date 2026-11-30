@@ -133,13 +133,9 @@ impl Oram {
         for x in 0..n {
             let row = &mut t[x * width..(x + 1) * width];
             if x < e {
-                for (c, &v) in w.gate_up[x * 2 * f * d..(x + 1) * 2 * f * d].iter().enumerate() {
+                let blk = w.gate_up.decode_rows(x * 2 * f, (x + 1) * 2 * f).into_iter().chain(w.down.decode_rows(x * d, (x + 1) * d));
+                for (c, v) in blk.enumerate() {
                     row[c] = fp_i(v as i64);
-                }
-                for j in 0..d {
-                    for c in 0..f {
-                        row[2 * f * d + j * f + c] = fp_i(w.down[j * e * f + x * f + c] as i64);
-                    }
                 }
             }
             row[bw + x] = 1;
@@ -332,6 +328,7 @@ impl ExpertAccess for Oram {
             let gws: Vec<RssWeight> = cand.iter().map(|&j| Self::block(ep, j, 0, 2 * f, d)).collect();
             let mut batch = RssBatch::new(p);
             let gs: Vec<Au> = gws.iter().map(|wq| batch.matmul(p, &xt, wq, 1)).collect();
+            p.stage("oram_gate_up_check");
             batch.verify(p);
             checked += nq;
             // g_i = sum_q sel_(i,q) G_q
@@ -368,6 +365,7 @@ impl ExpertAccess for Oram {
             let dws: Vec<RssWeight> = cand.iter().map(|&j| Self::block(ep, j, 2 * f * d, d, f)).collect();
             let mut batch = RssBatch::new(p);
             let ds: Vec<Au> = (0..nq).map(|qi| batch.matmul(p, &hq[qi], &dws[qi], 1)).collect();
+            p.stage("oram_down_check");
             batch.verify(p);
             checked += nq;
             for dq in &ds {

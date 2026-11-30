@@ -51,7 +51,9 @@ step reuse and its strongest alternative.
   * `ref`: base model, 50 steps, exact. Every LPIPS/PSNR is against it.
   * `spline_floor`: all steps, every SiLU and exponent through a fresh-bucket quadratic spline (256 and 2048
     buckets, domain calibrated on the first 4 prompts' reference runs). The approximation floor of the dark gates.
-  * Equal budget: `steps_17` (= 50 / 3 full steps, the budget of a `K = 3` scheme) and `steps_25`.
+  * Equal budget: `steps_17` (= 50 / 3 full steps, the budget of a `K = 3` scheme) and `steps_25`. Equal in spline
+    gates; only the `block_*` variants are equal in total, because the tangent and stale variants also pay one or two
+    secret products per element on every reused step (counted in `runs.jsonl`).
   * `distilled_4`: FLUX.2 [klein] 4B, 4 steps, 4 forwards (vs 100 for the base model).
 * **What would refute it.** Reuse is worth building only if, at equal gate budget, it is closer to the reference
   than running fewer steps, and if the distilled model at its far lower budget does not already match it.
@@ -98,6 +100,12 @@ rate. LPN delegation sends 49 GB per distilled 512x512 image.
   per layer and flat in context), a fixed attention window, or a score kernel near the price of a product (64 B
   instead of 7.1 KB per score would move the byte crossover to `T` of about 7,800). A GPU DPF kernel or a fused
   truncate-and-LUT gate lowers the constant, not the slope.
+
+**Roofline gate (the 2026-11-30 rule: kill only if the protocol ideal loses).** The claim is about the sign of the
+slope in `T`. Per token per block the cost is `9216 c_gate + 24 T c_score` for any per-score price `c_score`: at the
+protocol ideal of the vector spline (`dark_nonlin_v2_vec_spline.json`: 12 B online plus a 32 B one-hot check per
+gate, a 292 B key offline) as at the measured 7.1 KB, it rises with `T`. The measured score is about 20x its spline's
+ideal bytes (truncations, range and MAC checks, replication); that moves the crossover `T`, not the sign.
 
 The idea's question turned to (b): if most of the cost is the exponents, a step-reuse scheme has to cover them.
 

@@ -31,11 +31,12 @@ def stories(split, n):
     return out[:n]
 
 def encode(texts):
-    ids = []
+    # numpy chunks, not one Python list: 89M Python ints would take several GB
+    parts = []
     for i in range(0, len(texts), 4096):
-        for e in tok(texts[i:i + 4096], add_special_tokens=False)["input_ids"]:
-            ids += e + [eos]
-    return np.array(ids, dtype=np.int64)
+        enc = tok(texts[i:i + 4096], add_special_tokens=False)["input_ids"]
+        parts.append(np.fromiter((v for e in enc for v in (*e, eos)), dtype=np.int32))
+    return np.concatenate(parts).astype(np.int64)
 
 t0 = time.time()
 tr = encode(stories("train", a.train_stories))

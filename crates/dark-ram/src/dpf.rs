@@ -439,4 +439,22 @@ mod tests {
         b[20 + 1] |= 1 << 6; // bit 14 = 2 * depth(7)
         assert_eq!(DpfKey::from_bytes(&b, 10, 1), Err(KeyError::ControlBitsBeyondDepth));
     }
+
+    #[test]
+    fn from_bytes_refuses_bad_party_root_bit_and_trailing_bytes() {
+        let g = AesGgm::new();
+        let (k0, _) = gen(&g, 9, 100, &[3], [1; 16], [2; 16]);
+        let b = k0.to_bytes();
+        let mut x = b.clone();
+        x[3] = 2;
+        assert_eq!(DpfKey::from_bytes(&x, 9, 1), Err(KeyError::BadParty(2)));
+        let mut x = b.clone();
+        x[4] |= 1;
+        assert_eq!(DpfKey::from_bytes(&x, 9, 1), Err(KeyError::RootControlBitSet));
+        let mut x = b.clone();
+        x.push(0);
+        assert_eq!(DpfKey::from_bytes(&x, 9, 1), Err(KeyError::TrailingBytes));
+        assert_eq!(DpfKey::from_bytes(&b[..b.len() - 1], 9, 1), Err(KeyError::Truncated));
+    }
 }
+

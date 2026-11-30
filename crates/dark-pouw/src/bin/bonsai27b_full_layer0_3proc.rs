@@ -150,12 +150,18 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     }
     let m = if secret { Layer0::load_public(&model_dir())? } else { Layer0::load(&model_dir())? };
     let mut plan = layer::Plan::new(&m);
+    if args.iter().any(|a| a == "--fold-norm") && !secret {
+        return Err("--fold-norm without --mode s".into());
+    }
     if let Some(v) = arg(args, "--norm-defer-in") {
-        let f: Vec<u32> = v.split(':').map(|x| x.parse().map_err(|_| "bad --norm-defer-in")).collect::<Result<_, _>>()?;
-        if f.len() != 2 {
-            return Err("--norm-defer-in FI:VBX".into());
+        if secret || mode_b {
+            return Err("--norm-defer-in is built for mode a".into());
         }
-        plan.norm_defer_in = Some(layer::NormDefer::new(f[0], f[1])?);
+        let f: Vec<u32> = v.split(':').map(|x| x.parse().map_err(|_| "bad --norm-defer-in")).collect::<Result<_, _>>()?;
+        if f.len() != 3 {
+            return Err("--norm-defer-in FI:VBX:QBITS".into());
+        }
+        plan.norm_defer_in = Some(layer::NormDefer::new(f[0], f[1], f[2])?);
     }
     // Secret weights: this custodian's replicated shares from the owner, before READY (setup).
     let t_w = Instant::now();
@@ -239,12 +245,12 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
         .net
         .stats
         .iter()
-        .map(|(k, s)| format!("\"{k}\":{{\"ms\":{:.1},\"online_sent\":{},\"offline_sent\":{},\"rounds\":{}}}", s.ms, s.online_sent, s.offline_sent, s.rounds))
+        .map(|(k, s)| format!("\"{k}\":{{\"ms\":{:.1},\"online_sent\":{},\"offline_sent\":{},\"rounds\":{},\"exchanges\":{}}}", s.ms, s.online_sent, s.offline_sent, s.rounds, s.exchanges))
         .collect();
     let mbj = mb.as_ref().map(|m| format!(",\"mode_b\":{{\"hint_bytes\":{},\"fingerprint_bytes\":{},\"offline_ms\":{:.1},\"fb\":{},\"delta_bits\":{},\"fail_log2\":{:.1}}}", m.hint_bytes, m.fingerprint_bytes, m.offline_ms, m.fb, m.plan.jr.delta_bits, m.plan.fail_log2)).unwrap_or_default();
     let json = format!(
         "{{\"id\":{id},\"threads\":{threads},\"secret_weights\":{secret},\"fold_norm\":{},\"norm_weight_products\":{},\"secret_weight_setup_ms\":{secret_setup_ms:.1},\"offline_ms\":{offline_ms:.1},\"online_ms\":{online_ms:.1},\"spline_gates_as_any_role\":{},\"spline_gates_dual_checked\":{},\
-\"mac_checked_openings\":{},\"sacrifice_residuals\":{},\"reauthenticated_elements\":{},\"tamper\":{:?},\"tamper_fired\":{},\"dealer_free\":{},\"trunc\":\"{}\",\"bit_checked_elements\":{},\"dealt_correlation_elements\":{},\"spline\":\"{}\",\"spline_bound_elements\":{},\"preprocess_ms\":{preprocess_ms:.1},\"dkg_ms\":{:.1},\
+\"mac_checked_openings\":{},\"sacrifice_residuals\":{},\"reauthenticated_elements\":{},\"tamper\":{:?},\"tamper_fired\":{},\"dealer_free\":{},\"trunc\":\"{}\",\"bit_checked_elements\":{},\"dealt_correlation_elements\":{},\"delay_us\":[{},{}],\"stubs\":{:?},\"components_inclusive_ms\":{{{}}},\"spline\":\"{}\",\"spline_bound_elements\":{},\"preprocess_ms\":{preprocess_ms:.1},\"dkg_ms\":{:.1},\
 \"aes_backend\":\"{:?}\",\"peer_bytes\":[{}],\"client_bytes\":{{\"sent\":{},\"recv\":{}}},\"stages\":{{{}}}{mbj}}}",
         plan.fold_norm,
         layer::NORM_WEIGHT_PRODUCTS.load(std::sync::atomic::Ordering::Relaxed),
@@ -259,6 +265,10 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
         if p.trunc_dual { "dual" } else { "bits" },
         p.bit_checked,
         p.dealt_elements.load(std::sync::atomic::Ordering::Relaxed),
+        net::injected_delay_us(net::Traffic::Online),
+        net::injected_delay_us(net::Traffic::Offline),
+        p.stubs,
+        p.comp_ms.iter().map(|(k, v)| format!("\"{k}\":{v:.1}")).collect::<Vec<_>>().join(","),
         if p.spline_dual || p.dealer_free { "dual" } else { "bits" },
         p.spline_bound,
         p.dkg_ms,
@@ -303,7 +313,7 @@ fn draft_forest(p: usize, b: usize, shape: &str) -> Result<Vec<u32>, String> {
         par.extend((0..b).map(|i| (p + i - 1) as u32));
         return Ok(par);
     }
-    let w: usize = shape.strip_prefix("tree:").and_then(|v| v.parse().ok()).ok_or(format!("--tree {shape}: chain or tree:W"))?;
+    let w: usize = shape.strip_prefix("tree:").and_then(|v| v.parse().ok()).filter(|&w| w >= 1).ok_or(format!("--tree {shape}: chain or tree:W with W >= 1"))?;
     let mut kids = vec![0usize; p + b];
     let mut next = p - 1;
     while par.len() < p + b {
@@ -458,10 +468,10 @@ fn run_mode(mode: &str, threads: usize, trace: bool, x0: &[f32], t: usize, r: &R
         if cfg.tree_leak {
             c.arg("--tree-leak-sibling");
         }
-        if cfg.fold_norm {
+        if cfg.fold_norm && mode == "s" {
             c.arg("--fold-norm");
         }
-        if let Some(nd) = &cfg.norm_defer_in {
+        if let (Some(nd), "a") = (&cfg.norm_defer_in, mode) {
             c.args(["--norm-defer-in", nd]);
         }
         children.push(c.spawn().map_err(|e| e.to_string())?);
@@ -840,6 +850,12 @@ fn client_main(args: &[String]) -> Result<(), String> {
     let trunc_dual = args.iter().any(|a| a == "--trunc-dual");
     let spline_dual = args.iter().any(|a| a == "--spline-dual");
     let fold_norm = args.iter().any(|a| a == "--fold-norm");
+    if fold_norm && !modes.contains(&"s") {
+        return Err("--fold-norm folds secret weights: it needs --mode s (or as)".into());
+    }
+    if arg(args, "--norm-defer-in").is_some() && !modes.contains(&"a") {
+        return Err("--norm-defer-in is built for mode a: it needs --mode a (or as)".into());
+    }
     let json_path = arg(args, "--json").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../validation/results/bonsai27b_full_layer0_3proc.json"));
     let dir = model_dir();
     dark_pouw::par::set_num_threads(threads.max(4));
@@ -882,8 +898,8 @@ fn client_main(args: &[String]) -> Result<(), String> {
             return Err("reference_forward_tree on a chain differs from reference_forward".into());
         }
         let depth = (0..t).map(|i| root_path(par, i).len()).max().unwrap_or(0);
-        let b = par.iter().skip_while(|&&x| x == layer::TREE_ROOT || (x as usize) < t).count();
-        println!("client: tree {} over {t} tokens, deepest root path {depth} tokens (draft nodes {b} by construction)", tree.as_deref().unwrap());
+        let b: usize = arg(args, "--draft").unwrap().parse().unwrap();
+        println!("client: tree {} over {t} tokens ({} prompt, {b} draft nodes), deepest root path {depth} tokens", tree.as_deref().unwrap(), t - b);
     }
     let ref_ms = tr.elapsed().as_secs_f64() * 1e3;
     println!("client: {t} tokens, model load {:.0} ms, f64 reference {ref_ms:.0} ms", tl.elapsed().as_secs_f64() * 1e3 - ref_ms);
@@ -922,9 +938,19 @@ fn client_main(args: &[String]) -> Result<(), String> {
             let rms: Vec<f64> = rc.x0.chunks_exact(D).chain(x0.chunks_exact(D)).map(|r| (r.iter().map(|&x| (x as f64).powi(2)).sum::<f64>() / D as f64).sqrt()).collect();
             let rmin = rms.iter().cloned().fold(f64::MAX, f64::min);
             let vbx = 32 + (2.0 * xt_max).log2().ceil().max(0.0) as u32 + 1;
-            layer::NormDefer::new(fi, vbx)?;
-            println!("norm-defer-in: x g sqrt(D) at 2^{fi} (bound {xt_max:.3e}, vb {vbx}); deferred product at 2^{} of 2^60; smallest token rms {rmin:.3e}: the normalized input's resolution is 2^-{fi} / (sqrt(D) rms) = {:.2e} there, against 2^-{} = {:.2e} on the plain path", fi + 48, (2f64).powi(-(fi as i32)) / (sd * rmin), layer::FN, (2f64).powi(-(layer::FN as i32)));
-            Some(format!("{fi}:{vbx}"))
+            // the normalized projections' public bound (qkv, z, a, b) from the same texts, factor 2 margin
+            let pmax = [&rc.qkv, &r.qkv].iter().flat_map(|v| v.iter()).map(|&x| (x as f64).abs()).fold(0f64, f64::max);
+            let zab = |rr: &RefOut| {
+                let z = m.z.apply_rotated(&rr.xn1, rr.t);
+                let a = m.a.apply(&rr.xn1, rr.t);
+                let b = m.b.apply(&rr.xn1, rr.t);
+                z.iter().chain(&a).chain(&b).map(|&x| (x as f64).abs()).fold(0f64, f64::max)
+            };
+            let pmax = pmax.max(zab(&rc)).max(zab(&r));
+            let qbits = (2.0 * pmax).log2().ceil().max(1.0) as u32;
+            let nd = layer::NormDefer::new(fi, vbx, qbits)?;
+            println!("norm-defer-in: x g sqrt(D) at 2^{fi} (bound {xt_max:.3e}, vb {vbx}); projections below {pmax:.2} (2^{qbits} with margin): deferred product truncated from 2^{} of 2^58, so at most {} fraction bits here; smallest token rms {rmin:.3e}: the normalized input's resolution is 2^-{fi} / (sqrt(D) rms) = {:.2e} there, against 2^-{} = {:.2e} on the plain path", nd.vbp, 58 - 42 - qbits, (2f64).powi(-(fi as i32)) / (sd * rmin), layer::FN, (2f64).powi(-(layer::FN as i32)));
+            Some(format!("{fi}:{vbx}:{qbits}"))
         }
     };
     let wout = IntWeight::from_ternary("out_proj", &m.out.codes, &m.out.scales, m.out.rows, m.out.cols, modeb::LQ);
@@ -963,11 +989,24 @@ fn client_main(args: &[String]) -> Result<(), String> {
         if args.iter().any(|a| a == "--tree-leak-check") && tree_parents.is_some() {
             // rejects_tree_mask_leaking_sibling_branch: the same run with one (token, non-ancestor) decay pair let
             // through must miss the per-path reference by far more than the honest run does
-            let leak = run_mode(mode, threads, false, &x0, t, &r, fb, &RunCfg { tree_leak: true, ..cfg.clone() })?;
-            let detected = leak.max_abs_err_y > 16.0 * res.max_abs_err_y.max(1e-3);
-            println!("== mode {mode}: rejects_tree_mask_leaking_sibling_branch: honest max|err| {:.3e}, leaking mask max|err| {:.3e} (cos {:.6}): {}", res.max_abs_err_y, leak.max_abs_err_y, leak.cos_y, if detected { "detected" } else { "FAIL" });
-            if !detected {
-                return Err("a mask leaking a sibling branch matched the per-path reference".into());
+            // The leaked pair is (last token, its latest non-ancestor); compare that token's row with its per-path
+            // reference. A leaked pair's decay is a difference of two path sums, which the decay window's range check
+            // may refuse: that abort is a rejection by a check, reported as such.
+            let row_err = |y: &[f32]| y[(t - 1) * D..t * D].iter().zip(&r.y[(t - 1) * D..t * D]).fold(0f64, |m, (&a, &b)| m.max((a as f64 - b as f64).abs()));
+            let honest_row = row_err(&res.y);
+            match run_mode(mode, threads, false, &x0, t, &r, fb, &RunCfg { tree_leak: true, ..cfg.clone() }) {
+                Ok(leak) => {
+                    let lr = row_err(&leak.y);
+                    let detected = lr > 16.0 * honest_row.max(1e-3);
+                    println!("== mode {mode}: rejects_tree_mask_leaking_sibling_branch: leaked token's row max|err| honest {honest_row:.3e}, leaking mask {lr:.3e}: {}", if detected { "detected by the per-path comparison" } else { "FAIL" });
+                    if !detected {
+                        return Err("a mask leaking a sibling branch matched the per-path reference".into());
+                    }
+                }
+                Err(e) if e.starts_with("CUSTODIAN_ABORT") => {
+                    println!("== mode {mode}: rejects_tree_mask_leaking_sibling_branch: the leaking run aborted on a check ({e})");
+                }
+                Err(e) => return Err(e),
             }
         }
         results.push(res);
@@ -1082,7 +1121,7 @@ fn lora_custodian(mut p: Party, threads: usize, spec: &str, t_off: Instant) -> R
         .net
         .stats
         .iter()
-        .map(|(k, s)| format!("\"{k}\":{{\"ms\":{:.1},\"online_sent\":{},\"offline_sent\":{},\"rounds\":{}}}", s.ms, s.online_sent, s.offline_sent, s.rounds))
+        .map(|(k, s)| format!("\"{k}\":{{\"ms\":{:.1},\"online_sent\":{},\"offline_sent\":{},\"rounds\":{},\"exchanges\":{}}}", s.ms, s.online_sent, s.offline_sent, s.rounds, s.exchanges))
         .collect();
     let peer = p.net.peer_bytes();
     let json = format!(

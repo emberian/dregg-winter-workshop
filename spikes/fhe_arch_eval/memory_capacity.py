@@ -77,7 +77,7 @@ class U2V2(nn.Module):
         super().__init__()
         # n^2 dout + 2 din n = P
         a, b, c = dout, 2 * din, -P
-        n = max(2, int((-b + math.sqrt(b * b - 4 * a * c)) / (2 * a)))
+        n = max(2, round((-b + math.sqrt(b * b - 4 * a * c)) / (2 * a)))
         self.n = n
         self.u, self.w = nn.Linear(din, n, bias=False), nn.Linear(din, n, bias=False)
         self.T = nn.Parameter(torch.randn(n, n, dout) * 0.02)
@@ -123,7 +123,9 @@ def main():
            "u2v2": lambda: U2V2(din, a.dout, a.params)}[a.arm]()
     model = nn.Sequential(mem, nn.Linear(a.dout, a.n_val))
     p_mem = sum(p.numel() for p in mem.parameters())
-    if abs(p_mem - a.params) > 0.02 * a.params:
+    # the slot grid is integral, so a small memory cannot always land within 2%; capacity is reported per
+    # actual parameter, and anything further than 5% off is refused
+    if abs(p_mem - a.params) > 0.05 * a.params:
         raise SystemExit(f"memory has {p_mem} parameters, asked for {a.params}")
     steps = a.epochs * math.ceil(a.facts / a.B)
     opt = torch.optim.Adam(model.parameters(), lr=a.lr)

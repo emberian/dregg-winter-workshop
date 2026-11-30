@@ -15,6 +15,16 @@
 
 use super::*;
 
+/// `nb` uniform bits from a stream, 128 per block.
+fn stream_bits(s: &mut Stream, nb: usize) -> Vec<u64> {
+    let mut out = Vec::with_capacity(nb);
+    while out.len() < nb {
+        let w = s.u128();
+        out.extend((0..128.min(nb - out.len())).map(|k| ((w >> k) & 1) as u64));
+    }
+    out
+}
+
 impl Party {
     /// `nb` random authenticated bits, pair-held by `d`'s evaluators (`d` gets zeros), with no dealer.
     pub(super) fn df_bits(&mut self, d: usize, nb: usize) -> Au {
@@ -25,7 +35,7 @@ impl Party {
         for (k, &(i, j)) in pairs.iter().enumerate() {
             let mut v = if me == i || me == j {
                 let mut s = self.ps(if me == i { j } else { i }, "dfb/bit", c);
-                Some((0..nb).map(|_| (s.u128() & 1) as u64).collect::<Vec<u64>>())
+                Some(stream_bits(&mut s, nb))
             } else {
                 None
             };
@@ -47,8 +57,86 @@ impl Party {
         self.to_pair(&bits, d)
     }
 
+    /// `n` dealer-free truncation masks as 61 authenticated bits each (element `e`'s bit `i` at `e * 61 + i`), pair-held
+    /// by `d`'s evaluators, each mask uniform on `[0, p - 1)`.
+    ///
+    /// `df_bits` gives `u` uniform on `[0, 2^61)`, but `p = 2^61 - 2^54 + 1`: reduced mod `p`, the values below `2^54 - 1`
+    /// would carry twice the weight, and `z = x + u` would leak `x` at statistical distance about `2^-7` per element.
+    /// So `n + n/16 + 128` masks are drawn and a mask is rejected when its top 7 bits are all 1 (`u >= p - 1`): the
+    /// product of those bits is computed with verified products and opened (MAC-checked) to `d`'s evaluators, which
+    /// reveals only the rejection. Running out of masks (negligible probability) aborts.
+    pub(super) fn df_mask_bits(&mut self, d: usize, n: usize) -> Au {
+        let t0 = std::time::Instant::now();
+        let r = if self.stubs.iter().any(|s| s == "df_bits") { self.stub_mask_bits(d, n) } else { self.df_mask_bits_inner(d, n) };
+        *self.comp_ms.entry("df_mask_bits").or_default() += t0.elapsed().as_secs_f64() * 1e3;
+        r
+    }
+
+    /// Measurement stub (`measure_stubs` only): mask bits from the seed `a` and `b` share, so both know `u`. No
+    /// messages and no products; it exists to time the layer with dealer-free mask generation removed.
+    fn stub_mask_bits(&mut self, d: usize, n: usize) -> Au {
+        let (c, d, a, b) = self.begin(Some(d));
+        let nb = 61 * n;
+        let v = if self.id == d {
+            None
+        } else {
+            let mut s = self.ps(if self.id == a { b } else { a }, "stub/bits", c);
+            Some(stream_bits(&mut s, nb))
+        };
+        self.auth_known([a, b], v.as_deref(), nb)
+    }
+
+    fn df_mask_bits_inner(&mut self, d: usize, n: usize) -> Au {
+        const NB: usize = 61;
+        let m = n + n / 16 + 128;
+        let bits = self.df_bits(d, NB * m);
+        #[cfg(test)]
+        if self.no_mask_reject {
+            return bits.range(0..NB * n);
+        }
+        // Top bits 54..=60 of every mask, multiplied pairwise down to one value per mask.
+        let mut fs: Vec<Au> = (54..NB).map(|i| bits.gather(&(0..m).map(|e| e * NB + i).collect::<Vec<_>>())).collect();
+        while fs.len() > 1 {
+            let pairs = fs.len() / 2;
+            let (mut l, mut r) = (Au::zeros(0), Au::zeros(0));
+            for k in 0..pairs {
+                l.extend(&fs[2 * k]);
+                r.extend(&fs[2 * k + 1]);
+            }
+            let ident: Vec<u32> = (0..(pairs * m) as u32).collect();
+            let prod = self.mul_map_at(&l, &r, &ident, Some(d));
+            let rest = if fs.len() % 2 == 1 { fs.pop() } else { None };
+            fs = (0..pairs).map(|k| prod.range(k * m..(k + 1) * m)).collect();
+            // Every factor is already pair-held by `d`'s evaluators (`df_bits` ends in a hand-over, and each product
+            // here has dealer `d`), so no hand-over is needed.
+            if let Some(f) = rest {
+                fs.push(f);
+            }
+        }
+        let opened = self.open_pair(d, &fs[0], "dfmask_top");
+        if self.id == d {
+            return Au::zeros(NB * n);
+        }
+        let keep: Vec<usize> = (0..m).filter(|&e| opened[e] == 0).take(n).collect();
+        assert!(opened.iter().all(|&c| c <= 1), "df_mask_bits: top-bit product is not a bit");
+        assert_eq!(keep.len(), n, "df_mask_bits: {} of {m} masks rejected; aborting", m - keep.len());
+        bits.gather(&keep.iter().flat_map(|&e| (e * NB..(e + 1) * NB)).collect::<Vec<_>>())
+    }
+
     /// `prod_r (x - r)` by a tree of verified products; returns the value and the dealer whose evaluators hold it.
     pub(super) fn df_poly_roots(&mut self, x: &Au, roots: &[i64]) -> (Au, usize) {
+        let t0 = std::time::Instant::now();
+        let r = if self.stubs.iter().any(|s| s == "df_poly") {
+            // Measurement stub (`measure_stubs` only): no check at all.
+            (Au::zeros(x.len()), (self.call % 3) as usize)
+        } else {
+            self.df_poly_roots_inner(x, roots)
+        };
+        *self.comp_ms.entry("df_poly_roots").or_default() += t0.elapsed().as_secs_f64() * 1e3;
+        r
+    }
+
+    fn df_poly_roots_inner(&mut self, x: &Au, roots: &[i64]) -> (Au, usize) {
         assert!(roots.len() >= 2, "df_poly_roots: degree {}", roots.len());
         let n = x.len();
         let mut fs: Vec<Au> = roots.iter().map(|&r| self.add_const(x, fp_from_i128(-(r as i128)))).collect();
@@ -75,6 +163,13 @@ impl Party {
 
     /// `sum_j coef_j x^j` (field coefficients, degree `>= 2`) by Horner's rule on verified products.
     pub(super) fn df_poly_eval(&mut self, x: &Au, coef: &[u64]) -> Au {
+        let t0 = std::time::Instant::now();
+        let r = self.df_poly_eval_inner(x, coef);
+        *self.comp_ms.entry("df_poly_eval").or_default() += t0.elapsed().as_secs_f64() * 1e3;
+        r
+    }
+
+    fn df_poly_eval_inner(&mut self, x: &Au, coef: &[u64]) -> Au {
         let kk = coef.len() - 1;
         assert!(kk >= 2);
         let ident: Vec<u32> = (0..x.len() as u32).collect();

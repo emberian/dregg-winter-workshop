@@ -7,19 +7,27 @@
 //! * `int8`: the MLP input `x = RMSNorm(h)` quantized to `int8` at a static per-layer scale from a separate
 //!   calibration text (`s_x = max|x| / 127`, clamped), integer weights (Qwen: `int8` per output channel; Bonsai: the
 //!   `IntWeight` the dark path uses, `lq = 12`), exact integer `g = x W_g`, `u = x W_u`, then `silu(g) u` in `f32`;
-//! * `lut63`, `lut511`: as `int8`, but `silu(g)` comes from the 2,049-bucket table of the proposed gate. Per column
-//!   `j`, the public scale `2^c_j` is the largest with `128 ||W_g[:, j]||_1 2^c_j < 2^30`, so
-//!   `g' = g 2^c_j + 2^30` is in `[0, 2^31)` for every `int8` input. The index is `floor(g' / 2^20)` plus the carry of
-//!   `(g' mod 2^20) + (r mod 2^20)` for a fresh uniform mask `r`, exactly the `floor(g_hat / 2^20) - floor(r / 2^20)`
-//!   the masked opening yields; it is in `[0, 2048]`. Entry `b` is `silu` at `g' = b 2^20`, quantized to
+//! * `lut{63,511}/{2049,4097}b`: as `int8`, but `silu(g)` comes from the table of the proposed gate. Per column `j`,
+//!   the public scale `2^c_j` is the largest with `128 ||W_g[:, j]||_1 2^c_j < 2^30`, so `g' = g 2^c_j + 2^30` is in
+//!   `[0, 2^31)` for every `int8` input. With bucket shift `s` (20 for 2,049 buckets, 19 for 4,097) the index is
+//!   `floor(g' / 2^s)` plus the carry of `(g' mod 2^s) + (r mod 2^s)` for a uniform mask `r`, the
+//!   `floor(g_hat / 2^s) - floor(r / 2^s)` the masked opening yields after a no-wrap test. The retry on a wrapped
+//!   opening (probability about `2^-30`) is not modelled. Shift 20 is the gate of `dark-nonlin/src/wrapfree_lut.rs`
+//!   and `lean/Hfhss/WrapFreeLut.lean` (12-bit DPF domain, mask split `2^20 / 2^12`); shift 19 needs a 13-bit domain
+//!   and the split `2^19 / 2^13`, which neither file implements. Entry `b` is `silu` at `g' = b 2^s`, quantized to
 //!   `[-63, 63]` or `[-511, 511]` at a static per-layer output scale (calibration max of `|silu(g)|`, clamped), and
 //!   multiplies the exact `u`.
+//!
+//!   Inputs above the calibration range are clamped and counted (`x_clamped`). In the protocol each one is a
+//!   range-check abort, so the accuracy of a configuration with `x_clamped > 0` is not reachable as reported: only
+//!   the headroom-2 rows (`x_clamped = 0`) describe runs the protocol completes. Bonsai layer 0 runs the MLP on token
+//!   embeddings (the shard has no mixer weights evaluated here); Qwen runs the real mixers.
 //!
 //!   Qwen3.5-0.8B (all 24 MLPs replaced): teacher-forced next-token agreement with `ref` and perplexity on held-out
 //!   passages. Bonsai 27B layer 0 (the only layer in the shard): cosine and relative error of the MLP output against
 //!   `ref` on real token embeddings.
 //!
-//! `--mode picard` (Qwen): Jacobi/Picard iteration over the layer trajectory `H = (h_1..h_24)`,
+//! `--mode picard` (Qwen; the dark-picard lane owns this question now and runs its own harness): Jacobi/Picard iteration over the layer trajectory `H = (h_1..h_24)`,
 //! `H^(k+1)_l = layer_l(H^(k)_{l-1})` for all `l` at once, against the sequential forward. Cold start: every layer
 //! initialized to the embeddings. Warm start: the previous token's trajectory for the old rows (which are already
 //! exact, by causality) and the previous row's states for the new row. Anderson acceleration (`m = 4`) on the
@@ -195,7 +203,7 @@ fn mlp_act(x: &[f32], t: usize, m: &IntMlp, s_x: f32, s_s: f32, var: Variant, rn
                     let gp = ((gi << c) + (1i64 << 30)) as u64;
                     assert!(gp < 1u64 << 31);
                     let lo = (1u64 << sh) - 1;
-                    let carry = ((gp & lo) + (rng.next() & lo)) >> sh;
+                    let carry = ((gp & lo) + ((rng.next() >> 11) & lo)) >> sh;
                     let idx = (gp >> sh) + carry;
                     debug_assert!(idx <= 1 << (31 - sh));
                     let g_at = ((idx << sh) as f64 - (1u64 << 30) as f64) / (1u64 << c) as f64 * per_unit;

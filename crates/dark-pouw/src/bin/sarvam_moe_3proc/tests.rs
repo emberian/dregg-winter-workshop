@@ -130,7 +130,7 @@ fn run_strategy(name: &'static str, t: usize, tamper: Option<(&'static str, usiz
         }
         p.checks.freivalds = !weak;
         let xa = input(p, id, &x);
-        let tabs = Tables::new();
+        let tabs = Tables::new(&Bounds::default());
         let mut acc = strategy(name).unwrap();
         let (y, rep) = moe_forward(p, seeds, &tabs, &w, &Bounds::default(), acc.as_mut(), &xa, t);
         p.flush();
@@ -156,22 +156,28 @@ fn max_err(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0, f64::max)
 }
 
+/// `|a - b| <= c bound` elementwise; returns the worst ratio.
+fn within(a: &[f64], b: &[f64], bound: &[f64], c: f64) -> f64 {
+    a.iter().zip(b).zip(bound).map(|((x, y), e)| (x - y).abs() / (c * e)).fold(0.0, f64::max)
+}
+
 #[test]
-fn every_strategy_matches_leaky_and_the_cleartext_reference() {
+fn every_strategy_matches_leaky_and_the_cleartext_reference_within_the_propagated_gate_error() {
     let t = 3;
     let w = MoeWeights::synthetic(TINY, 3);
-    let r = reference::reference(&w, &tiny_x(t), t);
+    let b = Bounds::default();
+    let r = reference::reference(&w, &tiny_x(t), t, &Tables::new(&b));
     let min_gap = r.gap.iter().cloned().fold(f64::INFINITY, f64::min);
-    assert!(min_gap > 1e-3, "test input has a near-tie at the k-th selection ({min_gap}); pick another seed");
+    assert!(min_gap > 4.0 * r.score_err, "test input has a near-tie at the k-th selection ({min_gap} vs score error {})", r.score_err);
     let leaky = open_y(&run_strategy("leaky", t, None, false));
     let scale = r.y.iter().map(|v| v.abs()).fold(0.0, f64::max);
     assert!(scale > 0.05, "reference output too small to compare ({scale})");
-    let e_ref = max_err(&leaky, &r.y);
-    assert!(e_ref < 2e-3 * scale.max(1.0), "leaky vs reference: {e_ref} (scale {scale})");
+    let q = within(&leaky, &r.y, &r.err, 1.0);
+    assert!(q <= 1.0, "leaky vs reference: {q} times the propagated bound");
     for name in ["dense", "dlsn", "union", "pir", "oram:3"] {
         let y = open_y(&run_strategy(name, t, None, false));
-        let e = max_err(&y, &leaky);
-        assert!(e < 2e-3 * scale.max(1.0), "{name} vs leaky: {e} (scale {scale})");
+        let q = within(&y, &leaky, &r.err, 2.0);
+        assert!(q <= 1.0, "{name} vs leaky: {q} times twice the propagated bound");
     }
 }
 
@@ -179,48 +185,63 @@ fn every_strategy_matches_leaky_and_the_cleartext_reference() {
 fn leaky_opens_exactly_the_reference_selection() {
     let t = 3;
     let w = MoeWeights::synthetic(TINY, 3);
-    let r = reference::reference(&w, &tiny_x(t), t);
+    let r = reference::reference(&w, &tiny_x(t), t, &Tables::new(&Bounds::default()));
     let per = run_strategy("leaky", t, None, false);
     let rep = &per[0].as_ref().expect("custodian 0 aborted").1;
     assert_eq!(rep.opened_experts, r.sel);
 }
 
-/// A deviation the Freivalds checks must catch: with them the run aborts; without them (`weak`) it completes with an
-/// output that differs from the honest one, so the check, not some other gate, is what rejects it.
-fn caught_only_by_freivalds(name: &'static str, class: &'static str, who: usize) {
+/// The abort messages of the custodians that detected a deviation (not those that then lost a peer's socket).
+fn aborts<T>(per: &[Result<T, String>]) -> Vec<String> {
+    per.iter().filter_map(|r| r.as_ref().err().cloned()).filter(|m| !m.contains("failed to fill whole buffer") && !m.contains("Broken pipe") && !m.contains("Connection reset")).collect()
+}
+
+/// A deviation the Freivalds check of stage `check` must catch: with the checks the run aborts in that stage.
+/// Without them (`weak`) it either completes with an output that differs from the honest one (an in-range forgery,
+/// which nothing else would catch) or aborts in a later stage (a wrong share copy puts a uniform field element into
+/// the product, which a later gate's range check rejects only after it has flowed into that gate). Either way the
+/// check is what stops it first.
+fn caught_first_by_freivalds(name: &'static str, class: &'static str, who: usize, check: &str) {
     let t = 2;
-    let honest = open_y(&run_strategy(name, t, None, false));
     let per = run_strategy(name, t, Some((class, who)), false);
     assert!(per.iter().any(|r| r.is_err()), "{class} on custodian {who} was not rejected");
+    let ab = aborts(&per);
+    assert!(!ab.is_empty(), "{class}: every abort was a lost socket: {:?}", per.iter().filter_map(|r| r.as_ref().err()).collect::<Vec<_>>());
+    assert!(ab.iter().all(|m| m.contains(&format!("stage {check},"))), "{class}: rejected outside the check stage {check}: {ab:?}");
     let weak = run_strategy(name, t, Some((class, who)), true);
-    assert!(weak.iter().all(|r| r.is_ok()), "{class}: the run without the Freivalds check aborted elsewhere: {:?}", weak.iter().filter_map(|r| r.as_ref().err()).collect::<Vec<_>>());
-    let y = open_y(&weak);
-    assert!(max_err(&y, &honest) > 1e-2, "{class}: the deviation did not change the output, so the test proves nothing");
+    let wab = aborts(&weak);
+    if wab.is_empty() {
+        let honest = open_y(&run_strategy(name, t, None, false));
+        let y = open_y(&weak);
+        assert!(max_err(&y, &honest) > 1e-3, "{class}: the deviation did not change the output, so the test proves nothing");
+    } else {
+        assert!(wab.iter().all(|m| !m.contains(&format!("stage {check},"))), "{class}: without the Freivalds check it still aborted in {check}: {wab:?}");
+    }
 }
 
 #[test]
 fn rejects_tampered_one_hot_selection_copy() {
-    caught_only_by_freivalds("dlsn", "onehot_forward", 1);
+    caught_first_by_freivalds("dlsn", "onehot_forward", 1, "dlsn_select_check");
 }
 
 #[test]
 fn rejects_forged_selection_product() {
-    caught_only_by_freivalds("dlsn", "select_local", 2);
+    caught_first_by_freivalds("dlsn", "select_local", 2, "dlsn_select_check");
 }
 
 #[test]
 fn rejects_wrong_activation_copy_in_the_selection() {
-    caught_only_by_freivalds("dlsn", "x_forward", 0);
+    caught_first_by_freivalds("dlsn", "x_forward", 0, "dlsn_select_check");
 }
 
 #[test]
 fn rejects_forged_scatter_product() {
-    caught_only_by_freivalds("dlsn", "scatter_local", 1);
+    caught_first_by_freivalds("dlsn", "scatter_local", 1, "dlsn_scatter_check");
 }
 
 #[test]
 fn rejects_wrong_weighted_row_copy_in_the_scatter() {
-    caught_only_by_freivalds("dlsn", "hw_forward", 2);
+    caught_first_by_freivalds("dlsn", "hw_forward", 2, "dlsn_scatter_check");
 }
 
 /// Table `2^n x w` with distinct rows.
@@ -276,18 +297,20 @@ fn rejects_an_evaluator_shifting_its_unit_vector_share() {
 
 #[test]
 fn rejects_a_forged_product_with_a_pir_fetched_block() {
-    caught_only_by_freivalds("pir", "pir_gate_up_local", 1);
+    caught_first_by_freivalds("pir", "pir_gate_up_local", 1, "pir_gate_up_check");
 }
 
 #[test]
 fn oram_epochs_open_distinct_positions_and_match_leaky_across_a_reshuffle() {
     // shelter 3 with k = 2: one token per epoch, so t = 3 tokens run three shuffles
     let t = 3;
+    let w = MoeWeights::synthetic(TINY, 3);
+    let r = reference::reference(&w, &tiny_x(t), t, &Tables::new(&Bounds::default()));
     let leaky = open_y(&run_strategy("leaky", t, None, false));
     let per = run_strategy("oram:3", t, None, false);
     let y = open_y(&per);
-    let scale = leaky.iter().map(|v| v.abs()).fold(0.0, f64::max);
-    assert!(max_err(&y, &leaky) < 2e-3 * scale.max(1.0));
+    let q = within(&y, &leaky, &r.err, 2.0);
+    assert!(q <= 1.0, "oram vs leaky: {q} times twice the propagated bound");
     let rep = &per[0].as_ref().unwrap().1;
     for pos in &rep.opened_experts {
         assert_eq!(pos.len(), 2);
@@ -309,5 +332,28 @@ fn rejects_an_inconsistent_replicated_copy_of_the_shuffled_table() {
 
 #[test]
 fn rejects_a_forged_product_with_a_shuffled_block() {
-    caught_only_by_freivalds("oram:3", "rss_local", 1);
+    caught_first_by_freivalds("oram:3", "rss_local", 1, "oram_gate_up_check");
+}
+
+#[test]
+fn dlsn_dense_and_pir_never_open_a_value_and_leaky_union_oram_open_once_per_token() {
+    // per custodian thread, one token: leaky opens O, union its expert union, oram its access positions (distinct
+    // uniform positions whatever the routing); dlsn, dense and pir open nothing the routing could reach
+    for (name, want) in [("dlsn", 0usize), ("dense", 0), ("pir", 0), ("oram:3", 1), ("leaky", 1), ("union", 1)] {
+        let tag = format!("opens-{name}");
+        let per = run3(&tag, move |id, p, seeds| {
+            let w = MoeWeights::synthetic(TINY, 3);
+            let xa = input(p, id, &tiny_x(1));
+            let b = Bounds::default();
+            let tabs = Tables::new(&b);
+            let mut acc = strategy(name).unwrap();
+            moe::OPEN_ALL_CALLS.with(|c| c.set(0));
+            let _ = moe_forward(p, seeds, &tabs, &w, &b, acc.as_mut(), &xa, 1);
+            p.flush();
+            moe::OPEN_ALL_CALLS.with(|c| c.get())
+        });
+        for r in per {
+            assert_eq!(r.expect("a custodian aborted"), want, "{name}: open_all calls");
+        }
+    }
 }

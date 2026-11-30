@@ -2,10 +2,11 @@
 //!
 //! Sarvam-30B ships `F8_E4M3` expert weights with one `F32` scale per tensor (modelopt, per-tensor). An `e4m3` code is
 //! exactly an integer multiple of `2^-9` (`fp8_int`), so the dequantized weight is `fp8_int * s / 2^9`. Every weight is
-//! folded with its tensor's scale and rounded once to `2^FW` (`W' = round(fp8_int s 2^(FW - 9))`); the router (`F32`,
-//! bf16-exact values) and the selection bias are rounded to `2^FW` and `2^FS`. The cleartext reference
-//! ([`super::reference`]) uses the same integers, so its only difference from the custodians is the gates'
-//! approximations.
+//! folded with its tensor's scale and rounded once to `2^FW`: `W' = round(fp8_int s 2^(FW - 9))`. Since a tensor has
+//! one scale, `W'` is a function of the byte code alone: [`QMat`] keeps the codes and one 256-entry table per tensor
+//! (a quarter of the memory of `i32` weights, the same integers). The router (`F32`, bf16-exact values) and the
+//! selection bias are rounded to `2^FW` and `2^FS`. The cleartext reference ([`super::reference`]) uses the same
+//! integers, so its only difference from the custodians is the gates' approximations.
 
 use super::moe::{FS, FW};
 use hfhss_benches::qwen35_bridge::SafetensorsShard;
@@ -42,17 +43,45 @@ impl MoeShape {
     }
 }
 
-/// One layer's public integer weights. Row-major; `gate_up` is `e x 2f x d` (each expert's `f` gate rows, then its `f`
-/// up rows), `down` is `d x (e f)` (row `j` holds `W_down_e[j, :]` for every expert `e` in turn), so the all-expert
-/// products are single GEMMs.
+/// `rows x cols` public integers, one byte code each, decoded by the table of the code's block of `block` rows.
+pub struct QMat {
+    pub rows: usize,
+    pub cols: usize,
+    pub block: usize,
+    pub codes: Vec<u8>,
+    pub luts: Vec<[i32; 256]>,
+}
+
+impl QMat {
+    /// Row `r`'s codes and table.
+    #[inline]
+    pub fn row(&self, r: usize) -> (&[u8], &[i32; 256]) {
+        (&self.codes[r * self.cols..(r + 1) * self.cols], &self.luts[r / self.block])
+    }
+    #[inline]
+    pub fn get(&self, r: usize, c: usize) -> i32 {
+        self.luts[r / self.block][self.codes[r * self.cols + c] as usize]
+    }
+    /// Rows `lo..hi` decoded (`(hi - lo) x cols`).
+    pub fn decode_rows(&self, lo: usize, hi: usize) -> Vec<i32> {
+        (lo..hi).flat_map(|r| {
+            let (c, l) = self.row(r);
+            c.iter().map(move |&b| l[b as usize])
+        })
+        .collect()
+    }
+}
+
+/// One layer's public weights. `gate_up`: `e 2f x d` rows (expert `x`'s `f` gate rows then its `f` up rows,
+/// `block = f`); `down`: `e d x f` rows (expert `x`'s `W_down` at rows `x d..(x + 1) d`, `block = d`).
 pub struct MoeWeights {
     pub sh: MoeShape,
-    pub gate_up: Vec<i32>,
-    pub down: Vec<i32>,
+    pub gate_up: QMat,
+    pub down: QMat,
     pub router: Vec<i32>,
     pub bias: Vec<i64>,
-    pub sh_gate_up: Vec<i32>,
-    pub sh_down: Vec<i32>,
+    pub sh_gate_up: QMat,
+    pub sh_down: QMat,
     /// `routed_scaling_factor` as `num / 16`
     pub scale16: i64,
 }
@@ -68,34 +97,84 @@ pub fn fp8_e4m3_int(b: u8) -> Option<i32> {
     Some(s * if e == 0 { m } else { (8 + m) << (e - 1) })
 }
 
+/// The table of one tensor with scale `scale`: `round(fp8_int(code) scale 2^(FW - 9))` (NaN codes map to 0 and are
+/// refused when the codes are read).
+pub fn fold_lut(scale: f64) -> [i32; 256] {
+    let f = scale * 2f64.powi(FW as i32 - 9);
+    let mut l = [0i32; 256];
+    for (b, v) in l.iter_mut().enumerate() {
+        if let Some(q) = fp8_e4m3_int(b as u8) {
+            let r = (q as f64 * f).round();
+            assert!(r.abs() < (1u64 << 30) as f64, "weight {} does not fit the integer layout", q as f64 * f);
+            *v = r as i32;
+        }
+    }
+    l
+}
+
 fn fold(v: f64) -> i32 {
     let r = (v * (1u64 << FW) as f64).round();
     assert!(r.abs() < (1u64 << 30) as f64, "weight {v} does not fit the integer layout");
     r as i32
 }
 
+/// Every finite `e4m3` code, sorted by value (synthetic weights).
+fn e4m3_sorted() -> Vec<(f64, u8)> {
+    let mut v: Vec<(f64, u8)> = (0..=255u8).filter_map(|b| fp8_e4m3_int(b).map(|q| (q as f64 / 512.0, b))).collect();
+    v.sort_by(|a, b| a.0.total_cmp(&b.0));
+    v
+}
+
+fn nearest_code(tab: &[(f64, u8)], x: f64) -> u8 {
+    let i = tab.partition_point(|p| p.0 < x);
+    let cand = [i.saturating_sub(1), i.min(tab.len() - 1)];
+    let j = cand.into_iter().min_by(|&a, &b| (tab[a].0 - x).abs().total_cmp(&(tab[b].0 - x).abs())).unwrap();
+    tab[j].1
+}
+
 impl MoeWeights {
-    /// Deterministic synthetic weights of the given shape with Sarvam-like magnitudes (tests).
+    /// Deterministic synthetic weights of the given shape with Sarvam-like magnitudes (tests): Gaussian weights
+    /// rounded to the nearest `e4m3` code at a per-tensor scale.
     pub fn synthetic(sh: MoeShape, seed: u64) -> Self {
         let mut st = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
-        let mut nxt = move || {
+        let mut uni = move || {
             st ^= st << 13;
             st ^= st >> 7;
             st ^= st << 17;
-            (st >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0
+            ((st >> 11) as f64 + 0.5) / (1u64 << 53) as f64
         };
-        let sd = 1.0 / (sh.d as f64).sqrt();
-        let sf = 1.0 / (sh.f.max(1) as f64).sqrt();
-        let gate_up = (0..sh.e * 2 * sh.f * sh.d).map(|_| fold(nxt() * 2.0 * sd)).collect();
-        let down = (0..sh.d * sh.e * sh.f).map(|_| fold(nxt() * 2.0 * sf)).collect();
-        let router = (0..sh.e * sh.d).map(|_| fold(nxt() * 3.0 * sd)).collect();
-        let bias = (0..sh.e).map(|_| ((nxt() * 0.04 - 0.01) * (1u64 << FS) as f64).round() as i64).collect();
-        let sh_gate_up = (0..2 * sh.fs * sh.d).map(|_| fold(nxt() * 2.0 * sd)).collect();
-        let sh_down = (0..sh.d * sh.fs).map(|_| fold(nxt() * 2.0 / (sh.fs.max(1) as f64).sqrt())).collect();
+        let mut gauss = move || (-2.0 * uni().ln()).sqrt() * (2.0 * std::f64::consts::PI * uni()).cos();
+        let tab = e4m3_sorted();
+        // a tensor of `rows x cols` with standard deviation `sd`, scaled so that 4 sd is the largest code (448)
+        let mut tensor = |rows: usize, cols: usize, sd: f64, codes: &mut Vec<u8>, luts: &mut Vec<[i32; 256]>| {
+            let scale = 4.0 * sd / 448.0;
+            for _ in 0..rows * cols {
+                codes.push(nearest_code(&tab, gauss() * sd / scale));
+            }
+            luts.push(fold_lut(scale));
+        };
+        let (d, f, e) = (sh.d, sh.f, sh.e);
+        let sd_d = 1.0 / (d as f64).sqrt();
+        let mut gate_up = QMat { rows: e * 2 * f, cols: d, block: f, codes: Vec::new(), luts: Vec::new() };
+        let mut down = QMat { rows: e * d, cols: f, block: d, codes: Vec::new(), luts: Vec::new() };
+        for _ in 0..e {
+            tensor(f, d, 1.5 * sd_d, &mut gate_up.codes, &mut gate_up.luts);
+            tensor(f, d, 1.5 * sd_d, &mut gate_up.codes, &mut gate_up.luts);
+            tensor(d, f, 1.5 / (f as f64).sqrt(), &mut down.codes, &mut down.luts);
+        }
+        let mut sh_gate_up = QMat { rows: 2 * sh.fs, cols: d, block: sh.fs.max(1), codes: Vec::new(), luts: Vec::new() };
+        let mut sh_down = QMat { rows: d, cols: sh.fs, block: d, codes: Vec::new(), luts: Vec::new() };
+        if sh.fs > 0 {
+            tensor(sh.fs, d, 1.5 * sd_d, &mut sh_gate_up.codes, &mut sh_gate_up.luts);
+            tensor(sh.fs, d, 1.5 * sd_d, &mut sh_gate_up.codes, &mut sh_gate_up.luts);
+            tensor(d, sh.fs, 1.5 / (sh.fs as f64).sqrt(), &mut sh_down.codes, &mut sh_down.luts);
+        }
+        let router = (0..e * d).map(|_| fold(gauss() * 1.5 * sd_d)).collect();
+        let bias = (0..e).map(|_| ((uni() * 0.04 - 0.03) * (1u64 << FS) as f64).round() as i64).collect();
         Self { sh, gate_up, down, router, bias, sh_gate_up, sh_down, scale16: 40 }
     }
 
-    /// Layer `layer` of the Sarvam-30B FP8 checkpoint in `dir` (all `*.safetensors` shards are searched).
+    /// Layer `layer` of the Sarvam-30B FP8 checkpoint in `dir` (all `*.safetensors` files there are searched).
     pub fn load_sarvam(dir: &Path, layer: usize) -> Result<Self, String> {
         let sh = MoeShape::sarvam30b();
         let mut shards = Vec::new();
@@ -116,35 +195,30 @@ impl MoeWeights {
             }
             Ok(v[0] as f64)
         };
-        // An `F8_E4M3` matrix `rows x cols`, folded with its scale.
-        let fp8 = |name: &str, rows: usize, cols: usize| -> Result<Vec<i32>, String> {
-            let s = find(&format!("{name}.weight"))?;
-            let m = s.meta(&format!("{name}.weight"))?;
-            if m.shape != vec![rows, cols] {
-                return Err(format!("{name}.weight: shape {:?}, expected [{rows}, {cols}]", m.shape));
+        // an `F8_E4M3` tensor `rows x cols` appended to `m` with its table
+        let fp8 = |name: &str, rows: usize, cols: usize, m: &mut QMat| -> Result<(), String> {
+            let wn = format!("{name}.weight");
+            let s = find(&wn)?;
+            let meta = s.meta(&wn)?;
+            if meta.shape != vec![rows, cols] {
+                return Err(format!("{wn}: shape {:?}, expected [{rows}, {cols}]", meta.shape));
             }
-            let raw = s.read_raw(&format!("{name}.weight"))?;
-            let sc = scalar(&format!("{name}.weight_scale"))?;
-            let f = sc * 2f64.powi(FW as i32 - 9);
-            raw.iter()
-                .map(|&b| {
-                    let q = fp8_e4m3_int(b).ok_or_else(|| format!("{name}: NaN code"))?;
-                    let r = (q as f64 * f).round();
-                    Ok(r as i32)
-                })
-                .collect()
+            let raw = s.read_raw(&wn)?;
+            if raw.iter().any(|&b| fp8_e4m3_int(b).is_none()) {
+                return Err(format!("{wn}: NaN code"));
+            }
+            m.codes.extend_from_slice(&raw);
+            m.luts.push(fold_lut(scalar(&format!("{name}.weight_scale"))?));
+            Ok(())
         };
         let pre = format!("model.layers.{layer}.mlp");
         let (d, f, e) = (sh.d, sh.f, sh.e);
-        let mut gate_up = Vec::with_capacity(e * 2 * f * d);
-        let mut down = vec![0i32; d * e * f];
+        let mut gate_up = QMat { rows: e * 2 * f, cols: d, block: f, codes: Vec::with_capacity(e * 2 * f * d), luts: Vec::new() };
+        let mut down = QMat { rows: e * d, cols: f, block: d, codes: Vec::with_capacity(e * d * f), luts: Vec::new() };
         for x in 0..e {
-            gate_up.extend(fp8(&format!("{pre}.experts.{x}.gate_proj"), f, d)?);
-            gate_up.extend(fp8(&format!("{pre}.experts.{x}.up_proj"), f, d)?);
-            let dn = fp8(&format!("{pre}.experts.{x}.down_proj"), d, f)?;
-            for j in 0..d {
-                down[j * e * f + x * f..j * e * f + (x + 1) * f].copy_from_slice(&dn[j * f..(j + 1) * f]);
-            }
+            fp8(&format!("{pre}.experts.{x}.gate_proj"), f, d, &mut gate_up)?;
+            fp8(&format!("{pre}.experts.{x}.up_proj"), f, d, &mut gate_up)?;
+            fp8(&format!("{pre}.experts.{x}.down_proj"), d, f, &mut down)?;
         }
         let rname = format!("{pre}.gate.weight");
         let (rs, rv) = find(&rname)?.read_f32(&rname)?;
@@ -155,17 +229,12 @@ impl MoeWeights {
         let bname = format!("{pre}.gate.expert_bias");
         let (_, bv) = find(&bname)?.read_f32(&bname)?;
         let bias = bv.iter().map(|&v| (v as f64 * (1u64 << FS) as f64).round() as i64).collect();
-        let mut sh_gate_up = fp8(&format!("{pre}.shared_experts.gate_proj"), sh.fs, d)?;
-        sh_gate_up.extend(fp8(&format!("{pre}.shared_experts.up_proj"), sh.fs, d)?);
-        let sh_down = fp8(&format!("{pre}.shared_experts.down_proj"), d, sh.fs)?;
+        let mut sh_gate_up = QMat { rows: 2 * sh.fs, cols: d, block: sh.fs, codes: Vec::new(), luts: Vec::new() };
+        fp8(&format!("{pre}.shared_experts.gate_proj"), sh.fs, d, &mut sh_gate_up)?;
+        fp8(&format!("{pre}.shared_experts.up_proj"), sh.fs, d, &mut sh_gate_up)?;
+        let mut sh_down = QMat { rows: d, cols: sh.fs, block: d, codes: Vec::new(), luts: Vec::new() };
+        fp8(&format!("{pre}.shared_experts.down_proj"), d, sh.fs, &mut sh_down)?;
         Ok(Self { sh, gate_up, down, router, bias, sh_gate_up, sh_down, scale16: 40 })
-    }
-
-    /// `(row, col)` of expert `x`'s gate (`up = false`) or up row `j`.
-    pub fn gu_row(&self, x: usize, up: bool, j: usize) -> &[i32] {
-        let (d, f) = (self.sh.d, self.sh.f);
-        let r = x * 2 * f + (up as usize) * f + j;
-        &self.gate_up[r * d..(r + 1) * d]
     }
 }
 
@@ -182,5 +251,17 @@ mod tests {
         assert_eq!(fp8_e4m3_int(0xC0), Some(-1024));
         assert_eq!(fp8_e4m3_int(0x7F), None);
         assert_eq!(fp8_e4m3_int(0x08), Some(8)); // smallest normal 2^-6 = 8 / 512
+    }
+
+    #[test]
+    fn the_code_table_equals_folding_each_dequantized_weight() {
+        let s = 0.000_837_053_64;
+        let l = fold_lut(s);
+        for b in 0..=255u8 {
+            if let Some(q) = fp8_e4m3_int(b) {
+                let deq = q as f64 / 512.0 * s;
+                assert_eq!(l[b as usize], fold(deq), "code {b:#04x}");
+            }
+        }
     }
 }

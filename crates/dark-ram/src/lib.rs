@@ -3,6 +3,7 @@
 //! - [`dpf`]: vector-payload DPF over `Z_{2^64}` on the fixed-key AES GGM tree, evaluated by aligned blocks.
 //! - [`rss`]: replicated secret sharing among three parties, opening and resharing.
 //! - [`scan`]: backend (a), DPF scan reads and DPF write-back (Duoram-style) over replicated shares.
+//! - [`tensor`]: backend (a)'s tensor read path: row and column DPFs and a matrix product per component.
 //! - [`dkg`]: dealer-free generation of the scan RAM's DPF pairs by the custodians themselves.
 //! - [`cluster`]: three parties on three threads with in-process channels running backend (a); implements
 //!   [`RamBackend`], the one interface every backend offers.
@@ -13,8 +14,12 @@
 pub mod cluster;
 pub mod dkg;
 pub mod dpf;
+pub mod hss;
+pub mod mpc;
 pub mod rss;
 pub mod scan;
+pub mod tensor;
+pub mod tree;
 pub mod workloads;
 
 pub use scan::RamError;
