@@ -18,7 +18,7 @@ The custody extraction contains 197 public Rust functions across 12 modules. The
 
 ## Implementation assurance matrix
 
-Recorded with the pinned Rust `1.99.1` toolchain (`rust-toolchain.toml`) and zero `crates.io` runtime dependencies:
+Recorded with the pinned Rust `1.99.1` toolchain (`rust-toolchain.toml`):
 
 | Gate | Result | What it does not show |
 | --- | --- | --- |
@@ -63,7 +63,7 @@ The extension is $\mathbb F_{p^5}=\mathbb F_p[X]/(X^5-3)$ for $p=2^{64}-2^{32}+1
 
 ### 3. TOPRF/BlindVC, `UnlinkableCapabilityRelation`, and 19-kind Zcash/multi-chain migration
 - **TOPRF.** In the Shamir-SPDZ arithmetic model, accepted evaluation gives the reference OPRF value, a MAC forgery, or cancellation of the honest blinding randomizer. The finite forgery game has bound $1/p^2$ for a uniform secret MAC key, valid server/session material and a fixed value-sharing distribution across keys. The model covers the arithmetic of `voprf_spdz`. Refinement of the full Rust credential service remains open. [Arithmetic refinement](lean/Qsag/Protocol/Credentials/ToprfSpdzArithmeticRefinement.lean)
-- **BlindVC.** Issuance uses 438 repetitions of three-party Goldilocks MPC-in-the-head [IKOS07, GMO16]. Selective-disclosure presentations, private multisignatures and unlinkable capabilities use zk-Hem v2. [Issuance](crates/qsag-cred/src/blind_vc.rs) · [Presentation relation](crates/qsag-agg/src/zk_hem/blind_vc.rs)
+- **BlindVC.** Issuance uses 438 repetitions of three-party Goldilocks MPC-in-the-head [IKOS07, GMO16]. Selective-disclosure presentations, private multisignatures and unlinkable capabilities use zk-Hem v2. [Issuance](crates/qsag-cred/src/blind_vc/issuance.rs) · [Presentation relation](crates/qsag-agg/src/zk_hem/blind_vc.rs)
 - **Key migration.** `qsag-migrate` implements local and collaborative zk-Hem v2 ownership proofs for 19 CLI kinds across Bitcoin/Taproot/Ethereum secp256k1, Solana Ed25519, BLS12-381 and Zcash NU7 Sapling, Orchard, ZIP-2005 Ironwood and ZIP-2007 Transparent. `ClassicalCommitmentKind` and `ClassicalOwnershipWitness` provide the classical commitment and witness types. `hem::collab::Engine::new_anchored` burns `tape_id()` against an `ExternalMonotoneAnchor` before round 1. Each Toom-3 shared `Fp5` multiplication consumes nine base-field triples. [Classical primitives](crates/qsag-migrate/src/classical.rs) · [Collaborative prover](crates/qsag-migrate/src/hem/collab/)
 
 ## Durable storage and real hardware anti-rollback anchors
