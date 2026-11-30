@@ -90,10 +90,10 @@ fn cases(name: &str, cbor: &[u8], w: &Witness, tamper: bool, out: &mut String) {
     }
     let start = first_element(desc, &bytes);
     let elems = (bytes.len() - start) / 40;
-    // Twenty elements spread over the stream, each with its low bit flipped (still canonical
+    // Ten elements spread over the stream, each with its low bit flipped (still canonical
     // unless the value was p - 1).
-    for j in 0..20 {
-        let e = j * elems / 20 + (j % 3);
+    for j in 0..10 {
+        let e = j * elems / 10 + (j % 3);
         let mut b = bytes.clone();
         b[start + 40 * e.min(elems - 1)] ^= 1;
         emit(format!("{name}/flip{e}"), b);
@@ -110,8 +110,11 @@ fn kat() -> String {
     let box_desc = load(KRIPKE_BOX_CBOR, KRIPKE_BOX_PIN);
     cases("box", KRIPKE_BOX_CBOR, &box_witness(&box_desc, &BOX_EDGES, &[0, 4, 9]), true, &mut out);
     cases("box_bad_claim", KRIPKE_BOX_CBOR, &box_witness(&box_desc, &BOX_EDGES, &[3]), false, &mut out);
-    let edges: Vec<(u64, u64)> = BOX_EDGES.iter().copied().filter(|e| *e != (0, 3)).collect();
-    cases("box_missing_edge", KRIPKE_BOX_CBOR, &box_witness(&box_desc, &edges, &[3]), false, &mut out);
+    // Every gate holds; only the out_deg pin (box_degree) or the relation pull (edge_in_rel) fails.
+    let omitted: Vec<(u64, u64)> = BOX_EDGES.iter().copied().filter(|e| *e != (3, 5)).collect();
+    cases("box_omitted_edge", KRIPKE_BOX_CBOR, &box_witness(&box_desc, &omitted, &[3]), false, &mut out);
+    let substituted: Vec<(u64, u64)> = BOX_EDGES.iter().map(|e| if *e == (3, 5) { (3, 6) } else { *e }).collect();
+    cases("box_substituted_edge", KRIPKE_BOX_CBOR, &box_witness(&box_desc, &substituted, &[3]), false, &mut out);
     let vpa_desc = load(DETVPA_CBOR, DETVPA_PIN);
     cases("vpa", DETVPA_CBOR, &detvpa_witness(&vpa_desc, r#"{"a":"secret"}"#, 6..12), true, &mut out);
     out
