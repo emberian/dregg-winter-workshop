@@ -302,8 +302,13 @@ def isUnitNumerator (d : CanonicalDescriptor) (t : EmitTable) : EmitExpr → Boo
 def affineValidOn (t : EmitTable) (e : EmitExpr) : Bool :=
   exprValidOn t e && decide (exprDegree e ≤ 1)
 
+/-- The most entries a bus tuple may have. The verifier compresses a tuple with powers of one
+challenge `β` over `Ext5`, so the compression's error grows linearly in the arity; at 128 it stays
+negligible. -/
+def maxTupleArity : Nat := 128
+
 def tupleValidOn (t : EmitTable) (tup : List EmitExpr) : Bool :=
-  decide (1 ≤ tup.length ∧ tup.length ≤ 64) && tup.all (affineValidOn t)
+  decide (1 ≤ tup.length ∧ tup.length ≤ maxTupleArity) && tup.all (affineValidOn t)
 
 def validateTable (t : EmitTable) : Except String Unit := do
   unless validIdent t.name do throw s!"invalid table name: {t.name}"
