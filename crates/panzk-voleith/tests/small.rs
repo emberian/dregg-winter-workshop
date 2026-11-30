@@ -258,6 +258,11 @@ fn qrom_sets_below_any_round_bound_are_refused() {
     assert_eq!(Params { hash_rows: 3, ..q.clone() }.check(), Err(VoleError::Params));
     // FAEST-128s's two rows meet the classical round but not the QROM one.
     assert_eq!(Params { level: Level::Qrom, seed: SeedLen::L256, ..Params::faest_128s() }.check(), Err(VoleError::Params));
+    // 320 trees of depth 1 meet the three round bounds, but tree 256's leaf-expansion tweak
+    // would equal tree 0's root-node tweak (256 = 0 ^ (1 << 8)).
+    let wide = Params { name: "wide", k: vec![1; 320], w_grind: 0, ..q.clone() };
+    assert!(wide.rbr_bits().iter().all(|&b| b >= 265), "{:?}", wide.rbr_bits());
+    assert_eq!(wide.check(), Err(VoleError::Params));
     // 128-bit keys are refused at the QROM level.
     assert_eq!(Params { seed: SeedLen::L128, ..q.clone() }.check(), Err(VoleError::Params));
     // FAEST-128s with a 144-bit hash, as shipped before, fails its own (classical) consistency
