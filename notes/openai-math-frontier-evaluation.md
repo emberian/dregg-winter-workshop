@@ -68,7 +68,7 @@ Whereas *secret* ultraflatness is fatal, multiplying a plaintext, witness, or CR
 3. **`F379` (*Logarithmic Exponent of Finite Fourier Transforms & Tape Multiplication*, Nov 24, 2026):** Collapses the asymptotic exponent all the way to **$1/2$** over **every field $K$** ($\gcd(N, \mathrm{char}\,K) = 1$):
    $$c\, J N \sqrt{\log_2 N} \le C_K(T^{\oplus J}) \le C_\varepsilon\, J N (1 + \log_2 N)^{1/2 + \varepsilon}.$$
    - **Upper bound (`Part II`):** Still relies on large-batch binomial sign-parity polynomial predictors and index-coding axis routing whose constants only beat radix-2/4 Cooley–Tukey ($2 N \log_2 N$) well past $N \gg 2^{64}$.
-   - **Lower bound (`Theorem 1.1 & 1.2`):** Immediately actionable! Even if a hardware designer batches $J \gg 1$ independent NTTs together and allows cross-signal linear mixing + feedback + low-rank/sparse approximations (`Zariski closure`), **every length-$N$ NTT still costs $\Omega(N \sqrt{\log N})$ gates per signal**. Eliminating $N = 2^{16}$ 1D NTTs in favor of Gentry–Lee short axes ($n = 256, d_W = 18$) is therefore the right architectural move both asymptotically and physically.
+   - **Lower bound (`Theorem 1.1 & 1.2`):** Even if a hardware designer batches $J \gg 1$ independent NTTs together and allows cross-signal linear mixing + feedback + low-rank/sparse approximations (`Zariski closure`), **every length-$N$ NTT still costs $\Omega(N \sqrt{\log N})$ gates per signal**. Observation: this bound is consistent with replacing $N = 2^{16}$ 1D NTTs by Gentry–Lee short axes ($n = 256, d_W = 18$); whether that pays on a given datapath is a measurement, not a consequence of the bound.
 
 ---
 
@@ -84,14 +84,13 @@ Inspecting **Appendix D.4.2 (`Parameters and collision packing`, p. 58)** reveal
 - **Concrete threshold (`Suite 5`):** Any instance with $M \le H$ edges is evaluated by **brute-force leaf summation**! Even to enter depth $d = 0$ with a single retained 2-adic valuation level $u_0 \ge 1$ requires $\lceil \log_2 s \rceil \ge 2^{17} = \mathbf{131,072} \implies s \ge \mathbf{2^{131,072}}$ wires!
 - **Clause-width / degree barrier for AES & Poseidon2:** Theorem 1.1 requires **constant** clause width $k$. Algebraic primitives like `Poseidon2` over $\mathbb{F}_{p_{61}}$ ($x^5$ S-box over $R_F + R_P$ rounds) either have degree $5^R \gg n$ without intermediate variables, or introduce $s = \Theta(R \cdot w \cdot \log_2 p_{61}) \gg 10^4$ Tseitin/arithmetic-circuit wires when encoded as 3-CNF—where $2^{O(s / \sqrt{\log s})} \gg 2^{128}$. Likewise, `RLWE` ($N = 9,216$) and `MSIS` are governed by Euclidean lattice reduction (`BKZ` sieve $2^{0.292 \beta}$), not sparse Boolean $k$-CNFs.
 
-### 3.2 Actionable Cryptographic Design Rule: `F378` Corollary C.2 vs. `NC^0` Local PRGs / PCGs
+### 3.2 Observation: `F378` Corollary C.2 vs. `NC^0` Local PRGs / PCGs
 
-> [!WARNING]
-> **Direct Hit on Constant-Locality `NC^0` OWFs/PRGs (`F378` Appendix C.2, p. 52):**
+> **Constant-Locality `NC^0` OWFs/PRGs (`F378` Appendix C.2, p. 52):**
 > **Corollary C.2** proves that for **any Boolean map $G: \{0,1\}^n \to \{0,1\}^m$ of constant output locality $d$** ($G(x)_i = g_i(x|_{S_i})$, $|S_i| \le d$), the exact preimage count $|G^{-1}(b)|$ and a uniform preimage are computable deterministically in **$(n+m)^{O_d(1)} 2^{O_d(n(\log\log n)^2 / \sqrt{\log n})} = 2^{o(n)}$ time** and polynomial space—because each $d$-local output bit translates into $\le 2^d$ clauses of width $d$ **directly on the original $n$ seed bits with zero auxiliary Tseitin variables**!
 >
 > `F378` explicitly notes (p. 53) that this **refutes $2^{\Omega(n)}$ inversion hardness for constant-locality Goldreich candidate OWFs/PRGs** (`[Gol00]`). In silent Pseudorandom Correlation Generators (`PCG`s for `VOLE`/`OT` in `Matrix-HSS` and 3-custodian `2026/1058` carry extraction), `Expand` templates built from Goldreich-style $d$-local predicates (`xor-maj` / `xor-tri-sum` in `NC^0`) can no longer claim linear-exponent $2^{\Omega(n)}$ seed security as stretch $m = n^c$ grows!
-> - **Mandatory Mitigation for `hfhss`:** Anchor all silent VOLE/OT `PCG`s on **Ring-LPN / Module-LPN** over $\mathcal{O}_M$ or $\mathbb{Z}_q[X]/(X^N + 1)$ (`ePrint 2025/1223`), where every output coordinates mixes $\Theta(N)$ dense ring/subring terms (locality $d = \Theta(N)$, completely immune to Corollary C.2!) while running natively on our systolic/NTT datapath.
+> - **Consequence for `hfhss`, if `F378` holds:** a silent VOLE/OT `PCG` whose security argument rests on constant-locality expansion would lose its $2^{\Omega(n)}$ claim. **Ring-LPN / Module-LPN** over $\mathcal{O}_M$ or $\mathbb{Z}_q[X]/(X^N + 1)$ (`ePrint 2025/1223`), where every output coordinates mixes $\Theta(N)$ dense ring/subring terms (locality $d = \Theta(N)$, outside Corollary C.2's hypothesis) is not affected by it; the shipped PCG (`crates/dark-pcg-custody`, `silent_pcg`) is sparse Ring-LPN. This is an observation about one paper's corollary, not a security proof of either.
 
 ### 3.3 `F138` (*Worst-Case Subset Sum in $O(2^{0.49 n})$ & Low-Space $O(2^{0.199 n})$*): Why Lattice/Ternary Keys Are Safe
 `F138` (Oct 4, 2026, Theorem 1.1) breaks the 1974 Horowitz–Sahni $2^{n/2}$ *worst-case* Subset Sum barrier, achieving $2^{0.489995 n}\mathrm{poly}(n+b)$ word-RAM time (and companion `F138-low-space` achieves $O^*(2^{n/2})$ time in $O(2^{0.199 n})$ space).
