@@ -55,6 +55,10 @@ path = "src/bin/c127_gpu_fhe_bench.rs"
 name = "bonsai27b_full_layer0_3proc"
 path = "src/bin/bonsai27b_full_layer0_3proc.rs"
 
+[[bin]]
+name = "lpn_delegate_bench"
+path = "src/bin/lpn_delegate_bench.rs"
+
 [profile.release]
 opt-level = 3
 lto = "thin"
