@@ -1,0 +1,975 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! One decode step of softmax attention on three custodian OS processes, with the KV cache held as 2-of-3
+//! replicated shares, so that the score of each cached key costs one reshared scalar.
+//!
+//! ## Security model
+//! Three custodians, at most one corrupt, actively malicious, security with abort: the model of
+//! `bonsai27b_full_layer0_3proc/mpc.rs`, whose authenticated additive `Fp61` shares (`Au`), truncations, splines,
+//! Beaver products, coins and zero tests this file uses unchanged. The client owns the token's `q`, `k`, `v` and the
+//! cached keys and values, and sees only the opened output and its MAC.
+//!
+//! ## Protocol (per KV head; `G` query heads share it; `T` cached keys; head dimension `D`)
+//! 1. **Cache rows** are kept twice per custodian `p`: the authenticated additive share (value and MAC, as `auth3`
+//!    made it) and a replicated copy `(X'_p, X'_{p+1})`, where `X'_p = X_p + F(s_{p,p+1}) - F(s_{p+2,p})` is `p`'s
+//!    share re-randomized by a zero sharing from pair seeds and sent once to `p - 1` when the row is appended
+//!    (`D` elements per row). RoPE is applied before the append: a public rotation, so a local linear map on both
+//!    copies (cos and sin at `2^FR`, no truncation; the scale is carried into the score).
+//! 2. **Scores** `z = q K^T`: `q` (`G x D`) is replicated the same way (`G D` elements), every custodian computes
+//!    its three cross terms `q'_p K'_p^T + q'_p K'_{p+1}^T + q'_{p+1} K'_p^T` locally (the nine terms `q'_i K'_j`
+//!    once each over the three custodians), adds a second zero sharing and authenticates the result with one
+//!    `auth3`: `G T` elements, one scalar per key and query head.
+//! 3. **Check 1** (before anything computed from the scores is opened): a coin committed before the products is
+//!    revealed and the Freivalds identity `s^T z r = (s^T q) (K^T r)` is tested by one Beaver inner product and one
+//!    zero test. `K^T r` is a linear map of the *authenticated additive* cache rows, not of the replicated copies, so
+//!    a custodian that forwarded a wrong copy at append time (or used a wrong local product) shifts `z` away from
+//!    `q K^T` for the authenticated `K` and is caught except with probability `<= 2 / p61` (the argument of
+//!    `rss.rs`). The replicated MAC that `rss.rs` uses for owner-dealt weights would not be sound here: the copies
+//!    are made by the custodians themselves, and an honest receiver's MAC terms follow its (wrong) copy.
+//! 4. **Max-free exponent**: `x = z / 16 - c` (a public constant `c`) and `w = exp(min(x, 0))` from a 2,048-bucket
+//!    quadratic spline (the verified bit-dealt spline of `vgates.rs`). The table covers `[-(B + c), B - c]` with two
+//!    buckets to spare on each side, where `B` is the public logit bound of the layer (`attention_falsifiers.rs`), so
+//!    the spline's ring never wraps for any input the bound admits. No comparison tree, no row maximum.
+//! 5. **Normalizer**: the row sum `S = sum_t w_t` is local. `1 / S` comes from the verified Newton rsqrt of
+//!    `dark_custodiand/ops.rs` squared, under the public precondition `S >= 2^-m` (`--sum-min-log2 m`).
+//! 6. **Values** `o' = w V`: `w` (`G x T`) is replicated (`G T` elements), the cross terms against the replicated `V`
+//!    are local, one `auth3` of `G D` elements. **Check 2** as in 3, with `V r` from the authenticated `V`.
+//! 7. `o = o' / S` (one product per element against the row's `1 / S`, then a verified truncation), opened to the
+//!    client with its MAC.
+//!
+//! Who learns what: every message a custodian receives is a zero-shared re-randomized share (uniform given its view),
+//! an `auth3` opening (uniform), a coin, or a masked opening inside a gate (uniform masks); the client sees `o`.
+//! Whether a run aborts depends on the coin and on the corrupt custodian's deviation, not on the data, except through
+//! the gates' own range and MAC checks (see `vgates.rs`).
+//!
+//! ## Fixed point
+//! `q`, `k`, `v` at `2^FQ`, cos and sin at `2^FR`; rotated `q`, `k` at `2^(FQ + FR)`; `z` at `2^(2 FQ + 2 FR)` is
+//! `16 s`, so `s` is at `2^(2 FQ + 2 FR + 4)`; `w` at `2^OF`; `o'` at `2^(OF + FQ)`; `1 / S` at `2^24`; `o` at `2^24`.
+//!
+//! Usage: `dark_attention_3proc [--threads N] [--ts 64,256,1024] [--g 4] [--d 256] [--bound B] [--shift C|bound]
+//! [--sum-min-log2 M] [--suite] [--json PATH]`. The client draws `q`, `k` of norm at most `16 max|1 + g|` with public
+//! RMSNorm gains `g` and computes the bound from them; it checks the opened `o` against an `f64` evaluation of the
+//! same max-free softmax (and reports the error against exact softmax).
+
+#![allow(dead_code, unused_imports)]
+
+#[path = "bonsai27b_full_layer0_3proc/mpc.rs"]
+mod mpc;
+#[path = "bonsai27b_full_layer0_3proc/net.rs"]
+mod net;
+#[path = "dark_custodiand/ops.rs"]
+mod ops;
+
+use dark_nonlin::field61::{fp61_add, fp61_mul, fp61_reduce128, fp61_sub, P61};
+use dark_nonlin::vec_spline3pc::VecSplineTable;
+use mpc::rss::gemm2_nt;
+use mpc::{fp_from_i128, fp_signed, Au, Party, SplineSpec};
+use net::*;
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::time::Instant;
+
+const FQ: u32 = 11;
+const FR: u32 = 11;
+/// `z = q.k` (rotated) is at `2^ZF`; `s = z / 16` is at `2^(ZF + 4)`.
+const ZF: u32 = 2 * (FQ + FR);
+const OF: u32 = 28;
+const INV_F: u32 = 24;
+const OUT_F: u32 = 24;
+const ROPE_THETA: f64 = 10_000_000.0;
+/// What a deviation of the suite adds to one element, per class, at that element's scale: large enough to move the
+/// output visibly, small enough to stay inside every gate's range (a deviation that leaves a range is caught by the
+/// gate's own range check, which would hide whether the Freivalds check sees it).
+fn tamper_delta(class: &str) -> u64 {
+    match class {
+        // a rotated key or query entry at 2^(FQ + FR): +8
+        "key_forward" | "query_forward" => 1 << (FQ + FR + 3),
+        // z = 16 s at 2^ZF: s + 1/4
+        "score_local" => 1 << (ZF + 2),
+        // an exp weight at 2^OF: +1
+        "weight_forward" => 1 << OF,
+        // o' at 2^(OF + FQ): +2
+        _ => 1 << (OF + FQ + 1),
+    }
+}
+
+fn urandom32() -> [u8; 32] {
+    use std::io::Read;
+    let mut b = [0u8; 32];
+    std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).expect("urandom");
+    b
+}
+
+fn arg(args: &[String], k: &str) -> Option<String> {
+    args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned()
+}
+
+/// Public shape and constants of one run.
+#[derive(Clone, Debug)]
+struct Shape {
+    /// cached keys before the new token (the new token sits at position `t`)
+    t: usize,
+    g: usize,
+    d: usize,
+    /// rotated dimensions (pairs `(i, i + rope / 2)`)
+    rope: usize,
+    bound: f64,
+    shift: f64,
+    sum_min_log2: u32,
+}
+
+impl Shape {
+    fn args(&self) -> Vec<String> {
+        vec![
+            "--shape".into(),
+            format!("{},{},{},{},{},{},{}", self.t, self.g, self.d, self.rope, self.bound, self.shift, self.sum_min_log2),
+        ]
+    }
+    fn parse(s: &str) -> Result<Self, String> {
+        let p: Vec<&str> = s.split(',').collect();
+        if p.len() != 7 {
+            return Err(format!("bad shape {s}"));
+        }
+        let u = |x: &str| x.parse::<usize>().map_err(|e| format!("shape {s}: {e}"));
+        let f = |x: &str| x.parse::<f64>().map_err(|e| format!("shape {s}: {e}"));
+        Ok(Shape { t: u(p[0])?, g: u(p[1])?, d: u(p[2])?, rope: u(p[3])?, bound: f(p[4])?, shift: f(p[5])?, sum_min_log2: u(p[6])? as u32 })
+    }
+    fn rows(&self) -> usize {
+        self.t + 1
+    }
+    /// `log2` of the power of two `W >= 2 (t + 1)` the normalizer divides by.
+    fn lw(&self) -> u32 {
+        (2 * self.rows()).next_power_of_two().trailing_zeros()
+    }
+    /// The exp table: 2,048 quadratic buckets, `f(x) = exp(min(x, 0))`, covering `[-(B + c), B - c]` with two buckets
+    /// to spare on each side, `x_min` on a bucket boundary so the kink at 0 is one too.
+    fn exp_table(&self) -> VecSplineTable {
+        let (lo, hi) = (-(self.bound + self.shift), self.bound - self.shift);
+        let mut width = 1.0f64;
+        loop {
+            let bucket = width / 2048.0;
+            if hi - lo + 4.0 * bucket <= width {
+                break;
+            }
+            width *= 2.0;
+        }
+        let bucket = width / 2048.0;
+        let x_min = ((lo - 2.0 * bucket) / bucket).floor() * bucket;
+        assert!(x_min + width >= hi + 2.0 * bucket);
+        VecSplineTable::from_fn(11, 13, 2, 46, x_min, width, |x| x.min(0.0).exp())
+    }
+    /// `|z / 16 - c| < (B + c)` at `2^(ZF + 4)`, with one bit of slack for the fixed-point rounding of `q`, `k`, RoPE.
+    fn score_val_bits(&self) -> u32 {
+        ((self.bound + self.shift.abs()) * 2f64.powi((ZF + 4) as i32)).log2().ceil() as u32 + 1
+    }
+}
+
+fn cos_sin(pos: usize, i: usize, rope: usize) -> (i64, i64) {
+    let ang = pos as f64 / ROPE_THETA.powf((2 * i) as f64 / rope as f64);
+    ((ang.cos() * (1u64 << FR) as f64).round() as i64, (ang.sin() * (1u64 << FR) as f64).round() as i64)
+}
+
+/// RoPE at `pos` on rows of `d` (values mod `p61`, at `2^FQ`): output at `2^(FQ + FR)`. Linear, so it applies to value
+/// shares, MAC shares and replicated copies alike.
+fn rope_rows(x: &[u64], d: usize, rope: usize, pos_of: impl Fn(usize) -> usize) -> Vec<u64> {
+    let h = rope / 2;
+    let one = 1u64 << FR;
+    let mut out = vec![0u64; x.len()];
+    for (r, (xr, or)) in x.chunks_exact(d).zip(out.chunks_exact_mut(d)).enumerate() {
+        let pos = pos_of(r);
+        for i in 0..h {
+            let (c, s) = cos_sin(pos, i, rope);
+            let (c, s) = (fp_from_i128(c as i128), fp_from_i128(s as i128));
+            let (x0, x1) = (xr[i], xr[i + h]);
+            or[i] = fp61_sub(fp61_mul(x0, c), fp61_mul(x1, s));
+            or[i + h] = fp61_add(fp61_mul(x1, c), fp61_mul(x0, s));
+        }
+        for i in rope..d {
+            or[i] = fp61_mul(xr[i], one);
+        }
+    }
+    out
+}
+
+fn rope_au(x: &Au, d: usize, rope: usize, pos_of: impl Fn(usize) -> usize + Copy) -> Au {
+    Au { v: rope_rows(&x.v, d, rope, pos_of), m: rope_rows(&x.m, d, rope, pos_of) }
+}
+
+fn vadd(a: &[u64], b: &[u64]) -> Vec<u64> {
+    a.iter().zip(b).map(|(&x, &y)| fp61_add(x, y)).collect()
+}
+
+fn vsub(a: &[u64], b: &[u64]) -> Vec<u64> {
+    a.iter().zip(b).map(|(&x, &y)| fp61_sub(x, y)).collect()
+}
+
+// ------------------------------------------------------------------------------------------------------
+// Replicated copies
+// ------------------------------------------------------------------------------------------------------
+
+/// Pair seeds for this file's zero sharings (exchanged at setup, separate from the `Party`'s own).
+struct KvSeeds {
+    id: usize,
+    pair: [[u8; 32]; 3],
+    call: u64,
+}
+
+impl KvSeeds {
+    /// `F(s_{p,p+1}) - F(s_{p+2,p})`: sums to zero over the custodians.
+    fn zero(&mut self, label: &str, len: usize) -> Vec<u64> {
+        let c = self.call;
+        self.call += 1;
+        let (nx, pv) = ((self.id + 1) % 3, (self.id + 2) % 3);
+        vsub(&Stream::new(&self.pair[nx], label, c).fps(len), &Stream::new(&self.pair[pv], label, c).fps(len))
+    }
+}
+
+/// Custodian `p`'s replicated copy of a secret matrix: `own = X'_p`, `next = X'_{p+1}`, `sum = own + next`.
+#[derive(Clone, Default)]
+struct Rep {
+    own: Vec<u64>,
+    next: Vec<u64>,
+    sum: Vec<u64>,
+}
+
+impl Rep {
+    fn extend(&mut self, o: &Rep) {
+        self.own.extend_from_slice(&o.own);
+        self.next.extend_from_slice(&o.next);
+        self.sum.extend_from_slice(&o.sum);
+    }
+}
+
+/// Re-randomize this custodian's value share with a zero sharing and send it to `p - 1` (one message of `len`
+/// elements); receive `X'_{p+1}` from `p + 1`. `class` names the deviation of the suite that forwards a wrong copy.
+fn replicate(p: &mut Party, seeds: &mut KvSeeds, x: &Au, class: &str) -> Rep {
+    let (nx, pv) = ((p.id + 1) % 3, (p.id + 2) % 3);
+    let own = vadd(&x.v, &seeds.zero("kv/rep", x.len()));
+    let mut send = own.clone();
+    if p.fire(class) {
+        send[0] = fp61_add(send[0], tamper_delta(class));
+    }
+    let next = dec_u64(&p.net.exchange(vec![(pv, enc_u64(&send))], &[nx], Traffic::Online).pop().unwrap());
+    assert_eq!(next.len(), x.len(), "replicate: forwarded share has the wrong length");
+    let sum = vadd(&own, &next);
+    Rep { own, next, sum }
+}
+
+/// `x a` for `x` (`m x k`) and `a` (`k x n`) row-major, plus `x2 b`, over `Fp61`.
+fn gemm2_nn(x: &[u64], a: &[u64], x2: &[u64], b: &[u64], m: usize, k: usize, n: usize) -> Vec<u64> {
+    assert!(x.len() == m * k && x2.len() == m * k && a.len() == k * n && b.len() == k * n);
+    let rows = dark_pouw::par::par_map(m, |i| {
+        let mut acc = vec![0u128; n];
+        let mut out = vec![0u64; n];
+        for t in 0..k {
+            let (xv, x2v) = (x[i * k + t] as u128, x2[i * k + t] as u128);
+            let (ar, br) = (&a[t * n..(t + 1) * n], &b[t * n..(t + 1) * n]);
+            for j in 0..n {
+                acc[j] += xv * ar[j] as u128 + x2v * br[j] as u128;
+            }
+            if t % 16 == 15 || t == k - 1 {
+                for j in 0..n {
+                    out[j] = fp61_add(out[j], fp61_reduce128(acc[j]));
+                    acc[j] = 0;
+                }
+            }
+        }
+        out
+    });
+    rows.concat()
+}
+
+// ------------------------------------------------------------------------------------------------------
+// Check against the authenticated cache
+// ------------------------------------------------------------------------------------------------------
+
+/// A product to check: `z = x c^T` (`Scores`: `x` is `m x k`, `c` is `n x k`) or `z = x c` (`Values`: `x` is
+/// `m x k`, `c` is `k x n`), with `c` the authenticated additive cache.
+enum Item {
+    Scores { x: Au, z: Au, m: usize, n: usize, k: usize },
+    Values { x: Au, z: Au, m: usize, n: usize, k: usize },
+}
+
+/// `s^T M` for `M` (`t x k`).
+fn vec_mat(s: &[u64], m: &[u64], t: usize, k: usize) -> Vec<u64> {
+    let mut acc = vec![0u128; k];
+    let mut out = vec![0u64; k];
+    for i in 0..t {
+        let si = s[i] as u128;
+        for c in 0..k {
+            acc[c] += si * m[i * k + c] as u128;
+        }
+        if i % 32 == 31 || i == t - 1 {
+            for c in 0..k {
+                out[c] = fp61_add(out[c], fp61_reduce128(acc[c]));
+                acc[c] = 0;
+            }
+        }
+    }
+    out
+}
+
+/// `M r` for `M` (`t x k`).
+fn mat_vec(m: &[u64], r: &[u64], t: usize, k: usize) -> Vec<u64> {
+    (0..t)
+        .map(|i| {
+            let mut res = 0u64;
+            for c0 in (0..k).step_by(32) {
+                let acc: u128 = (c0..(c0 + 32).min(k)).map(|c| m[i * k + c] as u128 * r[c] as u128).sum();
+                res = fp61_add(res, fp61_reduce128(acc));
+            }
+            res
+        })
+        .collect()
+}
+
+/// Products checked together by one Freivalds test against the authenticated cache.
+struct KvCheck {
+    coin: ([u8; 32], [[u8; 32]; 3]),
+    items: Vec<Item>,
+}
+
+impl KvCheck {
+    /// Commit to the coin before any product of the batch exists.
+    fn new(p: &mut Party) -> Self {
+        Self { coin: p.coin_commit("kv/freivalds"), items: Vec::new() }
+    }
+
+    /// Reveal the coin and zero-test `sum_j s_j^T z_j r_j - (s_j^T x_j) . (C_j r_j)`; `cache` is the authenticated
+    /// cache each item multiplies (keys for `Scores`, values for `Values`). Flushes the MAC checks. Returns the
+    /// number of products checked (`0` under `--weaken freivalds`).
+    fn verify(self, p: &mut Party, keys: &Au, values: &Au) -> usize {
+        let n_coin: usize = self.items.iter().map(|it| match it { Item::Scores { m, n, .. } | Item::Values { m, n, .. } => m + n }).sum();
+        let coin = p.coin_reveal(self.coin, n_coin);
+        if !p.checks.freivalds || self.items.is_empty() {
+            p.flush();
+            return 0;
+        }
+        let mut u = Au { v: Vec::new(), m: Vec::new() };
+        let mut wr = Au { v: Vec::new(), m: Vec::new() };
+        let mut zs = Au::zeros(1);
+        let mut off = 0;
+        for it in &self.items {
+            match it {
+                Item::Scores { x, z, m, n, k } => {
+                    let (s, r) = (&coin[off..off + m], &coin[off + m..off + m + n]);
+                    off += m + n;
+                    assert_eq!(keys.len(), n * k);
+                    u.v.extend(vec_mat(s, &x.v, *m, *k));
+                    u.m.extend(vec_mat(s, &x.m, *m, *k));
+                    // K^T r = sum_t r_t K_t
+                    wr.v.extend(vec_mat(r, &keys.v, *n, *k));
+                    wr.m.extend(vec_mat(r, &keys.m, *n, *k));
+                    zs.v[0] = fp61_add(zs.v[0], dot(s, &mat_vec(&z.v, r, *m, *n)));
+                    zs.m[0] = fp61_add(zs.m[0], dot(s, &mat_vec(&z.m, r, *m, *n)));
+                }
+                Item::Values { x, z, m, n, k } => {
+                    let (s, r) = (&coin[off..off + m], &coin[off + m..off + m + n]);
+                    off += m + n;
+                    assert_eq!(values.len(), k * n);
+                    u.v.extend(vec_mat(s, &x.v, *m, *k));
+                    u.m.extend(vec_mat(s, &x.m, *m, *k));
+                    // V r, a k-vector
+                    wr.v.extend(mat_vec(&values.v, r, *k, *n));
+                    wr.m.extend(mat_vec(&values.m, r, *k, *n));
+                    zs.v[0] = fp61_add(zs.v[0], dot(s, &mat_vec(&z.v, r, *m, *n)));
+                    zs.m[0] = fp61_add(zs.m[0], dot(s, &mat_vec(&z.m, r, *m, *n)));
+                }
+            }
+        }
+        const DEALER: usize = 0;
+        let ktot = u.len();
+        let u = p.to_pair(&u, DEALER);
+        let wr = p.to_pair(&wr, DEALER);
+        let dotp = p.matmul_pair(DEALER, &[u], &[wr], 1, ktot, 1, false).pop().unwrap();
+        let diff = Au { v: vsub(&dotp.v, &zs.v), m: vsub(&dotp.m, &zs.m) };
+        p.zero_test(&diff);
+        p.flush();
+        self.items.len()
+    }
+}
+
+fn dot(a: &[u64], b: &[u64]) -> u64 {
+    let mut res = 0u64;
+    for c0 in (0..a.len()).step_by(32) {
+        let acc: u128 = (c0..(c0 + 32).min(a.len())).map(|c| a[c] as u128 * b[c] as u128).sum();
+        res = fp61_add(res, fp61_reduce128(acc));
+    }
+    res
+}
+
+// ------------------------------------------------------------------------------------------------------
+// Custodian
+// ------------------------------------------------------------------------------------------------------
+
+/// The local cross terms `x'_p c'_p^T + x'_p c'_{p+1}^T + x'_{p+1} c'_p^T` (`Scores` layout) plus a zero sharing.
+fn scores_local(p: &mut Party, seeds: &mut KvSeeds, x: &Rep, c: &Rep, m: usize, n: usize, k: usize) -> Vec<u64> {
+    let mut z = vadd(&gemm2_nt(&x.own, &c.sum, &x.next, &c.own, m, k, n), &seeds.zero("kv/z-zero", m * n));
+    if p.fire("score_local") {
+        z[0] = fp61_add(z[0], tamper_delta("score_local"));
+    }
+    z
+}
+
+/// The same for `z = x c` (`Values` layout: `c` is `k x n`).
+fn values_local(p: &mut Party, seeds: &mut KvSeeds, x: &Rep, c: &Rep, m: usize, n: usize, k: usize) -> Vec<u64> {
+    let mut z = vadd(&gemm2_nn(&x.own, &c.sum, &x.next, &c.own, m, k, n), &seeds.zero("kv/o-zero", m * n));
+    if p.fire("value_local") {
+        z[0] = fp61_add(z[0], tamper_delta("value_local"));
+    }
+    z
+}
+
+fn custodian_main(args: &[String]) -> Result<(), String> {
+    let id: usize = arg(args, "--custodian").unwrap().parse().map_err(|_| "bad --custodian")?;
+    let dir = PathBuf::from(arg(args, "--dir").ok_or("--dir missing")?);
+    let threads: usize = arg(args, "--threads").map(|s| s.parse().unwrap()).unwrap_or(2);
+    let sh = Shape::parse(&arg(args, "--shape").ok_or("--shape missing")?)?;
+    dark_pouw::par::set_num_threads(threads);
+    let mut net = Mesh::start(id, &dir, false).map_err(|e| format!("mesh: {e}"))?;
+    let (mut pair, mut kvpair) = ([[0u8; 32]; 3], [[0u8; 32]; 3]);
+    for j in 0..3 {
+        if j == id {
+            continue;
+        }
+        if id < j {
+            pair[j] = urandom32();
+            kvpair[j] = urandom32();
+            net.send_to(j, [pair[j], kvpair[j]].concat(), Traffic::Offline);
+        } else {
+            let b = net.recv_from(j, Traffic::Offline);
+            pair[j].copy_from_slice(&b[..32]);
+            kvpair[j].copy_from_slice(&b[32..64]);
+        }
+    }
+    let mut p = Party::new(net, pair, urandom32());
+    let mut seeds = KvSeeds { id, pair: kvpair, call: 0 };
+    p.tamper = arg(args, "--tamper");
+    for w in arg(args, "--weaken").iter().flat_map(|w| w.split(',')) {
+        match w {
+            "freivalds" => p.checks.freivalds = false,
+            "mac" => p.checks.mac = false,
+            "range" => p.checks.range = false,
+            _ => return Err(format!("unknown --weaken {w}")),
+        }
+    }
+    let (t, g, d, rope) = (sh.t, sh.g, sh.d, sh.rope);
+    // Inputs: cached K, V (t x d, pre-RoPE), and the token's q (g x d), k, v (d), all at 2^FQ.
+    let inp = dec_u64(&p.net.client.recv().map_err(|e| e.to_string())?);
+    let want = 2 * t * d + g * d + 2 * d;
+    if inp.len() != want {
+        return Err(format!("input share has {} elements, expected {want}", inp.len()));
+    }
+    // Prefill: authenticate the cache and append it (RoPE at positions 0..t, then replicate). Not the decode step.
+    p.net.set_stage("prefill");
+    let t_pre = Instant::now();
+    let kv = p.auth3(&inp[..2 * t * d]);
+    let mut k_au = rope_au(&kv.range(0..t * d), d, rope, |r| r);
+    let mut v_au = kv.range(t * d..2 * t * d);
+    let mut k_rep = replicate(&mut p, &mut seeds, &k_au, "prefill_forward");
+    let mut v_rep = replicate(&mut p, &mut seeds, &v_au, "prefill_forward");
+    p.flush();
+    let prefill_ms = t_pre.elapsed().as_secs_f64() * 1e3;
+    p.net.client.send(b"READY").map_err(|e| e.to_string())?;
+    let go = p.net.client.recv().map_err(|e| e.to_string())?;
+    if go != b"GO" {
+        return Err("expected GO".into());
+    }
+
+    // ---- decode step for the token at position t ----
+    let t_on = Instant::now();
+    let rows = sh.rows();
+    p.net.set_stage("dec_input");
+    let tok = p.auth3(&inp[2 * t * d..]);
+    let q = rope_au(&tok.range(0..g * d), d, rope, |_| t);
+    let k_new = rope_au(&tok.range(g * d..g * d + d), d, rope, |_| t);
+    let v_new = tok.range(g * d + d..g * d + 2 * d);
+    p.net.set_stage("dec_append");
+    let kr = replicate(&mut p, &mut seeds, &k_new, "key_forward");
+    let vr = replicate(&mut p, &mut seeds, &v_new, "value_forward");
+    k_au.extend(&k_new);
+    v_au.extend(&v_new);
+    k_rep.extend(&kr);
+    v_rep.extend(&vr);
+    p.net.set_stage("dec_scores");
+    let mut check1 = KvCheck::new(&mut p);
+    let qr = replicate(&mut p, &mut seeds, &q, "query_forward");
+    let zl = scores_local(&mut p, &mut seeds, &qr, &k_rep, g, rows, d);
+    let z = p.auth3(&zl);
+    check1.items.push(Item::Scores { x: q.clone(), z: z.clone(), m: g, n: rows, k: d });
+    p.net.set_stage("dec_check_scores");
+    let checked1 = check1.verify(&mut p, &k_au, &v_au);
+    p.net.set_stage("dec_exp");
+    // x = z / 16 - c at 2^(ZF + 4): z is at 2^ZF as 16 s, i.e. s at 2^(ZF + 4)
+    let c_fx = fp_from_i128(-((sh.shift * 2f64.powi((ZF + 4) as i32)).round() as i128));
+    let x = p.add_const(&z, c_fx);
+    let table = [sh.exp_table()];
+    let spec = SplineSpec { tables: &table, tab_of: None, in_frac: ZF + 4, val_bits: sh.score_val_bits() };
+    let w = p.spline_to_v(&spec, &x, OF, 2); // [0, 1] (+ table error), at 2^OF
+    p.net.set_stage("dec_norm");
+    let sums = w.lin(|v| v.chunks_exact(rows).map(|c| c.iter().fold(0, |s, &e| fp61_add(s, e))).collect());
+    let lw = sh.lw();
+    let rs = ops::Rsqrt::new(OF + lw, lw + sh.sum_min_log2);
+    let y = rs.eval(&mut p, &sums); // rsqrt(S / W) at 2^fy
+    let inv = p.square(&y); // W / S at 2^(2 fy)
+    // 1 / S <= 2^m at 2^INV_F
+    let inv = p.trunc_v(&inv, 2 * rs.fy + lw + sh.sum_min_log2 + 1, 2 * rs.fy - INV_F + lw, true, None);
+    p.net.set_stage("dec_values");
+    let mut check2 = KvCheck::new(&mut p);
+    let wrep = replicate(&mut p, &mut seeds, &w, "weight_forward");
+    let ol = values_local(&mut p, &mut seeds, &wrep, &v_rep, g, d, rows);
+    let o1 = p.auth3(&ol); // sum_t w_t v_t at 2^(OF + FQ)
+    check2.items.push(Item::Values { x: w.clone(), z: o1.clone(), m: g, n: d, k: rows });
+    p.net.set_stage("dec_check_values");
+    let checked2 = check2.verify(&mut p, &k_au, &v_au);
+    p.net.set_stage("dec_output");
+    // o' / S: o' at 2^(OF + FQ) -> 2^20 first (|o'| <= S max|v| <= rows 2^VMAX), then times 1 / S at 2^INV_F
+    let o20 = p.trunc_v(&o1, OF + FQ + (rows as f64).log2().ceil() as u32 + VMAX_LOG2 + 1, OF + FQ - 20, true, None);
+    let pr = p.mul_rows(&o20, &inv, d); // |o| <= max|v| at 2^(20 + INV_F)
+    let o = p.trunc_v(&pr, 20 + INV_F + VMAX_LOG2 + 2, 20 + INV_F - OUT_F, true, None);
+    let mut ov = o.v.clone();
+    if p.fire("output") {
+        ov[0] = fp61_add(ov[0], 1 << OUT_F);
+    }
+    p.open_to_client("o", OUT_F, &ov);
+    p.send_output_macs(&o);
+    let online_ms = t_on.elapsed().as_secs_f64() * 1e3;
+    p.net.set_stage("done");
+    let stages: Vec<String> = p
+        .net
+        .stats
+        .iter()
+        .map(|(k, s)| format!("\"{k}\":{{\"ms\":{:.2},\"online_sent\":{},\"offline_sent\":{},\"rounds\":{}}}", s.ms, s.online_sent, s.offline_sent, s.rounds))
+        .collect();
+    let dec = |f: &dyn Fn(&net::StageStat) -> u64| -> u64 { p.net.stats.iter().filter(|(k, _)| k.starts_with("dec_")).map(|(_, s)| f(s)).sum() };
+    let json = format!(
+        "{{\"id\":{id},\"threads\":{threads},\"prefill_ms\":{prefill_ms:.1},\"online_ms\":{online_ms:.2},\"decode_online_sent\":{},\"decode_offline_sent\":{},\"decode_rounds\":{},\"products_checked\":{},\"spline_gates\":{},\
+\"checks\":{{\"mac\":{},\"freivalds\":{}}},\"tamper\":{:?},\"tamper_fired\":{},\"stages\":{{{}}}}}",
+        dec(&|s| s.online_sent),
+        dec(&|s| s.offline_sent),
+        dec(&|s| s.rounds),
+        checked1 + checked2,
+        p.spline_gates,
+        p.checks.mac,
+        p.checks.freivalds,
+        p.tamper.clone().unwrap_or_default(),
+        p.tamper_fired(),
+        stages.join(","),
+    );
+    p.net.client.send(format!("STATS{json}").as_bytes()).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// `|v| < 2^VMAX_LOG2` for every value the client shares (checked by the client).
+const VMAX_LOG2: u32 = 4;
+
+// ------------------------------------------------------------------------------------------------------
+// Client
+// ------------------------------------------------------------------------------------------------------
+
+fn client_delta(macs: &[Vec<u8>]) -> Option<u64> {
+    let parts: Vec<(u64, u64)> = macs.iter().map(|m| (u64::from_le_bytes(m[4..12].try_into().unwrap()), u64::from_le_bytes(m[12..20].try_into().unwrap()))).collect();
+    let mut delta = 0u64;
+    for j in 0..3 {
+        let (from1, from2) = (parts[(j + 1) % 3].1, parts[(j + 2) % 3].0);
+        if from1 != from2 {
+            return None;
+        }
+        delta = fp61_add(delta, from1);
+    }
+    Some(delta)
+}
+
+fn client_mac_check(y: &[u64], macs: &[Vec<u8>]) -> bool {
+    let Some(delta) = client_delta(macs) else { return false };
+    let shares: Vec<Vec<u64>> = macs.iter().map(|m| dec_u64(&m[20..])).collect();
+    if shares.iter().any(|s| s.len() != y.len()) {
+        return false;
+    }
+    (0..y.len()).all(|i| fp61_add(fp61_add(shares[0][i], shares[1][i]), shares[2][i]) == fp61_mul(delta, y[i]))
+}
+
+/// The public logit bound of `attention_falsifiers.rs` for gains `1 + g`: `16 max_block sigma_max(D_q R D_k)` over all
+/// RoPE angles.
+fn logit_bound(a: &[f64], b: &[f64], d: usize, rope: usize) -> f64 {
+    let h = rope / 2;
+    let mut sig = 0.0f64;
+    for i in 0..h {
+        let (a1, a2, b1, b2) = (a[i], a[i + h], b[i], b[i + h]);
+        let det = (a1 * a2 * b1 * b2).abs();
+        for fro2 in [a1 * a1 * b1 * b1 + a2 * a2 * b2 * b2, a1 * a1 * b2 * b2 + a2 * a2 * b1 * b1] {
+            sig = sig.max(((fro2 + (fro2 * fro2 - 4.0 * det * det).max(0.0).sqrt()) / 2.0).sqrt());
+        }
+    }
+    for i in rope..d {
+        sig = sig.max((a[i] * b[i]).abs());
+    }
+    d as f64 / 16.0 * sig
+}
+
+/// Client data: gains, q, k (norm `sqrt(d)` before the gains, as after RMSNorm), v, and the computed bound.
+struct Data {
+    q: Vec<f64>,
+    k: Vec<f64>,
+    v: Vec<f64>,
+    bound: f64,
+}
+
+fn gauss(s: &mut Stream) -> f64 {
+    let u1 = (s.below(1 << 52) as f64 + 0.5) / (1u64 << 52) as f64;
+    let u2 = s.below(1 << 52) as f64 / (1u64 << 52) as f64;
+    (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+}
+
+/// Rows of norm `sqrt(d)` times the gains. `align` mixes a shared direction into every key and `q`, so the scores
+/// have structure (a few keys score high), as real attention does.
+fn draw(sh: &Shape, seed: &[u8; 32]) -> Data {
+    let (t, g, d) = (sh.t, sh.g, sh.d);
+    let mut s = Stream::new(seed, "client/attn/data", 0);
+    let ga: Vec<f64> = (0..d).map(|_| 1.0 + 0.25 * gauss(&mut s)).collect();
+    let gb: Vec<f64> = (0..d).map(|_| 1.0 + 0.25 * gauss(&mut s)).collect();
+    let dir: Vec<f64> = (0..d).map(|_| gauss(&mut s)).collect();
+    let row = |s: &mut Stream, gains: &[f64], align: f64| -> Vec<f64> {
+        let mut u: Vec<f64> = (0..d).map(|i| gauss(s) + align * dir[i]).collect();
+        let n = (u.iter().map(|x| x * x).sum::<f64>() / d as f64).sqrt();
+        for (x, gi) in u.iter_mut().zip(gains) {
+            *x = *x / n * gi;
+        }
+        u
+    };
+    let mut k = Vec::with_capacity((t + 1) * d);
+    for r in 0..=t {
+        // a few keys aligned with the query direction
+        let al = if r % 97 == 5 { 3.0 } else { 0.0 };
+        k.extend(row(&mut s, &gb, al));
+    }
+    let mut q = Vec::with_capacity(g * d);
+    for _ in 0..g {
+        q.extend(row(&mut s, &ga, 3.0));
+    }
+    let v: Vec<f64> = (0..(t + 1) * d).map(|_| (gauss(&mut s) * 2.0).clamp(-15.0, 15.0)).collect();
+    let bound = logit_bound(&ga, &gb, d, sh.rope);
+    Data { q, k, v, bound }
+}
+
+fn fx(x: f64, f: u32) -> i64 {
+    (x * (1u64 << f) as f64).round() as i64
+}
+
+/// `f64` reference from the fixed-point inputs: (max-free with the table function, exact softmax), each `g x d`; and
+/// the smallest row sum of the max-free weights.
+fn reference(sh: &Shape, q: &[i64], k: &[i64], v: &[i64]) -> (Vec<f64>, Vec<f64>, f64, f64) {
+    let (t, g, d, rope) = (sh.t, sh.g, sh.d, sh.rope);
+    let rows = t + 1;
+    let h = rope / 2;
+    let rot = |x: &[i64], pos: usize| -> Vec<f64> {
+        let mut o = vec![0.0f64; d];
+        for i in 0..h {
+            let (c, s) = cos_sin(pos, i, rope);
+            o[i] = (x[i] * c - x[i + h] * s) as f64;
+            o[i + h] = (x[i + h] * c + x[i] * s) as f64;
+        }
+        for i in rope..d {
+            o[i] = (x[i] << FR) as f64;
+        }
+        o.iter().map(|y| y / 2f64.powi((FQ + FR) as i32)).collect()
+    };
+    let kr: Vec<Vec<f64>> = (0..rows).map(|r| rot(&k[r * d..(r + 1) * d], r)).collect();
+    let mut mf = vec![0.0f64; g * d];
+    let mut ex = vec![0.0f64; g * d];
+    let mut min_sum = f64::INFINITY;
+    let mut max_abs_s = 0.0f64;
+    for hq in 0..g {
+        let qv = rot(&q[hq * d..(hq + 1) * d], t);
+        let s: Vec<f64> = kr.iter().map(|kv| qv.iter().zip(kv).map(|(a, b)| a * b).sum::<f64>() / 16.0).collect();
+        max_abs_s = s.iter().fold(max_abs_s, |m, x| m.max(x.abs()));
+        let w: Vec<f64> = s.iter().map(|&x| (x - sh.shift).min(0.0).exp()).collect();
+        let sum: f64 = w.iter().sum();
+        min_sum = min_sum.min(sum);
+        let mx = s.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let e: Vec<f64> = s.iter().map(|&x| (x - mx).exp()).collect();
+        let es: f64 = e.iter().sum();
+        for r in 0..rows {
+            for j in 0..d {
+                let vv = v[r * d + j] as f64 / (1u64 << FQ) as f64;
+                mf[hq * d + j] += w[r] / sum * vv;
+                ex[hq * d + j] += e[r] / es * vv;
+            }
+        }
+    }
+    (mf, ex, min_sum, max_abs_s)
+}
+
+struct Run {
+    online_ms: f64,
+    err_maxfree: f64,
+    err_exact: f64,
+    min_sum: f64,
+    max_abs_s: f64,
+    client_mac_ok: bool,
+    custodians: Vec<String>,
+}
+
+fn json_num(s: &str, key: &str) -> f64 {
+    let pat = format!("\"{key}\":");
+    let i = s.find(&pat).unwrap_or_else(|| panic!("stats lack {key}")) + pat.len();
+    let e = s[i..].find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == 'e')).map(|e| i + e).unwrap_or(s.len());
+    s[i..e].parse().unwrap_or_else(|_| panic!("stats {key} not numeric"))
+}
+
+/// One client + three custodian processes. `sh.bound` is replaced by the bound of the drawn gains unless it is
+/// positive (a fixed public bound). `Err("CUSTODIAN_ABORT ...")` when a custodian aborts, `Err("CLIENT_MAC_REJECT")`
+/// when the output MAC fails and MAC checks are not weakened.
+fn run(sh0: &Shape, threads: usize, tamper: Option<(&str, usize)>, weaken: Option<&str>) -> Result<Run, String> {
+    let data = draw(sh0, &urandom32());
+    let mut sh = sh0.clone();
+    if sh.bound <= 0.0 {
+        sh.bound = data.bound;
+    }
+    if sh.shift.is_nan() {
+        sh.shift = sh.bound;
+    }
+    let (t, g, d) = (sh.t, sh.g, sh.d);
+    let q: Vec<i64> = data.q.iter().map(|&x| fx(x, FQ)).collect();
+    let k: Vec<i64> = data.k.iter().map(|&x| fx(x, FQ)).collect();
+    let v: Vec<i64> = data.v.iter().map(|&x| fx(x, FQ)).collect();
+    if v.iter().any(|&x| x.unsigned_abs() >= 1u64 << (VMAX_LOG2 + FQ)) {
+        return Err("client: a value exceeds 2^VMAX_LOG2".into());
+    }
+    let (mf, ex, min_sum, max_abs_s) = reference(&sh, &q, &k, &v);
+    if max_abs_s > sh.bound {
+        return Err(format!("client: a score {max_abs_s:.3} exceeds the bound {:.3}", sh.bound));
+    }
+    if min_sum < 2f64.powi(-(sh.sum_min_log2 as i32)) {
+        return Err(format!("client: row sum {min_sum:.3e} below the public 2^-{}", sh.sum_min_log2));
+    }
+    // Input order: K (t x d), V (t x d), q (g x d), k_new, v_new.
+    let mut flat: Vec<i64> = Vec::with_capacity(2 * t * d + g * d + 2 * d);
+    flat.extend_from_slice(&k[..t * d]);
+    flat.extend_from_slice(&v[..t * d]);
+    flat.extend_from_slice(&q);
+    flat.extend_from_slice(&k[t * d..]);
+    flat.extend_from_slice(&v[t * d..]);
+    let mut s0 = Stream::new(&urandom32(), "client/attn/share0", 0);
+    let mut s1 = Stream::new(&urandom32(), "client/attn/share1", 0);
+    let mut shares: [Vec<u64>; 3] = std::array::from_fn(|_| Vec::with_capacity(flat.len()));
+    for &x in &flat {
+        let (a, b) = (s0.fp(), s1.fp());
+        shares[0].push(a);
+        shares[1].push(b);
+        shares[2].push(fp61_sub(fp61_sub(fp_from_i128(x as i128), a), b));
+    }
+    let dir = std::env::temp_dir().join(format!("attn3p-{}-{}", std::process::id(), urandom32()[..6].iter().map(|b| format!("{b:02x}")).collect::<String>()));
+    std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
+    let listener = UnixListener::bind(dir.join("client.sock")).map_err(|e| e.to_string())?;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut children: Vec<Child> = Vec::new();
+    let errs: Vec<PathBuf> = (0..3).map(|i| dir.join(format!("custodian{i}.err"))).collect();
+    for i in 0..3 {
+        let mut c = Command::new(&exe);
+        c.args(["--custodian", &i.to_string(), "--dir"]).arg(&dir).args(sh.args()).args(["--threads", &threads.to_string()]);
+        if let Some((class, who)) = tamper {
+            if who == i {
+                c.args(["--tamper", class]);
+            }
+        }
+        if let Some(w) = weaken {
+            c.args(["--weaken", w]);
+        }
+        c.stderr(std::fs::File::create(&errs[i]).map_err(|e| e.to_string())?);
+        children.push(c.spawn().map_err(|e| e.to_string())?);
+    }
+    let cleanup = |dir: &Path| {
+        let _ = std::fs::remove_dir_all(dir);
+    };
+    let abort = |children: &mut Vec<Child>, what: String| -> String {
+        let mut codes = Vec::new();
+        for c in children.iter_mut() {
+            if c.try_wait().ok().flatten().is_none() {
+                let _ = c.kill();
+            }
+            codes.push(c.wait().map(|s| s.code()).unwrap_or(None));
+        }
+        let tails: Vec<String> = errs.iter().map(|e| std::fs::read_to_string(e).unwrap_or_default().lines().filter(|l| l.contains("panicked") || l.contains("failed") || l.contains("MAC") || l.contains("Error") || l.contains("error")).take(3).collect::<Vec<_>>().join(" | ")).collect();
+        cleanup(&dir);
+        format!("CUSTODIAN_ABORT ({what}) exit codes {codes:?} stderr {tails:?}")
+    };
+    let mut links: Vec<Option<Link>> = vec![None, None, None];
+    for _ in 0..3 {
+        let (s, _) = listener.accept().map_err(|e| e.to_string())?;
+        let mut l = Link::new(s).map_err(|e| e.to_string())?;
+        let id = l.recv().map_err(|e| e.to_string())?[0] as usize;
+        links[id] = Some(l);
+    }
+    let mut links: Vec<Link> = links.into_iter().map(Option::unwrap).collect();
+    for (i, l) in links.iter_mut().enumerate() {
+        if let Err(e) = l.send(&enc_u64(&shares[i])) {
+            return Err(abort(&mut children, format!("input send: {e}")));
+        }
+    }
+    for l in links.iter_mut() {
+        match l.recv() {
+            Ok(m) if m == b"READY" => {}
+            Ok(_) => return Err(abort(&mut children, "custodian sent something other than READY".into())),
+            Err(e) => return Err(abort(&mut children, format!("before READY: {e}"))),
+        }
+    }
+    let t_online = Instant::now();
+    for l in links.iter_mut() {
+        if let Err(e) = l.send(b"GO") {
+            return Err(abort(&mut children, format!("GO: {e}")));
+        }
+    }
+    let recv_all = |links: &mut Vec<Link>| -> Result<Vec<Vec<u8>>, String> { links.iter_mut().map(|l| l.recv().map_err(|e| e.to_string())).collect() };
+    let outs = match recv_all(&mut links) {
+        Ok(m) => m,
+        Err(e) => return Err(abort(&mut children, format!("output: {e}"))),
+    };
+    let mut o = vec![0u64; g * d];
+    for m in &outs {
+        let tl = u32::from_le_bytes(m[..4].try_into().unwrap()) as usize;
+        if &m[4..4 + tl] != b"o" {
+            return Err(abort(&mut children, "unexpected opening tag".into()));
+        }
+        let sv = dec_u64(&m[8 + tl..]);
+        if sv.len() != o.len() {
+            return Err(abort(&mut children, format!("output share has {} elements, expected {}", sv.len(), o.len())));
+        }
+        for (acc, x) in o.iter_mut().zip(sv) {
+            *acc = fp61_add(*acc, x);
+        }
+    }
+    let macs = match recv_all(&mut links) {
+        Ok(m) if m.iter().all(|x| x.starts_with(b"MACS")) => m,
+        Ok(_) => return Err(abort(&mut children, "expected MACS".into())),
+        Err(e) => return Err(abort(&mut children, format!("MACS: {e}"))),
+    };
+    let client_mac_ok = client_mac_check(&o, &macs);
+    let online_ms = t_online.elapsed().as_secs_f64() * 1e3;
+    let stats = match recv_all(&mut links) {
+        Ok(m) if m.iter().all(|x| x.starts_with(b"STATS")) => m.iter().map(|x| String::from_utf8_lossy(&x[5..]).to_string()).collect::<Vec<_>>(),
+        Ok(_) => return Err(abort(&mut children, "expected STATS".into())),
+        Err(e) => return Err(abort(&mut children, format!("STATS: {e}"))),
+    };
+    for c in children.iter_mut() {
+        let st = c.wait().map_err(|e| e.to_string())?;
+        if !st.success() {
+            cleanup(&dir);
+            return Err(format!("custodian exited with {st}"));
+        }
+    }
+    cleanup(&dir);
+    let of: Vec<f64> = o.iter().map(|&x| fp_signed(x) as f64 / (1u64 << OUT_F) as f64).collect();
+    let err = |r: &[f64]| of.iter().zip(r).fold(0.0f64, |m, (a, b)| m.max((a - b).abs()));
+    let mac_checked = !weaken.unwrap_or("").split(',').any(|w| w == "mac");
+    if mac_checked && !client_mac_ok {
+        return Err("CLIENT_MAC_REJECT".into());
+    }
+    Ok(Run { online_ms, err_maxfree: err(&mf), err_exact: err(&ex), min_sum, max_abs_s, client_mac_ok, custodians: stats })
+}
+
+/// Deviation classes: (tamper class, deviating custodian, what it does).
+const CLASSES: [(&str, usize, &str); 5] = [
+    ("key_forward", 1, "forwards its re-randomized share of the new rotated key with 8 added to one entry (the honest receiver's copy is wrong)"),
+    ("query_forward", 2, "forwards its re-randomized share of the rotated q with 8 added to one entry"),
+    ("score_local", 0, "adds 1/4 (in s) to one entry of its local score product before authenticating it"),
+    ("weight_forward", 1, "forwards its re-randomized share of the exp weights with 1 added to one entry"),
+    ("value_local", 2, "adds 2 to one entry of its local value product before authenticating it"),
+];
+
+fn bench_main(args: &[String]) -> Result<(), String> {
+    let threads: usize = arg(args, "--threads").map(|s| s.parse().unwrap()).unwrap_or(2);
+    let g: usize = arg(args, "--g").map(|s| s.parse().unwrap()).unwrap_or(4);
+    let d: usize = arg(args, "--d").map(|s| s.parse().unwrap()).unwrap_or(256);
+    let rope: usize = arg(args, "--rope").map(|s| s.parse().unwrap()).unwrap_or(64.min(d));
+    let bound: f64 = arg(args, "--bound").map(|s| s.parse().unwrap()).unwrap_or(0.0);
+    let shift: f64 = arg(args, "--shift").map(|s| if s == "bound" { f64::NAN } else { s.parse().unwrap() }).unwrap_or(16.0);
+    let m: u32 = arg(args, "--sum-min-log2").map(|s| s.parse().unwrap()).unwrap_or(3);
+    let ts: Vec<usize> = arg(args, "--ts").unwrap_or_else(|| "64,256,1024".into()).split(',').map(|x| x.parse().unwrap()).collect();
+    let shape = |t: usize| Shape { t, g, d, rope, bound, shift, sum_min_log2: m };
+    let per = |r: &Run, key: &str| -> Vec<f64> { r.custodians.iter().map(|c| json_num(c, key)).collect() };
+    let mut rows = Vec::new();
+    println!("{:>6} {:>10} {:>26} {:>9} {:>11} {:>11} {:>10} {:>9}", "T", "online ms", "decode sent/custodian (B)", "rounds", "err maxfree", "err exact", "min sum", "max |s|");
+    for &t in &ts {
+        let r = run(&shape(t), threads, None, None)?;
+        let (on, rd) = (per(&r, "decode_online_sent"), per(&r, "decode_rounds"));
+        println!(
+            "{t:>6} {:>10.1} {:>26} {:>9} {:>11.3e} {:>11.3e} {:>10.3e} {:>9.3}",
+            r.online_ms,
+            on.iter().map(|x| format!("{x:.0}")).collect::<Vec<_>>().join(","),
+            rd.iter().map(|x| format!("{x:.0}")).collect::<Vec<_>>().join(","),
+            r.err_maxfree,
+            r.err_exact,
+            r.min_sum,
+            r.max_abs_s
+        );
+        if !r.client_mac_ok || r.err_maxfree > 2e-3 {
+            return Err(format!("honest run T = {t}: client MAC {}, error against the max-free reference {:.3e}", r.client_mac_ok, r.err_maxfree));
+        }
+        rows.push(format!(
+            "{{\"T\":{t},\"G\":{g},\"D\":{d},\"online_ms\":{:.2},\"err_maxfree\":{:.4e},\"err_exact\":{:.4e},\"min_row_sum\":{:.4e},\"max_abs_score\":{:.4},\"custodians\":[{}]}}",
+            r.online_ms, r.err_maxfree, r.err_exact, r.min_sum, r.max_abs_s, r.custodians.join(",")
+        ));
+    }
+    let mut suite = Vec::new();
+    let mut all_ok = true;
+    if args.iter().any(|a| a == "--suite") {
+        let sd = shape(*ts.first().unwrap());
+        let fired = |r: &Run| r.custodians.iter().any(|c| c.contains("\"tamper_fired\":true"));
+        for (class, who, what) in CLASSES {
+            let strong = run(&sd, threads, Some((class, who)), None);
+            // the abort must come from the Freivalds check (its zero test feeds the flush of a dec_check_* stage)
+            let strong_by_check = matches!(&strong, Err(e) if e.starts_with("CUSTODIAN_ABORT") && e.contains("MAC check with custodian") && e.contains("stage dec_check_"));
+            // Without the Freivalds check and the gates' range checks the deviation must go through with a visibly
+            // wrong output. Without the Freivalds check alone, a wrong forwarded copy still meets a uniform share in a
+            // cross term, so its score error is uniform and the exp gate's range check usually aborts: recorded.
+            let weak = run(&sd, threads, Some((class, who)), Some("freivalds,range"));
+            let (weak_ok, weak_fired, weak_err) = match &weak {
+                Ok(w) => (true, fired(w), w.err_maxfree),
+                Err(e) => {
+                    println!("  {class} weakened run: {e}");
+                    (false, false, f64::NAN)
+                }
+            };
+            let only_freivalds = match run(&sd, threads, Some((class, who)), Some("freivalds")) {
+                Ok(w) => format!("accepted (output error {:.3e})", w.err_maxfree),
+                Err(e) if e.starts_with("CUSTODIAN_ABORT") && e.contains("MAC check with custodian") => "rejected by a gate check".to_string(),
+                Err(e) => format!("failed otherwise: {}", e.chars().take(120).collect::<String>()),
+            };
+            // the weakened run must accept an output that is visibly wrong
+            let ok = strong_by_check && weak_ok && weak_fired && weak_err > 1e-2;
+            all_ok &= ok;
+            println!(
+                "{class} (custodian {who}): real checker {}; without the Freivalds and range checks {} with output error {weak_err:.3e} -> {}; without the Freivalds check only: {only_freivalds}",
+                if strong_by_check { "rejects at a Freivalds check".to_string() } else { format!("{:?}", strong.as_ref().err()) },
+                if weak_ok { "accepts" } else { "rejects" },
+                if ok { "ok" } else { "FAIL" }
+            );
+            suite.push(format!(
+                "{{\"class\":\"{class}\",\"custodian\":{who},\"deviation\":\"{what}\",\"real_checker_rejects_by_check\":{strong_by_check},\"weakened\":\"freivalds,range\",\"weakened_accepts\":{weak_ok},\"without_freivalds_only\":{only_freivalds:?},\"weakened_fired\":{weak_fired},\"weakened_output_error\":{weak_err:.4e},\"ok\":{ok}}}"
+            ));
+        }
+    }
+    if let Some(path) = arg(args, "--json") {
+        let json = format!(
+            "{{\n\"benchmark\":\"dark_attention_3proc\",\n\"computation\":\"one decode step of softmax attention for G query heads sharing one KV head, T cached keys, head dimension D, RoPE on the first 64 dimensions; max-free exp (public shift c = the logit bound unless --shift), 2048-bucket quadratic spline, rsqrt normalizer\",\n\
+\"protocol\":\"3 custodian OS processes over UnixStream, at most one actively malicious, abort; KV cache as authenticated additive shares plus 2-of-3 replicated copies; scores and values by local cross terms and one auth3 per output; one Freivalds check against the authenticated cache after each product\",\n\
+\"threads_per_custodian\":{threads},\n\"notes\":[\"decode_* counts the decode step only (stages dec_*); prefill (cache authentication and replication) is excluded\",\"bytes include 8-byte frame headers\",\"single machine, Unix sockets: add rounds x RTT for a network\"],\n\
+\"runs\":[\n{}\n],\n\"suite\":[\n{}\n]\n}}\n",
+            rows.join(",\n"),
+            suite.join(",\n")
+        );
+        std::fs::write(&path, json).map_err(|e| e.to_string())?;
+        println!("wrote {path}");
+    }
+    if all_ok { Ok(()) } else { Err("attention suite: a deviation class was not rejected by the real checker or not accepted without it".into()) }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let res = if args.iter().any(|a| a == "--custodian") { custodian_main(&args) } else { bench_main(&args) };
+    if let Err(e) = res {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
+}
