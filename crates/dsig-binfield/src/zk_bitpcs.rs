@@ -177,6 +177,14 @@ pub fn lanes(words: &[u64], z_hi: &[BinExt]) -> [BinExt; 64] {
 
 /// The linear query on `P` that ring switching reduces the lanes to.
 fn ring_query(params: &ZkBitParams, z: &[BinExt], lanes: &[BinExt; 64], t: &mut BinTranscript) -> zk_pcs::LinearQuery {
+    debug_assert_eq!(z.len(), params.bit_vars);
+    ring_query_at(z, lanes, t)
+}
+
+/// The ring switch's linear query for the claim point `z` (`n` variables) and its lanes,
+/// without [`ZkBitParams`]: weights over the `2^(n - 6)` packed words of the table, for a caller
+/// that places the table in a region of a larger `zk_pcs` oracle.
+pub fn ring_query_at(z: &[BinExt], lanes: &[BinExt; 64], t: &mut BinTranscript) -> zk_pcs::LinearQuery {
     t.absorb_ext(b"zkbitpcs/lanes", lanes);
     let alpha = t.challenge_ext();
     let pows = powers_alpha(alpha);
@@ -187,8 +195,12 @@ fn ring_query(params: &ZkBitParams, z: &[BinExt], lanes: &[BinExt; 64], t: &mut 
         sigma ^= pows[k].mul_gf64(GF2_64(ck));
     }
     let weights = eq_table(&z[LANE_VARS..]).into_iter().map(|e| phi.apply(e)).collect();
-    debug_assert_eq!(z.len(), params.bit_vars);
     (weights, sigma)
+}
+
+/// The column check: `sum_u eq(z_lo, u) s_u = v` for the 6 lane coordinates `z_lo`.
+pub fn check_lanes(z_lo: &[BinExt], lanes: &[BinExt; 64], v: BinExt) -> bool {
+    z_lo.len() == LANE_VARS && lanes.iter().zip(&eq_table(z_lo)).fold(BinExt::ZERO, |a, (&s, &e)| a ^ (s * e)) == v
 }
 
 fn bind(params: &ZkBitParams, commitment: &ZkCommitment, z: &[BinExt], v: BinExt, t: &mut BinTranscript) {
@@ -244,8 +256,7 @@ pub fn verify(
         return Err(ZkBitError::Blinding);
     }
     bind(params, &commitment.0, z, v, t);
-    let eq_lo = eq_table(&z[..LANE_VARS]);
-    if proof.lanes.iter().zip(&eq_lo).fold(BinExt::ZERO, |a, (&s, &e)| a ^ (s * e)) != v {
+    if !check_lanes(&z[..LANE_VARS], &proof.lanes, v) {
         return Err(ZkBitError::Lanes);
     }
     let query = ring_query(params, z, &proof.lanes, t);
@@ -284,5 +295,30 @@ mod tests {
         let proof = ZkBitProof { lanes: fake, pcs };
         let r = verify(&params, &c, &z, v, &proof, &mut BinTranscript::new(b"false-query"));
         assert!(matches!(r, Err(ZkBitError::Pcs(_))), "{r:?}");
+    }
+
+    /// The exported query is the ring switch's: on an honest table its value is the inner
+    /// product of its weights with the lifted packed words, and the column check accepts the
+    /// honest lanes and rejects a changed one.
+    #[test]
+    fn ring_query_at_matches_the_packed_table() {
+        let n = 16;
+        let mut rng = XofRng::from_seed([21; 32]);
+        let words: Vec<u64> = (0..1usize << (n - LANE_VARS)).map(|_| rng.next_u64()).collect();
+        let z: Vec<BinExt> = (0..n).map(|_| ext(&mut rng)).collect();
+        let s = lanes(&words, &z[LANE_VARS..]);
+        let v = mle_eval_bits(&words, &z);
+        assert!(check_lanes(&z[..LANE_VARS], &s, v));
+        let mut bad = s;
+        bad[5] += BinExt::ONE;
+        assert!(!check_lanes(&z[..LANE_VARS], &bad, v));
+        let (w, sigma) = ring_query_at(&z, &s, &mut BinTranscript::new(b"rq"));
+        assert_eq!(w.len(), words.len());
+        let inner = w.iter().zip(&words).fold(BinExt::ZERO, |a, (&x, &m)| a + x * BinExt::from_gf64(GF2_64(m)));
+        assert_eq!(inner, sigma);
+        let (_, sigma_bad) = ring_query_at(&z, &bad, &mut BinTranscript::new(b"rq"));
+        let (wb, _) = ring_query_at(&z, &bad, &mut BinTranscript::new(b"rq"));
+        let inner_bad = wb.iter().zip(&words).fold(BinExt::ZERO, |a, (&x, &m)| a + x * BinExt::from_gf64(GF2_64(m)));
+        assert_ne!(inner_bad, sigma_bad);
     }
 }
