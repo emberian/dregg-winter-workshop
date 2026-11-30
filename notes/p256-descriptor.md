@@ -71,6 +71,25 @@ runs) and are not timings; quiet-box numbers (three runs, `target-cpu=native`,
 | `p256_ecdsa` | 1,413,917 B | 63 s, 100 s | 0.22 s |
 | `p256_ecdsa_a` | 1,910,085 B | 90 s, 226 s | 0.33 s |
 
+### With the shared range pull and grouped inverses
+
+`p256_ecdsa_a_shared` (`p256EcdsaAShared_sound`, pinned at `edfef3a`) makes `ec`'s 270
+range-checked columns the source terms of one pull against one multiplicity column. The
+hiding mode now commits one blinded inverse per group of up to 4 bus terms of a table, the size
+chosen per descriptor so that psi and the batch share one WHIR opening when they can
+(`dsig_piop::zk::psi_group_size`, `00e145e`). One run each on persvati, back to back (bytes
+exact, times rough):
+
+| | committed cells | psi cells (k) | hiding proof | prove | non-hiding PIOP |
+| --- | --- | --- | --- | --- | --- |
+| `p256_ecdsa` | 1,882,444 | 20,560 (4) | 1,394,143 B | 22.1 s | 441,228 B |
+| `p256_ecdsa_a` | 374,750 | 1,054,800 (4) | 1,463,780 B | 15.5 s | 1,086,424 B |
+| `p256_ecdsa_a_shared` | 305,886 | 1,418,320 (2) | 1,446,960 B | 14.0 s | 731,344 B |
+
+The A variants prove in about two thirds of the time and stay 4 to 5% larger in hiding mode,
+the difference being the WHIR opening (1.00 MB against 0.70 + 0.22 MB). The non-hiding column
+is before the term-folded GKR, which takes `p256_ecdsa_a` to 376,224 B.
+
 ### In the passkey (panzk, non-hiding `prove_deferring`)
 
 `panzk-passkey`'s `ecdsa` tests pass on A (all 8, with the prove tests; the adapter patch
