@@ -10,6 +10,7 @@ description = "Dark Proofs of Useful Work: Prime-Ozaki-II Matrix-FHE x Low-Rank 
 hfhss-benches = { path = "../../benches" }
 dark-nonlin = { path = "../dark-nonlin" }
 dark-pcg-custody = { path = "../dark-pcg-custody" }
+matrixmultiply = { version = "0.3", features = ["threading"] }
 
 [[bin]]
 name = "stacked_cheater_binding"
@@ -62,6 +63,10 @@ path = "src/bin/lpn_delegate_bench.rs"
 [[bin]]
 name = "nonlinear_falsifiers"
 path = "src/bin/nonlinear_falsifiers.rs"
+
+[[bin]]
+name = "attention_falsifiers"
+path = "src/bin/attention_falsifiers.rs"
 
 [profile.release]
 opt-level = 3
