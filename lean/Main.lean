@@ -14,7 +14,7 @@ import Dsig.Policy.AgentPolicy
 import Dsig.Emit.CertLpDescriptors
 import Dsig.Emit.RealCryptoDescriptors
 import Dsig.Emit.Aes128GcmDescriptor
-import Dsig.Emit.MlDsa65Descriptor
+import Dsig.Emit.MlDsa.KeccakF
 import Dsig.Emit.P256EcdsaDescriptor
 import Dsig.Hypergraph.Artifacts
 

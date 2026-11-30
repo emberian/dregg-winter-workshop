@@ -449,9 +449,6 @@ def mlDsa65Descriptor : CanonicalDescriptor :=
     beforeBounds := []
     keccakCalls := [keccakCall] }
 
-def mlDsaEmittedDescriptors : List (String × CanonicalDescriptor) :=
-  [("mldsa65_verify", mlDsa65Descriptor)]
-
 #guard (validateDescriptor mlDsa65Descriptor).isOk
 
 end Dsig.Emit.MlDsa
