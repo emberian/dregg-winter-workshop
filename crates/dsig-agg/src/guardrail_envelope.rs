@@ -48,10 +48,10 @@ use dsig_piop::{PiopDescriptor, PublicInputs, Witness, WitnessError, ZkPiopProof
 use crate::sphincs::SecretKey;
 use crate::xmss::{self, XMSS_LEAVES, XmssKey, XmssPublicKey, XmssSignature};
 
-const TURN_CBOR: &[u8] = include_bytes!("../descriptors/guardrail_turn.dsig.cbor");
+pub const TURN_CBOR: &[u8] = include_bytes!("../descriptors/guardrail_turn.dsig.cbor");
 const TURN_PIN: &str = "2944558460a846d7b442315884a6f4a48f8ffd52fc865756f608ed316e0e8d26";
 
-const GENESIS_CBOR: &[u8] = include_bytes!("../descriptors/guardrail_genesis.dsig.cbor");
+pub const GENESIS_CBOR: &[u8] = include_bytes!("../descriptors/guardrail_genesis.dsig.cbor");
 const GENESIS_PIN: &str = "de54307ccd9286b3cf6736ac1a2941ccb2f76eb256509ee32e5a9773c5082adf";
 
 /// Depth of the commitment accumulator.
