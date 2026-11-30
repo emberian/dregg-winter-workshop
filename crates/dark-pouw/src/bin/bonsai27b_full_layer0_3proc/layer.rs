@@ -383,6 +383,32 @@ pub struct Plan {
     pub secret: Option<SecretWeights>,
     /// `--mode s --fold-norm`: the owner folded the norm weights into the projections ([`secret_deals_with`]).
     pub fold_norm: bool,
+    /// `--norm-defer-in`: the input RMSNorm's scalar is applied after the projections ([`NormDefer`]).
+    pub norm_defer_in: Option<NormDefer>,
+}
+
+/// Deferred-scalar input RMSNorm (mode a): the projections read `x~ = x g sqrt(D)` (public `g`, a local scale and one
+/// truncation per element to `2^fi`) and the per-token `y = 1 / (sqrt(D) rms)` multiplies their outputs, `qkv = (x~ W)
+/// y`, one product per output (QKV + VAL_DIM + 2 NV = 16,480 per token) instead of `mul_rows`' D = 5,120 on the input.
+/// Field headroom: `(x~ W) y` is the normalized projection (`|.| < 2^6`, the conv and spline windows) at `2^(fi + 41)`,
+/// so `fi + 48 <= 60` bounds `fi` by 12, against 16 fraction bits on the normalized input today; `x~` loses
+/// `log2(sqrt(D) rms)` more bits for small-norm tokens. `vbx` bounds `|x~| 2^32` (public calibration).
+#[derive(Clone, Copy, Debug)]
+pub struct NormDefer {
+    pub fi: u32,
+    pub vbx: u32,
+}
+
+impl NormDefer {
+    pub fn new(fi: u32, vbx: u32) -> Result<Self, String> {
+        if fi + 48 > 60 {
+            return Err(format!("--norm-defer-in: {fi} fraction bits put the deferred product at 2^{} > 2^60", fi + 48));
+        }
+        if vbx > 58 {
+            return Err(format!("--norm-defer-in: |x g sqrt(D)| bound 2^{vbx} at 2^32 exceeds the truncation's 2^58"));
+        }
+        Ok(Self { fi, vbx })
+    }
 }
 
 impl Plan {
@@ -422,6 +448,7 @@ impl Plan {
             norm_w: m.norm_w.iter().map(|&w| qint(w as f64 * (HD as f64).sqrt(), FGW)).collect(),
             secret: None,
             fold_norm: false,
+            norm_defer_in: None,
         }
     }
 }
@@ -536,16 +563,24 @@ pub fn run_block_tree(p: &mut Party, plan: &Plan, x0: &Au, anc: &Ancestry, trace
     let ss = sq.lin(|v| row_sums(v, D));
     let w = p.add_const(&ss, qint(D as f64 * EPS, 2 * FX));
     let y = rsqrt_wide(p, &plan.rs_in, &w);
-    let pr = p.mul_rows(x0, &y, D); // 2^(24+20)
     let fold = plan.fold_norm && plan.secret.is_some();
-    let xn1 = if fold {
+    if plan.norm_defer_in.is_some() {
+        assert!(plan.secret.is_none() && out_hook.is_none(), "--norm-defer-in is built for mode a");
+    }
+    let xn1 = if let Some(nd) = plan.norm_defer_in {
+        // x~ = x g sqrt(D) (public g, local), one truncation per element; y waits for the projections
+        let xt = x0.lin(|v| scale_cols(v, &plan.ln_in)); // 2^(24 + 8)
+        tv(p, &xt, nd.vbx, FX + FNW - nd.fi)
+    } else if fold {
+        let pr = p.mul_rows(x0, &y, D); // 2^(24+20)
         // x y = x / (rms sqrt(D)), |.| <= 1, at 2^44 -> 2^(FN + FOLD_X); g sqrt(D) is in the projections
         tv(p, &pr, 46, 44 - FN - FOLD_X)
     } else {
+        let pr = p.mul_rows(x0, &y, D); // 2^(24+20)
         let pr = scale_cols_sw(p, plan, &pr, |s| &s.ln_in, &plan.ln_in, D); // 2^52
         tv(p, &pr, 58, 44 + FNW - FN)
     };
-    if !fold {
+    if !fold && plan.norm_defer_in.is_none() {
         tr(p, "xn1", FN, &xn1);
     }
 
@@ -572,6 +607,26 @@ pub fn run_block_tree(p: &mut Party, plan: &Plan, x0: &Au, anc: &Ancestry, trace
         let a = xn1.lin(|v| dense(v, t, &plan.wa, NV, D)); // 2^32
         let b = xn1.lin(|v| dense(v, t, &plan.wb, NV, D));
         (qkv, z, a, b)
+    };
+    // Deferred input norm: every projection output times its token's y (2^20), back to the scales of the plain path
+    // (qkv, z at 2^37, a, b at 2^32): one product and one truncation per output.
+    let (qkv, z, a, b) = match plan.norm_defer_in {
+        None => (qkv, z, a, b),
+        Some(nd) => {
+            p.stage("rmsnorm_in_deferred");
+            let mut cat = qkv.clone();
+            for x in [&z, &a, &b] {
+                cat.extend(x);
+            }
+            let mut map: Vec<u32> = Vec::with_capacity(cat.len());
+            for w in [QKV, VAL_DIM, NV, NV] {
+                map.extend((0..t * w).map(|i| (i / w) as u32));
+            }
+            let pr = p.mul_map(&cat, &y, &map); // the normalized projections, |.| < 2^6, at 2^(fi + 41)
+            let pr = tv(p, &pr, nd.fi + 48, nd.fi + 4);
+            let (o1, o2, o3) = (t * QKV, t * QKV + t * VAL_DIM, t * QKV + t * VAL_DIM + t * NV);
+            (pr.range(0..o1), pr.range(o1..o2), pr.range(o2..o3), pr.range(o3..pr.len()))
+        }
     };
     tr(p, "qkv", FN + FROT + FQ, &qkv);
     // conv1d (causal, depthwise), 2^49

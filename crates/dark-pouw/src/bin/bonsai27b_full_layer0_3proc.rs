@@ -21,7 +21,8 @@
 //!   `A_log`/`dt_bias` and gated-norm weights are still loaded by every custodian.
 //!
 //! Usage: `bonsai27b_full_layer0_3proc [--mode a|b|s|as|both] [--threads N] [--t N] [--trace] [--dealer-free] [--trunc-dual] [--spline-dual] [--fold-norm] [--tree chain|tree:W --draft B [--tree-leak-check]] [--json PATH]`
-//! (`--fold-norm`, mode s: the owner folds the RMSNorm and gated-norm weights into the dealt projections, so the norms
+//! (`--norm-defer-in FI`, mode a: the input RMSNorm's scalar multiplies the projection outputs, see `layer::NormDefer`;
+//! `--fold-norm`, mode s: the owner folds the RMSNorm and gated-norm weights into the dealt projections, so the norms
 //! make no product by a secret weight; `--tree`: the last `B` of the `--t` tokens are a draft tree verified in one pass,
 //! compared row by row with the per-path reference, see `layer::Ancestry`)
 //! (`--dealer-free`: spline masks and `DPF` keys from `dark_nonlin::dpf_dkg3`, see `bonsai27b_full_layer0_3proc/dealerfree.rs`;
@@ -112,6 +113,11 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     }
     p.dealer_free = args.iter().any(|a| a == "--dealer-free");
     p.trunc_dual = args.iter().any(|a| a == "--trunc-dual");
+    if p.dealer_free && p.trunc_dual {
+        // trunc_lin's mask and floors are dealt by one custodian, and its dual check has the floor-bias selective
+        // failure (review finding, Devin P2): --dealer-free truncates with trunc_x on dealer-free bits only.
+        return Err("--dealer-free cannot be combined with --trunc-dual (trunc_lin deals its mask and floors)".into());
+    }
     p.spline_dual = args.iter().any(|a| a == "--spline-dual");
     if !p.spline_dual && !p.dealer_free && p.tamper.as_deref() == Some("spline_dealer") {
         return Err("--tamper spline_dealer targets the old two-dealer spline: add --spline-dual".into());
@@ -143,6 +149,13 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     }
     let m = if secret { Layer0::load_public(&model_dir())? } else { Layer0::load(&model_dir())? };
     let mut plan = layer::Plan::new(&m);
+    if let Some(v) = arg(args, "--norm-defer-in") {
+        let f: Vec<u32> = v.split(':').map(|x| x.parse().map_err(|_| "bad --norm-defer-in")).collect::<Result<_, _>>()?;
+        if f.len() != 2 {
+            return Err("--norm-defer-in FI:VBX".into());
+        }
+        plan.norm_defer_in = Some(layer::NormDefer::new(f[0], f[1])?);
+    }
     // Secret weights: this custodian's replicated shares from the owner, before READY (setup).
     let t_w = Instant::now();
     if secret {
@@ -355,6 +368,8 @@ struct RunCfg {
     tree_leak: bool,
     /// `--mode s --fold-norm`: the owner folded the norm weights into the dealt projections.
     fold_norm: bool,
+    /// `--norm-defer-in FI:VBX` for every custodian (mode a).
+    norm_defer_in: Option<String>,
 }
 
 /// Client-side output check: `Delta_i` must agree between its two holders, and `sum_p m_p = Delta sum_p y_p`.
@@ -443,6 +458,9 @@ fn run_mode(mode: &str, threads: usize, trace: bool, x0: &[f32], t: usize, r: &R
         }
         if cfg.fold_norm {
             c.arg("--fold-norm");
+        }
+        if let Some(nd) = &cfg.norm_defer_in {
+            c.args(["--norm-defer-in", nd]);
         }
         children.push(c.spawn().map_err(|e| e.to_string())?);
     }
@@ -891,6 +909,22 @@ fn client_main(args: &[String]) -> Result<(), String> {
             return Err(format!("calibration bound exceeded for {name}"));
         }
     }
+    // --norm-defer-in FI: the custodians' public bound on |x g sqrt(D)| (at 2^32) from the calibration text and the
+    // prompt, with a factor 2 margin, and the headroom the deferral leaves
+    let norm_defer_in = match arg(args, "--norm-defer-in") {
+        None => None,
+        Some(fi) => {
+            let fi: u32 = fi.parse().map_err(|_| "bad --norm-defer-in")?;
+            let sd = (D as f64).sqrt();
+            let xt_max = rc.x0.chunks_exact(D).chain(x0.chunks_exact(D)).flat_map(|row| row.iter().zip(&m.ln_in).map(|(&x, &g)| (x as f64 * g as f64 * sd).abs())).fold(0f64, f64::max);
+            let rms: Vec<f64> = rc.x0.chunks_exact(D).chain(x0.chunks_exact(D)).map(|r| (r.iter().map(|&x| (x as f64).powi(2)).sum::<f64>() / D as f64).sqrt()).collect();
+            let rmin = rms.iter().cloned().fold(f64::MAX, f64::min);
+            let vbx = 32 + (2.0 * xt_max).log2().ceil().max(0.0) as u32 + 1;
+            layer::NormDefer::new(fi, vbx)?;
+            println!("norm-defer-in: x g sqrt(D) at 2^{fi} (bound {xt_max:.3e}, vb {vbx}); deferred product at 2^{} of 2^60; smallest token rms {rmin:.3e}: the normalized input's resolution is 2^-{fi} / (sqrt(D) rms) = {:.2e} there, against 2^-{} = {:.2e} on the plain path", fi + 48, (2f64).powi(-(fi as i32)) / (sd * rmin), layer::FN, (2f64).powi(-(layer::FN as i32)));
+            Some(format!("{fi}:{vbx}"))
+        }
+    };
     let wout = IntWeight::from_ternary("out_proj", &m.out.codes, &m.out.scales, m.out.rows, m.out.cols, modeb::LQ);
     let plan_b = mpc::coheld5::active_plan(&wout, 2 * t * D);
     let mut gr = rc.gated.clone();
@@ -916,10 +950,10 @@ fn client_main(args: &[String]) -> Result<(), String> {
         println!("== mode {mode}: spawning {} processes", if mode == "b" { 4 } else { 3 });
         // `--deviate CLASS:CUSTODIAN[:WEAKEN]` runs one malicious-custodian configuration instead of the honest one.
         let cfg = match arg(args, "--deviate") {
-            None => RunCfg { dealer_free, trunc_dual, spline_dual, input_scale: arg(args, "--input-scale").map(|v| v.parse().unwrap()).unwrap_or(0.0), weaken: arg(args, "--weaken"), secret: deals.clone(), tree_parents: tree_parents.clone(), fold_norm, ..Default::default() },
+            None => RunCfg { dealer_free, trunc_dual, spline_dual, input_scale: arg(args, "--input-scale").map(|v| v.parse().unwrap()).unwrap_or(0.0), weaken: arg(args, "--weaken"), secret: deals.clone(), tree_parents: tree_parents.clone(), fold_norm, norm_defer_in: norm_defer_in.clone(), ..Default::default() },
             Some(sp) => {
                 let f: Vec<&str> = sp.split(':').collect();
-                RunCfg { tamper: Some((f[0].into(), f[1].parse().map_err(|_| "bad --deviate")?)), weaken: f.get(2).map(|w| w.to_string()), dealer_free, trunc_dual, spline_dual, secret: deals.clone(), tree_parents: tree_parents.clone(), fold_norm, ..Default::default() }
+                RunCfg { tamper: Some((f[0].into(), f[1].parse().map_err(|_| "bad --deviate")?)), weaken: f.get(2).map(|w| w.to_string()), dealer_free, trunc_dual, spline_dual, secret: deals.clone(), tree_parents: tree_parents.clone(), fold_norm, norm_defer_in: norm_defer_in.clone(), ..Default::default() }
             }
         };
         let res = run_mode(mode, threads, trace, &x0, t, &r, fb, &cfg)?;

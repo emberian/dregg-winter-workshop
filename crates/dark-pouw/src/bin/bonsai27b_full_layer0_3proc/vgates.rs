@@ -535,6 +535,7 @@ impl Party {
     /// their difference. `dealer` fixes `d` (default: rotating).
     pub fn trunc_v(&mut self, x: &Au, vb: u32, s: u32, half: bool, dealer: Option<usize>) -> Au {
         let d1 = dealer.unwrap_or((self.call % 3) as usize);
+        assert!(!(self.dealer_free && self.trunc_dual), "trunc_v: --dealer-free with --trunc-dual would deal the truncation mask");
         let y1 = if self.trunc_dual {
             let y1 = self.trunc_lin(x, vb, s, half, d1, true);
             let y2 = self.trunc_lin(x, vb, s, half, (d1 + 1) % 3, false);
@@ -800,6 +801,7 @@ impl Party {
         // (2^j + 2) 2^(k - j))`); `j = 1` (roots `{0, 1, 2}`, a cube-sized tuple) unless the bit-dealt truncation's
         // `s = k - j <= 54` needs `j = 2` (at `k = 56`, interval within `|.| < 2^57`).
         let j: u32 = if k <= 56 && (self.trunc_dual || k <= 55) { 1 } else { 2 };
+        assert!(!(self.dealer_free && self.trunc_dual), "range_check: --dealer-free with --trunc-dual would deal the truncation mask");
         assert!(k > j && k <= 56, "range_check: k = {k}");
         let d1 = (self.call % 3) as usize;
         let y = if self.trunc_dual {
