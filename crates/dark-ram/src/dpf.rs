@@ -242,7 +242,6 @@ pub struct DpfScratch {
     ts: Vec<bool>,
     nl: Vec<[u8; 16]>,
     nr: Vec<[u8; 16]>,
-    tmp: Vec<[u8; 16]>,
     blk: Vec<[u8; 16]>,
 }
 
@@ -267,7 +266,7 @@ pub fn eval_subtree_into(g: &AesGgm, key: &DpfKey, sub_depth: usize, node: usize
     assert!(top >= usize::BITS as usize || node >> top == 0, "node {node} not on level {top}");
     let (leaves, span, l) = (1usize << sub_depth, block_points(sub_depth), key.payload_len);
     assert_eq!(out.len(), span * l);
-    let DpfScratch { seeds, ts, nl, nr, tmp, blk } = sc;
+    let DpfScratch { seeds, ts, nl, nr, blk, .. } = sc;
     let (mut s, mut t) = (key.root_seed, key.party == 1);
     for lvl in 0..top {
         let bit = (node >> (top - 1 - lvl)) & 1 == 1;
@@ -287,14 +286,23 @@ pub fn eval_subtree_into(g: &AesGgm, key: &DpfKey, sub_depth: usize, node: usize
     for lvl in top..depth {
         let (cwl, cwr) = key.t_cw(lvl);
         let cws = &key.s_cw[lvl];
-        g.expand(seeds, nl, nr, tmp);
+        // MMO children `AES_K(s) xor s`: encrypt copies, then XOR the parent in the loop that reads it anyway
+        // (no temporary copy and no separate XOR pass, unlike `AesGgm::expand`).
+        nl.clear();
+        nl.extend_from_slice(seeds);
+        g.left.encrypt_blocks(nl);
+        nr.clear();
+        nr.extend_from_slice(seeds);
+        g.right.encrypt_blocks(nr);
         let len = seeds.len();
         seeds.resize(2 * len, [0u8; 16]);
         ts.resize(2 * len, false);
+        // Back to front: parent `i` is read before slots `2i`, `2i + 1` (both >= i) are written.
         for i in (0..len).rev() {
             let tp = ts[i];
-            let (mut sl, mut tl) = split_t(nl[i]);
-            let (mut sr, mut tr) = split_t(nr[i]);
+            let par = u128::from_ne_bytes(seeds[i]);
+            let (mut sl, mut tl) = split_t((u128::from_ne_bytes(nl[i]) ^ par).to_ne_bytes());
+            let (mut sr, mut tr) = split_t((u128::from_ne_bytes(nr[i]) ^ par).to_ne_bytes());
             if tp {
                 sl = xor16(&sl, cws);
                 tl ^= cwl;
@@ -312,20 +320,26 @@ pub fn eval_subtree_into(g: &AesGgm, key: &DpfKey, sub_depth: usize, node: usize
     for seed in seeds.iter().take(leaves) {
         blk.extend((0..nb).map(|i| ctr_block(seed, i)));
     }
-    g.leaf.mmo_blocks(blk, tmp);
+    g.leaf.encrypt_blocks(blk);
     let neg = key.party == 1;
     let nw = LEAF_SLOTS * l;
     for leaf in 0..leaves {
         let t = ts[leaf];
         let base = leaf * nb;
-        for idx in 0..nw {
-            let v = u128::from_le_bytes(blk[base + idx / 2]);
-            let mut w = if idx & 1 == 0 { v as u64 } else { (v >> 64) as u64 };
-            if t {
-                w = w.wrapping_add(key.leaf_cw[idx]);
+        for bi in 0..nb {
+            // MMO feed-forward: the block's input is `seed xor ctr(bi)`.
+            let v = u128::from_le_bytes(blk[base + bi]) ^ u128::from_le_bytes(ctr_block(&seeds[leaf], bi));
+            for (half, idx) in [(v as u64, 2 * bi), ((v >> 64) as u64, 2 * bi + 1)] {
+                if idx >= nw {
+                    break;
+                }
+                let mut w = half;
+                if t {
+                    w = w.wrapping_add(key.leaf_cw[idx]);
+                }
+                let (slot, m) = (idx / l, idx % l);
+                out[m * span + leaf * LEAF_SLOTS + slot] = if neg { w.wrapping_neg() } else { w };
             }
-            let (slot, m) = (idx / l, idx % l);
-            out[m * span + leaf * LEAF_SLOTS + slot] = if neg { w.wrapping_neg() } else { w };
         }
     }
 }
