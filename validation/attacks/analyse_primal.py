@@ -4,6 +4,8 @@
 
 * `beta_pred` (recorded by the harness): the estimator's `usvp_ok_gsa` on the model lattice with diagonal
   `(q, sigma_e / sigma_s, sigma_e)`, the criterion every shipped primal number comes from.
+Dimensions where the harness had no prediction below its `bmax` produce no rows and do not appear.
+
 * `beta_pred_lattice` (computed here): the same GSA test on the basis the harness actually reduced, with its
   integer weights `(q w_e, w_s, emb)` and the target's expected norm
   `sqrt(m (w_e sigma_e)^2 + n (w_s sigma_s)^2 + emb^2)`.
@@ -63,8 +65,11 @@ def main() -> None:
     a = ap.parse_args()
     rows = [json.loads(line) for f in a.runs for line in open(f)]
     ok_rows = [r for r in rows if not r.get("error") and r.get("beta") is not None]
-    failed = [dict(dist=r["dist"], n=r["n"], trial=r["trial"], tours=r["tours"], error=r.get("error"))
-              for r in rows if r.get("error") or r.get("beta") is None]
+    failed = [dict(dist=r["dist"], n=r["n"], trial=r["trial"], tours=r["tours"], error=r["error"])
+              for r in rows if r.get("error")]
+    # ran to --bmax without the target appearing: the attack failed, the run did not
+    not_found = [dict(dist=r["dist"], n=r["n"], trial=r["trial"], tours=r["tours"], bmax=r["bmax"])
+                 for r in rows if not r.get("error") and r.get("beta") is None]
     groups = collections.defaultdict(list)
     for r in ok_rows:
         groups[(r["dist"], r["n"], r["tours"])].append(r)
@@ -85,7 +90,7 @@ def main() -> None:
             pts = [(c[pred], c["median"]) for c in cells if c["tours"] == tours and c[pred] and c[pred] >= 25]
             f = fit([(x, y - x) for x, y in pts])
             fits[f"tours{tours}_{key}"] = f
-    out = dict(cells=cells, fits=fits, failed=failed,
+    out = dict(cells=cells, fits=fits, failed=failed, not_found_within_bmax=not_found,
                note="gap = median measured success block size minus prediction; negative means the attack "
                     "succeeded earlier than the criterion predicts")
     with open(a.out, "w") as f:
@@ -94,7 +99,7 @@ def main() -> None:
         print(f"{c['dist']:9s} n={c['n']} t={c['tours']} pred={c['beta_pred']:3d} lat={c['beta_pred_lattice']} "
               f"median={c['median']:5.1f} gap={c['gap']:+5.1f} betas={c['betas']}")
     print(json.dumps(fits, indent=1))
-    print(f"failed: {len(failed)}")
+    print(f"failed (errors): {len(failed)}; not found within bmax: {len(not_found)}")
 
 
 if __name__ == "__main__":

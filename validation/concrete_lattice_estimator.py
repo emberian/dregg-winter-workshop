@@ -501,6 +501,8 @@ def arora_ge(n: int, support: int, sample_cap: int | None = None) -> dict:
     lm = _log2_binom(n + deg, deg)
     out = dict(degree=deg, log2_monomials=lm, log2_samples_needed=lm,
                bits_omega_2_37=2.37 * lm, bits_omega_2_81=2.807 * lm, sample_cap=sample_cap, xl=None)
+    if sample_cap is not None and sample_cap < 2:
+        raise ValueError(f"sample_cap {sample_cap} < 2: no XL degree is ever reached")
     if sample_cap is not None and math.log2(sample_cap) < lm:
         lc = math.log2(sample_cap)
         # C(n + D, D) / C(n + D - deg, D - deg) -> 1 as D grows, so a cap >= 2 always reaches a degree.
