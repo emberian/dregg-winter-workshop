@@ -672,8 +672,29 @@ pub fn prove<R: TailRing>(
     crs: &Crs<R>,
     tr: &mut Transcript,
     committed: Committed<R>,
+    lanes: Vec<Vec<R>>,
+    rhs: Vec<R>,
+) -> Result<TailProof<R>, ProveError> {
+    prove_inner(crs, tr, committed, lanes, rhs, None)
+}
+
+/// A cheating prover's JL step, for the tests: in round `round` it sends `p` with `p_0` shifted
+/// by `shift` and a trace element adjusted so the trace check passes, and leaves its own lanes
+/// without the JL identity, so only the verifier's batching of that identity can catch it.
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(test), allow(dead_code))]
+struct JlForge {
+    round: usize,
+    shift: i64,
+}
+
+fn prove_inner<R: TailRing>(
+    crs: &Crs<R>,
+    tr: &mut Transcript,
+    committed: Committed<R>,
     mut lanes: Vec<Vec<R>>,
     mut rhs: Vec<R>,
+    forge: Option<JlForge>,
 ) -> Result<TailProof<R>, ProveError> {
     let Committed { n0, tail, mut u, blocks } = committed;
     assert!(lanes.len() == R::LANES && rhs.len() == R::LANES && lanes.iter().all(|l| l.len() == n0));
@@ -696,12 +717,25 @@ pub fn prove<R: TailRing>(
                 if norm_sq_i128(&p) > b_sq.saturating_mul(256) {
                     return Err(ProveError::JlProjection { round: rnd });
                 }
-                let p64: Vec<i64> = p.iter().map(|&v| v as i64).collect();
+                let mut p64: Vec<i64> = p.iter().map(|&v| v as i64).collect();
+                let forged = forge.filter(|f| f.round == rnd);
+                if let Some(f) = forged {
+                    p64[0] += f.shift;
+                }
                 let projection = pack_wide(&p64).ok_or(ProveError::JlProjection { round: rnd })?;
                 let beta = jl_betas(tr, &projection);
                 let l_jl = lane_of_functional::<R>(&pi.combine(&beta));
-                let v = R::dot(&l_jl, &u);
-                fold_jl_into_lanes(tr, rnd, &l_jl, &v, &mut lanes, &mut rhs);
+                let mut v = R::dot(&l_jl, &u);
+                if let Some(f) = forged {
+                    // Tr(v + c) = Tr(v) + shift beta_0 for the constant c = shift beta_0 / Tr(1).
+                    let c = fp_from_signed(f.shift) * beta[0] * R::one().trace().inverse();
+                    v = v.add(&R::one().scale_fp(c));
+                    let mut honest_lanes = lanes.clone();
+                    let mut honest_rhs = rhs.clone();
+                    fold_jl_into_lanes(tr, rnd, &l_jl, &v, &mut honest_lanes, &mut honest_rhs);
+                } else {
+                    fold_jl_into_lanes(tr, rnd, &l_jl, &v, &mut lanes, &mut rhs);
+                }
                 Some(JlProof { projection, trace_elem: v })
             }
         };
@@ -958,5 +992,279 @@ impl TailRing for crate::lab_ring64::Ring64 {
             c[RING_DIM - i] = -(w[i] * inv64);
         }
         Self(Ring64Coeff(c).to_ntt())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use dsig_field::rng::SplitMix64;
+
+    use super::*;
+    use crate::lab::{self, Ring71};
+    use crate::lab_ring64::Ring64;
+
+    struct Instance<R: LabRing> {
+        crs: Crs<R>,
+        witness: Vec<R>,
+        lanes: Vec<Vec<R>>,
+        rhs: Vec<R>,
+    }
+
+    fn short<R: LabRing>(rng: &mut SplitMix64, bound: i64) -> R {
+        let c: Vec<i64> = (0..R::DEG).map(|_| (rng.next_u64() % (2 * bound as u64 + 1)) as i64 - bound).collect();
+        R::from_signed(&c)
+    }
+
+    fn instance<R: TailRing>(n0: usize, tail: Tail, seed: u64, witness: Option<Vec<R>>) -> Instance<R> {
+        let mut rng = SplitMix64::new(seed);
+        let bound = 1i64 << (R::DIGIT_BITS - 1);
+        let witness = witness.unwrap_or_else(|| (0..n0).map(|_| short(&mut rng, bound)).collect());
+        let crs = setup_crs(n0.div_ceil(R::ARITY).max(1), crs_rows::<R>(n0, tail), [seed as u8; 32]);
+        let mut xrng = XofRng::from_seed([seed as u8 ^ 0x5a; 32]);
+        let lanes: Vec<Vec<R>> = (0..R::LANES).map(|_| (0..n0).map(|_| R::random(&mut xrng)).collect()).collect();
+        let rhs = lanes.iter().map(|l| R::dot(l, &witness)).collect();
+        Instance { crs, witness, lanes, rhs }
+    }
+
+    fn run<R: TailRing>(inst: &Instance<R>, tail: Tail, forge: Option<JlForge>) -> TailProof<R> {
+        let mut tr = Transcript::new(b"tail-test");
+        let c = commit(&inst.crs, &mut tr, &inst.witness, tail);
+        prove_inner(&inst.crs, &mut tr, c, inst.lanes.clone(), inst.rhs.clone(), forge).expect("honest prover within the plan")
+    }
+
+    fn check<R: TailRing>(inst: &Instance<R>, tail: Tail, rhs: &[R], proof: &TailProof<R>) -> Result<(), TailError> {
+        let mut tr = Transcript::new(b"tail-test");
+        absorb_commit(&mut tr, inst.lanes[0].len(), tail, proof)?;
+        verify(&inst.crs, &mut tr, tail, inst.lanes.clone(), rhs.to_vec(), proof)
+    }
+
+    /// `Tail::SHIPPED` runs `lab.rs`'s protocol: the same transcript and the same proof, byte for
+    /// byte, so the shipped path is the tail engine with zero folds.
+    #[test]
+    fn shipped_tail_is_the_lab_proof_byte_for_byte() {
+        for n0 in [5usize, 400, 1300] {
+            let inst = instance::<Ring71>(n0, Tail::SHIPPED, n0 as u64, None);
+            let ours = run(&inst, Tail::SHIPPED, None);
+            let mut tr = Transcript::new(b"tail-test");
+            let c = lab::commit(&inst.crs, &mut tr, &inst.witness);
+            let theirs = lab::prove(&inst.crs, &mut tr, c, inst.lanes.clone(), inst.rhs.clone());
+            assert_eq!(ours.initial_blocks, theirs.initial_blocks);
+            assert_eq!(ours.rounds.len(), theirs.rounds.len());
+            for (a, b) in ours.rounds.iter().zip(&theirs.rounds) {
+                assert!(a.jl.is_none());
+                assert_eq!(a.cross, b.cross);
+                assert_eq!(a.next_blocks, b.next_blocks);
+            }
+            assert_eq!(ours.final_witness, theirs.final_witness);
+            assert_eq!(ours.wire_bytes(), theirs.wire_bytes());
+            check(&inst, Tail::SHIPPED, &inst.rhs, &ours).unwrap();
+        }
+    }
+
+    fn honest_roundtrip<R: TailRing>(n0: usize, tail: Tail, seed: u64) {
+        let inst = instance::<R>(n0, tail, seed, None);
+        let proof = run(&inst, tail, None);
+        let plan = plan::<R>(n0, tail);
+        assert_eq!(proof.rounds.len(), plan.len());
+        assert!(matches!(plan.last().unwrap().out, Output::FinalL2 { .. }));
+        assert_eq!(proof.rounds.iter().filter(|r| r.jl.is_some()).count(), tail.folds.min(plan.len()) - 1);
+        check(&inst, tail, &inst.rhs, &proof).unwrap();
+        let mut bad = inst.rhs.clone();
+        bad[0] = bad[0].add(&R::one());
+        assert_eq!(check(&inst, tail, &bad, &proof), Err(TailError::LinearLane));
+    }
+
+    #[test]
+    fn honest_l2_tails_verify_over_phi71() {
+        for (n0, folds) in [(5usize, 2usize), (400, 1), (400, 2), (1300, 2), (1300, 3)] {
+            honest_roundtrip::<Ring71>(n0, Tail::l2(folds), 11 + n0 as u64);
+        }
+    }
+
+    #[test]
+    fn honest_l2_tails_verify_over_x64() {
+        for (n0, folds) in [(7usize, 2usize), (600, 1), (600, 2), (1500, 3), (1500, 4)] {
+            honest_roundtrip::<Ring64>(n0, Tail::l2(folds), 21 + n0 as u64);
+        }
+    }
+
+    /// Witnesses at the edge of the input bound with structure (every coefficient at `+2^(b-1)`;
+    /// one element at the bound, the rest zero) stay under every bound of the plan.
+    #[test]
+    fn structured_witnesses_stay_under_the_plan_bounds() {
+        fn go<R: TailRing>(n0: usize, folds: usize) {
+            let half = 1i64 << (R::DIGIT_BITS - 1);
+            let flat = vec![R::from_signed(&vec![half; R::DEG]); n0];
+            let mut one_hot = vec![R::zero(); n0];
+            one_hot[n0 / 2] = R::from_signed(&vec![-half; R::DEG]);
+            for w in [flat, one_hot] {
+                let inst = instance::<R>(n0, Tail::l2(folds), 5, Some(w));
+                let proof = run(&inst, Tail::l2(folds), None);
+                check(&inst, Tail::l2(folds), &inst.rhs, &proof).unwrap();
+            }
+        }
+        go::<Ring71>(900, 3);
+        go::<Ring64>(1200, 4);
+    }
+
+    /// The cheating prover of [`JlForge`] sends a projection that is not `Pi u` with a trace element
+    /// that passes the trace check, and proves the rest honestly without the JL identity in its
+    /// lanes. A verifier that only checked `Tr(v) = <beta, p>` would accept; the identity batched
+    /// into the lanes makes the final lane check fail.
+    #[test]
+    fn rejects_penultimate_jl_projection_mismatch() {
+        fn go<R: TailRing>(n0: usize, folds: usize) {
+            let tail = Tail::l2(folds);
+            let inst = instance::<R>(n0, tail, 3, None);
+            let plan = plan::<R>(n0, tail);
+            let round = plan.iter().rposition(|r| r.jl_bound_sq.is_some()).expect("the tail has a projection");
+            let forged = run(&inst, tail, Some(JlForge { round, shift: 1 }));
+            assert_eq!(check(&inst, tail, &inst.rhs, &forged), Err(TailError::LinearLane));
+            // The same projection without the adjusted trace element fails the trace check.
+            let honest = run(&inst, tail, None);
+            let mut bad = honest.clone();
+            let jl = bad.rounds[round].jl.as_mut().unwrap();
+            let mut p = unpack_wide(&jl.projection, JL_ROWS).unwrap();
+            p[0] += 1;
+            jl.projection = pack_wide(&p).unwrap();
+            assert_eq!(check(&inst, tail, &inst.rhs, &bad), Err(TailError::JlTraceMismatch));
+        }
+        go::<Ring71>(400, 2);
+        go::<Ring64>(600, 2);
+    }
+
+    /// `||p||^2 <= 256 B^2` is the only check standing between a long committed witness and the
+    /// lanes: a witness above the bound, with its true projection and true trace element, passes
+    /// the trace check and is refused by the norm check alone.
+    #[test]
+    fn rejects_jl_projection_of_a_long_witness() {
+        let mut rng = SplitMix64::new(9);
+        let n = 6;
+        let s: Vec<Ring71> = (0..n).map(|_| short(&mut rng, 1 << 20)).collect();
+        let norm_sq: u128 = s.iter().flat_map(|e| e.centered()).map(|v| (v * v) as u128).sum();
+        let run_jl = |b_sq: u128| {
+            let mut tr = Transcript::new(b"jl");
+            let pi = JlMatrix::sample(&mut tr, 0, n * DEG);
+            let p: Vec<i64> = pi.project(&s.iter().flat_map(|e| e.centered()).collect::<Vec<_>>()).iter().map(|&v| v as i64).collect();
+            let projection = pack_wide(&p).unwrap();
+            let beta = jl_betas(&mut tr, &projection);
+            let l_jl = lane_of_functional::<Ring71>(&pi.combine(&beta));
+            let proof = JlProof { projection, trace_elem: Ring71::dot(&l_jl, &s) };
+            let mut vtr = Transcript::new(b"jl");
+            let mut lanes = vec![vec![Ring71::zero(); n]];
+            let mut rhs = vec![Ring71::zero()];
+            verify_jl(&mut vtr, 0, b_sq, &proof, &mut lanes, &mut rhs)
+        };
+        const DEG: usize = crate::ring71::DEG71;
+        // Honest bound: the projection passes (||Pi s||^2 ~ 128 ||s||^2).
+        assert_eq!(run_jl(norm_sq), Ok(()));
+        // A bound 2^-4 of the norm: refused, though the trace element is the true one.
+        assert_eq!(run_jl(norm_sq / 16), Err(TailError::JlProjectionBound));
+    }
+
+    /// The final l2 check is the only one a commitment-consistent, lane-consistent long witness
+    /// meets: with zero lanes and `t_z` its own commitment, `z` passes at its exact norm and is
+    /// refused one below.
+    #[test]
+    fn rejects_final_z_over_l2_bound() {
+        fn go<R: TailRing>() {
+            let crs = setup_crs::<R>(3, R::RANK, [4; 32]);
+            let mut rng = SplitMix64::new(4);
+            let z: Vec<R> = (0..3).map(|_| short(&mut rng, 1 << 30)).collect();
+            let flat: Vec<i64> = z.iter().flat_map(R::centered).collect();
+            let norm_sq: u128 = flat.iter().map(|&v| (v as i128 * v as i128) as u128).sum();
+            let t_z = commit_rank(&crs, &z, R::RANK);
+            let lf = vec![vec![R::zero(); 3]; R::LANES];
+            let rhs_f = vec![R::zero(); R::LANES];
+            let bytes = pack_wide(&flat).unwrap();
+            assert_eq!(check_final(&crs, Output::FinalL2 { bound_sq: norm_sq }, &lf, &rhs_f, &t_z, &bytes), Ok(()));
+            assert_eq!(
+                check_final(&crs, Output::FinalL2 { bound_sq: norm_sq - 1 }, &lf, &rhs_f, &t_z, &bytes),
+                Err(TailError::FinalL2Bound)
+            );
+        }
+        go::<Ring71>();
+        go::<Ring64>();
+    }
+
+    /// Through the verifier: an honest proof whose final witness is replaced by one above the plan's
+    /// bound (still a valid encoding) is refused by the l2 check.
+    #[test]
+    fn rejects_final_z_over_l2_bound_in_a_proof() {
+        let tail = Tail::l2(2);
+        let inst = instance::<Ring71>(400, tail, 8, None);
+        let proof = run(&inst, tail, None);
+        let plan = plan::<Ring71>(400, tail);
+        let Output::FinalL2 { bound_sq } = plan.last().unwrap().out else { panic!("an l2 final round") };
+        let count = plan.last().unwrap().bw * crate::ring71::DEG71;
+        let mut z = unpack_wide(&proof.final_witness, count).unwrap();
+        z[0] = ceil_sqrt(bound_sq) as i64 + 1;
+        let mut bad = proof.clone();
+        bad.final_witness = pack_wide(&z).unwrap();
+        assert_eq!(check(&inst, tail, &inst.rhs, &bad), Err(TailError::FinalL2Bound));
+    }
+
+    /// `Tr(coeff_dual(w) s) = <w, coeffs(s)>`, and the JL lane computes `<beta, Pi s>`.
+    #[test]
+    fn coefficient_functionals_are_trace_duals() {
+        fn go<R: TailRing>() {
+            let mut rng = XofRng::from_seed([7; 32]);
+            let mut srng = SplitMix64::new(7);
+            for _ in 0..4 {
+                let w: Vec<Fp> = (0..R::DEG).map(|_| rng.fp()).collect();
+                let s: R = short(&mut srng, 1 << 20);
+                let want = w.iter().zip(s.centered()).fold(Fp::ZERO, |a, (&wi, si)| a + wi * fp_from_signed(si));
+                assert_eq!(R::coeff_dual(&w).mul(&s).trace(), want);
+            }
+            let s: Vec<R> = (0..3).map(|_| short(&mut srng, 1 << 20)).collect();
+            let flat: Vec<i64> = s.iter().flat_map(R::centered).collect();
+            let mut tr = Transcript::new(b"dual");
+            let pi = JlMatrix::sample(&mut tr, 0, flat.len());
+            let p = pi.project(&flat);
+            let beta: Vec<Fp> = (0..JL_ROWS).map(|_| rng.fp()).collect();
+            let want = p.iter().zip(&beta).fold(Fp::ZERO, |a, (&pj, &bj)| a + fp_from_signed(pj as i64) * bj);
+            let l = lane_of_functional::<R>(&pi.combine(&beta));
+            assert_eq!(R::dot(&l, &s).trace(), want);
+        }
+        go::<Ring71>();
+        go::<Ring64>();
+    }
+
+    /// Every JL-bounded round's rank meets the root-Hermite criterion at its extraction norm under
+    /// a floating-point evaluation independent of `sis_rank`'s integer rounding, and one rank fewer
+    /// does not (unless the rank is the ring's base rank).
+    #[test]
+    fn jl_round_ranks_meet_the_root_hermite_criterion() {
+        fn go<R: TailRing>(n0: usize, folds: usize) {
+            for rp in plan::<R>(n0, Tail::l2(folds)) {
+                let Some(in_sq) = rp.jl_bound_sq else { continue };
+                let out_sq = rp.out_bound_sq.unwrap();
+                let beta = (out_sq as f64).sqrt() + chal_weight(R::CHAL_L1, rp.arity) as f64 * 16.0 * (in_sq as f64 / 30.0).sqrt();
+                let delta = |k: usize| 2f64.powf(beta.log2().powi(2) / (4.0 * k as f64 * R::DEG as f64 * (dsig_field::fp::P as f64).log2()));
+                assert!(delta(rp.rank) <= 1.0045, "rank {} delta {}", rp.rank, delta(rp.rank));
+                if rp.rank > R::RANK {
+                    assert!(delta(rp.rank - 1) > 1.0045 * 0.99995, "rank {} is not the least", rp.rank);
+                }
+            }
+        }
+        go::<Ring71>(2425, 3);
+        go::<Ring64>(6444, 4);
+    }
+
+    #[test]
+    fn wide_codec_roundtrips_and_rejects_non_minimal_widths() {
+        let z = vec![0i64, -1, 5, (1i64 << 50) - 3, -(1i64 << 50)];
+        let b = pack_wide(&z).unwrap();
+        assert_eq!(unpack_wide(&b, z.len()).unwrap(), z);
+        assert!(unpack_wide(&b[..b.len() - 1], z.len()).is_none());
+        let small = vec![3i64, -4, 0];
+        let mut wide = vec![9u8];
+        let mut acc = 0u128;
+        for (i, &v) in small.iter().enumerate() {
+            acc |= ((v as i128 as u128) & 0x1ff) << (9 * i);
+        }
+        wide.extend((0..4).map(|i| (acc >> (8 * i)) as u8));
+        assert!(unpack_wide(&wide, 3).is_none());
+        assert!(pack_wide(&[i64::MAX]).is_none());
     }
 }
