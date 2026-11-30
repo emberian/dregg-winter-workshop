@@ -42,7 +42,7 @@ from quarot_static_int8 import PROMPTS, decoder_layers, evaluate, prefix_match  
 
 
 def parse_est(name):
-    for p in ("one", "anti", "strat"):
+    for p in ("one", "anti", "strat", "sidx", "ridx"):
         if name.startswith(p):
             k = int(name[len(p):].lstrip("K"))
             assert k >= 1 and (p != "anti" or k % 2 == 0), name
@@ -74,6 +74,28 @@ def sigma_hat(g, kind, k, gen):
     return acc / k
 
 
+SIDX_LO, SIDX_HI = -16.0, 16.0
+
+
+def silu_hat(g, kind, k, gen):
+    """An estimate of `silu(g)`. `sidxB`: the degree-0 table of `silu` at the `B + 1` grid points of
+    `[-16, 16]`, read at the stochastically rounded index `floor(t) + 1[U < frac(t)]`, `t = (g + 16) B / 32`: the
+    index the spline gate's masked opening yields when the table is read without its offset payload (the carry of
+    the mask's low part). Unbiased for the piecewise-linear interpolant of `silu` on the grid. `ridxB`: the same table
+    at the round-to-nearest index (deterministic; the comparison point)."""
+    gf = g.float()
+    if kind in ("sidx", "ridx"):
+        h = (SIDX_HI - SIDX_LO) / k
+        t = (gf.clamp(SIDX_LO, SIDX_HI) - SIDX_LO) / h
+        b = torch.floor(t)
+        if kind == "sidx":
+            b = b + (torch.rand(gf.shape, generator=gen, device=gf.device) < (t - b)).float()
+        else:
+            b = torch.round(t)
+        return F.silu(b * h + SIDX_LO)
+    return gf * sigma_hat(g, kind, k, gen)
+
+
 def self_check():
     """Every estimator's mean matches `sigmoid` within 5 standard errors on a grid, and `strat` stays within `1/K`."""
     gen = torch.Generator().manual_seed(3)
@@ -86,6 +108,15 @@ def self_check():
         assert bool(((m - exact).abs() <= 5 * sd + 1e-4).all()), (name, (m - exact).abs().max())
         if kind == "strat":
             assert bool(((s - exact).abs() <= 1.0 / k + 1e-6).all()), name
+    # sidx: mean is the grid's linear interpolant; the values are the two neighbouring grid points.
+    gg = torch.linspace(-15.9, 15.9, 41).repeat(20000, 1)
+    s = silu_hat(gg, "sidx", 256, gen)
+    h = 32.0 / 256
+    lo = torch.floor((gg[0] + 16) / h) * h - 16
+    lin = F.silu(lo) + (F.silu(lo + h) - F.silu(lo)) * (gg[0] - lo) / h
+    m, sd = s.mean(0), s.std(0) / math.sqrt(gg.shape[0])
+    assert bool(((m - lin).abs() <= 5 * sd + 1e-5).all()), (m - lin).abs().max()
+    assert bool(((s - F.silu(lo)).abs().lt(1e-6) | (s - F.silu(lo + h)).abs().lt(1e-6)).all())
     # Antithetic variance: (1/2)(1 - s)(2 s - 1) for g > 0 (one pair).
     s = sigma_hat(g, "anti", 2, gen)
     sg = torch.sigmoid(g[0].abs())
@@ -104,7 +135,7 @@ class StochMlp(nn.Module):
     def forward(self, x):
         m = self.mlp
         g, u = m.gate_proj(x).float(), m.up_proj(x).float()
-        hs = g * sigma_hat(g, self.kind, self.k, self.gen) * u
+        hs = silu_hat(g, self.kind, self.k, self.gen) * u
         y = m.down_proj(hs.to(x.dtype))
         if self.rec is not None:
             self.record(x, g, u, hs, y)
@@ -126,7 +157,7 @@ class StochMlp(nn.Module):
         r["per_el_sig2"] += float(he.pow(2).sum())
         acc = torch.zeros_like(ye)
         for _ in range(self.draws):
-            acc += (g * sigma_hat(g, self.kind, self.k, self.gen) * u) @ w.t()
+            acc += (silu_hat(g, self.kind, self.k, self.gen) * u) @ w.t()
         r["mean_err2"] += float((acc / self.draws - ye).pow(2).sum())
         n = g.shape[-1]
         dn = (hs - he).reshape(-1, n)
@@ -172,8 +203,8 @@ def uninstall(model, olds):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
-    ap.add_argument("--estimators", default="oneK1,anti2,anti4,anti8,strat2,strat4,strat8,strat16")
-    ap.add_argument("--quality", default="anti2,anti8,strat4,strat16")
+    ap.add_argument("--estimators", default="oneK1,anti2,anti4,anti8,strat2,strat4,strat8,strat16,sidx256,ridx256,sidx1024,sidx4096")
+    ap.add_argument("--quality", default="anti2,anti8,strat4,strat16,sidx256,ridx256,sidx1024")
     ap.add_argument("--seeds", type=int, default=3)
     ap.add_argument("--noise-windows", type=int, default=2)
     ap.add_argument("--draws", type=int, default=16)
