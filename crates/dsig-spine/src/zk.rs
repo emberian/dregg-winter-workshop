@@ -229,17 +229,33 @@ fn overlap(a: &[(usize, bool)], b: &[(usize, bool)]) -> bool {
     a.iter().all(|&(i, x)| b.iter().all(|&(j, y)| i != j || x == y))
 }
 
-/// The segment-blinded claims, among `earlier` and `claims` together, must read pairwise disjoint
-/// blinding regions: each region's bits hide one value, and a second evaluation of bits under
-/// another claim would reveal a second linear view of the data beneath them.
+/// The segment-blinded claims, among `earlier` and `claims` together:
+///
+/// * each fixes the table's top coordinate to `0`, so it gives the blinding half (the lanes' and
+///   the table-blinded claims' random bits) no weight;
+/// * none gives weight to another's region: the sub-cube of positions a claim weighs (its
+///   *support*, every coordinate outside its span and blinding coordinate fixed to the point's bit
+///   there) is disjoint from every other claim's region. Disjoint regions alone do not suffice:
+///   claim `i` can weigh claim `j`'s region and so read two linear views of those bits.
+///
+/// With [`segment_blinding_holds`] for each claim and [`table_blinding_holds`] for the lanes and
+/// the table-blinded claims, the random bits can then be solved in order: each segment region for
+/// its own claim, then the blinding half for the lanes and table-blinded claims (which weigh the
+/// segment regions only through values already fixed). That is the joint condition
+/// `Dsig.Crypto.ZkSpine.JointSpans` assumes. The argument is not mechanised, and the check is
+/// stricter than it needs (an acyclic pattern of one claim weighing another's region would also do).
 fn check_regions<E>(earlier: &[ZkClaim], claims: &[ZkClaim]) -> Result<(), ZkSpineError<E>> {
-    let mut seen: Vec<Vec<(usize, bool)>> = Vec::new();
+    let mut seen: Vec<(Vec<(usize, bool)>, Vec<(usize, bool)>)> = Vec::new();
     for c in earlier.iter().chain(claims) {
         if let Some(r) = region(c).map_err(|_| ZkSpineError::Blinding)? {
-            if seen.iter().any(|s| overlap(s, &r)) {
+            if c.point.is_empty() || !r.contains(&(c.point.len() - 1, false)) {
+                return Err(ZkSpineError::Blinding);
+            }
+            let support = r[1..].to_vec();
+            if seen.iter().any(|(s, q)| overlap(&support, q) || overlap(s, &r)) {
                 return Err(ZkSpineError::BlindingReused);
             }
-            seen.push(r);
+            seen.push((support, r));
         }
     }
     Ok(())
@@ -582,9 +598,11 @@ mod tests {
         ZkClaim { point, value: BinExt::ZERO, blind: Blinding::Segment { coord, span } }
     }
 
+    /// Nine span coordinates, then `tail`, then the table's top coordinate `0`.
     fn pt(tail: &[BinExt]) -> Vec<BinExt> {
         let mut p = vec![BinExt::basis(3); 9];
         p.extend_from_slice(tail);
+        p.push(BinExt::ZERO);
         p
     }
 
@@ -606,5 +624,33 @@ mod tests {
         assert_eq!(check_regions::<()>(&[a.clone()], &[b]), Err(ZkSpineError::BlindingReused));
         let c = claim(pt(&[BinExt::basis(5), BinExt::basis(2)]), 9, 0..9);
         assert_eq!(check_regions::<()>(&[], &[c]), Err(ZkSpineError::Blinding));
+    }
+
+    /// A segment-blinded claim whose blinding coordinate is the table's top coordinate reads the
+    /// lanes' random bits: at `(0, ..., 0) ‖ rho[6..]` with `coord` the top and `span = 6..15` it
+    /// is lane 0 itself. Every check before this one accepted it (its region is a sub-cube with bit
+    /// selectors, its `eq` values have rank 320); the top-coordinate rule refuses it.
+    #[test]
+    fn a_segment_claim_on_the_blinding_half_is_refused() {
+        let mut rng = XofRng::from_seed([7; 32]);
+        let mut point = vec![BinExt::ZERO; LANE_VARS];
+        point.extend((LANE_VARS..16).map(|_| ext(&mut rng)));
+        let c = claim(point.clone(), 15, LANE_VARS..15);
+        assert!(segment_blinding_holds(&c.point, 15, &(LANE_VARS..15)));
+        assert!(matches!(region(&c), Ok(Some(_))));
+        assert_eq!(check_regions::<()>(&[], &[c]), Err(ZkSpineError::Blinding));
+    }
+
+    /// Two claims with disjoint regions where the second weighs the first's region: claim `a`
+    /// blinds with `x9` (region `x9 = 1, x10 = 0`), claim `b` blinds with `x10` at `x9 = 1`, so
+    /// its support `x9 = 1` contains `a`'s region. The region-overlap check alone accepted the
+    /// pair; the support rule refuses it.
+    #[test]
+    fn a_claim_that_weighs_another_claims_region_is_refused() {
+        let a = claim(pt(&[BinExt::basis(5), BinExt::ZERO]), 9, 0..9);
+        let b = claim(pt(&[BinExt::ONE, BinExt::basis(5)]), 10, 0..9);
+        let (ra, rb) = (region(&a).unwrap().unwrap(), region(&b).unwrap().unwrap());
+        assert!(!overlap(&ra, &rb), "the regions are disjoint");
+        assert_eq!(check_regions::<()>(&[a], &[b]), Err(ZkSpineError::BlindingReused));
     }
 }

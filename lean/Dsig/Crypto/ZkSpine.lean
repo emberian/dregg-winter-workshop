@@ -49,18 +49,29 @@ which determine them.
 4. the shifted masks reveal the same mask values, so the bank's linear query is equal, and
    `basefold_simulator_bijection` gives `φ_M` (the mask bank's message is shifted by step 2).
 
-Under uniform random bits, masks and coins the two views are identically distributed.
+Steps 2–4 are where the parts' theorems enter: they prove the view equality. That `Ψ` is a
+bijection (`spineCoinsInv_spineCoins`, `spineCoins_spineCoinsInv`) is elementary (XOR twice, a
+characteristic-2 shift twice, `phi` and `phiInv`); it would hold for a wrong shift too. Under
+uniform random bits, masks and coins the two views are identically distributed.
 
 ## Hypotheses that remain
 
 * `JointSpans`: the random bits' linear forms (claims and lanes together) reach every target.
-  `zk.rs` decides it at run time (`check_regions`, `segment_blinding_holds`,
-  `table_blinding_holds`) and refuses a proof that fails it; the implication from those rank
-  checks to `JointSpans` is not mechanised.
+  `zk.rs`'s run-time checks are meant to give it: each segment-blinded claim has rank 320 on
+  its own region (`segment_blinding_holds`), weighs no other claim's region and nothing of the
+  blinding half (`check_regions`), and the lanes and table-blinded claims have full joint rank
+  on the blinding half (`table_blinding_holds`), so the random bits can be solved region by
+  region and then on the blinding half. Before `check_regions` had its support and top-coordinate
+  rules the checks did not imply `JointSpans` (a segment claim could read the lanes' bits). The
+  implication from the checks to `JointSpans` is argued in `zk.rs`, not mechanised.
 * `RightInverse` for both BaseFold shapes: [Dia25, Lemma 4.4].
 * `hcons`: each coprocessor's honest round polynomials are consistent with a claim and a final
-  value that are functions of the revealed claims and lanes (the coprocessor's completeness, and
-  that it reveals nothing else).
+  value that are functions of the revealed claims and lanes (the coprocessor's completeness).
+  The view has no other slot: every value a coprocessor's proof carries besides its sumcheck
+  transcripts must be one of the claims (a linear form in the table bits). The in-tree
+  zero-knowledge coprocessors send only claim values (the gate circuit's `finals`, the wiring's
+  value, the XOR-AND circuit's `finals` and `value`); one that sent anything else would be
+  outside this theorem.
 * `hbankQ`: the mask bank's opening query reads only the mask values the transcripts reveal (the
   bank layout of `zk_masks.rs`).
 * Every claim point, claim weight `Wc`, the random positions `isRand` and the sumcheck shapes
