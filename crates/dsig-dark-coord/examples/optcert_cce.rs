@@ -103,7 +103,7 @@ fn run(n: usize, m: usize, kind: GameKind, seed: u64, rounds: usize) {
         Err(e) => out += &format!(",\"margin_error\":\"{e:?}\""),
     }
     let t = Instant::now();
-    let backend = Backend::Pdhg { options: pdhg::Options::default(), margin: q(0), tighten: Tighten::None };
+    let backend = Backend::Pdhg { options: pdhg::Options::default(), margin: q(0), tighten: Tighten::None, row_margin: q_frac(1, 8) };
     match solve_margin(&mlp, &backend, &GapBound::Relative(q_frac(1, 20))) {
         Ok(r) => {
             out += &format!(",\"pdhg_iters\":{},\"pdhg_ms\":{},\"pdhg_cert_bits\":{},", r.steps, ms(t), r.cert_bits);

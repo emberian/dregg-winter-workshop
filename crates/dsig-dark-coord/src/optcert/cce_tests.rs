@@ -305,7 +305,7 @@ fn margin_lp_rounds_to_a_small_dyadic_cce_on_a_general_game() {
     // slack ≥ δ exactly, and rounds to a passing dyadic weighting the same way
     let pd = solve_margin(
         &margin_lp(&g, &pool.profiles, Equilibrium::Cce, &q_frac(1, 2)).unwrap(),
-        &Backend::Pdhg { options: crate::optcert::pdhg::Options::default(), margin: q(0), tighten: solver::Tighten::None },
+        &Backend::Pdhg { options: crate::optcert::pdhg::Options::default(), margin: q(0), tighten: solver::Tighten::None, row_margin: q_frac(1, 8) },
         &GapBound::Relative(q_frac(1, 20)),
     )
     .unwrap();
