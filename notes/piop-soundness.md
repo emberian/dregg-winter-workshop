@@ -125,7 +125,9 @@ soundness is a separate theorem, and the composition is a corollary.
    `logupPullSat` / `beforeBoundSat` per-tuple check (`tupleWeightSum src τ ≠ tupleWeightSum
    tgt τ`, the target numerator is `neg mult`), or `linmemBusSat` (push and pop counts differ;
    below `p` since `64 · 2^24 < p`); selector/multiplicity booleanity from the gates
-   (`isUnitNumerator`, so the case "all gates hold"); arity equal across a bus
+   (`isUnitNumerator`, so the case "all gates hold"): a `linmemTermCollect = none` or a
+   `wt ∉ {0, 1}` failure of `logupPullSat` has no tuple imbalance and must be routed to
+   `verify_gate_sound` through the booleanity gate; arity equal within a bus
    (validateDescriptor); `ι` injective so an `Fp61` sum nonzero stays nonzero.
 4. **`piop_sound`.** `¬ Sat` splits into a failing gate (`verify_gate_sound_of_not_polyGateSat`)
    or, gates holding, a failing bus: union of the bus's tables' `gkrV_sound` bounds and

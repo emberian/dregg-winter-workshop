@@ -827,7 +827,8 @@ def GkrAcc (pre0 : List F) (k0 : Nat) (more u : List F) : Bool :=
   | .ok ((_, cls), _) => decide (ClaimsOk ι d pub C deferred cls)
   | .error _ => false
 
-/-- An accepting GKR run whose claims hold ends its layers with the true leaf claims. -/
+/-- An accepting GKR run whose claims hold ends its layers with the true leaf claims. Needs
+affine terms (`haff`): `clOf_leaf` is false for a numerator or tuple of degree 2 or more. -/
 theorem gkrAcc_layers (pre0 : List F) (k0 : Nat) (more : List F) (mu : F) (v : List F)
     (haff : ∀ bk ∈ termsOf d ti, TermAffine (termAt d bk))
     (h : GkrAcc ι P d pub C deferred alpha bp ti pre0 k0 more (mu :: v) = true) :
@@ -893,8 +894,8 @@ theorem gkrAcc_layers (pre0 : List F) (k0 : Nat) (more : List F) (mu : F) (v : L
 
 /-- **Soundness of one table's GKR.** If the roots the prover's top message gives differ from
 the roots of the true trees (leaves from `C`, `alpha` and `beta`), then for any prover and any
-prefix the GKR's `1 + Σ (m + 2)` challenges on which it accepts with its claims holding on `C`
-number at most `1 + Σ_{m=1}^{n-1} (2K + 3m)` in `|S|`. Needs `n ≥ 1` and affine terms, which
+prefix the GKR's `1 + Σ_{m=1}^{n-1} (m + 2)` challenges (`gkrC`) on which it accepts with its
+claims holding on `C` number at most `1 + Σ_{m=1}^{n-1} (2K + 3m)` in `|S|`. Needs `n ≥ 1` and affine terms, which
 `validateDescriptor` enforces. -/
 theorem gkrV_sound (hι : NodeEmb ι) (S : List F) (hS : S.Nodup) (pre0 : List F) (k0 : Nat)
     (more : List F) (hN : 1 ≤ (d.tables.getD ti ⟨"", 0, []⟩).logRows)
