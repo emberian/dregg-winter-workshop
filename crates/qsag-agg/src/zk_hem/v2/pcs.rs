@@ -2180,6 +2180,43 @@ pub(super) mod tests {
         }
     }
 
+    /// A committed Stage-0 fiber stores, at position `t`, the codeword at
+    /// `fiber_base(j) zeta^t` with `zeta = two_adic_generator(step_vars)`, the point sequence
+    /// `fold_fiber` folds; so the partner of position `t` is the evaluation at the antipode, and
+    /// folding a committed fiber is the reference fold of its evaluations.
+    #[test]
+    fn committed_fiber_position_t_is_the_evaluation_at_fiber_base_times_zeta_t() {
+        use crate::field::GoldilocksOps;
+        let mut rng = Rng(0xf1be_2a7e);
+        let lc = 16;
+        let sched = super::super::params::Profile::CshakeRateHalf400
+            .schedule(lc)
+            .unwrap();
+        let d0 = stage_dims(lc, &sched).unwrap()[0];
+        let coeffs: Vec<Goldilocks> = (0..1usize << lc).map(|_| rng.base()).collect();
+        let lifted: Vec<Fp5> = coeffs.iter().map(|&c| Fp5::from_base(c)).collect();
+        let code = encode_base(&coeffs, d0.log_domain);
+        let zeta = Goldilocks::two_adic_generator(d0.step_vars);
+        let chals: Vec<[Fp5; 3]> = (0..d0.step_vars)
+            .map(|_| [rng.fp5(), rng.fp5(), rng.fp5()])
+            .collect();
+        for j in [0, 1, d0.fibers / 3, d0.fibers - 1] {
+            let vals: Vec<Fp5> = fiber(&code, &d0, j)
+                .into_iter()
+                .map(Fp5::from_base)
+                .collect();
+            let mut point = d0.fiber_base(j);
+            for (t, &v) in vals.iter().enumerate() {
+                assert_eq!(v, eval_at_base(&lifted, point), "fiber {j}, position {t}");
+                point = point.const_mul(zeta);
+            }
+            assert_eq!(
+                fold_fiber(vals.clone(), d0.fiber_base(j), &chals),
+                reference_fold(&vals, d0.fiber_base(j), &chals, false)
+            );
+        }
+    }
+
     struct FixedCoins {
         rng: Rng,
         indices: Vec<usize>,

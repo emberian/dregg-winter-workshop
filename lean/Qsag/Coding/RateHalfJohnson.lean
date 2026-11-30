@@ -728,8 +728,9 @@ theorem check_rejects_mask_multiplicity_sixteen :
     ¬ (check { table 28 with maskM := 16 } = true) := by
   decide +kernel
 
-/-- An agreement at which the top-level Johnson denominator vanishes fails the entry check by
-    itself. -/
+/-- At fiber agreement `5931645` the top threshold `agreeAt s` is below the Johnson radius
+    (`agreeAt s ^ 2 < |D| · degAt s`), and the entry check rejects it by itself; `5931646` is the
+    first fiber agreement whose top threshold clears the radius. -/
 theorem entryOk_rejects_agreement_at_johnson_radius :
     ¬ (entryOk { table 28 with A := 5931645 } = true) := by
   decide +kernel
