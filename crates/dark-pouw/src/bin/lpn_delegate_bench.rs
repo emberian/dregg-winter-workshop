@@ -181,11 +181,11 @@ fn run_lpn(w: &IntWeight, s: &LpnSetup, x: &[i8], t: usize, st: &mut Stages) -> 
     st.add("offline_3custodians", ms(t0));
     st.add("offline_max_custodian", off_max);
     let t1 = Instant::now();
-    let xs = share_input(x, &SeedSource::OsEntropy);
+    let si = share_input(x, &SeedSource::OsEntropy);
     let mut msgs = Vec::new();
     let mut corr = Vec::new();
-    for (o, xc) in off.into_iter().zip(&xs) {
-        let (m, c) = o.mask(xc);
+    for (o, xc) in off.into_iter().zip(&si.shares) {
+        let (m, c) = o.mask(&si.call, xc);
         msgs.push(m);
         corr.push(c);
     }

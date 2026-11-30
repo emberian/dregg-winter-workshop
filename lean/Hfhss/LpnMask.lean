@@ -17,7 +17,7 @@ Results:
    pass the four-probe check, which is `legAccept p Xp W Y` per probe (`Y r = Xp (W r)` modulo `p`, the Rust
    `LpnSettleKey::settle`).
 3. `lpn_output_congr`: given the settled product, the share, mask, hint and correction relations, the output is
-   congruent to `X * W` modulo any `p`. `lpn_output_exact`: for `p = M31`, `|x| <= 127` and column `L1` norms of `W`
+   congruent to `X * W` modulo any `p`. `lpn_output_exact`: for `p = M31`, `|x| <= 128` and column `L1` norms of `W`
    at most `l1` with `2 * 128 * l1 < p` (the check in `LpnWeightHint::precompute`; `|x| <= 128` covers every `i8`),
    it equals `X * W`. Tooth: `tooth_centered_needs_bound` (an entry `>= p / 2` comes back wrong).
    `lpn_wrong_output_rare` composes the two: if any reconstructed entry differs from `X * W`, then the probe tuples
