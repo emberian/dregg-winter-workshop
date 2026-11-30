@@ -194,3 +194,23 @@ fn wiring_refuses_an_automaton_word_other_than_the_signed_body() {
     assert!(sys.envelope_accepts(&forged.body).unwrap());
     assert!(!sys.wiring_holds(&sys.checks(&stmt).unwrap(), &sys.table(&forged).unwrap()));
 }
+
+/// The committed table's composition, the count the cost model is made of: bits per coprocessor
+/// at both ends of the sample range. Run with `--nocapture` to print it.
+#[test]
+fn table_composition_by_coprocessor() {
+    for n in [16, 128] {
+        let sys = System::new(n).unwrap();
+        let mut by: std::collections::BTreeMap<String, u64> = Default::default();
+        for s in sys.layout().segments() {
+            let top = s.name.split('/').next().unwrap();
+            let key = if top.starts_with("sha") { "sha".to_string() } else { top.to_string() };
+            *by.entry(key).or_default() += 1u64 << s.vars;
+        }
+        let used: u64 = by.values().sum();
+        println!("N = {n}: table 2^{} bits, segments {used} bits: {by:?}", sys.layout().bit_vars());
+        assert!(used <= 1u64 << sys.layout().bit_vars());
+        // One XOR-AND segment per SHA-256 block of the 16 + 2N byte message.
+        assert_eq!(by["sha"], ((16 + 2 * n as u64 + 9).div_ceil(64)) << 15);
+    }
+}
