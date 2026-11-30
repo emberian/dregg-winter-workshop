@@ -152,7 +152,8 @@ Mathlib. Axioms: `propext`, `Classical.choice`, `Quot.sound`.
 
 All runs are on a 32-thread build box at `2c58630`, single-threaded (`DSIG_THREADS=1`), built with
 `-C target-cpu=native`, with peak RSS from `/usr/bin/time -v`. The box was shared (load average
-65 to 90 on 32 threads), so times are indicative. Sizes are exact. Each spine comparison uses
+65 to 90 on 32 threads), so times are indicative. Sizes are exact. A second run on a 24-thread
+box (load 15 to 50) gave identical sizes, with times within a factor of 1.6 of these. Each spine comparison uses
 the same statement, proved by `XorAndCo` + BinPcs (`BinTarget::Qrom128`). That spine is not
 zero-knowledge; VOLEitH is.
 
