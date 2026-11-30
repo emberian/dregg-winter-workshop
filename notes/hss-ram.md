@@ -42,7 +42,13 @@ the custodians (Doerner–shelat level by level, the access's `H` supplying comm
 receiving nothing during generation); `scan::TrustedDealer` is an ideal functionality kept for tests and
 benchmarks. Against a malicious custodian only the stored state is checked: the replica check (commit-then-reveal
 coin, then a 2x32-bit `Fp61` sketch per shared component) catches a custodian whose copy diverged, for example by a
-wrong write increment. Not covered: a malicious custodian changing its own read share, opened contributions or DKG
+wrong write increment. The point's shares are uniform over `Z_{2^64}` and the DPF point is their sum mod `2^n`, so every opened shift
+`i - r` is uniform over the ring (with `r < 2^n` its high bits revealed whether `i >= r`; fixed, with a test that
+reads the opened words from each custodian's view). In the dealer-free path `H` receives a share from a pairwise
+zero sharing with `B`, because the masked opening tells each custodian the next one's mask share. A failed
+operation aborts the session at every custodian (abort markers, then every later operation is refused), so no
+retry reuses masks or pads.
+Not covered: a malicious custodian changing its own read share, opened contributions or DKG
 messages (the read output is not authenticated, a malicious `H` can make DKG keys wrong).
 
 ### Costs per access (exact, from the code)
