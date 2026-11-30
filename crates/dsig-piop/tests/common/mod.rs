@@ -175,3 +175,60 @@ pub fn box_dia_witness<'d>(
     set(&mut w, "edge", "dst_p", &pad(edges.iter().map(|e| BOX_P[e.1 as usize]).collect()));
     w
 }
+
+fn char_code(c: char) -> u64 {
+    match c {
+        '{' => 1,
+        '}' => 2,
+        '[' => 3,
+        ']' => 4,
+        '"' => 5,
+        '\\' => 6,
+        ',' => 8,
+        ':' => 9,
+        c if c.is_ascii_digit() => 10,
+        c if c.is_ascii_alphabetic() => 7,
+        c => panic!("no code for {c:?}"),
+    }
+}
+
+/// A `detvpa_json` witness for the 32-character document `text` with `redacted` hidden.
+pub fn detvpa_witness<'d>(desc: &'d PiopDescriptor, text: &str, redacted: core::ops::Range<usize>) -> Witness<'d> {
+    let delta: Vec<Vec<u64>> =
+        ["st", "ch", "red", "nxt", "call", "ret", "ssym"].iter().map(|c| fixed(desc, "delta", c)).collect();
+    let find = |st: u64, ch: u64, red: u64| (0..64).find(|&k| delta[0][k] == st && delta[1][k] == ch && delta[2][k] == red).unwrap();
+    let mut ch: Vec<u64> = text.chars().map(char_code).collect();
+    ch.resize(32, 0);
+    let red: Vec<u64> = (0..32).map(|i| redacted.contains(&i) as u64).collect();
+    let mut cols = vec![vec![0u64; 32]; 6];
+    let (mut mate, mut m_delta, mut m_range) = (vec![0u64; 32], vec![0u64; 64], vec![0u64; 32]);
+    let (mut st, mut depth, mut stack) = (0u64, 0u64, Vec::new());
+    for i in 0..32 {
+        let k = find(st, ch[i], red[i]);
+        m_delta[k] += 1;
+        let (nxt, call, ret, ssym) = (delta[3][k], delta[4][k], delta[5][k], delta[6][k]);
+        for (c, v) in [st, depth, nxt, call, ret, ssym].into_iter().enumerate() {
+            cols[c][i] = v;
+        }
+        if call == 1 {
+            stack.push(i as u64);
+        }
+        if ret == 1 {
+            mate[i] = stack.pop().unwrap();
+            m_range[i - mate[i] as usize - 1] += 1;
+        }
+        depth = depth + call - ret;
+        st = nxt;
+    }
+    let mut w = Witness::new(desc);
+    set(&mut w, "tok", "ch", &ch);
+    set(&mut w, "tok", "red", &red);
+    set(&mut w, "tok", "pub_ch", &(0..32).map(|i| if red[i] == 1 { 0 } else { ch[i] }).collect::<Vec<_>>());
+    for (name, col) in ["st", "depth", "nxt", "call", "ret", "ssym"].iter().zip(&cols) {
+        set(&mut w, "tok", name, col);
+    }
+    set(&mut w, "tok", "mate", &mate);
+    set(&mut w, "delta", "m", &m_delta);
+    set(&mut w, "range", "m", &m_range);
+    w
+}
