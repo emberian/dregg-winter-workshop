@@ -18,8 +18,10 @@ Results:
    `LpnSettleKey::settle`).
 3. `lpn_output_congr`: given the settled product, the share, mask, hint and correction relations, the output is
    congruent to `X * W` modulo any `p`. `lpn_output_exact`: for `p = M31`, `|x| <= 127` and column `L1` norms of `W`
-   at most `l1` with `2 * 127 * l1 < p` (the check in `LpnWeightHint::precompute`), it equals `X * W`.
-   Tooth: `tooth_centered_needs_bound` (an entry `>= p / 2` comes back wrong).
+   at most `l1` with `2 * 128 * l1 < p` (the check in `LpnWeightHint::precompute`; `|x| <= 128` covers every `i8`),
+   it equals `X * W`. Tooth: `tooth_centered_needs_bound` (an entry `>= p / 2` comes back wrong).
+   `lpn_wrong_output_rare` composes the two: if any reconstructed entry differs from `X * W`, then the probe tuples
+   that accept number at most `p^(4N) / p^4`.
 4. `deployed_dual_ok`: the deployed `(K, n1, t)` satisfy `prod_{i <= n1} (K - t - i) * 2^130 <= prod_{i <= n1} (K - i)`,
    and `t - 1` does not (`deployed_t_minimal`), as `LpnParams::deployed` and `spikes/lpn_mask_estimate.py` compute.
    The left-hand ratio is the probability that an exact-weight-`t` error misses a fixed `(n1 + 1)`-set
@@ -29,9 +31,8 @@ Results:
 The pseudorandomness of the masks (decisional LPN) is an assumption and is not stated here.
 -/
 
-namespace Hfhss.LpnMask
+namespace Hfhss.DarkPouw.LpnMask
 
-open Hfhss.DarkPouw
 open Hfhss.DarkPouw.Settlement
 
 /-! ## 1. `M31` is prime -/
@@ -182,18 +183,18 @@ theorem ringSum_le_nat : ∀ (k : Nat) (f g : Fin k → Nat), (∀ t, f t ≤ g 
     rw [ringSum_succ, ringSum_succ]
     exact Nat.add_le_add (h _) (ringSum_le_nat k _ _ (fun t => h _))
 
-/-- `|(X W)_ij| <= 127 * l1` for `|x| <= 127` and column `L1` norms of `W` at most `l1`. -/
+/-- `|(X W)_ij| <= 128 * l1` for `|x| <= 128` and column `L1` norms of `W` at most `l1`. -/
 theorem xw_bound {T K N : Nat} (X : Mat Int T K) (W : Mat Int K N) (l1 : Nat)
-    (hx : ∀ i t, (X i t).natAbs ≤ 127) (hw : ∀ j, ringSum K (fun t => (W t j).natAbs) ≤ l1) (i : Fin T) (j : Fin N) :
-    ((X * W) i j).natAbs ≤ 127 * l1 := by
+    (hx : ∀ i t, (X i t).natAbs ≤ 128) (hw : ∀ j, ringSum K (fun t => (W t j).natAbs) ≤ l1) (i : Fin T) (j : Fin N) :
+    ((X * W) i j).natAbs ≤ 128 * l1 := by
   show (ringSum K (fun t => X i t * W t j)).natAbs ≤ _
   refine Nat.le_trans (natAbs_ringSum_le K _) ?_
-  refine Nat.le_trans (ringSum_le_nat K _ (fun t => 127 * (W t j).natAbs) (fun t => ?_)) ?_
+  refine Nat.le_trans (ringSum_le_nat K _ (fun t => 128 * (W t j).natAbs) (fun t => ?_)) ?_
   · rw [Int.natAbs_mul]; exact Nat.mul_le_mul_right _ (hx i t)
   · rw [← mul_ringSum]; exact Nat.mul_le_mul_left _ (hw j)
 
 /-- **`lpn_output_exact`**: under the hypotheses of `lpn_output_congr` with `p = M31`, `int8` inputs and the hint's
-    range check `2 * 127 * l1 < p`, every reconstructed entry is the integer `(X W)_ij`. -/
+    range check `2 * 128 * l1 < p`, every reconstructed entry is the integer `(X W)_ij`. -/
 theorem lpn_output_exact {T K N n1 : Nat} (X : Mat Int T K) (W : Mat Int K N) (Lt : Mat Int n1 K) (LtW : Mat Int n1 N)
     (X0 X1 X2 : Mat Int T K) (H0 H1 H2 : Mat Int T n1) (S0 S1 S2 : Mat Int T K)
     (Xp : Mat Int T K) (Y C0 C1 C2 : Mat Int T N) (l1 : Nat)
@@ -203,8 +204,8 @@ theorem lpn_output_exact {T K N n1 : Nat} (X : Mat Int T K) (W : Mat Int K N) (L
     (hC0 : MEq 2147483647 C0 (H0 * LtW + S0 * W)) (hC1 : MEq 2147483647 C1 (H1 * LtW + S1 * W))
     (hC2 : MEq 2147483647 C2 (H2 * LtW + S2 * W))
     (hX : MEq 2147483647 (X0 + X1 + X2) X)
-    (hx : ∀ i t, (X i t).natAbs ≤ 127) (hw : ∀ j, ringSum K (fun t => (W t j).natAbs) ≤ l1)
-    (hl1 : 2 * (127 * l1) < 2147483647) :
+    (hx : ∀ i t, (X i t).natAbs ≤ 128) (hw : ∀ j, ringSum K (fun t => (W t j).natAbs) ≤ l1)
+    (hl1 : 2 * (128 * l1) < 2147483647) :
     ∀ i j, centered 2147483647 (Y i j - C0 i j - C1 i j - C2 i j) = (X * W) i j := by
   intro i j
   apply centered_m31
@@ -214,6 +215,27 @@ theorem lpn_output_exact {T K N n1 : Nat} (X : Mat Int T K) (W : Mat Int K N) (L
     omega
 
 theorem m31_eq : (m31 : Int) = 2147483647 := by decide
+
+/-- **`lpn_wrong_output_rare`**: with every relation of `lpn_output_exact` except the settled product, a wrong
+    reconstructed entry forces some entry of `Y` to differ from `Xp W` modulo `M31`, so the four secret probes accept
+    for at most `M31^(4N) / M31^4` of the probe tuples. -/
+theorem lpn_wrong_output_rare {T K N n1 : Nat} (X : Mat Int T K) (W : Mat Int K N) (Lt : Mat Int n1 K)
+    (LtW : Mat Int n1 N) (X0 X1 X2 : Mat Int T K) (H0 H1 H2 : Mat Int T n1) (S0 S1 S2 : Mat Int T K)
+    (Xp : Mat Int T K) (Y C0 C1 C2 : Mat Int T N) (l1 : Nat)
+    (hXp : MEq 2147483647 Xp ((X0 + (H0 * Lt + S0)) + (X1 + (H1 * Lt + S1)) + (X2 + (H2 * Lt + S2))))
+    (hLtW : MEq 2147483647 LtW (Lt * W))
+    (hC0 : MEq 2147483647 C0 (H0 * LtW + S0 * W)) (hC1 : MEq 2147483647 C1 (H1 * LtW + S1 * W))
+    (hC2 : MEq 2147483647 C2 (H2 * LtW + S2 * W))
+    (hX : MEq 2147483647 (X0 + X1 + X2) X)
+    (hx : ∀ i t, (X i t).natAbs ≤ 128) (hw : ∀ j, ringSum K (fun t => (W t j).natAbs) ≤ l1)
+    (hl1 : 2 * (128 * l1) < 2147483647) (i : Fin T) (j : Fin N)
+    (hwrong : centered 2147483647 (Y i j - C0 i j - C1 i j - C2 i j) ≠ (X * W) i j) :
+    tupleCount m31 N 4 (allProbes (legAccept m31 Xp W Y) 4) * m31 ^ 4 ≤ m31 ^ (N * 4) := by
+  have hbad : ∃ i0 j0, ¬ (2147483647 : Int) ∣ Y i0 j0 - (Xp * W) i0 j0 :=
+    Classical.byContradiction (fun hne => hwrong (lpn_output_exact X W Lt LtW X0 X1 X2 H0 H1 H2 S0 S1 S2 Xp Y C0 C1 C2 l1
+      (fun i0 j0 => Classical.byContradiction (fun hd => hne ⟨i0, j0, hd⟩)) hXp hLtW hC0 hC1 hC2 hX hx hw hl1 i j))
+  obtain ⟨i0, j0, hd⟩ := hbad
+  exact lpn_settlement_sound Xp W Y i0 j0 (by rw [m31_eq]; exact hd)
 
 /-! ## 4. Deployed dual-distinguisher bound -/
 
@@ -239,4 +261,8 @@ theorem deployed_t_minimal :
     dualOk 5120 1024 386 130 = false ∧ dualOk 6144 1024 472 130 = false ∧ dualOk 17408 1024 1421 130 = false :=
   ⟨rfl, rfl, rfl⟩
 
-end Hfhss.LpnMask
+end Hfhss.DarkPouw.LpnMask
+
+#print axioms Hfhss.DarkPouw.LpnMask.lpn_wrong_output_rare
+#print axioms Hfhss.DarkPouw.LpnMask.deployed_dual_ok
+#print axioms Hfhss.DarkPouw.LpnMask.deployed_t_minimal

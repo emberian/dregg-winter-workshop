@@ -35,7 +35,13 @@
 //! ([`LpnParams::dual_log2`]). Over a large field any `n1 + 1` columns of `L^T` carry a dual codeword `v` with
 //! `L^T v = 0`, found by one elimination, and `v . (h L^T + s) = v . s` vanishes exactly when `s` misses the
 //! support of `v`: probability `C(K - n1 - 1, t) / C(K, t)` for exact-weight noise, against `1/p` for uniform
-//! rows. This is the binding constraint at every Bonsai `K`; Lee-Brickell information-set decoding, the best
+//! rows. One check costs `O(n1)` once `v` is known, and `v` can be reused on every row, so the attacker's budget is
+//! the total number of (row, dual vector) checks: seeing one more zero than a uniform stream would give needs about
+//! `2^130` of them, whatever their split between rows and vectors (lower-weight dual words do not exist for a random
+//! code over a large field, and heavier ones are less likely to miss the noise). A large public `L` shared by all
+//! rows does not change this count, since each row has its own `h` and `s`; it does let one elimination serve every
+//! row, which is why the bound is stated per check and not per row.
+//! This is the binding constraint at every Bonsai `K`; Lee-Brickell information-set decoding, the best
 //! attack the `CryptographicEstimators` `SDFqEstimator` finds over `F_{M31}`, costs more
 //! (`spikes/lpn_mask_estimate.py`). Both attacks are run at small sizes in the tests below, and their measured
 //! success rates match these formulas.
@@ -58,8 +64,8 @@ pub const N1: usize = 1024;
 pub const DUAL_BITS: f64 = 130.0;
 /// Secret Freivalds probes per settlement.
 pub const LPN_PROBES: usize = 4;
-/// Largest `|x|` of an input entry (`int8` activations).
-pub const X_ABS_MAX: u64 = 127;
+/// Largest `|x|` of an input entry: every `i8`, including `-128`.
+pub const X_ABS_MAX: u64 = 128;
 
 #[inline(always)]
 pub fn red31(x: u64) -> u64 {
@@ -107,8 +113,13 @@ impl LpnParams {
         let mut p = Self { k, n1: N1, t: 1 };
         while p.dual_log2() > -DUAL_BITS {
             p.t += 1;
+            assert!(p.n1 + 1 + p.t < k, "no t below K - n1 meets the dual bound at K = {k}");
         }
         p
+    }
+
+    fn check(&self) {
+        assert!(self.n1 >= 1 && self.t >= 1 && self.n1 + 1 + self.t < self.k, "bad LPN parameters {self:?}");
     }
 
     /// Unmask cost per output row relative to a `K`-deep product: `(n1 + t) / K`.
@@ -126,6 +137,7 @@ pub struct LpnPublic {
 
 impl LpnPublic {
     pub fn generate(params: LpnParams, seed: &Digest) -> Self {
+        params.check();
         let mut lt = vec![0i32; params.n1 * params.k];
         par_chunks_mut(&mut lt, params.k, |i, row| {
             let mut h = Ts::new(ds::KEYGEN);
@@ -154,6 +166,10 @@ pub enum LpnReject {
     Range,
     /// A Freivalds probe failed on row `row`.
     Probe { row: usize, probe: usize },
+    /// The messages are not one per custodian `0, 1, 2`.
+    Parties,
+    /// The settlement does not contain this correction's own message (another batch).
+    Batch,
 }
 
 /// `L^T W mod p` (`n1 x N`) for one weight.
@@ -169,7 +185,9 @@ impl LpnWeightHint {
         if pubm.params.k != k || w.w.iter().any(|&v| v == i8::MIN) {
             return Err(LpnReject::Shape);
         }
-        let bound = X_ABS_MAX * w.col_l1_max;
+        // Recomputed from the weight itself, not from the cached `IntWeight::col_l1_max`.
+        let col_l1_max = (0..n).map(|j| (0..k).map(|kk| w.w[kk * n + j].unsigned_abs() as u64).sum::<u64>()).max().unwrap_or(0);
+        let bound = X_ABS_MAX * col_l1_max;
         if 2 * bound >= P31 {
             return Err(LpnReject::OutputRange { bound });
         }
@@ -213,6 +231,7 @@ fn mul_h(h: &[u32], t_tok: usize, n1: usize, r: &[i32], n: usize) -> Vec<u64> {
 
 /// One row's sparse error: `t` distinct positions in `[0, K)` and values in `[1, p)`.
 fn sparse_row(st: &mut crate::xof::FieldStream, k: usize, t: usize, seen: &mut [bool]) -> Vec<(u32, u32)> {
+    assert!(t < k);
     let mut out = Vec::with_capacity(t);
     while out.len() < t {
         let pos = st.next_below(k as u64) as usize;
@@ -247,9 +266,17 @@ pub struct LpnOfflineShare {
     w_digest: Digest,
 }
 
+/// Custodian `party`'s message `x_c + M_c` of batch `batch` (row-major `T x K`).
+pub struct MaskedMsg {
+    pub party: usize,
+    pub batch: u64,
+    pub data: Vec<u32>,
+}
+
 /// The correction `C_c` left after the mask has been sent. Consumed by [`Self::unmask`].
 pub struct LpnCorrection {
     pub party: usize,
+    pub batch: u64,
     pub t_tok: usize,
     pub n: usize,
     corr: Vec<u32>,
@@ -258,8 +285,9 @@ pub struct LpnCorrection {
 
 impl LpnCustodian {
     pub fn new(party: usize, seeds: &SeedSource) -> Self {
+        assert!(party < 3);
         let mut l = b"lpn_mask/custodian/".to_vec();
-        l.push(party as u8);
+        l.extend_from_slice(&(party as u32).to_le_bytes());
         Self { party, own_seed: seeds.draw(&l), batches: BatchCounter::default() }
     }
 
@@ -321,18 +349,23 @@ impl LpnCustodian {
 
 impl LpnOfflineShare {
     /// Online step: the message `x_c + M_c` to the miner, and the correction kept for [`LpnCorrection::unmask`].
-    pub fn mask(self, x_share: &[u32]) -> (Vec<u32>, LpnCorrection) {
+    pub fn mask(self, x_share: &[u32]) -> (MaskedMsg, LpnCorrection) {
         assert_eq!(x_share.len(), self.t_tok * self.k);
-        let msg = x_share.iter().zip(&self.mask).map(|(&x, &m)| add31(x as u64, m as u64) as u32).collect();
-        (msg, LpnCorrection { party: self.party, t_tok: self.t_tok, n: self.n, corr: self.corr, w_digest: self.w_digest })
+        let data = x_share.iter().zip(&self.mask).map(|(&x, &m)| add31(x as u64, m as u64) as u32).collect();
+        (
+            MaskedMsg { party: self.party, batch: self.batch, data },
+            LpnCorrection { party: self.party, batch: self.batch, t_tok: self.t_tok, n: self.n, corr: self.corr, w_digest: self.w_digest },
+        )
     }
 }
 
-/// Additive shares mod `p` of an `int8` matrix: `x_1, x_2` from `seed`, `x_0 = X - x_1 - x_2`.
-pub fn share_input(x: &[i8], seed: &Digest) -> [Vec<u32>; 3] {
+/// Additive shares mod `p` of an `int8` matrix: `x_1, x_2` from a seed drawn here, `x_0 = X - x_1 - x_2`. Every
+/// call under [`SeedSource::OsEntropy`] draws a fresh seed; a fixed benchmark source repeats its shares.
+pub fn share_input(x: &[i8], seeds: &SeedSource) -> [Vec<u32>; 3] {
+    let seed = seeds.draw(b"lpn_mask/input_share_seed");
     let draw = |c: u32| -> Vec<u32> {
         let mut h = Ts::new(ds::NOISE);
-        h.absorb(seed).absorb(b"lpn_mask/input_share").absorb_u32(c);
+        h.absorb(&seed).absorb(b"lpn_mask/input_share").absorb_u32(c);
         let mut st = h.reader();
         (0..x.len()).map(|_| st.next_below(P31) as u32).collect()
     };
@@ -341,10 +374,11 @@ pub fn share_input(x: &[i8], seed: &Digest) -> [Vec<u32>; 3] {
     [x0, x1, x2]
 }
 
-/// Miner: `X' = sum_c msg_c` and `Y = X' W mod p` (one `i32 x i8 -> i64` GEMM; `K * 2^31 * 127 < 2^63`).
+/// Miner: `X' = sum_c msg_c` and `Y = X' W mod p` (one `i32 x i8 -> i64` GEMM; `K * 2^31 * 128 < 2^63`).
 pub fn miner_product(msgs: [&[u32]; 3], t_tok: usize, w: &IntWeight) -> Vec<u32> {
     let (k, n) = (w.k, w.n);
     assert!(msgs.iter().all(|m| m.len() == t_tok * k));
+    assert!((k as u128) * (P31 as u128) * 128 < 1u128 << 63);
     let mut at = vec![0i32; k * t_tok];
     for i in 0..t_tok {
         for kk in 0..k {
@@ -361,6 +395,8 @@ pub struct SettledLpn {
     pub t_tok: usize,
     pub n: usize,
     pub w_digest: Digest,
+    /// `batches[c]` is the batch of custodian `c`'s message this product was settled against.
+    pub batches: [u64; 3],
     y: Vec<u32>,
 }
 
@@ -378,8 +414,13 @@ impl LpnSettleKey {
         Self::generate_with_probes(w, seeds, LPN_PROBES)
     }
 
-    /// `probes = 0` is the weakened checker of the integrity tooth.
-    pub fn generate_with_probes(w: &IntWeight, seeds: &SeedSource, probes: usize) -> Self {
+    /// `probes = 0` is the weakened checker of the integrity tooth; not reachable outside tests.
+    #[cfg(test)]
+    fn generate_weakened(w: &IntWeight, seeds: &SeedSource, probes: usize) -> Self {
+        Self::generate_with_probes(w, seeds, probes)
+    }
+
+    fn generate_with_probes(w: &IntWeight, seeds: &SeedSource, probes: usize) -> Self {
         let (k, n) = (w.k, w.n);
         let seed = seeds.draw(b"lpn_mask/settle_probes");
         let r: Vec<Vec<u32>> = (0..probes)
@@ -400,9 +441,14 @@ impl LpnSettleKey {
     }
 
     /// Checks `Y r_l = X' (W r_l) mod p` for every row and probe, where `X'` is the sum of the custodians' own
-    /// messages (not a value the miner reports).
-    pub fn settle(&self, msgs: [&[u32]; 3], y: Vec<u32>, t_tok: usize) -> Result<SettledLpn, LpnReject> {
+    /// messages (not a value the miner reports), one from each custodian `0, 1, 2` in order.
+    pub fn settle(&self, masked: [&MaskedMsg; 3], y: Vec<u32>, t_tok: usize) -> Result<SettledLpn, LpnReject> {
         let (k, n) = (self.k, self.n);
+        if masked.iter().enumerate().any(|(c, m)| m.party != c) {
+            return Err(LpnReject::Parties);
+        }
+        let batches = [masked[0].batch, masked[1].batch, masked[2].batch];
+        let msgs = [&masked[0].data[..], &masked[1].data[..], &masked[2].data[..]];
         if y.len() != t_tok * n || msgs.iter().any(|m| m.len() != t_tok * k) {
             return Err(LpnReject::Shape);
         }
@@ -425,7 +471,7 @@ impl LpnSettleKey {
         if let Some((row, probe)) = bad.into_iter().enumerate().find_map(|(i, b)| b.map(|l| (i, l))) {
             return Err(LpnReject::Probe { row, probe });
         }
-        Ok(SettledLpn { t_tok, n, w_digest: self.w_digest, y })
+        Ok(SettledLpn { t_tok, n, w_digest: self.w_digest, batches, y })
     }
 }
 
@@ -437,6 +483,9 @@ impl LpnCorrection {
         }
         if s.w_digest != self.w_digest {
             return Err(LpnReject::Weight);
+        }
+        if s.batches[self.party] != self.batch {
+            return Err(LpnReject::Batch);
         }
         Ok(if self.party == 0 {
             s.y.iter().zip(&self.corr).map(|(&y, &c)| sub31(y as u64, c as u64) as u32).collect()
@@ -481,7 +530,7 @@ mod tests {
     }
 
     struct Run {
-        msgs: [Vec<u32>; 3],
+        msgs: [MaskedMsg; 3],
         y: Vec<u32>,
         corr: Vec<LpnCorrection>,
     }
@@ -491,16 +540,16 @@ mod tests {
         let hint = LpnWeightHint::precompute(&pubm, w).expect("in range");
         let cust: Vec<LpnCustodian> = (0..3).map(|c| LpnCustodian::new(c, seeds)).collect();
         let off: Vec<LpnOfflineShare> = cust.iter().map(|c| c.offline(&pubm, &hint, w, t_tok)).collect();
-        let xs = share_input(x, &seeds.draw(b"x"));
-        let mut msgs: Vec<Vec<u32>> = Vec::new();
+        let xs = share_input(x, seeds);
+        let mut msgs: Vec<MaskedMsg> = Vec::new();
         let mut corr = Vec::new();
         for (o, xc) in off.into_iter().zip(&xs) {
             let (m, c) = o.mask(xc);
             msgs.push(m);
             corr.push(c);
         }
-        let msgs: [Vec<u32>; 3] = msgs.try_into().unwrap();
-        let y = miner_product([&msgs[0], &msgs[1], &msgs[2]], t_tok, w);
+        let msgs: [MaskedMsg; 3] = msgs.try_into().ok().unwrap();
+        let y = miner_product([&msgs[0].data, &msgs[1].data, &msgs[2].data], t_tok, w);
         (pubm, Run { msgs, y, corr })
     }
 
@@ -517,7 +566,7 @@ mod tests {
         let s = key.settle([&r.msgs[0], &r.msgs[1], &r.msgs[2]], r.y.clone(), t_tok).expect("honest product settles");
         let shares: Vec<Vec<u32>> = r.corr.into_iter().map(|c| c.unmask(&s).unwrap()).collect();
         assert_eq!(reconstruct([&shares[0], &shares[1], &shares[2]]), exact_xw(&x, t_tok, &w));
-        let x_prime: Vec<u64> = (0..t_tok * k).map(|i| add31(add31(r.msgs[0][i] as u64, r.msgs[1][i] as u64), r.msgs[2][i] as u64)).collect();
+        let x_prime: Vec<u64> = (0..t_tok * k).map(|i| add31(add31(r.msgs[0].data[i] as u64, r.msgs[1].data[i] as u64), r.msgs[2].data[i] as u64)).collect();
         let same = x_prime.iter().zip(&x).filter(|(&a, &b)| a == red31_i64(b as i64)).count();
         assert!(same <= 2, "{same} entries of X' equal X");
     }
@@ -533,10 +582,10 @@ mod tests {
         let (_, r) = run(LpnParams { k, n1: 32, t: 24 }, &w, &x, t_tok, &seeds);
         let mut y = r.y.clone();
         y[n + 5] = add31(y[n + 5] as u64, 1) as u32;
-        let msgs = [&r.msgs[0][..], &r.msgs[1][..], &r.msgs[2][..]];
+        let msgs = [&r.msgs[0], &r.msgs[1], &r.msgs[2]];
         let real = LpnSettleKey::generate(&w, &seeds);
         assert!(matches!(real.settle(msgs, y.clone(), t_tok), Err(LpnReject::Probe { row: 1, .. })));
-        let weak = LpnSettleKey::generate_with_probes(&w, &seeds, 0);
+        let weak = LpnSettleKey::generate_weakened(&w, &seeds, 0);
         let s = weak.settle(msgs, y, t_tok).expect("no probes: accepts");
         let shares: Vec<Vec<u32>> = r.corr.into_iter().map(|c| c.unmask(&s).unwrap()).collect();
         let got = reconstruct([&shares[0], &shares[1], &shares[2]]);
@@ -554,15 +603,47 @@ mod tests {
         let x = toy_x(t_tok, k, 1);
         let seeds = SeedSource::FixedForBenchmark(b"lpn-weight");
         let (_, r) = run(LpnParams { k, n1: 32, t: 24 }, &w, &x, t_tok, &seeds);
-        let key2 = LpnSettleKey::generate_with_probes(&w2, &seeds, 0);
+        let key2 = LpnSettleKey::generate_weakened(&w2, &seeds, 0);
         let s2 = key2.settle([&r.msgs[0], &r.msgs[1], &r.msgs[2]], r.y.clone(), t_tok).unwrap();
         for c in r.corr {
             assert_eq!(c.unmask(&s2).err(), Some(LpnReject::Weight));
         }
-        let mut big = w.clone();
-        big.col_l1_max = (P31 / 2) / X_ABS_MAX + 1;
-        let pubm = LpnPublic::generate(LpnParams { k, n1: 32, t: 24 }, &[1u8; 32]);
+        // A column whose real L1 norm wraps (`2 * 128 * 66176 * 127 > p`) but whose cached `col_l1_max` claims 1:
+        // the hint recomputes the norm from the entries and refuses it.
+        let kb = 66176;
+        let big = IntWeight {
+            name: "wrap".into(), k: kb, n: 1, w: vec![127i8; kb], col_scale: vec![1.0], lq: 1,
+            col_l2sq_max: 1, wmax: 1, col_l1_max: 1, scale_rel_err_rms: 0.0,
+        };
+        let pubm = LpnPublic::generate(LpnParams { k: kb, n1: 4, t: 4 }, &[1u8; 32]);
         assert!(matches!(LpnWeightHint::precompute(&pubm, &big), Err(LpnReject::OutputRange { .. })));
+    }
+
+    /// Tooth (binding): a correction of batch 1 refuses the settlement of batch 0 (same shapes, same weight), which
+    /// would otherwise subtract the wrong `C` from the wrong `Y`.
+    #[test]
+    fn unmask_refuses_settlement_of_another_batch() {
+        let (k, n, t_tok) = (256, 32, 1);
+        let w = toy_weight(k, n, 8);
+        let x = toy_x(t_tok, k, 3);
+        let seeds = SeedSource::FixedForBenchmark(b"lpn-batch");
+        let pubm = LpnPublic::generate(LpnParams { k, n1: 32, t: 24 }, &[4u8; 32]);
+        let hint = LpnWeightHint::precompute(&pubm, &w).unwrap();
+        let key = LpnSettleKey::generate(&w, &seeds);
+        let cust: Vec<LpnCustodian> = (0..3).map(|c| LpnCustodian::new(c, &seeds)).collect();
+        let call = || {
+            let xs = share_input(&x, &seeds);
+            let (msgs, corr): (Vec<MaskedMsg>, Vec<LpnCorrection>) =
+                cust.iter().zip(&xs).map(|(c, xc)| c.offline(&pubm, &hint, &w, t_tok).mask(xc)).unzip();
+            let y = miner_product([&msgs[0].data, &msgs[1].data, &msgs[2].data], t_tok, &w);
+            (key.settle([&msgs[0], &msgs[1], &msgs[2]], y, t_tok).unwrap(), corr)
+        };
+        let (s0, _) = call();
+        let (s1, c1) = call();
+        assert_eq!((s0.batches, s1.batches), ([0, 0, 0], [1, 1, 1]));
+        for c in c1 {
+            assert_eq!(c.unmask(&s0).err(), Some(LpnReject::Batch));
+        }
     }
 
     /// Deployed `t` per Bonsai `K`, pinned to `spikes/lpn_mask_estimate.py` and `lean/Hfhss/LpnMask.lean`.
@@ -624,7 +705,7 @@ mod tests {
         let c = LpnCustodian::new(1, &SeedSource::FixedForBenchmark(seed));
         let off = c.offline(&pubm, &hint, &w, rows);
         let (msg, _) = off.mask(&vec![0u32; rows * params.k]); // known plaintext `X = 0`: the message is the mask
-        (pubm, msg.chunks(params.k).map(|r| r.iter().map(|&v| v as u64).collect()).collect())
+        (pubm, msg.data.chunks(params.k).map(|r| r.iter().map(|&v| v as u64).collect()).collect())
     }
 
     /// Prange on one mask row with known plaintext: pick `n1` columns, solve for `h`, accept when the residual has
@@ -680,7 +761,22 @@ mod tests {
         for &t in &[0usize, 6, 24] {
             let params = LpnParams { k: 128, n1: 8, t };
             let rows_n = 3000;
-            let (pubm, rows) = mask_rows(params, rows_n, b"lpn-dual");
+            // `t = 0` is the noise-free weakening, which `LpnParams` refuses: its rows `h L^T` are built here.
+            let (pubm, rows) = if t > 0 {
+                mask_rows(params, rows_n, b"lpn-dual")
+            } else {
+                let pubm = LpnPublic::generate(LpnParams { t: 6, ..params }, &[3u8; 32]);
+                let mut hs = Ts::new(ds::NOISE);
+                hs.absorb(b"lpn-dual-noise-free");
+                let mut st = hs.reader();
+                let rows = (0..rows_n)
+                    .map(|_| {
+                        let h: Vec<u64> = (0..params.n1).map(|_| st.next_below(P31)).collect();
+                        (0..params.k).map(|c| (0..params.n1).fold(0u64, |a, i| add31(a, red31(h[i] * pubm.lt()[i * params.k + c] as u64)))).collect()
+                    })
+                    .collect();
+                (pubm, rows)
+            };
             let (k, n1) = (params.k, params.n1);
             let lt = pubm.lt();
             // `v` on columns `0..=n1`: `v_{n1} = 1`, `L^T_{[:, 0..n1]} v_{0..n1} = -L^T_{[:, n1]}`.
@@ -702,14 +798,13 @@ mod tests {
             if t == 0 {
                 assert_eq!(hits, rows_n);
             }
+            // The same `v` on uniform rows: zero w.p. `1/p`, so no hits in 3000 rows.
+            let mut hu = Ts::new(ds::NOISE);
+            hu.absorb(b"lpn-dual-uniform").absorb_u32(t as u32);
+            let mut st = hu.reader();
+            let uniform_hits = (0..rows_n).filter(|_| dot(&(0..k).map(|_| st.next_below(P31)).collect::<Vec<_>>()) == 0).count();
+            assert_eq!(uniform_hits, 0);
         }
-        // Uniform rows: `v . u = 0` w.p. `1/p`.
-        let mut hu = Ts::new(ds::NOISE);
-        hu.absorb(b"lpn-dual-uniform");
-        let mut st = hu.reader();
-        let v: Vec<u64> = (0..9).map(|_| 1 + st.next_below(P31 - 1)).collect();
-        let hits = (0..3000).filter(|_| (0..9).fold(0u64, |acc, j| add31(acc, red31(v[j] * st.next_below(P31)))) == 0).count();
-        assert_eq!(hits, 0);
     }
 
     /// Masks of two batches of the same custodian differ, so equal inputs do not give equal messages.
@@ -723,6 +818,7 @@ mod tests {
         let x = vec![0u32; 256];
         let (m1, _) = c.offline(&pubm, &hint, &w, 1).mask(&x);
         let (m2, _) = c.offline(&pubm, &hint, &w, 1).mask(&x);
-        assert!(m1.iter().zip(&m2).filter(|(a, b)| a == b).count() <= 1);
+        assert_eq!((m1.batch, m2.batch), (0, 1));
+        assert!(m1.data.iter().zip(&m2.data).filter(|(a, b)| a == b).count() <= 1);
     }
 }
