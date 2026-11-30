@@ -7,6 +7,7 @@ import Dsig.Emit.GuardrailDescriptor
 import Dsig.ZkStripe.CallTree
 import Dsig.Emit.CertDescriptors
 import Dsig.Emit.NfaSpec
+import Dsig.Emit.DatalogDescriptor
 import Dsig.Emit.CertLpDescriptors
 import Dsig.Emit.RealCryptoDescriptors
 import Dsig.Emit.Aes128GcmDescriptor
@@ -39,6 +40,9 @@ Writes every Lean-emitted artifact under `WORKSPACE_ROOT/crates` (default: the r
   wiring verifier's teeth);
 * `dsig-certs/descriptors/<name>.dsig.cbor` for each of `Dsig.Emit.Certs.certEmittedDescriptors`
   and `Dsig.Emit.Certs.lpEmittedDescriptors`;
+* for each of `Dsig.Emit.Datalog.datalogFixtures`: `dsig-certs/descriptors/<name>.dsig.cbor` and
+  `dsig-certs/tests/kat/<name>.{dl,dlprog,kat.txt}` (the program, its manifest and the canonical
+  witness);
 * `dsig-realcrypto/descriptors/<name>.dsig.cbor` for each of
   `Dsig.Emit.RealCrypto.realCryptoEmittedDescriptors`,
   `Dsig.Emit.Aes128Gcm.aes128GcmEmittedDescriptors`, `Dsig.Emit.P256.p256EmittedDescriptors` and
@@ -51,6 +55,9 @@ Writes every Lean-emitted artifact under `WORKSPACE_ROOT/crates` (default: the r
   (`Dsig.Hypergraph.ModelEmit`), `tests/kat/model_kat.txt` and `tests/kat/step_kat.txt`.
 
 `dsig-emit nfa SPEC OUT` instead compiles one user NFA spec (see `Dsig.Emit.NfaSpec`).
+`dsig-emit datalog SPEC OUT` compiles one `.dl` program (see `Dsig.Emit.DatalogDescriptor`),
+writing the descriptor to `OUT` and the program manifest the Rust witness builder reads to
+`OUT.dlprog`.
 
 With `--check` nothing is written: the files on disk must be byte-identical to what would be
 emitted, otherwise the exit code is `1`. -/
@@ -162,6 +169,15 @@ private def allArtifacts (root : System.FilePath) :
     let (bytes, pin) ← descriptorArtifact name desc
     files := files ++ [(certs / "descriptors" / s!"{name}.dsig.cbor", bytes)]
     report := report ++ [s!"{name}\tcbor_bytes={bytes.size}\tcbor_pin={pin}"]
+  for (name, text, edb, goal) in Dsig.Emit.Datalog.datalogFixtures do
+    let spec ← Dsig.Emit.Datalog.parseDatalog text
+    let (bytes, pin) ← descriptorArtifact name (Dsig.Emit.Datalog.compileDatalogDescriptor spec.circuit)
+    let kat ← Dsig.Emit.Datalog.datalogKatLines spec.circuit edb goal
+    let kdir := certs / "tests" / "kat"
+    files := files ++ [(certs / "descriptors" / s!"{name}.dsig.cbor", bytes),
+      (kdir / s!"{name}.dl", text.toUTF8), (kdir / s!"{name}.dlprog", spec.manifest.toUTF8),
+      (kdir / s!"{name}.kat.txt", (Kat.renderLines kat).toUTF8)]
+    report := report ++ [s!"{name}	cbor_bytes={bytes.size}	cbor_pin={pin}"]
   let realcrypto := root / "crates" / "dsig-realcrypto"
   for (name, desc) in Dsig.Emit.RealCrypto.realCryptoEmittedDescriptors ++
       Dsig.Emit.Aes128Gcm.aes128GcmEmittedDescriptors ++ Dsig.Emit.P256.p256EmittedDescriptors ++
@@ -226,9 +242,30 @@ private def emitNfaSpec (spec out : System.FilePath) : IO UInt32 := do
       IO.println s!"{out}\tcbor_bytes={bytes.size}\tcbor_pin={pin}"
       return 0
 
+/-- `dsig-emit datalog SPEC OUT`: compile a `.dl` program (`Dsig.Emit.Datalog.parseDatalog`) with
+`compileDatalogDescriptor`, write the descriptor to `OUT` and its manifest to `OUT.dlprog`, and
+print the descriptor's size and pin. -/
+private def emitDatalogSpec (spec out : System.FilePath) : IO UInt32 := do
+  match Dsig.Emit.Datalog.parseDatalog (← IO.FS.readFile spec) with
+  | .error err =>
+    IO.eprintln s!"dsig-emit datalog: {spec}: {err}"
+    return 1
+  | .ok s =>
+    match descriptorArtifact "datalog_spec" (Dsig.Emit.Datalog.compileDatalogDescriptor s.circuit) with
+    | .error err =>
+      IO.eprintln s!"dsig-emit datalog: {err}"
+      return 1
+    | .ok (bytes, pin) =>
+      IO.FS.writeBinFile out bytes
+      IO.FS.writeFile (out.toString ++ ".dlprog") s.manifest
+      IO.println s!"{out}\tcbor_bytes={bytes.size}\tcbor_pin={pin}"
+      return 0
+
 def main (args : List String) : IO UInt32 := do
   if let "nfa" :: spec :: out :: _ := args then
     return ← emitNfaSpec spec out
+  if let "datalog" :: spec :: out :: _ := args then
+    return ← emitDatalogSpec spec out
   let check := args.contains "--check"
   let root ← resolveRoot (args.filter (· != "--check"))
   match allArtifacts root with

@@ -600,4 +600,45 @@ def pathCircuit : DatalogCircuit :=
   | .ok (p, w) => checkSatBool (compileDatalogDescriptor pathCircuit) p.toAssign w.toAssign
   | .error _ => false
 
+/-! ### Fixture: role-based access with role inheritance -/
+
+def rbacSpecText : String :=
+  "// a user may take an action if one of their roles, or a role it inherits, grants it\n" ++
+  ".decl role(user: number, role: number)\n.decl inherits(child: number, parent: number)\n" ++
+  ".decl grants(role: number, action: number)\n.decl has_role(user: number, role: number)\n" ++
+  ".decl allow(user: number, action: number)\n.circuit log_rows 4 log_range 5\n" ++
+  "has_role(u, r) :- role(u, r).\nhas_role(u, p) :- has_role(u, r), inherits(r, p).\n" ++
+  "allow(u, a) :- has_role(u, r), grants(r, a).\n"
+
+/-- `role(7, 1)`, `inherits(1, 2)`, `inherits(2, 3)`, `grants(3, 42)`, `grants(1, 5)`. -/
+def rbacEdb : List Fact := [(1, [7, 1]), (2, [1, 2]), (2, [2, 3]), (3, [3, 42]), (3, [1, 5])]
+/-- `allow(7, 42)`, through two inheritance steps. -/
+def rbacGoal : Fact := (5, [7, 42])
+
+#guard match parseDatalog rbacSpecText with
+  | .ok s => s.circuit.wf && (validateDescriptor (compileDatalogDescriptor s.circuit)).isOk &&
+      match buildDatalogWitness s.circuit rbacEdb rbacGoal with
+      | .ok (p, w) => checkSatBool (compileDatalogDescriptor s.circuit) p.toAssign w.toAssign
+      | .error _ => false
+  | .error _ => false
+
+/-! ### Emitted fixtures and their witness KATs
+
+`crates/dsig-certs/tests/kat/<name>.kat.txt` holds the instance and the canonical assignment:
+`edb <rel> <args>`, `goal <rel> <args>`, then `pub|wit <table> <column> <values>` for every public
+and committed column. The Rust builder must reproduce every line. -/
+
+def datalogFixtures : List (String × String × List Fact × Fact) :=
+  [("datalog_path", pathSpecText, pathEdb, pathGoal), ("datalog_rbac", rbacSpecText, rbacEdb, rbacGoal)]
+
+private def factLine (tag : String) (f : Fact) : String :=
+  " ".intercalate (tag :: toString f.1 :: f.2.map toString)
+
+private def columnLines (tag : String) (a : FinAssign) : List String :=
+  a.entries.map fun (t, c, vs) => " ".intercalate (tag :: t :: c :: vs.map fun v => toString v.val)
+
+def datalogKatLines (c : DatalogCircuit) (edb : List Fact) (goal : Fact) : Except String (List String) := do
+  let (p, w) ← buildDatalogWitness c edb goal
+  pure (edb.map (factLine "edb") ++ [factLine "goal" goal] ++ columnLines "pub" p ++ columnLines "wit" w)
+
 end Dsig.Emit.Datalog
