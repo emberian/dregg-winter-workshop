@@ -11,12 +11,15 @@ also the gate (below). Times are single-file wall clock; a parallel `lake build`
   kernel) and under a second in elaboration (`-Dprofiler=true`). The certificates were already plain
   `Bool` checkers over `Nat`/`Int` with fixed-point `log2` enclosures; the cost is how much one
   declaration asks the kernel to evaluate.
-* **Peak memory is the largest declaration plus what the file's earlier declarations leave
-  behind.** With one 5 GB declaration per row, that declaration was the whole story (`Planes1to4`,
-  eight rows, peaked below `Planes5`, two rows). Once no declaration exceeds about 1.6 GB, the residue
-  shows: every declaration of `Joint` checks alone in 1.2-1.5 GB, and the file of about 66 of them
-  peaked at 2.7 GB; `Planes1to4` (about 50, at larger block sizes) at 6.3 GB. Hence one file per row
-  and model (`Shipped/<group>/<row>_<model>.lean`), with `Shipped/<group>.lean` importing them.
+* **Peak memory is the largest declaration, plus every earlier one when elaboration is
+  asynchronous.** With one 5 GB declaration per row, that declaration was the whole story
+  (`Planes1to4`, eight rows, peaked below `Planes5`, two rows). Once no declaration exceeded about
+  1.8 GB, the residue showed: `planes1_quantum.lean`, eleven declarations each checking alone in
+  0.5-1.8 GB, peaked at 3.0 GB by default and with `-j1`, and at 1.9 GB with `Elab.async=false`, in the
+  same 68 s. Asynchronous elaboration keeps each checked declaration's data until the end of the
+  file. Every generated row file now sets `set_option Elab.async false`, and the generator writes one
+  file per row and model (`Shipped/<group>/<row>_<model>.lean`, imported by `Shipped/<group>.lean`),
+  which also lets `lake build` check them in parallel.
 * **The heavy declaration was the hybrid certificate**, one `decide +kernel` on `hybridOKFast` over
   every block: about 35 s and 5 GB for Planes5, more for the ring rows (more blocks, larger
   dimensions). The primal and dual scans (`allFrom`) took 5-7 s each.
