@@ -266,7 +266,8 @@ pub fn transpose(cols: &[&[u64]], lhat: usize) -> Vec<Gf> {
 /// length, and adding `x1` gives a `2^{-320 r}`-universal family that hides `x0` when `x1` is
 /// uniform (FAEST v1 Propositions 4 and 1). The consistency check's round needs `320 r`
 /// above `3 n_Delta` plus the target ([`crate::Params::check`]): FAEST v3 Corollary 10.27
-/// union-bounds over the triples of the at most `2^{n_Delta}` openings.
+/// union-bounds over the triples of the at most `2^{n_Delta}` openings (Lean:
+/// `VoleQsRbr.kos_round`).
 #[derive(Clone, Debug)]
 pub struct VoleHash {
     /// `alpha[j]`: row `j`'s key, one element per block of `x0`.
