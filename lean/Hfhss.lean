@@ -16,6 +16,7 @@ import Hfhss.ValidationLiftAndRounding
 import Hfhss.SettlementSoundness
 import Hfhss.ScalarOneHot
 import Hfhss.CompactMlweDistributions
+import Hfhss.WeightRandomizer
 import Hfhss.ConcreteSecurity.Audit
 import Hfhss.ConcreteSecurity.SamplerLink
 import Hfhss.ConcreteSecurity.Shipped.PrimalHybridRows

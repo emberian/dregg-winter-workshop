@@ -12,6 +12,7 @@ import Hfhss.ValidationLiftAndRounding
 import Hfhss.SettlementSoundness
 import Hfhss.ScalarOneHot
 import Hfhss.CompactMlweDistributions
+import Hfhss.WeightRandomizer
 
 /-!
 # Kernel Axiom Audit (`seL4` Verification Bar)
@@ -840,3 +841,33 @@ and zero custom `axiom` declarations.
 /-- info: 'Hfhss.ReceiverRerandomisation.mul_biadd_bihom' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms Hfhss.ReceiverRerandomisation.mul_biadd_bihom
+
+-- WeightRandomizer: W S is distributed like S for invertible W; GF(3) enumeration; teeth
+
+/-- info: 'Hfhss.DarkPouw.WeightRandomizer.randomizer_left_mul_bijection' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.WeightRandomizer.randomizer_left_mul_bijection
+
+/-- info: 'Hfhss.DarkPouw.WeightRandomizer.randomizer_preserves_units' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.WeightRandomizer.randomizer_preserves_units
+
+/-- info: 'Hfhss.DarkPouw.WeightRandomizer.mul2_eq_mat_mul' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.WeightRandomizer.mul2_eq_mat_mul
+
+/-- info: 'Hfhss.DarkPouw.WeightRandomizer.randomized_permutation_block_is_gatherable_no_more_often_than_random' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.WeightRandomizer.randomized_permutation_block_is_gatherable_no_more_often_than_random
+
+/-- info: 'Hfhss.DarkPouw.WeightRandomizer.tooth_unrandomized_permutation_is_gatherable' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.WeightRandomizer.tooth_unrandomized_permutation_is_gatherable
+
+/-- info: 'Hfhss.DarkPouw.WeightRandomizer.tooth_zero_block_not_rescued' depends on axioms: [Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.WeightRandomizer.tooth_zero_block_not_rescued
