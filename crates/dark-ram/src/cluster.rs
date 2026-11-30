@@ -52,7 +52,7 @@ impl Cluster {
     }
 
     /// Reconstruct the whole memory, checking every replica.
-    pub fn open_memory(&self) -> Result<Vec<u64>, crate::rss::ReplicaMismatch> {
+    pub fn open_memory_checked(&self) -> Result<Vec<u64>, crate::rss::ReplicaMismatch> {
         let s: [RssVec; 3] = std::array::from_fn(|j| RssVec { a: self.parties[j].ram.mem.a.clone(), b: self.parties[j].ram.mem.b.clone() });
         reconstruct(&s)
     }
@@ -108,22 +108,14 @@ impl Cluster {
         Ok([a?, b?, c?])
     }
 
-    /// Batched reads at plaintext indices (shared by the client), outputs reconstructed.
-    pub fn read_batch(&mut self, idx: &[u64]) -> Result<Vec<Vec<u64>>, RamError> {
-        let sh = self.share_words(idx);
-        let out = self.read_batch_shared(sh)?;
-        Ok((0..idx.len()).map(|i| reconstruct(&[out[0][i].clone(), out[1][i].clone(), out[2][i].clone()]).expect("read output replicas disagree")).collect())
-    }
-
-    /// Batched additive updates at plaintext indices.
-    pub fn add_batch(&mut self, idx: &[u64], delta: &[Vec<u64>]) -> Result<(), RamError> {
-        let ish = self.share_words(idx);
-        let dsh: Vec<[RssVec; 3]> = delta.iter().map(|d| self.share_vec(d)).collect();
-        let preps = self.deal(idx.len(), AccessKind::Modify);
+    /// Batched additive updates at shared indices.
+    pub fn add_batch_shared(&mut self, idx: [Vec<RssWord>; 3], delta: [Vec<RssVec>; 3]) -> Result<(), RamError> {
+        let preps = self.deal(idx[0].len(), AccessKind::Modify);
         let inputs: [(Vec<RssWord>, Vec<RssVec>, Vec<AccessPrep>); 3] = {
-            let mut ish = ish.into_iter();
+            let mut ish = idx.into_iter();
+            let mut d = delta.into_iter();
             let mut pr = preps.into_iter();
-            std::array::from_fn(|j| (ish.next().unwrap(), dsh.iter().map(|d| d[j].clone()).collect(), pr.next().unwrap()))
+            std::array::from_fn(|_| (ish.next().unwrap(), d.next().unwrap(), pr.next().unwrap()))
         };
         let [a, b, c] = self.run3(inputs, |p, ch, (ix, d, pr)| p.ram.add_batch(&mut p.ctx, ch, &ix, &d, &pr));
         a?;
@@ -145,13 +137,6 @@ impl Cluster {
         c
     }
 
-    /// Overwrite at a plaintext index with a plaintext value.
-    pub fn write(&mut self, idx: u64, val: &[u64]) -> Result<(), RamError> {
-        let i = self.share_words(&[idx]);
-        let v = self.share_vec(val);
-        self.write_shared([i[0][0], i[1][0], i[2][0]], v)
-    }
-
     /// Replica check run by the parties ([`DpfRam::check_replicas`]).
     pub fn check_replicas(&mut self) -> Result<(), RamError> {
         let salts: [[u8; 16]; 3] = std::array::from_fn(|_| (self.rnd() as u128 | (self.rnd() as u128) << 64).to_le_bytes());
@@ -159,5 +144,42 @@ impl Cluster {
         a?;
         b?;
         c
+    }
+}
+
+impl crate::RamBackend for Cluster {
+    fn n_bits(&self) -> usize {
+        self.n_bits
+    }
+    fn w(&self) -> usize {
+        self.w
+    }
+    fn load(&mut self, plain: &[u64]) {
+        Cluster::load(self, plain)
+    }
+    fn open_memory(&self) -> Result<Vec<u64>, RamError> {
+        self.open_memory_checked().map_err(|m| RamError::ReplicaMismatch { component: m.component })
+    }
+    fn share_words(&mut self, v: &[u64]) -> [Vec<RssWord>; 3] {
+        Cluster::share_words(self, v)
+    }
+    fn share_vec(&mut self, v: &[u64]) -> [RssVec; 3] {
+        Cluster::share_vec(self, v)
+    }
+    fn read_batch_shared(&mut self, idx: [Vec<RssWord>; 3]) -> Result<[Vec<RssVec>; 3], RamError> {
+        Cluster::read_batch_shared(self, idx)
+    }
+    fn add_batch_shared(&mut self, idx: [Vec<RssWord>; 3], delta: [Vec<RssVec>; 3]) -> Result<(), RamError> {
+        Cluster::add_batch_shared(self, idx, delta)
+    }
+    fn write_shared(&mut self, idx: [RssWord; 3], val: [RssVec; 3]) -> Result<(), RamError> {
+        Cluster::write_shared(self, idx, val)
+    }
+    fn cost(&self) -> crate::CostReport {
+        crate::CostReport {
+            online_bytes: std::array::from_fn(|j| self.parties[j].ctx.stats.sent_bytes),
+            rounds: self.parties[0].ctx.stats.rounds,
+            dealer_bytes: self.dealer_bytes,
+        }
     }
 }
