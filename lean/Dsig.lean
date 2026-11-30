@@ -4,6 +4,7 @@ import Dsig.Rewrite.InteractionNet
 import Dsig.Rewrite.DpoAndCanonRelay
 import Dsig.Coalgebra.BisimUpTo
 import Dsig.Automata.AdvancedZoo
+import Dsig.Automata.RegexNfa
 import Dsig.Kripke.ParityProgress
 import Dsig.Kripke.AtlAndTropical
 import Dsig.Piop.SparseSyndromeSketch
