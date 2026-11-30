@@ -877,7 +877,8 @@ pub fn mine_and_settle5_on(ct: &Mlwe5Ct, w: &IntWeight, w_planes: &[Vec<u8>], pa
     let tr = Instant::now();
     let wtree = WeightTree::commit(d.k, d.n, TILE_R5, &primes, w_planes);
     let reg_planes = w.residue_planes(&primes);
-    let registered = if reg_planes.as_slice() == w_planes { wtree.record.clone() } else { WeightTree::commit(d.k, d.n, TILE_R5, &primes, &reg_planes).record };
+    assert!(reg_planes.as_slice() == w_planes, "w_planes must be w.residue_planes: the randomizer is keyed by the registered root");
+    let registered = wtree.record.clone();
     let w_rand = wtree.randomized_planes(&primes);
     st.randomize_ms = tr.elapsed().as_secs_f64() * 1e3;
     let tc = Instant::now();

@@ -19,6 +19,8 @@ pub mod ds {
     pub const SEED: u8 = 0x17;
     /// Labelled fast ticket mode: NH universal compression of the sub-tile, then one `TurboSHAKE256` call.
     pub const TICKET_NH: u8 = 0x18;
+    /// Weight randomizer blocks `S_{t,j}` (`weight_binding::randomizer_block`).
+    pub const RANDOMIZER: u8 = 0x19;
 }
 
 /// 32 bytes from the operating system CSPRNG (`/dev/urandom`, `std` only).

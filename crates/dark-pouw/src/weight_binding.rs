@@ -6,8 +6,8 @@
 //! `M_{i,l,j} = E_{L,i} (E_{R,l} F_{L,l}) F_{R,j} = H_{i,l} F_{R,j}`, with a right factor `F_{R,j}` that does not depend
 //! on `l` (`cheater::solve_plane_stacked_cheater`). That miner skips the useful product and keeps an `r x N` right
 //! operand cache-resident; on skinny shapes its wall-clock ratio `c_eff` against the honest miner measured up to 1.64.
-//! With `B` the registered weight `W`, every tile is `A'_{i,l} W_{l,j} + (A'_{i,l} F_{L,l}) F_{R,j}`, whatever left
-//! operand the miner picks.
+//! With `B` the registered weight, every tile is `A'_{i,l} W~_{l,j} + (A'_{i,l} F_{L,l}) F_{R,j}`, with `W~ = W S` the
+//! randomized weight below, whatever left operand the miner picks.
 //!
 //! Binding only the winning strip is not enough on its own: on a tile whose block `W_{l,j}` is zero the stacked
 //! factorization is exact there, and a low-rank block makes the `X W` half cheap. So the proof opens the whole winning
@@ -17,7 +17,7 @@
 //! so a cheater could register its zero weight with an edited rank; `tooth_edited_rank_field_*` pins that.)
 //!
 //! The rank rule only excludes the shape the stacked factorization needs. By itself it does not bound the cost of
-//! `X W`: a structured block that passes it (a permutation, a diagonal with up to 8 zeros, `I + u v^T`, a banded matrix)
+//! `X W`: a structured block that passes it (a permutation, a diagonal, `I + u v^T`, a banded matrix)
 //! makes that product cheap for every miner of the weight
 //! (`permutation_block_weight_is_admissible_and_its_product_is_a_gather`). So the job does not mine `W` itself but the
 //! **randomized weight** `W~_t = W_t S_t`, with `S_t = diag_j(S_{t,j})` and every `S_{t,j}` a uniform-looking element of
@@ -49,10 +49,11 @@ pub struct RegisteredWeight {
     pub root: Digest,
 }
 
-/// Rank deficit the winning block `W_{l,j}` may have (real Bonsai 27B layer-0 blocks have rank `>= 127` of 128). It
-/// excludes zero blocks, where the stacked factorization is exact, and blocks of rank below `r - 8`; it is not a bound on
-/// the cost of a structured block that passes it (see the module doc).
-pub const RANK_SLACK: usize = 8;
+/// Rank deficit the winning block `W_{l,j}` may have. Real Bonsai 27B layer-0 blocks have rank `>= 127` of 128, so a
+/// deficit of 1 admits them. A block of rank `r - 1` keeps one dependent row through `W S` (right multiplication by an
+/// invertible `S` preserves the row space), so a miner saves at most that row: under `1 / r` of the block product.
+/// Zero blocks, where the stacked factorization is exact, and every block below rank `r - 1` are rejected.
+pub const RANK_SLACK: usize = 1;
 
 /// Rank of an `r x r` matrix (row-major bytes, reduced mod `p` first) over `GF(p)`.
 pub fn rank_mod_p(m: &[u8], r: usize, f: &Prime) -> usize {
@@ -93,7 +94,7 @@ const RANDOMIZER_LABEL: &[u8] = b"dpw/weight-randomizer/v1";
 /// registered root, the plane index `t` and the column tile `j`.
 pub fn randomizer_block(root: &Digest, t: usize, j: usize, f: &Prime, r: usize) -> Vec<u32> {
     for attempt in 0u32.. {
-        let mut h = crate::xof::Ts::new(crate::xof::ds::NOISE);
+        let mut h = crate::xof::Ts::new(crate::xof::ds::RANDOMIZER);
         h.absorb(RANDOMIZER_LABEL).absorb(root).absorb_u32(t as u32).absorb_u32(j as u32).absorb_u32(attempt);
         let mut st = h.reader();
         let blk: Vec<u32> = (0..r * r).map(|_| st.next_mod(f.p)).collect();
@@ -104,12 +105,15 @@ pub fn randomizer_block(root: &Digest, t: usize, j: usize, f: &Prime, r: usize) 
     unreachable!()
 }
 
-/// Inverse of an invertible `r x r` matrix over `GF(p)` (Gauss-Jordan).
-pub fn inverse_mod_p(m: &[u32], r: usize, f: &Prime) -> Vec<u32> {
+/// Inverse of an `r x r` matrix over `GF(p)` (Gauss-Jordan); `None` if it is singular or not `r x r`.
+pub fn inverse_mod_p(m: &[u32], r: usize, f: &Prime) -> Option<Vec<u32>> {
+    if m.len() != r * r {
+        return None;
+    }
     let mut a: Vec<u32> = m.iter().map(|&v| f.red(v)).collect();
     let mut inv: Vec<u32> = (0..r * r).map(|i| (i / r == i % r) as u32).collect();
     for col in 0..r {
-        let piv = (col..r).find(|&row| a[row * r + col] != 0).expect("singular matrix");
+        let piv = (col..r).find(|&row| a[row * r + col] != 0)?;
         for k in 0..r {
             a.swap(piv * r + k, col * r + k);
             inv.swap(piv * r + k, col * r + k);
@@ -129,7 +133,7 @@ pub fn inverse_mod_p(m: &[u32], r: usize, f: &Prime) -> Vec<u32> {
             }
         }
     }
-    inv
+    Some(inv)
 }
 
 /// `W~_t = W_t S_t` (`K x N` residues): each column tile `j` multiplied on the right by `S_{t,j}`. The job's right operand.
@@ -156,7 +160,8 @@ pub fn derandomize_product(c: &[u32], m: usize, n: usize, r: usize, f: &Prime, r
     let mut out = vec![0u32; m * n];
     let tiles = crate::par::par_map(n / r, |j| {
         let panel: Vec<u32> = (0..m).flat_map(|row| c[row * n + j * r..row * n + (j + 1) * r].iter().copied()).collect();
-        crate::pouw::matmul_mod(&panel, m, &inverse_mod_p(&randomizer_block(root, t, j, f, r), r, f), r, r, f)
+        let s_inv = inverse_mod_p(&randomizer_block(root, t, j, f, r), r, f).expect("randomizer_block returns an element of GL_r");
+        crate::pouw::matmul_mod(&panel, m, &s_inv, r, r, f)
     });
     for (j, tile) in tiles.iter().enumerate() {
         for row in 0..m {
@@ -308,7 +313,7 @@ mod tests {
         path: &[Digest],
     ) -> bool {
         let (t, l, j, sv) = (pf.t as usize, pf.l as usize, pf.j as usize, pf.sv as usize);
-        claimed_min_rank >= d.r - RANK_SLACK
+        claimed_min_rank >= d.r - 8 // the old RANK_SLACK
             && verify_winning_tile(h, d, primes, pf, DigestMode::TurboShake256, target)
             && merkle_verify(root, strip_leaf_hash(b'B', t, l, j, sv, &pf.b_strip), b_leaf_index(d.k, d.n, d.r, t, l, j, sv), path)
     }
@@ -336,8 +341,8 @@ mod tests {
     }
 
     /// The slack, on the winning block itself: an honest proof on block `(0, 0)` of a weight whose block `(0, 0)` has
-    /// rank `r - 9` is rejected, at rank `r - 8` it passes (literal deficits pin `RANK_SLACK = 8` in both directions). A
-    /// proof on full-rank block `(0, 1)` of the rank-`r - 9` weight passes: the check is per winning block.
+    /// rank `r - 2` is rejected, at rank `r - 1` it passes (literal deficits pin `RANK_SLACK = 1` in both directions). A
+    /// proof on full-rank block `(0, 1)` of the rank-`r - 2` weight passes: the check is per winning block.
     #[test]
     fn admissibility_gate_and_slack_pinned() {
         let (k, n, r) = (64usize, 64usize, 32usize);
@@ -346,7 +351,7 @@ mod tests {
         let mut rnd = lcg(0x1234, primes[0].p);
         let a = vec![(0..d.m * k).map(|_| rnd()).collect::<Vec<u8>>()];
         let base: Vec<u8> = (0..k * n).map(|_| rnd()).collect();
-        for (deficit, want) in [(9usize, false), (8usize, true)] {
+        for (deficit, want) in [(2usize, false), (1usize, true)] {
             // Block (0, 0): rows r - deficit .. r copy row 0, so its rank is r - deficit (row 0 nonzero, rest random).
             let mut w = base.clone();
             for row in r - deficit..r {
@@ -474,7 +479,8 @@ mod tests {
         let wtree = WeightTree::commit(k, n, r, &primes, &w);
         for (t, f) in primes.iter().enumerate() {
             let s = randomizer_block(&wtree.record.root, t, 1, f, r);
-            let si = inverse_mod_p(&s, r, f);
+            let si = inverse_mod_p(&s, r, f).unwrap();
+            assert!(inverse_mod_p(&[1, 0, 0, 0], 2, f).is_none(), "singular input is refused");
             let id = crate::pouw::matmul_mod(&s, r, &si, r, r, f);
             assert!(id.iter().enumerate().all(|(i, &v)| v == (i / r == i % r) as u32));
             let wt = randomize_plane(&w[t], k, n, r, f, &wtree.record.root, t);
