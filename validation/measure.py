@@ -532,9 +532,16 @@ def main():
     else:
         if wait_idle() is None:
             raise SystemExit(f"Measurement cores {MEAS} did not go idle; running there: {running_on(set(MEAS))[:20]}")
-        live, vstats = run_pinned([str(BINARY), "validate"], MEAS)
-        if vstats["contested"]:
-            raise SystemExit(f"validate ran contested {vstats}; not archiving it")
+        for attempt in range(5):
+            if wait_idle() is None:
+                raise SystemExit(f"Measurement cores {MEAS} did not go idle; running there: {running_on(set(MEAS))[:20]}")
+            live, vstats = run_pinned([str(BINARY), "validate"], MEAS)
+            if not vstats["contested"]:
+                break
+            print(f"Discarding contested validate {vstats}", flush=True)
+            time.sleep(10)
+        else:
+            raise SystemExit("validate: 5 contested runs in a row; not archiving it")
         live = dict(json.loads(live), isolation=vstats)
         result = dict(box=BOX, cpu=cpu, cpus=len(cpus), measurement_cpus=MEAS, isolation_self_test=isolation,
                       core_idle_min=CORE_IDLE_MIN, auto_idle_min=AUTO_IDLE_MIN, foreign_limits_cores=[FOREIGN_MEAN_MAX, FOREIGN_PEAK_MAX], holder_max_cores=HOLDER_MAX,
