@@ -229,22 +229,23 @@ at a reduced rounding gap, check the observed failure count against `sum_j |nois
 
 Scalar radix-2 Montgomery NTT from `hfhss-benches`, 61/62-bit limbs; `num-bigint` for Paillier. Per party.
 Box A = i9-12900 (Alder Lake, no AVX-512), one timing core, commit `d7b8b44`. box B = EPYC Milan (no AVX-512),
-8 timing cores (their SMT siblings were 5–80% busy with other jobs, so the box B rows are noisier), commit `d19d19d`.
+8 timing cores (their SMT siblings were 5–100% busy with other jobs, so the box B rows are noisier), commits `d19d19d` and
+`ce4e2a2` (the `2^13` rows).
 The floor is the exact count times this box's single-operation times (NTT, pointwise product, PRG word, rounding);
 additions, lifts and copies are not in it, which is the measured/floor excess.
 
 | operation | `N` | NTTs | floor (box A) | box A 1 thread | box B 1 thread | box B 8 threads, per item |
 |---|---|---|---|---|---|---|
 | HSS Mult | `2^12` | 8 | 0.69 ms | 0.64 ms | 1.00 ms | 0.32 ms |
-| HSS Mult | `2^13` | 8 | 1.25 ms | 1.39 ms | | |
+| HSS Mult | `2^13` | 8 | 1.25 ms | 1.39 ms | 2.14 ms | 0.58 ms |
 | HSS Mult | `2^14` | 8 | 2.59 ms | 2.93 ms | 4.58 ms | 1.04 ms |
 | privacy-free AND2, `E` | `2^12` | 9 | 0.76 ms | 0.79 ms | 1.38 ms | 0.27 ms |
-| privacy-free AND2, `E` | `2^13` | 9 | 1.36 ms | 1.71 ms | | |
+| privacy-free AND2, `E` | `2^13` | 9 | 1.36 ms | 1.71 ms | 2.74 ms | 0.43 ms |
 | privacy-free AND2, `E` | `2^14` | 9 | 2.83 ms | 3.36 ms | 6.40 ms | 1.04 ms |
 | privacy-free 4-input gate, `E` | `2^14` | 57 | 20.2 ms | 25.3 ms | 35.5 ms | 6.9 ms |
 | PRF mask inside HSS (5 Mults) | `2^13` | 40 | 6.26 ms | 7.15 ms | | |
 | private AND2, `E` | `2^12` | 209 | 18.1 ms | 17.6 ms | 28.6 ms | 5.5 ms |
-| private AND2, `E` | `2^13` | 209 | 32.6 ms | 37.4 ms | | |
+| private AND2, `E` | `2^13` | 209 | 32.6 ms | 37.4 ms | 57.5 ms | 9.2 ms |
 | private AND2, `E` | `2^14` | 209 | 67.5 ms | 79.0 ms | 118 ms | 21.1 ms |
 | Paillier Mult, `E` | `|N|=2048` | 4 modexp | 114 ms | 114 ms | 211 ms | 48.8 ms |
 | Paillier Mult, key holder (CRT) | `|N|=2048` | 8 half modexp | 21.7 ms | 21.8 ms | 38.8 ms | 9.7 ms |
