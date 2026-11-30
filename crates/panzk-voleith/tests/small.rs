@@ -214,6 +214,9 @@ fn malformed_instances_are_refused() {
     assert_eq!(panzk_voleith::Shape::new(&twice, &p).err(), Some(VoleError::Fixed));
     let past = Instance { circuit: &c, fixed: vec![], claims: vec![(Lin { c: false, ws: vec![9] }, true)] };
     assert_eq!(panzk_voleith::Shape::new(&past, &p).err(), Some(VoleError::Claim));
+    // One tree of depth 16 is a 2^16 key space; it needs w_grind = 112, which is refused.
+    let weak = Params { name: "weak", k: vec![16], w_grind: 112 };
+    assert_eq!(panzk_voleith::Shape::new(&Instance { circuit: &c, fixed: vec![], claims: vec![] }, &weak).err(), Some(VoleError::Params));
     let short = Params { name: "short", k: vec![8; 15], w_grind: 7 };
     assert_eq!(panzk_voleith::Shape::new(&Instance { circuit: &c, fixed: vec![], claims: vec![] }, &short).err(), Some(VoleError::Params));
 }

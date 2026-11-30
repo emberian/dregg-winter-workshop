@@ -35,7 +35,7 @@ whose bound is argued in its docstring) are the named hypotheses below this file
   cancel the defects, gives an assignment satisfying every row and every claim.
 * `voleqs_sha256`: for `shaCircuit` with `H_in` fixed and the 256 output forms claimed equal to
   `digest`, the same gives `digest = sha256Compress hin m` for the block `m` the prover
-  committed, by `sha256_xorand_sound`.
+  committed (`blockOf` of the extracted assignment), by `sha256_xorand_sound`.
 
 Read with the probabilities of the protocol: the prover's messages up to `A~, B~` are fixed
 before `Δ`; if the extracted assignment fails a row or claim, then except with probability
@@ -535,7 +535,8 @@ theorem blockOf_bit (w : Nat → Bool) (i : Nat) (hi : i < 16) (j : Nat) (hj : j
 `bit · Δ`) and the claims containing, for every output form, the corresponding bit of
 `digest`. An accepting run at three distinct keys, correlated on the non-derived wires, with a
 batching vector that does not cancel a nonzero defect, means `digest` is the compression of
-`hin` and the block the prover committed. -/
+`hin` and the block the commitment holds: the bits of the extracted assignment on wires
+`256 .. 767`. -/
 theorem voleqs_sha256 (hord : Ordered shaCircuit.inputs shaCircuit.rows) (hin digest : Vector UInt32 8)
     (claims : List (Lin × Bool))
     (hclaims : ∀ (i : Nat) (_ : i < 8) (j : Nat) (hj : j < 32),
@@ -548,7 +549,7 @@ theorem voleqs_sha256 (hord : Ordered shaCircuit.inputs shaCircuit.rows) (hin di
     (hacc : ∀ Δ ∈ [x, y, z], Accepts (keys Δ shaCircuit.rows (q0 Δ)) (qstar Δ) Δ χ (constraints shaCircuit claims) at' bt)
     (hχ : (∀ k ∈ constraints shaCircuit claims, k.defect (bits shaCircuit.rows w0) = false) ∨
       bsum χ (fun k => bit (k.defect (bits shaCircuit.rows w0))) 0 (constraints shaCircuit claims) ≠ 0) :
-    ∃ m : Vector UInt32 16, digest = sha256Compress hin m := by
+    digest = sha256Compress hin (blockOf (bits shaCircuit.rows w0)) := by
   obtain ⟨hsat, hcl⟩ := voleqs_sound shaCircuit hord claims q0 v0 w0 qstar vstar ustar hcorr hstar χ at' bt x y z
     hxy hxz hyz hacc hχ
   let w := bits shaCircuit.rows w0
@@ -576,7 +577,6 @@ theorem voleqs_sha256 (hord : Ordered shaCircuit.inputs shaCircuit.rows) (hin di
       (by have := hcorr y _ hnd; unfold Corr at this; rw [← this, hfix y i hi j hj]; grind)
     rw [show w (32 * i + j) = w0 (32 * i + j) from bits_frame _ _ _ hnd]
     exact hb.1
-  refine ⟨blockOf w, ?_⟩
   have hsha := sha256_xorand_sound w hsat hin (blockOf w) hH
     (fun i hi j hj => blockOf_bit w i hi j hj)
   apply Vector.ext
