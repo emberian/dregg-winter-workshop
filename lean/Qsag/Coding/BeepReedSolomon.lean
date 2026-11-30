@@ -23,7 +23,7 @@ univariate evader of Bloemen–Garreta (ePrint `2026/2930`) Definition 2.4.
   DEEP-MCA-bad, and `(e + 1) / |F| ≤ 2^-T`.
 * `checkWhirDeepListWitness_sound`: the stage checker gives that statement at every fold level
   and the exact distinct-fiber query bound.
-* `deepList_rate_half_certified` and the teeth: the rate-1/2 table and three single-parameter
+* `deepList_rate_half_certified` and the rejected mutations: the rate-1/2 table and three single-parameter
   mutations (agreement at the Johnson radius, four evader points, one query fewer) that the
   checker rejects.
 
@@ -458,7 +458,7 @@ theorem checkWhirDeepListWitness_sound [DecidableEq F] (w : WhirDeepListWitness)
     rw [affineDistinctTuples_length w.queries hU, hUlen]
     exact Nat.lt_of_le_of_lt (Nat.mul_le_mul_right _ hle) hquery
 
-/-! ## The rate-1/2 table and its teeth -/
+/-! ## The rate-1/2 table and the mutations it rejects -/
 
 /-- `|F_{p^5}|` for the Goldilocks prime `p = 2^64 - 2^32 + 1`. -/
 @[expose] def quinticGoldilocksOrder : Nat := (2 ^ 64 - 2 ^ 32 + 1) ^ 5
@@ -492,21 +492,21 @@ theorem deepList_rate_half_certified :
       true := by
   decide +kernel
 
-/-- Tooth: the `2^20` witness with the agreement lowered by one sits at the Johnson radius
+/-- The `2^20` witness with the agreement lowered by one sits at the Johnson radius
     (`(A - 1)^2 ≤ n d` on the first fold level) and is rejected. -/
-theorem deepList_tooth_johnson_radius :
+theorem deepList_check_rejects_agreement_at_johnson_radius :
     ¬ (checkWhirDeepListWitness { rateHalfDeepListWitness 20 with A := 46342 }
       quinticGoldilocksOrder = true) := by
   decide +kernel
 
-/-- Tooth: four evader points do not make the DEEP round meet `2^-267`. -/
-theorem deepList_tooth_four_points :
+/-- Four evader points do not make the DEEP round meet `2^-267`. -/
+theorem deepList_check_rejects_four_evader_points :
     ¬ (checkWhirDeepListWitness { rateHalfDeepListWitness 20 with m := 4 }
       quinticGoldilocksOrder = true) := by
   decide +kernel
 
-/-- Tooth: one query fewer misses the exact distinct-fiber bound. -/
-theorem deepList_tooth_one_query_fewer :
+/-- One query fewer misses the exact distinct-fiber bound. -/
+theorem deepList_check_rejects_one_query_fewer :
     ¬ (checkWhirDeepListWitness { rateHalfDeepListWitness 20 with queries := 531 }
       quinticGoldilocksOrder = true) := by
   decide +kernel
@@ -617,9 +617,9 @@ theorem rs_ood_pins_list [DecidableEq F] (Fs : List F) (hFs : ∀ x : F, x ∈ F
 #verify_constructive Qsag.Beep.beep_rs_deepList_level
 #verify_constructive Qsag.Beep.checkWhirDeepListWitness_sound
 #verify_constructive Qsag.Beep.deepList_rate_half_certified
-#tooth_pair Qsag.Beep.deepList_rate_half_certified vs Qsag.Beep.deepList_tooth_johnson_radius
-#tooth_pair Qsag.Beep.deepList_rate_half_certified vs Qsag.Beep.deepList_tooth_four_points
-#tooth_pair Qsag.Beep.deepList_rate_half_certified vs Qsag.Beep.deepList_tooth_one_query_fewer
+#tooth_pair Qsag.Beep.deepList_rate_half_certified vs Qsag.Beep.deepList_check_rejects_agreement_at_johnson_radius
+#tooth_pair Qsag.Beep.deepList_rate_half_certified vs Qsag.Beep.deepList_check_rejects_four_evader_points
+#tooth_pair Qsag.Beep.deepList_rate_half_certified vs Qsag.Beep.deepList_check_rejects_one_query_fewer
 
 end Beep
 end Qsag

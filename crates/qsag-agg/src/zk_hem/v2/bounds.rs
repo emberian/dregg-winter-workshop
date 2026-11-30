@@ -1267,7 +1267,7 @@ mod tests {
             assert_eq!((st.query_agreement, st.queries), (a, q), "log_cells = {lc}");
             assert!(q < 644);
         }
-        // The three teeth of `Qsag.Beep.deepList_tooth_*` at 2^20 cells.
+        // The three mutations `Qsag.Beep.deepList_check_rejects_*` rejects, at 2^20 cells.
         let (s, fibers) = (5usize, 65_536u128);
         let (a, q) = LEAN_RATE_HALF_DEEP_LIST[20 - MIN_LOG_CELLS];
         assert!(deep_list_levels_ok(2, s, fibers, a, 5));
@@ -1353,11 +1353,11 @@ mod tests {
     /// An adversary between the two radii. A codeword with `n/4 - 1` corrupted fibers lies just
     /// outside the unique-decoding ball that tags 18-19 used to charge, so that analysis needs
     /// its acceptance below `2^-266`. At the Johnson budget it is accepted more often. It lies
-    /// inside the Johnson list at the certified agreement, where the extractor receives it with
+    /// inside the Johnson list at the certified top-domain threshold, where the extractor receives it with
     /// the list and the out-of-domain points pin it (`Qsag.RateHalfJohnson.check_entry_list`), so
     /// the new bound covers it.
     #[test]
-    fn tooth_word_between_radii_breaks_unique_analysis_at_johnson_budget() {
+    fn word_between_radii_passes_queries_the_unique_analysis_cannot_charge() {
         for i in 0..=(MAX_LOG_CELLS - MIN_LOG_CELLS) {
             let lc = MIN_LOG_CELLS + i;
             let s = Profile::CshakeRateHalf400.schedule(lc).unwrap().stages[0].step_vars;
@@ -1375,8 +1375,16 @@ mod tests {
                 RATE_HALF_UNIQUE_DECODING_QUERIES,
                 RATE_HALF_TARGET_BITS
             ));
-            // It is inside the certified Johnson list.
-            assert!(adversary >= a);
+            // `n/4 - 1` corrupted fibers.
+            assert_eq!(n - adversary, n / 4 - 1);
+            // It is inside the certified Johnson list, which `check_entry_list` defines on the
+            // `n 2^s`-point top domain at threshold `agreeAt s = 2^s (A - 2) + 2` and degree
+            // `degAt s = (n/2 + 3) 2^s - 1`: the codeword agrees with the word on every point of
+            // the uncorrupted fibers, and its degree `N + 1 = n 2^s / 2 + 1` is within `degAt s`.
+            let top_agree = (a - 2) * (1u128 << s) + 2;
+            let top_deg = (n / 2 + 3) * (1u128 << s) - 1;
+            assert!(adversary * (1u128 << s) >= top_agree, "lc = {lc}");
+            assert!((n << s) / 2 < top_deg);
         }
     }
 
