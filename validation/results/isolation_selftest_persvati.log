@@ -1,0 +1,189 @@
+# validation/measure.py isolation self-test on persvati (AMD Ryzen AI 9 HX PRO 370, 24 threads), two runs.
+# Run 1 at ee274ca: fixed-work timing of nice-15 load (same threads vs SMT siblings); the self-test failed by design
+#   because that version still excluded niced load on SMT siblings.
+# Run 2 at d0af4f4: SMT-aware harness; the sibling placement must be refused. The self-test failed on the
+#   'outside' trial: displaced load from another project's unpinned nice-15 job landed on watched siblings.
+# Local paths are replaced by <pool>.
+
+===== run 1 (ee274ca) =====
+== start 2026-11-30T07:56:40Z commit ee274ca
+ 02:56:40 up 6 days,  2:00,  2 users,  load average: 2.39, 3.64, 3.44
+Architecture:                            x86_64
+CPU op-mode(s):                          32-bit, 64-bit
+Address sizes:                           48 bits physical, 48 bits virtual
+Byte Order:                              Little Endian
+CPU(s):                                  24
+On-line CPU(s) list:                     0-23
+Vendor ID:                               AuthenticAMD
+Model name:                              AMD Ryzen AI 9 HX PRO 370 w/ Radeon 890M
+CPU family:                              26
+Model:                                   36
+Thread(s) per core:                      2
+Core(s) per socket:                      12
+Socket(s):                               1
+Stepping:                                0
+Frequency boost:                         enabled
+CPU(s) scaling MHz:                      55%
+CPU max MHz:                             5157.8950
+CPU min MHz:                             605.2640
+BogoMIPS:                                3992.68
+Flags:                                   fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ht syscall nx mmxext fxsr_opt pdpe1gb rdtscp lm constant_tsc rep_good amd_lbr_v2 nopl xtopology nonstop_tsc cpuid extd_apicid aperfmperf rapl pni pclmulqdq monitor ssse3 fma cx16 sse4_1 sse4_2 movbe popcnt aes xsave avx f16c rdrand lahf_lm cmp_legacy svm extapic cr8_legacy abm sse4a misalignsse 3dnowprefetch osvw ibs skinit wdt tce topoext perfctr_core perfctr_nb bpext perfctr_llc mwaitx cpuid_fault cpb cat_l3 cdp_l3 hw_pstate ssbd mba perfmon_v2 ibrs ibpb stibp ibrs_enhanced vmmcall fsgsbase tsc_adjust bmi1 avx2 smep bmi2 erms invpcid cqm rdt_a avx512f avx512dq rdseed adx smap avx512ifma clflushopt clwb avx512cd sha_ni avx512bw avx512vl xsaveopt xsavec xgetbv1 xsaves cqm_llc cqm_occup_llc cqm_mbm_total cqm_mbm_local user_shstk avx_vnni avx512_bf16 clzero irperf xsaveerptr rdpru wbnoinvd cppc arat npt lbrv svm_lock nrip_save tsc_scale vmcb_clean flushbyasid decodeassists pausefilter pfthreshold avic v_vmsave_vmload vgif x2avic v_spec_ctrl vnmi avx512vbmi umip pku ospke avx512_vbmi2 gfni vaes vpclmulqdq avx512_vnni avx512_bitalg avx512_vpopcntdq rdpid bus_lock_detect movdiri movdir64b overflow_recov succor smca fsrm avx512_vp2intersect flush_l1d amd_lbr_pmc_freeze
+Virtualization:                          AMD-V
+L1d cache:                               576 KiB (12 instances)
+L1i cache:                               384 KiB (12 instances)
+L2 cache:                                12 MiB (12 instances)
+L3 cache:                                24 MiB (2 instances)
+CPU CORE    MAXMHZ   MINMHZ
+  0    0 5157.8950 605.2640
+  1    1 5157.8950 605.2640
+  2    2 5157.8950 605.2640
+  3    3 5157.8950 605.2640
+  4    4 3289.4741 605.2640
+  5    5 3289.4741 605.2640
+  6    6 3289.4741 605.2640
+  7    7 3289.4741 605.2640
+  8    8 3289.4741 605.2640
+  9    9 3289.4741 605.2640
+ 10   10 3289.4741 605.2640
+ 11   11 3289.4741 605.2640
+ 12    0 5157.8950 605.2640
+ 13    1 5157.8950 605.2640
+ 14    2 5157.8950 605.2640
+ 15    3 5157.8950 605.2640
+ 16    4 3289.4741 605.2640
+ 17    5 3289.4741 605.2640
+ 18    6 3289.4741 605.2640
+ 19    7 3289.4741 605.2640
+ 20    8 3289.4741 605.2640
+ 21    9 3289.4741 605.2640
+ 22   10 3289.4741 605.2640
+ 23   11 3289.4741 605.2640
+info: syncing channel updates for 1.99.1-x86_64-unknown-linux-gnu
+
+  1.99.1-x86_64-unknown-linux-gnu unchanged - rustc 1.99.1 (58cf8f9c3 2026-10-13)
+
+ee274ca fix(validation): review findings on niced load, thread attribution and long captures
+warning: use of deprecated method `std::sync::atomic::Atomic::<u64>::fetch_update`: renamed to `try_update` for consistency
+   --> src/custody.rs:205:14
+    |
+205 |             .fetch_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |used| {
+    |              ^^^^^^^^^^^^
+    |
+    = note: `#[warn(deprecated)]` on by default
+help: replace the use of the deprecated method
+    |
+205 -             .fetch_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |used| {
+205 +             .try_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |used| {
+    |
+
+warning: `hfhss-validation` (lib) generated 1 warning (run `cargo fix --lib -p hfhss-validation` to apply 1 suggestion)
+    Finished `release` profile [optimized] target(s) in 0.00s
+{"arch":"x86_64","rustflags":["-C","target-cpu=native"],"target_cpu":"native","codegen_overrides":[],"target_features":["sse3","ssse3","sse4.1","sse4.2","sse4a","popcnt","avx","avx2","bmi1","bmi2","adx","fma","f16c","lzcnt","movbe","pclmulqdq","aes","sha","avx512f","avx512dq","avx512bw","avx512vl","avx512cd","avx512ifma","avx512vbmi","avx512vbmi2","avx512vnni","avx512bitalg","avx512vpopcntdq","avx512bf16","gfni","vaes","vpclmulqdq"],"probed_features":["sse3","ssse3","sse4.1","sse4.2","sse4a","popcnt","avx","avx2","bmi1","bmi2","adx","fma","f16c","lzcnt","movbe","pclmulqdq","aes","sha","avx512f","avx512dq","avx512bw","avx512vl","avx512cd","avx512ifma","avx512vbmi","avx512vbmi2","avx512vnni","avx512bitalg","avx512vpopcntdq","avx512bf16","gfni","vaes","vpclmulqdq","neon","sha2","sha3","crc","dotprod","fp16","sve","sve2"],"opt_level":"3","profile_debug":"false","debug_assertions":false,"rustc":"rustc 1.99.1 (58cf8f9c3 2026-10-13)"}
+baseline {'intruder_cpus': [], 'intruder_nice': 0, 'idle_check_refused': False, 'intruder_cores_idle': [], 'capture': {'measurement_cpus': [5, 6, 7, 9], 'seconds': 3.011, 'meas_busy_cpu_s': 13.98, 'own_cpu_s': 12.01, 'niced_foreign_cpu_s': 0.01, 'foreign_mean_cores': 0.651, 'foreign_peak_cores': 0.963, 'worst_foreign_thread_cores': 0.571, 'worst_foreign_thread': [None, 'unattributed'], 'worst_foreign_thread_one_second': [0.896, None, 'unattributed', None], 'loadavg': (2.63134765625, 3.6279296875, 3.43994140625), 'sampled_group_rss_kib': 41216, 'contested': True}}
+baseline {'intruder_cpus': [], 'intruder_nice': 0, 'idle_check_refused': False, 'intruder_cores_idle': [], 'capture': {'measurement_cpus': [5, 6, 7, 9], 'seconds': 3.054, 'meas_busy_cpu_s': 13.59, 'own_cpu_s': 12.0, 'niced_foreign_cpu_s': 0.34, 'foreign_mean_cores': 0.409, 'foreign_peak_cores': 0.53, 'worst_foreign_thread_cores': 0.164, 'worst_foreign_thread': [None, 'unattributed'], 'worst_foreign_thread_one_second': [0.31, None, 'unattributed', None], 'loadavg': (2.50048828125, 3.583984375, 3.4267578125), 'sampled_group_rss_kib': 41708, 'contested': False}}
+  idle gate refused: total busy 1.716 (limit 0.900), held [4]
+inside_unused {'intruder_cpus': [4], 'intruder_nice': 0, 'idle_check_refused': True, 'intruder_cores_idle': [0.0], 'capture': {'measurement_cpus': [5, 6, 7, 9], 'seconds': 3.009, 'meas_busy_cpu_s': 17.16, 'own_cpu_s': 12.01, 'niced_foreign_cpu_s': 0.98, 'foreign_mean_cores': 1.386, 'foreign_peak_cores': 1.63, 'worst_foreign_thread_cores': 1.01, 'worst_foreign_thread': [2725185, 'sh'], 'worst_foreign_thread_one_second': [1.041, 2725185, 'sh', 4], 'loadavg': (2.6513671875, 3.5810546875, 3.427734375), 'sampled_group_rss_kib': 43840, 'contested': True}}
+  idle gate refused: total busy 4.480 (limit 0.900), held [5, 6, 7, 9]
+inside_workload {'intruder_cpus': [5, 6, 7, 9], 'intruder_nice': 0, 'idle_check_refused': True, 'intruder_cores_idle': [0.0, 0.0, 0.0, 0.0], 'capture': {'measurement_cpus': [5, 6, 7, 9], 'seconds': 3.066, 'meas_busy_cpu_s': 13.17, 'own_cpu_s': 5.63, 'niced_foreign_cpu_s': 0.04, 'foreign_mean_cores': 2.446, 'foreign_peak_cores': 2.564, 'worst_foreign_thread_cores': 0.59, 'worst_foreign_thread': [2726245, 'sh'], 'worst_foreign_thread_one_second': [2.176, None, 'unattributed', None], 'loadavg': (3.11181640625, 3.6455078125, 3.4501953125), 'sampled_group_rss_kib': 50544, 'contested': True}}
+  idle gate refused: total busy 1.690 (limit 0.900), held [16, 23]
+inside_workload_niced {'intruder_cpus': [5, 6, 7, 9], 'intruder_nice': 15, 'idle_check_refused': True, 'intruder_cores_idle': [1.0, 1.0, 1.0, 1.0], 'capture': {'measurement_cpus': [5, 6, 7, 9], 'seconds': 3.058, 'meas_busy_cpu_s': 13.65, 'own_cpu_s': 11.42, 'niced_foreign_cpu_s': 0.8, 'foreign_mean_cores': 0.468, 'foreign_peak_cores': 0.841, 'worst_foreign_thread_cores': 0.35, 'worst_foreign_thread': [None, 'unattributed'], 'worst_foreign_thread_one_second': [0.722, None, 'unattributed', None], 'loadavg': (3.587890625, 3.724609375, 3.47802734375), 'sampled_group_rss_kib': 50636, 'contested': True}}
+inside_workload_niced {'intruder_cpus': [5, 6, 7, 9], 'intruder_nice': 15, 'idle_check_refused': False, 'intruder_cores_idle': [1.0, 1.0, 1.0, 1.0], 'capture': {'measurement_cpus': [5, 6, 7, 9], 'seconds': 3.056, 'meas_busy_cpu_s': 13.38, 'own_cpu_s': 11.5, 'niced_foreign_cpu_s': 0.72, 'foreign_mean_cores': 0.38, 'foreign_peak_cores': 0.439, 'worst_foreign_thread_cores': 0.131, 'worst_foreign_thread': [None, 'unattributed'], 'worst_foreign_thread_one_second': [0.369, 779552, 'gjs', 23], 'loadavg': (4.2861328125, 3.86669921875, 3.52685546875), 'sampled_group_rss_kib': 50724, 'contested': False}}
+outside {'intruder_cpus': [0], 'intruder_nice': 0, 'idle_check_refused': False, 'intruder_cores_idle': [None], 'capture': {'measurement_cpus': [5, 6, 7, 9], 'seconds': 3.059, 'meas_busy_cpu_s': 13.09, 'own_cpu_s': 12.0, 'niced_foreign_cpu_s': 0.28, 'foreign_mean_cores': 0.265, 'foreign_peak_cores': 0.519, 'worst_foreign_thread_cores': 0.216, 'worst_foreign_thread': [None, 'unattributed'], 'worst_foreign_thread_one_second': [0.419, None, 'unattributed', None], 'loadavg': (4.33544921875, 3.88818359375, 3.53759765625), 'sampled_group_rss_kib': 43540, 'contested': False}}
+niced_timing {'iterations': 2297954, 'siblings': [17, 18, 19, 21], 'alone': 2.064, 'niced_same_cores': 2.006, 'niced_smt_siblings': 3.355, 'slowdown_same_cores': 0.972, 'slowdown_smt_siblings': 1.625}
+{"measurement_cpus": [4, 5, 6, 7, 9, 10, 11, 12, 13, 16, 17, 18, 19, 20, 21, 23], "outside_cpus": [0, 1, 2, 3, 8, 14, 15, 22], "foreign_limits_cores": [0.9, 1.78], "baseline": {"intruder_cpus": [], "intruder_nice": 0, "idle_check_refused": false, "intruder_cores_idle": [], "capture": {"measurement_cpus": [5, 6, 7, 9], "seconds": 3.054, "meas_busy_cpu_s": 13.59, "own_cpu_s": 12.0, "niced_foreign_cpu_s": 0.34, "foreign_mean_cores": 0.409, "foreign_peak_cores": 0.53, "worst_foreign_thread_cores": 0.164, "worst_foreign_thread": [null, "unattributed"], "worst_foreign_thread_one_second": [0.31, null, "unattributed", null], "loadavg": [2.50048828125, 3.583984375, 3.4267578125], "sampled_group_rss_kib": 41708, "contested": false}, "attempts": 2, "earlier": [{"intruder_cpus": [], "intruder_nice": 0, "idle_check_refused": false, "intruder_cores_idle": [], "capture": {"measurement_cpus": [5, 6, 7, 9], "seconds": 3.011, "meas_busy_cpu_s": 13.98, "own_cpu_s": 12.01, "niced_foreign_cpu_s": 0.01, "foreign_mean_cores": 0.651, "foreign_peak_cores": 0.963, "worst_foreign_thread_cores": 0.571, "worst_foreign_thread": [null, "unattributed"], "worst_foreign_thread_one_second": [0.896, null, "unattributed", null], "loadavg": [2.63134765625, 3.6279296875, 3.43994140625], "sampled_group_rss_kib": 41216, "contested": true}}]}, "inside_unused": {"intruder_cpus": [4], "intruder_nice": 0, "idle_check_refused": true, "intruder_cores_idle": [0.0], "capture": {"measurement_cpus": [5, 6, 7, 9], "seconds": 3.009, "meas_busy_cpu_s": 17.16, "own_cpu_s": 12.01, "niced_foreign_cpu_s": 0.98, "foreign_mean_cores": 1.386, "foreign_peak_cores": 1.63, "worst_foreign_thread_cores": 1.01, "worst_foreign_thread": [2725185, "sh"], "worst_foreign_thread_one_second": [1.041, 2725185, "sh", 4], "loadavg": [2.6513671875, 3.5810546875, 3.427734375], "sampled_group_rss_kib": 43840, "contested": true}, "attempts": 1, "earlier": []}, "inside_workload": {"intruder_cpus": [5, 6, 7, 9], "intruder_nice": 0, "idle_check_refused": true, "intruder_cores_idle": [0.0, 0.0, 0.0, 0.0], "capture": {"measurement_cpus": [5, 6, 7, 9], "seconds": 3.066, "meas_busy_cpu_s": 13.17, "own_cpu_s": 5.63, "niced_foreign_cpu_s": 0.04, "foreign_mean_cores": 2.446, "foreign_peak_cores": 2.564, "worst_foreign_thread_cores": 0.59, "worst_foreign_thread": [2726245, "sh"], "worst_foreign_thread_one_second": [2.176, null, "unattributed", null], "loadavg": [3.11181640625, 3.6455078125, 3.4501953125], "sampled_group_rss_kib": 50544, "contested": true}, "attempts": 1, "earlier": []}, "inside_workload_niced": {"intruder_cpus": [5, 6, 7, 9], "intruder_nice": 15, "idle_check_refused": false, "intruder_cores_idle": [1.0, 1.0, 1.0, 1.0], "capture": {"measurement_cpus": [5, 6, 7, 9], "seconds": 3.056, "meas_busy_cpu_s": 13.38, "own_cpu_s": 11.5, "niced_foreign_cpu_s": 0.72, "foreign_mean_cores": 0.38, "foreign_peak_cores": 0.439, "worst_foreign_thread_cores": 0.131, "worst_foreign_thread": [null, "unattributed"], "worst_foreign_thread_one_second": [0.369, 779552, "gjs", 23], "loadavg": [4.2861328125, 3.86669921875, 3.52685546875], "sampled_group_rss_kib": 50724, "contested": false}, "attempts": 2, "earlier": [{"intruder_cpus": [5, 6, 7, 9], "intruder_nice": 15, "idle_check_refused": true, "intruder_cores_idle": [1.0, 1.0, 1.0, 1.0], "capture": {"measurement_cpus": [5, 6, 7, 9], "seconds": 3.058, "meas_busy_cpu_s": 13.65, "own_cpu_s": 11.42, "niced_foreign_cpu_s": 0.8, "foreign_mean_cores": 0.468, "foreign_peak_cores": 0.841, "worst_foreign_thread_cores": 0.35, "worst_foreign_thread": [null, "unattributed"], "worst_foreign_thread_one_second": [0.722, null, "unattributed", null], "loadavg": [3.587890625, 3.724609375, 3.47802734375], "sampled_group_rss_kib": 50636, "contested": true}}]}, "outside": {"intruder_cpus": [0], "intruder_nice": 0, "idle_check_refused": false, "intruder_cores_idle": [null], "capture": {"measurement_cpus": [5, 6, 7, 9], "seconds": 3.059, "meas_busy_cpu_s": 13.09, "own_cpu_s": 12.0, "niced_foreign_cpu_s": 0.28, "foreign_mean_cores": 0.265, "foreign_peak_cores": 0.519, "worst_foreign_thread_cores": 0.216, "worst_foreign_thread": [null, "unattributed"], "worst_foreign_thread_one_second": [0.419, null, "unattributed", null], "loadavg": [4.33544921875, 3.88818359375, 3.53759765625], "sampled_group_rss_kib": 43540, "contested": false}, "attempts": 1, "earlier": []}, "niced_timing": {"iterations": 2297954, "siblings": [17, 18, 19, 21], "alone": 2.064, "niced_same_cores": 2.006, "niced_smt_siblings": 3.355, "slowdown_same_cores": 0.972, "slowdown_smt_siblings": 1.625}, "passed": false}
+isolation self-test FAILED: the harness does not separate load on and off its cores
+
+===== run 2 (d0af4f4) =====
+== start 2026-11-30T08:01:21Z commit d0af4f4
+ 03:01:21 up 6 days,  2:05, 12 users,  load average: 2.22, 3.46, 3.48
+Architecture:                            x86_64
+CPU op-mode(s):                          32-bit, 64-bit
+Address sizes:                           48 bits physical, 48 bits virtual
+Byte Order:                              Little Endian
+CPU(s):                                  24
+On-line CPU(s) list:                     0-23
+Vendor ID:                               AuthenticAMD
+Model name:                              AMD Ryzen AI 9 HX PRO 370 w/ Radeon 890M
+CPU family:                              26
+Model:                                   36
+Thread(s) per core:                      2
+Core(s) per socket:                      12
+Socket(s):                               1
+Stepping:                                0
+Frequency boost:                         enabled
+CPU(s) scaling MHz:                      66%
+CPU max MHz:                             5157.8950
+CPU min MHz:                             605.2640
+BogoMIPS:                                3992.68
+Flags:                                   fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ht syscall nx mmxext fxsr_opt pdpe1gb rdtscp lm constant_tsc rep_good amd_lbr_v2 nopl xtopology nonstop_tsc cpuid extd_apicid aperfmperf rapl pni pclmulqdq monitor ssse3 fma cx16 sse4_1 sse4_2 movbe popcnt aes xsave avx f16c rdrand lahf_lm cmp_legacy svm extapic cr8_legacy abm sse4a misalignsse 3dnowprefetch osvw ibs skinit wdt tce topoext perfctr_core perfctr_nb bpext perfctr_llc mwaitx cpuid_fault cpb cat_l3 cdp_l3 hw_pstate ssbd mba perfmon_v2 ibrs ibpb stibp ibrs_enhanced vmmcall fsgsbase tsc_adjust bmi1 avx2 smep bmi2 erms invpcid cqm rdt_a avx512f avx512dq rdseed adx smap avx512ifma clflushopt clwb avx512cd sha_ni avx512bw avx512vl xsaveopt xsavec xgetbv1 xsaves cqm_llc cqm_occup_llc cqm_mbm_total cqm_mbm_local user_shstk avx_vnni avx512_bf16 clzero irperf xsaveerptr rdpru wbnoinvd cppc arat npt lbrv svm_lock nrip_save tsc_scale vmcb_clean flushbyasid decodeassists pausefilter pfthreshold avic v_vmsave_vmload vgif x2avic v_spec_ctrl vnmi avx512vbmi umip pku ospke avx512_vbmi2 gfni vaes vpclmulqdq avx512_vnni avx512_bitalg avx512_vpopcntdq rdpid bus_lock_detect movdiri movdir64b overflow_recov succor smca fsrm avx512_vp2intersect flush_l1d amd_lbr_pmc_freeze
+Virtualization:                          AMD-V
+L1d cache:                               576 KiB (12 instances)
+L1i cache:                               384 KiB (12 instances)
+L2 cache:                                12 MiB (12 instances)
+L3 cache:                                24 MiB (2 instances)
+CPU CORE    MAXMHZ   MINMHZ
+  0    0 5157.8950 605.2640
+  1    1 5157.8950 605.2640
+  2    2 5157.8950 605.2640
+  3    3 5157.8950 605.2640
+  4    4 3289.4741 605.2640
+  5    5 3289.4741 605.2640
+  6    6 3289.4741 605.2640
+  7    7 3289.4741 605.2640
+  8    8 3289.4741 605.2640
+  9    9 3289.4741 605.2640
+ 10   10 3289.4741 605.2640
+ 11   11 3289.4741 605.2640
+ 12    0 5157.8950 605.2640
+ 13    1 5157.8950 605.2640
+ 14    2 5157.8950 605.2640
+ 15    3 5157.8950 605.2640
+ 16    4 3289.4741 605.2640
+ 17    5 3289.4741 605.2640
+ 18    6 3289.4741 605.2640
+ 19    7 3289.4741 605.2640
+ 20    8 3289.4741 605.2640
+ 21    9 3289.4741 605.2640
+ 22   10 3289.4741 605.2640
+ 23   11 3289.4741 605.2640
+info: syncing channel updates for 1.99.1-x86_64-unknown-linux-gnu
+
+  1.99.1-x86_64-unknown-linux-gnu unchanged - rustc 1.99.1 (58cf8f9c3 2026-10-13)
+
+d0af4f4 fix(validation): work runs on one hardware thread per core; SMT siblings are watched
+warning: use of deprecated method `std::sync::atomic::Atomic::<u64>::fetch_update`: renamed to `try_update` for consistency
+   --> src/custody.rs:205:14
+    |
+205 |             .fetch_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |used| {
+    |              ^^^^^^^^^^^^
+    |
+    = note: `#[warn(deprecated)]` on by default
+help: replace the use of the deprecated method
+    |
+205 -             .fetch_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |used| {
+205 +             .try_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |used| {
+    |
+
+warning: `hfhss-validation` (lib) generated 1 warning (run `cargo fix --lib -p hfhss-validation` to apply 1 suggestion)
+    Finished `release` profile [optimized] target(s) in 0.00s
+{"arch":"x86_64","rustflags":["-C","target-cpu=native"],"target_cpu":"native","codegen_overrides":[],"target_features":["sse3","ssse3","sse4.1","sse4.2","sse4a","popcnt","avx","avx2","bmi1","bmi2","adx","fma","f16c","lzcnt","movbe","pclmulqdq","aes","sha","avx512f","avx512dq","avx512bw","avx512vl","avx512cd","avx512ifma","avx512vbmi","avx512vbmi2","avx512vnni","avx512bitalg","avx512vpopcntdq","avx512bf16","gfni","vaes","vpclmulqdq"],"probed_features":["sse3","ssse3","sse4.1","sse4.2","sse4a","popcnt","avx","avx2","bmi1","bmi2","adx","fma","f16c","lzcnt","movbe","pclmulqdq","aes","sha","avx512f","avx512dq","avx512bw","avx512vl","avx512cd","avx512ifma","avx512vbmi","avx512vbmi2","avx512vnni","avx512bitalg","avx512vpopcntdq","avx512bf16","gfni","vaes","vpclmulqdq","neon","sha2","sha3","crc","dotprod","fp16","sve","sve2"],"opt_level":"3","profile_debug":"false","debug_assertions":false,"rustc":"rustc 1.99.1 (58cf8f9c3 2026-10-13)"}
+baseline {'intruder_cpus': [], 'intruder_nice': 0, 'idle_check_refused': False, 'intruder_cores_idle': [], 'capture': {'measurement_cpus': [4, 5, 6, 7], 'watched_smt_siblings': [16, 17, 18, 19], 'seconds': 3.053, 'meas_busy_cpu_s': 13.67, 'own_cpu_s': 12.0, 'niced_foreign_cpu_s': 0.97, 'foreign_mean_cores': 0.229, 'foreign_peak_cores': 0.449, 'worst_foreign_thread_cores': 0.102, 'worst_foreign_thread': [None, 'unattributed'], 'worst_foreign_thread_one_second': [0.259, None, 'unattributed', None], 'loadavg': (2.8779296875, 3.50927734375, 3.49365234375), 'sampled_group_rss_kib': 41284, 'contested': False}}
+  idle gate refused: total busy 1.336 (limit 0.900), held [1]
+inside_unused {'intruder_cpus': [1], 'intruder_nice': 0, 'idle_check_refused': True, 'intruder_cores_idle': [0.0], 'capture': {'measurement_cpus': [4, 5, 6, 7], 'watched_smt_siblings': [16, 17, 18, 19], 'seconds': 3.06, 'meas_busy_cpu_s': 17.47, 'own_cpu_s': 12.0, 'niced_foreign_cpu_s': 0.51, 'foreign_mean_cores': 1.621, 'foreign_peak_cores': 2.223, 'worst_foreign_thread_cores': 0.997, 'worst_foreign_thread': [2768655, 'sh'], 'worst_foreign_thread_one_second': [1.042, 2768655, 'sh', 1], 'loadavg': (3.0634765625, 3.52587890625, 3.4990234375), 'sampled_group_rss_kib': 43708, 'contested': True}}
+  idle gate refused: total busy 4.331 (limit 0.900), held [4, 5, 6, 7]
+inside_workload {'intruder_cpus': [4, 5, 6, 7], 'intruder_nice': 0, 'idle_check_refused': True, 'intruder_cores_idle': [0.0, 0.0, 0.0, 0.0], 'capture': {'measurement_cpus': [4, 5, 6, 7], 'watched_smt_siblings': [16, 17, 18, 19], 'seconds': 3.106, 'meas_busy_cpu_s': 13.38, 'own_cpu_s': 5.76, 'niced_foreign_cpu_s': 0.01, 'foreign_mean_cores': 2.45, 'foreign_peak_cores': 2.537, 'worst_foreign_thread_cores': 0.557, 'worst_foreign_thread': [2771003, 'sh'], 'worst_foreign_thread_one_second': [0.644, 2771003, 'sh', 7], 'loadavg': (3.76220703125, 3.658203125, 3.54248046875), 'sampled_group_rss_kib': 50740, 'contested': True}}
+  idle gate refused: total busy 0.868 (limit 0.900), held [10, 18]
+inside_workload_niced {'intruder_cpus': [4, 5, 6, 7], 'intruder_nice': 15, 'idle_check_refused': True, 'intruder_cores_idle': [1.0, 1.0, 1.0, 1.0], 'capture': {'measurement_cpus': [4, 5, 6, 7], 'watched_smt_siblings': [16, 17, 18, 19], 'seconds': 3.068, 'meas_busy_cpu_s': 13.12, 'own_cpu_s': 11.36, 'niced_foreign_cpu_s': 0.93, 'foreign_mean_cores': 0.271, 'foreign_peak_cores': 0.267, 'worst_foreign_thread_cores': 0.091, 'worst_foreign_thread': [None, 'unattributed'], 'worst_foreign_thread_one_second': [0.149, None, 'unattributed', None], 'loadavg': (4.67333984375, 3.85205078125, 3.60693359375), 'sampled_group_rss_kib': 50604, 'contested': False}}
+  idle gate refused: total busy 0.547 (limit 0.900), held [22]
+inside_workload_niced {'intruder_cpus': [4, 5, 6, 7], 'intruder_nice': 15, 'idle_check_refused': True, 'intruder_cores_idle': [1.0, 1.0, 1.0, 1.0], 'capture': {'measurement_cpus': [4, 5, 6, 7], 'watched_smt_siblings': [16, 17, 18, 19], 'seconds': 3.058, 'meas_busy_cpu_s': 13.14, 'own_cpu_s': 11.47, 'niced_foreign_cpu_s': 0.77, 'foreign_mean_cores': 0.294, 'foreign_peak_cores': 0.429, 'worst_foreign_thread_cores': 0.105, 'worst_foreign_thread': [None, 'unattributed'], 'worst_foreign_thread_one_second': [0.2, None, 'unattributed', None], 'loadavg': (4.77978515625, 3.88818359375, 3.6201171875), 'sampled_group_rss_kib': 50136, 'contested': False}}
+inside_workload_niced {'intruder_cpus': [4, 5, 6, 7], 'intruder_nice': 15, 'idle_check_refused': False, 'intruder_cores_idle': [1.0, 1.0, 1.0, 1.0], 'capture': {'measurement_cpus': [4, 5, 6, 7], 'watched_smt_siblings': [16, 17, 18, 19], 'seconds': 3.06, 'meas_busy_cpu_s': 12.96, 'own_cpu_s': 11.54, 'niced_foreign_cpu_s': 0.69, 'foreign_mean_cores': 0.239, 'foreign_peak_cores': 0.23, 'worst_foreign_thread_cores': 0.049, 'worst_foreign_thread': [None, 'unattributed'], 'worst_foreign_thread_one_second': [0.15, None, 'unattributed', None], 'loadavg': (4.66650390625, 3.89208984375, 3.62451171875), 'sampled_group_rss_kib': 50772, 'contested': False}}
+outside {'intruder_cpus': [0], 'intruder_nice': 0, 'idle_check_refused': False, 'intruder_cores_idle': [None], 'capture': {'measurement_cpus': [4, 5, 6, 7], 'watched_smt_siblings': [16, 17, 18, 19], 'seconds': 3.096, 'meas_busy_cpu_s': 16.25, 'own_cpu_s': 12.01, 'niced_foreign_cpu_s': 1.67, 'foreign_mean_cores': 0.83, 'foreign_peak_cores': 1.101, 'worst_foreign_thread_cores': 0.439, 'worst_foreign_thread': [None, 'unattributed'], 'worst_foreign_thread_one_second': [1.442, None, 'unattributed', None], 'loadavg': (4.5830078125, 3.896484375, 3.62890625), 'sampled_group_rss_kib': 43612, 'contested': True}}
+  idle gate refused: total busy 0.840 (limit 0.900), held [13]
+outside {'intruder_cpus': [0], 'intruder_nice': 0, 'idle_check_refused': True, 'intruder_cores_idle': [None], 'capture': {'measurement_cpus': [4, 5, 6, 7], 'watched_smt_siblings': [16, 17, 18, 19], 'seconds': 3.01, 'meas_busy_cpu_s': 16.3, 'own_cpu_s': 12.01, 'niced_foreign_cpu_s': 3.57, 'foreign_mean_cores': 0.239, 'foreign_peak_cores': 0.575, 'worst_foreign_thread_cores': 0.136, 'worst_foreign_thread': [779552, 'gjs'], 'worst_foreign_thread_one_second': [0.421, 779552, 'gjs', 22], 'loadavg': (5.115234375, 4.0322265625, 3.67626953125), 'sampled_group_rss_kib': 43108, 'contested': False}}
+  idle gate refused: total busy 1.464 (limit 0.900), held [13]
+outside {'intruder_cpus': [0], 'intruder_nice': 0, 'idle_check_refused': True, 'intruder_cores_idle': [None], 'capture': {'measurement_cpus': [4, 5, 6, 7], 'watched_smt_siblings': [16, 17, 18, 19], 'seconds': 3.009, 'meas_busy_cpu_s': 14.99, 'own_cpu_s': 12.0, 'niced_foreign_cpu_s': 1.68, 'foreign_mean_cores': 0.435, 'foreign_peak_cores': 0.537, 'worst_foreign_thread_cores': 0.13, 'worst_foreign_thread': [None, 'unattributed'], 'worst_foreign_thread_one_second': [0.328, None, 'unattributed', None], 'loadavg': (5.18408203125, 4.08056640625, 3.6962890625), 'sampled_group_rss_kib': 42652, 'contested': False}}
+outside {'intruder_cpus': [0], 'intruder_nice': 0, 'idle_check_refused': False, 'intruder_cores_idle': [None], 'capture': {'measurement_cpus': [4, 5, 6, 7], 'watched_smt_siblings': [16, 17, 18, 19], 'seconds': 3.023, 'meas_busy_cpu_s': 23.02, 'own_cpu_s': 12.01, 'niced_foreign_cpu_s': 5.81, 'foreign_mean_cores': 1.72, 'foreign_peak_cores': 3.146, 'worst_foreign_thread_cores': 0.665, 'worst_foreign_thread': [None, 'unattributed'], 'worst_foreign_thread_one_second': [1.12, None, 'unattributed', None], 'loadavg': (5.48876953125, 4.177734375, 3.73193359375), 'sampled_group_rss_kib': 42988, 'contested': True}}
+outside {'intruder_cpus': [0], 'intruder_nice': 0, 'idle_check_refused': False, 'intruder_cores_idle': [None], 'capture': {'measurement_cpus': [4, 5, 6, 7], 'watched_smt_siblings': [16, 17, 18, 19], 'seconds': 3.097, 'meas_busy_cpu_s': 18.14, 'own_cpu_s': 12.01, 'niced_foreign_cpu_s': 3.13, 'foreign_mean_cores': 0.969, 'foreign_peak_cores': 2.176, 'worst_foreign_thread_cores': 0.413, 'worst_foreign_thread': [None, 'unattributed'], 'worst_foreign_thread_one_second': [2.951, None, 'unattributed', None], 'loadavg': (5.2890625, 4.15771484375, 3.7275390625), 'sampled_group_rss_kib': 43680, 'contested': True}}
+niced_timing {'iterations': 2597869, 'siblings': [16, 17, 18, 19], 'alone': 2.724, 'alone_contested': [True, False, True], 'niced_same_cores': 2.671, 'niced_same_cores_contested': [True, False, False], 'niced_smt_siblings': 4.281, 'niced_smt_siblings_contested': [True], 'slowdown_same_cores': 0.981, 'slowdown_smt_siblings': 1.572}
+{"measurement_cpus": [1, 4, 5, 6, 7, 9, 10, 11, 13, 16, 17, 18, 19, 21, 22, 23], "outside_cpus": [0, 2, 3, 8, 12, 14, 15, 20], "foreign_limits_cores": [0.9, 1.78], "baseline": {"intruder_cpus": [], "intruder_nice": 0, "idle_check_refused": false, "intruder_cores_idle": [], "capture": {"measurement_cpus": [4, 5, 6, 7], "watched_smt_siblings": [16, 17, 18, 19], "seconds": 3.053, "meas_busy_cpu_s": 13.67, "own_cpu_s": 12.0, "niced_foreign_cpu_s": 0.97, "foreign_mean_cores": 0.229, "foreign_peak_cores": 0.449, "worst_foreign_thread_cores": 0.102, "worst_foreign_thread": [null, "unattributed"], "worst_foreign_thread_one_second": [0.259, null, "unattributed", null], "loadavg": [2.8779296875, 3.50927734375, 3.49365234375], "sampled_group_rss_kib": 41284, "contested": false}, "attempts": 1, "earlier": []}, "inside_unused": {"intruder_cpus": [1], "intruder_nice": 0, "idle_check_refused": true, "intruder_cores_idle": [0.0], "capture": {"measurement_cpus": [4, 5, 6, 7], "watched_smt_siblings": [16, 17, 18, 19], "seconds": 3.06, "meas_busy_cpu_s": 17.47, "own_cpu_s": 12.0, "niced_foreign_cpu_s": 0.51, "foreign_mean_cores": 1.621, "foreign_peak_cores": 2.223, "worst_foreign_thread_cores": 0.997, "worst_foreign_thread": [2768655, "sh"], "worst_foreign_thread_one_second": [1.042, 2768655, "sh", 1], "loadavg": [3.0634765625, 3.52587890625, 3.4990234375], "sampled_group_rss_kib": 43708, "contested": true}, "attempts": 1, "earlier": []}, "inside_workload": {"intruder_cpus": [4, 5, 6, 7], "intruder_nice": 0, "idle_check_refused": true, "intruder_cores_idle": [0.0, 0.0, 0.0, 0.0], "capture": {"measurement_cpus": [4, 5, 6, 7], "watched_smt_siblings": [16, 17, 18, 19], "seconds": 3.106, "meas_busy_cpu_s": 13.38, "own_cpu_s": 5.76, "niced_foreign_cpu_s": 0.01, "foreign_mean_cores": 2.45, "foreign_peak_cores": 2.537, "worst_foreign_thread_cores": 0.557, "worst_foreign_thread": [2771003, "sh"], "worst_foreign_thread_one_second": [0.644, 2771003, "sh", 7], "loadavg": [3.76220703125, 3.658203125, 3.54248046875], "sampled_group_rss_kib": 50740, "contested": true}, "attempts": 1, "earlier": []}, "inside_workload_niced": {"intruder_cpus": [4, 5, 6, 7], "intruder_nice": 15, "idle_check_refused": false, "intruder_cores_idle": [1.0, 1.0, 1.0, 1.0], "capture": {"measurement_cpus": [4, 5, 6, 7], "watched_smt_siblings": [16, 17, 18, 19], "seconds": 3.06, "meas_busy_cpu_s": 12.96, "own_cpu_s": 11.54, "niced_foreign_cpu_s": 0.69, "foreign_mean_cores": 0.239, "foreign_peak_cores": 0.23, "worst_foreign_thread_cores": 0.049, "worst_foreign_thread": [null, "unattributed"], "worst_foreign_thread_one_second": [0.15, null, "unattributed", null], "loadavg": [4.66650390625, 3.89208984375, 3.62451171875], "sampled_group_rss_kib": 50772, "contested": false}, "attempts": 3, "earlier": [{"intruder_cpus": [4, 5, 6, 7], "intruder_nice": 15, "idle_check_refused": true, "intruder_cores_idle": [1.0, 1.0, 1.0, 1.0], "capture": {"measurement_cpus": [4, 5, 6, 7], "watched_smt_siblings": [16, 17, 18, 19], "seconds": 3.068, "meas_busy_cpu_s": 13.12, "own_cpu_s": 11.36, "niced_foreign_cpu_s": 0.93, "foreign_mean_cores": 0.271, "foreign_peak_cores": 0.267, "worst_foreign_thread_cores": 0.091, "worst_foreign_thread": [null, "unattributed"], "worst_foreign_thread_one_second": [0.149, null, "unattributed", null], "loadavg": [4.67333984375, 3.85205078125, 3.60693359375], "sampled_group_rss_kib": 50604, "contested": false}}, {"intruder_cpus": [4, 5, 6, 7], "intruder_nice": 15, "idle_check_refused": true, "intruder_cores_idle": [1.0, 1.0, 1.0, 1.0], "capture": {"measurement_cpus": [4, 5, 6, 7], "watched_smt_siblings": [16, 17, 18, 19], "seconds": 3.058, "meas_busy_cpu_s": 13.14, "own_cpu_s": 11.47, "niced_foreign_cpu_s": 0.77, "foreign_mean_cores": 0.294, "foreign_peak_cores": 0.429, "worst_foreign_thread_cores": 0.105, "worst_foreign_thread": [null, "unattributed"], "worst_foreign_thread_one_second": [0.2, null, "unattributed", null], "loadavg": [4.77978515625, 3.88818359375, 3.6201171875], "sampled_group_rss_kib": 50136, "contested": false}}]}, "outside": {"intruder_cpus": [0], "intruder_nice": 0, "idle_check_refused": false, "intruder_cores_idle": [null], "capture": {"measurement_cpus": [4, 5, 6, 7], "watched_smt_siblings": [16, 17, 18, 19], "seconds": 3.097, "meas_busy_cpu_s": 18.14, "own_cpu_s": 12.01, "niced_foreign_cpu_s": 3.13, "foreign_mean_cores": 0.969, "foreign_peak_cores": 2.176, "worst_foreign_thread_cores": 0.413, "worst_foreign_thread": [null, "unattributed"], "worst_foreign_thread_one_second": [2.951, null, "unattributed", null], "loadavg": [5.2890625, 4.15771484375, 3.7275390625], "sampled_group_rss_kib": 43680, "contested": true}, "attempts": 5, "earlier": [{"intruder_cpus": [0], "intruder_nice": 0, "idle_check_refused": false, "intruder_cores_idle": [null], "capture": {"measurement_cpus": [4, 5, 6, 7], "watched_smt_siblings": [16, 17, 18, 19], "seconds": 3.096, "meas_busy_cpu_s": 16.25, "own_cpu_s": 12.01, "niced_foreign_cpu_s": 1.67, "foreign_mean_cores": 0.83, "foreign_peak_cores": 1.101, "worst_foreign_thread_cores": 0.439, "worst_foreign_thread": [null, "unattributed"], "worst_foreign_thread_one_second": [1.442, null, "unattributed", null], "loadavg": [4.5830078125, 3.896484375, 3.62890625], "sampled_group_rss_kib": 43612, "contested": true}}, {"intruder_cpus": [0], "intruder_nice": 0, "idle_check_refused": true, "intruder_cores_idle": [null], "capture": {"measurement_cpus": [4, 5, 6, 7], "watched_smt_siblings": [16, 17, 18, 19], "seconds": 3.01, "meas_busy_cpu_s": 16.3, "own_cpu_s": 12.01, "niced_foreign_cpu_s": 3.57, "foreign_mean_cores": 0.239, "foreign_peak_cores": 0.575, "worst_foreign_thread_cores": 0.136, "worst_foreign_thread": [779552, "gjs"], "worst_foreign_thread_one_second": [0.421, 779552, "gjs", 22], "loadavg": [5.115234375, 4.0322265625, 3.67626953125], "sampled_group_rss_kib": 43108, "contested": false}}, {"intruder_cpus": [0], "intruder_nice": 0, "idle_check_refused": true, "intruder_cores_idle": [null], "capture": {"measurement_cpus": [4, 5, 6, 7], "watched_smt_siblings": [16, 17, 18, 19], "seconds": 3.009, "meas_busy_cpu_s": 14.99, "own_cpu_s": 12.0, "niced_foreign_cpu_s": 1.68, "foreign_mean_cores": 0.435, "foreign_peak_cores": 0.537, "worst_foreign_thread_cores": 0.13, "worst_foreign_thread": [null, "unattributed"], "worst_foreign_thread_one_second": [0.328, null, "unattributed", null], "loadavg": [5.18408203125, 4.08056640625, 3.6962890625], "sampled_group_rss_kib": 42652, "contested": false}}, {"intruder_cpus": [0], "intruder_nice": 0, "idle_check_refused": false, "intruder_cores_idle": [null], "capture": {"measurement_cpus": [4, 5, 6, 7], "watched_smt_siblings": [16, 17, 18, 19], "seconds": 3.023, "meas_busy_cpu_s": 23.02, "own_cpu_s": 12.01, "niced_foreign_cpu_s": 5.81, "foreign_mean_cores": 1.72, "foreign_peak_cores": 3.146, "worst_foreign_thread_cores": 0.665, "worst_foreign_thread": [null, "unattributed"], "worst_foreign_thread_one_second": [1.12, null, "unattributed", null], "loadavg": [5.48876953125, 4.177734375, 3.73193359375], "sampled_group_rss_kib": 42988, "contested": true}}]}, "niced_timing": {"iterations": 2597869, "siblings": [16, 17, 18, 19], "alone": 2.724, "alone_contested": [true, false, true], "niced_same_cores": 2.671, "niced_same_cores_contested": [true, false, false], "niced_smt_siblings": 4.281, "niced_smt_siblings_contested": [true], "slowdown_same_cores": 0.981, "slowdown_smt_siblings": 1.572}, "passed": false}
+isolation self-test FAILED: the harness does not separate load on and off its cores
