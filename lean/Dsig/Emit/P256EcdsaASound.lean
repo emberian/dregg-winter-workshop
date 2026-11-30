@@ -62,15 +62,15 @@ theorem p256EcdsaCfgA_pre : p256EcdsaCfgA.Pre where
 
 /-- **Variant A of `p256_ecdsa` is sound**, with the same conclusion as `p256Ecdsa_sound`: the
 signature the witness carries, `(sigR, sigS)`, verifies under FIPS 186-5. The public columns now
-hold byte limbs (32 of them) of the key and digest. -/
+hold byte limbs (32 of them) of the key, on row `0` of `key` only (`ec` pulls it from there), and
+of the digest. -/
 theorem p256EcdsaA_sound (pub w : TableAssignment) (h : Sat p256EcdsaDescriptorA pub w) (qx qy e : Nat)
     (hqx : qx < 2 ^ 256) (hqy : qy < 2 ^ 256) (he : e < 2 ^ 256)
-    (hpec : ∀ r < 512, PubNum pub "ec" "qx" 256 32 r qx ∧ PubNum pub "ec" "qy" 256 32 r qy)
     (hpkey : PubNum pub "key" "qx" 256 32 0 qx ∧ PubNum pub "key" "qy" 256 32 0 qy)
     (hpfin : PubNum pub "fin" "e" 256 32 0 e) :
     ecdsaP256Verify (qx, qy) e (p256EcdsaCfgA.sigR pub w) (p256EcdsaCfgA.sigS pub w) = true := by
   have hB : (2 : Nat) ^ 256 ≤ p256EcdsaCfgA.cfg.B ^ p256EcdsaCfgA.L := by decide +kernel
   exact ECfg.ecdsa_sound p256EcdsaCfgA_wf p256EcdsaCfgA_pre h qx qy e (by omega) (by omega) (by omega)
-    ⟨hpec, hpkey.1, hpkey.2, hpfin⟩
+    ⟨fun h => absurd h (by decide), hpkey.1, hpkey.2, hpfin⟩
 
 end Dsig.Emit.P256

@@ -108,7 +108,7 @@ impl Pinned {
             ),
             Pinned::P256EcdsaA => (
                 include_bytes!("../descriptors/p256_ecdsa_a.dsig.cbor"),
-                "4d5acf928c1c3a24c0cb256e7236498cddc736c392fb82fb55b60fb2ee4de665",
+                "927719aa7af728686c4e8eb7b48f64097a875a1c23d2467ac895ecd83705f11b",
             ),
             Pinned::MlDsa65Verify => (
                 include_bytes!("../descriptors/mldsa65_verify.dsig.cbor"),

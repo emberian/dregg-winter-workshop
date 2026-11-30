@@ -64,6 +64,9 @@ pub struct Layout {
     pub pull: bool,
     /// `ec`'s product slots fold their high coefficients by the Solinas matrix of `p`.
     pub fold: bool,
+    /// `ec` holds `Q` in committed columns pulled from row `0` of `key` (multiplicity `km`),
+    /// not in public columns on every row.
+    pub key_pull: bool,
 }
 
 impl Layout {
@@ -74,10 +77,10 @@ impl Layout {
 }
 
 /// `p256EcdsaCfg`: 13-bit limbs committed as bits.
-pub const LAYOUT: Layout = Layout { w: W, l: L, lq: LQ, lqe: LQ, group: GROUP, kbits: KBITS, uw: UW, pull: false, fold: false };
+pub const LAYOUT: Layout = Layout { w: W, l: L, lq: LQ, lqe: LQ, group: GROUP, kbits: KBITS, uw: UW, pull: false, fold: false, key_pull: false };
 
 /// `p256EcdsaCfgA`: byte limbs aligned with `p`, `ec` range-checked by pulls, products folded.
-pub const LAYOUT_A: Layout = Layout { w: 8, l: 32, lq: 33, lqe: 3, group: 4, kbits: 8, uw: 32, pull: true, fold: true };
+pub const LAYOUT_A: Layout = Layout { w: 8, l: 32, lq: 33, lqe: 3, group: 4, kbits: 8, uw: 32, pull: true, fold: true, key_pull: true };
 
 /// Unsigned integers of any size, little-endian 32-bit words, no trailing zero word.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -614,6 +617,7 @@ impl EcdsaCircuit {
         assert!(ec.column(&format!("lam_l{}", lay.l - 1)).is_some() && ec.column(&format!("q3_l{}", lay.lqe - 1)).is_some());
         assert_eq!(ec.column(&format!("lam_b{}", lay.w * lay.l - 1)).is_some(), !lay.pull, "ec numbers are bits iff not pulled");
         assert_eq!(desc.table("rng").is_some(), lay.pull);
+        assert_eq!(ec.column("qx_l0").map(|(_, c)| c.kind() == ColumnKind::Public), Some(!lay.key_pull), "ec holds Q publicly iff not pulled");
         let fold = if lay.fold { solinas_cols(lay.w, lay.l) } else { Vec::new() };
         Self { desc, lay, fold, protocol }
     }
@@ -821,6 +825,10 @@ impl EcdsaCircuit {
             let (qe, exact) = quotient(&qyb.mul(&qyb), &rhs, &Big::pow2(qb - 1), &pb);
             ok &= exact;
             key.set_num("qe", row, &qe, lay.lq, qb);
+            if lay.key_pull {
+                // Every row of `ec` reads `Q` from row 0 (`live = 1`).
+                key.set_u64("km", row, if row == 0 { rows as u64 } else { 0 });
+            }
             for (wit, m) in [("nz", &zero), ("nn", &nbig)] {
                 match nz_limb(&xcb, m) {
                     Some(i) => {

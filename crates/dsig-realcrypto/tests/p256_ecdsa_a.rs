@@ -139,3 +139,17 @@ fn a_rejects_folded_quotient_off_by_one() {
     assert!(c.violations(&a).iter().any(|(t, g)| *t == "ec" && g.starts_with("s1_g")), "{:?}", c.violations(&a));
     assert_eq!(prove_then_verify(c, &qx, &qy, &e, &a, 10), Err(ZkVerifyError::Zerocheck { table: "ec".into() }));
 }
+
+#[test]
+fn a_rejects_ec_key_differing_from_key_table() {
+    // `ec` holds `Q` in committed limbs that the pull `ec_key` ties to row 0 of `key`. On a
+    // doubling row no gate reads them, so changing `qx_l0` there keeps every gate satisfied, and
+    // only the pull rejects it.
+    let (c, qx, qy, e, mut a) = honest();
+    let row = 2;
+    assert_eq!(a.ec.get("kd", row), Fp::ONE, "row 2 doubles");
+    a.ec.set("qx_l0", row, a.ec.get("qx_l0", row) + Fp::ONE);
+    assert!(c.violations(&a).is_empty(), "{:?}", c.violations(&a));
+    let res = prove_then_verify(c, &qx, &qy, &e, &a, 11);
+    assert!(res.is_err() && !matches!(res, Err(ZkVerifyError::Zerocheck { .. })), "{res:?}");
+}

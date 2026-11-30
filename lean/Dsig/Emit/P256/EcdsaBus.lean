@@ -37,7 +37,7 @@ structure Pre : Prop where
   finLive : preVal c.finTable 0 "live" = some 1
   keyLive : preVal c.keyTable 0 "live" = some 1
   keyLive1 : preVal c.keyTable 1 "live" = some 0
-  pubEc : ∀ k ∈ limbCols "qx" c.L ++ limbCols "qy" c.L, isPubCol c.ecTable k = true
+  pubEc : ∀ k ∈ c.ecPubCols, isPubCol c.ecTable k = true
   pubFin : ∀ k ∈ limbCols "e" c.L, isPubCol c.finTable k = true
   pubKey : ∀ k ∈ limbCols "qx" c.L ++ limbCols "qy" c.L, isPubCol c.keyTable k = true
 
@@ -225,9 +225,10 @@ theorem F_live (hwf : c.WF) (hpre : c.Pre) : F c pub w "live" = 1 :=
 theorem K_live (hwf : c.WF) (hpre : c.Pre) : Kr c pub w "live" = 1 :=
   pre_int hpre.keyLive (c.small_lt hwf (Nat.le_refl 1))
 
-/-- The verifier's public columns: `Q` on every row of `ec` and on `key`, `e` on `fin`. -/
+/-- The verifier's public columns: `Q` on every row of `ec` (unless `ec` pulls it from `key`)
+and on `key`, `e` on `fin`. -/
 def PubOk (c : ECfg) (pub : TableAssignment) (qx qy e : Nat) : Prop :=
-  (∀ r < c.rows, PubNum pub "ec" "qx" c.B c.L r qx ∧ PubNum pub "ec" "qy" c.B c.L r qy) ∧
+  (c.keyPull = false → ∀ r < c.rows, PubNum pub "ec" "qx" c.B c.L r qx ∧ PubNum pub "ec" "qy" c.B c.L r qy) ∧
   PubNum pub "key" "qx" c.B c.L 0 qx ∧ PubNum pub "key" "qy" c.B c.L 0 qy ∧
   PubNum pub "fin" "e" c.B c.L 0 e
 
@@ -538,6 +539,45 @@ theorem state_fin (hwf : c.WF) (hpre : c.Pre) (h : Sat (ecdsaDescriptor c) pub w
     exact ⟨hx, hu, hv⟩
   · exact absurd hop (by simp [stateFin])
 
+/-! ## `ec_key` -/
+
+/-- **With `keyPull`, every row of `ec` holds `key`'s `Q`**: the limbs of `qx`, `qy` on row `r`
+of `ec` are those on row `0` of `key`. -/
+theorem ec_key (hwf : c.WF) (hpre : c.Pre) (h : Sat (ecdsaDescriptor c) pub w) (hp : c.keyPull = true)
+    {r : Nat} (hr : r < c.rows) :
+    (limbCols "qx" c.L).map (E c pub w r) = (limbCols "qx" c.L).map (Kr c pub w) ∧
+    (limbCols "qy" c.L).map (E c pub w r) = (limbCols "qy" c.L).map (Kr c pub w) := by
+  have hmem : c.keyPullE ∈ (ecdsaDescriptor c).logupPulls :=
+    List.mem_cons_of_mem _ (List.mem_append_right _ (by simp [hp]))
+  obtain ⟨j, hj, ht, _⟩ := logupPullSat_sound_row (p := c.keyPullE) c.find_ec c.find_key hwf.hrowsP
+    (h.2.1 _ hmem) r hr rfl
+  have hj2 : j < 2 := by simpa [ECfg.keyTable, Nat.one_shiftLeft] using hj
+  have he := c.tuple_eq ht
+    (by intro e he
+        simp only [ECfg.keyPullE, List.mem_cons] at he
+        rcases he with rfl | he
+        · exact rowZ_range _ _ _ _ _
+        · exact mem_tuple_range (rowZ_range _ _ _ _) he)
+    (by intro e he
+        simp only [ECfg.keyPullE, List.mem_cons] at he
+        rcases he with rfl | he
+        · simp [evalZ]
+        · exact mem_tuple_range (E_range r) he)
+  simp only [ECfg.keyPullE, ECfg.ecQCols, List.map_cons, List.map_append, map_cols, col, evalZ,
+    List.cons.injEq] at he
+  obtain ⟨hlive, hrest⟩ := he
+  have hj0 : j = 0 := by
+    rcases (show j = 0 ∨ j = 1 by omega) with rfl | rfl
+    · rfl
+    · have : rowZ (d := ecdsaDescriptor c) pub w c.keyTable 1 "live" = 0 :=
+        pre_int (v := 0) hpre.keyLive1 (c.small_lt hwf (Nat.zero_le 1))
+      omega
+  subst hj0
+  have l1 : ((limbCols "qx" c.L).map (Kr c pub w)).length = ((limbCols "qx" c.L).map (E c pub w r)).length := by
+    simp [limbCols]
+  obtain ⟨hx, hy⟩ := List.append_inj hrest l1
+  exact ⟨hx.symm, hy.symm⟩
+
 /-! ## `rng` -/
 
 /-- **Every row of `ec` has its range-checked columns in `[0, 2^W)`**, from the pulls into
@@ -548,7 +588,7 @@ theorem ec_range (hwf : c.WF) (h : Sat (ecdsaDescriptor c) pub w) {r : Nat} (hr 
   cases hp : c.pull
   · simp [ECfg.ecRangeCols, hp] at hk
   · have hmem : ECfg.rngPull k ∈ (ecdsaDescriptor c).logupPulls :=
-      List.mem_cons_of_mem _ (List.mem_map.mpr ⟨k, hk, rfl⟩)
+      List.mem_cons_of_mem _ (List.mem_append_left _ (List.mem_map.mpr ⟨k, hk, rfl⟩))
     obtain ⟨j, hj, ht, _⟩ := logupPullSat_sound_row (p := ECfg.rngPull k) c.find_ec (c.find_rng hp) hwf.hrowsP
       (h.2.1 _ hmem) r hr rfl
     have hjW : j < 2 ^ c.cfg.W := by simpa [ECfg.rngTable, Nat.one_shiftLeft] using hj
