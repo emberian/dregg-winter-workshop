@@ -58,6 +58,7 @@ import Dsig.Hypergraph.ChainStep
 import Dsig.Hypergraph.ModelEmit
 import Dsig.Hypergraph.DcborFast
 import Dsig.Hypergraph.Artifacts
+import Dsig.Hypergraph.WeldGadgets
 import Dsig.Datalog.StratifiedCalm
 import Dsig.Datalog.SccStratification
 import Dsig.Datalog.Positive
