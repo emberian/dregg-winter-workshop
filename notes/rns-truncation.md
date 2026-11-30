@@ -188,3 +188,15 @@ Total: 15,243.5 MB and 1,109 stage rounds (bit-dealt) against 1,694.9 MB and 384
 | `setup` | 0.0 | 0 | 0.0 | 0 | 1.0x |
 
 Not yet measured: the 48-token Bonsai block against the 97.6 GB baseline (the 8-token ratio is the in-place figure for now; the decay matrix grows quadratically in T, so the 48-token ratio is a separate measurement, not an extrapolation).
+
+## 9. The degree-0 spline proposal (Gemini reply #13, Q4), checked against `spline_v2`
+
+The proposal claims about 764 B per one-tick ReLU or degree-0 `exp` gate against `spline_v2`'s 5,696 B. Item by item:
+
+- *Masks expanded from the dealer's pair seed with each evaluator, in range by construction*: this is already `spline_v2`'s construction (`A = q_da`, `B = q_db`, section 7).
+- *The DPF index read linearly from the verified one-hot*: already `spline_v2`'s point check (`I = sum_i i u_i`).
+- *One carry bit instead of F + 2*: at `F = 0` `spline_v2` already deals `F + 1 = 1` bit of `S` plus the hint bit `c2`. The `F + 2` bits cost about 3.2 KB only at the 16-fraction-bit test table the 5,696 B was measured on (18 of its 23 squared values are those bits). The 764 B and 5,696 B figures are for different tables, so the ratio between them is not a measurement of the proposal.
+- *Degree-0 payload*: the key size `8 + 16 (k - 3) + 64 (2 l + 2 l)` already scales with the payload length `l`; a degree-0 table has `l = 1`.
+- *Bit squares and zero tests batched across the layer* (one coin-combined zero test per call, the bits checked with one sacrificed inner-product relation instead of one square each): not built. This is the part of the proposal that would change the bytes; it is listed as open in section 7.
+
+Not measured yet: `spline_v2`'s bytes per gate on the one-tick (`F = 0`) tables and the 4,096-bucket `exp` table actually used, which is the baseline any batching has to be compared against.
