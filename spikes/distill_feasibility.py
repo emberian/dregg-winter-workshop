@@ -253,11 +253,35 @@ def load_tokens(tok, split, max_chars):
     return torch.tensor(ids, dtype=torch.long)
 
 
-def batches(ids, B, T, gen):
+EOT = 0  # SmolLM2's <|endoftext|>, also its BOS
+
+
+def batches(ids, B, T, gen, bos=False, eot_rate=0.0):
+    """Random training windows. With `bos`, every window starts with BOS, as inference
+    does. With `eot_rate`, that fraction of windows gets one <|endoftext|> at a random
+    position, as packed multi-document text has."""
     n = (len(ids) - 1) // T
     while True:
         j = torch.randint(0, n, (B,), generator=gen)
-        yield torch.stack([ids[x * T:(x + 1) * T] for x in j.tolist()])
+        xs = []
+        for x in j.tolist():
+            w = ids[x * T:(x + 1) * T].clone()
+            if bos:
+                w = torch.cat([torch.tensor([EOT]), w[:-1]])
+            if eot_rate > 0 and torch.rand(1, generator=gen).item() < eot_rate:
+                w[int(torch.randint(16, T - 16, (1,), generator=gen))] = EOT
+            xs.append(w)
+        yield torch.stack(xs)
+
+
+def window(ids, j, T, bos, eot_at=None):
+    """Test window j as T + 1 tokens (inputs and next-token targets)."""
+    w = ids[j * T:(j + 1) * T + 1].clone()
+    if bos:
+        w = torch.cat([torch.tensor([EOT]), w[:-1]])
+    if eot_at is not None:
+        w[eot_at] = EOT
+    return w
 
 
 # ---------------------------------------------------------------- forward with replacements
@@ -289,39 +313,47 @@ def run(t: Teacher, ids, cs, lo, hi, repl=None, capture=None):
 
 
 @torch.no_grad()
-def find_sink_windows(t, ids, cs, lo, T, want, factor=20.0):
-    """Non-overlapping test windows that contain, at a position > 0, a token whose residual
-    RMS at the input of block `lo` exceeds `factor` times the window median: a massive
-    activation the public per-position scale (which special-cases position 0 only) cannot
-    anticipate. Returns (window starts, positions of those tokens). In SmolLM2 at T = 512
-    these sit at position 1, on some tokens only (a digit after a digit, for one); the same
-    token later in a window is ordinary, so windows are used as cut, not re-centred."""
-    starts, where = [], []
-    n = (len(ids) - 1) // T
-    for b in range(0, n, 8):
-        js = list(range(b, min(n, b + 8)))
-        x = torch.stack([ids[j * T:(j + 1) * T] for j in js]).to(t.device)
-        h = t.embed(x)
-        for i in range(lo):
-            h = t.block(i, h, cs)
-        r = h.pow(2).mean(-1).sqrt()[:, 1:]
-        for bi in range(len(js)):
-            hit = (r[bi] > factor * r[bi].median()).nonzero().flatten()
-            if len(hit):
-                starts.append(js[bi] * T)
-                where.append([int(p) + 1 for p in hit])
-        if len(starts) >= want:
-            break
-    if not starts:
-        raise SystemExit("no sink windows found: the stress evaluation would be empty")
-    return starts[:want], where[:want]
+def resid_rms(t, x, cs, lo):
+    h = t.embed(x)
+    for i in range(lo):
+        h = t.block(i, h, cs)
+    return h.pow(2).mean(-1).sqrt()
 
 
 @torch.no_grad()
-def evaluate(t, test_ids, cs, lo, hi, repl, T, starts):
+def find_sink_windows(t, ids, cs, lo, T, want, bos, factor=20.0):
+    """Test windows with a massive-activation token after position 0: a residual RMS at the
+    input of block `lo` above `factor` times the window median, which the public
+    per-position scale (position 0 special-cased) cannot anticipate.
+
+    Without BOS these are the windows the model itself puts a sink at position 1 in (in
+    SmolLM2 at T = 512, on some tokens only: a digit after a digit, for one). With BOS
+    there are none of those; instead each window gets one <|endoftext|> at a position
+    that depends on the window, as a document separator in private multi-document input
+    would, and the window is kept only if that position is measured to be a sink.
+    Returns (windows, sink positions)."""
+    wins, where = [], []
+    n = (len(ids) - 1) // T
+    for j in range(n):
+        eot_at = (100 + 37 * j) % 300 + 100 if bos else None
+        w = window(ids, j, T, bos, eot_at)
+        r = resid_rms(t, w[:-1][None].to(t.device), cs, lo)[0, 1:]
+        hit = (r > factor * r.median()).nonzero().flatten().add(1).tolist()
+        if hit and (eot_at is None or eot_at in hit):
+            wins.append(w)
+            where.append(hit)
+        if len(wins) >= want:
+            break
+    if not wins:
+        raise SystemExit("no sink windows found: the stress evaluation would be empty")
+    return wins, where
+
+
+@torch.no_grad()
+def evaluate(t, cs, lo, hi, repl, wins):
     nll, kl, ntok = 0.0, 0.0, 0
-    for j in starts:
-        x = test_ids[j:j + T + 1].to(t.device)
+    for w in wins:
+        x = w.to(t.device)
         inp, tgt = x[:-1][None], x[1:][None]
         lp = run(t, inp, cs, lo, hi, repl).log_softmax(-1)
         tl = run(t, inp, cs, lo, hi, None).log_softmax(-1)
@@ -332,10 +364,10 @@ def evaluate(t, test_ids, cs, lo, hi, repl, T, starts):
 
 
 @torch.no_grad()
-def measure_sigma(t, train_ids, cs, lo, hi, T, device):
+def measure_sigma(t, train_ids, cs, lo, hi, T, device, bos):
     """Mean RMS of each norm's input, position 0 separately, over 8 sequences."""
     cap = {}
-    ids = torch.stack([train_ids[j * T:(j + 1) * T] for j in range(8)]).to(device)
+    ids = torch.stack([window(train_ids, j, T, bos)[:-1] for j in range(8)]).to(device)
     run(t, ids, cs, 0, 0, None, capture=cap)
     out = {}
     for i in range(lo, hi):
@@ -352,12 +384,12 @@ def measure_sigma(t, train_ids, cs, lo, hi, T, device):
 
 
 @torch.no_grad()
-def window_kls(t, ids, cs, lo, hi, repl, T):
-    """KL(teacher || model) for every non-overlapping length-T window of `ids`, one value
-    per window. The mean over a few windows hides a tail; this does not."""
+def window_kls(t, ids, cs, lo, hi, repl, T, bos):
+    """KL(teacher || model) for every non-overlapping length-T test window, one value per
+    window. The mean over a few windows hides a tail; this does not."""
     out = []
     for j in range((len(ids) - 1) // T):
-        x = ids[j * T:(j + 1) * T][None].to(t.device)
+        x = window(ids, j, T, bos)[:-1][None].to(t.device)
         tl = run(t, x, cs, lo, hi, None).log_softmax(-1)
         sl = run(t, x, cs, lo, hi, repl).log_softmax(-1)
         out.append((tl.exp() * (tl - sl)).sum(-1).mean().item())
@@ -390,6 +422,9 @@ def main():
     ap.add_argument("--eval-seqs", type=int, default=24)
     ap.add_argument("--sink-seqs", type=int, default=8)
     ap.add_argument("--tail", action="store_true", help="per-window KL over every test window")
+    ap.add_argument("--bos", action="store_true", help="every training and test window starts with BOS")
+    ap.add_argument("--eot-rate", type=float, default=0.0,
+                    help="fraction of training windows given one <|endoftext|> at a random position")
     ap.add_argument("--save", default="", help="prefix for saving each variant's student weights")
     ap.add_argument("--train-chars", type=int, default=40_000_000)
     ap.add_argument("--device", default="mps" if torch.backends.mps.is_available() else "cpu")
@@ -425,16 +460,16 @@ def main():
     print(f"train tokens {len(train_ids):,}, test tokens {len(test_ids):,}, tokenised in {time.time()-t0:.0f}s")
     lo, hi = args.lo, args.hi
     k = hi - lo
-    sig = measure_sigma(t, train_ids, cs, lo, hi, args.T, dev)
+    sig = measure_sigma(t, train_ids, cs, lo, hi, args.T, dev, args.bos)
     res = {"teacher": args.teacher, "range": [lo, hi], "args": vars(args), "sigma": sig, "variants": {}}
-    plain = [j * args.T for j in range(args.eval_seqs)]
-    sinks, sink_pos = find_sink_windows(t, test_ids, cs, lo, args.T, args.sink_seqs)
+    plain = [window(test_ids, j, args.T, args.bos) for j in range(args.eval_seqs)]
+    sinks, sink_pos = find_sink_windows(t, test_ids, cs, lo, args.T, args.sink_seqs, args.bos)
     print(f"{len(sinks)} test windows with a massive-activation token after position 0, at positions {sink_pos}")
-    res["sink_window_starts"], res["sink_positions"] = sinks, sink_pos
+    res["sink_positions"] = sink_pos
 
     def ev(repl):
-        p, k_ = evaluate(t, test_ids, cs, lo, hi, repl, args.T, plain)
-        sp, sk = evaluate(t, test_ids, cs, lo, hi, repl, args.T, sinks)
+        p, k_ = evaluate(t, cs, lo, hi, repl, plain)
+        sp, sk = evaluate(t, cs, lo, hi, repl, sinks)
         return {"ppl": p, "kl": k_, "sink_ppl": sp, "sink_kl": sk}
 
     def show(label, r):
@@ -443,7 +478,7 @@ def main():
     for name, repl in (("teacher", None), ("skip", "skip")):
         res[name] = ev(repl)
         show(name, res[name])
-    skip_k = window_kls(t, test_ids, cs, lo, hi, "skip", args.T) if args.tail else None
+    skip_k = window_kls(t, test_ids, cs, lo, hi, "skip", args.T, args.bos) if args.tail else None
     if skip_k is not None:
         res["skip"]["tail"] = tail(skip_k, None)
         print("skip tail", res["skip"]["tail"], flush=True)
@@ -460,7 +495,7 @@ def main():
         opt = torch.optim.AdamW(params, lr=args.lr, weight_decay=0.0, betas=(0.9, 0.95))
         sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, args.steps, eta_min=args.lr / 30)
         curve, nonfinite = [], []
-        it = batches(train_ids, args.B, args.T, gen)
+        it = batches(train_ids, args.B, args.T, gen, args.bos, args.eot_rate)
         for step in range(args.steps):
             ids = next(it).to(dev)
             lam = min(1.0, step / max(1, args.anneal * args.steps))
@@ -542,7 +577,7 @@ def main():
                           "kl_nonfinite_steps": kl_nonfinite})
         if args.tail:
             r = list(repl) if kind != "loop" else repl
-            entry["tail"] = tail(window_kls(t, test_ids, cs, lo, hi, r, args.T), skip_k)
+            entry["tail"] = tail(window_kls(t, test_ids, cs, lo, hi, r, args.T, args.bos), skip_k)
             print(f"{kind} tail", entry["tail"], flush=True)
         if args.save:
             torch.save(repl.state_dict(), f"{args.save}_{kind}.pt")
@@ -554,8 +589,8 @@ def main():
             mods = list(repl) if kind != "loop" else [repl]
             out_max = [0.0] * (k if kind != "loop" else k)
             mid_max = [0.0] * len(out_max)
-            for j in plain + sinks:
-                x = test_ids[j:j + args.T][None].to(dev)
+            for w in plain + sinks:
+                x = w[:-1][None].to(dev)
                 h = t.embed(x)
                 for i in range(lo):
                     h = t.block(i, h, cs)
@@ -571,8 +606,8 @@ def main():
                         out_max[jj] = max(out_max[jj], h.abs().max().item())
                         mid_max[jj] = max(mid_max[jj], m.last_mid.abs().max().item())
             teacher_max = []
-            for j in plain + sinks:
-                x = test_ids[j:j + args.T][None].to(dev)
+            for w in plain + sinks:
+                x = w[:-1][None].to(dev)
                 cap = {}
                 run(t, x, cs, 0, 0, None, capture=cap)
                 teacher_max.append([cap[i].abs().max().item() for i in range(lo + 1, hi + 1)])
