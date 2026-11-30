@@ -564,6 +564,200 @@ impl Party {
     }
 }
 
+/// One plane's Beaver tuple as an evaluator holds it.
+struct Triple {
+    al: Vec<u64>,
+    be: Vec<u64>,
+    ga: Vec<u64>,
+    a2: Vec<u64>,
+    g2: Vec<u64>,
+    mal: Vec<u64>,
+    mbe: Vec<u64>,
+    mga: Vec<u64>,
+}
+
+impl Party {
+    /// Dealer side of one plane's product tuple `(alpha, beta, gamma = alpha beta_map)` with its sacrifice tuple
+    /// `(alpha_2, gamma_2 = alpha_2 beta_map)` (as `mul_map_at`). `bad`: `gamma + TAMPER_DELTA` for element 0 with a
+    /// consistent MAC.
+    fn deal_triple<F: Fld>(&self, a: usize, b: usize, c: u64, map: &[u32], m: usize, bad: bool, off: &mut Vec<u64>) {
+        let n = map.len();
+        let mut sa = self.ps(a, &format!("mul2/a/{}", F::TAG), c);
+        let mut sb = self.ps(b, &format!("mul2/b/{}", F::TAG), c);
+        let (aa, ba, ga) = (F::rands(&mut sa, n), F::rands(&mut sa, m), F::rands(&mut sa, n));
+        let (ab, bb) = (F::rands(&mut sb, n), F::rands(&mut sb, m));
+        let (al, be) = (F::vadd(&aa, &ab), F::vadd(&ba, &bb));
+        let mut gam: Vec<u64> = (0..n).map(|i| F::mul(al[i], be[map[i] as usize])).collect();
+        if bad {
+            gam[0] = F::add(gam[0], TAMPER_DELTA);
+        }
+        let mut s2a = self.ps(a, &format!("mul2/s/{}", F::TAG), c);
+        let (a2a, g2a) = (F::rands(&mut s2a, n), F::rands(&mut s2a, n));
+        let a2b = F::rands(&mut self.ps(b, &format!("mul2/s/{}", F::TAG), c), n);
+        off.extend(F::vsub(&gam, &ga));
+        let kd = F::add(self.dkf::<F>(a), self.dkf::<F>(b));
+        let mut mu = self.ps(a, &format!("mul2/mac/{}", F::TAG), c);
+        for v in [&al, &be, &gam] {
+            let u = F::rands(&mut mu, v.len());
+            off.extend(v.iter().zip(&u).map(|(&x, &w)| F::sub(F::mul(kd, x), w)));
+        }
+        off.extend((0..n).map(|i| F::sub(F::mul(F::add(a2a[i], a2b[i]), be[map[i] as usize]), g2a[i])));
+    }
+
+    /// Evaluator side of [`Party::deal_triple`]; `b` reads its part of the dealer's message at `pos`.
+    fn recv_triple<F: Fld>(&self, d: usize, c: u64, n: usize, m: usize, msg: &[u64], pos: &mut usize) -> Triple {
+        let lead = self.id == (d + 1) % 3;
+        let mut s = self.ps(d, &format!("mul2/{}/{}", if lead { "a" } else { "b" }, F::TAG), c);
+        let (al, be) = (F::rands(&mut s, n), F::rands(&mut s, m));
+        let mut s2 = self.ps(d, &format!("mul2/s/{}", F::TAG), c);
+        let a2 = F::rands(&mut s2, n);
+        let mut take = |pos: &mut usize, k: usize| {
+            let v = msg[*pos..*pos + k].to_vec();
+            *pos += k;
+            v
+        };
+        let (ga, ua, ub, ug, g2) = if lead {
+            let ga = F::rands(&mut s, n);
+            let g2 = F::rands(&mut s2, n);
+            let mut mu = self.ps(d, &format!("mul2/mac/{}", F::TAG), c);
+            (ga, F::rands(&mut mu, n), F::rands(&mut mu, m), F::rands(&mut mu, n), g2)
+        } else {
+            (take(pos, n), take(pos, n), take(pos, m), take(pos, n), take(pos, n))
+        };
+        let kd = self.dkf::<F>(d);
+        let mac = |base: &[u64], sh: &[u64]| -> Vec<u64> { base.iter().zip(sh).map(|(&u, &v)| F::add(u, F::mul(kd, v))).collect() };
+        let (mal, mbe, mga) = (mac(&ua, &al), mac(&ub, &be), mac(&ug, &ga));
+        Triple { al, be, ga, a2, g2, mal, mbe, mga }
+    }
+
+    /// Padded hand-over of the dealer's shares to `a` for both planes (as `hand_msg`, per-plane pads from `seed(d, b)`).
+    fn hand2_msg(&self, b: usize, hc: u64, x: &Au2, y: &Au2) -> Vec<u8> {
+        let mut msg = Vec::new();
+        let mut sp = Stream::new(&self.pair[b], "hand2/p", hc);
+        for v in [&x.p.v, &x.p.m, &y.p.v, &y.p.m] {
+            msg.extend(FP::vsub(v, &FP::rands(&mut sp, v.len())));
+        }
+        let mut sq = Stream::new(&self.pair[b], "hand2/q", hc);
+        for v in [&x.q.v, &x.q.m, &y.q.v, &y.q.m] {
+            msg.extend(FQ::vsub(v, &FQ::rands(&mut sq, v.len())));
+        }
+        enc_u64(&msg)
+    }
+
+    /// One plane of the evaluators' Beaver product after the opening: the output shares and the sacrifice residual.
+    #[allow(clippy::too_many_arguments)]
+    fn mul_plane<F: Fld>(&self, d: usize, lead: bool, map: &[u32], e: &[u64], f: &[u64], rho: &[u64], tch: u64, tau: &[u64], tr: &Triple) -> (Au, u64) {
+        let n = map.len();
+        let k = self.kpf::<F>(d);
+        let mut sres = 0u64;
+        for i in 0..n {
+            let r = F::sub(F::sub(F::mul(tch, tr.ga[i]), tr.g2[i]), F::mul(rho[i], tr.be[map[i] as usize]));
+            sres = F::add(sres, F::mul(tau[i], r));
+        }
+        let mut z = Vec::with_capacity(n);
+        let mut mz = Vec::with_capacity(n);
+        for i in 0..n {
+            let j = map[i] as usize;
+            let ee = F::mul(e[i], f[j]);
+            let mut zv = F::add(tr.ga[i], F::add(F::mul(e[i], tr.be[j]), F::mul(f[j], tr.al[i])));
+            if lead {
+                zv = F::add(zv, ee);
+            }
+            z.push(zv);
+            mz.push(F::add(F::add(tr.mga[i], F::mul(k, ee)), F::add(F::mul(e[i], tr.mbe[j]), F::mul(f[j], tr.mal[i]))));
+        }
+        (Au { v: z, m: mz }, sres)
+    }
+
+    /// Two-plane `z_i = x_i y_map(i)`: `mul_map` with a dealer tuple per plane, sacrificed per plane under the evaluator
+    /// pair's coins, one offline message and one online round for both planes. The product is pair-held by the
+    /// evaluators.
+    pub fn mul_map2(&mut self, x: &Au2, y: &Au2, map: &[u32]) -> Au2 {
+        let (n, m) = (x.len(), y.len());
+        assert_eq!(map.len(), n);
+        let (c, d, a, b) = self.begin(None);
+        let me = self.id;
+        let hc = self.next_hand();
+        if me == d {
+            let bad = self.fire("mul2_triple");
+            let mut off = Vec::with_capacity(2 * (5 * n + 2 * m));
+            self.deal_triple::<FP>(a, b, c, map, m, bad, &mut off);
+            self.deal_triple::<FQ>(a, b, c, map, m, false, &mut off);
+            self.dealt_elements.fetch_add((2 * (3 * n + m)) as u64, std::sync::atomic::Ordering::Relaxed);
+            self.net.exchange(vec![(b, enc_u64(&off))], &[], Traffic::Offline);
+            let msg = self.hand2_msg(b, hc, x, y);
+            self.net.exchange(vec![(a, msg)], &[], Traffic::Online);
+            return Au2::zeros(n);
+        }
+        let lead = me == a;
+        let other = if lead { b } else { a };
+        let off = if lead { Vec::new() } else { dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap()) };
+        let mut pos = 0;
+        let tp = self.recv_triple::<FP>(d, c, n, m, &off, &mut pos);
+        let tq = self.recv_triple::<FQ>(d, c, n, m, &off, &mut pos);
+        assert_eq!(pos, off.len());
+        // Inputs with the dealer's shares folded in.
+        let mut xs = x.clone();
+        let mut ys = y.clone();
+        if lead {
+            let v = dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Online).pop().unwrap());
+            let mut at = 0;
+            let mut fold = |dst: &mut Vec<u64>, q: bool| {
+                let k = dst.len();
+                *dst = if q { FQ::vadd(dst, &v[at..at + k]) } else { FP::vadd(dst, &v[at..at + k]) };
+                at += k;
+            };
+            fold(&mut xs.p.v, false);
+            fold(&mut xs.p.m, false);
+            fold(&mut ys.p.v, false);
+            fold(&mut ys.p.m, false);
+            fold(&mut xs.q.v, true);
+            fold(&mut xs.q.m, true);
+            fold(&mut ys.q.v, true);
+            fold(&mut ys.q.m, true);
+        } else {
+            let mut sp = Stream::new(&self.pair[d], "hand2/p", hc);
+            for v in [&mut xs.p.v, &mut xs.p.m, &mut ys.p.v, &mut ys.p.m] {
+                *v = FP::vadd(v, &FP::rands(&mut sp, v.len()));
+            }
+            let mut sq = Stream::new(&self.pair[d], "hand2/q", hc);
+            for v in [&mut xs.q.v, &mut xs.q.m, &mut ys.q.v, &mut ys.q.m] {
+                *v = FQ::vadd(v, &FQ::rands(&mut sq, v.len()));
+            }
+        }
+        let mut coin = Stream::new(&self.pair[other], "mul2/coin", c);
+        let (tchp, tchq) = (FP::rand(&mut coin), FQ::rand(&mut coin));
+        let (taup, tauq) = (FP::rands(&mut coin, n), FQ::rands(&mut coin, n));
+        // e, f, rho per plane, one message.
+        let mut ef = FP::vsub(&xs.p.v, &tp.al);
+        ef.extend(FP::vsub(&ys.p.v, &tp.be));
+        ef.extend((0..n).map(|i| FP::sub(FP::mul(tchp, tp.al[i]), tp.a2[i])));
+        ef.extend(FQ::vsub(&xs.q.v, &tq.al));
+        ef.extend(FQ::vsub(&ys.q.v, &tq.be));
+        ef.extend((0..n).map(|i| FQ::sub(FQ::mul(tchq, tq.al[i]), tq.a2[i])));
+        if lead && self.fire("mul2_open") {
+            ef[0] = FP::add(ef[0], TAMPER_DELTA);
+        }
+        let th = dec_u64(&self.net.exchange(vec![(other, enc_u64(&ef))], &[other], Traffic::Online).pop().unwrap());
+        let w = 2 * n + m;
+        let sum = |o: usize, k: usize, q: bool| -> Vec<u64> { (o..o + k).map(|i| if q { FQ::add(ef[i], th[i]) } else { FP::add(ef[i], th[i]) }).collect() };
+        let (ep, fpv, rp) = (sum(0, n, false), sum(n, m, false), sum(n + m, n, false));
+        let (eq, fq, rq) = (sum(w, n, true), sum(w + n, m, true), sum(w + n + m, n, true));
+        self.record(d, &ep, &FP::vsub(&xs.p.m, &tp.mal));
+        self.record(d, &fpv, &FP::vsub(&ys.p.m, &tp.mbe));
+        self.record_q(d, &eq, &FQ::vsub(&xs.q.m, &tq.mal));
+        self.record_q(d, &fq, &FQ::vsub(&ys.q.m, &tq.mbe));
+        let (zp, sp) = self.mul_plane::<FP>(d, lead, map, &ep, &fpv, &rp, tchp, &taup, &tp);
+        let (zq, sq) = self.mul_plane::<FQ>(d, lead, map, &eq, &fq, &rq, tchq, &tauq, &tq);
+        self.sacrificed += 2;
+        if self.checks.sacrifice {
+            self.record_test_f::<FP>(d, &[sp]);
+            self.record_test_f::<FQ>(d, &[sq]);
+        }
+        Au2 { p: zp, q: zq }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -824,6 +1018,152 @@ mod tests {
         // `range_check_rns` with `d1 = call mod 3 = 0` (the first call), tuple dealer `d1 + 2 = 2`.
         let acc = run_range("range-tuple", Cfg { tamper: Some(("range_tuple2", 2)), ..Default::default() }, &[(1234, 1234)], k);
         assert_eq!(acc, vec![false]);
+    }
+
+    /// `mul_map2` then `trunc_rns`, one element pair per input, inputs as pair values of custodians 1 and 2; the output
+    /// opened (MAC-checked in both planes). Per input: the opened integer or an abort.
+    fn run_mul(tag: &str, cfg: Cfg, xy: &[(i128, i128)], s: u32) -> Vec<Outcome> {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let msg = info.payload().downcast_ref::<String>().cloned().unwrap_or_default();
+            if !msg.contains("MAC check with custodian") {
+                prev(info);
+            }
+        }));
+        let dir = std::env::temp_dir().join(format!("rns-gate-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(dir.join("client.sock")).unwrap();
+        let client = std::thread::spawn(move || (0..3).map(|_| Link::new(listener.accept().unwrap().0).unwrap()).collect::<Vec<_>>());
+        let tag = tag.to_string();
+        let hs: Vec<_> = (0..3)
+            .map(|id| {
+                let dir = dir.clone();
+                let xy = xy.to_vec();
+                let tag = tag.clone();
+                std::thread::spawn(move || {
+                    let pair: [[u8; 32]; 3] = std::array::from_fn(|j| if j == id { [0u8; 32] } else { seed(&tag, id, j) });
+                    let mut p = Party::new(Mesh::start(id, &dir, false).unwrap(), pair, seed(&tag, id, id + 10));
+                    p.checks.sacrifice = !cfg.weaken_mac;
+                    if let Some((class, who)) = cfg.tamper {
+                        if who == id {
+                            p.tamper = Some(class.into());
+                        }
+                    }
+                    xy.iter()
+                        .map(|&(x, y)| {
+                            p.tamper_fired = false;
+                            catch_unwind(AssertUnwindSafe(|| {
+                                let xa = p.pair_value(1, 2, &[x]);
+                                let ya = p.pair_value(1, 2, &[y]);
+                                let z = p.mul_map2(&xa, &ya, &[0]);
+                                let t = if s > 0 { p.trunc_rns(&z, 58, s, None) } else { z };
+                                let (zp, mzp, zq, mzq) = p.open2(2, &t);
+                                if p.id != 2 {
+                                    p.record(2, &zp, &mzp);
+                                    p.record_q(2, &zq, &mzq);
+                                }
+                                p.flush();
+                                if p.id != 2 { Some((zp[0], zq[0])) } else { None }
+                            }))
+                            .ok()
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let per: Vec<Vec<Option<Option<(u64, u64)>>>> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+        drop(client.join().unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::panic::take_hook();
+        let pinv = p61_inv_mod_m61();
+        (0..xy.len())
+            .map(|k| match (per[0][k], per[1][k], per[2][k]) {
+                (Some(Some(o0)), Some(Some(o1)), Some(None)) if o0 == o1 => Outcome::Out(crt_centered(o0.0, o0.1, pinv)),
+                (Some(Some(_)), Some(Some(_)), Some(None)) => Outcome::Disagree,
+                _ => Outcome::Abort,
+            })
+            .collect()
+    }
+
+    /// The two-plane product is the integer product in both planes (beyond `p61`, so a single plane could not hold
+    /// it), and a product then a truncation is within two units of `x y / 2^s`.
+    #[test]
+    fn mul_map2_is_the_integer_product_in_both_planes() {
+        let xy = [(3i128, 5i128), (-7, 11), (1 << 40, (1 << 40) + 3), (-(1 << 45) + 1, (1 << 44) - 5), (0, 123)];
+        let out = run_mul("mul-exact", Cfg::default(), &xy, 0);
+        for (&(x, y), o) in xy.iter().zip(&out) {
+            assert_eq!(o.out(), x * y, "x {x} y {y}");
+        }
+        let out = run_mul("mul-trunc", Cfg::default(), &xy, 30);
+        for (&(x, y), o) in xy.iter().zip(&out) {
+            assert!(((o.out() << 30) - x * y).abs() < 1 << 31, "x {x} y {y}: {o:?}");
+        }
+    }
+
+    /// The dealer's `gamma + delta` (consistent MAC) is rejected by the sacrifice; with the sacrifice off it is accepted
+    /// and the product is off by `delta`. A wrong share of `e` is rejected by the MAC check.
+    #[test]
+    fn mul_map2_rejects_a_bad_triple_and_a_wrong_opening_share() {
+        let xy = [(1_000_003i128, 999_983i128)];
+        // The product is the first call, dealer `0`.
+        let real = run_mul("mul-tri", Cfg { tamper: Some(("mul2_triple", 0)), ..Default::default() }, &xy, 0);
+        assert_eq!(real, vec![Outcome::Abort]);
+        let weak = run_mul("mul-tri", Cfg { tamper: Some(("mul2_triple", 0)), weaken_mac: true, ..Default::default() }, &xy, 0);
+        // gamma moved in plane p only: the two planes no longer name x y.
+        assert!(matches!(weak[0], Outcome::Out(z) if z != xy[0].0 * xy[0].1), "{weak:?}");
+        let open = run_mul("mul-open", Cfg { tamper: Some(("mul2_open", 1)), ..Default::default() }, &xy, 0);
+        assert_eq!(open, vec![Outcome::Abort]);
+    }
+
+    /// Bytes per element of a product followed by a truncation, the unit most of the block is made of: `mul` + `trunc_v`
+    /// (today) against `mul_map2` + `trunc_rns`, same custodians, 1000 elements.
+    #[test]
+    fn product_then_truncation_cost_per_element() {
+        const NE: usize = 1000;
+        let dir = std::env::temp_dir().join(format!("rns-gate-{}-cost-mul", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(dir.join("client.sock")).unwrap();
+        let client = std::thread::spawn(move || (0..3).map(|_| Link::new(listener.accept().unwrap().0).unwrap()).collect::<Vec<_>>());
+        let hs: Vec<_> = (0..3)
+            .map(|id| {
+                let dir = dir.clone();
+                std::thread::spawn(move || {
+                    let pair: [[u8; 32]; 3] = std::array::from_fn(|j| [(id.min(j) * 3 + id.max(j)) as u8 + 1; 32]);
+                    let mut p = Party::new(Mesh::start(id, &dir, false).unwrap(), pair, [id as u8 + 100; 32]);
+                    let xs: Vec<i128> = (0..NE).map(|i| i as i128 * 977 - 400_000).collect();
+                    let x1: Vec<u64> = xs.iter().map(|&v| if id == 0 { fp_from_i128(v) } else { 0 }).collect();
+                    let xa = p.auth3(&x1);
+                    let x2 = p.pair_value(1, 2, &xs);
+                    let mut out = Vec::new();
+                    for new in [false, true] {
+                        let (b0, r0) = (p.net.peer_bytes().iter().map(|x| x.0).sum::<u64>(), p.net.stats.values().map(|s| s.rounds).sum::<u64>());
+                        if new {
+                            let z = p.mul_map2(&x2, &x2, &(0..NE as u32).collect::<Vec<_>>());
+                            p.trunc_rns(&z, 40, 10, None);
+                        } else {
+                            let z = p.mul(&xa, &xa);
+                            p.trunc_v(&z, 40, 10, true, None);
+                        }
+                        p.flush();
+                        let (b1, r1) = (p.net.peer_bytes().iter().map(|x| x.0).sum::<u64>(), p.net.stats.values().map(|s| s.rounds).sum::<u64>());
+                        out.push((b1 - b0, r1 - r0));
+                    }
+                    out
+                })
+            })
+            .collect();
+        let per: Vec<Vec<(u64, u64)>> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+        drop(client.join().unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+        for (k, what) in ["mul + trunc_v (Fp61, bit-dealt)", "mul_map2 + trunc_rns (two planes)"].iter().enumerate() {
+            let bytes: u64 = per.iter().map(|v| v[k].0).sum();
+            let rounds = per.iter().map(|v| v[k].1).max().unwrap();
+            eprintln!("cost {what}: {:.1} bytes per element (three custodians), {rounds} online rounds (max custodian, incl. flush)", bytes as f64 / NE as f64);
+        }
+        let b: Vec<u64> = (0..2).map(|k| per.iter().map(|v| v[k].0).sum()).collect();
+        assert!(b[1] * 10 < b[0], "two-plane product + truncation is not 10x cheaper: {b:?}");
     }
 
     /// Bytes and rounds per element for 1000 elements: trunc_rns against trunc_v (bit-dealt, with and without its
