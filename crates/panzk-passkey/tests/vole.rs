@@ -11,6 +11,18 @@ fn arr32(s: &str) -> [u8; 32] {
     unhex(s).try_into().expect("32 bytes")
 }
 
+/// Every vector: its name, statement, assertion and the relation checks it fails.
+fn vectors_with_failing() -> Vec<(String, Statement, Assertion, Vec<String>)> {
+    let all: serde_json::Value = serde_json::from_str(include_str!("../vectors/assertions.json")).expect("json");
+    let failing: Vec<Vec<String>> = all
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["failing"].as_array().expect("a failing list").iter().map(|f| f.as_str().unwrap().to_string()).collect())
+        .collect();
+    vectors().into_iter().zip(failing).map(|((n, s, a), f)| (n, s, a, f)).collect()
+}
+
 fn vectors() -> Vec<(String, Statement, Assertion)> {
     let all: serde_json::Value = serde_json::from_str(include_str!("../vectors/assertions.json")).expect("json");
     all.as_array()
@@ -50,24 +62,19 @@ fn accepts(stmt: &Statement, a: &Assertion) -> bool {
     sys.check_statement(stmt).is_ok() && sys.witness(stmt, a).is_ok_and(|w| sys.holds(stmt, &w))
 }
 
+/// The half accepts a vector exactly when every check it fails is the signature. The signature is
+/// P-256's, which this half leaves to the prime-field proof and the MAC link (not built), so a
+/// tampered signature and a swapped key (the commitment is the other key's) pass here.
 #[test]
 fn the_binary_half_decides_every_check_but_the_signature() {
-    let mut seen = 0;
-    for (name, stmt, a) in vectors().into_iter().filter(|(_, s, _)| s.cdj_len == 132) {
-        // The signature is P-256's, which this half leaves to the prime-field proof and the MAC
-        // link (not built): a tampered signature passes every check this half makes.
-        let want = matches!(name.as_str(), "valid" | "valid_uv_required" | "tampered_signature");
-        assert_eq!(accepts(&stmt, &a), want, "{name}");
+    let (mut seen, mut signature_only) = (0, 0);
+    for (name, stmt, a, failing) in vectors_with_failing().into_iter().filter(|(_, s, _, _)| s.cdj_len == 132 || s.cdj_len == 241) {
+        let want = failing.iter().all(|f| f == "signature");
+        assert_eq!(accepts(&stmt, &a), want, "{name} (fails {failing:?})");
         seen += 1;
+        signature_only += (want && !failing.is_empty()) as usize;
     }
-    assert!(seen >= 14, "the 132-byte vectors ({seen})");
-}
-
-#[test]
-fn the_longer_shape_accepts_the_chrome_vector_and_rejects_its_forgeries() {
-    for (name, stmt, a) in vectors().into_iter().filter(|(_, s, _)| s.cdj_len == 241) {
-        assert_eq!(accepts(&stmt, &a), name == "valid_chrome_member", "{name}");
-    }
+    assert!(seen >= 17 && signature_only >= 2, "the vectors of emitted shapes ({seen}, {signature_only} failing only the signature)");
 }
 
 /// The P-256 forms name the key and digest bytes the honest run reads.
