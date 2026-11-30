@@ -183,3 +183,128 @@ measurements; no accelerator run was made. The fixed-point form maps to integer 
   at ε < 1/n from the Sinkhorn duals) is the natural candidate and is not built.
 - Vectorized CPU kernels (the measured per-iteration times are scalar).
 - The n = 256 stalls: a per-instance β_max or a final rounding-aware step.
+
+## The common certificate
+
+Every backend returns an `optcert::lp::LpCertificate` for `min cᵀx` over rows `aᵢx ≤ bᵢ` or
+`aᵢx = bᵢ` and a finite box on every variable: a primal point `x` and row multipliers `y`. The
+check (`LpCertificate::check`) is exact over the rationals: `x` in the box, every row holds, `yᵢ ≥ 0`
+on inequality rows, and `cᵀx − D(y)` within the stated gap bound, where
+`D(y) = −bᵀy + Σⱼ min(rⱼloⱼ, rⱼhiⱼ)`, `r = c + Aᵀy`. Because every variable is boxed, any `y` of the
+right signs gives a valid lower bound; the box absorbs the residual `r`, at a price of `|rⱼ|`
+times the width it is charged against. That is what lets a rounded approximate dual remain a
+certificate.
+
+Links to the Lean side:
+* `LpCertificate::farkas_rows` writes the dual half as an integer Farkas certificate for
+  `{A x ≤ b, box, cᵀx ≤ L}`, `L < D(y)`, accepted by `dsig_certs::lrat_farkas::check_farkas_unsat`.
+  Lean: `farkasUnsat_implies_infeasible_rat` (no rational `x`), so the LP optimum is at least `D(y)`.
+* The circuit for a committed right-hand side is `lp_bound` (`compileLpBoundDescriptor_sound`:
+  every rational `x` with `A x ≤ b`, `b` the committed column, has `claim ≤ c·x`). The pinned
+  instance is 16 rows × 3 variables; the dispatch LPs below need 340+ rows (with box rows) and 90
+  or 530 variables, beyond the descriptor's 62-variable tuple arity. Open: a multi-bus layout,
+  a user-dimension `dsig-emit` kind, and the `LpCertificate → lp_bound` bridge.
+* Infeasibility goes through the same certificate: `Lp::elastic` zeroes the costs and gives every
+  row slacks of cost 1; a checked certificate of the relaxation with `D(y) > 0` proves the LP
+  infeasible.
+
+Bit sizes: the exact simplex vertex and duals have 150–177-bit entries at 50 buses and 971–991 at
+300, so they fit neither `i128` nor the circuit's 24-bit window. Rounded to `2^-12`, the 50-bus
+seed-0 step dual loses 7.33 of 42075.44 (0.017%) to the box charge and exports as an `i128`
+Farkas certificate.
+
+## DC-OPF across the step (dual simplex, PDHG)
+
+Instances (`optcert::dcopf`): synthetic networks of the probe's shape from a seeded XOF, in
+cycle form: unit outputs and line flows as boxed variables, one balance row per bus and one
+Kirchhoff row per chord, integer data. 50 buses: 90 variables, 79 rows, 339–421 nonzeros.
+300 buses: 530 variables, 471 rows, 2667 nonzeros (seed 0). The step drops both zero-cost units
+and raises every load by 10%; the step optimum is 1.5–2.8× the base optimum. 50-bus seed 6's
+stepped case is infeasible, certified by the elastic relaxation at 54.64 MW, and is excluded below.
+
+Measured on hbox at load ~30 (`examples/optcert_dcopf*`, 9fded82–d4afb62). Pivot and iteration
+counts do not depend on load; times are upper bounds. The `--timing` run on a quiet bb2 core
+is queued.
+
+**Exact bounded dual simplex**, step solved cold (slack basis) and warm (the base's optimal basis):
+
+| buses | seeds | cold pivots | warm pivots | float ms cold / warm | exact step ms | cert bits | lifting steps |
+|---|---|---|---|---|---|---|---|
+| 50 | 7 | 87–93 | 5–12 | 0.9 / 0.2–0.3 | 16–22 | 150–177 | 16 |
+| 300 | 3 | 510–532 | 12–19 | 222–290 / 42–47 | 1100–1360 | 971–991 | 64–128 |
+
+The warm counts agree with the HiGHS probe's 4–15 and 8–15 on the earlier instances. Warm start
+cuts float time 4–6×, but the exact step (two Dixon solves of the basis, mod the dsig field
+prime, then rational reconstruction) is 98% of a warm solve at both sizes. Speeding up the
+pivots further cannot pay; the exact step is the cost to attack (incremental exact updates of
+the previous basis's factorization instead of a fresh lift, or certifying with a rounded dual).
+
+**PDHG**, iterations to a certificate passing the exact check at a 0.5% relative gap. The solver
+runs on the LP with line limits tightened by the margin and is certified against the true LP.
+Cap 5000 (50 buses) and 3000 (300 buses). Cells: certified/seeds, then iteration counts.
+
+| buses | margin | start | f64, PDLP heuristics | f64, vanilla | fixed point 2^-16 / 2^-32 |
+|---|---|---|---|---|---|
+| 50 | 0.1% | cold | 6/7: 432–2112, median 960 | 6/7: 1440–3376 | 4/7: 1920–2960 |
+| 50 | 0.1% | warm | 6/7: 416–3088, median 648 | 6/7: 1216–4848 | 3/7: 1904–2400 |
+| 50 | 0.2% | cold | 5/7: 528–2096 | 6/7: 1600–3744 | 4/7: 1904–2960 |
+| 50 | 0.2% | warm | 5/7: 560–1344 | 5/7: 1056–3872 | 4/7: 2032–4944 |
+| 50 | 1% | cold | 2/7: 656–848 | 2/7 | 1/7 |
+| 300 | 0.1% | cold | 2/2: 1008, 1232 | 0/2 | 0/2 |
+| 300 | 0.1% | warm | 2/2: 672, 960 | 0/2 | 0/2 |
+| 300 | 1% | cold | 2/2: 1264, 2144 | 0/2 | 0/2 |
+
+The 2^-16 and 2^-32 grids gave identical iteration counts.
+
+What the failures are, from the run's own diagnostics (`NoCertificateWithin` carries them):
+* Margins of 0.5% and above mostly fail for a structural reason. Tightening the binding lines
+  raises the tightened optimum by about the margin, so the certified primal is 0.24–0.48% over the
+  optimum before any solver error, and the 0.5% budget is spent.
+* At 0.1–0.2%, 50-bus seed 0 fails with f64 PDLP: the extracted certificate is refused on the gap.
+  It certifies with the vanilla schedule (3040 iterations) and in fixed point (1904–2144). Open:
+  why the adaptive run's iterates stall above the gap there.
+* Extraction needed feasibility polishing. Before the room-weighted least-norm correction of the
+  equality residual (2c3486f), every 50-bus seed-0 extraction was refused `OutOfBox`: the exact
+  repair put the whole residual on line flows sitting at the tightened limit.
+* The constant-step variants (vanilla, and fixed point with its guaranteed `√(‖Ã‖₁‖Ã‖∞)` step and
+  doubling restarts) finish 3000 iterations at 300 buses with no iterate inside the float gap
+  screen. Their step is 2–4× below the adaptive one.
+
+Warm start helps PDHG less than the simplex: median 648 against 960 at 50 buses, and 672–960
+against 1008–1232 at 300.
+
+**Where the time goes (Amdahl).** One PDHG iteration costs about 12 µs at 300 buses: 3000
+vanilla iterations ran in 37 ms. The certified PDLP runs took 1.3–5.4 s, so exact extraction
+(an equality-row Dixon solve and a rational check per attempt) is about 99% of the time. Making
+the iteration free would change nothing; the extraction is the thing to make cheaper (fewer
+attempts gated by a tighter float screen, an integer-only check with a common power-of-two
+denominator, or a repair reusing one factorization).
+
+**Protocol ideal and roofline per PDHG iteration.** Two sparse mat-vecs (`Ãx`, `Ãᵀy`): 4·nnz
+flops and about 2·nnz·12 bytes (f64 value plus u32 index), plus 5(n + m) vector entries.
+* 50 buses: about 1.5 kflop and 9 KB. 300 buses: about 10.7 kflop and 64 KB plus 40 KB of vectors.
+  Both are L1/L2-resident on any CPU and inside the on-chip SRAM of any accelerator. The physical
+  floor is then launch and synchronisation latency (about 2–5 µs per iteration on a GPU), not
+  bandwidth. Against the measured ~12 µs per CPU iteration at 300 buses, an accelerator could gain
+  at most 3–6× on the iteration and nothing on extraction, which dominates.
+* Where accelerators would matter is at interconnection scale (about 10⁵ buses, nnz about 10⁶,
+  about 24 MB per iteration). From public HBM bandwidths: B200 or GB300 (8 TB/s) about 3 µs,
+  MI355X (8 TB/s) about 3 µs, MI300X (5.3 TB/s) about 4.5 µs, TPU v7 (7.4 TB/s) about 3.3 µs,
+  TPU v6e (1.6 TB/s) about 15 µs, a 12-channel DDR5 AVX-512 server (about 0.45 TB/s) about 53 µs.
+* Tensor and matrix units (FP8/FP4 MMA, MXU, AMX) do nothing for an irregular SpMV. They apply
+  only to a block-dense formulation (PTDF blocks per area), which trades nnz for dense flops.
+  That variant is not built.
+
+**3PC cost of the fixed-point variant** (dispatch: public `A`; private `b`, `c` and boxes):
+* The mat-vecs are public-times-secret, so they are local and cost no products.
+* Each iteration needs `2n` secure comparisons for the box clamps (DC-OPF has no inequality rows)
+  and `n + m` truncations after the power-of-two step shifts.
+* At 48-bit comparisons of about 48 AND gates each: 50 buses is 180 comparisons and 169
+  truncations, about 8.6k AND gates per iteration. 300 buses is 1060 comparisons and 1001
+  truncations, about 51k per iteration.
+* At the measured 1900–3000 fixed-point iterations on 50 buses, that is about 1.6–2.6×10⁷ AND
+  gates. The adaptive heuristics would add secret inner products and a division per step, which is
+  why the fixed variant drops them.
+* Not built: extraction in MPC. The exact repair and the check are run in the clear here. In the
+  dark setting they need either an MPC linear solve or a proof (`lp_bound`) that consumes a
+  rounded dual without a primal.
