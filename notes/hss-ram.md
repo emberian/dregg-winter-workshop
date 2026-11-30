@@ -149,6 +149,12 @@ even that floor, so the conclusion (DPF evaluation, not memory, bounds the scan)
 measured: quiet-core timings (the timing queue did not start a job during this lane), and three custodians on
 three machines over a real link.
 
+Doing the MMO feed-forward in place in `dpf::eval_subtree_into` (commit `d48a934`, no temporary copy or separate
+XOR pass per level) showed no consistent change against `97bfe75` in an interleaved before/after run on the same
+box (`validation/results/dark_ram_eval_inplace/`, load 22–31): rows moved both ways by up to 27%. The copies are
+not what bounds the pass at this noise level; a quiet-core run is needed to rank the remaining costs (AES rounds,
+per-node control-bit handling, the dot products).
+
 ## Backend (c): garbled RAM from HSS in the three-custodian setting
 
 The construction is Fickes, He, Lin, ePrint 2026/1998 (no implementation in the paper). Its setting is a garbler
