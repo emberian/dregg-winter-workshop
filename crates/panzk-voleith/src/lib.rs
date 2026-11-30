@@ -2,7 +2,7 @@
 //!
 //! A circuit's rows are `w(out) = A(w) B(w) + C(w)` over `GF(2)` with XOR forms `A, B, C`. The
 //! prover commits to the wires by VOLE-in-the-head ([`vole`]): for each committed wire `t` it
-//! holds a bit `w_t` and a tag `v_t in GF(2^128)`, and after the challenge `Delta` the verifier
+//! holds a bit `w_t` and a tag `v_t` in the MAC field `E = GF(2^320)` ([`field`]), and after the challenge `Delta` the verifier
 //! holds the key `q_t = v_t + w_t Delta`. Keys and tags are linear, so a form `A` has tag
 //! `v_A = sum v_i` and key `q_A = sum q_i + A.c Delta`, and for a row
 //!
@@ -14,14 +14,14 @@
 //! that is iff the left side is a polynomial of degree 1 in `Delta` whose coefficients
 //! `(a0, a1) = (v_A v_B, a v_B + b v_A + v_C')` the prover knows. With `chi_k` uniform, the
 //! prover sends `A~ = sum chi_k a1_k + u*` and `B~ = sum chi_k a0_k + v*`, where `(u*, v*)` is
-//! a VOLE of a uniform field element (128 extra committed bits) that hides the sums, and the
+//! a VOLE of a uniform field element (320 extra committed bits) that hides the sums, and the
 //! verifier checks
 //!
 //! ```text
 //! sum_k chi_k (q_A q_B + Delta q_C')_k + q* = B~ + A~ Delta.
 //! ```
 //!
-//! A row that fails makes `sum_k chi_k (a b + c')_k` nonzero except with probability `2^-128`
+//! A row that fails makes `sum_k chi_k (a b + c')_k` nonzero except with probability `2^-320`
 //! over `chi`; then the two sides differ by a polynomial of degree exactly 2 in `Delta`, fixed
 //! before `Delta`, which vanishes on at most two of the `2^{n_Delta}` keys. Lean:
 //! `PanZk.Zkvm.VoleQs` (the check, the binding, and the composition with
@@ -43,42 +43,99 @@
 //! variant ([`Masking::NoQsMask`]) and a distinguisher that recovers the secret from it.
 //!
 //! **Fiat-Shamir.** `chall1 = H(statement, iv, h_com, c)`, `chall2 = H(chall1, u~, h_V, d)`,
-//! `chall3 = H(chall2, A~, B~, ctr)` with the `w_grind` top bits of `chall3` required to be zero
-//! (the prover increments `ctr`); the low `n_Delta` bits are the hidden leaves.
+//! `chall3 = H(chall2, A~, B~, ctr)`: its low `n_Delta` bits are the hidden leaves, and the
+//! `w_grind` bits above them must be zero (the prover increments `ctr`).
+//!
+//! **Soundness level.** [`Params::check`] requires every challenge round's round-by-round
+//! error to be at most `2^-B`, with `B = 127` for the classical sets (FAEST-128's level) and
+//! `B = 265` for the QROM sets: at `t = 2^64` quantum queries the QROM envelope charges
+//! `t^2 eps` per round (Grover makes that tight), and `dsig-whir`'s envelope needs
+//! `eps <= 2^-264.35` for 128 bits. The three rounds:
+//!
+//! * `chall1`, the consistency hash: `C(2^{n_Delta}, 3) 2^{-320 r}` (FAEST v3 Corollary 10.27);
+//! * `chall2`, the batching: `2^-320`;
+//! * `chall3`, `Delta` with grinding: `2 * 2^{-(n_Delta + w_grind)}` (a nonzero batched defect
+//!   leaves a degree-2 polynomial in `Delta`).
+//!
+//! Lean: `PanZk.Zkvm.VoleQs` states the same three conditions as `Params.ok`.
 
-pub mod gf128;
+pub mod field;
 pub mod ro;
 pub mod vole;
 
-use gf128::Gf;
+use field::{FIELD_BITS, FIELD_WORDS, Gf, and_bit, at_bit, pack};
 use panzk_xorand::{Circuit, Lin};
-use ro::Ro;
-use vole::{Com, HASH_WORDS, Seed, VoleHash, words};
+use ro::{DIGEST_BYTES, Digest, Ro};
+use vole::{Com, Seed, SeedLen, VoleHash, words};
 
 /// The largest grinding parameter [`Params`] accepts.
 pub const MAX_GRIND: u32 = 16;
 
-/// The VOLE parameters: tree `i` has depth `k[i]`, and `sum k = 128 - w_grind`.
+/// The soundness level a parameter set is built for: every challenge round's error is at most
+/// `2^-rbr_bits()`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Level {
+    /// FAEST-128's level: `2^-127` per round, 128-bit classical security.
+    Classical,
+    /// `2^-265` per round: 128 bits against `2^64` quantum queries under the QROM envelope,
+    /// which charges `t^2 eps` per round.
+    Qrom,
+}
+
+impl Level {
+    pub const fn rbr_bits(self) -> usize {
+        match self {
+            Level::Classical => 127,
+            Level::Qrom => 265,
+        }
+    }
+}
+
+/// The VOLE parameters: tree `i` has depth `k[i]`, `n_Delta = sum k`, `w_grind` grinding bits,
+/// GGM keys of `seed` bits, and a consistency hash of `hash_rows` field elements.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Params {
     pub name: &'static str,
     pub k: Vec<usize>,
     pub w_grind: u32,
+    pub seed: SeedLen,
+    pub hash_rows: usize,
+    pub level: Level,
+}
+
+/// `n` trees whose depths sum to `total`, as even as possible, deepest first.
+fn split(total: usize, n: usize) -> Vec<usize> {
+    (0..n).map(|i| total / n + usize::from(i < total % n)).collect()
+}
+
+/// The fewest hash rows that meet the consistency round at `level`: `320 r >= 3 n_Delta + B - 2`.
+const fn rows_for(n_delta: usize, level: Level) -> usize {
+    (3 * n_delta + level.rbr_bits() - 2).div_ceil(FIELD_BITS)
 }
 
 impl Params {
     /// FAEST-128s (v3, Table 3.2): `tau = 11`, `w_grind = 7`, so `n_Delta = 121`, eleven trees
-    /// of depth 11.
+    /// of depth 11; AES-128; classical.
     pub fn faest_128s() -> Self {
-        Self { name: "faest-128s", k: vec![11; 11], w_grind: 7 }
+        Self { name: "faest-128s", k: vec![11; 11], w_grind: 7, seed: SeedLen::L128, hash_rows: rows_for(121, Level::Classical), level: Level::Classical }
     }
 
     /// FAEST-128f (v3, Table 3.2): `tau = 17`, `w_grind = 8`, so `n_Delta = 120 = 8 + 16 * 7`
     /// (`tau_1 = 120 mod 17 = 1` tree of depth 8, sixteen of depth 7, v3 Table 5.1).
     pub fn faest_128f() -> Self {
-        let mut k = vec![8];
-        k.extend([7; 16]);
-        Self { name: "faest-128f", k, w_grind: 8 }
+        Self { name: "faest-128f", k: split(120, 17), w_grind: 8, seed: SeedLen::L128, hash_rows: rows_for(120, Level::Classical), level: Level::Classical }
+    }
+
+    /// The QROM set with FAEST-256s's `tau = 22`: `n_Delta = 250` (eight trees of depth 12,
+    /// fourteen of 11), `w_grind = 16`, so `n_Delta + w_grind = 266`; AES-256; four hash rows.
+    pub fn qrom_s() -> Self {
+        Self { name: "qrom-s", k: split(250, 22), w_grind: 16, seed: SeedLen::L256, hash_rows: rows_for(250, Level::Qrom), level: Level::Qrom }
+    }
+
+    /// The QROM set with FAEST-256f's `tau` rounded to 33: `n_Delta = 250` (nineteen trees of
+    /// depth 8, fourteen of 7), `w_grind = 16`.
+    pub fn qrom_f() -> Self {
+        Self { name: "qrom-f", k: split(250, 33), w_grind: 16, seed: SeedLen::L256, hash_rows: rows_for(250, Level::Qrom), level: Level::Qrom }
     }
 
     pub fn tau(&self) -> usize {
@@ -90,14 +147,31 @@ impl Params {
         self.k.iter().sum()
     }
 
-    /// Trees of depth 1 to 16, `n_Delta + w_grind = 128`, and `w_grind <= 16`: the grinding
-    /// costs the honest prover `2^w_grind` hashes on average, and the bound keeps
-    /// `n_Delta >= 112`, so no accepted set has a key space an attacker can enumerate.
-    fn check(&self) -> Result<(), VoleError> {
+    /// Bits of the consistency hash.
+    pub fn hash_bits(&self) -> usize {
+        FIELD_BITS * self.hash_rows
+    }
+
+    /// `-log2` of each challenge round's round-by-round error: `(chall1, chall2, chall3)`.
+    /// `chall1`'s is a lower bound, from `C(N, 3) <= N^3 / 4`.
+    pub fn rbr_bits(&self) -> [usize; 3] {
+        let n = self.n_delta();
+        [(self.hash_bits() + 2).saturating_sub(3 * n), FIELD_BITS, (n + self.w_grind as usize).saturating_sub(1)]
+    }
+
+    /// The structural bounds (trees of depth 1 to 16, `n_Delta <= 320`, `w_grind <= 16`, so
+    /// the honest prover grinds `2^16` hashes at most) and the three round bounds of the level.
+    /// QROM sets use 256-bit keys, so the PRG and the leaf commitments hide against a quantum
+    /// search too.
+    pub fn check(&self) -> Result<(), VoleError> {
+        let b = self.level.rbr_bits();
         let ok = !self.k.is_empty()
             && self.k.iter().all(|&k| (1..=16).contains(&k))
+            && self.n_delta() <= FIELD_BITS
             && self.w_grind <= MAX_GRIND
-            && self.n_delta() + self.w_grind as usize == 128;
+            && self.hash_rows >= 1
+            && self.rbr_bits().iter().all(|&r| r >= b)
+            && (self.level == Level::Classical || self.seed == SeedLen::L256);
         ok.then_some(()).ok_or(VoleError::Params)
     }
 
@@ -112,7 +186,7 @@ impl Params {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VoleError {
-    /// The parameters do not split `128 - w_grind` bits into trees of depth 1 to 16.
+    /// The parameters fail [`Params::check`].
     Params,
     /// A fixed wire is not an input, or is fixed twice.
     Fixed,
@@ -155,11 +229,11 @@ pub struct Shape {
     nonlinear: Vec<usize>,
     /// Committed wires.
     pub ell: usize,
-    /// `ell` rounded up to 128: the Quicksilver mask starts here.
+    /// `ell` rounded up to 320: the Quicksilver mask starts here.
     ell1: usize,
-    /// VOLE length: `ell1 + 128 + HASH_BITS`.
+    /// VOLE length: `ell1 + 320 + 320 hash_rows`.
     pub lhat: usize,
-    digest: [u8; 32],
+    digest: Digest,
 }
 
 impl Shape {
@@ -196,8 +270,8 @@ impl Shape {
             }
         }
         let ell = ell as usize;
-        let ell1 = ell.next_multiple_of(128);
-        let lhat = ell1 + 128 + vole::HASH_BITS;
+        let ell1 = ell.next_multiple_of(FIELD_BITS);
+        let lhat = ell1 + FIELD_BITS + params.hash_bits();
         let digest = statement_digest(inst, params);
         Ok(Self { slots, nonlinear, ell, ell1, lhat, digest })
     }
@@ -208,12 +282,15 @@ impl Shape {
     }
 }
 
-fn statement_digest(inst: &Instance<'_>, params: &Params) -> [u8; 32] {
+fn statement_digest(inst: &Instance<'_>, params: &Params) -> Digest {
     let mut buf = Vec::new();
     let mut put = |x: u32| buf.extend_from_slice(&x.to_le_bytes());
     put(params.k.len() as u32);
     params.k.iter().for_each(|&k| put(k as u32));
     put(params.w_grind);
+    put(params.seed.bits() as u32);
+    put(params.hash_rows as u32);
+    put(params.level.rbr_bits() as u32);
     let c = inst.circuit;
     put(c.inputs() as u32);
     put(c.rows().len() as u32);
@@ -247,7 +324,7 @@ fn statement_digest(inst: &Instance<'_>, params: &Params) -> [u8; 32] {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Msg1 {
     pub iv: [u8; 16],
-    pub h_com: [u8; 32],
+    pub h_com: Digest,
     /// `c_i = u_0 + u_i` for trees `1 .. tau`, `lhat` bits each.
     pub corrections: Vec<Vec<u64>>,
 }
@@ -255,8 +332,9 @@ pub struct Msg1 {
 /// The consistency hash and the masked witness.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Msg2 {
-    pub u_hash: [u64; HASH_WORDS],
-    pub h_v: [u8; 32],
+    /// `H(u_0)`, `5 hash_rows` words.
+    pub u_hash: Vec<u64>,
+    pub h_v: Digest,
     /// `d = w + u_0` on the committed wires, `ell` bits.
     pub d: Vec<u64>,
 }
@@ -285,11 +363,12 @@ pub struct Proof {
 }
 
 impl Proof {
-    /// Encoded size: bit vectors in whole bytes, the 144-bit hash in 18 bytes.
-    pub fn byte_len(&self, shape: &Shape) -> usize {
+    /// Encoded size: bit vectors in whole bytes, field elements in 40 bytes, keys in
+    /// `lambda / 8`.
+    pub fn byte_len(&self, shape: &Shape, params: &Params) -> usize {
         let corr = self.msg1.corrections.len() * shape.lhat.div_ceil(8);
-        let open: usize = self.openings.iter().map(|o| 16 * o.siblings.len() + 32).sum();
-        16 + 32 + corr + 18 + 32 + shape.ell.div_ceil(8) + 32 + 4 + open
+        let open: usize = self.openings.iter().map(|o| params.seed.bytes() * o.siblings.len() + DIGEST_BYTES).sum();
+        16 + DIGEST_BYTES + corr + 8 * self.msg2.u_hash.len() + DIGEST_BYTES + shape.ell.div_ceil(8) + 2 * 40 + 4 + open
     }
 }
 
@@ -307,25 +386,15 @@ fn get_bit(x: &[u64], i: usize) -> bool {
     (x[i / 64] >> (i % 64)) & 1 == 1
 }
 
-fn u128_at(x: &[u64], bit: usize) -> u128 {
-    debug_assert!(bit.is_multiple_of(64));
-    x[bit / 64] as u128 | (x[bit / 64 + 1] as u128) << 64
-}
-
-/// `sum_j X^j g_j` for the 128 field elements `g`, by Horner from the top.
-fn pack(g: &[Gf]) -> Gf {
-    g.iter().rev().fold(Gf::ZERO, |acc, &x| acc * Gf::X + x)
-}
-
-fn chis(chall2: &[u8; 32], n: usize) -> Vec<Gf> {
+fn chis(chall2: &Digest, n: usize) -> Vec<Gf> {
     let mut ro = Ro::new(b"panzk-voleith/chi");
     ro.absorb(chall2);
-    let mut buf = vec![0u8; 16 * n];
+    let mut buf = vec![0u8; 40 * n];
     ro.squeeze(&mut buf);
-    buf.chunks_exact(16).map(|c| Gf::from_bytes(c.try_into().unwrap())).collect()
+    field::from_bytes_many(&buf)
 }
 
-fn h_v_digest(cols: &[[u64; HASH_WORDS]]) -> [u8; 32] {
+fn h_v_digest(cols: &[Vec<u64>]) -> Digest {
     let mut ro = Ro::new(b"panzk-voleith/h_v");
     for c in cols {
         ro.absorb_words(c);
@@ -377,16 +446,17 @@ pub fn commit_unchecked<'a>(inst: Instance<'a>, params: &Params, w: Vec<bool>, s
     let mut hc = Ro::new(b"panzk-voleith/h_com");
     hc.absorb(&iv);
     let (mut heaps, mut coms, mut us, mut cols) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let len = params.seed;
     for (i, &k) in params.k.iter().enumerate() {
-        let mut root = [0u8; 16];
-        ro.clone().absorb(b"root").absorb(&(i as u32).to_le_bytes()).squeeze(&mut root);
-        let heap = vole::expand_heap(&root, &iv, i as u32, k);
+        let mut root = [0u8; 32];
+        ro.clone().absorb(b"root").absorb(&(i as u32).to_le_bytes()).squeeze(&mut root[..len.bytes()]);
+        let heap = vole::expand_heap(&root, len, &iv, i as u32, k);
         let (sds, cs): (Vec<Seed>, Vec<Com>) =
-            heap[1 << k..].iter().enumerate().map(|(j, key)| vole::leaf_commit(key, &iv, i as u32, j as u32)).unzip();
+            heap[1 << k..].iter().enumerate().map(|(j, key)| vole::leaf_commit(key, len, &iv, i as u32, j as u32)).unzip();
         cs.iter().for_each(|x| {
             hc.absorb(x);
         });
-        let (u, v) = vole::small_vole_prover(&sds, &iv, i as u32, shape.lhat, k);
+        let (u, v) = vole::small_vole_prover(&sds, len, &iv, i as u32, shape.lhat, k);
         heaps.push(heap);
         coms.push(cs);
         us.push(u);
@@ -405,8 +475,8 @@ impl ProverState<'_> {
     }
 
     /// Round 2: the consistency hash of `u_0` and of every column, and `d = w + u_0`.
-    pub fn respond1(&self, chall1: &[u8; 32]) -> Msg2 {
-        let h = VoleHash::new(chall1, self.shape.lhat);
+    pub fn respond1(&self, chall1: &Digest) -> Msg2 {
+        let h = VoleHash::new(chall1, self.shape.lhat, self.params.hash_rows);
         let u_hash = h.hash(&self.u0);
         let vh: Vec<_> = self.cols.iter().map(|c| h.hash(c)).collect();
         let mut d = vec![0u64; words(self.shape.ell)];
@@ -435,15 +505,15 @@ impl ProverState<'_> {
             let o = r.out as usize;
             tag[o] = match self.shape.slots[o] {
                 Slot::Committed(t) => self.tags[t as usize],
-                _ if r.a.ws.is_empty() => form(&r.b, &tag).and_bit(r.a.c) + form(&r.c, &tag),
-                _ => form(&r.a, &tag).and_bit(r.b.c) + form(&r.c, &tag),
+                _ if r.a.ws.is_empty() => and_bit(form(&r.b, &tag), r.a.c) + form(&r.c, &tag),
+                _ => and_bit(form(&r.a, &tag), r.b.c) + form(&r.c, &tag),
             };
         }
         tag
     }
 
     /// Round 3: `A~, B~`.
-    pub fn respond2(&self, chall2: &[u8; 32]) -> Msg3 {
+    pub fn respond2(&self, chall2: &Digest) -> Msg3 {
         let c = self.inst.circuit;
         let tag = self.wire_tags();
         let w = &self.w;
@@ -457,15 +527,15 @@ impl ProverState<'_> {
             let (_, vc) = form(&r.c);
             let vc = vc + tag[r.out as usize];
             sa0 += x * (va * vb);
-            sa1 += x * (vb.and_bit(a) + va.and_bit(b) + vc);
+            sa1 += x * (and_bit(vb, a) + and_bit(va, b) + vc);
         }
         for ((l, _), &x) in self.inst.claims.iter().zip(&chi[self.shape.nonlinear.len()..]) {
             sa1 += x * form(l).1;
         }
         match self.masking {
             Masking::Full => {
-                let u_star = Gf(u128_at(&self.u0, self.shape.ell1));
-                let v_star = pack(&self.tags[self.shape.ell1..self.shape.ell1 + 128]);
+                let u_star = at_bit(&self.u0, self.shape.ell1);
+                let v_star = pack(&self.tags[self.shape.ell1..self.shape.ell1 + FIELD_BITS]);
                 Msg3 { a_tilde: sa1 + u_star, b_tilde: sa0 + v_star }
             }
             Masking::NoQsMask => Msg3 { a_tilde: sa1, b_tilde: sa0 },
@@ -483,10 +553,24 @@ impl ProverState<'_> {
     }
 }
 
+/// The third challenge: `CHALL3_WORDS * 64` bits, of which `n_Delta + w_grind <= 336` are read.
+pub type Chall3 = [u64; CHALL3_WORDS];
+pub const CHALL3_WORDS: usize = 6;
+
+/// Bits `[o, o + k)` of `x`, `k <= 16`.
+fn bits_at(x: &[u64], o: usize, k: usize) -> usize {
+    let lo = x[o / 64] >> (o % 64);
+    let hi = if o % 64 + k > 64 { x[o / 64 + 1] << (64 - o % 64) } else { 0 };
+    ((lo | hi) & ((1u64 << k) - 1)) as usize
+}
+
 /// The hidden leaf of every tree, and `Delta`, from the low `n_Delta` bits of `chall3`.
-pub fn decode_delta(params: &Params, chall3: u128) -> (Vec<usize>, Gf) {
-    let hidden = params.offsets().iter().zip(&params.k).map(|(&o, &k)| ((chall3 >> o) & ((1 << k) - 1)) as usize).collect();
-    (hidden, Gf(chall3 & low_mask(params.n_delta())))
+pub fn decode_delta(params: &Params, chall3: &Chall3) -> (Vec<usize>, Gf) {
+    let hidden = params.offsets().iter().zip(&params.k).map(|(&o, &k)| bits_at(chall3, o, k)).collect();
+    let mut d = [0u64; FIELD_WORDS];
+    d.copy_from_slice(&chall3[..FIELD_WORDS]);
+    vole::mask_tail(&mut d, params.n_delta());
+    (hidden, field::from_words(&d))
 }
 
 /// What the verifier knows after the openings: the corrected columns and `Delta`.
@@ -506,10 +590,13 @@ fn check_shapes(shape: &Shape, params: &Params, msg1: &Msg1, msg2: &Msg2, openin
     if msg1.corrections.len() + 1 != params.tau() || msg1.corrections.iter().any(|c| c.len() != nw || !pad_ok(c, shape.lhat)) {
         return Err(VoleError::Shape("corrections"));
     }
-    if msg2.d.len() != words(shape.ell) || !pad_ok(&msg2.d, shape.ell) || msg2.u_hash[2] >> 16 != 0 {
+    if msg2.d.len() != words(shape.ell) || !pad_ok(&msg2.d, shape.ell) || msg2.u_hash.len() != FIELD_WORDS * params.hash_rows {
         return Err(VoleError::Shape("d or u_hash"));
     }
-    if openings.len() != params.tau() || openings.iter().zip(&params.k).any(|(o, &k)| o.siblings.len() != k) {
+    let b = params.seed.bytes();
+    if openings.len() != params.tau()
+        || openings.iter().zip(&params.k).any(|(o, &k)| o.siblings.len() != k || o.siblings.iter().any(|s| s[b..].iter().any(|&x| x != 0)))
+    {
         return Err(VoleError::Shape("openings"));
     }
     Ok(())
@@ -521,14 +608,15 @@ fn view(shape: &Shape, params: &Params, msg1: &Msg1, openings: &[Opening], hidde
     hc.absorb(iv);
     let mut cols = Vec::with_capacity(params.n_delta());
     let mut delta_bits = Vec::with_capacity(params.n_delta());
+    let len = params.seed;
     for (i, (&k, o)) in params.k.iter().zip(openings).enumerate() {
         let h = hidden[i];
-        let keys = vole::reconstruct(&o.siblings, iv, i as u32, k, h);
+        let keys = vole::reconstruct(&o.siblings, len, iv, i as u32, k, h);
         let mut sds = Vec::with_capacity(1 << k);
         for (j, key) in keys.iter().enumerate() {
             match key {
                 Some(key) => {
-                    let (sd, com) = vole::leaf_commit(key, iv, i as u32, j as u32);
+                    let (sd, com) = vole::leaf_commit(key, len, iv, i as u32, j as u32);
                     hc.absorb(&com);
                     sds.push(Some(sd));
                 }
@@ -538,7 +626,7 @@ fn view(shape: &Shape, params: &Params, msg1: &Msg1, openings: &[Opening], hidde
                 }
             }
         }
-        let mut q = vole::small_vole_verifier(&sds, iv, i as u32, shape.lhat, k, h);
+        let mut q = vole::small_vole_verifier(&sds, len, iv, i as u32, shape.lhat, k, h);
         for (b, col) in q.iter_mut().enumerate() {
             let hb = (h >> b) & 1 == 1;
             if i > 0 && hb {
@@ -558,15 +646,11 @@ fn view(shape: &Shape, params: &Params, msg1: &Msg1, openings: &[Opening], hidde
 
 impl View {
     /// `H(Q_col) + Delta_col u~` for every column: the prover's `H(V_col)` when consistent.
-    fn hashed_tags(&self, h: &VoleHash, u_hash: &[u64; HASH_WORDS]) -> Vec<[u64; HASH_WORDS]> {
+    fn hashed_tags(&self, h: &VoleHash, u_hash: &[u64]) -> Vec<Vec<u64>> {
         self.cols
             .iter()
             .zip(&self.delta_bits)
-            .map(|(c, &b)| {
-                let x = h.hash(c);
-                let m = vole::hash_and_bit(u_hash, b);
-                [x[0] ^ m[0], x[1] ^ m[1], x[2] ^ m[2]]
-            })
+            .map(|(c, &b)| h.hash(c).iter().zip(vole::and_bit_words(u_hash, b)).map(|(x, m)| x ^ m).collect())
             .collect()
     }
 
@@ -576,32 +660,32 @@ impl View {
         let c = inst.circuit;
         let delta = self.delta;
         let mut key = vec![Gf::ZERO; c.wires()];
-        let committed = |t: u32| raw[t as usize] + delta.and_bit(get_bit(d, t as usize));
+        let committed = |t: u32| raw[t as usize] + and_bit(delta, get_bit(d, t as usize));
         for (wire, s) in shape.slots.iter().enumerate().take(c.inputs()) {
             key[wire] = match *s {
-                Slot::Fixed(b) => delta.and_bit(b),
+                Slot::Fixed(b) => and_bit(delta, b),
                 Slot::Committed(t) => committed(t),
                 Slot::Derived => unreachable!("inputs are fixed or committed"),
             };
         }
-        let form = |l: &Lin, key: &[Gf]| l.ws.iter().fold(delta.and_bit(l.c), |acc, &i| acc + key[i as usize]);
+        let form = |l: &Lin, key: &[Gf]| l.ws.iter().fold(and_bit(delta, l.c), |acc, &i| acc + key[i as usize]);
         for r in c.rows() {
             let o = r.out as usize;
             key[o] = match shape.slots[o] {
                 Slot::Committed(t) => committed(t),
-                _ if r.a.ws.is_empty() => form(&r.b, &key).and_bit(r.a.c) + form(&r.c, &key),
-                _ => form(&r.a, &key).and_bit(r.b.c) + form(&r.c, &key),
+                _ if r.a.ws.is_empty() => and_bit(form(&r.b, &key), r.a.c) + form(&r.c, &key),
+                _ => and_bit(form(&r.a, &key), r.b.c) + form(&r.c, &key),
             };
         }
         (key, raw)
     }
 
     /// `sum_k chi_k (q_A q_B + Delta q_C')_k`, and `q*`.
-    fn qs_sum(&self, inst: &Instance<'_>, shape: &Shape, key: &[Gf], raw: &[Gf], chall2: &[u8; 32]) -> (Gf, Gf) {
+    fn qs_sum(&self, inst: &Instance<'_>, shape: &Shape, key: &[Gf], raw: &[Gf], chall2: &Digest) -> (Gf, Gf) {
         let c = inst.circuit;
         let delta = self.delta;
         let chi = chis(chall2, shape.constraints(inst));
-        let form = |l: &Lin| l.ws.iter().fold(delta.and_bit(l.c), |acc, &i| acc + key[i as usize]);
+        let form = |l: &Lin| l.ws.iter().fold(and_bit(delta, l.c), |acc, &i| acc + key[i as usize]);
         let mut s = Gf::ZERO;
         for (&k, &x) in shape.nonlinear.iter().zip(&chi) {
             let r = &c.rows()[k];
@@ -609,9 +693,9 @@ impl View {
             s += x * (form(&r.a) * form(&r.b) + delta * qc);
         }
         for ((l, b), &x) in inst.claims.iter().zip(&chi[shape.nonlinear.len()..]) {
-            s += x * (delta * (form(l) + delta.and_bit(*b)));
+            s += x * (delta * (form(l) + and_bit(delta, *b)));
         }
-        (s, pack(&raw[shape.ell1..shape.ell1 + 128]))
+        (s, pack(&raw[shape.ell1..shape.ell1 + FIELD_BITS]))
     }
 }
 
@@ -625,16 +709,16 @@ pub fn verify_core(
     msg2: &Msg2,
     msg3: &Msg3,
     openings: &[Opening],
-    chall1: &[u8; 32],
-    chall2: &[u8; 32],
-    chall3: u128,
+    chall1: &Digest,
+    chall2: &Digest,
+    chall3: &Chall3,
     masking: Masking,
 ) -> Result<(), VoleError> {
     let shape = Shape::new(inst, params)?;
     check_shapes(&shape, params, msg1, msg2, openings)?;
     let (hidden, delta) = decode_delta(params, chall3);
     let v = view(&shape, params, msg1, openings, &hidden, delta)?;
-    let h = VoleHash::new(chall1, shape.lhat);
+    let h = VoleHash::new(chall1, shape.lhat, params.hash_rows);
     if h_v_digest(&v.hashed_tags(&h, &msg2.u_hash)) != msg2.h_v {
         return Err(VoleError::Consistency);
     }
@@ -647,7 +731,7 @@ pub fn verify_core(
     (lhs == msg3.b_tilde + msg3.a_tilde * delta).then_some(()).ok_or(VoleError::Quicksilver)
 }
 
-fn chall1(shape: &Shape, msg1: &Msg1) -> [u8; 32] {
+fn chall1(shape: &Shape, msg1: &Msg1) -> Digest {
     let mut ro = Ro::new(b"panzk-voleith/chall1");
     ro.absorb(&shape.digest).absorb(&msg1.iv).absorb(&msg1.h_com);
     for c in &msg1.corrections {
@@ -656,27 +740,35 @@ fn chall1(shape: &Shape, msg1: &Msg1) -> [u8; 32] {
     ro.digest()
 }
 
-fn chall2(chall1: &[u8; 32], msg2: &Msg2) -> [u8; 32] {
+fn chall2(chall1: &Digest, msg2: &Msg2) -> Digest {
     let mut ro = Ro::new(b"panzk-voleith/chall2");
     ro.absorb(chall1).absorb_words(&msg2.u_hash).absorb(&msg2.h_v).absorb_words(&msg2.d);
     ro.digest()
 }
 
-fn chall3(chall2: &[u8; 32], msg3: &Msg3, ctr: u32) -> u128 {
+/// The oracle state of `chall3` before the counter: the grinding loop clones it.
+fn chall3_prefix(chall2: &Digest, msg3: &Msg3) -> Ro {
     let mut ro = Ro::new(b"panzk-voleith/chall3");
-    ro.absorb(chall2).absorb(&msg3.a_tilde.to_bytes()).absorb(&msg3.b_tilde.to_bytes()).absorb(&ctr.to_le_bytes());
-    let mut out = [0u8; 16];
+    ro.absorb(chall2).absorb(&msg3.a_tilde.to_bytes()).absorb(&msg3.b_tilde.to_bytes());
+    ro
+}
+
+fn chall3_at(prefix: &Ro, ctr: u32) -> Chall3 {
+    let mut ro = prefix.clone();
+    ro.absorb(&ctr.to_le_bytes());
+    let mut out = [0u8; 8 * CHALL3_WORDS];
     ro.squeeze(&mut out);
-    u128::from_le_bytes(out)
+    core::array::from_fn(|i| u64::from_le_bytes(out[8 * i..8 * i + 8].try_into().unwrap()))
 }
 
-/// The low `bits` bits of a `u128` (`bits <= 128`).
-fn low_mask(bits: usize) -> u128 {
-    u128::MAX.checked_shr(128 - bits as u32).unwrap_or(0)
+fn chall3(chall2: &Digest, msg3: &Msg3, ctr: u32) -> Chall3 {
+    chall3_at(&chall3_prefix(chall2, msg3), ctr)
 }
 
-fn grinding_ok(params: &Params, c: u128) -> bool {
-    c & !low_mask(params.n_delta()) == 0
+/// Bits `[n_Delta, n_Delta + w_grind)` of `chall3` are zero.
+fn grinding_ok(params: &Params, c: &Chall3) -> bool {
+    let (o, w) = (params.n_delta(), params.w_grind as usize);
+    w == 0 || bits_at(c, o, w) == 0
 }
 
 /// Prove `inst` with the wires `w` (non-interactive, Fiat-Shamir).
@@ -724,8 +816,9 @@ fn finish(msg1: &Msg1, st: &ProverState<'_>, params: &Params) -> Result<(Msg2, M
     let t = std::time::Instant::now();
     // With w_grind <= 16 a counter passes with probability 2^-16 per try, so 2^32 tries all
     // fail with probability below e^-65536; that event is reported, not a panic.
-    let ctr = (0u32..=u32::MAX).find(|&ctr| grinding_ok(params, chall3(&c2, &msg3, ctr))).ok_or(VoleError::Grinding)?;
-    let (hidden, _) = decode_delta(params, chall3(&c2, &msg3, ctr));
+    let pre = chall3_prefix(&c2, &msg3);
+    let ctr = (0u32..=u32::MAX).find(|&ctr| grinding_ok(params, &chall3_at(&pre, ctr))).ok_or(VoleError::Grinding)?;
+    let (hidden, _) = decode_delta(params, &chall3_at(&pre, ctr));
     let openings = st.open(&hidden);
     Ok((msg2, msg3, ctr, openings, [t2, t3, t.elapsed()]))
 }
@@ -740,14 +833,14 @@ pub fn verify_with(inst: &Instance<'_>, params: &Params, proof: &Proof, masking:
     let c1 = chall1(&shape, &proof.msg1);
     let c2 = chall2(&c1, &proof.msg2);
     let c3 = chall3(&c2, &proof.msg3, proof.ctr);
-    if !grinding_ok(params, c3) {
+    if !grinding_ok(params, &c3) {
         return Err(VoleError::Grinding);
     }
-    verify_core(inst, params, &proof.msg1, &proof.msg2, &proof.msg3, &proof.openings, &c1, &c2, c3, masking)
+    verify_core(inst, params, &proof.msg1, &proof.msg2, &proof.msg3, &proof.openings, &c1, &c2, &c3, masking)
 }
 
 /// The challenges a Fiat-Shamir proof was made under: `(chall1, chall2, chall3)`.
-pub fn challenges(inst: &Instance<'_>, params: &Params, proof: &Proof) -> Result<([u8; 32], [u8; 32], u128), VoleError> {
+pub fn challenges(inst: &Instance<'_>, params: &Params, proof: &Proof) -> Result<(Digest, Digest, Chall3), VoleError> {
     let shape = Shape::new(inst, params)?;
     let c1 = chall1(&shape, &proof.msg1);
     let c2 = chall2(&c1, &proof.msg2);
@@ -761,10 +854,10 @@ pub fn verifier_view(inst: &Instance<'_>, params: &Params, proof: &Proof) -> Res
     let shape = Shape::new(inst, params)?;
     check_shapes(&shape, params, &proof.msg1, &proof.msg2, &proof.openings)?;
     let (_, c2, c3) = challenges(inst, params, proof)?;
-    if !grinding_ok(params, c3) {
+    if !grinding_ok(params, &c3) {
         return Err(VoleError::Grinding);
     }
-    let (hidden, delta) = decode_delta(params, c3);
+    let (hidden, delta) = decode_delta(params, &c3);
     let v = view(&shape, params, &proof.msg1, &proof.openings, &hidden, delta)?;
     let (key, _) = v.wire_keys(inst, &shape, &proof.msg2.d);
     Ok((key, delta, chis(&c2, shape.constraints(inst))))
@@ -776,9 +869,9 @@ pub fn verifier_view(inst: &Instance<'_>, params: &Params, proof: &Proof) -> Res
 pub fn simulate(
     inst: &Instance<'_>,
     params: &Params,
-    chall1: &[u8; 32],
-    chall2: &[u8; 32],
-    chall3: u128,
+    chall1: &Digest,
+    chall2: &Digest,
+    chall3: &Chall3,
     seed: [u8; 32],
 ) -> Result<(Msg1, Msg2, Msg3, Vec<Opening>), VoleError> {
     let shape = Shape::new(inst, params)?;
@@ -797,11 +890,12 @@ pub fn simulate(
     let mut hc = Ro::new(b"panzk-voleith/h_com");
     hc.absorb(&iv);
     let mut openings = Vec::new();
+    let len = params.seed;
     for (i, &k) in params.k.iter().enumerate() {
-        let mut root = [0u8; 16];
-        ro.clone().absorb(b"root").absorb(&(i as u32).to_le_bytes()).squeeze(&mut root);
-        let heap = vole::expand_heap(&root, &iv, i as u32, k);
-        let coms: Vec<Com> = heap[1 << k..].iter().enumerate().map(|(j, key)| vole::leaf_commit(key, &iv, i as u32, j as u32).1).collect();
+        let mut root = [0u8; 32];
+        ro.clone().absorb(b"root").absorb(&(i as u32).to_le_bytes()).squeeze(&mut root[..len.bytes()]);
+        let heap = vole::expand_heap(&root, len, &iv, i as u32, k);
+        let coms: Vec<Com> = heap[1 << k..].iter().enumerate().map(|(j, key)| vole::leaf_commit(key, len, &iv, i as u32, j as u32).1).collect();
         coms.iter().for_each(|x| {
             hc.absorb(x);
         });
@@ -809,16 +903,15 @@ pub fn simulate(
     }
     let corrections = (1..params.tau()).map(|i| uniform(&[b'c', i as u8], shape.lhat)).collect();
     let msg1 = Msg1 { iv, h_com: hc.digest(), corrections };
-    let uh = uniform(b"u_hash", vole::HASH_BITS);
-    let u_hash = [uh[0], uh[1], uh[2]];
+    let u_hash = uniform(b"u_hash", params.hash_bits());
     let d = uniform(b"d", shape.ell);
     let v = view(&shape, params, &msg1, &openings, &hidden, delta)?;
-    let h = VoleHash::new(chall1, shape.lhat);
-    let msg2 = Msg2 { u_hash, h_v: h_v_digest(&v.hashed_tags(&h, &u_hash)), d };
+    let h = VoleHash::new(chall1, shape.lhat, params.hash_rows);
+    let h_v = h_v_digest(&v.hashed_tags(&h, &u_hash));
+    let msg2 = Msg2 { u_hash, h_v, d };
     let (key, raw) = v.wire_keys(inst, &shape, &msg2.d);
     let (s, q_star) = v.qs_sum(inst, &shape, &key, &raw, chall2);
-    let a = uniform(b"a_tilde", 128);
-    let a_tilde = Gf(a[0] as u128 | (a[1] as u128) << 64);
+    let a_tilde = field::from_words(&uniform(b"a_tilde", FIELD_BITS));
     let msg3 = Msg3 { a_tilde, b_tilde: s + q_star + a_tilde * delta };
     Ok((msg1, msg2, msg3, openings))
 }

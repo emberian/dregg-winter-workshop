@@ -25,14 +25,15 @@ fn a_compression_proves_and_its_digest_is_bound() {
     let c = sha256();
     let (b, h) = block(1);
     let pin = sha256_inputs(&H0, &b);
-    let p = Params::faest_128s();
-    let inst = statement(c, &pin, &h);
-    let proof = prove(inst.clone(), &p, c.eval(&pin), [9; 32]).unwrap();
-    assert_eq!(verify(&inst, &p, &proof), Ok(()));
-    // The same proof under a digest with one bit flipped is another statement.
-    let mut h2 = h;
-    h2[3] ^= 1 << 17;
-    assert!(verify(&statement(c, &pin, &h2), &p, &proof).is_err());
+    for p in [Params::faest_128s(), Params::qrom_s()] {
+        let inst = statement(c, &pin, &h);
+        let proof = prove(inst.clone(), &p, c.eval(&pin), [9; 32]).unwrap();
+        assert_eq!(verify(&inst, &p, &proof), Ok(()), "{}", p.name);
+        // The same proof under a digest with one bit flipped is another statement.
+        let mut h2 = h;
+        h2[3] ^= 1 << 17;
+        assert!(verify(&statement(c, &pin, &h2), &p, &proof).is_err());
+    }
 }
 
 /// A prover that claims a wrong digest bit with an honest compression: the claim row fails.
@@ -43,7 +44,7 @@ fn a_wrong_digest_from_a_liar_is_rejected_by_quicksilver() {
     let pin = sha256_inputs(&H0, &b);
     let mut h2 = h;
     h2[7] ^= 1 << 31;
-    let p = Params::faest_128f();
+    let p = Params::qrom_f();
     let inst = statement(c, &pin, &h2);
     let proof = prove_unchecked(inst.clone(), &p, c.eval(&pin), [3; 32]).unwrap();
     assert_eq!(verify(&inst, &p, &proof), Err(VoleError::Quicksilver));

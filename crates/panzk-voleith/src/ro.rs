@@ -3,6 +3,12 @@
 
 use dsig_field::keccak::{DOMAIN_IDEAL_ORACLE, Sponge};
 
+/// Bytes of every digest: commitments, `h_com`, `h_V` and the challenges. 400 bits, so that
+/// a quantum collision search over `t = 2^64` queries, which succeeds with probability about
+/// `t^3 / 2^400`, stays far below `2^-128` (the width `dsig-whir` uses for its Merkle trees).
+pub const DIGEST_BYTES: usize = 50;
+pub type Digest = [u8; DIGEST_BYTES];
+
 #[derive(Clone)]
 pub struct Ro(Sponge);
 
@@ -34,8 +40,8 @@ impl Ro {
         self.0.clone().finalize_into(DOMAIN_IDEAL_ORACLE, out);
     }
 
-    pub fn digest(&self) -> [u8; 32] {
-        let mut out = [0u8; 32];
+    pub fn digest(&self) -> Digest {
+        let mut out = [0u8; DIGEST_BYTES];
         self.squeeze(&mut out);
         out
     }

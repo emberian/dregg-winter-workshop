@@ -30,7 +30,7 @@ fn main() {
     let fixed = (0..256u32).map(|j| (j, pin[j as usize])).collect();
     let claims = c.outputs().iter().enumerate().map(|(j, l)| (l.clone(), (h[j / 32] >> (j % 32)) & 1 == 1)).collect();
     let inst = Instance { circuit: c, fixed, claims };
-    for params in [Params::faest_128s(), Params::faest_128f()] {
+    for params in [Params::faest_128s(), Params::faest_128f(), Params::qrom_s(), Params::qrom_f()] {
         let shape = Shape::new(&inst, &params).unwrap();
         let (mut pt, mut vt, mut ph) = (Vec::new(), Vec::new(), [const { Vec::new() }; 4]);
         let mut bytes = 0;
@@ -44,10 +44,10 @@ fn main() {
             let t = Instant::now();
             verify(&inst, &params, &proof).unwrap();
             vt.push(t.elapsed());
-            bytes = proof.byte_len(&shape);
+            bytes = proof.byte_len(&shape, &params);
             if r == 0 {
                 let corr = proof.msg1.corrections.len() * shape.lhat.div_ceil(8);
-                let open: usize = proof.openings.iter().map(|o| 16 * o.siblings.len() + 32).sum();
+                let open: usize = proof.openings.iter().map(|o| params.seed.bytes() * o.siblings.len() + 50).sum();
                 println!(
                     "{}: committed {} wires, {} constraints, lhat {}; proof {} bytes (corrections {}, d {}, openings {}, rest {})",
                     params.name,
