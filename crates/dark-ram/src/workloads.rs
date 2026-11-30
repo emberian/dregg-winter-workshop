@@ -4,9 +4,8 @@
 //!   never opened.
 //! - [`expert_fetch`]: fetch the rows of `k` experts chosen by secret indices, in one batch.
 
-use crate::cluster::Cluster;
 use crate::rss::{reconstruct, RssWord};
-use crate::scan::RamError;
+use crate::{RamBackend, RamError};
 
 /// A linked list through all `2^n` records: record `x` is `(next(x), payload(x), ...)` (word 0 is the pointer).
 pub fn linked_list_memory(n_bits: usize, w: usize, seed: u64) -> Vec<u64> {
@@ -45,7 +44,7 @@ pub fn pointer_chase_reference(mem: &[u64], w: usize, start: u64, d: usize) -> V
 
 /// Oblivious pointer chase: the start index is shared by the client, every later index is the previous read's
 /// word 0 as the parties hold it. Returns the reconstructed records (for checking) in visit order.
-pub fn pointer_chase(c: &mut Cluster, start: u64, d: usize) -> Result<Vec<Vec<u64>>, RamError> {
+pub fn pointer_chase(c: &mut impl RamBackend, start: u64, d: usize) -> Result<Vec<Vec<u64>>, RamError> {
     let s = c.share_words(&[start]);
     let mut idx: [Vec<RssWord>; 3] = s;
     let mut out = Vec::with_capacity(d);
@@ -63,13 +62,14 @@ pub fn expert_memory(n_bits: usize, w: usize, seed: u64) -> Vec<u64> {
 }
 
 /// Fetch the rows of the selected experts in one batch.
-pub fn expert_fetch(c: &mut Cluster, experts: &[u64]) -> Result<Vec<Vec<u64>>, RamError> {
+pub fn expert_fetch(c: &mut impl RamBackend, experts: &[u64]) -> Result<Vec<Vec<u64>>, RamError> {
     c.read_batch(experts)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cluster::Cluster;
     use crate::scan::ScanConfig;
 
     #[test]

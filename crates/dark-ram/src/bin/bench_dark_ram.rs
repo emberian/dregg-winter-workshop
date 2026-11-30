@@ -10,6 +10,7 @@
 //! block per thread).
 
 use dark_ram::cluster::Cluster;
+use dark_ram::RamBackend;
 use dark_ram::dpf::{leaf_blocks, LEAF_SLOTS};
 use dark_ram::scan::{AccessKind, DpfRam, RssMem, ScanConfig, TrustedDealer};
 use std::time::Instant;
