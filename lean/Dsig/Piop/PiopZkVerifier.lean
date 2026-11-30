@@ -12,20 +12,25 @@
 
 The protocol (`zk.rs`, module doc): every committed column `C` is extended to a blinded
 `C^` on `n + 2` variables (`C^(x, 0, 0) = C(x)`), and every sum-check is Libra-masked. After the
-batch commitment, `alpha` and `beta` are drawn and the blinded inverses `psi^` of the bus
-denominators are committed. Then, in order:
+batch commitment, `alpha` and `beta` are drawn and the blinded inverses `psi^` are committed: the
+bus terms of each table are cut into consecutive groups of at most `K` (`groupsOf`, Rust's
+`PsiGroups`), and group `j` has one `psi_j^` with `psi_j^(x, 0, 0) = 1 / D_j(x)`,
+`D_j = Π_{i ∈ j} den_i`. Then, in order:
 
 1. per table with a gate: a masked zerocheck of `eq(tau, ·) (1 - z0)(1 - z1) Σ_j gamma^j gate_j(C^)`;
 2. per table with a bus term: the inverse check, a masked zerocheck of
-   `eq(tau, ·) (1 - z0)(1 - z1) Σ_k iota^k (den_k psi_k - 1)`;
+   `eq(tau, ·) (1 - z0)(1 - z1) Σ_j iota^j (D_j psi_j - 1)` over its groups, of degree
+   `3 + max |group|`;
 3. the channel check: one masked sum-check over `n_max + 2` variables of
-   `(1 - z0)(1 - z1) Σ_terms lambda^bus 2^-(n_max - n_t) num_k psi_k` against `0`.
+   `(1 - z0)(1 - z1) Σ_groups 2^-(n_max - n_t) N_j psi_j` against `0`, with
+   `N_j = Σ_{i ∈ j} lambda^bus_i num_i Π_{i' ∈ j, i' ≠ i} den_i'` (`groupFrac`), of degree
+   `2 + max |group|`. With `K = 1` every group is one term and `N_j = lambda^bus num`.
 
 A masked sum-check (`replay_masked_sumcheck`) receives `S_G`, draws `rho`, runs the rounds from
 `rho S_G` with `d_zk = 2^ell - 1` values each, receives the mask values `g_i(r_i)` and returns
 `F(r) = reduced - rho Σ g_i(r_i)`. The output is the claims the WHIR openings then check: on the
 committed columns `C^` (`ColClaim`), on the Libra mask of each slot (`LibraClaim`), and on each
-base-field limb of each term's `psi^` (`PsiClaim`); `combine` is `Σ_l limb_l v_l` with `limb l`
+base-field limb of each group's `psi^` (`PsiClaim`); `combine` is `Σ_l limb_l v_l` with `limb l`
 the `l`-th basis element of the field over `F_p` (`X^l` in `Ext5`).
 
 A descriptor with a second phase (`Dsig.Ir.SecondPhase`) has, between the batch commitment and
@@ -96,10 +101,10 @@ structure LibraClaim (F : Type) where
   r : F
   value : F
 
-/-- A claim on limb `limb` of the blinded inverse `psi^` of bus term `term` (terms numbered
-table by table, in `gkrTables` order). -/
+/-- A claim on limb `limb` of the blinded inverse `psi^` of group `group` of bus terms (groups
+numbered table by table, in `gkrTables` order). -/
 structure PsiClaim (F : Type) where
-  term : Nat
+  group : Nat
   limb : Nat
   point : List F
   value : F
@@ -153,6 +158,20 @@ def nMax (d : CanonicalDescriptor) : Nat :=
 
 /-- The number of sum-check rounds of the zerocheck or inverse check of table `ti`. -/
 def mOf (d : CanonicalDescriptor) (ti : Nat) : Nat := (d.tables.getD ti ⟨"", 0, []⟩).logRows + 2
+
+/-- `xs` cut into consecutive runs of `K` (the last one shorter); `K = 0` is read as `1`
+(Rust refuses it before any proof is made or read). -/
+def groupsOf {α : Type} (K : Nat) (xs : List α) : List (List α) :=
+  if h : xs.length ≤ max K 1 then (if xs.isEmpty then [] else [xs])
+  else xs.take (max K 1) :: groupsOf K (xs.drop (max K 1))
+termination_by xs.length
+decreasing_by simp only [List.length_drop]; omega
+
+/-- The groups of table `ti`'s bus terms. -/
+def groupsAt (d : CanonicalDescriptor) (K ti : Nat) : List (List (Nat × Nat)) := groupsOf K (termsOf d ti)
+
+/-- The largest group of table `ti` (`1` without any). -/
+def maxGroup (d : CanonicalDescriptor) (K ti : Nat) : Nat := ((groupsAt d K ti).map List.length).foldr max 1
 
 section Verifier
 
@@ -227,31 +246,45 @@ def zcZ (d : CanonicalDescriptor) (pub : TableAssignment) (ti slot0 : Nat) (s : 
     .ok (⟨cls, lc, []⟩, s)
   else .error (.zerocheck ti)
 
-/-- Receive the `5 K` limb values of `K` terms' `psi` at `pt`: the combined values and the
-claims (terms `term0 + k`). -/
-def readPsi (K term0 : Nat) (pt : List F) (label : List UInt8) (s : σ) :
+/-- Receive the `5 G` limb values of `G` groups' `psi` at `pt`: the combined values and the
+claims (groups `group0 + j`). -/
+def readPsi (G group0 : Nat) (pt : List F) (label : List UInt8) (s : σ) :
     Except ZErr ((List F × List (PsiClaim F)) × σ) := do
-  let (pe, s) ← ch.recv s label (5 * K)
-  let comb := (List.range K).map (fun k => combine limb ((List.range 5).map (fun l => pe.getD (5 * k + l) zero)))
-  let cls := (List.range K).flatMap (fun k =>
-    (List.range 5).map (fun l => (⟨term0 + k, l, pt, pe.getD (5 * k + l) zero⟩ : PsiClaim F)))
+  let (pe, s) ← ch.recv s label (5 * G)
+  let comb := (List.range G).map (fun k => combine limb ((List.range 5).map (fun l => pe.getD (5 * k + l) zero)))
+  let cls := (List.range G).flatMap (fun k =>
+    (List.range 5).map (fun l => (⟨group0 + k, l, pt, pe.getD (5 * k + l) zero⟩ : PsiClaim F)))
   .ok ((comb, cls), s)
 
-/-- One table's inverse check; `term0` is the global index of its first term. -/
-def invZ (d : CanonicalDescriptor) (pub : TableAssignment) (alpha : F) (bp : List F)
-    (ti slot0 term0 : Nat) (s : σ) : Except ZErr (ZClaims F × σ) := do
+/-- `Π_i den_i` of a group's terms. -/
+def groupDen (d : CanonicalDescriptor) (alpha : F) (bp : List F) (env : String → F)
+    (g : List (Nat × Nat)) : F :=
+  g.foldl (fun acc bk => mul acc (leaf ι (termAt d bk) alpha bp env).2) one
+
+/-- `(N, D)` of a group (`group_fraction`): folding term `(w, n, d)` into `(N, D)` gives
+`(N d + w n D, D d)`, so `N = Σ_i w_i n_i Π_{i' ≠ i} d_i'` with `w_i = lambda^bus_i`. -/
+def groupFrac (d : CanonicalDescriptor) (lp : List F) (alpha : F) (bp : List F) (env : String → F)
+    (g : List (Nat × Nat)) : F × F :=
+  g.foldl (fun (nd : F × F) bk =>
+    let (n, den) := leaf ι (termAt d bk) alpha bp env
+    (add (mul nd.1 den) (mul (mul (lp.getD bk.1 zero) n) nd.2), mul nd.2 den)) (zero, one)
+
+/-- One table's inverse check; `group0` is the global index of its first group. -/
+def invZ (d : CanonicalDescriptor) (pub : TableAssignment) (K : Nat) (alpha : F) (bp : List F)
+    (ti slot0 group0 : Nat) (s : σ) : Except ZErr (ZClaims F × σ) := do
   let t := d.tables.getD ti ⟨"", 0, []⟩
   let tms := termsOf d ti
+  let gs := groupsAt d K ti
   let (io, s) ← ch.draw s
-  let ip := powers io tms.length
+  let ip := powers io gs.length
   let (tau, s) ← drawN ch (t.logRows + 2) s
-  let (((pt, f), lc), s) ← maskedSc ι ch (t.logRows + 2) 4 slot0 s
+  let (((pt, f), lc), s) ← maskedSc ι ch (t.logRows + 2) (3 + maxGroup d K ti) slot0 s
   let refs := refsOf t (tms.flatMap (fun bk => termNames (termAt d bk)))
   let ((value, cls), s) ← readZ ι ch d pub ti refs pt labelInvCol s
-  let ((psi, pcl), s) ← readPsi limb ch tms.length term0 pt labelInvPsi s
-  let inv := sumF ((tms.zipIdx).map (fun (bk, k) =>
-    mul (ip.getD k zero)
-      (sub (mul (leaf ι (termAt d bk) alpha bp (envOf t value)).2 (psi.getD k zero)) one)))
+  let ((psi, pcl), s) ← readPsi limb ch gs.length group0 pt labelInvPsi s
+  let inv := sumF ((gs.zipIdx).map (fun (g, j) =>
+    mul (ip.getD j zero)
+      (sub (mul (groupDen ι d alpha bp (envOf t value) g) (psi.getD j zero)) one)))
   if f = mul (mul (eqPt tau pt) (sliceMask t.logRows pt)) inv then .ok (⟨cls, lc, pcl⟩, s)
   else .error (.inverse ti)
 
@@ -260,10 +293,10 @@ def offsets (d : CanonicalDescriptor) : List Nat → Nat → List (Nat × Nat)
   | [], _ => []
   | ti :: ts, o => (ti, o) :: offsets d ts (o + mOf d ti)
 
-/-- The tables' first global term indices. -/
-def termOffsets (d : CanonicalDescriptor) : List Nat → Nat → List (Nat × Nat)
+/-- The tables' first global group indices. -/
+def groupOffsets (d : CanonicalDescriptor) (K : Nat) : List Nat → Nat → List (Nat × Nat)
   | [], _ => []
-  | ti :: ts, o => (ti, o) :: termOffsets d ts (o + (termsOf d ti).length)
+  | ti :: ts, o => (ti, o) :: groupOffsets d K ts (o + (groupsAt d K ti).length)
 
 /-- Run `f` over `xs`, collecting claims. -/
 def mapZ {α : Type} (f : α → σ → Except ZErr (ZClaims F × σ)) :
@@ -275,38 +308,42 @@ def mapZ {α : Type} (f : α → σ → Except ZErr (ZClaims F × σ)) :
     .ok (a.app b, s)
 
 /-- One table's part of the channel check at the bus point `ptb`: its column and `psi` values
-at `(ptb[..n_t], zeta)`, and `Σ_k lambda^bus 2^-(n_max - n_t) num_k psi_k`. -/
-def chanTable (d : CanonicalDescriptor) (pub : TableAssignment) (lp : List F) (ptb : List F)
-    (tt : Nat × Nat) (s : σ) : Except ZErr ((F × ZClaims F) × σ) := do
-  let (ti, term0) := tt
+at `(ptb[..n_t], zeta)`, and `Σ_j 2^-(n_max - n_t) N_j psi_j` over its groups. -/
+def chanTable (d : CanonicalDescriptor) (pub : TableAssignment) (K : Nat) (lp : List F) (alpha : F)
+    (bp : List F) (ptb : List F) (tt : Nat × Nat) (s : σ) : Except ZErr ((F × ZClaims F) × σ) := do
+  let (ti, group0) := tt
   let t := d.tables.getD ti ⟨"", 0, []⟩
   let tms := termsOf d ti
+  let gs := groupsAt d K ti
   let sub' := ptb.take t.logRows ++ (ptb.drop (nMax d)).take 2
   let refs := refsOf t (tms.flatMap (fun bk => termNames (termAt d bk)))
   let ((value, cls), s) ← readZ ι ch d pub ti refs sub' labelBusCol s
-  let ((psi, pcl), s) ← readPsi limb ch tms.length term0 sub' labelBusPsi s
+  let ((psi, pcl), s) ← readPsi limb ch gs.length group0 sub' labelBusPsi s
   let invRep := LawfulField.inv (ringPow (ι (Fp61.ofNat 2)) (nMax d - t.logRows))
-  let tot := sumF ((tms.zipIdx).map (fun (bk, k) =>
-    mul (mul (mul (lp.getD bk.1 zero) invRep) (evalF ι (envOf t value) (termAt d bk).num))
-      (psi.getD k zero)))
+  let tot := sumF ((gs.zipIdx).map (fun (g, j) =>
+    mul (mul invRep (groupFrac ι d lp alpha bp (envOf t value) g).1) (psi.getD j zero)))
   .ok ((tot, ⟨cls, [], pcl⟩), s)
 
-def chanTables (d : CanonicalDescriptor) (pub : TableAssignment) (lp ptb : List F) :
-    List (Nat × Nat) → σ → Except ZErr ((F × ZClaims F) × σ)
+def chanTables (d : CanonicalDescriptor) (pub : TableAssignment) (K : Nat) (lp : List F) (alpha : F)
+    (bp ptb : List F) : List (Nat × Nat) → σ → Except ZErr ((F × ZClaims F) × σ)
   | [], s => .ok ((zero, .empty), s)
   | tt :: tts, s => do
-    let ((a, ca), s) ← chanTable ι limb ch d pub lp ptb tt s
-    let ((b, cb), s) ← chanTables d pub lp ptb tts s
+    let ((a, ca), s) ← chanTable ι limb ch d pub K lp alpha bp ptb tt s
+    let ((b, cb), s) ← chanTables d pub K lp alpha bp ptb tts s
     .ok ((add a b, ca.app cb), s)
 
+/-- The channel check's degree: the slice mask, `psi` and a group's `N` (`|group|`). -/
+def chanDeg (d : CanonicalDescriptor) (K : Nat) : Nat :=
+  2 + ((gkrTables d).map (maxGroup d K)).foldr max 1
+
 /-- The channel check; `slot0` is its first Libra slot. -/
-def channelZ (d : CanonicalDescriptor) (pub : TableAssignment) (slot0 : Nat) (s : σ) :
-    Except ZErr (ZClaims F × σ) := do
+def channelZ (d : CanonicalDescriptor) (pub : TableAssignment) (K : Nat) (alpha : F) (bp : List F)
+    (slot0 : Nat) (s : σ) : Except ZErr (ZClaims F × σ) := do
   let (lam, s) ← ch.draw s
   let lp := powers lam (buses d).length
   let s ← ch.count s (gkrTables d).length
-  let (((ptb, f), lc), s) ← maskedSc ι ch (nMax d + 2) 3 slot0 s
-  let ((tot, cls), s) ← chanTables ι limb ch d pub lp ptb (termOffsets d (gkrTables d) 0) s
+  let (((ptb, f), lc), s) ← maskedSc ι ch (nMax d + 2) (chanDeg d K) slot0 s
+  let ((tot, cls), s) ← chanTables ι limb ch d pub K lp alpha bp ptb (groupOffsets d K (gkrTables d) 0) s
   if f = mul (sliceMask (nMax d) ptb) tot then .ok (⟨cls.cols, lc, cls.psi⟩, s)
   else .error .channel
 
@@ -329,10 +366,10 @@ def phase2Z (d : CanonicalDescriptor) (pub : TableAssignment) (pub2 : F → Tabl
     let s ← if (secondColumns d isCommittedCol).isEmpty then pure s else ch.blob s labelPhase2Commit
     .ok (pubC, s)
 
-/-- **`verify_zk` up to its openings.** On success, the claims left for the commitment scheme.
-`pub2` is the verifier's second-phase public columns as a function of the challenge (unused
-without a second phase). -/
-def verifyZk (d : CanonicalDescriptor) (pub : TableAssignment) (pub2 : F → TableAssignment) (s : σ) :
+/-- **`verify_zk` up to its openings**, with `K` bus terms per committed inverse. On success, the
+claims left for the commitment scheme. `pub2` is the verifier's second-phase public columns as a
+function of the challenge (unused without a second phase). -/
+def verifyZk (d : CanonicalDescriptor) (pub : TableAssignment) (K : Nat) (pub2 : F → TableAssignment) (s : σ) :
     Except ZErr (ZClaims F) := do
   if !d.evalChecks.isEmpty then throw (.unmodelled "eval checks")
   let s ← ch.blob s labelBatch
@@ -342,11 +379,11 @@ def verifyZk (d : CanonicalDescriptor) (pub : TableAssignment) (pub2 : F → Tab
   let bp := powers beta (maxArity d)
   let s ← if (gkrTables d).isEmpty then pure s else ch.blob s labelPsiCommit
   let (zc, s) ← mapZ (fun (ti, o) s => zcZ ι ch d pub ti o s) (offsets d (zcTables d) 0) s
-  let (ic, s) ← mapZ (fun ((ti, o), (_, t0)) s => invZ ι limb ch d pub alpha bp ti o t0 s)
-    ((offsets d (gkrTables d) (zcRounds d)).zip (termOffsets d (gkrTables d) 0)) s
+  let (ic, s) ← mapZ (fun ((ti, o), (_, g0)) s => invZ ι limb ch d pub K alpha bp ti o g0 s)
+    ((offsets d (gkrTables d) (zcRounds d)).zip (groupOffsets d K (gkrTables d) 0)) s
   if (gkrTables d).isEmpty then .ok (zc.app ic)
   else do
-    let (cc, _) ← channelZ ι limb ch d pub (zcRounds d + invRounds d) s
+    let (cc, _) ← channelZ ι limb ch d pub K alpha bp (zcRounds d + invRounds d) s
     .ok ((zc.app ic).app cc)
 
 end Verifier
