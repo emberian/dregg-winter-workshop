@@ -167,7 +167,7 @@ memory verifies with some signature. -/
 theorem glue_sound (sh : Shape) (st : Statement) (base : Word) (mem : List Word) (s : MSt)
     (resp : List Word) (k : Nat) (p256Ok : List UInt8 → List UInt8 → Bool) (jsonOk : List UInt8 → Bool)
     (hpre : sh.prefixLen = (limitedExpected st.challenge st.originCps).length)
-    (hlt : sh.prefixLen < sh.cdjLen)
+    (hlt : sh.prefixLen < sh.cdjLen) (hlens : st.rpId.length < 2 ^ 61 ∧ sh.cdjLen < 2 ^ 61)
     (hmem : mem.length = sh.cellsUsed)
     (hbase : base.toNat % (8 * 2 ^ k) = 0) (hk : sh.cellsUsed ≤ 2 ^ k)
     (hfit : base.toNat + 8 * 2 ^ k ≤ 2 ^ 64)
@@ -336,10 +336,17 @@ theorem glue_sound (sh : Shape) (st : Statement) (base : Word) (mem : List Word)
   -- assemble
   have hlen : decide (37 ≤ (extract sh mem).authData.length) = true := by
     rw [length_ad sh mem hmem]; rfl
+  have hhl : hashLengthsOk st { extract sh mem with sigR := r, sigS := sg } = true := by
+    have hk : ((extract sh mem).credentialPublicKey).length = 77 := by
+      simp only [extract, List.length_take, length_wordsBytes, length_keyW sh mem hmem]
+      rfl
+    simp only [hashLengthsOk, signedMessage, List.length_append, length_ad sh mem hmem, length_sha256,
+      length_cdj sh mem hmem, hk, length_blind sh mem hmem, hlens.1, hlens.2, decide_true, Bool.true_and]
+    decide
   have hbl : ((extract sh mem).blind.length == 32) = true := by rw [length_blind sh mem hmem]; rfl
   rw [← hcdj] at hcd
   have hsm' : signedMessage { extract sh mem with sigR := r, sigS := sg } = signedMessage (extract sh mem) := rfl
-  simp only [verifies, hlen, hshape, hcd, hrp, hUP, hUV, hBS, hcnt, hbl, hkc, hq, beq_self_eq_true,
+  simp only [verifies, hlen, hshape, hhl, hcd, hrp, hUP, hUV, hBS, hcnt, hbl, hkc, hq, beq_self_eq_true,
     Bool.true_and, Bool.and_true, hsm']
   exact hsig
 
@@ -347,7 +354,7 @@ theorem glue_sound (sh : Shape) (st : Statement) (base : Word) (mem : List Word)
 theorem glue_relation (sh : Shape) (st : Statement) (base : Word) (mem : List Word) (s : MSt)
     (resp : List Word) (k : Nat) (p256Ok : List UInt8 → List UInt8 → Bool) (jsonOk : List UInt8 → Bool)
     (hpre : sh.prefixLen = (limitedExpected st.challenge st.originCps).length)
-    (hlt : sh.prefixLen < sh.cdjLen)
+    (hlt : sh.prefixLen < sh.cdjLen) (hlens : st.rpId.length < 2 ^ 61 ∧ sh.cdjLen < 2 ^ 61)
     (hmem : mem.length = sh.cellsUsed)
     (hbase : base.toNat % (8 * 2 ^ k) = 0) (hk : sh.cellsUsed ≤ 2 ^ k)
     (hfit : base.toNat + 8 * 2 ^ k ≤ 2 ^ 64)
@@ -361,7 +368,7 @@ theorem glue_relation (sh : Shape) (st : Statement) (base : Word) (mem : List Wo
       (execAll (calls sh p256Ok jsonOk) { nvars := sh.nvars, ncells := sh.cellsUsed, base := base }
         sh.program s).vars.getD Shape.vResult 1 = 0) :
     Relation st := by
-  obtain ⟨r, sg, h⟩ := glue_sound sh st base mem s resp k p256Ok jsonOk hpre hlt hmem hbase hk hfit hvars
+  obtain ⟨r, sg, h⟩ := glue_sound sh st base mem s resp k p256Ok jsonOk hpre hlt hlens hmem hbase hk hfit hvars
     hresp hsm hp256 hjson hrun
   exact ⟨_, h⟩
 

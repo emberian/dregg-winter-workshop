@@ -250,7 +250,7 @@ rows; the handlers are Twist and the coprocessors (`docs/PASSKEY.md`, P6). -/
 theorem passkey_sound_gates (sh : Shape) (st : Statement) (base : Word) (mem : List Word)
     (resp : List Word) (k : Nat) (o x y : Nat → Bool)
     (hpre : sh.prefixLen = (limitedExpected st.challenge st.originCps).length)
-    (hlt : sh.prefixLen < sh.cdjLen)
+    (hlt : sh.prefixLen < sh.cdjLen) (hlens : st.rpId.length < 2 ^ 61 ∧ sh.cdjLen < 2 ^ 61)
     (hmem : mem.length = sh.cellsUsed)
     (hbase : base.toNat % (8 * 2 ^ k) = 0) (hk : sh.cellsUsed ≤ 2 ^ k)
     (hfit : base.toNat + 8 * 2 ^ k ≤ 2 ^ 64)
@@ -275,7 +275,7 @@ theorem passkey_sound_gates (sh : Shape) (st : Statement) (base : Word) (mem : L
   have hmove := mexec_memFree L0 (extLayout { nvars := sh.nvars, ncells := sh.cellsUsed, base := base })
     (externalize sh.program) hfree true sIn sIn.mem
   rw [setMem_self] at hmove
-  refine passkey_sound sh st base mem sIn resp k hpre hlt hmem hbase hk hfit hin hresp hhandlers ?_ ?_
+  refine passkey_sound sh st base mem sIn resp k hpre hlt hlens hmem hbase hk hfit hin hresp hhandlers ?_ ?_
   · rw [hmove, setMem_ok]; exact hok hokOut
   · rw [hmove, setMem_vars, ← hvars]; exact hres
 
