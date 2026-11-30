@@ -18,9 +18,14 @@ impl Ro {
         self
     }
 
+    /// Absorb the words little-endian, as one byte string.
     pub fn absorb_words(&mut self, data: &[u64]) -> &mut Self {
-        for w in data {
-            self.0.absorb(&w.to_le_bytes());
+        let mut buf = [0u8; 8 * 512];
+        for chunk in data.chunks(512) {
+            for (b, w) in buf.chunks_exact_mut(8).zip(chunk) {
+                b.copy_from_slice(&w.to_le_bytes());
+            }
+            self.0.absorb(&buf[..8 * chunk.len()]);
         }
         self
     }
