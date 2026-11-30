@@ -21,28 +21,37 @@ input has tag `0` and key `b Delta`. The SHA-256 circuit commits 23,208 wires (5
 rows out of 7,042.
 
 **VOLE commitment** (`vole.rs`). There are `tau` GGM trees, tree `i` of depth `k_i`. Its leaves
-give seeds and commitments from the random oracle (TurboSHAKE256). The seeds expand by
-AES-128-CTR to `lhat`-bit vectors, and `convert` (FAEST's `ConvertToVOLE`) turns them into a
+give seeds and commitments from the random oracle (TurboSHAKE256, 400-bit digests). The seeds
+expand by AES-CTR (AES-128 with 128-bit keys for the FAEST-128 sets, AES-256 with 256-bit keys
+for the QROM sets) to `lhat`-bit vectors. `convert` (FAEST's `ConvertToVOLE`) turns them into a
 small VOLE `(u_i, V_i)`. The corrections `c_i = u_0 + u_i` give every tree the same `u`. The
-`n_Delta = sum k_i` columns, stacked, are one VOLE over `GF(2^128)`. Wire `t` has tag `v_t`, and
-the verifier's key is `q_t = v_t + u_t Delta`, where `Delta` is the hidden leaves' bits. Then
-`d = w + u` on the committed wires moves the keys onto the witness.
+`n_Delta = sum k_i <= 320` columns, stacked, are one VOLE over `E = GF(2^320)`
+(`dsig-binfield`'s `BinExt`, the spine's and WHIR's challenge field; column `c` is basis bit
+`c`). Wire `t` has tag `v_t`, and the verifier's key is `q_t = v_t + u_t Delta`, where `Delta` is
+the hidden leaves' bits. Then `d = w + u` on the committed wires moves the keys onto the witness.
 
-The VOLE layout is `ell` witness bits, padding to a multiple of 128, 128 Quicksilver-mask bits,
-and 144 hash-mask bits.
+The VOLE layout is:
 
-**Consistency check.** The hash is `H(x) = (sum alpha_i y_i, (sum beta_i y_i) mod X^16) + x1`
-over the 128-bit blocks `y_i` of `x0`, with `alpha, beta` uniform from `chall1`. It is
-`2^-144`-uniform on nonzero `x0` at every input length: FAEST v1 Propositions 4 and 1, with two
-independent inner products in place of v1's polynomial hash. That hash's bound needs
-`lhat <= 2^13`, and our circuits exceed it. The prover sends `u~ = H(u_0)` and
-`h_V = RO(H(V_col))`. The verifier recomputes `H(Q_col) + Delta_col u~`.
+* `ell` witness bits, padded to a multiple of 320 (`ell1`);
+* 320 Quicksilver-mask bits;
+* `320 r` hash-mask bits, where `r` is the number of hash rows.
+
+**Consistency check.** The hash is `H(x) = (sum_i alpha_{j,i} y_i)_{j < r} + x1` over the
+320-bit blocks `y_i` of `x0`, with the `alpha_j` uniform in `E` from `chall1`. For nonzero `x0`
+each row is uniform, independently, so the family is `2^-(320 r)`-universal at every input
+length. The prover sends `u~ = H(u_0)` and `h_V = RO(H(V_col))`. The verifier recomputes
+`H(Q_col) + Delta_col u~`. The round's error is FAEST v3 Corollary 10.27: a union bound over the
+triples of the at most `2^{n_Delta}` openings. This needs `320 r >= 3 n_Delta + B` (§2). Up to
+`2c58630` the hash had 144 bits, taken from FAEST v1. That fails this bound even at the
+classical level, where it needs 490 bits at `n_Delta = 121`. The bound the note cited for it was
+vacuous, and `086e56b` replaced the hash. Lean records the failure as
+`faest128s_old_hash_not_ok`.
 
 **Quicksilver.** Each nonlinear row and each claim is a constraint `A B + C' = 0`, where `C'` is
 `C + wire(out)` for a row and `L + b` for a claim. The verifier's value is
 `q_A q_B + Delta q_C' = a0 + a1 Delta + defect Delta^2`, with `a0` and `a1` known to the prover.
 The constraints are batched with independent uniform `chi_k` drawn from `chall2`. The prover
-sends `A~ = sum chi a1 + u*` and `B~ = sum chi a0 + v*`, where `(u*, v*)` is the VOLE of the 128
+sends `A~ = sum chi a1 + u*` and `B~ = sum chi a0 + v*`, where `(u*, v*)` is the VOLE of the 320
 mask bits. The verifier checks `sum chi (q_A q_B + Delta q_C') + q* = B~ + A~ Delta`.
 
 **Fiat-Shamir.** The challenges are:
@@ -51,40 +60,55 @@ mask bits. The verifier checks `sum chi (q_A q_B + Delta q_C') + q* = B~ + A~ De
 * `chall2 = H(chall1, u~, h_V, d)`;
 * `chall3 = H(chall2, A~, B~, ctr)`.
 
-The top `w_grind` bits of `chall3` must be zero; the low `n_Delta` bits are the hidden leaves.
+`chall3` is 384 bits. Its low `n_Delta` bits are the hidden leaves, and the `w_grind` bits above
+them must be zero.
 The openings follow: `k_i` path siblings and the hidden leaf's commitment for each tree.
 
 ## 2. Parameters, and why
 
-| set | `tau` | `w_grind` | `n_Delta` | tree depths | source |
-|---|---|---|---|---|---|
-| `faest_128s` | 11 | 7 | 121 | 11 × 11 | FAEST v3 Table 3.2 (FAEST-128s) |
-| `faest_128f` | 17 | 8 | 120 | 1 × 8, 16 × 7 | FAEST v3 Table 3.2 (FAEST-128f), depths by Table 5.1 |
+Every challenge round's round-by-round error must be at most `2^-B`. `B` is 127 at the
+classical level, FAEST-128's. At the QROM level it is 265: at `t = 2^64` quantum queries the QROM
+envelope charges `t^2 eps` per round (FAEST v3 Theorem 10.46, `[CDHZ25]`; Grover makes it tight),
+and `dsig-whir`'s instance needs `eps <= 2^-264.35` for 128 bits. The three rounds, which
+`Params::check` and Lean `Params.ok` both enforce:
 
-* **MAC field `GF(2^128)`, `X^128 + X^7 + X^2 + X + 1`.** This is `lambda = 128` as in FAEST-128.
-  A degree-2 polynomial has at most 2 roots among the keys.
-* **`tau` and `w_grind`** are FAEST v3's. The key has `n_Delta = 128 - w_grind` bits. Each
-  Fiat-Shamir attempt at `chall3` costs `2^{w_grind}` hashes on average, so a forger's chance per
-  attempt is `2 / 2^{n_Delta}` against a cost of `2^{w_grind}` hashes, `2^-127` per unit of work.
-  `Params::check` refuses `w_grind > 16`, which keeps `n_Delta >= 112`, and refuses trees deeper
-  than 16.
-* **Hash output 144 bits (`B = 16`)**, as in FAEST v1 §4.2.3. The extra 16 bits cover the `tau^2`
-  loss in the SoftSpokenVOLE-style proof of the consistency check.
-* **Batching**: independent uniform `chi`, error `2^-128` (Lean `batch_change_one`), at any
-  number of constraints. FAEST's ZKHash needs `ell <= 2^12` for its bound.
+| round | error | condition |
+|---|---|---|
+| `chall1`, consistency hash | `(2^{n_Delta})^3 2^-(320 r)` | `320 r >= 3 n_Delta + B` |
+| `chall2`, batching `chi` | `2^-320` | `320 >= B` |
+| `chall3`, `Delta` with grinding | `2 * 2^-(n_Delta + w_grind)` | `n_Delta + w_grind >= B + 1` |
+
+| set | level | `tau` | `w_grind` | `n_Delta` | tree depths | keys, PRG | `r` |
+|---|---|---|---|---|---|---|---|
+| `faest_128s` | classical | 11 | 7 | 121 | 11 × 11 | 128-bit, AES-128 | 2 |
+| `faest_128f` | classical | 17 | 8 | 120 | 1 × 8, 16 × 7 | 128-bit, AES-128 | 2 |
+| `qrom_s` | QROM | 22 | 16 | 250 | 8 × 12, 14 × 11 | 256-bit, AES-256 | 4 |
+| `qrom_f` | QROM | 33 | 16 | 250 | 19 × 8, 14 × 7 | 256-bit, AES-256 | 4 |
+
+* **Why the FAEST-128 sets are classical.** `n_Delta + w_grind = 128`. Grover on `chall3` finds
+  an accepting `Delta` for a cheating prover in about `2^64` quantum queries. They stay as the
+  classical alternative and as the comparison with earlier commits.
+* **The QROM sets.** `tau` is FAEST-256's (22 for `s`; FAEST-256f's 32 rounded to 33 for `f`).
+  With grinding at the cap of 16 bits, `n_Delta = 250` gives `n_Delta + w_grind = 266`. Four
+  hash rows give `1280 >= 3 * 250 + 265`. Keys and the PRG are 256-bit so that the hidden
+  leaves stay hidden against a quantum search (zero knowledge), which `check` requires at the
+  QROM level.
+* **Digests are 400 bits**: leaf commitments, `h_com`, `h_V` and the challenges. A quantum
+  collision search at `t^3 / 2^400` stays far below `2^-128`. This is the width `dsig-whir`
+  uses.
+* **Structural limits.** Trees are 1 to 16 deep, `w_grind <= 16` (`2^16` hashes to grind), and
+  `tau <= 256`, so a GGM node's PRG tweak never equals a leaf expansion's.
+* **The MAC field is 320 bits**, so one batch meets `chall2` at both levels. A 128-bit field
+  would need a second batch or grinding on `chall2` at the QROM level.
 * **Differences from FAEST v3, and why.**
   * Trees are separate per repetition (v1 and v2 style), not one BAVC tree with `T_open`
-    rejection. That costs `16 sum k_i + 32 tau` bytes of openings (2,288 at 128s), against
-    about 1.6 kB for v3's `T_open = 102`. The difference is under 2% of a SHA-256 proof.
-  * Leaf commitments come from the random oracle, not v3's PRG commitments, which are an
-    optimisation of the signature's leaf hashing.
-  * There are no CRT masks, because `Delta` lives in the low `n_Delta` bits of `GF(2^128)` and
-    the root bound holds on any subset of keys.
-* **Security level.** `lambda = 128` is FAEST-128's level: NIST category 1, with 128-bit
-  classical security, and the quantum security of FAEST-128 under the QROM bound of FAEST v3
-  §10.11. Security of 128 bits against quantum adversaries in the strict sense would need
-  `lambda = 256` (FAEST-256: `tau = 22 / 32`) and a `GF(2^256)` MAC field. That set is not
-  built.
+    rejection.
+  * Leaf commitments come from the random oracle, not from v3's PRG commitments.
+  * There are no CRT masks, because `Delta` lives in the low `n_Delta` basis bits of `E` and the
+    root bound holds on any subset of keys.
+  * The consistency hash is `r` inner products over `E` rather than v3's `VOLEHash`. Its
+    universality does not degrade with input length, so the `ell <= 2^12` condition of v3's
+    Lemma 4.6 does not arise.
 
 ## 3. Zero knowledge
 
@@ -112,43 +136,62 @@ go unseen. What the test does catch is a missing or broken `u*` mask.
 
 ## 4. Soundness: what Lean proves, and what it assumes
 
-`lean/PanZk/Zkvm/VoleQs.lean` works over any `Lean.Grind.Field F` of characteristic 2, with no
-Mathlib. Axioms: `propext`, `Classical.choice`, `Quot.sound`.
+Three files, over any `Lean.Grind.Field F` of characteristic 2, with no Mathlib. Axioms:
+`propext`, `Classical.choice`, `Quot.sound`.
+
+`lean/PanZk/Zkvm/VoleQs.lean`:
 
 * `keys_corr` and `bits_holds`: the derived keys stay correlated with the extended assignment,
-  and every derived row holds, for rows in the order `Ordered` states. `orderedFrom` is that
-  order as a one-pass Bool checker, proved sound; `Circuit::parse` enforces a stronger order.
+  and every derived row holds, for rows in the order `Ordered` states.
 * `Cons.key_eq`, `batch_zero_of_three`, `accepting_keys_le_two`: if the batched defect is
   nonzero, then of the keys in any duplicate-free list, at most two accept.
-* `batch_change_one`: for uniform `chi`, the batched defect vanishes on a failing assignment with
-  probability at most `1/|F|`.
-* `vole_binding`: a key opens to one bit at two distinct `Delta`. This is how
-  `voleqs_sha256` obtains the fixed `H_in` wires' bits, which it does not assume.
-* `voleqs_sound`: a run that accepts at three distinct keys, is correlated on the non-derived
-  wires, and has a `chi` that does not cancel the defects, satisfies every row and every claim.
-* `voleqs_sha256`: for `shaCircuit` with `H_in` fixed and the outputs claimed, such a run gives
-  `digest = sha256Compress hin (blockOf (bits rows w0))`, for the block the commitment holds.
-  The proof goes through `sha256_xorand_sound`, which closes the chain link from accepting
-  transcript to SHA-256 output.
+* `batch_change_one`: two `chi` that differ only at a failing constraint do not both cancel the
+  defect.
+* `vole_binding`, `fixed_bits`: a key opens to one bit at two distinct `Delta`, which gives the
+  fixed `H_in` wires' bits.
+* `sat_of_defects`, `voleqs_sound`: an accepting run at three distinct keys, correlated on the
+  non-derived wires, with a `chi` that does not cancel the defects, satisfies every row and
+  claim.
+* `voleqs_sha256` (through `sha256_of_sat` and `sha256_xorand_sound`): such a run gives
+  `digest = sha256Compress hin (blockOf (bits rows w0))` for the block the commitment holds.
 
-**Named hypotheses, not proved here.**
+`lean/PanZk/Zkvm/ShaOrder.lean`: `shaCircuit_ordered` proves `hord`, the order of
+`shaCircuit`'s rows, from the builder, one gadget at a time (`Grows`, `Rows`). There is no kernel
+evaluation of the circuit: the file checks in about 6 s and under 0.5 GB. Evaluating the Bool
+checker in the kernel was terminated under a 24 GB cap.
 
-* `hcorr` and `hstar`, the VOLE correlation of the extracted `(w0, v0)` at every `Delta`. They
-  come from:
-  * the ROM extractor reading the GGM seeds from the oracle queries;
-  * the PRG;
-  * the consistency check's `2^-144`-universal hash (argued in `VoleHash`'s docstring);
-  * the soundness of the VOLEitH consistency check with `tau` repetitions (Baum et al. 2023;
-    FAEST v3 §10).
-* `hord`, the order of `shaCircuit`'s rows. Compiled code enforces it: `panzk-xorand-emit check`
-  (the artifact is `renderCircuit shaCircuit` byte for byte) and `Circuit::parse` (row `k`
-  defines wire `inputs + k` and reads only below it, which implies `Ordered`). The kernel does
-  not (§7).
-* The Fiat-Shamir transform's state-restoration bound (FAEST v3 Theorem 10.46).
+`lean/PanZk/Zkvm/VoleQsRbr.lean`: each round's error from the parameter set. `Params.ok` is the
+table of §2; `qromS_ok`, `faest128s_ok` and `faest128f_ok` are checked by `decide`, and
+`tests/small.rs` pins the Rust sets to those instances.
+
+* `delta_round_sha256`: if the committed block does not compress to the claimed digest and the
+  batched defect is nonzero, at most `2^(n_Delta + w) / 2^B` third challenges pass grinding and
+  are accepted.
+* `chi_round_sha256`: in that state a failing constraint `j` is fixed before `chi`. For every
+  value of `chi`'s other coordinates, at most `|F| / 2^B` values of `chi_j` cancel the defect.
+* `kos_round`, `kos_line`: for at most `2^{n_Delta}` openings fixed before the hash key, at most
+  `|keys| / 2^B` keys are bad (FAEST v3 Lemma 10.26 over ordered triples). For a key that is not
+  bad, the openings that pass lie on one line `q = v + Delta u`.
+
+**Named hypotheses, not proved.**
+
+* The step from `kos_line`'s line (`u` in `F`) to `hcorr`/`hstar` (`u` a bit vector, at every
+  `Delta`). It rests on the GGM structure: each column of the keys is a bit vector
+  reconstructed from the leaves, whose commitments the ROM extractor reads. The PRG, that
+  extraction and that structure are not formalised.
+* `huniv`: `VoleHash`'s family is `2^-(320 r)`-universal on the hashed window. The
+  one-coordinate argument is that of `batch_change_one`; it is not written for the hash.
+* `hemb`: `Delta`'s bits embed injectively in `F`. There is no Lean model of `E`.
+* The QROM envelope from per-round errors to a quantum adversary's success (FAEST v3 Theorem
+  10.46), and the collision term of the 400-bit digests.
 * The link between the Rust circuit and `shaCircuit`: `panzk-xorand-emit check` (the artifact is
   `renderCircuit shaCircuit` byte for byte), as for the spine backend.
 
 ## 5. Measurements
+
+**These tables are the protocol as of `2c58630`**: `GF(2^128)`, the 144-bit hash and 32-byte
+digests, FAEST-128 sets only. The QROM sets' numbers replace them when the box run at `6449c0a`
+lands.
 
 All runs are on a 32-thread build box at `2c58630`, single-threaded (`DSIG_THREADS=1`), built with
 `-C target-cpu=native`, with peak RSS from `/usr/bin/time -v`. The box was shared (load average
@@ -242,14 +285,64 @@ and `explore-zkvm`, and it is the next step if the passkey is to be zero-knowled
 
 ## 7. Open
 
-* `hcorr`/`hstar` (§4) are hypotheses: the ROM extraction and the consistency-check soundness
-  are not formalised.
-* `Ordered shaCircuit.inputs shaCircuit.rows` is the `hord` hypothesis of `voleqs_sha256`.
-  Compiled code enforces it: `panzk-xorand-emit check` and `Circuit::parse`. Evaluating
-  `orderedFrom` on `shaCircuit` in the kernel was terminated under a 24 GB cap (rc 143) without finishing. A
-  proof that the builder's gadgets emit ordered rows would close it, and is not written.
+* The step from the consistency check's line to bit-valued `hcorr`/`hstar`, `huniv` for the
+  concrete hash, and `hemb` (§4) are named hypotheses.
 * The slice instance relies on the program being oblivious. A data-dependent program needs a
   memory argument in VOLE (for example a permutation check by a random-point product, of degree
   `> 2`), which is not built.
-* `lambda = 256` (strict 128-bit quantum security) is not built.
 * The prover's state is not zeroized.
+* Aggregation (§8) is designed and costed, not built.
+
+## 8. Aggregating many leaf proofs: design, and what is not built
+
+**The idea as proposed.** Fold many VOLEitH leaf proofs (FAEST "Profile F" leaves, `tau = 40`,
+`k = 3`) into one WHIR proof, combining their Quicksilver checks into one random linear
+combination and proving the leaf expansions with a low-AND PRG. The aim is to cover statements
+above the size where VOLEitH's linear proof loses.
+
+**What the obvious construction costs.** It is a spine proof of the XOR-AND circuit
+`AND_i Verify(pi_i)` over the public leaf proofs. A non-hiding outer proof over zero-knowledge
+leaves keeps zero knowledge. Its protocol-ideal AND count per leaf of `lhat` VOLE bits:
+
+| term | ANDs |
+|---|---|
+| expanding the revealed leaves by a PRG of `a` ANDs per output bit | `tau (2^k - 1) a lhat` |
+| Fiat-Shamir over the corrections, in circuit (Keccak-p[1600,12]: 19,200 ANDs per 1,088 bits) | `17.6 (tau - 1) lhat` |
+| consistency hash: `alpha` is a circuit value, so variable-by-variable products in `E` | `n_Delta r (ell1/320 + 1)` products |
+| Quicksilver: `q_A q_B` per constraint, both factors witness-dependent | one product per constraint |
+
+A boolean multiplication in `E = GF(2^64)[Y]/(Y^5+Y^2+1)` costs 6,561 ANDs (Karatsuba in
+`GF(2^64)` is 729, times 9 by evaluation and interpolation). The last row alone puts the outer
+circuit near `10^4` times the leaf statement. A random combination of the checks changes the
+`chi`, not these products.
+
+**The strongest variant** (from Grok's study review, which this note adopts):
+
+* Quicksilver stays in `E` as a uniform sumcheck coprocessor of the outer proof, whose field is
+  `E` already. That deletes the product rows.
+* `Delta`, `chi` and `alpha` are the outer proof's challenges, not in-circuit TurboSHAKE. That
+  deletes the Fiat-Shamir term and makes the hash `F_2`-linear.
+* Depth-1 trees, `k = 1`, because in circuit a leaf expansion costs far more than hashing.
+
+What is left is the PRG term, `n_Delta a` ANDs per VOLE bit. Counter-mode expansion needs
+`lhat / 128` blocks per key (about `2^8` for one SHA-256, `2^10` at `10^5` wires). At an
+optimistic `a ~ 0.5`, a cipher with about 60 ANDs per block at that data complexity, that is about
+60 times the leaf statement at the classical level and 125 at the QROM level. No cipher with
+those numbers is analysed for that data complexity here. AES is `a ~ 50`; Keccak is 17.6.
+
+**Where it can pay.** The outer proof is never smaller than a direct spine proof of the same
+statements, and the prover who holds the witnesses should prove them directly: a hiding spine
+proof above the VOLEitH crossover, VOLEitH below it. Aggregation has a job only when many
+independent provers send ZK leaf proofs to an aggregator without their witnesses, and the end
+verifier must not read the `M` leaf proofs. There it competes with sending them:
+1.39 B/wire classical, 2.79 B/wire QROM, verify about 2 µs/wire. Its costs are aggregator time
+and memory, about 500 B of table per row at the measured spine, times the 60-125x blowup. The
+end verifier also stays linear in the outer circuit while the coprocessor is not uniform.
+
+**The decisive experiment, not run.** Build that cell: the `E`-native Quicksilver coprocessor
+on the spine, outer challenges, `k = 1` leaves, and a PRG gadget with a stated `a` at
+`lhat/128` blocks per key. Measure aggregator peak RSS and prove time, final size and verify
+time against "send `M` leaf proofs" at `M = 1` and a large `M`. If that cell does not fit, the
+negative result holds for this family of constructions. A boolean re-execution of one Profile F
+`Verify` would only confirm the worst cell. Nothing of §8 is built. The first components are the
+`E` sumcheck coprocessor and a PRG gadget with its Lean soundness.
