@@ -104,7 +104,7 @@ impl LinearProgram {
         for line in lines {
             let mut w = line.split_whitespace();
             let kind = w.next().ok_or("empty line")?;
-            if kind == "rule" {
+            if line == "rule" {
                 rules.push(LRule { pers: vec![], cons: vec![], prod: vec![] });
                 continue;
             }
@@ -127,6 +127,9 @@ impl LinearProgram {
     /// `LinearCircuit.wf`. [`Self::from_manifest`] checks it; every function taking a program
     /// checks it again, since the fields are public.
     pub fn check(&self) -> Result<(), String> {
+        if self.rules.len() as u64 >= P {
+            return Err("too many rules".into());
+        }
         let logs = [self.log_steps, self.log_io, self.log_edb, self.log_range];
         if logs.iter().any(|&l| !(1..=24).contains(&l)) {
             return Err("table sizes out of range".into());
@@ -223,7 +226,12 @@ pub fn replay(p: &LinearProgram, edb: &[Fact], init: &[Fact], fin: &[Fact], firi
         let mut births = Vec::new();
         for a in &r.cons {
             let g = p.ground(a, &f.env);
-            births.push(take(&mut live, &g).ok_or_else(|| format!("step {t}: no live {g:?} to consume"))?);
+            let b = take(&mut live, &g).ok_or_else(|| format!("step {t}: no live {g:?} to consume"))?;
+            // the `born` bound: `t - b` must lie in the range table
+            if t as u64 - b >= 1 << p.log_range {
+                return Err(format!("step {t}: consumes a token born at {b}, past the range table"));
+            }
+            births.push(b);
         }
         for a in &r.prod {
             live.entry(p.ground(a, &f.env)).or_default().push(t as u64 + 1);
@@ -272,7 +280,9 @@ pub fn public_columns(p: &LinearProgram, edb: &[Fact], init: &[Fact], fin: &[Fac
 }
 
 /// The committed columns of `rows` (steps in order, then idle rows) and the final births. Lays
-/// out whatever it is given: [`replay`] is what makes the rows a run.
+/// out whatever it is given, including rows that are not a run (a birth after its step or past the
+/// range table is left out of the range counts, so the proof will not verify): [`replay`] is what
+/// makes the rows a run.
 pub fn assemble(p: &LinearProgram, edb: &[Fact], rows: &[Row], fin_births: &[u64]) -> Result<Columns, String> {
     p.check()?;
     let w = p.width;
