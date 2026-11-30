@@ -652,9 +652,13 @@ mod tests {
              namespace Dsig.BinField\n\n",
         );
         out += &format!("def crt71Pts : List Nat := [{}]\n\n", join(&pts));
-        out += "def crt71Cols : List (List Nat) := [\n";
-        let rows: Vec<String> = cols.iter().map(|c| format!("  [{}]", join(c))).collect();
-        out += &rows.join(",\n");
+        // One definition per column: a single 144 x 70 literal nests past the elaborator's
+        // recursion depth.
+        for (s, c) in cols.iter().enumerate() {
+            out += &format!("def crt71Col{s} : List Nat := [{}]\n", join(c));
+        }
+        let names: Vec<String> = (0..cols.len()).map(|s| format!("crt71Col{s}")).collect();
+        out += &format!("\ndef crt71Cols : List (List Nat) := [{}", names.join(", "));
         out += "]\n\nend Dsig.BinField\n";
         out
     }
