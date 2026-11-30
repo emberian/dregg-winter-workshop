@@ -2,7 +2,9 @@
 //! Real `Qwen/Qwen3.5-0.8B-Base` continual-memory epoch over the 3-custodian `C_127^(7)` `TM-HSS`.
 //!
 //! Usage: `qwen35_dark_continual [--model-dir <snapshot>] [--layer <0|1|2>] [--heads <1|2|4|8|16>]
-//! [--seed <u64>] [--tau <cos>] [--dump-features <file>]`
+//! [--seed <u64>] [--secret-seed <64 hex>] [--tau <cos>] [--dump-features <file>]`
+//! (`--seed`: the verifier's public coins, printed; `--secret-seed`: every key, share and encryption, never
+//! printed, fresh from the OS by default)
 //! (`--model-dir` falls back to `$QWEN35_SNAPSHOT_DIR`).
 
 use hfhss_benches::qwen35_bridge::{
@@ -10,7 +12,7 @@ use hfhss_benches::qwen35_bridge::{
     ExperimentReport, PhaseMs, Qwen35Checkpoint, RecallStats, StepKind, ANSWER_PROBES, EPISODES,
     QWEN35_MAX_GDN_PREFIX_LAYER, V_SHIFT,
 };
-use hfhss_benches::{GDN_EPOCH_STEPS, GDN_HEADS};
+use hfhss_benches::{TmRng, GDN_EPOCH_STEPS, GDN_HEADS};
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 use std::path::PathBuf;
@@ -24,15 +26,29 @@ struct Args {
     model_dir: PathBuf,
     heads: usize,
     seed: u64,
+    secret_seed: [u8; 32],
     tau: f32,
     layer: usize,
     dump: Option<PathBuf>,
+}
+
+/// `--secret-seed`: 64 hex digits. Every key, share, correlation and encryption of the run derives from it.
+fn parse_secret_seed(hex: &str) -> Result<[u8; 32], String> {
+    if hex.len() != 64 {
+        return Err("--secret-seed takes 64 hex digits".into());
+    }
+    let mut out = [0u8; 32];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).map_err(|e| format!("--secret-seed: {e}"))?;
+    }
+    Ok(out)
 }
 
 fn parse_args() -> Result<Args, String> {
     let mut model_dir = None;
     let mut heads = GDN_HEADS;
     let mut seed = RandomState::new().hash_one(Instant::now());
+    let mut secret_seed = TmRng::fresh_seed();
     let mut tau = DEFAULT_TAU;
     let mut layer = QWEN35_MAX_GDN_PREFIX_LAYER;
     let mut dump = None;
@@ -47,6 +63,7 @@ fn parse_args() -> Result<Args, String> {
                     .map_err(|e| format!("--heads: {e}"))?
             }
             "--seed" => seed = val("--seed")?.parse().map_err(|e| format!("--seed: {e}"))?,
+            "--secret-seed" => secret_seed = parse_secret_seed(&val("--secret-seed")?)?,
             "--tau" => tau = val("--tau")?.parse().map_err(|e| format!("--tau: {e}"))?,
             "--layer" => {
                 layer = val("--layer")?
@@ -67,6 +84,7 @@ fn parse_args() -> Result<Args, String> {
         model_dir,
         heads,
         seed,
+        secret_seed,
         tau,
         layer,
         dump,
@@ -127,6 +145,7 @@ fn main() -> ExitCode {
             addressing,
             heads: args.heads,
             seed: args.seed,
+            secret_seed: args.secret_seed,
             forget: 1,
         };
         let t0 = Instant::now();
