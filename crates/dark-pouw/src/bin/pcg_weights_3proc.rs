@@ -249,8 +249,8 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
         let mut e = e_p;
         for g in &got {
             let v = dec_u64(g);
-            if v.len() != e.len() {
-                return Err("peer E share has the wrong length".into());
+            if v.len() != e.len() || v.iter().any(|&x| x >= P61) {
+                return Err("malformed E share from a peer".into());
             }
             add_into(&mut e, &v);
         }
@@ -587,8 +587,8 @@ fn run(cfg: &Cfg, tamper: Option<(&str, usize)>, weaken: &[&str], zero_col: Opti
             Ok(m) => dec_u64(&m),
             Err(e) => return Err(abort(&mut children, format!("output: {e}"))),
         };
-        if v.len() != ysum.len() {
-            return Err(abort(&mut children, format!("output share has {} elements, expected {}", v.len(), ysum.len())));
+        if v.len() != ysum.len() || v.iter().any(|&x| x >= P61) {
+            return Err(abort(&mut children, format!("malformed output share ({} elements, expected {})", v.len(), ysum.len())));
         }
         add_into(&mut ysum, &v);
     }
@@ -604,8 +604,8 @@ fn run(cfg: &Cfg, tamper: Option<(&str, usize)>, weaken: &[&str], zero_col: Opti
             Ok(m) => dec_u64(&m),
             Err(e) => return Err(abort(&mut children, format!("z: {e}"))),
         };
-        if v.len() != 2 {
-            return Err(abort(&mut children, "z message is not (z, MAC)".into()));
+        if v.len() != 2 || v.iter().any(|&x| x >= P61) {
+            return Err(abort(&mut children, "z message is not a canonical (z, MAC)".into()));
         }
         z = fp61_add(z, v[0]);
         zm = fp61_add(zm, v[1]);
@@ -662,10 +662,13 @@ const CLASSES: [(&str, usize, &str); 5] = [
 fn suite(cfg: &Cfg) -> Result<Vec<String>, String> {
     let mut rows = Vec::new();
     let mut ok = true;
-    let aborted = |r: &Result<Run, String>| r.as_ref().err().is_some_and(|e| e.starts_with("CUSTODIAN_ABORT") || e.starts_with("CLIENT_"));
+    // An abort counts only if it is the check under test: the custodians' MAC check, or the client's Freivalds /
+    // z-MAC test. Anything else (a spawn or socket failure) fails the row.
+    let by_mac = |r: &Result<Run, String>| r.as_ref().err().is_some_and(|e| e.starts_with("CUSTODIAN_ABORT") && e.contains("MAC check failed"));
+    let by_client = |r: &Result<Run, String>| r.as_ref().err().is_some_and(|e| e == "CLIENT_FREIVALDS_REJECT" || e == "CLIENT_Z_MAC_REJECT");
     for (class, who, what) in CLASSES {
         let real = run(cfg, Some((class, who)), &[], None);
-        let real_ok = aborted(&real);
+        let real_ok = if class == "d_share" || class == "eps_share" { by_mac(&real) } else { by_client(&real) };
         // The weakened checker: the client's Freivalds test off for the classes it catches; for d_share the
         // custodians' MAC check off, run once with X[:, 0] ignored by W (zero column) and once not.
         let (weak_desc, weak_ok) = if class == "d_share" || class == "eps_share" {
@@ -673,7 +676,7 @@ fn suite(cfg: &Cfg) -> Result<Vec<String>, String> {
             // delta (W r)[0]) through input column 0 of W only. A zero column completes, a nonzero one aborts.
             let w0 = run(cfg, Some((class, who)), &["mac"], Some(0));
             let w1 = run(cfg, Some((class, who)), &["mac"], None);
-            let (zero_ok, nonzero_aborts) = (matches!(&w0, Ok(r) if r.mismatches == 0), aborted(&w1));
+            let (zero_ok, nonzero_aborts) = (matches!(&w0, Ok(r) if r.mismatches == 0), by_client(&w1));
             (format!("mac check off: zero W column completes with a correct Y = {zero_ok}, nonzero column aborts = {nonzero_aborts}"), zero_ok && nonzero_aborts)
         } else {
             let wk = run(cfg, Some((class, who)), &["freivalds"], None);
