@@ -40,6 +40,12 @@ theorem LRun.perm_left {α : Type} {M N M' : List α} {es : List (List α × Lis
   | done h' => exact .done (h.trans h')
   | fire h' hr' => exact .fire (h.trans h') hr'
 
+theorem LRun.perm_right {α : Type} {M M' M'' : List α} {es : List (List α × List α)}
+    (h : LRun M es M') (hp : M'.Perm M'') : LRun M es M'' := by
+  induction h with
+  | done h => exact .done (h.trans hp)
+  | fire h _ ih => exact .fire h (ih hp)
+
 theorem LRun.append {α : Type} {M M' M'' : List α} {es fs : List (List α × List α)}
     (h1 : LRun M es M') (h2 : LRun M' fs M'') : LRun M (es ++ fs) M'' := by
   induction h1 with
