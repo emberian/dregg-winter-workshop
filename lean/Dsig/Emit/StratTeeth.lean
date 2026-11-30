@@ -188,7 +188,10 @@ theorem edbAllow_unexplained :
 
 #tooth tooth_strat_drop_edbok :
     checkSatBool (dropGate guardCircuit "h_edbok") edbAllowPub.toAssign edbAllowWit.toAssign = true ∧
-    checkSatBool (compileStratDescriptor guardCircuit) edbAllowPub.toAssign edbAllowWit.toAssign = false :=
-  ⟨by rfl, by rfl⟩
+    checkSatBool (compileStratDescriptor guardCircuit) edbAllowPub.toAssign edbAllowWit.toAssign = false ∧
+    edbFacts guardCircuit edbAllowPub.toAssign = [(1, [1]), (2, [1]), (4, [1])] ∧
+    ¬ ∃ ie ∈ instances guardCircuit.prog, (instRule guardCircuit.prog ie).head = (4, [1]) ∧
+      fires (instRule guardCircuit.prog ie) (perfectModel guardCircuit.prog [(1, [1]), (2, [1]), (4, [1])]) = true :=
+  ⟨by rfl, by rfl, edbAllow_public, edbAllow_unexplained.2⟩
 
 end Dsig.Emit.Strat.Teeth
