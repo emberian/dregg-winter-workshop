@@ -266,12 +266,16 @@ theorem projection_in_table (k : Nat) (w x : Fin k → Int) (Nx T : Int) (hT : 0
 
 /-! ## Negative instances -/
 
-/-- Without the norm bound on `k`, the score leaves `[-T, T]`: one coordinate, no rotation (`h = 0`), `Nq = Nk = 1`,
-`ρ = 1`, `T = 1`, but `k = 2` (squared norm 4). -/
+/-- Without the norm bound on `k`, the score leaves `[-T, T]`: one coordinate, no rotation (`h = 0`), `ρ = 1`,
+`Nq = Nk = T = 1` (so `ρ² Nq Nk ≤ T²` holds), `q = 1` within its bound, but `k = 2` (squared norm `4 > Nk`); the
+score `2` is outside `[-T, T]`, so `score_in_table`'s conclusion fails exactly when `hNk` does. -/
 theorem score_out_of_table_without_norm_bound :
     let q : RopeVec 0 1 := ⟨Fin.elim0, Fin.elim0, fun _ => 1⟩
     let k : RopeVec 0 1 := ⟨Fin.elim0, Fin.elim0, fun _ => 2⟩
-    (rope Fin.elim0 Fin.elim0 1 q).dot (rope Fin.elim0 Fin.elim0 1 k) = 2 ∧ q.sqn ≤ 1 ∧ ¬ k.sqn ≤ 1 := by
+    let T : Int := 1
+    (1 : Int) * 1 * (1 * 1) ≤ T * T ∧ q.sqn ≤ 1 ∧ ¬ k.sqn ≤ 1 ∧
+      ¬ (-T ≤ (rope Fin.elim0 Fin.elim0 1 q).dot (rope Fin.elim0 Fin.elim0 1 k) ∧
+        (rope Fin.elim0 Fin.elim0 1 q).dot (rope Fin.elim0 Fin.elim0 1 k) ≤ T) := by
   decide
 
 /-- A coefficient pair with `c² + s² > ρ` grows the norm past `ρ ‖x‖²`: `(c, s) = (1, 1)`, `ρ = 1`, `x = (1, 0)`. -/

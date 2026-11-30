@@ -161,6 +161,11 @@ impl Shape {
     /// abort deep inside, or, for the exp table, read a wrapped input): truncation and spline inputs below `2^58`, and
     /// the rsqrt's 18 fraction bits.
     fn validate(&self) -> Result<(), String> {
+        // the RoPE layout of `rope_rows` is the Lean `RopeVec` (pairs `(i, i + rope / 2)`, the rest times `2^FR`) only
+        // for an even `rope <= d`
+        if self.rope % 2 != 0 || self.rope > self.d {
+            return Err(format!("shape {self:?}: rope must be even and at most d"));
+        }
         let log2_rows = (self.rows() as f64).log2().ceil() as u32;
         if self.rowmax && 2f64.powi(-(self.sum_min_log2 as i32)) > (-self.row_margin()).exp() {
             return Err(format!("shape {self:?}: row-maximum mode guarantees a row sum >= exp(-{:.3}), below the public 2^-{}", self.row_margin(), self.sum_min_log2));
@@ -886,6 +891,7 @@ fn final_gate_class(threads: usize, mut go: impl FnMut(usize, Option<&str>) -> R
     let fired = |c: &[String]| c.iter().any(|x| x.contains("\"tamper_fired\":true"));
     let mut found = None;
     for who in 0..3 {
+        // `go` returns Ok only when the client's output MAC check passed (run_procs / run reject otherwise)
         if let Ok((c, err)) = go(who, Some("final_flush")) {
             if fired(&c) {
                 found = Some((who, err));
@@ -897,7 +903,8 @@ fn final_gate_class(threads: usize, mut go: impl FnMut(usize, Option<&str>) -> R
         return ("final_bit_dealer: no custodian's deviation fired under the weakened checker -> FAIL".into(), "{\"class\":\"final_bit_dealer\",\"ok\":false}".into(), false);
     };
     let strong = go(who, None);
-    let strong_by_check = matches!(&strong, Err(e) if e.starts_with("CUSTODIAN_ABORT") && e.contains("MAC check with custodian") && e.contains("output"));
+    // the abort must come from the final flush's stage (attention: dec_output_check; GDN: gdn_output)
+    let strong_by_check = matches!(&strong, Err(e) if e.starts_with("CUSTODIAN_ABORT") && e.contains("MAC check with custodian") && (e.contains("stage dec_output_check") || e.contains("stage gdn_output")));
     let ok = strong_by_check;
     let line = format!(
         "final_bit_dealer (custodian {who}): real checker {}; without the final flush accepts (client MAC ok) with output error {weak_err:.3e} -> {}",

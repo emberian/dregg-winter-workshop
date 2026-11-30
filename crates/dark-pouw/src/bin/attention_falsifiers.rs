@@ -185,7 +185,8 @@ impl Shift {
     fn weight(&self, s: f32, c: f64, salt: u64) -> (f64, bool, bool) {
         let x = s as f64 - c;
         let t = &self.table;
-        let outside = x < t.x_min || x >= t.x_min + t.width;
+        // the gate's domain stops a bucket short of the top (its last bucket's neighbour wraps to bucket 0)
+        let outside = x < t.x_min || x >= t.x_min + t.width - t.width / t.buckets() as f64;
         let ring = t.encode_ring(x);
         let one = 1i64 << t.frac_bits;
         let (b, dx) = ((ring >> t.frac_bits) as usize, (ring as i64) & (one - 1));
