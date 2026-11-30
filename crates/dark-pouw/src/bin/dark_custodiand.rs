@@ -736,8 +736,10 @@ fn bench_main(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// GEGLU's absolute error budget: SWIGLU's, with the GELU table's two-window sup error (`--tables`) in place of SiLU's.
-const GEGLU_TOL: f64 = 5.3e-2;
+/// GEGLU's absolute error budget, SWIGLU's derivation with the GELU table: its two-window sup error `5.06e-4`
+/// (`--tables`), the input's rounding to the tick (`2^-18` times GELU's largest slope `1.13`) and the output's
+/// (`2^-25`), times `|up| <= 256`, plus up's rounding (`2^-19` times `|gelu| < 64`): `0.131`.
+const GEGLU_TOL: f64 = 0.131;
 
 fn selftest_main(args: &[String]) -> Result<(), String> {
     let threads: usize = arg(args, "--threads").map(|s| s.parse().unwrap()).unwrap_or(2);

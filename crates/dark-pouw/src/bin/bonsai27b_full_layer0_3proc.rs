@@ -158,10 +158,10 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
             return Err("--norm-defer-in is built for mode a".into());
         }
         let f: Vec<u32> = v.split(':').map(|x| x.parse().map_err(|_| "bad --norm-defer-in")).collect::<Result<_, _>>()?;
-        if f.len() != 2 {
-            return Err("--norm-defer-in FI:VBX".into());
+        if f.len() != 3 {
+            return Err("--norm-defer-in FI:VBX:QBITS".into());
         }
-        plan.norm_defer_in = Some(layer::NormDefer::new(f[0], f[1])?);
+        plan.norm_defer_in = Some(layer::NormDefer::new(f[0], f[1], f[2])?);
     }
     // Secret weights: this custodian's replicated shares from the owner, before READY (setup).
     let t_w = Instant::now();
@@ -938,9 +938,19 @@ fn client_main(args: &[String]) -> Result<(), String> {
             let rms: Vec<f64> = rc.x0.chunks_exact(D).chain(x0.chunks_exact(D)).map(|r| (r.iter().map(|&x| (x as f64).powi(2)).sum::<f64>() / D as f64).sqrt()).collect();
             let rmin = rms.iter().cloned().fold(f64::MAX, f64::min);
             let vbx = 32 + (2.0 * xt_max).log2().ceil().max(0.0) as u32 + 1;
-            layer::NormDefer::new(fi, vbx)?;
-            println!("norm-defer-in: x g sqrt(D) at 2^{fi} (bound {xt_max:.3e}, vb {vbx}); deferred product at 2^{} of 2^60; smallest token rms {rmin:.3e}: the normalized input's resolution is 2^-{fi} / (sqrt(D) rms) = {:.2e} there, against 2^-{} = {:.2e} on the plain path", fi + 48, (2f64).powi(-(fi as i32)) / (sd * rmin), layer::FN, (2f64).powi(-(layer::FN as i32)));
-            Some(format!("{fi}:{vbx}"))
+            // the normalized projections' public bound (qkv, z, a, b) from the same texts, factor 2 margin
+            let pmax = [&rc.qkv, &r.qkv].iter().flat_map(|v| v.iter()).map(|&x| (x as f64).abs()).fold(0f64, f64::max);
+            let zab = |rr: &RefOut| {
+                let z = m.z.apply_rotated(&rr.xn1, rr.t);
+                let a = m.a.apply(&rr.xn1, rr.t);
+                let b = m.b.apply(&rr.xn1, rr.t);
+                z.iter().chain(&a).chain(&b).map(|&x| (x as f64).abs()).fold(0f64, f64::max)
+            };
+            let pmax = pmax.max(zab(&rc)).max(zab(&r));
+            let qbits = (2.0 * pmax).log2().ceil().max(1.0) as u32;
+            let nd = layer::NormDefer::new(fi, vbx, qbits)?;
+            println!("norm-defer-in: x g sqrt(D) at 2^{fi} (bound {xt_max:.3e}, vb {vbx}); projections below {pmax:.2} (2^{qbits} with margin): deferred product truncated from 2^{} of 2^58, so at most {} fraction bits here; smallest token rms {rmin:.3e}: the normalized input's resolution is 2^-{fi} / (sqrt(D) rms) = {:.2e} there, against 2^-{} = {:.2e} on the plain path", nd.vbp, 58 - 42 - qbits, (2f64).powi(-(fi as i32)) / (sd * rmin), layer::FN, (2f64).powi(-(layer::FN as i32)));
+            Some(format!("{fi}:{vbx}:{qbits}"))
         }
     };
     let wout = IntWeight::from_ternary("out_proj", &m.out.codes, &m.out.scales, m.out.rows, m.out.cols, modeb::LQ);
@@ -979,11 +989,24 @@ fn client_main(args: &[String]) -> Result<(), String> {
         if args.iter().any(|a| a == "--tree-leak-check") && tree_parents.is_some() {
             // rejects_tree_mask_leaking_sibling_branch: the same run with one (token, non-ancestor) decay pair let
             // through must miss the per-path reference by far more than the honest run does
-            let leak = run_mode(mode, threads, false, &x0, t, &r, fb, &RunCfg { tree_leak: true, ..cfg.clone() })?;
-            let detected = leak.max_abs_err_y > 16.0 * res.max_abs_err_y.max(1e-3);
-            println!("== mode {mode}: rejects_tree_mask_leaking_sibling_branch: honest max|err| {:.3e}, leaking mask max|err| {:.3e} (cos {:.6}): {}", res.max_abs_err_y, leak.max_abs_err_y, leak.cos_y, if detected { "detected" } else { "FAIL" });
-            if !detected {
-                return Err("a mask leaking a sibling branch matched the per-path reference".into());
+            // The leaked pair is (last token, its latest non-ancestor); compare that token's row with its per-path
+            // reference. A leaked pair's decay is a difference of two path sums, which the decay window's range check
+            // may refuse: that abort is a rejection by a check, reported as such.
+            let row_err = |y: &[f32]| y[(t - 1) * D..t * D].iter().zip(&r.y[(t - 1) * D..t * D]).fold(0f64, |m, (&a, &b)| m.max((a as f64 - b as f64).abs()));
+            let honest_row = row_err(&res.y);
+            match run_mode(mode, threads, false, &x0, t, &r, fb, &RunCfg { tree_leak: true, ..cfg.clone() }) {
+                Ok(leak) => {
+                    let lr = row_err(&leak.y);
+                    let detected = lr > 16.0 * honest_row.max(1e-3);
+                    println!("== mode {mode}: rejects_tree_mask_leaking_sibling_branch: leaked token's row max|err| honest {honest_row:.3e}, leaking mask {lr:.3e}: {}", if detected { "detected by the per-path comparison" } else { "FAIL" });
+                    if !detected {
+                        return Err("a mask leaking a sibling branch matched the per-path reference".into());
+                    }
+                }
+                Err(e) if e.starts_with("CUSTODIAN_ABORT") => {
+                    println!("== mode {mode}: rejects_tree_mask_leaking_sibling_branch: the leaking run aborted on a check ({e})");
+                }
+                Err(e) => return Err(e),
             }
         }
         results.push(res);
