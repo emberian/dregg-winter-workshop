@@ -24,8 +24,9 @@ use alloc::vec::Vec;
 
 use super::params::{
     COL_DEGREE, DIGEST_BYTES, EXT_BYTES, LATER_OOD_POINTS, LIMBS, LOOKUP_DEGREE, Layout,
-    LookupLayout, LookupSize, MASK_POINTS, MIN_LOG_CELLS, Profile, ROW_DEGREE, ROW_MASK_BITS,
-    SALT_BYTES, Schedule, ShapeSize, TREE_NONCE_BYTES, schedule_with_stage0,
+    LookupLayout, LookupSize, MASK_POINTS, MIN_LOG_CELLS, Profile, RATE_HALF_STAGE0_AGREEMENT,
+    ROW_DEGREE, ROW_MASK_BITS, SALT_BYTES, Schedule, ShapeSize, TREE_NONCE_BYTES,
+    schedule_with_stage0,
 };
 use crate::zk_hem::bounds::{
     MilliBits, StageBound, interpolation_holds, interpolation_margin, johnson_list, log2_hi,
@@ -40,6 +41,11 @@ pub const FIELD_MILLIBITS: MilliBits = 319_998;
 /// Cap on `folds * (l + 2 l0 + 1) + 1` per stage in v2: at `16_384`, `fold_bits` exceeds
 /// `305` bits (`319.998 - 14`), over 40 bits above the Stage-0 query error.
 pub const V2_STAGE_LIST_CAP: u128 = 16_384;
+
+/// Cap on the Stage-0 word list of the rate-half profiles. The Lean entry list of
+/// `Qsag.RateHalfJohnson.table` is at most 22 at every size; the lookup rounds are charged at
+/// this cap ([`rate_half_lookup_supported`]) and the report refuses a larger list.
+pub const RATE_HALF_WORD_LIST_CAP: u128 = 32;
 
 /// `log2(320)` rounded up (`[CDHZ25]` Theorems A.1 and 6.9).
 const QROM_RBR_CONST: MilliBits = 8_322;
@@ -187,31 +193,6 @@ pub fn stage_bound_v2(
     })
 }
 
-/// Bound for the packed rate-half domain, including the two overflow coefficients.
-fn rate_half_stage_bound(spec: &super::params::StageSpec, rem: usize) -> Option<StageBound> {
-    let n = 2u128 << rem;
-    let a = 3 * n / 4 + 2;
-    if spec.blowup != 2 || !(1..=6).contains(&spec.step_vars) || a + spec.step_vars as u128 > n {
-        return None;
-    }
-    let mut stage = stage_bound_v2(2, spec.step_vars, spec.num_queries, rem, Some(a))?;
-    // A candidate at a+2 lifts to 2^s a+2 agreements before the binary folds.
-    // DKT26 gives equality of the *full* agreement sets at the scalar mask line.
-    stage.query_bits = query_bits(n, a + 1, spec.num_queries.min(n as usize));
-    let points = n << spec.step_vars;
-    // Two explanations at the entry threshold would agree beyond their degree.
-    if 2 * (a << spec.step_vars) <= points + points / 2 + 2 {
-        return None;
-    }
-    stage.word_list = 1;
-    // Add the initial RVW line and four bridge exceptional challenges. At a-1
-    // agreements distinct polynomials of the possible overflow degree would
-    // coincide on at least 2(a-1)-n > n/2+1 points.
-    stage.list += 5;
-    stage.fold_bits = FIELD_MILLIBITS - log2_hi(stage.list);
-    Some(stage)
-}
-
 /// `[DKT26]` (`2026/2056`) Theorem 5.12 (characteristic-free quantitative Johnson MCA) with
 /// `d = 1` for two words on the folded Stage-0 domain (`fibers` points, code dimension
 /// `k = 2^rem + 2`, degree bound `D = k - 1 = 2^rem + 1`): returns `(agreement_threshold, b_cf)`
@@ -326,7 +307,7 @@ fn compiled_qrom_sum_bits(rbr: MilliBits, log_t: MilliBits) -> MilliBits {
 
 /// A lookup's tuple width and number of pairs depend on the actual relation.
 pub(super) fn rate_half_lookup_supported(size: LookupSize) -> bool {
-    let terms = lookup_terms(size, 1, 1);
+    let terms = lookup_terms(size, RATE_HALF_WORD_LIST_CAP, RATE_HALF_WORD_LIST_CAP);
     let bits = terms.compression.min(terms.poles).min(terms.sumcheck);
     bits >= 264_500
         && compiled_qrom_sum_bits(bits, TARGET_LEVEL_MILLIBITS) >= 0
@@ -550,15 +531,28 @@ pub fn report_with_lookup(
         .enumerate()
         .map(|(i, spec)| {
             rem -= spec.step_vars;
-            if i == 0 && profile.rate_half() {
-                rate_half_stage_bound(spec, rem)
+            // The rate-half Stage 0 is evaluated at the agreement of the Lean certificate
+            // `Qsag.RateHalfJohnson.table`; every other stage at the smallest CWYZ agreement.
+            let pinned = if i == 0 && profile.rate_half() {
+                Some(*RATE_HALF_STAGE0_AGREEMENT.get(log_cells - MIN_LOG_CELLS)?)
             } else {
-                stage_bound_v2(spec.blowup, spec.step_vars, spec.num_queries, rem, None)
+                None
+            };
+            let mut st =
+                stage_bound_v2(spec.blowup, spec.step_vars, spec.num_queries, rem, pinned)?;
+            if let Some(a) = pinned {
+                // `Qsag.RateHalfJohnson.check_queries`: at most `A - 1` good fibers.
+                st.query_bits = query_bits(st.fibers, a - 1, st.queries.min(st.fibers as usize));
             }
+            Some(st)
         })
         .collect::<Option<_>>()?;
     let spec0 = schedule.stages[0];
     let rem0 = log_cells - spec0.step_vars;
+    // `rate_half_lookup_supported` charges the lookup rounds at this list size.
+    if profile.rate_half() && base[0].word_list > RATE_HALF_WORD_LIST_CAP {
+        return None;
+    }
 
     let helper_report = if let Some((_, ll)) = lookup {
         let helper_size = ShapeSize {
@@ -636,17 +630,12 @@ pub fn report_with_lookup(
     };
 
     let mut best: Option<(MilliBits, Round, u128, MilliBits, Vec<StageBound>)> = None;
-    // At rate one half, m=16 suffices at the inner agreement on every supported domain.
-    let multiplicities = if profile.rate_half() {
-        16..=16
-    } else {
-        3..=512u128
-    };
-    for m in multiplicities {
+    for m in 3..=512u128 {
         let (threshold, b_cf) = mask_line_bad_challenges(spec0.blowup, rem0, m);
         let binding = threshold > base[0].agreement;
-        if profile.rate_half() && binding {
-            return None;
+        // Raising the certified rate-half agreement would leave the certificate.
+        if binding && profile.rate_half() {
+            continue;
         }
         let mut stages = base.clone();
         if binding {
@@ -804,6 +793,15 @@ pub fn max_split_proof_bytes(profile: Profile, shape: &Shape, committers: usize)
 /// The smallest Stage-0 query count at which a table of `2^log_cells` cells has a
 /// QROM level at least `target`, or `None` when no count up to 2048 does.
 pub fn min_stage0_queries(log_cells: usize, target: MilliBits) -> Option<usize> {
+    min_stage0_queries_for(Profile::CshakeJohnson400, log_cells, target)
+}
+
+/// [`min_stage0_queries`] under `profile` (the rate-half profiles run Stage 0 at blowup 2).
+pub fn min_stage0_queries_for(
+    profile: Profile,
+    log_cells: usize,
+    target: MilliBits,
+) -> Option<usize> {
     if !(MIN_LOG_CELLS..=crate::pcs::MAX_PCS_NUM_VARS).contains(&log_cells) {
         return None;
     }
@@ -814,15 +812,11 @@ pub fn min_stage0_queries(log_cells: usize, target: MilliBits) -> Option<usize> 
     };
     let meets = |q: usize| {
         schedule_with_stage0(log_cells, q)
-            .and_then(|s| {
-                report_with(
-                    Profile::CshakeJohnson400,
-                    size,
-                    log_cells,
-                    log_cells - 1,
-                    0,
-                    &s,
-                )
+            .and_then(|mut s| {
+                if profile.rate_half() {
+                    s.stages[0].blowup = 2;
+                }
+                report_with(profile, size, log_cells, log_cells - 1, 0, &s)
             })
             .is_some_and(|r| r.qrom_sum_bits(24_000) >= 0 && r.qrom_work_bits() >= target)
     };
@@ -992,7 +986,7 @@ pub fn exact_min_queries(n: u128, a: u128, target: u32) -> Option<usize> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Regime {
     /// Unique decoding at the rate-half agreement `3n/4 + 2`, lifted by one
-    /// ([`rate_half_stage_bound`]); only defined at blowup 2.
+    /// (the analysis of tags 18-19 before `Qsag.RateHalfJohnson`); only defined at blowup 2.
     UniqueDecoding,
     /// `[CWYZ26]` Johnson-radius MCA at the agreement [`stage_bound_v2`] finds under
     /// [`V2_STAGE_LIST_CAP`], with the affine fold losing one agreement per fold.
@@ -1115,7 +1109,8 @@ pub fn size(log_rows: usize, num_vars: usize) -> ShapeSize {
 #[cfg(test)]
 mod tests {
     use super::super::params::{
-        MAX_LOG_CELLS, MIN_LOG_CELLS, STAGE0_QUERIES, blind_cells_for, mask_cells, schedule,
+        MAX_LOG_CELLS, MIN_LOG_CELLS, RATE_HALF_MASK_MULTIPLICITY, RATE_HALF_STAGE0_QUERIES,
+        RATE_HALF_UNIQUE_DECODING_QUERIES, STAGE0_QUERIES, blind_cells_for, mask_cells, schedule,
     };
     use super::*;
     use crate::zk_hem::bounds::{log2_lo, log2_one_plus};
@@ -1157,8 +1152,15 @@ mod tests {
             assert_eq!((old.log_cells, r.log_cells), (l, l));
             let st = &r.stages[0];
             assert_eq!(st.fibers * 2, old.stages[0].fibers);
-            let a = 3 * st.fibers / 4 + 2;
-            assert_eq!(st.agreement, a);
+            assert_eq!(st.agreement, RATE_HALF_STAGE0_AGREEMENT[l - MIN_LOG_CELLS]);
+            assert_eq!(st.queries, RATE_HALF_STAGE0_QUERIES[l - MIN_LOG_CELLS]);
+            assert_eq!(r.mask_m, RATE_HALF_MASK_MULTIPLICITY[l - MIN_LOG_CELLS]);
+            // The Lean entry list `pts (a - d) / (a^2 - pts d)` is below the cap the lookup
+            // rounds are charged at, and so is the list the report uses.
+            let pts = st.fibers << st.step_vars;
+            let (aw, dw) = (st.agreement << st.step_vars, pts / 2 + 2);
+            assert!(pts * (aw - dw) / (aw * aw - pts * dw) <= RATE_HALF_WORD_LIST_CAP);
+            assert!(st.word_list <= RATE_HALF_WORD_LIST_CAP);
             let layout = Layout::for_profile(r.profile, shape, None).unwrap();
             assert!(layout.rate_half_fs_calls(1).unwrap() > 1024);
             let mut with_helper = layout.clone();
@@ -1283,6 +1285,65 @@ mod tests {
                 }
                 std::println!("{line}");
             }
+        }
+    }
+
+    /// Bits of the Lean certificate `Qsag.RateHalfJohnson.target`.
+    const RATE_HALF_TARGET_BITS: u32 = 266;
+
+    #[test]
+    fn rate_half_budget_matches_lean_certificate() {
+        for i in 0..=(MAX_LOG_CELLS - MIN_LOG_CELLS) {
+            let lc = MIN_LOG_CELLS + i;
+            let sched = Profile::CshakeRateHalf400.schedule(lc).unwrap();
+            let st0 = sched.stages[0];
+            let fibers = 2u128 << (lc - st0.step_vars);
+            let (a, q) = (RATE_HALF_STAGE0_AGREEMENT[i], RATE_HALF_STAGE0_QUERIES[i]);
+            assert_eq!((st0.blowup, st0.num_queries), (2, q));
+            // `check_queries`: the exact bound at `A - 1` holds, and fails one query lower.
+            let exit = a - 1;
+            assert!(
+                exact_query_bound(fibers, exit, q, RATE_HALF_TARGET_BITS),
+                "lc = {lc}"
+            );
+            assert!(
+                !exact_query_bound(fibers, exit, q - 1, RATE_HALF_TARGET_BITS),
+                "lc = {lc}"
+            );
+            // Between the Johnson radius and the unique-decoding agreement `3n/4 + 2`.
+            let k = fibers / 2 + 2;
+            assert!(a * a > fibers * k && a < 3 * fibers / 4 + 2, "lc = {lc}");
+            assert!(q < RATE_HALF_UNIQUE_DECODING_QUERIES);
+        }
+    }
+
+    /// An adversary between the two radii. A codeword with `n/4 - 2` corrupted fibers lies just
+    /// outside the unique-decoding ball that tags 18-19 used to charge, so that analysis needs
+    /// its acceptance below `2^-266`. At the Johnson budget it is accepted more often. It lies
+    /// inside the Johnson list at the certified agreement, where the extractor receives it with
+    /// the list and the out-of-domain points pin it (`Qsag.RateHalfJohnson.check_entry_list`), so
+    /// the new bound covers it.
+    #[test]
+    fn tooth_word_between_radii_breaks_unique_analysis_at_johnson_budget() {
+        for i in 0..=(MAX_LOG_CELLS - MIN_LOG_CELLS) {
+            let lc = MIN_LOG_CELLS + i;
+            let s = Profile::CshakeRateHalf400.schedule(lc).unwrap().stages[0].step_vars;
+            let n = 2u128 << (lc - s);
+            let (a, q) = (RATE_HALF_STAGE0_AGREEMENT[i], RATE_HALF_STAGE0_QUERIES[i]);
+            // Agreement of the adversary: one below the unique-decoding entry threshold.
+            let adversary = 3 * n / 4 + 1;
+            // Its queries all land on uncorrupted fibers with probability (adv)_q / (n)_q.
+            let accepted = falling(adversary, q).shl(RATE_HALF_TARGET_BITS);
+            assert!(!accepted.cmp_exact(&falling(n, q)).is_lt(), "lc = {lc}");
+            // At the old budget the same word is rejected at the target.
+            assert!(exact_query_bound(
+                n,
+                adversary,
+                RATE_HALF_UNIQUE_DECODING_QUERIES,
+                RATE_HALF_TARGET_BITS
+            ));
+            // It is inside the certified Johnson list.
+            assert!(adversary >= a);
         }
     }
 

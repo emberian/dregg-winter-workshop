@@ -71,12 +71,13 @@ impl Profile {
         matches!(self, Self::CshakeRateHalf400 | Self::TurboShakeRateHalf400)
     }
 
-    /// The envelope and later stages are common to all four profiles.
+    /// The envelope and later stages are common to all four profiles. The rate-half profiles
+    /// run Stage 0 at blowup 2 with the Johnson-radius budget [`RATE_HALF_STAGE0_QUERIES`].
     pub fn schedule(self, log_cells: usize) -> Option<Schedule> {
         if self.rate_half() {
             let mut sched = schedule(log_cells)?;
             sched.stages[0].blowup = 2;
-            sched.stages[0].num_queries = rate_half_stage0_queries();
+            sched.stages[0].num_queries = rate_half_stage0_queries(log_cells)?;
             Some(sched)
         } else {
             schedule(log_cells)
@@ -111,25 +112,48 @@ impl Profile {
     }
 }
 
-/// Stage-0 queries of the rate-half profiles (tags 18-19).
-pub const RATE_HALF_STAGE0_QUERIES: usize = 644;
+/// Stage-0 queries of the rate-half profiles (tags 18-19) for `2^16..=2^28` cells, the budget
+/// certified at the Johnson radius by the Lean table `Qsag.RateHalfJohnson.table`
+/// (`table_certified`, 2^-266 per round over `F_{p^5}`).
+pub const RATE_HALF_STAGE0_QUERIES: [usize; MAX_LOG_CELLS - MIN_LOG_CELLS + 1] = [
+    526, 526, 536, 543, 547, 549, 552, 555, 558, 561, 564, 567, 570,
+];
 
-/// Test-only replacement of [`RATE_HALF_STAGE0_QUERIES`] (`0` = none), for timing the real
-/// prover and verifier at the budgets of [`super::bounds::Regime`]. A proof made under a
-/// replacement is not covered by the tag 18-19 analysis.
+/// Stage-0 fiber agreement `A` of the same Lean table: the smallest at which every fold level `j`
+/// passes the proved sliced CWYZ bound (`slicedParamsOk_sound`) at `2^-266` at the lifted
+/// threshold `2^j (A - 2) + 2` (`agreeAt`). A word that survives the folds far from the final
+/// code agrees with the claimed polynomial on at most `A - 1` fibers (`check_queries`).
+pub const RATE_HALF_STAGE0_AGREEMENT: [u128; MAX_LOG_CELLS - MIN_LOG_CELLS + 1] = [
+    5848, 5848, 11694, 23401, 46845, 46894, 93896, 188042, 376673, 754555, 1511568, 3029470,
+    6070352,
+];
+
+/// Mask-line multiplicity of the same Lean table (the hypotheses of DKT26 Theorem 5.12).
+pub const RATE_HALF_MASK_MULTIPLICITY: [u128; MAX_LOG_CELLS - MIN_LOG_CELLS + 1] =
+    [54, 54, 54, 51, 47, 43, 39, 35, 32, 29, 26, 24, 22];
+
+/// Stage-0 queries of the rate-half profiles before the Johnson-radius certificate (unique
+/// decoding at agreement `3n/4 + 2`), kept for measurements against it.
+pub const RATE_HALF_UNIQUE_DECODING_QUERIES: usize = 644;
+
+/// Test-only replacement of the rate-half Stage-0 query count (`0` = none), for timing the real
+/// prover and verifier at other budgets. A proof made under a replacement is not covered by the
+/// tag 18-19 analysis.
 #[cfg(test)]
 static RATE_HALF_QUERIES_OVERRIDE: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
 
-fn rate_half_stage0_queries() -> usize {
+fn rate_half_stage0_queries(log_cells: usize) -> Option<usize> {
     #[cfg(test)]
     {
         let q = RATE_HALF_QUERIES_OVERRIDE.load(core::sync::atomic::Ordering::Acquire);
         if q != 0 {
-            return q;
+            return Some(q);
         }
     }
     RATE_HALF_STAGE0_QUERIES
+        .get(log_cells.checked_sub(MIN_LOG_CELLS)?)
+        .copied()
 }
 
 /// Runs `f` with the rate-half Stage-0 query count replaced by `queries`, restoring it after.
