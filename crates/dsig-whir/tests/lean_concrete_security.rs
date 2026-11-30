@@ -112,6 +112,18 @@ fn field<'a>(l: &'a str, key: &str) -> &'a str {
     l.split(' ').find_map(|kv| kv.strip_prefix(key).and_then(|v| v.strip_prefix('='))).unwrap_or_else(|| panic!("no {key} in {l}"))
 }
 
+/// The sizes `n` of the pinned lines of a plan, sorted (a duplicated or missing size shows).
+fn pinned_sizes(plan: &str) -> Vec<usize> {
+    let mut ns: Vec<usize> = LEAN
+        .lines()
+        .map(|l| l.trim().trim_start_matches("info: "))
+        .filter(|l| l.starts_with("whir regime=") && field(l, "plan") == plan)
+        .map(|l| field(l, "n").parse().unwrap())
+        .collect();
+    ns.sort_unstable();
+    ns
+}
+
 /// Recompute every pinned line whose plan satisfies `want` and require the same line.
 fn compare_lines(want: impl Fn(&str) -> bool) -> usize {
     // The first line of a `#guard_msgs` docstring carries its `info: ` tag.
@@ -151,6 +163,7 @@ fn lean_shipped_and_regime_lines_match_the_calculator() {
     table.sort_unstable();
     assert_eq!(pinned, table, "the pinned single rows are exactly the plan table");
     assert_eq!(compare_lines(|plan| plan == "regime"), 16);
+    assert_eq!(pinned_sizes("regime"), (8..=23).collect::<Vec<_>>());
 }
 
 /// Every shipped pair (`PairParams::shipped`, `dsig-piop`'s hiding openings) is pinned.
@@ -178,6 +191,7 @@ fn lean_pair_lines_match_the_calculator() {
 #[cfg_attr(debug_assertions, ignore = "slow unoptimised; run with --release")]
 fn lean_optimized_lines_match_the_calculator() {
     assert_eq!(compare_lines(|plan| plan == "optimized"), 17);
+    assert_eq!(pinned_sizes("optimized"), (11..=27).collect::<Vec<_>>());
 }
 
 /// Prints candidate lines for the Lean table (`--ignored --nocapture`); Lean accepts a line only

@@ -891,4 +891,19 @@ def etaTight (s : Schedule) : Bool :=
   (List.range s.rounds.length).all fun i =>
     ((s.rounds.drop i).head?.map (·.eta)).getD 0 ≤ 1 || !termsOk (smallerEta s i)
 
+/-- Round `i` of a pair (`0` the shared round 0, `i + 1` round `i` of `G`) analysed with `eta`
+index one lower. -/
+def PairSchedule.smallerEta (p : PairSchedule) : Nat → PairSchedule
+  | 0 => { p with r0 := { p.r0 with eta := p.r0.eta - 1 } }
+  | i + 1 => { p with g := mapNth (fun r => { r with eta := r.eta - 1 }) i p.g }
+
+def pairTermsOk (p : PairSchedule) : Bool := (pairTerms p).all fun t => decide (t ≤ budget (pairKBound p))
+
+/-- Every round of `G` with `eta` index above `1`, analysed at one lower, fails the pair's term
+check. (Round 0 is excluded: `PairSchedule::new` sizes it one target bit higher, so it has slack
+at the pair's budget by construction.) -/
+def pairEtaTight (p : PairSchedule) : Bool :=
+  (List.range p.g.length).all fun i =>
+    ((p.g.drop i).head?.map (·.eta)).getD 0 ≤ 1 || !pairTermsOk (p.smallerEta (i + 1))
+
 end Dsig.ConcreteSecurity.Whir
