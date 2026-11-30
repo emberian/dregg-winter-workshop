@@ -177,6 +177,11 @@ impl System {
 
     /// [`System::new`] with the SHA-256 backend given.
     pub fn with_sha(schedule: &str, gates: &str, dfa: DfaCo, backend: ShaBackend) -> Result<Self, PasskeyError> {
+        Self::with_backends(schedule, gates, dfa, backend, ecdsa::Variant::Bits13)
+    }
+
+    /// [`System::with_sha`] with the P-256 descriptor variant given.
+    pub fn with_backends(schedule: &str, gates: &str, dfa: DfaCo, backend: ShaBackend, p256: ecdsa::Variant) -> Result<Self, PasskeyError> {
         let art = PasskeyError::Artifact;
         let sched = Schedule::parse(schedule).map_err(art)?;
         let sh = sched.shape;
@@ -198,7 +203,7 @@ impl System {
             ShaCall::new("sha_msg", MSG_LEN, backend).map_err(art)?,
             ShaCall::new("sha_key", KEY_LEN, backend).map_err(art)?,
         ];
-        let ecdsa = EcdsaCo::new("p256").map_err(|e| art(format!("{e:?}")))?;
+        let ecdsa = EcdsaCo::new_variant("p256", p256).map_err(|e| art(format!("{e:?}")))?;
         let log_cells = (sh.cells_used + 1).next_power_of_two().trailing_zeros() as usize;
         let cycles = sh.input_cells + sched.events.len();
         let log_cycles = cycles.next_power_of_two().trailing_zeros() as usize;
@@ -553,7 +558,8 @@ impl System {
             None => {
                 let p256_in = self.call_bytes(CALL_P256, &mem, 80 + 32);
                 let num = |b: &[u8]| U256::from_be_bytes(b.try_into().expect("32 bytes"));
-                ecdsa::assign(
+                ecdsa::assign_variant(
+                    self.ecdsa.variant(),
                     &num(&p256_in[COSE_X..COSE_X + 32]),
                     &num(&p256_in[COSE_Y..COSE_Y + 32]),
                     &num(&p256_in[80..112]),
@@ -618,7 +624,7 @@ impl System {
         };
         let mut rng = XofRng::from_seed(seed);
         let mut t = BinTranscript::new(PROTOCOL);
-        let p256_witness: Witness<'static> = EcdsaCo::witness(&run.p256);
+        let p256_witness: Witness<'static> = self.ecdsa.witness_of(&run.p256);
         let cdj_witness = self.dfa.witness(&run.cdj).map_err(fail)?;
         let mut p = SpineProver::commit(self.layout.clone(), words, TARGET, &statement_bytes(stmt), &mut t).map_err(|e| fail(format!("{e:?}")))?;
         lap(&mut times.commit);
@@ -665,7 +671,7 @@ impl System {
         for (call, sp) in self.sha.iter().zip(&proof.sha) {
             call.verify(&mut v, sp, &mut t).map_err(rejected("sha"))?;
         }
-        let p256_public = EcdsaCo::public();
+        let p256_public = self.ecdsa.public_of();
         match (checks.p256, &proof.p256) {
             (true, Some(pr)) => v.run(&self.ecdsa.verifier(&p256_public), pr, &mut t).map_err(|e| rejected("p256")(format!("{e:?}")))?,
             (false, None) => {}

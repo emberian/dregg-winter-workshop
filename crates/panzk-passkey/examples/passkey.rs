@@ -1,7 +1,7 @@
 //! Prove and verify the `valid` passkey vector and print the costs.
 //!
 //! ```text
-//! RUSTFLAGS='-C target-cpu=native' cargo run --release -p panzk-passkey --example passkey [VECTOR] [RUNS] [fp|xorand]
+//! RUSTFLAGS='-C target-cpu=native' cargo run --release -p panzk-passkey --example passkey [VECTOR] [RUNS] [fp|xorand] [13|a]
 //! ```
 //!
 //! The third argument picks the SHA-256 backend (default `fp`).
@@ -60,7 +60,13 @@ fn main() {
         Some(b) => panic!("unknown backend {b}"),
     };
     let (stmt, a) = vector(name);
-    let sys = artifacts::system_with(&stmt, backend).expect("an emitted program for this shape");
+    let p256 = match args.get(4).map(String::as_str) {
+        None | Some("13") => panzk_passkey::ecdsa::Variant::Bits13,
+        Some("a") => panzk_passkey::ecdsa::Variant::A,
+        Some(v) => panic!("unknown P-256 variant {v} (13 or a)"),
+    };
+    let sys = artifacts::system_with_p256(&stmt, backend, p256).expect("an emitted program for this shape");
+    println!("P-256 variant {p256:?}");
     println!("sha256 backend: {backend:?}");
     println!("vector {name}: clientDataJSON {} bytes, {} gates, table 2^{} bits", stmt.cdj_len, sys.gates(), sys.layout().bit_vars());
     println!("threads: {}, clmul: {:?}", dsig_field::par::threads(), dsig_binfield::clmul::backend());

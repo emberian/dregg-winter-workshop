@@ -66,3 +66,11 @@ pub fn system_with(stmt: &Statement, backend: crate::sha::ShaBackend) -> Result<
     let dfa = DfaCo::new(cdj_dfa(), "cdj").map_err(PasskeyError::Artifact)?;
     System::with_sha(schedule, gates, dfa, backend)
 }
+
+/// [`system_with`] with the P-256 descriptor variant given.
+pub fn system_with_p256(stmt: &Statement, backend: crate::sha::ShaBackend, p256: crate::ecdsa::Variant) -> Result<System, PasskeyError> {
+    let (schedule, gates) = glue(stmt.cdj_len, stmt.prefix().len())
+        .ok_or_else(|| PasskeyError::Artifact(format!("no glue program for clientDataJSON {} bytes, prefix {}", stmt.cdj_len, stmt.prefix().len())))?;
+    let dfa = DfaCo::new(cdj_dfa(), "cdj").map_err(PasskeyError::Artifact)?;
+    System::with_backends(schedule, gates, dfa, backend, p256)
+}
