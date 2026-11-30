@@ -55,8 +55,11 @@ fn main() {
             Err(e) => format!("\"{name}_error\":\"{e:?}\""),
         };
         println!(
-            "{{\"buses\":{},\"seed\":{seed},\"gen_ms\":{gen_ms:.1},\"base_ms\":{base_ms:.1},\"base_pivots\":{},\"base_opt\":{:.4},{},{}}}",
+            "{{\"buses\":{},\"seed\":{seed},\"vars\":{},\"rows\":{},\"nnz\":{},\"gen_ms\":{gen_ms:.1},\"base_ms\":{base_ms:.1},\"base_pivots\":{},\"base_opt\":{:.4},{},{}}}",
             size.buses,
+            ls.vars(),
+            ls.rows.len(),
+            ls.rows.iter().map(|r| r.coeffs.len()).sum::<usize>(),
             base.pivots,
             to_f64(&vb),
             line("warm", wp, &wex, wf, wx),
