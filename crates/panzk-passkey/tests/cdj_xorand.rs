@@ -59,3 +59,29 @@ fn the_circuit_agrees_with_the_automaton_on_the_vectors_and_their_mutations() {
         "both outcomes are exercised ({acc} accepted, {rej} rejected)"
     );
 }
+
+/// A text the automaton rejects, accepted by flipping one row of the last byte: the circuit
+/// refuses the assignment because exactly that row fails, and the circuit without that row
+/// accepts it. So every such row is needed.
+#[test]
+fn accepting_a_rejected_text_needs_a_false_transition_row() {
+    let dfa = panzk_passkey::json::DfaCo::new(artifacts::cdj_dfa(), "cdj").expect("the automaton");
+    let c = cdj_xorand::circuit(132).expect("the 132-byte circuit");
+    let (_, mut text) = texts(132).into_iter().find(|(n, _)| n == "valid").expect("the valid vector");
+    // Replace the closing brace: no JSON text ends this way.
+    *text.last_mut().unwrap() = b'x';
+    assert!(!dfa.accepts(&text).unwrap() && !cdj_xorand::accepts(c, &text), "both reject the text");
+    let honest = c.eval(&cdj_xorand::inputs(&text));
+    let rows = c.rows();
+    // The last byte's pair rows are among the final rows; a flip there changes only the output.
+    let found = (rows.len() - 1200..rows.len()).find_map(|k| {
+        let mut w = honest.clone();
+        let o = rows[k].out as usize;
+        w[o] = !w[o];
+        let ok_elsewhere = rows.iter().enumerate().all(|(i, r)| i == k || r.holds(&w));
+        (ok_elsewhere && c.output_bits(&w)[0]).then_some((k, w))
+    });
+    let (k, w) = found.expect("one flipped transition row accepts the rejected text");
+    assert!(!c.sat(&w), "the real circuit refuses the assignment");
+    assert!(!rows[k].holds(&w) && rows.iter().enumerate().all(|(i, r)| i == k || r.holds(&w)), "exactly row {k} fails");
+}
