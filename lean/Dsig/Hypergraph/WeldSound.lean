@@ -7,10 +7,21 @@ has its zero checks at `0` and carries public inputs within their declared width
 outputs of `Region.eval` on those inputs (`lowerRegion_sound`, `lowerTop_sound`).
 
 The invariant (`R v l x`): the wire of the lowered value `l` carries `x` (as an integer, its
-`Val.asWord`), and when `l` has a static width `b`, then `b ≤ 59` and `x < 2^b`. It holds for
+`Val.asWord`), and when `l` has a static width `b`, then `x < 2^b`. It holds for
 every value on the active path; inside an untaken `Gamma` arm nothing is claimed, and the merge
 reads the taken arm only. The proof is by induction over regions, node lists and nodes, with the
 gadget facts of `WeldGadgets.lean` for word nodes and `spliceW_sound` for `Box` netlists.
+
+Main statements: `lowerRegion_sound` (with `lowerNodes_sound`, `lowerNode_sound`, by mutual
+structural recursion) and `lowerTop_sound`: for `lowerTop r bits = .ok c`, every assignment with
+`c.net.Holds v`, its zero-check outputs at `0` and public inputs `xs` that `check_public` would
+accept (`PubOk`: a word input below its declared width) carries `Region.eval r xs` on the region
+outputs, and a word output below `2^width` of its static width. The assignment's values are the
+witness the theorem names: the outputs are read off it. Tooth `tooth_lowered_sub_is_ranged`.
+
+Not here (open, M11): the statement is about `c.net`; the verifier checks `c.hg`, whose lookup
+tables are shared by `dedupGo` (a lemma that `c.hg` holds iff `c.net` does is next); the hint
+table for the witness; the pinned emission; and the Rust switch.
 -/
 namespace Dsig.Hypergraph.Weld
 
@@ -56,7 +67,7 @@ theorem Forall2.imp {α β : Type} {P Q : α → β → Prop} {as : List α} {bs
 /-! ## The invariant -/
 
 def R (v : Assign) (l : Lv) (x : Val) : Prop :=
-  (v l.wire).val = x.asWord ∧ ∀ b, l.bits = some b → b ≤ 59 ∧ x.asWord < 2 ^ b
+  (v l.wire).val = x.asWord ∧ ∀ b, l.bits = some b → x.asWord < 2 ^ b
 
 @[simp] theorem Val.asWord_w (n : Nat) : (Val.w n).asWord = n := rfl
 @[simp] theorem Val.asWord_f (a : Fp61) : (Val.f a).asWord = a.val := rfl
@@ -92,8 +103,10 @@ theorem R.width {v : Assign} {l : Lv} {x : Val} {b : Nat} (h : R v l x) (hw : wi
   cases hb : l.bits with
   | none => rw [hb] at hw; cases hw
   | some b' =>
-    rw [hb] at hw; cases hw
-    exact ⟨(h.2 b hb).1, (h.2 b hb).2, h.1⟩
+    simp only [hb] at hw
+    split at hw
+    · cases hw; rename_i hle; exact ⟨by simp only [maxBits] at hle; omega, h.2 _ hb, h.1⟩
+    · cases hw
 
 /-! ## Ports -/
 
@@ -200,8 +213,8 @@ theorem splitL_sound (x : Lv) (k : Nat) (act : Option Nat) (st st' : LSt) (q r :
       obtain ⟨h1, h2, h3⟩ := splitW_sound x.wire bx k act st hi v hs hon hb (by omega)
       rw [hv] at h1 h2
       refine ⟨⟨by rw [Val.asWord_w]; exact h1, fun b hb' => ?_⟩, ⟨by rw [Val.asWord_w]; exact h2, fun b hb' => ?_⟩⟩
-      · cases hb'; refine ⟨by omega, ?_⟩; rw [Val.asWord_w, ← h1]; exact h3
-      · cases hb'; exact ⟨by omega, by rw [Val.asWord_w]; exact Nat.mod_lt _ (Nat.two_pow_pos _)⟩
+      · cases hb'; rw [Val.asWord_w, ← h1]; exact h3
+      · cases hb'; rw [Val.asWord_w]; exact Nat.mod_lt _ (Nat.two_pow_pos _)
 
 theorem mkLv_ok {w b : Nat} {l : Lv} (h : mkLv w b = .ok l) : l = ⟨w, some b⟩ ∧ b ≤ 59 := by
   unfold mkLv at h
@@ -305,9 +318,9 @@ theorem divremL_core (x d : Lv) (act : Option Nat) (st st' : LSt) (q r : Lv) (bx
   have hwd := hwid v X D (Sat.of_ext e1 hs) hrx hrd hpos
   refine ⟨⟨?_, fun b hb' => ?_⟩, ⟨?_, fun b hb' => ?_⟩⟩
   · simp only [Val.asWord_w, udiv, hd0, ↓reduceIte]; exact hqv
-  · cases hb'; simp only [Val.asWord_w, udiv, hd0, ↓reduceIte]; exact ⟨by omega, hwd.1⟩
+  · cases hb'; simp only [Val.asWord_w, udiv, hd0, ↓reduceIte]; exact hwd.1
   · simp only [Val.asWord_w, urem, hd0, ↓reduceIte]; exact hrv
-  · cases hb'; simp only [Val.asWord_w, urem, hd0, ↓reduceIte]; exact ⟨by omega, hwd.2⟩
+  · cases hb'; simp only [Val.asWord_w, urem, hd0, ↓reduceIte]; exact hwd.2
 
 -- Peel the width check and the two `mkLv` of `divremL`'s tail.
 set_option hygiene false in
@@ -366,7 +379,7 @@ theorem bit_R (v : Assign) (c : Nat) (P : Prop) [Decidable P] (hb : iv (v c) = 0
     by_cases h : P
     · have := hp.mpr h; simp only [h, decide_true, Bool.toNat_true]; omega
     · have := mt hp.mp h; simp only [h, decide_false, Bool.toNat_false]; omega
-  · cases hb'; refine ⟨by omega, ?_⟩; simp only [Val.asWord_w]; cases decide P <;> decide
+  · cases hb'; simp only [Val.asWord_w]; cases decide P <;> decide
 
 theorem bit_R_not (v : Assign) (c n : Nat) (P : Prop) [Decidable P] (hb : iv (v c) = 0 ∨ iv (v c) = 1)
     (hp : iv (v c) = 1 ↔ P) (hn : (v n).val = 1 - (v c).val) : R v ⟨n, some 1⟩ (.w (decide ¬P).toNat) := by
@@ -376,7 +389,7 @@ theorem bit_R_not (v : Assign) (c n : Nat) (P : Prop) [Decidable P] (hb : iv (v 
     by_cases h : P
     · have := hp.mpr h; simp only [h, not_true_eq_false, decide_false, Bool.toNat_false]; omega
     · have := mt hp.mp h; simp only [h, not_false_eq_true, decide_true, Bool.toNat_true]; omega
-  · cases hb'; refine ⟨by omega, ?_⟩; simp only [Val.asWord_w]; cases decide ¬P <;> decide
+  · cases hb'; simp only [Val.asWord_w]; cases decide ¬P <;> decide
 
 theorem fp_eq_iff_word {v : Assign} {x y : Lv} {X Y : Val} (hx : R v x X) (hy : R v y Y) :
     v x.wire = v y.wire ↔ X.asWord = Y.asWord := by
@@ -415,7 +428,7 @@ theorem bitwise_case (op : BitOp) (x y : Lv) (bx by_ : Nat) (act : Option Nat) (
   obtain ⟨h1, h2⟩ := bitwiseW_sound op x.wire bx y.wire by_ act st hi v hs hon hbx hby (hvx ▸ hX) (hvy ▸ hY)
   rw [hvx, hvy] at h1
   refine ⟨by rw [Val.asWord_w, hf]; exact h1, fun b hb' => ?_⟩
-  cases hb'; rw [Val.asWord_w, hf, ← h1]; exact ⟨hb, h2⟩
+  cases hb'; rw [Val.asWord_w, hf, ← h1]; exact h2
 
 theorem wordOpL_sound (op : WOp) (x y : Lv) (act : Option Nat) (st st' : LSt) (l : Lv)
     (h : wordOpL op x y act st = .ok (l, st')) (hi : Inv st) :
@@ -449,7 +462,7 @@ theorem wordOpL_sound (op : WOp) (x y : Lv) (act : Option Nat) (st st' : LSt) (l
       refine ⟨?_, fun b' hb' => ?_⟩
       · rw [hval]; simp only [Val.asWord_w, WOp.eval, PBin.eval, w64_lit]; omega
       · cases hb'; simp only [Val.asWord_w, WOp.eval, PBin.eval, w64_lit]
-        exact ⟨hb, by rw [Nat.mod_eq_of_lt (by omega)]; exact hlt⟩
+        rw [Nat.mod_eq_of_lt (by omega)]; exact hlt
     | mul =>
       simp only at h
       split at h
@@ -471,7 +484,7 @@ theorem wordOpL_sound (op : WOp) (x y : Lv) (act : Option Nat) (st st' : LSt) (l
         refine ⟨?_, fun b' hb' => ?_⟩
         · rw [hval]; simp only [Val.asWord_w, WOp.eval, PBin.eval, w64_lit]; omega
         · cases hb'; simp only [Val.asWord_w, WOp.eval, PBin.eval, w64_lit]
-          exact ⟨hb, by rw [Nat.mod_eq_of_lt (by omega)]; exact hlt⟩
+          rw [Nat.mod_eq_of_lt (by omega)]; exact hlt
     | sub =>
       simp only at h; mk_tail
       let s1 := allocRanged bx act st
@@ -506,7 +519,7 @@ theorem wordOpL_sound (op : WOp) (x y : Lv) (act : Option Nat) (st st' : LSt) (l
         simp only [WOp.eval, PBin.eval, w64_lit]; omega
       refine ⟨?_, fun b' hb' => ?_⟩
       · rw [Val.asWord_w, heval]
-      · cases hb'; rw [Val.asWord_w, heval]; exact ⟨hbx, hr⟩
+      · cases hb'; rw [Val.asWord_w, heval]; exact hr
     | and =>
       simp only at h
       cases hmy : maskOf st y.wire with
@@ -830,5 +843,714 @@ theorem spliceW_sound (g : Net) (ins : List Nat) (st st' : LSt) (outs : List Nat
   have := huniq w (hdef w (hout w hw))
   simp only [a] at this
   exact this
+
+/-! ## `Gamma`: the predicate bit, the arm gates, the merge -/
+
+def IsBit (v : Assign) (w : Nat) : Prop := iv (v w) = 0 ∨ iv (v w) = 1
+
+theorem nonzeroL_good (p : Lv) (act : Option Nat) : Good (nonzeroL p act) := by
+  intro st hi
+  unfold nonzeroL
+  split
+  · exact ⟨Ext.refl st, hi⟩
+  · obtain ⟨e1, i1⟩ := konstW_good Fp61.zero st hi
+    obtain ⟨e2, i2⟩ := eqW_good p.wire _ act _ i1
+    obtain ⟨e3, i3⟩ := oneW_good _ i2
+    obtain ⟨e4, i4⟩ := subW_good _ _ _ i3
+    exact ⟨e1.trans (e2.trans (e3.trans e4)), i4⟩
+
+theorem nonzeroL_sound (p : Lv) (act : Option Nat) (st : LSt) (hi : Inv st) (v : Assign) (P : Val)
+    (hs : Sat (nonzeroL p act st).2 v) (hon : On v act) (hp : R v p P) :
+    IsBit v (nonzeroL p act st).1 ∧ (iv (v (nonzeroL p act st).1) = 1 ↔ P.asWord ≠ 0) := by
+  unfold nonzeroL at hs ⊢
+  split
+  · rename_i h1
+    have h2 := hp.2 1 h1
+    have h0 := hp.1
+    simp only [Nat.pow_one] at h2
+    simp only [IsBit, iv]
+    rw [h0]
+    refine ⟨by omega, ⟨fun h => by omega, fun h => by omega⟩⟩
+  · rename_i h1
+    rw [if_neg h1] at hs
+    let s1 := konstW Fp61.zero st
+    let s2 := eqW p.wire s1.1 act s1.2
+    let s3 := oneW s2.2
+    obtain ⟨e1, i1⟩ := konstW_good Fp61.zero st hi
+    obtain ⟨e2, i2⟩ := eqW_good p.wire s1.1 act s1.2 i1
+    obtain ⟨e3, i3⟩ := oneW_good s2.2 i2
+    have hs3 : Sat s3.2 v := Sat.of_ext (subW_ext _ _ _) hs
+    have hs2 : Sat s2.2 v := Sat.of_ext e3 hs3
+    have hs1 : Sat s1.2 v := Sat.of_ext e2 hs2
+    obtain ⟨hb, he⟩ := eqW_sound p.wire s1.1 act s1.2 i1 v hs2 hon
+    have hz : v s1.1 = Fp61.zero := konstW_val _ _ v hs1
+    have hn := notBit_val s3.1 s2.1 s3.2 v hs (oneW_val _ i2 v hs3) hb
+    have hpz : v p.wire = v s1.1 ↔ P.asWord = 0 := by
+      rw [hz]; constructor
+      · intro h; rw [← hp.1, h]; rfl
+      · intro h; apply Fp61.ext; rw [hp.1, h]; rfl
+    show IsBit v (subW s3.1 s2.1 s3.2).1 ∧ (iv (v (subW s3.1 s2.1 s3.2).1) = 1 ↔ P.asWord ≠ 0)
+    have hiff := he.trans hpz
+    simp only [s1, s2, s3] at hb hiff hn ⊢
+    simp only [IsBit, iv] at hb hiff hn ⊢
+    rw [hn]
+    constructor
+    · omega
+    · constructor
+      · intro h1 h0; have := hiff.mpr h0; omega
+      · intro h0; rcases hb with hb | hb
+        · omega
+        · exact absurd (hiff.mp hb) h0
+
+theorem armActs_good (nz : Nat) (act : Option Nat) : Good (armActs nz act) := by
+  intro st hi
+  cases act with
+  | none =>
+    obtain ⟨e1, i1⟩ := oneW_good st hi
+    obtain ⟨e2, i2⟩ := subW_good _ nz _ i1
+    exact ⟨e1.trans e2, i2⟩
+  | some a =>
+    obtain ⟨e1, i1⟩ := edge1_good .mul [] [a, nz] st hi
+    obtain ⟨e2, i2⟩ := subW_good a _ _ i1
+    exact ⟨e1.trans e2, i2⟩
+
+theorem armActs_sound (nz : Nat) (act : Option Nat) (st : LSt) (hi : Inv st) (v : Assign)
+    (hs : Sat (armActs nz act st).2 v) (hon : On v act) (hb : IsBit v nz) :
+    (iv (v nz) = 1 → On v (some (armActs nz act st).1.1)) ∧
+    (iv (v nz) = 0 → On v (some (armActs nz act st).1.2)) := by
+  simp only [On, IsBit] at hb ⊢
+  cases act with
+  | none =>
+    simp only [armActs] at hs ⊢
+    have i1 := (oneW_good st hi).2
+    have hone := oneW_val st hi v (Sat.of_ext (subW_ext _ _ _) hs)
+    have h := subW_val _ nz _ v hs
+    rw [hone, iv_one] at h
+    have := iv_lt (v (subW (oneW st).1 nz (oneW st).2).1); have := iv_nonneg (v (subW (oneW st).1 nz (oneW st).2).1)
+    refine ⟨fun h1 => Fp61.ext ?_, fun h0 => Fp61.ext ?_⟩
+    · simp only [iv] at h1; show (v nz).val = 1; omega
+    · simp only [iv] at h h0; show _ = 1; rw [h0] at h; omega
+  | some a =>
+    simp only [On] at hon
+    simp only [armActs] at hs ⊢
+    let s1 := mulW a nz st
+    have hs1 : Sat s1.2 v := Sat.of_ext (subW_ext _ _ _) hs
+    have hm : v s1.1 = Fp61.mul (v a) (v nz) := edgeOk_mul _ _ _ v (hs1.1 _ (edge1_mem _ _ _ st))
+    have h := subW_val a s1.1 s1.2 v hs
+    rw [hon, iv_one] at h
+    rw [hon] at hm
+    have hmv : iv (v s1.1) = iv (v nz) := by
+      rw [hm, iv_mul, iv_one, Int.one_mul]; exact Int.emod_eq_of_lt (iv_nonneg _) (iv_lt _)
+    have := iv_lt (v (subW a s1.1 s1.2).1); have := iv_nonneg (v (subW a s1.1 s1.2).1)
+    refine ⟨fun h1 => Fp61.ext ?_, fun h0 => Fp61.ext ?_⟩
+    · have : iv (v s1.1) = 1 := by omega
+      simp only [iv] at this; show (v s1.1).val = 1; omega
+    · show (v (subW a s1.1 s1.2).1).val = 1; simp only [iv] at *; rw [hmv, h0] at h; omega
+
+theorem mergeL_good (nz : Nat) : ∀ (ts es : List Lv), Good (mergeL nz ts es)
+  | t :: ts, e :: es => fun st hi => by
+    unfold mergeL
+    split
+    · exact mergeL_good nz ts es st hi
+    · obtain ⟨e1, i1⟩ := muxW_good nz t.wire e.wire st hi
+      obtain ⟨e2, i2⟩ := mergeL_good nz ts es _ i1
+      exact ⟨e1.trans e2, i2⟩
+  | [], _ => fun st hi => by simp only [mergeL]; exact ⟨Ext.refl st, hi⟩
+  | _ :: _, [] => fun st hi => by simp only [mergeL]; exact ⟨Ext.refl st, hi⟩
+
+theorem mergeBits_lt (v : Assign) (nz : Nat) (hb : IsBit v nz) (t e : Lv) (y : Val)
+    (ht : iv (v nz) = 1 → R v t y) (he : iv (v nz) = 0 → R v e y) :
+    ∀ b, mergeBits t.bits e.bits = some b → y.asWord < 2 ^ b := by
+  intro b hb'
+  cases hta : t.bits <;> cases hea : e.bits <;> rw [hta, hea] at hb' <;> simp only [mergeBits] at hb' <;>
+    try cases hb'
+  rename_i a c
+  rcases hb with h | h
+  · exact Nat.lt_of_lt_of_le ((he h).2 c hea) (Nat.pow_le_pow_right (by decide) (Nat.le_max_right _ _))
+  · exact Nat.lt_of_lt_of_le ((ht h).2 a hta) (Nat.pow_le_pow_right (by decide) (Nat.le_max_left _ _))
+
+/-- The merge carries the taken arm's values, with the max width. -/
+theorem mergeL_sound (nz : Nat) (v : Assign) (hb : IsBit v nz) :
+    ∀ (ts es : List Lv) (ys : List Val) (st : LSt), Inv st → Sat (mergeL nz ts es st).2 v →
+      ts.length = es.length → (iv (v nz) = 1 → Forall2 (R v) ts ys) →
+      (iv (v nz) = 0 → Forall2 (R v) es ys) → Forall2 (R v) (mergeL nz ts es st).1 ys
+  | [], [], ys, st, _, _, _, ht, he => by
+    rcases hb with h | h
+    · cases he h; exact .nil
+    · cases ht h; exact .nil
+  | t :: ts, e :: es, ys, st, hi, hs, hl, ht, he => by
+    have key : ∀ y yr, (iv (v nz) = 1 → R v t y ∧ Forall2 (R v) ts yr) →
+        (iv (v nz) = 0 → R v e y ∧ Forall2 (R v) es yr) → ys = y :: yr →
+        Forall2 (R v) (mergeL nz (t :: ts) (e :: es) st).1 ys := by
+      intro y yr hty hey hys
+      subst hys
+      have hbits := mergeBits_lt v nz hb t e y (fun h => (hty h).1) (fun h => (hey h).1)
+      unfold mergeL at hs ⊢
+      split
+      · rename_i hw
+        rw [if_pos hw] at hs
+        refine .cons ⟨?_, hbits⟩ (mergeL_sound nz v hb ts es yr st hi hs (by simpa using hl)
+          (fun h => (hty h).2) (fun h => (hey h).2))
+        rcases hb with h | h
+        · rw [hw]; exact (hey h).1.1
+        · exact (hty h).1.1
+      · rename_i hw
+        rw [if_neg hw] at hs
+        have i1 := (muxW_good nz t.wire e.wire st hi).2
+        have hsm : Sat (muxW nz t.wire e.wire st).2 v := Sat.of_ext (mergeL_good nz ts es _ i1).1 hs
+        have hmux := muxW_sound nz t.wire e.wire st hi v hsm hb
+        refine .cons ⟨?_, hbits⟩ (mergeL_sound nz v hb ts es yr _ i1 hs (by simpa using hl)
+          (fun h => (hty h).2) (fun h => (hey h).2))
+        show (v (muxW nz t.wire e.wire st).1).val = _
+        rw [hmux]
+        rcases hb with h | h
+        · rw [if_neg (by omega)]; exact (hey h).1.1
+        · rw [if_pos h]; exact (hty h).1.1
+    rcases hb with h | h
+    · cases he h with
+      | cons hy hr => exact key _ _ (fun h1 => by omega) (fun _ => ⟨hy, hr⟩) rfl
+    · cases ht h with
+      | cons hy hr => exact key _ _ (fun _ => ⟨hy, hr⟩) (fun h0 => by omega) rfl
+  | [], _ :: _, _, _, _, _, hl, _, _ => by simp at hl
+  | _ :: _, [], _, _, _, _, hl, _, _ => by simp at hl
+
+/-! ## Regions, node lists, nodes -/
+
+theorem iterateL_sound (f : List Lv → LM (List Lv)) (sem : List Val → Option (List Val)) (act : Option Nat)
+    (hf : ∀ c st c' st', f c st = .ok (c', st') → Inv st → Ext st st' ∧ Inv st' ∧
+      ∀ v xs, Sat st' v → On v act → Forall2 (R v) c xs → ∃ ys, sem xs = some ys ∧ Forall2 (R v) c' ys) :
+    ∀ n c st c' st', iterateL f n c st = .ok (c', st') → Inv st → Ext st st' ∧ Inv st' ∧
+      ∀ v xs, Sat st' v → On v act → Forall2 (R v) c xs → ∃ ys, iterateO sem n xs = some ys ∧ Forall2 (R v) c' ys
+  | 0, c, st, c', st', h, hi => by
+    simp only [iterateL, Except.ok.injEq, Prod.mk.injEq] at h
+    obtain ⟨rfl, rfl⟩ := h
+    exact ⟨Ext.refl _, hi, fun v xs _ _ hc => ⟨xs, rfl, hc⟩⟩
+  | n + 1, c, st, c', st', h, hi => by
+    simp only [iterateL, bind, Except.bind] at h
+    split at h
+    · cases h
+    · rename_i r hr
+      obtain ⟨c1, st1⟩ := r
+      obtain ⟨e1, i1, h1⟩ := hf c st c1 st1 hr hi
+      obtain ⟨e2, i2, h2⟩ := iterateL_sound f sem act hf n c1 st1 c' st' h i1
+      refine ⟨e1.trans e2, i2, fun v xs hs hon hc => ?_⟩
+      obtain ⟨ys1, hy1, hr1⟩ := h1 v xs (Sat.of_ext e2 hs) hon hc
+      obtain ⟨ys2, hy2, hr2⟩ := h2 v ys1 hs hon hr1
+      exact ⟨ys2, by simp [iterateO, hy1, hy2], hr2⟩
+
+theorem asFp_val {x : Val} (h : x.asWord < p61) : x.asFp.val = x.asWord := by
+  cases x with
+  | w n => exact ofNat_val_of_lt h
+  | f a => rfl
+
+theorem map_asFp (v : Assign) : ∀ (ls : List Lv) (xs : List Val), Forall2 (R v) ls xs →
+    (ls.map Lv.wire).map v = xs.map Val.asFp
+  | [], [], _ => rfl
+  | _ :: ls, _ :: xs, .cons h hr => by simp [h.fp, map_asFp v ls xs hr]
+
+theorem box_outs (v u : Assign) : ∀ (os : List Nat) (ws : List Nat), os.map v = ws.map u →
+    Forall2 (R v) (os.map fun w => (⟨w, none⟩ : Lv)) (ws.map fun w => Val.f (u w))
+  | [], [], _ => .nil
+  | o :: os, w :: ws, h => by
+    simp only [List.map_cons, List.cons.injEq] at h
+    exact .cons ⟨by simp [h.1], fun b hb => by cases hb⟩ (box_outs v u os ws h.2)
+  | [], _ :: _, h => by simp at h
+  | _ :: _, [], h => by simp at h
+
+def RegOk (act : Option Nat) (st st' : LSt) (ins outs : List Lv) (sem : List Val → Option (List Val)) : Prop :=
+  Ext st st' ∧ Inv st' ∧ ∀ v xs, Sat st' v → On v act → Forall2 (R v) ins xs →
+    ∃ ys, sem xs = some ys ∧ Forall2 (R v) outs ys
+
+def NodesOk (act : Option Nat) (st st' : LSt) (ins : List Lv) (vals vals' : List (List Lv))
+    (sem : List Val → List (List Val) → Option (List (List Val))) : Prop :=
+  Ext st st' ∧ Inv st' ∧ ∀ v xs ys, Sat st' v → On v act → Forall2 (R v) ins xs →
+    Forall2 (Forall2 (R v)) vals ys → ∃ ys', sem xs ys = some ys' ∧ Forall2 (Forall2 (R v)) vals' ys'
+
+def NodeOk (act : Option Nat) (st st' : LSt) (ins : List Lv) (vals : List (List Lv)) (o : List Lv)
+    (sem : List Val → List (List Val) → Option (List Val)) : Prop :=
+  Ext st st' ∧ Inv st' ∧ ∀ v xs ys, Sat st' v → On v act → Forall2 (R v) ins xs →
+    Forall2 (Forall2 (R v)) vals ys → ∃ zs, sem xs ys = some zs ∧ Forall2 (R v) o zs
+
+theorem node_const (c : Nat) (ins : List Lv) (act : Option Nat) (vals : List (List Lv)) (st st' : LSt)
+    (o : List Lv) (h : lowerNode (.const c) ins act vals st = .ok (o, st')) (hi : Inv st) :
+    NodeOk act st st' ins vals o (evalNode (.const c)) := by
+  simp only [lowerNode] at h
+  split at h
+  · cases h
+  rename_i hc
+  simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+  obtain ⟨rfl, rfl⟩ := h
+  obtain ⟨e1, i1⟩ := konstW_good (Fp61.ofNat c) st hi
+  refine ⟨e1, i1, fun v xs ys hs _ _ _ => ⟨_, rfl, .cons ⟨?_, fun b hb => ?_⟩ .nil⟩⟩
+  · have hlt := lt_bitlen c
+    have h59 : bitlen c ≤ 59 := by simp only [maxBits] at hc; omega
+    rw [konstW_val _ _ v hs, Val.asWord_w]
+    exact ofNat_val_of_lt (lt_p_of_bits h59 hlt)
+  · cases hb; exact lt_bitlen c
+
+theorem node_word (op : WOp) (a b : Port) (ins : List Lv) (act : Option Nat) (vals : List (List Lv))
+    (st st' : LSt) (o : List Lv) (h : lowerNode (.word op a b) ins act vals st = .ok (o, st')) (hi : Inv st) :
+    NodeOk act st st' ins vals o (evalNode (.word op a b)) := by
+  simp only [lowerNode, bind, Except.bind] at h
+  cases hx : getL ins vals a with
+  | error e => simp [hx] at h
+  | ok x =>
+  cases hy : getL ins vals b with
+  | error e => simp [hx, hy] at h
+  | ok y =>
+  simp only [hx, hy] at h
+  split at h
+  · cases h
+  rename_i r hr
+  obtain ⟨l, st1⟩ := r
+  simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+  obtain ⟨rfl, rfl⟩ := h
+  obtain ⟨e1, i1, hw⟩ := wordOpL_sound op x y act st st1 l hr hi
+  refine ⟨e1, i1, fun v xs ys hs hon hin hv => ?_⟩
+  obtain ⟨X, hX, hrx⟩ := getL_sound v ins xs vals ys hin hv a x hx
+  obtain ⟨Y, hY, hry⟩ := getL_sound v ins xs vals ys hin hv b y hy
+  exact ⟨_, by simp [evalNode, hX, hY], .cons (hw v X Y hs hon hrx hry) .nil⟩
+
+theorem node_shift (op : PShift) (a : Port) (k : Nat) (ins : List Lv) (act : Option Nat)
+    (vals : List (List Lv)) (st st' : LSt) (o : List Lv)
+    (h : lowerNode (.shift op a k) ins act vals st = .ok (o, st')) (hi : Inv st) :
+    NodeOk act st st' ins vals o (evalNode (.shift op a k)) := by
+  simp only [lowerNode, bind, Except.bind] at h
+  cases hx : getL ins vals a with
+  | error e => simp [hx] at h
+  | ok x =>
+  cases hw : widthOf x with
+  | error e => simp [hx, hw] at h
+  | ok bx =>
+  simp only [hx, hw] at h
+  split at h
+  · cases h
+  rename_i hk
+  have hk' : k < 64 := by omega
+  cases op with
+  | lsl =>
+    simp only at h
+    split at h
+    · cases h
+    rename_i hb
+    simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+    obtain ⟨rfl, rfl⟩ := h
+    obtain ⟨e1, i1⟩ := edge1_good (.scale (Fp61.ofNat (2 ^ k))) [] [x.wire] st hi
+    refine ⟨e1, i1, fun v xs ys hs hon hin hv => ?_⟩
+    obtain ⟨X, hX, hrx⟩ := getL_sound v ins xs vals ys hin hv a x hx
+    obtain ⟨hbx, hXb, hvx⟩ := hrx.width hw
+    simp only [maxBits] at hb
+    have hlt : X.asWord * 2 ^ k < 2 ^ (bx + k) := by
+      rw [Nat.pow_add]; exact Nat.mul_lt_mul_of_pos_right hXb (Nat.two_pow_pos _)
+    have h59 : 2 ^ (bx + k) ≤ 2 ^ 59 := pow_le59 (by omega)
+    rw [pow59_lit] at h59
+    have hk59 : 2 ^ k ≤ 2 ^ 59 := pow_le59 (by omega)
+    rw [pow59_lit] at hk59
+    have hsc := edgeOk_scale _ _ _ v (hs.1 _ (edge1_mem _ _ _ st))
+    have hval : (v (scaleW (Fp61.ofNat (2 ^ k)) x.wire st).1).val = X.asWord * 2 ^ k := by
+      show (v (edge1 _ _ _ st).1).val = _
+      rw [hsc, Fp61.mul_val, ofNat_val_of_lt (by rw [p61_lit]; omega), hvx, Nat.mul_comm]
+      exact Nat.mod_eq_of_lt (by rw [p61_lit]; omega)
+    refine ⟨_, by simp [evalNode, hX, hk']; rfl, .cons ⟨?_, fun b hb' => ?_⟩ .nil⟩
+    · rw [hval, Val.asWord_w, PShift.eval, w64_lit]; omega
+    · cases hb'; rw [Val.asWord_w, PShift.eval, w64_lit, Nat.mod_eq_of_lt (by omega)]; exact hlt
+  | lsr | asr =>
+    simp only at h
+    split at h
+    · cases h
+    rename_i r hr
+    obtain ⟨⟨q, rr⟩, st1⟩ := r
+    simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+    obtain ⟨rfl, rfl⟩ := h
+    obtain ⟨e1, i1, hsp⟩ := splitL_sound x k act st st1 q rr hr hi
+    refine ⟨e1, i1, fun v xs ys hs hon hin hv => ?_⟩
+    obtain ⟨X, hX, hrx⟩ := getL_sound v ins xs vals ys hin hv a x hx
+    obtain ⟨hbx, hXb, _⟩ := hrx.width hw
+    have h63 : X.asWord < 2 ^ 63 := Nat.lt_of_lt_of_le hXb (Nat.pow_le_pow_right (by decide) (by omega))
+    refine ⟨_, by simp [evalNode, hX, hk']; rfl, .cons ?_ .nil⟩
+    first
+      | (simp only [PShift.eval, h63, ↓reduceIte]; exact (hsp v X hs hon hrx).1)
+      | exact (hsp v X hs hon hrx).1
+
+theorem node_embed (a : Port) (ins : List Lv) (act : Option Nat) (vals : List (List Lv)) (st st' : LSt)
+    (o : List Lv) (h : lowerNode (.embed a) ins act vals st = .ok (o, st')) (hi : Inv st) :
+    NodeOk act st st' ins vals o (evalNode (.embed a)) := by
+  simp only [lowerNode, bind, Except.bind] at h
+  cases hx : getL ins vals a with
+  | error e => simp [hx] at h
+  | ok x =>
+  simp only [hx, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+  obtain ⟨rfl, rfl⟩ := h
+  refine ⟨Ext.refl st, hi, fun v xs ys _ _ hin hv => ?_⟩
+  obtain ⟨X, hX, hrx⟩ := getL_sound v ins xs vals ys hin hv a x hx
+  have hv' : (Fp61.ofNat X.asWord).val = X.asWord := ofNat_val_of_lt hrx.lt_p
+  refine ⟨_, by simp [evalNode, hX]; rfl, .cons ⟨?_, fun b hb => ?_⟩ .nil⟩
+  · rw [Val.asWord_f, hv']; exact hrx.1
+  · rw [Val.asWord_f, hv']; exact hrx.2 b hb
+
+theorem node_narrow (bits : Nat) (a : Port) (ins : List Lv) (act : Option Nat) (vals : List (List Lv))
+    (st st' : LSt) (o : List Lv) (h : lowerNode (.narrow bits a) ins act vals st = .ok (o, st'))
+    (hi : Inv st) : NodeOk act st st' ins vals o (evalNode (.narrow bits a)) := by
+  simp only [lowerNode, bind, Except.bind] at h
+  cases hx : getL ins vals a with
+  | error e => simp [hx] at h
+  | ok x =>
+  simp only [hx] at h
+  split at h
+  · cases h
+  rename_i hb
+  simp only [maxBits] at hb
+  have ev : ∀ v xs ys X, Sat st' v → Forall2 (R v) ins xs → Forall2 (Forall2 (R v)) vals ys →
+      getV xs ys a = some X → evalNode (.narrow bits a) xs ys = some [.w X.asFp.val] := by
+    intro v xs ys X _ _ _ hX; simp [evalNode, hX]
+  have checked : st' = checkRange x.wire bits act st →
+      NodeOk act st st' ins vals [⟨x.wire, some bits⟩] (evalNode (.narrow bits a)) := by
+    intro hst
+    subst hst
+    obtain ⟨e1, i1⟩ := checkRange_good x.wire bits act st hi
+    refine ⟨e1, i1, fun v xs ys hs hon hin hv => ?_⟩
+    obtain ⟨X, hX, hrx⟩ := getL_sound v ins xs vals ys hin hv a x hx
+    have hlt := checkRange_sound x.wire bits act st hi v hs hon (by omega)
+    refine ⟨_, ev v xs ys X hs hin hv hX, .cons ⟨?_, fun b hb' => ?_⟩ .nil⟩
+    · rw [Val.asWord_w, asFp_val hrx.lt_p]; exact hrx.1
+    · cases hb'; rw [Val.asWord_w, asFp_val hrx.lt_p, ← hrx.1]; exact hlt
+  cases hxb : x.bits with
+  | none =>
+    simp only [hxb, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+    obtain ⟨rfl, rfl⟩ := h
+    exact checked rfl
+  | some b =>
+    simp only [hxb] at h
+    split at h
+    · simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+      obtain ⟨rfl, rfl⟩ := h
+      refine ⟨Ext.refl st, hi, fun v xs ys hs _ hin hv => ?_⟩
+      obtain ⟨X, hX, hrx⟩ := getL_sound v ins xs vals ys hin hv a x hx
+      refine ⟨_, ev v xs ys X hs hin hv hX, .cons ⟨?_, fun b' hb' => ?_⟩ .nil⟩
+      · rw [Val.asWord_w, asFp_val hrx.lt_p]; exact hrx.1
+      · rw [Val.asWord_w, asFp_val hrx.lt_p]; exact hrx.2 b' hb'
+    · simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+      obtain ⟨rfl, rfl⟩ := h
+      exact checked rfl
+
+theorem node_box (hg : Net) (args : List Port) (ins : List Lv) (act : Option Nat) (vals : List (List Lv))
+    (st st' : LSt) (o : List Lv) (h : lowerNode (.box hg args) ins act vals st = .ok (o, st'))
+    (hi : Inv st) : NodeOk act st st' ins vals o (evalNode (.box hg args)) := by
+  simp only [lowerNode, bind, Except.bind] at h
+  cases ha : args.mapM (getL ins vals) with
+  | error e => simp [ha] at h
+  | ok argv =>
+  simp only [ha] at h
+  split at h
+  · cases h
+  rename_i r hr
+  obtain ⟨os, st1⟩ := r
+  simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+  obtain ⟨rfl, rfl⟩ := h
+  obtain ⟨e1, i1, hsp⟩ := spliceW_sound hg _ st st1 os hr hi
+  refine ⟨e1, i1, fun v xs ys hs _ hin hv => ?_⟩
+  obtain ⟨zs, hzs, hrz⟩ := mapM_getL_sound v ins xs vals ys hin hv args argv ha
+  obtain ⟨u, hu, hou⟩ := hsp v hs
+  rw [map_asFp v argv zs hrz] at hu
+  exact ⟨_, by simp [evalNode, hzs, boxEval, hu], box_outs v u os hg.outputs hou⟩
+
+mutual
+theorem lowerRegion_sound : ∀ (r : Region) (ins : List Lv) (act : Option Nat) (st st' : LSt) (outs : List Lv),
+    lowerRegion r ins act st = .ok (outs, st') → Inv st → RegOk act st st' ins outs r.eval
+  | .mk tys nodes os, ins, act, st, st', outs, h, hi => by
+    simp only [lowerRegion, bind, Except.bind] at h
+    split at h
+    · cases h
+    rename_i hlen
+    simp only [pure, Except.pure] at h
+    split at h
+    · cases h
+    rename_i r hr
+    obtain ⟨vals, st1⟩ := r
+    split at h
+    · cases h
+    rename_i ls hls
+    simp only [Except.ok.injEq, Prod.mk.injEq] at h
+    obtain ⟨rfl, rfl⟩ := h
+    obtain ⟨e1, i1, hn⟩ := lowerNodes_sound nodes ins act [] st st1 vals hr hi
+    refine ⟨e1, i1, fun v xs hs hon hin => ?_⟩
+    obtain ⟨ys, hys, hry⟩ := hn v xs [] hs hon hin .nil
+    obtain ⟨zs, hzs, hrz⟩ := mapM_getL_sound v ins xs vals ys hin hry os ls hls
+    have hl : xs.length = tys.length := by rw [← hin.length_eq]; simpa using hlen
+    exact ⟨zs, by simp [Region.eval, hl, hys, hzs], hrz⟩
+
+theorem lowerNodes_sound : ∀ (ns : List Node) (ins : List Lv) (act : Option Nat) (vals : List (List Lv))
+    (st st' : LSt) (vals' : List (List Lv)), lowerNodes ns ins act vals st = .ok (vals', st') → Inv st →
+    NodesOk act st st' ins vals vals' (evalNodes ns)
+  | [], ins, act, vals, st, st', vals', h, hi => by
+    simp only [lowerNodes, Except.ok.injEq, Prod.mk.injEq] at h
+    obtain ⟨rfl, rfl⟩ := h
+    exact ⟨Ext.refl _, hi, fun v xs ys _ _ _ hv => ⟨ys, rfl, hv⟩⟩
+  | n :: ns, ins, act, vals, st, st', vals', h, hi => by
+    simp only [lowerNodes, bind, Except.bind] at h
+    split at h
+    · cases h
+    rename_i r hr
+    obtain ⟨o, st1⟩ := r
+    obtain ⟨e1, i1, h1⟩ := lowerNode_sound n ins act vals st st1 o hr hi
+    obtain ⟨e2, i2, h2⟩ := lowerNodes_sound ns ins act (vals ++ [o]) st1 st' vals' h i1
+    refine ⟨e1.trans e2, i2, fun v xs ys hs hon hin hv => ?_⟩
+    obtain ⟨zs, hzs, hrz⟩ := h1 v xs ys (Sat.of_ext e2 hs) hon hin hv
+    obtain ⟨ys', hys', hry⟩ := h2 v xs (ys ++ [zs]) hs hon hin (hv.append hrz)
+    exact ⟨ys', by simp [evalNodes, hzs, hys'], hry⟩
+
+theorem lowerNode_sound : ∀ (n : Node) (ins : List Lv) (act : Option Nat) (vals : List (List Lv))
+    (st st' : LSt) (o : List Lv), lowerNode n ins act vals st = .ok (o, st') → Inv st →
+    NodeOk act st st' ins vals o (evalNode n)
+  | .const c, ins, act, vals, st, st', o, h, hi => node_const c ins act vals st st' o h hi
+  | .word op a b, ins, act, vals, st, st', o, h, hi => node_word op a b ins act vals st st' o h hi
+  | .shift op a k, ins, act, vals, st, st', o, h, hi => node_shift op a k ins act vals st st' o h hi
+  | .embed a, ins, act, vals, st, st', o, h, hi => node_embed a ins act vals st st' o h hi
+  | .narrow bits a, ins, act, vals, st, st', o, h, hi => node_narrow bits a ins act vals st st' o h hi
+  | .box hg args, ins, act, vals, st, st', o, h, hi => node_box hg args ins act vals st st' o h hi
+  | .theta trip args body, ins, act, vals, st, st', o, h, hi => by
+    simp only [lowerNode, bind, Except.bind] at h
+    cases ha : args.mapM (getL ins vals) with
+    | error e => simp [ha] at h
+    | ok argv =>
+    simp only [ha] at h
+    obtain ⟨e1, i1, hit⟩ := iterateL_sound (fun c => lowerRegion body c act) body.eval act
+      (fun c st c' st' hc hi => lowerRegion_sound body c act st st' c' hc hi) trip argv st o st' h hi
+    refine ⟨e1, i1, fun v xs ys hs hon hin hv => ?_⟩
+    obtain ⟨zs, hzs, hrz⟩ := mapM_getL_sound v ins xs vals ys hin hv args argv ha
+    obtain ⟨ws, hws, hrw⟩ := hit v zs hs hon hrz
+    exact ⟨ws, by simp [evalNode, hzs, hws], hrw⟩
+  | .gamma pred args t e, ins, act, vals, st, st', o, h, hi => by
+    simp only [lowerNode, bind, Except.bind] at h
+    cases hp : getL ins vals pred with
+    | error err => simp [hp] at h
+    | ok p =>
+    cases ha : args.mapM (getL ins vals) with
+    | error err => simp [hp, ha] at h
+    | ok argv =>
+    simp only [hp, ha] at h
+    let s1 := nonzeroL p act st
+    let s2 := armActs s1.1 act s1.2
+    obtain ⟨e1, i1⟩ := nonzeroL_good p act st hi
+    obtain ⟨e2, i2⟩ := armActs_good s1.1 act s1.2 i1
+    split at h
+    · cases h
+    rename_i rt hrt
+    obtain ⟨tv, st3⟩ := rt
+    split at h
+    · cases h
+    rename_i re hre
+    obtain ⟨ev, st4⟩ := re
+    split at h
+    · cases h
+    rename_i hlen
+    simp only [pure, Except.pure, Except.ok.injEq] at h
+    have ho : o = (mergeL s1.1 tv ev st4).1 := by rw [h]
+    have hst : st' = (mergeL s1.1 tv ev st4).2 := by rw [h]
+    subst ho hst
+    obtain ⟨e3, i3, ht⟩ := lowerRegion_sound t argv (some s2.1.1) s2.2 st3 tv hrt i2
+    obtain ⟨e4, i4, he⟩ := lowerRegion_sound e argv (some s2.1.2) st3 st4 ev hre i3
+    obtain ⟨e5, i5⟩ := mergeL_good s1.1 tv ev st4 i4
+    refine ⟨e1.trans (e2.trans (e3.trans (e4.trans e5))), i5, fun v xs ys hs hon hin hv => ?_⟩
+    have hs4 : Sat st4 v := Sat.of_ext e5 hs
+    have hs3 : Sat st3 v := Sat.of_ext e4 hs4
+    have hs2 : Sat s2.2 v := Sat.of_ext e3 hs3
+    have hs1 : Sat s1.2 v := Sat.of_ext e2 hs2
+    obtain ⟨P, hP, hrp⟩ := getL_sound v ins xs vals ys hin hv pred p hp
+    obtain ⟨zs, hzs, hrz⟩ := mapM_getL_sound v ins xs vals ys hin hv args argv ha
+    obtain ⟨hbit, hnz⟩ := nonzeroL_sound p act st hi v P hs1 hon hrp
+    obtain ⟨hat, hae⟩ := armActs_sound s1.1 act s1.2 i1 v hs2 hon hbit
+    have hl : tv.length = ev.length := by simpa using hlen
+    by_cases hP0 : P.asWord ≠ 0
+    · have h1 : iv (v s1.1) = 1 := hnz.mpr hP0
+      obtain ⟨ws, hws, hrw⟩ := ht v zs hs3 (hat h1) hrz
+      refine ⟨ws, by simp [evalNode, hP, hzs, hP0, hws], ?_⟩
+      exact mergeL_sound s1.1 v hbit tv ev ws st4 i4 hs hl (fun _ => hrw) (fun h0 => by omega)
+    · have h0 : iv (v s1.1) = 0 := by
+        rcases hbit with h | h
+        · exact h
+        · exact absurd (hnz.mp h) hP0
+      obtain ⟨ws, hws, hrw⟩ := he v zs hs4 (hae h0) hrz
+      refine ⟨ws, by simp [evalNode, hP, hzs]; simp at hP0; simp [hP0, hws], ?_⟩
+      exact mergeL_sound s1.1 v hbit tv ev ws st4 i4 hs hl (fun h1 => by omega) (fun _ => hrw)
+end
+
+/-! ## The top-level circuit -/
+
+/-- Public inputs as `check_public` accepts them: a word input below its declared width. -/
+def PubOk : List Ty → List Nat → List Val → Prop
+  | [], _, [] => True
+  | t :: ts, b :: bs, x :: xs => (t = .word → x.asWord < 2 ^ b) ∧ PubOk ts bs xs
+  | _, _, _ => False
+
+theorem Forall2.map_left {α β γ : Type} {P : γ → β → Prop} (f : α → γ) :
+    ∀ {as : List α} {bs : List β}, Forall2 P (as.map f) bs → Forall2 (fun a b => P (f a) b) as bs
+  | [], [], _ => .nil
+  | _ :: _, _ :: _, .cons h hr => .cons h (Forall2.map_left f hr)
+  | [], _ :: _, h => by cases h
+  | _ :: _, [], h => by cases h
+
+theorem Forall2.map_left' {α β γ : Type} {P : γ → β → Prop} (f : α → γ) :
+    ∀ {as : List α} {bs : List β}, Forall2 (fun a b => P (f a) b) as bs → Forall2 P (as.map f) bs
+  | [], [], _ => .nil
+  | _ :: _, _ :: _, .cons h hr => .cons h (Forall2.map_left' f hr)
+  | [], _ :: _, h => by cases h
+  | _ :: _, [], h => by cases h
+
+theorem inputLvs_sound : ∀ (tys : List Ty) (bs : List Nat) (st st' : LSt) (ins : List Lv),
+    inputLvs tys bs st = .ok (ins, st') → Inv st →
+    Ext st st' ∧ Inv st' ∧ ins.length = tys.length ∧
+      ∀ v xs, Forall2 (fun l x => (v (Lv.wire l)).val = Val.asWord x) ins xs →
+        PubOk tys bs xs → Forall2 (R v) ins xs
+  | [], _, st, st', ins, h, hi => by
+    simp only [inputLvs, Except.ok.injEq, Prod.mk.injEq] at h
+    obtain ⟨rfl, rfl⟩ := h
+    exact ⟨Ext.refl _, hi, rfl, fun v xs hx _ => by cases hx; exact .nil⟩
+  | _ :: _, [], st, st', ins, h, hi => by simp [inputLvs] at h
+  | t :: ts, b :: bs, st, st', ins, h, hi => by
+    have hf : ∀ s, Ext st (fresh s st).2 ∧ Inv (fresh s st).2 := fun s => ⟨⟨⟨[], rfl⟩, ⟨[], rfl⟩⟩, hi⟩
+    have tail : ∀ (s : WSort) (bits : Option Nat) (rest : List Lv) (st2 : LSt),
+        inputLvs ts bs (fresh s st).2 = .ok (rest, st2) → ins = ⟨(fresh s st).1, bits⟩ :: rest → st' = st2 →
+        (∀ b', bits = some b' → t = .word ∧ b' = b) →
+        Ext st st' ∧ Inv st' ∧ ins.length = (t :: ts).length ∧
+          ∀ v xs, Forall2 (fun l x => (v (Lv.wire l)).val = Val.asWord x) ins xs →
+            PubOk (t :: ts) (b :: bs) xs → Forall2 (R v) ins xs := by
+      intro s bits rest st2 hr hins hst hb
+      subst hins
+      obtain ⟨e2, i2, hl2, h2⟩ := inputLvs_sound ts bs _ st2 rest hr (hf s).2
+      rw [hst]
+      refine ⟨(hf s).1.trans e2, i2, by simp [hl2], fun v xs hx hp => ?_⟩
+      cases hx with
+      | cons hx0 hxs =>
+        simp only [PubOk] at hp
+        refine .cons ⟨hx0, fun b' hb' => ?_⟩ (h2 v _ hxs hp.2)
+        obtain ⟨ht, rfl⟩ := hb b' hb'
+        exact hp.1 ht
+    cases t with
+    | word =>
+      simp only [inputLvs, bind, Except.bind, reduceCtorEq, ↓reduceIte] at h
+      split at h
+      · cases h
+      split at h
+      · cases h
+      rename_i r hr
+      obtain ⟨rest, st2⟩ := r
+      simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+      obtain ⟨rfl, rfl⟩ := h
+      exact tail _ _ rest st2 hr rfl rfl (fun b' hb' => by cases hb'; exact ⟨rfl, rfl⟩)
+    | field =>
+      simp only [inputLvs, bind, Except.bind, reduceCtorEq, ↓reduceIte] at h
+      split at h
+      · cases h
+      rename_i r hr
+      obtain ⟨rest, st2⟩ := r
+      simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+      obtain ⟨rfl, rfl⟩ := h
+      exact tail _ none rest st2 hr rfl rfl (fun b' hb' => by cases hb')
+    | index =>
+      simp only [inputLvs, bind, Except.bind, ↓reduceIte] at h
+      split at h
+      · cases h
+      rename_i r hr
+      obtain ⟨rest, st2⟩ := r
+      simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+      obtain ⟨rfl, rfl⟩ := h
+      exact tail _ none rest st2 hr rfl rfl (fun b' hb' => by cases hb')
+
+/-- **Soundness of the weld's circuit.** If the region's circuit is `lowerTop r bits = c`, an
+assignment that satisfies every edge of `c.net` and carries `0` on every zero-check output, with
+public inputs `xs` that `check_public` accepts, carries on its region outputs the values of
+`Region.eval r xs`; a word output with a static width is below `2^width`. -/
+theorem lowerTop_sound (r : Region) (bits : List Nat) (c : RegionCircuit) (h : lowerTop r bits = .ok c)
+    (v : Assign) (xs : List Val) (hholds : c.net.Holds v)
+    (hzero : ∀ z ∈ c.net.outputs.drop c.nOutputs, v z = Fp61.zero)
+    (hpub : Forall2 (fun w x => (v w).val = Val.asWord x) (c.net.inputs.take c.nPublic) xs)
+    (hok : PubOk r.inputs bits xs) :
+    ∃ ys, r.eval xs = some ys ∧
+      Forall2 (fun w y => (v w).val = Val.asWord y) (c.net.outputs.take c.nOutputs) ys ∧
+      ∀ (i b : Nat) (y : Val), c.outputBits[i]? = some (some b) → ys[i]? = some y → y.asWord < 2 ^ b := by
+  unfold lowerTop at h
+  simp only [bind, Except.bind] at h
+  split at h
+  · cases h
+  simp only [pure, Except.pure] at h
+  split at h
+  · cases h
+  rename_i r1 hr1
+  obtain ⟨ins, st0⟩ := r1
+  split at h
+  · cases h
+  rename_i r2 hr2
+  obtain ⟨outs, st⟩ := r2
+  split at h
+  · cases h
+  simp only [Except.ok.injEq] at h
+  subst h
+  have hi0 : Inv (emptySt 0) := by
+    unfold Inv; refine ⟨?_, ?_⟩ <;> intro _ h <;> simp [emptySt] at h
+  obtain ⟨_, i1, hinl, hin⟩ := inputLvs_sound r.inputs bits (emptySt 0) st0 ins hr1 hi0
+  obtain ⟨_, _, hreg⟩ := lowerRegion_sound r ins none st0 st outs hr2 i1
+  simp only at hholds hzero hpub ⊢
+  have htake : (ins.map Lv.wire ++ st.wit.reverse).take r.inputs.length = ins.map Lv.wire := by
+    rw [← hinl]; simp
+  have hotake : (outs.map Lv.wire ++ st.zeros.reverse).take outs.length = outs.map Lv.wire := by simp
+  have hodrop : (outs.map Lv.wire ++ st.zeros.reverse).drop outs.length = st.zeros.reverse := by simp
+  rw [htake] at hpub
+  rw [hodrop] at hzero
+  rw [hotake]
+  have hsat : Sat st v := ⟨fun e he => hholds e (List.mem_reverse.mpr he),
+    fun z hz => hzero z (List.mem_reverse.mpr hz)⟩
+  obtain ⟨ys, hys, hry⟩ := hreg v xs hsat trivial (hin v xs (Forall2.map_left Lv.wire hpub) hok)
+  refine ⟨ys, hys, Forall2.map_left' Lv.wire (hry.imp fun _ _ h => h.1), ?_⟩
+  intro i b y hb hy
+  simp only [List.getElem?_map] at hb
+  cases hz : (r.outTys.zip outs)[i]? with
+  | none => rw [hz] at hb; cases hb
+  | some pr =>
+    rw [hz] at hb
+    simp only [Option.map_some, Option.some.injEq] at hb
+    obtain ⟨tpe, l⟩ := pr
+    have hl : outs[i]? = some l := by
+      rw [List.getElem?_zip_eq_some] at hz; exact hz.2
+    have hi : i < outs.length := by
+      rcases Nat.lt_or_ge i outs.length with h | h
+      · exact h
+      · rw [List.getElem?_eq_none h] at hl; cases hl
+    have hyl : i < ys.length := by rw [← hry.length_eq]; exact hi
+    rw [List.getElem?_eq_getElem hi] at hl
+    rw [List.getElem?_eq_getElem hyl] at hy
+    cases hl; cases hy
+    have hR := hry.get i hi hyl
+    split at hb
+    · exact hR.2 b hb
+    · cases hb
+
+/-! ## Tooth
+
+The lowered `a - b` on 3-bit words: the honest witness for `5 - 3` is accepted with output `2`;
+for `3 - 5` (which wraps in `Region.eval`) the only field solution of `x = y + r` is
+`r = p - 2`, which the real circuit refuses (its limb is not a table index) and a lowering
+whose difference is a plain witness accepts. -/
+
+def rSub : Region := .mk [.word, .word] [.word (.bin .sub) (.inp 0) (.inp 1)] [.out 0 0]
+
+def rSubSt : LSt :=
+  match lowerRegion rSub [⟨0, some 3⟩, ⟨1, some 3⟩] none (emptySt 2) with
+  | .ok (_, st) => st
+  | .error _ => emptySt 0
+
+/-- `Sub` with an unranged difference. -/
+def subWeak (st : LSt) : LSt :=
+  let s1 := witW .field st
+  let s2 := addW 1 s1.1 s1.2
+  let s3 := subW 0 s2.1 s2.2
+  zeroW s3.1 none s3.2
+
+#tooth tooth_lowered_sub_is_ranged :
+    satB rSubSt (fill rSubSt (vals [(0, 5), (1, 3), (2, 2), (4, 250)])) = true ∧
+    (fill rSubSt (vals [(0, 5), (1, 3), (2, 2), (4, 250)]) 3).val = 2 ∧
+    satB (subWeak (emptySt 2)) (fill (subWeak (emptySt 2)) (vals [(0, 3), (1, 5), (2, 2287828610704211967)])) = true ∧
+    satB rSubSt (fill rSubSt (vals [(0, 3), (1, 5), (2, 2287828610704211967), (4, 2287828610704211967 + 248)])) = false := by
+  decide +kernel
 
 end Dsig.Hypergraph.Weld
