@@ -78,6 +78,7 @@ Largest phase peak of the prove (MiB), peak RSS of the whole test (MiB), proof b
 | `7c8eef1` | committed coefficients freed after the first fold | 33 / 53 | 247 / 417 | 970 / 1,143 | 7,394 / 8,551 | same | = |
 | `422c7f2` | sumchecks read `psi` from its committed limb columns | 33 / 53 | 245 / 416 | 969 / 1,142 | 7,249 / 8,474 | same | = |
 | `661b844` | later WHIR rounds keep coefficients, codewords streamed by block | 27 / 38 | 206 / 297 | 739 / 759 | 4,498 / 5,464 | same | = |
+| `448a342` | streamed blocks computed in waves when small and many | 27 / 40 | 206 / 297 | 739 / 752 | 4,498 / 5,467 | same | = |
 
 Per-phase effects that the largest-peak column hides (MiB):
 
@@ -96,7 +97,10 @@ Per-phase effects that the largest-peak column hides (MiB):
   and they were computed one after another, each with its own parallel NTT and hash where large
   enough; the cause of the slowdown was not profiled. `448a342` computes many small blocks in
   waves of one block per thread (P-256 locally at four threads: 5.5 s back to 5.1 s, 4.6 s
-  before streaming); its box measurement is the next row when it lands.
+  before streaming). On the box ML-DSA then proved in 38.9 s: back from 116 s, but not to the
+  21 s before streaming, on a loaded queue (AES-128-GCM took 16.7 s in the same job against 7 to
+  11 s in earlier ones). **Open:** the streamed oracle's time cost on ML-DSA-65 is not settled; an
+  idle-box timing of `422c7f2` against HEAD is the measurement that would.
 
 ## HEAD (`661b844`) phase by phase
 
