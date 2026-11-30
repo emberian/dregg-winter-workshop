@@ -58,6 +58,16 @@ def cases():
             yield ["gdn", mode, 128, 16, 64, cores, 31]
 
 
+def core_ticks():
+    ticks = {}
+    for line in Path("/proc/stat").read_text().splitlines():
+        name, *vals = line.split()
+        if name.startswith("cpu") and name != "cpu":
+            v = list(map(int, vals[:8]))
+            ticks[int(name[3:])] = (sum(v) - v[3] - v[4], sum(v))
+    return ticks
+
+
 def parse_cpus(spec):
     out = set()
     for part in spec.split(","):
@@ -68,22 +78,34 @@ def parse_cpus(spec):
 
 # The benchmark runs only on MEAS, a fixed core set (HFHSS_CPUS; hbox keeps 0-21). Only those cores have to be idle:
 # load elsewhere on the box is recorded, never waited on. A case with n threads is pinned to the first n cores of MEAS.
-MEAS = parse_cpus(os.getenv("HFHSS_CPUS", "0-21"))
+def busy_fraction_by_core(window=5.0):
+    a = core_ticks()
+    time.sleep(window)
+    b = core_ticks()
+    return {c: (b[c][0] - a[c][0]) / max(1, b[c][1] - a[c][1]) for c in b}
+
+
+def choose_cpus(spec):
+    """`auto:N` picks the N least busy cores (by busy fraction over 5 s) of this process's affinity mask, and
+    insists that at least one allowed core stays outside for the driver and the self-test intruder."""
+    if not spec.startswith("auto"):
+        return parse_cpus(spec)
+    n = int(spec.partition(":")[2] or 22)
+    allowed = sorted(os.sched_getaffinity(0))
+    if len(allowed) < n + 1:
+        raise SystemExit(f"HFHSS_CPUS={spec}: need {n} measurement cores plus one outside, allowed {allowed}")
+    frac = busy_fraction_by_core()
+    return sorted(sorted(allowed, key=lambda c: (frac[c], c))[:n])
+
+
+MEAS = choose_cpus(os.getenv("HFHSS_CPUS", "0-21"))
 IDLE_MIN = float(os.getenv("HFHSS_IDLE_MIN", "0.97"))  # per-core idle fraction each MEAS core needs before a case
 IDLE_WINDOW = 2.0
 IDLE_TIMEOUT = float(os.getenv("HFHSS_IDLE_TIMEOUT", "600"))
+DEADLINE = time.monotonic() + float(os.getenv("HFHSS_DEADLINE", "5400"))  # whole run, idle waits included
+CAPTURE_TIMEOUT = float(os.getenv("HFHSS_CAPTURE_TIMEOUT", "900"))
 FOREIGN_MEAN_MAX = 0.10  # cores of foreign CPU on MEAS, mean over a capture
 FOREIGN_PEAK_MAX = 0.50  # cores of foreign CPU on MEAS, worst one-second window
-
-
-def core_ticks():
-    ticks = {}
-    for line in Path("/proc/stat").read_text().splitlines():
-        name, *vals = line.split()
-        if name.startswith("cpu") and name != "cpu":
-            v = list(map(int, vals[:8]))
-            ticks[int(name[3:])] = (sum(v) - v[3] - v[4], sum(v))
-    return ticks
 
 
 def busy_seconds(a, b, cores):
@@ -98,25 +120,23 @@ def idle_fractions(window=IDLE_WINDOW):
 
 
 def running_on(cores):
-    """Runnable tasks whose last CPU is in `cores`: (pid, comm, cpu)."""
+    """Runnable threads whose last CPU is in `cores`: (pid, tid, comm, cpu). Diagnostic only."""
     hits = []
-    for d in Path("/proc").iterdir():
-        if not d.name.isdigit():
-            continue
+    for d in Path("/proc").glob("[0-9]*/task/[0-9]*"):
         try:
             raw = (d / "stat").read_text()
         except OSError:
             continue
         comm = raw[raw.index("(") + 1:raw.rindex(")")]
         f = raw[raw.rindex(")") + 2:].split()
-        if f[0] == "R" and int(f[36]) in cores and int(d.name) != os.getpid():
-            hits.append((int(d.name), comm, int(f[36])))
+        if f[0] == "R" and int(f[36]) in cores and int(d.parent.parent.name) != os.getpid():
+            hits.append((int(d.parent.parent.name), int(d.name), comm, int(f[36])))
     return hits
 
 
 def wait_idle(timeout=IDLE_TIMEOUT):
     """Waits until every MEAS core is idle; returns the per-core idle fractions, or None on timeout."""
-    deadline = time.monotonic() + timeout
+    deadline = min(time.monotonic() + timeout, DEADLINE)
     while True:
         idle = idle_fractions()
         if all(v >= IDLE_MIN for v in idle.values()):
@@ -152,44 +172,59 @@ def tree_cpu_seconds(root):
 
 
 def pin_self():
-    """Keeps this driver off the measurement cores when the affinity mask allows it."""
+    """Moves this driver off the measurement cores, so that its own sampling is never charged to them."""
     outside = sorted(set(os.sched_getaffinity(0)) - set(MEAS))
-    os.sched_setaffinity(0, outside or MEAS)
+    if not outside:
+        raise SystemExit(f"no allowed core outside the measurement set {MEAS} for the driver")
+    os.sched_setaffinity(0, outside)
     return outside
 
 
+def zombie_cpu_seconds(pid):
+    """utime + stime + cutime + cstime of an exited, not yet reaped child: its own CPU and every descendant it
+    reaped."""
+    raw = Path(f"/proc/{pid}/stat").read_text()
+    return sum(map(int, raw[raw.rindex(")") + 2:].split()[11:15])) / HZ
+
+
 def run_pinned(cmd, cores):
-    """Runs `cmd` pinned to `cores` (a prefix of MEAS) and returns (stdout, stats). Foreign CPU on MEAS is the busy
-    time of the MEAS cores minus the CPU time of the benchmark's own process tree, which is confined to MEAS."""
+    """Runs `cmd` pinned to `cores` (a subset of MEAS) in its own session and returns (stdout, stats). Foreign CPU
+    on MEAS is the busy time of the MEAS cores minus the CPU time of the benchmark's own process tree, which is
+    confined to MEAS; the tree's total is read from the exited child before it is reaped."""
     assert set(cores) <= set(MEAS)
     cmd = ["taskset", "-c", ",".join(map(str, cores)), *cmd]
-    rusage0 = os.times()
-    t0 = ticks0 = None
     peak_foreign = peak_rss = 0.0
     with tempfile.TemporaryFile() as out:
         t0, ticks0 = time.monotonic(), core_ticks()
-        child = subprocess.Popen(cmd, stdout=out)
+        child = subprocess.Popen(cmd, stdout=out, start_new_session=True)
         last_t, last_ticks, last_ours = t0, ticks0, 0.0
-        while child.poll() is None:
+        limit = min(t0 + CAPTURE_TIMEOUT, DEADLINE)
+        while True:
+            if os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
+                break
+            if time.monotonic() > limit:
+                os.killpg(child.pid, 9)
+                child.wait()
+                raise SystemExit(f"{cmd} exceeded its time limit; killed its process group")
             time.sleep(0.05)
             peak_rss = max(peak_rss, aggregate_rss())
             now = time.monotonic()
             if now - last_t >= 1:
                 ticks, ours = core_ticks(), tree_cpu_seconds(child.pid)
-                foreign = (busy_seconds(last_ticks, ticks, MEAS) - (ours - last_ours)) / (now - last_t)
-                peak_foreign = max(peak_foreign, foreign)
+                peak_foreign = max(peak_foreign, (busy_seconds(last_ticks, ticks, MEAS) - (ours - last_ours)) / (now - last_t))
                 last_t, last_ticks, last_ours = now, ticks, ours
         t1, ticks1 = time.monotonic(), core_ticks()
-        rusage1 = os.times()
-        ours_total = (rusage1.children_user + rusage1.children_system) - (rusage0.children_user + rusage0.children_system)
+        ours_total = zombie_cpu_seconds(child.pid)
+        child.wait()
         out.seek(0)
         stdout = out.read()
     if child.returncode:
         raise subprocess.CalledProcessError(child.returncode, cmd)
-    mean_foreign = max(0.0, (busy_seconds(ticks0, ticks1, MEAS) - ours_total) / (t1 - t0))
-    stats = dict(measurement_cpus=list(cores), foreign_mean_cores=round(mean_foreign, 3),
-                 foreign_peak_cores=round(max(0.0, peak_foreign), 3), loadavg=os.getloadavg(),
-                 sampled_group_rss_kib=int(peak_rss))
+    busy = busy_seconds(ticks0, ticks1, MEAS)
+    mean_foreign = (busy - ours_total) / (t1 - t0)
+    stats = dict(measurement_cpus=list(cores), seconds=round(t1 - t0, 3), meas_busy_cpu_s=round(busy, 3),
+                 own_cpu_s=round(ours_total, 3), foreign_mean_cores=round(mean_foreign, 3),
+                 foreign_peak_cores=round(peak_foreign, 3), loadavg=os.getloadavg(), sampled_group_rss_kib=int(peak_rss))
     stats["contested"] = mean_foreign > FOREIGN_MEAN_MAX or peak_foreign > FOREIGN_PEAK_MAX
     return stdout, stats
 
@@ -236,29 +271,34 @@ def intruder(core):
 
 
 def self_test_isolation():
-    """Tooth for the isolation check. With a busy loop pinned onto a measurement core the harness must refuse to
-    start (idle check) and must discard a capture; with it pinned outside the measurement set it must accept."""
+    """Tooth for the isolation check. A busy loop pinned onto a measurement core, either one the workload does not use
+    or one it does, must make the idle check refuse and the capture be discarded. With no intruder, and with the
+    intruder on a core outside the measurement set, both must accept."""
     outside = pin_self()
-    if not outside:
-        raise SystemExit("self-test needs at least one allowed core outside HFHSS_CPUS")
     report = dict(measurement_cpus=MEAS, outside_cpus=outside)
     if wait_idle(timeout=120) is None:
         raise SystemExit("self-test inconclusive: measurement cores not idle before the test")
     work = MEAS[1:5]
-    for where, core in (("inside", MEAS[0]), ("outside", outside[0])):
-        p = intruder(core)
+    trials = (("baseline", None), ("inside_unused", MEAS[0]), ("inside_workload", work[0]), ("outside", outside[0]))
+    for where, core in trials:
+        p = intruder(core) if core is not None else None
         try:
             time.sleep(1)
-            refused = wait_idle(timeout=10) is None
+            idle = idle_fractions()
+            refused = not all(v >= IDLE_MIN for v in idle.values())
             _, stats = run_pinned(SPIN, work)
         finally:
-            p.kill()
-            p.wait()
-        report[where] = dict(intruder_cpu=core, idle_check_refused=refused, capture=stats)
+            if p is not None:
+                p.kill()
+                p.wait()
+        report[where] = dict(intruder_cpu=core, idle_check_refused=refused,
+                             intruder_core_idle=idle.get(core), capture=stats)
         print(where, report[where], flush=True)
         time.sleep(3)
-    ok = (report["inside"]["idle_check_refused"] and report["inside"]["capture"]["contested"]
-          and not report["outside"]["idle_check_refused"] and not report["outside"]["capture"]["contested"])
+    want_refuse = {"baseline": False, "inside_unused": True, "inside_workload": True, "outside": False}
+    ok = all(report[w]["idle_check_refused"] == r and report[w]["capture"]["contested"] == r for w, r in want_refuse.items())
+    # the refusals must come from the intruder's own core, not from noise elsewhere
+    ok = ok and all(report[w]["intruder_core_idle"] < IDLE_MIN for w in ("inside_unused", "inside_workload"))
     report["passed"] = ok
     print(json.dumps(report), flush=True)
     if not ok:
@@ -318,11 +358,7 @@ def main():
         raise SystemExit(f"Expected disk-backed ext4 for the WAL, got {disk!r}; point HFHSS_WAL_DIR at an ext4 directory")
     digest = hashlib.sha256(BINARY.read_bytes() + BINARY.with_name("custodian_worker").read_bytes() + Path(__file__).read_bytes()).hexdigest()
     jobs = list(cases())
-    if set(cpus) - set(MEAS):
-        isolation = self_test_isolation()
-    else:
-        pin_self()
-        isolation = dict(skipped="no allowed core outside the measurement set to place the outside intruder on")
+    isolation = self_test_isolation()
     if RESULT.exists():
         result = json.loads(RESULT.read_text())
         if result["executable_and_driver_sha256"] != digest:
@@ -335,8 +371,10 @@ def main():
     else:
         if wait_idle() is None:
             raise SystemExit(f"Measurement cores {MEAS} did not go idle; running there: {running_on(set(MEAS))[:20]}")
-        live, _ = run_pinned([str(BINARY), "validate"], MEAS)
-        live = json.loads(live)
+        live, vstats = run_pinned([str(BINARY), "validate"], MEAS)
+        if vstats["contested"]:
+            raise SystemExit(f"validate ran contested {vstats}; not archiving it")
+        live = dict(json.loads(live), isolation=vstats)
         result = dict(box=BOX, cpu=cpu, cpus=len(cpus), measurement_cpus=MEAS, isolation_self_test=isolation,
                       idle_min=IDLE_MIN, foreign_limits_cores=[FOREIGN_MEAN_MAX, FOREIGN_PEAK_MAX],
                       compiler=compiler, build=build,
@@ -346,7 +384,7 @@ def main():
     for case in jobs:
         if any(row["command"] == case for row in result["rows"]):
             continue
-        for attempt in range(20):
+        for attempt in range(5):
             print("Measuring", *case, flush=True)
             row = capture(case)
             if row is not None:
@@ -355,7 +393,7 @@ def main():
                 break
             time.sleep(10)
         else:
-            raise SystemExit(f"case {case}: 20 contested captures in a row; not archiving a contested row")
+            raise SystemExit(f"case {case}: 5 contested captures in a row; not archiving a contested row")
     print("Complete", len(jobs), flush=True)
 
 
