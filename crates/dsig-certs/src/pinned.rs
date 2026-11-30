@@ -14,6 +14,8 @@ pub enum Pinned {
     TropicalDualE16V8,
     /// `compileFarkasDescriptor 3 3 10` (`Dsig.Emit.Certs.lpEmittedDescriptors`).
     FarkasR8V3,
+    /// `compileLpBoundDescriptor 4 3 10` (`Dsig.Emit.Certs.lpEmittedDescriptors`).
+    LpBoundR16V3,
     /// `compileDatalogDescriptor` of `datalog_path.dl` (`Dsig.Emit.Datalog.datalogFixtures`).
     DatalogPath,
     /// `compileDatalogDescriptor` of `datalog_rbac.dl` (`Dsig.Emit.Datalog.datalogFixtures`).
@@ -25,11 +27,12 @@ pub enum Pinned {
 }
 
 impl Pinned {
-    pub const ALL: [Pinned; 8] = [
+    pub const ALL: [Pinned; 9] = [
         Pinned::NfaAbsenceKth20,
         Pinned::NfaAbsenceAkia,
         Pinned::TropicalDualE16V8,
         Pinned::FarkasR8V3,
+        Pinned::LpBoundR16V3,
         Pinned::DatalogPath,
         Pinned::DatalogRbac,
         Pinned::StratGuard,
@@ -42,6 +45,7 @@ impl Pinned {
             Pinned::NfaAbsenceAkia => "nfa_absence_akia",
             Pinned::TropicalDualE16V8 => "tropical_dual_e16_v8",
             Pinned::FarkasR8V3 => "farkas_r8_v3",
+            Pinned::LpBoundR16V3 => "lp_bound_r16_v3",
             Pinned::DatalogPath => "datalog_path",
             Pinned::DatalogRbac => "datalog_rbac",
             Pinned::StratGuard => "strat_guard",
@@ -67,6 +71,10 @@ impl Pinned {
             Pinned::FarkasR8V3 => (
                 include_bytes!("../descriptors/farkas_r8_v3.dsig.cbor"),
                 "3b7f2047d30c14d5a9d6586ab4304e44a978e69f31d3076bf06ff43e26106a58",
+            ),
+            Pinned::LpBoundR16V3 => (
+                include_bytes!("../descriptors/lp_bound_r16_v3.dsig.cbor"),
+                "b800c9759bec82b57124b4599512cc1a29487e4ff8a0bc0454dff1e86564be2e",
             ),
             Pinned::DatalogPath => (
                 include_bytes!("../descriptors/datalog_path.dsig.cbor"),

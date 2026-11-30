@@ -289,6 +289,41 @@ into a run of the machine, every access on an allocated cell. Read as positive D
 rules accept a load from a freed cell (`datalog_reading_accepts_use_after_free`); read linearly
 they do not (`linear_rejects_use_after_free`).
 
+## `lp_bound`: a lower bound on a linear objective over a committed right-hand side
+
+Pinned only: `lp_bound_r16_v3` is `compileLpBoundDescriptor 4 3 10` (16 constraint rows, 3
+variables, entries in `[-512, 512)`). The constraint matrix `A`, the objective `c` and the claim
+`L` are public; the right-hand side `b` is committed. The certificate is a scaled dual solution:
+row multipliers `y ≥ 0` and an objective multiplier `y0 ≥ 1` with `yᵀA + y0 c = 0` and
+`yᵀb + y0 L ≤ 0`, so an optimal dual point proves the optimum itself.
+
+```rust
+let c = LpBoundCircuit::r16_v3();
+let s = LpBoundStatement { a, c: cost, claim: 22 };           // public
+let w = LpBoundWitness { b: limits_and_loads, y, y0: 1 };     // private
+assert!(check_lp_bound(&s, &w));
+let proof = c.prove(&s, &w, &mut XofRng::from_os()?);
+c.verify(&s, &proof)?;
+```
+
+```lean
+theorem compileLpBoundDescriptor_sound (hR : 1 ≤ logRange) (hR24 : logRange ≤ 24)
+    (hsz : logRows + 2 * logRange ≤ 60) (pub w)
+    (h : Sat (compileLpBoundDescriptor logRows vars logRange) pub w) (x : List Rat)
+    (hx : ∀ i < 1 <<< logRows,
+      dotRat ((List.range vars).map fun j => readInt (pub "row" s!"a{j}" i)) x ≤ (readInt (w "row" "b" i) : Rat)) :
+    (readInt (pub "bnd" "claim" 0) : Rat) ≤ dotRat ((List.range vars).map fun j => readInt (pub "bnd" s!"c{j}" 0)) x
+```
+
+`b` is read from the committed column, so the bound is about whatever `b` the proof committed;
+the proof does not show that `A x ≤ b` has a solution, and nothing here ties `b` to a commitment
+the verifier already holds. `compileLpBoundDescriptor_objective_bounded`: `c · x` is also bounded
+below on `A x ≤ β` for every `β`. **Tamper:** `lpBound_rejects_zero_objective_multiplier` shows
+that without `y0_range` the multipliers `y = 0, y0 = 0` prove the false claim `1 ≤ x₀` over
+`0 · x ≤ 0`; `tests/lp_bound.rs` checks a flipped dual sign, a claim above the optimum, a
+different committed `b` and the zero multipliers against the verifier, and
+`kat_lp_bound_witness_matches_lean` the Rust witness against `lpBoundAssign`.
+
 ## `nfa`
 
 See `Dsig.Emit.NfaSpec` and `crates/dsig-certs/examples/regex_spec.rs`. The regex-to-NFA step

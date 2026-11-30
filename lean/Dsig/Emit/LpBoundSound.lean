@@ -687,6 +687,13 @@ theorem compileLpBoundDescriptor_objective_bounded {logRows vars logRange : Nat}
   rw [lpRows_rowAt hi]
   exact hx i hi
 
+/-- The emitted instance `lp_bound_r16_v3` is covered. -/
+theorem lpBoundR16V3_sound (pub w : TableAssignment) (h : Sat lpBoundR16V3Descriptor pub w) (x : List Rat)
+    (hx : ∀ i < 1 <<< 4,
+      dotRat ((List.range 3).map fun j => readInt (pub "row" s!"a{j}" i)) x ≤ (readInt (w "row" "b" i) : Rat)) :
+    (readInt (pub "bnd" "claim" 0) : Rat) ≤ dotRat ((List.range 3).map fun j => readInt (pub "bnd" s!"c{j}" 0)) x :=
+  compileLpBoundDescriptor_sound (by decide) (by decide) (by decide) pub w h x hx
+
 /-! ### The objective multiplier must be positive
 
 `A = 0` (both rows), committed `b = 0`, objective `c = (1)`, claim `L = 1`, and no multipliers:
