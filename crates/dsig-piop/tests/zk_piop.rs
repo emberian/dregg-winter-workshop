@@ -190,7 +190,8 @@ fn distinct_witnesses_for_same_public_statement_produce_indistinguishable_unifor
 /// The proof bytes under a seeded rng, pinned by their Keccak-256: the box descriptor (one table
 /// size) and `detvpa_json` (32- and 64-row tables on LogUp buses, so its smaller tables' bus terms
 /// are lifted in the channel sumcheck). A prover change that keeps these digests changes nothing a
-/// proof carries; one that changes them must say why and re-pin.
+/// proof carries; one that changes them must say why and re-pin. Last re-pinned when every
+/// committed table and the Libra masks moved into one batched commitment and opening.
 #[test]
 fn seeded_proof_bytes_are_pinned() {
     let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
@@ -209,8 +210,8 @@ fn seeded_proof_bytes_are_pinned() {
     assert_eq!(
         got,
         [
-            "5ff58440cfd22782ce06c765771b1c23706dc82eb76844f8d06c58d454365d30",
-            "06162590f5a36d97fb5a35988f6474ee337c3aa0959ea58144077b206854b556",
+            "867813a7d90aaa3043ae64cd68815869eede84dc208b4f37464d3e26e72e466b",
+            "511d44757f74080ea6668fe2adf1fd09f197ee131c84f0bfb1cc5a7f8fe9a90a",
         ]
     );
 }

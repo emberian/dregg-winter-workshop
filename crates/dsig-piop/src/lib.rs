@@ -32,6 +32,14 @@
 
 #![deny(warnings)]
 
+// The shared integration-test fixtures (`tests/common`) name this crate `dsig_piop`; the unit
+// tests of `zk` load them too.
+#[cfg(test)]
+extern crate self as dsig_piop;
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod test_common;
+
 pub mod dcbor;
 pub mod ir;
 mod logup;
