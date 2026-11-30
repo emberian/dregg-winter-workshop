@@ -8,21 +8,23 @@
 //!
 //! * **decomposed** (every round before the tail): as in [`crate::lab::prove`], `u_(i+1)` is the
 //!   balanced base-`2^DIGIT_BITS` digits of `z_i`, recommitted;
-//! * **raw** (inside the tail): `u_(i+1) = z_i` itself, recommitted; the next round opens with a
-//!   256-row JL projection `p = Pi u_(i+1)` of that witness ([`JlProof`]). The verifier checks
-//!   `||p||_2^2 <= 256 B^2` over the integers, where `B` is the honest l2 bound of `z_i`, and binds
+//! * **raw** (inside the tail): `u_(i+1) = z_i` itself, recommitted;
+//! * every tail round opens with a 256-row JL projection `p = Pi u` of its committed input
+//!   ([`JlProof`]): the last decomposed witness (or the input witness) for the first tail fold,
+//!   the previous raw output for the later ones. The verifier checks `||p||_2^2 <= 256 B^2` over
+//!   the integers, where `B` is the honest l2 bound of `u` (the digit bound, or the previous fold's
+//!   output bound), and binds
 //!   `p` to the witness by [`JL_COPIES`] trace identities `Tr(v_t) = <beta_t, p>`, each batched into
 //!   every lane, so a projection other than `Pi u (mod p)` passes with probability below `2^-182`;
 //! * **final, l2**: the prover sends `z_K` and the verifier checks `||z_K||_2^2 <= B_K^2` over the
 //!   integers, every lane, and the commitment at the round's rank.
 //!
-//! The first tail fold has the ring's arity (its input is the last decomposed witness); the later
-//! tail folds have arity [`Tail::arity`] (2 by default), because the extraction loss grows with
+//! Every tail fold has arity [`Tail::arity`] (2 by default), because the extraction loss grows with
 //! `sum_k ||x||_1^k` over the arity.
 //!
 //! # Extraction loss of a JL-bounded fold
 //!
-//! For a fold whose input `u` is bound by its JL projection, the modular JL lemma
+//! Every tail fold's input `u` is bound by its JL projection, so the modular JL lemma
 //! ([BS23, Lemma 2.2], from [GHL21]) gives `||u||_2 <= 16 B_in / sqrt(30)` except with
 //! probability `2^-128`. Two openings of the folded commitment, the accepted `z` and
 //! `sum_b x^(a-1-b) u_b`, then differ by a vector `w` with `A w = 0` and
@@ -36,12 +38,14 @@
 //! element has the same l2 norm, so the verifier's and the projection's norms are lift norms, and
 //! the residual is bounded in the lift, i.e. in the canonical-embedding geometry (which differs from
 //! the reduced-coefficient one by up to `1 + sqrt 70`). `sis_rank`'s root-Hermite criterion is
-//! applied in that geometry, whose lattice volume per dimension is within `71^(-1/140)` of the
-//! coefficient lattice's (`phi71_products_are_reductions_of_cyclic_lift_products` checks the lift).
+//! applied in that geometry: its lattice volume per dimension is `71^(-1/140)` times the coefficient
+//! lattice's, so the coefficient criterion is evaluated at `71^(1/140) beta`
+//! ([`TailRing::SIS_GEOMETRY_SQ`]; `phi71_products_are_reductions_of_cyclic_lift_products` checks the
+//! lift).
 //!
-//! The JL lemma itself is cited, not proved here, and the first tail fold (input: decomposed
-//! digits, no projection) has the same Vandermonde-relaxed extraction as every shipped round; its
-//! rank binds the proven norm of its raw output and nothing more.
+//! The JL lemma itself is cited, not proved here. The rounds before the tail keep the shipped
+//! protocol's Vandermonde-relaxed extraction, which is not computed anywhere; the first tail fold's
+//! projection gives their last output's digits a proven bound.
 
 use dsig_field::fp::Fp;
 use dsig_field::par;
@@ -67,6 +71,13 @@ pub const WIDE_MAX_BITS: u32 = 64;
 pub trait TailRing: LabRing {
     /// Largest l1 norm of a fold challenge.
     const CHAL_L1: u64;
+    /// `(num, den)` with `num / den >= g^2`, where the extraction bound is a norm in a geometry whose
+    /// lattice volume per dimension is `1 / g` times the coefficient lattice's: the coefficient
+    /// criterion is then applied at `g beta`. `(1, 1)` for `X^64 + 1` (coefficient lifts are the
+    /// coefficients). For `Phi_71` the bound is on lifts in `Z[X] / (X^71 - 1)`, i.e. the projection
+    /// of the canonical embedding onto the trace-zero hyperplane, where `Z[zeta_71]` has volume
+    /// `71^(-1/2)` per element: `g = 71^(1/140)`, `g^2 = 71^(1/70) < 1.0629`.
+    const SIS_GEOMETRY_SQ: (u128, u128);
     /// Honest growth of one fold of the given arity: the prover's `||z||_2^2` is at most this
     /// times the input's, with margin over the measured `max_k E ||x^k||^2`. Only completeness
     /// depends on it; `None` for arities the ring does not support in the tail.
@@ -82,7 +93,7 @@ pub trait TailRing: LabRing {
 pub struct Tail {
     /// Folds whose output is not decomposed (the last of them is sent and checked in l2).
     pub folds: usize,
-    /// Arity of every tail fold after the first.
+    /// Arity of every tail fold.
     pub arity: usize,
 }
 
@@ -233,6 +244,13 @@ pub fn sis_rank(beta_sq: u128, deg: usize, base: usize) -> usize {
     (num.div_ceil(den) as usize).max(base)
 }
 
+/// `beta_sq` times [`TailRing::SIS_GEOMETRY_SQ`], rounded up: the norm at which `sis_rank`'s
+/// coefficient-lattice criterion is applied.
+pub fn geometry_scaled<R: TailRing>(beta_sq: u128) -> Option<u128> {
+    let (num, den) = R::SIS_GEOMETRY_SQ;
+    Some(beta_sq.checked_mul(num)?.div_ceil(den))
+}
+
 /// `(2^(DIGIT_BITS-1))^2 * DEG * len`: the l2 bound of `len` elements of balanced digits.
 fn digit_bound_sq<R: LabRing>(len: usize) -> u128 {
     let half = 1u128 << (R::DIGIT_BITS - 1);
@@ -266,33 +284,30 @@ fn plan_with_rounds<R: TailRing>(n0: usize, tail: Tail, k: usize) -> Option<Vec<
     let mut n = n0.max(1);
     let mut prev_out: Option<u128> = None;
     for i in 0..k {
-        let arity = if i > first_tail { tail.arity } else { R::ARITY };
-        let bw = n.div_ceil(arity);
         let is_tail = i >= first_tail;
-        let jl = i > first_tail;
+        let arity = if is_tail { tail.arity } else { R::ARITY };
+        let bw = n.div_ceil(arity);
         let (rank, jl_bound_sq, out_bound_sq) = if is_tail {
+            // Every tail fold's input carries a projection: the first against the digit bound its
+            // decomposed (or input) witness meets honestly, the later ones against the previous
+            // fold's output bound.
             let in_sq = match prev_out {
-                Some(b) if jl => b,
-                _ => digit_bound_sq::<R>(arity * bw),
+                Some(b) => b,
+                None => digit_bound_sq::<R>(arity * bw),
             };
             let out_sq = in_sq.checked_mul(R::growth_sq(arity)?)?;
-            // Every proven bound (16 B / sqrt 30 < 2^59.6) stays below p / 2 > 2^60, so a bounded
-            // vector has one centered lift, and every honest coefficient fits the wire.
+            // Every proven bound (16 B / sqrt 30 < 2^59.55) stays below p / 2 (2^59.99, a margin of
+            // 0.44 bits; 2^117 would not), so a bounded vector has one centered lift, and every
+            // honest coefficient fits the wire.
             if out_sq >= 1u128 << 116 || in_sq >= 1u128 << 116 {
                 return None;
             }
             // What the verifier proves about this fold's output: its l2 bound if it is sent,
             // otherwise the JL conclusion of the next round's projection.
             let z_sq = if i + 1 == k { out_sq } else { jl_proven_sq(out_sq)? };
-            let rank = if jl {
-                sis_rank(sis_bound_sq(z_sq, in_sq, chal_weight(R::CHAL_L1, arity)?)?, R::DEG, R::RANK)
-            } else {
-                // The first tail fold: its input is the last decomposed witness, as in the shipped
-                // rounds, but its output is raw, so the rank must bind at least the proven output
-                // norm. The Vandermonde-relaxed loss of this fold is not computed (module docs).
-                sis_rank(z_sq, R::DEG, R::RANK)
-            };
-            (rank, jl.then_some(in_sq), Some(out_sq))
+            let beta_sq = sis_bound_sq(z_sq, in_sq, chal_weight(R::CHAL_L1, arity)?)?;
+            let rank = sis_rank(geometry_scaled::<R>(beta_sq)?, R::DEG, R::RANK);
+            (rank, Some(in_sq), Some(out_sq))
         } else {
             (R::RANK, None, None)
         };
@@ -709,14 +724,31 @@ pub fn prove<R: TailRing>(
     prove_inner(crs, tr, committed, lanes, rhs, None)
 }
 
-/// A cheating prover's JL step, for the tests: in round `round` it sends `p` with `p_0` shifted
-/// by `shift` and a trace element adjusted so the trace check passes, and leaves its own lanes
-/// without the JL identity, so only the verifier's batching of that identity can catch it.
+/// A cheating prover's JL step in round `round`, for the tests. Each mode passes every trace
+/// check and leaves the identity it breaks out of its own lanes, so only the verifier's batching
+/// of that identity into the lanes can catch it.
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(test), allow(dead_code))]
+enum JlForgeMode {
+    /// Send `p` with `p_0 + shift`, and every trace element shifted to match.
+    ShiftProjection { shift: i64 },
+    /// Send the true `p`, and batch `copy`'s trace element plus a nonzero trace-zero element.
+    TraceZeroOffset { copy: usize },
+}
+
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(not(test), allow(dead_code))]
 struct JlForge {
     round: usize,
-    shift: i64,
+    mode: JlForgeMode,
+}
+
+/// `X - X^2`: nonzero, trace zero in both rings (`Tr` reads `c_0` and `sum_k c_k`).
+fn trace_zero_offset<R: LabRing>() -> R {
+    let mut c = vec![0i64; R::DEG];
+    c[1] = 1;
+    c[2] = -1;
+    R::from_signed(&c)
 }
 
 fn prove_inner<R: TailRing>(
@@ -750,8 +782,8 @@ fn prove_inner<R: TailRing>(
                 }
                 let mut p64: Vec<i64> = p.iter().map(|&v| i64::try_from(v).expect("|p_j| <= 16 B < 2^63")).collect();
                 let forged = forge.filter(|f| f.round == rnd);
-                if let Some(f) = forged {
-                    p64[0] += f.shift;
+                if let Some(JlForge { mode: JlForgeMode::ShiftProjection { shift }, .. }) = forged {
+                    p64[0] += shift;
                 }
                 let projection = pack_wide(&p64).ok_or(ProveError::JlProjection { round: rnd })?;
                 let betas = jl_betas(tr, &projection);
@@ -761,13 +793,18 @@ fn prove_inner<R: TailRing>(
                 for (t, beta) in betas.iter().enumerate() {
                     let l_jl = lane_of_functional::<R>(&pi.combine(beta));
                     let mut v = R::dot(&l_jl, &u);
-                    if let Some(f) = forged {
-                        // Tr(v + c) = Tr(v) + shift beta_0 for the constant c = shift beta_0 / Tr(1).
-                        let c = fp_from_signed(f.shift) * beta[0] * R::one().trace().inverse();
-                        v = v.add(&R::one().scale_fp(c));
-                        fold_jl_into_lanes(tr, rnd, t, &l_jl, &v, &mut own_lanes, &mut own_rhs);
-                    } else {
-                        fold_jl_into_lanes(tr, rnd, t, &l_jl, &v, &mut lanes, &mut rhs);
+                    match forged.map(|f| f.mode) {
+                        Some(JlForgeMode::ShiftProjection { shift }) => {
+                            // Tr(v + c) = Tr(v) + shift beta_0 for the constant c = shift beta_0 / Tr(1).
+                            let c = fp_from_signed(shift) * beta[0] * R::one().trace().inverse();
+                            v = v.add(&R::one().scale_fp(c));
+                            fold_jl_into_lanes(tr, rnd, t, &l_jl, &v, &mut own_lanes, &mut own_rhs);
+                        }
+                        Some(JlForgeMode::TraceZeroOffset { copy }) if copy == t => {
+                            v = v.add(&trace_zero_offset::<R>());
+                            fold_jl_into_lanes(tr, rnd, t, &l_jl, &v, &mut own_lanes, &mut own_rhs);
+                        }
+                        _ => fold_jl_into_lanes(tr, rnd, t, &l_jl, &v, &mut lanes, &mut rhs),
                     }
                     trace_elems.push(v);
                 }
@@ -971,6 +1008,7 @@ pub fn verify<R: TailRing>(
 
 impl TailRing for crate::lab::Ring71 {
     const CHAL_L1: u64 = 2 * crate::ring71::FOLD_WEIGHT71 as u64;
+    const SIS_GEOMETRY_SQ: (u128, u128) = (10_629, 10_000);
     fn growth_sq(arity: usize) -> Option<u128> {
         // Measured max_k E||x^k||^2 (reduced coefficients): 85, 27,560, 6.9e6.
         match arity {
@@ -1008,6 +1046,7 @@ impl TailRing for crate::lab::Ring71 {
 
 impl TailRing for crate::lab_ring64::Ring64 {
     const CHAL_L1: u64 = crate::challenge::FOLD_CHALLENGE_L1 as u64;
+    const SIS_GEOMETRY_SQ: (u128, u128) = (1, 1);
     fn growth_sq(arity: usize) -> Option<u128> {
         // E||x^k||^2 = 1, 16, 491, 21,701 (measured; 16 is exact).
         match arity {
@@ -1107,7 +1146,7 @@ mod tests {
         let plan = plan::<R>(n0, tail).unwrap();
         assert_eq!(proof.rounds.len(), plan.len());
         assert!(matches!(plan.last().unwrap().out, Output::FinalL2 { .. }));
-        assert_eq!(proof.rounds.iter().filter(|r| r.jl.is_some()).count(), tail.folds.min(plan.len()) - 1);
+        assert_eq!(proof.rounds.iter().filter(|r| r.jl.is_some()).count(), tail.folds.min(plan.len()));
         check(&inst, tail, &inst.rhs, &proof).unwrap();
         let mut bad = inst.rhs.clone();
         bad[0] = bad[0].add(&R::one());
@@ -1158,8 +1197,14 @@ mod tests {
             let inst = instance::<R>(n0, tail, 3, None);
             let plan = plan::<R>(n0, tail).unwrap();
             let round = plan.iter().rposition(|r| r.jl_bound_sq.is_some()).expect("the tail has a projection");
-            let forged = run(&inst, tail, Some(JlForge { round, shift: 1 }));
+            let forged = run(&inst, tail, Some(JlForge { round, mode: JlForgeMode::ShiftProjection { shift: 1 } }));
             assert_eq!(check(&inst, tail, &inst.rhs, &forged), Err(TailError::LinearLane));
+            // Each batch on its own: a trace element off by a trace-zero element in batch `copy`
+            // only, the other batches honest and folded. Only that batch's lane fold catches it.
+            for copy in 0..JL_COPIES {
+                let forged = run(&inst, tail, Some(JlForge { round, mode: JlForgeMode::TraceZeroOffset { copy } }));
+                assert_eq!(check(&inst, tail, &inst.rhs, &forged), Err(TailError::LinearLane), "batch {copy}");
+            }
             // The same projection without the adjusted trace element fails the trace check.
             let honest = run(&inst, tail, None);
             let mut bad = honest.clone();
@@ -1286,6 +1331,8 @@ mod tests {
                     Some(in_sq) => z + chal_weight(R::CHAL_L1, rp.arity).unwrap() as f64 * 16.0 * (in_sq as f64 / 30.0).sqrt(),
                     None => z,
                 };
+                let (gn, gd) = R::SIS_GEOMETRY_SQ;
+                let beta = beta * (gn as f64 / gd as f64).sqrt();
                 let delta = |k: usize| 2f64.powf(beta.log2().powi(2) / (4.0 * k as f64 * R::DEG as f64 * (dsig_field::fp::P as f64).log2()));
                 assert!(delta(rp.rank) <= 1.0045, "round {i} rank {} delta {}", rp.rank, delta(rp.rank));
                 if rp.rank > R::RANK {
