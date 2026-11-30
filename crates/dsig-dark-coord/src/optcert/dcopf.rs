@@ -180,7 +180,8 @@ impl DcOpf {
     }
 
     fn feasible(&self) -> bool {
-        // feasibility only needs the float phase; the cap is generous for these sizes
+        // calibration trusts the float phase (a cap infeasible by less than its tolerance would
+        // be kept); the exact solves of the base and the stepped LP are what decide
         simplex::solve_float(&self.lp(), None, 20 * (self.lines.len() + self.buses)).is_ok()
     }
 

@@ -16,7 +16,8 @@ use num_integer::Integer;
 use num_traits::{One, Signed, ToPrimitive, Zero};
 
 /// The dsig field prime `2^61 − 2^54 + 1`, then two more 61-bit primes for the rare matrix that
-/// is singular modulo the first.
+/// is singular modulo the first: `2^61 − 1` (Mersenne) and `2^61 − 31` (prime; the largest
+/// prime below `2^61 − 1`, checked by `third_modulus_is_prime`).
 const PRIMES: [u64; 3] = [dsig_field::fp::P, (1 << 61) - 1, 2305843009213693921];
 
 fn mulmod(a: u64, b: u64, p: u64) -> u64 {
@@ -124,7 +125,9 @@ pub struct SolveStats {
 /// Solve `A x = b` exactly. `a` is `m × m` with integer entries.
 pub fn solve(a: &[Vec<BigInt>], b: &[Q]) -> Option<(Vec<Q>, SolveStats)> {
     let m = a.len();
-    assert!(a.iter().all(|r| r.len() == m) && b.len() == m, "square system");
+    if !a.iter().all(|r| r.len() == m) || b.len() != m {
+        return None;
+    }
     if m == 0 {
         return Some((Vec::new(), SolveStats::default()));
     }
@@ -204,6 +207,32 @@ mod tests {
         let (x, _) = solve(&a, &[q(1), q_frac(1, 2)]).unwrap();
         // 2x + y = 1, x + 3y = 1/2  ->  x = 1/2, y = 0
         assert_eq!(x, vec![q_frac(1, 2), q(0)]);
+    }
+
+    #[test]
+    fn third_modulus_is_prime() {
+        // deterministic Miller–Rabin for n < 3.3e24 with the first 12 prime bases
+        let n = PRIMES[2];
+        let (mut d, mut r) = (n - 1, 0);
+        while d % 2 == 0 {
+            d /= 2;
+            r += 1;
+        }
+        for a in [2u64, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37] {
+            let mut x = powmod(a, d, n);
+            if x == 1 || x == n - 1 {
+                continue;
+            }
+            let mut witness = true;
+            for _ in 0..r - 1 {
+                x = mulmod(x, x, n);
+                if x == n - 1 {
+                    witness = false;
+                    break;
+                }
+            }
+            assert!(!witness, "{a} witnesses that {n} is composite");
+        }
     }
 
     #[test]
