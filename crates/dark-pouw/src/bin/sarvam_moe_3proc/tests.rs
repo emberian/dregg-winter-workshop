@@ -399,3 +399,114 @@ fn split_field_dot_equals_the_i128_dot_at_extreme_values() {
         assert_eq!(moe::dot_q_split(&codes, &lut, &x, 22), want, "len {len}");
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// The comparison under the two-plane truncation (`lean/Hfhss/RnsCompare.lean`), on cleartext integers
+// ---------------------------------------------------------------------------------------------------------------
+
+use dark_nonlin::rns_trunc::{trunc_reference, PairMask, RnsTruncParams};
+
+/// The gate's read of a one-tick table on `[-2048, 2048)` at the integer `z`: bucket `(z + 2048) mod 4096`, offset 0
+/// (`RnsCompare.tabRead`).
+fn tab_read(t: &dark_nonlin::vec_spline3pc::VecSplineTable, z: i64) -> i64 {
+    fp_signed(t.eval_bucket_fp61((z + 2048).rem_euclid(4096) as usize, 0)) as i64
+}
+
+/// A pair mask whose remainder is `rho` (`r = 2^s q + rho`), from a word built so that `pair_mask` returns it.
+fn mask_with_rho(rho: i128, q: i128, prm: &RnsTruncParams) -> PairMask {
+    let (h, d) = (1i128 << (prm.shift - 1), 1i128 << prm.shift);
+    let m = dark_nonlin::rns_trunc::pair_mask((rho + h + d * q) as u128, prm);
+    assert_eq!(m.r, d * q + rho);
+    m
+}
+
+/// `greater` on cleartext integers as the two-plane gate computes it (`RnsCompare.greaterOut`): `y` is
+/// `trunc_reference(delta)` with the three masks (`trunc_rns`'s arithmetic, CRT lift included), the level-one tables
+/// are read at `y - j`, the sign table at `inner delta - j2`. `j = j2 = 0` is `spline_v2` (exact reads); `{0, 1}` the
+/// bit-dealt spline's one-tick shift.
+fn greater_model(tabs: &gates::CmpTables, delta: i64, masks: &[PairMask; 3], j: i64, j2: i64) -> i64 {
+    let prm = RnsTruncParams::deployed(gates::CMP_VB, gates::CMP_S);
+    let y = trunc_reference(delta as i128, masks, &prm) as i64;
+    let ge = tab_read(&tabs.level[0], y - j);
+    let inner = tab_read(&tabs.level[1], y - j);
+    ge + inner * tab_read(&tabs.sign[0], inner * delta - j2)
+}
+
+/// Every combination of extreme and middle remainders for the three pair masks (`rho in [-2^(s-1), 2^(s-1))`), with
+/// quotients spread over the mask range.
+fn extreme_masks() -> Vec<[PairMask; 3]> {
+    let prm = RnsTruncParams::deployed(gates::CMP_VB, gates::CMP_S);
+    let h = 1i128 << (gates::CMP_S - 1);
+    let rhos = [-h, -h + 1, -1, 0, h / 2, h - 1];
+    let qs = [0i128, 12_345, (1i128 << (119 - gates::CMP_S)) - 1];
+    let mut out = Vec::new();
+    for (i, &a) in rhos.iter().enumerate() {
+        for &b in &rhos {
+            for &c in &rhos {
+                out.push([mask_with_rho(a, qs[i % 3], &prm), mask_with_rho(b, qs[(i + 1) % 3], &prm), mask_with_rho(c, qs[(i + 2) % 3], &prm)]);
+            }
+        }
+    }
+    out
+}
+
+/// The odd `delta` the tests sweep: every one with `|delta| < 4100` (the middle band and both decisive edges) and
+/// the 2048 nearest each end of the domain `|delta| <= CMP_DELTA_MAX`.
+fn sweep_deltas() -> Vec<i64> {
+    let top = gates::CMP_DELTA_MAX - 1; // the largest odd value in the domain
+    let mut v: Vec<i64> = (-4099..=4099).filter(|d| d % 2 != 0).collect();
+    v.extend((0..2048).flat_map(|i| [top - 2 * i, -(top - 2 * i)]));
+    v
+}
+
+#[test]
+fn greater_is_exact_under_trunc_rns_at_every_rounding_extreme() {
+    let tabs = gates::CmpTables::new();
+    let masks = extreme_masks();
+    let mut seen_y_minus_round = std::collections::BTreeSet::new();
+    for &delta in &sweep_deltas() {
+        let want = (delta > 0) as i64;
+        for m in &masks {
+            for (j, j2) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                assert_eq!(greater_model(&tabs, delta, m, j, j2), want, "delta {delta}, shifts ({j}, {j2}), masks {m:?}");
+            }
+            let prm = RnsTruncParams::deployed(gates::CMP_VB, gates::CMP_S);
+            let y = trunc_reference(delta as i128, m, &prm) as i64;
+            seen_y_minus_round.insert(y - (delta + 256).div_euclid(512));
+        }
+    }
+    // the sweep reaches trunc_rns's whole error range, not only trunc_v's {0, 1} for odd delta
+    assert_eq!(seen_y_minus_round.into_iter().collect::<Vec<_>>(), vec![-2, -1, 0, 1, 2]);
+}
+
+/// The bit-dealt argument (`y - round(delta / 2^9) in {0, 1}`, middle band `|delta| <= 1792`) is false for the
+/// two-plane truncation: masks exist that put an odd `delta` outside both (`RnsCompare.old_error_set_fails`,
+/// `old_middle_bound_fails`). The decisions survive only because the sign table reaches `|delta| < 2048`.
+#[test]
+fn old_comparison_argument_fails_under_trunc_rns() {
+    let tabs = gates::CmpTables::new();
+    let prm = RnsTruncParams::deployed(gates::CMP_VB, gates::CMP_S);
+    let masks = extreme_masks();
+    let y_of = |delta: i64, m: &[PairMask; 3]| trunc_reference(delta as i128, m, &prm) as i64;
+    // y - round = -1 at delta = 1
+    assert!(masks.iter().any(|m| y_of(1, m) - (1 + 256i64).div_euclid(512) == -1));
+    // the middle band [-2, 1] is reached at delta = 2047 > 1792, and greater is still right there
+    let m = masks.iter().find(|m| y_of(2047, m) == 1).expect("a mask set puts delta = 2047 in the middle band");
+    assert_eq!(greater_model(&tabs, 2047, m, 0, 0), 1);
+}
+
+/// The margin is zero: a sign read one tick above its input (`j2 = -1`) gives the wrong answer at `delta = 2047`, and
+/// a level-one read two ticks below wraps at the bottom of the domain (`RnsCompare.greater_wrong_with_upward_shift`,
+/// `greater_wrong_with_two_tick_shift`). Any spline used by `greater` must read at `z` or `z - 1`.
+#[test]
+fn greater_rejects_reads_outside_z_and_z_minus_one() {
+    let tabs = gates::CmpTables::new();
+    let prm = RnsTruncParams::deployed(gates::CMP_VB, gates::CMP_S);
+    let masks = extreme_masks();
+    let y_of = |delta: i64, m: &[PairMask; 3]| trunc_reference(delta as i128, m, &prm) as i64;
+    let m = masks.iter().find(|m| y_of(2047, m) == 1).unwrap();
+    assert_eq!(greater_model(&tabs, 2047, m, 0, -1), 0, "an upward sign read stays right");
+    let bottom = -(gates::CMP_DELTA_MAX - 1);
+    let m = masks.iter().find(|m| y_of(bottom, m) == -2047).expect("a mask set reaches y = -2047");
+    assert_eq!(greater_model(&tabs, bottom, m, 2, 0), 1, "a two-tick read stays right");
+}
