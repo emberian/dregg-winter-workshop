@@ -524,7 +524,7 @@ mod tests {
         assert!((escape_log2(m as u64, b as u64, cut as u64) - best.log2()).abs() < 1e-9);
         // Without opened triples, corrupting every triple always escapes.
         assert_eq!(escape_log2(m as u64, b as u64, 0), 0.0);
-        // The production chunk needs five triples per bucket; four would leave about `2^-60`.
+        // The production chunk needs five triples per bucket; four would leave about `2^-51`.
         assert_eq!(bucket_size(CHUNK), 5);
         assert_eq!(chunk_bucket_size(), 5);
         assert!(escape_log2(CHUNK as u64, 4, 4) > -STAT);
@@ -601,6 +601,25 @@ mod tests {
         assert!(got.is_ok());
         let b = bucket_size(GATES) as u64;
         assert_eq!(gates, 2 * GATES as u64 + 2 * (MIN_BUCKETS as u64 * b + b));
+    }
+
+    /// A plain opening on the engine itself (the collaborative prover's preflight opens this
+    /// way, outside [`Checked`]) also compares views: custodian 1 forwarding a wrong component
+    /// makes it fail, where completing alone would hand party 0 the forwarded value.
+    #[test]
+    fn plain_openings_compare_views() {
+        let mut rng = XofRng::from_seed([63; 32]);
+        let mut engine = Replicated::new(&mut rng);
+        let xs: Vec<Shares<Fp>> = (0..8).map(|_| engine.coin_fp()).collect();
+        let honest = engine.reveal_fp_vec(&xs).unwrap();
+        let lie = Deviation::Open { index: engine.opens, party: 1, delta: 1 };
+        engine.deviation = Some(lie);
+        assert_eq!(engine.reveal_fp_vec(&xs), Err(Error::Deviation));
+        let mut engine = Replicated::new(&mut XofRng::from_seed([63; 32]));
+        let xs: Vec<Shares<Fp>> = (0..8).map(|_| engine.coin_fp()).collect();
+        engine.deviation = Some(Deviation::Open { index: 0, party: 1, delta: 1 });
+        let completed = open(&mut engine, &xs);
+        assert_ne!(completed, honest);
     }
 
     /// One `mul_fp_vec` call of `CHUNK + 1` products is verified as two chunks (three openings

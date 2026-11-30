@@ -185,6 +185,7 @@ impl Circuit for Replicated {
         z
     }
 }
+#[cfg(test)]
 pub(crate) fn open(w: Shares<u64>) -> u64 {
     w.0[0] ^ w.0[1] ^ w.0[2]
 }

@@ -348,6 +348,8 @@ enum Admit {
     WithoutSketch,
     #[cfg(test)]
     WithoutFirstMoment,
+    #[cfg(test)]
+    WithoutTotal,
 }
 
 fn evaluate_inner<C: Physical>(
@@ -404,6 +406,8 @@ fn evaluate_inner<C: Physical>(
         // The moments bind the support to the sealed word: `Σ x = qty`, `Σ k x_k = qty index`.
         let total = field_value(c, moment(parts, |_| Fp::ONE).0);
         let at = field_value(c, moment(parts, |k| Fp::new(k as u64)).0);
+        #[cfg(test)]
+        let total = if admit == Admit::WithoutTotal { qty } else { total };
         bad = c.or(bad, total.xor(qty));
         let mut weighted = W::default();
         for b in 0..7 {
@@ -1096,9 +1100,12 @@ mod tests {
     /// `cells` (plain values, re-shared and re-committed by the trader), next to an honest sell
     /// of 3 at tick 5.
     fn book_with_cells(cells: &[(usize, u64)], rng: &mut XofRng) -> [Custodian; 3] {
+        book_with_sealed(Order { buy: true, tick: 5, quantity: 4 }, cells, rng)
+    }
+    /// [`book_with_cells`] with `sealed` as slot 0's sealed order.
+    fn book_with_sealed(sealed: Order, cells: &[(usize, u64)], rng: &mut XofRng) -> [Custodian; 3] {
         let mut p: [Custodian; 3] = array::from_fn(|i| Custodian::new(i).unwrap());
-        let (mut m, mut packets, _) =
-            submit([7, 9], 0, Order { buy: true, tick: 5, quantity: 4 }, rng).unwrap();
+        let (mut m, mut packets, _) = submit([7, 9], 0, sealed, rng).unwrap();
         for k in 0..CELLS {
             let v = cells.iter().find(|c| c.0 == k).map_or(Fp::ZERO, |c| Fp::new(c.1));
             packets[2].cells[k] = v - packets[0].cells[k] - packets[1].cells[k];
@@ -1141,6 +1148,20 @@ mod tests {
         assert!(matches!(evaluate([7, 9], shifted.each_ref(), &mut rng), Err(Error::Admission)));
         let mut c = Replicated::new(&mut rng);
         assert!(evaluate_inner([7, 9], shifted.each_ref().map(Some), &mut c, Admit::WithoutFirstMoment).is_ok());
+    }
+    /// Tooth of the total: at index 0 (a sell at tick 0) the first moment is zero whatever the
+    /// cell holds, so only the total binds the quantity. The sealed sell of 4 carrying 3 lots is
+    /// refused, and admitted without the total check.
+    #[test]
+    fn the_total_alone_binds_a_sell_at_tick_zero() {
+        let mut rng = XofRng::from_seed([45; 32]);
+        let sell0 = Order { buy: false, tick: 0, quantity: 4 };
+        let honest = book_with_sealed(sell0, &[(0, 4)], &mut rng);
+        assert!(evaluate([7, 9], honest.each_ref(), &mut rng).is_ok());
+        let short = book_with_sealed(sell0, &[(0, 3)], &mut rng);
+        assert!(matches!(evaluate([7, 9], short.each_ref(), &mut rng), Err(Error::Admission)));
+        let mut c = Replicated::new(&mut rng);
+        assert!(evaluate_inner([7, 9], short.each_ref().map(Some), &mut c, Admit::WithoutTotal).is_ok());
     }
     /// The total binds the quantity: one-hot at the right tick with 3 or `p - 4` lots (the
     /// negated quantity) instead of 4, and the all-zero vector, are refused.
