@@ -69,10 +69,13 @@ Per KV head (`G` query heads, `T` cached keys, head dimension `D`):
    the proved score bound (section 3); no kink, no saturation.
    (`--shift C`: the max-free public-shift mode, `w = exp(min(z / 16 - c, 0))` on `[-(B + c), B - c]`; falsified for
    Qwen3.5, section 4.)
-5. Normalizer: the row sum is local and at least `exp(-margin)` by construction (the maximum's term); `1/S` from the
+5. Normalizer: the row sum is local and at least `exp(-margin)` by construction (the maximum's term); `1/S` (one
+   per query head, a scalar; the idea notes' "one scalar DPF" is this gate's role) from the
    verified Newton rsqrt of `dark_custodiand/ops.rs`, squared, under the public floor `S >= 2^-m` that
    `Shape::validate` checks against `exp(-margin)` (`m = 3` at 8k keys, the rsqrt's 18 fraction bits).
-6. Values `o' = w V`: `w` replicated (`G T`), local, one `auth3` of `G D`. Freivalds check 2.
+6. Values `o' = w V`: `w` replicated (`G T`: the exp weights come out of the spline as a 2-of-2 sharing, and the
+   product with the replicated `V` needs cross terms neither pair member holds), local, one `auth3` of `G D`.
+   Freivalds check 2.
 7. `o = o' / S`, verified truncations, a flush, then the opening with its MAC.
 
 ### 2.3 Gated-DeltaNet decode (`gdn.rs`)
@@ -86,6 +89,12 @@ whose range is unbounded), and
 * `u_j = E_j[0] S_0^T k_j + sum_{r<j} E_j[r] (k_r . k_j) delta_r`,
 * `o_j = E_j[0] S_0^T q_j + sum_{r<=j} E_j[r] (k_r . q_j) delta_r`,
 * at the chunk end `S_C = E_C[0] S_0 + K_c^T diag(w) Delta_c` (one truncation of the new state).
+
+Why not the per-token rank-1 form `u = S k`, `S' = alpha S + beta (v - alpha u) k^T` that the idea notes cost at
+`O(d_k + d_v)` per token: with a secret `alpha`, `alpha S` is a secret scalar times a secret matrix, and the outer
+product `(v - alpha u) k^T` of two secret vectors comes out of the local cross terms as an additive sharing of all
+`d_k d_v` entries; returning either to a form the next token can multiply against costs `d_k d_v` elements per token.
+Chunking pays that once per `C` tokens.
 
 Per token: `O(d_k + d_v + j)` elements; per chunk end: `O(d_k d_v)`. Every replicated product is Freivalds-checked;
 `alpha`, `beta` are verified splines (one table per head for `alpha`, 4,096 buckets on `[-128, 128)`, which holds the
