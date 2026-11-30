@@ -1,22 +1,22 @@
-//! The leaf-tier Ajtai product `A_2 s` of [`crate::commit::commit_fp`] as one int8 matrix product.
+//! The leaf-tier Ajtai product `A_2 s` of [`crate::commit::commit_fp`] as one small-integer matrix
+//! product, in two forms.
 //!
 //! For a rank-`SIS_RANK` matrix `A` of `cols` ring columns over `Z_p61[X] / (X^64 + 1)` and a short
-//! witness `s` (coefficients in `[-2^14, 2^14)`), coefficient `c` of row `r` of `A s` is
-//! `sum_(j, t) a_(r, j, c - t) s_(j, t)` with the negacyclic sign folded into `A`: an entry
-//! `-a` is stored as `p - a`. So `A s = A_T s` for the public `(SIS_RANK * 64) x (64 cols)` matrix
-//! `A_T` with entries in `[0, p)`. Every entry is split into eight unsigned bytes and every witness
-//! coefficient into two balanced signed bytes, and
+//! witness `s`, coefficient `c` of row `r` of `A s` is `sum_(j, t) a_(r, j, c - t) s_(j, t)` with the
+//! negacyclic sign folded into `A`: an entry `-a` is stored as `p - a`. So `A s = A_T s` for the
+//! public `(SIS_RANK * 64) x (64 cols)` matrix `A_T` with entries in `[0, p)`.
 //!
-//! `A s = sum_(pa < 8, ps < 2) 2^(8 pa + 8 ps) (A_T^(pa) s^(ps))  (mod p)`,
+//! * [`Int8Ajtai`] (`vpdpbusd`, `u8 x s8 -> i32`): `A_T` in eight unsigned byte planes, the witness
+//!   (`[-2^14, 2^14)`) in two balanced signed byte planes; `M = 6144`, two columns a slice:
+//!   `12,288` multiply-adds per witness coefficient.
+//! * [`Int16Ajtai`] (`vpdpwssd`, `s16 x s16 -> i32`): `A_T` in four balanced 16-bit digits, the
+//!   witness (the shipped limbs, `|s| <= 2^10`) in one plane; `M = 3072`, one column a slice:
+//!   `3,072` multiply-adds per coefficient, half the int8 form's instructions.
 //!
-//! one `u8 x s8 -> i32` GEMM with `M = SIS_RANK * 64 * 8 = 6144` rows, `K = 64 cols`, and `N = 2`
-//! columns per committed slice: `12,288` int8 multiply-adds per witness coefficient, against the
-//! NTT path's 64-point transform and `SIS_RANK` pointwise products of 61-bit residues.
-//!
-//! Kernels: a portable `i32` reference, AVX-512 VNNI (`vpdpbusd` on 512-bit registers) and AVX-VNNI
-//! (`vpdpbusd` on 256-bit registers), selected at run time. All three produce the same `i64`
-//! partial sums; [`Int8Ajtai::commit_slices`] reduces them mod `p` and returns the NTT
-//! representation, which `tests` check equals [`crate::commit::ajtai_mul`] bit for bit.
+//! Both reduce `sum_planes 2^(shift) C` mod p61 once, so the output is the p61 element the NTT path
+//! computes (`dsig-compress::bridge` is untouched). Kernels: a portable reference, AVX-512 VNNI
+//! and AVX-VNNI (256-bit), selected at run time; tests check every available kernel of both forms
+//! against [`crate::commit::ajtai_mul`] bit for bit.
 
 use dsig_field::fp::{Fp, P};
 use dsig_field::par;

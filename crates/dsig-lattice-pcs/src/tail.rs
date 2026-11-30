@@ -795,7 +795,7 @@ fn prove_inner<R: TailRing>(
                 let betas = jl_betas(tr, &projection);
                 let mut trace_elems = Vec::with_capacity(JL_COPIES);
                 // The forging prover leaves the identities out of its own lanes (see `JlForge`).
-                let (mut own_lanes, mut own_rhs) = (lanes.clone(), rhs.clone());
+                let (mut own_lanes, mut own_rhs) = if forged.is_some() { (lanes.clone(), rhs.clone()) } else { (Vec::new(), Vec::new()) };
                 for (t, beta) in betas.iter().enumerate() {
                     let l_jl = lane_of_functional::<R>(&pi.combine(beta));
                     let mut v = R::dot(&l_jl, &u);
@@ -1202,15 +1202,19 @@ mod tests {
             let tail = Tail::l2(folds);
             let inst = instance::<R>(n0, tail, 3, None);
             let plan = plan::<R>(n0, tail).unwrap();
-            let round = plan.iter().rposition(|r| r.jl_bound_sq.is_some()).expect("the tail has a projection");
-            let forged = run(&inst, tail, Some(JlForge { round, mode: JlForgeMode::ShiftProjection { shift: 1 } }));
-            assert_eq!(check(&inst, tail, &inst.rhs, &forged), Err(TailError::LinearLane));
-            // Each batch on its own: a trace element off by a trace-zero element in batch `copy`
-            // only, the other batches honest and folded. Only that batch's lane fold catches it.
-            for copy in 0..JL_COPIES {
-                let forged = run(&inst, tail, Some(JlForge { round, mode: JlForgeMode::TraceZeroOffset { copy } }));
-                assert_eq!(check(&inst, tail, &inst.rhs, &forged), Err(TailError::LinearLane), "batch {copy}");
+            let jl_rounds: Vec<usize> = (0..plan.len()).filter(|&r| plan[r].jl_bound_sq.is_some()).collect();
+            assert!(jl_rounds.len() >= 2, "the instance exercises more than one projected round");
+            for &round in &jl_rounds {
+                let forged = run(&inst, tail, Some(JlForge { round, mode: JlForgeMode::ShiftProjection { shift: 1 } }));
+                assert_eq!(check(&inst, tail, &inst.rhs, &forged), Err(TailError::LinearLane), "round {round}");
+                // Each batch on its own: a trace element off by a trace-zero element in batch `copy`
+                // only, the other batches honest and folded. Only that batch's lane fold catches it.
+                for copy in 0..JL_COPIES {
+                    let forged = run(&inst, tail, Some(JlForge { round, mode: JlForgeMode::TraceZeroOffset { copy } }));
+                    assert_eq!(check(&inst, tail, &inst.rhs, &forged), Err(TailError::LinearLane), "round {round} batch {copy}");
+                }
             }
+            let round = *jl_rounds.last().unwrap();
             // The same projection without the adjusted trace element fails the trace check.
             let honest = run(&inst, tail, None);
             let mut bad = honest.clone();

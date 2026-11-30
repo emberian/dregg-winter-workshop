@@ -88,6 +88,12 @@ every `2^13` k-quads and reduced mod p61 once. The output is the same p61 elemen
 `commit_fp` (`int8_commit_fp_matches_commit_fp`). Every kernel is checked against
 `ajtai_mul` bit for bit, including at the range ends.
 
+The int16 form (`Int16Ajtai`, `vpdpwssd`) puts the shipped limbs (`|s| <= 1024`) in one signed
+16-bit plane and `A_T` in four balanced 16-bit digits: 3,072 multiply-adds per coefficient at two
+per lane, half the int8 form's instructions. Its `i32` lanes are widened into `i64` every 24 pairs.
+Both forms emit coefficient form, which is what the next tier reads. The NTT path's output also
+goes through an inverse NTT there, and the bench charges it to the NTT side.
+
 ### Amdahl gate and CPU timings
 
 AMDAHL-TABLE
