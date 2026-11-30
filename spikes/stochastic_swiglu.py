@@ -205,7 +205,7 @@ def main():
         with open(a.json, "w") as f:
             json.dump(out, f, indent=1)
 
-    for name in a.estimators.split(","):
+    for name in [e for e in a.estimators.split(",") if e]:
         kind, k = parse_est(name)
         rec = {}
         gen = torch.Generator().manual_seed(11)
@@ -234,12 +234,15 @@ def main():
               f" | {time.time() - t0:.0f}s", flush=True)
         dump()
 
+    qual = [e for e in a.quality.split(",") if e]
+    if not qual:
+        return
     t0 = time.time()
     ref, ref_top1, ref_gens = evaluate(model, evalw, None, prompts, a.gen_tokens)
     ref.update(config="ref", seed=None, seconds=time.time() - t0)
     out["quality"].append(ref)
     print(f"     ref: ppl {ref['ppl']:.4f} | {ref['seconds']:.0f}s", flush=True)
-    for name in a.quality.split(","):
+    for name in qual:
         kind, k = parse_est(name)
         for seed in range(a.seeds):
             gen = torch.Generator().manual_seed(100 + seed)
