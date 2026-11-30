@@ -9,9 +9,16 @@ parameters (`OrderStmt.params`), the head's output as its input `d` and the prev
 outputs as its other inputs (zeros for the first order); and the tail's, with the tail's
 parameters, `d`, and the last order's outputs.
 
-This is the composition half of the batch's soundness. What each template's satisfaction means
-(the seal, ranges, fill bounds, eligibility at `d` and at the tick, the marginal ranking, and the
-tail's clearing conditions) is not proved here yet.
+`tailR_sound`: what a satisfying tail assignment means for interface values in range (both
+filled sums are the volume, `min(supply, demand)` is the volume, no slope at `d`, `d` is the first
+such tick, a positive volume exceeds the supply below the public tick). Its teeth are the Rust
+forged-clearing tests over the composed tape (`dark_fba::tests::residual_trust_forged_clearing_*`,
+`order_outputs_and_note_bits_bind`).
+
+Not proved yet: what an order template's satisfaction means (the seal, ranges, fill bounds, the
+owner key as the note XOR the packed fill word, eligibility at `d` and at the tick, the running
+sums and the marginal ranking, with its outputs in range), and the batch specification that it
+and `tailR_sound` fold to over `ChainOk`.
 -/
 
 namespace Dsig.DarkCoord.Fba
@@ -170,5 +177,110 @@ theorem batchTape_sound (s : FbaStmt) (hs : s.WF) (w : Nat → Fp61)
     rw [place_input _ _ _ (by simp only [hTP]; omega) (by simp only [hTP, List.length_cons, hOL]; omega) w]
     simp only [hTP, show tailNumParams + 1 + k - tailNumParams = k + 1 by omega, List.getD_cons_succ]
     rfl
+
+/-! ## 4. The tail -/
+
+theorem ofNat_inj_lt {a b : Nat} (ha : a < p61) (hb : b < p61) (h : Fp61.ofNat a = Fp61.ofNat b) :
+    a = b := by
+  have := congrArg Fp61.val h
+  rwa [ofNat_val_of_lt ha, ofNat_val_of_lt hb] at this
+
+theorem lt_p61_of_lt34 {a : Nat} (h : a < 2 ^ 34) : a < p61 := by
+  rw [p61_val]; have : (2 : Nat) ^ 34 = 17179869184 := rfl; omega
+
+/-- **What a satisfying tail assignment means**, for interface values in range: both filled sums
+    are the volume, `min(supply, demand)` is the volume, the strict demand is at most the supply
+    (no slope at `d`), `d` is the first tick whose strict supply reaches the demand (`d = 0` or the
+    strict supply is below the demand), and a positive volume exceeds the supply strictly below
+    the public tick. Wires: `0` volume, `1` the indicator `volume > 0`, `2` `d`, then filled
+    (sell, buy), demand, strict demand, supply, strict supply, earlier supply. -/
+theorem tailR_sound {w : Nat → Fp61} (h : evalR1csTape tailCircuit.tape w = true)
+    {vol vpos dv f0 f1 dem sd sup ss es : Nat}
+    (h0 : w 0 = Fp61.ofNat vol) (h1 : w 1 = Fp61.ofNat vpos) (h2 : w 2 = Fp61.ofNat dv)
+    (h3 : w 3 = Fp61.ofNat f0) (h4 : w 4 = Fp61.ofNat f1) (h5 : w 5 = Fp61.ofNat dem)
+    (h6 : w 6 = Fp61.ofNat sd) (h7 : w 7 = Fp61.ofNat sup) (h8 : w 8 = Fp61.ofNat ss)
+    (h9 : w 9 = Fp61.ofNat es)
+    (lvol : vol < 2 ^ 34) (ld : dv < 2 ^ 7) (l0 : f0 < 2 ^ 34) (l1 : f1 < 2 ^ 34)
+    (lde : dem < 2 ^ 34) (lsd : sd < 2 ^ 34) (lsu : sup < 2 ^ 34) (lss : ss < 2 ^ 34)
+    (les : es < 2 ^ 34) :
+    f0 = vol ∧ f1 = vol ∧ min sup dem = vol ∧ sd ≤ sup ∧ (dem ≤ ss → dv = 0) ∧
+      (vpos = 1 → es < vol) := by
+  have hF : Holds w tailB := holds_of_finish h
+  let pub := allocBases (tailNumParams + numInputs) TB.empty
+  let i := inW tailNumParams
+  let b1 := linEq (i 1) (R1csLin.wire 0) pub.2
+  let b2 := linEq (i 2) (R1csLin.wire 0) b1
+  let sLtD := ltBounded (i 5) (i 3) 34 b2
+  let minSD := selectVal sLtD.1 (i 5) (i 3) sLtD.2
+  let b3 := linEq minSD.1 (R1csLin.wire 0) minSD.2
+  let slope := ltBounded (i 5) (i 4) 34 b3
+  let b4 := linEq slope.1 R1csLin.zero slope.2
+  let prevLt := ltBounded (i 6) (i 3) 34 b4
+  let hasPrev := ltBounded R1csLin.zero (i 0) 7 prevLt.2
+  let b5 := eqZero (notBit prevLt.1) hasPrev.1 hasPrev.2
+  let erOk := ltBounded (i 7) (R1csLin.wire 0) 34 b5
+  have hEq : tailB = eqZero (R1csLin.wire 1) (linSub erOk.1 R1csLin.one) erOk.2 := rfl
+  rw [hEq] at hF
+  have hEr : Holds w erOk.2 := Holds.of_keeps (keeps_eqZero _ _ _) hF
+  have hB5 : Holds w b5 := Holds.of_keeps (keeps_ltBounded _ _ _ _) hEr
+  have hHP : Holds w hasPrev.2 := Holds.of_keeps (keeps_eqZero _ _ _) hB5
+  have hPL : Holds w prevLt.2 := Holds.of_keeps (keeps_ltBounded _ _ _ _) hHP
+  have hB4 : Holds w b4 := Holds.of_keeps (keeps_ltBounded _ _ _ _) hPL
+  have hSl : Holds w slope.2 := Holds.of_keeps (keeps_linEq _ _ _) hB4
+  have hB3 : Holds w b3 := Holds.of_keeps (keeps_ltBounded _ _ _ _) hSl
+  have hMS : Holds w minSD.2 := Holds.of_keeps (keeps_linEq _ _ _) hB3
+  have hSD : Holds w sLtD.2 := Holds.of_keeps (keeps_selectVal _ _ _ _) hMS
+  have hB2 : Holds w b2 := Holds.of_keeps (keeps_ltBounded _ _ _ _) hSD
+  have hB1 : Holds w b1 := Holds.of_keeps (keeps_linEq _ _ _) hB2
+  have ev : ∀ k, evalR1csLin (i k) w = w (tailNumParams + k) := fun k => evalR1csLin_wire _ w
+  have ev0 : evalR1csLin (R1csLin.wire 0) w = Fp61.ofNat vol := by rw [evalR1csLin_wire, h0]
+  have hp := lt_p61_of_lt34 lvol
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+  · have e := linEq_sound hB1
+    rw [ev, ev0] at e
+    exact ofNat_inj_lt (lt_p61_of_lt34 l0) hp (h3 ▸ e)
+  · have e := linEq_sound hB2
+    rw [ev, ev0] at e
+    exact ofNat_inj_lt (lt_p61_of_lt34 l1) hp (h4 ▸ e)
+  · have s := ltBounded_sound hSD (by decide) (by rw [ev]; exact h7) (by rw [ev]; exact h5) lsu lde
+    have e := linEq_sound hB3
+    rw [selectVal_sound hMS s.1, ev, ev, ev0] at e
+    by_cases hlt : sup < dem
+    · rw [s.2.mpr hlt] at e
+      simp only [ite_true] at e
+      rw [Nat.min_eq_left (Nat.le_of_lt hlt)]
+      exact ofNat_inj_lt (lt_p61_of_lt34 lsu) hp (h7 ▸ e)
+    · have hn : ¬ evalR1csLin sLtD.1 w = Fp61.ofNat 1 := fun hh => hlt (s.2.mp hh)
+      simp only [hn, ite_false] at e
+      rw [Nat.min_eq_right (by omega)]
+      exact ofNat_inj_lt (lt_p61_of_lt34 lde) hp (h5 ▸ e)
+  · have s := ltBounded_sound hSl (by decide) (by rw [ev]; exact h7) (by rw [ev]; exact h6) lsu lsd
+    have e := linEq_sound hB4
+    rw [evalR1csLin_zero] at e
+    have : ¬ sup < sd := fun hh => absurd ((s.2.mpr hh).symm.trans e) (by decide)
+    omega
+  · intro hle
+    have s := ltBounded_sound hPL (by decide) (by rw [ev]; exact h8) (by rw [ev]; exact h5) lss lde
+    have t := ltBounded_sound hHP (by decide) (by rw [evalR1csLin_zero]) (by rw [ev]; exact h2)
+      (by decide) ld
+    have nb := notBit_sound s.1
+    rcases eqZero_sound hB5 with e | e
+    · -- `previous = 0`: the strict supply is below the demand.
+      have hpz : evalR1csLin prevLt.1 w = Fp61.ofNat 1 := by
+        rcases s.1 with hz | ho
+        · exact absurd (nb.2.mpr hz) (by rw [e]; decide)
+        · exact ho
+      exact absurd (s.2.mp hpz) (by omega)
+    · have : ¬ 0 < dv := fun hh => absurd ((t.2.mpr hh).symm.trans e) (by decide)
+      omega
+  · intro hv
+    have s := ltBounded_sound hEr (by decide) (by rw [ev]; exact h9) ev0 les lvol
+    rcases eqZero_sound hF with e | e
+    · rw [evalR1csLin_wire, h1, hv] at e; exact absurd e (by decide)
+    · rw [evalR1csLin_linSub, evalR1csLin_one] at e
+      have e' : evalR1csLin erOk.1 w = Fp61.ofNat 1 := by
+        rw [show Fp61.ofNat 0 = (CommRingOps.zero : Fp61) from rfl] at e
+        exact LawfulCommRing.eq_of_sub_eq_zero e
+      exact s.2.mp e'
 
 end Dsig.DarkCoord.Fba
