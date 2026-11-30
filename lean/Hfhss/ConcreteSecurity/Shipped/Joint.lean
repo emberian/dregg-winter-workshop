@@ -22,7 +22,7 @@ def pt6n2560Joint.weights : List Nat := [1, 12, 51, 88, 51, 12, 1]
 
 theorem pt6n2560Joint.view : Views.ViewOK pt6n2560Joint.params pt6n2560Joint.weights 3 := by decide
 
-def pt6n2560Joint.classical.blocks : List Block :=
+def pt6n2560Joint.classical.blocks0 : List Block :=
   [mkBlock pt6n2560Joint.weights 0 2559 476 [],
    mkBlock pt6n2560Joint.weights 2 2557 476 [],
    mkBlock pt6n2560Joint.weights 4 2555 476 [],
@@ -32,8 +32,10 @@ def pt6n2560Joint.classical.blocks : List Block :=
    mkBlock pt6n2560Joint.weights 12 2547 476 [],
    mkBlock pt6n2560Joint.weights 14 2545 476 [],
    mkBlock pt6n2560Joint.weights 16 2543 476 [],
-   mkBlock pt6n2560Joint.weights 18 2541 476 [],
-   mkBlock pt6n2560Joint.weights 20 2539 476 [],
+   mkBlock pt6n2560Joint.weights 18 2541 476 []]
+
+def pt6n2560Joint.classical.blocks1 : List Block :=
+  [mkBlock pt6n2560Joint.weights 20 2539 476 [],
    mkBlock pt6n2560Joint.weights 22 2537 476 [],
    mkBlock pt6n2560Joint.weights 24 2535 476 [],
    mkBlock pt6n2560Joint.weights 26 2533 476 [44],
@@ -42,8 +44,10 @@ def pt6n2560Joint.classical.blocks : List Block :=
    mkBlock pt6n2560Joint.weights 32 2527 476 [55],
    mkBlock pt6n2560Joint.weights 34 2525 476 [58],
    mkBlock pt6n2560Joint.weights 36 2523 476 [61],
-   mkBlock pt6n2560Joint.weights 38 2521 476 [64],
-   mkBlock pt6n2560Joint.weights 40 2519 476 [68],
+   mkBlock pt6n2560Joint.weights 38 2521 476 [64]]
+
+def pt6n2560Joint.classical.blocks2 : List Block :=
+  [mkBlock pt6n2560Joint.weights 40 2519 476 [68],
    mkBlock pt6n2560Joint.weights 42 2517 476 [71],
    mkBlock pt6n2560Joint.weights 44 2515 476 [75],
    mkBlock pt6n2560Joint.weights 46 2513 476 [78],
@@ -52,8 +56,10 @@ def pt6n2560Joint.classical.blocks : List Block :=
    mkBlock pt6n2560Joint.weights 52 2507 476 [87],
    mkBlock pt6n2560Joint.weights 54 2505 476 [91],
    mkBlock pt6n2560Joint.weights 56 2503 476 [94],
-   mkBlock pt6n2560Joint.weights 58 2501 476 [98],
-   mkBlock pt6n2560Joint.weights 60 2499 476 [101],
+   mkBlock pt6n2560Joint.weights 58 2501 476 [98]]
+
+def pt6n2560Joint.classical.blocks3 : List Block :=
+  [mkBlock pt6n2560Joint.weights 60 2499 476 [101],
    mkBlock pt6n2560Joint.weights 62 2497 476 [104],
    mkBlock pt6n2560Joint.weights 64 2495 476 [108],
    mkBlock pt6n2560Joint.weights 66 2493 476 [111],
@@ -62,45 +68,91 @@ def pt6n2560Joint.classical.blocks : List Block :=
    mkBlock pt6n2560Joint.weights 72 2487 476 [121],
    mkBlock pt6n2560Joint.weights 74 2485 476 [124],
    mkBlock pt6n2560Joint.weights 76 2483 476 [128],
-   mkBlock pt6n2560Joint.weights 78 2481 476 [131],
-   mkBlock pt6n2560Joint.weights 80 2479 476 [134],
+   mkBlock pt6n2560Joint.weights 78 2481 476 [131]]
+
+def pt6n2560Joint.classical.blocks4 : List Block :=
+  [mkBlock pt6n2560Joint.weights 80 2479 476 [134],
    mkBlock pt6n2560Joint.weights 82 2477 476 [137],
    mkBlock pt6n2560Joint.weights 84 2475 476 [141],
    mkBlock pt6n2560Joint.weights 86 2473 476 [144],
    mkBlock pt6n2560Joint.weights 88 2471 476 [147],
    mkBlock pt6n2560Joint.weights 90 2469 476 [151],
-   mkBlock pt6n2560Joint.weights 92 2467 476 [153],
-   mkBlock pt6n2560Joint.weights 94 2465 476 [153],
-   mkBlock pt6n2560Joint.weights 96 2463 476 [153],
-   mkBlock pt6n2560Joint.weights 98 2461 476 [153],
-   mkBlock pt6n2560Joint.weights 100 2459 476 [153],
-   mkBlock pt6n2560Joint.weights 102 2457 476 [153],
-   mkBlock pt6n2560Joint.weights 104 2455 476 [153],
-   mkBlock pt6n2560Joint.weights 106 2453 476 [153],
-   mkBlock pt6n2560Joint.weights 108 2451 476 [153],
-   mkBlock pt6n2560Joint.weights 110 2449 476 [153],
-   mkBlock pt6n2560Joint.weights 112 2447 476 [153],
-   mkBlock pt6n2560Joint.weights 114 2445 476 [153],
-   mkBlock pt6n2560Joint.weights 116 2443 476 [153],
-   mkBlock pt6n2560Joint.weights 118 2441 476 [153],
-   mkBlock pt6n2560Joint.weights 120 2439 476 [153],
-   mkBlock pt6n2560Joint.weights 122 2437 476 [153],
-   mkBlock pt6n2560Joint.weights 124 2435 476 [153],
-   mkBlock pt6n2560Joint.weights 126 2433 476 [153],
-   mkBlock pt6n2560Joint.weights 128 2425 476 [153],
-   mkBlock pt6n2560Joint.weights 136 2417 476 [153],
-   mkBlock pt6n2560Joint.weights 144 2409 476 [153],
-   mkBlock pt6n2560Joint.weights 152 2401 476 [153],
-   mkBlock pt6n2560Joint.weights 160 2393 476 [153],
-   mkBlock pt6n2560Joint.weights 168 2390 476 [153],
-   mkBlock pt6n2560Joint.weights 171 0 50 [35, 76, 153]]
+   mkBlock pt6n2560Joint.weights 92 2467 476 [154],
+   mkBlock pt6n2560Joint.weights 94 2465 476 [154],
+   mkBlock pt6n2560Joint.weights 96 2463 476 [154],
+   mkBlock pt6n2560Joint.weights 98 2461 476 [154]]
+
+def pt6n2560Joint.classical.blocks5 : List Block :=
+  [mkBlock pt6n2560Joint.weights 100 2459 476 [154],
+   mkBlock pt6n2560Joint.weights 102 2457 476 [154],
+   mkBlock pt6n2560Joint.weights 104 2455 476 [154],
+   mkBlock pt6n2560Joint.weights 106 2453 476 [154],
+   mkBlock pt6n2560Joint.weights 108 2451 476 [154],
+   mkBlock pt6n2560Joint.weights 110 2449 476 [154],
+   mkBlock pt6n2560Joint.weights 112 2447 476 [154],
+   mkBlock pt6n2560Joint.weights 114 2445 476 [154],
+   mkBlock pt6n2560Joint.weights 116 2443 476 [154],
+   mkBlock pt6n2560Joint.weights 118 2441 476 [154]]
+
+def pt6n2560Joint.classical.blocks6 : List Block :=
+  [mkBlock pt6n2560Joint.weights 120 2439 476 [154],
+   mkBlock pt6n2560Joint.weights 122 2437 476 [154],
+   mkBlock pt6n2560Joint.weights 124 2435 476 [154],
+   mkBlock pt6n2560Joint.weights 126 2433 476 [154],
+   mkBlock pt6n2560Joint.weights 128 2425 476 [154],
+   mkBlock pt6n2560Joint.weights 136 2417 476 [154],
+   mkBlock pt6n2560Joint.weights 144 2409 476 [154],
+   mkBlock pt6n2560Joint.weights 152 2401 476 [154],
+   mkBlock pt6n2560Joint.weights 160 2393 476 [154],
+   mkBlock pt6n2560Joint.weights 168 2390 476 [154]]
+
+def pt6n2560Joint.classical.blocks7 : List Block :=
+  [mkBlock pt6n2560Joint.weights 171 0 50 [35, 36, 78, 154]]
+
+def pt6n2560Joint.classical.blocks : List Block :=
+  pt6n2560Joint.classical.blocks0 ++ (pt6n2560Joint.classical.blocks1 ++ (pt6n2560Joint.classical.blocks2 ++ (pt6n2560Joint.classical.blocks3 ++ (pt6n2560Joint.classical.blocks4 ++ (pt6n2560Joint.classical.blocks5 ++ (pt6n2560Joint.classical.blocks6 ++ (pt6n2560Joint.classical.blocks7)))))))
+
+theorem pt6n2560Joint.classical.hyb0 :
+    hybridChunkOK pt6n2560Joint.params spikeClassical 0 756 5 pt6n2560Joint.weights 518 2390 476 pt6n2560Joint.classical.blocks0 = true := by decide +kernel
+
+theorem pt6n2560Joint.classical.hyb1 :
+    hybridChunkOK pt6n2560Joint.params spikeClassical 0 756 5 pt6n2560Joint.weights 518 2390 476 pt6n2560Joint.classical.blocks1 = true := by decide +kernel
+
+theorem pt6n2560Joint.classical.hyb2 :
+    hybridChunkOK pt6n2560Joint.params spikeClassical 0 756 5 pt6n2560Joint.weights 518 2390 476 pt6n2560Joint.classical.blocks2 = true := by decide +kernel
+
+theorem pt6n2560Joint.classical.hyb3 :
+    hybridChunkOK pt6n2560Joint.params spikeClassical 0 756 5 pt6n2560Joint.weights 518 2390 476 pt6n2560Joint.classical.blocks3 = true := by decide +kernel
+
+theorem pt6n2560Joint.classical.hyb4 :
+    hybridChunkOK pt6n2560Joint.params spikeClassical 0 756 5 pt6n2560Joint.weights 518 2390 476 pt6n2560Joint.classical.blocks4 = true := by decide +kernel
+
+theorem pt6n2560Joint.classical.hyb5 :
+    hybridChunkOK pt6n2560Joint.params spikeClassical 0 756 5 pt6n2560Joint.weights 518 2390 476 pt6n2560Joint.classical.blocks5 = true := by decide +kernel
+
+theorem pt6n2560Joint.classical.hyb6 :
+    hybridChunkOK pt6n2560Joint.params spikeClassical 0 756 5 pt6n2560Joint.weights 518 2390 476 pt6n2560Joint.classical.blocks6 = true := by decide +kernel
+
+theorem pt6n2560Joint.classical.hyb7 :
+    hybridChunkOK pt6n2560Joint.params spikeClassical 0 756 5 pt6n2560Joint.weights 518 2390 476 pt6n2560Joint.classical.blocks7 = true := by decide +kernel
+
+theorem pt6n2560Joint.classical.hybPre :
+    hybridPreOK pt6n2560Joint.params spikeClassical 756 5 pt6n2560Joint.weights 518 2390 476 pt6n2560Joint.classical.blocks = true := by decide +kernel
 
 /-- `pt6n2560Joint`, classical: primal `β ≥ 527` (153.9 bits), dual `≥ 153.3`, hybrid `≥ 151.2` bits. -/
 theorem pt6n2560Joint.classical :
     RowBound pt6n2560Joint.params spikeClassical pt6n2560Joint.weights 527 (1533, 10) (756, 5) :=
-  rowBound_of_checks (βd := 525) (βh := 518) (nr0 := 2390) (β0 := 476)
+  rowBound_of_parts (βd := 525) (βh := 518) (nr0 := 2390) (β0 := 476)
     (blocks := pt6n2560Joint.classical.blocks) (by decide) (by decide +kernel) (by decide) (by decide)
-    (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) (by exact pt6n2560Joint.classical.hybPre)
+    (by exact (hybridChunkOK_append (a := pt6n2560Joint.classical.blocks0) (b := pt6n2560Joint.classical.blocks1 ++ (pt6n2560Joint.classical.blocks2 ++ (pt6n2560Joint.classical.blocks3 ++ (pt6n2560Joint.classical.blocks4 ++ (pt6n2560Joint.classical.blocks5 ++ (pt6n2560Joint.classical.blocks6 ++ (pt6n2560Joint.classical.blocks7)))))))
+      pt6n2560Joint.classical.hyb0 (hybridChunkOK_append (a := pt6n2560Joint.classical.blocks1) (b := pt6n2560Joint.classical.blocks2 ++ (pt6n2560Joint.classical.blocks3 ++ (pt6n2560Joint.classical.blocks4 ++ (pt6n2560Joint.classical.blocks5 ++ (pt6n2560Joint.classical.blocks6 ++ (pt6n2560Joint.classical.blocks7))))))
+      pt6n2560Joint.classical.hyb1 (hybridChunkOK_append (a := pt6n2560Joint.classical.blocks2) (b := pt6n2560Joint.classical.blocks3 ++ (pt6n2560Joint.classical.blocks4 ++ (pt6n2560Joint.classical.blocks5 ++ (pt6n2560Joint.classical.blocks6 ++ (pt6n2560Joint.classical.blocks7)))))
+      pt6n2560Joint.classical.hyb2 (hybridChunkOK_append (a := pt6n2560Joint.classical.blocks3) (b := pt6n2560Joint.classical.blocks4 ++ (pt6n2560Joint.classical.blocks5 ++ (pt6n2560Joint.classical.blocks6 ++ (pt6n2560Joint.classical.blocks7))))
+      pt6n2560Joint.classical.hyb3 (hybridChunkOK_append (a := pt6n2560Joint.classical.blocks4) (b := pt6n2560Joint.classical.blocks5 ++ (pt6n2560Joint.classical.blocks6 ++ (pt6n2560Joint.classical.blocks7)))
+      pt6n2560Joint.classical.hyb4 (hybridChunkOK_append (a := pt6n2560Joint.classical.blocks5) (b := pt6n2560Joint.classical.blocks6 ++ (pt6n2560Joint.classical.blocks7))
+      pt6n2560Joint.classical.hyb5 (hybridChunkOK_append (a := pt6n2560Joint.classical.blocks6) (b := pt6n2560Joint.classical.blocks7)
+      pt6n2560Joint.classical.hyb6 pt6n2560Joint.classical.hyb7))))))))
 
 /-- The dual check does not pass at `153.4` bits. -/
 theorem pt6n2560Joint.classical.dual_check_fails_above :
@@ -110,7 +162,7 @@ theorem pt6n2560Joint.classical.dual_check_fails_above :
 theorem pt6n2560Joint.primalAttained : PrimalAttainedAt pt6n2560Joint.params spikeClassical 2336 527 :=
   primalAttainedAt_of_witness (by decide) 2336 527 (by decide) (by decide +kernel)
 
-def pt6n2560Joint.quantum.blocks : List Block :=
+def pt6n2560Joint.quantum.blocks0 : List Block :=
   [mkBlock pt6n2560Joint.weights 0 2559 482 [],
    mkBlock pt6n2560Joint.weights 2 2557 482 [],
    mkBlock pt6n2560Joint.weights 4 2555 482 [],
@@ -120,8 +172,10 @@ def pt6n2560Joint.quantum.blocks : List Block :=
    mkBlock pt6n2560Joint.weights 12 2547 482 [],
    mkBlock pt6n2560Joint.weights 14 2545 482 [],
    mkBlock pt6n2560Joint.weights 16 2543 482 [],
-   mkBlock pt6n2560Joint.weights 18 2541 482 [],
-   mkBlock pt6n2560Joint.weights 20 2539 482 [],
+   mkBlock pt6n2560Joint.weights 18 2541 482 []]
+
+def pt6n2560Joint.quantum.blocks1 : List Block :=
+  [mkBlock pt6n2560Joint.weights 20 2539 482 [],
    mkBlock pt6n2560Joint.weights 22 2537 482 [],
    mkBlock pt6n2560Joint.weights 24 2535 482 [],
    mkBlock pt6n2560Joint.weights 26 2533 482 [],
@@ -130,8 +184,10 @@ def pt6n2560Joint.quantum.blocks : List Block :=
    mkBlock pt6n2560Joint.weights 32 2527 482 [],
    mkBlock pt6n2560Joint.weights 34 2525 482 [],
    mkBlock pt6n2560Joint.weights 36 2523 482 [],
-   mkBlock pt6n2560Joint.weights 38 2521 482 [],
-   mkBlock pt6n2560Joint.weights 40 2519 482 [],
+   mkBlock pt6n2560Joint.weights 38 2521 482 []]
+
+def pt6n2560Joint.quantum.blocks2 : List Block :=
+  [mkBlock pt6n2560Joint.weights 40 2519 482 [],
    mkBlock pt6n2560Joint.weights 42 2517 482 [],
    mkBlock pt6n2560Joint.weights 44 2515 482 [],
    mkBlock pt6n2560Joint.weights 46 2513 482 [81],
@@ -140,8 +196,10 @@ def pt6n2560Joint.quantum.blocks : List Block :=
    mkBlock pt6n2560Joint.weights 52 2507 482 [91],
    mkBlock pt6n2560Joint.weights 54 2505 482 [95],
    mkBlock pt6n2560Joint.weights 56 2503 482 [98],
-   mkBlock pt6n2560Joint.weights 58 2501 482 [101],
-   mkBlock pt6n2560Joint.weights 60 2499 482 [104],
+   mkBlock pt6n2560Joint.weights 58 2501 482 [101]]
+
+def pt6n2560Joint.quantum.blocks3 : List Block :=
+  [mkBlock pt6n2560Joint.weights 60 2499 482 [104],
    mkBlock pt6n2560Joint.weights 62 2497 482 [108],
    mkBlock pt6n2560Joint.weights 64 2495 482 [111],
    mkBlock pt6n2560Joint.weights 66 2493 482 [115],
@@ -150,8 +208,10 @@ def pt6n2560Joint.quantum.blocks : List Block :=
    mkBlock pt6n2560Joint.weights 72 2487 482 [125, 128],
    mkBlock pt6n2560Joint.weights 74 2485 482 [128, 131],
    mkBlock pt6n2560Joint.weights 76 2483 482 [131, 135],
-   mkBlock pt6n2560Joint.weights 78 2481 482 [134, 139],
-   mkBlock pt6n2560Joint.weights 80 2479 482 [138, 143],
+   mkBlock pt6n2560Joint.weights 78 2481 482 [134, 139]]
+
+def pt6n2560Joint.quantum.blocks4 : List Block :=
+  [mkBlock pt6n2560Joint.weights 80 2479 482 [138, 143],
    mkBlock pt6n2560Joint.weights 82 2477 482 [141, 146],
    mkBlock pt6n2560Joint.weights 84 2475 482 [145, 150],
    mkBlock pt6n2560Joint.weights 86 2473 482 [148, 153],
@@ -160,8 +220,10 @@ def pt6n2560Joint.quantum.blocks : List Block :=
    mkBlock pt6n2560Joint.weights 92 2467 482 [158, 163],
    mkBlock pt6n2560Joint.weights 94 2465 482 [161, 167],
    mkBlock pt6n2560Joint.weights 96 2463 482 [165, 170],
-   mkBlock pt6n2560Joint.weights 98 2461 482 [168, 176],
-   mkBlock pt6n2560Joint.weights 100 2459 482 [171, 177],
+   mkBlock pt6n2560Joint.weights 98 2461 482 [168, 176]]
+
+def pt6n2560Joint.quantum.blocks5 : List Block :=
+  [mkBlock pt6n2560Joint.weights 100 2459 482 [171, 177],
    mkBlock pt6n2560Joint.weights 102 2457 482 [175, 179],
    mkBlock pt6n2560Joint.weights 104 2455 482 [178, 184],
    mkBlock pt6n2560Joint.weights 106 2453 482 [182, 183],
@@ -170,8 +232,10 @@ def pt6n2560Joint.quantum.blocks : List Block :=
    mkBlock pt6n2560Joint.weights 112 2447 482 [191],
    mkBlock pt6n2560Joint.weights 114 2445 482 [195],
    mkBlock pt6n2560Joint.weights 116 2443 482 [198],
-   mkBlock pt6n2560Joint.weights 118 2441 482 [201],
-   mkBlock pt6n2560Joint.weights 120 2439 482 [205],
+   mkBlock pt6n2560Joint.weights 118 2441 482 [201]]
+
+def pt6n2560Joint.quantum.blocks6 : List Block :=
+  [mkBlock pt6n2560Joint.weights 120 2439 482 [205],
    mkBlock pt6n2560Joint.weights 122 2437 482 [208],
    mkBlock pt6n2560Joint.weights 124 2435 482 [212],
    mkBlock pt6n2560Joint.weights 126 2433 482 [215],
@@ -181,12 +245,46 @@ def pt6n2560Joint.quantum.blocks : List Block :=
    mkBlock pt6n2560Joint.weights 152 2407 482 [258],
    mkBlock pt6n2560Joint.weights 154 0 50 [33, 39, 41, 47, 49, 55, 57, 63, 65, 71, 73, 79, 81, 87, 89, 95, 97, 103, 105, 111, 113, 119, 121, 127, 129, 135, 137, 143, 145, 151, 153, 159, 161, 167, 169, 175, 177, 183, 185, 191, 193, 199, 201, 207, 209, 215, 217, 223, 225, 231, 233, 239, 241, 247, 249, 255, 257, 263, 265, 271, 272]]
 
+def pt6n2560Joint.quantum.blocks : List Block :=
+  pt6n2560Joint.quantum.blocks0 ++ (pt6n2560Joint.quantum.blocks1 ++ (pt6n2560Joint.quantum.blocks2 ++ (pt6n2560Joint.quantum.blocks3 ++ (pt6n2560Joint.quantum.blocks4 ++ (pt6n2560Joint.quantum.blocks5 ++ (pt6n2560Joint.quantum.blocks6))))))
+
+theorem pt6n2560Joint.quantum.hyb0 :
+    hybridChunkOK pt6n2560Joint.params spikeQuantum 0 1357 10 pt6n2560Joint.weights 513 2407 482 pt6n2560Joint.quantum.blocks0 = true := by decide +kernel
+
+theorem pt6n2560Joint.quantum.hyb1 :
+    hybridChunkOK pt6n2560Joint.params spikeQuantum 0 1357 10 pt6n2560Joint.weights 513 2407 482 pt6n2560Joint.quantum.blocks1 = true := by decide +kernel
+
+theorem pt6n2560Joint.quantum.hyb2 :
+    hybridChunkOK pt6n2560Joint.params spikeQuantum 0 1357 10 pt6n2560Joint.weights 513 2407 482 pt6n2560Joint.quantum.blocks2 = true := by decide +kernel
+
+theorem pt6n2560Joint.quantum.hyb3 :
+    hybridChunkOK pt6n2560Joint.params spikeQuantum 0 1357 10 pt6n2560Joint.weights 513 2407 482 pt6n2560Joint.quantum.blocks3 = true := by decide +kernel
+
+theorem pt6n2560Joint.quantum.hyb4 :
+    hybridChunkOK pt6n2560Joint.params spikeQuantum 0 1357 10 pt6n2560Joint.weights 513 2407 482 pt6n2560Joint.quantum.blocks4 = true := by decide +kernel
+
+theorem pt6n2560Joint.quantum.hyb5 :
+    hybridChunkOK pt6n2560Joint.params spikeQuantum 0 1357 10 pt6n2560Joint.weights 513 2407 482 pt6n2560Joint.quantum.blocks5 = true := by decide +kernel
+
+theorem pt6n2560Joint.quantum.hyb6 :
+    hybridChunkOK pt6n2560Joint.params spikeQuantum 0 1357 10 pt6n2560Joint.weights 513 2407 482 pt6n2560Joint.quantum.blocks6 = true := by decide +kernel
+
+theorem pt6n2560Joint.quantum.hybPre :
+    hybridPreOK pt6n2560Joint.params spikeQuantum 1357 10 pt6n2560Joint.weights 513 2407 482 pt6n2560Joint.quantum.blocks = true := by decide +kernel
+
 /-- `pt6n2560Joint`, quantum: primal `β ≥ 527` (139.7 bits), dual `≥ 139.1`, hybrid `≥ 135.7` bits. -/
 theorem pt6n2560Joint.quantum :
     RowBound pt6n2560Joint.params spikeQuantum pt6n2560Joint.weights 527 (1391, 10) (1357, 10) :=
-  rowBound_of_checks (βd := 525) (βh := 513) (nr0 := 2407) (β0 := 482)
+  rowBound_of_parts (βd := 525) (βh := 513) (nr0 := 2407) (β0 := 482)
     (blocks := pt6n2560Joint.quantum.blocks) (by decide) (by decide +kernel) (by decide) (by decide)
-    (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) (by exact pt6n2560Joint.quantum.hybPre)
+    (by exact (hybridChunkOK_append (a := pt6n2560Joint.quantum.blocks0) (b := pt6n2560Joint.quantum.blocks1 ++ (pt6n2560Joint.quantum.blocks2 ++ (pt6n2560Joint.quantum.blocks3 ++ (pt6n2560Joint.quantum.blocks4 ++ (pt6n2560Joint.quantum.blocks5 ++ (pt6n2560Joint.quantum.blocks6))))))
+      pt6n2560Joint.quantum.hyb0 (hybridChunkOK_append (a := pt6n2560Joint.quantum.blocks1) (b := pt6n2560Joint.quantum.blocks2 ++ (pt6n2560Joint.quantum.blocks3 ++ (pt6n2560Joint.quantum.blocks4 ++ (pt6n2560Joint.quantum.blocks5 ++ (pt6n2560Joint.quantum.blocks6)))))
+      pt6n2560Joint.quantum.hyb1 (hybridChunkOK_append (a := pt6n2560Joint.quantum.blocks2) (b := pt6n2560Joint.quantum.blocks3 ++ (pt6n2560Joint.quantum.blocks4 ++ (pt6n2560Joint.quantum.blocks5 ++ (pt6n2560Joint.quantum.blocks6))))
+      pt6n2560Joint.quantum.hyb2 (hybridChunkOK_append (a := pt6n2560Joint.quantum.blocks3) (b := pt6n2560Joint.quantum.blocks4 ++ (pt6n2560Joint.quantum.blocks5 ++ (pt6n2560Joint.quantum.blocks6)))
+      pt6n2560Joint.quantum.hyb3 (hybridChunkOK_append (a := pt6n2560Joint.quantum.blocks4) (b := pt6n2560Joint.quantum.blocks5 ++ (pt6n2560Joint.quantum.blocks6))
+      pt6n2560Joint.quantum.hyb4 (hybridChunkOK_append (a := pt6n2560Joint.quantum.blocks5) (b := pt6n2560Joint.quantum.blocks6)
+      pt6n2560Joint.quantum.hyb5 pt6n2560Joint.quantum.hyb6)))))))
 
 /-- The dual check does not pass at `139.2` bits. -/
 theorem pt6n2560Joint.quantum.dual_check_fails_above :
@@ -201,7 +299,7 @@ def q5n2048Joint.weights : List Nat := [1, 12, 51, 88, 51, 12, 1]
 
 theorem q5n2048Joint.view : Views.ViewOK q5n2048Joint.params q5n2048Joint.weights 3 := by decide
 
-def q5n2048Joint.classical.blocks : List Block :=
+def q5n2048Joint.classical.blocks0 : List Block :=
   [mkBlock q5n2048Joint.weights 0 2047 439 [],
    mkBlock q5n2048Joint.weights 2 2045 439 [],
    mkBlock q5n2048Joint.weights 4 2043 439 [],
@@ -211,8 +309,10 @@ def q5n2048Joint.classical.blocks : List Block :=
    mkBlock q5n2048Joint.weights 12 2035 439 [],
    mkBlock q5n2048Joint.weights 14 2033 439 [],
    mkBlock q5n2048Joint.weights 16 2031 439 [],
-   mkBlock q5n2048Joint.weights 18 2029 439 [],
-   mkBlock q5n2048Joint.weights 20 2027 439 [],
+   mkBlock q5n2048Joint.weights 18 2029 439 []]
+
+def q5n2048Joint.classical.blocks1 : List Block :=
+  [mkBlock q5n2048Joint.weights 20 2027 439 [],
    mkBlock q5n2048Joint.weights 22 2025 439 [],
    mkBlock q5n2048Joint.weights 24 2023 439 [],
    mkBlock q5n2048Joint.weights 26 2021 439 [44],
@@ -221,8 +321,10 @@ def q5n2048Joint.classical.blocks : List Block :=
    mkBlock q5n2048Joint.weights 32 2015 439 [54],
    mkBlock q5n2048Joint.weights 34 2013 439 [57],
    mkBlock q5n2048Joint.weights 36 2011 439 [61],
-   mkBlock q5n2048Joint.weights 38 2009 439 [64],
-   mkBlock q5n2048Joint.weights 40 2007 439 [67],
+   mkBlock q5n2048Joint.weights 38 2009 439 [64]]
+
+def q5n2048Joint.classical.blocks2 : List Block :=
+  [mkBlock q5n2048Joint.weights 40 2007 439 [67],
    mkBlock q5n2048Joint.weights 42 2005 439 [70],
    mkBlock q5n2048Joint.weights 44 2003 439 [73],
    mkBlock q5n2048Joint.weights 46 2001 439 [77],
@@ -231,8 +333,10 @@ def q5n2048Joint.classical.blocks : List Block :=
    mkBlock q5n2048Joint.weights 52 1995 439 [87],
    mkBlock q5n2048Joint.weights 54 1993 439 [90],
    mkBlock q5n2048Joint.weights 56 1991 439 [93],
-   mkBlock q5n2048Joint.weights 58 1989 439 [97],
-   mkBlock q5n2048Joint.weights 60 1987 439 [100],
+   mkBlock q5n2048Joint.weights 58 1989 439 [97]]
+
+def q5n2048Joint.classical.blocks3 : List Block :=
+  [mkBlock q5n2048Joint.weights 60 1987 439 [100],
    mkBlock q5n2048Joint.weights 62 1985 439 [103],
    mkBlock q5n2048Joint.weights 64 1983 439 [106],
    mkBlock q5n2048Joint.weights 66 1981 439 [109],
@@ -241,44 +345,84 @@ def q5n2048Joint.classical.blocks : List Block :=
    mkBlock q5n2048Joint.weights 72 1975 439 [119],
    mkBlock q5n2048Joint.weights 74 1973 439 [123],
    mkBlock q5n2048Joint.weights 76 1971 439 [126],
-   mkBlock q5n2048Joint.weights 78 1969 439 [129],
-   mkBlock q5n2048Joint.weights 80 1967 439 [132],
+   mkBlock q5n2048Joint.weights 78 1969 439 [129]]
+
+def q5n2048Joint.classical.blocks4 : List Block :=
+  [mkBlock q5n2048Joint.weights 80 1967 439 [132],
    mkBlock q5n2048Joint.weights 82 1965 439 [135],
    mkBlock q5n2048Joint.weights 84 1963 439 [139],
    mkBlock q5n2048Joint.weights 86 1961 439 [142],
-   mkBlock q5n2048Joint.weights 88 1959 439 [143],
-   mkBlock q5n2048Joint.weights 90 1957 439 [143],
-   mkBlock q5n2048Joint.weights 92 1955 439 [143],
-   mkBlock q5n2048Joint.weights 94 1953 439 [143],
-   mkBlock q5n2048Joint.weights 96 1951 439 [143],
-   mkBlock q5n2048Joint.weights 98 1949 439 [143],
-   mkBlock q5n2048Joint.weights 100 1947 439 [143],
-   mkBlock q5n2048Joint.weights 102 1945 439 [143],
-   mkBlock q5n2048Joint.weights 104 1943 439 [143],
-   mkBlock q5n2048Joint.weights 106 1941 439 [143],
-   mkBlock q5n2048Joint.weights 108 1939 439 [143],
-   mkBlock q5n2048Joint.weights 110 1937 439 [143],
-   mkBlock q5n2048Joint.weights 112 1935 439 [143],
-   mkBlock q5n2048Joint.weights 114 1933 439 [143],
-   mkBlock q5n2048Joint.weights 116 1931 439 [143],
-   mkBlock q5n2048Joint.weights 118 1929 439 [143],
-   mkBlock q5n2048Joint.weights 120 1927 439 [143],
-   mkBlock q5n2048Joint.weights 122 1925 439 [143],
-   mkBlock q5n2048Joint.weights 124 1923 439 [143],
-   mkBlock q5n2048Joint.weights 126 1921 439 [143],
-   mkBlock q5n2048Joint.weights 128 1913 439 [143],
-   mkBlock q5n2048Joint.weights 136 1905 439 [143],
-   mkBlock q5n2048Joint.weights 144 1897 439 [143],
-   mkBlock q5n2048Joint.weights 152 1889 439 [143],
-   mkBlock q5n2048Joint.weights 160 1888 439 [143],
-   mkBlock q5n2048Joint.weights 161 0 50 [36, 71, 143]]
+   mkBlock q5n2048Joint.weights 88 1959 439 [144],
+   mkBlock q5n2048Joint.weights 90 1957 439 [144],
+   mkBlock q5n2048Joint.weights 92 1955 439 [144],
+   mkBlock q5n2048Joint.weights 94 1953 439 [144],
+   mkBlock q5n2048Joint.weights 96 1951 439 [144],
+   mkBlock q5n2048Joint.weights 98 1949 439 [144]]
+
+def q5n2048Joint.classical.blocks5 : List Block :=
+  [mkBlock q5n2048Joint.weights 100 1947 439 [144],
+   mkBlock q5n2048Joint.weights 102 1945 439 [144],
+   mkBlock q5n2048Joint.weights 104 1943 439 [144],
+   mkBlock q5n2048Joint.weights 106 1941 439 [144],
+   mkBlock q5n2048Joint.weights 108 1939 439 [144],
+   mkBlock q5n2048Joint.weights 110 1937 439 [144],
+   mkBlock q5n2048Joint.weights 112 1935 439 [144],
+   mkBlock q5n2048Joint.weights 114 1933 439 [144],
+   mkBlock q5n2048Joint.weights 116 1931 439 [144],
+   mkBlock q5n2048Joint.weights 118 1929 439 [144]]
+
+def q5n2048Joint.classical.blocks6 : List Block :=
+  [mkBlock q5n2048Joint.weights 120 1927 439 [144],
+   mkBlock q5n2048Joint.weights 122 1925 439 [144],
+   mkBlock q5n2048Joint.weights 124 1923 439 [144],
+   mkBlock q5n2048Joint.weights 126 1921 439 [144],
+   mkBlock q5n2048Joint.weights 128 1913 439 [144],
+   mkBlock q5n2048Joint.weights 136 1905 439 [144],
+   mkBlock q5n2048Joint.weights 144 1897 439 [144],
+   mkBlock q5n2048Joint.weights 152 1889 439 [144],
+   mkBlock q5n2048Joint.weights 160 1888 439 [144],
+   mkBlock q5n2048Joint.weights 161 0 50 [36, 73, 144]]
+
+def q5n2048Joint.classical.blocks : List Block :=
+  q5n2048Joint.classical.blocks0 ++ (q5n2048Joint.classical.blocks1 ++ (q5n2048Joint.classical.blocks2 ++ (q5n2048Joint.classical.blocks3 ++ (q5n2048Joint.classical.blocks4 ++ (q5n2048Joint.classical.blocks5 ++ (q5n2048Joint.classical.blocks6))))))
+
+theorem q5n2048Joint.classical.hyb0 :
+    hybridChunkOK q5n2048Joint.params spikeClassical 0 708 5 q5n2048Joint.weights 485 1888 439 q5n2048Joint.classical.blocks0 = true := by decide +kernel
+
+theorem q5n2048Joint.classical.hyb1 :
+    hybridChunkOK q5n2048Joint.params spikeClassical 0 708 5 q5n2048Joint.weights 485 1888 439 q5n2048Joint.classical.blocks1 = true := by decide +kernel
+
+theorem q5n2048Joint.classical.hyb2 :
+    hybridChunkOK q5n2048Joint.params spikeClassical 0 708 5 q5n2048Joint.weights 485 1888 439 q5n2048Joint.classical.blocks2 = true := by decide +kernel
+
+theorem q5n2048Joint.classical.hyb3 :
+    hybridChunkOK q5n2048Joint.params spikeClassical 0 708 5 q5n2048Joint.weights 485 1888 439 q5n2048Joint.classical.blocks3 = true := by decide +kernel
+
+theorem q5n2048Joint.classical.hyb4 :
+    hybridChunkOK q5n2048Joint.params spikeClassical 0 708 5 q5n2048Joint.weights 485 1888 439 q5n2048Joint.classical.blocks4 = true := by decide +kernel
+
+theorem q5n2048Joint.classical.hyb5 :
+    hybridChunkOK q5n2048Joint.params spikeClassical 0 708 5 q5n2048Joint.weights 485 1888 439 q5n2048Joint.classical.blocks5 = true := by decide +kernel
+
+theorem q5n2048Joint.classical.hyb6 :
+    hybridChunkOK q5n2048Joint.params spikeClassical 0 708 5 q5n2048Joint.weights 485 1888 439 q5n2048Joint.classical.blocks6 = true := by decide +kernel
+
+theorem q5n2048Joint.classical.hybPre :
+    hybridPreOK q5n2048Joint.params spikeClassical 708 5 q5n2048Joint.weights 485 1888 439 q5n2048Joint.classical.blocks = true := by decide +kernel
 
 /-- `q5n2048Joint`, classical: primal `β ≥ 495` (144.5 bits), dual `≥ 143.9`, hybrid `≥ 141.6` bits. -/
 theorem q5n2048Joint.classical :
     RowBound q5n2048Joint.params spikeClassical q5n2048Joint.weights 495 (1439, 10) (708, 5) :=
-  rowBound_of_checks (βd := 493) (βh := 485) (nr0 := 1888) (β0 := 439)
+  rowBound_of_parts (βd := 493) (βh := 485) (nr0 := 1888) (β0 := 439)
     (blocks := q5n2048Joint.classical.blocks) (by decide) (by decide +kernel) (by decide) (by decide)
-    (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) (by exact q5n2048Joint.classical.hybPre)
+    (by exact (hybridChunkOK_append (a := q5n2048Joint.classical.blocks0) (b := q5n2048Joint.classical.blocks1 ++ (q5n2048Joint.classical.blocks2 ++ (q5n2048Joint.classical.blocks3 ++ (q5n2048Joint.classical.blocks4 ++ (q5n2048Joint.classical.blocks5 ++ (q5n2048Joint.classical.blocks6))))))
+      q5n2048Joint.classical.hyb0 (hybridChunkOK_append (a := q5n2048Joint.classical.blocks1) (b := q5n2048Joint.classical.blocks2 ++ (q5n2048Joint.classical.blocks3 ++ (q5n2048Joint.classical.blocks4 ++ (q5n2048Joint.classical.blocks5 ++ (q5n2048Joint.classical.blocks6)))))
+      q5n2048Joint.classical.hyb1 (hybridChunkOK_append (a := q5n2048Joint.classical.blocks2) (b := q5n2048Joint.classical.blocks3 ++ (q5n2048Joint.classical.blocks4 ++ (q5n2048Joint.classical.blocks5 ++ (q5n2048Joint.classical.blocks6))))
+      q5n2048Joint.classical.hyb2 (hybridChunkOK_append (a := q5n2048Joint.classical.blocks3) (b := q5n2048Joint.classical.blocks4 ++ (q5n2048Joint.classical.blocks5 ++ (q5n2048Joint.classical.blocks6)))
+      q5n2048Joint.classical.hyb3 (hybridChunkOK_append (a := q5n2048Joint.classical.blocks4) (b := q5n2048Joint.classical.blocks5 ++ (q5n2048Joint.classical.blocks6))
+      q5n2048Joint.classical.hyb4 (hybridChunkOK_append (a := q5n2048Joint.classical.blocks5) (b := q5n2048Joint.classical.blocks6)
+      q5n2048Joint.classical.hyb5 q5n2048Joint.classical.hyb6)))))))
 
 /-- The dual check does not pass at `144.0` bits. -/
 theorem q5n2048Joint.classical.dual_check_fails_above :
@@ -288,7 +432,7 @@ theorem q5n2048Joint.classical.dual_check_fails_above :
 theorem q5n2048Joint.primalAttained : PrimalAttainedAt q5n2048Joint.params spikeClassical 1872 495 :=
   primalAttainedAt_of_witness (by decide) 1872 495 (by decide) (by decide +kernel)
 
-def q5n2048Joint.quantum.blocks : List Block :=
+def q5n2048Joint.quantum.blocks0 : List Block :=
   [mkBlock q5n2048Joint.weights 0 2047 445 [],
    mkBlock q5n2048Joint.weights 2 2045 445 [],
    mkBlock q5n2048Joint.weights 4 2043 445 [],
@@ -298,8 +442,10 @@ def q5n2048Joint.quantum.blocks : List Block :=
    mkBlock q5n2048Joint.weights 12 2035 445 [],
    mkBlock q5n2048Joint.weights 14 2033 445 [],
    mkBlock q5n2048Joint.weights 16 2031 445 [],
-   mkBlock q5n2048Joint.weights 18 2029 445 [],
-   mkBlock q5n2048Joint.weights 20 2027 445 [],
+   mkBlock q5n2048Joint.weights 18 2029 445 []]
+
+def q5n2048Joint.quantum.blocks1 : List Block :=
+  [mkBlock q5n2048Joint.weights 20 2027 445 [],
    mkBlock q5n2048Joint.weights 22 2025 445 [],
    mkBlock q5n2048Joint.weights 24 2023 445 [],
    mkBlock q5n2048Joint.weights 26 2021 445 [],
@@ -308,8 +454,10 @@ def q5n2048Joint.quantum.blocks : List Block :=
    mkBlock q5n2048Joint.weights 32 2015 445 [],
    mkBlock q5n2048Joint.weights 34 2013 445 [],
    mkBlock q5n2048Joint.weights 36 2011 445 [],
-   mkBlock q5n2048Joint.weights 38 2009 445 [],
-   mkBlock q5n2048Joint.weights 40 2007 445 [],
+   mkBlock q5n2048Joint.weights 38 2009 445 []]
+
+def q5n2048Joint.quantum.blocks2 : List Block :=
+  [mkBlock q5n2048Joint.weights 40 2007 445 [],
    mkBlock q5n2048Joint.weights 42 2005 445 [],
    mkBlock q5n2048Joint.weights 44 2003 445 [77],
    mkBlock q5n2048Joint.weights 46 2001 445 [81],
@@ -318,8 +466,10 @@ def q5n2048Joint.quantum.blocks : List Block :=
    mkBlock q5n2048Joint.weights 52 1995 445 [90],
    mkBlock q5n2048Joint.weights 54 1993 445 [94],
    mkBlock q5n2048Joint.weights 56 1991 445 [97],
-   mkBlock q5n2048Joint.weights 58 1989 445 [100],
-   mkBlock q5n2048Joint.weights 60 1987 445 [103],
+   mkBlock q5n2048Joint.weights 58 1989 445 [100]]
+
+def q5n2048Joint.quantum.blocks3 : List Block :=
+  [mkBlock q5n2048Joint.weights 60 1987 445 [103],
    mkBlock q5n2048Joint.weights 62 1985 445 [107],
    mkBlock q5n2048Joint.weights 64 1983 445 [110],
    mkBlock q5n2048Joint.weights 66 1981 445 [113],
@@ -328,8 +478,10 @@ def q5n2048Joint.quantum.blocks : List Block :=
    mkBlock q5n2048Joint.weights 72 1975 445 [123, 124],
    mkBlock q5n2048Joint.weights 74 1973 445 [127, 131],
    mkBlock q5n2048Joint.weights 76 1971 445 [130, 135],
-   mkBlock q5n2048Joint.weights 78 1969 445 [133, 136],
-   mkBlock q5n2048Joint.weights 80 1967 445 [137, 139],
+   mkBlock q5n2048Joint.weights 78 1969 445 [133, 136]]
+
+def q5n2048Joint.quantum.blocks4 : List Block :=
+  [mkBlock q5n2048Joint.weights 80 1967 445 [137, 139],
    mkBlock q5n2048Joint.weights 82 1965 445 [140, 145],
    mkBlock q5n2048Joint.weights 84 1963 445 [143, 148],
    mkBlock q5n2048Joint.weights 86 1961 445 [146, 152],
@@ -338,8 +490,10 @@ def q5n2048Joint.quantum.blocks : List Block :=
    mkBlock q5n2048Joint.weights 92 1955 445 [156, 158],
    mkBlock q5n2048Joint.weights 94 1953 445 [159, 162],
    mkBlock q5n2048Joint.weights 96 1951 445 [163, 164],
-   mkBlock q5n2048Joint.weights 98 1949 445 [166],
-   mkBlock q5n2048Joint.weights 100 1947 445 [169],
+   mkBlock q5n2048Joint.weights 98 1949 445 [166]]
+
+def q5n2048Joint.quantum.blocks5 : List Block :=
+  [mkBlock q5n2048Joint.weights 100 1947 445 [169],
    mkBlock q5n2048Joint.weights 102 1945 445 [173],
    mkBlock q5n2048Joint.weights 104 1943 445 [176],
    mkBlock q5n2048Joint.weights 106 1941 445 [179],
@@ -348,22 +502,58 @@ def q5n2048Joint.quantum.blocks : List Block :=
    mkBlock q5n2048Joint.weights 112 1935 445 [189],
    mkBlock q5n2048Joint.weights 114 1933 445 [193],
    mkBlock q5n2048Joint.weights 116 1931 445 [196],
-   mkBlock q5n2048Joint.weights 118 1929 445 [199],
-   mkBlock q5n2048Joint.weights 120 1927 445 [202],
+   mkBlock q5n2048Joint.weights 118 1929 445 [199]]
+
+def q5n2048Joint.quantum.blocks6 : List Block :=
+  [mkBlock q5n2048Joint.weights 120 1927 445 [202],
    mkBlock q5n2048Joint.weights 122 1925 445 [206],
    mkBlock q5n2048Joint.weights 124 1923 445 [209],
    mkBlock q5n2048Joint.weights 126 1921 445 [212],
    mkBlock q5n2048Joint.weights 128 1913 445 [214],
    mkBlock q5n2048Joint.weights 136 1905 445 [228],
    mkBlock q5n2048Joint.weights 144 1904 445 [242],
-   mkBlock q5n2048Joint.weights 145 0 50 [34, 41, 43, 50, 52, 59, 61, 68, 70, 77, 79, 86, 88, 95, 97, 104, 106, 113, 115, 122, 124, 131, 133, 140, 142, 149, 151, 158, 160, 167, 169, 176, 178, 185, 187, 194, 196, 203, 205, 212, 214, 221, 223, 230, 232, 239, 241, 248, 254]]
+   mkBlock q5n2048Joint.weights 145 0 50 [34, 41, 42, 49, 50, 57, 58, 65, 66, 73, 74, 81, 82, 89, 90, 97, 98, 105, 106, 113, 114, 121, 122, 129, 130, 137, 138, 145, 146, 153, 154, 161, 162, 169, 170, 177, 178, 185, 186, 193, 194, 201, 202, 209, 210, 217, 218, 225, 226, 233, 234, 241, 242, 249, 256]]
+
+def q5n2048Joint.quantum.blocks : List Block :=
+  q5n2048Joint.quantum.blocks0 ++ (q5n2048Joint.quantum.blocks1 ++ (q5n2048Joint.quantum.blocks2 ++ (q5n2048Joint.quantum.blocks3 ++ (q5n2048Joint.quantum.blocks4 ++ (q5n2048Joint.quantum.blocks5 ++ (q5n2048Joint.quantum.blocks6))))))
+
+theorem q5n2048Joint.quantum.hyb0 :
+    hybridChunkOK q5n2048Joint.params spikeQuantum 0 1269 10 q5n2048Joint.weights 479 1904 445 q5n2048Joint.quantum.blocks0 = true := by decide +kernel
+
+theorem q5n2048Joint.quantum.hyb1 :
+    hybridChunkOK q5n2048Joint.params spikeQuantum 0 1269 10 q5n2048Joint.weights 479 1904 445 q5n2048Joint.quantum.blocks1 = true := by decide +kernel
+
+theorem q5n2048Joint.quantum.hyb2 :
+    hybridChunkOK q5n2048Joint.params spikeQuantum 0 1269 10 q5n2048Joint.weights 479 1904 445 q5n2048Joint.quantum.blocks2 = true := by decide +kernel
+
+theorem q5n2048Joint.quantum.hyb3 :
+    hybridChunkOK q5n2048Joint.params spikeQuantum 0 1269 10 q5n2048Joint.weights 479 1904 445 q5n2048Joint.quantum.blocks3 = true := by decide +kernel
+
+theorem q5n2048Joint.quantum.hyb4 :
+    hybridChunkOK q5n2048Joint.params spikeQuantum 0 1269 10 q5n2048Joint.weights 479 1904 445 q5n2048Joint.quantum.blocks4 = true := by decide +kernel
+
+theorem q5n2048Joint.quantum.hyb5 :
+    hybridChunkOK q5n2048Joint.params spikeQuantum 0 1269 10 q5n2048Joint.weights 479 1904 445 q5n2048Joint.quantum.blocks5 = true := by decide +kernel
+
+theorem q5n2048Joint.quantum.hyb6 :
+    hybridChunkOK q5n2048Joint.params spikeQuantum 0 1269 10 q5n2048Joint.weights 479 1904 445 q5n2048Joint.quantum.blocks6 = true := by decide +kernel
+
+theorem q5n2048Joint.quantum.hybPre :
+    hybridPreOK q5n2048Joint.params spikeQuantum 1269 10 q5n2048Joint.weights 479 1904 445 q5n2048Joint.quantum.blocks = true := by decide +kernel
 
 /-- `q5n2048Joint`, quantum: primal `β ≥ 495` (131.2 bits), dual `≥ 130.6`, hybrid `≥ 126.9` bits. -/
 theorem q5n2048Joint.quantum :
     RowBound q5n2048Joint.params spikeQuantum q5n2048Joint.weights 495 (653, 5) (1269, 10) :=
-  rowBound_of_checks (βd := 493) (βh := 479) (nr0 := 1904) (β0 := 445)
+  rowBound_of_parts (βd := 493) (βh := 479) (nr0 := 1904) (β0 := 445)
     (blocks := q5n2048Joint.quantum.blocks) (by decide) (by decide +kernel) (by decide) (by decide)
-    (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) (by exact q5n2048Joint.quantum.hybPre)
+    (by exact (hybridChunkOK_append (a := q5n2048Joint.quantum.blocks0) (b := q5n2048Joint.quantum.blocks1 ++ (q5n2048Joint.quantum.blocks2 ++ (q5n2048Joint.quantum.blocks3 ++ (q5n2048Joint.quantum.blocks4 ++ (q5n2048Joint.quantum.blocks5 ++ (q5n2048Joint.quantum.blocks6))))))
+      q5n2048Joint.quantum.hyb0 (hybridChunkOK_append (a := q5n2048Joint.quantum.blocks1) (b := q5n2048Joint.quantum.blocks2 ++ (q5n2048Joint.quantum.blocks3 ++ (q5n2048Joint.quantum.blocks4 ++ (q5n2048Joint.quantum.blocks5 ++ (q5n2048Joint.quantum.blocks6)))))
+      q5n2048Joint.quantum.hyb1 (hybridChunkOK_append (a := q5n2048Joint.quantum.blocks2) (b := q5n2048Joint.quantum.blocks3 ++ (q5n2048Joint.quantum.blocks4 ++ (q5n2048Joint.quantum.blocks5 ++ (q5n2048Joint.quantum.blocks6))))
+      q5n2048Joint.quantum.hyb2 (hybridChunkOK_append (a := q5n2048Joint.quantum.blocks3) (b := q5n2048Joint.quantum.blocks4 ++ (q5n2048Joint.quantum.blocks5 ++ (q5n2048Joint.quantum.blocks6)))
+      q5n2048Joint.quantum.hyb3 (hybridChunkOK_append (a := q5n2048Joint.quantum.blocks4) (b := q5n2048Joint.quantum.blocks5 ++ (q5n2048Joint.quantum.blocks6))
+      q5n2048Joint.quantum.hyb4 (hybridChunkOK_append (a := q5n2048Joint.quantum.blocks5) (b := q5n2048Joint.quantum.blocks6)
+      q5n2048Joint.quantum.hyb5 q5n2048Joint.quantum.hyb6)))))))
 
 /-- The dual check does not pass at `130.7` bits. -/
 theorem q5n2048Joint.quantum.dual_check_fails_above :

@@ -355,11 +355,16 @@ def witness_m(P, kannan, b):
     return None
 
 
+PLANES_LOW_BITS = 192
+
+
 def groups():
     """(file name, [(row name, q, n, view, fixed threshold or None, source note)])."""
     def q(planes):
         return math.prod(LLAMA_PRIMES[:planes])
-    out = [("Planes1to4", [(f"planes{p}", q(p), LLAMA_D[p], "oneCorrupt", None,
+    # planes 1-3 are proved at a fixed 192 bits (1.5 x the target): their optimal thresholds (260-700 bits)
+    # need block sizes up to 2400 and add nothing to the claim; planes 4 is searched.
+    out = [("Planes1to4", [(f"planes{p}", q(p), LLAMA_D[p], "oneCorrupt", Fr(PLANES_LOW_BITS) if p < 4 else None,
                             f"`min_secure_d_lwe({p})`") for p in range(1, 5)])]
     notes = {5: "`min_secure_d_lwe(5)`; also `bonsai_ternary_pouw::Q5`, `D_LWE5 = 2048`",
              6: "`min_secure_d_lwe(6)`; also `compact_mlwe::Q_PT6`, `D_LWE = 2560` (the pinned row)"}
@@ -387,6 +392,42 @@ def row_params(q, n, view):
     return Params(n, q, variance(w), variance(share_sum(CMLWE_NOISE, k))), w, k
 
 
+
+# Blocks per chunk theorem. The kernel's peak memory follows the largest single declaration, so the
+# hybrid check is split into chunks of this many blocks (`hybridChunkOK`), joined by `hybridChunkOK_append`.
+CHUNK = 10
+
+
+def emit_hybrid_blocks(pre, wname, blocks, out):
+    """`{pre}.blocks{i}` chunk definitions and `{pre}.blocks` as their right-nested append."""
+    chunks = [blocks[i:i + CHUNK] for i in range(0, len(blocks), CHUNK)]
+    for i, ch in enumerate(chunks):
+        out.append(f"\ndef {pre}.blocks{i} : List Block :=\n  [" + ",\n   ".join(
+            f"mkBlock {wname} {ga} {nr} {blo} {lean_list(nus)}" for ga, nr, blo, nus in ch) + "]")
+    names = [f"{pre}.blocks{i}" for i in range(len(chunks))]
+    out.append(f"\ndef {pre}.blocks : List Block :=\n  " + " ++ (".join(names) + ")" * (len(names) - 1))
+    return len(chunks)
+
+
+def emit_hybrid_checks(pre, args, nchunks, out):
+    """One `decide +kernel` theorem per chunk, the prefilter theorem, and the joined chunk proof term.
+    `args` is `(P, C, credit, Tnum, Tden, w, betaH, nr0, beta0)` as Lean terms."""
+    P, C, credit, tn, tdn, w, bh, nr0, b0 = args
+    for i in range(nchunks):
+        out.append(f"\ntheorem {pre}.hyb{i} :\n    hybridChunkOK {P} {C} {credit} {tn} {tdn} {w} {bh} {nr0} {b0} "
+                   f"{pre}.blocks{i} = true := by decide +kernel")
+    out.append(f"\ntheorem {pre}.hybPre :\n    hybridPreOK {P} {C} {tn} {tdn} {w} {bh} {nr0} {b0} {pre}.blocks = true "
+               f":= by decide +kernel")
+    def tail(j):
+        return " ++ (".join(f"{pre}.blocks{i}" for i in range(j, nchunks)) + ")" * (nchunks - j - 1)
+    # the append arguments are given explicitly: left to unification, `?a ++ ?b =?= {pre}.blocks` makes the
+    # elaborator evaluate the list instead of unfolding `{pre}.blocks`
+    term = f"{pre}.hyb{nchunks - 1}"
+    for i in reversed(range(nchunks - 1)):
+        term = f"(hybridChunkOK_append (a := {pre}.blocks{i}) (b := {tail(i + 1)})\n      {pre}.hyb{i} {term})"
+    return term
+
+
 def emit_row(name, q, n, view, fixed, note, out, summary):
     P, w, k = row_params(q, n, view)
     width = lambda g: 2 if g < 128 else 8
@@ -412,15 +453,16 @@ def emit_row(name, q, n, view, fixed, note, out, summary):
             assert cert is not None, name
         nr0, b0, blocks = cert
         pre = f"{name}.{tag}"
-        out.append(f"\ndef {pre}.blocks : List Block :=\n  [" + ",\n   ".join(
-            f"mkBlock {name}.weights {ga} {nr} {blo} {lean_list(nus)}" for ga, nr, blo, nus in blocks) + "]")
+        nch = emit_hybrid_blocks(pre, f"{name}.weights", blocks, out)
+        hch = emit_hybrid_checks(pre, (f"{name}.params", cname, 0, th.numerator, th.denominator, f"{name}.weights",
+                                       beta_T(C, th), nr0, b0), nch, out)
         out.append(f"\n/-- `{name}`, {tag}: primal `β ≥ {pb}` ({float(s * pb):.1f} bits), dual `≥ {float(td):.1f}`, "
                    f"hybrid `≥ {float(th):.1f}` bits. -/")
         out.append(f"theorem {pre} :\n    RowBound {name}.params {cname} {name}.weights {pb} "
                    f"({td.numerator}, {td.denominator}) ({th.numerator}, {th.denominator}) :=\n"
-                   f"  rowBound_of_checks (βd := {beta_T(C, td)}) (βh := {beta_T(C, th)}) (nr0 := {nr0}) (β0 := {b0})\n"
+                   f"  rowBound_of_parts (βd := {beta_T(C, td)}) (βh := {beta_T(C, th)}) (nr0 := {nr0}) (β0 := {b0})\n"
                    f"    (blocks := {pre}.blocks) (by decide) (by decide +kernel) (by decide) (by decide)\n"
-                   f"    (by decide +kernel) (by decide +kernel)")
+                   f"    (by decide +kernel) (by exact {pre}.hybPre)\n    (by exact {hch})")
         if fixed is None:
             # tightness of the dual threshold under the checker, and of the primal block size under the model
             tn = td + Fr(1, 10)
@@ -491,15 +533,16 @@ def emit_ring_row(name, q, n, ss, se, w, noise, aut, note, shares, out, summary)
             th, _ = best(lambda t: hybrid_cert(P, C, t, w, width, do_prune=False), td)
         nr0, b0, blocks = hybrid_cert(P, C, th, w, width)
         pre = f"{name}.{tag}"
-        out.append(f"\ndef {pre}.blocks : List Block :=\n  [" + ",\n   ".join(
-            f"mkBlock {name}.weights {ga} {nr} {blo} {lean_list(nus)}" for ga, nr, blo, nus in blocks) + "]")
+        nch = emit_hybrid_blocks(pre, f"{name}.weights", blocks, out)
+        hch = emit_hybrid_checks(pre, (f"{name}.params", cname, f"(log2Hi {aut})", th.numerator, th.denominator,
+                                       f"{name}.weights", beta_T(C, th), nr0, b0), nch, out)
         out.append(f"\n/-- `{name}`, {tag}: primal `β ≥ {pb}` ({float(s * pb):.1f} bits), dual `≥ {float(td):.1f}`, "
                    f"hybrid `≥ {float(th):.1f}` bits. -/")
         out.append(f"theorem {pre} :\n    RowBoundAut {name}.params {cname} {aut} {name}.weights {pb} "
                    f"({td.numerator}, {td.denominator}) ({th.numerator}, {th.denominator}) :=\n"
-                   f"  rowBoundAut_of_checks (βd := {beta_T(C, td)}) (βh := {beta_T(C, th)}) (nr0 := {nr0}) (β0 := {b0})\n"
+                   f"  rowBoundAut_of_parts (βd := {beta_T(C, td)}) (βh := {beta_T(C, th)}) (nr0 := {nr0}) (β0 := {b0})\n"
                    f"    (blocks := {pre}.blocks) (by decide) (by decide) (by decide +kernel) (by decide) (by decide)\n"
-                   f"    (by decide +kernel) (by decide +kernel)")
+                   f"    (by decide +kernel) (by exact {pre}.hybPre)\n    (by exact {hch})")
         if tag == "classical":
             m = witness_m(P, C.kannan, pb)
             if m is not None:

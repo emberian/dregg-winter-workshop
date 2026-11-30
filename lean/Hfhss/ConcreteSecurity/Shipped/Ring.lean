@@ -22,7 +22,7 @@ def tmhssN2304.weights : List Nat := [1, 1, 1]
 
 theorem tmhssN2304.dist : Views.VarOK tmhssN2304.params tmhssN2304.weights [1, 2, 1] := by decide
 
-def tmhssN2304.classical.blocks : List Block :=
+def tmhssN2304.classical.blocks0 : List Block :=
   [mkBlock tmhssN2304.weights 0 2303 171 [],
    mkBlock tmhssN2304.weights 2 2301 171 [],
    mkBlock tmhssN2304.weights 4 2299 171 [],
@@ -32,8 +32,10 @@ def tmhssN2304.classical.blocks : List Block :=
    mkBlock tmhssN2304.weights 12 2291 171 [],
    mkBlock tmhssN2304.weights 14 2289 171 [],
    mkBlock tmhssN2304.weights 16 2287 171 [],
-   mkBlock tmhssN2304.weights 18 2285 171 [],
-   mkBlock tmhssN2304.weights 20 2283 171 [],
+   mkBlock tmhssN2304.weights 18 2285 171 []]
+
+def tmhssN2304.classical.blocks1 : List Block :=
+  [mkBlock tmhssN2304.weights 20 2283 171 [],
    mkBlock tmhssN2304.weights 22 2281 171 [],
    mkBlock tmhssN2304.weights 24 2279 171 [35],
    mkBlock tmhssN2304.weights 26 2277 171 [38],
@@ -42,8 +44,10 @@ def tmhssN2304.classical.blocks : List Block :=
    mkBlock tmhssN2304.weights 32 2271 171 [47],
    mkBlock tmhssN2304.weights 34 2269 171 [50],
    mkBlock tmhssN2304.weights 36 2267 171 [53],
-   mkBlock tmhssN2304.weights 38 2265 171 [56],
-   mkBlock tmhssN2304.weights 40 2263 171 [59],
+   mkBlock tmhssN2304.weights 38 2265 171 [56]]
+
+def tmhssN2304.classical.blocks2 : List Block :=
+  [mkBlock tmhssN2304.weights 40 2263 171 [59],
    mkBlock tmhssN2304.weights 42 2261 171 [62],
    mkBlock tmhssN2304.weights 44 2259 171 [66],
    mkBlock tmhssN2304.weights 46 2257 171 [66],
@@ -52,8 +56,10 @@ def tmhssN2304.classical.blocks : List Block :=
    mkBlock tmhssN2304.weights 52 2251 171 [66],
    mkBlock tmhssN2304.weights 54 2249 171 [66],
    mkBlock tmhssN2304.weights 56 2247 171 [66],
-   mkBlock tmhssN2304.weights 58 2245 171 [66],
-   mkBlock tmhssN2304.weights 60 2243 171 [66],
+   mkBlock tmhssN2304.weights 58 2245 171 [66]]
+
+def tmhssN2304.classical.blocks3 : List Block :=
+  [mkBlock tmhssN2304.weights 60 2243 171 [66],
    mkBlock tmhssN2304.weights 62 2241 171 [66],
    mkBlock tmhssN2304.weights 64 2239 171 [66],
    mkBlock tmhssN2304.weights 66 2237 171 [66],
@@ -62,18 +68,46 @@ def tmhssN2304.classical.blocks : List Block :=
    mkBlock tmhssN2304.weights 72 2231 171 [66],
    mkBlock tmhssN2304.weights 74 2229 171 [66],
    mkBlock tmhssN2304.weights 76 2227 171 [66],
-   mkBlock tmhssN2304.weights 78 2225 171 [66],
-   mkBlock tmhssN2304.weights 80 2223 171 [66],
+   mkBlock tmhssN2304.weights 78 2225 171 [66]]
+
+def tmhssN2304.classical.blocks4 : List Block :=
+  [mkBlock tmhssN2304.weights 80 2223 171 [66],
    mkBlock tmhssN2304.weights 82 2221 171 [66],
    mkBlock tmhssN2304.weights 84 2219 171 [66],
    mkBlock tmhssN2304.weights 86 0 50 [58, 65]]
 
+def tmhssN2304.classical.blocks : List Block :=
+  tmhssN2304.classical.blocks0 ++ (tmhssN2304.classical.blocks1 ++ (tmhssN2304.classical.blocks2 ++ (tmhssN2304.classical.blocks3 ++ (tmhssN2304.classical.blocks4))))
+
+theorem tmhssN2304.classical.hyb0 :
+    hybridChunkOK tmhssN2304.params validationClassical (log2Hi 2304) 105 2 tmhssN2304.weights 180 2219 171 tmhssN2304.classical.blocks0 = true := by decide +kernel
+
+theorem tmhssN2304.classical.hyb1 :
+    hybridChunkOK tmhssN2304.params validationClassical (log2Hi 2304) 105 2 tmhssN2304.weights 180 2219 171 tmhssN2304.classical.blocks1 = true := by decide +kernel
+
+theorem tmhssN2304.classical.hyb2 :
+    hybridChunkOK tmhssN2304.params validationClassical (log2Hi 2304) 105 2 tmhssN2304.weights 180 2219 171 tmhssN2304.classical.blocks2 = true := by decide +kernel
+
+theorem tmhssN2304.classical.hyb3 :
+    hybridChunkOK tmhssN2304.params validationClassical (log2Hi 2304) 105 2 tmhssN2304.weights 180 2219 171 tmhssN2304.classical.blocks3 = true := by decide +kernel
+
+theorem tmhssN2304.classical.hyb4 :
+    hybridChunkOK tmhssN2304.params validationClassical (log2Hi 2304) 105 2 tmhssN2304.weights 180 2219 171 tmhssN2304.classical.blocks4 = true := by decide +kernel
+
+theorem tmhssN2304.classical.hybPre :
+    hybridPreOK tmhssN2304.params validationClassical 105 2 tmhssN2304.weights 180 2219 171 tmhssN2304.classical.blocks = true := by decide +kernel
+
 /-- `tmhssN2304`, classical: primal `β ≥ 182` (53.1 bits), dual `≥ 53.1`, hybrid `≥ 52.5` bits. -/
 theorem tmhssN2304.classical :
     RowBoundAut tmhssN2304.params validationClassical 2304 tmhssN2304.weights 182 (531, 10) (105, 2) :=
-  rowBoundAut_of_checks (βd := 182) (βh := 180) (nr0 := 2219) (β0 := 171)
+  rowBoundAut_of_parts (βd := 182) (βh := 180) (nr0 := 2219) (β0 := 171)
     (blocks := tmhssN2304.classical.blocks) (by decide) (by decide) (by decide +kernel) (by decide) (by decide)
-    (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) (by exact tmhssN2304.classical.hybPre)
+    (by exact (hybridChunkOK_append (a := tmhssN2304.classical.blocks0) (b := tmhssN2304.classical.blocks1 ++ (tmhssN2304.classical.blocks2 ++ (tmhssN2304.classical.blocks3 ++ (tmhssN2304.classical.blocks4))))
+      tmhssN2304.classical.hyb0 (hybridChunkOK_append (a := tmhssN2304.classical.blocks1) (b := tmhssN2304.classical.blocks2 ++ (tmhssN2304.classical.blocks3 ++ (tmhssN2304.classical.blocks4)))
+      tmhssN2304.classical.hyb1 (hybridChunkOK_append (a := tmhssN2304.classical.blocks2) (b := tmhssN2304.classical.blocks3 ++ (tmhssN2304.classical.blocks4))
+      tmhssN2304.classical.hyb2 (hybridChunkOK_append (a := tmhssN2304.classical.blocks3) (b := tmhssN2304.classical.blocks4)
+      tmhssN2304.classical.hyb3 tmhssN2304.classical.hyb4)))))
 
 /-- The primal block size `182` is attained with `m = 2256` samples. -/
 theorem tmhssN2304.primalAttained : PrimalAttainedAt tmhssN2304.params validationClassical 2256 182 :=
@@ -84,7 +118,7 @@ theorem tmhssN2304.primalAttackBelow128 :
     PrimalAttackBelow tmhssN2304.params validationClassical 128 :=
   primalAttackBelow_of_witness (by decide) 2256 182 (by decide) (by decide +kernel) (by decide)
 
-def tmhssN2304.quantum.blocks : List Block :=
+def tmhssN2304.quantum.blocks0 : List Block :=
   [mkBlock tmhssN2304.weights 0 2303 172 [],
    mkBlock tmhssN2304.weights 2 2301 172 [],
    mkBlock tmhssN2304.weights 4 2299 172 [],
@@ -94,8 +128,10 @@ def tmhssN2304.quantum.blocks : List Block :=
    mkBlock tmhssN2304.weights 12 2291 172 [],
    mkBlock tmhssN2304.weights 14 2289 172 [],
    mkBlock tmhssN2304.weights 16 2287 172 [],
-   mkBlock tmhssN2304.weights 18 2285 172 [],
-   mkBlock tmhssN2304.weights 20 2283 172 [],
+   mkBlock tmhssN2304.weights 18 2285 172 []]
+
+def tmhssN2304.quantum.blocks1 : List Block :=
+  [mkBlock tmhssN2304.weights 20 2283 172 [],
    mkBlock tmhssN2304.weights 22 2281 172 [],
    mkBlock tmhssN2304.weights 24 2279 172 [],
    mkBlock tmhssN2304.weights 26 2277 172 [],
@@ -104,8 +140,10 @@ def tmhssN2304.quantum.blocks : List Block :=
    mkBlock tmhssN2304.weights 32 2271 172 [48],
    mkBlock tmhssN2304.weights 34 2269 172 [51],
    mkBlock tmhssN2304.weights 36 2267 172 [54],
-   mkBlock tmhssN2304.weights 38 2265 172 [57],
-   mkBlock tmhssN2304.weights 40 2263 172 [60],
+   mkBlock tmhssN2304.weights 38 2265 172 [57]]
+
+def tmhssN2304.quantum.blocks2 : List Block :=
+  [mkBlock tmhssN2304.weights 40 2263 172 [60],
    mkBlock tmhssN2304.weights 42 2261 172 [63],
    mkBlock tmhssN2304.weights 44 2259 172 [66],
    mkBlock tmhssN2304.weights 46 2257 172 [69],
@@ -114,8 +152,10 @@ def tmhssN2304.quantum.blocks : List Block :=
    mkBlock tmhssN2304.weights 52 2251 172 [78],
    mkBlock tmhssN2304.weights 54 2249 172 [81],
    mkBlock tmhssN2304.weights 56 2247 172 [84],
-   mkBlock tmhssN2304.weights 58 2245 172 [87],
-   mkBlock tmhssN2304.weights 60 2243 172 [91],
+   mkBlock tmhssN2304.weights 58 2245 172 [87]]
+
+def tmhssN2304.quantum.blocks3 : List Block :=
+  [mkBlock tmhssN2304.weights 60 2243 172 [91],
    mkBlock tmhssN2304.weights 62 2241 172 [93],
    mkBlock tmhssN2304.weights 64 2239 172 [96],
    mkBlock tmhssN2304.weights 66 2237 172 [99],
@@ -126,12 +166,34 @@ def tmhssN2304.quantum.blocks : List Block :=
    mkBlock tmhssN2304.weights 76 2227 172 [115],
    mkBlock tmhssN2304.weights 78 0 50 [55, 56, 63, 65, 72, 74, 81, 83, 90, 92, 99, 101, 108, 115]]
 
+def tmhssN2304.quantum.blocks : List Block :=
+  tmhssN2304.quantum.blocks0 ++ (tmhssN2304.quantum.blocks1 ++ (tmhssN2304.quantum.blocks2 ++ (tmhssN2304.quantum.blocks3)))
+
+theorem tmhssN2304.quantum.hyb0 :
+    hybridChunkOK tmhssN2304.params validationQuantum (log2Hi 2304) 46 1 tmhssN2304.weights 179 2227 172 tmhssN2304.quantum.blocks0 = true := by decide +kernel
+
+theorem tmhssN2304.quantum.hyb1 :
+    hybridChunkOK tmhssN2304.params validationQuantum (log2Hi 2304) 46 1 tmhssN2304.weights 179 2227 172 tmhssN2304.quantum.blocks1 = true := by decide +kernel
+
+theorem tmhssN2304.quantum.hyb2 :
+    hybridChunkOK tmhssN2304.params validationQuantum (log2Hi 2304) 46 1 tmhssN2304.weights 179 2227 172 tmhssN2304.quantum.blocks2 = true := by decide +kernel
+
+theorem tmhssN2304.quantum.hyb3 :
+    hybridChunkOK tmhssN2304.params validationQuantum (log2Hi 2304) 46 1 tmhssN2304.weights 179 2227 172 tmhssN2304.quantum.blocks3 = true := by decide +kernel
+
+theorem tmhssN2304.quantum.hybPre :
+    hybridPreOK tmhssN2304.params validationQuantum 46 1 tmhssN2304.weights 179 2227 172 tmhssN2304.quantum.blocks = true := by decide +kernel
+
 /-- `tmhssN2304`, quantum: primal `β ≥ 182` (46.8 bits), dual `≥ 46.7`, hybrid `≥ 46.0` bits. -/
 theorem tmhssN2304.quantum :
     RowBoundAut tmhssN2304.params validationQuantum 2304 tmhssN2304.weights 182 (467, 10) (46, 1) :=
-  rowBoundAut_of_checks (βd := 182) (βh := 179) (nr0 := 2227) (β0 := 172)
+  rowBoundAut_of_parts (βd := 182) (βh := 179) (nr0 := 2227) (β0 := 172)
     (blocks := tmhssN2304.quantum.blocks) (by decide) (by decide) (by decide +kernel) (by decide) (by decide)
-    (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) (by exact tmhssN2304.quantum.hybPre)
+    (by exact (hybridChunkOK_append (a := tmhssN2304.quantum.blocks0) (b := tmhssN2304.quantum.blocks1 ++ (tmhssN2304.quantum.blocks2 ++ (tmhssN2304.quantum.blocks3)))
+      tmhssN2304.quantum.hyb0 (hybridChunkOK_append (a := tmhssN2304.quantum.blocks1) (b := tmhssN2304.quantum.blocks2 ++ (tmhssN2304.quantum.blocks3))
+      tmhssN2304.quantum.hyb1 (hybridChunkOK_append (a := tmhssN2304.quantum.blocks2) (b := tmhssN2304.quantum.blocks3)
+      tmhssN2304.quantum.hyb2 tmhssN2304.quantum.hyb3))))
 
 /-! ## `tmhssN4608`: TM-HSS deployed ring, `q = 2^27 p61`; uniform ternary secret, bit-minus-bit error
 
@@ -142,7 +204,7 @@ def tmhssN4608.weights : List Nat := [1, 1, 1]
 
 theorem tmhssN4608.dist : Views.VarOK tmhssN4608.params tmhssN4608.weights [1, 2, 1] := by decide
 
-def tmhssN4608.classical.blocks : List Block :=
+def tmhssN4608.classical.blocks0 : List Block :=
   [mkBlock tmhssN4608.weights 0 4607 475 [],
    mkBlock tmhssN4608.weights 2 4605 475 [],
    mkBlock tmhssN4608.weights 4 4603 475 [],
@@ -152,8 +214,10 @@ def tmhssN4608.classical.blocks : List Block :=
    mkBlock tmhssN4608.weights 12 4595 475 [],
    mkBlock tmhssN4608.weights 14 4593 475 [],
    mkBlock tmhssN4608.weights 16 4591 475 [],
-   mkBlock tmhssN4608.weights 18 4589 475 [],
-   mkBlock tmhssN4608.weights 20 4587 475 [],
+   mkBlock tmhssN4608.weights 18 4589 475 []]
+
+def tmhssN4608.classical.blocks1 : List Block :=
+  [mkBlock tmhssN4608.weights 20 4587 475 [],
    mkBlock tmhssN4608.weights 22 4585 475 [],
    mkBlock tmhssN4608.weights 24 4583 475 [],
    mkBlock tmhssN4608.weights 26 4581 475 [],
@@ -162,8 +226,10 @@ def tmhssN4608.classical.blocks : List Block :=
    mkBlock tmhssN4608.weights 32 4575 475 [],
    mkBlock tmhssN4608.weights 34 4573 475 [],
    mkBlock tmhssN4608.weights 36 4571 475 [],
-   mkBlock tmhssN4608.weights 38 4569 475 [],
-   mkBlock tmhssN4608.weights 40 4567 475 [],
+   mkBlock tmhssN4608.weights 38 4569 475 []]
+
+def tmhssN4608.classical.blocks2 : List Block :=
+  [mkBlock tmhssN4608.weights 40 4567 475 [],
    mkBlock tmhssN4608.weights 42 4565 475 [63],
    mkBlock tmhssN4608.weights 44 4563 475 [67],
    mkBlock tmhssN4608.weights 46 4561 475 [70],
@@ -172,8 +238,10 @@ def tmhssN4608.classical.blocks : List Block :=
    mkBlock tmhssN4608.weights 52 4555 475 [79],
    mkBlock tmhssN4608.weights 54 4553 475 [82],
    mkBlock tmhssN4608.weights 56 4551 475 [84],
-   mkBlock tmhssN4608.weights 58 4549 475 [88],
-   mkBlock tmhssN4608.weights 60 4547 475 [91],
+   mkBlock tmhssN4608.weights 58 4549 475 [88]]
+
+def tmhssN4608.classical.blocks3 : List Block :=
+  [mkBlock tmhssN4608.weights 60 4547 475 [91],
    mkBlock tmhssN4608.weights 62 4545 475 [93],
    mkBlock tmhssN4608.weights 64 4543 475 [97],
    mkBlock tmhssN4608.weights 66 4541 475 [100],
@@ -182,8 +250,10 @@ def tmhssN4608.classical.blocks : List Block :=
    mkBlock tmhssN4608.weights 72 4535 475 [109],
    mkBlock tmhssN4608.weights 74 4533 475 [112],
    mkBlock tmhssN4608.weights 76 4531 475 [114],
-   mkBlock tmhssN4608.weights 78 4529 475 [118],
-   mkBlock tmhssN4608.weights 80 4527 475 [121],
+   mkBlock tmhssN4608.weights 78 4529 475 [118]]
+
+def tmhssN4608.classical.blocks4 : List Block :=
+  [mkBlock tmhssN4608.weights 80 4527 475 [121],
    mkBlock tmhssN4608.weights 82 4525 475 [123],
    mkBlock tmhssN4608.weights 84 4523 475 [127],
    mkBlock tmhssN4608.weights 86 4521 475 [130],
@@ -192,8 +262,10 @@ def tmhssN4608.classical.blocks : List Block :=
    mkBlock tmhssN4608.weights 92 4515 475 [139],
    mkBlock tmhssN4608.weights 94 4513 475 [142],
    mkBlock tmhssN4608.weights 96 4511 475 [144],
-   mkBlock tmhssN4608.weights 98 4509 475 [148],
-   mkBlock tmhssN4608.weights 100 4507 475 [151],
+   mkBlock tmhssN4608.weights 98 4509 475 [148]]
+
+def tmhssN4608.classical.blocks5 : List Block :=
+  [mkBlock tmhssN4608.weights 100 4507 475 [151],
    mkBlock tmhssN4608.weights 102 4505 475 [153],
    mkBlock tmhssN4608.weights 104 4503 475 [156],
    mkBlock tmhssN4608.weights 106 4501 475 [160],
@@ -202,8 +274,10 @@ def tmhssN4608.classical.blocks : List Block :=
    mkBlock tmhssN4608.weights 112 4495 475 [161],
    mkBlock tmhssN4608.weights 114 4493 475 [161],
    mkBlock tmhssN4608.weights 116 4491 475 [161],
-   mkBlock tmhssN4608.weights 118 4489 475 [161],
-   mkBlock tmhssN4608.weights 120 4487 475 [161],
+   mkBlock tmhssN4608.weights 118 4489 475 [161]]
+
+def tmhssN4608.classical.blocks6 : List Block :=
+  [mkBlock tmhssN4608.weights 120 4487 475 [161],
    mkBlock tmhssN4608.weights 122 4485 475 [161],
    mkBlock tmhssN4608.weights 124 4483 475 [161],
    mkBlock tmhssN4608.weights 126 4481 475 [161],
@@ -212,25 +286,65 @@ def tmhssN4608.classical.blocks : List Block :=
    mkBlock tmhssN4608.weights 144 4457 475 [161],
    mkBlock tmhssN4608.weights 152 4449 475 [161],
    mkBlock tmhssN4608.weights 160 4441 475 [161],
-   mkBlock tmhssN4608.weights 168 4433 475 [161],
-   mkBlock tmhssN4608.weights 176 4425 475 [161],
+   mkBlock tmhssN4608.weights 168 4433 475 [161]]
+
+def tmhssN4608.classical.blocks7 : List Block :=
+  [mkBlock tmhssN4608.weights 176 4425 475 [161],
    mkBlock tmhssN4608.weights 184 4417 475 [161],
    mkBlock tmhssN4608.weights 192 4409 475 [161],
    mkBlock tmhssN4608.weights 200 4404 475 [161],
    mkBlock tmhssN4608.weights 205 0 50 [60, 80, 161]]
 
+def tmhssN4608.classical.blocks : List Block :=
+  tmhssN4608.classical.blocks0 ++ (tmhssN4608.classical.blocks1 ++ (tmhssN4608.classical.blocks2 ++ (tmhssN4608.classical.blocks3 ++ (tmhssN4608.classical.blocks4 ++ (tmhssN4608.classical.blocks5 ++ (tmhssN4608.classical.blocks6 ++ (tmhssN4608.classical.blocks7)))))))
+
+theorem tmhssN4608.classical.hyb0 :
+    hybridChunkOK tmhssN4608.params validationClassical (log2Hi 4608) 146 1 tmhssN4608.weights 500 4404 475 tmhssN4608.classical.blocks0 = true := by decide +kernel
+
+theorem tmhssN4608.classical.hyb1 :
+    hybridChunkOK tmhssN4608.params validationClassical (log2Hi 4608) 146 1 tmhssN4608.weights 500 4404 475 tmhssN4608.classical.blocks1 = true := by decide +kernel
+
+theorem tmhssN4608.classical.hyb2 :
+    hybridChunkOK tmhssN4608.params validationClassical (log2Hi 4608) 146 1 tmhssN4608.weights 500 4404 475 tmhssN4608.classical.blocks2 = true := by decide +kernel
+
+theorem tmhssN4608.classical.hyb3 :
+    hybridChunkOK tmhssN4608.params validationClassical (log2Hi 4608) 146 1 tmhssN4608.weights 500 4404 475 tmhssN4608.classical.blocks3 = true := by decide +kernel
+
+theorem tmhssN4608.classical.hyb4 :
+    hybridChunkOK tmhssN4608.params validationClassical (log2Hi 4608) 146 1 tmhssN4608.weights 500 4404 475 tmhssN4608.classical.blocks4 = true := by decide +kernel
+
+theorem tmhssN4608.classical.hyb5 :
+    hybridChunkOK tmhssN4608.params validationClassical (log2Hi 4608) 146 1 tmhssN4608.weights 500 4404 475 tmhssN4608.classical.blocks5 = true := by decide +kernel
+
+theorem tmhssN4608.classical.hyb6 :
+    hybridChunkOK tmhssN4608.params validationClassical (log2Hi 4608) 146 1 tmhssN4608.weights 500 4404 475 tmhssN4608.classical.blocks6 = true := by decide +kernel
+
+theorem tmhssN4608.classical.hyb7 :
+    hybridChunkOK tmhssN4608.params validationClassical (log2Hi 4608) 146 1 tmhssN4608.weights 500 4404 475 tmhssN4608.classical.blocks7 = true := by decide +kernel
+
+theorem tmhssN4608.classical.hybPre :
+    hybridPreOK tmhssN4608.params validationClassical 146 1 tmhssN4608.weights 500 4404 475 tmhssN4608.classical.blocks = true := by decide +kernel
+
 /-- `tmhssN4608`, classical: primal `β ≥ 506` (147.8 bits), dual `≥ 147.7`, hybrid `≥ 146.0` bits. -/
 theorem tmhssN4608.classical :
     RowBoundAut tmhssN4608.params validationClassical 4608 tmhssN4608.weights 506 (1477, 10) (146, 1) :=
-  rowBoundAut_of_checks (βd := 506) (βh := 500) (nr0 := 4404) (β0 := 475)
+  rowBoundAut_of_parts (βd := 506) (βh := 500) (nr0 := 4404) (β0 := 475)
     (blocks := tmhssN4608.classical.blocks) (by decide) (by decide) (by decide +kernel) (by decide) (by decide)
-    (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) (by exact tmhssN4608.classical.hybPre)
+    (by exact (hybridChunkOK_append (a := tmhssN4608.classical.blocks0) (b := tmhssN4608.classical.blocks1 ++ (tmhssN4608.classical.blocks2 ++ (tmhssN4608.classical.blocks3 ++ (tmhssN4608.classical.blocks4 ++ (tmhssN4608.classical.blocks5 ++ (tmhssN4608.classical.blocks6 ++ (tmhssN4608.classical.blocks7)))))))
+      tmhssN4608.classical.hyb0 (hybridChunkOK_append (a := tmhssN4608.classical.blocks1) (b := tmhssN4608.classical.blocks2 ++ (tmhssN4608.classical.blocks3 ++ (tmhssN4608.classical.blocks4 ++ (tmhssN4608.classical.blocks5 ++ (tmhssN4608.classical.blocks6 ++ (tmhssN4608.classical.blocks7))))))
+      tmhssN4608.classical.hyb1 (hybridChunkOK_append (a := tmhssN4608.classical.blocks2) (b := tmhssN4608.classical.blocks3 ++ (tmhssN4608.classical.blocks4 ++ (tmhssN4608.classical.blocks5 ++ (tmhssN4608.classical.blocks6 ++ (tmhssN4608.classical.blocks7)))))
+      tmhssN4608.classical.hyb2 (hybridChunkOK_append (a := tmhssN4608.classical.blocks3) (b := tmhssN4608.classical.blocks4 ++ (tmhssN4608.classical.blocks5 ++ (tmhssN4608.classical.blocks6 ++ (tmhssN4608.classical.blocks7))))
+      tmhssN4608.classical.hyb3 (hybridChunkOK_append (a := tmhssN4608.classical.blocks4) (b := tmhssN4608.classical.blocks5 ++ (tmhssN4608.classical.blocks6 ++ (tmhssN4608.classical.blocks7)))
+      tmhssN4608.classical.hyb4 (hybridChunkOK_append (a := tmhssN4608.classical.blocks5) (b := tmhssN4608.classical.blocks6 ++ (tmhssN4608.classical.blocks7))
+      tmhssN4608.classical.hyb5 (hybridChunkOK_append (a := tmhssN4608.classical.blocks6) (b := tmhssN4608.classical.blocks7)
+      tmhssN4608.classical.hyb6 tmhssN4608.classical.hyb7))))))))
 
 /-- The primal block size `506` is attained with `m = 4400` samples. -/
 theorem tmhssN4608.primalAttained : PrimalAttainedAt tmhssN4608.params validationClassical 4400 506 :=
   primalAttainedAt_of_witness (by decide) 4400 506 (by decide) (by decide +kernel)
 
-def tmhssN4608.quantum.blocks : List Block :=
+def tmhssN4608.quantum.blocks0 : List Block :=
   [mkBlock tmhssN4608.weights 0 4607 478 [],
    mkBlock tmhssN4608.weights 2 4605 478 [],
    mkBlock tmhssN4608.weights 4 4603 478 [],
@@ -240,8 +354,10 @@ def tmhssN4608.quantum.blocks : List Block :=
    mkBlock tmhssN4608.weights 12 4595 478 [],
    mkBlock tmhssN4608.weights 14 4593 478 [],
    mkBlock tmhssN4608.weights 16 4591 478 [],
-   mkBlock tmhssN4608.weights 18 4589 478 [],
-   mkBlock tmhssN4608.weights 20 4587 478 [],
+   mkBlock tmhssN4608.weights 18 4589 478 []]
+
+def tmhssN4608.quantum.blocks1 : List Block :=
+  [mkBlock tmhssN4608.weights 20 4587 478 [],
    mkBlock tmhssN4608.weights 22 4585 478 [],
    mkBlock tmhssN4608.weights 24 4583 478 [],
    mkBlock tmhssN4608.weights 26 4581 478 [],
@@ -250,8 +366,10 @@ def tmhssN4608.quantum.blocks : List Block :=
    mkBlock tmhssN4608.weights 32 4575 478 [],
    mkBlock tmhssN4608.weights 34 4573 478 [],
    mkBlock tmhssN4608.weights 36 4571 478 [],
-   mkBlock tmhssN4608.weights 38 4569 478 [],
-   mkBlock tmhssN4608.weights 40 4567 478 [],
+   mkBlock tmhssN4608.weights 38 4569 478 []]
+
+def tmhssN4608.quantum.blocks2 : List Block :=
+  [mkBlock tmhssN4608.weights 40 4567 478 [],
    mkBlock tmhssN4608.weights 42 4565 478 [],
    mkBlock tmhssN4608.weights 44 4563 478 [],
    mkBlock tmhssN4608.weights 46 4561 478 [],
@@ -260,8 +378,10 @@ def tmhssN4608.quantum.blocks : List Block :=
    mkBlock tmhssN4608.weights 52 4555 478 [],
    mkBlock tmhssN4608.weights 54 4553 478 [],
    mkBlock tmhssN4608.weights 56 4551 478 [],
-   mkBlock tmhssN4608.weights 58 4549 478 [],
-   mkBlock tmhssN4608.weights 60 4547 478 [],
+   mkBlock tmhssN4608.weights 58 4549 478 []]
+
+def tmhssN4608.quantum.blocks3 : List Block :=
+  [mkBlock tmhssN4608.weights 60 4547 478 [],
    mkBlock tmhssN4608.weights 62 4545 478 [],
    mkBlock tmhssN4608.weights 64 4543 478 [],
    mkBlock tmhssN4608.weights 66 4541 478 [],
@@ -270,8 +390,10 @@ def tmhssN4608.quantum.blocks : List Block :=
    mkBlock tmhssN4608.weights 72 4535 478 [111],
    mkBlock tmhssN4608.weights 74 4533 478 [114],
    mkBlock tmhssN4608.weights 76 4531 478 [117],
-   mkBlock tmhssN4608.weights 78 4529 478 [120],
-   mkBlock tmhssN4608.weights 80 4527 478 [123],
+   mkBlock tmhssN4608.weights 78 4529 478 [120]]
+
+def tmhssN4608.quantum.blocks4 : List Block :=
+  [mkBlock tmhssN4608.weights 80 4527 478 [123],
    mkBlock tmhssN4608.weights 82 4525 478 [126],
    mkBlock tmhssN4608.weights 84 4523 478 [129],
    mkBlock tmhssN4608.weights 86 4521 478 [132],
@@ -280,8 +402,10 @@ def tmhssN4608.quantum.blocks : List Block :=
    mkBlock tmhssN4608.weights 92 4515 478 [141],
    mkBlock tmhssN4608.weights 94 4513 478 [144],
    mkBlock tmhssN4608.weights 96 4511 478 [147],
-   mkBlock tmhssN4608.weights 98 4509 478 [150],
-   mkBlock tmhssN4608.weights 100 4507 478 [154],
+   mkBlock tmhssN4608.weights 98 4509 478 [150]]
+
+def tmhssN4608.quantum.blocks5 : List Block :=
+  [mkBlock tmhssN4608.weights 100 4507 478 [154],
    mkBlock tmhssN4608.weights 102 4505 478 [156],
    mkBlock tmhssN4608.weights 104 4503 478 [159],
    mkBlock tmhssN4608.weights 106 4501 478 [163],
@@ -290,8 +414,10 @@ def tmhssN4608.quantum.blocks : List Block :=
    mkBlock tmhssN4608.weights 112 4495 478 [172],
    mkBlock tmhssN4608.weights 114 4493 478 [175],
    mkBlock tmhssN4608.weights 116 4491 478 [177],
-   mkBlock tmhssN4608.weights 118 4489 478 [181],
-   mkBlock tmhssN4608.weights 120 4487 478 [184],
+   mkBlock tmhssN4608.weights 118 4489 478 [181]]
+
+def tmhssN4608.quantum.blocks6 : List Block :=
+  [mkBlock tmhssN4608.weights 120 4487 478 [184],
    mkBlock tmhssN4608.weights 122 4485 478 [186],
    mkBlock tmhssN4608.weights 124 4483 478 [190],
    mkBlock tmhssN4608.weights 126 4481 478 [193],
@@ -300,16 +426,56 @@ def tmhssN4608.quantum.blocks : List Block :=
    mkBlock tmhssN4608.weights 144 4457 478 [219],
    mkBlock tmhssN4608.weights 152 4449 478 [231],
    mkBlock tmhssN4608.weights 160 4441 478 [244],
-   mkBlock tmhssN4608.weights 168 4433 478 [256],
-   mkBlock tmhssN4608.weights 176 4427 478 [268],
+   mkBlock tmhssN4608.weights 168 4433 478 [256]]
+
+def tmhssN4608.quantum.blocks7 : List Block :=
+  [mkBlock tmhssN4608.weights 176 4427 478 [268],
    mkBlock tmhssN4608.weights 182 0 50 [57, 58, 65, 66, 73, 74, 81, 82, 89, 90, 97, 98, 105, 106, 113, 114, 121, 122, 129, 130, 137, 138, 145, 146, 153, 154, 161, 162, 169, 170, 177, 178, 185, 186, 193, 194, 201, 202, 209, 210, 217, 218, 225, 226, 233, 234, 241, 242, 249, 250, 257, 258, 265, 266, 273, 280]]
+
+def tmhssN4608.quantum.blocks : List Block :=
+  tmhssN4608.quantum.blocks0 ++ (tmhssN4608.quantum.blocks1 ++ (tmhssN4608.quantum.blocks2 ++ (tmhssN4608.quantum.blocks3 ++ (tmhssN4608.quantum.blocks4 ++ (tmhssN4608.quantum.blocks5 ++ (tmhssN4608.quantum.blocks6 ++ (tmhssN4608.quantum.blocks7)))))))
+
+theorem tmhssN4608.quantum.hyb0 :
+    hybridChunkOK tmhssN4608.params validationQuantum (log2Hi 4608) 637 5 tmhssN4608.weights 496 4427 478 tmhssN4608.quantum.blocks0 = true := by decide +kernel
+
+theorem tmhssN4608.quantum.hyb1 :
+    hybridChunkOK tmhssN4608.params validationQuantum (log2Hi 4608) 637 5 tmhssN4608.weights 496 4427 478 tmhssN4608.quantum.blocks1 = true := by decide +kernel
+
+theorem tmhssN4608.quantum.hyb2 :
+    hybridChunkOK tmhssN4608.params validationQuantum (log2Hi 4608) 637 5 tmhssN4608.weights 496 4427 478 tmhssN4608.quantum.blocks2 = true := by decide +kernel
+
+theorem tmhssN4608.quantum.hyb3 :
+    hybridChunkOK tmhssN4608.params validationQuantum (log2Hi 4608) 637 5 tmhssN4608.weights 496 4427 478 tmhssN4608.quantum.blocks3 = true := by decide +kernel
+
+theorem tmhssN4608.quantum.hyb4 :
+    hybridChunkOK tmhssN4608.params validationQuantum (log2Hi 4608) 637 5 tmhssN4608.weights 496 4427 478 tmhssN4608.quantum.blocks4 = true := by decide +kernel
+
+theorem tmhssN4608.quantum.hyb5 :
+    hybridChunkOK tmhssN4608.params validationQuantum (log2Hi 4608) 637 5 tmhssN4608.weights 496 4427 478 tmhssN4608.quantum.blocks5 = true := by decide +kernel
+
+theorem tmhssN4608.quantum.hyb6 :
+    hybridChunkOK tmhssN4608.params validationQuantum (log2Hi 4608) 637 5 tmhssN4608.weights 496 4427 478 tmhssN4608.quantum.blocks6 = true := by decide +kernel
+
+theorem tmhssN4608.quantum.hyb7 :
+    hybridChunkOK tmhssN4608.params validationQuantum (log2Hi 4608) 637 5 tmhssN4608.weights 496 4427 478 tmhssN4608.quantum.blocks7 = true := by decide +kernel
+
+theorem tmhssN4608.quantum.hybPre :
+    hybridPreOK tmhssN4608.params validationQuantum 637 5 tmhssN4608.weights 496 4427 478 tmhssN4608.quantum.blocks = true := by decide +kernel
 
 /-- `tmhssN4608`, quantum: primal `β ≥ 506` (130.0 bits), dual `≥ 130.0`, hybrid `≥ 127.4` bits. -/
 theorem tmhssN4608.quantum :
     RowBoundAut tmhssN4608.params validationQuantum 4608 tmhssN4608.weights 506 (130, 1) (637, 5) :=
-  rowBoundAut_of_checks (βd := 506) (βh := 496) (nr0 := 4427) (β0 := 478)
+  rowBoundAut_of_parts (βd := 506) (βh := 496) (nr0 := 4427) (β0 := 478)
     (blocks := tmhssN4608.quantum.blocks) (by decide) (by decide) (by decide +kernel) (by decide) (by decide)
-    (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) (by exact tmhssN4608.quantum.hybPre)
+    (by exact (hybridChunkOK_append (a := tmhssN4608.quantum.blocks0) (b := tmhssN4608.quantum.blocks1 ++ (tmhssN4608.quantum.blocks2 ++ (tmhssN4608.quantum.blocks3 ++ (tmhssN4608.quantum.blocks4 ++ (tmhssN4608.quantum.blocks5 ++ (tmhssN4608.quantum.blocks6 ++ (tmhssN4608.quantum.blocks7)))))))
+      tmhssN4608.quantum.hyb0 (hybridChunkOK_append (a := tmhssN4608.quantum.blocks1) (b := tmhssN4608.quantum.blocks2 ++ (tmhssN4608.quantum.blocks3 ++ (tmhssN4608.quantum.blocks4 ++ (tmhssN4608.quantum.blocks5 ++ (tmhssN4608.quantum.blocks6 ++ (tmhssN4608.quantum.blocks7))))))
+      tmhssN4608.quantum.hyb1 (hybridChunkOK_append (a := tmhssN4608.quantum.blocks2) (b := tmhssN4608.quantum.blocks3 ++ (tmhssN4608.quantum.blocks4 ++ (tmhssN4608.quantum.blocks5 ++ (tmhssN4608.quantum.blocks6 ++ (tmhssN4608.quantum.blocks7)))))
+      tmhssN4608.quantum.hyb2 (hybridChunkOK_append (a := tmhssN4608.quantum.blocks3) (b := tmhssN4608.quantum.blocks4 ++ (tmhssN4608.quantum.blocks5 ++ (tmhssN4608.quantum.blocks6 ++ (tmhssN4608.quantum.blocks7))))
+      tmhssN4608.quantum.hyb3 (hybridChunkOK_append (a := tmhssN4608.quantum.blocks4) (b := tmhssN4608.quantum.blocks5 ++ (tmhssN4608.quantum.blocks6 ++ (tmhssN4608.quantum.blocks7)))
+      tmhssN4608.quantum.hyb4 (hybridChunkOK_append (a := tmhssN4608.quantum.blocks5) (b := tmhssN4608.quantum.blocks6 ++ (tmhssN4608.quantum.blocks7))
+      tmhssN4608.quantum.hyb5 (hybridChunkOK_append (a := tmhssN4608.quantum.blocks6) (b := tmhssN4608.quantum.blocks7)
+      tmhssN4608.quantum.hyb6 tmhssN4608.quantum.hyb7))))))))
 
 /-! ## `tier2RingFhe`: `ring_fhe.rs`, `q = p61`; uniform ternary secret, centred binomial error `cbd21`
 
@@ -320,7 +486,7 @@ def tier2RingFhe.weights : List Nat := [1, 1, 1]
 
 theorem tier2RingFhe.dist : Views.VarOK tier2RingFhe.params tier2RingFhe.weights (Views.shareSum [1, 2, 1] 21) := by decide
 
-def tier2RingFhe.classical.blocks : List Block :=
+def tier2RingFhe.classical.blocks0 : List Block :=
   [mkBlock tier2RingFhe.weights 0 4607 771 [],
    mkBlock tier2RingFhe.weights 2 4605 771 [],
    mkBlock tier2RingFhe.weights 4 4603 771 [],
@@ -330,8 +496,10 @@ def tier2RingFhe.classical.blocks : List Block :=
    mkBlock tier2RingFhe.weights 12 4595 771 [],
    mkBlock tier2RingFhe.weights 14 4593 771 [],
    mkBlock tier2RingFhe.weights 16 4591 771 [],
-   mkBlock tier2RingFhe.weights 18 4589 771 [],
-   mkBlock tier2RingFhe.weights 20 4587 771 [],
+   mkBlock tier2RingFhe.weights 18 4589 771 []]
+
+def tier2RingFhe.classical.blocks1 : List Block :=
+  [mkBlock tier2RingFhe.weights 20 4587 771 [],
    mkBlock tier2RingFhe.weights 22 4585 771 [],
    mkBlock tier2RingFhe.weights 24 4583 771 [],
    mkBlock tier2RingFhe.weights 26 4581 771 [],
@@ -340,8 +508,10 @@ def tier2RingFhe.classical.blocks : List Block :=
    mkBlock tier2RingFhe.weights 32 4575 771 [],
    mkBlock tier2RingFhe.weights 34 4573 771 [],
    mkBlock tier2RingFhe.weights 36 4571 771 [],
-   mkBlock tier2RingFhe.weights 38 4569 771 [],
-   mkBlock tier2RingFhe.weights 40 4567 771 [],
+   mkBlock tier2RingFhe.weights 38 4569 771 []]
+
+def tier2RingFhe.classical.blocks2 : List Block :=
+  [mkBlock tier2RingFhe.weights 40 4567 771 [],
    mkBlock tier2RingFhe.weights 42 4565 771 [],
    mkBlock tier2RingFhe.weights 44 4563 771 [],
    mkBlock tier2RingFhe.weights 46 4561 771 [],
@@ -350,8 +520,10 @@ def tier2RingFhe.classical.blocks : List Block :=
    mkBlock tier2RingFhe.weights 52 4555 771 [],
    mkBlock tier2RingFhe.weights 54 4553 771 [],
    mkBlock tier2RingFhe.weights 56 4551 771 [],
-   mkBlock tier2RingFhe.weights 58 4549 771 [89],
-   mkBlock tier2RingFhe.weights 60 4547 771 [92],
+   mkBlock tier2RingFhe.weights 58 4549 771 [89]]
+
+def tier2RingFhe.classical.blocks3 : List Block :=
+  [mkBlock tier2RingFhe.weights 60 4547 771 [92],
    mkBlock tier2RingFhe.weights 62 4545 771 [95],
    mkBlock tier2RingFhe.weights 64 4543 771 [98],
    mkBlock tier2RingFhe.weights 66 4541 771 [100],
@@ -360,8 +532,10 @@ def tier2RingFhe.classical.blocks : List Block :=
    mkBlock tier2RingFhe.weights 72 4535 771 [109],
    mkBlock tier2RingFhe.weights 74 4533 771 [112],
    mkBlock tier2RingFhe.weights 76 4531 771 [115],
-   mkBlock tier2RingFhe.weights 78 4529 771 [118],
-   mkBlock tier2RingFhe.weights 80 4527 771 [121],
+   mkBlock tier2RingFhe.weights 78 4529 771 [118]]
+
+def tier2RingFhe.classical.blocks4 : List Block :=
+  [mkBlock tier2RingFhe.weights 80 4527 771 [121],
    mkBlock tier2RingFhe.weights 82 4525 771 [124],
    mkBlock tier2RingFhe.weights 84 4523 771 [127],
    mkBlock tier2RingFhe.weights 86 4521 771 [130],
@@ -370,8 +544,10 @@ def tier2RingFhe.classical.blocks : List Block :=
    mkBlock tier2RingFhe.weights 92 4515 771 [138],
    mkBlock tier2RingFhe.weights 94 4513 771 [141],
    mkBlock tier2RingFhe.weights 96 4511 771 [144],
-   mkBlock tier2RingFhe.weights 98 4509 771 [147],
-   mkBlock tier2RingFhe.weights 100 4507 771 [150],
+   mkBlock tier2RingFhe.weights 98 4509 771 [147]]
+
+def tier2RingFhe.classical.blocks5 : List Block :=
+  [mkBlock tier2RingFhe.weights 100 4507 771 [150],
    mkBlock tier2RingFhe.weights 102 4505 771 [153],
    mkBlock tier2RingFhe.weights 104 4503 771 [156],
    mkBlock tier2RingFhe.weights 106 4501 771 [159],
@@ -380,8 +556,10 @@ def tier2RingFhe.classical.blocks : List Block :=
    mkBlock tier2RingFhe.weights 112 4495 771 [167],
    mkBlock tier2RingFhe.weights 114 4493 771 [170],
    mkBlock tier2RingFhe.weights 116 4491 771 [173],
-   mkBlock tier2RingFhe.weights 118 4489 771 [176],
-   mkBlock tier2RingFhe.weights 120 4487 771 [179],
+   mkBlock tier2RingFhe.weights 118 4489 771 [176]]
+
+def tier2RingFhe.classical.blocks6 : List Block :=
+  [mkBlock tier2RingFhe.weights 120 4487 771 [179],
    mkBlock tier2RingFhe.weights 122 4485 771 [182],
    mkBlock tier2RingFhe.weights 124 4483 771 [184],
    mkBlock tier2RingFhe.weights 126 4481 771 [187],
@@ -390,8 +568,10 @@ def tier2RingFhe.classical.blocks : List Block :=
    mkBlock tier2RingFhe.weights 144 4457 771 [212],
    mkBlock tier2RingFhe.weights 152 4449 771 [224],
    mkBlock tier2RingFhe.weights 160 4441 771 [236],
-   mkBlock tier2RingFhe.weights 168 4433 771 [248],
-   mkBlock tier2RingFhe.weights 176 4425 771 [259],
+   mkBlock tier2RingFhe.weights 168 4433 771 [248]]
+
+def tier2RingFhe.classical.blocks7 : List Block :=
+  [mkBlock tier2RingFhe.weights 176 4425 771 [259],
    mkBlock tier2RingFhe.weights 184 4417 771 [259],
    mkBlock tier2RingFhe.weights 192 4409 771 [259],
    mkBlock tier2RingFhe.weights 200 4401 771 [259],
@@ -400,8 +580,10 @@ def tier2RingFhe.classical.blocks : List Block :=
    mkBlock tier2RingFhe.weights 224 4377 771 [259],
    mkBlock tier2RingFhe.weights 232 4369 771 [259],
    mkBlock tier2RingFhe.weights 240 4361 771 [259],
-   mkBlock tier2RingFhe.weights 248 4353 771 [259],
-   mkBlock tier2RingFhe.weights 256 4345 771 [259],
+   mkBlock tier2RingFhe.weights 248 4353 771 [259]]
+
+def tier2RingFhe.classical.blocks8 : List Block :=
+  [mkBlock tier2RingFhe.weights 256 4345 771 [259],
    mkBlock tier2RingFhe.weights 264 4337 771 [259],
    mkBlock tier2RingFhe.weights 272 4329 771 [259],
    mkBlock tier2RingFhe.weights 280 4321 771 [259],
@@ -410,21 +592,69 @@ def tier2RingFhe.classical.blocks : List Block :=
    mkBlock tier2RingFhe.weights 304 4297 771 [259],
    mkBlock tier2RingFhe.weights 312 4289 771 [259],
    mkBlock tier2RingFhe.weights 320 4281 771 [259],
-   mkBlock tier2RingFhe.weights 328 4279 771 [259],
-   mkBlock tier2RingFhe.weights 330 0 50 [60, 64, 129, 259]]
+   mkBlock tier2RingFhe.weights 328 4279 771 [259]]
+
+def tier2RingFhe.classical.blocks9 : List Block :=
+  [mkBlock tier2RingFhe.weights 330 0 50 [60, 64, 129, 259]]
+
+def tier2RingFhe.classical.blocks : List Block :=
+  tier2RingFhe.classical.blocks0 ++ (tier2RingFhe.classical.blocks1 ++ (tier2RingFhe.classical.blocks2 ++ (tier2RingFhe.classical.blocks3 ++ (tier2RingFhe.classical.blocks4 ++ (tier2RingFhe.classical.blocks5 ++ (tier2RingFhe.classical.blocks6 ++ (tier2RingFhe.classical.blocks7 ++ (tier2RingFhe.classical.blocks8 ++ (tier2RingFhe.classical.blocks9)))))))))
+
+theorem tier2RingFhe.classical.hyb0 :
+    hybridChunkOK tier2RingFhe.params validationClassical (log2Hi 4608) 2449 10 tier2RingFhe.weights 839 4279 771 tier2RingFhe.classical.blocks0 = true := by decide +kernel
+
+theorem tier2RingFhe.classical.hyb1 :
+    hybridChunkOK tier2RingFhe.params validationClassical (log2Hi 4608) 2449 10 tier2RingFhe.weights 839 4279 771 tier2RingFhe.classical.blocks1 = true := by decide +kernel
+
+theorem tier2RingFhe.classical.hyb2 :
+    hybridChunkOK tier2RingFhe.params validationClassical (log2Hi 4608) 2449 10 tier2RingFhe.weights 839 4279 771 tier2RingFhe.classical.blocks2 = true := by decide +kernel
+
+theorem tier2RingFhe.classical.hyb3 :
+    hybridChunkOK tier2RingFhe.params validationClassical (log2Hi 4608) 2449 10 tier2RingFhe.weights 839 4279 771 tier2RingFhe.classical.blocks3 = true := by decide +kernel
+
+theorem tier2RingFhe.classical.hyb4 :
+    hybridChunkOK tier2RingFhe.params validationClassical (log2Hi 4608) 2449 10 tier2RingFhe.weights 839 4279 771 tier2RingFhe.classical.blocks4 = true := by decide +kernel
+
+theorem tier2RingFhe.classical.hyb5 :
+    hybridChunkOK tier2RingFhe.params validationClassical (log2Hi 4608) 2449 10 tier2RingFhe.weights 839 4279 771 tier2RingFhe.classical.blocks5 = true := by decide +kernel
+
+theorem tier2RingFhe.classical.hyb6 :
+    hybridChunkOK tier2RingFhe.params validationClassical (log2Hi 4608) 2449 10 tier2RingFhe.weights 839 4279 771 tier2RingFhe.classical.blocks6 = true := by decide +kernel
+
+theorem tier2RingFhe.classical.hyb7 :
+    hybridChunkOK tier2RingFhe.params validationClassical (log2Hi 4608) 2449 10 tier2RingFhe.weights 839 4279 771 tier2RingFhe.classical.blocks7 = true := by decide +kernel
+
+theorem tier2RingFhe.classical.hyb8 :
+    hybridChunkOK tier2RingFhe.params validationClassical (log2Hi 4608) 2449 10 tier2RingFhe.weights 839 4279 771 tier2RingFhe.classical.blocks8 = true := by decide +kernel
+
+theorem tier2RingFhe.classical.hyb9 :
+    hybridChunkOK tier2RingFhe.params validationClassical (log2Hi 4608) 2449 10 tier2RingFhe.weights 839 4279 771 tier2RingFhe.classical.blocks9 = true := by decide +kernel
+
+theorem tier2RingFhe.classical.hybPre :
+    hybridPreOK tier2RingFhe.params validationClassical 2449 10 tier2RingFhe.weights 839 4279 771 tier2RingFhe.classical.blocks = true := by decide +kernel
 
 /-- `tier2RingFhe`, classical: primal `β ≥ 853` (249.1 bits), dual `≥ 248.7`, hybrid `≥ 244.9` bits. -/
 theorem tier2RingFhe.classical :
     RowBoundAut tier2RingFhe.params validationClassical 4608 tier2RingFhe.weights 853 (2487, 10) (2449, 10) :=
-  rowBoundAut_of_checks (βd := 852) (βh := 839) (nr0 := 4279) (β0 := 771)
+  rowBoundAut_of_parts (βd := 852) (βh := 839) (nr0 := 4279) (β0 := 771)
     (blocks := tier2RingFhe.classical.blocks) (by decide) (by decide) (by decide +kernel) (by decide) (by decide)
-    (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) (by exact tier2RingFhe.classical.hybPre)
+    (by exact (hybridChunkOK_append (a := tier2RingFhe.classical.blocks0) (b := tier2RingFhe.classical.blocks1 ++ (tier2RingFhe.classical.blocks2 ++ (tier2RingFhe.classical.blocks3 ++ (tier2RingFhe.classical.blocks4 ++ (tier2RingFhe.classical.blocks5 ++ (tier2RingFhe.classical.blocks6 ++ (tier2RingFhe.classical.blocks7 ++ (tier2RingFhe.classical.blocks8 ++ (tier2RingFhe.classical.blocks9)))))))))
+      tier2RingFhe.classical.hyb0 (hybridChunkOK_append (a := tier2RingFhe.classical.blocks1) (b := tier2RingFhe.classical.blocks2 ++ (tier2RingFhe.classical.blocks3 ++ (tier2RingFhe.classical.blocks4 ++ (tier2RingFhe.classical.blocks5 ++ (tier2RingFhe.classical.blocks6 ++ (tier2RingFhe.classical.blocks7 ++ (tier2RingFhe.classical.blocks8 ++ (tier2RingFhe.classical.blocks9))))))))
+      tier2RingFhe.classical.hyb1 (hybridChunkOK_append (a := tier2RingFhe.classical.blocks2) (b := tier2RingFhe.classical.blocks3 ++ (tier2RingFhe.classical.blocks4 ++ (tier2RingFhe.classical.blocks5 ++ (tier2RingFhe.classical.blocks6 ++ (tier2RingFhe.classical.blocks7 ++ (tier2RingFhe.classical.blocks8 ++ (tier2RingFhe.classical.blocks9)))))))
+      tier2RingFhe.classical.hyb2 (hybridChunkOK_append (a := tier2RingFhe.classical.blocks3) (b := tier2RingFhe.classical.blocks4 ++ (tier2RingFhe.classical.blocks5 ++ (tier2RingFhe.classical.blocks6 ++ (tier2RingFhe.classical.blocks7 ++ (tier2RingFhe.classical.blocks8 ++ (tier2RingFhe.classical.blocks9))))))
+      tier2RingFhe.classical.hyb3 (hybridChunkOK_append (a := tier2RingFhe.classical.blocks4) (b := tier2RingFhe.classical.blocks5 ++ (tier2RingFhe.classical.blocks6 ++ (tier2RingFhe.classical.blocks7 ++ (tier2RingFhe.classical.blocks8 ++ (tier2RingFhe.classical.blocks9)))))
+      tier2RingFhe.classical.hyb4 (hybridChunkOK_append (a := tier2RingFhe.classical.blocks5) (b := tier2RingFhe.classical.blocks6 ++ (tier2RingFhe.classical.blocks7 ++ (tier2RingFhe.classical.blocks8 ++ (tier2RingFhe.classical.blocks9))))
+      tier2RingFhe.classical.hyb5 (hybridChunkOK_append (a := tier2RingFhe.classical.blocks6) (b := tier2RingFhe.classical.blocks7 ++ (tier2RingFhe.classical.blocks8 ++ (tier2RingFhe.classical.blocks9)))
+      tier2RingFhe.classical.hyb6 (hybridChunkOK_append (a := tier2RingFhe.classical.blocks7) (b := tier2RingFhe.classical.blocks8 ++ (tier2RingFhe.classical.blocks9))
+      tier2RingFhe.classical.hyb7 (hybridChunkOK_append (a := tier2RingFhe.classical.blocks8) (b := tier2RingFhe.classical.blocks9)
+      tier2RingFhe.classical.hyb8 tier2RingFhe.classical.hyb9))))))))))
 
 /-- The primal block size `853` is attained with `m = 4384` samples. -/
 theorem tier2RingFhe.primalAttained : PrimalAttainedAt tier2RingFhe.params validationClassical 4384 853 :=
   primalAttainedAt_of_witness (by decide) 4384 853 (by decide) (by decide +kernel)
 
-def tier2RingFhe.quantum.blocks : List Block :=
+def tier2RingFhe.quantum.blocks0 : List Block :=
   [mkBlock tier2RingFhe.weights 0 4607 782 [],
    mkBlock tier2RingFhe.weights 2 4605 782 [],
    mkBlock tier2RingFhe.weights 4 4603 782 [],
@@ -434,8 +664,10 @@ def tier2RingFhe.quantum.blocks : List Block :=
    mkBlock tier2RingFhe.weights 12 4595 782 [],
    mkBlock tier2RingFhe.weights 14 4593 782 [],
    mkBlock tier2RingFhe.weights 16 4591 782 [],
-   mkBlock tier2RingFhe.weights 18 4589 782 [],
-   mkBlock tier2RingFhe.weights 20 4587 782 [],
+   mkBlock tier2RingFhe.weights 18 4589 782 []]
+
+def tier2RingFhe.quantum.blocks1 : List Block :=
+  [mkBlock tier2RingFhe.weights 20 4587 782 [],
    mkBlock tier2RingFhe.weights 22 4585 782 [],
    mkBlock tier2RingFhe.weights 24 4583 782 [],
    mkBlock tier2RingFhe.weights 26 4581 782 [],
@@ -444,8 +676,10 @@ def tier2RingFhe.quantum.blocks : List Block :=
    mkBlock tier2RingFhe.weights 32 4575 782 [],
    mkBlock tier2RingFhe.weights 34 4573 782 [],
    mkBlock tier2RingFhe.weights 36 4571 782 [],
-   mkBlock tier2RingFhe.weights 38 4569 782 [],
-   mkBlock tier2RingFhe.weights 40 4567 782 [],
+   mkBlock tier2RingFhe.weights 38 4569 782 []]
+
+def tier2RingFhe.quantum.blocks2 : List Block :=
+  [mkBlock tier2RingFhe.weights 40 4567 782 [],
    mkBlock tier2RingFhe.weights 42 4565 782 [],
    mkBlock tier2RingFhe.weights 44 4563 782 [],
    mkBlock tier2RingFhe.weights 46 4561 782 [],
@@ -454,8 +688,10 @@ def tier2RingFhe.quantum.blocks : List Block :=
    mkBlock tier2RingFhe.weights 52 4555 782 [],
    mkBlock tier2RingFhe.weights 54 4553 782 [],
    mkBlock tier2RingFhe.weights 56 4551 782 [],
-   mkBlock tier2RingFhe.weights 58 4549 782 [],
-   mkBlock tier2RingFhe.weights 60 4547 782 [],
+   mkBlock tier2RingFhe.weights 58 4549 782 []]
+
+def tier2RingFhe.quantum.blocks3 : List Block :=
+  [mkBlock tier2RingFhe.weights 60 4547 782 [],
    mkBlock tier2RingFhe.weights 62 4545 782 [],
    mkBlock tier2RingFhe.weights 64 4543 782 [],
    mkBlock tier2RingFhe.weights 66 4541 782 [],
@@ -464,8 +700,10 @@ def tier2RingFhe.quantum.blocks : List Block :=
    mkBlock tier2RingFhe.weights 72 4535 782 [],
    mkBlock tier2RingFhe.weights 74 4533 782 [],
    mkBlock tier2RingFhe.weights 76 4531 782 [],
-   mkBlock tier2RingFhe.weights 78 4529 782 [],
-   mkBlock tier2RingFhe.weights 80 4527 782 [],
+   mkBlock tier2RingFhe.weights 78 4529 782 []]
+
+def tier2RingFhe.quantum.blocks4 : List Block :=
+  [mkBlock tier2RingFhe.weights 80 4527 782 [],
    mkBlock tier2RingFhe.weights 82 4525 782 [],
    mkBlock tier2RingFhe.weights 84 4523 782 [],
    mkBlock tier2RingFhe.weights 86 4521 782 [],
@@ -474,8 +712,10 @@ def tier2RingFhe.quantum.blocks : List Block :=
    mkBlock tier2RingFhe.weights 92 4515 782 [],
    mkBlock tier2RingFhe.weights 94 4513 782 [],
    mkBlock tier2RingFhe.weights 96 4511 782 [],
-   mkBlock tier2RingFhe.weights 98 4509 782 [],
-   mkBlock tier2RingFhe.weights 100 4507 782 [],
+   mkBlock tier2RingFhe.weights 98 4509 782 []]
+
+def tier2RingFhe.quantum.blocks5 : List Block :=
+  [mkBlock tier2RingFhe.weights 100 4507 782 [],
    mkBlock tier2RingFhe.weights 102 4505 782 [],
    mkBlock tier2RingFhe.weights 104 4503 782 [],
    mkBlock tier2RingFhe.weights 106 4501 782 [],
@@ -484,8 +724,10 @@ def tier2RingFhe.quantum.blocks : List Block :=
    mkBlock tier2RingFhe.weights 112 4495 782 [175],
    mkBlock tier2RingFhe.weights 114 4493 782 [178],
    mkBlock tier2RingFhe.weights 116 4491 782 [180],
-   mkBlock tier2RingFhe.weights 118 4489 782 [183],
-   mkBlock tier2RingFhe.weights 120 4487 782 [186],
+   mkBlock tier2RingFhe.weights 118 4489 782 [183]]
+
+def tier2RingFhe.quantum.blocks6 : List Block :=
+  [mkBlock tier2RingFhe.weights 120 4487 782 [186],
    mkBlock tier2RingFhe.weights 122 4485 782 [189],
    mkBlock tier2RingFhe.weights 124 4483 782 [192],
    mkBlock tier2RingFhe.weights 126 4481 782 [195],
@@ -494,8 +736,10 @@ def tier2RingFhe.quantum.blocks : List Block :=
    mkBlock tier2RingFhe.weights 144 4457 782 [221],
    mkBlock tier2RingFhe.weights 152 4449 782 [232],
    mkBlock tier2RingFhe.weights 160 4441 782 [244],
-   mkBlock tier2RingFhe.weights 168 4433 782 [256, 259],
-   mkBlock tier2RingFhe.weights 176 4425 782 [268, 274],
+   mkBlock tier2RingFhe.weights 168 4433 782 [256, 259]]
+
+def tier2RingFhe.quantum.blocks7 : List Block :=
+  [mkBlock tier2RingFhe.weights 176 4425 782 [268, 274],
    mkBlock tier2RingFhe.weights 184 4417 782 [280, 288],
    mkBlock tier2RingFhe.weights 192 4409 782 [291, 299],
    mkBlock tier2RingFhe.weights 200 4401 782 [303, 311],
@@ -504,20 +748,64 @@ def tier2RingFhe.quantum.blocks : List Block :=
    mkBlock tier2RingFhe.weights 224 4377 782 [338],
    mkBlock tier2RingFhe.weights 232 4369 782 [349],
    mkBlock tier2RingFhe.weights 240 4361 782 [361],
-   mkBlock tier2RingFhe.weights 248 4353 782 [373],
-   mkBlock tier2RingFhe.weights 256 4345 782 [385],
+   mkBlock tier2RingFhe.weights 248 4353 782 [373]]
+
+def tier2RingFhe.quantum.blocks8 : List Block :=
+  [mkBlock tier2RingFhe.weights 256 4345 782 [385],
    mkBlock tier2RingFhe.weights 264 4337 782 [397],
    mkBlock tier2RingFhe.weights 272 4329 782 [408],
    mkBlock tier2RingFhe.weights 280 4321 782 [420],
    mkBlock tier2RingFhe.weights 288 4320 782 [433],
    mkBlock tier2RingFhe.weights 289 0 50 [57, 59, 66, 68, 75, 77, 84, 86, 93, 95, 102, 104, 111, 113, 120, 122, 129, 131, 138, 140, 147, 149, 156, 158, 165, 167, 174, 176, 183, 185, 192, 194, 201, 203, 210, 212, 219, 221, 228, 230, 237, 239, 246, 248, 255, 257, 264, 266, 273, 275, 282, 284, 291, 293, 300, 302, 309, 311, 318, 320, 327, 329, 336, 338, 345, 347, 354, 356, 363, 365, 372, 374, 381, 383, 390, 392, 399, 401, 408, 410, 417, 419, 426, 428, 435, 437, 444, 451]]
 
+def tier2RingFhe.quantum.blocks : List Block :=
+  tier2RingFhe.quantum.blocks0 ++ (tier2RingFhe.quantum.blocks1 ++ (tier2RingFhe.quantum.blocks2 ++ (tier2RingFhe.quantum.blocks3 ++ (tier2RingFhe.quantum.blocks4 ++ (tier2RingFhe.quantum.blocks5 ++ (tier2RingFhe.quantum.blocks6 ++ (tier2RingFhe.quantum.blocks7 ++ (tier2RingFhe.quantum.blocks8))))))))
+
+theorem tier2RingFhe.quantum.hyb0 :
+    hybridChunkOK tier2RingFhe.params validationQuantum (log2Hi 4608) 1061 5 tier2RingFhe.weights 826 4320 782 tier2RingFhe.quantum.blocks0 = true := by decide +kernel
+
+theorem tier2RingFhe.quantum.hyb1 :
+    hybridChunkOK tier2RingFhe.params validationQuantum (log2Hi 4608) 1061 5 tier2RingFhe.weights 826 4320 782 tier2RingFhe.quantum.blocks1 = true := by decide +kernel
+
+theorem tier2RingFhe.quantum.hyb2 :
+    hybridChunkOK tier2RingFhe.params validationQuantum (log2Hi 4608) 1061 5 tier2RingFhe.weights 826 4320 782 tier2RingFhe.quantum.blocks2 = true := by decide +kernel
+
+theorem tier2RingFhe.quantum.hyb3 :
+    hybridChunkOK tier2RingFhe.params validationQuantum (log2Hi 4608) 1061 5 tier2RingFhe.weights 826 4320 782 tier2RingFhe.quantum.blocks3 = true := by decide +kernel
+
+theorem tier2RingFhe.quantum.hyb4 :
+    hybridChunkOK tier2RingFhe.params validationQuantum (log2Hi 4608) 1061 5 tier2RingFhe.weights 826 4320 782 tier2RingFhe.quantum.blocks4 = true := by decide +kernel
+
+theorem tier2RingFhe.quantum.hyb5 :
+    hybridChunkOK tier2RingFhe.params validationQuantum (log2Hi 4608) 1061 5 tier2RingFhe.weights 826 4320 782 tier2RingFhe.quantum.blocks5 = true := by decide +kernel
+
+theorem tier2RingFhe.quantum.hyb6 :
+    hybridChunkOK tier2RingFhe.params validationQuantum (log2Hi 4608) 1061 5 tier2RingFhe.weights 826 4320 782 tier2RingFhe.quantum.blocks6 = true := by decide +kernel
+
+theorem tier2RingFhe.quantum.hyb7 :
+    hybridChunkOK tier2RingFhe.params validationQuantum (log2Hi 4608) 1061 5 tier2RingFhe.weights 826 4320 782 tier2RingFhe.quantum.blocks7 = true := by decide +kernel
+
+theorem tier2RingFhe.quantum.hyb8 :
+    hybridChunkOK tier2RingFhe.params validationQuantum (log2Hi 4608) 1061 5 tier2RingFhe.weights 826 4320 782 tier2RingFhe.quantum.blocks8 = true := by decide +kernel
+
+theorem tier2RingFhe.quantum.hybPre :
+    hybridPreOK tier2RingFhe.params validationQuantum 1061 5 tier2RingFhe.weights 826 4320 782 tier2RingFhe.quantum.blocks = true := by decide +kernel
+
 /-- `tier2RingFhe`, quantum: primal `β ≥ 853` (219.2 bits), dual `≥ 218.9`, hybrid `≥ 212.2` bits. -/
 theorem tier2RingFhe.quantum :
     RowBoundAut tier2RingFhe.params validationQuantum 4608 tier2RingFhe.weights 853 (2189, 10) (1061, 5) :=
-  rowBoundAut_of_checks (βd := 852) (βh := 826) (nr0 := 4320) (β0 := 782)
+  rowBoundAut_of_parts (βd := 852) (βh := 826) (nr0 := 4320) (β0 := 782)
     (blocks := tier2RingFhe.quantum.blocks) (by decide) (by decide) (by decide +kernel) (by decide) (by decide)
-    (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) (by exact tier2RingFhe.quantum.hybPre)
+    (by exact (hybridChunkOK_append (a := tier2RingFhe.quantum.blocks0) (b := tier2RingFhe.quantum.blocks1 ++ (tier2RingFhe.quantum.blocks2 ++ (tier2RingFhe.quantum.blocks3 ++ (tier2RingFhe.quantum.blocks4 ++ (tier2RingFhe.quantum.blocks5 ++ (tier2RingFhe.quantum.blocks6 ++ (tier2RingFhe.quantum.blocks7 ++ (tier2RingFhe.quantum.blocks8))))))))
+      tier2RingFhe.quantum.hyb0 (hybridChunkOK_append (a := tier2RingFhe.quantum.blocks1) (b := tier2RingFhe.quantum.blocks2 ++ (tier2RingFhe.quantum.blocks3 ++ (tier2RingFhe.quantum.blocks4 ++ (tier2RingFhe.quantum.blocks5 ++ (tier2RingFhe.quantum.blocks6 ++ (tier2RingFhe.quantum.blocks7 ++ (tier2RingFhe.quantum.blocks8)))))))
+      tier2RingFhe.quantum.hyb1 (hybridChunkOK_append (a := tier2RingFhe.quantum.blocks2) (b := tier2RingFhe.quantum.blocks3 ++ (tier2RingFhe.quantum.blocks4 ++ (tier2RingFhe.quantum.blocks5 ++ (tier2RingFhe.quantum.blocks6 ++ (tier2RingFhe.quantum.blocks7 ++ (tier2RingFhe.quantum.blocks8))))))
+      tier2RingFhe.quantum.hyb2 (hybridChunkOK_append (a := tier2RingFhe.quantum.blocks3) (b := tier2RingFhe.quantum.blocks4 ++ (tier2RingFhe.quantum.blocks5 ++ (tier2RingFhe.quantum.blocks6 ++ (tier2RingFhe.quantum.blocks7 ++ (tier2RingFhe.quantum.blocks8)))))
+      tier2RingFhe.quantum.hyb3 (hybridChunkOK_append (a := tier2RingFhe.quantum.blocks4) (b := tier2RingFhe.quantum.blocks5 ++ (tier2RingFhe.quantum.blocks6 ++ (tier2RingFhe.quantum.blocks7 ++ (tier2RingFhe.quantum.blocks8))))
+      tier2RingFhe.quantum.hyb4 (hybridChunkOK_append (a := tier2RingFhe.quantum.blocks5) (b := tier2RingFhe.quantum.blocks6 ++ (tier2RingFhe.quantum.blocks7 ++ (tier2RingFhe.quantum.blocks8)))
+      tier2RingFhe.quantum.hyb5 (hybridChunkOK_append (a := tier2RingFhe.quantum.blocks6) (b := tier2RingFhe.quantum.blocks7 ++ (tier2RingFhe.quantum.blocks8))
+      tier2RingFhe.quantum.hyb6 (hybridChunkOK_append (a := tier2RingFhe.quantum.blocks7) (b := tier2RingFhe.quantum.blocks8)
+      tier2RingFhe.quantum.hyb7 tier2RingFhe.quantum.hyb8)))))))))
 
 /-! ## `bonsai4Plane`: 4-plane variant of the Tier-1 ring; uniform ternary secret, three quarter-ternary error draws
 
@@ -528,7 +816,7 @@ def bonsai4Plane.weights : List Nat := [1, 1, 1]
 
 theorem bonsai4Plane.dist : Views.VarOK bonsai4Plane.params bonsai4Plane.weights (Views.shareSum Views.cmlweNoise 3) := by decide
 
-def bonsai4Plane.classical.blocks : List Block :=
+def bonsai4Plane.classical.blocks0 : List Block :=
   [mkBlock bonsai4Plane.weights 0 2303 623 [],
    mkBlock bonsai4Plane.weights 2 2301 623 [],
    mkBlock bonsai4Plane.weights 4 2299 623 [],
@@ -538,8 +826,10 @@ def bonsai4Plane.classical.blocks : List Block :=
    mkBlock bonsai4Plane.weights 12 2291 623 [],
    mkBlock bonsai4Plane.weights 14 2289 623 [],
    mkBlock bonsai4Plane.weights 16 2287 623 [],
-   mkBlock bonsai4Plane.weights 18 2285 623 [],
-   mkBlock bonsai4Plane.weights 20 2283 623 [],
+   mkBlock bonsai4Plane.weights 18 2285 623 []]
+
+def bonsai4Plane.classical.blocks1 : List Block :=
+  [mkBlock bonsai4Plane.weights 20 2283 623 [],
    mkBlock bonsai4Plane.weights 22 2281 623 [],
    mkBlock bonsai4Plane.weights 24 2279 623 [],
    mkBlock bonsai4Plane.weights 26 2277 623 [],
@@ -548,8 +838,10 @@ def bonsai4Plane.classical.blocks : List Block :=
    mkBlock bonsai4Plane.weights 32 2271 623 [],
    mkBlock bonsai4Plane.weights 34 2269 623 [],
    mkBlock bonsai4Plane.weights 36 2267 623 [],
-   mkBlock bonsai4Plane.weights 38 2265 623 [],
-   mkBlock bonsai4Plane.weights 40 2263 623 [],
+   mkBlock bonsai4Plane.weights 38 2265 623 []]
+
+def bonsai4Plane.classical.blocks2 : List Block :=
+  [mkBlock bonsai4Plane.weights 40 2263 623 [],
    mkBlock bonsai4Plane.weights 42 2261 623 [],
    mkBlock bonsai4Plane.weights 44 2259 623 [],
    mkBlock bonsai4Plane.weights 46 2257 623 [],
@@ -558,8 +850,10 @@ def bonsai4Plane.classical.blocks : List Block :=
    mkBlock bonsai4Plane.weights 52 2251 623 [79],
    mkBlock bonsai4Plane.weights 54 2249 623 [82],
    mkBlock bonsai4Plane.weights 56 2247 623 [85],
-   mkBlock bonsai4Plane.weights 58 2245 623 [87],
-   mkBlock bonsai4Plane.weights 60 2243 623 [90],
+   mkBlock bonsai4Plane.weights 58 2245 623 [87]]
+
+def bonsai4Plane.classical.blocks3 : List Block :=
+  [mkBlock bonsai4Plane.weights 60 2243 623 [90],
    mkBlock bonsai4Plane.weights 62 2241 623 [92],
    mkBlock bonsai4Plane.weights 64 2239 623 [95],
    mkBlock bonsai4Plane.weights 66 2237 623 [98],
@@ -568,8 +862,10 @@ def bonsai4Plane.classical.blocks : List Block :=
    mkBlock bonsai4Plane.weights 72 2231 623 [106],
    mkBlock bonsai4Plane.weights 74 2229 623 [109],
    mkBlock bonsai4Plane.weights 76 2227 623 [112],
-   mkBlock bonsai4Plane.weights 78 2225 623 [114],
-   mkBlock bonsai4Plane.weights 80 2223 623 [117],
+   mkBlock bonsai4Plane.weights 78 2225 623 [114]]
+
+def bonsai4Plane.classical.blocks4 : List Block :=
+  [mkBlock bonsai4Plane.weights 80 2223 623 [117],
    mkBlock bonsai4Plane.weights 82 2221 623 [119],
    mkBlock bonsai4Plane.weights 84 2219 623 [122],
    mkBlock bonsai4Plane.weights 86 2217 623 [125],
@@ -578,8 +874,10 @@ def bonsai4Plane.classical.blocks : List Block :=
    mkBlock bonsai4Plane.weights 92 2211 623 [133],
    mkBlock bonsai4Plane.weights 94 2209 623 [136],
    mkBlock bonsai4Plane.weights 96 2207 623 [138],
-   mkBlock bonsai4Plane.weights 98 2205 623 [141],
-   mkBlock bonsai4Plane.weights 100 2203 623 [144],
+   mkBlock bonsai4Plane.weights 98 2205 623 [141]]
+
+def bonsai4Plane.classical.blocks5 : List Block :=
+  [mkBlock bonsai4Plane.weights 100 2203 623 [144],
    mkBlock bonsai4Plane.weights 102 2201 623 [146],
    mkBlock bonsai4Plane.weights 104 2199 623 [149],
    mkBlock bonsai4Plane.weights 106 2197 623 [152],
@@ -588,8 +886,10 @@ def bonsai4Plane.classical.blocks : List Block :=
    mkBlock bonsai4Plane.weights 112 2191 623 [160],
    mkBlock bonsai4Plane.weights 114 2189 623 [163],
    mkBlock bonsai4Plane.weights 116 2187 623 [165],
-   mkBlock bonsai4Plane.weights 118 2185 623 [168],
-   mkBlock bonsai4Plane.weights 120 2183 623 [171],
+   mkBlock bonsai4Plane.weights 118 2185 623 [168]]
+
+def bonsai4Plane.classical.blocks6 : List Block :=
+  [mkBlock bonsai4Plane.weights 120 2183 623 [171],
    mkBlock bonsai4Plane.weights 122 2181 623 [174],
    mkBlock bonsai4Plane.weights 124 2179 623 [176],
    mkBlock bonsai4Plane.weights 126 2177 623 [179],
@@ -598,8 +898,10 @@ def bonsai4Plane.classical.blocks : List Block :=
    mkBlock bonsai4Plane.weights 144 2153 623 [201],
    mkBlock bonsai4Plane.weights 152 2145 623 [212],
    mkBlock bonsai4Plane.weights 160 2137 623 [223],
-   mkBlock bonsai4Plane.weights 168 2129 623 [226],
-   mkBlock bonsai4Plane.weights 176 2121 623 [226],
+   mkBlock bonsai4Plane.weights 168 2129 623 [226]]
+
+def bonsai4Plane.classical.blocks7 : List Block :=
+  [mkBlock bonsai4Plane.weights 176 2121 623 [226],
    mkBlock bonsai4Plane.weights 184 2113 623 [226],
    mkBlock bonsai4Plane.weights 192 2105 623 [226],
    mkBlock bonsai4Plane.weights 200 2097 623 [226],
@@ -608,25 +910,69 @@ def bonsai4Plane.classical.blocks : List Block :=
    mkBlock bonsai4Plane.weights 224 2073 623 [226],
    mkBlock bonsai4Plane.weights 232 2065 623 [226],
    mkBlock bonsai4Plane.weights 240 2057 623 [226],
-   mkBlock bonsai4Plane.weights 248 2049 623 [226],
-   mkBlock bonsai4Plane.weights 256 2041 623 [226],
+   mkBlock bonsai4Plane.weights 248 2049 623 [226]]
+
+def bonsai4Plane.classical.blocks8 : List Block :=
+  [mkBlock bonsai4Plane.weights 256 2041 623 [226],
    mkBlock bonsai4Plane.weights 264 2033 623 [226],
    mkBlock bonsai4Plane.weights 272 2025 623 [226],
    mkBlock bonsai4Plane.weights 280 2018 623 [226],
    mkBlock bonsai4Plane.weights 287 0 50 [57, 112, 225]]
 
+def bonsai4Plane.classical.blocks : List Block :=
+  bonsai4Plane.classical.blocks0 ++ (bonsai4Plane.classical.blocks1 ++ (bonsai4Plane.classical.blocks2 ++ (bonsai4Plane.classical.blocks3 ++ (bonsai4Plane.classical.blocks4 ++ (bonsai4Plane.classical.blocks5 ++ (bonsai4Plane.classical.blocks6 ++ (bonsai4Plane.classical.blocks7 ++ (bonsai4Plane.classical.blocks8))))))))
+
+theorem bonsai4Plane.classical.hyb0 :
+    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks0 = true := by decide +kernel
+
+theorem bonsai4Plane.classical.hyb1 :
+    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks1 = true := by decide +kernel
+
+theorem bonsai4Plane.classical.hyb2 :
+    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks2 = true := by decide +kernel
+
+theorem bonsai4Plane.classical.hyb3 :
+    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks3 = true := by decide +kernel
+
+theorem bonsai4Plane.classical.hyb4 :
+    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks4 = true := by decide +kernel
+
+theorem bonsai4Plane.classical.hyb5 :
+    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks5 = true := by decide +kernel
+
+theorem bonsai4Plane.classical.hyb6 :
+    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks6 = true := by decide +kernel
+
+theorem bonsai4Plane.classical.hyb7 :
+    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks7 = true := by decide +kernel
+
+theorem bonsai4Plane.classical.hyb8 :
+    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks8 = true := by decide +kernel
+
+theorem bonsai4Plane.classical.hybPre :
+    hybridPreOK bonsai4Plane.params validationClassical 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks = true := by decide +kernel
+
 /-- `bonsai4Plane`, classical: primal `β ≥ 749` (218.7 bits), dual `≥ 218.1`, hybrid `≥ 212.2` bits. -/
 theorem bonsai4Plane.classical :
     RowBoundAut bonsai4Plane.params validationClassical 2304 bonsai4Plane.weights 749 (2181, 10) (1061, 5) :=
-  rowBoundAut_of_checks (βd := 747) (βh := 727) (nr0 := 2018) (β0 := 623)
+  rowBoundAut_of_parts (βd := 747) (βh := 727) (nr0 := 2018) (β0 := 623)
     (blocks := bonsai4Plane.classical.blocks) (by decide) (by decide) (by decide +kernel) (by decide) (by decide)
-    (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) (by exact bonsai4Plane.classical.hybPre)
+    (by exact (hybridChunkOK_append (a := bonsai4Plane.classical.blocks0) (b := bonsai4Plane.classical.blocks1 ++ (bonsai4Plane.classical.blocks2 ++ (bonsai4Plane.classical.blocks3 ++ (bonsai4Plane.classical.blocks4 ++ (bonsai4Plane.classical.blocks5 ++ (bonsai4Plane.classical.blocks6 ++ (bonsai4Plane.classical.blocks7 ++ (bonsai4Plane.classical.blocks8))))))))
+      bonsai4Plane.classical.hyb0 (hybridChunkOK_append (a := bonsai4Plane.classical.blocks1) (b := bonsai4Plane.classical.blocks2 ++ (bonsai4Plane.classical.blocks3 ++ (bonsai4Plane.classical.blocks4 ++ (bonsai4Plane.classical.blocks5 ++ (bonsai4Plane.classical.blocks6 ++ (bonsai4Plane.classical.blocks7 ++ (bonsai4Plane.classical.blocks8)))))))
+      bonsai4Plane.classical.hyb1 (hybridChunkOK_append (a := bonsai4Plane.classical.blocks2) (b := bonsai4Plane.classical.blocks3 ++ (bonsai4Plane.classical.blocks4 ++ (bonsai4Plane.classical.blocks5 ++ (bonsai4Plane.classical.blocks6 ++ (bonsai4Plane.classical.blocks7 ++ (bonsai4Plane.classical.blocks8))))))
+      bonsai4Plane.classical.hyb2 (hybridChunkOK_append (a := bonsai4Plane.classical.blocks3) (b := bonsai4Plane.classical.blocks4 ++ (bonsai4Plane.classical.blocks5 ++ (bonsai4Plane.classical.blocks6 ++ (bonsai4Plane.classical.blocks7 ++ (bonsai4Plane.classical.blocks8)))))
+      bonsai4Plane.classical.hyb3 (hybridChunkOK_append (a := bonsai4Plane.classical.blocks4) (b := bonsai4Plane.classical.blocks5 ++ (bonsai4Plane.classical.blocks6 ++ (bonsai4Plane.classical.blocks7 ++ (bonsai4Plane.classical.blocks8))))
+      bonsai4Plane.classical.hyb4 (hybridChunkOK_append (a := bonsai4Plane.classical.blocks5) (b := bonsai4Plane.classical.blocks6 ++ (bonsai4Plane.classical.blocks7 ++ (bonsai4Plane.classical.blocks8)))
+      bonsai4Plane.classical.hyb5 (hybridChunkOK_append (a := bonsai4Plane.classical.blocks6) (b := bonsai4Plane.classical.blocks7 ++ (bonsai4Plane.classical.blocks8))
+      bonsai4Plane.classical.hyb6 (hybridChunkOK_append (a := bonsai4Plane.classical.blocks7) (b := bonsai4Plane.classical.blocks8)
+      bonsai4Plane.classical.hyb7 bonsai4Plane.classical.hyb8)))))))))
 
 /-- The primal block size `749` is attained with `m = 2080` samples. -/
 theorem bonsai4Plane.primalAttained : PrimalAttainedAt bonsai4Plane.params validationClassical 2080 749 :=
   primalAttainedAt_of_witness (by decide) 2080 749 (by decide) (by decide +kernel)
 
-def bonsai4Plane.quantum.blocks : List Block :=
+def bonsai4Plane.quantum.blocks0 : List Block :=
   [mkBlock bonsai4Plane.weights 0 2303 641 [],
    mkBlock bonsai4Plane.weights 2 2301 641 [],
    mkBlock bonsai4Plane.weights 4 2299 641 [],
@@ -636,8 +982,10 @@ def bonsai4Plane.quantum.blocks : List Block :=
    mkBlock bonsai4Plane.weights 12 2291 641 [],
    mkBlock bonsai4Plane.weights 14 2289 641 [],
    mkBlock bonsai4Plane.weights 16 2287 641 [],
-   mkBlock bonsai4Plane.weights 18 2285 641 [],
-   mkBlock bonsai4Plane.weights 20 2283 641 [],
+   mkBlock bonsai4Plane.weights 18 2285 641 []]
+
+def bonsai4Plane.quantum.blocks1 : List Block :=
+  [mkBlock bonsai4Plane.weights 20 2283 641 [],
    mkBlock bonsai4Plane.weights 22 2281 641 [],
    mkBlock bonsai4Plane.weights 24 2279 641 [],
    mkBlock bonsai4Plane.weights 26 2277 641 [],
@@ -646,8 +994,10 @@ def bonsai4Plane.quantum.blocks : List Block :=
    mkBlock bonsai4Plane.weights 32 2271 641 [],
    mkBlock bonsai4Plane.weights 34 2269 641 [],
    mkBlock bonsai4Plane.weights 36 2267 641 [],
-   mkBlock bonsai4Plane.weights 38 2265 641 [],
-   mkBlock bonsai4Plane.weights 40 2263 641 [],
+   mkBlock bonsai4Plane.weights 38 2265 641 []]
+
+def bonsai4Plane.quantum.blocks2 : List Block :=
+  [mkBlock bonsai4Plane.weights 40 2263 641 [],
    mkBlock bonsai4Plane.weights 42 2261 641 [],
    mkBlock bonsai4Plane.weights 44 2259 641 [],
    mkBlock bonsai4Plane.weights 46 2257 641 [],
@@ -656,8 +1006,10 @@ def bonsai4Plane.quantum.blocks : List Block :=
    mkBlock bonsai4Plane.weights 52 2251 641 [],
    mkBlock bonsai4Plane.weights 54 2249 641 [],
    mkBlock bonsai4Plane.weights 56 2247 641 [],
-   mkBlock bonsai4Plane.weights 58 2245 641 [],
-   mkBlock bonsai4Plane.weights 60 2243 641 [],
+   mkBlock bonsai4Plane.weights 58 2245 641 []]
+
+def bonsai4Plane.quantum.blocks3 : List Block :=
+  [mkBlock bonsai4Plane.weights 60 2243 641 [],
    mkBlock bonsai4Plane.weights 62 2241 641 [],
    mkBlock bonsai4Plane.weights 64 2239 641 [],
    mkBlock bonsai4Plane.weights 66 2237 641 [],
@@ -666,8 +1018,10 @@ def bonsai4Plane.quantum.blocks : List Block :=
    mkBlock bonsai4Plane.weights 72 2231 641 [],
    mkBlock bonsai4Plane.weights 74 2229 641 [],
    mkBlock bonsai4Plane.weights 76 2227 641 [],
-   mkBlock bonsai4Plane.weights 78 2225 641 [],
-   mkBlock bonsai4Plane.weights 80 2223 641 [],
+   mkBlock bonsai4Plane.weights 78 2225 641 []]
+
+def bonsai4Plane.quantum.blocks4 : List Block :=
+  [mkBlock bonsai4Plane.weights 80 2223 641 [],
    mkBlock bonsai4Plane.weights 82 2221 641 [],
    mkBlock bonsai4Plane.weights 84 2219 641 [],
    mkBlock bonsai4Plane.weights 86 2217 641 [],
@@ -676,8 +1030,10 @@ def bonsai4Plane.quantum.blocks : List Block :=
    mkBlock bonsai4Plane.weights 92 2211 641 [],
    mkBlock bonsai4Plane.weights 94 2209 641 [146],
    mkBlock bonsai4Plane.weights 96 2207 641 [148],
-   mkBlock bonsai4Plane.weights 98 2205 641 [152],
-   mkBlock bonsai4Plane.weights 100 2203 641 [154],
+   mkBlock bonsai4Plane.weights 98 2205 641 [152]]
+
+def bonsai4Plane.quantum.blocks5 : List Block :=
+  [mkBlock bonsai4Plane.weights 100 2203 641 [154],
    mkBlock bonsai4Plane.weights 102 2201 641 [157],
    mkBlock bonsai4Plane.weights 104 2199 641 [160],
    mkBlock bonsai4Plane.weights 106 2197 641 [162],
@@ -686,8 +1042,10 @@ def bonsai4Plane.quantum.blocks : List Block :=
    mkBlock bonsai4Plane.weights 112 2191 641 [171],
    mkBlock bonsai4Plane.weights 114 2189 641 [174],
    mkBlock bonsai4Plane.weights 116 2187 641 [176],
-   mkBlock bonsai4Plane.weights 118 2185 641 [179],
-   mkBlock bonsai4Plane.weights 120 2183 641 [182],
+   mkBlock bonsai4Plane.weights 118 2185 641 [179]]
+
+def bonsai4Plane.quantum.blocks6 : List Block :=
+  [mkBlock bonsai4Plane.weights 120 2183 641 [182],
    mkBlock bonsai4Plane.weights 122 2181 641 [185],
    mkBlock bonsai4Plane.weights 124 2179 641 [187],
    mkBlock bonsai4Plane.weights 126 2177 641 [190],
@@ -696,8 +1054,10 @@ def bonsai4Plane.quantum.blocks : List Block :=
    mkBlock bonsai4Plane.weights 144 2153 641 [213, 224],
    mkBlock bonsai4Plane.weights 152 2145 641 [225, 237],
    mkBlock bonsai4Plane.weights 160 2137 641 [236, 249],
-   mkBlock bonsai4Plane.weights 168 2129 641 [246, 262],
-   mkBlock bonsai4Plane.weights 176 2121 641 [257, 274],
+   mkBlock bonsai4Plane.weights 168 2129 641 [246, 262]]
+
+def bonsai4Plane.quantum.blocks7 : List Block :=
+  [mkBlock bonsai4Plane.weights 176 2121 641 [257, 274],
    mkBlock bonsai4Plane.weights 184 2113 641 [269, 287],
    mkBlock bonsai4Plane.weights 192 2105 641 [280, 300],
    mkBlock bonsai4Plane.weights 200 2097 641 [290, 313],
@@ -706,14 +1066,58 @@ def bonsai4Plane.quantum.blocks : List Block :=
    mkBlock bonsai4Plane.weights 224 2073 641 [324],
    mkBlock bonsai4Plane.weights 232 2065 641 [334],
    mkBlock bonsai4Plane.weights 240 2057 641 [346],
-   mkBlock bonsai4Plane.weights 248 2055 641 [358],
-   mkBlock bonsai4Plane.weights 250 0 50 [55, 60, 67, 72, 79, 84, 91, 96, 103, 108, 115, 120, 127, 132, 139, 144, 151, 156, 163, 168, 175, 180, 187, 192, 199, 204, 211, 216, 223, 228, 235, 240, 247, 252, 259, 264, 271, 276, 283, 288, 295, 300, 307, 312, 319, 324, 331, 336, 343, 348, 355, 360, 367, 372, 379, 381, 388]]
+   mkBlock bonsai4Plane.weights 248 2055 641 [358]]
+
+def bonsai4Plane.quantum.blocks8 : List Block :=
+  [mkBlock bonsai4Plane.weights 250 0 50 [55, 60, 67, 72, 79, 84, 91, 96, 103, 108, 115, 120, 127, 132, 139, 144, 151, 156, 163, 168, 175, 180, 187, 192, 199, 204, 211, 216, 223, 228, 235, 240, 247, 252, 259, 264, 271, 276, 283, 288, 295, 300, 307, 312, 319, 324, 331, 336, 343, 348, 355, 360, 367, 372, 379, 381, 388]]
+
+def bonsai4Plane.quantum.blocks : List Block :=
+  bonsai4Plane.quantum.blocks0 ++ (bonsai4Plane.quantum.blocks1 ++ (bonsai4Plane.quantum.blocks2 ++ (bonsai4Plane.quantum.blocks3 ++ (bonsai4Plane.quantum.blocks4 ++ (bonsai4Plane.quantum.blocks5 ++ (bonsai4Plane.quantum.blocks6 ++ (bonsai4Plane.quantum.blocks7 ++ (bonsai4Plane.quantum.blocks8))))))))
+
+theorem bonsai4Plane.quantum.hyb0 :
+    hybridChunkOK bonsai4Plane.params validationQuantum (log2Hi 2304) 911 5 bonsai4Plane.weights 709 2055 641 bonsai4Plane.quantum.blocks0 = true := by decide +kernel
+
+theorem bonsai4Plane.quantum.hyb1 :
+    hybridChunkOK bonsai4Plane.params validationQuantum (log2Hi 2304) 911 5 bonsai4Plane.weights 709 2055 641 bonsai4Plane.quantum.blocks1 = true := by decide +kernel
+
+theorem bonsai4Plane.quantum.hyb2 :
+    hybridChunkOK bonsai4Plane.params validationQuantum (log2Hi 2304) 911 5 bonsai4Plane.weights 709 2055 641 bonsai4Plane.quantum.blocks2 = true := by decide +kernel
+
+theorem bonsai4Plane.quantum.hyb3 :
+    hybridChunkOK bonsai4Plane.params validationQuantum (log2Hi 2304) 911 5 bonsai4Plane.weights 709 2055 641 bonsai4Plane.quantum.blocks3 = true := by decide +kernel
+
+theorem bonsai4Plane.quantum.hyb4 :
+    hybridChunkOK bonsai4Plane.params validationQuantum (log2Hi 2304) 911 5 bonsai4Plane.weights 709 2055 641 bonsai4Plane.quantum.blocks4 = true := by decide +kernel
+
+theorem bonsai4Plane.quantum.hyb5 :
+    hybridChunkOK bonsai4Plane.params validationQuantum (log2Hi 2304) 911 5 bonsai4Plane.weights 709 2055 641 bonsai4Plane.quantum.blocks5 = true := by decide +kernel
+
+theorem bonsai4Plane.quantum.hyb6 :
+    hybridChunkOK bonsai4Plane.params validationQuantum (log2Hi 2304) 911 5 bonsai4Plane.weights 709 2055 641 bonsai4Plane.quantum.blocks6 = true := by decide +kernel
+
+theorem bonsai4Plane.quantum.hyb7 :
+    hybridChunkOK bonsai4Plane.params validationQuantum (log2Hi 2304) 911 5 bonsai4Plane.weights 709 2055 641 bonsai4Plane.quantum.blocks7 = true := by decide +kernel
+
+theorem bonsai4Plane.quantum.hyb8 :
+    hybridChunkOK bonsai4Plane.params validationQuantum (log2Hi 2304) 911 5 bonsai4Plane.weights 709 2055 641 bonsai4Plane.quantum.blocks8 = true := by decide +kernel
+
+theorem bonsai4Plane.quantum.hybPre :
+    hybridPreOK bonsai4Plane.params validationQuantum 911 5 bonsai4Plane.weights 709 2055 641 bonsai4Plane.quantum.blocks = true := by decide +kernel
 
 /-- `bonsai4Plane`, quantum: primal `β ≥ 749` (192.5 bits), dual `≥ 191.9`, hybrid `≥ 182.2` bits. -/
 theorem bonsai4Plane.quantum :
     RowBoundAut bonsai4Plane.params validationQuantum 2304 bonsai4Plane.weights 749 (1919, 10) (911, 5) :=
-  rowBoundAut_of_checks (βd := 747) (βh := 709) (nr0 := 2055) (β0 := 641)
+  rowBoundAut_of_parts (βd := 747) (βh := 709) (nr0 := 2055) (β0 := 641)
     (blocks := bonsai4Plane.quantum.blocks) (by decide) (by decide) (by decide +kernel) (by decide) (by decide)
-    (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) (by exact bonsai4Plane.quantum.hybPre)
+    (by exact (hybridChunkOK_append (a := bonsai4Plane.quantum.blocks0) (b := bonsai4Plane.quantum.blocks1 ++ (bonsai4Plane.quantum.blocks2 ++ (bonsai4Plane.quantum.blocks3 ++ (bonsai4Plane.quantum.blocks4 ++ (bonsai4Plane.quantum.blocks5 ++ (bonsai4Plane.quantum.blocks6 ++ (bonsai4Plane.quantum.blocks7 ++ (bonsai4Plane.quantum.blocks8))))))))
+      bonsai4Plane.quantum.hyb0 (hybridChunkOK_append (a := bonsai4Plane.quantum.blocks1) (b := bonsai4Plane.quantum.blocks2 ++ (bonsai4Plane.quantum.blocks3 ++ (bonsai4Plane.quantum.blocks4 ++ (bonsai4Plane.quantum.blocks5 ++ (bonsai4Plane.quantum.blocks6 ++ (bonsai4Plane.quantum.blocks7 ++ (bonsai4Plane.quantum.blocks8)))))))
+      bonsai4Plane.quantum.hyb1 (hybridChunkOK_append (a := bonsai4Plane.quantum.blocks2) (b := bonsai4Plane.quantum.blocks3 ++ (bonsai4Plane.quantum.blocks4 ++ (bonsai4Plane.quantum.blocks5 ++ (bonsai4Plane.quantum.blocks6 ++ (bonsai4Plane.quantum.blocks7 ++ (bonsai4Plane.quantum.blocks8))))))
+      bonsai4Plane.quantum.hyb2 (hybridChunkOK_append (a := bonsai4Plane.quantum.blocks3) (b := bonsai4Plane.quantum.blocks4 ++ (bonsai4Plane.quantum.blocks5 ++ (bonsai4Plane.quantum.blocks6 ++ (bonsai4Plane.quantum.blocks7 ++ (bonsai4Plane.quantum.blocks8)))))
+      bonsai4Plane.quantum.hyb3 (hybridChunkOK_append (a := bonsai4Plane.quantum.blocks4) (b := bonsai4Plane.quantum.blocks5 ++ (bonsai4Plane.quantum.blocks6 ++ (bonsai4Plane.quantum.blocks7 ++ (bonsai4Plane.quantum.blocks8))))
+      bonsai4Plane.quantum.hyb4 (hybridChunkOK_append (a := bonsai4Plane.quantum.blocks5) (b := bonsai4Plane.quantum.blocks6 ++ (bonsai4Plane.quantum.blocks7 ++ (bonsai4Plane.quantum.blocks8)))
+      bonsai4Plane.quantum.hyb5 (hybridChunkOK_append (a := bonsai4Plane.quantum.blocks6) (b := bonsai4Plane.quantum.blocks7 ++ (bonsai4Plane.quantum.blocks8))
+      bonsai4Plane.quantum.hyb6 (hybridChunkOK_append (a := bonsai4Plane.quantum.blocks7) (b := bonsai4Plane.quantum.blocks8)
+      bonsai4Plane.quantum.hyb7 bonsai4Plane.quantum.hyb8)))))))))
 
 end Hfhss.ConcreteSecurity.Shipped

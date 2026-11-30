@@ -37,13 +37,24 @@ theorem tooth_weigh_needs_distinct :
     ¬ (Guess.lsum (Guess.wt [3]) (List.replicate 5 [0]) * 2
         ≤ (List.replicate 5 [0]).length * (2 * 2) + (Guess.sq [3]).sum ^ 1) := by decide
 
+/-- The hybrid checker of `hybrid_cost_ge` rejects the deployed certificate one notch above its
+    threshold. Only the rejecting piece is evaluated: the second chunk of ten blocks fails (as do the
+    next three), which makes `hybridOK` false by `hybridOK_false_of_chunk`. At the accepted threshold
+    `148.3` every chunk passes (`planes6.classical.hyb0` .. `hyb7`). -/
 theorem tooth_hybrid_rejects_above :
-    hybridOKFast planes6.params spikeClassical 0 1484 10 planes6.weights 509 2359 460
-      planes6.classical.blocks = false := by decide +kernel
+    hybridOK planes6.params spikeClassical 0 1484 10 planes6.weights 509 2359 460
+      planes6.classical.blocks = false :=
+  hybridOK_false_of_chunk (a := planes6.classical.blocks0) (c := planes6.classical.blocks1)
+    (b := planes6.classical.blocks2 ++ (planes6.classical.blocks3 ++ (planes6.classical.blocks4 ++
+      (planes6.classical.blocks5 ++ (planes6.classical.blocks6 ++ planes6.classical.blocks7)))))
+    rfl (by decide +kernel)
 
+/-- Without its last block (the one with `nrmin = 0`, covering every larger guess count) the same
+    certificate fails the adjacency condition, so `hybridOK` rejects it at the accepted threshold. -/
 theorem tooth_hybrid_needs_tail :
-    hybridOKFast planes6.params spikeClassical 0 1483 10 planes6.weights 508 2359 460
-      planes6.classical.blocks.dropLast = false := by decide +kernel
+    hybridOK planes6.params spikeClassical 0 1483 10 planes6.weights 508 2359 460
+      planes6.classical.blocks.dropLast = false :=
+  hybridOK_false_of_adj (by decide +kernel)
 
 theorem tooth_primal_rejects_at_bound : primalExcluded planes6.params false 518 = false := by decide +kernel
 

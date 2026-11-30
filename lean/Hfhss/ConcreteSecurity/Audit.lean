@@ -262,17 +262,17 @@ cost model aroraGeMonomials: Arora-Ge linearisation: C(n + D, D) monomials, as m
    parameters: n = 2048, q = 251 (2^7 <= q < 2^8), var_s = 2/3, var_e = 1/2
    per-coordinate secret weights: [1, 8, 18, 8, 1]
    model: sieve 0.292 beta, vectors 0.2075 beta, dual length delta^(d-1), eps constant 2^2, kannan factor false, grover on list false
-   proved: primal uSVP needs beta >= 439 (128.188 bits) for every sample count
-   proved: dual cost >= 128.000 bits for every lattice dimension and beta >= 50
-   proved: hybrid cost >= 128.000 bits for every guess count, dimension, beta >= 50 and candidate list
+   proved: primal uSVP needs beta >= 658 (192.136 bits) for every sample count
+   proved: dual cost >= 192.000 bits for every lattice dimension and beta >= 50
+   proved: hybrid cost >= 192.000 bits for every guess count, dimension, beta >= 50 and candidate list
    rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds, Lattice.dualCost, Lattice.hybridCost, GuessList]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
 == Shipped.planes1.quantum
    parameters: n = 2048, q = 251 (2^7 <= q < 2^8), var_s = 2/3, var_e = 1/2
    per-coordinate secret weights: [1, 8, 18, 8, 1]
    model: sieve 0.265 beta, vectors 0.2075 beta, dual length delta^(d-1), eps constant 2^2, kannan factor false, grover on list true
-   proved: primal uSVP needs beta >= 484 (128.260 bits) for every sample count
-   proved: dual cost >= 128.000 bits for every lattice dimension and beta >= 50
-   proved: hybrid cost >= 128.000 bits for every guess count, dimension, beta >= 50 and candidate list
+   proved: primal uSVP needs beta >= 725 (192.125 bits) for every sample count
+   proved: dual cost >= 192.000 bits for every lattice dimension and beta >= 50
+   proved: hybrid cost >= 192.000 bits for every guess count, dimension, beta >= 50 and candidate list
    rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds, Lattice.dualCost, Lattice.hybridCost, GuessList]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
 == Shipped.planes2.view
    parameters: n = 2048, q = 60491 (2^15 <= q < 2^16), var_s = 2/3, var_e = 1/2
@@ -282,17 +282,17 @@ cost model aroraGeMonomials: Arora-Ge linearisation: C(n + D, D) monomials, as m
    parameters: n = 2048, q = 60491 (2^15 <= q < 2^16), var_s = 2/3, var_e = 1/2
    per-coordinate secret weights: [1, 8, 18, 8, 1]
    model: sieve 0.292 beta, vectors 0.2075 beta, dual length delta^(d-1), eps constant 2^2, kannan factor false, grover on list false
-   proved: primal uSVP needs beta >= 439 (128.188 bits) for every sample count
-   proved: dual cost >= 128.000 bits for every lattice dimension and beta >= 50
-   proved: hybrid cost >= 128.000 bits for every guess count, dimension, beta >= 50 and candidate list
+   proved: primal uSVP needs beta >= 658 (192.136 bits) for every sample count
+   proved: dual cost >= 192.000 bits for every lattice dimension and beta >= 50
+   proved: hybrid cost >= 192.000 bits for every guess count, dimension, beta >= 50 and candidate list
    rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds, Lattice.dualCost, Lattice.hybridCost, GuessList]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
 == Shipped.planes2.quantum
    parameters: n = 2048, q = 60491 (2^15 <= q < 2^16), var_s = 2/3, var_e = 1/2
    per-coordinate secret weights: [1, 8, 18, 8, 1]
    model: sieve 0.265 beta, vectors 0.2075 beta, dual length delta^(d-1), eps constant 2^2, kannan factor false, grover on list true
-   proved: primal uSVP needs beta >= 484 (128.260 bits) for every sample count
-   proved: dual cost >= 128.000 bits for every lattice dimension and beta >= 50
-   proved: hybrid cost >= 128.000 bits for every guess count, dimension, beta >= 50 and candidate list
+   proved: primal uSVP needs beta >= 725 (192.125 bits) for every sample count
+   proved: dual cost >= 192.000 bits for every lattice dimension and beta >= 50
+   proved: hybrid cost >= 192.000 bits for every guess count, dimension, beta >= 50 and candidate list
    rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds, Lattice.dualCost, Lattice.hybridCost, GuessList]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
 == Shipped.planes3.view
    parameters: n = 2048, q = 14457349 (2^23 <= q < 2^24), var_s = 2/3, var_e = 1/2
@@ -302,17 +302,17 @@ cost model aroraGeMonomials: Arora-Ge linearisation: C(n + D, D) monomials, as m
    parameters: n = 2048, q = 14457349 (2^23 <= q < 2^24), var_s = 2/3, var_e = 1/2
    per-coordinate secret weights: [1, 8, 18, 8, 1]
    model: sieve 0.292 beta, vectors 0.2075 beta, dual length delta^(d-1), eps constant 2^2, kannan factor false, grover on list false
-   proved: primal uSVP needs beta >= 439 (128.188 bits) for every sample count
-   proved: dual cost >= 128.000 bits for every lattice dimension and beta >= 50
-   proved: hybrid cost >= 128.000 bits for every guess count, dimension, beta >= 50 and candidate list
+   proved: primal uSVP needs beta >= 658 (192.136 bits) for every sample count
+   proved: dual cost >= 192.000 bits for every lattice dimension and beta >= 50
+   proved: hybrid cost >= 192.000 bits for every guess count, dimension, beta >= 50 and candidate list
    rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds, Lattice.dualCost, Lattice.hybridCost, GuessList]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
 == Shipped.planes3.quantum
    parameters: n = 2048, q = 14457349 (2^23 <= q < 2^24), var_s = 2/3, var_e = 1/2
    per-coordinate secret weights: [1, 8, 18, 8, 1]
    model: sieve 0.265 beta, vectors 0.2075 beta, dual length delta^(d-1), eps constant 2^2, kannan factor false, grover on list true
-   proved: primal uSVP needs beta >= 484 (128.260 bits) for every sample count
-   proved: dual cost >= 128.000 bits for every lattice dimension and beta >= 50
-   proved: hybrid cost >= 128.000 bits for every guess count, dimension, beta >= 50 and candidate list
+   proved: primal uSVP needs beta >= 725 (192.125 bits) for every sample count
+   proved: dual cost >= 192.000 bits for every lattice dimension and beta >= 50
+   proved: hybrid cost >= 192.000 bits for every guess count, dimension, beta >= 50 and candidate list
    rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds, Lattice.dualCost, Lattice.hybridCost, GuessList]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
 == Shipped.planes4.view
    parameters: n = 2048, q = 3368562317 (2^31 <= q < 2^32), var_s = 2/3, var_e = 1/2
@@ -322,17 +322,17 @@ cost model aroraGeMonomials: Arora-Ge linearisation: C(n + D, D) monomials, as m
    parameters: n = 2048, q = 3368562317 (2^31 <= q < 2^32), var_s = 2/3, var_e = 1/2
    per-coordinate secret weights: [1, 8, 18, 8, 1]
    model: sieve 0.292 beta, vectors 0.2075 beta, dual length delta^(d-1), eps constant 2^2, kannan factor false, grover on list false
-   proved: primal uSVP needs beta >= 439 (128.188 bits) for every sample count
-   proved: dual cost >= 128.000 bits for every lattice dimension and beta >= 50
-   proved: hybrid cost >= 128.000 bits for every guess count, dimension, beta >= 50 and candidate list
+   proved: primal uSVP needs beta >= 640 (186.880 bits) for every sample count
+   proved: dual cost >= 186.000 bits for every lattice dimension and beta >= 50
+   proved: hybrid cost >= 181.600 bits for every guess count, dimension, beta >= 50 and candidate list
    rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds, Lattice.dualCost, Lattice.hybridCost, GuessList]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
 == Shipped.planes4.quantum
    parameters: n = 2048, q = 3368562317 (2^31 <= q < 2^32), var_s = 2/3, var_e = 1/2
    per-coordinate secret weights: [1, 8, 18, 8, 1]
    model: sieve 0.265 beta, vectors 0.2075 beta, dual length delta^(d-1), eps constant 2^2, kannan factor false, grover on list true
-   proved: primal uSVP needs beta >= 484 (128.260 bits) for every sample count
-   proved: dual cost >= 128.000 bits for every lattice dimension and beta >= 50
-   proved: hybrid cost >= 128.000 bits for every guess count, dimension, beta >= 50 and candidate list
+   proved: primal uSVP needs beta >= 640 (169.600 bits) for every sample count
+   proved: dual cost >= 168.800 bits for every lattice dimension and beta >= 50
+   proved: hybrid cost >= 160.300 bits for every guess count, dimension, beta >= 50 and candidate list
    rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds, Lattice.dualCost, Lattice.hybridCost, GuessList]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
 == Shipped.planes5.view
    parameters: n = 2048, q = 771400770593 (2^39 <= q < 2^40), var_s = 2/3, var_e = 1/2

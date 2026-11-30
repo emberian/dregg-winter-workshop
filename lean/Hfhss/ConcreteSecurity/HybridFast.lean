@@ -264,6 +264,36 @@ theorem hybridOK_of_parts {P : LweParams} {C : CostModel} {credit : Int} {Tnum T
   obtain ⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, h7⟩ := hpre
   exact ⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h7⟩, h6, hch⟩
 
+/-! Rejection by a piece: a chunk the per-block check rejects, or a block list whose adjacency fails,
+makes `hybridOK` itself false. Teeth use these to evaluate only the piece that fails. -/
+
+theorem hybridOK_all {P : LweParams} {C : CostModel} {credit : Int} {Tnum Tden : Nat} {w : List Nat}
+    {βT nr0 β0 : Nat} {blocks : List Block} (h : hybridOK P C credit Tnum Tden w βT nr0 β0 blocks = true) :
+    blocksAdj P.n blocks = true ∧ blocks.all (blockOK P C credit Tnum Tden w βT nr0 β0) = true := by
+  unfold hybridOK at h
+  rw [blocksOK_eq_adj] at h
+  simp only [Bool.and_eq_true] at h
+  exact h.2
+
+theorem hybridOK_false_of_chunk {P : LweParams} {C : CostModel} {credit : Int} {Tnum Tden : Nat} {w : List Nat}
+    {βT nr0 β0 : Nat} {blocks a c b : List Block} (hb : blocks = a ++ (c ++ b))
+    (hc : hybridChunkOK P C credit Tnum Tden w βT nr0 β0 c = false) :
+    hybridOK P C credit Tnum Tden w βT nr0 β0 blocks = false := by
+  cases h : hybridOK P C credit Tnum Tden w βT nr0 β0 blocks with
+  | false => rfl
+  | true =>
+    have hall := (hybridOK_all h).2
+    rw [hb, List.all_append, List.all_append, Bool.and_eq_true, Bool.and_eq_true] at hall
+    rw [hybridChunkOK_eq, hall.2.1] at hc
+    exact Bool.noConfusion hc
+
+theorem hybridOK_false_of_adj {P : LweParams} {C : CostModel} {credit : Int} {Tnum Tden : Nat} {w : List Nat}
+    {βT nr0 β0 : Nat} {blocks : List Block} (ha : blocksAdj P.n blocks = false) :
+    hybridOK P C credit Tnum Tden w βT nr0 β0 blocks = false := by
+  cases h : hybridOK P C credit Tnum Tden w βT nr0 β0 blocks with
+  | false => rfl
+  | true => rw [(hybridOK_all h).1] at ha; exact Bool.noConfusion ha
+
 section Field
 
 open Lean.Grind Std
