@@ -54,7 +54,8 @@
 //! 64-bit words (`ring_query_at` packs lane bits into a `u64`), so the region's query is a
 //! polynomial identity in `alpha` whose coefficients are those rows on one side and the committed
 //! symbols' rows `sum_y [bit_k eq(z_hi, y)] P(y)` on the other. Unless the two agree, at most 319
-//! of the `2^320` values of `alpha` pass. If they agree, every row of the symbols is in `GF(2^64)`,
+//! of the `2^320` values of `alpha` pass (per region; `zk_pcs` checks the three queries as one
+//! `beta`-combination, which adds its own `2 / 2^320`). If they agree, every row of the symbols is in `GF(2^64)`,
 //! and the lanes are those of the table `E(u, y)` = bit `u` of limb 0 of `P(y)`
 //! (Lean `Dsig.Crypto.RingSwitchSubfield.binext_ring_switch_sound`). That table is fixed at
 //! commitment and binary by construction, and it is the table every claim of the bridge is about.
@@ -724,6 +725,7 @@ mod tests {
     fn translated(mask: &Char2Mask, w: &[Vec<BinExt>], w2: &[Vec<BinExt>], rho: BinExt, point: &[BinExt]) -> Char2Mask {
         use dsig_binfield::poly::{interpolate_at, interpolate_coeffs};
         let n = point.len();
+        assert!(rho != BinExt::ZERO && point[..n - 1].iter().all(|&r| r != BinExt::ZERO), "the translation needs nonzero coins");
         let rho_inv = rho.inverse();
         let mut prefix = BinExt::ONE;
         let mut polys = Vec::with_capacity(n);
@@ -770,6 +772,7 @@ mod tests {
             let kappa = y[y.len() - 1] * (y[y.len() - 1] + BinExt::ONE);
             let yw = y[0];
             let (x0, xw) = if m + 1 < pv { (ystar[m + 1][0], ystar[m + 1][1]) } else { last };
+            assert!(kappa != BinExt::ZERO && xw != yw, "layerShift needs kappa and x*_w - y*_w invertible");
             let ([v0, v1], [v0b, v1b]) = (w[m].1, children2[m]);
             // BitzZkGkr.layerShift, in characteristic 2.
             let (u, v) = (kappa.inverse() * (v0 + v0b), kappa.inverse() * (v1 + v1b));
@@ -796,6 +799,7 @@ mod tests {
         use dsig_binfield::poly::eq_table;
         let n = z.len();
         let (zb, zp) = (z[n - 1], &z[LANE_VARS..n - 1]);
+        assert!(zb != BinExt::ZERO, "the flip needs z_b invertible");
         let (d, d2) = (lanes(zero, zp), lanes(zero2, zp));
         let e = eq_table(zp);
         let scale = zb.inverse() * (BinExt::ONE + zb);
@@ -857,7 +861,8 @@ mod tests {
     /// `(r_p, v_p)` (the first `j` coordinate of `r_p` is 1/2, and `w2` swaps bits `(i, 2a)` and
     /// `(i, 2a + 1)` for some `a`). The real run of `w` fixes the coins (its root included: with an ideal commitment the root is one
     /// more coin). The run of `w2` on those coins, under the random choices that the Lean
-    /// bijections assign to the real ones, has the same view except for the opening's internals:
+    /// bijections assign to the real ones, has the same view except for the root and the
+    /// opening's internals:
     /// * integer masks `b' = b + mu - mu'` and `e' = e + (sum M (mu' - mu)) / p`: the same `hat`
     ///   and `R` (the integer round is then not simulated here; its simulator is statistical,
     ///   `bitz_masked_round_abort_distance`);
@@ -911,7 +916,10 @@ mod tests {
         let masks2: Vec<U256> = rand.masks.iter().zip(mu.iter().zip(&mu2)).map(|(&b, (&m, &m2))| add_signed(b, m as i128 - m2 as i128)).collect();
         let l2 = params.l2();
         let eps2: [U256; COORDS] = core::array::from_fn(|c| {
-            let s: i128 = (0..l2 * COORDS).map(|jk| public.m_int[c * l2 * COORDS + jk] as i128 * (mu2[jk] as i128 - mu[jk] as i128)).sum();
+            let s: i128 = (0..l2 * COORDS)
+                .map(|jk| (public.m_int[c * l2 * COORDS + jk] as i128).checked_mul(mu2[jk] as i128 - mu[jk] as i128).expect("M (mu' - mu) fits i128"))
+                .try_fold(0i128, |a, x| a.checked_add(x))
+                .expect("sum M (mu' - mu) fits i128");
             assert_eq!(s.rem_euclid(P as i128), 0, "sum M (mu' - mu) is a multiple of p");
             add_signed(rand.eps[c], s / P as i128)
         });
@@ -1004,7 +1012,8 @@ mod tests {
     /// lanes of both tables, the GKR children, the leaf's four values, and the opening's stage-0
     /// symbols of the message and of its mask, fold-sumcheck messages and final coefficients (the
     /// parts the simulator test above does not map). Each pair of histograms passes a two-sample
-    /// chi-square at 15 degrees of freedom (99.9% quantile 37.7). Power: the data lanes without
+    /// chi-square at 15 degrees of freedom (99.9% quantile 37.7; the values within one proof are
+    /// not independent draws, so this is a threshold, not an exact error rate). Power: the data lanes without
     /// their blinding half (the zero slice's contributions at the same point) separate the two
     /// tables by far more.
     #[test]
