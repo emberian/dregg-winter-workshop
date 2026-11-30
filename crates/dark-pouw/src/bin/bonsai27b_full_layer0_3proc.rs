@@ -35,6 +35,8 @@
 
 #[path = "bonsai27b_full_layer0_3proc/layer.rs"]
 mod layer;
+#[path = "bonsai27b_full_layer0_3proc/layer_rns.rs"]
+mod layer_rns;
 #[path = "bonsai27b_full_layer0_3proc/model.rs"]
 mod model;
 #[path = "bonsai27b_full_layer0_3proc/modeb.rs"]
@@ -47,6 +49,7 @@ mod net;
 use dark_nonlin::field61::{fp61_add, fp61_sub, P61};
 use dark_pouw::bonsai_ternary_pouw::{signed_fwht_f32, IntWeight, HADAMARD_BLOCK};
 use model::*;
+
 use mpc::{fp_from_i128, fp_signed, Party, TAMPER_DELTA};
 use net::*;
 use std::collections::BTreeMap;
@@ -148,6 +151,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     if let Some(spec) = arg(args, "--lora") {
         return lora_custodian(p, threads, &spec, t_off);
     }
+    let block = block_kind(args, &[arg(args, "--mode").as_deref().unwrap_or("a")])?;
     let m = if secret { Layer0::load_public(&model_dir())? } else { Layer0::load(&model_dir())? };
     let mut plan = layer::Plan::new(&m);
     if args.iter().any(|a| a == "--fold-norm") && !secret {
@@ -203,13 +207,14 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     let hdr = p.net.client.recv().map_err(|e| e.to_string())?;
     let t = u64::from_le_bytes(hdr[..8].try_into().unwrap()) as usize;
     assert_eq!(t, t_pub, "client input does not match the preprocessed token count");
-    let rho_p = p.input_mask_share(t * D);
     let mut mb = if mode_b { Some(modeb::ModeBCustodian::new(&mut p, &m.out, fb, t)) } else { None };
     drop(m);
     let offline_ms = t_off.elapsed().as_secs_f64() * 1e3;
-    // Self-check of the limb GEMM against the exact i128 sum on a few entries of this share.
+    // Self-check of the limb GEMM against the exact i128 sum on a few entries of a random share (the head of this
+    // custodian's input-mask stream).
     if !secret {
-        let xr = layer::rotate(&rho_p[..t.min(2) * D].to_vec(), t.min(2), &plan.gate.signs);
+        let probe_in = p.input_mask_share(t.min(2) * D);
+        let xr = layer::rotate(&probe_in, t.min(2), &plan.gate.signs);
         let probe = plan.gate.gemm(&xr, t.min(2));
         for &(r, j) in &[(0usize, 0usize), (0, 1234), (t.min(2) - 1, 17407)] {
             assert_eq!(probe[r * plan.gate.n + j], plan.gate.entry_ref(&xr, r, j), "limb GEMM self-check");
@@ -221,31 +226,38 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     // reports a wrong rho_p shifts the input, and the client rejects at the end, when it learns Delta and checks the
     // rho MACs next to the output MACs. No custodian ever holds a share of x0 that it could replace before
     // authentication.
-    p.net.set_stage("input_auth");
-    let ra = p.auth3(&rho_p);
-    let mut rv = ra.v.clone();
-    if p.fire("input_rho") {
-        rv[0] = fp61_add(rv[0], TAMPER_DELTA);
-    }
-    let mut rmsg = b"RHOS".to_vec();
-    rmsg.extend(enc_u64(&rv));
-    rmsg.extend(enc_u64(&ra.m));
-    p.net.client.send(&rmsg).map_err(|e| e.to_string())?;
-    let pub_in = dec_u64(&p.net.client.recv().map_err(|e| e.to_string())?);
-    assert_eq!(pub_in.len(), t * D, "client sent a masked input of the wrong length");
-    let x0a = p.add_public_vec(&ra, &pub_in);
-    let y = {
-        let mut hook = |pp: &mut Party, gr: &mpc::Au, tt: usize| mb.as_mut().unwrap().run(pp, gr, tt);
-        let h: layer::OutProjHook = if mode_b { Some(&mut hook) } else { None };
-        layer::run_block_tree(&mut p, &plan, &x0a, &anc, trace, h)
+    let online_ms = match block {
+        Block::Bits => {
+            let rho_p = p.input_mask_share(t * D);
+            p.net.set_stage("input_auth");
+            let ra = p.auth3(&rho_p);
+            let mut rv = ra.v.clone();
+            if p.fire("input_rho") {
+                rv[0] = fp61_add(rv[0], TAMPER_DELTA);
+            }
+            let mut rmsg = b"RHOS".to_vec();
+            rmsg.extend(enc_u64(&rv));
+            rmsg.extend(enc_u64(&ra.m));
+            p.net.client.send(&rmsg).map_err(|e| e.to_string())?;
+            let pub_in = dec_u64(&p.net.client.recv().map_err(|e| e.to_string())?);
+            assert_eq!(pub_in.len(), t * D, "client sent a masked input of the wrong length");
+            let x0a = p.add_public_vec(&ra, &pub_in);
+            let y = {
+                let mut hook = |pp: &mut Party, gr: &mpc::Au, tt: usize| mb.as_mut().unwrap().run(pp, gr, tt);
+                let h: layer::OutProjHook = if mode_b { Some(&mut hook) } else { None };
+                layer::run_block_tree(&mut p, &plan, &x0a, &anc, trace, h)
+            };
+            let online_ms = t_on.elapsed().as_secs_f64() * 1e3;
+            let mut yv = y.v.clone();
+            if p.fire("output") {
+                yv[0] = fp61_add(yv[0], TAMPER_DELTA);
+            }
+            p.open_to_client("y", layer::FX, &yv);
+            p.send_output_macs(&y);
+            online_ms
+        }
+        Block::Fp61Generic => run_generic::<mpc::ring::Fp61>(&mut p, &plan, &anc, t, trace, t_on)?,
     };
-    let online_ms = t_on.elapsed().as_secs_f64() * 1e3;
-    let mut yv = y.v.clone();
-    if p.fire("output") {
-        yv[0] = fp61_add(yv[0], TAMPER_DELTA);
-    }
-    p.open_to_client("y", layer::FX, &yv);
-    p.send_output_macs(&y);
     let peer = p.net.peer_bytes();
     let stages: Vec<String> = p
         .net
@@ -256,7 +268,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     let mbj = mb.as_ref().map(|m| format!(",\"mode_b\":{{\"hint_bytes\":{},\"fingerprint_bytes\":{},\"offline_ms\":{:.1},\"fb\":{},\"delta_bits\":{},\"fail_log2\":{:.1}}}", m.hint_bytes, m.fingerprint_bytes, m.offline_ms, m.fb, m.plan.jr.delta_bits, m.plan.fail_log2)).unwrap_or_default();
     let json = format!(
         "{{\"id\":{id},\"threads\":{threads},\"secret_weights\":{secret},\"fold_norm\":{},\"norm_weight_products\":{},\"secret_weight_setup_ms\":{secret_setup_ms:.1},\"offline_ms\":{offline_ms:.1},\"online_ms\":{online_ms:.1},\"spline_gates_as_any_role\":{},\"spline_gates_dual_checked\":{},\
-\"mac_checked_openings\":{},\"sacrifice_residuals\":{},\"reauthenticated_elements\":{},\"tamper\":{:?},\"tamper_fired\":{},\"dealer_free\":{},\"trunc\":\"{}\",\"bit_checked_elements\":{},\"dealt_correlation_elements\":{},\"delay_us\":[{},{}],\"stubs\":{:?},\"components_inclusive_ms\":{{{}}},\"masks_used\":{:?},\"masks_inline\":{:?},\"spline\":\"{}\",\"spline_bound_elements\":{},\"preprocess_ms\":{preprocess_ms:.1},\"dkg_ms\":{:.1},\
+\"mac_checked_openings\":{},\"sacrifice_residuals\":{},\"reauthenticated_elements\":{},\"tamper\":{:?},\"tamper_fired\":{},\"dealer_free\":{},\"block\":\"{:?}\",\"trunc\":\"{}\",\"rns_truncated_elements\":{},\"rns_stat_dist_bound\":{:e},\"range_checked_elements\":{},\"bit_checked_elements\":{},\"dealt_correlation_elements\":{},\"delay_us\":[{},{}],\"stubs\":{:?},\"components_inclusive_ms\":{{{}}},\"masks_used\":{:?},\"masks_inline\":{:?},\"spline\":\"{}\",\"spline_bound_elements\":{},\"preprocess_ms\":{preprocess_ms:.1},\"dkg_ms\":{:.1},\
 \"aes_backend\":\"{:?}\",\"peer_bytes\":[{}],\"client_bytes\":{{\"sent\":{},\"recv\":{}}},\"stages\":{{{}}}{mbj}}}",
         plan.fold_norm,
         layer::NORM_WEIGHT_PRODUCTS.load(std::sync::atomic::Ordering::Relaxed),
@@ -268,7 +280,11 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
         p.tamper.clone().unwrap_or_default(),
         p.tamper_fired(),
         p.dealer_free,
+        block,
         if p.trunc_dual { "dual" } else { "bits" },
+        p.rns_truncated,
+        p.rns_stat_dist,
+        p.range_checked,
         p.bit_checked,
         p.dealt_elements.load(std::sync::atomic::Ordering::Relaxed),
         net::injected_delay_us(net::Traffic::Online),
@@ -288,6 +304,68 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     );
     p.net.client.send(format!("STATS{json}").as_bytes()).map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// Which Mode A block a run evaluates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Block {
+    /// `--trunc-bits`: today's [`layer::run_block_tree`] (bit-dealt truncation), with every mode and option.
+    Bits,
+    /// `--trunc-bits --fp61-generic`: the ring-generic block ([`layer_rns`]) at `R = Fp61`, the end-to-end check of the
+    /// port against [`layer::run_block_tree`] (same per-stage bytes and rounds).
+    Fp61Generic,
+}
+
+/// Options the ring-generic block does not implement.
+const GENERIC_UNSUPPORTED: [&str; 7] = ["--dealer-free", "--fold-norm", "--norm-defer-in", "--trunc-dual", "--spline-dual", "--suite", "--suite-modeb"];
+
+/// The block a run uses, from its arguments and modes; refuses, never falls back, on a combination the chosen block does
+/// not implement.
+fn block_kind(args: &[String], modes: &[&str]) -> Result<Block, String> {
+    let has = |k: &str| args.iter().any(|a| a == k);
+    if has("--fp61-generic") {
+        if !has("--trunc-bits") {
+            return Err("--fp61-generic runs the ring-generic block at Fp61 (bit-dealt truncation): add --trunc-bits".into());
+        }
+        if let Some(m) = modes.iter().find(|&&m| m != "a") {
+            return Err(format!("--fp61-generic: the ring-generic block covers mode a only, not --mode {m} (pass --mode a)"));
+        }
+        if let Some(o) = GENERIC_UNSUPPORTED.iter().find(|o| has(o)) {
+            return Err(format!("--fp61-generic: the ring-generic block does not implement {o}"));
+        }
+        return Ok(Block::Fp61Generic);
+    }
+    Ok(Block::Bits)
+}
+
+/// Mode A online phase over ring `R` ([`layer_rns`]): the masked client input (`auth3` of `rho`, its value and MAC shares
+/// to the client, the public `x0 - rho` back), the block, then the output and its MACs. At `R = Fp61` every message is
+/// the [`Block::Bits`] path's. Returns the online time up to the output.
+fn run_generic<R: layer_rns::BlockRing>(p: &mut Party, plan: &layer::Plan, anc: &layer::Ancestry, t: usize, trace: bool, t_on: Instant) -> Result<f64, String> {
+    let rho = p.input_mask_share_r::<R>(t * D);
+    let pr = layer_rns::PlanR::new(plan);
+    p.net.set_stage("input_auth");
+    let ra = p.auth3_r::<R>(&rho);
+    let mut rv = ra.v.clone();
+    if p.fire("input_rho") {
+        rv[0] = R::add(rv[0], R::from_i128(TAMPER_DELTA as i128));
+    }
+    let mut rmsg = b"RHOS".to_vec();
+    rmsg.extend(R::enc(&rv));
+    rmsg.extend(R::enc(&ra.m));
+    p.net.client.send(&rmsg).map_err(|e| e.to_string())?;
+    let pub_in = R::dec(&p.net.client.recv().map_err(|e| e.to_string())?);
+    assert_eq!(pub_in.len(), t * D, "client sent a masked input of the wrong length");
+    let x0a = p.add_public_vec_r::<R>(&ra, &pub_in);
+    let y = layer_rns::run_block_tree_r::<R>(p, plan, &pr, &x0a, anc, trace);
+    let online_ms = t_on.elapsed().as_secs_f64() * 1e3;
+    let mut yv = y.v.clone();
+    if p.fire("output") {
+        yv[0] = R::add(yv[0], R::from_i128(TAMPER_DELTA as i128));
+    }
+    p.open_to_client_r::<R>("y", layer::FX, &yv);
+    p.send_output_macs_r::<R>(&y);
+    Ok(online_ms)
 }
 
 // ------------------------------------------------------------------------------------------------------
@@ -390,6 +468,10 @@ struct RunCfg {
     fold_norm: bool,
     /// `--norm-defer-in FI:VBX` for every custodian (mode a).
     norm_defer_in: Option<String>,
+    /// `--trunc-bits`: today's bit-dealt truncation path ([`Block::Bits`]).
+    trunc_bits: bool,
+    /// `--fp61-generic` (with `--trunc-bits`): the ring-generic block at `Fp61` ([`Block::Fp61Generic`]).
+    fp61_generic: bool,
 }
 
 /// Client-side output check: `Delta_i` must agree between its two holders, and `sum_p m_p = Delta sum_p y_p`.
@@ -481,6 +563,12 @@ fn run_mode(mode: &str, threads: usize, trace: bool, x0: &[f32], t: usize, r: &R
         }
         if let (Some(nd), "a") = (&cfg.norm_defer_in, mode) {
             c.args(["--norm-defer-in", nd]);
+        }
+        if cfg.trunc_bits {
+            c.arg("--trunc-bits");
+        }
+        if cfg.fp61_generic {
+            c.arg("--fp61-generic");
         }
         children.push(c.spawn().map_err(|e| e.to_string())?);
     }
@@ -858,6 +946,8 @@ fn client_main(args: &[String]) -> Result<(), String> {
     let trunc_dual = args.iter().any(|a| a == "--trunc-dual");
     let spline_dual = args.iter().any(|a| a == "--spline-dual");
     let fold_norm = args.iter().any(|a| a == "--fold-norm");
+    let block = block_kind(args, &modes)?;
+    let (trunc_bits, fp61_generic) = (args.iter().any(|a| a == "--trunc-bits"), block == Block::Fp61Generic);
     if fold_norm && !modes.contains(&"s") {
         return Err("--fold-norm folds secret weights: it needs --mode s (or as)".into());
     }
@@ -986,10 +1076,10 @@ fn client_main(args: &[String]) -> Result<(), String> {
         println!("== mode {mode}: spawning {} processes", if mode == "b" { 4 } else { 3 });
         // `--deviate CLASS:CUSTODIAN[:WEAKEN]` runs one malicious-custodian configuration instead of the honest one.
         let cfg = match arg(args, "--deviate") {
-            None => RunCfg { dealer_free, trunc_dual, spline_dual, input_scale: arg(args, "--input-scale").map(|v| v.parse().unwrap()).unwrap_or(0.0), weaken: arg(args, "--weaken"), secret: deals.clone(), tree_parents: tree_parents.clone(), fold_norm, norm_defer_in: norm_defer_in.clone(), ..Default::default() },
+            None => RunCfg { dealer_free, trunc_dual, spline_dual, input_scale: arg(args, "--input-scale").map(|v| v.parse().unwrap()).unwrap_or(0.0), weaken: arg(args, "--weaken"), secret: deals.clone(), tree_parents: tree_parents.clone(), fold_norm, norm_defer_in: norm_defer_in.clone(), trunc_bits, fp61_generic, ..Default::default() },
             Some(sp) => {
                 let f: Vec<&str> = sp.split(':').collect();
-                RunCfg { tamper: Some((f[0].into(), f[1].parse().map_err(|_| "bad --deviate")?)), weaken: f.get(2).map(|w| w.to_string()), dealer_free, trunc_dual, spline_dual, secret: deals.clone(), tree_parents: tree_parents.clone(), fold_norm, norm_defer_in: norm_defer_in.clone(), ..Default::default() }
+                RunCfg { tamper: Some((f[0].into(), f[1].parse().map_err(|_| "bad --deviate")?)), weaken: f.get(2).map(|w| w.to_string()), dealer_free, trunc_dual, spline_dual, secret: deals.clone(), tree_parents: tree_parents.clone(), fold_norm, norm_defer_in: norm_defer_in.clone(), trunc_bits, fp61_generic, ..Default::default() }
             }
         };
         let res = run_mode(mode, threads, trace, &x0, t, &r, fb, &cfg)?;
@@ -1021,7 +1111,7 @@ fn client_main(args: &[String]) -> Result<(), String> {
     }
     // Malicious dealer: custodian 0 blends one key of its first dealt spline call (unit sum kept). The evaluators
     // must abort on the one-hot check.
-    let tamper = run_mode("a", threads, false, &x0, t.min(4), &r, fb, &RunCfg { tamper_onehot: true, ..Default::default() }); // causal: the first 4 reference rows are the 4-token reference
+    let tamper = run_mode("a", threads, false, &x0, t.min(4), &r, fb, &RunCfg { tamper_onehot: true, trunc_bits, fp61_generic, ..Default::default() }); // causal: the first 4 reference rows are the 4-token reference
     let tamper_rejected = matches!(&tamper, Err(e) if e.starts_with("CUSTODIAN_ABORT"));
     println!("== malicious-dealer one-hot test: {}", match &tamper { Err(e) => format!("rejected ({e})"), Ok(_) => "ACCEPTED (check failed to fire)".into() });
     let modes_json: Vec<String> = results
