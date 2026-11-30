@@ -240,6 +240,17 @@ Built (`lean/Dsig/Horn/{Lex,Parity,ParityDescriptor}.lean`):
   model contains a progress measure whenever one exists below `N`. Winners are checked against
   an independent Zielonka solver in the tests.
 
+**ω-regular properties** (`lean/Dsig/Horn/Omega.lean`): LTL and CTL\* reach this layer through
+automata, with the formula-to-automaton translation kept outside.
+* `allPaths_accepted_of_eveWins` (`A φ`): the product of the structure and a deterministic parity
+  automaton, owned by Adam.
+* `somePath_accepted_of_eveWins` (`E φ`): the product with a nondeterministic Büchi automaton,
+  owned by Eve.
+
+`eve_owned_dpa_product_accepts_false_universal` shows the universal case must be Adam-owned.
+`dsig_certs::horn::{dpa_product, nba_product}` build the same products, and the tests check A GF
+and E GF claims against Zielonka.
+
 This covers Büchi and parity conditions on public game graphs. Not covered: the translation from
 μ-calculus formulas (or LTL via automata, CTL\*) to parity games, with its correctness theorem.
 That theorem connects game winning to formula truth, and it is the large one; only the

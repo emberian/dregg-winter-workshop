@@ -647,3 +647,57 @@ fn ltl_some_path_through_a_buchi_automaton() {
     let bad = Nba { init: 0, step: vec![vec![vec![2], vec![1]], vec![vec![0], vec![1]]], accepting: vec![false, true] };
     assert!(nba_product(&[vec![0, 1], vec![1]], &letters, &bad).is_err());
 }
+
+/// The products are the Lean ones position for position, and refuse successors outside the
+/// structure (a huge id would otherwise wrap onto a real position).
+#[test]
+fn products_match_the_lean_construction() {
+    // forkLoop with gf0: position w * 2 + q; from (w, q) to (u, step q (letter w))
+    let g = dpa_product(&[vec![0, 1], vec![1]], &[0, 1], &gf0()).unwrap();
+    assert_eq!(g.prio, vec![2, 1, 2, 1]);
+    assert_eq!(g.succs, vec![vec![0, 2], vec![0, 2], vec![3], vec![3]]);
+    assert!(g.eve.iter().all(|&e| !e));
+    let wrap = Nba { init: 0, step: vec![vec![vec![0]], vec![vec![0]]], accepting: vec![true, true] };
+    assert!(nba_product(&[vec![1u64 << 63]], &[0], &wrap).is_err(), "a successor that would wrap");
+    assert!(dpa_product(&[vec![5]], &[0], &gf0()).is_err(), "successor 5 of a 1-world structure");
+}
+
+/// FG 1 needs a guess: the Büchi automaton stays in 0 on any letter and may move to the accepting
+/// state 1 on a 1, which then only reads 1s.
+#[test]
+fn ltl_nondeterministic_guess_fg1() {
+    let cert = ParityCertificate::d1();
+    let fg1 = Nba {
+        init: 0,
+        step: vec![vec![vec![0], vec![0, 1]], vec![vec![], vec![1]]],
+        accepting: vec![false, true],
+    };
+    // forkLoop: 0 1 1 1 … satisfies FG 1
+    let fork = nba_product(&[vec![0, 1], vec![1]], &[0, 1], &fg1).unwrap();
+    assert!(eve_region(&fork)[0]);
+    let proof = cert.prove(&fork, 3, 0, &mut rng()).expect("E FG 1 on forkLoop");
+    cert.verify(&fork, 3, 0, &proof).expect("verifies");
+    // alternating 0 <-> 1: every path sees 0 again, FG 1 fails
+    let alt = nba_product(&[vec![1], vec![0]], &[0, 1], &fg1).unwrap();
+    assert!(!eve_region(&alt)[0]);
+    let (edb, goal) = cert.statement(&alt, 3, 0).unwrap();
+    assert!(build_gfp_witness(cert.circuit().program(), &edb, &goal).is_err(), "E FG 1 fails when alternating");
+}
+
+/// "The first letter is 0" separates reading the letter of the world left from the world entered:
+/// from world 1 (letter 1) of 1 -> 0 -> 0 …, the first letter read is 1.
+#[test]
+fn ltl_first_letter_is_the_world_left() {
+    let cert = ParityCertificate::d1();
+    // state 0 = start, 1 = accept sink (priority 2), 2 = reject sink (priority 1)
+    let first0 = Dpa { init: 0, step: vec![vec![1, 2], vec![1, 1], vec![2, 2]], prio: vec![1, 2, 1] };
+    let succs = [vec![0], vec![0]];
+    let letters = [0u64, 1];
+    let g = dpa_product(&succs, &letters, &first0).unwrap();
+    let win = eve_region(&g);
+    assert!(win[0], "from world 0 the first letter is 0");
+    assert!(!win[3], "from world 1 the first letter is 1 (reading the destination would say 0)");
+    cert.verify(&g, 3, 0, &cert.prove(&g, 3, 0, &mut rng()).unwrap()).expect("A first-letter-0 from world 0");
+    let (edb, goal) = cert.statement(&g, 3, 3).unwrap();
+    assert!(build_gfp_witness(cert.circuit().program(), &edb, &goal).is_err(), "refused from world 1");
+}
