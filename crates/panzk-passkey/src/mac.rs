@@ -1,0 +1,118 @@
+//! The MAC that links the passkey's binary half (VOLE-in-the-head) to its P-256 proof over `F_p`
+//! (`lean/PanZk/Passkey/MacLink.lean`; Frigo and shelat, ePrint 2024/2010, Protocol 3.8).
+//!
+//! Both proofs commit the 768 bits P-256 reads (`x`, `y`, `e`, each 256 bits least significant
+//! first: [`crate::vole::VoleSystem::instance`]'s shared forms) and a 128-bit mask `b`. After both
+//! commitments, `a_1 .. a_6 ∈ GF(2^128)` come from the link challenge; the prover reveals
+//!
+//! ```text
+//!     m = sum_j a_j X_j + b,    X_j = bits 128 j .. 128 j + 127 of the shared bits
+//! ```
+//!
+//! in `GF(2^128) = GF(2)[X] / (X^128 + X^7 + X^2 + X + 1)`, bit `i` the coefficient of `X^i`. Bit
+//! `t` of `a_j X_j` is the XOR of the bits `k` of `X_j` for which bit `t` of `a_j X^k` is set, so
+//! each bit of `m` is a `GF(2)`-linear form of committed bits ([`mac_forms`]), free on the VOLE
+//! side. Binding is `mac_change_one`, hiding `mac_hiding`.
+
+use panzk_xorand::Lin;
+
+/// Shared bits: `x`, `y`, `e`.
+pub const SHARED_BITS: usize = 768;
+/// Blocks of 128 bits.
+pub const BLOCKS: usize = SHARED_BITS / 128;
+
+/// `a · X` in `GF(2^128)`.
+fn mul_x(a: u128) -> u128 {
+    let carry = a >> 127;
+    (a << 1) ^ (carry * 0x87)
+}
+
+/// The product in `GF(2^128)`.
+pub fn mul(a: u128, b: u128) -> u128 {
+    let (mut acc, mut p) = (0u128, a);
+    for i in 0..128 {
+        if (b >> i) & 1 == 1 {
+            acc ^= p;
+        }
+        p = mul_x(p);
+    }
+    acc
+}
+
+/// The six challenges from the link challenge: `a_j` is the first 16 bytes of
+/// `SHA-256("panzk-passkey/mac" || j || link)`.
+pub fn challenges(link: &[u8]) -> [u128; BLOCKS] {
+    core::array::from_fn(|j| {
+        let mut buf = b"panzk-passkey/mac".to_vec();
+        buf.push(j as u8);
+        buf.extend_from_slice(link);
+        let h = dsig_realcrypto::sha256::sha256(&buf);
+        u128::from_le_bytes(h[..16].try_into().expect("16 bytes"))
+    })
+}
+
+/// The 128 bits of `sum_j a_j X_j`, each as the XOR of the shared bits it selects, plus the
+/// mask's bit `t`: bit `t` of the MAC as a form.
+pub fn mac_forms(a: &[u128; BLOCKS], shared: &[Lin], mask: &[Lin]) -> Vec<Lin> {
+    assert!(shared.len() == SHARED_BITS && mask.len() == 128, "768 shared bits and a 128-bit mask");
+    let mut forms: Vec<Lin> = mask.to_vec();
+    for (j, &aj) in a.iter().enumerate() {
+        let mut p = aj;
+        for k in 0..128 {
+            let x = &shared[128 * j + k];
+            for (t, f) in forms.iter_mut().enumerate() {
+                if (p >> t) & 1 == 1 {
+                    f.c ^= x.c;
+                    f.ws.extend_from_slice(&x.ws);
+                }
+            }
+            p = mul_x(p);
+        }
+    }
+    forms
+}
+
+/// The MAC of the shared bits `x` (768, least significant first per number) under mask `b`.
+pub fn mac(a: &[u128; BLOCKS], x: &[bool], b: u128) -> u128 {
+    assert_eq!(x.len(), SHARED_BITS);
+    a.iter().enumerate().fold(b, |acc, (j, &aj)| {
+        let xj = (0..128).fold(0u128, |v, k| v | ((x[128 * j + k] as u128) << k));
+        acc ^ mul(aj, xj)
+    })
+}
+
+/// The shared bits of a key `(x, y)` and digest `e`, each a big-endian 32-byte number.
+pub fn shared_bits(x: &[u8; 32], y: &[u8; 32], e: &[u8; 32]) -> Vec<bool> {
+    [x, y, e].iter().flat_map(|n| (0..256).map(move |k| (n[31 - k / 8] >> (k % 8)) & 1 == 1)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `X^128 = X^7 + X^2 + X + 1`, and multiplication distributes.
+    #[test]
+    fn the_field_is_gf2_128() {
+        let x127 = 1u128 << 127;
+        assert_eq!(mul(x127, 2), 0x87);
+        let (a, b, c) = (0x0123_4567_89ab_cdef_fedc_ba98_7654_3210u128, 0xdead_beef_u128 << 70, 0x55u128);
+        assert_eq!(mul(a, b ^ c), mul(a, b) ^ mul(a, c));
+        assert_eq!(mul(a, b), mul(b, a));
+        assert_eq!(mul(mul(a, b), c), mul(a, mul(b, c)));
+    }
+
+    /// The forms evaluate to the MAC.
+    #[test]
+    fn the_forms_compute_the_mac() {
+        let shared: Vec<Lin> = (0..SHARED_BITS as u32).map(|i| Lin { c: false, ws: vec![i] }).collect();
+        let mask: Vec<Lin> = (0..128u32).map(|i| Lin { c: false, ws: vec![SHARED_BITS as u32 + i] }).collect();
+        let a = challenges(b"some link challenge");
+        let forms = mac_forms(&a, &shared, &mask);
+        let x: Vec<bool> = (0..SHARED_BITS).map(|i| (i * 7 + i / 5) % 3 == 0).collect();
+        let b = 0x0f0f_1234_u128 << 40;
+        let mut w = x.clone();
+        w.extend((0..128).map(|i| (b >> i) & 1 == 1));
+        let m = mac(&a, &x, b);
+        assert!(forms.iter().enumerate().all(|(t, f)| f.eval(&w) == ((m >> t) & 1 == 1)));
+    }
+}

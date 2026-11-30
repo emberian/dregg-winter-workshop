@@ -42,6 +42,9 @@ use crate::system::{
 /// Bits of each number P-256 shares with this half.
 pub const SHARED_NUMBER_BITS: usize = 256;
 
+/// Bits of the MAC mask `b`: secret input wires no row reads, which only the MAC link uses.
+pub const MASK_BITS: usize = 128;
+
 fn unzip(gz: &[u8], pin: &str) -> String {
     let mut text = String::new();
     flate2::read::GzDecoder::new(gz).read_to_string(&mut text).expect("a gzip artifact");
@@ -109,6 +112,8 @@ pub struct VoleSystem {
     mem0: usize,
     s0: usize,
     d0: usize,
+    /// The MAC mask's input wires.
+    b0: usize,
     inputs: usize,
     /// First block of each hashed message, and its block count.
     blocks: [(usize, usize); 3],
@@ -140,7 +145,8 @@ impl VoleSystem {
         let mem0 = p_in;
         let s0 = mem0 + 64 * sh.input_cells;
         let d0 = s0 + 768 * nb;
-        let inputs = d0 + cdj.inputs();
+        let b0 = d0 + cdj.inputs();
+        let inputs = b0 + MASK_BITS;
         let (p_rows, s_rows) = (prog.rows().len(), sha.rows().len());
         let pw = |w: usize| if w < p_in { w } else { inputs + (w - p_in) };
         let sw = |b: usize, w: usize| if w < 768 { s0 + 768 * b + w } else { inputs + p_rows + s_rows * b + (w - 768) };
@@ -161,7 +167,7 @@ impl VoleSystem {
             row(dw(r.out as usize), remap(&r.a, dw), remap(&r.b, dw), remap(&r.c, dw));
         }
         let circuit = Circuit::parse(text.trim_end()).map_err(|e| PasskeyError::Artifact(format!("{e:?}")))?;
-        Ok(Self { sched, prog, cdj, circuit, mem0, s0, d0, inputs, blocks })
+        Ok(Self { sched, prog, cdj, circuit, mem0, s0, d0, b0, inputs, blocks })
     }
 
     pub fn circuit(&self) -> &Circuit {
@@ -413,9 +419,20 @@ impl VoleSystem {
         self.prog.eval(&(0..64 * state.len()).map(|i| (state[i / 64] >> (i % 64)) & 1 == 1).collect::<Vec<_>>())
     }
 
-    /// The honest assignment for `a`. It satisfies the instance exactly when the glue accepts,
-    /// the automaton accepts and the COSE_Key has the ES256 template.
+    /// The forms of the MAC mask's bits.
+    pub fn mask(&self) -> Vec<Lin> {
+        (0..MASK_BITS).map(|i| wire(self.b0 + i)).collect()
+    }
+
+    /// The honest assignment for `a` with a zero MAC mask. It satisfies the instance exactly when
+    /// the glue accepts, the automaton accepts and the COSE_Key has the ES256 template.
     pub fn witness(&self, stmt: &Statement, a: &Assertion) -> Result<Vec<bool>, PasskeyError> {
+        self.witness_masked(stmt, a, 0)
+    }
+
+    /// [`VoleSystem::witness`] with the MAC mask `b` (bit `i` of `b` on mask wire `i`); a prover
+    /// that links draws `b` uniformly.
+    pub fn witness_masked(&self, stmt: &Statement, a: &Assertion, b: u128) -> Result<Vec<bool>, PasskeyError> {
         let sh = self.sched.shape;
         if a.auth_data.len() != AUTH_DATA_LEN || a.cose_key.len() != COSE_KEY_LEN || a.client_data_json.len() != sh.cdj_len {
             return Err(PasskeyError::Witness("the assertion does not have the program's shape".into()));
@@ -446,7 +463,51 @@ impl VoleSystem {
             }
         }
         pin.extend(cdj_xorand::inputs(&reads[CALL_JSON][..sh.cdj_len]));
+        pin.extend((0..MASK_BITS).map(|i| (b >> i) & 1 == 1));
         debug_assert_eq!(pin.len(), self.inputs);
         Ok(self.circuit.eval(&pin))
+    }
+
+    /// The binary half proved by VOLE-in-the-head with its side of the MAC link: after the wires
+    /// are committed, the link challenge (from the proof's own messages and `ext`, the P-256
+    /// proof's commitment) gives `a_1 .. a_6`, and the 128 bits of `m = sum a_j X_j + b` are late
+    /// claims on the shared bits and the mask `b`. Returns the proof and `m`.
+    pub fn prove_linked(
+        &self,
+        stmt: &Statement,
+        a: &Assertion,
+        params: &panzk_voleith::Params,
+        seed: [u8; 32],
+        ext: &[u8],
+        mask: u128,
+    ) -> Result<(panzk_voleith::Proof, u128), PasskeyError> {
+        self.check_statement(stmt)?;
+        let (fixed, claims, shared) = self.instance(stmt);
+        let w = self.witness_masked(stmt, a, mask)?;
+        let inst = panzk_voleith::Instance { circuit: &self.circuit, fixed, claims };
+        let mask_forms = self.mask();
+        let (proof, late) = panzk_voleith::prove_linked(inst, params, w.clone(), seed, ext, |ch| {
+            let a = crate::mac::challenges(&ch[..]);
+            crate::mac::mac_forms(&a, &shared, &mask_forms).into_iter().map(|f| {
+                let v = f.eval(&w);
+                (f, v)
+            }).collect()
+        })
+        .map_err(|e| PasskeyError::Prove(format!("{e:?}")))?;
+        let m = late.iter().enumerate().fold(0u128, |acc, (t, (_, v))| acc | ((*v as u128) << t));
+        Ok((proof, m))
+    }
+
+    /// Verify [`VoleSystem::prove_linked`]: the MAC forms come from the link challenge, only `m`
+    /// from the prover.
+    pub fn verify_linked(&self, stmt: &Statement, params: &panzk_voleith::Params, proof: &panzk_voleith::Proof, ext: &[u8], m: u128) -> Result<(), PasskeyError> {
+        self.check_statement(stmt)?;
+        let (fixed, claims, shared) = self.instance(stmt);
+        let inst = panzk_voleith::Instance { circuit: &self.circuit, fixed, claims };
+        let ch = panzk_voleith::link_challenge(&inst, params, proof, ext).map_err(|e| PasskeyError::Rejected { coprocessor: "vole", reason: format!("{e:?}") })?;
+        let a = crate::mac::challenges(&ch[..]);
+        let late: Vec<(Lin, bool)> =
+            crate::mac::mac_forms(&a, &shared, &self.mask()).into_iter().enumerate().map(|(t, f)| (f, (m >> t) & 1 == 1)).collect();
+        panzk_voleith::verify_linked(&inst, params, proof, ext, &late).map_err(|e| PasskeyError::Rejected { coprocessor: "vole", reason: format!("{e:?}") })
     }
 }
