@@ -264,6 +264,12 @@ impl System {
         self.ram_bit(ColumnId::Rv, self.read_cycles[f][d / 8], 8 * (d % 8) + j)
     }
 
+    /// Table position of bit `bit` of column `column` of the ECDSA descriptor's table `table` at
+    /// `row`.
+    pub fn p256_bit(&self, table: &str, column: &str, bit: usize, row: usize) -> usize {
+        self.ecdsa.map().position(&self.layout, table, column, bit, row).expect("a column of the ECDSA descriptor")
+    }
+
     /// Table position of bit `j` of the automaton's symbol `r`.
     pub fn dfa_symbol_bit(&self, r: usize, j: usize) -> usize {
         self.dfa.symbol_bit(&self.layout, r, j).expect("a symbol of the automaton")
