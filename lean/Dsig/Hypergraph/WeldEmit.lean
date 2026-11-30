@@ -205,4 +205,20 @@ def encodeWeldBundle (es : List (String × String × List Nat × RegionCircuit))
 def weldRoundtrips (b : List UInt8) : Bool :=
   (Dcbor.decode b).bind decodeWeldBundle == some ((weldEntries ()).map weldEntryOf)
 
+/-! ## Refusals the weld's tests rely on -/
+
+/-- The pinned Pancake region named `n`. -/
+def panRegion (n : String) : Option Region :=
+  ((weldPanRegions ()).lookup n).map (·.1)
+
+/-- 60-bit words are refused (at that width `x - y - d` can equal `-p`, so a forged `<` or an
+underflowing subtraction would verify); the `<` and `-` regions pinned at 59 bits are refused at
+60. A constant divisor whose quotient times divisor can pass `p` is refused: `a / 65535`, pinned
+at 50 bits, is refused at 59. -/
+#tooth tooth_weld_width_refusals :
+    (panRegion "lt59").map (fun r => isOk (lowerChecked r [60, 60])) = some false ∧
+    (panRegion "sub59").map (fun r => isOk (lowerChecked r [60, 60])) = some false ∧
+    isOk (lowerChecked weldConstDiv [59]) = false := by
+  decide +kernel
+
 end Dsig.Hypergraph.Weld
