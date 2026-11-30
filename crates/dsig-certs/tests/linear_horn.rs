@@ -5,15 +5,18 @@
 //! The Lean theorems: `Dsig.Horn.Linear.linearDescriptor_sound` (a satisfying assignment names a
 //! run) and `Dsig.Horn.Heap.heapDescriptor_sound` (for the heap program, a memory-safe machine run).
 //!
-//! The tests named `*_proves*`, `*_rejected*` and `cycle_*` prove: run them on a build box
+//! The tests that prove (`*_prove*`, `*_rejected*`, `cycle_balances_*`) belong on a build box
 //! (`--release`, `-C target-cpu=native`). The others are cheap.
 
 use dsig_certs::datalog::Fact;
 use dsig_certs::linear::{
-    Firing, HeapCertificate, Instr, LinearCircuit, LinearVerifyError, Mach, Row, enc, heap_run, prog_edb,
-    prove_witness, replay,
+    Firing, HeapCertificate, Instr, LinearCircuit, LinearProgram, LinearVerifyError, Mach, PROTOCOL, Row, assemble,
+    compile_descriptor, enc, heap_run, prog_edb, prove_witness, public_columns, replay,
 };
+use dsig_certs::pinned::load_user;
 use dsig_field::rng::XofRng;
+use dsig_field::{Fp, Transcript};
+use dsig_piop::{PublicInputs, Witness, verify_zk_closed};
 use std::time::Instant;
 
 fn rng() -> XofRng {
@@ -177,44 +180,74 @@ fn use_after_free_rows_reusing_a_freed_token_are_rejected() {
     assert_proof_rejected(c.circuit().verify(&edb, &init, &fin, &proof), "a freed cell's token consumed twice");
 }
 
-fn cycle(name: &str) -> LinearCircuit {
-    let (cbor, manifest, pins): (&[u8], &str, &str) = match name {
-        "with" => (
-            include_bytes!("kat/horn_linear_cycle.dsig.cbor"),
-            include_str!("kat/horn_linear_cycle.lprog"),
-            include_str!("kat/horn_linear_cycle.pins"),
-        ),
-        _ => (
-            include_bytes!("kat/horn_linear_cycle_without_births.dsig.cbor"),
-            include_str!("kat/horn_linear_cycle_without_births.lprog"),
-            include_str!("kat/horn_linear_cycle_without_births.pins"),
-        ),
-    };
-    LinearCircuit::load(cbor, manifest, pins).unwrap()
+fn cycle() -> LinearCircuit {
+    LinearCircuit::load(
+        include_bytes!("kat/horn_linear_cycle.dsig.cbor"),
+        include_str!("kat/horn_linear_cycle.lprog"),
+        include_str!("kat/horn_linear_cycle.pins"),
+    )
+    .unwrap()
+}
+
+const WEAK_CBOR: &[u8] = include_bytes!("kat/horn_linear_cycle_without_births.dsig.cbor");
+const WEAK_PINS: &str = include_str!("kat/horn_linear_cycle_without_births.pins");
+
+/// The Rust compiler of the descriptor reproduces Lean's bytes for every fixture, and the loader
+/// refuses the cycle descriptor without birth bounds even though its manifest (and manifest pin)
+/// are the real one's.
+#[test]
+fn rust_recompilation_matches_lean_and_refuses_the_weakened_descriptor() {
+    for (cbor, manifest) in [
+        (&include_bytes!("kat/horn_linear_heap.dsig.cbor")[..], include_str!("kat/horn_linear_heap.lprog")),
+        (&include_bytes!("kat/horn_linear_cycle.dsig.cbor")[..], include_str!("kat/horn_linear_cycle.lprog")),
+    ] {
+        let p = LinearProgram::from_manifest(manifest).unwrap();
+        assert_eq!(compile_descriptor(&p).unwrap().0, cbor, "Rust and Lean compile the same bytes");
+    }
+    let e = LinearCircuit::load(WEAK_CBOR, include_str!("kat/horn_linear_cycle_without_births.lprog"), WEAK_PINS)
+        .err()
+        .expect("the weakened descriptor is refused");
+    assert_eq!(e, "the descriptor is not the compilation of the manifest's program");
 }
 
 /// `a ⊸ b` then `b ⊸ a, c` from the empty state to `c`: step 0 consumes the `a` step 1 makes
-/// (birth 2). Pushes and pops balance, so the descriptor without birth bounds accepts; the real
-/// one rejects (the `born0` bound fails at step 0). `Dsig.Horn.Linear.balance_without_births_admits_cycle`
+/// (birth 2). Pushes and pops balance, so the descriptor without birth bounds accepts (driven
+/// here through `dsig_piop` directly, since [`LinearCircuit::load`] refuses it); the real one
+/// rejects (the `born0` bound fails at step 0). `Dsig.Horn.Linear.balance_without_births_admits_cycle`
 /// is the same counterexample in Lean.
 #[test]
 fn cycle_balances_without_births_and_is_rejected_with_them() {
-    let (weak, real) = (cycle("without"), cycle("with"));
+    let real = cycle();
+    let p = real.program().clone();
     let c_fact = Fact { rel: 3, args: vec![0] };
+    let fin = vec![c_fact.clone()];
     let firings = vec![Firing { rule: 0, env: vec![] }, Firing { rule: 1, env: vec![] }];
-    assert!(replay(real.program(), &[], &[], &[c_fact.clone()], &firings).is_err(), "no run exists");
+    assert!(replay(&p, &[], &[], &fin, &firings).is_err(), "no run exists");
     let rows = vec![Row { firing: firings[0].clone(), births: vec![2] }, Row { firing: firings[1].clone(), births: vec![1] }];
-    let prove_on = |c: &LinearCircuit| {
-        prove_witness(&c.witness_from_rows(&[], &[], &[c_fact.clone()], &rows, &[2]).unwrap(), &mut rng()).unwrap()
-    };
-    weak.verify(&[], &[], &[c_fact.clone()], &prove_on(&weak)).expect("balance alone accepts the cycle");
-    assert_proof_rejected(real.verify(&[], &[], &[c_fact.clone()], &prove_on(&real)), "the descriptor with births");
+
+    let dpin: [u8; 32] = core::array::from_fn(|i| u8::from_str_radix(&WEAK_PINS[2 * i..2 * i + 2], 16).unwrap());
+    let weak = load_user(WEAK_CBOR, &dpin).unwrap();
+    let public = public_columns(&p, &[], &[], &fin).unwrap();
+    let wit = assemble(&p, &[], &rows, &[2]).unwrap();
+    let mut w = Witness::new(&weak);
+    for (t, c, v) in public.iter().chain(&wit) {
+        w.set(t, c, v.iter().map(|&x| Fp::new(x)).collect()).unwrap();
+    }
+    let proof = prove_witness(&w, &mut rng()).unwrap();
+    let mut pi = PublicInputs::new(&weak);
+    for (t, c, v) in &public {
+        pi.set(t, c, v.iter().map(|&x| Fp::new(x)).collect()).unwrap();
+    }
+    verify_zk_closed(&pi, &proof, &mut Transcript::new(PROTOCOL)).expect("balance alone accepts the cycle");
+
+    let proof = prove_witness(&real.witness_from_rows(&[], &[], &fin, &rows, &[2]).unwrap(), &mut rng()).unwrap();
+    assert_proof_rejected(real.verify(&[], &[], &fin, &proof), "the descriptor with births");
 }
 
 /// The cycle's encodings: the program text the circuit has is the one in the manifest.
 #[test]
 fn cycle_manifest_is_the_lean_program() {
-    let p = cycle("with").program().clone();
+    let p = cycle().program().clone();
     assert_eq!(p.rules.len(), 2);
     assert_eq!((p.rules[0].cons.len(), p.rules[0].prod.len()), (1, 1));
     assert_eq!((p.rules[1].cons.len(), p.rules[1].prod.len()), (1, 2));
