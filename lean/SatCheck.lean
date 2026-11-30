@@ -72,11 +72,17 @@ def failingConstraints (d : CanonicalDescriptor) (pub : PublicAssign d) (w : Wit
   (d.linmemBuses.filter (fun b => !linmemBusSatFast (d := d) tm pub w b)).map (s!"linmem:{·.name}") ++
   (d.beforeBounds.filter (fun b => !beforeBoundSatFast (d := d) tm pub w b)).map (s!"before:{·.name}")
 
+/-- What `checkCase` evaluates to decode is `decodeDescriptorBytes`. -/
+theorem decode_bind_eq (bs : List UInt8) :
+    (Dcbor.decode bs).bind decodeDescriptor = decodeDescriptorBytes bs := rfl
+
 def checkCase (descName caseName cborPath colsPath : String) : IO String := do
   let t0 ← IO.monoMsNow
   let cbor ← IO.FS.readBinFile cborPath
   let pin := bytesToHexLower (turboShake256 cbor pinDomain 32)
-  let some d := decodeDescriptorBytes cbor.data.toList
+  -- `decodeDescriptorBytes` unfolded here, so that `Dcbor.decode` compiles to `decodeFast`
+  -- (`Dcbor.decode_eq_fast` only rewrites code compiled where it is imported).
+  let some d := (Dcbor.decode cbor.data.toList).bind decodeDescriptor
     | throw (IO.userError s!"{descName}: {cborPath} does not decode as a descriptor")
   if let .error e := validateDescriptor d then
     throw (IO.userError s!"{descName}: descriptor invalid: {e}")
