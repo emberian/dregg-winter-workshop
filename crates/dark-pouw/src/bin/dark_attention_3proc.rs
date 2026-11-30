@@ -58,10 +58,12 @@ mod mpc;
 mod net;
 #[path = "dark_custodiand/ops.rs"]
 mod ops;
+#[path = "dark_attention_3proc/rep.rs"]
+mod rep;
 
 use dark_nonlin::field61::{fp61_add, fp61_mul, fp61_reduce128, fp61_sub, P61};
 use dark_nonlin::vec_spline3pc::VecSplineTable;
-use mpc::rss::gemm2_nt;
+use rep::{local_product, replicate, vadd, vsub, Item, Layout, ProdCheck, Rep, RepSeeds};
 use mpc::{fp_from_i128, fp_signed, Au, Party, SplineSpec};
 use net::*;
 use std::os::unix::net::UnixListener;
@@ -195,231 +197,6 @@ fn rope_au(x: &Au, d: usize, rope: usize, pos_of: impl Fn(usize) -> usize + Copy
     Au { v: rope_rows(&x.v, d, rope, pos_of), m: rope_rows(&x.m, d, rope, pos_of) }
 }
 
-fn vadd(a: &[u64], b: &[u64]) -> Vec<u64> {
-    a.iter().zip(b).map(|(&x, &y)| fp61_add(x, y)).collect()
-}
-
-fn vsub(a: &[u64], b: &[u64]) -> Vec<u64> {
-    a.iter().zip(b).map(|(&x, &y)| fp61_sub(x, y)).collect()
-}
-
-// ------------------------------------------------------------------------------------------------------
-// Replicated copies
-// ------------------------------------------------------------------------------------------------------
-
-/// Pair seeds for this file's zero sharings (exchanged at setup, separate from the `Party`'s own).
-struct KvSeeds {
-    id: usize,
-    pair: [[u8; 32]; 3],
-    call: u64,
-}
-
-impl KvSeeds {
-    /// `F(s_{p,p+1}) - F(s_{p+2,p})`: sums to zero over the custodians.
-    fn zero(&mut self, label: &str, len: usize) -> Vec<u64> {
-        let c = self.call;
-        self.call += 1;
-        let (nx, pv) = ((self.id + 1) % 3, (self.id + 2) % 3);
-        vsub(&Stream::new(&self.pair[nx], label, c).fps(len), &Stream::new(&self.pair[pv], label, c).fps(len))
-    }
-}
-
-/// Custodian `p`'s replicated copy of a secret matrix: `own = X'_p`, `next = X'_{p+1}`, `sum = own + next`.
-#[derive(Clone, Default)]
-struct Rep {
-    own: Vec<u64>,
-    next: Vec<u64>,
-    sum: Vec<u64>,
-}
-
-impl Rep {
-    fn extend(&mut self, o: &Rep) {
-        self.own.extend_from_slice(&o.own);
-        self.next.extend_from_slice(&o.next);
-        self.sum.extend_from_slice(&o.sum);
-    }
-}
-
-/// Re-randomize this custodian's value share with a zero sharing and send it to `p - 1` (one message of `len`
-/// elements); receive `X'_{p+1}` from `p + 1`. `class` names the deviation of the suite that forwards a wrong copy.
-fn replicate(p: &mut Party, seeds: &mut KvSeeds, x: &Au, class: &str) -> Rep {
-    let (nx, pv) = ((p.id + 1) % 3, (p.id + 2) % 3);
-    let own = vadd(&x.v, &seeds.zero("kv/rep", x.len()));
-    let mut send = own.clone();
-    if p.fire(class) {
-        send[0] = fp61_add(send[0], tamper_delta(class));
-    }
-    let next = dec_u64(&p.net.exchange(vec![(pv, enc_u64(&send))], &[nx], Traffic::Online).pop().unwrap());
-    assert_eq!(next.len(), x.len(), "replicate: forwarded share has the wrong length");
-    let sum = vadd(&own, &next);
-    Rep { own, next, sum }
-}
-
-/// `x a` for `x` (`m x k`) and `a` (`k x n`) row-major, plus `x2 b`, over `Fp61`.
-fn gemm2_nn(x: &[u64], a: &[u64], x2: &[u64], b: &[u64], m: usize, k: usize, n: usize) -> Vec<u64> {
-    assert!(x.len() == m * k && x2.len() == m * k && a.len() == k * n && b.len() == k * n);
-    let rows = dark_pouw::par::par_map(m, |i| {
-        let mut acc = vec![0u128; n];
-        let mut out = vec![0u64; n];
-        for t in 0..k {
-            let (xv, x2v) = (x[i * k + t] as u128, x2[i * k + t] as u128);
-            let (ar, br) = (&a[t * n..(t + 1) * n], &b[t * n..(t + 1) * n]);
-            for j in 0..n {
-                acc[j] += xv * ar[j] as u128 + x2v * br[j] as u128;
-            }
-            if t % 16 == 15 || t == k - 1 {
-                for j in 0..n {
-                    out[j] = fp61_add(out[j], fp61_reduce128(acc[j]));
-                    acc[j] = 0;
-                }
-            }
-        }
-        out
-    });
-    rows.concat()
-}
-
-// ------------------------------------------------------------------------------------------------------
-// Check against the authenticated cache
-// ------------------------------------------------------------------------------------------------------
-
-/// A product to check: `z = x c^T` (`Scores`: `x` is `m x k`, `c` is `n x k`) or `z = x c` (`Values`: `x` is
-/// `m x k`, `c` is `k x n`), with `c` the authenticated additive cache.
-enum Item {
-    Scores { x: Au, z: Au, m: usize, n: usize, k: usize },
-    Values { x: Au, z: Au, m: usize, n: usize, k: usize },
-}
-
-/// `s^T M` for `M` (`t x k`).
-fn vec_mat(s: &[u64], m: &[u64], t: usize, k: usize) -> Vec<u64> {
-    let mut acc = vec![0u128; k];
-    let mut out = vec![0u64; k];
-    for i in 0..t {
-        let si = s[i] as u128;
-        for c in 0..k {
-            acc[c] += si * m[i * k + c] as u128;
-        }
-        if i % 32 == 31 || i == t - 1 {
-            for c in 0..k {
-                out[c] = fp61_add(out[c], fp61_reduce128(acc[c]));
-                acc[c] = 0;
-            }
-        }
-    }
-    out
-}
-
-/// `M r` for `M` (`t x k`).
-fn mat_vec(m: &[u64], r: &[u64], t: usize, k: usize) -> Vec<u64> {
-    (0..t)
-        .map(|i| {
-            let mut res = 0u64;
-            for c0 in (0..k).step_by(32) {
-                let acc: u128 = (c0..(c0 + 32).min(k)).map(|c| m[i * k + c] as u128 * r[c] as u128).sum();
-                res = fp61_add(res, fp61_reduce128(acc));
-            }
-            res
-        })
-        .collect()
-}
-
-/// Products checked together by one Freivalds test against the authenticated cache.
-struct KvCheck {
-    coin: ([u8; 32], [[u8; 32]; 3]),
-    items: Vec<Item>,
-}
-
-impl KvCheck {
-    /// Commit to the coin before any product of the batch exists.
-    fn new(p: &mut Party) -> Self {
-        Self { coin: p.coin_commit("kv/freivalds"), items: Vec::new() }
-    }
-
-    /// Reveal the coin and zero-test `sum_j s_j^T z_j r_j - (s_j^T x_j) . (C_j r_j)`; `cache` is the authenticated
-    /// cache each item multiplies (keys for `Scores`, values for `Values`). Flushes the MAC checks. Returns the
-    /// number of products checked (`0` under `--weaken freivalds`).
-    fn verify(self, p: &mut Party, keys: &Au, values: &Au) -> usize {
-        let n_coin: usize = self.items.iter().map(|it| match it { Item::Scores { m, n, .. } | Item::Values { m, n, .. } => m + n }).sum();
-        let coin = p.coin_reveal(self.coin, n_coin);
-        if !p.checks.freivalds || self.items.is_empty() {
-            p.flush();
-            return 0;
-        }
-        let mut u = Au { v: Vec::new(), m: Vec::new() };
-        let mut wr = Au { v: Vec::new(), m: Vec::new() };
-        let mut zs = Au::zeros(1);
-        let mut off = 0;
-        for it in &self.items {
-            match it {
-                Item::Scores { x, z, m, n, k } => {
-                    let (s, r) = (&coin[off..off + m], &coin[off + m..off + m + n]);
-                    off += m + n;
-                    assert_eq!(keys.len(), n * k);
-                    u.v.extend(vec_mat(s, &x.v, *m, *k));
-                    u.m.extend(vec_mat(s, &x.m, *m, *k));
-                    // K^T r = sum_t r_t K_t
-                    wr.v.extend(vec_mat(r, &keys.v, *n, *k));
-                    wr.m.extend(vec_mat(r, &keys.m, *n, *k));
-                    zs.v[0] = fp61_add(zs.v[0], dot(s, &mat_vec(&z.v, r, *m, *n)));
-                    zs.m[0] = fp61_add(zs.m[0], dot(s, &mat_vec(&z.m, r, *m, *n)));
-                }
-                Item::Values { x, z, m, n, k } => {
-                    let (s, r) = (&coin[off..off + m], &coin[off + m..off + m + n]);
-                    off += m + n;
-                    assert_eq!(values.len(), k * n);
-                    u.v.extend(vec_mat(s, &x.v, *m, *k));
-                    u.m.extend(vec_mat(s, &x.m, *m, *k));
-                    // V r, a k-vector
-                    wr.v.extend(mat_vec(&values.v, r, *k, *n));
-                    wr.m.extend(mat_vec(&values.m, r, *k, *n));
-                    zs.v[0] = fp61_add(zs.v[0], dot(s, &mat_vec(&z.v, r, *m, *n)));
-                    zs.m[0] = fp61_add(zs.m[0], dot(s, &mat_vec(&z.m, r, *m, *n)));
-                }
-            }
-        }
-        const DEALER: usize = 0;
-        let ktot = u.len();
-        let u = p.to_pair(&u, DEALER);
-        let wr = p.to_pair(&wr, DEALER);
-        let dotp = p.matmul_pair(DEALER, &[u], &[wr], 1, ktot, 1, false).pop().unwrap();
-        let diff = Au { v: vsub(&dotp.v, &zs.v), m: vsub(&dotp.m, &zs.m) };
-        p.zero_test(&diff);
-        p.flush();
-        self.items.len()
-    }
-}
-
-fn dot(a: &[u64], b: &[u64]) -> u64 {
-    let mut res = 0u64;
-    for c0 in (0..a.len()).step_by(32) {
-        let acc: u128 = (c0..(c0 + 32).min(a.len())).map(|c| a[c] as u128 * b[c] as u128).sum();
-        res = fp61_add(res, fp61_reduce128(acc));
-    }
-    res
-}
-
-// ------------------------------------------------------------------------------------------------------
-// Custodian
-// ------------------------------------------------------------------------------------------------------
-
-/// The local cross terms `x'_p c'_p^T + x'_p c'_{p+1}^T + x'_{p+1} c'_p^T` (`Scores` layout) plus a zero sharing.
-fn scores_local(p: &mut Party, seeds: &mut KvSeeds, x: &Rep, c: &Rep, m: usize, n: usize, k: usize) -> Vec<u64> {
-    let mut z = vadd(&gemm2_nt(&x.own, &c.sum, &x.next, &c.own, m, k, n), &seeds.zero("kv/z-zero", m * n));
-    if p.fire("score_local") {
-        z[0] = fp61_add(z[0], tamper_delta("score_local"));
-    }
-    z
-}
-
-/// The same for `z = x c` (`Values` layout: `c` is `k x n`).
-fn values_local(p: &mut Party, seeds: &mut KvSeeds, x: &Rep, c: &Rep, m: usize, n: usize, k: usize) -> Vec<u64> {
-    let mut z = vadd(&gemm2_nn(&x.own, &c.sum, &x.next, &c.own, m, k, n), &seeds.zero("kv/o-zero", m * n));
-    if p.fire("value_local") {
-        z[0] = fp61_add(z[0], tamper_delta("value_local"));
-    }
-    z
-}
-
 fn custodian_main(args: &[String]) -> Result<(), String> {
     let id: usize = arg(args, "--custodian").unwrap().parse().map_err(|_| "bad --custodian")?;
     let dir = PathBuf::from(arg(args, "--dir").ok_or("--dir missing")?);
@@ -443,7 +220,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
         }
     }
     let mut p = Party::new(net, pair, urandom32());
-    let mut seeds = KvSeeds { id, pair: kvpair, call: 0 };
+    let mut seeds = RepSeeds { id, pair: kvpair, call: 0 };
     p.tamper = arg(args, "--tamper");
     for w in arg(args, "--weaken").iter().flat_map(|w| w.split(',')) {
         match w {
@@ -466,8 +243,8 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     let kv = p.auth3(&inp[..2 * t * d]);
     let mut k_au = rope_au(&kv.range(0..t * d), d, rope, |r| r);
     let mut v_au = kv.range(t * d..2 * t * d);
-    let mut k_rep = replicate(&mut p, &mut seeds, &k_au, "prefill_forward");
-    let mut v_rep = replicate(&mut p, &mut seeds, &v_au, "prefill_forward");
+    let mut k_rep = replicate(&mut p, &mut seeds, &k_au, "prefill_forward", tamper_delta("prefill_forward"));
+    let mut v_rep = replicate(&mut p, &mut seeds, &v_au, "prefill_forward", tamper_delta("prefill_forward"));
     p.flush();
     let prefill_ms = t_pre.elapsed().as_secs_f64() * 1e3;
     p.net.client.send(b"READY").map_err(|e| e.to_string())?;
@@ -485,20 +262,20 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     let k_new = rope_au(&tok.range(g * d..g * d + d), d, rope, |_| t);
     let v_new = tok.range(g * d + d..g * d + 2 * d);
     p.net.set_stage("dec_append");
-    let kr = replicate(&mut p, &mut seeds, &k_new, "key_forward");
-    let vr = replicate(&mut p, &mut seeds, &v_new, "value_forward");
+    let kr = replicate(&mut p, &mut seeds, &k_new, "key_forward", tamper_delta("key_forward"));
+    let vr = replicate(&mut p, &mut seeds, &v_new, "value_forward", tamper_delta("value_forward"));
     k_au.extend(&k_new);
     v_au.extend(&v_new);
     k_rep.extend(&kr);
     v_rep.extend(&vr);
     p.net.set_stage("dec_scores");
-    let mut check1 = KvCheck::new(&mut p);
-    let qr = replicate(&mut p, &mut seeds, &q, "query_forward");
-    let zl = scores_local(&mut p, &mut seeds, &qr, &k_rep, g, rows, d);
+    let mut check1 = ProdCheck::new(&mut p, "attn/scores");
+    let qr = replicate(&mut p, &mut seeds, &q, "query_forward", tamper_delta("query_forward"));
+    let zl = local_product(&mut p, &mut seeds, &qr, &k_rep, Layout::Transposed, g, d, rows, "score_local", tamper_delta("score_local"));
     let z = p.auth3(&zl);
-    check1.items.push(Item::Scores { x: q.clone(), z: z.clone(), m: g, n: rows, k: d });
+    check1.items.push(Item { x: &q, y: &k_au, layout: Layout::Transposed, z: z.clone(), m: g, k: d, n: rows });
     p.net.set_stage("dec_check_scores");
-    let checked1 = check1.verify(&mut p, &k_au, &v_au);
+    let checked1 = check1.verify(&mut p);
     p.net.set_stage("dec_exp");
     // x = z / 16 - c at 2^(ZF + 4): z is at 2^ZF as 16 s, i.e. s at 2^(ZF + 4)
     let c_fx = fp_from_i128(-((sh.shift * 2f64.powi((ZF + 4) as i32)).round() as i128));
@@ -515,13 +292,13 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     // 1 / S <= 2^m at 2^INV_F
     let inv = p.trunc_v(&inv, 2 * rs.fy + lw + sh.sum_min_log2 + 1, 2 * rs.fy - INV_F + lw, true, None);
     p.net.set_stage("dec_values");
-    let mut check2 = KvCheck::new(&mut p);
-    let wrep = replicate(&mut p, &mut seeds, &w, "weight_forward");
-    let ol = values_local(&mut p, &mut seeds, &wrep, &v_rep, g, d, rows);
+    let mut check2 = ProdCheck::new(&mut p, "attn/values");
+    let wrep = replicate(&mut p, &mut seeds, &w, "weight_forward", tamper_delta("weight_forward"));
+    let ol = local_product(&mut p, &mut seeds, &wrep, &v_rep, Layout::Rows, g, rows, d, "value_local", tamper_delta("value_local"));
     let o1 = p.auth3(&ol); // sum_t w_t v_t at 2^(OF + FQ)
-    check2.items.push(Item::Values { x: w.clone(), z: o1.clone(), m: g, n: d, k: rows });
+    check2.items.push(Item { x: &w, y: &v_au, layout: Layout::Rows, z: o1.clone(), m: g, k: rows, n: d });
     p.net.set_stage("dec_check_values");
-    let checked2 = check2.verify(&mut p, &k_au, &v_au);
+    let checked2 = check2.verify(&mut p);
     p.net.set_stage("dec_output");
     // o' / S: o' at 2^(OF + FQ) -> 2^20 first (|o'| <= S max|v| <= rows 2^VMAX), then times 1 / S at 2^INV_F
     let o20 = p.trunc_v(&o1, OF + FQ + (rows as f64).log2().ceil() as u32 + VMAX_LOG2 + 1, OF + FQ - 20, true, None);
