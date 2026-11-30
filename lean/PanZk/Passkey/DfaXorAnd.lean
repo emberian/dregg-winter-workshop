@@ -86,10 +86,16 @@ def col (A : FinDfa) (sts : List Nat) (a : Nat) : List Nat := sts.map fun q => A
 def rep (A : FinDfa) (sts : List Nat) (a : Nat) : Nat :=
   ((List.range 256).find? fun a' => col A sts a' == col A sts a).getD a
 
+/-- `rep` of every byte, computing each byte's transitions once. -/
+def repTable (A : FinDfa) (sts : List Nat) : List Nat :=
+  let cl := (List.range 256).map (col A sts)
+  (List.range 256).map fun a => ((List.range 256).find? fun a' => cl.getD a' [] == cl.getD a []).getD a
+
 def plan (A : FinDfa) (sink : Nat) : Plan :=
   let sts := (List.range A.numStates).filter (· != sink)
-  let reps := (List.range 256).filter fun a => rep A sts a == a
-  let members := reps.map fun r => (r, (List.range 256).filter fun a => rep A sts a == r)
+  let rl := repTable A sts
+  let reps := (List.range 256).filter fun a => rl.getD a a == a
+  let members := reps.map fun r => (r, (List.range 256).filter fun a => rl.getD a a == r)
   let tbl := sts.map fun t =>
     (t, sts.filterMap fun q =>
       match reps.filter (fun r => A.step q r == t) with
