@@ -330,8 +330,12 @@ dependencies = [
 name = "dsig-satkat"
 version = "0.1.0"
 dependencies = [
+ "dsig-agg",
+ "dsig-certs",
  "dsig-field",
  "dsig-piop",
+ "dsig-realcrypto",
+ "dsig-zkstripe",
 ]
 
 [[package]]
