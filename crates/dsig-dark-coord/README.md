@@ -35,7 +35,7 @@ and the Lean-emitted circuits loaded by `tape_loader`.
    admission log closes. Each sketch vanishes on a vector with two or more nonzero cells with
    probability at most `2/p`, plus `1/p` for its mask. This costs O(1) MPC multiplications per
    order, independent of the price grid: 90,694 nonlinear gates for the 64-order bench book
-   (pinned by `admission_gates_are_independent_of_the_grid`), about 1,417 per order and mostly
+   (pinned by `admission_gate_count_of_the_bench_book`), about 1,417 per order and mostly
    the Poseidon2 seal check, against 552,902 (8,639 per order) for the per-cell check it
    replaced (measured at `8d66f89~1`). The teeth: an order split into two half-orders keeps
    both moments and is refused only by the sketch (with the sketch dropped, the book clears
@@ -83,9 +83,12 @@ The mechanism reveals `(tick*, volume*)` and each owner's own fill by design.
   own error.
 - **Crossing and settlement.** Opened: `(tick*, volume*)` and one one-time-padded note per slot
   (padded by the owner's key, so the custodians learn nothing per order).
-- **Not covered.** The collaborative prover's products are not verified, so its privacy
-  against an *active* custodian is open (its openings compare views, so honest custodians
-  abort together). The order count, the epoch and timing are public.
+- **Not covered.** The collaborative prover runs outside `Checked`: its products are not
+  verified, so its privacy against an *active* custodian is open. Its preflight openings
+  compare views; its sumcheck and WHIR messages are consistent broadcasts (`public_words`), so
+  a custodian that shifts one shifts it for every party alike, and only the public
+  verification of the resulting proof can reject it. The order count, the epoch and timing are
+  public.
 
 ## Targets
 
