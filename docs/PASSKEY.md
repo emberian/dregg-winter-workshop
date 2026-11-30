@@ -149,6 +149,18 @@ P-256 proof, and most of its prover time, is the adapter that moves an `F_p` des
 onto the bit table, not the ECDSA relation. A binary P-256 is too far off to count on, so the
 cheaper fix is fewer committed bit columns: the descriptor commits every limb as bits.
 
+**P-256 variant A** (`ecdsa::Variant::A`, the pinned `p256_ecdsa_a` with `p256EcdsaA_sound`: byte
+limbs, `ec` range-checked by pulls into a 256-row table, products folded by the Solinas matrix,
+`Q` pulled from `key`, so only `key` and `fin` defer public columns). Its committed cells are
+341,980 against 1,882,444. On the spine it loses today: measured by `p256-descriptor` on the
+P-256 coprocessor alone at dsig-v2 `c85f60d` (bytes exact), the table halves (`2^24` to `2^23`
+bits) but the proof grows from 3,362,046 to 4,186,144 bytes. The ECDSA PIOP part grows from
+445,162 to 1,092,736 bytes because the non-hiding LogUp sends four `Ext5` values per bus term per
+layer and A has 548 bus terms. Folding the term index into the fraction tree, in progress there, is
+the change under which A should win. The passkey keeps the 13-bit default; `examples/passkey.rs`
+and `tests/passkey.rs` select A with an argument or `PANZK_P256=a`. The whole passkey proof with
+each variant is queued on a build box.
+
 ## 6. Open, in order of what it would take
 
 1. Zero knowledge: run on the hiding spine, and supply zero-knowledge modes for Twist, the
