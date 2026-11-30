@@ -7,7 +7,13 @@ wire's word `o`, the operand words `x y z`, the auxiliary words `t u`, the carri
 `wHonestCells` cuts it into the cells of the data columns, and `wWitnessColumns c pin` is the
 column list `wColumnsOf` makes of them; `witnessOfW` reads it as a `TableAssignment`.
 `wDescriptor_complete`: this witness satisfies the descriptor whenever the public columns hold
-the circuit's values. `wDescriptor_valid`: the descriptor passes `validateDescriptor`. -/
+the circuit's values. `wDescriptor_valid`: the descriptor passes `validateDescriptor`.
+
+Two sections are generated. `lean/scripts/regiondescriptor/genhonest.py` writes the gate proofs
+of `section Honest`, from `wGatesCore` to the doc comment of `wHonest_pub`;
+`lean/scripts/regiondescriptor/genvalid.py` writes the last section, `## The descriptor passes the
+schema validator`, from the gate and pull lists of `WordDescriptor` and their degrees. Run either
+with `--check` to compare the committed text with what it generates. -/
 
 namespace Dsig.Compiler.RegionDescriptor
 
