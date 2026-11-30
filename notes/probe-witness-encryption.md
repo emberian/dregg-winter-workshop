@@ -5,7 +5,7 @@ with no trusted setup. We measured one SHA-256 preimage statement end to end: 0.
 ciphertext, 38 s to encrypt and 53 core-minutes to decrypt. The treaty-escrow use does not fit yet,
 for two reasons:
 
-- the meter's P-256 signature is far too large for the direct route;
+- by our estimate, the meter's P-256 signature is far too large for the direct route;
 - the Groth16 route that fits any relation brings back a trusted party who can decrypt every
   ciphertext.
 
@@ -75,12 +75,12 @@ clause holds. Searching over N, the certificate's I3 clauses hold up to **exactl
 paper's own N**. Beyond that a new certificate is needed. The hard ceiling of 1,209,788 at 100 bits
 caps even a new certificate at about 45 compressions.
 
-**Round trip** (`probe/we/run_praxis.sh`, persvati, 24 cores, `-C target-cpu=native`, 8 threads,
+**Round trip** (`probe/we/run_praxis.sh`, a 24-core Linux workstation, `-C target-cpu=native`, 8 threads,
 backend at `7962a47`, the paper's Table 4 parameters with k = 71, n = 4,608 and g ≈ 2^50.6):
 
 | step | result |
 |---|---|
-| encrypt | 598,574,544 B ciphertext (the model predicted this exact count), 37.7 s wall, 290 CPU-s, 17 MB RSS |
+| encrypt | 598,574,544 B ciphertext (the model's group elements come to 598,574,432 B; the other 112 B are the seed, masked message and header), 37.7 s wall, 290 CPU-s, 17 MB RSS |
 | decrypt, honest witness | 25 min 6 s wall, 3,181 CPU-s, 2.5 GB RSS; plaintext recovered (`ROUNDTRIP OK`) |
 | decrypt, one flipped witness bit | refused by the engine's constraint pre-check (not a cryptographic test) |
 
@@ -88,24 +88,35 @@ Other tenants pushed the box's load from 5 to 24 during decryption, so the wall 
 The CPU time is the figure to use. Decryption is dominated by the search (about 2^31.0
 multiplications at this N by the paper's count). This implementation spends about 1.3 µs of CPU for each
 multiplication in the paper's count, where one BN254 field multiplication takes tens of nanoseconds
-(not measured here). So the code is well off the paper's operation count, and the search is nearly
-independent of N (N^{1/4}). Expect about
-one core-hour per decryption with this code at any statement size.
+(not measured here). So the code is well off the paper's operation count. By the paper's model the
+search grows as N^{1/4}: about 2× from N = 26,525 to 391,693. The linear part grows with N, so
+expect one to a few core-hours per decryption with this code across the certified range. Only the
+smallest point was measured.
 
 ## Does a concrete use fit?
 
-- **Treaty escrow on a meter-signed batch** (aikwua-telemetry): no, not directly. The meter signs
-  with ECDSA P-256. Verifying that in a BN254-scalar-field BQS needs about 5,000 non-native 256-bit
-  multiplications, each at least 512 Boolean unknowns, so at least 2.6 M unknowns. That is past the
-  1.21 M ceiling at 100 bits, and far past the certified 391,693. The Groth16 route would take the
-  signature, but it brings back exactly the trusted party the escrow was meant to remove: whoever
-  holds the setup trapdoor decrypts every escrow.
-- **Escrow on a Merkle-committed violation**: this fits. Say the meter signs a SHA-256 Merkle root
-  R over a window's batches, and the encryptor checks that signature outside the statement. Then
-  "there is a leaf under R, with its path, whose batch is outside the envelope" costs about one
-  compression per tree level plus the envelope automaton. Depth 12 is about 13 compressions, so
-  about 7 GiB of ciphertext under the paper's certificate. This changes the meter, which must commit
-  to a Merkle root rather than sign each batch, and the automaton must also be encoded as a BQS.
+- **Treaty escrow on a meter-signed batch** (aikwua-telemetry): not directly. The meter signs with
+  ECDSA P-256. We have not written that encoding. Our estimate is that verifying it in a
+  BN254-scalar-field BQS needs on the order of 5,000 non-native 256-bit multiplications, each
+  costing hundreds of Boolean unknowns (product and quotient bits), so a few million unknowns. That
+  is past the 1.21 M ceiling at 100 bits, and far past the certified 391,693. Encoding it would
+  settle the number, but nothing short of a several-fold saving changes the conclusion. The Groth16
+  route would take the signature, but it brings back exactly the trusted party the escrow was meant
+  to remove: whoever holds the setup trapdoor decrypts every escrow.
+- **Escrow on a Merkle-committed violation**: this fits, at small depth. Say the meter signs a
+  SHA-256 Merkle root R over a window's batches, and the encryptor checks that signature outside the
+  statement. Then the statement is "there is a leaf under R, with its path, whose batch is outside
+  the envelope". A standard SHA-256 node hashes 64 bytes, which is two compressions:
+  - the first, from the fixed IV, costs about 26.6k unknowns;
+  - the second, from a variable state over the constant padding block, costs 19,336 (measured with
+    `sha256_bqs.compress`);
+  - the left/right selection costs about 0.5k.
+
+  That is about 46.5k unknowns per level, so under the paper's certificate the path can be about 7
+  levels deep (128 batches per window). A tree whose nodes are one raw compression, with no padding
+  block, costs about 27k per level, which allows depth about 13. Either way the ciphertext is about
+  7–8 GiB. This changes the meter, which must commit to a Merkle root rather than sign each batch,
+  and the automaton must also be encoded as a BQS.
 - **Theorem bounty** (a payout to whoever holds a Lean proof): only through the Groth16 route, with
   a Lean checker inside a zkVM. That is the trusted-setup route again, and its 7.88 GiB figure rests
   on the paper's unpublished encoder.
