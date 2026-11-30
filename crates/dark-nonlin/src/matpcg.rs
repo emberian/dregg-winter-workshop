@@ -1049,6 +1049,20 @@ pub struct WeightTriples {
     pub c: Vec<u64>,
 }
 
+/// The first `rows` rows of `A_p = Psi(x_L^p)` in the weight layout, one `rows x n` block per `(r, i)`, formed in
+/// the left sample's own subgroup. The dealer uses it to authenticate `A = sum_p A_p`.
+pub fn left_rows(pb: &Public, e_left: &[Sparse], rows: usize) -> Vec<u64> {
+    let p = &pb.p;
+    let (n, nn) = (p.n(), p.n() * p.n());
+    let pc = p.left_compact();
+    let to_c = |e: &Sparse| Sparse(e.0.iter().map(|&(x, v)| (p.to_left_compact(x), v)).collect());
+    let mut a_c = psi(&pc, &sparse_dense_vec(&pc, &to_c(&e_left[0])));
+    for b in 1..p.c {
+        dense_times_sparse(&pc, &pb.a_left_compact[b - 1], &to_c(&e_left[b]), &mut a_c);
+    }
+    (0..pc.big_n()).flat_map(|l| a_c[l * nn..l * nn + rows * n].to_vec()).collect()
+}
+
 /// Expansion in the weight layout. `b_p` is this party's `Psi(x_R)` ([`right_value`]), computed once per weight.
 /// `A_p` is formed in the left subgroup alone, and every dense product is taken over the `rows` live rows:
 /// `R C = sum_g (sum_b (R a_b) Psi(S_bg)) a'_g + (R A_p) B_p`, which is `c^2` products of `rows x n` by `n x n`.
@@ -1062,13 +1076,7 @@ pub fn expand_weights(pb: &Public, key: &PartyKey, b_p: &[u64], rows: usize, tim
     let g = AesGgm::new();
     let now = std::time::Instant::now;
     let t0 = now();
-    // A_p over the left subgroup.
-    let to_c = |e: &Sparse| Sparse(e.0.iter().map(|&(x, v)| (p.to_left_compact(x), v)).collect());
-    let mut a_c = psi(&pc, &sparse_dense_vec(&pc, &to_c(&key.e_left[0])));
-    for b in 1..p.c {
-        dense_times_sparse(&pc, &pb.a_left_compact[b - 1], &to_c(&key.e_left[b]), &mut a_c);
-    }
-    let ra: Vec<u64> = (0..pc.big_n()).flat_map(|l| a_c[l * nn..l * nn + rows * n].to_vec()).collect();
+    let ra = left_rows(pb, &key.e_left, rows);
     // Row-restricted left multipliers R a_b.
     let ral: Vec<Vec<u64>> = pb.a_left_compact.iter().map(|al| (0..pc.big_n()).flat_map(|l| al[l * nn..l * nn + rows * n].to_vec()).collect()).collect();
     times.sparse_dense += t0.elapsed().as_secs_f64();
