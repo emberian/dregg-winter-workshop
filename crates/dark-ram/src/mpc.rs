@@ -1103,7 +1103,8 @@ mod tests {
             assert_eq!(pre[i], bits[..=i].iter().product::<u64>());
         }
         assert_eq!(ip[0], (0..9).fold(0u64, |a, i| a.wrapping_add(xs[i].wrapping_mul(ys[i]))));
-        assert_eq!(red, vec![0, 1, xs[0].wrapping_mul(xs[1]).wrapping_mul(xs[2]), 1]);
+        let prod_of = |v: &[u64]| v.iter().fold(1u64, |a, x| a.wrapping_mul(*x));
+        assert_eq!(red, vec![prod_of(&bits), prod_of(&bits[..5]), prod_of(&xs[..3]), 1]);
     }
 
     /// The dealer rotates over the three custodians, every custodian deals a third of a batch, and the dealer of a
