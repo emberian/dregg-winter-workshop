@@ -578,19 +578,22 @@ fn suite_main(args: &[String], threads: usize, x0: &[f32], r: &RefOut, t: usize)
         let strong = run_mode("a", threads, false, x0, t, r, 10, &RunCfg { input_scale: 16.0, ..Default::default() });
         // Both the truncation range checks and the spline window (discrepancy) checks reject it on their own.
         let only = |w: &str| run_mode("a", threads, false, x0, t, r, 10, &RunCfg { input_scale: 16.0, weaken: Some(w.into()), ..Default::default() }).is_err();
+        // `only("range")` leaves the spline checks: under --spline-dual the tolerance comparison also rejects an
+        // out-of-window input (by the input); the bit-dealt spline has no window check (its window is a calibration
+        // precondition), so there only the truncation range checks reject it, and that is what is required.
         let (range_alone, window_alone) = (only("dual"), only("range"));
         let weak = run_mode("a", threads, false, x0, t, r, 10, &RunCfg { input_scale: 16.0, weaken: Some("range,dual".into()), ..Default::default() });
         let rejected = strong.is_err();
         let weak_ok = weak.is_ok();
         let weak_cos = weak.as_ref().map(|w| w.cos_y).unwrap_or(f64::NAN);
-        println!("suite:  input_scale: real checker {}, range checks alone reject {range_alone}, spline window checks alone reject {window_alone}, weakened (-range,dual) {} (cos {weak_cos:.4})", if rejected { "REJECTS" } else { "ACCEPTS" }, if weak_ok { "accepts" } else { "rejects" });
+        println!("suite:  input_scale: real checker {}, range checks alone reject {range_alone}, spline checks alone reject {window_alone}, weakened (-range,dual) {} (cos {weak_cos:.4})", if rejected { "REJECTS" } else { "ACCEPTS" }, if weak_ok { "accepts" } else { "rejects" });
         let row = format!(
-            "{{\"class\":\"input_scale_16\",\"deviation\":\"client input scaled by 16, outside the calibrated ranges\",\"real_checker\":\"{}\",\"real_outcome\":{:?},\"rejected_with_only_range_checks\":{range_alone},\"rejected_with_only_spline_window_checks\":{window_alone},\"weakened_check_disabled\":\"range,dual\",\"weakened_accepts\":{weak_ok},\"weakened_cos_y\":{weak_cos:.4},\"tooth\":{}}}",
+            "{{\"class\":\"input_scale_16\",\"deviation\":\"client input scaled by 16, outside the calibrated ranges\",\"real_checker\":\"{}\",\"real_outcome\":{:?},\"rejected_with_only_range_checks\":{range_alone},\"rejected_with_only_spline_checks\":{window_alone},\"spline_window_check\":\"none in the bit-dealt spline (calibration precondition); the --spline-dual tolerance check rejects out-of-window inputs\",\"weakened_check_disabled\":\"range,dual\",\"weakened_accepts\":{weak_ok},\"weakened_cos_y\":{weak_cos:.4},\"tooth\":{}}}",
             if rejected { "rejects" } else { "accepts" },
             strong.as_ref().err().cloned().unwrap_or_else(|| "ACCEPTED".into()),
             rejected && weak_ok
         );
-        (row, rejected && weak_ok && range_alone && window_alone)
+        (row, rejected && weak_ok && range_alone)
     };
     let fired = |m: &ModeResult| m.custodians.iter().any(|c| c.contains("\"tamper_fired\":true"));
     // Classes that target the old two-dealer truncation run under it; every other class runs under the default.

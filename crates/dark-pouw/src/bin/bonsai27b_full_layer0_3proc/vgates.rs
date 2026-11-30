@@ -1205,7 +1205,7 @@ impl Party {
             (y, bits, rho, (1..10).map(col).collect())
         };
         let tested = self.checks.bind;
-        // 1. MAC half: open `X + rho` (MAC-checked). Its MAC residual is `sum_j chi'^j eps_j + eps_rho`, `eps` the MAC-half
+        // 1. MAC half: open `X + rho` (MAC-checked). Its MAC residual is `sum_j chi'^(j + 1) eps_j + eps_rho`, `eps` the MAC-half
         //    errors, which the dealer cannot cancel without `chi'`.
         let (bk, ck) = (self.checks.mac, tested);
         self.checks.mac = bk && ck;
@@ -1257,8 +1257,9 @@ impl Party {
         y
     }
 
-    /// Verified spline: input truncated to ticks by [`Party::trunc_v`], evaluated under dealers `d` and `d + 1`, the
-    /// outputs' difference range-checked against the adjacent-bucket discrepancy. Pair-held by `d`'s evaluators.
+    /// Verified spline: input truncated to ticks by [`Party::trunc_v`], then one bit-dealt run ([`Party::spline_x`]); under
+    /// `--spline-dual` or `--dealer-free`, two runs under dealers `d` and `d + 1` with their difference range-checked
+    /// against the adjacent-bucket discrepancy. Pair-held by the (first) dealer's evaluators.
     pub fn spline_v(&mut self, spec: &SplineSpec, x: &Au) -> Au {
         let t0 = &spec.tables[0];
         for t in spec.tables {
