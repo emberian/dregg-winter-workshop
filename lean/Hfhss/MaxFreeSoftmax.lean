@@ -16,6 +16,8 @@ produce. This file proves that bound for the fixed-point integers the protocol c
   `z² ≤ ρ² Nq Nk`.
 * `score_in_table`: if `T² ≥ ρ² Nq Nk`, the shifted score `z - C` lies in `[-T - C, T - C]`, so a table whose domain
   contains that interval sees no wrapped input.
+* `projection_in_table`: a gate input `Σ wᵢ xᵢ` from a public weight row and a norm-bounded activation lies in
+  `[-T, T]` for `T² ≥ ‖w‖² Nx` (the Gated-DeltaNet decay and gate splines).
 
 Negative instances: `score_out_of_table_without_norm_bound` (a key above the norm bound gives a score past `T`) and
 `rope_norm_grows_with_unnormalized_coefficients` (a coefficient pair with `c² + s² > ρ` breaks `rope_sqn_le`'s
@@ -251,6 +253,16 @@ theorem score_in_table {h r : Nat} (cq sq ck sk : Fin h → Int) (one ρ Nq Nk T
   have := score_sq_le cq sq ck sk one ρ Nq Nk hq hk hone q k hNq hNk
   have ⟨lo, hi⟩ := abs_le_of_sq_le _ T hT (Int.le_trans this hTb)
   omega
+
+/-- **Gate-table domain** for a public projection: a gate input `a = Σ wᵢ xᵢ` with `‖x‖² ≤ Nx` (the RMSNorm output
+times its public gains) and the public weight row `w` lies in `[-T, T]` whenever `T² ≥ ‖w‖² Nx`. The Gated-DeltaNet
+decode's `alpha` and `beta` splines (`gdn.rs`) read such inputs. -/
+theorem projection_in_table (k : Nat) (w x : Fin k → Int) (Nx T : Int) (hT : 0 ≤ T) (hx : sqn k x ≤ Nx)
+    (hTb : sqn k w * Nx ≤ T * T) : -T ≤ dotZ k w x ∧ dotZ k w x ≤ T := by
+  have cs := cauchy_schwarz k w x
+  have hw := sqn_nonneg k w
+  have : sqn k w * sqn k x ≤ sqn k w * Nx := Int.mul_le_mul_of_nonneg_left hx hw
+  exact abs_le_of_sq_le _ T hT (Int.le_trans cs (Int.le_trans this hTb))
 
 /-! ## Negative instances -/
 
