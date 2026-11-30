@@ -19,7 +19,7 @@ pub enum Pinned {
     P256Modmul,
     /// `p256EcdsaDescriptor`.
     P256Ecdsa,
-    /// `mlDsa65Descriptor`.
+    /// `mlDsa65DescriptorK` (Keccak-f inside, `Dsig.Emit.MlDsa.KeccakF`).
     MlDsa65Verify,
 }
 
@@ -75,7 +75,7 @@ impl Pinned {
             ),
             Pinned::MlDsa65Verify => (
                 include_bytes!("../descriptors/mldsa65_verify.dsig.cbor"),
-                "f25a4b789f60609c279703200f82e2d7c2d2d436e4373ad048122c17b0fbe38e",
+                "bcf66c3337b36d0a86454abbee9980c7daf850d9d745b47f06700911e4f7ad2e",
             ),
         }
     }

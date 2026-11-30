@@ -3,6 +3,7 @@
 
 use std::time::Instant;
 
+use dsig_field::keccak::{PI_SRC, RC, RHO, State};
 use dsig_field::rng::XofRng;
 use dsig_piop::ZkVerifyError;
 use dsig_realcrypto::hex;
@@ -49,13 +50,13 @@ fn instance(i: usize) -> (Statement, Choices) {
     (st, Choices::honest(&tr))
 }
 
-fn prove(st: &Statement, ch: &Choices, seed: u8) -> Result<KeccakPending, VerifyError> {
+fn prove(st: &Statement, ch: &Choices, seed: u8) -> Result<(), VerifyError> {
     let c = MlDsaCircuit::get();
     let proof = c.prove_assignment(&c.assign(st, ch), &mut XofRng::from_seed([seed; 32]));
     c.verify(st, &proof)
 }
 
-fn zerocheck(table: &str) -> Result<KeccakPending, VerifyError> {
+fn zerocheck(table: &str) -> Result<(), VerifyError> {
     Err(VerifyError::Proof(ZkVerifyError::Zerocheck { table: table.into() }))
 }
 
@@ -82,7 +83,7 @@ fn honest_kats_satisfy_the_descriptor() {
 }
 
 #[test]
-fn honest_kat_passes_verify_zk_with_keccak_pending_and_binds_the_statement() {
+fn honest_kat_proves_and_binds_the_statement() {
     let c = MlDsaCircuit::get();
     let (st, ch) = instance(0);
     let t0 = Instant::now();
@@ -92,12 +93,15 @@ fn honest_kat_passes_verify_zk_with_keccak_pending_and_binds_the_statement() {
     let proof = c.prove_assignment(&a, &mut XofRng::from_seed([1; 32]));
     let t_prove = t0.elapsed();
     let t0 = Instant::now();
-    let pending = c.verify(&st, &proof).expect("honest proof passes verify_zk").into_obligations();
+    c.verify(&st, &proof).expect("honest proof verifies");
     let t_verify = t0.elapsed();
-    assert_eq!(pending.len(), 1);
-    assert_eq!((pending[0].name.as_str(), pending[0].log_rows), ("mldsa_perm", 14));
+    let k = &kats()[0];
+    c.verify_message(&k.pk, &k.m_prime, &proof).expect("verifies against the key and message");
+    let mut other = k.m_prime.clone();
+    other[0] ^= 1;
+    assert!(matches!(c.verify_message(&k.pk, &other, &proof), Err(VerifyError::Proof(_))), "the message is bound");
     println!(
-        "mldsa65_verify: proof {} bytes, witness {:?}, prove {:?}, verify {:?}, rows {}, committed cells {}; Keccak obligation undischarged",
+        "mldsa65_verify: proof {} bytes, witness {:?}, prove {:?}, verify {:?}, rows {}, committed cells {}",
         proof.to_bytes().len(),
         t_assign,
         t_prove,
@@ -135,7 +139,7 @@ fn wrong_a_hat_is_refused_by_the_expand_a_check() {
 }
 
 /// Each tooth: the assignment violates exactly one constraint, and the proof is rejected at it.
-fn tooth(st: &Statement, ch: &Choices, want: &[&str], seed: u8, err: Result<KeccakPending, VerifyError>) {
+fn tooth(st: &Statement, ch: &Choices, want: &[&str], seed: u8, err: Result<(), VerifyError>) {
     let c = MlDsaCircuit::get();
     let a = c.assign(st, ch);
     assert_eq!(c.violations(&a), want);
@@ -207,17 +211,141 @@ fn tooth_rejected_sample_in_ball_byte_claimed_accepted() {
 }
 
 #[test]
-fn tampered_ctilde_passes_verify_zk_and_breaks_only_the_undischarged_keccak_relation() {
-    // The prover claims a different `c_tilde` as the output of the last absorb. No gate or bus
-    // relates `kin.bit` to `kout.bit`, so the assignment satisfies the descriptor and `verify_zk`
-    // accepts; the Keccak relation is false, and only discharging `KeccakPending` would catch it.
-    let c = MlDsaCircuit::get();
+fn tooth_tampered_ctilde_rejected_by_the_keccak_tables() {
+    // The prover claims a different `c_tilde` as the output of the last absorb. `kf` computes the
+    // permutations from `kin`, so its round-23 output of permutations 6 and 7 differs from the
+    // claimed `kout`; only the `kf_wout` link between them refuses it. Before the Keccak tables
+    // this assignment satisfied the descriptor and `verify_zk` accepted it.
     let (st, mut ch) = instance(0);
     ch.kout[6][0] ^= 1;
-    let a = c.assign(&st, &ch);
+    let a = MlDsaCircuit::get().assign(&st, &ch);
     assert!(a.closes);
-    assert_eq!(c.violations(&a), Vec::<String>::new());
     assert!(!a.keccak_holds(), "kout[6] is not Keccak-f of kin[6]");
-    let pending = prove(&st, &ch, 6).expect("verify_zk does not check the Keccak relation").into_obligations();
-    assert_eq!(pending.len(), 1);
+    tooth(&st, &ch, &["bus/kf_wout"], 6, Err(VerifyError::Proof(ZkVerifyError::ChannelBalance)));
+}
+
+/// The round output of input state `a` with theta offsets `d` (normally
+/// `c[x-1] ^ rotl(c[x+1], 1)` of its column parities `c`).
+fn round_with(a: &State, d: &[u64; 5], rc: u64) -> State {
+    let mut t = *a;
+    for x in 0..5 {
+        for y in 0..5 {
+            t[x + 5 * y] ^= d[x];
+        }
+    }
+    let mut b = [0u64; 25];
+    for i in 0..25 {
+        let src = PI_SRC[i];
+        b[i] = t[src].rotate_left(RHO[src]);
+    }
+    let mut o = [0u64; 25];
+    for y in 0..5 {
+        for x in 0..5 {
+            o[x + 5 * y] = b[x + 5 * y] ^ (!b[(x + 1) % 5 + 5 * y] & b[(x + 2) % 5 + 5 * y]);
+        }
+    }
+    o[0] ^= rc;
+    o
+}
+
+fn parities(a: &State) -> [u64; 5] {
+    core::array::from_fn(|x| a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20])
+}
+
+fn offsets(c: &[u64; 5]) -> [u64; 5] {
+    core::array::from_fn(|x| c[(x + 4) % 5] ^ c[(x + 1) % 5].rotate_left(1))
+}
+
+fn read_state(a: &Assignment, t: usize, prefix: &str) -> State {
+    let kf = a.fill("kf");
+    let mut s: State = [0; 25];
+    for n in 0..1600 {
+        s[n / 64] |= kf.u(&format!("{prefix}{n}"), t) << (n % 64);
+    }
+    s
+}
+
+fn write_row(a: &mut Assignment, t: usize, st: &State, c: &[u64; 5], d: &[u64; 5], o: &State) {
+    let kf = a.fill_mut("kf");
+    for n in 0..1600 {
+        kf.set(&format!("a{n}"), t, (st[n / 64] >> (n % 64)) & 1);
+        kf.set(&format!("o{n}"), t, (o[n / 64] >> (n % 64)) & 1);
+    }
+    for x in 0..5 {
+        for z in 0..64 {
+            kf.set(&format!("cx{x}z{z}"), t, (c[x] >> z) & 1);
+            kf.set(&format!("dx{x}z{z}"), t, (d[x] >> z) & 1);
+        }
+    }
+}
+
+/// Row `t + 1` takes `new` as its input with consistent theta columns, and keeps the honest
+/// output: every bus balances, and only round gates of `kf` can fail.
+fn restart_next_row(a: &mut Assignment, t: usize, new: &State) {
+    let o_next = read_state(a, t + 1, "o");
+    let c = parities(new);
+    write_row(a, t + 1, new, &c, &offsets(&c), &o_next);
+}
+
+fn only_kf_gates(v: &[String], want: &str) {
+    assert!(v.iter().any(|g| g == want), "{want} refuses it: {v:?}");
+    assert!(v.iter().all(|g| g.starts_with("kf/kf_")), "no bus refuses it, only kf gates: {v:?}");
+}
+
+#[test]
+fn tooth_round_output_gate_is_load_bearing() {
+    // Round 5 of permutation 2 outputs a state with bit 777 flipped, and round 6 starts from it.
+    // Every bus balances; only the round-output gates of rows 5 and 6 refuse it.
+    let c = MlDsaCircuit::get();
+    let (st, ch) = instance(0);
+    let mut a = c.assign(&st, &ch);
+    let t = 24 * 2 + 5;
+    let mut o = read_state(&a, t, "o");
+    o[777 / 64] ^= 1 << (777 % 64);
+    let s_in = read_state(&a, t, "a");
+    let cc = parities(&s_in);
+    write_row(&mut a, t, &s_in, &cc, &offsets(&cc), &o);
+    restart_next_row(&mut a, t, &o);
+    only_kf_gates(&c.violations(&a), "kf/kf_out777");
+}
+
+#[test]
+fn tooth_theta_parity_gate_is_load_bearing() {
+    // Round 9 of permutation 4 uses a parity bit cx3z40 that is not the XOR of its column; its
+    // offsets and output follow the wrong parity, and round 10 starts from that output. Every
+    // bus balances; only the parity gate of row 9 and round gates of row 10 refuse it.
+    let c = MlDsaCircuit::get();
+    let (st, ch) = instance(0);
+    let mut a = c.assign(&st, &ch);
+    let t = 24 * 4 + 9;
+    let s_in = read_state(&a, t, "a");
+    let mut cc = parities(&s_in);
+    cc[3] ^= 1 << 40;
+    let d = offsets(&cc);
+    let o = round_with(&s_in, &d, RC[9]);
+    write_row(&mut a, t, &s_in, &cc, &d, &o);
+    restart_next_row(&mut a, t, &o);
+    let v = c.violations(&a);
+    only_kf_gates(&v, "kf/kf_c3z40");
+    assert!(!v.iter().any(|g| g.starts_with("kf/kf_d")), "the offsets follow the wrong parity: {v:?}");
+}
+
+#[test]
+fn tooth_theta_offset_gate_is_load_bearing() {
+    // Round 17 of permutation 0 uses an offset bit dx1z0 that is not c[0] ^ rotl(c[2], 1); its
+    // output follows the wrong offset, and round 18 starts from that output.
+    let c = MlDsaCircuit::get();
+    let (st, ch) = instance(0);
+    let mut a = c.assign(&st, &ch);
+    let t = 17;
+    let s_in = read_state(&a, t, "a");
+    let cc = parities(&s_in);
+    let mut d = offsets(&cc);
+    d[1] ^= 1;
+    let o = round_with(&s_in, &d, RC[17]);
+    write_row(&mut a, t, &s_in, &cc, &d, &o);
+    restart_next_row(&mut a, t, &o);
+    let v = c.violations(&a);
+    only_kf_gates(&v, "kf/kf_d1z0");
+    assert!(!v.iter().any(|g| g.starts_with("kf/kf_c")), "{v:?}");
 }

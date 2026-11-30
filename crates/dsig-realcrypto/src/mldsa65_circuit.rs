@@ -2,21 +2,20 @@
 //! `(c_tilde, z, h)` that `ML-DSA.Verify_internal` accepts on the public message representative
 //! `mu` under the public key `(rho, t1)`. The signature stays private.
 //!
-//! The constraint system is `Dsig.Emit.MlDsa.mlDsa65Descriptor`, loaded under its pin
+//! The constraint system is `Dsig.Emit.MlDsa.mlDsa65DescriptorK`, loaded under its pin
 //! ([`crate::pinned`]). Its public columns are `m.pub` (`t1` and `A_hat`) and `kin.mub` (the bits
 //! of `mu`). `A_hat = ExpandA(rho)` is computed here, natively, from the public key
 //! ([`Statement::new`]); [`Statement::with_a_hat`] refuses a supplied `A_hat` that is not
 //! `ExpandA(rho)`. `mu = H(H(pk, 64) || M', 64)` is computed natively by [`Statement::for_message`].
 //!
-//! `Dsig.Emit.MlDsa.mlDsa65_sound` (Lean) proves that `Sat` of the descriptor, these public
-//! columns and `KeccakPermutationRelation` (each `kout` instance is Keccak-f[1600] of its `kin`
-//! instance) imply a signature accepted by `verifyDecoded 1` (Algorithm 8 with SampleInBall read
-//! from the first SHAKE256 block). [`MlDsaCircuit::verify`] runs `dsig_piop::verify_zk`, a PIOP for
-//! `Sat`; it does not check the Keccak relation. It returns that relation as [`KeccakPending`]:
-//! `dsig_piop::zk` has no way to open a committed column at a Keccak-GKR boundary point, so no
-//! proof in this crate discharges it, and an accepting `verify` alone does not establish the
-//! statement (`tests/mldsa65_circuit.rs` has an assignment with a tampered `c_tilde` that `verify`
-//! accepts).
+//! The eight Keccak-f[1600] permutations of the sponge are part of the descriptor: the `kf`
+//! table computes their 24 rounds and `kpin`, `kpout` link them to the `kin` / `kout` state bits
+//! (`Dsig.Emit.MlDsa.KeccakF`). The descriptor has no coprocessor call, so `Sat` is the whole
+//! relation. `Dsig.Emit.MlDsa.mlDsa65K_sound_witness` (Lean) proves that `Sat` of the descriptor
+//! and these public columns imply that the signature read off the witness is accepted by
+//! `verifyDecoded 1` (Algorithm 8 with SampleInBall read from the first SHAKE256 block).
+//! [`MlDsaCircuit::verify`] runs `dsig_piop::verify_zk_closed`, a PIOP for `Sat` with its own
+//! soundness error (the PIOP's soundness is not mechanised in Lean).
 //!
 //! The witness is filled by column name from a prover's [`Choices`]: the signature `(z, h)`, the
 //! eight Keccak output states it claims, and which SampleInBall candidate bytes it accepts.
@@ -27,11 +26,11 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use dsig_field::keccak::{State, keccak_f};
+use dsig_field::keccak::{RC, State, keccak_f, round};
 use dsig_field::rng::XofRng;
 use dsig_field::{Fp, Transcript};
 use dsig_piop::ir::ColumnKind;
-use dsig_piop::{PiopDescriptor, PublicInputs, Witness, ZkPiopProof, ZkVerifyError, prove_zk, verify_zk_open};
+use dsig_piop::{PiopDescriptor, PublicInputs, Witness, ZkPiopProof, ZkVerifyError, prove_zk, verify_zk_closed};
 
 use crate::mldsa65::{
     self, BETA, GAMMA1, GAMMA2, K, KeccakSite, L, N, OMEGA, PublicKey, Q, TAU, VerifyTrace,
@@ -41,7 +40,7 @@ use crate::pinned::Pinned;
 pub const PROTOCOL: &[u8] = b"dsig-realcrypto/mldsa65-verify";
 
 /// The table names, in descriptor order.
-pub const TABLES: [&str; 7] = ["m", "h", "kin", "kout", "st", "sp", "sb"];
+pub const TABLES: [&str; 10] = ["m", "h", "kin", "kout", "st", "sp", "sb", "kf", "kpin", "kpout"];
 
 /// Keccak-f[1600] permutations of the circuit: `0..7` absorb `mu || w1Encode(w1)`, `7` is
 /// `SampleInBall`'s `H(c_tilde)`.
@@ -280,8 +279,8 @@ impl Assignment {
         &mut self.fills[TABLES.iter().position(|t| *t == table).expect("table")]
     }
 
-    /// Whether each claimed `kout` state is Keccak-f[1600] of its `kin` state: the relation that
-    /// `verify_zk` leaves to [`KeccakPending`].
+    /// Whether each `kout` state is Keccak-f[1600] of its `kin` state (with the bits `1600 ..`
+    /// zero). The descriptor enforces the first `1600` bits of each through `kf`.
     pub fn keccak_holds(&self) -> bool {
         let (kin, kout) = (self.fill("kin"), self.fill("kout"));
         (0..PERMS).all(|p| {
@@ -295,11 +294,6 @@ impl Assignment {
     }
 }
 
-/// The Keccak obligations an accepting [`MlDsaCircuit::verify`] leaves: the `keccak24` call
-/// `mldsa_perm` (every `kout` instance is Keccak-f[1600] of its `kin` instance). Nothing in this
-/// crate discharges them; until something does, an accepting proof does not establish the
-/// statement. Dropping the value undischarged panics (see [`dsig_piop::KeccakPending`]).
-pub use dsig_piop::KeccakPending;
 
 /// The pinned descriptor.
 pub struct MlDsaCircuit {
@@ -331,8 +325,7 @@ impl MlDsaCircuit {
                 (kin.u("isc", r) == 1 || (p < PERMS - 1 && i < RATE_BITS)) && (kin.u("ismu", r) == 0 || r < 512)
             });
             assert!(msg_rows, "only absorbed message bits are unfixed, and mu is the first 512");
-            let keccak = desc.keccak_gkr_calls();
-            assert_eq!(keccak.len(), 1, "one Keccak call");
+            assert!(desc.keccak_gkr_calls().is_empty(), "Keccak-f is constrained by the kf tables, not by a coprocessor call");
             Self { desc }
         })
     }
@@ -359,7 +352,7 @@ impl MlDsaCircuit {
     pub fn assign(&self, st: &Statement, ch: &Choices) -> Assignment {
         let mut fills: Vec<Fill> = TABLES.iter().map(|t| Fill::new(&self.desc, t)).collect();
         let mut closes = true;
-        let [m, h, kin, kout, stt, sp, sb] = fills.as_mut_slice() else { unreachable!("seven tables") };
+        let [m, h, kin, kout, stt, sp, sb, kf, kpin, kpout] = fills.as_mut_slice() else { unreachable!("ten tables") };
 
         // kout: the claimed permutation outputs.
         for p in 0..PERMS {
@@ -552,6 +545,7 @@ impl MlDsaCircuit {
                 kout.bump(&format!("mb{b}"), stt.u(&format!("ba{b}"), t) as usize);
             }
         }
+        fill_keccak(kin, kout, kf, kpin, kpout);
         Assignment { fills, closes, c, w_approx, w1 }
     }
 
@@ -624,17 +618,63 @@ impl MlDsaCircuit {
     /// Prove an arbitrary (possibly dishonest) assignment.
     pub fn prove_assignment(&self, a: &Assignment, rng: &mut XofRng) -> ZkPiopProof {
         let (proof, keccak) = prove_zk(&self.witness(a), rng, &mut Transcript::new(PROTOCOL)).expect("complete witness");
-        assert_eq!(keccak.len(), 1, "the mldsa_perm obligation");
+        assert!(keccak.is_empty(), "no coprocessor obligation");
         proof
     }
 
-    /// Run `verify_zk` on `proof` for `st`. An accepting result still carries the undischarged
-    /// Keccak obligation.
-    pub fn verify(&self, st: &Statement, proof: &ZkPiopProof) -> Result<KeccakPending, VerifyError> {
+    /// Verify `proof` for the public key `pk` and the formatted message `m_prime`: the statement
+    /// (`A_hat = ExpandA(rho)`, `t1`, `mu = H(H(pk, 64) || M', 64)`) is computed here from them
+    /// ([`Statement::for_message`]). This is the statement `mlDsa65K_sound_witness` names.
+    pub fn verify_message(&self, pk: &[u8], m_prime: &[u8], proof: &ZkPiopProof) -> Result<(), VerifyError> {
+        self.verify(&Statement::for_message(pk, m_prime)?, proof)
+    }
+
+    /// Run `verify_zk` on `proof` for the public columns of `st`. The descriptor constrains
+    /// Keccak-f itself, so an accepting result leaves nothing to discharge. The proof is about
+    /// the `A_hat`, `t1` and `mu` in `st` as given; [`Self::verify_message`] computes them from a
+    /// public key and message.
+    pub fn verify(&self, st: &Statement, proof: &ZkPiopProof) -> Result<(), VerifyError> {
         if !st.in_range() {
             return Err(VerifyError::Range);
         }
-        verify_zk_open(&self.public_inputs(st), proof, &mut Transcript::new(PROTOCOL)).map_err(VerifyError::Proof)
+        verify_zk_closed(&self.public_inputs(st), proof, &mut Transcript::new(PROTOCOL)).map_err(VerifyError::Proof)
+    }
+}
+
+/// Fill `kf`, `kpin`, `kpout`: the 24 rounds of Keccak-f[1600] of each `kin` state, and the state
+/// bits of `kin` / `kout` 32 to a row. `kf` is computed from `kin`, so a `kout` that is not
+/// Keccak-f of `kin` breaks the `kf_wout` / `kf_bout` link.
+fn fill_keccak(kin: &Fill, kout: &Fill, kf: &mut Fill, kpin: &mut Fill, kpout: &mut Fill) {
+    for r in 0..kpin.rows() {
+        for j in 0..32 {
+            kpin.set(&format!("b{j}"), r, kin.u("bit", 32 * r + j));
+            kpout.set(&format!("b{j}"), r, kout.u("bit", 32 * r + j));
+        }
+    }
+    let bit = |s: &State, n: usize| (s[n / 64] >> (n % 64)) & 1;
+    for p in 0..PERMS {
+        let mut s: State = [0; 25];
+        for n in 0..STATE_BITS {
+            s[n / 64] |= kin.u("bit", STATE_ROWS * p + n) << (n % 64);
+        }
+        for (rd, &rc) in RC.iter().enumerate() {
+            let t = 24 * p + rd;
+            for n in 0..STATE_BITS {
+                kf.set(&format!("a{n}"), t, bit(&s, n));
+            }
+            let par: [u64; 5] = core::array::from_fn(|x| s[x] ^ s[x + 5] ^ s[x + 10] ^ s[x + 15] ^ s[x + 20]);
+            for x in 0..5 {
+                let d = par[(x + 4) % 5] ^ par[(x + 1) % 5].rotate_left(1);
+                for z in 0..64 {
+                    kf.set(&format!("cx{x}z{z}"), t, (par[x] >> z) & 1);
+                    kf.set(&format!("dx{x}z{z}"), t, (d >> z) & 1);
+                }
+            }
+            round(&mut s, rc);
+            for n in 0..STATE_BITS {
+                kf.set(&format!("o{n}"), t, bit(&s, n));
+            }
+        }
     }
 }
 
