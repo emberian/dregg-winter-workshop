@@ -14,8 +14,8 @@ A program is a list of `Step`s:
 * `pure s`: a memory-free statement of the compiled fragment;
 * `load x q r a`: `q := a; r := Load q; x := r`;
 * `store q qv a v`: `q := a; qv := v; Store q qv`;
-* `call pre qin qout`: run the memory-free `pre` (which computes the request variables), read
-  the cells addressed by the variables `qin`, apply the coprocessor's function `H`, and write
+* `call f pre qin qout`: run the memory-free `pre` (which computes the request variables), read
+  the cells addressed by the variables `qin`, apply coprocessor `f`'s function `H f`, and write
   its result to the cells addressed by the variables `qout`. Like crepLang's `ExtCall` its
   pointers are variables; it is not otherwise related to `ExtCall` here.
 
@@ -146,13 +146,13 @@ inductive Step where
   | pure (s : FStmt)
   | load (x q r : Nat) (a : FExp)
   | store (q qv : Nat) (a v : FExp)
-  | call (pre : FStmt) (qin qout : List Nat)
+  | call (f : Nat) (pre : FStmt) (qin qout : List Nat)
 
 def Step.WF : Step → Prop
   | .pure s => MemFree s
   | .load x q r a => MemFreeE a ∧ q ≠ x ∧ q ≠ r
   | .store _ _ a v => MemFreeE a ∧ MemFreeE v
-  | .call pre _ _ => MemFree pre
+  | .call _ pre _ _ => MemFree pre
 
 /-- Read the cells at `addrs`, and whether every address is a cell. -/
 def loadCells (mem : List Word) (base : Word) : List Word → List Word × Bool
@@ -187,17 +187,17 @@ def Step.src : Step → FStmt
   | .pure s => s
   | .load x q r a => .seq (.assign q a) (.seq (.assign r (.load (.var q))) (.assign x (.var r)))
   | .store q qv a v => .seq (.assign q a) (.seq (.assign qv v) (.store (.var q) (.var qv)))
-  | .call pre _ _ => pre
+  | .call _ pre _ _ => pre
 
-/-- The source semantics of a step, for the coprocessor function `H`. -/
-def Step.exec (H : List Word → List Word) (L : Layout) : Step → MSt → MSt
-  | .call pre qin qout, s =>
+/-- The source semantics of a step, for the coprocessor functions `H`: call `f` applies `H f`. -/
+def Step.exec (H : Nat → List Word → List Word) (L : Layout) : Step → MSt → MSt
+  | .call f pre qin qout, s =>
     let s1 := mexec L pre true s
-    let r := callMem H L.base s1.mem (readVars s1 qin) (readVars s1 qout)
+    let r := callMem (H f) L.base s1.mem (readVars s1 qin) (readVars s1 qout)
     { s1 with mem := r.1, ok := s1.ok && r.2 }
   | st, s => mexec L st.src true s
 
-def execAll (H : List Word → List Word) (L : Layout) : List Step → MSt → MSt
+def execAll (H : Nat → List Word → List Word) (L : Layout) : List Step → MSt → MSt
   | [], s => s
   | st :: rest, s => execAll H L rest (st.exec H L s)
 
@@ -206,12 +206,12 @@ def Step.ext : Step → FStmt
   | .pure s => s
   | .load x q r a => .seq (.assign q a) (.assign x (.var r))
   | .store q qv a v => .seq (.assign q a) (.assign qv v)
-  | .call pre _ _ => pre
+  | .call _ pre _ _ => pre
 
 /-- What the handlers do for one step, given the externalized state before it (`e`) and after
 it (`e'`): the memory after the step, and whether its requests and responses are consistent
 with the memory before it. -/
-def Step.handle (H : List Word → List Word) (base : Word) :
+def Step.handle (H : Nat → List Word → List Word) (base : Word) :
     Step → MSt → MSt → List Word × Bool → List Word × Bool
   | .pure _, _, _, h => h
   | .load _ q r _, e, e', (mem, ok) =>
@@ -220,8 +220,8 @@ def Step.handle (H : List Word → List Word) (base : Word) :
   | .store q qv _ _, _, e', (mem, ok) =>
     let a := e'.vars.getD q 0
     (selStore true mem base a (e'.vars.getD qv 0), ok && (selLoad mem base a).2)
-  | .call _ qin qout, _, e', (mem, ok) =>
-    let r := callMem H base mem (readVars e' qin) (readVars e' qout)
+  | .call f _ qin qout, _, e', (mem, ok) =>
+    let r := callMem (H f) base mem (readVars e' qin) (readVars e' qout)
     (r.1, ok && r.2)
 
 /-- The layout of the externalized program: the same variables, no cells. -/
@@ -229,7 +229,7 @@ def extLayout (L : Layout) : Layout := { L with ncells := 0 }
 
 /-- The externalized run with its handlers: each step's statement on the externalized state,
 then the handlers on their memory. -/
-def run (H : List Word → List Word) (L : Layout) :
+def run (H : Nat → List Word → List Word) (L : Layout) :
     List Step → MSt → List Word × Bool → MSt × (List Word × Bool)
   | [], e, h => (e, h)
   | st :: rest, e, h =>
@@ -249,7 +249,7 @@ theorem getD_set_ne {α : Type} (d : α) (l : List α) (i j : Nat) (v : α) (h :
     (l.set i v).getD j d = l.getD j d := by
   simp [List.getD, List.getElem?_set_ne h]
 
-theorem handle_ok (H : List Word → List Word) (base : Word) (st : Step) (e e' : MSt)
+theorem handle_ok (H : Nat → List Word → List Word) (base : Word) (st : Step) (e e' : MSt)
     (mem : List Word) (ok : Bool) (h : (st.handle H base e e' (mem, ok)).2 = true) : ok = true := by
   cases st <;> simp only [Step.handle, Bool.and_eq_true] at h
   · exact h
@@ -259,7 +259,7 @@ theorem handle_ok (H : List Word → List Word) (base : Word) (st : Step) (e e' 
 
 /-- If the handlers accept a step, the source step on the handlers' memory ends in the
 externalized state after the step with the handlers' memory after it. -/
-theorem step_sound (H : List Word → List Word) (L : Layout) (st : Step) (hwf : st.WF) (e : MSt)
+theorem step_sound (H : Nat → List Word → List Word) (L : Layout) (st : Step) (hwf : st.WF) (e : MSt)
     (mem : List Word)
     (h : (st.handle H L.base e (mexec (extLayout L) st.ext true e) (mem, true)).2 = true) :
     st.exec H L (setMem e mem) =
@@ -293,7 +293,7 @@ theorem step_sound (H : List Word → List Word) (L : Layout) (st : Step) (hwf :
       Bool.false_or, ite_true, Bool.and_true, setMem_vars, setMem_mem, setMem_ok, setMem_clock,
       eval_memFree (extLayout L) L e mem a ha, hv', h]
     simp [setMem]
-  | call pre qin qout =>
+  | call f pre qin qout =>
     simp only [Step.handle, Step.ext, Bool.true_and, readVars] at h ⊢
     simp only [Step.exec, mexec_memFree (extLayout L) L pre hwf true e mem, setMem_mem,
       setMem_ok, readVars, setMem_vars, h, Bool.and_true]
@@ -301,7 +301,7 @@ theorem step_sound (H : List Word → List Word) (L : Layout) (st : Step) (hwf :
 
 /-! ## The whole run -/
 
-theorem run_sound_aux (H : List Word → List Word) (L : Layout) :
+theorem run_sound_aux (H : Nat → List Word → List Word) (L : Layout) :
     ∀ (P : List Step), (∀ st ∈ P, st.WF) → ∀ (e : MSt) (mem : List Word) (ok : Bool),
       (run H L P e (mem, ok)).2.2 = true →
       ok = true ∧ execAll H L P (setMem e mem) =
@@ -322,7 +322,7 @@ theorem run_sound_aux (H : List Word → List Word) (L : Layout) :
 /-- **Soundness of externalization.** If the handlers accept every step of the externalized
 run from `e`, starting from the memory `mem`, then the source program run from `e` with that
 memory ends in the externalized run's final state with the handlers' final memory. -/
-theorem run_sound (H : List Word → List Word) (L : Layout) (P : List Step)
+theorem run_sound (H : Nat → List Word → List Word) (L : Layout) (P : List Step)
     (hP : ∀ st ∈ P, st.WF) (e : MSt) (mem : List Word)
     (h : (run H L P e (mem, true)).2.2 = true) :
     execAll H L P (setMem e mem) =
@@ -338,7 +338,7 @@ def seqAll : List FStmt → FStmt
 def externalize (P : List Step) : FStmt := seqAll (P.map Step.ext)
 
 /-- The externalized run is `mexec` of one memory-free statement. -/
-theorem run_ext (H : List Word → List Word) (L : Layout) :
+theorem run_ext (H : Nat → List Word → List Word) (L : Layout) :
     ∀ (P : List Step) (e : MSt) (h : List Word × Bool),
       (run H L P e h).1 = mexec (extLayout L) (seqAll (P.map Step.ext)) true e
   | [], _, _ => rfl
@@ -356,15 +356,15 @@ theorem seqAll_ext_memFree : ∀ (P : List Step), (∀ st ∈ P, st.WF) →
     | pure s => exact hwf
     | load x q r a => exact ⟨hwf.1, trivial⟩
     | store q qv a v => exact ⟨hwf.1, hwf.2⟩
-    | call pre qin qout => exact hwf
+    | call f pre qin qout => exact hwf
 
 def Step.isCall : Step → Bool
-  | .call _ _ _ => true
+  | .call _ _ _ _ => true
   | _ => false
 
 /-- A program without calls is `mexec` of one statement of the fragment with memory, which
 `mexec_sound` and `mexec_complete` relate to `Crep.evaluate`. -/
-theorem execAll_eq_mexec (H : List Word → List Word) (L : Layout) :
+theorem execAll_eq_mexec (H : Nat → List Word → List Word) (L : Layout) :
     ∀ (P : List Step), (∀ st ∈ P, st.isCall = false) → ∀ s : MSt,
       execAll H L P s = mexec L (seqAll (P.map Step.src)) true s
   | [], _, _ => rfl
@@ -374,7 +374,7 @@ theorem execAll_eq_mexec (H : List Word → List Word) (L : Layout) :
     show execAll H L rest (st.exec H L s) = mexec L (seqAll (rest.map Step.src)) true (mexec L st.src true s)
     rw [hrest]
     cases st with
-    | call pre qin qout => simp [Step.isCall] at hst
+    | call f pre qin qout => simp [Step.isCall] at hst
     | pure s' => rfl
     | load x q r a => rfl
     | store q qv a v => rfl
@@ -391,17 +391,17 @@ def toothState (response : Word) : MSt := { vars := [0, 0, response], mem := [],
 
 /-- The handlers reject the wrong response. -/
 theorem tooth_wrong_response_rejected :
-    (run id toothLayout toothProgram (toothState 99) ([7], true)).2.2 = false := by decide
+    (run (fun _ => id) toothLayout toothProgram (toothState 99) ([7], true)).2.2 = false := by decide
 
 /-- They accept the right one, and the source program then loads it. -/
 theorem tooth_right_response_accepted :
-    (run id toothLayout toothProgram (toothState 7) ([7], true)).2.2 = true ∧
-      (execAll id toothLayout toothProgram (setMem (toothState 7) [7])).vars = [7, 0, 7] := by decide
+    (run (fun _ => id) toothLayout toothProgram (toothState 7) ([7], true)).2.2 = true ∧
+      (execAll (fun _ => id) toothLayout toothProgram (setMem (toothState 7) [7])).vars = [7, 0, 7] := by decide
 
 /-- A handler that checks only that the address is a cell, and not the value. -/
 def weakHandle (base : Word) : Step → MSt → MSt → List Word × Bool → List Word × Bool
   | .load _ q _ _, _, e', (mem, ok) => (mem, ok && (selLoad mem base (e'.vars.getD q 0)).2)
-  | st, e, e', h => st.handle id base e e' h
+  | st, e, e', h => st.handle (fun _ => id) base e e' h
 
 /-- The weak handler accepts the wrong response, and the externalized run then ends with `99`
 in `x₀` where the source program loads `7`: without the comparison the conclusion of
@@ -411,6 +411,6 @@ theorem tooth_weak_handler_accepts_a_wrong_load :
         (mexec (extLayout toothLayout) (Step.ext (.load 0 1 2 (.const 0))) true (toothState 99))
         ([7], true)).2 = true ∧
       (mexec (extLayout toothLayout) (externalize toothProgram) true (toothState 99)).vars = [99, 0, 99] ∧
-      (execAll id toothLayout toothProgram (setMem (toothState 99) [7])).vars = [7, 0, 7] := by decide
+      (execAll (fun _ => id) toothLayout toothProgram (setMem (toothState 99) [7])).vars = [7, 0, 7] := by decide
 
 end PanZk.Zkvm
