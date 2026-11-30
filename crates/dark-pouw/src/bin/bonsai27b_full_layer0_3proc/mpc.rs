@@ -229,6 +229,11 @@ pub struct Party {
     /// Inclusive wall time per dealer-free component (`df_mask_bits`, `df_poly_roots`, `df_poly_eval`, `pcg_corr`);
     /// nested components are counted in each (a `pcg_corr` inside `df_mask_bits` adds to both).
     pub comp_ms: std::collections::BTreeMap<&'static str, f64>,
+    /// Dealer-free truncation masks generated in preprocessing, per dealer: 61 bits per mask, and the next unused mask.
+    pub mask_pool: [(Au, usize); 3],
+    /// Masks `trunc_x` consumed per dealer, and how many of them were generated inline (pool empty).
+    pub masks_used: [u64; 3],
+    pub masks_inline: [u64; 3],
     /// Measurement-only stubs (`--features measure_stubs`, env `BONSAI3P_STUBS`): `df_bits` (mask bits known to `a`
     /// and `b`), `df_poly` (no root check). Insecure; only for the Amdahl gate of the dealer-free study.
     pub stubs: Vec<String>,
@@ -320,6 +325,9 @@ impl Party {
             rns_truncated: 0,
             dealt_elements: std::sync::atomic::AtomicU64::new(0),
             comp_ms: std::collections::BTreeMap::new(),
+            mask_pool: [(Au::zeros(0), 0), (Au::zeros(0), 0), (Au::zeros(0), 0)],
+            masks_used: [0; 3],
+            masks_inline: [0; 3],
             stubs: if cfg!(feature = "measure_stubs") {
                 std::env::var("BONSAI3P_STUBS").map(|v| v.split(',').filter(|s| !s.is_empty()).map(String::from).collect()).unwrap_or_default()
             } else {

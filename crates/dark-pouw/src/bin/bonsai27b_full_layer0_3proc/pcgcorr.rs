@@ -22,6 +22,7 @@
 
 use super::*;
 use dark_pcg_custody::silent_pcg::{PairKey, PublicParams, RING_N};
+use dark_pouw::par::par_map;
 
 /// One product of a correlation: masked input `X` (`nx` entries), output `Z = F(X, Y)` (`nz` entries), both MAC'd.
 /// A sacrifice product names the main product it checks (`checks: Some(k)`; same `F`, same sizes).
@@ -82,22 +83,42 @@ impl Pcg {
         (one(&self.own), one(&self.prev))
     }
 
-    /// The next `len` slots of the stream, both components.
+    /// The next `len` slots of the stream, both components. The blocks the slots span are expanded in parallel
+    /// (both components of every block), and the last one is kept for the next call.
     fn take(&mut self, len: usize) -> Rep {
         let mut r = Rep { own: Vec::with_capacity(len), prev: Vec::with_capacity(len) };
-        while r.own.len() < len {
-            let blk = self.cursor / RING_N as u64;
-            if self.block.as_ref().map(|b| b.0) != Some(blk) {
-                let (o, p) = self.expand_block(blk);
-                self.block = Some((blk, o, p));
-            }
-            let (_, o, p) = self.block.as_ref().unwrap();
-            let start = (self.cursor % RING_N as u64) as usize;
+        if len == 0 {
+            return r;
+        }
+        let n = RING_N as u64;
+        let (first, last) = (self.cursor / n, (self.cursor + len as u64 - 1) / n);
+        let cached = self.block.take();
+        let need: Vec<u64> = (first..=last).filter(|&b| cached.as_ref().map(|c| c.0) != Some(b)).collect();
+        let parts = par_map(2 * need.len(), |i| {
+            let blk = need[i / 2];
+            let (bt, label) = (blk & ((1u64 << 20) - 1), blk >> 20);
+            let k = if i % 2 == 0 { &self.own } else { &self.prev };
+            self.pp.expand(&k.batch_seed(bt).expect("PCG batch already punctured"), label)
+        });
+        let mut blocks: std::collections::BTreeMap<u64, (Vec<u64>, Vec<u64>)> = std::collections::BTreeMap::new();
+        if let Some((b, o, p)) = cached {
+            blocks.insert(b, (o, p));
+        }
+        let mut parts = parts.into_iter();
+        for &b in &need {
+            let (o, p) = (parts.next().unwrap(), parts.next().unwrap());
+            blocks.insert(b, (o, p));
+        }
+        for blk in first..=last {
+            let (o, p) = &blocks[&blk];
+            let start = (self.cursor % n) as usize;
             let k = (RING_N - start).min(len - r.own.len());
             r.own.extend_from_slice(&o[start..start + k]);
             r.prev.extend_from_slice(&p[start..start + k]);
             self.cursor += k as u64;
         }
+        let (o, p) = blocks.remove(&last).unwrap();
+        self.block = Some((last, o, p));
         r
     }
 }
@@ -580,5 +601,33 @@ mod tests {
             }
             assert!(k <= kmin + kmin / 5 + 3, "n {n}: slack {k}, least sufficient {kmin}");
         }
+    }
+
+    /// Pooled masks are consumed in order, never twice, and a request the pool cannot cover is generated inline
+    /// (and counted), with every custodian taking the same branch.
+    #[test]
+    fn pooled_masks_are_used_once_and_shortfalls_go_inline() {
+        let per = run3("pool", |p| {
+            p.prefill_masks([0, 10, 0]);
+            let a = p.masks_for(1, 4);
+            let b = p.masks_for(1, 4);
+            let c = p.masks_for(1, 4); // 2 left in the pool: generated inline
+            let opened: Vec<Option<Vec<u64>>> = [a, b, c].iter().map(|m| reveal(p, m, 1)).collect();
+            (p.masks_used, p.masks_inline, opened)
+        });
+        let mut views = Vec::new();
+        for r in per {
+            let (used, inline, opened) = r.expect("honest run");
+            assert_eq!(used, [0, 12, 0]);
+            assert_eq!(inline, [0, 4, 0]);
+            if let [Some(a), Some(b), Some(c)] = &opened[..] {
+                views.push((a.clone(), b.clone(), c.clone()));
+            }
+        }
+        assert_eq!(views.len(), 2);
+        assert_eq!(views[0], views[1]);
+        let (a, b, c) = &views[0];
+        assert!(a.iter().chain(b).chain(c).all(|&v| v <= 1));
+        assert!(a != b && b != c && a != c, "a mask was handed out twice");
     }
 }

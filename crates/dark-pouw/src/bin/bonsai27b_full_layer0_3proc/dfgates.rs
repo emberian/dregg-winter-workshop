@@ -77,6 +77,31 @@ impl Party {
         self.to_pair(&bits, d)
     }
 
+    /// Preprocessing: `counts[d]` dealer-free masks for truncations with dealer `d`, before any input exists.
+    pub fn prefill_masks(&mut self, counts: [usize; 3]) {
+        for d in 0..3 {
+            if counts[d] > 0 {
+                let b = self.df_mask_bits(d, counts[d]);
+                self.mask_pool[d] = (b, 0);
+            }
+        }
+    }
+
+    /// `n` masks for a truncation with dealer `d`: from the preprocessed pool while it lasts, else generated now. All
+    /// custodians hold pools of the same sizes, so they take the same branch.
+    pub(super) fn masks_for(&mut self, d: usize, n: usize) -> Au {
+        const NB: usize = 61;
+        self.masks_used[d] += n as u64;
+        let (pool, next) = &mut self.mask_pool[d];
+        if pool.len() >= NB * (*next + n) {
+            let r = pool.range(NB * *next..NB * (*next + n));
+            *next += n;
+            return r;
+        }
+        self.masks_inline[d] += n as u64;
+        self.df_mask_bits(d, n)
+    }
+
     /// `n` dealer-free truncation masks as 61 authenticated bits each (element `e`'s bit `i` at `e * 61 + i`), pair-held
     /// by `d`'s evaluators, each mask uniform on `[0, p - 1)`.
     ///
@@ -140,7 +165,7 @@ impl Party {
         let keep: Vec<usize> = (0..m).filter(|&e| opened[e] == 0).take(n).collect();
         assert!(opened.iter().all(|&c| c <= 1), "df_mask_bits: top-bit product is not a bit");
         assert_eq!(keep.len(), n, "df_mask_bits: {} of {m} masks rejected; aborting", m - keep.len());
-        bits.gather(&keep.iter().flat_map(|&e| (e * NB..(e + 1) * NB)).collect::<Vec<_>>())
+        bits.gather(&keep.iter().flat_map(|&e| e * NB..(e + 1) * NB).collect::<Vec<_>>())
     }
 
     /// `prod_r (x - r)` by a tree of verified products; returns the value and the dealer whose evaluators hold it.
