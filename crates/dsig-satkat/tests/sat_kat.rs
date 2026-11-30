@@ -47,7 +47,7 @@ kat_tests!("agg.txt": guardrail_genesis, guardrail_turn);
 kat_tests_heavy!("agg.txt": wots_merkle_wiring, wots_merkle_wiring_tooth_no_root_bit, wots_merkle_wiring_tooth_no_sponge_copy, wots_merkle_wiring_tooth_no_digest_copy, wots_merkle_wiring_tooth_no_sponge_xor, wots_merkle_wiring_tooth_no_block_bool);
 
 kat_tests!("realcrypto.txt": sha256_compress, p256_modmul, aes128_gcm_m2);
-kat_tests_heavy!("realcrypto.txt": aes128_gcm_m4, aes128_gcm_m7, p256_ecdsa);
+kat_tests_heavy!("realcrypto.txt": aes128_gcm_m4, aes128_gcm_m7, p256_ecdsa, mldsa65_verify);
 
 /// Pinned `.dsig.cbor` files that are not `PiopDescriptor`s, with what they are.
 const NOT_DESCRIPTORS: [(&str, &str); 2] = [
