@@ -286,7 +286,7 @@
 //! | leaf reduction with blinding cells | `bitz_bridge::zk_leaf` (called by `bitz_bridge::zk`) | `BitzZkLeaf.weighted_coordinate_keeps_zero_slice` (one weighted coordinate keeps its zero slice; the Rust test `blinding_and_padding_contents_are_free` is its instantiation at the leaf summand); `BitzZkLeaf.leaf_zk_simulator` (lanes and transcript, at fixed coins, assuming the honest prover `hcons`, with the two `R` values held fixed) |
 //! | zero-knowledge BaseFold for `K`-valued oracles (mask oracle) | `dsig_binfield::zk_pcs` | `Dsig.Crypto.ZkBaseFold.basefold_simulator_bijection`, given \[Dia25, Lemma 4.4\] |
 //! | hiding bit-table opening (lane blinding, packed oracle lifted to `K`) | `dsig_binfield::zk_bitpcs` | `Dsig.Crypto.ZkBitPcs.zk_bitpcs_simulator` |
-//! | composed zero-knowledge bridge (one shared hiding opening) | `bitz_bridge::zk::commit_and_open_zk` / `verify_opening_zk` | none: the per-component theorems above are not composed, and the opening's simulator takes \[Dia25, Lemma 4.4\] as a hypothesis |
+//! | composed zero-knowledge bridge (one shared hiding opening) | `bitz_bridge::zk::commit_and_open_zk` / `verify_opening_zk` | none: the per-component theorems above are not composed, and the opening's simulator takes \[Dia25, Lemma 4.4\] as a hypothesis. Rust, at fixed coins: `bitz_bridge::zk::tests::the_view_is_simulated_under_the_mask_maps` (every part of the view but the root and the opening's internals is equal under the composed mask maps, and the opening's queries agree on two messages) and the bucket test `zk_views_have_the_same_bucket_statistics` |
 //!
 //! # References
 //!
