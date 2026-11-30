@@ -1,10 +1,13 @@
 //! Monoidal structure, layering, evaluation and partial evaluation of CSR open hypergraphs.
 
 use dsig_field::rng::{SplitMix64, XofRng};
+use dsig_field::dcbor::{self, Cbor};
+use dsig_field::keccak::turboshake256;
 use dsig_field::{Ext5, Fp};
 use dsig_hypergraph::test_circuit;
 use dsig_hypergraph::open_hypergraph::schwartz_zippel_equivalent;
-use dsig_hypergraph::{Builder, HgError, Op, OpenHypergraph, Sort};
+use dsig_hypergraph::open_hypergraph::loader::TEST_CIRCUITS_CBOR;
+use dsig_hypergraph::{HgError, LoadError, Op, OpenHypergraph, load_pinned_bundle};
 
 
 fn fps(rng: &mut SplitMix64, n: usize) -> Vec<Fp> {
@@ -125,58 +128,55 @@ fn compose_is_a_pushout_on_wires() {
     assert_eq!(c.num_wires(), f.num_wires());
     assert_eq!(c.num_edges(), f.num_edges());
     // A copy (output listed twice) followed by a binary op shares one wire.
-    let mut b = Builder::new();
-    let x = b.input(Sort::Field);
-    b.output(x);
-    b.output(x);
-    let copy = b.finish();
+    let copy = test_circuit("open_copy").unwrap();
     let mul = OpenHypergraph::singleton(Op::Mul, &[]);
     let sq = copy.compose(&mul).unwrap();
     assert_eq!(sq.num_wires(), 2);
     assert_eq!(sq.eval(&[Fp::new(7)]).unwrap(), vec![Fp::new(49)]);
 }
 
+/// Load the pinned bundle with `f` applied to the CBOR value of the fixture `name`, re-encoded
+/// and re-pinned, and return how many graphs load. The loader is the only way to a graph, so a
+/// malformed graph is a patched one.
+fn patched(name: &str, f: impl Fn(&mut Vec<(Cbor, Cbor)>)) -> Result<usize, LoadError> {
+    let Some(Cbor::Array(mut entries)) = dcbor::decode(TEST_CIRCUITS_CBOR) else { panic!("bundle") };
+    let entry = entries
+        .iter_mut()
+        .find(|e| matches!(e, Cbor::Array(x) if x[0] == Cbor::Text(name.as_bytes().to_vec())))
+        .expect("fixture");
+    let Cbor::Array(pair) = entry else { unreachable!() };
+    let Cbor::Map(kvs) = &mut pair[1] else { panic!("map") };
+    f(kvs);
+    let bytes = dcbor::encode_to_vec(&Cbor::Array(entries));
+    let mut pin = [0u8; 32];
+    turboshake256(&bytes, 0x21, &mut pin);
+    load_pinned_bundle(&bytes, &pin.iter().map(|b| format!("{b:02x}")).collect::<String>()).map(|b| b.len())
+}
+
+fn set(kvs: &mut [(Cbor, Cbor)], key: &str, v: Cbor) {
+    kvs.iter_mut().find(|(k, _)| *k == Cbor::Text(key.as_bytes().to_vec())).expect("key").1 = v;
+}
+
+/// A join (one wire listed twice as input, `Hg.ordered` requires distinct inputs) is refused by
+/// the loader, so no loaded graph composes into a wire with two drivers. Cycles, wires driven
+/// twice and sort errors are refused the same way (`tests/hypergraph_kat.rs`,
+/// `structurally_bad_graphs_are_rejected_even_with_a_matching_pin`).
 #[test]
-fn non_functional_and_cyclic_graphs_are_refused() {
-    // A join (input listed twice) of two driven wires gives a wire with two drivers.
-    let mut b = Builder::new();
-    let x = b.input(Sort::Field);
-    let y = b.input(Sort::Field);
-    let s = b.add(x, y);
-    let p = b.mul(x, y);
-    b.output(s);
-    b.output(p);
-    let two = b.finish();
-    let mut j = Builder::new();
-    let w = j.wire(Sort::Field);
-    j.set_inputs(vec![w, w]);
-    j.output(w);
-    let join = j.finish();
-    assert!(matches!(two.compose(&join).unwrap().eval(&[Fp::ONE, Fp::ONE]), Err(HgError::NotFunctional { .. })));
-    // A cycle: z = x + z.
-    let mut c = Builder::new();
-    let x = c.input(Sort::Field);
-    let z = c.wire(Sort::Field);
-    c.edge_into(Op::Add, &[], &[x, z], &[z]);
-    c.output(z);
-    assert_eq!(c.finish().stratify_parallel_layers().unwrap_err(), HgError::Cycle);
-    // Sorts are checked.
-    let mut s = Builder::new();
-    let i = s.input(Sort::Field);
-    s.table_read(&[Fp::ONE], i);
-    assert!(matches!(s.finish().validate(), Err(HgError::Sort { .. })));
+fn non_functional_graphs_are_refused() {
+    let two = test_circuit("open_two").unwrap();
+    assert_eq!(two.eval(&[Fp::new(3), Fp::new(4)]).unwrap(), vec![Fp::new(7), Fp::new(12)]);
+    assert!(patched("open_copy", |_| ()).is_ok());
+    let join = patched("open_copy", |kvs| {
+        set(kvs, "inputs", Cbor::Array(vec![Cbor::Uint(0), Cbor::Uint(0)]));
+        set(kvs, "outputs", Cbor::Array(vec![Cbor::Uint(0)]));
+    });
+    assert_eq!(join.err(), Some(LoadError::Graph(HgError::NotFunctional { wire: 0 })));
 }
 
 #[test]
 fn lookups_evaluate_and_check_range() {
-    let table: Vec<Fp> = (0..16).map(|i| Fp::new(i * i + 3)).collect();
-    let mut b = Builder::new();
-    let i = b.input(Sort::Index);
-    let x = b.input(Sort::Field);
-    let t = b.table_read(&table, i);
-    let y = b.mul(t, x);
-    b.output(y);
-    let g = b.finish();
+    // `T[i] x` with `T[k] = k^2 + 3`, `k < 16`.
+    let g = test_circuit("open_lookup_sq").unwrap();
     assert_eq!(g.eval(&[Fp::new(5), Fp::new(2)]).unwrap(), vec![Fp::new(56)]);
     assert!(matches!(g.eval(&[Fp::new(16), Fp::ONE]), Err(HgError::Index { .. })));
     let e = Ext5([Fp::ONE, Fp::ONE, Fp::ZERO, Fp::ZERO, Fp::ZERO]);
@@ -209,23 +209,9 @@ fn specialization_preserves_the_function() {
 
 #[test]
 fn specialization_folds_constants_and_shares_subterms() {
-    let mut b = Builder::new();
-    let x = b.input(Sort::Field);
-    let y = b.input(Sort::Field);
-    let c = b.input(Sort::Field);
-    let p1 = b.mul(x, y);
-    let p2 = b.mul(y, x); // commutative duplicate
-    let s1 = b.add(p1, p2);
-    let k = b.mul(c, c); // constant once c is known
-    let s2 = b.add(s1, k);
-    let one = b.constant(Fp::ONE);
-    let s3 = b.mul(s2, one); // 1 x = x
-    let zero = b.constant(Fp::ZERO);
-    let s4 = b.add(s3, zero); // x + 0 = x
-    let dead = b.mul(x, x); // nobody reads this
-    let _ = dead;
-    b.output(s4);
-    let g = b.finish();
+    // `((x y + y x) + c c) 1 + 0` and a dead `x x`: a commutative duplicate, a term constant
+    // once `c` is known, `1 x`, `x + 0`, and an edge nobody reads.
+    let g = test_circuit("open_fold").unwrap();
     let s = g.specialize_and_cse(&[(2, Fp::new(3))]).unwrap();
     let count = |op: fn(&Op) -> bool| s.ops.iter().filter(|o| op(o)).count();
     assert_eq!(count(|o| matches!(o, Op::Mul)), 1, "{s:?}");
@@ -240,17 +226,8 @@ fn specialization_folds_constants_and_shares_subterms() {
 
 #[test]
 fn specialization_turns_known_matrices_into_matvec_and_known_indices_into_constants() {
-    let table: Vec<Fp> = (0..8).map(|i| Fp::new(100 + i)).collect();
-    let mut b = Builder::new();
-    let m: Vec<_> = (0..6).map(|_| b.input(Sort::Field)).collect();
-    let v: Vec<_> = (0..3).map(|_| b.input(Sort::Field)).collect();
-    let i = b.input(Sort::Index);
-    let y = b.var_mat_vec(2, 3, false, &m, &v);
-    let t = b.table_read(&table, i);
-    let z = b.mul(y[0], t);
-    b.output(z);
-    b.output(y[1]);
-    let g = b.finish();
+    // `y = M v` (`M` a 2 x 3 input), `z = y_0 T[i]` with `T[k] = 100 + k`; outputs `z, y_1`.
+    let g = test_circuit("open_spec_matvec").unwrap();
     let mut rng = SplitMix64::new(16);
     let mvals = fps(&mut rng, 6);
     let mut known: Vec<(usize, Fp)> = mvals.iter().enumerate().map(|(j, x)| (j, *x)).collect();
@@ -284,3 +261,4 @@ fn schwartz_zippel_rejects_a_wrong_specialization() {
     assert_ne!(s.eval(&free).unwrap(), g.eval(&full).unwrap());
     assert_eq!(schwartz_zippel_equivalent(&g, &s, &known, 2, &mut xr).unwrap(), Some(false));
 }
+
