@@ -57,6 +57,8 @@ mod pcgcorr;
 mod rerand;
 #[path = "coheld5.rs"]
 pub mod coheld5;
+#[path = "rss.rs"]
+pub mod rss;
 
 pub const STAT_BITS: u32 = 40;
 
@@ -151,7 +153,8 @@ pub struct Checks {
     pub bind: bool,
     /// Range check of every verified truncation's output (and hence its input precondition).
     pub range: bool,
-    /// Freivalds check of the Mode B decrypted product against its authenticated input.
+    /// Freivalds check of the Mode B decrypted product against its authenticated input, and the batched Freivalds
+    /// check of the secret-weight products ([`rss::RssBatch::verify`]).
     pub freivalds: bool,
     /// Mode B: fingerprint checks of body shares and partial decryptions ([`coheld5`]).
     pub fingerprint: bool,
