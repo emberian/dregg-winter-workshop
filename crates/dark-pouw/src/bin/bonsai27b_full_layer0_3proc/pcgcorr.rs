@@ -147,6 +147,13 @@ impl Party {
     /// `None` at `d`. Communication: one MAC re-share message per custodian per MAC'd product, and `d`'s hand-off to `a`.
     /// `coin` is the label of the caller's sacrifice coin stream (used only by the `pcg_oracle` exploit test).
     pub(super) fn pcg_corr(&mut self, c: u64, d: usize, ny: Option<usize>, prods: &[ProdSpec], coin: &str) -> Option<PairCorr> {
+        let t0 = std::time::Instant::now();
+        let r = self.pcg_corr_inner(c, d, ny, prods, coin);
+        *self.comp_ms.entry("pcg_corr").or_default() += t0.elapsed().as_secs_f64() * 1e3;
+        r
+    }
+
+    fn pcg_corr_inner(&mut self, c: u64, d: usize, ny: Option<usize>, prods: &[ProdSpec], coin: &str) -> Option<PairCorr> {
         let me = self.id;
         let (a, b) = ((d + 1) % 3, (d + 2) % 3);
         // Malicious-custodian test: one custodian's stream skips a slot (caught by the MAC check via `cur`).

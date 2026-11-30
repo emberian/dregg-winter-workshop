@@ -245,12 +245,12 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
         .net
         .stats
         .iter()
-        .map(|(k, s)| format!("\"{k}\":{{\"ms\":{:.1},\"online_sent\":{},\"offline_sent\":{},\"rounds\":{}}}", s.ms, s.online_sent, s.offline_sent, s.rounds))
+        .map(|(k, s)| format!("\"{k}\":{{\"ms\":{:.1},\"online_sent\":{},\"offline_sent\":{},\"rounds\":{},\"exchanges\":{}}}", s.ms, s.online_sent, s.offline_sent, s.rounds, s.exchanges))
         .collect();
     let mbj = mb.as_ref().map(|m| format!(",\"mode_b\":{{\"hint_bytes\":{},\"fingerprint_bytes\":{},\"offline_ms\":{:.1},\"fb\":{},\"delta_bits\":{},\"fail_log2\":{:.1}}}", m.hint_bytes, m.fingerprint_bytes, m.offline_ms, m.fb, m.plan.jr.delta_bits, m.plan.fail_log2)).unwrap_or_default();
     let json = format!(
         "{{\"id\":{id},\"threads\":{threads},\"secret_weights\":{secret},\"fold_norm\":{},\"norm_weight_products\":{},\"secret_weight_setup_ms\":{secret_setup_ms:.1},\"offline_ms\":{offline_ms:.1},\"online_ms\":{online_ms:.1},\"spline_gates_as_any_role\":{},\"spline_gates_dual_checked\":{},\
-\"mac_checked_openings\":{},\"sacrifice_residuals\":{},\"reauthenticated_elements\":{},\"tamper\":{:?},\"tamper_fired\":{},\"dealer_free\":{},\"trunc\":\"{}\",\"bit_checked_elements\":{},\"dealt_correlation_elements\":{},\"spline\":\"{}\",\"spline_bound_elements\":{},\"preprocess_ms\":{preprocess_ms:.1},\"dkg_ms\":{:.1},\
+\"mac_checked_openings\":{},\"sacrifice_residuals\":{},\"reauthenticated_elements\":{},\"tamper\":{:?},\"tamper_fired\":{},\"dealer_free\":{},\"trunc\":\"{}\",\"bit_checked_elements\":{},\"dealt_correlation_elements\":{},\"delay_us\":[{},{}],\"stubs\":{:?},\"components_inclusive_ms\":{{{}}},\"spline\":\"{}\",\"spline_bound_elements\":{},\"preprocess_ms\":{preprocess_ms:.1},\"dkg_ms\":{:.1},\
 \"aes_backend\":\"{:?}\",\"peer_bytes\":[{}],\"client_bytes\":{{\"sent\":{},\"recv\":{}}},\"stages\":{{{}}}{mbj}}}",
         plan.fold_norm,
         layer::NORM_WEIGHT_PRODUCTS.load(std::sync::atomic::Ordering::Relaxed),
@@ -265,6 +265,10 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
         if p.trunc_dual { "dual" } else { "bits" },
         p.bit_checked,
         p.dealt_elements.load(std::sync::atomic::Ordering::Relaxed),
+        net::injected_delay_us(net::Traffic::Online),
+        net::injected_delay_us(net::Traffic::Offline),
+        p.stubs,
+        p.comp_ms.iter().map(|(k, v)| format!("\"{k}\":{v:.1}")).collect::<Vec<_>>().join(","),
         if p.spline_dual || p.dealer_free { "dual" } else { "bits" },
         p.spline_bound,
         p.dkg_ms,
@@ -1094,7 +1098,7 @@ fn lora_custodian(mut p: Party, threads: usize, spec: &str, t_off: Instant) -> R
         .net
         .stats
         .iter()
-        .map(|(k, s)| format!("\"{k}\":{{\"ms\":{:.1},\"online_sent\":{},\"offline_sent\":{},\"rounds\":{}}}", s.ms, s.online_sent, s.offline_sent, s.rounds))
+        .map(|(k, s)| format!("\"{k}\":{{\"ms\":{:.1},\"online_sent\":{},\"offline_sent\":{},\"rounds\":{},\"exchanges\":{}}}", s.ms, s.online_sent, s.offline_sent, s.rounds, s.exchanges))
         .collect();
     let peer = p.net.peer_bytes();
     let json = format!(
