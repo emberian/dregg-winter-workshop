@@ -257,6 +257,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
             online_ms
         }
         Block::Fp61Generic => run_generic::<mpc::ring::Fp61>(&mut p, &plan, &anc, t, trace, t_on)?,
+        Block::TwoPlane => run_generic::<mpc::ring::Zm>(&mut p, &plan, &anc, t, trace, t_on)?,
     };
     let peer = p.net.peer_bytes();
     let stages: Vec<String> = p
@@ -269,7 +270,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     let json = format!(
         "{{\"id\":{id},\"threads\":{threads},\"secret_weights\":{secret},\"fold_norm\":{},\"norm_weight_products\":{},\"secret_weight_setup_ms\":{secret_setup_ms:.1},\"offline_ms\":{offline_ms:.1},\"online_ms\":{online_ms:.1},\"spline_gates_as_any_role\":{},\"spline_gates_dual_checked\":{},\
 \"mac_checked_openings\":{},\"sacrifice_residuals\":{},\"reauthenticated_elements\":{},\"tamper\":{:?},\"tamper_fired\":{},\"dealer_free\":{},\"block\":\"{:?}\",\"trunc\":\"{}\",\"rns_truncated_elements\":{},\"rns_stat_dist_bound\":{:e},\"range_checked_elements\":{},\"bit_checked_elements\":{},\"dealt_correlation_elements\":{},\"delay_us\":[{},{}],\"stubs\":{:?},\"components_inclusive_ms\":{{{}}},\"masks_used\":{:?},\"masks_inline\":{:?},\"spline\":\"{}\",\"spline_bound_elements\":{},\"preprocess_ms\":{preprocess_ms:.1},\"dkg_ms\":{:.1},\
-\"aes_backend\":\"{:?}\",\"peer_bytes\":[{}],\"client_bytes\":{{\"sent\":{},\"recv\":{}}},\"stages\":{{{}}}{mbj}}}",
+\"aes_backend\":\"{:?}\",\"peer_bytes\":[{}],\"client_bytes\":{{\"sent\":{},\"recv\":{}}},\"stages\":{{{}}},\"ops\":{}{mbj}}}",
         plan.fold_norm,
         layer::NORM_WEIGHT_PRODUCTS.load(std::sync::atomic::Ordering::Relaxed),
         p.spline_gates,
@@ -301,6 +302,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
         p.net.client.sent,
         p.net.client.recv,
         stages.join(","),
+        layer_rns::ops_json(),
     );
     p.net.client.send(format!("STATS{json}").as_bytes()).map_err(|e| e.to_string())?;
     Ok(())
@@ -314,6 +316,9 @@ enum Block {
     /// `--trunc-bits --fp61-generic`: the ring-generic block ([`layer_rns`]) at `R = Fp61`, the end-to-end check of the
     /// port against [`layer::run_block_tree`] (same per-stage bytes and rounds).
     Fp61Generic,
+    /// The default for mode a: the ring-generic block at `R = Zm` (two planes over `M = p61 m61`), `trunc_rns`
+    /// truncations and `spline_v2` splines.
+    TwoPlane,
 }
 
 /// Options the ring-generic block does not implement.
@@ -335,8 +340,34 @@ fn block_kind(args: &[String], modes: &[&str]) -> Result<Block, String> {
         }
         return Ok(Block::Fp61Generic);
     }
-    Ok(Block::Bits)
+    if has("--trunc-bits") {
+        return Ok(Block::Bits);
+    }
+    let fix = "add --trunc-bits to run today's bit-dealt truncation path";
+    if let Some(m) = modes.iter().find(|&&m| m != "a") {
+        let what = if modes.len() > 1 { format!("--mode {} (the default without --mode is a and b)", modes.join(",")) } else { format!("--mode {m}") };
+        return Err(format!("{what}: the two-plane block (the default) covers mode a only; {fix}"));
+    }
+    if let Some(o) = GENERIC_UNSUPPORTED.iter().find(|o| has(o)) {
+        return Err(format!("{o} is not implemented by the two-plane block (the default); {fix}"));
+    }
+    if let Some(c) = arg(args, "--tamper").or_else(|| arg(args, "--deviate").map(|d| d.split(':').next().unwrap_or("").to_string())) {
+        if !TWO_PLANE_CLASSES.contains(&c.as_str()) {
+            return Err(format!("deviation class {c} has no site in the two-plane block (classes there: {}); {fix}", TWO_PLANE_CLASSES.join(", ")));
+        }
+    }
+    if has("--tamper-onehot") {
+        return Err(format!("--tamper-onehot targets the bit-dealt spline; the two-plane spline's dealer blend is --tamper rs_blend; {fix}"));
+    }
+    Ok(Block::TwoPlane)
 }
+
+/// Deviation classes with a site in the two-plane block: the ring-generic primitives (ringmpc.rs), `trunc_rns` and its
+/// range check (rnsgates.rs), `spline_v2` (rnsspline.rs), and the driver's input/output and projection sites.
+const TWO_PLANE_CLASSES: [&str; 35] = [
+    "input_auth", "input_rho", "output", "linear", "mul_triple", "mac_corr", "mul_open", "mul_out", "sq_triple", "sq_open", "sq_mac_corr", "square_out", "to_pair", "mm_triple", "matmul_open", "mm_mac_corr", "fs_triple", "fs_open", "fs_mac_corr", "gdn_open", "rns_pair_mask", "rns_pair_mac",
+    "rns_open", "rns_open_q", "rns_equivocate", "range_tuple2", "rs_dealer_q", "rs_blend", "rs_mac", "rs_eval_q", "rs_point", "rs_payload", "rs_payload_q", "rs_sq_tuple", "echo_mul_open",
+];
 
 /// Mode A online phase over ring `R` ([`layer_rns`]): the masked client input (`auth3` of `rho`, its value and MAC shares
 /// to the client, the public `x0 - rho` back), the block, then the output and its MACs. At `R = Fp61` every message is
@@ -472,6 +503,9 @@ struct RunCfg {
     trunc_bits: bool,
     /// `--fp61-generic` (with `--trunc-bits`): the ring-generic block at `Fp61` ([`Block::Fp61Generic`]).
     fp61_generic: bool,
+    /// The custodians run the two-plane block ([`Block::TwoPlane`]): the client's input, openings and MAC check are over
+    /// `Zm`.
+    two_plane: bool,
 }
 
 /// Client-side output check: `Delta_i` must agree between its two holders, and `sum_p m_p = Delta sum_p y_p`.
@@ -503,6 +537,96 @@ fn client_mac_check(y: &[u64], macs: &[Vec<u8>]) -> bool {
         return false;
     }
     (0..y.len()).all(|i| fp61_add(fp61_add(parsed[0].2[i], parsed[1].2[i]), parsed[2].2[i]) == dark_nonlin::field61::fp61_mul(delta, y[i]))
+}
+
+/// The client's side of a two-plane run: the input mask it used and the custodians' MAC shares of it, and the opened
+/// output, all over `Zm = F_p61 x F_m61`.
+struct ZClient {
+    rho: Vec<(u64, u64)>,
+    rho_macs: Vec<Vec<(u64, u64)>>,
+    y: Vec<(u64, u64)>,
+    /// The first opening whose planes did not name one integer (the run is rejected once the custodians exit).
+    plane_reject: Option<String>,
+}
+
+/// An opened two-plane value names one integer if its centered CRT lift is below `2^60` (inside `Fp61`'s signed range):
+/// a value whose planes name different small integers lifts to at least `2^115`.
+const TWO_PLANE_LIFT_BOUND: u128 = 1 << 60;
+
+/// Masked input over `Zm`: each custodian's `RHOS` (value and MAC shares of `rho`, 16 bytes per element each), then the
+/// public `x0 - rho` in both planes to all three.
+fn client_two_plane_input(links: &mut [Link], x: &[i128]) -> Result<ZClient, String> {
+    use mpc::ring::{Arith, Ring, Zm};
+    let n = x.len();
+    let mut rho = vec![Zm::zero(); n];
+    let mut rho_macs = Vec::with_capacity(3);
+    for l in links.iter_mut() {
+        let m = l.recv().map_err(|e| format!("CUSTODIAN_ABORT before the input mask: {e}"))?;
+        if !m.starts_with(b"RHOS") || m.len() != 4 + 32 * n {
+            return Err("CUSTODIAN_ABORT: malformed two-plane input-mask message".into());
+        }
+        let v = Zm::dec(&m[4..4 + 16 * n]);
+        for i in 0..n {
+            rho[i] = Zm::add(rho[i], v[i]);
+        }
+        rho_macs.push(Zm::dec(&m[4 + 16 * n..]));
+    }
+    let pub_in = Zm::enc(&(0..n).map(|i| Zm::sub(Zm::from_i128(x[i]), rho[i])).collect::<Vec<_>>());
+    for l in links.iter_mut() {
+        l.send(&pub_in).map_err(|e| e.to_string())?;
+    }
+    Ok(ZClient { rho, rho_macs, y: Vec::new(), plane_reject: None })
+}
+
+impl ZClient {
+    /// A traced or output opening: the planes' sums, lifted to integers; an opening whose planes disagree is an error.
+    fn open(&mut self, msgs: &[Vec<u8>]) -> (String, u32, Vec<f32>) {
+        use mpc::ring::{Arith, Ring, Zm};
+        let parse = |m: &[u8]| -> (String, u32, Vec<(u64, u64)>) {
+            let tl = u32::from_le_bytes(m[..4].try_into().unwrap()) as usize;
+            (String::from_utf8_lossy(&m[4..4 + tl]).to_string(), u32::from_le_bytes(m[4 + tl..8 + tl].try_into().unwrap()), Zm::dec(&m[8 + tl..]))
+        };
+        let parts: Vec<_> = msgs.iter().map(|m| parse(m)).collect();
+        let (tag, frac) = (parts[0].0.clone(), parts[0].1);
+        let sum: Vec<(u64, u64)> = (0..parts[0].2.len()).map(|i| Zm::add(Zm::add(parts[0].2[i], parts[1].2[i]), parts[2].2[i])).collect();
+        let pinv = dark_nonlin::rns_trunc::p61_inv_mod_m61();
+        let mut val = Vec::with_capacity(sum.len());
+        for (i, &(a, b)) in sum.iter().enumerate() {
+            let v = dark_nonlin::rns_trunc::crt_centered(a, b, pinv);
+            if v.unsigned_abs() >= TWO_PLANE_LIFT_BOUND {
+                self.plane_reject.get_or_insert(format!("CLIENT_PLANE_REJECT: opening {tag} element {i}: the two planes do not name one integer (lift {v})"));
+            }
+            val.push((v as f64 / (2f64).powi(frac as i32)) as f32);
+        }
+        if tag == "y" {
+            self.y = sum;
+        }
+        (tag, frac, val)
+    }
+
+    /// The output's and the input mask's MAC checks in both planes: each key part must agree between its two holders,
+    /// and `sum_p m_p = Delta y` per plane, with the output's planes naming one integer ([`ZClient::open`]).
+    fn check_macs(&self, macs: &[Vec<u8>]) -> bool {
+        use mpc::ring::{Arith, Ring, Zm};
+        if macs.iter().any(|m| m.len() < 36 || (m.len() - 36) != 16 * self.y.len()) || self.y.is_empty() {
+            return false;
+        }
+        let parts: Vec<((u64, u64), (u64, u64), Vec<(u64, u64)>)> = macs.iter().map(|m| (Zm::dec(&m[4..20])[0], Zm::dec(&m[20..36])[0], Zm::dec(&m[36..]))).collect();
+        let mut delta = Zm::zero();
+        for j in 0..3 {
+            // Holder j + 1 reports (Delta_{j+2}, Delta_j); holder j + 2 reports (Delta_j, Delta_{j+1}).
+            let (from1, from2) = (parts[(j + 1) % 3].1, parts[(j + 2) % 3].0);
+            if from1 != from2 {
+                return false;
+            }
+            delta = Zm::add(delta, from1);
+        }
+        let sum3 = |v: &[Vec<(u64, u64)>], i: usize| Zm::add(Zm::add(v[0][i], v[1][i]), v[2][i]);
+        let ym: Vec<Vec<(u64, u64)>> = parts.iter().map(|p| p.2.clone()).collect();
+        let y_ok = (0..self.y.len()).all(|i| sum3(&ym, i) == Zm::mul(delta, self.y[i]));
+        let rho_ok = self.rho_macs.iter().all(|m| m.len() == self.rho.len()) && (0..self.rho.len()).all(|i| sum3(&self.rho_macs, i) == Zm::mul(delta, self.rho[i]));
+        y_ok && rho_ok
+    }
 }
 
 /// Set by `--suite --dealer-free`: every suite run uses the dealer-free spline correlations.
@@ -613,9 +737,16 @@ fn run_mode(mode: &str, threads: usize, trace: bool, x0: &[f32], t: usize, r: &R
         l.send(&(t as u64).to_le_bytes()).map_err(|e| e.to_string())?;
     }
     let xv_all: Vec<u64> = (0..t * D).map(|i| fp61_add(fp61_add(sh[0][i], sh[1][i]), sh[2][i])).collect();
+    // Two-plane block: the same integers in both planes, the input mask, the opened values and the output MACs per plane.
+    let mut zc = if cfg.two_plane {
+        let x_int: Vec<i128> = xv_all.iter().map(|&v| fp_signed(v)).collect();
+        Some(client_two_plane_input(&mut links, &x_int)?)
+    } else {
+        None
+    };
     let mut rho = vec![0u64; t * D];
     let mut rho_macs: Vec<Vec<u64>> = Vec::with_capacity(3);
-    for l in links.iter_mut() {
+    for l in links.iter_mut().filter(|_| zc.is_none()) {
         let m = l.recv().map_err(|e| format!("CUSTODIAN_ABORT before the input mask: {e}"))?;
         if !m.starts_with(b"RHOS") || m.len() != 4 + 16 * t * D {
             return Err("CUSTODIAN_ABORT: malformed input-mask message".into());
@@ -626,9 +757,11 @@ fn run_mode(mode: &str, threads: usize, trace: bool, x0: &[f32], t: usize, r: &R
         }
         rho_macs.push(dec_u64(&m[4 + 8 * t * D..]));
     }
-    let pub_in = enc_u64(&(0..t * D).map(|i| fp61_sub(xv_all[i], rho[i])).collect::<Vec<_>>());
-    for l in links.iter_mut() {
-        l.send(&pub_in).map_err(|e| e.to_string())?;
+    if zc.is_none() {
+        let pub_in = enc_u64(&(0..t * D).map(|i| fp61_sub(xv_all[i], rho[i])).collect::<Vec<_>>());
+        for l in links.iter_mut() {
+            l.send(&pub_in).map_err(|e| e.to_string())?;
+        }
     }
     // Receive traced openings, the output, and stats.
     let online_wall_ms: f64;
@@ -653,7 +786,10 @@ fn run_mode(mode: &str, threads: usize, trace: bool, x0: &[f32], t: usize, r: &R
             return Err(format!("CUSTODIAN_ABORT exit codes {codes:?}"));
         };
         if msgs[0].starts_with(b"MACS") {
-            let ok = client_mac_check(&y_field, &msgs) && client_rho_check(&msgs, &rho, &rho_macs);
+            let ok = match &zc {
+                None => client_mac_check(&y_field, &msgs) && client_rho_check(&msgs, &rho, &rho_macs),
+                Some(z) => z.check_macs(&msgs),
+            };
             client_mac_ok = Some(ok);
             continue;
         }
@@ -670,12 +806,21 @@ fn run_mode(mode: &str, threads: usize, trace: bool, x0: &[f32], t: usize, r: &R
             let frac = u32::from_le_bytes(m[4 + tl..8 + tl].try_into().unwrap());
             (tag, frac, dec_u64(&m[8 + tl..]))
         };
-        let parts: Vec<_> = msgs.iter().map(|m| parse(m)).collect();
-        let (tag, frac) = (parts[0].0.clone(), parts[0].1);
-        let field: Vec<u64> = (0..parts[0].2.len()).map(|i| fp61_add(fp61_add(parts[0].2[i], parts[1].2[i]), parts[2].2[i])).collect();
-        let val: Vec<f32> = field.iter().map(|&v| decode(v, frac) as f32).collect();
+        let (tag, frac, val) = match zc.as_mut() {
+            None => {
+                let parts: Vec<_> = msgs.iter().map(|m| parse(m)).collect();
+                let (tag, frac) = (parts[0].0.clone(), parts[0].1);
+                let field: Vec<u64> = (0..parts[0].2.len()).map(|i| fp61_add(fp61_add(parts[0].2[i], parts[1].2[i]), parts[2].2[i])).collect();
+                let val: Vec<f32> = field.iter().map(|&v| decode(v, frac) as f32).collect();
+                if tag == "y" {
+                    y_field = field;
+                }
+                (tag, frac, val)
+            }
+            Some(z) => z.open(&msgs),
+        };
+        let _ = frac;
         if tag == "y" {
-            y_field = field;
             y_f32 = val.clone();
         }
         if let Some(rv) = ref_stage(r, &tag) {
@@ -704,6 +849,9 @@ fn run_mode(mode: &str, threads: usize, trace: bool, x0: &[f32], t: usize, r: &R
     let checked = !cfg.weaken.as_deref().unwrap_or("").split(',').any(|w| w == "mac");
     if checked && client_mac_ok != Some(true) {
         return Err(format!("CLIENT_MAC_REJECT ({client_mac_ok:?})"));
+    }
+    if let Some(e) = zc.as_ref().and_then(|z| z.plane_reject.clone()).filter(|_| checked) {
+        return Err(e);
     }
     Ok(ModeResult { mode: mode.into(), wall_ms, online_wall_ms, cos_y, max_abs_err_y: max_err, y: y_f32, client_mac_ok, stage_cos, custodians: stats, miner })
 }
@@ -947,7 +1095,7 @@ fn client_main(args: &[String]) -> Result<(), String> {
     let spline_dual = args.iter().any(|a| a == "--spline-dual");
     let fold_norm = args.iter().any(|a| a == "--fold-norm");
     let block = block_kind(args, &modes)?;
-    let (trunc_bits, fp61_generic) = (args.iter().any(|a| a == "--trunc-bits"), block == Block::Fp61Generic);
+    let (trunc_bits, fp61_generic, two_plane) = (args.iter().any(|a| a == "--trunc-bits"), block == Block::Fp61Generic, block == Block::TwoPlane);
     if fold_norm && !modes.contains(&"s") {
         return Err("--fold-norm folds secret weights: it needs --mode s (or as)".into());
     }
@@ -1076,10 +1224,10 @@ fn client_main(args: &[String]) -> Result<(), String> {
         println!("== mode {mode}: spawning {} processes", if mode == "b" { 4 } else { 3 });
         // `--deviate CLASS:CUSTODIAN[:WEAKEN]` runs one malicious-custodian configuration instead of the honest one.
         let cfg = match arg(args, "--deviate") {
-            None => RunCfg { dealer_free, trunc_dual, spline_dual, input_scale: arg(args, "--input-scale").map(|v| v.parse().unwrap()).unwrap_or(0.0), weaken: arg(args, "--weaken"), secret: deals.clone(), tree_parents: tree_parents.clone(), fold_norm, norm_defer_in: norm_defer_in.clone(), trunc_bits, fp61_generic, ..Default::default() },
+            None => RunCfg { dealer_free, trunc_dual, spline_dual, input_scale: arg(args, "--input-scale").map(|v| v.parse().unwrap()).unwrap_or(0.0), weaken: arg(args, "--weaken"), secret: deals.clone(), tree_parents: tree_parents.clone(), fold_norm, norm_defer_in: norm_defer_in.clone(), trunc_bits, fp61_generic, two_plane, ..Default::default() },
             Some(sp) => {
                 let f: Vec<&str> = sp.split(':').collect();
-                RunCfg { tamper: Some((f[0].into(), f[1].parse().map_err(|_| "bad --deviate")?)), weaken: f.get(2).map(|w| w.to_string()), dealer_free, trunc_dual, spline_dual, secret: deals.clone(), tree_parents: tree_parents.clone(), fold_norm, norm_defer_in: norm_defer_in.clone(), trunc_bits, fp61_generic, ..Default::default() }
+                RunCfg { tamper: Some((f[0].into(), f[1].parse().map_err(|_| "bad --deviate")?)), weaken: f.get(2).map(|w| w.to_string()), dealer_free, trunc_dual, spline_dual, secret: deals.clone(), tree_parents: tree_parents.clone(), fold_norm, norm_defer_in: norm_defer_in.clone(), trunc_bits, fp61_generic, two_plane, ..Default::default() }
             }
         };
         let res = run_mode(mode, threads, trace, &x0, t, &r, fb, &cfg)?;
@@ -1111,7 +1259,9 @@ fn client_main(args: &[String]) -> Result<(), String> {
     }
     // Malicious dealer: custodian 0 blends one key of its first dealt spline call (unit sum kept). The evaluators
     // must abort on the one-hot check.
-    let tamper = run_mode("a", threads, false, &x0, t.min(4), &r, fb, &RunCfg { tamper_onehot: true, trunc_bits, fp61_generic, ..Default::default() }); // causal: the first 4 reference rows are the 4-token reference
+    // Two-plane block: the same malicious dealer blends one key of its first dealt spline_v2 call (rs_blend).
+    let onehot = if two_plane { RunCfg { tamper: Some(("rs_blend".into(), 0)), two_plane, ..Default::default() } } else { RunCfg { tamper_onehot: true, trunc_bits, fp61_generic, ..Default::default() } };
+    let tamper = run_mode("a", threads, false, &x0, t.min(4), &r, fb, &onehot); // causal: the first 4 reference rows are the 4-token reference
     let tamper_rejected = matches!(&tamper, Err(e) if e.starts_with("CUSTODIAN_ABORT"));
     println!("== malicious-dealer one-hot test: {}", match &tamper { Err(e) => format!("rejected ({e})"), Ok(_) => "ACCEPTED (check failed to fire)".into() });
     let modes_json: Vec<String> = results
