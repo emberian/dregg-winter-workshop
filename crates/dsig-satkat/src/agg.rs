@@ -25,7 +25,7 @@ use dsig_agg::wiring::xmss_calls::{XmssHint, append};
 use dsig_agg::wiring::{self, Call};
 use dsig_agg::xmss::{XmssKey, verify_traced};
 use dsig_field::Fp;
-use dsig_field::keccak::{State, keccak_f};
+use dsig_field::keccak::State;
 use dsig_field::rng::XofRng;
 use dsig_piop::PiopDescriptor;
 
@@ -258,70 +258,17 @@ enum CopyBlock {
 
 /// The descriptor's columns on the statement `calls` over the permutation inputs `inputs`.
 fn wots_cols(calls: &[Call], inputs: &[State], copy_block: CopyBlock) -> Cols {
-    let mut w =
-        wiring::public_witness(calls, INSTANCES).expect("the statement fills the public columns");
-    let mut ins = inputs.to_vec();
-    ins.resize(INSTANCES, [0; 25]);
-    let outs: Vec<State> = ins
-        .iter()
-        .map(|s| {
-            let mut o = *s;
-            keccak_f(&mut o);
-            o
-        })
-        .collect();
-    let rows = INSTANCES * BITS;
-    let bit = |st: &[State], r: usize| {
-        let x = r % BITS;
-        if x < 1600 {
-            st[r / BITS][x / 64] >> (x % 64) & 1
-        } else {
-            0
+    let w = wiring::descriptor_witness(calls, inputs, INSTANCES).expect("the statement fills the descriptor");
+    let mut cols = Cols::from_witness(&w);
+    if copy_block == CopyBlock::OwnGate {
+        for r in 0..INSTANCES * BITS {
+            if kin(&cols, "copy", r) == 1 {
+                let own = kin(&cols, "bit", r) ^ kin(&cols, "prev", r);
+                cols.set("kin", "block", r, Fp::new(own));
+            }
         }
-    };
-    let pubv = |c: &str| -> Vec<u64> {
-        w.get("kin", c)
-            .expect("public column")
-            .iter()
-            .map(|v| v.value())
-            .collect()
-    };
-    let (is_const, konst, copy, copy_src, copy_slot, sponge) = (
-        pubv("is_const"),
-        pubv("const"),
-        pubv("copy"),
-        pubv("copy_src"),
-        pubv("copy_slot"),
-        pubv("sponge"),
-    );
-    let kin_bit: Vec<u64> = (0..rows).map(|r| bit(&ins, r)).collect();
-    let kout_bit: Vec<u64> = (0..rows).map(|r| bit(&outs, r)).collect();
-    let prev: Vec<u64> = (0..rows)
-        .map(|r| {
-            if sponge[r] == 1 {
-                kout_bit[r - BITS]
-            } else {
-                0
-            }
-        })
-        .collect();
-    let block: Vec<u64> = (0..rows)
-        .map(|r| {
-            if is_const[r] == 1 {
-                konst[r]
-            } else if copy[r] == 1 && copy_block == CopyBlock::Source {
-                kout_bit[copy_src[r] as usize * BITS + copy_slot[r] as usize]
-            } else {
-                kin_bit[r] ^ prev[r]
-            }
-        })
-        .collect();
-    let fp = |v: Vec<u64>| v.into_iter().map(Fp::new).collect::<Vec<_>>();
-    w.set("kin", "bit", fp(kin_bit)).expect("kin.bit");
-    w.set("kin", "block", fp(block)).expect("kin.block");
-    w.set("kin", "prev", fp(prev)).expect("kin.prev");
-    w.set("kout", "bit", fp(kout_bit)).expect("kout.bit");
-    Cols::from_witness(&w)
+    }
+    cols
 }
 
 fn kin(c: &Cols, col: &str, r: usize) -> u64 {
