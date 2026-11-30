@@ -38,14 +38,19 @@ class Scale(nn.Module):
     """Normalisation stand-in. 'rms': RMSNorm (data-dependent inverse square root). 'static': a learned
     per-channel scale, public at inference, so a plaintext multiply. 'none': identity."""
 
-    def __init__(self, d, kind, init_rms=0.02):
+    def __init__(self, d, kind):
         super().__init__()
         self.kind = kind
-        # a static scale starts where RMSNorm would be at initialisation (inputs of RMS init_rms)
-        g0 = 1.0 if kind == "rms" else 1.0 / init_rms
-        self.g = nn.Parameter(torch.full((d,), g0)) if kind in ("rms", "static") else None
+        self.g = nn.Parameter(torch.ones(d)) if kind in ("rms", "static") else None
+        self.calibrating = False
 
     def forward(self, x):
+        if self.calibrating:
+            # set the public scale so this site's output has RMS 1 on the calibration batch, as RMSNorm's
+            # would; sites are calibrated in forward order, so later sites see calibrated earlier ones
+            with torch.no_grad():
+                self.g.fill_(1.0 / x.pow(2).mean().sqrt().clamp_min(1e-12).item())
+            self.calibrating = False
         if self.kind == "rms":
             return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6) * self.g
         if self.kind == "static":
@@ -206,18 +211,24 @@ class Block(nn.Module):
             self.mix = Attn(d, a.heads)
         elif a.arch == "koop":
             self.mix = KoopMixer(d, a.modes, a.T, a.gate)
+        elif a.arch == "nomix":
+            self.mix = None
         else:
             raise SystemExit(a.arch)
         mid = i == a.layers // 2
         if a.mem and mid:
             self.mlp = make_mem(a)
-        elif a.arch == "koop" and (i % a.mlp_every) != a.mlp_every - 1:
+        elif a.arch in ("koop", "nomix") and (i % a.mlp_every) != a.mlp_every - 1:
             self.mlp = None
         else:
             self.mlp = SwiGLU(d, a.ffn) if a.mlp == "swiglu" else Bilinear(d, a.ffn)
 
+        if self.mlp is None:
+            self.n2 = None                                                       # no MLP, no scale site
+
     def forward(self, x):
-        x = x + self.mix(self.n1(x))
+        if self.mix is not None:
+            x = x + self.mix(self.n1(x))
         if self.mlp is not None:
             x = x + self.mlp(self.n2(x))
         return x
@@ -231,9 +242,9 @@ def make_mem(a):
 
 
 class TTNLevel(nn.Module):
-    def __init__(self, d, r, delta, norm):
+    def __init__(self, d, r, delta, norm, residual):
         super().__init__()
-        self.delta = delta
+        self.delta, self.residual = delta, residual
         self.n = Scale(d, norm)
         self.a, self.b = nn.Linear(d, r, bias=False), nn.Linear(d, r, bias=False)
         self.o = nn.Linear(r, d, bias=False)
@@ -242,7 +253,8 @@ class TTNLevel(nn.Module):
         z = self.n(h)
         zb = self.b(z)
         zb = F.pad(zb, (0, 0, self.delta, 0))[:, : h.shape[1]]                   # causal shift by delta
-        return h + self.o(self.a(z) * zb)
+        y = self.o(self.a(z) * zb)
+        return h + y if self.residual else y
 
 
 class LM(nn.Module):
@@ -251,11 +263,12 @@ class LM(nn.Module):
         self.a = a
         self.emb = nn.Embedding(a.vocab, a.d)
         if a.arch == "ttn":
-            self.levels = nn.ModuleList(TTNLevel(a.d, a.rank, 2 ** l, a.norm) for l in range(a.layers))
+            self.levels = nn.ModuleList(TTNLevel(a.d, a.rank, 2 ** l, a.norm, a.ttn_residual) for l in range(a.layers))
             self.top = nn.ModuleList()
             if a.ttn_lti:
                 self.top.append(KoopMixer(a.d, a.modes, a.T, a.gate))
-            self.topn = Scale(a.d, a.norm)
+            self.topn = nn.ModuleList(Scale(a.d, a.norm) for _ in self.top)
+            self.mlpn = Scale(a.d, a.norm)
             self.mlp = Bilinear(a.d, a.ffn)
         else:
             self.blocks = nn.ModuleList(Block(a, i) for i in range(a.layers))
@@ -277,47 +290,65 @@ class LM(nn.Module):
         if self.a.arch == "ttn":
             for l in self.levels:
                 x = l(x)
-            for t in self.top:
-                x = x + t(self.topn(x))
-            x = x + self.mlp(self.topn(x))
+            for t, n in zip(self.top, self.topn):
+                x = x + t(n(x))
+            x = x + self.mlp(self.mlpn(x))
         else:
             for b in self.blocks:
                 x = b(x)
         return self.nf(x) @ self.emb.weight.t()
 
 
-def product_depth(a):
-    """(depth, non_polynomial): sequential slot-wise ct x ct products on the longest path to a logit
-    (residual adds and plaintext linear maps are free; the deepest branch carries forward), and the list of
-    operations with no low-degree exact form (they need a client round trip or an approximation)."""
-    non = []
-    if a.norm == "rms":
-        non.append("rmsnorm")
+def fhe_counts(a):
+    """Per network, per position: 'depth' = sequential slot-wise ct x ct products on the longest path to a
+    logit (residual adds and plaintext linear maps are free; the deepest branch carries forward; a sequence
+    matmul such as q k^T counts as one); 'products' = how many such product sites there are; 'nonpoly' =
+    count of each operation with no low-degree exact form (each one forces a client round trip or an
+    approximation). cost_model.py prices these; integer magnitude is tracked there, not here."""
+    non, depth, sites = {}, 0, 0
+    add = lambda k, n=1: non.__setitem__(k, non.get(k, 0) + n)
     if a.arch == "ttn":
-        d = a.layers + (1 if a.ttn_lti and a.gate else 0) + 1
-        return d, non
-    d = 0
+        depth = sites = a.layers
+        if a.ttn_lti:
+            depth += 1 if a.gate else 0
+            sites += 1 if a.gate else 0
+        depth += 1; sites += 1
+        if a.norm == "rms":
+            add("rmsnorm", a.layers + len(range(a.ttn_lti)) + 2)
+        return {"depth": depth, "products": sites, "nonpoly": non}
     for i in range(a.layers):
         if a.arch == "attn":
-            d += 2
-            non.append("softmax")
-        elif a.gate:
-            d += 1
+            depth += 2; sites += 2
+            add("softmax")
+        elif a.arch == "koop" and a.gate:
+            depth += 1; sites += 1
+        if a.norm == "rms" and a.arch != "nomix":
+            add("rmsnorm")
+        has_mlp = True
         if a.mem and i == a.layers // 2:
             if a.mem == "dense_bilin":
-                d += 1
+                depth += 1
             elif a.mem == "pkm_topk":
-                d += 1
-                non.append("top-k selection")
+                add("top-k selection")
             else:
-                d += int(math.log2(int(a.mem[8:-1]))) + 1
+                pw = int(a.mem[8:-1])
+                if pw & (pw - 1):
+                    raise SystemExit("poly read power must be a power of two")
+                depth += int(math.log2(pw)) + 1
                 if a.mem.endswith("n"):
-                    non.append("memory weight normalisation")
-        elif a.arch != "koop" or (i % a.mlp_every) == a.mlp_every - 1:
-            d += 1
+                    add("memory weight normalisation")
+            sites += 1
+        elif a.arch in ("koop", "nomix") and (i % a.mlp_every) != a.mlp_every - 1:
+            has_mlp = False
+        else:
+            depth += 1; sites += 1
             if a.mlp == "swiglu":
-                non.append("silu")
-    return d, sorted(set(non))
+                add("silu")
+        if has_mlp and a.norm == "rms":
+            add("rmsnorm")
+    if a.norm == "rms":
+        add("rmsnorm")
+    return {"depth": depth, "products": sites, "nonpoly": non}
 
 
 # ----------------------------------------------------------------------------------------------- data
@@ -334,41 +365,71 @@ class LMData:
         x = torch.from_numpy(x)
         return x[:, :-1], x[:, 1:], None
 
-    def val_batches(self, B, n):
-        # fixed, non-overlapping windows from the start of the validation split
+    def val_batches(self, B, n, split="dev"):
+        # fixed, non-overlapping windows: 'dev' from the first half of the validation split (used to choose
+        # learning rates), 'test' from the second half (reported)
+        half = len(self.va) // 2
         need = n * B * (self.T + 1)
-        if need > len(self.va):
-            raise SystemExit(f"validation split too short for {n} x {B} windows")
-        v = torch.from_numpy(self.va[:need].astype(np.int64)).view(n, B, self.T + 1)
+        if need > half:
+            raise SystemExit(f"validation half too short for {n} x {B} windows")
+        o = 0 if split == "dev" else half
+        v = torch.from_numpy(self.va[o:o + need].astype(np.int64)).view(n, B, self.T + 1)
         for k in range(n):
             yield v[k, :, :-1], v[k, :, 1:], None
 
 
 class MQAR:
-    """Keys in [0, V/2), values in [V/2, V). n_kv pairs, then n_q queries (key, value) drawn from the
-    pairs; loss and accuracy only at the value positions of the queries."""
+    """Keys in [0, V/2), values in [V/2, V). n_kv distinct keys with values, then n_q queries (key, value) drawn
+    from the pairs; loss and accuracy only at the value positions of the queries. The sequence is exactly
+    2 (n_kv + n_q) + 1 tokens long, so there is no padding for a recurrence to integrate."""
 
     def __init__(self, V, T, n_kv, n_q):
-        if 2 * n_kv + 2 * n_q > T:
-            raise SystemExit("mqar: sequence too short for the pairs and queries")
+        if T != 2 * (n_kv + n_q):
+            raise SystemExit(f"mqar: --T must be 2 (n_kv + n_q) = {2 * (n_kv + n_q)}")
+        if n_kv > V // 2 or n_q > n_kv:
+            raise SystemExit("mqar: need n_q <= n_kv <= V/2")
         self.V, self.T, self.n_kv, self.n_q = V, T, n_kv, n_q
 
     def batch(self, B, g):
         h = self.V // 2
-        keys = torch.argsort(torch.rand(B, h, generator=g), -1)[:, : self.n_kv]
-        vals = h + torch.randint(0, h, (B, self.n_kv), generator=g)
-        ctx = torch.stack([keys, vals], -1).flatten(1)
-        qi = torch.argsort(torch.rand(B, self.n_kv, generator=g), -1)[:, : self.n_q]
+        keys = torch.argsort(torch.rand(B, h, generator=g), -1)[:, : self.n_kv + 1]
+        vals = h + torch.randint(0, h, (B, self.n_kv + 1), generator=g)
+        ctx = torch.stack([keys[:, 1:], vals[:, 1:]], -1).flatten(1)
+        qi = 1 + torch.argsort(torch.rand(B, self.n_kv, generator=g), -1)[:, : self.n_q]
         q = torch.stack([keys.gather(1, qi), vals.gather(1, qi)], -1).flatten(1)
-        seq = torch.cat([ctx, q], 1)
-        pad = self.T + 1 - seq.shape[1]
-        seq = torch.cat([torch.zeros(B, pad, dtype=torch.long), seq], 1)
+        seq = torch.cat([keys[:, :1], ctx, q], 1)                                # a fresh key starts the sequence
         mask = torch.zeros_like(seq, dtype=torch.bool)
         mask[:, -2 * self.n_q + 1::2] = True                                     # value positions of queries
         return seq[:, :-1], seq[:, 1:], mask[:, 1:]
 
-    def val_batches(self, B, n):
-        g = torch.Generator().manual_seed(12345)
+    def val_batches(self, B, n, split="dev"):
+        g = torch.Generator().manual_seed(12345 if split == "dev" else 54321)
+        for _ in range(n):
+            yield self.batch(B, g)
+
+
+class Parity:
+    """Random bits; the target at position t is the XOR of the last w inputs (positions t-w+1..t), scored for
+    t >= w - 1. Inputs are tokens 0/1, targets tokens 0/1. A model whose product depth or receptive field cannot
+    reach a degree-w function of w positions stays at chance (ln 2)."""
+
+    def __init__(self, T, w):
+        if w > T:
+            raise SystemExit("parity: window longer than the sequence")
+        self.T, self.w = T, w
+
+    def batch(self, B, g):
+        x = torch.randint(0, 2, (B, self.T), generator=g)
+        c = torch.cat([torch.zeros(B, 1, dtype=torch.long), x.cumsum(1)], 1)
+        par = (c[:, self.w:] - c[:, :-self.w]) % 2                               # positions w-1 .. T-1
+        y = torch.zeros_like(x)
+        y[:, self.w - 1:] = par
+        mask = torch.zeros_like(x, dtype=torch.bool)
+        mask[:, self.w - 1:] = True
+        return x, y, mask
+
+    def val_batches(self, B, n, split="dev"):
+        g = torch.Generator().manual_seed(999 if split == "dev" else 888)
         for _ in range(n):
             yield self.batch(B, g)
 
@@ -404,7 +465,7 @@ class Facts:
         mask[:, 3::4] = True
         return s[:, :-1], s[:, 1:], mask[:, 1:]
 
-    def val_batches(self, B, n):
+    def val_batches(self, B, n, split="dev"):
         allf = torch.cartesian_prod(torch.arange(len(self.n1)), torch.arange(self.n_rel))
         allf = allf[torch.randperm(len(allf), generator=torch.Generator().manual_seed(7))]
         chunk = B * self.per
@@ -419,11 +480,11 @@ class Facts:
 
 # ----------------------------------------------------------------------------------------------- run
 
-def evaluate(model, data, B, n):
+def evaluate(model, data, B, n, split="dev"):
     model.eval()
     tot, cnt, hit = 0.0, 0, 0
     with torch.no_grad():
-        for x, y, m in data.val_batches(B, n):
+        for x, y, m in data.val_batches(B, n, split):
             lg = model(x)
             l = F.cross_entropy(lg.flatten(0, 1), y.flatten(), reduction="none")
             p = lg.argmax(-1).flatten() == y.flatten()
@@ -442,8 +503,8 @@ def evaluate(model, data, B, n):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--arch", choices=["attn", "koop", "ttn"], required=True)
-    ap.add_argument("--task", choices=["lm", "mqar", "facts"], default="lm")
+    ap.add_argument("--arch", choices=["attn", "koop", "ttn", "nomix"], required=True)
+    ap.add_argument("--task", choices=["lm", "mqar", "facts", "parity"], default="lm")
     ap.add_argument("--data", default="")
     ap.add_argument("--out", required=True)
     ap.add_argument("--vocab", type=int, default=4096)
@@ -458,6 +519,9 @@ def main():
     ap.add_argument("--modes", type=int, default=8)
     ap.add_argument("--rank", type=int, default=384)
     ap.add_argument("--ttn-lti", type=int, default=1)
+    ap.add_argument("--ttn-residual", type=int, default=1)
+    ap.add_argument("--lti-wd", type=float, default=0.0, help="weight decay on the LTI spectrum and readout")
+    ap.add_argument("--parity-w", type=int, default=8)
     ap.add_argument("--mem", default="", help="dense_bilin | pkm_topk | pkm_poly2n | pkm_poly2u | pkm_poly4u ...")
     ap.add_argument("--mem-nsub", type=int, default=64)
     ap.add_argument("--mem-dk", type=int, default=64)
@@ -488,18 +552,34 @@ def main():
             raise SystemExit(f"data vocabulary {meta['vocab']} != --vocab {a.vocab}")
     elif a.task == "mqar":
         data = MQAR(a.vocab, a.T, a.mqar_kv, a.mqar_q)
+    elif a.task == "parity":
+        if a.vocab != 2:
+            raise SystemExit("parity needs --vocab 2")
+        data = Parity(a.T, a.parity_w)
     else:
         data = Facts(a.vocab, a.T, a.facts_ent, a.facts_rel, a.facts_val, seed=1000)
     model = LM(a)
+    # static scales are calibrated once, on one training batch, to unit output RMS (see Scale); the batch is
+    # drawn from its own generator so every arm trains on the same stream afterwards
+    if a.norm == "static":
+        for m_ in model.modules():
+            if isinstance(m_, Scale):
+                m_.calibrating = True
+        with torch.no_grad():
+            model(data.batch(a.B, torch.Generator().manual_seed(4242))[0])
+        if any(m_.calibrating for m_ in model.modules() if isinstance(m_, Scale)):
+            raise SystemExit("a static scale was not reached by the calibration pass")
     n_par = sum(p.numel() for p in model.parameters())
     n_emb = model.emb.weight.numel()
-    decay = [p for n, p in model.named_parameters() if p.dim() >= 2]
-    other = [p for n, p in model.named_parameters() if p.dim() < 2]
-    opt = torch.optim.AdamW([{"params": decay, "weight_decay": a.wd}, {"params": other, "weight_decay": 0.0}],
-                            lr=a.lr, betas=(0.9, 0.95))
+    lti = {id(p) for m_ in model.modules() if isinstance(m_, LTI) for p in m_.parameters()}
+    decay = [p for n, p in model.named_parameters() if p.dim() >= 2 and id(p) not in lti]
+    other = [p for n, p in model.named_parameters() if p.dim() < 2 and id(p) not in lti]
+    ltip = [p for p in model.parameters() if id(p) in lti]
+    opt = torch.optim.AdamW([{"params": decay, "weight_decay": a.wd}, {"params": other, "weight_decay": 0.0},
+                             {"params": ltip, "weight_decay": a.lti_wd}], lr=a.lr, betas=(0.9, 0.95))
     sched = lambda s: min(1.0, (s + 1) / a.warmup) * 0.5 * (1 + math.cos(math.pi * min(1.0, s / a.steps)))
-    curve, nonfinite, t0 = [], 0, time.time()
-    print(f"{a.arch} task={a.task} params {n_par:,} (embedding {n_emb:,}) depth {product_depth(a)}", flush=True)
+    curve, nonfinite, t0, step0 = [], 0, time.time(), None
+    print(f"{a.arch} task={a.task} params {n_par:,} (embedding {n_emb:,}) depth {fhe_counts(a)}", flush=True)
     for step in range(a.steps):
         for pg in opt.param_groups:
             pg["lr"] = a.lr * sched(step)
@@ -517,6 +597,17 @@ def main():
         opt.zero_grad(set_to_none=True)
         loss.backward()
         gn = torch.nn.utils.clip_grad_norm_(model.parameters(), a.clip)
+        if step == 0:
+            step0 = {"loss": loss.item(), "grad_norm": gn.item(), "logit_std": lg.detach().std().item()}
+            print(f"step 0: {step0}", flush=True)
+        if not torch.isfinite(gn):
+            # clip_grad_norm_ would scale an infinite gradient to zero and the step would silently do nothing
+            nonfinite += 1
+            opt.zero_grad(set_to_none=True)
+            if nonfinite > 20:
+                print("more than 20 non-finite steps: stopping", flush=True)
+                break
+            continue
         if (step + 1) % a.eval_every == 0 or step + 1 == a.steps:
             vl, acc, cnt = evaluate(model, data, a.B, a.eval_batches)
             curve.append({"step": step + 1, "tokens": (step + 1) * a.B * a.T, "train_loss": loss.item(),
@@ -527,14 +618,19 @@ def main():
     final = curve[-1] if curve else None
     if final and a.task == "facts":
         # the capacity number is over every fact, not the sample the curve used
-        vl, acc, cnt = evaluate(model, data, a.B, 10**9)
+        vl, acc, cnt = evaluate(model, data, a.B, 10**9, "test")
         final.update({"val_loss_all_facts": vl, "val_acc_all_facts": acc, "facts_scored": cnt})
         final["val_loss"], final["val_acc"] = vl, acc
-    res = {"args": vars(a), "params": n_par, "params_non_embedding": n_par - n_emb,
-           "product_depth": product_depth(a), "nonfinite_steps": nonfinite, "curve": curve,
-           "final_val_loss": final["val_loss"] if final else None,
-           "final_val_acc": final["val_acc"] if final else None,
-           "completed": bool(final and final["step"] == a.steps), "seconds": time.time() - t0}
+    test = None
+    if final and a.task != "facts":
+        tl, tacc, tcnt = evaluate(model, data, a.B, a.eval_batches, "test")
+        test = {"loss": tl, "acc": tacc, "scored": tcnt}
+        print(f"test loss {tl:.4f} acc {tacc:.4f}", flush=True)
+    res = {"args": vars(a), "step0": step0, "test": test, "params": n_par, "params_non_embedding": n_par - n_emb,
+           "fhe_counts": fhe_counts(a), "nonfinite_steps": nonfinite, "curve": curve,
+           "final_dev_loss": final["val_loss"] if final else None,
+           "final_dev_acc": final["val_acc"] if final else None,
+           "completed": bool(final and final["step"] == a.steps and nonfinite == 0), "seconds": time.time() - t0}
     json.dump(res, open(a.out, "w"), indent=1)
 
 
