@@ -150,7 +150,10 @@ soundness is a separate theorem, and the composition is a corollary.
    `bind_statement` does. `ZeroDenominator` is not reachable from an honest or tampered proof
    of an existing witness (the balance check sees true roots unless the leaf evaluations are
    forged after `mu`, which needs a prover that re-derives the transcript); `balance_zero_root`
-   checks the Lean branch only. A forging prover in the Rust test (fake leaf tree with a zero
+   checks the Lean branch only. **Pending:** the Lean side of the regenerated KAT
+   (`lake env lean Dsig/Piop/PiopKat.lean` at 3be874d, 64 cases) has not run yet: hbox was out of
+   memory (earlyoom killed the job) and the bb2-aux job 6960287423 is queued. Its BUILD_RES
+   goes to `dsig-single-source`; a mismatch there is a bug in `initState`/`parseDeferred`. A forging prover in the Rust test (fake leaf tree with a zero
    denominator, evaluations chosen after `mu`) would make it differential.
 3. **Hiding mode** (`verify_zk`, `crates/dsig-piop/src/zk.rs` as of 3aebd95): not started in Lean;
    design below ("The hiding mode"). Another workstream is changing `zk.rs` (WHIR fold plans,
