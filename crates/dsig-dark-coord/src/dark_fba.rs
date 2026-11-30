@@ -1197,9 +1197,16 @@ mod tests {
         for (what, orders, volume) in cases {
             assert!(pin(&orders, volume).is_none(), "{what}");
         }
-        // The order count bound (`2^18`, so no 34-bit running sum wraps) is checked first; a
-        // book of that size is not built here.
-        assert!(pin(&vec![Vec::new(); 1 << 18], 0).is_none());
+        // Accepted boundaries: no trade at tick 64, the largest public tick and note, the
+        // largest volume.
+        let at = |tick: u64, note: u64| vec![order_params([7, 9], 0, [Fp::new(3); 6], note, tick)];
+        assert!(pin(&at(64, 0), 0).is_some());
+        assert!(pin(&at(127, u64::MAX), (1 << 34) - 1).is_some());
+        // The order count (`2^18` would let a 34-bit running sum wrap), on well-formed vectors.
+        let one = ok(0);
+        let wf = crate::tape_loader::batch_stmt_wf::<&[Fp]>;
+        assert!(wf(&vec![&one[..]; (1 << 18) - 1], 0));
+        assert!(!wf(&vec![&one[..]; 1 << 18], 0));
     }
     /// Teeth of the placed templates: the interface outputs of an order and the inlined note
     /// bits are rows of the batch tape. Forging any of the nine output wires of an order is

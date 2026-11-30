@@ -102,14 +102,14 @@ const TAPE_HOME: &[(&str, &[&str], &str)] = &[
             "Pinned::build_tape",
             "PinnedFba::build_tape",
             "ProvedClearingRelation::build_tape",
-            "TickLiar::build_tape",
-            "assemble",
             "batch_tape",
             "load_pinned_circuit",
             "load_pinned_clearing_tape",
             "parse_tape",
             "pinned_circuit",
-            "place",
+            "place::assemble",
+            "place::place",
+            "tests::TickLiar::build_tape",
         ],
         "the pinned loader and composer of Lean templates",
     ),
@@ -1266,18 +1266,20 @@ fn test_modules(t: &[Tok]) -> Vec<(usize, usize)> {
     out
 }
 
-/// Item-level `impl` and `trait` blocks: `(self type or trait name, body open, body close)`
-/// token indices. An `impl` in argument or return position (`x: impl Trait`) is not a block.
+/// Item-level `impl`, `trait` and `mod` blocks: `(name, body open, body close)` token indices.
+/// An `impl` is named by its self type's last path segment (before generics and any `where`
+/// clause), a `trait` or `mod` by its name. An `impl` in argument or return position
+/// (`x: impl Trait`) is not a block.
 fn impl_blocks(t: &[Tok]) -> Vec<(String, usize, usize)> {
     let mut out = Vec::new();
     for k in 0..t.len() {
         let is_impl = t[k].s == "impl" && (k == 0 || ["}", ";", "]", "{", "unsafe"].contains(&t[k - 1].s.as_str()));
-        let is_trait = t[k].s == "trait" && t.get(k + 1).is_some_and(|x| is_ident(&x.s));
-        if !is_impl && !is_trait {
+        let named = (t[k].s == "trait" || t[k].s == "mod") && t.get(k + 1).is_some_and(|x| is_ident(&x.s));
+        if !is_impl && !named {
             continue;
         }
-        // The body is the first `{` outside brackets and generics.
-        let (mut j, mut depth, mut for_at) = (k + 1, 0i32, None);
+        // The body is the first `{` outside brackets and generics; the header ends at `where`.
+        let (mut j, mut depth, mut for_at, mut head_end) = (k + 1, 0i32, None, None);
         while j < t.len() {
             match t[j].s.as_str() {
                 "(" | "[" => {
@@ -1286,7 +1288,8 @@ fn impl_blocks(t: &[Tok]) -> Vec<(String, usize, usize)> {
                 }
                 "<" => depth += 1,
                 ">" => depth -= 1,
-                "for" if depth == 0 => for_at = Some(j),
+                "for" if depth == 0 && head_end.is_none() => for_at = Some(j),
+                "where" if depth == 0 => head_end = head_end.or(Some(j)),
                 "{" if depth == 0 => break,
                 ";" if depth == 0 => break,
                 _ => {}
@@ -1296,14 +1299,15 @@ fn impl_blocks(t: &[Tok]) -> Vec<(String, usize, usize)> {
         if j >= t.len() || t[j].s != "{" {
             continue;
         }
-        let name = if is_trait {
+        let end = head_end.unwrap_or(j);
+        let name = if named {
             t[k + 1].s.clone()
         } else {
             // The self type: after `for`, or after the impl's generics; its last path segment.
             let mut s = for_at.map_or(k + 1, |f| f + 1);
             if for_at.is_none() && t[s].s == "<" {
                 let mut d = 0i32;
-                while s < j {
+                while s < end {
                     d += i32::from(t[s].s == "<") - i32::from(t[s].s == ">");
                     s += 1;
                     if d == 0 {
@@ -1312,7 +1316,7 @@ fn impl_blocks(t: &[Tok]) -> Vec<(String, usize, usize)> {
                 }
             }
             let mut name = String::new();
-            while s < j && t[s].s != "<" {
+            while s < end && t[s].s != "<" {
                 if is_ident(&t[s].s) && !["mut", "dyn"].contains(&t[s].s.as_str()) {
                     name = t[s].s.clone();
                 }
@@ -1326,16 +1330,19 @@ fn impl_blocks(t: &[Tok]) -> Vec<(String, usize, usize)> {
 }
 
 /// `(name, first line, last line)` of the items a [`TAPE_HOME`] entry can name: `struct`/`enum`
-/// items and free functions by name, and the methods of `impl` and `trait` blocks as
-/// `Type::method` (a trait method without a body covers its declaration).
+/// items and functions, each qualified by every enclosing `mod`, `impl` (its self type), `trait`
+/// and function, joined by `::` (`Pinned::build_tape`, `outer::inner`); a trait method without a
+/// body covers its declaration. Waivers are line ranges, so an item sharing a line with another
+/// item would waive it too (the tree is rustfmt-formatted: one item per line).
 fn tape_items(t: &[Tok]) -> Vec<(String, usize, usize)> {
-    let blocks = impl_blocks(t);
-    let mut out = Vec::new();
+    let mut scopes = impl_blocks(t);
+    // `(name, keyword index, first line, last line)` before qualification.
+    let mut raw: Vec<(String, usize, usize, usize)> = Vec::new();
     for k in 0..t.len() {
         let item = (t[k].s == "struct" || t[k].s == "enum") && t.get(k + 1).is_some_and(|x| is_ident(&x.s)) && (k == 0 || t[k - 1].s != "::");
         if let Some(e) = (k + 2..t.len()).find(|&j| t[j].s == ";" || t[j].s == "{").filter(|_| item) {
             let last = if t[e].s == "{" { t[close(t, e) - 1].line } else { t[e].line };
-            out.push((t[k + 1].s.clone(), t[k].line, last));
+            raw.push((t[k + 1].s.clone(), k, t[k].line, last));
         }
         if t[k].s == "fn" && t.get(k + 1).is_some_and(|x| is_ident(&x.s)) {
             let Some(p) = (k + 2..t.len()).find(|&j| t[j].s == "(") else { continue };
@@ -1346,14 +1353,23 @@ fn tape_items(t: &[Tok]) -> Vec<(String, usize, usize)> {
             if j >= t.len() {
                 continue;
             }
-            let last = if t[j].s == "{" { t[close(t, j) - 1].line } else { t[j].line };
-            // The innermost enclosing block names the method.
-            let owner = blocks.iter().filter(|(_, a, b)| *a < k && k < *b).max_by_key(|(_, a, _)| *a);
-            let name = owner.map_or_else(|| t[k + 1].s.clone(), |(o, _, _)| format!("{o}::{}", t[k + 1].s));
-            out.push((name, t[k].line, last));
+            let last = if t[j].s == "{" {
+                scopes.push((t[k + 1].s.clone(), j, close(t, j) - 1));
+                t[close(t, j) - 1].line
+            } else {
+                t[j].line
+            };
+            raw.push((t[k + 1].s.clone(), k, t[k].line, last));
         }
     }
-    out
+    raw.into_iter()
+        .map(|(n, k, a, b)| {
+            let mut outer: Vec<&(String, usize, usize)> = scopes.iter().filter(|(_, o, c)| *o < k && k < *c).collect();
+            outer.sort_by_key(|(_, o, _)| *o);
+            let path: Vec<&str> = outer.iter().map(|(m, _, _)| m.as_str()).chain([n.as_str()]).collect();
+            (path.join("::"), a, b)
+        })
+        .collect()
 }
 
 /// The exemption lists a scan honours (the constants, or variations of them in tests).
@@ -1765,6 +1781,9 @@ fn allowlist_entries_exist_are_exact_and_each_is_needed() {
         let (_, text) = files.iter().find(|(f, _)| f == path).unwrap();
         let ranges: Vec<(usize, usize)> =
             tape_items(&tokens(&lex(text))).into_iter().filter(|(n, _, _)| n == item).map(|(_, a, b)| (a, b)).collect();
+        // A name shared by two items (a second impl's method on the same type, an item that
+        // reuses an allowlisted name in the same scope) would inherit the waiver: refuse it.
+        assert_eq!(ranges.len(), 1, "{path}::{item} names {} items; a tape-home item must be unique", ranges.len());
         assert!(
             v.iter().all(|x| x.path == path && AUTHORING_RULES.contains(&x.rule) && ranges.iter().any(|&(a, b)| a < x.line && x.line <= b + 1)),
             "{path}::{item} tape-home exemption reaches outside the item: {v:?}"
@@ -1904,8 +1923,15 @@ fn planted_tape_home_violations_fire() {
         ("pub(crate) fn extra_rows(t: &mut Tape) {\n    t.rows.push(QuadRow { a: Lin::zero(), b: Lin::zero(), c: Lin::zero() });\n}", "mutates-constraint-value"),
         ("fn forged_tape() -> Tape {\n    Tape::new(0, 0)\n}", "returns-constraint-value"),
         ("struct Liar;\nimpl Relation for Liar {\n    fn build_tape(&self, t: &mut Tape) {\n        t.rows.clear();\n    }\n}", "mutates-constraint-value"),
+        ("struct Other;\nimpl Other where Other: Relation {\n    fn build_tape(&self, t: &mut Tape) {\n        t.rows.clear();\n    }\n}", "mutates-constraint-value"),
+        ("mod inner {\n    use super::*;\n    pub(crate) fn place(t: &mut Tape) {\n        t.rows.clear();\n    }\n}", "mutates-constraint-value"),
     ];
     let base = real.lines().count();
+    // A second item under an allowlisted name is two items of that name, which the allowlist
+    // check refuses (a tape-home item must be unique).
+    let twin = format!("{real}\ntrait Twin {{ fn build_tape(&self, t: &mut Tape); }}\nimpl<W: PinnedWitness> Twin for Pinned<'_, W> {{\n    fn build_tape(&self, t: &mut Tape) {{\n        t.rows.clear();\n    }}\n}}\n");
+    let named = tape_items(&tokens(&lex(&twin))).into_iter().filter(|(n, _, _)| n == "Pinned::build_tape").count();
+    assert_eq!(named, 2, "a colliding build_tape must show as a second item");
     for (src, rule) in cases {
         let planted = format!("{real}\n{src}\n");
         let v = one_at(path, &planted);
