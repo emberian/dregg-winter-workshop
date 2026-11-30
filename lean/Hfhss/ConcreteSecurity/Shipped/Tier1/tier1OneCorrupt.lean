@@ -18,15 +18,15 @@ namespace Hfhss.ConcreteSecurity.Shipped
 open Hfhss.ConcreteSecurity
 
 
-/-! ## `tier1OneCorrupt`: `subring_ct_pt.rs` Tier-1, `Q_PT6`, 2 honest shares (weights `1 : 7 : 1` each)
+/-! ## `tier1OneCorrupt`: `subring_ct_pt.rs` Tier-1, `Q_PT6`, 2 honest shares and per-party noises (weights `1 : 1 : 1` each)
 
 `q = 175107974924611`, `n = 2304`, `|Aut| = 2304`. -/
 
-def tier1OneCorrupt.params : LweParams := ⟨2304, 175107974924611, 4, 9, 1, 2⟩
-def tier1OneCorrupt.weights : List Nat := [1, 14, 51, 14, 1]
+def tier1OneCorrupt.params : LweParams := ⟨2304, 175107974924611, 4, 3, 4, 3⟩
+def tier1OneCorrupt.weights : List Nat := [1, 2, 3, 2, 1]
 
-theorem tier1OneCorrupt.dist : Views.VarOK tier1OneCorrupt.params tier1OneCorrupt.weights (Views.shareSum Views.cmlweNoise 2) := by decide
+theorem tier1OneCorrupt.dist : Views.VarOK tier1OneCorrupt.params tier1OneCorrupt.weights (Views.shareSum [1, 1, 1] 2) := by decide
 
-theorem tier1OneCorrupt.shares : tier1OneCorrupt.weights = Views.shareSum [1, 7, 1] 2 := by decide
+theorem tier1OneCorrupt.shares : tier1OneCorrupt.weights = Views.shareSum [1, 1, 1] 2 := by decide
 
 end Hfhss.ConcreteSecurity.Shipped

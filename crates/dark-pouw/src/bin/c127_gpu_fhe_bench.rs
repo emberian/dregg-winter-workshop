@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Bit-exact gate and phase timings of the C127 `ct x ct` datapath on a Vulkan device against the CPU path.
 //!
-//! Usage: `c127_gpu_fhe_bench [--n 512] [--k1 8] [--rank 8] [--reps 5] [--tile-rows R] [--col-strip S] [--row-strip S] [--fuse] [--fuse-ip] [--native-gemm] [--skip-gate]
+//! Usage: `c127_gpu_fhe_bench [--n 512] [--k1 8] [--rank 8] [--reps 5] [--tile-rows R] [--col-strip S] [--row-strip S] [--fuse] [--native-gemm] [--skip-gate]
 //! [--tensor-only] [--cpu-only] [--relin hybrid|galois] [--json PATH]`
 //!
 //! The gate compares every device phase with its CPU function word for word and runs the mutations it must detect; the
@@ -82,9 +82,6 @@ fn main() {
                 println!("{name}: {}", st.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(", "));
             }
             return;
-        }
-        if flag("--fuse-ip") {
-            g.fuse_ip = true;
         }
         if !flag("--skip-gate") {
             if !tensor_only {

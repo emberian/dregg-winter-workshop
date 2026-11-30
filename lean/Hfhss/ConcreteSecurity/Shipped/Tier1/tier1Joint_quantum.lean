@@ -19,150 +19,119 @@ open Hfhss.ConcreteSecurity
 
 
 def tier1Joint.quantum.blocks0 : List Block :=
-  [mkBlock tier1Joint.weights 0 2303 405 [],
-   mkBlock tier1Joint.weights 2 2301 405 [],
-   mkBlock tier1Joint.weights 4 2299 405 [],
-   mkBlock tier1Joint.weights 6 2297 405 [],
-   mkBlock tier1Joint.weights 8 2295 405 [],
-   mkBlock tier1Joint.weights 10 2293 405 [],
-   mkBlock tier1Joint.weights 12 2291 405 [],
-   mkBlock tier1Joint.weights 14 2289 405 [],
-   mkBlock tier1Joint.weights 16 2287 405 [],
-   mkBlock tier1Joint.weights 18 2285 405 [],
-   mkBlock tier1Joint.weights 20 2283 405 [],
-   mkBlock tier1Joint.weights 22 2281 405 []]
+  [mkBlock tier1Joint.weights 0 2303 440 [],
+   mkBlock tier1Joint.weights 2 2301 440 [],
+   mkBlock tier1Joint.weights 4 2299 440 [],
+   mkBlock tier1Joint.weights 6 2297 440 [],
+   mkBlock tier1Joint.weights 8 2295 440 [],
+   mkBlock tier1Joint.weights 10 2293 440 [],
+   mkBlock tier1Joint.weights 12 2291 440 [],
+   mkBlock tier1Joint.weights 14 2289 440 [],
+   mkBlock tier1Joint.weights 16 2287 440 [],
+   mkBlock tier1Joint.weights 18 2285 440 [],
+   mkBlock tier1Joint.weights 20 2283 440 [],
+   mkBlock tier1Joint.weights 22 2281 440 [],
+   mkBlock tier1Joint.weights 24 2279 440 [],
+   mkBlock tier1Joint.weights 26 2277 440 [],
+   mkBlock tier1Joint.weights 28 2275 440 []]
 
 def tier1Joint.quantum.blocks1 : List Block :=
-  [mkBlock tier1Joint.weights 24 2279 405 [],
-   mkBlock tier1Joint.weights 26 2277 405 [],
-   mkBlock tier1Joint.weights 28 2275 405 [],
-   mkBlock tier1Joint.weights 30 2273 405 [],
-   mkBlock tier1Joint.weights 32 2271 405 [],
-   mkBlock tier1Joint.weights 34 2269 405 [],
-   mkBlock tier1Joint.weights 36 2267 405 [],
-   mkBlock tier1Joint.weights 38 2265 405 [],
-   mkBlock tier1Joint.weights 40 2263 405 [],
-   mkBlock tier1Joint.weights 42 2261 405 [],
-   mkBlock tier1Joint.weights 44 2259 405 [],
-   mkBlock tier1Joint.weights 46 2257 405 []]
+  [mkBlock tier1Joint.weights 30 2273 440 [],
+   mkBlock tier1Joint.weights 32 2271 440 [],
+   mkBlock tier1Joint.weights 34 2269 440 [78],
+   mkBlock tier1Joint.weights 36 2267 440 [82],
+   mkBlock tier1Joint.weights 38 2265 440 [87],
+   mkBlock tier1Joint.weights 40 2263 440 [91],
+   mkBlock tier1Joint.weights 42 2261 440 [96],
+   mkBlock tier1Joint.weights 44 2259 440 [100],
+   mkBlock tier1Joint.weights 46 2257 440 [105],
+   mkBlock tier1Joint.weights 48 2255 440 [109],
+   mkBlock tier1Joint.weights 50 2253 440 [114],
+   mkBlock tier1Joint.weights 52 2251 440 [118],
+   mkBlock tier1Joint.weights 54 2249 440 [123],
+   mkBlock tier1Joint.weights 56 2247 440 [127],
+   mkBlock tier1Joint.weights 58 2245 440 [132]]
 
 def tier1Joint.quantum.blocks2 : List Block :=
-  [mkBlock tier1Joint.weights 48 2255 405 [],
-   mkBlock tier1Joint.weights 50 2253 405 [],
-   mkBlock tier1Joint.weights 52 2251 405 [],
-   mkBlock tier1Joint.weights 54 2249 405 [],
-   mkBlock tier1Joint.weights 56 2247 405 [],
-   mkBlock tier1Joint.weights 58 2245 405 [],
-   mkBlock tier1Joint.weights 60 2243 405 [],
-   mkBlock tier1Joint.weights 62 2241 405 [],
-   mkBlock tier1Joint.weights 64 2239 405 [],
-   mkBlock tier1Joint.weights 66 2237 405 [93],
-   mkBlock tier1Joint.weights 68 2235 405 [96]]
+  [mkBlock tier1Joint.weights 60 2243 440 [136],
+   mkBlock tier1Joint.weights 62 2241 440 [141],
+   mkBlock tier1Joint.weights 64 2239 440 [145],
+   mkBlock tier1Joint.weights 66 2237 440 [149],
+   mkBlock tier1Joint.weights 68 2235 440 [154],
+   mkBlock tier1Joint.weights 70 2233 440 [158],
+   mkBlock tier1Joint.weights 72 2231 440 [163],
+   mkBlock tier1Joint.weights 74 2229 440 [167],
+   mkBlock tier1Joint.weights 76 2227 440 [172],
+   mkBlock tier1Joint.weights 78 2225 440 [176],
+   mkBlock tier1Joint.weights 80 2223 440 [181],
+   mkBlock tier1Joint.weights 82 2221 440 [185],
+   mkBlock tier1Joint.weights 84 2219 440 [190],
+   mkBlock tier1Joint.weights 86 2217 440 [194],
+   mkBlock tier1Joint.weights 88 2215 440 [198]]
 
 def tier1Joint.quantum.blocks3 : List Block :=
-  [mkBlock tier1Joint.weights 70 2233 405 [98],
-   mkBlock tier1Joint.weights 72 2231 405 [101],
-   mkBlock tier1Joint.weights 74 2229 405 [104],
-   mkBlock tier1Joint.weights 76 2227 405 [107],
-   mkBlock tier1Joint.weights 78 2225 405 [109],
-   mkBlock tier1Joint.weights 80 2223 405 [112],
-   mkBlock tier1Joint.weights 82 2221 405 [114],
-   mkBlock tier1Joint.weights 84 2219 405 [117],
-   mkBlock tier1Joint.weights 86 2217 405 [120],
-   mkBlock tier1Joint.weights 88 2215 405 [122],
-   mkBlock tier1Joint.weights 90 2213 405 [125]]
+  [mkBlock tier1Joint.weights 90 2213 440 [203],
+   mkBlock tier1Joint.weights 92 2211 440 [207],
+   mkBlock tier1Joint.weights 94 2209 440 [212],
+   mkBlock tier1Joint.weights 96 2207 440 [216],
+   mkBlock tier1Joint.weights 98 2205 440 [221],
+   mkBlock tier1Joint.weights 100 2203 440 [225],
+   mkBlock tier1Joint.weights 102 2201 440 [230],
+   mkBlock tier1Joint.weights 104 2199 440 [234],
+   mkBlock tier1Joint.weights 106 2197 440 [238],
+   mkBlock tier1Joint.weights 108 2195 440 [243],
+   mkBlock tier1Joint.weights 110 2193 440 [247],
+   mkBlock tier1Joint.weights 112 2191 440 [252]]
 
-def tier1Joint.quantum.blocks4 : List Block :=
-  [mkBlock tier1Joint.weights 92 2211 405 [127],
-   mkBlock tier1Joint.weights 94 2209 405 [130],
-   mkBlock tier1Joint.weights 96 2207 405 [133],
-   mkBlock tier1Joint.weights 98 2205 405 [135],
-   mkBlock tier1Joint.weights 100 2203 405 [138],
-   mkBlock tier1Joint.weights 102 2201 405 [141, 142],
-   mkBlock tier1Joint.weights 104 2199 405 [143, 146],
-   mkBlock tier1Joint.weights 106 2197 405 [146, 151],
-   mkBlock tier1Joint.weights 108 2195 405 [148, 151],
-   mkBlock tier1Joint.weights 110 2193 405 [151, 153],
-   mkBlock tier1Joint.weights 112 2191 405 [154, 160]]
+def tier1Joint.quantum.blocks4.b : Block :=
+  mkBlock tier1Joint.weights 114 0 50 [56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 136, 144, 152, 160, 168, 176, 184, 192, 200, 208, 216, 224, 232, 240, 248, 256, 262]
 
-def tier1Joint.quantum.blocks5 : List Block :=
-  [mkBlock tier1Joint.weights 114 2189 405 [157, 161],
-   mkBlock tier1Joint.weights 116 2187 405 [159, 164],
-   mkBlock tier1Joint.weights 118 2185 405 [162, 167],
-   mkBlock tier1Joint.weights 120 2183 405 [164, 170],
-   mkBlock tier1Joint.weights 122 2181 405 [167, 171],
-   mkBlock tier1Joint.weights 124 2179 405 [170, 171],
-   mkBlock tier1Joint.weights 126 2177 405 [172, 173],
-   mkBlock tier1Joint.weights 128 2169 405 [174, 182],
-   mkBlock tier1Joint.weights 136 2161 405 [185, 193],
-   mkBlock tier1Joint.weights 144 2153 405 [195],
-   mkBlock tier1Joint.weights 152 2145 405 [206]]
-
-def tier1Joint.quantum.blocks6 : List Block :=
-  [mkBlock tier1Joint.weights 160 2137 405 [216],
-   mkBlock tier1Joint.weights 168 2130 405 [227]]
-
-def tier1Joint.quantum.blocks7.b : Block :=
-  mkBlock tier1Joint.weights 175 0 50 [54, 60, 66, 72, 78, 84, 90, 96, 102, 108, 114, 120, 126, 132, 138, 144, 150, 156, 162, 168, 174, 180, 186, 192, 198, 204, 210, 216, 222, 228, 234, 240, 246]
-
-def tier1Joint.quantum.blocks7 : List Block := [tier1Joint.quantum.blocks7.b]
+def tier1Joint.quantum.blocks4 : List Block := [tier1Joint.quantum.blocks4.b]
 
 def tier1Joint.quantum.blocks : List Block :=
-  tier1Joint.quantum.blocks0 ++ (tier1Joint.quantum.blocks1 ++ (tier1Joint.quantum.blocks2 ++ (tier1Joint.quantum.blocks3 ++ (tier1Joint.quantum.blocks4 ++ (tier1Joint.quantum.blocks5 ++ (tier1Joint.quantum.blocks6 ++ (tier1Joint.quantum.blocks7)))))))
+  tier1Joint.quantum.blocks0 ++ (tier1Joint.quantum.blocks1 ++ (tier1Joint.quantum.blocks2 ++ (tier1Joint.quantum.blocks3 ++ (tier1Joint.quantum.blocks4))))
 
 theorem tier1Joint.quantum.hyb0 :
-    hybridChunkOK tier1Joint.params validationQuantum (log2Hi 2304) 1117 10 tier1Joint.weights 435 2130 405 tier1Joint.quantum.blocks0 = true := by decide +kernel
+    hybridChunkOK tier1Joint.params validationQuantum (log2Hi 2304) 1189 10 tier1Joint.weights 463 2191 440 tier1Joint.quantum.blocks0 = true := by decide +kernel
 
 theorem tier1Joint.quantum.hyb1 :
-    hybridChunkOK tier1Joint.params validationQuantum (log2Hi 2304) 1117 10 tier1Joint.weights 435 2130 405 tier1Joint.quantum.blocks1 = true := by decide +kernel
+    hybridChunkOK tier1Joint.params validationQuantum (log2Hi 2304) 1189 10 tier1Joint.weights 463 2191 440 tier1Joint.quantum.blocks1 = true := by decide +kernel
 
 theorem tier1Joint.quantum.hyb2 :
-    hybridChunkOK tier1Joint.params validationQuantum (log2Hi 2304) 1117 10 tier1Joint.weights 435 2130 405 tier1Joint.quantum.blocks2 = true := by decide +kernel
+    hybridChunkOK tier1Joint.params validationQuantum (log2Hi 2304) 1189 10 tier1Joint.weights 463 2191 440 tier1Joint.quantum.blocks2 = true := by decide +kernel
 
 theorem tier1Joint.quantum.hyb3 :
-    hybridChunkOK tier1Joint.params validationQuantum (log2Hi 2304) 1117 10 tier1Joint.weights 435 2130 405 tier1Joint.quantum.blocks3 = true := by decide +kernel
+    hybridChunkOK tier1Joint.params validationQuantum (log2Hi 2304) 1189 10 tier1Joint.weights 463 2191 440 tier1Joint.quantum.blocks3 = true := by decide +kernel
+
+theorem tier1Joint.quantum.hyb4.s0 :
+    blockSliceOK tier1Joint.params validationQuantum (log2Hi 2304) 1189 10 tier1Joint.weights tier1Joint.quantum.blocks4.b 50 137 = true := by decide +kernel
+
+theorem tier1Joint.quantum.hyb4.s1 :
+    blockSliceOK tier1Joint.params validationQuantum (log2Hi 2304) 1189 10 tier1Joint.weights tier1Joint.quantum.blocks4.b 187 138 = true := by decide +kernel
+
+theorem tier1Joint.quantum.hyb4.s2 :
+    blockSliceOK tier1Joint.params validationQuantum (log2Hi 2304) 1189 10 tier1Joint.weights tier1Joint.quantum.blocks4.b 325 138 = true := by decide +kernel
 
 theorem tier1Joint.quantum.hyb4 :
-    hybridChunkOK tier1Joint.params validationQuantum (log2Hi 2304) 1117 10 tier1Joint.weights 435 2130 405 tier1Joint.quantum.blocks4 = true := by decide +kernel
-
-theorem tier1Joint.quantum.hyb5 :
-    hybridChunkOK tier1Joint.params validationQuantum (log2Hi 2304) 1117 10 tier1Joint.weights 435 2130 405 tier1Joint.quantum.blocks5 = true := by decide +kernel
-
-theorem tier1Joint.quantum.hyb6 :
-    hybridChunkOK tier1Joint.params validationQuantum (log2Hi 2304) 1117 10 tier1Joint.weights 435 2130 405 tier1Joint.quantum.blocks6 = true := by decide +kernel
-
-theorem tier1Joint.quantum.hyb7.s0 :
-    blockSliceOK tier1Joint.params validationQuantum (log2Hi 2304) 1117 10 tier1Joint.weights tier1Joint.quantum.blocks7.b 50 128 = true := by decide +kernel
-
-theorem tier1Joint.quantum.hyb7.s1 :
-    blockSliceOK tier1Joint.params validationQuantum (log2Hi 2304) 1117 10 tier1Joint.weights tier1Joint.quantum.blocks7.b 178 128 = true := by decide +kernel
-
-theorem tier1Joint.quantum.hyb7.s2 :
-    blockSliceOK tier1Joint.params validationQuantum (log2Hi 2304) 1117 10 tier1Joint.weights tier1Joint.quantum.blocks7.b 306 129 = true := by decide +kernel
-
-theorem tier1Joint.quantum.hyb7 :
-    hybridChunkOK tier1Joint.params validationQuantum (log2Hi 2304) 1117 10 tier1Joint.weights 435 2130 405 tier1Joint.quantum.blocks7 = true :=
+    hybridChunkOK tier1Joint.params validationQuantum (log2Hi 2304) 1189 10 tier1Joint.weights 463 2191 440 tier1Joint.quantum.blocks4 = true :=
   hybridChunkOK_singleton (blockOK_of_slice (by decide)
-    (blockSliceOK_join (s' := 178) (k₂ := 257) (k := 385)
-      tier1Joint.quantum.hyb7.s0 (blockSliceOK_join (s' := 306) (k₂ := 129) (k := 257)
-      tier1Joint.quantum.hyb7.s1 tier1Joint.quantum.hyb7.s2 rfl rfl) rfl rfl))
+    (blockSliceOK_join (s' := 187) (k₂ := 276) (k := 413)
+      tier1Joint.quantum.hyb4.s0 (blockSliceOK_join (s' := 325) (k₂ := 138) (k := 276)
+      tier1Joint.quantum.hyb4.s1 tier1Joint.quantum.hyb4.s2 rfl rfl) rfl rfl))
 
 theorem tier1Joint.quantum.hybPre :
-    hybridPreOK tier1Joint.params validationQuantum 1117 10 tier1Joint.weights 435 2130 405 tier1Joint.quantum.blocks = true := by decide +kernel
+    hybridPreOK tier1Joint.params validationQuantum 1189 10 tier1Joint.weights 463 2191 440 tier1Joint.quantum.blocks = true := by decide +kernel
 
-/-- `tier1Joint`, quantum: primal `β ≥ 453` (116.4 bits), dual `≥ 116.1`, hybrid `≥ 111.7` bits. -/
+/-- `tier1Joint`, quantum: primal `β ≥ 473` (121.6 bits), dual `≥ 121.3`, hybrid `≥ 118.9` bits. -/
 theorem tier1Joint.quantum :
-    RowBoundAut tier1Joint.params validationQuantum 2304 tier1Joint.weights 453 (1161, 10) (1117, 10) :=
-  rowBoundAut_of_parts (βd := 452) (βh := 435) (nr0 := 2130) (β0 := 405)
+    RowBoundAut tier1Joint.params validationQuantum 2304 tier1Joint.weights 473 (1213, 10) (1189, 10) :=
+  rowBoundAut_of_parts (βd := 472) (βh := 463) (nr0 := 2191) (β0 := 440)
     (blocks := tier1Joint.quantum.blocks) (by decide) (by decide) (by decide +kernel) (by decide) (by decide)
     (by decide +kernel) (by exact tier1Joint.quantum.hybPre)
-    (by exact (hybridChunkOK_append (a := tier1Joint.quantum.blocks0) (b := tier1Joint.quantum.blocks1 ++ (tier1Joint.quantum.blocks2 ++ (tier1Joint.quantum.blocks3 ++ (tier1Joint.quantum.blocks4 ++ (tier1Joint.quantum.blocks5 ++ (tier1Joint.quantum.blocks6 ++ (tier1Joint.quantum.blocks7)))))))
-      tier1Joint.quantum.hyb0 (hybridChunkOK_append (a := tier1Joint.quantum.blocks1) (b := tier1Joint.quantum.blocks2 ++ (tier1Joint.quantum.blocks3 ++ (tier1Joint.quantum.blocks4 ++ (tier1Joint.quantum.blocks5 ++ (tier1Joint.quantum.blocks6 ++ (tier1Joint.quantum.blocks7))))))
-      tier1Joint.quantum.hyb1 (hybridChunkOK_append (a := tier1Joint.quantum.blocks2) (b := tier1Joint.quantum.blocks3 ++ (tier1Joint.quantum.blocks4 ++ (tier1Joint.quantum.blocks5 ++ (tier1Joint.quantum.blocks6 ++ (tier1Joint.quantum.blocks7)))))
-      tier1Joint.quantum.hyb2 (hybridChunkOK_append (a := tier1Joint.quantum.blocks3) (b := tier1Joint.quantum.blocks4 ++ (tier1Joint.quantum.blocks5 ++ (tier1Joint.quantum.blocks6 ++ (tier1Joint.quantum.blocks7))))
-      tier1Joint.quantum.hyb3 (hybridChunkOK_append (a := tier1Joint.quantum.blocks4) (b := tier1Joint.quantum.blocks5 ++ (tier1Joint.quantum.blocks6 ++ (tier1Joint.quantum.blocks7)))
-      tier1Joint.quantum.hyb4 (hybridChunkOK_append (a := tier1Joint.quantum.blocks5) (b := tier1Joint.quantum.blocks6 ++ (tier1Joint.quantum.blocks7))
-      tier1Joint.quantum.hyb5 (hybridChunkOK_append (a := tier1Joint.quantum.blocks6) (b := tier1Joint.quantum.blocks7)
-      tier1Joint.quantum.hyb6 tier1Joint.quantum.hyb7))))))))
+    (by exact (hybridChunkOK_append (a := tier1Joint.quantum.blocks0) (b := tier1Joint.quantum.blocks1 ++ (tier1Joint.quantum.blocks2 ++ (tier1Joint.quantum.blocks3 ++ (tier1Joint.quantum.blocks4))))
+      tier1Joint.quantum.hyb0 (hybridChunkOK_append (a := tier1Joint.quantum.blocks1) (b := tier1Joint.quantum.blocks2 ++ (tier1Joint.quantum.blocks3 ++ (tier1Joint.quantum.blocks4)))
+      tier1Joint.quantum.hyb1 (hybridChunkOK_append (a := tier1Joint.quantum.blocks2) (b := tier1Joint.quantum.blocks3 ++ (tier1Joint.quantum.blocks4))
+      tier1Joint.quantum.hyb2 (hybridChunkOK_append (a := tier1Joint.quantum.blocks3) (b := tier1Joint.quantum.blocks4)
+      tier1Joint.quantum.hyb3 tier1Joint.quantum.hyb4)))))
 
 end Hfhss.ConcreteSecurity.Shipped

@@ -1185,8 +1185,7 @@ mod tests {
             "0c3586d382f82c7bf57164b781425621ee0a3ee3883bfd90aaf86637b41dacc3",
             "5d3c290e5dae206ca8e768b5f9471b34bf749959eeb6641d94f8e2db12a5980d",
         ];
-        for (name, (g, w)) in ["key evaluations", "ring product", "ciphertext"].iter().zip(got.iter().zip(want)) {
-            assert_eq!(g, w, "{name} bytes changed");
-        }
+        // one assertion over all three, so a change shows every new digest at once
+        assert_eq!(got.each_ref().map(|g| g.as_str()), want, "[key evaluations, ring product, ciphertext] bytes changed");
     }
 }

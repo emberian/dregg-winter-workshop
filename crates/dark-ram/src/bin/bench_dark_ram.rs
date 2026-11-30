@@ -27,6 +27,8 @@ struct Args {
     reps: usize,
     bw: f64,
     aes_ns: f64,
+    dealer_free: bool,
+    calibrate: bool,
     json: Option<String>,
 }
 
@@ -35,7 +37,7 @@ fn list(s: &str) -> Vec<usize> {
 }
 
 fn parse() -> Args {
-    let mut a = Args { mode: "party".into(), n_bits: vec![20], w: 1, batch: vec![1], threads: vec![1], sub: 9, role: 0, op: "read".into(), reps: 3, bw: 20.0, aes_ns: 0.5, json: None };
+    let mut a = Args { mode: "party".into(), n_bits: vec![20], w: 1, batch: vec![1], threads: vec![1], sub: 9, role: 0, op: "read".into(), reps: 3, bw: 0.0, aes_ns: 0.0, dealer_free: false, calibrate: true, json: None };
     let v: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < v.len() {
@@ -53,6 +55,16 @@ fn parse() -> Args {
             "--bw" => a.bw = x.parse().unwrap(),
             "--aes-ns" => a.aes_ns = x.parse().unwrap(),
             "--json" => a.json = Some(x),
+            "--dealer-free" => {
+                a.dealer_free = true;
+                i += 1;
+                continue;
+            }
+            "--no-calibrate" => {
+                a.calibrate = false;
+                i += 1;
+                continue;
+            }
             f => panic!("unknown flag {f}"),
         }
         i += 2;
@@ -72,9 +84,60 @@ fn aes_blocks(n_bits: usize, l: usize) -> f64 {
     2.0 * leaves + leaves * leaf_blocks(l) as f64
 }
 
+/// Read bandwidth (GB/s) of `threads` threads summing a 1 GiB array, best of three.
+fn measure_bw(threads: usize) -> f64 {
+    let n = 1usize << 27;
+    let v: Vec<u64> = (0..n as u64).collect();
+    let mut best = 0.0f64;
+    for _ in 0..3 {
+        let t0 = Instant::now();
+        let per = n.div_ceil(threads);
+        let s: u64 = std::thread::scope(|sc| {
+            let hs: Vec<_> = v.chunks(per).map(|c| sc.spawn(move || c.iter().fold(0u64, |a, x| a.wrapping_add(*x)))).collect();
+            hs.into_iter().map(|h| h.join().unwrap()).fold(0u64, |a, x| a.wrapping_add(x))
+        });
+        std::hint::black_box(s);
+        best = best.max((n * 8) as f64 / t0.elapsed().as_secs_f64() / 1e9);
+    }
+    best
+}
+
+/// Nanoseconds per AES block on one thread (8-way interleaved MMO path), best of three over 2^20 blocks.
+fn measure_aes_ns() -> f64 {
+    let g = dark_nonlin::aes_ggm::AesGgm::new();
+    let mut blocks: Vec<[u8; 16]> = (0..1u128 << 20).map(|i| i.to_le_bytes()).collect();
+    let mut tmp = Vec::new();
+    let mut best = f64::MAX;
+    for _ in 0..3 {
+        let t0 = Instant::now();
+        g.leaf.mmo_blocks(&mut blocks, &mut tmp);
+        best = best.min(t0.elapsed().as_secs_f64() * 1e9 / blocks.len() as f64);
+    }
+    std::hint::black_box(&blocks);
+    best
+}
+
 fn main() {
-    let a = parse();
+    let mut a = parse();
     let mut rows = Vec::new();
+    let mut bw_at: Vec<(usize, f64)> = Vec::new();
+    if a.calibrate {
+        let aes = measure_aes_ns();
+        for &th in &a.threads {
+            let bw = measure_bw(th);
+            bw_at.push((th, bw));
+            let row = format!("{{\"mode\":\"calibrate\",\"threads\":{th},\"read_gbps\":{bw:.2},\"aes_ns_per_block_1thread\":{aes:.3},\"backend\":\"{:?}\"}}", dark_nonlin::aes_ggm::AesGgm::new().backend());
+            println!("{row}");
+            rows.push(row);
+        }
+        if a.bw == 0.0 {
+            a.bw = bw_at.last().unwrap().1;
+        }
+        if a.aes_ns == 0.0 {
+            a.aes_ns = aes;
+        }
+    }
+    assert!(a.bw > 0.0 && a.aes_ns > 0.0, "give --bw and --aes-ns or calibrate");
     match a.mode.as_str() {
         "party" => {
             for &n in &a.n_bits {
@@ -111,7 +174,8 @@ fn main() {
                         let t = median(times);
                         let nrec = (1u64 << n) as f64;
                         let mem_bytes = 2.0 * a.w as f64 * 8.0 * nrec * if a.op == "read" { 1.0 } else { 2.0 };
-                        let floor_mem = mem_bytes / (a.bw * 1e9);
+                        let bw = bw_at.iter().find(|(t, _)| *t == th).map(|x| x.1).unwrap_or(a.bw);
+                        let floor_mem = mem_bytes / (bw * 1e9);
                         let blocks = keys_evaluated as f64 * aes_blocks(n, l);
                         let floor_aes = blocks * a.aes_ns * 1e-9 / th as f64;
                         let row = format!(
@@ -129,6 +193,7 @@ fn main() {
                 for &b in &a.batch {
                     for &th in &a.threads {
                         let mut c = Cluster::new(n, a.w, ScanConfig { sub_depth: a.sub, threads: th }, 3);
+                        c.dealer_free = a.dealer_free;
                         let plain: Vec<u64> = (0..(1u64 << n) * a.w as u64).map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15)).collect();
                         c.load(&plain);
                         let idx: Vec<u64> = (0..b as u64).map(|i| (i * 7919) % (1 << n)).collect();
@@ -156,8 +221,8 @@ fn main() {
                         let rounds = (c.parties[0].ctx.stats.rounds - stats0[0].rounds) / a.reps as u64;
                         let dealer: Vec<u64> = (0..3).map(|j| (c.dealer_bytes[j] - d0[j]) / a.reps as u64).collect();
                         let row = format!(
-                            "{{\"mode\":\"cluster\",\"op\":\"{}\",\"n_bits\":{},\"w\":{},\"batch\":{},\"threads\":{},\"sub\":{},\"secs\":{:.6},\"secs_per_access\":{:.6},\"online_bytes_sent\":{:?},\"rounds\":{},\"dealer_bytes\":{:?}}}",
-                            a.op, n, a.w, b, th, a.sub, t, t / b as f64, sent, rounds, dealer
+                            "{{\"mode\":\"cluster\",\"dealer_free\":{},\"op\":\"{}\",\"n_bits\":{},\"w\":{},\"batch\":{},\"threads\":{},\"sub\":{},\"secs\":{:.6},\"secs_per_access\":{:.6},\"online_bytes_sent\":{:?},\"rounds\":{},\"dealer_bytes\":{:?}}}",
+                            a.dealer_free, a.op, n, a.w, b, th, a.sub, t, t / b as f64, sent, rounds, dealer
                         );
                         println!("{row}");
                         rows.push(row);
