@@ -131,10 +131,11 @@ structure Statement where
   challenge : List UInt8
   /-- The expected origin, as code points. -/
   origin : List Nat
-  storedSignCount : Nat
+  /-- The counter stored for the credential: a 32-bit number, as the authenticator's (§6.1). -/
+  storedSignCount : UInt32
   requireUV : Bool
   /-- `SHA-256(credentialPublicKey ‖ blind)`, stored by the RP at registration. -/
-  keyCommitment : List UInt8
+  keyCommitment : Vector UInt8 32
 
 structure Assertion where
   authData : List UInt8
@@ -157,9 +158,9 @@ def verifies (st : Statement) (a : Assertion) : Bool :=
   hasFlag a.authData flagUP &&
   (!st.requireUV || hasFlag a.authData flagUV) &&
   (!hasFlag a.authData flagBS || hasFlag a.authData flagBE) &&
-  counterOk (signCount a.authData) st.storedSignCount &&
+  counterOk (signCount a.authData) st.storedSignCount.toNat &&
   a.blind.length == 32 &&
-  sha256 (a.credentialPublicKey ++ a.blind) == st.keyCommitment &&
+  sha256 (a.credentialPublicKey ++ a.blind) == st.keyCommitment.toList &&
   match es256Key a.credentialPublicKey with
   | some q => ecdsaP256Verify q (beNat (sha256 (signedMessage a))) a.sigR a.sigS
   | none => false
@@ -176,9 +177,9 @@ def checks (st : Statement) (a : Assertion) : List (String × Bool) :=
     ("userPresent", hasFlag a.authData flagUP),
     ("userVerified", !st.requireUV || hasFlag a.authData flagUV),
     ("backupState", !hasFlag a.authData flagBS || hasFlag a.authData flagBE),
-    ("signCount", counterOk (signCount a.authData) st.storedSignCount),
+    ("signCount", counterOk (signCount a.authData) st.storedSignCount.toNat),
     ("blindLength", a.blind.length == 32),
-    ("keyCommitment", sha256 (a.credentialPublicKey ++ a.blind) == st.keyCommitment),
+    ("keyCommitment", sha256 (a.credentialPublicKey ++ a.blind) == st.keyCommitment.toList),
     ("signature", match es256Key a.credentialPublicKey with
       | some q => ecdsaP256Verify q (beNat (sha256 (signedMessage a))) a.sigR a.sigS
       | none => false) ]

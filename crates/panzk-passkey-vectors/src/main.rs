@@ -383,7 +383,7 @@ fn lean(v: &[Vector]) -> String {
         let _ = writeln!(out, "  origin := codePoints (ascii {})", lean_string(&st.origin));
         let _ = writeln!(out, "  storedSignCount := {}", st.stored_sign_count);
         let _ = writeln!(out, "  requireUV := {}", st.require_uv);
-        let _ = writeln!(out, "  keyCommitment := {}\n", lean_bytes(&st.key_commitment));
+        let _ = writeln!(out, "  keyCommitment := #v{}\n", lean_bytes(&st.key_commitment));
         let _ = writeln!(out, "def {name}_a : Assertion where");
         let _ = writeln!(out, "  authData := {}", lean_bytes(&a.authenticator_data));
         let _ = writeln!(out, "  clientDataJSON := {}", lean_bytes(&a.client_data_json));
