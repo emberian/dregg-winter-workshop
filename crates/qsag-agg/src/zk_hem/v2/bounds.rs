@@ -49,13 +49,19 @@ pub const V2_STAGE_LIST_CAP: u128 = 16_384;
 /// * word list: the Johnson list at the top threshold and degree (`check_entry_list`);
 /// * fold rounds: the certificate proves at most `2^-266 |F|^2` exceptional pairs per level
 ///   (`check_fold_levels`), charged as a list of `2^54` (`2^-265.998`).
-fn rate_half_certified_stage(st: &mut StageBound, a: u128) {
+fn rate_half_certified_stage(st: &mut StageBound) {
+    let a = st.agreement;
     let s = st.step_vars as u32;
     let pts = st.fibers << s;
     let top_agree = (a - 2) * (1u128 << s) + 2;
     let top_deg = (st.fibers / 2 + 3) * (1u128 << s) - 1;
     st.query_bits = query_bits(st.fibers, a - 1, st.queries.min(st.fibers as usize));
-    st.word_list = johnson_list(pts, top_agree, top_deg).unwrap_or(u128::MAX);
+    // `entryOk` needs `d + 1 <= a`; anything else is refused by the word-list cap.
+    st.word_list = if top_agree > top_deg {
+        johnson_list(pts, top_agree, top_deg).unwrap_or(u128::MAX)
+    } else {
+        u128::MAX
+    };
     st.list = 1 << 54;
     st.fold_bits = FIELD_MILLIBITS - log2_hi(st.list);
 }
@@ -558,8 +564,8 @@ pub fn report_with_lookup(
             };
             let mut st =
                 stage_bound_v2(spec.blowup, spec.step_vars, spec.num_queries, rem, pinned)?;
-            if let Some(a) = pinned {
-                rate_half_certified_stage(&mut st, a);
+            if pinned.is_some() {
+                rate_half_certified_stage(&mut st);
             }
             Some(st)
         })
