@@ -12,6 +12,8 @@ pub trait Channels {
     /// Send the words to (i+2)%3 and receive the same number from (i+1)%3.
     /// Implementations must support simultaneous send/receive and propagate abort.
     fn rotate(&mut self, send: &[u64], recv: &mut [u64]) -> io::Result<()>;
+    /// Send the words to (i+1)%3 and receive the same number from (i+2)%3.
+    fn rotate_back(&mut self, send: &[u64], recv: &mut [u64]) -> io::Result<()>;
     /// Consistent broadcast of PUBLIC data, returned in authenticated party order.
     fn broadcast(&mut self, words: &[u64]) -> io::Result<[Vec<u64>; 3]>;
 }
@@ -22,6 +24,18 @@ pub struct Role<L> {
     tapes: [XofRng; 2],
     failed: bool,
     gates: u64,
+    /// Chain over the components received in completions, and over the own component.
+    views: (crate::Digest, crate::Digest),
+}
+
+/// `H(chain || words)`: one link of a view chain.
+pub(crate) fn chain(prev: &crate::Digest, words: impl Iterator<Item = u64>) -> crate::Digest {
+    let mut data = b"dark-coord/view/v1".to_vec();
+    data.extend(prev);
+    for w in words {
+        data.extend(w.to_le_bytes());
+    }
+    dsig_field::keccak::hash_leaf(&data)
 }
 
 pub(crate) trait Physical: Circuit<W = Shares<u64>> {
@@ -32,27 +46,83 @@ pub(crate) trait Physical: Circuit<W = Shares<u64>> {
     ) -> [Shares<u64>; N] {
         array::from_fn(|i| self.and(a[i], b[i]))
     }
-    fn reveal(&mut self, w: Shares<u64>) -> u64;
-    fn reveal_vec(&mut self, ws: &[Shares<u64>]) -> Vec<u64> {
-        ws.iter().map(|&w| self.reveal(w)).collect()
+    /// Semi-honest word `AND`s of two equal-length vectors, in one round.
+    fn and_vec(&mut self, a: &[Shares<u64>], b: &[Shares<u64>]) -> Vec<Shares<u64>>;
+    /// A uniformly random shared word that no single party knows.
+    fn coin_word(&mut self) -> Shares<u64>;
+    /// Fill in the component this party lacks (`(i+2)%3`, sent by `(i+1)%3`), and extend the
+    /// two view chains: the received components, and this party's own component `i`, which
+    /// `(i+2)%3` also holds and [`Physical::compare_views`] checks it against.
+    fn complete(&mut self, ws: &[Shares<u64>]) -> Vec<Shares<u64>>;
+    /// Every party compares its chain of received components with the chain the other holder
+    /// of those components kept over them, and all agree that every comparison passed. With at
+    /// most one deviating party, each component was received from or hashed by an honest
+    /// holder, so a forwarded value that differs from the shared one fails this check.
+    fn compare_views(&mut self) -> Result<(), Error>;
+    fn reveal(&mut self, w: Shares<u64>) -> Result<u64, Error> {
+        Ok(self.reveal_vec(&[w])?[0])
     }
+    fn reveal_vec(&mut self, ws: &[Shares<u64>]) -> Result<Vec<u64>, Error>;
     fn coin_fp(&mut self) -> Shares<Fp>;
     fn mul_fp_vec(&mut self, a: &[Shares<Fp>], b: &[Shares<Fp>]) -> Vec<Shares<Fp>>;
-    fn reveal_fp_vec(&mut self, xs: &[Shares<Fp>]) -> Vec<Fp>;
+    fn reveal_fp_vec(&mut self, xs: &[Shares<Fp>]) -> Result<Vec<Fp>, Error>;
     fn count(&self) -> u64;
     fn status(&self) -> Result<(), Error>;
 }
 impl Physical for Replicated {
-    fn reveal(&mut self, w: Shares<u64>) -> u64 {
-        open(w)
+    fn and_vec(&mut self, a: &[Shares<u64>], b: &[Shares<u64>]) -> Vec<Shares<u64>> {
+        assert_eq!(a.len(), b.len());
+        a.iter().zip(b).map(|(&x, &y)| self.and(x, y)).collect()
+    }
+    fn coin_word(&mut self) -> Shares<u64> {
+        self.random()
+    }
+    fn complete(&mut self, ws: &[Shares<u64>]) -> Vec<Shares<u64>> {
+        let index = self.opens;
+        self.opens += 1;
+        // Party `i` receives component `(i+2)%3` from `(i+1)%3`.
+        #[allow(unused_mut)]
+        let mut received: [Vec<u64>; 3] = array::from_fn(|i| ws.iter().map(|w| w.0[(i + 2) % 3]).collect());
+        #[cfg(test)]
+        if let Some(crate::circuit::Deviation::Open { index: k, party, delta }) = self.deviation
+            && k == index
+        {
+            for v in &mut received[(party + 2) % 3] {
+                *v ^= delta;
+            }
+        }
+        let _ = index;
+        for i in 0..3 {
+            let (recv, own) = &mut self.views[i];
+            *recv = chain(recv, received[i].iter().copied());
+            *own = chain(own, ws.iter().map(|w| w.0[i]));
+        }
+        // The simulation continues with party 0's view.
+        ws.iter()
+            .zip(&received[0])
+            .map(|(w, &third)| Shares([w.0[0], w.0[1], third]))
+            .collect()
+    }
+    fn compare_views(&mut self) -> Result<(), Error> {
+        if (0..3).all(|i| self.views[i].0 == self.views[(i + 2) % 3].1) {
+            Ok(())
+        } else {
+            Err(Error::Deviation)
+        }
+    }
+    fn reveal_vec(&mut self, ws: &[Shares<u64>]) -> Result<Vec<u64>, Error> {
+        Ok(ws.iter().map(|&w| open(w)).collect())
     }
     fn coin_fp(&mut self) -> Shares<Fp> {
         Shares(array::from_fn(|i| self.tapes[i].fp()))
     }
     fn mul_fp_vec(&mut self, a: &[Shares<Fp>], b: &[Shares<Fp>]) -> Vec<Shares<Fp>> {
         assert_eq!(a.len(), b.len());
+        let first = self.gates;
         self.gates += a.len() as u64;
-        a.iter()
+        #[allow(unused_mut)]
+        let mut out: Vec<Shares<Fp>> = a
+            .iter()
             .zip(b)
             .map(|(x, y)| {
                 let r: [Fp; 3] = array::from_fn(|i| self.tapes[i].fp());
@@ -61,10 +131,20 @@ impl Physical for Replicated {
                     x.0[i] * (y.0[i] + y.0[j]) + x.0[j] * y.0[i] + (r[i] - r[j])
                 }))
             })
-            .collect()
+            .collect();
+        #[cfg(test)]
+        if let Some(
+            crate::circuit::Deviation::Fp { index, party, delta } | crate::circuit::Deviation::Mul { index, party, delta },
+        ) = self.deviation
+            && (first..self.gates).contains(&index)
+        {
+            out[(index - first) as usize].0[party] += Fp::new(delta);
+        }
+        let _ = first;
+        out
     }
-    fn reveal_fp_vec(&mut self, xs: &[Shares<Fp>]) -> Vec<Fp> {
-        xs.iter().map(|w| w.0[0] + w.0[1] + w.0[2]).collect()
+    fn reveal_fp_vec(&mut self, xs: &[Shares<Fp>]) -> Result<Vec<Fp>, Error> {
+        Ok(xs.iter().map(|w| w.0[0] + w.0[1] + w.0[2]).collect())
     }
     fn count(&self) -> u64 {
         self.gates
@@ -95,14 +175,8 @@ impl<L: Channels> Role<L> {
             tapes,
             failed: false,
             gates: 0,
+            views: ([0; 50], [0; 50]),
         })
-    }
-    fn rotate_one(&mut self, x: u64) -> u64 {
-        let mut y = [0];
-        if !self.failed && self.links.rotate(&[x], &mut y).is_err() {
-            self.failed = true;
-        }
-        y[0]
     }
     pub(crate) fn public_words(&mut self, v: &[u64]) -> Result<[Vec<u64>; 3], Error> {
         self.status()?;
@@ -146,6 +220,69 @@ impl<L: Channels> Circuit for Role<L> {
     }
 }
 impl<L: Channels> Physical for Role<L> {
+    fn and_vec(&mut self, a: &[Shares<u64>], b: &[Shares<u64>]) -> Vec<Shares<u64>> {
+        assert_eq!(a.len(), b.len());
+        let i = self.index;
+        let j = (i + 1) % 3;
+        self.gates += a.len() as u64;
+        let send: Vec<u64> = a
+            .iter()
+            .zip(b)
+            .map(|(x, y)| {
+                (x.0[i] & (y.0[i] ^ y.0[j])) ^ (x.0[j] & y.0[i]) ^ self.tapes[0].next_u64() ^ self.tapes[1].next_u64()
+            })
+            .collect();
+        let mut recv = vec![0; a.len()];
+        if !self.failed && !a.is_empty() && self.links.rotate(&send, &mut recv).is_err() {
+            self.failed = true;
+        }
+        send.into_iter()
+            .zip(recv)
+            .map(|(s, r)| {
+                let mut w = Shares::default();
+                w.0[i] = s;
+                w.0[j] = r;
+                w
+            })
+            .collect()
+    }
+    fn coin_word(&mut self) -> Shares<u64> {
+        let mut w = Shares::default();
+        w.0[self.index] = self.tapes[0].next_u64();
+        w.0[(self.index + 1) % 3] = self.tapes[1].next_u64();
+        w
+    }
+    fn complete(&mut self, ws: &[Shares<u64>]) -> Vec<Shares<u64>> {
+        let i = self.index;
+        let (j, k) = ((i + 1) % 3, (i + 2) % 3);
+        let send: Vec<u64> = ws.iter().map(|w| w.0[j]).collect();
+        let mut recv = vec![0; ws.len()];
+        if !self.failed && !ws.is_empty() && self.links.rotate(&send, &mut recv).is_err() {
+            self.failed = true;
+        }
+        self.views.0 = chain(&self.views.0, recv.iter().copied());
+        self.views.1 = chain(&self.views.1, ws.iter().map(|w| w.0[i]));
+        ws.iter()
+            .zip(recv)
+            .map(|(w, third)| {
+                let mut out = *w;
+                out.0[k] = third;
+                out
+            })
+            .collect()
+    }
+    fn compare_views(&mut self) -> Result<(), Error> {
+        self.status()?;
+        let own = crate::proof::to_words(&self.views.1);
+        let mut theirs = [0; 7];
+        self.links.rotate_back(&own, &mut theirs).map_err(|_| Error::Channel)?;
+        let ok = u64::from(crate::proof::to_words(&self.views.0) == theirs);
+        if self.public_words(&[ok])?.iter().all(|v| v == &[1]) {
+            Ok(())
+        } else {
+            Err(Error::Deviation)
+        }
+    }
     fn products<const N: usize>(
         &mut self,
         a: [Shares<u64>; N],
@@ -171,22 +308,19 @@ impl<L: Channels> Physical for Role<L> {
             w
         })
     }
-    fn reveal(&mut self, w: Shares<u64>) -> u64 {
-        let local = w.0[self.index];
-        let peer = w.0[(self.index + 1) % 3];
-        local ^ peer ^ self.rotate_one(peer)
-    }
-    fn reveal_vec(&mut self, ws: &[Shares<u64>]) -> Vec<u64> {
+    fn reveal_vec(&mut self, ws: &[Shares<u64>]) -> Result<Vec<u64>, Error> {
         let j = (self.index + 1) % 3;
         let send: Vec<u64> = ws.iter().map(|w| w.0[j]).collect();
         let mut recv = vec![0u64; ws.len()];
         if !self.failed && !ws.is_empty() && self.links.rotate(&send, &mut recv).is_err() {
             self.failed = true;
         }
-        ws.iter()
+        self.status()?;
+        Ok(ws
+            .iter()
             .zip(recv)
             .map(|(w, third)| w.0[self.index] ^ w.0[j] ^ third)
-            .collect()
+            .collect())
     }
     fn coin_fp(&mut self) -> Shares<Fp> {
         let mut w = Shares::default();
@@ -221,17 +355,19 @@ impl<L: Channels> Physical for Role<L> {
             })
             .collect()
     }
-    fn reveal_fp_vec(&mut self, xs: &[Shares<Fp>]) -> Vec<Fp> {
+    fn reveal_fp_vec(&mut self, xs: &[Shares<Fp>]) -> Result<Vec<Fp>, Error> {
         let j = (self.index + 1) % 3;
         let send: Vec<u64> = xs.iter().map(|w| w.0[j].value()).collect();
         let mut recv = vec![0u64; xs.len()];
         if !self.failed && !xs.is_empty() && self.links.rotate(&send, &mut recv).is_err() {
             self.failed = true;
         }
-        xs.iter()
+        self.status()?;
+        Ok(xs
+            .iter()
             .zip(recv)
             .map(|(w, third)| w.0[self.index] + w.0[j] + Fp::new(third % P))
-            .collect()
+            .collect())
     }
     fn count(&self) -> u64 {
         self.gates
@@ -303,6 +439,9 @@ impl UnixRing {
 impl Channels for UnixRing {
     fn rotate(&mut self, src: &[u64], dst: &mut [u64]) -> io::Result<()> {
         UnixRing::exchange(&mut self.previous, &mut self.next, src, dst)
+    }
+    fn rotate_back(&mut self, src: &[u64], dst: &mut [u64]) -> io::Result<()> {
+        UnixRing::exchange(&mut self.next, &mut self.previous, src, dst)
     }
     fn broadcast(&mut self, src: &[u64]) -> io::Result<[Vec<u64>; 3]> {
         use dsig_field::keccak::{DOMAIN_TRANSCRIPT, Sponge};

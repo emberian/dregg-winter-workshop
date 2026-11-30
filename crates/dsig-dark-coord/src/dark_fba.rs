@@ -1,6 +1,7 @@
 //! Single-good, bounded integer auction. Tick and volume follow ties-low
 //! maximum volume. Allocation maximizes surplus and ranks marginal orders by
 //! frozen slot. The canonical LP price is private and may differ from the tick.
+use crate::active::Checked;
 use crate::circuit::{Bits, Circuit, Clear, Replicated, Shares, share_word};
 use crate::committee::{Channels, Physical, Role};
 use crate::poseidon2;
@@ -214,8 +215,7 @@ type FpW = Shares<Fp>;
 /// the admission root is fixed. Every role derives the same rows.
 fn sketch_rows<C: Physical>(c: &mut C, root: &Digest) -> Result<[[Fp; CELLS]; SKETCHES], Error> {
     let coins: Vec<FpW> = (0..4).map(|_| c.coin_fp()).collect();
-    let opened = c.reveal_fp_vec(&coins);
-    c.status()?;
+    let opened = c.reveal_fp_vec(&coins)?;
     let mut data = b"dark-fba/one-hot-sketch/v1".to_vec();
     data.extend(root);
     for v in opened {
@@ -255,8 +255,7 @@ fn one_hot_sketches_vanish<C: Physical>(
     let errs: Vec<FpW> = prods.chunks_exact(2).map(|p| poseidon2::sub_fp(p[0], p[1])).collect();
     let masks: Vec<FpW> = errs.iter().map(|_| c.coin_fp()).collect();
     let masked = c.mul_fp_vec(&errs, &masks);
-    let opened = c.reveal_fp_vec(&masked);
-    c.status()?;
+    let opened = c.reveal_fp_vec(&masked)?;
     Ok(opened.into_iter().all(|v| v == Fp::ZERO))
 }
 
@@ -309,6 +308,18 @@ pub fn evaluate(
     evaluate_inner(epoch, parties.map(Some), &mut Replicated::new(rng), Admit::Full)
 }
 
+/// [`evaluate`] with every multiplication verified before any opening, so a custodian that
+/// deviates in a message makes the evaluation fail with [`Error::Deviation`] before anything is
+/// revealed ([`crate::active`]). [`evaluate_role`] always runs this way.
+pub fn evaluate_active(
+    epoch: Epoch,
+    parties: [&Custodian; 3],
+    rng: &mut XofRng,
+) -> Result<Candidate, Error> {
+    let mut engine = Replicated::new(rng);
+    evaluate_inner(epoch, parties.map(Some), &mut Checked::new(&mut engine), Admit::Full)
+}
+
 pub fn evaluate_role<L: Channels>(
     epoch: Epoch,
     own: &Custodian,
@@ -325,7 +336,7 @@ pub fn evaluate_role<L: Channels>(
     domain.extend(proof::to_words(&own.root));
     domain.extend(proof::to_words(&adjacent.root));
     role.agree(&domain)?;
-    evaluate_inner(epoch, views, role, Admit::Full)
+    evaluate_inner(epoch, views, &mut Checked::new(role), Admit::Full)
 }
 
 /// Which admission checks run. Only [`Admit::Full`] is reachable outside the tests; the
@@ -407,13 +418,13 @@ fn evaluate_inner<C: Physical>(
         });
         sketches.push((moment(parts, |_| Fp::ONE), sketch));
     }
-    let seals_ok = poseidon2::check_seals_mpc(c, WORDS, &seal_items);
+    let seals_ok = poseidon2::check_seals_mpc(c, WORDS, &seal_items)?;
     let valid = c.eq(bad, W::default());
     #[cfg(test)]
     if admit == Admit::WithoutSketch {
         sketches.clear();
     }
-    if !seals_ok || c.reveal(valid) != 1 || !one_hot_sketches_vanish(c, &sketches)? {
+    if !seals_ok || c.reveal(valid)? != 1 || !one_hot_sketches_vanish(c, &sketches)? {
         return Err(Error::Admission);
     }
     let admission_gates = c.count() - start;
@@ -465,7 +476,7 @@ fn evaluate_inner<C: Physical>(
         rows.push((row, buy, at, full));
     }
     let mut witness = vec![dual];
-    let mut notes = Vec::with_capacity(n);
+    let mut notes_sh = Vec::with_capacity(n);
     for (row, buy, at, full) in rows {
         let qty = decoded(row[0]).0;
         let rem = c.select(buy, left[1], left[0]);
@@ -480,13 +491,17 @@ fn evaluate_inner<C: Physical>(
             *rem = c.sub(*rem, x);
         }
         let fill = c.add(full, marginal);
-        notes.push(c.reveal(row[1].xor(row[0].shl(16)).xor(fill)));
+        notes_sh.push(row[1].xor(row[0].shl(16)).xor(fill));
         witness.extend(row);
         witness.push(fill);
     }
+    notes_sh.extend([price, volume]);
+    let mut notes = c.reveal_vec(&notes_sh)?;
+    let (price, volume) = (notes[n], notes[n + 1]);
+    notes.truncate(n);
     let out = Outcome {
-        tick: u8::try_from(c.reveal(price)).map_err(|_| Error::Admission)?,
-        volume: c.reveal(volume),
+        tick: u8::try_from(price).map_err(|_| Error::Admission)?,
+        volume,
     };
     c.status()?;
     Ok(Candidate {
@@ -1164,6 +1179,42 @@ mod tests {
         for cells in [vec![(0, one), (1, one)], vec![(3, one), (90, -one)], vec![(0, one), (64, one), (127, one)]] {
             let s = slot(&cells, &mut rng);
             assert!(!one_hot_sketches_vanish(&mut c, &[s]).unwrap(), "{cells:?}");
+        }
+    }
+    /// Tooth of the active evaluation on the auction: one custodian flips one bit of its message
+    /// in one `AND` of the crossing. The semi-honest evaluation opens a wrong clearing without
+    /// noticing; the active one, honest otherwise, opens the honest clearing and refuses the
+    /// deviation at each of a spread of multiplications across its whole run.
+    #[test]
+    fn one_deviating_custodian_is_caught_in_the_auction() {
+        use crate::circuit::Deviation;
+        let mut rng = XofRng::from_seed([71; 32]);
+        let (_, _, ps) = fixture(&[(true, 10, 2), (false, 2, 1), (false, 0, 0)], &mut rng);
+        let honest = evaluate([7, 9], ps.each_ref(), &mut rng).unwrap();
+        let run = |deviation: Option<Deviation>, active: bool, rng: &mut XofRng| {
+            let mut engine = Replicated::new(rng);
+            engine.deviation = deviation;
+            let out = if active {
+                evaluate_inner([7, 9], ps.each_ref().map(Some), &mut Checked::new(&mut engine), Admit::Full)
+            } else {
+                evaluate_inner([7, 9], ps.each_ref().map(Some), &mut engine, Admit::Full)
+            };
+            (out.map(|c| c.public.outcome), engine.gates)
+        };
+        let (active, total) = run(None, true, &mut rng);
+        assert_eq!(active, Ok(honest.public.outcome));
+        let start = honest.admission_and_gates;
+        let wrong = (start..start + honest.crossing_and_gates)
+            .find(|&index| {
+                let d = Deviation::And { index, party: 1, delta: 1 };
+                matches!(run(Some(d), false, &mut rng).0, Ok(o) if o != honest.public.outcome)
+            })
+            .expect("some crossing gate changes the clearing");
+        assert!(run(Some(Deviation::And { index: wrong, party: 1, delta: 1 }), true, &mut rng).0 == Err(Error::Deviation));
+        for k in 0..12 {
+            let index = total * k / 12;
+            let d = Deviation::Mul { index, party: (k % 3) as usize, delta: 1 << (k % 61) };
+            assert_eq!(run(Some(d), true, &mut rng).0, Err(Error::Deviation), "multiplication {index}");
         }
     }
     #[test]

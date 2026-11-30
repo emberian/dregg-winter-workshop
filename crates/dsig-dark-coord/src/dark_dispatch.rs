@@ -703,7 +703,7 @@ fn balance_witness(
         bad = c.or(bad, v.xor(matching));
     }
     let consistent = c.eq(bad, Shares::default());
-    if c.reveal(consistent) != 1 {
+    if c.reveal(consistent)? != 1 {
         return Err(Error::Share);
     }
     let x: Vec<_> = (0..locals.len())

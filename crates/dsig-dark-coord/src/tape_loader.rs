@@ -406,7 +406,7 @@ impl<W: PinnedWitness> Relation for Pinned<'_, W> {
             return Err(Error::Shape);
         }
         let words = self.0.base(c, input)?;
-        Ok(poseidon2::to_fp_vec(c, &words))
+        poseidon2::to_fp_vec(c, &words)
     }
 }
 
@@ -743,7 +743,7 @@ impl<W: PinnedBatch> Relation for PinnedFba<'_, W> {
             return Err(Error::Shape);
         }
         let words = self.0.base(c, input)?;
-        Ok(poseidon2::to_fp_vec(c, &words))
+        poseidon2::to_fp_vec(c, &words)
     }
 }
 
@@ -910,7 +910,7 @@ impl Relation for ProvedClearingRelation<'_> {
             self.clear_volume,
             input,
         );
-        Ok(poseidon2::to_fp_vec(c, &words))
+        poseidon2::to_fp_vec(c, &words)
     }
 
     fn public_wire_claims(&self) -> Vec<(u32, Fp)> {

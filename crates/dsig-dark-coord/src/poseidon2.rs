@@ -226,7 +226,7 @@ pub(crate) fn add_pub_fp(mut a: crate::circuit::Shares<Fp>, k: Fp) -> crate::cir
 pub(crate) fn to_fp_vec(
     c: &mut impl crate::committee::Physical,
     xs: &[crate::circuit::Shares<u64>],
-) -> Vec<crate::circuit::Shares<Fp>> {
+) -> Result<Vec<crate::circuit::Shares<Fp>>, crate::Error> {
     use crate::circuit::{Bits, Shares};
     use dsig_field::fp::P;
     let masks: Vec<Shares<Fp>> = (0..xs.len()).map(|_| c.coin_fp()).collect();
@@ -247,12 +247,12 @@ pub(crate) fn to_fp_vec(
             s
         })
         .collect();
-    let opened = c.reveal_vec(&masked_u64);
-    opened
+    let opened = c.reveal_vec(&masked_u64)?;
+    Ok(opened
         .into_iter()
         .zip(masks)
         .map(|(m, r)| Shares([Fp::new(m % P) - r.0[0], -r.0[1], -r.0[2]]))
-        .collect()
+        .collect())
 }
 
 fn mat_external_sh(s: &mut [crate::circuit::Shares<Fp>; WIDTH]) {
@@ -340,12 +340,12 @@ pub(crate) fn check_seals_mpc(
     c: &mut impl crate::committee::Physical,
     body_len: usize,
     items: &[SealItem],
-) -> bool {
+) -> Result<bool, crate::Error> {
     use crate::circuit::Bits;
     let mut targets = Vec::with_capacity(items.len());
     for (_, _, d) in items {
         let Some(limbs) = unpack_digest(d) else {
-            return false;
+            return Ok(false);
         };
         targets.push(limbs);
     }
@@ -357,7 +357,7 @@ pub(crate) fn check_seals_mpc(
             flat_u32.push(w.shr(32));
         }
     }
-    let flat_fp = to_fp_vec(c, &flat_u32);
+    let flat_fp = to_fp_vec(c, &flat_u32)?;
     let mut states: Vec<[crate::circuit::Shares<Fp>; WIDTH]> = items
         .iter()
         .map(|(hdr, _, _)| {
@@ -389,7 +389,7 @@ pub(crate) fn check_seals_mpc(
         }
     }
     let masked = c.mul_fp_vec(&diffs, &rands);
-    c.reveal_fp_vec(&masked).into_iter().all(|v| v == Fp::ZERO)
+    Ok(c.reveal_fp_vec(&masked)?.into_iter().all(|v| v == Fp::ZERO))
 }
 
 #[cfg(test)]
