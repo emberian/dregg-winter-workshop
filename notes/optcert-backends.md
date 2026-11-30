@@ -233,6 +233,9 @@ is queued.
 | 50 | 7 | 87–93 | 5–12 | 0.9 / 0.2–0.3 | 16–22 | 150–177 | 16 |
 | 300 | 3 | 510–532 | 12–19 | 222–290 / 42–47 | 1100–1360 | 971–991 | 64–128 |
 
+After b3c2852 (sparse Dixon residual and integer verification) the exact step on the same box
+is 10–14 ms at 50 buses (seeds 0–1) and 665–788 ms at 300 (seeds 0–1), 1.5–1.7× less.
+
 The warm counts agree with the HiGHS probe's 4–15 and 8–15 on the earlier instances. Warm start
 cuts float time 4–6×, but the exact step (two Dixon solves of the basis, mod the dsig field
 prime, then rational reconstruction) is 98% of a warm solve at both sizes. Speeding up the
