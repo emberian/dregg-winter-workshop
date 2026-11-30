@@ -1026,7 +1026,7 @@ theorem pullSourcesEntries_eq : ∀ ss : List EmitPullSource,
       unfold findTable at ht
       rw [ht]
       rfl
-    simp only [pullSourcesEntries, e1,
+    simp only [pullSourcesEntries_cons, e1,
       pullSourcesEntries_eq ss (fun x hx => h x (List.mem_cons_of_mem _ hx)), pullEntries,
       List.flatMap_cons]
 

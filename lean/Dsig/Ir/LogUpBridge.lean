@@ -185,7 +185,8 @@ theorem pullSourcesEntries_one {d : CanonicalDescriptor} {pub : PublicAssign d} 
     pullSourcesEntries d pub w p.sources = some ((List.range (1 <<< src.logRows)).map fun r =>
       let env := evalEmitColAt pub w src r
       (evalEmitExpr env p.selector, evalEmitTuple env p.sourceTuple)) := by
-  simp only [EmitLogUpPull.sources, hOne, pullSourcesEntries, pullSourceEntries, hSrc,
+  simp only [EmitLogUpPull.sources, hOne, pullSourcesEntries_cons, pullSourcesEntries_nil,
+    pullSourceEntries, hSrc,
     Option.map_some, List.append_nil]
 
 /-- **`logupPullSat` of a one-source pull** is the balance of its one source table against its
@@ -214,7 +215,7 @@ theorem pullSourcesEntries_congr {d d' : CanonicalDescriptor} {pub w : TableAssi
   | [], _ => rfl
   | s :: ss, h => by
     have ih := pullSourcesEntries_congr (pub := pub) (w := w) ss (fun x hx => h x (List.mem_cons_of_mem _ hx))
-    simp only [pullSourcesEntries, pullSourceEntries, h s List.mem_cons_self, ih]
+    simp only [pullSourcesEntries_cons, pullSourceEntries, h s List.mem_cons_self, ih]
     rfl
 
 /-- **`logupPullSat` reads the descriptor only through the tables of the pull's terms.** -/
@@ -243,7 +244,7 @@ theorem pullSourcesEntries_length {d : CanonicalDescriptor} {pub : PublicAssign 
     pullSourcesEntries d pub w ss = some es → es.length = (ss.map (pullSourceRowCount d)).sum
   | [], es, h => by cases h; rfl
   | s :: ss, es, h => by
-    simp only [pullSourcesEntries] at h
+    rw [pullSourcesEntries_cons] at h
     cases he : pullSourceEntries d pub w s <;> cases hes : pullSourcesEntries d pub w ss <;>
       rw [he, hes] at h <;> cases h
     rename_i e es'
@@ -262,7 +263,7 @@ theorem pullSourcesEntries_mem {d : CanonicalDescriptor} {pub : PublicAssign d}
         evalEmitTuple (evalEmitColAt pub w src r) s.tuple) ∈ es
   | [], _, _, _, hs, _, _, _, _ => by cases hs
   | s :: ss, es, h, s', hs', src, hSrc, r, hr => by
-    simp only [pullSourcesEntries] at h
+    rw [pullSourcesEntries_cons] at h
     cases he : pullSourceEntries d pub w s <;> cases hes : pullSourcesEntries d pub w ss <;>
       rw [he, hes] at h <;> cases h
     rename_i e es'

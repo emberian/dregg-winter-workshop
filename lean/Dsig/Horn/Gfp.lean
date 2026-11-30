@@ -86,8 +86,7 @@ end
 goal in a post-fixpoint of `c.prog` over the public EDB. -/
 theorem gfpDescriptor_sound (c : DatalogCircuit) (hwf : c.wf = true) (pub w : TableAssignment)
     (h : Sat (gfpDescriptor c) pub w) : GfpDerives c.prog (edbFacts c pub) (goalFact c pub) := by
-  have hgp : SatGP (D c) pub w := ⟨h.1, fun p hp =>
-    (logupPullSat_congr_tables (d := gfpDescriptor c) (fun _ _ => rfl) rfl).trans (h.2.1 p hp)⟩
+  have hgp : SatGP (D c) pub w := ⟨h.1, h.2.1⟩
   obtain ⟨j, hj, hfj⟩ := goal_pull hgp
   refine ⟨rowFacts c w, rowFacts_postFixed hgp hwf, j, hj, fun h0 => goal_nz hgp ?_, hfj⟩
   have := congrArg Prod.fst hfj
