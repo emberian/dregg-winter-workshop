@@ -21,21 +21,39 @@ pub trait Channels {
 pub struct Role<L> {
     pub(crate) index: usize,
     links: L,
-    tapes: [XofRng; 2],
+    tapes: [crate::circuit::Tape; 2],
     failed: bool,
     gates: u64,
     /// Chain over the components received in completions, and over the own component.
-    views: (crate::Digest, crate::Digest),
+    views: (Chain, Chain),
 }
 
-/// `H(chain || words)`: one link of a view chain.
-pub(crate) fn chain(prev: &crate::Digest, words: impl Iterator<Item = u64>) -> crate::Digest {
-    let mut data = b"dark-coord/view/v1".to_vec();
-    data.extend(prev);
-    for w in words {
-        data.extend(w.to_le_bytes());
+/// A running hash over a sequence of words (one view chain), compared as a 32-byte digest.
+#[derive(Clone)]
+pub(crate) struct Chain(blake3::Hasher);
+impl Default for Chain {
+    fn default() -> Self {
+        Self(blake3::Hasher::new_derive_key("dsig-dark-coord view chain v1"))
     }
-    dsig_field::keccak::hash_leaf(&data)
+}
+impl Chain {
+    pub fn extend(&mut self, words: impl Iterator<Item = u64>) {
+        let mut buf = [0u8; 16384];
+        let mut n = 0;
+        for w in words {
+            buf[n..n + 8].copy_from_slice(&w.to_le_bytes());
+            n += 8;
+            if n == buf.len() {
+                self.0.update(&buf);
+                n = 0;
+            }
+        }
+        self.0.update(&buf[..n]);
+    }
+    pub fn digest(&self) -> [u64; 4] {
+        let d = self.0.finalize();
+        array::from_fn(|i| u64::from_le_bytes(d.as_bytes()[8 * i..8 * i + 8].try_into().expect("8 bytes")))
+    }
 }
 
 pub(crate) trait Physical: Circuit<W = Shares<u64>> {
@@ -96,8 +114,8 @@ impl Physical for Replicated {
         let _ = index;
         for i in 0..3 {
             let (recv, own) = &mut self.views[i];
-            *recv = chain(recv, received[i].iter().copied());
-            *own = chain(own, ws.iter().map(|w| w.0[i]));
+            recv.extend(received[i].iter().copied());
+            own.extend(ws.iter().map(|w| w.0[i]));
         }
         // The simulation continues with party 0's view.
         ws.iter()
@@ -106,7 +124,7 @@ impl Physical for Replicated {
             .collect()
     }
     fn compare_views(&mut self) -> Result<(), Error> {
-        if (0..3).all(|i| self.views[i].0 == self.views[(i + 2) % 3].1) {
+        if (0..3).all(|i| self.views[i].0.digest() == self.views[(i + 2) % 3].1.digest()) {
             Ok(())
         } else {
             Err(Error::Deviation)
@@ -175,7 +193,7 @@ impl<L: Channels> Role<L> {
             for (chunk, w) in bytes.chunks_exact_mut(8).zip(words) {
                 chunk.copy_from_slice(&w.to_le_bytes());
             }
-            XofRng::from_seed(bytes)
+            crate::circuit::Tape::from_seed(bytes)
         });
         Ok(Self {
             index,
@@ -183,7 +201,7 @@ impl<L: Channels> Role<L> {
             tapes,
             failed: false,
             gates: 0,
-            views: ([0; 50], [0; 50]),
+            views: Default::default(),
         })
     }
     pub(crate) fn public_words(&mut self, v: &[u64]) -> Result<[Vec<u64>; 3], Error> {
@@ -268,8 +286,8 @@ impl<L: Channels> Physical for Role<L> {
         if !self.failed && !ws.is_empty() && self.links.rotate(&send, &mut recv).is_err() {
             self.failed = true;
         }
-        self.views.0 = chain(&self.views.0, recv.iter().copied());
-        self.views.1 = chain(&self.views.1, ws.iter().map(|w| w.0[i]));
+        self.views.0.extend(recv.iter().copied());
+        self.views.1.extend(ws.iter().map(|w| w.0[i]));
         ws.iter()
             .zip(recv)
             .map(|(w, third)| {
@@ -281,10 +299,10 @@ impl<L: Channels> Physical for Role<L> {
     }
     fn compare_views(&mut self) -> Result<(), Error> {
         self.status()?;
-        let own = crate::proof::to_words(&self.views.1);
-        let mut theirs = [0; 7];
+        let own = self.views.1.digest();
+        let mut theirs = [0; 4];
         self.links.rotate_back(&own, &mut theirs).map_err(|_| Error::Channel)?;
-        let ok = u64::from(crate::proof::to_words(&self.views.0) == theirs);
+        let ok = u64::from(self.views.0.digest() == theirs);
         if self.public_words(&[ok])?.iter().all(|v| v == &[1]) {
             Ok(())
         } else {
