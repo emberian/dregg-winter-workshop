@@ -42,7 +42,9 @@ use crate::proof::{
 use crate::prover::{Oracle, ProverState, Round0, Streamed, round0};
 use crate::schedule::{Config, PairSchedule, ScheduleError};
 use crate::sumcheck::{Term, add_base_pow_terms, add_ext_term, final_weighted_sum, fold_coeffs, powers_from_one, sumcheck_step};
-use crate::verifier::{bind_statement, claim_point, folded_values, folded_values_at, sample_queries};
+use crate::verifier::{
+    bind_statement, check_grinding, claim_point, find_grinding_nonce, folded_values, folded_values_at, sample_queries,
+};
 use dsig_field::poly::fold;
 use dsig_field::sumcheck::quadratic_message;
 
@@ -82,6 +84,11 @@ impl PairParams {
     /// See [`PairSchedule::new`].
     pub fn new(config: Config, d0: usize, k0: usize, g_folds: Vec<usize>) -> Result<Self, ScheduleError> {
         PairSchedule::new(config, d0, k0, g_folds).map(|schedule| Self { schedule })
+    }
+
+    /// See [`PairSchedule::with_grinding`].
+    pub fn with_grinding(config: Config, d0: usize, k0: usize, g_folds: Vec<usize>, grind: usize) -> Result<Self, ScheduleError> {
+        PairSchedule::with_grinding(config, d0, k0, g_folds, grind).map(|schedule| Self { schedule })
     }
 
     /// The shipped pair of `num_vars` variables with zero knowledge ([`crate::plans`]).
@@ -127,6 +134,9 @@ pub struct PairProof {
     /// The rounds of `G`, as in [`crate::WhirProof`].
     pub rounds: Vec<RoundProof>,
     pub final_poly: Vec<Ext5>,
+    /// With grinding: the nonce of the shared round-0 queries, then one per round of `G`; else
+    /// empty.
+    pub pow_nonces: Vec<u64>,
 }
 
 impl PairProof {
@@ -148,6 +158,7 @@ impl PairProof {
             write_round(&mut w, r);
         }
         w.exts(&self.final_poly);
+        crate::proof::write_nonces(&mut w, &self.pow_nonces);
         w.0
     }
 
@@ -170,8 +181,9 @@ impl PairProof {
         let n = r.len(1)?;
         let rounds = (0..n).map(|_| read_round(&mut r)).collect::<Result<Vec<_>, _>>()?;
         let final_poly = r.exts()?;
+        let pow_nonces = crate::proof::read_nonces(&mut r)?;
         r.finish()?;
-        Ok(Self { ood, sumcheck0, mask0, g_root, g_ood, opening0, rounds, final_poly })
+        Ok(Self { ood, sumcheck0, mask0, g_root, g_ood, opening0, rounds, final_poly, pow_nonces })
     }
 }
 
@@ -263,6 +275,10 @@ pub fn open_pair(
     let g_ood: Vec<Ext5> = omegas.iter().map(|x| horner(&coef, *x)).collect();
     t.absorb_ext(b"whir/ood", &g_ood);
     let spec0 = single.schedule.rounds[0];
+    let mut pow_nonces = Vec::new();
+    let nonce = find_grinding_nonce(t, &spec0);
+    check_grinding(t, &spec0, nonce, 0).expect("the nonce was found from this state");
+    pow_nonces.extend(nonce);
     let queries = sample_queries(t, &spec0);
     let opening0 = [Oracle::Initial(&states[0]).open(&queries), Oracle::Initial(&states[1]).open(&queries)];
     let mut shift = Vec::with_capacity(2 * queries.len());
@@ -305,6 +321,9 @@ pub fn open_pair(
             let omegas = t.challenge_exts(spec.ood_next);
             rp.next_ood = omegas.iter().map(|x| horner(&coef, *x)).collect();
             t.absorb_ext(b"whir/ood", &rp.next_ood);
+            let nonce = find_grinding_nonce(t, spec);
+            check_grinding(t, spec, nonce, j + 1).expect("the nonce was found from this state");
+            pow_nonces.extend(nonce);
             let queries = sample_queries(t, spec);
             rp.opening = Oracle::Later(streamed).open(&queries);
             let ys: Vec<Fp> = queries.iter().map(|&q| fiber_point(spec.log_domain, spec.fold_vars, q)).collect();
@@ -321,6 +340,9 @@ pub fn open_pair(
             streamed = nstream;
         } else {
             t.absorb_ext(b"whir/final", &coef);
+            let nonce = find_grinding_nonce(t, spec);
+            check_grinding(t, spec, nonce, j + 1).expect("the nonce was found from this state");
+            pow_nonces.extend(nonce);
             let queries = sample_queries(t, spec);
             rp.opening = Oracle::Later(streamed).open(&queries);
             rounds.push(rp);
@@ -338,6 +360,7 @@ pub fn open_pair(
         opening0,
         rounds,
         final_poly: coef,
+        pow_nonces,
     })
 }
 
@@ -351,7 +374,9 @@ pub fn verify_pair(
 ) -> Result<(), WhirError> {
     let ps = &params.schedule;
     let r0 = ps.single.rounds[0];
-    let canonical = PairSchedule::new(ps.config, r0.log_domain, r0.fold_vars, params.g_folds()).map_err(|_| WhirError::Shape)?;
+    let grind = r0.grind_bits;
+    let canonical =
+        PairSchedule::with_grinding(ps.config, r0.log_domain, r0.fold_vars, params.g_folds(), grind).map_err(|_| WhirError::Shape)?;
     if *ps != canonical {
         return Err(WhirError::Shape);
     }
@@ -359,7 +384,12 @@ pub fn verify_pair(
     let single = bind_pair(params, commitments, claims, t)?;
     let s = &single.schedule;
     let (m, zk, k0) = (s.vars, single.zk(), r0.fold_vars);
-    if proof.rounds.len() != ps.g_rounds.len() || proof.final_poly.len() != ps.final_dim || proof.g_ood.len() != ps.g_ood {
+    let nonces = if grind > 0 { 1 + ps.g_rounds.len() } else { 0 };
+    if proof.rounds.len() != ps.g_rounds.len()
+        || proof.final_poly.len() != ps.final_dim
+        || proof.g_ood.len() != ps.g_ood
+        || proof.pow_nonces.len() != nonces
+    {
         return Err(WhirError::Shape);
     }
 
@@ -413,6 +443,7 @@ pub fn verify_pair(
     t.absorb_digest(b"whir/root", &proof.g_root);
     let omegas = t.challenge_exts(ps.g_ood);
     t.absorb_ext(b"whir/ood", &proof.g_ood);
+    check_grinding(t, &r0, proof.pow_nonces.first().copied(), 0)?;
     let queries = sample_queries(t, &r0);
     let mut shift = Vec::with_capacity(2 * queries.len());
     for x in 0..2 {
@@ -457,6 +488,7 @@ pub fn verify_pair(
             t.absorb_digest(b"whir/root", &next_root);
             let omegas = t.challenge_exts(spec.ood_next);
             t.absorb_ext(b"whir/ood", &rp.next_ood);
+            check_grinding(t, spec, proof.pow_nonces.get(j + 1).copied(), j + 1)?;
             let queries = sample_queries(t, spec);
             let shift = folded_values_at(*spec, j + 1, false, &root, None, &rp.opening, &queries, &r, None)?;
             let gamma = t.challenge_ext();
@@ -470,6 +502,7 @@ pub fn verify_pair(
             root = next_root;
         } else {
             t.absorb_ext(b"whir/final", &proof.final_poly);
+            check_grinding(t, spec, proof.pow_nonces.get(j + 1).copied(), j + 1)?;
             let queries = sample_queries(t, spec);
             let folded = folded_values_at(*spec, j + 1, false, &root, None, &rp.opening, &queries, &r, None)?;
             for (&q, v) in queries.iter().zip(&folded) {
@@ -668,5 +701,42 @@ mod tests {
         hooks::FORGE.with(|f| f.set(false));
         assert_eq!(weak, Ok(()), "the weakened verifier accepts the forgery");
         assert!(check(&p, &c, &claims, &forged).is_err(), "the real verifier rejects it");
+    }
+
+    /// The shipped pair of `2^12` variables with 10 bits of proof of work on every query
+    /// challenge: honest proofs verify and round-trip; every changed nonce, a missing nonce
+    /// section and nonce 0 from a prover that skips the search are refused.
+    #[test]
+    fn ground_pair_verifies_and_refuses_changed_or_unground_nonces() {
+        use crate::verifier::grind_hooks::{UNCHECKED, UNGROUND};
+        let n = 12;
+        let pp = crate::plans::pair_plan(n).unwrap();
+        let cfg = Config { num_vars: n, fold: crate::schedule::DEFAULT_FOLD, regime: pp.regime, target_bits: DEFAULT_TARGET_BITS, zk: true };
+        let p = PairParams::with_grinding(cfg, pp.log_domain0, pp.k0, pp.g_folds.to_vec(), 10).unwrap();
+        let plain = PairParams::shipped(n).unwrap();
+        assert!(p.schedule.proof_bytes_max < plain.schedule.proof_bytes_max);
+        let (c, st, claims) = instance(&p, n, 9);
+        let proof = prove(&p, st, &claims);
+        assert_eq!(proof.pow_nonces.len(), 1 + p.schedule.g_rounds.len());
+        assert_eq!(check(&p, &c, &claims, &proof), Ok(()));
+        assert!(proof.to_bytes().len() <= p.schedule.proof_bytes_max);
+        assert_eq!(PairProof::from_bytes(&proof.to_bytes()).as_ref(), Ok(&proof));
+        for i in 0..proof.pow_nonces.len() {
+            let mut bad = proof.clone();
+            bad.pow_nonces[i] ^= 1;
+            assert!(check(&p, &c, &claims, &bad).is_err(), "nonce {i}");
+        }
+        let mut bad = proof.clone();
+        bad.pow_nonces.clear();
+        assert_eq!(check(&p, &c, &claims, &bad), Err(WhirError::Shape));
+
+        UNGROUND.with(|x| x.set(true));
+        UNCHECKED.with(|x| x.set(true));
+        let (c, st, claims) = instance(&p, n, 10);
+        let lazy = prove(&p, st, &claims);
+        UNGROUND.with(|x| x.set(false));
+        assert_eq!(check(&p, &c, &claims, &lazy), Ok(()), "a verifier without proof of work accepts it");
+        UNCHECKED.with(|x| x.set(false));
+        assert!(matches!(check(&p, &c, &claims, &lazy), Err(WhirError::ProofOfWork { .. })));
     }
 }

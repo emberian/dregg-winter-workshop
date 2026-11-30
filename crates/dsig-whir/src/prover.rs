@@ -14,7 +14,7 @@ use crate::proof::{Commitment, Opening, RoundProof, WhirError, WhirProof};
 use crate::sumcheck::{
     add_base_pow_terms, add_ext_term, fold_coeffs, inner, powers_from_one, sumcheck_step,
 };
-use crate::verifier::{bind_statement, claim_point, sample_queries};
+use crate::verifier::{bind_statement, check_grinding, claim_point, find_grinding_nonce, sample_queries};
 use crate::zk::Blinding;
 
 /// Everything the prover keeps between [`commit`] and [`open`]. With zero knowledge, open a
@@ -373,6 +373,7 @@ pub fn open(
     let Round0 { ood, first, mut coef, mut hyp, mut w, mut sigma, .. } = round0(params, &mut state, claims, t);
 
     let mut proofs = Vec::with_capacity(rounds.len());
+    let mut pow_nonces = Vec::new();
     let mut oracle = Oracle::Initial(&state);
     let mut pending = Some(first);
     for (i, spec) in rounds.iter().enumerate() {
@@ -403,6 +404,9 @@ pub fn open(
             let omegas = t.challenge_exts(spec.ood_next);
             rp.next_ood = omegas.iter().map(|x| horner(&coef, *x)).collect();
             t.absorb_ext(b"whir/ood", &rp.next_ood);
+            let nonce = find_grinding_nonce(t, spec);
+            check_grinding(t, spec, nonce, i).expect("the nonce was found from this state");
+            pow_nonces.extend(nonce);
             let queries = sample_queries(t, spec);
             rp.opening = oracle.open(&queries);
             let ys: Vec<Fp> = queries.iter().map(|&q| fiber_point(spec.log_domain, spec.fold_vars, q)).collect();
@@ -419,13 +423,16 @@ pub fn open(
             oracle = Oracle::Later(streamed);
         } else {
             t.absorb_ext(b"whir/final", &coef);
+            let nonce = find_grinding_nonce(t, spec);
+            check_grinding(t, spec, nonce, i).expect("the nonce was found from this state");
+            pow_nonces.extend(nonce);
             let queries = sample_queries(t, spec);
             rp.opening = oracle.open(&queries);
         }
         proofs.push(rp);
     }
     debug_assert_eq!(coef.len(), s.final_dim);
-    Ok(WhirProof { ood, rounds: proofs, final_poly: coef })
+    Ok(WhirProof { ood, rounds: proofs, final_poly: coef, pow_nonces })
 }
 
 #[cfg(test)]

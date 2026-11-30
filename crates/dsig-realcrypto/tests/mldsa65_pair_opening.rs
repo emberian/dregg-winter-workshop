@@ -57,7 +57,7 @@ fn mldsa65_hiding_proof_uses_and_checks_the_pair_opening() {
     assert!(c.verify(&st, &bad).is_err(), "the stacked oracle's first round is checked");
 
     let mut bad = proof.clone();
-    bad.whir = WhirOpenings::Separate { batch: dsig_whir::WhirProof { ood: pair.ood[0].clone(), rounds: vec![], final_poly: vec![] }, psi: None };
+    bad.whir = WhirOpenings::Separate { batch: dsig_whir::WhirProof { ood: pair.ood[0].clone(), rounds: vec![], final_poly: vec![], pow_nonces: vec![] }, psi: None };
     assert!(c.verify(&st, &bad).is_err(), "a separate-form proof is refused where the descriptor fixes the pair");
 
     let bytes = proof.to_bytes();
