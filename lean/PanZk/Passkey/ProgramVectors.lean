@@ -61,6 +61,8 @@ def glueAccepts (st : Statement) (a : Assertion) : Bool :=
 
 #guard glueAccepts trailing_zero_chrome_length_st trailing_zero_chrome_length_a == (failing trailing_zero_chrome_length_st trailing_zero_chrome_length_a).isEmpty
 
+#guard glueAccepts ed_without_extensions_st ed_without_extensions_a == (failing ed_without_extensions_st ed_without_extensions_a).isEmpty
+
 -- The automaton alone accepts a JSON text followed by a 0 byte (padded, it is the text): the
 -- glue's last-byte check is what rejects it.
 #guard dfaOk trailing_zero_chrome_length_a.clientDataJSON

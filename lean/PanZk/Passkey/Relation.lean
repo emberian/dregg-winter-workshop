@@ -22,6 +22,8 @@ The checks of §7.2 that the relation keeps, in the Recommendation's order:
 * the client data is a JSON object whose `type` is `"webauthn.get"`, whose `challenge` is the
   base64url encoding of the RP's challenge and whose `origin` is the expected origin; `crossOrigin`
   is `false` and there is no `topOrigin` (an RP that accepts no cross-origin assertions);
+* the authenticator data is at least 37 bytes, has no attested credential data (AT clear), and
+  has ED set exactly when it is longer than 37 bytes (§6.1);
 * the `rpIdHash` of the authenticator data is SHA-256 of the RP ID;
 * the UP flag is set; the UV flag is set if the RP requires it; BS is set only if BE is;
 * the signature verifies, by FIPS 186-5 ECDSA on P-256, over `authData ‖ SHA-256(clientDataJSON)`
@@ -117,8 +119,17 @@ def flagUP : UInt8 := 0x01
 def flagUV : UInt8 := 0x04
 def flagBE : UInt8 := 0x08
 def flagBS : UInt8 := 0x10
+def flagAT : UInt8 := 0x40
+def flagED : UInt8 := 0x80
+
 
 def hasFlag (ad : List UInt8) (f : UInt8) : Bool := flags ad &&& f != 0
+
+/-- §6.1: AT says attested credential data follows the counter, ED that extensions do. An
+assertion's authenticator data carries no attested credential data, and has extensions exactly
+when it is longer than the 37 bytes of `rpIdHash ‖ flags ‖ signCount`. -/
+def authDataShapeOk (ad : List UInt8) : Bool :=
+  !hasFlag ad flagAT && (hasFlag ad flagED == decide (37 < ad.length))
 
 /-- §7.2 on the signature counter, with the strict policy. -/
 def counterOk (count stored : Nat) : Bool := (count == 0 && stored == 0) || stored < count
@@ -165,6 +176,7 @@ def signedMessage (a : Assertion) : List UInt8 := a.authData ++ sha256 a.clientD
 /-- **An assertion verifies for a statement.** -/
 def verifies (st : Statement) (a : Assertion) : Bool :=
   decide (37 ≤ a.authData.length) &&
+  authDataShapeOk a.authData &&
   clientDataOk a.clientDataJSON st.challenge st.originCps &&
   rpIdHash a.authData == sha256 st.rpId &&
   hasFlag a.authData flagUP &&
@@ -184,6 +196,7 @@ def Relation (st : Statement) : Prop := ∃ a : Assertion, verifies st a = true
 one passes; test vectors use `failing` to say which check a negative vector breaks. -/
 def checks (st : Statement) (a : Assertion) : List (String × Bool) :=
   [ ("authDataLength", decide (37 ≤ a.authData.length)),
+    ("authDataShape", authDataShapeOk a.authData),
     ("clientData", clientDataOk a.clientDataJSON st.challenge st.originCps),
     ("rpIdHash", rpIdHash a.authData == sha256 st.rpId),
     ("userPresent", hasFlag a.authData flagUP),

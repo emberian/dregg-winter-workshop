@@ -103,9 +103,10 @@ inductive Ev where
   /-- Call coprocessor `f` on the cells `ins`, writing the cells `outs`. -/
   | call (f : Nat) (ins outs : List Nat)
 
-/-- The address of a cell: `base ||| 8 c`. The statement requires `base` to be a multiple of the
-memory size in bytes, and then this is `base + 8 c` without a carry chain in the circuit (the
-glue's 123 address computations are most of its gates otherwise). -/
+/-- The address of a cell: `base ||| 8 c`. The statement requires `base` to be a multiple of
+`8 · 2^k` for a `2^k` above every cell index (the prover's memory has a power of two of cells
+beyond `cellsUsed`), and then this is `base + 8 c` without a carry chain in the circuit (the glue's
+address computations are most of its gates otherwise). -/
 def cellAddr (c : Nat) : FExp := if c = 0 then .var 0 else .op .Or (.var 0) (.const (BitVec.ofNat 64 (8 * c)))
 
 /-- `q := addr c₀; q + 1 := addr c₁; …`. -/
@@ -181,6 +182,8 @@ def mismatch : FExp :=
     [ x (bit f 0) (k 1),
       n (v vUV) (x (bit f 2) (k 1)),
       n (bit f 4) (x (bit f 3) (k 1)),
+    -- AT and ED clear: 37 bytes of authenticator data carry neither attested data nor extensions
+      bit f 6, bit f 7,
     -- the counter: (count = 0 and stored = 0) or stored < count
       x (o (.cmp .Lower (v vStored) sh.countE) (.cmp .Equal (o sh.countE (v vStored)) (k 0))) (k 1) ] ++
     -- the §5.8.1.2 prefix, then `}` or `,`
