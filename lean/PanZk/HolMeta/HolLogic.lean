@@ -312,6 +312,27 @@ noncomputable def fvRepl (n : OTName) (ty : HolType) (a : Term) : Term → Term
   | .mk id (.app f x ty') => .mk id (.app (fvRepl n ty a f) (fvRepl n ty a x) ty')
   | .mk id (.abs bty body ty') => .mk id (.abs bty (fvRepl n ty a body) ty')
 
+/-- The substitution for free variables that replaces only `n : ty`. -/
+noncomputable def fvSingle (n : OTName) (ty : HolType) (a : Term) (wa : Wt [] a ty) : FvMap :=
+  fun n' ty' => if h : n' = n ∧ ty' = ty then some ⟨a, h.2 ▸ wa⟩ else none
+
+/-- `fvRepl` is `fvSubst` with one entry, whenever the replacement is a
+closed term of the variable's type. It is kept separately because its
+lemmas do not need that typing. -/
+theorem fvRepl_eq_fvSubst {n : OTName} {ty : HolType} {a : Term} (wa : Wt [] a ty) :
+    (t : Term) → fvRepl n ty a t = fvSubst (fvSingle n ty a wa) t
+  | .mk _ (.fvar n' ty') => by
+    simp only [fvRepl, fvSubst, fvSingle]
+    by_cases h : n' = n ∧ ty' = ty
+    · rw [if_pos h, dif_pos h]
+    · rw [if_neg h, dif_neg h]
+  | .mk _ (.const _ _ _) => rfl
+  | .mk _ (.bvar _ _) => rfl
+  | .mk _ (.app f x _) => by
+    simp only [fvRepl, fvSubst, fvRepl_eq_fvSubst wa f, fvRepl_eq_fvSubst wa x]
+  | .mk _ (.abs _ b _) => by
+    simp only [fvRepl, fvSubst, fvRepl_eq_fvSubst wa b]
+
 theorem fvRepl_free {n : OTName} {ty : HolType} {a : Term} :
     (t : Term) → fvFree n ty t → fvRepl n ty a t = t
   | .mk _ (.fvar _ _), h => by
