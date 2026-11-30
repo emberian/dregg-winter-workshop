@@ -11,7 +11,6 @@ mod circuit;
 pub mod committee;
 pub mod dark_dispatch;
 pub mod dark_fba;
-mod gadgets;
 mod poseidon2;
 mod proof;
 pub mod tape_loader;

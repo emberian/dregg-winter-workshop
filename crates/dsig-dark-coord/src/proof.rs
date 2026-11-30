@@ -8,7 +8,7 @@
 
 use crate::circuit::{Replicated, Shares};
 use crate::committee::{Channels, Physical, Role};
-use crate::poseidon2::{self, RATE, RF_HALF, RP, WIDTH};
+use crate::poseidon2;
 use crate::{Digest, Error};
 use dsig_field::ext5::dot_base;
 use dsig_field::keccak::{DIGEST_BYTES, hash_node};
@@ -55,15 +55,6 @@ impl Lin {
     pub fn wire(w: Wire) -> Self {
         Self { c0: Fp::ZERO, terms: vec![(w.0, Fp::ONE)] }
     }
-    pub fn scale(&self, k: Fp) -> Self {
-        if k == Fp::ZERO {
-            return Self::zero();
-        }
-        Self {
-            c0: self.c0 * k,
-            terms: self.terms.iter().map(|&(i, c)| (i, c * k)).collect(),
-        }
-    }
     pub fn add_assign(&mut self, rhs: &Self) {
         self.c0 += rhs.c0;
         for &(idx, c) in &rhs.terms {
@@ -81,22 +72,6 @@ impl Lin {
     pub fn add(&self, rhs: &Self) -> Self {
         let mut out = self.clone();
         out.add_assign(rhs);
-        out
-    }
-    pub fn sub(&self, rhs: &Self) -> Self {
-        let mut out = self.clone();
-        out.c0 -= rhs.c0;
-        for &(idx, c) in &rhs.terms {
-            if c == Fp::ZERO {
-                continue;
-            }
-            if let Some(slot) = out.terms.iter_mut().find(|(i, _)| *i == idx) {
-                slot.1 -= c;
-            } else {
-                out.terms.push((idx, -c));
-            }
-        }
-        out.terms.retain(|&(_, c)| c != Fp::ZERO);
         out
     }
     pub fn eval_fp(&self, w: &[Fp]) -> Fp {
@@ -160,112 +135,6 @@ impl Tape {
         }
     }
 
-    /// Allocate a base witness wire (value supplied by `fill_clear` / `fill_mpc`).
-    pub fn alloc_base(&mut self) -> Wire {
-        let id = self.num_wires as u32;
-        self.base_ids.push(id);
-        self.num_wires += 1;
-        self.wire_depth.push(0);
-        Wire(id)
-    }
-
-    /// Allocate a base boolean wire (`w * (1 - w) == 0`).
-    pub fn alloc_bit(&mut self) -> Lin {
-        let w = Lin::wire(self.alloc_base());
-        self.push_eq_zero(w.clone(), Lin::u64(1).sub(&w));
-        w
-    }
-
-    /// Enforce `a(w) * b(w) == c(w)`.
-    pub fn push_row(&mut self, a: Lin, b: Lin, c: Lin) {
-        self.rows.push(QuadRow { a, b, c });
-    }
-
-    /// Enforce `a(w) * b(w) == 0`.
-    pub fn push_eq_zero(&mut self, a: Lin, b: Lin) {
-        self.push_row(a, b, Lin::zero());
-    }
-
-    /// Enforce `lhs(w) == rhs(w)` via `(lhs - rhs) * 1 == 0`.
-    pub fn push_lin_eq(&mut self, lhs: &Lin, rhs: &Lin) {
-        self.push_row(lhs.sub(rhs), Lin::u64(1), Lin::zero());
-    }
-
-    fn lin_depth(&self, l: &Lin) -> u16 {
-        l.terms.iter().map(|&(i, _)| self.wire_depth[i as usize]).max().unwrap_or(0)
-    }
-
-    /// Multiply two linear forms, allocating a derived wire `w_dst = a(w) * b(w)`.
-    pub fn mul(&mut self, a: &Lin, b: &Lin) -> Lin {
-        let id = self.num_wires as u32;
-        let depth = self.lin_depth(a).max(self.lin_depth(b)) + 1;
-        self.num_wires += 1;
-        self.wire_depth.push(depth);
-        let out = Lin::wire(Wire(id));
-        self.muls.push(MulStep { dst: id, a: a.clone(), b: b.clone(), depth });
-        self.push_row(a.clone(), b.clone(), out.clone());
-        out
-    }
-
-    /// Append the width-16 `Poseidon2` permutation (`R_F = 8`, `R_P = 22`, `x^3` S-box) over
-    /// `s`, reading the single shared round-constant table [`poseidon2::consts`].
-    pub fn permute_poseidon2(&mut self, s: &mut [Lin; WIDTH]) {
-        let rc = poseidon2::consts();
-
-        poseidon2::mat_external(s);
-        for r in 0..RF_HALF {
-            for i in 0..WIDTH {
-                let x = s[i].add(&Lin::constant(rc.ext_init[r][i]));
-                let sq = self.mul(&x, &x);
-                s[i] = self.mul(&sq, &x);
-            }
-            poseidon2::mat_external(s);
-        }
-        for r in 0..RP {
-            let x = s[0].add(&Lin::constant(rc.internal[r]));
-            let sq = self.mul(&x, &x);
-            s[0] = self.mul(&sq, &x);
-            let mut sum = Lin::zero();
-            for item in s.iter() {
-                sum.add_assign(item);
-            }
-            s[0] = sum.sub(&s[0]).sub(&s[0]);
-            for (i, slot) in s.iter_mut().enumerate().skip(1) {
-                *slot = sum.add(&slot.scale(Fp::new(1u64 << (i - 1))));
-            }
-        }
-        for r in 0..RF_HALF {
-            for i in 0..WIDTH {
-                let x = s[i].add(&Lin::constant(rc.ext_term[r][i]));
-                let sq = self.mul(&x, &x);
-                s[i] = self.mul(&sq, &x);
-            }
-            poseidon2::mat_external(s);
-        }
-    }
-
-    /// Enforce `Poseidon2(header, body_u32_pairs) == expected_digest`.
-    pub fn enforce_seal(&mut self, header: [u64; 4], body_len: usize, elems: &[Lin], expected: &Digest) {
-        debug_assert_eq!(elems.len(), 2 * body_len);
-        let Some(want) = poseidon2::unpack_digest(expected) else {
-            self.invalid = true;
-            // Unsatisfiable equation `1 * 1 == 0` so malformed digests never verify.
-            self.push_row(Lin::u64(1), Lin::u64(1), Lin::zero());
-            return;
-        };
-        let pre = poseidon2::header_state(header, body_len);
-        let mut s: [Lin; WIDTH] = array::from_fn(|i| Lin::constant(pre[i]));
-        for chunk in elems.chunks(RATE) {
-            for (i, x) in chunk.iter().enumerate() {
-                s[i] = s[i].add(x);
-            }
-            self.permute_poseidon2(&mut s);
-        }
-        for l in 0..6 {
-            self.push_lin_eq(&s[l], &Lin::constant(want[l]));
-        }
-    }
-
     pub fn complete_clear(&self, base: Vec<Fp>) -> Result<Vec<Fp>, Error> {
         if self.invalid || base.len() != self.base_ids.len() {
             return Err(Error::Certificate);
@@ -315,6 +184,14 @@ impl Tape {
     }
 }
 
+/// Whether the honest base witness of `input` completes to an assignment satisfying `rel`'s tape.
+#[cfg(test)]
+pub(crate) fn satisfied(rel: &impl Relation, input: &[u64]) -> bool {
+    let mut t = Tape::new();
+    rel.build_tape(&mut t);
+    rel.fill_clear(input).is_ok_and(|base| t.complete_clear(base).is_ok())
+}
+
 pub(crate) trait Relation {
     fn statement(&self) -> Digest;
     fn width(&self) -> usize;
@@ -339,17 +216,15 @@ impl Tape {
         let blind_start = self.num_wires;
         self.num_wires += 28;
         self.wire_depth.resize(self.num_wires, 0);
+        let wire = |k: usize| Lin::wire(Wire((blind_start + k) as u32));
         for t in 0..7 {
-            let u = Lin::wire(Wire((blind_start + t) as u32));
-            self.push_row(u, Lin::zero(), Lin::zero());
+            self.rows.push(QuadRow { a: wire(t), b: Lin::zero(), c: Lin::zero() });
         }
         for t in 0..7 {
-            let v = Lin::wire(Wire((blind_start + 7 + t) as u32));
-            self.push_row(Lin::zero(), v, Lin::zero());
+            self.rows.push(QuadRow { a: Lin::zero(), b: wire(7 + t), c: Lin::zero() });
         }
         for t in 0..7 {
-            let y = Lin::wire(Wire((blind_start + 14 + t) as u32));
-            self.push_row(y.clone(), Lin::u64(1), y);
+            self.rows.push(QuadRow { a: wire(14 + t), b: Lin::u64(1), c: wire(14 + t) });
         }
         let n_row = self.rows.len().max(4).next_power_of_two().trailing_zeros() as usize;
         let libra1_start = self.num_wires;

@@ -60,7 +60,9 @@ fn parse_lin(item: &CborItem, num_wires: usize) -> Option<Lin> {
     let [c0_v, terms_v] = expect_map_keys(item, ["c0", "terms"])?;
     let c0 = Fp::from_canonical(parse_u64(c0_v)?)?;
     let CborItem::Array(raw_terms) = terms_v else { return None };
-    let mut out = Lin::constant(c0);
+    // The terms exactly as emitted (no merging, zero coefficients kept): `R1csPlace` reads a
+    // template's forms term by term, so the composed tape is the Lean one only on the Lean forms.
+    let mut terms = Vec::with_capacity(raw_terms.len());
     for entry in raw_terms {
         let CborItem::Array(pair) = entry else { return None };
         let [idx_v, coeff_v] = pair.as_slice() else { return None };
@@ -68,10 +70,9 @@ fn parse_lin(item: &CborItem, num_wires: usize) -> Option<Lin> {
         if idx >= num_wires {
             return None;
         }
-        let coeff = Fp::from_canonical(parse_u64(coeff_v)?)?;
-        out.add_assign(&Lin { c0: Fp::ZERO, terms: vec![(idx as u32, coeff)] });
+        terms.push((idx as u32, Fp::from_canonical(parse_u64(coeff_v)?)?));
     }
-    Some(out)
+    Some(Lin { c0, terms })
 }
 
 /// Validated, pin-authenticated batch-clearing R1CS tape loaded from `.dsig.cbor`.
@@ -315,6 +316,24 @@ pub(crate) const CIRCUITS: &[(&str, &str, usize, &[u8], &str)] = &[(
     1,
     include_bytes!("../descriptors/dispatch_local.dsig.cbor"),
     "12e167ac901629ca47427532cbc8d3587206351495215debec0d7c3c915b8694",
+), (
+    "fba_head",
+    "dark-fba/head/v1",
+    1,
+    include_bytes!("../descriptors/fba_head.dsig.cbor"),
+    "0deff5c3abc1ba7a512228d9b9fa2f2df2b61715113bc5593a5875ea01e9ddca",
+), (
+    "fba_order",
+    "dark-fba/order/v1",
+    1,
+    include_bytes!("../descriptors/fba_order.dsig.cbor"),
+    "7d080b1bb17be5c72c70e2889f6ebb7c6082e1dbc230474c3b0868bc95d2c27a",
+), (
+    "fba_tail",
+    "dark-fba/tail/v1",
+    1,
+    include_bytes!("../descriptors/fba_tail.dsig.cbor"),
+    "e8cd1ced4a3adeb0c262d7700f62f962e958a5682fcd55457d1750dc72d0181d",
 )];
 
 /// The pinned circuit `name` at `shape` (its second shape field); `None` if that shape is not
@@ -389,6 +408,328 @@ impl<W: PinnedWitness> Relation for Pinned<'_, W> {
         let words = self.0.base(c, input)?;
         Ok(poseidon2::to_fp_vec(c, &words))
     }
+}
+
+/// The pin of the pinned circuit `name` at `shape`, or `""`.
+pub(crate) fn circuit_pin(name: &str, shape: usize) -> &'static str {
+    CIRCUITS.iter().find(|(_, n, k, _, _)| *n == name && *k == shape).map_or("", |(_, _, _, _, pin)| pin)
+}
+
+/// `R1csPlace`: templates placed through affine images of their wires. Every operation on forms
+/// is the Lean one term for term (`R1csBuilder.insertTerm` merges into the first entry of a
+/// wire and keeps zero coefficients), so the composed tape is the Lean `assemble` of the same
+/// placements (`fba` known answers in `dark_fba::tests`).
+mod place {
+    use super::*;
+
+    fn insert_term(ts: &mut Vec<(u32, Fp)>, i: u32, c: Fp) {
+        match ts.iter_mut().find(|t| t.0 == i) {
+            Some(t) => t.1 += c,
+            None => ts.push((i, c)),
+        }
+    }
+    /// `linAdd`.
+    fn add_into(acc: &mut Lin, y: &Lin) {
+        acc.c0 += y.c0;
+        for &(i, c) in &y.terms {
+            insert_term(&mut acc.terms, i, c);
+        }
+    }
+    /// `linScale` (zero coefficients kept).
+    fn scale(k: Fp, x: &Lin) -> Lin {
+        Lin { c0: k * x.c0, terms: x.terms.iter().map(|&(i, c)| (i, k * c)).collect() }
+    }
+    /// `linSub`.
+    fn sub(x: &Lin, y: &Lin) -> Lin {
+        let mut out = x.clone();
+        add_into(&mut out, &scale(-Fp::ONE, y));
+        out
+    }
+    /// `substLinL`, in time linear in its terms: `pos[j]` is one more than the position of target
+    /// wire `j` in the form being built (the entry `insertTerm` would merge into), and is cleared
+    /// before returning.
+    struct Subst {
+        pos: Vec<u32>,
+    }
+    impl Subst {
+        fn run(&mut self, img: &[Lin], l: &Lin) -> Lin {
+            let len = l.terms.iter().map(|&(i, _)| img.get(i as usize).map_or(0, |f| f.terms.len())).sum();
+            let mut acc = Lin { c0: l.c0, terms: Vec::with_capacity(len) };
+            for &(i, c) in &l.terms {
+                let Some(f) = img.get(i as usize) else { continue };
+                acc.c0 += c * f.c0;
+                for &(j, d) in &f.terms {
+                    let j_us = j as usize;
+                    if j_us >= self.pos.len() {
+                        self.pos.resize(j_us + 1, 0);
+                    }
+                    match self.pos[j_us] {
+                        0 => {
+                            acc.terms.push((j, c * d));
+                            self.pos[j_us] = acc.terms.len() as u32;
+                        }
+                        k => acc.terms[k as usize - 1].1 += c * d,
+                    }
+                }
+            }
+            for &(j, _) in &acc.terms {
+                self.pos[j as usize] = 0;
+            }
+            acc.terms.shrink_to_fit();
+            acc
+        }
+    }
+    fn is_zero_form(l: &Lin) -> bool {
+        l.c0 == Fp::ZERO && l.terms.iter().all(|t| t.1 == Fp::ZERO)
+    }
+    /// `isTaut`.
+    fn is_taut(r: &QuadRow) -> bool {
+        (r.a.terms.is_empty() && is_zero_form(&sub(&scale(r.a.c0, &r.b), &r.c)))
+            || (r.b.terms.is_empty() && is_zero_form(&sub(&scale(r.b.c0, &r.a), &r.c)))
+    }
+
+    /// `Placed`: rows and steps in target wires, fresh base wires, and the image of every
+    /// template wire.
+    pub(crate) struct Placed {
+        pub img: Vec<Lin>,
+        pub rows: Vec<QuadRow>,
+        pub muls: Vec<MulStep>,
+        pub base_ids: Vec<u32>,
+        pub next: u32,
+    }
+
+    /// `R1csPlace.place t ⟨params, inputs, start⟩`.
+    pub(crate) fn place(t: &Tape, params: &[Fp], inputs: &[Lin], start: u32) -> Placed {
+        let mut mul_at = vec![None; t.num_wires];
+        for (k, m) in t.muls.iter().enumerate().rev() {
+            if let Some(slot) = mul_at.get_mut(m.dst as usize) {
+                *slot = Some(k);
+            }
+        }
+        let (np, ni) = (params.len(), inputs.len());
+        let mut sb = Subst { pos: Vec::new() };
+        let mut img: Vec<Lin> = Vec::with_capacity(t.num_wires);
+        let mut fresh: Vec<Option<u32>> = Vec::with_capacity(t.num_wires);
+        let mut next = start;
+        let mut kept: Vec<Option<(Lin, Lin)>> = vec![None; t.muls.len()];
+        for j in 0..t.num_wires {
+            let inlined = if j < np {
+                Some(Lin::constant(params[j]))
+            } else if j < np + ni {
+                Some(inputs[j - np].clone())
+            } else {
+                mul_at[j].and_then(|k| {
+                    let m = &t.muls[k];
+                    let (a, b) = (sb.run(&img, &m.a), sb.run(&img, &m.b));
+                    if a.terms.is_empty() {
+                        Some(scale(a.c0, &b))
+                    } else if b.terms.is_empty() {
+                        Some(scale(b.c0, &a))
+                    } else {
+                        // A step reading only earlier wires has these forms in the target too.
+                        let earlier = |l: &Lin| l.terms.iter().all(|&(i, _)| (i as usize) < j);
+                        if earlier(&m.a) && earlier(&m.b) {
+                            kept[k] = Some((a, b));
+                        }
+                        None
+                    }
+                })
+            };
+            match inlined {
+                Some(l) => {
+                    img.push(l);
+                    fresh.push(None);
+                }
+                None => {
+                    img.push(Lin { c0: Fp::ZERO, terms: vec![(next, Fp::ONE)] });
+                    fresh.push(Some(next));
+                    next += 1;
+                }
+            }
+        }
+        let fresh_of = |i: u32| fresh.get(i as usize).copied().flatten();
+        let rows = t
+            .rows
+            .iter()
+            .map(|r| QuadRow { a: sb.run(&img, &r.a), b: sb.run(&img, &r.b), c: sb.run(&img, &r.c) })
+            .filter(|r| !is_taut(r))
+            .collect();
+        let muls = t
+            .muls
+            .iter()
+            .zip(kept)
+            .filter_map(|(m, ab)| {
+                let j = fresh_of(m.dst)?;
+                let (a, b) = ab.unwrap_or_else(|| (sb.run(&img, &m.a), sb.run(&img, &m.b)));
+                Some(MulStep { dst: j, a, b, depth: 0 })
+            })
+            .collect();
+        let base_ids = t.base_ids.iter().filter_map(|&i| fresh_of(i)).collect();
+        Placed { img, rows, muls, base_ids, next }
+    }
+
+    /// `outForms`: the images of the last `k` base wires.
+    pub(crate) fn out_forms(t: &Tape, p: &Placed, k: usize) -> Vec<Lin> {
+        t.base_ids[t.base_ids.len() - k..].iter().map(|&i| p.img[i as usize].clone()).collect()
+    }
+
+    /// `R1csPlace.assemble` (with `depthPass`).
+    pub(crate) fn assemble(parts: Vec<Placed>, num_wires: u32) -> Tape {
+        let num_wires = num_wires as usize;
+        let mut depth = vec![0u16; num_wires];
+        let mut t = Tape::new();
+        for p in parts {
+            t.base_ids.extend(p.base_ids);
+            t.rows.extend(p.rows);
+            for mut m in p.muls {
+                let dl = |l: &Lin| l.terms.iter().map(|&(i, _)| depth.get(i as usize).copied().unwrap_or(0)).max().unwrap_or(0);
+                m.depth = dl(&m.a).max(dl(&m.b)) + 1;
+                if let Some(d) = depth.get_mut(m.dst as usize) {
+                    *d = m.depth;
+                }
+                t.muls.push(m);
+            }
+        }
+        t.num_wires = num_wires;
+        t.wire_depth = depth;
+        t
+    }
+}
+pub(crate) use place::{assemble, out_forms, place};
+
+#[cfg(test)]
+fn enc_lin(l: &crate::proof::Lin) -> dsig_piop::dcbor::Cbor {
+    use dsig_piop::dcbor::Cbor as C;
+    let terms = l.terms.iter().map(|&(i, c)| C::Array(vec![C::Uint(u64::from(i)), C::Uint(c.value())])).collect();
+    C::Map(vec![(C::Text(b"c0".to_vec()), C::Uint(l.c0.value())), (C::Text(b"terms".to_vec()), C::Array(terms))])
+}
+/// `Dsig.DarkCoord.encodeR1csTape`, for comparing a Rust-built tape with a Lean pin.
+#[cfg(test)]
+pub(crate) fn tape_pin(t: &crate::proof::Tape, num_ticks: usize, num_orders: usize) -> [u8; 32] {
+    use dsig_piop::dcbor::Cbor as C;
+    let txt = |s: &str| C::Text(s.as_bytes().to_vec());
+    let nats = |xs: Vec<u64>| C::Array(xs.into_iter().map(C::Uint).collect());
+    let muls = t.muls.iter().map(|m| C::Map(vec![(txt("a"), enc_lin(&m.a)), (txt("b"), enc_lin(&m.b)),
+        (txt("dst"), C::Uint(u64::from(m.dst))), (txt("depth"), C::Uint(u64::from(m.depth)))])).collect();
+    let rows = t.rows.iter().map(|r| C::Map(vec![(txt("a"), enc_lin(&r.a)), (txt("b"), enc_lin(&r.b)),
+        (txt("c"), enc_lin(&r.c))])).collect();
+    let root = C::Map(vec![
+        (txt("muls"), C::Array(muls)),
+        (txt("rows"), C::Array(rows)),
+        (txt("version"), C::Uint(1)),
+        (txt("base_ids"), nats(t.base_ids.iter().map(|&i| u64::from(i)).collect())),
+        (txt("num_ticks"), C::Uint(num_ticks as u64)),
+        (txt("num_wires"), C::Uint(t.num_wires as u64)),
+        (txt("num_orders"), C::Uint(num_orders as u64)),
+        (txt("wire_depth"), nats(t.wire_depth.iter().map(|&d| u64::from(d)).collect())),
+    ]);
+    let mut bytes = Vec::new();
+    dsig_piop::dcbor::encode(&root, &mut bytes);
+    let mut pin = [0u8; 32];
+    dsig_field::keccak::turboshake256(&bytes, 0x21, &mut pin);
+    pin
+}
+
+/// The pinned Lean templates of the batch (`Dsig.DarkCoord.Fba`): `(name, number of parameters,
+/// number of interface inputs, number of outputs)`. The parameters are a template's first wires,
+/// the inputs the next ones, the outputs its last base wires.
+const HEAD: (&str, usize, usize, usize) = ("dark-fba/head/v1", 0, 0, 1);
+const ORDER: (&str, usize, usize, usize) = ("dark-fba/order/v1", 63, 10, 9);
+const TAIL: (&str, usize, usize, usize) = ("dark-fba/tail/v1", 2, 10, 0);
+
+
+/// `Fba.batchTape`: the head, one order template per entry of `orders` (parameter vectors), and
+/// the tail, placed by `R1csPlace`. `None` if a template is not pinned or a vector has the wrong
+/// length.
+pub(crate) fn batch_tape(orders: &[Vec<Fp>], tail: [Fp; 2]) -> Option<Tape> {
+    let load = |(name, params, inputs, outputs): (&str, usize, usize, usize)| {
+        let c = pinned_circuit(name, 1)?;
+        let n = c.tape.base_ids.len();
+        (c.num_params == params && n >= params + inputs + outputs
+            && c.tape.base_ids[params..params + inputs].iter().enumerate().all(|(k, &i)| i as usize == params + k))
+            .then_some(&c.tape)
+    };
+    let (head, order, tail_t) = (load(HEAD)?, load(ORDER)?, load(TAIL)?);
+    if orders.iter().any(|v| v.len() != ORDER.1) {
+        return None;
+    }
+    let mut parts = Vec::with_capacity(orders.len() + 2);
+    let mut h = place(head, &[], &[], 0);
+    let d = out_forms(head, &h, HEAD.3).remove(0);
+    h.img = Vec::new();
+    let mut next = h.next;
+    parts.push(h);
+    let mut prev = vec![Lin::zero(); ORDER.3];
+    for v in orders {
+        let mut inputs = vec![d.clone()];
+        inputs.append(&mut prev);
+        let mut p = place(order, v, &inputs, next);
+        prev = out_forms(order, &p, ORDER.3);
+        next = p.next;
+        p.img = Vec::new();
+        parts.push(p);
+    }
+    let mut inputs = vec![d];
+    inputs.append(&mut prev);
+    let t = place(tail_t, &tail, &inputs, next);
+    let next = t.next;
+    parts.push(t);
+    Some(assemble(parts, next))
+}
+
+/// A batch relation whose constraints are the pinned batch templates placed for its statement.
+/// It supplies the statement, the parameter vectors (one per order, then the tail's) and the base
+/// witness in the placed templates' allocation order; the rows come only from the pinned bytes.
+pub(crate) trait PinnedBatch {
+    fn statement(&self) -> Digest;
+    fn width(&self) -> usize;
+    /// `None` if the statement is malformed.
+    fn params(&self) -> Option<(Vec<Vec<Fp>>, [Fp; 2])>;
+    fn base<C: Circuit>(&self, c: &mut C, x: &[C::W]) -> Result<Vec<C::W>, Error>;
+}
+
+/// [`Relation`] of a [`PinnedBatch`].
+pub(crate) struct PinnedFba<'a, W>(pub &'a W);
+
+impl<W: PinnedBatch> Relation for PinnedFba<'_, W> {
+    /// The statement, bound to the pins of the three templates it is proved against.
+    fn statement(&self) -> Digest {
+        let mut data = b"dark-coord/pinned-batch/v1".to_vec();
+        data.extend_from_slice(&self.0.statement());
+        for (name, ..) in [HEAD, ORDER, TAIL] {
+            data.extend_from_slice(circuit_pin(name, 1).as_bytes());
+        }
+        hash_leaf(&data)
+    }
+    fn width(&self) -> usize {
+        self.0.width()
+    }
+    /// The pinned templates placed for this statement; a malformed statement verifies nothing.
+    fn build_tape(&self, t: &mut Tape) {
+        match self.0.params().and_then(|(orders, tail)| batch_tape(&orders, tail)) {
+            Some(b) => *t = b,
+            None => t.invalid = true,
+        }
+    }
+    fn fill_clear(&self, input: &[u64]) -> Result<Vec<Fp>, Error> {
+        if input.len() != self.0.width() {
+            return Err(Error::Shape);
+        }
+        Ok(self.0.base(&mut Clear, input)?.into_iter().map(Fp::new).collect())
+    }
+    fn fill_mpc(&self, c: &mut impl Physical, input: &[Shares<u64>]) -> Result<Vec<Shares<Fp>>, Error> {
+        if input.len() != self.0.width() {
+            return Err(Error::Shape);
+        }
+        let words = self.0.base(c, input)?;
+        Ok(poseidon2::to_fp_vec(c, &words))
+    }
+}
+
+/// The pin of [`batch_tape`] (for the Lean known answers).
+#[cfg(test)]
+pub(crate) fn batch_tape_pin(orders: &[Vec<Fp>], tail: [Fp; 2]) -> Option<[u8; 32]> {
+    batch_tape(orders, tail).map(|t| tape_pin(&t, 0, orders.len() + 2))
 }
 
 /// Plaintext order record for batch clearing (`0 <= fill <= qty < 65536`, `tick < num_ticks`).
