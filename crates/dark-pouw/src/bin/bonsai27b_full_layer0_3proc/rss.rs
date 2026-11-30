@@ -299,6 +299,7 @@ impl Party {
         }
         let xn = dec_u64(&self.net.exchange(vec![(pv, enc_u64(&send))], &[nx], Traffic::Online).pop().unwrap());
         assert_eq!(xn.len(), t * k, "rss_matmul: forwarded share has the wrong length");
+        assert!(xn.iter().all(|&v| v < P61), "rss_matmul: forwarded share element not reduced mod p61");
         let bad_copy = self.fire("rss_weight_copy");
         // `rss_weight_copy_product`: the wrong copy in the product only; the check then uses the dealt one.
         let bad_product = self.fire("rss_weight_copy_product");
@@ -473,6 +474,7 @@ impl Party {
         } else if me == a {
             let got = dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Online).pop().unwrap());
             assert_eq!(got.len(), 2 * n, "rss hand-off: wrong length");
+            assert!(got.iter().all(|&v| v < P61), "rss hand-off: element not reduced mod p61");
             (Au { v: vadd(&x.v, &got[..n]), m: vadd(&x.m, &got[n..]) }, Some(got))
         } else {
             (x, None)
