@@ -145,7 +145,7 @@ the whole schedule before the client's input exists (stage `preprocess`, offline
 `i mod 3`. Online, each spline call pops its slot and aborts if the shape or size differs. The token count is
 public (`--tokens`); custodians send `READY` after preprocessing, and the client measures `online_wall_ms` from its
 input to the output. 8 tokens, 2 threads: preprocessing `5.1 s`, then online `3.52 s` per custodian (dealer mode
-online `3.43 s`). Full-layer numbers on the build box: `BUILD_REQ` posted, results to
+online `3.43 s`). Full-layer numbers on the build box are in
 `validation/results/bonsai27b_3proc_bb2_*.json`.
 
 **Re-randomised product correlations.** `d` still sends the same correction words, but `a`, `b` shift every product
@@ -194,7 +194,7 @@ same ciphertext with `2^20` parameters. Each projection records `msg_abs_max` ag
 - The single-process e2e does not run the message-range proof, which exists only in the 3-process
   `Party::range_check`. With it, a window `|m| <= W` must budget for the proved interval
   `[-W - 2^k, 2^(k+1) - W]`, `2^k > 2W`; at `Delta = 2^21` that admits honest messages up to `|m| < 2^22`.
-- The re-measurement runs on the i9-12900 box that produced the published qwen35 numbers (`BUILD_REQ` posted).
+- The re-measurement runs on the i9-12900 box that produced the published qwen35 numbers (not yet archived).
 
 **Exactly what is still dealt in `--dealer-free` mode**, i.e. what the call's dealer knows:
 - the floors (`F_lo`, `F_hi`) of the verified truncation (`trunc_lin`), and the power tuples of `range_check` and
@@ -290,11 +290,11 @@ out-of-step custodian therefore breaks the shares instead of silently using othe
 - **Products and OLEs.** It controls B's shares of every commodity product and OLE. Every such item, shadow included,
   carries its own challenge and weight from the A-B seed, so a nonzero error in `Fp61` passes with probability at
   most `2/p61`. In `Z_{2^128}`, an error below bit `R` passes with probability at most `2^-(128-R)`; errors confined to
-  shadows or high bits change no output. Opposite errors in two shadows no longer cancel (Devin finding; tooth
+  shadows or high bits change no output. Opposite errors in two shadows no longer cancel (tooth
   `tooth_shadow_errors_cannot_cancel`).
 - **OT pads.** It controls the pads it completes. A pad error either changes the correction word, giving non-one-hot
   keys that the dual-execution or one-hot check rejects, or cancels between the two evaluators and changes nothing
-  (Devin finding; test `coordinated_pad_errors_are_output_neutral`).
+  (test `coordinated_pad_errors_are_output_neutral`).
 - **Privacy.** It receives nothing, so no deviation teaches it anything.
 - **Malicious evaluator.** It can cause a selective abort that leaks one bit of a preprocessing mask; this is not
   closed.
