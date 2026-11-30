@@ -1,0 +1,310 @@
+/-
+# `Dsig.Piop.PiopZkVerifier` — the hiding-mode `dsig-piop` verifier, step for step
+
+`crates/dsig-piop/src/zk.rs::verify_zk` up to its WHIR openings (`verify_zk_piop`), over a
+`CanonicalDescriptor`, written once against an abstract channel (`ZChan`) like
+`Dsig.Piop.Verifier.verify`:
+
+* `zInteractive P`: the interactive verifier the soundness theorems are about; message `k` is
+  `P pre k` for the challenges `pre` drawn before it.
+* `Dsig.Piop.PiopZkFs.zfsChan`: the Fiat-Shamir channel over the proof bytes, used by the
+  differential KAT (`PiopZkKat.lean`) against `zk::verify_zk_unopened`.
+
+The protocol (`zk.rs`, module doc): every committed column `C` is extended to a blinded
+`C^` on `n + 2` variables (`C^(x, 0, 0) = C(x)`), and every sum-check is Libra-masked. After the
+batch commitment, `alpha` and `beta` are drawn and the blinded inverses `psi^` of the bus
+denominators are committed. Then, in order:
+
+1. per table with a gate: a masked zerocheck of `eq(tau, ·) (1 - z0)(1 - z1) Σ_j gamma^j gate_j(C^)`;
+2. per table with a bus term: the inverse check, a masked zerocheck of
+   `eq(tau, ·) (1 - z0)(1 - z1) Σ_k iota^k (den_k psi_k - 1)`;
+3. the channel check: one masked sum-check over `n_max + 2` variables of
+   `(1 - z0)(1 - z1) Σ_terms lambda^bus 2^-(n_max - n_t) num_k psi_k` against `0`.
+
+A masked sum-check (`replay_masked_sumcheck`) receives `S_G`, draws `rho`, runs the rounds from
+`rho S_G` with `d_zk = 2^ell - 1` values each, receives the mask values `g_i(r_i)` and returns
+`F(r) = reduced - rho Σ g_i(r_i)`. The output is the claims the WHIR openings then check: on the
+committed columns `C^` (`ColClaim`), on the Libra mask of each slot (`LibraClaim`), and on each
+base-field limb of each term's `psi^` (`PsiClaim`); `combine` is `Σ_l limb_l v_l` with `limb l`
+the `l`-th basis element of the field over `F_p` (`X^l` in `Ext5`).
+
+Scope: descriptors without eval checks. On a descriptor with eval checks Rust's channel check has
+more terms and draws (`eval_channel_weights`); the model refuses it with `.unmodelled`. The WHIR
+schedule lookup (`whir_plan`, a `Shape` error for sizes without a shipped schedule) and the
+openings are the commitment scheme's and are not modelled. As in `PiopVerifier`, the model is
+total where the Rust is not on descriptors `validateDescriptor` rejects.
+-/
+import Dsig.Piop.PiopVerifier
+
+namespace Dsig.Piop.ZkVerifier
+
+open Dsig.Ir Dsig.Piop.Twist Dsig.Piop.Verifier CommRingOps
+
+set_option autoImplicit false
+
+/-- Why the hiding-mode verifier rejected (`ZkVerifyError`, with table indices). -/
+inductive ZErr where
+  | shape
+  | parse (what : String)
+  | zerocheck (table : Nat)
+  | inverse (table : Nat)
+  | channel
+  | unmodelled (what : String)
+  deriving DecidableEq, Repr
+
+/-- A source of prover messages and challenges. `recv σ label n` delivers a list of `n` field
+elements (`label` is its transcript label), `count σ n` a list length the verifier expects to be
+`n`, `blob σ label` a commitment. -/
+structure ZChan (F σ : Type) where
+  recv : σ → List UInt8 → Nat → Except ZErr (List F × σ)
+  count : σ → Nat → Except ZErr σ
+  blob : σ → List UInt8 → Except ZErr σ
+  draw : σ → Except ZErr (F × σ)
+
+/-- The interactive channel: message `k` is `P pre k` and must have the length the verifier
+expects; challenges are read off the tuple. -/
+def zInteractive {F : Type} (P : List F → Nat → List F) : ZChan F (ISt F) where
+  recv s _ n :=
+    let m := P s.pre s.k
+    if m.length = n then .ok (m, { s with k := s.k + 1 }) else .error .shape
+  count s _ := .ok s
+  blob s _ := .ok s
+  draw s := match s.rest with
+    | r :: rs => .ok (r, { s with pre := s.pre ++ [r], rest := rs })
+    | [] => .error (.parse "challenges")
+
+/-- A claim on committed column `column` of table `table`: `C^` has `value` at `point`. -/
+structure ColClaim (F : Type) where
+  table : Nat
+  column : Nat
+  point : List F
+  value : F
+
+/-- A claim on the Libra mask of `slot`, a polynomial of degree `2^ell - 1`: `g(r) = value`. -/
+structure LibraClaim (F : Type) where
+  slot : Nat
+  ell : Nat
+  r : F
+  value : F
+
+/-- A claim on limb `limb` of the blinded inverse `psi^` of bus term `term` (terms numbered
+table by table, in `gkrTables` order). -/
+structure PsiClaim (F : Type) where
+  term : Nat
+  limb : Nat
+  point : List F
+  value : F
+
+structure ZClaims (F : Type) where
+  cols : List (ColClaim F)
+  libra : List (LibraClaim F)
+  psi : List (PsiClaim F)
+
+def ZClaims.empty {F : Type} : ZClaims F := ⟨[], [], []⟩
+
+def ZClaims.app {F : Type} (a b : ZClaims F) : ZClaims F :=
+  ⟨a.cols ++ b.cols, a.libra ++ b.libra, a.psi ++ b.psi⟩
+
+def labelBatch : List UInt8 := "dsig-piop/zk/batch-commit".toUTF8.toList
+def labelPsiCommit : List UInt8 := "dsig-piop/zk/psi-commit".toUTF8.toList
+def labelMaskSum : List UInt8 := "dsig-piop/zk/mask-sum".toUTF8.toList
+def labelRound : List UInt8 := "dsig-piop/zk/sc-round".toUTF8.toList
+def labelLibra : List UInt8 := "dsig-piop/zk/libra-evals".toUTF8.toList
+def labelZcEvals : List UInt8 := "dsig-piop/zk/zc-evals".toUTF8.toList
+def labelInvCol : List UInt8 := "dsig-piop/zk/inv-col-evals".toUTF8.toList
+def labelInvPsi : List UInt8 := "dsig-piop/zk/inv-psi-evals".toUTF8.toList
+def labelBusCol : List UInt8 := "dsig-piop/zk/bus-col-evals".toUTF8.toList
+def labelBusPsi : List UInt8 := "dsig-piop/zk/bus-psi-evals".toUTF8.toList
+
+/-- `power_mask_degree`'s `ell`: the least `ell` with `2^ell > rawDeg`. -/
+def ellOf (rawDeg : Nat) : Nat := Nat.log2 (rawDeg + 1).nextPowerOfTwo
+
+/-- `d_zk = 2^ell - 1`, the masked round degree. -/
+def dzkOf (rawDeg : Nat) : Nat := 2 ^ ellOf rawDeg - 1
+
+/-- The largest `log_rows` (`1` without tables, as `unwrap_or(1)`). -/
+def nMax (d : CanonicalDescriptor) : Nat :=
+  if d.tables.isEmpty then 1 else (d.tables.map (·.logRows)).foldr max 0
+
+/-- The number of sum-check rounds of the zerocheck or inverse check of table `ti`. -/
+def mOf (d : CanonicalDescriptor) (ti : Nat) : Nat := (d.tables.getD ti ⟨"", 0, []⟩).logRows + 2
+
+section Verifier
+
+variable {F : Type} [LawfulField F] [DecidableEq F] (ι : Fp61 → F) (limb : Nat → F)
+  {σ : Type} (ch : ZChan F σ)
+
+def sumF (xs : List F) : F := xs.foldr add zero
+
+/-- `combine_ext5_limbs`: `Σ_l limb_l v_l`. -/
+def combine (vs : List F) : F := sumF ((List.range 5).map (fun l => mul (limb l) (vs.getD l zero)))
+
+def drawN : Nat → σ → Except ZErr (List F × σ)
+  | 0, s => .ok ([], s)
+  | n + 1, s => do
+    let (r, s) ← ch.draw s
+    let (rs, s) ← drawN n s
+    .ok (r :: rs, s)
+
+/-- The rounds of a masked sum-check: `rounds` messages of `deg` values each (`evals[0]`,
+`evals[2..]`), the value at `1` derived from the claim. -/
+def scZ (deg : Nat) : Nat → F → List F → σ → Except ZErr ((List F × F) × σ)
+  | 0, c, pt, s => .ok ((pt, c), s)
+  | n + 1, c, pt, s => do
+    let (msg, s) ← ch.recv s labelRound deg
+    let (r, s) ← ch.draw s
+    scZ deg n (nodeNextRust (node ι) c msg r) (pt ++ [r]) s
+
+/-- **`replay_masked_sumcheck`**: `S_G`, `rho`, the rounds from `rho S_G`, the mask values. Returns
+the point, `F(r) = reduced - rho Σ g_i(r_i)`, and the Libra claims of slots `slot0 + i`. -/
+def maskedSc (rounds rawDeg slot0 : Nat) (s : σ) :
+    Except ZErr (((List F × F) × List (LibraClaim F)) × σ) := do
+  let s ← ch.count s rounds
+  let (ms, s) ← ch.recv s labelMaskSum 1
+  let (rho, s) ← ch.draw s
+  let ((pt, red), s) ← scZ ι ch (dzkOf rawDeg) rounds (mul rho (ms.getD 0 zero)) [] s
+  let (ge, s) ← ch.recv s labelLibra rounds
+  let lc := (pt.zip ge).zipIdx.map (fun ((r, g), i) => (⟨slot0 + i, ellOf rawDeg, r, g⟩ : LibraClaim F))
+  .ok (((pt, sub red (mul rho (sumF ge))), lc), s)
+
+/-- `(1 - z0)(1 - z1)` at the two coordinates after the first `n`. -/
+def sliceMask (n : Nat) (pt : List F) : F :=
+  mul (sub one (pt.getD n zero)) (sub one (pt.getD (n + 1) zero))
+
+/-- `eval_col_ext` over `refs`: committed columns' values are received (and become claims on
+`C^`); public and preprocessed ones are their multilinear extension times `(1 - z0)(1 - z1)`. -/
+def readZ (d : CanonicalDescriptor) (pub : TableAssignment) (ti : Nat) (refs : List Nat)
+    (pt : List F) (label : List UInt8) (s : σ) :
+    Except ZErr (((Nat → F) × List (ColClaim F)) × σ) := do
+  let t := d.tables.getD ti ⟨"", 0, []⟩
+  let sentRefs := refs.filter (fun c => isSent t [] ti c)
+  let (vals, s) ← ch.recv s label sentRefs.length
+  let sentVal : Nat → F := fun c => vals.getD (sentRefs.idxOf c) zero
+  let value : Nat → F := fun c =>
+    if isSent t [] ti c then sentVal c
+    else mul (sliceMask t.logRows pt)
+      (mle (fixedTable ι pub t (t.columns.getD c (.committed ""))) (pt.take t.logRows))
+  .ok ((value, sentRefs.map (fun c => ⟨ti, c, pt, sentVal c⟩)), s)
+
+/-- One table's masked zerocheck; `slot0` is its first Libra slot. -/
+def zcZ (d : CanonicalDescriptor) (pub : TableAssignment) (ti slot0 : Nat) (s : σ) :
+    Except ZErr (ZClaims F × σ) := do
+  let t := d.tables.getD ti ⟨"", 0, []⟩
+  let gs := gatesOf d ti
+  let (g, s) ← ch.draw s
+  let gp := powers g gs.length
+  let (tau, s) ← drawN ch (t.logRows + 2) s
+  let rawDeg := (gs.map (fun g => exprDegree g.expr)).foldr max 0 + 2
+  let (((pt, f), lc), s) ← maskedSc ι ch (t.logRows + 2) rawDeg slot0 s
+  let refs := refsOf t (gs.flatMap (fun g => exprNames g.expr))
+  let ((value, cls), s) ← readZ ι ch d pub ti refs pt labelZcEvals s
+  if f = mul (mul (eqPt tau pt) (sliceMask t.logRows pt)) (gateComb ι gs gp (envOf t value)) then
+    .ok (⟨cls, lc, []⟩, s)
+  else .error (.zerocheck ti)
+
+/-- Receive the `5 K` limb values of `K` terms' `psi` at `pt`: the combined values and the
+claims (terms `term0 + k`). -/
+def readPsi (K term0 : Nat) (pt : List F) (label : List UInt8) (s : σ) :
+    Except ZErr ((List F × List (PsiClaim F)) × σ) := do
+  let (pe, s) ← ch.recv s label (5 * K)
+  let comb := (List.range K).map (fun k => combine limb ((List.range 5).map (fun l => pe.getD (5 * k + l) zero)))
+  let cls := (List.range K).flatMap (fun k =>
+    (List.range 5).map (fun l => (⟨term0 + k, l, pt, pe.getD (5 * k + l) zero⟩ : PsiClaim F)))
+  .ok ((comb, cls), s)
+
+/-- One table's inverse check; `term0` is the global index of its first term. -/
+def invZ (d : CanonicalDescriptor) (pub : TableAssignment) (alpha : F) (bp : List F)
+    (ti slot0 term0 : Nat) (s : σ) : Except ZErr (ZClaims F × σ) := do
+  let t := d.tables.getD ti ⟨"", 0, []⟩
+  let tms := termsOf d ti
+  let (io, s) ← ch.draw s
+  let ip := powers io tms.length
+  let (tau, s) ← drawN ch (t.logRows + 2) s
+  let (((pt, f), lc), s) ← maskedSc ι ch (t.logRows + 2) 4 slot0 s
+  let refs := refsOf t (tms.flatMap (fun bk => termNames (termAt d bk)))
+  let ((value, cls), s) ← readZ ι ch d pub ti refs pt labelInvCol s
+  let ((psi, pcl), s) ← readPsi limb ch tms.length term0 pt labelInvPsi s
+  let inv := sumF ((tms.zipIdx).map (fun (bk, k) =>
+    mul (ip.getD k zero)
+      (sub (mul (leaf ι (termAt d bk) alpha bp (envOf t value)).2 (psi.getD k zero)) one)))
+  if f = mul (mul (eqPt tau pt) (sliceMask t.logRows pt)) inv then .ok (⟨cls, lc, pcl⟩, s)
+  else .error (.inverse ti)
+
+/-- The tables' Libra slot offsets: table `i` of `ts` starts after the rounds of those before. -/
+def offsets (d : CanonicalDescriptor) : List Nat → Nat → List (Nat × Nat)
+  | [], _ => []
+  | ti :: ts, o => (ti, o) :: offsets d ts (o + mOf d ti)
+
+/-- The tables' first global term indices. -/
+def termOffsets (d : CanonicalDescriptor) : List Nat → Nat → List (Nat × Nat)
+  | [], _ => []
+  | ti :: ts, o => (ti, o) :: termOffsets d ts (o + (termsOf d ti).length)
+
+/-- Run `f` over `xs`, collecting claims. -/
+def mapZ {α : Type} (f : α → σ → Except ZErr (ZClaims F × σ)) :
+    List α → σ → Except ZErr (ZClaims F × σ)
+  | [], s => .ok (.empty, s)
+  | x :: xs, s => do
+    let (a, s) ← f x s
+    let (b, s) ← mapZ f xs s
+    .ok (a.app b, s)
+
+/-- One table's part of the channel check at the bus point `ptb`: its column and `psi` values
+at `(ptb[..n_t], zeta)`, and `Σ_k lambda^bus 2^-(n_max - n_t) num_k psi_k`. -/
+def chanTable (d : CanonicalDescriptor) (pub : TableAssignment) (lp : List F) (ptb : List F)
+    (tt : Nat × Nat) (s : σ) : Except ZErr ((F × ZClaims F) × σ) := do
+  let (ti, term0) := tt
+  let t := d.tables.getD ti ⟨"", 0, []⟩
+  let tms := termsOf d ti
+  let sub' := ptb.take t.logRows ++ (ptb.drop (nMax d)).take 2
+  let refs := refsOf t (tms.flatMap (fun bk => termNames (termAt d bk)))
+  let ((value, cls), s) ← readZ ι ch d pub ti refs sub' labelBusCol s
+  let ((psi, pcl), s) ← readPsi limb ch tms.length term0 sub' labelBusPsi s
+  let invRep := LawfulField.inv (ringPow (ι (Fp61.ofNat 2)) (nMax d - t.logRows))
+  let tot := sumF ((tms.zipIdx).map (fun (bk, k) =>
+    mul (mul (mul (lp.getD bk.1 zero) invRep) (evalF ι (envOf t value) (termAt d bk).num))
+      (psi.getD k zero)))
+  .ok ((tot, ⟨cls, [], pcl⟩), s)
+
+def chanTables (d : CanonicalDescriptor) (pub : TableAssignment) (lp ptb : List F) :
+    List (Nat × Nat) → σ → Except ZErr ((F × ZClaims F) × σ)
+  | [], s => .ok ((zero, .empty), s)
+  | tt :: tts, s => do
+    let ((a, ca), s) ← chanTable ι limb ch d pub lp ptb tt s
+    let ((b, cb), s) ← chanTables d pub lp ptb tts s
+    .ok ((add a b, ca.app cb), s)
+
+/-- The channel check; `slot0` is its first Libra slot. -/
+def channelZ (d : CanonicalDescriptor) (pub : TableAssignment) (slot0 : Nat) (s : σ) :
+    Except ZErr (ZClaims F × σ) := do
+  let (lam, s) ← ch.draw s
+  let lp := powers lam (buses d).length
+  let s ← ch.count s (gkrTables d).length
+  let (((ptb, f), lc), s) ← maskedSc ι ch (nMax d + 2) 3 slot0 s
+  let ((tot, cls), s) ← chanTables ι limb ch d pub lp ptb (termOffsets d (gkrTables d) 0) s
+  if f = mul (sliceMask (nMax d) ptb) tot then .ok (⟨cls.cols, lc, cls.psi⟩, s)
+  else .error .channel
+
+/-- The Libra slots used by the zerochecks, then by the inverse checks. -/
+def zcRounds (d : CanonicalDescriptor) : Nat := ((zcTables d).map (mOf d)).sum
+def invRounds (d : CanonicalDescriptor) : Nat := ((gkrTables d).map (mOf d)).sum
+
+/-- **`verify_zk` up to its openings.** On success, the claims left for the commitment scheme. -/
+def verifyZk (d : CanonicalDescriptor) (pub : TableAssignment) (s : σ) : Except ZErr (ZClaims F) := do
+  if !d.evalChecks.isEmpty then throw (.unmodelled "eval checks")
+  let s ← ch.blob s labelBatch
+  let (alpha, s) ← ch.draw s
+  let (beta, s) ← ch.draw s
+  let bp := powers beta (maxArity d)
+  let s ← if (gkrTables d).isEmpty then pure s else ch.blob s labelPsiCommit
+  let (zc, s) ← mapZ (fun (ti, o) s => zcZ ι ch d pub ti o s) (offsets d (zcTables d) 0) s
+  let (ic, s) ← mapZ (fun ((ti, o), (_, t0)) s => invZ ι limb ch d pub alpha bp ti o t0 s)
+    ((offsets d (gkrTables d) (zcRounds d)).zip (termOffsets d (gkrTables d) 0)) s
+  if (gkrTables d).isEmpty then .ok (zc.app ic)
+  else do
+    let (cc, _) ← channelZ ι limb ch d pub (zcRounds d + invRounds d) s
+    .ok ((zc.app ic).app cc)
+
+end Verifier
+
+end Dsig.Piop.ZkVerifier

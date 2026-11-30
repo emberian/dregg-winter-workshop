@@ -1375,11 +1375,126 @@ pub fn prove_zk(
 /// Verify a hiding-mode proof (`Libra` + column blinding + hiding `dsig-whir`) against `public`,
 /// returning any remaining `KeccakObligation`s. Crate-private: callers use [`verify_zk_closed`] or
 /// [`verify_zk_open`], so the obligations cannot be dropped silently.
+/// A claim the PIOP half of [`verify_zk`] leaves on committed column `column` of table `table`:
+/// its blinded extension `C_hat` (`n_t + 2` variables) has `value` at `point`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZkColumnClaim {
+    pub table: usize,
+    pub column: usize,
+    pub point: Vec<Ext5>,
+    pub value: Ext5,
+}
+
+/// A claim on the Libra mask bank: the mask of `slot`, read as a polynomial of degree
+/// `2^ell - 1` ([`limb_mask_opening_point`]), has `value` at `r`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZkLibraClaim {
+    pub slot: usize,
+    pub ell: usize,
+    pub r: Ext5,
+    pub value: Ext5,
+}
+
+/// A claim on base-field limb `limb` of the blinded inverse `psi_hat` of bus term `term` (terms
+/// numbered in `Schedule::gkrs` order): it has `value` at `point`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZkPsiClaim {
+    pub term: usize,
+    pub limb: usize,
+    pub point: Vec<Ext5>,
+    pub value: Ext5,
+}
+
+/// The claims of the PIOP half of [`verify_zk`], in the order it makes them; the WHIR openings
+/// of step 5 are these, mapped onto the batch and `psi` layouts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ZkClaims {
+    pub columns: Vec<ZkColumnClaim>,
+    pub libra: Vec<ZkLibraClaim>,
+    pub psi: Vec<ZkPsiClaim>,
+}
+
+/// The PIOP half of [`verify_zk`] (steps 1-4: shape, transcript, the masked sumchecks and their
+/// final checks) and the claims it leaves, **without the WHIR openings**: an `Ok` here does not
+/// verify a proof. It exists for the differential KAT against the Lean model
+/// (`Dsig.Piop.PiopZkVerifier`), whose claims are these.
+#[doc(hidden)]
+pub fn verify_zk_unopened(public: &PublicInputs, proof: &ZkPiopProof, t: &mut Transcript) -> Result<ZkClaims, ZkVerifyError> {
+    verify_zk_piop(public, proof, t).map(|half| half.claims)
+}
+
+/// What [`verify_zk_piop`] hands to the openings: the claims mapped onto each commitment.
+struct PiopHalf {
+    claims: ZkClaims,
+    layout: BatchLayout,
+    whir_plan: WhirPlan,
+    psi_params: Option<WhirParams>,
+    per_column_claims: Vec<Vec<(Vec<Ext5>, Ext5)>>,
+    libra_whir_claims: Vec<(Vec<Ext5>, Ext5)>,
+    psi_whir_claims: Vec<(usize, Vec<Ext5>, Ext5)>,
+}
+
 fn verify_zk(
     public: &PublicInputs,
     proof: &ZkPiopProof,
     t: &mut Transcript,
 ) -> Result<Vec<KeccakObligation>, ZkVerifyError> {
+    let PiopHalf { claims: _, layout, whir_plan, psi_params, per_column_claims, libra_whir_claims, psi_whir_claims } =
+        verify_zk_piop(public, proof, t)?;
+    let batch_params = whir_plan.batch();
+
+    // 5. Verify the batched opening and the `psi` opening.
+    let (mut batch_claims, anchor) = batched_claims(&layout, per_column_claims, libra_whir_claims);
+    match (anchor, proof.anchor_eval) {
+        (None, None) => {}
+        (Some(z), Some(v)) => {
+            t.absorb_ext(b"dsig-piop/zk/anchor-eval", &[v]);
+            batch_claims.push((z, v));
+        }
+        _ => return Err(ZkVerifyError::Shape),
+    }
+    match (&whir_plan, &proof.whir) {
+        (WhirPlan::Pair(pp), WhirOpenings::Pair(wp)) => {
+            let comm = proof.psi_commit.as_ref().ok_or(ZkVerifyError::Shape)?;
+            let pclaims = psi_claims(psi_whir_claims);
+            let mut branch = t.clone();
+            branch.absorb(b"dsig-piop/zk/open-pair", &[]);
+            dsig_whir::pair::verify_pair(pp, [&proof.batch_commit, comm], [&batch_claims, &pclaims], wp, &mut branch)
+                .map_err(ZkVerifyError::Whir)?;
+        }
+        (WhirPlan::Separate { .. }, WhirOpenings::Separate { batch, psi }) => {
+            if psi.is_some() != psi_params.is_some() {
+                return Err(ZkVerifyError::Shape);
+            }
+            let mut jobs = vec![(batch_params, &proof.batch_commit, batch_claims, batch)];
+            if let (Some(params), Some(comm), Some(wp)) = (&psi_params, &proof.psi_commit, psi) {
+                jobs.push((params.clone(), comm, psi_claims(psi_whir_claims), wp));
+            }
+            let checks = dsig_field::par::map_range(jobs.len(), 1, |j| {
+                let (params, comm, claims, wp) = &jobs[j];
+                let mut branch = t.clone();
+                branch.absorb(b"dsig-piop/zk/open-batch", &(j as u64).to_le_bytes());
+                dsig_whir::verify(params, comm, claims, wp, &mut branch).map_err(ZkVerifyError::Whir)
+            });
+            for check in checks {
+                check?;
+            }
+        }
+        _ => return Err(ZkVerifyError::Shape),
+    }
+
+    Ok(crate::oracle::Claims::new(public.descriptor()).keccak)
+}
+
+/// The Libra claims of one replayed masked sumcheck: slot `slot0 + i` at round `i`'s challenge.
+fn record_libra(claims: &mut ZkClaims, slot0: usize, raw_deg: usize, point: &[Ext5], mask_evals: &[Ext5]) {
+    let ell = zk_degree_params(raw_deg).0;
+    for (i, (&r, &value)) in point.iter().zip(mask_evals).enumerate() {
+        claims.libra.push(ZkLibraClaim { slot: slot0 + i, ell, r, value });
+    }
+}
+
+fn verify_zk_piop(public: &PublicInputs, proof: &ZkPiopProof, t: &mut Transcript) -> Result<PiopHalf, ZkVerifyError> {
     public.check_except(&[]).map_err(ZkVerifyError::PublicInputs)?;
     let desc = public.descriptor();
     let pub_cols = public.columns();
@@ -1405,7 +1520,6 @@ fn verify_zk(
     let libra_wvars = layout.blocks[libra_block].0;
     let psi_lay = psi_layout(desc, &plan);
     let whir_plan = whir_plan(layout.vars, psi_lay.as_ref().map(|l| l.vars)).map_err(|_| ZkVerifyError::Shape)?;
-    let batch_params = whir_plan.batch();
     t.absorb(b"dsig-piop/zk/batch-commit", &proof.batch_commit.to_bytes());
 
     let alpha = t.challenge_ext();
@@ -1425,13 +1539,14 @@ fn verify_zk(
     let mut libra_whir_claims: Vec<(Vec<Ext5>, Ext5)> = Vec::new();
     let mut psi_whir_claims: Vec<(usize, Vec<Ext5>, Ext5)> = Vec::new();
     let mut slot_cursor = 0usize;
-
+    let mut claims = ZkClaims::default();
 
     let eval_col_ext = |ti: usize,
                         c: usize,
                         pt: &[Ext5],
                         sent_iter: &mut core::slice::Iter<'_, Ext5>,
-                        per_column_claims: &mut [Vec<(Vec<Ext5>, Ext5)>]|
+                        per_column_claims: &mut [Vec<(Vec<Ext5>, Ext5)>],
+                        claims: &mut ZkClaims|
      -> Result<Ext5, ZkVerifyError> {
         let table = &desc.tables()[ti];
         let n_t = table.log_rows();
@@ -1440,6 +1555,7 @@ fn verify_zk(
             ColumnKind::Committed => {
                 let val = *sent_iter.next().ok_or(ZkVerifyError::Shape)?;
                 per_column_claims[col_block[ti][c].ok_or(ZkVerifyError::Shape)?].push((pt.to_vec(), val));
+                claims.columns.push(ZkColumnClaim { table: ti, column: c, point: pt.to_vec(), value: val });
                 val
             }
             ColumnKind::Public => z01_scale * poly::mle_eval_base(&pub_cols[ti][c], &pt[..n_t]),
@@ -1455,6 +1571,7 @@ fn verify_zk(
         let gpows = protocol::powers(t.challenge_ext(), zc.gates.len());
         let tau = t.challenge_exts(m);
         let raw_deg = zc.degree + 1;
+        let slot0 = slot_cursor;
         let (point, reduced_f) = replay_masked_sumcheck(
             m,
             raw_deg,
@@ -1466,6 +1583,7 @@ fn verify_zk(
             t,
         )?;
 
+        record_libra(&mut claims, slot0, raw_deg, &point, &zp.sumcheck.mask_evals);
         let n_comm_refs = zc.refs.iter().filter(|&&c| table.columns()[c].kind() == ColumnKind::Committed).count();
         if zp.committed_evals.len() != n_comm_refs {
             return Err(ZkVerifyError::Shape);
@@ -1473,7 +1591,7 @@ fn verify_zk(
         let mut sent_iter = zp.committed_evals.iter();
         let mut vals = Vec::with_capacity(zc.refs.len());
         for &c in &zc.refs {
-            vals.push(eval_col_ext(zc.table, c, &point, &mut sent_iter, &mut per_column_claims)?);
+            vals.push(eval_col_ext(zc.table, c, &point, &mut sent_iter, &mut per_column_claims, &mut claims)?);
         }
         t.absorb_ext(b"dsig-piop/zk/zc-evals", &zp.committed_evals);
 
@@ -1494,6 +1612,7 @@ fn verify_zk(
         let ipows = protocol::powers(t.challenge_ext(), g.terms.len());
         let tau = t.challenge_exts(m);
         let raw_deg = 4;
+        let slot0 = slot_cursor;
         let (point, reduced_f) = replay_masked_sumcheck(
             m,
             raw_deg,
@@ -1505,6 +1624,7 @@ fn verify_zk(
             t,
         )?;
 
+        record_libra(&mut claims, slot0, raw_deg, &point, &ic.sumcheck.mask_evals);
         let n_comm_refs = g.refs.iter().filter(|&&c| table.columns()[c].kind() == ColumnKind::Committed).count();
         if ic.committed_evals.len() != n_comm_refs || ic.psi_evals.len() != 5 * g.terms.len() {
             return Err(ZkVerifyError::Shape);
@@ -1512,7 +1632,7 @@ fn verify_zk(
         let mut sent_iter = ic.committed_evals.iter();
         let mut vals = Vec::with_capacity(g.refs.len());
         for &c in &g.refs {
-            vals.push(eval_col_ext(g.table, c, &point, &mut sent_iter, &mut per_column_claims)?);
+            vals.push(eval_col_ext(g.table, c, &point, &mut sent_iter, &mut per_column_claims, &mut claims)?);
         }
         t.absorb_ext(b"dsig-piop/zk/inv-col-evals", &ic.committed_evals);
         t.absorb_ext(b"dsig-piop/zk/inv-psi-evals", &ic.psi_evals);
@@ -1526,6 +1646,7 @@ fn verify_zk(
                 let v = ic.psi_evals[5 * ti_local + limb];
                 lv[limb] = v;
                 psi_whir_claims.push((col_base + limb, lay.point(col_base + limb, &point), v));
+                claims.psi.push(ZkPsiClaim { term: term_offset + ti_local, limb, point: point.clone(), value: v });
             }
             psi_combined.push(combine_ext5_limbs(&lv));
         }
@@ -1552,6 +1673,7 @@ fn verify_zk(
         if cc.table_evals.len() != plan.gkrs.len() + plan.evals.len() {
             return Err(ZkVerifyError::Shape);
         }
+        let slot0 = slot_cursor;
         let (pt_bus, reduced_f) = replay_masked_sumcheck(
             m_bus,
             raw_deg,
@@ -1563,6 +1685,7 @@ fn verify_zk(
             t,
         )?;
 
+        record_libra(&mut claims, slot0, raw_deg, &pt_bus, &cc.sumcheck.mask_evals);
         let zeta = &pt_bus[n_max..n_max + 2];
         let mask_val = (Ext5::ONE - zeta[0]) * (Ext5::ONE - zeta[1]);
 
@@ -1583,7 +1706,7 @@ fn verify_zk(
             let mut sent_iter = comm_evals.iter();
             let mut vals = Vec::with_capacity(g.refs.len());
             for &c in &g.refs {
-                vals.push(eval_col_ext(g.table, c, &sub_pt, &mut sent_iter, &mut per_column_claims)?);
+                vals.push(eval_col_ext(g.table, c, &sub_pt, &mut sent_iter, &mut per_column_claims, &mut claims)?);
             }
             t.absorb_ext(b"dsig-piop/zk/bus-col-evals", comm_evals);
             t.absorb_ext(b"dsig-piop/zk/bus-psi-evals", psi_evals);
@@ -1596,6 +1719,7 @@ fn verify_zk(
                     let v = psi_evals[5 * ti_local + limb];
                     lv[limb] = v;
                     psi_whir_claims.push((col_base + limb, lay.point(col_base + limb, &sub_pt), v));
+                    claims.psi.push(ZkPsiClaim { term: t_off + ti_local, limb, point: sub_pt.clone(), value: v });
                 }
                 let psi_v = combine_ext5_limbs(&lv);
                 let term = &desc.buses()[b].terms()[k];
@@ -1618,7 +1742,7 @@ fn verify_zk(
             let mut sent_iter = comm_evals.iter();
             let mut vals = Vec::with_capacity(et.refs.len());
             for &c in &et.refs {
-                vals.push(eval_col_ext(et.table, c, &sub_pt, &mut sent_iter, &mut per_column_claims)?);
+                vals.push(eval_col_ext(et.table, c, &sub_pt, &mut sent_iter, &mut per_column_claims, &mut claims)?);
             }
             t.absorb_ext(b"dsig-piop/zk/eval-col-evals", comm_evals);
             let slot = protocol::slots(table, &et.refs);
@@ -1633,47 +1757,8 @@ fn verify_zk(
         }
     }
 
-    // 5. Verify the batched opening and the `psi` opening.
-    let (mut batch_claims, anchor) = batched_claims(&layout, per_column_claims, libra_whir_claims);
-    match (anchor, proof.anchor_eval) {
-        (None, None) => {}
-        (Some(z), Some(v)) => {
-            t.absorb_ext(b"dsig-piop/zk/anchor-eval", &[v]);
-            batch_claims.push((z, v));
-        }
-        _ => return Err(ZkVerifyError::Shape),
-    }
-    match (&whir_plan, &proof.whir) {
-        (WhirPlan::Pair(pp), WhirOpenings::Pair(wp)) => {
-            let comm = proof.psi_commit.as_ref().ok_or(ZkVerifyError::Shape)?;
-            let pclaims = psi_claims(psi_whir_claims);
-            let mut branch = t.clone();
-            branch.absorb(b"dsig-piop/zk/open-pair", &[]);
-            dsig_whir::pair::verify_pair(pp, [&proof.batch_commit, comm], [&batch_claims, &pclaims], wp, &mut branch)
-                .map_err(ZkVerifyError::Whir)?;
-        }
-        (WhirPlan::Separate { .. }, WhirOpenings::Separate { batch, psi }) => {
-            if psi.is_some() != psi_info.is_some() {
-                return Err(ZkVerifyError::Shape);
-            }
-            let mut jobs = vec![(batch_params, &proof.batch_commit, batch_claims, batch)];
-            if let (Some((params, _)), Some(comm), Some(wp)) = (&psi_info, &proof.psi_commit, psi) {
-                jobs.push((params.clone(), comm, psi_claims(psi_whir_claims), wp));
-            }
-            let checks = dsig_field::par::map_range(jobs.len(), 1, |j| {
-                let (params, comm, claims, wp) = &jobs[j];
-                let mut branch = t.clone();
-                branch.absorb(b"dsig-piop/zk/open-batch", &(j as u64).to_le_bytes());
-                dsig_whir::verify(params, comm, claims, wp, &mut branch).map_err(ZkVerifyError::Whir)
-            });
-            for check in checks {
-                check?;
-            }
-        }
-        _ => return Err(ZkVerifyError::Shape),
-    }
-
-    Ok(crate::oracle::Claims::new(desc).keccak)
+    let psi_params = psi_info.map(|(params, _)| params);
+    Ok(PiopHalf { claims, layout, whir_plan, psi_params, per_column_claims, libra_whir_claims, psi_whir_claims })
 }
 
 /// Hooks for the batched openings' teeth: commit a batch (or `psi` stack) whose block

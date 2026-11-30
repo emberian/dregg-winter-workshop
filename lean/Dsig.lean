@@ -26,6 +26,7 @@ import Dsig.Piop.TwistInterp
 import Dsig.Piop.Ext5Inv
 import Dsig.Piop.PiopVerifier
 import Dsig.Piop.PiopFs
+import Dsig.Piop.PiopZkVerifier
 import Dsig.Piop.PiopSound
 import Dsig.Piop.PiopSoundTeeth
 import Dsig.Piop.PiopSoundRun
