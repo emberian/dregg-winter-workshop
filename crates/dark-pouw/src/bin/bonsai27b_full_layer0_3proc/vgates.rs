@@ -1173,7 +1173,8 @@ mod tests {
         // (`bit_floor_error`, `bit_floor_error_tight`); all ones is `u = 2^61 - 1 >= p`.
         // Both masks always wrap, so the error is a fixed function of `r = (x + half) mod 2^S` (`bit_floor_error` with
         // `U = u - p`): `2^61 - 2^S` has low part 0 and `U mod 2^S = 2^S - 1`, so `e = -[r = 0]`; `2^61 - 1` has low part
-        // `2^S - 1 >= 1` and `U mod 2^S = 2^S - 2`, so `e = [r >= 2]`. An honest mask gives neither pattern.
+        // `2^S - 1 >= 1` and `U mod 2^S = 2^S - 2`, so `e = [r >= 2]`. A uniform mask gives either pattern on a run only for a few
+        // specific values of `u` (such as `p - 1`), so hundreds of runs matching it show the injection fired.
         let xs_e = [X_HALF, X_ZERO, -X_ZERO, (1 << VB) - 1, -(1 << VB) + 1, -(1 << VB) + (1 << S), X_ZERO + 1];
         for half in [false, true] {
             for (class, tag) in [("bit_lowzero", "new-lowzero"), ("bit_allones", "new-allones")] {
