@@ -103,7 +103,8 @@ accepts `counter_replay` (`GlueSoundTooth.lean`).
 
 `RUSTFLAGS='-C target-cpu=native' cargo run --release -p panzk-passkey --example passkey -- VECTOR 3`,
 median of 3, with dsig's thread count set by `DSIG_THREADS`. Proof sizes are deterministic.
-The timings come from shared boxes and are noisy.
+The timings come from shared boxes and are noisy. The bb2 run's log is on that box, under the
+lane's directory, and the hbox runs' are the build queue's job outputs.
 
 | | `valid` (132-byte clientDataJSON) | `valid_chrome_member` (241 bytes) |
 | --- | --- | --- |
@@ -112,8 +113,8 @@ The timings come from shared boxes and are noisy.
 | glue gates | 45,193 | 50,569 |
 | prove, bb2 (EPYC-Milan, 32 threads, load ≈ 10, `2fffd96`) | 33.5 s | |
 | prove, hbox (i9-12900 pinned to 16 threads, load 6 → 23, `43dfe85`), 1 / 4 / 32 threads | 115.5 / 63.9 / 42.0 s | 76.3 s (32 threads) |
-| verify | 0.40–0.55 s | 0.81 s |
-| peak RSS | 10.7–11.2 GB | |
+| verify | 0.38–0.55 s | 0.81 s |
+| peak RSS (`/usr/bin/time -v`) | 10.2–10.6 GiB | |
 
 Prover by phase (`valid`, bb2): P-256 19.1 s, SHA-256 (7 blocks) 8.6 s, automaton 3.4 s, opening
 0.84 s, witness 0.74 s, wiring 0.59 s, commit 0.12 s, glue 0.04 s, Twist 0.03 s. At one thread
