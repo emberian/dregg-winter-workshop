@@ -647,6 +647,62 @@ impl ParityCertificate {
     }
 }
 
+/// A deterministic parity automaton (`Dsig.Horn.Omega.Dpa`): `step[q][a]` and `prio[q]`.
+pub struct Dpa {
+    pub init: u64,
+    pub step: Vec<Vec<u64>>,
+    pub prio: Vec<u64>,
+}
+
+/// A nondeterministic Büchi automaton (`Dsig.Horn.Omega.Nba`): `step[q][a]` lists successors.
+pub struct Nba {
+    pub init: u64,
+    pub step: Vec<Vec<Vec<u64>>>,
+    pub accepting: Vec<bool>,
+}
+
+/// `Dsig.Horn.Omega.dpaProduct`: Adam moves along the structure, the automaton follows on the letter
+/// of the world left; position `w * Q + q`. Eve winning from `w0 * Q + init` means every infinite
+/// path from `w0` is accepted (`allPaths_accepted_of_eveWins`).
+pub fn dpa_product(succs: &[Vec<u64>], letter: &[u64], d: &Dpa) -> Result<Game, String> {
+    let q = d.prio.len();
+    if d.step.len() != q || d.step.iter().flatten().any(|&x| x as usize >= q) || d.init as usize >= q {
+        return Err("the automaton's transitions leave its states".into());
+    }
+    let mut g = Game { eve: Vec::new(), prio: Vec::new(), succs: Vec::new() };
+    for (w, ss) in succs.iter().enumerate() {
+        let a = *letter.get(w).ok_or("a world has no letter")? as usize;
+        for st in 0..q {
+            let next = *d.step[st].get(a).ok_or("a letter outside the automaton's alphabet")?;
+            g.eve.push(false);
+            g.prio.push(d.prio[st]);
+            g.succs.push(ss.iter().map(|&u| u * q as u64 + next).collect());
+        }
+    }
+    Ok(g)
+}
+
+/// `Dsig.Horn.Omega.nbaProduct`: Eve moves along the structure and picks the automaton's transition;
+/// priority 2 at accepting states. Eve winning from `w0 * Q + init` means some path from `w0` has an
+/// accepting run (`somePath_accepted_of_eveWins`).
+pub fn nba_product(succs: &[Vec<u64>], letter: &[u64], b: &Nba) -> Result<Game, String> {
+    let q = b.accepting.len();
+    if b.step.len() != q || b.step.iter().flatten().flatten().any(|&x| x as usize >= q) || b.init as usize >= q {
+        return Err("the automaton's transitions leave its states".into());
+    }
+    let mut g = Game { eve: Vec::new(), prio: Vec::new(), succs: Vec::new() };
+    for (w, ss) in succs.iter().enumerate() {
+        let a = *letter.get(w).ok_or("a world has no letter")? as usize;
+        for st in 0..q {
+            let nexts = b.step[st].get(a).ok_or("a letter outside the automaton's alphabet")?;
+            g.eve.push(true);
+            g.prio.push(if b.accepting[st] { 2 } else { 1 });
+            g.succs.push(ss.iter().flat_map(|&u| nexts.iter().map(move |&n| u * q as u64 + n)).collect());
+        }
+    }
+    Ok(g)
+}
+
 // ---- e-graphs ----
 
 /// An e-node of a term DAG; e-node `i` may only name children `< i`.
