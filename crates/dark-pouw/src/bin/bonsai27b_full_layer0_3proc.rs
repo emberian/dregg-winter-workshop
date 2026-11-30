@@ -495,7 +495,7 @@ fn suite_main(args: &[String], threads: usize, x0: &[f32], r: &RefOut, t: usize)
     let noise = max_abs_diff(&h1.y, &h2.y);
     println!("suite: honest run-to-run max|dy| = {noise:.3e}");
     // (class, deviating custodian, check disabled in the weakened run, what the deviation is)
-    let caught: [(&str, usize, &str, &str); 19] = [
+    let caught: [(&str, usize, &str, &str); 22] = [
         ("input_auth", 1, "mac", "wrong masked share in the authentication of the input mask rho"),
         ("input_rho", 1, "mac", "custodian reports a wrong share of the input mask rho to the client (shifts the input)"),
         ("linear", 1, "mac", "error added to the custodian's own share of qkv after the local projection"),
@@ -509,8 +509,11 @@ fn suite_main(args: &[String], threads: usize, x0: &[f32], r: &RefOut, t: usize)
         ("matmul_open", 1, "mac", "wrong share of E = X - A in the matrix Beaver opening"),
         ("gdn_open", 1, "mac", "wrong share of F_t = delta_t - B_t in the forward substitution"),
         ("trunc_open", 1, "mac", "wrong share of z = x + u in a field-linear truncation"),
-        ("trunc_dealer", 1, "dual", "truncation dealer deals wrong floor parts with consistent MACs"),
-        ("bias_and_hide", 0, "mac", "first truncation dealer biases its floors by 2, then as lead evaluator of the carry check shifts its share of e by 2 so the cube residual vanishes"),
+        ("bit_dealer", 1, "bits", "bit-dealt truncation: dealer deals the non-bit b_0 + 2^(s+8) (consistent MAC), which moves the output by 2^8"),
+        ("bit_tuple", 1, "bits", "bit-check tuple dealer deals alpha^2 + delta (consistent MAC)"),
+        ("trunc_dealer", 1, "dual", "old construction (--trunc-dual): truncation dealer deals wrong floor parts with consistent MACs"),
+        ("bias_and_hide", 0, "mac", "old construction (--trunc-dual): first truncation dealer biases its floors by 2, then as lead evaluator of the carry check shifts its share of e by 2 so the cube residual vanishes"),
+        ("cube_tuple", 1, "dual", "old construction (--trunc-dual): carry-check tuple dealer deals alpha^2 + delta (consistent MAC)"),
         ("spline_open", 1, "mac", "wrong share of z = t + u in a spline opening"),
         ("spline_dealer", 1, "dual", "spline dealer scales the payload's constant term by 2^20 (consistent MAC half)"),
         ("spline_eval", 1, "mac", "evaluator adds an error to its spline output share"),
@@ -537,6 +540,8 @@ fn suite_main(args: &[String], threads: usize, x0: &[f32], r: &RefOut, t: usize)
         (row, rejected && weak_ok && range_alone && window_alone)
     };
     let fired = |m: &ModeResult| m.custodians.iter().any(|c| c.contains("\"tamper_fired\":true"));
+    // Classes that target the old two-dealer truncation run under it; every other class runs under the default.
+    let dual_only = |class: &str| matches!(class, "trunc_dealer" | "bias_and_hide" | "cube_tuple");
     let mut rows = Vec::new();
     let mut all_ok = true;
     let mode_b: [(&str, usize, &str, &str); 3] = [
@@ -560,12 +565,12 @@ fn suite_main(args: &[String], threads: usize, x0: &[f32], r: &RefOut, t: usize)
         let cands: Vec<usize> = if pref == 3 { vec![3] } else { vec![pref, (pref + 1) % 3, (pref + 2) % 3] };
         for cand in cands {
             who = cand;
-            weak = run_mode(mode, threads, false, x0, t, r, 10, &RunCfg { tamper: Some((class.into(), cand)), weaken: Some(weaken.into()), ..Default::default() });
+            weak = run_mode(mode, threads, false, x0, t, r, 10, &RunCfg { tamper: Some((class.into(), cand)), weaken: Some(weaken.into()), trunc_dual: dual_only(class), ..Default::default() });
             if matches!(&weak, Ok(w) if fired(w)) {
                 break;
             }
         }
-        let strong = run_mode(mode, threads, false, x0, t, r, 10, &RunCfg { tamper: Some((class.into(), who)), ..Default::default() });
+        let strong = run_mode(mode, threads, false, x0, t, r, 10, &RunCfg { tamper: Some((class.into(), who)), trunc_dual: dual_only(class), ..Default::default() });
         let rejected = strong.is_err();
         let (weak_ok, weak_fired, diff) = match &weak {
             Ok(w) => (true, fired(w), max_abs_diff(&w.y, &h1.y)),
@@ -579,11 +584,38 @@ fn suite_main(args: &[String], threads: usize, x0: &[f32], r: &RefOut, t: usize)
         };
         println!("suite: {class:>12} (custodian {who}): real checker {}, weakened (-{weaken}) {}, max|dy| {diff:.3e} -> {}", if rejected { "REJECTS" } else { "ACCEPTS" }, if weak_ok { "accepts" } else { "rejects" }, if tooth { "tooth" } else { "FAIL" });
         rows.push(format!(
-            "{{\"mode\":\"{mode}\",\"class\":\"{class}\",\"custodian\":{who},\"deviation\":\"{what}\",\"real_checker\":\"{}\",\"real_outcome\":{:?},\"weakened_check_disabled\":\"{weaken}\",\"weakened_accepts\":{weak_ok},\"weakened_tamper_fired\":{weak_fired},\"weakened_max_abs_dy\":{},\"weakened_dy_above_honest_noise\":{},\"tooth\":{tooth}}}",
+            "{{\"mode\":\"{mode}\",\"class\":\"{class}\",\"truncation\":\"{}\",\"custodian\":{who},\"deviation\":\"{what}\",\"real_checker\":\"{}\",\"real_outcome\":{:?},\"weakened_check_disabled\":\"{weaken}\",\"weakened_accepts\":{weak_ok},\"weakened_tamper_fired\":{weak_fired},\"weakened_max_abs_dy\":{},\"weakened_dy_above_honest_noise\":{},\"tooth\":{tooth}}}",
+            if dual_only(class) { "dual" } else { "bits" },
             if rejected { "rejects" } else { "accepts" },
             why,
             if diff.is_finite() { format!("{diff:.4e}") } else { "null".into() },
             diff > noise,
+        ));
+    }
+    // Dealer deviations the bit-dealt truncation does not need to catch: a valid other mask. The real checker must
+    // accept, and the output stays within the honest envelope (an honest run with a different mask).
+    let mut harmless_rows = Vec::new();
+    for (class, what) in [("bit_flip", "bit-dealt truncation: dealer flips bit b_s of its mask (consistent MAC), i.e. deals a different valid mask")] {
+        let mut res = Err(String::new());
+        let mut who = 1;
+        for cand in [1, 2, 0] {
+            who = cand;
+            res = run_mode("a", threads, false, x0, t, r, 10, &RunCfg { tamper: Some((class.into(), cand)), ..Default::default() });
+            if matches!(&res, Ok(w) if fired(w)) {
+                break;
+            }
+        }
+        let (acc, f, diff, cos) = match &res {
+            Ok(w) => (true, fired(w), max_abs_diff(&w.y, &h1.y), w.cos_y),
+            Err(_) => (false, false, f64::NAN, f64::NAN),
+        };
+        let ok = acc && f;
+        all_ok &= ok;
+        println!("suite: harmless {class:>9} (custodian {who}): real checker {} (fired {f}), cos {cos:.6}, max|dy| {diff:.3e} vs honest noise {noise:.3e} -> {}", if acc { "ACCEPTS" } else { "REJECTS" }, if ok { "ok" } else { "FAIL" });
+        harmless_rows.push(format!(
+            "{{\"class\":\"{class}\",\"custodian\":{who},\"deviation\":\"{what}\",\"real_checker_accepts\":{acc},\"tamper_fired\":{f},\"cos_y\":{},\"max_abs_dy\":{},\"honest_run_to_run_max_abs_dy\":{noise:.4e},\"ok\":{ok}}}",
+            if cos.is_finite() { format!("{cos:.7}") } else { "null".into() },
+            if diff.is_finite() { format!("{diff:.4e}") } else { "null".into() },
         ));
     }
     // Dealer-free mode: the helper of the distributed spline-key generation cheats.
@@ -636,7 +668,7 @@ fn suite_main(args: &[String], threads: usize, x0: &[f32], r: &RefOut, t: usize)
         ));
     }
     let json = format!(
-        "{{\n\"benchmark\":\"bonsai27b_3proc_malicious_suite\",\n\"dealer_free\":{},\n\"tokens\":{t},\n\"threads_per_process\":{threads},\n\"tamper_delta\":{},\n\"honest\":{{\"wall_ms\":[{:.1},{:.1}],\"cos_y\":[{:.7},{:.7}],\"run_to_run_max_abs_dy\":{noise:.4e}}},\n\"caught\":[\n{}\n],\n\"not_applicable\":[{}],\n\"range_input\":{input_row},\n\"open_gaps\":[\n{}\n],\n\"all_teeth\":{all_ok}\n}}\n",
+        "{{\n\"benchmark\":\"bonsai27b_3proc_malicious_suite\",\n\"dealer_free\":{},\n\"tokens\":{t},\n\"threads_per_process\":{threads},\n\"tamper_delta\":{},\n\"honest\":{{\"wall_ms\":[{:.1},{:.1}],\"cos_y\":[{:.7},{:.7}],\"run_to_run_max_abs_dy\":{noise:.4e}}},\n\"truncation\":\"bits (trunc_x); classes marked dual run under --trunc-dual\",\n\"caught\":[\n{}\n],\n\"harmless\":[\n{}\n],\n\"not_applicable\":[{}],\n\"range_input\":{input_row},\n\"open_gaps\":[\n{}\n],\n\"all_teeth\":{all_ok}\n}}\n",
         SUITE_DEALER_FREE.load(std::sync::atomic::Ordering::Relaxed),
         mpc::TAMPER_DELTA,
         h1.wall_ms,
@@ -644,6 +676,7 @@ fn suite_main(args: &[String], threads: usize, x0: &[f32], r: &RefOut, t: usize)
         h1.cos_y,
         h2.cos_y,
         rows.join(",\n"),
+        harmless_rows.join(",\n"),
         not_applicable.join(","),
         gap_rows.join(",\n"),
     );
