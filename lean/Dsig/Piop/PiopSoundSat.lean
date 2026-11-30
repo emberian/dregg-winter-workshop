@@ -11,6 +11,9 @@
    differ, or a LinMem bus with a tuple pushed and popped a different number of times, gives
    the hypotheses of `verify_bus_sound` on that bus's rows.
 4. `piop_sound`: `¬ Sat d pub C` bounds the accepting runs whose claims hold on `C`.
+
+`Sat` has no Keccak conjunct and `verify` no Keccak step: a descriptor's `keccakCalls` are
+outside both, and the Keccak relations are the caller's obligations (`KeccakObligation`).
 -/
 import Dsig.Piop.PiopSoundBal
 
@@ -63,7 +66,8 @@ theorem validateTable_rows {t : EmitTable} (h : validateTable t = .ok ()) :
   obtain ⟨hc, _⟩ := ite_jp h
   simpa using hc
 
-/-- What the PIOP soundness theorems need of a descriptor; `validateDescriptor` establishes it. -/
+/-- The part of `validateDescriptor`'s checks the PIOP soundness theorems use (it omits the name,
+column-count, multiplicity-column and range-column checks, and the gate degree's lower bound). -/
 structure Admissible (d : CanonicalDescriptor) : Prop where
   rows : ∀ t ∈ d.tables, 1 ≤ t.logRows ∧ t.logRows ≤ 24
   gates : ∀ g ∈ d.polyGates, (findTable d g.table).isSome ∧ exprDegree g.expr ≤ 8

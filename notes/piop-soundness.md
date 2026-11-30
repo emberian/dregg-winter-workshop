@@ -145,9 +145,63 @@ soundness is a separate theorem, and the composition is a corollary.
 2. **KAT gaps**: no deferred columns (`verify_deferring` with a nonempty list) and no LinMem
    fixture (the `umem_rw` witness builder lives in `tests/dfa_and_umem.rs`); `ZeroDenominator`
    never exercised.
-3. **Hiding mode** (`verify_zk`, `crates/dsig-piop/src/zk.rs`): not started. Libra masking adds
-   `rho` (the masked claim `F + rho G`) and the blinded inverse check; `zk.rs` is being changed by
-   another workstream (WHIR fold plans, paired openings), so model it at HEAD and announce on the
-   bus before relying on it.
+3. **Hiding mode** (`verify_zk`, `crates/dsig-piop/src/zk.rs` as of 3aebd95): not started in Lean;
+   design below ("The hiding mode"). Another workstream is changing `zk.rs` (WHIR fold plans,
+   paired openings): model it at HEAD and announce on the bus before relying on it.
 4. **PCS composition**: `ClaimsOk` is discharged by the commitment scheme's opening soundness
    (WHIR / binary PCS); the corollary composing it is not stated.
+
+## The hiding mode (`verify_zk`), design
+
+`verify_zk` is a different protocol from `verify_deferring`, not `verify` plus masks: there is
+no GKR. Read at 3aebd95 (`zk.rs:1316`):
+
+1. Statement binding; the batch WHIR commitment absorbed; `alpha`, `beta` (as in `verify`);
+   the `psi` commitment (blinded denominator inverses, five base-field limbs per term).
+2. Per zerocheck table (`m = n + 2` rounds over `(x, z0, z1)`): `gamma` powers, `tau`
+   (`m` values), a Libra-masked sum-check (`replay_masked_sumcheck`: the prover sends
+   `S_G`, the verifier draws `rho`, the claim starts at `rho S_G`, rounds of `d_zk` values with
+   the value at `1` derived, `d_zk = 2^ell - 1 >= raw_deg`), the mask evaluations
+   `g_i(r_i)` (each a WHIR claim on the Libra block), then
+   `F(r) = claim - rho Σ g_i(r_i)` against `eq(tau, r) (1 - z0)(1 - z1) Σ gamma^j gate_j(evals)`;
+   committed evaluations are claims on the blinded columns `C^(x, z0, z1)`, public and
+   preprocessed ones are their MLE times `(1 - z0)(1 - z1)`.
+3. Per bus table: the inverse check, a masked zerocheck of
+   `eq(tau, ·)(1 - z0)(1 - z1) Σ_k iota^k (den_k psi_k - 1)` (`iota` powers over the table's
+   terms, `raw_deg = 4`), with `psi` evaluations as WHIR claims on the `psi` commitment.
+4. The channel check: one masked sum-check over `n_max + 2` variables of
+   `(1 - z0)(1 - z1) Σ_b lambda^b Σ_{terms of b} 2^{-(n_max - n_t)} num · psi` against `0`
+   (`raw_deg = 3`; the replication factor makes each row of a smaller table count once).
+5. The batched WHIR opening and the `psi` opening (the PCS: `ClaimsOk` on `C^`, `psi^` and
+   the Libra masks).
+
+Statement (target): for a validated `d`, a ring embedding, and the committed oracles as the
+extracted witness (`C^` with `C^(x, 0, 0) = C(x)`, `psi^`, the Libra masks `G`), if
+`¬ Sat d pub C` then the runs of the Lean `verifyZk` that accept with every WHIR claim holding
+on those oracles number at most `zkErr d` of `|S|`, any prover. With the plain theorems as
+the template:
+
+- masked sum-check soundness: if `Σ_cube F ≠ 0` then `Σ_cube (F + rho G) ≠ rho S_G` except for
+  one `rho` (a linear equation in `rho`; `rho` is drawn after `S_G`), and then the usual
+  sum-check count with degree `d_zk` per round, the mask claims holding (`sumcheck_sound_terms`
+  on `F + rho G`, the unmasking `libra::unmask` an identity given true `g_i(r_i)`);
+- zerocheck on the slice: the cube sum of `eq(tau, ·)(1 - z0)(1 - z1) g(C^)` is the
+  `z = 0` slice's, so `zerocheck_sound`'s argument applies with `n + 2` variables and the true
+  columns `C^(·, 0, 0) = C`; error `(G - 1) + (n + 2) + 1 + (n + 2) d_zk`;
+- inverse check: the same with `iota` over the terms: off a `K - 1 + (n + 2) + 1 + (n + 2) d_zk`
+  event, `den_k(x) psi_k(x, 0, 0) = 1` on every row, so no denominator vanishes and
+  `psi = 1 / den` on the slice;
+- channel check: off a `(B - 1) + 1 + (n_max + 2) d_zk` event (`lambda` over the `B` buses),
+  every bus has `Σ_rows num / den = 0`, which is `BalEvent` on the bus's rows at `(alpha, beta)`:
+  `logup_count` and the bus clauses of `Sat` (`PiopSoundSat` sections 5-7) apply unchanged;
+- `zkErr d`: the larger of the gate case and the bus case (inverse and channel and
+  `logup_count`), as `piopErr`.
+
+Steps: (a) the Lean `verifyZk` against a channel, with the interactive channel and a
+Fiat-Shamir channel over `ZkPiopProof` bytes; (b) its differential KAT against `verify_zk`
+(honest proofs from `prove_zk` with a fixed `XofRng` seed, tampered ones); (c) the masked
+sum-check lemma; (d) the three phase theorems and their placement in the run (as
+`PiopSoundRun`); (e) `piop_zk_sound` from `PiopSoundSat`'s bus clauses; (f) teeth: no `rho`
+(a prover that knows `G` before `rho` fakes a nonzero sum), no inverse check, no channel
+check, no `(1 - z0)(1 - z1)` factor (a blinded copy off the slice satisfies the gates).
+
