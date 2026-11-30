@@ -35,7 +35,7 @@ use dsig_field::{Fp, Transcript};
 use dsig_piop::ir::ColumnKind;
 use dsig_piop::{
     DescriptorError, PiopDescriptor, PublicInputs, Witness, WitnessError, ZkPiopProof,
-    ZkVerifyError, prove_zk, verify_zk,
+    ZkVerifyError, prove_zk, verify_zk_closed,
 };
 
 const PROTOCOL: &[u8] = b"panzk-prove";
@@ -408,12 +408,8 @@ pub fn prove(w: &Witness, seed: [u8; 32]) -> ZkPiopProof {
     proof
 }
 
-/// Verify `proof` against the public columns alone.
+/// Verify `proof` against the public columns alone. Compiled descriptors have no Keccak calls,
+/// so a proof that leaves a Keccak obligation is refused (`verify_zk_closed`).
 pub fn verify(public: &PublicInputs, proof: &ZkPiopProof) -> Result<(), ZkVerifyError> {
-    let obligations = verify_zk(public, proof, &mut Transcript::new(PROTOCOL))?;
-    assert!(
-        obligations.is_empty(),
-        "compiled descriptors have no Keccak calls"
-    );
-    Ok(())
+    verify_zk_closed(public, proof, &mut Transcript::new(PROTOCOL))
 }

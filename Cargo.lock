@@ -249,7 +249,7 @@ dependencies = [
 [[package]]
 name = "dsig-field"
 version = "0.1.0"
-source = "git+https://github.com/emberian/dsig-v2?rev=7cfcb5e46b104a54c84eeadcf088aa3f7553802c#7cfcb5e46b104a54c84eeadcf088aa3f7553802c"
+source = "git+https://github.com/emberian/dsig-v2?rev=563f7c438c8a6410b82f1b02ab3963a765a07f8b#563f7c438c8a6410b82f1b02ab3963a765a07f8b"
 
 [[package]]
 name = "dsig-field"
@@ -268,10 +268,10 @@ dependencies = [
 [[package]]
 name = "dsig-piop"
 version = "0.1.0"
-source = "git+https://github.com/emberian/dsig-v2?rev=7cfcb5e46b104a54c84eeadcf088aa3f7553802c#7cfcb5e46b104a54c84eeadcf088aa3f7553802c"
+source = "git+https://github.com/emberian/dsig-v2?rev=563f7c438c8a6410b82f1b02ab3963a765a07f8b#563f7c438c8a6410b82f1b02ab3963a765a07f8b"
 dependencies = [
- "dsig-field 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=7cfcb5e46b104a54c84eeadcf088aa3f7553802c)",
- "dsig-whir 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=7cfcb5e46b104a54c84eeadcf088aa3f7553802c)",
+ "dsig-field 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=563f7c438c8a6410b82f1b02ab3963a765a07f8b)",
+ "dsig-whir 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=563f7c438c8a6410b82f1b02ab3963a765a07f8b)",
 ]
 
 [[package]]
@@ -328,9 +328,9 @@ dependencies = [
 [[package]]
 name = "dsig-whir"
 version = "0.1.0"
-source = "git+https://github.com/emberian/dsig-v2?rev=7cfcb5e46b104a54c84eeadcf088aa3f7553802c#7cfcb5e46b104a54c84eeadcf088aa3f7553802c"
+source = "git+https://github.com/emberian/dsig-v2?rev=563f7c438c8a6410b82f1b02ab3963a765a07f8b#563f7c438c8a6410b82f1b02ab3963a765a07f8b"
 dependencies = [
- "dsig-field 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=7cfcb5e46b104a54c84eeadcf088aa3f7553802c)",
+ "dsig-field 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=563f7c438c8a6410b82f1b02ab3963a765a07f8b)",
 ]
 
 [[package]]
@@ -766,8 +766,8 @@ dependencies = [
 name = "panzk-prove"
 version = "0.1.0"
 dependencies = [
- "dsig-field 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=7cfcb5e46b104a54c84eeadcf088aa3f7553802c)",
- "dsig-piop 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=7cfcb5e46b104a54c84eeadcf088aa3f7553802c)",
+ "dsig-field 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=563f7c438c8a6410b82f1b02ab3963a765a07f8b)",
+ "dsig-piop 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=563f7c438c8a6410b82f1b02ab3963a765a07f8b)",
 ]
 
 [[package]]
