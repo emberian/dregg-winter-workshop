@@ -49,6 +49,7 @@ import all Qsag.Coding.AffineProximity
 import all Qsag.Coding.AboveJohnsonWhir
 import all Qsag.Coding.Beep
 import all Qsag.Coding.BeepReedSolomon
+import all Qsag.Coding.RateHalfJohnson
 import all Qsag.Coding.Cwyz26
 import all Qsag.Coding.GuruswamiSudan
 import all Qsag.Coding.ReedSolomon
@@ -464,6 +465,7 @@ run_cmd do
     `Qsag.Coding.AboveJohnsonWhir,
     `Qsag.Coding.Beep,
     `Qsag.Coding.BeepReedSolomon,
+    `Qsag.Coding.RateHalfJohnson,
     `Qsag.Coding.Cwyz26,
     `Qsag.Coding.GuruswamiSudan,
     `Qsag.Coding.ReedSolomon,
@@ -909,3 +911,5 @@ run_cmd do
 #print axioms Qsag.Beep.beep_fold_round
 #print axioms Qsag.Beep.checkWhirDeepListWitness_sound
 #print axioms Qsag.Beep.deepList_rate_half_certified
+#print axioms Qsag.RateHalfJohnson.table_certified
+#print axioms Qsag.RateHalfJohnson.check_entry_list
