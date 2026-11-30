@@ -99,6 +99,7 @@ private def term (names : List (String × Nat)) : Tok → Option STerm
 /-- `[!]rel(term, …)`, then the rest of the tokens. -/
 private def parseAtom (names : List (String × Nat)) (l : Nat) : List (Tok × Nat) →
     Except String (SAtom × List (Tok × Nat))
+  | (.bang, _) :: (.bang, _) :: _ => throw s!"line {l}: `!!` is not allowed; write the atom without negation"
   | (.bang, _) :: rest => do
     let (a, rest) ← parseAtom names l rest
     pure ({ a with neg := true }, rest)
@@ -155,15 +156,19 @@ def parsePolicy (text : String) : Except String PolicySpec := do
     | h :: b => pure (h, b)
     | [] => throw "empty policy"
   unless header.2.map (·.1) == [.ident "policy", .ident "v1"] do throw "first line must be `policy v1`"
-  let mut r : Raw := {}
+  -- names first, so a rule above a `name` line still reads it as the constant
+  let mut names : List (String × Nat) := []
+  for (l, ts) in body do
+    if let (.ident "name", _) :: (.ident x, _) :: (.num n, _) :: [] := ts then
+      if (names.lookup x).isSome then throw s!"line {l}: name {x} given twice"
+      names := names ++ [(x, n)]
+  let mut r : Raw := { names := names }
   for (l, ts) in body do
     match ts with
     | (.ident "domain", _) :: (.num n, _) :: [] =>
       if r.domain.isSome then throw s!"line {l}: domain given twice"
       r := { r with domain := some n }
-    | (.ident "name", _) :: (.ident x, _) :: (.num n, _) :: [] =>
-      if (r.names.lookup x).isSome then throw s!"line {l}: name {x} given twice"
-      r := { r with names := r.names ++ [(x, n)] }
+    | (.ident "name", _) :: (.ident _, _) :: (.num _, _) :: [] => pure ()
     | (.ident "request", _) :: rest =>
       if r.request.isSome then throw s!"line {l}: one request relation"
       let (rel, fs) ← parseHeader rest
@@ -197,7 +202,10 @@ def parsePolicy (text : String) : Except String PolicySpec := do
   let k := fields.length
   let decisions : List (String × Nat) :=
     [("allowed", k)] ++ (if r.denies.isEmpty then [] else [("denied", k)]) ++ [("permitted", k)]
-  let rels := (reqRel, k) :: r.inputs ++ derived ++ decisions
+  let declared := (reqRel, k) :: r.inputs ++ derived
+  for (n, _) in declared do
+    if reserved.contains n then throw s!"{n} is reserved for the policy's decision"
+  let rels := declared ++ decisions
   unless Dsig.Ir.allUniqueStrings (rels.map (·.1)) do
     throw s!"relation names must be distinct, and {reserved} are reserved"
   for (h, _) in r.derives do
@@ -268,6 +276,14 @@ def toolEdbUnapproved : List Fact := toolEdb.take 4
   | .error _ => false
 
 #guard (parsePolicy "policy v1\ndomain 2\nname agent 1\nrequest call(agent)\nallow if call(agent)\n").toOption.isNone
+-- a `name` below its use is still the constant
+#guard match parsePolicy "policy v1\ndomain 2\nrequest call(agent)\ninput grant(x)\nallow if grant(alice)\nname alice 1\n",
+    parsePolicy "policy v1\ndomain 2\nname alice 1\nrequest call(agent)\ninput grant(x)\nallow if grant(alice)\n" with
+  | .ok a, .ok b => a.strat.circuit == b.strat.circuit
+  | _, _ => false
+-- `denied` is reserved even without deny rules; `!!` is rejected
+#guard (parsePolicy "policy v1\ndomain 2\nrequest call(agent)\nderive denied(a) if call(a)\nallow if call(agent)\n").toOption.isNone
+#guard (parsePolicy "policy v1\ndomain 2\nrequest call(agent)\ninput b(x)\nallow if call(agent), !!b(agent)\n").toOption.isNone
 
 /-- The manifest `dsig-emit policy` writes: the stratified manifest and the named constants. -/
 def PolicySpec.manifest (s : PolicySpec) : String := s.strat.manifestWith s.names

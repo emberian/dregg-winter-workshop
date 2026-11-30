@@ -248,6 +248,10 @@ struct Inst {
     stratum: usize,
 }
 
+struct Keys {
+    key: HashMap<Fact, usize>,
+}
+
 struct Ground {
     herbrand: Vec<Fact>,
     key: HashMap<Fact, usize>,
@@ -276,7 +280,9 @@ fn ground(p: &Program) -> Ground {
 
 /// The public columns: the EDB bit of every Herbrand row and the goal key.
 pub fn public_columns(p: &Program, edb: &[Fact], goal: &Fact) -> Result<Columns, String> {
-    let g = ground(p);
+    // keys come from the Herbrand base alone; the ground instances are not needed here
+    let key: HashMap<Fact, usize> = p.herbrand().into_iter().enumerate().map(|(i, f)| (f, i)).collect();
+    let g = Keys { key };
     let th = 1usize << p.log_h;
     let mut e = vec![0u64; th];
     for f in edb {
