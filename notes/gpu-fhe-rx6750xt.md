@@ -401,18 +401,20 @@ With `alpha = 1` the reference equals C127's `ModUp` digit extension (checked in
 Every run starts from an output of words no residue can equal, and the gate records that the kernel it names
 was dispatched, so a kernel that writes nothing cannot pass on an earlier run's output.
 `lean/Hfhss/RnsBconvBytes.lean` proves the arithmetic: the shift recovers the centred lift, seven bytes recompose
-a word, the 13 diagonals recompose a product, and for `alpha <= 64` a diagonal fits u32 and the sum fits one
-Montgomery reduction (the u32 bound fails at 9,436 source primes).
+a word, the 13 byte diagonals of two words below `2^56` recompose their product, and for `alpha <= 64` a diagonal
+fits u32 and the sum fits one Montgomery reduction for primes below `2^55` (the u32 bound fails at 9,436 source
+primes). These are the arithmetic steps; no theorem covers the kernel's indexing or packing, which the gate checks.
 
 The sweep (`--bconv-only`: `alpha = beta` from 1 to 64 at 32,768 points, inside the cache, and 4,718,592 points,
 far past it, both kernels interleaved) has not run yet; the bench prints the bytes floor and an issue-slot ideal
-for each row. The issue-slot model: a 54-bit multiply-accumulate is 8 quarter-rate 32-bit multiplies (32 slots)
-in 64-bit words and 49/4 = 12.25 full-rate `v_dot4` slots byte-sliced. The rates of `v_mul_lo/hi_u32` and
-`v_dot4_u32_u8` are not published by AMD; quarter and full rate are the compiler's cost model, so this ideal is
-an estimate. With `alpha = beta`, a conversion moves `16 alpha` bytes per point and does `alpha^2` multiply-
-accumulates, so it turns from memory-bound to compute-bound at about `alpha = 8` in 64-bit words and
-`alpha = 20` byte-sliced on this card. In between, and above, the byte-sliced form's ideal is up to 2.6 times
-faster.
+for each row. The issue-slot lower bound: a 54-bit multiply-accumulate is 8 multiply instructions in 64-bit
+words and 49/4 = 12.25 `v_dot4` instructions byte-sliced, at most one instruction per lane per clock. AMD does not
+publish the rates of `v_mul_lo/hi_u32` or `v_dot4_u32_u8`; the compiler's cost model puts the multiplies at a
+quarter rate (32 slots per multiply-accumulate), which the bench prints as a model row, not a bound. With `alpha = beta`, a conversion moves `16 alpha` bytes per point and does `alpha^2` multiply-
+accumulates, so under the quarter-rate model it turns from memory-bound to compute-bound at about `alpha = 8` in 64-bit
+words and `alpha = 20` byte-sliced on this card, and above that the byte-sliced form is up to 2.6 times faster. If
+the multiplies issue at full rate, the 64-bit form needs only 8 slots and is faster than the byte-sliced one; the
+sweep decides which.
 
 ### Costed on other hardware
 
