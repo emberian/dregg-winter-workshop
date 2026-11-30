@@ -32,6 +32,7 @@ pub mod field;
 pub mod gemm;
 pub mod keccak_x4;
 pub mod limb_gemm;
+pub mod lpn_mask;
 pub mod par;
 pub mod pouw;
 pub mod proof_freivalds;
