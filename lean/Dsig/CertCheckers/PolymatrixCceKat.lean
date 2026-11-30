@@ -31,6 +31,8 @@ def katGame : Polymatrix 3 3 where
   pref := fun i a => (katPref.getD i.val []).getD a.val 0
   pen := fun i j a b => (((katPen.getD i.val []).getD j.val []).getD a.val []).getD b.val 0
 
+def katProf (l : List (Fin 3)) : Profile 3 3 := fun j => l.getD j.val 0
+
 def katMu : List (Profile 3 3 × Nat) :=
   [(katProf [0, 2, 0], 458442),
     (katProf [1, 0, 2], 3310714),
