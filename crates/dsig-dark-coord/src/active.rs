@@ -161,6 +161,12 @@ pub(crate) fn bucket_size(m: usize) -> usize {
         .expect("a bucket of 64 is far below the bound at MIN_BUCKETS") as usize
 }
 
+/// [`bucket_size`]`(CHUNK)`, computed once: full chunks are the common case.
+fn chunk_bucket_size() -> usize {
+    static B: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *B.get_or_init(|| bucket_size(CHUNK))
+}
+
 /// A uniform permutation of `0..n` from coins opened after the triples are fixed.
 fn permutation<C: Physical>(c: &mut C, n: usize) -> Result<Vec<usize>, Error> {
     let coins: Vec<Shares<Fp>> = (0..4).map(|_| c.coin_fp()).collect();
@@ -209,7 +215,7 @@ fn verify<L: Lane, C: Physical>(c: &mut C, p: &mut Pending<L>, check_cut: bool) 
         return Ok(());
     }
     let (x, y, z) = (std::mem::take(&mut p.x), std::mem::take(&mut p.y), std::mem::take(&mut p.z));
-    let b = bucket_size(m);
+    let b = if m == CHUNK { chunk_bucket_size() } else { bucket_size(m) };
     let buckets = m.max(MIN_BUCKETS);
     let n = buckets * b + b;
     let ta: Vec<Shares<L>> = (0..n).map(|_| L::random(c)).collect();
@@ -465,6 +471,7 @@ mod tests {
         assert_eq!(escape_log2(m as u64, b as u64, 0), 0.0);
         // The production chunk needs five triples per bucket; four would leave about `2^-60`.
         assert_eq!(bucket_size(CHUNK), 5);
+        assert_eq!(chunk_bucket_size(), 5);
         assert!(escape_log2(CHUNK as u64, 4, 4) > -STAT);
         assert_eq!(bucket_size(1), bucket_size(MIN_BUCKETS));
         assert!(bucket_size(MIN_BUCKETS) >= bucket_size(CHUNK));
