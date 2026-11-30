@@ -21,7 +21,7 @@ use crate::field61::{fp61_add, fp61_dot_rot, fp61_from_i64, fp61_mul, fp61_reduc
 use crate::mask_bind::{BindFlags, BindPrep, BindSpec};
 use crate::prg::DrawRange;
 use crate::spline3pc::{
-    beaver_mul_2pc, blend_scalar_adjacent_leaf_slots, gate_wires, omega_powers, run_gates, scalar_bind_finish, scalar_bind_prepare,
+    beaver_mul_2pc, blend_scalar_adjacent_leaf_slots, gate_wires, omega_powers, run_gates, scalar_bind_finish, scalar_bind_output, scalar_bind_prepare,
     scalar_gate_challenges, scalar_one_hot_residual, DealerTranscriptView, FaultInjection, PairSeeds, SpdzLayerContext, SplineError,
     SplineLayerResult, Wire, WireAuth,
 };
@@ -231,13 +231,18 @@ fn finish_gate(table: &SplineTable64Cubic, f: &Fin, p: Prep, vec_a: &[u64; K64],
     let g64 = p.gate as u64;
     let (c, a, b) = p.roles;
     let rz = scalar_one_hot_residual(&scalar_gate_challenges(pairs.seed(c), g64, &p.k_a, &p.k_b), vec_a, vec_b, p.tw);
-    let (zs, fl) = scalar_bind_finish(f.ctx, f.auth, &p.bind, &p.wa, vec_a, vec_b, f.omega_pw, f.faults);
     let hat_top = (p.hat_x >> FRAC_BITS64) as usize;
     let hl = (p.hat_x & ((1u32 << FRAC_BITS64) - 1)) as u64;
     let hat_top = hat_top & (K64 - 1);
     let ca: [u64; 4] = std::array::from_fn(|j| fp61_dot_rot(vec_a, &table.c[j], hat_top));
     let cb: [u64; 4] = std::array::from_fn(|j| fp61_dot_rot(vec_b, &table.c[j], hat_top));
-    // Dealer's 2-of-2 shares of `r_low^j`, then local shares of `dx^j = (hl - r_low)^j`.
+    if !f.faults.legacy_scalar_output {
+        let co: [(u64, u64); 4] = std::array::from_fn(|j| (ca[j], cb[j]));
+        let (y, zs, fl) = scalar_bind_output(f.ctx, f.auth, &p.bind, &p.wa, vec_a, vec_b, f.omega_pw, &co, hl, p.gate, f.faults);
+        return Ok((y, p.view, zs, DPF_KEY_BYTES64, rz, fl));
+    }
+    let (zs, fl) = scalar_bind_finish(f.ctx, f.auth, &p.bind, &p.wa, vec_a, vec_b, f.omega_pw, f.faults);
+    // Legacy: the key dealer's 2-of-2 shares of `r_low^j`, then local shares of `dx^j = (hl - r_low)^j`.
     let rs = rng.fp61::<3>(b"dark-nonlin/cspline64/rpow-shares", g64);
     let r = f.faults.dealt_r_low(p.gate, p.r_low);
     let (r1, r2, r3) = (r, r * r, r * r * r);
@@ -252,9 +257,9 @@ fn finish_gate(table: &SplineTable64Cubic, f: &Fin, p: Prep, vec_a: &[u64; K64],
     let d3a = fp61_sub(fp61_add(fp61_sub(hl3, m(3 * hl2, r1a)), m(3 * hl, r2a)), r3a);
     let d3b = fp61_sub(fp61_add(fp61_sub(0, m(3 * hl2, r1b)), m(3 * hl, r2b)), r3b);
     let bv = rng.fp61::<15>(b"dark-nonlin/cspline64/beaver-cubic", g64);
-    let (p1a, p1b) = beaver_mul_2pc(ca[1], cb[1], d1a, d1b, &bv[0..5]);
-    let (p2a, p2b) = beaver_mul_2pc(ca[2], cb[2], d2a, d2b, &bv[5..10]);
-    let (p3a, p3b) = beaver_mul_2pc(ca[3], cb[3], d3a, d3b, &bv[10..15]);
+    let (p1a, p1b) = beaver_mul_2pc(ca[1], cb[1], d1a, d1b, &bv[0..5], f.faults.legacy_triple_delta(p.gate));
+    let (p2a, p2b) = beaver_mul_2pc(ca[2], cb[2], d2a, d2b, &bv[5..10], 0);
+    let (p3a, p3b) = beaver_mul_2pc(ca[3], cb[3], d3a, d3b, &bv[10..15], 0);
     let mut y = [0u64; 3];
     y[c] = 0;
     y[a] = fp61_add(fp61_add(ca[0], p1a), fp61_add(p2a, p3a));

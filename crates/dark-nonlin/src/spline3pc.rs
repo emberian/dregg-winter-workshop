@@ -10,8 +10,9 @@
 //! - `EvalA` and `EvalB` exchange `u_A, u_B` ONLY with each other, never back to Dealer `c`.
 //! - All correlated randomness comes from counters reserved on the context's [`crate::prg::DealerPrg`], so two
 //!   layers evaluated on one context never share a stream. In-process the streams are one PRG; by party:
-//!   `c` chooses the masks, the `DPF` root seeds, the `r_low` shares and the 2PC Beaver triples of the scalar
-//!   output polynomial; `P` deals the blinding pads, every authenticated value and the one-hot check tuples.
+//!   `c` chooses the masks and the `DPF` root seeds (and, only under [`FaultInjection::legacy_scalar_output`], the
+//!   old scalar output's `r_low` shares and 2PC triples); `P` deals the blinding pads, every authenticated value,
+//!   the Beaver triples and square tuples of [`crate::mask_bind`] and the one-hot check tuples.
 //! - Every zero check is final only after [`SpdzLayerContext::verify_layer_batch`]; a caller that skips it does
 //!   not get the wire binding.
 //!
@@ -46,9 +47,12 @@
 //! `a_shifted_key_with_matching_bits_passes_dealer_w_fails_tie` in `tests/mask_binding.rs`, with
 //! [`FaultInjection::legacy_dealer_w`] reproducing the old design.
 //!
-//! Not closed for the scalar gates: the `r_low` shares and the 2PC Beaver triples of the output polynomial are
-//! still dealt by the key dealer and not checked, so a corrupt dealer can still add an error to a scalar gate's
-//! output.
+//! The output polynomial of the scalar gates is evaluated inside the same MPC (step 6 of [`crate::mask_bind`]):
+//! `[r_low]` from the tied bits, the evaluators' coefficient shares as authenticated inputs, the MAC preprocessor's
+//! Beaver triples. Before that the key dealer dealt the `r_low` shares and 2PC triples unchecked; that construction
+//! is kept as [`FaultInjection::legacy_scalar_output`] for the teeth `scalar_r_low_old_accepts_new_rejects` and
+//! `output_triple_old_accepts_new_rejects`. "Accepted" means the layer function returned `Ok` and
+//! [`SpdzLayerContext::verify_layer_batch`] passed.
 //!
 //! ## PRGs
 //! The DPF GGM tree expands seeds with `TurboSHAKE128` ([`crate::dpf`]); every dealer stream and the
@@ -138,9 +142,17 @@ pub struct FaultInjection {
     /// the next slot `i` of `alpha`'s leaf block. Not a unit vector, but `sum_i omega^i u_i = omega^alpha`, so the
     /// binding check passes; only the one-hot check rejects it.
     pub blend_binding_preserving: Option<(usize, u64)>,
-    /// Malicious key dealer (scalar gates): deal the evaluators shares of `r_low + delta` (and its powers) instead
-    /// of the mask's `r_low`. Not checked by anything in this crate (see the module docs).
+    /// Malicious key dealer (scalar gates), aiming at `r_low + delta` in the output polynomial. With
+    /// [`Self::legacy_scalar_output`]: deal the evaluators shares of `r_low + delta` and its powers. Otherwise its
+    /// only handle is the bits: input those of `r_a + r_b + r_c + delta`.
     pub scalar_r_low_delta: Option<(usize, u64)>,
+    /// Malicious key dealer (scalar gates), aiming at an additive error in the output product. With
+    /// [`Self::legacy_scalar_output`]: deal a 2PC Beaver triple whose product share for `b` is off by `delta`.
+    /// Otherwise its only handle is its broadcast share of the first opening of the output product: off by `delta`.
+    pub output_triple_delta: Option<(usize, u64)>,
+    /// The scalar output of 302a43b..03962f8: the key dealer deals the `r_low` shares and the 2PC Beaver triples of
+    /// the output polynomial, unchecked.
+    pub legacy_scalar_output: bool,
 }
 
 impl FaultInjection {
@@ -178,7 +190,15 @@ impl FaultInjection {
         }
     }
 
-    /// The `r_low` whose shares the key dealer deals to the evaluators of a scalar gate.
+    /// Legacy scalar output: the error in the dealt 2PC triple's product share for `b` on gate `gate`.
+    pub(crate) fn legacy_triple_delta(&self, gate: usize) -> u64 {
+        match self.output_triple_delta {
+            Some((g, d)) if g == gate && self.legacy_scalar_output => fp61_reduce_u64(d),
+            _ => 0,
+        }
+    }
+
+    /// The `r_low` whose shares the key dealer deals to the evaluators of a scalar gate (legacy output only).
     pub(crate) fn dealt_r_low(&self, gate: usize, r_low: u64) -> u64 {
         match self.scalar_r_low_delta {
             Some((g, d)) if g == gate => fp61_add(r_low, fp61_reduce_u64(d)),
@@ -434,10 +454,25 @@ pub(crate) fn scalar_bind_prepare(
 ) -> BindPrep {
     let r_sum = r_parts.iter().map(|&r| r as u64).sum::<u64>();
     let r_low = r_sum & ((1u64 << spec.frac_bits) - 1);
-    bind_prepare(ctx, auth, g64, spec, gate, faults, [w[0].r, w[1].r, w[2].r], [w[0].carry, w[1].carry, w[2].carry], r_sum, r_low, key_alpha, 1)
+    bind_prepare(ctx, auth, g64, spec, gate, faults, [w[0].r, w[1].r, w[2].r], [w[0].carry, w[1].carry, w[2].carry], r_sum, r_low, key_alpha, r_low)
 }
 
-/// The evaluators' binding inputs `A_p = sum_i omega^i vec_p[i]` and step 5 of [`crate::mask_bind`].
+/// Steps 5 and 6 of [`crate::mask_bind`] for a scalar gate: binding inputs `A_p = sum_i omega^i vec_p[i]`, then the
+/// authenticated output polynomial on the coefficient shares `coeffs` (`(c_{j,a}, c_{j,b})`, `j = 0..=d`). Returns
+/// the output shares, the zero checks and the flags. With [`FaultInjection::legacy_scalar_output`] the caller
+/// computes the output itself and only `zs, flags` here are used.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn scalar_bind_output(
+    ctx: &SpdzLayerContext, auth: &DrawRange, prep: &BindPrep, w: &[WireAuth; 3], vec_a: &[u64], vec_b: &[u64], omega_pw: &[u64],
+    coeffs: &[(u64, u64)], hat_low: u64, gate: usize, faults: &FaultInjection,
+) -> ([u64; 3], Vec<AuthShare3>, BindFlags) {
+    let a_sh = [(fp61_dot_lazy(vec_a, omega_pw), fp61_dot_lazy(vec_b, omega_pw))];
+    let (mut zs, flags, y) = crate::mask_bind::bind_finish_scalar_output(ctx, auth, prep, &a_sh, coeffs, hat_low, gate, faults);
+    zs.splice(0..0, w.iter().map(|x| x.z));
+    (y, zs, flags)
+}
+
+/// The evaluators' binding inputs `A_p = sum_i omega^i vec_p[i]` and step 5 of [`crate::mask_bind`] (legacy output).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn scalar_bind_finish(
     ctx: &SpdzLayerContext, auth: &DrawRange, prep: &BindPrep, w: &[WireAuth; 3], vec_a: &[u64], vec_b: &[u64], omega_pw: &[u64], faults: &FaultInjection,
@@ -521,16 +556,21 @@ pub fn eval_spline_layer_3pc(
             dpf_eval_full_into(&k_a, &mut vec_a);
             dpf_eval_full_into(&k_b, &mut vec_b);
             let rz = scalar_one_hot_residual(&scalar_gate_challenges(pairs.seed(c), g64, &k_a, &k_b), &vec_a, &vec_b, tw);
-            let (zs, fl) = scalar_bind_finish(ctx, auth, &prep, &wa, &vec_a, &vec_b, &omega_pw, faults);
-
             let (hat_top, hat_low) = ((hat_x >> FRAC_BITS) as usize, (hat_x & ((1u32 << FRAC_BITS) - 1)) as u64);
             let hat_top = hat_top & (K_BUCKETS - 1);
             let (a0_a, a1_a) = (fp61_dot_rot(&vec_a, &table.a0, hat_top), fp61_dot_rot(&vec_a, &table.a1, hat_top));
             let (a0_b, a1_b) = (fp61_dot_rot(&vec_b, &table.a0, hat_top), fp61_dot_rot(&vec_b, &table.a1, hat_top));
-            // 4. `r_low` share and 2PC Beaver triple
-            let rlow_sh0 = rng.fp61::<1>(b"dark-nonlin/spline/rlow-share", g64)[0];
-            let bv = rng.fp61::<5>(b"dark-nonlin/spline/beaver-2pc", g64);
-            out.push((eval_linear_term(c, a, b, a0_a, a0_b, a1_a, a1_b, hat_low, faults.dealt_r_low(gate, r_low), rlow_sh0, &bv), view, zs, kb, rz, fl));
+            let (y, zs, fl) = if faults.legacy_scalar_output {
+                let (zs, fl) = scalar_bind_finish(ctx, auth, &prep, &wa, &vec_a, &vec_b, &omega_pw, faults);
+                // Legacy: the key dealer's `r_low` share and 2PC Beaver triple.
+                let rlow_sh0 = rng.fp61::<1>(b"dark-nonlin/spline/rlow-share", g64)[0];
+                let bv = rng.fp61::<5>(b"dark-nonlin/spline/beaver-2pc", g64);
+                let r_low = faults.dealt_r_low(gate, r_low);
+                (eval_linear_term(c, a, b, a0_a, a0_b, a1_a, a1_b, hat_low, r_low, rlow_sh0, &bv, faults.legacy_triple_delta(gate)), zs, fl)
+            } else {
+                scalar_bind_output(ctx, auth, &prep, &wa, &vec_a, &vec_b, &omega_pw, &[(a0_a, a0_b), (a1_a, a1_b)], hat_low, gate, faults)
+            };
+            out.push((y, view, zs, kb, rz, fl));
         }
         Ok(out)
     })
@@ -540,11 +580,11 @@ pub fn eval_spline_layer_3pc(
 #[allow(clippy::too_many_arguments)]
 fn eval_linear_term(
     c: usize, a: usize, b: usize, a0_a: u64, a0_b: u64, a1_a: u64, a1_b: u64,
-    hat_low: u64, r_low: u64, r_low_a: u64, bv: &[u64; 5],
+    hat_low: u64, r_low: u64, r_low_a: u64, bv: &[u64; 5], bad: u64,
 ) -> [u64; 3] {
     let r_low_b = fp61_sub(r_low, r_low_a);
     let (ba_a, ba_b, bb_a, bb_b, bc_a) = (bv[0], bv[1], bv[2], bv[3], bv[4]);
-    let bc_b = fp61_sub(fp61_mul(fp61_add(ba_a, ba_b), fp61_add(bb_a, bb_b)), bc_a);
+    let bc_b = fp61_add(fp61_sub(fp61_mul(fp61_add(ba_a, ba_b), fp61_add(bb_a, bb_b)), bc_a), bad);
     let (e, f) = (fp61_add(fp61_sub(a1_a, ba_a), fp61_sub(a1_b, ba_b)), fp61_add(fp61_sub(r_low_a, bb_a), fp61_sub(r_low_b, bb_b)));
     let prod_a = fp61_add(bc_a, fp61_add(fp61_mul(e, bb_a), fp61_mul(f, ba_a)));
     let prod_b = fp61_add(bc_b, fp61_add(fp61_mul(e, bb_b), fp61_add(fp61_mul(f, ba_b), fp61_mul(e, f))));
@@ -630,18 +670,23 @@ pub fn eval_quad_spline_layer_3pc(
             dpf_eval_full_into(&k_a, &mut vec_a);
             dpf_eval_full_into(&k_b, &mut vec_b);
             let rz = scalar_one_hot_residual(&scalar_gate_challenges(pairs.seed(c), g64, &k_a, &k_b), &vec_a, &vec_b, tw);
-            let (zs, fl) = scalar_bind_finish(ctx, auth, &prep, &wa, &vec_a, &vec_b, &omega_pw, faults);
-
             let (hat_top, hat_low) = ((hat_x >> QUAD_FRAC_BITS) as usize, (hat_x & frac_mask) as u64);
             let hat_top = hat_top & (K_QUAD_BUCKETS - 1);
             let dot = |v: &[u64], t: &[u64]| fp61_dot_rot(v, t, hat_top);
             let (c0_a, c1_a, c2_a) = (dot(&vec_a, &table.c0), dot(&vec_a, &table.c1), dot(&vec_a, &table.c2));
             let (c0_b, c1_b, c2_b) = (dot(&vec_b, &table.c0), dot(&vec_b, &table.c1), dot(&vec_b, &table.c2));
-            let r_sh = rng.fp61::<2>(b"dark-nonlin/qspline/rlow-shares", g64);
-            let bv = rng.fp61::<10>(b"dark-nonlin/qspline/beaver-quad", g64);
-            let r_low = faults.dealt_r_low(gate, r_low);
-            let r_low_sq = fp61_mul(r_low, r_low);
-            let y = eval_quad_term(c, a, b, c0_a, c0_b, c1_a, c1_b, c2_a, c2_b, hat_low, r_low, r_low_sq, &r_sh, &bv);
+            let (y, zs, fl) = if faults.legacy_scalar_output {
+                let (zs, fl) = scalar_bind_finish(ctx, auth, &prep, &wa, &vec_a, &vec_b, &omega_pw, faults);
+                let r_sh = rng.fp61::<2>(b"dark-nonlin/qspline/rlow-shares", g64);
+                let bv = rng.fp61::<10>(b"dark-nonlin/qspline/beaver-quad", g64);
+                let r_low = faults.dealt_r_low(gate, r_low);
+                let r_low_sq = fp61_mul(r_low, r_low);
+                let bad = faults.legacy_triple_delta(gate);
+                (eval_quad_term(c, a, b, c0_a, c0_b, c1_a, c1_b, c2_a, c2_b, hat_low, r_low, r_low_sq, &r_sh, &bv, bad), zs, fl)
+            } else {
+                let co = [(c0_a, c0_b), (c1_a, c1_b), (c2_a, c2_b)];
+                scalar_bind_output(ctx, auth, &prep, &wa, &vec_a, &vec_b, &omega_pw, &co, hat_low, gate, faults)
+            };
             out.push((y, view, zs, kb, rz, fl));
         }
         Ok(out)
@@ -649,9 +694,9 @@ pub fn eval_quad_spline_layer_3pc(
 }
 
 #[inline]
-pub(crate) fn beaver_mul_2pc(x_a: u64, x_b: u64, y_a: u64, y_b: u64, bv5: &[u64]) -> (u64, u64) {
+pub(crate) fn beaver_mul_2pc(x_a: u64, x_b: u64, y_a: u64, y_b: u64, bv5: &[u64], bad: u64) -> (u64, u64) {
     let (ba_a, ba_b, bb_a, bb_b, bc_a) = (bv5[0], bv5[1], bv5[2], bv5[3], bv5[4]);
-    let bc_b = fp61_sub(fp61_mul(fp61_add(ba_a, ba_b), fp61_add(bb_a, bb_b)), bc_a);
+    let bc_b = fp61_add(fp61_sub(fp61_mul(fp61_add(ba_a, ba_b), fp61_add(bb_a, bb_b)), bc_a), bad);
     let e = fp61_add(fp61_sub(x_a, ba_a), fp61_sub(x_b, ba_b));
     let f = fp61_add(fp61_sub(y_a, bb_a), fp61_sub(y_b, bb_b));
     let p_a = fp61_add(bc_a, fp61_add(fp61_mul(e, bb_a), fp61_mul(f, ba_a)));
@@ -664,7 +709,7 @@ pub(crate) fn beaver_mul_2pc(x_a: u64, x_b: u64, y_a: u64, y_b: u64, bv5: &[u64]
 fn eval_quad_term(
     c: usize, a: usize, b: usize,
     c0_a: u64, c0_b: u64, c1_a: u64, c1_b: u64, c2_a: u64, c2_b: u64,
-    hat_low: u64, r_low: u64, r_low_sq: u64, r_sh: &[u64; 2], bv: &[u64; 10],
+    hat_low: u64, r_low: u64, r_low_sq: u64, r_sh: &[u64; 2], bv: &[u64; 10], bad: u64,
 ) -> [u64; 3] {
     let (r1_a, r1_b) = (r_sh[0], fp61_sub(r_low, r_sh[0]));
     let (r2_a, r2_b) = (r_sh[1], fp61_sub(r_low_sq, r_sh[1]));
@@ -677,8 +722,8 @@ fn eval_quad_term(
     let slope_a = fp61_add(c1_a, fp61_mul(c2_a, two_hl));
     let slope_b = fp61_add(c1_b, fp61_mul(c2_b, two_hl));
 
-    let (lin_a, lin_b) = beaver_mul_2pc(slope_a, slope_b, r1_a, r1_b, &bv[0..5]);
-    let (quad_a, quad_b) = beaver_mul_2pc(c2_a, c2_b, r2_a, r2_b, &bv[5..10]);
+    let (lin_a, lin_b) = beaver_mul_2pc(slope_a, slope_b, r1_a, r1_b, &bv[0..5], bad);
+    let (quad_a, quad_b) = beaver_mul_2pc(c2_a, c2_b, r2_a, r2_b, &bv[5..10], 0);
     let mut y = [0u64; 3];
     y[c] = 0;
     y[a] = fp61_add(fp61_sub(base_a, lin_a), quad_a);
