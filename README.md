@@ -29,10 +29,10 @@ Upstream libraries are used where they fit: `hellas-ai/catena-lang` with `hexpr`
   - SHA-256: one compression, `sha256Compress hin block = hout`, not the padded hash
     (`Emit/Sha256CompressSound.lean`).
   - AES-128-GCM: the tag under the key the witness determines (`Emit/Aes128GcmSound.lean`).
-    For the plaintext descriptor, `aes128GcmPtDescriptor_sound_open_key`
-    (`Emit/Aes128GcmPtGctr.lean`) concludes that `aes128GcmOpen` under that key returns a
-    plaintext whose disclosed bytes are the public ones, at positions inside the ciphertext,
-    for at most `2^20` blocks.
+    For the plaintext descriptor, `aes128GcmPtDescriptor_sound` (`Emit/Aes128GcmPtGctr.lean`)
+    concludes that some key makes `aes128GcmOpen` return a plaintext whose disclosed bytes are
+    the public ones, at positions inside the ciphertext, for at most `2^20` blocks;
+    `aes128GcmPtDescriptor_sound_key` names that key from the witness.
   - P-256 ECDSA: `ecdsaP256Verify = true` (`Emit/P256EcdsaSound.lean`). That the curve order
     is `n` with cofactor 1 is not proved.
 
@@ -43,9 +43,11 @@ Upstream libraries are used where they fit: `hellas-ai/catena-lang` with `hexpr`
   SampleInBall reads one SHAKE256 block, so a valid FIPS 204 signature whose challenge needs a
   second block has no witness (a completeness gap, `Emit/MlDsa65Sound.lean`).
 - **PIOP soundness.** `piop_sound` and `piop_sound_deferred` (`Piop/PiopSoundSat.lean`) cover
-  the non-hiding verifier, for any prover and a descriptor that passes `validateDescriptor`. If
-  the committed tables do not satisfy `Sat`, at most a `piopErr d / |S|` fraction of challenge
-  tuples give a run that accepts and whose output claims hold. `PiopKat.lean` checks that the Lean verifier and the Rust verifier
+  the non-hiding verifier, for any prover and a descriptor that passes `validateDescriptor`,
+  with challenges drawn from a duplicate-free set `S`. If the committed tables do not satisfy
+  `Sat`, at most a `piopErr d / |S|` fraction of challenge tuples give a run that accepts and
+  whose output claims hold. In `piop_sound_deferred` the deferred public columns are read from
+  the committed tables, so `Sat` is of the statement with those columns filled in. `PiopKat.lean` checks that the Lean verifier and the Rust verifier
   agree on every case of the verifier KAT (run by hand, not in the default build). Open: the hiding verifier (`verify_zk`), and the step from `piop_sound` to the opening
   soundness of the commitment scheme ([`notes/piop-soundness.md`](notes/piop-soundness.md)).
 - **WHIR parameters.** `WhirParams::new` reads a pinned plan table (`dsig-whir/src/plans.rs`).
@@ -58,8 +60,9 @@ Upstream libraries are used where they fit: `hellas-ai/catena-lang` with `hexpr`
   Akita/LaBRADOR lattice proof ([`notes/compress.md`](notes/compress.md)).
 - **Agent receipts.** `dsig-zkstripe` produces notarized receipts for a three-hop agent call:
   escape-safe JSON with PII redacted, a dCBOR refund policy accepted by the policy automaton, and
-  no 8-byte window of the credential or a redacted span in the outbound request
-  (`zkstripeExfil_sound`). All three are pinned Lean descriptors.
+  no secret window in the outbound request: `zkstripeExfil_sound` says every window the
+  verifier enumerates differs from the committed secret in some byte, and the Rust witness cuts
+  the credential and each redacted span into aligned 8-byte windows. All three are pinned Lean descriptors.
 - **Tensor programs.** `dsig-hypergraph` proves open-hypergraph programs (Ternary Bonsai 27B
   Hadamard layers, LoRA training steps, chained steps) from pinned Lean circuits. Private LoRA
   and dark inference across custodians are in [`hfhss`](https://github.com/emberian/hfhss).
@@ -77,8 +80,8 @@ Upstream libraries are used where they fit: `hellas-ai/catena-lang` with `hexpr`
 
 ## Hardware
 
-The heavy loops target the fastest hardware available: carry-less multiply for the binary tower,
-int8 matrix units for lattice commitments and FHE datapaths, and Vulkan compute. Timing runs are
+The heavy loops use carry-less multiply for the binary tower, an optional int8 (AVX-VNNI)
+Ajtai product for lattice commitments (`commit_fp_int8`), and Vulkan compute. Timing runs are
 built with `-C target-cpu=native`, so the `GF(2^64)` multiply is the inlined `PCLMULQDQ` /
 `PMULL` instruction rather than a call chosen at run time. `dsig-vulkan` has GPU kernels for:
 - the Keccak trace and GKR χ round;
@@ -98,19 +101,19 @@ device unless `DSIG_VULKAN_REQUIRE_GPU=1`.
 |---|---|
 | `dsig-field` | `F_p` (`p = 2^61 - 2^54 + 1`), `Ext5`, Keccak-p, TurboSHAKE256, 400-bit Merkle trees, transcripts, dCBOR |
 | `dsig-binfield` | `GF(2^64)` by carry-less multiply, `GF(2^320)`, additive FFT, the `BinPcs` bit-table commitment |
-| `dsig-whir` | multilinear WHIR over `F_p` with `Ext5` challenges, honest-verifier zero knowledge (a `zk` argument), the pinned plan table |
+| `dsig-whir` | multilinear WHIR over `F_p` with `Ext5` challenges, honest-verifier zero knowledge for one opening, selected by a `zk` flag, the pinned plan table |
 | `dsig-piop` | the descriptor loader and interpreter, masked sumcheck, LogUp, memory and ordering buses |
 | `dsig-keccak-gkr` | batched `Keccak-p[1600]` GKR over `GF(2^320)` |
 | `dsig-spine` | one committed bit table shared by many coprocessors, opened once |
 | `dsig-twist` | the Twist read/write memory argument ([`notes/twist.md`](notes/twist.md)) |
-| `dsig-ring-switch` | bit-vector openings between `F_p`/`Ext5` and `GF(2^64)`/`GF(2^320)`; the BitZ bridge, masked in every component, which no theorem yet proves zero knowledge as a whole |
+| `dsig-ring-switch` | bit-vector openings between `F_p`/`Ext5` and `GF(2^64)`/`GF(2^320)`; the BitZ bridge, whose default form masks only its integer round, and its zero-knowledge form (`bitz_bridge::zk`). `bridge_hvzk` bounds the zero-knowledge form's whole view by the integer round's statistical distance, in an interactive model with ideal commitments and fixed good coins (no Merkle tree, no Fiat–Shamir) |
 | `dsig-lattice-pcs` | Akita/LaBRADOR lattice commitment over `Z_p[X]/(X^64 + 1)` (binding, not hiding); a `Φ_71` CRT domain |
 | `dsig-compress` | the lattice wrap of a committed Keccak-GKR proof |
 | `dsig-hypergraph` | open hypergraphs, reverse-mode sumcheck, Shout lookups, the Pancake–Catena weld, pinned model circuits |
 | `dsig-catena` | lowers kernels compiled by upstream catena-lang: 30 of 2,495 corpus definitions; the lowering is Rust and its soundness is open ([`notes/catena-coverage.md`](notes/catena-coverage.md)) |
 | `dsig-realcrypto` | SHA-256, AES-128-GCM, ML-DSA-65, P-256 ECDSA: references, traces, circuits |
 | `dsig-certs` | certificate synthesizers, and Rust checkers that mirror Lean checkers; the Datalog checker is an emitted descriptor |
-| `dsig-satkat` | satisfaction vectors for the pinned descriptors of piop, certs, realcrypto, agg and zkstripe: Lean's verdict and the Rust interpreter's must agree, and each mutation must break exactly the constraints Lean names |
+| `dsig-satkat` | satisfaction vectors for the pinned descriptors of piop, certs, realcrypto, agg and zkstripe: Lean's verdict and the Rust interpreter's must agree, and each constraint mutation must break exactly the constraints Lean names (Keccak mutations are checked against the ideal permutation) |
 | `dsig-agg` | leanSPHINCS / leanXMSS, threshold signing, batch verification, capability and guardrail envelopes |
 | `dsig-zkstripe` | notarized agent call-tree receipts |
 | `dsig-dark-coord` | dark batch clearing and dispatch |
@@ -119,8 +122,8 @@ device unless `DSIG_VULKAN_REQUIRE_GPU=1`.
 ## Lean
 
 `lean/` has about 270 modules and 6,000 theorems, plus about 170 kernel-checked counterexamples
-to weakened checks (`#tooth`). For the descriptors `dsig-satkat` covers, each mutation is also
-shown to break exactly the constraints Lean names. `lake exe dsig-emit` writes the descriptors and their KAT files.
+to weakened checks (`#tooth`). For the descriptors `dsig-satkat` covers, each constraint mutation
+is also shown to break exactly the constraints Lean names. `lake exe dsig-emit` writes the descriptors and their KAT files.
 `lake exe dsig-emit --check` fails unless every checked-in artifact matches the emitter's output
 byte for byte. `lean-arklib/` proves the Johnson-linear bound from ArkLib. `lean-real/` uses
 Mathlib.
