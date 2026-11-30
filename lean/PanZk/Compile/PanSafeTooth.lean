@@ -18,7 +18,11 @@ the descriptor of the translated body says the call returns `7`.
   returns `7`, while `panFront` rejects it. From memory `[1]` the descriptor of the accepted body
   is satisfied for a statement with `ok` set, while the panLang call from a ready state holding
   that memory fails: the conclusion of `emitted_pan_sound_decode_strong` is false for what the
-  old front end emitted. -/
+  old front end emitted.
+* `tooth_pan_safe_shape` and `tooth_pan_safe_field`: an assignment that changes a variable's
+  shape, and a field of a loaded structure whose other field lies outside memory, each fail in
+  panLang while the translated call returns; each is rejected by one clause of the check (the
+  shape test of an assignment, `memFree` under a field), with every other condition met. -/
 
 namespace PanZk.Compile.Proc.SafeTooth
 
@@ -307,5 +311,103 @@ rejects the vector. -/
   · rintro ⟨v, s1, h⟩
     rw [pan_stateI] at h
     simp at h
+
+/-! ## The shape clause and the field clause
+
+Two more programs that fail in panLang while the translated program returns, each rejected by a
+single clause of the check: every other condition of the clause holds. -/
+
+/-- `var x = 0; x = {1, 2}; return x;`: the assignment changes the shape of `x`. -/
+def progS : Pan.Prog :=
+  .Dec "x" .One (.Const 0#64)
+    (.Seq (.Assign .Local "x" (.Struct [.Const 1#64, .Const 2#64])) (.Return (.Var .Local "x")))
+
+def codeS : List (Name × Pan.Function) := [("f", ⟨[], progS⟩)]
+
+def stateS : PanState :=
+  { locals := [], globals := [], eshapes := [], memaddrs := [], memory := [], sh_memaddrs := [],
+    clock := 1, be := false, base_addr := 0, top_addr := 0, code := codeS, ffi := 0,
+    io_events := [] }
+
+theorem pan_stateS_error : ∃ s1, Pan.evaluate (.Call none "f" []) stateS = .ok (some .Error, s1) := by
+  rw [pan_evaluate_call]
+  simp only [Pan.evalList, Pan.lookupCode, stateS, codeS, lookup]
+  simp [allDistinct, progS, pan_evaluate_dec, pan_evaluate_seq, Pan.eval, Pan.valWord]
+  rw [Pan.evaluate]
+  simp [Pan.eval, Pan.evalList, Pan.isValidValue, Pan.lookupKVar, lookup, Pan.shapeOf_val,
+    Pan.shapeOf_struct, Pan.shapeEq, Pan.valWord, panCallRet, PanZk.Pancake.insert]
+
+theorem crep_stateS_returns :
+    ∃ w t1, Crep.evaluate (.Call none "f" []) (crepOf stateS codeS) = .ok (some (.Return w), t1) := by
+  rw [evaluate_call]
+  simp [Crep.evalList, Crep.lookupCode, crepOf, stateS, compileToCrep, compileFunction, codeS,
+    lookup, genList, Pan.sizeOfShape, allDistinct, progS]
+  rw [compile]
+  simp [compileExp, genList, Pan.sizeOfShape_one, nestedDecs]
+  rw [compile, compile, compile]
+  simp [compileExp, lookup, PanZk.Pancake.insert, makeVarMap, withShape, genList,
+    Pan.sizeOfShape_one, Pan.sizeOfShape_comb_cons, Pan.sizeOfShape_comb_nil, nestedSeq]
+  simp [PanZk.Pancake.Compile.evaluate_dec, PanZk.Pancake.Compile.evaluate_seq, Crep.eval,
+    PanZk.Pancake.Compile.evaluate_skip, PanZk.Pancake.insert, crepCallRet]
+  rw [Crep.evaluate]
+  simp [Crep.eval, lookup, PanZk.Pancake.insert, Crep.fixClock, Crep.restoreLocal]
+
+#tooth tooth_pan_safe_shape :
+    typeExp [("x", .One)] (.Struct [.Const 1#64, .Const 2#64]) = some (.Comb [.One, .One]) ∧
+      lookup "x" ([("x", .One)] : ShapeEnv) = some .One ∧
+      Pan.shapeEq (.Comb [.One, .One]) .One = false ∧
+      ¬ PanSafe codeS "f" ∧
+      (∃ s1, Pan.evaluate (.Call none "f" []) stateS = .ok (some .Error, s1)) ∧
+      ∃ w t1, Crep.evaluate (.Call none "f" []) (crepOf stateS codeS) = .ok (some (.Return w), t1) := by
+  refine ⟨by simp [typeExp, typeExps], by simp [lookup], by simp [Pan.shapeEq], ?_, pan_stateS_error,
+    crep_stateS_returns⟩
+  rw [← panSafeB_iff]
+  simp [panSafeB, codeS, progS, lookup, safeProg, typeExp, typeExps, PanZk.Pancake.insert,
+    Pan.shapeEq]
+
+/-- `return (load {1, 1} 0).0;` with memory only at `0`: panLang loads both words and fails at
+`8`; the translation loads only the field it keeps. -/
+def loadF : Pan.Exp := .Load (.Comb [.One, .One]) (.Const 0#64)
+
+def progF : Pan.Prog := .Return (.Field 0 loadF)
+
+def codeF : List (Name × Pan.Function) := [("f", ⟨[], progF⟩)]
+
+def stateF : PanState :=
+  { locals := [], globals := [], eshapes := [], memaddrs := [0#64], memory := [(0#64, .Word 5#64)],
+    sh_memaddrs := [], clock := 1, be := false, base_addr := 0, top_addr := 0, code := codeF,
+    ffi := 0, io_events := [] }
+
+theorem pan_stateF_error : ∃ s1, Pan.evaluate (.Call none "f" []) stateF = .ok (some .Error, s1) := by
+  rw [pan_evaluate_call]
+  simp only [Pan.evalList, Pan.lookupCode, stateF, codeF, lookup]
+  simp [allDistinct, progF]
+  rw [Pan.evaluate]
+  simp [Pan.eval, loadF, Pan.memLoad, Pan.memLoad.memLoadList, memLoadWord, lookup, Pan.valWord,
+    Pan.sizeOfShape_one, panCallRet, Pan.decClock]
+
+theorem crep_stateF_returns :
+    ∃ w t1, Crep.evaluate (.Call none "f" []) (crepOf stateF codeF) = .ok (some (.Return w), t1) := by
+  rw [evaluate_call]
+  simp [Crep.evalList, Crep.lookupCode, crepOf, stateF, compileToCrep, compileFunction, codeF,
+    lookup, genList, Pan.sizeOfShape, allDistinct, progF]
+  rw [compile]
+  simp [compileExp, loadF, loadShape, compField, Pan.sizeOfShape_one, Pan.sizeOfShape_comb_cons,
+    Pan.sizeOfShape_comb_nil]
+  rw [Crep.evaluate]
+  simp [Crep.eval, memLoadWord, lookup, crepCallRet, Crep.decClock]
+
+#tooth tooth_pan_safe_field :
+    typeExp [] loadF = some (.Comb [.One, .One]) ∧ memFree loadF = false ∧
+      ([Pan.Shape.One, .One])[0]? = some .One ∧
+      ¬ PanSafe codeF "f" ∧
+      (∃ s1, Pan.evaluate (.Call none "f" []) stateF = .ok (some .Error, s1)) ∧
+      ∃ w t1, Crep.evaluate (.Call none "f" []) (crepOf stateF codeF) = .ok (some (.Return w), t1) := by
+  refine ⟨by simp [typeExp, loadF, isOne, Pan.sizeOfShape_comb_cons, Pan.sizeOfShape_one],
+    by simp [memFree, loadF, Pan.sizeOfShape_comb_cons, Pan.sizeOfShape_one], rfl, ?_,
+    pan_stateF_error, crep_stateF_returns⟩
+  rw [← panSafeB_iff]
+  simp [panSafeB, codeF, progF, loadF, lookup, safeProg, typeExp, isOne, memFree,
+    Pan.sizeOfShape_comb_cons, Pan.sizeOfShape_one]
 
 end PanZk.Compile.SafeTooth
