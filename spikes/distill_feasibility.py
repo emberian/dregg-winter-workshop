@@ -49,8 +49,8 @@ HF = os.path.expanduser("~/.cache/huggingface/hub")
 
 def snapshot(repo):
     d = glob.glob(f"{HF}/models--{repo.replace('/', '--')}/snapshots/*")
-    if not d:
-        raise SystemExit(f"model {repo} not in the local HF cache")
+    if len(d) != 1:
+        raise SystemExit(f"model {repo}: expected exactly one local snapshot, found {len(d)}")
     return d[0]
 
 
@@ -396,8 +396,8 @@ def main():
     ap.add_argument("--out", default="distill_feasibility.json")
     ap.add_argument("--skip-hf-check", action="store_true")
     args = ap.parse_args()
-    if not 0.0 < args.anneal <= 1.0:
-        raise SystemExit("--anneal must be in (0, 1]: the curriculum has to finish inside alignment")
+    if not 0.0 < args.anneal <= 0.9:
+        raise SystemExit("--anneal must be in (0, 0.9]: some alignment steps must train the pure replacement")
     torch.manual_seed(0)
     dev = args.device
     from transformers import AutoTokenizer
@@ -408,7 +408,8 @@ def main():
     if not args.skip_hf_check:
         from transformers import AutoModelForCausalLM
         hf = AutoModelForCausalLM.from_pretrained(snapshot(args.teacher), torch_dtype=torch.float32)
-        x = tok("The quick brown fox jumps over the lazy dog because", return_tensors="pt")["input_ids"]
+        # a full-length window, so that RoPE is checked at every position used later
+        x = load_tokens(tok, "test", 10**9)[: args.T][None]
         with torch.no_grad():
             ref = hf(x).logits[0]
             ours = run(t, x.to(dev), t.rope(x.shape[1]), 0, 0, None)[0].cpu()
