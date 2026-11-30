@@ -27,3 +27,4 @@ import Hfhss.LpnDigits
 import Hfhss.RssWeights
 import Hfhss.MaxFreeSoftmax
 import Hfhss.GdnChunk
+import Hfhss.PcgSacrifice
