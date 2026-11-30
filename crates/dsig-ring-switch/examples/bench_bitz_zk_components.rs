@@ -13,6 +13,10 @@
 //! A second estimate replaces the three hiding openings by one: the two lifted tables and the mask
 //! bank in a single `zk_pcs` oracle, every query batched into one opening.
 //!
+//! In the separate layout the leaf is still modelled at the shared floor, while its tables are
+//! opened at 18 variables: a real separate layout has one or two more leaf rounds (a few hundred
+//! bytes).
+//!
 //! The masked integer round and the plain leaf rounds stay in the plain total, so the estimate
 //! overcounts by those rounds. Nothing here is a zero-knowledge bridge; it is a cost model.
 //!
@@ -230,8 +234,8 @@ fn run(log_n: usize) {
 
     // Merged variant: the two lifted bit tables and the mask bank in ONE zk_pcs oracle, opened
     // once with every query batched. The tables then need only the span condition
-    // (`zk_bitpcs::LANE_VARS + MIN_SPAN_VARS + 1` variables), not room for their own pads.
-    let min_bits = zk_bitpcs::LANE_VARS + zk_bitpcs::MIN_SPAN_VARS + 1;
+    // (`zk_leaf::MIN_TABLE_VARS` variables), not room for their own pads.
+    let min_bits = bitz_bridge::zk_leaf::MIN_TABLE_VARS;
     let (md_vars, mm_vars) = ((log_n + 1).max(min_bits), (mvars + 1).max(min_bits));
     let regions = [1usize << (md_vars - 6), 1 << (mm_vars - 6), bank.values.len()];
     let mut merged_vars = regions.iter().sum::<usize>().next_power_of_two().trailing_zeros() as usize;

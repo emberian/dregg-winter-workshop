@@ -104,14 +104,15 @@
 //!   coordinate into a data half `S_D = sum_i h(i) D_rho(i)` (`j` folded by the prover against
 //!   `eq(rho_j, .)`) and a mask half, and the correction claim is a mask-table sum. With `alpha`
 //!   drawn after both GKRs the sumcheck proves `(lambda_a + 1) + alpha (lambda_c + 1)`;
-//! * its variables are the mask table's `(t, k, j)` (padded to 15), then `b`. The data half's `i`
+//! * its variables are the mask table's `(t, k, j)` (padded to `max(mvars, 16)`), then `b`. The data half's `i`
 //!   sits on the low variables (`i_lo8 = t`). Every variable a term does not read carries weight
 //!   `1 + x`: this covers `b`, the padding, and the data half's unread high variables;
 //! * the GKR masks enter as `kappa eq(rho_01, x_01) R(x_0, x_1) prod_(j >= 2) (1 + x_j)`, so
 //!   `R_a` and `R_c` are opened at the final point `(r_0, r_1)`. Prover and verifier refuse
-//!   `r_1 = rho_1` for either GKR (`BitzZkGkr.tooth_equal_coordinates_leak`);
+//!   `r_1 = rho_1` for either GKR (`BitzZkGkr.tooth_equal_coordinates_leak`), and `r_b` in
+//!   `{0, 1}`. Both GKR leaf claims are bound to the transcript before `alpha`;
 //! * the summand is four products of two multilinear tables, degree 2 in every variable, over
-//!   `2^(mvars + 1)` points (16 to 18 rounds at log_n 13 to 18);
+//!   `2^(n + 1)` points with `n = max(mvars, 16)` (17 to 18 rounds at log_n 13 to 18);
 //! * it ends in `D'~(r_lo, rho_j, r_pad, r_b)`, `M'~(r, r_b)`, `R_a(r_0, r_1)` and
 //!   `R_c(r_0, r_1)`, which the proof carries and the verifier checks against the final value.
 //!
@@ -221,8 +222,8 @@
 //! not mechanised. Lean has fixed-coin simulator bijections for its Libra-masked sumcheck and
 //! coupled bridge (`Dsig.Crypto.HalfDimRingSwitch`), each relative to a shared final value. WHIR's
 //! hiding is not stated in Lean. Below, "HVZK design" means exactly that. Against the
-//! (non-zero-knowledge) bridge, measured by `examples/bench_bitz_vs_whir_seam` (laptop, 2 threads,
-//! one run):
+//! (non-zero-knowledge) bridge, measured by `examples/bench_bitz_vs_whir_seam` (laptop, 2 threads;
+//! prove is one run, verify the median of five):
 //!
 //! | log_n | route | committed codewords | prove | verify | proof |
 //! |---|---|---|---|---|---|
@@ -241,7 +242,11 @@
 //! `examples/bench_bitz_zk_components` measures each component at the bridge's shapes and prints
 //! `plain bridge - removed + added`. It removes the two plain GKRs and the two `BinPcs` openings.
 //! It adds the two masked GKRs (§2), the leaf sumcheck of `bitz_bridge::zk_leaf` (§3, modelled by
-//! its shape), and the hiding openings. Proof sizes are deterministic. Times are from a laptop
+//! its shape), and the hiding openings. The masked integer round and the plain bridge's leaf
+//! rounds stay in the plain total, so the estimate overcounts by those rounds (a few KiB, and
+//! their time). Negative differences in time are clamped to zero. Proof sizes are deterministic.
+//! The merged rows below were measured with 16-variable tables. The floor is now 17
+//! (`zk_leaf::MIN_TABLE_VARS`), and they have not been re-measured. Times are from a laptop
 //! with 2 threads and other load, one run each. The subtracted component times vary by up to 2x
 //! between runs, so the time estimates are good to about that factor.
 //!
@@ -270,8 +275,8 @@
 //! * **Proof size.** The separate layout is larger than WHIR at every measured size: three
 //!   hiding openings of about 430 KiB each. The merged layout ties at log_n = 13 (485 vs 506 KiB)
 //!   and is smaller from 16 on (558 vs 849 KiB; 653 vs 993 KiB at 18).
-//! * **Committed codewords.** The merged layout's are 4x smaller than WHIR's at 13 and 16, and 5x
-//!   smaller at 18.
+//! * **Committed codewords.** The merged layout's are 4.0x, 3.2x and 4.8x smaller than WHIR's at
+//!   13, 16 and 18.
 //! * **Prover time** is lost at 13 and 16 (0.3 vs 0.2 s, 1.0 vs 0.37 s) and roughly a tie at 18
 //!   (2.0 vs 2.4 s), within the noise of these runs. The masked GKRs cost about twice the plain
 //!   ones and dominate.
@@ -280,8 +285,8 @@
 //!   queries are sparse and the ring queries are eq tensors, so a verifier that keeps their
 //!   structure would avoid most of that work; it is not built.
 //!
-//! So a zero-knowledge bridge beats the WHIR route only with the merged opening. With it, it wins
-//! on proof size from log_n = 16 and on committed size everywhere. The verifier would also need
+//! So by this estimate a zero-knowledge bridge beats the WHIR route only with the merged opening.
+//! With it, it would win on proof size from log_n = 16 and on committed size at every measured size. The verifier would also need
 //! structured queries before verifier time is competitive.
 //!
 //! # Status
@@ -291,7 +296,7 @@
 //! | masked integer round | [`crate::bitz_bridge::masked_round`] | `bitz_masked_round_abort_distance` |
 //! | char-2 sumcheck mask | `dsig_binfield::zk_sumcheck` | `char2_masked_sumcheck_simulator_bijection`; closed forms against the cube: `maskPoly_cube_sum`, `maskPoly_round` |
 //! | GKR layer masks | [`crate::bitz_gkr::prove_zk`] | `BitzZkGkrCompose.gkr_zk_composition` (all layers, from `BitzZkGkr.layer_mask_bijection` and the sumcheck bijection); the union bound over the per-layer bad events is prose, and the last mask needs the leaf reduction to open `R_d` at a point whose coordinate 1 differs from the leaf point's |
-//! | leaf reduction with blinding cells | `bitz_bridge::zk_leaf` (not yet called by a composed prover) | `BitzZkLeaf.weighted_coordinate_keeps_zero_slice` (relations unchanged); simulator `BitzZkLeaf.leaf_zk_simulator` |
+//! | leaf reduction with blinding cells | `bitz_bridge::zk_leaf` (not yet called by a composed prover) | `BitzZkLeaf.weighted_coordinate_keeps_zero_slice` (one weighted coordinate keeps its zero slice; the Rust test `blinding_and_padding_contents_are_free` is its instantiation at the leaf summand); `BitzZkLeaf.leaf_zk_simulator` (lanes and transcript, at fixed coins, assuming the honest prover `hcons`, with the two `R` values held fixed) |
 //! | zero-knowledge BaseFold for `K`-valued oracles (mask oracle) | `dsig_binfield::zk_pcs` | `Dsig.Crypto.ZkBaseFold.basefold_simulator_bijection`, given \[Dia25, Lemma 4.4\] |
 //! | hiding bit-table opening (lane blinding, packed oracle lifted to `K`) | `dsig_binfield::zk_bitpcs` | `Dsig.Crypto.ZkBitPcs.zk_bitpcs_simulator` |
 //! | composed zero-knowledge bridge | not built | none |
