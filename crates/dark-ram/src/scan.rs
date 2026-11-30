@@ -474,6 +474,25 @@ impl DpfRam {
         }
     }
 
+    /// This party's local read pass for accesses `self.t ..` with opened shifts: its additive output share
+    /// (`W` words per access). No communication; the protocol wraps it with the shift opening and the reshare.
+    pub fn read_pass(&mut self, preps: &[AccessPrep], shifts: &[[u64; 2]]) -> Vec<u64> {
+        let mut jobs = Vec::new();
+        for (i, p) in preps.iter().enumerate() {
+            self.read_jobs(self.t + i as u64, p, shifts[i], i, &mut jobs);
+        }
+        pass(&self.g, &mut self.mem, &jobs, preps.len(), self.cfg)
+    }
+
+    /// This party's local add pass for accesses `self.t ..` with opened shifts and `c` values.
+    pub fn add_pass(&mut self, preps: &[AccessPrep], shifts: &[[u64; 2]], c: &[[Vec<u64>; 2]]) {
+        let mut jobs = Vec::new();
+        for (i, p) in preps.iter().enumerate() {
+            self.add_jobs(self.t + i as u64, p, shifts[i], c[i].clone(), &mut jobs);
+        }
+        pass(&self.g, &mut self.mem, &jobs, 0, self.cfg);
+    }
+
     /// Additive read shares (`W` words per access), before resharing.
     fn read_additive(&mut self, ctx: &mut PartyCtx, chan: &mut impl Chan3, idx: &[RssWord], preps: &[AccessPrep]) -> Result<(Vec<u64>, Vec<[u64; 2]>), RamError> {
         assert_eq!(idx.len(), preps.len());
@@ -481,11 +500,7 @@ impl DpfRam {
             self.check_prep(p, self.t + i as u64, AccessKind::Read)?;
         }
         let shifts = self.open_shifts(ctx, chan, idx, preps);
-        let mut jobs = Vec::new();
-        for (i, p) in preps.iter().enumerate() {
-            self.read_jobs(self.t + i as u64, p, shifts[i], i, &mut jobs);
-        }
-        let out = pass(&self.g, &mut self.mem, &jobs, idx.len(), self.cfg);
+        let out = self.read_pass(preps, &shifts);
         Ok((out, shifts))
     }
 

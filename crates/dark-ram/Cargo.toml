@@ -10,6 +10,10 @@ description = "Three-custodian oblivious RAM over replicated secret shares: DPF 
 dark-nonlin = { path = "../dark-nonlin" }
 rayon = "1.11"
 
+[[bin]]
+name = "bench_dark_ram"
+path = "src/bin/bench_dark_ram.rs"
+
 [profile.release]
 opt-level = 3
 codegen-units = 1
