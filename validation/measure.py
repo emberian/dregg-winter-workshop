@@ -40,7 +40,7 @@ def clamp_threads(case):
     case = list(case)
     i = {"network": 1, "gdn": 5, "matrix": 4}.get(case[0])
     if i is not None:
-        case[i] = min(case[i], len(MEAS))
+        case[i] = min(case[i], len(PRIMARY))
     return case
 
 
@@ -88,6 +88,11 @@ def parse_cpus(spec):
 
 # The benchmark runs only on MEAS, a fixed core set (HFHSS_CPUS; hbox keeps 0-21). Only those cores have to be idle:
 # load elsewhere on the box is recorded, never waited on. A case with n threads is pinned to the first n cores of MEAS.
+def sibling_group(c):
+    """The logical CPUs of the physical core behind CPU c (one element without SMT)."""
+    return tuple(parse_cpus(Path(f"/sys/devices/system/cpu/cpu{c}/topology/thread_siblings_list").read_text().strip()))
+
+
 def busy_fraction_by_core(window=5.0):
     a = core_ticks()
     time.sleep(window)
@@ -111,10 +116,10 @@ NICED = 10
 
 
 def choose_cpus(spec):
-    """`auto` adds allowed cores from the quietest up (by busy fraction over 5 s, each at least AUTO_IDLE_MIN idle)
-    while the set's total busy load stays within foreign_mean_limit of its size, keeps at least one allowed core
-    outside (AUTO_OUTSIDE) for the driver and the box's own work, and caps the set at 22; it exits with status 75
-    (temporary failure) below 6 cores.
+    """`auto` adds whole physical cores (all their hardware threads) from the quietest up, by busy fraction over 5 s,
+    each thread at least AUTO_IDLE_MIN idle, while the set's total busy load stays within foreign_mean_limit of its
+    size, and keeps at least AUTO_OUTSIDE allowed logical CPUs outside for the driver and the box's own work; it exits
+    with status 75 (temporary failure) below 5 physical cores.
     `auto:N` takes the N least busy allowed cores. Anything else is an explicit core list."""
     if not spec.startswith("auto"):
         return parse_cpus(spec)
@@ -122,17 +127,21 @@ def choose_cpus(spec):
     frac = busy_fraction_by_core()
     ranked = sorted(allowed, key=lambda c: (frac[c], c))
     if spec == "auto":
-        n, total = 0, 0.0
-        # at least AUTO_OUTSIDE allowed cores stay outside: the driver, and the box's own unpinned work, which would
-        # otherwise be pushed onto the measurement set
-        for c in ranked[:min(22, len(allowed) - AUTO_OUTSIDE)]:
-            if 1 - frac[c] < AUTO_IDLE_MIN or total + frac[c] > foreign_mean_limit(n + 1):
-                break
-            n, total = n + 1, total + frac[c]
-        if n < 6:
-            print(f"no quiet core set: {n} cores fit the noise budget; "
+        # whole physical cores only: a case runs on one hardware thread per core and its siblings are watched
+        groups = sorted({sibling_group(c) for c in allowed if set(sibling_group(c)) <= set(allowed)},
+                        key=lambda g: (sum(frac[c] for c in g), g))
+        chosen, total, cap = [], 0.0, len(allowed) - AUTO_OUTSIDE
+        for g in groups:
+            n = len(chosen) + len(g)
+            if n > cap or any(1 - frac[c] < AUTO_IDLE_MIN for c in g) or total + sum(frac[c] for c in g) > foreign_mean_limit(n):
+                continue
+            chosen += list(g)
+            total += sum(frac[c] for c in g)
+        if len({sibling_group(c) for c in chosen}) < 5:
+            print(f"no quiet core set: {len(chosen)} logical CPUs fit the noise budget; "
                   f"idle fraction by core {dict((c, round(1 - frac[c], 3)) for c in allowed)}", flush=True)
             raise SystemExit(75)
+        return sorted(chosen)
     else:
         n = int(spec.partition(":")[2])
         if len(allowed) < n + 1:
@@ -146,6 +155,12 @@ AUTO_OUTSIDE = int(os.getenv("HFHSS_AUTO_OUTSIDE", "8"))
 # about 0), and the set's total busy load must be within the foreign-mean limit below.
 CORE_IDLE_MIN = float(os.getenv("HFHSS_CORE_IDLE_MIN", "0.80"))
 MEAS = choose_cpus(os.getenv("HFHSS_CPUS", "0-21"))
+# One hardware thread per physical core runs work (PRIMARY); the other threads of those cores (SIBLINGS_OF) are watched:
+# a busy SMT sibling slows a core's work even when it takes none of its CPU time (measured in the self-test).
+_groups = sorted({tuple(x for x in sibling_group(c) if x in MEAS) for c in MEAS})
+PRIMARY = sorted(g[0] for g in _groups)
+SIBLINGS_OF = {g[0]: list(g[1:]) for g in _groups}
+SMT_SIBLINGS_OUTSIDE_SET = sorted({x for c in MEAS for x in sibling_group(c)} - set(MEAS))
 IDLE_WINDOW = 2.0
 IDLE_TIMEOUT = float(os.getenv("HFHSS_IDLE_TIMEOUT", "600"))
 DEADLINE = time.monotonic() + float(os.getenv("HFHSS_DEADLINE", "5400"))  # whole run, idle waits included
@@ -159,9 +174,11 @@ def busy_seconds(a, b, cores):
     return sum(b[c][0] - a[c][0] for c in cores) / HZ
 
 
-def idle_fractions(window=IDLE_WINDOW):
+def idle_fractions(window=IDLE_WINDOW, cores=None):
     """Per measurement core, the fraction of the window not used by un-niced work. CPU of threads at nice >= NICED
-    (charged to the core they last ran on) counts as idle, for the reason given at NICED."""
+    (charged to the core they last ran on) counts as idle, for the reason given at NICED, except on the SMT siblings
+    of `cores` (of every primary when `cores` is None), where it counts as busy."""
+    watched = watched_for(cores)
     ta, _ = thread_sample()
     a = core_ticks()
     time.sleep(window)
@@ -169,7 +186,7 @@ def idle_fractions(window=IDLE_WINDOW):
     tb, _ = thread_sample()
     niced = {}
     for tid, (tgid, ticks, cpu, comm, nice) in tb.items():
-        if nice >= NICED and tgid != os.getpid():
+        if nice >= NICED and tgid != os.getpid() and cpu not in watched:
             niced[cpu] = niced.get(cpu, 0) + ticks - ta.get(tid, (tgid, ticks))[1]
     return {c: round(1 - max(0, b[c][0] - a[c][0] - niced.get(c, 0)) / max(1, b[c][1] - a[c][1]), 4) for c in MEAS}
 
@@ -189,16 +206,21 @@ def running_on(cores):
     return hits
 
 
+def watched_for(cores):
+    """The SMT siblings, inside the measurement set, of `cores` (of every primary when `cores` is None)."""
+    return {x for c in (PRIMARY if cores is None else cores) for x in SIBLINGS_OF.get(c, [])}
+
+
 def quiet(idle):
     """The pre-case gate: no measurement core held by a task, and the set's total busy load within the limit."""
     return all(v >= CORE_IDLE_MIN for v in idle.values()) and sum(1 - v for v in idle.values()) <= FOREIGN_MEAN_MAX
 
 
-def wait_idle(timeout=IDLE_TIMEOUT):
+def wait_idle(timeout=IDLE_TIMEOUT, cores=None):
     """Waits until the measurement set is quiet; returns the per-core idle fractions, or None on timeout."""
     deadline = min(time.monotonic() + timeout, DEADLINE)
     while True:
-        idle = idle_fractions()
+        idle = idle_fractions(cores=cores)
         if quiet(idle):
             return idle
         if time.monotonic() >= deadline:
@@ -275,11 +297,12 @@ def tree_pids(root, parent):
     return out
 
 
-def foreign_threads(before, after, ours, dt):
+def foreign_threads(before, after, ours, dt, sensitive=()):
     """Foreign CPU on the measurement set between two samples, charged to each thread's last core: (the busiest
     un-niced foreign thread as (cores, tid, comm, cpu), total niced foreign cores, total un-niced foreign cores, and
     each un-niced foreign thread's CPU seconds on the set keyed by (tid, comm)).
-    A thread absent from `before`, or whose counter went backwards (tid reuse), is charged its whole count."""
+    A thread absent from `before`, or whose counter went backwards (tid reuse), is charged its whole count. Niced
+    threads on a `sensitive` CPU (an SMT sibling of a core the case runs on) count as un-niced."""
     worst, niced, unniced, per = (0.0, None, None, None), 0.0, 0.0, {}
     for tid, (tgid, ticks, cpu, comm, nice) in after.items():
         if tgid in ours or cpu not in MEAS:
@@ -287,7 +310,7 @@ def foreign_threads(before, after, ours, dt):
         prev = before.get(tid)
         delta = ticks - prev[1] if prev is not None and prev[0] == tgid and ticks >= prev[1] else ticks
         rate = delta / HZ / dt
-        if nice >= NICED:
+        if nice >= NICED and cpu not in sensitive:
             niced += rate
         else:
             unniced += rate
@@ -298,13 +321,13 @@ def foreign_threads(before, after, ours, dt):
     return worst, niced, unniced, per
 
 
-def window(last, now, last_ticks, ticks, ours_delta, last_threads, threads, mine):
+def window(last, now, last_ticks, ticks, ours_delta, last_threads, threads, mine, sensitive=()):
     """One sampling window of a capture: (diffuse foreign cores after niced, worst thread, niced cores, per-thread
     CPU seconds). Foreign CPU
     on the set that no sampled thread accounts for (threads that ran on a measurement core and moved off before the
     sample, or lived and died inside the window) is charged as one 'unattributed' holder."""
     dt = now - last
-    worst, niced, unniced, per = foreign_threads(last_threads, threads, mine, dt)
+    worst, niced, unniced, per = foreign_threads(last_threads, threads, mine, dt, sensitive)
     gross = (busy_seconds(last_ticks, ticks, MEAS) - ours_delta) / dt
     residual = gross - niced - unniced
     if residual > worst[0]:
@@ -321,6 +344,7 @@ def run_pinned(cmd, cores):
     outside that tree (and outside this driver) is charged to the core it last ran on; the busiest one is the
     holder figure."""
     assert set(cores) <= set(MEAS)
+    sensitive = watched_for(cores)
     cmd = ["taskset", "-c", ",".join(map(str, cores)), *cmd]
     peak_foreign = peak_rss = 0.0
     with tempfile.TemporaryFile() as out:
@@ -345,7 +369,7 @@ def run_pinned(cmd, cores):
                 threads, parent = thread_sample()
                 mine = tree_pids(child.pid, parent) | {os.getpid()}
                 diffuse, worst, niced, per = window(last_t, now, last_ticks, ticks, ours - last_ours, last_threads,
-                                                    threads, mine)
+                                                    threads, mine, sensitive)
                 holder = max(holder, worst, key=lambda h: h[0])
                 for k, v in per.items():
                     per_thread[k] = per_thread.get(k, 0.0) + v
@@ -358,7 +382,7 @@ def run_pinned(cmd, cores):
         if t1 - last_t > 0.05:  # the tail after the last one-second sample
             mine = tree_pids(child.pid, parent) | {os.getpid()}
             diffuse, worst, niced, per = window(last_t, t1, last_ticks, ticks1, ours_total - last_ours, last_threads,
-                                                threads, mine)
+                                                threads, mine, sensitive)
             holder = max(holder, worst, key=lambda h: h[0])
             for k, v in per.items():
                 per_thread[k] = per_thread.get(k, 0.0) + v
@@ -375,7 +399,7 @@ def run_pinned(cmd, cores):
     # the sustained holder: the foreign thread with the most CPU on the set over the whole capture, per second of it
     top = max(per_thread.items(), key=lambda kv: kv[1], default=((None, None), 0.0))
     sustained = top[1] / (t1 - t0)
-    stats = dict(measurement_cpus=list(cores), seconds=round(t1 - t0, 3), meas_busy_cpu_s=round(busy, 3),
+    stats = dict(measurement_cpus=list(cores), watched_smt_siblings=sorted(sensitive), seconds=round(t1 - t0, 3), meas_busy_cpu_s=round(busy, 3),
                  own_cpu_s=round(ours_total, 3), niced_foreign_cpu_s=round(niced_s, 3), foreign_mean_cores=round(mean_foreign, 3),
                  foreign_peak_cores=round(peak_foreign, 3), worst_foreign_thread_cores=round(sustained, 3),
                  worst_foreign_thread=list(top[0]), worst_foreign_thread_one_second=[round(holder[0], 3), *holder[1:]],
@@ -402,14 +426,14 @@ def aggregate_rss():
 
 def case_cores(case):
     n = {"network": lambda: case[1], "gdn": lambda: case[5], "matrix": lambda: case[4]}.get(case[0], lambda: 1)()
-    if n > len(MEAS):
-        raise SystemExit(f"case {case} needs {n} cores; HFHSS_CPUS has {len(MEAS)}")
-    return MEAS[:n]
+    if n > len(PRIMARY):
+        raise SystemExit(f"case {case} needs {n} cores; the measurement set has {len(PRIMARY)} physical cores")
+    return PRIMARY[:n]
 
 
 def capture(requested):
     case = clamp_threads(requested)
-    idle = wait_idle()
+    idle = wait_idle(cores=case_cores(case))
     if idle is None:
         busy = running_on(set(MEAS))
         raise SystemExit(f"Measurement cores {MEAS} did not go idle within {IDLE_TIMEOUT:.0f} s; running there: {busy[:20]}")
@@ -432,12 +456,8 @@ def fixed_work(iterations):
 
 
 def smt_siblings(cores):
-    """The other hardware threads of the physical cores behind `cores` (empty without SMT)."""
-    out = []
-    for c in cores:
-        spec = Path(f"/sys/devices/system/cpu/cpu{c}/topology/thread_siblings_list").read_text().strip()
-        out += [x for x in parse_cpus(spec) if x != c and x not in cores]
-    return sorted(set(out))
+    """The other hardware threads, inside the measurement set, of the physical cores behind `cores`."""
+    return sorted({x for c in cores for x in SIBLINGS_OF.get(c, [])})
 
 
 def intruder(core, nice=0):
@@ -449,14 +469,14 @@ def self_test_isolation():
     not use, or one on each of the four cores the workload runs on, must make the idle check refuse and the capture be
     discarded. With no busy loop, and with one on a core outside the measurement set, both must accept. Foreign load
     below FOREIGN_MEAN_MAX is not detected by design; the trials put load well above it."""
-    if len(MEAS) < 5:
-        raise SystemExit(f"self-test needs at least 5 measurement cores, have {MEAS}")
+    if len(PRIMARY) < 5:
+        raise SystemExit(f"self-test needs at least 5 physical measurement cores, have {PRIMARY}")
     outside = pin_self()
     report = dict(measurement_cpus=MEAS, outside_cpus=outside, foreign_limits_cores=[FOREIGN_MEAN_MAX, FOREIGN_PEAK_MAX])
-    if wait_idle(timeout=120) is None:
+    if wait_idle(timeout=120, cores=PRIMARY[:5]) is None:
         raise SystemExit("self-test inconclusive: measurement cores not idle before the test")
-    work = MEAS[1:5]
-    trials = (("baseline", [], 0), ("inside_unused", [MEAS[0]], 0), ("inside_workload", list(work), 0),
+    work = PRIMARY[1:5]
+    trials = (("baseline", [], 0), ("inside_unused", [PRIMARY[0]], 0), ("inside_workload", list(work), 0),
               ("inside_workload_niced", list(work), 15), ("outside", [outside[0]], 0))
     want_refuse = {"baseline": False, "inside_unused": True, "inside_workload": True, "inside_workload_niced": False,
                    "outside": False}
@@ -465,7 +485,7 @@ def self_test_isolation():
         procs = [intruder(c, nice) for c in cores]
         try:
             time.sleep(1)
-            idle = idle_fractions()
+            idle = idle_fractions(cores=work)
             refused = not quiet(idle)
             if refused:
                 print(f"  idle gate refused: total busy {sum(1 - v for v in idle.values()):.3f} (limit "
@@ -510,18 +530,20 @@ def self_test_isolation():
     ok = ok and report["inside_unused"]["capture"]["worst_foreign_thread_cores"] >= 0.7
     ok = ok and report["inside_workload"]["capture"]["worst_foreign_thread_cores"] >= 0.35
     ok = ok and all(report[w]["capture"]["worst_foreign_thread_cores"] <= HOLDER_MAX for w in ("baseline", "outside"))
-    # Niced load is not counted as contention (NICED). Check that it does not slow fixed work either: the same counting
-    # loops, timed alone, next to nice-15 loops on the same logical cores, and next to nice-15 loops on their SMT
-    # siblings, must finish within 10% of the time alone (best of three attempts each).
+    # Niced load on a core's own hardware thread is not counted as contention (NICED); on its SMT sibling it is. Time
+    # fixed work (calibrated counting loops on the four workload threads) alone, next to nice-15 loops on the same
+    # threads, and next to nice-15 loops on their SMT siblings. Same threads: the capture must be accepted and finish
+    # within 10% of the time alone (best of three). Siblings: the capture must be refused, and the slowdown is recorded
+    # (it is what makes watching them necessary).
     t = time.monotonic()
     subprocess.run(["taskset", "-c", str(work[0]), "sh", "-c", "i=0; while [ $i -lt 200000 ]; do i=$((i+1)); done"],
                    check=True)
     iterations = max(200000, int(200000 * 2.5 / max(0.05, time.monotonic() - t)))
     siblings = smt_siblings(work)
     timing = dict(iterations=iterations, siblings=siblings)
-    for where, cores in (("alone", []), ("niced_same_cores", list(work)), ("niced_smt_siblings", siblings)):
-        best = None
-        for _ in range(3):
+    for where, cores, tries in (("alone", [], 3), ("niced_same_cores", list(work), 3), ("niced_smt_siblings", siblings, 1)):
+        best, contested = None, []
+        for _ in range(tries):
             procs = [intruder(c, 15) for c in cores]
             try:
                 time.sleep(0.5)
@@ -531,14 +553,17 @@ def self_test_isolation():
                     p.kill()
                     p.wait()
             best = stats["seconds"] if best is None else min(best, stats["seconds"])
+            contested.append(stats["contested"])
             time.sleep(2)
         timing[where] = best
+        timing[where + "_contested"] = contested
     timing["slowdown_same_cores"] = round(timing["niced_same_cores"] / timing["alone"], 3)
     timing["slowdown_smt_siblings"] = round(timing["niced_smt_siblings"] / timing["alone"], 3) if siblings else None
     report["niced_timing"] = timing
     print("niced_timing", timing, flush=True)
-    ok = ok and timing["slowdown_same_cores"] <= 1.10
-    ok = ok and (timing["slowdown_smt_siblings"] is None or timing["slowdown_smt_siblings"] <= 1.10)
+    ok = ok and timing["slowdown_same_cores"] <= 1.10 and not all(timing["niced_same_cores_contested"])
+    if siblings:
+        ok = ok and all(timing["niced_smt_siblings_contested"])
     report["passed"] = ok
     print(json.dumps(report), flush=True)
     if not ok:
@@ -614,7 +639,7 @@ def main():
         for attempt in range(5):
             if wait_idle() is None:
                 raise SystemExit(f"Measurement cores {MEAS} did not go idle; running there: {running_on(set(MEAS))[:20]}")
-            live, vstats = run_pinned([str(BINARY), "validate"], MEAS)
+            live, vstats = run_pinned([str(BINARY), "validate"], PRIMARY)
             if not vstats["contested"]:
                 break
             print(f"Discarding contested validate {vstats}", flush=True)
@@ -622,7 +647,9 @@ def main():
         else:
             raise SystemExit("validate: 5 contested runs in a row; not archiving it")
         live = dict(json.loads(live), isolation=vstats)
-        result = dict(box=BOX, cpu=cpu, cpus=len(cpus), measurement_cpus=MEAS, isolation_self_test=isolation,
+        result = dict(box=BOX, cpu=cpu, cpus=len(cpus), measurement_cpus=MEAS, primary_cpus=PRIMARY,
+                      watched_smt_siblings=SIBLINGS_OF, smt_siblings_outside_set=SMT_SIBLINGS_OUTSIDE_SET,
+                      isolation_self_test=isolation,
                       core_idle_min=CORE_IDLE_MIN, auto_idle_min=AUTO_IDLE_MIN, foreign_limits_cores=[FOREIGN_MEAN_MAX, FOREIGN_PEAK_MAX], holder_max_cores=HOLDER_MAX,
                       compiler=compiler, build=build,
                       kernel=platform.release(), wal_filesystem=disk, memory_limit_bytes=int(mem_max), executable_and_driver_sha256=digest, case_set=SUBSET,
