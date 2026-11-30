@@ -100,10 +100,10 @@ arity), `T = 2^logRows` rows.
 | E. grounding (breadstuffs FOL, our `stratified`) | one compiler | one row per Herbrand-base fact | exponential in variables; `stratified` already is this, bounded |
 | F. ranking-function ZK model checking | per scheme | public certificate, private system | different statement; needs a private EDB |
 
-Measured on the fixtures (columns from the emitted descriptors; times on hbox,
+Measured on the fixtures (columns from the emitted descriptors; times on a build box,
 `-C target-cpu=native`, `--release`; proof bytes from `ZkPiopProof::to_bytes`):
 
-Run on bb2 at `77f78a6` (load 4 to 7, two repetitions; numbers are from the second):
+Run on a 32-core build box at `77f78a6` (load 4 to 7, two repetitions; numbers are from the second):
 
 | fixture | R | V | S | w | committed cols (fact table) | rows | EDB facts | prove | verify | proof |
 |---|---|---|---|---|---|---|---|---|---|---|
