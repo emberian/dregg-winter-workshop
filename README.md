@@ -6,9 +6,10 @@ This repository has three parts:
    how much compute they used, whether a run stayed inside an agreed envelope, which model served
    a request, and where the chips are;
 2. a mapping from those proposals to our own research directions (zero-knowledge proofs of real
-   cryptography, certificate checking of logics, dark computation, verified silicon, Lean
-   metatheory). For each one it says what the direction could add, what that would take, and where
-   it does not help;
+   cryptography, certificate checking of logics, dark computation, verified silicon, a hardware
+   security enclave, a verified recorder, physical-envelope accounting, Lean metatheory). For each
+   one it says what the direction could add, at what strength (built and tested, designed, or
+   explored), what that would take, and what is still open;
 3. one small working demonstration: a proof that a meter-signed telemetry batch stayed inside an
    envelope. It is built on our public proof-system repositories. A Lean theorem says what its
    envelope check means; §4.3 lists which links of the rest are proved, tested or open.
@@ -344,10 +345,15 @@ means a Lean theorem whose statement we paraphrase. "Tested" and "measured" mean
 | Dark computation | [hfhss](https://github.com/emberian/hfhss) | Every ternary matrix product of a 27B model run under encryption to three custodians (all parties in one process, the rest of the model in the clear): 32.8 s per token against 69.7 ms stock. A three-process MPC secure with abort against one malicious custodian, on layer 0 of that model: 48 tokens in 16.2 s semi-honest and 56.2 s with verified gates. Dark-PoUW proves *settlement* soundness (a wrong integer matrix product passes at most a 1/M61^3 fraction of probes), not that useful work was done. LPN-masked delegation keeps a miner honest under decisional LPN. Private LoRA (BGV) has no integrity. No simulation proof composes these. |
 | Dark coordination | dsig-v2 `crates/dsig-dark-coord` | A three-custodian sealed batch auction and dispatch, with a Lean clearing specification (`compileClearingR1cs_sound`). The collaborative prover's privacy against an active custodian is open. |
 | Verified silicon | hfhss `rtl/`, `paper2/` | A modular-reduction unit, processing element and tile, cosimulated against reference arithmetic (110,661 vectors) with structural checks. A hand-transcribed Lean model; "no mechanical RTL-to-Lean … equivalence"; no timing or area results. |
+| A hardware security enclave and a proof-verifier chip | [qsag-chip](https://github.com/emberian/qsag-chip) `hardware/ass2`, `hardware/asic`, `history/dregg180-latch-prototype` | A 5 V GF180 enclave (ASS2-0P5) with a key derived on chip from a ring-oscillator PUF, secrets held only in asynchronous-clear latches, a tamper pin that wipes them, and hash-based one-time signing. An earlier prototype (Dregg-180, now archived) also had a distance-bounding responder, an NFC presence token, glitch canaries and a clock monitor. A WHIR proof-verifier ASIC (QSAG-NI). All of it is simulation, SPICE and formal checks: nothing has been fabricated. |
+| A verified in-path recorder | [degg-research](https://github.com/emberian/degg-research) `experiments/chokepoint-step` | A device step function in Lean that persists a hashed leaf before it forwards anything, with rollback-resistant state continuity (`commit_before_forward`, `non_omission`), concretised over BLAKE3 and exported as a C symbol. |
+| Accounting checks for a physical envelope | [obend](https://github.com/emberian/obend) `lean/Obend/ClusterGov/PhysicalEnvelope.lean` | Lean checks for a round-trip-time budget fixed by the verifier, sealed-memory spot openings, and an energy residual that bounds uncredited operations, each with its soundness lemma. These are small arithmetic and Merkle statements whose physical premises are hypotheses. |
 | Lean metatheory | panzk `lean/PanZk/HolMeta` | An OpenTheory article checker for HOL4 exports (`checkText_derivable`) with soundness against a model of the recorded definitions. |
 
-We found nothing in these repositories on chip location, TEE attestation, metering or workload
-classification.
+§3.7 and §3.9–3.11 say what the last three rows contribute to the measurement path, key
+protection, tampering, location and completeness, and at what strength. We have nothing on
+TEE attestation formats (X.509 chains, SPDM, NVIDIA's report format) and no workload-classification
+measurements.
 
 The mapping below follows the questions of §1. Each entry gives the component of others' work it
 touches, a concrete construction, what is missing to make it real, and a verdict.
@@ -364,19 +370,28 @@ the records. §4 builds the soundness half of the smallest version (it does not 
 automaton, and the SHA-256, ECDSA and automaton checks on one committed table.
 
 *Gap:*
-- **Hiding.** The spine has no zero-knowledge mode, so today's proof must be assumed to reveal the
-  records. Until that lands, sending the signed batch itself is cheaper and reveals the same.
+- **Hiding.** dsig-v2's spine now has a zero-knowledge mode (`crates/dsig-spine/src/zk.rs`,
+  `cfb6864`). Its Lean simulator (`Dsig.Crypto.ZkSpine.spine_simulator`) gives honest-verifier zero
+  knowledge with ideal commitments, under hypotheses that file lists, and without modelling Fiat–Shamir.
+  panzk's XOR-AND SHA-256 has a hiding coprocessor. The P-256 and automaton coprocessors do not yet,
+  and the demonstration uses the plain spine. So today's proof must be assumed to reveal the records,
+  and until that changes, sending the signed batch itself is cheaper and reveals the same.
 - **Upstream soundness links** (§4.3). "Verifier accepts ⇒ `Sat`" for descriptors with deferred
   columns, the opening's soundness, Fiat–Shamir, and a proof of the wiring.
 - **Aggregation.** One proof per quarter instead of one per batch. A cumulative budget ("at most
-  N joules of training-like intervals") needs arithmetic over all batches, not an automaton.
-  (Speculation: a Lean-emitted gate circuit, as panzk's `CircuitCo` loads, or recursion.)
+  N joules of training-like intervals") needs arithmetic over all batches, not an automaton. The
+  pattern exists in dsig-v2 for a different quantity: `crates/dsig-agg/src/guardrail_envelope.rs`
+  (`dabe4f9`) proves per turn, over committed private state, that `spend_total + cost ≤ spend_cap`
+  (`guardrailTurn_sound`, `lean/Dsig/Emit/GuardrailTurnSound.lean`, `cfb1cab`). A per-epoch nullifier
+  makes a second use of one state reveal its secret, so forks and rollbacks are caught. Applying it
+  to metered energy means replacing agent spend with the meter's batches; that is not built.
 - **Signature schemes.** Only P-256 (and ML-DSA-65) circuits exist. A meter or attestation report
   signed with another curve needs another descriptor.
 
-*Verdict:* this addresses one problem: what an inspector must be shown. It does nothing about the
-two assumptions every telemetry scheme rests on (§1): that the meter's key cannot be extracted,
-and that the meter measures honestly. Its value is conditional on hiding landing, and on treaty
+*Verdict:* this addresses one problem: what an inspector must be shown. The proof itself does
+nothing about the two assumptions every telemetry scheme rests on (§1): that the meter's key cannot
+be extracted, and that the meter measures honestly. Our silicon work bears on the first (§3.9); the
+second is open. Its value is conditional on hiding landing, and on treaty
 partners wanting raw telemetry withheld, which the sources do not establish. Plan A's verification
 plan says of its privacy criterion, "We aren't overly worried about this", because it recommends
 more transparency anyway. We built it because every piece it needs already existed in our
@@ -488,13 +503,36 @@ close the gap for us either.
 FPGA network certifier. Amodo and FLI, who are "working on formally verified and open-source network
 certifiers".
 
-*What we have:* hfhss's `rtl/` is arithmetic datapath (a modular reducer and a processing element
-for proof and FHE workloads), checked by cosimulation and structural assertions against a
-hand-transcribed Lean model. There is no mechanical link between the RTL and the Lean.
+*What we have:*
+- **A recorder's logic, proved.** degg-research `experiments/chokepoint-step` models an in-path
+  device as a pure step function over any hash. `commit_before_forward` (`CommitStep.lean`): every
+  forwarded item is immediately preceded in the output stream by the persist of a leaf carrying its
+  id and digest. `overflow_refuses` and `rollback_halts` cover a full log and a rolled-back counter.
+  `AriadneStep.lean` (`248f1cf`) adds state continuity after Strackx and Piessens: `non_omission`
+  holds against an adversary who holds every package the device wrote, crashes it anywhere and
+  advances its counter. Two weakened variants are shown to omit, by `decide`. `CommitBytes.lean`
+  runs the same device on bytes over BLAKE3 and exports it as a C symbol. This is the "meter that
+  logs only what passed through it, and cannot be rolled back" half of a monitor. It is a model in
+  Lean, not hardware, and nothing ties it to a tap or a sensor.
+- **An enclave to hold a monitor's key** (qsag-chip ASS2-0P5; §3.9 for its key protection). Its
+  firmware is in a mask ROM, its instruction set has a Lean model with a timing-noninterference
+  theorem, and a lockstep simulation checks the RTL against the Rust model (§3.9).
+- **An independent proof checker in silicon.** qsag-chip's QSAG-NI verifies 258 KB WHIR proofs on
+  its own from a command port, in 3.93–3.97 million cycles. It is placed and timed with foundry SRAM
+  macros on IHP SG13G2 (92.83 MHz typical) and Sky130, and it rejects all 588 single-bit proof
+  mutations in simulation (`hardware/asic`). A device like this could check proofs on site without
+  a general-purpose host. It verifies our WHIR format, not the dsig spine's binary-field proofs.
+- **Arithmetic datapath.** hfhss's `rtl/` (a modular reducer and a processing element for proof and
+  FHE workloads), checked by cosimulation and structural assertions against a hand-transcribed Lean
+  model. qsag-chip's `lean/SiliconEquiv.lean` proves its adders and multipliers equal to field
+  arithmetic.
 
-*Verdict:* it does not help now. The relevant future artifact would be a verified monitor such
-as a tap that hashes flow headers, or a meter that signs only what it measured. Our current RTL is
-not that, and the missing RTL-to-Lean equivalence is the same gap such a device would face.
+*Gap:* no RTL-to-Lean equivalence for any control logic; the recorder model has no RTL; nothing is
+fabricated; no sensor front end (power shunt, optical tap) exists in any of these.
+
+*Verdict:* the pieces of a verified monitor exist separately (a proved recorder, an enclave for its
+key, a proof checker), at model and pre-silicon level. Nobody has put them in one device, and that
+device would still need a sensor whose readings track the activity (§1, assumption 2).
 
 ### 3.8 Releasing a key on evidence of violation (witness encryption)
 
@@ -513,20 +551,142 @@ a commitment device, a meter that signs Merkle roots, and acceptance of a non-po
 generic-group assumption. Its own observation is that the use is thin, since whoever holds the
 violating batch can usually just show it to the inspector.
 
-### 3.9 Where our work does not help
+The escrow is also built as a library: hfhss `crates/witness-enc` (`src/escrow.rs`, `02a23d4`)
+encrypts a fresh per-epoch key to exactly that statement, over this repository's batch format, meter
+id and epoch. It is tested at toy parameters; its note says real-parameter measurements are pending.
+The meter's signature is checked by whoever encrypts, outside the statement.
 
-- **Location.** Delay-based location is physics and key management. Nothing of ours bears on it.
-- **Physical tampering and key extraction.** These are the open problem in every hardware
-  proposal. Cryptographic proofs take the device's key as given.
-- **Completeness.** Proving facts about committed or signed data cannot show that unrecorded work
-  did not happen. In the demonstration, a public epoch counter lets a verifier demand one proof per
-  epoch. That covers batches the meter signed, not activity the meter never saw.
+**Speculation.** The direction that is not thin is the reverse one: encrypt the operator's
+*next-epoch* operating key to a witness that the epoch *complied* (every leaf under the signed root is
+inside the envelope). The operator unlocks its own lease locally, and no telemetry leaves the site.
+That needs a statement over all leaves rather than one, which no Praxis encoding of ours covers yet.
+
+### 3.9 Key protection and tamper response (the device-key assumption)
+
+*Touches:* the first assumption of §1, a per-device secret the owner cannot extract. CNAS and RAND
+name tamper resistance as the main technical challenge. FlexHEG's secure enclosure wipes secrets
+on tamper. O'Gara et al. ask for keys generated on the device.
+
+*What we have* (qsag-chip, `hardware/ass2`, a 5 V GF180 enclave sized for a shared-wafer shuttle slot, 1.9 × 2.5 mm):
+- **A key generated on the die.** The 256-bit `k_root` is derived with TurboSHAKE256 from four
+  BCH(63,36,5)-corrected blocks of a ring-oscillator PUF, and may be written only in the blank
+  lifecycle states (`firmware/lifecycle.s`, `c46c133`). Every secret (PUF blocks, `k_root`, derived
+  keys, one-time signature chains) lives in 3,136 asynchronous-clear latches and "never" touches the
+  SRAM (`PROGRAMMING_GUIDE.md`). The chip exports only a hash of its secret as its identity.
+  Lifecycle transitions need the owner's hash-based (WOTS+C) signature, journalled in FRAM.
+- **Tamper response.** One active-low pin, `TAMPER_ZEROIZE_N`, clears every secret latch
+  asynchronously, with no clock, forces the fault verdict, mutes the host interface and scrubs the
+  SRAM on release (`04781eb`). A recorded gate-level run (`gl/logs/turbo_cfgA.log`, `75e202b`) shows
+  all 2,560 register-bank secret latches going from 1 to 0 with the clock stopped. That netlist
+  predates the 256-bit Vault. The post-route bench asserts the same wipe through the pad cells, but
+  its log is not committed.
+- **Timing side channels.** `ass2_dit_step_noninterference` (`lean/Ass2DitNoninterference.lean`,
+  `bf47e57`): one step from two states that agree on public data gives the same program counter,
+  memory address, cycle count and next public state. That is timing only, not power or EM. The Lean
+  files import modules that are not in that repository, so they cannot be rebuilt from it. At RTL, a
+  Z3 relational check finds the completion edge independent of the secrets
+  (`lec/lec_timing.log`). A lockstep simulation checks the RTL against the Rust model on 1,028
+  programs.
+- **Signing.** One-time hash-based signatures whose chains are derived inside the sponge from
+  `k_root` and never exported, with an FRAM generation counter (`firmware/signing.s`).
+- **Explored and archived** (Dregg-180, `history/dregg180-latch-prototype`): glitch canaries, a
+  clock-monitor area proxy (not simulated), a top-metal serpentine that its own notes say "is not a
+  shield", laser-fault checks on control encoding, and 19 fault scenarios with tamper and glitch
+  logs. Its SPICE study of pad back-powering found that "a signal pin at 5 V lifts the unpowered
+  rail to 4.4–5.3 V", with "no on-chip supply monitor". These were cut for area.
+
+*Gap:*
+- **Nothing is fabricated.** The signed-off GDS passes DRC and LVS but predates the current RTL,
+  and its post-route timing is not clean.
+- **No entropy claim.** "No silicon min-entropy bound is claimed from auto-routed standard cells."
+- **No sensors on ASS2.** No voltage, clock, light or mesh detectors. Tamper response is only as good
+  as whatever closes the external switch, and no enclosure is designed.
+- **No attestation.** The chip does not sign a statement about its own state or key provenance, so a
+  verifier cannot yet check that a key lives in such a chip. Its signature scheme also has no
+  descriptor in our proof systems, so §4 could not take its signatures as they stand.
+- **No evaluation against a lab attacker** (decapping, probing, fault injection).
+
+*Verdict:* this is a small enclave, not an accelerator. It could hold a meter's, an anchor's or a
+recorder's key; it does not protect an H100's. For that role it addresses the key-protection
+assumption at design and simulation level: on-die key generation, secrets only in latches that clear
+without a clock, a wipe on tamper, and a timing-noninterference proof. Fabrication, entropy
+measurement, sensors, an enclosure and an attestation format remain.
+
+### 3.10 Location (where)
+
+*Touches:* IAPS's delay-based location and Lucid's Sovereignty Certificates (2.2), which bound
+distance by network round-trip time and authenticate a key, not silicon.
+
+*What we have:*
+- **A distance-bounding responder in silicon design** (Dregg-180, archived;
+  `history/dregg180-latch-prototype/rtl/dregg_distance_tdc.sv`, `671cf82`). It runs a 64-round
+  Hancke–Kuhn rapid-bit exchange with response bits keyed by TurboSHAKE256 of a token key and both
+  nonces, and has a 32-tap Vernier time-to-digital converter so the chip can also act as verifier.
+  SPICE across corners (`spice/results/RESULTS.md`) gives a pad-to-pad turnaround of 2.42 ns (fast,
+  −40 °C) to 6.16 ns (slow, 125 °C, which misses its 5 ns budget) and a converter step of 73–184 ps.
+  Its architecture notes put the spread at "a distance uncertainty of about 0.6 m". A unit test
+  exists; its log is not committed. It was cut from ASS2-0P5 for area (47,600 µm²) and because "its
+  two pins cannot be protected by a resistor". The carrier board still brings the pins out for bench
+  measurement.
+- **Verifier-side checks in Lean** (obend `PhysicalEnvelope.lean`, added `5926d278`).
+  `authorityPinnedRtt_sound`: acceptance depends on the measured time and the verifier's pinned
+  budget, never on a budget the prover claims. `sealedVramOpening_sound`: an accepted response opens
+  pages at offsets derived from the verifier's nonce, against the root sealed before the challenge,
+  within that budget. These state what the check does. They are small and assume the timing.
+- **A design** (redregg-notes `designs/SILICON-TO-SEMANTICS-ALIGNMENT-2026-11-05.md`, item (n)):
+  distance bounding at the physical layer, bound to a non-exportable key and the receipt's epoch.
+
+*Gap:* the responder is not fabricated or measured. Rapid-bit exchange bounds distance to a
+verifier device next to the chip (metres), which suits an inspector's device or a seal, not
+continental location. Like network ping, it shows "near", never "not far". It also authenticates the
+key, so it rests on §3.9.
+
+*Verdict:* a different scale from the surveyed proposals. Network round-trip time places a key
+at the scale of fibre latency (about 100 km per millisecond of round trip); an on-die responder could
+place the key's die within metres of an inspector's device. A die that both answers the rapid bits and holds the key in
+latches that wipe on tamper is the combination §2.2's key-transplant attack calls for. We have
+designed both halves, in different revisions of one chip, and built neither.
+
+### 3.11 Completeness (no other workload ran)
+
+No proof about recorded data shows that unrecorded work did not happen. What we have bounds
+unrecorded work, given a stated coverage premise:
+
+- **Energy.** obend's `energyConservation_bounds_hidden_ops`: if the meter covers the rack, every
+  operation costs at least `eMinPerOp`, and the check accepts, then the hidden operations are at
+  most `maxResidual / eMinPerOp`, and zero when the permitted residual is below one operation's
+  cost. The docstring says "Sensor coverage, stored energy and the minimum energy cost are the stated
+  physical premise". `subtracting_eHi_hides_covert_ops` shows why the lower calibration curve must
+  be subtracted: subtracting the upper one hides 60 operations in a worked case. No calibration curve
+  has been measured.
+- **Logging.** The recorder of §3.7 logs everything that passes through it and halts on rollback
+  (`commit_before_forward`, `non_omission`). The premise is that all traffic passes through it,
+  which is the tap-installation problem Amodo grades "not on track".
+- **Epochs.** The demonstration's public epoch counter, dsig-v2's per-epoch nullifier (§3.1) and
+  hfhss's epoch tickets (`crates/dark-pouw/src/epoch_pouw.rs`, `04fca12`; "one epoch of verified
+  products buys exactly one draw") force one accounting per epoch and catch double use. They do not
+  reach activity the meter never saw.
+- **Memory saturation** (speculation). During declared idle windows, the verifier fills most of
+  the accelerator memory with filler derived from a public beacon and asks for timed random
+  openings. A device that passes cannot hold a large model or run a large job in the same window.
+  Amodo's TN-013 (2.8) has prototyped a related check on one H200. obend's sealed-memory check is the
+  verifier side of it; we have run nothing on a GPU.
+
+*Verdict:* completeness reduces to coverage premises: the meter covers the rack, all traffic
+passes the recorder, the filler fills the memory. For energy and logging we have stated the
+reduction in Lean. The premises stay physical, and the energy calibration is unmeasured.
+
+### 3.12 What remains open
+
 - **Classifier validity.** Whether a power or telemetry signature separates training from inference
   is empirical (2.4). We have no measurements.
+- **Honest measurement.** Nothing of ours makes a sensor report what happened (§1, assumption 2).
+- **Attestation formats.** No X.509, SPDM or NVIDIA report parsing; §3.5 is unbuilt.
+- **Key extraction from a fabricated device.** §3.9 is design and simulation; no silicon exists.
 - **Frontier-scale inference and training proofs.** These are built or designed elsewhere
   (FlashProve, SASH, zkLLM, DeepProve; Peigné et al.'s design). Our training proof (dsig-v2
-  `chained_training`, K SGD steps on rank-1 adapters, zero knowledge argued rather than
-  machine-checked) is research-scale.
+  `chained_training`, K SGD steps on rank-1 adapters, 136 parameters in its chained test, zero
+  knowledge argued rather than machine-checked) is research-scale.
 
 ---
 
@@ -683,16 +843,18 @@ descriptor at 18.9 s of a 24.8 s proof on a 32-core box.
 
 ### 4.5 What is still open
 
-- **Zero knowledge.** The spine's commitment and the coprocessors' provers are not hiding, so a
-  proof must be assumed to reveal the samples. For now, sending the signed batch is cheaper and
+- **Zero knowledge.** The demonstration runs the plain spine. dsig-v2's spine has a hiding mode,
+  but the P-256 and automaton coprocessors have no hiding provers yet (§3.1), so a proof must be
+  assumed to reveal the samples. For now, sending the signed batch is cheaper and
   reveals the same. This is the gap that decides whether the construction is worth anything (§3.1).
 - **Verifier accepts ⇒ `Sat`** for these coprocessors, the opening's soundness, Fiat–Shamir, and
   a proof of the wiring (the table in 4.3).
 - **One batch per proof.** Aggregating epochs, and arithmetic predicates such as cumulative
-  budgets, are not built.
+  budgets, are not built here. dsig-v2's spend envelope is the pattern to follow (§3.1).
 - **The meter.** The construction assumes the meter's key cannot be extracted, that it measures
   honestly, and that it signs one batch per epoch. These are the assumptions of §1, and nothing
-  here weakens them. The test meter is RustCrypto's `p256` signer, independent of the verifier it
+  in this demonstration weakens them. §3.9 describes our enclave design for the first; it signs
+  with a hash-based scheme, not ES256, so it could not be this meter without a new descriptor. The test meter is RustCrypto's `p256` signer, independent of the verifier it
   is checked against.
 
 ---
