@@ -27,6 +27,7 @@ pub struct Cluster {
 impl Cluster {
     /// An all-zero memory of `2^n_bits` records of `w` words.
     pub fn new(n_bits: usize, w: usize, cfg: ScanConfig, seed: u64) -> Self {
+        assert!((crate::dpf::LEAF_BITS..=crate::dpf::MAX_DOMAIN_BITS).contains(&n_bits), "memory of 2^{n_bits} records: the DPF domain is 2^3..2^35");
         let seeds = local_pair_seeds(seed);
         let parties = std::array::from_fn(|me| Party { ram: DpfRam::new(RssMem::zeros(me, n_bits, w), cfg), ctx: PartyCtx::new(me, seeds[me], local_own_seed(seed, me)) });
         Self { parties, dealer: TrustedDealer::new(seed), n_bits, w, dealer_bytes: [0; 3], dealer_free: false, rng: seed ^ 0x5851_f42d_4c95_7f2d }
@@ -166,8 +167,8 @@ impl Cluster {
 
     /// Replica check run by the parties ([`DpfRam::check_replicas`]).
     pub fn check_replicas(&mut self) -> Result<(), RamError> {
-        let salts: [[u8; 16]; 3] = std::array::from_fn(|_| (self.rnd() as u128 | (self.rnd() as u128) << 64).to_le_bytes());
-        let [a, b, c] = self.run3(salts, |p, ch, salt| p.ram.check_replicas(&mut p.ctx, ch, salt));
+        let r: [([u8; 16], [u8; 16]); 3] = std::array::from_fn(|_| ((self.rnd() as u128 | (self.rnd() as u128) << 64).to_le_bytes(), (self.rnd() as u128 | (self.rnd() as u128) << 64).to_le_bytes()));
+        let [a, b, c] = self.run3(r, |p, ch, (coin, salt)| p.ram.check_replicas(&mut p.ctx, ch, coin, salt));
         a?;
         b?;
         c

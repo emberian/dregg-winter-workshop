@@ -96,6 +96,7 @@ pub struct PartyCtx {
     pair: [Option<Aes128>; 3],
     own: Aes128,
     ctr: u64,
+    dkg_batches: u64,
     pub stats: NetStats,
 }
 
@@ -108,7 +109,7 @@ pub struct PrfStream {
 }
 
 impl PrfStream {
-    pub fn new(aes: Aes128, tag: u64) -> Self {
+    fn new(aes: Aes128, tag: u64) -> Self {
         Self { aes, tag, i: 0, buf: Vec::new() }
     }
     fn refill(&mut self) {
@@ -145,13 +146,21 @@ impl PartyCtx {
     pub fn new(me: usize, pair_seeds: [[u8; 16]; 3], own_seed: [u8; 16]) -> Self {
         assert!(me < 3);
         let pair = std::array::from_fn(|j| (j != me).then(|| Aes128::new(&pair_seeds[j])));
-        Self { me, pair, own: Aes128::new(&own_seed), ctr: 0, stats: NetStats::default() }
+        Self { me, pair, own: Aes128::new(&own_seed), ctr: 0, dkg_batches: 0, stats: NetStats::default() }
     }
 
     /// Stream shared with `peer` (the peer gets the same stream for the same tag).
     pub fn pair_stream(&self, peer: usize, tag: u64) -> PrfStream {
         assert!(tag >= STREAM_TAG_BASE);
         PrfStream::new(self.pair[peer].clone().expect("no PRF with self"), tag)
+    }
+
+    /// Identifier for the next distributed key generation batch. All three parties call this in the same order, so
+    /// they agree; it never repeats, including after an aborted access, so no commodity or private stream is reused.
+    pub fn next_dkg_batch(&mut self) -> u64 {
+        let b = self.dkg_batches;
+        self.dkg_batches += 1;
+        b
     }
 
     /// Private stream.
