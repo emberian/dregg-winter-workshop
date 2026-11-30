@@ -16,11 +16,12 @@ run of the translation would fail too (`entry_error_reflected`), so it cannot be
   holding `sIn`'s memory and clock returns, with a value whose first word is `sOut.rv` (or a
   value that is not one word, and then `sOut.rv = 0`), and ends with `sOut`'s memory and clock.
 
-The check covers the statements a translated entry body can contain: `panEntry` already rejects
-calls, exceptions, external calls, 32-bit and byte memory operations, and returned values of more
-than one word, and the check rejects them too. The failures it leaves to the run are loads and
-stores outside `memaddrs`, which are reflected. `PanSafeTooth.lean` shows that the clause on
-assignments cannot be dropped. -/
+The check rejects calls, exceptions, external calls, 32-bit and byte memory operations, globals
+and shared memory, none of which a body `panEntry` accepts contains; it allows returned values of
+up to 32 words, as panLang does (`panEntry` itself accepts only one). The failures it leaves to
+the run are loads and stores outside `memaddrs`, and a body that ends without returning or with
+`break` or `continue`; both are reflected (`entry_error_reflected`). `PanSafeTooth.lean` shows
+that the clauses on assignments and fields cannot be dropped. -/
 
 namespace PanZk.Compile.Proc
 
