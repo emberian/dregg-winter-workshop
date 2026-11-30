@@ -15,7 +15,7 @@ them to `S`, and computes `W` from them. The evaluators check `∑_i ω^i u_i = 
 3. `bits_tie_top_eq`, `bits_tie_low_eq`: bits in `{0, 1}` with `∑_{i < R+2} 2^i b_i = S` have top bits
    `(S mod 2^R) / 2^F` and low bits `S mod 2^F`. `tooth_nonbit_breaks_uniqueness`: not without the square check.
 4. `wProd_eq`: the product `∏_t (1 + b_{F+t} (ν^{2^t} - 1))`, `ν = ω^{K-1}`, is `ω^{-r_top}` for bits.
-5. `mask_bound_key`: composition over everything the key dealer chooses (`u`, the bits). If the square checks, the
+5. `mask_bound_key` (and `mask_bound_payload` for vector components): composition over everything the key dealer chooses (`u`, the bits). If the square checks, the
    tie and the binding check hold, then `u = e_{(K - r_top) % K}` for `r_top` from the authenticated `S`, or
    the one-hot check accepts `u` for at most `(2K - 1) p61` of the `p61^2` challenge pairs
    (`scalar_one_hot_sound`). The zero checks themselves are exact equalities here; that the opened values are the
@@ -405,11 +405,13 @@ theorem wProd_eq (ω : Fp61) (K F : Nat) (b : Nat → Fp61) :
     rw [← pow_mul_eq fp61Field (fp61Field.pow ω (K - 1)) (2 ^ k), ← pow_add_eq]
 
 /-- **The key is bound to the authenticated mask.** Fix everything the key dealer chooses: the reconstructed
-    key output `u` (length `K = 2^(n+1)`), the bits `b_0..b_{R+1}` (`R = F + n + 1`). Let `S` be the opened value of
+    key output `u` (length `K = 2^(n+1)`), the bits `b_0..b_{R+1}` (`R = F + n + 1`). Let `S` be the field value of
     `[r_a] + [r_b] + [r_c]` and `r_top = (S mod 2^R) / 2^F`. If every square check passes (`b_i^2 = b_i`), the tie
     holds (`∑ 2^i b_i = S` in `Fp61`) and the binding check passes (`∑_i ω^i u_i = W` for the `W` computed from the
     bits), then either `u = e_{(K - r_top) % K}` or the one-hot check accepts `u` for at most `(2K - 1) p61` of the
-    `p61^2` challenge pairs. No party supplies `W`. -/
+    `p61^2` challenge pairs. No party supplies `W`. The code opens `∑_g ρ_g Z_g` rather than each `Z_g`, which adds
+    `1 / p61` (one non-zero `Z_g`, uniform `ρ_g`); that step and the SPDZ MAC check of the zero checks are not part
+    of this statement. The one-hot tuples are dealt by the trusted preprocessor, so `Z` is the exact residual. -/
 theorem mask_bound_key (n : Nat) (hn : n + 1 ≤ 12) (F : Nat) (hR : F + (n + 1) + 2 ≤ 60)
     (u : List Fp61) (hlen : u.length = 2 ^ (n + 1)) (b : Nat → Fp61) (S : Fp61)
     (hsq : ∀ i, i < F + (n + 1) + 2 → fp61Field.mul (b i) (b i) = b i)
@@ -449,6 +451,48 @@ theorem mask_bound_key (n : Nat) (hn : n + 1 ≤ 12) (F : Nat) (hR : F + (n + 1)
       exact hz i (fun h => hc (h.trans heq))
   · right
     exact scalar_one_hot_sound fp61Field VectorSpline.fp61_two_ne_zero _ u hlen (Nat.two_pow_pos _) hunit
+
+/-- **The vector payload is bound too.** Same bits, square checks and tie as `mask_bound_key`, `α` the honest index
+    it yields, and a payload component `v` supported on `α` (what the vector one-hot check enforces). If the binding
+    check for component `m` holds against `W_m = W · [r_low]^m`, with `[r_low] = ∑_{i < F} 2^i b_i` computed from
+    the same bits (as `mask_bind.rs` does), then `v_α = (S mod 2^F)^m`: the dealer's payload is the `r_low` of the
+    authenticated mask. -/
+theorem mask_bound_payload (n : Nat) (hn : n + 1 ≤ 12) (F : Nat) (hR : F + (n + 1) + 2 ≤ 60)
+    (b : Nat → Fp61) (S : Fp61)
+    (hsq : ∀ i, i < F + (n + 1) + 2 → fp61Field.mul (b i) (b i) = b i)
+    (htie : tieSum b (F + (n + 1) + 2) = S)
+    (α : Nat) (hα : α = (2 ^ (n + 1) - (S.val % 2 ^ (F + (n + 1))) / 2 ^ F) % 2 ^ (n + 1))
+    (v : List Fp61) (hvz : ∀ i, i ≠ α → v.getD i fp61Field.zero = fp61Field.zero) (m : Nat)
+    (hbind : evalPoly fp61Field v (omegaK (n + 1)) =
+      fp61Field.mul (wProd (omegaK (n + 1)) (2 ^ (n + 1)) F b (n + 1)) (fp61Field.pow (tieSum b F) m)) :
+    v.getD α fp61Field.zero = fp61Field.pow ⟨S.val % 2 ^ F, Nat.lt_of_le_of_lt (Nat.mod_le _ _) S.isLt⟩ m := by
+  have hb : ∀ i, i < F + (n + 1) + 2 → (b i).val ≤ 1 := fun i hi => sq_eq_self_val (b i) (hsq i hi)
+  have hlt := natSum_lt (fun i => (b i).val) (F + (n + 1) + 2) hb
+  have hp : 2 ^ (F + (n + 1) + 2) ≤ p61 := by
+    calc 2 ^ (F + (n + 1) + 2) ≤ 2 ^ 60 := Nat.pow_le_pow_right (by decide) hR
+      _ ≤ p61 := by rw [p61_eq_dec]; decide
+  have hS : natSum (fun i => (b i).val) (F + (n + 1) + 2) = S.val := by
+    have := congrArg Fin.val htie
+    rw [tieSum_val, Nat.mod_eq_of_lt (by omega)] at this
+    exact this
+  have htop := bits_tie_top_eq (fun i => (b i).val) F (n + 1) S.val hb hS
+  have hlow := bits_tie_low_eq (fun i => (b i).val) F (n + 1) S.val hb hS
+  have hrl : tieSum b F = ⟨S.val % 2 ^ F, Nat.lt_of_le_of_lt (Nat.mod_le _ _) S.isLt⟩ := by
+    apply Fin.ext
+    show (tieSum b F).val = S.val % 2 ^ F
+    rw [tieSum_val, hlow, Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt (Nat.mod_le _ _) S.isLt)]
+  have hw := wProd_eq (omegaK (n + 1)) (2 ^ (n + 1)) F b (n + 1) (fun t ht => hb (F + t) (by omega))
+  rw [htop] at hw
+  have hrlt : (S.val % 2 ^ (F + (n + 1))) / 2 ^ F < 2 ^ (n + 1) := by
+    rw [← htop]; exact natSum_lt _ _ (fun t ht => hb (F + t) (by omega))
+  have hαlt : α < 2 ^ (n + 1) := by rw [hα]; exact Nat.mod_lt _ (Nat.two_pow_pos _)
+  have hprim := omegaK_primitive n hn
+  have hT := (pow_eq_bindTarget_iff fp61Field hprim.1 hprim.2 α _).mpr ((honest_alpha_iff hαlt hrlt).mpr hα)
+  rw [hw, ← hT, hrl, evalPoly_eq_of_single fp61Field _ v α hvz] at hbind
+  have hω : omegaK (n + 1) ≠ fp61Field.zero := by
+    apply ne_zero_of_pow_succ_eq_one fp61Field (m := 2 ^ (n + 1) - 1)
+    rw [Nat.sub_add_cancel (Nat.two_pow_pos _)]; exact hprim.1
+  exact mul_left_cancel fp61Field (pow_ne_zero fp61Field hω α) hbind
 
 /-- **#tooth (square check)**: without `b_i ∈ {0, 1}` the decomposition is not unique. With `F = 1`, `k = 1`,
     `(b_0, b_1) = (2, 0)` and `(0, 1)` both sum to `2` (wrap bits `0`), but their top bits are `0` and `1`. -/
@@ -556,5 +600,9 @@ end MaskBinding
 /-- info: 'Hfhss.MaskBinding.tooth_nonbit_breaks_uniqueness' does not depend on any axioms -/
 #guard_msgs (whitespace := lax) in
 #print axioms Hfhss.MaskBinding.tooth_nonbit_breaks_uniqueness
+
+/-- info: 'Hfhss.MaskBinding.mask_bound_payload' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in
+#print axioms Hfhss.MaskBinding.mask_bound_payload
 
 end Hfhss
