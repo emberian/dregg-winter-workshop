@@ -6,6 +6,7 @@ import PanZk.Compile.FragCheck
 import PanZk.Pancake.Check
 import PanZk.Compile.CrepSem
 import Dsig.Tooth
+import Dsig.Compiler.RegionDescriptor.WordFixed
 
 /-! # The artifacts `panzk-emit` writes, and what they are
 
@@ -20,7 +21,9 @@ the canonical encoding of `compileDescriptor` (`panDescriptor`) of the statement
 vector, they decode back to that descriptor, every hypothesis of `compile_sound` and
 `compile_complete` (`pan_sound` and `pan_complete`) holds, and the witness file prints the public
 columns `statementOf` (`panStatement`) is defined from together with the committed columns of
-dsig's honest witness, which satisfies the descriptor. `emitted_sound` and `emitted_pan_sound`
+dsig's honest witness, which satisfies the descriptor. The witness file leaves out the columns
+of table `r` that the row index fixes and writes the other columns of `r` sparse;
+`fileWitness_eq` proves the assignment it describes is the honest witness on every cell. `emitted_sound` and `emitted_pan_sound`
 then say what a satisfying witness for the decoded bytes proves about the program, and
 `emitted_sound_decode` and `emitted_pan_sound_decode` say it for an arbitrary satisfying public
 assignment, read through the port cells of the `.ports` file.
@@ -47,9 +50,6 @@ set_option autoImplicit false
 /-- The Rust loader's bound on descriptor bytes. -/
 def maxDescriptorBytes : Nat := 1 <<< 20
 
-def renderColumn (name : String) (values : List Nat) : String :=
-  values.foldl (fun acc v => acc ++ " " ++ toString v) name
-
 structure Artifact where
   name : String
   cbor : ByteArray
@@ -61,18 +61,168 @@ structure Artifact where
   /-- The rows of table `w`, a power of two. -/
   rows : Nat
 
-/-- The witness file of a region run on `ins` to `outs`. The first line is
-`rows R gates G ports N`: table `w` has `R` rows, of which the first `G` hold gates, and there
-are `N` input and `N` output port words. Then one line `public w <column> v…` for each public
-column `regionStatement` is defined from (`publicColumns`), and one line
-`committed <table> <column> v…` for each committed column `regionWitness` is defined from
-(`regionWitnessColumns`), every value in row order. -/
+/-! ## The witness file
+
+The witness file of a region run on `ins` to `outs` (`witnessText`) has a header line
+`rows R gates G ports N`: table `w` has `R` rows, of which the first `G` hold gates, and there are
+`N` input and `N` output port words. Then
+
+* one line `public w <column> v…` for each public column `regionStatement` is defined from
+  (`publicColumns`), every value in row order;
+* for each committed column `regionWitness` is defined from (`regionWitnessColumns`), in that
+  order, one line (`committedLines`):
+  * a column of table `w`: `committed w <column> v…`, every value in row order (dense);
+  * a column of table `r` that is not fixed: `committed r <column> sparse <row>:<value>…`, the
+    rows whose value is not `0`, in increasing order; every other row is `0`;
+  * a fixed column of `r` (`rFixedColumns`: `b0..b15` and `an`): no line. A loader rebuilds it
+    from the row index, `b_k` on row `j` is bit `k` of `j` and `an` the `and` of the two bytes
+    of `j`, on the `65536` rows of `r` (`fixedValue`), and refuses a file that supplies it.
+
+`fileWitness` reads the lines back as an assignment in that way, and `fileWitness_eq` proves it is
+`regionWitness` on every cell, so a loader that follows it proves with the honest witness
+(`fileWitness_sat`). -/
+
+def renderColumn (name : String) (values : List Nat) : String :=
+  values.foldl (fun acc v => acc ++ " " ++ toString v) name
+
+/-- How a committed column is written: every value, or the rows whose value is not `0`. -/
+inductive ColumnText where
+  | dense (values : List Nat)
+  | sparse (entries : List (Nat × Nat))
+
+/-- The rows of `vs`, numbered from `start`, whose value is not `0`. -/
+def sparseFrom (start : Nat) : List Nat → List (Nat × Nat)
+  | [] => []
+  | v :: vs => if v = 0 then sparseFrom (start + 1) vs else (start, v) :: sparseFrom (start + 1) vs
+
+/-- The value a column line gives row `row`. -/
+def ColumnText.value : ColumnText → Nat → Nat
+  | .dense vs, row => vs.getD row 0
+  | .sparse es, row => (es.lookup row).getD 0
+
+/-- `t.col` is a fixed column of `r`: the file has no line for it. -/
+def isFixedColumn (t col : String) : Bool := t == "r" && (rFixedColumns.lookup col).isSome
+
+/-- The value a loader rebuilds for row `row` of the fixed column `col`. -/
+def fixedValue (col : String) (row : Nat) : Nat :=
+  match rFixedColumns.lookup col with
+  | some f => if row < 65536 then f row else 0
+  | none => 0
+
+/-- Columns of `r` are written sparse, columns of `w` dense. -/
+def columnText (t : String) (vs : List Nat) : ColumnText :=
+  if t == "r" then .sparse (sparseFrom 0 vs) else .dense vs
+
+/-- The committed lines of the witness file: every column of `regionWitnessColumns` that is not
+fixed, in order. -/
+def committedLines {a b : Nat} (region : Region a b) (ins : Fin a → Nat) :
+    List (String × String × ColumnText) :=
+  (regionWitnessColumns region ins).filterMap fun c =>
+    if isFixedColumn c.1 c.2.1 then none else some (c.1, c.2.1, columnText c.1 c.2.2)
+
+/-- The assignment a witness file describes: a fixed column from the row index, every other column
+from its first line, and `0` where no line gives a value. -/
+def fileWitness (lines : List (String × String × ColumnText)) : TableAssignment := fun t col row =>
+  if isFixedColumn t col then Dsig.Piop.Fp61.ofNat (fixedValue col row)
+  else
+    match lines.find? (fun e => e.1 == t && e.2.1 == col) with
+    | some e => Dsig.Piop.Fp61.ofNat (e.2.2.value row)
+    | none => Dsig.Piop.Fp61.ofNat 0
+
+def renderLine : String × String × ColumnText → String
+  | (t, col, .dense vs) => renderColumn s!"committed {t} {col}" vs
+  | (t, col, .sparse es) => es.foldl (fun acc e => acc ++ s!" {e.1}:{e.2}") s!"committed {t} {col} sparse"
+
+/-- The witness file of a region run on `ins` to `outs` (the format is in the section doc). -/
 def witnessText {n : Nat} (region : Region n n) (ins outs : Fin n → Nat) : String :=
   String.intercalate "\n"
     ([s!"rows {regionRows region} gates {(regionGatesW region).length} ports {n}"] ++
       (publicColumns region ins outs).map (fun c => renderColumn s!"public w {c.1}" c.2) ++
-      (regionWitnessColumns region ins).map
-        (fun c => renderColumn s!"committed {c.1} {c.2.1}" c.2.2)) ++ "\n"
+      (committedLines region ins).map renderLine) ++ "\n"
+
+theorem sparseFrom_value (start : Nat) : ∀ (vs : List Nat) (row : Nat),
+    ((sparseFrom start vs).lookup row).getD 0 = if start ≤ row then vs.getD (row - start) 0 else 0
+  | [], row => by simp [sparseFrom]
+  | v :: vs, row => by
+    have ih := sparseFrom_value (start + 1) vs row
+    by_cases hv : v = 0
+    · simp only [sparseFrom, hv, ↓reduceIte] at ih ⊢
+      rw [ih]
+      by_cases h1 : start + 1 ≤ row
+      · rw [ite_eq_left h1, ite_eq_left (by omega), show row - start = (row - (start + 1)) + 1 by omega]
+        rfl
+      · rw [ite_eq_right h1]
+        by_cases h0 : start ≤ row
+        · rw [ite_eq_left h0, show row - start = 0 by omega]; rfl
+        · rw [ite_eq_right h0]
+    · simp only [sparseFrom, hv, ↓reduceIte, List.lookup_cons]
+      by_cases hr : row = start
+      · subst hr; simp
+      · rw [show (row == start) = false from beq_eq_false_iff_ne.mpr hr]
+        simp only
+        rw [ih]
+        by_cases h1 : start + 1 ≤ row
+        · rw [ite_eq_left h1, ite_eq_left (by omega), show row - start = (row - (start + 1)) + 1 by omega]
+          rfl
+        · rw [ite_eq_right h1, ite_eq_right (by omega)]
+
+theorem columnText_value (t : String) (vs : List Nat) (row : Nat) :
+    (columnText t vs).value row = vs.getD row 0 := by
+  unfold columnText
+  split
+  · simp only [ColumnText.value, sparseFrom_value, Nat.zero_le, ↓reduceIte, Nat.sub_zero]
+  · rfl
+
+theorem find?_committedLines (t col : String) (hfix : isFixedColumn t col = false) :
+    ∀ L : List (String × String × List Nat),
+      (L.filterMap fun c => if isFixedColumn c.1 c.2.1 then none else some (c.1, c.2.1, columnText c.1 c.2.2)).find?
+          (fun e => e.1 == t && e.2.1 == col) =
+        (L.find? (fun e => e.1 == t && e.2.1 == col)).map fun c => (c.1, c.2.1, columnText c.1 c.2.2)
+  | [] => rfl
+  | c :: L => by
+    have ih := find?_committedLines t col hfix L
+    by_cases hc : isFixedColumn c.1 c.2.1 = true
+    · have hq : (c.1 == t && c.2.1 == col) = false := by
+        cases hq : (c.1 == t && c.2.1 == col)
+        · rfl
+        · simp only [Bool.and_eq_true, beq_iff_eq] at hq
+          rw [hq.1, hq.2, hfix] at hc
+          cases hc
+      rw [List.filterMap_cons, ite_eq_left hc, List.find?_cons_of_neg (by simp [hq]), ih]
+    · rw [List.filterMap_cons, ite_eq_right hc]
+      by_cases hq : (c.1 == t && c.2.1 == col) = true
+      · simp only [List.find?_cons, hq]
+        rfl
+      · simp only [List.find?_cons, Bool.not_eq_true] at hq ⊢
+        simp only [hq]
+        exact ih
+
+/-- The assignment the witness file describes is the honest witness, on every cell. -/
+theorem fileWitness_eq {a b : Nat} (region : Region a b) (ins : Fin a → Nat) :
+    fileWitness (committedLines region ins) = regionWitness region ins := by
+  funext t col row
+  unfold fileWitness
+  by_cases hfix : isFixedColumn t col = true
+  · rw [ite_eq_left hfix]
+    simp only [isFixedColumn, Bool.and_eq_true, beq_iff_eq, Option.isSome_iff_exists] at hfix
+    obtain ⟨rfl, f, hf⟩ := hfix
+    rw [regionWitness_fixed region ins hf row]
+    simp only [fixedValue, hf]
+  · rw [ite_eq_right hfix]
+    rw [committedLines, find?_committedLines t col (by simpa using hfix)]
+    show _ = witnessOfCols (regionWitnessColumns region ins) t col row
+    unfold witnessOfCols
+    cases (regionWitnessColumns region ins).find? (fun e => e.1 == t && e.2.1 == col) with
+    | none => rfl
+    | some c => simp only [Option.map_some]; rw [columnText_value]
+
+/-- The assignment the witness file describes satisfies the statement of `ins` and its outputs. -/
+theorem fileWitness_sat {a b : Nat} (region : Region a b) (hr : region.IsWord)
+    (hfit : regionCost region ≤ 2 ^ 24) (ins : Fin a → Nat) (hins : ∀ i, ins i < Dsig.Compiler.PanCatenaWeld.W64) :
+    Sat (compileRegion region) (regionStatement region ins (region.eval ins))
+      (fileWitness (committedLines region ins)) := by
+  rw [fileWitness_eq]
+  exact compileRegion_complete region hr hfit ins hins
 
 /-- One line of the port map: direction, word index, what it is, then table, column and row of
 each of its cells, the low half first. -/

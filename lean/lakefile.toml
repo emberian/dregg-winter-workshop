@@ -29,5 +29,5 @@ root = "ZkvmEmit"
 [[require]]
 name = "dsig"
 git = "https://github.com/emberian/dsig-v2"
-rev = "7cfcb5e46b104a54c84eeadcf088aa3f7553802c"
+rev = "70d27e9e229d8dc2fa126c7dd3123ad2ccbdfde9"
 subDir = "lean"
