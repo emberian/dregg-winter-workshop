@@ -29,6 +29,7 @@ import PanZk.HolMeta.LinkCheck
 import PanZk.HolMeta.BaseTerms
 import PanZk.HolMeta.BoolDefsAx
 import PanZk.HolMeta.BaseModel
+import PanZk.HolMeta.BoolDefsTrue
 import PanZk.HolMeta.Teeth
 import PanZk.HolMeta.Erase
 import PanZk.HolMeta.InstOf
