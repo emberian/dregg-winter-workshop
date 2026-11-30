@@ -1,6 +1,6 @@
 module
 /-
-# Qsag.Math.Goldilocks — Zero-Mathlib Commutative Rings, Goldilocks Field, Ext2 & Root Bounds
+# Qsag.Math.Goldilocks — Commutative Rings, Goldilocks Field, Ext2 & Root Bounds
 
 Self-contained Lean 4.35 algebraic foundation (`Init` only, 0 Mathlib, 0 sorry, 0 custom axioms):
 1. `CommRingOps R`, `LawfulCommRing R`, and `NoZeroDivisors R` with derived ring identities.
