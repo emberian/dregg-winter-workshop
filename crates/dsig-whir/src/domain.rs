@@ -253,6 +253,32 @@ pub fn to_fibers<T: Copy + Default + Send + Sync>(code_br: &[T], k: usize) -> Ve
     out
 }
 
+/// [`to_fibers`] in place: `out[j 2^k + s] = code_br[bitrev(j) 2^k + bitrev(s)]` is a bit
+/// reversal inside every block of `2^k` and a bit reversal of the block index, two involutions,
+/// so the codeword is permuted by swaps and no second codeword is allocated.
+pub fn into_fibers<T: Copy + Send + Sync>(mut code_br: Vec<T>, k: usize) -> Vec<T> {
+    let log_domain = code_br.len().trailing_zeros() as usize;
+    let width = 1 << k;
+    for_each_block_mut(&mut code_br, width, width * 256, |_, chunk| {
+        for leaf in chunk.chunks_exact_mut(width) {
+            for s in 0..width {
+                let r = bit_reverse(s, k);
+                if s < r {
+                    leaf.swap(s, r);
+                }
+            }
+        }
+    });
+    for j in 0..code_br.len() / width {
+        let r = bit_reverse(j, log_domain - k);
+        if j < r {
+            let (lo, hi) = code_br.split_at_mut(r * width);
+            lo[j * width..(j + 1) * width].swap_with_slice(&mut hi[..width]);
+        }
+    }
+    code_br
+}
+
 /// The fiber generator data of leaf `j`: `(x_0 = w^j, zeta)` on `2^log_domain` points.
 pub fn fiber_base(log_domain: usize, k: usize, j: usize) -> (Fp, Fp) {
     let w = Fp::two_adic_generator(log_domain);
@@ -324,6 +350,9 @@ mod tests {
             assert!((0..1 << big_log).all(|i| dif[bit_reverse(i, big_log)] == naive[i]));
         }
         let fib = to_fibers(&code, 3);
+        for k in [1, 3, 5, 8] {
+            assert_eq!(into_fibers(code.clone(), k), to_fibers(&code, k), "k = {k}");
+        }
         let r: Vec<Ext5> = (0..3).map(|_| rng.ext5()).collect();
         let rm = mono_table(&r, 8);
         let folded: Vec<Ext5> = lifted.chunks(8).map(|c| c.iter().zip(&rm).map(|(a, b)| *a * *b).sum()).collect();

@@ -7,7 +7,7 @@ use dsig_field::sumcheck::quadratic_message;
 use dsig_field::rng::XofRng;
 use dsig_field::{Ext5, Fp, Transcript, par};
 
-use crate::domain::{bit_reverse, encode, fiber_point, mobius, mono_entries, mono_table, pow_point, to_fibers, zeta};
+use crate::domain::{bit_reverse, encode, fiber_point, into_fibers, mobius, mono_entries, mono_table, pow_point, zeta};
 use crate::merkle::{MerkleTree, hash_leaf0, hash_leaf_ext, hash_leaves};
 use crate::params::WhirParams;
 use crate::proof::{Commitment, Opening, RoundProof, WhirError, WhirProof};
@@ -58,7 +58,7 @@ pub fn commit(params: &WhirParams, evals: &[Fp], rng: &mut XofRng) -> (Commitmen
         coeffs.extend_from_slice(&b.blinders);
     }
     debug_assert_eq!(coeffs.len(), r0.dim);
-    let leaves = to_fibers(&encode(&coeffs, r0.log_domain), r0.fold_vars);
+    let leaves = into_fibers(encode(&coeffs, r0.log_domain), r0.fold_vars);
     let mask_values = match &blinding {
         Some(b) => {
             let log = r0.log_domain - r0.fold_vars;
@@ -118,7 +118,7 @@ fn residue(coeffs: &[Fp], k: usize, mono: &[(usize, Ext5)]) -> Vec<Ext5> {
     })
 }
 
-/// The position in [`to_fibers`] order of entry `c` of a bit-reversed codeword on `2^log_domain`
+/// The position in [`crate::domain::to_fibers`] order of entry `c` of a bit-reversed codeword on `2^log_domain`
 /// points with fibers of `2^k`: leaf `bitrev(c >> k)`, slot `bitrev(c mod 2^k)`.
 fn fiber_slot(c: usize, log_domain: usize, k: usize) -> usize {
     (bit_reverse(c >> k, log_domain - k) << k) | bit_reverse(c & ((1 << k) - 1), k)
@@ -293,8 +293,8 @@ pub fn open(
             let next = rounds[i + 1];
             let width = 1 << next.fold_vars;
             // The codeword in bit-reversed order is only read through its fibers below, so it is
-            // dropped as soon as they exist.
-            let fibers = to_fibers(&encode(&coef, next.log_domain), next.fold_vars);
+            // permuted into them in place.
+            let fibers = into_fibers(encode(&coef, next.log_domain), next.fold_vars);
             let tree = MerkleTree::new(hash_leaves(next.fibers(), |j| hash_leaf_ext(&fibers[j * width..(j + 1) * width])));
             let root: Digest = tree.root();
             t.absorb_digest(b"whir/root", &root);
@@ -334,12 +334,12 @@ mod tests {
     use super::*;
     use crate::verify;
 
-    /// `fiber_slot` inverts the [`to_fibers`] permutation.
+    /// `fiber_slot` inverts the [`crate::domain::to_fibers`] permutation.
     #[test]
     fn fiber_slot_inverts_to_fibers() {
         for (log_domain, k) in [(6, 2), (9, 4), (5, 1), (4, 4)] {
             let code: Vec<usize> = (0..1usize << log_domain).collect();
-            let fibers = to_fibers(&code, k);
+            let fibers = crate::domain::to_fibers(&code, k);
             for c in 0..1usize << log_domain {
                 assert_eq!(fibers[fiber_slot(c, log_domain, k)], c, "log_domain {log_domain}, k {k}");
             }
