@@ -86,6 +86,12 @@ impl std::ops::Add for Cost {
     }
 }
 
+/// Committed bytes of a `zk_pcs` oracle of `2^vars` symbols: the message codeword and the mask
+/// codeword, each `2^(vars + 1 + log_inv_rate)` symbols (the pads take the top variable).
+fn zk_codeword_bytes(p: &zk_pcs::ZkPcsParams) -> usize {
+    2 * dsig_binfield::BIN_EXT_BYTES << (p.vars + 1 + p.log_inv_rate)
+}
+
 fn plain_gkr(bv: usize, pv: usize, rng: &mut XofRng) -> Cost {
     let leaves: Vec<BinExt> = (0..1 << (bv + pv)).map(|_| ext(rng)).collect();
     let t0 = Instant::now();
@@ -149,7 +155,7 @@ fn zk_bit_pcs(vars: usize, rng: &mut XofRng) -> (Cost, usize) {
     let prove = t0.elapsed();
     let t0 = Instant::now();
     zk_bitpcs::verify(&params, &com, &z, v, &proof, &mut BinTranscript::new(b"c")).unwrap();
-    let cw = dsig_binfield::BIN_EXT_BYTES << (params.pcs.vars + params.pcs.log_inv_rate);
+    let cw = zk_codeword_bytes(&params.pcs);
     (Cost { bytes: proof.byte_len() + 32, prove, verify: t0.elapsed() }, cw)
 }
 
@@ -225,7 +231,7 @@ fn run(log_n: usize) {
     let t0 = Instant::now();
     zk_pcs::verify(&bank_params, &bcom, &dense, &bproof, &mut BinTranscript::new(b"c")).unwrap();
     let bank_cost = Cost { bytes: bproof.byte_len() + 32, prove: b_prove, verify: t0.elapsed() };
-    let bank_cw = dsig_binfield::BIN_EXT_BYTES << (bank_params.vars + bank_params.log_inv_rate);
+    let bank_cw = zk_codeword_bytes(&bank_params);
 
     let (zd_vars, zm_vars) = (zk_bit_vars(log_n + 1), zk_bit_vars(mvars + 1));
     let (zk_data, zk_data_cw) = zk_bit_pcs(zd_vars, &mut rng);
@@ -279,7 +285,7 @@ fn run(log_n: usize) {
     zk_pcs::verify(&merged_params, &mcom, &mq, &mproof, &mut BinTranscript::new(b"c")).unwrap();
     // 2 x 64 revealed lanes travel next to the opening.
     let merged = Cost { bytes: mproof.byte_len() + 32 + 2 * 64 * dsig_binfield::BIN_EXT_BYTES, prove: m_prove, verify: t0.elapsed() };
-    let merged_cw = dsig_binfield::BIN_EXT_BYTES << (merged_params.vars + merged_params.log_inv_rate);
+    let merged_cw = zk_codeword_bytes(&merged_params);
     let added_merged = gkrs + leaf + merged;
 
     let est_bytes = plain.bytes + added.bytes - removed.bytes;
@@ -328,9 +334,39 @@ fn mask_queries(layout: &zk_masks::MaskLayout, mask: &Char2Mask, rng: &mut XofRn
     zk_masks::sumcheck_queries(layout, &zk_sumcheck::MaskQueries { point, evals })
 }
 
+/// The composed zero-knowledge bridge, measured.
+fn measured(log_n: usize) {
+    use dsig_ring_switch::bitz_bridge::zk;
+    let mut rng = XofRng::from_seed([log_n as u8 ^ 0x77; 32]);
+    let params = BitzParams::new(log_n).unwrap();
+    let words: Vec<u64> = (0..(1usize << log_n) / 64).map(|_| rng.next_u64()).collect();
+    let r_p: Vec<dsig_field::Ext5> = (0..log_n).map(|_| rng.ext5()).collect();
+    let t0 = Instant::now();
+    let (v_p, proof) = zk::commit_and_open_zk(&params, &words, &r_p, &mut rng).unwrap();
+    let prove = t0.elapsed();
+    let mut verifies = Vec::new();
+    for _ in 0..5 {
+        let t0 = Instant::now();
+        zk::verify_opening_zk(&params, &r_p, v_p, &proof).unwrap();
+        verifies.push(t0.elapsed());
+    }
+    verifies.sort();
+    let layout = zk::ZkLayout::new(&params).unwrap();
+    println!(
+        "N=2^{log_n}   MEASURED zk bridge: proof {:.1} KiB (opening {:.1} KiB), prove {:.1} ms, verify {:.2} ms (median of 5), codewords {:.1} KiB (oracle {} vars)",
+        proof.byte_len() as f64 / 1024.0,
+        proof.opening.byte_len() as f64 / 1024.0,
+        ms(prove),
+        ms(verifies[2]),
+        zk_codeword_bytes(&layout.pcs) as f64 / 1024.0,
+        layout.pcs.vars
+    );
+}
+
 fn main() {
     let sizes: Vec<usize> = std::env::args().skip(1).map(|a| a.parse().expect("log_n")).collect();
     for log_n in if sizes.is_empty() { vec![13] } else { sizes } {
         run(log_n);
+        measured(log_n);
     }
 }

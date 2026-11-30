@@ -260,12 +260,12 @@
 //!
 //! | log_n | layout | committed codewords | prove | verify | proof |
 //! |---|---|---|---|---|---|
-//! | 13 | separate | 1920 KiB | 0.6 s | 108 ms | 1342 KiB |
-//! | 13 | merged | 640 KiB | 0.3 s | 143 ms | 485 KiB |
-//! | 16 | separate | 1920 KiB | 1.0 s | 125 ms | 1359 KiB |
-//! | 16 | merged | 1280 KiB | 1.0 s | 188 ms | 558 KiB |
-//! | 18 | separate | 2560 KiB | 1.8 s | 167 ms | 1436 KiB |
-//! | 18 | merged | 2560 KiB | 2.0 s | 200 ms | 653 KiB |
+//! | 13 | separate | 7680 KiB | 0.6 s | 108 ms | 1342 KiB |
+//! | 13 | merged | 2560 KiB | 0.3 s | 143 ms | 485 KiB |
+//! | 16 | separate | 7680 KiB | 1.0 s | 125 ms | 1359 KiB |
+//! | 16 | merged | 5120 KiB | 1.0 s | 188 ms | 558 KiB |
+//! | 18 | separate | 10240 KiB | 1.8 s | 167 ms | 1436 KiB |
+//! | 18 | merged | 10240 KiB | 2.0 s | 200 ms | 653 KiB |
 //!
 //! The leaf sumcheck itself (`zk_leaf::tests::leaf_cost`) proves in 62, 129 and 236 ms at 13, 16
 //! and 18, with a 2.1 to 2.4 KB proof. It has 16 to 18 rounds of degree 2 over the mask table's
@@ -275,8 +275,12 @@
 //! * **Proof size.** The separate layout is larger than WHIR at every measured size: three
 //!   hiding openings of about 430 KiB each. The merged layout ties at log_n = 13 (485 vs 506 KiB)
 //!   and is smaller from 16 on (558 vs 849 KiB; 653 vs 993 KiB at 18).
-//! * **Committed codewords.** The merged layout's are 4.0x, 3.2x and 4.8x smaller than WHIR's at
-//!   13, 16 and 18.
+//! * **Committed codewords.** About the same as WHIR's: 2560 vs 2560 KiB at 13, 5120 vs 4096 KiB
+//!   at 16 (larger), 10240 vs 12288 KiB at 18. A `zk_pcs` oracle of `2^vars` symbols commits two
+//!   codewords (the message with its pads, and the mask polynomial), each of
+//!   `2^(vars + 1 + log_inv_rate)` symbols. An earlier version of this table counted one codeword
+//!   of `2^(vars + log_inv_rate)` symbols, a quarter of the real size, and claimed a 4x advantage
+//!   that does not exist.
 //! * **Prover time** is lost at 13 and 16 (0.3 vs 0.2 s, 1.0 vs 0.37 s) and roughly a tie at 18
 //!   (2.0 vs 2.4 s), within the noise of these runs. The masked GKRs cost about twice the plain
 //!   ones and dominate.
@@ -286,7 +290,7 @@
 //!   structure would avoid most of that work; it is not built.
 //!
 //! So by this estimate a zero-knowledge bridge beats the WHIR route only with the merged opening.
-//! With it, it would win on proof size from log_n = 16 and on committed size at every measured size. The verifier would also need
+//! With it, it would win on proof size from log_n = 16; committed size is roughly a tie. The verifier would also need
 //! structured queries before verifier time is competitive.
 //!
 //! # Status
@@ -299,7 +303,7 @@
 //! | leaf reduction with blinding cells | `bitz_bridge::zk_leaf` (not yet called by a composed prover) | `BitzZkLeaf.weighted_coordinate_keeps_zero_slice` (one weighted coordinate keeps its zero slice; the Rust test `blinding_and_padding_contents_are_free` is its instantiation at the leaf summand); `BitzZkLeaf.leaf_zk_simulator` (lanes and transcript, at fixed coins, assuming the honest prover `hcons`, with the two `R` values held fixed) |
 //! | zero-knowledge BaseFold for `K`-valued oracles (mask oracle) | `dsig_binfield::zk_pcs` | `Dsig.Crypto.ZkBaseFold.basefold_simulator_bijection`, given \[Dia25, Lemma 4.4\] |
 //! | hiding bit-table opening (lane blinding, packed oracle lifted to `K`) | `dsig_binfield::zk_bitpcs` | `Dsig.Crypto.ZkBitPcs.zk_bitpcs_simulator` |
-//! | composed zero-knowledge bridge | not built | none |
+//! | composed zero-knowledge bridge (one shared hiding opening) | `bitz_bridge::zk::commit_and_open_zk` / `verify_opening_zk` | none: the per-component theorems above are not composed, and the opening's simulator takes \[Dia25, Lemma 4.4\] as a hypothesis |
 //!
 //! # References
 //!
