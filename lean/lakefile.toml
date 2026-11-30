@@ -30,6 +30,10 @@ root = "ZkvmEmit"
 name = "panzk-passkey-emit"
 root = "PasskeyEmit"
 
+[[lean_exe]]
+name = "panzk-passkey-dfa-emit"
+root = "PasskeyDfaEmit"
+
 [[require]]
 name = "dsig"
 git = "https://github.com/emberian/dsig-v2"
