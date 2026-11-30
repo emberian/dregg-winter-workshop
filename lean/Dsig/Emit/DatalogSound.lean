@@ -61,6 +61,16 @@ private theorem lt_of_gap {a b : Fp61} {g B : Nat} (hB : B ≤ 2 ^ 24) (ha : a.v
 
 abbrev D (c : DatalogCircuit) : CanonicalDescriptor := compileDatalogDescriptor c
 
+/-- The gates and the LogUp pulls of `d` hold: `Sat` without its buses and bounds. The row
+lemmas below (`rule_row`, `edb_row`, `active`, `body_pull`, `goal_nz`, `goal_pull`) need only
+this, so they also serve a descriptor with the same tables, gates and pulls and other bounds
+(`Dsig.Horn.Gfp` drops the rank bounds). -/
+def SatGP (d : CanonicalDescriptor) (pub w : TableAssignment) : Prop :=
+  (∀ g ∈ d.polyGates, polyGateSat d pub w g = true) ∧ (∀ p ∈ d.logupPulls, logupPullSat d pub w p = true)
+
+theorem Sat.gp {d : CanonicalDescriptor} {pub w : TableAssignment} (h : Sat d pub w) : SatGP d pub w :=
+  ⟨h.1, h.2.1⟩
+
 theorem find_fact (c : DatalogCircuit) :
     (D c).tables.find? (fun t => t.name == "fact") = some (factTable c) := rfl
 theorem find_goal (c : DatalogCircuit) :
@@ -318,7 +328,7 @@ theorem eval_sub_col {env : String → Fp61} {x : String} {e : EmitExpr}
     (h : evalEmitExpr env (.sub (.col x) e) = Fp61.ofNat 0) : env x = evalEmitExpr env e :=
   eq_of_sub h
 
-theorem gate_zero (h : Sat (D c) pub w) {g : EmitPolyGate} (hg : g ∈ (D c).polyGates)
+theorem gate_zero (h : SatGP (D c) pub w) {g : EmitPolyGate} (hg : g ∈ (D c).polyGates)
     (ht : g.table = "fact") {r : Nat} (hr : r < 1 <<< c.logRows) :
     evalEmitExpr (envF (c := c) pub w r) g.expr = Fp61.ofNat 0 := by
   have hs := h.1 g hg
@@ -346,7 +356,7 @@ private theorem mem_polyGates_rule {i : Nat} (hi : i < c.prog.rules.length) {g :
     (List.mem_flatMap.mpr ⟨⟨i, hi⟩, List.mem_finRange _, hg⟩))
 
 /-- A rule row holds the rule's head, and each body slot is flagged and holds its body atom. -/
-theorem rule_row (h : Sat (D c) pub w) (hwf : c.wf = true) {i : Nat} (hi : i < c.prog.rules.length)
+theorem rule_row (h : SatGP (D c) pub w) (hwf : c.wf = true) {i : Nat} (hi : i < c.prog.rules.length)
     {r : Nat} (hr : r < 1 <<< c.logRows) (hsel : w "fact" (ruleCol i) r = Fp61.ofNat 1) :
     factOf c w r = (c.prog.rules.get ⟨i, hi⟩).head.ground c.prog.width (envOf w r) ∧
       ∀ k (hk : k < (c.prog.rules.get ⟨i, hi⟩).body.length),
@@ -397,7 +407,7 @@ theorem rule_row (h : Sat (D c) pub w) (hwf : c.wf = true) {i : Nat} (hi : i < c
         rw [he, val_ofNat (term_lt (termAt_wf ha j) r)]
 
 /-- An EDB row holds its public fact. -/
-theorem edb_row (h : Sat (D c) pub w) {r : Nat} (hr : r < 1 <<< c.logRows)
+theorem edb_row (h : SatGP (D c) pub w) {r : Nat} (hr : r < 1 <<< c.logRows)
     (hedb : pub "fact" "edb" r = Fp61.ofNat 1) :
     factOf c w r = ((pub "fact" "erel" r).val, (List.range c.prog.width).map fun j => (pub "fact" (eaCol j) r).val) := by
   have hs : envF (c := c) pub w r "edb" = Fp61.ofNat 1 := by rw [env_edb]; exact hedb
@@ -418,7 +428,7 @@ theorem edb_row (h : Sat (D c) pub w) {r : Nat} (hr : r < 1 <<< c.logRows)
   show (envF (c := c) pub w r (eaCol j)).val = _
   rw [env_ea pub w (List.mem_range.mp hj)]
 
-private theorem bool_of_gate (h : Sat (D c) pub w) {g : EmitPolyGate} (hg : g ∈ factBoolGates c)
+private theorem bool_of_gate (h : SatGP (D c) pub w) {g : EmitPolyGate} (hg : g ∈ factBoolGates c)
     {col : String} (hgc : g = mkBoolGate g.name "fact" col) {r : Nat} (hr : r < 1 <<< c.logRows) :
     envF (c := c) pub w r col = Fp61.ofNat 0 ∨ envF (c := c) pub w r col = Fp61.ofNat 1 := by
   have hz := gate_zero h (List.mem_append_left _ (List.mem_append_left _ (List.mem_append_left _
@@ -426,14 +436,14 @@ private theorem bool_of_gate (h : Sat (D c) pub w) {g : EmitPolyGate} (hg : g �
   rw [hgc] at hz
   exact bit_of_bool hz
 
-theorem rule_bit (h : Sat (D c) pub w) {i : Nat} (hi : i < c.prog.rules.length) {r : Nat}
+theorem rule_bit (h : SatGP (D c) pub w) {i : Nat} (hi : i < c.prog.rules.length) {r : Nat}
     (hr : r < 1 <<< c.logRows) :
     w "fact" (ruleCol i) r = Fp61.ofNat 0 ∨ w "fact" (ruleCol i) r = Fp61.ofNat 1 := by
   rw [← env_rule pub w hi]
   exact bool_of_gate h (List.mem_append_left _ (List.mem_append_right _
     (List.mem_map.mpr ⟨i, List.mem_range.mpr hi, rfl⟩))) rfl hr
 
-theorem edb_bit (h : Sat (D c) pub w) {r : Nat} (hr : r < 1 <<< c.logRows) :
+theorem edb_bit (h : SatGP (D c) pub w) {r : Nat} (hr : r < 1 <<< c.logRows) :
     pub "fact" "edb" r = Fp61.ofNat 0 ∨ pub "fact" "edb" r = Fp61.ofNat 1 := by
   rw [← env_edb pub w]
   exact bool_of_gate h (List.mem_append_left _ (List.mem_append_left _ List.mem_cons_self)) rfl hr
@@ -454,7 +464,7 @@ private theorem eval_sumE_zero {env : String → Fp61} (xs : List EmitExpr)
   | x :: y :: zs, hx => exact evalEmitAdd_zero _ hx
 
 /-- `act`: a row with `hr ≠ 0` is a rule row or an EDB row. -/
-theorem active (h : Sat (D c) pub w) {r : Nat} (hr : r < 1 <<< c.logRows)
+theorem active (h : SatGP (D c) pub w) {r : Nat} (hr : r < 1 <<< c.logRows)
     (hnz : w "fact" "hr" r ≠ Fp61.ofNat 0) :
     (∃ i, ∃ _ : i < c.prog.rules.length, w "fact" (ruleCol i) r = Fp61.ofNat 1) ∨
       pub "fact" "edb" r = Fp61.ofNat 1 := by
@@ -486,14 +496,14 @@ theorem active (h : Sat (D c) pub w) {r : Nat} (hr : r < 1 <<< c.logRows)
 
 /-! ### Buses and bounds -/
 
-theorem body_pull (h : Sat (D c) pub w) (hwf : c.wf = true) {k : Nat} (hk : k < c.slots) {r : Nat}
+theorem body_pull (h : SatGP (D c) pub w) (hwf : c.wf = true) {k : Nat} (hk : k < c.slots) {r : Nat}
     (hr : r < 1 <<< c.logRows) (hb : w "fact" (bCol k) r = Fp61.ofNat 1) :
     ∃ j < 1 <<< c.logRows, factOf c w j = bodyOf c w r k ∧
       w "fact" "hr" j = w "fact" (brCol k) r ∧ w "fact" "rank" j = w "fact" (qCol k) r := by
   have hp : bodyPull c.prog.width k ∈ (D c).logupPulls :=
     List.mem_append_left _ (List.mem_map.mpr ⟨k, List.mem_range.mpr hk, rfl⟩)
   obtain ⟨j, hj, htup, _⟩ := logupPullSat_sound_row (find_fact c) (find_fact c)
-    (pow_lt_p61 (wf_logRows hwf)) (h.2.1 _ hp) r hr (by
+    (pow_lt_p61 (wf_logRows hwf)) (h.2 _ hp) r hr (by
       show envF (c := c) pub w r (bCol k) = _
       rw [env_b pub w hk]; exact hb)
   simp only [evalEmitTuple, bodyPull, hTuple, List.map_cons, List.map_append, List.map_map] at htup
@@ -548,7 +558,7 @@ theorem slot_lt (h : Sat (D c) pub w) (hwf : c.wf = true) {k : Nat} (hk : k < c.
   rw [env_rank, env_q pub w hk] at he
   exact lt_of_gap (pow_le (wf_logRange hwf)) (rank_lt h hwf hr) hq hgap he
 
-theorem goal_nz (h : Sat (D c) pub w) : pub "goal" "grel" 0 ≠ Fp61.ofNat 0 := by
+theorem goal_nz (h : SatGP (D c) pub w) : pub "goal" "grel" 0 ≠ Fp61.ofNat 0 := by
   intro h0
   have hs := h.1 goalGate (List.mem_append_right _ List.mem_cons_self)
   unfold polyGateSat at hs
@@ -563,10 +573,10 @@ theorem goal_nz (h : Sat (D c) pub w) : pub "goal" "grel" 0 ≠ Fp61.ofNat 0 := 
   rw [zero_eq, (LawfulIntegralDomain.mul_eq_zero_iff _ _).mpr (Or.inl rfl)] at h1
   exact one_ne_zero h1.symm
 
-theorem goal_pull (h : Sat (D c) pub w) :
+theorem goal_pull (h : SatGP (D c) pub w) :
     ∃ j < 1 <<< c.logRows, factOf c w j = goalFact c pub := by
   obtain ⟨j, hj, htup, _⟩ := logupPullSat_sound_row (p := goalPull c.prog.width) (find_goal c) (find_fact c)
-    (by show 2 < p61; decide) (h.2.1 _ (List.mem_append_right _ List.mem_cons_self)) 0
+    (by show 2 < p61; decide) (h.2 _ (List.mem_append_right _ List.mem_cons_self)) 0
     (by show 0 < 2; decide) rfl
   simp only [evalEmitTuple, goalPull, hTuple, List.map_cons, List.map_map] at htup
   obtain ⟨hrel, hmid⟩ := List.cons.inj htup
@@ -593,15 +603,15 @@ theorem row_derives (h : Sat (D c) pub w) (hwf : c.wf = true) :
   intro n
   refine Nat.strongRecOn n ?_
   intro n ih r hr hn hnz
-  rcases active h hr hnz with ⟨i, hi, hsel⟩ | hedb
-  · obtain ⟨hhead, hbody⟩ := rule_row h hwf hi hr hsel
+  rcases active (Sat.gp h) hr hnz with ⟨i, hi, hsel⟩ | hedb
+  · obtain ⟨hhead, hbody⟩ := rule_row (Sat.gp h) hwf hi hr hsel
     obtain ⟨_, hwb, hlen⟩ := wf_rule hwf (List.get_mem c.prog.rules ⟨i, hi⟩)
     rw [hhead]
     refine Derives.fire (envOf w r) (List.get_mem _ _) fun a ha => ?_
     obtain ⟨⟨k, hk⟩, rfl⟩ := List.mem_iff_get.mp ha
     obtain ⟨hb, hbf⟩ := hbody k hk
     have hks : k < c.slots := Nat.lt_of_lt_of_le hk hlen
-    obtain ⟨j, hj, hfj, hjr, hjq⟩ := body_pull h hwf hks hr hb
+    obtain ⟨j, hj, hfj, hjr, hjq⟩ := body_pull (Sat.gp h) hwf hks hr hb
     have hrel : (w "fact" (brCol k) r).val = ((c.prog.rules.get ⟨i, hi⟩).body.get ⟨k, hk⟩).rel :=
       congrArg Prod.fst hbf
     have hq : (w "fact" (qCol k) r).val < 1 <<< c.logRange := hjq ▸ rank_lt h hwf hj
@@ -612,7 +622,7 @@ theorem row_derives (h : Sat (D c) pub w) (hwf : c.wf = true) :
       have : (w "fact" (brCol k) r).val = 0 := by rw [← hjr, h0]; rfl
       have h1 := (atomWf_rel (hwb _ ha)).1
       omega
-  · rw [edb_row h hr hedb]
+  · rw [edb_row (Sat.gp h) hr hedb]
     refine Derives.edb (List.mem_filterMap.mpr ⟨r, List.mem_range.mpr hr, ?_⟩)
     simp only [show (pub "fact" "edb" r).val = 1 by rw [hedb]; rfl, ↓reduceIte]
 
@@ -623,9 +633,9 @@ derivable from its public EDB rows under `c.prog`. -/
 theorem compileDatalogDescriptor_sound (c : DatalogCircuit) (hwf : c.wf = true) (pub w : TableAssignment)
     (h : Sat (compileDatalogDescriptor c) pub w) :
     Derives c.prog (edbFacts c pub) (goalFact c pub) := by
-  obtain ⟨j, hj, hfj⟩ := goal_pull h
+  obtain ⟨j, hj, hfj⟩ := goal_pull (Sat.gp h)
   rw [← hfj]
-  refine row_derives h hwf _ j hj rfl fun h0 => goal_nz h ?_
+  refine row_derives h hwf _ j hj rfl fun h0 => goal_nz (Sat.gp h) ?_
   have := congrArg Prod.fst hfj
   unfold factOf goalFact at this
   simp only at this
