@@ -39,9 +39,11 @@
 //! - the opening: `Dsig.Crypto.ZkBaseFold.basefold_simulator_bijection`, which takes
 //!   \[Dia25, Lemma 4.4\] as a hypothesis.
 //!
-//! No theorem composes them. The bridge is therefore not called HVZK; `crate::bitz_zk` lists what
-//! is open. The test `the_view_is_simulated_under_the_mask_maps` runs the maps of those theorems
-//! together at one run's coins: a second witness with the same statement, under the random
+//! `Dsig.Crypto.BitzZkBridge.bridge_zk_composition` composes the last three after the integer
+//! round (interactive model, ideal commitments, fixed coins, named hypotheses; `crate::bitz_zk`
+//! states them). The integer round is not composed with it, so the bridge is not called HVZK.
+//! The test `the_view_is_simulated_under_the_mask_maps` runs the maps of those theorems together
+//! at one run's coins: a second witness with the same statement, under the random
 //! choices the maps assign, has the same view except the root and the opening's internals, and
 //! the opening's three queries have the same weights and values on the two messages.
 //! `zk_views_have_the_same_bucket_statistics` compares the opening's revealed symbols (and the
