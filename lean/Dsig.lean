@@ -61,6 +61,7 @@ import Dsig.Hypergraph.Artifacts
 import Dsig.Hypergraph.WeldGadgets
 import Dsig.Hypergraph.WeldRegion
 import Dsig.Hypergraph.WeldSound
+import Dsig.Hypergraph.WeldCheck
 import Dsig.Datalog.StratifiedCalm
 import Dsig.Datalog.SccStratification
 import Dsig.Datalog.Positive

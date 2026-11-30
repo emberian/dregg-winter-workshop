@@ -19,11 +19,10 @@ declared width; implied by `check_public`) carries `Region.eval r xs` on the reg
 outputs, and a word output below `2^width` of its static width. The assignment's values are the
 witness the theorem names: the outputs are read off it. Tooth `tooth_lowered_sub_is_ranged`.
 
-Not here (open, M11): the statement is about `c.net`; the verifier checks `c.hg`, whose lookup
-tables are shared by `dedupGo`: `c.hg.Holds ↔ c.net.Holds` (and `Hg.wf c.hg`, which `lowerTop`
-does not establish: without the Rust `Region::check`, a `Box` argument of the wrong sort gives an
-ill-sorted copy) are not proved; until they are, this theorem does not reach the circuit the
-prover runs on. Also open: the hint table for the witness, the pinned emission, the Rust switch.
+The statement is about `c.net`; `WeldCheck.lean` carries it to `c.hg`, the shared-table CSR
+circuit the prover runs on (`hg_holds_iff`, `lowerChecked_sound`), behind the mirror of
+`Region::check` and the checks of `validate`. Open (M11): the hint table for the witness, the
+pinned emission, the Rust switch.
 -/
 namespace Dsig.Hypergraph.Weld
 
