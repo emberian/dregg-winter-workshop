@@ -31,14 +31,17 @@
 //! The normalizer is computed in `f64` from the rounded weights; the run reports the smallest row sum, which sets
 //! the domain a scalar reciprocal gate must cover.
 //!
-//! Usage: `attention_falsifiers --eval A.txt[,B.txt] --haystack H.txt --calib C.txt [--tokens 8192]
+//! `--gdn-stats` adds, for every Gated-DeltaNet layer on the first eval window under the exact model, the magnitudes
+//! that fix a dark recurrent decode's fixed point (`gdn_stats`).
+//!
+//! Usage: `attention_falsifiers --eval A.txt[,B.txt] --haystack H.txt --calib C.txt [--tokens 8192] [--gdn-stats]
 //! [--modes exact,bound,fixed:16:12,calib:16] [--frac 24] [--needles 2] [--depths 0.1,0.5,0.9] [--threads N]
 //! [--json PATH]`, or `attention_falsifiers --selfcheck [--tokens 48]` (the fast path against the reference
 //! `qwen35_clear` forward). Text files are reduced to ASCII (the tokenizer's domain) after any Project Gutenberg
 //! header. Qwen from `QWEN35_SNAPSHOT_DIR` or the HF cache.
 
 use dark_pouw::par::{num_threads, par_map, set_num_threads};
-use dark_pouw::qwen35_clear::{forward_full_attn_mixer, proj_f32_rm, rmsnorm_zero_centred, sigmoid, silu, ClearLayer, EMBED_TENSOR, FINAL_NORM_TENSOR};
+use dark_pouw::qwen35_clear::{forward_full_attn_mixer, proj_f32_rm, rmsnorm_zero_centred, sigmoid, silu, softplus, ClearLayer, EMBED_TENSOR, FINAL_NORM_TENSOR};
 use hfhss_benches::qwen35_bridge::{
     discover_hf_cache_snapshot, snapshot_dir_from_env, QwenBpeTokenizer, SafetensorsShard, QWEN35_D_FF, QWEN35_D_MODEL,
     QWEN35_SAFETENSORS, QWEN35_TOKENIZER, QWEN35_VOCAB,
@@ -372,7 +375,11 @@ struct Agg {
     entries: u64,
     dead: u64,
     min_sum: f64,
+    /// rows whose row sum is below `1, 2^-2, 2^-3, 2^-4` (the reciprocal gate's precondition `S >= 2^-m`)
+    sum_below: [u64; 4],
 }
+
+const SUM_THRESH_LOG2: [i32; 4] = [0, -2, -3, -4];
 
 impl Agg {
     fn new() -> Self {
@@ -389,6 +396,9 @@ impl Agg {
             self.dead += r.dead as u64;
             if r.sum > 0.0 || r.dead {
                 self.min_sum = self.min_sum.min(r.sum);
+                for (c, &e) in self.sum_below.iter_mut().zip(&SUM_THRESH_LOG2) {
+                    *c += (r.sum < 2f64.powi(e)) as u64;
+                }
             }
         }
     }
@@ -437,6 +447,104 @@ fn build_needles(tok: &QwenBpeTokenizer, hay: &[u32], n: usize, depths: &[f64], 
         }
     }
     Ok(out)
+}
+
+/// Magnitudes inside every Gated-DeltaNet layer on one text window under the exact model, which fix the fixed-point
+/// scales of a dark recurrent decode: `|v|`, the input `a + dt_bias` of the decay gate, the decay `alpha`, `|b|`,
+/// `|S_ij|` over the whole window, `|S^T k|`, `|delta|`, `|S^T q|`, and the per-token norm of `q`, `k` after their
+/// L2 normalization (`1/sqrt(128)` and 1).
+fn gdn_stats(model: &Model, ids: &[u32]) -> Vec<String> {
+    use hfhss_benches::qwen35_bridge::{QWEN35_CONV_W, QWEN35_QKV_DIM};
+    use hfhss_benches::{GDN_DIM, GDN_HEADS};
+    let n = ids.len();
+    let mut h = model.embed(ids);
+    let mut out = Vec::new();
+    let mut none: [LayerStats; 6] = Default::default();
+    for l in 0..24 {
+        if let ClearLayer::Gdn { ln_w, qkv, a_w, b_w, conv_w, a_log, dt_bias, .. } = &model.layers[l] {
+            let hd = GDN_HEADS * GDN_DIM;
+            let x = rmsnorm_zero_centred(&h, ln_w, D);
+            let qkv_v = proj(&x, n, qkv, QWEN35_QKV_DIM, D);
+            let a_v = proj(&x, n, a_w, GDN_HEADS, D);
+            let b_v = proj(&x, n, b_w, GDN_HEADS, D);
+            let conv: Vec<f32> = {
+                let rows = par_map(n, |t| {
+                    (0..QWEN35_QKV_DIM)
+                        .map(|ch| {
+                            let mut acc = 0.0f32;
+                            for kw in 0..QWEN35_CONV_W {
+                                if let Some(src) = (t + kw).checked_sub(QWEN35_CONV_W - 1) {
+                                    acc += qkv_v[src * QWEN35_QKV_DIM + ch] * conv_w[ch * QWEN35_CONV_W + kw];
+                                }
+                            }
+                            silu(acc)
+                        })
+                        .collect::<Vec<f32>>()
+                });
+                rows.concat()
+            };
+            // per head: (max|v|, max|a+dt|, min alpha, median alpha, max|b|, max|S|, max|u|, max|delta|, max|o|)
+            let per = par_map(GDN_HEADS, |hh| {
+                let mut st = vec![0.0f32; GDN_DIM * GDN_DIM];
+                let (mut mv, mut ma, mut amin, mut mb, mut ms, mut mu, mut md, mut mo) = (0f32, 0f32, f32::INFINITY, 0f32, 0f32, 0f32, 0f32, 0f32);
+                let mut alphas = Vec::with_capacity(n);
+                let q_scale = 1.0 / (GDN_DIM as f32).sqrt();
+                for t in 0..n {
+                    let row = &conv[t * QWEN35_QKV_DIM..(t + 1) * QWEN35_QKV_DIM];
+                    let mut qt = row[hh * GDN_DIM..(hh + 1) * GDN_DIM].to_vec();
+                    let mut kt = row[hd + hh * GDN_DIM..hd + (hh + 1) * GDN_DIM].to_vec();
+                    let vt = &row[2 * hd + hh * GDN_DIM..2 * hd + (hh + 1) * GDN_DIM];
+                    let inv_q = q_scale / (qt.iter().map(|v| v * v).sum::<f32>() + 1e-6).sqrt();
+                    qt.iter_mut().for_each(|v| *v *= inv_q);
+                    let inv_k = 1.0 / (kt.iter().map(|v| v * v).sum::<f32>() + 1e-6).sqrt();
+                    kt.iter_mut().for_each(|v| *v *= inv_k);
+                    let idx = t * GDN_HEADS + hh;
+                    let ain = a_v[idx] + dt_bias[hh];
+                    let (bt, dec) = (sigmoid(b_v[idx]), (-a_log[hh].exp() * softplus(ain)).exp());
+                    mv = vt.iter().fold(mv, |m, x| m.max(x.abs()));
+                    ma = ma.max(ain.abs());
+                    mb = mb.max(b_v[idx].abs());
+                    amin = amin.min(dec);
+                    alphas.push(dec as f64);
+                    st.iter_mut().for_each(|s| *s *= dec);
+                    let mut u = [0.0f32; GDN_DIM];
+                    for (i, &ki) in kt.iter().enumerate() {
+                        for (acc, &sv) in u.iter_mut().zip(&st[i * GDN_DIM..(i + 1) * GDN_DIM]) {
+                            *acc += sv * ki;
+                        }
+                    }
+                    mu = u.iter().fold(mu, |m, x| m.max(x.abs()));
+                    let delta: Vec<f32> = (0..GDN_DIM).map(|j| (vt[j] - u[j]) * bt).collect();
+                    md = delta.iter().fold(md, |m, x| m.max(x.abs()));
+                    for (i, &ki) in kt.iter().enumerate() {
+                        for (sv, &dj) in st[i * GDN_DIM..(i + 1) * GDN_DIM].iter_mut().zip(&delta) {
+                            *sv += ki * dj;
+                        }
+                    }
+                    ms = st.iter().fold(ms, |m, x| m.max(x.abs()));
+                    let mut o = [0.0f32; GDN_DIM];
+                    for (i, &qi) in qt.iter().enumerate() {
+                        for (acc, &sv) in o.iter_mut().zip(&st[i * GDN_DIM..(i + 1) * GDN_DIM]) {
+                            *acc += sv * qi;
+                        }
+                    }
+                    mo = o.iter().fold(mo, |m, x| m.max(x.abs()));
+                }
+                let amed = quantile(&mut alphas, 0.5);
+                (mv, ma, amin, amed, mb, ms, mu, md, mo)
+            });
+            let mx = |f: &dyn Fn(&(f32, f32, f32, f64, f32, f32, f32, f32, f32)) -> f64| per.iter().map(f).fold(f64::NEG_INFINITY, f64::max);
+            let mn = |f: &dyn Fn(&(f32, f32, f32, f64, f32, f32, f32, f32, f32)) -> f64| per.iter().map(f).fold(f64::INFINITY, f64::min);
+            let line = format!(
+                "{{\"layer\": {l}, \"max_abs_v\": {:.4}, \"max_abs_a_plus_dt\": {:.4}, \"min_alpha\": {:.4e}, \"min_median_alpha\": {:.4}, \"max_median_alpha\": {:.4}, \"max_abs_b\": {:.4}, \"max_abs_state\": {:.4}, \"max_abs_u\": {:.4}, \"max_abs_delta\": {:.4}, \"max_abs_out\": {:.4}}}",
+                mx(&|p| p.0 as f64), mx(&|p| p.1 as f64), mn(&|p| p.2 as f64), mn(&|p| p.3), mx(&|p| p.3), mx(&|p| p.4 as f64), mx(&|p| p.5 as f64), mx(&|p| p.6 as f64), mx(&|p| p.7 as f64), mx(&|p| p.8 as f64)
+            );
+            println!("gdn {line}");
+            out.push(line);
+        }
+        h = model.run(h, l, l + 1, &[None; 6], &mut none);
+    }
+    out
 }
 
 fn arg<'a>(args: &'a [String], k: &str) -> Option<&'a str> {
@@ -551,6 +659,14 @@ fn real_main() -> Result<(), String> {
     };
     let evals: Vec<Vec<u32>> = eval_paths.iter().map(|p| window(p)).collect::<Result<_, _>>()?;
     let calib = window(calib_path)?;
+    let gdn_json = if args.iter().any(|a| a == "--gdn-stats") {
+        let t0 = Instant::now();
+        let g = gdn_stats(&model, &evals[0]);
+        println!("gdn stats: {:.1} s", ms(t0) / 1e3);
+        g
+    } else {
+        Vec::new()
+    };
     let hay = tok.encode(&ascii_text(hay_path)?)?;
     let trials = build_needles(&tok, &hay, n, &depths, needles)?;
     println!("{} eval window(s), {} needle trials, {n} tokens each, frac = {frac}", evals.len(), trials.len());
@@ -654,15 +770,16 @@ fn real_main() -> Result<(), String> {
             let tq = [0.5, 0.99, 1.0].map(|q| quantile(&mut a.tv, q));
             let sat = a.saturated as f64 / a.entries.max(1) as f64;
             println!(
-                "  layer {:>2}: scores in [{:.2}, {:.2}] (bound {b:.2}{}) | gap B - rowmax min/1%/50%/99%/max {:.2}/{:.2}/{:.2}/{:.2}/{:.2} | TV median/99%/max {:.2e}/{:.2e}/{:.2e} | saturated {sat:.2e} | dead rows {} | min row sum {:.3e}",
-                ATTN_LAYERS[i], a.min_s, a.max_s, if v > 0 { ", VIOLATED" } else { "" }, gq[0], gq[1], gq[2], gq[3], gq[4], tq[0], tq[1], tq[2], a.dead, a.min_sum
+                "  layer {:>2}: scores in [{:.2}, {:.2}] (bound {b:.2}{}) | gap B - rowmax min/1%/50%/99%/max {:.2}/{:.2}/{:.2}/{:.2}/{:.2} | TV median/99%/max {:.2e}/{:.2e}/{:.2e} | saturated {sat:.2e} | dead rows {} | min row sum {:.3e} | rows with sum < 1, 1/4, 1/8, 1/16: {:?}",
+                ATTN_LAYERS[i], a.min_s, a.max_s, if v > 0 { ", VIOLATED" } else { "" }, gq[0], gq[1], gq[2], gq[3], gq[4], tq[0], tq[1], tq[2], a.dead, a.min_sum, a.sum_below
             );
             layer_json.push(format!(
-                "{{\"layer\": {}, \"min_s\": {:.4}, \"max_s\": {:.4}, \"gap_q\": [{}], \"tv_q\": [{}], \"saturated_frac\": {sat:.4e}, \"dead_rows\": {}, \"rows\": {}, \"min_row_sum\": {:.4e}}}",
+                "{{\"layer\": {}, \"min_s\": {:.4}, \"max_s\": {:.4}, \"gap_q\": [{}], \"tv_q\": [{}], \"saturated_frac\": {sat:.4e}, \"dead_rows\": {}, \"rows\": {}, \"min_row_sum\": {:.4e}, \"rows_sum_below_1_q_e_s\": [{}]}}",
                 ATTN_LAYERS[i], a.min_s, a.max_s,
                 gq.iter().map(|x| format!("{x:.4}")).collect::<Vec<_>>().join(", "),
                 tq.iter().map(|x| format!("{x:.4e}")).collect::<Vec<_>>().join(", "),
-                a.dead, a.rowmax.len(), if a.min_sum.is_finite() { a.min_sum } else { -1.0 }
+                a.dead, a.rowmax.len(), if a.min_sum.is_finite() { a.min_sum } else { -1.0 },
+                a.sum_below.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(", ")
             ));
         }
         let _ = write!(
@@ -676,7 +793,7 @@ fn real_main() -> Result<(), String> {
             if mi + 1 < modes.len() { "," } else { "" }
         );
     }
-    let _ = write!(json, " ],\n \"bound_violations\": {violations}\n}}\n");
+    let _ = write!(json, " ],\n \"gdn\": [\n  {}\n ],\n \"bound_violations\": {violations}\n}}\n", gdn_json.join(",\n  "));
     if let Some(p) = arg(&args, "--json") {
         std::fs::write(p, &json).map_err(|e| format!("{p}: {e}"))?;
         println!("\nwrote {p}");
