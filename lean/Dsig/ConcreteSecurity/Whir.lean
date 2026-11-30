@@ -40,8 +40,13 @@ is not connected to either. The one term proved from a count here is the query t
 
 Square roots: the Johnson regimes use `sqrt rho`. Here `sLo` and `sHi` are fractions with
 `sLo^2 ≤ rho ≤ sHi^2`, and the analysis distance is `1 - sHi (1 + j / 1024)`, at most the
-calculator's `1 - sqrt rho (1 + j / 1024)`; the list and agreement bounds are the calculator's
-for `eta = sqrt rho * j / 1024`, with `rho^(3/2)` replaced by the smaller `rho * sLo`.
+calculator's `1 - sqrt rho (1 + j / 1024)`; the list bound and the Johnson agreement bound are
+the calculator's for `eta = sqrt rho * j / 1024`, with `rho^(3/2)` replaced by the smaller
+`rho * sLo`. The Johnson-linear agreement bound is instead evaluated at this file's agreement
+`theta = sHi (1 + j / 1024)` itself, with `sqrtHi rho_-` for `sqrt rho_-` (`jlM`): it is a valid
+`[DKT26]` bound at `theta`, the agreement the query terms use too, but it is not the
+calculator's `f64` value at `sqrt rho (1 + j / 1024)`; the two agree on every pinned line (the
+gate compares the query counts and levels they give), which is checked, not proved.
 
 Codes per round: a round folding a dimension-`D` code on `2^L` points by `2^k` meets `k + 1`
 codes, code `i` of dimension `ceil (D / 2^i)` on `2^(L - i)` points (`foldCodes`). Agreement
@@ -425,7 +430,8 @@ correlated agreement error of each exact code: the Johnson list size at agreemen
 meeting `jlCodeCert`, `err* ≤ (8/3) n (m + 1/2)^3 / (rho_- |E|)` with `rho_- = (k - 1) / n` and
 `m = jlM d k theta` (`jlCodeMca`). Source: Dao, Kominers, Thaler, ePrint 2026/2056, Theorem 5.12
 (degree `D = k - 1`, agreement `sqrt rho_- + eta_0`, at most `8 n t^3 / (3 rho_-)` exceptional
-challenges, `t = m + 1/2`), as `schedule.rs` charges it (`Regime::JohnsonLinear`).
+challenges, `t = m + 1/2`), in the form `schedule.rs` charges it (`Regime::JohnsonLinear`), here at
+the agreement `theta` of the analysis rather than at the calculator's `f64` agreement.
 
 For Reed-Solomon codes over `GF(p^5)` both halves are proved: the list half is the Johnson bound
 (`DsigReal.WhirJohnson.rsList_johnson` in `lean-real`, `DsigArk.Johnson.arkList_johnson` in
@@ -694,6 +700,113 @@ def line (plan : String) (s : Schedule) : String :=
   let rs := s.rounds.map fun r => s!"{r.fold}:{r.logDomain}:{r.dim}:{r.queries}:{r.oodNext}:{r.eta}"
   s!"whir regime={s.regime.name} plan={plan} n={s.numVars} zk={s.zk.toNat} vars={vars} blind={blind} mask={mask} ood0={s.ood0} final={vars - folds}/{finalDim} k={challengeRounds s} rbr_sixteenths={rbrSixteenthBits s} rounds={",".intercalate rs}"
 
+/-! ## Pair openings
+
+A pair opening (`PairSchedule` of `schedule.rs`, `dsig_whir::pair`) opens two commitments made
+with the same round 0 and then one stacked oracle `G`: round 0 (fold `k0`) of each commitment, a
+combination challenge `xi`, and the rounds of `G`, whose first code has dimension
+`2 ceil (D_0 / 2^k0)` on `2^(d_0 - 1)` points. Its round-by-round terms (`pairTermsWith`) are the
+single schedule's round-0 terms except the shift (out-of-domain, combination, the `k0` fold
+terms, the mask line), the `Batch` term `l_0^2 / |E|`, the round-0 shift with the query part
+charged twice and `l_G (2 t_0 + s_G + 1) / |E|` for the new constraints on `G`, and the terms of
+`G`'s rounds as a schedule without zero knowledge. -/
+
+structure PairSchedule where
+  regime : Regime
+  numVars : Nat
+  zk : Bool
+  ood0 : Nat
+  r0 : Round
+  gOod : Nat
+  g : List Round
+  deriving DecidableEq, Repr
+
+/-- The rounds of `G` as a schedule (no zero knowledge; its out-of-domain samples first). -/
+def PairSchedule.gSchedule (p : PairSchedule) : Schedule := ⟨p.regime, p.numVars, false, p.gOod, p.g⟩
+
+/-- The pair's terms for given proximity parameters of round 0 and of `G`'s rounds. -/
+def pairTermsWith (p : PairSchedule) (x : Rad) (gs : List Rad) : List Frac :=
+  let lG := (gs.head?.map (·.list)).getD 0
+  [oodTerm x.list p.r0.dim p.ood0, combineTerm x.list p.ood0] ++ List.replicate p.r0.fold (foldTerm x)
+    ++ (if p.zk then [maskTerm x] else [])
+    ++ [overE (x.list ^ 2), (2 : Frac) * x.theta ^ p.r0.queries + overE (lG * (2 * p.r0.queries + p.gOod + 1))]
+    ++ termsWith p.gSchedule gs
+
+def pairTerms (p : PairSchedule) : List Frac :=
+  pairTermsWith p (radOf p.regime p.r0) (rads p.gSchedule)
+
+/-- The challenge-round bound the pair's target is sized with. -/
+def pairKBound (p : PairSchedule) : Nat :=
+  2 * (p.r0.fold + 3) + 1 + 3 + (p.g.map (·.fold)).sum + 3 * p.g.length
+
+/-- Challenge rounds: per commitment out-of-domain, gamma, `k0` sumcheck rounds and the mask;
+then `xi`; then `G`'s. -/
+def pairChallengeRounds (p : PairSchedule) : Nat :=
+  2 * ((if 0 < p.ood0 then 1 else 0) + 1 + p.r0.fold + p.zk.toNat) + 1 + challengeRounds p.gSchedule
+
+/-- The shape conditions of the QROM envelope: challenge rounds, both openings' queries, depth. -/
+def pairSideOk (p : PairSchedule) : Bool :=
+  decide (pairChallengeRounds p ≤ pairKBound p) && decide (pairChallengeRounds p < 2 ^ 9)
+    && decide (2 * (p.r0.queries + verifierQueries p.gSchedule) + pairChallengeRounds p ≤ 2 ^ 15)
+    && decide (Nat.max (p.r0.logDomain - p.r0.fold) (maxDepth p.gSchedule) ≤ 28)
+
+def pairCheck (p : PairSchedule) : Bool :=
+  !p.g.isEmpty && roundCert p.regime p.r0 && p.g.all (roundCert p.regime)
+    && (pairTerms p).all (fun t => decide (t ≤ budget (pairKBound p))) && pairSideOk p
+    && decide (budget (pairKBound p) ≤ Frac.twoNeg 264)
+    && decide (qromEnvelope logQueryBudget (pairChallengeRounds p) (budget (pairKBound p)) ≤ Frac.twoNeg targetBits)
+
+/-- **Named hypothesis (not proved here).** The round-by-round soundness of a pair opening, as
+`schedule.rs` (`PairSchedule::new`) analyses it: if round 0's code and every code met while
+folding it, and the codes of `G`'s rounds, have the claimed list sizes and agreement errors, the
+pair's round-by-round error is at most the largest of `pairTermsWith`. The pair is this
+repository's construction (`crates/dsig-whir/src/pair.rs`); the statement extends ACFY24
+Theorem 5.2 by the batching step and is not a theorem of a paper. `rbrPair` is not tied to the
+verifier `verify_pair`. -/
+def PairRbrTerms_AsAnalysed (U : Unmodelled) (rbrPair : PairSchedule → Frac) : Prop :=
+  ∀ (p : PairSchedule) (x : Rad) (gs : List Rad) (eps : Frac), p.g ≠ [] → gs.length = p.g.length →
+    RadOk U p.r0 x → (∀ q ∈ p.g.zip gs, RadOk U q.1 q.2) → (∀ t ∈ pairTermsWith p x gs, t ≤ eps) →
+    rbrPair p ≤ eps
+
+/-- **Pair, round-by-round.** Under the pair analysis and the regime's proximity claim, a pair
+passing `pairCheck` has round-by-round error at most `budget (pairKBound p) ≤ 2^-264`. -/
+theorem pair_rbr_le_264 (U : Unmodelled) (rbrPair : PairSchedule → Frac)
+    (hW : PairRbrTerms_AsAnalysed U rbrPair) (p : PairSchedule) (hP : ProximityFor U p.regime)
+    (h : pairCheck p = true) : rbrPair p ≤ Frac.twoNeg 264 := by
+  simp only [pairCheck, Bool.and_eq_true, decide_eq_true_eq, Bool.not_eq_true',
+    List.isEmpty_eq_false_iff, List.all_eq_true] at h
+  obtain ⟨⟨⟨⟨⟨⟨h0, h1⟩, h2⟩, h3⟩, _⟩, h5⟩, _⟩ := h
+  refine Frac.le_trans (hW p _ (rads p.gSchedule) _ h0 (by simp [rads, PairSchedule.gSchedule])
+    (hP p.r0 h1) ?_ h3) h5
+  intro q hq
+  obtain ⟨hmem, heq⟩ := mem_zip_map (radOf p.regime) p.g q hq
+  rw [heq]
+  exact hP q.1 (h2 q.1 hmem)
+
+/-- Pair rounds from the plan: round 0 `(k0, t0, eta0)` on `2^d0` points with the zero-knowledge
+blinding of a single schedule, then `G`'s rounds from dimension `2 ceil (D_0 / 2^k0)` on
+`2^(d0 - 1)` points. -/
+def buildPair (regime : Regime) (n : Nat) (zk : Bool) (d0 ood0 : Nat) (r0 : Nat × Nat × Nat)
+    (gOod : Nat) (gplan : List (Nat × Nat × Nat × Nat)) : PairSchedule :=
+  let (k0, t0, j0) := r0
+  let dim0 := 2 ^ n + blindCells zk d0 [(k0, t0, 0, j0)]
+  ⟨regime, n, zk, ood0, ⟨k0, d0, dim0, t0, 0, j0⟩, gOod, buildRounds (2 * ceilDivPow2 dim0 k0) (d0 - 1) gplan⟩
+
+def sixteenthsOf (l : List Frac) : Nat :=
+  match (l.filter fun t => decide (0 < t.num)).map sixteenthBits with
+  | [] => 0
+  | b :: bs => bs.foldl Nat.min b
+
+/-- The descriptor line compared with the Rust calculator's pair. -/
+def pairLine (p : PairSchedule) : String :=
+  let blind := p.r0.dim - 2 ^ p.numVars
+  let vars := Nat.max (clog2 p.r0.dim) (p.numVars + p.zk.toNat)
+  let gVars := vars - p.r0.fold + 1
+  let finalDim := (p.g.getLast?.map fun r => ceilDivPow2 r.dim r.fold).getD 0
+  let rs := p.g.map fun r => s!"{r.fold}:{r.logDomain}:{r.dim}:{r.queries}:{r.oodNext}:{r.eta}"
+  let r := p.r0
+  s!"whir-pair regime={p.regime.name} n={p.numVars} zk={p.zk.toNat} vars={vars} blind={blind} ood0={p.ood0} g_ood={p.gOod} final={gVars - (p.g.map (·.fold)).sum}/{finalDim} k={pairChallengeRounds p} rbr_sixteenths={sixteenthsOf (pairTerms p)} r0={r.fold}:{r.logDomain}:{r.dim}:{r.queries}:{r.eta} rounds={",".intercalate rs}"
+
 /-! ## Weakened schedules, for the teeth -/
 
 def mapNth {α} (f : α → α) : Nat → List α → List α
@@ -723,5 +836,22 @@ def queriesTight (s : Schedule) : Bool :=
 def oodTight (s : Schedule) : Bool :=
   (List.range s.rounds.length).all fun i =>
     ((s.rounds.drop i).head?.map (·.oodNext)).getD 0 == 0 || !termsOk (fewerOod s i)
+
+/-- One query fewer in round 0 (`i = 0`) or in round `i - 1` of `G`. -/
+def PairSchedule.fewerQueries (p : PairSchedule) : Nat → PairSchedule
+  | 0 => { p with r0 := { p.r0 with queries := p.r0.queries - 1 } }
+  | i + 1 => { p with g := mapNth (fun r => { r with queries := r.queries - 1 }) i p.g }
+
+/-- Round `i` analysed with `eta` index one lower (`j - 1`): a smaller agreement, so a larger
+list and a larger `[DKT26]` multiplicity. The calculator takes the least `j` that reaches the
+round's query count, so at `j - 1` a field-size term (fold, mask, out-of-domain or combination)
+must fail. -/
+def smallerEta (s : Schedule) (i : Nat) : Schedule :=
+  { s with rounds := mapNth (fun r => { r with eta := r.eta - 1 }) i s.rounds }
+
+/-- Every round with `eta` index above `1`, analysed at one lower, fails the term check. -/
+def etaTight (s : Schedule) : Bool :=
+  (List.range s.rounds.length).all fun i =>
+    ((s.rounds.drop i).head?.map (·.eta)).getD 0 ≤ 1 || !termsOk (smallerEta s i)
 
 end Dsig.ConcreteSecurity.Whir

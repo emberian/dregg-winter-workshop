@@ -121,26 +121,7 @@ theorem johnsonLinear_of_DKT26 (h : DKT26_Thm5_12_JohnsonLinearMca_Preprint) (rb
     (qrom rom : Schedule → ℕ → Frac) : DKT26_Thm5_12_JohnsonLinear_Preprint (rsModel rbr qrom rom) :=
   ⟨fun d rho sHi j h0 hhi hj => rsList_johnson d rho sHi j h0 hhi hj, h⟩
 
-/-- **Johnson schedule, round-by-round** (the one Johnson schedule, `n = 11` without zero
-knowledge): at most `2^-264` under the Johnson agreement hypothesis and the WHIR claim. -/
-theorem shippedJ_rbr_rs (h : BCGM25_L9_3_JohnsonMca) (rbr : Schedule → Frac) (qrom rom : Schedule → ℕ → Frac)
-    (hW : ACFY24_Thm5_2_RbrTerms (rsModel rbr qrom rom)) : ∀ p ∈ shippedJ, rbr p.2 ≤ Frac.twoNeg 264 := by
-  have h' := shippedJ_rbr _ (johnson_of_BCGM25 h rbr qrom rom) hW
-  rwa [rsModel_rbr] at h'
-
-theorem shippedJ_qrom_rs (h : BCGM25_L9_3_JohnsonMca) (rbr : Schedule → Frac) (qrom rom : Schedule → ℕ → Frac)
-    (hW : ACFY24_Thm5_2_RbrTerms (rsModel rbr qrom rom)) (hQ : CDHZ25_QromEnvelope (rsModel rbr qrom rom)) :
-    ∀ p ∈ shippedJ, qrom p.2 logQueryBudget ≤ Frac.twoNeg targetBits := by
-  have h' := shippedJ_qrom _ (johnson_of_BCGM25 h rbr qrom rom) hW hQ
-  rwa [rsModel_qrom] at h'
-
-theorem shippedJ_rom_rs (h : BCGM25_L9_3_JohnsonMca) (rbr : Schedule → Frac) (qrom rom : Schedule → ℕ → Frac)
-    (hW : ACFY24_Thm5_2_RbrTerms (rsModel rbr qrom rom)) (hR : RomEnvelope_AsStated (rsModel rbr qrom rom)) :
-    ∀ p ∈ shippedJ, rom p.2 logQueryBudget ≤ Frac.twoNeg 200 := by
-  have h' := shippedJ_rom _ (johnson_of_BCGM25 h rbr qrom rom) hW hR
-  rwa [rsModel_rom] at h'
-
-/-- **Johnson-linear schedules, round-by-round** (the 33 ring-switch and dark-coord schedules). -/
+/-- **Johnson-linear schedules, round-by-round** (the plan-table, ring-switch and dark-coord schedules). -/
 theorem shippedJL_rbr_rs (h : DKT26_Thm5_12_JohnsonLinearMca_Preprint) (rbr : Schedule → Frac)
     (qrom rom : Schedule → ℕ → Frac) (hW : ACFY24_Thm5_2_RbrTerms (rsModel rbr qrom rom)) :
     ∀ p ∈ shippedJL, rbr p.2 ≤ Frac.twoNeg 264 := by
