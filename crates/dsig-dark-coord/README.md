@@ -1,28 +1,57 @@
-# `dsig-dark-coord` — Collaborative Succinct Proofs for Dark Batch Auctions & Convex Dispatch
+# `dsig-dark-coord`: dark batch clearing and dispatch among three custodians
 
-`dsig-dark-coord` implements verifiable multi-custodian dark coordination over `dsig-field` (`p61 = 2^61 - 2^54 + 1`, pure quintic `Ext5`, 50-byte `TurboSHAKE256` transcripts) and `dsig-whir`.
+`dsig-dark-coord` runs market mechanisms whose inputs no single party sees, and proves the
+outcome publicly. It is built on `dsig-field` (`p61 = 2^61 - 2^54 + 1`, `Ext5`), `dsig-whir`
+and the Lean-emitted circuits loaded by `tape_loader`.
 
----
+## What is built
 
-## Architecture & Security Model
+1. **Collaborative 3-custodian Spartan + Libra + WHIR prover (`src/proof.rs`).** The custodians
+   hold additive shares of the R1CS witness over `Fp`, commit jointly to one combined-leaf
+   Reed-Solomon codeword with correlated zero-sum masks, and run Libra-masked outer and inner
+   Spartan sumchecks, then WHIR folding and Octopus-deduplicated Merkle openings. No custodian
+   reconstructs the joint witness. Roles run as separate processes over Unix domain sockets
+   (`dark_fba::isolated_roles::public_proof_from_three_independent_socket_roles`).
+2. **Commitments (`src/poseidon2.rs`).** Inputs and settlement notes are sealed with width-16
+   Poseidon2 over `Fp` into a 50-byte digest: six canonical `Fp` limbs plus a 16-bit
+   TurboSHAKE256 tag. The round constants and permutation are checked against the Lean
+   permutation through the Lean-emitted KAT.
+3. **Dark frequent batch auction (`src/dark_fba.rs`).** Each trader secret-shares a bounded order
+   histogram across the custodians next to a sealed input commitment. Local aggregation sends no
+   bytes between custodians; the MPC crossing opens only the clearing tuple `(tick*, volume*)` and
+   gives each owner private pro-rata fill shares. Without the joint proof, 377 of 1,125 alternative
+   `(tick, volume, fill)` outcomes pass every owner's local checks while violating global crossing
+   optimality (`residual_trust_forged_clearing_rejected_across_1125_candidates`); the collaborative
+   proof rejects every one of them. The clearing R1CS tape is generated and proved sound in Lean
+   (`compileClearingR1cs_sound`) and loaded pinned (`load_pinned_clearing_tape`).
+4. **Dark dispatch with unit commitment (`src/dark_dispatch.rs`).** Each provider solves a
+   three-period, two-bus unit-commitment problem with minimum output and up/down times, computes
+   its backward Bellman table privately, and certifies a lower bound on its cost that holds even
+   when its submitted plan has a positive duality gap. The aggregate balance proof opens only the
+   aggregate primal-dual gap. Both relations are Lean-emitted circuits
+   (`dark-dispatch/local/v1`, `dark-dispatch/balance/v1`) loaded by pin.
 
-1. **Collaborative 3-Custodian `Spartan + Libra + WHIR` Prover (`src/proof.rs`, `src/poseidon2.rs`)**:
-   - No single custodian ever reconstructs the joint order book or witness vector. The 3 custodians hold additive shares of the arithmetic R1CS witness over `Fp`, commit jointly to a single combined-leaf Reed–Solomon codeword (`[f(x), r(x)]` with correlated zero-sum Reed–Solomon masks), and execute collaborative Libra-masked outer and inner Spartan sumchecks followed by `dsig-whir` folding and Octopus-deduplicated Merkle openings.
-   - Public commitments bind sealed inputs and per-owner settlement notes via width-16 arithmetic `Poseidon2` over `Fp` (full 400-bit / 50-byte canonical output).
-   - Multi-process isolation is tested end-to-end over real Unix domain sockets (`UnixRing` in `dark_fba::isolated_roles::public_proof_from_three_independent_socket_roles`).
+The mechanism reveals `(tick*, volume*)` and each owner's own fill by design.
 
-2. **Verifiable Dark Frequent Batch Auction (`src/dark_fba.rs`)**:
-   - **Confidentiality (`1-of-3` passive / semi-honest custody)**: Each trader secret-shares a bounded order histogram across 3 custodians alongside a sealed `Poseidon2` input commitment. Local share aggregation incurs `0` wire bytes across custodians; MPC crossing opens **only** the clearing tuple `(tick*, volume*)` and delivers private pro-rata fill shares to each owner.
-   - **Public Integrity (Rung-5 collaborative proof)**: In owner-receipt-only or committee-decryption designs without a joint proof, `377` of `1,125` alternative `(tick, volume, fill)` outcomes pass every individual owner conservation/price check while violating global crossing optimality (`residual_trust_forged_clearing_rejected_across_1125_candidates`). The collaborative proof verifies every trader's input commitment, range/histogram validity, nested dual-face canonical tie-break, and exact pro-rata conservation in `< 350 KiB` at `N = 1,024` traders (`128`-bit `[CDHZ25]` QROM target).
-   - **Declared Leakage & Settlement Boundary**: `(tick*, volume*)` and each owner's own fill are intentionally revealed by the mechanism (`LeakManifest`). On-chain metadata privacy (hiding which accounts settle, fee payment, and submission timing) is **not** provided by fixed-size note commitments alone; it requires an external shielded settlement pool and relayer layer. Malicious-custodian MPC security requires upgrading the semi-honest replicated multiplication shares to MAC'd / cut-and-choose triples plus a DKG.
+## Targets
 
-3. **Private-Local Convex Dual Decomposition vs. Nonconvex Unit Commitment (`src/dark_dispatch.rs`)**:
-   - **Dark-eligible regime (convex local costs, continuous schedules)**: Providers prove local KKT / Bellman optimality privately and aggregate additive shares of total supply and dual lower bounds so only the aggregate primal-dual gap is opened. Zero duality gap holds for convex costs.
-   - **Clear-only boundary (nonconvex unit commitment with `min_output`, startup costs, or discrete on/off states)**: Nonconvex local subproblems have nonzero Lagrangian duality gaps in general and no polynomial-size dual witness, and iterative dual price tatonnement leaks local supply curves across rounds. Keep nonconvex unit commitment in Clear mode rather than claiming dark dual decomposition.
+- **Malicious-secure custody.** Confidentiality and correctness of the MPC hold today against one
+  passively corrupt custodian (1-of-3 semi-honest replicated shares). The target is security
+  against one actively corrupt custodian: MAC'd multiplication triples checked by sacrifice, and
+  a DKG for the custodian keys, with a tooth in which a custodian that deviates in a
+  multiplication is caught.
+- **Every relation emitted from Lean.** The batch-auction relation, the Poseidon2 seal rows and the
+  gadgets are still written in Rust (`proof.rs` `Tape`, `gadgets.rs`, `BatchRelation::synthesize`;
+  items M1-M4 of [`notes/law1-inventory.md`](../../notes/law1-inventory.md)).
+- **Dispatch at real sizes.** The dispatch circuits are fixed at three periods and two buses.
+- **Settlement privacy.** Which accounts settle, fee payment and submission timing are not hidden
+  by fixed-size note commitments; that needs a shielded settlement pool and relayer.
 
----
+## Measured benchmarks (`i9-12900`, 22 worker threads, `--release`, 128-bit QROM at `t = 2^64`)
 
-## Measured Benchmarks (`i9-12900`, 22 worker threads, `--release`, 128-bit QROM at `t = 2^64`)
+Measured at `778259c` (2026-11-28), before the dispatch circuits moved onto Lean tapes; the
+auction path measured here did not change in that move. A re-measurement at the current commit is
+queued.
 
 Command: `cargo run --release -p dsig-dark-coord --example bench_dark_coord` (`K = 64` price ticks):
 
