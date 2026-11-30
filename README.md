@@ -1,4 +1,20 @@
-# `panzk` — Verified Pancake/CakeML Dual-Target Native & Multi-Domain Post-Quantum Proof Compiler
+# `panzk`: a semantic zkVM for Pancake
+
+`panzk` proves runs of [Pancake](https://cakeml.org/) programs (the CakeML project's low-level
+language) in zero knowledge. Pancake is the glue: application logic is a Pancake program compiled
+by a compiler written and proved in Lean, and the expensive parts (SHA-256, P-256, AES-GCM,
+parsers) are coprocessor calls answered by [dsig-v2](https://github.com/emberian/dsig-v2) on one
+shared commitment, instead of being executed instruction by instruction.
+
+The target is one end-to-end theorem: an accepting verifier implies that the program ran under
+the upstream HOL4 `panSem` semantics and produced the public output, and the proof reveals
+nothing else. Which links of that chain are proved, tested only or missing is audited in dsig-v2
+[`notes/theorem-chain.md`](https://github.com/emberian/dsig-v2/blob/main/notes/theorem-chain.md),
+"Claim 1".
+
+Crates: `panzk-prove` (loads the compiler's descriptors under their pins and runs dsig-piop),
+`panzk-zkvm` (the semantic zkVM slice), `panzk-passkey` (a WebAuthn passkey verifier, being
+built).
 
 Licensed under `MIT OR Apache-2.0`.
 
@@ -62,9 +78,9 @@ and the port map. It checks the theorems' hypotheses with decision procedures pr
 to them, and checks that the descriptor bytes decode back to the descriptor; `--check` compares
 the files on disk with what it would write. `crates/panzk-prove` loads each descriptor under its
 pin and runs dsig-piop's WHIR-committed prover and verifier; it contains no constraint authoring
-and no Pancake semantics. dsig's `compileRegion` is still the bit-level backend at the pinned
-revision (one table row per boolean gate; a 64-bit multiplication is about 24,800 rows), so the
-panLang examples are 37,000 to 51,000 rows and about 785 kB of the loader's 1 MiB.
+and no Pancake semantics. dsig's `compileRegion` wraps its word-level backend at the pinned revision: a row holds word
+values, range-checked against one shared 65,536-row table, so the examples take 16 to 512 rows (11 to 270 gates) plus
+the range table.
 
 ## The semantic zkVM slice
 
@@ -75,7 +91,7 @@ memory and coprocessor calls answered outside the compiled circuit on one commit
 SHA-256 call.
 
     cd lean && lake build panzk-zkvm-emit panzk-emit
-    .lake/build/bin/panzk-zkvm-emit | python3 ../crates/panzk-zkvm/sha-msg.py > ../crates/panzk-zkvm/sha-msg.sexp
+    .lake/build/bin/panzk-zkvm-emit program | python3 ../crates/panzk-zkvm/sha-msg.py > ../crates/panzk-zkvm/sha-msg.sexp
     .lake/build/bin/panzk-emit ../crates/panzk-zkvm/artifacts ../crates/panzk-zkvm/sha-msg.sexp
     cd .. && cargo test -p panzk-zkvm
     cargo run --release -p panzk-zkvm --example slice
