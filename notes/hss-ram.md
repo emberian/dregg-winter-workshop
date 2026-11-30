@@ -136,8 +136,18 @@ Measured bytes match the exact counts (`32 + 8 W` per read, `32 + 32 W` per add,
 the shifts for the tensor path). On CPU the tensor path is 6x to 12x faster per read at `2^20` and `2^24` for 685x
 the bytes and one more round; writes have only the 1D path (an add at `2^24`, batch 8: 145 ms per add). Dealer-free
 preprocessing costs 2.3x to 5x a dealer-preprocessed read at these sizes (A and B each expand the whole tree once
-more) and its rounds grow as `2 (n - 3)` per batch. Not yet measured: `2^30` (16 GiB per custodian; separate job),
-quiet-core timings, and the cluster on three machines over a real link.
+more) and its rounds grow as `2 (n - 3)` per batch.
+
+Larger sizes (`validation/results/dark_ram_bench_shared_30/`, same box and queue, load 22–25): one custodian's read
+pass at `2^30` (16 GiB of shares, peak RSS 16.75 GB) takes 2.61 s with 8 threads, 2.4 ns per record, and 2.0 ns
+per record per read at batch 8; its AES floor is 0.57 s and its memory floor 0.23 s. End to end at `2^28`, the 1D
+read takes 1.57 s and the tensor read (`2^16 x 2^12`) 0.18 s (0.17 s per read at batch 8), 8.7x faster, for
+98–115 KB per custodian per read against 40 B.
+
+The calibrated AES rate is MMO over a 16 MiB buffer, so it includes copy traffic; the measured passes sit above
+even that floor, so the conclusion (DPF evaluation, not memory, bounds the scan) does not depend on it. Not yet
+measured: quiet-core timings (the timing queue did not start a job during this lane), and three custodians on
+three machines over a real link.
 
 ## Backend (c): garbled RAM from HSS in the three-custodian setting
 
@@ -212,14 +222,14 @@ at a reduced rounding gap, check the observed failure count against `sum_j |nois
 ### Measured (CPU, through the dispatcher, `-C target-cpu=native`)
 
 Scalar radix-2 Montgomery NTT from `hfhss-benches`, 61/62-bit limbs; `num-bigint` for Paillier. Per party.
-hbox = i9-12900 (Alder Lake, no AVX-512), one timing core, commit `d7b8b44`. bb2 = EPYC Milan (no AVX-512),
-8 timing cores (their SMT siblings were 5–80% busy with other jobs, so the bb2 rows are noisier), commit `d19d19d`.
+Box A = i9-12900 (Alder Lake, no AVX-512), one timing core, commit `d7b8b44`. box B = EPYC Milan (no AVX-512),
+8 timing cores (their SMT siblings were 5–80% busy with other jobs, so the box B rows are noisier), commit `d19d19d`.
 The floor is the exact count times this box's single-operation times (NTT, pointwise product, PRG word, rounding);
 additions, lifts and copies are not in it, which is the measured/floor excess.
 
-| operation | `N` | NTTs | floor | hbox 1 thread | bb2 1 thread | bb2 8 threads, per item |
+| operation | `N` | NTTs | floor (box A) | box A 1 thread | box B 1 thread | box B 8 threads, per item |
 |---|---|---|---|---|---|---|
-| HSS Mult | `2^12` | 8 | 0.69 ms (hbox) | 0.64 ms | 1.00 ms | 0.32 ms |
+| HSS Mult | `2^12` | 8 | 0.69 ms | 0.64 ms | 1.00 ms | 0.32 ms |
 | HSS Mult | `2^13` | 8 | 1.25 ms | 1.39 ms | | |
 | HSS Mult | `2^14` | 8 | 2.59 ms | 2.93 ms | 4.58 ms | 1.04 ms |
 | privacy-free AND2, `E` | `2^12` | 9 | 0.76 ms | 0.79 ms | 1.38 ms | 0.27 ms |
@@ -235,7 +245,7 @@ additions, lifts and copies are not in it, which is the measured/floor excess.
 | Paillier Mult, `E` | `|N|=3072` | 4 modexp | 393 ms | 393 ms | 713 ms | 171 ms |
 | Paillier Mult, key holder (CRT) | `|N|=3072` | 8 half modexp | 68.6 ms | 68.7 ms | 125 ms | 23.4 ms |
 
-Single-operation rates on hbox: NTT 57–67 us at `2^12`, 123 us at `2^13`, 257 us at `2^14`; pointwise product
+Single-operation rates on box A: NTT 57–67 us at `2^12`, 123 us at `2^13`, 257 us at `2^14`; pointwise product
 1.6 ns per residue; PRG 1.9 ns per word; rounding 5.6–6.4 ns per coefficient. Modexp mod `N^2`: 27.8 ms (2048,
 5980-bit exponent), 97 ms (3072). The gates run at 1.0–1.25x their floor: the cost is the NTTs.
 
@@ -274,7 +284,7 @@ each step is an NTT plus a rounding, so one gate on the critical path of a RAM s
 - **Privacy-free RLWE HGate**: built; at `N = 2^13` (the smallest secure size) the model puts it at 0.15–0.22 us per
   gate on B200/GB300/MI300X/MI355X (bound by the NTTs' HBM traffic unless the 18 limb-NTTs are fused on chip) and
   0.7–0.8 us on TPU v6e/v7, and about 1.4 us on a 128-core IFMA socket. That
-  is a model: no GPU NTT was measured here, and the CPU NTT measured is scalar (1.36 ms per gate floor on one hbox
+  is a model: no GPU NTT was measured here, and the CPU NTT measured is scalar (1.36 ms per gate floor on one box A
   core at `2^13`).
 - **Private RLWE HGate**: built; loses at `N = 2^13` on every platform in the model (3.4 us on B200/GB300/MI355X,
   bandwidth-bound) and by about 200x once the PRF public data has to stream from the host, because each gate needs
@@ -289,5 +299,5 @@ What would change these, from the study-design review: interval (SIMD) packing o
 element (Kim–Li–Lin–Liu, ePrint 2026/485, about 10x on their garbling gate, with a new noise proof for the packed
 keys) is the only lever that shrinks both the private gate's compute and its public data; a cheaper PRF predicate
 saves at most 5/3 on the HSS part; a measured GPU NTT (the Vulkan NTT kernel in `dark-pouw`'s `c127_gpu`, on the
-Radeon of hbox or persvati) and an IFMA NTT on an AVX-512 box would replace the two modelled columns with
+Radeon of a build box) and an IFMA NTT on an AVX-512 box would replace the two modelled columns with
 measurements. None of the three is run here.

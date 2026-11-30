@@ -1,0 +1,4 @@
+[
+{"mode":"cluster","tensor_cols":12,"dealer_free":false,"op":"read","n_bits":28,"w":1,"batch":1,"threads":4,"sub":9,"secs":0.180744,"secs_per_access":0.180744,"online_bytes_sent":[114772, 114772, 98392],"rounds":3,"dealer_bytes":[1104, 1104, 1104]},
+{"mode":"cluster","tensor_cols":12,"dealer_free":false,"op":"read","n_bits":28,"w":1,"batch":8,"threads":4,"sub":9,"secs":1.353880,"secs_per_access":0.169235,"online_bytes_sent":[885416, 869036, 869036],"rounds":3,"dealer_bytes":[8832, 8832, 8832]}
+]
