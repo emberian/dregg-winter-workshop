@@ -36,6 +36,7 @@ Named hypotheses, none discharged here:
   their failure is the bad event of each component (`BitzZkGkrCompose`, `ZkSumcheckChar2`,
   `BitzZkGkr.tooth_boolean_point_unmasks`, `BitzZkGkr.tooth_equal_coordinates_leak`);
 * `Spans` for both tables' blinding points (decided at run time, `zk_bitpcs::blinding_spans`);
+* `hDD`, `hDM`: both tables' lane contributions past the `U` lanes do not depend on the witness;
 * `hLemma44 : RightInverse S Ainv`, \[Dia25, Lemma 4.4\] for the opening's pads;
 * the honest-prover couplings `hwh`, `hwc`, `hleaf`, `hopen`: each component's honest
   messages are consistent with the claim and final value the verifier computes, and the committed
@@ -51,11 +52,12 @@ under uniform randomness they give equal view distributions. The `Model`'s funct
 `leafClaim`, `leafFinal`, `openVal`) are abstract: that the Rust leaf, packing, bank queries and
 ring-switch batching instantiate them is checked by the Rust test on runs, not proved.
 
-Not composed here: the integer round, whose simulator is statistical
-(`BitzMaskedRound.bitz_masked_round_abort_distance`). The statement is conditional on both
-witnesses' GKRs having the same initial claims, which the published `(hat, R)` fix. An HVZK
-statement for the whole bridge needs that statistical composition and, outside this model, the
-commitment's hiding and the Fiat–Shamir step.
+The statement is conditional on both witnesses' GKRs having the same initial claims, which the
+published `(hat, R)` fix. `BitzZkHvzk.bridge_hvzk` composes it with the integer round, whose
+simulator is statistical (`BitzMaskedRound.bitz_masked_round_abort_distance`). The flips act on the
+`U` lanes and the `Y` bits only (`flipW`), with data on the lanes past `U` that does not depend
+on the witness (`hDD`, `hDM`), so the map keeps randomness that is `0` off the coordinates the
+bridge draws (`BitzZkHvzk.mapRand_supported`).
 
 Tooth: `tooth_unshifted_gkr_masks_differ` (under the same mask, two witnesses whose last
 children differ give different triples, so without `shiftR` the triples, which the GKR view
@@ -93,6 +95,8 @@ structure Coins (F : Type) where
   /-- Blinding data of the two tables' claim points. -/
   blD : Blind F
   blM : Blind F
+  /-- The number of lanes of each table (64 in the bridge). -/
+  U : Nat
   /-- The opening's mask combiner. -/
   α : F
 
@@ -169,15 +173,21 @@ structure Inverses (F : Type) where
 
 variable (I : Inverses F)
 
+/-- The flip on the lanes `u < U` and the bits `y < Y` that `beta` reads, `false` elsewhere: the
+map then keeps blinding halves that are `false` outside the lanes and bits the bridge draws. -/
+noncomputable def flipW (bl : Blind F) (zbInv : F) (hspan : Spans bl) (U : Nat) (D D' : Nat → F) :
+    Nat → Nat → Bool :=
+  fun u y => decide (u < U) && decide (y < bl.Y) && flip bl zbInv hspan D D' u y
+
 /-- **The randomness map** from witness `x` to `x'`: both GKRs' masks by `shiftR`/`shiftG`, both
-blinding halves XOR their flips, and the leaf mask by the translation between the two leaf
+blinding halves XOR their flips on the `U` lanes (`flipW`), and the leaf mask by the translation between the two leaf
 sumchecks' round polynomials (each under its own GKR masks and blinding halves). -/
 noncomputable def mapRand (hspanD : Spans C.blD) (hspanM : Spans C.blM) (x x' : X) (ρ : Rand F) :
     Rand F :=
   let Rh' := shiftR C.hat I.kinvH I.sinvH (M.wh x) (M.wh x') ρ.Rh
   let Rc' := shiftR C.corr I.kinvC I.sinvC (M.wc x) (M.wc x') ρ.Rc
-  let BD' := xorWith ρ.BD (flip C.blD I.zbInvD hspanD (M.DD x) (M.DD x'))
-  let BM' := xorWith ρ.BM (flip C.blM I.zbInvM hspanM (M.DM x) (M.DM x'))
+  let BD' := xorWith ρ.BD (flipW C.blD I.zbInvD hspanD C.U (M.DD x) (M.DD x'))
+  let BM' := xorWith ρ.BM (flipW C.blM I.zbInvM hspanM C.U (M.DM x) (M.DM x'))
   { Rh := Rh'
     Gh := shiftG C.hat I.kinvH I.sinvH I.rhoInvH I.pinvH (M.wh x) (M.wh x') ρ.Rh ρ.Gh
     Rc := Rc'
@@ -226,27 +236,53 @@ theorem lastC_shift (U : GoodCoins C I) (x x' : X) (R : Nat → F × F × F) :
   shiftR_triples C.corr I.kinvC I.sinvC (M.wc x) (M.wc x') C.Lc U.hkC U.hsC R (C.Lc - 1)
     (by have := U.hLc; omega)
 
-theorem lanesD_map (h2 : (2 : F) = 0) (U : GoodCoins C I) (hspanD : Spans C.blD) (x x' : X)
-    (B : Nat → Nat → Bool) :
-    lanesD C M x B = lanesD C M x' (xorWith B (flip C.blD I.zbInvD hspanD (M.DD x) (M.DD x'))) :=
-  funext fun u => lanes_blinding_bijection C.blD h2 I.zbInvD U.hzD hspanD (M.DD x) (M.DD x') B u
+/-- `beta` reads only the bits `y < Y`. -/
+theorem beta_window (bl : Blind F) (c : Nat → Bool) :
+    ZkBitPcs.beta bl (fun y => decide (y < bl.Y) && c y) = ZkBitPcs.beta bl c := by
+  unfold ZkBitPcs.beta
+  exact psum_congr _ _ _ fun y hy => by simp [hy]
 
-theorem lanesM_map (h2 : (2 : F) = 0) (U : GoodCoins C I) (hspanM : Spans C.blM) (x x' : X)
-    (B : Nat → Nat → Bool) :
-    lanesM C M x B = lanesM C M x' (xorWith B (flip C.blM I.zbInvM hspanM (M.DM x) (M.DM x'))) :=
-  funext fun u => lanes_blinding_bijection C.blM h2 I.zbInvM U.hzM hspanM (M.DM x) (M.DM x') B u
+/-- XOR with `flipW` matches every lane, given data that agree on the lanes `u ≥ U`. -/
+theorem lane_flipW (h2 : (2 : F) = 0) (bl : Blind F) (zbInv : F) (hz : zbInv * bl.zb = 1)
+    (hspan : Spans bl) (U : Nat) (D D' : Nat → F) (hD : ∀ u, U ≤ u → D u = D' u)
+    (B : Nat → Nat → Bool) (u : Nat) :
+    lane bl (D u) (B u) = lane bl (D' u) (xorWith B (flipW bl zbInv hspan U D D') u) := by
+  by_cases hu : u < U
+  · rw [lanes_blinding_bijection bl h2 zbInv hz hspan D D' B u]
+    unfold lane
+    congr 2
+    unfold xorWith flipW
+    rw [ZkBitPcs.beta_xor bl h2, ZkBitPcs.beta_xor bl h2]
+    simp only [hu, decide_true, Bool.true_and]
+    rw [beta_window bl (flip bl zbInv hspan D D' u)]
+  · have hB : xorWith B (flipW bl zbInv hspan U D D') u = B u := by
+      funext y; simp [xorWith, flipW, hu]
+    rw [hB, hD u (by omega)]
+
+theorem lanesD_map (h2 : (2 : F) = 0) (U : GoodCoins C I) (hspanD : Spans C.blD)
+    (hDD : ∀ x x' u, C.U ≤ u → M.DD x u = M.DD x' u) (x x' : X) (B : Nat → Nat → Bool) :
+    lanesD C M x B = lanesD C M x' (xorWith B (flipW C.blD I.zbInvD hspanD C.U (M.DD x) (M.DD x'))) :=
+  funext fun u => lane_flipW h2 C.blD I.zbInvD U.hzD hspanD C.U (M.DD x) (M.DD x')
+    (fun u hu => hDD x x' u hu) B u
+
+theorem lanesM_map (h2 : (2 : F) = 0) (U : GoodCoins C I) (hspanM : Spans C.blM)
+    (hDM : ∀ x x' u, C.U ≤ u → M.DM x u = M.DM x' u) (x x' : X) (B : Nat → Nat → Bool) :
+    lanesM C M x B = lanesM C M x' (xorWith B (flipW C.blM I.zbInvM hspanM C.U (M.DM x) (M.DM x'))) :=
+  funext fun u => lane_flipW h2 C.blM I.zbInvM U.hzM hspanM C.U (M.DM x) (M.DM x')
+    (fun u hu => hDM x x' u hu) B u
 
 /-- **Everything before the opening** is the same under `mapRand`. -/
 theorem preView_map (h2 : (2 : F) = 0) (U : GoodCoins C I) (hspanD : Spans C.blD) (hspanM : Spans C.blM)
-    (outH outC : F) (hwh : ∀ x, Honest C.hat outH C.Lh (M.wh x))
+    (hDD : ∀ x x' u, C.U ≤ u → M.DD x u = M.DD x' u)
+    (hDM : ∀ x x' u, C.U ≤ u → M.DM x u = M.DM x' u) (outH outC : F) (hwh : ∀ x, Honest C.hat outH C.Lh (M.wh x))
     (hwc : ∀ x, Honest C.corr outC C.Lc (M.wc x)) (hleaf : LeafHonest C M) (x x' : X) (ρ : Rand F) :
     preView C M x ρ = preView C M x' (mapRand C M I hspanD hspanM x x' ρ) := by
   have gh := (gkr_zk_composition h2 C.Lh C.hat outH I.kinvH I.sinvH I.rhoInvH I.pinvH U.hkH U.hsH
     U.hrhoH U.hdegH U.hpinvH (M.wh x) (M.wh x') (hwh x) (hwh x')).1 ρ.Rh ρ.Gh
   have gc := (gkr_zk_composition h2 C.Lc C.corr outC I.kinvC I.sinvC I.rhoInvC I.pinvC U.hkC U.hsC
     U.hrhoC U.hdegC U.hpinvC (M.wc x) (M.wc x') (hwc x) (hwc x')).1 ρ.Rc ρ.Gc
-  have hD := lanesD_map C M I h2 U hspanD x x' ρ.BD
-  have hM := lanesM_map C M I h2 U hspanM x x' ρ.BM
+  have hD := lanesD_map C M I h2 U hspanD hDD x x' ρ.BD
+  have hM := lanesM_map C M I h2 U hspanM hDM x x' ρ.BM
   have hW := hleaf x ρ.Rh ρ.Rc ρ.BD ρ.BM
   have hW' := hleaf x' (mapRand C M I hspanD hspanM x x' ρ).Rh (mapRand C M I hspanD hspanM x x' ρ).Rc
     (mapRand C M I hspanD hspanM x x' ρ).BD (mapRand C M I hspanD hspanM x x' ρ).BM
@@ -266,6 +302,7 @@ honest-prover couplings (`hwh`, `hwc`: both GKRs honest for the outputs `outH`, 
 whole view under `ρ ↦ mapRand ρ` and the opening's coin map `phi`. -/
 theorem bridge_zk_composition (h2 : (2 : F) = 0) (U : GoodCoins C I)
     (hspanD : Spans C.blD) (hspanM : Spans C.blM)
+    (hDD : ∀ x x' u, C.U ≤ u → M.DD x u = M.DD x' u) (hDM : ∀ x x' u, C.U ≤ u → M.DM x u = M.DM x' u)
     (S : ZkBaseFold.Shape F) (Ainv : (Nat → F) → Nat → F) (hLemma44 : ZkBaseFold.RightInverse S Ainv)
     (outH outC : F) (hwh : ∀ x, Honest C.hat outH C.Lh (M.wh x))
     (hwc : ∀ x, Honest C.corr outC C.Lc (M.wc x)) (hleaf : LeafHonest C M)
@@ -274,7 +311,7 @@ theorem bridge_zk_composition (h2 : (2 : F) = 0) (U : GoodCoins C I)
     fullView C M S x ρ c =
       fullView C M S x' (mapRand C M I hspanD hspanM x x' ρ)
         (ZkBaseFold.phi S Ainv C.α (M.pack x ρ) (M.pack x' (mapRand C M I hspanD hspanM x x' ρ)) c) := by
-  have hp := preView_map C M I h2 U hspanD hspanM outH outC hwh hwc hleaf x x' ρ
+  have hp := preView_map C M I h2 U hspanD hspanM hDD hDM outH outC hwh hwc hleaf x x' ρ
   have hq : ZkBaseFold.query S (M.pack x ρ) = ZkBaseFold.query S (M.pack x' (mapRand C M I hspanD hspanM x x' ρ)) := by
     rw [hopen, hopen, hp]
   exact Prod.ext hp (ZkBaseFold.basefold_simulator_bijection S Ainv hLemma44 _ _ hq C.α c)
@@ -291,6 +328,10 @@ theorem flip_symm (h2 : (2 : F) = 0) (bl : Blind F) (zbInv : F) (hspan : Spans b
       grind
     rw [hneg]
   exact congrArg (fun k => Classical.choose (hspan k)) h
+
+theorem flipW_symm (h2 : (2 : F) = 0) (bl : Blind F) (zbInv : F) (hspan : Spans bl) (U : Nat)
+    (D D' : Nat → F) : flipW bl zbInv hspan U D' D = flipW bl zbInv hspan U D D' := by
+  unfold flipW; rw [flip_symm h2]
 
 theorem Dc_symm (h2 : (2 : F) = 0) (rhoInv : F) (W W' : Nat → Nat → F) :
     Dc rhoInv W' W = Dc rhoInv W W' := by
@@ -327,7 +368,7 @@ theorem mapRand_involutive (h2 : (2 : F) = 0) (U : GoodCoins C I) (hspanD : Span
     U.hrhoC U.hdegC U.hpinvC (M.wc x) (M.wc x') (hwc x) (hwc x')).2 ρ.Rc ρ.Gc
   obtain ⟨Rh, Gh, Rc, Gc, BD, BM, G⟩ := ρ
   simp only [mapRand] at gh gc ⊢
-  rw [gh.1, gc.1, gh.2, gc.2, flip_symm h2 C.blD, flip_symm h2 C.blM, xorWith_involutive,
+  rw [gh.1, gc.1, gh.2, gc.2, flipW_symm h2 C.blD, flipW_symm h2 C.blM, xorWith_involutive,
     xorWith_involutive, delta_symm h2, addMask_twice h2]
 
 /-! ## Teeth -/
