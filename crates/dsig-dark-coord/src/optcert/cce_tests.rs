@@ -5,14 +5,15 @@ fn w(v: u64) -> BigUint {
     BigUint::from(v)
 }
 
-/// Two-agent game from bimatrix payoffs, encoded with zero preferences and `pen = −payoff`.
+/// Two-agent game from payoff tables `pay[i][own · m + other]`, encoded with zero preferences
+/// and `pen = −payoff`.
 fn bimatrix(m: usize, pay: [&[i64]; 2]) -> Polymatrix {
     let mut pen = vec![0i64; 4 * m * m];
     for a in 0..m {
         for b in 0..m {
             // pen[i][j][own][other]
             pen[((1) * m + a) * m + b] = -pay[0][a * m + b];
-            pen[((2) * m + a) * m + b] = -pay[1][b * m + a];
+            pen[((2) * m + a) * m + b] = -pay[1][a * m + b];
         }
     }
     Polymatrix::new(2, m, vec![0; 2 * m], pen).unwrap()
@@ -116,7 +117,7 @@ fn dev_pay_reading_the_wrong_opponent_differs_from_util_at_the_deviated_profile(
 /// definition on some weighting of the small game; the real check agrees on all of them.
 #[test]
 fn check_with_wrong_opponent_dev_pay_disagrees_with_the_joint_utility_definition() {
-    let g = make_game(KAT_SEED, GameKind::General, 3, 3);
+    let g = kat().game;
     let pool = g.all_profiles();
     let mut family: Vec<Weights> = pool.iter().map(|s| vec![(s.clone(), w(1))]).collect();
     let mut rng = seeded(b"test family", 0);
@@ -170,25 +171,20 @@ fn check_cce_agrees_with_the_joint_utility_definition_on_random_weights() {
 
 #[test]
 fn check_cce_rejects_mu_with_one_profile_dropped() {
-    let g = make_game(KAT_SEED, GameKind::General, 3, 3);
-    let pool = g.all_profiles();
-    let x = solve_margin_exact(&margin_lp(&g, &pool, Equilibrium::Cce, &q(0)).unwrap(), 10_000).unwrap().certificate.x;
-    let mu = exact_weights(&pool, &x);
-    assert_eq!(check_cce(&g, &mu), Ok(()));
-    let dropped = dropped_fixture(&g, &mu).expect("some support profile carries a tight row");
-    assert!(matches!(check_cce(&g, &dropped), Err(Reject::Deviation { .. })));
+    let k = kat();
+    assert_eq!(check_cce(&k.game, &k.mu), Ok(()));
+    assert_eq!(k.dropped.len() + 1, k.mu.len());
+    assert!(matches!(check_cce(&k.game, &k.dropped), Err(Reject::Deviation { .. })));
 }
 
 #[test]
 fn check_cce_rejects_one_unit_moved_onto_a_profile_where_a_deviation_pays() {
-    let g = make_game(KAT_SEED, GameKind::General, 3, 3);
-    let pool = g.all_profiles();
-    let x = solve_margin_exact(&margin_lp(&g, &pool, Equilibrium::Cce, &q(0)).unwrap(), 10_000).unwrap().certificate.x;
-    let mu = exact_weights(&pool, &x);
-    let (moved, c, target) = moved_fixture(&g, &pool, &mu).expect("a tight row and a profile where its deviation pays");
-    assert!(gain(&g, &c, &target) > 0);
-    assert_eq!(total(&moved), total(&mu));
-    assert!(matches!(check_cce(&g, &moved), Err(Reject::Deviation { .. })));
+    let k = kat();
+    let (moved, c, target) = moved_fixture(&k.game, &k.game.all_profiles(), &k.mu).expect("a tight row and a profile where its deviation pays");
+    assert!(gain(&k.game, &c, &target) > 0);
+    assert_eq!(total(&moved), total(&k.mu));
+    assert_eq!(moved, k.moved);
+    assert!(matches!(check_cce(&k.game, &moved), Err(Reject::Deviation { .. })));
 }
 
 /// The first support profile whose removal breaks the check.
@@ -397,9 +393,34 @@ fn secret_counts_at_the_probe_size() {
 }
 
 /// The fixture the Lean file `lean/Dsig/CertCheckers/PolymatrixCceKat.lean` checks with
-/// `#guard`: this test renders it and requires the Lean file to contain it verbatim, so the
-/// Rust verdicts (written into the `#guard` lines) and Lean's `checkCce` are run on one instance.
-const KAT_SEED: u64 = 3;
+/// `#guard`: [`lean_kat_block`] renders it and the test below requires the Lean file to contain
+/// it verbatim, so the Rust verdicts (written into the `#guard` lines) and Lean's `checkCce` are
+/// run on one instance. The game is the first general `3 × 3 × 3` seed whose welfare-maximizing
+/// CCE over all 27 profiles has support at least 2, so that dropping a profile leaves a
+/// nonempty weighting that a deviation breaks.
+struct Kat {
+    seed: u64,
+    game: Polymatrix,
+    mu: Weights,
+    dropped: Weights,
+    moved: Weights,
+}
+
+fn kat() -> Kat {
+    for seed in 0..200 {
+        let game = make_game(seed, GameKind::General, 3, 3);
+        let pool = game.all_profiles();
+        let x = solve_margin_exact(&margin_lp(&game, &pool, Equilibrium::Cce, &q(0)).unwrap(), 10_000).unwrap().certificate.x;
+        let mu = exact_weights(&pool, &x);
+        if mu.len() < 2 {
+            continue;
+        }
+        let Some(dropped) = dropped_fixture(&game, &mu) else { continue };
+        let Some((moved, _, _)) = moved_fixture(&game, &pool, &mu) else { continue };
+        return Kat { seed, game, mu, dropped, moved };
+    }
+    panic!("no general 3x3x3 seed below 200 has a mixed welfare-max CCE");
+}
 
 fn lean_list<T>(v: impl IntoIterator<Item = T>, f: impl Fn(T) -> String) -> String {
     format!("[{}]", v.into_iter().map(f).collect::<Vec<_>>().join(", "))
@@ -411,17 +432,12 @@ fn lean_mu(name: &str, mu: &Weights) -> String {
 }
 
 fn lean_kat_block() -> String {
-    let g = make_game(KAT_SEED, GameKind::General, 3, 3);
+    let Kat { seed, game: g, mu, dropped, moved } = kat();
     let (n, m) = (3usize, 3usize);
-    let pool = g.all_profiles();
-    let x = solve_margin_exact(&margin_lp(&g, &pool, Equilibrium::Cce, &q(0)).unwrap(), 10_000).unwrap().certificate.x;
-    let mu = exact_weights(&pool, &x);
-    let dropped = dropped_fixture(&g, &mu).unwrap();
-    let (moved, _, _) = moved_fixture(&g, &pool, &mu).unwrap();
     let pref = lean_list(0..n, |i| lean_list(0..m as u16, |a| g.pref(i, a).to_string()));
     let pen = lean_list(0..n, |i| lean_list(0..n, |j| lean_list(0..m as u16, |a| lean_list(0..m as u16, |b| g.pen(i, j, a, b).to_string()))));
     let mut out = String::new();
-    out += &format!("-- generated by the Rust test `optcert::cce::tests::lean_kat_matches_the_rust_fixture`\n");
+    out += &format!("-- generated by the Rust test `optcert::cce::tests::lean_kat_matches_the_rust_fixture`: make_game({seed}, General, 3, 3)\n");
     out += &format!("def katPref : List (List Int) := {pref}\n\n");
     out += &format!("def katPen : List (List (List (List Int))) :=\n  {pen}\n\n");
     for (name, w) in [("katMu", &mu), ("katMuDropped", &dropped), ("katMuMoved", &moved)] {
