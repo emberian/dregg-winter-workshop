@@ -187,14 +187,13 @@ impl Oracle<'_> {
 /// opened twice under distinct challenges `(beta - beta') R`.
 pub fn open(
     params: &WhirParams,
-    state: ProverState,
+    mut state: ProverState,
     claims: &[(Vec<Ext5>, Ext5)],
     transcript: &mut Transcript,
 ) -> Result<WhirProof, WhirError> {
     if *params != state.params {
         return Err(WhirError::Shape);
     }
-    let state = &state;
     let t = transcript;
     bind_statement(params, &state.commitment, claims, t)?;
     let s = &params.schedule;
@@ -253,6 +252,9 @@ pub fn open(
         let hi = (lo + (1 << k0)).min(state.coeffs.len());
         dot_base(&mono_r[..hi - lo], &state.coeffs[lo..hi])
     });
+    // The coefficients are read for the last time above; only the initial codeword, its tree
+    // and the blinding are needed to answer the first round's queries.
+    state.coeffs = Vec::new();
     let mut w = vec![Ext5::ZERO; 1 << rem0];
     for ((p, c), (_, te)) in points.iter().zip(&coefs).zip(&tables) {
         add_ext_term(&mut w, *c * te[0], &p[k0..]);
@@ -268,7 +270,7 @@ pub fn open(
     let mut hyp = padded_zeta(&coef, rem0);
 
     let mut proofs = Vec::with_capacity(rounds.len());
-    let mut oracle = Oracle::Initial(state);
+    let mut oracle = Oracle::Initial(&state);
     let mut pending = Some(first);
     for (i, spec) in rounds.iter().enumerate() {
         let mut rp = pending.take().unwrap_or(RoundProof {
