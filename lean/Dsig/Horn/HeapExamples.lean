@@ -128,6 +128,6 @@ theorem linear_rejects_use_after_free (t : Mach) (ht : t.pc = 3) :
 /-- The fixture: allocate a cell into r0, store r1 there, load it back into r2, free it, halt. -/
 def safeProg : List Instr := [.alloc 0, .store 0 1, .load 2 0, .free 0, .halt]
 def safeStart : Mach := ⟨0, [0, 7, 0], [none, none]⟩
-def safeEnd : Mach := ⟨4, [1, 7, 7], [none, none]⟩
+def safeEnd : Mach := ⟨4, [0, 7, 7], [none, none]⟩
 
 end Dsig.Horn.Heap

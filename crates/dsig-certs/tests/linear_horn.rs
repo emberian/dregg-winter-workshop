@@ -1,0 +1,192 @@
+//! Linear Horn clauses (`lean/Dsig/Horn/Linear.lean`, `LinearSound.lean`) and the heap machine on
+//! them (`Heap.lean`, `HeapDescriptor.lean`) end to end through [`dsig_certs::linear`], on the
+//! descriptors `lean/scripts/LinearFixtures.lean` writes.
+//!
+//! The Lean theorems: `Dsig.Horn.Linear.linearDescriptor_sound` (a satisfying assignment names a
+//! run) and `Dsig.Horn.Heap.heapDescriptor_sound` (for the heap program, a memory-safe machine run).
+//!
+//! The tests named `*_proves*`, `*_rejected*` and `cycle_*` prove: run them on a build box
+//! (`--release`, `-C target-cpu=native`). The others are cheap.
+
+use dsig_certs::datalog::Fact;
+use dsig_certs::linear::{
+    Firing, HeapCertificate, Instr, LinearCircuit, LinearVerifyError, Mach, Row, enc, heap_run, prog_edb,
+    prove_witness, replay,
+};
+use dsig_field::rng::XofRng;
+use std::time::Instant;
+
+fn rng() -> XofRng {
+    XofRng::from_seed([7; 32])
+}
+
+/// `Dsig.Horn.Heap.safeProg`, `safeStart`, `safeEnd`.
+fn safe() -> (Vec<Instr>, Mach, Mach) {
+    (
+        vec![Instr::Alloc(0), Instr::Store(0, 1), Instr::Load(2, 0), Instr::Free(0), Instr::Halt],
+        Mach { pc: 0, regs: vec![0, 7, 0], heap: vec![None, None] },
+        Mach { pc: 4, regs: vec![0, 7, 7], heap: vec![None, None] },
+    )
+}
+
+/// `Dsig.Horn.Heap.uafProg`, `uafStart`: allocate, free, load from the freed cell, halt.
+fn uaf() -> (Vec<Instr>, Mach) {
+    (vec![Instr::Alloc(0), Instr::Free(0), Instr::Load(1, 0), Instr::Halt], Mach { pc: 0, regs: vec![0, 0], heap: vec![None] })
+}
+
+fn assert_proof_rejected(r: Result<(), LinearVerifyError>, what: &str) {
+    match r {
+        Err(LinearVerifyError::Proof(_)) => {}
+        Err(LinearVerifyError::Instance(e)) => panic!("{what}: rejected as an instance ({e}), not by the proof"),
+        Ok(()) => panic!("{what}: accepted"),
+    }
+}
+
+/// The Rust statement for the fixture equals the facts Lean computes (`progEdb`, `enc`).
+#[test]
+fn heap_statement_matches_lean_encoding() {
+    let kat = include_str!("kat/horn_linear_heap_safe.facts");
+    let (mut edb, mut init, mut fin) = (vec![], vec![], vec![]);
+    for line in kat.lines() {
+        let w: Vec<&str> = line.split_whitespace().collect();
+        let f = Fact { rel: w[1].parse().unwrap(), args: w[2..].iter().map(|x| x.parse().unwrap()).collect() };
+        match w[0] {
+            "edb" => edb.push(f),
+            "init" => init.push(f),
+            "final" => fin.push(f),
+            k => panic!("unknown line {k}"),
+        }
+    }
+    let (prog, start, end) = safe();
+    assert_eq!(HeapCertificate::statement(&prog, &start, &end), (edb, init, fin));
+}
+
+/// The machine runs the fixture to `safeEnd`, and the run replays as multiset rewriting.
+#[test]
+fn heap_run_reaches_safe_end_and_replays() {
+    let (prog, start, end) = safe();
+    let (firings, reached) = heap_run(&prog, &start, 8).unwrap();
+    assert_eq!(reached, end);
+    let c = HeapCertificate::fixture();
+    let (edb, init, fin) = HeapCertificate::statement(&prog, &start, &end);
+    replay(c.circuit().program(), &edb, &init, &fin, &firings).expect("the run replays");
+}
+
+/// The machine stops at the load from a freed cell, and the replay refuses to fire the load: the
+/// freed cell's `pt` fact was consumed by `free`.
+#[test]
+fn use_after_free_has_no_run() {
+    let (prog, start) = uaf();
+    let e = heap_run(&prog, &start, 8).unwrap_err();
+    assert_eq!(e, "pc 2: cell 0 is free");
+    let c = HeapCertificate::fixture();
+    let p = c.circuit().program();
+    let firings = vec![
+        Firing { rule: 0, env: vec![0, 1, 0, 0, 0, 0, 0] },
+        Firing { rule: 1, env: vec![1, 2, 0, 0, 0, 0, 0] },
+        Firing { rule: 2, env: vec![2, 3, 1, 0, 0, 0, 0] },
+    ];
+    let halted = Mach { pc: 3, regs: vec![0, 0], heap: vec![Some(0)] };
+    let (edb, init, fin) = HeapCertificate::statement(&prog, &start, &halted);
+    let e = replay(p, &edb, &init, &fin, &firings).unwrap_err();
+    assert!(e.starts_with("step 2: no live"), "{e}");
+}
+
+#[test]
+fn heap_safe_program_proves_and_verifies() {
+    let c = HeapCertificate::fixture();
+    let (prog, start, end) = safe();
+    let t = Instant::now();
+    let (reached, proof) = c.prove(&prog, &start, &mut rng()).unwrap();
+    let tp = t.elapsed();
+    assert_eq!(reached, end);
+    let t = Instant::now();
+    c.verify(&prog, &start, &end, &proof).expect("honest proof verifies");
+    let tv = t.elapsed();
+    let bytes = proof.to_bytes().len();
+    eprintln!("horn_linear_heap: steps=4 prove={tp:?} verify={tv:?} proof_bytes={bytes}");
+}
+
+/// An honest proof checked against end states the run does not reach.
+#[test]
+fn heap_proof_for_other_end_state_is_rejected() {
+    let c = HeapCertificate::fixture();
+    let (prog, start, end) = safe();
+    let (_, proof) = c.prove(&prog, &start, &mut rng()).unwrap();
+    let wrong_value = Mach { regs: vec![0, 7, 8], ..end.clone() };
+    assert_proof_rejected(c.verify(&prog, &start, &wrong_value, &proof), "a different loaded value");
+    let leaked = Mach { heap: vec![Some(7), None], ..end.clone() };
+    assert_proof_rejected(c.verify(&prog, &start, &leaked, &proof), "the cell still allocated");
+    let other_prog = vec![Instr::Alloc(0), Instr::Store(0, 1), Instr::Load(2, 0), Instr::Halt, Instr::Halt];
+    assert_proof_rejected(c.verify(&other_prog, &start, &end, &proof), "a program without the free");
+}
+
+/// The use-after-free run laid out anyway: the load consumes the `pt(0, 0)` token `free` already
+/// consumed (birth 1), and the claimed end is the halt. The bus sees the token popped twice.
+#[test]
+fn use_after_free_rows_reusing_a_freed_token_are_rejected() {
+    let c = HeapCertificate::fixture();
+    let (prog, start) = uaf();
+    let rows = vec![
+        // alloc 0: pc(0), free(0), reg(0, 0), all initial
+        Row { firing: Firing { rule: 0, env: vec![0, 1, 0, 0, 0, 0, 0] }, births: vec![0, 0, 0] },
+        // free 0: pc(1), reg(0, 0), pt(0, 0) from step 0
+        Row { firing: Firing { rule: 1, env: vec![1, 2, 0, 0, 0, 0, 0] }, births: vec![1, 1, 1] },
+        // load 1 0: pc(2) from step 1, reg(1, 0) initial, reg(0, 0) from step 1, pt(0, 0) again
+        Row { firing: Firing { rule: 2, env: vec![2, 3, 1, 0, 0, 0, 0] }, births: vec![2, 0, 2, 1] },
+    ];
+    // what is left if the second pop of pt(0, 0) went through: pc(3), reg(0, 0), reg(1, 0),
+    // pt(0, 0) (made by the load), free(0) (made by free)
+    let halted = Mach { pc: 3, regs: vec![0, 0], heap: vec![Some(0)] };
+    let (edb, init, mut fin) = HeapCertificate::statement(&prog, &start, &halted);
+    fin.push(Fact { rel: 4, args: vec![0; 5] });
+    let fin_births = vec![3, 3, 3, 3, 2];
+    let w = c.circuit().witness_from_rows(&edb, &init, &fin, &rows, &fin_births).unwrap();
+    let proof = prove_witness(&w, &mut rng()).unwrap();
+    assert_proof_rejected(c.circuit().verify(&edb, &init, &fin, &proof), "a freed cell's token consumed twice");
+}
+
+fn cycle(name: &str) -> LinearCircuit {
+    let (cbor, manifest, pins): (&[u8], &str, &str) = match name {
+        "with" => (
+            include_bytes!("kat/horn_linear_cycle.dsig.cbor"),
+            include_str!("kat/horn_linear_cycle.lprog"),
+            include_str!("kat/horn_linear_cycle.pins"),
+        ),
+        _ => (
+            include_bytes!("kat/horn_linear_cycle_without_births.dsig.cbor"),
+            include_str!("kat/horn_linear_cycle_without_births.lprog"),
+            include_str!("kat/horn_linear_cycle_without_births.pins"),
+        ),
+    };
+    LinearCircuit::load(cbor, manifest, pins).unwrap()
+}
+
+/// `a ⊸ b` then `b ⊸ a, c` from the empty state to `c`: step 0 consumes the `a` step 1 makes
+/// (birth 2). Pushes and pops balance, so the descriptor without birth bounds accepts; the real
+/// one rejects (the `born0` bound fails at step 0). `Dsig.Horn.Linear.balance_without_births_admits_cycle`
+/// is the same counterexample in Lean.
+#[test]
+fn cycle_balances_without_births_and_is_rejected_with_them() {
+    let (weak, real) = (cycle("without"), cycle("with"));
+    let c_fact = Fact { rel: 3, args: vec![0] };
+    let firings = vec![Firing { rule: 0, env: vec![] }, Firing { rule: 1, env: vec![] }];
+    assert!(replay(real.program(), &[], &[], &[c_fact.clone()], &firings).is_err(), "no run exists");
+    let rows = vec![Row { firing: firings[0].clone(), births: vec![2] }, Row { firing: firings[1].clone(), births: vec![1] }];
+    let prove_on = |c: &LinearCircuit| {
+        prove_witness(&c.witness_from_rows(&[], &[], &[c_fact.clone()], &rows, &[2]).unwrap(), &mut rng()).unwrap()
+    };
+    weak.verify(&[], &[], &[c_fact.clone()], &prove_on(&weak)).expect("balance alone accepts the cycle");
+    assert_proof_rejected(real.verify(&[], &[], &[c_fact.clone()], &prove_on(&real)), "the descriptor with births");
+}
+
+/// The cycle's encodings: the program text the circuit has is the one in the manifest.
+#[test]
+fn cycle_manifest_is_the_lean_program() {
+    let p = cycle("with").program().clone();
+    assert_eq!(p.rules.len(), 2);
+    assert_eq!((p.rules[0].cons.len(), p.rules[0].prod.len()), (1, 1));
+    assert_eq!((p.rules[1].cons.len(), p.rules[1].prod.len()), (1, 2));
+    assert_eq!(prog_edb(&[Instr::Halt]), vec![Fact { rel: 5, args: vec![0, 6, 0, 0, 0] }]);
+    assert_eq!(enc(&Mach { pc: 1, regs: vec![], heap: vec![] }), vec![Fact { rel: 1, args: vec![1, 0, 0, 0, 0] }]);
+}

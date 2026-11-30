@@ -240,4 +240,32 @@ def firings (c : LinearCircuit) (w : TableAssignment) : List (Nat × Nat) :=
 def firingEvent (c : LinearCircuit) (w : TableAssignment) (f : Nat × Nat) : List Fact × List Fact :=
   (c.prog.rules.getD f.1 ⟨[], [], []⟩).event c.prog.width (envOf w f.2)
 
+/-! ### The manifest
+
+The program and dimensions as text, the analogue of the datalog `.dlprog` manifest: the Rust
+builder reads it under its pin, next to the descriptor's pin. -/
+
+def termText : Term → String
+  | .var v => s!"v{v}"
+  | .const c => s!"c{c}"
+
+def atomText (kind : String) (a : Atom) : String :=
+  " ".intercalate (kind :: toString a.rel :: a.args.map termText)
+
+def linearManifest (c : LinearCircuit) : String :=
+  let header := [ "linear v1", s!"width {c.prog.width}", s!"vars {c.vars}",
+    s!"slots {c.persSlots} {c.consSlots} {c.prodSlots}",
+    s!"logs {c.logSteps} {c.logIo} {c.logEdb} {c.logRange}" ]
+  let rules := c.prog.rules.flatMap fun r =>
+    "rule" :: r.pers.map (atomText "pers") ++ r.cons.map (atomText "cons") ++ r.prod.map (atomText "prod")
+  "\n".intercalate (header ++ rules) ++ "\n"
+
+/-- Domain of the linear manifest pin (`TurboSHAKE256`): distinct from the descriptor pin's `0x21`
+and the datalog manifest's `0x23`. -/
+def linearManifestPinDomain : UInt8 := 0x24
+
+def linearManifestPin (c : LinearCircuit) : String :=
+  Dsig.Emit.byteListToHexLower (Dsig.Emit.turboShake256List (linearManifest c).toUTF8.data.toList
+    linearManifestPinDomain 32)
+
 end Dsig.Horn.Linear

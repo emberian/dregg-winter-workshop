@@ -21,6 +21,7 @@ pub mod datalog;
 pub mod delta_spine;
 pub mod farkas_circuit;
 pub mod horn;
+pub mod linear;
 pub mod lrat_farkas;
 pub mod nfa_absence;
 pub mod pinned;
