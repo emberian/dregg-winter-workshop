@@ -13,7 +13,7 @@ verifier of the weld run on `c.hg`, the CSR form whose lookup tables are shared
 * `Region.check`: the Rust `Region::check` (port types of every node, `Gamma`/`Theta` boundaries
   and carries, `Box` argument sorts against the box's input sorts, field-sorted box outputs, the
   box netlist well formed).
-* `lowerChecked`: `lower_impl` as the Rust runs it: `Region.check`, the lowering, then the
+* `lowerChecked`: `lower_impl` in the Rust's order: `Region.check`, the lowering, then the
   checks of `Builder::edge_into` (payload lengths) and of `OpenHypergraph::validate` (`Hg.wf`)
   on the shared-table circuit. `lowerChecked_wf` gives `Hg.wf c.hg` and `c.net.payloadsOk`.
 * `lowerChecked_sound`: the soundness theorem on `c.hg`.
@@ -279,8 +279,10 @@ end
 
 /-! ## The checked lowering -/
 
-/-- `lower_impl` without witness values, as the Rust runs it: `Region::check`, the lowering, the
-payload lengths `Builder::edge_into` asserts, and `validate` on the shared-table circuit. -/
+/-- `lower_impl` without witness values, in the Rust's order: `Region::check`, the lowering, the
+payload lengths `Builder::edge_into` asserts, and `validate` on the shared-table circuit. It
+refuses more than the Rust: a `Box` netlist must be `Net.ordered` (distinct inputs, every target
+fresh, every wire driven), where the Rust `splice` only refuses a wire read before it is driven. -/
 def lowerChecked (r : Region) (bits : List Nat) : Except String RegionCircuit := do
   r.check
   let c ← lowerTop r bits

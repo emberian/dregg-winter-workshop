@@ -2810,7 +2810,7 @@ pub struct PinnedRegionCircuit {
 /// input_tys, range_lookups], ..]` (`Dsig.Hypergraph.Weld.encodeWeldEntry`). Shape checks
 /// against an emitter mistake: one type and one width per public input, public inputs of
 /// `Index` type on `Index` wires and the others on `Field` wires, one width per region output,
-/// the zero checks the remaining outputs. That the circuit is the lowering of the keyed region
+/// every width at most [`MAX_PROOF_BITS`], the zero checks the remaining outputs. That the circuit is the lowering of the keyed region
 /// is what the pin fixes.
 pub fn load_pinned_region_circuits(bytes: &[u8], pin_hex: &str) -> Result<Vec<PinnedRegionCircuit>, LoadError> {
     use dsig_field::dcbor::Cbor;
@@ -2855,6 +2855,7 @@ pub fn load_pinned_region_circuits(bytes: &[u8], pin_hex: &str) -> Result<Vec<Pi
                 || n_outputs > hg.outputs.len()
                 || output_bits.len() != n_outputs
                 || input_tys.iter().zip(&sorts).any(|(t, s)| (*t == Ty::Index) != (*s == Sort::Index))
+                || input_bits.iter().chain(output_bits.iter().flatten()).any(|b| *b > MAX_PROOF_BITS)
             {
                 return Err(LoadError::Shape);
             }
