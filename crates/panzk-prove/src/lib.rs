@@ -4,40 +4,143 @@
 //! `.wit` file, and runs `dsig-piop`'s zero-knowledge prover and verifier, in which every
 //! committed column is bound by a WHIR polynomial commitment. It has no constraint authoring and no
 //! Pancake semantics: what a descriptor means is the Lean theorems `compile_sound` and
-//! `compile_complete`, and the witness columns come from the Lean emitter.
+//! `compile_complete`, and the columns come from the Lean emitter.
+//!
+//! The files are generic in the layout. A `.wit` file is a header line
+//! `rows R gates G ports N`, then one line per column (`witnessText` in `PanZk.Compile.Artifact`):
+//!
+//! * `public <table> <column> v…` and `committed <table> <column> v…`: every value in row order;
+//! * `committed <table> <column> sparse <row>:<value>…`: the rows whose value is not `0`, in
+//!   strictly increasing order; every other row of the table is `0`.
+//!
+//! The columns of the range table `r` that the row index fixes, `b0..b15` and `an` (dsig's
+//! `rFixedColumns`), have no line: [`witness`] rebuilds them, `b_k` on row `j` is bit `k` of `j`
+//! and `an` is the `and` of the low and high bytes of `j`, and [`parse_columns`] refuses a file
+//! that supplies one. The Lean theorem `fileWitness_eq` says the assignment read this way is
+//! dsig's honest witness on every cell. A `.ports` file has one line per port word,
+//! `<in|out> <index> <name>` followed by the table, column and row of each of its cells, the low
+//! 32-bit half first (`portsText`); the Lean theorems `statementOf_input` and
+//! `statementOf_output` say the statement holds the halves of the word there.
 
 #![deny(warnings)]
 
 use dsig_field::rng::XofRng;
 use dsig_field::{Fp, Transcript};
 use dsig_piop::{
-    DescriptorError, PiopDescriptor, PublicInputs, Witness, WitnessError, ZkPiopProof, ZkVerifyError, prove_zk,
-    verify_zk,
+    DescriptorError, PiopDescriptor, PublicInputs, Witness, WitnessError, ZkPiopProof,
+    ZkVerifyError, prove_zk, verify_zk,
 };
 
-/// The table every compiled descriptor has.
-pub const TABLE: &str = "g";
-/// Its public column.
-pub const PUBLIC: &str = "pub";
-/// Its committed columns, in the order of a `.wit` file.
-pub const COMMITTED: [&str; 5] = ["o", "x", "y", "mx", "my"];
-
 const PROTOCOL: &[u8] = b"panzk-prove";
+
+/// One column of a `.wit` file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Column {
+    pub table: String,
+    pub column: String,
+    pub values: Vec<u64>,
+}
+
+/// A committed column written sparse: the rows whose value is not `0`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SparseColumn {
+    pub table: String,
+    pub column: String,
+    /// `(row, value)`, rows strictly increasing, values not `0`.
+    pub entries: Vec<(usize, u64)>,
+}
 
 /// The columns of a `.wit` file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Columns {
+    /// Rows of the gate table.
     pub rows: usize,
-    /// Rows `0 .. gates` are wires; the rest are padding.
+    /// Its first `gates` rows hold gates; the rest are padding.
     pub gates: usize,
-    /// Rows `0 .. inputs` are the public input bits.
-    pub inputs: usize,
-    /// Rows `gates - outputs .. gates` are the public output bits, 64 per word: the variables, the
-    /// cells, the clock, and last the word of `ok`.
-    pub outputs: usize,
-    pub public: Vec<u64>,
-    /// One vector per name in [`COMMITTED`].
-    pub committed: Vec<Vec<u64>>,
+    /// Input port words, and as many output port words.
+    pub ports: usize,
+    pub public: Vec<Column>,
+    /// The committed columns written dense.
+    pub committed: Vec<Column>,
+    /// The committed columns written sparse.
+    pub sparse: Vec<SparseColumn>,
+}
+
+/// The table whose columns [`FIXED_COLUMNS`] are.
+pub const RANGE_TABLE: &str = "r";
+
+/// The rows of [`RANGE_TABLE`].
+pub const RANGE_ROWS: usize = 1 << 16;
+
+/// The columns of [`RANGE_TABLE`] that the row index fixes (dsig's `rFixedColumns`).
+pub const FIXED_COLUMNS: [&str; 17] = [
+    "b0", "b1", "b2", "b3", "b4", "b5", "b6", "b7", "b8", "b9", "b10", "b11", "b12", "b13", "b14",
+    "b15", "an",
+];
+
+/// Whether `table.column` is a fixed column, which a `.wit` file may not supply.
+pub fn is_fixed(table: &str, column: &str) -> bool {
+    table == RANGE_TABLE && FIXED_COLUMNS.contains(&column)
+}
+
+/// The value of the fixed column `column` on row `j` (`rCell` in dsig's `WordCells`).
+pub fn fixed_value(column: &str, j: usize) -> Option<u64> {
+    let j = j as u64;
+    match column {
+        "an" => Some((j % 256) & (j / 256 % 256)),
+        _ => {
+            let k = column.strip_prefix('b')?.parse::<u32>().ok()?;
+            (k < 16 && column == format!("b{k}")).then(|| (j >> k) & 1)
+        }
+    }
+}
+
+impl Columns {
+    fn find<'a>(list: &'a mut [Column], table: &str, column: &str) -> Option<&'a mut Vec<u64>> {
+        list.iter_mut()
+            .find(|c| c.table == table && c.column == column)
+            .map(|c| &mut c.values)
+    }
+
+    /// The public column `table.column`.
+    pub fn public_mut(&mut self, table: &str, column: &str) -> Option<&mut Vec<u64>> {
+        Self::find(&mut self.public, table, column)
+    }
+
+    /// The committed column `table.column`.
+    pub fn committed_mut(&mut self, table: &str, column: &str) -> Option<&mut Vec<u64>> {
+        Self::find(&mut self.committed, table, column)
+    }
+}
+
+/// A cell of a table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cell {
+    pub table: String,
+    pub column: String,
+    pub row: usize,
+}
+
+/// A port word and the cells holding it, the low half first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Port {
+    pub index: usize,
+    pub name: String,
+    pub cells: Vec<Cell>,
+}
+
+/// The port map of a `.ports` file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ports {
+    pub inputs: Vec<Port>,
+    pub outputs: Vec<Port>,
+}
+
+impl Ports {
+    /// The output port called `name`.
+    pub fn output(&self, name: &str) -> Option<&Port> {
+        self.outputs.iter().find(|p| p.name == name)
+    }
 }
 
 /// Decode a 64-digit hex pin.
@@ -53,34 +156,129 @@ pub fn parse_pin(hex: &str) -> Result<[u8; 32], String> {
     Ok(pin)
 }
 
-/// Parse a `.wit` file: a `rows N gates G inputs I outputs O` line, then one line per column,
-/// `name v v v ...`.
+fn count(v: &str) -> Result<usize, String> {
+    v.parse::<usize>().map_err(|e| e.to_string())
+}
+
+fn sparse_entry(field: &str) -> Result<(usize, u64), String> {
+    let (row, value) = field
+        .split_once(':')
+        .ok_or_else(|| format!("a sparse entry is `<row>:<value>`: {field}"))?;
+    Ok((
+        count(row)?,
+        value.parse::<u64>().map_err(|e| e.to_string())?,
+    ))
+}
+
+/// Parse a `.wit` file. A file that supplies a fixed column ([`is_fixed`]), names a column twice,
+/// or has sparse entries that are `0` or not in strictly increasing row order is refused.
 pub fn parse_columns(text: &str) -> Result<Columns, String> {
     let mut lines = text.lines();
-    let count = |v: &str| v.parse::<usize>().map_err(|e| e.to_string());
-    let (rows, gates, inputs, outputs) =
-        match lines.next().map(|l| l.split_whitespace().collect::<Vec<_>>()).as_deref() {
-            Some(["rows", n, "gates", g, "inputs", i, "outputs", o]) => (count(n)?, count(g)?, count(i)?, count(o)?),
-            _ => return Err("the first line must be `rows N gates G inputs I outputs O`".into()),
-        };
-    if gates > rows || inputs + outputs > gates {
+    let (rows, gates, ports) = match lines
+        .next()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>())
+        .as_deref()
+    {
+        Some(["rows", r, "gates", g, "ports", n]) => (count(r)?, count(g)?, count(n)?),
+        _ => return Err("the first line must be `rows R gates G ports N`".into()),
+    };
+    if gates > rows || 2 * ports > gates {
         return Err("inconsistent header counts".into());
     }
-    let mut column = |name: &str| -> Result<Vec<u64>, String> {
-        let line = lines.next().ok_or_else(|| format!("missing column {name}"))?;
-        let mut fields = line.split_whitespace();
-        if fields.next() != Some(name) {
-            return Err(format!("expected column {name}"));
+    let (mut public, mut committed, mut sparse) = (Vec::new(), Vec::new(), Vec::new());
+    let mut seen = std::collections::BTreeSet::new();
+    for line in lines {
+        let mut fields = line.split_whitespace().peekable();
+        let (kind, table, column) = match (fields.next(), fields.next(), fields.next()) {
+            (Some(k), Some(t), Some(c)) => (k, t.to_string(), c.to_string()),
+            _ => {
+                return Err(format!(
+                    "a column line is `<public|committed> <table> <column> v…`: {line:.40}"
+                ));
+            }
+        };
+        if is_fixed(&table, &column) {
+            return Err(format!(
+                "{table}.{column} is fixed by the row index; the file may not supply it"
+            ));
         }
-        let values = fields.map(|v| v.parse::<u64>().map_err(|e| e.to_string())).collect::<Result<Vec<_>, _>>()?;
-        if values.len() != rows {
-            return Err(format!("column {name} has {} values, expected {rows}", values.len()));
+        if !seen.insert((table.clone(), column.clone())) {
+            return Err(format!("{table}.{column} has two lines"));
         }
-        Ok(values)
-    };
-    let public = column(PUBLIC)?;
-    let committed = COMMITTED.iter().map(|name| column(name)).collect::<Result<Vec<_>, _>>()?;
-    Ok(Columns { rows, gates, inputs, outputs, public, committed })
+        if kind == "committed" && fields.peek() == Some(&"sparse") {
+            fields.next();
+            let entries = fields.map(sparse_entry).collect::<Result<Vec<_>, _>>()?;
+            if entries.iter().any(|&(_, v)| v == 0) {
+                return Err(format!("{table}.{column}: a sparse entry is 0"));
+            }
+            if entries.windows(2).any(|w| w[0].0 >= w[1].0) {
+                return Err(format!(
+                    "{table}.{column}: sparse rows are not strictly increasing"
+                ));
+            }
+            sparse.push(SparseColumn {
+                table,
+                column,
+                entries,
+            });
+            continue;
+        }
+        let values = fields
+            .map(|v| v.parse::<u64>().map_err(|e| e.to_string()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let entry = Column {
+            table,
+            column,
+            values,
+        };
+        match kind {
+            "public" => public.push(entry),
+            "committed" => committed.push(entry),
+            _ => return Err(format!("unknown column kind {kind}")),
+        }
+    }
+    Ok(Columns {
+        rows,
+        gates,
+        ports,
+        public,
+        committed,
+        sparse,
+    })
+}
+
+/// Parse a `.ports` file.
+pub fn parse_ports(text: &str) -> Result<Ports, String> {
+    let (mut inputs, mut outputs) = (Vec::new(), Vec::new());
+    for line in text.lines() {
+        let fields = line.split_whitespace().collect::<Vec<_>>();
+        if fields.len() < 3 || (fields.len() - 3) % 3 != 0 {
+            return Err(format!(
+                "a port line is `<in|out> <index> <name> (<table> <column> <row>)…`: {line}"
+            ));
+        }
+        let cells = fields[3..]
+            .chunks(3)
+            .map(|c| {
+                Ok(Cell {
+                    table: c[0].into(),
+                    column: c[1].into(),
+                    row: count(c[2])?,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let port = Port {
+            index: count(fields[1])?,
+            name: fields[2].into(),
+            cells,
+        };
+        match fields[0] {
+            "in" => inputs.push(port),
+            "out" => outputs.push(port),
+            d => return Err(format!("unknown port direction {d}")),
+        }
+    }
+    Ok(Ports { inputs, outputs })
 }
 
 fn fps(values: &[u64]) -> Vec<Fp> {
@@ -92,20 +290,75 @@ pub fn load(cbor: &[u8], pin: &[u8; 32]) -> Result<PiopDescriptor, DescriptorErr
     PiopDescriptor::from_canonical_dcbor(cbor, pin)
 }
 
-/// The prover's assignment of the public and committed columns.
-pub fn witness<'d>(desc: &'d PiopDescriptor, columns: &Columns) -> Result<Witness<'d>, WitnessError> {
+/// Why the columns of a `.wit` file do not make a witness for a descriptor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ColumnsError {
+    Witness(WitnessError),
+    /// A sparse entry names a row past the end of its table.
+    SparseRow {
+        table: String,
+        column: String,
+        row: usize,
+    },
+    /// The descriptor's range table does not have [`RANGE_ROWS`] rows.
+    RangeRows(usize),
+}
+
+impl From<WitnessError> for ColumnsError {
+    fn from(e: WitnessError) -> Self {
+        Self::Witness(e)
+    }
+}
+
+/// The prover's assignment: every public and committed column of the file, each sparse column
+/// `0` off its entries, and the fixed columns of the range table rebuilt from the row index.
+pub fn witness<'d>(
+    desc: &'d PiopDescriptor,
+    columns: &Columns,
+) -> Result<Witness<'d>, ColumnsError> {
     let mut w = Witness::new(desc);
-    w.set(TABLE, PUBLIC, fps(&columns.public))?;
-    for (name, values) in COMMITTED.iter().zip(&columns.committed) {
-        w.set(TABLE, name, fps(values))?;
+    for c in columns.public.iter().chain(&columns.committed) {
+        w.set(&c.table, &c.column, fps(&c.values))?;
+    }
+    for c in &columns.sparse {
+        let rows = desc
+            .table(&c.table)
+            .ok_or_else(|| WitnessError::UnknownTable(c.table.clone()))?
+            .1
+            .rows();
+        let mut values = vec![Fp::new(0); rows];
+        for &(row, v) in &c.entries {
+            *values.get_mut(row).ok_or_else(|| ColumnsError::SparseRow {
+                table: c.table.clone(),
+                column: c.column.clone(),
+                row,
+            })? = Fp::new(v);
+        }
+        w.set(&c.table, &c.column, values)?;
+    }
+    if let Some((_, t)) = desc.table(RANGE_TABLE) {
+        if t.rows() != RANGE_ROWS {
+            return Err(ColumnsError::RangeRows(t.rows()));
+        }
+        for column in FIXED_COLUMNS {
+            let values = (0..RANGE_ROWS)
+                .map(|j| Fp::new(fixed_value(column, j).expect("a fixed column")))
+                .collect();
+            w.set(RANGE_TABLE, column, values)?;
+        }
     }
     Ok(w)
 }
 
-/// The verifier's public column.
-pub fn public_inputs<'d>(desc: &'d PiopDescriptor, public: &[u64]) -> Result<PublicInputs<'d>, WitnessError> {
+/// The verifier's public columns.
+pub fn public_inputs<'d>(
+    desc: &'d PiopDescriptor,
+    public: &[Column],
+) -> Result<PublicInputs<'d>, WitnessError> {
     let mut p = PublicInputs::new(desc);
-    p.set(TABLE, PUBLIC, fps(public))?;
+    for c in public {
+        p.set(&c.table, &c.column, fps(&c.values))?;
+    }
     Ok(p)
 }
 
@@ -114,13 +367,19 @@ pub fn prove(w: &Witness, seed: [u8; 32]) -> ZkPiopProof {
     let mut rng = XofRng::from_seed(seed);
     let (proof, obligations) =
         prove_zk(w, &mut rng, &mut Transcript::new(PROTOCOL)).expect("every column is assigned");
-    assert!(obligations.is_empty(), "compiled descriptors have no Keccak calls");
+    assert!(
+        obligations.is_empty(),
+        "compiled descriptors have no Keccak calls"
+    );
     proof
 }
 
-/// Verify `proof` against the public column alone.
+/// Verify `proof` against the public columns alone.
 pub fn verify(public: &PublicInputs, proof: &ZkPiopProof) -> Result<(), ZkVerifyError> {
     let obligations = verify_zk(public, proof, &mut Transcript::new(PROTOCOL))?;
-    assert!(obligations.is_empty(), "compiled descriptors have no Keccak calls");
+    assert!(
+        obligations.is_empty(),
+        "compiled descriptors have no Keccak calls"
+    );
     Ok(())
 }

@@ -1,14 +1,20 @@
-//! The emitted examples prove and verify, and tampered statements and witnesses do not.
+//! The emitted examples prove and verify, and statements and witnesses tampered through the port
+//! map do not. A `.wit` file that supplies a fixed column of the range table is refused.
 
 use dsig_piop::DescriptorError;
 use dsig_piop::ZkVerifyError;
-use panzk_prove::{COMMITTED, Columns, load, parse_columns, parse_pin, prove, public_inputs, verify, witness};
+use panzk_prove::{
+    Cell, Column, Columns, ColumnsError, FIXED_COLUMNS, Ports, RANGE_ROWS, RANGE_TABLE,
+    fixed_value, load, parse_columns, parse_pin, parse_ports, prove, public_inputs, verify,
+    witness,
+};
 
 struct Example {
     name: &'static str,
     cbor: &'static [u8],
     pin: &'static str,
     wit: &'static str,
+    ports: &'static str,
 }
 
 macro_rules! example {
@@ -18,6 +24,7 @@ macro_rules! example {
             cbor: include_bytes!(concat!("../artifacts/", $name, ".dsig.cbor")),
             pin: include_str!(concat!("../artifacts/", $name, ".pin")),
             wit: include_str!(concat!("../artifacts/", $name, ".wit")),
+            ports: include_str!(concat!("../artifacts/", $name, ".ports")),
         }
     };
 }
@@ -35,16 +42,35 @@ fn examples() -> Vec<Example> {
     ]
 }
 
-fn run(e: &Example, prover: &Columns, verifier_public: &[u64]) -> Result<(), ZkVerifyError> {
+fn run(e: &Example, prover: &Columns, verifier_public: &[Column]) -> Result<(), ZkVerifyError> {
     let pin = parse_pin(e.pin).expect("pin file");
     let desc = load(e.cbor, &pin).unwrap_or_else(|err| panic!("{}: {err:?}", e.name));
     let w = witness(&desc, prover).expect("columns fit the descriptor");
-    let public = public_inputs(&desc, verifier_public).expect("public column fits");
+    let public = public_inputs(&desc, verifier_public).expect("public columns fit");
     verify(&public, &prove(&w, [7; 32]))
 }
 
 fn columns(e: &Example) -> Columns {
     parse_columns(e.wit).unwrap_or_else(|err| panic!("{}: {err}", e.name))
+}
+
+fn ports(e: &Example) -> Ports {
+    parse_ports(e.ports).unwrap_or_else(|err| panic!("{}: {err}", e.name))
+}
+
+fn public_cell<'a>(c: &'a mut Columns, cell: &Cell) -> &'a mut u64 {
+    &mut c
+        .public_mut(&cell.table, &cell.column)
+        .expect("the port cell is a public column")[cell.row]
+}
+
+/// The low-half cell of the output port `name`, or of the first output port.
+fn output_low(p: &Ports, name: Option<&str>) -> Cell {
+    let port = match name {
+        Some(n) => p.output(n).expect("the port exists"),
+        None => &p.outputs[0],
+    };
+    port.cells[0].clone()
 }
 
 #[test]
@@ -55,46 +81,109 @@ fn honest_runs_are_accepted() {
     }
 }
 
-/// The verifier is given a different final state, or `ok = 0`, than the one the prover ran.
+/// The port map covers exactly the nonzero public cells, and every port cell holds a 32-bit half.
+#[test]
+fn the_port_map_matches_the_public_columns() {
+    for e in examples() {
+        let mut c = columns(&e);
+        let p = ports(&e);
+        assert_eq!(
+            (p.inputs.len(), p.outputs.len()),
+            (c.ports, c.ports),
+            "{}",
+            e.name
+        );
+        for port in p.inputs.iter().chain(&p.outputs) {
+            assert_eq!(port.cells.len(), 2, "{}: {}", e.name, port.name);
+            for cell in &port.cells {
+                let v = public_cell(&mut c, cell);
+                assert!(*v < 1 << 32, "{}: {}", e.name, port.name);
+                *v = 0;
+            }
+        }
+        for col in &c.public {
+            assert!(
+                col.values.iter().all(|v| *v == 0),
+                "{}: a public cell outside the port map",
+                e.name
+            );
+        }
+    }
+}
+
+/// The verifier is given a different output word, or `ok = 0`, than the one the prover ran: the
+/// low half of the first output port, or of `ok`, is flipped.
 #[test]
 fn a_tampered_public_output_is_rejected() {
     for e in examples() {
         let c = columns(&e);
-        let first_output = c.gates - c.outputs;
-        for row in [first_output, c.gates - 1] {
-            let mut claimed = c.public.clone();
-            claimed[row] ^= 1;
-            assert!(run(&e, &c, &claimed).is_err(), "{} row {row}", e.name);
+        let p = ports(&e);
+        for cell in [output_low(&p, None), output_low(&p, Some("ok"))] {
+            let mut claimed = c.clone();
+            *public_cell(&mut claimed, &cell) ^= 1;
+            assert!(run(&e, &c, &claimed.public).is_err(), "{} {cell:?}", e.name);
         }
     }
 }
 
-/// The prover itself adopts the false output, with and without changing the output wire to match.
+/// The prover itself adopts the false output: the public cell alone, and the public cell together
+/// with every committed cell of its row in table `w` that held the same value.
 #[test]
 fn a_prover_cannot_claim_a_different_output() {
     for e in examples() {
         let c = columns(&e);
-        let row = c.gates - c.outputs;
-        let mut public_only = c.clone();
-        public_only.public[row] ^= 1;
-        assert!(run(&e, &public_only, &public_only.public).is_err(), "{}: public only", e.name);
-        let mut with_wire = public_only.clone();
-        with_wire.committed[0][row] ^= 1;
-        assert!(run(&e, &with_wire, &with_wire.public).is_err(), "{}: public and wire", e.name);
+        let p = ports(&e);
+        for cell in [output_low(&p, None), output_low(&p, Some("ok"))] {
+            let mut public_only = c.clone();
+            let old = *public_cell(&mut public_only, &cell);
+            *public_cell(&mut public_only, &cell) ^= 1;
+            assert!(
+                run(&e, &public_only, &public_only.public).is_err(),
+                "{}: public only {cell:?}",
+                e.name
+            );
+            let mut with_wires = public_only.clone();
+            let mut changed = 0;
+            for col in with_wires
+                .committed
+                .iter_mut()
+                .filter(|col| col.table == cell.table)
+            {
+                if col.values[cell.row] == old {
+                    col.values[cell.row] ^= 1;
+                    changed += 1;
+                }
+            }
+            assert!(
+                changed > 0,
+                "{}: no committed cell holds the output {cell:?}",
+                e.name
+            );
+            assert!(
+                run(&e, &with_wires, &with_wires.public).is_err(),
+                "{}: public and wires {cell:?}",
+                e.name
+            );
+        }
     }
 }
 
-/// One committed value is changed and the statement is left alone.
+/// One committed value of the gate in the middle of table `w` is changed and the statement is
+/// left alone.
 #[test]
 fn a_tampered_witness_is_rejected() {
     for e in examples() {
         let c = columns(&e);
-        let row = c.inputs + (c.gates - c.inputs - c.outputs) / 2;
-        for (index, name) in COMMITTED.iter().enumerate() {
-            let mut tampered = c.clone();
-            tampered.committed[index][row] ^= 1;
-            assert!(run(&e, &tampered, &c.public).is_err(), "{}: column {name} row {row}", e.name);
-        }
+        let row = c.ports + (c.gates - 2 * c.ports) / 2;
+        let mut tampered = c.clone();
+        tampered
+            .committed_mut("w", "o0")
+            .expect("table w has column o0")[row] ^= 1;
+        assert!(
+            run(&e, &tampered, &c.public).is_err(),
+            "{}: w.o0 row {row}",
+            e.name
+        );
     }
 }
 
@@ -104,6 +193,136 @@ fn a_changed_descriptor_does_not_load_under_the_pin() {
         let pin = parse_pin(e.pin).unwrap();
         let mut bytes = e.cbor.to_vec();
         *bytes.last_mut().unwrap() ^= 1;
-        assert_eq!(load(&bytes, &pin).unwrap_err(), DescriptorError::PinMismatch, "{}", e.name);
+        assert_eq!(
+            load(&bytes, &pin).unwrap_err(),
+            DescriptorError::PinMismatch,
+            "{}",
+            e.name
+        );
+    }
+}
+
+/// The file is honest except for one more line: a fixed column of `r`, written dense with the
+/// values the loader would rebuild, or sparse. The parser refuses it.
+#[test]
+fn a_file_that_supplies_a_fixed_column_is_refused() {
+    for e in examples() {
+        for column in ["b3", "an", "b0", "b15"] {
+            let dense = (0..RANGE_ROWS)
+                .map(|j| fixed_value(column, j).unwrap().to_string())
+                .collect::<Vec<_>>()
+                .join(" ");
+            for line in [
+                format!("committed {RANGE_TABLE} {column} {dense}"),
+                format!("committed {RANGE_TABLE} {column} sparse 1:1"),
+                format!("committed {RANGE_TABLE} {column} sparse"),
+            ] {
+                let text = format!("{}{line}\n", e.wit);
+                let err = parse_columns(&text).expect_err(&format!("{}: {column}", e.name));
+                assert!(err.contains("fixed"), "{}: {column}: {err}", e.name);
+            }
+        }
+    }
+}
+
+/// The honest files have no line for a fixed column, and a sparse line for every other column of
+/// `r`.
+#[test]
+fn the_files_leave_out_exactly_the_fixed_columns() {
+    for e in examples() {
+        let c = columns(&e);
+        assert!(
+            c.committed.iter().all(|col| col.table != RANGE_TABLE),
+            "{}",
+            e.name
+        );
+        assert!(!c.sparse.is_empty(), "{}", e.name);
+        for col in &c.sparse {
+            assert_eq!(col.table, RANGE_TABLE, "{}", e.name);
+            assert!(!FIXED_COLUMNS.contains(&col.column.as_str()), "{}", e.name);
+        }
+    }
+}
+
+/// The rebuilt fixed columns: bit `k` of the row and the `and` of its two bytes.
+#[test]
+fn the_fixed_columns_are_the_bits_of_the_row() {
+    for j in [0usize, 1, 2, 255, 256, 0x1234, 0xa5c3, 0xffff] {
+        for k in 0..16 {
+            assert_eq!(fixed_value(&format!("b{k}"), j), Some((j as u64 >> k) & 1));
+        }
+        assert_eq!(
+            fixed_value("an", j),
+            Some((j as u64 & 0xff) & (j as u64 >> 8))
+        );
+    }
+    for column in ["b16", "b01", "a0", "mo0", "v", ""] {
+        assert_eq!(fixed_value(column, 5), None, "{column}");
+    }
+}
+
+/// Sparse lines that are not in the canonical form are refused: a `0` entry, a repeated or
+/// decreasing row, a malformed entry, a column named twice; a row past the end of the table is
+/// refused when the witness is built.
+#[test]
+fn malformed_sparse_lines_are_refused() {
+    let e = &examples()[0];
+    let without_mo0: String = e
+        .wit
+        .lines()
+        .filter(|l| !l.starts_with("committed r mo0 "))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    assert!(parse_columns(&without_mo0).is_ok());
+    for (line, why) in [
+        ("committed r mo0 sparse 3:0", "is 0"),
+        ("committed r mo0 sparse 3:1 3:2", "strictly increasing"),
+        ("committed r mo0 sparse 4:1 3:2", "strictly increasing"),
+        ("committed r mo0 sparse 3", "<row>:<value>"),
+        ("committed r mo0 sparse 3:x", "invalid digit"),
+        (
+            "committed r mo0 sparse 1:1\ncommitted r mo0 sparse 2:1",
+            "two lines",
+        ),
+    ] {
+        let text = format!("{without_mo0}{line}\n");
+        let err = parse_columns(&text).expect_err(line);
+        assert!(err.contains(why), "{line}: {err}");
+    }
+    let text = format!("{}committed r mo0 sparse 1:1\n", e.wit);
+    assert!(parse_columns(&text).unwrap_err().contains("two lines"));
+    let mut c = columns(e);
+    let mo0 = c
+        .sparse
+        .iter_mut()
+        .find(|col| col.column == "mo0")
+        .expect("r.mo0");
+    mo0.entries.push((RANGE_ROWS, 1));
+    let pin = parse_pin(e.pin).unwrap();
+    let desc = load(e.cbor, &pin).unwrap();
+    assert!(matches!(
+        witness(&desc, &c),
+        Err(ColumnsError::SparseRow { row, .. }) if row == RANGE_ROWS
+    ));
+}
+
+/// One sparse multiplicity of `r` is changed: the count of row `0` of the range column `mo0`.
+#[test]
+fn a_tampered_multiplicity_is_rejected() {
+    for e in examples() {
+        let c = columns(&e);
+        let mut tampered = c.clone();
+        let mo0 = tampered
+            .sparse
+            .iter_mut()
+            .find(|col| col.column == "mo0")
+            .expect("r.mo0");
+        assert_eq!(mo0.entries[0].0, 0, "{}", e.name);
+        mo0.entries[0].1 += 1;
+        assert!(
+            run(&e, &tampered, &c.public).is_err(),
+            "{}: r.mo0 row 0",
+            e.name
+        );
     }
 }

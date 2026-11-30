@@ -6,5 +6,5 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-dsig-field = { git = "https://github.com/emberian/dsig-v2", rev = "ecdb82b7a8698985f1a7a299b6d9e3a23a4833d1" }
-dsig-piop = { git = "https://github.com/emberian/dsig-v2", rev = "ecdb82b7a8698985f1a7a299b6d9e3a23a4833d1" }
+dsig-field = { git = "https://github.com/emberian/dsig-v2", rev = "7cfcb5e46b104a54c84eeadcf088aa3f7553802c" }
+dsig-piop = { git = "https://github.com/emberian/dsig-v2", rev = "7cfcb5e46b104a54c84eeadcf088aa3f7553802c" }
