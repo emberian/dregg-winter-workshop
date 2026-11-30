@@ -112,6 +112,25 @@ within 0.008-0.026 of the propagated gate-error bound (`reference.rs`) and its c
   model's 1,304 B constant: each element goes through about five verified truncations (61 dealt bits and a range
   check each) in the current gate construction. The model's constant predates it.
 
+**After the split-`i64` GEMM (commits 906bec9, 6c3d596; same box, same inputs).** The public-weight products sum
+each share's 32-bit halves in `i64` runs instead of one `i128` multiply per term (exact; tested at the extreme
+values). Against the previous commit: dlsn's all-expert select 4,351 -> 450 ms and its down 943 -> 301 ms at T = 1,
+leaky's gate/up 277 -> 31 ms. Rerun of the four sparse strategies
+(`validation/results/moe_strategies_sarvam_l1_t{1,8}_splitgemm_persvati.json`), T = 8 batch, worst custodian:
+
+| strategy | wall | SwiGLU gates | top-k | strategy-only stages |
+|---|---|---|---|---|
+| stub | 17.7 s | (shared only) | 8.8 s | none |
+| leaky | 50.4 s | 32.4 s | 8.9 s | open O 3 ms, selected-expert reads 0.6 s |
+| dlsn | 53.6 s | 28.7 s | 8.5 s | select 4.5 s, check 1.0 s, down 2.3 s, scatter 0.1 s (15%) |
+| union | 51.1 s | 30.4 s | 9.3 s | union open 0.1 s, then dlsn over 31 experts: 2.6 s |
+
+So at T = 8 on these CPU custodians dlsn's privacy over leaky costs about 6% of the layer (it was 75% with the `i128`
+loop), union about 1%, and the verified SwiGLU gates are more than half of every sparse strategy's time. The T = 1
+wall times of that rerun are dominated by the box's load swings (leaky 11.5 s against 5.3 s in the run before) and
+are not used for comparisons. The check's `M` precompute (1.0-1.3 s, once per batch) is now dlsn's largest
+T-independent stage.
+
 **Synthetic shape, T = 8** (`d = 1024, f = 256, E = 16, k = 2`, custodian 0, whole batch): leaky 68 MB / 7.7 s,
 dlsn 64 MB / 7.0 s, union 81 MB / 7.3 s, pir 166 MB / 8.6 s, oram (s = 16) 482 MB / 17.6 s, oram (s = 4) 1,080 MB / 25.8 s,
 dense 281 MB / 21.8 s; every output within 0.12 of the bound. ORAM's traffic is the reshuffle (one table from
@@ -167,7 +186,7 @@ leaky costs about one extra HBM pass over the experts per batch and 1.2 MB per t
 - `oram` at full Sarvam scale does not fit three custodians on one box (about 13 GB per replicated share per
   custodian); it is measured at Sarvam expert dimensions with fewer experts.
 - The public-weight GEMM is an `i128` field loop; the int8 limb GEMM of `layer.rs` (`IntProj`) and the GPU GEMM are
-  the strongest variants and are not wired in, so dlsn's local cost is measured far above its floor.
+  the strongest variants and are not wired in, so dlsn's local cost is still above its floor (the split-`i64` loop is about 10x faster than the first `i128` one).
 - No timing-quality run yet: every box was loaded (persvati 40-70, bb2 198, hbox 32). The dispatcher's `--timing`
   queue with `--boxes persvati` is the next step for the times; bytes and rounds above are exact.
 - The client's input is authenticated by `auth3` of each custodian's share (as `dark_attention_3proc`), not the
