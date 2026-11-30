@@ -288,8 +288,23 @@ pub fn parse_ports(text: &str) -> Result<Ports, String> {
     Ok(Ports { inputs, outputs })
 }
 
-fn fps(values: &[u64]) -> Vec<Fp> {
-    values.iter().map(|v| Fp::new(*v)).collect()
+/// The column's values as field elements. A value `>= P` is refused rather than reduced: reduced,
+/// `v + P` and `v` would be two statements with one proof.
+fn fps(c: &Column) -> Result<Vec<Fp>, ColumnsError> {
+    c.values
+        .iter()
+        .enumerate()
+        .map(|(row, &v)| fp(&c.table, &c.column, row, v))
+        .collect()
+}
+
+fn fp(table: &str, column: &str, row: usize, value: u64) -> Result<Fp, ColumnsError> {
+    Fp::from_canonical(value).ok_or_else(|| ColumnsError::NonCanonical {
+        table: table.into(),
+        column: column.into(),
+        row,
+        value,
+    })
 }
 
 /// Load a descriptor: its bytes must hash to `pin`.
@@ -313,6 +328,13 @@ pub enum ColumnsError {
     HeaderRows {
         header: usize,
         table: usize,
+    },
+    /// A value is not the canonical representative of a field element (it is `>= P`).
+    NonCanonical {
+        table: String,
+        column: String,
+        row: usize,
+        value: u64,
     },
 }
 
@@ -341,7 +363,7 @@ pub fn witness<'d>(
     }
     let mut w = Witness::new(desc);
     for c in columns.public.iter().chain(&columns.committed) {
-        w.set(&c.table, &c.column, fps(&c.values))?;
+        w.set(&c.table, &c.column, fps(c)?)?;
     }
     for c in &columns.sparse {
         let rows = desc
@@ -355,7 +377,7 @@ pub fn witness<'d>(
                 table: c.table.clone(),
                 column: c.column.clone(),
                 row,
-            })? = Fp::new(v);
+            })? = fp(&c.table, &c.column, row, v)?;
         }
         w.set(&c.table, &c.column, values)?;
     }
@@ -384,14 +406,14 @@ pub fn witness<'d>(
     Ok(w)
 }
 
-/// The verifier's public columns.
+/// The verifier's public columns. Every value must be canonical (`< P`).
 pub fn public_inputs<'d>(
     desc: &'d PiopDescriptor,
     public: &[Column],
-) -> Result<PublicInputs<'d>, WitnessError> {
+) -> Result<PublicInputs<'d>, ColumnsError> {
     let mut p = PublicInputs::new(desc);
     for c in public {
-        p.set(&c.table, &c.column, fps(&c.values))?;
+        p.set(&c.table, &c.column, fps(c)?)?;
     }
     Ok(p)
 }
