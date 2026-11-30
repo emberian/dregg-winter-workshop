@@ -14,13 +14,14 @@ worlds, 1 elsewhere):
 * `fairEG_of_eveWins`: from an Eve-owned game whose moves leave only `p`-worlds, an infinite path
   along which `p` holds and `F` recurs (fair `EG p`; with `p = ⊤`, Büchi non-emptiness).
 * `allFair_of_eveWins`: from an Adam-owned game, every infinite path visits `F` infinitely often
-  (`AGF F`).
+  (`AGF F`). Paths that reach a world without successors are not counterexamples: they are
+  finite, and the game gives Adam no move there.
 
 Negative results, each a weakening that accepts a game Eve loses (a single `p = 1` self-loop,
 whose only play sees priority 1 forever):
 
-* `parity_odd_priority_compared_nonstrictly_accepts_losing_loop`: the comparison at an odd
-  priority without strictness.
+* `parity_odd_priority_compared_nonstrictly_accepts_losing_loop`: `parityProgramWith` with the
+  non-strict disjunct added at odd priorities (`disjunctsNonstrict`), nothing else changed.
 * `parity_forged_lt_fact_accepts_losing_loop`: the real program, with `lt(0, 0)` added to the
   EDB. -/
 namespace Dsig.Horn.Parity
@@ -61,19 +62,13 @@ def allFairGame (M : Kripke) (F : Nat → Bool) : Game :=
 /-- On a game with priorities 1 and 2 only, the parity condition is "2 recurs". -/
 theorem recurs_of_parityWin {G : Game} (hprio : ∀ v, G.prio v = 1 ∨ G.prio v = 2) {π : Nat → Nat}
     (h : ParityWin G π) : ∀ n, ∃ m, n ≤ m ∧ G.prio (π m) = 2 := by
+  obtain ⟨q, hq, hinf, -⟩ := h
   intro n
-  apply Classical.byContradiction
-  intro hno
-  have hone : InfOften G π 1 := fun k => by
-    refine ⟨max k n, Nat.le_max_left _ _, ?_⟩
-    rcases hprio (π (max k n)) with h1 | h2
-    · exact h1
-    · exact absurd ⟨max k n, Nat.le_max_right _ _, h2⟩ hno
-  obtain ⟨q', hq', hinf⟩ := h 1 rfl hone
   obtain ⟨m, hm, hmq⟩ := hinf n
+  refine ⟨m, hm, ?_⟩
   rcases hprio (π m) with h1 | h2
-  · omega
-  · exact hno ⟨m, hm, h2⟩
+  · rw [h1] at hmq; subst hmq; simp at hq
+  · exact h2
 
 /-- **Fair `EG`.** If Eve wins `fairEGGame M p F` from `w`, some infinite path from `w` stays in
 `p`-worlds and visits `F` infinitely often. -/
@@ -134,7 +129,7 @@ theorem oddLoop_eve_loses : ¬ EveWins oddLoop 0 := by
     have := hvalid 0 Reach.refl rfl
     simpa [oddLoop] using this
   have hplay : IsPlay oddLoop σ 0 (fun _ => 0) := ⟨rfl, fun _ => ⟨by simp [oddLoop], fun _ => hσ.symm⟩⟩
-  obtain ⟨q', hq', hinf⟩ := hwin _ hplay 1 rfl (fun n => ⟨n, Nat.le_refl _, rfl⟩)
+  obtain ⟨q, hq, hinf, -⟩ := hwin _ hplay
   obtain ⟨m, -, hm⟩ := hinf 0
   simp [oddLoop] at hm
   omega
@@ -143,28 +138,28 @@ theorem oddLoop_rejected (N : Nat) :
     ¬ GfpDerives (parityProgram 1) (gameEdb 1 oddLoop N) (goalOf 1 0) :=
   fun ⟨_, hS, hg⟩ => oddLoop_eve_loses (parityProgram_sound (fun _ h => h) hS hg)
 
-/-- `win(v, c) :- pos(v, 1, 1), move(v, k, k1, u), win(u, c)`: priority 1 compared like an even
-priority, equal ranks allowed. -/
-def oddNonstrict : Program :=
-  ⟨width 1, [winsRule 1,
-    ⟨winAtom (.var 0) [.var 4],
-      [⟨posRel, [.var 0, .const 1, .const 1]⟩, ⟨moveRel, [.var 0, .var 1, .var 2, .var 3]⟩,
-       winAtom (.var 3) [.var 4]]⟩]⟩
+/-- The comparison without strictness at odd priorities: every priority also gets the "equal on
+the compared prefix" disjunct. Nothing else of `parityProgram` changes. -/
+def disjunctsNonstrict (d p : Nat) : List (Option Nat) := (List.range (kOf d p)).map some ++ [none]
 
 theorem oddLoop_edb : gameEdb 1 oddLoop 1 =
     [mk 4 posRel [0, 1, 1], mk 4 moveRel [0, 0, 1, 0], mk 4 degRel [0, 1], mk 4 numRel [0]] := by
   decide
 
 theorem parity_odd_priority_compared_nonstrictly_accepts_losing_loop :
-    GfpDerives oddNonstrict (gameEdb 1 oddLoop 1) (goalOf 1 0) ∧
+    GfpDerives (parityProgramWith 1 (disjunctsNonstrict 1)) (gameEdb 1 oddLoop 1) (goalOf 1 0) ∧
       ¬ GfpDerives (parityProgram 1) (gameEdb 1 oddLoop 1) (goalOf 1 0) := by
   refine ⟨⟨fun f => f ∈ gameEdb 1 oddLoop 1 ∨ f = winFact 1 0 [0] ∨ f = goalOf 1 0, ?_,
     Or.inr (Or.inr rfl)⟩, oddLoop_rejected 1⟩
   rintro f (hf | rfl | rfl)
   · exact Or.inl hf
-  · refine Or.inr ⟨oddNonstrict.rules[1], by decide, fun i => if i = 2 then 1 else 0, by decide, fun a ha => ?_⟩
-    simp only [oddNonstrict, List.getElem_cons_succ, List.getElem_cons_zero, List.mem_cons,
-      List.not_mem_nil, or_false] at ha
+  · refine Or.inr ⟨eveRule 1 1 none, by decide, fun i => if i = 2 then 1 else 0, by decide,
+      fun a ha => ?_⟩
+    have hb : (eveRule 1 1 none).body =
+        [⟨posRel, [.var 0, .const 1, .const 1]⟩, ⟨moveRel, [.var 0, .var 1, .var 2, .var 3]⟩,
+         winAtom (.var 3) [.var 4]] := by decide
+    rw [hb] at ha
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at ha
     rw [oddLoop_edb]
     rcases ha with rfl | rfl | rfl
     · exact Or.inl (by decide)
