@@ -25,7 +25,7 @@ fn main() {
     let pb = Public::new(p, [0x5a; 16]);
     let public_s = t0.elapsed().as_secs_f64();
     let t0 = Instant::now();
-    let keys = gen3(&p, [0x17; 16]);
+    let keys = gen3(&pb, [0x17; 16]).expect("cuckoo placement failed; rerun with another dealer seed");
     let gen_s = t0.elapsed().as_secs_f64();
     let seed: Vec<usize> = keys.iter().map(|k| k.seed_bytes()).collect();
 
@@ -67,6 +67,7 @@ fn main() {
 
     let exp_ms: Vec<f64> = per_party.iter().map(|(s, _)| s * 1e3 / nb as f64).collect();
     let mean_exp = exp_ms.iter().sum::<f64>() / 3.0;
+    eprintln!("batch code: {} buckets, {} leaf words per product evaluation ({:.2} |G|)", pb.layout.buckets, pb.layout.eval_words(), pb.layout.eval_words() as f64 / p.len() as f64);
     println!("n {n} N {nb} c {} t {}  seed/party/triple {:.0} B  gen {:.2} s ({:.3} ms/triple)  expand/party {:.2} ms/triple  MM(n) {:.3} ms  ratio {:.1}",
         p.c, p.t, seed[0] as f64 / nb as f64, gen_s, gen_s * 1e3 / nb as f64, mean_exp, mm_ms, mean_exp / mm_ms);
     if let Some(path) = json {
@@ -75,8 +76,8 @@ fn main() {
             .map(|(s, t)| format!("{{\"total_s\":{s:.4},\"sparse_dense_s\":{:.4},\"spfss_s\":{:.4},\"psi_s\":{:.4},\"matmul_s\":{:.4}}}", t.sparse_dense, t.spfss, t.psi, t.matmul))
             .collect();
         let body = format!(
-            "{{\"bench\":\"bench_matpcg\",\"m\":{},\"e\":{},\"n\":{n},\"N\":{nb},\"c\":{},\"t\":{},\"threads\":1,\"public_s\":{public_s:.4},\"gen_s\":{gen_s:.4},\"seed_bytes_per_party\":{:?},\"seed_bytes_per_party_per_triple\":{:.1},\"expand_ms_per_triple_per_party\":{:?},\"clear_mm_ms\":{mm_ms:.4},\"expand_over_clear_mm\":{:.2},\"parties\":[{}],\"relation_checked_slots\":[0,{}]}}\n",
-            p.m, p.e, p.c, p.t, seed, seed[0] as f64 / nb as f64, exp_ms, mean_exp / mm_ms, times.join(","), nb - 1
+            "{{\"bench\":\"bench_matpcg\",\"m\":{},\"e\":{},\"n\":{n},\"N\":{nb},\"c\":{},\"t\":{},\"threads\":1,\"public_s\":{public_s:.4},\"gen_s\":{gen_s:.4},\"seed_bytes_per_party\":{:?},\"seed_bytes_per_party_per_triple\":{:.1},\"expand_ms_per_triple_per_party\":{:?},\"clear_mm_ms\":{mm_ms:.4},\"expand_over_clear_mm\":{:.2},\"parties\":[{}],\"relation_checked_slots\":[0,{}],\"buckets\":{},\"eval_words_per_product\":{}}}\n",
+            p.m, p.e, p.c, p.t, seed, seed[0] as f64 / nb as f64, exp_ms, mean_exp / mm_ms, times.join(","), nb - 1, pb.layout.buckets, pb.layout.eval_words()
         );
         std::fs::write(&path, body).unwrap();
         eprintln!("wrote {path}");

@@ -154,9 +154,7 @@ impl Aes128 {
         tmp.extend_from_slice(blocks);
         self.encrypt_blocks(blocks);
         for (b, x) in blocks.iter_mut().zip(tmp.iter()) {
-            for i in 0..16 {
-                b[i] ^= x[i];
-            }
+            *b = (u128::from_ne_bytes(*b) ^ u128::from_ne_bytes(*x)).to_ne_bytes();
         }
     }
 }
