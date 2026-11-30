@@ -299,6 +299,7 @@ fn shipped_sets_are_the_lean_instances() {
     let view = |p: &Params| (p.n_delta(), p.w_grind as usize, p.hash_rows, 320, p.level.rbr_bits());
     assert_eq!(view(&Params::qrom_s()), (250, 16, 4, 320, 265));
     assert_eq!(view(&Params::qrom_f()), (250, 16, 4, 320, 265));
+    assert_eq!(view(&Params::qrom_agg()), (250, 16, 4, 320, 265));
     assert_eq!(view(&Params::faest_128s()), (121, 7, 2, 320, 127));
     assert_eq!(view(&Params::faest_128f()), (120, 8, 2, 320, 127));
 }

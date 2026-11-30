@@ -2,7 +2,7 @@
 //! and its digest claimed, its block secret) as one aggregate (`agg::prove_agg`), and one leaf
 //! proved alone by the plain protocol, whose bytes and time multiply by `M`.
 //!
-//! `agg <params> <M>`, with `<params>` one of `qrom-s qrom-f 128s 128f`. Build with
+//! `agg <params> <M>`, with `<params>` one of `qrom-s qrom-f qrom-agg 128s 128f`. Build with
 //! `-C target-cpu=native`.
 
 use std::time::Instant;
@@ -70,6 +70,7 @@ fn main() {
     let params = match args.get(1).map(String::as_str).unwrap_or("qrom-s") {
         "qrom-s" => Params::qrom_s(),
         "qrom-f" => Params::qrom_f(),
+        "qrom-agg" => Params::qrom_agg(),
         "128s" => Params::faest_128s(),
         _ => Params::faest_128f(),
     };
