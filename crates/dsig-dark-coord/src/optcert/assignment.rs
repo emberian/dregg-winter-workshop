@@ -1,5 +1,13 @@
 //! The n×n assignment problem as an exact [`Lp`], a deterministic instance generator, and an
-//! exact shortest-augmenting-path solver over `i64` that also serves as the polish step.
+//! exact shortest-augmenting-path solver that also serves as the polish step.
+//!
+//! **Arithmetic.** Costs and warm-start potentials are `i64`; potentials, reduced costs and sums
+//! are `i128` ([`Pot`]). Initially `|v| = |min_i(c − u0)| < 2^64` and `|u| < 2^65`. During the
+//! searches `u` only increases, `v` only decreases, a column's `v` changes only while it is
+//! matched or the search root, and every search ends at a column that was never matched, so
+//! `u_i ≤ c_ij − v_j(initial) < 2^65` for that column and `v_j = c_ij − u_i` on matched pairs:
+//! every potential stays below `2^66` and every reduced cost below `2^68`, for any `n`. Claimed
+//! bounds are summed in `Q`.
 //!
 //! **Program.** Variables `x_ij ∈ [0, 1]` (index `i·n + j`), cost `c_ij`, `n` row rows
 //! `Σ_j x_ij = 1` followed by `n` column rows `Σ_i x_ij = 1`, all equalities.
@@ -21,6 +29,15 @@
 
 use super::lp::{CertError, GapBound, Lp, LpCertificate, Q, Row, Sense, Verified, q};
 use dsig_field::rng::XofRng;
+use num_bigint::BigInt;
+
+/// Potentials, reduced costs and cost sums.
+pub type Pot = i128;
+
+/// The exact rational of a [`Pot`].
+pub fn qp(v: Pot) -> Q {
+    Q::from_integer(BigInt::from(v))
+}
 use num_traits::{One, Zero};
 
 /// An n×n assignment instance with integer costs, row-major.
@@ -116,8 +133,8 @@ impl Assignment {
     }
 
     /// Cost of `perm` (row `i` → column `perm[i]`).
-    pub fn perm_cost(&self, perm: &[usize]) -> i64 {
-        perm.iter().enumerate().map(|(i, &j)| self.cost(i, j)).sum()
+    pub fn perm_cost(&self, perm: &[usize]) -> Pot {
+        perm.iter().enumerate().map(|(i, &j)| self.cost(i, j) as Pot).sum()
     }
 
     pub fn to_lp(&self) -> Lp {
@@ -150,32 +167,32 @@ impl Assignment {
     }
 
     /// `v_j = min_i (c_ij − u_i)`: the largest column potentials feasible with `u`.
-    pub fn column_min(&self, u: &[i64]) -> Vec<i64> {
+    pub fn column_min(&self, u: &[Pot]) -> Vec<Pot> {
         let n = self.n;
-        let mut v = vec![i64::MAX; n];
+        let mut v = vec![Pot::MAX; n];
         for i in 0..n {
             let row = &self.c[i * n..(i + 1) * n];
             for (vj, &c) in v.iter_mut().zip(row) {
-                *vj = (*vj).min(c - u[i]);
+                *vj = (*vj).min(c as Pot - u[i]);
             }
         }
         v
     }
 
     /// `u_i = min_j (c_ij − v_j)`.
-    pub fn row_min(&self, v: &[i64]) -> Vec<i64> {
+    pub fn row_min(&self, v: &[Pot]) -> Vec<Pot> {
         let n = self.n;
-        (0..n).map(|i| self.c[i * n..(i + 1) * n].iter().zip(v).map(|(&c, &vj)| c - vj).min().unwrap()).collect()
+        (0..n).map(|i| self.c[i * n..(i + 1) * n].iter().zip(v).map(|(&c, &vj)| c as Pot - vj).min().unwrap()).collect()
     }
 }
 
 /// The LP certificate of a permutation `perm` and integer duals `(u, v)`.
-pub fn certificate(n: usize, perm: &[usize], u: &[i64], v: &[i64]) -> LpCertificate {
+pub fn certificate(n: usize, perm: &[usize], u: &[Pot], v: &[Pot]) -> LpCertificate {
     let mut x = vec![Q::zero(); n * n];
     for (i, &j) in perm.iter().enumerate() {
         x[i * n + j] = Q::one();
     }
-    let y = u.iter().chain(v).map(|&p| q(-p)).collect();
+    let y = u.iter().chain(v).map(|&p| -qp(p)).collect();
     LpCertificate { x, y }
 }
 
@@ -194,12 +211,12 @@ pub enum DualClaimError {
 
 /// A claimed lower bound `Σu + Σv` from duals `(u, v)`: accepted only when the exact dual bound
 /// `D(y)` of [`Lp::dual_bound`] reaches it.
-pub fn check_dual_claim(lp: &Lp, u: &[i64], v: &[i64]) -> Result<Q, DualClaimError> {
+pub fn check_dual_claim(lp: &Lp, u: &[Pot], v: &[Pot]) -> Result<Q, DualClaimError> {
     if u.len() + v.len() != lp.rows.len() {
         return Err(DualClaimError::Shape);
     }
-    let y: Vec<Q> = u.iter().chain(v).map(|&p| q(-p)).collect();
-    let claimed = q(u.iter().chain(v).sum());
+    let y: Vec<Q> = u.iter().chain(v).map(|&p| -qp(p)).collect();
+    let claimed = u.iter().chain(v).fold(Q::zero(), |acc, &p| acc + qp(p));
     let bound = lp.dual_bound(&y);
     if bound < claimed {
         return Err(DualClaimError::BelowClaim { claimed, bound });
@@ -212,9 +229,9 @@ pub fn check_dual_claim(lp: &Lp, u: &[i64], v: &[i64]) -> Result<Q, DualClaimErr
 pub struct Solution {
     /// Row `i` → column `perm[i]`.
     pub perm: Vec<usize>,
-    pub cost: i64,
-    pub u: Vec<i64>,
-    pub v: Vec<i64>,
+    pub cost: Pot,
+    pub u: Vec<Pot>,
+    pub v: Vec<Pot>,
     /// Rows left free by the initial tight matching, each matched by one augmenting search.
     pub augmentations: usize,
     /// Dual updates with a positive step inside the searches (each is one `O(n)` pass).
@@ -243,7 +260,8 @@ pub fn solve_from(a: &Assignment, u0: &[i64]) -> Solution {
 pub fn solve_guided(a: &Assignment, u0: &[i64], score: Option<&[f64]>) -> Solution {
     let n = a.n;
     assert_eq!(u0.len(), n);
-    let mut v = a.column_min(u0);
+    let u0: Vec<Pot> = u0.iter().map(|&x| x as Pot).collect();
+    let mut v = a.column_min(&u0);
     let mut u = a.row_min(&v);
     // p[j] = row matched to column j; slot n is the search root
     let mut p = vec![FREE; n + 1];
@@ -251,7 +269,7 @@ pub fn solve_guided(a: &Assignment, u0: &[i64], score: Option<&[f64]>) -> Soluti
     match score {
         None => {
             for i in 0..n {
-                if let Some(j) = (0..n).find(|&j| p[j] == FREE && a.cost(i, j) - u[i] - v[j] == 0) {
+                if let Some(j) = (0..n).find(|&j| p[j] == FREE && a.cost(i, j) as Pot - u[i] - v[j] == 0) {
                     p[j] = i;
                     row_of[i] = j;
                 }
@@ -259,7 +277,7 @@ pub fn solve_guided(a: &Assignment, u0: &[i64], score: Option<&[f64]>) -> Soluti
         }
         Some(score) => {
             assert_eq!(score.len(), n * n);
-            let mut tight: Vec<usize> = (0..n * n).filter(|&k| a.c[k] - u[k / n] - v[k % n] == 0).collect();
+            let mut tight: Vec<usize> = (0..n * n).filter(|&k| a.c[k] as Pot - u[k / n] - v[k % n] == 0).collect();
             tight.sort_by(|&x, &y| score[y].total_cmp(&score[x]).then(x.cmp(&y)));
             for k in tight {
                 let (i, j) = (k / n, k % n);
@@ -275,25 +293,26 @@ pub fn solve_guided(a: &Assignment, u0: &[i64], score: Option<&[f64]>) -> Soluti
     let mut scans = 0;
     let mut v_ext = v.clone();
     v_ext.push(0);
-    let mut minv = vec![i64::MAX; n + 1];
+    let mut minv = vec![Pot::MAX; n + 1];
     let mut used = vec![false; n + 1];
     let mut way = vec![n; n + 1];
     for &root in &free {
         p[n] = root;
+        v_ext[n] = 0;
         let mut j0 = n;
-        minv.fill(i64::MAX);
+        minv.fill(Pot::MAX);
         used.fill(false);
         loop {
             used[j0] = true;
             scans += 1;
             let i0 = p[j0];
-            let mut delta = i64::MAX;
+            let mut delta = Pot::MAX;
             let mut j1 = FREE;
             for j in 0..n {
                 if used[j] {
                     continue;
                 }
-                let cur = a.cost(i0, j) - u[i0] - v_ext[j];
+                let cur = a.cost(i0, j) as Pot - u[i0] - v_ext[j];
                 if cur < minv[j] {
                     minv[j] = cur;
                     way[j] = j0;
@@ -344,8 +363,8 @@ mod tests {
     use super::*;
     use crate::optcert::simplex;
 
-    fn brute_force(a: &Assignment) -> i64 {
-        fn go(a: &Assignment, i: usize, taken: &mut Vec<bool>, acc: i64, best: &mut i64) {
+    fn brute_force(a: &Assignment) -> Pot {
+        fn go(a: &Assignment, i: usize, taken: &mut Vec<bool>, acc: Pot, best: &mut Pot) {
             if i == a.n {
                 *best = (*best).min(acc);
                 return;
@@ -353,12 +372,12 @@ mod tests {
             for j in 0..a.n {
                 if !taken[j] {
                     taken[j] = true;
-                    go(a, i + 1, taken, acc + a.cost(i, j), best);
+                    go(a, i + 1, taken, acc + a.cost(i, j) as Pot, best);
                     taken[j] = false;
                 }
             }
         }
-        let mut best = i64::MAX;
+        let mut best = Pot::MAX;
         go(a, 0, &mut vec![false; a.n], 0, &mut best);
         best
     }
@@ -377,7 +396,7 @@ mod tests {
                     let s = solve(&a);
                     assert!(is_permutation(&s.perm), "n={n} fam={k} seed={seed}");
                     assert_eq!(s.cost, brute_force(&a), "n={n} fam={k} seed={seed}");
-                    assert_eq!(s.u.iter().sum::<i64>() + s.v.iter().sum::<i64>(), s.cost);
+                    assert_eq!(s.u.iter().sum::<Pot>() + s.v.iter().sum::<Pot>(), s.cost);
                 }
             }
         }
@@ -389,7 +408,7 @@ mod tests {
             let a = Assignment::generate(6, Family::Uniform { c_max: 1000 }, seed);
             let lp = a.to_lp();
             let r = simplex::solve(&lp, None, 10_000).unwrap();
-            assert_eq!(lp.objective(&r.certificate.x), q(solve(&a).cost), "seed={seed}");
+            assert_eq!(lp.objective(&r.certificate.x), qp(solve(&a).cost), "seed={seed}");
         }
     }
 
@@ -400,7 +419,7 @@ mod tests {
             let s = solve(&a);
             let lp = a.to_lp();
             let v = check_optimal(&lp, &certificate(a.n, &s.perm, &s.u, &s.v)).unwrap();
-            assert_eq!(v.primal, q(s.cost));
+            assert_eq!(v.primal, qp(s.cost));
         }
     }
 
@@ -408,7 +427,7 @@ mod tests {
     fn warm_start_from_optimal_duals_needs_no_dual_step() {
         let a = Assignment::generate(32, Family::Uniform { c_max: 1000 }, 9);
         let cold = solve(&a);
-        let warm = solve_from(&a, &cold.u);
+        let warm = solve_from(&a, &cold.u.iter().map(|&x| i64::try_from(x).unwrap()).collect::<Vec<_>>());
         assert_eq!(warm.cost, cold.cost);
         assert_eq!(warm.dual_steps, 0);
         // a far-off start still ends optimal
@@ -425,7 +444,7 @@ mod tests {
         let g = solve_guided(&a, &vec![0; a.n], Some(&score));
         assert_eq!(g.cost, cold.cost);
         assert!(is_permutation(&g.perm));
-        assert_eq!(g.u.iter().sum::<i64>() + g.v.iter().sum::<i64>(), g.cost);
+        assert_eq!(g.u.iter().sum::<Pot>() + g.v.iter().sum::<Pot>(), g.cost);
     }
 
     #[test]
@@ -457,7 +476,30 @@ mod tests {
         assert_eq!(Assignment::from_lp(&le), None);
     }
 
+    #[test]
+    fn warm_start_from_potentials_at_the_end_of_i64_still_returns_the_optimum() {
+        let a = Assignment::new(2, vec![16, 21, 11, 24]);
+        let s = solve_from(&a, &[-40, i64::MAX]);
+        assert_eq!((s.perm, s.cost), (vec![1, 0], 32));
+        assert_eq!(s.u.iter().sum::<Pot>() + s.v.iter().sum::<Pot>(), 32);
+    }
+
+    #[test]
+    fn cost_of_a_permutation_of_i64_max_costs_is_exact() {
+        let a = Assignment::new(2, vec![i64::MAX; 4]);
+        let s = solve(&a);
+        assert_eq!(s.cost, 2 * i64::MAX as Pot);
+        assert_eq!(check_optimal(&a.to_lp(), &certificate(2, &s.perm, &s.u, &s.v)).unwrap().primal, qp(2 * i64::MAX as Pot));
+    }
+
     // ---- negative tests: each certificate below is wrong in one named way ----
+
+    #[test]
+    fn rejects_a_dual_claim_whose_sum_leaves_i64() {
+        let a = Assignment::new(1, vec![0]);
+        let err = check_dual_claim(&a.to_lp(), &[i64::MAX as Pot], &[1]).unwrap_err();
+        assert_eq!(err, DualClaimError::BelowClaim { claimed: qp(1 << 63), bound: q(0) });
+    }
 
     /// Row 0 has two tight pairs at the optimal duals `u = v = 0`.
     fn two_tight() -> Assignment {
@@ -469,12 +511,12 @@ mod tests {
         let a = Assignment::generate(20, Family::Uniform { c_max: 1000 }, 4);
         let s = solve(&a);
         let lp = a.to_lp();
-        assert_eq!(check_dual_claim(&lp, &s.u, &s.v), Ok(q(s.cost)));
+        assert_eq!(check_dual_claim(&lp, &s.u, &s.v), Ok(qp(s.cost)));
         for i in [0, 7, 19] {
             let mut u = s.u.clone();
             u[i] += 1;
             let err = check_dual_claim(&lp, &u, &s.v).unwrap_err();
-            assert!(matches!(err, DualClaimError::BelowClaim { ref claimed, .. } if *claimed == q(s.cost + 1)), "{err:?}");
+            assert!(matches!(err, DualClaimError::BelowClaim { ref claimed, .. } if *claimed == qp(s.cost + 1)), "{err:?}");
         }
     }
 
@@ -505,7 +547,7 @@ mod tests {
             .unwrap();
         assert!(is_permutation(&worse));
         let err = check_optimal(&lp, &certificate(a.n, &worse, &s.u, &s.v)).unwrap_err();
-        assert_eq!(err, CertError::Gap { primal: q(a.perm_cost(&worse)), dual: q(s.cost) });
+        assert_eq!(err, CertError::Gap { primal: qp(a.perm_cost(&worse)), dual: qp(s.cost) });
     }
 
     #[test]
@@ -517,7 +559,9 @@ mod tests {
         p[1] = p[0];
         let err = check_optimal(&lp, &certificate(a.n, &p, &s.u, &s.v)).unwrap_err();
         let n = a.n;
-        assert!(matches!(err, CertError::RowViolated(k) if k == n + s.perm[1] || k == n + s.perm[0]), "{err:?}");
+        // column `perm[0]` now sums to 2 and column `perm[1]` to 0; the check scans rows in order,
+        // so it names whichever of the two column rows comes first
+        assert_eq!(err, CertError::RowViolated(n + s.perm[0].min(s.perm[1])));
     }
 
     #[test]

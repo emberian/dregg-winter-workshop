@@ -16,15 +16,22 @@ measurement certified the cold solver's optimum (asserted in the binary). `Assig
 recognizes an LP that is exactly an assignment program, for routing from `optcert::solver`.
 
 **Fixed-point design** (module doc of `sinkhorn.rs`). Integer costs and potentials in units of
-2^-24; per stage two public integers `Λ = round(β/ln2 · 2^20)` and `Inv = round(2^32 · ln2/β)`.
-Per entry: `d = c − g − m` (m = row minimum, so d ≥ 0 and one term is exactly 2^52),
-`t = (d·Λ) >> 32` (λd in units 2^-12), `term = EXP2[t mod 2^12] >> (t div 2^12)` (zero once the
+2^-24, potentials carried in i128; per stage two public integers `Λ = round(β/ln2 · 2^32)` and
+`Inv = round(2^64 / Λ)` (the reciprocal of the rounded Λ, so exponent and logarithm use the same
+λ). Per entry: `w = c − g` once, `m = min w` (so `d = w − m ≥ 0` and one term is exactly 2^52),
+`t = (d·Λ) >> 44` (λd in units 2^-12), `term = EXP2[t mod 2^12] >> (t div 2^12)` (zero once the
 shift reaches 52), `S = Σ term` in u64. Per row: `log2 S` = leading-bit position + `LOG2[next 12
 bits]`, `f = m − (L·Inv) >> 20`. The row-minimum stabilization is why the fixed kernel does not
 underflow (the probe's 60-bit `exp(−βc)` kernel did once β·c > 41.6); it costs a tropical
 mat-vec per half-iteration. The fixed potentials track the f64 ones to < 0.05 cost units once
-β ≥ 1 (test `fixed_point_potentials_track_the_f64_potentials`), and the iteration counts to an
-exact dual agree with f64 to ±2% on every instance below.
+β ≥ 1 (test `fixed_point_potentials_track_the_f64_potentials`).
+
+**Domains, refused rather than wrapped.** Both engines take costs `|c| ≤ 2^28` (so `c·2^24` is
+exact in f64 and i64); `Λ` must round into `[1, 2^40]` and fixed potentials stay below `2^80`;
+an f64 potential that is not finite or does not round into i64 is an error. Every one of these is
+a `SinkhornError` that `certify` returns, never a clamp. The exact solver carries potentials,
+reduced costs and sums in i128 for any i64 costs and warm-start potentials (the bound argument is
+in the module doc of `assignment.rs`), and claimed dual bounds are summed in exact rationals.
 
 **Protocol ideal per iteration** (row half + column half, n×n):
 
@@ -32,7 +39,7 @@ exact dual agree with f64 to ±2% on every instance below.
 |---|---|---|---|
 | exp (f64) / EXP2 lookup + secret shift (fixed) | 8 192 | 131 072 | 2n² |
 | comparisons (row/column minima) | 8 192 | 131 072 | 2n² |
-| subtractions | 16 384 | 262 144 | 4n² |
+| subtractions (`c − g` once per entry, then `− m`) | 16 384 | 262 144 | 4n² |
 | products by public β / Λ (+ truncation) | 8 192 | 131 072 | 2n² |
 | additions | 8 192 | 131 072 | 2n² |
 | logarithms (ln / leading bit + LOG2) | 128 | 512 | 2n |
@@ -342,11 +349,16 @@ recommend a). The Lean fixture holds `make_game(0, General, 3, 3)`, its exact we
 all 27 profiles (support 5, 22-bit weights), that μ with one profile dropped, and that μ with one
 unit moved onto a profile where a tight row's deviation pays. Its `#guard` lines carry the Rust
 verdicts. `lean_kat_matches_the_rust_fixture` renders the block and requires the Lean file to
-contain it verbatim. The file elaborates on hbox with every guard holding (0.24 s, 472 MB). An
-independent Python evaluation of the printed tables gives the same three verdicts.
+contain it verbatim, with the `#guard` verdicts taken from a reference evaluation that shares no
+arithmetic with `check_cce`. The module is in the `Dsig` library and imported from `Dsig.lean`,
+so `lake build Dsig` fails on a guard that does not hold. It elaborates with every guard holding
+(0.24 s, 472 MB). A separate Python evaluation of the printed tables gives the same verdicts. The
+file also holds a game whose penalty sum leaves 64 bits (two penalties of 2^63 − 1): payoffs are
+computed in `i128`, exact for every game `Polymatrix::new` accepts (n, m ≤ 2^16), so the Rust
+check is Lean's `Int` check there too.
 
-**Negative tests** (23 tests, `cargo test -p dsig-dark-coord --lib optcert::cce`, all pass on hbox
-at 1542ae1). Each one rejects a specific mutation:
+**Negative tests** (23 tests, `cargo test -p dsig-dark-coord --lib optcert::cce`, all pass on a shared build
+box). Each one rejects a specific mutation:
 - `check_cce_rejects_mu_with_one_profile_dropped`
 - `check_cce_rejects_one_unit_moved_onto_a_profile_where_a_deviation_pays`
 - `check_cce_rejects_zero_total_weights`: every row reads 0 ≤ 0, so only the total rejects it.
@@ -366,8 +378,11 @@ action, the echo of that action. It carries nothing else of the draw. Public: n,
 equilibrium kind and the fact that μ passed. s_i is correlated with s_{−i} under μ; that leak is
 inherent to any correlated recommendation.
 
-**Measurement** (`optcert_cce -- 4 64 512`, bb2-aux at 3b01d1d, seeds 0–3; the box was under load
-13–21, so times are indicative only, and the isolated `--timing` run is queued). Every weighting the
+**Measurement** (`optcert_cce -- 4 64 512` at 3b01d1d, seeds 0–3, on a shared build box under load
+13–21, so times are indicative only; the run on a quiet timing box is queued). Since then Hedge
+samples from integer weights (exact for its quantized strategy, so the pools differ slightly) and
+a positive margin on a row that is zero over the pool is refused instead of dropped (no measured
+case had such a row). Every weighting the
 pipeline produced passed the exact check.
 
 | size, kind | T | feasible over pool | exact vertex: support, μ denominator bits, slack bits | δ = 1/2 simplex route: k, slack bits, welfare loss | PDHG route: iterations, k, loss |
