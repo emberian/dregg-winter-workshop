@@ -516,4 +516,27 @@ mod tests {
             assert_eq!(o, want);
         }
     }
+
+    /// Dealer-free truncation masks must be uniform mod `p`: with the rejection every mask is below `p - 1`; without
+    /// it (the 5c0efdc construction) masks at or above `p - 1` occur at rate `2^-7`, which skews `x + u mod p`.
+    #[test]
+    fn dealer_free_masks_at_or_above_p_minus_one_are_rejected() {
+        const N: usize = 2048;
+        let mut over = Vec::new();
+        for reject in [true, false] {
+            let per = run3(if reject { "mask-rej" } else { "mask-raw" }, move |p| {
+                p.no_mask_reject = !reject;
+                let b = p.df_mask_bits(0, N);
+                reveal(p, &b, 0)
+            });
+            let opened: Vec<Vec<u64>> = per.into_iter().filter_map(|r| r.expect("honest run")).collect();
+            assert_eq!(opened[0], opened[1]);
+            assert!(opened[0].iter().all(|&v| v <= 1));
+            let us: Vec<u64> = opened[0].chunks_exact(61).map(|ch| ch.iter().enumerate().fold(0u64, |a, (i, &v)| a | (v << i))).collect();
+            assert_eq!(us.len(), N);
+            over.push(us.iter().filter(|&&u| u >= P61 - 1).count());
+        }
+        assert_eq!(over[0], 0, "a mask at or above p - 1 was kept");
+        assert!(over[1] > 0, "without the rejection no mask reached p - 1 in {N} draws");
+    }
 }
