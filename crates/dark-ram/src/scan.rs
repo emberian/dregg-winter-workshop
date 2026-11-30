@@ -753,7 +753,12 @@ mod tests {
         let r = ram.add_batch(&mut ctx, &mut chans[0], &[RssWord::default()], &[RssVec::zeros(1)], &[preps[0].clone()]);
         assert_eq!(r, Err(RamError::PrepMismatch("read-only preprocessing for a modifying access")));
         assert_eq!(ctx.stats.sent_msgs, 0);
-        // Preprocessing for another access number is refused too.
+        // The refusal ended this party's session.
+        assert!(ram.is_poisoned());
+        let again = ram.add_batch(&mut ctx, &mut chans[0], &[RssWord::default()], &[RssVec::zeros(1)], &[preps[0].clone()]);
+        assert_eq!(again, Err(RamError::Aborted));
+        // Preprocessing for another access number is refused too (fresh party).
+        let mut ram = DpfRam::new(RssMem::zeros(0, 6, 1), ScanConfig::default());
         let other = d.deal(5, 6, 1, AccessKind::Modify);
         let r = ram.add_batch(&mut ctx, &mut chans[0], &[RssWord::default()], &[RssVec::zeros(1)], &[other[0].clone()]);
         assert_eq!(r, Err(RamError::PrepMismatch("access number")));
