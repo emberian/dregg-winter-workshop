@@ -44,18 +44,18 @@ fn main() {
                 for arith in [Arith::F64, Arith::Fixed] {
                     for (growth, kappa) in schedules {
                         let s = Schedule::for_instance(n, a.c_max(), growth, kappa);
-                        let costs = scaled_costs(&a, None);
+                        let costs = scaled_costs(&a, None).expect("instance in the engine domain");
                         let mut e = engine(arith, n, &costs);
-                        let hit = iterations_to_exact_dual(&a, e.as_mut(), &s, opt, CAP);
+                        let hit = iterations_to_exact_dual(&a, e.as_mut(), &s, opt, CAP).expect("engine stayed in its domain");
                         // time exactly the iterations that were needed (or the cap), without the
                         // per-iteration oracle comparison
                         let iters = hit.unwrap_or(CAP);
                         let mut e = engine(arith, n, &costs);
                         let t = Instant::now();
                         for k in 0..iters {
-                            e.step(s.beta(k));
+                            e.step(s.beta(k)).expect("engine stayed in its domain");
                         }
-                        let u = e.rounded_u();
+                        let u = e.rounded_u().expect("potentials round into i64");
                         let wall = ms(t.elapsed());
                         std::hint::black_box(u);
                         println!(
