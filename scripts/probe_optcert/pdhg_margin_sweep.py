@@ -8,6 +8,9 @@ import pdhg_dcopf as P
 
 def run(seed):
     net = P.make_network(seed)
+    if P.ptdf_lp(net, net['d'] * 1.10, np.where(np.arange(12) < 2, 0.0, net['gmax']), check=False) is None:
+        print(json.dumps(dict(seed=seed, skipped='stepped case infeasible')), flush=True)
+        return
     bd, bg = net['d'], net['gmax'].copy()
     sd = bd * 1.10; sg = bg.copy(); sg[:2] = 0.0
     _, os_ = P.ptdf_lp(net, sd, sg)
@@ -20,6 +23,9 @@ def run(seed):
             out[f'm{margin}'] = 'base infeasible'; continue
         yw = np.concatenate([rb.eqlin.marginals, -rb.ineqlin.marginals])
         A, q, c, lo, hi, neq = P.build_lp_ptdf(net, sd, sg, margin)
+        # the certificate bounds the TRUE problem: any y >= 0 is a valid dual for the margin-0 LP,
+        # whose right-hand side differs only in the line rows
+        _, q_true, _, _, _, _ = P.build_lp_ptdf(net, sd, sg, 0.0)
         for start in ('warm', 'cold'):
             x0 = np.clip(rb.x, lo, hi) if start == 'warm' else lo.copy()
             y0 = yw if start == 'warm' else np.zeros_like(q)
@@ -29,7 +35,7 @@ def run(seed):
                     for restart in (0, 1):
                         def mon(t, x, y):
                             g2, over, ok = P.certify(net, sd, sg, x, None, os_)
-                            lb = P.dual_bound(A, q, c, lo, hi, neq, y)
+                            lb = P.dual_bound(A, q_true, c, lo, hi, neq, y)
                             return over <= 0 and ok and (net['cost'] @ g2 - lb) <= 0.005 * abs(os_)
                         it = P.pdhg(A, q, c, lo, hi, neq, x0, y0, 3000, bits, w, restart, mon, ycap)
                         if it is not None and (best is None or it < best[0]):
