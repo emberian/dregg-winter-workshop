@@ -60,6 +60,7 @@ import Dsig.Hypergraph.Artifacts
 import Dsig.Datalog.StratifiedCalm
 import Dsig.Datalog.SccStratification
 import Dsig.Datalog.Positive
+import Dsig.Datalog.Stratified
 import Dsig.Policy.SurfaceRoundtrip
 import Dsig.Policy.PolicyCompilerPass
 import Dsig.Policy.StatefulGuardrail
@@ -100,6 +101,9 @@ import Dsig.Emit.CertDescriptorsSound
 import Dsig.Emit.NfaSpec
 import Dsig.Emit.DatalogDescriptor
 import Dsig.Emit.DatalogSound
+import Dsig.Emit.StratDescriptor
+import Dsig.Emit.StratSound
+import Dsig.Emit.StratTeeth
 import Dsig.Emit.CertLpDescriptors
 import Dsig.Emit.FarkasSound
 import Dsig.Emit.FarkasSpec
