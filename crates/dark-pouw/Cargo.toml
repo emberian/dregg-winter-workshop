@@ -89,10 +89,6 @@ name = "dark_attention_3proc"
 path = "src/bin/dark_attention_3proc.rs"
 
 [[bin]]
-name = "qwen35_dark_3proc"
-path = "src/bin/qwen35_dark_3proc.rs"
-
-[[bin]]
 name = "attention_falsifiers"
 path = "src/bin/attention_falsifiers.rs"
 
