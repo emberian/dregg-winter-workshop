@@ -1,0 +1,467 @@
+//! AND constraints with XOR operands over `GF(2)`, checked on the `dsig-spine` bit table.
+//!
+//! A circuit is the text `panzk-xorand-emit` prints from Lean (`PanZk.Zkvm.XorAnd`): `inputs`
+//! input wires, then rows, row `k` defining wire `out_k = inputs + k` by
+//!
+//! ```text
+//! w(out_k) = A_k(w) B_k(w) + C_k(w)
+//! ```
+//!
+//! for XOR forms `A_k, B_k, C_k` (a constant bit plus wires). `Sat` in Lean is "every row holds";
+//! `sha256_xorand_sound` says what it means for the SHA-256 circuit. Every committed value is a
+//! bit and every XOR, rotation, shift and copy is a form, so no range check, no bridge and no
+//! copy constraint is needed: this is R1CS over `GF(2)` in the shape of BinarySpartan (ePrint
+//! 2026/1656) and of Binius64's AND constraints.
+//!
+//! **The coprocessor** [`XorAndCo`], on one segment holding wire `i` at segment index `i`:
+//!
+//! 1. *Outer zero-check.* With `a_k = A_k(w)`, `b_k = B_k(w)`, `c_k = C_k(w) + w(out_k)` (bits)
+//!    and `tau` drawn after the commitment, `sum_k eq(tau, k) (a_k b_k + c_k) = 0`. A failing row
+//!    survives `tau` with probability at most `mu / |E|` (`mu` row variables); the degree-3
+//!    sumcheck adds `3 mu / |E|`. It ends at a point `rho` with claimed values `a~(rho)`,
+//!    `b~(rho)`, `c~(rho)`.
+//! 2. *Inner sumcheck.* The three are linear in the committed bits `m`:
+//!    `a~(rho) = sum_k eq(rho, k) a^0_k + sum_x [sum_k eq(rho, k) [x in A_k]] m(x)`, and so on.
+//!    With `gamma` drawn after the three values, one degree-2 sumcheck over the segment proves
+//!    `a~(rho) + gamma b~(rho) + gamma^2 c~(rho) + K = sum_x W(x) m(x)`, with
+//!    `W(x) = sum_k eq(rho, k) ([x in A_k] + gamma [x in B_k] + gamma^2 ([x in C_k] + [x = out_k]))`
+//!    and `K` the constants' part. A false value survives `gamma` with probability at most
+//!    `2 / |E|`; the sumcheck adds `2 s / |E|` (`s` segment variables). The verifier evaluates
+//!    `W~(rho')` from the public rows: one table lookup per wire occurrence and three
+//!    multiplications per row. The result is one claim `m~(rho') = v` on the segment.
+//!
+//! A wire listed twice in one form cancels, in the bit (`x + x = 0`) and in `W` alike.
+//!
+//! Not proved in Lean: the two sumchecks and the rearrangement of step 2 (argued here); the same
+//! gap as the spine's gate and wiring coprocessors. Zero knowledge: none (a plain spine run).
+
+use dsig_binfield::poly::{eq_eval, eq_table};
+use dsig_binfield::{BinExt, BinTranscript};
+use dsig_field::rng::XofRng;
+use dsig_field::sumcheck::{prove_multivariate_with, transcript_channel, verify_rounds};
+use dsig_spine::{Bits, Claim, CoProver, CoVerifier, Layout, SegId};
+
+const LABEL: &[u8] = b"panzk-xorand";
+const LABEL_OUTER: &[u8] = b"panzk-xorand/outer";
+const LABEL_FINALS: &[u8] = b"panzk-xorand/finals";
+const LABEL_INNER: &[u8] = b"panzk-xorand/inner";
+const LABEL_VALUE: &[u8] = b"panzk-xorand/value";
+
+/// The SHA-256 compression, `PanZk.Zkvm.Sha256XorAnd.shaCircuit` as printed by
+/// `panzk-xorand-emit sha256`.
+pub const SHA256: &str = include_str!("../artifacts/sha256.xorand");
+
+/// An XOR form: a constant bit plus wires (a wire listed twice cancels).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Lin {
+    pub c: bool,
+    pub ws: Vec<u32>,
+}
+
+impl Lin {
+    pub fn eval(&self, w: &[bool]) -> bool {
+        self.ws.iter().fold(self.c, |acc, &i| acc ^ w[i as usize])
+    }
+}
+
+/// `w(out) = A(w) B(w) + C(w)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Row {
+    pub out: u32,
+    pub a: Lin,
+    pub b: Lin,
+    pub c: Lin,
+}
+
+impl Row {
+    pub fn holds(&self, w: &[bool]) -> bool {
+        w[self.out as usize] == ((self.a.eval(w) & self.b.eval(w)) ^ self.c.eval(w))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum XorAndError {
+    /// The circuit text is malformed at line `line`.
+    Parse { line: usize, what: &'static str },
+    /// Row `row` does not define wire `inputs + row`, or reads a wire at or above it.
+    Shape { row: usize },
+    /// The segment is missing or has the wrong number of variables.
+    Segment,
+    /// The proof has the wrong number of rounds or round values.
+    ProofShape,
+    /// The outer sumcheck's final value is not `eq(tau, rho) (a b + c)` at the claimed values.
+    Outer,
+    /// The inner sumcheck's final value is not `W~(rho') m~(rho')`.
+    Inner,
+}
+
+/// A parsed circuit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Circuit {
+    inputs: usize,
+    rows: Vec<Row>,
+    outputs: Vec<Lin>,
+    digest: Vec<u8>,
+}
+
+fn parse_lin(s: &str, line: usize) -> Result<Lin, XorAndError> {
+    let err = |what| XorAndError::Parse { line, what };
+    let mut it = s.split_whitespace();
+    let c = match it.next() {
+        Some("0") => false,
+        Some("1") => true,
+        _ => return Err(err("form constant")),
+    };
+    let ws = it.map(|t| t.parse::<u32>().map_err(|_| err("wire"))).collect::<Result<_, _>>()?;
+    Ok(Lin { c, ws })
+}
+
+impl Circuit {
+    /// Parse `xorand inputs I rows R outputs O`, `R` lines `OUT | A | B | C`, `O` lines of forms.
+    /// Row `k` must define wire `I + k` and read only wires below it; an output form may read
+    /// any wire.
+    pub fn parse(text: &str) -> Result<Self, XorAndError> {
+        let err = |line, what| XorAndError::Parse { line, what };
+        let mut lines = text.lines();
+        let header: Vec<&str> = lines.next().ok_or(err(0, "empty"))?.split_whitespace().collect();
+        let num = |s: &str| s.parse::<usize>().map_err(|_| err(0, "number"));
+        let (inputs, n, o) = match header.as_slice() {
+            ["xorand", "inputs", i, "rows", r, "outputs", o] => (num(i)?, num(r)?, num(o)?),
+            _ => return Err(err(0, "header")),
+        };
+        if inputs.checked_add(n).is_none_or(|w| w > 1 << 30) {
+            return Err(err(0, "counts"));
+        }
+        let mut rows = Vec::with_capacity(n);
+        for k in 0..n {
+            let l = k + 1;
+            let parts: Vec<&str> = lines.next().ok_or(err(l, "missing row"))?.split('|').collect();
+            let [out, a, b, c] = parts.as_slice() else { return Err(err(l, "four fields")) };
+            let out = out.trim().parse::<u32>().map_err(|_| err(l, "out"))?;
+            let row = Row { out, a: parse_lin(a, l)?, b: parse_lin(b, l)?, c: parse_lin(c, l)? };
+            let me = inputs + k;
+            let below = |f: &Lin| f.ws.iter().all(|&i| (i as usize) < me);
+            if out as usize != me || !below(&row.a) || !below(&row.b) || !below(&row.c) {
+                return Err(XorAndError::Shape { row: k });
+            }
+            rows.push(row);
+        }
+        let mut outputs = Vec::with_capacity(o);
+        for j in 0..o {
+            let l = n + 1 + j;
+            let f = parse_lin(lines.next().ok_or(err(l, "missing output"))?, l)?;
+            if f.ws.iter().any(|&i| i as usize >= inputs + n) {
+                return Err(err(l, "output wire"));
+            }
+            outputs.push(f);
+        }
+        if lines.any(|l| !l.trim().is_empty()) {
+            return Err(err(n + o + 1, "trailing lines"));
+        }
+        let mut digest = vec![0u8; 32];
+        dsig_field::keccak::turboshake256(text.as_bytes(), dsig_field::keccak::DOMAIN_GATE_TABLE, &mut digest);
+        Ok(Self { inputs, rows, outputs, digest })
+    }
+
+    pub fn inputs(&self) -> usize {
+        self.inputs
+    }
+
+    pub fn rows(&self) -> &[Row] {
+        &self.rows
+    }
+
+    pub fn outputs(&self) -> &[Lin] {
+        &self.outputs
+    }
+
+    /// Committed wires: the inputs and one per row.
+    pub fn wires(&self) -> usize {
+        self.inputs + self.rows.len()
+    }
+
+    /// Row variables of the outer zero-check.
+    pub fn row_vars(&self) -> usize {
+        self.rows.len().max(1).next_power_of_two().trailing_zeros() as usize
+    }
+
+    /// Variables of the segment that holds the wires.
+    pub fn segment_vars(&self) -> usize {
+        self.wires().next_power_of_two().trailing_zeros() as usize
+    }
+
+    /// The wire an output form names, if it is a single wire with constant `0`.
+    pub fn output_wire(&self, j: usize) -> Option<usize> {
+        match self.outputs[j] {
+            Lin { c: false, ref ws } if ws.len() == 1 => Some(ws[0] as usize),
+            _ => None,
+        }
+    }
+
+    /// Every wire on the inputs `pin`, each row evaluated from the wires below it. This is the
+    /// honest assignment, and `Row::holds` on every row.
+    pub fn eval(&self, pin: &[bool]) -> Vec<bool> {
+        assert_eq!(pin.len(), self.inputs, "one bit per input wire");
+        let mut w = pin.to_vec();
+        w.reserve(self.rows.len());
+        for r in &self.rows {
+            let v = (r.a.eval(&w) & r.b.eval(&w)) ^ r.c.eval(&w);
+            w.push(v);
+        }
+        w
+    }
+
+    /// Whether `w` satisfies every row (Lean `Sat`).
+    pub fn sat(&self, w: &[bool]) -> bool {
+        self.rows.iter().all(|r| r.holds(w))
+    }
+
+    /// The output forms on `w`.
+    pub fn output_bits(&self, w: &[bool]) -> Vec<bool> {
+        self.outputs.iter().map(|f| f.eval(w)).collect()
+    }
+}
+
+/// The input wires of [`SHA256`]: `H_in` word `i` bit `j` at `32 i + j`, then block word `i`
+/// (big-endian, FIPS 180-4 §5.2.1) bit `j` at `256 + 32 i + j`; bit `j` is the coefficient of
+/// `2^j`.
+pub fn sha256_inputs(h_in: &[u32; 8], block: &[u8; 64]) -> Vec<bool> {
+    let words = h_in.iter().copied().chain(block.chunks_exact(4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]])));
+    words.flat_map(|x| (0..32).map(move |j| (x >> j) & 1 == 1)).collect()
+}
+
+/// The eight words of `H_out` from the 256 output bits of [`SHA256`].
+pub fn sha256_output_words(bits: &[bool]) -> [u32; 8] {
+    assert_eq!(bits.len(), 256, "256 output bits");
+    core::array::from_fn(|i| (0..32).fold(0u32, |acc, j| acc | ((bits[32 * i + j] as u32) << j)))
+}
+
+/// Which of the verifier's two final checks to skip. Only teeth use anything but `None`: each
+/// variant is a verifier with exactly one check removed, to show that check is what rejects.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Skip {
+    None,
+    Outer,
+    Inner,
+}
+
+/// The circuit on one segment of the spine: wire `i` at segment index `i`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct XorAndCo<'a> {
+    pub circuit: &'a Circuit,
+    pub seg: SegId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct XorAndProof {
+    pub outer: Vec<Vec<BinExt>>,
+    /// `a~(rho), b~(rho), c~(rho)`.
+    pub finals: [BinExt; 3],
+    pub inner: Vec<Vec<BinExt>>,
+    /// `m~(rho')` on the segment.
+    pub value: BinExt,
+}
+
+impl XorAndProof {
+    pub fn byte_len(&self) -> usize {
+        let n: usize = self.outer.iter().chain(&self.inner).map(Vec::len).sum();
+        dsig_binfield::BIN_EXT_BYTES * (n + 4)
+    }
+}
+
+impl<'a> XorAndCo<'a> {
+    /// The coprocessor on the segment `name`, which must have [`Circuit::segment_vars`] variables.
+    pub fn new(layout: &Layout, name: &str, circuit: &'a Circuit) -> Result<Self, XorAndError> {
+        match layout.id(name) {
+            Some(seg) if layout.segment(seg).vars == circuit.segment_vars() => Ok(Self { circuit, seg }),
+            _ => Err(XorAndError::Segment),
+        }
+    }
+
+    /// Table position of wire `i`.
+    pub fn position(&self, layout: &Layout, i: usize) -> usize {
+        assert!(i < self.circuit.wires(), "a wire of the circuit");
+        layout.position(self.seg, i)
+    }
+
+    /// Write the wires `w` into `words` (the whole table); the segment past the wires is zero.
+    pub fn fill(&self, layout: &Layout, w: &[bool], words: &mut [u64]) {
+        assert_eq!(w.len(), self.circuit.wires(), "one value per wire");
+        for i in 0..1usize << self.circuit.segment_vars() {
+            let p = layout.position(self.seg, i);
+            let b = w.get(i).copied().unwrap_or(false);
+            words[p / 64] = (words[p / 64] & !(1 << (p % 64))) | ((b as u64) << (p % 64));
+        }
+    }
+
+    fn bind(&self, layout: &Layout, t: &mut BinTranscript) -> Result<Vec<BinExt>, XorAndError> {
+        if layout.segment(self.seg).vars != self.circuit.segment_vars() {
+            return Err(XorAndError::Segment);
+        }
+        t.absorb(LABEL, &self.circuit.digest);
+        t.absorb(LABEL, &(self.seg.0 as u64).to_le_bytes());
+        Ok(t.challenge_exts(self.circuit.row_vars()))
+    }
+
+    /// `K = sum_k eq(rho, k) (a^0_k + gamma b^0_k + gamma^2 c^0_k)` and the weights `W` on the
+    /// segment, from `e = eq(rho, .)`.
+    fn weights(&self, e: &[BinExt], gamma: BinExt) -> (BinExt, Vec<BinExt>) {
+        let g2 = gamma * gamma;
+        let mut k = BinExt::ZERO;
+        let (mut wa, mut wb, mut wc) = {
+            let n = 1usize << self.circuit.segment_vars();
+            (vec![BinExt::ZERO; n], vec![BinExt::ZERO; n], vec![BinExt::ZERO; n])
+        };
+        for (r, &ek) in self.circuit.rows.iter().zip(e) {
+            let (ca, cb, cc) = (r.a.c, r.b.c, r.c.c);
+            if ca {
+                k += ek;
+            }
+            if cb {
+                k += gamma * ek;
+            }
+            if cc {
+                k += g2 * ek;
+            }
+            r.a.ws.iter().for_each(|&i| wa[i as usize] += ek);
+            r.b.ws.iter().for_each(|&i| wb[i as usize] += ek);
+            r.c.ws.iter().for_each(|&i| wc[i as usize] += ek);
+            wc[r.out as usize] += ek;
+        }
+        let w = wa.iter().zip(&wb).zip(&wc).map(|((&a, &b), &c)| a + gamma * b + g2 * c).collect();
+        (k, w)
+    }
+
+    /// `W~(rho')`, from `e = eq(rho, .)` and `f = eq(rho', .)`: per row, the sums of `f` over
+    /// each form, weighted by `e_k`, `gamma e_k`, `gamma^2 e_k`.
+    fn weight_eval(&self, e: &[BinExt], f: &[BinExt], gamma: BinExt) -> BinExt {
+        let sum = |l: &Lin| l.ws.iter().fold(BinExt::ZERO, |acc, &i| acc + f[i as usize]);
+        let (mut sa, mut sb, mut sc) = (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO);
+        for (r, &ek) in self.circuit.rows.iter().zip(e) {
+            sa += ek * sum(&r.a);
+            sb += ek * sum(&r.b);
+            sc += ek * (sum(&r.c) + f[r.out as usize]);
+        }
+        sa + gamma * (sb + gamma * sc)
+    }
+}
+
+fn ext(b: bool) -> BinExt {
+    BinExt::from_bit(b)
+}
+
+impl CoProver for XorAndCo<'_> {
+    type Proof = XorAndProof;
+    type Error = XorAndError;
+
+    /// Proves the rows for the wires the table holds; on wires that violate a row the result is
+    /// a proof the verifier rejects.
+    fn prove(&self, table: &Bits<'_>, _rng: &mut XofRng, t: &mut BinTranscript) -> Result<(XorAndProof, Vec<Claim>), XorAndError> {
+        let tau = self.bind(table.layout, t)?;
+        let c = self.circuit;
+        let seg = 1usize << c.segment_vars();
+        let m: Vec<bool> = (0..seg).map(|i| table.bit(table.layout.position(self.seg, i))).collect();
+        let size = 1usize << c.row_vars();
+        let (mut a, mut b, mut cc) = (vec![false; size], vec![false; size], vec![false; size]);
+        for (k, r) in c.rows.iter().enumerate() {
+            a[k] = r.a.eval(&m);
+            b[k] = r.b.eval(&m);
+            cc[k] = r.c.eval(&m) ^ m[r.out as usize];
+        }
+        self.prove_vectors(table, &m, [a, b, cc], tau, t)
+    }
+}
+
+impl XorAndCo<'_> {
+    /// The prover from the row vectors `a, b, c` it claims, on the table bits `m` of the segment.
+    /// The honest prover passes the vectors the table determines. A teeth-only entry point:
+    /// passing other vectors is a prover that lies in the outer zero-check.
+    #[doc(hidden)]
+    pub fn prove_vectors(
+        &self,
+        table: &Bits<'_>,
+        m: &[bool],
+        [a, b, cc]: [Vec<bool>; 3],
+        tau: Vec<BinExt>,
+        t: &mut BinTranscript,
+    ) -> Result<(XorAndProof, Vec<Claim>), XorAndError> {
+        let c = self.circuit;
+        let lift = |v: Vec<bool>| v.into_iter().map(ext).collect::<Vec<_>>();
+        let (a, b, cc) = (lift(a), lift(b), lift(cc));
+        let mut outer = Vec::with_capacity(c.row_vars());
+        let (rho, fin) = prove_multivariate_with(
+            vec![eq_table(&tau), a, b, cc],
+            3,
+            |v: &[BinExt]| v[0] * (v[1] * v[2] + v[3]),
+            transcript_channel(t.inner_mut(), LABEL_OUTER, &mut outer),
+        );
+        let finals = [fin[1], fin[2], fin[3]];
+        t.absorb_ext(LABEL_FINALS, &finals);
+        let gamma = t.challenge_ext();
+        let (_, w) = self.weights(&eq_table(&rho), gamma);
+        let mut inner = Vec::with_capacity(c.segment_vars());
+        let (rho2, fin2) = prove_multivariate_with(
+            vec![w, m.iter().map(|&x| ext(x)).collect()],
+            2,
+            |v: &[BinExt]| v[0] * v[1],
+            transcript_channel(t.inner_mut(), LABEL_INNER, &mut inner),
+        );
+        let value = fin2[1];
+        t.absorb_ext(LABEL_VALUE, &[value]);
+        let claim = (table.layout.lift(self.seg, &rho2), value);
+        Ok((XorAndProof { outer, finals, inner, value }, vec![claim]))
+    }
+
+    /// Draw `tau` as [`CoProver::prove`] does; for teeth that call [`Self::prove_vectors`].
+    #[doc(hidden)]
+    pub fn bind_prover(&self, layout: &Layout, t: &mut BinTranscript) -> Result<Vec<BinExt>, XorAndError> {
+        self.bind(layout, t)
+    }
+
+    /// [`CoVerifier::verify`] with the checks of `skip` removed (teeth only).
+    #[doc(hidden)]
+    pub fn verify_skipping(&self, layout: &Layout, proof: &XorAndProof, t: &mut BinTranscript, skip: Skip) -> Result<Vec<Claim>, XorAndError> {
+        let tau = self.bind(layout, t)?;
+        let c = self.circuit;
+        let (rho, reduced) =
+            verify_rounds(t.inner_mut(), LABEL_OUTER, BinExt::ZERO, &proof.outer, c.row_vars(), 3).ok_or(XorAndError::ProofShape)?;
+        let [va, vb, vc] = proof.finals;
+        if skip != Skip::Outer && reduced != eq_eval(&tau, &rho) * (va * vb + vc) {
+            return Err(XorAndError::Outer);
+        }
+        t.absorb_ext(LABEL_FINALS, &proof.finals);
+        let gamma = t.challenge_ext();
+        let e = eq_table(&rho);
+        let k = c.rows.iter().zip(&e).fold(BinExt::ZERO, |acc, (r, &ek)| {
+            let mut s = BinExt::ZERO;
+            if r.a.c {
+                s += BinExt::ONE;
+            }
+            if r.b.c {
+                s += gamma;
+            }
+            if r.c.c {
+                s += gamma * gamma;
+            }
+            acc + ek * s
+        });
+        let target = va + gamma * (vb + gamma * vc) + k;
+        let (rho2, reduced2) = verify_rounds(t.inner_mut(), LABEL_INNER, target, &proof.inner, c.segment_vars(), 2)
+            .ok_or(XorAndError::ProofShape)?;
+        t.absorb_ext(LABEL_VALUE, &[proof.value]);
+        if skip != Skip::Inner && reduced2 != self.weight_eval(&e, &eq_table(&rho2), gamma) * proof.value {
+            return Err(XorAndError::Inner);
+        }
+        Ok(vec![(layout.lift(self.seg, &rho2), proof.value)])
+    }
+}
+
+impl CoVerifier for XorAndCo<'_> {
+    type Proof = XorAndProof;
+    type Error = XorAndError;
+
+    fn verify(&self, layout: &Layout, proof: &XorAndProof, t: &mut BinTranscript) -> Result<Vec<Claim>, XorAndError> {
+        self.verify_skipping(layout, proof, t, Skip::None)
+    }
+}
