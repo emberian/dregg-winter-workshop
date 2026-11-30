@@ -84,6 +84,7 @@ const AUTHORING_ALLOWLIST: &[(&str, &[&str], &str)] = &[
     ("dsig-hypergraph/src/chained_training.rs", &["chain_step"], "pinned lookup of the Lean-emitted training step and chain link"),
     ("dsig-hypergraph/src/open_hypergraph/loader.rs", &["bench_circuit", "bench_circuits", "bench_optics", "chain_links", "hypergraph_of", "link_of", "load_pinned_bundle", "load_pinned_links", "load_pinned_optics", "load_pinned_steps", "model_circuit", "model_circuits", "model_optics", "op_of", "optic_of", "optic_of_entry", "pinned_circuit", "step_of", "test_circuit", "test_circuits", "test_optic", "test_optics", "training_steps"], "pinned loader of Lean-emitted hypergraphs, optics, training steps and chain links: builds values only from the pinned bytes"),
     ("dsig-hypergraph/src/reverse_ad_grad.rs", &["hypergraph", "training_step"], "pinned lookups of the Lean-emitted LoRA circuit and training step"),
+    ("dsig-hypergraph/tests/chained_training.rs", &["setup"], "test helper: the pinned lookup of the Lean-emitted chain step"),
     ("dsig-keccak-gkr/src/layers.rs", &["ChiGate"], "fixed FIPS 202 Keccak-f[1600] round layers of the GKR coprocessor"),
     ("dsig-piop/src/logup.rs", &["layer_sum", "verify"], "fixed fractional-sum layer (p0 q1 + p1 q0, q0 q1) of the generic LogUp GKR argument"),
     ("dsig-piop/src/protocol.rs", &["gate_combination"], "descriptor interpreter: batches descriptor gates, authors none"),
@@ -119,11 +120,9 @@ const OPEN_MOVES: &[(&str, usize, &str)] = &[
     ("dsig-hypergraph/src/catena_lowering.rs", 52, "M9: Catena lowering gadgets"),
     ("dsig-hypergraph/src/cospan_hexpr.rs", 12, "M10: hexpr front end"),
     ("dsig-hypergraph/src/open_hypergraph.rs", 72, "M7: hypergraph circuit IR and builder"),
-    ("dsig-hypergraph/src/optic_adjoint.rs", 1, "M16: the unit-test circuit of the_layer_check_stops_a_shifted_layer_claim"),
     ("dsig-hypergraph/src/pancake_catena_weld.rs", 186, "M11: Pancake/RVSDG region lowering"),
     ("dsig-hypergraph/src/slotted_egraph.rs", 5, "M15: e-graph extraction to a circuit"),
-    ("dsig-hypergraph/tests/chained_training.rs", 1, "M16: test circuits"),
-    ("dsig-hypergraph/tests/open_hypergraph.rs", 23, "M16: test circuits"),
+    ("dsig-hypergraph/tests/open_hypergraph.rs", 14, "M7: tests of the IR's own operations (identity, swap, singleton, op patterns of specialized graphs)"),
 ];
 
 /// Rules about authoring relations. Only these are covered by [`AUTHORING_ALLOWLIST`],

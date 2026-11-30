@@ -845,7 +845,6 @@ pub fn verify_optic_adjoint_zk(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::open_hypergraph::Builder;
     use dsig_field::rng::SplitMix64;
 
     /// An adaptive cheater: it claims `outputs + e_0`, and at the top bilinear layer announces
@@ -904,15 +903,8 @@ mod tests {
 
     #[test]
     fn the_layer_check_stops_a_shifted_layer_claim() {
-        let mut b = Builder::new();
-        let x: Vec<WireId> = (0..4).map(|_| b.input(Sort::Field)).collect();
-        let p = b.mul(x[0], x[1]);
-        let q = b.mul(x[2], x[3]);
-        let r = b.mul(p, q);
-        let s = b.add(r, x[0]);
-        b.output(s);
-        b.output(p);
-        let hg = b.finish();
+        // `(x0 x1)(x2 x3) + x0` and `x0 x1`.
+        let hg = crate::test_circuit("open_layer_cheat").unwrap();
         let mut rng = SplitMix64::new(4);
         let inputs: Vec<Fp> = (0..4).map(|_| rng.fp()).collect();
         let (outputs, proof) = cheat(&hg, &inputs);

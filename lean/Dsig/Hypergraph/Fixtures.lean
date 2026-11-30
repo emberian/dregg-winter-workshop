@@ -309,6 +309,79 @@ def opticIndexNet : Net :=
     let y ← Bld.edge .mul [] [t.headD 0, x]
     Bld.output (y.headD 0))).1
 
+/-! ### The hand-written circuits of `tests/open_hypergraph.rs` and `optic_adjoint.rs` -/
+
+/-- `compose_is_a_pushout_on_wires`: the copy `x ↦ (x, x)`, its input listed twice as output. -/
+def openCopyNet : Net :=
+  (runBld 0 (do
+    let x ← Bld.input .field
+    Bld.output x
+    Bld.output x)).1
+
+/-- `non_functional_and_cyclic_graphs_are_refused`: `(x, y) ↦ (x + y, x y)`. -/
+def openTwoNet : Net :=
+  (runBld 0 (do
+    let x ← Bld.input .field
+    let y ← Bld.input .field
+    let s ← Bld.edge .add [] [x, y]
+    let p ← Bld.edge .mul [] [x, y]
+    Bld.output (s.headD 0)
+    Bld.output (p.headD 0))).1
+
+/-- `lookups_evaluate_and_check_range`: `T[i] x` for `T[k] = k² + 3`, `k < 16`, `i` an `Index`
+input. -/
+def openLookupNet : Net :=
+  (runBld 0 (do
+    let i ← Bld.input .index
+    let x ← Bld.input .field
+    let t ← Bld.edge (.lookup 16 0) ((List.range 16).map fun k => Fp61.ofNat (k * k + 3)) [i]
+    let y ← Bld.edge .mul [] [t.headD 0, x]
+    Bld.output (y.headD 0))).1
+
+/-- `specialization_folds_constants_and_shares_subterms`:
+`((x y + y x) + c c) · 1 + 0`, plus a dead `x x`. -/
+def openFoldNet : Net :=
+  (runBld 0 (do
+    let x ← Bld.input .field
+    let y ← Bld.input .field
+    let c ← Bld.input .field
+    let p1 ← Bld.edge .mul [] [x, y]
+    let p2 ← Bld.edge .mul [] [y, x]
+    let s1 ← Bld.edge .add [] [p1.headD 0, p2.headD 0]
+    let k ← Bld.edge .mul [] [c, c]
+    let s2 ← Bld.edge .add [] [s1.headD 0, k.headD 0]
+    let one ← Bld.edge (.const Fp61.one) [] []
+    let s3 ← Bld.edge .mul [] [s2.headD 0, one.headD 0]
+    let zero ← Bld.edge (.const Fp61.zero) [] []
+    let s4 ← Bld.edge .add [] [s3.headD 0, zero.headD 0]
+    let _ ← Bld.edge .mul [] [x, x]
+    Bld.output (s4.headD 0))).1
+
+/-- `specialization_turns_known_matrices_into_matvec_and_known_indices_into_constants`:
+`y = M v` (`M` a `2 × 3` input), `z = y₀ T[i]` for `T[k] = 100 + k`, `k < 8`; outputs `z, y₁`. -/
+def openSpecMatvecNet : Net :=
+  (runBld 0 (do
+    let m ← (List.range 6).mapM fun _ => Bld.input .field
+    let v ← (List.range 3).mapM fun _ => Bld.input .field
+    let i ← Bld.input .index
+    let y ← Bld.edge (.varMatVec 2 3 false) [] (m ++ v)
+    let t ← Bld.edge (.lookup 8 0) ((List.range 8).map fun k => Fp61.ofNat (100 + k)) [i]
+    let z ← Bld.edge .mul [] [y.getD 0 0, t.headD 0]
+    Bld.output (z.headD 0)
+    Bld.output (y.getD 1 0))).1
+
+/-- `optic_adjoint::tests::the_layer_check_stops_a_shifted_layer_claim`:
+`(x₀ x₁)(x₂ x₃) + x₀` and `x₀ x₁`. -/
+def openLayerCheatNet : Net :=
+  (runBld 0 (do
+    let x ← (List.range 4).mapM fun _ => Bld.input .field
+    let p ← Bld.edge .mul [] [x.getD 0 0, x.getD 1 0]
+    let q ← Bld.edge .mul [] [x.getD 2 0, x.getD 3 0]
+    let r ← Bld.edge .mul [] [p.headD 0, q.headD 0]
+    let s ← Bld.edge .add [] [r.headD 0, x.getD 0 0]
+    Bld.output (s.headD 0)
+    Bld.output (p.headD 0))).1
+
 /-- One circuit generator call of a test; a test's calls share one `rng` stream. -/
 inductive Gen where
   | rand (inputs edges outputs : Nat)
@@ -356,10 +429,15 @@ def testNets (_u : Unit := ()) : List (String × Net) :=
    ("recurrence_t32_d8_a2_readout", recurrenceNet 32 8 (Fp61.ofNat 2) true),
    ("recurrence_t8_d3_a4_readout", recurrenceNet 8 3 (Fp61.ofNat 4) true),
    ("optic_linear", opticLinearNet),
-   ("optic_index", opticIndexNet)]
+   ("optic_index", opticIndexNet),
+   ("open_copy", openCopyNet),
+   ("open_two", openTwoNet),
+   ("open_lookup_sq", openLookupNet),
+   ("open_fold", openFoldNet),
+   ("open_spec_matvec", openSpecMatvecNet),
+   ("open_layer_cheat", openLayerCheatNet)]
 
-/-- Name, netlist, KAT input (`[2, 9]` and `[5, 9]` for the lookup fixtures, whose first input
-is an index). -/
+/-- Name, netlist, KAT input (fixed in-range inputs for the fixtures with an `Index` input). -/
 def hgFixtures (_u : Unit := ()) : List (String × Net × List Fp61) :=
   let inputsOf (seed : UInt64) (n : Nat) : List Fp61 :=
     ((List.range n).foldl (fun (acc : List Fp61 × UInt64) _ =>
@@ -368,6 +446,8 @@ def hgFixtures (_u : Unit := ()) : List (String × Net × List Fp61) :=
   testNets.zipIdx.map fun ((name, n), k) =>
     if name = "lookup_table5" then (name, n, [Fp61.ofNat 2, Fp61.ofNat 9])
     else if name = "optic_index" then (name, n, [Fp61.ofNat 5, Fp61.ofNat 9])
+    else if name = "open_lookup_sq" then (name, n, [Fp61.ofNat 5, Fp61.ofNat 2])
+    else if name = "open_spec_matvec" then (name, n, (List.range 9).map (fun j => Fp61.ofNat (j + 2)) ++ [Fp61.ofNat 5])
     else (name, n, inputsOf (UInt64.ofNat (1000 + k)) n.inputs.length)
 
 def encodeHgBundle (fs : List (String × Hg)) : Dcbor.Cbor :=

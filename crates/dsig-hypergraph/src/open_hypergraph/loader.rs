@@ -26,7 +26,7 @@ use crate::optic_adjoint::OpticHypergraph;
 /// The test-circuit bundle (`Dsig.Hypergraph.hgBundle`, written by `lake exe dsig-emit`).
 pub const TEST_CIRCUITS_CBOR: &[u8] = include_bytes!("../../descriptors/test_circuits.dsig.cbor");
 /// `TurboSHAKE256(TEST_CIRCUITS_CBOR, 0x21, 32)`.
-pub const TEST_CIRCUITS_PIN: &str = "34b363c2845eef8ce358e0f0c9606a0635492db971a0caf128ab970a9538ddc9";
+pub const TEST_CIRCUITS_PIN: &str = "871730496b98848c89c528a71a76438f909faa38f6e9ee901676beb2015e4b19";
 
 /// The optics of the differentiated test circuits (`Dsig.Hypergraph.opticFixtures`).
 pub const OPTICS_CBOR: &[u8] = include_bytes!("../../descriptors/optics.dsig.cbor");
