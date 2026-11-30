@@ -184,7 +184,7 @@ def seqKeyOf (hyps : List Term) (concl : Term) : LM SeqKey := do
 theorem records is seen even when its constant does not occur in it. -/
 def noteDefTag : DefTag → LM Unit
   | .cdef n rhs => do noteDef (.const n) (.cdef (← tmKeyOf rhs))
-  | .tdef n a r vars pred => do
+  | .tdef n a r vars pred _ _ _ => do
     let p ← tmKeyOf pred
     noteDef (.tyop n) (.tdef p vars)
     noteDef (.const a) (.abs n p vars)
