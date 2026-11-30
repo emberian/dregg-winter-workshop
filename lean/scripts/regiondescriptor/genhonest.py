@@ -12,7 +12,7 @@ a=index_once(s, '/-- The gates of `w` other than the two public-row gates. -/')
 b=index_once(s, 'end Honest', a)
 old=s[a:b]
 L=lambda w: [f'{w}{k}' for k in range(4)]
-data = L('o')+L('t')+L('u')+['v0','v1']+L('x')+L('y')+L('z')+['c0','c1','e']+L('xb')+L('yb')+[f'a{k}' for k in range(8)]
+data = L('o')+L('t')+L('u')+['v0','v1']+L('x')+L('y')+L('z')+['c0','c1','e']+[f'a{k}' for k in range(8)]
 F=[f'f_{c}' for c in data]
 Fs=' '.join(F); Fc=', '.join(F)
 SEL='qa qs ql qm qc kl kh qmu qmh qan qor qxo'

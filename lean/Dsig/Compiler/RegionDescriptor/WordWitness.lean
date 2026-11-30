@@ -4,8 +4,8 @@ import Dsig.Compiler.RegionDescriptor.WordCells
 
 `wRowV g V r` is the honest content of row `r` holding gate `g` when the wires carry `V`: the
 wire's word `o`, the operand words `x y z`, the auxiliary words `t u`, the carries and the flag.
-`wHonestCells` cuts it into the cells of the data columns, and `wWitnessColumns c pin` is the
-column list `wColumnsOf` makes of them; `witnessOfW` reads it as a `TableAssignment`.
+`wHonestBase` cuts it into the cells of the limb columns, `wHonestCells` adds their bytes and
+nibbles (`extCells`), and `wWitnessColumns c pin` is the column list `wColumnsOf` makes of them; `witnessOfW` reads it as a `TableAssignment`.
 `wDescriptor_complete`: this witness satisfies the descriptor whenever the public columns hold
 the circuit's values. `wDescriptor_valid`: the descriptor passes `validateDescriptor`.
 
@@ -113,14 +113,6 @@ def WRowV.cell (v : WRowV) : String → Nat
   | "z3" => v.z / 281474976710656 % 65536
   | "v0" => v.v % 65536
   | "v1" => v.v / 65536 % 65536
-  | "xb0" => (v.x % 65536) % 256
-  | "xb1" => (v.x / 65536 % 65536) % 256
-  | "xb2" => (v.x / 4294967296 % 65536) % 256
-  | "xb3" => (v.x / 281474976710656 % 65536) % 256
-  | "yb0" => (v.y % 65536) % 256
-  | "yb1" => (v.y / 65536 % 65536) % 256
-  | "yb2" => (v.y / 4294967296 % 65536) % 256
-  | "yb3" => (v.y / 281474976710656 % 65536) % 256
   | "a0" => (v.x % 65536) % 256 &&& (v.y % 65536) % 256
   | "a2" => (v.x / 65536 % 65536) % 256 &&& (v.y / 65536 % 65536) % 256
   | "a4" => (v.x / 4294967296 % 65536) % 256 &&& (v.y / 4294967296 % 65536) % 256
@@ -139,11 +131,15 @@ theorem WRowV.cell_lt (v : WRowV) (h : v.c0 ≤ 1 ∧ v.c1 ≤ 1 ∧ v.e ≤ 1) 
   unfold WRowV.cell
   split <;> first | omega | exact Nat.lt_of_le_of_lt Nat.and_le_right (by omega)
 
-/-- The honest data cells of every row on the inputs `pin`. -/
-def wHonestCells (c : WCircuit) (pin : Nat → Nat) : Nat → String → Nat :=
+/-- The honest limb cells of every row on the inputs `pin`. -/
+def wHonestBase (c : WCircuit) (pin : Nat → Nat) : Nat → String → Nat :=
   let vals := evalWA pin c.gates
   let gs := c.gates.toArray
   fun r => (wRowV gs[r]? (fun i => vals[i]?.getD 0) r).cell
+
+/-- The honest data cells of every row on the inputs `pin`: the limb cells with their bytes and
+nibbles. -/
+def wHonestCells (c : WCircuit) (pin : Nat → Nat) : Nat → String → Nat := extCells (wHonestBase c pin)
 
 /-- Every committed column of the honest witness, as `(table, column, values)`. -/
 abbrev wWitnessColumns (c : WCircuit) (pin : Nat → Nat) : List (String × String × List Nat) :=
@@ -163,9 +159,9 @@ theorem wVals_eq (c : WCircuit) (pin : Nat → Nat) :
 theorem wV_lt (c : WCircuit) (pin : Nat → Nat) (i : Nat) : wV c pin i < 18446744073709551616 :=
   evalW_lt pin c.gates i
 
-theorem wHonestCells_eq (c : WCircuit) (pin : Nat → Nat) (r : Nat) :
-    wHonestCells c pin r = (wRowV c.gates[r]? (wV c pin) r).cell := by
-  simp only [wHonestCells, List.getElem?_toArray, wVals_eq]
+theorem wHonestBase_eq (c : WCircuit) (pin : Nat → Nat) (r : Nat) :
+    wHonestBase c pin r = (wRowV c.gates[r]? (wV c pin) r).cell := by
+  simp only [wHonestBase, List.getElem?_toArray, wVals_eq]
 
 /-! ## Arithmetic of halves and limbs -/
 
@@ -456,15 +452,23 @@ theorem wRowV_xyz (g : Option WGate) (V : Nat → Nat) (r : Nat) :
   · exact ⟨rfl, rfl, rfl⟩
   · cases g <;> exact ⟨rfl, rfl, rfl⟩
 
-theorem wHonest_lt (r : Nat) (col : String) : wHonestCells c pin r col < 65536 := by
-  rw [wHonestCells_eq]
+theorem wHonestBase_lt (r : Nat) (col : String) : wHonestBase c pin r col < 65536 := by
+  rw [wHonestBase_eq]
   exact WRowV.cell_lt _ (wRowV_flags c.gates[r]? (wV c pin) (wV_lt c pin) r) col
 
-/-- The data cells of row `r` of the honest witness, as integers. -/
-theorem wHonest_Z (r : Nat) (hr : r < wRows c) (col : String) (hcol : col ∈ wDataCols) :
+theorem wHonest_lt (r : Nat) (col : String) : wHonestCells c pin r col < 65536 :=
+  extCells_lt _ r 65536 (wHonestBase_lt c pin r) col
+
+/-- A limb cell of the honest witness is the cell of its row. -/
+theorem wHonestCells_limb (r : Nat) (col : String) (hcol : col ∈ wLimbCols) :
+    wHonestCells c pin r col = (wRowV c.gates[r]? (wV c pin) r).cell col := by
+  rw [wHonestCells, extCells_limb _ r col hcol, wHonestBase_eq]
+
+/-- The limb cells of row `r` of the honest witness, as integers. -/
+theorem wHonest_Z (r : Nat) (hr : r < wRows c) (col : String) (hcol : col ∈ wLimbCols) :
     Z r col = ((wRowV c.gates[r]? (wV c pin) r).cell col : Nat) := by
-  rw [wZ_data c (wHonestCells c pin) pub hcol r hr
-    (Nat.lt_trans (wHonest_lt c pin r col) (by decide)), wHonestCells_eq]
+  rw [wZ_data c (wHonestCells c pin) pub (List.mem_append_left _ (List.mem_append_left _ hcol)) r hr
+    (Nat.lt_trans (wHonest_lt c pin r col) (by decide)), wHonestCells_limb c pin r col hcol]
 
 /-- The gates of `w` other than the two public-row gates. -/
 def wGatesCore : List EmitPolyGate :=
@@ -489,9 +493,9 @@ set_option hygiene false in
 local macro "wfin" : tactic => `(tactic|
   (rcases hg with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
     simp only [gAddLo, gAddHi, gSubLo, gSubHi, gLtuLo, gLtuHi, gLtuOLo, gLtuOHi, gMulLo, gMulHi, gMulhL0, gMulhL1, gMulhH0, gMulhH1, gAndLo, gAndHi, gOrLo, gOrHi, gXorLo, gXorHi, gMuxZ, gMuxTLo, gMuxTHi, gMuxOLo, gMuxOHi, gConstLo, gConstHi, wGate, carryEq, mulP0, mulP1, mulP2, mulP3, andHalf,
-      sumEq, lo2, evalZ, evalZAdd, evalZMul, f_o0, f_o1, f_o2, f_o3, f_t0, f_t1, f_t2, f_t3, f_u0, f_u1, f_u2, f_u3, f_v0, f_v1, f_x0, f_x1, f_x2, f_x3, f_y0, f_y1, f_y2, f_y3, f_z0, f_z1, f_z2, f_z3, f_c0, f_c1, f_e, f_xb0, f_xb1, f_xb2, f_xb3, f_yb0, f_yb1, f_yb2, f_yb3, f_a0, f_a1, f_a2, f_a3, f_a4, f_a5, f_a6, f_a7,
+      sumEq, lo2, evalZ, evalZAdd, evalZMul, f_o0, f_o1, f_o2, f_o3, f_t0, f_t1, f_t2, f_t3, f_u0, f_u1, f_u2, f_u3, f_v0, f_v1, f_x0, f_x1, f_x2, f_x3, f_y0, f_y1, f_y2, f_y3, f_z0, f_z1, f_z2, f_z3, f_c0, f_c1, f_e, f_a0, f_a1, f_a2, f_a3, f_a4, f_a5, f_a6, f_a7,
       qa, qs, ql, qm, qc, kl, kh, qmu, qmh, qan, qor, qxo, Int.mul_one, Int.add_zero, Int.natCast_zero, Int.zero_mul, lo_limbs, hi_limbs] <;>
-    (clear f_o0 f_o1 f_o2 f_o3 f_t0 f_t1 f_t2 f_t3 f_u0 f_u1 f_u2 f_u3 f_v0 f_v1 f_x0 f_x1 f_x2 f_x3 f_y0 f_y1 f_y2 f_y3 f_z0 f_z1 f_z2 f_z3 f_c0 f_c1 f_e f_xb0 f_xb1 f_xb2 f_xb3 f_yb0 f_yb1 f_yb2 f_yb3 f_a0 f_a1 f_a2 f_a3 f_a4 f_a5 f_a6 f_a7 qa qs ql qm qc kl kh qmu qmh qan qor qxo; omega)))
+    (clear f_o0 f_o1 f_o2 f_o3 f_t0 f_t1 f_t2 f_t3 f_u0 f_u1 f_u2 f_u3 f_v0 f_v1 f_x0 f_x1 f_x2 f_x3 f_y0 f_y1 f_y2 f_y3 f_z0 f_z1 f_z2 f_z3 f_c0 f_c1 f_e f_a0 f_a1 f_a2 f_a3 f_a4 f_a5 f_a6 f_a7 qa qs ql qm qc kl kh qmu qmh qan qor qxo; omega)))
 
 set_option maxHeartbeats 4000000 in
 /-- On the honest witness every gate of `w` other than the public-row gates is an integer identity. -/
@@ -528,14 +532,6 @@ theorem wHonest_core (hwf : WGatesWF c.gates) (r : Nat) (hr : r < wRows c) :
   have f_c0 := hZ "c0" (by decide)
   have f_c1 := hZ "c1" (by decide)
   have f_e := hZ "e" (by decide)
-  have f_xb0 := hZ "xb0" (by decide)
-  have f_xb1 := hZ "xb1" (by decide)
-  have f_xb2 := hZ "xb2" (by decide)
-  have f_xb3 := hZ "xb3" (by decide)
-  have f_yb0 := hZ "yb0" (by decide)
-  have f_yb1 := hZ "yb1" (by decide)
-  have f_yb2 := hZ "yb2" (by decide)
-  have f_yb3 := hZ "yb3" (by decide)
   have f_a0 := hZ "a0" (by decide)
   have f_a1 := hZ "a1" (by decide)
   have f_a2 := hZ "a2" (by decide)
@@ -544,7 +540,7 @@ theorem wHonest_core (hwf : WGatesWF c.gates) (r : Nat) (hr : r < wRows c) :
   have f_a5 := hZ "a5" (by decide)
   have f_a6 := hZ "a6" (by decide)
   have f_a7 := hZ "a7" (by decide)
-  simp only [WRowV.cell] at f_o0 f_o1 f_o2 f_o3 f_t0 f_t1 f_t2 f_t3 f_u0 f_u1 f_u2 f_u3 f_v0 f_v1 f_x0 f_x1 f_x2 f_x3 f_y0 f_y1 f_y2 f_y3 f_z0 f_z1 f_z2 f_z3 f_c0 f_c1 f_e f_xb0 f_xb1 f_xb2 f_xb3 f_yb0 f_yb1 f_yb2 f_yb3 f_a0 f_a1 f_a2 f_a3 f_a4 f_a5 f_a6 f_a7
+  simp only [WRowV.cell] at f_o0 f_o1 f_o2 f_o3 f_t0 f_t1 f_t2 f_t3 f_u0 f_u1 f_u2 f_u3 f_v0 f_v1 f_x0 f_x1 f_x2 f_x3 f_y0 f_y1 f_y2 f_y3 f_z0 f_z1 f_z2 f_z3 f_c0 f_c1 f_e f_a0 f_a1 f_a2 f_a3 f_a4 f_a5 f_a6 f_a7
   obtain ⟨qa, qs, ql, qm, qc, kl, kh, _⟩ := wSel c pub (witnessOfW c pin) r hr
   obtain ⟨qmu, qmh, qan, qor, qxo⟩ := wSel2 c pub (witnessOfW c pin) r hr
   have hb : ∀ i, (evalW pin c.gates).getD i 0 < 18446744073709551616 := evalW_lt pin c.gates
@@ -559,41 +555,41 @@ theorem wHonest_core (hwf : WGatesWF c.gates) (r : Nat) (hr : r < wRows c) :
     exact bool_zero _ fl2
   clear fl0 fl1 fl2
   rcases hgr : c.gates[r]? with _ | gt
-  · rw [hgr] at f_o0 f_o1 f_o2 f_o3 f_t0 f_t1 f_t2 f_t3 f_u0 f_u1 f_u2 f_u3 f_v0 f_v1 f_x0 f_x1 f_x2 f_x3 f_y0 f_y1 f_y2 f_y3 f_z0 f_z1 f_z2 f_z3 f_c0 f_c1 f_e f_xb0 f_xb1 f_xb2 f_xb3 f_yb0 f_yb1 f_yb2 f_yb3 f_a0 f_a1 f_a2 f_a3 f_a4 f_a5 f_a6 f_a7 qa qs ql qm qc kl kh qmu qmh qan qor qxo
-    simp only [wRowV, wqadd, wqsub, wqltu, wqmux, wqconst, wklo, wkhi, wqmul, wqmulh, wqand, wqor, wqxor] at f_o0 f_o1 f_o2 f_o3 f_t0 f_t1 f_t2 f_t3 f_u0 f_u1 f_u2 f_u3 f_v0 f_v1 f_x0 f_x1 f_x2 f_x3 f_y0 f_y1 f_y2 f_y3 f_z0 f_z1 f_z2 f_z3 f_c0 f_c1 f_e f_xb0 f_xb1 f_xb2 f_xb3 f_yb0 f_yb1 f_yb2 f_yb3 f_a0 f_a1 f_a2 f_a3 f_a4 f_a5 f_a6 f_a7 qa qs ql qm qc kl kh qmu qmh qan qor qxo
+  · rw [hgr] at f_o0 f_o1 f_o2 f_o3 f_t0 f_t1 f_t2 f_t3 f_u0 f_u1 f_u2 f_u3 f_v0 f_v1 f_x0 f_x1 f_x2 f_x3 f_y0 f_y1 f_y2 f_y3 f_z0 f_z1 f_z2 f_z3 f_c0 f_c1 f_e f_a0 f_a1 f_a2 f_a3 f_a4 f_a5 f_a6 f_a7 qa qs ql qm qc kl kh qmu qmh qan qor qxo
+    simp only [wRowV, wqadd, wqsub, wqltu, wqmux, wqconst, wklo, wkhi, wqmul, wqmulh, wqand, wqor, wqxor] at f_o0 f_o1 f_o2 f_o3 f_t0 f_t1 f_t2 f_t3 f_u0 f_u1 f_u2 f_u3 f_v0 f_v1 f_x0 f_x1 f_x2 f_x3 f_y0 f_y1 f_y2 f_y3 f_z0 f_z1 f_z2 f_z3 f_c0 f_c1 f_e f_a0 f_a1 f_a2 f_a3 f_a4 f_a5 f_a6 f_a7 qa qs ql qm qc kl kh qmu qmh qan qor qxo
     wfin
   · obtain ⟨hr', hg'⟩ := List.getElem?_eq_some_iff.mp hgr
     have hw := hwf r hr'
     have hval := evalW_getD pin c.gates r hr'
     rw [hg'] at hw hval
-    rw [hgr] at f_o0 f_o1 f_o2 f_o3 f_t0 f_t1 f_t2 f_t3 f_u0 f_u1 f_u2 f_u3 f_v0 f_v1 f_x0 f_x1 f_x2 f_x3 f_y0 f_y1 f_y2 f_y3 f_z0 f_z1 f_z2 f_z3 f_c0 f_c1 f_e f_xb0 f_xb1 f_xb2 f_xb3 f_yb0 f_yb1 f_yb2 f_yb3 f_a0 f_a1 f_a2 f_a3 f_a4 f_a5 f_a6 f_a7 qa qs ql qm qc kl kh qmu qmh qan qor qxo
+    rw [hgr] at f_o0 f_o1 f_o2 f_o3 f_t0 f_t1 f_t2 f_t3 f_u0 f_u1 f_u2 f_u3 f_v0 f_v1 f_x0 f_x1 f_x2 f_x3 f_y0 f_y1 f_y2 f_y3 f_z0 f_z1 f_z2 f_z3 f_c0 f_c1 f_e f_a0 f_a1 f_a2 f_a3 f_a4 f_a5 f_a6 f_a7 qa qs ql qm qc kl kh qmu qmh qan qor qxo
     have hbr := hb r
     cases gt with
     | inp =>
-      simp only [wRowV, wqadd, wqsub, wqltu, wqmux, wqconst, wklo, wkhi, wqmul, wqmulh, wqand, wqor, wqxor] at f_o0 f_o1 f_o2 f_o3 f_t0 f_t1 f_t2 f_t3 f_u0 f_u1 f_u2 f_u3 f_v0 f_v1 f_x0 f_x1 f_x2 f_x3 f_y0 f_y1 f_y2 f_y3 f_z0 f_z1 f_z2 f_z3 f_c0 f_c1 f_e f_xb0 f_xb1 f_xb2 f_xb3 f_yb0 f_yb1 f_yb2 f_yb3 f_a0 f_a1 f_a2 f_a3 f_a4 f_a5 f_a6 f_a7 qa qs ql qm qc kl kh qmu qmh qan qor qxo
+      simp only [wRowV, wqadd, wqsub, wqltu, wqmux, wqconst, wklo, wkhi, wqmul, wqmulh, wqand, wqor, wqxor] at f_o0 f_o1 f_o2 f_o3 f_t0 f_t1 f_t2 f_t3 f_u0 f_u1 f_u2 f_u3 f_v0 f_v1 f_x0 f_x1 f_x2 f_x3 f_y0 f_y1 f_y2 f_y3 f_z0 f_z1 f_z2 f_z3 f_c0 f_c1 f_e f_a0 f_a1 f_a2 f_a3 f_a4 f_a5 f_a6 f_a7 qa qs ql qm qc kl kh qmu qmh qan qor qxo
       wfin
     | const k =>
       simp only [wRowV, wxi, wyi, wzi, wqadd, wqsub, wqltu, wqmux, wqconst, wklo, wkhi, wqmul, wqmulh, wqand, wqor, wqxor, wV,
-        WCircuit.eval, W32] at f_o0 f_o1 f_o2 f_o3 f_t0 f_t1 f_t2 f_t3 f_u0 f_u1 f_u2 f_u3 f_v0 f_v1 f_x0 f_x1 f_x2 f_x3 f_y0 f_y1 f_y2 f_y3 f_z0 f_z1 f_z2 f_z3 f_c0 f_c1 f_e f_xb0 f_xb1 f_xb2 f_xb3 f_yb0 f_yb1 f_yb2 f_yb3 f_a0 f_a1 f_a2 f_a3 f_a4 f_a5 f_a6 f_a7 qa qs ql qm qc kl kh qmu qmh qan qor qxo
+        WCircuit.eval, W32] at f_o0 f_o1 f_o2 f_o3 f_t0 f_t1 f_t2 f_t3 f_u0 f_u1 f_u2 f_u3 f_v0 f_v1 f_x0 f_x1 f_x2 f_x3 f_y0 f_y1 f_y2 f_y3 f_z0 f_z1 f_z2 f_z3 f_c0 f_c1 f_e f_a0 f_a1 f_a2 f_a3 f_a4 f_a5 f_a6 f_a7 qa qs ql qm qc kl kh qmu qmh qan qor qxo
       simp only [WGate.val, W64] at hval
       simp only [hval] at f_o0 f_o1 f_o2 f_o3
       have K := const_halves k
       wfin
     | add x y =>
       simp only [wRowV, wxi, wyi, wzi, wqadd, wqsub, wqltu, wqmux, wqconst, wklo, wkhi, wqmul, wqmulh, wqand, wqor, wqxor, wV,
-        WCircuit.eval] at f_o0 f_o1 f_o2 f_o3 f_t0 f_t1 f_t2 f_t3 f_u0 f_u1 f_u2 f_u3 f_v0 f_v1 f_x0 f_x1 f_x2 f_x3 f_y0 f_y1 f_y2 f_y3 f_z0 f_z1 f_z2 f_z3 f_c0 f_c1 f_e f_xb0 f_xb1 f_xb2 f_xb3 f_yb0 f_yb1 f_yb2 f_yb3 f_a0 f_a1 f_a2 f_a3 f_a4 f_a5 f_a6 f_a7 qa qs ql qm qc kl kh qmu qmh qan qor qxo
+        WCircuit.eval] at f_o0 f_o1 f_o2 f_o3 f_t0 f_t1 f_t2 f_t3 f_u0 f_u1 f_u2 f_u3 f_v0 f_v1 f_x0 f_x1 f_x2 f_x3 f_y0 f_y1 f_y2 f_y3 f_z0 f_z1 f_z2 f_z3 f_c0 f_c1 f_e f_a0 f_a1 f_a2 f_a3 f_a4 f_a5 f_a6 f_a7 qa qs ql qm qc kl kh qmu qmh qan qor qxo
       simp only [WGate.val, take_getD_w _ hw.1, take_getD_w _ hw.2, evalBOp, W64] at hval
       have S := sum_halves _ _ _ hval (hb x) (hb y)
       wfin
     | sub x y =>
       simp only [wRowV, wxi, wyi, wzi, wqadd, wqsub, wqltu, wqmux, wqconst, wklo, wkhi, wqmul, wqmulh, wqand, wqor, wqxor, wV,
-        WCircuit.eval] at f_o0 f_o1 f_o2 f_o3 f_t0 f_t1 f_t2 f_t3 f_u0 f_u1 f_u2 f_u3 f_v0 f_v1 f_x0 f_x1 f_x2 f_x3 f_y0 f_y1 f_y2 f_y3 f_z0 f_z1 f_z2 f_z3 f_c0 f_c1 f_e f_xb0 f_xb1 f_xb2 f_xb3 f_yb0 f_yb1 f_yb2 f_yb3 f_a0 f_a1 f_a2 f_a3 f_a4 f_a5 f_a6 f_a7 qa qs ql qm qc kl kh qmu qmh qan qor qxo
+        WCircuit.eval] at f_o0 f_o1 f_o2 f_o3 f_t0 f_t1 f_t2 f_t3 f_u0 f_u1 f_u2 f_u3 f_v0 f_v1 f_x0 f_x1 f_x2 f_x3 f_y0 f_y1 f_y2 f_y3 f_z0 f_z1 f_z2 f_z3 f_c0 f_c1 f_e f_a0 f_a1 f_a2 f_a3 f_a4 f_a5 f_a6 f_a7 qa qs ql qm qc kl kh qmu qmh qan qor qxo
       simp only [WGate.val, take_getD_w _ hw.1, take_getD_w _ hw.2, evalBOp, W64] at hval
       have S := sum_halves _ _ _ (sub_back _ _ _ (hb x) (hb y) hval) hbr (hb y)
       wfin
     | ltu x y =>
       simp only [wRowV, wxi, wyi, wzi, wqadd, wqsub, wqltu, wqmux, wqconst, wklo, wkhi, wqmul, wqmulh, wqand, wqor, wqxor, wV,
-        WCircuit.eval] at f_o0 f_o1 f_o2 f_o3 f_t0 f_t1 f_t2 f_t3 f_u0 f_u1 f_u2 f_u3 f_v0 f_v1 f_x0 f_x1 f_x2 f_x3 f_y0 f_y1 f_y2 f_y3 f_z0 f_z1 f_z2 f_z3 f_c0 f_c1 f_e f_xb0 f_xb1 f_xb2 f_xb3 f_yb0 f_yb1 f_yb2 f_yb3 f_a0 f_a1 f_a2 f_a3 f_a4 f_a5 f_a6 f_a7 qa qs ql qm qc kl kh qmu qmh qan qor qxo
+        WCircuit.eval] at f_o0 f_o1 f_o2 f_o3 f_t0 f_t1 f_t2 f_t3 f_u0 f_u1 f_u2 f_u3 f_v0 f_v1 f_x0 f_x1 f_x2 f_x3 f_y0 f_y1 f_y2 f_y3 f_z0 f_z1 f_z2 f_z3 f_c0 f_c1 f_e f_a0 f_a1 f_a2 f_a3 f_a4 f_a5 f_a6 f_a7 qa qs ql qm qc kl kh qmu qmh qan qor qxo
       simp only [WGate.val, take_getD_w _ hw.1, take_getD_w _ hw.2] at hval
       have hT : evalBOp .sub ((evalW pin c.gates).getD x 0) ((evalW pin c.gates).getD y 0) <
           18446744073709551616 := evalBOp_lt _ _ _
@@ -614,7 +610,7 @@ theorem wHonest_core (hwf : WGatesWF c.gates) (r : Nat) (hr : r < wRows c) :
         wfin
     | mul x y =>
       simp only [wRowV, wxi, wyi, wzi, wqadd, wqsub, wqltu, wqmux, wqconst, wklo, wkhi, wqmul, wqmulh, wqand, wqor, wqxor, wV,
-        WCircuit.eval] at f_o0 f_o1 f_o2 f_o3 f_t0 f_t1 f_t2 f_t3 f_u0 f_u1 f_u2 f_u3 f_v0 f_v1 f_x0 f_x1 f_x2 f_x3 f_y0 f_y1 f_y2 f_y3 f_z0 f_z1 f_z2 f_z3 f_c0 f_c1 f_e f_xb0 f_xb1 f_xb2 f_xb3 f_yb0 f_yb1 f_yb2 f_yb3 f_a0 f_a1 f_a2 f_a3 f_a4 f_a5 f_a6 f_a7 qa qs ql qm qc kl kh qmu qmh qan qor qxo
+        WCircuit.eval] at f_o0 f_o1 f_o2 f_o3 f_t0 f_t1 f_t2 f_t3 f_u0 f_u1 f_u2 f_u3 f_v0 f_v1 f_x0 f_x1 f_x2 f_x3 f_y0 f_y1 f_y2 f_y3 f_z0 f_z1 f_z2 f_z3 f_c0 f_c1 f_e f_a0 f_a1 f_a2 f_a3 f_a4 f_a5 f_a6 f_a7 qa qs ql qm qc kl kh qmu qmh qan qor qxo
       simp only [WGate.val, take_getD_w _ hw.1, take_getD_w _ hw.2, evalBOp, mulHi, W64] at hval
       obtain ⟨G1, G2⟩ := mul_row_facts _ _ (hb x) (hb y)
       simp only [mP0, mP1] at G1 G2
@@ -626,7 +622,7 @@ theorem wHonest_core (hwf : WGatesWF c.gates) (r : Nat) (hr : r < wRows c) :
       wfin
     | mulh x y =>
       simp only [wRowV, wxi, wyi, wzi, wqadd, wqsub, wqltu, wqmux, wqconst, wklo, wkhi, wqmul, wqmulh, wqand, wqor, wqxor, wV,
-        WCircuit.eval] at f_o0 f_o1 f_o2 f_o3 f_t0 f_t1 f_t2 f_t3 f_u0 f_u1 f_u2 f_u3 f_v0 f_v1 f_x0 f_x1 f_x2 f_x3 f_y0 f_y1 f_y2 f_y3 f_z0 f_z1 f_z2 f_z3 f_c0 f_c1 f_e f_xb0 f_xb1 f_xb2 f_xb3 f_yb0 f_yb1 f_yb2 f_yb3 f_a0 f_a1 f_a2 f_a3 f_a4 f_a5 f_a6 f_a7 qa qs ql qm qc kl kh qmu qmh qan qor qxo
+        WCircuit.eval] at f_o0 f_o1 f_o2 f_o3 f_t0 f_t1 f_t2 f_t3 f_u0 f_u1 f_u2 f_u3 f_v0 f_v1 f_x0 f_x1 f_x2 f_x3 f_y0 f_y1 f_y2 f_y3 f_z0 f_z1 f_z2 f_z3 f_c0 f_c1 f_e f_a0 f_a1 f_a2 f_a3 f_a4 f_a5 f_a6 f_a7 qa qs ql qm qc kl kh qmu qmh qan qor qxo
       simp only [WGate.val, take_getD_w _ hw.1, take_getD_w _ hw.2, evalBOp, mulHi, W64] at hval
       simp only [Nat.mod_eq_of_lt (hb x), Nat.mod_eq_of_lt (hb y)] at hval
       obtain ⟨G1, G2, G3, G4⟩ := mulh_row_facts _ _ (hb x) (hb y)
@@ -641,7 +637,7 @@ theorem wHonest_core (hwf : WGatesWF c.gates) (r : Nat) (hr : r < wRows c) :
       wfin
     | and x y =>
       simp only [wRowV, wxi, wyi, wzi, wqadd, wqsub, wqltu, wqmux, wqconst, wklo, wkhi, wqmul, wqmulh, wqand, wqor, wqxor, wV,
-        WCircuit.eval] at f_o0 f_o1 f_o2 f_o3 f_t0 f_t1 f_t2 f_t3 f_u0 f_u1 f_u2 f_u3 f_v0 f_v1 f_x0 f_x1 f_x2 f_x3 f_y0 f_y1 f_y2 f_y3 f_z0 f_z1 f_z2 f_z3 f_c0 f_c1 f_e f_xb0 f_xb1 f_xb2 f_xb3 f_yb0 f_yb1 f_yb2 f_yb3 f_a0 f_a1 f_a2 f_a3 f_a4 f_a5 f_a6 f_a7 qa qs ql qm qc kl kh qmu qmh qan qor qxo
+        WCircuit.eval] at f_o0 f_o1 f_o2 f_o3 f_t0 f_t1 f_t2 f_t3 f_u0 f_u1 f_u2 f_u3 f_v0 f_v1 f_x0 f_x1 f_x2 f_x3 f_y0 f_y1 f_y2 f_y3 f_z0 f_z1 f_z2 f_z3 f_c0 f_c1 f_e f_a0 f_a1 f_a2 f_a3 f_a4 f_a5 f_a6 f_a7 qa qs ql qm qc kl kh qmu qmh qan qor qxo
       simp only [WGate.val, take_getD_w _ hw.1, take_getD_w _ hw.2, evalBOp, mulHi, W64] at hval
       obtain ⟨G1, G2, G3, G4, G5, G6⟩ := bit_row_facts _ _ (hb x) (hb y)
       have C1 := congrArg (fun n : Nat => (n : Int)) G1
@@ -656,7 +652,7 @@ theorem wHonest_core (hwf : WGatesWF c.gates) (r : Nat) (hr : r < wRows c) :
       wfin
     | or x y =>
       simp only [wRowV, wxi, wyi, wzi, wqadd, wqsub, wqltu, wqmux, wqconst, wklo, wkhi, wqmul, wqmulh, wqand, wqor, wqxor, wV,
-        WCircuit.eval] at f_o0 f_o1 f_o2 f_o3 f_t0 f_t1 f_t2 f_t3 f_u0 f_u1 f_u2 f_u3 f_v0 f_v1 f_x0 f_x1 f_x2 f_x3 f_y0 f_y1 f_y2 f_y3 f_z0 f_z1 f_z2 f_z3 f_c0 f_c1 f_e f_xb0 f_xb1 f_xb2 f_xb3 f_yb0 f_yb1 f_yb2 f_yb3 f_a0 f_a1 f_a2 f_a3 f_a4 f_a5 f_a6 f_a7 qa qs ql qm qc kl kh qmu qmh qan qor qxo
+        WCircuit.eval] at f_o0 f_o1 f_o2 f_o3 f_t0 f_t1 f_t2 f_t3 f_u0 f_u1 f_u2 f_u3 f_v0 f_v1 f_x0 f_x1 f_x2 f_x3 f_y0 f_y1 f_y2 f_y3 f_z0 f_z1 f_z2 f_z3 f_c0 f_c1 f_e f_a0 f_a1 f_a2 f_a3 f_a4 f_a5 f_a6 f_a7 qa qs ql qm qc kl kh qmu qmh qan qor qxo
       simp only [WGate.val, take_getD_w _ hw.1, take_getD_w _ hw.2, evalBOp, mulHi, W64] at hval
       obtain ⟨G1, G2, G3, G4, G5, G6⟩ := bit_row_facts _ _ (hb x) (hb y)
       have C1 := congrArg (fun n : Nat => (n : Int)) G1
@@ -671,7 +667,7 @@ theorem wHonest_core (hwf : WGatesWF c.gates) (r : Nat) (hr : r < wRows c) :
       wfin
     | xor x y =>
       simp only [wRowV, wxi, wyi, wzi, wqadd, wqsub, wqltu, wqmux, wqconst, wklo, wkhi, wqmul, wqmulh, wqand, wqor, wqxor, wV,
-        WCircuit.eval] at f_o0 f_o1 f_o2 f_o3 f_t0 f_t1 f_t2 f_t3 f_u0 f_u1 f_u2 f_u3 f_v0 f_v1 f_x0 f_x1 f_x2 f_x3 f_y0 f_y1 f_y2 f_y3 f_z0 f_z1 f_z2 f_z3 f_c0 f_c1 f_e f_xb0 f_xb1 f_xb2 f_xb3 f_yb0 f_yb1 f_yb2 f_yb3 f_a0 f_a1 f_a2 f_a3 f_a4 f_a5 f_a6 f_a7 qa qs ql qm qc kl kh qmu qmh qan qor qxo
+        WCircuit.eval] at f_o0 f_o1 f_o2 f_o3 f_t0 f_t1 f_t2 f_t3 f_u0 f_u1 f_u2 f_u3 f_v0 f_v1 f_x0 f_x1 f_x2 f_x3 f_y0 f_y1 f_y2 f_y3 f_z0 f_z1 f_z2 f_z3 f_c0 f_c1 f_e f_a0 f_a1 f_a2 f_a3 f_a4 f_a5 f_a6 f_a7 qa qs ql qm qc kl kh qmu qmh qan qor qxo
       simp only [WGate.val, take_getD_w _ hw.1, take_getD_w _ hw.2, evalBOp, mulHi, W64] at hval
       obtain ⟨G1, G2, G3, G4, G5, G6⟩ := bit_row_facts _ _ (hb x) (hb y)
       have C1 := congrArg (fun n : Nat => (n : Int)) G1
@@ -686,7 +682,7 @@ theorem wHonest_core (hwf : WGatesWF c.gates) (r : Nat) (hr : r < wRows c) :
       wfin
     | mux z x y =>
       simp only [wRowV, wxi, wyi, wzi, wqadd, wqsub, wqltu, wqmux, wqconst, wklo, wkhi, wqmul, wqmulh, wqand, wqor, wqxor, wV,
-        WCircuit.eval] at f_o0 f_o1 f_o2 f_o3 f_t0 f_t1 f_t2 f_t3 f_u0 f_u1 f_u2 f_u3 f_v0 f_v1 f_x0 f_x1 f_x2 f_x3 f_y0 f_y1 f_y2 f_y3 f_z0 f_z1 f_z2 f_z3 f_c0 f_c1 f_e f_xb0 f_xb1 f_xb2 f_xb3 f_yb0 f_yb1 f_yb2 f_yb3 f_a0 f_a1 f_a2 f_a3 f_a4 f_a5 f_a6 f_a7 qa qs ql qm qc kl kh qmu qmh qan qor qxo
+        WCircuit.eval] at f_o0 f_o1 f_o2 f_o3 f_t0 f_t1 f_t2 f_t3 f_u0 f_u1 f_u2 f_u3 f_v0 f_v1 f_x0 f_x1 f_x2 f_x3 f_y0 f_y1 f_y2 f_y3 f_z0 f_z1 f_z2 f_z3 f_c0 f_c1 f_e f_a0 f_a1 f_a2 f_a3 f_a4 f_a5 f_a6 f_a7 qa qs ql qm qc kl kh qmu qmh qan qor qxo
       simp only [WGate.val, take_getD_w _ hw.1, take_getD_w _ hw.2.1, take_getD_w _ hw.2.2] at hval
       by_cases hz0 : (evalW pin c.gates).getD z 0 = 0
       · simp only [hz0, ↓reduceIte, ne_eq, not_true_eq_false] at f_e f_t0 f_t1 f_t2 f_t3 f_c0 f_z0 f_z1 f_z2 f_z3 hval
@@ -736,8 +732,23 @@ theorem wHonest_copy (i : Nat) :
       cells i "y2" = cells (wyi i c.gates[i]?) "o2" ∧ cells i "y3" = cells (wyi i c.gates[i]?) "o3") ∧
     (cells i "z0" = cells (wzi i c.gates[i]?) "o0" ∧ cells i "z1" = cells (wzi i c.gates[i]?) "o1" ∧
       cells i "z2" = cells (wzi i c.gates[i]?) "o2" ∧ cells i "z3" = cells (wzi i c.gates[i]?) "o3") := by
-  simp only [wHonestCells_eq, WRowV.cell, wRowV_o, (wRowV_xyz _ _ _).1, (wRowV_xyz _ _ _).2.1,
-    (wRowV_xyz _ _ _).2.2]
+  simp only [wHonestCells_limb c pin _ _ (show "x0" ∈ wLimbCols by decide),
+    wHonestCells_limb c pin _ _ (show "x1" ∈ wLimbCols by decide),
+    wHonestCells_limb c pin _ _ (show "x2" ∈ wLimbCols by decide),
+    wHonestCells_limb c pin _ _ (show "x3" ∈ wLimbCols by decide),
+    wHonestCells_limb c pin _ _ (show "y0" ∈ wLimbCols by decide),
+    wHonestCells_limb c pin _ _ (show "y1" ∈ wLimbCols by decide),
+    wHonestCells_limb c pin _ _ (show "y2" ∈ wLimbCols by decide),
+    wHonestCells_limb c pin _ _ (show "y3" ∈ wLimbCols by decide),
+    wHonestCells_limb c pin _ _ (show "z0" ∈ wLimbCols by decide),
+    wHonestCells_limb c pin _ _ (show "z1" ∈ wLimbCols by decide),
+    wHonestCells_limb c pin _ _ (show "z2" ∈ wLimbCols by decide),
+    wHonestCells_limb c pin _ _ (show "z3" ∈ wLimbCols by decide),
+    wHonestCells_limb c pin _ _ (show "o0" ∈ wLimbCols by decide),
+    wHonestCells_limb c pin _ _ (show "o1" ∈ wLimbCols by decide),
+    wHonestCells_limb c pin _ _ (show "o2" ∈ wLimbCols by decide),
+    wHonestCells_limb c pin _ _ (show "o3" ∈ wLimbCols by decide),
+    WRowV.cell, wRowV_o, (wRowV_xyz _ _ _).1, (wRowV_xyz _ _ _).2.1, (wRowV_xyz _ _ _).2.2]
   refine ⟨⟨?_, ?_, ?_, ?_⟩, ⟨?_, ?_, ?_, ?_⟩, ⟨?_, ?_, ?_, ?_⟩⟩ <;> trivial
 
 theorem carry_hi_lt (x y : Nat) (hx : x < 18446744073709551616) (hy : y < 18446744073709551616) :
@@ -747,14 +758,14 @@ theorem carry_hi_lt (x y : Nat) (hx : x < 18446744073709551616) (hy : y < 184467
   omega
 
 /-- The high carry limbs of the honest witness stay below `4096`. -/
-theorem wHonest_scaled (r : Nat) : ∀ col ∈ ["u1", "u3", "v1"], wHonestCells c pin r col < 4096 := by
+theorem wHonest_scaled (r : Nat) : ∀ col ∈ wScaled, wHonestBase c pin r col < 4096 := by
   intro col hcol
-  rw [wHonestCells_eq]
+  rw [wHonestBase_eq]
   have hb : ∀ i, wV c pin i < 18446744073709551616 := wV_lt c pin
   rcases hg : c.gates[r]? with _ | g
-  · simp only [List.mem_cons, List.not_mem_nil, or_false] at hcol
+  · simp only [wScaled, List.mem_cons, List.not_mem_nil, or_false] at hcol
     rcases hcol with rfl | rfl | rfl <;> simp [wRowV, WRowV.cell]
-  · cases g <;> simp only [List.mem_cons, List.not_mem_nil, or_false] at hcol <;>
+  · cases g <;> simp only [wScaled, List.mem_cons, List.not_mem_nil, or_false] at hcol <;>
       rcases hcol with rfl | rfl | rfl <;> simp only [wRowV, WRowV.cell] <;>
       first
         | decide
@@ -762,14 +773,15 @@ theorem wHonest_scaled (r : Nat) : ∀ col ∈ ["u1", "u3", "v1"], wHonestCells 
         | exact (carry_hi_lt _ _ (hb _) (hb _)).2.1
         | exact (carry_hi_lt _ _ (hb _) (hb _)).2.2
 
-/-- The honest byte cells are the bytes of the operand limbs. -/
-theorem wHonest_bytes (i : Nat) :
-    BytesOk (wHonestCells c pin) i "x0" "xb0" "y0" "yb0" "a0" "a1" ∧
-      BytesOk (wHonestCells c pin) i "x1" "xb1" "y1" "yb1" "a2" "a3" ∧
-      BytesOk (wHonestCells c pin) i "x2" "xb2" "y2" "yb2" "a4" "a5" ∧
-      BytesOk (wHonestCells c pin) i "x3" "xb3" "y3" "yb3" "a6" "a7" := by
-  simp only [BytesOk, wHonestCells_eq, WRowV.cell, and_true]
-  refine ⟨⟨?_, ?_⟩, ⟨?_, ?_⟩, ⟨?_, ?_⟩, ⟨?_, ?_⟩⟩ <;> omega
+/-- The honest byte `and`s are the `and`s of the bytes of the operand limbs. -/
+theorem wHonest_limbAnd (i : Nat) : ∀ L ∈ wAndLimbs, LimbAndOk (wHonestBase c pin) i L := by
+  simp only [wAndLimbs, List.mem_cons, List.not_mem_nil, or_false, forall_eq_or_imp, forall_eq]
+  simp only [LimbAndOk, wHonestBase_eq]
+  simp only [show "x" ++ "0" = "x0" from rfl, show "x" ++ "1" = "x1" from rfl, show "x" ++ "2" = "x2" from rfl,
+    show "x" ++ "3" = "x3" from rfl, show "y" ++ "0" = "y0" from rfl, show "y" ++ "1" = "y1" from rfl,
+    show "y" ++ "2" = "y2" from rfl, show "y" ++ "3" = "y3" from rfl]
+  refine ⟨⟨?_, ?_, ?_, ?_⟩, ⟨?_, ?_, ?_, ?_⟩, ⟨?_, ?_, ?_, ?_⟩, ⟨?_, ?_, ?_, ?_⟩⟩ <;>
+    first | rfl | (simp only [WRowV.cell]; omega)
 
 set_option maxRecDepth 8192 in
 /-- **Completeness.** When the public columns hold the halves of the circuit's values on the
@@ -777,9 +789,12 @@ public rows, the honest witness satisfies the descriptor. -/
 theorem wDescriptor_complete (hwf : WGatesWF c.gates) (hfit : c.gates.length ≤ 2 ^ 24)
     (hpub : PubMatchesW c pub (c.eval pin)) :
     Sat (wDescriptor c) pub (witnessOfW c pin) := by
+  have hlt : CellsLt c (wHonestCells c pin) := fun i _ col _ =>
+    Nat.lt_trans (wHonest_lt c pin i col) (by decide)
   refine And.intro (fun g hg => ?_) (And.intro (fun p hp => ?_)
     (And.intro (fun b hb => nomatch hb) (fun b hb => nomatch hb)))
   · rcases List.mem_append.mp hg with hg | hg
+    rcases List.mem_append.mp hg with hg | hg
     · have hg' : g ∈ wGatesCore ++ [gPubLo, gPubHi] := wGatesW_eq ▸ hg
       rcases List.mem_append.mp hg' with h | h
       · have ht : g.table = "w" := by
@@ -794,14 +809,19 @@ theorem wDescriptor_complete (hwf : WGatesWF c.gates) (hfit : c.gates.length ≤
             (fun r hr => by rw [(wHonest_pub c pin pub hpub r hr).1]; rfl)
         · exact polyGateSat_of_emod (t := wTable c) (find_wTable c)
             (fun r hr => by rw [(wHonest_pub c pin pub hpub r hr).2]; rfl)
-    · exact rGates_complete c (wHonestCells c pin) pub g hg
+    · exact wSplitGates_complete c (wHonestCells c pin) pub hlt
+        (fun i _ => extCells_split (wHonestBase c pin) i) g hg
+    · exact wNibGates_complete c (wHonestCells c pin) pub hlt
+        (fun i _ => extCells_nibSums (wHonestBase c pin) i (wHonest_limbAnd c pin i)) g hg
   · rcases List.mem_append.mp hp with h | h
     · rcases List.mem_append.mp h with h | h
       · rcases List.mem_append.mp h with h | h
         · exact wWires_complete c (wHonestCells c pin) pub hwf hfit (fun i _ => wHonest_copy c pin i) p h
-        · exact wRanges_complete c (wHonestCells c pin) pub (fun r _ col _ => wHonest_lt c pin r col) p h
-      · exact wScaleds_complete c (wHonestCells c pin) pub (fun r _ => wHonest_scaled c pin r) p h
-    · exact wAnds_complete c (wHonestCells c pin) pub (fun i _ => wHonest_bytes c pin i) p h
+        · exact wBytePulls_complete c (wHonestCells c pin) pub
+            (fun i _ => extCells_bytes (wHonestBase c pin) i (fun col _ => wHonestBase_lt c pin i col)) p h
+      · exact wScaledPulls_complete c (wHonestCells c pin) pub
+          (fun i _ => extCells_scaled (wHonestBase c pin) i (wHonest_scaled c pin i)) p h
+    · exact wNibPulls_complete c (wHonestCells c pin) pub (fun i _ => extCells_nibOk (wHonestBase c pin) i) p h
 
 end Honest
 
@@ -913,59 +933,8 @@ theorem gPubLo_degree : exprDegree gPubLo.expr = 2 := rfl
 theorem gPubHi_table : gPubHi.table = "w" := rfl
 theorem gPubHi_valid : exprValidOn (wTable c) gPubHi.expr = true := rfl
 theorem gPubHi_degree : exprDegree gPubHi.expr = 2 := rfl
-theorem gBoolB0_table : gBoolB0.table = "r" := rfl
-theorem gBoolB0_valid : exprValidOn rTable gBoolB0.expr = true := rfl
-theorem gBoolB0_degree : exprDegree gBoolB0.expr = 2 := rfl
-theorem gBoolB1_table : gBoolB1.table = "r" := rfl
-theorem gBoolB1_valid : exprValidOn rTable gBoolB1.expr = true := rfl
-theorem gBoolB1_degree : exprDegree gBoolB1.expr = 2 := rfl
-theorem gBoolB2_table : gBoolB2.table = "r" := rfl
-theorem gBoolB2_valid : exprValidOn rTable gBoolB2.expr = true := rfl
-theorem gBoolB2_degree : exprDegree gBoolB2.expr = 2 := rfl
-theorem gBoolB3_table : gBoolB3.table = "r" := rfl
-theorem gBoolB3_valid : exprValidOn rTable gBoolB3.expr = true := rfl
-theorem gBoolB3_degree : exprDegree gBoolB3.expr = 2 := rfl
-theorem gBoolB4_table : gBoolB4.table = "r" := rfl
-theorem gBoolB4_valid : exprValidOn rTable gBoolB4.expr = true := rfl
-theorem gBoolB4_degree : exprDegree gBoolB4.expr = 2 := rfl
-theorem gBoolB5_table : gBoolB5.table = "r" := rfl
-theorem gBoolB5_valid : exprValidOn rTable gBoolB5.expr = true := rfl
-theorem gBoolB5_degree : exprDegree gBoolB5.expr = 2 := rfl
-theorem gBoolB6_table : gBoolB6.table = "r" := rfl
-theorem gBoolB6_valid : exprValidOn rTable gBoolB6.expr = true := rfl
-theorem gBoolB6_degree : exprDegree gBoolB6.expr = 2 := rfl
-theorem gBoolB7_table : gBoolB7.table = "r" := rfl
-theorem gBoolB7_valid : exprValidOn rTable gBoolB7.expr = true := rfl
-theorem gBoolB7_degree : exprDegree gBoolB7.expr = 2 := rfl
-theorem gBoolB8_table : gBoolB8.table = "r" := rfl
-theorem gBoolB8_valid : exprValidOn rTable gBoolB8.expr = true := rfl
-theorem gBoolB8_degree : exprDegree gBoolB8.expr = 2 := rfl
-theorem gBoolB9_table : gBoolB9.table = "r" := rfl
-theorem gBoolB9_valid : exprValidOn rTable gBoolB9.expr = true := rfl
-theorem gBoolB9_degree : exprDegree gBoolB9.expr = 2 := rfl
-theorem gBoolB10_table : gBoolB10.table = "r" := rfl
-theorem gBoolB10_valid : exprValidOn rTable gBoolB10.expr = true := rfl
-theorem gBoolB10_degree : exprDegree gBoolB10.expr = 2 := rfl
-theorem gBoolB11_table : gBoolB11.table = "r" := rfl
-theorem gBoolB11_valid : exprValidOn rTable gBoolB11.expr = true := rfl
-theorem gBoolB11_degree : exprDegree gBoolB11.expr = 2 := rfl
-theorem gBoolB12_table : gBoolB12.table = "r" := rfl
-theorem gBoolB12_valid : exprValidOn rTable gBoolB12.expr = true := rfl
-theorem gBoolB12_degree : exprDegree gBoolB12.expr = 2 := rfl
-theorem gBoolB13_table : gBoolB13.table = "r" := rfl
-theorem gBoolB13_valid : exprValidOn rTable gBoolB13.expr = true := rfl
-theorem gBoolB13_degree : exprDegree gBoolB13.expr = 2 := rfl
-theorem gBoolB14_table : gBoolB14.table = "r" := rfl
-theorem gBoolB14_valid : exprValidOn rTable gBoolB14.expr = true := rfl
-theorem gBoolB14_degree : exprDegree gBoolB14.expr = 2 := rfl
-theorem gBoolB15_table : gBoolB15.table = "r" := rfl
-theorem gBoolB15_valid : exprValidOn rTable gBoolB15.expr = true := rfl
-theorem gBoolB15_degree : exprDegree gBoolB15.expr = 2 := rfl
-theorem gAndBits_table : gAndBits.table = "r" := rfl
-theorem gAndBits_valid : exprValidOn rTable gAndBits.expr = true := rfl
-theorem gAndBits_degree : exprDegree gAndBits.expr = 2 := rfl
 
-theorem wd_tables : (wDescriptor c).tables = [wTable c, rTable] := rfl
+theorem wd_tables : (wDescriptor c).tables = [wTable c, rTable, nTable] := rfl
 theorem wd_gates : (wDescriptor c).polyGates = wGates := rfl
 theorem wd_pulls : (wDescriptor c).logupPulls = wPulls := rfl
 theorem wd_buses : (wDescriptor c).linmemBuses = [] := rfl
@@ -973,10 +942,15 @@ theorem wd_bounds : (wDescriptor c).beforeBounds = [] := rfl
 theorem wd_keccak : (wDescriptor c).keccakCalls = [] := rfl
 theorem wd_find_w : findTable (wDescriptor c) "w" = some (wTable c) := rfl
 theorem wd_find_r : findTable (wDescriptor c) "r" = some rTable := rfl
+theorem wd_find_n : findTable (wDescriptor c) "n" = some nTable := rfl
 theorem wTable_name : (wTable c).name = "w" := rfl
 theorem wTable_logRows : (wTable c).logRows = rowsLog c.gates.length := rfl
 theorem rTable_name : rTable.name = "r" := rfl
-theorem rTable_logRows : rTable.logRows = 16 := rfl
+theorem rTable_logRows : rTable.logRows = 8 := rfl
+theorem nTable_name : nTable.name = "n" := rfl
+theorem nTable_logRows : nTable.logRows = 8 := rfl
+theorem nhVals_ok : nhVals.length = 256 ∧ nhVals.all (fun x => decide (x < p61)) = true := by decide +kernel
+theorem naVals_ok : naVals.length = 256 ∧ naVals.all (fun x => decide (x < p61)) = true := by decide +kernel
 set_option linter.unusedSimpArgs false in
 set_option maxRecDepth 16384 in
 set_option maxHeartbeats 8000000 in
@@ -1007,11 +981,14 @@ theorem wDescriptor_valid (hwf : WGatesWF c.gates) (hfit : c.gates.length ≤ 2 
   have p10 := eq_true (wColVals_lt c (fun _ g => wqmux g) p61 (fun r _ => Nat.lt_trans (wpre_lt_wqmux c.gates[r]?) (by decide)))
   have p11 := eq_true (wColVals_lt c (fun _ g => wqconst g) p61 (fun r _ => Nat.lt_trans (wpre_lt_wqconst c.gates[r]?) (by decide)))
   simp +decide [validateDescriptor, validateTable, wd_tables, wd_gates, wd_pulls, wd_buses, wd_bounds,
-    wd_keccak, wd_find_w, wd_find_r, wTable_name, wTable_logRows, rTable_name, rTable_logRows,
-    wTable, rTable, wDataCols, wRangeCols, wScaledCols, rDataCols, rBitCols, rAndMults, EmitColumn.name, h1, h2, hlen, v1, v2, v3, v4, p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11,
-    wGates, wGatesW, rGates, wPulls, wWirePulls, wAndPulls, wirePull, rangePull, scaledPull, andLoPull,
-    andHiPull, lo8, hi8, findColumn, tupleValidOn, affineValidOn,
-    isUnitNumerator, gBoolC0_table, gBoolC0_valid, gBoolC0_degree, gBoolC1_table, gBoolC1_valid, gBoolC1_degree, gBoolE_table, gBoolE_valid, gBoolE_degree, gAddLo_table, gAddLo_valid, gAddLo_degree, gAddHi_table, gAddHi_valid, gAddHi_degree, gSubLo_table, gSubLo_valid, gSubLo_degree, gSubHi_table, gSubHi_valid, gSubHi_degree, gLtuLo_table, gLtuLo_valid, gLtuLo_degree, gLtuHi_table, gLtuHi_valid, gLtuHi_degree, gLtuOLo_table, gLtuOLo_valid, gLtuOLo_degree, gLtuOHi_table, gLtuOHi_valid, gLtuOHi_degree, gMulLo_table, gMulLo_valid, gMulLo_degree, gMulHi_table, gMulHi_valid, gMulHi_degree, gMulhL0_table, gMulhL0_valid, gMulhL0_degree, gMulhL1_table, gMulhL1_valid, gMulhL1_degree, gMulhH0_table, gMulhH0_valid, gMulhH0_degree, gMulhH1_table, gMulhH1_valid, gMulhH1_degree, gAndLo_table, gAndLo_valid, gAndLo_degree, gAndHi_table, gAndHi_valid, gAndHi_degree, gOrLo_table, gOrLo_valid, gOrLo_degree, gOrHi_table, gOrHi_valid, gOrHi_degree, gXorLo_table, gXorLo_valid, gXorLo_degree, gXorHi_table, gXorHi_valid, gXorHi_degree, gMuxZ_table, gMuxZ_valid, gMuxZ_degree, gMuxTLo_table, gMuxTLo_valid, gMuxTLo_degree, gMuxTHi_table, gMuxTHi_valid, gMuxTHi_degree, gMuxOLo_table, gMuxOLo_valid, gMuxOLo_degree, gMuxOHi_table, gMuxOHi_valid, gMuxOHi_degree, gConstLo_table, gConstLo_valid, gConstLo_degree, gConstHi_table, gConstHi_valid, gConstHi_degree, gPubLo_table, gPubLo_valid, gPubLo_degree, gPubHi_table, gPubHi_valid, gPubHi_degree, gBoolB0_table, gBoolB0_valid, gBoolB0_degree, gBoolB1_table, gBoolB1_valid, gBoolB1_degree, gBoolB2_table, gBoolB2_valid, gBoolB2_degree, gBoolB3_table, gBoolB3_valid, gBoolB3_degree, gBoolB4_table, gBoolB4_valid, gBoolB4_degree, gBoolB5_table, gBoolB5_valid, gBoolB5_degree, gBoolB6_table, gBoolB6_valid, gBoolB6_degree, gBoolB7_table, gBoolB7_valid, gBoolB7_degree, gBoolB8_table, gBoolB8_valid, gBoolB8_degree, gBoolB9_table, gBoolB9_valid, gBoolB9_degree, gBoolB10_table, gBoolB10_valid, gBoolB10_degree, gBoolB11_table, gBoolB11_valid, gBoolB11_degree, gBoolB12_table, gBoolB12_valid, gBoolB12_degree, gBoolB13_table, gBoolB13_valid, gBoolB13_degree, gBoolB14_table, gBoolB14_valid, gBoolB14_degree, gBoolB15_table, gBoolB15_valid, gBoolB15_degree, gAndBits_table, gAndBits_valid, gAndBits_degree]
+    wd_keccak, wd_find_w, wd_find_r, wd_find_n, wTable_name, wTable_logRows, rTable_name, rTable_logRows,
+    nTable_name, nTable_logRows, nhVals_ok, naVals_ok,
+    wTable, rTable, nTable, wDataCols, wLimbCols, wByteCols, wNibCols, wRanged, wScaled, wAndLimbs, nibs, xnC,
+    ynC, anC, loB, hiB, rMultCols, nMultCols, EmitColumn.name, h1, h2, hlen, v1, v2, v3, v4, p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11,
+    wGates, wGatesW, wSplitGates, wNibGates, splitGate, nibXGate, nibYGate, nibALoGate, nibAHiGate, nib4,
+    wPulls, wWirePulls, wBytePulls, wScaledPulls, wNibPulls, wirePull, bytePull, scaledPull, nibPull,
+    findColumn, tupleValidOn, affineValidOn,
+    isUnitNumerator, gBoolC0_table, gBoolC0_valid, gBoolC0_degree, gBoolC1_table, gBoolC1_valid, gBoolC1_degree, gBoolE_table, gBoolE_valid, gBoolE_degree, gAddLo_table, gAddLo_valid, gAddLo_degree, gAddHi_table, gAddHi_valid, gAddHi_degree, gSubLo_table, gSubLo_valid, gSubLo_degree, gSubHi_table, gSubHi_valid, gSubHi_degree, gLtuLo_table, gLtuLo_valid, gLtuLo_degree, gLtuHi_table, gLtuHi_valid, gLtuHi_degree, gLtuOLo_table, gLtuOLo_valid, gLtuOLo_degree, gLtuOHi_table, gLtuOHi_valid, gLtuOHi_degree, gMulLo_table, gMulLo_valid, gMulLo_degree, gMulHi_table, gMulHi_valid, gMulHi_degree, gMulhL0_table, gMulhL0_valid, gMulhL0_degree, gMulhL1_table, gMulhL1_valid, gMulhL1_degree, gMulhH0_table, gMulhH0_valid, gMulhH0_degree, gMulhH1_table, gMulhH1_valid, gMulhH1_degree, gAndLo_table, gAndLo_valid, gAndLo_degree, gAndHi_table, gAndHi_valid, gAndHi_degree, gOrLo_table, gOrLo_valid, gOrLo_degree, gOrHi_table, gOrHi_valid, gOrHi_degree, gXorLo_table, gXorLo_valid, gXorLo_degree, gXorHi_table, gXorHi_valid, gXorHi_degree, gMuxZ_table, gMuxZ_valid, gMuxZ_degree, gMuxTLo_table, gMuxTLo_valid, gMuxTLo_degree, gMuxTHi_table, gMuxTHi_valid, gMuxTHi_degree, gMuxOLo_table, gMuxOLo_valid, gMuxOLo_degree, gMuxOHi_table, gMuxOHi_valid, gMuxOHi_degree, gConstLo_table, gConstLo_valid, gConstLo_degree, gConstHi_table, gConstHi_valid, gConstHi_degree, gPubLo_table, gPubLo_valid, gPubLo_degree, gPubHi_table, gPubHi_valid, gPubHi_degree]
   rfl
 
 end Valid
