@@ -229,22 +229,36 @@ pub fn down_sum_au(w: &MoeWeights, cols: &[usize], s: &Au, t: usize) -> Au {
     Au { v: one(&s.v), m: one(&s.m) }
 }
 
-/// `sum_j r_j W[rows[j], :]` for public rows of a [`QMat`] and field `r`: `cols` entries.
+/// `sum_j r_j W[rows[j], :]` for public rows of a [`QMat`] and field `r`: `cols` entries. As [`dot_q_split`]: each
+/// `r_j` in 32-bit halves, `i64` column sums over runs of `2^(30 - wbits)` rows folded into `i128`. Columns in parallel
+/// blocks.
 fn qt_r(m: &QMat, rows: &[usize], r: &[u64]) -> Vec<u64> {
-    let mut acc = vec![0i128; m.cols];
-    for (j, &row) in rows.iter().enumerate() {
-        let rj = r[j] as i128;
-        let (codes, lut) = m.row(row);
-        for (a, &b) in acc.iter_mut().zip(codes) {
-            *a += lut[b as usize] as i128 * rj;
-        }
-        if j % (1 << 20) == (1 << 20) - 1 {
-            for a in acc.iter_mut() {
-                *a = to_fp(*a) as i128;
+    let wb = qmat_bits(m);
+    assert!(wb <= 29);
+    let run = 1usize << (30 - wb);
+    const CB: usize = 512;
+    let parts = dark_pouw::par::par_map(m.cols.div_ceil(CB), |bi| {
+        let (c0, c1) = (bi * CB, ((bi + 1) * CB).min(m.cols));
+        let mut tot = vec![0i128; c1 - c0];
+        for (rr, rv) in rows.chunks(run).zip(r.chunks(run)) {
+            let mut lo = vec![0i64; c1 - c0];
+            let mut hi = vec![0i64; c1 - c0];
+            for (&row, &rj) in rr.iter().zip(rv) {
+                let (rl, rh) = ((rj & 0xFFFF_FFFF) as i64, (rj >> 32) as i64);
+                let (codes, lut) = m.row(row);
+                for (c, &q) in codes[c0..c1].iter().enumerate() {
+                    let wv = lut[q as usize] as i64;
+                    lo[c] += wv * rl;
+                    hi[c] += wv * rh;
+                }
+            }
+            for c in 0..c1 - c0 {
+                tot[c] += ((hi[c] as i128) << 32) + lo[c] as i128;
             }
         }
-    }
-    acc.into_iter().map(to_fp).collect()
+        tot.into_iter().map(to_fp).collect::<Vec<u64>>()
+    });
+    parts.concat()
 }
 
 fn dot_fp(a: &[u64], b: &[u64]) -> u64 {
