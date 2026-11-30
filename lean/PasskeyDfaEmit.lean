@@ -1,4 +1,5 @@
 import PanZk.Passkey.ClientDataDfaDescriptor
+import PanZk.Passkey.DfaXorAnd
 
 open Dsig.Ir
 open Dsig.Emit
@@ -34,8 +35,25 @@ def emitDfa (check : Bool) (lt : Nat) (out : System.FilePath) : IO UInt32 := do
     IO.println s!"OK {out}\tstates={cdjDfa.numStates}\talphabet={cdjDfa.alphabetSize}\ttransitions={cdjDfa.numStates * cdjDfa.alphabetSize}\tdelta_rows={1 <<< cdjLogDelta}\ttrace_rows={1 <<< lt}\tcbor_bytes={bytes.size}\tpin={pin}"
     return 0
 
+/-- The clientDataJSON automaton on `len` bytes padded to 256, as XOR-AND rows; the sink is the
+automaton's rejecting state. -/
+def cdjXorAnd (len : Nat) : String :=
+  PanZk.Zkvm.XorAnd.renderCircuit
+    (PanZk.Passkey.DfaXorAnd.dfaCircuit PanZk.Passkey.ClientDataDfa.cdjDfa
+      (PanZk.Passkey.ClientDataDfa.enc .dead) len (256 - len))
+
 def main (args : List String) : IO UInt32 := do
-  let usage := "usage: panzk-passkey-dfa-emit cdj-dfa [--check] LT OUT"
+  if let ["cdj-xorand", len] := args then
+    match len.toNat? with
+    | some n => if n ≤ 256 then IO.print (cdjXorAnd n); return 0 else IO.eprintln "LEN must be at most 256"; return 2
+    | none => IO.eprintln "LEN must be a natural number"; return 2
+  if let ["cdj-xorand", "--check", len, path] := args then
+    match len.toNat? with
+    | some n =>
+      if n ≤ 256 && (← IO.FS.readFile path) == cdjXorAnd n then IO.println s!"OK {path}"; return 0
+      else IO.eprintln s!"DIFFERS {path}"; return 1
+    | none => IO.eprintln "LEN must be a natural number"; return 2
+  let usage := "usage: panzk-passkey-dfa-emit cdj-dfa [--check] LT OUT | panzk-passkey-dfa-emit cdj-xorand [--check] LEN [FILE]"
   let (check, rest) := match args with
     | "cdj-dfa" :: "--check" :: r => (true, r)
     | "cdj-dfa" :: r => (false, r)
