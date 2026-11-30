@@ -16,8 +16,12 @@
 //! The columns of the range table `r` that the row index fixes, `b0..b15` and `an` (dsig's
 //! `rFixedColumns`), have no line: [`witness`] rebuilds them, `b_k` on row `j` is bit `k` of `j`
 //! and `an` is the `and` of the low and high bytes of `j`, and [`parse_columns`] refuses a file
-//! that supplies one. The Lean theorem `fileWitness_eq` says the assignment read this way is
-//! dsig's honest witness on every cell. A `.ports` file has one line per port word,
+//! that supplies one. A column the file and the rebuild leave unassigned is refused. In Lean,
+//! `fileWitness` is this reading of the lines `witnessText` renders, `fileWitness_eq` proves it
+//! is dsig's honest witness on every cell, and `committedLines_not_fixed`,
+//! `committedLines_keys_nodup` and `sparseFrom_canonical` prove the emitted lines pass every
+//! refusal here; that this parser reads the rendered text back to those lines is checked by the
+//! tests on the emitted files, not proved. A `.ports` file has one line per port word,
 //! `<in|out> <index> <name>` followed by the table, column and row of each of its cells, the low
 //! 32-bit half first (`portsText`); the Lean theorems `statementOf_input` and
 //! `statementOf_output` say the statement holds the halves of the word there.
@@ -26,6 +30,7 @@
 
 use dsig_field::rng::XofRng;
 use dsig_field::{Fp, Transcript};
+use dsig_piop::ir::ColumnKind;
 use dsig_piop::{
     DescriptorError, PiopDescriptor, PublicInputs, Witness, WitnessError, ZkPiopProof,
     ZkVerifyError, prove_zk, verify_zk,
@@ -182,7 +187,7 @@ pub fn parse_columns(text: &str) -> Result<Columns, String> {
         Some(["rows", r, "gates", g, "ports", n]) => (count(r)?, count(g)?, count(n)?),
         _ => return Err("the first line must be `rows R gates G ports N`".into()),
     };
-    if gates > rows || 2 * ports > gates {
+    if gates > rows || ports.checked_mul(2).is_none_or(|p| p > gates) {
         return Err("inconsistent header counts".into());
     }
     let (mut public, mut committed, mut sparse) = (Vec::new(), Vec::new(), Vec::new());
@@ -302,6 +307,11 @@ pub enum ColumnsError {
     },
     /// The descriptor's range table does not have [`RANGE_ROWS`] rows.
     RangeRows(usize),
+    /// The header's `rows` is not the row count of the descriptor's gate table `w`.
+    HeaderRows {
+        header: usize,
+        table: usize,
+    },
 }
 
 impl From<WitnessError> for ColumnsError {
@@ -316,6 +326,17 @@ pub fn witness<'d>(
     desc: &'d PiopDescriptor,
     columns: &Columns,
 ) -> Result<Witness<'d>, ColumnsError> {
+    let gate_rows = desc
+        .table("w")
+        .ok_or_else(|| WitnessError::UnknownTable("w".into()))?
+        .1
+        .rows();
+    if gate_rows != columns.rows {
+        return Err(ColumnsError::HeaderRows {
+            header: columns.rows,
+            table: gate_rows,
+        });
+    }
     let mut w = Witness::new(desc);
     for c in columns.public.iter().chain(&columns.committed) {
         w.set(&c.table, &c.column, fps(&c.values))?;
@@ -345,6 +366,17 @@ pub fn witness<'d>(
                 .map(|j| Fp::new(fixed_value(column, j).expect("a fixed column")))
                 .collect();
             w.set(RANGE_TABLE, column, values)?;
+        }
+    }
+    for t in desc.tables() {
+        for c in t.columns() {
+            if c.kind() != ColumnKind::Preprocessed && w.get(t.name(), c.name()).is_none() {
+                return Err(WitnessError::Missing {
+                    table: t.name().into(),
+                    column: c.name().into(),
+                }
+                .into());
+            }
         }
     }
     Ok(w)
