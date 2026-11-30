@@ -14,8 +14,8 @@ descriptor whose satisfying assignments are derivations of a public goal fact fr
 the variables `x{v}`, the row's fact `hr`, `h{j}`, its `rank`, and for each body slot `k` the
 slot flag `b{k}`, the body fact `br{k}`, `ba{k}_{j}` and that fact's rank `q{k}`.
 
-`goal` (2 rows): row 0 carries the public goal `grel`, `ga{j}` and the committed inverse `ginv`
-of `grel`.
+`goal` (2 rows, `sel = [1, 0]`): row 0 carries the public goal `grel`, `ga{j}` and the committed
+inverse `inv` of `grel`.
 
 `rng` (`2^logRange` rows): the range table of every bound.
 
@@ -109,7 +109,7 @@ def factTable (c : DatalogCircuit) : EmitTable :=
 def goalTable (c : DatalogCircuit) : EmitTable :=
   { name := "goal"
     logRows := 1
-    columns := [.preprocessedValues "gsel" [1, 0], .pubCol "grel", .committed "ginv"] ++
+    columns := [.preprocessedValues "sel" [1, 0], .pubCol "grel", .committed "inv"] ++
       (List.range c.prog.width).map (fun j => .pubCol (gaCol j)) }
 
 def rngTable (c : DatalogCircuit) : EmitTable :=
@@ -145,7 +145,7 @@ def actGate (rules : Nat) : EmitPolyGate :=
 
 def goalGate : EmitPolyGate :=
   { name := "goal_nz", table := "goal",
-    expr := .mul [.col "gsel", .sub (.mul [.col "grel", .col "ginv"]) (.const 1)] }
+    expr := .mul [.col "sel", .sub (.mul [.col "grel", .col "inv"]) (.const 1)] }
 
 def factBoolGates (c : DatalogCircuit) : List EmitPolyGate :=
   [mkBoolGate "bool_edb" "fact" "edb"] ++
@@ -159,7 +159,7 @@ def bodyPull (width k : Nat) : EmitLogUpPull :=
     targetTuple := .col "hr" :: hTuple width ++ [.col "rank"] }
 
 def goalPull (width : Nat) : EmitLogUpPull :=
-  { name := "goal", source := "goal", target := "fact", selector := .col "gsel", multiplicity := "mg",
+  { name := "goal", source := "goal", target := "fact", selector := .col "sel", multiplicity := "mg",
     sourceTuple := .col "grel" :: (List.range width).map (fun j => .col (gaCol j))
     targetTuple := .col "hr" :: hTuple width }
 
@@ -565,7 +565,7 @@ def buildDatalogWitness (c : DatalogCircuit) (edb : List Fact) (goal : Fact) :
        ("fact", qCol k, col fun r => ((slotAt r k).map (·.2.2.1)).getD 0),
        ("fact", mCol k, col fun t => count fun r => (slotAt r k).any (·.2.2.2 == t))] ++
       (List.range w).map fun j => ("fact", baCol k j, col fun r => ((slotAt r k).map (·.2.1.getD j 0)).getD 0)) ++
-    [("goal", "ginv", [Fp61.ofNat (fpInv goal.1), Fp61.ofNat 0]),
+    [("goal", "inv", [Fp61.ofNat (fpInv goal.1), Fp61.ofNat 0]),
      ("rng", "nr", (List.range RT).map fun v => Fp61.ofNat (count fun r => rankOf r == v))] ++
     (List.range c.slots).map (fun k => ("rng", nlCol k, (List.range RT).map fun v =>
       Fp61.ofNat (count fun r => (slotAt r k).any fun s => rankOf r == s.2.2.1 + 1 + v)))⟩
