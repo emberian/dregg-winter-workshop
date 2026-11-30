@@ -12,7 +12,11 @@ The crate also has relation front ends:
 - `xorand`: panzk's XOR-AND circuits (Lean `PanZk.Zkvm.XorAnd`), so the SHA-256 circuit covered by
   `sha256_xorand_sound` can be encrypted to;
 - `escrow`: "a leaf under this meter-signed Merkle root is a telemetry batch outside the
-  envelope", which is aikwua's `Within` negated, under an RFC 6962 or one-compression Merkle tree.
+  envelope", which is aikwua's `Within` negated, under an RFC 6962 or one-compression Merkle tree;
+- `horn`: positive Datalog (dsig-v2's `Dsig.Datalog.Positive`) over public facts and secret facts
+  committed by SHA-256. The statement is "there are secret facts with this commitment under
+  which the goal is derivable in at most `T` steps". With every fact public, derivability is
+  decidable, and witness encryption would amount to publishing when true.
 
 This is a research implementation. Nobody has audited it. Read **Security** before you escrow
 anything with it.
@@ -112,12 +116,21 @@ Measured sizes and timings are recorded in `notes/witness-encryption.md` at the 
 
 - The admissibility certificate is not recomputed here (see above). Neither is a larger-N
   certificate, which would need the inverse-theorem checks of the paper's Lemma B.2.
-- No Lean proof yet that each front end's Boolean solutions are exactly its relation's
-  witnesses. The Rust tests check each front end against a native reference (`sha2`,
-  `sha2::compress256` with panzk's evaluator, `escrow::holds`). For each, they also check that
-  no single unknown of an honest assignment can flip alone (`Bqs::free_single_flips`). The
-  envelope comparator is checked exhaustively.
-- Horn relations (dsig-v2 `Dsig.Horn`) have no front end yet.
+- Lean proofs of the front ends. `lean/WitnessEnc/XorAndBqs.lean` proves the XOR-AND
+  translation sound (`toBqs_sound`): a solution of the system gives a circuit assignment
+  satisfying panzk's `Sat` with the fixed inputs and the required outputs. With panzk's
+  `sha256_xorand_sound` this covers SHA-256 compression statements built from panzk's
+  circuit. An ignored Rust test compares `xorand.rs` with the Lean definition constraint by
+  constraint. Still unproved:
+  - the converse (honest assignments satisfy the system);
+  - `WellFormed` of panzk's circuit inside Lean (panzk's parser checks it at run time);
+  - the carry-linear SHA-256 encoding, the escrow relation and the Horn relation.
+
+  The Rust tests check each front end against a native reference (`sha2`,
+  `sha2::compress256` with panzk's evaluator, `escrow::holds`, `horn::holds` with a
+  least-model evaluator). For SHA-256, XOR-AND and the escrow, they also check that no single
+  unknown of an honest assignment can flip alone (`Bqs::free_single_flips`). The envelope
+  comparator is checked exhaustively.
 - The search does one full `G_T` multiplication per giant step. The paper's XTR-style trace
   recurrence (6 base-field multiplications per candidate) is not implemented.
 - The whole scheme has not yet been cross-checked against an independent implementation.
