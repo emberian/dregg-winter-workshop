@@ -49,7 +49,7 @@ For **SLH-DSA (FIPS 205)**, the public assembler uses the standard wire format. 
 | **Baggy** | Stateless signing; cached public upper layers, pruned PORS+FP few-time tree | At most 71,654 B |
 | **Jorts** / **JortsPoseidon2** | Stateful, one online round after preprocessing; Poseidon2 variant feeds Hem | 4,328–4,776 B |
 | **Corduroy** | Stateless Poseidon2 hypertree for public aggregation | 76,896 B |
-| **FrontierSumFts** (`fts-compact-1122`) | Single-use live votes; SIMD batch verification | 1,122 B; 1,194 B as a `RotatedEpochVote` (8-byte epoch, 32-byte digest, 32-byte next root), before transport framing |
+| **FrontierSumFts** (`fts-compact-1122`) | Single-use live votes; SIMD batch verification | 1,122 B; 1,194 B as a `RotatedEpochVote`: the signature after a 72-byte header (8-byte epoch, 32-byte digest, 32-byte next root), before transport framing |
 
 ### Quorum switching: share a key without reusing a leaf
 
