@@ -19,292 +19,163 @@ open Hfhss.ConcreteSecurity
 
 
 def tier1TwoCorrupt.classical.blocks0 : List Block :=
-  [mkBlock tier1TwoCorrupt.weights 0 2303 327 [],
-   mkBlock tier1TwoCorrupt.weights 2 2301 327 [],
-   mkBlock tier1TwoCorrupt.weights 4 2299 327 [],
-   mkBlock tier1TwoCorrupt.weights 6 2297 327 []]
+  [mkBlock tier1TwoCorrupt.weights 0 2303 401 [],
+   mkBlock tier1TwoCorrupt.weights 2 2301 401 [],
+   mkBlock tier1TwoCorrupt.weights 4 2299 401 [],
+   mkBlock tier1TwoCorrupt.weights 6 2297 401 [],
+   mkBlock tier1TwoCorrupt.weights 8 2295 401 [],
+   mkBlock tier1TwoCorrupt.weights 10 2293 401 [],
+   mkBlock tier1TwoCorrupt.weights 12 2291 401 [],
+   mkBlock tier1TwoCorrupt.weights 14 2289 401 []]
 
 def tier1TwoCorrupt.classical.blocks1 : List Block :=
-  [mkBlock tier1TwoCorrupt.weights 8 2295 327 [],
-   mkBlock tier1TwoCorrupt.weights 10 2293 327 [],
-   mkBlock tier1TwoCorrupt.weights 12 2291 327 [],
-   mkBlock tier1TwoCorrupt.weights 14 2289 327 []]
+  [mkBlock tier1TwoCorrupt.weights 16 2287 401 [],
+   mkBlock tier1TwoCorrupt.weights 18 2285 401 [],
+   mkBlock tier1TwoCorrupt.weights 20 2283 401 [],
+   mkBlock tier1TwoCorrupt.weights 22 2281 401 [],
+   mkBlock tier1TwoCorrupt.weights 24 2279 401 [],
+   mkBlock tier1TwoCorrupt.weights 26 2277 401 [],
+   mkBlock tier1TwoCorrupt.weights 28 2275 401 [],
+   mkBlock tier1TwoCorrupt.weights 30 2273 401 []]
 
 def tier1TwoCorrupt.classical.blocks2 : List Block :=
-  [mkBlock tier1TwoCorrupt.weights 16 2287 327 [],
-   mkBlock tier1TwoCorrupt.weights 18 2285 327 [],
-   mkBlock tier1TwoCorrupt.weights 20 2283 327 [],
-   mkBlock tier1TwoCorrupt.weights 22 2281 327 []]
+  [mkBlock tier1TwoCorrupt.weights 32 2271 401 [],
+   mkBlock tier1TwoCorrupt.weights 34 2269 401 [],
+   mkBlock tier1TwoCorrupt.weights 36 2267 401 [54],
+   mkBlock tier1TwoCorrupt.weights 38 2265 401 [57],
+   mkBlock tier1TwoCorrupt.weights 40 2263 401 [60],
+   mkBlock tier1TwoCorrupt.weights 42 2261 401 [63],
+   mkBlock tier1TwoCorrupt.weights 44 2259 401 [66],
+   mkBlock tier1TwoCorrupt.weights 46 2257 401 [69]]
 
 def tier1TwoCorrupt.classical.blocks3 : List Block :=
-  [mkBlock tier1TwoCorrupt.weights 24 2279 327 [],
-   mkBlock tier1TwoCorrupt.weights 26 2277 327 [],
-   mkBlock tier1TwoCorrupt.weights 28 2275 327 [],
-   mkBlock tier1TwoCorrupt.weights 30 2273 327 []]
+  [mkBlock tier1TwoCorrupt.weights 48 2255 401 [71],
+   mkBlock tier1TwoCorrupt.weights 50 2253 401 [75],
+   mkBlock tier1TwoCorrupt.weights 52 2251 401 [77],
+   mkBlock tier1TwoCorrupt.weights 54 2249 401 [80],
+   mkBlock tier1TwoCorrupt.weights 56 2247 401 [83],
+   mkBlock tier1TwoCorrupt.weights 58 2245 401 [85],
+   mkBlock tier1TwoCorrupt.weights 60 2243 401 [89],
+   mkBlock tier1TwoCorrupt.weights 62 2241 401 [91]]
 
 def tier1TwoCorrupt.classical.blocks4 : List Block :=
-  [mkBlock tier1TwoCorrupt.weights 32 2271 327 [],
-   mkBlock tier1TwoCorrupt.weights 34 2269 327 [],
-   mkBlock tier1TwoCorrupt.weights 36 2267 327 [],
-   mkBlock tier1TwoCorrupt.weights 38 2265 327 []]
+  [mkBlock tier1TwoCorrupt.weights 64 2239 401 [94],
+   mkBlock tier1TwoCorrupt.weights 66 2237 401 [97],
+   mkBlock tier1TwoCorrupt.weights 68 2235 401 [100],
+   mkBlock tier1TwoCorrupt.weights 70 2233 401 [103],
+   mkBlock tier1TwoCorrupt.weights 72 2231 401 [106],
+   mkBlock tier1TwoCorrupt.weights 74 2229 401 [108],
+   mkBlock tier1TwoCorrupt.weights 76 2227 401 [112],
+   mkBlock tier1TwoCorrupt.weights 78 2225 401 [114]]
 
 def tier1TwoCorrupt.classical.blocks5 : List Block :=
-  [mkBlock tier1TwoCorrupt.weights 40 2263 327 [],
-   mkBlock tier1TwoCorrupt.weights 42 2261 327 [],
-   mkBlock tier1TwoCorrupt.weights 44 2259 327 [],
-   mkBlock tier1TwoCorrupt.weights 46 2257 327 []]
+  [mkBlock tier1TwoCorrupt.weights 80 2223 401 [117],
+   mkBlock tier1TwoCorrupt.weights 82 2221 401 [120],
+   mkBlock tier1TwoCorrupt.weights 84 2219 401 [123],
+   mkBlock tier1TwoCorrupt.weights 86 2217 401 [126],
+   mkBlock tier1TwoCorrupt.weights 88 2215 401 [128],
+   mkBlock tier1TwoCorrupt.weights 90 2213 401 [132],
+   mkBlock tier1TwoCorrupt.weights 92 2211 401 [134],
+   mkBlock tier1TwoCorrupt.weights 94 2209 401 [137]]
 
 def tier1TwoCorrupt.classical.blocks6 : List Block :=
-  [mkBlock tier1TwoCorrupt.weights 48 2255 327 [],
-   mkBlock tier1TwoCorrupt.weights 50 2253 327 [],
-   mkBlock tier1TwoCorrupt.weights 52 2251 327 [],
-   mkBlock tier1TwoCorrupt.weights 54 2249 327 []]
+  [mkBlock tier1TwoCorrupt.weights 96 2207 401 [140],
+   mkBlock tier1TwoCorrupt.weights 98 2205 401 [143],
+   mkBlock tier1TwoCorrupt.weights 100 2203 401 [143],
+   mkBlock tier1TwoCorrupt.weights 102 2201 401 [143],
+   mkBlock tier1TwoCorrupt.weights 104 2199 401 [143],
+   mkBlock tier1TwoCorrupt.weights 106 2197 401 [143],
+   mkBlock tier1TwoCorrupt.weights 108 2195 401 [143],
+   mkBlock tier1TwoCorrupt.weights 110 2193 401 [143]]
 
 def tier1TwoCorrupt.classical.blocks7 : List Block :=
-  [mkBlock tier1TwoCorrupt.weights 56 2247 327 [],
-   mkBlock tier1TwoCorrupt.weights 58 2245 327 [],
-   mkBlock tier1TwoCorrupt.weights 60 2243 327 [],
-   mkBlock tier1TwoCorrupt.weights 62 2241 327 []]
+  [mkBlock tier1TwoCorrupt.weights 112 2191 401 [143],
+   mkBlock tier1TwoCorrupt.weights 114 2189 401 [143],
+   mkBlock tier1TwoCorrupt.weights 116 2187 401 [143],
+   mkBlock tier1TwoCorrupt.weights 118 2185 401 [143],
+   mkBlock tier1TwoCorrupt.weights 120 2183 401 [143],
+   mkBlock tier1TwoCorrupt.weights 122 2181 401 [143],
+   mkBlock tier1TwoCorrupt.weights 124 2179 401 [143],
+   mkBlock tier1TwoCorrupt.weights 126 2177 401 [143]]
 
 def tier1TwoCorrupt.classical.blocks8 : List Block :=
-  [mkBlock tier1TwoCorrupt.weights 64 2239 327 [],
-   mkBlock tier1TwoCorrupt.weights 66 2237 327 [],
-   mkBlock tier1TwoCorrupt.weights 68 2235 327 [],
-   mkBlock tier1TwoCorrupt.weights 70 2233 327 []]
+  [mkBlock tier1TwoCorrupt.weights 128 2169 401 [143],
+   mkBlock tier1TwoCorrupt.weights 136 2161 401 [143],
+   mkBlock tier1TwoCorrupt.weights 144 2153 401 [143],
+   mkBlock tier1TwoCorrupt.weights 152 2145 401 [143],
+   mkBlock tier1TwoCorrupt.weights 160 2137 401 [143],
+   mkBlock tier1TwoCorrupt.weights 168 2129 401 [143],
+   mkBlock tier1TwoCorrupt.weights 176 2123 401 [143]]
 
-def tier1TwoCorrupt.classical.blocks9 : List Block :=
-  [mkBlock tier1TwoCorrupt.weights 72 2231 327 [],
-   mkBlock tier1TwoCorrupt.weights 74 2229 327 [],
-   mkBlock tier1TwoCorrupt.weights 76 2227 327 [],
-   mkBlock tier1TwoCorrupt.weights 78 2225 327 []]
+def tier1TwoCorrupt.classical.blocks9.b : Block :=
+  mkBlock tier1TwoCorrupt.weights 182 0 50 [57, 71, 143]
 
-def tier1TwoCorrupt.classical.blocks10 : List Block :=
-  [mkBlock tier1TwoCorrupt.weights 80 2223 327 [],
-   mkBlock tier1TwoCorrupt.weights 82 2221 327 [],
-   mkBlock tier1TwoCorrupt.weights 84 2219 327 [],
-   mkBlock tier1TwoCorrupt.weights 86 2217 327 []]
-
-def tier1TwoCorrupt.classical.blocks11 : List Block :=
-  [mkBlock tier1TwoCorrupt.weights 88 2215 327 [],
-   mkBlock tier1TwoCorrupt.weights 90 2213 327 [],
-   mkBlock tier1TwoCorrupt.weights 92 2211 327 [],
-   mkBlock tier1TwoCorrupt.weights 94 2209 327 []]
-
-def tier1TwoCorrupt.classical.blocks12 : List Block :=
-  [mkBlock tier1TwoCorrupt.weights 96 2207 327 [],
-   mkBlock tier1TwoCorrupt.weights 98 2205 327 [],
-   mkBlock tier1TwoCorrupt.weights 100 2203 327 [64],
-   mkBlock tier1TwoCorrupt.weights 102 2201 327 [65]]
-
-def tier1TwoCorrupt.classical.blocks13 : List Block :=
-  [mkBlock tier1TwoCorrupt.weights 104 2199 327 [66],
-   mkBlock tier1TwoCorrupt.weights 106 2197 327 [67],
-   mkBlock tier1TwoCorrupt.weights 108 2195 327 [68],
-   mkBlock tier1TwoCorrupt.weights 110 2193 327 [69]]
-
-def tier1TwoCorrupt.classical.blocks14 : List Block :=
-  [mkBlock tier1TwoCorrupt.weights 112 2191 327 [70],
-   mkBlock tier1TwoCorrupt.weights 114 2189 327 [71],
-   mkBlock tier1TwoCorrupt.weights 116 2187 327 [72],
-   mkBlock tier1TwoCorrupt.weights 118 2185 327 [73]]
-
-def tier1TwoCorrupt.classical.blocks15 : List Block :=
-  [mkBlock tier1TwoCorrupt.weights 120 2183 327 [74],
-   mkBlock tier1TwoCorrupt.weights 122 2181 327 [76],
-   mkBlock tier1TwoCorrupt.weights 124 2179 327 [76],
-   mkBlock tier1TwoCorrupt.weights 126 2177 327 [78]]
-
-def tier1TwoCorrupt.classical.blocks16 : List Block :=
-  [mkBlock tier1TwoCorrupt.weights 128 2169 327 [78, 81],
-   mkBlock tier1TwoCorrupt.weights 136 2161 327 [82, 87],
-   mkBlock tier1TwoCorrupt.weights 144 2153 327 [86, 92],
-   mkBlock tier1TwoCorrupt.weights 152 2145 327 [90, 97]]
-
-def tier1TwoCorrupt.classical.blocks17 : List Block :=
-  [mkBlock tier1TwoCorrupt.weights 160 2137 327 [94, 103],
-   mkBlock tier1TwoCorrupt.weights 168 2129 327 [99, 108],
-   mkBlock tier1TwoCorrupt.weights 176 2121 327 [103, 113],
-   mkBlock tier1TwoCorrupt.weights 184 2113 327 [107, 112]]
-
-def tier1TwoCorrupt.classical.blocks18 : List Block :=
-  [mkBlock tier1TwoCorrupt.weights 192 2105 327 [111, 112],
-   mkBlock tier1TwoCorrupt.weights 200 2097 327 [115],
-   mkBlock tier1TwoCorrupt.weights 208 2089 327 [119],
-   mkBlock tier1TwoCorrupt.weights 216 2081 327 [124]]
-
-def tier1TwoCorrupt.classical.blocks19 : List Block :=
-  [mkBlock tier1TwoCorrupt.weights 224 2073 327 [128],
-   mkBlock tier1TwoCorrupt.weights 232 2065 327 [132],
-   mkBlock tier1TwoCorrupt.weights 240 2057 327 [132],
-   mkBlock tier1TwoCorrupt.weights 248 2049 327 [132]]
-
-def tier1TwoCorrupt.classical.blocks20 : List Block :=
-  [mkBlock tier1TwoCorrupt.weights 256 2041 327 [132],
-   mkBlock tier1TwoCorrupt.weights 264 2033 327 [132],
-   mkBlock tier1TwoCorrupt.weights 272 2025 327 [132],
-   mkBlock tier1TwoCorrupt.weights 280 2017 327 [132]]
-
-def tier1TwoCorrupt.classical.blocks21 : List Block :=
-  [mkBlock tier1TwoCorrupt.weights 288 2009 327 [132],
-   mkBlock tier1TwoCorrupt.weights 296 2001 327 [132],
-   mkBlock tier1TwoCorrupt.weights 304 1993 327 [132],
-   mkBlock tier1TwoCorrupt.weights 312 1985 327 [132]]
-
-def tier1TwoCorrupt.classical.blocks22 : List Block :=
-  [mkBlock tier1TwoCorrupt.weights 320 1977 327 [132],
-   mkBlock tier1TwoCorrupt.weights 328 1969 327 [132],
-   mkBlock tier1TwoCorrupt.weights 336 1961 327 [132],
-   mkBlock tier1TwoCorrupt.weights 344 1953 327 [132]]
-
-def tier1TwoCorrupt.classical.blocks23 : List Block :=
-  [mkBlock tier1TwoCorrupt.weights 352 1945 327 [132],
-   mkBlock tier1TwoCorrupt.weights 360 1937 327 [132],
-   mkBlock tier1TwoCorrupt.weights 368 1929 327 [132],
-   mkBlock tier1TwoCorrupt.weights 376 1921 327 [132]]
-
-def tier1TwoCorrupt.classical.blocks24 : List Block :=
-  [mkBlock tier1TwoCorrupt.weights 384 1913 327 [132],
-   mkBlock tier1TwoCorrupt.weights 392 1905 327 [132],
-   mkBlock tier1TwoCorrupt.weights 400 1903 327 [132]]
-
-def tier1TwoCorrupt.classical.blocks25.b : Block :=
-  mkBlock tier1TwoCorrupt.weights 402 0 50 [57, 65, 132]
-
-def tier1TwoCorrupt.classical.blocks25 : List Block := [tier1TwoCorrupt.classical.blocks25.b]
+def tier1TwoCorrupt.classical.blocks9 : List Block := [tier1TwoCorrupt.classical.blocks9.b]
 
 def tier1TwoCorrupt.classical.blocks : List Block :=
-  tier1TwoCorrupt.classical.blocks0 ++ (tier1TwoCorrupt.classical.blocks1 ++ (tier1TwoCorrupt.classical.blocks2 ++ (tier1TwoCorrupt.classical.blocks3 ++ (tier1TwoCorrupt.classical.blocks4 ++ (tier1TwoCorrupt.classical.blocks5 ++ (tier1TwoCorrupt.classical.blocks6 ++ (tier1TwoCorrupt.classical.blocks7 ++ (tier1TwoCorrupt.classical.blocks8 ++ (tier1TwoCorrupt.classical.blocks9 ++ (tier1TwoCorrupt.classical.blocks10 ++ (tier1TwoCorrupt.classical.blocks11 ++ (tier1TwoCorrupt.classical.blocks12 ++ (tier1TwoCorrupt.classical.blocks13 ++ (tier1TwoCorrupt.classical.blocks14 ++ (tier1TwoCorrupt.classical.blocks15 ++ (tier1TwoCorrupt.classical.blocks16 ++ (tier1TwoCorrupt.classical.blocks17 ++ (tier1TwoCorrupt.classical.blocks18 ++ (tier1TwoCorrupt.classical.blocks19 ++ (tier1TwoCorrupt.classical.blocks20 ++ (tier1TwoCorrupt.classical.blocks21 ++ (tier1TwoCorrupt.classical.blocks22 ++ (tier1TwoCorrupt.classical.blocks23 ++ (tier1TwoCorrupt.classical.blocks24 ++ (tier1TwoCorrupt.classical.blocks25)))))))))))))))))))))))))
+  tier1TwoCorrupt.classical.blocks0 ++ (tier1TwoCorrupt.classical.blocks1 ++ (tier1TwoCorrupt.classical.blocks2 ++ (tier1TwoCorrupt.classical.blocks3 ++ (tier1TwoCorrupt.classical.blocks4 ++ (tier1TwoCorrupt.classical.blocks5 ++ (tier1TwoCorrupt.classical.blocks6 ++ (tier1TwoCorrupt.classical.blocks7 ++ (tier1TwoCorrupt.classical.blocks8 ++ (tier1TwoCorrupt.classical.blocks9)))))))))
 
 theorem tier1TwoCorrupt.classical.hyb0 :
-    hybridChunkOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 594 5 tier1TwoCorrupt.weights 407 1903 327 tier1TwoCorrupt.classical.blocks0 = true := by decide +kernel
+    hybridChunkOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 129 1 tier1TwoCorrupt.weights 442 2123 401 tier1TwoCorrupt.classical.blocks0 = true := by decide +kernel
 
 theorem tier1TwoCorrupt.classical.hyb1 :
-    hybridChunkOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 594 5 tier1TwoCorrupt.weights 407 1903 327 tier1TwoCorrupt.classical.blocks1 = true := by decide +kernel
+    hybridChunkOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 129 1 tier1TwoCorrupt.weights 442 2123 401 tier1TwoCorrupt.classical.blocks1 = true := by decide +kernel
 
 theorem tier1TwoCorrupt.classical.hyb2 :
-    hybridChunkOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 594 5 tier1TwoCorrupt.weights 407 1903 327 tier1TwoCorrupt.classical.blocks2 = true := by decide +kernel
+    hybridChunkOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 129 1 tier1TwoCorrupt.weights 442 2123 401 tier1TwoCorrupt.classical.blocks2 = true := by decide +kernel
 
 theorem tier1TwoCorrupt.classical.hyb3 :
-    hybridChunkOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 594 5 tier1TwoCorrupt.weights 407 1903 327 tier1TwoCorrupt.classical.blocks3 = true := by decide +kernel
+    hybridChunkOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 129 1 tier1TwoCorrupt.weights 442 2123 401 tier1TwoCorrupt.classical.blocks3 = true := by decide +kernel
 
 theorem tier1TwoCorrupt.classical.hyb4 :
-    hybridChunkOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 594 5 tier1TwoCorrupt.weights 407 1903 327 tier1TwoCorrupt.classical.blocks4 = true := by decide +kernel
+    hybridChunkOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 129 1 tier1TwoCorrupt.weights 442 2123 401 tier1TwoCorrupt.classical.blocks4 = true := by decide +kernel
 
 theorem tier1TwoCorrupt.classical.hyb5 :
-    hybridChunkOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 594 5 tier1TwoCorrupt.weights 407 1903 327 tier1TwoCorrupt.classical.blocks5 = true := by decide +kernel
+    hybridChunkOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 129 1 tier1TwoCorrupt.weights 442 2123 401 tier1TwoCorrupt.classical.blocks5 = true := by decide +kernel
 
 theorem tier1TwoCorrupt.classical.hyb6 :
-    hybridChunkOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 594 5 tier1TwoCorrupt.weights 407 1903 327 tier1TwoCorrupt.classical.blocks6 = true := by decide +kernel
+    hybridChunkOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 129 1 tier1TwoCorrupt.weights 442 2123 401 tier1TwoCorrupt.classical.blocks6 = true := by decide +kernel
 
 theorem tier1TwoCorrupt.classical.hyb7 :
-    hybridChunkOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 594 5 tier1TwoCorrupt.weights 407 1903 327 tier1TwoCorrupt.classical.blocks7 = true := by decide +kernel
+    hybridChunkOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 129 1 tier1TwoCorrupt.weights 442 2123 401 tier1TwoCorrupt.classical.blocks7 = true := by decide +kernel
 
 theorem tier1TwoCorrupt.classical.hyb8 :
-    hybridChunkOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 594 5 tier1TwoCorrupt.weights 407 1903 327 tier1TwoCorrupt.classical.blocks8 = true := by decide +kernel
+    hybridChunkOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 129 1 tier1TwoCorrupt.weights 442 2123 401 tier1TwoCorrupt.classical.blocks8 = true := by decide +kernel
+
+theorem tier1TwoCorrupt.classical.hyb9.s0 :
+    blockSliceOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 129 1 tier1TwoCorrupt.weights tier1TwoCorrupt.classical.blocks9.b 50 196 = true := by decide +kernel
+
+theorem tier1TwoCorrupt.classical.hyb9.s1 :
+    blockSliceOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 129 1 tier1TwoCorrupt.weights tier1TwoCorrupt.classical.blocks9.b 246 196 = true := by decide +kernel
 
 theorem tier1TwoCorrupt.classical.hyb9 :
-    hybridChunkOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 594 5 tier1TwoCorrupt.weights 407 1903 327 tier1TwoCorrupt.classical.blocks9 = true := by decide +kernel
-
-theorem tier1TwoCorrupt.classical.hyb10 :
-    hybridChunkOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 594 5 tier1TwoCorrupt.weights 407 1903 327 tier1TwoCorrupt.classical.blocks10 = true := by decide +kernel
-
-theorem tier1TwoCorrupt.classical.hyb11 :
-    hybridChunkOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 594 5 tier1TwoCorrupt.weights 407 1903 327 tier1TwoCorrupt.classical.blocks11 = true := by decide +kernel
-
-theorem tier1TwoCorrupt.classical.hyb12 :
-    hybridChunkOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 594 5 tier1TwoCorrupt.weights 407 1903 327 tier1TwoCorrupt.classical.blocks12 = true := by decide +kernel
-
-theorem tier1TwoCorrupt.classical.hyb13 :
-    hybridChunkOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 594 5 tier1TwoCorrupt.weights 407 1903 327 tier1TwoCorrupt.classical.blocks13 = true := by decide +kernel
-
-theorem tier1TwoCorrupt.classical.hyb14 :
-    hybridChunkOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 594 5 tier1TwoCorrupt.weights 407 1903 327 tier1TwoCorrupt.classical.blocks14 = true := by decide +kernel
-
-theorem tier1TwoCorrupt.classical.hyb15 :
-    hybridChunkOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 594 5 tier1TwoCorrupt.weights 407 1903 327 tier1TwoCorrupt.classical.blocks15 = true := by decide +kernel
-
-theorem tier1TwoCorrupt.classical.hyb16 :
-    hybridChunkOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 594 5 tier1TwoCorrupt.weights 407 1903 327 tier1TwoCorrupt.classical.blocks16 = true := by decide +kernel
-
-theorem tier1TwoCorrupt.classical.hyb17 :
-    hybridChunkOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 594 5 tier1TwoCorrupt.weights 407 1903 327 tier1TwoCorrupt.classical.blocks17 = true := by decide +kernel
-
-theorem tier1TwoCorrupt.classical.hyb18 :
-    hybridChunkOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 594 5 tier1TwoCorrupt.weights 407 1903 327 tier1TwoCorrupt.classical.blocks18 = true := by decide +kernel
-
-theorem tier1TwoCorrupt.classical.hyb19 :
-    hybridChunkOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 594 5 tier1TwoCorrupt.weights 407 1903 327 tier1TwoCorrupt.classical.blocks19 = true := by decide +kernel
-
-theorem tier1TwoCorrupt.classical.hyb20 :
-    hybridChunkOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 594 5 tier1TwoCorrupt.weights 407 1903 327 tier1TwoCorrupt.classical.blocks20 = true := by decide +kernel
-
-theorem tier1TwoCorrupt.classical.hyb21 :
-    hybridChunkOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 594 5 tier1TwoCorrupt.weights 407 1903 327 tier1TwoCorrupt.classical.blocks21 = true := by decide +kernel
-
-theorem tier1TwoCorrupt.classical.hyb22 :
-    hybridChunkOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 594 5 tier1TwoCorrupt.weights 407 1903 327 tier1TwoCorrupt.classical.blocks22 = true := by decide +kernel
-
-theorem tier1TwoCorrupt.classical.hyb23 :
-    hybridChunkOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 594 5 tier1TwoCorrupt.weights 407 1903 327 tier1TwoCorrupt.classical.blocks23 = true := by decide +kernel
-
-theorem tier1TwoCorrupt.classical.hyb24 :
-    hybridChunkOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 594 5 tier1TwoCorrupt.weights 407 1903 327 tier1TwoCorrupt.classical.blocks24 = true := by decide +kernel
-
-theorem tier1TwoCorrupt.classical.hyb25.s0 :
-    blockSliceOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 594 5 tier1TwoCorrupt.weights tier1TwoCorrupt.classical.blocks25.b 50 178 = true := by decide +kernel
-
-theorem tier1TwoCorrupt.classical.hyb25.s1 :
-    blockSliceOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 594 5 tier1TwoCorrupt.weights tier1TwoCorrupt.classical.blocks25.b 228 179 = true := by decide +kernel
-
-theorem tier1TwoCorrupt.classical.hyb25 :
-    hybridChunkOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 594 5 tier1TwoCorrupt.weights 407 1903 327 tier1TwoCorrupt.classical.blocks25 = true :=
+    hybridChunkOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 129 1 tier1TwoCorrupt.weights 442 2123 401 tier1TwoCorrupt.classical.blocks9 = true :=
   hybridChunkOK_singleton (blockOK_of_slice (by decide)
-    (blockSliceOK_join (s' := 228) (k₂ := 179) (k := 357)
-      tier1TwoCorrupt.classical.hyb25.s0 tier1TwoCorrupt.classical.hyb25.s1 rfl rfl))
+    (blockSliceOK_join (s' := 246) (k₂ := 196) (k := 392)
+      tier1TwoCorrupt.classical.hyb9.s0 tier1TwoCorrupt.classical.hyb9.s1 rfl rfl))
 
 theorem tier1TwoCorrupt.classical.hybPre :
-    hybridPreOK tier1TwoCorrupt.params validationClassical 594 5 tier1TwoCorrupt.weights 407 1903 327 tier1TwoCorrupt.classical.blocks = true := by decide +kernel
+    hybridPreOK tier1TwoCorrupt.params validationClassical 129 1 tier1TwoCorrupt.weights 442 2123 401 tier1TwoCorrupt.classical.blocks = true := by decide +kernel
 
-/-- `tier1TwoCorrupt`, classical: primal `β ≥ 433` (126.4 bits), dual `≥ 126.1`, hybrid `≥ 118.8` bits. -/
+/-- `tier1TwoCorrupt`, classical: primal `β ≥ 452` (132.0 bits), dual `≥ 131.6`, hybrid `≥ 129.0` bits. -/
 theorem tier1TwoCorrupt.classical :
-    RowBoundAut tier1TwoCorrupt.params validationClassical 2304 tier1TwoCorrupt.weights 433 (1261, 10) (594, 5) :=
-  rowBoundAut_of_parts (βd := 432) (βh := 407) (nr0 := 1903) (β0 := 327)
+    RowBoundAut tier1TwoCorrupt.params validationClassical 2304 tier1TwoCorrupt.weights 452 (658, 5) (129, 1) :=
+  rowBoundAut_of_parts (βd := 451) (βh := 442) (nr0 := 2123) (β0 := 401)
     (blocks := tier1TwoCorrupt.classical.blocks) (by decide) (by decide) (by decide +kernel) (by decide) (by decide)
     (by decide +kernel) (by exact tier1TwoCorrupt.classical.hybPre)
-    (by exact (hybridChunkOK_append (a := tier1TwoCorrupt.classical.blocks0) (b := tier1TwoCorrupt.classical.blocks1 ++ (tier1TwoCorrupt.classical.blocks2 ++ (tier1TwoCorrupt.classical.blocks3 ++ (tier1TwoCorrupt.classical.blocks4 ++ (tier1TwoCorrupt.classical.blocks5 ++ (tier1TwoCorrupt.classical.blocks6 ++ (tier1TwoCorrupt.classical.blocks7 ++ (tier1TwoCorrupt.classical.blocks8 ++ (tier1TwoCorrupt.classical.blocks9 ++ (tier1TwoCorrupt.classical.blocks10 ++ (tier1TwoCorrupt.classical.blocks11 ++ (tier1TwoCorrupt.classical.blocks12 ++ (tier1TwoCorrupt.classical.blocks13 ++ (tier1TwoCorrupt.classical.blocks14 ++ (tier1TwoCorrupt.classical.blocks15 ++ (tier1TwoCorrupt.classical.blocks16 ++ (tier1TwoCorrupt.classical.blocks17 ++ (tier1TwoCorrupt.classical.blocks18 ++ (tier1TwoCorrupt.classical.blocks19 ++ (tier1TwoCorrupt.classical.blocks20 ++ (tier1TwoCorrupt.classical.blocks21 ++ (tier1TwoCorrupt.classical.blocks22 ++ (tier1TwoCorrupt.classical.blocks23 ++ (tier1TwoCorrupt.classical.blocks24 ++ (tier1TwoCorrupt.classical.blocks25)))))))))))))))))))))))))
-      tier1TwoCorrupt.classical.hyb0 (hybridChunkOK_append (a := tier1TwoCorrupt.classical.blocks1) (b := tier1TwoCorrupt.classical.blocks2 ++ (tier1TwoCorrupt.classical.blocks3 ++ (tier1TwoCorrupt.classical.blocks4 ++ (tier1TwoCorrupt.classical.blocks5 ++ (tier1TwoCorrupt.classical.blocks6 ++ (tier1TwoCorrupt.classical.blocks7 ++ (tier1TwoCorrupt.classical.blocks8 ++ (tier1TwoCorrupt.classical.blocks9 ++ (tier1TwoCorrupt.classical.blocks10 ++ (tier1TwoCorrupt.classical.blocks11 ++ (tier1TwoCorrupt.classical.blocks12 ++ (tier1TwoCorrupt.classical.blocks13 ++ (tier1TwoCorrupt.classical.blocks14 ++ (tier1TwoCorrupt.classical.blocks15 ++ (tier1TwoCorrupt.classical.blocks16 ++ (tier1TwoCorrupt.classical.blocks17 ++ (tier1TwoCorrupt.classical.blocks18 ++ (tier1TwoCorrupt.classical.blocks19 ++ (tier1TwoCorrupt.classical.blocks20 ++ (tier1TwoCorrupt.classical.blocks21 ++ (tier1TwoCorrupt.classical.blocks22 ++ (tier1TwoCorrupt.classical.blocks23 ++ (tier1TwoCorrupt.classical.blocks24 ++ (tier1TwoCorrupt.classical.blocks25))))))))))))))))))))))))
-      tier1TwoCorrupt.classical.hyb1 (hybridChunkOK_append (a := tier1TwoCorrupt.classical.blocks2) (b := tier1TwoCorrupt.classical.blocks3 ++ (tier1TwoCorrupt.classical.blocks4 ++ (tier1TwoCorrupt.classical.blocks5 ++ (tier1TwoCorrupt.classical.blocks6 ++ (tier1TwoCorrupt.classical.blocks7 ++ (tier1TwoCorrupt.classical.blocks8 ++ (tier1TwoCorrupt.classical.blocks9 ++ (tier1TwoCorrupt.classical.blocks10 ++ (tier1TwoCorrupt.classical.blocks11 ++ (tier1TwoCorrupt.classical.blocks12 ++ (tier1TwoCorrupt.classical.blocks13 ++ (tier1TwoCorrupt.classical.blocks14 ++ (tier1TwoCorrupt.classical.blocks15 ++ (tier1TwoCorrupt.classical.blocks16 ++ (tier1TwoCorrupt.classical.blocks17 ++ (tier1TwoCorrupt.classical.blocks18 ++ (tier1TwoCorrupt.classical.blocks19 ++ (tier1TwoCorrupt.classical.blocks20 ++ (tier1TwoCorrupt.classical.blocks21 ++ (tier1TwoCorrupt.classical.blocks22 ++ (tier1TwoCorrupt.classical.blocks23 ++ (tier1TwoCorrupt.classical.blocks24 ++ (tier1TwoCorrupt.classical.blocks25)))))))))))))))))))))))
-      tier1TwoCorrupt.classical.hyb2 (hybridChunkOK_append (a := tier1TwoCorrupt.classical.blocks3) (b := tier1TwoCorrupt.classical.blocks4 ++ (tier1TwoCorrupt.classical.blocks5 ++ (tier1TwoCorrupt.classical.blocks6 ++ (tier1TwoCorrupt.classical.blocks7 ++ (tier1TwoCorrupt.classical.blocks8 ++ (tier1TwoCorrupt.classical.blocks9 ++ (tier1TwoCorrupt.classical.blocks10 ++ (tier1TwoCorrupt.classical.blocks11 ++ (tier1TwoCorrupt.classical.blocks12 ++ (tier1TwoCorrupt.classical.blocks13 ++ (tier1TwoCorrupt.classical.blocks14 ++ (tier1TwoCorrupt.classical.blocks15 ++ (tier1TwoCorrupt.classical.blocks16 ++ (tier1TwoCorrupt.classical.blocks17 ++ (tier1TwoCorrupt.classical.blocks18 ++ (tier1TwoCorrupt.classical.blocks19 ++ (tier1TwoCorrupt.classical.blocks20 ++ (tier1TwoCorrupt.classical.blocks21 ++ (tier1TwoCorrupt.classical.blocks22 ++ (tier1TwoCorrupt.classical.blocks23 ++ (tier1TwoCorrupt.classical.blocks24 ++ (tier1TwoCorrupt.classical.blocks25))))))))))))))))))))))
-      tier1TwoCorrupt.classical.hyb3 (hybridChunkOK_append (a := tier1TwoCorrupt.classical.blocks4) (b := tier1TwoCorrupt.classical.blocks5 ++ (tier1TwoCorrupt.classical.blocks6 ++ (tier1TwoCorrupt.classical.blocks7 ++ (tier1TwoCorrupt.classical.blocks8 ++ (tier1TwoCorrupt.classical.blocks9 ++ (tier1TwoCorrupt.classical.blocks10 ++ (tier1TwoCorrupt.classical.blocks11 ++ (tier1TwoCorrupt.classical.blocks12 ++ (tier1TwoCorrupt.classical.blocks13 ++ (tier1TwoCorrupt.classical.blocks14 ++ (tier1TwoCorrupt.classical.blocks15 ++ (tier1TwoCorrupt.classical.blocks16 ++ (tier1TwoCorrupt.classical.blocks17 ++ (tier1TwoCorrupt.classical.blocks18 ++ (tier1TwoCorrupt.classical.blocks19 ++ (tier1TwoCorrupt.classical.blocks20 ++ (tier1TwoCorrupt.classical.blocks21 ++ (tier1TwoCorrupt.classical.blocks22 ++ (tier1TwoCorrupt.classical.blocks23 ++ (tier1TwoCorrupt.classical.blocks24 ++ (tier1TwoCorrupt.classical.blocks25)))))))))))))))))))))
-      tier1TwoCorrupt.classical.hyb4 (hybridChunkOK_append (a := tier1TwoCorrupt.classical.blocks5) (b := tier1TwoCorrupt.classical.blocks6 ++ (tier1TwoCorrupt.classical.blocks7 ++ (tier1TwoCorrupt.classical.blocks8 ++ (tier1TwoCorrupt.classical.blocks9 ++ (tier1TwoCorrupt.classical.blocks10 ++ (tier1TwoCorrupt.classical.blocks11 ++ (tier1TwoCorrupt.classical.blocks12 ++ (tier1TwoCorrupt.classical.blocks13 ++ (tier1TwoCorrupt.classical.blocks14 ++ (tier1TwoCorrupt.classical.blocks15 ++ (tier1TwoCorrupt.classical.blocks16 ++ (tier1TwoCorrupt.classical.blocks17 ++ (tier1TwoCorrupt.classical.blocks18 ++ (tier1TwoCorrupt.classical.blocks19 ++ (tier1TwoCorrupt.classical.blocks20 ++ (tier1TwoCorrupt.classical.blocks21 ++ (tier1TwoCorrupt.classical.blocks22 ++ (tier1TwoCorrupt.classical.blocks23 ++ (tier1TwoCorrupt.classical.blocks24 ++ (tier1TwoCorrupt.classical.blocks25))))))))))))))))))))
-      tier1TwoCorrupt.classical.hyb5 (hybridChunkOK_append (a := tier1TwoCorrupt.classical.blocks6) (b := tier1TwoCorrupt.classical.blocks7 ++ (tier1TwoCorrupt.classical.blocks8 ++ (tier1TwoCorrupt.classical.blocks9 ++ (tier1TwoCorrupt.classical.blocks10 ++ (tier1TwoCorrupt.classical.blocks11 ++ (tier1TwoCorrupt.classical.blocks12 ++ (tier1TwoCorrupt.classical.blocks13 ++ (tier1TwoCorrupt.classical.blocks14 ++ (tier1TwoCorrupt.classical.blocks15 ++ (tier1TwoCorrupt.classical.blocks16 ++ (tier1TwoCorrupt.classical.blocks17 ++ (tier1TwoCorrupt.classical.blocks18 ++ (tier1TwoCorrupt.classical.blocks19 ++ (tier1TwoCorrupt.classical.blocks20 ++ (tier1TwoCorrupt.classical.blocks21 ++ (tier1TwoCorrupt.classical.blocks22 ++ (tier1TwoCorrupt.classical.blocks23 ++ (tier1TwoCorrupt.classical.blocks24 ++ (tier1TwoCorrupt.classical.blocks25)))))))))))))))))))
-      tier1TwoCorrupt.classical.hyb6 (hybridChunkOK_append (a := tier1TwoCorrupt.classical.blocks7) (b := tier1TwoCorrupt.classical.blocks8 ++ (tier1TwoCorrupt.classical.blocks9 ++ (tier1TwoCorrupt.classical.blocks10 ++ (tier1TwoCorrupt.classical.blocks11 ++ (tier1TwoCorrupt.classical.blocks12 ++ (tier1TwoCorrupt.classical.blocks13 ++ (tier1TwoCorrupt.classical.blocks14 ++ (tier1TwoCorrupt.classical.blocks15 ++ (tier1TwoCorrupt.classical.blocks16 ++ (tier1TwoCorrupt.classical.blocks17 ++ (tier1TwoCorrupt.classical.blocks18 ++ (tier1TwoCorrupt.classical.blocks19 ++ (tier1TwoCorrupt.classical.blocks20 ++ (tier1TwoCorrupt.classical.blocks21 ++ (tier1TwoCorrupt.classical.blocks22 ++ (tier1TwoCorrupt.classical.blocks23 ++ (tier1TwoCorrupt.classical.blocks24 ++ (tier1TwoCorrupt.classical.blocks25))))))))))))))))))
-      tier1TwoCorrupt.classical.hyb7 (hybridChunkOK_append (a := tier1TwoCorrupt.classical.blocks8) (b := tier1TwoCorrupt.classical.blocks9 ++ (tier1TwoCorrupt.classical.blocks10 ++ (tier1TwoCorrupt.classical.blocks11 ++ (tier1TwoCorrupt.classical.blocks12 ++ (tier1TwoCorrupt.classical.blocks13 ++ (tier1TwoCorrupt.classical.blocks14 ++ (tier1TwoCorrupt.classical.blocks15 ++ (tier1TwoCorrupt.classical.blocks16 ++ (tier1TwoCorrupt.classical.blocks17 ++ (tier1TwoCorrupt.classical.blocks18 ++ (tier1TwoCorrupt.classical.blocks19 ++ (tier1TwoCorrupt.classical.blocks20 ++ (tier1TwoCorrupt.classical.blocks21 ++ (tier1TwoCorrupt.classical.blocks22 ++ (tier1TwoCorrupt.classical.blocks23 ++ (tier1TwoCorrupt.classical.blocks24 ++ (tier1TwoCorrupt.classical.blocks25)))))))))))))))))
-      tier1TwoCorrupt.classical.hyb8 (hybridChunkOK_append (a := tier1TwoCorrupt.classical.blocks9) (b := tier1TwoCorrupt.classical.blocks10 ++ (tier1TwoCorrupt.classical.blocks11 ++ (tier1TwoCorrupt.classical.blocks12 ++ (tier1TwoCorrupt.classical.blocks13 ++ (tier1TwoCorrupt.classical.blocks14 ++ (tier1TwoCorrupt.classical.blocks15 ++ (tier1TwoCorrupt.classical.blocks16 ++ (tier1TwoCorrupt.classical.blocks17 ++ (tier1TwoCorrupt.classical.blocks18 ++ (tier1TwoCorrupt.classical.blocks19 ++ (tier1TwoCorrupt.classical.blocks20 ++ (tier1TwoCorrupt.classical.blocks21 ++ (tier1TwoCorrupt.classical.blocks22 ++ (tier1TwoCorrupt.classical.blocks23 ++ (tier1TwoCorrupt.classical.blocks24 ++ (tier1TwoCorrupt.classical.blocks25))))))))))))))))
-      tier1TwoCorrupt.classical.hyb9 (hybridChunkOK_append (a := tier1TwoCorrupt.classical.blocks10) (b := tier1TwoCorrupt.classical.blocks11 ++ (tier1TwoCorrupt.classical.blocks12 ++ (tier1TwoCorrupt.classical.blocks13 ++ (tier1TwoCorrupt.classical.blocks14 ++ (tier1TwoCorrupt.classical.blocks15 ++ (tier1TwoCorrupt.classical.blocks16 ++ (tier1TwoCorrupt.classical.blocks17 ++ (tier1TwoCorrupt.classical.blocks18 ++ (tier1TwoCorrupt.classical.blocks19 ++ (tier1TwoCorrupt.classical.blocks20 ++ (tier1TwoCorrupt.classical.blocks21 ++ (tier1TwoCorrupt.classical.blocks22 ++ (tier1TwoCorrupt.classical.blocks23 ++ (tier1TwoCorrupt.classical.blocks24 ++ (tier1TwoCorrupt.classical.blocks25)))))))))))))))
-      tier1TwoCorrupt.classical.hyb10 (hybridChunkOK_append (a := tier1TwoCorrupt.classical.blocks11) (b := tier1TwoCorrupt.classical.blocks12 ++ (tier1TwoCorrupt.classical.blocks13 ++ (tier1TwoCorrupt.classical.blocks14 ++ (tier1TwoCorrupt.classical.blocks15 ++ (tier1TwoCorrupt.classical.blocks16 ++ (tier1TwoCorrupt.classical.blocks17 ++ (tier1TwoCorrupt.classical.blocks18 ++ (tier1TwoCorrupt.classical.blocks19 ++ (tier1TwoCorrupt.classical.blocks20 ++ (tier1TwoCorrupt.classical.blocks21 ++ (tier1TwoCorrupt.classical.blocks22 ++ (tier1TwoCorrupt.classical.blocks23 ++ (tier1TwoCorrupt.classical.blocks24 ++ (tier1TwoCorrupt.classical.blocks25))))))))))))))
-      tier1TwoCorrupt.classical.hyb11 (hybridChunkOK_append (a := tier1TwoCorrupt.classical.blocks12) (b := tier1TwoCorrupt.classical.blocks13 ++ (tier1TwoCorrupt.classical.blocks14 ++ (tier1TwoCorrupt.classical.blocks15 ++ (tier1TwoCorrupt.classical.blocks16 ++ (tier1TwoCorrupt.classical.blocks17 ++ (tier1TwoCorrupt.classical.blocks18 ++ (tier1TwoCorrupt.classical.blocks19 ++ (tier1TwoCorrupt.classical.blocks20 ++ (tier1TwoCorrupt.classical.blocks21 ++ (tier1TwoCorrupt.classical.blocks22 ++ (tier1TwoCorrupt.classical.blocks23 ++ (tier1TwoCorrupt.classical.blocks24 ++ (tier1TwoCorrupt.classical.blocks25)))))))))))))
-      tier1TwoCorrupt.classical.hyb12 (hybridChunkOK_append (a := tier1TwoCorrupt.classical.blocks13) (b := tier1TwoCorrupt.classical.blocks14 ++ (tier1TwoCorrupt.classical.blocks15 ++ (tier1TwoCorrupt.classical.blocks16 ++ (tier1TwoCorrupt.classical.blocks17 ++ (tier1TwoCorrupt.classical.blocks18 ++ (tier1TwoCorrupt.classical.blocks19 ++ (tier1TwoCorrupt.classical.blocks20 ++ (tier1TwoCorrupt.classical.blocks21 ++ (tier1TwoCorrupt.classical.blocks22 ++ (tier1TwoCorrupt.classical.blocks23 ++ (tier1TwoCorrupt.classical.blocks24 ++ (tier1TwoCorrupt.classical.blocks25))))))))))))
-      tier1TwoCorrupt.classical.hyb13 (hybridChunkOK_append (a := tier1TwoCorrupt.classical.blocks14) (b := tier1TwoCorrupt.classical.blocks15 ++ (tier1TwoCorrupt.classical.blocks16 ++ (tier1TwoCorrupt.classical.blocks17 ++ (tier1TwoCorrupt.classical.blocks18 ++ (tier1TwoCorrupt.classical.blocks19 ++ (tier1TwoCorrupt.classical.blocks20 ++ (tier1TwoCorrupt.classical.blocks21 ++ (tier1TwoCorrupt.classical.blocks22 ++ (tier1TwoCorrupt.classical.blocks23 ++ (tier1TwoCorrupt.classical.blocks24 ++ (tier1TwoCorrupt.classical.blocks25)))))))))))
-      tier1TwoCorrupt.classical.hyb14 (hybridChunkOK_append (a := tier1TwoCorrupt.classical.blocks15) (b := tier1TwoCorrupt.classical.blocks16 ++ (tier1TwoCorrupt.classical.blocks17 ++ (tier1TwoCorrupt.classical.blocks18 ++ (tier1TwoCorrupt.classical.blocks19 ++ (tier1TwoCorrupt.classical.blocks20 ++ (tier1TwoCorrupt.classical.blocks21 ++ (tier1TwoCorrupt.classical.blocks22 ++ (tier1TwoCorrupt.classical.blocks23 ++ (tier1TwoCorrupt.classical.blocks24 ++ (tier1TwoCorrupt.classical.blocks25))))))))))
-      tier1TwoCorrupt.classical.hyb15 (hybridChunkOK_append (a := tier1TwoCorrupt.classical.blocks16) (b := tier1TwoCorrupt.classical.blocks17 ++ (tier1TwoCorrupt.classical.blocks18 ++ (tier1TwoCorrupt.classical.blocks19 ++ (tier1TwoCorrupt.classical.blocks20 ++ (tier1TwoCorrupt.classical.blocks21 ++ (tier1TwoCorrupt.classical.blocks22 ++ (tier1TwoCorrupt.classical.blocks23 ++ (tier1TwoCorrupt.classical.blocks24 ++ (tier1TwoCorrupt.classical.blocks25)))))))))
-      tier1TwoCorrupt.classical.hyb16 (hybridChunkOK_append (a := tier1TwoCorrupt.classical.blocks17) (b := tier1TwoCorrupt.classical.blocks18 ++ (tier1TwoCorrupt.classical.blocks19 ++ (tier1TwoCorrupt.classical.blocks20 ++ (tier1TwoCorrupt.classical.blocks21 ++ (tier1TwoCorrupt.classical.blocks22 ++ (tier1TwoCorrupt.classical.blocks23 ++ (tier1TwoCorrupt.classical.blocks24 ++ (tier1TwoCorrupt.classical.blocks25))))))))
-      tier1TwoCorrupt.classical.hyb17 (hybridChunkOK_append (a := tier1TwoCorrupt.classical.blocks18) (b := tier1TwoCorrupt.classical.blocks19 ++ (tier1TwoCorrupt.classical.blocks20 ++ (tier1TwoCorrupt.classical.blocks21 ++ (tier1TwoCorrupt.classical.blocks22 ++ (tier1TwoCorrupt.classical.blocks23 ++ (tier1TwoCorrupt.classical.blocks24 ++ (tier1TwoCorrupt.classical.blocks25)))))))
-      tier1TwoCorrupt.classical.hyb18 (hybridChunkOK_append (a := tier1TwoCorrupt.classical.blocks19) (b := tier1TwoCorrupt.classical.blocks20 ++ (tier1TwoCorrupt.classical.blocks21 ++ (tier1TwoCorrupt.classical.blocks22 ++ (tier1TwoCorrupt.classical.blocks23 ++ (tier1TwoCorrupt.classical.blocks24 ++ (tier1TwoCorrupt.classical.blocks25))))))
-      tier1TwoCorrupt.classical.hyb19 (hybridChunkOK_append (a := tier1TwoCorrupt.classical.blocks20) (b := tier1TwoCorrupt.classical.blocks21 ++ (tier1TwoCorrupt.classical.blocks22 ++ (tier1TwoCorrupt.classical.blocks23 ++ (tier1TwoCorrupt.classical.blocks24 ++ (tier1TwoCorrupt.classical.blocks25)))))
-      tier1TwoCorrupt.classical.hyb20 (hybridChunkOK_append (a := tier1TwoCorrupt.classical.blocks21) (b := tier1TwoCorrupt.classical.blocks22 ++ (tier1TwoCorrupt.classical.blocks23 ++ (tier1TwoCorrupt.classical.blocks24 ++ (tier1TwoCorrupt.classical.blocks25))))
-      tier1TwoCorrupt.classical.hyb21 (hybridChunkOK_append (a := tier1TwoCorrupt.classical.blocks22) (b := tier1TwoCorrupt.classical.blocks23 ++ (tier1TwoCorrupt.classical.blocks24 ++ (tier1TwoCorrupt.classical.blocks25)))
-      tier1TwoCorrupt.classical.hyb22 (hybridChunkOK_append (a := tier1TwoCorrupt.classical.blocks23) (b := tier1TwoCorrupt.classical.blocks24 ++ (tier1TwoCorrupt.classical.blocks25))
-      tier1TwoCorrupt.classical.hyb23 (hybridChunkOK_append (a := tier1TwoCorrupt.classical.blocks24) (b := tier1TwoCorrupt.classical.blocks25)
-      tier1TwoCorrupt.classical.hyb24 tier1TwoCorrupt.classical.hyb25))))))))))))))))))))))))))
+    (by exact (hybridChunkOK_append (a := tier1TwoCorrupt.classical.blocks0) (b := tier1TwoCorrupt.classical.blocks1 ++ (tier1TwoCorrupt.classical.blocks2 ++ (tier1TwoCorrupt.classical.blocks3 ++ (tier1TwoCorrupt.classical.blocks4 ++ (tier1TwoCorrupt.classical.blocks5 ++ (tier1TwoCorrupt.classical.blocks6 ++ (tier1TwoCorrupt.classical.blocks7 ++ (tier1TwoCorrupt.classical.blocks8 ++ (tier1TwoCorrupt.classical.blocks9)))))))))
+      tier1TwoCorrupt.classical.hyb0 (hybridChunkOK_append (a := tier1TwoCorrupt.classical.blocks1) (b := tier1TwoCorrupt.classical.blocks2 ++ (tier1TwoCorrupt.classical.blocks3 ++ (tier1TwoCorrupt.classical.blocks4 ++ (tier1TwoCorrupt.classical.blocks5 ++ (tier1TwoCorrupt.classical.blocks6 ++ (tier1TwoCorrupt.classical.blocks7 ++ (tier1TwoCorrupt.classical.blocks8 ++ (tier1TwoCorrupt.classical.blocks9))))))))
+      tier1TwoCorrupt.classical.hyb1 (hybridChunkOK_append (a := tier1TwoCorrupt.classical.blocks2) (b := tier1TwoCorrupt.classical.blocks3 ++ (tier1TwoCorrupt.classical.blocks4 ++ (tier1TwoCorrupt.classical.blocks5 ++ (tier1TwoCorrupt.classical.blocks6 ++ (tier1TwoCorrupt.classical.blocks7 ++ (tier1TwoCorrupt.classical.blocks8 ++ (tier1TwoCorrupt.classical.blocks9)))))))
+      tier1TwoCorrupt.classical.hyb2 (hybridChunkOK_append (a := tier1TwoCorrupt.classical.blocks3) (b := tier1TwoCorrupt.classical.blocks4 ++ (tier1TwoCorrupt.classical.blocks5 ++ (tier1TwoCorrupt.classical.blocks6 ++ (tier1TwoCorrupt.classical.blocks7 ++ (tier1TwoCorrupt.classical.blocks8 ++ (tier1TwoCorrupt.classical.blocks9))))))
+      tier1TwoCorrupt.classical.hyb3 (hybridChunkOK_append (a := tier1TwoCorrupt.classical.blocks4) (b := tier1TwoCorrupt.classical.blocks5 ++ (tier1TwoCorrupt.classical.blocks6 ++ (tier1TwoCorrupt.classical.blocks7 ++ (tier1TwoCorrupt.classical.blocks8 ++ (tier1TwoCorrupt.classical.blocks9)))))
+      tier1TwoCorrupt.classical.hyb4 (hybridChunkOK_append (a := tier1TwoCorrupt.classical.blocks5) (b := tier1TwoCorrupt.classical.blocks6 ++ (tier1TwoCorrupt.classical.blocks7 ++ (tier1TwoCorrupt.classical.blocks8 ++ (tier1TwoCorrupt.classical.blocks9))))
+      tier1TwoCorrupt.classical.hyb5 (hybridChunkOK_append (a := tier1TwoCorrupt.classical.blocks6) (b := tier1TwoCorrupt.classical.blocks7 ++ (tier1TwoCorrupt.classical.blocks8 ++ (tier1TwoCorrupt.classical.blocks9)))
+      tier1TwoCorrupt.classical.hyb6 (hybridChunkOK_append (a := tier1TwoCorrupt.classical.blocks7) (b := tier1TwoCorrupt.classical.blocks8 ++ (tier1TwoCorrupt.classical.blocks9))
+      tier1TwoCorrupt.classical.hyb7 (hybridChunkOK_append (a := tier1TwoCorrupt.classical.blocks8) (b := tier1TwoCorrupt.classical.blocks9)
+      tier1TwoCorrupt.classical.hyb8 tier1TwoCorrupt.classical.hyb9))))))))))
 
-/-- The primal block size `433` is attained with `m = 2032` samples. -/
-theorem tier1TwoCorrupt.primalAttained : PrimalAttainedAt tier1TwoCorrupt.params validationClassical 2032 433 :=
-  primalAttainedAt_of_witness (by decide) 2032 433 (by decide) (by decide +kernel)
-
-/-- Finding: this row has an explicit primal attack below 128 bits (126.4). -/
-theorem tier1TwoCorrupt.primalAttackBelow128 :
-    PrimalAttackBelow tier1TwoCorrupt.params validationClassical 128 :=
-  primalAttackBelow_of_witness (by decide) 2032 433 (by decide) (by decide +kernel) (by decide)
+/-- The primal block size `452` is attained with `m = 2096` samples. -/
+theorem tier1TwoCorrupt.primalAttained : PrimalAttainedAt tier1TwoCorrupt.params validationClassical 2096 452 :=
+  primalAttainedAt_of_witness (by decide) 2096 452 (by decide) (by decide +kernel)
 
 end Hfhss.ConcreteSecurity.Shipped

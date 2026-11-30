@@ -676,10 +676,11 @@ def ring_groups():
     ]
     tier1 = []
     for view, k in (("Joint", 3), ("OneCorrupt", 2), ("TwoCorrupt", 1)):
-        w = share_sum([1, 7, 1], k)
-        tier1.append((f"tier1{view}", q6, 2304, variance(w), Fr(k, 4), w, f"(Views.shareSum Views.cmlweNoise {k})",
+        # `pt6_ternary`: every share coefficient and per-party noise uniform on {-1, 0, 1}
+        w = share_sum([1, 1, 1], k)
+        tier1.append((f"tier1{view}", q6, 2304, variance(w), Fr(2 * k, 3), w, f"(Views.shareSum [1, 1, 1] {k})",
                       2304, f"`subring_ct_pt.rs` Tier-1, `Q_PT6`, {k} honest share{'s' if k > 1 else ''} "
-                      "(weights `1 : 7 : 1` each)", ("[1, 7, 1]", k)))
+                      f"and per-party noise{'s' if k > 1 else ''} (weights `1 : 1 : 1` each)", ("[1, 1, 1]", k)))
     return [("Ring", ring), ("Tier1", tier1)]
 
 
