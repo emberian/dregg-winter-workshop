@@ -187,7 +187,30 @@ Total: 15,243.5 MB and 1,109 stage rounds (bit-dealt) against 1,694.9 MB and 384
 | `input_auth` | 1.0 | 1 | 2.0 | 1 | 0.5x |
 | `setup` | 0.0 | 0 | 0.0 | 0 | 1.0x |
 
-Not yet measured: the 48-token Bonsai block against the 97.6 GB baseline (the 8-token ratio is the in-place figure for now; the decay matrix grows quadratically in T, so the 48-token ratio is a separate measurement, not an extrapolation).
+### Ternary Bonsai 2.5 27B layer 0, Mode A, 48 tokens (the baseline's shape)
+
+`validation/results/bonsai27b_3proc_rns_overhead_t48.json` (274c33c, timing job on 8 reserved cores). The `--trunc-bits` run reproduces the baseline: 96,313.3 MB (the bit-dealt-spline baseline in `notes/bonsai27b-3proc-malicious.md` is 96.30 GB). Two planes: **10,523.3 MB, 9.15x fewer bytes**; 1,349 -> 464 stage rounds (2.9x); wall 501.9 s -> 68.5 s (7.3x). Output against the f64 reference: cos `0.9999992` / `0.9999991`, max abs error `0.047` / `0.060`; client MAC ok in both; `rns_stat_dist` `4.7e-13`.
+
+| Stage | Bits MB | Rounds | Two planes MB | Rounds | Ratio |
+|---|---:|---:|---:|---:|---:|
+| `silu_mlp` | 38,670.8 | 27 | 4,919.9 | 9 | 7.9x |
+| `gated_norm` | 14,894.2 | 384 | 1,876.3 | 131 | 7.9x |
+| `silu_conv` | 12,881.8 | 16 | 2,697.5 | 6 | 4.8x |
+| `gdn_forward_sub` | 5,914.2 | 295 | 121.5 | 99 | 48.7x |
+| `rmsnorm_post` | 4,947.4 | 75 | 118.3 | 26 | 41.8x |
+| `gdn_mix` | 4,603.6 | 26 | 131.7 | 10 | 34.9x |
+| `decay_exp` | 3,333.1 | 40 | 337.9 | 15 | 9.9x |
+| `l2norm_qk` | 2,791.8 | 364 | 108.9 | 123 | 25.6x |
+| `rmsnorm_in` | 2,495.7 | 70 | 98.7 | 25 | 25.3x |
+| `out_proj` | 2,451.7 | 6 | 19.7 | 2 | 124.7x |
+| `residual_out` | 2,451.7 | 6 | 19.7 | 2 | 124.7x |
+| `gdn_gram` | 750.6 | 9 | 36.2 | 5 | 20.7x |
+| `gates_beta_g` | 120.8 | 30 | 25.3 | 10 | 4.8x |
+| `input_auth` | 5.9 | 1 | 11.8 | 1 | 0.5x |
+| `setup` | 0.0 | 0 | 0.0 | 0 | 1.0x |
+
+Where the 10.5 GB goes: `silu_mlp` 4.92 GB and `silu_conv` 2.70 GB and `gated_norm` 1.88 GB, i.e. the splines (`spline_v2`'s carry bits, square tuples and zero tests, section 7) and the doubled products. The truncations themselves are now a small share; the next lever is the spline's check batching (section 9).
+
 
 ## 9. The degree-0 spline proposal (Gemini reply #13, Q4), checked against `spline_v2`
 
