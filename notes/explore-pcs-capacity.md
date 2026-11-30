@@ -40,25 +40,28 @@ domain.
    builds the KKH line on a smooth subgroup of `Fp`: at `s = 16` every one of the 12870 subsets
    gives a line point within distance `1/2` of a rate-`7/16` code, while `u1` agrees with no
    codeword there, so all `(3^8+1)/2 = 3281` distinct challenges are exceptional (checked, no
-   collision mod `p`). At `s = 32` the count is `(3^16+1)/2 ~ 2^24.4` (box run: see section 4).
+   collision mod `p`). At `s = 32` the count over `C` is `(3^16+1)/2 ~ 2^24.4`; its count in `Fp` is the
+   pending box run of section 4.
    At our budget this bites only at `s = 64` (`~2^49.7` if the sums stay distinct mod `p`, which
    is not checked). So the literal "unlocks `1 - R - eps`" is false in our field; the window it
    refutes (gap `1/s`) is not one any proposal would ship.
 2. **Capacity at a fixed gap does not fit.** DKT26's exponent `d_delta = ceil(exp(1.5/delta))`
    makes both the MCA count and (through ACFY24's linear `l` terms) the list size astronomically
-   large for `delta < 0.24`; at `delta >= 0.24` the agreement `rho + delta` is no better than
-   Johnson at any rate `<= 1/2` except within a point of `rho = 1/4`. Jeronimo's `C(gamma)` would
+   large for `delta < 0.24`; at `delta >= 0.24` the agreement `rho + delta` beats Johnson's `sqrt(rho)` only
+   where `sqrt(rho) - rho > 0.24`, i.e. `rho` in `(0.16, 0.36)`, and there by at most one point. Jeronimo's `C(gamma)` would
    have to be at most about 1.57 at `n = 2^26`, and is not claimed to be.
 3. **The first-order regime is the only proved beyond-Johnson statement that applies, and the
    checked bound does not fit our shipped codes.** `crates/dsig-whir/tests/first_order_mca.rs`
    walks all 727 codes the shipped schedules meet: with the largest `eta` that would still beat
-   the shipped agreement, `140 n^2 / eta^4` fits the `2^40.6` slack only on 32 codes of at most
+   the shipped agreement, `140 n^2 / eta^4` fits the `2^40.6` slack on at most 32 codes, all of at most
    `2^8` points in non-hiding unique-decoding rows; no hiding schedule has one; the nearest
-   other code misses by 0.8 bits. The DKT26 finite certificates are tighter than the ArkLib closed
+   other code misses by 0.8 bits. The slack is the whole round-by-round room, which the MCA term
+   shares with other terms, so the real boundary is no wider. The DKT26 finite certificates are tighter than the ArkLib closed
    form; the box sweep in section 4 checks them. Independently, ACFY24 charges the list linearly
    (`3 l / |E|` per fold variable, 18 of them at `2^25`), which leaves room for `l <= ~2^34.9`;
-   the `n = 4096` certificates give `l/n` between `2^7.7` (just past Johnson) and `2^10.8`
-   (agreement 0.696), so `l ~ 2^34..2^37` at `n = 2^26`, at or over that room on its own.
+   the two DKT26 certificates computed here at `n = 4096`, rate 1/2 (agreements 0.7065 and
+   0.696) give `l/n = 2^7.7` and `2^10.8`, so if `l/n` holds `l ~ 2^33.7..2^36.8` at `n = 2^26`:
+   under that room just past Johnson, over it at agreements that save queries.
 4. **The outer Goldilocks code buys nothing here.** Our WHIR already runs over a large prime
    characteristic, so the ring switch adds nothing it lacks. For BinPcs (`GF(2^64)` codes,
    `GF(2^320)` challenges, numerator room `2^56`), Johnson is available in-field (DKT26 Thm 5.12

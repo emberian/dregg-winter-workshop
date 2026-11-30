@@ -21,7 +21,7 @@
 //! it fails here and is the point to reconsider a first-order regime. This is a statement about
 //! the checked bound, not about the codes' true exceptional counts.
 
-use dsig_whir::Schedule;
+use dsig_whir::{Regime, Schedule};
 use dsig_whir::plans::PLANS;
 use dsig_whir::schedule::FIELD_BITS;
 
@@ -63,12 +63,19 @@ fn first_order_mca_bound_fits_only_codes_of_at_most_256_points() {
     let mut tightest = f64::INFINITY;
     for p in PLANS {
         let s = Schedule::shipped(p.num_vars, p.zk).unwrap();
+        // `1 - delta` is the shipped agreement for these regimes; Chai-Fan queries at
+        // `1 - delta/2` and would need its own comparison.
+        assert!(matches!(s.config.regime, Regime::UniqueDecoding | Regime::Johnson | Regime::JohnsonLinear), "{p:?}");
+        // The whole round-by-round room; the MCA term shares it with other terms, so the real
+        // budget is smaller and this errs towards fitting.
         let slack = FIELD_BITS - s.required_rbr_bits;
         for r in &s.rounds {
-            let rho = r.dim as f64 / (1u64 << r.log_domain) as f64;
-            let eta = (1.0 - r.delta) - a1(rho);
             for i in 0..=r.fold_vars {
                 codes += 1;
+                // Code `i` met while folding: dimension `ceil(dim / 2^i)` on `2^(log_domain - i)`
+                // points (as `schedule::codes_mca_bits`), at the round's fixed agreement.
+                let rho = r.dim.div_ceil(1 << i) as f64 / (1u64 << (r.log_domain - i)) as f64;
+                let eta = (1.0 - r.delta) - a1(rho);
                 if eta <= 0.0 {
                     continue; // no first-order agreement is below the shipped one at all
                 }
@@ -88,6 +95,6 @@ fn first_order_mca_bound_fits_only_codes_of_at_most_256_points() {
         }
     }
     println!("{codes} codes, {fits} small non-hiding ones fit; elsewhere the bound is at least {tightest:.1} bits over");
-    assert!(fits > 0, "the boundary this test pins has moved: no code fits any more");
+    assert_eq!(fits, 32, "the boundary this test pins has moved");
     assert!(tightest > 0.0);
 }
