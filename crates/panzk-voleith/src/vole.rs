@@ -156,42 +156,50 @@ fn xor_into(acc: &mut [u64], x: &[u64]) {
     }
 }
 
-/// The prover's small VOLE of one tree: `(u_i, V_i[0..k])` from the leaf seeds.
-pub fn small_vole_prover(seeds: &[Seed], iv: &[u8; 16], tree: u32, lhat: usize, k: usize) -> (Vec<u64>, Vec<Vec<u64>>) {
-    let nw = words(lhat);
-    let mut u = vec![0u64; nw];
-    let mut v = vec![vec![0u64; nw]; k];
-    let mut r = vec![0u64; nw];
-    for (j, sd) in seeds.iter().enumerate() {
-        prg(sd, iv, tree, &mut r);
-        mask_tail(&mut r, lhat);
-        xor_into(&mut u, &r);
-        for (b, col) in v.iter_mut().enumerate() {
-            if (j >> b) & 1 == 1 {
-                xor_into(col, &r);
-            }
+/// `(sum_j r_j, [sum_{j : bit b of j = 1} r_j for b < k])` over the `2^k` leaves `r_j` that
+/// `fill(j, buf)` writes, by pairwise sums (FAEST's `ConvertToVOLE`): at level `d` the right
+/// child of every pair is added to column `d` and to its left sibling, which moves up. Two
+/// vector XORs per leaf in all, and `k + 1` vectors of memory, whatever `k`.
+pub fn convert(k: usize, nw: usize, mut fill: impl FnMut(usize, &mut [u64])) -> (Vec<u64>, Vec<Vec<u64>>) {
+    let mut cols = vec![vec![0u64; nw]; k];
+    let mut stack = vec![vec![0u64; nw]; k];
+    let mut cur = vec![0u64; nw];
+    for j in 0..1usize << k {
+        fill(j, &mut cur);
+        let mut d = 0;
+        while d < k && (j >> d) & 1 == 1 {
+            xor_into(&mut cols[d], &cur);
+            xor_into(&mut cur, &stack[d]);
+            d += 1;
+        }
+        if d < k {
+            core::mem::swap(&mut stack[d], &mut cur);
         }
     }
-    (u, v)
+    // The last leaf has every bit set, so it carried all the way up: `cur` is the total.
+    (cur, cols)
 }
 
-/// The verifier's small VOLE of one tree: `Q_i[b] = sum_{j != h} (j_b + h_b) r_{i,j}`.
+/// The prover's small VOLE of one tree: `(u_i, V_i[0..k])` from the leaf seeds.
+pub fn small_vole_prover(seeds: &[Seed], iv: &[u8; 16], tree: u32, lhat: usize, k: usize) -> (Vec<u64>, Vec<Vec<u64>>) {
+    convert(k, words(lhat), |j, r| {
+        prg(&seeds[j], iv, tree, r);
+        mask_tail(r, lhat);
+    })
+}
+
+/// The verifier's small VOLE of one tree: `Q_i[b] = sum_{j != h} (j_b + h_b) r_{i,j}`, which
+/// is [`convert`]'s column `b` on the leaves re-indexed by `j' = j + h`, the hidden leaf (at
+/// `j' = 0`) being zero.
 pub fn small_vole_verifier(seeds: &[Option<Seed>], iv: &[u8; 16], tree: u32, lhat: usize, k: usize, hidden: usize) -> Vec<Vec<u64>> {
-    let nw = words(lhat);
-    let mut q = vec![vec![0u64; nw]; k];
-    let mut r = vec![0u64; nw];
-    for (j, sd) in seeds.iter().enumerate() {
-        let Some(sd) = sd else { continue };
-        prg(sd, iv, tree, &mut r);
-        mask_tail(&mut r, lhat);
-        let d = j ^ hidden;
-        for (b, col) in q.iter_mut().enumerate() {
-            if (d >> b) & 1 == 1 {
-                xor_into(col, &r);
-            }
+    convert(k, words(lhat), |j, r| match &seeds[j ^ hidden] {
+        Some(sd) => {
+            prg(sd, iv, tree, r);
+            mask_tail(r, lhat);
         }
-    }
-    q
+        None => r.fill(0),
+    })
+    .1
 }
 
 /// Transpose `cols` (column `c` a vector of `lhat` bits) into `lhat` field elements, element
@@ -307,6 +315,27 @@ mod tests {
                 assert_eq!(q[b], want, "column {b}, hidden {h}");
             }
         }
+    }
+
+    /// The pairwise conversion against the definition, column by column.
+    #[test]
+    fn convert_matches_the_column_sums() {
+        let (k, lhat) = (5, 200);
+        let nw = words(lhat);
+        let leaf = |j: usize| -> Vec<u64> { (0..nw as u64).map(|i| (j as u64 * 0x9e37_79b9 + i).wrapping_mul(0xc2b2_ae3d_27d4_eb4f)).collect() };
+        let (u, cols) = convert(k, nw, |j, r| r.copy_from_slice(&leaf(j)));
+        let mut want_u = vec![0u64; nw];
+        let mut want = vec![vec![0u64; nw]; k];
+        for j in 0..1 << k {
+            xor_into(&mut want_u, &leaf(j));
+            for (b, c) in want.iter_mut().enumerate() {
+                if (j >> b) & 1 == 1 {
+                    xor_into(c, &leaf(j));
+                }
+            }
+        }
+        assert_eq!(u, want_u);
+        assert_eq!(cols, want);
     }
 
     #[test]
