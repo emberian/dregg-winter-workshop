@@ -73,9 +73,16 @@ def read(d, out, data=None, boot=2000):
         bad = [r["args"]["seed"] for r in rs if r.get("nonfinite_steps") or r.get("diverged_at")]
         if bad:
             print(f"{arm}: seeds {bad} had non-finite steps; they are excluded")
+        missing = [r["args"]["seed"] for r in rs if r.get("test_bpb") is None and r["args"]["seed"] not in bad]
+        if missing:
+            print(f"{arm}: seeds {missing} have no test read; they are excluded")
         rs = [r for r in rs if r.get("test_bpb") is not None and r["args"]["seed"] not in bad]
         if not rs:
             continue
+        for key in ("T", "lr", "d", "h", "B"):
+            vals = {r["args"][key] for r in rs}
+            if len(vals) != 1:
+                raise SystemExit(f"{arm}: runs with different {key} in one directory: {vals}")
         steps = {r["args"]["steps"] for r in rs}
         if len(steps) != 1:
             raise SystemExit(f"{arm}: runs of different lengths in one directory: {steps}")

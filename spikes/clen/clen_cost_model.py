@@ -41,6 +41,7 @@ ASSUMED = {
     "plaintext_bits": math.log2(2_096_009 * 2_091_437 / 2),  # exact while |value| < t_0 t_1 / 2
     "ctct_per_encryption": 2,        # the measured noise budget carries two ct x ct products
     "weight_bits": 7,                # |INT8| <= 127
+    "activation_bits": 7,            # a fresh or refreshed activation is INT8 too
     "scalar_bits": 8,                # a public fixed-point gate (a, b in clen_train.py)
     "conv_taps": 16,
     "client_ms_per_refresh": None,   # client decrypt / encrypt: not counted
@@ -62,6 +63,16 @@ def slot_products_ms(count):
     return PLAINTEXT_PRIMES * count * ASSUMED["r_keyswitch_ms"]
 
 
+def conv_ms(width):
+    """public delay-line taps: per tap and channel one pass over an R-ciphertext (2 components x 2 RNS limbs,
+    read and written) at the card's 432 GB/s; channels share ciphertexts 18 to one, so this is generous."""
+    r_ct_bytes = 2 * 2 * DEG_W_N * 8
+    return PLAINTEXT_PRIMES * width * ASSUMED["conv_taps"] * 2 * r_ct_bytes / 432e9 * 1e3
+
+
+DEG_W_N = 18 * N_RING
+
+
 def refresh_ms(width):
     """download and re-upload a 512 x width activation (width R-ciphertexts = width / 512 R2 ciphertexts)."""
     return PLAINTEXT_PRIMES * width / N_RING * (MEASURED["download_r2_ms"] + ASSUMED["upload_r2_ms"])
@@ -75,12 +86,12 @@ class Tracker:
         self.secret, self.refreshes, self.refresh_ms, self.products = secret, 0, 0.0, 0
 
     def fresh(self, width):
-        return {"bits": 8.0, "ctct": 0, "width": width}
+        return {"bits": ASSUMED["activation_bits"], "ctct": 0, "width": width}
 
     def refresh(self, t):
         self.refreshes += 1
         self.refresh_ms += refresh_ms(t["width"])
-        t.update(bits=8.0, ctct=0)
+        t.update(bits=ASSUMED["activation_bits"], ctct=0)
 
     def op(self, inputs, out_bits, ctct, width):
         """out_bits(list of input bits) -> bits; ctct: whether the op is a ct x ct product."""
@@ -92,8 +103,12 @@ class Tracker:
                 if ctct:
                     self.products += 1
                 return {"bits": bits, "ctct": depth, "width": width}
-            worst = max((t for t in inputs if t["bits"] > 8 or t["ctct"] > 0),
-                        key=lambda t: (t["bits"], t["ctct"]), default=None)
+            # refresh against the limit that binds: magnitude first, else the ct x ct count
+            fresh = ASSUMED["activation_bits"]
+            if bits > budget:
+                worst = max((t for t in inputs if t["bits"] > fresh), key=lambda t: t["bits"], default=None)
+            else:
+                worst = max((t for t in inputs if t["ctct"] > 0), key=lambda t: t["ctct"], default=None)
             if worst is None:
                 raise SystemExit(f"an op does not fit even on fresh INT8 inputs ({bits:.1f} bits)")
             self.refresh(worst)
@@ -106,6 +121,7 @@ def block(tr, z, d, h, experts, mixer):
     lin = lambda K: (lambda b: b[0] + W + math.log2(K))
     ms = 0.0
     c = tr.op([z], lambda b: b[0] + W + math.log2(ASSUMED["conv_taps"]), False, d)   # delay lines
+    ms += conv_ms(d)
     p = tr.op([c], lin(d), sec, d); ms += matmul_ms(d, d, sec)                         # P
     z = tr.op([z, p], lambda b: max(b[0], b[1] + S) + 1, False, d)                    # z + a P(...)
     if mixer == "router":
