@@ -18,7 +18,7 @@
 
 use dsig_certs::datalog::{DatalogCircuit, DatalogVerifyError, Fact, PROTOCOL, Program, Term};
 use dsig_certs::datalog::{Atom, Rule};
-use dsig_certs::horn::{CfgCertificate, CtlCertificate, ENode, EgraphCertificate, Kripke, NuCtlCertificate, build_gfp_witness, greatest_model, load};
+use dsig_certs::horn::{Game, ParityCertificate, CfgCertificate, CtlCertificate, ENode, EgraphCertificate, Kripke, NuCtlCertificate, build_gfp_witness, greatest_model, load};
 use dsig_field::rng::XofRng;
 use dsig_field::{Fp, Transcript};
 use dsig_piop::zk::prove_zk;
@@ -434,4 +434,150 @@ fn horn_greatest_model_budget_and_goal_values() {
     let m = greatest_model(&selfloop, &[], &[7]).unwrap();
     assert!(m.contains_key(&Fact { rel: 1, args: vec![7] }));
     assert!(build_gfp_witness(&selfloop, &[], &Fact { rel: 1, args: vec![7] }).is_ok());
+}
+
+// ---- parity games ----
+
+/// Zielonka's algorithm: the positions Eve wins (max-parity, Eve wins at Adam dead ends and loses
+/// at her own). An independent solver to check the builder's refusals against.
+fn zielonka(g: &Game, alive: &[bool]) -> Vec<bool> {
+    let n = g.eve.len();
+    if !alive.iter().any(|&a| a) {
+        return vec![false; n];
+    }
+    let pmax = (0..n).filter(|&v| alive[v]).map(|v| g.prio[v]).max().unwrap();
+    let player_eve = pmax % 2 == 0;
+    // attractor of `target` for `eve` within `alive`
+    let attr = |target: &[bool], eve: bool| -> Vec<bool> {
+        let mut a = target.to_vec();
+        loop {
+            let mut changed = false;
+            for v in 0..n {
+                if !alive[v] || a[v] {
+                    continue;
+                }
+                let succ: Vec<usize> = g.succs[v].iter().map(|&u| u as usize).filter(|&u| alive[u]).collect();
+                let owner_is = g.eve[v] == eve;
+                let pull = if owner_is { succ.iter().any(|&u| a[u]) } else { succ.iter().all(|&u| a[u]) };
+                // a dead end (within `alive`) is lost by its owner
+                let pull = pull || (succ.is_empty() && !owner_is);
+                if pull {
+                    a[v] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                return a;
+            }
+        }
+    };
+    // dead ends first: the owner of a position with no live successor loses it
+    let dead = |eve: bool| -> Vec<bool> {
+        (0..n).map(|v| alive[v] && g.eve[v] == eve && !g.succs[v].iter().any(|&u| alive[u as usize])).collect()
+    };
+    let adam_dead = dead(false);
+    if adam_dead.iter().any(|&x| x) {
+        let a = attr(&adam_dead, true);
+        let rest: Vec<bool> = (0..n).map(|v| alive[v] && !a[v]).collect();
+        let w = zielonka(g, &rest);
+        return (0..n).map(|v| a[v] || w[v]).collect();
+    }
+    let eve_dead = dead(true);
+    if eve_dead.iter().any(|&x| x) {
+        let b = attr(&eve_dead, false);
+        let rest: Vec<bool> = (0..n).map(|v| alive[v] && !b[v]).collect();
+        return zielonka(g, &rest);
+    }
+    let top: Vec<bool> = (0..n).map(|v| alive[v] && g.prio[v] == pmax).collect();
+    let a = attr(&top, player_eve);
+    let rest: Vec<bool> = (0..n).map(|v| alive[v] && !a[v]).collect();
+    let w_rest = zielonka(g, &rest);
+    // the opponent's region in the rest
+    let opp: Vec<bool> = (0..n).map(|v| rest[v] && (w_rest[v] != player_eve)).collect();
+    if !opp.iter().any(|&x| x) {
+        return (0..n).map(|v| alive[v] && player_eve).collect();
+    }
+    let b = attr(&opp, !player_eve);
+    let rest2: Vec<bool> = (0..n).map(|v| alive[v] && !b[v]).collect();
+    let w2 = zielonka(g, &rest2);
+    (0..n).map(|v| if b[v] { !player_eve } else { rest2[v] && w2[v] }).collect()
+}
+
+fn eve_region(g: &Game) -> Vec<bool> {
+    zielonka(g, &vec![true; g.eve.len()])
+}
+
+#[test]
+fn parity_buchi_fair_loop() {
+    let cert = ParityCertificate::d1();
+    // Eve: 0 -> 1; 1 -> 0 or 2; 2 -> 2. Priority 2 at 1, 1 elsewhere: the 0-1 loop is fair, 2 is not.
+    let g = Game { eve: vec![true; 3], prio: vec![1, 2, 1], succs: vec![vec![1], vec![0, 2], vec![2]] };
+    assert_eq!(eve_region(&g), vec![true, true, false]);
+    let t = Instant::now();
+    let proof = cert.prove(&g, 3, 0, &mut rng()).expect("Eve wins from 0");
+    let tp = t.elapsed();
+    let t = Instant::now();
+    cert.verify(&g, 3, 0, &proof).expect("verifies");
+    report("parity d1 buchi", cert.statement(&g, 3, 0).unwrap().0.len(), tp, t.elapsed(), proof.to_bytes().len());
+    // position 2 only loops at priority 1: refused by the builder, lost by Zielonka
+    let (edb, goal) = cert.statement(&g, 3, 2).unwrap();
+    assert_eq!(build_gfp_witness(cert.circuit().program(), &edb, &goal).err().as_deref(), Some("goal not in the greatest model"));
+    assert_proof_rejected(cert.verify(&g, 3, 2, &proof), "transfer to the losing position");
+    // making 1 unfair loses position 0 too
+    let unfair = Game { prio: vec![1, 1, 1], ..Game { eve: g.eve.clone(), prio: vec![], succs: g.succs.clone() } };
+    assert_eq!(eve_region(&unfair), vec![false, false, false]);
+    assert_proof_rejected(cert.verify(&unfair, 3, 0, &proof), "transfer to a game without fair positions");
+    // forged: the honest witness with its goal moved to position 2
+    let (edb0, _) = cert.statement(&g, 3, 0).unwrap();
+    let forged = cert.circuit().program().fact("eve_wins", &[2]).unwrap();
+    let mut w = cert.witness(&g, 3, 0).unwrap();
+    w.set("goal", "grel", vec![Fp::new(forged.rel), Fp::new(0)]).unwrap();
+    for (j, &a) in forged.args.iter().enumerate() {
+        w.set("goal", &format!("ga{j}"), vec![Fp::new(a), Fp::new(0)]).unwrap();
+    }
+    let p2 = prove_zk(&w, &mut rng(), &mut Transcript::new(PROTOCOL)).unwrap().0;
+    assert_proof_rejected(cert.circuit().verify(&edb0, &forged, &p2), "forged eve_wins at a losing position");
+}
+
+#[test]
+fn parity_d2_with_adam() {
+    let cert = ParityCertificate::d2();
+    // 0 (Eve, priority 3) -> 1 or 2; 1 (Adam, priority 4) -> 0; 2 (Eve, priority 1) -> 2;
+    // 3 (Adam, priority 1) -> 0 or 2.
+    // From 0 Eve goes to 1: plays 0 1 0 1 … see 3 and 4, and 4 wins. From 2 and 3 she loses.
+    let g = Game {
+        eve: vec![true, false, true, false],
+        prio: vec![3, 4, 1, 1],
+        succs: vec![vec![1, 2], vec![0], vec![2], vec![0, 2]],
+    };
+    assert_eq!(eve_region(&g), vec![true, true, false, false]);
+    for v0 in [0u64, 1] {
+        let t = Instant::now();
+        let proof = cert.prove(&g, 2, v0, &mut rng()).unwrap_or_else(|e| panic!("Eve wins from {v0}: {e}"));
+        let tp = t.elapsed();
+        let t = Instant::now();
+        cert.verify(&g, 2, v0, &proof).expect("verifies");
+        report(&format!("parity d2 from {v0}"), cert.statement(&g, 2, v0).unwrap().0.len(), tp, t.elapsed(), proof.to_bytes().len());
+    }
+    for v0 in [2u64, 3] {
+        let (edb, goal) = cert.statement(&g, 2, v0).unwrap();
+        assert!(build_gfp_witness(cert.circuit().program(), &edb, &goal).is_err(), "Eve loses from {v0}");
+    }
+    // a rank table of size 1 cannot express the strict drop at priority 3: refused although Eve wins
+    let (edb, goal) = cert.statement(&g, 1, 0).unwrap();
+    assert!(build_gfp_witness(cert.circuit().program(), &edb, &goal).is_err(), "N = 1 is too small");
+    assert!(cert.statement(&Game { prio: vec![5, 4, 1, 1], ..g }, 2, 0).is_err(), "priority 5 has no rules at d = 2");
+}
+
+#[test]
+fn zielonka_agrees_on_small_games() {
+    // sanity of the oracle itself on games with known winners
+    let lose_loop = Game { eve: vec![true], prio: vec![1], succs: vec![vec![0]] };
+    assert_eq!(eve_region(&lose_loop), vec![false]);
+    let win_loop = Game { eve: vec![false], prio: vec![2], succs: vec![vec![0]] };
+    assert_eq!(eve_region(&win_loop), vec![true]);
+    let adam_dead_end = Game { eve: vec![false], prio: vec![1], succs: vec![vec![]] };
+    assert_eq!(eve_region(&adam_dead_end), vec![true]);
+    let eve_dead_end = Game { eve: vec![true], prio: vec![2], succs: vec![vec![]] };
+    assert_eq!(eve_region(&eve_dead_end), vec![false]);
 }
