@@ -1018,6 +1018,24 @@ mod tests {
     use super::*;
     use dsig_field::rng::SplitMix64;
 
+    /// The netlist constructor refuses a payload shorter than its op's: two lookups into
+    /// two-entry tables, the first given one entry, would otherwise read the second's first entry.
+    #[test]
+    fn tooth_netlist_payload_lengths() {
+        let lk = |at| Op::Lookup { len: 2, at };
+        let wires = vec![Sort::Index, Sort::Field, Sort::Index, Sort::Field];
+        let net = |first: Vec<Fp>, at2| {
+            loader::hypergraph_of_netlist(
+                wires.clone(),
+                vec![(lk(0), first, vec![0], vec![1]), (lk(at2), vec![Fp::new(9), Fp::new(5)], vec![2], vec![3])],
+                vec![0, 2],
+                vec![1, 3],
+            )
+        };
+        assert!(net(vec![Fp::new(7), Fp::new(8)], 2).is_ok());
+        assert_eq!(net(vec![Fp::new(7)], 1), Err(HgError::Csr));
+    }
+
     /// Every quadratic operation evaluates to the sum of its own monomials.
     #[test]
     fn eval_matches_terms() {
