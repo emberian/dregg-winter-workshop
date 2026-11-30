@@ -349,6 +349,29 @@ async fn main() {
     x.cdj = with_tail(&base.cdj, ",\"x\":}");
     v.push(x.resign(&key).vector("malformed_json", "a member without a value after the prefix, re-signed", &["clientData"]));
 
+    // The same length as `valid`, so the same program: the prefix, then `,` and nothing more. Limited
+    // verification (§5.8.1.2) accepts it; it is not JSON.
+    let mut x = base.clone();
+    x.cdj = base.cdj[..base.cdj.len() - 1].to_vec();
+    x.cdj.push(b',');
+    v.push(x.resign(&key).vector(
+        "truncated_after_prefix",
+        "the prefix followed by a comma and nothing else, re-signed: as long as `valid`; limited verification passes, the parse does not",
+        &["clientData"],
+    ));
+
+    // As long as `valid_chrome_member`: a second origin, then a filler member.
+    let mut x = chrome.clone();
+    let head = ",\"origin\":\"https://evil.example\",\"x\":\"";
+    let fill = chrome.cdj.len() - (base.cdj.len() - 1) - head.len() - 2;
+    x.cdj = with_tail(&base.cdj, &format!("{head}{}\"}}", "a".repeat(fill)));
+    assert_eq!(x.cdj.len(), chrome.cdj.len());
+    v.push(x.resign(&key).vector(
+        "duplicate_origin_chrome_length",
+        "a second origin member and a filler, re-signed: as long as `valid_chrome_member`",
+        &["clientData"],
+    ));
+
     std::fs::write(json_out, serde_json::to_string_pretty(&v).expect("json") + "\n").expect("write the vectors");
     std::fs::write(lean_out, lean(&v)).expect("write the Lean vectors");
 }
