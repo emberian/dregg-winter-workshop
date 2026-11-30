@@ -1,6 +1,7 @@
 import Dsig.Hypergraph.Bonsai
 import Dsig.Hypergraph.ChainStep
 import Dsig.Hypergraph.OpticEmit
+import Dsig.Hypergraph.DcborFast
 
 /-! # `Dsig.Hypergraph.ModelEmit`: the emitted model circuits, their optics and training steps
 
@@ -67,6 +68,23 @@ def stepHyps (net : Net) : Bool :=
     o.rev.edges.all (fun ed => ed.tgts.all (· < o.rev.wires.length)) &&
     o.rev.inputs.all (· < o.rev.wires.length) && o.rev.outputs.all (· < o.rev.wires.length) &&
     net.inputs.all fun w => decide (net.wires.getD w .index = .field)
+
+/-- `stepHyps` with the wire counts computed once and the sorts read from an array: the compiled
+`stepHyps` (`stepHyps_eq_fast`). -/
+def stepHypsFast (net : Net) : Bool :=
+  let o := toOptic net
+  let nw := net.wires.length
+  let rw := o.rev.wires.length
+  let ws := net.wires.toArray
+  opticHyps net && net.ordered && o.residuals.all (· < nw) && o.rev.ordered &&
+    o.rev.edges.all (fun ed => ed.tgts.all (· < rw)) &&
+    o.rev.inputs.all (· < rw) && o.rev.outputs.all (· < rw) &&
+    net.inputs.all fun w => decide (ws.getD w .index = .field)
+
+@[csimp] theorem stepHyps_eq_fast : @stepHyps = @stepHypsFast := by
+  funext net
+  simp only [stepHyps, stepHypsFast, Array.getD_eq_getD_getElem?, List.getD_eq_getElem?_getD,
+    List.getElem?_toArray]
 
 /-- **Every emitted step is the training step.** For a source passing `stepHyps`, on inputs
 `W ++ x` where it evaluates to `v` and any target `t`, `trainingStep net nP eta` evaluates and

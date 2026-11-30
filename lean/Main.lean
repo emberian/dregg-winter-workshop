@@ -14,9 +14,7 @@ import Dsig.Emit.RealCryptoDescriptors
 import Dsig.Emit.Aes128GcmDescriptor
 import Dsig.Emit.MlDsa65Descriptor
 import Dsig.Emit.P256EcdsaDescriptor
-import Dsig.Hypergraph.Fixtures
-import Dsig.Hypergraph.OpticEmit
-import Dsig.Hypergraph.ModelEmit
+import Dsig.Hypergraph.Artifacts
 
 open Dsig.Ir
 open Dsig.Emit
@@ -49,12 +47,8 @@ Writes every Lean-emitted artifact under `WORKSPACE_ROOT/crates` (default: the r
   `Dsig.Emit.RealCrypto.realCryptoEmittedDescriptors`,
   `Dsig.Emit.Aes128Gcm.aes128GcmEmittedDescriptors`, `Dsig.Emit.P256.p256EmittedDescriptors` and
   `Dsig.Emit.MlDsa.mlDsaEmittedDescriptors`;
-* `dsig-hypergraph/descriptors/test_circuits.dsig.cbor` (`Dsig.Hypergraph.hgBundle`) and
-  `dsig-hypergraph/tests/kat/hypergraph_kat.txt`;
-* `dsig-hypergraph/descriptors/optics.dsig.cbor` (`Dsig.Hypergraph.opticFixtures`) and
-  `dsig-hypergraph/tests/kat/optic_kat.txt`;
-* `dsig-hypergraph/descriptors/{model_circuits,model_optics,training_steps,chain_links,bench_circuits,bench_optics}.dsig.cbor`
-  (`Dsig.Hypergraph.ModelEmit`), `tests/kat/model_kat.txt` and `tests/kat/step_kat.txt`.
+* `dsig-hypergraph/descriptors/*.dsig.cbor` and `dsig-hypergraph/tests/kat/*.txt`
+  (`Dsig.Hypergraph.hgArtifacts`; `lake exe hg-emit` writes these alone).
 
 `dsig-emit nfa SPEC OUT` instead compiles one user NFA spec (see `Dsig.Emit.NfaSpec`).
 `dsig-emit datalog SPEC OUT` compiles one `.dl` program (see `Dsig.Emit.DatalogDescriptor`),
@@ -95,42 +89,6 @@ private def clearingArtifact : Except String (ByteArray × String) := do
   if bytes.size > maxCanonBytes then
     throw "clearing_r1cs exceeds size limit"
   pure (bytes, pin)
-
-private def hypergraphArtifact : Except String (ByteArray × String) := do
-  for (name, ok) in Dsig.Hypergraph.fixtureChecks do
-    unless ok do throw s!"hypergraph fixture {name} is not well formed and ordered"
-  let cb := Dsig.Hypergraph.encodeHgBundle Dsig.Hypergraph.hgBundle
-  unless Dcbor.WF cb do throw "non-canonical CBOR in test_circuits"
-  let bytes := Dcbor.enc cb
-  unless (Dcbor.decode bytes).bind Dsig.Hypergraph.decodeHgBundle ==
-      some (Dsig.Hypergraph.hgBundle.map fun (n, g) => (n.toByteArray.data.toList, g)) do
-    throw "wire decode roundtrip failed in test_circuits"
-  if bytes.length > maxCanonBytes then throw "test_circuits exceeds size limit"
-  pure (ByteArray.mk bytes.toArray, byteListToHexLower (turboShake256List bytes pinDomain 32))
-
-private def opticArtifact : Except String (ByteArray × String) := do
-  for (name, ok) in Dsig.Hypergraph.opticChecks do
-    unless ok do throw s!"optic of {name} fails its emission checks"
-  let cb := Dsig.Hypergraph.encodeOpticBundle Dsig.Hypergraph.opticFixtures
-  unless Dcbor.WF cb do throw "non-canonical CBOR in optics"
-  let bytes := Dcbor.enc cb
-  unless (Dcbor.decode bytes).bind Dsig.Hypergraph.decodeOpticBundle ==
-      some (Dsig.Hypergraph.opticFixtures.map fun (n, _, o) =>
-        (n.toByteArray.data.toList, o.fwd.toHg, o.rev.toHg, o.residuals)) do
-    throw "wire decode roundtrip failed in optics"
-  if bytes.length > maxCanonBytes then throw "optics exceeds size limit"
-  pure (ByteArray.mk bytes.toArray, byteListToHexLower (turboShake256List bytes pinDomain 32))
-
-/-- A checked, canonical, roundtripping bundle and its pin. -/
-private def bundleArtifact (what : String) (checks : List (String × Bool)) (cb : Dcbor.Cbor)
-    (roundtrips : List UInt8 → Bool) : Except String (ByteArray × String) := do
-  for (name, ok) in checks do
-    unless ok do throw s!"{what}: {name} fails its emission checks"
-  unless Dcbor.WF cb do throw s!"non-canonical CBOR in {what}"
-  let bytes := Dcbor.enc cb
-  unless roundtrips bytes do throw s!"wire decode roundtrip failed in {what}"
-  if bytes.length > maxCanonBytes then throw s!"{what} exceeds size limit"
-  pure (ByteArray.mk bytes.toArray, byteListToHexLower (turboShake256List bytes pinDomain 32))
 
 /-- Every output file with its contents, plus the `name / size / pin` report lines. -/
 private def allArtifacts (root : System.FilePath) :
@@ -190,57 +148,9 @@ private def allArtifacts (root : System.FilePath) :
     let (bytes, pin) ← descriptorArtifact name desc
     files := files ++ [(realcrypto / "descriptors" / s!"{name}.dsig.cbor", bytes)]
     report := report ++ [s!"{name}\tcbor_bytes={bytes.size}\tcbor_pin={pin}"]
-  let hg := root / "crates" / "dsig-hypergraph"
-  let (hgBytes, hgPin) ← hypergraphArtifact
-  files := files ++ [(hg / "descriptors" / "test_circuits.dsig.cbor", hgBytes),
-    (hg / "tests" / "kat" / "hypergraph_kat.txt", (Kat.renderLines Dsig.Hypergraph.hgKatLines).toUTF8)]
-  report := report ++ [s!"test_circuits\tcbor_bytes={hgBytes.size}\tcbor_pin={hgPin}"]
-  let (opBytes, opPin) ← opticArtifact
-  files := files ++ [(hg / "descriptors" / "optics.dsig.cbor", opBytes),
-    (hg / "tests" / "kat" / "optic_kat.txt", (Kat.renderLines Dsig.Hypergraph.opticKatLines).toUTF8)]
-  report := report ++ [s!"optics\tcbor_bytes={opBytes.size}\tcbor_pin={opPin}"]
-  let (mBytes, mPin) ← bundleArtifact "model_circuits" Dsig.Hypergraph.modelChecks
-    (Dsig.Hypergraph.encodeHgBundle Dsig.Hypergraph.modelBundle) fun b =>
-      (Dcbor.decode b).bind Dsig.Hypergraph.decodeHgBundle ==
-        some (Dsig.Hypergraph.modelBundle.map fun (n, g) => (n.toByteArray.data.toList, g))
-  let (moBytes, moPin) ← bundleArtifact "model_optics" Dsig.Hypergraph.modelOpticChecks
-    (Dsig.Hypergraph.encodeOpticBundle Dsig.Hypergraph.modelOptics) fun b =>
-      (Dcbor.decode b).bind Dsig.Hypergraph.decodeOpticBundle ==
-        some (Dsig.Hypergraph.modelOptics.map fun (n, _, o) =>
-          (n.toByteArray.data.toList, o.fwd.toHg, o.rev.toHg, o.residuals))
-  let (sBytes, sPin) ← bundleArtifact "training_steps" Dsig.Hypergraph.stepChecks
-    (Dsig.Hypergraph.encodeStepBundle Dsig.Hypergraph.stepFixtures) fun b =>
-      (Dcbor.decode b).bind Dsig.Hypergraph.decodeStepBundle ==
-        some (Dsig.Hypergraph.stepFixtures.map fun (n, s, _, nP, eta, st) =>
-          (n.toByteArray.data.toList, s.toByteArray.data.toList, nP, eta.val, st.toHg))
-  files := files ++ [(hg / "descriptors" / "model_circuits.dsig.cbor", mBytes),
-    (hg / "descriptors" / "model_optics.dsig.cbor", moBytes),
-    (hg / "descriptors" / "training_steps.dsig.cbor", sBytes),
-    (hg / "tests" / "kat" / "model_kat.txt", (Kat.renderLines Dsig.Hypergraph.modelKatLines).toUTF8),
-    (hg / "tests" / "kat" / "step_kat.txt", (Kat.renderLines Dsig.Hypergraph.stepKatLines).toUTF8)]
-  let (lBytes, lPin) ← bundleArtifact "chain_links" Dsig.Hypergraph.linkChecks
-    (Dsig.Hypergraph.encodeLinkBundle Dsig.Hypergraph.linkFixtures) fun b =>
-      (Dcbor.decode b).bind Dsig.Hypergraph.decodeLinkBundle ==
-        some (Dsig.Hypergraph.linkFixtures.map fun (n, s, _, _, lk) =>
-          (n.toByteArray.data.toList, s.toByteArray.data.toList, lk.toHg))
-  let (bBytes, bPin) ← bundleArtifact "bench_circuits" Dsig.Hypergraph.benchChecks
-    (Dsig.Hypergraph.encodeHgBundle Dsig.Hypergraph.benchBundle) fun b =>
-      (Dcbor.decode b).bind Dsig.Hypergraph.decodeHgBundle ==
-        some (Dsig.Hypergraph.benchBundle.map fun (n, g) => (n.toByteArray.data.toList, g))
-  let (boBytes, boPin) ← bundleArtifact "bench_optics" Dsig.Hypergraph.benchOpticChecks
-    (Dsig.Hypergraph.encodeOpticBundle Dsig.Hypergraph.benchOptics) fun b =>
-      (Dcbor.decode b).bind Dsig.Hypergraph.decodeOpticBundle ==
-        some (Dsig.Hypergraph.benchOptics.map fun (n, _, o) =>
-          (n.toByteArray.data.toList, o.fwd.toHg, o.rev.toHg, o.residuals))
-  files := files ++ [(hg / "descriptors" / "chain_links.dsig.cbor", lBytes),
-    (hg / "descriptors" / "bench_circuits.dsig.cbor", bBytes),
-    (hg / "descriptors" / "bench_optics.dsig.cbor", boBytes)]
-  report := report ++ [s!"chain_links\tcbor_bytes={lBytes.size}\tcbor_pin={lPin}",
-    s!"bench_circuits\tcbor_bytes={bBytes.size}\tcbor_pin={bPin}",
-    s!"bench_optics\tcbor_bytes={boBytes.size}\tcbor_pin={boPin}"]
-  report := report ++ [s!"model_circuits\tcbor_bytes={mBytes.size}\tcbor_pin={mPin}",
-    s!"model_optics\tcbor_bytes={moBytes.size}\tcbor_pin={moPin}",
-    s!"training_steps\tcbor_bytes={sBytes.size}\tcbor_pin={sPin}"]
+  let (hgFiles, hgReport) ← Dsig.Hypergraph.hgArtifacts (root / "crates" / "dsig-hypergraph")
+  files := files ++ hgFiles
+  report := report ++ hgReport
   pure (files, report)
 
 /-- `dsig-emit nfa SPEC OUT`: compile a user NFA spec (`Dsig.Emit.Certs.parseNfaSpec`) with

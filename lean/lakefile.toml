@@ -9,3 +9,7 @@ globs = ["Dsig", "Dsig.+"]
 [[lean_exe]]
 name = "dsig-emit"
 root = "Main"
+
+[[lean_exe]]
+name = "hg-emit"
+root = "HgEmit"
