@@ -44,7 +44,7 @@ structure HgBundle where
   cbor : Unit → Dcbor.Cbor
   roundtrips : List UInt8 → Bool
 
-def hgBundles : List HgBundle :=
+def hgBundles (_u : Unit := ()) : List HgBundle :=
   [⟨"test_circuits", fun _ => fixtureChecks, fun _ => encodeHgBundle hgBundle, hgRoundtrip hgBundle⟩,
    ⟨"optics", fun _ => opticChecks, fun _ => encodeOpticBundle opticFixtures, opticRoundtrip opticFixtures⟩,
    ⟨"model_circuits", fun _ => modelChecks, fun _ => encodeHgBundle modelBundle, hgRoundtrip modelBundle⟩,
@@ -64,7 +64,7 @@ def hgBundles : List HgBundle :=
 def renderKat (ls : List String) : String := String.join (ls.map fun l => l ++ "\n")
 
 /-- The KAT files under `tests/kat/`. -/
-def hgKats : List (String × (Unit → List String)) :=
+def hgKats (_u : Unit := ()) : List (String × (Unit → List String)) :=
   [("hypergraph_kat.txt", fun _ => hgKatLines), ("optic_kat.txt", fun _ => opticKatLines),
    ("model_kat.txt", fun _ => modelKatLines), ("step_kat.txt", fun _ => stepKatLines)]
 
