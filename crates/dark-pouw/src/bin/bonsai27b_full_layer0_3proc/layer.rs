@@ -359,22 +359,26 @@ pub fn run_block(p: &mut Party, plan: &Plan, x0: &Au, t: usize, trace: bool, mut
         }
         dlt
     });
-    // Gamma = exp(dlt) = exp(dlt / 8)^8. The table covers exp on [-1023.5, 0.5), i.e. dlt in [-8188, 4). The lower side
-    // is not bounded by construction (dlt is a sum of up to t - 1 negative gates), so it is enforced: with
-    // w = dlt 2^20 + 4092 2^20 - 1, honest dlt in (-4092, 4) gives w in [0, 2^32) and passes, and anything the check
-    // accepts has w >= -2^32 (range_check_sound), i.e. dlt > -8188, inside the window. The upper side holds by
-    // construction: every gate is a table value <= 0 up to the spline slack, so dlt < 4. An out-of-window decay sum
-    // therefore aborts instead of wrapping to a wrong bucket.
+    // Gamma = exp(dlt) = exp(dlt / 8)^8. The table covers exp on [-1023.5, 0.5), i.e. dlt in [-8188, 4).
+    // - Lower side, enforced here: dlt is a sum of up to t - 1 negative gates and nothing else bounds it below. With
+    //   w = dlt 2^20 + 4092 2^20 - 1, honest dlt in (-4092, 4) gives w in [0, 2^32) and passes, and anything the check
+    //   accepts has w >= -2^32 (range_check_sound), i.e. dlt > -8188. Completeness: every gate is > -64 (its spline's
+    //   output range), so honest sums stay above -4092 for t <= 64 tokens; longer prompts abort here.
+    // - Upper side, not checked here: it follows from the verified gate splines. Each gate is within 3 dmax_g of a
+    //   table value of -exp(A) softplus(.) < 0, plus at most 2^-19 from its two truncations, so
+    //   dlt < (t - 1) (3 dmax_g + 2^-19) < 4 for any t below 10^4 (dmax_g <= 1.6e-4).
+    // An out-of-window decay sum therefore aborts instead of wrapping to a wrong bucket.
     if p.checks.range {
         let w = p.add_const(&dlt, (4092u64 << 20) - 1);
         p.range_check(&w, 32);
     }
     let texp = [plan.exp.clone()];
     // in_frac 23 reads the 2^20-scaled dlt as dlt / 8.
-    let mut gam = sto(p, &SplineSpec { tables: &texp, tab_of: None, in_frac: 23, val_bits: 33 }, &dlt, 24, 1);
+    let mut gam = sto(p, &SplineSpec { tables: &texp, tab_of: None, in_frac: 23, val_bits: 33 }, &dlt, 24, 2);
     for _ in 0..3 {
-        let sq = p.square(&gam); // 2^48, |.| <= 1
-        gam = tv(p, &sq, 50, 24);
+        // 2^48; |.| < 2^8 for any dlt < 4 (exp(dlt / 8)^8 <= e^4 < 2^6), so vb = 56 is exact on the whole window.
+        let sq = p.square(&gam);
+        gam = tv(p, &sq, 56, 24);
     }
     let pair_idx = |h: usize, ti: usize, si: usize| h * t * (t - 1) / 2 + ti * (ti - 1) / 2 + si;
 
