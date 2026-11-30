@@ -51,6 +51,14 @@ theorem crt71_data_shape : crt71Shape crt71Pts crt71Cols = true := by decide +ke
 theorem crt71Shape_false_of_column_with_71_entries :
     crt71Shape crt71Pts (crt71Cols.set 5 (crt71Col5 ++ [0])) = false := by decide +kernel
 
+/-- A point equal to `p61`, which `Fp61.ofNat` would wrap to `0`, is refused. -/
+theorem crt71Shape_false_of_point_equal_to_p61 :
+    crt71Shape (crt71Pts.set 0 p61) crt71Cols = false := by decide +kernel
+
+/-- A column coefficient equal to `p61`, which `mk71` would wrap to `0`, is refused. -/
+theorem crt71Shape_false_of_coefficient_equal_to_p61 :
+    crt71Shape crt71Pts (crt71Cols.set 9 (crt71Col9.set 4 p61)) = false := by decide +kernel
+
 theorem m71_length : m71.low.length = 70 := rfl
 
 /-- Powers in `Fp61` through the kernel's `Nat.pow`. -/

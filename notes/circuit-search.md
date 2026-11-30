@@ -74,7 +74,10 @@ coefficients are valid in every characteristic, including the binary tower.
 Results (hbox): no formula with 11 products. With 12 products there are 15 subspaces. For each,
 every 12-subset of its isotropic vectors was tried (none hit the cap), and every basis needs
 non-integer coefficients (`1/6`, `1/2`). So over `{0, +-1}` symmetric products there is no
-12-product integral formula. Fractions are useless over GF(2), and over F_p the divisions cost more
+12-product integral formula with independent products. A dependent set of 12 that spans the
+targets contains an independent subset of at most 11 that spans them too, and the rank-10 and
+rank-11 runs found no such span, so dependent sets add nothing. Asymmetric products `(u . a)(v . b)`
+with `u != v` are outside the search: symmetrizing them introduces halves. Fractions are useless over GF(2), and over F_p the divisions cost more
 multiplications than the three products saved. Rank 13 is running.
 
 ## 3. Measured slack: the Phi_71 LaBRADOR fold bound
@@ -89,8 +92,23 @@ on hbox) reaches **9248** exactly (seed 3), so this bound is attained:
 2, -2, 0, 0, -2, 2, 0, 0, 2, -2, 0, 0, -2, 0, 0, 0, 2, 0, 0, 2, -2, 0, 0, -2, 2, 0, 0, 2, 0, 0, 2,
 -2, 0, 0, -2, 2, 0, 0, 2, -2]`.
 
-The exact bound is `(1 + 136 + 9248) 2^14` (`2^27.2`): one bit of slack. It moves no parameter.
-Base-2^14 digits would need `balanced_coverage(14, 2) ~ 1.34e8`, while the `c^2` term alone reaches
-`9248 (2^14 - 1) ~ 1.52e8`. So `LIMBS = 2` and `DIGIT_BITS = 15` stay. The bit would shorten each
-final-witness coefficient by one bit, about 26 bytes of a 146 KiB proof. That is not worth a
-change to a verifier bound.
+The tighter bound is `(1 + 136 + 9248) 2^14` (`2^27.2`), against `2^28.2`: one bit. On the
+challenge above, the `c` and `c^2` maxima fall on different rows, and the joint row is 9383
+(review, Grok), so this is a sound upper bound and is within 2 of attained.
+
+**It moves the decomposition base.** (The first version of this note said it moves no parameter;
+review, Grok P1, showed that was wrong.) `DIGIT_BITS` sets both the output base and the input
+digit bound `2^(DIGIT_BITS - 1)`. With base-2^14 digits the fold of three digit vectors is
+bounded by
+
+* the current analytical bound: `(1 + 136 + 136^2) 2^13 = 152,641,536 > balanced_coverage(14, 2) =
+  134,209,535`, so two limbs do not cover it;
+* the tight bound: `(1 + 136 + 9248) 2^13 = 76,881,920 <= 134,209,535`, so two limbs do.
+
+So the tight bound makes `DIGIT_BITS = 14`, `LIMBS = 2` admissible. Measured effect: the final
+witness at n0 = 2425 is 107 x 70 = 7490 coefficients, and `final_width` drops from 30 to 28 bits,
+about 1.9 KB of the 146 KiB proof. The witness norms per round halve, which may also bear on the
+commitment rank. Not yet done: the bound as a Lean certificate, the prover's input witness
+fitting `2^13` (`lab::commit` requires every input coefficient within `2^(DIGIT_BITS - 1)`), and
+measuring the change in `bench_lab_rings`. `lab.rs` and the `Phi_71` parameters belong to the
+lattice lane, so this went to the coordinator as a proposal.
