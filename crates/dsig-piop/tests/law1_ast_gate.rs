@@ -121,7 +121,7 @@ const AUTHORING_ALLOWLIST: &[(&str, &[&str], &str)] = &[
     ("dsig-catena/tests/weld_pins.rs", &["edited_region_is_refused", "kernel", "pins", "pipeline"], "test generator: the regions dsig-catena proves, built as its tests build them (catena_to_region, agentic_pipeline), the source of the generated Lean region file; and a tooth editing one after pinning"),
     ("dsig-hypergraph/src/chained_training.rs", &["chain_step"], "pinned lookup of the Lean-emitted training step and chain link"),
     ("dsig-hypergraph/src/open_hypergraph/loader.rs", &["bench_circuit", "bench_circuits", "bench_optics", "chain_links", "hypergraph_of", "link_of", "load_pinned_bundle", "load_pinned_links", "load_pinned_optics", "load_pinned_steps", "model_circuit", "model_circuits", "model_optics", "op_of", "optic_of", "optic_of_entry", "pinned_circuit", "step_of", "test_circuit", "test_circuits", "test_optic", "test_optics", "training_steps"], "pinned loader of Lean-emitted hypergraphs, optics, training steps and chain links: builds values only from the pinned bytes"),
-    ("dsig-hypergraph/src/pancake_catena_weld.rs", &["load_pinned_region_circuits", "pinned_region", "pinned_region_circuit", "pinned_region_circuits", "pinned_regions", "region_of_lean_term"], "pinned loader of the Lean-lowered weld circuits, and the reader of their keys (the Lean terms of the pinned regions): builds values only from the pinned bytes"),
+    ("dsig-hypergraph/src/pancake_catena_weld.rs", &["load_pinned_region_circuits", "pinned_region", "pinned_region_circuit", "pinned_region_circuits", "pinned_regions", "region_of_lean_term", "weld_entry"], "pinned loader of the Lean-lowered weld circuits, and the reader of their keys (the Lean terms of the pinned regions): builds values only from the pinned bytes"),
     ("dsig-hypergraph/src/reverse_ad_grad.rs", &["hypergraph", "training_step"], "pinned lookups of the Lean-emitted LoRA circuit and training step"),
     ("dsig-hypergraph/tests/chained_training.rs", &["setup"], "test helper: the pinned lookup of the Lean-emitted chain step"),
     ("dsig-hypergraph/tests/weld_regions.rs", &["pan_cases"], "test helper: Pancake programs through the Rust front end `pan_to_region`, the source of the generated Lean region file"),
@@ -161,7 +161,7 @@ const VALUE_TYPES: &[(&str, &str, &str)] = &[
 const OPEN_MOVES: &[(&str, usize, &str)] = &[
     ("dsig-catena/src/lower.rs", 10, "M9: Catena runtime graphs to regions"),
     ("dsig-hypergraph/src/open_hypergraph.rs", 72, "M7: hypergraph circuit IR and builder"),
-    ("dsig-hypergraph/src/pancake_catena_weld.rs", 145, "M11: Pancake/RVSDG region lowering"),
+    ("dsig-hypergraph/src/pancake_catena_weld.rs", 144, "M11: Pancake/RVSDG region lowering"),
     ("dsig-hypergraph/tests/open_hypergraph.rs", 14, "M7: tests of the IR's own operations (identity, swap, singleton, op patterns of specialized graphs)"),
 ];
 

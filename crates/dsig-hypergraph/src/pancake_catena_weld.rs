@@ -2216,95 +2216,103 @@ pub struct PinnedRegionCircuit {
 /// checks the remaining outputs. That the circuit is the lowering of the keyed region
 /// is what the pin fixes.
 pub fn load_pinned_region_circuits(bytes: &[u8], pin_hex: &str) -> Result<Vec<PinnedRegionCircuit>, LoadError> {
-    use dsig_field::dcbor::Cbor;
     let item = pinned_cbor(bytes, pin_hex)?;
-    let text = |c: &Cbor| match c {
-        Cbor::Text(t) => String::from_utf8(t.clone()).map_err(|_| LoadError::Shape),
-        _ => Err(LoadError::Shape),
-    };
-    let small = |c: &Cbor| uint(c).and_then(|n| u32::try_from(n).map_err(|_| LoadError::Shape));
-    let count = |c: &Cbor| uint(c).and_then(|n| usize::try_from(n).map_err(|_| LoadError::Shape));
-    array(&item)?
-        .iter()
-        .map(|entry| {
-            let [name, key, bits, g, n_public, n_outputs, output_bits, input_tys, output_tys, range_lookups, hints] =
-                array(entry)?
-            else {
-                return Err(LoadError::Shape);
-            };
-            let hg = hypergraph_of(g)?;
-            let input_bits = array(bits)?.iter().map(small).collect::<Result<Vec<_>, _>>()?;
-            let output_bits = array(output_bits)?
-                .iter()
-                .map(|b| match array(b)? {
-                    [] => Ok(None),
-                    [b] => small(b).map(Some),
-                    _ => Err(LoadError::Shape),
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let tys = |c: &Cbor| {
-                array(c)?
-                    .iter()
-                    .map(|t| match uint(t)? {
-                        0 => Ok(Ty::Word),
-                        1 => Ok(Ty::Field),
-                        2 => Ok(Ty::Index),
-                        _ => Err(LoadError::Shape),
-                    })
-                    .collect::<Result<Vec<_>, _>>()
-            };
-            let (input_tys, output_tys) = (tys(input_tys)?, tys(output_tys)?);
-            let (n_public, n_outputs) = (count(n_public)?, count(n_outputs)?);
-            let sorts = hg.input_sorts();
-            let out_sorts = hg.output_sorts();
-            if input_tys.len() != n_public
-                || input_bits.len() != n_public
-                || n_public > hg.inputs.len()
-                || n_outputs > hg.outputs.len()
-                || output_bits.len() != n_outputs
-                || output_tys.len() != n_outputs
-                || input_tys.iter().zip(&sorts).any(|(t, s)| (*t == Ty::Index) != (*s == Sort::Index))
-                || output_tys
-                    .iter()
-                    .zip(&output_bits)
-                    .zip(&out_sorts)
-                    .any(|((t, b), s)| (*t == Ty::Word) != b.is_some() || (*t == Ty::Index) != (*s == Sort::Index))
-                || input_bits.iter().chain(output_bits.iter().flatten()).any(|b| *b > MAX_PROOF_BITS)
-            {
-                return Err(LoadError::Shape);
-            }
-            let hints = array(hints)?
-                .iter()
-                .map(|h| match array(h)? {
-                    [w, hint] => Ok((u32::try_from(uint(w)?).map_err(|_| LoadError::Shape)?, hint.clone())),
-                    _ => Err(LoadError::Shape),
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            if hints.iter().map(|(w, _)| *w).ne(hg.inputs[n_public..].iter().copied()) {
-                return Err(LoadError::Shape);
-            }
-            let zero_outputs = (n_outputs..hg.outputs.len()).collect();
-            Ok(PinnedRegionCircuit {
-                name: text(name)?,
-                key: text(key)?,
-                circuit: RegionCircuit {
-                    hg,
-                    n_public,
-                    n_outputs,
-                    zero_outputs,
-                    input_tys,
-                    input_bits,
-                    output_tys,
-                    output_bits,
-                    range_lookups: count(range_lookups)?,
-                },
-                hints,
-            })
-        })
-        .collect()
+    array(&item)?.iter().map(weld_entry).collect()
 }
 
-/// The pinned weld circuits, loaded once.
+fn cbor_text(c: &dsig_field::dcbor::Cbor) -> Result<String, LoadError> {
+    match c {
+        dsig_field::dcbor::Cbor::Text(t) => String::from_utf8(t.clone()).map_err(|_| LoadError::Shape),
+        _ => Err(LoadError::Shape),
+    }
+}
+
+fn cbor_u32(c: &dsig_field::dcbor::Cbor) -> Result<u32, LoadError> {
+    uint(c).and_then(|n| u32::try_from(n).map_err(|_| LoadError::Shape))
+}
+
+/// One entry of the bundle, with every shape check of [`load_pinned_region_circuits`].
+fn weld_entry(entry: &dsig_field::dcbor::Cbor) -> Result<PinnedRegionCircuit, LoadError> {
+    use dsig_field::dcbor::Cbor;
+    let text = cbor_text;
+    let small = cbor_u32;
+    let count = |c: &Cbor| uint(c).and_then(|n| usize::try_from(n).map_err(|_| LoadError::Shape));
+    let [name, key, bits, g, n_public, n_outputs, output_bits, input_tys, output_tys, range_lookups, hints] =
+        array(entry)?
+    else {
+        return Err(LoadError::Shape);
+    };
+    let hg = hypergraph_of(g)?;
+    let input_bits = array(bits)?.iter().map(small).collect::<Result<Vec<_>, _>>()?;
+    let output_bits = array(output_bits)?
+        .iter()
+        .map(|b| match array(b)? {
+            [] => Ok(None),
+            [b] => small(b).map(Some),
+            _ => Err(LoadError::Shape),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let tys = |c: &Cbor| {
+        array(c)?
+            .iter()
+            .map(|t| match uint(t)? {
+                0 => Ok(Ty::Word),
+                1 => Ok(Ty::Field),
+                2 => Ok(Ty::Index),
+                _ => Err(LoadError::Shape),
+            })
+            .collect::<Result<Vec<_>, _>>()
+    };
+    let (input_tys, output_tys) = (tys(input_tys)?, tys(output_tys)?);
+    let (n_public, n_outputs) = (count(n_public)?, count(n_outputs)?);
+    let sorts = hg.input_sorts();
+    let out_sorts = hg.output_sorts();
+    if input_tys.len() != n_public
+        || input_bits.len() != n_public
+        || n_public > hg.inputs.len()
+        || n_outputs > hg.outputs.len()
+        || output_bits.len() != n_outputs
+        || output_tys.len() != n_outputs
+        || input_tys.iter().zip(&sorts).any(|(t, s)| (*t == Ty::Index) != (*s == Sort::Index))
+        || output_tys
+            .iter()
+            .zip(&output_bits)
+            .zip(&out_sorts)
+            .any(|((t, b), s)| (*t == Ty::Word) != b.is_some() || (*t == Ty::Index) != (*s == Sort::Index))
+        || input_bits.iter().chain(output_bits.iter().flatten()).any(|b| *b > MAX_PROOF_BITS)
+    {
+        return Err(LoadError::Shape);
+    }
+    let hints = array(hints)?
+        .iter()
+        .map(|h| match array(h)? {
+            [w, hint] => Ok((u32::try_from(uint(w)?).map_err(|_| LoadError::Shape)?, hint.clone())),
+            _ => Err(LoadError::Shape),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if hints.iter().map(|(w, _)| *w).ne(hg.inputs[n_public..].iter().copied()) {
+        return Err(LoadError::Shape);
+    }
+    let zero_outputs = (n_outputs..hg.outputs.len()).collect();
+    Ok(PinnedRegionCircuit {
+        name: text(name)?,
+        key: text(key)?,
+        circuit: RegionCircuit {
+            hg,
+            n_public,
+            n_outputs,
+            zero_outputs,
+            input_tys,
+            input_bits,
+            output_tys,
+            output_bits,
+            range_lookups: count(range_lookups)?,
+        },
+        hints,
+    })
+}
+
+/// The pinned weld circuits, loaded once, every entry decoded and shape-checked.
 pub fn pinned_region_circuits() -> &'static [PinnedRegionCircuit] {
     static BUNDLE: std::sync::OnceLock<Vec<PinnedRegionCircuit>> = std::sync::OnceLock::new();
     BUNDLE.get_or_init(|| {
@@ -2312,13 +2320,54 @@ pub fn pinned_region_circuits() -> &'static [PinnedRegionCircuit] {
     })
 }
 
+/// An entry of the pinned bundle by its key and widths, decoded on first use.
+struct IndexedEntry {
+    key: String,
+    input_bits: Vec<u32>,
+    raw: dsig_field::dcbor::Cbor,
+    entry: std::sync::OnceLock<Result<PinnedRegionCircuit, LoadError>>,
+}
+
+/// The pinned bundle (pin and canonical form checked once), indexed by key and widths; an entry's
+/// circuit is decoded, with the checks of [`load_pinned_region_circuits`], when it is first
+/// looked up, so a lookup does not pay for the other entries.
+fn weld_index() -> &'static [IndexedEntry] {
+    static INDEX: std::sync::OnceLock<Vec<IndexedEntry>> = std::sync::OnceLock::new();
+    INDEX.get_or_init(|| {
+        let item = pinned_cbor(WELD_CIRCUITS_CBOR, WELD_CIRCUITS_PIN).expect("the pinned weld bundle loads");
+        array(&item)
+            .and_then(|es| {
+                es.iter()
+                    .map(|e| {
+                        let fields = array(e)?;
+                        let (Some(key), Some(bits)) = (fields.get(1), fields.get(2)) else {
+                            return Err(LoadError::Shape);
+                        };
+                        Ok(IndexedEntry {
+                            key: cbor_text(key)?,
+                            input_bits: array(bits)?.iter().map(cbor_u32).collect::<Result<_, _>>()?,
+                            raw: e.clone(),
+                            entry: std::sync::OnceLock::new(),
+                        })
+                    })
+                    .collect()
+            })
+            .expect("the pinned weld bundle is indexed")
+    })
+}
+
 /// The pinned entry of `region` at the widths of `spec`; an unpinned region is refused.
 pub fn pinned_region(region: &Region, spec: &ProofSpec) -> Result<&'static PinnedRegionCircuit, LoadError> {
     let key = region_lean_term(region);
-    pinned_region_circuits()
+    let ix = weld_index()
         .iter()
-        .find(|p| p.key == key && p.circuit.input_bits == spec.input_bits)
-        .ok_or(LoadError::Unpinned)
+        .find(|e| e.key == key && e.input_bits == spec.input_bits)
+        .ok_or(LoadError::Unpinned)?;
+    match ix.entry.get_or_init(|| weld_entry(&ix.raw)) {
+        Ok(p) if p.key == ix.key && p.circuit.input_bits == ix.input_bits => Ok(p),
+        Ok(_) => Err(LoadError::Shape),
+        Err(e) => Err(e.clone()),
+    }
 }
 
 /// The pinned circuit of `region` at the widths of `spec`; an unpinned region is refused.
