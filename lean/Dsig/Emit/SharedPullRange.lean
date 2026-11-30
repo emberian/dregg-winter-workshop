@@ -63,6 +63,9 @@ def accepts (d : CanonicalDescriptor) (ax as by_ m : List Nat) : Bool :=
 #guard !accepts sharedPullRangeDescriptor [1, 8, 7, 9] honestS honestB honestM
 -- `b.y[0] = 8`, out of range, on the second source table.
 #guard !accepts sharedPullRangeDescriptor honestA honestS [8, 5, 3, 7] honestM
+-- The same, with the multiplicities of `a` alone (a checker that skipped the second source term
+-- would accept this one).
+#guard !accepts sharedPullRangeDescriptor honestA honestS [8, 5, 3, 7] [0, 1, 0, 0, 0, 1, 0, 1]
 -- `rng.m[5] = 1` where `5` occurs twice.
 #guard !accepts sharedPullRangeDescriptor honestA honestS honestB [1, 1, 0, 1, 0, 1, 0, 2]
 -- `rng.m[3] = 2` where `3` occurs once (a multiplicity one too high).
@@ -71,6 +74,11 @@ def accepts (d : CanonicalDescriptor) (ax as by_ m : List Nat) : Bool :=
 #guard !accepts sharedPullRangeDescriptor honestA [1, 1, 1, 1] honestB honestM
 -- A selector of `2` (the booleanity gate and the pull's own 0/1 check both refuse it).
 #guard !accepts sharedPullRangeDescriptor honestA [2, 1, 1, 0] honestB honestM
+-- Without the booleanity gate, a selector of `2` whose weight the multiplicities do match
+-- (`rng.m[1] = 2`) is refused by the pull's own `0`/`1` check alone.
+#guard accepts { sharedPullRangeDescriptor with polyGates := [] } honestA honestS honestB honestM
+#guard !accepts { sharedPullRangeDescriptor with polyGates := [] } honestA [2, 1, 1, 0] honestB
+  [1, 2, 0, 1, 0, 2, 0, 2]
 -- The multiplicities count both tables: without the second source term they do not balance,
 -- and the multiplicities of `a` alone do.
 #guard !accepts withoutSecondSource honestA honestS honestB honestM
