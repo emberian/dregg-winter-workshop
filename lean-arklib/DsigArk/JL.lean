@@ -17,7 +17,7 @@ challenges `x ∈ E` at which `CoreDefinitions.IsMCA` holds for the affine line 
 `arkMca_le_jlCodeMca` proves the agreement half of
 `Dsig.ConcreteSecurity.Whir.DKT26_Thm5_12_JohnsonLinear_Preprint` for it, from ArkLib's proof of
 Dao-Kominers-Thaler (ePrint 2026/2056) Theorem 5.12: `ReedSolomon.johnson_lineMCA_probability`
-bounds the error by `johnsonE0 / |E|`, and `HiddenDerivative.johnsonE0_lt_closed` bounds
+bounds the error by `johnsonE0 / |E|`, and `ReedSolomon.HiddenDerivative.johnsonE0_lt_closed` bounds
 `johnsonE0` by `(8/3) n t^3 / rho_-`. With the list half (`DsigArk.Johnson.arkList_johnson`),
 `arkModel_DKT26` is the whole hypothesis for the interpretation `arkModel`, and the shipped
 Johnson-linear schedules' round-by-round bound rests on `ACFY24_Thm5_2_RbrTerms` alone
@@ -55,7 +55,7 @@ theorem prob_eq {n : ℕ} (dom : Fin n ↪ E) (k : ℕ) (theta : Frac) (U : Fin 
   classical
   rw [← card_E]
   unfold badSet
-  convert prob_uniform_eq_ofReal (F := E) _
+  convert Probability.prob_uniform_eq_ofReal (F := E) _
 
 theorem badSet_card_le {n : ℕ} (dom : Fin n ↪ E) (k : ℕ) (theta : Frac) (U : Fin 2 → Fin n → E) :
     #(badSet dom k theta U) ≤ fieldE :=
@@ -67,7 +67,7 @@ theorem arkMca_eq_mcaError (d k : ℕ) (theta : Frac) :
       = ⨆ dom : Fin (2 ^ d) ↪ E, mcaError (AffineLineGenerator E) (ReedSolomon.code dom k) (1 - fr theta) := by
   set S := {b | ∃ (dom : Fin (2 ^ d) ↪ E) (U : Fin 2 → Fin (2 ^ d) → E), b = #(badSet dom k theta U)}
   have hbdd : BddAbove S := ⟨fieldE, by rintro b ⟨dom, U, rfl⟩; exact badSet_card_le dom k theta U⟩
-  show ENNReal.ofReal ((sSup S : ℝ) / fieldE) = _
+  show ENNReal.ofReal (((sSup S : ℕ) : ℝ) / fieldE) = _
   apply le_antisymm
   · by_cases hne : S.Nonempty
     · obtain ⟨dom, U, hS⟩ := Nat.sSup_mem hne hbdd
@@ -97,7 +97,7 @@ theorem le_ceilDiv (x y : ℕ) (hy : 0 < y) : (x : ℝ) / y ≤ (ceilDiv x y : �
 agreement `theta ≤ 1` and a fraction `s ≥ sqrt (D / n)` below `theta`, at most
 `(2 m + 1)^3 n^2 / (3 D)` challenges are bad, `m = max (ceil (s / (2 (theta - s))), 3)`: from
 `ReedSolomon.johnson_lineMCA_probability` at `eta = theta - sqrt (D / n)` and
-`HiddenDerivative.johnsonE0_lt_closed`. -/
+`ReedSolomon.HiddenDerivative.johnsonE0_lt_closed`. -/
 theorem card_badSet_lt {n D : ℕ} (hD : 1 ≤ D) (hDn : D + 2 ≤ n) (s theta : Frac)
     (hsq : D * (s.den * s.den) ≤ s.num * s.num * n) (hst : s.num * theta.den < theta.num * s.den)
     (hθ1 : theta.num ≤ theta.den) (dom : Fin n ↪ E) (U : Fin 2 → Fin n → E) :
@@ -106,7 +106,7 @@ theorem card_badSet_lt {n D : ℕ} (hD : 1 ≤ D) (hDn : D + 2 ≤ n) (s theta :
         * n ^ 2 := by
   classical
   set m := Nat.max (ceilDiv (s.num * theta.den) (2 * (theta.num * s.den - s.num * theta.den))) 3 with hm
-  set ρ : ℝ := HiddenDerivative.johnsonRhoMinus n D with hρdef
+  set ρ : ℝ := ReedSolomon.HiddenDerivative.johnsonRhoMinus n D with hρdef
   have hn : (0 : ℝ) < n := by exact_mod_cast (show 0 < n by omega)
   have hDr : (1 : ℝ) ≤ D := by exact_mod_cast hD
   have hρ : ρ = (D : ℝ) / n := rfl
@@ -129,32 +129,32 @@ theorem card_badSet_lt {n D : ℕ} (hD : 1 ≤ D) (hDn : D + 2 ≤ n) (s theta :
     exact_mod_cast hθ1
   set eta : ℝ := fr theta - √ρ with heta_def
   have heta : 0 < eta := by rw [heta_def]; linarith
-  have hagree : HiddenDerivative.johnsonAgreement n D eta = fr theta := by
-    unfold HiddenDerivative.johnsonAgreement; rw [← hρdef, heta_def]; ring
-  have ha : HiddenDerivative.johnsonAgreement n D eta ≤ 1 := hagree ▸ hθle
+  have hagree : ReedSolomon.HiddenDerivative.johnsonAgreement n D eta = fr theta := by
+    unfold ReedSolomon.HiddenDerivative.johnsonAgreement; rw [← hρdef, heta_def]; ring
+  have ha : ReedSolomon.HiddenDerivative.johnsonAgreement n D eta ≤ 1 := hagree ▸ hθle
   have hDn' : D ≤ n - 2 := by omega
   -- ArkLib: the error is at most `johnsonE0 / |E|`, and `johnsonE0 < (8/3) n t^3 / rho_-`
   have hmca := ReedSolomon.johnson_lineMCA_probability n D eta hD hDn' heta ha (F := E) dom
-  have hAn : ⌈HiddenDerivative.johnsonAgreement n D eta * n⌉₊ ≤ n :=
+  have hAn : ⌈ReedSolomon.HiddenDerivative.johnsonAgreement n D eta * n⌉₊ ≤ n :=
     Nat.ceil_le.mpr (by nlinarith [hn])
-  have hE0 := HiddenDerivative.johnsonE0_lt_closed hD hDn' heta ha (Nat.le_ceil _) hAn
-  set E0 := HiddenDerivative.johnsonE0 n D ⌈HiddenDerivative.johnsonAgreement n D eta * n⌉₊ eta
+  have hE0 := ReedSolomon.HiddenDerivative.johnsonE0_lt_closed hD hDn' heta ha (Nat.le_ceil _) hAn
+  set E0 := ReedSolomon.HiddenDerivative.johnsonE0 n D ⌈ReedSolomon.HiddenDerivative.johnsonAgreement n D eta * n⌉₊ eta
   have hU : Pr_{let x ←$ᵖ E}[IsMCA (AffineLineGenerator E) (ReedSolomon.code dom (D + 1)) x U
-      (1 - HiddenDerivative.johnsonAgreement n D eta)]
+      (1 - ReedSolomon.HiddenDerivative.johnsonAgreement n D eta)]
       ≤ mcaError (AffineLineGenerator E) (ReedSolomon.code dom (D + 1))
-        (1 - HiddenDerivative.johnsonAgreement n D eta) :=
+        (1 - ReedSolomon.HiddenDerivative.johnsonAgreement n D eta) :=
     le_iSup (fun U => Pr_{let x ←$ᵖ E}[IsMCA (AffineLineGenerator E) (ReedSolomon.code dom (D + 1)) x U
-      (1 - HiddenDerivative.johnsonAgreement n D eta)]) U
+      (1 - ReedSolomon.HiddenDerivative.johnsonAgreement n D eta)]) U
   rw [hagree, prob_eq] at hU
   rw [hagree] at hmca
   have hle := le_trans (le_trans hU hmca) (min_le_right _ _)
   rw [card_E] at hle
   have hE : (0 : ℝ) < fieldE := by exact_mod_cast fieldE_pos
   -- the multiplicity: `johnsonM n D eta ≤ m`
-  have hM : HiddenDerivative.johnsonM n D eta ≤ m := by
+  have hM : ReedSolomon.HiddenDerivative.johnsonM n D eta ≤ m := by
     have hm' : m = max (ceilDiv (s.num * theta.den) (2 * (theta.num * s.den - s.num * theta.den))) 3 := rfl
     rw [hm']
-    unfold HiddenDerivative.johnsonM
+    unfold ReedSolomon.HiddenDerivative.johnsonM
     refine max_le_max ?_ le_rfl
     rw [Nat.ceil_le, ← hρdef]
     have hy : 0 < 2 * (theta.num * s.den - s.num * theta.den) := by omega
@@ -168,22 +168,22 @@ theorem card_badSet_lt {n D : ℕ} (hD : 1 ≤ D) (hDn : D + 2 ≤ n) (s theta :
     rw [heta_def]
     unfold fr
     nlinarith [mul_le_mul_of_nonneg_left hxb (Nat.cast_nonneg theta.num : (0 : ℝ) ≤ theta.num), hce]
-  have hT : HiddenDerivative.johnsonT n D eta ≤ (m : ℝ) + 1 / 2 := by
-    unfold HiddenDerivative.johnsonT
-    have : (HiddenDerivative.johnsonM n D eta : ℝ) ≤ m := by exact_mod_cast hM
+  have hT : ReedSolomon.HiddenDerivative.johnsonT n D eta ≤ (m : ℝ) + 1 / 2 := by
+    unfold ReedSolomon.HiddenDerivative.johnsonT
+    have : (ReedSolomon.HiddenDerivative.johnsonM n D eta : ℝ) ≤ m := by exact_mod_cast hM
     linarith
-  have hT0 : 0 ≤ HiddenDerivative.johnsonT n D eta := by
-    unfold HiddenDerivative.johnsonT; positivity
-  have hclosed : (8 / 3 : ℝ) * n * HiddenDerivative.johnsonT n D eta ^ 3 / ρ
+  have hT0 : 0 ≤ ReedSolomon.HiddenDerivative.johnsonT n D eta := by
+    unfold ReedSolomon.HiddenDerivative.johnsonT; positivity
+  have hclosed : (8 / 3 : ℝ) * n * ReedSolomon.HiddenDerivative.johnsonT n D eta ^ 3 / ρ
       ≤ ((2 * m + 1 : ℕ) : ℝ) ^ 3 * (n : ℝ) ^ 2 / (3 * D) := by
-    have h3 : HiddenDerivative.johnsonT n D eta ^ 3 ≤ ((m : ℝ) + 1 / 2) ^ 3 := pow_le_pow_left₀ hT0 hT 3
+    have h3 : ReedSolomon.HiddenDerivative.johnsonT n D eta ^ 3 ≤ ((m : ℝ) + 1 / 2) ^ 3 := pow_le_pow_left₀ hT0 hT 3
     have hD0 : (D : ℝ) ≠ 0 := by positivity
-    have e1 : (8 / 3 : ℝ) * n * HiddenDerivative.johnsonT n D eta ^ 3 / ρ
-        = (8 * (n : ℝ) ^ 2 / (3 * D)) * HiddenDerivative.johnsonT n D eta ^ 3 := by
-      rw [hρ]; field_simp; ring
+    have e1 : (8 / 3 : ℝ) * n * ReedSolomon.HiddenDerivative.johnsonT n D eta ^ 3 / ρ
+        = (8 * (n : ℝ) ^ 2 / (3 * D)) * ReedSolomon.HiddenDerivative.johnsonT n D eta ^ 3 := by
+      rw [hρ]; field_simp; try ring
     have e2 : ((2 * m + 1 : ℕ) : ℝ) ^ 3 * (n : ℝ) ^ 2 / (3 * D)
         = (8 * (n : ℝ) ^ 2 / (3 * D)) * ((m : ℝ) + 1 / 2) ^ 3 := by
-      push_cast; field_simp; ring
+      push_cast; field_simp; try ring
     rw [e1, e2]
     exact mul_le_mul_of_nonneg_left h3 (by positivity)
   -- from `ofReal (#bad / |E|) ≤ ofReal (E0 / |E|)` to the count
@@ -199,7 +199,7 @@ theorem card_badSet_lt {n D : ℕ} (hD : 1 ≤ D) (hDn : D + 2 ≤ n) (s theta :
         rwa [div_le_iff₀ hE, zero_mul] at h
       exact_mod_cast le_antisymm this (Nat.cast_nonneg _)
     rw [h0, zero_mul]
-    positivity
+    exact Nat.mul_pos (Nat.pow_pos (by omega)) (Nat.pow_pos (by omega))
 
 /-- **`[DKT26]` Theorem 5.12 for the WHIR codes, from ArkLib.** For the dimension-`k` code on `2^d`
 points at an agreement `theta` meeting `jlCodeCert`, ArkLib's mutual correlated agreement error
@@ -224,6 +224,7 @@ theorem arkMca_le_jlCodeMca {d k : ℕ} {theta : Frac} (hc : jlCodeCert d k thet
   have hcount : ∀ (dom : Fin (2 ^ d) ↪ E) (U : Fin 2 → Fin (2 ^ d) → E),
       #(badSet dom (D + 1) theta U) * (3 * D) ≤ N := by
     intro dom U
+    show _ ≤ (2 * jlM d (D + 1) theta + 1) ^ 3 * (2 ^ d) ^ 2
     have := card_badSet_lt (by omega) (by omega) s theta hsq'' hst' hθ1'' dom U
     have hjlM : jlM d (D + 1) theta
         = Nat.max (ceilDiv (s.num * theta.den) (2 * (theta.num * s.den - s.num * theta.den))) 3 := by
@@ -249,6 +250,13 @@ constraints on them. -/
 noncomputable def arkModel (rbr : Schedule → Frac) (qrom rom : Schedule → ℕ → Frac) : Unmodelled :=
   ⟨Johnson.arkList, arkMca, rbr, qrom, rom⟩
 
+theorem arkModel_rbr (rbr : Schedule → Frac) (qrom rom : Schedule → ℕ → Frac) :
+    (arkModel rbr qrom rom).rbr = rbr := rfl
+theorem arkModel_qrom (rbr : Schedule → Frac) (qrom rom : Schedule → ℕ → Frac) :
+    (arkModel rbr qrom rom).qrom = qrom := rfl
+theorem arkModel_rom (rbr : Schedule → Frac) (qrom rom : Schedule → ℕ → Frac) :
+    (arkModel rbr qrom rom).rom = rom := rfl
+
 /-- **`DKT26_Thm5_12_JohnsonLinear_Preprint` holds for ArkLib's Reed-Solomon codes over `E`**:
 the list half by the Johnson bound, the agreement half by ArkLib's proof of `[DKT26]`
 Theorem 5.12. -/
@@ -260,21 +268,24 @@ theorem arkModel_DKT26 (rbr : Schedule → Frac) (qrom rom : Schedule → ℕ �
 /-- **The shipped Johnson-linear schedules, round-by-round**, for ArkLib's Reed-Solomon codes:
 `rbr ≤ 2^-264` under the WHIR round-by-round claim `ACFY24_Thm5_2_RbrTerms` alone. -/
 theorem shippedJL_rbr_ark (rbr : Schedule → Frac) (qrom rom : Schedule → ℕ → Frac)
-    (hW : ACFY24_Thm5_2_RbrTerms (arkModel rbr qrom rom)) : ∀ p ∈ shippedJL, rbr p.2 ≤ Frac.twoNeg 264 :=
-  shippedJL_rbr _ (arkModel_DKT26 rbr qrom rom) hW
+    (hW : ACFY24_Thm5_2_RbrTerms (arkModel rbr qrom rom)) : ∀ p ∈ shippedJL, rbr p.2 ≤ Frac.twoNeg 264 := by
+  have h := shippedJL_rbr _ (arkModel_DKT26 rbr qrom rom) hW
+  rwa [arkModel_rbr] at h
 
 /-- The shipped Johnson-linear schedules at `2^64` quantum queries: at most `2^-128` under
 `ACFY24_Thm5_2_RbrTerms` and `CDHZ25_QromEnvelope`. -/
 theorem shippedJL_qrom_ark (rbr : Schedule → Frac) (qrom rom : Schedule → ℕ → Frac)
     (hW : ACFY24_Thm5_2_RbrTerms (arkModel rbr qrom rom)) (hQ : CDHZ25_QromEnvelope (arkModel rbr qrom rom)) :
-    ∀ p ∈ shippedJL, qrom p.2 logQueryBudget ≤ Frac.twoNeg targetBits :=
-  shippedJL_qrom _ (arkModel_DKT26 rbr qrom rom) hW hQ
+    ∀ p ∈ shippedJL, qrom p.2 logQueryBudget ≤ Frac.twoNeg targetBits := by
+  have h := shippedJL_qrom _ (arkModel_DKT26 rbr qrom rom) hW hQ
+  rwa [arkModel_qrom] at h
 
 /-- The shipped Johnson-linear schedules at `2^64` classical queries: at most `2^-200` under
 `ACFY24_Thm5_2_RbrTerms` and `RomEnvelope_AsStated`. -/
 theorem shippedJL_rom_ark (rbr : Schedule → Frac) (qrom rom : Schedule → ℕ → Frac)
     (hW : ACFY24_Thm5_2_RbrTerms (arkModel rbr qrom rom)) (hR : RomEnvelope_AsStated (arkModel rbr qrom rom)) :
-    ∀ p ∈ shippedJL, rom p.2 logQueryBudget ≤ Frac.twoNeg 200 :=
-  shippedJL_rom _ (arkModel_DKT26 rbr qrom rom) hW hR
+    ∀ p ∈ shippedJL, rom p.2 logQueryBudget ≤ Frac.twoNeg 200 := by
+  have h := shippedJL_rom _ (arkModel_DKT26 rbr qrom rom) hW hR
+  rwa [arkModel_rom] at h
 
 end DsigArk.JL
