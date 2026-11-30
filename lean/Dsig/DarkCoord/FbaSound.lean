@@ -15,10 +15,8 @@ such tick, a positive volume exceeds the supply below the public tick). Its teet
 forged-clearing tests over the composed tape (`dark_fba::tests::residual_trust_forged_clearing_*`,
 `order_outputs_and_note_bits_bind`).
 
-Not proved yet: what an order template's satisfaction means (the seal, ranges, fill bounds, the
-owner key as the note XOR the packed fill word, eligibility at `d` and at the tick, the running
-sums and the marginal ranking, with its outputs in range), and the batch specification that it
-and `tailR_sound` fold to over `ChainOk`.
+What an order template's satisfaction means, and the batch specification it and `tailR_sound`
+fold to over `ChainOk`, are in `Dsig.DarkCoord.FbaBatchSound` (`orderR_sound`, `batchR_sound`).
 -/
 
 namespace Dsig.DarkCoord.Fba

@@ -1202,6 +1202,62 @@ mod tests {
             assert!(!crate::proof::satisfied(&PinnedFba(&rel), &w), "note bit {bit}");
         }
     }
+    /// Tooth of the marginal ranking (`FbaBatchSound.Ranked`): two sells at the reference tick
+    /// share a short side. Moving the shortfall from the later slot to the earlier one keeps
+    /// every other check (the fills are within the quantities, both sides fill the volume, the
+    /// notes follow the fills), so only the ranking rows (a marginal order after a short marginal
+    /// order on its side is unfilled) reject it.
+    #[test]
+    fn marginal_ranking_binds_on_the_composed_tape() {
+        let mut rng = XofRng::from_seed([21; 32]);
+        let (m, _, ps) = fixture(&[(true, 1, 3), (false, 1, 2), (false, 1, 2)], &mut rng);
+        let cand = evaluate([7, 9], ps.each_ref(), &mut rng).unwrap();
+        assert_eq!(cand.public.outcome, Outcome { tick: 1, volume: 3 });
+        let w: Vec<u64> = cand.witness.iter().copied().map(open).collect();
+        assert_eq!(w[0], 1, "both sells are marginal");
+        let fill = |w: &[u64], i: usize| w[1 + i * (WORDS + 1) + WORDS];
+        assert_eq!([fill(&w, 0), fill(&w, 1), fill(&w, 2)], [3, 2, 1]);
+        let rel = BatchRelation { manifest: &m, batch: &cand.public };
+        assert!(crate::proof::satisfied(&PinnedFba(&rel), &w));
+        let mut forged = w.clone();
+        let mut batch = cand.public.clone();
+        for (i, f) in [(1usize, 1u64), (2, 2)] {
+            let base = 1 + i * (WORDS + 1);
+            forged[base + WORDS] = f;
+            batch.notes[i] = forged[base + 1] ^ (forged[base] << 16) ^ f;
+        }
+        let rel = BatchRelation { manifest: &m, batch: &batch };
+        assert_ne!(rel.residual(&mut Clear, &forged), 0);
+        assert!(!crate::proof::satisfied(&PinnedFba(&rel), &forged));
+    }
+    /// Tooth of `OrderOk`'s empty quantity (`qty = 0 → packed = 0`): an order sealed with a zero
+    /// quantity but a nonzero tick is refused, while the same book with the zero word is accepted.
+    #[test]
+    fn empty_quantity_word_binds_on_the_composed_tape() {
+        let mut rng = XofRng::from_seed([22; 32]);
+        let run = |packed: u64, rng: &mut XofRng| {
+            let row = [packed, rng.next_u64(), 0, 0, 0, 0];
+            let manifest = vec![Manifest {
+                order: hash_words(&order_words::<Clear>([1, 2], 0, &row)),
+                packets: [[0; 50]; 3],
+            }];
+            let mut witness = vec![0u64];
+            witness.extend(row);
+            witness.push(0);
+            let batch = PublicBatch {
+                epoch: [1, 2],
+                input_root: admission_root(&manifest),
+                outcome: Outcome { tick: K as u8, volume: 0 },
+                notes: vec![row[1] ^ (row[0] << 16)],
+            };
+            let rel = BatchRelation { manifest: &manifest, batch: &batch };
+            (rel.residual(&mut Clear, &witness), crate::proof::satisfied(&PinnedFba(&rel), &witness))
+        };
+        assert_eq!(run(0, &mut rng), (0, true));
+        let (bad, ok) = run(5 << 16, &mut rng);
+        assert_ne!(bad, 0);
+        assert!(!ok);
+    }
     #[test]
     fn residual_trust_forged_clearing_rejected_across_1125_candidates() {
         // On a crossed 3-order book (two buys, one sell), every clearing `(tick in {1..4, 64},
