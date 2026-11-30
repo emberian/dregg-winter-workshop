@@ -8,11 +8,13 @@
 //!    unmasking token at once ([`Epoch::record`]), so the client can run the next layer. They append
 //!    `(layer, call, batches, digest of each custodian's message, digest of Y_l)` to a hash chain and keep the
 //!    product's probe residuals `Y_l r - sum_c partial_c`, which are all zero for an honest product.
-//! 2. **One folded check.** At the end of the token ([`Epoch::finish`]) the custodians draw coefficients `rho` that
-//!    the miner never sees, after every `Y_l` is fixed, and accept iff `sum rho_i e_i = 0` over every residual of
-//!    every product. A wrong product passes its own probes with probability `<= p^-4` per product
-//!    (`lpn_settlement_sound`). Given a non-zero residual, the fold passes for at most a `1/p` fraction of the
-//!    coefficients. On failure every key the epoch used is retired, and nothing is released.
+//! 2. **One folded check.** At the end of the token ([`Epoch::finish`]) the custodians draw [`FOLDS`] independent
+//!    coefficient vectors `rho_f` that the miner never sees, after every `Y_l` is fixed, and accept iff
+//!    `sum_i rho_{f,i} e_i = 0` for every `f`, over every residual of every product. A wrong product leaves a non-zero
+//!    residual except with probability `<= p^-4` (`lpn_settlement_sound`, per product). Given a non-zero residual,
+//!    all four folds vanish for at most a `p^-4` fraction of the coefficients (`epoch_fold_sound`). One fold would be
+//!    `1/p = 2^-31`, which is why there are four. On failure every key the epoch used is retired, and nothing is
+//!    released.
 //! 3. **One ticket.** The ticket is `TurboSHAKE256(root, epoch)` read as an integer. The miner cannot change the root
 //!    without changing a product that the fold then rejects, and the epoch has no nonce, so it cannot grind: one
 //!    epoch of verified products buys exactly one draw.
@@ -27,6 +29,9 @@
 
 use crate::lpn_mask::{LpnReject, LpnSettleKey, MaskedMsg, ProbePartial, SettledLpn, P31};
 use crate::xof::{ds, ticket_value, Digest, Ts};
+
+/// Independent fold coefficient vectors: `p^-FOLDS < 2^-123`.
+pub const FOLDS: usize = 4;
 
 /// TurboSHAKE256 digest of a `u32` vector.
 fn digest_u32(tag: &[u8], v: &[u32]) -> Digest {
@@ -95,16 +100,23 @@ impl<'k> Epoch<'k> {
     /// The folded check under coefficients expanded from `fold_seed`, which the custodians draw after the last
     /// [`Self::record`] and never show the miner. On success the receipt; on failure every key used is retired.
     pub fn finish(self, fold_seed: &Digest) -> Result<EpochReceipt, LpnReject> {
-        let mut h = Ts::new(ds::FREIVALDS);
-        h.absorb(b"epoch_pouw/fold").absorb(fold_seed).absorb(&self.root);
-        let mut st = h.reader();
-        let mut acc: u128 = 0;
-        for (_, res) in &self.pending {
-            for &e in res {
-                acc = (acc + st.next_below(P31) as u128 * e as u128) % P31 as u128;
+        self.finish_with_folds(fold_seed, FOLDS)
+    }
+
+    fn finish_with_folds(self, fold_seed: &Digest, folds: usize) -> Result<EpochReceipt, LpnReject> {
+        let failed = (0..folds).any(|f| {
+            let mut h = Ts::new(ds::FREIVALDS);
+            h.absorb(b"epoch_pouw/fold").absorb(fold_seed).absorb(&self.root).absorb_u32(f as u32);
+            let mut st = h.reader();
+            let mut acc: u128 = 0;
+            for (_, res) in &self.pending {
+                for &e in res {
+                    acc = (acc + st.next_below(P31) as u128 * e as u128) % P31 as u128;
+                }
             }
-        }
-        if acc != 0 {
+            acc != 0
+        });
+        if failed {
             for (k, _) in &self.pending {
                 k.retire();
             }
@@ -115,12 +127,10 @@ impl<'k> Epoch<'k> {
         Ok(EpochReceipt { root: self.root, ticket: ticket_value(&t.digest()), products: self.pending.len() })
     }
 
-    /// The fold with every coefficient zero: the weakened checker of the negative test. Not reachable outside tests.
+    /// No fold at all: the weakened checker of the negative test. Not reachable outside tests.
     #[cfg(test)]
     fn finish_without_fold(self) -> EpochReceipt {
-        let mut t = Ts::new(ds::TICKET);
-        t.absorb(b"epoch_pouw/ticket").absorb(&self.root).absorb_u64(self.id);
-        EpochReceipt { root: self.root, ticket: ticket_value(&t.digest()), products: self.pending.len() }
+        self.finish_with_folds(&[0u8; 32], 0).expect("zero folds accept everything")
     }
 }
 

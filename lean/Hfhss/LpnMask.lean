@@ -292,3 +292,28 @@ end Hfhss.DarkPouw.LpnMask
 #print axioms Hfhss.DarkPouw.LpnMask.lpn_wrong_output_rare
 #print axioms Hfhss.DarkPouw.LpnMask.deployed_dual_ok
 #print axioms Hfhss.DarkPouw.LpnMask.deployed_t_minimal
+
+namespace Hfhss.DarkPouw.LpnMask
+
+open Hfhss.DarkPouw.Settlement
+
+/-- The zero `1 x l` matrix: a fold compares the residual row against nothing. -/
+def zeroRow (l : Nat) : Mat Int 1 l := fun _ _ => 0
+
+/-- **`epoch_fold_sound`** (`crates/dark-pouw/src/epoch_pouw.rs`, `Epoch::finish`): the epoch's residuals as one row
+    `E` of `n` integers. Each fold is `sum_i rho_i E_i = 0 mod M31` for a uniform coefficient vector `rho`, which is
+    `legAccept m31 (zeroRow l) W E rho` for any `W`. If some residual is non-zero mod `M31`, then `k` independent folds
+    all pass for at most `M31^(n k) / M31^k` of the coefficient tuples. With `k = 4` that is `M31^-4 < 2^-123`, on top
+    of each product's own `M31^-4` (`lpn_settlement_sound`) for a wrong product whose residual vanishes. -/
+theorem epoch_fold_sound {l n : Nat} (W : Mat Int l n) (E : Mat Int 1 n) (j0 : Fin n)
+    (hE : ¬ ((m31 : Nat) : Int) ∣ E 0 j0) (k : Nat) :
+    tupleCount m31 n k (allProbes (legAccept m31 (zeroRow l) W E) k) * m31 ^ k ≤ m31 ^ (n * k) := by
+  apply leg_k_count_mul_le (by decide) m31_is_prime (zeroRow l) W E 0 j0
+  have h0 : (zeroRow l * W) 0 j0 = 0 := by
+    show ringSum l (fun t => (0 : Int) * W t j0) = 0
+    rw [ringSum_congr (fun t => Int.zero_mul (W t j0))]; exact ringSum_zero l
+  rw [h0, Int.sub_zero]; exact hE
+
+end Hfhss.DarkPouw.LpnMask
+
+#print axioms Hfhss.DarkPouw.LpnMask.epoch_fold_sound
