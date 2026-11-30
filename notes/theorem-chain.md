@@ -900,7 +900,7 @@ theorem basefold_simulator_bijection (Ainv : (Nat → F) → Nat → F) (hA : Ri
 ```
 - `view` (ZkBaseFold.lean:~91) consists of the opened symbols of `Enc(t,p)` and `Enc(a,b)` at the `q` fixed query points, `s' = λ(a)`, and all of `G = α(t,p) + (a,b)`. Revealing all of `G` is conservative. The query points are fields of `Shape`, so they are fixed in advance (honest verifier). The result is again relative to the claim (`hclaim`), i.e. to `s = f(r)`; see P1-a.
 - Vacuity: `hA : RightInverse S Ainv` is Dia25 Lemma 4.4. The docstring says `Dsig.Crypto.ZkBaseFoldPads` constructs it, but no such file exists. There is a toy discharge, `tooth_one_pad_right_inverse` (:279, over `Int`, one point). There is no theorem that the shipped domain or basis satisfies it.
-- Axioms checked from source: std three. Teeth (ZK): `tooth_no_pads_reveals_message` (:257), `tooth_mask_without_message_shift_leaks` (:273).
+- Axioms checked from source: std three. Teeth (ZK): `tooth_no_pads_reveals_message` (:257), `tooth_mask_without_message_shift_leaks` (:273; renamed `tooth_coin_map_must_shift_mask`: it is a tooth of the coin map, not a leak).
 - Not composed with link 1 or 5. Not modelled: the Merkle roots over unopened leaves and the salts.
 
 Older doc, zk_pcs.rs:30-45, verbatim: "Simulator: \[Dia25, Thm. 4.3\] (paper; not mechanised here). An opening consumes the prover state: a second opening of the same `P''` would not be zero knowledge (the verifier cannot detect one ...)". ZK tooth: `tooth_unpadded_fibers_identify_the_message` (zk_pcs.rs:647). `zk_pcs_twin_messages_agree_in_distribution` (:683) is a sanity check, and it says so.

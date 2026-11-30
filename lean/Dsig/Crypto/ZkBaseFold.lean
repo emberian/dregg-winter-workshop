@@ -42,8 +42,9 @@ matrix of a degree-triangular basis at distinct points; that construction is not
 
 Teeth: `tooth_no_pads_reveals_message` (without pads, `κ = 0`, the opened symbol of the committed
 codeword is a function of the message, so two messages with the same claim are told apart) and
-`tooth_mask_without_message_shift_leaks` (with pads but a mask that is not shifted with the
-message, `G`'s low half differs between two messages with the same claim).
+`tooth_coin_map_must_shift_mask` (with pads, the coin map that keeps the mask as it is does not
+match the views of two messages with the same claim, so the mask shift in `phi` is needed; this is a
+tooth of the bijection, not a leak, since a uniform mask stays uniform under a shift).
 
 [Dia25] Diamond. Zero-knowledge polynomial commitment in binary fields. ePrint 2025/1015.
 -/
@@ -276,11 +277,14 @@ theorem tooth_no_pads_no_right_inverse (Ainv : (Nat → Int) → Nat → Int) :
   have := h (fun _ => 1) 0 (by decide)
   simp [high, toothShape, psum] at this
 
-/-- **A mask that is not shifted with the message leaks it.** With one pad (so the opened symbols
-can be matched) but the mask's low half kept as it is, the combined oracle's low half differs
-between the two messages at `α = 1` for every mask: the shift `a ↦ a + α (t₁ - t₂)` of `phi` is
-needed. -/
-theorem tooth_mask_without_message_shift_leaks (p a b p' b' : Nat → Int) :
+/-- **The coin map must shift the mask.** With one pad (so the opened symbols can be matched) but
+the mask's low half kept as it is, the combined oracle's low half differs between the two messages
+at `α = 1` for every mask. So the shift `a ↦ a + α (t₁ - t₂)` of `phi` is needed for the
+bijection.
+
+This does not show that a scheme leaks: the views at the same mask differ, but a uniform mask
+shifted by a fixed amount is still uniform. Leakage without pads is `tooth_no_pads_reveals_message`. -/
+theorem tooth_coin_map_must_shift_mask (p a b p' b' : Nat → Int) :
     (view (toothShape 1) 1 t₁ p a b).gLow 0 ≠ (view (toothShape 1) 1 t₂ p' a b').gLow 0 := by
   simp [view, toothShape, t₁, t₂]
   omega
