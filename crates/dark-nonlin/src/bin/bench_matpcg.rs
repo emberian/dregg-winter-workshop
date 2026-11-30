@@ -59,7 +59,14 @@ fn arg(args: &[String], k: &str, d: usize) -> usize {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let p = Params { m: arg(&args, "--m", 7), e: arg(&args, "--e", 8), c: arg(&args, "--c", 2), t: arg(&args, "--t", 64) };
+    let (m, c, t) = (arg(&args, "--m", 7), arg(&args, "--c", 2), arg(&args, "--t", 64));
+    // --e E: independent triples over 2^E slots; --e-j J --e-i I --e-r R: the weight layout (2^J column blocks,
+    // 2^I inner slices, 2^R batch slots; slot (r, i, j) holds A_{r,i} B_{i,j}).
+    let p = if args.iter().any(|a| a == "--e-j") {
+        Params::weights(m, arg(&args, "--e-j", 4), arg(&args, "--e-i", 0), arg(&args, "--e-r", 0), c, t)
+    } else {
+        Params::independent(m, arg(&args, "--e", 8), c, t)
+    };
     p.validate().unwrap();
     let json = args.iter().position(|a| a == "--json").map(|i| args[i + 1].clone());
     if args.iter().any(|a| a == "--micro") {

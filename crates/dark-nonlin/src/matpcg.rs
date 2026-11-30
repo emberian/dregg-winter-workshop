@@ -27,6 +27,19 @@
 //! slotwise. Each party evaluates four oriented products (two as left, two as right), sums their halves per
 //! `(b, g)` and then applies `Psi` and the public multiplications once: `c^2 - 1` dense products plus `A_p B_p`.
 //!
+//! ## Weight layout ([`Params::weights`])
+//! For `Z = X W^T` with a weight that is reused for every token, independent triples cost an opening of
+//! `W - B` per triple, i.e. `|W|` online elements per batch. Instead the slot bits are split into a batch
+//! slot `r`, an inner slice `i` and a column block `j`; the left samples live in the subalgebra of the subgroup
+//! `G_L = (Z_2^m)^2 x Z_2^{e_r} x Z_2^{e_i}` (trivial on `j`), the right samples in that of
+//! `G_R = (Z_2^m)^2 x Z_2^{e_i} x Z_2^{e_j}` (trivial on `r`). Characters of `H` restrict, so slot `(r, i, j)`
+//! holds `A_{r,i} B_{i,j}`. The right samples are fixed per weight ([`sample_right`], [`gen3_with_right`]):
+//! `B` is the weight mask, `E = W - B` is opened once, and each Gen supplies fresh left samples and fresh keys.
+//! Pseudorandomness of a left (right) sample is the paper's twisted QA-SD assumption over `G_L` (`G_R`): the
+//! sample is `a e + f` with `a` uniform and `e`, `f` regular in that subgroup's algebra, and the inclusion into
+//! `A` is an algebra homomorphism. The paper's concrete estimates are for `|G| = 2^30` at a 64-bit field and
+//! have not been rerun at these subgroups or at `p61`.
+//!
 //! ## Security model
 //! `Gen` ([`gen3`]) is a trusted dealer here; the paper's distributed generation (its Section 6.3) is not built.
 //! Given honest `Gen`, a coalition of any two parties sees its own sparse vectors and its halves of the point
@@ -55,9 +68,36 @@ pub struct Params {
     pub c: usize,
     /// Noise weight per sparse element, a power of two.
     pub t: usize,
+    /// `None`: independent triples, both samples free on every slot bit (the paper's correlation).
+    /// `Some((e_j, e_i))`: the weight layout. Slot `l = (r << (e_i + e_j)) | (i << e_j) | j` for a batch slot `r`,
+    /// an inner slice `i` and a column block `j`; the left sample is free on the `(r, i)` bits and trivial on `j`,
+    /// the right sample is free on `(i, j)` and trivial on `r`, so slot `(r, i, j)` holds `A_{r,i} B_{i,j}`: the
+    /// Beaver correlation of a whole product `X W^T`, one activation mask per (batch, inner slice) shared by every
+    /// column block, one weight mask per block shared by every batch.
+    pub split: Option<(usize, usize)>,
 }
 
 impl Params {
+    pub fn independent(m: usize, e: usize, c: usize, t: usize) -> Self {
+        Self { m, e, c, t, split: None }
+    }
+    pub fn weights(m: usize, e_j: usize, e_i: usize, e_r: usize, c: usize, t: usize) -> Self {
+        Self { m, e: e_j + e_i + e_r, c, t, split: Some((e_j, e_i)) }
+    }
+    /// Free slot bits `[lo, lo + len)` of the left sample.
+    pub fn left_free(&self) -> (usize, usize) {
+        match self.split {
+            None => (0, self.e),
+            Some((ej, _)) => (ej, self.e - ej),
+        }
+    }
+    /// Free slot bits of the right sample.
+    pub fn right_free(&self) -> (usize, usize) {
+        match self.split {
+            None => (0, self.e),
+            Some((ej, ei)) => (0, ej + ei),
+        }
+    }
     pub fn n(&self) -> usize {
         1 << self.m
     }
@@ -82,8 +122,11 @@ impl Params {
         if self.m == 0 || self.c < 2 || !self.t.is_power_of_two() {
             return Err(format!("bad params {self:?}: need m >= 1, c >= 2, t a power of two"));
         }
-        if self.t_bits() > self.bits() {
-            return Err("t exceeds |G|".into());
+        if self.split.is_some_and(|(ej, ei)| ej + ei > self.e) {
+            return Err(format!("e_j + e_i exceeds e at {self:?}"));
+        }
+        if self.t_bits() > 2 * self.m + self.left_free().1.min(self.right_free().1) {
+            return Err("t exceeds a sample's subgroup".into());
         }
         // Mean bucket sub-domain 2 |G| / t^2 must stay inside the point-function range (2^20).
         if 2 * self.len() / (self.t * self.t) > 1 << 19 {
@@ -151,10 +194,38 @@ impl CtrPrg {
 pub struct Sparse(pub Vec<(usize, u64)>);
 
 impl Sparse {
-    pub fn regular(p: &Params, prg: &mut CtrPrg) -> Self {
-        let bb = p.block_bits();
-        Sparse((0..p.t).map(|u| ((u << bb) | (prg.block() as usize & ((1 << bb) - 1)), prg.nonzero_fp())).collect())
+    /// Regular weight-`t` noise on the subgroup of `G` free on slot bits `free = (lo, len)` (zero elsewhere):
+    /// the subgroup's `2^(2m + len)` indices are cut into `t` consecutive blocks with one nonzero each.
+    pub fn regular_in(p: &Params, free: (usize, usize), prg: &mut CtrPrg) -> Self {
+        let (lo, len) = free;
+        let cbits = 2 * p.m + len;
+        let bb = cbits - p.t_bits();
+        let ij = (1usize << (2 * p.m)) - 1;
+        Sparse(
+            (0..p.t)
+                .map(|u| {
+                    let c = (u << bb) | (prg.block() as usize & ((1 << bb) - 1));
+                    (((c >> (2 * p.m)) << (lo + 2 * p.m)) | (c & ij), prg.nonzero_fp())
+                })
+                .collect(),
+        )
     }
+    pub fn regular(p: &Params, prg: &mut CtrPrg) -> Self {
+        Self::regular_in(p, (0, p.e), prg)
+    }
+}
+
+/// Uniform element of the subgroup algebra free on slot bits `free`, as a dense `|G|` vector.
+fn uniform_in(p: &Params, free: (usize, usize), prg: &mut CtrPrg) -> Vec<u64> {
+    let (lo, len) = free;
+    let mut v = vec![0u64; p.len()];
+    for h in 0..1usize << len {
+        let base = (h << lo) << (2 * p.m);
+        for ij in 0..1usize << (2 * p.m) {
+            v[base | ij] = prg.fp();
+        }
+    }
+    v
 }
 
 // ------------------------------------------------------------------------------------------------------
@@ -536,29 +607,29 @@ pub fn spfss_eval_add(g: &AesGgm, lay: &Layout, half: &SpfssHalf, out: &mut [u64
 // Keys, Gen, Expand
 // ------------------------------------------------------------------------------------------------------
 
-/// Public parameters: `Psi(a_b)` for `b = 1 .. c - 1`, expanded from a public seed.
+/// Public parameters: `Psi(a_b)` (left) and `Psi(a'_b)` (right) for `b = 1 .. c - 1`, uniform in the left and
+/// right sample's subgroup algebra, expanded from a public seed; `a_0 = a'_0 = 1`.
 pub struct Public {
     pub p: Params,
-    pub a: Vec<Vec<u64>>,
+    pub a_left: Vec<Vec<u64>>,
+    pub a_right: Vec<Vec<u64>>,
     pub layout: Layout,
 }
 
 impl Public {
     pub fn new(p: Params, seed: [u8; 16]) -> Self {
+        p.validate().expect("matpcg params");
         let mut prg = CtrPrg::new(&seed);
-        let a = (1..p.c)
-            .map(|_| {
-                let mut v = vec![0u64; p.len()];
-                prg.fill(&mut v);
-                v
-            })
-            .collect();
+        let a_left = (1..p.c).map(|_| psi(&p, &uniform_in(&p, p.left_free(), &mut prg))).collect();
+        let a_right = (1..p.c).map(|_| psi(&p, &uniform_in(&p, p.right_free(), &mut prg))).collect();
         let layout = Layout::new(&p, prg.block() as u64);
-        Self { p, a, layout }
+        Self { p, a_left, a_right, layout }
     }
-    /// `Psi(a_b)`, `None` for `a_0 = 1`.
-    fn a(&self, b: usize) -> Option<&[u64]> {
-        if b == 0 { None } else { Some(&self.a[b - 1]) }
+    fn al(&self, b: usize) -> Option<&[u64]> {
+        if b == 0 { None } else { Some(&self.a_left[b - 1]) }
+    }
+    fn ar(&self, b: usize) -> Option<&[u64]> {
+        if b == 0 { None } else { Some(&self.a_right[b - 1]) }
     }
 }
 
@@ -589,13 +660,27 @@ impl PartyKey {
     }
 }
 
-/// Trusted dealer for one batch of `N` three-party matrix triples.
+/// Right samples (`e_{R,0..c-1}` per party): in the fixed-weight layout these define the weight mask `B` and
+/// are reused by every [`gen3_with_right`] call for that weight.
+pub fn sample_right(p: &Params, seed: [u8; 16]) -> [Vec<Sparse>; 3] {
+    let mut prg = CtrPrg::new(&seed);
+    std::array::from_fn(|_| (0..p.c).map(|_| Sparse::regular_in(p, p.right_free(), &mut prg)).collect())
+}
+
+/// Trusted dealer for one batch of `N` three-party matrix triples with fresh left and right samples.
 pub fn gen3(pb: &Public, dealer_seed: [u8; 16]) -> Result<[PartyKey; 3], PlacementFailed> {
+    let mut prg = CtrPrg::new(&dealer_seed);
+    let right = sample_right(&pb.p, prg.seed());
+    gen3_with_right(pb, &right, prg.seed())
+}
+
+/// Trusted dealer: fresh left samples, the given right samples, fresh point-function keys for every ordered
+/// sparse product.
+pub fn gen3_with_right(pb: &Public, er: &[Vec<Sparse>; 3], dealer_seed: [u8; 16]) -> Result<[PartyKey; 3], PlacementFailed> {
     let p = &pb.p;
     let g = AesGgm::new();
     let mut prg = CtrPrg::new(&dealer_seed);
-    let el: Vec<Vec<Sparse>> = (0..3).map(|_| (0..p.c).map(|_| Sparse::regular(p, &mut prg)).collect()).collect();
-    let er: Vec<Vec<Sparse>> = (0..3).map(|_| (0..p.c).map(|_| Sparse::regular(p, &mut prg)).collect()).collect();
+    let el: Vec<Vec<Sparse>> = (0..3).map(|_| (0..p.c).map(|_| Sparse::regular_in(p, p.left_free(), &mut prg)).collect()).collect();
     let mut keys: Vec<PartyKey> =
         (0..3).map(|id| PartyKey { id, p: *p, e_left: el[id].clone(), e_right: er[id].clone(), oriented: Vec::new() }).collect();
     for i in 0..3 {
@@ -644,7 +729,7 @@ pub fn left_value(pb: &Public, e: &[Sparse]) -> Vec<u64> {
     let p = &pb.p;
     let mut out = psi(p, &sparse_dense_vec(p, &e[0]));
     for b in 1..p.c {
-        dense_times_sparse(p, pb.a(b).unwrap(), &e[b], &mut out);
+        dense_times_sparse(p, pb.al(b).unwrap(), &e[b], &mut out);
     }
     out
 }
@@ -654,7 +739,7 @@ pub fn right_value(pb: &Public, e: &[Sparse]) -> Vec<u64> {
     let p = &pb.p;
     let mut out = psi(p, &sparse_dense_vec(p, &e[0]));
     for b in 1..p.c {
-        sparse_times_dense(p, &e[b], pb.a(b).unwrap(), &mut out);
+        sparse_times_dense(p, &e[b], pb.ar(b).unwrap(), &mut out);
     }
     out
 }
@@ -698,14 +783,14 @@ pub fn expand(pb: &Public, key: &PartyKey, times: &mut ExpandTimes) -> TripleSha
             let ps = psi(p, &sum);
             times.psi += t0.elapsed().as_secs_f64();
             let t0 = now();
-            match pb.a(gi) {
+            match pb.ar(gi) {
                 None => inner.iter_mut().zip(&ps).for_each(|(d, s)| *d = fp61_add(*d, *s)),
                 Some(ag) => batch_mm_acc(p.n(), &ps, ag, &mut inner),
             }
             times.matmul += t0.elapsed().as_secs_f64();
         }
         let t0 = now();
-        match pb.a(bi) {
+        match pb.al(bi) {
             None => c.iter_mut().zip(&inner).for_each(|(d, s)| *d = fp61_add(*d, *s)),
             Some(ab) => batch_mm_acc(p.n(), ab, &inner, &mut c),
         }
@@ -757,7 +842,7 @@ mod tests {
     #[test]
     fn psi_is_multiplicative() {
         let mut prg = CtrPrg::new(&[2; 16]);
-        for p in [Params { m: 1, e: 1, c: 2, t: 1 }, Params { m: 2, e: 1, c: 2, t: 1 }, Params { m: 2, e: 2, c: 2, t: 1 }] {
+        for p in [Params::independent(1, 1, 2, 1), Params::independent(2, 1, 2, 1), Params::independent(2, 2, 2, 1)] {
             let (x, y) = (rand_vec(&mut prg, p.len()), rand_vec(&mut prg, p.len()));
             assert_eq!(psi(&p, &twisted_mul_dense(&p, &x, &y)), naive_mm(p.n(), &psi(&p, &x), &psi(&p, &y)), "{p:?}");
             assert_eq!(psi_inv(&p, &psi(&p, &x)), x);
@@ -767,7 +852,7 @@ mod tests {
     #[test]
     fn product_is_noncommutative_and_cocycle_is_needed() {
         // With the sign dropped the map is not a homomorphism: the twist is what makes the algebra M_n^N.
-        let p = Params { m: 2, e: 1, c: 2, t: 1 };
+        let p = Params::independent(2, 1, 2, 1);
         let mut prg = CtrPrg::new(&[3; 16]);
         let (x, y) = (rand_vec(&mut prg, p.len()), rand_vec(&mut prg, p.len()));
         assert_ne!(twisted_mul_dense(&p, &x, &y), twisted_mul_dense(&p, &y, &x));
@@ -783,7 +868,7 @@ mod tests {
 
     #[test]
     fn sparse_dense_products_match_psi_of_twisted_product() {
-        let p = Params { m: 2, e: 2, c: 2, t: 4 };
+        let p = Params::independent(2, 2, 2, 4);
         let mut prg = CtrPrg::new(&[4; 16]);
         let a = rand_vec(&mut prg, p.len());
         let e = Sparse::regular(&p, &mut prg);
@@ -799,7 +884,7 @@ mod tests {
 
     #[test]
     fn spfss_shares_sum_to_the_ordered_sparse_product() {
-        let p = Params { m: 2, e: 3, c: 2, t: 4 };
+        let p = Params::independent(2, 3, 2, 4);
         let g = AesGgm::new();
         let mut prg = CtrPrg::new(&[5; 16]);
         let (e, f) = (Sparse::regular(&p, &mut prg), Sparse::regular(&p, &mut prg));
@@ -815,7 +900,7 @@ mod tests {
 
     #[test]
     fn three_party_triples_multiply_slotwise() {
-        for p in [Params { m: 2, e: 3, c: 2, t: 4 }, Params { m: 3, e: 2, c: 3, t: 8 }] {
+        for p in [Params::independent(2, 3, 2, 4), Params::independent(3, 2, 3, 8)] {
             let pb = Public::new(p, [9; 16]);
             let keys = gen3(&pb, [7; 16]).unwrap();
             let mut tm = ExpandTimes::default();
@@ -826,5 +911,44 @@ mod tests {
             let (a, b, c) = (sum(|s| &s.a), sum(|s| &s.b), sum(|s| &s.c));
             assert_eq!(c, naive_mm(p.n(), &a, &b), "{p:?}");
         }
+    }
+
+    #[test]
+    fn weight_layout_shares_masks_across_slots_and_seeds() {
+        // e_j = 2 column-block bits, e_i = 1 inner-slice bit, e_r = 1 batch bit: slot (r, i, j) must hold
+        // A_{r,i} B_{i,j}, and a second Gen with the same right samples must give the same B with a fresh A.
+        let p = Params::weights(2, 2, 1, 1, 2, 4);
+        let pb = Public::new(p, [9; 16]);
+        let right = sample_right(&p, [3; 16]);
+        let nn = p.n() * p.n();
+        let idx = |r: usize, i: usize, j: usize| (r << 3) | (i << 2) | j;
+        let (mut bs, mut as_) = (Vec::new(), Vec::new());
+        for seed in [[7u8; 16], [8; 16]] {
+            let keys = gen3_with_right(&pb, &right, seed).unwrap();
+            let mut tm = ExpandTimes::default();
+            let sh: Vec<TripleShares> = keys.iter().map(|k| expand(&pb, k, &mut tm)).collect();
+            let sum = |f: fn(&TripleShares) -> &Vec<u64>| -> Vec<u64> {
+                (0..p.len()).map(|k| sh.iter().fold(0, |acc, s| fp61_add(acc, f(s)[k]))).collect()
+            };
+            let (a, b, c) = (sum(|s| &s.a), sum(|s| &s.b), sum(|s| &s.c));
+            assert_eq!(c, naive_mm(p.n(), &a, &b));
+            let slot = |v: &Vec<u64>, l: usize| v[l * nn..(l + 1) * nn].to_vec();
+            for r in 0..2 {
+                for i in 0..2 {
+                    for j in 0..4 {
+                        assert_eq!(slot(&a, idx(r, i, j)), slot(&a, idx(r, i, 0)), "A varies across column blocks");
+                        assert_eq!(slot(&b, idx(r, i, j)), slot(&b, idx(0, i, j)), "B varies across batch slots");
+                    }
+                }
+            }
+            assert_ne!(slot(&a, idx(1, 0, 0)), slot(&a, idx(0, 0, 0)));
+            assert_ne!(slot(&a, idx(0, 1, 0)), slot(&a, idx(0, 0, 0)));
+            assert_ne!(slot(&b, idx(0, 1, 0)), slot(&b, idx(0, 0, 0)));
+            assert_ne!(slot(&b, idx(0, 0, 1)), slot(&b, idx(0, 0, 0)));
+            bs.push(b);
+            as_.push(a);
+        }
+        assert_eq!(bs[0], bs[1], "the weight mask must not change between seeds");
+        assert_ne!(as_[0], as_[1]);
     }
 }
