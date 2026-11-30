@@ -120,3 +120,43 @@ fn wiring_refuses_another_epoch() {
     assert!(!sys.wiring_holds(&sys.checks(&stmt10).unwrap(), &sys.table(&run9).unwrap()));
     assert_ne!(Header { meter_id: 7, epoch: 9 }.bytes(), stmt10.header.bytes());
 }
+
+/// The automaton reads the body and then zeros (`envDescriptor_sound` speaks about
+/// `encode ss ++ replicate n 0`): a table whose automaton run reads a non-zero byte past the body
+/// does not satisfy the wiring.
+#[test]
+fn wiring_refuses_nonzero_automaton_padding() {
+    let meter = Meter::new(7, 1);
+    let samples = compliant(&mut Rng(6), 16);
+    let sys = System::new(16).unwrap();
+    let stmt = meter.statement(9, 16);
+    let mut forged = sys.run(&stmt, &meter.sign(9, &samples)).unwrap();
+    forged.body.extend_from_slice(&[0, 0, 0, 1]);
+    assert!(sys.envelope_accepts(&forged.body).unwrap(), "the padding alone does not leave the envelope");
+    assert!(!sys.wiring_holds(&sys.checks(&stmt).unwrap(), &sys.table(&forged).unwrap()));
+}
+
+/// A batch signed by meter 7, claimed for meter 8 under the same key.
+#[test]
+fn wiring_refuses_another_meter_id() {
+    let meter = Meter::new(7, 1);
+    let samples = compliant(&mut Rng(7), 16);
+    let sys = System::new(16).unwrap();
+    let run = sys.run(&meter.statement(9, 16), &meter.sign(9, &samples)).unwrap();
+    let mut stmt8 = meter.statement(9, 16);
+    stmt8.header.meter_id = 8;
+    assert!(!sys.wiring_holds(&sys.checks(&stmt8).unwrap(), &sys.table(&run).unwrap()));
+}
+
+/// A statement whose sample count is not the system's, or whose key is not a curve point, is
+/// refused before any proof is looked at.
+#[test]
+fn statement_with_wrong_count_or_invalid_key_is_refused() {
+    let meter = Meter::new(7, 1);
+    let sys = System::new(16).unwrap();
+    assert!(sys.checks(&meter.statement(9, 17)).is_err());
+    let mut bad = meter.statement(9, 16);
+    bad.qy[31] ^= 1;
+    assert!(sys.checks(&bad).is_err());
+    assert!(sys.checks(&meter.statement(9, 16)).is_ok());
+}
