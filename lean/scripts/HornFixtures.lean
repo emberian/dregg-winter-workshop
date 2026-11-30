@@ -2,6 +2,7 @@ import Dsig.Horn.CfgDescriptor
 import Dsig.Horn.CtlDescriptor
 import Dsig.Horn.CongruenceDescriptor
 import Dsig.Horn.CtlNuFixture
+import Dsig.Horn.ParityDescriptor
 import Dsig.Emit.DcborEmit
 
 /-! Writes the Horn-layer fixtures the Rust tests prove (`crates/dsig-certs/tests/horn.rs`):
@@ -10,7 +11,7 @@ import Dsig.Emit.DcborEmit
 
 For each fixture it writes `<name>.dl`, the descriptor `<name>.dsig.cbor` of the circuit the
 soundness theorem is about (`cfgCircuit`, `ctlCircuit`, `eqCircuit`, and `gfpDescriptor` of
-`nuCircuit`), the manifest
+`nuCircuit` and `parityCircuit`), the manifest
 `<name>.dlprog` the Rust builder reads, and `<name>.pins` (descriptor pin, manifest pin). It
 refuses unless `parseDatalog` of the `.dl` text gives back the same circuit, so
 `dsig-emit datalog <name>.dl` would compile the same descriptor; for `horn_ctl_nu` it compiles
@@ -45,6 +46,10 @@ def fixtures : List (String × String × DatalogCircuit × List (String × Nat) 
       Dsig.Horn.Ctl.ctlNames φ, true),
    ("horn_ctl_nu", Dsig.Horn.CtlNu.nuDlText ν 6 6, Dsig.Horn.CtlNu.nuCircuit ν 6 6,
       Dsig.Horn.CtlNu.nuNames ν, true),
+   ("horn_parity_d1", Dsig.Horn.Parity.parityDlText 1 7 6, Dsig.Horn.Parity.parityCircuit 1 7 6,
+      Dsig.Horn.Parity.parityNames 1, true),
+   ("horn_parity_d2", Dsig.Horn.Parity.parityDlText 2 7 6, Dsig.Horn.Parity.parityCircuit 2 7 6,
+      Dsig.Horn.Parity.parityNames 2, true),
    ("horn_egraph_ring", Dsig.Horn.Congruence.eqDlText R 7 6, Dsig.Horn.Congruence.eqCircuit R 7 6,
       Dsig.Horn.Congruence.eqNames, false)]
 

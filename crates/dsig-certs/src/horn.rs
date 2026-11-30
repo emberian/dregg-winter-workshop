@@ -12,7 +12,11 @@
 //! The greatest-fixpoint layer (`Dsig.Horn.Gfp`, `Dsig.Horn.CtlNu`) has no rank bounds and a
 //! different witness: [`build_gfp_witness`] lays out a committed invariant from [`greatest_model`].
 //!
-//! The fixtures (`brackets`, `ctl_fixture`, `nu_fixture`, `ring`) are the circuits `lean/scripts/HornFixtures.lean`
+//! Parity games ([`ParityCertificate`], `Dsig.Horn.Parity`) reuse the same builder: the greatest
+//! model of the progress-measure program contains a ranking whenever Eve wins with ranks below the
+//! comparison table's bound.
+//!
+//! The fixtures (`brackets`, `ctl_fixture`, `nu_fixture`, `parity d1/d2`, `ring`) are the circuits `lean/scripts/HornFixtures.lean`
 //! emits, loaded under the pins it wrote.
 
 use crate::datalog::{Columns, DatalogCircuit, DatalogVerifyError, Fact, PROTOCOL, Program, Term, public_columns};
@@ -510,6 +514,119 @@ impl NuCtlCertificate {
 
     pub fn verify(&self, m: &Kripke, subformula: usize, world: u64, proof: &ZkPiopProof) -> Result<(), DatalogVerifyError> {
         let (edb, goal) = self.statement(m, subformula, world).map_err(instance)?;
+        self.c.verify(&edb, &goal, proof)
+    }
+}
+
+// ---- parity games: progress measures through the greatest-fixpoint layer ----
+
+/// A finite game: position `v` is Eve's iff `eve[v]`, has priority `prio[v]` and successors
+/// `succs[v]` in order (`Dsig.Horn.Parity.Game`).
+pub struct Game {
+    pub eve: Vec<bool>,
+    pub prio: Vec<u64>,
+    pub succs: Vec<Vec<u64>>,
+}
+
+/// Parity-game certificates (`Dsig.Horn.Parity.parityDescriptor_sound`): the statement is a game,
+/// the bound `n_ranks` of the public comparison table and a position, the claim that Eve wins
+/// from it. The witness is a progress measure, found by [`greatest_model`].
+pub struct ParityCertificate {
+    c: DatalogCircuit,
+    d: usize,
+}
+
+impl ParityCertificate {
+    /// `gfpDescriptor (parityCircuit 1 7 6)`: priorities 0, 1, 2 (Büchi and co-Büchi).
+    pub fn d1() -> Self {
+        let c = load(
+            include_bytes!("../tests/kat/horn_parity_d1.dsig.cbor"),
+            include_str!("../tests/kat/horn_parity_d1.dlprog"),
+            include_str!("../tests/kat/horn_parity_d1.pins"),
+        )
+        .expect("pinned horn_parity_d1");
+        Self::new(c, 1).expect("parity layout")
+    }
+
+    /// `gfpDescriptor (parityCircuit 2 7 6)`: priorities 0 to 4.
+    pub fn d2() -> Self {
+        let c = load(
+            include_bytes!("../tests/kat/horn_parity_d2.dsig.cbor"),
+            include_str!("../tests/kat/horn_parity_d2.dlprog"),
+            include_str!("../tests/kat/horn_parity_d2.pins"),
+        )
+        .expect("pinned horn_parity_d2");
+        Self::new(c, 2).expect("parity layout")
+    }
+
+    /// Not public for the reason `NuCtlCertificate::new` is not: the layout and the absence of rank
+    /// bounds do not identify `parityProgram d`; the pins do.
+    pub(crate) fn new(c: DatalogCircuit, d: usize) -> Result<Self, String> {
+        let names = [("pos", 3), ("move", 4), ("deg", 2), ("lt", 2), ("num", 1), ("eve_wins", 1), ("win", d + 1)];
+        let ok = names.iter().enumerate().all(|(i, (n, a))| relation_is(&c, i, n, *a))
+            && (0..=2 * d).all(|p| relation_is(&c, 7 + p, &format!("c{p}"), d + 2));
+        if !ok {
+            return Err("not a parityCircuit relation layout".into());
+        }
+        if !rank_free(&c) {
+            return Err("a parity certificate needs the rank-free descriptor (gfpDescriptor)".into());
+        }
+        Ok(Self { c, d })
+    }
+
+    pub fn circuit(&self) -> &DatalogCircuit {
+        &self.c
+    }
+
+    /// `gameEdb d G N` and the goal `eve_wins(v0)`.
+    pub fn statement(&self, g: &Game, n_ranks: u64, v0: u64) -> Result<(Vec<Fact>, Fact), String> {
+        let n = g.eve.len();
+        if g.prio.len() != n || g.succs.len() != n {
+            return Err("eve, prio and succs cover different positions".into());
+        }
+        if g.prio.iter().any(|&p| p > 2 * self.d as u64) {
+            return Err(format!("priorities above {} have no rules in this circuit", 2 * self.d));
+        }
+        let p = self.c.program();
+        let mut edb = Vec::new();
+        for v in 0..n {
+            let vv = v as u64;
+            edb.push(p.fact("pos", &[vv, g.eve[v] as u64, g.prio[v]])?);
+            for (k, &u) in g.succs[v].iter().enumerate() {
+                edb.push(p.fact("move", &[vv, k as u64, k as u64 + 1, u])?);
+            }
+            edb.push(p.fact("deg", &[vv, g.succs[v].len() as u64])?);
+        }
+        for b in 0..n_ranks {
+            for a in 0..b {
+                edb.push(p.fact("lt", &[a, b])?);
+            }
+        }
+        for a in 0..n_ranks {
+            edb.push(p.fact("num", &[a])?);
+        }
+        Ok((edb, p.fact("eve_wins", &[v0])?))
+    }
+
+    pub fn witness(&self, g: &Game, n_ranks: u64, v0: u64) -> Result<Witness<'_>, String> {
+        let (edb, goal) = self.statement(g, n_ranks, v0)?;
+        let (public, wit) = build_gfp_witness(self.c.program(), &edb, &goal)?;
+        let mut w = Witness::new(self.c.descriptor());
+        for (t, c, v) in public.into_iter().chain(wit) {
+            w.set(&t, &c, v.iter().map(|&x| Fp::new(x)).collect()).map_err(|e| format!("{e:?}"))?;
+        }
+        Ok(w)
+    }
+
+    pub fn prove(&self, g: &Game, n_ranks: u64, v0: u64, rng: &mut XofRng) -> Result<ZkPiopProof, String> {
+        let w = self.witness(g, n_ranks, v0)?;
+        let (proof, keccak) = prove_zk(&w, rng, &mut Transcript::new(PROTOCOL)).map_err(|e| format!("{e:?}"))?;
+        debug_assert!(keccak.is_empty());
+        Ok(proof)
+    }
+
+    pub fn verify(&self, g: &Game, n_ranks: u64, v0: u64, proof: &ZkPiopProof) -> Result<(), DatalogVerifyError> {
+        let (edb, goal) = self.statement(g, n_ranks, v0).map_err(instance)?;
         self.c.verify(&edb, &goal, proof)
     }
 }
