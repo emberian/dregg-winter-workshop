@@ -99,3 +99,19 @@ fn a_ciphertext_for_another_statement_is_rejected() {
     let ct = enc(&other, b"x", 4);
     assert!(decrypt(&s, &Params::insecure_toy(), &w.unwrap(), &mut &ct[..], &DecryptOptions::default()).is_err());
 }
+
+/// Three quotient and three remainder chunks, so the statement's two constraints are padded
+/// with a third and every chunk path runs; both witnesses still decrypt.
+#[test]
+fn chunked_powers_and_padding_constraints_round_trip() {
+    let p = Params { quo_chunks: 3, rem_chunks: 3, ..Params::insecure_toy() };
+    let (s, _) = factor_statement(None);
+    let mut ct = vec![];
+    encrypt(&s, &p, b"chunked", &mut ct, &mut rng(11)).unwrap();
+    assert_eq!(ct.len() as u128, witness_enc::params::ciphertext_bytes(&s.shape(), &p, 7).unwrap());
+    for ab in [(11, 13), (13, 11)] {
+        let (_, w) = factor_statement(Some(ab));
+        let (out, rep) = decrypt(&s, &p, &w.unwrap(), &mut &ct[..], &DecryptOptions::default()).unwrap();
+        assert!(matches!(out, Outcome::Message(ref m) if m == b"chunked"), "witness {ab:?}: {rep:?}");
+    }
+}
