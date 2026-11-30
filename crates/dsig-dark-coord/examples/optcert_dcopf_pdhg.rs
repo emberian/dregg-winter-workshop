@@ -32,11 +32,11 @@ fn main() {
             let tight = ls.tightened(&q_frac(margin.0, margin.1), |j| j >= nu, &q_frac(0, 1)).expect("margins below one half");
             for warm in [false, true] {
                 for (aname, arith) in [("f64", Arith::F64), ("fx16", Arith::Fixed { frac_bits: 16 }), ("fx32", Arith::Fixed { frac_bits: 32 })] {
-                    for (hname, full) in [("pdlp", true), ("vanilla", false)] {
-                        if !full && arith != Arith::F64 {
+                    for (hname, adaptive, weights) in [("pdlp", true, true), ("pdlp-fixed-weight", true, false), ("vanilla", false, false)] {
+                        if hname != "pdlp" && arith != Arith::F64 {
                             continue; // the fixed-point runs already use the public schedule
                         }
-                        let opts = Options { arith, adaptive_step: full, primal_weight_updates: full, restarts: true, max_iters, ..Options::default() };
+                        let opts = Options { arith, adaptive_step: adaptive, primal_weight_updates: weights, restarts: true, max_iters, ..Options::default() };
                         let t = Instant::now();
                         let r = pdhg::solve(&ls, &tight, &gap, &opts, warm.then_some((&wx[..], &wy[..])));
                         let ms = t.elapsed().as_secs_f64() * 1e3;
