@@ -35,6 +35,8 @@ mod check;
 mod gates;
 #[path = "sarvam_moe_3proc/moe.rs"]
 mod moe;
+#[path = "sarvam_moe_3proc/oram.rs"]
+mod oram;
 #[path = "sarvam_moe_3proc/pir.rs"]
 mod pir;
 #[path = "sarvam_moe_3proc/reference.rs"]
@@ -71,7 +73,11 @@ pub fn strategy(name: &str) -> Result<Box<dyn ExpertAccess>, String> {
         "dlsn" => Box::new(moe::Dlsn { cols: None }),
         "union" => Box::new(moe::Union),
         "pir" => Box::new(moe::PirExperts::new(urandom32())),
-        _ => return Err(format!("unknown strategy {name} (leaky, dense, dlsn, union, pir)")),
+        o if o == "oram" || o.starts_with("oram:") => {
+            let s = o.strip_prefix("oram:").map(|v| v.parse::<usize>().map_err(|_| format!("bad shelter size in {o}"))).transpose()?;
+            Box::new(oram::Oram::new(s.unwrap_or(16)))
+        }
+        _ => return Err(format!("unknown strategy {name} (leaky, dense, dlsn, union, pir, oram[:s])")),
     })
 }
 

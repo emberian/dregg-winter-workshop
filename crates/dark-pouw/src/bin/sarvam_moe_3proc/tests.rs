@@ -168,7 +168,7 @@ fn every_strategy_matches_leaky_and_the_cleartext_reference() {
     assert!(scale > 0.05, "reference output too small to compare ({scale})");
     let e_ref = max_err(&leaky, &r.y);
     assert!(e_ref < 2e-3 * scale.max(1.0), "leaky vs reference: {e_ref} (scale {scale})");
-    for name in ["dense", "dlsn", "union", "pir"] {
+    for name in ["dense", "dlsn", "union", "pir", "oram:3"] {
         let y = open_y(&run_strategy(name, t, None, false));
         let e = max_err(&y, &leaky);
         assert!(e < 2e-3 * scale.max(1.0), "{name} vs leaky: {e} (scale {scale})");
@@ -277,4 +277,37 @@ fn rejects_an_evaluator_shifting_its_unit_vector_share() {
 #[test]
 fn rejects_a_forged_product_with_a_pir_fetched_block() {
     caught_only_by_freivalds("pir", "pir_gate_up_local", 1);
+}
+
+#[test]
+fn oram_epochs_open_distinct_positions_and_match_leaky_across_a_reshuffle() {
+    // shelter 3 with k = 2: one token per epoch, so t = 3 tokens run three shuffles
+    let t = 3;
+    let leaky = open_y(&run_strategy("leaky", t, None, false));
+    let per = run_strategy("oram:3", t, None, false);
+    let y = open_y(&per);
+    let scale = leaky.iter().map(|v| v.abs()).fold(0.0, f64::max);
+    assert!(max_err(&y, &leaky) < 2e-3 * scale.max(1.0));
+    let rep = &per[0].as_ref().unwrap().1;
+    for pos in &rep.opened_experts {
+        assert_eq!(pos.len(), 2);
+        assert!(pos[0] != pos[1] && pos.iter().all(|&j| j < TINY.e + 3));
+    }
+}
+
+#[test]
+fn rejects_a_shuffle_message_off_by_one() {
+    let per = run_strategy("oram:3", 1, Some(("oram_shuffle_send", 0)), false);
+    assert!(per.iter().any(|r| r.is_err()), "a corrupted shuffle was accepted");
+}
+
+#[test]
+fn rejects_an_inconsistent_replicated_copy_of_the_shuffled_table() {
+    let per = run_strategy("oram:3", 1, Some(("oram_copy_forward", 2)), false);
+    assert!(per.iter().any(|r| r.is_err()), "an inconsistent replicated copy was accepted");
+}
+
+#[test]
+fn rejects_a_forged_product_with_a_shuffled_block() {
+    caught_only_by_freivalds("oram:3", "rss_local", 1);
 }

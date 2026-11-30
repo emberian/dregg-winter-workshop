@@ -190,12 +190,12 @@ pub const SECRET_SHAPES: [(&str, usize, usize); 12] = [
 ];
 
 impl SecretWeights {
-    /// From the owner's eight messages in [`SECRET_SHAPES`] order; errors on a shape mismatch.
+    /// From the owner's messages in [`SECRET_SHAPES`] order; errors on a shape mismatch.
     pub fn from_messages(msgs: &[Vec<u8>]) -> Result<Self, String> {
         if msgs.len() != SECRET_SHAPES.len() {
             return Err(format!("{} secret weight messages, expected {}", msgs.len(), SECRET_SHAPES.len()));
         }
-        let mut ws = Vec::with_capacity(8);
+        let mut ws = Vec::with_capacity(SECRET_SHAPES.len());
         for (msg, &(name, n, k)) in msgs.iter().zip(&SECRET_SHAPES) {
             let w = RssWeight::from_message(msg)?;
             if (w.n, w.k) != (n, k) {
