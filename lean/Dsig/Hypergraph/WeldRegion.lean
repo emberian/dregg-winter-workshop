@@ -15,7 +15,8 @@ Differences from the Rust, on purpose: a `Box` holds a `Net` (the netlist of its
 `OpenHypergraph`) and no label; `spliceW` copies its edges in list order and refuses a netlist
 that is not `Net.ordered` (the Rust copies by parallel layers); the `Region::check` of the Rust
 is not mirrored, only the checks the lowering itself needs (`Narrow` to at most 59 bits, shifts
-below 64, `Box` argument counts).
+below 64, argument counts of regions and boxes, equal output counts of `Gamma` arms, `Box`
+wires in range).
 -/
 namespace Dsig.Hypergraph.Weld
 
@@ -350,6 +351,8 @@ outputs (`splice` of the Rust weld, in list order). -/
 def spliceW (g : Net) (ins : List Nat) : LM (List Nat) := fun st =>
   if ins.length ≠ g.inputs.length then .error "box: argument count"
   else if g.ordered = false then .error "box: netlist not ordered"
+  else if !(g.inputs.all (· < g.wires.length) && g.outputs.all (· < g.wires.length) &&
+      g.edges.all fun ed => ed.tgts.all (· < g.wires.length)) then .error "box: wire out of range"
   else
     let r := spliceGo (setAll (Array.replicate g.wires.length none) g.inputs ins) g.edges st
     .ok (g.outputs.map (mget r.1), r.2)
@@ -407,7 +410,8 @@ def iterateL (f : List Lv → LM (List Lv)) : Nat → List Lv → LM (List Lv)
 mutual
 /-- `Lower::region`. -/
 def lowerRegion : Region → List Lv → Option Nat → LM (List Lv)
-  | .mk _ nodes outs, ins, act, st => do
+  | .mk tys nodes outs, ins, act, st => do
+    if ins.length ≠ tys.length then .error "region: argument count"
     let (vals, st) ← lowerNodes nodes ins act [] st
     let os ← outs.mapM (getL ins vals)
     pure (os, st)
@@ -460,6 +464,7 @@ def lowerNode : Node → List Lv → Option Nat → List (List Lv) → LM (List 
     let argv ← args.mapM (getL ins vals)
     let (tv, st) ← lowerRegion t argv (some at_) st
     let (ev, st) ← lowerRegion e argv (some ae) st
+    if tv.length ≠ ev.length then .error "gamma arms disagree on outputs"
     pure (mergeL nz tv ev st)
   | .theta trip args body, ins, act, vals, st => do
     let argv ← args.mapM (getL ins vals)
