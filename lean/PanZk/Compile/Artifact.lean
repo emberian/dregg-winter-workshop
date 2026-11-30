@@ -730,10 +730,11 @@ theorem buildPanArtifact_spec {name : String} {prog : Pan.Prog} {initial : PanSt
       ?_, hsize, hpin, ⟨v, final, hev, hrv, hfinal⟩, hsat', hwit, hports, hname⟩
     rw [hbytes]; exact decodeDescriptorBytes_encodeDescriptorBytes _ hcbor
 
-/-- **What an emitted crepLang artifact proves.** The bytes `panzk-emit` writes for a
+/-- **What an emitted crepLang artifact proves.** The claim is about output states shaped for
+the layout; `emitted_sound_decode` is the form for an arbitrary public assignment. The bytes `panzk-emit` writes for a
 `crep-eval` vector decode to the descriptor of the program read from the vector, and a
 satisfying witness for it, with the vector's initial state as public input and any state
-`sOut` as public output, exists only if the program evaluates from the initial state to `sOut`
+`sOut` shaped for the program's layout as public output, exists only if the program evaluates from the initial state to `sOut`
 and ends normally. -/
 theorem emitted_sound {name : String} {prog : Crep.Prog} {initial : CrepState}
     {er : Option CrepResult} {ef : CrepState} {a : Artifact}
@@ -754,8 +755,8 @@ theorem emitted_sound {name : String} {prog : Crep.Prog} {initial : CrepState}
 
 /-- **What an emitted panLang artifact proves.** The bytes `panzk-emit` writes for a `pan-eval`
 vector decode to the descriptor of the entry body read from the vector, and a satisfying witness
-for it, with the vector's input state as public input and any state `sOut` with `ok` set as
-public output, exists only if every panLang run of the entry call from a ready state holding the
+for it, with the vector's input state as public input and any state `sOut` shaped for the
+layout with `ok` set as public output, exists only if every panLang run of the entry call from a ready state holding the
 input memory and clock that does not fail returns, with `sOut`'s returned word (or a value that
 is not one word, and `sOut.rv = 0`), memory and clock. -/
 theorem emitted_pan_sound {name : String} {prog : Pan.Prog} {initial : PanState}
@@ -883,8 +884,8 @@ theorem buildPanArtifact_safe {name : String} {prog : Pan.Prog} {initial : PanSt
 /-- **What an emitted panLang artifact proves.** The bytes `panzk-emit` writes for a `pan-eval`
 vector decode to the descriptor of the entry body read from the vector, whose entry function
 passes the static check `PanSafe`, and a satisfying witness for it, with the vector's input state
-as public input and any state `sOut` with `ok` set as public output, exists only if the panLang
-run of the entry call from every ready state holding the input memory and clock returns, with
+as public input and any state `sOut` shaped for the layout with `ok` set as public output,
+exists only if the panLang run of the entry call from every ready state holding the input memory and clock returns, with
 `sOut`'s returned word (or a value that is not one word, and `sOut.rv = 0`), memory and clock. No
 run is assumed to exist or not to fail. -/
 theorem emitted_pan_sound_strong {name : String} {prog : Pan.Prog} {initial : PanState}
