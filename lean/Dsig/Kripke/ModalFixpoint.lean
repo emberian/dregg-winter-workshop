@@ -1,7 +1,7 @@
 /-
 # `Dsig.Kripke.ModalFixpoint` — Multi-Agent Kripke Frames, Modal $\mu$-Calculus, Epistemic Group Modalities & Proof-Producing PIOP Compiler
 
-Zero-Mathlib, constructive modal fixpoint
+Constructive modal fixpoint
 arithmetization on top of `Dsig.Piop.Core` and `Dsig.Piop.Ir`:
 1. Sparse multi-agent Kripke frames `KripkeFrame` where out-degrees `outDeg a w` and indexed
    static `Shape B` lookup tables `(a, w, idx, u)` (`idx < outDeg a w`) are derived from the

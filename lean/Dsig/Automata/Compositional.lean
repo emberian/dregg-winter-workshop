@@ -1,7 +1,7 @@
 /-
 # `Dsig.Automata.Compositional` — Brzozowski Regexes, Polarity-Exact Absence (`Law L3`), Call-Epoch `DetVpa`, Hedge `TreeAut` (`checkRun_sound` + `annotate_complete`), Synchronous Product ($A_1 \otimes A_2$), and Transducer Cascade ($T_1 \rhd A_2$)
 
-Zero-Mathlib, constructive automata-to-PIOP
+Constructive automata-to-PIOP
 compiler suite on top of `Dsig.Piop.Core` and `Dsig.Piop.Ir`:
 1. **Brzozowski Regexes & Polarity-Exact Substring Absence (`Law L3`) + `Shape B` DFAs**:
    - `brzozowski_complement_exact`, full semantic equivalence `brzozowskiMatches_iff_sem`,

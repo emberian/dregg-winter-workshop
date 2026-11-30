@@ -2,7 +2,7 @@ import Dsig.Tooth
 
 /-! # `Dsig.Emit.Dcbor` — Verified Deterministic CBOR (`RFC 8949 §4.2` Core Profile)
 
-Zero-Mathlib, constructive Deterministic CBOR encoder/decoder (`uint`, `nint`, `bytes`, `text`,
+Constructive Deterministic CBOR encoder/decoder (`uint`, `nint`, `bytes`, `text`,
 `array`, `map`) with full round-trip, canonicity, injectivity, and prefix-freeness theorems:
 - `decode_encode`: every well-formed `Cbor` value decodes uniquely from its encoding,
 - `encode_decode`: every accepted byte slice is the exact canonical encoding of a well-formed value,

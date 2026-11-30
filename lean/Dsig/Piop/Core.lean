@@ -1,7 +1,7 @@
 /-
 # `Dsig.Piop.Core` — Multi-Sorted `PiopIr`, Inverse-Free `LogUp`, Range-Safe `Before` & `LinMem`
 
-Zero-Mathlib, constructive algebraic and
+Constructive algebraic and
 relational PIOP core for `dsig-v2`:
 1. Polymorphic `CommRingOps`, `LawfulCommRing`, `LawfulIntegralDomain`, and `LawfulField`, plus
    constructive Proth primality of the 61-bit Riesel/Proth prime
@@ -24,7 +24,7 @@ namespace Dsig.Piop
 set_option autoImplicit false
 attribute [local instance high] instBEqOfDecidableEq
 
-/-! ## 1. Polymorphic Zero-Mathlib Commutative Ring, Integral Domain & Field Classes -/
+/-! ## 1. Polymorphic Commutative Ring, Integral Domain & Field Classes -/
 
 class CommRingOps (R : Type) where
   zero : R

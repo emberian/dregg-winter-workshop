@@ -3,7 +3,7 @@ import Dsig.Tooth
 
 /-! # `Dsig.DarkCoord.DarkMechanismAndOpt` — Anchored Capability Ports, Succinct Dual-Face Clearing, and Convex vs. Nonconvex Dispatch
 
-Zero-Mathlib, constructive mechanism and
+Constructive mechanism and
 optimization verification layer built on `Dsig.Piop.Ir`:
 
 1. **`WideAnchor`-Bound Guarded-Hole Capability Ports**:
