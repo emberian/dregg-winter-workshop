@@ -261,26 +261,24 @@ impl Oracle<'_> {
     }
 }
 
-/// Prove `f(point_i) = value_i` for every claim on the committed polynomial. Consumes `state`
-/// by value (`ProverState` is deliberately `!Clone`) so a zero-knowledge mask `R` can NEVER be
-/// opened twice under distinct challenges `(beta - beta') R`.
-pub fn open(
-    params: &WhirParams,
-    mut state: ProverState,
-    claims: &[(Vec<Ext5>, Ext5)],
-    transcript: &mut Transcript,
-) -> Result<WhirProof, WhirError> {
-    if *params != state.params {
-        return Err(WhirError::Shape);
-    }
-    let t = transcript;
-    bind_statement(params, &state.commitment, claims, t)?;
+/// The opening's round 0 after the statement is bound: out-of-domain answers, the `k0`
+/// sumcheck rounds, and in zero-knowledge mode the mask claim and line. Leaves the folded
+/// polynomial `g` (monomial coefficients and hypercube values), its weights and the running
+/// claim. Shared by [`open`] and [`crate::pair::open_pair`].
+pub(crate) struct Round0 {
+    pub ood: Vec<Ext5>,
+    pub first: RoundProof,
+    pub coef: Vec<Ext5>,
+    pub hyp: Vec<Ext5>,
+    pub w: Vec<Ext5>,
+    pub sigma: Ext5,
+}
+
+pub(crate) fn round0(params: &WhirParams, state: &mut ProverState, claims: &[(Vec<Ext5>, Ext5)], t: &mut Transcript) -> Round0 {
     let s = &params.schedule;
     let m = s.vars;
-    let rounds = &s.rounds;
-    let r0 = rounds[0];
+    let r0 = s.rounds[0];
     let k0 = r0.fold_vars;
-
     let omegas = t.challenge_exts(s.ood0);
     let ood = eval_base_polys(&state.coeffs, &omegas);
     t.absorb_ext(b"whir/ood", &ood);
@@ -346,7 +344,28 @@ pub fn open(
         coef.iter_mut().zip(&b.mask).for_each(|(c, r)| *c += beta * *r);
         sigma += beta * mu;
     }
-    let mut hyp = padded_zeta(&coef, rem0);
+    let hyp = padded_zeta(&coef, rem0);
+    Round0 { ood, first, coef, hyp, w, sigma }
+}
+
+/// Prove `f(point_i) = value_i` for every claim on the committed polynomial. Consumes `state`
+/// by value (`ProverState` is deliberately `!Clone`) so a zero-knowledge mask `R` can NEVER be
+/// opened twice under distinct challenges `(beta - beta') R`.
+pub fn open(
+    params: &WhirParams,
+    mut state: ProverState,
+    claims: &[(Vec<Ext5>, Ext5)],
+    transcript: &mut Transcript,
+) -> Result<WhirProof, WhirError> {
+    if *params != state.params {
+        return Err(WhirError::Shape);
+    }
+    let t = transcript;
+    bind_statement(params, &state.commitment, claims, t)?;
+    let s = &params.schedule;
+    let rounds = &s.rounds;
+
+    let Round0 { ood, first, mut coef, mut hyp, mut w, mut sigma } = round0(params, &mut state, claims, t);
 
     let mut proofs = Vec::with_capacity(rounds.len());
     let mut oracle = Oracle::Initial(&state);
