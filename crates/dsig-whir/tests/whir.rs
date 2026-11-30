@@ -174,7 +174,8 @@ fn tampered_ood_answer_is_rejected() {
             // Unique decoding without zero knowledge has no initial OOD sample: tamper the
             // first later one if any, else check there is nothing to tamper.
             assert_eq!(c.params.schedule.ood0, 0);
-            let Some(r) = p.rounds.iter_mut().find(|r| !r.next_ood.is_empty()) else { continue };
+            let r = p.rounds.iter_mut().find(|r| !r.next_ood.is_empty());
+            let r = r.unwrap_or_else(|| panic!("zk={zk}: the teeth size must have an out-of-domain sample to tamper"));
             r.next_ood[0] += Ext5::ONE;
         } else {
             p.ood[0] += Ext5::ONE;

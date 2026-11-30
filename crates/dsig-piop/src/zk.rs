@@ -183,8 +183,18 @@ enum WhirPlan {
 }
 
 fn whir_plan(batch_vars: usize, psi_vars: Option<usize>) -> Result<WhirPlan, usize> {
+    whir_plan_with(batch_vars, psi_vars, PairParams::shipped)
+}
+
+/// [`whir_plan`] with the pair lookup as a parameter (the test replaces it to show that a missing
+/// pair plan is an error even where single plans exist).
+fn whir_plan_with<E>(
+    batch_vars: usize,
+    psi_vars: Option<usize>,
+    pair: impl Fn(usize) -> Result<PairParams, E>,
+) -> Result<WhirPlan, usize> {
     if psi_vars == Some(batch_vars) {
-        return PairParams::shipped(batch_vars).map(WhirPlan::Pair).map_err(|_| batch_vars);
+        return pair(batch_vars).map(WhirPlan::Pair).map_err(|_| batch_vars);
     }
     let psi = match psi_vars {
         Some(v) => Some(WhirParams::new(v, true).map_err(|_| v)?),
@@ -1629,9 +1639,10 @@ mod tests {
         assert_eq!(whir_plan(64, None).err(), Some(64), "a size without a shipped schedule is refused");
         assert_eq!(whir_plan(64, Some(64)).err(), Some(64));
         assert_eq!(whir_plan(25, Some(64)).err(), Some(64));
-        // Equal sizes return the pair or an error (no shipped size has a single plan without a
-        // pair plan, so the error is reached here only where neither exists).
-        assert_eq!(whir_plan(7, Some(7)).err(), Some(7));
+        // Equal sizes return the pair or an error, never separate openings: with a pair lookup that
+        // refuses, size 8 (which has single plans) is an error.
+        assert!(WhirParams::new(8, true).is_ok());
+        assert_eq!(whir_plan_with(8, Some(8), |_| Err::<PairParams, ()>(())).err(), Some(8));
     }
 
     use super::*;
