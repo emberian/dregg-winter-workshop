@@ -15,6 +15,21 @@
 
 use super::*;
 
+/// Extra masks drawn for `n` kept ones: the least `k` with `P[more than k of n + k masks rejected] < 2^-40`, each
+/// mask rejected with probability `2^-7`; bounded by the union bound `C(n + k, k + 1) 2^(-7 (k + 1))`.
+pub(super) fn mask_slack(n: usize) -> usize {
+    let mut k = 0usize;
+    loop {
+        // log2 C(n + k, k + 1) <= (k + 1) log2(e (n + k) / (k + 1))
+        let kk = (k + 1) as f64;
+        let log2_bound = kk * ((std::f64::consts::E * (n + k) as f64 / kk).log2() - 7.0);
+        if log2_bound < -40.0 {
+            return k;
+        }
+        k += 1;
+    }
+}
+
 /// `nb` uniform bits from a stream, 128 per block.
 fn stream_bits(s: &mut Stream, nb: usize) -> Vec<u64> {
     let mut out = Vec::with_capacity(nb);
@@ -62,7 +77,7 @@ impl Party {
     ///
     /// `df_bits` gives `u` uniform on `[0, 2^61)`, but `p = 2^61 - 2^54 + 1`: reduced mod `p`, the values below `2^54 - 1`
     /// would carry twice the weight, and `z = x + u` would leak `x` at statistical distance about `2^-7` per element.
-    /// So `n + n/16 + 128` masks are drawn and a mask is rejected when its top 7 bits are all 1 (`u >= p - 1`): the
+    /// So `n + mask_slack(n)` masks are drawn and a mask is rejected when its top 7 bits are all 1 (`u >= p - 1`): the
     /// product of those bits is computed with verified products and opened (MAC-checked) to `d`'s evaluators, which
     /// reveals only the rejection. Running out of masks (negligible probability) aborts.
     pub(super) fn df_mask_bits(&mut self, d: usize, n: usize) -> Au {
@@ -88,7 +103,7 @@ impl Party {
 
     fn df_mask_bits_inner(&mut self, d: usize, n: usize) -> Au {
         const NB: usize = 61;
-        let m = n + n / 16 + 128;
+        let m = n + mask_slack(n);
         let bits = self.df_bits(d, NB * m);
         #[cfg(test)]
         if self.no_mask_reject {
