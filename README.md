@@ -10,7 +10,8 @@ This repository has three parts:
    metatheory). For each one it says what the direction could add, what that would take, and where
    it does not help;
 3. one small working demonstration: a proof that a meter-signed telemetry batch stayed inside an
-   envelope. It is built on our public proof-system repositories and checked by a Lean theorem.
+   envelope. It is built on our public proof-system repositories. A Lean theorem says what its
+   envelope check means; §4.3 lists which links of the rest are proved, tested or open.
 
 Everything here was written on 2026-11-30 from public sources. The longer survey notes, with a
 citation for every claim, are in [`notes/`](notes/):
@@ -46,6 +47,11 @@ a treaty partner, a regulator, a customer), the *hardware vendor*, which supplie
 firmware, and sometimes a *third-party host* (a confidential-computing cloud). Which of these
 parties must be trusted, and for what, is what separates the proposals below.
 
+For a broad map of why compute is a lever for governance, see Sastry, Heim, Belfield, Anderljung,
+Brundage and others, "Computing Power and the Governance of Artificial Intelligence"
+([arXiv:2402.08797](https://arxiv.org/abs/2402.08797)). This survey is about the verification
+mechanisms underneath that map.
+
 Two assumptions recur across almost every mechanism ([`survey-hardware.md`](notes/survey-hardware.md) §0):
 
 1. **A per-device secret the owner cannot extract.** Location pings, attestation, signed usage logs
@@ -65,9 +71,10 @@ something about the population sampled, not about work done outside it.
 - **CNAS, "Secure, Governable Chips"** (Aarne, Fist, Withers, January 2024,
   [report](https://www.cnas.org/publications/reports/secure-governable-chips)). A hardened on-chip
   security module, operating licences renewed by the manufacturer or a regulator, and verifiable
-  claims about chip use. The report says commercial security modules "are not typically designed to
-  defend against a well-resourced attacker with physical access", and names tamper-evidence, then
-  tamper-proofing, as "the primary technical challenge".
+  claims about chip use. The report notes that commercial versions of the underlying hardware
+  security technologies "are not typically designed to defend against a well-resourced attacker with
+  physical access", and says "the primary technical challenge will be implementing adequate hardware
+  security, particularly for tamper-evidence and tamper-proofing".
 - **RAND, "Hardware-Enabled Governance Mechanisms"** (Kulp et al., WR-A3056-1, January 2024,
   [PDF](https://www.rand.org/content/dam/rand/pubs/working_papers/WRA3000/WRA3056-1/RAND_WRA3056-1.pdf)).
   *Offline Licensing* (a signed compute budget per GPU) and *Fixed Set* (high-bandwidth
@@ -78,7 +85,8 @@ something about the population sampled, not about work done outside it.
   A licence counts clock cycles and is enforced with secure boot, rollback protection and monotonic
   counters, which public documentation suggests H100-class parts already have. "Without additional
   hardware modifications, the system is susceptible to physical hardware attacks."
-- **FlexHEG** (Petrie, Aarne, Ammann, Dalrymple and others, 2025: Parts
+- **FlexHEG** (2025: Part I by Petrie, Aarne, Ammann and Dalrymple; Parts II and III by Petrie and
+  Aarne. Parts
   [I](https://arxiv.org/abs/2506.15093), [II](https://arxiv.org/abs/2506.03409) and
   [III](https://arxiv.org/abs/2506.15100)). An auditable *guarantee processor* plus a *secure
   enclosure* that wipes secrets on tamper. Guarantees are updatable and can be signed by a quorum of
@@ -138,14 +146,17 @@ something about the population sampled, not about work done outside it.
 - **Published breaks on the CPU side.** [WireTap](https://wiretap.fail/) (CCS 2025, passive DDR4
   interposer, SGX attestation key recovered), [Battering RAM](https://batteringram.eu/) (2025, a $50
   active interposer, SGX and SEV-SNP attestation broken) and [TEE.fail](https://tee.fail/) (IEEE S&P
-  2026, passive DDR5 interposer; TDX and SEV-SNP keys extracted; TDX quotes forged). TEE.fail also
+  2026, passive DDR5 interposer; TDX and SEV-SNP keys extracted; TDX quotes forged). Before them,
+  [BadRAM](https://badram.eu/) used a DRAM module's SPD chip, under $10 of equipment, to fake AMD
+  SEV-SNP attestation reports. TEE.fail also
   shows that NVIDIA GPU attestation reports are "not bound to the identity of a specific CVM", so a
   report can be relayed from another machine's GPU. The vendors place physical DRAM attacks out of
   scope.
-- **An independent analysis of GPU confidential computing** (Gu et al., IBM,
-  [arXiv:2507.02770](https://arxiv.org/abs/2507.02770)) finds plaintext RPC metadata and timing leaks
-  that "can enable inference of computational behavior and in some cases even manipulation of
-  operations".
+- **An independent analysis of GPU confidential computing** (Gu et al., IBM Research and Ohio State,
+  [arXiv:2507.02770](https://arxiv.org/abs/2507.02770)) finds plaintext RPC metadata and timing
+  leaks. The authors' takeaway is that these "can enable inference of computational behavior and in
+  some cases even manipulation of operations". They frame part of this as reasoned speculation,
+  because the CUDA user-mode stack is closed.
 
 In a governance setting, the adversary is the party with physical custody, which is exactly the
 case these products exclude. Attestation is strong evidence against remote software attackers. On
@@ -166,11 +177,13 @@ its own it is weak evidence against the owner.
 - **Interconnect limits.** These come from RAND's Fixed Set and from Scher and Thiergart
   ([arXiv:2506.15867](https://arxiv.org/abs/2506.15867)): bandwidth enough for inference tokens but
   not for training gradients. A MIRI/SPAR prototype ([post, July 2026](https://techgov.intelligence.org/blog/de-risking-interconnect-limits-for-ai-verification))
-  "withstands basic subversion attempts, including ... DiLoCo". Its authors say the metrics must be
-  attested and that communication-efficient training narrows the gap.
-- **Inference-only retrofits and chips.** Plan A's retrofit is covered in 2.8. A working group's
-  report on a hardwired pause, which we have not read beyond a news summary, proposes inference-only
-  chips.
+  "withstands basic subversion attempts, including ... DiLoCo". In it the prover attests the
+  exported metrics, either on trust or with a TPM or TEE, and "the attestation must cover two core
+  claims": every inter-node link is monitored, and the metrics are untampered.
+- **Inference-only retrofits and chips.** Plan A's retrofit is covered in 2.8. The Working Group on
+  AI Pause Feasibility's report on a hardwired pause (October 2026) proposes inference-only chips.
+  We read only a [news summary](https://news.berkeley.edu/2026/10/09/a-global-hardwired-pause-of-frontier-ai-training-is-feasible-says-new-report/),
+  not the report.
 
 ### 2.5 Training verification
 
@@ -186,7 +199,10 @@ its own it is weak evidence against the owner.
   combine a pre-committed specification, live Merkle commitments, genesis proofs, beacon-selected
   step proofs with bit-exact BF16/FP32 precompiles on a zkVM (RISC Zero as reference), and policy
   claims checked as invariants on proved steps. The backward pass reuse "is a design this paper
-  specifies but does not yet demonstrate". They estimate 2–10% overhead at 405B scale.
+  specifies but does not yet demonstrate". They estimate 2–10% overhead at 405B scale. Their
+  related work describes earlier zero-knowledge proofs of training steps: VeriLoRA (LoRA
+  fine-tuning, one mini-batch, up to OPT-13B), Kaizen (recursively composed gradient-descent
+  iterations) and zkDL (CNN training). We read these only through that paper.
 
 ### 2.6 Inference verification and model identity
 
@@ -198,20 +214,23 @@ its own it is weak evidence against the owner.
   It proves that a committed integer model, under greedy decoding, produced the output tokens. Its
   Lean theorems bound soundness by about q/2^124 + 2^-101 in the random-oracle model, for the Lean
   verifier and exact match. The C++ verifier and the CUDA prover are "tested against it, not
-  themselves proved". Its limits page reports that no honest reply from two stock engines passed
-  exact match, and that "the provider chooses the model".
+  themselves proved". Its limits page reports that "of the 96 honest replies scored from each of two
+  stock engines none would pass exact match", and that "the provider chooses the model".
 - **SASH** (Singapore AI Safety Hub, [blog](https://www.aisafety.sg/blog/zkp-intro),
   [prover](https://github.com/sg-ai-safety-hub/zk-inference-prover)) has a Circle-STARK prover for
-  Llama 3.1 8B, about 50–1,000 times the inference cost by its own measurement, and an FPGA network
-  certifier built with FLI that fingerprints a cluster's traffic.
+  Llama 3.1 8B, about 50–1,000 times the inference cost by its own measurement. With FLI it
+  prototyped an FPGA [network certifier](https://www.aisafety.sg/research/network-certifiers-for-inference-verification)
+  that fingerprints a cluster's traffic.
 - **Recomputation and fingerprints.** TOPLOC ([arXiv:2501.16007](https://arxiv.org/abs/2501.16007))
   and DiFR ([arXiv:2511.20621](https://arxiv.org/abs/2511.20621)) compare a provider's outputs or
   activations with a trusted re-execution, within thresholds. TOPLOC says it is "not capable of
   detecting speculative decoding"; DiFR lists speculative decoding as not evaluated.
 - **Tolerance is a channel.** Zamir ([arXiv:2602.15756](https://arxiv.org/abs/2602.15756)) shows that
   layerwise approximate checks admit functionally equivalent networks whose output can be steered
-  arbitrarily by errors of the permitted size. Hush-Up ([arXiv:2611.01097](https://arxiv.org/abs/2611.01097))
-  is a working attack of that kind on distributed inference.
+  "arbitrarily (within a prescribed bounded range)" by errors of the permitted size. Separately, the
+  Hush-Up attack ([arXiv:2611.01097](https://arxiv.org/abs/2611.01097)) has a malicious worker in
+  distributed inference stay inside an empirical bound on benign hardware error while forcing the
+  output to end.
 - **Commitments do not bind effort or provenance.** Hollow-LLM (S&P 2026,
   [arXiv:2607.28884](https://arxiv.org/abs/2607.28884)) builds weights that keep the declared shape
   while computation collapses. A proof against a commitment says neither that the model was the one
@@ -222,12 +241,14 @@ its own it is weak evidence against the owner.
 ### 2.7 Logging, sampling and completeness
 
 - Certificate Transparency's Merkle logs ([RFC 9162](https://www.rfc-editor.org/rfc/rfc9162)) prove
-  append-only consistency. The RFC says a log showing split views "must be treated as a trusted third
-  party" unless gossip catches it. No log covers events that never reach it.
+  append-only consistency. Because a log can show different views to different clients, the RFC
+  says "it is necessary to treat each log as a trusted third party", and leaves gossip, which would
+  catch split views, undefined. No log covers events that never reach it.
 - Agent-logging systems from 2026 add hash chains, Merkle batching and witness cosigning: Tracekit
   ([arXiv:2609.35659](https://arxiv.org/abs/2609.35659)) and Agent Flight Recorder
-  ([arXiv:2609.01931](https://arxiv.org/abs/2609.01931)). Tracekit states the limit directly: "a
-  signer can sign only what reaches it".
+  ([arXiv:2609.01931](https://arxiv.org/abs/2609.01931)). Both state the limit: "a signer can sign
+  only what reaches it" (Tracekit); the recorder "guarantees integrity of recorded events, not that
+  all events reach the recorder" (Agent Flight Recorder).
 - Audit sampling with `1-(1-f)^k` detection (Peigné et al., SASH, Plan A) assumes the sample is
   unpredictable to the prover before it commits (VRFs, [RFC 9381](https://www.rfc-editor.org/rfc/rfc9381);
   public beacons such as drand) and that the population is complete.
@@ -304,9 +325,9 @@ its own it is weak evidence against the owner.
 | Treaty texts (MIRI; RAND layers) | compliance overall | inspectors, technical body | mostly unspecified | access, political will | drafts, frameworks |
 
 Two gaps run through this table ([`survey-lucid-plans-treaty.md`](notes/survey-lucid-plans-treaty.md) §5).
-First, every built artifact either trusts the prover's network or proxy or rests on one vendor's
-TEE, and the authors say so. Second, none demonstrates completeness, meaning that no other workload
-ran.
+First, every built prototype in the integrated programmes (Lucid's, Amodo's, Plan A's) either
+trusts the prover's network or proxy or rests on one vendor's TEE, and the authors say so. Second,
+none of the mechanisms demonstrates completeness, meaning that no other workload ran.
 
 ---
 
@@ -335,12 +356,11 @@ touches, a concrete construction, what is missing to make it real, and a verdict
 
 *Touches:* Lucid's testbed plan, where an FPGA DC-SCM "signs power telemetry" and an Assurance
 Node checks a job manifest against it. FlexHEG's guarantee processor. RAND's licensed compute
-budgets. The MIRI/SPAR interconnect limiter, whose metrics "must be attested". Plan A's
-"privacy" metric.
+budgets. The MIRI/SPAR interconnect limiter, whose prover attests its exported metrics.
 
 *Construction:* a proof that a stream of meter-signed records satisfied a declared predicate. The
-verifier learns the meter's key, the epoch and the predicate, and does not receive the records.
-§4 builds the smallest version: one ES256-signed batch, a predicate compiled from Lean to an
+target is that the verifier learns the meter's key, the epoch and the predicate and nothing about
+the records. §4 builds the soundness half of the smallest version (it does not hide the records): one ES256-signed batch, a predicate compiled from Lean to an
 automaton, and the SHA-256, ECDSA and automaton checks on one committed table.
 
 *Gap:*
@@ -357,8 +377,10 @@ automaton, and the SHA-256, ECDSA and automaton checks on one committed table.
 *Verdict:* this addresses one problem: what an inspector must be shown. It does nothing about the
 two assumptions every telemetry scheme rests on (§1): that the meter's key cannot be extracted,
 and that the meter measures honestly. Its value is conditional on hiding landing, and on treaty
-partners caring about not disclosing raw telemetry. Plan A lists privacy among its metrics, and
-the Peigné et al. design shows the auditor only a hash of the architecture specification. It is the strongest candidate we found, which is why §4 builds it.
+partners wanting raw telemetry withheld, which the sources do not establish. Plan A's verification
+plan says of its privacy criterion, "We aren't overly worried about this", because it recommends
+more transparency anyway. We built it because every piece it needs already existed in our
+repositories, not because the surveyed programmes ask for it.
 
 ### 3.2 Evaluating a declared rule exactly, over committed data (what workload, who and how)
 
@@ -404,8 +426,8 @@ inference). It does not address the server's own integrity, which Amodo grades "
 
 ### 3.4 Multi-party custody of what no single party may see (inspection, evaluation)
 
-*Touches:* Plan A's recomputation server, which "needs to sit within the prover's data centre"
-and must be trusted by both sides. Evaluations on secret weights. Plan A Phase 2's mutual compute
+*Touches:* Plan A's recomputation server, which, in Amodo's SitRep, "needs to sit within the
+prover's data centre, possibly under their physical control" and must be trusted by both sides. Evaluations on secret weights. Plan A Phase 2's mutual compute
 declarations.
 
 *Construction (speculation):*
@@ -463,7 +485,8 @@ close the gap for us either.
 ### 3.7 Verified hardware in the measurement path (long horizon)
 
 *Touches:* FlexHEG's call for an open, auditable guarantee processor. Lucid's FPGA DC-SCM. SASH's
-FPGA network certifier. Amodo and FLI's "formally verified and open-source network certifiers".
+FPGA network certifier. Amodo and FLI, who are "working on formally verified and open-source network
+certifiers".
 
 *What we have:* hfhss's `rtl/` is arithmetic datapath (a modular reducer and a processing element
 for proof and FHE workloads), checked by cosimulation and structural assertions against a
@@ -500,8 +523,8 @@ violating batch can usually just show it to the inspector.
   epoch. That covers batches the meter signed, not activity the meter never saw.
 - **Classifier validity.** Whether a power or telemetry signature separates training from inference
   is empirical (2.4). We have no measurements.
-- **Frontier-scale inference and training proofs.** Others have built far more here (FlashProve,
-  SASH, zkLLM, DeepProve, and Peigné et al.'s design). Our training proof (dsig-v2
+- **Frontier-scale inference and training proofs.** These are built or designed elsewhere
+  (FlashProve, SASH, zkLLM, DeepProve; Peigné et al.'s design). Our training proof (dsig-v2
   `chained_training`, K SGD steps on rank-1 adapters, zero knowledge argued rather than
   machine-checked) is research-scale.
 
@@ -533,22 +556,22 @@ envelope *means*, and shows that the pieces compose.
 ### 4.2 The construction
 
 - **Lean** ([`lean/Aikwua/Envelope.lean`](lean/Aikwua/Envelope.lean)). `Within p ss` is stated over
-  windows of the sample list (`List.IsInfix`) and does not mention any automaton. `envDfa p` is an
-  11-state `FinDfa` over bytes. **`envDfa_accepts_iff`**: the automaton accepts `encode ss` followed
+  windows of the sample list (`List.IsInfix`) and does not mention any automaton. `envDfa p` is a
+  `FinDfa` over bytes with `2 (maxRun + 1) + 1` states (11 for the demonstration's parameters). **`envDfa_accepts_iff`**: the automaton accepts `encode ss` followed
   by any number of zero bytes exactly when `Within p ss`. The proof goes through the run length of
   high samples: a window lemma for lists of flags, an exact characterisation of the automaton's run
   on structured states, and the numbering of states. It holds for all parameters.
 - **Lean** ([`lean/Aikwua/EnvelopeDescriptor.lean`](lean/Aikwua/EnvelopeDescriptor.lean)).
   `envDescriptor 8` is dsig-v2's DFA routing descriptor for `envDfa demoParams` over 256 symbols.
   - **`envDescriptor_sound`** composes dsig's `compileDfaRoutingDescriptor_sound_and_complete` with
-    `envDfa_accepts_iff`. A satisfying assignment whose public symbols are `encode ss ++ zeros` means
-    `Within demoParams ss`.
+    `envDfa_accepts_iff`. A satisfying assignment whose public symbols are `encode ss` followed by
+    the zeros that fill the 256 rows means `Within demoParams ss`.
   - `envDescriptor_complete` is the converse for the honest witness.
   - `decide` examples show both sides inhabited: one batch with runs of four high samples is inside,
     and batches with a run of five or a power of 201 are outside.
 
-  All three theorems depend on `propext`, `Classical.choice` and `Quot.sound` only
-  ([`lean/Axioms.lean`](lean/Axioms.lean)).
+  All three theorems depend on `propext`, `Classical.choice` and `Quot.sound` only: that is what
+  `lake env lean Axioms.lean` ([`lean/Axioms.lean`](lean/Axioms.lean)) printed at `27d6ae8`.
 - **Artifact.** `lake exe aikwua-emit envelope 8 OUT` writes the descriptor's canonical dCBOR
   (20,468 bytes) and prints its pin. The Rust side loads it under that pin
   ([`crates/aikwua-telemetry/artifacts/`](crates/aikwua-telemetry/artifacts/)).
@@ -575,7 +598,7 @@ these links:
 
 | Link | Status |
 |---|---|
-| `Sat` of the envelope descriptor on `encode ss ++ zeros` ⇒ `Within demoParams ss` | **proved here** (`envDescriptor_sound`) |
+| `Sat` of the envelope descriptor on `encode ss` and the zeros that fill its 256 rows ⇒ `Within demoParams ss` | **proved here** (`envDescriptor_sound`) |
 | `Sat` of the P-256 descriptor ⇒ the signature the witness carries verifies for the committed digest under the key | proved upstream (`p256Ecdsa_sound` as restated in dsig-v2 `8c02703`; the earlier form, "some signature verifies", holds of every digest and says nothing); that a valid key has order `n` is not proved there |
 | `Sat` of the XOR-AND circuit ⇒ the SHA-256 compression | proved upstream (`sha256_xorand_sound`); its two sumchecks are not yet proved |
 | deferred public columns (symbols, key, digest) equal the wired table bits | tested upstream and here |
@@ -607,14 +630,15 @@ for a build box):
   - an automaton word other than the signed body;
   - non-zero bytes in the automaton's padding.
 
-  The verifier also refuses a statement with the wrong sample count or an off-curve key. We
-  checked by hand that deleting the SHA-256 input copies, or the automaton's copy from the body,
-  makes exactly the corresponding test fail.
+  The verifier also refuses a statement with the wrong sample count or an off-curve key. Deleting
+  the SHA-256 input copies, or the automaton's copy from the body, makes exactly the corresponding
+  test fail. We checked this by hand, and the mutations are recorded in the message of commit
+  `70877c2`. The repository does not run them.
 - Proofs end to end:
   - An honest batch proves and verifies.
-  - A batch with a run of five high intervals, or one power over the cap, has no honest proof. A
-    proof of its table is refused by the envelope check and accepted by a verifier that drops only
-    that check.
+  - A batch with a run of five high intervals has no honest proof. A proof of its table is
+    refused by the envelope check and accepted by a verifier that drops only that check.
+  - A batch with one power over the cap is refused by the envelope check.
   - A signature over another batch, another meter's signature, and a compliant automaton word
     beside a violating signed batch are refused by the wiring.
   - A proof does not verify for another epoch.

@@ -238,8 +238,7 @@ Sources:
 - Technical report (PDF, 3.18 MB, resolves): https://www.anthropic.com/document/flashprove-technical-report
   (**not read for this note**).
 
-The repo exists publicly and is attributed to the Frontier Red Team, so both points in the brief
-are confirmed.
+The repository is public and the release is attributed to the Frontier Red Team.
 
 1. Verifies that "the committed model produces these output tokens when evaluated" (blog). More
    precisely, the claim is about an *integer model* (quantized, fixed-point) under greedy decoding.
@@ -334,7 +333,7 @@ https://www.aisafety.sg/research/network-certifiers-for-inference-verification
    without revealing the model weights". The repo's `docs/statement.md` lists binding edges and
    `--unsound-skip-<name>` flags (residual-stream, layer-boundary, kv-boundary, argmax, embedding).
    A run with a skip "is a control, never a result".
-   - The brief asked for a "Stwo-based" prototype. The repo itself says only "Circle STARK library".
+   - It is sometimes described as Stwo-based. The repo itself says only "Circle STARK library".
      A search snippet from a third-party page (inferenceproofs.ai) mentions "stwo" and a
      conjectured assumption, but that page was not opened. Treat "Stwo" as likely, not confirmed.
 2. Treaty use (blog): one side asks for proofs of "a random sample of the datacenter's
@@ -421,7 +420,7 @@ Reuter, Rinberg, Marks, Garriga-Alonso, Warr. v1 25 Nov 2025. Code: github.com/a
   network for which adversarially chosen approximation-magnitude errors in individual layer
   computations suffice to steer the final output arbitrarily (within a prescribed bounded range)"
   (abstract). The search snippet of Theorem 1 is titled "Universal steering under layerwise
-  δ-checks". This is the published result the brief asked about. It concerns *layerwise* δ-checks;
+  δ-checks". It concerns *layerwise* δ-checks;
   how it applies to a given scheme depends on that scheme's checks.
 - **Hush-Up**, arXiv:2611.01097, Shi et al. A malicious worker in distributed inference calibrates
   "an empirical bound of benign hardware errors" and optimizes a perturbation within it to force
@@ -521,7 +520,9 @@ title. https://arxiv.org/abs/2607.28884
   clients hold and later check for inclusion. An AI-usage log needs an analogue: a receipt held by a
   party other than the logger, a network tap (SASH certifier, 2.7; Petrie interlock, 2.8), or a
   signer the agent cannot bypass (Tracekit, below). Tracekit says the same thing directly: "a signer
-  can sign only what reaches it".
+  can sign only what reaches it" (arXiv:2609.35659 v1, §1). Agent Flight Recorder lists completeness
+  as "an explicit non-goal": the recorder "guarantees integrity of recorded events, not that all events
+  reach the recorder" (arXiv:2609.01931).
 
 ### 4.2 Agent logging systems (2026, abstracts)
 

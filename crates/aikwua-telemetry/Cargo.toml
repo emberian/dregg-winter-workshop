@@ -1,6 +1,6 @@
 [package]
 name = "aikwua-telemetry"
-description = "A proof that a meter-signed telemetry batch satisfied an envelope, on panzk's spine: SHA-256, P-256 ECDSA and a Lean-compiled automaton over one committed table (sound, not yet zero-knowledge)"
+description = "A proof that a meter-signed telemetry batch satisfied an envelope, on panzk's spine: SHA-256, P-256 ECDSA and a Lean-compiled automaton over one committed table (not zero-knowledge)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
