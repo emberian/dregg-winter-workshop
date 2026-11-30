@@ -1,0 +1,27 @@
+[package]
+name = "witness-enc"
+version = "0.1.0"
+edition = "2021"
+description = "Witness encryption to Boolean quadratic systems (Praxis, ePrint 2026/2971) on BN254, with SHA-256, Merkle-path and telemetry-envelope relations"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+ark-bn254 = "0.5"
+ark-ec = { version = "0.5", features = ["parallel"] }
+ark-ff = { version = "0.5", features = ["parallel", "asm"] }
+ark-poly = { version = "0.5", features = ["parallel"] }
+ark-serialize = "0.5"
+ark-std = { version = "0.5", features = ["parallel"] }
+rand = "0.8"
+rand_chacha = "0.3"
+rayon = "1.10"
+sha2 = "0.10"
+sha3 = "0.10"
+anyhow = "1"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+
+[profile.test]
+opt-level = 2
