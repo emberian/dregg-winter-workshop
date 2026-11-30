@@ -281,12 +281,13 @@ impl VoleHash {
         let x0_bits = lhat - FIELD_BITS * rows;
         assert!(x0_bits.is_multiple_of(FIELD_BITS), "x0 is whole 320-bit blocks");
         let blocks = x0_bits / FIELD_BITS;
+        assert!(blocks >= 1, "x0 holds at least the Quicksilver mask block");
         let mut ro = Ro::new(b"panzk-voleith/volehash");
         ro.absorb(chall1);
         let mut buf = vec![0u8; 40 * blocks * rows];
         ro.squeeze(&mut buf);
         let all = crate::field::from_bytes_many(&buf);
-        let alpha = all.chunks_exact(blocks.max(1)).take(rows).map(<[Gf]>::to_vec).collect();
+        let alpha = all.chunks_exact(blocks).map(<[Gf]>::to_vec).collect();
         Self { alpha, blocks }
     }
 
@@ -300,7 +301,7 @@ impl VoleHash {
         let x1 = FIELD_WORDS * self.blocks;
         let mut out = Vec::with_capacity(FIELD_WORDS * self.rows());
         for (j, a) in self.alpha.iter().enumerate() {
-            let h = if self.blocks == 0 { Gf::ZERO } else { dot(a, &y) };
+            let h = dot(a, &y);
             for (k, c) in h.0.iter().enumerate() {
                 out.push(c.0 ^ x[x1 + FIELD_WORDS * j + k]);
             }

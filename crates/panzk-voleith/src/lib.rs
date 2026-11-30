@@ -72,6 +72,9 @@ use vole::{Com, Seed, SeedLen, VoleHash, words};
 
 /// The largest grinding parameter [`Params`] accepts.
 pub const MAX_GRIND: u32 = 16;
+/// The most trees [`Params`] accepts: tree indices fit in the 8 low bits of the PRG tweak, so a
+/// GGM node's tweak `tree ^ (node << 8)` (`node >= 1`) never equals a leaf expansion's `tree`.
+pub const MAX_TREES: usize = 256;
 
 /// The soundness level a parameter set is built for: every challenge round's error is at most
 /// `2^-rbr_bits()`.
@@ -169,6 +172,7 @@ impl Params {
     pub fn check(&self) -> Result<(), VoleError> {
         let b = self.level.rbr_bits();
         let ok = !self.k.is_empty()
+            && self.tau() <= MAX_TREES
             && self.k.iter().all(|&k| (1..=16).contains(&k))
             && self.n_delta() <= FIELD_BITS
             && self.w_grind <= MAX_GRIND
@@ -817,13 +821,103 @@ fn finish(msg1: &Msg1, st: &ProverState<'_>, params: &Params) -> Result<(Msg2, M
     let msg3 = st.respond2(&c2);
     let t3 = t.elapsed();
     let t = std::time::Instant::now();
+    let (ctr, openings) = grind_and_open(&c2, &msg3, st, params)?;
+    Ok((msg2, msg3, ctr, openings, [t2, t3, t.elapsed()]))
+}
+
+/// Round 4 under Fiat-Shamir: the grinding counter and the openings.
+fn grind_and_open(c2: &Digest, msg3: &Msg3, st: &ProverState<'_>, params: &Params) -> Result<(u32, Vec<Opening>), VoleError> {
     // With w_grind <= 16 a counter passes with probability 2^-16 per try, so 2^32 tries all
     // fail with probability below e^-65536; that event is reported, not a panic.
-    let pre = chall3_prefix(&c2, &msg3);
+    let pre = chall3_prefix(c2, msg3);
     let ctr = (0u32..=u32::MAX).find(|&ctr| grinding_ok(params, &chall3_at(&pre, ctr))).ok_or(VoleError::Grinding)?;
     let (hidden, _) = decode_delta(params, &chall3_at(&pre, ctr));
-    let openings = st.open(&hidden);
-    Ok((msg2, msg3, ctr, openings, [t2, t3, t.elapsed()]))
+    Ok((ctr, st.open(&hidden)))
+}
+
+/// Claims whose forms or values depend on a challenge drawn after the witness is committed.
+pub type LateClaims = Vec<(Lin, bool)>;
+
+/// The link challenge: drawn after `Msg2` (whose `d` fixes the committed wires) and after an
+/// external commitment `ext`, the other proof's, so that neither proof's witness can depend on it.
+fn chall_link(chall1: &Digest, msg2: &Msg2, ext: &[u8]) -> Digest {
+    let mut ro = Ro::new(b"panzk-voleith/link");
+    ro.absorb(chall1).absorb_words(&msg2.u_hash).absorb(&msg2.h_v).absorb_words(&msg2.d);
+    ro.absorb(&(ext.len() as u64).to_le_bytes()).absorb(ext);
+    ro.digest()
+}
+
+/// `chall2` of a linked proof: the link challenge and the late claims it determined.
+fn chall2_linked(link: &Digest, late: &[(Lin, bool)]) -> Digest {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&(late.len() as u32).to_le_bytes());
+    for (l, b) in late {
+        buf.extend_from_slice(&(l.c as u32).to_le_bytes());
+        buf.extend_from_slice(&(l.ws.len() as u32).to_le_bytes());
+        l.ws.iter().for_each(|w| buf.extend_from_slice(&w.to_le_bytes()));
+        buf.extend_from_slice(&(*b as u32).to_le_bytes());
+    }
+    let mut ro = Ro::new(b"panzk-voleith/chall2-linked");
+    ro.absorb(link).absorb(&buf);
+    ro.digest()
+}
+
+/// A linked proof (the VOLE side of a MAC link between two proof systems): after `d` commits the
+/// wires, the external commitment `ext` is absorbed and the link challenge drawn; `late` maps it
+/// to claims (for the MAC link, `m = sum a_j X_j + b` bit by bit), which are batched into the
+/// Quicksilver check with the instance's own claims and absorbed into `chall2`. Returns the proof
+/// and the late claims. The wires `w` must satisfy the instance and the late claims.
+///
+/// Soundness of a late claim rests on its challenge being drawn after the witness is fixed: `d`
+/// binds the committed wires before `chall_link`, and `Delta` stays hidden until `chall3`.
+pub fn prove_linked(
+    inst: Instance<'_>,
+    params: &Params,
+    w: Vec<bool>,
+    seed: [u8; 32],
+    ext: &[u8],
+    late: impl FnOnce(&Digest) -> LateClaims,
+) -> Result<(Proof, LateClaims), VoleError> {
+    let (msg1, mut st) = commit(inst, params, w, seed, Masking::Full)?;
+    let c1 = chall1(&st.shape, &msg1);
+    let msg2 = st.respond1(&c1);
+    let cl = chall_link(&c1, &msg2, ext);
+    let extra = late(&cl);
+    let wires = st.inst.circuit.wires();
+    if extra.iter().any(|(l, _)| l.ws.iter().any(|&i| i as usize >= wires)) {
+        return Err(VoleError::Claim);
+    }
+    if !extra.iter().all(|(l, b)| l.eval(&st.w) == *b) {
+        return Err(VoleError::Witness);
+    }
+    st.inst.claims.extend(extra.iter().cloned());
+    let c2 = chall2_linked(&cl, &extra);
+    let msg3 = st.respond2(&c2);
+    let (ctr, openings) = grind_and_open(&c2, &msg3, &st, params)?;
+    Ok((Proof { msg1, msg2, msg3, ctr, openings }, extra))
+}
+
+/// The link challenge a linked proof was made under, from which the verifier computes the late
+/// claims it expects.
+pub fn link_challenge(inst: &Instance<'_>, params: &Params, proof: &Proof, ext: &[u8]) -> Result<Digest, VoleError> {
+    let shape = Shape::new(inst, params)?;
+    Ok(chall_link(&chall1(&shape, &proof.msg1), &proof.msg2, ext))
+}
+
+/// Verify a linked proof against `ext` and the late claims the caller computed from
+/// [`link_challenge`]: a caller that takes the late claims from the prover instead has no link.
+pub fn verify_linked(inst: &Instance<'_>, params: &Params, proof: &Proof, ext: &[u8], late: &[(Lin, bool)]) -> Result<(), VoleError> {
+    let shape = Shape::new(inst, params)?;
+    let c1 = chall1(&shape, &proof.msg1);
+    let cl = chall_link(&c1, &proof.msg2, ext);
+    let c2 = chall2_linked(&cl, late);
+    let c3 = chall3(&c2, &proof.msg3, proof.ctr);
+    if !grinding_ok(params, &c3) {
+        return Err(VoleError::Grinding);
+    }
+    let mut all = inst.clone();
+    all.claims.extend(late.iter().cloned());
+    verify_core(&all, params, &proof.msg1, &proof.msg2, &proof.msg3, &proof.openings, &c1, &c2, &c3, Masking::Full)
 }
 
 pub fn verify(inst: &Instance<'_>, params: &Params, proof: &Proof) -> Result<(), VoleError> {

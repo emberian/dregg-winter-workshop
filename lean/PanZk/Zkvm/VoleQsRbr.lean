@@ -30,8 +30,11 @@ order hypothesis.
 * The QROM envelope itself (FAEST v3 Theorem 10.46, `[CDHZ25]`): from per-round errors to a
   bound on a quantum adversary's success. `B = 265` is chosen against `dsig-whir`'s instance of
   it (`eps <= 2^-264.35`).
+* `hemb` in `delta_round`: the `nΔ` bits of `Δ` embed injectively in `F`. Rust `from_words`
+  puts bit `c` at basis element `c < 320`, which is injective; there is no Lean model of
+  `E = GF(2^320)` here to prove it on.
 * `huniv` in `kos_round`: the consistency hash's family is `2^-(320 r)`-universal on nonzero
-  inputs. `vole::VoleHash` is `r` inner products with independent uniform keys over `E`; for a
+  inputs supported below `L` (the hashed window; the openings are supported there, `hsupp`). `vole::VoleHash` is `r` inner products with independent uniform keys over `E`; for a
   nonzero input each row is uniform (the one-coordinate argument of `batch_change_one`), not
   formalised here.
 * The link from `kos_line`'s line (`u` in `F`) to `voleqs_sha256`'s `hcorr` (`u` a bit vector):
@@ -206,7 +209,7 @@ variable {F : Type} [Lean.Grind.Field F] [Lean.Grind.IsCharP F 2] [DecidableEq F
 /-- For a failing constraint `j` and any values of the other coordinates of `χ`, at most
 `|F| / 2^B` values of `χ j` cancel the batched defect (`univ` lists the `2^fieldBits` elements
 of `F` once each). -/
-theorem chi_round (p : Params) (hp : p.ok = true) (univ : List F) (hnd : univ.Nodup)
+theorem chi_round (p : Params) (hp : p.ok = true) (univ : List F) (hnd : univ.Nodup) (_hall : ∀ x : F, x ∈ univ)
     (hcard : univ.length = 2 ^ p.fieldBits) (w : Nat → Bool) (ks : List Cons) (j : Nat) (hj : j < ks.length)
     (hfail : ks[j].defect w = true) (χ : Nat → F) :
     (univ.filter fun x => decide (bsum (upd χ j x) (fun k => bit (k.defect w)) 0 ks = 0)).length * 2 ^ p.B ≤
@@ -223,7 +226,7 @@ theorem chi_round (p : Params) (hp : p.ok = true) (univ : List F) (hnd : univ.No
 /-- **The second round for SHA-256.** If the block the commitment holds does not compress to
 the claimed digest, some constraint `j` fails, fixed before `χ`; for every value of the other
 coordinates of `χ`, at most `|F| / 2^B` values of `χ j` cancel the batched defect. -/
-theorem chi_round_sha256 (p : Params) (hp : p.ok = true) (univ : List F) (hnd : univ.Nodup)
+theorem chi_round_sha256 (p : Params) (hp : p.ok = true) (univ : List F) (hnd : univ.Nodup) (hall : ∀ x : F, x ∈ univ)
     (hcard : univ.length = 2 ^ p.fieldBits)
     (hin digest : Vector UInt32 8) (claims : List (Lin × Bool))
     (hclaims : ∀ (i : Nat) (_ : i < 8) (j : Nat) (hj : j < 32),
@@ -248,7 +251,7 @@ theorem chi_round_sha256 (p : Params) (hp : p.ok = true) (univ : List F) (hnd : 
       (fixed_bits shaCircuit_ordered hin q0 v0 w0 hfix hcorr 0 1 (by grind)))
   obtain ⟨k, hk, hkf⟩ := hfail
   obtain ⟨j, hj, rfl⟩ := List.getElem_of_mem hk
-  exact ⟨j, fun χ => chi_round p hp univ hnd hcard _ _ j hj hkf χ⟩
+  exact ⟨j, fun χ => chi_round p hp univ hnd hall hcard _ _ j hj hkf χ⟩
 
 end Chi
 
@@ -354,9 +357,10 @@ open Classical in
 key, and a `2^-(fieldBits · r)`-universal family of linear hashes indexed by `keys`, at most
 `|keys| / 2^B` keys are bad. -/
 theorem kos_round {K : Type} (p : Params) (hp : p.ok = true) (keys : List K) (H : K → (Nat → F) → Nat → F)
-    (huniv : ∀ x : Nat → F, x ≠ (fun _ => 0) →
+    (L : Nat)
+    (huniv : ∀ x : Nat → F, (∀ i, L ≤ i → x i = 0) → x ≠ (fun _ => 0) →
       (keys.filter fun α => decide (H α x = fun _ => 0)).length * 2 ^ (p.fieldBits * p.r) ≤ keys.length)
-    (S : List (F × (Nat → F))) (hS : S.length ≤ 2 ^ p.nΔ) :
+    (S : List (F × (Nat → F))) (hS : S.length ≤ 2 ^ p.nΔ) (hsupp : ∀ a ∈ S, ∀ i, L ≤ i → a.2 i = 0) :
     (keys.filter fun α => decide (Bad (H α) S)).length * 2 ^ p.B ≤ keys.length := by
   let T : List ((F × (Nat → F)) × (F × (Nat → F)) × (F × (Nat → F))) :=
     S.flatMap fun a => S.flatMap fun b => S.map fun c => (a, b, c)
@@ -391,13 +395,21 @@ theorem kos_round {K : Type} (p : Params) (hp : p.ok = true) (keys : List K) (H 
     exact ⟨(a, b, c), hmemT a ha b hb' c hc, by simp [P, hz, hH]⟩
   -- Each triple's predicate holds for at most `|keys| / 2^(fieldBits r)` keys.
   have h2 : ∀ t ∈ T, (keys.filter (P t)).length * 2 ^ (p.fieldBits * p.r) ≤ keys.length := by
-    intro t _
+    intro t ht
     by_cases hz : tri t.1 t.2.1 t.2.2 = fun _ => 0
     · have : keys.filter (P t) = [] := by
         simp only [List.filter_eq_nil_iff, P, hz]; intro _ _; simp
       simp [this]
-    · exact Nat.le_trans (Nat.mul_le_mul_right _ (filter_length_mono keys _ _ (fun α _ h => by
-        simp only [P, decide_eq_true_eq] at h; simp [h.2]))) (huniv _ hz)
+    · have hts : ∀ i, L ≤ i → tri t.1 t.2.1 t.2.2 i = 0 := by
+        intro i hi
+        obtain ⟨a, ha, b, hb, c, hc, rfl⟩ : ∃ a ∈ S, ∃ b ∈ S, ∃ c ∈ S, t = (a, b, c) := by
+          simp only [T, List.mem_flatMap, List.mem_map] at ht
+          obtain ⟨a, ha, b, hb, c, hc, e⟩ := ht
+          exact ⟨a, ha, b, hb, c, hc, e.symm⟩
+        simp only [tri, vadd, smul, hsupp a ha i hi, hsupp b hb i hi, hsupp c hc i hi]
+        grind
+      exact Nat.le_trans (Nat.mul_le_mul_right _ (filter_length_mono keys _ _ (fun α _ h => by
+        simp only [P, decide_eq_true_eq] at h; simp [h.2]))) (huniv _ hts hz)
   have hsum := sum_mul_le (fun t => (keys.filter (P t)).length) (2 ^ (p.fieldBits * p.r)) keys.length T h2
   have hbad : (keys.filter fun α => decide (Bad (H α) S)).length * 2 ^ (p.fieldBits * p.r) ≤
       2 ^ (3 * p.nΔ) * keys.length := by
