@@ -53,7 +53,7 @@ fn main() {
         shared.len()
     );
     let inst = Instance { circuit: sys.circuit(), fixed, claims };
-    for params in [Params::faest_128s(), Params::faest_128f()] {
+    for params in [Params::faest_128s(), Params::faest_128f(), Params::qrom_s(), Params::qrom_f()] {
         let shape = Shape::new(&inst, &params).unwrap();
         let t = Instant::now();
         let proof = prove(inst.clone(), &params, w.clone(), [9; 32]).unwrap();
@@ -66,7 +66,7 @@ fn main() {
             shape.ell,
             shape.constraints(&inst),
             t.elapsed(),
-            proof.byte_len(&shape)
+            proof.byte_len(&shape, &params)
         );
     }
 }
