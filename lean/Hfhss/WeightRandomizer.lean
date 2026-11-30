@@ -10,15 +10,22 @@ take that away from every miner.
 
 1. `randomizer_left_mul_bijection`: for invertible `W` (`W W' = W' W = 1`), `S ↦ W S` is a bijection of `r × r`
    matrices with inverse `T ↦ W' T`.
-2. `randomizer_preserves_units`: it maps invertible matrices onto invertible matrices, so it restricts to a bijection
-   of `GL_r`. With `S` uniform on `GL_r`, `W S` is uniform on `GL_r` for every invertible `W`: its distribution does
+2. `randomizer_preserves_units`: `S` is invertible iff `W S` is.
+3. `randomized_block_uniform_on_units`: given an enumeration `L` of all `r × r` matrices (each once) and the unit
+   predicate, for every predicate `P` the number of units `S` with `P (W S)` equals the number with `P S`
+   (`countP_comp_bijection`). With `S` uniform on `GL_r`, `W S` is uniform on `GL_r`: the mined block's distribution does
    not depend on `W`'s structure.
-3. `randomized_permutation_block_is_gatherable_no_more_often_than_random` (over `GF(3)`, `r = 2`, by enumeration of all
-   `81` matrices): with `W` the swap permutation, `W S` is a permutation matrix for exactly as many `S` as `S` itself
-   is (`2`), and the same holds restricted to invertible `S` (`2` of `48`). Without the randomizer, `W` itself is a
-   permutation (gatherable) with probability `1` (`tooth_unrandomized_permutation_is_gatherable`).
-4. `tooth_zero_block_not_rescued`: a zero block stays zero, `0 S = 0`, so the randomizer does not replace the rank
-   check on the opened block.
+4. `randomized_swap_block_uniform_gf3` instantiates 3 over `GF(3)`, `r = 2`, with `W` the swap permutation, an
+   enumeration proved complete and duplicate-free (`allM2_complete`, `allM2_nodup`) and the unit predicate by search
+   (`unitB_iff`). `randomized_permutation_block_is_gatherable_no_more_often_than_random` evaluates one predicate:
+   `swap · S` is a permutation matrix for `2` of the `48` units, as is `S`.
+5. Teeth: `tooth_unrandomized_permutation_is_gatherable` (without the randomizer the mined block is the permutation
+   itself, gatherable with probability `1`) and `tooth_zero_block_not_rescued` (`0 S = 0`, so the verifier's rank check
+   on the opened block stays).
+
+The Rust side multiplies each column tile `W_{l,j}` on the right by `S_{t,j}`, i.e. `W_{l,j} S_{t,j}`, the product these
+theorems are about (`mul2_eq_mat_mul` ties the enumerated product to `Mat` multiplication). Recovery of `A W` from
+`A W S` is tested in Rust (`randomizer_round_trip`), not stated here.
 
 This is a statement about the distribution of the mined block, not a circuit lower bound: a miner of a structured
 invertible `W` faces exactly the same block distribution as a miner of a uniformly random invertible block. The step
@@ -66,6 +73,37 @@ theorem randomizer_preserves_units [Semiring R] {r : Nat} (W W' : Mat R r r) (h 
       rw [this, mat_mul_assoc, ← mat_mul_assoc (W * S) T' W, ht.1, mat_one_mul, h.2]
     · rw [mat_mul_assoc, ht.2]
 
+/-- **Counting under a bijection**: if `g` inverts `f` on both sides and `L` lists every element of `α` exactly once,
+    every predicate is satisfied by as many `f x` as `x`. -/
+theorem countP_comp_bijection {α : Type u} (f g : α → α) (hgf : ∀ x, g (f x) = x) (hfg : ∀ y, f (g y) = y)
+    (L : List α) (hnd : L.Nodup) (hall : ∀ x, x ∈ L) (P : α → Bool) :
+    L.countP (fun x => P (f x)) = L.countP P := by
+  have hnd' : (L.map f).Nodup :=
+    List.Pairwise.map f (fun a b hab h => hab (by rw [← hgf a, ← hgf b, h])) hnd
+  have hperm : (L.map f).Perm L :=
+    (List.perm_ext_iff_of_nodup hnd' hnd).mpr (fun a => ⟨fun _ => hall a, fun _ => List.mem_map.mpr ⟨g a, hall _, hfg a⟩⟩)
+  have h := List.Perm.countP_eq P hperm
+  rw [List.countP_map] at h
+  exact h
+
+/-- **Uniformity of the randomized block on `GL_r`**: let `L` enumerate all `r x r` matrices once each and let `U` be the
+    unit predicate. For invertible `W` and every predicate `P`, the number of units `S` with `P (W S)` equals the number
+    of units `S` with `P S`. With `S` uniform on `GL_r`, `W S` is therefore uniform on `GL_r`: whatever `W`'s structure,
+    the mined block is distributed exactly like `S`. -/
+theorem randomized_block_uniform_on_units [Semiring R] {r : Nat} (W W' : Mat R r r) (h : IsInverse W W')
+    (L : List (Mat R r r)) (hnd : L.Nodup) (hall : ∀ S, S ∈ L)
+    (U : Mat R r r → Bool) (hU : ∀ S, U S = true ↔ ∃ S', IsInverse S S') (P : Mat R r r → Bool) :
+    L.countP (fun S => U S && P (W * S)) = L.countP (fun S => U S && P S) := by
+  have hUW : ∀ S, U (W * S) = U S := fun S => by
+    apply Bool.eq_iff_iff.mpr
+    rw [hU, hU]
+    exact (randomizer_preserves_units W W' h S).symm
+  have hb := randomizer_left_mul_bijection W W' h
+  have := countP_comp_bijection (fun S => W * S) (fun T => W' * T) (fun S => hb.1 S) (fun T => hb.2 T) L hnd hall
+    (fun T => U T && P T)
+  simp only [hUW] at this
+  exact this
+
 /-! ## A concrete instance over `GF(3)`, `r = 2`, by enumeration -/
 
 abbrev M2 := Mat (Fin 3) 2 2
@@ -111,6 +149,62 @@ theorem mul2_eq_mat_mul (A B : M2) : mul2 A B = A * B := by
   rcases i with ⟨_ | _ | i, hi⟩ <;> rcases j with ⟨_ | _ | j, hj⟩ <;>
     first | (exfalso; omega) | (simp only [mul2, mk, ent, ringSum]; try rw [Semiring.add_zero])
 
+def m2eqb (A B : M2) : Bool :=
+  ent A 0 0 (by decide) (by decide) == ent B 0 0 (by decide) (by decide) &&
+  ent A 0 1 (by decide) (by decide) == ent B 0 1 (by decide) (by decide) &&
+  ent A 1 0 (by decide) (by decide) == ent B 1 0 (by decide) (by decide) &&
+  ent A 1 1 (by decide) (by decide) == ent B 1 1 (by decide) (by decide)
+
+theorem m2_eq_of (A B : M2) (h : m2eqb A B = true) : A = B := by
+  simp only [m2eqb, Bool.and_eq_true, beq_iff_eq, ent] at h
+  obtain ⟨⟨⟨h00, h01⟩, h10⟩, h11⟩ := h
+  funext i j
+  rcases i with ⟨_ | _ | i, hi⟩ <;> rcases j with ⟨_ | _ | j, hj⟩ <;> first | (exfalso; omega) | assumption
+
+instance : DecidableEq M2 := fun A B =>
+  if h : m2eqb A B = true then isTrue (m2_eq_of A B h) else isFalse (fun e => h (by subst e; simp [m2eqb]))
+
+theorem m2_eta (S : M2) : S = mk (ent S 0 0 (by decide) (by decide)) (ent S 0 1 (by decide) (by decide))
+    (ent S 1 0 (by decide) (by decide)) (ent S 1 1 (by decide) (by decide)) := by
+  funext i j
+  rcases i with ⟨_ | _ | i, hi⟩ <;> rcases j with ⟨_ | _ | j, hj⟩ <;> first | (exfalso; omega) | rfl
+
+theorem allM2_complete : ∀ S, S ∈ allM2 := by
+  have h : ∀ a b c d : Fin 3, mk a b c d ∈ allM2 := by decide +kernel
+  intro S
+  rw [m2_eta S]
+  exact h _ _ _ _
+
+theorem allM2_nodup : allM2.Nodup := by decide +kernel
+
+def one2 : M2 := matOne 2
+
+/-- The unit predicate, by search: `S` has a two-sided inverse among all matrices. -/
+def unitB (S : M2) : Bool := allM2.any fun S' => m2eqb (mul2 S S') one2 && m2eqb (mul2 S' S) one2
+
+theorem unitB_iff (S : M2) : unitB S = true ↔ ∃ S', IsInverse S S' := by
+  constructor
+  · intro h
+    obtain ⟨S', _, h'⟩ := List.any_eq_true.mp h
+    simp only [Bool.and_eq_true] at h'
+    refine ⟨S', ?_, ?_⟩
+    · rw [← mul2_eq_mat_mul]; exact m2_eq_of _ _ h'.1
+    · rw [← mul2_eq_mat_mul]; exact m2_eq_of _ _ h'.2
+  · rintro ⟨S', h1, h2⟩
+    apply List.any_eq_true.mpr
+    refine ⟨S', allM2_complete S', ?_⟩
+    rw [mul2_eq_mat_mul, mul2_eq_mat_mul, h1, h2]
+    simp [m2eqb, one2]
+
+theorem swap_inverse : IsInverse swapW swapW := by
+  refine ⟨?_, ?_⟩ <;> (rw [← mul2_eq_mat_mul]; exact m2_eq_of _ _ (by decide +kernel))
+
+/-- **Instance**: over `GF(3)`, `r = 2`, with `W` the swap permutation, `W S` for uniform `S ∈ GL_2(GF(3))` is uniform on
+    `GL_2(GF(3))`: for every predicate `P`, as many units `S` have `P (W S)` as have `P S`. -/
+theorem randomized_swap_block_uniform_gf3 (P : M2 → Bool) :
+    allM2.countP (fun S => unitB S && P (swapW * S)) = allM2.countP (fun S => unitB S && P S) :=
+  randomized_block_uniform_on_units swapW swapW swap_inverse allM2 allM2_nodup allM2_complete unitB unitB_iff P
+
 /-- **`GF(3)`, `r = 2`**: `swap · S` is a permutation matrix for exactly as many `S` as `S` itself (`2` of `81`), and
     for exactly as many invertible `S` (`2` of the `48` units). The randomized structured block is gatherable no more
     often than a uniformly random block. -/
@@ -119,7 +213,9 @@ theorem randomized_permutation_block_is_gatherable_no_more_often_than_random :
     (allM2.filter fun S => isPerm (mul2 swapW S)).length = (allM2.filter isPerm).length ∧
     (allM2.filter isPerm).length = 2 ∧
     (allM2.filter isUnit).length = 48 ∧
-    (allM2.filter fun S => isUnit S && isPerm (mul2 swapW S)).length = (allM2.filter fun S => isUnit S && isPerm S).length := by
+    (allM2.filter fun S => isUnit S && isPerm (mul2 swapW S)).length = (allM2.filter fun S => isUnit S && isPerm S).length ∧
+    (allM2.filter fun S => isUnit S && isPerm S).length = 2 ∧
+    (allM2.filter unitB).length = 48 := by
   decide +kernel
 
 /-- **#tooth**: without the randomizer the mined block is `W` itself, a permutation, so a miner gathers instead of

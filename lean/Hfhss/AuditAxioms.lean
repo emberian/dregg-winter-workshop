@@ -871,3 +871,29 @@ and zero custom `axiom` declarations.
 /-- info: 'Hfhss.DarkPouw.WeightRandomizer.tooth_zero_block_not_rescued' depends on axioms: [Quot.sound] -/
 #guard_msgs in
 #print axioms Hfhss.DarkPouw.WeightRandomizer.tooth_zero_block_not_rescued
+
+-- WeightRandomizer: uniformity of W S on GL_r (general and the GF(3) instance)
+
+/-- info: 'Hfhss.DarkPouw.WeightRandomizer.countP_comp_bijection' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.WeightRandomizer.countP_comp_bijection
+
+/-- info: 'Hfhss.DarkPouw.WeightRandomizer.randomized_block_uniform_on_units' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.WeightRandomizer.randomized_block_uniform_on_units
+
+/-- info: 'Hfhss.DarkPouw.WeightRandomizer.randomized_swap_block_uniform_gf3' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.WeightRandomizer.randomized_swap_block_uniform_gf3
+
+/-- info: 'Hfhss.DarkPouw.WeightRandomizer.allM2_complete' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.WeightRandomizer.allM2_complete
+
+/-- info: 'Hfhss.DarkPouw.WeightRandomizer.unitB_iff' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.WeightRandomizer.unitB_iff
