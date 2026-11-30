@@ -680,7 +680,7 @@ fn eval_x(layout: &Layout, tab: &Tables, eq_r: &[BinExt], instances: usize) -> V
     // A member `(p, chain)` contributes `eq_hi[p] * (eq_r[p] + [chain] eq_r[instances + p - 1])`;
     // both products depend on `p` only, so they are formed once per permutation, not per family.
     let own: Vec<BinExt> = (0..instances).map(|p| tab.eq_hi[p] * eq_r[p]).collect();
-    let prev: Vec<BinExt> = (0..instances).map(|p| if p > 0 { tab.eq_hi[p] * eq_r[instances + p - 1] } else { BinExt::ZERO }).collect();
+    let prev: Vec<BinExt> = (0..instances).map(|p| tab.eq_hi[p] * eq_r[instances + p - 1]).collect();
     let mut out: Vec<BinExt> = layout
         .lane_families
         .iter()
@@ -705,7 +705,6 @@ fn eval_x(layout: &Layout, tab: &Tables, eq_r: &[BinExt], instances: usize) -> V
     out
 }
 
-/// `Y_g(lo)` for every family, family-major (`y[g * 2048 + lo]`).
 /// `sum_g gammas[g] Y_g` without forming the `Y_g`: a lane family's `Y_g` is `eq_lo` on the
 /// bytes of its lanes (the union of its lane masks), a digest family's is `eq_lo6` on its lane.
 fn y_weight(layout: &Layout, tab: &Tables, gammas: &[BinExt]) -> Vec<BinExt> {
@@ -739,7 +738,7 @@ fn y_weight(layout: &Layout, tab: &Tables, gammas: &[BinExt]) -> Vec<BinExt> {
     }
     weight
 }
-/// The `Y_g` themselves (the reference [`y_weight`] is tested against).
+/// `Y_g(lo)` for every family (the reference [`y_weight`] is tested against).
 #[cfg(test)]
 fn dense_y(layout: &Layout, tab: &Tables) -> Vec<Vec<BinExt>> {
     let rows = 1 << ROW_VARS;
@@ -1284,6 +1283,24 @@ mod tests {
         }
         assert_eq!(y_weight(&layout, &tab, &gammas), want);
         assert!(layout.lane_families.iter().any(|f| f.lanes.len() > 1));
+    }
+
+    /// `eval_x` at `r` is the multilinear extension of `dense_x` at `r`, on the 32-signature layout.
+    #[test]
+    fn eval_x_is_dense_x_at_the_point() {
+        let calls = many_xmss_calls(32);
+        let instances = total_permutations(&calls).next_power_of_two();
+        let n_hi = instances.trailing_zeros() as usize + 1;
+        let s: Vec<BinExt> = (0..ROW_VARS + n_hi).map(|i| BinExt::basis(3 * i + 2) + BinExt::ONE).collect();
+        let tab = Tables::new(&s, false);
+        let (layout, _) = analyze(wots_merkle_relation(), &calls, instances, None).unwrap();
+        let r: Vec<BinExt> = (0..n_hi).map(|i| BinExt::basis(2 * i + 7) + BinExt::Y).collect();
+        let eq_r = eq_table(&r);
+        let x = dense_x(&layout, &tab, instances);
+        let g_count = layout.families();
+        let want: Vec<BinExt> = (0..g_count).map(|g| (0..2 * instances).fold(BinExt::ZERO, |a, hi| a ^ (eq_r[hi] * x[hi * g_count + g]))).collect();
+        assert_eq!(eval_x(&layout, &tab, &eq_r, instances), want);
+        assert!(layout.lane_families.iter().any(|f| f.members.iter().any(|m| m.1)));
     }
 
     #[test]
