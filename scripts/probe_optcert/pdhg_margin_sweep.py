@@ -24,6 +24,15 @@ def run(seed):
         if rb.status != 0:
             raise RuntimeError(f'base LP at margin {margin}: {rb.message}')
         yw = np.concatenate([rb.eqlin.marginals, -rb.ineqlin.marginals])
+        # the tightened stepped LP: is it feasible, and how far is its optimum above the true one?
+        # if it is more than 0.5% above, only iterates that leave the tightened set can certify
+        At, qt, ct, lot, hit_, _ = P.build_lp_ptdf(net, sd, sg, margin)
+        rt = linprog(ct, A_eq=At[:1], b_eq=qt[:1], A_ub=-At[1:], b_ub=-qt[1:], bounds=list(zip(lot, hit_)), method='highs')
+        if rt.status == 2:
+            out[f'm{margin}'] = 'step infeasible'; continue
+        if rt.status != 0:
+            raise RuntimeError(f'stepped LP at margin {margin}: {rt.message}')
+        out[f'm{margin}/opt_ratio'] = rt.fun / os_
         A, q, c, lo, hi, neq = P.build_lp_ptdf(net, sd, sg, margin)
         # the certificate bounds the TRUE problem: any y >= 0 is a valid dual for the margin-0 LP,
         # whose right-hand side differs only in the line rows
@@ -33,7 +42,7 @@ def run(seed):
             y0 = yw if start == 'warm' else np.zeros_like(q)
             for bits in (16, None):
                 best = None
-                for w in (1.0, 3.0, 10.0, 30.0, 100.0):
+                for w in WEIGHTS:
                     for restart in (0, 1):
                         def mon(t, x, y):
                             g2, over, ok = P.certify(net, sd, sg, x, None, os_)
@@ -45,11 +54,12 @@ def run(seed):
                 out[f'm{margin}/{start}/b{bits}'] = best
     print(json.dumps(out), flush=True)
 
-MARGINS = (0.01, 0.03, 0.05, 0.1)
+import os
+MARGINS = tuple(float(v) for v in os.environ.get('PROBE_MARGINS', '0.001,0.002,0.003,0.005,0.01').split(','))
+WEIGHTS = tuple(float(v) for v in os.environ.get('PROBE_WEIGHTS', '1,3,10,30,100').split(','))
 
 if __name__ == '__main__':
     if len(sys.argv) > 3:
         P.SIZE = P.SIZES[sys.argv[3]]
-        MARGINS = (0.01,)
     for s in range(int(sys.argv[1]), int(sys.argv[2])):
         run(s)
