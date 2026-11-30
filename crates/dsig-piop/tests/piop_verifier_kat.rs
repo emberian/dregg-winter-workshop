@@ -117,12 +117,13 @@ fn cases(name: &str, cbor: &[u8], w: &Witness, deferred: &[(usize, usize)], tamp
     emit(format!("{name}/long"), [bytes.clone(), vec![0]].concat());
 }
 
-/// A proof for `deferred` checked against another deferred list (`verify_deferring` rejects a
-/// list that is not strictly increasing or names a column that is not public).
-fn bad_deferred(name: &str, cbor: &[u8], w: &Witness, deferred: &[(usize, usize)], out: &mut String) {
+/// A proof made with the deferred list `proved` checked against another list `deferred`
+/// (`verify_deferring` rejects a list that is not strictly increasing or names a column that is
+/// not public; a valid list other than the prover's binds another statement).
+fn other_deferred(name: &str, cbor: &[u8], w: &Witness, proved: &[(usize, usize)], deferred: &[(usize, usize)], out: &mut String) {
     let desc = w.descriptor();
     let mut oracle = IdealOracle::new();
-    let (proof, _) = prove_deferring(w, &[], &mut oracle, &mut Transcript::new(PROTOCOL)).expect("witness complete");
+    let (proof, _) = prove_deferring(w, proved, &mut oracle, &mut Transcript::new(PROTOCOL)).expect("witness complete");
     let b = proof.into_bytes();
     let r = verify_deferring(&w.public_inputs(), deferred, &Proof::from_bytes(b.clone()), &mut Transcript::new(PROTOCOL));
     writeln!(out, "case {name} {} {} {} {} {} {}", hex(PROTOCOL), hex(cbor), publics(w, &[]), deferred_str(deferred), hex(&b), verdict(desc, r)).unwrap();
@@ -141,8 +142,9 @@ fn kat() -> String {
     // Deferred public columns: their values are sent and come back as claims.
     let box_w = box_witness(&box_desc, &BOX_EDGES, &[0, 4, 9]);
     cases("box_deferred", KRIPKE_BOX_CBOR, &box_w, &[(0, 1), (0, 4)], true, &mut out);
-    bad_deferred("box_deferred_order", KRIPKE_BOX_CBOR, &box_w, &[(0, 4), (0, 1)], &mut out);
-    bad_deferred("box_deferred_committed", KRIPKE_BOX_CBOR, &box_w, &[(0, 0)], &mut out);
+    other_deferred("box_deferred_order", KRIPKE_BOX_CBOR, &box_w, &[], &[(0, 4), (0, 1)], &mut out);
+    other_deferred("box_deferred_committed", KRIPKE_BOX_CBOR, &box_w, &[], &[(0, 0)], &mut out);
+    other_deferred("box_deferred_other", KRIPKE_BOX_CBOR, &box_w, &[(0, 1), (0, 4)], &[(0, 4)], &mut out);
     let vpa_desc = load(DETVPA_CBOR, DETVPA_PIN);
     cases("vpa", DETVPA_CBOR, &detvpa_witness(&vpa_desc, r#"{"a":"secret"}"#, 6..12), &[], true, &mut out);
     // LinMem: a causal execution, a clock swap (a gate fails), and a final value the memory
