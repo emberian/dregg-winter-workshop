@@ -187,8 +187,14 @@ fn tv(p: &mut Party, x: &Au, vb: u32, s: u32) -> Au {
     }
 }
 
+thread_local! {
+    /// Calls of [`open_all`] by this thread (the tests' count of routing openings).
+    pub static OPEN_ALL_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Every custodian learns the value of `x` (two MAC-checked pair openings, flushed before return).
 pub fn open_all(p: &mut Party, x: &Au) -> Vec<u64> {
+    OPEN_ALL_CALLS.with(|c| c.set(c.get() + 1));
     let a = p.to_pair(x, 0);
     let v1 = p.open_pair(0, &a, "open_all");
     let b = p.to_pair(x, 1);
@@ -290,6 +296,18 @@ pub trait ExpertAccess {
     fn name(&self) -> &'static str;
     /// `sum_i g_i W_down_(e_i) SwiGLU(W_gu_(e_i) x)` for every token (`t x d` at `2^(FA + FW)`).
     fn routed(&mut self, p: &mut Party, seeds: &mut RepSeeds, tabs: &Tables, w: &MoeWeights, b: &Bounds, x: &Au, r: &Routing, t: usize) -> (Au, AccessReport);
+}
+
+/// The Amdahl stub: the routed experts' output is zero (no traffic, no work), so a run measures everything else.
+pub struct Stub;
+
+impl ExpertAccess for Stub {
+    fn name(&self) -> &'static str {
+        "stub"
+    }
+    fn routed(&mut self, _p: &mut Party, _seeds: &mut RepSeeds, _tabs: &Tables, w: &MoeWeights, _b: &Bounds, _x: &Au, _r: &Routing, t: usize) -> (Au, AccessReport) {
+        (Au::zeros(t * w.sh.d), AccessReport::default())
+    }
 }
 
 /// Opens the routing.

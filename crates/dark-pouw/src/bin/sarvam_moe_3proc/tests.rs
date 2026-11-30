@@ -334,3 +334,26 @@ fn rejects_an_inconsistent_replicated_copy_of_the_shuffled_table() {
 fn rejects_a_forged_product_with_a_shuffled_block() {
     caught_first_by_freivalds("oram:3", "rss_local", 1, "oram_gate_up_check");
 }
+
+#[test]
+fn dlsn_dense_and_pir_never_open_a_value_and_leaky_union_oram_open_once_per_token() {
+    // per custodian thread, one token: leaky opens O, union its expert union, oram its access positions (distinct
+    // uniform positions whatever the routing); dlsn, dense and pir open nothing the routing could reach
+    for (name, want) in [("dlsn", 0usize), ("dense", 0), ("pir", 0), ("oram:3", 1), ("leaky", 1), ("union", 1)] {
+        let tag = format!("opens-{name}");
+        let per = run3(&tag, move |id, p, seeds| {
+            let w = MoeWeights::synthetic(TINY, 3);
+            let xa = input(p, id, &tiny_x(1));
+            let b = Bounds::default();
+            let tabs = Tables::new(&b);
+            let mut acc = strategy(name).unwrap();
+            moe::OPEN_ALL_CALLS.with(|c| c.set(0));
+            let _ = moe_forward(p, seeds, &tabs, &w, &b, acc.as_mut(), &xa, 1);
+            p.flush();
+            moe::OPEN_ALL_CALLS.with(|c| c.get())
+        });
+        for r in per {
+            assert_eq!(r.expect("a custodian aborted"), want, "{name}: open_all calls");
+        }
+    }
+}
