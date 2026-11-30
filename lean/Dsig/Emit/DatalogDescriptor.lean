@@ -1,4 +1,5 @@
 import Dsig.Ir.UnifiedSatAndDcbor
+import Dsig.Emit.DcborEmit
 import Dsig.Datalog.Positive
 
 /-! # `datalog`: a goal fact is in the least model of a positive program
@@ -314,8 +315,8 @@ private def parseAtom : Toks → Except String (SAtom × Toks)
     pure (⟨r, args, l⟩, rest)
   | ts => throw s!"line {lineOf ts}: expected an atom `rel(...)`"
 
-private def parseParam : Toks → Except String (Unit × Toks)
-  | (.ident _, _) :: (.colon, _) :: (.ident "number", _) :: rest => pure ((), rest)
+private def parseParam : Toks → Except String (String × Toks)
+  | (.ident n, _) :: (.colon, _) :: (.ident "number", _) :: rest => pure (n, rest)
   | (.ident _, _) :: (.colon, l) :: _ => throw s!"line {l}: only the type `number` is supported"
   | ts => throw s!"line {lineOf ts}: expected `name: number`"
 
@@ -327,6 +328,7 @@ private def parseItems : Nat → Toks → Surface → Except String Surface
       | (.rparen, _) :: rest => pure ([], rest)
       | _ => sepBy parseParam .rparen 4096 rest []
     if s.decls.any (·.name == name) then throw s!"line {l}: relation {name} declared twice"
+    unless allUniqueStrings ps do throw s!"line {l}: {name} repeats a parameter name"
     parseItems fuel rest { s with decls := s.decls.push ⟨name, ps.length⟩ }
   | fuel + 1, (.directive "circuit", l) :: rest, s => do
     match rest with
@@ -433,6 +435,9 @@ private def termText : Term → String
 private def atomText (a : Atom) : String :=
   " ".intercalate ([toString a.rel, toString a.args.length] ++ a.args.map termText)
 
+/-- Domain of the manifest pin (`TurboSHAKE256`), distinct from the descriptor pin's `0x21`. -/
+def manifestPinDomain : UInt8 := 0x23
+
 def DatalogSpec.manifest (s : DatalogSpec) : String :=
   let c := s.circuit
   let rels := (s.relations.zipIdx.map fun ((n, a), i) => s!"rel {i + 1} {n} {a}\n")
@@ -440,6 +445,11 @@ def DatalogSpec.manifest (s : DatalogSpec) : String :=
     s!"rule {r.body.length} " ++ " ".intercalate ((r.head :: r.body).map atomText) ++ "\n"
   s!"dlprog v1\nwidth {c.prog.width} vars {c.vars} slots {c.slots} log_rows {c.logRows} log_range {c.logRange}\n" ++
     String.join rels ++ String.join rules
+
+/-- The manifest's pin: a loader takes it next to the descriptor's pin, so the program it reads is
+the one `dsig-emit datalog` compiled from the same `.dl` file. -/
+def DatalogSpec.manifestPin (s : DatalogSpec) : String :=
+  byteListToHexLower (turboShake256List s.manifest.toUTF8.data.toList manifestPinDomain 32)
 
 /-! ## The canonical witness
 
@@ -513,6 +523,9 @@ def buildDatalogWitness (c : DatalogCircuit) (edb : List Fact) (goal : Fact) :
   let T := 1 <<< c.logRows
   let RT := 1 <<< c.logRange
   unless edb.all (fun f => f.2.length == w) && goal.2.length == w do throw "fact width mismatch"
+  -- the circuit reads every value in the field: a value at or above `p61` would denote another fact
+  unless (goal :: edb).all (fun f => decide (1 ≤ f.1 ∧ f.1 < p61) && f.2.all (fun x => decide (x < p61))) do
+    throw "relation numbers must be in 1 .. p61 - 1 and arguments below p61"
   let known0 : Array Known := edb.foldl (init := #[]) fun acc f =>
     if acc.any (·.fact == f) then acc else acc.push ⟨f, 0, none⟩
   let some known := deriveUntil c goal (T + 1) 1 known0 | throw "goal not derivable within the row budget"

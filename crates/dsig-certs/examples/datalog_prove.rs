@@ -1,9 +1,9 @@
 //! End to end for a user program:
 //!
 //! ```text
-//! lean/.lake/build/bin/dsig-emit datalog policy.dl policy.dsig.cbor     # prints the pin
+//! lean/.lake/build/bin/dsig-emit datalog policy.dl policy.dsig.cbor     # prints both pins
 //! cargo run --release -p dsig-certs --example datalog_prove -- \
-//!     policy.dsig.cbor <pin> facts.txt 'allow(7, 42)'
+//!     policy.dsig.cbor <cbor_pin> <manifest_pin> facts.txt 'allow(7, 42)'
 //! ```
 //!
 //! `facts.txt` holds the public EDB, one ground atom per line (`role(7, 1).`; blank lines and
@@ -37,13 +37,13 @@ fn pin(hex: &str) -> Result<[u8; 32], String> {
 }
 
 fn run(args: &[String]) -> Result<(), String> {
-    let [_, desc_path, pin_hex, facts_path, goal_text] = args else {
-        return Err("usage: datalog_prove DESCRIPTOR PIN FACTS GOAL".into());
+    let [_, desc_path, pin_hex, manifest_pin_hex, facts_path, goal_text] = args else {
+        return Err("usage: datalog_prove DESCRIPTOR CBOR_PIN MANIFEST_PIN FACTS GOAL".into());
     };
     let bytes = std::fs::read(desc_path).map_err(|e| format!("{desc_path}: {e}"))?;
     let manifest = std::fs::read_to_string(format!("{desc_path}.dlprog")).map_err(|e| format!("{desc_path}.dlprog: {e}"))?;
     let desc = dsig_certs::pinned::load_user(&bytes, &pin(pin_hex)?).map_err(|e| format!("descriptor: {e:?}"))?;
-    let c = DatalogCircuit::load(desc, &manifest)?;
+    let c = DatalogCircuit::load(desc, &manifest, &pin(manifest_pin_hex)?)?;
     let p = c.program();
     let facts = std::fs::read_to_string(facts_path).map_err(|e| format!("{facts_path}: {e}"))?;
     let edb = facts

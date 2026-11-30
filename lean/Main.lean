@@ -57,7 +57,7 @@ Writes every Lean-emitted artifact under `WORKSPACE_ROOT/crates` (default: the r
 `dsig-emit nfa SPEC OUT` instead compiles one user NFA spec (see `Dsig.Emit.NfaSpec`).
 `dsig-emit datalog SPEC OUT` compiles one `.dl` program (see `Dsig.Emit.DatalogDescriptor`),
 writing the descriptor to `OUT` and the program manifest the Rust witness builder reads to
-`OUT.dlprog`.
+`OUT.dlprog`, and printing both pins.
 
 With `--check` nothing is written: the files on disk must be byte-identical to what would be
 emitted, otherwise the exit code is `1`. -/
@@ -177,7 +177,7 @@ private def allArtifacts (root : System.FilePath) :
     files := files ++ [(certs / "descriptors" / s!"{name}.dsig.cbor", bytes),
       (kdir / s!"{name}.dl", text.toUTF8), (kdir / s!"{name}.dlprog", spec.manifest.toUTF8),
       (kdir / s!"{name}.kat.txt", (Kat.renderLines kat).toUTF8)]
-    report := report ++ [s!"{name}	cbor_bytes={bytes.size}	cbor_pin={pin}"]
+    report := report ++ [s!"{name}\tcbor_bytes={bytes.size}\tcbor_pin={pin}\tmanifest_pin={spec.manifestPin}"]
   let realcrypto := root / "crates" / "dsig-realcrypto"
   for (name, desc) in Dsig.Emit.RealCrypto.realCryptoEmittedDescriptors ++
       Dsig.Emit.Aes128Gcm.aes128GcmEmittedDescriptors ++ Dsig.Emit.P256.p256EmittedDescriptors ++
@@ -258,7 +258,7 @@ private def emitDatalogSpec (spec out : System.FilePath) : IO UInt32 := do
     | .ok (bytes, pin) =>
       IO.FS.writeBinFile out bytes
       IO.FS.writeFile (out.toString ++ ".dlprog") s.manifest
-      IO.println s!"{out}\tcbor_bytes={bytes.size}\tcbor_pin={pin}"
+      IO.println s!"{out}\tcbor_bytes={bytes.size}\tcbor_pin={pin}\tmanifest_pin={s.manifestPin}"
       return 0
 
 def main (args : List String) : IO UInt32 := do
