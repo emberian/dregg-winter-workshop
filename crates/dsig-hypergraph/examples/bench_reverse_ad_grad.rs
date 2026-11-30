@@ -1,11 +1,13 @@
 //! Release benchmark of the proved SGD step on a LoRA adapter over a frozen `Ternary Bonsai`
 //! layer (`z = W_0 R x + B A R x`, `y = z (*) z`, MSE loss).
 //!
-//! `cargo run --release -p dsig-hypergraph --example bench_reverse_ad_grad`
+//! `cargo run --release -p dsig-hypergraph --example bench_reverse_ad_grad [d_out d_in rank]`
+//! (default `256 1024 16`, Hadamard block `min(d_in, 1024)`).
 //!
-//! The circuit and its step are Lean-emitted and pinned (`lora_64x256_s3_r4_b256_sq`, eta
-//! `1/1024`); `load_ms` is the one-time cost of loading the pinned bundles, the steps after it
-//! reuse the cached graphs.
+//! The circuit and its step are Lean-emitted and pinned; the pinned shapes are `256 1024 16`
+//! (`lora_256x1024_s3_r16_b1024_sq`) and `64 256 4` (`lora_64x256_s3_r4_b256_sq`), eta `1/1024`,
+//! and any other shape is refused as unpinned. `load_ms` is the one-time cost of loading the
+//! pinned bundles; the steps after it reuse the cached graphs.
 
 use std::time::Instant;
 
@@ -18,11 +20,12 @@ fn ms(t: Instant) -> f64 {
 }
 
 fn main() {
-    let (d_out, d_in, rank) = (64, 256, 4);
-    let block = LoraBonsaiBlock { rows: d_out, cols: d_in, seed: 3, rank, block: 256, square: true };
+    let arg = |i: usize, d: usize| std::env::args().nth(i).and_then(|s| s.parse().ok()).unwrap_or(d);
+    let (d_out, d_in, rank) = (arg(1, 256), arg(2, 1024), arg(3, 16));
+    let block = LoraBonsaiBlock { rows: d_out, cols: d_in, seed: 3, rank, block: d_in.min(1024), square: true };
     let p = block.n_params();
     let t0 = Instant::now();
-    let f = block.hypergraph().unwrap();
+    let f = block.hypergraph().unwrap_or_else(|e| panic!("{} is not a pinned shape ({e:?})", block.name()));
     let step = training_step(&f, p, Fp::new(1 << 10).inverse()).unwrap();
     let load_ms = ms(t0);
     let t0 = Instant::now();

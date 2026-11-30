@@ -36,8 +36,8 @@ fn pins_are_the_hashes_of_the_embedded_bundles() {
 /// directly (`recurrence_step` proves it in Lean), and its optic saves `2 d T` residuals.
 #[test]
 fn bench_recurrence_is_the_rank_one_recurrence() {
-    let (t_steps, d) = (32usize, 32usize);
-    let g = bench_circuit("bench_recurrence_t32_d32").unwrap();
+    let (t_steps, d) = (256usize, 32usize);
+    let g = bench_circuit("bench_recurrence_t256_d32").unwrap();
     let mut rng = SplitMix64::new(4);
     let x: Vec<Fp> = (0..g.inputs.len()).map(|_| rng.fp()).collect();
     assert_eq!(x.len(), 2 * d * t_steps);
@@ -81,7 +81,7 @@ fn kat_mismatches(bundle: &[(String, dsig_hypergraph::OpenHypergraph)]) -> (Vec<
 fn rust_evaluator_agrees_with_the_lean_evaluator() {
     let (bad, n) = kat_mismatches(model_circuits());
     assert!(bad.is_empty(), "{bad:?}");
-    assert_eq!(n, model_circuits().len() - 2, "all but the Hadamard and the bench block");
+    assert_eq!(n, model_circuits().len() - 3, "all but the Hadamard and the two bench blocks");
 }
 
 /// A changed base-matrix entry under a fresh pin loads, and the known answers catch it.
@@ -105,6 +105,7 @@ fn lora_bases_are_the_bonsai_forward() {
         (LoraBonsaiBlock { rows: 8, cols: 128, seed: 77, rank: 2, block: 64, square: false }, 1),
         (LoraBonsaiBlock { rows: 8, cols: 128, seed: 77, rank: 1, block: 64, square: true }, 2),
         (LoraBonsaiBlock { rows: 64, cols: 256, seed: 3, rank: 4, block: 256, square: true }, 3),
+        (LoraBonsaiBlock { rows: 256, cols: 1024, seed: 3, rank: 16, block: 1024, square: true }, 4),
     ] {
         let f = block.hypergraph().unwrap();
         let mut rng = SplitMix64::new(seed);

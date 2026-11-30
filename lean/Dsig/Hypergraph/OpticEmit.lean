@@ -21,7 +21,7 @@ def opticWanted (name : String) : Bool :=
   name.startsWith "optic_adjoint" || name.startsWith "optic_deriv" || name.startsWith "recurrence_" ||
   name.startsWith "grad_" || name == "optic_linear" || name == "optic_index"
 
-def opticFixtures : List (String × Net × Optic) :=
+def opticFixtures (_u : Unit := ()) : List (String × Net × Optic) :=
   (testNets.filter fun (n, _) => opticWanted n).map fun (n, net) => (n, net, toOptic net)
 
 def encodeOpticBundle (fs : List (String × Net × Optic)) : Dcbor.Cbor :=
@@ -41,7 +41,7 @@ def decodeOpticBundle : Dcbor.Cbor → Option (List (List UInt8 × Hg × Hg × L
 
 /-- Every emitted optic: its source meets `opticHyps`, both legs are well formed and ordered,
 and the forward leg is the source with the residuals appended to its outputs. -/
-def opticChecks : List (String × Bool) :=
+def opticChecks (_u : Unit := ()) : List (String × Bool) :=
   opticFixtures.map fun (n, net, o) =>
     (n, opticHyps net && o.fwd.payloadsOk && o.fwd.ordered && o.fwd.toHg.wf &&
       o.rev.payloadsOk && o.rev.ordered && o.rev.toHg.wf &&
@@ -53,7 +53,7 @@ private def natCsv (xs : List Nat) : String := String.intercalate "," (xs.map to
 
 /-- `pin optics <bytes> <pin>`, then `vjp <name> <x> <q> <grad>` per optic: `grad` is the reverse
 leg evaluated (`Hg.eval`) on the forward leg's residual values at `x` and the cotangent `q`. -/
-def opticKatLines : List String :=
+def opticKatLines (_u : Unit := ()) : List String :=
   let bytes := Dcbor.enc (encodeOpticBundle opticFixtures)
   let pin := byteListToHexLower (turboShake256List bytes pinDomain 32)
   let qOf (seed : UInt64) (n : Nat) : List Fp61 :=

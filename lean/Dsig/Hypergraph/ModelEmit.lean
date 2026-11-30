@@ -40,18 +40,18 @@ def agenticLoraNet (w0 : List Fp61) : Net :=
 /-- The `w0` of the `agentic_pipeline` tests and example. -/
 def agenticW0 : List Fp61 := [1, 2, 0, 1, 0, 1, 3, 2].map Fp61.ofNat
 
-def allModelNets : List (String × Net) :=
+def allModelNets (_u : Unit := ()) : List (String × Net) :=
   modelNets ++ [("agentic_lora_w0", agenticLoraNet agenticW0)]
 
-def modelBundle : List (String × Hg) := allModelNets.map fun (n, net) => (n, net.toHg)
+def modelBundle (_u : Unit := ()) : List (String × Hg) := allModelNets.map fun (n, net) => (n, net.toHg)
 
-def modelChecks : List (String × Bool) :=
+def modelChecks (_u : Unit := ()) : List (String × Bool) :=
   ("even Hadamard blocks", modelNetsK.all fun (_, k, _) => k % 2 == 0) ::
   allModelNets.map fun (n, net) => (n, net.payloadsOk && net.ordered && net.toHg.wf)
 
-def modelOptics : List (String × Net × Optic) := allModelNets.map fun (n, net) => (n, net, toOptic net)
+def modelOptics (_u : Unit := ()) : List (String × Net × Optic) := allModelNets.map fun (n, net) => (n, net, toOptic net)
 
-def modelOpticChecks : List (String × Bool) :=
+def modelOpticChecks (_u : Unit := ()) : List (String × Bool) :=
   modelOptics.map fun (n, net, o) =>
     (n, opticHyps net && o.fwd.payloadsOk && o.fwd.ordered && o.fwd.toHg.wf &&
       o.rev.payloadsOk && o.rev.ordered && o.rev.toHg.wf &&
@@ -115,16 +115,17 @@ def stepSpecs : List (String × String × Nat × Fp61) :=
    ("step_lora_8x128_s77_r2_b64_sq_eta16", "lora_8x128_s77_r2_b64_sq", 2 * (128 + 8), Fp61.inv (Fp61.ofNat 16)),
    ("step_lora_8x128_s77_r1_b64_sq", "lora_8x128_s77_r1_b64_sq", 128 + 8, Fp61.inv (Fp61.ofNat 16)),
    ("step_lora_64x256_s3_r4_b256_sq", "lora_64x256_s3_r4_b256_sq", 4 * (256 + 64), Fp61.inv (Fp61.ofNat 1024)),
+   ("step_lora_256x1024_s3_r16_b1024_sq", "lora_256x1024_s3_r16_b1024_sq", 16 * (1024 + 256), Fp61.inv (Fp61.ofNat 1024)),
    ("step_agentic_lora_w0", "agentic_lora_w0", 12, Fp61.inv (Fp61.ofNat 1024))]
 
 def sourceNet (n : String) : Option Net :=
   ((testNets ++ allModelNets).find? (·.1 == n)).map (·.2)
 
 /-- `(name, source name, source, nP, eta, step)`. -/
-def stepFixtures : List (String × String × Net × Nat × Fp61 × Net) :=
+def stepFixtures (_u : Unit := ()) : List (String × String × Net × Nat × Fp61 × Net) :=
   stepSpecs.filterMap fun (n, s, nP, eta) => (sourceNet s).map fun net => (n, s, net, nP, eta, trainingStep net nP eta)
 
-def stepChecks : List (String × Bool) :=
+def stepChecks (_u : Unit := ()) : List (String × Bool) :=
   (if stepFixtures.length == stepSpecs.length then [] else [("step sources", false)]) ++
   stepFixtures.map fun (n, _, net, nP, _, st) =>
     (n, stepHyps net && decide (nP ≤ net.inputs.length) && st.payloadsOk && st.ordered && st.toHg.wf)
@@ -148,21 +149,21 @@ private def draws (seed : UInt64) (n : Nat) (m : Nat) : List Fp61 :=
     (acc.1 ++ [Fp61.ofNat (z.toNat % m)], s)) ([], seed)).1
 
 /-- `eval <name> <inputs> <outputs>` for the model circuits small enough to evaluate here (the
-test LoRA blocks; the Hadamard-1024 and the bench block are checked in Rust against the fast
+test LoRA blocks; the Hadamard-1024 and the bench blocks are checked in Rust against the fast
 transforms). -/
-def modelKatLines : List String :=
+def modelKatLines (_u : Unit := ()) : List String :=
   ["# Lean-computed evaluations of the model circuits (written by `lake exe dsig-emit`; do not edit)."] ++
-  ((allModelNets.filter fun (n, _) => !n.startsWith "hadamard" && !n.startsWith "lora_64").zipIdx.map fun ((n, net), k) =>
+  ((allModelNets.filter fun (n, _) => !n.startsWith "hadamard" && !n.startsWith "lora_64" && !n.startsWith "lora_256").zipIdx.map fun ((n, net), k) =>
     let x := draws (UInt64.ofNat (9000 + k)) net.inputs.length 1000
     match net.toHg.eval x with
     | some y => s!"eval {n} {natCsv (x.map (·.val))} {natCsv (y.map (·.val))}"
     | none => s!"eval {n} {natCsv (x.map (·.val))} none")
 
 /-- `step <name> <nP> <eta> <w ++ x ++ t> <outputs>`: Lean evaluations of every emitted step but
-the bench one. -/
-def stepKatLines : List String :=
+the bench ones. -/
+def stepKatLines (_u : Unit := ()) : List String :=
   ["# Lean-computed evaluations of the emitted training steps (written by `lake exe dsig-emit`; do not edit)."] ++
-  ((stepFixtures.filter fun (n, _) => !n.startsWith "step_lora_64").zipIdx.map fun ((n, _, net, nP, eta, st), k) =>
+  ((stepFixtures.filter fun (n, _) => !n.startsWith "step_lora_64" && !n.startsWith "step_lora_256").zipIdx.map fun ((n, _, net, nP, eta, st), k) =>
     let x := draws (UInt64.ofNat (7000 + k)) (net.inputs.length + net.outputs.length) 1000
     let out : String := match st.toHg.eval x with
       | some (y : List Fp61) => natCsv (y.map Fp61.val)
@@ -203,13 +204,13 @@ theorem chainLink_trainingStep (net : Net) (nP : Nat) (eta : Fp61) (W Wn x t : L
         simp [hg]; omega, List.drop_left, List.take_left' hW]
 
 /-- The links the chained-training tests use: `(name, step name, step, link)`. -/
-def linkFixtures : List (String × String × Nat × Net × Net) :=
+def linkFixtures (_u : Unit := ()) : List (String × String × Nat × Net × Net) :=
   stepFixtures.filterMap fun (n, _, net, nP, _, st) =>
     if n == "step_lora_8x128_s77_r1_b64_sq" then
       some (s!"link_{n.drop 5}", n, nP, st, chainLink st nP (net.inputs.length - nP) net.outputs.length)
     else none
 
-def linkChecks : List (String × Bool) :=
+def linkChecks (_u : Unit := ()) : List (String × Bool) :=
   (if linkFixtures.length == 1 then [] else [("link steps", false)]) ++
   linkFixtures.map fun (n, _, _, st, lk) => (n, linkHyps st && lk.payloadsOk && lk.ordered && lk.toHg.wf)
 
@@ -241,24 +242,23 @@ def benchLayered (width depth : Nat) : Bld Unit := do
     Bld.output w
 
 /-- The circuits of `examples/bench.rs` (`bench_circuits.dsig.cbor`): the rank-one recurrence
-`S_t = 3 S_(t-1) + u_t k_t^T` (`T = 32`, `d = 32`) without and with readouts, and a layered
-circuit of width 2048 and depth 16. (The bench used `T = 256` and width 4096; at those sizes the
-interpreted emission checks did not finish in 50 minutes.) -/
-def benchNets : List (String × Net) :=
-  [("bench_recurrence_t32_d32", recurrenceNet 32 32 (Fp61.ofNat 3) false),
-   ("bench_recurrence_t32_d32_readout", recurrenceNet 32 32 (Fp61.ofNat 3) true),
-   ("bench_layered_w2048_d16", (runBld 5 (benchLayered 2048 16)).1)]
+`S_t = 3 S_(t-1) + u_t k_t^T` (`T = 256`, `d = 32`) without and with readouts, and a layered
+circuit of width 4096 and depth 16. -/
+def benchNets (_u : Unit := ()) : List (String × Net) :=
+  [("bench_recurrence_t256_d32", recurrenceNet 256 32 (Fp61.ofNat 3) false),
+   ("bench_recurrence_t256_d32_readout", recurrenceNet 256 32 (Fp61.ofNat 3) true),
+   ("bench_layered_w4096_d16", (runBld 5 (benchLayered 4096 16)).1)]
 
-def benchBundle : List (String × Hg) := benchNets.map fun (n, net) => (n, net.toHg)
+def benchBundle (_u : Unit := ()) : List (String × Hg) := benchNets.map fun (n, net) => (n, net.toHg)
 
-def benchChecks : List (String × Bool) :=
+def benchChecks (_u : Unit := ()) : List (String × Bool) :=
   benchNets.map fun (n, net) => (n, net.payloadsOk && net.ordered && net.toHg.wf)
 
 /-- The optic the bench reports on: the recurrence without readouts. -/
-def benchOptics : List (String × Net × Optic) :=
+def benchOptics (_u : Unit := ()) : List (String × Net × Optic) :=
   (benchNets.take 1).map fun (n, net) => (n, net, toOptic net)
 
-def benchOpticChecks : List (String × Bool) :=
+def benchOpticChecks (_u : Unit := ()) : List (String × Bool) :=
   benchOptics.map fun (n, net, o) =>
     (n, opticHyps net && o.fwd.payloadsOk && o.fwd.ordered && o.fwd.toHg.wf &&
       o.rev.payloadsOk && o.rev.ordered && o.rev.toHg.wf &&

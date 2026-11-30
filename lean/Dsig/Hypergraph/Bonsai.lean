@@ -601,17 +601,19 @@ def splitmixSigns (seed : UInt64) (n : Nat) : List Bool :=
   `SplitMix64::new(2026)`;
 * `lora_8x128_s77_r2_b64` (and `_sq`): `tests/reverse_ad_grad.rs`;
 * `lora_8x128_s77_r1_b64_sq`: `tests/chained_training.rs`;
-* `lora_64x256_s3_r4_b256_sq`: the default shape of `examples/bench_reverse_ad_grad.rs`.
+* `lora_256x1024_s3_r16_b1024_sq`: the default shape of `examples/bench_reverse_ad_grad.rs`,
+  and `lora_64x256_s3_r4_b256_sq`, its small shape.
 
 Each with the exponent `k` of its Hadamard blocks (`2^k` wide); every `k` is even
 (`modelChecks`). -/
-def modelNetsK : List (String × Nat × Net) :=
+def modelNetsK (_u : Unit := ()) : List (String × Nat × Net) :=
   [("hadamard_1024_s2026", 10, hadamardNet 10 (splitmixSigns 2026 1024)),
    ("lora_8x128_s77_r2_b64", 6, bonsaiLora 8 128 77 2 6 false),
    ("lora_8x128_s77_r2_b64_sq", 6, bonsaiLora 8 128 77 2 6 true),
    ("lora_8x128_s77_r1_b64_sq", 6, bonsaiLora 8 128 77 1 6 true),
-   ("lora_64x256_s3_r4_b256_sq", 8, bonsaiLora 64 256 3 4 8 true)]
+   ("lora_64x256_s3_r4_b256_sq", 8, bonsaiLora 64 256 3 4 8 true),
+   ("lora_256x1024_s3_r16_b1024_sq", 10, bonsaiLora 256 1024 3 16 10 true)]
 
-def modelNets : List (String × Net) := modelNetsK.map fun (n, _, net) => (n, net)
+def modelNets (_u : Unit := ()) : List (String × Net) := modelNetsK.map fun (n, _, net) => (n, net)
 
 end Dsig.Hypergraph

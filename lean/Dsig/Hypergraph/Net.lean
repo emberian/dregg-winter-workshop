@@ -35,6 +35,40 @@ def placeEdges : List Edge → Nat → List Edge
   | [], _ => []
   | ed :: es, acc => { ed with op := ed.op.withAt acc } :: placeEdges es (acc + ed.pl.length)
 
+/-- `prefixOffsets` and `placeEdges` with an accumulator: their compiled forms
+(`prefixOffsets_eq_tr`, `placeEdges_eq_tr`), so the emitter does not recurse once per edge. -/
+def prefixOffsetsGo : List Nat → Nat → Array Nat → Array Nat
+  | [], acc, out => out.push acc
+  | n :: ns, acc, out => prefixOffsetsGo ns (acc + n) (out.push acc)
+
+theorem prefixOffsetsGo_eq : ∀ (ns : List Nat) (acc : Nat) (out : Array Nat),
+    prefixOffsetsGo ns acc out = out ++ (prefixOffsets ns acc).toArray
+  | [], acc, out => by simp [prefixOffsetsGo, prefixOffsets]
+  | n :: ns, acc, out => by
+    simp [prefixOffsetsGo, prefixOffsets, prefixOffsetsGo_eq ns]
+
+def prefixOffsetsTR (ns : List Nat) (acc : Nat) : List Nat := (prefixOffsetsGo ns acc #[]).toList
+
+@[csimp] theorem prefixOffsets_eq_tr : @prefixOffsets = @prefixOffsetsTR := by
+  funext ns acc
+  simp [prefixOffsetsTR, prefixOffsetsGo_eq]
+
+def placeEdgesGo : List Edge → Nat → Array Edge → Array Edge
+  | [], _, out => out
+  | ed :: es, acc, out => placeEdgesGo es (acc + ed.pl.length) (out.push { ed with op := ed.op.withAt acc })
+
+theorem placeEdgesGo_eq : ∀ (es : List Edge) (acc : Nat) (out : Array Edge),
+    placeEdgesGo es acc out = out ++ (placeEdges es acc).toArray
+  | [], acc, out => by simp [placeEdgesGo, placeEdges]
+  | ed :: es, acc, out => by
+    simp [placeEdgesGo, placeEdges, placeEdgesGo_eq es]
+
+def placeEdgesTR (es : List Edge) (acc : Nat) : List Edge := (placeEdgesGo es acc #[]).toList
+
+@[csimp] theorem placeEdges_eq_tr : @placeEdges = @placeEdgesTR := by
+  funext es acc
+  simp [placeEdgesTR, placeEdgesGo_eq]
+
 def Net.toHg (n : Net) : Hg where
   wires := n.wires
   ops := (placeEdges n.edges 0).map (·.op)

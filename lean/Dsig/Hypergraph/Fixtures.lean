@@ -329,7 +329,7 @@ def family (name : String) (seed : UInt64) (gs : List Gen) : List (String × Net
   (runGens seed gs).zipIdx.map fun (n, k) => (s!"{name}_{k}", n)
 
 /-- The test circuits, one family per test of `crates/dsig-hypergraph/tests`. -/
-def testNets : List (String × Net) :=
+def testNets (_u : Unit := ()) : List (String × Net) :=
   [("random_s1_i6_e40_o4", (runBld 1 (randomCircuit 6 40 4)).1),
    ("layered_s2_w8_d6", (runBld 2 (layeredCircuit 8 6)).1),
    ("recurrence_t4_d3_a5", recurrenceNet 4 3 (Fp61.ofNat 5) false),
@@ -360,7 +360,7 @@ def testNets : List (String × Net) :=
 
 /-- Name, netlist, KAT input (`[2, 9]` and `[5, 9]` for the lookup fixtures, whose first input
 is an index). -/
-def hgFixtures : List (String × Net × List Fp61) :=
+def hgFixtures (_u : Unit := ()) : List (String × Net × List Fp61) :=
   let inputsOf (seed : UInt64) (n : Nat) : List Fp61 :=
     ((List.range n).foldl (fun (acc : List Fp61 × UInt64) _ =>
       let (z, s) := splitmix acc.2
@@ -379,17 +379,17 @@ def decodeHgBundle : Dcbor.Cbor → Option (List (List UInt8 × Hg))
       | _ => none) xs
   | _ => none
 
-def hgBundle : List (String × Hg) := hgFixtures.map fun (n, net, _) => (n, net.toHg)
+def hgBundle (_u : Unit := ()) : List (String × Hg) := hgFixtures.map fun (n, net, _) => (n, net.toHg)
 
 /-- Every emitted fixture passes the emitter's checks: payload lengths, order, and `wf`. -/
-def fixtureChecks : List (String × Bool) :=
+def fixtureChecks (_u : Unit := ()) : List (String × Bool) :=
   hgFixtures.map fun (n, net, _) => (n, net.payloadsOk && net.ordered && net.toHg.wf)
 
 private def natCsv (xs : List Nat) : String := String.intercalate "," (xs.map toString)
 
 /-- `pin <file> <bytes> <pin>`, then `eval <name> <inputs> <outputs>` per fixture: the outputs are
 `Hg.eval` of the CSR image, the evaluator of `Dsig.Hypergraph.Ir`. -/
-def hgKatLines : List String :=
+def hgKatLines (_u : Unit := ()) : List String :=
   let (bytes, pin) := (ByteArray.mk (Dcbor.enc (encodeHgBundle hgBundle)).toArray,
     byteListToHexLower (turboShake256List (Dcbor.enc (encodeHgBundle hgBundle)) pinDomain 32))
   ["# Lean-computed known-answer evaluations of the hypergraph fixtures (written by `lake exe dsig-emit`; do not edit).",

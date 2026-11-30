@@ -60,9 +60,9 @@ fn optic_case(name: &str, g: &OpenHypergraph, seed: u64) {
 
 fn optic() {
     // The circuits and the optic are Lean-emitted and pinned (`Dsig.Hypergraph.benchNets`).
-    let (t, d) = (32, 32);
+    let (t, d) = (256, 32);
     let t0 = Instant::now();
-    let plain = bench_circuit("bench_recurrence_t32_d32").unwrap();
+    let plain = bench_circuit("bench_recurrence_t256_d32").unwrap();
     let optic = optic_of(&plain).unwrap();
     println!("pinned bench circuits and optic loaded in {:.0} ms (once)", ms(t0));
     println!(
@@ -72,8 +72,8 @@ fn optic() {
         t * d * d,
         optic.rev.num_edges()
     );
-    optic_case(&format!("recurrence T={t} d={d} with readouts o_t = S_t q_t"), &bench_circuit("bench_recurrence_t32_d32_readout").unwrap(), 1);
-    optic_case("layered circuit width 2048 depth 16", &bench_circuit("bench_layered_w2048_d16").unwrap(), 2);
+    optic_case(&format!("recurrence T={t} d={d} with readouts o_t = S_t q_t"), &bench_circuit("bench_recurrence_t256_d32_readout").unwrap(), 1);
+    optic_case("layered circuit width 4096 depth 16", &bench_circuit("bench_layered_w4096_d16").unwrap(), 2);
 }
 
 fn shout() {
