@@ -233,9 +233,8 @@ impl From<TreeError> for RamError {
     fn from(e: TreeError) -> Self {
         match e {
             TreeError::Ram(r) => r,
-            // RamError has no capacity or corruption variant yet; an abort must stay visible, so it panics.
-            TreeError::Overflow(m) => panic!("tree RAM aborted: {m}"),
-            TreeError::Corrupt(m) => panic!("tree RAM state corrupt: {m}"),
+            TreeError::Overflow(m) => RamError::StashOverflow(m),
+            TreeError::Corrupt(m) => RamError::Corrupt(m),
         }
     }
 }

@@ -211,3 +211,60 @@ fn no_party_reconstructs_a_tensor_point_from_its_view_of_a_dealer_free_read() {
     assert!(hits <= 1, "{hits} reconstructions of a row point from a party's view");
 }
 
+
+/// The opened shift `i - r` must be uniform over the ring, not just mod `2^n`: with `r < 2^n` its bits above `n`
+/// were all zeros or all ones, which tells every custodian whether `i >= r`. Indices at both ends of the domain,
+/// read by each party's own view (its sent word plus the two received), with both preprocessing sources.
+#[test]
+fn opened_shifts_do_not_reveal_the_borrow_above_the_domain() {
+    let (n_bits, w, count) = (10usize, 1usize, 8usize);
+    for dealer_free in [false, true] {
+        let seeds = local_pair_seeds(12);
+        let idx_plain: Vec<u64> = (0..count as u64).map(|k| if k % 2 == 0 { 0 } else { (1 << n_bits) - 1 }).collect();
+        let idx = share_plain(&idx_plain, {
+            let mut c = 900;
+            move || {
+                c += 1;
+                splitmix(c)
+            }
+        });
+        let mut dealer = TrustedDealer::new(13);
+        let dealt: Vec<[dark_ram::scan::AccessPrep; 3]> = (0..count as u64).map(|t| dealer.deal(t, n_bits, w, AccessKind::Read)).collect();
+        let g = AesGgm::new();
+        let g = &g;
+        let views: Vec<(Vec<dark_ram::scan::AccessPrep>, Vec<(usize, Vec<u8>)>)> = std::thread::scope(|sc| {
+            let hs: Vec<_> = taps([None, None, None])
+                .into_iter()
+                .enumerate()
+                .map(|(me, mut ch)| {
+                    let ix = &idx[me];
+                    let dealt = &dealt;
+                    sc.spawn(move || {
+                        let mut ram = DpfRam::new(RssMem::zeros(me, n_bits, w), ScanConfig::default());
+                        let mut ctx = PartyCtx::new(me, seeds[me], local_own_seed(12, me));
+                        let preps = if dealer_free { access_preps(&mut ctx, &mut ch, g, 0, count, n_bits, w, AccessKind::Read).unwrap() } else { dealt.iter().map(|d| d[me].clone()).collect() };
+                        ch.received.clear();
+                        let ixs: Vec<RssWord> = (0..count).map(|i| ix.word(i)).collect();
+                        ram.read_batch(&mut ctx, &mut ch, &ixs, &preps).unwrap();
+                        (preps, ch.received)
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let all_ones = u64::MAX >> n_bits;
+        let mut borrow_visible = 0;
+        for me in 0..3 {
+            for t in 0..count {
+                for pair in 0..2 {
+                    let own = idx[me].word(t).a.wrapping_sub(views[me].0[t].r_share[pair]);
+                    let opened = views[me].1.iter().take(2).fold(own, |a, (_, m)| a.wrapping_add(words(m)[2 * t + pair]));
+                    // The low bits are the shift the protocol needs; the high bits must not be 0 or all ones.
+                    let high = opened >> n_bits;
+                    borrow_visible += (high == 0 || high == all_ones) as usize;
+                }
+            }
+        }
+        assert!(borrow_visible == 0, "dealer_free {dealer_free}: {borrow_visible} of 48 opened shifts show the borrow");
+    }
+}

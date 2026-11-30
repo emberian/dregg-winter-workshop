@@ -21,7 +21,8 @@ pub struct Cluster {
     pub dealer_bytes: [u64; 3],
     /// Preprocessing source: the trusted dealer (`false`) or the custodians' own DPF generation (`true`).
     pub dealer_free: bool,
-    rng: u64,
+    /// The client's randomness for input sharing (ChaCha20: custodians see some of its words).
+    rng: rand_chacha::ChaCha20Rng,
 }
 
 impl Cluster {
@@ -30,16 +31,12 @@ impl Cluster {
         assert!((crate::dpf::LEAF_BITS..=crate::dpf::MAX_DOMAIN_BITS).contains(&n_bits), "memory of 2^{n_bits} records: the DPF domain is 2^3..2^35");
         let seeds = local_pair_seeds(seed);
         let parties = std::array::from_fn(|me| Party { ram: DpfRam::new(RssMem::zeros(me, n_bits, w), cfg), ctx: PartyCtx::new(me, seeds[me], local_own_seed(seed, me)) });
-        Self { parties, dealer: TrustedDealer::new(seed), n_bits, w, dealer_bytes: [0; 3], dealer_free: false, rng: seed ^ 0x5851_f42d_4c95_7f2d }
+        Self { parties, dealer: TrustedDealer::new(seed), n_bits, w, dealer_bytes: [0; 3], dealer_free: false, rng: rand::SeedableRng::seed_from_u64(seed ^ 0x5851_f42d_4c95_7f2d) }
     }
 
     /// The client's randomness for input sharing.
     pub fn rnd(&mut self) -> u64 {
-        self.rng = self.rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.rng;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
+        rand::RngCore::next_u64(&mut self.rng)
     }
 
     /// Share a plaintext memory (record-major, `2^n_bits * w` words) into the parties.
