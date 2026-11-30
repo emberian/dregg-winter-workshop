@@ -15,8 +15,9 @@
 //! - Mode B: as Mode A, but `out_proj` is outsourced to a fourth OS process (miner) as a `Q5` Matrix-LWE
 //!   `Dark-PoUW` job ([`modeb`]).
 //!
-//! Usage: `bonsai27b_full_layer0_3proc [--mode a|b|both] [--threads N] [--t N] [--trace] [--dealer-free] [--json PATH]`
-//! (`--dealer-free`: spline masks and `DPF` keys from `dark_nonlin::dpf_dkg3`, see `bonsai27b_full_layer0_3proc/dealerfree.rs`)
+//! Usage: `bonsai27b_full_layer0_3proc [--mode a|b|both] [--threads N] [--t N] [--trace] [--dealer-free] [--trunc-dual] [--json PATH]`
+//! (`--dealer-free`: spline masks and `DPF` keys from `dark_nonlin::dpf_dkg3`, see `bonsai27b_full_layer0_3proc/dealerfree.rs`;
+//! `--trunc-dual`: the old two-dealer truncation with its carry check instead of the bit-dealt one, see `vgates.rs`)
 //! `bonsai27b_full_layer0_3proc --suite [--t N] [--json PATH]` runs the malicious-custodian suite: one OS-process
 //! run per deviation class with the real checks, and one with the checks it targets disabled.
 //! Model directory: `$BONSAI27B_DIR`, else `$HOME/hfhss/models/Ternary-Bonsai-2.5-27B`.
@@ -96,11 +97,13 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
         p.echo_digests = true;
     }
     p.dealer_free = args.iter().any(|a| a == "--dealer-free");
+    p.trunc_dual = args.iter().any(|a| a == "--trunc-dual");
     for w in arg(args, "--weaken").iter().flat_map(|w| w.split(',')) {
         match w {
             "mac" => p.checks.mac = false,
             "sacrifice" => p.checks.sacrifice = false,
             "dual" => p.checks.dual = false,
+            "bits" => p.checks.bits = false,
             "range" => p.checks.range = false,
             "digest" => p.checks.digest_labels = false,
             "freivalds" => p.checks.freivalds = false,
@@ -181,7 +184,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     let mbj = mb.as_ref().map(|m| format!(",\"mode_b\":{{\"hint_bytes\":{},\"fingerprint_bytes\":{},\"offline_ms\":{:.1},\"fb\":{},\"delta_bits\":{},\"fail_log2\":{:.1}}}", m.hint_bytes, m.fingerprint_bytes, m.offline_ms, m.fb, m.plan.jr.delta_bits, m.plan.fail_log2)).unwrap_or_default();
     let json = format!(
         "{{\"id\":{id},\"threads\":{threads},\"offline_ms\":{offline_ms:.1},\"online_ms\":{online_ms:.1},\"spline_gates_as_any_role\":{},\"spline_gates_dual_checked\":{},\
-\"mac_checked_openings\":{},\"sacrifice_residuals\":{},\"reauthenticated_elements\":{},\"tamper\":{:?},\"tamper_fired\":{},\"dealer_free\":{},\"preprocess_ms\":{preprocess_ms:.1},\"dkg_ms\":{:.1},\
+\"mac_checked_openings\":{},\"sacrifice_residuals\":{},\"reauthenticated_elements\":{},\"tamper\":{:?},\"tamper_fired\":{},\"dealer_free\":{},\"trunc\":\"{}\",\"bit_checked_elements\":{},\"preprocess_ms\":{preprocess_ms:.1},\"dkg_ms\":{:.1},\
 \"aes_backend\":\"{:?}\",\"peer_bytes\":[{}],\"client_bytes\":{{\"sent\":{},\"recv\":{}}},\"stages\":{{{}}}{mbj}}}",
         p.spline_gates,
         p.one_hot_gates,
@@ -191,6 +194,8 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
         p.tamper.clone().unwrap_or_default(),
         p.tamper_fired(),
         p.dealer_free,
+        if p.trunc_dual { "dual" } else { "bits" },
+        p.bit_checked,
         p.dkg_ms,
         p.ggm.backend(),
         peer.iter().map(|(s, r)| format!("{{\"sent\":{s},\"recv\":{r}}}")).collect::<Vec<_>>().join(","),
@@ -259,6 +264,8 @@ struct RunCfg {
     dealer_free: bool,
     tamper: Option<(String, usize)>,
     weaken: Option<String>,
+    /// Old truncation construction (two dealers and a carry check; `--trunc-dual`).
+    trunc_dual: bool,
 }
 
 /// Client-side output check: `Delta_i` must agree between its two holders, and `sum_p m_p = Delta sum_p y_p`.
@@ -323,6 +330,9 @@ fn run_mode(mode: &str, threads: usize, trace: bool, x0: &[f32], t: usize, r: &R
         }
         if cfg.dealer_free {
             c.arg("--dealer-free");
+        }
+        if cfg.trunc_dual {
+            c.arg("--trunc-dual");
         }
         if let Some((class, who)) = &cfg.tamper {
             // `who == 3`: every custodian carries the class; for a once-per-run step only that call's dealer acts on it.
@@ -651,6 +661,7 @@ fn client_main(args: &[String]) -> Result<(), String> {
     let threads: usize = arg(args, "--threads").map(|s| s.parse().unwrap()).unwrap_or(3);
     let trace = args.iter().any(|a| a == "--trace");
     let dealer_free = args.iter().any(|a| a == "--dealer-free");
+    let trunc_dual = args.iter().any(|a| a == "--trunc-dual");
     let json_path = arg(args, "--json").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../validation/results/bonsai27b_full_layer0_3proc.json"));
     let dir = model_dir();
     dark_pouw::par::set_num_threads(threads.max(4));
@@ -705,10 +716,10 @@ fn client_main(args: &[String]) -> Result<(), String> {
         println!("== mode {mode}: spawning {} processes", if mode == "b" { 4 } else { 3 });
         // `--deviate CLASS:CUSTODIAN[:WEAKEN]` runs one malicious-custodian configuration instead of the honest one.
         let cfg = match arg(args, "--deviate") {
-            None => RunCfg { dealer_free, input_scale: arg(args, "--input-scale").map(|v| v.parse().unwrap()).unwrap_or(0.0), weaken: arg(args, "--weaken"), ..Default::default() },
+            None => RunCfg { dealer_free, trunc_dual, input_scale: arg(args, "--input-scale").map(|v| v.parse().unwrap()).unwrap_or(0.0), weaken: arg(args, "--weaken"), ..Default::default() },
             Some(sp) => {
                 let f: Vec<&str> = sp.split(':').collect();
-                RunCfg { tamper: Some((f[0].into(), f[1].parse().map_err(|_| "bad --deviate")?)), weaken: f.get(2).map(|w| w.to_string()), dealer_free, ..Default::default() }
+                RunCfg { tamper: Some((f[0].into(), f[1].parse().map_err(|_| "bad --deviate")?)), weaken: f.get(2).map(|w| w.to_string()), dealer_free, trunc_dual, ..Default::default() }
             }
         };
         let res = run_mode(mode, threads, trace, &x0, t, &r, fb, &cfg)?;
