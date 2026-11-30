@@ -64,7 +64,7 @@ soundness is a separate theorem, and the composition is a corollary.
 5. Teeth: a verifier missing each step (no `gamma` batching, no leaf check, no balance check)
    has a concrete accepting run on an unsatisfying `C`.
 
-## State (2026-11-30) and continuation
+## State (2026-11-30, through 41800b0) and continuation
 
 ### Done
 
@@ -110,35 +110,44 @@ soundness is a separate theorem, and the composition is a corollary.
   `logup_count`: rows of one arity `A` with some tuple of nonzero total weight give at most
   `(M (A - 1) + M - 1) · |S|` pairs `(alpha, beta)` with the balance event.
 
+- `Dsig.Piop.PiopSoundBal` (items 2-3 of the earlier list): `runGood_bal`: in a `RunGood` run,
+  if no GKR table with a term of bus `bi` has false top roots (`BusBad` false), the bus's rows
+  (`busRows`: numerator and tuple of each term on each row of `colTab`) satisfy `BalEvent` at
+  `u[0]`, `u[1]`. `rootOf` returns each term's own table's root or `(0, 0)`, and a zero
+  denominator fails the balance (`mapM'_mem`, `gkrV_rs`, `mem_termsOf`, `balance_ok_of`,
+  `bal_of_fold`). `verify_bus_sound`: rows of one arity `A` with a tuple of nonzero total
+  weight bound the runs by `busGkrErr d bi + M (A - 1) + M - 1` (union of `verify_gkr_sound` over
+  the bus's tables and `logup_count` through `bal_count`).
+- `Dsig.Piop.PiopSoundSat`: `admissible_of_validate` (`validateDescriptor d = .ok ()` gives
+  `Admissible d`: log-rows 1..24, gate degree <= 8 on resolved tables, resolved bus tables,
+  affine unit-numerator selectors and multiplicities, equal arities, 1..64 LinMem push/pop
+  terms; proved through the elaborated `for` loops), and from it `hN`, `hdeg`, `termAffine`.
+  `unit_value`: gates holding, a unit numerator is 0 or 1 on every row. `logup_hyps`,
+  `before_hyps`, `linmem_hyps`: a failing bus clause, gates holding, gives
+  `verify_bus_sound`'s hypotheses on that bus (no deferred columns); LinMem through
+  `lmEntries_weight` (pushes - pops) and the bound `64 · 2^24 < p`.
+  **`piop_sound`**: `FpHom ι`, `validateDescriptor d = .ok ()`, `S.Nodup`, `¬ Sat d pub C` give
+  `#{u ∈ S^numChallenges d | RunGood … C [] u} · |S| ≤ piopErr d · |S|^numChallenges d`, any
+  prover; `piopErr d = max (max_zc gateErr) (max_bus busErr)`. `piop_extract` is the
+  contrapositive (`Sat d pub C` from too many good runs). Axioms: propext, choice, Quot.sound.
+- `Dsig.Piop.PiopSoundBusTeeth`: on `toyBus` (one LogUp pull, Fp61, `id`) the hypotheses are
+  inhabited (`toyBus_valid`, `toyBus_honest_runGood`, `toyBus_bad_unsat`, `piopErr = 5`), and the
+  teeth `tooth_gkr_leaf` (no leaf check: fake balanced roots accepted on unsatisfying tables)
+  and `tooth_balance` (no balance check: honest GKR accepted on unsatisfying tables), each
+  rejected by `verify`.
+
 ### Open, in order
 
-1. **Whole-run GKR placement: done** (`runGood_gkr`, `verify_gkr_sound` in `PiopSoundGkr`):
-   for `gkrTables d = l1 ++ ti :: l2` the GKR runs at `gkrOff d l1 = 2 + Σ_zc zcC + Σ_{l1}
-   gkrC` with `alpha`, `beta` the first two challenges, and the runs that accept with claims
-   holding while `ti`'s top roots are not `trueRoots` are at most `1 + Σ (2K + 3m)` of `|S|`.
-2. **Balance on true roots.** If every GKR table's top message has true roots, `rootOf bi k` is
-   `upN (leafTab (bi, k)) n 0` (the term's table is in `gkrTables` when it exists), so the
-   balance passing gives `BalEvent` on the bus's rows `(num(x), tuple(x))` over its terms
-   (`upN_frac`, `fracFold_frac`). `logup_count` is over the first two challenges, which needs
-   the event as a predicate on `u.take 2` (the other challenges only enter through the GKRs).
-3. **The bus clauses of `Sat`.** `tupleW` of the ι-embedded rows nonzero from a failing
-   `logupPullSat` / `beforeBoundSat` per-tuple check (`tupleWeightSum src τ ≠ tupleWeightSum
-   tgt τ`, the target numerator is `neg mult`), or `linmemBusSat` (push and pop counts differ;
-   below `p` since `64 · 2^24 < p`); selector/multiplicity booleanity from the gates
-   (`isUnitNumerator`, so the case "all gates hold"): a `linmemTermCollect = none` or a
-   `wt ∉ {0, 1}` failure of `logupPullSat` has no tuple imbalance and must be routed to
-   `verify_gate_sound` through the booleanity gate; arity equal within a bus
-   (validateDescriptor); `ι` injective so an `Fp61` sum nonzero stays nonzero.
-4. **`piop_sound`.** `¬ Sat` splits into a failing gate (`verify_gate_sound_of_not_polyGateSat`)
-   or, gates holding, a failing bus: union of the bus's tables' `gkrV_sound` bounds and
-   `logup_count`. Numerator, the maximum of
-   `max_ti (G_ti - 1 + n_ti + n_ti deg_ti)` and
-   `max_b (N_b (A_b - 1) + N_b - 1 + Σ_{ti in b} (1 + Σ_{m=1}^{n_ti - 1} (2 K_ti + 3m)))`,
-   `N_b` the bus's rows (`Σ_{terms} 2^n`). Also the validation interface: lemmas from
-   `validateDescriptor d = .ok ()` to `hN`, `haff`, `hdeg`, equal arity and booleanity, so the
-   final statement takes one admissibility hypothesis.
-5. **Hiding mode** (`verify_zk`): not started.
-6. **Teeth for items 2 and 3**: a verifier without the GKR leaf check, and one without the
-   balance check, each with a concrete accepting run on an unsatisfying `C`.
-7. **KAT gaps**: no deferred columns (`verify_deferring` with a nonempty list) and no LinMem
-   fixture (the `umem_rw` witness builder lives in `tests/dfa_and_umem.rs`).
+1. **Deferred columns.** `piop_sound` is for `deferred = []`. With deferred public columns the
+   witness is `C` on them too (`colTab`), and `Sat` reads `pub`; the statement needs `C = pub`
+   on the deferred columns as a hypothesis (or a claim on them), and `colTab_evalEmitColAt`
+   generalised.
+2. **KAT gaps**: no deferred columns (`verify_deferring` with a nonempty list) and no LinMem
+   fixture (the `umem_rw` witness builder lives in `tests/dfa_and_umem.rs`); `ZeroDenominator`
+   never exercised.
+3. **Hiding mode** (`verify_zk`, `crates/dsig-piop/src/zk.rs`): not started. Libra masking adds
+   `rho` (the masked claim `F + rho G`) and the blinded inverse check; `zk.rs` is being changed by
+   another workstream (WHIR fold plans, paired openings), so model it at HEAD and announce on the
+   bus before relying on it.
+4. **PCS composition**: `ClaimsOk` is discharged by the commitment scheme's opening soundness
+   (WHIR / binary PCS); the corollary composing it is not stated.
