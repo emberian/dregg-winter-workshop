@@ -1,0 +1,142 @@
+//! Differential KAT between `verify` and the Lean model of it (`Dsig.Piop.PiopVerifier`, run
+//! through the Fiat-Shamir channel of `Dsig.Piop.PiopFs`): honest proofs, proofs of
+//! unsatisfying witnesses, and proofs with one field element changed, truncated or extended.
+//! Each case records the descriptor bytes, the public columns, the proof bytes and the Rust
+//! verdict (rejection reason, or every evaluation claim). `Dsig/Piop/PiopKatData.lean` holds
+//! the cases, and `Dsig/Piop/PiopKat.lean` checks that the Lean verdict is the same on every
+//! one. This test fails if that file is not what the Rust side produces now; with
+//! `DSIG_WRITE_PIOP_KAT=1` it rewrites it.
+
+mod common;
+
+use common::*;
+use dsig_field::Transcript;
+use dsig_piop::ir::ColumnKind;
+use dsig_piop::{IdealOracle, PiopDescriptor, Proof, VerifyError, Witness, prove, verify};
+use std::fmt::Write as _;
+
+const OUT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../lean/Dsig/Piop/PiopKatData.lean");
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn verdict(desc: &PiopDescriptor, r: Result<dsig_piop::Claims, VerifyError>) -> String {
+    let tname = |ti: &str| ti.to_string();
+    match r {
+        Ok(c) => {
+            let mut s = String::from("ok");
+            for e in &c.evals {
+                let v: Vec<u8> = e.value.to_bytes().to_vec();
+                write!(s, ";{}.{}={}", e.table, e.column, hex(&v)).unwrap();
+            }
+            s
+        }
+        Err(VerifyError::Zerocheck { table }) => format!("zerocheck:{}", tname(&table)),
+        Err(VerifyError::GkrLayer { table, layer }) => format!("gkrlayer:{table}:{layer}"),
+        Err(VerifyError::GkrLeaf { table }) => format!("gkrleaf:{table}"),
+        Err(VerifyError::ZeroDenominator { bus }) => format!("zeroden:{bus}"),
+        Err(VerifyError::Unbalanced { buses }) => format!("unbalanced:{}", buses.join(",")),
+        Err(VerifyError::Truncated) => "parse:truncated".into(),
+        Err(VerifyError::NonCanonical) => "parse:noncanonical".into(),
+        Err(VerifyError::TrailingBytes) => "parse:trailing".into(),
+        Err(VerifyError::CommitmentTooLarge) => "parse:commitment".into(),
+        Err(VerifyError::PublicInputs(e)) => {
+            let _ = desc;
+            format!("public:{e:?}")
+        }
+    }
+}
+
+fn publics(w: &Witness) -> String {
+    let desc = w.descriptor();
+    let p = w.public_inputs();
+    let mut parts = Vec::new();
+    for (ti, t) in desc.tables().iter().enumerate() {
+        for (ci, c) in t.columns().iter().enumerate() {
+            if c.kind() == ColumnKind::Public {
+                let vals: Vec<String> = p.get(t.name(), c.name()).unwrap().iter().map(|v| v.value().to_string()).collect();
+                parts.push(format!("{ti}.{ci}={}", vals.join(",")));
+            }
+        }
+    }
+    if parts.is_empty() { "-".into() } else { parts.join(";") }
+}
+
+/// The offset of the first prover field element (after the commitment blobs).
+fn first_element(desc: &PiopDescriptor, bytes: &[u8]) -> usize {
+    let committed = desc.tables().iter().filter(|t| t.columns().iter().any(|c| c.kind() == ColumnKind::Committed)).count();
+    let mut at = 0;
+    for _ in 0..committed {
+        let len = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+        at += 4 + len;
+    }
+    at
+}
+
+fn cases(name: &str, cbor: &[u8], w: &Witness, tamper: bool, out: &mut String) {
+    let desc = w.descriptor();
+    let mut oracle = IdealOracle::new();
+    let (proof, _) = prove(w, &mut oracle, &mut Transcript::new(PROTOCOL)).expect("witness complete");
+    let bytes = proof.into_bytes();
+    let pubs = publics(w);
+    let mut emit = |label: String, b: Vec<u8>| {
+        let r = verify(&w.public_inputs(), &Proof::from_bytes(b.clone()), &mut Transcript::new(PROTOCOL));
+        writeln!(out, "case {label} {} {} {pubs} {} {}", hex(PROTOCOL), hex(cbor), hex(&b), verdict(desc, r)).unwrap();
+    };
+    emit(format!("{name}/proof"), bytes.clone());
+    if !tamper {
+        return;
+    }
+    let start = first_element(desc, &bytes);
+    let elems = (bytes.len() - start) / 40;
+    // Twenty elements spread over the stream, each with its low bit flipped (still canonical
+    // unless the value was p - 1).
+    for j in 0..20 {
+        let e = j * elems / 20 + (j % 3);
+        let mut b = bytes.clone();
+        b[start + 40 * e.min(elems - 1)] ^= 1;
+        emit(format!("{name}/flip{e}"), b);
+    }
+    let mut b = bytes.clone();
+    b[5] ^= 1;
+    emit(format!("{name}/commit"), b);
+    emit(format!("{name}/short"), bytes[..bytes.len() - 1].to_vec());
+    emit(format!("{name}/long"), [bytes.clone(), vec![0]].concat());
+}
+
+fn kat() -> String {
+    let mut out = String::new();
+    let box_desc = load(KRIPKE_BOX_CBOR, KRIPKE_BOX_PIN);
+    cases("box", KRIPKE_BOX_CBOR, &box_witness(&box_desc, &BOX_EDGES, &[0, 4, 9]), true, &mut out);
+    cases("box_bad_claim", KRIPKE_BOX_CBOR, &box_witness(&box_desc, &BOX_EDGES, &[3]), false, &mut out);
+    let edges: Vec<(u64, u64)> = BOX_EDGES.iter().copied().filter(|e| *e != (0, 3)).collect();
+    cases("box_missing_edge", KRIPKE_BOX_CBOR, &box_witness(&box_desc, &edges, &[3]), false, &mut out);
+    let vpa_desc = load(DETVPA_CBOR, DETVPA_PIN);
+    cases("vpa", DETVPA_CBOR, &detvpa_witness(&vpa_desc, r#"{"a":"secret"}"#, 6..12), true, &mut out);
+    out
+}
+
+fn lean_file(kat: &str) -> String {
+    let mut s = String::from(
+        "/-\n# `Dsig.Piop.PiopKatData` — differential KAT cases for the PIOP verifier\n\nWritten by \
+         `crates/dsig-piop/tests/piop_verifier_kat.rs` (`DSIG_WRITE_PIOP_KAT=1`); do not edit. One \
+         case per line: name, protocol label, descriptor dCBOR, public columns, proof bytes, the Rust \
+         verdict.\n-/\nnamespace Dsig.Piop.PiopKat\n\ndef katLines : List String := [\n",
+    );
+    let lines: Vec<String> = kat.lines().map(|l| format!("  \"{l}\"")).collect();
+    s.push_str(&lines.join(",\n"));
+    s.push_str("\n]\n\nend Dsig.Piop.PiopKat\n");
+    s
+}
+
+#[test]
+fn lean_kat_file_is_current() {
+    let want = lean_file(&kat());
+    if std::env::var("DSIG_WRITE_PIOP_KAT").is_ok() {
+        std::fs::write(OUT, &want).unwrap();
+        return;
+    }
+    let have = std::fs::read_to_string(OUT).expect("PiopKatData.lean exists (DSIG_WRITE_PIOP_KAT=1 writes it)");
+    assert!(have == want, "PiopKatData.lean is stale: rerun with DSIG_WRITE_PIOP_KAT=1 and rerun the Lean check");
+}
