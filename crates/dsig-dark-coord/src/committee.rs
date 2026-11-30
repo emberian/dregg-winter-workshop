@@ -2,7 +2,7 @@
 //! and a consistent public bulletin board. Each instance starts with an OS
 //! seed, sending it only to the preceding role. Roles never share a master seed.
 use crate::Error;
-use crate::circuit::{Circuit, Replicated, Shares, open};
+use crate::circuit::{Circuit, Replicated, Shares};
 use dsig_field::Fp;
 use dsig_field::fp::P;
 use dsig_field::rng::XofRng;
@@ -62,6 +62,8 @@ pub(crate) trait Physical: Circuit<W = Shares<u64>> {
     fn reveal(&mut self, w: Shares<u64>) -> Result<u64, Error> {
         Ok(self.reveal_vec(&[w])?[0])
     }
+    /// Open shared words: [`Physical::complete`], then [`Physical::compare_views`], so a
+    /// forwarded component that differs from the other holder's makes every party fail.
     fn reveal_vec(&mut self, ws: &[Shares<u64>]) -> Result<Vec<u64>, Error>;
     fn coin_fp(&mut self) -> Shares<Fp>;
     fn mul_fp_vec(&mut self, a: &[Shares<Fp>], b: &[Shares<Fp>]) -> Vec<Shares<Fp>>;
@@ -111,7 +113,10 @@ impl Physical for Replicated {
         }
     }
     fn reveal_vec(&mut self, ws: &[Shares<u64>]) -> Result<Vec<u64>, Error> {
-        Ok(ws.iter().map(|&w| open(w)).collect())
+        self.status()?;
+        let v = crate::active::open(self, ws);
+        self.compare_views()?;
+        Ok(v)
     }
     fn coin_fp(&mut self) -> Shares<Fp> {
         Shares(array::from_fn(|i| self.tapes[i].fp()))
@@ -144,7 +149,10 @@ impl Physical for Replicated {
         out
     }
     fn reveal_fp_vec(&mut self, xs: &[Shares<Fp>]) -> Result<Vec<Fp>, Error> {
-        Ok(xs.iter().map(|w| w.0[0] + w.0[1] + w.0[2]).collect())
+        self.status()?;
+        let v = crate::active::open(self, xs);
+        self.compare_views()?;
+        Ok(v)
     }
     fn count(&self) -> u64 {
         self.gates
@@ -309,18 +317,10 @@ impl<L: Channels> Physical for Role<L> {
         })
     }
     fn reveal_vec(&mut self, ws: &[Shares<u64>]) -> Result<Vec<u64>, Error> {
-        let j = (self.index + 1) % 3;
-        let send: Vec<u64> = ws.iter().map(|w| w.0[j]).collect();
-        let mut recv = vec![0u64; ws.len()];
-        if !self.failed && !ws.is_empty() && self.links.rotate(&send, &mut recv).is_err() {
-            self.failed = true;
-        }
         self.status()?;
-        Ok(ws
-            .iter()
-            .zip(recv)
-            .map(|(w, third)| w.0[self.index] ^ w.0[j] ^ third)
-            .collect())
+        let v = crate::active::open(self, ws);
+        self.compare_views()?;
+        Ok(v)
     }
     fn coin_fp(&mut self) -> Shares<Fp> {
         let mut w = Shares::default();
@@ -356,18 +356,10 @@ impl<L: Channels> Physical for Role<L> {
             .collect()
     }
     fn reveal_fp_vec(&mut self, xs: &[Shares<Fp>]) -> Result<Vec<Fp>, Error> {
-        let j = (self.index + 1) % 3;
-        let send: Vec<u64> = xs.iter().map(|w| w.0[j].value()).collect();
-        let mut recv = vec![0u64; xs.len()];
-        if !self.failed && !xs.is_empty() && self.links.rotate(&send, &mut recv).is_err() {
-            self.failed = true;
-        }
         self.status()?;
-        Ok(xs
-            .iter()
-            .zip(recv)
-            .map(|(w, third)| w.0[self.index] + w.0[j] + Fp::new(third % P))
-            .collect())
+        let v = crate::active::open(self, xs);
+        self.compare_views()?;
+        Ok(v)
     }
     fn count(&self) -> u64 {
         self.gates
