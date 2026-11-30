@@ -86,11 +86,22 @@ impl Party {
         for (j, g) in others.iter().zip(got) {
             assert_eq!(dec_u64(&g), mine, "custodian {}: mask prefill counts differ from custodian {j}'s", self.id);
         }
+        // In chunks, so generation never holds more than one chunk's intermediate products; `d` stores nothing (its
+        // shares are zeros) and only counts.
+        const CHUNK: usize = 1 << 15;
         for d in 0..3 {
-            if counts[d] > 0 {
-                let b = self.df_mask_bits(d, counts[d]);
-                self.mask_pool[d] = (b, 0);
+            let mut left = counts[d];
+            let (mut pool, mut count) = (Au::zeros(0), 0usize);
+            while left > 0 {
+                let k = left.min(CHUNK);
+                let b = self.df_mask_bits(d, k);
+                if self.id != d {
+                    pool.extend(&b);
+                }
+                count += k;
+                left -= k;
             }
+            self.mask_pool[d] = (pool, 0, count);
         }
     }
 
@@ -99,9 +110,10 @@ impl Party {
     pub(super) fn masks_for(&mut self, d: usize, n: usize) -> Au {
         const NB: usize = 61;
         self.masks_used[d] += n as u64;
-        let (pool, next) = &mut self.mask_pool[d];
-        if pool.len() >= NB * (*next + n) {
-            let r = pool.range(NB * *next..NB * (*next + n));
+        let me = self.id;
+        let (pool, next, count) = &mut self.mask_pool[d];
+        if *count >= *next + n {
+            let r = if me == d { Au::zeros(NB * n) } else { pool.range(NB * *next..NB * (*next + n)) };
             *next += n;
             return r;
         }

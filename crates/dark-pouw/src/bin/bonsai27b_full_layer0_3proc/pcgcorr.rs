@@ -76,7 +76,9 @@ impl Pcg {
         Self { pp: PublicParams::new(ps), own: PairKey::from_seed(id, &pair[(id + 1) % 3]), prev: PairKey::from_seed((id + 2) % 3, &pair[(id + 2) % 3]), cursor: 0, block: None }
     }
 
-    /// Block `blk` of `RING_N` slots: batch = low 20 bits of `blk` (GGM depth 20), label = the rest.
+    /// Block `blk` of `RING_N` slots: batch = low 20 bits of `blk` (GGM depth 20), label = the rest. `take`
+    /// expands the same way, many blocks at once; this one-block form is kept for the stream test.
+    #[cfg(test)]
     fn expand_block(&self, blk: u64) -> (Vec<u64>, Vec<u64>) {
         let (b, label) = (blk & ((1u64 << 20) - 1), blk >> 20);
         let one = |k: &PairKey| self.pp.expand(&k.batch_seed(b).expect("PCG batch already punctured"), label);

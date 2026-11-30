@@ -1179,7 +1179,7 @@ mod tests {
             ("silu16", Spec::one(VecSplineTable::quad256(-16.0, 32.0, silu), FN + FROT + LFQ, FN + FROT + LFQ + 4), vec![-9.0, -0.2, 3.1, 14.0]),
             ("sigmoid", Spec::one(VecSplineTable::quad256(-32.0, 64.0, sigmoid), FN + FDW, FN + FDW + 5), vec![-17.0, 0.0, 2.5, 25.0]),
             ("gates", Spec { tables: vec![gt(0.3, -1.0), gt(-1.2, 0.5), gt(1.9, 2.0)], tab_of: Some(vec![0, 1, 2, 0, 1, 2]), in_frac: FN + FDW, val_bits: FN + FDW + 5, to: None }, vec![-5.0, -0.4, 1.2, 9.0, 20.0, -25.0]),
-            ("exp", Spec::one(VecSplineTable::from_fn(12, 10, 2, 46, -1023.5, 1024.0, |x: f64| x.exp()), 23, 33), vec![-1000.0, -60.5, -3.25, -0.01, 0.4]),
+            ("exp", Spec::one(VecSplineTable::from_fn(12, 10, 2, 46, -1023.5, 1024.0, |x: f64| x.exp()), 23, 33), vec![-1000.0, -60.5, -3.25, -0.01, 0.2]),
         ];
         for (k, (t, fw, vb)) in rs.iter().enumerate() {
             let w = t.width;
@@ -1215,55 +1215,68 @@ mod tests {
         o.ys().iter().zip(pr).any(|(y, p)| !p.2.contains(y))
     }
 
-    /// Each deviation, on a trial whose first element is steep and on one whose first element is flat: the real
-    /// checker aborts both (so the abort does not depend on the input); the weakened checker accepts both, and on the
-    /// steep trial the output is not one of the two table evaluations of its input (or, for the MAC-half error, the
-    /// output wire's MACs are wrong).
+    /// Each deviation, on trials whose elements are all steep and on trials whose elements are all flat (`f = 0`
+    /// around them): the real checker aborts every one (so the abort does not depend on the input); the weakened checker
+    /// accepts every one, and on the steep trials the output differs from the exact honest output (which the pair masks
+    /// fix), or, for the MAC-half error, keeps the value and carries a wrong MAC. All but the wrong carry put every
+    /// steep output outside the honest band `{p_b(o), p_(b+1)(o - 2^F)}`; the wrong carry lands in the band when its
+    /// shift and the input's borrow cancel, and two buckets away (or a bucket polynomial extrapolated a whole bucket
+    /// beyond its window) otherwise, which some of the trials show.
     #[test]
     fn rejects_deviations_that_the_weakened_checker_accepts() {
         let spec = Spec::one(steep_table(), 19, 21);
-        let steep_first = vec![X_STEEP, X_FLAT, (3i128 << 19) + 77];
-        let flat_first = vec![X_FLAT, X_STEEP, (3i128 << 19) + 77];
+        // Every element of a trial is of one kind (a deviation that needs an eligible element may hit any of them).
+        let trials = |first: i128| -> Vec<Vec<i128>> { (0..6).map(|r| vec![first + r * 7919, first + 100_003 + r, first + 300_007 - r * 13]).collect() };
         let bind = Cfg { weaken_bind: true, ..Default::default() };
         let bind_mac = Cfg { weaken_bind: true, weaken_mac: true, ..Default::default() };
         let bits = Cfg { weaken_bits: true, ..Default::default() };
         let mac = Cfg { weaken_mac: true, ..Default::default() };
-        // (class, what the weakened checker turns off, the wrong output is a wrong MAC rather than a wrong value)
-        for (class, weak, mac_only) in [
+        // (class, what the weakened checker turns off, the wrong output is a wrong MAC rather than a wrong value, every
+        // steep output leaves the honest band)
+        for (class, weak, mac_only, all_out) in [
             // The key point one bucket off (payload and MAC half honest): the point check.
-            ("rs_point", bind, false),
+            ("rs_point", bind, false, true),
             // The wrong carry with the key and payload that follow it: the bit check (the bits still sum to S).
-            ("rs_carry", bits, false),
+            ("rs_carry", bits, false, false),
             // The payload (1, r_low + 1, (r_low + 1)^2), consistent MAC half: the payload check.
-            ("rs_payload", bind, false),
+            ("rs_payload", bind, false, true),
             // The MAC half + 1 (plane p): the MAC-half check, and every MAC check of the key output's forms.
-            ("rs_mac", bind_mac, true),
+            ("rs_mac", bind_mac, true, false),
             // A blended key (plane p value half): the one-hot check, and the MAC checks (the MAC half is unchanged).
-            ("rs_blend", bind_mac, false),
+            ("rs_blend", bind_mac, false, true),
             // The dealer keys and authenticates with q_da + 2^F: the pair-value MAC and the point check.
-            ("rs_dealer_q", bind_mac, false),
+            ("rs_dealer_q", bind_mac, false, true),
             // An evaluator shifts by q_ab + 2^F: its key share is read one bucket off; the output's MAC check.
-            ("rs_eval_q", mac, false),
+            ("rs_eval_q", mac, false, true),
             // Plane-mixed carry: plane q deals the wrong carry (key, payload, bits of that plane follow it).
-            ("rs_carry_q", bits, false),
+            ("rs_carry_q", bits, false, true),
             // Plane-mixed payload: plane q reads r_low + 1.
-            ("rs_payload_q", bind, false),
+            ("rs_payload_q", bind, false, true),
         ] {
-            for (first, xs) in [("steep", &steep_first), ("flat", &flat_first)] {
+            for (first, x0) in [("steep", X_STEEP), ("flat", X_FLAT)] {
                 let tag = format!("dev-{class}-{first}");
-                let real = run(&tag, Cfg { tamper: Some((class, 3)), ..Default::default() }, &spec, &[xs.clone(), xs.clone()]);
+                let ts = trials(x0);
+                let real = run(&tag, Cfg { tamper: Some((class, 3)), ..Default::default() }, &spec, &ts);
                 assert!(real.iter().all(|o| *o == Outcome::Abort), "{class} ({first} first): the real checker did not abort: {real:?}");
-                let w = run(&tag, Cfg { tamper: Some((class, 3)), ..weak }, &spec, &[xs.clone(), xs.clone()]);
-                for o in &w {
-                    let Outcome::Out { mac_ok, call, .. } = o else { panic!("{class} ({first} first): the weakened checker did not accept: {o:?}") };
-                    if first == "steep" {
-                        let pr = predict(&tag, *call, &spec, xs);
-                        if mac_only {
-                            assert!(!mac_ok && !outside(o, &pr), "{class}: the MAC-half error leaves the value and breaks the MAC");
-                        } else {
-                            assert!(outside(o, &pr), "{class}: the weakened checker's output is still a table value of its input: {o:?} {pr:?}");
-                        }
+                let w = run(&tag, Cfg { tamper: Some((class, 3)), ..weak }, &spec, &ts);
+                let mut out_of_band = 0;
+                for (o, xs) in w.iter().zip(&ts) {
+                    let Outcome::Out { y, mac_ok, call } = o else { panic!("{class} ({first} first): the weakened checker did not accept: {o:?}") };
+                    if first != "steep" {
+                        continue;
                     }
+                    let pr = predict(&tag, *call, &spec, xs);
+                    if mac_only {
+                        assert!(!mac_ok && y.iter().zip(&pr).all(|(y, p)| *y == p.3), "{class}: the MAC-half error leaves the value and breaks the MAC");
+                        continue;
+                    }
+                    assert!(y.iter().zip(&pr).any(|(y, p)| *y != p.3), "{class}: the weakened checker's output is the honest one: {o:?} {pr:?}");
+                    out_of_band += outside(o, &pr) as usize;
+                }
+                if first == "steep" && !mac_only {
+                    eprintln!("{class}: weakened checker, {out_of_band} of {} steep outputs outside the honest band", ts.len());
+                    assert!(out_of_band > 0, "{class}: no steep output left the honest band");
+                    assert!(!all_out || out_of_band == ts.len(), "{class}: a steep output stayed in the honest band");
                 }
             }
         }
@@ -1300,9 +1313,9 @@ mod tests {
         }
     }
 
-    /// The zero test's hand-over is padded: no custodian reads its own missing key part `-Delta_r` (the dealer's MAC
-    /// share of the unit test `C_0 - 1` is `-Delta_(d+1)` when the zero test's dealer is the key dealer). With the raw
-    /// hand-over (`raw_handover`) the same runs hand one over.
+    /// The zero test's hand-over is padded: no custodian reads its own missing key part `-Delta_r`. Under
+    /// [`PointCheck::Cubic`] the zero test's dealer is the key dealer `d`, whose MAC share of the unit test `C_0 - 1` is
+    /// the bare constant term `-Delta_(d+1)`; with the raw hand-over (`raw_handover`) custodian `d + 1` reads it.
     #[test]
     fn zero_test2_hand_over_does_not_reveal_a_key_part() {
         for raw in [false, true] {
@@ -1325,7 +1338,9 @@ mod tests {
                         // Calls rotate the zero test's dealer through every custodian.
                         for r in 0..3 {
                             let xa = p.pair_value(1, 2, &[X_STEEP + r, X_FLAT]);
-                            let _ = p.spline_v2(&spec, &xa);
+                            // The cubic variant's extra gate makes the zero test's dealer the key dealer, whose share
+                            // of `C_0 - 1` is the bare constant term `-Delta_(d+1)`.
+                            let _ = p.spline_rns(&spec, &xa, PointCheck::Cubic);
                         }
                         p.flush();
                         (std::mem::take(&mut p.zero_test_seen), p.dk, p.dk_q)
