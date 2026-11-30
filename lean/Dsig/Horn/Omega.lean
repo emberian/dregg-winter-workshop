@@ -15,7 +15,11 @@ progress measure on a product game (`Dsig.Horn.Parity.parityDescriptor_sound`).
   `(w₀, q₀)`. So some infinite path of `M` from `w₀` has a run of `B` on its letters that visits
   accepting states infinitely often.
 
-Product positions are `w * Q + q` for a world `w` and an automaton state `q < Q`. -/
+Product positions are `w * Q + q` for a world `w` and an automaton state `q < Q`.
+
+`eve_owned_dpa_product_accepts_false_universal`: the universal theorem needs the product owned by
+Adam. Owned by Eve, the product of a structure and "letter 0 recurs" is won although one path
+violates the property. -/
 namespace Dsig.Horn.Omega
 
 open Dsig.Horn.Parity
@@ -150,5 +154,67 @@ theorem somePath_accepted_of_eveWins {M : Kripke} {letter : Nat → Nat} {B : Nb
     split at h2
     · assumption
     · cases h2
+
+/-! ## Ownership matters -/
+
+/-- `0 → 0, 1` and `1 → 1`; the letter of a world is the world. -/
+def forkLoop : Kripke where
+  worlds := 2
+  props := 0
+  succs w := if w = 0 then [0, 1] else [1]
+  label _ _ := false
+
+/-- "Letter 0 recurs": the state is the last letter read, priority 2 after a 0 and 1 after a 1. -/
+def gf0 : Dpa where
+  Q := 2
+  init := 0
+  step _ a := if a = 0 then 0 else 1
+  prio q := if q = 0 then 2 else 1
+
+/-- The same product owned by Eve. -/
+def dpaProductEve (M : Kripke) (letter : Nat → Nat) (D : Dpa) : Game :=
+  { dpaProduct M letter D with eve := fun _ => true }
+
+theorem gf0_fails_on_some_path :
+    ¬ ∀ π : Nat → Nat, π 0 = 0 → (∀ n, π (n + 1) ∈ forkLoop.succs (π n)) → DpaAccepts gf0 (run gf0 id π) := by
+  intro h
+  let π : Nat → Nat := fun n => if n = 0 then 0 else 1
+  have hpath : ∀ n, π (n + 1) ∈ forkLoop.succs (π n) := fun n => by
+    cases n <;> simp [π, forkLoop]
+  obtain ⟨p, hp, hinf, -⟩ := h π rfl hpath
+  have hlate : ∀ m, run gf0 id π (m + 2) = 1 := fun m => by
+    show gf0.step _ (π (m + 1)) = 1
+    simp [gf0, π]
+  obtain ⟨m, hm, hmp⟩ := hinf 2
+  obtain ⟨k, rfl⟩ : ∃ k, m = k + 2 := ⟨m - 2, by omega⟩
+  rw [hlate] at hmp
+  simp [gf0] at hmp
+  omega
+
+/-- Owned by Eve, the product of `forkLoop` and `gf0` is won by staying at world 0, though one path
+of `forkLoop` is rejected; owned by Adam (the real `dpaProduct`), Eve does not win it. -/
+theorem eve_owned_dpa_product_accepts_false_universal :
+    EveWins (dpaProductEve forkLoop id gf0) (enc 2 0 0) ∧
+      ¬ EveWins (dpaProduct forkLoop id gf0) (enc 2 0 0) := by
+  have hreach : ∀ v, Reach (dpaProductEve forkLoop id gf0) (fun _ => 0) (enc 2 0 0) v → v = 0 := by
+    intro v hv
+    induction hv with
+    | refl => rfl
+    | step _ _ hσ _ => exact hσ rfl
+  refine ⟨⟨fun _ => 0, fun v hv _ => by
+      rw [hreach v hv]; decide, fun π hπ => ?_⟩,
+    fun h => gf0_fails_on_some_path fun π h0 hp =>
+      allPaths_accepted_of_eveWins (fun q a _ => by simp only [gf0]; split <;> omega) (by decide) h π h0 hp⟩
+  -- every play stays at position 0, of priority 2
+  obtain ⟨h0, hstep⟩ := hπ
+  have hz : ∀ n, π n = 0 := fun n => by
+    induction n with
+    | zero => exact h0
+    | succ n _ => exact (hstep n).2 rfl
+  refine ⟨2, rfl, fun n => ⟨n, Nat.le_refl _, by simp [hz, dpaProductEve, dpaProduct, gf0]⟩,
+    fun q' hq' hinf => ?_⟩
+  obtain ⟨m, -, hm⟩ := hinf 0
+  simp [hz, dpaProductEve, dpaProduct, gf0] at hm
+  omega
 
 end Dsig.Horn.Omega
