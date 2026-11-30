@@ -12,6 +12,7 @@ pub mod mask_bind;
 pub mod matpcg;
 pub mod prg;
 pub mod rbits3;
+pub mod rns_trunc;
 pub mod pro_rata;
 pub mod rmsnorm;
 pub mod spdz;
