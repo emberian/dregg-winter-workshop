@@ -4,8 +4,8 @@
 mathematical refinement: 26/28.** The two transpose kernels remain open.
 
 The current fixture APIs bind the 19 x86-64 and nine AArch64 exported assembly
-symbols to native ELF members in [CompiledRlibFixtures.lean](../lean/Qsag/Machine/CompiledRlibFixtures.lean)
-and [ElfFixtureSlices.lean](../lean/Qsag/Machine/ElfFixtureSlices.lean). Digests are
+symbols to native ELF members in [ElfFixtures.lean](../lean/Qsag/Machine/ElfFixtures.lean),
+which holds the pinned archive literals, their SHA-256 pins and the symbol lists. Digests are
 external freshness checks, not Lean axioms.
 
 ## Functional coverage
@@ -128,7 +128,7 @@ CARGO_PROFILE_RELEASE_LTO=false cargo build -p qsag-asm --release \
 CARGO_PROFILE_RELEASE_LTO=false cargo build -p qsag-asm --release \
   --target aarch64-unknown-linux-gnu --target-dir target/ct-audit
 python3 scripts/audit_elf_ct.py --fixture-generation current \
-  --check-fixtures lean/Qsag/Machine/CompiledRlibFixtures.lean --fixture-binding kernel-bytes \
+  --check-fixtures lean/Qsag/Machine/ElfFixtures.lean --fixture-binding kernel-bytes \
   --fixture-x86-rlib target/ct-audit/x86_64-unknown-linux-gnu/release/libqsag_asm.rlib \
   --fixture-aarch64-rlib target/ct-audit/aarch64-unknown-linux-gnu/release/libqsag_asm.rlib
 python3 scripts/sydtv_driver.py --self-test --require-z3 --check-lean
@@ -137,10 +137,10 @@ python3 scripts/isa_cosim_silicon.py --count 128 \
 python3 scripts/check_lean_policy.py
 cd lean
 LEAN_NUM_THREADS=6 \
-  lake build --wfail Qsag.Machine.CompiledRlibFixtures Qsag.Machine.ElfFixtureSlices \
+  lake build --wfail Qsag.Machine.ElfFixtures \
   Qsag.Machine.ElfInvCerts Qsag.Machine.ElfParse Qsag.Machine.McRefine \
-  Qsag.Machine.ElfBinaryVerify Qsag.Machine.ElfFixtureVerify \
-  Qsag.Machine.ElfFunctionalEquiv Qsag.Machine.SydTvTranslationValidation Qsag.Machine.IsaCosim
+  Qsag.Machine.ElfVerify Qsag.Machine.ElfFixtureVerify \
+  Qsag.Machine.ElfFunctionalEquiv Qsag.Machine.SydTv Qsag.Machine.ClmulSimd Qsag.Machine.IsaCosim
 LEAN_NUM_THREADS=6 \
   lake env lean fixtures/AuditVertical.lean
 ```
