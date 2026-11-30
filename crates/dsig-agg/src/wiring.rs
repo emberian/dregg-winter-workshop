@@ -677,17 +677,17 @@ fn dense_x(layout: &Layout, tab: &Tables, instances: usize) -> Vec<BinExt> {
 
 /// `X_g~(r_hi)` for every family, from the members alone.
 fn eval_x(layout: &Layout, tab: &Tables, eq_r: &[BinExt], instances: usize) -> Vec<BinExt> {
+    // A member `(p, chain)` contributes `eq_hi[p] * (eq_r[p] + [chain] eq_r[instances + p - 1])`;
+    // both products depend on `p` only, so they are formed once per permutation, not per family.
+    let own: Vec<BinExt> = (0..instances).map(|p| tab.eq_hi[p] * eq_r[p]).collect();
+    let prev: Vec<BinExt> = (0..instances).map(|p| if p > 0 { tab.eq_hi[p] * eq_r[instances + p - 1] } else { BinExt::ZERO }).collect();
     let mut out: Vec<BinExt> = layout
         .lane_families
         .iter()
         .map(|fam| {
             fam.members.iter().fold(BinExt::ZERO, |acc, &(p, chain)| {
                 let p = p as usize;
-                let mut r = eq_r[p];
-                if chain {
-                    r ^= eq_r[instances + p - 1];
-                }
-                acc ^ (tab.eq_hi[p] * r)
+                if chain { acc ^ own[p] ^ prev[p] } else { acc ^ own[p] }
             })
         })
         .collect();
@@ -706,6 +706,41 @@ fn eval_x(layout: &Layout, tab: &Tables, eq_r: &[BinExt], instances: usize) -> V
 }
 
 /// `Y_g(lo)` for every family, family-major (`y[g * 2048 + lo]`).
+/// `sum_g gammas[g] Y_g` without forming the `Y_g`: a lane family's `Y_g` is `eq_lo` on the
+/// bytes of its lanes (the union of its lane masks), a digest family's is `eq_lo6` on its lane.
+fn y_weight(layout: &Layout, tab: &Tables, gammas: &[BinExt]) -> Vec<BinExt> {
+    let mut coef = [BinExt::ZERO; STATE_BYTES];
+    for (fam, &gp) in layout.lane_families.iter().zip(gammas) {
+        let mut masks = [0u8; LANES];
+        for &(lane, m) in &fam.lanes {
+            masks[lane as usize] |= m;
+        }
+        for (lane, &m) in masks.iter().enumerate() {
+            for k in 0..8 {
+                if (m >> k) & 1 == 1 {
+                    coef[8 * lane + k] ^= gp;
+                }
+            }
+        }
+    }
+    let mut weight = vec![BinExt::ZERO; 1 << ROW_VARS];
+    for (c, &k) in coef.iter().enumerate() {
+        if k != BinExt::ZERO {
+            for q in 8 * c..8 * c + 8 {
+                weight[q] = k * tab.eq_lo[q];
+            }
+        }
+    }
+    let lanes = layout.lane_families.len();
+    for (l, &k) in gammas[lanes..].iter().enumerate() {
+        for (i, &e) in tab.eq_lo6.iter().enumerate() {
+            weight[64 * l + i] ^= k * e;
+        }
+    }
+    weight
+}
+/// The `Y_g` themselves (the reference [`y_weight`] is tested against).
+#[cfg(test)]
 fn dense_y(layout: &Layout, tab: &Tables) -> Vec<Vec<BinExt>> {
     let rows = 1 << ROW_VARS;
     let mut out: Vec<Vec<BinExt>> = layout
@@ -910,15 +945,15 @@ fn prove_with(
     t.absorb_ext(b"wiring/family-evals", &family_evals);
     let gamma = t.challenge_ext();
 
-    let ys = dense_y(&layout, &tab);
-    let mut weight = vec![BinExt::ZERO; 1 << ROW_VARS];
+    let mut gammas = Vec::with_capacity(family_evals.len());
     let mut claim2 = BinExt::ZERO;
     let mut gp = BinExt::ONE;
-    for (y, &ev) in ys.iter().zip(&family_evals) {
-        weight.iter_mut().zip(y).for_each(|(w, &v)| *w ^= gp * v);
+    for &ev in &family_evals {
         claim2 ^= gp * ev;
+        gammas.push(gp);
         gp *= gamma;
     }
+    let mut weight = y_weight(&layout, &tab, &gammas);
     let mut tr = table_at_hi(words, &eq_table(&r_hi));
     let mut lo_rounds = Vec::with_capacity(ROW_VARS);
     let mut r_lo = Vec::with_capacity(ROW_VARS);
@@ -1234,6 +1269,23 @@ mod tests {
         calls
     }
 
+    /// `y_weight` is `sum_g gamma^g Y_g` over the formed `Y_g`, on the 32-signature layout.
+    #[test]
+    fn y_weight_is_the_gamma_sum_of_the_y_families() {
+        let calls = many_xmss_calls(32);
+        let instances = total_permutations(&calls).next_power_of_two();
+        let s: Vec<BinExt> = (0..ROW_VARS + instances.trailing_zeros() as usize + 1).map(|i| BinExt::basis(3 * i + 2) + BinExt::ONE).collect();
+        let tab = Tables::new(&s, true);
+        let (layout, _) = analyze(wots_merkle_relation(), &calls, instances, None).unwrap();
+        let gammas: Vec<BinExt> = (0..layout.families()).map(|g| BinExt::basis(g + 5) + BinExt::Y).collect();
+        let mut want = vec![BinExt::ZERO; 1 << ROW_VARS];
+        for (y, &g) in dense_y(&layout, &tab).iter().zip(&gammas) {
+            want.iter_mut().zip(y).for_each(|(w, &v)| *w ^= g * v);
+        }
+        assert_eq!(y_weight(&layout, &tab, &gammas), want);
+        assert!(layout.lane_families.iter().any(|f| f.lanes.len() > 1));
+    }
+
     #[test]
     fn nibble_table_is_the_byte_table() {
         let s: Vec<BinExt> = (0..ROW_VARS + 8).map(|i| BinExt::basis(3 * i + 1) + BinExt::ONE).collect();
@@ -1244,7 +1296,6 @@ mod tests {
             }
         }
     }
-
 
     fn roundtrip(calls: &[Call], words: &[u64], instances: usize) -> Result<(), WiringError> {
         roundtrip_with(wots_merkle_relation(), calls, words, instances)
