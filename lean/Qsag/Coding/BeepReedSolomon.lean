@@ -43,7 +43,7 @@ variable {F : Type} [LawfulField F]
 /-! ## The code -/
 
 /-- Reed–Solomon codewords of degree at most `d`, as polynomial functions on all of `F`. -/
-def RsCode (d : Nat) (c : F → F) : Prop :=
+@[expose] def RsCode (d : Nat) (c : F → F) : Prop :=
   ∃ p : List F, p.length ≤ d + 1 ∧ ∀ x, c x = RoundPoly.evalCoeffs p x
 
 theorem evalCoeffs_map_mul (a : F) :
@@ -302,7 +302,7 @@ theorem mem_tuples_of_length {α : Type} (Fs : List α) (hFs : ∀ x : α, x ∈
     exact List.mem_flatMap.mpr ⟨x, hFs x, List.mem_map.mpr ⟨z, mem_tuples_of_length Fs hFs z, rfl⟩⟩
 
 /-- Agreement count of two functions on `D`. -/
-def agreeOn [DecidableEq F] (D : List F) (f g : F → F) : Nat :=
+@[expose] def agreeOn [DecidableEq F] (D : List F) (f g : F → F) : Nat :=
   (D.filter (fun x => decide (f x = g x))).length
 
 /-- Every codeword of degree at most `d` agreeing with `w` on at least `A` points of `D`,
