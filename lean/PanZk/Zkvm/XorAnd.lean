@@ -70,11 +70,11 @@ structure Row where
 
 def Row.Holds (w : Nat → Bool) (r : Row) : Prop := w r.out = ((r.a.val w && r.b.val w) ^^ r.c.val w)
 
-/-- A circuit: `inputs` input wires `0 .. inputs - 1`, its rows, and its output wires. -/
+/-- A circuit: `inputs` input wires `0 .. inputs - 1`, its rows, and its output forms. -/
 structure Circuit where
   inputs : Nat
   rows : List Row
-  outputs : List Nat
+  outputs : List Lin
   deriving Repr
 
 /-- The relation the coprocessor checks: every row holds. -/
@@ -134,14 +134,14 @@ theorem Sound.emit (a b c : Lin) :
   show (Lin.wire n).val w = _
   simpa [Row.Holds] using this
 
-/-- The circuit of `act` run from `inputs`, with output wires `outs` of its result. -/
-def circuit {α : Type} (inputs : Nat) (act : B α) (outs : α → List Nat) : Circuit :=
+/-- The circuit of `act` run from `inputs`, with output forms `outs` of its result. -/
+def circuit {α : Type} (inputs : Nat) (act : B α) (outs : α → List Lin) : Circuit :=
   let o := act.run inputs
   ⟨inputs, o.rows, outs o.val⟩
 
 /-- A satisfying assignment of the circuit of `act` satisfies the rows `act` appends. -/
 theorem Sound.circuit {α : Type} {act : B α} {P : (Nat → Bool) → α → Prop} (h : Sound act P)
-    (inputs : Nat) (outs : α → List Nat) (w : Nat → Bool) (hsat : Sat (circuit inputs act outs) w) :
+    (inputs : Nat) (outs : α → List Lin) (w : Nat → Bool) (hsat : Sat (circuit inputs act outs) w) :
     P w (act.run inputs).val := h inputs w hsat
 
 /-! ## Words -/
