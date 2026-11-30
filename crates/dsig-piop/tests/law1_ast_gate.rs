@@ -91,7 +91,10 @@ const AUTHORING_ALLOWLIST: &[(&str, &[&str], &str)] = &[
     ("dsig-piop/src/zk.rs", &["prove_zk"], "descriptor interpreter (zero-knowledge path): evaluates the loaded descriptor's bus terms"),
     ("dsig-ring-switch/src/prover.rs", &["eval_stage2_point", "prove_with_aux_columns"], "fixed relation of the ring-switching protocol"),
     ("dsig-spine/src/circuit.rs", &["row_poly"], "interpreter of the Lean-emitted binary gate table: weights the per-row selector bits of PanZk.Zkvm.BinaryCircuit.GateRow.rhs, authors no gate"),
+    ("dsig-spine/src/wiring.rs", &["prove_zk"], "fixed product W(x) m(x) of the generic copy/constant wiring argument (zero-knowledge path); the pairs are public statement data"),
     ("dsig-twist/src/protocol.rs", &["prove_lanes", "prove_with_statement"], "fixed lane-batching and read/write relations of the generic Twist memory argument"),
+    ("dsig-twist/src/zk.rs", &["cycle_tables", "prove_zk_core"], "fixed summands of the zero-knowledge Twist memory argument (notes/twist.md section 8.2: first and second sum-checks, lane reduction)"),
+    ("dsig-twist/src/zk_tests.rs", &["first_sumcheck_matches_the_summand_over_explicit_tables"], "test restating the fixed first zero-knowledge Twist summand over explicit tables, checked against the prover's rounds"),
 ];
 
 /// Files whose `#[cfg(test)]` modules may hold relations as test data for a generic engine
@@ -117,8 +120,6 @@ const VALUE_TYPES: &[(&str, &str, &str)] = &[
 /// sites lowers the count (to deletion when the move lands). Relative to `crates/`.
 const OPEN_MOVES: &[(&str, usize, &str)] = &[
     ("dsig-catena/src/lower.rs", 10, "M9: Catena runtime graphs to regions"),
-    ("dsig-hypergraph/src/catena_lowering.rs", 52, "M9: Catena lowering gadgets"),
-    ("dsig-hypergraph/src/cospan_hexpr.rs", 12, "M10: hexpr front end"),
     ("dsig-hypergraph/src/open_hypergraph.rs", 72, "M7: hypergraph circuit IR and builder"),
     ("dsig-hypergraph/src/pancake_catena_weld.rs", 186, "M11: Pancake/RVSDG region lowering"),
     ("dsig-hypergraph/tests/open_hypergraph.rs", 14, "M7: tests of the IR's own operations (identity, swap, singleton, op patterns of specialized graphs)"),
@@ -1198,8 +1199,13 @@ fn fn_ranges(t: &[Tok]) -> Vec<(String, usize, usize)> {
         }
         if t[k].s == "fn" && t.get(k + 1).is_some_and(|x| is_ident(&x.s)) {
             let Some(p) = (k + 2..t.len()).find(|&j| t[j].s == "(") else { continue };
-            let pe = close(t, p);
-            if let Some(b) = (pe..t.len()).find(|&j| t[j].s == "{" || t[j].s == ";").filter(|&b| t[b].s == "{") {
+            // The body is the first `{` (or `;` for a declaration) after the parameters, outside
+            // the return type's brackets: `-> [T; 3]` and `-> (A, [T; 3])` hold a `;`.
+            let mut j = close(t, p);
+            while j < t.len() && t[j].s != "{" && t[j].s != ";" {
+                j = if t[j].s == "(" || t[j].s == "[" { close(t, j) } else { j + 1 };
+            }
+            if let Some(b) = Some(j).filter(|&b| b < t.len() && t[b].s == "{") {
                 out.push((t[k + 1].s.clone(), t[k].line, t[close(t, b) - 1].line));
             }
         }
@@ -1923,3 +1929,12 @@ fn engine_fixtures_are_scoped_to_test_modules() {
     assert_eq!(v, [(5, "gate-polynomial-closure")]);
 }
 
+
+#[test]
+fn function_ranges_reach_past_array_return_types() {
+    // A `;` inside the return type (`[T; 3]`) is not the end of a declaration: the function's
+    // range is its body, so an allowlist entry for it covers its lines and nothing after it.
+    let src = "fn f(x: u8) -> (A, [B; 3]) {\n    let r = 1;\n}\nfn g() -> [u8; 2];\nfn h() {}\n";
+    let r = fn_ranges(&tokens(&lex(src)));
+    assert_eq!(r, [("f".to_string(), 0, 2), ("h".to_string(), 4, 4)]);
+}
