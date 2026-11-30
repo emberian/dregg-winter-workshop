@@ -7,17 +7,18 @@
 // is already in the evaluation domain (the digit c_i itself at j = i) and is read directly.
 //
 // A workgroup owns one column strip of ntt_body.glsl's column mode: S = 2^logs adjacent columns of one
-// n x n plane, n S <= 4096 points. Each invocation keeps the two accumulators of its n S / KS_LS points
+// n x n plane, n S <= 4096 points. Each invocation keeps two 128-bit sums for each of its n S / KS_LS points
 // in registers across the sources; a transformed digit lives only in workgroup memory, and the key words
-// are read once. Only u0 and u1 are written. Every term is reduced to a canonical residue, so the result
-// is the CPU's ks_acc_r2key word for word.
+// are read once. Only u0 and u1 are written. Each half's products over all sources (canonical, each < p^2) are
+// summed in 128 bits and reduced once: 4 p^2 < p 2^64 for p < 2^55. The result is canonical, so it is the
+// CPU's ks_acc_r2key word for word.
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 
-// KS_LS invocations per workgroup (256, 512 or 1024): each keeps 4096 / KS_LS accumulator pairs.
+// KS_LS invocations per workgroup (256, 512 or 1024): each keeps 4096 / KS_LS points' sums.
 #ifndef KS_LS
-#define KS_LS 256
+#define KS_LS 512
 #endif
 #define NTT_LS uint(KS_LS)
 layout(local_size_x = KS_LS) in;
@@ -70,8 +71,8 @@ uint addr(uint tid, uint k, uint a0, uint n, uint logs, uint cm) {
     return a0 + (q >> logs) * n + (q & cm);
 }
 
-void acc_step(uint s, bool tr, uint k, uint total, uint tid, uint a0, uint n, uint logs, uint cm, uint64_t p, uint64_t mu,
-              inout uint64_t c0, inout uint64_t c1) {
+void acc_step(uint s, bool tr, uint k, uint total, uint tid, uint a0, uint n, uint logs, uint cm, uint64_t p,
+              inout uint64_t h0, inout uint64_t l0, inout uint64_t h1, inout uint64_t l1) {
     if (tid + k * NTT_LS >= total) {
         return;
     }
@@ -85,14 +86,16 @@ void acc_step(uint s, bool tr, uint k, uint total, uint tid, uint a0, uint n, ui
     } else {
         x = ld(s, a);
     }
-    c0 = addmod(c0, montmul(x, ldb(s, a), p, mu), p);
-    c1 = addmod(c1, montmul(x, lda(s, a), p, mu), p);
+    mac128(h0, l0, x, ldb(s, a));
+    mac128(h1, l1, x, lda(s, a));
 }
 
-void out_step(uint k, uint total, uint tid, uint a0, uint n, uint logs, uint cm, uint64_t p, uint64_t c0, uint64_t c1) {
+void out_step(uint k, uint total, uint tid, uint a0, uint n, uint logs, uint cm, uint64_t p, uint64_t mu, uint64_t h0,
+              uint64_t l0, uint64_t h1, uint64_t l1) {
     if (tid + k * NTT_LS >= total) {
         return;
     }
+    uint64_t c0 = redc(h0, l0, p, mu), c1 = redc(h1, l1, p, mu);
     uint a = addr(tid, k, a0, n, logs, cm);
     if (pc.first != 0u) {
         u0[a] = c0;
@@ -110,9 +113,9 @@ void out_step(uint k, uint total, uint tid, uint a0, uint n, uint logs, uint cm,
 #else
 #define ALLK(M) M(0) M(1) M(2) M(3) M(4) M(5) M(6) M(7) M(8) M(9) M(10) M(11) M(12) M(13) M(14) M(15)
 #endif
-#define DECL(K) uint64_t x##K = 0ul, y##K = 0ul;
-#define STEP(K) acc_step(s, tr, uint(K), total, tid, a0, n, logs, cm, p, mu, x##K, y##K);
-#define OUT(K) out_step(uint(K), total, tid, a0, n, logs, cm, p, x##K, y##K);
+#define DECL(K) uint64_t h##K = 0ul, l##K = 0ul, g##K = 0ul, m##K = 0ul;
+#define STEP(K) acc_step(s, tr, uint(K), total, tid, a0, n, logs, cm, p, h##K, l##K, g##K, m##K);
+#define OUT(K) out_step(uint(K), total, tid, a0, n, logs, cm, p, mu, h##K, l##K, g##K, m##K);
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
