@@ -15,10 +15,11 @@
 //! - Mode B: as Mode A, but `out_proj` is outsourced to a fourth OS process (miner) as a `Q5` Matrix-LWE
 //!   `Dark-PoUW` job ([`modeb`]).
 //!
-//! - Mode s: as Mode A, but no custodian sees the projections: the client, as model owner, deals each of them
-//!   (rotation folded in) and `in_proj_a`/`in_proj_b` once as 2-of-3 replicated shares, and every projection stage
-//!   is an `rss_matmul` batch checked by one Freivalds test (`bonsai27b_full_layer0_3proc/rss.rs`). The norm, conv,
-//!   `A_log`/`dt_bias` and gated-norm weights are still loaded by every custodian.
+//! - Mode s: as Mode A, but no custodian sees the weights: the client, as model owner, deals the projections
+//!   (rotation folded in), `in_proj_a`/`in_proj_b`, the norm weights and the conv taps once as 2-of-3 replicated
+//!   shares; every projection stage is an `rss_matmul` batch checked by one Freivalds test, and the vectors enter
+//!   through `mul_map` (`bonsai27b_full_layer0_3proc/rss.rs`). `A_log`/`dt_bias` (inside the gate spline tables)
+//!   are still loaded by every custodian.
 //!
 //! Usage: `bonsai27b_full_layer0_3proc [--mode a|b|s|as|both] [--threads N] [--t N] [--trace] [--dealer-free] [--trunc-dual] [--spline-dual] [--fold-norm] [--tree chain|tree:W --draft B [--tree-leak-check]] [--json PATH]`
 //! (`--norm-defer-in FI`, mode a: the input RMSNorm's scalar multiplies the projection outputs, see `layer::NormDefer`;
@@ -983,7 +984,7 @@ fn client_main(args: &[String]) -> Result<(), String> {
                 "{{\"mode\":\"{}\",\"client_output_mac_ok\":{},\"description\":\"{}\",\"wall_ms\":{:.1},\"online_wall_ms\":{:.1},\"cos_y_vs_f64_reference\":{:.7},\"max_abs_err_y\":{:.4e},\"stage_cosine\":{{{}}},\"custodians\":[{}]{}}}",
                 res.mode,
                 res.client_mac_ok.map(|b| b.to_string()).unwrap_or("null".into()),
-                if res.mode == "a" { "every projection local on each share (8 u8 x s8 byte-limb planes, 0 B); products and nonlinearities in dealer-assisted 3PC with one-round vector-payload AES-DPF splines and the one-hot check" } else if res.mode == "s" { "as mode a, with the six ternary projections (rotations folded in) and in_proj_a/b secret: 2-of-3 replicated shares dealt once by the client, products by rss_matmul and one batched Freivalds check per projection stage; norm, conv, A_log/dt_bias and gated-norm weights still public" } else { "as mode a, with out_proj outsourced to a miner OS process as a Q5 Matrix-LWE Dark-PoUW job (encrypt per custodian, mine + settle, joint decryption over sockets)" },
+                if res.mode == "a" { "every projection local on each share (8 u8 x s8 byte-limb planes, 0 B); products and nonlinearities in dealer-assisted 3PC with one-round vector-payload AES-DPF splines and the one-hot check" } else if res.mode == "s" { "as mode a, with the six ternary projections (rotations folded in) and in_proj_a/b secret: 2-of-3 replicated shares dealt once by the client, products by rss_matmul and one batched Freivalds check per projection stage; RMSNorm, gated-norm and conv weights secret too (mul_map); A_log/dt_bias still public" } else { "as mode a, with out_proj outsourced to a miner OS process as a Q5 Matrix-LWE Dark-PoUW job (encrypt per custodian, mine + settle, joint decryption over sockets)" },
                 res.wall_ms,
                 res.online_wall_ms,
                 res.cos_y,

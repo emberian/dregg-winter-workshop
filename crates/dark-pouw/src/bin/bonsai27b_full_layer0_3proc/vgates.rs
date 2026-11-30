@@ -996,8 +996,10 @@ impl Party {
             (ch * CH..((ch + 1) * CH).min(n))
                 .map(|i| {
                     let t = tab(i);
-                    let mut key = VdpfKey::from_cw_bytes(t.k_bits, 2 * l, party_bit, roots[i], &off[i * kb_cw..(i + 1) * kb_cw]).expect("cw");
-                    key.root_seed[0] &= 0xfe;
+                    // the evaluator's root has its control bit cleared; `from_cw_bytes` refuses a root with it set (41f1117)
+                    let mut root = roots[i];
+                    root[0] &= 0xfe;
+                    let key = VdpfKey::from_cw_bytes(t.k_bits, 2 * l, party_bit, root, &off[i * kb_cw..(i + 1) * kb_cw]).expect("cw");
                     vdpf_eval_full_into(g, &key, &mut full, &mut sc);
                     let hat = hats[i];
                     let top = (hat >> fbits) as usize;
@@ -1178,8 +1180,10 @@ impl Party {
                 (chn * CH..((chn + 1) * CH).min(n))
                     .map(|i| {
                         let t = tab(i);
-                        let mut key = VdpfKey::from_cw_bytes(t.k_bits, 2 * l, party_bit, roots[i], &off[i * kb_cw..(i + 1) * kb_cw]).expect("cw");
-                        key.root_seed[0] &= 0xfe;
+                        // the evaluator's root has its control bit cleared; `from_cw_bytes` refuses a root with it set (41f1117)
+                        let mut root = roots[i];
+                        root[0] &= 0xfe;
+                        let key = VdpfKey::from_cw_bytes(t.k_bits, 2 * l, party_bit, root, &off[i * kb_cw..(i + 1) * kb_cw]).expect("cw");
                         vdpf_eval_full_into(g, &key, &mut full, &mut scr);
                         let hat = hats[i];
                         let top = (hat >> fbits) as usize;

@@ -175,7 +175,8 @@ theorem rss_view_same_law (c : Fin 3) (w x w' x' k : Fp61) :
 /-- The messages custodian `a` receives in `RssBatch::verify`, entry `i`: the sender's share `h i` (any function of
     the secrets and of what `a` knows) plus the sender's zero-sharing term `g i - e i`, with `g i = F(s_{d+2,d})`
     the mask `a` does not hold and `e i = F(s_{d,d+1})` the one it does (`Party::rss_handoff`; the zero test's MAC
-    share has the same form). Under `--weaken rss_mask` the message is `h i` alone, and for the shares of `W^T r`
+    share has the same form). `rss_zero` adds `e - g`, i.e. the mask enters with the opposite sign; negation is a
+    bijection of `Fp61`, so the statement covers it with `g` replaced by `-g`. Under `--weaken rss_mask` the message is `h i` alone, and for the shares of `W^T r`
     `h` determines `Δ_1` (`rss.rs`, `rss_curious`). -/
 def handoffView {m : Nat} (h e g : Fin m → Fp61) : Fin m → Fp61 := fun i => h i + g i - e i
 
