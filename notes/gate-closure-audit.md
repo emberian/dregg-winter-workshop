@@ -12,7 +12,7 @@ weakened version would accept. Everything else is **OPEN**.
 | G3a: the lift is exact on its window, for every split and pad; each opening is a bijection of its pad | CLOSED | below |
 | G3b: one corrupted custodian's whole lift view is simulatable | OPEN: no simulation proof; PCG pad uniformity assumed | below |
 | G4: `(Δ, q, C)` noise and scale reconciliation | CLOSED for `validation/`; the earlier compact `C = 2` claim was wrong and is corrected | below |
-| G5: apples-to-apples Bench 3, local kernel separated from the 3-process path | OPEN: bb2 run queued (`bb2/6959939977`), nothing archived yet | below |
+| G5: apples-to-apples Bench 3, local kernel separated from the 3-process path | OPEN: isolation harness built and self-tested; no uncontested persvati run archived yet | below |
 | `OZAKI_M17` table | CLOSED | below |
 | `H_max = 511` | CLOSED | below |
 | Lazy-MAC guard in `rtl/p61_systolic_pe.v` | CLOSED; the 7-bit counter is redundant | below |
@@ -98,10 +98,11 @@ the spike only; `validation/` runs `C = 1` with `α_t = 1`.
 3-custodian step and (by reference) the 3-OS-process `validation/` cluster. Two problems remain:
 
 1. None of the "measured" `i9-12900` figures in that note or in `notes/scaling-and-custody-validation.md` has an
-   archived result file, and they stay `[Reported]` and attributed to that machine. The `i9-12900` (hbox) can no
-   longer be kept idle, so the headline rows are being measured on `bb2` (32-core EPYC) instead:
-   `validation/measure.py` with `HFHSS_CASES=headline HFHSS_BOX=bb2` (`41f9907`, `f2974b8`, `e677a54` and the review fixes after them). Both
-   binaries report, through `buildinfo`, how they were compiled: the rustc argv cargo resolved (recorded by
+   archived result file, and they stay `[Reported]` and attributed to that machine. They have not been re-measured:
+   hbox and bb2 never offer an idle core set (other lanes build there; at load 17 on hbox and 31-38 on bb2 no
+   measurement core was even 62% idle), and on persvati, the quiet workstation designated for this, the run has not
+   yet produced an uncontested result (see below). Build provenance: both binaries report, through `buildinfo`, how
+   they were compiled: the rustc argv cargo resolved (recorded by
    `validation/build.rs` from `CARGO_ENCODED_RUSTFLAGS`), the effective `-C target-cpu` (the last one, in the
    `-C x`, `-Cx`, `--codegen x` and `--codegen=x` spellings), any argv token that overrides codegen behind the
    profile (`opt-level`, `debug-assertions`, `overflow-checks`, `target-feature`, or an `@argfile`), the
@@ -115,6 +116,30 @@ the spike only; `validation/` runs `C = 1` with `α_t = 1`.
    to merge rows from a different machine, compiler, WAL filesystem, build or case set, and discards contested
    samples. Result files are self-asserted; they are not signed. `HFHSS_BOX` is a label;
    the CPU model string and the affinity-mask size are recorded beside it.
+
+   **Isolation** (`validation/measure.py`, `44a458f` to `d0af4f4`). The harness measures on a core set rather than
+   waiting for the box: `HFHSS_CPUS=auto` takes whole physical cores from the quietest up while their summed busy
+   load fits `0.10 + 0.05 n` cores, keeps 8 (or `HFHSS_AUTO_OUTSIDE`) logical CPUs outside for the driver and the
+   box's own work, and exits 75 within seconds below 5 physical cores. Each case runs on one hardware thread per
+   physical core, at a thread count clamped to the set (rows store the requested and the run command). A capture is
+   discarded when foreign load on the set (busy time minus the benchmark's own process tree) exceeds that limit, or
+   when one foreign thread, charged per second to the core it last ran on, averages more than 0.30 cores over the
+   capture; CPU that no sampled thread accounts for is charged as one "unattributed" thread. Threads at nice ≥ 10
+   are recorded and not counted, except on the SMT siblings of the cores a case uses, where all foreign load counts.
+   That split rests on a measurement taken by the self-test on persvati: a nice-15 busy loop on the same hardware
+   threads left fixed work at 0.97-0.98 of its time alone, and on their SMT siblings slowed it 1.57-1.63x while
+   taking none of its CPU time. The self-test (`--self-test-isolation`, run at the start of every measurement)
+   requires: no intruder, and an intruder outside the set, accepted; a nice-0 busy loop on an unused set core, and
+   on each of the four workload cores, refused by both the idle gate and the capture, and charged about one and
+   about half a core; nice-15 loops on the workload's own threads accepted, with the workload keeping 90% of its CPU
+   and fixed work within 10% of its time alone; nice-15 loops on the SMT siblings refused.
+
+   **State on persvati.** The self-test passes when the box is quiet. What keeps landing on the measurement set is
+   another project's job (`/home/ember/mdpool/starkeeper/…/starkeeper_mesa`, a MESA sweep: nice 15, unpinned, one
+   full core). Whenever the outside cores are busy, the scheduler moves it onto the measurement cores, including the
+   SMT siblings of busy ones, and the harness then rightly refuses. A few rows were measured in one run with an
+   earlier version of the harness and are not archived (that version did not watch SMT siblings). A bounded retry
+   is running there. G5 stays OPEN until a run archives `validation/results/validation_headline_persvati.json`.
 2. The `66.5 s/step` reference is an earlier single-server prototype (`dark_gdn_continual.rs`, Apple M2 Max). It is
    not in this repository and was never re-measured, so every "speedup vs `66.5 s`" divides an `i9-12900` number by
    an external number from another machine.
@@ -132,3 +157,17 @@ the spike only; `validation/` runs `C = 1` with `α_t = 1`.
   tied off it still passes. The pre-fold alone keeps the 68-bit accumulator wrap-free for any `K` (if `ovf ≤ 126`,
   base plus product `< 2^68`), so the counter costs area and changes no output. Removing it would change the
   synthesized figures in `paper2/`, so it stays until the RTL is re-synthesized.
+
+## Open items (2026-11-30)
+
+- **G5.** Archive one uncontested `validation_headline_persvati.json`, with its transcript, from
+  `validation/measure.py` at `d0af4f4` or later. Then mark the custody and benchmark notes' headline rows
+  measured, citing that file and the thread counts it ran at. A retry loop is running on persvati
+  (`/home/ember/mdpool/hfhss-gates/retry.pid`); its build products there are to be removed afterwards. If persvati
+  stays contested, the remaining options are confining the foreign niced job to the outside cores for one run
+  (needs the owner's or the human's agreement) or a root-configured cpuset on one box.
+- **G1b.** Mechanize, or test, that `Z[ζ_{2 n_Y}] ⊗ O_M` admits no public splitting.
+- **G3b.** A simulation proof of one corrupted custodian's whole lift view; the PCG pads' uniformity is assumed.
+- **G4.** The connector-noise identity is tested on sampled noise (`connector_readout_noise_is_the_row_times_the_client_noise`), not mechanized.
+- **RTL.** The 7-bit MAC counter in `rtl/p61_systolic_pe.v` is redundant next to the `ovf == 127` pre-fold; removing
+  it needs the RTL re-synthesized and the `paper2/` area figures updated.
