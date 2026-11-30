@@ -56,8 +56,13 @@ pub fn cdj_dfa() -> &'static PiopDescriptor {
 
 /// The system for a statement's shape, if its glue program has been emitted.
 pub fn system(stmt: &Statement) -> Result<System, PasskeyError> {
+    system_with(stmt, crate::sha::ShaBackend::Fp)
+}
+
+/// [`system`] with the SHA-256 backend given.
+pub fn system_with(stmt: &Statement, backend: crate::sha::ShaBackend) -> Result<System, PasskeyError> {
     let (schedule, gates) = glue(stmt.cdj_len, stmt.prefix().len())
         .ok_or_else(|| PasskeyError::Artifact(format!("no glue program for clientDataJSON {} bytes, prefix {}", stmt.cdj_len, stmt.prefix().len())))?;
     let dfa = DfaCo::new(cdj_dfa(), "cdj").map_err(PasskeyError::Artifact)?;
-    System::new(schedule, gates, dfa)
+    System::with_sha(schedule, gates, dfa, backend)
 }

@@ -51,6 +51,12 @@ const LABEL_VALUE: &[u8] = b"panzk-xorand/value";
 /// `panzk-xorand-emit sha256`.
 pub const SHA256: &str = include_str!("../artifacts/sha256.xorand");
 
+/// [`SHA256`], parsed once.
+pub fn sha256() -> &'static Circuit {
+    static C: std::sync::OnceLock<Circuit> = std::sync::OnceLock::new();
+    C.get_or_init(|| Circuit::parse(SHA256).expect("the embedded SHA-256 circuit parses"))
+}
+
 /// An XOR form: a constant bit plus wires (a wire listed twice cancels).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Lin {

@@ -50,7 +50,7 @@ use dsig_twist::{ColumnId, Cycle, Init, TwistProof, TwistWitness};
 use crate::ecdsa::{self, EcdsaCo, NUMBER_BITS};
 use crate::json::DfaCo;
 use crate::schedule::{Event, Schedule};
-use crate::sha::ShaCall;
+use crate::sha::{ShaBackend, ShaCall, ShaProof};
 use crate::statement::{AUTH_DATA_LEN, Assertion, COSE_KEY_LEN, Statement, le_words};
 
 const PROTOCOL: &[u8] = b"panzk-passkey/v1";
@@ -96,7 +96,7 @@ pub struct Checks {
 pub struct PasskeyProof {
     pub opening: SpineOpening,
     pub prog: Option<CircuitProof>,
-    pub sha: [Vec<PiopSpineProof>; 3],
+    pub sha: [Vec<ShaProof>; 3],
     pub p256: Option<PiopSpineProof>,
     pub cdj: Option<PiopSpineProof>,
     pub ram: Option<TwistProof>,
@@ -109,7 +109,7 @@ impl PasskeyProof {
         let parts = [
             self.opening.byte_len(),
             self.prog.as_ref().map_or(0, CircuitProof::byte_len),
-            self.sha.iter().flatten().map(PiopSpineProof::byte_len).sum(),
+            self.sha.iter().flatten().map(ShaProof::byte_len).sum(),
             self.p256.as_ref().map_or(0, PiopSpineProof::byte_len),
             self.cdj.as_ref().map_or(0, PiopSpineProof::byte_len),
             self.ram.as_ref().map_or(0, |p| p.to_bytes().len()),
@@ -159,8 +159,14 @@ pub struct System {
 }
 
 impl System {
-    /// The system of a glue program (its gate table and schedule) and an automaton.
+    /// The system of a glue program (its gate table and schedule) and an automaton, with the
+    /// `F_p` SHA-256 backend.
     pub fn new(schedule: &str, gates: &str, dfa: DfaCo) -> Result<Self, PasskeyError> {
+        Self::with_sha(schedule, gates, dfa, ShaBackend::Fp)
+    }
+
+    /// [`System::new`] with the SHA-256 backend given.
+    pub fn with_sha(schedule: &str, gates: &str, dfa: DfaCo, backend: ShaBackend) -> Result<Self, PasskeyError> {
         let art = PasskeyError::Artifact;
         let sched = Schedule::parse(schedule).map_err(art)?;
         let sh = sched.shape;
@@ -178,9 +184,9 @@ impl System {
             return Err(art(format!("a clientDataJSON of {} bytes, the automaton takes {}", sh.cdj_len, dfa.rows())));
         }
         let sha = [
-            ShaCall::new("sha_cdj", sh.cdj_len).map_err(art)?,
-            ShaCall::new("sha_msg", MSG_LEN).map_err(art)?,
-            ShaCall::new("sha_key", KEY_LEN).map_err(art)?,
+            ShaCall::new("sha_cdj", sh.cdj_len, backend).map_err(art)?,
+            ShaCall::new("sha_msg", MSG_LEN, backend).map_err(art)?,
+            ShaCall::new("sha_key", KEY_LEN, backend).map_err(art)?,
         ];
         let ecdsa = EcdsaCo::new("p256").map_err(|e| art(format!("{e:?}")))?;
         let log_cells = (sh.cells_used + 1).next_power_of_two().trailing_zeros() as usize;
@@ -613,7 +619,7 @@ impl System {
         lap(&mut times.commit);
         let prog = if checks.prog { Some(p.run(&self.prog(), &mut rng, &mut t).map_err(|e| fail(format!("prog: {e:?}")))?) } else { None };
         lap(&mut times.prog);
-        let mut sha: [Vec<PiopSpineProof>; 3] = Default::default();
+        let mut sha: [Vec<ShaProof>; 3] = Default::default();
         for (k, call) in self.sha.iter().enumerate() {
             sha[k] = call.prove(&mut p, &run.sha[k], &mut rng, &mut t).map_err(|e| fail(format!("sha: {e}")))?;
         }

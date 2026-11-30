@@ -1,8 +1,10 @@
 //! Prove and verify the `valid` passkey vector and print the costs.
 //!
 //! ```text
-//! RUSTFLAGS='-C target-cpu=native' cargo run --release -p panzk-passkey --example passkey [VECTOR] [RUNS]
+//! RUSTFLAGS='-C target-cpu=native' cargo run --release -p panzk-passkey --example passkey [VECTOR] [RUNS] [fp|xorand]
 //! ```
+//!
+//! The third argument picks the SHA-256 backend (default `fp`).
 //!
 //! Prints the binary-field multiplication backend, the committed table size, the proof size by
 //! part, and the median prover time by phase and verifier time over `RUNS` runs (default 3).
@@ -52,8 +54,14 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let name = args.get(1).map_or("valid", String::as_str);
     let runs: usize = args.get(2).map_or(3, |r| r.parse().expect("RUNS"));
+    let backend = match args.get(3).map(String::as_str) {
+        None | Some("fp") => panzk_passkey::sha::ShaBackend::Fp,
+        Some("xorand") => panzk_passkey::sha::ShaBackend::XorAnd,
+        Some(b) => panic!("unknown backend {b}"),
+    };
     let (stmt, a) = vector(name);
-    let sys = artifacts::system(&stmt).expect("an emitted program for this shape");
+    let sys = artifacts::system_with(&stmt, backend).expect("an emitted program for this shape");
+    println!("sha256 backend: {backend:?}");
     println!("vector {name}: clientDataJSON {} bytes, {} gates, table 2^{} bits", stmt.cdj_len, sys.gates(), sys.layout().bit_vars());
     println!("threads: {}, clmul: {:?}", dsig_field::par::threads(), dsig_binfield::clmul::backend());
     let mut times = Vec::new();
