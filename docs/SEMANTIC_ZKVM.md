@@ -230,10 +230,10 @@ makes the spine its commitment scheme:
 
 The slice's instance is the SHA-256 compression of `crates/dsig-realcrypto/src/sha256_circuit.rs`
 with its pinned descriptor (**reused**). The fold along `r_c` and the bridge are **not proved in
-Lean**. **Open.** It is now nine tenths of the slice's prover (section 8): a compression is a
-circuit of 32-bit additions and bitwise functions, and proving it over `F_p` and bridging back
-costs what the compiled program cost before section 3.4. Moving it to `GF(2)` needs the adders
-as carry chains (or a lookup); **open**, and owned with `dsig-realcrypto-zk`.
+Lean**. **Open.** It is nine tenths of the slice's prover on this backend (section 8): a
+compression is a circuit of 32-bit additions and bitwise functions, and proving it over `F_p`
+and bridging back costs what the compiled program cost before section 3.4. Section 3.5 is the
+`GF(2)` replacement, which the slice and the passkey can select instead.
 
 ### 3.4 Boolean gate circuits over `GF(2)`
 
@@ -268,6 +268,34 @@ satisfies its own equation is rejected by the wiring and accepted without that o
 Not proved: the zero-check and its sumcheck (argued in the module header, error
 `5 n / |E|`), the same gap as link 17. The interpreter of the rows, `row_poly`, is a named Law #1
 allowlist entry.
+
+### 3.5 AND constraints with XOR operands over `GF(2)`
+
+`crates/panzk-xorand`, `lean/PanZk/Zkvm/XorAnd.lean`, `lean/PanZk/Zkvm/Sha256XorAnd.lean`,
+`lean/PanZk/Zkvm/GatesXorAnd.lean`. **New** (lane `explore-zkvm`; the exploration that chose it
+is `notes/explore-zkvm.md`).
+
+A row says `w(out) = A(w) B(w) + C(w)` for XOR forms `A, B, C` over committed wires: R1CS over
+`GF(2)` with one fresh wire per row, the shape of BinarySpartan (ePrint 2026/1656) and of
+Binius64's AND constraints. XOR, rotation, shift and copying are forms and cost no row.
+`XorAndCo` checks a circuit on one segment with an outer degree-3 zero-check over the rows and an
+inner degree-2 sumcheck that reduces the three forms to one claim on the committed bits.
+
+* **SHA-256.** `compressW` builds FIPS 180-4 §6.2.2 in 23,296 rows on 24,064 wires (a `2^15`
+  segment); an addition is 32 rows with the carries as forms, never committed.
+  `sha256_xorand_sound` (**proved**): an assignment satisfying `shaCircuit` whose input wires hold
+  `hin` and `m` has outputs holding `Dsig.Emit.RealCrypto.sha256Compress hin m`, the specification
+  of section 3.3's descriptor. `panzk-xorand-emit` prints it; `check` ties the artifact to it.
+* **The program.** `lower` writes the binary gate table of section 3.4 as rows whose forms read
+  the operand wires; `lowerSat` (**proved**) gives `binary_compile_sound`'s hypothesis, so the
+  program needs no operand copies. `panzk-zkvm-emit xorand` prints it, and the slice refuses a
+  lowered table that is not row for row the lowering of its gate table.
+* **Backends.** `panzk_zkvm::Backend::XorAnd` checks both the program and every block's
+  compression this way; `panzk_passkey::sha::ShaBackend::XorAnd` the passkey's three calls.
+  `Backend::Fp` (sections 3.3 and 3.4) stays the default.
+
+Not proved: the two sumchecks (the gap of links 16b and 17), and completeness of the circuit in
+Lean (tested on random blocks). Zero knowledge: none.
 
 ## 4. Memory: Twist over committed bits
 
@@ -463,6 +491,17 @@ Each block adds about 300 kB, nearly all of it the `F_p` descriptor's PIOP proof
 BitZ bridges; the program's gate check stays at 2,360 bytes. The cost per block is the SHA-256
 coprocessor's (section 3.3), which is where the next work is.
 
+**The XOR-AND backend** (section 3.5; hbox, i9-12900 shared at load 18–44, native build,
+median of 5, `fb614d0`; `notes/explore-zkvm.md` has the full table). One thread:
+
+| payload | `F_p` + BitZ: prove / proof | XOR-AND: prove / proof | committed |
+| --- | --- | --- | --- |
+| 32 bytes | 3.10 s / 478,696 bytes | 65.8 ms / 108,538 bytes | `2^18` → `2^16` bits |
+| 128 bytes | 9.25 s / 1,176,388 bytes | 151 ms / 158,902 bytes | `2^19` → `2^17` bits |
+
+A compression's proof falls from about 284 kB to 3,160 bytes; what remains of the proof is the
+`BinPcs` opening (90% of it).
+
 **Where the design fits hardware, and where it stalls.** Committing (an additive FFT over
 `GF(2^64)` and a TurboSHAKE Merkle tree), the gate rows, Twist, wiring and the opening are
 carry-less multiplications and XORs over packed bit tables driven by 256-entry byte tables;
@@ -489,6 +528,9 @@ new axiom; *tested* means Rust tests with teeth and no Lean proof.
 | 9 | `mexec` of the externalized statement ⟸ the binary gate table is satisfied | `binary_compile_sound`, `binary_region_sound` | proved (this lane); for the `F_p` descriptor `compile_sound`, fully public column |
 | 10 | the same with only some port bits pinned | `binary_compile_sound` (every port is a committed wire) | proved (this lane) for the binary path; for the `F_p` path planned by `panzk-vcompiler` |
 | 11 | the SHA-256 descriptor computes the compression | `Dsig.Emit.RealCrypto.Sound.sha256Compress_sound` | proved (`dsig-realcrypto-zk`) |
+| 11x | (XOR-AND backend) `shaCircuit` satisfied ⟹ its outputs are `sha256Compress` of its inputs | `PanZk.Zkvm.Sha256XorAnd.sha256_xorand_sound` | proved (`explore-zkvm`); no link 16 on this backend |
+| 9x | (XOR-AND backend) the lowered gate table satisfied ⟹ the gate table's rows and copies hold | `PanZk.Zkvm.GatesXorAnd.lowerSat`, `binary_compile_sound_xorand` | proved (`explore-zkvm`) |
+| 16x | (XOR-AND backend) the rows hold ⟸ `XorAndCo`'s claim | `crates/panzk-xorand/src/lib.rs` | tested with a tooth per check; open in Lean |
 | 12 | the wiring's byte order and padding are FIPS 180-4 for a 32-byte message | `crates/panzk-zkvm/src/lib.rs` | tested |
 | 13 | Twist identities ⟺ memory consistency, and their zero-check error | `Dsig.Piop.Twist.twist_identities_iff`, `twist_read_write_zero_check` | proved (`dsig-twist`); its sumcheck composition as in `notes/twist.md` |
 | 14 | descriptor satisfiable ⟸ `dsig-piop` accepts and its claims hold | `crates/dsig-piop` | not proved in Lean |
