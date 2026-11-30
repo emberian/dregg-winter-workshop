@@ -233,32 +233,61 @@ fn overlap(a: &[(usize, bool)], b: &[(usize, bool)]) -> bool {
 ///
 /// * each fixes the table's top coordinate to `0`, so it gives the blinding half (the lanes' and
 ///   the table-blinded claims' random bits) no weight;
-/// * none gives weight to another's region: the sub-cube of positions a claim weighs (its
-///   *support*, every coordinate outside its span and blinding coordinate fixed to the point's bit
-///   there) is disjoint from every other claim's region. Disjoint regions alone do not suffice:
+/// * claims with the same region form a group, and a group's `eq(point[span], .)` vectors, stacked,
+///   have full joint rank `320 t` for `t` claims ([`group_blinding_holds`]): several claims on one
+///   column at different points (Twist's `wa` and `inc`) reveal `t` independent views of the
+///   column's random bits;
+/// * no claim gives weight to another group's region: the sub-cube of positions a claim weighs
+///   (its *support*, every coordinate outside its span and blinding coordinate fixed to the point's
+///   bit there) is disjoint from every other group's region. Disjoint regions alone do not suffice:
 ///   claim `i` can weigh claim `j`'s region and so read two linear views of those bits.
 ///
 /// With [`segment_blinding_holds`] for each claim and [`table_blinding_holds`] for the lanes and
-/// the table-blinded claims, the random bits can then be solved in order: each segment region for
-/// its own claim, then the blinding half for the lanes and table-blinded claims (which weigh the
+/// the table-blinded claims, the random bits can then be solved in order: each group's region for
+/// its own claims, then the blinding half for the lanes and table-blinded claims (which weigh the
 /// segment regions only through values already fixed). That is the joint condition
 /// `Dsig.Crypto.ZkSpine.JointSpans` assumes. The argument is not mechanised, and the check is
 /// stricter than it needs (an acyclic pattern of one claim weighing another's region would also do).
+/// A coprocessor that reveals further linear views of a region's bits besides its claims (Twist's
+/// `v` reads the increment column's) must check their joint rank itself.
 fn check_regions<E>(earlier: &[ZkClaim], claims: &[ZkClaim]) -> Result<(), ZkSpineError<E>> {
-    let mut seen: Vec<(Vec<(usize, bool)>, Vec<(usize, bool)>)> = Vec::new();
+    // (region, support, the claims' points restricted to the span)
+    let mut groups: Vec<(Vec<(usize, bool)>, Vec<(usize, bool)>, Vec<Vec<BinExt>>)> = Vec::new();
     for c in earlier.iter().chain(claims) {
-        if let Some(r) = region(c).map_err(|_| ZkSpineError::Blinding)? {
-            if c.point.is_empty() || !r.contains(&(c.point.len() - 1, false)) {
-                return Err(ZkSpineError::Blinding);
-            }
-            let support = r[1..].to_vec();
-            if seen.iter().any(|(s, q)| overlap(&support, q) || overlap(s, &r)) {
+        let Some(r) = region(c).map_err(|_| ZkSpineError::Blinding)? else { continue };
+        let Blinding::Segment { span, .. } = &c.blind else { continue };
+        if c.point.is_empty() || !r.contains(&(c.point.len() - 1, false)) {
+            return Err(ZkSpineError::Blinding);
+        }
+        let support = r[1..].to_vec();
+        let local = c.point[span.clone()].to_vec();
+        if let Some(g) = groups.iter_mut().find(|g| g.0 == r) {
+            g.2.push(local);
+            if !group_blinding_holds(&g.2) {
                 return Err(ZkSpineError::BlindingReused);
             }
-            seen.push((support, r));
+            continue;
         }
+        if groups.iter().any(|(q, s, _)| overlap(&support, q) || overlap(s, &r)) {
+            return Err(ZkSpineError::BlindingReused);
+        }
+        groups.push((r, support, vec![local]));
     }
     Ok(())
+}
+
+/// Claims on one region, given by their points on the region's span: the stacked `eq` vectors
+/// have `GF(2)`-rank `320 t`.
+pub fn group_blinding_holds(points: &[Vec<BinExt>]) -> bool {
+    if points.len() == 1 {
+        return true;
+    }
+    let tables: Vec<Vec<BinExt>> = points.iter().map(|z| eq_table(z)).collect();
+    if tables.iter().any(|t| t.len() != tables[0].len()) {
+        return false;
+    }
+    let vectors: Vec<Vec<BinExt>> = (0..tables[0].len()).map(|y| tables.iter().map(|t| t[y]).collect()).collect();
+    gf2_rank_wide(&vectors, points.len()) == 320 * points.len()
 }
 
 fn check_claims<E>(claims: &[ZkClaim], table_vars: usize) -> Result<(), ZkSpineError<E>> {
@@ -639,6 +668,26 @@ mod tests {
         assert!(segment_blinding_holds(&c.point, 15, &(LANE_VARS..15)));
         assert!(matches!(region(&c), Ok(Some(_))));
         assert_eq!(check_regions::<()>(&[], &[c]), Err(ZkSpineError::Blinding));
+    }
+
+    /// Two claims on one region are accepted only with full joint rank: at two random points of a
+    /// 9-variable span (512 vectors) they reach 640; at the same point twice they reach 320.
+    #[test]
+    fn two_claims_on_one_region_need_joint_rank() {
+        let mut rng = XofRng::from_seed([8; 32]);
+        let mut at = |p: &[BinExt]| {
+            let mut v: Vec<BinExt> = (0..9).map(|_| ext(&mut rng)).collect();
+            v.extend_from_slice(p);
+            v.push(BinExt::ZERO);
+            v
+        };
+        let tail = [BinExt::basis(4), BinExt::ZERO];
+        let (p1, p2) = (at(&tail), at(&tail));
+        assert_eq!(check_regions::<()>(&[claim(p1.clone(), 9, 0..9)], &[claim(p2, 9, 0..9)]), Ok(()));
+        assert_eq!(
+            check_regions::<()>(&[claim(p1.clone(), 9, 0..9)], &[claim(p1, 9, 0..9)]),
+            Err(ZkSpineError::BlindingReused)
+        );
     }
 
     /// Two claims with disjoint regions where the second weighs the first's region: claim `a`
