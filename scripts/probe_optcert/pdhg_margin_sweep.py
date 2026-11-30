@@ -19,8 +19,10 @@ def run(seed):
     for margin in MARGINS:
         Ab, qb, cb, lob, hib, _ = P.build_lp_ptdf(net, bd, bg, margin)
         rb = linprog(cb, A_eq=Ab[:1], b_eq=qb[:1], A_ub=-Ab[1:], b_ub=-qb[1:], bounds=list(zip(lob, hib)), method='highs')
-        if rb.status != 0:
+        if rb.status == 2:
             out[f'm{margin}'] = 'base infeasible'; continue
+        if rb.status != 0:
+            raise RuntimeError(f'base LP at margin {margin}: {rb.message}')
         yw = np.concatenate([rb.eqlin.marginals, -rb.ineqlin.marginals])
         A, q, c, lo, hi, neq = P.build_lp_ptdf(net, sd, sg, margin)
         # the certificate bounds the TRUE problem: any y >= 0 is a valid dual for the margin-0 LP,
