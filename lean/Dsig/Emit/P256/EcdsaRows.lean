@@ -60,6 +60,12 @@ structure WF : Prop where
   hUL : c.UW * c.UL = c.nbits
   hUWp : 2 ^ c.UW < p61
   hKn : c.K ≤ c.UW * c.UL
+  hoffQE : c.offQE * c.C.p < c.cfg.B ^ (c.L + c.LqE)
+  hkPull : c.pull = true → c.kBits = c.cfg.W
+  hfold : c.fold = true → foldOk c.cfg.B c.C.p c.foldPos c.foldNeg = true
+  hfoldLen : c.fold = true → c.s0L.len ≤ c.foldPos.length ∧ c.s0R.len ≤ c.foldPos.length ∧
+    c.s1L.len ≤ c.foldPos.length ∧ c.s1R.len ≤ c.foldPos.length ∧ c.s2L.len ≤ c.foldPos.length ∧
+    c.s2R.len ≤ c.foldPos.length ∧ c.s3L.len ≤ c.foldPos.length ∧ c.s3R.len ≤ c.foldPos.length
 
 theorem WF.hW (h : c.WF) : (2 : Int) ^ c.cfg.W < 2287828610704211969 := by
   have h1 := h.hB
@@ -121,9 +127,9 @@ theorem eq_of_gate {a b : Int} (h : (a - b) % (p61 : Int) = 0) (ha : 0 ≤ a ∧
 /-! ## `ec`: bits and numbers -/
 
 theorem ec_gates_split {ν : String → Int} (hg : GatesZ ν c.ecGates) :
-    GatesZ ν (boolGates ecT c.ecBitCols) ∧ GatesZ ν (c.numGates ecT c.ecNums) ∧ GatesZ ν flagGates ∧
-    GatesZ ν c.g1Gates ∧ GatesZ ν c.p2Gates ∧ GatesZ ν c.cpGates ∧ GatesZ ν c.accGates ∧
-    GatesZ ν (c.ecSlots.flatMap (slotGates c.cfg ecT)) := by
+    GatesZ ν (boolGates ecT c.ecBitCols) ∧ GatesZ ν (if c.pull then [] else c.numGates ecT c.ecNums) ∧
+    GatesZ ν flagGates ∧ GatesZ ν c.g1Gates ∧ GatesZ ν c.p2Gates ∧ GatesZ ν c.cpGates ∧
+    GatesZ ν c.accGates ∧ GatesZ ν (c.ecSlots.flatMap (slotGates c.cfg ecT)) := by
   unfold ecGates at hg
   exact ⟨hg.left.left.left.left.left.left.left, hg.left.left.left.left.left.left.right,
     hg.left.left.left.left.left.right, hg.left.left.left.left.right, hg.left.left.left.right,
@@ -132,13 +138,25 @@ theorem ec_gates_split {ν : String → Int} (hg : GatesZ ν c.ecGates) :
 theorem mem_ecBitCols_flag {k : String} (h : k ∈ ecFlagCols) : k ∈ c.ecBitCols :=
   List.mem_append_left _ (List.mem_append_left _ h)
 
-theorem mem_ecBitCols_num {nm : String} {l n : Nat} (h : (nm, l, n) ∈ c.ecNums) {k : String}
-    (hk : k ∈ bitCols nm n) : k ∈ c.ecBitCols :=
-  List.mem_append_left _ (List.mem_append_right _ (List.mem_flatMap.mpr ⟨(nm, l, n), h, hk⟩))
+theorem mem_ecBitCols_num (hp : c.pull = false) {nm : String} {l n : Nat} (h : (nm, l, n) ∈ c.ecNums)
+    {k : String} (hk : k ∈ bitCols nm n) : k ∈ c.ecBitCols := by
+  unfold ecBitCols; rw [hp]
+  exact List.mem_append_left _ (List.mem_append_right _ (List.mem_flatMap.mpr ⟨(nm, l, n), h, hk⟩))
 
-theorem mem_ecBitCols_slot {S : Slot} (h : S ∈ c.ecSlots) {k : String}
-    (hk : k ∈ slotCarryCols c.cfg S) : k ∈ c.ecBitCols :=
-  List.mem_append_right _ (List.mem_flatMap.mpr ⟨S, h, hk⟩)
+theorem mem_ecBitCols_slot (hp : c.pull = false) {S : Slot} (h : S ∈ c.ecSlots) {k : String}
+    (hk : k ∈ slotCarryCols c.cfg S) : k ∈ c.ecBitCols := by
+  unfold ecBitCols; rw [hp]
+  exact List.mem_append_right _ (List.mem_flatMap.mpr ⟨S, h, hk⟩)
+
+theorem mem_ecRangeCols_num (hp : c.pull = true) {nm : String} {l n : Nat} (h : (nm, l, n) ∈ c.ecNums)
+    {k : String} (hk : k ∈ limbCols nm l) : k ∈ c.ecRangeCols := by
+  unfold ecRangeCols; rw [if_pos hp]
+  exact List.mem_append_left _ (List.mem_flatMap.mpr ⟨(nm, l, n), h, hk⟩)
+
+theorem mem_ecRangeCols_slot (hp : c.pull = true) {S : Slot} (h : S ∈ c.ecSlots) {k : String}
+    (hk : k ∈ slotCarryCols c.cfg S) : k ∈ c.ecRangeCols := by
+  unfold ecRangeCols ecDigitCols; rw [if_pos hp, if_pos hp]
+  exact List.mem_append_right _ (List.mem_flatMap.mpr ⟨S, h, hk⟩)
 
 theorem numGates_sub {tbl : String} {nums : List (String × Nat × Nat)} {nm : String} {l n : Nat}
     (h : (nm, l, n) ∈ nums) : ∀ g ∈ packGates c.cfg.W tbl nm l n, g ∈ c.numGates tbl nums :=
@@ -147,6 +165,16 @@ theorem numGates_sub {tbl : String} {nums : List (String × Nat × Nat)} {nm : S
 theorem slotGates_sub {tbl : String} {Ss : List Slot} {S : Slot} (h : S ∈ Ss) :
     ∀ g ∈ slotGates c.cfg tbl S, g ∈ Ss.flatMap (slotGates c.cfg tbl) :=
   fun _ hg => List.mem_flatMap.mpr ⟨S, h, hg⟩
+
+theorem modSlot_cdig (nm q : String) (lhs rhs : PX) : (c.modSlot nm lhs rhs q).cdig = c.ecDig := by
+  unfold modSlot; split <;> rfl
+
+/-- Every slot of `ec` has carry digits of `ecDig` bits. -/
+theorem ecSlots_cdig : ∀ S ∈ c.ecSlots, S.cdig = c.ecDig := by
+  intro S hS
+  simp only [ecSlots, List.mem_cons, List.mem_nil_iff, or_false] at hS
+  rcases hS with rfl | rfl | rfl | rfl | rfl | rfl <;>
+    first | exact c.modSlot_cdig _ _ _ _ | rfl
 
 /-- A number committed as `n ≤ W · l` bits: limbs in `[0, 2^W)`, value the bits. -/
 theorem num_of_bits (hwf : c.WF) {ν : String → Int} (hν : InRange ν) {tbl nm : String} {l n : Nat}
@@ -165,26 +193,33 @@ theorem lval_bits_lt {ν : String → Int} : ∀ (cols : List String), (∀ k �
     simp only [List.map_cons, lval, List.length_cons, Int.pow_succ]
     rcases hk with hk | hk <;> rw [hk] <;> omega
 
+/-- The columns of `ec` that its pulls into `rng` range-check, in range (empty without `pull`). -/
+def RangeOk (ν : String → Int) : Prop := ∀ k ∈ c.ecRangeCols, 0 ≤ ν k ∧ ν k < 2 ^ c.cfg.W
+
 /-- The facts every `ec` row has, whatever its inputs. -/
 structure EcBasics (ν : String → Int) : Prop where
-  bits : ∀ k ∈ c.ecBitCols, ν k = 0 ∨ ν k = 1
+  flags : ∀ k ∈ ecFlagCols, ν k = 0 ∨ ν k = 1
   lam : (c.num "lam").Ok ν
   inv : (c.num "inv").Ok ν
   x3 : (c.num "x3").Ok ν
   y3 : (c.num "y3").Ok ν
-  q0 : (c.numQ "q0").Ok ν
-  q1 : (c.numQ "q1").Ok ν
-  q2 : (c.numQ "q2").Ok ν
-  q3 : (c.numQ "q3").Ok ν
+  q0 : (c.numQE "q0").Ok ν
+  q1 : (c.numQE "q1").Ok ν
+  q2 : (c.numQE "q2").Ok ν
+  q3 : (c.numQE "q3").Ok ν
   kx : (c.small "kx").Ok ν
   ky : (c.small "ky").Ok ν
+  carries : ∀ S ∈ c.ecSlots, ∀ k ∈ slotCarryCols c.cfg S, 0 ≤ ν k ∧ ν k < 2 ^ S.cdig
+
+theorem ec_flagbits {ν : String → Int} (hν : InRange ν) (hg : GatesZ ν c.ecGates) :
+    ∀ k ∈ ecFlagCols, ν k = 0 ∨ ν k = 1 :=
+  fun k hk => bool_sound hν (c.ec_gates_split hg).1 k (c.mem_ecBitCols_flag hk)
 
 theorem small_ok (hwf : c.WF) {ν : String → Int} (hν : InRange ν) {nm : String}
-    (hmem : (nm, 1, c.kBits) ∈ c.ecNums) (hbits : ∀ k ∈ c.ecBitCols, ν k = 0 ∨ ν k = 1)
+    (hmem : (nm, 1, c.kBits) ∈ c.ecNums) (hbits : ∀ k ∈ bitCols nm c.kBits, ν k = 0 ∨ ν k = 1)
     (hg : GatesZ ν (c.numGates ecT c.ecNums)) : (c.small nm).Ok ν := by
-  have hb : ∀ k ∈ bitCols nm c.kBits, ν k = 0 ∨ ν k = 1 := fun k hk => hbits k (c.mem_ecBitCols_num hmem hk)
-  have h := (c.num_of_bits hwf hν hmem hb hg).2 (by have := hwf.hkBits; simp; omega)
-  have hl := lval_bits_lt (bitCols nm c.kBits) hb
+  have h := (c.num_of_bits hwf hν hmem hbits hg).2 (by have := hwf.hkBits; simp; omega)
+  have hl := lval_bits_lt (bitCols nm c.kBits) hbits
   simp only [limbCols, List.range_one, List.map_cons, List.map_nil, lval, Int.mul_zero,
     Int.add_zero, bitCols, List.length_map, List.length_range] at h hl
   simp only [List.map_map] at h hl
@@ -196,21 +231,44 @@ theorem small_ok (hwf : c.WF) {ν : String → Int} (hν : InRange ν) {nm : Str
   · show ν (limbCol nm 0) ≤ ((2 ^ c.kBits - 1 : Nat) : Int)
     rw [h]; omega
 
-theorem ec_basics (hwf : c.WF) {ν : String → Int} (hν : InRange ν) (hg : GatesZ ν c.ecGates) :
-    c.EcBasics ν := by
+theorem ec_basics (hwf : c.WF) {ν : String → Int} (hν : InRange ν) (hg : GatesZ ν c.ecGates)
+    (hrg : c.RangeOk ν) : c.EcBasics ν := by
   obtain ⟨hbool, hnum, -⟩ := c.ec_gates_split hg
   have hbits := bool_sound hν hbool
-  have nb : ∀ {nm : String} {l n : Nat}, (nm, l, n) ∈ c.ecNums → (c.numQ nm).Ok ν ∨ True →
-      (∀ k ∈ limbCols nm l, 0 ≤ ν k ∧ ν k < 2 ^ c.cfg.W) := fun hmem _ =>
-    (c.num_of_bits hwf hν hmem (fun k hk => hbits k (c.mem_ecBitCols_num hmem hk)) hnum).1
-  have m : ∀ nm, (nm, c.L, c.nbits) ∈ c.ecNums → (c.num nm).Ok ν := fun nm hm =>
-    c.num_ok_of_lt (nb hm (.inr trivial))
-  have mq : ∀ nm, (nm, c.Lq, c.qbits) ∈ c.ecNums → (c.numQ nm).Ok ν := fun nm hm =>
-    c.num_ok_of_lt (nb hm (.inr trivial))
-  exact ⟨hbits, m _ (by simp [ecNums]), m _ (by simp [ecNums]), m _ (by simp [ecNums]),
-    m _ (by simp [ecNums]), mq _ (by simp [ecNums]), mq _ (by simp [ecNums]), mq _ (by simp [ecNums]),
-    mq _ (by simp [ecNums]), c.small_ok hwf hν (by simp [ecNums]) hbits hnum,
-    c.small_ok hwf hν (by simp [ecNums]) hbits hnum⟩
+  have hfl := c.ec_flagbits hν hg
+  cases hp : c.pull
+  · rw [hp] at hnum
+    simp only [Bool.false_eq_true, ↓reduceIte] at hnum
+    have nb : ∀ {nm : String} {l n : Nat}, (nm, l, n) ∈ c.ecNums →
+        (∀ k ∈ limbCols nm l, 0 ≤ ν k ∧ ν k < 2 ^ c.cfg.W) := fun hmem =>
+      (c.num_of_bits hwf hν hmem (fun k hk => hbits k (c.mem_ecBitCols_num hp hmem hk)) hnum).1
+    have m : ∀ nm, (nm, c.L, c.nbits) ∈ c.ecNums → (c.num nm).Ok ν := fun nm hm => c.num_ok_of_lt (nb hm)
+    have mq : ∀ nm, (nm, c.LqE, c.qbitsE) ∈ c.ecNums → (c.numQE nm).Ok ν := fun nm hm => c.num_ok_of_lt (nb hm)
+    have sm : ∀ nm, (nm, 1, c.kBits) ∈ c.ecNums → (c.small nm).Ok ν := fun nm hm =>
+      c.small_ok hwf hν hm (fun k hk => hbits k (c.mem_ecBitCols_num hp hm hk)) hnum
+    have hd : c.ecDig = 1 := by simp [ecDig, hp]
+    exact ⟨hfl, m _ (by simp [ecNums]), m _ (by simp [ecNums]), m _ (by simp [ecNums]),
+      m _ (by simp [ecNums]), mq _ (by simp [ecNums]), mq _ (by simp [ecNums]), mq _ (by simp [ecNums]),
+      mq _ (by simp [ecNums]), sm _ (by simp [ecNums]), sm _ (by simp [ecNums]),
+      fun S hS k hk => by
+        rw [c.ecSlots_cdig S hS, hd]; exact bit_digit (hbits k (c.mem_ecBitCols_slot hp hS hk))⟩
+  · have nr : ∀ {nm : String} {l n : Nat}, (nm, l, n) ∈ c.ecNums →
+        (∀ k ∈ limbCols nm l, 0 ≤ ν k ∧ ν k < 2 ^ c.cfg.W) := fun hmem k hk =>
+      hrg k (c.mem_ecRangeCols_num hp hmem hk)
+    have m : ∀ nm, (nm, c.L, c.nbits) ∈ c.ecNums → (c.num nm).Ok ν := fun nm hm => c.num_ok_of_lt (nr hm)
+    have mq : ∀ nm, (nm, c.LqE, c.qbitsE) ∈ c.ecNums → (c.numQE nm).Ok ν := fun nm hm => c.num_ok_of_lt (nr hm)
+    have hk := hwf.hkPull hp
+    have sm : ∀ nm, (nm, 1, c.kBits) ∈ c.ecNums → (c.small nm).Ok ν := fun nm hm => by
+      have := nr hm (limbCol nm 0) (by simp [limbCols])
+      show 0 ≤ ν (limbCol nm 0) ∧ ν (limbCol nm 0) ≤ ((2 ^ c.kBits - 1 : Nat) : Int)
+      rw [hk]
+      exact ⟨this.1, lt_pow_le_pred this.2⟩
+    have hd : c.ecDig = c.cfg.W := by simp [ecDig, hp]
+    exact ⟨hfl, m _ (by simp [ecNums]), m _ (by simp [ecNums]), m _ (by simp [ecNums]),
+      m _ (by simp [ecNums]), mq _ (by simp [ecNums]), mq _ (by simp [ecNums]), mq _ (by simp [ecNums]),
+      mq _ (by simp [ecNums]), sm _ (by simp [ecNums]), sm _ (by simp [ecNums]),
+      fun S hS k hk' => by
+        rw [c.ecSlots_cdig S hS, hd]; exact hrg k (c.mem_ecRangeCols_slot hp hS hk')⟩
 
 theorem bit_mul {a b : Int} (ha : a = 0 ∨ a = 1) (hb : b = 0 ∨ b = 1) : 0 ≤ a * b ∧ a * b ≤ 1 := by
   rcases ha with rfl | rfl <;> rcases hb with rfl | rfl <;> decide
@@ -234,8 +292,7 @@ structure EcFlags (ν : String → Int) : Prop where
 theorem ec_flags (hwf : c.WF) {ν : String → Int} (hν : InRange ν) (hg : GatesZ ν c.ecGates)
     (hkd : ν "kd" = 0 ∨ ν "kd" = 1) (hka : ν "ka" = 0 ∨ ν "ka" = 1) (hkg : ν "kg" = 0 ∨ ν "kg" = 1)
     : EcFlags ν := by
-  have hb := (c.ec_basics hwf hν hg).bits
-  have bf : ∀ k ∈ ecFlagCols, ν k = 0 ∨ ν k = 1 := fun k hk => hb k (c.mem_ecBitCols_flag hk)
+  have bf : ∀ k ∈ ecFlagCols, ν k = 0 ∨ ν k = 1 := c.ec_flagbits hν hg
   have hfa := bf "fa" (by decide)
   have hfb := bf "fb" (by decide)
   have hfc := bf "fc" (by decide)
@@ -278,7 +335,7 @@ theorem ec_flags (hwf : c.WF) {ν : String → Int} (hν : InRange ν) (hg : Gat
   have := bnd hfa; have := bnd hfb; have := bnd hfc; have := bnd hfd; have := bnd hfe; have := bnd hso
   have := bnd hsg; have := bnd hsq; have := bnd hsgq; have := bnd hi1; have := bnd hi2; have := bnd hi3
   have := bnd hgi; have := bnd hkd; have := bnd hka; have := bnd hkg
-  clear hg hb bf hν hwf hfa hfb hfc hfd hfe hso hsg hsq hsgq hi1 hi2 hi3 hgi hkd hka hkg hs1 bnd
+  clear hg bf hν hwf hfa hfb hfc hfd hfe hso hsg hsq hsgq hi1 hi2 hi3 hgi hkd hka hkg hs1 bnd
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · omega
   · omega
@@ -291,11 +348,10 @@ theorem ec_flags (hwf : c.WF) {ν : String → Int} (hν : InRange ν) (hg : Gat
   · intro h1; rw [h1] at g9; omega
   · omega
 
-theorem ec_slot (hwf : c.WF) {ν : String → Int} (hν : InRange ν) (hg : GatesZ ν c.ecGates) {S : Slot}
-    (hS : S ∈ c.ecSlots) (hl : S.lhs.Ok ν) (hr : S.rhs.Ok ν) :
+theorem ec_slot (hwf : c.WF) {ν : String → Int} (hν : InRange ν) (hg : GatesZ ν c.ecGates)
+    (hrg : c.RangeOk ν) {S : Slot} (hS : S ∈ c.ecSlots) (hl : S.lhs.Ok ν) (hr : S.rhs.Ok ν) :
     lval c.cfg.B (S.lhs.ev ν) = lval c.cfg.B (S.rhs.ev ν) :=
-  slot_sound c.cfg S ecT ν (hwf.hfitE S hS) hl hr
-    (fun k hk => (c.ec_basics hwf hν hg).bits k (c.mem_ecBitCols_slot hS hk))
+  slot_sound c.cfg S ecT ν (hwf.hfitE S hS) hl hr ((c.ec_basics hwf hν hg hrg).carries S hS)
     (gatesZ_of_mem (c.ec_gates_split hg).2.2.2.2.2.2.2 (c.slotGates_sub hS))
 
 theorem fl_ok {ν : String → Int} {k : String} (h : ν k = 0 ∨ ν k = 1) : (ECfg.fl k).Ok ν := by
@@ -305,6 +361,10 @@ theorem fl_ok {ν : String → Int} {k : String} (h : ν k = 0 ∨ ν k = 1) : (
 theorem offP_val (hwf : c.WF) (ν : String → Int) :
     lval c.cfg.B (c.offP.ev ν) = (c.offQ : Int) * c.C.p := by
   rw [offP, lval_constN c ν hwf.hoffQ, Int.natCast_mul]
+
+theorem offPE_val (hwf : c.WF) (ν : String → Int) :
+    lval c.cfg.B (c.offPE.ev ν) = (c.offQE : Int) * c.C.p := by
+  rw [offPE, lval_constN c ν hwf.hoffQE, Int.natCast_mul]
 
 theorem offLP_val (hwf : c.WF) (ν : String → Int) :
     lval c.cfg.B (c.offLP.ev ν) = (c.offL : Int) * c.C.p := by
@@ -316,44 +376,82 @@ theorem pP_val (hwf : c.WF) (ν : String → Int) : lval c.cfg.B (c.pP.ev ν) = 
 theorem pN_val (hwf : c.WF) (ν : String → Int) : lval c.cfg.B (c.pN.ev ν) = (c.C.n : Int) := by
   rw [pN, lval_constN c ν hwf.hnL]
 
-/-- The six congruences of an `ec` row, as integer identities with their quotients. -/
+theorem modSlot_ok {ν : String → Int} {nm q : String} {lhs rhs : PX} (hl : lhs.Ok ν) (hr : rhs.Ok ν)
+    (hq : (c.numQE q).Ok ν) : (c.modSlot nm lhs rhs q).lhs.Ok ν ∧ (c.modSlot nm lhs rhs q).rhs.Ok ν := by
+  unfold modSlot
+  split
+  · exact ⟨⟨⟨hl, hr⟩, trivial⟩, ⟨⟨hl, hr⟩, hq, trivial⟩⟩
+  · exact ⟨⟨hl, trivial⟩, ⟨hr, hq, trivial⟩⟩
+
+/-- **A satisfied `modSlot` is a congruence modulo `p`**, folded or not. -/
+theorem modSlot_cg (hwf : c.WF) (ν : String → Int) {nm q : String} {lhs rhs : PX}
+    (hlen : c.fold = true → lhs.len ≤ c.foldPos.length ∧ rhs.len ≤ c.foldPos.length)
+    (h : lval c.cfg.B ((c.modSlot nm lhs rhs q).lhs.ev ν) = lval c.cfg.B ((c.modSlot nm lhs rhs q).rhs.ev ν)) :
+    Cg c.C.p (lval c.cfg.B (lhs.ev ν)) (lval c.cfg.B (rhs.ev ν)) := by
+  unfold modSlot at h
+  split at h
+  · rename_i hf
+    have hok := hwf.hfold hf
+    obtain ⟨hl, hr⟩ := hlen hf
+    have fl := fold_cg hok (lhs.ev ν) (Nat.le_trans (lhs.ev_len ν) hl)
+    have fr := fold_cg hok (rhs.ev ν) (Nat.le_trans (rhs.ev_len ν) hr)
+    simp only [PX.ev, lval_ladd, lval_lmul, offPE_val c hwf, pP_val c hwf] at h
+    have hmid : Cg c.C.p
+        (lval c.cfg.B (foldL (natCols c.foldPos) (lhs.ev ν)) - lval c.cfg.B (foldL (natCols c.foldNeg) (lhs.ev ν)))
+        (lval c.cfg.B (foldL (natCols c.foldPos) (rhs.ev ν)) - lval c.cfg.B (foldL (natCols c.foldNeg) (rhs.ev ν))) := by
+      apply Cg.of_slot (u := c.offQE) (v := lval c.cfg.B ((c.numQE q).ev ν))
+      omega
+    exact (fl.symm.trans hmid).trans fr
+  · simp only [PX.ev, lval_ladd, lval_lmul, offPE_val c hwf, pP_val c hwf] at h
+    exact Cg.of_slot (u := c.offQE) (v := lval c.cfg.B ((c.numQE q).ev ν)) (by rw [Int.mul_comm _ (c.C.p : Int)] at h ⊢; omega)
+
+/-- The six congruences of an `ec` row: the four product slots modulo `p`, the two linear ones
+as integer identities with their quotients. -/
 theorem ec_slots (hwf : c.WF) {ν : String → Int} (hν : InRange ν) (hg : GatesZ ν c.ecGates)
+    (hrg : c.RangeOk ν)
     (hx1 : (c.num "x1").Ok ν) (hy1 : (c.num "y1").Ok ν) (hx2 : (c.num "x2").Ok ν) (hy2 : (c.num "y2").Ok ν) :
     let fc := ν "fc"; let fd := ν "fd"; let fe := ν "fe"
     let x1 := c.val ν "x1"; let y1 := c.val ν "y1"; let x2 := c.val ν "x2"; let y2 := c.val ν "y2"
     let x3 := c.val ν "x3"; let y3 := c.val ν "y3"; let lam := c.val ν "lam"; let inv := c.val ν "inv"
     let p : Int := c.C.p
-    fe * (inv * x2) + fd * (2 * (inv * y1)) + c.offQ * p =
-        fe * (inv * x1) + (fd + fe) * 1 + c.valQ ν "q0" * p ∧
-    fe * (lam * x2 + y1) + fd * (2 * (lam * y1)) + c.offQ * p =
-        fe * (lam * x1 + y2) + fd * (3 * (x1 * x1) + c.C.a) + c.valQ ν "q1" * p ∧
-    (fd + fe) * (lam * lam) + c.offQ * p = (fd + fe) * (x1 + x2 + x3) + c.valQ ν "q2" * p ∧
-    (fd + fe) * (lam * x1) + c.offQ * p = (fd + fe) * (lam * x3 + y1 + y3) + c.valQ ν "q3" * p ∧
+    Cg c.C.p (fe * (inv * x2) + fd * (2 * (inv * y1))) (fe * (inv * x1) + (fd + fe) * 1) ∧
+    Cg c.C.p (fe * (lam * x2 + y1) + fd * (2 * (lam * y1))) (fe * (lam * x1 + y2) + fd * (3 * (x1 * x1) + c.C.a)) ∧
+    Cg c.C.p ((fd + fe) * (lam * lam)) ((fd + fe) * (x1 + x2 + x3)) ∧
+    Cg c.C.p ((fd + fe) * (lam * x1)) ((fd + fe) * (lam * x3 + y1 + y3)) ∧
     (fc + fd) * x1 + c.offL * p = (fc + fd) * x2 + ν (limbCol "kx" 0) * p ∧
     fc * (y1 + y2) + fd * y1 + c.offL * p = fd * y2 + ν (limbCol "ky" 0) * p := by
   intro fc fd fe x1 y1 x2 y2 x3 y3 lam inv p
-  have hb := c.ec_basics hwf hν hg
-  have bf : ∀ k ∈ ecFlagCols, (ECfg.fl k).Ok ν := fun k hk => fl_ok (hb.bits k (c.mem_ecBitCols_flag hk))
+  have hb := c.ec_basics hwf hν hg hrg
+  have bf : ∀ k ∈ ecFlagCols, (ECfg.fl k).Ok ν := fun k hk => fl_ok (hb.flags k hk)
   have hfc := bf "fc" (by decide)
   have hfd := bf "fd" (by decide)
   have hfe := bf "fe" (by decide)
-  have h0 := c.ec_slot hwf hν hg (S := c.s0) (by simp [ecSlots])
-    ⟨⟨⟨hfe, hb.inv, hx2⟩, hfd, trivial, hb.inv, hy1⟩, trivial⟩ ⟨⟨⟨hfe, hb.inv, hx1⟩, ⟨hfd, hfe⟩, trivial⟩, hb.q0, trivial⟩
-  have h1 := c.ec_slot hwf hν hg (S := c.s1) (by simp [ecSlots])
-    ⟨⟨⟨hfe, ⟨hb.lam, hx2⟩, hy1⟩, hfd, trivial, hb.lam, hy1⟩, trivial⟩
-    ⟨⟨⟨hfe, ⟨hb.lam, hx1⟩, hy2⟩, hfd, ⟨trivial, hx1, hx1⟩, trivial⟩, hb.q1, trivial⟩
-  have h2 := c.ec_slot hwf hν hg (S := c.s2) (by simp [ecSlots])
-    ⟨⟨⟨hfd, hfe⟩, hb.lam, hb.lam⟩, trivial⟩ ⟨⟨⟨hfd, hfe⟩, ⟨hx1, hx2⟩, hb.x3⟩, hb.q2, trivial⟩
-  have h3 := c.ec_slot hwf hν hg (S := c.s3) (by simp [ecSlots])
-    ⟨⟨⟨hfd, hfe⟩, hb.lam, hx1⟩, trivial⟩ ⟨⟨⟨hfd, hfe⟩, ⟨⟨hb.lam, hb.x3⟩, hy1⟩, hb.y3⟩, hb.q3, trivial⟩
-  have h4 := c.ec_slot hwf hν hg (S := c.lx) (by simp [ecSlots])
+  have hlen := hwf.hfoldLen
+  have ms : ∀ {nm q : String} {L R : PX}, c.modSlot nm L R q ∈ c.ecSlots → L.Ok ν → R.Ok ν →
+      (c.numQE q).Ok ν → (c.fold = true → L.len ≤ c.foldPos.length ∧ R.len ≤ c.foldPos.length) →
+      Cg c.C.p (lval c.cfg.B (L.ev ν)) (lval c.cfg.B (R.ev ν)) := fun hS hl hr hq hl' =>
+    c.modSlot_cg hwf ν hl' (c.ec_slot hwf hν hg hrg hS (c.modSlot_ok hl hr hq).1 (c.modSlot_ok hl hr hq).2)
+  have h0 := ms (nm := "s0") (L := c.s0L) (R := c.s0R) (by simp [ecSlots, s0])
+    ⟨⟨hfe, hb.inv, hx2⟩, hfd, trivial, hb.inv, hy1⟩ ⟨⟨hfe, hb.inv, hx1⟩, ⟨hfd, hfe⟩, trivial⟩ hb.q0
+    (fun hf => ⟨(hlen hf).1, (hlen hf).2.1⟩)
+  have h1 := ms (nm := "s1") (L := c.s1L) (R := c.s1R) (by simp [ecSlots, s1])
+    ⟨⟨hfe, ⟨hb.lam, hx2⟩, hy1⟩, hfd, trivial, hb.lam, hy1⟩
+    ⟨⟨hfe, ⟨hb.lam, hx1⟩, hy2⟩, hfd, ⟨trivial, hx1, hx1⟩, trivial⟩ hb.q1
+    (fun hf => ⟨(hlen hf).2.2.1, (hlen hf).2.2.2.1⟩)
+  have h2 := ms (nm := "s2") (L := c.s2L) (R := c.s2R) (by simp [ecSlots, s2])
+    ⟨⟨hfd, hfe⟩, hb.lam, hb.lam⟩ ⟨⟨hfd, hfe⟩, ⟨hx1, hx2⟩, hb.x3⟩ hb.q2
+    (fun hf => ⟨(hlen hf).2.2.2.2.1, (hlen hf).2.2.2.2.2.1⟩)
+  have h3 := ms (nm := "s3") (L := c.s3L) (R := c.s3R) (by simp [ecSlots, s3])
+    ⟨⟨hfd, hfe⟩, hb.lam, hx1⟩ ⟨⟨hfd, hfe⟩, ⟨⟨hb.lam, hb.x3⟩, hy1⟩, hb.y3⟩ hb.q3
+    (fun hf => ⟨(hlen hf).2.2.2.2.2.2.1, (hlen hf).2.2.2.2.2.2.2⟩)
+  have h4 := c.ec_slot hwf hν hg hrg (S := c.lx) (by simp [ecSlots])
     ⟨⟨⟨hfc, hfd⟩, hx1⟩, trivial⟩ ⟨⟨⟨hfc, hfd⟩, hx2⟩, hb.kx, trivial⟩
-  have h5 := c.ec_slot hwf hν hg (S := c.ly) (by simp [ecSlots])
+  have h5 := c.ec_slot hwf hν hg hrg (S := c.ly) (by simp [ecSlots])
     ⟨⟨⟨hfc, hy1, hy2⟩, hfd, hy1⟩, trivial⟩ ⟨⟨hfd, hy2⟩, hb.ky, trivial⟩
-  simp only [s0, s1, s2, s3, lx, ly, fDE, fCD, PX.ev, SX.ev, fl, small, lval_ladd, lval_lmul, lval_lscale,
-    lval_num, lval_numQ, offP_val c hwf, offLP_val c hwf, pP_val c hwf, lval_one,
+  simp only [s0L, s0R, s1L, s1R, s2L, s2R, s3L, s3R, lx, ly, fDE, fCD, PX.ev, SX.ev, fl, small, lval_ladd,
+    lval_lmul, lval_lscale, lval_num, offLP_val c hwf, pP_val c hwf, lval_one,
     lval_constN c ν (Nat.lt_trans hwf.ha hwf.hpL)] at h0 h1 h2 h3 h4 h5
-  exact ⟨by grind, by grind, by grind, by grind, by grind, by grind⟩
+  exact ⟨h0, h1, h2, h3, by grind, by grind⟩
 
 /-- `fa`: `P3 = P2` and `fb`: `P3 = P1`, limb by limb. -/
 theorem ec_copy {ν : String → Int} (hν : InRange ν) (hg : GatesZ ν c.ecGates) :
@@ -383,21 +481,21 @@ theorem ec_copy {ν : String → Int} (hν : InRange ν) (hg : GatesZ ν c.ecGat
       limbs_eq fun i hi => eq_of_gate (gy i hi) (hν _) (hν _)⟩
 
 /-- **An `ec` row adds its inputs.** -/
-theorem ec_add (hwf : c.WF) {ν : String → Int} (hν : InRange ν) (hg : GatesZ ν c.ecGates)
+theorem ec_add (hwf : c.WF) {ν : String → Int} (hν : InRange ν) (hg : GatesZ ν c.ecGates) (hrg : c.RangeOk ν)
     (hkd : ν "kd" = 0 ∨ ν "kd" = 1) (hka : ν "ka" = 0 ∨ ν "ka" = 1) (hkg : ν "kg" = 0 ∨ ν "kg" = 1)
     (hx1 : (c.num "x1").Ok ν) (hy1 : (c.num "y1").Ok ν) (hx2 : (c.num "x2").Ok ν) (hy2 : (c.num "y2").Ok ν)
     {A B : Point} (hA : Rep c.C (ν "inf1") (c.val ν "x1") (c.val ν "y1") A)
     (hB : Rep c.C (ν "inf2") (c.val ν "x2") (c.val ν "y2") B) :
     Rep c.C (ν "inf3") (c.val ν "x3") (c.val ν "y3") (c.C.pointAdd A B) := by
-  have hb := c.ec_basics hwf hν hg
-  have bf : ∀ k ∈ ecFlagCols, ν k = 0 ∨ ν k = 1 := fun k hk => hb.bits k (c.mem_ecBitCols_flag hk)
+  have hb := c.ec_basics hwf hν hg hrg
+  have bf : ∀ k ∈ ecFlagCols, ν k = 0 ∨ ν k = 1 := hb.flags
   have hfa := bf "fa" (by decide)
   have hfb := bf "fb" (by decide)
   have hfc := bf "fc" (by decide)
   have hfd := bf "fd" (by decide)
   have hfe := bf "fe" (by decide)
   have hf := c.ec_flags hwf hν hg hkd hka hkg
-  obtain ⟨h0, h1, h2, h3, h4, h5⟩ := c.ec_slots hwf hν hg hx1 hy1 hx2 hy2
+  obtain ⟨h0, h1, h2, h3, h4, h5⟩ := c.ec_slots hwf hν hg hrg hx1 hy1 hx2 hy2
   have hcp := c.ec_copy hν hg
   have hcx : (ν "fa" + ν "fb") * c.val ν "x3" = ν "fa" * c.val ν "x2" + ν "fb" * c.val ν "x1" ∧
       (ν "fa" + ν "fb") * c.val ν "y3" = ν "fa" * c.val ν "y2" + ν "fb" * c.val ν "y1" := by
@@ -422,19 +520,18 @@ theorem ec_add (hwf : c.WF) {ν : String → Int} (hν : InRange ν) (hg : Gates
     rw [h, this] at h5; exact Cg.of_slot (by simpa using h5)
   · intro h
     have : ν "fd" = 0 := by omega
-    rw [h, this] at h0; exact Cg.of_slot (by simpa using h0)
+    rw [h, this] at h0; simpa using h0
   · intro h
     have : ν "fe" = 0 := by omega
-    rw [h, this] at h0; exact Cg.of_slot (by simpa using h0)
+    rw [h, this] at h0; simpa using h0
   · intro h
     have : ν "fd" = 0 := by omega
-    rw [h, this] at h1; exact Cg.of_slot (by simpa using h1)
+    rw [h, this] at h1; simpa using h1
   · intro h
     have : ν "fe" = 0 := by omega
-    rw [h, this] at h1; exact Cg.of_slot (by simpa using h1)
-  · intro h; rw [h] at h2; exact Cg.of_slot (by simpa using h2)
-  · intro h; rw [h] at h3; exact Cg.of_slot (by simpa using h3)
-
+    rw [h, this] at h1; simpa using h1
+  · intro h; rw [h] at h2; simpa using h2
+  · intro h; rw [h] at h3; simpa using h3
 /-! ## `ec`: the second input, and the accumulators -/
 
 theorem limbs_eq_digits {ν : String → Int} {nm : String} {B L x : Nat}
@@ -528,9 +625,9 @@ theorem ec_p2_add (hwf : c.WF) {ν : String → Int} (hν : InRange ν) (hg : Ga
     (c.num "x2").Ok ν ∧ (c.num "y2").Ok ν ∧
     Rep c.C (ν "inf2") (c.val ν "x2") (c.val ν "y2")
       (Curve.shamirSel c.gPt Q GQ (decide (ν "sg" + ν "sgq" = 1)) (decide (ν "sq" + ν "sgq" = 1))) := by
-  have hb := (c.ec_basics hwf hν hg).bits
+  have hb := c.ec_flagbits hν hg
   have bf : ∀ k ∈ ecFlagCols, 0 ≤ ν k ∧ ν k ≤ 1 := fun k hk => by
-    rcases hb k (c.mem_ecBitCols_flag hk) with h | h <;> omega
+    rcases hb k hk with h | h <;> omega
   have := bf "so" (by decide); have := bf "sg" (by decide); have := bf "sq" (by decide)
   have := bf "sgq" (by decide)
   have hone := hf.sone hka
@@ -638,6 +735,12 @@ theorem lval_zeros (B : Int) : ∀ xs : List Int, (∀ x ∈ xs, x = 0) → lval
 theorem B_cast : (c.cfg.B : Int) = (2 : Int) ^ c.cfg.W := by
   unfold LimbCfg.B; rw [Int.natCast_pow]; rfl
 
+theorem finSlots_cdig : ∀ S ∈ c.finSlots, S.cdig = 1 := by
+  simp [finSlots, n1, n2, n3, ltSlot, fx]
+
+theorem keySlots_cdig : ∀ S ∈ c.keySlots, S.cdig = 1 := by
+  simp [keySlots, ltSlot, c1, c2]
+
 /-- The integer content of row `0` of `fin`. -/
 structure FinFacts (ν : String → Int) : Prop where
   n1 : c.val ν "s" * c.val ν "w" = 1 + c.valQ ν "qa" * c.C.n
@@ -701,7 +804,9 @@ theorem fin_row (hwf : c.WF) {ν : String → Int} (hν : InRange ν) (hg : Gate
       rw [h]; omega
   have sl : ∀ S ∈ c.finSlots, S.lhs.Ok ν → S.rhs.Ok ν → lval c.cfg.B (S.lhs.ev ν) = lval c.cfg.B (S.rhs.ev ν) :=
     fun S hS hl hr => slot_sound c.cfg S finT ν (hwf.hfitF S hS) hl hr
-      (fun k hk => hbits k (List.mem_append_right _ (List.mem_flatMap.mpr ⟨S, hS, hk⟩)))
+      (fun k hk => by
+        rw [c.finSlots_cdig S hS]
+        exact bit_digit (hbits k (List.mem_append_right _ (List.mem_flatMap.mpr ⟨S, hS, hk⟩))))
       (gatesZ_of_mem hslots (c.slotGates_sub hS))
   have h1 := sl c.n1 (by simp [finSlots]) ⟨hs, hw⟩ ⟨trivial, hqa, trivial⟩
   have h2 := sl c.n2 (by simp [finSlots]) ⟨he, hw⟩ ⟨hu1, hqb, trivial⟩
@@ -796,7 +901,9 @@ theorem key_row (hwf : c.WF) {ν : String → Int} (hν : InRange ν) (hg : Gate
   have hqe := mq "qe" (by simp [keyNums])
   have sl : ∀ S ∈ c.keySlots, S.lhs.Ok ν → S.rhs.Ok ν → lval c.cfg.B (S.lhs.ev ν) = lval c.cfg.B (S.rhs.ev ν) :=
     fun S hS hl hr => slot_sound c.cfg S keyT ν (hwf.hfitK S hS) hl hr
-      (fun k hk => hbits k (List.mem_append_right _ (List.mem_flatMap.mpr ⟨S, hS, hk⟩)))
+      (fun k hk => by
+        rw [c.keySlots_cdig S hS]
+        exact bit_digit (hbits k (List.mem_append_right _ (List.mem_flatMap.mpr ⟨S, hS, hk⟩))))
       (gatesZ_of_mem hslots (c.slotGates_sub hS))
   have h1 := sl (c.ltSlot "rxc" "xc" "zxc" c.pP) (by simp [keySlots]) ⟨⟨hxc, hzxc⟩, trivial⟩ trivial
   have h2 := sl (c.ltSlot "rqx" "qx" "zqx" c.pP) (by simp [keySlots]) ⟨⟨hqx, hzqx⟩, trivial⟩ trivial

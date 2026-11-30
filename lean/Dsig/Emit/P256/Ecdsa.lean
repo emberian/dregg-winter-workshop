@@ -474,7 +474,6 @@ def p256EcdsaCfgA : ECfg :=
 
 def p256EcdsaDescriptorA : CanonicalDescriptor := ecdsaDescriptor p256EcdsaCfgA
 
--- Not yet valid: `ec_gq` carries 66 tuple entries and `ec_state` 82, above the IR cap of 64.
--- #guard (validateDescriptor p256EcdsaDescriptorA).isOk
+#guard (validateDescriptor p256EcdsaDescriptorA).isOk
 
 end Dsig.Emit.P256
