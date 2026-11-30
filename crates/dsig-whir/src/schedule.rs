@@ -105,10 +105,13 @@ impl Regime {
         }
     }
 
-    /// Whether the regime rests on refereed, proven proximity results (`ChaiFan` and
-    /// `JohnsonLinear` `2026/2056` are 2026 preprints).
+    /// Whether the regime's proximity bound is proved: `UniqueDecoding` and `Johnson` by
+    /// refereed papers ([BCIKS20] Theorems 1.4 and 1.5), `JohnsonLinear` by a machine-checked proof
+    /// (ArkLib `a5aa267`, `ReedSolomon.johnson_lineMCA_probability` with
+    /// `johnsonE0_lt_closed`; axioms `propext`, `Classical.choice`, `Quot.sound`). `ChaiFan`
+    /// (ePrint 2026/858) is a cited claim only.
     pub fn is_proven(self) -> bool {
-        matches!(self, Regime::UniqueDecoding | Regime::Johnson)
+        matches!(self, Regime::UniqueDecoding | Regime::Johnson | Regime::JohnsonLinear)
     }
 
     pub fn tag(self) -> u8 {
@@ -699,7 +702,20 @@ impl Schedule {
         Err(ScheduleError::Blinding)
     }
 
-    /// The proven regime ([`Regime::is_proven`]) with the smallest proof-size bound.
+    /// The shipped schedule of `num_vars` ([`crate::plans`]): the row's regime and fold plan at
+    /// the row's initial domain. A size without a row is refused, not given a schedule.
+    pub fn shipped(num_vars: usize, zk: bool) -> Result<Self, ScheduleError> {
+        let p = crate::plans::plan(num_vars, zk).ok_or(ScheduleError::Size)?;
+        let config = Config { num_vars, fold: DEFAULT_FOLD, regime: p.regime, target_bits: DEFAULT_TARGET_BITS, zk };
+        let s = Self::from_plan(config, p.log_domain0, p.folds.to_vec())?;
+        if s.rounds[0].log_domain != p.log_domain0 {
+            return Err(ScheduleError::Blinding);
+        }
+        Ok(s)
+    }
+
+    /// The proven regime ([`Regime::is_proven`]) with the smallest proof-size bound at fold
+    /// `fold` (a calculator entry point; shipped schedules come from [`Schedule::shipped`]).
     pub fn cheapest_proven(num_vars: usize, fold: usize, target_bits: f64, zk: bool) -> Result<Self, ScheduleError> {
         let mut best: Option<Schedule> = None;
         let mut last_err = ScheduleError::Size;
@@ -1109,7 +1125,10 @@ mod tests {
 
     #[test]
     fn default_schedules_are_pinned() {
-        let s = Schedule::cheapest_proven(20, 4, 128.0, true).unwrap();
+        // The fixed-fold unique-decoding schedules (what `WhirParams::new` shipped before
+        // `crate::plans`).
+        let ud = |zk| Schedule::new(Config { num_vars: 20, fold: 4, regime: Regime::UniqueDecoding, target_bits: 128.0, zk });
+        let s = ud(true).unwrap();
         assert_eq!(s.config.regime, Regime::UniqueDecoding);
         assert_eq!(s.vars, 21);
         assert_eq!(s.rounds.iter().map(|r| r.fold_vars).collect::<Vec<_>>(), [4, 4, 4, 3]);
@@ -1119,13 +1138,13 @@ mod tests {
         assert!(close(s.rounds[0].rate, (1048576.0 + 10480.0) / 2097152.0, 1e-12));
         assert_eq!((s.ood0, s.final_dim, s.mask_dim), (2, (1048576 + 10480usize).div_ceil(1 << 15), 66_191));
         assert!(s.rbr_bits >= s.required_rbr_bits && s.qrom_bits >= 128.0);
-        let plain = Schedule::cheapest_proven(20, 4, 128.0, false).unwrap();
+        let plain = ud(false).unwrap();
         assert_eq!(plain.rounds.iter().map(|r| r.queries).collect::<Vec<_>>(), [637, 290, 268, 265]);
         assert_eq!((plain.ood0, plain.blind_cells, plain.rounds[0].rate), (0, 0, 0.5));
-        // Every term of every default schedule meets the requirement.
+        // Every term of every shipped schedule meets the requirement.
         for n in [10, 14, 18, 22, 24] {
             for zk in [false, true] {
-                let s = Schedule::cheapest_proven(n, 4, 128.0, zk).unwrap();
+                let s = Schedule::shipped(n, zk).unwrap();
                 assert!(s.terms.iter().all(|t| t.bits >= s.required_rbr_bits), "n={n} zk={zk}");
             }
         }

@@ -84,6 +84,23 @@ impl PairParams {
         PairSchedule::new(config, d0, k0, g_folds).map(|schedule| Self { schedule })
     }
 
+    /// The shipped pair of `num_vars` variables with zero knowledge ([`crate::plans`]).
+    pub fn shipped(num_vars: usize) -> Result<Self, ScheduleError> {
+        let p = crate::plans::pair_plan(num_vars).ok_or(ScheduleError::Size)?;
+        let config = Config {
+            num_vars,
+            fold: crate::schedule::DEFAULT_FOLD,
+            regime: p.regime,
+            target_bits: crate::schedule::DEFAULT_TARGET_BITS,
+            zk: true,
+        };
+        let params = Self::new(config, p.log_domain0, p.k0, p.g_folds.to_vec())?;
+        if params.schedule.single.rounds[0].log_domain != p.log_domain0 {
+            return Err(ScheduleError::Blinding);
+        }
+        Ok(params)
+    }
+
     /// The parameters both commitments are made with ([`crate::commit`]).
     pub fn single(&self) -> WhirParams {
         WhirParams { schedule: self.schedule.single.clone() }
@@ -477,10 +494,11 @@ mod tests {
     use dsig_field::poly::mle_eval_base;
     use dsig_field::rng::XofRng;
 
-    /// The single schedule's own plan, with `G`'s last fold one larger (`G` has one more
+    /// The fixed-fold unique-decoding plan, with `G`'s last fold one larger (`G` has one more
     /// variable).
     fn params(n: usize, zk: bool) -> PairParams {
-        let single = WhirParams::new(n, zk).unwrap();
+        let cfg = Config { num_vars: n, fold: crate::schedule::DEFAULT_FOLD, regime: Regime::UniqueDecoding, target_bits: DEFAULT_TARGET_BITS, zk };
+        let single = WhirParams::with_config(cfg).unwrap();
         let s = &single.schedule;
         let mut g: Vec<usize> = s.rounds[1..].iter().map(|r| r.fold_vars).collect();
         *g.last_mut().unwrap() += 1;
@@ -582,16 +600,13 @@ mod tests {
         assert_eq!(check(&p, &c, &claims, &bad), Err(WhirError::Merkle { round: 1 }));
     }
 
-    /// Under Johnson-linear the lists exceed one, so `G` has out-of-domain samples; they are
-    /// answered, absorbed and constrained.
+    /// The shipped pair (Johnson-linear at this size): the lists exceed one, so `G` has
+    /// out-of-domain samples; they are answered, absorbed and constrained.
     #[test]
     fn johnson_linear_pair_uses_and_checks_g_ood() {
         let n = 12;
-        let single = WhirParams::with_regime(n, Regime::JohnsonLinear, true).unwrap();
-        let s = &single.schedule;
-        let mut g: Vec<usize> = s.rounds[1..].iter().map(|r| r.fold_vars).collect();
-        *g.last_mut().unwrap() += 1;
-        let p = PairParams::new(s.config, s.rounds[0].log_domain, s.rounds[0].fold_vars, g).expect("pair schedule");
+        let p = PairParams::shipped(n).expect("shipped pair");
+        assert_eq!(p.schedule.config.regime, Regime::JohnsonLinear);
         assert!(p.schedule.g_ood > 0);
         let (c, st, claims) = instance(&p, n, 6);
         let proof = prove(&p, st, &claims);
@@ -627,6 +642,12 @@ mod tests {
         let base = flag + 1 + 40 + 4;
         let mut bad = bytes.clone();
         bad[base..base + 8].copy_from_slice(&(dsig_field::fp::P).to_le_bytes());
+        assert_eq!(PairProof::from_bytes(&bad), Err(WhirError::Encoding));
+        // The first limb of the final polynomial's first coefficient (an extension element),
+        // set to `p`.
+        let ext = bytes.len() - 40 * proof.final_poly.len();
+        let mut bad = bytes.clone();
+        bad[ext..ext + 8].copy_from_slice(&(dsig_field::fp::P).to_le_bytes());
         assert_eq!(PairProof::from_bytes(&bad), Err(WhirError::Encoding));
     }
 

@@ -135,6 +135,7 @@ fn main() {
         [l, h] => (*l, *h),
         _ => panic!("usage: plan_table [n_min n_max]"),
     };
+    assert!(lo <= hi, "empty range {lo}..={hi}: the table would be empty");
     let jobs: Vec<(usize, bool)> = (lo..=hi).flat_map(|n| [(n, false), (n, true)]).collect();
     let rows: Vec<Row> = std::thread::scope(|sc| {
         let hs: Vec<_> = jobs.iter().map(|&(n, zk)| sc.spawn(move || row(n, zk))).collect();

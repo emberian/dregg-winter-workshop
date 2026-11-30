@@ -20,6 +20,7 @@ pub mod domain;
 pub mod merkle;
 pub mod pair;
 pub mod params;
+pub mod plans;
 pub mod proof;
 pub mod prover;
 pub mod schedule;
