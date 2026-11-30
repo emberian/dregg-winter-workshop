@@ -24,13 +24,17 @@ shifts `j, j' ∈ {0, 1}`, the output is exactly `[δ > 0]`. The constants of th
 argument changes:
 - the decisive reads are the same (`y - j ≥ 2` forces `δ > 0`, `y - j ≤ -3` forces `δ < 0`), but they no longer go
   through `round(δ / d)`: `y - j - round(δ / d)` now ranges over `{-3, …, 2}`, not `{-1, 0, 1}`;
-- in the middle band `-2 ≤ y - j ≤ 1` the old bound `|δ| ≤ 3.5 d = 1792` fails (`old_middle_bound_fails`); the new
-  one is `|δ| < 4 d = 2048` (`middle_band`), exactly the sign table's half-width;
+- in the middle band `-2 ≤ y - j ≤ 1` the old bound `|δ| ≤ 3.5 d = 1792` fails (`old_middle_bound_fails`, a
+  concrete `trunc_rns` output at `δ = -2045` with exact reads); the new one is `|δ| < 4 d = 2048` (`middle_band`),
+  exactly the sign table's half-width;
 - the domain `|δ| ≤ 2^20 - 2^10` keeps `y - j ≥ -2048` (`level_one_window`), with no tick to spare.
 
-So there is no margin left on either table: an upward shift of one tick in the second read
-(`greater_wrong_with_upward_shift`) or a two-tick shift in the first (`greater_wrong_with_two_tick_shift`) gives a
-wrong answer. Any two-plane spline used here must therefore read at `z` or `z - 1`, nothing else.
+So the read set matters: an upward shift of one tick in the second read (`greater_wrong_with_upward_shift`, at
+`δ = -1`) or a two-tick shift in the first (`greater_wrong_with_two_tick_shift`, at the bottom of the domain) gives a
+wrong answer. Any spline used here must read at `z` or `z - 1`, nothing else. The two-plane `spline_v2` reads a
+one-tick table exactly at `z` (no borrow without fraction bits; a shift-0 input is opened without rounding), so the
+deployed two-plane combination is `j = j' = 0`; the bit-dealt combination (`--trunc-bits`) is `trunc_v` with
+`j ∈ {0, 1}`, covered by the bit-dealt argument in `gates.rs`.
 -/
 
 namespace Hfhss
@@ -124,31 +128,28 @@ theorem greater_sound (δ w₁ w₂ w₃ j j' : Int) (hodd : δ % 2 = 1) (hdom :
 
 /-! ## What the old argument would get wrong, and where the margin ends -/
 
-/-- The old argument's middle-band bound `|δ| ≤ 3.5 · 2^9 = 1792` is false under `trunc_rns`: `δ = 2047`,
-    `y = 2` (within two units: `512 · 2 - 2047 = -1023`) and the shift `j = 1` land in the middle band. -/
+/-- `trunc_rns`'s output for `δ` from three pair-seed words at `h = 2^8`, `d = 2^9` (the `y` of `greater_sound`). -/
+def truncOut (δ w₁ w₂ w₃ : Int) : Int :=
+  (δ + (w₁ - 256) + (w₂ - 256) + (w₃ - 256) + 256) / 512 - (w₁ / 512 + w₂ / 512 + w₃ / 512)
+
+/-- The old argument's middle-band bound `|δ| ≤ 3.5 · 2^9 = 1792` is false under `trunc_rns`, even with exact reads
+    (`j = 0`): at `δ = -2045` the words `511, 511, 511` (every remainder `2^8 - 1`) give `y = -2`, in the middle
+    band. `greater` is still right there. -/
 theorem old_middle_bound_fails :
-    ∃ δ y j : Int, δ % 2 = 1 ∧ -(2 * 512) < 512 * y - δ ∧ 512 * y - δ < 2 * 512 ∧ 0 ≤ j ∧ j ≤ 1 ∧
-      -2 ≤ y - j ∧ y - j ≤ 1 ∧ 1792 < δ :=
-  ⟨2047, 2, 1, by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide⟩
+    truncOut (-2045) 511 511 511 = -2 ∧ greaterOut (-2045) (truncOut (-2045) 511 511 511) 0 0 = 0 := by decide
 
-/-- The old argument's `y - round(δ / d) ∈ {0, 1}` (odd `δ`) fails: `δ = 1`, `round = 0`, and `y = -1` is a
-    `trunc_rns` output (`512 · (-1) - 1 = -513 > -1024`). -/
-theorem old_error_set_fails :
-    ∃ δ y : Int, δ % 2 = 1 ∧ -(2 * 512) < 512 * y - δ ∧ 512 * y - δ < 2 * 512 ∧ (δ + 256) / 512 - y = 1 :=
-  ⟨1, -1, by decide, by decide, by decide, by decide⟩
+/-- The old argument's `y - round(δ / d) ∈ {0, 1}` (odd `δ`) fails: at `δ = 1` (`round = 0`) the words `0, 0, 0`
+    (every remainder `-2^8`) give `y = -1`. -/
+theorem old_error_set_fails : truncOut 1 0 0 0 = -1 ∧ (1 + 256) / 512 = (0 : Int) := by decide
 
-/-- No margin in the second read: a spline that could read one tick *above* its input (`j' = -1`) returns the
-    wrong answer at `δ = 2047`, `y = 2`, `j = 1` (the read of `2048` wraps to `-2048`). -/
-theorem greater_wrong_with_upward_shift : greaterOut 2047 2 1 (-1) = 0 := by decide
+/-- The read set matters: a sign read one tick *above* its input (`j' = -1`) returns the wrong answer at `δ = -1`
+    (it reads `[0 ≥ 0]`), for the truncation output of any words, here `0, 0, 0`. -/
+theorem greater_wrong_with_upward_shift : greaterOut (-1) (truncOut (-1) 0 0 0) 0 (-1) = 1 := by decide
 
-/-- No margin in the first read: a two-tick shift (`j = 2`) at the bottom of the domain reads `-2049`, which wraps to
-    `2047`, and `ge` fires for a negative `δ`. -/
-theorem greater_wrong_with_two_tick_shift : greaterOut (-1047551) (-2047) 2 0 = 1 := by decide
-
-/-- That input is in the domain and `y` is a two-unit truncation output, so only the shift is at fault. -/
-theorem two_tick_witness_in_domain :
-    (-1047551 : Int) % 2 = 1 ∧ -deltaMax ≤ -1047551 ∧ -(2 * 512) < 512 * (-2047) - (-1047551 : Int) ∧
-      512 * (-2047) - (-1047551 : Int) < 2 * 512 := by
+/-- No margin in the first read: at the bottom of the domain, `δ = -(2^20 - 2^10 - 1)`, the words `0, 0, 0` give
+    `y = -2047`; a two-tick shift (`j = 2`) reads `-2049`, which wraps to `2047`, and `ge` fires for a negative `δ`. -/
+theorem greater_wrong_with_two_tick_shift :
+    truncOut (-1047551) 0 0 0 = -2047 ∧ -deltaMax ≤ -1047551 ∧ greaterOut (-1047551) (truncOut (-1047551) 0 0 0) 2 0 = 1 := by
   unfold deltaMax; decide
 
 end RnsCompare
