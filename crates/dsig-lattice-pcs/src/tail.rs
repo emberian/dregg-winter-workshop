@@ -48,7 +48,7 @@ pub const JL_ROWS: usize = 256;
 /// Most rounds a plan may have.
 const MAX_ROUNDS: usize = 16;
 /// Widest signed field of a projection or an l2-checked final coefficient on the wire.
-pub const WIDE_MAX_BITS: u32 = 62;
+pub const WIDE_MAX_BITS: u32 = 64;
 
 /// What the tail needs from a ring beyond [`LabRing`].
 pub trait TailRing: LabRing {
@@ -181,22 +181,29 @@ fn ceil_log2(x: u128) -> u32 {
 }
 
 /// `sum_(k < arity) L^k`: the l1 weight of the fold's challenge powers.
-pub fn chal_weight(l1: u64, arity: usize) -> u128 {
+pub fn chal_weight(l1: u64, arity: usize) -> Option<u128> {
     let mut acc = 0u128;
     let mut pow = 1u128;
     for _ in 0..arity {
-        acc += pow;
-        pow *= l1 as u128;
+        acc = acc.checked_add(pow)?;
+        pow = pow.checked_mul(l1 as u128)?;
     }
-    acc
+    Some(acc)
+}
+
+/// `ceil(256 b_sq / 30)`: the squared norm the modular JL lemma concludes for a witness whose
+/// projection passed `||p||^2 <= 256 b_sq`.
+pub fn jl_proven_sq(b_sq: u128) -> Option<u128> {
+    Some(b_sq.checked_mul(256)?.div_ceil(30))
 }
 
 /// Squared Module-SIS norm the extractor needs for a JL-bounded fold: an upper bound on
-/// `(B_out + chal_weight * 16 B_in / sqrt(30))^2`, where `B_out^2 = out_sq` bounds the accepted fold
-/// output and `B_in^2 = in_sq` is the projection's honest bound.
-pub fn sis_bound_sq(out_sq: u128, in_sq: u128, weight: u128) -> Option<u128> {
-    let b_out = ceil_sqrt(out_sq);
-    let b_in = ceil_sqrt(in_sq.checked_mul(256)?.div_ceil(30));
+/// `(Z + chal_weight * 16 B_in / sqrt(30))^2`, where `Z^2 = z_sq` is what the verifier proves about
+/// the accepted fold output (the final l2 bound, or [`jl_proven_sq`] of the next projection's bound
+/// for a raw output) and `B_in^2 = in_sq` is this round's projection bound.
+pub fn sis_bound_sq(z_sq: u128, in_sq: u128, weight: u128) -> Option<u128> {
+    let b_out = ceil_sqrt(z_sq);
+    let b_in = ceil_sqrt(jl_proven_sq(in_sq)?);
     let beta = b_out.checked_add(weight.checked_mul(b_in)?)?;
     beta.checked_mul(beta)
 }
@@ -255,14 +262,21 @@ fn plan_with_rounds<R: TailRing>(n0: usize, tail: Tail, k: usize) -> Option<Vec<
                 _ => digit_bound_sq::<R>(arity * bw),
             };
             let out_sq = in_sq.checked_mul(R::growth_sq(arity)?)?;
-            // Final coefficients and projections must stay far below p/2 and inside the wire.
-            if out_sq >= 1u128 << 118 || in_sq >= 1u128 << 118 {
+            // Every proven bound (16 B / sqrt 30 < 2^59.6) stays below p / 2 > 2^60, so a bounded
+            // vector has one centered lift, and every honest coefficient fits the wire.
+            if out_sq >= 1u128 << 116 || in_sq >= 1u128 << 116 {
                 return None;
             }
+            // What the verifier proves about this fold's output: its l2 bound if it is sent,
+            // otherwise the JL conclusion of the next round's projection.
+            let z_sq = if i + 1 == k { out_sq } else { jl_proven_sq(out_sq)? };
             let rank = if jl {
-                sis_rank(sis_bound_sq(out_sq, in_sq, chal_weight(R::CHAL_L1, arity))?, R::DEG, R::RANK)
+                sis_rank(sis_bound_sq(z_sq, in_sq, chal_weight(R::CHAL_L1, arity)?)?, R::DEG, R::RANK)
             } else {
-                R::RANK
+                // The first tail fold: its input is the last decomposed witness, as in the shipped
+                // rounds, but its output is raw, so the rank must bind at least the proven output
+                // norm. The Vandermonde-relaxed loss of this fold is not computed (module docs).
+                sis_rank(z_sq, R::DEG, R::RANK)
             };
             (rank, jl.then_some(in_sq), Some(out_sq))
         } else {
@@ -309,21 +323,23 @@ fn estimate_bytes<R: TailRing>(plan: &[RoundPlan]) -> u128 {
 }
 
 /// The round plan for an input witness of `n0` elements: the shipped schedule for
-/// [`Tail::SHIPPED`]; otherwise the round count with the fewest estimated bytes.
-pub fn plan<R: TailRing>(n0: usize, tail: Tail) -> Vec<RoundPlan> {
+/// [`Tail::SHIPPED`]; otherwise the round count with the fewest estimated bytes. `None` if no
+/// round count keeps every bound inside the encodings, or the tail arity is unsupported.
+pub fn plan<R: TailRing>(n0: usize, tail: Tail) -> Option<Vec<RoundPlan>> {
     if tail.folds == 0 {
-        return shipped_plan::<R>(n0);
+        return Some(shipped_plan::<R>(n0));
     }
-    assert!(tail.arity >= 2, "a tail fold needs arity at least 2");
+    if tail.arity < 2 {
+        return None;
+    }
     (1..=MAX_ROUNDS)
         .filter_map(|k| plan_with_rounds::<R>(n0, tail, k))
         .min_by_key(|p| (estimate_bytes::<R>(p), p.len()))
-        .expect("some round count admits the tail")
 }
 
-/// Commitment rows a CRS must have for every plan over witnesses up to `n0` elements.
+/// Commitment rows a CRS must have for the plan of `n0` elements.
 pub fn crs_rows<R: TailRing>(n0: usize, tail: Tail) -> usize {
-    plan::<R>(n0, tail).iter().map(|r| r.rank).max().unwrap_or(R::RANK)
+    plan::<R>(n0, tail).map_or(R::RANK, |p| p.iter().map(|r| r.rank).max().unwrap_or(R::RANK))
 }
 
 /// A CRS with `rows` commitment rows; its first `R::RANK` rows are [`Crs::setup`]'s.
@@ -642,7 +658,7 @@ impl<R: LabRing> Committed<R> {
 /// `tail`. With [`Tail::SHIPPED`] this is [`crate::lab::commit`], byte for byte.
 pub fn commit<R: TailRing>(crs: &Crs<R>, tr: &mut Transcript, witness: &[R], tail: Tail) -> Committed<R> {
     let n0 = witness.len();
-    let p0 = plan::<R>(n0, tail)[0];
+    let p0 = plan::<R>(n0, tail).expect("the tail admits a plan for this witness length")[0];
     let mut u = witness.to_vec();
     u.resize(p0.arity * p0.bw, R::zero());
     let blocks: Vec<Commit<R>> = (0..p0.arity).map(|b| commit_rank(crs, &u[b * p0.bw..(b + 1) * p0.bw], p0.rank)).collect();
@@ -654,7 +670,7 @@ pub fn commit<R: TailRing>(crs: &Crs<R>, tr: &mut Transcript, witness: &[R], tai
 
 /// Verifier counterpart of [`commit`].
 pub fn absorb_commit<R: TailRing>(tr: &mut Transcript, n0: usize, tail: Tail, proof: &TailProof<R>) -> Result<(), TailError> {
-    let p0 = plan::<R>(n0, tail)[0];
+    let p0 = plan::<R>(n0, tail).ok_or(TailError::Shape)?[0];
     if proof.initial_blocks.len() != p0.arity || proof.initial_blocks.iter().any(|c| c.len() != p0.rank) {
         return Err(TailError::Shape);
     }
@@ -698,7 +714,7 @@ fn prove_inner<R: TailRing>(
 ) -> Result<TailProof<R>, ProveError> {
     let Committed { n0, tail, mut u, blocks } = committed;
     assert!(lanes.len() == R::LANES && rhs.len() == R::LANES && lanes.iter().all(|l| l.len() == n0));
-    let plan = plan::<R>(n0, tail);
+    let plan = plan::<R>(n0, tail).expect("the tail admits a plan for this witness length");
     let initial_blocks = blocks.clone();
     let mut blocks = blocks;
     let mut rounds = Vec::with_capacity(plan.len());
@@ -717,7 +733,7 @@ fn prove_inner<R: TailRing>(
                 if norm_sq_i128(&p) > b_sq.saturating_mul(256) {
                     return Err(ProveError::JlProjection { round: rnd });
                 }
-                let mut p64: Vec<i64> = p.iter().map(|&v| v as i64).collect();
+                let mut p64: Vec<i64> = p.iter().map(|&v| i64::try_from(v).expect("|p_j| <= 16 B < 2^63")).collect();
                 let forged = forge.filter(|f| f.round == rnd);
                 if let Some(f) = forged {
                     p64[0] += f.shift;
@@ -872,7 +888,7 @@ pub fn verify<R: TailRing>(
     if lanes.iter().any(|l| l.len() != n0) {
         return Err(TailError::Shape);
     }
-    let plan = plan::<R>(n0, tail);
+    let plan = plan::<R>(n0, tail).ok_or(TailError::Shape)?;
     let p0 = plan[0];
     if proof.rounds.len() != plan.len()
         || proof.initial_blocks.len() != p0.arity
@@ -1064,7 +1080,7 @@ mod tests {
     fn honest_roundtrip<R: TailRing>(n0: usize, tail: Tail, seed: u64) {
         let inst = instance::<R>(n0, tail, seed, None);
         let proof = run(&inst, tail, None);
-        let plan = plan::<R>(n0, tail);
+        let plan = plan::<R>(n0, tail).unwrap();
         assert_eq!(proof.rounds.len(), plan.len());
         assert!(matches!(plan.last().unwrap().out, Output::FinalL2 { .. }));
         assert_eq!(proof.rounds.iter().filter(|r| r.jl.is_some()).count(), tail.folds.min(plan.len()) - 1);
@@ -1116,7 +1132,7 @@ mod tests {
         fn go<R: TailRing>(n0: usize, folds: usize) {
             let tail = Tail::l2(folds);
             let inst = instance::<R>(n0, tail, 3, None);
-            let plan = plan::<R>(n0, tail);
+            let plan = plan::<R>(n0, tail).unwrap();
             let round = plan.iter().rposition(|r| r.jl_bound_sq.is_some()).expect("the tail has a projection");
             let forged = run(&inst, tail, Some(JlForge { round, shift: 1 }));
             assert_eq!(check(&inst, tail, &inst.rhs, &forged), Err(TailError::LinearLane));
@@ -1194,7 +1210,7 @@ mod tests {
         let tail = Tail::l2(2);
         let inst = instance::<Ring71>(400, tail, 8, None);
         let proof = run(&inst, tail, None);
-        let plan = plan::<Ring71>(400, tail);
+        let plan = plan::<Ring71>(400, tail).unwrap();
         let Output::FinalL2 { bound_sq } = plan.last().unwrap().out else { panic!("an l2 final round") };
         let count = plan.last().unwrap().bw * crate::ring71::DEG71;
         let mut z = unpack_wide(&proof.final_witness, count).unwrap();
@@ -1236,14 +1252,20 @@ mod tests {
     #[test]
     fn jl_round_ranks_meet_the_root_hermite_criterion() {
         fn go<R: TailRing>(n0: usize, folds: usize) {
-            for rp in plan::<R>(n0, Tail::l2(folds)) {
-                let Some(in_sq) = rp.jl_bound_sq else { continue };
-                let out_sq = rp.out_bound_sq.unwrap();
-                let beta = (out_sq as f64).sqrt() + chal_weight(R::CHAL_L1, rp.arity) as f64 * 16.0 * (in_sq as f64 / 30.0).sqrt();
+            let plan = plan::<R>(n0, Tail::l2(folds)).unwrap();
+            for (i, rp) in plan.iter().enumerate() {
+                let Some(out_sq) = rp.out_bound_sq else { continue };
+                // The verifier's bound on the accepted output: sent and l2-checked, or the JL
+                // conclusion 16 B / sqrt 30 of the next round's projection.
+                let z = if i + 1 == plan.len() { (out_sq as f64).sqrt() } else { 16.0 * (out_sq as f64 / 30.0).sqrt() };
+                let beta = match rp.jl_bound_sq {
+                    Some(in_sq) => z + chal_weight(R::CHAL_L1, rp.arity).unwrap() as f64 * 16.0 * (in_sq as f64 / 30.0).sqrt(),
+                    None => z,
+                };
                 let delta = |k: usize| 2f64.powf(beta.log2().powi(2) / (4.0 * k as f64 * R::DEG as f64 * (dsig_field::fp::P as f64).log2()));
-                assert!(delta(rp.rank) <= 1.0045, "rank {} delta {}", rp.rank, delta(rp.rank));
+                assert!(delta(rp.rank) <= 1.0045, "round {i} rank {} delta {}", rp.rank, delta(rp.rank));
                 if rp.rank > R::RANK {
-                    assert!(delta(rp.rank - 1) > 1.0045 * 0.99995, "rank {} is not the least", rp.rank);
+                    assert!(delta(rp.rank - 1) > 1.0045 * 0.99995, "round {i} rank {} is not the least", rp.rank);
                 }
             }
         }

@@ -96,7 +96,7 @@ fn tail_row<R: TailRing>(name: &str, n0: usize, t: Tail) {
         tail::verify(&crs, &mut tr, t, lanes.clone(), rhs.clone(), &proof).unwrap();
         best = best.min(ms(t0));
     }
-    let plan = tail::plan::<R>(n0, t);
+    let plan = tail::plan::<R>(n0, t).expect("a plan");
     let widths: Vec<usize> = plan.iter().map(|r| r.bw).collect();
     let ranks: Vec<usize> = plan.iter().map(|r| r.rank).collect();
     let arities: Vec<usize> = plan.iter().map(|r| r.arity).collect();

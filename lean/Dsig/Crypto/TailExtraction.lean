@@ -445,10 +445,6 @@ theorem arity2_residual_bound (m : Nat) (hm : 0 < m) (eps : Int) (heps : eps = 1
   rw [e] at h
   exact h
 
-/-- The two products the lift computes in: `X^64 = -1` and `X^71 = 1`. -/
-theorem shipped_eps : (-1 : Int) = 1 ∨ (-1 : Int) = -1 := Or.inr rfl
-theorem phi71_lift_eps : (1 : Int) = 1 ∨ (1 : Int) = -1 := Or.inl rfl
-
 /-- The product formula is the ring product: `(1 + X) (1 + X^2) = 1 + X + X^2 + X^3` in
 `Z[X] / (X^3 + 1)` reduces `X^3` to `-1`, giving `X + X^2`. -/
 example : (List.range 3).map (conv 3 (-1) (fun i => if i ≤ 1 then 1 else 0) (fun i => if i = 0 ∨ i = 2 then 1 else 0))
