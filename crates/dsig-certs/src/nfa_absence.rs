@@ -15,7 +15,7 @@
 use dsig_field::rng::XofRng;
 use dsig_field::{Fp, Transcript};
 use crate::pinned;
-use dsig_piop::{PiopDescriptor, PublicInputs, Witness, ZkPiopProof, ZkVerifyError, prove_zk, verify_zk};
+use dsig_piop::{PiopDescriptor, PublicInputs, Witness, ZkPiopProof, ZkVerifyError, prove_zk, verify_zk_closed};
 
 /// A state set over `n` states.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -369,6 +369,6 @@ impl NfaAbsenceCircuit {
     }
 
     pub fn verify(&self, proof: &ZkPiopProof) -> Result<(), ZkVerifyError> {
-        verify_zk(&PublicInputs::new(&self.desc), proof, &mut Transcript::new(PROTOCOL)).map(|_| ())
+        verify_zk_closed(&PublicInputs::new(&self.desc), proof, &mut Transcript::new(PROTOCOL))
     }
 }

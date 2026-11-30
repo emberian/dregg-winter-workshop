@@ -16,7 +16,7 @@ use crate::pinned;
 use dsig_field::keccak::turboshake256;
 use dsig_field::rng::XofRng;
 use dsig_field::{Fp, Transcript};
-use dsig_piop::{PiopDescriptor, PublicInputs, Witness, ZkPiopProof, ZkVerifyError, prove_zk, verify_zk};
+use dsig_piop::{PiopDescriptor, PublicInputs, Witness, ZkPiopProof, ZkVerifyError, prove_zk, verify_zk_closed};
 use std::collections::HashSet;
 
 pub const PROTOCOL: &[u8] = b"dsig-certs/datalog";
@@ -569,7 +569,7 @@ impl DatalogCircuit {
 
     pub fn verify(&self, edb: &[Fact], goal: &Fact, proof: &ZkPiopProof) -> Result<(), DatalogVerifyError> {
         let p = self.public_inputs(edb, goal)?;
-        verify_zk(&p, proof, &mut Transcript::new(PROTOCOL)).map(|_| ()).map_err(DatalogVerifyError::Proof)
+        verify_zk_closed(&p, proof, &mut Transcript::new(PROTOCOL)).map_err(DatalogVerifyError::Proof)
     }
 }
 

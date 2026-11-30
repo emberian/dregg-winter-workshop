@@ -22,7 +22,7 @@ use crate::pinned::Pinned;
 use dsig_field::rng::XofRng;
 use dsig_field::{Fp, Transcript};
 use dsig_piop::ir::ColumnKind;
-use dsig_piop::{PiopDescriptor, PublicInputs, Witness, ZkPiopProof, ZkVerifyError, prove_zk, verify_zk};
+use dsig_piop::{PiopDescriptor, PublicInputs, Witness, ZkPiopProof, ZkVerifyError, prove_zk, verify_zk_closed};
 
 pub const PROTOCOL: &[u8] = b"dsig-realcrypto/p256-ecdsa";
 pub const MODMUL_PROTOCOL: &[u8] = b"dsig-realcrypto/p256-modmul";
@@ -711,7 +711,7 @@ impl EcdsaCircuit {
     }
 
     pub fn verify(&self, qx: &U256, qy: &U256, e: &U256, proof: &ZkPiopProof) -> Result<(), ZkVerifyError> {
-        verify_zk(&self.public_inputs(qx, qy, e), proof, &mut Transcript::new(PROTOCOL)).map(|_| ())
+        verify_zk_closed(&self.public_inputs(qx, qy, e), proof, &mut Transcript::new(PROTOCOL))
     }
 }
 
@@ -794,6 +794,6 @@ impl ModmulCircuit {
         Self::set_public(&mut f, rows);
         let mut p = PublicInputs::new(&self.desc);
         f.fill_public(&self.desc, &mut p);
-        verify_zk(&p, proof, &mut Transcript::new(MODMUL_PROTOCOL)).map(|_| ())
+        verify_zk_closed(&p, proof, &mut Transcript::new(MODMUL_PROTOCOL))
     }
 }

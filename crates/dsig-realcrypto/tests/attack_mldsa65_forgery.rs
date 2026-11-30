@@ -75,8 +75,8 @@ fn forged_signature_on_unsigned_message_is_accepted_by_verify() {
     assert_ne!(ctilde_of(&kin6), ctilde_of(&ch.kout[PERMS - 2]), "the two readings differ without hkeccak");
 
     let proof = c.prove_assignment(&a, &mut XofRng::from_seed([0x5a; 32]));
-    let pending = c.verify(&st, &proof).expect("verify_zk accepts the forgery");
-    assert_eq!(pending.0.len(), 1, "only the undischarged mldsa_perm obligation stands between the proof and acceptance");
+    let pending = c.verify(&st, &proof).expect("verify_zk accepts the forgery").into_obligations();
+    assert_eq!(pending.len(), 1, "only the undischarged mldsa_perm obligation stands between the proof and acceptance");
 }
 
 /// The same forger, two different `c_tilde`: the forged signature is not even unique, so nothing

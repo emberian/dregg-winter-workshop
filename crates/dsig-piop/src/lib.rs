@@ -58,4 +58,4 @@ pub use proof::{MAX_COMMITMENT_BYTES, Proof};
 pub use prover::{prove, prove_deferring};
 pub use verifier::{VerifyError, verify, verify_deferring};
 pub use witness::{PublicInputs, Witness, WitnessError};
-pub use zk::{ZkPiopProof, ZkVerifyError, prove_zk, prove_zk_os, verify_zk};
+pub use zk::{KeccakPending, ZkPiopProof, ZkVerifyError, prove_zk, prove_zk_os, verify_zk_closed, verify_zk_open};

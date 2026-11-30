@@ -190,3 +190,29 @@ fn keccak_obligations_cannot_be_ignored() {
     set(&mut bad, "tin", "bit", &bits);
     assert_eq!(run(&bad).unwrap_err(), Rejected::Verify(VerifyError::Zerocheck { table: "tin".into() }));
 }
+
+/// The hiding-mode verifier cannot be used in a way that forgets the Keccak calls: the closed
+/// verifier rejects a proof that leaves obligations, and a pending set dropped undischarged
+/// panics. The verify_zk(..).map(|_| ()) the callers used to write accepted this proof.
+#[test]
+fn hiding_mode_keccak_obligations_cannot_be_dropped() {
+    use dsig_piop::{ZkVerifyError, prove_zk, verify_zk_closed, verify_zk_open};
+    let desc = load(KECCAK_CBOR, KECCAK_PIN);
+    let w = keccak_witness(&desc);
+    let mut rng = dsig_field::rng::XofRng::from_seed([4; 32]);
+    let (proof, _) = prove_zk(&w, &mut rng, &mut Transcript::new(PROTOCOL)).unwrap();
+    let public = w.public_inputs();
+    assert_eq!(
+        verify_zk_closed(&public, &proof, &mut Transcript::new(PROTOCOL)),
+        Err(ZkVerifyError::UndischargedKeccak { count: 2 })
+    );
+    let open = || verify_zk_open(&public, &proof, &mut Transcript::new(PROTOCOL)).unwrap();
+    let pending = open();
+    let names: Vec<&str> = pending.obligations().iter().map(|k| k.name.as_str()).collect();
+    assert_eq!(names, ["permute24", "permute12"]);
+    assert_eq!(pending.discharge(|_| false), Err(ZkVerifyError::KeccakRejected));
+    assert_eq!(open().discharge(|obs| obs.len() == 2), Ok(()));
+    assert_eq!(open().into_obligations().len(), 2);
+    let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(open())));
+    assert!(dropped.is_err(), "dropping undischarged obligations must panic");
+}

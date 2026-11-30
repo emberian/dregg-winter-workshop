@@ -92,10 +92,10 @@ fn honest_kat_passes_verify_zk_with_keccak_pending_and_binds_the_statement() {
     let proof = c.prove_assignment(&a, &mut XofRng::from_seed([1; 32]));
     let t_prove = t0.elapsed();
     let t0 = Instant::now();
-    let pending = c.verify(&st, &proof).expect("honest proof passes verify_zk");
+    let pending = c.verify(&st, &proof).expect("honest proof passes verify_zk").into_obligations();
     let t_verify = t0.elapsed();
-    assert_eq!(pending.0.len(), 1);
-    assert_eq!((pending.0[0].name.as_str(), pending.0[0].log_rows), ("mldsa_perm", 14));
+    assert_eq!(pending.len(), 1);
+    assert_eq!((pending[0].name.as_str(), pending[0].log_rows), ("mldsa_perm", 14));
     println!(
         "mldsa65_verify: proof {} bytes, witness {:?}, prove {:?}, verify {:?}, rows {}, committed cells {}; Keccak obligation undischarged",
         proof.to_bytes().len(),
@@ -218,6 +218,6 @@ fn tampered_ctilde_passes_verify_zk_and_breaks_only_the_undischarged_keccak_rela
     assert!(a.closes);
     assert_eq!(c.violations(&a), Vec::<String>::new());
     assert!(!a.keccak_holds(), "kout[6] is not Keccak-f of kin[6]");
-    let pending = prove(&st, &ch, 6).expect("verify_zk does not check the Keccak relation");
-    assert_eq!(pending.0.len(), 1);
+    let pending = prove(&st, &ch, 6).expect("verify_zk does not check the Keccak relation").into_obligations();
+    assert_eq!(pending.len(), 1);
 }
