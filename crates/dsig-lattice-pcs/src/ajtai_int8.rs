@@ -167,6 +167,12 @@ impl Int8Ajtai {
 
     /// `A s` for every slice, in NTT form: the leaf commitments of [`crate::commit::commit_fp`].
     pub fn commit_slices(&self, slices: &[&[Ring64Coeff]], kernel: Kernel) -> Vec<[Ring64Ntt; SIS_RANK]> {
+        self.commit_slices_coeff(slices, kernel).into_iter().map(|rows| rows.map(|r| r.to_ntt())).collect()
+    }
+
+    /// `A s` for every slice in coefficient form, which is what `commit.rs`'s next tier reads (it
+    /// decomposes the leaf commitments' coefficients).
+    pub fn commit_slices_coeff(&self, slices: &[&[Ring64Coeff]], kernel: Kernel) -> Vec<[Ring64Coeff; SIS_RANK]> {
         let n_cols = slices.len() * S_PLANES;
         let b = self.witness_columns(slices);
         let c = self.gemm(&b, n_cols, kernel);
@@ -183,9 +189,151 @@ impl Int8Ajtai {
                     }
                     Fp::new(acc.rem_euclid(p) as u64)
                 });
-                Ring64Coeff(coeffs).to_ntt()
+                Ring64Coeff(coeffs)
             })
         })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The int16 form: `vpdpwssd` (`s16 x s16 -> i32`, two products a lane).
+
+/// Balanced signed 16-bit digits of a 61-bit residue.
+pub const A16_PLANES: usize = 4;
+/// Output rows of the int16 GEMM: `(r, c, pa)`.
+pub const M16_ROWS: usize = SIS_RANK * RING_DIM * A16_PLANES;
+const _: () = assert!(M16_ROWS % 64 == 0);
+/// Largest witness magnitude of the int16 form: the shipped limbs (`[-1023, 1024]`).
+pub const S16_MAX_ABS: i64 = 1 << 10;
+/// `k`-pairs accumulated in `i32` before a flush: a pair adds at most `2 * 2^15 * 2^10 = 2^26`, so
+/// 24 pairs stay below `2^30.6 < 2^31`.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+const PAIR_FLUSH: usize = 24;
+
+/// `A_T` as balanced signed 16-bit digits in `vpdpwssd` layout: element `((kp * M16_ROWS) + m) * 2 +
+/// (k % 2)` is `A_T[m][2 kp + k % 2]`, with row `m = (r * 64 + c) * A16_PLANES + pa`.
+pub struct Int16Ajtai {
+    cols: usize,
+    kp: usize,
+    packed: Vec<i16>,
+}
+
+/// Balanced digits `d_0 .. d_3` in `[-2^15, 2^15)` with `sum d_i 2^(16 i) = v`.
+fn digits16(mut v: i64) -> [i16; A16_PLANES] {
+    core::array::from_fn(|_| {
+        let d = (v + (1 << 15)).rem_euclid(1 << 16) - (1 << 15);
+        v = (v - d) >> 16;
+        d as i16
+    })
+}
+
+impl Int16Ajtai {
+    pub fn new(mat: &[Vec<Ring64Ntt>; SIS_RANK]) -> Self {
+        let cols = mat[0].len();
+        let k = cols * RING_DIM;
+        let kp = k.div_ceil(2);
+        let coeffs: Vec<Vec<[Fp; RING_DIM]>> = mat.iter().map(|row| row.iter().map(|a| a.to_coeff().0).collect()).collect();
+        let pairs: Vec<Vec<i16>> = par::map_range(kp, 1, |q| {
+            let mut pair = vec![0i16; M16_ROWS * 2];
+            for kk in 0..2 {
+                let kidx = 2 * q + kk;
+                if kidx >= k {
+                    continue;
+                }
+                let (j, t) = (kidx / RING_DIM, kidx % RING_DIM);
+                for r in 0..SIS_RANK {
+                    for c in 0..RING_DIM {
+                        let d = digits16(negacyclic_entry(&coeffs[r][j], c, t) as i64);
+                        for (pa, &dv) in d.iter().enumerate() {
+                            pair[((r * RING_DIM + c) * A16_PLANES + pa) * 2 + kk] = dv;
+                        }
+                    }
+                }
+            }
+            pair
+        });
+        Self { cols, kp, packed: pairs.concat() }
+    }
+
+    pub fn matrix_bytes(&self) -> usize {
+        2 * self.packed.len()
+    }
+
+    fn witness_columns(&self, slices: &[&[Ring64Coeff]]) -> Vec<i16> {
+        let stride = self.kp * 2;
+        let mut out = vec![0i16; slices.len() * stride];
+        for (si, s) in slices.iter().enumerate() {
+            assert!(s.len() <= self.cols, "slice wider than the matrix");
+            for (j, e) in s.iter().enumerate() {
+                for (t, &v) in e.0.iter().enumerate() {
+                    let x = centered_fp(v);
+                    assert!((-S16_MAX_ABS..=S16_MAX_ABS).contains(&x), "witness coefficient outside [-2^10, 2^10]");
+                    out[si * stride + j * RING_DIM + t] = x as i16;
+                }
+            }
+        }
+        out
+    }
+
+    /// `C[m][n] = sum_k A_T[m][k] B[n][k]` as `i64`, row-major.
+    pub fn gemm(&self, b: &[i16], n_cols: usize, kernel: Kernel) -> Vec<i64> {
+        assert!(kernel.available(), "kernel {kernel:?} is not available on this CPU");
+        assert_eq!(b.len(), n_cols * self.kp * 2);
+        let blocks: Vec<Vec<i64>> = par::map_range(M16_ROWS / 64, 1, |blk| {
+            let mut rows = vec![0i64; 64 * n_cols];
+            let m0 = 64 * blk;
+            match kernel {
+                Kernel::Scalar => gemm16_scalar(&self.packed, self.kp, b, n_cols, m0, &mut rows),
+                #[cfg(target_arch = "x86_64")]
+                Kernel::Avx512Vnni => unsafe { x86::gemm16_avx512(&self.packed, self.kp, b, n_cols, m0, &mut rows) },
+                #[cfg(target_arch = "x86_64")]
+                Kernel::AvxVnni => unsafe { x86::gemm16_avxvnni(&self.packed, self.kp, b, n_cols, m0, &mut rows) },
+                #[cfg(not(target_arch = "x86_64"))]
+                _ => unreachable!("checked available above"),
+            }
+            rows
+        });
+        blocks.concat()
+    }
+
+    /// `A s` for every slice in coefficient form.
+    pub fn commit_slices_coeff(&self, slices: &[&[Ring64Coeff]], kernel: Kernel) -> Vec<[Ring64Coeff; SIS_RANK]> {
+        let n_cols = slices.len();
+        let b = self.witness_columns(slices);
+        let c = self.gemm(&b, n_cols, kernel);
+        let p = P as i128;
+        par::map_range(n_cols, 1, |si| {
+            core::array::from_fn(|r| {
+                Ring64Coeff(core::array::from_fn(|cc| {
+                    let mut acc = 0i128;
+                    for pa in 0..A16_PLANES {
+                        acc += (c[((r * RING_DIM + cc) * A16_PLANES + pa) * n_cols + si] as i128) << (16 * pa);
+                    }
+                    Fp::new(acc.rem_euclid(p) as u64)
+                }))
+            })
+        })
+    }
+
+    pub fn commit_slices(&self, slices: &[&[Ring64Coeff]], kernel: Kernel) -> Vec<[Ring64Ntt; SIS_RANK]> {
+        self.commit_slices_coeff(slices, kernel).into_iter().map(|rows| rows.map(|r| r.to_ntt())).collect()
+    }
+}
+
+fn gemm16_scalar(a: &[i16], kp: usize, b: &[i16], n_cols: usize, m0: usize, out: &mut [i64]) {
+    let rows = out.len() / n_cols;
+    let stride = kp * 2;
+    for mi in 0..rows {
+        let m = m0 + mi;
+        for n in 0..n_cols {
+            let col = &b[n * stride..(n + 1) * stride];
+            let mut total = 0i64;
+            for q in 0..kp {
+                let base = (q * M16_ROWS + m) * 2;
+                total += a[base] as i64 * col[2 * q] as i64 + a[base + 1] as i64 * col[2 * q + 1] as i64;
+            }
+            out[mi * n_cols + n] = total;
+        }
     }
 }
 
@@ -263,6 +411,102 @@ mod x86 {
                 }
             }
             n0 += nb;
+        }
+    }
+
+    /// int16: 64 rows (4 registers of 16 `i32`) by up to 4 columns; `i32` lanes are widened into
+    /// `i64` totals every `PAIR_FLUSH` pairs.
+    #[target_feature(enable = "avx512f,avx512vnni")]
+    pub unsafe fn gemm16_avx512(a: &[i16], kp: usize, b: &[i16], n_cols: usize, m0: usize, out: &mut [i64]) {
+        const NB: usize = 4;
+        let stride = kp * 2;
+        let mut n0 = 0;
+        while n0 < n_cols {
+            let nb = NB.min(n_cols - n0);
+            // totals[j][i][h]: column j, register i, low/high 8 lanes widened to i64.
+            let mut totals = [[[_mm512_setzero_si512(); 2]; 4]; NB];
+            for q0 in (0..kp).step_by(super::PAIR_FLUSH) {
+                let mut acc = [[_mm512_setzero_si512(); 4]; NB];
+                for q in q0..(q0 + super::PAIR_FLUSH).min(kp) {
+                    let ap = unsafe { a.as_ptr().add((q * super::M16_ROWS + m0) * 2) };
+                    let av: [__m512i; 4] = core::array::from_fn(|i| unsafe { _mm512_loadu_si512(ap.add(32 * i) as *const _) });
+                    for (j, accj) in acc.iter_mut().enumerate().take(nb) {
+                        let pair = unsafe { core::ptr::read_unaligned(b.as_ptr().add((n0 + j) * stride + 2 * q) as *const i32) };
+                        let bv = _mm512_set1_epi32(pair);
+                        for i in 0..4 {
+                            accj[i] = _mm512_dpwssd_epi32(accj[i], av[i], bv);
+                        }
+                    }
+                }
+                for j in 0..nb {
+                    for i in 0..4 {
+                        let lo = _mm512_cvtepi32_epi64(_mm512_castsi512_si256(acc[j][i]));
+                        let hi = _mm512_cvtepi32_epi64(_mm512_extracti64x4_epi64::<1>(acc[j][i]));
+                        totals[j][i][0] = _mm512_add_epi64(totals[j][i][0], lo);
+                        totals[j][i][1] = _mm512_add_epi64(totals[j][i][1], hi);
+                    }
+                }
+            }
+            for j in 0..nb {
+                for i in 0..4 {
+                    for h in 0..2 {
+                        let mut lanes = [0i64; 8];
+                        unsafe { _mm512_storeu_si512(lanes.as_mut_ptr() as *mut _, totals[j][i][h]) };
+                        for (l, v) in lanes.iter().enumerate() {
+                            out[(16 * i + 8 * h + l) * n_cols + n0 + j] = *v;
+                        }
+                    }
+                }
+            }
+            n0 += nb;
+        }
+    }
+
+    /// int16 on 256-bit registers: 16-row passes (2 registers of 8 `i32`) by up to 4 columns.
+    #[target_feature(enable = "avx2,avxvnni")]
+    pub unsafe fn gemm16_avxvnni(a: &[i16], kp: usize, b: &[i16], n_cols: usize, m0: usize, out: &mut [i64]) {
+        const NB: usize = 4;
+        let stride = kp * 2;
+        for mb in (0..64).step_by(16) {
+            let mut n0 = 0;
+            while n0 < n_cols {
+                let nb = NB.min(n_cols - n0);
+                let mut totals = [[[_mm256_setzero_si256(); 2]; 2]; NB];
+                for q0 in (0..kp).step_by(super::PAIR_FLUSH) {
+                    let mut acc = [[_mm256_setzero_si256(); 2]; NB];
+                    for q in q0..(q0 + super::PAIR_FLUSH).min(kp) {
+                        let ap = unsafe { a.as_ptr().add((q * super::M16_ROWS + m0 + mb) * 2) };
+                        let av: [__m256i; 2] = core::array::from_fn(|i| unsafe { _mm256_loadu_si256(ap.add(16 * i) as *const _) });
+                        for (j, accj) in acc.iter_mut().enumerate().take(nb) {
+                            let pair = unsafe { core::ptr::read_unaligned(b.as_ptr().add((n0 + j) * stride + 2 * q) as *const i32) };
+                            let bv = _mm256_set1_epi32(pair);
+                            for i in 0..2 {
+                                accj[i] = _mm256_dpwssd_avx_epi32(accj[i], av[i], bv);
+                            }
+                        }
+                    }
+                    for j in 0..nb {
+                        for i in 0..2 {
+                            let lo = _mm256_cvtepi32_epi64(_mm256_castsi256_si128(acc[j][i]));
+                            let hi = _mm256_cvtepi32_epi64(_mm256_extracti128_si256::<1>(acc[j][i]));
+                            totals[j][i][0] = _mm256_add_epi64(totals[j][i][0], lo);
+                            totals[j][i][1] = _mm256_add_epi64(totals[j][i][1], hi);
+                        }
+                    }
+                }
+                for j in 0..nb {
+                    for i in 0..2 {
+                        for h in 0..2 {
+                            let mut lanes = [0i64; 4];
+                            unsafe { _mm256_storeu_si256(lanes.as_mut_ptr() as *mut _, totals[j][i][h]) };
+                            for (l, v) in lanes.iter().enumerate() {
+                                out[(mb + 8 * i + 4 * h + l) * n_cols + n0 + j] = *v;
+                            }
+                        }
+                    }
+                }
+                n0 += nb;
+            }
         }
     }
 
@@ -397,6 +641,47 @@ mod tests {
             ran += 1;
         }
         assert!(ran >= 1);
+    }
+
+    /// The int16 form agrees with the NTT-domain product bit for bit on every available kernel, at
+    /// the shipped limb extremes `-1024` and `1024` and on random limbs.
+    #[test]
+    fn int16_products_equal_the_ntt_ajtai_product() {
+        let cols = 37;
+        let mat = random_matrix(cols, 5);
+        let int16 = Int16Ajtai::new(&mat);
+        let mut rng = SplitMix64::new(5);
+        let mut slices: Vec<Vec<Ring64Coeff>> = (0..5).map(|_| short_slice(&mut rng, cols, 1 << 10)).collect();
+        slices.push(vec![Ring64Coeff::from_signed([-(1 << 10); RING_DIM]); cols]);
+        slices.push(vec![Ring64Coeff::from_signed([1 << 10; RING_DIM]); cols]);
+        slices.push(short_slice(&mut rng, cols - 4, 1 << 10));
+        let refs: Vec<&[Ring64Coeff]> = slices.iter().map(Vec::as_slice).collect();
+        let want: Vec<[Ring64Ntt; SIS_RANK]> =
+            slices.iter().map(|s| ajtai_mul(&mat, &s.iter().map(Ring64Coeff::to_ntt).collect::<Vec<_>>())).collect();
+        for kernel in [Kernel::Scalar, Kernel::Avx512Vnni, Kernel::AvxVnni] {
+            if kernel.available() {
+                assert_eq!(int16.commit_slices(&refs, kernel), want, "kernel {kernel:?}");
+            } else {
+                eprintln!("kernel {kernel:?} not available here");
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "outside [-2^10, 2^10]")]
+    fn int16_refuses_a_witness_coefficient_past_the_limb_range() {
+        let int16 = Int16Ajtai::new(&random_matrix(2, 6));
+        let s = vec![Ring64Coeff::from_signed([(1 << 10) + 1; RING_DIM]); 2];
+        int16.commit_slices(&[&s], Kernel::Scalar);
+    }
+
+    #[test]
+    fn digits16_reconstruct_every_residue_width() {
+        for v in [0i64, 1, -1, (1 << 15) - 1, 1 << 15, (dsig_field::fp::P - 1) as i64, (1 << 60) + 12345] {
+            let d = digits16(v);
+            let back: i128 = d.iter().enumerate().map(|(i, &x)| (x as i128) << (16 * i)).sum();
+            assert_eq!(back, v as i128, "{v}");
+        }
     }
 
     /// A witness coefficient outside the two signed byte planes is refused, not wrapped: at `2^14`
