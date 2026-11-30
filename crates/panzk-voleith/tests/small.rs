@@ -1,0 +1,219 @@
+//! The protocol on a five-row circuit: completeness, the simulator, and one rejection per
+//! check of the verifier.
+
+use panzk_voleith::gf128::Gf;
+use panzk_voleith::{Instance, Masking, Params, VoleError, challenges, prove, prove_unchecked, simulate, verify, verify_core};
+use panzk_xorand::{Circuit, Lin};
+
+/// Inputs `x0 x1 x2 x3`; `w4 = x0 x1 + x2`; `w5 = w4 + x0` (linear, derived);
+/// `w6 = w4 w5 + x3`; `w7 = (x1 + 1)(w6 + x2)`; `w8 = 1 + w7 + x3` (linear, `A = 0`).
+const TEXT: &str = "xorand inputs 4 rows 5 outputs 2
+4 | 0 0 | 0 1 | 0 2
+5 | 1 | 0 4 | 0 0
+6 | 0 4 | 0 5 | 0 3
+7 | 1 1 | 0 6 2 | 0
+8 | 0 | 0 | 1 7 3
+0 8
+0 6 7";
+
+fn circuit() -> Circuit {
+    Circuit::parse(TEXT).unwrap()
+}
+
+/// `x3` public, `x0 x1 x2` secret, both outputs claimed.
+fn instance<'a>(c: &'a Circuit, pin: &[bool]) -> Instance<'a> {
+    let w = c.eval(pin);
+    let claims = c.outputs().iter().map(|l| (l.clone(), l.eval(&w))).collect();
+    Instance { circuit: c, fixed: vec![(3, pin[3])], claims }
+}
+
+fn params() -> [Params; 2] {
+    [Params::faest_128f(), Params::faest_128s()]
+}
+
+#[test]
+fn honest_proofs_verify() {
+    let c = circuit();
+    for p in params() {
+        for pin in [[true, false, true, true], [true, true, false, false], [false, false, false, true]] {
+            let inst = instance(&c, &pin);
+            let proof = prove(inst.clone(), &p, c.eval(&pin), [7; 32]).unwrap();
+            assert_eq!(verify(&inst, &p, &proof), Ok(()), "{} {pin:?}", p.name);
+        }
+    }
+}
+
+#[test]
+fn the_shape_commits_inputs_and_nonlinear_rows_only() {
+    let c = circuit();
+    let inst = instance(&c, &[true, false, true, true]);
+    let s = panzk_voleith::Shape::new(&inst, &Params::faest_128f()).unwrap();
+    // x0 x1 x2 and w4 w6 w7; w5 and w8 are derived, x3 is fixed.
+    assert_eq!(s.ell, 6);
+    assert_eq!(s.constraints(&inst), 3 + 2);
+}
+
+#[test]
+fn a_false_claim_is_refused_by_the_prover_and_rejected_from_a_liar() {
+    let c = circuit();
+    let pin = [true, false, true, true];
+    let p = Params::faest_128f();
+    let mut inst = instance(&c, &pin);
+    inst.claims[1].1 ^= true;
+    assert_eq!(prove(inst.clone(), &p, c.eval(&pin), [1; 32]), Err(VoleError::Witness));
+    let proof = prove_unchecked(inst.clone(), &p, c.eval(&pin), [1; 32]).unwrap();
+    assert_eq!(verify(&inst, &p, &proof), Err(VoleError::Quicksilver));
+}
+
+/// A liar flips the committed wire `w6`: row `w6 = w4 w5 + x3` fails (and so does the row of
+/// `w7` that reads it, unless it happens to hold), while every claim is kept true by also
+/// changing the claims' public values to the liar's wires.
+#[test]
+fn a_witness_failing_one_row_is_rejected_by_quicksilver() {
+    let c = circuit();
+    let pin = [true, false, true, true];
+    for p in params() {
+        let mut w = c.eval(&pin);
+        w[6] ^= true;
+        assert!(!c.sat(&w));
+        let claims = c.outputs().iter().map(|l| (l.clone(), l.eval(&w))).collect();
+        let inst = Instance { circuit: &c, fixed: vec![(3, pin[3])], claims };
+        let proof = prove_unchecked(inst.clone(), &p, w, [2; 32]).unwrap();
+        assert_eq!(verify(&inst, &p, &proof), Err(VoleError::Quicksilver), "{}", p.name);
+    }
+}
+
+/// A liar changes the derived wire `w5` in its own assignment: it is not committed, so the
+/// verifier's key for it is still `q_4 + Delta`, and the row of `w6` that reads it fails.
+#[test]
+fn a_derived_wire_cannot_be_changed() {
+    let c = circuit();
+    let pin = [true, true, true, false];
+    let p = Params::faest_128f();
+    let mut w = c.eval(&pin);
+    w[5] ^= true;
+    let inst = instance(&c, &pin);
+    let proof = prove_unchecked(inst.clone(), &p, w, [3; 32]).unwrap();
+    assert_eq!(verify(&inst, &p, &proof), Err(VoleError::Quicksilver));
+}
+
+#[test]
+fn each_tampered_message_is_rejected_by_its_check() {
+    let c = circuit();
+    let pin = [false, true, true, true];
+    let p = Params::faest_128s();
+    let inst = instance(&c, &pin);
+    let proof = prove(inst.clone(), &p, c.eval(&pin), [4; 32]).unwrap();
+    let (c1, c2, c3) = challenges(&inst, &p, &proof).unwrap();
+    let core = |pr: &panzk_voleith::Proof| verify_core(&inst, &p, &pr.msg1, &pr.msg2, &pr.msg3, &pr.openings, &c1, &c2, c3, Masking::Full);
+    assert_eq!(core(&proof), Ok(()));
+
+    let mut t = proof.clone();
+    t.msg1.corrections[3][0] ^= 1 << 5;
+    assert_eq!(core(&t), Err(VoleError::Consistency));
+
+    let mut t = proof.clone();
+    t.msg1.corrections[0][0] ^= 1 << 63 | 1;
+    assert_eq!(core(&t), Err(VoleError::Consistency));
+
+    let mut t = proof.clone();
+    t.openings[2].siblings[4][0] ^= 1;
+    assert_eq!(core(&t), Err(VoleError::Commitment));
+
+    let mut t = proof.clone();
+    t.openings[10].com[31] ^= 0x80;
+    assert_eq!(core(&t), Err(VoleError::Commitment));
+
+    let mut t = proof.clone();
+    t.msg1.h_com[0] ^= 1;
+    assert_eq!(core(&t), Err(VoleError::Commitment));
+
+    let mut t = proof.clone();
+    t.msg2.u_hash[1] ^= 1 << 40;
+    assert_eq!(core(&t), Err(VoleError::Consistency));
+
+    let mut t = proof.clone();
+    t.msg2.h_v[7] ^= 2;
+    assert_eq!(core(&t), Err(VoleError::Consistency));
+
+    // A flipped bit of d moves one committed wire: a row that reads it fails.
+    for bit in 0..6 {
+        let mut t = proof.clone();
+        t.msg2.d[0] ^= 1 << bit;
+        assert_eq!(core(&t), Err(VoleError::Quicksilver), "d bit {bit}");
+    }
+
+    let mut t = proof.clone();
+    t.msg3.b_tilde += Gf::ONE;
+    assert_eq!(core(&t), Err(VoleError::Quicksilver));
+
+    let mut t = proof.clone();
+    t.msg3.a_tilde += Gf::X;
+    assert_eq!(core(&t), Err(VoleError::Quicksilver));
+
+    // Padding past `ell` and past `lhat` must be zero.
+    let mut t = proof.clone();
+    t.msg2.d[0] ^= 1 << 6;
+    assert_eq!(core(&t), Err(VoleError::Shape("d or u_hash")));
+    let mut t = proof.clone();
+    let last = t.msg1.corrections[0].len() - 1;
+    t.msg1.corrections[0][last] ^= 1 << 63;
+    assert_eq!(core(&t), Err(VoleError::Shape("corrections")));
+
+    // The Fiat-Shamir verifier: a different counter breaks the grinding (or, with probability
+    // 2^-7, gives other hidden leaves, which the openings no longer match).
+    let mut t = proof.clone();
+    t.ctr += 1;
+    assert!(matches!(verify(&inst, &p, &t), Err(VoleError::Grinding | VoleError::Commitment)));
+}
+
+#[test]
+fn the_statement_is_bound() {
+    let c = circuit();
+    let pin = [true, false, true, true];
+    let p = Params::faest_128f();
+    let inst = instance(&c, &pin);
+    let proof = prove(inst.clone(), &p, c.eval(&pin), [5; 32]).unwrap();
+    // Another fixed value of x3 (with the claims of that pin) is another statement.
+    let other = instance(&c, &[true, false, true, false]);
+    assert_ne!(verify(&other, &p, &proof), Ok(()));
+    // The proof does not verify under the other parameter set.
+    assert!(verify(&inst, &Params::faest_128s(), &proof).is_err());
+}
+
+#[test]
+fn simulated_transcripts_pass_the_interactive_verifier() {
+    let c = circuit();
+    let p = Params::faest_128s();
+    let inst = instance(&c, &[true, true, false, true]);
+    for s in 0..4u8 {
+        let c1 = [s; 32];
+        let c2 = [s ^ 0x55; 32];
+        let c3 = u128::from_le_bytes([s.wrapping_mul(37) ^ 0xa5; 16]) & ((1 << p.n_delta()) - 1);
+        let (m1, m2, m3, op) = simulate(&inst, &p, &c1, &c2, c3, [s; 32]).unwrap();
+        assert_eq!(verify_core(&inst, &p, &m1, &m2, &m3, &op, &c1, &c2, c3, Masking::Full), Ok(()));
+        // The simulator's transcript is built for its challenges: under another chall2 the
+        // Quicksilver equation fails, under another chall1 the consistency check.
+        let c2x = [s ^ 0xaa; 32];
+        assert_eq!(verify_core(&inst, &p, &m1, &m2, &m3, &op, &c1, &c2x, c3, Masking::Full), Err(VoleError::Quicksilver));
+        let c1x = [s ^ 1; 32];
+        assert_eq!(verify_core(&inst, &p, &m1, &m2, &m3, &op, &c1x, &c2, c3, Masking::Full), Err(VoleError::Consistency));
+    }
+}
+
+#[test]
+fn malformed_instances_are_refused() {
+    let c = circuit();
+    let p = Params::faest_128f();
+    let w = c.eval(&[true; 4]);
+    let bad_fixed = Instance { circuit: &c, fixed: vec![(5, true)], claims: vec![] };
+    assert_eq!(prove(bad_fixed, &p, w.clone(), [0; 32]).err(), Some(VoleError::Fixed));
+    let wrong_value = Instance { circuit: &c, fixed: vec![(1, false)], claims: vec![] };
+    assert_eq!(prove(wrong_value, &p, w.clone(), [0; 32]).err(), Some(VoleError::Witness));
+    let twice = Instance { circuit: &c, fixed: vec![(1, true), (1, true)], claims: vec![] };
+    assert_eq!(panzk_voleith::Shape::new(&twice, &p).err(), Some(VoleError::Fixed));
+    let past = Instance { circuit: &c, fixed: vec![], claims: vec![(Lin { c: false, ws: vec![9] }, true)] };
+    assert_eq!(panzk_voleith::Shape::new(&past, &p).err(), Some(VoleError::Claim));
+    let short = Params { name: "short", k: vec![8; 15], w_grind: 7 };
+    assert_eq!(panzk_voleith::Shape::new(&Instance { circuit: &c, fixed: vec![], claims: vec![] }, &short).err(), Some(VoleError::Params));
+}

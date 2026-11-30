@@ -1,0 +1,777 @@
+//! VOLE-in-the-head with a Quicksilver check, for the XOR-AND rows of [`panzk_xorand`].
+//!
+//! A circuit's rows are `w(out) = A(w) B(w) + C(w)` over `GF(2)` with XOR forms `A, B, C`. The
+//! prover commits to the wires by VOLE-in-the-head ([`vole`]): for each committed wire `t` it
+//! holds a bit `w_t` and a tag `v_t in GF(2^128)`, and after the challenge `Delta` the verifier
+//! holds the key `q_t = v_t + w_t Delta`. Keys and tags are linear, so a form `A` has tag
+//! `v_A = sum v_i` and key `q_A = sum q_i + A.c Delta`, and for a row
+//!
+//! ```text
+//! q_A q_B + Delta q_C' = v_A v_B + (a v_B + b v_A + v_C') Delta + (a b + c') Delta^2
+//! ```
+//!
+//! with `C' = C + wire(out)` and `a, b, c'` the forms' bits. The row holds iff `a b + c' = 0`,
+//! that is iff the left side is a polynomial of degree 1 in `Delta` whose coefficients
+//! `(a0, a1) = (v_A v_B, a v_B + b v_A + v_C')` the prover knows. With `chi_k` uniform, the
+//! prover sends `A~ = sum chi_k a1_k + u*` and `B~ = sum chi_k a0_k + v*`, where `(u*, v*)` is
+//! a VOLE of a uniform field element (128 extra committed bits) that hides the sums, and the
+//! verifier checks
+//!
+//! ```text
+//! sum_k chi_k (q_A q_B + Delta q_C')_k + q* = B~ + A~ Delta.
+//! ```
+//!
+//! A row that fails makes `sum_k chi_k (a b + c')_k` nonzero except with probability `2^-128`
+//! over `chi`; then the two sides differ by a polynomial of degree exactly 2 in `Delta`, fixed
+//! before `Delta`, which vanishes on at most two of the `2^{n_Delta}` keys. Lean:
+//! `PanZk.Zkvm.VoleQs` (the check, the binding, and the composition with
+//! `sha256_xorand_sound`).
+//!
+//! **Which wires are committed.** An input wire is either fixed (a public constant, its tag 0
+//! and key `b Delta`) or committed. A row with `A` or `B` free of wires is linear in the wires
+//! below it; its output is derived, with tag and key the linear combination, and no check.
+//! Every other row's output is committed and checked. A public claim `L(w) = b` on a form is a
+//! row with `A = B = 0` and `C' = L + b`, so it enters the same check.
+//!
+//! **Zero knowledge.** [`simulate`] is the honest-verifier simulator: given the three
+//! challenges it samples the opened GGM leaves honestly, the corrections, `d`, the hash `u~`
+//! and `A~` uniformly, and solves the verifier's two equations for `h_V` and `B~`. In the real
+//! protocol those four uniform messages are masked by PRG output of the hidden leaves at
+//! disjoint positions (corrections by tree `i`'s hidden leaf, the other three by tree 0's at the
+//! witness, mask and hash-mask positions), so the distributions agree up to PRG security and
+//! the hiding of the leaf commitments in the ROM. `tests/zk.rs` runs a deliberately non-hiding
+//! variant ([`Masking::NoQsMask`]) and a distinguisher that recovers the secret from it.
+//!
+//! **Fiat-Shamir.** `chall1 = H(statement, iv, h_com, c)`, `chall2 = H(chall1, u~, h_V, d)`,
+//! `chall3 = H(chall2, A~, B~, ctr)` with the `w_grind` top bits of `chall3` required to be zero
+//! (the prover increments `ctr`); the low `n_Delta` bits are the hidden leaves.
+
+pub mod gf128;
+pub mod ro;
+pub mod vole;
+
+use gf128::Gf;
+use panzk_xorand::{Circuit, Lin};
+use ro::Ro;
+use vole::{Com, HASH_WORDS, Seed, VoleHash, words};
+
+/// The VOLE parameters: tree `i` has depth `k[i]`, and `sum k = 128 - w_grind`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Params {
+    pub name: &'static str,
+    pub k: Vec<usize>,
+    pub w_grind: u32,
+}
+
+impl Params {
+    /// FAEST-128s (v3, Table 3.2): `tau = 11`, `w_grind = 7`, so `n_Delta = 121`, eleven trees
+    /// of depth 11.
+    pub fn faest_128s() -> Self {
+        Self { name: "faest-128s", k: vec![11; 11], w_grind: 7 }
+    }
+
+    /// FAEST-128f (v3, Table 3.2): `tau = 17`, `w_grind = 8`, so `n_Delta = 120 = 8 + 16 * 7`
+    /// (`tau_1 = 120 mod 17 = 1` tree of depth 8, sixteen of depth 7, v3 Table 5.1).
+    pub fn faest_128f() -> Self {
+        let mut k = vec![8];
+        k.extend([7; 16]);
+        Self { name: "faest-128f", k, w_grind: 8 }
+    }
+
+    pub fn tau(&self) -> usize {
+        self.k.len()
+    }
+
+    /// Bits of `Delta`.
+    pub fn n_delta(&self) -> usize {
+        self.k.iter().sum()
+    }
+
+    fn check(&self) -> Result<(), VoleError> {
+        let ok = !self.k.is_empty()
+            && self.k.iter().all(|&k| (1..=16).contains(&k))
+            && self.n_delta() + self.w_grind as usize == 128;
+        ok.then_some(()).ok_or(VoleError::Params)
+    }
+
+    fn offsets(&self) -> Vec<usize> {
+        self.k.iter().scan(0, |acc, &k| {
+            let o = *acc;
+            *acc += k;
+            Some(o)
+        }).collect()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VoleError {
+    /// The parameters do not split `128 - w_grind` bits into trees of depth 1 to 16.
+    Params,
+    /// A fixed wire is not an input, or is fixed twice.
+    Fixed,
+    /// A claim names a wire outside the circuit.
+    Claim,
+    /// The witness has the wrong length, disagrees with a fixed wire, or fails a row or claim.
+    Witness,
+    /// A message has the wrong length or nonzero padding.
+    Shape(&'static str),
+    /// The recomputed leaf commitments do not hash to `h_com`.
+    Commitment,
+    /// The VOLE consistency check fails.
+    Consistency,
+    /// The grinding bits of `chall3` are not zero.
+    Grinding,
+    /// The Quicksilver check fails.
+    Quicksilver,
+}
+
+/// A statement: the circuit, input wires fixed to public bits, and public values of forms.
+#[derive(Clone, Debug)]
+pub struct Instance<'a> {
+    pub circuit: &'a Circuit,
+    pub fixed: Vec<(u32, bool)>,
+    pub claims: Vec<(Lin, bool)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Slot {
+    Fixed(bool),
+    Committed(u32),
+    Derived,
+}
+
+/// The wire classification and the VOLE layout of an instance.
+#[derive(Clone, Debug)]
+pub struct Shape {
+    slots: Vec<Slot>,
+    /// Rows checked by Quicksilver.
+    nonlinear: Vec<usize>,
+    /// Committed wires.
+    pub ell: usize,
+    /// `ell` rounded up to 128: the Quicksilver mask starts here.
+    ell1: usize,
+    /// VOLE length: `ell1 + 128 + HASH_BITS`.
+    pub lhat: usize,
+    digest: [u8; 32],
+}
+
+impl Shape {
+    pub fn new(inst: &Instance<'_>, params: &Params) -> Result<Self, VoleError> {
+        params.check()?;
+        let c = inst.circuit;
+        let mut slots = vec![Slot::Derived; c.wires()];
+        let mut fixed = vec![None; c.inputs()];
+        for &(i, b) in &inst.fixed {
+            let f = fixed.get_mut(i as usize).ok_or(VoleError::Fixed)?;
+            if f.replace(b).is_some() {
+                return Err(VoleError::Fixed);
+            }
+        }
+        if inst.claims.iter().any(|(l, _)| l.ws.iter().any(|&i| i as usize >= c.wires())) {
+            return Err(VoleError::Claim);
+        }
+        let mut ell = 0u32;
+        for (i, f) in fixed.iter().enumerate() {
+            slots[i] = match f {
+                Some(b) => Slot::Fixed(*b),
+                None => {
+                    ell += 1;
+                    Slot::Committed(ell - 1)
+                }
+            };
+        }
+        let mut nonlinear = Vec::new();
+        for (k, r) in c.rows().iter().enumerate() {
+            if !r.a.ws.is_empty() && !r.b.ws.is_empty() {
+                slots[r.out as usize] = Slot::Committed(ell);
+                ell += 1;
+                nonlinear.push(k);
+            }
+        }
+        let ell = ell as usize;
+        let ell1 = ell.next_multiple_of(128);
+        let lhat = ell1 + 128 + vole::HASH_BITS;
+        let digest = statement_digest(inst, params);
+        Ok(Self { slots, nonlinear, ell, ell1, lhat, digest })
+    }
+
+    /// Quicksilver constraints: the nonlinear rows and the claims.
+    pub fn constraints(&self, inst: &Instance<'_>) -> usize {
+        self.nonlinear.len() + inst.claims.len()
+    }
+}
+
+fn statement_digest(inst: &Instance<'_>, params: &Params) -> [u8; 32] {
+    let mut buf = Vec::new();
+    let mut put = |x: u32| buf.extend_from_slice(&x.to_le_bytes());
+    put(params.k.len() as u32);
+    params.k.iter().for_each(|&k| put(k as u32));
+    put(params.w_grind);
+    let c = inst.circuit;
+    put(c.inputs() as u32);
+    put(c.rows().len() as u32);
+    let lin = |l: &Lin, put: &mut dyn FnMut(u32)| {
+        put(l.c as u32);
+        put(l.ws.len() as u32);
+        l.ws.iter().for_each(|&w| put(w));
+    };
+    for r in c.rows() {
+        put(r.out);
+        lin(&r.a, &mut put);
+        lin(&r.b, &mut put);
+        lin(&r.c, &mut put);
+    }
+    put(inst.fixed.len() as u32);
+    for &(i, b) in &inst.fixed {
+        put(i);
+        put(b as u32);
+    }
+    put(inst.claims.len() as u32);
+    for (l, b) in &inst.claims {
+        lin(l, &mut put);
+        put(*b as u32);
+    }
+    let mut ro = Ro::new(b"panzk-voleith/statement");
+    ro.absorb(&buf);
+    ro.digest()
+}
+
+/// The commitment message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Msg1 {
+    pub iv: [u8; 16],
+    pub h_com: [u8; 32],
+    /// `c_i = u_0 + u_i` for trees `1 .. tau`, `lhat` bits each.
+    pub corrections: Vec<Vec<u64>>,
+}
+
+/// The consistency hash and the masked witness.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Msg2 {
+    pub u_hash: [u64; HASH_WORDS],
+    pub h_v: [u8; 32],
+    /// `d = w + u_0` on the committed wires, `ell` bits.
+    pub d: Vec<u64>,
+}
+
+/// The Quicksilver response.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Msg3 {
+    pub a_tilde: Gf,
+    pub b_tilde: Gf,
+}
+
+/// One tree's opening: the path siblings and the hidden leaf's commitment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Opening {
+    pub siblings: Vec<Seed>,
+    pub com: Com,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Proof {
+    pub msg1: Msg1,
+    pub msg2: Msg2,
+    pub msg3: Msg3,
+    pub ctr: u32,
+    pub openings: Vec<Opening>,
+}
+
+impl Proof {
+    /// Encoded size: bit vectors in whole bytes, the 144-bit hash in 18 bytes.
+    pub fn byte_len(&self, shape: &Shape) -> usize {
+        let corr = self.msg1.corrections.len() * shape.lhat.div_ceil(8);
+        let open: usize = self.openings.iter().map(|o| 16 * o.siblings.len() + 32).sum();
+        16 + 32 + corr + 18 + 32 + shape.ell.div_ceil(8) + 32 + 4 + open
+    }
+}
+
+/// Whether the Quicksilver response carries the `(u*, v*)` mask. Only the zero-knowledge
+/// test uses anything but `Full`: `NoQsMask` is a protocol, prover and verifier alike, that is
+/// sound and complete but sends `sum chi a1` in the clear.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Masking {
+    Full,
+    NoQsMask,
+}
+
+fn get_bit(x: &[u64], i: usize) -> bool {
+    (x[i / 64] >> (i % 64)) & 1 == 1
+}
+
+fn u128_at(x: &[u64], bit: usize) -> u128 {
+    debug_assert!(bit.is_multiple_of(64));
+    x[bit / 64] as u128 | (x[bit / 64 + 1] as u128) << 64
+}
+
+/// `sum_j X^j g_j` for the 128 field elements `g`, by Horner from the top.
+fn pack(g: &[Gf]) -> Gf {
+    g.iter().rev().fold(Gf::ZERO, |acc, &x| acc * Gf::X + x)
+}
+
+fn chis(chall2: &[u8; 32], n: usize) -> Vec<Gf> {
+    let mut ro = Ro::new(b"panzk-voleith/chi");
+    ro.absorb(chall2);
+    let mut buf = vec![0u8; 16 * n];
+    ro.squeeze(&mut buf);
+    buf.chunks_exact(16).map(|c| Gf::from_bytes(c.try_into().unwrap())).collect()
+}
+
+fn h_v_digest(cols: &[[u64; HASH_WORDS]]) -> [u8; 32] {
+    let mut ro = Ro::new(b"panzk-voleith/h_v");
+    for c in cols {
+        ro.absorb_words(c);
+    }
+    ro.digest()
+}
+
+/// The values the prover keeps between messages.
+pub struct ProverState<'a> {
+    inst: Instance<'a>,
+    shape: Shape,
+    params: Params,
+    w: Vec<bool>,
+    heaps: Vec<Vec<Seed>>,
+    coms: Vec<Vec<Com>>,
+    u0: Vec<u64>,
+    cols: Vec<Vec<u64>>,
+    tags: Vec<Gf>,
+    masking: Masking,
+}
+
+/// Round 1: build the trees, the small VOLEs and the corrections. `w` is every wire (the
+/// circuit's `eval`); it must satisfy the instance.
+pub fn commit<'a>(inst: Instance<'a>, params: &Params, w: Vec<bool>, seed: [u8; 32], masking: Masking) -> Result<(Msg1, ProverState<'a>), VoleError> {
+    Shape::new(&inst, params)?;
+    let c = inst.circuit;
+    let ok = w.len() == c.wires()
+        && inst.fixed.iter().all(|&(i, b)| w[i as usize] == b)
+        && c.sat(&w)
+        && inst.claims.iter().all(|(l, b)| l.eval(&w) == *b);
+    if !ok {
+        return Err(VoleError::Witness);
+    }
+    commit_unchecked(inst, params, w, seed, masking)
+}
+
+/// [`commit`] without the check that `w` satisfies the instance: a prover that lies. Only the
+/// soundness tests call it; `w` must still have one bit per wire.
+#[doc(hidden)]
+pub fn commit_unchecked<'a>(inst: Instance<'a>, params: &Params, w: Vec<bool>, seed: [u8; 32], masking: Masking) -> Result<(Msg1, ProverState<'a>), VoleError> {
+    let shape = Shape::new(&inst, params)?;
+    if w.len() != inst.circuit.wires() {
+        return Err(VoleError::Witness);
+    }
+    let mut ro = Ro::new(b"panzk-voleith/prover");
+    ro.absorb(&seed);
+    let mut iv = [0u8; 16];
+    ro.clone().absorb(b"iv").squeeze(&mut iv);
+    let mut hc = Ro::new(b"panzk-voleith/h_com");
+    hc.absorb(&iv);
+    let (mut heaps, mut coms, mut us, mut cols) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for (i, &k) in params.k.iter().enumerate() {
+        let mut root = [0u8; 16];
+        ro.clone().absorb(b"root").absorb(&(i as u32).to_le_bytes()).squeeze(&mut root);
+        let heap = vole::expand_heap(&root, &iv, i as u32, k);
+        let (sds, cs): (Vec<Seed>, Vec<Com>) =
+            heap[1 << k..].iter().enumerate().map(|(j, key)| vole::leaf_commit(key, &iv, i as u32, j as u32)).unzip();
+        cs.iter().for_each(|x| {
+            hc.absorb(x);
+        });
+        let (u, v) = vole::small_vole_prover(&sds, &iv, i as u32, shape.lhat, k);
+        heaps.push(heap);
+        coms.push(cs);
+        us.push(u);
+        cols.extend(v);
+    }
+    let u0 = us[0].clone();
+    let corrections = us[1..].iter().map(|u| u.iter().zip(&u0).map(|(a, b)| a ^ b).collect()).collect();
+    let tags = vole::transpose(&cols.iter().map(Vec::as_slice).collect::<Vec<_>>(), shape.lhat);
+    let msg1 = Msg1 { iv, h_com: hc.digest(), corrections };
+    Ok((msg1, ProverState { inst, shape, params: params.clone(), w, heaps, coms, u0, cols, tags, masking }))
+}
+
+impl ProverState<'_> {
+    pub fn shape(&self) -> &Shape {
+        &self.shape
+    }
+
+    /// Round 2: the consistency hash of `u_0` and of every column, and `d = w + u_0`.
+    pub fn respond1(&self, chall1: &[u8; 32]) -> Msg2 {
+        let h = VoleHash::new(chall1, self.shape.lhat);
+        let u_hash = h.hash(&self.u0);
+        let vh: Vec<_> = self.cols.iter().map(|c| h.hash(c)).collect();
+        let mut d = vec![0u64; words(self.shape.ell)];
+        for (wire, s) in self.shape.slots.iter().enumerate() {
+            if let Slot::Committed(t) = *s {
+                let t = t as usize;
+                if self.w[wire] ^ get_bit(&self.u0, t) {
+                    d[t / 64] |= 1 << (t % 64);
+                }
+            }
+        }
+        Msg2 { u_hash, h_v: h_v_digest(&vh), d }
+    }
+
+    /// Per wire, `(bit, tag)`.
+    fn wire_tags(&self) -> Vec<Gf> {
+        let c = self.inst.circuit;
+        let mut tag = vec![Gf::ZERO; c.wires()];
+        for (wire, s) in self.shape.slots.iter().enumerate().take(c.inputs()) {
+            if let Slot::Committed(t) = *s {
+                tag[wire] = self.tags[t as usize];
+            }
+        }
+        let form = |l: &Lin, tag: &[Gf]| l.ws.iter().fold(Gf::ZERO, |acc, &i| acc + tag[i as usize]);
+        for r in c.rows() {
+            let o = r.out as usize;
+            tag[o] = match self.shape.slots[o] {
+                Slot::Committed(t) => self.tags[t as usize],
+                _ if r.a.ws.is_empty() => form(&r.b, &tag).and_bit(r.a.c) + form(&r.c, &tag),
+                _ => form(&r.a, &tag).and_bit(r.b.c) + form(&r.c, &tag),
+            };
+        }
+        tag
+    }
+
+    /// Round 3: `A~, B~`.
+    pub fn respond2(&self, chall2: &[u8; 32]) -> Msg3 {
+        let c = self.inst.circuit;
+        let tag = self.wire_tags();
+        let w = &self.w;
+        let chi = chis(chall2, self.shape.constraints(&self.inst));
+        let form = |l: &Lin| (l.eval(w), l.ws.iter().fold(Gf::ZERO, |acc, &i| acc + tag[i as usize]));
+        let (mut sa0, mut sa1) = (Gf::ZERO, Gf::ZERO);
+        for (&k, &x) in self.shape.nonlinear.iter().zip(&chi) {
+            let r = &c.rows()[k];
+            let (a, va) = form(&r.a);
+            let (b, vb) = form(&r.b);
+            let (_, vc) = form(&r.c);
+            let vc = vc + tag[r.out as usize];
+            sa0 += x * (va * vb);
+            sa1 += x * (vb.and_bit(a) + va.and_bit(b) + vc);
+        }
+        for ((l, _), &x) in self.inst.claims.iter().zip(&chi[self.shape.nonlinear.len()..]) {
+            sa1 += x * form(l).1;
+        }
+        match self.masking {
+            Masking::Full => {
+                let u_star = Gf(u128_at(&self.u0, self.shape.ell1));
+                let v_star = pack(&self.tags[self.shape.ell1..self.shape.ell1 + 128]);
+                Msg3 { a_tilde: sa1 + u_star, b_tilde: sa0 + v_star }
+            }
+            Masking::NoQsMask => Msg3 { a_tilde: sa1, b_tilde: sa0 },
+        }
+    }
+
+    /// Round 4: open every tree but its hidden leaf.
+    pub fn open(&self, hidden: &[usize]) -> Vec<Opening> {
+        self.params
+            .k
+            .iter()
+            .enumerate()
+            .map(|(i, &k)| Opening { siblings: vole::open(&self.heaps[i], k, hidden[i]), com: self.coms[i][hidden[i]] })
+            .collect()
+    }
+}
+
+/// The hidden leaf of every tree, and `Delta`, from the low `n_Delta` bits of `chall3`.
+pub fn decode_delta(params: &Params, chall3: u128) -> (Vec<usize>, Gf) {
+    let hidden = params.offsets().iter().zip(&params.k).map(|(&o, &k)| ((chall3 >> o) & ((1 << k) - 1)) as usize).collect();
+    (hidden, Gf(chall3 & ((1u128 << params.n_delta()) - 1)))
+}
+
+/// What the verifier knows after the openings: the corrected columns and `Delta`.
+struct View {
+    cols: Vec<Vec<u64>>,
+    delta: Gf,
+    /// Column `col` belongs to a tree whose hidden index has bit `b` set.
+    delta_bits: Vec<bool>,
+}
+
+fn check_shapes(shape: &Shape, params: &Params, msg1: &Msg1, msg2: &Msg2, openings: &[Opening]) -> Result<(), VoleError> {
+    let nw = words(shape.lhat);
+    let pad_ok = |x: &[u64], bits: usize| {
+        let mut y = x.to_vec();
+        vole::mask_tail(&mut y, bits);
+        y == x
+    };
+    if msg1.corrections.len() + 1 != params.tau() || msg1.corrections.iter().any(|c| c.len() != nw || !pad_ok(c, shape.lhat)) {
+        return Err(VoleError::Shape("corrections"));
+    }
+    if msg2.d.len() != words(shape.ell) || !pad_ok(&msg2.d, shape.ell) || msg2.u_hash[2] >> 16 != 0 {
+        return Err(VoleError::Shape("d or u_hash"));
+    }
+    if openings.len() != params.tau() || openings.iter().zip(&params.k).any(|(o, &k)| o.siblings.len() != k) {
+        return Err(VoleError::Shape("openings"));
+    }
+    Ok(())
+}
+
+fn view(shape: &Shape, params: &Params, msg1: &Msg1, openings: &[Opening], hidden: &[usize], delta: Gf) -> Result<View, VoleError> {
+    let iv = &msg1.iv;
+    let mut hc = Ro::new(b"panzk-voleith/h_com");
+    hc.absorb(iv);
+    let mut cols = Vec::with_capacity(params.n_delta());
+    let mut delta_bits = Vec::with_capacity(params.n_delta());
+    for (i, (&k, o)) in params.k.iter().zip(openings).enumerate() {
+        let h = hidden[i];
+        let keys = vole::reconstruct(&o.siblings, iv, i as u32, k, h);
+        let mut sds = Vec::with_capacity(1 << k);
+        for (j, key) in keys.iter().enumerate() {
+            match key {
+                Some(key) => {
+                    let (sd, com) = vole::leaf_commit(key, iv, i as u32, j as u32);
+                    hc.absorb(&com);
+                    sds.push(Some(sd));
+                }
+                None => {
+                    hc.absorb(&o.com);
+                    sds.push(None);
+                }
+            }
+        }
+        let mut q = vole::small_vole_verifier(&sds, iv, i as u32, shape.lhat, k, h);
+        for (b, col) in q.iter_mut().enumerate() {
+            let hb = (h >> b) & 1 == 1;
+            if i > 0 && hb {
+                for (x, y) in col.iter_mut().zip(&msg1.corrections[i - 1]) {
+                    *x ^= y;
+                }
+            }
+            delta_bits.push(hb);
+        }
+        cols.extend(q);
+    }
+    if hc.digest() != msg1.h_com {
+        return Err(VoleError::Commitment);
+    }
+    Ok(View { cols, delta, delta_bits })
+}
+
+impl View {
+    /// `H(Q_col) + Delta_col u~` for every column: the prover's `H(V_col)` when consistent.
+    fn hashed_tags(&self, h: &VoleHash, u_hash: &[u64; HASH_WORDS]) -> Vec<[u64; HASH_WORDS]> {
+        self.cols
+            .iter()
+            .zip(&self.delta_bits)
+            .map(|(c, &b)| {
+                let x = h.hash(c);
+                let m = vole::hash_and_bit(u_hash, b);
+                [x[0] ^ m[0], x[1] ^ m[1], x[2] ^ m[2]]
+            })
+            .collect()
+    }
+
+    /// Per wire, the key `q = v + w Delta`.
+    fn wire_keys(&self, inst: &Instance<'_>, shape: &Shape, d: &[u64]) -> (Vec<Gf>, Vec<Gf>) {
+        let raw = vole::transpose(&self.cols.iter().map(Vec::as_slice).collect::<Vec<_>>(), shape.lhat);
+        let c = inst.circuit;
+        let delta = self.delta;
+        let mut key = vec![Gf::ZERO; c.wires()];
+        let committed = |t: u32| raw[t as usize] + delta.and_bit(get_bit(d, t as usize));
+        for (wire, s) in shape.slots.iter().enumerate().take(c.inputs()) {
+            key[wire] = match *s {
+                Slot::Fixed(b) => delta.and_bit(b),
+                Slot::Committed(t) => committed(t),
+                Slot::Derived => unreachable!("inputs are fixed or committed"),
+            };
+        }
+        let form = |l: &Lin, key: &[Gf]| l.ws.iter().fold(delta.and_bit(l.c), |acc, &i| acc + key[i as usize]);
+        for r in c.rows() {
+            let o = r.out as usize;
+            key[o] = match shape.slots[o] {
+                Slot::Committed(t) => committed(t),
+                _ if r.a.ws.is_empty() => form(&r.b, &key).and_bit(r.a.c) + form(&r.c, &key),
+                _ => form(&r.a, &key).and_bit(r.b.c) + form(&r.c, &key),
+            };
+        }
+        (key, raw)
+    }
+
+    /// `sum_k chi_k (q_A q_B + Delta q_C')_k`, and `q*`.
+    fn qs_sum(&self, inst: &Instance<'_>, shape: &Shape, key: &[Gf], raw: &[Gf], chall2: &[u8; 32]) -> (Gf, Gf) {
+        let c = inst.circuit;
+        let delta = self.delta;
+        let chi = chis(chall2, shape.constraints(inst));
+        let form = |l: &Lin| l.ws.iter().fold(delta.and_bit(l.c), |acc, &i| acc + key[i as usize]);
+        let mut s = Gf::ZERO;
+        for (&k, &x) in shape.nonlinear.iter().zip(&chi) {
+            let r = &c.rows()[k];
+            let qc = form(&r.c) + key[r.out as usize];
+            s += x * (form(&r.a) * form(&r.b) + delta * qc);
+        }
+        for ((l, b), &x) in inst.claims.iter().zip(&chi[shape.nonlinear.len()..]) {
+            s += x * (delta * (form(l) + delta.and_bit(*b)));
+        }
+        (s, pack(&raw[shape.ell1..shape.ell1 + 128]))
+    }
+}
+
+/// The verifier with the challenges given: the interactive protocol's decision.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn verify_core(
+    inst: &Instance<'_>,
+    params: &Params,
+    msg1: &Msg1,
+    msg2: &Msg2,
+    msg3: &Msg3,
+    openings: &[Opening],
+    chall1: &[u8; 32],
+    chall2: &[u8; 32],
+    chall3: u128,
+    masking: Masking,
+) -> Result<(), VoleError> {
+    let shape = Shape::new(inst, params)?;
+    check_shapes(&shape, params, msg1, msg2, openings)?;
+    let (hidden, delta) = decode_delta(params, chall3);
+    let v = view(&shape, params, msg1, openings, &hidden, delta)?;
+    let h = VoleHash::new(chall1, shape.lhat);
+    if h_v_digest(&v.hashed_tags(&h, &msg2.u_hash)) != msg2.h_v {
+        return Err(VoleError::Consistency);
+    }
+    let (key, raw) = v.wire_keys(inst, &shape, &msg2.d);
+    let (s, q_star) = v.qs_sum(inst, &shape, &key, &raw, chall2);
+    let lhs = match masking {
+        Masking::Full => s + q_star,
+        Masking::NoQsMask => s,
+    };
+    (lhs == msg3.b_tilde + msg3.a_tilde * delta).then_some(()).ok_or(VoleError::Quicksilver)
+}
+
+fn chall1(shape: &Shape, msg1: &Msg1) -> [u8; 32] {
+    let mut ro = Ro::new(b"panzk-voleith/chall1");
+    ro.absorb(&shape.digest).absorb(&msg1.iv).absorb(&msg1.h_com);
+    for c in &msg1.corrections {
+        ro.absorb_words(c);
+    }
+    ro.digest()
+}
+
+fn chall2(chall1: &[u8; 32], msg2: &Msg2) -> [u8; 32] {
+    let mut ro = Ro::new(b"panzk-voleith/chall2");
+    ro.absorb(chall1).absorb_words(&msg2.u_hash).absorb(&msg2.h_v).absorb_words(&msg2.d);
+    ro.digest()
+}
+
+fn chall3(chall2: &[u8; 32], msg3: &Msg3, ctr: u32) -> u128 {
+    let mut ro = Ro::new(b"panzk-voleith/chall3");
+    ro.absorb(chall2).absorb(&msg3.a_tilde.to_bytes()).absorb(&msg3.b_tilde.to_bytes()).absorb(&ctr.to_le_bytes());
+    let mut out = [0u8; 16];
+    ro.squeeze(&mut out);
+    u128::from_le_bytes(out)
+}
+
+fn grinding_ok(params: &Params, c: u128) -> bool {
+    c >> params.n_delta() == 0
+}
+
+/// Prove `inst` with the wires `w` (non-interactive, Fiat-Shamir).
+pub fn prove(inst: Instance<'_>, params: &Params, w: Vec<bool>, seed: [u8; 32]) -> Result<Proof, VoleError> {
+    prove_with(inst, params, w, seed, Masking::Full)
+}
+
+#[doc(hidden)]
+pub fn prove_with(inst: Instance<'_>, params: &Params, w: Vec<bool>, seed: [u8; 32], masking: Masking) -> Result<Proof, VoleError> {
+    let (msg1, st) = commit(inst, params, w, seed, masking)?;
+    let (msg2, msg3, ctr, openings) = finish(&msg1, &st, params);
+    Ok(Proof { msg1, msg2, msg3, ctr, openings })
+}
+
+/// A Fiat-Shamir proof from a prover that skips the witness check (soundness tests only).
+#[doc(hidden)]
+pub fn prove_unchecked(inst: Instance<'_>, params: &Params, w: Vec<bool>, seed: [u8; 32]) -> Result<Proof, VoleError> {
+    let (msg1, st) = commit_unchecked(inst, params, w, seed, Masking::Full)?;
+    let (msg2, msg3, ctr, openings) = finish(&msg1, &st, params);
+    Ok(Proof { msg1, msg2, msg3, ctr, openings })
+}
+
+fn finish(msg1: &Msg1, st: &ProverState<'_>, params: &Params) -> (Msg2, Msg3, u32, Vec<Opening>) {
+    let c1 = chall1(&st.shape, msg1);
+    let msg2 = st.respond1(&c1);
+    let c2 = chall2(&c1, &msg2);
+    let msg3 = st.respond2(&c2);
+    let ctr = (0u32..).find(|&ctr| grinding_ok(params, chall3(&c2, &msg3, ctr))).expect("a counter within 2^32 tries");
+    let (hidden, _) = decode_delta(params, chall3(&c2, &msg3, ctr));
+    let openings = st.open(&hidden);
+    (msg2, msg3, ctr, openings)
+}
+
+pub fn verify(inst: &Instance<'_>, params: &Params, proof: &Proof) -> Result<(), VoleError> {
+    verify_with(inst, params, proof, Masking::Full)
+}
+
+#[doc(hidden)]
+pub fn verify_with(inst: &Instance<'_>, params: &Params, proof: &Proof, masking: Masking) -> Result<(), VoleError> {
+    let shape = Shape::new(inst, params)?;
+    let c1 = chall1(&shape, &proof.msg1);
+    let c2 = chall2(&c1, &proof.msg2);
+    let c3 = chall3(&c2, &proof.msg3, proof.ctr);
+    if !grinding_ok(params, c3) {
+        return Err(VoleError::Grinding);
+    }
+    verify_core(inst, params, &proof.msg1, &proof.msg2, &proof.msg3, &proof.openings, &c1, &c2, c3, masking)
+}
+
+/// The challenges a Fiat-Shamir proof was made under: `(chall1, chall2, chall3)`.
+pub fn challenges(inst: &Instance<'_>, params: &Params, proof: &Proof) -> Result<([u8; 32], [u8; 32], u128), VoleError> {
+    let shape = Shape::new(inst, params)?;
+    let c1 = chall1(&shape, &proof.msg1);
+    let c2 = chall2(&c1, &proof.msg2);
+    Ok((c1, c2, chall3(&c2, &proof.msg3, proof.ctr)))
+}
+
+/// The honest-verifier simulator: a transcript for the challenges `(chall1, chall2, chall3)`
+/// without a witness. The GGM trees are honest; the corrections, `d`, `u~` and `A~` are
+/// uniform; `h_V` and `B~` are the values the verifier's two checks force.
+pub fn simulate(
+    inst: &Instance<'_>,
+    params: &Params,
+    chall1: &[u8; 32],
+    chall2: &[u8; 32],
+    chall3: u128,
+    seed: [u8; 32],
+) -> Result<(Msg1, Msg2, Msg3, Vec<Opening>), VoleError> {
+    let shape = Shape::new(inst, params)?;
+    let mut ro = Ro::new(b"panzk-voleith/simulator");
+    ro.absorb(&seed);
+    let uniform = |label: &[u8], bits: usize| {
+        let mut buf = vec![0u8; 8 * words(bits)];
+        ro.clone().absorb(label).squeeze(&mut buf);
+        let mut x: Vec<u64> = buf.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+        vole::mask_tail(&mut x, bits);
+        x
+    };
+    let mut iv = [0u8; 16];
+    ro.clone().absorb(b"iv").squeeze(&mut iv);
+    let (hidden, delta) = decode_delta(params, chall3);
+    let mut hc = Ro::new(b"panzk-voleith/h_com");
+    hc.absorb(&iv);
+    let mut openings = Vec::new();
+    for (i, &k) in params.k.iter().enumerate() {
+        let mut root = [0u8; 16];
+        ro.clone().absorb(b"root").absorb(&(i as u32).to_le_bytes()).squeeze(&mut root);
+        let heap = vole::expand_heap(&root, &iv, i as u32, k);
+        let coms: Vec<Com> = heap[1 << k..].iter().enumerate().map(|(j, key)| vole::leaf_commit(key, &iv, i as u32, j as u32).1).collect();
+        coms.iter().for_each(|x| {
+            hc.absorb(x);
+        });
+        openings.push(Opening { siblings: vole::open(&heap, k, hidden[i]), com: coms[hidden[i]] });
+    }
+    let corrections = (1..params.tau()).map(|i| uniform(&[b'c', i as u8], shape.lhat)).collect();
+    let msg1 = Msg1 { iv, h_com: hc.digest(), corrections };
+    let uh = uniform(b"u_hash", vole::HASH_BITS);
+    let u_hash = [uh[0], uh[1], uh[2]];
+    let d = uniform(b"d", shape.ell);
+    let v = view(&shape, params, &msg1, &openings, &hidden, delta)?;
+    let h = VoleHash::new(chall1, shape.lhat);
+    let msg2 = Msg2 { u_hash, h_v: h_v_digest(&v.hashed_tags(&h, &u_hash)), d };
+    let (key, raw) = v.wire_keys(inst, &shape, &msg2.d);
+    let (s, q_star) = v.qs_sum(inst, &shape, &key, &raw, chall2);
+    let a = uniform(b"a_tilde", 128);
+    let a_tilde = Gf(a[0] as u128 | (a[1] as u128) << 64);
+    let msg3 = Msg3 { a_tilde, b_tilde: s + q_star + a_tilde * delta };
+    Ok((msg1, msg2, msg3, openings))
+}
