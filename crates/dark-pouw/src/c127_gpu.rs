@@ -877,7 +877,10 @@ impl<'r> GpuFhe<'r> {
     /// sources (at most four), `u` written without being read when `first`.
     fn ks_ntt(&mut self, j: usize, srcs: &[(&DVec, &DVec, &DVec, bool)], u: [&DVec; 2], first: bool) -> Result<(), String> {
         let n = self.ring.n;
-        assert!((1..=4).contains(&srcs.len()) && n * n.min(4096 / n) >= 256);
+        assert!((1..=4).contains(&srcs.len()));
+        if n * n.min(4096 / n) < 256 {
+            return Err(format!("ks_ntt.comp needs a column strip of at least 256 points; n = {n} gives {}", n * n.min(4096 / n)));
+        }
         let logs = n.min(4096 / n).trailing_zeros();
         let ngroups = DEG_W * (n >> logs);
         let (gx, groups) = Self::grid(ngroups, 1);
@@ -914,6 +917,33 @@ impl<'r> GpuFhe<'r> {
         Ok(())
     }
 
+    /// The `fuse_ip` form of [`Self::relin_accumulate`], into the fresh accumulators `u`.
+    fn relin_accumulate_fused(&mut self, c2: &[DVec], c3: &[DVec], k_z: SzKey<'_>, k_xz: &DevKey, u: &DevQp) -> Result<(), String> {
+        match k_z {
+            SzKey::Hybrid(kz) => {
+                let d2 = self.mod_up_ex(c2, Shape::R2, false)?;
+                let d3 = match self.mod_up_ex(c3, Shape::R2, false) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        self.free_digits(d2);
+                        return Err(e);
+                    }
+                };
+                let r = self.ks_acc_fused(&[c2, c3], &[&d2, &d3], &[kz, k_xz], u, true);
+                self.free_digits(d2);
+                self.free_digits(d3);
+                r
+            }
+            SzKey::Galois(gk) => {
+                self.untwist_s_z(c2, gk, u)?;
+                let d3 = self.mod_up_ex(c3, Shape::R2, false)?;
+                let r = self.ks_acc_fused(&[c3], &[&d3], &[k_xz], u, false);
+                self.free_digits(d3);
+                r
+            }
+        }
+    }
+
     pub fn alloc_qp(&mut self, len: usize) -> Result<DevQp, String> {
         let mut mk = || (0..=L).map(|_| self.alloc(len)).collect::<Result<Vec<_>, _>>();
         Ok([mk()?, mk()?])
@@ -924,22 +954,10 @@ impl<'r> GpuFhe<'r> {
     pub fn relin_accumulate<'k>(&mut self, c2: &[DVec], c3: &[DVec], k_z: impl Into<SzKey<'k>>, k_xz: &DevKey) -> Result<DevQp, String> {
         let u = self.alloc_qp(self.ring.r2len())?;
         if self.fuse_ip {
-            match k_z.into() {
-                SzKey::Hybrid(kz) => {
-                    let d2 = self.mod_up_ex(c2, Shape::R2, false)?;
-                    let d3 = self.mod_up_ex(c3, Shape::R2, false)?;
-                    let r = self.ks_acc_fused(&[c2, c3], &[&d2, &d3], &[kz, k_xz], &u, true);
-                    self.free_digits(d2);
-                    self.free_digits(d3);
-                    r?;
-                }
-                SzKey::Galois(gk) => {
-                    self.untwist_s_z(c2, gk, &u)?;
-                    let d3 = self.mod_up_ex(c3, Shape::R2, false)?;
-                    let r = self.ks_acc_fused(&[c3], &[&d3], &[k_xz], &u, false);
-                    self.free_digits(d3);
-                    r?;
-                }
+            if let Err(e) = self.relin_accumulate_fused(c2, c3, k_z.into(), k_xz, &u) {
+                let [u0, u1] = u;
+                u0.into_iter().chain(u1).for_each(|v| self.free(v));
+                return Err(e);
             }
             return Ok(u);
         }
@@ -1597,7 +1615,7 @@ pub mod gate {
             let dv = g.upload(&src)?;
             let mut cpu = src.clone();
             for (name, cols, inverse) in [("ntt_rows", false, false), ("ntt_cols", true, false), ("intt_cols", true, true), ("intt_rows", false, true)] {
-                g.ntt("ntt_rows", j, &dv, cols, inverse)?;
+                g.ntt(if cols { "ntt_cols" } else { "ntt_rows" }, j, &dv, cols, inverse)?;
                 if cols { pr.ntt_cols(&mut cpu, inverse) } else { pr.ntt_rows(&mut cpu, inverse) }
                 rep.check(format!("{name} prime {j}"), &g.download(&dv)?, &cpu);
             }
@@ -1815,9 +1833,10 @@ pub mod gate {
         let before = count(g, "ks_ntt");
         let u = g.batched(|g| g.relin_accumulate(&c2, &c3, &keys.k_z, &keys.k_xz));
         g.fuse_ip = saved_ip;
+        let restored = g.write(a, &good);
         let u = u?;
+        restored?;
         let ran = count(g, "ks_ntt") > before;
-        g.write(a, &good)?;
         let mut mism = 0;
         for comp in 0..2 {
             for j in 0..=L {
@@ -2688,13 +2707,15 @@ pub mod bench {
             // Interleaved, on one clock (the sum of the GPU timestamp intervals of one submission): the two
             // inner-product schedules and Amdahl stubs (named kernels not dispatched, output wrong). 10 rounds;
             // each row reports the minimum with that run's kernel breakdown, and the median and maximum.
-            let variants: [(&str, bool, &[&'static str]); 6] = [
+            let variants: [(&str, bool, &[&'static str]); 8] = [
                 ("separate inner product (ks_ip)", false, &[]),
                 ("inner product in the digit column NTT (ks_ntt)", true, &[]),
                 ("Amdahl, separate, ks_ip + the converted digits' column passes not run (the region ks_ntt replaces)", false, &["ks_ip", "ntt_cols_digit"]),
                 ("Amdahl, separate, ks_ip not run", false, &["ks_ip"]),
                 ("Amdahl, separate, every NTT pass and ks_ip not run", false, &["ks_ip", "ntt_rows", "ntt_cols", "ntt_cols_digit"]),
                 ("Amdahl, separate, slot + convert + copy + md_fin not run", false, &["slot", "convert", "copy", "md_fin"]),
+                ("Amdahl, ks_ntt, ks_ntt not run", true, &["ks_ntt"]),
+                ("Amdahl, ks_ntt, every NTT pass and ks_ntt not run", true, &["ks_ntt", "ntt_rows", "ntt_cols"]),
             ];
             let mut t: Vec<Vec<(f64, Vec<(&'static str, f64, u64)>)>> = vec![Vec::new(); variants.len()];
             for _ in 0..10 {
@@ -2706,6 +2727,14 @@ pub mod bench {
                     g.skip.clear();
                     r?;
                     t[v].push((g.prof.total(), g.prof.0.iter().map(|(k, e)| (*k, e.0, e.1)).collect()));
+                }
+            }
+            // A stub label that names no kernel of the unstubbed run of the same schedule would time the whole
+            // computation under a stub's name.
+            for (what, fuse_ip, stub) in &variants {
+                let base = &t[if *fuse_ip { 1 } else { 0 }][0].1;
+                if let Some(l) = stub.iter().find(|l| !base.iter().any(|(k, _, _)| k == *l)) {
+                    return Err(format!("bench row '{what}': stubbed label {l} is not dispatched by its schedule"));
                 }
             }
             for (v, (what, _, _)) in variants.iter().enumerate() {
