@@ -85,6 +85,9 @@ pub fn mono_table(point: &[Ext5], len: usize) -> Vec<Ext5> {
 /// weights, so a point whose high coordinates are Boolean (a column or block index) has
 /// `2^(dense coordinates + ones)` entries instead of `len`.
 pub fn mono_entries(point: &[Ext5], len: usize) -> Vec<(usize, Ext5)> {
+    if len == 0 {
+        return Vec::new();
+    }
     let mut entries = vec![(0usize, Ext5::ONE)];
     for (i, p) in point.iter().enumerate() {
         let bit = 1usize << i;
@@ -346,6 +349,8 @@ mod tests {
             (3, vec![0, 0, 1], 64),
             (5, vec![1, 1, 0, 0, 0], 700),
             (0, vec![1, 0, 1], 8),
+            (2, vec![1], 0),
+            (2, vec![1], 1),
         ] {
             let mut z: Vec<Ext5> = (0..dense).map(|_| rng.ext5()).collect();
             z.extend(suffix.iter().map(|&b| Ext5::from_u64(b as u64)));

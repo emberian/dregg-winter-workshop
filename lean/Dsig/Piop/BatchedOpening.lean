@@ -133,7 +133,10 @@ theorem packFrom_getElem : ∀ (ws : List Nat) (o k : Nat) (hk : k < ws.length),
 
 /-- The block layout of a batch: block `t` holds `2^(width t)` cells from `offset t`, inside a
 table of `2^vars` cells. `aligned` is what `packFrom_aligned` provides; `fits` keeps every block
-inside the committed table; `disjoint` says two blocks share no cell. -/
+inside the committed table. Soundness needs nothing more: overlapping blocks would still satisfy
+`mle_batchPoint`. That blocks share no cell is the separate hypothesis `Disjoint` of the
+completeness statements, without which the honest packing cannot hold independent tables
+(`tooth_overlapping_blocks`). -/
 structure Layout where
   vars : Nat
   width : Nat → Nat
