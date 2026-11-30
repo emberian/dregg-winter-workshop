@@ -18,7 +18,7 @@ fibers, and the layout sizes the blinders from it (`blind_cells_for`, `blindCell
 `RateHalfJohnson.queries`: the blinder count of the layout equals the coefficient count the
 simulation consumes, and the opened symbols and mask values are perfectly simulated.
 `johnson_budget_needs_fewer_blinders` checks that the Johnson budget opens fewer fibers than the
-unique-decoding budget, so the 644-query blinder allocation is not what the new layout uses.
+unique-decoding witness `rateHalfWitness`, so its blinder allocation is not what the new layout uses.
 -/
 
 public section
@@ -49,12 +49,12 @@ theorem rateHalfJohnson_view_simulated (logCells : Nat) (qs : List Goldilocks)
   ⟨blindCells_eq_blinding_count _ _ qs ys hq hy,
     v2_opened_symbols_and_mask_values_perfectly_simulated qs ys hnd⟩
 
-/-- The certified budget opens strictly fewer fibers, and needs strictly fewer blinders, than the
-    644-query unique-decoding budget at every size. -/
+/-- The certified budget needs strictly fewer blinders than the query count of the unique-decoding
+    witness `rateHalfWitness` at every size. -/
 theorem johnson_budget_needs_fewer_blinders :
     (List.range 13).all (fun i =>
       decide (blindCells (Beep.stage0Folds (16 + i)) (RateHalfJohnson.queries (16 + i)) <
-        blindCells (Beep.stage0Folds (16 + i)) 644)) = true := by
+        blindCells (Beep.stage0Folds (16 + i)) (rateHalfWitness (16 + i)).queries)) = true := by
   decide +kernel
 
 #verify_constructive Qsag.ZkHemV2.RateHalfJohnsonHiding.rateHalfJohnson_view_simulated
