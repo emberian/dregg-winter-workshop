@@ -57,6 +57,7 @@ import Dsig.Hypergraph.ChainStep
 import Dsig.Hypergraph.ModelEmit
 import Dsig.Datalog.StratifiedCalm
 import Dsig.Datalog.SccStratification
+import Dsig.Datalog.Positive
 import Dsig.Policy.SurfaceRoundtrip
 import Dsig.Policy.PolicyCompilerPass
 import Dsig.Policy.StatefulGuardrail
@@ -92,6 +93,8 @@ import Dsig.Emit.GuardrailTurnSound
 import Dsig.Emit.CertDescriptors
 import Dsig.Emit.CertDescriptorsSound
 import Dsig.Emit.NfaSpec
+import Dsig.Emit.DatalogDescriptor
+import Dsig.Emit.DatalogSound
 import Dsig.Emit.CertLpDescriptors
 import Dsig.Emit.RealCryptoDescriptors
 import Dsig.Emit.Sha256Words
