@@ -100,7 +100,7 @@ theorem linked_sat {E : DefEnv} (hEr : EnvErased E) (hq : E eqName = none)
       have hdefs := sat_relDefs hEr hq hag (fun d hd n rhs he => by
         have := hok.defs d hd
         subst he
-        exact this.2) B V
+        exact this.cdef_inv.2) B V
       have haxs : Sat (th.axioms.map (relSeq E ∘ axSeq)) (tdModel B V) := by
         refine sat_of_singles fun q hq' => ?_
         obtain ⟨a, ha, rfl⟩ := List.mem_map.mp hq'

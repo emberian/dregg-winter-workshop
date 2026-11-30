@@ -107,7 +107,7 @@ theorem ruleDefineTypeOp_rel {s s' : Store} {name absN repN : OTName} {tyvars : 
     StoreOk s' ∧ Ext s s' ∧ TyProvOk s' td.prov ∧ CProvOk s' td.absProv ∧
       CProvOk s' td.repProv ∧ ThmOk s' td.absRep ∧ ThmOk s' td.repAbs := by
   unfold ruleDefineTypeOp at h
-  obtain ⟨_, k₀⟩ := ite_throw_ok h
+  obtain ⟨hhyps, k₀⟩ := ite_throw_ok h
   obtain ⟨⟨p, witness⟩, s₁, hd, k₁⟩ := bind_ok k₀
   obtain ⟨hse, ty₀, hkc⟩ := destApp_rel hd
   have hse' := hse.symm
@@ -138,7 +138,7 @@ theorem ruleDefineTypeOp_rel {s s' : Store} {name absN repN : OTName} {tyvars : 
   obtain ⟨_, k₈⟩ := ite_throw_ok k₇
   try dsimp only at k₈
   -- the parts of the predicate
-  obtain ⟨hpin, _⟩ := tmIn_app hs (thmOk_concl_in t₁) hkc
+  obtain ⟨hpin, hwin⟩ := tmIn_app hs (thmOk_concl_in t₁) hkc
   have hptyi := typeOf_image hs hpin.1
   have hpn := hs.tyOk _ hptyi
   rw [hpty] at hpn
@@ -257,6 +257,25 @@ theorem ruleDefineTypeOp_rel {s s' : Store} {name absN repN : OTName} {tyvars : 
     have := wt_tyVars (fun v => v ∈ tyvars) w hin (fun _ h => by cases h)
     simp only [arrowAt, tyVarsAll, tyVarsAllList] at this
     exact this.1
+  -- the existence theorem, recorded in the tag
+  have hwitD : Deriv (thAxs th.axioms th.defs) []
+      (mkAppT (eraseTm p) (eraseTm witness) (boolAt 0)) := by
+    have hnil : th.hyps = [] := by
+      simpa using hhyps
+    have hbool := thmOk_concl_bool t₁
+    have hc : ∀ c : Term, c.kind = .app p witness ty₀ → eraseTy c.typeOf = boolAt 0 →
+        eraseTm c = mkAppT (eraseTm p) (eraseTm witness) (boolAt 0) := by
+      intro c hk hb
+      obtain ⟨i, k⟩ := c
+      simp only [Term.kind] at hk
+      subst hk
+      simp only [Term.typeOf] at hb
+      simp [eraseTm, eraseTKind, mkAppT, hb]
+    have d := t₁.deriv
+    rw [hnil, hc _ hkc hbool] at d
+    exact d
+  have hnew : DefOk s₁₀ (DefTag.tdef name absN repN tyvars p witness th.axioms th.defs) :=
+    .tdef _ _ _ _ _ _ _ _ hpB.1 twf (hwin.mono e₀₁₀).1 t₁B.axs t₁B.defs hwitD
   have hdefsB : ∀ d, d ∈ mergeDefs th.defs [DefTag.tdef name absN repN tyvars p witness th.axioms th.defs] →
       DefOk s₁₀ d := by
     intro d hd
@@ -265,12 +284,12 @@ theorem ruleDefineTypeOp_rel {s s' : Store} {name absN repN : OTName} {tyvars : 
     | inr h' =>
       simp only [List.mem_singleton] at h'
       subst h'
-      exact ⟨hpB.1, twf⟩
+      exact hnew
   obtain ⟨tagC, htagmem, htagseq⟩ := mergeDefs_cover hs₁₀ t₁B.defs
     (b := [DefTag.tdef name absN repN tyvars p witness th.axioms th.defs]) (fun x hx => by
       simp only [List.mem_singleton] at hx
       subst hx
-      exact ⟨hpB.1, twf⟩) (DefTag.tdef name absN repN tyvars p witness th.axioms th.defs)
+      exact hnew) (DefTag.tdef name absN repN tyvars p witness th.axioms th.defs)
     (Or.inr List.mem_cons_self)
   -- abs (rep a) = a
   obtain ⟨aVar, s₁₁, haVar, k₁₅⟩ := bind_ok k₁₄

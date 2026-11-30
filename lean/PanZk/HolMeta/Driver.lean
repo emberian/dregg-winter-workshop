@@ -47,14 +47,17 @@ theorem CProvOk.grow {s s' : Store} (h : Grow s s') : {p : CProv} → CProvOk s 
   | .abs _ _, hp => TyProvOk.grow h hp
   | .rep _ _, hp => TyProvOk.grow h hp
 
+theorem DefOk.grow {s s' : Store} (h : Grow s s') {d : DefTag} (hd : DefOk s d) : DefOk s' d := by
+  induction hd with
+  | cdef n rhs h₁ h₂ => exact .cdef n rhs (h.tm _ h₁) h₂
+  | tdef n a r vs pred wit waxs wdefs h₁ h₂ h₃ h₄ _ h₆ ih =>
+    exact .tdef n a r vs pred wit waxs wdefs (h.tm _ h₁) h₂ (h.tm _ h₃)
+      (fun x hx => ⟨h.tm _ (h₄ x hx).1, fun y hy => h.tm y ((h₄ x hx).2 y hy)⟩) ih h₆
+
 theorem ThmOk.grow {s s' : Store} {th : Thm} (h : Grow s s') (ht : ThmOk s th) : ThmOk s' th :=
   ⟨fun x hx => h.tm x (ht.hyps x hx), h.tm _ ht.concl,
     fun a ha => ⟨h.tm _ (ht.axs a ha).1, fun x hx => h.tm x ((ht.axs a ha).2 x hx)⟩,
-    fun d hd => by
-      have := ht.defs d hd
-      cases d
-      · exact ⟨h.tm _ this.1, this.2⟩
-      · exact ⟨h.tm _ this.1, this.2⟩,
+    fun d hd => DefOk.grow h (ht.defs d hd),
     ht.deriv⟩
 
 theorem ObjOk.grow {s s' : Store} (h : Grow s s') : {o : Obj} → ObjOk s o → ObjOk s' o
