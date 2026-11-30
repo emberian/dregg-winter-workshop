@@ -99,8 +99,8 @@ impl DrawRange {
         ts256_fp61_vec::<N>(&self.seed, label, self.counter(label, k))
     }
 
-    /// `N` uniform `Fp61` elements of sub-draw `j < 2^16` at index `k`: the label absorbed is `label || j` (length-
-    /// prefixed, so it never equals a plain label of the same text). Logged as `(label, (base + k) * 2^16 + j)`.
+    /// `N` uniform `Fp61` elements of sub-draw `j < 2^16` at index `k`: the label absorbed is `label || j` (4 bytes);
+    /// the hash input length-prefixes the label, so this differs from `label` itself and from any label of other length. Logged as `(label, (base + k) * 2^16 + j)`.
     #[inline]
     pub fn fp61_at<const N: usize>(&self, label: &'static [u8], k: u64, j: u32) -> [u64; N] {
         assert!(j < 1 << 16, "sub-draw index {j} too large");

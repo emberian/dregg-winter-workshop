@@ -14,8 +14,11 @@
 //! `y_p = sum_m (-1)^m sum_{j >= m} binom(j, m) hl^{j - m} S_{m,j}`,
 //!
 //! whose sum is `sum_j c_j[b] (hl - r_low)^j` (`vector_payload_spline_deg2` / `_deg3` in
-//! `lean/Hfhss/VectorSplineAndOneHot.lean`). There are no Beaver triples and no second round: the online
-//! traffic is the masked opening (`u_c` one-way to `a` and `b`, `u_a <-> u_b`).
+//! `lean/Hfhss/VectorSplineAndOneHot.lean`). The output needs no Beaver triples and no second round: its online
+//! traffic is the masked opening (`u_c` one-way to `a` and `b`, `u_a <-> u_b`). The checks add messages: the
+//! one-hot check's `e, d`, and the mask-binding inputs `A^{(m)}_p - rho` after `EvalFull`
+//! ([`VecSplineStats::online_bind_input_bytes_per_gate`]); the mask-side openings of [`crate::mask_bind`]
+//! depend only on the mask and can run before the input is known.
 //!
 //! ## One-hot check
 //! A unit-sum test `sum_i v^{(0)}_i == 1` alone accepts `(1 - delta) e_alpha + delta e_{alpha+1}`
@@ -46,7 +49,10 @@
 //! `A^{(m)}_p = sum_i omega^i v^{(m)}_{p,i}`, and `[A^{(m)}_a] + [A^{(m)}_b] - [W_m]` is a zero check for every
 //! `m <= d`. Once the one-hot check holds, `v^{(m)} = beta_m e_alpha` with `beta_0 = 1`, so `A^{(m)} = beta_m
 //! omega^alpha`: the `m = 0` check holds iff `alpha = -r_top (mod K)` and, given that, the `m`-th iff
-//! `beta_m = r_low^m` (`vector_mask_binding_sound`, `bits_tie_low_eq` in `lean/Hfhss/MaskBinding.lean`). The
+//! `beta_m = r_low^m` for the `r_low` of the authenticated mask (`mask_bound_payload` in
+//! `lean/Hfhss/MaskBinding.lean`, which takes the support of `v^{(m)}` on `alpha` as a hypothesis: that part is the
+//! one-hot check's `mu` term,
+//! tested by `tooth_payload_component_off_support_rejected` but not mechanized). The
 //! vector gate has no dealer-dealt Beaver triples, so its output is bound to the authenticated mask up to the
 //! assumptions in [`crate::mask_bind`] (honest MAC preprocessor; the key dealer may still substitute its own input
 //! share).
@@ -417,6 +423,9 @@ pub struct VecSplineStats {
     pub online_spline_bytes_per_gate: usize,
     /// One-hot check: `e, d` both ways (`Fp61`, 8 bytes each), amortised final opening excluded.
     pub online_check_bytes_per_gate: usize,
+    /// Mask binding: each evaluator broadcasts `A^{(m)}_p - rho` for `m <= d` (`Fp61`, 8 bytes each); the
+    /// zero checks are opened in the layer's MAC check and the mask-side openings are excluded.
+    pub online_bind_input_bytes_per_gate: usize,
     pub online_rounds_spline: usize,
 }
 
@@ -472,6 +481,7 @@ pub fn eval_vec_spline_layer_3pc(
         key_bytes_per_evaluator: kb,
         online_spline_bytes_per_gate: 4 * rb,
         online_check_bytes_per_gate: 2 * 2 * 8,
+        online_bind_input_bytes_per_gate: 2 * l * 8,
         online_rounds_spline: 1,
     };
     if n == 0 {
@@ -543,7 +553,7 @@ pub fn eval_vec_spline_layer_3pc(
                 let r_auth = [wa[0].r, wa[1].r, wa[2].r];
                 let carries = [wa[0].carry, wa[1].carry, wa[2].carry];
                 let bind = bind_prepare(ctx_ro, &auth, g64, &spec, gate, faults, r_auth, carries, r_sum, r_low, alpha, payload_r_low);
-                let tw = rng.fp61::<6>(b"dark-nonlin/vspline/check-tuple", g64);
+                let tw = auth.fp61_at::<6>(b"dark-nonlin/bind/check-tuple", 3 * g64, 0);
                 let tuple = check_tuple_shares(tw[0], tw[1], [tw[2], tw[3], tw[4], tw[5]]);
                 out.push(Dealt { k_a, k_b, hat, view, wa, tuple, bind });
             }
