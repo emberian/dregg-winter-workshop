@@ -39,6 +39,8 @@ fn verdict(desc: &PiopDescriptor, r: Result<dsig_piop::Claims, VerifyError>) -> 
         Err(VerifyError::GkrLeaf { table }) => format!("gkrleaf:{table}"),
         Err(VerifyError::ZeroDenominator { bus }) => format!("zeroden:{bus}"),
         Err(VerifyError::Unbalanced { buses }) => format!("unbalanced:{}", buses.join(",")),
+        Err(VerifyError::EvalSumcheck { table }) => format!("evalsumcheck:{table}"),
+        Err(VerifyError::EvalCheck) => "evalcheck".into(),
         Err(VerifyError::Truncated) => "parse:truncated".into(),
         Err(VerifyError::NonCanonical) => "parse:noncanonical".into(),
         Err(VerifyError::TrailingBytes) => "parse:trailing".into(),
