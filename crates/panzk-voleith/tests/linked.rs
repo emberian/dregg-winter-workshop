@@ -1,7 +1,7 @@
 //! Late claims: claims whose forms come from a challenge drawn after the witness is committed
 //! (`prove_linked` / `verify_linked`), as the passkey's MAC link uses them.
 
-use panzk_voleith::{Instance, Params, link_challenge, prove_linked, verify, prove, verify_linked};
+use panzk_voleith::{Instance, Params, commit_linked, link_challenge, linked_commitment, prove, prove_linked, verify, verify_linked};
 use panzk_xorand::{Circuit, Lin};
 
 /// Two secret inputs feeding nonlinear rows, one public input.
@@ -60,4 +60,25 @@ fn a_late_claim_the_wires_do_not_satisfy_is_refused_by_the_prover() {
     let w = c.eval(&[true, false, true, true]);
     let r = prove_linked(inst, &Params::faest_128f(), w.clone(), [4; 32], b"x", |_| vec![(Lin { c: false, ws: vec![0] }, !w[0])]);
     assert!(r.is_err());
+}
+
+/// The two-step prover gives the proof the one-step one does, and the verifier recomputes the
+/// commitment digest the other proof absorbed before drawing its challenge.
+#[test]
+fn the_commitment_the_other_proof_absorbs_is_the_proofs_own() {
+    let c = Circuit::parse(TEXT).unwrap();
+    let inst = Instance { circuit: &c, fixed: vec![(3, true)], claims: vec![] };
+    let w = c.eval(&[false, true, true, true]);
+    let p = Params::faest_128f();
+    let late = |ch: &panzk_voleith::ro::Digest| -> Vec<(Lin, bool)> { forms(&ch[..]).into_iter().map(|l| { let v = l.eval(&w); (l, v) }).collect() };
+    let lp = commit_linked(inst.clone(), &p, w.clone(), [8; 32]).unwrap();
+    let digest = lp.commitment();
+    // The other proof's output, which depends on this commitment.
+    let ext: Vec<u8> = digest.iter().map(|b| b ^ 0x5a).collect();
+    let (two_step, late2) = lp.finish(&ext, late).unwrap();
+    let (one_step, late1) = prove_linked(inst.clone(), &p, w.clone(), [8; 32], &ext, late).unwrap();
+    assert_eq!(two_step, one_step);
+    assert_eq!(late1, late2);
+    assert_eq!(linked_commitment(&inst, &p, &two_step).unwrap(), digest);
+    assert_eq!(verify_linked(&inst, &p, &two_step, &ext, &late2), Ok(()));
 }
