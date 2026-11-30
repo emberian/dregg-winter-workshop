@@ -44,6 +44,7 @@
 //! own deviation, not on the secret inputs.
 
 use super::*;
+use dark_nonlin::field61::fp61_pow;
 
 /// Elements per PRG chunk of an expanded weight share (each chunk is its own `Stream` call index).
 const CHUNK: usize = 1 << 16;
@@ -309,19 +310,28 @@ impl<'w> RssBatch<'w> {
 
     /// Reveal the coin, run the zero test of `sum_j s_j^T (X_j W_j^T - Z_j) r_j` and flush the MAC checks, so a
     /// wrong product aborts before anything computed from it is opened. Each product gets its own `s_j`, `r_j`.
-    /// Returns the number of products checked (`0` under `--weaken freivalds`).
-    pub fn verify(self, p: &mut Party) -> usize {
+    ///
+    /// Every share this custodian hands to a peer (`s^T X` and `W^T r` to the Beaver pair, the zero test's MAC
+    /// share) is first re-randomized, value and MAC alike, with a zero sharing from the pair seeds, so what `a`
+    /// receives from `d` is masked by `F(s_{d+2,d})`, which `a` does not hold. Without it (`--weaken rss_mask`)
+    /// custodian 1 reads custodian 0's shares of `W^T r`, `v_0 = W_0^T r` and `m_0 = Delta_2 v_0 + Delta_1 (v_0 +
+    /// W_1^T r)`, and every entry gives it `Delta_1 = (m_0 - Delta_2 v_0) / (v_0 + W_1^T r)`, its own missing key
+    /// part: the whole MAC key. The suite's `rss_curious` row runs exactly that computation on the bytes received.
+    pub fn verify(self, p: &mut Party) -> VerifyReport {
         let n_coin: usize = self.items.iter().map(|it| it.t + it.w.n).sum();
         let coin = p.coin_reveal(self.coin, n_coin);
         if !p.checks.freivalds || self.items.is_empty() {
             p.flush();
-            return 0;
+            return VerifyReport { checked: 0, curious_delta: None };
         }
+        let c = p.call;
+        p.call += 1;
         let me = p.id;
         let (d1, d2) = (p.dk[(me + 1) % 3], p.dk[(me + 2) % 3]);
         let ktot: usize = self.items.iter().map(|it| it.w.k).sum();
         let mut u = Au { v: Vec::with_capacity(ktot), m: Vec::with_capacity(ktot) };
         let mut wr = Au { v: Vec::with_capacity(ktot), m: Vec::with_capacity(ktot) };
+        let mut own_wr = Vec::with_capacity(ktot);
         let mut zsum = Au::zeros(1);
         let mut off = 0;
         for it in &self.items {
@@ -337,20 +347,66 @@ impl<'w> RssBatch<'w> {
                 s_r[0] = fp61_add(s_r[0], fp61_mul(TAMPER_DELTA, r[0]));
             }
             wr.m.extend((0..k).map(|c| fp61_add(fp61_mul(d2, w_r[c]), fp61_mul(d1, s_r[c]))));
+            own_wr.extend_from_slice(&w_r);
             wr.v.extend(w_r);
             zsum.v[0] = fp61_add(zsum.v[0], bilin(s, &it.z.v, r, t, n));
             zsum.m[0] = fp61_add(zsum.m[0], bilin(s, &it.z.m, r, t, n));
         }
         // One Beaver inner product `u . wr` with dealer 0 (both inputs handed to custodians 1, 2 first).
         const D: usize = 0;
-        let u = p.to_pair(&u, D);
-        let wr = p.to_pair(&wr, D);
+        let (u, _) = p.rss_handoff(&u, D, c, "rss/check-u");
+        let (wr, got) = p.rss_handoff(&wr, D, c, "rss/check-wr");
+        // Honest-but-curious custodian 1 (`rss_curious`): solve the received shares for its missing key part.
+        let curious_delta = match got {
+            Some(g) if p.tamper.as_deref() == Some("rss_curious") && me == 1 => {
+                let (v0, m0) = (g[0], g[ktot]);
+                let den = fp61_add(v0, own_wr[0]);
+                Some(fp61_mul(fp61_sub(m0, fp61_mul(d1, v0)), fp61_pow(den, P61 - 2)))
+            }
+            _ => None,
+        };
         let dot = p.matmul_pair(D, &[u], &[wr], 1, ktot, 1, false).pop().unwrap();
         // The dealer's output share is zero, so `zsum` is subtracted under the original 3-way sharing.
-        let diff = Au { v: vsub(&dot.v, &zsum.v), m: vsub(&dot.m, &zsum.m) };
+        let mut diff = Au { v: vsub(&dot.v, &zsum.v), m: vsub(&dot.m, &zsum.m) };
+        if p.checks.rss_mask {
+            diff.m = vadd(&diff.m, &p.rss_zero("rss/check-diff-m", c, 1));
+        }
         p.zero_test(&diff);
         p.flush();
-        self.items.len()
+        VerifyReport { checked: self.items.len(), curious_delta }
+    }
+}
+
+/// What [`RssBatch::verify`] did: products checked, and the `rss_curious` probe's key candidate (custodian 1 only).
+pub struct VerifyReport {
+    pub checked: usize,
+    pub curious_delta: Option<u64>,
+}
+
+impl Party {
+    /// [`Party::to_pair`] after a zero-shared re-randomization of the value and MAC shares (unless `--weaken
+    /// rss_mask`). Returns the pair-held value and, at `a`, the raw shares it received from `d`.
+    fn rss_handoff(&mut self, x: &Au, d: usize, c: u64, label: &str) -> (Au, Option<Vec<u64>>) {
+        let n = x.len();
+        let x = if self.checks.rss_mask {
+            Au { v: vadd(&x.v, &self.rss_zero(&format!("{label}/v"), c, n)), m: vadd(&x.m, &self.rss_zero(&format!("{label}/m"), c, n)) }
+        } else {
+            x.clone()
+        };
+        let (a, _b) = ((d + 1) % 3, (d + 2) % 3);
+        let me = self.id;
+        if me == d {
+            let mut msg = enc_u64(&x.v);
+            msg.extend(enc_u64(&x.m));
+            self.net.exchange(vec![(a, msg)], &[], Traffic::Online);
+            (Au::zeros(n), None)
+        } else if me == a {
+            let got = dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Online).pop().unwrap());
+            assert_eq!(got.len(), 2 * n, "rss hand-off: wrong length");
+            (Au { v: vadd(&x.v, &got[..n]), m: vadd(&x.m, &got[n..]) }, Some(got))
+        } else {
+            (x, None)
+        }
     }
 }
 

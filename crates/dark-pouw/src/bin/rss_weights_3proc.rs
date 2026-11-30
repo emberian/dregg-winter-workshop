@@ -99,6 +99,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
         match w {
             "freivalds" => p.checks.freivalds = false,
             "mac" => p.checks.mac = false,
+            "rss_mask" => p.checks.rss_mask = false,
             _ => return Err(format!("unknown --weaken {w}")),
         }
     }
@@ -132,7 +133,9 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     let products_ms = t_prod.elapsed().as_secs_f64() * 1e3;
     p.net.set_stage("rss_freivalds");
     let t_ver = Instant::now();
-    let checked = batch.verify(&mut p);
+    let report = batch.verify(&mut p);
+    let checked = report.checked;
+    let curious = report.curious_delta.map(|d| format!("\"{d}\"")).unwrap_or("null".into());
     let verify_ms = t_ver.elapsed().as_secs_f64() * 1e3;
     p.net.set_stage("rss_output");
     let mut y = Au { v: Vec::new(), m: Vec::new() };
@@ -158,7 +161,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     let rounds: u64 = p.net.stats.iter().filter(|(k, _)| k.starts_with("rss_")).map(|(_, s)| s.rounds).sum();
     let json = format!(
         "{{\"id\":{id},\"threads\":{threads},\"setup_ms\":{setup_ms:.1},\"weight_share_bytes_held\":{weight_bytes},\"online_ms\":{online_ms:.1},\"products_ms\":{products_ms:.1},\"verify_ms\":{verify_ms:.1},\
-\"products_checked\":{checked},\"online_sent_total\":{on},\"offline_sent_total\":{off},\"rounds_total\":{rounds},\"checks\":{{\"mac\":{},\"freivalds\":{}}},\"tamper\":{:?},\"tamper_fired\":{},\"stages\":{{{}}}}}",
+\"products_checked\":{checked},\"curious_delta\":{curious},\"online_sent_total\":{on},\"offline_sent_total\":{off},\"rounds_total\":{rounds},\"checks\":{{\"mac\":{},\"freivalds\":{}}},\"tamper\":{:?},\"tamper_fired\":{},\"stages\":{{{}}}}}",
         p.checks.mac,
         p.checks.freivalds,
         p.tamper.clone().unwrap_or_default(),
@@ -201,6 +204,8 @@ fn int8_matrix(s: &mut Stream, len: usize) -> Vec<i64> {
 }
 
 struct Run {
+    /// `Delta_1` as custodian 0 reports it in its output MAC message.
+    delta1: u64,
     online_ms: f64,
     setup_ms: f64,
     wall_ms: f64,
@@ -358,7 +363,8 @@ fn run(dims: &Dims, threads: usize, tamper: Option<(&str, usize)>, weaken: Optio
     if mac_checked && !client_mac_ok {
         return Err("CLIENT_MAC_REJECT".into());
     }
-    Ok(Run { online_ms, setup_ms, wall_ms, mismatches, client_mac_ok, custodians: stats })
+    let delta1 = u64::from_le_bytes(macs[0][4..12].try_into().unwrap());
+    Ok(Run { delta1, online_ms, setup_ms, wall_ms, mismatches, client_mac_ok, custodians: stats })
 }
 
 /// Deviation classes: (tamper class, deviating custodian, what it does).
@@ -426,6 +432,31 @@ fn bench_main(args: &[String]) -> Result<(), String> {
             strong.as_ref().err().cloned().unwrap_or_else(|| "ACCEPTED".into()),
         ));
     }
+    // Privacy row: custodian 1, honest but curious, solves the shares of `W^T r` it receives from custodian 0 in the
+    // check for its own missing key part. With the hand-off re-randomized the candidate must miss `Delta_1`; with
+    // the 7ee5127 hand-off (`--weaken rss_mask`) it must hit it exactly.
+    let cand = |r: &Run| -> Option<u64> {
+        let c = &r.custodians[1];
+        let i = c.find("\"curious_delta\":\"")? + 17;
+        c[i..].split('"').next()?.parse().ok()
+    };
+    let masked = run(&suite_dims, threads, Some(("rss_curious", 1)), None)?;
+    let unmasked = run(&suite_dims, threads, Some(("rss_curious", 1)), Some("rss_mask"))?;
+    let (cm, cu) = (cand(&masked), cand(&unmasked));
+    let masked_hides = cm.is_some() && cm != Some(masked.delta1);
+    let unmasked_leaks = cu == Some(unmasked.delta1);
+    let privacy_ok = masked_hides && unmasked_leaks && masked.mismatches == 0 && unmasked.mismatches == 0;
+    all_ok &= privacy_ok;
+    println!(
+        "rss_curious (custodian 1 solves the check's hand-off for Delta_1): re-randomized hand-off {}; 7ee5127 hand-off (--weaken rss_mask) {} -> {}",
+        if masked_hides { "key not recovered" } else { "KEY RECOVERED" },
+        if unmasked_leaks { "key recovered exactly" } else { "not recovered" },
+        if privacy_ok { "ok" } else { "FAIL" }
+    );
+    suite.push(format!(
+        "{{\"class\":\"rss_curious\",\"custodian\":1,\"deviation\":\"none (honest but curious): solves the received shares of W^T r for its missing key part Delta_1\",\"masked_candidate_equals_delta1\":{},\"weakened\":\"rss_mask\",\"unmasked_candidate_equals_delta1\":{unmasked_leaks},\"ok\":{privacy_ok}}}",
+        !masked_hides
+    ));
     let json = format!(
         "{{\n\"benchmark\":\"rss_weights_3proc\",\n\"computation\":\"Y_j = X W_j^T over Fp61, X (T x K) and every W_j (N_j x K) secret, random INT8 entries, exact integer check by the client\",\n\
 \"protocol\":\"3 custodian OS processes over UnixStream, at most one actively malicious, abort; weights 2-of-3 replicated (owner deals once, setup); auth3 of the input; per product: zero-shared re-randomization and forwarding of the activation share, local cross-term product, zero-shared auth3 of the output; one batched Freivalds check per batch (commit-reveal coin, one Beaver inner product, one zero test, MAC flush) before the output opening\",\n\

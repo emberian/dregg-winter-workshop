@@ -167,6 +167,10 @@ pub struct Checks {
     /// Sacrifice of PCG products under a coin fixed after the shares (off: the old PCG construction, in which the
     /// primitive's own pair-seed coin is the only sacrifice).
     pub pcg_verify: bool,
+    /// Zero-shared re-randomization of the value and MAC shares the secret-weight check hands to a pair
+    /// ([`rss::RssBatch::verify`]; off: the 7ee5127 hand-off, in which custodian 1 reads custodian 0's MAC share of
+    /// `W^T r` and solves it for its own missing key part).
+    pub rss_mask: bool,
 }
 
 pub struct Party {
@@ -240,7 +244,7 @@ impl Party {
             dk,
             sig: [Vec::new(), Vec::new(), Vec::new()],
             flushes: 0,
-            checks: Checks { mac: true, sacrifice: true, dual: true, bits: true, bind: true, range: true, freivalds: true, fingerprint: true, settle: true, msg: true, digest_labels: true, pcg_verify: true },
+            checks: Checks { mac: true, sacrifice: true, dual: true, bits: true, bind: true, range: true, freivalds: true, fingerprint: true, settle: true, msg: true, digest_labels: true, pcg_verify: true, rss_mask: true },
             ggm: AesGgm::new(),
             one_hot_gates: 0,
             spline_gates: 0,
