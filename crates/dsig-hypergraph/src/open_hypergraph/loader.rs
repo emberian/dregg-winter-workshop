@@ -20,7 +20,7 @@ use dsig_field::Fp;
 use dsig_field::dcbor::{self, Cbor};
 use dsig_field::keccak::turboshake256;
 
-use super::{HgError, Op, OpenHypergraph, Sort};
+use super::{HgError, Op, OpenHypergraph, Sort, WireId};
 use crate::optic_adjoint::OpticHypergraph;
 
 /// The test-circuit bundle (`Dsig.Hypergraph.hgBundle`, written by `lake exe dsig-emit`).
@@ -185,6 +185,42 @@ const KEYS: [&str; 10] =
     ["ops", "wires", "inputs", "params", "outputs", "s_wires", "t_wires", "version", "s_offsets", "t_offsets"];
 
 /// One `Dsig.Hypergraph.encodeHg` map.
+/// A hypergraph from its netlist: wire sorts, edges `(op, payload, sources, targets)` in list
+/// order with each payload at the offset its op names (payloads laid out in edge order), and the
+/// two legs; refused unless it passes `validate`. The constructor for netlists read from the
+/// Lean term of a pinned region (`pancake_catena_weld::region_of_lean_term`).
+pub(crate) fn hypergraph_of_netlist(
+    wires: Vec<Sort>,
+    edges: Vec<(Op, Vec<Fp>, Vec<WireId>, Vec<WireId>)>,
+    inputs: Vec<WireId>,
+    outputs: Vec<WireId>,
+) -> Result<OpenHypergraph, HgError> {
+    let mut g = OpenHypergraph {
+        wires,
+        ops: Vec::new(),
+        s_offsets: vec![0],
+        s_wires: Vec::new(),
+        t_offsets: vec![0],
+        t_wires: Vec::new(),
+        inputs,
+        outputs,
+        params: Vec::new(),
+    };
+    for (op, pl, srcs, tgts) in edges {
+        if op.payload_len() > 0 && op.with_at(g.params.len()) != op {
+            return Err(HgError::Csr);
+        }
+        g.ops.push(op);
+        g.params.extend(pl);
+        g.s_wires.extend(srcs);
+        g.t_wires.extend(tgts);
+        g.s_offsets.push(g.s_wires.len() as u32);
+        g.t_offsets.push(g.t_wires.len() as u32);
+    }
+    g.validate()?;
+    Ok(g)
+}
+
 pub(crate) fn hypergraph_of(c: &Cbor) -> Result<OpenHypergraph, LoadError> {
     let Cbor::Map(kvs) = c else { return Err(LoadError::Shape) };
     if kvs.len() != KEYS.len() || kvs.iter().zip(KEYS).any(|((k, _), want)| *k != Cbor::Text(want.as_bytes().to_vec())) {

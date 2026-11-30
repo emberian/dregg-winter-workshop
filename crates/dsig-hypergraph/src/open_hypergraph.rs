@@ -309,17 +309,20 @@ impl Op {
 }
 
 /// A morphism of the free symmetric monoidal category, in flat CSR form (see the module docs).
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
+/// Its fields are private to this module and its loader: a hypergraph is read through the
+/// accessors, and made only by the loader from Lean-emitted bytes, by the loader's netlist
+/// constructor, or by this module's own operations on existing hypergraphs.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpenHypergraph {
-    pub wires: Vec<Sort>,
-    pub ops: Vec<Op>,
-    pub s_offsets: Vec<u32>,
-    pub s_wires: Vec<WireId>,
-    pub t_offsets: Vec<u32>,
-    pub t_wires: Vec<WireId>,
-    pub inputs: Vec<WireId>,
-    pub outputs: Vec<WireId>,
-    pub params: Vec<Fp>,
+    pub(in crate::open_hypergraph) wires: Vec<Sort>,
+    pub(in crate::open_hypergraph) ops: Vec<Op>,
+    pub(in crate::open_hypergraph) s_offsets: Vec<u32>,
+    pub(in crate::open_hypergraph) s_wires: Vec<WireId>,
+    pub(in crate::open_hypergraph) t_offsets: Vec<u32>,
+    pub(in crate::open_hypergraph) t_wires: Vec<WireId>,
+    pub(in crate::open_hypergraph) inputs: Vec<WireId>,
+    pub(in crate::open_hypergraph) outputs: Vec<WireId>,
+    pub(in crate::open_hypergraph) params: Vec<Fp>,
 }
 
 /// Topological layers in CSR form: the edges of layer `l` are
@@ -345,6 +348,46 @@ impl Layers {
 }
 
 impl OpenHypergraph {
+    /// No wires and no edges (the CSR offsets of zero edges).
+    fn empty() -> Self {
+        Self {
+            wires: Vec::new(),
+            ops: Vec::new(),
+            s_offsets: vec![0],
+            s_wires: Vec::new(),
+            t_offsets: vec![0],
+            t_wires: Vec::new(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            params: Vec::new(),
+        }
+    }
+
+    /// The sort of every wire.
+    pub fn wires(&self) -> &[Sort] {
+        &self.wires
+    }
+
+    /// The operation of every edge.
+    pub fn ops(&self) -> &[Op] {
+        &self.ops
+    }
+
+    /// The input leg.
+    pub fn inputs(&self) -> &[WireId] {
+        &self.inputs
+    }
+
+    /// The output leg.
+    pub fn outputs(&self) -> &[WireId] {
+        &self.outputs
+    }
+
+    /// The payloads of all edges, laid out by each op's `at`.
+    pub fn params(&self) -> &[Fp] {
+        &self.params
+    }
+
     pub fn num_wires(&self) -> usize {
         self.wires.len()
     }
@@ -377,7 +420,7 @@ impl OpenHypergraph {
     /// The identity on `sorts`: one wire per sort, both legs the identity.
     pub fn identity(sorts: &[Sort]) -> Self {
         let ids: Vec<WireId> = (0..sorts.len() as u32).collect();
-        Self { wires: sorts.to_vec(), s_offsets: vec![0], t_offsets: vec![0], inputs: ids.clone(), outputs: ids, ..Self::default() }
+        Self { wires: sorts.to_vec(), inputs: ids.clone(), outputs: ids, ..Self::empty() }
     }
 
     /// The symmetry `A (x) B -> B (x) A`.
@@ -919,15 +962,15 @@ pub fn schwartz_zippel_equivalent(
     Ok(Some(true))
 }
 
-/// Incremental construction.
-#[derive(Default)]
-pub struct Builder {
+/// Incremental construction, for this module's own operations (`singleton`, `restrict`,
+/// `specialize_and_cse`) only: outside it a hypergraph is made by the loader.
+pub(in crate::open_hypergraph) struct Builder {
     g: OpenHypergraph,
 }
 
 impl Builder {
     pub fn new() -> Self {
-        Self { g: OpenHypergraph { s_offsets: vec![0], t_offsets: vec![0], ..OpenHypergraph::default() } }
+        Self { g: OpenHypergraph::empty() }
     }
 
     pub fn wire(&mut self, sort: Sort) -> WireId {
@@ -944,11 +987,6 @@ impl Builder {
 
     pub fn output(&mut self, w: WireId) {
         self.g.outputs.push(w);
-    }
-
-    /// Replace the input leg.
-    pub fn set_inputs(&mut self, inputs: Vec<WireId>) {
-        self.g.inputs = inputs;
     }
 
     /// `op` on `ins` with fresh target wires (returned). The payload is copied into the arena.
@@ -968,42 +1006,6 @@ impl Builder {
         self.g.s_offsets.push(self.g.s_wires.len() as u32);
         self.g.t_wires.extend_from_slice(outs);
         self.g.t_offsets.push(self.g.t_wires.len() as u32);
-    }
-
-    pub fn constant(&mut self, c: Fp) -> WireId {
-        self.edge(Op::Const(c), &[], &[])[0]
-    }
-
-    pub fn add(&mut self, x: WireId, y: WireId) -> WireId {
-        self.edge(Op::Add, &[], &[x, y])[0]
-    }
-
-    pub fn mul(&mut self, x: WireId, y: WireId) -> WireId {
-        self.edge(Op::Mul, &[], &[x, y])[0]
-    }
-
-    pub fn scale(&mut self, c: Fp, x: WireId) -> WireId {
-        self.edge(Op::Scale(c), &[], &[x])[0]
-    }
-
-    pub fn mat_vec(&mut self, rows: usize, cols: usize, m: &[Fp], x: &[WireId]) -> Vec<WireId> {
-        self.edge(Op::MatVec { rows: rows as u32, cols: cols as u32, at: 0 }, m, x)
-    }
-
-    pub fn var_mat_vec(&mut self, rows: usize, cols: usize, transpose: bool, m: &[WireId], v: &[WireId]) -> Vec<WireId> {
-        self.edge(Op::VarMatVec { rows: rows as u32, cols: cols as u32, transpose }, &[], &[m, v].concat())
-    }
-
-    pub fn outer(&mut self, a: &[WireId], b: &[WireId]) -> Vec<WireId> {
-        self.edge(Op::Outer { rows: a.len() as u32, cols: b.len() as u32 }, &[], &[a, b].concat())
-    }
-
-    pub fn rank_one_update(&mut self, alpha: Fp, s: &[WireId], u: &[WireId], k: &[WireId]) -> Vec<WireId> {
-        self.edge(Op::RankOneUpdate { d: u.len() as u32, alpha }, &[], &[s, u, k].concat())
-    }
-
-    pub fn table_read(&mut self, table: &[Fp], i: WireId) -> WireId {
-        self.edge(Op::Lookup { len: table.len() as u32, at: 0 }, table, &[i])[0]
     }
 
     pub fn finish(self) -> OpenHypergraph {

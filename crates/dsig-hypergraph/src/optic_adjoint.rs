@@ -75,7 +75,7 @@ impl OpticHypergraph {
     /// `rev(fwd(x), q) = J_f(x)^T q`: the reverse-mode derivative, through the two hypergraphs.
     pub fn vjp<F: Scalar>(&self, x: &[F], q: &[F]) -> Result<(Vec<F>, Vec<F>), HgError> {
         let out = self.fwd.eval(x)?;
-        let n_out = self.fwd.outputs.len() - self.residual_wires.len();
+        let n_out = self.fwd.outputs().len() - self.residual_wires.len();
         let (y, m) = out.split_at(n_out);
         if q.len() != n_out {
             return Err(HgError::InputLen);
@@ -94,15 +94,15 @@ pub fn jvp<F: Scalar>(hg: &OpenHypergraph, x: &[F], dx: &[F]) -> Result<(Vec<F>,
         return Err(HgError::InputLen);
     }
     let mut tan = vec![F::ZERO; hg.num_wires()];
-    for (w, d) in hg.inputs.iter().zip(dx) {
-        if hg.wires[*w as usize] == Sort::Field {
+    for (w, d) in hg.inputs().iter().zip(dx) {
+        if hg.wires()[*w as usize] == Sort::Field {
             tan[*w as usize] = *d;
         }
     }
     for l in 1..layers.depth() {
         for &e in layers.layer(l) {
             let e = e as usize;
-            let op = hg.ops[e];
+            let op = hg.ops()[e];
             if !op.is_quadratic() {
                 continue;
             }
@@ -121,7 +121,7 @@ pub fn jvp<F: Scalar>(hg: &OpenHypergraph, x: &[F], dx: &[F]) -> Result<(Vec<F>,
             }
         }
     }
-    Ok((hg.outputs.iter().map(|w| vals[*w as usize]).collect(), hg.outputs.iter().map(|w| tan[*w as usize]).collect()))
+    Ok((hg.outputs().iter().map(|w| vals[*w as usize]).collect(), hg.outputs().iter().map(|w| tan[*w as usize]).collect()))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -178,7 +178,7 @@ impl AdjointProof {
 
 /// Variables of the committed input table (at least what WHIR accepts).
 pub fn input_vars(hg: &OpenHypergraph) -> usize {
-    (hg.inputs.len().max(1).next_power_of_two().trailing_zeros() as usize).max(7)
+    (hg.inputs().len().max(1).next_power_of_two().trailing_zeros() as usize).max(7)
 }
 
 pub fn whir_params(hg: &OpenHypergraph) -> WhirParams {
@@ -186,7 +186,7 @@ pub fn whir_params(hg: &OpenHypergraph) -> WhirParams {
 }
 
 fn layers_for_proof(hg: &OpenHypergraph) -> Result<Layers, HgError> {
-    if let Some(e) = hg.ops.iter().position(|op| !op.is_quadratic()) {
+    if let Some(e) = hg.ops().iter().position(|op| !op.is_quadratic()) {
         return Err(HgError::Unsupported { edge: e });
     }
     hg.stratify_parallel_layers()
@@ -208,7 +208,7 @@ fn pull_level(hg: &OpenHypergraph, edges: &[u32], c: &mut [Ext5]) -> LevelTerms 
         if t.iter().all(|w| c[*w as usize] == Ext5::ZERO) {
             continue;
         }
-        hg.ops[e].for_each_term(hg.payload(e), |port, term| {
+        hg.ops()[e].for_each_term(hg.payload(e), |port, term| {
             let g = c[t[port] as usize];
             if g == Ext5::ZERO {
                 return;
@@ -235,7 +235,7 @@ fn output_cotangent(hg: &OpenHypergraph, outputs: &[Fp], t: &mut Transcript) -> 
     let eq = eq_table(&t.challenge_exts(vars));
     let mut c = vec![Ext5::ZERO; hg.num_wires()];
     let mut sigma = Ext5::ZERO;
-    for (k, (w, y)) in hg.outputs.iter().zip(outputs).enumerate() {
+    for (k, (w, y)) in hg.outputs().iter().zip(outputs).enumerate() {
         c[*w as usize] += eq[k];
         sigma += eq[k].mul_base(*y);
     }
@@ -257,7 +257,7 @@ pub fn prove_optic_adjoint(
     let layers = layers_for_proof(hg)?;
     let wires = hg.eval_wires_with(&layers, inputs)?;
     let proof = prove_from_trace(hg, &wires, transcript, rng)?;
-    Ok((hg.outputs.iter().map(|w| wires[*w as usize]).collect(), proof))
+    Ok((hg.outputs().iter().map(|w| wires[*w as usize]).collect(), proof))
 }
 
 /// Prove the outputs read off an arbitrary claimed assignment of every wire. Verification fails
@@ -270,11 +270,11 @@ pub fn prove_from_trace(hg: &OpenHypergraph, wires: &[Fp], transcript: &mut Tran
     let t = transcript;
     let params = whir_params(hg);
     let mut table = vec![Fp::ZERO; 1 << input_vars(hg)];
-    for (cell, w) in table.iter_mut().zip(&hg.inputs) {
+    for (cell, w) in table.iter_mut().zip(hg.inputs()) {
         *cell = wires[*w as usize];
     }
     let (commitment, state) = commit(&params, &table, rng);
-    let outputs: Vec<Fp> = hg.outputs.iter().map(|w| wires[*w as usize]).collect();
+    let outputs: Vec<Fp> = hg.outputs().iter().map(|w| wires[*w as usize]).collect();
     bind_statement(hg, &commitment, &outputs, t);
     let (mut c, _) = output_cotangent(hg, &outputs, t);
     let val = |w: u32| Ext5::from_base(wires[w as usize]);
@@ -297,7 +297,7 @@ pub fn prove_from_trace(hg: &OpenHypergraph, wires: &[Fp], transcript: &mut Tran
         levels.push(LevelProof { level: l as u32, h, rounds, a: av, b: bv });
     }
     let mut ct = vec![Ext5::ZERO; table.len()];
-    for (i, w) in hg.inputs.iter().enumerate() {
+    for (i, w) in hg.inputs().iter().enumerate() {
         ct[i] = c[*w as usize];
     }
     let v: Vec<Ext5> = table.iter().map(|x| Ext5::from_base(*x)).collect();
@@ -320,7 +320,7 @@ fn scatter(c: &mut [Ext5], bil: &[(Ext5, u32, u32)], rho: &[Ext5], l1: Ext5, l2:
 /// Verify that the committed inputs evaluate to `outputs` under `hg`.
 pub fn verify_optic_adjoint(hg: &OpenHypergraph, outputs: &[Fp], proof: &AdjointProof, transcript: &mut Transcript) -> Result<(), AdjointError> {
     let layers = layers_for_proof(hg)?;
-    if outputs.len() != hg.outputs.len() {
+    if outputs.len() != hg.outputs().len() {
         return Err(AdjointError::Shape);
     }
     let t = transcript;
@@ -356,7 +356,7 @@ pub fn verify_optic_adjoint(hg: &OpenHypergraph, outputs: &[Fp], proof: &Adjoint
     }
     let n = input_vars(hg);
     let mut ct = vec![Ext5::ZERO; 1 << n];
-    for (i, w) in hg.inputs.iter().enumerate() {
+    for (i, w) in hg.inputs().iter().enumerate() {
         ct[i] = c[*w as usize];
     }
     let (rho, fin) = verify_rounds(t, DEFAULT_ROUND_LABEL, sigma, &proof.input_rounds, n, 2).ok_or(AdjointError::Shape)?;
@@ -474,12 +474,12 @@ impl ZkShape {
 /// rejected as `Shape`.
 pub fn zk_shape(hg: &OpenHypergraph, layout: &ZkLayout) -> Result<ZkShape, AdjointError> {
     let layers = layers_for_proof(hg)?;
-    if layout.segments.iter().map(|s| s.0).sum::<usize>() != hg.inputs.len() {
+    if layout.segments.iter().map(|s| s.0).sum::<usize>() != hg.inputs().len() {
         return Err(AdjointError::Shape);
     }
     let t = &mut Transcript::new(b"adjoint-zk/shape");
     t.absorb(b"graph", &hg.canonical_bytes());
-    let zeros = vec![Fp::ZERO; hg.outputs.len()];
+    let zeros = vec![Fp::ZERO; hg.outputs().len()];
     let (mut c, _) = output_cotangent(hg, &zeros, t);
     let mut levels = Vec::new();
     for l in (1..layers.depth()).rev() {
@@ -617,7 +617,7 @@ fn stack_index(shape: &ZkShape, j: usize, x: usize) -> usize {
 /// `(table j, cell x, cotangent index)` for every cell of every hidden table that can carry a
 /// cotangent.
 fn hidden_cells<'a>(hg: &'a OpenHypergraph, layout: &'a ZkLayout, shape: &'a ZkShape) -> impl Iterator<Item = (usize, usize, usize)> + 'a {
-    let segs = layout.hidden().enumerate().flat_map(move |(j, (off, len))| (0..len).map(move |x| (j, x, hg.inputs[off + x] as usize)));
+    let segs = layout.hidden().enumerate().flat_map(move |(j, (off, len))| (0..len).map(move |x| (j, x, hg.inputs()[off + x] as usize)));
     let j_aux = shape.table_lens.len() - 1;
     segs.chain((0..shape.aux_len()).map(move |x| (j_aux, x, hg.num_wires() + x)))
 }
@@ -637,7 +637,7 @@ pub fn prove_optic_adjoint_zk(
 ) -> Result<(Vec<Fp>, ZkAdjointProof, ZkClaims), AdjointError> {
     let layers = layers_for_proof(hg)?;
     let wires = hg.eval_wires_with(&layers, inputs)?;
-    let outputs: Vec<Fp> = hg.outputs.iter().map(|w| wires[*w as usize]).collect();
+    let outputs: Vec<Fp> = hg.outputs().iter().map(|w| wires[*w as usize]).collect();
     let (proof, claims) = prove_zk_from_trace(hg, layout, shape, &wires, &outputs, tables, commitments, t)?;
     Ok((outputs, proof, claims))
 }
@@ -659,7 +659,7 @@ pub fn prove_zk_from_trace(
     let layers = layers_for_proof(hg)?;
     let tvars = shape.table_vars();
     if wires.len() != hg.num_wires()
-        || outputs.len() != hg.outputs.len()
+        || outputs.len() != hg.outputs().len()
         || tables.len() != tvars.len()
         || commitments.len() != tvars.len()
         || tables.iter().zip(&tvars).any(|(tab, n)| tab.len() != 1 << n)
@@ -668,11 +668,11 @@ pub fn prove_zk_from_trace(
     }
     let aux = *tables.last().ok_or(AdjointError::Shape)?;
     for (j, (off, len)) in layout.hidden().enumerate() {
-        if (0..len).any(|x| tables[j][x] != wires[hg.inputs[off + x] as usize]) {
+        if (0..len).any(|x| tables[j][x] != wires[hg.inputs()[off + x] as usize]) {
             return Err(AdjointError::Shape);
         }
     }
-    let public: Vec<Fp> = layout.public().flat_map(|(off, len)| (off..off + len).map(|i| wires[hg.inputs[i] as usize])).collect();
+    let public: Vec<Fp> = layout.public().flat_map(|(off, len)| (off..off + len).map(|i| wires[hg.inputs()[i] as usize])).collect();
     bind_zk(hg, layout, commitments, outputs, &public, t);
     let (c0, _) = output_cotangent(hg, outputs, t);
     let one = one_index(hg, shape);
@@ -760,7 +760,7 @@ pub fn verify_optic_adjoint_zk(
 ) -> Result<ZkClaims, AdjointError> {
     let layers = layers_for_proof(hg)?;
     let tvars = shape.table_vars();
-    if outputs.len() != hg.outputs.len()
+    if outputs.len() != hg.outputs().len()
         || commitments.len() != tvars.len()
         || proof.table_values.len() != tvars.len()
         || public.len() != layout.public().map(|s| s.1).sum::<usize>()
@@ -815,7 +815,7 @@ pub fn verify_optic_adjoint_zk(
     let mut pub_vals = public.iter();
     for (off, len) in layout.public() {
         for i in off..off + len {
-            sigma -= c[hg.inputs[i] as usize].mul_base(*pub_vals.next().ok_or(AdjointError::Shape)?);
+            sigma -= c[hg.inputs()[i] as usize].mul_base(*pub_vals.next().ok_or(AdjointError::Shape)?);
         }
     }
     sigma -= c[one];
@@ -858,16 +858,16 @@ mod tests {
         let mut rng = XofRng::from_seed([1; 32]);
         let params = whir_params(hg);
         let mut table = vec![Fp::ZERO; 1 << input_vars(hg)];
-        for (cell, w) in table.iter_mut().zip(&hg.inputs) {
+        for (cell, w) in table.iter_mut().zip(hg.inputs()) {
             *cell = wires[*w as usize];
         }
         let (commitment, state) = commit(&params, &table, &mut rng);
-        let honest: Vec<Fp> = hg.outputs.iter().map(|w| wires[*w as usize]).collect();
+        let honest: Vec<Fp> = hg.outputs().iter().map(|w| wires[*w as usize]).collect();
         let mut outputs = honest.clone();
         outputs[0] += Fp::ONE;
         bind_statement(hg, &commitment, &outputs, t);
         let (mut c, sigma_claimed) = output_cotangent(hg, &outputs, t);
-        let sigma_true: Ext5 = honest.iter().zip(&hg.outputs).map(|(y, w)| c[*w as usize].mul_base(*y)).sum();
+        let sigma_true: Ext5 = honest.iter().zip(hg.outputs()).map(|(y, w)| c[*w as usize].mul_base(*y)).sum();
         let mut delta = sigma_claimed - sigma_true;
         let val = |w: u32| Ext5::from_base(wires[w as usize]);
         let mut levels = Vec::new();
@@ -890,7 +890,7 @@ mod tests {
             levels.push(LevelProof { level: l as u32, h, rounds, a: av, b: bv });
         }
         let mut ct = vec![Ext5::ZERO; table.len()];
-        for (i, w) in hg.inputs.iter().enumerate() {
+        for (i, w) in hg.inputs().iter().enumerate() {
             ct[i] = c[*w as usize];
         }
         let v: Vec<Ext5> = table.iter().map(|x| Ext5::from_base(*x)).collect();

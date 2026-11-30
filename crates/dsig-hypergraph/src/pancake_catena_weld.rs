@@ -1211,7 +1211,7 @@ impl Region {
                 arms[0].port_ty(p, arms[0].nodes.len()).ok()
             }
             Node::Theta { body, .. } => body.inputs.get(k).copied(),
-            Node::Box { hg, .. } => (k < hg.outputs.len()).then_some(Ty::Field),
+            Node::Box { hg, .. } => (k < hg.outputs().len()).then_some(Ty::Field),
         }
     }
 
@@ -1224,7 +1224,7 @@ impl Region {
             Node::Embed(_) => vec![Ty::Field],
             Node::Gamma { arms, .. } => arms[0].output_tys(),
             Node::Theta { body, .. } => body.inputs.clone(),
-            Node::Box { hg, .. } => vec![Ty::Field; hg.outputs.len()],
+            Node::Box { hg, .. } => vec![Ty::Field; hg.outputs().len()],
         }
     }
 
@@ -1327,11 +1327,11 @@ impl Region {
                 }
                 Node::Box { hg, args, label } => {
                     hg.validate()?;
-                    if args.len() != hg.inputs.len() {
+                    if args.len() != hg.inputs().len() {
                         return Err(WeldError::Port(format!(
                             "box {label}: {} args for {} inputs",
                             args.len(),
-                            hg.inputs.len()
+                            hg.inputs().len()
                         )));
                     }
                     for (a, s) in args.iter().zip(hg.input_sorts()) {
@@ -2090,7 +2090,7 @@ fn outputs_to_fp(circ: &RegionCircuit, outputs: &[Val]) -> Result<Vec<Fp>, WeldE
             )),
         })
         .collect::<Result<_, _>>()?;
-    full.resize(circ.hg.outputs.len(), Fp::ZERO);
+    full.resize(circ.hg.outputs().len(), Fp::ZERO);
     Ok(full)
 }
 
@@ -2274,8 +2274,8 @@ fn weld_entry(entry: &dsig_field::dcbor::Cbor) -> Result<PinnedRegionCircuit, Lo
     let out_sorts = hg.output_sorts();
     if input_tys.len() != n_public
         || input_bits.len() != n_public
-        || n_public > hg.inputs.len()
-        || n_outputs > hg.outputs.len()
+        || n_public > hg.inputs().len()
+        || n_outputs > hg.outputs().len()
         || output_bits.len() != n_outputs
         || output_tys.len() != n_outputs
         || input_tys.iter().zip(&sorts).any(|(t, s)| (*t == Ty::Index) != (*s == Sort::Index))
@@ -2295,10 +2295,10 @@ fn weld_entry(entry: &dsig_field::dcbor::Cbor) -> Result<PinnedRegionCircuit, Lo
             _ => Err(LoadError::Shape),
         })
         .collect::<Result<Vec<_>, _>>()?;
-    if hints.iter().map(|(w, _)| *w).ne(hg.inputs[n_public..].iter().copied()) {
+    if hints.iter().map(|(w, _)| *w).ne(hg.inputs()[n_public..].iter().copied()) {
         return Err(LoadError::Shape);
     }
-    let zero_outputs = (n_outputs..hg.outputs.len()).collect();
+    let zero_outputs = (n_outputs..hg.outputs().len()).collect();
     Ok(PinnedRegionCircuit {
         name: text(name)?,
         key: text(key)?,
@@ -2391,7 +2391,7 @@ pub fn fill_witness(p: &PinnedRegionCircuit, inputs: &[Val]) -> Result<Vec<Fp>, 
     let g = &circ.hg;
     let public = check_public(circ, inputs)?;
     let mut vals: Vec<Option<Fp>> = vec![None; g.num_wires()];
-    for (w, v) in g.inputs.iter().zip(&public) {
+    for (w, v) in g.inputs().iter().zip(&public) {
         vals[*w as usize] = Some(*v);
     }
     let bad = |what: &str| WeldError::Witness(format!("witness hint: {what}"));
@@ -2441,10 +2441,10 @@ pub fn fill_witness(p: &PinnedRegionCircuit, inputs: &[Val]) -> Result<Vec<Fp>, 
         }
     };
     let mut next = 0;
-    for e in 0..=g.ops.len() {
+    for e in 0..=g.ops().len() {
         // The hints of witnesses created before this edge: those below its first target, or, for
         // an edge without targets, those it reads.
-        let bound = if e < g.ops.len() {
+        let bound = if e < g.ops().len() {
             match g.targets(e).first() {
                 Some(t) => *t,
                 None => g.sources(e).iter().max().map_or(0, |w| w + 1),
@@ -2457,7 +2457,7 @@ pub fn fill_witness(p: &PinnedRegionCircuit, inputs: &[Val]) -> Result<Vec<Fp>, 
             vals[*w as usize] = Some(hint(h, &vals).ok_or_else(|| bad("reads an unknown wire or is malformed"))?);
             next += 1;
         }
-        if e == g.ops.len() {
+        if e == g.ops().len() {
             break;
         }
         let ins: Vec<Fp> = g
@@ -2466,12 +2466,12 @@ pub fn fill_witness(p: &PinnedRegionCircuit, inputs: &[Val]) -> Result<Vec<Fp>, 
             .map(|w| vals[*w as usize].ok_or_else(|| bad("an edge reads a wire before it is known")))
             .collect::<Result<_, _>>()?;
         let mut outs = vec![Fp::ZERO; g.targets(e).len()];
-        g.ops[e].eval(g.payload(e), &ins, &mut outs, e)?;
+        g.ops()[e].eval(g.payload(e), &ins, &mut outs, e)?;
         for (w, o) in g.targets(e).iter().zip(outs) {
             vals[*w as usize] = Some(o);
         }
     }
-    g.inputs.iter().map(|w| vals[*w as usize].ok_or_else(|| bad("a witness input has no hint"))).collect()
+    g.inputs().iter().map(|w| vals[*w as usize].ok_or_else(|| bad("a witness input has no hint"))).collect()
 }
 
 /// The regions of the pinned weld bundle, read back from their keys ([`region_of_lean_term`]),
@@ -2618,29 +2618,18 @@ fn region_of_lean_term(src: &str) -> Result<Region, WeldError> {
             self.eat(", outputs := ")?;
             let outputs = self.list(P::num::<u32>)?;
             self.eat(" } : Net)")?;
-            let mut g = OpenHypergraph {
-                wires,
-                ops: Vec::new(),
-                s_offsets: vec![0],
-                s_wires: Vec::new(),
-                t_offsets: vec![0],
-                t_wires: Vec::new(),
-                inputs,
-                outputs,
-                params: Vec::new(),
-            };
-            for (op, pl, srcs, tgts) in edges {
-                if op.payload_len() > 0 && op.with_at(g.params.len()) != op {
-                    return Err(err("payload offsets in edge order", self.s));
-                }
-                g.ops.push(op);
-                g.params.extend(pl);
-                g.s_wires.extend(srcs);
-                g.t_wires.extend(tgts);
-                g.s_offsets.push(g.s_wires.len() as u32);
-                g.t_offsets.push(g.t_wires.len() as u32);
+            let offsets_ok = edges
+                .iter()
+                .scan(0usize, |at, (op, pl, _, _)| {
+                    let ok = op.payload_len() == 0 || op.with_at(*at) == *op;
+                    *at += pl.len();
+                    Some(ok)
+                })
+                .all(|ok| ok);
+            if !offsets_ok {
+                return Err(err("payload offsets in edge order", self.s));
             }
-            g.validate()?;
+            let g = crate::open_hypergraph::loader::hypergraph_of_netlist(wires, edges, inputs, outputs)?;
             Ok(g)
         }
         fn node(&mut self) -> Result<Node, WeldError> {
@@ -2798,11 +2787,11 @@ pub fn region_lean_term(r: &Region) -> String {
     }
     fn net(g: &OpenHypergraph) -> String {
         let sort = |s: &Sort| if *s == Sort::Index { ".index".to_string() } else { ".field".to_string() };
-        let edges: Vec<String> = (0..g.ops.len())
+        let edges: Vec<String> = (0..g.ops().len())
             .map(|e| {
                 format!(
                     "⟨{}, {}, {}, {}⟩",
-                    op(&g.ops[e]),
+                    op(&g.ops()[e]),
                     list(g.payload(e), |f| fp(*f)),
                     list(g.sources(e), |w| w.to_string()),
                     list(g.targets(e), |w| w.to_string())
@@ -2811,10 +2800,10 @@ pub fn region_lean_term(r: &Region) -> String {
             .collect();
         format!(
             "({{ wires := {}, edges := [{}], inputs := {}, outputs := {} }} : Net)",
-            list(&g.wires, sort),
+            list(&g.wires(), sort),
             edges.join(", "),
-            list(&g.inputs, |w| w.to_string()),
-            list(&g.outputs, |w| w.to_string())
+            list(&g.inputs(), |w| w.to_string()),
+            list(&g.outputs(), |w| w.to_string())
         )
     }
     fn node(n: &Node) -> String {
@@ -3196,7 +3185,7 @@ impl Emitter {
             hg.num_wires(),
             hg.num_edges()
         ));
-        for (w, a) in hg.inputs.iter().zip(args) {
+        for (w, a) in hg.inputs().iter().zip(args) {
             self.line(&format!("st @base + {}, {a};", (base + *w as usize) * 8));
         }
         let mut payload_slot: HashMap<(usize, u32), usize> = HashMap::new();
@@ -3206,7 +3195,7 @@ impl Emitter {
                 let (s, t) = (hg.sources(e), hg.targets(e));
                 let sl = |w: WireId| Self::slot_load(base + w as usize);
                 let st = |w: WireId| (base + w as usize) * 8;
-                match hg.ops[e] {
+                match hg.ops()[e] {
                     Op::Const(c) => self.line(&format!("st @base + {}, {};", st(t[0]), c.value())),
                     Op::Add => {
                         self.line(&format!("bx = fp_add({}, {});", sl(s[0]), sl(s[1])));
@@ -3221,7 +3210,7 @@ impl Emitter {
                         self.line(&format!("st @base + {}, bx;", st(t[0])));
                     }
                     Op::Lookup { len, .. } => {
-                        let at = hg.ops[e].payload_at();
+                        let at = hg.ops()[e].payload_at();
                         let tbl = match payload_slot.get(&(at, len)) {
                             Some(t) => *t,
                             None => {
@@ -3363,7 +3352,7 @@ impl Emitter {
             }
         }
         Ok(hg
-            .outputs
+            .outputs()
             .iter()
             .map(|w| {
                 let v = self.name("b");
@@ -3503,7 +3492,7 @@ pub const LORA_PARAMS: usize = LORA_RANK * LORA_D_IN + LORA_D_OUT * LORA_RANK;
 /// its `MatVec` edge. Another `w0` is not pinned and is refused.
 pub fn lora_forward(w0: &[Fp]) -> Result<OpenHypergraph, LoadError> {
     let g = crate::open_hypergraph::loader::model_circuit("agentic_lora_w0")?;
-    let pinned_w0 = (0..g.ops.len()).find(|&e| matches!(g.ops[e], Op::MatVec { .. })).map(|e| g.payload(e));
+    let pinned_w0 = (0..g.ops().len()).find(|&e| matches!(g.ops()[e], Op::MatVec { .. })).map(|e| g.payload(e));
     if pinned_w0 != Some(w0) {
         return Err(LoadError::Unpinned);
     }

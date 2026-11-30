@@ -9,8 +9,11 @@
 use dsig_field::dcbor::{self, Cbor};
 use dsig_field::keccak::turboshake256;
 use dsig_field::{Ext5, Fp};
-use dsig_hypergraph::open_hypergraph::loader::{OPTICS_CBOR, OPTICS_PIN, load_pinned_optics};
+use dsig_hypergraph::open_hypergraph::loader::{OPTICS_CBOR, OPTICS_PIN, TEST_CIRCUITS_CBOR, load_pinned_optics};
 use dsig_hypergraph::{LoadError, OpticHypergraph, optic_of, test_circuit, test_optic};
+
+mod common;
+use common::{bump, patched};
 
 const KAT: &str = include_str!("kat/optic_kat.txt");
 
@@ -87,14 +90,16 @@ fn an_unpinned_hypergraph_has_no_optic() {
     let g = test_circuit("open_spec_0").unwrap();
     assert_eq!(optic_of(&g).err(), Some(LoadError::Unpinned));
     // A pinned source with one output dropped is a different hypergraph.
-    let mut h = test_circuit("optic_adjoint_0").unwrap();
-    assert!(optic_of(&h).is_ok());
-    h.outputs.pop();
+    assert!(optic_of(&test_circuit("optic_adjoint_0").unwrap()).is_ok());
+    let h = patched(TEST_CIRCUITS_CBOR, "optic_adjoint_0", "outputs", |v| {
+        v.pop();
+    });
     assert_eq!(optic_of(&h).err(), Some(LoadError::Unpinned));
     // Same wires and edges, one coefficient changed: a different function, no optic.
-    let mut m = test_circuit("optic_linear").unwrap();
-    assert!(optic_of(&m).is_ok());
-    m.params[0] = m.params[0] + Fp::ONE;
+    let m0 = test_circuit("optic_linear").unwrap();
+    assert!(optic_of(&m0).is_ok());
+    let m = patched(TEST_CIRCUITS_CBOR, "optic_linear", "params", bump(0));
+    assert_eq!(m.params()[0], m0.params()[0] + Fp::ONE);
     assert_eq!(optic_of(&m).err(), Some(LoadError::Unpinned));
 }
 
@@ -193,3 +198,4 @@ fn the_kat_catches_a_changed_reverse_coefficient() {
     let tampered = load_pinned_optics(&bytes, &pin_hex(&bytes)).unwrap();
     assert!(!agree(&tampered));
 }
+

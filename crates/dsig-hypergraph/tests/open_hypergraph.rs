@@ -17,7 +17,7 @@ fn fps(rng: &mut SplitMix64, n: usize) -> Vec<Fp> {
 /// A reference evaluator: repeated sweeps until every wire is known, no layering.
 fn naive_eval(g: &OpenHypergraph, x: &[Fp]) -> Vec<Fp> {
     let mut val: Vec<Option<Fp>> = vec![None; g.num_wires()];
-    for (w, v) in g.inputs.iter().zip(x) {
+    for (w, v) in g.inputs().iter().zip(x) {
         val[*w as usize] = Some(*v);
     }
     let mut done = vec![false; g.num_edges()];
@@ -29,7 +29,7 @@ fn naive_eval(g: &OpenHypergraph, x: &[Fp]) -> Vec<Fp> {
             let ins: Option<Vec<Fp>> = g.sources(e).iter().map(|w| val[*w as usize]).collect();
             if let Some(ins) = ins {
                 let mut outs = vec![Fp::ZERO; g.targets(e).len()];
-                g.ops[e].eval(g.payload(e), &ins, &mut outs, e).unwrap();
+                g.ops()[e].eval(g.payload(e), &ins, &mut outs, e).unwrap();
                 for (w, v) in g.targets(e).iter().zip(outs) {
                     val[*w as usize] = Some(v);
                 }
@@ -37,7 +37,7 @@ fn naive_eval(g: &OpenHypergraph, x: &[Fp]) -> Vec<Fp> {
             }
         }
     }
-    g.outputs.iter().map(|w| val[*w as usize].unwrap()).collect()
+    g.outputs().iter().map(|w| val[*w as usize].unwrap()).collect()
 }
 
 #[test]
@@ -193,9 +193,9 @@ fn specialization_preserves_the_function() {
         let known: Vec<(usize, Fp)> = (0..8).filter(|j| (j + i) % 3 != 0).map(|j| (j, rng.fp())).collect();
         let s = g.specialize_and_cse(&known).unwrap();
         s.validate().unwrap();
-        assert_eq!(s.inputs.len(), 8 - known.len());
+        assert_eq!(s.inputs().len(), 8 - known.len());
         for _ in 0..5 {
-            let free = fps(&mut rng, s.inputs.len());
+            let free = fps(&mut rng, s.inputs().len());
             let mut it = free.iter();
             let full: Vec<Fp> = (0..8).map(|j| known.iter().find(|k| k.0 == j).map_or_else(|| *it.next().unwrap(), |k| k.1)).collect();
             assert_eq!(s.eval(&free).unwrap(), g.eval(&full).unwrap());
@@ -213,7 +213,7 @@ fn specialization_folds_constants_and_shares_subterms() {
     // once `c` is known, `1 x`, `x + 0`, and an edge nobody reads.
     let g = test_circuit("open_fold").unwrap();
     let s = g.specialize_and_cse(&[(2, Fp::new(3))]).unwrap();
-    let count = |op: fn(&Op) -> bool| s.ops.iter().filter(|o| op(o)).count();
+    let count = |op: fn(&Op) -> bool| s.ops().iter().filter(|o| op(o)).count();
     assert_eq!(count(|o| matches!(o, Op::Mul)), 1, "{s:?}");
     assert_eq!(count(|o| matches!(o, Op::Add)), 2);
     assert_eq!(count(|o| matches!(o, Op::Const(_))), 1);
@@ -221,7 +221,7 @@ fn specialization_folds_constants_and_shares_subterms() {
     assert_eq!(s.eval(&[Fp::new(2), Fp::new(5)]).unwrap(), vec![Fp::new(29)]);
     // Everything known: a single constant.
     let all = g.specialize_and_cse(&[(0, Fp::new(2)), (1, Fp::new(5)), (2, Fp::new(3))]).unwrap();
-    assert_eq!(all.ops, vec![Op::Const(Fp::new(29))]);
+    assert_eq!(all.ops(), vec![Op::Const(Fp::new(29))]);
 }
 
 #[test]
@@ -233,8 +233,8 @@ fn specialization_turns_known_matrices_into_matvec_and_known_indices_into_consta
     let mut known: Vec<(usize, Fp)> = mvals.iter().enumerate().map(|(j, x)| (j, *x)).collect();
     known.push((9, Fp::new(5)));
     let s = g.specialize_and_cse(&known).unwrap();
-    assert!(s.ops.iter().any(|o| matches!(o, Op::MatVec { .. })));
-    assert!(!s.ops.iter().any(|o| matches!(o, Op::VarMatVec { .. } | Op::Lookup { .. })));
+    assert!(s.ops().iter().any(|o| matches!(o, Op::MatVec { .. })));
+    assert!(!s.ops().iter().any(|o| matches!(o, Op::VarMatVec { .. } | Op::Lookup { .. })));
     let vv = fps(&mut rng, 3);
     let full = [mvals.clone(), vv.clone(), vec![Fp::new(5)]].concat();
     assert_eq!(s.eval(&vv).unwrap(), g.eval(&full).unwrap());
@@ -246,16 +246,12 @@ fn schwartz_zippel_rejects_a_wrong_specialization() {
     let mut xr = XofRng::from_seed([17; 32]);
     let g = test_circuit("open_sz_0").unwrap();
     let known = [(1usize, Fp::new(4))];
-    let mut s = g.specialize_and_cse(&known).unwrap();
-    let pos = s.ops.iter().position(|o| matches!(o, Op::Scale(_) | Op::Const(_))).expect("a scalar to corrupt");
-    s.ops[pos] = match s.ops[pos] {
-        Op::Scale(c) => Op::Scale(c + Fp::ONE),
-        Op::Const(c) => Op::Const(c + Fp::ONE),
-        _ => unreachable!(),
-    };
-    // Corrupting a scalar the outputs depend on changes the function; if pruning left it
-    // dead, the test would be vacuous, so check the outputs actually moved first.
-    let free = fps(&mut rng, s.inputs.len());
+    // The specialization at another value of the known input: a wrong specialization for
+    // `known`, made by the IR's own operation (outside the IR a hypergraph is not edited).
+    let s = g.specialize_and_cse(&[(1usize, Fp::new(5))]).unwrap();
+    // If the outputs did not depend on the known input the test would be vacuous, so check the
+    // outputs actually moved first.
+    let free = fps(&mut rng, s.inputs().len());
     let mut it = free.iter();
     let full: Vec<Fp> = (0..5).map(|j| if j == 1 { Fp::new(4) } else { *it.next().unwrap() }).collect();
     assert_ne!(s.eval(&free).unwrap(), g.eval(&full).unwrap());
