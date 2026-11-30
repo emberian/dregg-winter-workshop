@@ -50,7 +50,7 @@ in `lean/Hfhss/` or `lean-real/`).
   [`notes/bonsai27b-ternary-dark-pouw-benchmark.md`](notes/bonsai27b-ternary-dark-pouw-benchmark.md),
   [`notes/stacked-cheater-weight-binding.md`](notes/stacked-cheater-weight-binding.md).
 
-Which review gates are closed, by which commit and tooth, is in
+Which review gates are closed, by which commit and which negative check, is in
 [`notes/gate-closure-audit.md`](notes/gate-closure-audit.md); how the Lean statements compose
 with dsig-v2's is in [`notes/theorem-chain.md`](notes/theorem-chain.md).
 
@@ -74,7 +74,7 @@ These are modeled, and each names what would make it real.
   epoch-wide `D1b` LogUp, `B61Ext5`. The algebra is mechanized; the prover is not built.
   [`notes/algebraic-substrates-and-vfhe-folding.md`](notes/algebraic-substrates-and-vfhe-folding.md)
 - **Routing-first systolic hardware.** A zero-multiplier 122-bit wire-concatenation `p61` reducer
-  on a nearest-neighbour PE torus, with RTL, a Yosys structural check and a guard mutation tooth
+  on a nearest-neighbour PE torus, with RTL, a Yosys structural check and a mutation check of the lazy-MAC guard
   in `rtl/`, and the manuscript in `paper2/`.
   [`notes/routing-first-asic-fpga-architecture.md`](notes/routing-first-asic-fpga-architecture.md)
 
@@ -138,7 +138,7 @@ We treat published papers as untrusted specifications and verify the steps liste
   `[Modeled]`, except the lattice estimates, which are tied to the Rust samplers.
 - `rtl/`: `p61` systolic RTL with a Verilator testbench, a Yosys structural check and a lazy-MAC guard
   mutation check; logs in `validation/results/` (`tb_p61_pe.log`, `rtl_synth_check.log`,
-  `rtl_tile_fanout.log`, `rtl_guard_tooth.log`).
+  `rtl_tile_fanout.log`, `rtl_guard_mutants.log`).
 - `paper/`, `paper2/`, `paper-dark-pouw/`: Typst manuscripts (TM-HSS / Dark-GDN custody; Gaussian-period
   Ozaki-II matrix FHE and Riesel-61 systolic silicon; Dark-PoUW).
 - `docs/`: a static page with test vectors and a JavaScript verifier.

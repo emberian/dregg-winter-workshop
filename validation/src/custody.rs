@@ -1710,12 +1710,12 @@ mod gate_tests {
     #[test]
     fn lift_breaks_one_past_each_edge_of_its_window() {
         let mut rng = Entropy::open().unwrap();
-        // tooth_lift_high_edge: w = 32 * 2^54 - 2, wrap count 2
+        // lift_wrong_one_past_window_top: w = 32 * 2^54 - 2, wrap count 2
         let u_hi = (32i128 << 54) - 2 - (1 << 51);
         let y_hi = [127u64 << 54, 127u64 << 54, 32u64 << 54];
         assert_eq!(y_hi.iter().map(|&v| v as i128).sum::<i128>(), u_hi + (1 << 51) + 2 * P as i128);
         assert_ne!(run_lift(y_hi, (1 << 15) - 1, 0, &mut rng), q_of(u_hi));
-        // tooth_lift_low_edge: w = -29 * 2^54 - 4, wrap count 1
+        // lift_wrong_one_past_window_bottom: w = -29 * 2^54 - 4, wrap count 1
         let u_lo = -(29i128 << 54) - 4 - (1 << 51);
         let y_lo = [(96u64 << 54) - 1, (1u64 << 54) - 1, (1u64 << 54) - 1];
         assert_eq!(y_lo.iter().map(|&v| v as i128).sum::<i128>(), u_lo + (1 << 51) + P as i128);
@@ -1759,7 +1759,7 @@ mod gate_tests {
                     assert_eq!(run_readout(m, e, r, b, &mut rng), want, "m={m} e={e} pad=({r},{b})");
                 }
             }
-            // tooth_readout_d256: e = 2^25 + 256 with pad (2^26 - 1, 0)
+            // readout_wrong_for_row_of_2pow17_plus_1_at_d256: e = 2^25 + 256 with pad (2^26 - 1, 0)
             assert_ne!(run_readout(m, q + 256, HALF - 1, 0, &mut rng), want);
             assert_ne!(run_readout(m, q + 1, HALF - 1, 0, &mut rng), want);
             assert_ne!(run_readout(m, -q - 1, 0, 0, &mut rng), want);
@@ -1976,7 +1976,7 @@ mod gate_tests {
     /// G1 closes on three facts: the `F_p61` table is the conductor-127 index-7 period basis built from first
     /// principles, the `Z/2^27` table is a rank-18 basis satisfying the same integer multiplication table
     /// (`c127_slot_tables_are_one_integral_ring_in_both_coordinates`), and `gcd(2 n_Y, 127) = 1` for every
-    /// dimension the code accepts. Teeth: a perturbed `F_p61` entry has no witness, and a degenerate `Z/2^27`
+    /// dimension the code accepts. Negative checks: a perturbed `F_p61` entry has no witness, and a degenerate `Z/2^27`
     /// table loses rank.
     #[test]
     fn c127_tables_are_the_conductor_127_period_ring() {

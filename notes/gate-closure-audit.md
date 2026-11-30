@@ -2,7 +2,7 @@
 
 Status of the gates raised by the external review of the `TM-HSS` / `Dark-GDN` custody path, checked against the
 code at the commits cited. A gate is **CLOSED** when the claim is implemented, has a proof or test of its exact
-statement, and has a tooth: a concrete mutated input that the real code rejects (or gets wrong) and that a
+statement, and has a negative check: a concrete mutated input that the real code rejects (or gets wrong) and that a
 weakened version would accept. Everything else is **OPEN**.
 
 | Gate | Status | Evidence |
@@ -30,11 +30,11 @@ completely because `p61 ≡ 1 (mod 127)`.
 - Test `custody::gate_tests::c127_tables_are_the_conductor_127_period_ring` (`76d0481`): rebuilds the period
   basis `η_w(σ_l) = Σ_{h ∈ <2>} ω^{g^{l+w} h}` from a primitive 127th root of unity `ω ∈ F_p61` and a generator
   `g` of `(Z/127)^* / <2>`, and finds the committed `F_p61` table among those bases. It also checks that the
-  `Z/2^27` table has rank 18 (odd determinant) and that `gcd(2 n_Y, 127) = 1` for every `d` in `1..=512`. Teeth: a
+  `Z/2^27` table has rank 18 (odd determinant) and that `gcd(2 n_Y, 127) = 1` for every `d` in `1..=512`. Negative checks: a
   perturbed `F_p61` entry has no witness, and a degenerate `Z/2^27` table loses rank.
 - Test `custody::gate_tests::c127_slot_tables_are_one_integral_ring_in_both_coordinates` (`9665752`, bound
   tightened in `76d0481`): for every pair of basis elements the slot products have the same integer structure
-  constants (`|n| ≤ 7`, the sharp bound for this ring) in both coordinates, and the periods sum to `-1`. Tooth:
+  constants (`|n| ≤ 7`, the sharp bound for this ring) in both coordinates, and the periods sum to `-1`. Negative check:
   changing one entry of either table fails the check.
 - Spike Falsifier T3 (`spikes/traced_matrix_hss_projected_epoch.py`, section 6) exhibits the public projection
   `W ↦ Y^{(n/κ)(2r+1)}` that splits `Z_q[W, Y]/(W^4 + 1, Y^8 + 1)`.
@@ -56,7 +56,7 @@ with lift pads from the dealerless Ring-LPN PCG since `21e9933`. Custodians open
 
 - `lean/Hfhss/ValidationLiftAndRounding.lean` (`a4cf4ba`): `lift_carry_exact`, `lift_exact`. For every share split
   and every pad the lift is exact everywhere inside the window `-29 · 2^54 - 3 ≤ u + 2^51 ≤ 32 · 2^54 - 3`.
-  Teeth `tooth_lift_high_edge`, `tooth_lift_low_edge`: one step past either end, a concrete split and pad give the
+  Negative checks `lift_wrong_one_past_window_top`, `lift_wrong_one_past_window_bottom`: one step past either end, a concrete split and pad give the
   wrong `Z_{2^27}` coordinate, so this contiguous window cannot be widened. (This is not an "iff" over all `u`:
   outside the window some values still lift correctly, for example `u` congruent to an in-window value mod `q`.)
 - Rust `lift_is_exact_across_its_whole_window` and `lift_breaks_one_past_each_edge_of_its_window` (`9665752`) run
@@ -64,8 +64,9 @@ with lift pads from the dealerless Ring-LPN PCG since `21e9933`. Custodians open
 - The `Dark-GDN` residuals the code lifts are tiny (`|u| ≤ 2` in the benchmark).
 
 - `lift_open16_onto`, `lift_open16_inj`, `lift_open27_bij` (`93ace6f`): each opening is a bijection of its pad for
-  every secret, so under uniform independent pads the opened pair is uniform and independent of the secret. Tooth
-  `tooth_lift_open16_needs_top_bit`: a pad without its top bit leaves openings unreachable.
+  every secret, so under uniform independent pads the opened pair is uniform and independent of the secret. Negative
+  check `lift_opening_without_pad_top_bit_tells_secrets_apart`: with a pad missing its top bit, one opening is
+  reachable from one valid secret and not from another, so the opening tells them apart.
 
 **Open:** a simulation proof of one corrupted custodian's whole view (its shares, its pad shares, both openings)
 is not mechanized, and the PCG pads' uniformity is an assumption.
@@ -75,14 +76,14 @@ is not mechanized, and the PCG pads' uniformity is an assumption.
 The readout rounding (`masked` / `extract`) adds `Δ/4` and is exact only for noise in `[-Δ/4, Δ/4)`.
 
 - `readout_exact`, `readout_worstcase`, `readout_d128` (`|S| < 2^18`), `readout_d256` (`|S| < 2^17`) at
-  `Δ = 2^27`; tooth `tooth_readout_d256` (`a4cf4ba`).
+  `Δ = 2^27`; negative check `readout_wrong_for_row_of_2pow17_plus_1_at_d256` (`a4cf4ba`).
 - Rust `w0_functional_reads_minus_eta0` (`9665752`) and `connector_readout_noise_is_the_row_times_the_client_noise`
   (`76d0481`): `connector_traced` returns the noise it sampled as seen through `L_0` (`ε_j`, `|ε_j| ≤ 1`), and
   through the real `contract` every row reads exactly `Δ <S_i, k> + Σ_j S_ij ε_j`. This is checked on unit rows
   (each reads exactly its `ε_u`) and on unequal mixed rows at `d = 256` with entries up to `2^17 - 1`. So the
   budget is `‖S_i‖_1 < 2^25`: with `|ε_j| ≤ 1` the noise then lies in `[-2^25, 2^25)`, which is the hypothesis of
   `readout_exact`. (`readout_worstcase` assumes the coarser `d · ‖S‖_∞ < 2^25`.)
-- `readout_budget_ok` guards every `S_{t-1}` and `S_t` row in the `gdn` benchmark controller; tooth
+- `readout_budget_ok` guards every `S_{t-1}` and `S_t` row in the `gdn` benchmark controller; negative check
   `readout_budget_rejects_the_first_row_past_quarter`.
 - **Correction (`3c4fb18`):** Falsifier P7 had checked the compact regime against `Δ/2` and concluded that
   `SubChunk-2` fits `q = 2^28 p61`. Against `Δ/4` it does not (`77,205,504 ≈ 2^26.20 > 2^26`). `C = 1` fits
@@ -126,7 +127,7 @@ the spike only; `validation/` runs `C = 1` with `α_t = 1`.
 - `H_max = 511` (`63205b1`): `spikes/ozaki_subring_matrix_boot_spike.py` asserts `h_i32_m256 == 511` and that
   `H = 512` overflows `int32`; `notes/crosspollinated-ozaki-subring-matrix-fhe.md` states `H_max = 511`.
 - Lazy-MAC guard (`63205b1`): `rtl/p61_systolic_pe.v` has the `ovf == 127` pre-fold (`guard_sat`) and a 7-bit MAC
-  counter (`cnt_fold`). `rtl/check_guard_tooth.sh` (`4d1f9b0`, log `validation/results/rtl_guard_tooth.log`):
+  counter (`cnt_fold`). `rtl/check_guard_mutants.sh` (`4d1f9b0`, log `validation/results/rtl_guard_mutants.log`):
   the committed PE passes the Verilator cosimulation, and with the pre-fold tied off it fails. With only the counter
   tied off it still passes. The pre-fold alone keeps the 68-bit accumulator wrap-free for any `K` (if `ovf ≤ 126`,
   base plus product `< 2^68`), so the counter costs area and changes no output. Removing it would change the

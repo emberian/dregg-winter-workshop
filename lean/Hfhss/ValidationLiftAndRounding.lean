@@ -15,8 +15,8 @@ coordinate of the output is `Σ (y_i mod 2^27) - κ̂`.
 
 `lift_carry_exact` proves `κ̂ = κ` for **every** share split and **every** pad whenever
 `-29 · 2^54 - 3 ≤ w ≤ 32 · 2^54 - 3`, and `lift_exact` concludes that the `Z_{2^27}` coordinate is
-`u mod 2^27`. Both ends of the window are sharp: `tooth_lift_high_edge` (`w = 32 · 2^54 - 2`) and
-`tooth_lift_low_edge` (`w = -29 · 2^54 - 4`) give a share split and a pad on which the lift is wrong.
+`u mod 2^27`. Both ends of the window are sharp: `lift_wrong_one_past_window_top` (`w = 32 · 2^54 - 2`) and
+`lift_wrong_one_past_window_bottom` (`w = -29 · 2^54 - 4`) give a share split and a pad on which the lift is wrong.
 
 **2. The readout rounding** (`masked`, `extract`). Custodian 0 adds `Δ/4 = 2^25` to its share of
 `Δ m + e`, the `Z_{2^27}` coordinates are opened under a pad `r + 2^26 b`, and the low part is
@@ -24,12 +24,12 @@ recovered by `lowOut (2^26)`. `readout_exact`: the `p61` numerator is exactly `�
 `-2^25 ≤ e < 2^25`. The readout noise of one row is `Σ_j S_{ij} ε_j` with `ε_j ∈ {-1, 0, 1}` (the client's
 noise read through the `W0` functional, which returns minus the `η_0` coefficient; pinned by the Rust test
 `w0_functional_reads_minus_eta0`), so `readout_worstcase` needs `d · ‖S‖_∞ < 2^25`.
-`readout_d128` and `readout_d256` instantiate it; `tooth_readout_d256` is a row of `256` entries
+`readout_d128` and `readout_d256` instantiate it; `readout_wrong_for_row_of_2pow17_plus_1_at_d256` is a row of `256` entries
 `2^17 + 1` that decodes wrongly.
 
 **3. What the lift openings reveal.** `lift_open16_onto`, `lift_open16_inj` and `lift_open27_bij`: each of the two
 openings is a bijection of its pad for every secret, so under uniform independent pads the opened pair is uniform
-and independent of the secret. `tooth_lift_open16_needs_top_bit`: without the pad's top bit the opening tells two
+and independent of the secret. `lift_opening_without_pad_top_bit_tells_secrets_apart`: without the pad's top bit the opening tells two
 reachable secrets apart. The uniformity of the PCG pads is an assumption here.
 -/
 
@@ -108,18 +108,18 @@ theorem lift_exact (y0 y1 y2 u κ rl bl : Int)
   unfold p61 at hS
   omega
 
-/-- **#tooth**: one past the top of the window (`w = 32 · 2^54 - 2`, wrap count `2`): the split
+/-- Negative check: one past the top of the window (`w = 32 · 2^54 - 2`, wrap count `2`): the split
     `(127 · 2^54, 127 · 2^54, 32 · 2^54)` and the pad `rl = 2^15 - 1, bl = 0` give the wrong `Z_{2^27}`
     coordinate. -/
-theorem tooth_lift_high_edge :
+theorem lift_wrong_one_past_window_top :
     let u : Int := 32 * 2 ^ 54 - 2 - 2 ^ 51
     127 * 2 ^ 54 + 127 * 2 ^ 54 + 32 * 2 ^ 54 = u + 2 ^ 51 + 2 * p61 ∧
     liftLow (127 * 2 ^ 54) (127 * 2 ^ 54) (32 * 2 ^ 54) (2 ^ 15 - 1) 0 ≠ u % 2 ^ 27 := by
   decide +kernel
 
-/-- **#tooth**: one past the bottom of the window (`w = -29 · 2^54 - 4`, wrap count `1`): the split
+/-- Negative check: one past the bottom of the window (`w = -29 · 2^54 - 4`, wrap count `1`): the split
     `(96 · 2^54 - 1, 2^54 - 1, 2^54 - 1)` with the zero pad gives the wrong `Z_{2^27}` coordinate. -/
-theorem tooth_lift_low_edge :
+theorem lift_wrong_one_past_window_bottom :
     let u : Int := -(29 * 2 ^ 54) - 4 - 2 ^ 51
     (96 * 2 ^ 54 - 1) + (2 ^ 54 - 1) + (2 ^ 54 - 1) = u + 2 ^ 51 + 1 * p61 ∧
     liftLow (96 * 2 ^ 54 - 1) (2 ^ 54 - 1) (2 ^ 54 - 1) 0 0 ≠ u % 2 ^ 27 := by
@@ -163,9 +163,9 @@ theorem readout_d256 (l : List (Int × Int)) (hlen : l.length ≤ 256)
     readoutNum m (noiseSum l) r b = 2 ^ 27 * m :=
   readout_worstcase 256 (2 ^ 17 - 1) (by decide) l hlen hl m r b hr hb
 
-/-- **#tooth**: at `d = 256` a row of entries `2^17 + 1` against noise `+1` puts `e = 2^25 + 256` past
+/-- Negative check: at `d = 256` a row of entries `2^17 + 1` against noise `+1` puts `e = 2^25 + 256` past
     `Δ/4`; with the pad `r = 2^26 - 1, b = 0` the numerator of message `0` is not `0`. -/
-theorem tooth_readout_d256 :
+theorem readout_wrong_for_row_of_2pow17_plus_1_at_d256 :
     let l := List.replicate 256 ((1 : Int), (2 ^ 17 + 1 : Int))
     (∀ p ∈ l, p.1.natAbs ≤ 1 ∧ p.2.natAbs ≤ 2 ^ 17 + 1) ∧
     readoutNum 0 (noiseSum l) (2 ^ 26 - 1) 0 ≠ 0 := by
@@ -206,13 +206,13 @@ theorem lift_open27_bij (κ z : Int) (hz : 0 ≤ z ∧ z < 2 ^ 27) :
   intro rk rk' h0 h1 h2 h3 h
   omega
 
-/-- **#tooth**: a pad without its top bit leaks, on two secrets the lift really produces. The split
+/-- Negative check: a pad without its top bit leaks, on two secrets the lift really produces. The split
     `(2^51 + 1, p61 - 1, 0)` of `u = 0` wraps once (`κ = 1`), has digit sum `T = 127` and `X = 81916`; the split
     `(2^54 + 2^51, 0, 0)` of `u = 2^54` has `T = 1` and `X = 16900`. Both `u + 2^51` lie in the `lift_exact`
     window and every share lies in `[0, p61)`. With a 15-bit pad `rl < 2^15` the opening `16384` is reachable from
     the first secret (`rl = 4`) and unreachable from the second, so it tells them apart; with the full pad
     `rl + 2^15 bl` both reach every opening (`lift_open16_onto`). -/
-theorem tooth_lift_open16_needs_top_bit :
+theorem lift_opening_without_pad_top_bit_tells_secrets_apart :
     let x0 := liftX ((2 ^ 51 + 1 : Int) / 2 ^ 54) ((p61 - 1) / 2 ^ 54) (0 / 2 ^ 54)
     let x1 := liftX ((2 ^ 54 + 2 ^ 51 : Int) / 2 ^ 54) (0 / 2 ^ 54) (0 / 2 ^ 54)
     (0 ≤ (2 ^ 51 + 1 : Int) ∧ (2 ^ 51 + 1 : Int) < p61) ∧ (0 ≤ p61 - 1 ∧ p61 - 1 < p61) ∧

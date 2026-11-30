@@ -582,13 +582,13 @@ and zero custom `axiom` declarations.
 #guard_msgs in
 #print axioms Hfhss.ValidationLiftAndRounding.lift_exact
 
-/-- info: 'Hfhss.ValidationLiftAndRounding.tooth_lift_high_edge' does not depend on any axioms -/
+/-- info: 'Hfhss.ValidationLiftAndRounding.lift_wrong_one_past_window_top' does not depend on any axioms -/
 #guard_msgs in
-#print axioms Hfhss.ValidationLiftAndRounding.tooth_lift_high_edge
+#print axioms Hfhss.ValidationLiftAndRounding.lift_wrong_one_past_window_top
 
-/-- info: 'Hfhss.ValidationLiftAndRounding.tooth_lift_low_edge' does not depend on any axioms -/
+/-- info: 'Hfhss.ValidationLiftAndRounding.lift_wrong_one_past_window_bottom' does not depend on any axioms -/
 #guard_msgs in
-#print axioms Hfhss.ValidationLiftAndRounding.tooth_lift_low_edge
+#print axioms Hfhss.ValidationLiftAndRounding.lift_wrong_one_past_window_bottom
 
 /-- info: 'Hfhss.ValidationLiftAndRounding.readout_exact' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
@@ -606,9 +606,9 @@ and zero custom `axiom` declarations.
 #guard_msgs in
 #print axioms Hfhss.ValidationLiftAndRounding.readout_d256
 
-/-- info: 'Hfhss.ValidationLiftAndRounding.tooth_readout_d256' depends on axioms: [propext] -/
+/-- info: 'Hfhss.ValidationLiftAndRounding.readout_wrong_for_row_of_2pow17_plus_1_at_d256' depends on axioms: [propext] -/
 #guard_msgs in
-#print axioms Hfhss.ValidationLiftAndRounding.tooth_readout_d256
+#print axioms Hfhss.ValidationLiftAndRounding.readout_wrong_for_row_of_2pow17_plus_1_at_d256
 
 /-- info: 'Hfhss.ValidationLiftAndRounding.lift_open16_onto' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
@@ -622,9 +622,10 @@ and zero custom `axiom` declarations.
 #guard_msgs in
 #print axioms Hfhss.ValidationLiftAndRounding.lift_open27_bij
 
-/-- info: 'Hfhss.ValidationLiftAndRounding.tooth_lift_open16_needs_top_bit' depends on axioms: [propext, Quot.sound] -/
+/-- info: 'Hfhss.ValidationLiftAndRounding.lift_opening_without_pad_top_bit_tells_secrets_apart' depends on axioms: [propext,
+ Quot.sound] -/
 #guard_msgs in
-#print axioms Hfhss.ValidationLiftAndRounding.tooth_lift_open16_needs_top_bit
+#print axioms Hfhss.ValidationLiftAndRounding.lift_opening_without_pad_top_bit_tells_secrets_apart
 
 -- SettlementSoundness: M61 primality (Lucas) and the two-prime integer settlement bound
 
