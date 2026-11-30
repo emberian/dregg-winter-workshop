@@ -2329,34 +2329,36 @@ pub fn pinned_region_circuits() -> &'static [PinnedRegionCircuit] {
 struct IndexedEntry {
     key: String,
     input_bits: Vec<u32>,
-    raw: dsig_field::dcbor::Cbor,
     entry: std::sync::OnceLock<Result<PinnedRegionCircuit, LoadError>>,
 }
 
-/// The pinned bundle (pin and canonical form checked once), indexed by key and widths; an entry's
-/// circuit is decoded, with the checks of [`load_pinned_region_circuits`], when it is first
-/// looked up, so a lookup does not pay for the other entries.
+/// The pinned bundle, its pin and canonical form checked once.
+fn weld_bundle() -> &'static [dsig_field::dcbor::Cbor] {
+    static ITEM: std::sync::OnceLock<dsig_field::dcbor::Cbor> = std::sync::OnceLock::new();
+    let item = ITEM.get_or_init(|| pinned_cbor(WELD_CIRCUITS_CBOR, WELD_CIRCUITS_PIN).expect("the pinned weld bundle loads"));
+    array(item).expect("the pinned weld bundle is an array")
+}
+
+/// The entries of [`weld_bundle`] by key and widths, in bundle order; an entry's circuit is
+/// decoded, with the checks of [`load_pinned_region_circuits`], when it is first looked up, so
+/// a lookup does not pay for the other entries.
 fn weld_index() -> &'static [IndexedEntry] {
     static INDEX: std::sync::OnceLock<Vec<IndexedEntry>> = std::sync::OnceLock::new();
     INDEX.get_or_init(|| {
-        let item = pinned_cbor(WELD_CIRCUITS_CBOR, WELD_CIRCUITS_PIN).expect("the pinned weld bundle loads");
-        array(&item)
-            .and_then(|es| {
-                es.iter()
-                    .map(|e| {
-                        let fields = array(e)?;
-                        let (Some(key), Some(bits)) = (fields.get(1), fields.get(2)) else {
-                            return Err(LoadError::Shape);
-                        };
-                        Ok(IndexedEntry {
-                            key: cbor_text(key)?,
-                            input_bits: array(bits)?.iter().map(cbor_u32).collect::<Result<_, _>>()?,
-                            raw: e.clone(),
-                            entry: std::sync::OnceLock::new(),
-                        })
-                    })
-                    .collect()
+        weld_bundle()
+            .iter()
+            .map(|e| {
+                let fields = array(e)?;
+                let (Some(key), Some(bits)) = (fields.get(1), fields.get(2)) else {
+                    return Err(LoadError::Shape);
+                };
+                Ok(IndexedEntry {
+                    key: cbor_text(key)?,
+                    input_bits: array(bits)?.iter().map(cbor_u32).collect::<Result<_, _>>()?,
+                    entry: std::sync::OnceLock::new(),
+                })
             })
+            .collect::<Result<_, LoadError>>()
             .expect("the pinned weld bundle is indexed")
     })
 }
@@ -2364,11 +2366,12 @@ fn weld_index() -> &'static [IndexedEntry] {
 /// The pinned entry of `region` at the widths of `spec`; an unpinned region is refused.
 pub fn pinned_region(region: &Region, spec: &ProofSpec) -> Result<&'static PinnedRegionCircuit, LoadError> {
     let key = region_lean_term(region);
-    let ix = weld_index()
+    let (i, ix) = weld_index()
         .iter()
-        .find(|e| e.key == key && e.input_bits == spec.input_bits)
+        .enumerate()
+        .find(|(_, e)| e.key == key && e.input_bits == spec.input_bits)
         .ok_or(LoadError::Unpinned)?;
-    match ix.entry.get_or_init(|| weld_entry(&ix.raw)) {
+    match ix.entry.get_or_init(|| weld_entry(&weld_bundle()[i])) {
         Ok(p) if p.key == ix.key && p.circuit.input_bits == ix.input_bits => Ok(p),
         Ok(_) => Err(LoadError::Shape),
         Err(e) => Err(e.clone()),
