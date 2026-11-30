@@ -33,10 +33,16 @@ order hypothesis.
 * `hemb` in `delta_round`: the `nΔ` bits of `Δ` embed injectively in `F`. Rust `from_words`
   puts bit `c` at basis element `c < 320`, which is injective; there is no Lean model of
   `E = GF(2^320)` here to prove it on.
-* `huniv` in `kos_round`: the consistency hash's family is `2^-(320 r)`-universal on nonzero
-  inputs supported below `L` (the hashed window; the openings are supported there, `hsupp`). `vole::VoleHash` is `r` inner products with independent uniform keys over `E`; for a
-  nonzero input each row is uniform (the one-coordinate argument of `batch_change_one`), not
-  formalised here.
+* `hadd`, `hsmul` and `huniv`: what the `H` of `kos_line` and `kos_round` must be. It is not
+  `vole::VoleHash` itself, which hashes bit columns, but its extension to key vectors: an opening
+  is `q : Nat → F` with `q i` the key at VOLE position `i < lhat`, and
+  `H q = sum_c VoleHash(Q_c) ⊗ basis(c)` with `Q_c` the bit column `c` of `q`. That map is
+  `F`-linear (`hadd`, `hsmul`). For `q` nonzero below `L = lhat`, some column `Q_c` is nonzero.
+  If its `x0` part is nonzero, each of the `r` rows is uniform over the keys (the
+  one-coordinate argument of `batch_change_one`); otherwise its `x1` part passes through
+  unchanged and is nonzero for every key. Neither the extension nor these facts is formalised.
+  `VoleHash` applied directly to `Nat → F` would not satisfy `huniv`: it reads `lhat / 320`
+  blocks and kills every vector supported past them.
 * The link from `kos_line`'s line (`u` in `F`) to `voleqs_sha256`'s `hcorr` (`u` a bit vector):
   it holds because each column of the verifier's keys is a bit vector reconstructed from the GGM
   leaves, whose commitments the ROM extractor reads; the PRG, the extraction and that structure

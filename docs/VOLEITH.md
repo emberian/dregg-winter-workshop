@@ -179,8 +179,11 @@ table of §2; `qromS_ok`, `faest128s_ok` and `faest128f_ok` are checked by `deci
   `Delta`). It rests on the GGM structure: each column of the keys is a bit vector
   reconstructed from the leaves, whose commitments the ROM extractor reads. The PRG, that
   extraction and that structure are not formalised.
-* `huniv`: `VoleHash`'s family is `2^-(320 r)`-universal on the hashed window. The
-  one-coordinate argument is that of `batch_change_one`; it is not written for the hash.
+* `hadd`, `hsmul`, `huniv`: the `H` of `kos_line`/`kos_round` is `VoleHash` extended to key
+  vectors, `H q = sum_c VoleHash(Q_c) ⊗ basis(c)` over the bit columns `Q_c` of `q`. That `H` is
+  `E`-linear and `2^-(320 r)`-universal on vectors nonzero below `lhat`. The argument is in the
+  `VoleQsRbr` header; the extension is not formalised. `VoleHash` applied directly to
+  `Nat → F` does not satisfy `huniv`.
 * `hemb`: `Delta`'s bits embed injectively in `F`. There is no Lean model of `E`.
 * The QROM envelope from per-round errors to a quantum adversary's success (FAEST v3 Theorem
   10.46), and the collision term of the 400-bit digests.
@@ -206,18 +209,21 @@ is `XorAndCo` + BinPcs, which is not zero-knowledge.
 
 (Times are prove / verify; the last column of the last row is peak RSS.)
 
-* **Cost of the QROM bar:** 2.76 B per committed wire at `qrom_s` (`tau = 22`), against 1.38 at
-  `faest_128s`, and about three times the prover time. Commitment dominates the time (90 of
-  104 ms on SHA-256), and grinding `2^16` adds 9 ms.
+* **Cost of the QROM bar:** `tau / 8 = 2.75` B per committed wire at `qrom_s` (the slope from 16
+  to 64 compressions), against 1.375 at `faest_128s`, and about three times the prover time. On
+  SHA-256 the commitment phase took 90 of the 104 ms, and the phase of grinding (`2^16`) and
+  openings took 9 ms (`prove_timed` in the run's output). At 64 compressions verification costs
+  about 3.9 µs per committed wire at `qrom_s` and 1.6 µs at `faest_128s`.
 * **Cost of the field and hash change at the classical level:** `faest_128s` on SHA-256 went
   from 34,783 B at `2c58630` to 36,067 B (+3.7%). The new bytes are the wider consistency hash
   and its mask, 400-bit digests and 320-bit `A~`/`B~`.
 * **Where it pays at the QROM level:** on the zkVM slice with a 32-byte payload, `qrom_s` is
   smaller than the non-hiding spine (92,849 against 108,538 B) and zero-knowledge. At 128 bytes it
   is larger (231,883 against 158,902). On SHA-256 alone the spine is smaller at every size. The
-  ZK comparison is against the hiding spine, which is about 0.9 to 1.1 MB through a `2^20`-bit
-  segment (`PASSKEY.md`). There `qrom_s`, at 2.76 B per committed wire, stays smaller up to about 3 to 4 × 10^5 committed wires.
-  That crossover is estimated from the two shapes, not measured on the same statement.
+  ZK comparison is against the hiding spine. On the passkey's binary half (`PASSKEY.md`) that is
+  1,124,490 B at 327,454 committed wires and 1,125,120 B at 465,630, both one `2^20`-bit
+  segment. `qrom_s` is smaller at the first (914,752 B) and larger at the second
+  (1,294,904 B), so the measured crossing is between those two shapes.
 * A box run with reserved cores is queued, and will replace the times.
 
 ### 5.2 The protocol as of `2c58630`
@@ -311,10 +317,13 @@ The panzk analogue is:
   designs);
 * the about 768 shared bits (the digest `e` and the key coordinates) linked by that MAC.
 
-On the VOLE side the MAC of committed bits is a linear form, so it is free. On the `F_p` side it
-costs computing a `GF(2^128)` linear combination of bits: about 64 multiplications per shared
-bit, which is cheap at 768 bits. This is designed and not built. It is owned with `passkey-zk`
-and `explore-zkvm`, and it is the next step if the passkey is to be zero-knowledge.
+On the VOLE side the MAC of committed bits is a linear form, so it is free. passkey-zk built
+that half: `prove_linked`, `verify_linked` and `link_challenge` take claims drawn after the
+witness is committed (`tests/linked.rs`), and `panzk-passkey` calls them. That link challenge is
+a fourth Fiat-Shamir round, which the three-round bounds of §2 do not count. Its error is the
+MAC link's. The `F_p` half, a binary-field linear combination of the shared bits inside the
+P-256 proof, is not built. It is owned by `passkey-zk` with `explore-zkvm`, and it is the next
+step if the passkey is to be zero-knowledge.
 
 ## 7. Open
 
@@ -368,7 +377,7 @@ statements, and the prover who holds the witnesses should prove them directly: a
 proof above the VOLEitH crossover, VOLEitH below it. Aggregation has a job only when many
 independent provers send ZK leaf proofs to an aggregator without their witnesses, and the end
 verifier must not read the `M` leaf proofs. There it competes with sending them:
-1.39 B/wire classical, 2.79 B/wire QROM, verify about 2 µs/wire. Its costs are aggregator time
+1.375 B/wire classical, 2.75 B/wire QROM, verify about 1.6 µs/wire classical and 3.9 µs/wire QROM (64 compressions). Its costs are aggregator time
 and memory, about 500 B of table per row at the measured spine, times the 60-125x blowup. The
 end verifier also stays linear in the outer circuit while the coprocessor is not uniform.
 
