@@ -173,16 +173,16 @@ def main():
                         lean=dict(primal_beta=r["primal_beta"], dual_bits=r["dual"], hybrid_bits=r["hybrid"]),
                         python=dict(primal_beta=o["primal_beta"], dual_bits=o["dual"], hybrid_bits=o["hybrid"]),
                         estimator="validation/concrete_lattice_estimator.py (GSA primal)"))
-    if args.row is None:
-        with open(os.path.join(HERE, "results", "lean_concrete_security_diff.json"), "w") as fh:
-            json.dump(dict(gap_limits=GAP, ring_gap_limits=RING_GAP, rows=out, failures=bad), fh, indent=1)
-            fh.write("\n")
     pairs = {(r["row"], r["tag"]) for r in rows}
     if args.row is None and (len(pairs) != EXPECTED_PAIRS or len(rows) != len(pairs)):
         bad.append(f"found {len(rows)} row/model statements ({len(pairs)} distinct) in the Lean files, "
                    f"expected {EXPECTED_PAIRS}")
     if not rows:
         bad.append("no row/model pair checked")
+    if args.row is None:
+        with open(os.path.join(HERE, "results", "lean_concrete_security_diff.json"), "w") as fh:
+            json.dump(dict(gap_limits=GAP, ring_gap_limits=RING_GAP, rows=out, failures=bad), fh, indent=1)
+            fh.write("\n")
     for b in bad:
         print("FAIL", b)
     print("differential:", "FAIL" if bad else "ok", f"({len(rows)} row/model pairs)")
