@@ -39,15 +39,36 @@ What `lean/PanZk/HolMeta` proves about the OpenTheory checker in
 
 - `primPat` (Check) gives the base constants (`=`, `T`, `F`, `~`, `/\`,
   `\/`, `==>`, `!`, `?`, `@`) generic types, so a model can read them as
-  Lean's connectives and choice coherently. Tooth: `selAtBool`.
+  Lean's connectives and choice coherently. Teeth: `selAtBool`,
+  `tAtArrow`, `allAtBool`.
+- `holBase` (BaseModel) reads them so; coherence is proved per shape.
 - `bool_defs.ot.art` is vendored; `BoolDefsAx.lean` holds its 13 open
-  axioms as generated Lean terms.
-- In progress: a base reading those constants standardly, and the proof
-  that the 13 axioms hold there, which would make every export of
-  `bool_defs` true with no hypothesis.
-- To shrink the vendored articles' 125 open axioms to these 13, the HOL4
-  theories that prove them must be exported (bool, relation, sum, option,
-  pair, num, quotient), and type definitions must be linkable.
+  axioms as generated Lean terms, and `BoolDefsTrue` proves each true in
+  every model reading the base standardly, hence `boolDefs_sat`.
+- `linked_bool`: when the verified link check leaves only those axioms
+  open (`baseOpenB`, a computation), every export holds in the base's model
+  with no further hypothesis. It applies to `bool_defs` alone: its 10
+  exports are true unconditionally. `panzk-art --link` exits 0 exactly then.
+- To get the vendored articles there, the HOL4 theories proving their
+  other open axioms must be exported (bool, relation, sum, option, pair,
+  num, quotient) and linked; with marker and combin after bool_defs, 198 of
+  440 open axioms are not the base's.
+- A relabeled constant is read by its definition only where it occurs at an
+  instance of the definition's type; the validator does not yet check that
+  for every occurrence (the theorem stays true; the reading is then an
+  arbitrary element).
+
+## Type definitions (open)
+
+- `checkText_tdModel` still assumes each type definition's predicate is
+  inhabited at every instance (`TdefInh`). The article proves it, by the
+  theorem it gives `defineTypeOp`, but the recorded `DefTag.tdef` drops the
+  witness. Carrying it needs the witness's derivation from the definitions
+  made before this one; definitions after it may depend on it, so the
+  invariant needs a creation order on definitions (an index in the tag),
+  kept through every rule that merges definition lists, and the semantic
+  proof is an induction on that order. Not started.
+- The linker refuses exports that record a type definition.
 
 ## Completeness
 
