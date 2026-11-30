@@ -115,7 +115,7 @@ The standalone hardware repository contains the silicon and FPGA designs and the
 | `qsag-agg`, `qsag-accel`, `qsag-asm` | Hem / `HemQuintic128` / `zk-Hem v2` / `QSAGIVC1` / `QSAGIVC2`, RX 6750 XT Vulkan measurements, SIMD and ISA-level assembly evidence |
 | `qsag-hd`, `qsag-addr`, `qsag-policy`, `qsag-cred`, `qsag-migrate` | Wallet, capability, credential, and 19-kind migration crates |
 | `qsag-cli` | CLI (`qsag`) and runnable examples |
-| `lean/`, `aeneas/`, `validation/` | Protocol proofs, MIR extractions, six-kernel replay and differential validation |
+| `lean/`, `aeneas/`, `validation/`, `fuzz/` | Protocol proofs; Aeneas extractions of Rust code; differential tests against independent upstream crates (`fips205`, `fips204`, …) and fuzz harnesses |
 
 [Cut-the-Hash](paper/cut-the-hash.typ) · [Quintic Hem](paper/quintic-hem.typ) · [Assurance boundaries](ASSURANCE.md) · [Security and constant-time proofs](docs/SECURITY_AND_CT_PROOFS.md)
 
