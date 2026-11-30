@@ -16,10 +16,18 @@
 //! only the registered root is. (An earlier version stored a `min_block_rank` integer in the record and trusted it,
 //! so a cheater could register its zero weight with an edited rank; `tooth_edited_rank_field_*` pins that.)
 //!
-//! The rank rule only excludes the shape the stacked factorization needs. It does not bound the cost of `X W`: a
-//! structured block that passes it (a permutation, a diagonal with up to 8 zeros, `I + u v^T`, a banded matrix) makes
-//! that product cheap for every miner of the weight, honest or not
-//! (`permutation_block_weight_is_admissible_and_its_product_is_a_gather`).
+//! The rank rule only excludes the shape the stacked factorization needs. By itself it does not bound the cost of
+//! `X W`: a structured block that passes it (a permutation, a diagonal with up to 8 zeros, `I + u v^T`, a banded matrix)
+//! makes that product cheap for every miner of the weight
+//! (`permutation_block_weight_is_admissible_and_its_product_is_a_gather`). So the job does not mine `W` itself but the
+//! **randomized weight** `W~_t = W_t S_t`, with `S_t = diag_j(S_{t,j})` and every `S_{t,j}` a uniform-looking element of
+//! `GL_r(GF(p_t))` hashed from the registered root, the plane and the column tile ([`randomizer_block`]). For an
+//! invertible block `W_{l,j}`, `S -> W_{l,j} S` is a bijection of `GL_r`, so `W_{l,j} S_{t,j}` is distributed exactly
+//! like `S_{t,j}` whatever the structure of `W_{l,j}` (`lean/Hfhss/WeightRandomizer.lean`): a permutation or a diagonal
+//! block yields a dense pseudorandom block, and a miner must multiply by it. A registrant cannot pick `W` to make `W S`
+//! structured, because `S` is a hash of the root that commits `W`. The verifier recomputes strip `sv` of
+//! `W_{l,j} S_{t,j}` from the opened block and requires it to be the proof's `B` strip. The useful product is recovered
+//! per plane as `C_t = (A W~_t) S_t^{-1}` ([`derandomize_product`]), before the CRT.
 //!
 //! [`RegisteredWeight`] is the registry record: the weight's dims, the tile size `r`, the plane primes and the Merkle
 //! root over the same `B` strip leaves [`Job::commit`] hashes, in the same `(t, bl, bj, sv)` order. A [`WeightOpening`]
@@ -78,6 +86,86 @@ pub fn weight_block(plane: &[u8], n: usize, r: usize, bl: usize, bj: usize) -> V
     block
 }
 
+/// Domain label of the weight randomizer stream.
+const RANDOMIZER_LABEL: &[u8] = b"dpw/weight-randomizer/v1";
+
+/// `S_{t,j}`: an `r x r` element of `GL_r(GF(p_t))`, row-major, rejection-sampled from a `TurboSHAKE256` stream keyed by the
+/// registered root, the plane index `t` and the column tile `j`.
+pub fn randomizer_block(root: &Digest, t: usize, j: usize, f: &Prime, r: usize) -> Vec<u32> {
+    for attempt in 0u32.. {
+        let mut h = crate::xof::Ts::new(crate::xof::ds::NOISE);
+        h.absorb(RANDOMIZER_LABEL).absorb(root).absorb_u32(t as u32).absorb_u32(j as u32).absorb_u32(attempt);
+        let mut st = h.reader();
+        let blk: Vec<u32> = (0..r * r).map(|_| st.next_mod(f.p)).collect();
+        if crate::field::is_invertible(&blk, r, f) {
+            return blk;
+        }
+    }
+    unreachable!()
+}
+
+/// Inverse of an invertible `r x r` matrix over `GF(p)` (Gauss-Jordan).
+pub fn inverse_mod_p(m: &[u32], r: usize, f: &Prime) -> Vec<u32> {
+    let mut a: Vec<u32> = m.iter().map(|&v| f.red(v)).collect();
+    let mut inv: Vec<u32> = (0..r * r).map(|i| (i / r == i % r) as u32).collect();
+    for col in 0..r {
+        let piv = (col..r).find(|&row| a[row * r + col] != 0).expect("singular matrix");
+        for k in 0..r {
+            a.swap(piv * r + k, col * r + k);
+            inv.swap(piv * r + k, col * r + k);
+        }
+        let pinv = f.inv(a[col * r + col]);
+        for k in 0..r {
+            a[col * r + k] = f.mul(a[col * r + k], pinv);
+            inv[col * r + k] = f.mul(inv[col * r + k], pinv);
+        }
+        for row in 0..r {
+            let c = a[row * r + col];
+            if row != col && c != 0 {
+                for k in 0..r {
+                    a[row * r + k] = f.sub(a[row * r + k], f.mul(c, a[col * r + k]));
+                    inv[row * r + k] = f.sub(inv[row * r + k], f.mul(c, inv[col * r + k]));
+                }
+            }
+        }
+    }
+    inv
+}
+
+/// `W~_t = W_t S_t` (`K x N` residues): each column tile `j` multiplied on the right by `S_{t,j}`. The job's right operand.
+pub fn randomize_plane(plane: &[u8], k: usize, n: usize, r: usize, f: &Prime, root: &Digest, t: usize) -> Vec<u8> {
+    assert_eq!(plane.len(), k * n);
+    let mut out = vec![0u8; k * n];
+    let tiles = crate::par::par_map(n / r, |j| {
+        let panel: Vec<u8> = (0..k).flat_map(|row| plane[row * n + j * r..row * n + (j + 1) * r].iter().copied()).collect();
+        crate::pouw::matmul_mod(&panel, k, &randomizer_block(root, t, j, f, r), r, r, f)
+    });
+    for (j, tile) in tiles.iter().enumerate() {
+        for row in 0..k {
+            for c in 0..r {
+                out[row * n + j * r + c] = tile[row * r + c] as u8;
+            }
+        }
+    }
+    out
+}
+
+/// `C_t = C~_t S_t^{-1}` for a mined product `C~_t = A W~_t` (`m x n` residues): the useful `A W_t mod p_t`.
+pub fn derandomize_product(c: &[u32], m: usize, n: usize, r: usize, f: &Prime, root: &Digest, t: usize) -> Vec<u32> {
+    assert_eq!(c.len(), m * n);
+    let mut out = vec![0u32; m * n];
+    let tiles = crate::par::par_map(n / r, |j| {
+        let panel: Vec<u32> = (0..m).flat_map(|row| c[row * n + j * r..row * n + (j + 1) * r].iter().copied()).collect();
+        crate::pouw::matmul_mod(&panel, m, &inverse_mod_p(&randomizer_block(root, t, j, f, r), r, f), r, r, f)
+    });
+    for (j, tile) in tiles.iter().enumerate() {
+        for row in 0..m {
+            out[row * n + j * r..row * n + (j + 1) * r].copy_from_slice(&tile[row * r..(row + 1) * r]);
+        }
+    }
+    out
+}
+
 /// The weight's `B` strip tree and its planes, kept by whoever opens blocks (the miner); the registry stores only the
 /// record.
 pub struct WeightTree {
@@ -118,16 +206,10 @@ impl WeightTree {
         Self { record, tree, planes: b_planes.to_vec() }
     }
 
-    /// The same tree from a committed job's `B` leaves (no rehashing). For a miner opening its own honest job. It is not
-    /// a registry: a record built from a job registers whatever that job's `B` is, so a verifier must take the record
-    /// from the registry, never from the prover.
-    pub fn from_job(job: &Job) -> Self {
-        let d = &job.dims;
-        let start = job.a.len() * d.strips_a_per_plane();
-        let count = job.b.len() * d.strips_b_per_plane();
-        let tree = Merkle::build(job.tree.levels[0][start..start + count].to_vec());
-        let record = RegisteredWeight { k: d.k, n: d.n, r: d.r, primes: job.primes.iter().map(|f| f.p).collect(), root: tree.root() };
-        Self { record, tree, planes: job.b.clone() }
+    /// The randomized planes `W~_t = W_t S_t` a job built on this weight must commit as its `B`.
+    pub fn randomized_planes(&self, primes: &[Prime]) -> Vec<Vec<u8>> {
+        let w = &self.record;
+        (0..primes.len()).map(|t| randomize_plane(&self.planes[t], w.k, w.n, w.r, &primes[t], &w.root, t)).collect()
     }
 
     /// Smallest rank of a block `W_{l,j}` modulo any plane prime: what a registrar checks before registering (every block
@@ -154,8 +236,9 @@ impl WeightTree {
 }
 
 /// [`verify_winning_tile`], and: the job's dims and primes are the record's; every strip of the opened block `W_{l,j}`
-/// of plane `t` opens against the registered root; the proof's `B` strip is strip `sv` of that block; and the block's
-/// rank modulo `p_t`, computed here from the opened bytes, is at least `r - RANK_SLACK`.
+/// of plane `t` opens against the registered root; the block's rank modulo `p_t`, computed here from the opened bytes,
+/// is at least `r - RANK_SLACK`; and the proof's `B` strip is strip `sv` of the randomized block `W_{l,j} S_{t,j}`,
+/// computed here from the opened block and [`randomizer_block`].
 #[allow(clippy::too_many_arguments)]
 pub fn verify_winning_tile_registered(
     h: &Header, d: &Dims, primes: &[Prime], pf: &WinningTileProof, dm: DigestMode, target: u64,
@@ -169,7 +252,7 @@ pub fn verify_winning_tile_registered(
     }
     let (t, l, j, sv) = (pf.t as usize, pf.l as usize, pf.j as usize, pf.sv as usize);
     let (r, subs, f) = (w.r, w.r / SUB_R, primes[t]);
-    if opening.strips.len() != subs || opening.paths.len() != subs || opening.strips[sv] != pf.b_strip {
+    if opening.strips.len() != subs || opening.paths.len() != subs {
         return false;
     }
     for (s, (strip, path)) in opening.strips.iter().zip(&opening.paths).enumerate() {
@@ -186,7 +269,21 @@ pub fn verify_winning_tile_registered(
             block[row * r + s * SUB_R..row * r + (s + 1) * SUB_R].copy_from_slice(&strip[row * SUB_R..(row + 1) * SUB_R]);
         }
     }
-    rank_mod_p(&block, r, &f) >= r - RANK_SLACK
+    if rank_mod_p(&block, r, &f) < r - RANK_SLACK {
+        return false;
+    }
+    // Strip sv of W_{l,j} S_{t,j}: the r x 16 product of the block with columns sv*16 .. of S_{t,j}.
+    let s_blk = randomizer_block(&w.root, t, j, &f, r);
+    for row in 0..r {
+        for v in 0..SUB_R {
+            let c = sv * SUB_R + v;
+            let acc = (0..r).fold(0u64, |acc, kk| (acc + block[row * r + kk] as u64 * s_blk[kk * r + c] as u64) % f.p as u64);
+            if acc as u8 != pf.b_strip[row * SUB_R + v] {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -259,7 +356,7 @@ mod tests {
             assert_eq!(rank_mod_p(&weight_block(&w, n, r, 0, 0), r, &primes[0]), r - deficit);
             assert_eq!(rank_mod_p(&weight_block(&w, n, r, 0, 1), r, &primes[0]), r);
             let wtree = WeightTree::commit(k, n, r, &primes, std::slice::from_ref(&w));
-            let job = Job::commit(d, primes.clone(), a.clone(), vec![w]);
+            let job = Job::commit(d, primes.clone(), a.clone(), wtree.randomized_planes(&primes));
             let h = Header { sigma: [3; 32], eta: 1, root: job.root() };
             for (bj, want_here) in [(0usize, want), (1usize, true)] {
                 let pf = prove_winning_tile(&job, &h, 0, 0, 0, bj, 0, 1);
@@ -280,7 +377,7 @@ mod tests {
         let a = vec![(0..d.m * d.k).map(|_| rnd()).collect::<Vec<u8>>()];
         let w = vec![(0..d.k * d.n).map(|_| rnd()).collect::<Vec<u8>>()];
         let wtree = WeightTree::commit(d.k, d.n, d.r, &primes, &w);
-        let job = Job::commit(d, primes.clone(), a, w);
+        let job = Job::commit(d, primes.clone(), a, wtree.randomized_planes(&primes));
         let h = Header { sigma: [4; 32], eta: 1, root: job.root() };
         let pf = prove_winning_tile(&job, &h, 0, 0, 1, 1, 1, 0);
         let v = |o: &WeightOpening| verify_winning_tile_registered(&h, &d, &primes, &pf, DigestMode::TurboShake256, u64::MAX, &wtree.record, o);
@@ -328,6 +425,64 @@ mod tests {
         }
     }
 
+    /// #tooth for the randomizer. A permutation weight mined as itself (`B = W`) lets every miner replace `X W` by a column
+    /// gather. That proof passes the root-only verifier and the pre-randomizer check (strip of `W`, rank of the opened
+    /// block), and the current verifier rejects it. The same weight mined as `W~ = W S` passes, and its blocks are dense:
+    /// no gather computes them.
+    #[test]
+    fn tooth_gather_miner_on_raw_permutation_weight_rejected_randomized_accepted() {
+        let d = Dims { m: 32, k: 64, n: 64, r: 32 };
+        let primes = crate::primes18()[..1].to_vec();
+        let f = primes[0];
+        let perm = |b: usize, c: usize| (c * 5 + 3 * b + 1) % d.r;
+        let mut w = vec![0u8; d.k * d.n];
+        for bl in 0..2 {
+            for bj in 0..2 {
+                for c in 0..d.r {
+                    w[(bl * d.r + perm(bl * 2 + bj, c)) * d.n + bj * d.r + c] = 1;
+                }
+            }
+        }
+        let wtree = WeightTree::commit(d.k, d.n, d.r, &primes, std::slice::from_ref(&w));
+        let mut rnd = lcg(0x77, f.p);
+        let a = vec![(0..d.m * d.k).map(|_| rnd()).collect::<Vec<u8>>()];
+        let raw = Job::commit(d, primes.clone(), a.clone(), vec![w.clone()]);
+        let hr = Header { sigma: [8; 32], eta: 1, root: raw.root() };
+        let pr = prove_winning_tile(&raw, &hr, 0, 0, 1, 0, 0, 1);
+        let or = wtree.open(&pr);
+        assert!(verify_winning_tile(&hr, &d, &primes, &pr, DigestMode::TurboShake256, u64::MAX));
+        assert_eq!(or.strips[1], pr.b_strip, "pre-randomizer check: the B strip is a strip of the registered W");
+        assert!(!verify_winning_tile_registered(&hr, &d, &primes, &pr, DigestMode::TurboShake256, u64::MAX, &wtree.record, &or));
+        let wt = wtree.randomized_planes(&primes);
+        let job = Job::commit(d, primes.clone(), a, wt.clone());
+        let h = Header { sigma: [8; 32], eta: 1, root: job.root() };
+        let pf = prove_winning_tile(&job, &h, 0, 0, 1, 0, 0, 1);
+        assert!(verify_winning_tile_registered(&h, &d, &primes, &pf, DigestMode::TurboShake256, u64::MAX, &wtree.record, &wtree.open(&pf)));
+        let nnz = weight_block(&wt[0], d.n, d.r, 1, 0).iter().filter(|&&v| v != 0).count();
+        assert!(nnz >= d.r * d.r * 9 / 10, "randomized permutation block has {nnz} nonzeros of {}", d.r * d.r);
+    }
+
+    /// `derandomize_product` undoes the randomizer: `(A W~) S^{-1} = A W mod p` on every plane, and `inverse_mod_p`
+    /// inverts `S_{t,j}`.
+    #[test]
+    fn randomizer_round_trip() {
+        let (m, k, n, r) = (32usize, 64usize, 64usize, 32usize);
+        let primes = crate::primes18()[..2].to_vec();
+        let mut rnd = lcg(0x55, 157);
+        let w: Vec<Vec<u8>> = primes.iter().map(|_| (0..k * n).map(|_| rnd()).collect()).collect();
+        let a: Vec<u8> = (0..m * k).map(|_| rnd()).collect();
+        let wtree = WeightTree::commit(k, n, r, &primes, &w);
+        for (t, f) in primes.iter().enumerate() {
+            let s = randomizer_block(&wtree.record.root, t, 1, f, r);
+            let si = inverse_mod_p(&s, r, f);
+            let id = crate::pouw::matmul_mod(&s, r, &si, r, r, f);
+            assert!(id.iter().enumerate().all(|(i, &v)| v == (i / r == i % r) as u32));
+            let wt = randomize_plane(&w[t], k, n, r, f, &wtree.record.root, t);
+            let c_t = crate::pouw::matmul_mod(&a, m, &wt, k, n, f);
+            assert_eq!(derandomize_product(&c_t, m, n, r, f, &wtree.record.root, t), crate::pouw::matmul_mod(&a, m, &w[t], k, n, f));
+        }
+    }
+
     /// `rank_mod_p` against hand-built ranks: identity, a zero block, a rank-1 outer product, two equal rows, and an
     /// unreduced entry.
     #[test]
@@ -355,7 +510,7 @@ mod tests {
         let wtree = WeightTree::commit(d.k, d.n, d.r, &primes, &id);
         assert_eq!(wtree.min_block_rank(&primes), 0);
         let mut rnd = lcg(5, primes[0].p);
-        let job = Job::commit(d, primes.clone(), vec![(0..d.m * d.k).map(|_| rnd()).collect()], id);
+        let job = Job::commit(d, primes.clone(), vec![(0..d.m * d.k).map(|_| rnd()).collect()], wtree.randomized_planes(&primes));
         let h = Header { sigma: [6; 32], eta: 1, root: job.root() };
         let off = prove_winning_tile(&job, &h, 0, 0, 0, 1, 0, 0);
         let diag = prove_winning_tile(&job, &h, 0, 0, 1, 1, 0, 0);
