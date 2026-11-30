@@ -1,6 +1,6 @@
 //! Proofs end to end. Each proof costs about as much as one P-256 verification on the spine
-//! (seconds to tens of seconds of a build box), so this binary runs on a build box, not on a
-//! laptop: `cargo test --release -p aikwua-telemetry --test prove`.
+//! (seconds to tens of seconds of a build box), so every test here is `#[ignore]`d and runs on a
+//! build box: `cargo test --release -p aikwua-telemetry --test prove -- --ignored`.
 
 mod common;
 
@@ -30,6 +30,7 @@ fn refused_at(sys: &System, stmt: &aikwua_telemetry::system::Statement, run: &ai
 }
 
 #[test]
+#[ignore = "proves: run on a build box with --ignored"]
 fn honest_batch_proves_and_verifies() {
     let meter = Meter::new(7, 1);
     let samples = compliant(&mut Rng(11), N);
@@ -45,6 +46,7 @@ fn honest_batch_proves_and_verifies() {
 /// a proof of its table is refused by the envelope automaton, and accepted by a verifier that
 /// skips that one check, so the automaton is what refuses it.
 #[test]
+#[ignore = "proves: run on a build box with --ignored"]
 fn batch_with_a_long_high_run_is_refused_by_the_envelope_check() {
     let meter = Meter::new(7, 1);
     let mut samples = compliant(&mut Rng(12), N);
@@ -69,6 +71,7 @@ fn batch_with_a_long_high_run_is_refused_by_the_envelope_check() {
 
 /// The same, for one sample's power above the cap.
 #[test]
+#[ignore = "proves: run on a build box with --ignored"]
 fn batch_over_the_power_cap_is_refused_by_the_envelope_check() {
     let meter = Meter::new(7, 1);
     let mut samples = compliant(&mut Rng(13), N);
@@ -85,6 +88,7 @@ fn batch_over_the_power_cap_is_refused_by_the_envelope_check() {
 /// The meter signed batch `a`; the prover proves about batch `b` with `a`'s signature (the
 /// digest on the table is `a`'s, so the ECDSA check passes and SHA-256 of `b` disagrees).
 #[test]
+#[ignore = "proves: run on a build box with --ignored"]
 fn signature_over_another_batch_is_refused_by_the_wiring() {
     let meter = Meter::new(7, 1);
     let a = compliant(&mut Rng(14), N);
@@ -102,6 +106,7 @@ fn signature_over_another_batch_is_refused_by_the_wiring() {
 
 /// A valid proof for epoch 45, presented for epoch 46.
 #[test]
+#[ignore = "proves: run on a build box with --ignored"]
 fn proof_for_another_epoch_is_refused() {
     let meter = Meter::new(7, 1);
     let samples = compliant(&mut Rng(16), N);
@@ -113,6 +118,7 @@ fn proof_for_another_epoch_is_refused() {
 /// A batch another meter signed, proved with that meter's (valid) ECDSA assignment, presented
 /// under this meter's key.
 #[test]
+#[ignore = "proves: run on a build box with --ignored"]
 fn another_meters_signature_is_refused_by_the_wiring() {
     let ours = Meter::new(7, 1);
     let theirs = Meter::new(7, 2);

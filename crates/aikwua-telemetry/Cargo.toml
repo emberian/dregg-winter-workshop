@@ -7,7 +7,9 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-# The revision of dsig-v2 that panzk-passkey pins; the two must agree.
+# The revision of dsig-v2 that panzk-passkey pins; the two must agree. The Lean package pins a
+# descendant (lean/lakefile.toml); scripts/dsig_pin_drift.py checks that no file the Lean side
+# imports differs between the two.
 dsig-binfield = { git = "https://github.com/emberian/dsig-v2", rev = "a7c2f0193b74c582668703c8964d32032b329e91" }
 dsig-field = { git = "https://github.com/emberian/dsig-v2", rev = "a7c2f0193b74c582668703c8964d32032b329e91" }
 dsig-piop = { git = "https://github.com/emberian/dsig-v2", rev = "a7c2f0193b74c582668703c8964d32032b329e91" }

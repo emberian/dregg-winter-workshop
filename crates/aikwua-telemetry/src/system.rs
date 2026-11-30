@@ -29,7 +29,7 @@
 use dsig_binfield::{BinTarget, BinTranscript};
 use dsig_field::rng::XofRng;
 use dsig_piop::Witness;
-use dsig_realcrypto::p256_ecdsa::U256;
+use dsig_realcrypto::p256_ecdsa::{PublicKey, U256};
 use dsig_realcrypto::p256_ecdsa_circuit::Assignment;
 use dsig_realcrypto::sha256::{CompressionTrace, sha256};
 use dsig_spine::piop::PiopSpineProof;
@@ -86,8 +86,9 @@ pub struct SignedBatch {
     pub s: [u8; 32],
 }
 
-/// What a verifier checks. [`System::checks`] is the real set; tests weaken one part to show the
-/// part is what refuses a forgery.
+/// What a verifier checks. [`System::checks`] is the real set and [`System::verify`] uses it.
+/// The fields are public so that tests can drop one check and show that it is the one refusing a
+/// forgery; a verifier built from anything but [`System::checks`] does not verify the relation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Checks {
     pub wiring: Wiring,
@@ -222,9 +223,15 @@ impl System {
         self.dfa.accepts(body).map_err(TelemetryError::Witness)
     }
 
+    /// The sample count is the system's, and the key is a point of P-256. The ECDSA descriptor
+    /// checks the key on the curve too (its `key` table); refusing an invalid key here keeps a
+    /// malformed statement from reaching the provers at all.
     fn check_statement(&self, stmt: &Statement) -> Result<(), TelemetryError> {
         if stmt.samples != self.samples {
             return Err(TelemetryError::Statement(format!("the statement has {} samples, the system {}", stmt.samples, self.samples)));
+        }
+        if PublicKey::from_affine(U256::from_be_bytes(&stmt.qx), U256::from_be_bytes(&stmt.qy)).is_none() {
+            return Err(TelemetryError::Statement("the meter key is not a point of P-256".into()));
         }
         Ok(())
     }
@@ -329,6 +336,8 @@ impl System {
     /// error or a proof that the verifier with the same `checks` rejects.
     pub fn prove_table(&self, stmt: &Statement, run: &Run, words: Vec<u64>, checks: &Checks, seed: [u8; 32]) -> Result<(TelemetryProof, Timings), TelemetryError> {
         let fail = TelemetryError::Prove;
+        let p256_witness: Witness<'static> = EcdsaCo::witness(&run.p256);
+        let env_witness = self.dfa.witness(&run.body).map_err(fail)?;
         let mut times = Timings::default();
         let mut clock = std::time::Instant::now();
         let mut lap = |slot: &mut std::time::Duration| {
@@ -337,8 +346,6 @@ impl System {
         };
         let mut rng = XofRng::from_seed(seed);
         let mut t = BinTranscript::new(PROTOCOL);
-        let p256_witness: Witness<'static> = EcdsaCo::witness(&run.p256);
-        let env_witness = self.dfa.witness(&run.body).map_err(fail)?;
         let mut p = SpineProver::commit(self.layout.clone(), words, TARGET, &statement_bytes(stmt), &mut t).map_err(|e| fail(format!("{e:?}")))?;
         lap(&mut times.commit);
         let sha = self.sha.prove(&mut p, &run.sha, &mut rng, &mut t).map_err(|e| fail(format!("sha: {e}")))?;
