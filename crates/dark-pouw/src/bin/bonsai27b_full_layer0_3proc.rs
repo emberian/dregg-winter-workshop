@@ -15,9 +15,10 @@
 //! - Mode B: as Mode A, but `out_proj` is outsourced to a fourth OS process (miner) as a `Q5` Matrix-LWE
 //!   `Dark-PoUW` job ([`modeb`]).
 //!
-//! Usage: `bonsai27b_full_layer0_3proc [--mode a|b|both] [--threads N] [--t N] [--trace] [--dealer-free] [--trunc-dual] [--json PATH]`
+//! Usage: `bonsai27b_full_layer0_3proc [--mode a|b|both] [--threads N] [--t N] [--trace] [--dealer-free] [--trunc-dual] [--spline-dual] [--json PATH]`
 //! (`--dealer-free`: spline masks and `DPF` keys from `dark_nonlin::dpf_dkg3`, see `bonsai27b_full_layer0_3proc/dealerfree.rs`;
-//! `--trunc-dual`: the old two-dealer truncation with its carry check instead of the bit-dealt one, see `vgates.rs`)
+//! `--trunc-dual`: the old two-dealer truncation with its carry check instead of the bit-dealt one; `--spline-dual`: the
+//! old two-dealer spline with its tolerance check instead of the bit-dealt one, see `vgates.rs`)
 //! `bonsai27b_full_layer0_3proc --suite [--t N] [--json PATH]` runs the malicious-custodian suite: one OS-process
 //! run per deviation class with the real checks, and one with the checks it targets disabled.
 //! Model directory: `$BONSAI27B_DIR`, else `$HOME/hfhss/models/Ternary-Bonsai-2.5-27B`.
@@ -98,6 +99,10 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     }
     p.dealer_free = args.iter().any(|a| a == "--dealer-free");
     p.trunc_dual = args.iter().any(|a| a == "--trunc-dual");
+    p.spline_dual = args.iter().any(|a| a == "--spline-dual");
+    if !p.spline_dual && !p.dealer_free && p.tamper.as_deref() == Some("spline_dealer") {
+        return Err("--tamper spline_dealer targets the old two-dealer spline: add --spline-dual".into());
+    }
     // These deviations exist only in the old construction; under the default they could never fire.
     if !p.trunc_dual && matches!(p.tamper.as_deref(), Some("trunc_dealer" | "bias_and_hide" | "cube_tuple" | "floor_bias")) {
         return Err(format!("--tamper {} targets the old two-dealer truncation: add --trunc-dual", p.tamper.as_deref().unwrap()));
@@ -108,6 +113,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
             "sacrifice" => p.checks.sacrifice = false,
             "dual" => p.checks.dual = false,
             "bits" => p.checks.bits = false,
+            "bind" => p.checks.bind = false,
             "range" => p.checks.range = false,
             "digest" => p.checks.digest_labels = false,
             "freivalds" => p.checks.freivalds = false,
@@ -188,7 +194,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     let mbj = mb.as_ref().map(|m| format!(",\"mode_b\":{{\"hint_bytes\":{},\"fingerprint_bytes\":{},\"offline_ms\":{:.1},\"fb\":{},\"delta_bits\":{},\"fail_log2\":{:.1}}}", m.hint_bytes, m.fingerprint_bytes, m.offline_ms, m.fb, m.plan.jr.delta_bits, m.plan.fail_log2)).unwrap_or_default();
     let json = format!(
         "{{\"id\":{id},\"threads\":{threads},\"offline_ms\":{offline_ms:.1},\"online_ms\":{online_ms:.1},\"spline_gates_as_any_role\":{},\"spline_gates_dual_checked\":{},\
-\"mac_checked_openings\":{},\"sacrifice_residuals\":{},\"reauthenticated_elements\":{},\"tamper\":{:?},\"tamper_fired\":{},\"dealer_free\":{},\"trunc\":\"{}\",\"bit_checked_elements\":{},\"preprocess_ms\":{preprocess_ms:.1},\"dkg_ms\":{:.1},\
+\"mac_checked_openings\":{},\"sacrifice_residuals\":{},\"reauthenticated_elements\":{},\"tamper\":{:?},\"tamper_fired\":{},\"dealer_free\":{},\"trunc\":\"{}\",\"bit_checked_elements\":{},\"spline\":\"{}\",\"spline_bound_elements\":{},\"preprocess_ms\":{preprocess_ms:.1},\"dkg_ms\":{:.1},\
 \"aes_backend\":\"{:?}\",\"peer_bytes\":[{}],\"client_bytes\":{{\"sent\":{},\"recv\":{}}},\"stages\":{{{}}}{mbj}}}",
         p.spline_gates,
         p.one_hot_gates,
@@ -200,6 +206,8 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
         p.dealer_free,
         if p.trunc_dual { "dual" } else { "bits" },
         p.bit_checked,
+        if p.spline_dual || p.dealer_free { "dual" } else { "bits" },
+        p.spline_bound,
         p.dkg_ms,
         p.ggm.backend(),
         peer.iter().map(|(s, r)| format!("{{\"sent\":{s},\"recv\":{r}}}")).collect::<Vec<_>>().join(","),
@@ -270,6 +278,8 @@ struct RunCfg {
     weaken: Option<String>,
     /// Old truncation construction (two dealers and a carry check; `--trunc-dual`).
     trunc_dual: bool,
+    /// Old spline construction (two dealers and a tolerance check; `--spline-dual`).
+    spline_dual: bool,
 }
 
 /// Client-side output check: `Delta_i` must agree between its two holders, and `sum_p m_p = Delta sum_p y_p`.
@@ -337,6 +347,9 @@ fn run_mode(mode: &str, threads: usize, trace: bool, x0: &[f32], t: usize, r: &R
         }
         if cfg.trunc_dual {
             c.arg("--trunc-dual");
+        }
+        if cfg.spline_dual {
+            c.arg("--spline-dual");
         }
         if let Some((class, who)) = &cfg.tamper {
             // `who == 3`: every custodian carries the class; for a once-per-run step only that call's dealer acts on it.
@@ -499,7 +512,7 @@ fn suite_main(args: &[String], threads: usize, x0: &[f32], r: &RefOut, t: usize)
     let noise = max_abs_diff(&h1.y, &h2.y);
     println!("suite: honest run-to-run max|dy| = {noise:.3e}");
     // (class, deviating custodian, check disabled in the weakened run, what the deviation is)
-    let caught: [(&str, usize, &str, &str); 22] = [
+    let caught: [(&str, usize, &str, &str); 27] = [
         ("input_auth", 1, "mac", "wrong masked share in the authentication of the input mask rho"),
         ("input_rho", 1, "mac", "custodian reports a wrong share of the input mask rho to the client (shifts the input)"),
         ("linear", 1, "mac", "error added to the custodian's own share of qkv after the local projection"),
@@ -519,7 +532,12 @@ fn suite_main(args: &[String], threads: usize, x0: &[f32], r: &RefOut, t: usize)
         ("bias_and_hide", 0, "mac", "old construction (--trunc-dual): first truncation dealer biases its floors by 2, then as lead evaluator of the carry check shifts its share of e by 2 so the cube residual vanishes"),
         ("cube_tuple", 1, "dual", "old construction (--trunc-dual): carry-check tuple dealer deals alpha^2 + delta (consistent MAC)"),
         ("spline_open", 1, "mac", "wrong share of z = t + u in a spline opening"),
-        ("spline_dealer", 1, "dual", "spline dealer adds 2^20 to the payload's constant term (consistent MAC half)"),
+        ("spline_dealer", 1, "dual", "old spline (--spline-dual): spline dealer adds 2^20 to the payload's constant term (consistent MAC half)"),
+        ("spline_point", 1, "bind", "bit-dealt spline: dealer's key point one bucket off, payload and MAC half consistent with it"),
+        ("spline_payload", 1, "bind", "bit-dealt spline: dealer's payload beta_1 = r_low + 1 (consistent MAC half)"),
+        ("spline_mac", 1, "bind,mac", "bit-dealt spline: dealer adds 1 to the MAC half of the payload's constant term (value half honest)"),
+        ("spline_blend", 1, "bind,mac", "bit-dealt spline: dealer blends two adjacent slots of the key's unit component (unit sum kept)"),
+        ("spline_nonbit", 1, "bits", "bit-dealt spline: dealer deals the non-bits b_F - 2, b_0 + 2^(F+1) and a key for that r_top, r_low (u unchanged)"),
         ("spline_eval", 1, "mac", "evaluator adds an error to its spline output share"),
         ("output", 1, "mac", "wrong output share sent to the client"),
     ];
@@ -546,6 +564,7 @@ fn suite_main(args: &[String], threads: usize, x0: &[f32], r: &RefOut, t: usize)
     let fired = |m: &ModeResult| m.custodians.iter().any(|c| c.contains("\"tamper_fired\":true"));
     // Classes that target the old two-dealer truncation run under it; every other class runs under the default.
     let dual_only = |class: &str| matches!(class, "trunc_dealer" | "bias_and_hide" | "cube_tuple");
+    let spline_dual_only = |class: &str| class == "spline_dealer";
     let mut rows = Vec::new();
     let mut all_ok = true;
     let mode_b: [(&str, usize, &str, &str); 3] = [
@@ -569,12 +588,12 @@ fn suite_main(args: &[String], threads: usize, x0: &[f32], r: &RefOut, t: usize)
         let cands: Vec<usize> = if pref == 3 { vec![3] } else { vec![pref, (pref + 1) % 3, (pref + 2) % 3] };
         for cand in cands {
             who = cand;
-            weak = run_mode(mode, threads, false, x0, t, r, 10, &RunCfg { tamper: Some((class.into(), cand)), weaken: Some(weaken.into()), trunc_dual: dual_only(class), ..Default::default() });
+            weak = run_mode(mode, threads, false, x0, t, r, 10, &RunCfg { tamper: Some((class.into(), cand)), weaken: Some(weaken.into()), trunc_dual: dual_only(class), spline_dual: spline_dual_only(class), ..Default::default() });
             if matches!(&weak, Ok(w) if fired(w)) {
                 break;
             }
         }
-        let strong = run_mode(mode, threads, false, x0, t, r, 10, &RunCfg { tamper: Some((class.into(), who)), trunc_dual: dual_only(class), ..Default::default() });
+        let strong = run_mode(mode, threads, false, x0, t, r, 10, &RunCfg { tamper: Some((class.into(), who)), trunc_dual: dual_only(class), spline_dual: spline_dual_only(class), ..Default::default() });
         let rejected = strong.is_err();
         let (weak_ok, weak_fired, diff) = match &weak {
             Ok(w) => (true, fired(w), max_abs_diff(&w.y, &h1.y)),
@@ -589,7 +608,7 @@ fn suite_main(args: &[String], threads: usize, x0: &[f32], r: &RefOut, t: usize)
         println!("suite: {class:>12} (custodian {who}): real checker {}, weakened (-{weaken}) {}, max|dy| {diff:.3e} -> {}", if rejected { "REJECTS" } else { "ACCEPTS" }, if weak_ok { "accepts" } else { "rejects" }, if tooth { "tooth" } else { "FAIL" });
         rows.push(format!(
             "{{\"mode\":\"{mode}\",\"class\":\"{class}\",\"truncation\":\"{}\",\"custodian\":{who},\"deviation\":\"{what}\",\"real_checker\":\"{}\",\"real_outcome\":{:?},\"weakened_check_disabled\":\"{weaken}\",\"weakened_accepts\":{weak_ok},\"weakened_tamper_fired\":{weak_fired},\"weakened_max_abs_dy\":{},\"weakened_dy_above_honest_noise\":{},\"tooth\":{tooth}}}",
-            if dual_only(class) { "dual" } else { "bits" },
+            match (dual_only(class), spline_dual_only(class)) { (true, _) => "dual", (_, true) => "bits; spline dual", _ => "bits; spline bits" },
             if rejected { "rejects" } else { "accepts" },
             why,
             if diff.is_finite() { format!("{diff:.4e}") } else { "null".into() },
@@ -700,6 +719,7 @@ fn client_main(args: &[String]) -> Result<(), String> {
     let trace = args.iter().any(|a| a == "--trace");
     let dealer_free = args.iter().any(|a| a == "--dealer-free");
     let trunc_dual = args.iter().any(|a| a == "--trunc-dual");
+    let spline_dual = args.iter().any(|a| a == "--spline-dual");
     let json_path = arg(args, "--json").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../validation/results/bonsai27b_full_layer0_3proc.json"));
     let dir = model_dir();
     dark_pouw::par::set_num_threads(threads.max(4));
@@ -754,10 +774,10 @@ fn client_main(args: &[String]) -> Result<(), String> {
         println!("== mode {mode}: spawning {} processes", if mode == "b" { 4 } else { 3 });
         // `--deviate CLASS:CUSTODIAN[:WEAKEN]` runs one malicious-custodian configuration instead of the honest one.
         let cfg = match arg(args, "--deviate") {
-            None => RunCfg { dealer_free, trunc_dual, input_scale: arg(args, "--input-scale").map(|v| v.parse().unwrap()).unwrap_or(0.0), weaken: arg(args, "--weaken"), ..Default::default() },
+            None => RunCfg { dealer_free, trunc_dual, spline_dual, input_scale: arg(args, "--input-scale").map(|v| v.parse().unwrap()).unwrap_or(0.0), weaken: arg(args, "--weaken"), ..Default::default() },
             Some(sp) => {
                 let f: Vec<&str> = sp.split(':').collect();
-                RunCfg { tamper: Some((f[0].into(), f[1].parse().map_err(|_| "bad --deviate")?)), weaken: f.get(2).map(|w| w.to_string()), dealer_free, trunc_dual, ..Default::default() }
+                RunCfg { tamper: Some((f[0].into(), f[1].parse().map_err(|_| "bad --deviate")?)), weaken: f.get(2).map(|w| w.to_string()), dealer_free, trunc_dual, spline_dual, ..Default::default() }
             }
         };
         let res = run_mode(mode, threads, trace, &x0, t, &r, fb, &cfg)?;

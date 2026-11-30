@@ -19,7 +19,8 @@ the evaluators open `z = (V + u) mod p` with `V = x + 2^vb`, `p = 2^61 - 2^54 + 
    out a wrap of the output itself); an honest `w + 1 ∈ [1, d N]` gives an output in `{0, …, N}`.
 5. **Bit check** (`bit_check_residual`): the computed residual of `b² - b` from the opened `e = b - α` and a dealt
    `Q₂` in place of `α²` is `(b² - b) + (Q₂ - α²)`; for a bit it is `Q₂ - α²`, the same for `b = 0` and `b = 1`.
-6. **Mode B** (`carry_classes_bits`, `wrap_decode_window_bits`): the carry recovery still separates `c = 0` from
+6. **Spline point check** (`spline_point_check`): `(I + r_top)(I + r_top - K) = 0` iff the key point is `-r_top mod K`.
+7. **Mode B** (`carry_classes_bits`, `wrap_decode_window_bits`): the carry recovery still separates `c = 0` from
    `c = 1`, and the wrap decode still reads `w`, when a truncation's error can be `-1` on a multiple of `2^s`.
 -/
 
@@ -304,6 +305,37 @@ theorem wrap_decode_window_bits (P w e : Int) (hP0 : 0 ≤ P) (hP : P < 44238163
   have hw' : w = 0 ∨ w = 1 ∨ w = 2 := by omega
   rcases hw' with rfl | rfl | rfl <;> omega
 
+/-! ## Bit-dealt spline: the point check -/
+
+/-- **Point check of the bit-dealt spline** (`Party::spline_x`). For a one-hot key output `e_α` the linear form
+    `I = ∑ i u_i` is `α`, and `r_top ∈ [0, K)` is linear in the checked bits. `(I + r_top)(I + r_top - K) = 0` holds
+    iff `α = (K - r_top) mod K`, the point the honest dealer uses. (`α + r_top < 2K ≤ 2^25 < p`, so the field equation
+    is this integer one.) -/
+theorem spline_point_check (α r K : Int) (_hK : 0 < K) (hα0 : 0 ≤ α) (hα : α < K) (hr0 : 0 ≤ r) (hr : r < K) :
+    (α + r) * (α + r - K) = 0 ↔ α = (K - r) % K := by
+  constructor
+  · intro h
+    rcases Int.mul_eq_zero.mp h with h0 | h0
+    · have hr' : r = 0 := by omega
+      have : α = 0 := by omega
+      subst hr'; subst this; simp
+    · have hlt : K - r < K ∨ r = 0 := by omega
+      rcases hlt with hlt | hr'
+      · rw [Int.emod_eq_of_lt (by omega) hlt]; omega
+      · omega
+  · intro h
+    by_cases hr' : r = 0
+    · subst hr'; simp at h; subst h; simp
+    · rw [Int.emod_eq_of_lt (by omega) (by omega)] at h
+      have : α + r - K = 0 := by omega
+      rw [this, Int.mul_zero]
+
+/-- The point check is load-bearing: a key one bucket off (`K = 4`, `r_top = 1`, `α = 0` instead of `3`) fails it. -/
+theorem spline_point_check_tooth : (0 + 1) * (0 + 1 - 4 : Int) ≠ 0 ∧ (3 + 1) * (3 + 1 - 4 : Int) = 0 := by
+  decide
+
+#tooth_vg BitTruncation.spline_point_check
+#tooth_vg BitTruncation.spline_point_check_tooth
 #tooth_vg BitTruncation.bit_unwrap
 #tooth_vg BitTruncation.bit_floor_error
 #tooth_vg BitTruncation.bit_trunc_exact
