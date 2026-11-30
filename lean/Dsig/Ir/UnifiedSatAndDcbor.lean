@@ -113,6 +113,17 @@ structure EmitPolyGate where
   expr : EmitExpr
   deriving DecidableEq, Repr
 
+/-- A source term of a LogUp pull: the rows of `table` whose `selector` is `1` look `tuple` up. -/
+structure EmitPullSource where
+  table : String
+  selector : EmitExpr
+  tuple : List EmitExpr
+  deriving DecidableEq, Repr
+
+/-- A LogUp pull. Its source terms are `(source, selector, sourceTuple)` followed by
+`extraSources`, possibly over other tables; all of them are balanced against the one
+`multiplicity` column of `target` (`logupPullSat`). With `extraSources = []` it is a one-source
+pull; with more, one multiplicity column serves every source (a shared-multiplicity pull). -/
 structure EmitLogUpPull where
   name : String
   source : String
@@ -121,7 +132,16 @@ structure EmitLogUpPull where
   multiplicity : String
   sourceTuple : List EmitExpr
   targetTuple : List EmitExpr
+  extraSources : List EmitPullSource := []
   deriving DecidableEq, Repr
+
+/-- Every source term of a pull, the first one first. -/
+def EmitLogUpPull.sources (p : EmitLogUpPull) : List EmitPullSource :=
+  ⟨p.source, p.selector, p.sourceTuple⟩ :: p.extraSources
+
+/-- The most source terms one pull may have: with at most `2^24` rows per table, the source rows
+of a pull number at most `2^36 < p61`, so a tuple's source count never wraps. -/
+def maxPullSources : Nat := 4096
 
 structure EmitLinMemTerm where
   op : String
@@ -317,6 +337,13 @@ def validateDescriptor (d : CanonicalDescriptor) : Except String Unit := do
     unless tupleValidOn src p.sourceTuple && tupleValidOn tgt p.targetTuple do
       throw s!"logup {p.name}: invalid affine tuple"
     unless p.sourceTuple.length == p.targetTuple.length do throw s!"logup {p.name}: arity mismatch"
+    unless p.extraSources.length < maxPullSources do throw s!"logup {p.name}: too many sources"
+    for s in p.extraSources do
+      let some st := findTable d s.table | throw s!"logup {p.name}: unknown source {s.table}"
+      unless affineValidOn st s.selector && isUnitNumerator d st s.selector do
+        throw s!"logup {p.name}: selector needs booleanity gate"
+      unless tupleValidOn st s.tuple do throw s!"logup {p.name}: invalid affine tuple"
+      unless s.tuple.length == p.targetTuple.length do throw s!"logup {p.name}: arity mismatch"
   for b in d.linmemBuses do
     unless validIdent b.name do throw s!"invalid linmem name: {b.name}"
     let first :: _ := b.terms | throw s!"linmem {b.name}: empty terms"
@@ -519,13 +546,31 @@ def polyGateSat (d : CanonicalDescriptor) (pub : PublicAssign d) (w : WitnessAss
     (List.range (1 <<< t.logRows)).all fun r =>
       evalEmitExpr (evalEmitColAt pub w t r) g.expr == Fp61.ofNat 0
 
+/-- The `(selector, tuple)` entries of one source term, one per row of its table; `none` if the
+table is unknown. -/
+def pullSourceEntries (d : CanonicalDescriptor) (pub : PublicAssign d) (w : WitnessAssign d)
+    (s : EmitPullSource) : Option (List (Fp61 × List Fp61)) :=
+  (d.tables.find? (fun t => t.name == s.table)).map fun src =>
+    (List.range (1 <<< src.logRows)).map fun r =>
+      let env := evalEmitColAt pub w src r
+      (evalEmitExpr env s.selector, evalEmitTuple env s.tuple)
+
+/-- The entries of every source term, concatenated in term order; `none` if a table is unknown. -/
+def pullSourcesEntries (d : CanonicalDescriptor) (pub : PublicAssign d) (w : WitnessAssign d) :
+    List EmitPullSource → Option (List (Fp61 × List Fp61))
+  | [] => some []
+  | s :: ss =>
+    match pullSourceEntries d pub w s, pullSourcesEntries d pub w ss with
+    | some e, some es => some (e ++ es)
+    | _, _ => none
+
+/-- A LogUp pull holds when every source selector is `0` or `1` on every row of its table, and
+for every tuple the selector-weighted count over all source terms and rows equals the
+multiplicity-weighted count over the target rows. -/
 def logupPullSat (d : CanonicalDescriptor) (pub : PublicAssign d) (w : WitnessAssign d)
     (p : EmitLogUpPull) : Bool :=
-  match d.tables.find? (fun t => t.name == p.source), d.tables.find? (fun t => t.name == p.target) with
-  | some src, some tgt =>
-    let srcEntries := (List.range (1 <<< src.logRows)).map fun r =>
-      let env := evalEmitColAt pub w src r
-      (evalEmitExpr env p.selector, evalEmitTuple env p.sourceTuple)
+  match pullSourcesEntries d pub w p.sources, d.tables.find? (fun t => t.name == p.target) with
+  | some srcEntries, some tgt =>
     let tgtEntries := (List.range (1 <<< tgt.logRows)).map fun j =>
       let env := evalEmitColAt pub w tgt j
       (evalEmitExpr env (.col p.multiplicity), evalEmitTuple env p.targetTuple)
@@ -823,27 +868,57 @@ def decodePolyGate : Dcbor.Cbor → Option EmitPolyGate
     else none
   | _ => none
 
+def encodePullSource (s : EmitPullSource) : Dcbor.Cbor :=
+  .map [(kText "table", encodeStr s.table),
+        (kText "tuple", .array (encodeExprList s.tuple)),
+        (kText "selector", encodeExpr s.selector)]
+
+def decodePullSource : Dcbor.Cbor → Option EmitPullSource
+  | .map [(k1, vt), (k2, .array tup), (k3, vsel)] =>
+    if cborTextEq k1 (kText "table") && cborTextEq k2 (kText "tuple") &&
+       cborTextEq k3 (kText "selector") then
+      match decodeStr vt, decodeExprList tup, decodeExpr vsel with
+      | some t, some es, some sel => some ⟨t, sel, es⟩
+      | _, _, _ => none
+    else none
+  | _ => none
+
+/-- The `extra_sources` entry of a pull's map: absent when there are none, so a one-source pull
+encodes exactly as before the key existed. Its key sorts after every other key of the map. -/
+def encodeExtraSources : List EmitPullSource → List (Dcbor.Cbor × Dcbor.Cbor)
+  | [] => []
+  | s :: ss => [(kText "extra_sources", .array ((s :: ss).map encodePullSource))]
+
+/-- Inverse of `encodeExtraSources`; an `extra_sources` entry with an empty array is rejected
+(it is not the encoding of anything). -/
+def decodeExtraSources : List (Dcbor.Cbor × Dcbor.Cbor) → Option (List EmitPullSource)
+  | [] => some []
+  | [(k, .array (c :: cs))] =>
+    if cborTextEq k (kText "extra_sources") then mapListOpt decodePullSource (c :: cs) else none
+  | _ => none
+
 def encodeLogUpPull (p : EmitLogUpPull) : Dcbor.Cbor :=
-  .map [(kText "name", encodeStr p.name),
+  .map ([(kText "name", encodeStr p.name),
         (kText "source", encodeStr p.source),
         (kText "target", encodeStr p.target),
         (kText "selector", encodeExpr p.selector),
         (kText "multiplicity", encodeStr p.multiplicity),
         (kText "source_tuple", .array (encodeExprList p.sourceTuple)),
-        (kText "target_tuple", .array (encodeExprList p.targetTuple))]
+        (kText "target_tuple", .array (encodeExprList p.targetTuple))] ++
+    encodeExtraSources p.extraSources)
 
 def decodeLogUpPull : Dcbor.Cbor → Option EmitLogUpPull
-  | .map [(k1, vn), (k2, vs), (k3, vt), (k4, vsel), (k5, vm),
-          (k6, .array st), (k7, .array tt)] =>
+  | .map ((k1, vn) :: (k2, vs) :: (k3, vt) :: (k4, vsel) :: (k5, vm) ::
+          (k6, .array st) :: (k7, .array tt) :: rest) =>
     if cborTextEq k1 (kText "name") && cborTextEq k2 (kText "source") &&
        cborTextEq k3 (kText "target") && cborTextEq k4 (kText "selector") &&
        cborTextEq k5 (kText "multiplicity") && cborTextEq k6 (kText "source_tuple") &&
        cborTextEq k7 (kText "target_tuple") then
       match decodeStr vn, decodeStr vs, decodeStr vt, decodeExpr vsel,
-            decodeStr vm, decodeExprList st, decodeExprList tt with
-      | some n, some s, some t, some sel, some m, some sTup, some tTup =>
-        some ⟨n, s, t, sel, m, sTup, tTup⟩
-      | _, _, _, _, _, _, _ => none
+            decodeStr vm, decodeExprList st, decodeExprList tt, decodeExtraSources rest with
+      | some n, some s, some t, some sel, some m, some sTup, some tTup, some ex =>
+        some ⟨n, s, t, sel, m, sTup, tTup, ex⟩
+      | _, _, _, _, _, _, _, _ => none
     else none
   | _ => none
 
@@ -1320,10 +1395,62 @@ theorem encodePolyGate_decodePolyGate {cb : Dcbor.Cbor} {g : EmitPolyGate}
     · cases h
   · cases h
 
+theorem decodePullSource_encodePullSource (s : EmitPullSource) :
+    decodePullSource (encodePullSource s) = some s := by
+  cases s with
+  | mk t sel es =>
+    have h1 : cborTextEq (kText "table") (kText "table") = true := by decide
+    have h2 : cborTextEq (kText "tuple") (kText "tuple") = true := by decide
+    have h3 : cborTextEq (kText "selector") (kText "selector") = true := by decide
+    simp [encodePullSource, decodePullSource, h1, h2, h3,
+      decodeStr_encodeStr, decodeExpr_encodeExpr, decodeExprList_encodeExprList]
+
+theorem encodePullSource_decodePullSource {cb : Dcbor.Cbor} {s : EmitPullSource}
+    (h : decodePullSource cb = some s) : encodePullSource s = cb := by
+  unfold decodePullSource at h
+  split at h
+  · rename_i k1 vt k2 tup k3 vsel
+    split at h <;> rename_i hk
+    · simp only [Bool.and_eq_true, cborTextEq_iff_kText] at hk
+      rcases hk with ⟨⟨rfl, rfl⟩, rfl⟩
+      cases ht : decodeStr vt <;> cases htup : decodeExprList tup <;>
+        cases hsel : decodeExpr vsel <;> rw [ht, htup, hsel] at h <;> cases h
+      simp [encodePullSource, encodeStr_decodeStr ht, encodeExprList_decodeExprList _ _ htup,
+        encodeExpr_decodeExpr _ _ hsel]
+    · cases h
+  · cases h
+
+theorem decodeExtraSources_encodeExtraSources (ss : List EmitPullSource) :
+    decodeExtraSources (encodeExtraSources ss) = some ss := by
+  cases ss with
+  | nil => rfl
+  | cons s ss =>
+    have h1 : cborTextEq (kText "extra_sources") (kText "extra_sources") = true := by decide
+    simp only [encodeExtraSources, decodeExtraSources, List.map_cons, h1, ↓reduceIte]
+    rw [← List.map_cons, mapListOpt_map_id encodePullSource decodePullSource
+      decodePullSource_encodePullSource]
+
+theorem encodeExtraSources_decodeExtraSources {kvs : List (Dcbor.Cbor × Dcbor.Cbor)}
+    {ss : List EmitPullSource} (h : decodeExtraSources kvs = some ss) :
+    encodeExtraSources ss = kvs := by
+  unfold decodeExtraSources at h
+  split at h
+  · cases h; rfl
+  · rename_i k c cs
+    split at h <;> rename_i hk
+    · rw [cborTextEq_iff_kText] at hk; subst hk
+      have hm := map_eq_of_mapListOpt encodePullSource decodePullSource
+        @encodePullSource_decodePullSource h
+      cases ss with
+      | nil => cases hm
+      | cons s ss => rw [encodeExtraSources, hm]
+    · cases h
+  · cases h
+
 theorem decodeLogUpPull_encodeLogUpPull (p : EmitLogUpPull) :
     decodeLogUpPull (encodeLogUpPull p) = some p := by
   cases p with
-  | mk n s t sel m st tt =>
+  | mk n s t sel m st tt ex =>
     have h1 : cborTextEq (kText "name") (kText "name") = true := by decide
     have h2 : cborTextEq (kText "source") (kText "source") = true := by decide
     have h3 : cborTextEq (kText "target") (kText "target") = true := by decide
@@ -1332,23 +1459,26 @@ theorem decodeLogUpPull_encodeLogUpPull (p : EmitLogUpPull) :
     have h6 : cborTextEq (kText "source_tuple") (kText "source_tuple") = true := by decide
     have h7 : cborTextEq (kText "target_tuple") (kText "target_tuple") = true := by decide
     simp [encodeLogUpPull, decodeLogUpPull, h1, h2, h3, h4, h5, h6, h7,
-      decodeStr_encodeStr, decodeExpr_encodeExpr, decodeExprList_encodeExprList]
+      decodeStr_encodeStr, decodeExpr_encodeExpr, decodeExprList_encodeExprList,
+      decodeExtraSources_encodeExtraSources]
 
 theorem encodeLogUpPull_decodeLogUpPull {cb : Dcbor.Cbor} {p : EmitLogUpPull}
     (h : decodeLogUpPull cb = some p) : encodeLogUpPull p = cb := by
   unfold decodeLogUpPull at h
   split at h
-  · rename_i k1 vn k2 vs k3 vt k4 vsel k5 vm k6 st k7 tt
+  · rename_i k1 vn k2 vs k3 vt k4 vsel k5 vm k6 st k7 tt rest
     split at h <;> rename_i hk
     · simp only [Bool.and_eq_true, cborTextEq_iff_kText] at hk
       rcases hk with ⟨⟨⟨⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩
       cases hn : decodeStr vn <;> cases hs : decodeStr vs <;> cases ht : decodeStr vt <;>
         cases hsel : decodeExpr vsel <;> cases hm : decodeStr vm <;>
         cases hst : decodeExprList st <;> cases htt : decodeExprList tt <;>
-        rw [hn, hs, ht, hsel, hm, hst, htt] at h <;> cases h
+        cases hex : decodeExtraSources rest <;>
+        rw [hn, hs, ht, hsel, hm, hst, htt, hex] at h <;> cases h
       simp [encodeLogUpPull, encodeStr_decodeStr hn, encodeStr_decodeStr hs,
         encodeStr_decodeStr ht, encodeExpr_decodeExpr _ _ hsel, encodeStr_decodeStr hm,
-        encodeExprList_decodeExprList _ _ hst, encodeExprList_decodeExprList _ _ htt]
+        encodeExprList_decodeExprList _ _ hst, encodeExprList_decodeExprList _ _ htt,
+        encodeExtraSources_decodeExtraSources hex]
     · cases h
   · cases h
 

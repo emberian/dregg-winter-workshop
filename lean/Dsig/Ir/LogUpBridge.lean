@@ -178,8 +178,158 @@ theorem tupleWeightSum_bool_map {α : Type} (sel : α → Fp61) (f : α → List
         rw [Nat.add_comm _ 1, Fp61.ofNat_add_ring]
       · simp [beq_eq_false_iff_ne.mpr hx]
 
-/-- **General `Shape B` `LogUp` Soundness (`logupPullSat_sound_row`)**:
-    Whenever `logupPullSat d pub w p = true` and `1 <<< src.logRows < p61`, every active source row
+/-- A one-source pull's source entries: those of its first term. -/
+theorem pullSourcesEntries_one {d : CanonicalDescriptor} {pub : PublicAssign d} {w : WitnessAssign d}
+    {p : EmitLogUpPull} {src : EmitTable}
+    (hSrc : d.tables.find? (fun t => t.name == p.source) = some src) (hOne : p.extraSources = []) :
+    pullSourcesEntries d pub w p.sources = some ((List.range (1 <<< src.logRows)).map fun r =>
+      let env := evalEmitColAt pub w src r
+      (evalEmitExpr env p.selector, evalEmitTuple env p.sourceTuple)) := by
+  simp only [EmitLogUpPull.sources, hOne, pullSourcesEntries, pullSourceEntries, hSrc,
+    Option.map_some, List.append_nil]
+
+/-- **`logupPullSat` of a one-source pull** is the balance of its one source table against its
+target table. -/
+theorem logupPullSat_eq_one {d : CanonicalDescriptor} {pub : PublicAssign d} {w : WitnessAssign d}
+    {p : EmitLogUpPull} {src tgt : EmitTable}
+    (hSrc : d.tables.find? (fun t => t.name == p.source) = some src)
+    (hTgt : d.tables.find? (fun t => t.name == p.target) = some tgt) (hOne : p.extraSources = []) :
+    logupPullSat d pub w p =
+      (let srcEntries := (List.range (1 <<< src.logRows)).map fun r =>
+          let env := evalEmitColAt pub w src r
+          (evalEmitExpr env p.selector, evalEmitTuple env p.sourceTuple)
+       let tgtEntries := (List.range (1 <<< tgt.logRows)).map fun j =>
+          let env := evalEmitColAt pub w tgt j
+          (evalEmitExpr env (.col p.multiplicity), evalEmitTuple env p.targetTuple)
+       srcEntries.all (fun (wt, _) => wt == Fp61.ofNat 0 || wt == Fp61.ofNat 1) &&
+       (srcEntries ++ tgtEntries).all (fun (_, tup) =>
+         tupleWeightSum srcEntries tup == tupleWeightSum tgtEntries tup)) := by
+  unfold logupPullSat
+  rw [pullSourcesEntries_one hSrc hOne, hTgt]
+
+/-- The rows of a source term's table (`0` if the table is unknown). -/
+def pullSourceRowCount (d : CanonicalDescriptor) (s : EmitPullSource) : Nat :=
+  match findTable d s.table with
+  | some t => 1 <<< t.logRows
+  | none => 0
+
+/-- The source rows of a pull: the rows of every source term's table, summed. -/
+def pullSourceRows (d : CanonicalDescriptor) (p : EmitLogUpPull) : Nat :=
+  (p.sources.map (pullSourceRowCount d)).sum
+
+theorem pullSourcesEntries_length {d : CanonicalDescriptor} {pub : PublicAssign d}
+    {w : WitnessAssign d} : ∀ (ss : List EmitPullSource) {es : List (Fp61 × List Fp61)},
+    pullSourcesEntries d pub w ss = some es → es.length = (ss.map (pullSourceRowCount d)).sum
+  | [], es, h => by cases h; rfl
+  | s :: ss, es, h => by
+    simp only [pullSourcesEntries] at h
+    cases he : pullSourceEntries d pub w s <;> cases hes : pullSourcesEntries d pub w ss <;>
+      rw [he, hes] at h <;> cases h
+    rename_i e es'
+    rw [List.length_append, pullSourcesEntries_length ss hes, List.map_cons, List.sum_cons]
+    congr 1
+    unfold pullSourceEntries at he
+    unfold pullSourceRowCount findTable
+    cases ht : d.tables.find? (fun t => t.name == s.table) <;> rw [ht] at he <;> cases he
+    simp
+
+theorem pullSourcesEntries_mem {d : CanonicalDescriptor} {pub : PublicAssign d}
+    {w : WitnessAssign d} : ∀ (ss : List EmitPullSource) {es : List (Fp61 × List Fp61)},
+    pullSourcesEntries d pub w ss = some es →
+    ∀ s ∈ ss, ∀ {src : EmitTable}, findTable d s.table = some src → ∀ r < 1 <<< src.logRows,
+      (evalEmitExpr (evalEmitColAt pub w src r) s.selector,
+        evalEmitTuple (evalEmitColAt pub w src r) s.tuple) ∈ es
+  | [], _, _, _, hs, _, _, _, _ => by cases hs
+  | s :: ss, es, h, s', hs', src, hSrc, r, hr => by
+    simp only [pullSourcesEntries] at h
+    cases he : pullSourceEntries d pub w s <;> cases hes : pullSourcesEntries d pub w ss <;>
+      rw [he, hes] at h <;> cases h
+    rename_i e es'
+    rcases List.mem_cons.mp hs' with rfl | hs'
+    · apply List.mem_append_left
+      unfold pullSourceEntries at he
+      unfold findTable at hSrc
+      rw [hSrc, Option.map_some, Option.some.injEq] at he
+      rw [← he]
+      exact List.mem_map.mpr ⟨r, List.mem_range.mpr hr, rfl⟩
+    · exact List.mem_append_right _ (pullSourcesEntries_mem ss hes s' hs' hSrc r hr)
+
+/-- **Row extraction for a LogUp pull with any number of source terms
+(`logupPullSat_sound_source_row`)**: when `logupPullSat d pub w p = true` and the pull's source
+rows, summed over all its source terms, number fewer than `p61`, every row `r` of every source
+term `s` whose selector is `1` has its tuple at some target row `j` of nonzero multiplicity. -/
+theorem logupPullSat_sound_source_row {d : CanonicalDescriptor} {pub : PublicAssign d}
+    {w : WitnessAssign d} {p : EmitLogUpPull} {tgt : EmitTable}
+    (hTgt : findTable d p.target = some tgt)
+    (hRows : pullSourceRows d p < p61)
+    (hSat : logupPullSat d pub w p = true)
+    {s : EmitPullSource} (hs : s ∈ p.sources) {src : EmitTable}
+    (hSrc : findTable d s.table = some src)
+    (r : Nat) (hr : r < 1 <<< src.logRows)
+    (hActive : evalEmitExpr (evalEmitColAt pub w src r) s.selector = Fp61.ofNat 1) :
+    ∃ j < 1 <<< tgt.logRows,
+      evalEmitTuple (evalEmitColAt pub w tgt j) p.targetTuple =
+        evalEmitTuple (evalEmitColAt pub w src r) s.tuple ∧
+      evalEmitExpr (evalEmitColAt pub w tgt j) (.col p.multiplicity) ≠ Fp61.ofNat 0 := by
+  unfold logupPullSat at hSat
+  cases hE : pullSourcesEntries d pub w p.sources with
+  | none => rw [hE] at hSat; cases hSat
+  | some es =>
+  have hTgt' : d.tables.find? (fun t => t.name == p.target) = some tgt := hTgt
+  rw [hE, hTgt'] at hSat
+  dsimp only at hSat
+  simp only [Bool.and_eq_true, List.all_eq_true, beq_iff_eq] at hSat
+  let τ := evalEmitTuple (evalEmitColAt pub w src r) s.tuple
+  let multT (j : Nat) := evalEmitExpr (evalEmitColAt pub w tgt j) (.col p.multiplicity)
+  let tupT (j : Nat) := evalEmitTuple (evalEmitColAt pub w tgt j) p.targetTuple
+  let tgtEntries := (List.range (1 <<< tgt.logRows)).map fun j => (multT j, tupT j)
+  have hMemR := pullSourcesEntries_mem p.sources hE s hs hSrc r hr
+  have hBool : ∀ e ∈ es, e.1 = Fp61.ofNat 0 ∨ e.1 = Fp61.ofNat 1 := by
+    intro e he
+    obtain ⟨wt, tu⟩ := e
+    have hb := hSat.1 (wt, tu) he
+    simpa only [Bool.or_eq_true, beq_iff_eq] using hb
+  have hWeightEq : tupleWeightSum es τ = tupleWeightSum tgtEntries τ :=
+    hSat.2 _ (List.mem_append_left _ hMemR)
+  have hSrcSum := tupleWeightSum_bool_map Prod.fst Prod.snd es τ hBool
+  rw [List.map_id'' (fun _ => rfl)] at hSrcSum
+  let filt := es.filter (fun x => x.1 == Fp61.ofNat 1 && x.2 == τ)
+  have hCntPos : 1 ≤ filt.length := by
+    have hm : (evalEmitExpr (evalEmitColAt pub w src r) s.selector, τ) ∈ filt :=
+      List.mem_filter.mpr ⟨hMemR, Bool.and_eq_true_iff.mpr ⟨beq_iff_eq.mpr hActive, beq_self_eq_true _⟩⟩
+    cases hf : filt with
+    | nil => rw [hf] at hm; cases hm
+    | cons _ _ => simp
+  have hCntLt : filt.length < p61 := by
+    have hl : filt.length ≤ es.length := List.length_filter_le _ _
+    have hlen := pullSourcesEntries_length p.sources hE
+    unfold pullSourceRows at hRows
+    omega
+  have hTgtNz : tupleWeightSum tgtEntries τ ≠ Fp61.ofNat 0 := by
+    rw [← hWeightEq, hSrcSum]
+    intro hZero
+    have := fp61_ofNat_inj_lt hCntLt (by decide : 0 < p61) hZero
+    omega
+  cases hFind : (List.range (1 <<< tgt.logRows)).find?
+      (fun j => tupT j == τ && !(multT j == Fp61.ofNat 0)) with
+  | some j =>
+    have hMem := List.mem_range.mp (List.mem_of_find?_eq_some hFind)
+    have hPred := (List.find?_eq_some_iff_append.mp hFind).1
+    simp only [Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq, beq_eq_false_iff_ne] at hPred
+    exact ⟨j, hMem, hPred.1, hPred.2⟩
+  | none =>
+    exfalso
+    apply hTgtNz
+    apply tupleWeightSum_zero_of_no_match
+    intro e he hEqT
+    rcases List.mem_map.mp he with ⟨j, hj, rfl⟩
+    have hNo := List.find?_eq_none.mp hFind j hj
+    rw [Bool.and_eq_true, beq_iff_eq, Bool.not_eq_true', beq_eq_false_iff_ne] at hNo
+    exact Decidable.byContradiction fun hNe => hNo ⟨hEqT, hNe⟩
+
+/-- **General `Shape B` `LogUp` Soundness (`logupPullSat_sound_row`)**: for a one-source pull
+    (`extraSources = []`, discharged by `rfl` on a concrete pull),
+    whenever `logupPullSat d pub w p = true` and `1 <<< src.logRows < p61`, every active source row
     `r < 1 <<< src.logRows` (`selector = 1`) matches some target row `j < 1 <<< tgt.logRows` with
     nonzero multiplicity! -/
 theorem logupPullSat_sound_row {d : CanonicalDescriptor} {pub : PublicAssign d} {w : WitnessAssign d}
@@ -189,13 +339,13 @@ theorem logupPullSat_sound_row {d : CanonicalDescriptor} {pub : PublicAssign d} 
     (hSrcLt : (1 <<< src.logRows) < p61)
     (hSat : logupPullSat d pub w p = true)
     (r : Nat) (hr : r < 1 <<< src.logRows)
-    (hActive : evalEmitExpr (evalEmitColAt pub w src r) p.selector = Fp61.ofNat 1) :
+    (hActive : evalEmitExpr (evalEmitColAt pub w src r) p.selector = Fp61.ofNat 1)
+    (hOne : p.extraSources = [] := by rfl) :
     ∃ j < 1 <<< tgt.logRows,
       evalEmitTuple (evalEmitColAt pub w tgt j) p.targetTuple =
         evalEmitTuple (evalEmitColAt pub w src r) p.sourceTuple ∧
       evalEmitExpr (evalEmitColAt pub w tgt j) (.col p.multiplicity) ≠ Fp61.ofNat 0 := by
-  unfold logupPullSat at hSat
-  rw [hSrc, hTgt] at hSat
+  rw [logupPullSat_eq_one hSrc hTgt hOne] at hSat
   dsimp only at hSat
   simp only [Bool.and_eq_true, List.all_eq_true, beq_iff_eq] at hSat
   let selF (i : Nat) := evalEmitExpr (evalEmitColAt pub w src i) p.selector
@@ -269,10 +419,10 @@ theorem logupPullSat_complete_of_rawRows {d : CanonicalDescriptor} {pub : Public
       evalEmitExpr (evalEmitColAt pub w src r) p.selector = Fp61.ofNat 1)
     (hInRaw : ∀ r < 1 <<< src.logRows,
       evalEmitExpr (evalEmitColAt pub w src r) p.selector = Fp61.ofNat 1 →
-      evalEmitTuple (evalEmitColAt pub w src r) p.sourceTuple ∈ rawRows) :
+      evalEmitTuple (evalEmitColAt pub w src r) p.sourceTuple ∈ rawRows)
+    (hOne : p.extraSources = [] := by rfl) :
     logupPullSat d pub w p = true := by
-  unfold logupPullSat
-  rw [hSrc, hTgt]
+  rw [logupPullSat_eq_one hSrc hTgt hOne]
   dsimp only
   let selF (i : Nat) := evalEmitExpr (evalEmitColAt pub w src i) p.selector
   let tupS (i : Nat) := evalEmitTuple (evalEmitColAt pub w src i) p.sourceTuple

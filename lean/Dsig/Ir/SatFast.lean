@@ -129,14 +129,48 @@ theorem polyGateSatFast_eq (d : CanonicalDescriptor) (pub : PublicAssign d) (w :
   · rfl
   · simp only [Option.map_some, evalColFast_eq]
 
+def pullSourceEntriesFast {d : CanonicalDescriptor}
+    (tm : Std.HashMap String (EmitTable × Std.HashMap String EmitColumn))
+    (pub : PublicAssign d) (w : WitnessAssign d) (s : EmitPullSource) :
+    Option (List (Fp61 × List Fp61)) :=
+  tm[s.table]?.map fun (src, cs) =>
+    (List.range (1 <<< src.logRows)).map fun r =>
+      let env := evalColFast cs pub w src r
+      (evalEmitExpr env s.selector, evalEmitTuple env s.tuple)
+
+theorem pullSourceEntriesFast_eq (d : CanonicalDescriptor) (pub : PublicAssign d)
+    (w : WitnessAssign d) (s : EmitPullSource) :
+    pullSourceEntriesFast (tableMap d.tables) pub w s = pullSourceEntries d pub w s := by
+  simp only [pullSourceEntriesFast, pullSourceEntries, tableMap_get]
+  generalize d.tables.find? (fun t => t.name == s.table) = o
+  rcases o with _ | src
+  · rfl
+  · simp only [Option.map_some, evalColFast_eq]
+
+def pullSourcesEntriesFast {d : CanonicalDescriptor}
+    (tm : Std.HashMap String (EmitTable × Std.HashMap String EmitColumn))
+    (pub : PublicAssign d) (w : WitnessAssign d) :
+    List EmitPullSource → Option (List (Fp61 × List Fp61))
+  | [] => some []
+  | s :: ss =>
+    match pullSourceEntriesFast tm pub w s, pullSourcesEntriesFast tm pub w ss with
+    | some e, some es => some (e ++ es)
+    | _, _ => none
+
+theorem pullSourcesEntriesFast_eq (d : CanonicalDescriptor) (pub : PublicAssign d)
+    (w : WitnessAssign d) (ss : List EmitPullSource) :
+    pullSourcesEntriesFast (tableMap d.tables) pub w ss = pullSourcesEntries d pub w ss := by
+  induction ss with
+  | nil => rfl
+  | cons s ss ih =>
+    simp only [pullSourcesEntriesFast, pullSourcesEntries, pullSourceEntriesFast_eq, ih]
+    rfl
+
 def logupPullSatFast {d : CanonicalDescriptor}
     (tm : Std.HashMap String (EmitTable × Std.HashMap String EmitColumn))
     (pub : PublicAssign d) (w : WitnessAssign d) (p : EmitLogUpPull) : Bool :=
-  match tm[p.source]?, tm[p.target]? with
-  | some (src, cs), some (tgt, ct) =>
-    let srcEntries := (List.range (1 <<< src.logRows)).map fun r =>
-      let env := evalColFast cs pub w src r
-      (evalEmitExpr env p.selector, evalEmitTuple env p.sourceTuple)
+  match pullSourcesEntriesFast tm pub w p.sources, tm[p.target]? with
+  | some srcEntries, some (tgt, ct) =>
     let tgtEntries := (List.range (1 <<< tgt.logRows)).map fun j =>
       let env := evalColFast ct pub w tgt j
       (evalEmitExpr env (.col p.multiplicity), evalEmitTuple env p.targetTuple)
@@ -149,10 +183,10 @@ def logupPullSatFast {d : CanonicalDescriptor}
 
 theorem logupPullSatFast_eq (d : CanonicalDescriptor) (pub : PublicAssign d) (w : WitnessAssign d)
     (p : EmitLogUpPull) : logupPullSatFast (tableMap d.tables) pub w p = logupPullSat d pub w p := by
-  simp only [logupPullSatFast, logupPullSat, tableMap_get]
-  generalize d.tables.find? (fun t => t.name == p.source) = o1
+  simp only [logupPullSatFast, logupPullSat, tableMap_get, pullSourcesEntriesFast_eq]
+  generalize pullSourcesEntries d pub w p.sources = o1
   generalize d.tables.find? (fun t => t.name == p.target) = o2
-  rcases o1 with _ | src <;> rcases o2 with _ | tgt
+  rcases o1 with _ | srcEntries <;> rcases o2 with _ | tgt
   · rfl
   · rfl
   · rfl
