@@ -154,6 +154,32 @@ structure EmitKeccakCall where
   output : String × String
   deriving DecidableEq, Repr
 
+/-- The polynomial `Σ_rows weight(row) · value(row) · X^exponent(row)` over the rows of `table`.
+    `weight` and `exponent` name preprocessed columns of `table`; `value` is affine. -/
+structure EmitEvalPoly where
+  table : String
+  weight : String
+  exponent : String
+  value : EmitExpr
+  deriving DecidableEq, Repr
+
+/-- The polynomial `coeff · X^shift · F(X) · V(X)`, with `V` read from `poly` and `F` from `factor`
+    (public and preprocessed columns only; `none` is the constant `1`). -/
+structure EmitEvalTerm where
+  coeff : Nat
+  shift : Nat
+  factor : Option EmitEvalPoly
+  poly : EmitEvalPoly
+  deriving DecidableEq, Repr
+
+/-- The identity `Σ_terms coeff · X^shift · F(X) · V(X) = 0` in `Fp61[X]`. The relation is the
+    polynomial identity (`Dsig.Ir.evalCheckSat`); a verifier checks it at one random point, which
+    costs a Schwartz–Zippel error of the identity's degree over the challenge field. -/
+structure EmitEvalCheck where
+  name : String
+  terms : List EmitEvalTerm
+  deriving DecidableEq, Repr
+
 structure CanonicalDescriptor where
   tables : List EmitTable
   polyGates : List EmitPolyGate
@@ -161,6 +187,10 @@ structure CanonicalDescriptor where
   linmemBuses : List EmitLinMemBus
   beforeBounds : List EmitBeforeBound
   keccakCalls : List EmitKeccakCall
+  /-- Polynomial identities checked at a verifier challenge. They are not part of `Sat` (as
+      `keccakCalls` are not): `Dsig.Ir.SatEval` is `Sat` together with them, and
+      `validateEvalChecks` validates them. -/
+  evalChecks : List EmitEvalCheck := []
   deriving DecidableEq, Repr
 
 /-- Canonical booleanity gate `c * (1 - c)` recognized by `booleanityGateTarget`. -/
@@ -334,6 +364,61 @@ def validateDescriptor (d : CanonicalDescriptor) : Except String Unit := do
       let midLog ← checkBitCol m true
       unless midLog == inLog do throw s!"keccak {k.name}: midpoint log_rows mismatch"
   unless allUniqueStrings (d.keccakCalls.map EmitKeccakCall.name) do throw "duplicate keccak call names"
+
+mutual
+/-- The column names an expression reads. -/
+def exprCols : EmitExpr → List String
+  | .col c => [c]
+  | .const _ => []
+  | .add xs | .mul xs => exprListCols xs
+  | .sub a b => exprCols a ++ exprCols b
+  | .neg a | .pow a _ => exprCols a
+
+def exprListCols : List EmitExpr → List String
+  | [] => []
+  | e :: es => exprCols e ++ exprListCols es
+end
+
+/-- The largest value of a preprocessed column (`none` for any other kind or a missing column). -/
+def preprocessedMax (t : EmitTable) (name : String) : Option Nat :=
+  match findColumn t name with
+  | some (.preprocessedIndex _) => some ((1 <<< t.logRows) - 1)
+  | some (.preprocessedValues _ vs) => some (vs.foldr max 0)
+  | _ => none
+
+/-- Every column `e` reads is public or preprocessed. -/
+def exprPublicOn (t : EmitTable) (e : EmitExpr) : Bool :=
+  (exprCols e).all fun c => match findColumn t c with
+    | some (.pubCol _) | some (.preprocessedIndex _) | some (.preprocessedValues _ _) => true
+    | _ => false
+
+/-- The degree bound of one polynomial of an eval term: the largest exponent its rows carry. -/
+def validateEvalPoly (d : CanonicalDescriptor) (ctx : String) (p : EmitEvalPoly) (isFactor : Bool) :
+    Except String Nat := do
+  let some t := findTable d p.table | throw s!"{ctx}: unknown table {p.table}"
+  let some _ := preprocessedMax t p.weight | throw s!"{ctx}: weight must be a preprocessed column"
+  let some m := preprocessedMax t p.exponent | throw s!"{ctx}: exponent must be a preprocessed column"
+  unless affineValidOn t p.value do throw s!"{ctx}: value must be affine"
+  if isFactor && !exprPublicOn t p.value then throw s!"{ctx}: a factor reads only public and preprocessed columns"
+  pure m
+
+/-- Largest degree of an eval check `validateEvalChecks` accepts: the Schwartz–Zippel error of one
+    check at a random `Ext5` point is at most `evalDegreeMax / |Ext5|`. -/
+def evalDegreeMax : Nat := 1 <<< 24
+
+/-- The checks of `evalChecks` (`validateDescriptor` does not look at them). -/
+def validateEvalChecks (d : CanonicalDescriptor) : Except String Unit := do
+  for e in d.evalChecks do
+    unless validIdent e.name do throw s!"invalid eval check name: {e.name}"
+    unless 1 ≤ e.terms.length && e.terms.length ≤ 4096 do throw s!"eval {e.name}: 1..=4096 terms"
+    for tm in e.terms do
+      unless tm.coeff < p61 do throw s!"eval {e.name}: coefficient >= p61"
+      let dv ← validateEvalPoly d s!"eval {e.name}" tm.poly false
+      let df ← match tm.factor with
+        | none => pure 0
+        | some f => validateEvalPoly d s!"eval {e.name} factor" f true
+      unless tm.shift + df + dv ≤ evalDegreeMax do throw s!"eval {e.name}: degree above 2^24"
+  unless allUniqueStrings (d.evalChecks.map EmitEvalCheck.name) do throw "duplicate eval check names"
 
 #tooth tooth_missing_booleanity_gate_rejected :
     let unguarded : CanonicalDescriptor := {
@@ -855,15 +940,74 @@ def decodeKeccakCall : Dcbor.Cbor → Option EmitKeccakCall
     else none
   | _ => none
 
-/-- Canonical `Dcbor.Cbor` encoding of `CanonicalDescriptor` with RFC 8949 §4.2.1 pre-ordered keys. -/
+def encodeEvalPoly (ep : EmitEvalPoly) : Dcbor.Cbor :=
+  .map [(kText "table", encodeStr ep.table),
+        (kText "value", encodeExpr ep.value),
+        (kText "weight", encodeStr ep.weight),
+        (kText "exponent", encodeStr ep.exponent)]
+
+def decodeEvalPoly : Dcbor.Cbor → Option EmitEvalPoly
+  | .map [(k1, vt), (k2, vv), (k3, vw), (k4, ve)] =>
+    if cborTextEq k1 (kText "table") && cborTextEq k2 (kText "value") &&
+       cborTextEq k3 (kText "weight") && cborTextEq k4 (kText "exponent") then
+      match decodeStr vt, decodeExpr vv, decodeStr vw, decodeStr ve with
+      | some t, some v, some w, some e => some ⟨t, w, e, v⟩
+      | _, _, _, _ => none
+    else none
+  | _ => none
+
+def encodeEvalFactor : Option EmitEvalPoly → Dcbor.Cbor
+  | none => .bytes []
+  | some ep => encodeEvalPoly ep
+
+def decodeEvalFactor : Dcbor.Cbor → Option (Option EmitEvalPoly)
+  | .bytes [] => some none
+  | .map kvs => (decodeEvalPoly (.map kvs)).map some
+  | _ => none
+
+def encodeEvalTerm (tm : EmitEvalTerm) : Dcbor.Cbor :=
+  .map [(kText "poly", encodeEvalPoly tm.poly),
+        (kText "coeff", .uint tm.coeff),
+        (kText "shift", .uint tm.shift),
+        (kText "factor", encodeEvalFactor tm.factor)]
+
+def decodeEvalTerm : Dcbor.Cbor → Option EmitEvalTerm
+  | .map [(k1, vp), (k2, .uint c), (k3, .uint sh), (k4, vf)] =>
+    if cborTextEq k1 (kText "poly") && cborTextEq k2 (kText "coeff") &&
+       cborTextEq k3 (kText "shift") && cborTextEq k4 (kText "factor") then
+      match decodeEvalPoly vp, decodeEvalFactor vf with
+      | some ep, some f => some ⟨c, sh, f, ep⟩
+      | _, _ => none
+    else none
+  | _ => none
+
+def encodeEvalCheck (e : EmitEvalCheck) : Dcbor.Cbor :=
+  .map [(kText "name", encodeStr e.name),
+        (kText "terms", .array (e.terms.map encodeEvalTerm))]
+
+def decodeEvalCheck : Dcbor.Cbor → Option EmitEvalCheck
+  | .map [(k1, vn), (k2, .array ts)] =>
+    if cborTextEq k1 (kText "name") && cborTextEq k2 (kText "terms") then
+      match decodeStr vn, mapListOpt decodeEvalTerm ts with
+      | some n, some terms => some ⟨n, terms⟩
+      | _, _ => none
+    else none
+  | _ => none
+
+/-- Canonical `Dcbor.Cbor` encoding of `CanonicalDescriptor` with RFC 8949 §4.2.1 pre-ordered keys.
+    The key `eval_checks` is present exactly when `evalChecks` is nonempty, so a descriptor
+    without eval checks encodes to the same bytes as before the field existed. -/
 def encodeDescriptor (d : CanonicalDescriptor) : Dcbor.Cbor :=
-  .map [(kText "tables", .array (d.tables.map encodeTable)),
+  .map ([(kText "tables", .array (d.tables.map encodeTable)),
         (kText "version", .uint 1),
-        (kText "poly_gates", .array (d.polyGates.map encodePolyGate)),
-        (kText "logup_pulls", .array (d.logupPulls.map encodeLogUpPull)),
+        (kText "poly_gates", .array (d.polyGates.map encodePolyGate))] ++
+        (match d.evalChecks with
+         | [] => []
+         | es => [(kText "eval_checks", .array (es.map encodeEvalCheck))]) ++
+        [(kText "logup_pulls", .array (d.logupPulls.map encodeLogUpPull)),
         (kText "linmem_buses", .array (d.linmemBuses.map encodeLinMemBus)),
         (kText "before_bounds", .array (d.beforeBounds.map encodeBeforeBound)),
-        (kText "keccak_gkr_calls", .array (d.keccakCalls.map encodeKeccakCall))]
+        (kText "keccak_gkr_calls", .array (d.keccakCalls.map encodeKeccakCall))])
 
 /-- Canonical `Dcbor.Cbor` decoder for `CanonicalDescriptor`. -/
 def decodeDescriptor : Dcbor.Cbor → Option CanonicalDescriptor
@@ -877,8 +1021,23 @@ def decodeDescriptor : Dcbor.Cbor → Option CanonicalDescriptor
             mapListOpt decodeLogUpPull pulls, mapListOpt decodeLinMemBus buses,
             mapListOpt decodeBeforeBound befs, mapListOpt decodeKeccakCall keccs with
       | some t, some g, some p, some b, some bb, some kc =>
-        some ⟨t, g, p, b, bb, kc⟩
+        some ⟨t, g, p, b, bb, kc, []⟩
       | _, _, _, _, _, _ => none
+    else none
+  | .map [(k1, .array tbls), (k2, .uint 1), (k3, .array gates), (ke, .array (ev :: evs)),
+          (k4, .array pulls), (k5, .array buses), (k6, .array befs), (k7, .array keccs)] =>
+    if cborTextEq k1 (kText "tables") && cborTextEq k2 (kText "version") &&
+       cborTextEq k3 (kText "poly_gates") && cborTextEq ke (kText "eval_checks") &&
+       cborTextEq k4 (kText "logup_pulls") &&
+       cborTextEq k5 (kText "linmem_buses") && cborTextEq k6 (kText "before_bounds") &&
+       cborTextEq k7 (kText "keccak_gkr_calls") then
+      match mapListOpt decodeTable tbls, mapListOpt decodePolyGate gates,
+            mapListOpt decodeLogUpPull pulls, mapListOpt decodeLinMemBus buses,
+            mapListOpt decodeBeforeBound befs, mapListOpt decodeKeccakCall keccs,
+            mapListOpt decodeEvalCheck (ev :: evs) with
+      | some t, some g, some p, some b, some bb, some kc, some es =>
+        some ⟨t, g, p, b, bb, kc, es⟩
+      | _, _, _, _, _, _, _ => none
     else none
   | _ => none
 
@@ -1354,12 +1513,107 @@ theorem encodeKeccakCall_decodeKeccakCall {cb : Dcbor.Cbor} {k : EmitKeccakCall}
     · cases h
   · cases h
 
+theorem decodeEvalPoly_encodeEvalPoly (ep : EmitEvalPoly) :
+    decodeEvalPoly (encodeEvalPoly ep) = some ep := by
+  cases ep with
+  | mk t w e v =>
+    have h1 : cborTextEq (kText "table") (kText "table") = true := by decide
+    have h2 : cborTextEq (kText "value") (kText "value") = true := by decide
+    have h3 : cborTextEq (kText "weight") (kText "weight") = true := by decide
+    have h4 : cborTextEq (kText "exponent") (kText "exponent") = true := by decide
+    simp [encodeEvalPoly, decodeEvalPoly, h1, h2, h3, h4, decodeStr_encodeStr, decodeExpr_encodeExpr]
+
+theorem encodeEvalPoly_decodeEvalPoly {cb : Dcbor.Cbor} {ep : EmitEvalPoly}
+    (h : decodeEvalPoly cb = some ep) : encodeEvalPoly ep = cb := by
+  unfold decodeEvalPoly at h
+  split at h
+  · rename_i k1 vt k2 vv k3 vw k4 ve
+    split at h <;> rename_i hk
+    · simp only [Bool.and_eq_true, cborTextEq_iff_kText] at hk
+      rcases hk with ⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩
+      cases ht : decodeStr vt <;> cases hv : decodeExpr vv <;> cases hw : decodeStr vw <;>
+        cases he : decodeStr ve <;> rw [ht, hv, hw, he] at h <;> cases h
+      simp [encodeEvalPoly, encodeStr_decodeStr ht, encodeExpr_decodeExpr _ _ hv,
+        encodeStr_decodeStr hw, encodeStr_decodeStr he]
+    · cases h
+  · cases h
+
+theorem decodeEvalFactor_encodeEvalFactor (f : Option EmitEvalPoly) :
+    decodeEvalFactor (encodeEvalFactor f) = some f := by
+  cases f with
+  | none => rfl
+  | some ep =>
+    simp only [encodeEvalFactor, encodeEvalPoly, decodeEvalFactor]
+    rw [← encodeEvalPoly, decodeEvalPoly_encodeEvalPoly]; rfl
+
+theorem encodeEvalFactor_decodeEvalFactor {cb : Dcbor.Cbor} {f : Option EmitEvalPoly}
+    (h : decodeEvalFactor cb = some f) : encodeEvalFactor f = cb := by
+  cases cb with
+  | bytes bs =>
+    cases bs with
+    | nil => simp only [decodeEvalFactor, Option.some.injEq] at h; subst h; rfl
+    | cons _ _ => cases h
+  | map kvs =>
+    simp only [decodeEvalFactor] at h
+    cases hp : decodeEvalPoly (.map kvs) <;> rw [hp] at h
+    · cases h
+    · simp only [Option.map_some, Option.some.injEq] at h; subst h
+      exact encodeEvalPoly_decodeEvalPoly hp
+  | uint _ | nint _ | text _ | array _ => cases h
+
+theorem decodeEvalTerm_encodeEvalTerm (tm : EmitEvalTerm) :
+    decodeEvalTerm (encodeEvalTerm tm) = some tm := by
+  cases tm with
+  | mk c sh f ep =>
+    have h1 : cborTextEq (kText "poly") (kText "poly") = true := by decide
+    have h2 : cborTextEq (kText "coeff") (kText "coeff") = true := by decide
+    have h3 : cborTextEq (kText "shift") (kText "shift") = true := by decide
+    have h4 : cborTextEq (kText "factor") (kText "factor") = true := by decide
+    simp [encodeEvalTerm, decodeEvalTerm, h1, h2, h3, h4, decodeEvalPoly_encodeEvalPoly,
+      decodeEvalFactor_encodeEvalFactor]
+
+theorem encodeEvalTerm_decodeEvalTerm {cb : Dcbor.Cbor} {tm : EmitEvalTerm}
+    (h : decodeEvalTerm cb = some tm) : encodeEvalTerm tm = cb := by
+  unfold decodeEvalTerm at h
+  split at h
+  · rename_i k1 vp k2 c k3 sh k4 vf
+    split at h <;> rename_i hk
+    · simp only [Bool.and_eq_true, cborTextEq_iff_kText] at hk
+      rcases hk with ⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩
+      cases hp : decodeEvalPoly vp <;> cases hf : decodeEvalFactor vf <;> rw [hp, hf] at h <;> cases h
+      simp [encodeEvalTerm, encodeEvalPoly_decodeEvalPoly hp, encodeEvalFactor_decodeEvalFactor hf]
+    · cases h
+  · cases h
+
+theorem decodeEvalCheck_encodeEvalCheck (e : EmitEvalCheck) :
+    decodeEvalCheck (encodeEvalCheck e) = some e := by
+  cases e with
+  | mk n ts =>
+    have h1 : cborTextEq (kText "name") (kText "name") = true := by decide
+    have h2 : cborTextEq (kText "terms") (kText "terms") = true := by decide
+    simp [encodeEvalCheck, decodeEvalCheck, h1, h2, decodeStr_encodeStr,
+      mapListOpt_map_id encodeEvalTerm decodeEvalTerm decodeEvalTerm_encodeEvalTerm]
+
+theorem encodeEvalCheck_decodeEvalCheck {cb : Dcbor.Cbor} {e : EmitEvalCheck}
+    (h : decodeEvalCheck cb = some e) : encodeEvalCheck e = cb := by
+  unfold decodeEvalCheck at h
+  split at h
+  · rename_i k1 vn k2 ts
+    split at h <;> rename_i hk
+    · simp only [Bool.and_eq_true, cborTextEq_iff_kText] at hk
+      rcases hk with ⟨rfl, rfl⟩
+      cases hn : decodeStr vn <;> cases ht : mapListOpt decodeEvalTerm ts <;> rw [hn, ht] at h <;> cases h
+      simp [encodeEvalCheck, encodeStr_decodeStr hn,
+        map_eq_of_mapListOpt encodeEvalTerm decodeEvalTerm @encodeEvalTerm_decodeEvalTerm ht]
+    · cases h
+  · cases h
+
 /-- **AST-Level Roundtrip (`decodeDescriptor_encodeDescriptor`)**:
     Every `CanonicalDescriptor` decodes uniquely from its `Dcbor.Cbor` AST representation. -/
 theorem decodeDescriptor_encodeDescriptor (d : CanonicalDescriptor) :
     decodeDescriptor (encodeDescriptor d) = some d := by
   cases d with
-  | mk t g p b bb kc =>
+  | mk t g p b bb kc es =>
     have h1 : cborTextEq (kText "tables") (kText "tables") = true := by decide
     have h2 : cborTextEq (kText "version") (kText "version") = true := by decide
     have h3 : cborTextEq (kText "poly_gates") (kText "poly_gates") = true := by decide
@@ -1367,13 +1621,26 @@ theorem decodeDescriptor_encodeDescriptor (d : CanonicalDescriptor) :
     have h5 : cborTextEq (kText "linmem_buses") (kText "linmem_buses") = true := by decide
     have h6 : cborTextEq (kText "before_bounds") (kText "before_bounds") = true := by decide
     have h7 : cborTextEq (kText "keccak_gkr_calls") (kText "keccak_gkr_calls") = true := by decide
-    simp [encodeDescriptor, decodeDescriptor, h1, h2, h3, h4, h5, h6, h7,
-      mapListOpt_map_id encodeTable decodeTable decodeTable_encodeTable,
-      mapListOpt_map_id encodePolyGate decodePolyGate decodePolyGate_encodePolyGate,
-      mapListOpt_map_id encodeLogUpPull decodeLogUpPull decodeLogUpPull_encodeLogUpPull,
-      mapListOpt_map_id encodeLinMemBus decodeLinMemBus decodeLinMemBus_encodeLinMemBus,
-      mapListOpt_map_id encodeBeforeBound decodeBeforeBound decodeBeforeBound_encodeBeforeBound,
-      mapListOpt_map_id encodeKeccakCall decodeKeccakCall decodeKeccakCall_encodeKeccakCall]
+    have he : cborTextEq (kText "eval_checks") (kText "eval_checks") = true := by decide
+    cases es with
+    | nil =>
+      simp [encodeDescriptor, decodeDescriptor, h1, h2, h3, h4, h5, h6, h7,
+        mapListOpt_map_id encodeTable decodeTable decodeTable_encodeTable,
+        mapListOpt_map_id encodePolyGate decodePolyGate decodePolyGate_encodePolyGate,
+        mapListOpt_map_id encodeLogUpPull decodeLogUpPull decodeLogUpPull_encodeLogUpPull,
+        mapListOpt_map_id encodeLinMemBus decodeLinMemBus decodeLinMemBus_encodeLinMemBus,
+        mapListOpt_map_id encodeBeforeBound decodeBeforeBound decodeBeforeBound_encodeBeforeBound,
+        mapListOpt_map_id encodeKeccakCall decodeKeccakCall decodeKeccakCall_encodeKeccakCall]
+    | cons e es =>
+      have hm := mapListOpt_map_id encodeEvalCheck decodeEvalCheck decodeEvalCheck_encodeEvalCheck (e :: es)
+      simp only [List.map_cons] at hm
+      simp [encodeDescriptor, decodeDescriptor, h1, h2, h3, h4, h5, h6, h7, he, hm,
+        mapListOpt_map_id encodeTable decodeTable decodeTable_encodeTable,
+        mapListOpt_map_id encodePolyGate decodePolyGate decodePolyGate_encodePolyGate,
+        mapListOpt_map_id encodeLogUpPull decodeLogUpPull decodeLogUpPull_encodeLogUpPull,
+        mapListOpt_map_id encodeLinMemBus decodeLinMemBus decodeLinMemBus_encodeLinMemBus,
+        mapListOpt_map_id encodeBeforeBound decodeBeforeBound decodeBeforeBound_encodeBeforeBound,
+        mapListOpt_map_id encodeKeccakCall decodeKeccakCall decodeKeccakCall_encodeKeccakCall]
 
 /-- **AST-Level Canonicity (`encodeDescriptor_decodeDescriptor`)**:
     Every `Dcbor.Cbor` value accepted by `decodeDescriptor` re-encodes identically. -/
@@ -1399,6 +1666,33 @@ theorem encodeDescriptor_decodeDescriptor {cb : Dcbor.Cbor} {d : CanonicalDescri
         map_eq_of_mapListOpt encodeLinMemBus decodeLinMemBus @encodeLinMemBus_decodeLinMemBus hb,
         map_eq_of_mapListOpt encodeBeforeBound decodeBeforeBound @encodeBeforeBound_decodeBeforeBound hbb,
         map_eq_of_mapListOpt encodeKeccakCall decodeKeccakCall @encodeKeccakCall_decodeKeccakCall hkc]
+    · cases h
+  · rename_i k1 tbls k2 k3 gates ke ev evs k4 pulls k5 buses k6 befs k7 keccs
+    split at h <;> rename_i hk
+    · simp only [Bool.and_eq_true, cborTextEq_iff_kText] at hk
+      rcases hk with ⟨⟨⟨⟨⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩
+      cases ht : mapListOpt decodeTable tbls <;>
+        cases hg : mapListOpt decodePolyGate gates <;>
+        cases hp : mapListOpt decodeLogUpPull pulls <;>
+        cases hb : mapListOpt decodeLinMemBus buses <;>
+        cases hbb : mapListOpt decodeBeforeBound befs <;>
+        cases hkc : mapListOpt decodeKeccakCall keccs <;>
+        cases hes : mapListOpt decodeEvalCheck (ev :: evs) <;>
+        rw [ht, hg, hp, hb, hbb, hkc, hes] at h <;> cases h
+      rename_i es
+      have hmap := map_eq_of_mapListOpt encodeEvalCheck decodeEvalCheck @encodeEvalCheck_decodeEvalCheck hes
+      cases es with
+      | nil => cases hmap
+      | cons e es =>
+        simp only [List.map_cons, List.cons.injEq] at hmap
+        obtain ⟨rfl, rfl⟩ := hmap
+        simp [encodeDescriptor,
+          map_eq_of_mapListOpt encodeTable decodeTable @encodeTable_decodeTable ht,
+          map_eq_of_mapListOpt encodePolyGate decodePolyGate @encodePolyGate_decodePolyGate hg,
+          map_eq_of_mapListOpt encodeLogUpPull decodeLogUpPull @encodeLogUpPull_decodeLogUpPull hp,
+          map_eq_of_mapListOpt encodeLinMemBus decodeLinMemBus @encodeLinMemBus_decodeLinMemBus hb,
+          map_eq_of_mapListOpt encodeBeforeBound decodeBeforeBound @encodeBeforeBound_decodeBeforeBound hbb,
+          map_eq_of_mapListOpt encodeKeccakCall decodeKeccakCall @encodeKeccakCall_decodeKeccakCall hkc]
     · cases h
   · cases h
 
