@@ -85,6 +85,10 @@ enum Mode {
     Fixed { c: f32 },
     /// `c` = the largest row maximum of the layer on the calibration text under exact softmax
     Calib,
+    /// `dark_attention_3proc`'s default: a per-row shift `c_row = m + margin` from the ReLU-tree maximum `m`, which
+    /// underestimates the row maximum by at most one ReLU tick per level (taken here at its worst, the full
+    /// underestimate), and the exp table `exp(x)` on `[-(2B + margin), 0]`
+    RowMax,
 }
 
 impl Mode {
@@ -96,6 +100,7 @@ impl Mode {
             ["bound"] => Ok(Mode::Bound),
             ["fixed", c] => Ok(Mode::Fixed { c: f(c)? }),
             ["calib"] => Ok(Mode::Calib),
+            ["rowmax"] => Ok(Mode::RowMax),
             _ => Err(format!("unknown mode {s}")),
         }
     }
@@ -105,6 +110,7 @@ impl Mode {
             Mode::Bound => "bound".into(),
             Mode::Fixed { c } => format!("fixed:{c}"),
             Mode::Calib => "calib".into(),
+            Mode::RowMax => "rowmax".into(),
         }
     }
 }
@@ -119,6 +125,8 @@ struct Shift {
     c: f64,
     table: VecSplineTable,
     frac: u32,
+    /// row-maximum mode: the shift is `row max - underestimate + margin`, `c` unused
+    row: Option<(f64, f64)>,
 }
 
 /// The table's error against `f`: every bucket, both window cases (bucket `b` at `dx` and, when the masked opening
@@ -147,14 +155,35 @@ impl Shift {
         }
         let bucket = width / 2048.0;
         let x_min = ((lo - 2.0 * bucket) / bucket).floor() * bucket;
-        Shift { c, table: VecSplineTable::from_fn(11, 13, 2, 46, x_min, width, |x| x.min(0.0).exp()), frac }
+        Shift { c, table: VecSplineTable::from_fn(11, 13, 2, 46, x_min, width, |x| x.min(0.0).exp()), frac, row: None }
     }
 
-    /// `(weight, saturated above, outside the table's domain)`. The custodians evaluate bucket `b` at offset `dx`, or,
+    /// The row-maximum mode's table and margin, as `Shape::relu_table`, `row_margin` and `exp_table` build them for
+    /// `n` keys: ReLU width the power of two `W` with `W / 2 >= 2B + 64 + W / 4096`, tick `W / 4096`, margin
+    /// `(levels + 1)` ticks; exp on `[-(2B + margin), 0]` with two buckets to spare.
+    fn rowmax(bound: f64, n: usize, frac: u32) -> Self {
+        let mut w = 1.0f64;
+        while w / 2.0 < 2.0 * bound + 64.0 + w / 4096.0 {
+            w *= 2.0;
+        }
+        let tick = w / 4096.0;
+        let levels = (n as f64).log2().ceil();
+        let margin = (levels + 1.0) * tick;
+        let (lo, hi) = (-(2.0 * bound + margin), 0.0);
+        let mut width = 1.0f64;
+        while hi - lo + 4.0 * width / 2048.0 > width {
+            width *= 2.0;
+        }
+        let bucket = width / 2048.0;
+        let x_min = ((lo - 2.0 * bucket) / bucket).floor() * bucket;
+        Shift { c: 0.0, table: VecSplineTable::from_fn(11, 13, 2, 46, x_min, width, f64::exp), frac, row: Some((levels * tick, margin)) }
+    }
+
+    /// `(weight, saturated above, outside the table's domain)` for the shift `c`. The custodians evaluate bucket `b` at offset `dx`, or,
     /// when the masked opening's low part carries (probability `dx / 2^frac_bits` over the uniform mask), bucket
     /// `b + 1` at `dx - 2^frac_bits`; `salt` draws that case deterministically per entry.
-    fn weight(&self, s: f32, salt: u64) -> (f64, bool, bool) {
-        let x = s as f64 - self.c;
+    fn weight(&self, s: f32, c: f64, salt: u64) -> (f64, bool, bool) {
+        let x = s as f64 - c;
         let t = &self.table;
         let outside = x < t.x_min || x >= t.x_min + t.width;
         let ring = t.encode_ring(x);
@@ -294,12 +323,17 @@ fn attn_mixer(layer: &ClearLayer, hidden: &[f32], shift: Option<&Shift>, stats: 
         let w: Vec<f64> = match shift {
             None => exact.clone(),
             Some(sh) => {
+                // row-maximum mode: this row's shift, with the tree's full underestimate
+                let c_row = match sh.row {
+                    Some((under, margin)) => mx as f64 - under + margin,
+                    None => sh.c,
+                };
                 let mut sum = 0.0f64;
                 let raw: Vec<f64> = sc
                     .iter()
                     .enumerate()
                     .map(|(tp, &s)| {
-                        let (e, above, outside) = sh.weight(s, ((idx as u64) << 20) ^ tp as u64);
+                        let (e, above, outside) = sh.weight(s, c_row, ((idx as u64) << 20) ^ tp as u64);
                         st.saturated += above as u32;
                         st.outside += outside as u32;
                         sum += e;
@@ -812,6 +846,7 @@ fn real_main() -> Result<(), String> {
             Mode::Bound => Some(Shift::new(pbounds[i], pbounds[i], frac)),
             Mode::Fixed { c } => Some(Shift::new(pbounds[i], c as f64, frac)),
             Mode::Calib => Some(Shift::new(pbounds[i], calib_c[i] as f64, frac)),
+            Mode::RowMax => Some(Shift::rowmax(pbounds[i], n, frac)),
         });
         for (i, sh) in shifts.iter().enumerate() {
             if let Some(sh) = sh {
