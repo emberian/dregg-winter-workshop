@@ -488,6 +488,54 @@ mod tests {
         [tag; 32]
     }
 
+    /// `rss_handoff` on an input pair-held by the dealer `0` and `a = 1` (the previous output's holders): with the zero
+    /// sharing (`rss_mask`) `a`'s view (its own share, the message, the pair seed it shares with `0`) does not give the
+    /// value; with `--weaken rss_mask` its own share plus the message is the value.
+    #[test]
+    fn unmasked_rss_handoff_lets_a_read_a_value_pair_held_with_the_dealer() {
+        const X: u64 = 123_456_789;
+        let r = 987_654_321u64;
+        let mut read = Vec::new();
+        for mask in [false, true] {
+            let tag = if mask { "rss-hand-mask" } else { "rss-hand-raw" };
+            let dir = std::env::temp_dir().join(format!("rss-hand-{}-{tag}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let listener = std::os::unix::net::UnixListener::bind(dir.join("client.sock")).unwrap();
+            let client = std::thread::spawn(move || (0..3).map(|_| Link::new(listener.accept().unwrap().0).unwrap()).collect::<Vec<_>>());
+            let hs: Vec<_> = (0..3)
+                .map(|id| {
+                    let dir = dir.clone();
+                    std::thread::spawn(move || {
+                        let pair: [[u8; 32]; 3] = std::array::from_fn(|j| [(id.min(j) * 3 + id.max(j)) as u8 + 11; 32]);
+                        let mut p = Party::new(Mesh::start(id, &dir, false).unwrap(), pair, [id as u8 + 60; 32]);
+                        p.checks.rss_mask = mask;
+                        let share = match id {
+                            0 => fp61_sub(X, r),
+                            1 => r,
+                            _ => 0,
+                        };
+                        let xa = p.auth3(&[share]);
+                        let (_, got) = p.rss_handoff(&xa, 0, 7, "test/hand");
+                        p.flush();
+                        // Custodian 1's readings: own original share plus the message, with and without the pad term
+                        // it can expand itself (the seed it shares with the dealer).
+                        got.map(|g| {
+                            let plain = fp61_add(g[0], r);
+                            [plain, fp61_sub(plain, Stream::new(&pair[0], "test/hand/v", 7).fps(1)[0])]
+                        })
+                    })
+                })
+                .collect();
+            let per: Vec<Option<[u64; 2]>> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+            drop(client.join().unwrap());
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(per[0].is_none() && per[2].is_none(), "only a = 1 receives the hand-off");
+            read.push(per[1].unwrap().contains(&X));
+        }
+        assert_eq!(read, vec![true, false], "custodian 1 reads x without the zero sharing and only then");
+    }
+
     #[test]
     fn dealt_shares_sum_to_the_weight_and_co_holders_agree() {
         let (n, k) = (7, 33);
