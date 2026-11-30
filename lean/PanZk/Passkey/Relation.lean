@@ -167,6 +167,36 @@ def verifies (st : Statement) (a : Assertion) : Bool :=
 /-- The statement the proof establishes: some assertion verifies. -/
 def Relation (st : Statement) : Prop := ∃ a : Assertion, verifies st a = true
 
+/-- The checks of `verifies`, named, in its order. `verifies_eq_all` says `verifies` is that every
+one passes; test vectors use `failing` to say which check a negative vector breaks. -/
+def checks (st : Statement) (a : Assertion) : List (String × Bool) :=
+  [ ("authDataLength", decide (37 ≤ a.authData.length)),
+    ("clientData", clientDataOk a.clientDataJSON st.challenge st.origin),
+    ("rpIdHash", rpIdHash a.authData == sha256 st.rpId),
+    ("userPresent", hasFlag a.authData flagUP),
+    ("userVerified", !st.requireUV || hasFlag a.authData flagUV),
+    ("backupState", !hasFlag a.authData flagBS || hasFlag a.authData flagBE),
+    ("signCount", counterOk (signCount a.authData) st.storedSignCount),
+    ("blindLength", a.blind.length == 32),
+    ("keyCommitment", sha256 (a.credentialPublicKey ++ a.blind) == st.keyCommitment),
+    ("signature", match es256Key a.credentialPublicKey with
+      | some q => ecdsaP256Verify q (beNat (sha256 (signedMessage a))) a.sigR a.sigS
+      | none => false) ]
+
+/-- The names of the checks `a` fails. -/
+def failing (st : Statement) (a : Assertion) : List String :=
+  (checks st a).filterMap fun c => if c.2 then none else some c.1
+
+theorem verifies_eq_all (st : Statement) (a : Assertion) :
+    verifies st a = (checks st a).all (·.2) := by
+  simp only [verifies, checks, List.all_cons, List.all_nil, Bool.and_true, Bool.and_assoc]
+
+theorem verifies_iff_failing_nil (st : Statement) (a : Assertion) :
+    verifies st a = true ↔ failing st a = [] := by
+  rw [verifies_eq_all]
+  simp only [failing, List.all_eq_true, List.filterMap_eq_nil_iff, ite_eq_left_iff,
+    reduceCtorEq, imp_false, Decidable.not_not]
+
 /-! ## Known answers on the client data -/
 
 private def cdjOf (s : String) : List UInt8 := ascii s
