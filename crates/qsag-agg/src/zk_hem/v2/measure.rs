@@ -307,36 +307,30 @@ fn rate_half_lde_timing() {
     });
 }
 
-/// The real rate-half prover and verifier at the Stage-0 query budgets of the deployed profile
-/// (644), the `[CWYZ26]` Johnson regime and the BEEP DEEP-list regime. The DEEP-list proof here
-/// omits its DEEP rounds (`2 m` extension elements per fold, not in the v2 transcript), so the
-/// timing isolates the query count. Verification is single-worker and interleaved across the
-/// three budgets; the line reports the median of nine runs.
+/// The real rate-half prover and verifier at the deployed Johnson-radius Stage-0 budget
+/// (`RATE_HALF_STAGE0_QUERIES`, certified by `Qsag.RateHalfJohnson`) and at the 644 queries of the
+/// earlier unique-decoding analysis. Verification is single-worker and interleaved across the two
+/// budgets; the line reports the median of nine runs.
 ///
 /// ```sh
-/// QSAG_V2_CASE=s17 cargo test --release -p qsag-agg --lib -- \
+/// RUSTFLAGS="-C target-cpu=native" QSAG_V2_CASE=s17 cargo test --release -p qsag-agg --lib -- \
 ///   zk_hem::v2::measure::rate_half_regime_verify_timing --ignored --nocapture --exact
 /// ```
 #[test]
 #[ignore = "measurement: verifier time at the bounds::Regime Stage-0 budgets"]
 fn rate_half_regime_verify_timing() {
-    use super::bounds::{Regime, stage0_regime};
-    use super::params::{RATE_HALF_STAGE0_QUERIES, with_rate_half_stage0_queries};
+    use super::params::{
+        MIN_LOG_CELLS, RATE_HALF_STAGE0_QUERIES, RATE_HALF_UNIQUE_DECODING_QUERIES,
+        with_rate_half_stage0_queries,
+    };
     let name = std::env::var("QSAG_V2_CASE").unwrap_or_else(|_| String::from("s17"));
     let profile = Profile::CshakeRateHalf400;
     let lc = layout_for_profile(&case(&name).shape, profile)
         .unwrap()
         .log_cells;
     let budgets = [
-        ("deployed", RATE_HALF_STAGE0_QUERIES),
-        (
-            "johnson",
-            stage0_regime(Regime::Johnson, 2, lc).unwrap().queries,
-        ),
-        (
-            "deep_list",
-            stage0_regime(Regime::DeepList, 2, lc).unwrap().queries,
-        ),
+        ("unique_decoding", RATE_HALF_UNIQUE_DECODING_QUERIES),
+        ("johnson", RATE_HALF_STAGE0_QUERIES[lc - MIN_LOG_CELLS]),
     ];
     let proofs: Vec<_> = budgets
         .iter()
@@ -354,11 +348,11 @@ fn rate_half_regime_verify_timing() {
             })
         })
         .collect();
-    let mut times = [[0f64; 9]; 3];
+    let mut times = [[0f64; 9]; 2];
     crate::with_worker_limit(1, || {
         for run in 0..10 {
-            for k in 0..3 {
-                let i = (k + run) % 3;
+            for k in 0..2 {
+                let i = (k + run) % 2;
                 let (shape, public, statement, bytes) = &proofs[i];
                 with_rate_half_stage0_queries(budgets[i].1, || {
                     let t = std::time::Instant::now();
