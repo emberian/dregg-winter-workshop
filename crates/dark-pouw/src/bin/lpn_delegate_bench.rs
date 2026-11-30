@@ -175,7 +175,7 @@ fn run_lpn(w: &IntWeight, s: &LpnSetup, x: &[i8], t: usize, st: &mut Stages) -> 
     let mut off = Vec::new();
     for c in &s.cust {
         let tc = Instant::now();
-        off.push(c.offline(&s.pubm, &s.hint, t));
+        off.push(c.offline(&s.pubm, &s.hint, t).map_err(|e| format!("{e:?}"))?);
         off_max = off_max.max(ms(tc));
     }
     st.add("offline_3custodians", ms(t0));
