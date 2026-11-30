@@ -1,0 +1,962 @@
+//! The exact-l2 tail of the [`crate::lab`] commit-and-fold: the last `folds` folds keep the folded
+//! witness undecomposed, and the norm is checked in l2 instead of worst-case l_inf.
+//!
+//! # Protocol
+//!
+//! A plan ([`plan`]) fixes, for every round `i`, the block width, the arity, the commitment rank
+//! and what happens to the fold output `z_i = sum_b x^(a-1-b) u_b`:
+//!
+//! * **decomposed** (every round before the tail): as in [`crate::lab::prove`], `u_(i+1)` is the
+//!   balanced base-`2^DIGIT_BITS` digits of `z_i`, recommitted;
+//! * **raw** (inside the tail): `u_(i+1) = z_i` itself, recommitted; the next round opens with a
+//!   256-row JL projection `p = Pi u_(i+1)` of that witness ([`JlProof`]). The verifier checks
+//!   `||p||_2^2 <= 256 B^2` over the integers, where `B` is the honest l2 bound of `z_i`, and binds
+//!   `p` to the witness by one trace identity batched into every lane;
+//! * **final, l2**: the prover sends `z_K` and the verifier checks `||z_K||_2^2 <= B_K^2` over the
+//!   integers, every lane, and the commitment at the round's rank.
+//!
+//! The first tail fold has the ring's arity (its input is the last decomposed witness); the later
+//! tail folds have arity [`Tail::arity`] (2 by default), because the extraction loss grows with
+//! `sum_k ||x||_1^k` over the arity.
+//!
+//! # Extraction loss of a JL-bounded fold
+//!
+//! For a fold whose input `u` is bound by its JL projection, the modular JL lemma
+//! ([BS23, Lemma 2.2], from [GHL21]) gives `||u||_2 <= 16 B_in / sqrt(30)` except with
+//! probability `2^-128`. Two openings of the folded commitment, the accepted `z` and
+//! `sum_b x^(a-1-b) u_b`, then differ by a vector `w` with `A w = 0` and
+//! `||w||_2 <= B_out + (sum_(k<a) ||x||_1^k) * 16 B_in / sqrt(30)` in the coefficient lift
+//! (`X^64 + 1`, or `X^71 - 1` for `Phi_71`): the challenge enters only through `||x||_1`, never
+//! through `(x - x')^-1`. `Dsig.Crypto.TailExtraction.fold_residual_bound` proves that inequality;
+//! [`sis_bound_sq`] computes it, and each JL-bounded round's commitment rank is the least rank at
+//! which Module-SIS at that norm meets `params.rs`'s root-Hermite criterion `delta_0 <= 1.0045`.
+//!
+//! The JL lemma itself is cited, not proved here, and the first tail fold (input: decomposed
+//! digits, no projection) has the same Vandermonde-relaxed extraction as every shipped round.
+
+use dsig_field::fp::Fp;
+use dsig_field::par;
+use dsig_field::rng::XofRng;
+use dsig_field::transcript::Transcript;
+
+use crate::lab::{Commit, Crs, LabRing, pack_final, unpack_final};
+use crate::labrador::final_width;
+use crate::ring64::fp_from_signed;
+
+/// Rows of every JL projection.
+pub const JL_ROWS: usize = 256;
+/// Most rounds a plan may have.
+const MAX_ROUNDS: usize = 16;
+/// Widest signed field of a projection or an l2-checked final coefficient on the wire.
+pub const WIDE_MAX_BITS: u32 = 62;
+
+/// What the tail needs from a ring beyond [`LabRing`].
+pub trait TailRing: LabRing {
+    /// Largest l1 norm of a fold challenge.
+    const CHAL_L1: u64;
+    /// Honest growth of one fold of the given arity: the prover's `||z||_2^2` is at most this
+    /// times the input's, with margin over the measured `max_k E ||x^k||^2`. Only completeness
+    /// depends on it; `None` for arities the ring does not support in the tail.
+    fn growth_sq(arity: usize) -> Option<u128>;
+    /// `Tr_{R / F_p}(self)`.
+    fn trace(&self) -> Fp;
+    /// The element `c` with `Tr(c s) = sum_k w_k s_k` for every `s` (`s_k` its coefficients).
+    fn coeff_dual(w: &[Fp]) -> Self;
+}
+
+/// The tail of a plan. `folds = 0` is the shipped protocol of [`crate::lab`], unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tail {
+    /// Folds whose output is not decomposed (the last of them is sent and checked in l2).
+    pub folds: usize,
+    /// Arity of every tail fold after the first.
+    pub arity: usize,
+}
+
+impl Tail {
+    pub const SHIPPED: Self = Self { folds: 0, arity: 0 };
+
+    pub const fn l2(folds: usize) -> Self {
+        Self { folds, arity: 2 }
+    }
+}
+
+/// What becomes of a round's fold output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Output {
+    /// Balanced digits, recommitted.
+    Decompose,
+    /// Recommitted as is; the next round carries a JL projection.
+    Raw,
+    /// Sent; `||z||_inf <= FINAL_MAX_ABS` (the shipped check).
+    FinalInf,
+    /// Sent; `||z||_2^2 <= bound_sq`.
+    FinalL2 { bound_sq: u128 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoundPlan {
+    /// Block width.
+    pub bw: usize,
+    pub arity: usize,
+    /// Rank of this round's input block commitments.
+    pub rank: usize,
+    /// `Some(B^2)` if the input is a raw fold output bound by a JL projection against `B`.
+    pub jl_bound_sq: Option<u128>,
+    pub out: Output,
+    /// Honest l2 bound (squared) on the fold output, for raw and l2-final outputs.
+    pub out_bound_sq: Option<u128>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TailError {
+    Shape,
+    LinearLane,
+    AjtaiCommitment,
+    /// The shipped final check: some `|z| > FINAL_MAX_ABS`.
+    NormBound,
+    /// `||z_final||_2^2` above the plan's bound.
+    FinalL2Bound,
+    /// `||p||_2^2 > 256 B^2` for a JL projection.
+    JlProjectionBound,
+    /// `Tr(v) != sum_j beta_j p_j`: the sent trace element does not match the projection.
+    JlTraceMismatch,
+}
+
+/// The honest prover exceeded a bound of the plan: a completeness failure, reported rather than
+/// sent as a proof that would be rejected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProveError {
+    JlProjection { round: usize },
+    FinalL2 { norm_sq: u128, bound_sq: u128 },
+    FinalWidth,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JlProof<R: LabRing> {
+    /// `Pi u` over the integers, one width byte then [`JL_ROWS`] signed fields.
+    pub projection: Vec<u8>,
+    /// `v = <l_JL, u>`, whose trace the verifier checks against `sum_j beta_j p_j`.
+    pub trace_elem: R,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TailRound<R: LabRing> {
+    pub jl: Option<JlProof<R>>,
+    /// `[lane][d]`, `d` over `-(a-1)..=(a-1)` without `0`.
+    pub cross: Vec<Vec<R>>,
+    pub next_blocks: Option<Vec<Commit<R>>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TailProof<R: LabRing> {
+    pub initial_blocks: Vec<Commit<R>>,
+    pub rounds: Vec<TailRound<R>>,
+    /// Width byte, then every coefficient of the final witness.
+    pub final_witness: Vec<u8>,
+}
+
+impl<R: LabRing> TailProof<R> {
+    pub fn wire_bytes(&self) -> usize {
+        let commit_rings: usize = self.initial_blocks.iter().map(Vec::len).sum::<usize>()
+            + self.rounds.iter().filter_map(|r| r.next_blocks.as_ref()).flatten().map(Vec::len).sum::<usize>();
+        let cross: usize = self.rounds.iter().map(|r| r.cross.iter().map(Vec::len).sum::<usize>()).sum();
+        let jl: usize = self.rounds.iter().filter_map(|r| r.jl.as_ref()).map(|j| j.projection.len() + R::WIRE_BYTES).sum();
+        (commit_rings + cross) * R::WIRE_BYTES + jl + self.final_witness.len()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Integer bounds.
+
+/// `ceil(sqrt(x))`.
+pub fn ceil_sqrt(x: u128) -> u128 {
+    let r = x.isqrt();
+    if r * r == x { r } else { r + 1 }
+}
+
+/// `ceil(log2(x))` for `x >= 1`.
+fn ceil_log2(x: u128) -> u32 {
+    if x <= 1 { 0 } else { 128 - (x - 1).leading_zeros() }
+}
+
+/// `sum_(k < arity) L^k`: the l1 weight of the fold's challenge powers.
+pub fn chal_weight(l1: u64, arity: usize) -> u128 {
+    let mut acc = 0u128;
+    let mut pow = 1u128;
+    for _ in 0..arity {
+        acc += pow;
+        pow *= l1 as u128;
+    }
+    acc
+}
+
+/// Squared Module-SIS norm the extractor needs for a JL-bounded fold: an upper bound on
+/// `(B_out + chal_weight * 16 B_in / sqrt(30))^2`, where `B_out^2 = out_sq` bounds the accepted fold
+/// output and `B_in^2 = in_sq` is the projection's honest bound.
+pub fn sis_bound_sq(out_sq: u128, in_sq: u128, weight: u128) -> Option<u128> {
+    let b_out = ceil_sqrt(out_sq);
+    let b_in = ceil_sqrt(in_sq.checked_mul(256)?.div_ceil(30));
+    let beta = b_out.checked_add(weight.checked_mul(b_in)?)?;
+    beta.checked_mul(beta)
+}
+
+/// Least rank `k >= base` at which Module-SIS of norm `sqrt(beta_sq)` over degree `deg` meets
+/// `2^((log2 beta)^2 / (4 k deg log2 q)) <= 1.0045`, with `log2 q >= 60.98` and
+/// `log2 1.0045 >= 0.0064775`, and `log2 beta` rounded up to a half bit: never below the rank the
+/// real-valued criterion asks for.
+pub fn sis_rank(beta_sq: u128, deg: usize, base: usize) -> usize {
+    let lb2 = ceil_log2(beta_sq.max(1)) as u128;
+    let num = lb2 * lb2 * 100 * 10_000_000;
+    let den = 16 * deg as u128 * 6098 * 64_775;
+    (num.div_ceil(den) as usize).max(base)
+}
+
+/// `(2^(DIGIT_BITS-1))^2 * DEG * len`: the l2 bound of `len` elements of balanced digits.
+fn digit_bound_sq<R: LabRing>(len: usize) -> u128 {
+    let half = 1u128 << (R::DIGIT_BITS - 1);
+    half * half * R::DEG as u128 * len as u128
+}
+
+// ---------------------------------------------------------------------------------------------
+// Plans.
+
+fn shipped_plan<R: LabRing>(n0: usize) -> Vec<RoundPlan> {
+    let widths = crate::lab::schedule::<R>(n0);
+    let last = widths.len() - 1;
+    widths
+        .iter()
+        .enumerate()
+        .map(|(i, &bw)| RoundPlan {
+            bw,
+            arity: R::ARITY,
+            rank: R::RANK,
+            jl_bound_sq: None,
+            out: if i == last { Output::FinalInf } else { Output::Decompose },
+            out_bound_sq: None,
+        })
+        .collect()
+}
+
+/// The plan with `k` rounds, or `None` if a bound overflows the encodings.
+fn plan_with_rounds<R: TailRing>(n0: usize, tail: Tail, k: usize) -> Option<Vec<RoundPlan>> {
+    let first_tail = k.saturating_sub(tail.folds);
+    let mut out = Vec::with_capacity(k);
+    let mut n = n0.max(1);
+    let mut prev_out: Option<u128> = None;
+    for i in 0..k {
+        let arity = if i > first_tail { tail.arity } else { R::ARITY };
+        let bw = n.div_ceil(arity);
+        let is_tail = i >= first_tail;
+        let jl = i > first_tail;
+        let (rank, jl_bound_sq, out_bound_sq) = if is_tail {
+            let in_sq = match prev_out {
+                Some(b) if jl => b,
+                _ => digit_bound_sq::<R>(arity * bw),
+            };
+            let out_sq = in_sq.checked_mul(R::growth_sq(arity)?)?;
+            // Final coefficients and projections must stay far below p/2 and inside the wire.
+            if out_sq >= 1u128 << 118 || in_sq >= 1u128 << 118 {
+                return None;
+            }
+            let rank = if jl {
+                sis_rank(sis_bound_sq(out_sq, in_sq, chal_weight(R::CHAL_L1, arity))?, R::DEG, R::RANK)
+            } else {
+                R::RANK
+            };
+            (rank, jl.then_some(in_sq), Some(out_sq))
+        } else {
+            (R::RANK, None, None)
+        };
+        let output = match (i + 1 == k, is_tail) {
+            (true, true) => Output::FinalL2 { bound_sq: out_bound_sq.expect("tail rounds carry a bound") },
+            (true, false) => Output::FinalInf,
+            (false, true) => Output::Raw,
+            (false, false) => Output::Decompose,
+        };
+        out.push(RoundPlan { bw, arity, rank, jl_bound_sq, out: output, out_bound_sq });
+        prev_out = out_bound_sq;
+        n = if is_tail { bw } else { R::LIMBS * bw };
+    }
+    Some(out)
+}
+
+/// Estimated proof bytes of a plan, for choosing the round count: the exact commitment, cross-term
+/// and projection counts, and the final witness priced at `log2(B_K / sqrt(coefficients)) + 2` bits.
+fn estimate_bytes<R: TailRing>(plan: &[RoundPlan]) -> u128 {
+    let mut rings = 0u128;
+    let mut bytes = 0u128;
+    for (i, rp) in plan.iter().enumerate() {
+        if i == 0 {
+            rings += (rp.arity * rp.rank) as u128;
+        }
+        if let Some(next) = plan.get(i + 1) {
+            rings += (next.arity * next.rank) as u128;
+        }
+        rings += (R::LANES * (2 * rp.arity - 2)) as u128;
+        if let Some(b) = rp.jl_bound_sq {
+            let bits = ceil_log2(256 * b).div_ceil(2) + 1;
+            bytes += 1 + (JL_ROWS as u128 * bits as u128).div_ceil(8) + R::WIRE_BYTES as u128;
+        }
+    }
+    let last = plan.last().expect("plans are never empty");
+    let coeffs = (last.bw * R::DEG) as u128;
+    let bits = match last.out {
+        Output::FinalL2 { bound_sq } => ceil_log2(bound_sq / coeffs).div_ceil(2) + 2,
+        _ => final_width(R::FINAL_MAX_ABS as u64),
+    };
+    rings * R::WIRE_BYTES as u128 + bytes + (coeffs * bits as u128).div_ceil(8)
+}
+
+/// The round plan for an input witness of `n0` elements: the shipped schedule for
+/// [`Tail::SHIPPED`]; otherwise the round count with the fewest estimated bytes.
+pub fn plan<R: TailRing>(n0: usize, tail: Tail) -> Vec<RoundPlan> {
+    if tail.folds == 0 {
+        return shipped_plan::<R>(n0);
+    }
+    assert!(tail.arity >= 2, "a tail fold needs arity at least 2");
+    (1..=MAX_ROUNDS)
+        .filter_map(|k| plan_with_rounds::<R>(n0, tail, k))
+        .min_by_key(|p| (estimate_bytes::<R>(p), p.len()))
+        .expect("some round count admits the tail")
+}
+
+/// Commitment rows a CRS must have for every plan over witnesses up to `n0` elements.
+pub fn crs_rows<R: TailRing>(n0: usize, tail: Tail) -> usize {
+    plan::<R>(n0, tail).iter().map(|r| r.rank).max().unwrap_or(R::RANK)
+}
+
+/// A CRS with `rows` commitment rows; its first `R::RANK` rows are [`Crs::setup`]'s.
+pub fn setup_crs<R: LabRing>(max_block_width: usize, rows: usize, seed: [u8; 32]) -> Crs<R> {
+    let mut rng = XofRng::from_seed(seed);
+    Crs { mats: (0..rows.max(R::RANK)).map(|_| (0..max_block_width).map(|_| R::random(&mut rng)).collect()).collect() }
+}
+
+fn commit_rank<R: LabRing>(crs: &Crs<R>, v: &[R], rank: usize) -> Commit<R> {
+    par::map_range(rank, 1, |r| R::dot(&crs.mats[r][..v.len()], v))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Wide signed packing (up to 62-bit fields).
+
+fn pack_wide(z: &[i64]) -> Option<Vec<u8>> {
+    let max_abs = z.iter().map(|v| v.unsigned_abs()).max().unwrap_or(0);
+    let width = final_width(max_abs);
+    if width > WIDE_MAX_BITS {
+        return None;
+    }
+    let mask = (1u128 << width) - 1;
+    let mut out = vec![width as u8];
+    let (mut acc, mut n) = (0u128, 0u32);
+    for &v in z {
+        acc |= ((v as i128 as u128) & mask) << n;
+        n += width;
+        while n >= 8 {
+            out.push(acc as u8);
+            acc >>= 8;
+            n -= 8;
+        }
+    }
+    if n > 0 {
+        out.push(acc as u8);
+    }
+    Some(out)
+}
+
+/// Inverse of [`pack_wide`]: `None` on a wrong length, a nonzero pad bit, a width outside
+/// `2..=WIDE_MAX_BITS`, or a width other than the minimal one for the decoded values.
+fn unpack_wide(bytes: &[u8], count: usize) -> Option<Vec<i64>> {
+    let (&width, body) = bytes.split_first()?;
+    let width = width as u32;
+    if !(2..=WIDE_MAX_BITS).contains(&width) || body.len() != (count * width as usize).div_ceil(8) {
+        return None;
+    }
+    let mask = (1u128 << width) - 1;
+    let shift = 128 - width;
+    let mut out = Vec::with_capacity(count);
+    let mut src = body.iter();
+    let (mut acc, mut n) = (0u128, 0u32);
+    for _ in 0..count {
+        while n < width {
+            acc |= (*src.next()? as u128) << n;
+            n += 8;
+        }
+        out.push((((acc & mask) << shift) as i128 >> shift) as i64);
+        acc >>= width;
+        n -= width;
+    }
+    if acc != 0 || src.next().is_some() {
+        return None;
+    }
+    let max_abs = out.iter().map(|v| v.unsigned_abs()).max().unwrap_or(0);
+    (final_width(max_abs) == width).then_some(out)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shared steps of prover and verifier.
+
+fn round_label(rnd: usize, lane: usize) -> [u8; 8] {
+    let mut out = [0u8; 8];
+    out[..4].copy_from_slice(&(rnd as u32).to_le_bytes());
+    out[4..].copy_from_slice(&(lane as u32).to_le_bytes());
+    out
+}
+
+fn absorb_blocks<R: LabRing>(tr: &mut Transcript, blocks: &[Commit<R>]) {
+    for c in blocks {
+        for e in c {
+            tr.absorb(b"lab/blocks", &e.to_wire());
+        }
+    }
+}
+
+fn absorb_cross<R: LabRing>(tr: &mut Transcript, cross: &[Vec<R>]) {
+    for lane in cross {
+        for e in lane {
+            tr.absorb(b"lab/laurent", &e.to_wire());
+        }
+    }
+}
+
+fn absorb_tail(tr: &mut Transcript, tail: Tail) {
+    if tail.folds > 0 {
+        let mut b = [0u8; 16];
+        b[..8].copy_from_slice(&(tail.folds as u64).to_le_bytes());
+        b[8..].copy_from_slice(&(tail.arity as u64).to_le_bytes());
+        tr.absorb(b"lab/tail", &b);
+    }
+}
+
+fn powers<R: LabRing>(x: &R, arity: usize) -> Vec<R> {
+    let mut p = vec![R::one(); 2 * arity - 1];
+    for k in 1..p.len() {
+        p[k] = p[k - 1].mul(x);
+    }
+    p
+}
+
+fn fold_linear<R: LabRing>(l: &[R], bw: usize, arity: usize, x_pow: &[R]) -> Vec<R> {
+    par::map_range(bw, 64, |k| {
+        let col: Vec<R> = (0..arity).map(|a| l[a * bw + k]).collect();
+        R::dot(&col, &x_pow[..arity])
+    })
+}
+
+fn fold_rhs<R: LabRing>(rhs: &R, cross: &[R], arity: usize, x_pow: &[R]) -> R {
+    let a = arity as isize;
+    let mut out = rhs.mul(&x_pow[arity - 1]);
+    let mut idx = 0;
+    for d in -(a - 1)..=(a - 1) {
+        if d == 0 {
+            continue;
+        }
+        out = out.add(&cross[idx].mul(&x_pow[(a - 1 + d) as usize]));
+        idx += 1;
+    }
+    out
+}
+
+fn fold_commitments<R: LabRing>(blocks: &[Commit<R>], arity: usize, rank: usize, x_pow: &[R]) -> Commit<R> {
+    let pows: Vec<R> = (0..arity).map(|b| x_pow[arity - 1 - b]).collect();
+    (0..rank)
+        .map(|r| {
+            let col: Vec<R> = blocks.iter().map(|t| t[r]).collect();
+            R::dot(&col, &pows)
+        })
+        .collect()
+}
+
+/// Lane over the next witness: position `p * limbs + m` gets
+/// `2^(DIGIT_BITS m) (lf[p] + sum_(r < rank) alpha^(r+1) A[r][p])`, with `limbs = 1` for a raw
+/// output.
+fn batch_into_lane<R: LabRing>(crs: &Crs<R>, lf: &[R], rhs_f: R, t_z: &Commit<R>, alpha: &R, limbs: usize) -> (Vec<R>, R) {
+    let rank = t_z.len();
+    let mut a_pows = Vec::with_capacity(rank);
+    let mut cur = *alpha;
+    let mut rhs = rhs_f;
+    for t in t_z {
+        a_pows.push(cur);
+        rhs = rhs.add(&t.mul(&cur));
+        cur = cur.mul(alpha);
+    }
+    let base: Vec<R> = par::map_range(lf.len(), 64, |p| {
+        let col: Vec<R> = (0..rank).map(|r| crs.mats[r][p]).collect();
+        lf[p].add(&R::dot(&col, &a_pows))
+    });
+    if limbs == 1 {
+        return (base, rhs);
+    }
+    let radix: Vec<Fp> = (0..limbs).map(|m| Fp::new(1u64 << (R::DIGIT_BITS as usize * m))).collect();
+    let mut out = Vec::with_capacity(lf.len() * limbs);
+    for b in &base {
+        for r in &radix {
+            out.push(b.scale_fp(*r));
+        }
+    }
+    (out, rhs)
+}
+
+fn decompose<R: LabRing>(e: &R) -> Vec<R> {
+    let mut digits = vec![vec![0i64; R::DEG]; R::LIMBS];
+    for (k, mut cur) in e.centered().into_iter().enumerate() {
+        for d in digits.iter_mut() {
+            let (dig, next) = crate::ring64::digit_pow2(cur, R::DIGIT_BITS);
+            d[k] = dig;
+            cur = next;
+        }
+        assert_eq!(cur, 0, "coefficient exceeds {} digits of 2^{}", R::LIMBS, R::DIGIT_BITS);
+    }
+    digits.iter().map(|d| R::from_signed(d)).collect()
+}
+
+fn cross_terms<R: LabRing>(lane: &[R], u: &[R], bw: usize, arity: usize) -> Vec<R> {
+    let a = arity as isize;
+    let mut out = Vec::with_capacity(2 * arity - 2);
+    for d in -(a - 1)..=(a - 1) {
+        if d == 0 {
+            continue;
+        }
+        let mut coeff = R::zero();
+        for i in 0..arity {
+            let j = i as isize - d;
+            if (0..a).contains(&j) {
+                let j = j as usize;
+                coeff = coeff.add(&R::dot(&lane[i * bw..(i + 1) * bw], &u[j * bw..(j + 1) * bw]));
+            }
+        }
+        out.push(coeff);
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// The JL projection.
+
+/// `Pi` in `{-1, 0, 1}^(JL_ROWS x coeffs)`, entries `+1` and `-1` with probability `1/4` each, as
+/// packed 2-bit codes (`0 -> +1`, `1 -> -1`, `2, 3 -> 0`), row-major, `coeffs.div_ceil(32)` words a
+/// row.
+pub struct JlMatrix {
+    coeffs: usize,
+    words: usize,
+    data: Vec<u64>,
+}
+
+impl JlMatrix {
+    pub fn sample(tr: &mut Transcript, rnd: usize, coeffs: usize) -> Self {
+        tr.absorb(b"lab/jl", &round_label(rnd, 0));
+        let mut seed = [0u8; 32];
+        for c in seed.chunks_mut(8) {
+            c.copy_from_slice(&tr.next_u64().to_le_bytes());
+        }
+        let mut rng = XofRng::from_seed(seed);
+        let words = coeffs.div_ceil(32);
+        let data = (0..JL_ROWS * words).map(|_| rng.next_u64()).collect();
+        Self { coeffs, words, data }
+    }
+
+    /// `Pi[row][t]`.
+    pub fn entry(&self, row: usize, t: usize) -> i64 {
+        match (self.data[row * self.words + t / 32] >> (2 * (t % 32))) & 3 {
+            0 => 1,
+            1 => -1,
+            _ => 0,
+        }
+    }
+
+    /// `Pi s` over the integers.
+    pub fn project(&self, s: &[i64]) -> Vec<i128> {
+        assert_eq!(s.len(), self.coeffs);
+        par::map_range(JL_ROWS, 8, |j| {
+            let mut acc = 0i128;
+            for (t, &v) in s.iter().enumerate() {
+                acc += self.entry(j, t) as i128 * v as i128;
+            }
+            acc
+        })
+    }
+
+    /// `w_t = sum_j beta_j Pi[j][t]` in `F_p`.
+    pub fn combine(&self, beta: &[Fp]) -> Vec<Fp> {
+        assert_eq!(beta.len(), JL_ROWS);
+        par::map_range(self.coeffs, 256, |t| {
+            let mut acc = Fp::ZERO;
+            for (j, b) in beta.iter().enumerate() {
+                match self.entry(j, t) {
+                    1 => acc += *b,
+                    -1 => acc -= *b,
+                    _ => {}
+                }
+            }
+            acc
+        })
+    }
+}
+
+fn lane_of_functional<R: TailRing>(w: &[Fp]) -> Vec<R> {
+    w.chunks(R::DEG).map(R::coeff_dual).collect()
+}
+
+fn norm_sq_i128(p: &[i128]) -> u128 {
+    p.iter().fold(0u128, |acc, v| acc.saturating_add(v.unsigned_abs().saturating_mul(v.unsigned_abs())))
+}
+
+fn jl_betas(tr: &mut Transcript, projection: &[u8]) -> Vec<Fp> {
+    tr.absorb(b"lab/jl-projection", projection);
+    (0..JL_ROWS).map(|_| tr.challenge_fp()).collect()
+}
+
+fn jl_gamma_label(rnd: usize, lane: usize) -> [u8; 8] {
+    round_label(rnd, 0x4a4c_0000 + lane)
+}
+
+/// Add `gamma_k l_JL` to lane `k` and `gamma_k v` to its right-hand side.
+fn fold_jl_into_lanes<R: TailRing>(tr: &mut Transcript, rnd: usize, l_jl: &[R], v: &R, lanes: &mut [Vec<R>], rhs: &mut [R]) {
+    tr.absorb(b"lab/jl-trace", &v.to_wire());
+    for k in 0..lanes.len() {
+        let gamma = R::uniform(tr, &jl_gamma_label(rnd, k));
+        for (l, j) in lanes[k].iter_mut().zip(l_jl) {
+            *l = l.add(&j.mul(&gamma));
+        }
+        rhs[k] = rhs[k].add(&v.mul(&gamma));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Prover and verifier.
+
+/// Prover state after the input witness is committed.
+pub struct Committed<R: LabRing> {
+    n0: usize,
+    tail: Tail,
+    u: Vec<R>,
+    blocks: Vec<Commit<R>>,
+}
+
+impl<R: LabRing> Committed<R> {
+    pub fn blocks(&self) -> &[Commit<R>] {
+        &self.blocks
+    }
+}
+
+/// Commit the input witness (every coefficient at most `2^(DIGIT_BITS - 1)`) for the plan of
+/// `tail`. With [`Tail::SHIPPED`] this is [`crate::lab::commit`], byte for byte.
+pub fn commit<R: TailRing>(crs: &Crs<R>, tr: &mut Transcript, witness: &[R], tail: Tail) -> Committed<R> {
+    let n0 = witness.len();
+    let p0 = plan::<R>(n0, tail)[0];
+    let mut u = witness.to_vec();
+    u.resize(p0.arity * p0.bw, R::zero());
+    let blocks: Vec<Commit<R>> = (0..p0.arity).map(|b| commit_rank(crs, &u[b * p0.bw..(b + 1) * p0.bw], p0.rank)).collect();
+    absorb_tail(tr, tail);
+    tr.absorb(b"lab/n0", &(n0 as u64).to_le_bytes());
+    absorb_blocks(tr, &blocks);
+    Committed { n0, tail, u, blocks }
+}
+
+/// Verifier counterpart of [`commit`].
+pub fn absorb_commit<R: TailRing>(tr: &mut Transcript, n0: usize, tail: Tail, proof: &TailProof<R>) -> Result<(), TailError> {
+    let p0 = plan::<R>(n0, tail)[0];
+    if proof.initial_blocks.len() != p0.arity || proof.initial_blocks.iter().any(|c| c.len() != p0.rank) {
+        return Err(TailError::Shape);
+    }
+    absorb_tail(tr, tail);
+    tr.absorb(b"lab/n0", &(n0 as u64).to_le_bytes());
+    absorb_blocks(tr, &proof.initial_blocks);
+    Ok(())
+}
+
+fn centered_flat<R: LabRing>(u: &[R]) -> Vec<i64> {
+    u.iter().flat_map(R::centered).collect()
+}
+
+pub fn prove<R: TailRing>(
+    crs: &Crs<R>,
+    tr: &mut Transcript,
+    committed: Committed<R>,
+    mut lanes: Vec<Vec<R>>,
+    mut rhs: Vec<R>,
+) -> Result<TailProof<R>, ProveError> {
+    let Committed { n0, tail, mut u, blocks } = committed;
+    assert!(lanes.len() == R::LANES && rhs.len() == R::LANES && lanes.iter().all(|l| l.len() == n0));
+    let plan = plan::<R>(n0, tail);
+    let initial_blocks = blocks.clone();
+    let mut blocks = blocks;
+    let mut rounds = Vec::with_capacity(plan.len());
+    for (rnd, rp) in plan.iter().enumerate() {
+        let (bw, a) = (rp.bw, rp.arity);
+        debug_assert_eq!(u.len(), a * bw);
+        for l in lanes.iter_mut() {
+            l.resize(a * bw, R::zero());
+        }
+        let jl = match rp.jl_bound_sq {
+            None => None,
+            Some(b_sq) => {
+                let s = centered_flat(&u);
+                let pi = JlMatrix::sample(tr, rnd, s.len());
+                let p = pi.project(&s);
+                if norm_sq_i128(&p) > b_sq.saturating_mul(256) {
+                    return Err(ProveError::JlProjection { round: rnd });
+                }
+                let p64: Vec<i64> = p.iter().map(|&v| v as i64).collect();
+                let projection = pack_wide(&p64).ok_or(ProveError::JlProjection { round: rnd })?;
+                let beta = jl_betas(tr, &projection);
+                let l_jl = lane_of_functional::<R>(&pi.combine(&beta));
+                let v = R::dot(&l_jl, &u);
+                fold_jl_into_lanes(tr, rnd, &l_jl, &v, &mut lanes, &mut rhs);
+                Some(JlProof { projection, trace_elem: v })
+            }
+        };
+        let cross: Vec<Vec<R>> = lanes.iter().map(|l| cross_terms(l, &u, bw, a)).collect();
+        absorb_cross(tr, &cross);
+        let x = R::fold_challenge(tr, &round_label(rnd, 0));
+        let x_pow = powers(&x, a);
+        let z_pows: Vec<R> = (0..a).map(|b| x_pow[a - 1 - b]).collect();
+        let z: Vec<R> = par::map_range(bw, 64, |j| {
+            let col: Vec<R> = (0..a).map(|b| u[b * bw + j]).collect();
+            R::dot(&col, &z_pows)
+        });
+        let lf: Vec<Vec<R>> = lanes.iter().map(|l| fold_linear(l, bw, a, &x_pow)).collect();
+        let rhs_f: Vec<R> = rhs.iter().zip(&cross).map(|(r, c)| fold_rhs(r, c, a, &x_pow)).collect();
+        let t_z = fold_commitments(&blocks, a, rp.rank, &x_pow);
+        let final_witness = match rp.out {
+            Output::FinalInf => Some(pack_final::<R>(&centered_flat(&z)).expect("honest ||z||_inf <= FINAL_MAX_ABS")),
+            Output::FinalL2 { bound_sq } => {
+                let flat = centered_flat(&z);
+                let norm_sq = flat.iter().map(|&v| (v as i128 * v as i128) as u128).sum::<u128>();
+                if norm_sq > bound_sq {
+                    return Err(ProveError::FinalL2 { norm_sq, bound_sq });
+                }
+                Some(pack_wide(&flat).ok_or(ProveError::FinalWidth)?)
+            }
+            Output::Decompose | Output::Raw => None,
+        };
+        if let Some(final_witness) = final_witness {
+            rounds.push(TailRound { jl, cross, next_blocks: None });
+            return Ok(TailProof { initial_blocks, rounds, final_witness });
+        }
+        let next_rp = plan[rnd + 1];
+        let (mut next, limbs) = match rp.out {
+            Output::Decompose => (z.iter().flat_map(decompose).collect::<Vec<R>>(), R::LIMBS),
+            _ => (z, 1),
+        };
+        next.resize(next_rp.arity * next_rp.bw, R::zero());
+        let nbw = next_rp.bw;
+        let next_blocks: Vec<Commit<R>> =
+            (0..next_rp.arity).map(|b| commit_rank(crs, &next[b * nbw..(b + 1) * nbw], next_rp.rank)).collect();
+        absorb_blocks(tr, &next_blocks);
+        for k in 0..R::LANES {
+            let alpha = R::uniform(tr, &round_label(rnd, k + 1));
+            let (l_next, r_next) = batch_into_lane(crs, &lf[k], rhs_f[k], &t_z, &alpha, limbs);
+            lanes[k] = l_next;
+            rhs[k] = r_next;
+        }
+        rounds.push(TailRound { jl, cross, next_blocks: Some(next_blocks.clone()) });
+        blocks = next_blocks;
+        u = next;
+    }
+    unreachable!("a plan ends in a final round")
+}
+
+/// Check the JL projection of round `rnd`'s input and fold its trace identity into the lanes.
+fn verify_jl<R: TailRing>(
+    tr: &mut Transcript,
+    rnd: usize,
+    b_sq: u128,
+    jl: &JlProof<R>,
+    lanes: &mut [Vec<R>],
+    rhs: &mut [R],
+) -> Result<(), TailError> {
+    let coeffs = lanes[0].len() * R::DEG;
+    let pi = JlMatrix::sample(tr, rnd, coeffs);
+    let p = unpack_wide(&jl.projection, JL_ROWS).ok_or(TailError::Shape)?;
+    let p128: Vec<i128> = p.iter().map(|&v| v as i128).collect();
+    if norm_sq_i128(&p128) > b_sq.saturating_mul(256) {
+        return Err(TailError::JlProjectionBound);
+    }
+    let beta = jl_betas(tr, &jl.projection);
+    let claimed = p.iter().zip(&beta).fold(Fp::ZERO, |acc, (&pj, &bj)| acc + fp_from_signed(pj) * bj);
+    if jl.trace_elem.trace() != claimed {
+        return Err(TailError::JlTraceMismatch);
+    }
+    let l_jl = lane_of_functional::<R>(&pi.combine(&beta));
+    fold_jl_into_lanes(tr, rnd, &l_jl, &jl.trace_elem, lanes, rhs);
+    Ok(())
+}
+
+/// The final round's checks: the norm (l_inf for the shipped check, l2 over the integers for the
+/// tail), every lane, and the commitment at the round's rank.
+pub fn check_final<R: TailRing>(
+    crs: &Crs<R>,
+    out: Output,
+    lf: &[Vec<R>],
+    rhs_f: &[R],
+    t_z: &Commit<R>,
+    final_witness: &[u8],
+) -> Result<(), TailError> {
+    let bw = lf[0].len();
+    let flat = match out {
+        Output::FinalInf => unpack_final::<R>(final_witness, bw).map_err(|e| match e {
+            crate::labrador::LabradorError::NormBound => TailError::NormBound,
+            _ => TailError::Shape,
+        })?,
+        Output::FinalL2 { bound_sq } => {
+            let count = bw.checked_mul(R::DEG).ok_or(TailError::Shape)?;
+            let flat = unpack_wide(final_witness, count).ok_or(TailError::Shape)?;
+            let norm_sq = flat.iter().fold(0u128, |acc, &v| acc.saturating_add((v as i128 * v as i128) as u128));
+            if norm_sq > bound_sq {
+                return Err(TailError::FinalL2Bound);
+            }
+            flat
+        }
+        Output::Decompose | Output::Raw => return Err(TailError::Shape),
+    };
+    let z: Vec<R> = flat.chunks(R::DEG).map(R::from_signed).collect();
+    for (l, r) in lf.iter().zip(rhs_f) {
+        if R::dot(l, &z) != *r {
+            return Err(TailError::LinearLane);
+        }
+    }
+    if commit_rank(crs, &z, t_z.len()) != *t_z {
+        return Err(TailError::AjtaiCommitment);
+    }
+    Ok(())
+}
+
+/// Verify `proof` after [`absorb_commit`] on the same transcript, with the lanes and right-hand
+/// sides bound by the caller (as for [`crate::lab::verify`]).
+pub fn verify<R: TailRing>(
+    crs: &Crs<R>,
+    tr: &mut Transcript,
+    tail: Tail,
+    mut lanes: Vec<Vec<R>>,
+    mut rhs: Vec<R>,
+    proof: &TailProof<R>,
+) -> Result<(), TailError> {
+    if lanes.len() != R::LANES || rhs.len() != R::LANES {
+        return Err(TailError::Shape);
+    }
+    let n0 = lanes[0].len();
+    if lanes.iter().any(|l| l.len() != n0) {
+        return Err(TailError::Shape);
+    }
+    let plan = plan::<R>(n0, tail);
+    let p0 = plan[0];
+    if proof.rounds.len() != plan.len()
+        || proof.initial_blocks.len() != p0.arity
+        || proof.initial_blocks.iter().any(|c| c.len() != p0.rank)
+        || plan.iter().any(|r| r.bw > crs.max_block_width() || r.rank > crs.mats.len())
+    {
+        return Err(TailError::Shape);
+    }
+    let mut blocks: &[Commit<R>] = &proof.initial_blocks;
+    for (rnd, (step, rp)) in proof.rounds.iter().zip(&plan).enumerate() {
+        let (bw, a) = (rp.bw, rp.arity);
+        let is_final = rnd + 1 == plan.len();
+        let next_shape_ok = match (&step.next_blocks, plan.get(rnd + 1)) {
+            (None, None) => true,
+            (Some(nb), Some(np)) => nb.len() == np.arity && nb.iter().all(|c| c.len() == np.rank),
+            _ => false,
+        };
+        if step.cross.len() != R::LANES
+            || step.cross.iter().any(|c| c.len() != 2 * a - 2)
+            || !next_shape_ok
+            || step.jl.is_some() != rp.jl_bound_sq.is_some()
+        {
+            return Err(TailError::Shape);
+        }
+        for l in lanes.iter_mut() {
+            l.resize(a * bw, R::zero());
+        }
+        if let (Some(jl), Some(b_sq)) = (&step.jl, rp.jl_bound_sq) {
+            verify_jl(tr, rnd, b_sq, jl, &mut lanes, &mut rhs)?;
+        }
+        absorb_cross(tr, &step.cross);
+        let x = R::fold_challenge(tr, &round_label(rnd, 0));
+        let x_pow = powers(&x, a);
+        let lf: Vec<Vec<R>> = lanes.iter().map(|l| fold_linear(l, bw, a, &x_pow)).collect();
+        let rhs_f: Vec<R> = rhs.iter().zip(&step.cross).map(|(r, c)| fold_rhs(r, c, a, &x_pow)).collect();
+        let t_z = fold_commitments(blocks, a, rp.rank, &x_pow);
+        if is_final {
+            return check_final(crs, rp.out, &lf, &rhs_f, &t_z, &proof.final_witness);
+        }
+        let next_blocks = step.next_blocks.as_ref().expect("checked above");
+        absorb_blocks(tr, next_blocks);
+        let limbs = if rp.out == Output::Decompose { R::LIMBS } else { 1 };
+        for k in 0..R::LANES {
+            let alpha = R::uniform(tr, &round_label(rnd, k + 1));
+            let (l_next, r_next) = batch_into_lane(crs, &lf[k], rhs_f[k], &t_z, &alpha, limbs);
+            lanes[k] = l_next;
+            rhs[k] = r_next;
+        }
+        blocks = next_blocks;
+    }
+    Err(TailError::Shape)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The two rings.
+
+impl TailRing for crate::lab::Ring71 {
+    const CHAL_L1: u64 = 2 * crate::ring71::FOLD_WEIGHT71 as u64;
+    fn growth_sq(arity: usize) -> Option<u128> {
+        // Measured max_k E||x^k||^2 (reduced coefficients): 85, 27,560, 6.9e6.
+        match arity {
+            2 => Some(1 << 8),
+            3 => Some(1 << 16),
+            4 => Some(1 << 24),
+            _ => None,
+        }
+    }
+    /// `Tr(X^0) = 70` and `Tr(X^k) = -1` for `1 <= k <= 69`.
+    fn trace(&self) -> Fp {
+        let c = self.coeff().0;
+        let sum = c.iter().fold(Fp::ZERO, |a, &v| a + v);
+        c[0] * Fp::new(71) - sum
+    }
+    /// The trace dual of `X^i` is `(X^-i - X) / 71`, with `X^-i = X^(71 - i)` and
+    /// `X^70 = -(1 + X + .. + X^69)`.
+    fn coeff_dual(w: &[Fp]) -> Self {
+        use crate::ring71::{DEG71, Ring71Coeff};
+        assert_eq!(w.len(), DEG71);
+        // Coefficients modulo X^71 - 1 (index 70 is X^70), then reduce X^70.
+        let mut lift = [Fp::ZERO; DEG71 + 1];
+        let mut total = Fp::ZERO;
+        for (i, &wi) in w.iter().enumerate() {
+            lift[(71 - i) % 71] += wi;
+            total += wi;
+        }
+        lift[1] -= total;
+        let inv71 = Fp::new(71).inverse();
+        let top = lift[DEG71];
+        let c: [Fp; DEG71] = core::array::from_fn(|k| (lift[k] - top) * inv71);
+        crate::lab::Ring71::from_ntt(Ring71Coeff(c).to_ntt()).expect("a reduced element")
+    }
+}
+
+impl TailRing for crate::lab_ring64::Ring64 {
+    const CHAL_L1: u64 = crate::challenge::FOLD_CHALLENGE_L1 as u64;
+    fn growth_sq(arity: usize) -> Option<u128> {
+        // E||x^k||^2 = 1, 16, 491, 21,701 (measured; 16 is exact).
+        match arity {
+            2 => Some(1 << 5),
+            3 => Some(1 << 10),
+            4 => Some(1 << 16),
+            _ => None,
+        }
+    }
+    /// `Tr(X^k) = 64 [k = 0]`.
+    fn trace(&self) -> Fp {
+        self.coeff().0[0] * Fp::new(64)
+    }
+    /// The trace dual of `X^i` is `X^-i / 64 = -X^(64 - i) / 64` for `i >= 1`.
+    fn coeff_dual(w: &[Fp]) -> Self {
+        use crate::ring64::{RING_DIM, Ring64Coeff};
+        assert_eq!(w.len(), RING_DIM);
+        let inv64 = Fp::new(64).inverse();
+        let mut c = [Fp::ZERO; RING_DIM];
+        c[0] = w[0] * inv64;
+        for i in 1..RING_DIM {
+            c[RING_DIM - i] = -(w[i] * inv64);
+        }
+        Self(Ring64Coeff(c).to_ntt())
+    }
+}
