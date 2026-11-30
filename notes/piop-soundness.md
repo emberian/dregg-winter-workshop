@@ -112,11 +112,10 @@ soundness is a separate theorem, and the composition is a corollary.
 
 ### Open, in order
 
-1. **Whole-run GKR placement.** As `runGood_zc` for the second `mapM'`: the GKR of `ti` with
-   `gkrTables d = l1 ++ ti :: l2` runs at offset `2 + Σ_zc zcC + Σ_{l1} gkrC`, with `alpha`,
-   `beta` the first two challenges; an accepting run gives `GkrAcc` there (`ClaimsOk` on the
-   sub-list of claims). Then `count_middle` with `gkrV_sound` gives, per table, "roots false"
-   bounded.
+1. **Whole-run GKR placement: done** (`runGood_gkr`, `verify_gkr_sound` in `PiopSoundGkr`):
+   for `gkrTables d = l1 ++ ti :: l2` the GKR runs at `gkrOff d l1 = 2 + Σ_zc zcC + Σ_{l1}
+   gkrC` with `alpha`, `beta` the first two challenges, and the runs that accept with claims
+   holding while `ti`'s top roots are not `trueRoots` are at most `1 + Σ (2K + 3m)` of `|S|`.
 2. **Balance on true roots.** If every GKR table's top message has true roots, `rootOf bi k` is
    `upN (leafTab (bi, k)) n 0` (the term's table is in `gkrTables` when it exists), so the
    balance passing gives `BalEvent` on the bus's rows `(num(x), tuple(x))` over its terms

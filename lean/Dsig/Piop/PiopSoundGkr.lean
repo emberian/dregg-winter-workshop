@@ -973,4 +973,169 @@ theorem gkrV_sound (hι : NodeEmb ι) (S : List F) (hS : S.Nodup) (pre0 : List F
 
 end GkrTable
 
+/-! ## 8. The GKRs inside the whole run -/
+
+section GkrRun
+
+variable {F : Type} [LawfulField F] [DecidableEq F] (ι : Fp61 → F) (P : List F → Nat → List F)
+  (d : CanonicalDescriptor) (pub C : TableAssignment) (deferred : List (Nat × Nat))
+
+/-- The verifier's per-table GKR step inside `verify`. -/
+def gkrStep (alpha : F) (bp : List F) (ti : Nat) (s : ISt F) :
+    Except Err (List (List ((Nat × Nat) × (F × F)) × List (Claim F)) × ISt F) := do
+  let ((rs, cls), s) ← gkrV ι (interactive P) d pub deferred alpha bp ti s
+  .ok ([(rs, cls)], s)
+
+theorem gkrStep_adv (alpha : F) (bp : List F) (ti : Nat) (s s' : ISt F) (o) 
+    (h : gkrStep ι P d pub deferred alpha bp ti s = .ok (o, s')) : Adv (gkrC d ti) (gkrM d ti) s s' := by
+  unfold gkrStep at h
+  obtain ⟨⟨⟨rs, cls⟩, s1⟩, h1, h⟩ := bind_ok h
+  cases h
+  exact gkrV_adv ι P d pub deferred alpha bp ti h1
+
+/-- The offset of table `ti`'s GKR when `gkrTables d = l1 ++ ti :: l2`. -/
+def gkrOff (l1 : List Nat) : Nat := 2 + ((zcTables d).map (zcC d)).sum + (l1.map (gkrC d)).sum
+
+def gkrK (l1 : List Nat) : Nat := ((zcTables d).map (zcM d)).sum + (l1.map (gkrM d)).sum
+
+/-- **Where each GKR runs.** In an accepting run whose claims hold, the GKR of table `ti` with
+`gkrTables d = l1 ++ ti :: l2` runs after `alpha`, `beta`, every zerocheck and the GKRs of
+`l1`, with `alpha` and `beta` the first two challenges, and accepts with its claims holding. -/
+theorem runGood_gkr (u : List F) (l1 l2 : List Nat) (ti : Nat) (hg : gkrTables d = l1 ++ ti :: l2)
+    (h : RunGood ι P d pub C deferred u = true) :
+    gkrOff d l1 + gkrC d ti ≤ u.length ∧
+    GkrAcc ι P d pub C deferred (u.getD 0 zero) (powers (u.getD 1 zero) (maxArity d)) ti
+      (u.take (gkrOff d l1)) (gkrK d l1) (u.drop (gkrOff d l1 + gkrC d ti))
+      ((u.drop (gkrOff d l1)).take (gkrC d ti)) = true := by
+  unfold RunGood at h
+  generalize hv : verify ι (interactive P) d pub deferred ⟨[], u, 0⟩ = v at h
+  rcases v with e | cls
+  · cases h
+  have hcl : ClaimsOk ι d pub C deferred cls := of_decide_eq_true h
+  unfold verify at hv
+  dsimp only at hv
+  split at hv
+  · obtain ⟨_, h, _⟩ := bind_ok hv; cases h
+  obtain ⟨s0, h0, hv⟩ := bind_ok hv
+  rw [blobs_interactive] at h0
+  cases h0
+  obtain ⟨⟨alpha, s1⟩, h1, hv⟩ := bind_ok hv
+  obtain ⟨⟨beta, s2⟩, h2, hv⟩ := bind_ok hv
+  dsimp only at hv
+  obtain ⟨⟨zcl, s3⟩, h3, hv⟩ := bind_ok hv
+  obtain ⟨⟨gk, s4⟩, h4, hv⟩ := bind_ok hv
+  obtain ⟨_, _, hv⟩ := bind_ok hv
+  obtain ⟨_, _, hv⟩ := bind_ok hv
+  cases hv
+  have hzc := mapM'_adv (zerocheckV ι (interactive P) d pub deferred) (zcC d) (zcM d)
+    (fun x s s' o h => zerocheckV_adv ι P d pub deferred x h) _ _ _ _ h3
+  rw [hg] at h4
+  obtain ⟨t1, t2, ox, hadv, hx, hsub⟩ := mapM'_mid (gkrStep ι P d pub deferred alpha (powers beta (maxArity d)))
+    (gkrC d) (gkrM d) (fun x s s' o h => gkrStep_adv ι P d pub deferred _ _ x s s' o h) ti l1 l2 s3 s4 gk h4
+  obtain ⟨ha1, hs1⟩ := draw_adv P h1
+  obtain ⟨ha2, hs2⟩ := draw_adv P h2
+  have ha := adv_trans (adv_trans (adv_trans ha1 ha2) hzc) hadv
+  have hb := gkrStep_adv ι P d pub deferred _ _ ti _ _ _ hx
+  -- alpha and beta are the first two challenges
+  obtain ⟨_, rfl⟩ := ha1
+  obtain ⟨_, rfl⟩ := ha2
+  have hu0 : u.getD 0 zero = alpha := by
+    cases u with
+    | nil => simp at hs1
+    | cons a u => simp at hs1; simp [hs1]
+  have hu1 : u.getD 1 zero = beta := by
+    cases u with
+    | nil => simp at hs1
+    | cons a u =>
+      cases u with
+      | nil => simp at hs2
+      | cons b u => simp at hs2; simp [hs2]
+  rw [hu0, hu1]
+  obtain ⟨hal, rfl⟩ := ha
+  obtain ⟨hbl, -⟩ := hb
+  simp only [List.length_drop] at hal hbl
+  have eo : 0 + 1 + 1 + ((zcTables d).map (zcC d)).sum + (l1.map (gkrC d)).sum = gkrOff d l1 := by
+    unfold gkrOff; omega
+  have ek : 0 + 0 + 0 + ((zcTables d).map (zcM d)).sum + (l1.map (gkrM d)).sum = gkrK d l1 := by
+    unfold gkrK; omega
+  rw [eo] at hal hbl hx
+  rw [ek] at hx
+  refine ⟨by omega, ?_⟩
+  have esplit : ∀ (o c : Nat), (u.drop o).take c ++ u.drop (o + c) = u.drop o := by
+    intro o c; rw [← List.drop_drop, List.take_append_drop]
+  unfold GkrAcc
+  rw [esplit]
+  unfold gkrStep at hx
+  obtain ⟨⟨⟨rs, cls'⟩, s5⟩, h5, hx⟩ := bind_ok hx
+  cases hx
+  simp only [List.nil_append, Nat.zero_add] at h5
+  rw [h5]
+  apply decide_eq_true
+  intro c hc
+  apply hcl c
+  apply List.mem_append_right
+  exact List.mem_flatMap.mpr ⟨(rs, cls'), hsub _ List.mem_cons_self, hc⟩
+
+theorem getD_append_left' {α : Type} (x w : List α) (i : Nat) (z : α) (h : i < x.length) :
+    (x ++ w).getD i z = x.getD i z := by
+  simp only [List.getD_eq_getElem?_getD, List.getElem?_append_left h]
+
+/-- The roots of table `ti`'s top message differ from the true roots, for the prefix `x` of the
+run (`alpha`, `beta` its first two challenges). -/
+def GkrBad (l1 : List Nat) (ti : Nat) (x : List F) : Bool :=
+  decide (roots (P x (gkrK d l1)) (termsOf d ti).length
+    ≠ trueRoots (d.tables.getD ti ⟨"", 0, []⟩).logRows
+        (leafTabs ι d pub C deferred (x.getD 0 zero) (powers (x.getD 1 zero) (maxArity d)) ti))
+
+/-- **The GKR clause over the whole run.** For a GKR table `ti` (`gkrTables d = l1 ++ ti :: l2`),
+the runs of `verify` that accept with every claim holding on `C` while `ti`'s top message has
+roots other than the true trees' are at most `1 + Σ_{m=1}^{n-1} (2K + 3m)` of `|S|`. -/
+theorem verify_gkr_sound (hι : NodeEmb ι) (S : List F) (hS : S.Nodup) (l1 l2 : List Nat) (ti : Nat)
+    (hg : gkrTables d = l1 ++ ti :: l2) (hN : 1 ≤ (d.tables.getD ti ⟨"", 0, []⟩).logRows)
+    (haff : ∀ bk ∈ termsOf d ti, TermAffine (termAt d bk)) :
+    ((tuples S (numChallenges d)).filter (fun u => RunGood ι P d pub C deferred u &&
+        GkrBad ι P d pub C deferred l1 ti (u.take (gkrOff d l1)))).length * S.length
+      ≤ (1 + gkrLE (termsOf d ti).length ((d.tables.getD ti ⟨"", 0, []⟩).logRows - 1) 1)
+        * S.length ^ numChallenges d := by
+  have hle : gkrOff d l1 + gkrC d ti ≤ numChallenges d := by
+    unfold numChallenges gkrOff
+    rw [hg]
+    simp only [List.map_append, List.map_cons, List.sum_append, List.sum_cons]
+    omega
+  have hN' : numChallenges d = gkrOff d l1 + gkrC d ti + (numChallenges d - (gkrOff d l1 + gkrC d ti)) := by
+    omega
+  have ho : 2 ≤ gkrOff d l1 := by unfold gkrOff; omega
+  rw [hN']
+  apply count_middle S _ _ _ _ _
+    (fun x z y => GkrBad ι P d pub C deferred l1 ti x &&
+      GkrAcc ι P d pub C deferred (x.getD 0 zero) (powers (x.getD 1 zero) (maxArity d)) ti x
+        (gkrK d l1) z y)
+  · intro x y z hx hy _ hgd
+    have hxl := tuples_length S _ x hx
+    have hyl := tuples_length S _ y hy
+    simp only [Bool.and_eq_true] at hgd
+    obtain ⟨hrun, hbad⟩ := hgd
+    have hu := (runGood_gkr ι P d pub C deferred (x ++ y ++ z) l1 l2 ti hg hrun).2
+    have htx : (x ++ y ++ z).take (gkrOff d l1) = x := by
+      rw [List.append_assoc, ← hxl, List.take_left]
+    rw [htx] at hbad hu
+    rw [List.append_assoc, getD_append_left' x _ 0 zero (by omega),
+      getD_append_left' x _ 1 zero (by omega), ← hxl, List.drop_left, ← hyl, List.take_left,
+      hxl, hyl, ← List.append_assoc,
+      show gkrOff d l1 + gkrC d ti = (x ++ y).length by simp only [List.length_append, hxl, hyl],
+      List.drop_left] at hu
+    simp only [Bool.and_eq_true]
+    exact ⟨hbad, hu⟩
+  · intro x z
+    by_cases hb : GkrBad ι P d pub C deferred l1 ti x = true
+    · have hr := of_decide_eq_true hb
+      refine Nat.le_trans (Nat.mul_le_mul_right _ (length_filter_mono _ _ _ (fun y _ h => by
+        simp only [Bool.and_eq_true] at h; exact h.2)))
+        (gkrV_sound ι P d pub C deferred _ _ ti hι S hS x (gkrK d l1) z hN haff hr)
+    · rw [List.filter_eq_nil_iff.mpr (fun y _ h => by
+        simp only [Bool.and_eq_true] at h; exact hb h.1)]
+      simp
+
+end GkrRun
+
 end Dsig.Piop.Verifier
