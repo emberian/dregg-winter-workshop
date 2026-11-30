@@ -28,7 +28,8 @@
 //!    dot products) and the MPC evaluates the output polynomial at `hat_low - [r_low]`, with `[r_low]` from step 4's
 //!    bits and `P`'s Beaver triples. The key dealer deals neither `r_low` shares nor triples. `[y]` is then
 //!    re-shared to the evaluators through a MAC-checked opening of `y - rho` (`P` deals `[rho]`, `rho_a` to `a`,
-//!    `rho_b` to `b`), so the key dealer's output share is `0` and no unauthenticated share of it leaves the MPC.
+//!    `rho_b` to `b`), so the key dealer's output share is `0`. The evaluators' output shares are plain field
+//!    elements fixed by that checked opening and `P`'s pads; a corrupt evaluator can still change its own.
 //!
 //! No party supplies `W`. With the bits in `{0, 1}`, `w < 4` and the tie, `sum_i 2^i b_i = S mod 2^R` for the
 //! field value `S` of `[r_a] + [r_b] + [r_c]`, so `W = omega^{-r_top}` with `r_top = (S mod 2^R) >> F`
@@ -307,8 +308,9 @@ fn bind_inputs(m: &mut GateMpc, prep: &BindPrep, a_shares: &[(u64, u64)], faults
 
 /// Step 5, then step 6 for a scalar gate: the evaluators input their shares `(c_{j,a}, c_{j,b})` of the bucket's
 /// polynomial coefficients (their `DPF`-rotated table dot products), and the MPC evaluates
-/// `[y] = sum_j [c_j] (hat_low - [r_low])^j` by Horner with `P`'s Beaver triples. Returns the zero checks, the
-/// flags and the value shares of `[y]` (one per party), which are the gate's output shares.
+/// `[y] = sum_j [c_j] (hat_low - [r_low])^j` by Horner with `P`'s Beaver triples, then re-shares it to the
+/// evaluators through the opening of `y - rho`. Returns the zero checks, the flags and the output shares (`0` for
+/// the key dealer).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn bind_finish_scalar_output(
     ctx: &SpdzLayerContext, auth: &DrawRange, prep: &BindPrep, a_shares: &[(u64, u64)], coeffs: &[(u64, u64)], hat_low: u64, gate: usize,
@@ -333,7 +335,7 @@ pub(crate) fn bind_finish_scalar_output(
         }
         acc = m.mul(acc, dx).add(cj);
     }
-    let (c_p, a_p, b_p) = (gate % 3, (gate + 1) % 3, (gate + 2) % 3);
+    let (c_p, a_p, b_p) = (gate % 3, (gate + 1) % 3, (gate + 2) % 3); // the key dealer's slot `c_p` stays 0
     if faults.legacy_output_shares {
         // e86b0d7: the value shares of `[y]` leave the MPC without their MACs, the key dealer's included.
         let mut y = acc.val;
@@ -357,7 +359,6 @@ pub(crate) fn bind_finish_scalar_output(
     }
     let opened = m.open(acc.sub(rho_sh));
     let mut y = [0u64; 3];
-    y[c_p] = 0;
     y[a_p] = fp61_add(opened, rho_a);
     y[b_p] = fp61_sub(rho, rho_a);
     (m.zs, flags, y)
