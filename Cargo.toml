@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/panzk-passkey", "crates/panzk-passkey-vectors", "crates/panzk-prove", "crates/panzk-zkvm"]
+members = ["crates/panzk-passkey", "crates/panzk-passkey-vectors", "crates/panzk-prove", "crates/panzk-xorand", "crates/panzk-zkvm"]
 
 [workspace.package]
 version = "0.1.0"
