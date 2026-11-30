@@ -13,12 +13,16 @@
 //! `X^70 = -(1 + X + ... + X^69)`: `c_i = h_i - h_70`. In this basis
 //! `||a b||_inf <= 2 ||a||_1 ||b||_inf` (expansion factor 2).
 //!
-//! **Arithmetic.** A product of two elements has degree at most 138, so it is exact in a
-//! length-256 cyclic NTT over `F_{p61}` (`2^54 | p61 - 1`). [`Ring71Ntt`] is the evaluation of a
-//! reduced element at the 256th roots of unity; [`Ring71Acc`] is the evaluation of a sum of
-//! products (degree at most 138), reduced once by [`Ring71Acc::reduce`]. Matrix-vector products
-//! therefore cost one pointwise multiply-accumulate per entry and one inverse NTT and reduction
-//! per output.
+//! **Arithmetic.** A sum of products of reduced elements has degree at most 138. It is exact on
+//! any evaluation domain whose vanishing polynomial has degree at least 139; `p61 - 1 = 2^54 127`,
+//! so the smallest two-adic one is the 144-slot CRT domain of `(X^128 - 1)(X^16 - C)`
+//! ([`CRT71_LEN`], [`crt_forward`], [`crt_reduce`]). [`Ring71Ntt`] is the evaluation of a reduced
+//! element there; [`Ring71Acc`] is the evaluation of a sum of products, reduced once by
+//! [`Ring71Acc::reduce`]. Matrix-vector products therefore cost 144 pointwise multiply-accumulates
+//! per entry and one reduction per output. That the circuit is the product of the field for all
+//! inputs is `Dsig.Crypto.Ring71Crt.crt71_mul`, checked by the kernel on the data of
+//! `lean/Dsig/Crypto/Ring71CrtData.lean`, which `tests::crt_certificate_is_the_lean_data` pins
+//! to these two maps.
 
 use std::sync::OnceLock;
 
@@ -31,8 +35,8 @@ use crate::ring64::{centered_fp, fp_from_signed};
 pub const DEG71: usize = 70;
 /// `71`: the cyclotomic index.
 pub const IDX71: usize = 71;
-/// NTT length: products have degree at most `2 * 69 = 138 < 256`.
-pub const NTT71_LEN: usize = 256;
+/// Slots of the evaluation domain: [`CRT71_LEN`].
+pub const NTT71_LEN: usize = CRT71_LEN;
 /// Bitpacked wire width: `70 * 61 = 4270` bits, 534 bytes (the two top bits are zero).
 pub const RING71_WIRE_BYTES: usize = 534;
 
@@ -40,7 +44,7 @@ pub const RING71_WIRE_BYTES: usize = 534;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ring71Coeff(pub [Fp; DEG71]);
 
-/// Evaluation of a reduced element (degree at most 69) at the 256th roots of unity.
+/// Evaluation of a reduced element (degree at most 69) on the CRT domain ([`crt_forward`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ring71Ntt(pub [Fp; NTT71_LEN]);
 
@@ -53,14 +57,13 @@ struct Tables {
     stages: Vec<Vec<Fp>>,
     /// The same for the inverse transform.
     inv_stages: Vec<Vec<Fp>>,
-    inv_n: Fp,
 }
 
 fn tables() -> &'static Tables {
     static TAB: OnceLock<Tables> = OnceLock::new();
     TAB.get_or_init(|| {
         let stage = |inverse: bool| -> Vec<Vec<Fp>> {
-            (0..8)
+            (0..7)
                 .map(|s| {
                     let w = Fp::two_adic_generator(s + 1);
                     let w = if inverse { w.inverse() } else { w };
@@ -68,30 +71,8 @@ fn tables() -> &'static Tables {
                 })
                 .collect()
         };
-        Tables { stages: stage(false), inv_stages: stage(true), inv_n: Fp::new(NTT71_LEN as u64).inverse() }
+        Tables { stages: stage(false), inv_stages: stage(true) }
     })
-}
-
-/// In-place cyclic NTT of length 256 (natural order in and out).
-fn ntt256(a: &mut [Fp; NTT71_LEN], stages: &[Vec<Fp>]) {
-    let shift = usize::BITS - 8;
-    for i in 0..NTT71_LEN {
-        let j = i.reverse_bits() >> shift;
-        if i < j {
-            a.swap(i, j);
-        }
-    }
-    for (s, tw) in stages.iter().enumerate() {
-        let half = 1usize << s;
-        for base in (0..NTT71_LEN).step_by(2 * half) {
-            for j in 0..half {
-                let u = a[base + j];
-                let v = a[base + j + half] * tw[j];
-                a[base + j] = u + v;
-                a[base + j + half] = u - v;
-            }
-        }
-    }
 }
 
 impl Ring71Coeff {
@@ -129,14 +110,11 @@ impl Ring71Coeff {
     }
 
     pub fn to_ntt(&self) -> Ring71Ntt {
-        let mut a = [Fp::ZERO; NTT71_LEN];
-        a[..DEG71].copy_from_slice(&self.0);
-        ntt256(&mut a, &tables().stages);
-        Ring71Ntt(a)
+        Ring71Ntt(crt_forward(&self.0))
     }
 
     /// The product, by schoolbook convolution modulo `X^71 - 1` and reduction by `Phi_71`.
-    /// Reference for the NTT path.
+    /// Reference for the evaluation path.
     pub fn mul_schoolbook(&self, rhs: &Self) -> Self {
         let mut h = [Fp::ZERO; IDX71];
         for i in 0..DEG71 {
@@ -228,8 +206,8 @@ pub const CRT71_HI: usize = 16;
 /// degree 144, above the degree 138 of any sum of products of reduced elements. The two factors
 /// are coprime because a common root `r` would give `C^8 = r^128 = 1`, and `C^8 = w_16 != 1`.
 /// The bilinear complexity of multiplication in `F_{p^70}` is `2 * 70 - 1 = 139`, so no
-/// evaluation-based product of reduced elements needs fewer than 139 slots; the 256-slot NTT
-/// above uses 256.
+/// evaluation-based product of reduced elements has fewer than 139 slots; a single power-of-two
+/// NTT would need 256.
 pub const CRT71_LEN: usize = CRT71_LO + CRT71_HI;
 
 struct CrtTables {
@@ -435,17 +413,10 @@ impl Ring71Acc {
         }
     }
 
-    /// Inverse NTT, then reduction modulo `X^71 - 1` and by `Phi_71`. Exact for any sum of
-    /// products of reduced elements: their degree is at most 138, below 256.
+    /// Interpolation on the CRT domain, then reduction modulo `X^71 - 1` and by `Phi_71`. Exact
+    /// for any sum of products of reduced elements: their degree is at most 138, below 144.
     pub fn reduce(&self) -> Ring71Coeff {
-        let t = tables();
-        let mut a = self.0;
-        ntt256(&mut a, &t.inv_stages);
-        let mut h = [Fp::ZERO; IDX71];
-        for (k, v) in a.iter().enumerate() {
-            h[k % IDX71] += *v * t.inv_n;
-        }
-        reduce_cyclic(&h)
+        crt_reduce(&self.0)
     }
 }
 
@@ -603,7 +574,7 @@ mod tests {
     /// The coset slots carry the product's top: with them zeroed (only `X^128 - 1`, degree
     /// 128 < 139), the product `X^69 * X^69 = X^138` wraps to `X^10` and is reduced wrongly.
     #[test]
-    fn tooth_crt_without_the_coset_slots_is_wrong() {
+    fn crt_without_the_coset_slots_gets_x69_squared_wrong() {
         let mut x69 = [Fp::ZERO; DEG71];
         x69[69] = Fp::ONE;
         let x = crt_forward(&x69);
@@ -622,6 +593,12 @@ mod tests {
         let mut x = [Fp::ZERO; DEG71];
         x[1] = Fp::ONE;
         let pts: Vec<Fp> = crt_forward(&x).to_vec();
+        // The slot order the module documents: `w_128^s`, then `w_2048 w_16^(s - 128)`.
+        let (w128, w16, g) = (Fp::two_adic_generator(7), Fp::two_adic_generator(4), Fp::two_adic_generator(11));
+        for s in 0..CRT71_LEN {
+            let want = if s < CRT71_LO { w128.pow(s as u64) } else { g * w16.pow((s - CRT71_LO) as u64) };
+            assert_eq!(pts[s], want, "slot {s}");
+        }
         // The forward map is the evaluation at the points: on the basis `X^i`, slot `s` is `x_s^i`.
         for i in 0..DEG71 {
             let mut e = [Fp::ZERO; DEG71];

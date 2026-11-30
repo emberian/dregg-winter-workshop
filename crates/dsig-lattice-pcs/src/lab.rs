@@ -79,7 +79,7 @@ pub trait LabRing: Copy + Eq + core::fmt::Debug + Send + Sync + 'static {
 /// [`LabRing::from_wire`], the challenge samplers, [`Ring71::from_ntt`]) yields the evaluation of a
 /// reduced element (a polynomial of degree at most 69); `add`, `sub`, `scale_fp` and `mul` keep
 /// that property. The products the protocol computes slot by slot are exact only for such
-/// vectors: for an arbitrary vector of 256 slots, the slotwise product and the product of the
+/// vectors: for an arbitrary vector of 144 slots, the slotwise product and the product of the
 /// reductions differ, and a forged commitment could multiply to zero against a challenge while
 /// hashing as a nonzero element (`tooth_a_non_canonical_slot_vector_cannot_enter_a_proof`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -648,8 +648,9 @@ mod tests {
         assert!(pack_final::<Ring71>(&[FINAL_MAX_ABS71 + 1]).is_none());
     }
 
-    /// An arbitrary vector of 256 slots is not an element. The one-hot `e0` (a 1 in slot 0)
-    /// reduces to the nonzero `256^-1 (1 + X + ... + X^42)`, so it hashes as that element; but a
+    /// An arbitrary vector of 144 slots is not an element. The one-hot `e0` (a 1 in slot 0, the
+    /// evaluation at 1) reduces to a nonzero element, the column `crt_reduce(e_0)`, so it hashes as
+    /// that element; but a
     /// weight-34 challenge `x` with coefficient sum 0 has slot 0 equal to 0, so the slotwise product
     /// `e0 * x^2` is the zero vector. A commitment entry `e0` would then fold to zero against such
     /// challenges (about one in 23) while the transcript bound a nonzero element: the Ajtai check
