@@ -10,8 +10,10 @@
 //! * `rot_w16`: the same rotated weight per output channel to `[-32512, 32512]`, as two stacked base-255 digit planes
 //!   ([`DigitWeight`], `lpn_digits`): one mask and one upload, twice the columns for the miner and the corrections.
 //!
-//! The custodian-side online rotation `x -> R x` of the activation shares (each custodian on its own `Fp61` share,
-//! no communication) is timed separately as `rotate_3custodians`. Not timed (common to every encoding): the
+//! The custodian-side online rotation of the activation shares (each custodian on its own `Fp61` share, no
+//! communication) is timed separately as `rotate_3custodians`. In the field it is the unnormalized `x -> x D H`
+//! ([`signed_fwht_fp61`]); the `1 / sqrt(1024) = 2^-5` of the orthonormal `R` folds into the static scale of the
+//! following `int8` conversion, a shift. Not timed (common to every encoding): the
 //! conversion of the rotated `Fp61` activation shares to `int8` shares modulo `M31` (a truncation and a range
 //! check) and the lift of the outputs back to `Fp61`.
 //!
@@ -83,6 +85,7 @@ fn quantize_rows(rows: &[f32], n: usize, k: usize, lim: i32) -> (Vec<i32>, Vec<f
     (w, per.into_iter().map(|p| p.1).collect())
 }
 
+/// Uniform `int8` input, `-128` included.
 fn input(t: usize, k: usize, seed: u64) -> Vec<i8> {
     let mut s = seed | 1;
     (0..t * k)
@@ -90,7 +93,7 @@ fn input(t: usize, k: usize, seed: u64) -> Vec<i8> {
             s ^= s << 13;
             s ^= s >> 7;
             s ^= s << 17;
-            ((s >> 20) % 255) as i32 - 127
+            ((s >> 20) % 256) as i32 - 128
         })
         .map(|v| v as i8)
         .collect()
