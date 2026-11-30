@@ -56,6 +56,27 @@ impl Party {
     /// product of those bits is computed with verified products and opened (MAC-checked) to `d`'s evaluators, which
     /// reveals only the rejection. Running out of masks (negligible probability) aborts.
     pub(super) fn df_mask_bits(&mut self, d: usize, n: usize) -> Au {
+        let t0 = std::time::Instant::now();
+        let r = if self.stubs.iter().any(|s| s == "df_bits") { self.stub_mask_bits(d, n) } else { self.df_mask_bits_inner(d, n) };
+        *self.comp_ms.entry("df_mask_bits").or_default() += t0.elapsed().as_secs_f64() * 1e3;
+        r
+    }
+
+    /// Measurement stub (`measure_stubs` only): mask bits from the seed `a` and `b` share, so both know `u`. No
+    /// messages and no products; it exists to time the layer with dealer-free mask generation removed.
+    fn stub_mask_bits(&mut self, d: usize, n: usize) -> Au {
+        let (c, d, a, b) = self.begin(Some(d));
+        let nb = 61 * n;
+        let v = if self.id == d {
+            None
+        } else {
+            let mut s = self.ps(if self.id == a { b } else { a }, "stub/bits", c);
+            Some((0..nb).map(|_| (s.u128() & 1) as u64).collect::<Vec<u64>>())
+        };
+        self.auth_known([a, b], v.as_deref(), nb)
+    }
+
+    fn df_mask_bits_inner(&mut self, d: usize, n: usize) -> Au {
         const NB: usize = 61;
         let m = n + n / 16 + 128;
         let bits = self.df_bits(d, NB * m);
@@ -93,6 +114,18 @@ impl Party {
 
     /// `prod_r (x - r)` by a tree of verified products; returns the value and the dealer whose evaluators hold it.
     pub(super) fn df_poly_roots(&mut self, x: &Au, roots: &[i64]) -> (Au, usize) {
+        let t0 = std::time::Instant::now();
+        let r = if self.stubs.iter().any(|s| s == "df_poly") {
+            // Measurement stub (`measure_stubs` only): no check at all.
+            (Au::zeros(x.len()), (self.call % 3) as usize)
+        } else {
+            self.df_poly_roots_inner(x, roots)
+        };
+        *self.comp_ms.entry("df_poly_roots").or_default() += t0.elapsed().as_secs_f64() * 1e3;
+        r
+    }
+
+    fn df_poly_roots_inner(&mut self, x: &Au, roots: &[i64]) -> (Au, usize) {
         assert!(roots.len() >= 2, "df_poly_roots: degree {}", roots.len());
         let n = x.len();
         let mut fs: Vec<Au> = roots.iter().map(|&r| self.add_const(x, fp_from_i128(-(r as i128)))).collect();
@@ -119,6 +152,13 @@ impl Party {
 
     /// `sum_j coef_j x^j` (field coefficients, degree `>= 2`) by Horner's rule on verified products.
     pub(super) fn df_poly_eval(&mut self, x: &Au, coef: &[u64]) -> Au {
+        let t0 = std::time::Instant::now();
+        let r = self.df_poly_eval_inner(x, coef);
+        *self.comp_ms.entry("df_poly_eval").or_default() += t0.elapsed().as_secs_f64() * 1e3;
+        r
+    }
+
+    fn df_poly_eval_inner(&mut self, x: &Au, coef: &[u64]) -> Au {
         let kk = coef.len() - 1;
         assert!(kk >= 2);
         let ident: Vec<u32> = (0..x.len() as u32).collect();
