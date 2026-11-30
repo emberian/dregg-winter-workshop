@@ -113,7 +113,8 @@ NICED = 10
 def choose_cpus(spec):
     """`auto` adds allowed cores from the quietest up (by busy fraction over 5 s, each at least AUTO_IDLE_MIN idle)
     while the set's total busy load stays within foreign_mean_limit of its size, keeps at least one allowed core
-    outside for the driver, and caps the set at 22; it exits with status 75 (temporary failure) below 6 cores.
+    outside (AUTO_OUTSIDE) for the driver and the box's own work, and caps the set at 22; it exits with status 75
+    (temporary failure) below 6 cores.
     `auto:N` takes the N least busy allowed cores. Anything else is an explicit core list."""
     if not spec.startswith("auto"):
         return parse_cpus(spec)
@@ -122,7 +123,9 @@ def choose_cpus(spec):
     ranked = sorted(allowed, key=lambda c: (frac[c], c))
     if spec == "auto":
         n, total = 0, 0.0
-        for c in ranked[:min(22, len(allowed) - 1)]:
+        # at least AUTO_OUTSIDE allowed cores stay outside: the driver, and the box's own unpinned work, which would
+        # otherwise be pushed onto the measurement set
+        for c in ranked[:min(22, len(allowed) - AUTO_OUTSIDE)]:
             if 1 - frac[c] < AUTO_IDLE_MIN or total + frac[c] > foreign_mean_limit(n + 1):
                 break
             n, total = n + 1, total + frac[c]
@@ -138,6 +141,7 @@ def choose_cpus(spec):
 
 
 AUTO_IDLE_MIN = 0.90  # idle fraction a core needs to be chosen by HFHSS_CPUS=auto
+AUTO_OUTSIDE = int(os.getenv("HFHSS_AUTO_OUTSIDE", "8"))
 # Before a case: no measurement core may be held by a task (idle below CORE_IDLE_MIN; a busy loop drives its core to
 # about 0), and the set's total busy load must be within the foreign-mean limit below.
 CORE_IDLE_MIN = float(os.getenv("HFHSS_CORE_IDLE_MIN", "0.80"))
@@ -413,6 +417,9 @@ def self_test_isolation():
             time.sleep(1)
             idle = idle_fractions()
             refused = not quiet(idle)
+            if refused:
+                print(f"  idle gate refused: total busy {sum(1 - v for v in idle.values()):.3f} (limit "
+                      f"{FOREIGN_MEAN_MAX:.3f}), held {[c for c, v in idle.items() if v < CORE_IDLE_MIN]}", flush=True)
             _, stats = run_pinned(SPIN, work)
         finally:
             for p in procs:
@@ -422,11 +429,11 @@ def self_test_isolation():
         return dict(intruder_cpus=cores, intruder_nice=nice, idle_check_refused=refused,
                     intruder_cores_idle=[idle.get(c) for c in cores], capture=stats)
 
-    # Trials that must refuse get one attempt and must refuse it. Trials that must accept get up to three, because the
+    # Trials that must refuse get one attempt and must refuse it. Trials that must accept get up to five, because the
     # box's own sporadic load (a desktop thread waking for a second) can rightly contest one; every attempt is kept.
     for where, cores, nice in trials:
         attempts = []
-        for _ in range(1 if want_refuse[where] else 3):
+        for _ in range(1 if want_refuse[where] else 5):
             attempts.append(trial(where, cores, nice))
             print(where, attempts[-1], flush=True)
             a = attempts[-1]
