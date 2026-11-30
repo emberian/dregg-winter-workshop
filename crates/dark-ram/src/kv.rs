@@ -277,7 +277,6 @@ impl<R: RamBackend> KvStore<R> {
         if need > 1u64 << self.ram.n_bits() {
             return Err(KvError::Capacity);
         }
-        self.inserts += 1;
         let before = self.snapshot();
         let ks = self.mpc.share(&[key]);
         let vs = self.mpc.share(val);
@@ -299,6 +298,8 @@ impl<R: RamBackend> KvStore<R> {
             self.finish("insert", before);
             return Err(KvError::Full);
         }
+        // Counted only once the insert proceeds (a refused insert allocates nothing).
+        self.inserts += 1;
         let (c_, mid, lc) = (p.c(), p.c() / 2, p.c().div_ceil(2));
         for d in 0..p.height {
             let s = self.child_step(&cur, k)?;

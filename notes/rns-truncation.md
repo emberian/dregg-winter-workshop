@@ -35,6 +35,8 @@ Departures from Gemini's sketch, and why:
 | `crt_gap` | an integer in `(-M/2, M/2)` that is `0` mod `p61` and `delta != 0` mod `m61`, `|delta| <= 4`, has size `>= 2^119` |
 | `range_rns_sound` | `range_check_rns` accepting forces the output to be one integer in `{0..3}` and `w` congruent mod `M` to an integer in `[-3 2^k + 3, 4 2^k)`, for any `w` |
 
+Over a run the per-opening bounds add up (union bound): `Party::rns_stat_dist` accumulates `n 2^(vb + 1 - 119)` per call. About `8.5 M` openings at 48 tokens give `2^-47` if every one has `vb = 48`; an opening at `vb = 58` costs `2^-60` alone, so a run where most truncations had `vb = 58` would reach about `2^-37`, below the repo's `2^-40` target. The real figure needs the call mix of the two-plane pipeline (open, section 6).
+
 The privacy statement covers a custodian's whole view of one gate. The dealer `d` receives nothing. An evaluator receives the dealer's padded hand-over and the other evaluator's half (uniform pads and masked values whose sum is `xhat`), and computes its output shares from `xhat` and its own seeds (`cpub` from `xhat`, the `q_ab` from its seeds). So its view is a function of its seeds and `xhat`, and `opening_stat_dist` bounds it. Composition across gates is the usual one: each later opening is masked by fresh pair masks.
 
 ## 3. Malicious security

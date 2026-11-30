@@ -52,6 +52,12 @@ mod dealerfree;
 mod vgates;
 #[path = "rnsgates.rs"]
 pub mod rnsgates;
+#[path = "rnsspline.rs"]
+pub mod rnsspline;
+#[path = "ring.rs"]
+pub mod ring;
+#[path = "ringmpc.rs"]
+mod ringmpc;
 pub(crate) use vgates::interp_coeffs;
 #[path = "pcgcorr.rs"]
 mod pcgcorr;
@@ -223,6 +229,8 @@ pub struct Party {
     pub bit_checked: u64,
     /// Elements truncated by the two-plane pair-seeded truncation ([`Party::trunc_rns`]).
     pub rns_truncated: u64,
+    /// Union bound on the statistical distance of this run's `trunc_rns` openings, `sum n 2^(vb + 1 - K)`.
+    pub rns_stat_dist: f64,
     /// Elements of dealt (dealer-MAC'd) correlations this custodian produced as a dealer: every dealt correlation
     /// passes through [`Party::mac_corr`]. Zero under `--dealer-free` (deleted-path counter).
     pub dealt_elements: std::sync::atomic::AtomicU64,
@@ -323,6 +331,7 @@ impl Party {
             trunc_dual: false,
             bit_checked: 0,
             rns_truncated: 0,
+            rns_stat_dist: 0.0,
             dealt_elements: std::sync::atomic::AtomicU64::new(0),
             comp_ms: std::collections::BTreeMap::new(),
             mask_pool: [(Au::zeros(0), 0), (Au::zeros(0), 0), (Au::zeros(0), 0)],

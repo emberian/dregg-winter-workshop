@@ -209,6 +209,10 @@ fn rotated(g: &AesGgm, key: &DpfKey, s: u64, sc: &mut DpfScratch) -> Vec<u64> {
 impl DpfRam {
     /// Tensor reads of `idx` (one prep per access), `shape.r_bits + shape.c_bits == n_bits`. Three rounds.
     pub fn read_batch_tensor(&mut self, ctx: &mut PartyCtx, chan: &mut impl Chan3, shape: TensorShape, idx: &[RssIndex2], preps: &[TensorPrep]) -> Result<Vec<RssVec>, RamError> {
+        self.guarded(ctx, chan, |s, ctx, chan| s.read_batch_tensor_inner(ctx, chan, shape, idx, preps))
+    }
+
+    fn read_batch_tensor_inner(&mut self, ctx: &mut PartyCtx, chan: &mut impl Chan3, shape: TensorShape, idx: &[RssIndex2], preps: &[TensorPrep]) -> Result<Vec<RssVec>, RamError> {
         assert_eq!(idx.len(), preps.len());
         if shape.r_bits + shape.c_bits != self.mem.n_bits {
             return Err(RamError::PrepMismatch("tensor shape does not cover the memory"));

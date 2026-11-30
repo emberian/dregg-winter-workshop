@@ -28,7 +28,12 @@ pub struct Gate {
 }
 
 impl Gate {
+    /// Largest arity whose public-offset identifiers stay inside the per-gate ranges below
+    /// (`2^k - k - 1 < 2^8` aHMAC products and `5 (k 2^{k-1} + 1) < 2^12` HSS multiplications).
+    pub const MAX_ARITY: usize = 7;
+
     pub fn from_fn(arity: usize, f: impl Fn(usize) -> u8) -> Self {
+        assert!((1..=Self::MAX_ARITY).contains(&arity), "gate arity {arity} outside 1..={}", Self::MAX_ARITY);
         Self { arity, table: (0..1usize << arity).map(f).collect() }
     }
     pub fn and2() -> Self {
@@ -81,8 +86,8 @@ fn monomials(pd: &AhmacPd, one: &[u64], inputs: &[&[u64]], bits: Option<&[u8]>, 
             Some(_) => pd.eval_tag_mul(l, r, mb[rest], mb[single], id),
             None => pd.eval_key_mul(l, r, id),
         };
+        *cnt = *cnt + pd.mul_count(bits.map(|_| (mb[rest], mb[single])));
         mb[t] = mb[rest] & mb[single];
-        *cnt = *cnt + pd.mul_count();
     }
     (m, mb)
 }
@@ -136,6 +141,7 @@ pub struct PrivateCtx<'a> {
 impl PrivateCtx<'_> {
     /// HSS multiplications per party for a private gate of arity `k`.
     pub fn hss_muls(k: usize) -> u64 {
+        assert!((1..=Gate::MAX_ARITY).contains(&k));
         LocalPrf::MULS_PER_CHI * (k as u64 * (1u64 << (k - 1)) + 1)
     }
 
@@ -310,13 +316,12 @@ mod tests {
         }
     }
 
-    fn run_private(st: &Setup, gate: &Gate, x: [u8; 2], ids: [u64; 3], gate_id: u64, rng: &mut SecretRng, flip_msg: bool) -> (u8, bool, u8) {
+    fn run_private(st: &Setup, gate: &Gate, x: [u8; 2], ids: [u64; 3], gate_id: u64, rng: &mut SecretRng) -> (u8, bool, u8) {
         let ctx = st.ctx();
         let r = [st.prf.eval_clear(&st.prf_key, ids[0]), st.prf.eval_clear(&st.prf_key, ids[1])];
         let xbar = [x[0] ^ r[0], x[1] ^ r[1]];
         let a: Vec<(Vec<u64>, Vec<u64>)> = xbar.iter().map(|&b| st.pd.auth(&st.sk, b, rng)).collect();
         let (kz, msg, _, _) = ctx.garble(&st.one.0, &[&a[0].0, &a[1].0], gate, &ids[..2], ids[2], gate_id);
-        let msg = msg ^ u8::from(flip_msg);
         let (zbar, tz, _, _) = ctx.eval(&st.one.1, &[&a[0].1, &a[1].1], &xbar, gate, &ids[..2], ids[2], gate_id, msg);
         let ok = st.pd.verify(&st.sk, &kz, &tz, zbar as i64) && st.pd.verify_lifted(&st.sk, &kz, &tz, zbar as i64);
         (zbar, ok, gate.eval(&x) ^ st.prf.eval_clear(&st.prf_key, ids[2]))
@@ -331,7 +336,7 @@ mod tests {
             for v in 0..4u8 {
                 for ids in [[1u64, 2, 3], [10, 11, 12]] {
                     gid += 1;
-                    let (zbar, ok, want) = run_private(&st, &gate, [v & 1, v >> 1], ids, gid, &mut rng, false);
+                    let (zbar, ok, want) = run_private(&st, &gate, [v & 1, v >> 1], ids, gid, &mut rng);
                     assert_eq!(zbar, want, "gate {:?} x={v:02b} ids={ids:?}", gate.table);
                     assert!(ok);
                 }
@@ -339,14 +344,24 @@ mod tests {
         }
     }
 
+    /// The evaluator runs the private gate on a flipped masked input bit (with its honest tag and the garbler's
+    /// honest message): the output tag must fail the tag equation for whatever output it computes.
     #[test]
-    fn rejects_flipped_garbler_bit_by_tag_equation() {
+    fn rejects_flipped_masked_input_in_private_gate_by_tag_equation() {
         let st = Setup::new(1 << 12, 64, 44);
+        let ctx = st.ctx();
         let mut rng = SecretRng::seed_from_u64(45);
-        for v in 0..4u8 {
-            let (zbar, ok, want) = run_private(&st, &Gate::and2(), [v & 1, v >> 1], [4, 5, 6], 100 + v as u64, &mut rng, true);
-            assert_ne!(zbar, want);
-            assert!(!ok, "the tag must not certify the flipped output");
+        for gate in [Gate::and2(), Gate::xor2()] {
+            for v in 0..4u8 {
+                let xbar = [v & 1, v >> 1];
+                let a: Vec<(Vec<u64>, Vec<u64>)> = xbar.iter().map(|&b| st.pd.auth(&st.sk, b, &mut rng)).collect();
+                let gid = 200 + v as u64;
+                let (kz, msg, _, _) = ctx.garble(&st.one.0, &[&a[0].0, &a[1].0], &gate, &[4, 5], 6, gid);
+                let bad = [xbar[0] ^ 1, xbar[1]];
+                let (z, tz, _, _) = ctx.eval(&st.one.1, &[&a[0].1, &a[1].1], &bad, &gate, &[4, 5], 6, gid, msg);
+                assert!(!st.pd.verify(&st.sk, &kz, &tz, z as i64), "gate {:?} xbar={v:02b}", gate.table);
+                assert!(!st.pd.verify(&st.sk, &kz, &tz, 1 - z as i64));
+            }
         }
     }
 

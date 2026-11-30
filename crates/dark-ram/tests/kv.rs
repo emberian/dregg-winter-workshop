@@ -86,16 +86,24 @@ fn full_root_aborts_without_writing() {
     let mut kv = KvStore::new(ram, p, 8);
     let mut done = Vec::new();
     let mut err = None;
+    let mut mem_before = kv.ram.open_memory().unwrap();
     for key in 0..20u64 {
         match kv.insert(key, &[key * 10 + 1]) {
-            Ok(()) => done.push(key),
+            Ok(()) => {
+                done.push(key);
+                mem_before = kv.ram.open_memory().unwrap();
+            }
             Err(e) => {
                 err = Some(e);
                 break;
             }
         }
     }
+    assert_eq!(kv.ram.open_memory().unwrap(), mem_before, "the failed insert changed the RAM");
     assert_eq!(err, Some(KvError::Full), "a height-1 tree took 20 keys");
+    // The failed insert wrote nothing: the RAM is as the last successful insert left it, and its log shows no write.
+    let (name, work) = kv.log.last().unwrap();
+    assert_eq!((*name, work.writes), ("insert", 0));
     // A root of 3 keys has 4 leaves; with preemptive splitting at least 1 + 3 keys fit before it fills.
     assert!(done.len() >= 4, "only {} keys fit", done.len());
     for &key in &done {

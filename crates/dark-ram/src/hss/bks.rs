@@ -17,18 +17,21 @@
 //! `p = P61`, `Delta = Q62A ~ 2^62`, `log2 q ~ 123`. Errors are centered binomial with `eta = 21`
 //! (`|e| <= 21`, variance `10.5`).
 //!
-//! 1. *Rounding.* The public offset makes `u_G + r` exactly uniform mod `q`, hence mod `Delta`, so coefficient `j`
-//!    of component `i` rounds wrongly with probability exactly `|(e_i y)_j| / Delta`. For a memory value with
+//! 1. *Rounding.* With the public offset `r` modelled as uniform and independent of the parties' shares (AES as a
+//!    PRF, shares not chosen after seeing `r`), `u_G + r` is uniform mod `q`, hence mod `Delta`, and coefficient `j`
+//!    of component `i` rounds wrongly with probability `|(e_i y)_j| / Delta`. (Without the offset a structured
+//!    share such as `t_G = 0` gives `u_G = 0`, and every negative `(e_i y)_j` then fails.) For a memory value with
 //!    `|y|_1 <= B_1` (sum of absolute coefficients), `|(e_i y)_j| <= 21 B_1`, and a multiplication fails with
 //!    probability at most `2 N * 21 B_1 / Delta`. In the garbling gates `y` is a constant polynomial with
-//!    `|y| <= 4`, giving `<= 2N * 84 / 2^62 ~ 2^-42.6` at `N = 2^13`. For a general bit polynomial
+//!    `|y| <= 4`, giving `<= 2N * 84 / 2^62 ~ 2^-41.6` at `N = 2^13`. For a general bit polynomial
 //!    (`B_1 <= N`) the bound is `2 N^2 * 21 / 2^62`, `2^-30.6` at `N = 2^13`.
 //! 2. *Lifting.* The rounded garbler share is uniform mod `p`, so the centered lifts differ by `(xy, s xy)` over
 //!    `Z` unless a coefficient of `t'_G` is within `|(s xy)_j|` of `p/2`: probability at most
 //!    `sum_j (|(xy)_j| + |(s xy)_j|) / p`; for constant `|xy| <= 4` this is `<= 2 * 4 N / p ~ 2^-45` at `N = 2^13`.
 //!
 //! Security: `N = 2^13, log2 q = 123` is inside the HE-standard 128-bit range for ternary secrets
-//! (`log2 q <= 218` at `N = 2^13`). `N = 2^12` (`log2 q <= 109`) is **not**, and appears here only as a
+//! (`log2 q <= 218` at `N = 2^13`). That table is for plain RLWE; the key-dependent second row (and the CP-RLWE
+//! tuple of the aHMAC) rest on the circular assumptions of Fickes–He–Lin Def. 4.7, which it does not cover. `N = 2^12` (`log2 q <= 109`) is **not**, and appears here only as a
 //! cache-resident timing point.
 //!
 //! The experiment [`tests::reduced_gap_failure_rate_matches_prediction`] runs the same code with

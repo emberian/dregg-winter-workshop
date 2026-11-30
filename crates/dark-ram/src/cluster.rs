@@ -73,7 +73,16 @@ impl Cluster {
         assert!(self.parties.iter().all(|p| p.ram.t == t0), "parties disagree on the access counter");
         if self.dealer_free {
             let (n_bits, w) = (self.n_bits, self.w);
-            let [a, b, c] = self.run3([(), (), ()], |p, ch, ()| crate::dkg::access_preps(&mut p.ctx, ch, &p.ram.g, t0, count, n_bits, w, kind));
+            let [a, b, c] = self.run3([(), (), ()], |p, ch, ()| {
+                if p.ram.is_poisoned() {
+                    return Err(RamError::Aborted);
+                }
+                let r = crate::dkg::access_preps(&mut p.ctx, ch, &p.ram.g, t0, count, n_bits, w, kind);
+                if r.is_err() {
+                    p.ram.poison_and_abort(&mut p.ctx, ch);
+                }
+                r
+            });
             return Ok([a?, b?, c?]);
         }
         let mut out: [Vec<AccessPrep>; 3] = Default::default();
@@ -92,8 +101,22 @@ impl Cluster {
         let chans = mem_mesh();
         let f = &f;
         std::thread::scope(|sc| {
-            let hs: Vec<_> = self.parties.iter_mut().zip(chans).zip(inputs).map(|((p, mut ch), inp)| sc.spawn(move || f(p, &mut ch, inp))).collect();
-            let mut it = hs.into_iter().map(|h| h.join().expect("party thread panicked"));
+            // Each thread hands its channel back, so no endpoint closes while a peer may still send to it (an abort
+            // marker after this party has finished); the channels are dropped once all three have returned.
+            let hs: Vec<_> = self
+                .parties
+                .iter_mut()
+                .zip(chans)
+                .zip(inputs)
+                .map(|((p, mut ch), inp)| {
+                    sc.spawn(move || {
+                        let r = f(p, &mut ch, inp);
+                        (r, ch)
+                    })
+                })
+                .collect();
+            let done: Vec<(R, MemChan)> = hs.into_iter().map(|h| h.join().expect("party thread panicked")).collect();
+            let mut it = done.into_iter().map(|(r, _ch)| r);
             [it.next().unwrap(), it.next().unwrap(), it.next().unwrap()]
         })
     }
@@ -148,7 +171,16 @@ impl Cluster {
         let mut preps: [Vec<crate::tensor::TensorPrep>; 3] = Default::default();
         if self.dealer_free {
             let count = idx.len();
-            let [a, b, c] = self.run3([(), (), ()], |p, ch, ()| crate::dkg::tensor_preps(&mut p.ctx, ch, &p.ram.g, t0, count, shape));
+            let [a, b, c] = self.run3([(), (), ()], |p, ch, ()| {
+                if p.ram.is_poisoned() {
+                    return Err(RamError::Aborted);
+                }
+                let r = crate::dkg::tensor_preps(&mut p.ctx, ch, &p.ram.g, t0, count, shape);
+                if r.is_err() {
+                    p.ram.poison_and_abort(&mut p.ctx, ch);
+                }
+                r
+            });
             preps = [a?, b?, c?];
         } else {
             for i in 0..idx.len() {

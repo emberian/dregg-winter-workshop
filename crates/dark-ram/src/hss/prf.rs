@@ -6,8 +6,11 @@
 //! Pseudorandomness of the masks over the set of wire ids is the assumption that Goldreich's generator with this
 //! predicate and stretch `m = #wires` is a PRG; the published cryptanalysis of this predicate (Couteau, Dupin,
 //! Meaux, Rossi, Rotella, Asiacrypt 2018) asks for stretch well below `n^{1.5}` for an `n`-bit key, so a circuit
-//! with `2^30` wires wants `n` in the `2^21..2^22` range. That key length is what sets the size of the
-//! public data below, not the per-gate cost.
+//! with `2^30` wires wants `n >= 2^22` (stretch `n^{1.36}`; at `n = 2^21` it would be only `2^{-1.5}` below
+//! `n^{1.5}`). This is our reading of that analysis, not re-derived here.
+//! That key length sets the size of the public data, not the per-gate cost: two input encodings per key bit are
+//! about 0.5 MB at `N = 2^12`, 1 MB at `N = 2^13` and 2 MB at `N = 2^14`, so `n = 2^22` means 4 to 8 TB at
+//! `N = 2^13..2^14`.
 //!
 //! **HSS evaluation.** The HSS multiplies memory values by inputs, so the PRF is applied as the character
 //! `chi(id) = (-1)^{PRF_sk(id)} = (1 - 2a)(1 - 2b)(1 - 2c)(1 - 2de)`: with public inputs `Enc(1 - 2 sk_i)` and
@@ -112,6 +115,36 @@ mod tests {
     use super::*;
     use rand::{RngCore, SeedableRng};
 
+    /// Flipping key bit `j` flips the mask of every id whose XOR positions contain `j`, never changes an id that
+    /// does not index `j`, and flips the AND term exactly when the other AND input is 1. A key-independent or
+    /// wrongly indexed PRF fails this.
+    #[test]
+    fn masks_depend_on_exactly_the_indexed_key_bits() {
+        let prf = LocalPrf::new(16, seed16(2));
+        let key: Vec<u8> = (0..16).map(|i| ((i * 7 + 3) % 5 % 2) as u8).collect();
+        let mut flips = 0;
+        for j in 0..16 {
+            let mut k2 = key.clone();
+            k2[j] ^= 1;
+            for id in 0..300u64 {
+                let ix = prf.indices(id);
+                let want = if ix[..3].contains(&j) {
+                    1
+                } else if ix[3] == j {
+                    key[ix[4]]
+                } else if ix[4] == j {
+                    key[ix[3]]
+                } else {
+                    0
+                };
+                let got = prf.eval_clear(&key, id) ^ prf.eval_clear(&k2, id);
+                assert_eq!(got, want, "key bit {j}, id {id}");
+                flips += got as u32;
+            }
+        }
+        assert!(flips > 0);
+    }
+
     #[test]
     fn indices_are_distinct_and_in_range() {
         let prf = LocalPrf::new(7, seed16(1));
@@ -124,8 +157,8 @@ mod tests {
         }
     }
 
-    /// Inside the HSS, `M chi(id)` opens to `M * (-1)^{PRF(id)}` for both mask values, and the realized masks
-    /// over many ids are balanced (a constant or key-independent PRF would fail one of the two checks).
+    /// Inside the HSS, `M chi(id)` opens to `M * (-1)^{PRF(id)}` for both mask values (the HSS evaluation agrees
+    /// with the clear function), and the realized masks over many ids are balanced.
     #[test]
     fn chi_inside_hss_matches_clear_mask() {
         let n = 1 << 12;
