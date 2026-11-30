@@ -17,13 +17,37 @@ What `lean/PanZk/HolMeta` proves about the OpenTheory checker in
 - `checkText_tdModel_cdefs`: with only constant definitions recorded (all
   exports of the vendored articles), the axioms are the only hypothesis.
 
-Still assumed for real articles: the axioms. In the vendored articles they
-are theorems of ancestor theories (bool and others) whose constants are
-undefined in the importing article. Discharging them needs the linker's
-lemma that reads an imported constant as its ancestor's definition
-(`Link.lean` says so), then a base in which HOL's primitive axioms hold.
-The inhabitedness of type-definition predicates is not carried by the
-recorded definition, although the article proves it.
+## Linking
+
+- `relTm E` relabels constants by a definition environment, leaving types
+  alone; `deriv_relabel` (Relabel) keeps derivability.
+- `linked_sat` (LinkChain): for linked articles, every relabeled export
+  holds in the model of definitions at every instance, given the relabeled
+  open axioms.
+- `linkValidate` / `linked_validated` (LinkCheck): a computable check whose
+  success gives `linked_sat`'s hypotheses, and every constant the
+  environment names is read as the definition an export records.
+  `panzk-art --link` runs it (`VLINK`); `--open` lists what stays open;
+  `--lean-axioms` writes it as Lean terms.
+- On the eight vendored articles: 70 definitions, 125 distinct open axioms
+  (bool's definitions and theorems, combin's definitions, facts about sum,
+  option, pair, num and relation from theories that are not vendored).
+- Not covered: type definitions. An export that records one is refused
+  (`prove_base_assums` is, for its `itself` type).
+
+## The base
+
+- `primPat` (Check) gives the base constants (`=`, `T`, `F`, `~`, `/\`,
+  `\/`, `==>`, `!`, `?`, `@`) generic types, so a model can read them as
+  Lean's connectives and choice coherently. Tooth: `selAtBool`.
+- `bool_defs.ot.art` is vendored; `BoolDefsAx.lean` holds its 13 open
+  axioms as generated Lean terms.
+- In progress: a base reading those constants standardly, and the proof
+  that the 13 axioms hold there, which would make every export of
+  `bool_defs` true with no hypothesis.
+- To shrink the vendored articles' 125 open axioms to these 13, the HOL4
+  theories that prove them must be exported (bool, relation, sum, option,
+  pair, num, quotient), and type definitions must be linkable.
 
 ## Completeness
 
