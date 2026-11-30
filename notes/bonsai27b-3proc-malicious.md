@@ -18,17 +18,17 @@ Every `Fp61` wire carries a MAC share under a replicated key `Delta = Delta_0 + 
 | Spline gates (`SiLU`, sigmoid, decay gates, `exp`, `rsqrt` seeds) | `spline_v`: input truncated by `trunc_v`, MAC-checked opening `z = t + u`, public `hat = z mod 2^R`, MAC-carrying `DPF` payload, two dealers, difference range-checked against the table's adjacent-bucket discrepancy |
 | Input preconditions of every truncation, spline input windows | Range checks (`Party::range_check`), see section 2 |
 | Mode B (`out_proj` outsourced) | Limbs `X` verified and range-checked; exact authenticated decryption; Freivalds zero test `Y r = X (W_int r)` per row with coin-tossed `r`; message-window range check; final rescale verified |
-| Client input | 3-way authentication (`auth3`) |
+| Client input | Masked input: the custodians authenticate a random `[rho]` (one contribution each), send its value and MAC shares to the client, and receive the public `x0 - rho`; `[x0] = [rho] + (x0 - rho)`. The client checks the `rho` MACs at the end, next to the output MACs |
 | Output to the client | The client receives the MAC shares and both copies of every `Delta_i`, and accepts `y` only if the copies agree and `sum m = Delta sum y` |
 
-Checks are batched. Every opening and every zero test appends a MAC residual to a per-pair stream. At each of the 17 stage boundaries the two custodians of each pair compare `TurboSHAKE128` digests of their streams.
+Checks are batched. Every opening and every zero test appends a MAC residual to a per-pair stream. At each of the 17 stage boundaries the two custodians of each pair exchange `TurboSHAKE128` digests of their streams. Each digest names its sender and receiver (`H(me, peer, stream)`, compared against `H(peer, me, own stream)`). The first version hashed the same bytes on both sides, so a rushing custodian could wait for its peer's digest and send it back; that passed every MAC check without any key part (tooth `echo_mul_open`, fixed in 4a530d7).
 
 ## 1a. Who knows what, per protocol step
 
 Custodians `0, 1, 2`; in each call the dealer is `d` and the evaluators are `a = d + 1`, `b = d + 2`. `seed(i, j)` is known to `i` and `j` only, `own(p)` to `p` only. The MAC key is `Delta = Delta_0 + Delta_1 + Delta_2`, where `Delta_i` is drawn from `seed(i + 1, i + 2)`, so custodian `p` knows every part except `Delta_p` and nobody knows `Delta`. In every call, `d` knows `Delta_a, Delta_b`, `a` knows `Delta_d, Delta_b`, and `b` knows `Delta_d, Delta_a`.
 
 - **Setup.** The lower id of each pair samples `seed(i, j)` and sends it to the other. Both know it; the third custodian does not.
-- **Client input** (`auth3`). The client knows `x0` and gives each custodian one additive share. Custodian `p` sends `x_p - rho_p` (`rho_p` from `seed(p, p + 2)`) to `p + 1`, which therefore sees a value masked by a seed it does not hold.
+- **Client input** (masked). The client knows `x0` and sends only `t`. Each custodian `p` draws `rho_p` from `own(p)`, and `auth3` authenticates `rho = rho_0 + rho_1 + rho_2`: custodian `p` sends `rho_p - rho'_p` (`rho'_p` from `seed(p, p + 2)`) to `p + 1`. Each custodian sends its value and MAC shares of `rho` to the client, which learns `rho` and sends the public `x0 - rho` to all three. No custodian holds a share of `x0` it could replace, and none learns `x0`, because `rho` is unknown to each of them. The client checks the `rho` MACs with `Delta` at the end.
 - **Linear maps.** Local; nobody learns anything.
 - **Beaver products** (`mul_map`, `square`, `matmul_pair`, `gdn_forward_sub`).
   - `d` samples and knows the whole tuple `(alpha, beta, gamma)` and its MAC corrections. `a` knows its shares from `seed(d, a)`; `b` knows its shares from `seed(d, b)` plus `d`'s corrections.
@@ -74,6 +74,8 @@ Splines also run under two dealers. Each run evaluates bucket `b` or `b + 1` of 
 - Every verified truncation range-checks its output with `k = vb - s + 2`. That proves the input bound `|x| < 2^(vb + 3)`, i.e. the stated precondition up to 3 bits of slack, which keeps every truncation inside its exact domain.
 - For a message window `|m| <= W`, `range_check(m + W, k)` with `2^k > 2W` proves `m in [-W - 2^k, 2^(k+1) - W)`.
 
+**Decay window.** The decay factors are `exp(dlt)` for sums `dlt` of up to `t - 1` negative gates, which nothing bounds. They are computed as `exp(dlt / 8)^8`: the `exp` table on `[-1023.5, 0.5)`, then three verified squarings. A range check on `dlt` accepts honest values in `(-4092, 4)` and proves `dlt > -8188` for anything it accepts, so an out-of-window sum aborts instead of wrapping. Each gate is above `-64` (its spline's output range), so the check accepts every honest run up to 64 tokens; longer prompts abort there. The upper side is not checked by this range check. It follows from the verified gate splines: each gate is within `3 dmax_g + 2^-19` of a table value `< 0`, so `dlt < 4` for any `t` below `10^4`. The squarings use `vb = 56`, exact for every `dlt < 4`. Before 5c4217c and 7040500 such a sum wrapped silently to a wrong bucket on which both dealer runs agreed.
+
 **Soundness errors** (corrupt custodian's value error `eps`, MAC error `eps'`):
 - MAC stream check: at most one value of the missing key part accepts a stream with an entry `(eps, eps') != (0, 0)`. That is `<= 2^-61` per check (`mac_stream_forgery_fp61`), plus `2^-128` for a digest collision, and `< 2^-56` over the 17 stage checks.
 - Sacrifice: `<= 2/p61` per tuple (`sacrifice_t_le_one`, `sacrifice_tau_le_one`, `power_sacrifice_eq`).
@@ -82,11 +84,13 @@ Splines also run under two dealers. Each run evaluates bucket `b` or `b + 1` of 
 
 ## 3. Malicious-custodian suite (`--suite`, real processes)
 
-Each class runs twice. The first run uses the real checks. The second disables the check that targets the class (`--weaken`, comma-separated: `mac`, `sacrifice`, `dual`, `range`, `freivalds`). The weakened run confirms the deviation fired. The tooth is "real checker rejects, weakened checker accepts". The injected error is `2^48` in field units. Results below are at 2 tokens with default correlations (`bonsai27b_3proc_malicious_suite.json`, binary at e97cb8d).
+Each class runs twice. The first run uses the real checks. The second disables the check that targets the class (`--weaken`, comma-separated: `mac`, `sacrifice`, `dual`, `range`, `freivalds`, `digest`). `mac` switches off only the MAC check of openings; zero tests, polynomial checks and sacrifice relations have their own flags. The weakened run confirms the deviation fired, and the `trunc_dealer` deviation lands in the run whose output is kept. The tooth is "real checker rejects, weakened checker accepts". The injected error is `2^8` in field units, small enough that an unrelated downstream range check does not reject the weakened run. Results below are at 2 tokens with default correlations (`bonsai27b_3proc_malicious_suite.json`).
 
 | Class | Deviation | Weakened | Real | Weakened |
 |---|---|---|---|---|
-| `input_auth` | wrong masked share while authenticating the client input | `mac` | rejects | accepts |
+| `input_auth` | wrong masked share while authenticating the input mask `rho` | `mac` | rejects | accepts |
+| `input_rho` | custodian reports a wrong `rho` share to the client (shifts the input) | `mac` | rejects (client) | accepts |
+| `echo_mul_open` | wrong share of `e`, then waits for its peers' MAC-check digests and echoes them back | `digest` (old unlabelled digest) | rejects | accepts |
 | `linear` | error on own share of `qkv` after the local projection | `mac` | rejects | accepts |
 | `square_out` | error on own Beaver-square output share | `mac` | rejects | accepts |
 | `mul_open` | wrong share of `e = x - alpha` | `mac` | rejects | accepts |
@@ -98,7 +102,7 @@ Each class runs twice. The first run uses the real checks. The second disables t
 | `gdn_open` | wrong share of `F_t` | `mac` | rejects | accepts |
 | `trunc_open` | wrong share of `z = x + u` in a truncation | `mac` | rejects | accepts |
 | `trunc_dealer` | truncation dealer deals wrong floors with consistent MACs | `dual` | rejects | accepts |
-| `pc_open` | wrong share of `e` in a carry/range check | `mac` | rejects | accepts |
+| `bias_and_hide` | first truncation dealer adds 2 to its floors, then, as lead evaluator of the carry check, adds 2 to its share of `e` so the cube residual vanishes | `mac` | rejects | accepts |
 | `spline_open` | wrong share of `z = t + u` in a spline | `mac` | rejects | accepts |
 | `spline_dealer` | spline dealer adds `2^20` to the payload's constant term (consistent MAC half) | `dual` | rejects | accepts |
 | `spline_eval` | error on own spline output share | `mac` | rejects | accepts |
