@@ -35,6 +35,8 @@
 //! Not proved in Lean: the two sumchecks and the rearrangement of step 2 (argued here); the same
 //! gap as the spine's gate and wiring coprocessors. Zero knowledge: none (a plain spine run).
 
+pub mod zk;
+
 use dsig_binfield::poly::{eq_eval, eq_table};
 use dsig_binfield::{BinExt, BinTranscript};
 use dsig_field::rng::XofRng;
@@ -99,6 +101,8 @@ pub enum XorAndError {
     Outer,
     /// The inner sumcheck's final value is not `W~(rho') m~(rho')`.
     Inner,
+    /// The zero-knowledge mode's point does not hide the rows' values ([`zk::rows_hide`]).
+    Blinding,
 }
 
 /// A parsed circuit.
