@@ -223,6 +223,21 @@ def key (s : String) : List Nat := s.toList.map Char.toNat
 def named (ms : List (List Nat × Value)) (k : List Nat) : List Value :=
   (ms.filter fun m => m.1 == k).map Prod.snd
 
+/-- `ms` has exactly one member named `k`, and it is the string `u`. -/
+def uniqueStr (ms : List (List Nat × Value)) (k u : List Nat) : Bool :=
+  match named ms k with
+  | [.str u'] => u' == u
+  | _ => false
+
+/-- `ms` has exactly one member named `k`, and it is the boolean `b`. -/
+def uniqueBool (ms : List (List Nat × Value)) (k : List Nat) (b : Bool) : Bool :=
+  match named ms k with
+  | [.bool b'] => b' == b
+  | _ => false
+
+/-- `ms` has no member named `k`. -/
+def absent (ms : List (List Nat × Value)) (k : List Nat) : Bool := (named ms k).isEmpty
+
 /-! ## Known answers -/
 
 private def accepts (s : String) : Bool := (parse s.toUTF8.toList).isSome
