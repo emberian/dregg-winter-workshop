@@ -530,35 +530,37 @@ fn selftest_main(args: &[String]) -> Result<(), String> {
         println!("selftest: {name:>9}: {n:>6} elements, max |err| {err:.3e} (tolerance {lim:.2e}) {}", if *err <= lim { "ok" } else { "FAIL" });
         ok &= *err <= lim;
     }
-    // Teeth: one deviating custodian per class must make the client reject (abort or MAC reject); with the
+    // Negative runs: one deviating custodian per class must make the client reject (abort or MAC reject); with the
     // targeted check disabled the same deviation must go through.
-    // (class, checks disabled in the weakened run, whether the deviation reaches the output). A deviation that only
-    // corrupts a MAC or a value that feeds nothing but a check (input_auth: the masked message only derives MAC shares;
-    // mac_corr; pc_open: the opening of a polynomial check; spline_open: see below) is a detection tooth: the real checker rejects, the weakened
-    // one accepts, and the output is unchanged. Every other class must also make the weakened run accept a wrong
-    // output. The dealer classes inject 2^48-scale errors, which the output range check also catches, so their
-    // weakened runs disable both the dual-dealer comparison and the range checks.
-    let classes: [(&str, &str, bool); 13] = [
-        ("input_auth", "mac", false),
-        ("mac_corr", "mac", false),
-        ("pc_open", "mac", false),
-        ("mul_open", "mac", true),
-        ("square_out", "mac", true),
-        ("mul_out", "mac", true),
-        ("mul_triple", "sacrifice", true),
-        ("trunc_open", "mac", true),
-        ("trunc_dealer", "dual,range", true),
-        // the suite's error 2^48 vanishes in the spline's 2^24 ring, so this deviation cannot move the output
-        ("spline_open", "mac", false),
-        ("spline_dealer", "dual,range", true),
-        ("spline_eval", "mac", true),
-        ("output", "mac", true),
+    // (class, checks disabled in the weakened run). A class passes when the deviation fired, the real checker rejected it through a
+    // check (a custodian's MAC stream comparison or the client's MAC / scale / shape checks), and the run with the
+    // targeted check disabled (and, where a second check also catches the deviation, that one too) accepted it. The injected error is mpc::TAMPER_DELTA (2^8 field units since 4a530d7), which
+    // at these fixed-point scales stays inside the honest error budgets, so the output effect (error over budget) is
+    // reported, not required, as in the Bonsai malicious-custodian suite (notes/bonsai27b-3proc-malicious.md).
+    // pc_open (a polynomial check's opening) is not listed: the zero test it corrupts (mpc::record_test) has no
+    // --weaken flag, so it is always caught and there is no weakened run to compare with.
+    let classes: [(&str, &str); 12] = [
+        ("input_auth", "mac"),
+        ("mac_corr", "mac"),
+        ("mul_open", "mac"),
+        ("square_out", "mac"),
+        ("mul_out", "mac"),
+        ("mul_triple", "sacrifice"),
+        ("trunc_open", "mac"),
+        ("trunc_dealer", "dual"),
+        // a shifted opening moves the spline's position, which the dual-dealer comparison also catches
+        ("spline_open", "mac,dual"),
+        ("spline_dealer", "dual"),
+        ("spline_eval", "mac"),
+        ("output", "mac"),
     ];
-    let mut teeth = Vec::new();
-    for (class, weaken, effect_needed) in classes.iter().copied().filter(|_| !honest_only) {
+    // DNL_TAMPER_CLASSES=a,b runs only those classes (diagnosis)
+    let only: Option<Vec<String>> = std::env::var("DNL_TAMPER_CLASSES").ok().map(|v| v.split(',').map(String::from).collect());
+    let mut tamper_rows = Vec::new();
+    for (class, weaken) in classes.iter().copied().filter(|c| !honest_only && only.as_ref().map_or(true, |o| o.iter().any(|x| x == c.0))) {
         // (accepted, deviation fired, rejected by a check): a rejection counts only if it came from a check, i.e. a
         // custodian's MAC stream comparison (every opening, zero test, sacrifice, dual-dealer and range check feeds it)
-        // or the client's MAC / scale check; a crash or a start failure is neither acceptance nor a tooth.
+        // or the client's MAC / scale check; a crash or a start failure is neither acceptance nor a detection.
         // (accepted, fired, rejected by a check, the largest ratio of an op's max abs error against f64 to its honest
         // budget: > 1 means the accepted output is wrong beyond anything an honest run produces)
         let run = |extra: Vec<(usize, Vec<String>)>| -> (bool, bool, bool, f64) {
@@ -571,6 +573,10 @@ fn selftest_main(args: &[String]) -> Result<(), String> {
                 }
                 Err(e) => {
                     let err = c.abort();
+                    if std::env::var("DNL_VERBOSE").is_ok() {
+                        let tail: String = err.lines().filter(|l| l.contains("panicked") || l.contains("assert") || l.contains("failed") || l.contains("TAMPER")).take(6).collect::<Vec<_>>().join(" | ");
+                        eprintln!("    rejected: {e} :: {tail}");
+                    }
                     let by_check = e.contains("CLIENT_MAC_REJECT") || e.contains("CLIENT_FRAC_REJECT") || err.contains("MAC check with custodian");
                     (false, false, by_check, f64::NAN)
                 }
@@ -583,20 +589,22 @@ fn selftest_main(args: &[String]) -> Result<(), String> {
             who = cand;
             let weak = vec![(cand, vec!["--tamper".to_string(), class.to_string()]), (usize::MAX, vec!["--weaken".to_string(), weaken.to_string()])];
             (weak_ok, weak_fired, _, weak_dy) = run(weak);
-            if weak_ok && weak_fired && (!effect_needed || weak_dy > 1.0) {
+            if std::env::var("DNL_VERBOSE").is_ok() {
+                eprintln!("  {class}: custodian {cand} weakened (-{weaken}): accepted {weak_ok}, fired {weak_fired}, error / budget {weak_dy:.3e}");
+            }
+            if weak_ok && weak_fired {
                 break;
             }
         }
         let (real_ok, _, real_by_check, _) = run(vec![(who, vec!["--tamper".to_string(), class.to_string()])]);
-        let effect = !effect_needed || weak_dy > 1.0;
-        let tooth = !real_ok && real_by_check && weak_ok && weak_fired && effect;
-        println!("selftest: tamper {class:>14} (custodian {who}): real {} / weakened (-{weaken}) {} (error / budget {weak_dy:.2e}) {}", if real_ok { "ACCEPTS" } else if real_by_check { "rejects" } else { "fails (not a check)" }, if weak_ok && weak_fired { "accepts" } else { "rejects" }, if tooth { "tooth" } else { "FAIL" });
-        ok &= tooth;
-        teeth.push(format!("{{\"class\":\"{class}\",\"custodian\":{who},\"weakened\":\"{weaken}\",\"output_effect_required\":{effect_needed},\"real_rejects_by_check\":{real_by_check},\"real_rejects\":{},\"weakened_accepts\":{weak_ok},\"weakened_fired\":{weak_fired},\"weakened_error_over_budget\":{},\"tooth\":{tooth}}}", !real_ok, if weak_dy.is_finite() { format!("{weak_dy:.3e}") } else { "null".into() }));
+        let detected = !real_ok && real_by_check && weak_ok && weak_fired;
+        println!("selftest: tamper {class:>14} (custodian {who}): real {} / weakened (-{weaken}) {} (error / budget {weak_dy:.2e}) {}", if real_ok { "ACCEPTS" } else if real_by_check { "rejects" } else { "fails (not a check)" }, if weak_ok && weak_fired { "accepts" } else { "rejects" }, if detected { "detected" } else { "FAIL" });
+        ok &= detected;
+        tamper_rows.push(format!("{{\"class\":\"{class}\",\"custodian\":{who},\"weakened\":\"{weaken}\",\"real_rejects_by_check\":{real_by_check},\"real_rejects\":{},\"weakened_accepts\":{weak_ok},\"weakened_fired\":{weak_fired},\"weakened_error_over_budget\":{},\"detected\":{detected}}}", !real_ok, if weak_dy.is_finite() { format!("{weak_dy:.3e}") } else { "null".into() }));
     }
     if let Some(p) = json_path {
         let rows: Vec<String> = res.iter().map(|(n, e, k)| format!("{{\"op\":\"{n}\",\"elements\":{k},\"max_abs_err\":{e:.4e}}}")).collect();
-        let json = format!("{{\"benchmark\":\"dark_custodiand_selftest\",\"threads_per_process\":{threads},\"honest_wall_ms\":{honest_ms:.1},\"ops\":[{}],\"teeth\":[{}],\"custodians\":[{}],\"pass\":{ok}}}\n", rows.join(","), teeth.join(","), stats.join(","));
+        let json = format!("{{\"benchmark\":\"dark_custodiand_selftest\",\"threads_per_process\":{threads},\"honest_wall_ms\":{honest_ms:.1},\"ops\":[{}],\"tamper\":[{}],\"custodians\":[{}],\"pass\":{ok}}}\n", rows.join(","), tamper_rows.join(","), stats.join(","));
         std::fs::write(&p, json).map_err(|e| e.to_string())?;
     }
     if ok { Ok(()) } else { Err("selftest failed".into()) }
