@@ -74,6 +74,7 @@ impl<'a> Reader<'a> {
     }
     fn u32s(&mut self) -> Vec<u32> {
         let n = self.u32() as usize;
+        assert!(4 * n <= self.b.len() - self.o, "request frame truncated");
         self.take(4 * n).chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect()
     }
     fn arr(&mut self) -> Vec<u64> {
@@ -438,7 +439,8 @@ fn rms_encode(x: &[f64], d: usize, eps: f64) -> (Vec<u64>, Vec<u64>, Vec<u64>) {
     let (mut xs, mut x20, mut cs) = (Vec::new(), Vec::new(), Vec::new());
     for row in x.chunks_exact(d) {
         let amax = row.iter().fold(0f64, |m, v| m.max(v.abs()));
-        let ex = amax.log2().ceil() as i32;
+        // an all-zero row: no exponent from x, e_c alone sets the scale
+        let ex = if amax > 0.0 { amax.log2().ceil() as i32 } else { i32::MIN };
         let mut ec = (eps.log2() / 2.0).floor() as i32 + 1;
         while d as f64 * eps * (2f64).powi(-2 * (ec - 1)) < d as f64 / 2.0 {
             ec -= 1;
@@ -628,7 +630,7 @@ fn bench_tree(kind: &str, b: usize) -> Result<Vec<u32>, String> {
     if kind == "chain" {
         return Ok((0..b).map(|i| if i == 0 { ops::TREE_ROOT } else { (i - 1) as u32 }).collect());
     }
-    let w: usize = kind.strip_prefix("tree:").and_then(|v| v.parse().ok()).ok_or(format!("--tree {kind}: chain or tree:W"))?;
+    let w: usize = kind.strip_prefix("tree:").and_then(|v| v.parse().ok()).filter(|&w| w >= 1).ok_or(format!("--tree {kind}: chain or tree:W with W >= 1"))?;
     let mut par = vec![ops::TREE_ROOT];
     let mut kids = vec![0usize];
     let mut next = 0usize;

@@ -150,7 +150,13 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     }
     let m = if secret { Layer0::load_public(&model_dir())? } else { Layer0::load(&model_dir())? };
     let mut plan = layer::Plan::new(&m);
+    if args.iter().any(|a| a == "--fold-norm") && !secret {
+        return Err("--fold-norm without --mode s".into());
+    }
     if let Some(v) = arg(args, "--norm-defer-in") {
+        if secret || mode_b {
+            return Err("--norm-defer-in is built for mode a".into());
+        }
         let f: Vec<u32> = v.split(':').map(|x| x.parse().map_err(|_| "bad --norm-defer-in")).collect::<Result<_, _>>()?;
         if f.len() != 2 {
             return Err("--norm-defer-in FI:VBX".into());
@@ -303,7 +309,7 @@ fn draft_forest(p: usize, b: usize, shape: &str) -> Result<Vec<u32>, String> {
         par.extend((0..b).map(|i| (p + i - 1) as u32));
         return Ok(par);
     }
-    let w: usize = shape.strip_prefix("tree:").and_then(|v| v.parse().ok()).ok_or(format!("--tree {shape}: chain or tree:W"))?;
+    let w: usize = shape.strip_prefix("tree:").and_then(|v| v.parse().ok()).filter(|&w| w >= 1).ok_or(format!("--tree {shape}: chain or tree:W with W >= 1"))?;
     let mut kids = vec![0usize; p + b];
     let mut next = p - 1;
     while par.len() < p + b {
@@ -458,10 +464,10 @@ fn run_mode(mode: &str, threads: usize, trace: bool, x0: &[f32], t: usize, r: &R
         if cfg.tree_leak {
             c.arg("--tree-leak-sibling");
         }
-        if cfg.fold_norm {
+        if cfg.fold_norm && mode == "s" {
             c.arg("--fold-norm");
         }
-        if let Some(nd) = &cfg.norm_defer_in {
+        if let (Some(nd), "a") = (&cfg.norm_defer_in, mode) {
             c.args(["--norm-defer-in", nd]);
         }
         children.push(c.spawn().map_err(|e| e.to_string())?);
@@ -840,6 +846,12 @@ fn client_main(args: &[String]) -> Result<(), String> {
     let trunc_dual = args.iter().any(|a| a == "--trunc-dual");
     let spline_dual = args.iter().any(|a| a == "--spline-dual");
     let fold_norm = args.iter().any(|a| a == "--fold-norm");
+    if fold_norm && !modes.contains(&"s") {
+        return Err("--fold-norm folds secret weights: it needs --mode s (or as)".into());
+    }
+    if arg(args, "--norm-defer-in").is_some() && !modes.contains(&"a") {
+        return Err("--norm-defer-in is built for mode a: it needs --mode a (or as)".into());
+    }
     let json_path = arg(args, "--json").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../validation/results/bonsai27b_full_layer0_3proc.json"));
     let dir = model_dir();
     dark_pouw::par::set_num_threads(threads.max(4));
@@ -882,8 +894,8 @@ fn client_main(args: &[String]) -> Result<(), String> {
             return Err("reference_forward_tree on a chain differs from reference_forward".into());
         }
         let depth = (0..t).map(|i| root_path(par, i).len()).max().unwrap_or(0);
-        let b = par.iter().skip_while(|&&x| x == layer::TREE_ROOT || (x as usize) < t).count();
-        println!("client: tree {} over {t} tokens, deepest root path {depth} tokens (draft nodes {b} by construction)", tree.as_deref().unwrap());
+        let b: usize = arg(args, "--draft").unwrap().parse().unwrap();
+        println!("client: tree {} over {t} tokens ({} prompt, {b} draft nodes), deepest root path {depth} tokens", tree.as_deref().unwrap(), t - b);
     }
     let ref_ms = tr.elapsed().as_secs_f64() * 1e3;
     println!("client: {t} tokens, model load {:.0} ms, f64 reference {ref_ms:.0} ms", tl.elapsed().as_secs_f64() * 1e3 - ref_ms);
