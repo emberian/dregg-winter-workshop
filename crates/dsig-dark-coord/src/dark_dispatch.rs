@@ -1120,36 +1120,6 @@ mod tests {
     fn kat_fp(s: &str) -> Vec<Fp> {
         kat_nums(s).into_iter().map(|x| Fp::from_canonical(x as u64).unwrap()).collect()
     }
-    fn enc_lin(l: &crate::proof::Lin) -> dsig_piop::dcbor::Cbor {
-        use dsig_piop::dcbor::Cbor as C;
-        let terms = l.terms.iter().map(|&(i, c)| C::Array(vec![C::Uint(u64::from(i)), C::Uint(c.value())])).collect();
-        C::Map(vec![(C::Text(b"c0".to_vec()), C::Uint(l.c0.value())), (C::Text(b"terms".to_vec()), C::Array(terms))])
-    }
-    /// `Dsig.DarkCoord.encodeR1csTape`, for comparing a Rust-built tape with a Lean pin.
-    fn tape_pin(t: &crate::proof::Tape, num_ticks: usize, num_orders: usize) -> [u8; 32] {
-        use dsig_piop::dcbor::Cbor as C;
-        let txt = |s: &str| C::Text(s.as_bytes().to_vec());
-        let nats = |xs: Vec<u64>| C::Array(xs.into_iter().map(C::Uint).collect());
-        let muls = t.muls.iter().map(|m| C::Map(vec![(txt("a"), enc_lin(&m.a)), (txt("b"), enc_lin(&m.b)),
-            (txt("dst"), C::Uint(u64::from(m.dst))), (txt("depth"), C::Uint(u64::from(m.depth)))])).collect();
-        let rows = t.rows.iter().map(|r| C::Map(vec![(txt("a"), enc_lin(&r.a)), (txt("b"), enc_lin(&r.b)),
-            (txt("c"), enc_lin(&r.c))])).collect();
-        let root = C::Map(vec![
-            (txt("muls"), C::Array(muls)),
-            (txt("rows"), C::Array(rows)),
-            (txt("version"), C::Uint(1)),
-            (txt("base_ids"), nats(t.base_ids.iter().map(|&i| u64::from(i)).collect())),
-            (txt("num_ticks"), C::Uint(num_ticks as u64)),
-            (txt("num_wires"), C::Uint(t.num_wires as u64)),
-            (txt("num_orders"), C::Uint(num_orders as u64)),
-            (txt("wire_depth"), nats(t.wire_depth.iter().map(|&d| u64::from(d)).collect())),
-        ]);
-        let mut bytes = Vec::new();
-        dsig_piop::dcbor::encode(&root, &mut bytes);
-        let mut pin = [0u8; 32];
-        dsig_field::keccak::turboshake256(&bytes, 0x21, &mut pin);
-        pin
-    }
     /// The Rust parameter values and the loader's instantiation are the Lean ones
     /// (`LocalStmt.params`, `BalanceStmt.params`, `R1csSubst.instTape`) on the emitted samples, and
     /// `poseidon2::header_state` is `headerStateNat`.
@@ -1181,7 +1151,7 @@ mod tests {
         let c = crate::tape_loader::pinned_circuit("dark-dispatch/local/v1", 1).unwrap();
         let mut t = crate::proof::Tape::new();
         c.instantiate(&vals, &mut t);
-        assert_eq!(tape_pin(&t, c.shape[0], c.shape[1]), inst("dispatch_local"));
+        assert_eq!(crate::tape_loader::tape_pin(&t, c.shape[0], c.shape[1]), inst("dispatch_local"));
         let balance = kat.lines().find_map(|l| l.strip_prefix("params dispatch_balance_2 ")).unwrap();
         let f: Vec<&str> = balance.split(' ').collect();
         let e = kat_nums(f[0]);
@@ -1193,7 +1163,7 @@ mod tests {
         let c = crate::tape_loader::pinned_circuit("dark-dispatch/balance/v1", 2).unwrap();
         let mut t = crate::proof::Tape::new();
         c.instantiate(&vals, &mut t);
-        assert_eq!(tape_pin(&t, c.shape[0], c.shape[1]), inst("dispatch_balance_2"));
+        assert_eq!(crate::tape_loader::tape_pin(&t, c.shape[0], c.shape[1]), inst("dispatch_balance_2"));
         // The encoder reproduces the pinned template itself (it is the Lean encoder).
         let (_, _, _, bytes, _) = crate::tape_loader::CIRCUITS[0];
         let root = dsig_piop::dcbor::decode(bytes).unwrap();
@@ -1202,7 +1172,7 @@ mod tests {
         dsig_piop::dcbor::encode(&kv[1].1, &mut tape_bytes);
         let mut want = [0u8; 32];
         dsig_field::keccak::turboshake256(&tape_bytes, 0x21, &mut want);
-        assert_eq!(tape_pin(&c.tape, c.shape[0], c.shape[1]), want);
+        assert_eq!(crate::tape_loader::tape_pin(&c.tape, c.shape[0], c.shape[1]), want);
         // A parameter vector of the wrong length instantiates nothing that verifies.
         let mut t = crate::proof::Tape::new();
         c.instantiate(&vals[1..], &mut t);

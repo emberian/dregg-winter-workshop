@@ -3,9 +3,10 @@
 //! frozen slot. The canonical LP price is private and may differ from the tick.
 use crate::circuit::{Bits, Circuit, Clear, Replicated, Shares, share_word};
 use crate::committee::{Channels, Physical, Role};
-use crate::gadgets::{ClearSink, MpcSink, Sink, TapeSink, Val};
 use crate::poseidon2;
-use crate::proof::{self, Lin, Relation, Tape};
+use crate::proof::{self, Relation};
+use crate::tape_loader::{PinnedBatch, PinnedFba};
+use crate::witness::Fill;
 use crate::{Digest, Error, Proof};
 use dsig_field::{Ext5, Fp, Transcript, fp::P, keccak::hash_leaf, rng::XofRng};
 use std::array;
@@ -423,148 +424,122 @@ fn add_if<C: Circuit>(c: &mut C, sum: &mut C::W, bit: C::W, v: C::W) {
     let term = c.select(bit, v, C::W::default());
     *sum = c.add(*sum, term);
 }
-fn add_if_val<S: Sink>(s: &mut S, sum: &mut Val<S::W>, bit: &Val<S::W>, v: &Val<S::W>) {
-    let z = s.zero();
-    let term = s.select_val(bit, v, &z);
-    *sum = s.add_exact(sum, &term);
+
+/// `OrderStmt.params`: the permuted header state of the order seal, the digest limbs, bits
+/// `0..39` of the note, the note's bits from 39 up, the public tick.
+fn order_params(epoch: Epoch, slot: usize, digest: [Fp; 6], note: u64, tick: u64) -> Vec<Fp> {
+    let mut v = poseidon2::header_state([ORDER_TAG, epoch[0], epoch[1], slot as u64], WORDS).to_vec();
+    v.extend(digest);
+    v.extend((0..39).map(|b| Fp::new((note >> b) & 1)));
+    v.extend([Fp::new(note >> 39), Fp::new(tick)]);
+    v
 }
-fn elig_val<S: Sink>(
-    s: &mut S,
-    tick: &Val<S::W>,
-    buy: &Val<S::W>,
-    ref_tick: &Val<S::W>,
-    bits: usize,
-) -> (Val<S::W>, Val<S::W>) {
-    let higher = s.lt_bounded(ref_tick, tick, bits);
-    let lower = s.lt_bounded(tick, ref_tick, bits);
-    let strict = s.select_val(buy, &higher, &lower);
-    let at = Val {
-        lin: Lin::u64(1).sub(&higher.lin).sub(&lower.lin),
-        word: higher.word.xor(lower.word).xor(S::W::public(1)),
-    };
-    (strict, at)
+
+/// `isZeroFromBits` over the low `bits` bits of `v`: the indicator `v = 0` and the six bits of
+/// `64 z + Σ bits - 1`.
+fn is_zero<C: Circuit>(f: &mut Fill<C>, v: C::W, bits: u32) -> C::W {
+    let z = f.c.eq(v, C::W::default()).mask(1);
+    f.push(z);
+    let mut sum = C::W::default();
+    for j in 0..bits {
+        sum = f.add(sum, v.shr(j).mask(1));
+    }
+    let sixty_four = f.select(z, C::W::public(64), C::W::default());
+    let total = f.add(sixty_four, sum);
+    let u = f.c.sub(total, C::W::public(1));
+    f.bits(u, 0, 6);
+    z
 }
-fn xor_cbit(lin: &Lin, cbit: u64) -> Lin {
-    if cbit & 1 == 1 { Lin::u64(1).sub(lin) } else { lin.clone() }
+
+/// `eligR`: `strict` and `at` of an order at reference tick `r`.
+fn eligible<C: Circuit>(f: &mut Fill<C>, tick: C::W, buy: C::W, r: C::W, n: u32) -> (C::W, C::W) {
+    let higher = f.lt(r, tick, n);
+    let lower = f.lt(tick, r, n);
+    let strict = f.select(buy, higher, lower);
+    (strict, higher.xor(lower).xor(C::W::public(1)))
 }
+
 impl BatchRelation<'_> {
-    fn synthesize<S: Sink>(&self, s: &mut S, input: &[S::W]) {
-        let d_lo = s.push_base_u64(input[0].mask(0xFFFF_FFFF));
-        let d_hi = s.push_base_u64(input[0].shr(32));
-        let (_, d) = s.unpack_bits(input[0], 0, 6);
-        s.lin_eq(&d_lo, &d.lin);
-        s.lin_eq(&d_hi, &Lin::zero());
-        let p_val = s.public(self.batch.outcome.tick.into());
-        let volume = s.public(self.batch.outcome.volume);
-        let zero = s.zero();
-        let mut filled = [s.zero(), s.zero()];
-        let mut marginal_closed = [s.zero(), s.zero()];
-        let (mut demand, mut strict_d, mut supply, mut strict_s, mut earlier_s) =
-            (s.zero(), s.zero(), s.zero(), s.zero(), s.zero());
-        for (slot, row) in input[1..].chunks_exact(WORDS + 1).enumerate() {
-            let (packed_w, fill_w) = (row[0], row[WORDS]);
-            let (qty_bits, qty) = s.unpack_bits(packed_w, 0, 16);
-            let (tick_bits, tick) = s.unpack_bits(packed_w, 16, 6);
-            let (_, buy) = s.unpack_bits(packed_w, 22, 1);
-            let sell = s.not_bit(&buy);
-            let packed_lin = qty
-                .lin
-                .add(&tick.lin.scale(Fp::new(1 << 16)))
-                .add(&buy.lin.scale(Fp::new(1 << 22)));
-            let p_lo = s.push_base_u64(packed_w.mask(0xFFFF_FFFF));
-            let p_hi = s.push_base_u64(packed_w.shr(32));
-            s.lin_eq(&p_lo, &packed_lin);
-            s.lin_eq(&p_hi, &Lin::zero());
-
-            let empty = s.is_zero_from_bits(&qty_bits, qty.word);
-            s.eq_zero(empty.lin, packed_lin.clone());
-
-            let (fill_bits, fill) = s.unpack_bits(fill_w, 0, 16);
-            let f_lo = s.push_base_u64(fill_w.mask(0xFFFF_FFFF));
-            let f_hi = s.push_base_u64(fill_w.shr(32));
-            s.lin_eq(&f_lo, &fill.lin);
-            s.lin_eq(&f_hi, &Lin::zero());
-            let diff_qf = s.sub_exact(&qty, &fill);
-            let (diff_bits, diff_rec) = s.unpack_bits(diff_qf.word, 0, 16);
-            s.lin_eq(&diff_qf.lin, &diff_rec.lin);
-            let eq_qf = s.is_zero_from_bits(&diff_bits, diff_qf.word);
-            let short = s.not_bit(&eq_qf);
-
-            let note = self.batch.notes[slot];
-            let key_lo32 = s.push_base_u64(row[1].mask(0xFFFF_FFFF));
-            let key_hi32 = s.push_base_u64(row[1].shr(32));
-            let mut exp_lo = Lin::zero();
-            for b in 0..16 {
-                exp_lo.add_assign(&xor_cbit(&fill_bits[b].lin, (note >> b) & 1).scale(Fp::new(1u64 << b)));
-                exp_lo.add_assign(&xor_cbit(&qty_bits[b].lin, (note >> (16 + b)) & 1).scale(Fp::new(1u64 << (16 + b))));
+    /// Base witness in the placed templates' allocation order (`Fba.headB`, `orderB`, `tailB`):
+    /// the parameters and interface inputs are not base wires of the batch.
+    fn base<C: Circuit>(&self, c: &mut C, input: &[C::W]) -> Result<Vec<C::W>, Error> {
+        if input.len() != self.width() {
+            return Err(Error::Shape);
+        }
+        let mut f = Fill::new(c);
+        let zero = C::W::default();
+        let d = input[0];
+        f.bits(d, 0, 6);
+        f.push(d);
+        let tick = C::W::public(self.batch.outcome.tick.into());
+        // filled (sell, buy), demand, strict demand, supply, strict supply, earlier supply, closed.
+        let mut st = [zero; 9];
+        for row in input[1..].chunks_exact(WORDS + 1) {
+            let (packed, fill_w) = (row[0], row[WORDS]);
+            let qty = f.bits(packed, 0, 16);
+            let t = f.bits(packed, 16, 6);
+            let buy = f.bits(packed, 22, 1);
+            let sell = f.not(buy);
+            is_zero(&mut f, qty, 16);
+            let fill = f.bits(fill_w, 0, 16);
+            let diff = f.c.sub(qty, fill);
+            let diff = f.bits(diff, 0, 16);
+            let full = is_zero(&mut f, diff, 16);
+            let short = f.not(full);
+            for &w in &row[1..WORDS] {
+                f.limbs(w);
             }
-            let mut exp_hi = Lin::u64((note >> 39) << 7);
-            for b in 0..6 {
-                exp_hi.add_assign(&xor_cbit(&tick_bits[b].lin, (note >> (32 + b)) & 1).scale(Fp::new(1u64 << b)));
-            }
-            exp_hi.add_assign(&xor_cbit(&buy.lin, (note >> 38) & 1).scale(Fp::new(1u64 << 6)));
-            s.lin_eq(&key_lo32, &exp_lo);
-            s.lin_eq(&key_hi32, &exp_hi);
-
-            let mut body_elems = vec![packed_lin, Lin::zero(), key_lo32, key_hi32];
-            for &sw in &row[2..WORDS] {
-                body_elems.extend(s.salt_u32_pair(sw));
-            }
-            s.seal_body(
-                [ORDER_TAG, self.batch.epoch[0], self.batch.epoch[1], slot as u64],
-                WORDS,
-                &body_elems,
-                &self.manifest[slot].order,
-            );
-
-            let (strict, at) = elig_val(s, &tick, &buy, &d, 6);
-            s.eq_zero(strict.lin.clone(), qty.lin.sub(&fill.lin));
-            s.eq_zero(Lin::u64(1).sub(&strict.lin).sub(&at.lin), fill.lin.clone());
-
-            let (pstrict, pat) = elig_val(s, &tick, &buy, &p_val, 7);
-            s.eq_zero(Lin::u64(1).sub(&pstrict.lin).sub(&pat.lin), fill.lin.clone());
-
-            let eligible = Val {
-                lin: strict.lin.add(&at.lin),
-                word: strict.word.xor(at.word),
+            let (strict, at) = eligible(&mut f, t, buy, d, 6);
+            eligible(&mut f, t, buy, tick, 7);
+            let elig = strict.xor(at);
+            let add_if = |f: &mut Fill<C>, bit: C::W, sum: &mut C::W| {
+                let term = f.select(bit, qty, zero);
+                *sum = f.add(*sum, term);
             };
-            let bid = s.and_bit(&buy, &eligible);
-            add_if_val(s, &mut demand, &bid, &qty);
-            let ask = s.and_bit(&sell, &eligible);
-            add_if_val(s, &mut supply, &ask, &qty);
-            let bid_s = s.and_bit(&buy, &strict);
-            add_if_val(s, &mut strict_d, &bid_s, &qty);
-            let ask_s = s.and_bit(&sell, &strict);
-            add_if_val(s, &mut strict_s, &ask_s, &qty);
-            let earlier = s.lt_bounded(&tick, &p_val, 7);
-            let earlier_ask = s.and_bit(&sell, &earlier);
-            add_if_val(s, &mut earlier_s, &earlier_ask, &qty);
-
-            for (i, side) in [&sell, &buy].into_iter().enumerate() {
-                add_if_val(s, &mut filled[i], side, &fill);
-                let marginal = s.and_bit(side, &at);
-                let closed = s.and_bit(&marginal, &marginal_closed[i]);
-                s.eq_zero(closed.lin, fill.lin.clone());
-                let stop = s.and_bit(&marginal, &short);
-                marginal_closed[i] = s.or_bit(&marginal_closed[i], &stop);
+            let bid = f.and(buy, elig);
+            add_if(&mut f, bid, &mut st[2]);
+            let ask = f.and(sell, elig);
+            add_if(&mut f, ask, &mut st[4]);
+            let bid_s = f.and(buy, strict);
+            add_if(&mut f, bid_s, &mut st[3]);
+            let ask_s = f.and(sell, strict);
+            add_if(&mut f, ask_s, &mut st[5]);
+            let earlier = f.lt(t, tick, 7);
+            let earlier = f.and(sell, earlier);
+            add_if(&mut f, earlier, &mut st[6]);
+            for (i, side) in [sell, buy].into_iter().enumerate() {
+                let term = f.select(side, fill, zero);
+                st[i] = f.add(st[i], term);
+                let marginal = f.and(side, at);
+                let stop = f.and(marginal, short);
+                st[7 + i] = f.or(st[7 + i], stop);
+            }
+            for &v in &st {
+                f.push(v);
             }
         }
-        for v in &filled {
-            s.lin_eq(&v.lin, &volume.lin);
-        }
-        let s_lt_d = s.lt_bounded(&supply, &demand, 34);
-        let min_sd = s.select_val(&s_lt_d, &supply, &demand);
-        s.lin_eq(&min_sd.lin, &volume.lin);
-        let slope = s.lt_bounded(&supply, &strict_d, 34);
-        s.lin_eq(&slope.lin, &Lin::zero());
-        let prev_lt = s.lt_bounded(&strict_s, &demand, 34);
-        let previous = s.not_bit(&prev_lt);
-        let has_prev = s.lt_bounded(&zero, &d, 7);
-        s.eq_zero(previous.lin, has_prev.lin);
-        if self.batch.outcome.volume > 0 {
-            let er_ok = s.lt_bounded(&earlier_s, &volume, 34);
-            s.lin_eq(&er_ok.lin, &Lin::u64(1));
-        }
+        let volume = C::W::public(self.batch.outcome.volume);
+        f.lt(st[4], st[2], 34);
+        f.lt(st[4], st[3], 34);
+        f.lt(st[5], st[2], 34);
+        f.lt(zero, d, 7);
+        f.lt(st[6], volume, 34);
+        Ok(f.out)
+    }
+
+    /// The templates' parameter values for this statement; `None` if a digest is malformed.
+    fn params(&self) -> Option<(Vec<Vec<Fp>>, [Fp; 2])> {
+        let b = self.batch;
+        let orders = self
+            .manifest
+            .iter()
+            .zip(&b.notes)
+            .enumerate()
+            .map(|(slot, (m, &note))| {
+                Some(order_params(b.epoch, slot, poseidon2::unpack_digest(&m.order)?, note, b.outcome.tick.into()))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some((orders, [Fp::new(b.outcome.volume), Fp::new(u64::from(b.outcome.volume > 0))]))
     }
 
     #[cfg(test)]
@@ -646,12 +621,12 @@ impl BatchRelation<'_> {
         bad
     }
 }
-impl Relation for BatchRelation<'_> {
+impl PinnedBatch for BatchRelation<'_> {
     fn width(&self) -> usize {
         1 + self.manifest.len() * (WORDS + 1)
     }
     fn statement(&self) -> Digest {
-        let mut data = b"dark-fba/volume-low/surplus-slot/v1".to_vec();
+        let mut data = b"dark-fba/volume-low/surplus-slot/v2".to_vec();
         for x in self.batch.epoch {
             data.extend(x.to_le_bytes());
         }
@@ -669,19 +644,11 @@ impl Relation for BatchRelation<'_> {
         }
         hash_leaf(&data)
     }
-    fn build_tape(&self, t: &mut Tape) {
-        let dummy = vec![0u64; self.width()];
-        self.synthesize(&mut TapeSink::new(t), &dummy);
+    fn params(&self) -> Option<(Vec<Vec<Fp>>, [Fp; 2])> {
+        BatchRelation::params(self)
     }
-    fn fill_clear(&self, input: &[u64]) -> Result<Vec<Fp>, Error> {
-        let mut s = ClearSink::new();
-        self.synthesize(&mut s, input);
-        Ok(s.base)
-    }
-    fn fill_mpc(&self, c: &mut impl Physical, input: &[W]) -> Result<Vec<Shares<Fp>>, Error> {
-        let mut s = MpcSink::new(c);
-        self.synthesize(&mut s, input);
-        Ok(s.finish_fp())
+    fn base<C: Circuit>(&self, c: &mut C, x: &[C::W]) -> Result<Vec<C::W>, Error> {
+        BatchRelation::base(self, c, x)
     }
 }
 fn statement_shape(m: &[Manifest], b: &PublicBatch) -> bool {
@@ -709,7 +676,7 @@ pub fn prove(
         manifest,
         batch: &candidate.public,
     };
-    let validity = proof::prove(&rel, &candidate.witness, rng)?;
+    let validity = proof::prove(&PinnedFba(&rel), &candidate.witness, rng)?;
     let deliveries = candidate
         .public
         .notes
@@ -737,7 +704,7 @@ pub fn prove_role<L: Channels>(
         manifest,
         batch: &candidate.public,
     };
-    let validity = proof::prove_role(&rel, &candidate.witness, role)?;
+    let validity = proof::prove_role(&PinnedFba(&rel), &candidate.witness, role)?;
     let deliveries = candidate
         .public
         .notes
@@ -784,13 +751,13 @@ pub fn verify(
     }
     let rel = BatchRelation { manifest, batch: b };
     verify_deliveries(&rel, &p.deliveries)?;
-    proof::verify(&rel, &p.validity)
+    proof::verify(&PinnedFba(&rel), &p.validity)
 }
 fn verify_deliveries(rel: &BatchRelation, deliveries: &[(u32, u64)]) -> Result<(), Error> {
     let b = rel.batch;
     let manifest = rel.manifest;
     let mut fs = Transcript::new(b"dark-fba/cleared-note-logup/v1");
-    fs.absorb_digest(b"batch", &rel.statement());
+    fs.absorb_digest(b"batch", &PinnedFba(rel).statement());
     for (i, w) in deliveries {
         if *i as usize >= manifest.len() {
             return Err(Error::Shape);
@@ -836,7 +803,7 @@ pub fn prove_verify_streamed(
         .map(|(i, w)| (i as u32, *w))
         .collect();
     verify_deliveries(&rel, &deliveries)?;
-    let bytes = proof::streamed_check(&rel, &c.witness, rng)?;
+    let bytes = proof::streamed_check(&PinnedFba(&rel), &c.witness, rng)?;
     Ok(bytes + deliveries.len() * 12)
 }
 
@@ -901,7 +868,7 @@ pub fn verify_encoded(
         ));
     }
     verify_deliveries(&rel, &rows)?;
-    proof::read_checked(&rel, r, false).map(|_| ())
+    proof::read_checked(&PinnedFba(&rel), r, false).map(|_| ())
 }
 #[cfg(test)]
 mod tests {
@@ -1179,6 +1146,32 @@ mod tests {
             0
         );
     }
+    /// The Rust composition of the three pinned templates is the Lean `Fba.batchTape` on the
+    /// emitted sample statements (two orders at a positive volume, three at none), and the
+    /// parameter vectors are `OrderStmt.params` of those statements.
+    #[test]
+    fn composed_batch_tape_matches_lean_batch_tape() {
+        let kat = include_str!("../tests/kat/dark_circuits.kat.txt");
+        let nums = |s: &str| -> Vec<u64> { s.split(',').map(|x| x.parse().unwrap()).collect() };
+        let mut seen = vec![];
+        for l in kat.lines().filter_map(|l| l.strip_prefix("fba ")) {
+            let f: Vec<&str> = l.split(' ').collect();
+            let n: usize = f[0].parse().unwrap();
+            let e = nums(f[1]);
+            let (tick, volume): (u64, u64) = (f[2].parse().unwrap(), f[3].parse().unwrap());
+            let notes = nums(f[4]);
+            let limbs: Vec<Fp> = nums(f[5]).into_iter().map(Fp::new).collect();
+            let orders: Vec<Vec<Fp>> = (0..n)
+                .map(|i| order_params([e[0], e[1]], i, limbs[6 * i..6 * i + 6].try_into().unwrap(), notes[i], tick))
+                .collect();
+            let pin = crate::tape_loader::batch_tape_pin(&orders, [Fp::new(volume), Fp::new(u64::from(volume > 0))]).unwrap();
+            assert_eq!(pin, crate::tape_loader::parse_pin_hex(f[6]).unwrap(), "{l}");
+            seen.push(n);
+        }
+        assert_eq!(seen, [2, 3]);
+        // A parameter vector of the wrong length composes nothing.
+        assert!(crate::tape_loader::batch_tape_pin(&[vec![Fp::ZERO; 62]], [Fp::ZERO; 2]).is_none());
+    }
     #[test]
     fn residual_trust_forged_clearing_rejected_across_1125_candidates() {
         // Rung-5 public integrity check: on a crossed 3-order book, enumerate all `5 * 9 * 25 = 1125`
@@ -1213,11 +1206,8 @@ mod tests {
                             w[base + WORDS] = fill;
                             batch.notes[i] = w[base + 1] ^ (w[base] << 16) ^ fill;
                         }
-                        let mut tape = Tape::new();
                         let rel = BatchRelation { manifest: &m, batch: &batch };
-                        rel.build_tape(&mut tape);
-                        let base = rel.fill_clear(&w).unwrap();
-                        if tape.complete_clear(base).is_ok() {
+                        if crate::proof::satisfied(&PinnedFba(&rel), &w) {
                             any_accepted_for_tuple = true;
                         }
                     }
