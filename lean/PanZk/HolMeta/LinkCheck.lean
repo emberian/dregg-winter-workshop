@@ -8,8 +8,14 @@ definition first, and returns the axioms no earlier export proves.
 `linked_validated`: when it succeeds on articles `checkText` accepts, every
 export of every article, relabeled by the environment of `L`, holds in the
 model of definitions at every instance and under every valuation, given
-that the returned axioms do. So the hypothesis of `linked_sat` is now
-discharged by computation.
+that the returned axioms do. So `linked_sat`'s linking hypothesis,
+`LinkedFrom`, is discharged by computation; that the returned axioms hold
+is not, and is false for some base `B` in general. `BoolDefsTrue.linked_bool`
+discharges it for the base when the returned axioms are `bool_defs`'.
+
+A constant is relabeled by name, at whatever type it occurs; the model of
+definitions reads it by its definition only at instances of the
+definition's type, and as an arbitrary element elsewhere.
 
 The checks work on terms with ids erased and every constant's own
 provenance forgotten (`forgetC`). When each defined constant at a term's
