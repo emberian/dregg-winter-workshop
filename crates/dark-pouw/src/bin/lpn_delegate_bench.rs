@@ -67,9 +67,20 @@ fn input(t: usize, k: usize, sigma: f64, seed: u64) -> Vec<i8> {
         .collect()
 }
 
+/// The exact integer `X W_int` by plain `i64` loops (not the `gemm_at_w` kernel both paths use).
 fn exact(x: &[i8], t: usize, w: &IntWeight) -> Vec<i64> {
-    let xt: Vec<i32> = transpose(&x.iter().map(|&v| v as i32).collect::<Vec<_>>(), t, w.k);
-    gemm_at_w(&xt, t, w.k, &w.w, w.n)
+    let (k, n) = (w.k, w.n);
+    par_map(t, |i| {
+        let mut row = vec![0i64; n];
+        for kk in 0..k {
+            let xv = x[i * k + kk] as i64;
+            for (o, &wv) in row.iter_mut().zip(&w.w[kk * n..(kk + 1) * n]) {
+                *o += xv * wv as i64;
+            }
+        }
+        row
+    })
+    .concat()
 }
 
 #[derive(Default)]
@@ -88,7 +99,7 @@ impl Stages {
         format!("{{{}}}", body.join(", "))
     }
     fn get(&self, name: &str) -> f64 {
-        self.0.iter().find(|e| e.0 == name).map(|e| median(e.1.clone())).unwrap_or(0.0)
+        self.0.iter().find(|e| e.0 == name).map(|e| median(e.1.clone())).unwrap_or_else(|| panic!("no stage {name}"))
     }
 }
 
@@ -164,13 +175,13 @@ fn run_lpn(w: &IntWeight, s: &LpnSetup, x: &[i8], t: usize, st: &mut Stages) -> 
     let mut off = Vec::new();
     for c in &s.cust {
         let tc = Instant::now();
-        off.push(c.offline(&s.pubm, &s.hint, w, t));
+        off.push(c.offline(&s.pubm, &s.hint, t));
         off_max = off_max.max(ms(tc));
     }
     st.add("offline_3custodians", ms(t0));
     st.add("offline_max_custodian", off_max);
-    let xs = share_input(x, &SeedSource::OsEntropy);
     let t1 = Instant::now();
+    let xs = share_input(x, &SeedSource::OsEntropy);
     let mut msgs = Vec::new();
     let mut corr = Vec::new();
     for (o, xc) in off.into_iter().zip(&xs) {
@@ -183,7 +194,8 @@ fn run_lpn(w: &IntWeight, s: &LpnSetup, x: &[i8], t: usize, st: &mut Stages) -> 
     let y = miner_product([&msgs[0].data, &msgs[1].data, &msgs[2].data], t, w);
     st.add("online_miner_gemm", ms(t2));
     let t3 = Instant::now();
-    let settled = s.key.settle([&msgs[0], &msgs[1], &msgs[2]], y, t).map_err(|e| format!("lpn settlement rejected an honest product: {e:?}"))?;
+    let parts: Vec<_> = msgs.iter().map(|m| s.key.partial(m)).collect::<Result<_, _>>().map_err(|e| format!("{e:?}"))?;
+    let settled = s.key.settle([&parts[0], &parts[1], &parts[2]], y, t).map_err(|e| format!("lpn settlement rejected an honest product: {e:?}"))?;
     st.add("online_settle", ms(t3));
     let t4 = Instant::now();
     let shares: Vec<Vec<u32>> = corr.into_iter().map(|c| c.unmask(&settled)).collect::<Result<_, _>>().map_err(|e| format!("{e:?}"))?;
@@ -227,10 +239,10 @@ fn main() -> Result<(), String> {
         let tp = Instant::now();
         let params = LpnParams::deployed(k);
         let pubm = LpnPublic::generate(params, &SeedSource::OsEntropy.draw(b"lpn-bench/L"));
-        let hint = LpnWeightHint::precompute(&pubm, w).map_err(|e| format!("{e:?}"))?;
+        let hint = LpnWeightHint::precompute(&pubm, std::sync::Arc::new(w.clone())).map_err(|e| format!("{e:?}"))?;
         let lpn_hint_ms = ms(tp);
         let tk = Instant::now();
-        let key = LpnSettleKey::generate(w, &SeedSource::OsEntropy);
+        let key = LpnSettleKey::generate(&hint, &SeedSource::OsEntropy);
         let lpn_key_ms = ms(tk);
         let cust = (0..3).map(|c| LpnCustodian::new(c, &SeedSource::OsEntropy)).collect();
         let setup = LpnSetup { pubm, hint, key, cust };
@@ -258,8 +270,10 @@ fn main() -> Result<(), String> {
             let on5: f64 = ["online_encrypt_3custodians", "online_miner_planes_crt", "online_miner_lift", "online_settle", "online_decrypt_3custodians"].iter().map(|s| s5.get(s)).sum();
             let onl: f64 = ["online_mask_3custodians", "online_miner_gemm", "online_settle", "online_unmask_3custodians"].iter().map(|s| sl.get(s)).sum();
             let offl = sl.get("offline_3custodians");
+            let offl_max = sl.get("offline_max_custodian");
             println!(
-                "  T {t:>3} (sigma {sigma:.1}, max|x| {xmax}): mlwe5 online {on5:8.2} ms | lpn online {onl:8.2} ms + offline {offl:8.2} ms | both exact",
+                "  T {t:>3} (sigma {sigma:.1}, max|x| {xmax}): mlwe5 online {on5:8.2} ms (settle {:7.2}) | lpn online {onl:8.2} ms + offline {offl:8.2} ms (max custodian {offl_max:7.2}) | both exact",
+                s5.get("online_settle")
             );
             let bytes5 = format!(
                 "{{\"to_miner\": {}, \"from_miner_y5_z\": {}}}",

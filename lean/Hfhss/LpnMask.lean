@@ -22,11 +22,12 @@ Results:
    it equals `X * W`. Tooth: `tooth_centered_needs_bound` (an entry `>= p / 2` comes back wrong).
    `lpn_wrong_output_rare` composes the two: if any reconstructed entry differs from `X * W`, then the probe tuples
    that accept number at most `p^(4N) / p^4`.
-4. `deployed_dual_ok`: the deployed `(K, n1, t)` satisfy `prod_{i <= n1} (K - t - i) * 2^130 <= prod_{i <= n1} (K - i)`,
-   and `t - 1` does not (`deployed_t_minimal`), as `LpnParams::deployed` and `spikes/lpn_mask_estimate.py` compute.
-   The left-hand ratio is the probability that an exact-weight-`t` error misses a fixed `(n1 + 1)`-set
-   (`C(K - n1 - 1, t) / C(K, t)`); that identity is not mechanized here. The Rust test
-   `dual_distinguisher_rate_matches_dual_log2` measures the rate at small size.
+4. `deployed_dual_ok`: at the deployed `(K, m*, t)`, `prod_{i < m*} (K - t - i) * 2^130 <= prod_{i < m*} (K - i)`, and
+   `t - 1` does not satisfy it (`deployed_t_minimal`), as `LpnParams::deployed` and `spikes/lpn_mask_estimate.py`
+   compute; `deployed_free_words_ok` gives `2^-140` for the free weight-`(n1 + 1)` words. The left-hand ratio is the
+   probability that an exact-weight-`t` error misses a fixed `m`-set (`C(K - m, t) / C(K, t)`); that identity is not
+   mechanized here, and neither is the first-moment count that places the dual-weight floor `m*`. The Rust test
+   `dual_distinguisher_rate_matches_miss_log2` measures the rate at small size.
 
 The pseudorandomness of the masks (decisional LPN) is an assumption and is not stated here.
 -/
@@ -259,23 +260,31 @@ theorem prodDesc_succ (a m : Nat) : prodDesc a (m + 1) = (a - m) * prodDesc a m 
   show prodDescAcc a m ((a - m) * 1) = (a - m) * prodDescAcc a m 1
   rw [prodDescAcc_eq a m ((a - m) * 1), Nat.mul_one]
 
-/-- `prod_{i <= n1} (K - t - i) * 2^bits <= prod_{i <= n1} (K - i)`. -/
-def dualOk (K n1 t bits : Nat) : Bool := Nat.ble (prodDesc (K - t) (n1 + 1) * 2 ^ bits) (prodDesc K (n1 + 1))
+/-- `prod_{i < m} (K - t - i) * 2^bits <= prod_{i < m} (K - i)`: a weight-`m` dual word misses an exact-weight-`t`
+    error with probability at most `2^-bits`. -/
+def dualOk (K m t bits : Nat) : Bool := Nat.ble (prodDesc (K - t) m * 2 ^ bits) (prodDesc K m)
 
-theorem dualOk_iff (K n1 t bits : Nat) :
-    dualOk K n1 t bits = true ↔ prodDesc (K - t) (n1 + 1) * 2 ^ bits ≤ prodDesc K (n1 + 1) :=
+theorem dualOk_iff (K m t bits : Nat) :
+    dualOk K m t bits = true ↔ prodDesc (K - t) m * 2 ^ bits ≤ prodDesc K m :=
   ⟨Nat.le_of_ble_eq_true, Nat.ble_eq_true_of_le⟩
 
 set_option maxRecDepth 100000 in
-/-- The deployed parameters of `LpnParams::deployed` (`K = 5120, 6144, 17408`, `n1 = 1024`). -/
+/-- The deployed parameters of `LpnParams::deployed` (`K = 5120, 6144, 17408`, `n1 = 1024`; floors `m* = 913, 905,
+    864`; `t = 437, 539, 1681`). -/
 theorem deployed_dual_ok :
-    dualOk 5120 1024 387 130 = true ∧ dualOk 6144 1024 473 130 = true ∧ dualOk 17408 1024 1422 130 = true :=
+    dualOk 5120 913 437 130 = true ∧ dualOk 6144 905 539 130 = true ∧ dualOk 17408 864 1681 130 = true :=
+  ⟨rfl, rfl, rfl⟩
+
+set_option maxRecDepth 100000 in
+/-- The free weight-`(n1 + 1)` words at the deployed `t`: `2^-140`. -/
+theorem deployed_free_words_ok :
+    dualOk 5120 1025 437 140 = true ∧ dualOk 6144 1025 539 140 = true ∧ dualOk 17408 1025 1681 140 = true :=
   ⟨rfl, rfl, rfl⟩
 
 set_option maxRecDepth 100000 in
 /-- Each deployed `t` is the least one: `t - 1` fails. -/
 theorem deployed_t_minimal :
-    dualOk 5120 1024 386 130 = false ∧ dualOk 6144 1024 472 130 = false ∧ dualOk 17408 1024 1421 130 = false :=
+    dualOk 5120 913 436 130 = false ∧ dualOk 6144 905 538 130 = false ∧ dualOk 17408 864 1680 130 = false :=
   ⟨rfl, rfl, rfl⟩
 
 end Hfhss.DarkPouw.LpnMask
