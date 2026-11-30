@@ -17,6 +17,9 @@ private def resolveRoot : List String → IO System.FilePath
 def main (args : List String) : IO UInt32 := do
   let check := args.contains "--check"
   let root ← resolveRoot (args.filter (· != "--check"))
+  unless ← (root / "crates" / "dsig-hypergraph").isDir do
+    IO.eprintln s!"hg-emit: {root} is not the workspace root (no crates/dsig-hypergraph)"
+    return 2
   match hgArtifacts (root / "crates" / "dsig-hypergraph") with
   | .error err =>
     IO.eprintln s!"hg-emit: {err}"
