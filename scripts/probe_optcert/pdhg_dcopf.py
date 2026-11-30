@@ -26,13 +26,16 @@ import sys, json
 import numpy as np
 from scipy.optimize import linprog
 
+SIZES = {'50': (50, 78, 12, 36), '300': (300, 470, 60, 216)}  # buses, lines, units, loads
+SIZE = SIZES['50']
+
 def make_network(seed):
     rng = np.random.default_rng(seed)
-    N = 50
+    N, NL, NG, ND = SIZE
     lines = set()
     for i in range(1, N):
         lines.add((int(rng.integers(0, i)), i))
-    while len(lines) < 78:
+    while len(lines) < NL:
         i, j = sorted(rng.choice(N, 2, replace=False).tolist())
         lines.add((i, j))
     lines = sorted(lines)
@@ -45,15 +48,15 @@ def make_network(seed):
     for k, (i, j) in enumerate(lines):
         Cinc[k, i] = 1; Cinc[k, j] = -1
     B = Cinc.T @ Bf
-    gen_bus = rng.choice(N, 12, replace=False)
-    cost = rng.uniform(10, 60, 12); cost[:2] = 0.0  # two solar units
-    gmax = rng.uniform(1.0, 4.0, 12); gmin = np.zeros(12)
+    gen_bus = rng.choice(N, NG, replace=False)
+    cost = rng.uniform(10, 60, NG); cost[:2] = 0.0  # two solar units
+    gmax = rng.uniform(1.0, 4.0, NG); gmin = np.zeros(NG)
     gmin[2:] = 0.1 * gmax[2:]
     d = np.zeros(N)
-    load_bus = rng.choice(N, 36, replace=False)
-    d[load_bus] = rng.uniform(0.2, 0.9, 36)
+    load_bus = rng.choice(N, ND, replace=False)
+    d[load_bus] = rng.uniform(0.2, 0.9, ND)
     d *= 0.5 * gmax.sum() / d.sum()
-    G = np.zeros((N, 12)); G[gen_bus, np.arange(12)] = 1
+    G = np.zeros((N, NG)); G[gen_bus, np.arange(NG)] = 1
     # PTDF with bus 0 as slack/reference
     Br = B[1:, 1:]
     H = np.zeros((L, N)); H[:, 1:] = Bf[:, 1:] @ np.linalg.inv(Br)
@@ -85,31 +88,52 @@ def ptdf_lp(net, d, gmax, check=True):
     """Ground truth on the g-only PTDF form."""
     H, G, F = net['H'], net['G'], net['F']
     A_ub = np.vstack([H @ G, -H @ G]); b_ub = np.concatenate([F + H @ d, F - H @ d])
-    r = linprog(net['cost'], A_ub=A_ub, b_ub=b_ub, A_eq=np.ones((1, 12)), b_eq=[d.sum()],
+    r = linprog(net['cost'], A_ub=A_ub, b_ub=b_ub, A_eq=np.ones((1, len(net['cost']))), b_eq=[d.sum()],
                 bounds=list(zip(net['gmin'], gmax)), method='highs')
+    if r.status == 2 and not check:
+        return None  # HiGHS proved the LP infeasible
     if r.status != 0:
-        assert not check, r.message
-        return None
+        raise RuntimeError(f'ptdf_lp: {r.message}')
     return r.x, r.fun
+
+def angle_bound(net):
+    """|theta_i - theta_0| <= sum over a tree path of |flow_l| x_l <= sum of F_l x_l, for every
+    dispatch meeting the line limits, so this box does not cut the PTDF-feasible set."""
+    N = net['N']
+    adj = [[] for _ in range(N)]
+    for k in range(net['L']):
+        i, j = np.nonzero(net['Bf'][k])[0]
+        w = net['F'][k] / abs(net['Bf'][k, i])  # F_l * x_l
+        adj[i].append((j, w)); adj[j].append((i, w))
+    bound = np.full(N, np.inf); bound[0] = 0.0
+    order = [0]
+    for u in order:
+        for v, w in adj[u]:
+            if bound[v] == np.inf:
+                bound[v] = bound[u] + w; order.append(v)
+    assert np.isfinite(bound).all()
+    return bound
 
 def build_lp(net, d, gmax, margin):
     """Variables z = (g[12], theta[50]). Rows: N balance equalities, then 2L inequalities as >=."""
     N, L = net['N'], net['L']
     A_eq = np.hstack([-net['G'], net['B']]); q_eq = -d
     Fm = net['F'] * (1 - margin)
-    A_in = np.vstack([np.hstack([np.zeros((L, 12)), -net['Bf']]), np.hstack([np.zeros((L, 12)), net['Bf']])])
+    ng = len(net['cost'])
+    A_in = np.vstack([np.hstack([np.zeros((L, ng)), -net['Bf']]), np.hstack([np.zeros((L, ng)), net['Bf']])])
     q_in = np.concatenate([-Fm, -Fm])  # -Bf th >= -F, Bf th >= -F
     A = np.vstack([A_eq, A_in]); q = np.concatenate([q_eq, q_in])
     c = np.concatenate([net['cost'], np.zeros(N)])
-    lo = np.concatenate([net['gmin'], -np.pi * np.ones(N)]); hi = np.concatenate([gmax, np.pi * np.ones(N)])
-    lo[12] = hi[12] = 0.0  # reference angle
+    tb = angle_bound(net)
+    lo = np.concatenate([net['gmin'], -tb]); hi = np.concatenate([gmax, tb])
+    lo[ng] = hi[ng] = 0.0  # reference angle
     return A, q, c, lo, hi, N  # first N rows are equalities
 
 def build_lp_ptdf(net, d, gmax, margin):
     """Variables g[12]. Row 0: sum g = D (equality). Then 2L rows: F - H(Gg - d) >= 0 both signs."""
     H, G = net['H'], net['G']
     Fm = net['F'] * (1 - margin)
-    A = np.vstack([np.ones((1, 12)), -H @ G, H @ G])
+    A = np.vstack([np.ones((1, G.shape[1])), -H @ G, H @ G])
     q = np.concatenate([[d.sum()], -Fm - H @ d, -Fm + H @ d])
     return A, q, net['cost'].copy(), net['gmin'].copy(), gmax.copy(), 1
 
@@ -187,6 +211,8 @@ def pdhg(A, q, c, lo, hi, neq, x0, y0, iters, bits, w, restart, monitor, ycap):
                 xb[:] = 0; yb[:] = 0; k = 0
         if monitor(t, x * dc, y * dr):
             return t
+        if k > 1 and monitor(t, qx(xb / k) * dc, qy(yb / k) * dr):
+            return t  # the ergodic average certifies (Chambolle-Pock's guarantee is on it)
     return None
 
 ITERS = 5000
@@ -226,7 +252,7 @@ def run(seed, out):
                     for restart in (0, 1):
                         first = {}
                         def monitor(t, x, y):
-                            g = x[:12]
+                            g = x[:len(net['cost'])]
                             g2, over, box_ok = certify(net, step_d, step_gmax, g, None, os_)
                             feas = over <= 0 and box_ok
                             lb = dual_bound(A, q_true[form], c, lo, hi, neq, y)  # bounds the true LP

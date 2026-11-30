@@ -80,8 +80,10 @@ def small_cce(pref, P, pool):
     c = np.zeros(S + 1); c[-1] = -1
     r = linprog(c, A_ub=A_ub, b_ub=np.zeros(n * m), A_eq=np.hstack([np.ones((1, S)), [[0]]]), b_eq=[1.0],
                 bounds=[(0, None)] * S + [(None, 1000)], method='highs')
-    if r.status != 0:
+    if r.status == 2:
         return None, None, None
+    if r.status != 0:
+        raise RuntimeError(f'small_cce LP: {r.message}')
     mu = r.x[:S]; t_star = -r.fun
     for k in range(1, 40):
         den = 1 << k
@@ -137,8 +139,10 @@ def exact_cce(pref, P, pool):
     r = linprog(-W, A_ub=-D.astype(float), b_ub=np.zeros(n * m), A_eq=np.ones((1, S)), b_eq=[1.0],
                 bounds=[(0, None)] * S, method='highs-ds')
     t_lp = time.time() - t0
-    if r.status != 0:
+    if r.status == 2:
         return dict(feasible=False, t_lp=t_lp)
+    if r.status != 0:
+        raise RuntimeError(f'exact_cce LP: {r.message}')
     t0 = time.time()
     supp = np.where(r.x > 1e-9)[0]
     slack = -D.astype(float) @ r.x  # = -(D mu) <= 0 ; tight rows have D mu ~ 0

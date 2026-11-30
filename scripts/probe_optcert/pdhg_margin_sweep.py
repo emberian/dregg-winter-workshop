@@ -8,7 +8,7 @@ import pdhg_dcopf as P
 
 def run(seed):
     net = P.make_network(seed)
-    if P.ptdf_lp(net, net['d'] * 1.10, np.where(np.arange(12) < 2, 0.0, net['gmax']), check=False) is None:
+    if P.ptdf_lp(net, net['d'] * 1.10, np.where(np.arange(len(net['cost'])) < 2, 0.0, net['gmax']), check=False) is None:
         print(json.dumps(dict(seed=seed, skipped='stepped case infeasible')), flush=True)
         return
     bd, bg = net['d'], net['gmax'].copy()
@@ -16,7 +16,7 @@ def run(seed):
     _, os_ = P.ptdf_lp(net, sd, sg)
     ycap = 4 * net['cost'].max() * 50
     out = dict(seed=seed)
-    for margin in (0.01, 0.03, 0.05, 0.1):
+    for margin in MARGINS:
         Ab, qb, cb, lob, hib, _ = P.build_lp_ptdf(net, bd, bg, margin)
         rb = linprog(cb, A_eq=Ab[:1], b_eq=qb[:1], A_ub=-Ab[1:], b_ub=-qb[1:], bounds=list(zip(lob, hib)), method='highs')
         if rb.status != 0:
@@ -43,6 +43,11 @@ def run(seed):
                 out[f'm{margin}/{start}/b{bits}'] = best
     print(json.dumps(out), flush=True)
 
+MARGINS = (0.01, 0.03, 0.05, 0.1)
+
 if __name__ == '__main__':
+    if len(sys.argv) > 3:
+        P.SIZE = P.SIZES[sys.argv[3]]
+        MARGINS = (0.01,)
     for s in range(int(sys.argv[1]), int(sys.argv[2])):
         run(s)
