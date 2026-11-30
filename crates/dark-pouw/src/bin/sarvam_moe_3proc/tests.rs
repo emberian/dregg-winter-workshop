@@ -191,9 +191,9 @@ fn leaky_opens_exactly_the_reference_selection() {
     assert_eq!(rep.opened_experts, r.sel);
 }
 
-/// The abort messages of the custodians that aborted.
+/// The abort messages of the custodians that detected a deviation (not those that then lost a peer's socket).
 fn aborts<T>(per: &[Result<T, String>]) -> Vec<String> {
-    per.iter().filter_map(|r| r.as_ref().err().cloned()).collect()
+    per.iter().filter_map(|r| r.as_ref().err().cloned()).filter(|m| !m.contains("failed to fill whole buffer") && !m.contains("Broken pipe") && !m.contains("Connection reset")).collect()
 }
 
 /// A deviation the Freivalds check of stage `check` must catch: with the checks the run aborts in that stage.
@@ -204,8 +204,9 @@ fn aborts<T>(per: &[Result<T, String>]) -> Vec<String> {
 fn caught_first_by_freivalds(name: &'static str, class: &'static str, who: usize, check: &str) {
     let t = 2;
     let per = run_strategy(name, t, Some((class, who)), false);
+    assert!(per.iter().any(|r| r.is_err()), "{class} on custodian {who} was not rejected");
     let ab = aborts(&per);
-    assert!(!ab.is_empty(), "{class} on custodian {who} was not rejected");
+    assert!(!ab.is_empty(), "{class}: every abort was a lost socket: {:?}", per.iter().filter_map(|r| r.as_ref().err()).collect::<Vec<_>>());
     assert!(ab.iter().all(|m| m.contains(&format!("stage {check},"))), "{class}: rejected outside the check stage {check}: {ab:?}");
     let weak = run_strategy(name, t, Some((class, who)), true);
     let wab = aborts(&weak);
