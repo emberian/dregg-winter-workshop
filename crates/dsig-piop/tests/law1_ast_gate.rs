@@ -131,6 +131,35 @@ const TAPE_HOME: &[(&str, &[&str], &str)] = &[
 /// hypergraph's fields and builder are private to its own module. Relative to `crates/`.
 const SCOPED_HOMES: &[(&str, &[&str], &[&str], &str)] = &[
     (
+        "dsig-hypergraph/src/open_hypergraph.rs",
+        &[
+            "Builder::edge",
+            "Builder::edge_into",
+            "Builder::finish",
+            "Builder::input",
+            "Builder::new",
+            "Builder::output",
+            "Builder::wire",
+            "Op",
+            "Op::for_each_term",
+            "Op::is_quadratic",
+            "Op::source_sort",
+            "Op::with_at",
+            "OpenHypergraph::empty",
+            "OpenHypergraph::identity",
+            "OpenHypergraph::ops",
+            "OpenHypergraph::restrict",
+            "OpenHypergraph::singleton",
+            "OpenHypergraph::specialize_and_cse",
+            "OpenHypergraph::swap",
+            "QTerm",
+            "tests::eval_matches_terms",
+            "tests::tooth_netlist_payload_lengths",
+        ],
+        &["Builder", "ConsTable", "Op", "OpenHypergraph", "QTerm"],
+        "the hypergraph IR (`Dsig.Hypergraph.Ir`: `Sort`, `Op`, `QTerm`, `Op.terms`, the CSR `Hg`, its relation and evaluator; the pinned loader is the only source of its circuits, tests/hypergraph_kat.rs checks Rust eval against Lean eval): its op and term types, `for_each_term` and the op accessors, the private `Builder`, the symmetric monoidal structure (`empty`, `identity`, `swap`, `singleton`), `restrict` and `specialize_and_cse`, and its unit tests",
+    ),
+    (
         "dsig-hypergraph/src/pancake_catena_weld.rs",
         &[
             "Node",
@@ -196,6 +225,17 @@ const SCOPED_HOMES: &[(&str, &[&str], &[&str], &str)] = &[
         &["AgenticPipeline", "Flow", "Node", "PExp", "PFun", "PStmt", "PVal", "PanProgram", "Region", "RegionBuilder"],
         "translators, which build regions and never circuits: the Pancake front end (its AST `PExp`/`PStmt`, the parser, the reference interpreter `PanMachine` over `PVal`, and `pan_to_region` through `PanLower`), the agentic pipeline's composition of Pancake regions with a pinned training step, and their unit tests. The Arrow 2 emitter (`Emitter`, `emit_pancake_source`) reads regions and authors nothing the gate sees, so it has no entry",
     ),
+    (
+        "dsig-hypergraph/tests/open_hypergraph.rs",
+        &[
+            "compose_is_a_pushout_on_wires",
+            "specialization_folds_constants_and_shares_subterms",
+            "specialization_turns_known_matrices_into_matvec_and_known_indices_into_constants",
+            "tensor_and_compose_denote_product_and_composite",
+        ],
+        &["Op", "OpenHypergraph"],
+        "tests of the hypergraph IR's own operations on pinned circuits: `identity`, `swap` and `singleton` in the category laws, and `Op` patterns of specialized graphs",
+    ),
 ];
 
 /// Functions allowed to contain fixed constraint polynomials, as (file, functions, reason); the
@@ -244,8 +284,6 @@ const VALUE_TYPES: &[(&str, &str, &str)] = &[
 /// sites lowers the count (to deletion when the move lands). Relative to `crates/`.
 const OPEN_MOVES: &[(&str, usize, &str)] = &[
     ("dsig-catena/src/lower.rs", 10, "M9: Catena runtime graphs to regions"),
-    ("dsig-hypergraph/src/open_hypergraph.rs", 56, "M7: hypergraph circuit IR and builder"),
-    ("dsig-hypergraph/tests/open_hypergraph.rs", 11, "M7: tests of the IR's own operations (identity, swap, singleton, op patterns of specialized graphs)"),
 ];
 
 /// Rules about authoring relations. Only these are covered by [`AUTHORING_ALLOWLIST`],
@@ -2093,6 +2131,33 @@ fn planted_tape_home_violations_fire() {
 /// `scoped-home-foreign-type`, while the real file has neither.
 #[test]
 fn planted_scoped_home_violations_fire() {
+    // The hypergraph IR: a new function building a hypergraph, a new `Builder` method, and an IR
+    // operation naming a type of another IR.
+    let path = "dsig-hypergraph/src/open_hypergraph.rs";
+    let real = tree().into_iter().find(|(p, _)| p == path).unwrap().1;
+    let real_v = one_at(path, &real);
+    assert!(!real_v.iter().any(|x| AUTHORING_RULES.contains(&x.1) || x.1 == "scoped-home-foreign-type"), "{real_v:?}");
+    let base = real.lines().count();
+    let appended: &[(&str, &str)] = &[
+        ("pub fn forged_square() -> OpenHypergraph {\n    OpenHypergraph::singleton(Op::Mul, &[])\n}", "returns-constraint-value"),
+        ("pub fn forged_built() -> OpenHypergraph {\n    Builder::new().finish()\n}", "returns-constraint-value"),
+        ("impl Builder {\n    fn forged_edge(&mut self, w: WireId) {\n        self.edge(Op::Mul, &[], &[w, w]);\n    }\n}", "mutates-constraint-value"),
+    ];
+    for (src, rule) in appended {
+        let planted = format!("{real}\n{src}\n");
+        let v = one_at(path, &planted);
+        assert!(v.iter().any(|(line, r)| r == rule && *line > base), "{rule} did not fire on {src:?} appended to {path}: {v:?}");
+    }
+    let sig = "    pub fn identity(sorts: &[Sort]) -> Self {";
+    assert_eq!(real.matches(sig).count(), 1);
+    let line = "        let _c: Option<RegionCircuit> = None;";
+    let planted = real.replace(sig, &format!("{sig}\n{line}"));
+    let at = planted.lines().position(|l| l == line).unwrap() + 1;
+    let v = one_at(path, &planted);
+    assert!(v.contains(&(at, "scoped-home-foreign-type")), "{line}: {v:?}");
+    assert!(v.iter().any(|x| AUTHORING_RULES.contains(&x.1)), "{line}: the IR operation kept its exemption: {v:?}");
+
+    // The weld's Region IR and translators.
     let path = "dsig-hypergraph/src/pancake_catena_weld.rs";
     let real = tree().into_iter().find(|(p, _)| p == path).unwrap().1;
     let real_v = one_at(path, &real);
