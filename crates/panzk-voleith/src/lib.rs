@@ -862,11 +862,62 @@ fn chall2_linked(link: &Digest, late: &[(Lin, bool)]) -> Digest {
     ro.digest()
 }
 
-/// A linked proof (the VOLE side of a MAC link between two proof systems): after `d` commits the
-/// wires, the external commitment `ext` is absorbed and the link challenge drawn; `late` maps it
-/// to claims (for the MAC link, `m = sum a_j X_j + b` bit by bit), which are batched into the
-/// Quicksilver check with the instance's own claims and absorbed into `chall2`. Returns the proof
-/// and the late claims. The wires `w` must satisfy the instance and the late claims.
+/// The first half of a linked proof: committed, with `Msg2` (whose `d` fixes the committed
+/// wires) sent. [`LinkedProver::commitment`] is what the other proof absorbs before drawing its
+/// own challenge; [`LinkedProver::finish`] takes that proof's output as `ext`.
+pub struct LinkedProver<'a> {
+    st: ProverState<'a>,
+    msg1: Msg1,
+    msg2: Msg2,
+    c1: Digest,
+    params: Params,
+}
+
+/// Start a linked proof: commit and send `Msg2`. The wires `w` must satisfy the instance.
+pub fn commit_linked<'a>(inst: Instance<'a>, params: &Params, w: Vec<bool>, seed: [u8; 32]) -> Result<LinkedProver<'a>, VoleError> {
+    let (msg1, st) = commit(inst, params, w, seed, Masking::Full)?;
+    let c1 = chall1(&st.shape, &msg1);
+    let msg2 = st.respond1(&c1);
+    Ok(LinkedProver { st, msg1, msg2, c1, params: params.clone() })
+}
+
+/// The digest of a linked proof's commitment (`chall1`, which covers the statement, the trees'
+/// commitment and the corrections, and `Msg2`): what another proof absorbs to depend on it.
+fn commitment_digest(c1: &Digest, msg2: &Msg2) -> Digest {
+    let mut ro = Ro::new(b"panzk-voleith/linked-commitment");
+    ro.absorb(c1).absorb_words(&msg2.u_hash).absorb(&msg2.h_v).absorb_words(&msg2.d);
+    ro.digest()
+}
+
+impl LinkedProver<'_> {
+    pub fn commitment(&self) -> Digest {
+        commitment_digest(&self.c1, &self.msg2)
+    }
+
+    /// Finish: draw the link challenge from this proof's messages and `ext`, ask `late` for the
+    /// late claims, refuse them if the wires do not satisfy them, batch them into the Quicksilver
+    /// check and absorb them into `chall2`. Returns the proof and the late claims.
+    pub fn finish(self, ext: &[u8], late: impl FnOnce(&Digest) -> LateClaims) -> Result<(Proof, LateClaims), VoleError> {
+        let LinkedProver { mut st, msg1, msg2, c1, params } = self;
+        let cl = chall_link(&c1, &msg2, ext);
+        let extra = late(&cl);
+        let wires = st.inst.circuit.wires();
+        if extra.iter().any(|(l, _)| l.ws.iter().any(|&i| i as usize >= wires)) {
+            return Err(VoleError::Claim);
+        }
+        if !extra.iter().all(|(l, b)| l.eval(&st.w) == *b) {
+            return Err(VoleError::Witness);
+        }
+        st.inst.claims.extend(extra.iter().cloned());
+        let c2 = chall2_linked(&cl, &extra);
+        let msg3 = st.respond2(&c2);
+        let (ctr, openings) = grind_and_open(&c2, &msg3, &st, &params)?;
+        Ok((Proof { msg1, msg2, msg3, ctr, openings }, extra))
+    }
+}
+
+/// A linked proof (the VOLE side of a MAC link between two proof systems) whose external input is
+/// known up front: [`commit_linked`] then [`LinkedProver::finish`].
 ///
 /// Soundness of a late claim rests on its challenge being drawn after the witness is fixed: `d`
 /// binds the committed wires before `chall_link`, and `Delta` stays hidden until `chall3`.
@@ -878,23 +929,14 @@ pub fn prove_linked(
     ext: &[u8],
     late: impl FnOnce(&Digest) -> LateClaims,
 ) -> Result<(Proof, LateClaims), VoleError> {
-    let (msg1, mut st) = commit(inst, params, w, seed, Masking::Full)?;
-    let c1 = chall1(&st.shape, &msg1);
-    let msg2 = st.respond1(&c1);
-    let cl = chall_link(&c1, &msg2, ext);
-    let extra = late(&cl);
-    let wires = st.inst.circuit.wires();
-    if extra.iter().any(|(l, _)| l.ws.iter().any(|&i| i as usize >= wires)) {
-        return Err(VoleError::Claim);
-    }
-    if !extra.iter().all(|(l, b)| l.eval(&st.w) == *b) {
-        return Err(VoleError::Witness);
-    }
-    st.inst.claims.extend(extra.iter().cloned());
-    let c2 = chall2_linked(&cl, &extra);
-    let msg3 = st.respond2(&c2);
-    let (ctr, openings) = grind_and_open(&c2, &msg3, &st, params)?;
-    Ok((Proof { msg1, msg2, msg3, ctr, openings }, extra))
+    commit_linked(inst, params, w, seed)?.finish(ext, late)
+}
+
+/// The commitment digest of a linked proof, as [`LinkedProver::commitment`] gave it to the
+/// other proof: the verifier recomputes it to check that proof absorbed this one.
+pub fn linked_commitment(inst: &Instance<'_>, params: &Params, proof: &Proof) -> Result<Digest, VoleError> {
+    let shape = Shape::new(inst, params)?;
+    Ok(commitment_digest(&chall1(&shape, &proof.msg1), &proof.msg2))
 }
 
 /// The link challenge a linked proof was made under, from which the verifier computes the late

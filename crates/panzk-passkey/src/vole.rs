@@ -468,11 +468,28 @@ impl VoleSystem {
         Ok(self.circuit.eval(&pin))
     }
 
-    /// The binary half proved by VOLE-in-the-head with its side of the MAC link: after the wires
-    /// are committed, the link challenge (from the proof's own messages and `ext`, the P-256
-    /// proof's commitment) gives the challenges, and the bits of every MAC `m_r = sum a_{r,j} X_j +
-    /// b_r` (`crate::mac`) are late claims on the shared bits and the masks. Returns the proof and
-    /// the MACs.
+    /// Start the binary half's linked proof: commit the wires (with the MAC masks `mask`) and send
+    /// `Msg2`. The P-256 proof absorbs [`VoleLinked::commitment`] before it draws its phase-2
+    /// challenge, which [`VoleLinked::finish`] then takes as `ext`.
+    pub fn commit_linked<'s>(
+        &'s self,
+        stmt: &Statement,
+        a: &Assertion,
+        params: &panzk_voleith::Params,
+        seed: [u8; 32],
+        mask: [u128; crate::mac::REPS],
+    ) -> Result<VoleLinked<'s>, PasskeyError> {
+        self.check_statement(stmt)?;
+        let (fixed, claims, shared) = self.instance(stmt);
+        let w = self.witness_masked(stmt, a, mask)?;
+        let inst = panzk_voleith::Instance { circuit: &self.circuit, fixed, claims };
+        let prover = panzk_voleith::commit_linked(inst, params, w.clone(), seed).map_err(|e| PasskeyError::Prove(format!("{e:?}")))?;
+        Ok(VoleLinked { prover, w, shared, mask: self.mask() })
+    }
+
+    /// The binary half proved by VOLE-in-the-head with its side of the MAC link, with the other
+    /// proof's output `ext` known up front: [`VoleSystem::commit_linked`] then
+    /// [`VoleLinked::finish`]. Returns the proof and the MACs.
     pub fn prove_linked(
         &self,
         stmt: &Statement,
@@ -482,24 +499,7 @@ impl VoleSystem {
         ext: &[u8],
         mask: [u128; crate::mac::REPS],
     ) -> Result<(panzk_voleith::Proof, [u128; crate::mac::REPS]), PasskeyError> {
-        self.check_statement(stmt)?;
-        let (fixed, claims, shared) = self.instance(stmt);
-        let w = self.witness_masked(stmt, a, mask)?;
-        let inst = panzk_voleith::Instance { circuit: &self.circuit, fixed, claims };
-        let mask_forms = self.mask();
-        let (proof, late) = panzk_voleith::prove_linked(inst, params, w.clone(), seed, ext, |ch| {
-            let a = crate::mac::challenges(&ch[..]);
-            crate::mac::all_forms(&a, &shared, &mask_forms).into_iter().map(|f| {
-                let v = f.eval(&w);
-                (f, v)
-            }).collect()
-        })
-        .map_err(|e| PasskeyError::Prove(format!("{e:?}")))?;
-        let mut m = [0u128; crate::mac::REPS];
-        for (i, (_, v)) in late.iter().enumerate() {
-            m[i / 128] |= (*v as u128) << (i % 128);
-        }
-        Ok((proof, m))
+        self.commit_linked(stmt, a, params, seed, mask)?.finish(ext)
     }
 
     /// Verify [`VoleSystem::prove_linked`]: the MAC forms come from the link challenge, only `m`
@@ -520,5 +520,45 @@ impl VoleSystem {
         let late: Vec<(Lin, bool)> =
             crate::mac::all_forms(&a, &shared, &self.mask()).into_iter().enumerate().map(|(i, f)| (f, (m[i / 128] >> (i % 128)) & 1 == 1)).collect();
         panzk_voleith::verify_linked(&inst, params, proof, ext, &late).map_err(|e| PasskeyError::Rejected { coprocessor: "vole", reason: format!("{e:?}") })
+    }
+}
+
+/// A linked proof of the binary half between its two steps.
+pub struct VoleLinked<'s> {
+    prover: panzk_voleith::LinkedProver<'s>,
+    w: Vec<bool>,
+    shared: Vec<Lin>,
+    mask: Vec<Lin>,
+}
+
+impl VoleLinked<'_> {
+    /// What the P-256 proof absorbs before drawing its phase-2 challenge.
+    pub fn commitment(&self) -> panzk_voleith::ro::Digest {
+        self.prover.commitment()
+    }
+
+    /// Finish with the P-256 proof's output `ext`: the link challenge (this proof's messages and
+    /// `ext`) gives the MAC challenges (`crate::mac`), and the bits of every MAC
+    /// `m_r = sum a_{r,j} X_j + b_r` are late claims on the shared bits and the masks. Returns the
+    /// proof and the MACs.
+    pub fn finish(self, ext: &[u8]) -> Result<(panzk_voleith::Proof, [u128; crate::mac::REPS]), PasskeyError> {
+        let VoleLinked { prover, w, shared, mask } = self;
+        let (proof, late) = prover
+            .finish(ext, |ch| {
+                let a = crate::mac::challenges(&ch[..]);
+                crate::mac::all_forms(&a, &shared, &mask)
+                    .into_iter()
+                    .map(|f| {
+                        let v = f.eval(&w);
+                        (f, v)
+                    })
+                    .collect()
+            })
+            .map_err(|e| PasskeyError::Prove(format!("{e:?}")))?;
+        let mut m = [0u128; crate::mac::REPS];
+        for (i, (_, v)) in late.iter().enumerate() {
+            m[i / 128] |= (*v as u128) << (i % 128);
+        }
+        Ok((proof, m))
     }
 }
