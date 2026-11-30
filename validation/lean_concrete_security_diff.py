@@ -32,7 +32,7 @@ sys.path.insert(0, os.path.join(HERE, "..", "spikes"))
 import compact_mlwe_lwe_estimate as est  # noqa: E402
 sys.path.insert(0, HERE)
 import concrete_lattice_estimator as val  # noqa: E402
-from lattice_bound_certificates import PLANES_LOW_BITS  # noqa: E402
+from lattice_bound_certificates import PLANES_FIXED, PLANES_LOW_BITS  # noqa: E402
 
 LEAN_DIR = os.path.join(HERE, "..", "lean", "Hfhss", "ConcreteSecurity", "Shipped")
 SIEVE = {"spikeClassical": 0.292, "spikeQuantum": 0.265}
@@ -117,7 +117,7 @@ def oracle(n, q, honest):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--row", nargs="*", default=None)
+    ap.add_argument("--row", nargs="+", default=None)
     args = ap.parse_args()
     rows = [r for r in lean_rows() if args.row is None or r["row"] in args.row]
     bad, out = [], []
@@ -125,14 +125,18 @@ def main():
     print(f"{'':20s} {'':9s} | {'Lean':>8s} {'Python':>8s} | {'Lean':>8s} {'Python':>8s} | {'Lean':>8s} {'Python':>8s}")
     for r in rows:
         o = oracle(r["n"], r["q"], r["honest"])
-        assert abs(o["sigma_s"] ** 2 - r["var_s"]) < 1e-12 and abs(o["sigma_e"] ** 2 - r["var_e"]) < 1e-12, r["row"]
+        if not (abs(o["sigma_s"] ** 2 - r["var_s"]) < 1e-12 and abs(o["sigma_e"] ** 2 - r["var_e"]) < 1e-12):
+            sys.exit(f"{r['row']}: the estimator's variances differ from the Lean row's")
         quantum = r["tag"] == "quantum"
         py_beta = o["primal"]["beta"]
         py_dual = o["dual"]["quantum" if quantum else "classical"]
         py_hyb = (o["hybrid_q"] if quantum else o["hybrid"])["bits"]
         gap_h = GAP["hybrid_quantum" if quantum else "hybrid_classical"]
-        # rows stated at a fixed threshold (generator: planes 1-3 at PLANES_LOW_BITS), not at their optimum
-        tight = not (r["dual"] == r["hybrid"] == float(PLANES_LOW_BITS))
+        # rows the generator proves at a fixed threshold (PLANES_FIXED, at PLANES_LOW_BITS), not at their optimum
+        fixed = r["row"] in PLANES_FIXED
+        if fixed and not (r["dual"] == r["hybrid"] == float(PLANES_LOW_BITS)):
+            bad.append(f"{r['row']}.{r['tag']}: a fixed-threshold row is not stated at {PLANES_LOW_BITS} bits")
+        tight = not fixed
         checks = [
             ("primal", r["primal_beta"] <= py_beta, (not tight) or py_beta - r["primal_beta"] <= GAP["primal_beta"]),
             ("dual", r["dual"] <= py_dual + SLACK, (not tight) or py_dual - r["dual"] <= GAP["dual"]),
@@ -173,8 +177,12 @@ def main():
         with open(os.path.join(HERE, "results", "lean_concrete_security_diff.json"), "w") as fh:
             json.dump(dict(gap_limits=GAP, ring_gap_limits=RING_GAP, rows=out, failures=bad), fh, indent=1)
             fh.write("\n")
-    if args.row is None and len(rows) != EXPECTED_PAIRS:
-        bad.append(f"found {len(rows)} row/model pairs in the Lean files, expected {EXPECTED_PAIRS}")
+    pairs = {(r["row"], r["tag"]) for r in rows}
+    if args.row is None and (len(pairs) != EXPECTED_PAIRS or len(rows) != len(pairs)):
+        bad.append(f"found {len(rows)} row/model statements ({len(pairs)} distinct) in the Lean files, "
+                   f"expected {EXPECTED_PAIRS}")
+    if not rows:
+        bad.append("no row/model pair checked")
     for b in bad:
         print("FAIL", b)
     print("differential:", "FAIL" if bad else "ok", f"({len(rows)} row/model pairs)")
