@@ -63,7 +63,7 @@ by `panzk-passkey-dfa-emit`, loaded under its dCBOR pin. Rust restates no variab
 | P2 | the automaton descriptor satisfied ⟹ the automaton accepts its word | `cdjDescriptor_sound` | proved (for public `sym`; deferral is link 15 of `SEMANTIC_ZKVM.md` §9) |
 | P3 | the ECDSA descriptor satisfied with the key and digest as public limbs ⟹ ECDSA verifies | `p256Ecdsa_sound` (dsig-v2) | proved there (for public limbs; deferral is link 15) |
 | P4 | COSE template ⟺ ES256 key | `es256Key_iff` | proved |
-| P5 | the gate table satisfied ⟹ `mexec` of the externalized statement | `binary_compile_sound` | proved for the binary path; not yet instantiated at the passkey program's layout in Lean |
+| P5 | the emitted gate table satisfied, the statement on its input rows, `result = 0` and `ok = 1` on its output rows, and the handlers ⟹ `Relation st` | `Gates.passkey_sound_gates` (with `binary_mexec`, `externalize_wf` for every shape) | proved |
 | P6 | handlers accept ⟸ Twist, the coprocessors and the wiring | `system.rs` | tested (teeth below), not proved |
 | P7 | handlers read requests and stored values at their step, the proof system from the final state | — | open (link 7 of §9); holds because `lower` assigns each request once, not a theorem |
 | P8 | spine, sumchecks, BitZ bridges, `BinPcs`, Fiat–Shamir | `SEMANTIC_ZKVM.md` §9 links 14–21 | as stated there |
@@ -137,7 +137,7 @@ binary lookup.
    `prove_deferring` coprocessors and the automaton.
 2. P6, the handlers from Twist, the coprocessors and the wiring, in Lean. This is the spine-level
    part of the chain, shared with the slice.
-3. P5 instantiated at the passkey program's layout, and P7 as a lemma about `lower`.
+3. P7 as a lemma about `lower`.
 4. Completeness, which is today a range of shapes. The program is emitted per clientDataJSON
    length and prefix length: two shapes have artifacts (132 and 241 bytes with the 131-byte
    prefix of the vectors' challenge and origin). The parts that would widen it:
