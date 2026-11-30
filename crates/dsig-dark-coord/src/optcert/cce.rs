@@ -66,9 +66,11 @@ pub struct Polymatrix {
 
 impl Polymatrix {
     /// `pref` is `n × m` row-major, `pen` is `n × n × m × m` (`pen[i][j][a][b]`). The diagonal
-    /// blocks `pen[i][i]` are never read.
+    /// blocks `pen[i][i]` are never read. Entries are any `i64`; every payoff below is computed in
+    /// `i128`, which holds it exactly: `|u_i| ≤ n·2^63` and `|W| ≤ n²·2^63 < 2^127` for
+    /// `n ≤ 2^16` (Lean's `Int` arithmetic, on every game this constructor accepts).
     pub fn new(n: usize, m: usize, pref: Vec<i64>, pen: Vec<i64>) -> Option<Self> {
-        let ok = n >= 1 && (1..=1usize << 16).contains(&m) && pref.len() == n * m && pen.len() == n * n * m * m;
+        let ok = (1..=1usize << 16).contains(&n) && (1..=1usize << 16).contains(&m) && pref.len() == n * m && pen.len() == n * n * m * m;
         ok.then_some(Self { n, m, pref, pen })
     }
 
@@ -89,16 +91,16 @@ impl Polymatrix {
     }
 
     /// `u_i(s) = pref_i(s_i) − Σ_{j≠i} pen_ij(s_i, s_j)` (Lean `Polymatrix.util`).
-    pub fn util(&self, i: usize, s: &[u16]) -> i64 {
-        self.pref(i, s[i]) - (0..self.n).filter(|&j| j != i).map(|j| self.pen(i, j, s[i], s[j])).sum::<i64>()
+    pub fn util(&self, i: usize, s: &[u16]) -> i128 {
+        self.pref(i, s[i]) as i128 - (0..self.n).filter(|&j| j != i).map(|j| self.pen(i, j, s[i], s[j]) as i128).sum::<i128>()
     }
 
     /// `u_i(a', s_{−i})` read from the tables (Lean `devPay`).
-    pub fn dev_pay(&self, i: usize, a2: u16, s: &[u16]) -> i64 {
-        self.pref(i, a2) - (0..self.n).filter(|&j| j != i).map(|j| self.pen(i, j, a2, s[j])).sum::<i64>()
+    pub fn dev_pay(&self, i: usize, a2: u16, s: &[u16]) -> i128 {
+        self.pref(i, a2) as i128 - (0..self.n).filter(|&j| j != i).map(|j| self.pen(i, j, a2, s[j]) as i128).sum::<i128>()
     }
 
-    pub fn welfare(&self, s: &[u16]) -> i64 {
+    pub fn welfare(&self, s: &[u16]) -> i128 {
         (0..self.n).map(|i| self.util(i, s)).sum()
     }
 
@@ -147,10 +149,6 @@ fn below(rng: &mut XofRng, k: u64) -> u64 {
     }
 }
 
-/// Uniform in `[0, 1)` with 53 bits.
-fn unit(rng: &mut XofRng) -> f64 {
-    (rng.next_u64() >> 11) as f64 * (1.0 / (1u64 << 53) as f64)
-}
 
 /// The probe's conjunction game. `pref_i(a)` uniform in `0..50`; each pair `i < j` gets a
 /// weight `w ∈ 0..4` (`0`: the pair never interacts) and the base penalty `100` for the same
@@ -192,17 +190,24 @@ pub fn make_game(seed: u64, kind: GameKind, n: usize, m: usize) -> Polymatrix {
     Polymatrix::new(n, m, pref, pen).expect("generator shapes")
 }
 
-/// Inverse-CDF sample from a probability vector; the last action absorbs the float rounding gap
-/// between `Σ p` and `1`.
-fn sample_index(p: &[f64], u: f64) -> u16 {
-    let mut acc = 0.0;
-    for (a, &pa) in p.iter().enumerate() {
-        acc += pa;
-        if u < acc {
+/// An exact sample from the dyadic quantization of a probability vector: integer weights
+/// `⌊p_a·2^32⌉` and a uniform draw below their total, so each action is drawn with probability
+/// exactly its weight over the total, with no remainder assigned anywhere. The quantization
+/// error (`≤ 2^-33` per action) only perturbs which profiles the pool collects; nothing checked
+/// depends on the pool's sampling law (the exact check reads the profiles, not how they were
+/// drawn).
+fn sample_index(p: &[f64], rng: &mut XofRng) -> u16 {
+    let w: Vec<u64> = p.iter().map(|&pa| (pa * (1u64 << 32) as f64).round() as u64).collect();
+    let total: u64 = w.iter().sum();
+    assert!(total > 0, "a normalized strategy has an entry of at least 1/m");
+    let mut r = below(rng, total);
+    for (a, &wa) in w.iter().enumerate() {
+        if r < wa {
             return a as u16;
         }
+        r -= wa;
     }
-    (p.len() - 1) as u16
+    unreachable!("r < Σ w")
 }
 
 /// `rounds` rounds of Hedge (multiplicative weights on cumulative losses, learning rate
@@ -228,7 +233,7 @@ pub fn hedge_pool(g: &Polymatrix, rounds: usize, rng: &mut XofRng) -> Vec<Profil
                 sig[i * m + a] /= z;
             }
         }
-        pool.push((0..n).map(|i| sample_index(&sig[i * m..(i + 1) * m], unit(rng))).collect());
+        pool.push((0..n).map(|i| sample_index(&sig[i * m..(i + 1) * m], rng)).collect());
         for i in 0..n {
             for a in 0..m {
                 let mut pay = g.pref(i, a as u16) as f64;
@@ -252,7 +257,7 @@ pub fn best_response_ne(g: &Polymatrix, rng: &mut XofRng, rounds: usize) -> Opti
         let mut moved = false;
         for i in 0..g.n {
             let cur = g.util(i, &s);
-            let (best_a, best) = (0..g.m as u16).map(|a| (a, g.dev_pay(i, a, &s))).fold((0, i64::MIN), |acc, x| if x.1 > acc.1 { x } else { acc });
+            let (best_a, best) = (0..g.m as u16).map(|a| (a, g.dev_pay(i, a, &s))).fold((0, i128::MIN), |acc, x| if x.1 > acc.1 { x } else { acc });
             if best > cur {
                 s[i] = best_a;
                 moved = true;
@@ -329,7 +334,7 @@ pub fn constraints(n: usize, m: usize, eq: Equilibrium) -> Vec<Constraint> {
 
 /// What the deviation of `c` gains at `s`: `u_i(a', s_{−i}) − u_i(s)` if the row applies to `s`,
 /// else `0`.
-pub fn gain(g: &Polymatrix, c: &Constraint, s: &[u16]) -> i64 {
+pub fn gain(g: &Polymatrix, c: &Constraint, s: &[u16]) -> i128 {
     if c.from.is_some_and(|a| s[c.agent] != a) {
         return 0;
     }
@@ -342,6 +347,9 @@ pub enum CceError {
     /// Pool entry `k` is not a profile of the game.
     BadProfile(usize),
     NegativeMargin,
+    /// This row is `0` on every pool profile, so with `δ > 0` it reads `0 ≤ −δ`: no
+    /// distribution on the pool meets it with the margin.
+    MarginOnZeroRow(Constraint),
     /// No distribution on the pool meets every row with the margin.
     Infeasible,
     Solve(SolveError),
@@ -353,14 +361,16 @@ pub struct MarginLp {
     pub lp: Lp,
     /// The constraint of LP row `r + 1` (row `0` is `Σ μ = 1`).
     pub rows: Vec<Constraint>,
-    /// Rows whose coefficient is `0` on every pool profile: `0 ≤ 0` at every `μ`, kept out of
-    /// the LP and of the margin (rounding cannot break them).
+    /// Rows whose coefficient is `0` on every pool profile. Only at `δ = 0`, where they read
+    /// `0 ≤ 0` at every `μ` and are kept out of the LP; at `δ > 0` such a row is refused
+    /// ([`CceError::MarginOnZeroRow`]).
     pub exempt: usize,
-    pub welfare: Vec<i64>,
+    pub welfare: Vec<i128>,
 }
 
-/// `min −Σ_s W(s) μ_s` over `μ ∈ [0, 1]^pool` with `Σ μ = 1` and, for every row that is not
-/// identically zero on the pool, `Σ_s gain(s) μ_s ≤ −δ`.
+/// `min −Σ_s W(s) μ_s` over `μ ∈ [0, 1]^pool` with `Σ μ = 1` and, for every equilibrium row,
+/// `Σ_s gain(s) μ_s ≤ −δ`. A row that is `0` on every pool profile is `0 ≤ −δ`: dropped (it
+/// holds) at `δ = 0`, refused at `δ > 0`, so a solution meets every row with slack `≥ δ`.
 pub fn margin_lp(g: &Polymatrix, pool: &[Profile], eq: Equilibrium, delta: &Q) -> Result<MarginLp, CceError> {
     if pool.is_empty() {
         return Err(CceError::EmptyPool);
@@ -371,13 +381,16 @@ pub fn margin_lp(g: &Polymatrix, pool: &[Profile], eq: Equilibrium, delta: &Q) -
     if delta.is_negative() {
         return Err(CceError::NegativeMargin);
     }
-    let welfare: Vec<i64> = pool.iter().map(|s| g.welfare(s)).collect();
+    let welfare: Vec<i128> = pool.iter().map(|s| g.welfare(s)).collect();
     let mut lp_rows = vec![Row { coeffs: (0..pool.len()).map(|k| (k, q(1))).collect(), sense: Sense::Eq, rhs: q(1) }];
     let mut rows = Vec::new();
     let mut exempt = 0;
     for c in constraints(g.n, g.m, eq) {
-        let coeffs: Vec<(usize, Q)> = pool.iter().enumerate().filter_map(|(k, s)| Some(gain(g, &c, s)).filter(|&v| v != 0).map(|v| (k, q(v)))).collect();
+        let coeffs: Vec<(usize, Q)> = pool.iter().enumerate().filter_map(|(k, s)| Some(gain(g, &c, s)).filter(|&v| v != 0).map(|v| (k, Q::from_integer(BigInt::from(v))))).collect();
         if coeffs.is_empty() {
+            if delta.is_positive() {
+                return Err(CceError::MarginOnZeroRow(c));
+            }
             exempt += 1;
             continue;
         }
@@ -385,7 +398,7 @@ pub fn margin_lp(g: &Polymatrix, pool: &[Profile], eq: Equilibrium, delta: &Q) -
         rows.push(c);
     }
     let lp = Lp {
-        c: welfare.iter().map(|&w| q(-w)).collect(),
+        c: welfare.iter().map(|&w| Q::from_integer(BigInt::from(-w))).collect(),
         lo: vec![q(0); pool.len()],
         hi: vec![q(1); pool.len()],
         rows: lp_rows,
@@ -451,7 +464,7 @@ pub enum Reject {
 }
 
 /// `Σ_s μ(s) f(s)` (Lean `wsum`).
-fn wsum(mu: &Weights, f: impl Fn(&[u16]) -> i64) -> BigInt {
+fn wsum(mu: &Weights, f: impl Fn(&[u16]) -> i128) -> BigInt {
     mu.iter().map(|(s, w)| BigInt::from_biguint(Sign::Plus, w.clone()) * f(s)).sum()
 }
 
@@ -470,7 +483,7 @@ pub fn check_cce(g: &Polymatrix, mu: &Weights) -> Result<(), Reject> {
     check_cce_by(g, mu, Polymatrix::dev_pay)
 }
 
-fn check_cce_by(g: &Polymatrix, mu: &Weights, dev_pay: impl Fn(&Polymatrix, usize, u16, &[u16]) -> i64) -> Result<(), Reject> {
+fn check_cce_by(g: &Polymatrix, mu: &Weights, dev_pay: impl Fn(&Polymatrix, usize, u16, &[u16]) -> i128) -> Result<(), Reject> {
     shape(g, mu)?;
     if total(mu).is_zero() {
         return Err(Reject::ZeroTotal);
@@ -554,20 +567,27 @@ fn below_big(rng: &mut XofRng, bound: &BigUint) -> BigUint {
     }
 }
 
-/// One profile drawn with probability `μ(s) / Σ μ`, exactly. `None` for a zero total.
-pub fn sample<'a>(mu: &'a Weights, rng: &mut XofRng) -> Option<&'a Profile> {
-    let t = total(mu);
-    if t.is_zero() {
-        return None;
-    }
-    let mut r = below_big(rng, &t);
+/// The profile at position `r` of the weights laid end to end: entry `k` owns the `w_k`
+/// integers starting at `Σ_{j<k} w_j`. `None` when `r ≥ Σ w`.
+pub fn pick<'a>(mu: &'a Weights, r: &BigUint) -> Option<&'a Profile> {
+    let mut r = r.clone();
     for (s, w) in mu {
         if &r < w {
             return Some(s);
         }
         r -= w;
     }
-    unreachable!("r < Σ w")
+    None
+}
+
+/// One profile drawn with probability `μ(s) / Σ μ`, exactly: [`pick`] at a uniform position
+/// below the total. `None` for a zero total.
+pub fn sample<'a>(mu: &'a Weights, rng: &mut XofRng) -> Option<&'a Profile> {
+    let t = total(mu);
+    if t.is_zero() {
+        return None;
+    }
+    pick(mu, &below_big(rng, &t))
 }
 
 /// A party's commitment, made before any recommendation is drawn.
