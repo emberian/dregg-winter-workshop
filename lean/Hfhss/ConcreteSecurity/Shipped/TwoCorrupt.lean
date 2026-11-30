@@ -22,7 +22,7 @@ def pt6n2560TwoCorrupt.weights : List Nat := [1, 4, 1]
 
 theorem pt6n2560TwoCorrupt.view : Views.ViewOK pt6n2560TwoCorrupt.params pt6n2560TwoCorrupt.weights 1 := by decide
 
-def pt6n2560TwoCorrupt.classical.blocks : List Block :=
+def pt6n2560TwoCorrupt.classical.blocks0 : List Block :=
   [mkBlock pt6n2560TwoCorrupt.weights 0 2559 422 [],
    mkBlock pt6n2560TwoCorrupt.weights 2 2557 422 [],
    mkBlock pt6n2560TwoCorrupt.weights 4 2555 422 [],
@@ -32,8 +32,10 @@ def pt6n2560TwoCorrupt.classical.blocks : List Block :=
    mkBlock pt6n2560TwoCorrupt.weights 12 2547 422 [],
    mkBlock pt6n2560TwoCorrupt.weights 14 2545 422 [],
    mkBlock pt6n2560TwoCorrupt.weights 16 2543 422 [],
-   mkBlock pt6n2560TwoCorrupt.weights 18 2541 422 [],
-   mkBlock pt6n2560TwoCorrupt.weights 20 2539 422 [],
+   mkBlock pt6n2560TwoCorrupt.weights 18 2541 422 []]
+
+def pt6n2560TwoCorrupt.classical.blocks1 : List Block :=
+  [mkBlock pt6n2560TwoCorrupt.weights 20 2539 422 [],
    mkBlock pt6n2560TwoCorrupt.weights 22 2537 422 [],
    mkBlock pt6n2560TwoCorrupt.weights 24 2535 422 [],
    mkBlock pt6n2560TwoCorrupt.weights 26 2533 422 [],
@@ -42,8 +44,10 @@ def pt6n2560TwoCorrupt.classical.blocks : List Block :=
    mkBlock pt6n2560TwoCorrupt.weights 32 2527 422 [],
    mkBlock pt6n2560TwoCorrupt.weights 34 2525 422 [],
    mkBlock pt6n2560TwoCorrupt.weights 36 2523 422 [],
-   mkBlock pt6n2560TwoCorrupt.weights 38 2521 422 [],
-   mkBlock pt6n2560TwoCorrupt.weights 40 2519 422 [],
+   mkBlock pt6n2560TwoCorrupt.weights 38 2521 422 []]
+
+def pt6n2560TwoCorrupt.classical.blocks2 : List Block :=
+  [mkBlock pt6n2560TwoCorrupt.weights 40 2519 422 [],
    mkBlock pt6n2560TwoCorrupt.weights 42 2517 422 [],
    mkBlock pt6n2560TwoCorrupt.weights 44 2515 422 [],
    mkBlock pt6n2560TwoCorrupt.weights 46 2513 422 [],
@@ -52,8 +56,10 @@ def pt6n2560TwoCorrupt.classical.blocks : List Block :=
    mkBlock pt6n2560TwoCorrupt.weights 52 2507 422 [49],
    mkBlock pt6n2560TwoCorrupt.weights 54 2505 422 [51],
    mkBlock pt6n2560TwoCorrupt.weights 56 2503 422 [53],
-   mkBlock pt6n2560TwoCorrupt.weights 58 2501 422 [55],
-   mkBlock pt6n2560TwoCorrupt.weights 60 2499 422 [56],
+   mkBlock pt6n2560TwoCorrupt.weights 58 2501 422 [55]]
+
+def pt6n2560TwoCorrupt.classical.blocks3 : List Block :=
+  [mkBlock pt6n2560TwoCorrupt.weights 60 2499 422 [56],
    mkBlock pt6n2560TwoCorrupt.weights 62 2497 422 [58],
    mkBlock pt6n2560TwoCorrupt.weights 64 2495 422 [59],
    mkBlock pt6n2560TwoCorrupt.weights 66 2493 422 [61],
@@ -62,8 +68,10 @@ def pt6n2560TwoCorrupt.classical.blocks : List Block :=
    mkBlock pt6n2560TwoCorrupt.weights 72 2487 422 [66, 68],
    mkBlock pt6n2560TwoCorrupt.weights 74 2485 422 [68, 70],
    mkBlock pt6n2560TwoCorrupt.weights 76 2483 422 [70, 72],
-   mkBlock pt6n2560TwoCorrupt.weights 78 2481 422 [71, 74],
-   mkBlock pt6n2560TwoCorrupt.weights 80 2479 422 [73, 76],
+   mkBlock pt6n2560TwoCorrupt.weights 78 2481 422 [71, 74]]
+
+def pt6n2560TwoCorrupt.classical.blocks4 : List Block :=
+  [mkBlock pt6n2560TwoCorrupt.weights 80 2479 422 [73, 76],
    mkBlock pt6n2560TwoCorrupt.weights 82 2477 422 [74, 78],
    mkBlock pt6n2560TwoCorrupt.weights 84 2475 422 [76, 80],
    mkBlock pt6n2560TwoCorrupt.weights 86 2473 422 [78, 82],
@@ -72,8 +80,10 @@ def pt6n2560TwoCorrupt.classical.blocks : List Block :=
    mkBlock pt6n2560TwoCorrupt.weights 92 2467 422 [83, 87],
    mkBlock pt6n2560TwoCorrupt.weights 94 2465 422 [85, 88],
    mkBlock pt6n2560TwoCorrupt.weights 96 2463 422 [87, 90],
-   mkBlock pt6n2560TwoCorrupt.weights 98 2461 422 [88, 91],
-   mkBlock pt6n2560TwoCorrupt.weights 100 2459 422 [90, 96],
+   mkBlock pt6n2560TwoCorrupt.weights 98 2461 422 [88, 91]]
+
+def pt6n2560TwoCorrupt.classical.blocks5 : List Block :=
+  [mkBlock pt6n2560TwoCorrupt.weights 100 2459 422 [90, 96],
    mkBlock pt6n2560TwoCorrupt.weights 102 2457 422 [91, 97],
    mkBlock pt6n2560TwoCorrupt.weights 104 2455 422 [93, 99],
    mkBlock pt6n2560TwoCorrupt.weights 106 2453 422 [95, 97],
@@ -82,8 +92,10 @@ def pt6n2560TwoCorrupt.classical.blocks : List Block :=
    mkBlock pt6n2560TwoCorrupt.weights 112 2447 422 [100, 107],
    mkBlock pt6n2560TwoCorrupt.weights 114 2445 422 [102],
    mkBlock pt6n2560TwoCorrupt.weights 116 2443 422 [103, 104],
-   mkBlock pt6n2560TwoCorrupt.weights 118 2441 422 [105],
-   mkBlock pt6n2560TwoCorrupt.weights 120 2439 422 [107],
+   mkBlock pt6n2560TwoCorrupt.weights 118 2441 422 [105]]
+
+def pt6n2560TwoCorrupt.classical.blocks6 : List Block :=
+  [mkBlock pt6n2560TwoCorrupt.weights 120 2439 422 [107],
    mkBlock pt6n2560TwoCorrupt.weights 122 2437 422 [109],
    mkBlock pt6n2560TwoCorrupt.weights 124 2435 422 [110],
    mkBlock pt6n2560TwoCorrupt.weights 126 2433 422 [112],
@@ -92,30 +104,76 @@ def pt6n2560TwoCorrupt.classical.blocks : List Block :=
    mkBlock pt6n2560TwoCorrupt.weights 144 2409 422 [126],
    mkBlock pt6n2560TwoCorrupt.weights 152 2401 422 [133],
    mkBlock pt6n2560TwoCorrupt.weights 160 2393 422 [140],
-   mkBlock pt6n2560TwoCorrupt.weights 168 2385 422 [144],
-   mkBlock pt6n2560TwoCorrupt.weights 176 2377 422 [144],
-   mkBlock pt6n2560TwoCorrupt.weights 184 2369 422 [144],
-   mkBlock pt6n2560TwoCorrupt.weights 192 2361 422 [144],
-   mkBlock pt6n2560TwoCorrupt.weights 200 2353 422 [144],
-   mkBlock pt6n2560TwoCorrupt.weights 208 2345 422 [144],
-   mkBlock pt6n2560TwoCorrupt.weights 216 2337 422 [144],
-   mkBlock pt6n2560TwoCorrupt.weights 224 2329 422 [144],
-   mkBlock pt6n2560TwoCorrupt.weights 232 2321 422 [144],
-   mkBlock pt6n2560TwoCorrupt.weights 240 2313 422 [144],
-   mkBlock pt6n2560TwoCorrupt.weights 248 2305 422 [144],
-   mkBlock pt6n2560TwoCorrupt.weights 256 2297 422 [144],
-   mkBlock pt6n2560TwoCorrupt.weights 264 2289 422 [144],
-   mkBlock pt6n2560TwoCorrupt.weights 272 2281 422 [144],
-   mkBlock pt6n2560TwoCorrupt.weights 280 2273 422 [144],
-   mkBlock pt6n2560TwoCorrupt.weights 288 2267 422 [144],
-   mkBlock pt6n2560TwoCorrupt.weights 294 0 50 [35, 76, 144]]
+   mkBlock pt6n2560TwoCorrupt.weights 168 2385 422 [145]]
+
+def pt6n2560TwoCorrupt.classical.blocks7 : List Block :=
+  [mkBlock pt6n2560TwoCorrupt.weights 176 2377 422 [145],
+   mkBlock pt6n2560TwoCorrupt.weights 184 2369 422 [145],
+   mkBlock pt6n2560TwoCorrupt.weights 192 2361 422 [145],
+   mkBlock pt6n2560TwoCorrupt.weights 200 2353 422 [145],
+   mkBlock pt6n2560TwoCorrupt.weights 208 2345 422 [145],
+   mkBlock pt6n2560TwoCorrupt.weights 216 2337 422 [145],
+   mkBlock pt6n2560TwoCorrupt.weights 224 2329 422 [145],
+   mkBlock pt6n2560TwoCorrupt.weights 232 2321 422 [145],
+   mkBlock pt6n2560TwoCorrupt.weights 240 2313 422 [145],
+   mkBlock pt6n2560TwoCorrupt.weights 248 2305 422 [145]]
+
+def pt6n2560TwoCorrupt.classical.blocks8 : List Block :=
+  [mkBlock pt6n2560TwoCorrupt.weights 256 2297 422 [145],
+   mkBlock pt6n2560TwoCorrupt.weights 264 2289 422 [145],
+   mkBlock pt6n2560TwoCorrupt.weights 272 2281 422 [145],
+   mkBlock pt6n2560TwoCorrupt.weights 280 2273 422 [145],
+   mkBlock pt6n2560TwoCorrupt.weights 288 2267 422 [145],
+   mkBlock pt6n2560TwoCorrupt.weights 294 0 50 [35, 72, 145]]
+
+def pt6n2560TwoCorrupt.classical.blocks : List Block :=
+  pt6n2560TwoCorrupt.classical.blocks0 ++ (pt6n2560TwoCorrupt.classical.blocks1 ++ (pt6n2560TwoCorrupt.classical.blocks2 ++ (pt6n2560TwoCorrupt.classical.blocks3 ++ (pt6n2560TwoCorrupt.classical.blocks4 ++ (pt6n2560TwoCorrupt.classical.blocks5 ++ (pt6n2560TwoCorrupt.classical.blocks6 ++ (pt6n2560TwoCorrupt.classical.blocks7 ++ (pt6n2560TwoCorrupt.classical.blocks8))))))))
+
+theorem pt6n2560TwoCorrupt.classical.hyb0 :
+    hybridChunkOK pt6n2560TwoCorrupt.params spikeClassical 0 1427 10 pt6n2560TwoCorrupt.weights 489 2267 422 pt6n2560TwoCorrupt.classical.blocks0 = true := by decide +kernel
+
+theorem pt6n2560TwoCorrupt.classical.hyb1 :
+    hybridChunkOK pt6n2560TwoCorrupt.params spikeClassical 0 1427 10 pt6n2560TwoCorrupt.weights 489 2267 422 pt6n2560TwoCorrupt.classical.blocks1 = true := by decide +kernel
+
+theorem pt6n2560TwoCorrupt.classical.hyb2 :
+    hybridChunkOK pt6n2560TwoCorrupt.params spikeClassical 0 1427 10 pt6n2560TwoCorrupt.weights 489 2267 422 pt6n2560TwoCorrupt.classical.blocks2 = true := by decide +kernel
+
+theorem pt6n2560TwoCorrupt.classical.hyb3 :
+    hybridChunkOK pt6n2560TwoCorrupt.params spikeClassical 0 1427 10 pt6n2560TwoCorrupt.weights 489 2267 422 pt6n2560TwoCorrupt.classical.blocks3 = true := by decide +kernel
+
+theorem pt6n2560TwoCorrupt.classical.hyb4 :
+    hybridChunkOK pt6n2560TwoCorrupt.params spikeClassical 0 1427 10 pt6n2560TwoCorrupt.weights 489 2267 422 pt6n2560TwoCorrupt.classical.blocks4 = true := by decide +kernel
+
+theorem pt6n2560TwoCorrupt.classical.hyb5 :
+    hybridChunkOK pt6n2560TwoCorrupt.params spikeClassical 0 1427 10 pt6n2560TwoCorrupt.weights 489 2267 422 pt6n2560TwoCorrupt.classical.blocks5 = true := by decide +kernel
+
+theorem pt6n2560TwoCorrupt.classical.hyb6 :
+    hybridChunkOK pt6n2560TwoCorrupt.params spikeClassical 0 1427 10 pt6n2560TwoCorrupt.weights 489 2267 422 pt6n2560TwoCorrupt.classical.blocks6 = true := by decide +kernel
+
+theorem pt6n2560TwoCorrupt.classical.hyb7 :
+    hybridChunkOK pt6n2560TwoCorrupt.params spikeClassical 0 1427 10 pt6n2560TwoCorrupt.weights 489 2267 422 pt6n2560TwoCorrupt.classical.blocks7 = true := by decide +kernel
+
+theorem pt6n2560TwoCorrupt.classical.hyb8 :
+    hybridChunkOK pt6n2560TwoCorrupt.params spikeClassical 0 1427 10 pt6n2560TwoCorrupt.weights 489 2267 422 pt6n2560TwoCorrupt.classical.blocks8 = true := by decide +kernel
+
+theorem pt6n2560TwoCorrupt.classical.hybPre :
+    hybridPreOK pt6n2560TwoCorrupt.params spikeClassical 1427 10 pt6n2560TwoCorrupt.weights 489 2267 422 pt6n2560TwoCorrupt.classical.blocks = true := by decide +kernel
 
 /-- `pt6n2560TwoCorrupt`, classical: primal `β ≥ 504` (147.2 bits), dual `≥ 146.5`, hybrid `≥ 142.7` bits. -/
 theorem pt6n2560TwoCorrupt.classical :
     RowBound pt6n2560TwoCorrupt.params spikeClassical pt6n2560TwoCorrupt.weights 504 (293, 2) (1427, 10) :=
-  rowBound_of_checks (βd := 502) (βh := 489) (nr0 := 2267) (β0 := 422)
+  rowBound_of_parts (βd := 502) (βh := 489) (nr0 := 2267) (β0 := 422)
     (blocks := pt6n2560TwoCorrupt.classical.blocks) (by decide) (by decide +kernel) (by decide) (by decide)
-    (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) (by exact pt6n2560TwoCorrupt.classical.hybPre)
+    (by exact (hybridChunkOK_append (a := pt6n2560TwoCorrupt.classical.blocks0) (b := pt6n2560TwoCorrupt.classical.blocks1 ++ (pt6n2560TwoCorrupt.classical.blocks2 ++ (pt6n2560TwoCorrupt.classical.blocks3 ++ (pt6n2560TwoCorrupt.classical.blocks4 ++ (pt6n2560TwoCorrupt.classical.blocks5 ++ (pt6n2560TwoCorrupt.classical.blocks6 ++ (pt6n2560TwoCorrupt.classical.blocks7 ++ (pt6n2560TwoCorrupt.classical.blocks8))))))))
+      pt6n2560TwoCorrupt.classical.hyb0 (hybridChunkOK_append (a := pt6n2560TwoCorrupt.classical.blocks1) (b := pt6n2560TwoCorrupt.classical.blocks2 ++ (pt6n2560TwoCorrupt.classical.blocks3 ++ (pt6n2560TwoCorrupt.classical.blocks4 ++ (pt6n2560TwoCorrupt.classical.blocks5 ++ (pt6n2560TwoCorrupt.classical.blocks6 ++ (pt6n2560TwoCorrupt.classical.blocks7 ++ (pt6n2560TwoCorrupt.classical.blocks8)))))))
+      pt6n2560TwoCorrupt.classical.hyb1 (hybridChunkOK_append (a := pt6n2560TwoCorrupt.classical.blocks2) (b := pt6n2560TwoCorrupt.classical.blocks3 ++ (pt6n2560TwoCorrupt.classical.blocks4 ++ (pt6n2560TwoCorrupt.classical.blocks5 ++ (pt6n2560TwoCorrupt.classical.blocks6 ++ (pt6n2560TwoCorrupt.classical.blocks7 ++ (pt6n2560TwoCorrupt.classical.blocks8))))))
+      pt6n2560TwoCorrupt.classical.hyb2 (hybridChunkOK_append (a := pt6n2560TwoCorrupt.classical.blocks3) (b := pt6n2560TwoCorrupt.classical.blocks4 ++ (pt6n2560TwoCorrupt.classical.blocks5 ++ (pt6n2560TwoCorrupt.classical.blocks6 ++ (pt6n2560TwoCorrupt.classical.blocks7 ++ (pt6n2560TwoCorrupt.classical.blocks8)))))
+      pt6n2560TwoCorrupt.classical.hyb3 (hybridChunkOK_append (a := pt6n2560TwoCorrupt.classical.blocks4) (b := pt6n2560TwoCorrupt.classical.blocks5 ++ (pt6n2560TwoCorrupt.classical.blocks6 ++ (pt6n2560TwoCorrupt.classical.blocks7 ++ (pt6n2560TwoCorrupt.classical.blocks8))))
+      pt6n2560TwoCorrupt.classical.hyb4 (hybridChunkOK_append (a := pt6n2560TwoCorrupt.classical.blocks5) (b := pt6n2560TwoCorrupt.classical.blocks6 ++ (pt6n2560TwoCorrupt.classical.blocks7 ++ (pt6n2560TwoCorrupt.classical.blocks8)))
+      pt6n2560TwoCorrupt.classical.hyb5 (hybridChunkOK_append (a := pt6n2560TwoCorrupt.classical.blocks6) (b := pt6n2560TwoCorrupt.classical.blocks7 ++ (pt6n2560TwoCorrupt.classical.blocks8))
+      pt6n2560TwoCorrupt.classical.hyb6 (hybridChunkOK_append (a := pt6n2560TwoCorrupt.classical.blocks7) (b := pt6n2560TwoCorrupt.classical.blocks8)
+      pt6n2560TwoCorrupt.classical.hyb7 pt6n2560TwoCorrupt.classical.hyb8)))))))))
 
 /-- The dual check does not pass at `146.6` bits. -/
 theorem pt6n2560TwoCorrupt.classical.dual_check_fails_above :
@@ -125,7 +183,7 @@ theorem pt6n2560TwoCorrupt.classical.dual_check_fails_above :
 theorem pt6n2560TwoCorrupt.primalAttained : PrimalAttainedAt pt6n2560TwoCorrupt.params spikeClassical 2288 504 :=
   primalAttainedAt_of_witness (by decide) 2288 504 (by decide) (by decide +kernel)
 
-def pt6n2560TwoCorrupt.quantum.blocks : List Block :=
+def pt6n2560TwoCorrupt.quantum.blocks0 : List Block :=
   [mkBlock pt6n2560TwoCorrupt.weights 0 2559 433 [],
    mkBlock pt6n2560TwoCorrupt.weights 2 2557 433 [],
    mkBlock pt6n2560TwoCorrupt.weights 4 2555 433 [],
@@ -135,8 +193,10 @@ def pt6n2560TwoCorrupt.quantum.blocks : List Block :=
    mkBlock pt6n2560TwoCorrupt.weights 12 2547 433 [],
    mkBlock pt6n2560TwoCorrupt.weights 14 2545 433 [],
    mkBlock pt6n2560TwoCorrupt.weights 16 2543 433 [],
-   mkBlock pt6n2560TwoCorrupt.weights 18 2541 433 [],
-   mkBlock pt6n2560TwoCorrupt.weights 20 2539 433 [],
+   mkBlock pt6n2560TwoCorrupt.weights 18 2541 433 []]
+
+def pt6n2560TwoCorrupt.quantum.blocks1 : List Block :=
+  [mkBlock pt6n2560TwoCorrupt.weights 20 2539 433 [],
    mkBlock pt6n2560TwoCorrupt.weights 22 2537 433 [],
    mkBlock pt6n2560TwoCorrupt.weights 24 2535 433 [],
    mkBlock pt6n2560TwoCorrupt.weights 26 2533 433 [],
@@ -145,8 +205,10 @@ def pt6n2560TwoCorrupt.quantum.blocks : List Block :=
    mkBlock pt6n2560TwoCorrupt.weights 32 2527 433 [],
    mkBlock pt6n2560TwoCorrupt.weights 34 2525 433 [],
    mkBlock pt6n2560TwoCorrupt.weights 36 2523 433 [],
-   mkBlock pt6n2560TwoCorrupt.weights 38 2521 433 [],
-   mkBlock pt6n2560TwoCorrupt.weights 40 2519 433 [],
+   mkBlock pt6n2560TwoCorrupt.weights 38 2521 433 []]
+
+def pt6n2560TwoCorrupt.quantum.blocks2 : List Block :=
+  [mkBlock pt6n2560TwoCorrupt.weights 40 2519 433 [],
    mkBlock pt6n2560TwoCorrupt.weights 42 2517 433 [],
    mkBlock pt6n2560TwoCorrupt.weights 44 2515 433 [],
    mkBlock pt6n2560TwoCorrupt.weights 46 2513 433 [],
@@ -155,8 +217,10 @@ def pt6n2560TwoCorrupt.quantum.blocks : List Block :=
    mkBlock pt6n2560TwoCorrupt.weights 52 2507 433 [],
    mkBlock pt6n2560TwoCorrupt.weights 54 2505 433 [],
    mkBlock pt6n2560TwoCorrupt.weights 56 2503 433 [],
-   mkBlock pt6n2560TwoCorrupt.weights 58 2501 433 [],
-   mkBlock pt6n2560TwoCorrupt.weights 60 2499 433 [],
+   mkBlock pt6n2560TwoCorrupt.weights 58 2501 433 []]
+
+def pt6n2560TwoCorrupt.quantum.blocks3 : List Block :=
+  [mkBlock pt6n2560TwoCorrupt.weights 60 2499 433 [],
    mkBlock pt6n2560TwoCorrupt.weights 62 2497 433 [],
    mkBlock pt6n2560TwoCorrupt.weights 64 2495 433 [],
    mkBlock pt6n2560TwoCorrupt.weights 66 2493 433 [],
@@ -165,8 +229,10 @@ def pt6n2560TwoCorrupt.quantum.blocks : List Block :=
    mkBlock pt6n2560TwoCorrupt.weights 72 2487 433 [],
    mkBlock pt6n2560TwoCorrupt.weights 74 2485 433 [],
    mkBlock pt6n2560TwoCorrupt.weights 76 2483 433 [],
-   mkBlock pt6n2560TwoCorrupt.weights 78 2481 433 [],
-   mkBlock pt6n2560TwoCorrupt.weights 80 2479 433 [],
+   mkBlock pt6n2560TwoCorrupt.weights 78 2481 433 []]
+
+def pt6n2560TwoCorrupt.quantum.blocks4 : List Block :=
+  [mkBlock pt6n2560TwoCorrupt.weights 80 2479 433 [],
    mkBlock pt6n2560TwoCorrupt.weights 82 2477 433 [],
    mkBlock pt6n2560TwoCorrupt.weights 84 2475 433 [],
    mkBlock pt6n2560TwoCorrupt.weights 86 2473 433 [],
@@ -175,8 +241,10 @@ def pt6n2560TwoCorrupt.quantum.blocks : List Block :=
    mkBlock pt6n2560TwoCorrupt.weights 92 2467 433 [],
    mkBlock pt6n2560TwoCorrupt.weights 94 2465 433 [],
    mkBlock pt6n2560TwoCorrupt.weights 96 2463 433 [],
-   mkBlock pt6n2560TwoCorrupt.weights 98 2461 433 [],
-   mkBlock pt6n2560TwoCorrupt.weights 100 2459 433 [],
+   mkBlock pt6n2560TwoCorrupt.weights 98 2461 433 []]
+
+def pt6n2560TwoCorrupt.quantum.blocks5 : List Block :=
+  [mkBlock pt6n2560TwoCorrupt.weights 100 2459 433 [],
    mkBlock pt6n2560TwoCorrupt.weights 102 2457 433 [],
    mkBlock pt6n2560TwoCorrupt.weights 104 2455 433 [],
    mkBlock pt6n2560TwoCorrupt.weights 106 2453 433 [],
@@ -185,8 +253,10 @@ def pt6n2560TwoCorrupt.quantum.blocks : List Block :=
    mkBlock pt6n2560TwoCorrupt.weights 112 2447 433 [],
    mkBlock pt6n2560TwoCorrupt.weights 114 2445 433 [],
    mkBlock pt6n2560TwoCorrupt.weights 116 2443 433 [],
-   mkBlock pt6n2560TwoCorrupt.weights 118 2441 433 [],
-   mkBlock pt6n2560TwoCorrupt.weights 120 2439 433 [],
+   mkBlock pt6n2560TwoCorrupt.weights 118 2441 433 []]
+
+def pt6n2560TwoCorrupt.quantum.blocks6 : List Block :=
+  [mkBlock pt6n2560TwoCorrupt.weights 120 2439 433 [],
    mkBlock pt6n2560TwoCorrupt.weights 122 2437 433 [],
    mkBlock pt6n2560TwoCorrupt.weights 124 2435 433 [121],
    mkBlock pt6n2560TwoCorrupt.weights 126 2433 433 [123],
@@ -195,8 +265,10 @@ def pt6n2560TwoCorrupt.quantum.blocks : List Block :=
    mkBlock pt6n2560TwoCorrupt.weights 144 2409 433 [138],
    mkBlock pt6n2560TwoCorrupt.weights 152 2401 433 [144],
    mkBlock pt6n2560TwoCorrupt.weights 160 2393 433 [151],
-   mkBlock pt6n2560TwoCorrupt.weights 168 2385 433 [158],
-   mkBlock pt6n2560TwoCorrupt.weights 176 2377 433 [165, 170],
+   mkBlock pt6n2560TwoCorrupt.weights 168 2385 433 [158]]
+
+def pt6n2560TwoCorrupt.quantum.blocks7 : List Block :=
+  [mkBlock pt6n2560TwoCorrupt.weights 176 2377 433 [165, 170],
    mkBlock pt6n2560TwoCorrupt.weights 184 2369 433 [172, 179],
    mkBlock pt6n2560TwoCorrupt.weights 192 2361 433 [179, 186],
    mkBlock pt6n2560TwoCorrupt.weights 200 2353 433 [186, 195],
@@ -205,16 +277,60 @@ def pt6n2560TwoCorrupt.quantum.blocks : List Block :=
    mkBlock pt6n2560TwoCorrupt.weights 224 2329 433 [207, 218],
    mkBlock pt6n2560TwoCorrupt.weights 232 2321 433 [214, 220],
    mkBlock pt6n2560TwoCorrupt.weights 240 2313 433 [220, 235],
-   mkBlock pt6n2560TwoCorrupt.weights 248 2305 433 [227],
-   mkBlock pt6n2560TwoCorrupt.weights 256 2303 433 [235],
+   mkBlock pt6n2560TwoCorrupt.weights 248 2305 433 [227]]
+
+def pt6n2560TwoCorrupt.quantum.blocks8 : List Block :=
+  [mkBlock pt6n2560TwoCorrupt.weights 256 2303 433 [235],
    mkBlock pt6n2560TwoCorrupt.weights 258 0 50 [33, 39, 45, 51, 57, 63, 69, 75, 81, 87, 93, 99, 105, 111, 117, 123, 129, 135, 141, 147, 153, 159, 165, 171, 177, 183, 189, 195, 201, 207, 213, 219, 225, 231, 237, 243, 249]]
+
+def pt6n2560TwoCorrupt.quantum.blocks : List Block :=
+  pt6n2560TwoCorrupt.quantum.blocks0 ++ (pt6n2560TwoCorrupt.quantum.blocks1 ++ (pt6n2560TwoCorrupt.quantum.blocks2 ++ (pt6n2560TwoCorrupt.quantum.blocks3 ++ (pt6n2560TwoCorrupt.quantum.blocks4 ++ (pt6n2560TwoCorrupt.quantum.blocks5 ++ (pt6n2560TwoCorrupt.quantum.blocks6 ++ (pt6n2560TwoCorrupt.quantum.blocks7 ++ (pt6n2560TwoCorrupt.quantum.blocks8))))))))
+
+theorem pt6n2560TwoCorrupt.quantum.hyb0 :
+    hybridChunkOK pt6n2560TwoCorrupt.params spikeQuantum 0 249 2 pt6n2560TwoCorrupt.weights 470 2303 433 pt6n2560TwoCorrupt.quantum.blocks0 = true := by decide +kernel
+
+theorem pt6n2560TwoCorrupt.quantum.hyb1 :
+    hybridChunkOK pt6n2560TwoCorrupt.params spikeQuantum 0 249 2 pt6n2560TwoCorrupt.weights 470 2303 433 pt6n2560TwoCorrupt.quantum.blocks1 = true := by decide +kernel
+
+theorem pt6n2560TwoCorrupt.quantum.hyb2 :
+    hybridChunkOK pt6n2560TwoCorrupt.params spikeQuantum 0 249 2 pt6n2560TwoCorrupt.weights 470 2303 433 pt6n2560TwoCorrupt.quantum.blocks2 = true := by decide +kernel
+
+theorem pt6n2560TwoCorrupt.quantum.hyb3 :
+    hybridChunkOK pt6n2560TwoCorrupt.params spikeQuantum 0 249 2 pt6n2560TwoCorrupt.weights 470 2303 433 pt6n2560TwoCorrupt.quantum.blocks3 = true := by decide +kernel
+
+theorem pt6n2560TwoCorrupt.quantum.hyb4 :
+    hybridChunkOK pt6n2560TwoCorrupt.params spikeQuantum 0 249 2 pt6n2560TwoCorrupt.weights 470 2303 433 pt6n2560TwoCorrupt.quantum.blocks4 = true := by decide +kernel
+
+theorem pt6n2560TwoCorrupt.quantum.hyb5 :
+    hybridChunkOK pt6n2560TwoCorrupt.params spikeQuantum 0 249 2 pt6n2560TwoCorrupt.weights 470 2303 433 pt6n2560TwoCorrupt.quantum.blocks5 = true := by decide +kernel
+
+theorem pt6n2560TwoCorrupt.quantum.hyb6 :
+    hybridChunkOK pt6n2560TwoCorrupt.params spikeQuantum 0 249 2 pt6n2560TwoCorrupt.weights 470 2303 433 pt6n2560TwoCorrupt.quantum.blocks6 = true := by decide +kernel
+
+theorem pt6n2560TwoCorrupt.quantum.hyb7 :
+    hybridChunkOK pt6n2560TwoCorrupt.params spikeQuantum 0 249 2 pt6n2560TwoCorrupt.weights 470 2303 433 pt6n2560TwoCorrupt.quantum.blocks7 = true := by decide +kernel
+
+theorem pt6n2560TwoCorrupt.quantum.hyb8 :
+    hybridChunkOK pt6n2560TwoCorrupt.params spikeQuantum 0 249 2 pt6n2560TwoCorrupt.weights 470 2303 433 pt6n2560TwoCorrupt.quantum.blocks8 = true := by decide +kernel
+
+theorem pt6n2560TwoCorrupt.quantum.hybPre :
+    hybridPreOK pt6n2560TwoCorrupt.params spikeQuantum 249 2 pt6n2560TwoCorrupt.weights 470 2303 433 pt6n2560TwoCorrupt.quantum.blocks = true := by decide +kernel
 
 /-- `pt6n2560TwoCorrupt`, quantum: primal `β ≥ 504` (133.6 bits), dual `≥ 133.0`, hybrid `≥ 124.5` bits. -/
 theorem pt6n2560TwoCorrupt.quantum :
     RowBound pt6n2560TwoCorrupt.params spikeQuantum pt6n2560TwoCorrupt.weights 504 (133, 1) (249, 2) :=
-  rowBound_of_checks (βd := 502) (βh := 470) (nr0 := 2303) (β0 := 433)
+  rowBound_of_parts (βd := 502) (βh := 470) (nr0 := 2303) (β0 := 433)
     (blocks := pt6n2560TwoCorrupt.quantum.blocks) (by decide) (by decide +kernel) (by decide) (by decide)
-    (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) (by exact pt6n2560TwoCorrupt.quantum.hybPre)
+    (by exact (hybridChunkOK_append (a := pt6n2560TwoCorrupt.quantum.blocks0) (b := pt6n2560TwoCorrupt.quantum.blocks1 ++ (pt6n2560TwoCorrupt.quantum.blocks2 ++ (pt6n2560TwoCorrupt.quantum.blocks3 ++ (pt6n2560TwoCorrupt.quantum.blocks4 ++ (pt6n2560TwoCorrupt.quantum.blocks5 ++ (pt6n2560TwoCorrupt.quantum.blocks6 ++ (pt6n2560TwoCorrupt.quantum.blocks7 ++ (pt6n2560TwoCorrupt.quantum.blocks8))))))))
+      pt6n2560TwoCorrupt.quantum.hyb0 (hybridChunkOK_append (a := pt6n2560TwoCorrupt.quantum.blocks1) (b := pt6n2560TwoCorrupt.quantum.blocks2 ++ (pt6n2560TwoCorrupt.quantum.blocks3 ++ (pt6n2560TwoCorrupt.quantum.blocks4 ++ (pt6n2560TwoCorrupt.quantum.blocks5 ++ (pt6n2560TwoCorrupt.quantum.blocks6 ++ (pt6n2560TwoCorrupt.quantum.blocks7 ++ (pt6n2560TwoCorrupt.quantum.blocks8)))))))
+      pt6n2560TwoCorrupt.quantum.hyb1 (hybridChunkOK_append (a := pt6n2560TwoCorrupt.quantum.blocks2) (b := pt6n2560TwoCorrupt.quantum.blocks3 ++ (pt6n2560TwoCorrupt.quantum.blocks4 ++ (pt6n2560TwoCorrupt.quantum.blocks5 ++ (pt6n2560TwoCorrupt.quantum.blocks6 ++ (pt6n2560TwoCorrupt.quantum.blocks7 ++ (pt6n2560TwoCorrupt.quantum.blocks8))))))
+      pt6n2560TwoCorrupt.quantum.hyb2 (hybridChunkOK_append (a := pt6n2560TwoCorrupt.quantum.blocks3) (b := pt6n2560TwoCorrupt.quantum.blocks4 ++ (pt6n2560TwoCorrupt.quantum.blocks5 ++ (pt6n2560TwoCorrupt.quantum.blocks6 ++ (pt6n2560TwoCorrupt.quantum.blocks7 ++ (pt6n2560TwoCorrupt.quantum.blocks8)))))
+      pt6n2560TwoCorrupt.quantum.hyb3 (hybridChunkOK_append (a := pt6n2560TwoCorrupt.quantum.blocks4) (b := pt6n2560TwoCorrupt.quantum.blocks5 ++ (pt6n2560TwoCorrupt.quantum.blocks6 ++ (pt6n2560TwoCorrupt.quantum.blocks7 ++ (pt6n2560TwoCorrupt.quantum.blocks8))))
+      pt6n2560TwoCorrupt.quantum.hyb4 (hybridChunkOK_append (a := pt6n2560TwoCorrupt.quantum.blocks5) (b := pt6n2560TwoCorrupt.quantum.blocks6 ++ (pt6n2560TwoCorrupt.quantum.blocks7 ++ (pt6n2560TwoCorrupt.quantum.blocks8)))
+      pt6n2560TwoCorrupt.quantum.hyb5 (hybridChunkOK_append (a := pt6n2560TwoCorrupt.quantum.blocks6) (b := pt6n2560TwoCorrupt.quantum.blocks7 ++ (pt6n2560TwoCorrupt.quantum.blocks8))
+      pt6n2560TwoCorrupt.quantum.hyb6 (hybridChunkOK_append (a := pt6n2560TwoCorrupt.quantum.blocks7) (b := pt6n2560TwoCorrupt.quantum.blocks8)
+      pt6n2560TwoCorrupt.quantum.hyb7 pt6n2560TwoCorrupt.quantum.hyb8)))))))))
 
 /-- The dual check does not pass at `133.1` bits. -/
 theorem pt6n2560TwoCorrupt.quantum.dual_check_fails_above :
@@ -229,7 +345,7 @@ def q5n2048TwoCorrupt.weights : List Nat := [1, 4, 1]
 
 theorem q5n2048TwoCorrupt.view : Views.ViewOK q5n2048TwoCorrupt.params q5n2048TwoCorrupt.weights 1 := by decide
 
-def q5n2048TwoCorrupt.classical.blocks : List Block :=
+def q5n2048TwoCorrupt.classical.blocks0 : List Block :=
   [mkBlock q5n2048TwoCorrupt.weights 0 2047 380 [],
    mkBlock q5n2048TwoCorrupt.weights 2 2045 380 [],
    mkBlock q5n2048TwoCorrupt.weights 4 2043 380 [],
@@ -239,8 +355,10 @@ def q5n2048TwoCorrupt.classical.blocks : List Block :=
    mkBlock q5n2048TwoCorrupt.weights 12 2035 380 [],
    mkBlock q5n2048TwoCorrupt.weights 14 2033 380 [],
    mkBlock q5n2048TwoCorrupt.weights 16 2031 380 [],
-   mkBlock q5n2048TwoCorrupt.weights 18 2029 380 [],
-   mkBlock q5n2048TwoCorrupt.weights 20 2027 380 [],
+   mkBlock q5n2048TwoCorrupt.weights 18 2029 380 []]
+
+def q5n2048TwoCorrupt.classical.blocks1 : List Block :=
+  [mkBlock q5n2048TwoCorrupt.weights 20 2027 380 [],
    mkBlock q5n2048TwoCorrupt.weights 22 2025 380 [],
    mkBlock q5n2048TwoCorrupt.weights 24 2023 380 [],
    mkBlock q5n2048TwoCorrupt.weights 26 2021 380 [],
@@ -249,8 +367,10 @@ def q5n2048TwoCorrupt.classical.blocks : List Block :=
    mkBlock q5n2048TwoCorrupt.weights 32 2015 380 [],
    mkBlock q5n2048TwoCorrupt.weights 34 2013 380 [],
    mkBlock q5n2048TwoCorrupt.weights 36 2011 380 [],
-   mkBlock q5n2048TwoCorrupt.weights 38 2009 380 [],
-   mkBlock q5n2048TwoCorrupt.weights 40 2007 380 [],
+   mkBlock q5n2048TwoCorrupt.weights 38 2009 380 []]
+
+def q5n2048TwoCorrupt.classical.blocks2 : List Block :=
+  [mkBlock q5n2048TwoCorrupt.weights 40 2007 380 [],
    mkBlock q5n2048TwoCorrupt.weights 42 2005 380 [],
    mkBlock q5n2048TwoCorrupt.weights 44 2003 380 [],
    mkBlock q5n2048TwoCorrupt.weights 46 2001 380 [],
@@ -259,8 +379,10 @@ def q5n2048TwoCorrupt.classical.blocks : List Block :=
    mkBlock q5n2048TwoCorrupt.weights 52 1995 380 [48],
    mkBlock q5n2048TwoCorrupt.weights 54 1993 380 [50],
    mkBlock q5n2048TwoCorrupt.weights 56 1991 380 [52],
-   mkBlock q5n2048TwoCorrupt.weights 58 1989 380 [53],
-   mkBlock q5n2048TwoCorrupt.weights 60 1987 380 [55],
+   mkBlock q5n2048TwoCorrupt.weights 58 1989 380 [53]]
+
+def q5n2048TwoCorrupt.classical.blocks3 : List Block :=
+  [mkBlock q5n2048TwoCorrupt.weights 60 1987 380 [55],
    mkBlock q5n2048TwoCorrupt.weights 62 1985 380 [57],
    mkBlock q5n2048TwoCorrupt.weights 64 1983 380 [58, 59],
    mkBlock q5n2048TwoCorrupt.weights 66 1981 380 [60, 61],
@@ -269,8 +391,10 @@ def q5n2048TwoCorrupt.classical.blocks : List Block :=
    mkBlock q5n2048TwoCorrupt.weights 72 1975 380 [65, 68],
    mkBlock q5n2048TwoCorrupt.weights 74 1973 380 [66, 69],
    mkBlock q5n2048TwoCorrupt.weights 76 1971 380 [68, 71],
-   mkBlock q5n2048TwoCorrupt.weights 78 1969 380 [70, 73],
-   mkBlock q5n2048TwoCorrupt.weights 80 1967 380 [72, 75],
+   mkBlock q5n2048TwoCorrupt.weights 78 1969 380 [70, 73]]
+
+def q5n2048TwoCorrupt.classical.blocks4 : List Block :=
+  [mkBlock q5n2048TwoCorrupt.weights 80 1967 380 [72, 75],
    mkBlock q5n2048TwoCorrupt.weights 82 1965 380 [73, 77],
    mkBlock q5n2048TwoCorrupt.weights 84 1963 380 [75, 80],
    mkBlock q5n2048TwoCorrupt.weights 86 1961 380 [77, 81],
@@ -279,8 +403,10 @@ def q5n2048TwoCorrupt.classical.blocks : List Block :=
    mkBlock q5n2048TwoCorrupt.weights 92 1955 380 [81, 88],
    mkBlock q5n2048TwoCorrupt.weights 94 1953 380 [83, 89],
    mkBlock q5n2048TwoCorrupt.weights 96 1951 380 [85, 91],
-   mkBlock q5n2048TwoCorrupt.weights 98 1949 380 [86, 92],
-   mkBlock q5n2048TwoCorrupt.weights 100 1947 380 [88, 90],
+   mkBlock q5n2048TwoCorrupt.weights 98 1949 380 [86, 92]]
+
+def q5n2048TwoCorrupt.classical.blocks5 : List Block :=
+  [mkBlock q5n2048TwoCorrupt.weights 100 1947 380 [88, 90],
    mkBlock q5n2048TwoCorrupt.weights 102 1945 380 [90, 97],
    mkBlock q5n2048TwoCorrupt.weights 104 1943 380 [91, 93],
    mkBlock q5n2048TwoCorrupt.weights 106 1941 380 [93, 94],
@@ -289,8 +415,10 @@ def q5n2048TwoCorrupt.classical.blocks : List Block :=
    mkBlock q5n2048TwoCorrupt.weights 112 1935 380 [98],
    mkBlock q5n2048TwoCorrupt.weights 114 1933 380 [99],
    mkBlock q5n2048TwoCorrupt.weights 116 1931 380 [101],
-   mkBlock q5n2048TwoCorrupt.weights 118 1929 380 [103],
-   mkBlock q5n2048TwoCorrupt.weights 120 1927 380 [104],
+   mkBlock q5n2048TwoCorrupt.weights 118 1929 380 [103]]
+
+def q5n2048TwoCorrupt.classical.blocks6 : List Block :=
+  [mkBlock q5n2048TwoCorrupt.weights 120 1927 380 [104],
    mkBlock q5n2048TwoCorrupt.weights 122 1925 380 [106],
    mkBlock q5n2048TwoCorrupt.weights 124 1923 380 [108],
    mkBlock q5n2048TwoCorrupt.weights 126 1921 380 [109],
@@ -298,29 +426,75 @@ def q5n2048TwoCorrupt.classical.blocks : List Block :=
    mkBlock q5n2048TwoCorrupt.weights 136 1905 380 [117],
    mkBlock q5n2048TwoCorrupt.weights 144 1897 380 [123],
    mkBlock q5n2048TwoCorrupt.weights 152 1889 380 [130],
-   mkBlock q5n2048TwoCorrupt.weights 160 1881 380 [134],
-   mkBlock q5n2048TwoCorrupt.weights 168 1873 380 [134],
-   mkBlock q5n2048TwoCorrupt.weights 176 1865 380 [134],
-   mkBlock q5n2048TwoCorrupt.weights 184 1857 380 [134],
-   mkBlock q5n2048TwoCorrupt.weights 192 1849 380 [134],
-   mkBlock q5n2048TwoCorrupt.weights 200 1841 380 [134],
-   mkBlock q5n2048TwoCorrupt.weights 208 1833 380 [134],
-   mkBlock q5n2048TwoCorrupt.weights 216 1825 380 [134],
-   mkBlock q5n2048TwoCorrupt.weights 224 1817 380 [134],
-   mkBlock q5n2048TwoCorrupt.weights 232 1809 380 [134],
-   mkBlock q5n2048TwoCorrupt.weights 240 1801 380 [134],
-   mkBlock q5n2048TwoCorrupt.weights 248 1793 380 [134],
-   mkBlock q5n2048TwoCorrupt.weights 256 1785 380 [134],
-   mkBlock q5n2048TwoCorrupt.weights 264 1777 380 [134],
-   mkBlock q5n2048TwoCorrupt.weights 272 1776 380 [134],
-   mkBlock q5n2048TwoCorrupt.weights 273 0 50 [35, 66, 133]]
+   mkBlock q5n2048TwoCorrupt.weights 160 1881 380 [135],
+   mkBlock q5n2048TwoCorrupt.weights 168 1873 380 [135]]
+
+def q5n2048TwoCorrupt.classical.blocks7 : List Block :=
+  [mkBlock q5n2048TwoCorrupt.weights 176 1865 380 [135],
+   mkBlock q5n2048TwoCorrupt.weights 184 1857 380 [135],
+   mkBlock q5n2048TwoCorrupt.weights 192 1849 380 [135],
+   mkBlock q5n2048TwoCorrupt.weights 200 1841 380 [135],
+   mkBlock q5n2048TwoCorrupt.weights 208 1833 380 [135],
+   mkBlock q5n2048TwoCorrupt.weights 216 1825 380 [135],
+   mkBlock q5n2048TwoCorrupt.weights 224 1817 380 [135],
+   mkBlock q5n2048TwoCorrupt.weights 232 1809 380 [135],
+   mkBlock q5n2048TwoCorrupt.weights 240 1801 380 [135],
+   mkBlock q5n2048TwoCorrupt.weights 248 1793 380 [135]]
+
+def q5n2048TwoCorrupt.classical.blocks8 : List Block :=
+  [mkBlock q5n2048TwoCorrupt.weights 256 1785 380 [135],
+   mkBlock q5n2048TwoCorrupt.weights 264 1777 380 [135],
+   mkBlock q5n2048TwoCorrupt.weights 272 1776 380 [135],
+   mkBlock q5n2048TwoCorrupt.weights 273 0 50 [35, 67, 135]]
+
+def q5n2048TwoCorrupt.classical.blocks : List Block :=
+  q5n2048TwoCorrupt.classical.blocks0 ++ (q5n2048TwoCorrupt.classical.blocks1 ++ (q5n2048TwoCorrupt.classical.blocks2 ++ (q5n2048TwoCorrupt.classical.blocks3 ++ (q5n2048TwoCorrupt.classical.blocks4 ++ (q5n2048TwoCorrupt.classical.blocks5 ++ (q5n2048TwoCorrupt.classical.blocks6 ++ (q5n2048TwoCorrupt.classical.blocks7 ++ (q5n2048TwoCorrupt.classical.blocks8))))))))
+
+theorem q5n2048TwoCorrupt.classical.hyb0 :
+    hybridChunkOK q5n2048TwoCorrupt.params spikeClassical 0 661 5 q5n2048TwoCorrupt.weights 453 1776 380 q5n2048TwoCorrupt.classical.blocks0 = true := by decide +kernel
+
+theorem q5n2048TwoCorrupt.classical.hyb1 :
+    hybridChunkOK q5n2048TwoCorrupt.params spikeClassical 0 661 5 q5n2048TwoCorrupt.weights 453 1776 380 q5n2048TwoCorrupt.classical.blocks1 = true := by decide +kernel
+
+theorem q5n2048TwoCorrupt.classical.hyb2 :
+    hybridChunkOK q5n2048TwoCorrupt.params spikeClassical 0 661 5 q5n2048TwoCorrupt.weights 453 1776 380 q5n2048TwoCorrupt.classical.blocks2 = true := by decide +kernel
+
+theorem q5n2048TwoCorrupt.classical.hyb3 :
+    hybridChunkOK q5n2048TwoCorrupt.params spikeClassical 0 661 5 q5n2048TwoCorrupt.weights 453 1776 380 q5n2048TwoCorrupt.classical.blocks3 = true := by decide +kernel
+
+theorem q5n2048TwoCorrupt.classical.hyb4 :
+    hybridChunkOK q5n2048TwoCorrupt.params spikeClassical 0 661 5 q5n2048TwoCorrupt.weights 453 1776 380 q5n2048TwoCorrupt.classical.blocks4 = true := by decide +kernel
+
+theorem q5n2048TwoCorrupt.classical.hyb5 :
+    hybridChunkOK q5n2048TwoCorrupt.params spikeClassical 0 661 5 q5n2048TwoCorrupt.weights 453 1776 380 q5n2048TwoCorrupt.classical.blocks5 = true := by decide +kernel
+
+theorem q5n2048TwoCorrupt.classical.hyb6 :
+    hybridChunkOK q5n2048TwoCorrupt.params spikeClassical 0 661 5 q5n2048TwoCorrupt.weights 453 1776 380 q5n2048TwoCorrupt.classical.blocks6 = true := by decide +kernel
+
+theorem q5n2048TwoCorrupt.classical.hyb7 :
+    hybridChunkOK q5n2048TwoCorrupt.params spikeClassical 0 661 5 q5n2048TwoCorrupt.weights 453 1776 380 q5n2048TwoCorrupt.classical.blocks7 = true := by decide +kernel
+
+theorem q5n2048TwoCorrupt.classical.hyb8 :
+    hybridChunkOK q5n2048TwoCorrupt.params spikeClassical 0 661 5 q5n2048TwoCorrupt.weights 453 1776 380 q5n2048TwoCorrupt.classical.blocks8 = true := by decide +kernel
+
+theorem q5n2048TwoCorrupt.classical.hybPre :
+    hybridPreOK q5n2048TwoCorrupt.params spikeClassical 661 5 q5n2048TwoCorrupt.weights 453 1776 380 q5n2048TwoCorrupt.classical.blocks = true := by decide +kernel
 
 /-- `q5n2048TwoCorrupt`, classical: primal `β ≥ 469` (136.9 bits), dual `≥ 136.3`, hybrid `≥ 132.2` bits. -/
 theorem q5n2048TwoCorrupt.classical :
     RowBound q5n2048TwoCorrupt.params spikeClassical q5n2048TwoCorrupt.weights 469 (1363, 10) (661, 5) :=
-  rowBound_of_checks (βd := 467) (βh := 453) (nr0 := 1776) (β0 := 380)
+  rowBound_of_parts (βd := 467) (βh := 453) (nr0 := 1776) (β0 := 380)
     (blocks := q5n2048TwoCorrupt.classical.blocks) (by decide) (by decide +kernel) (by decide) (by decide)
-    (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) (by exact q5n2048TwoCorrupt.classical.hybPre)
+    (by exact (hybridChunkOK_append (a := q5n2048TwoCorrupt.classical.blocks0) (b := q5n2048TwoCorrupt.classical.blocks1 ++ (q5n2048TwoCorrupt.classical.blocks2 ++ (q5n2048TwoCorrupt.classical.blocks3 ++ (q5n2048TwoCorrupt.classical.blocks4 ++ (q5n2048TwoCorrupt.classical.blocks5 ++ (q5n2048TwoCorrupt.classical.blocks6 ++ (q5n2048TwoCorrupt.classical.blocks7 ++ (q5n2048TwoCorrupt.classical.blocks8))))))))
+      q5n2048TwoCorrupt.classical.hyb0 (hybridChunkOK_append (a := q5n2048TwoCorrupt.classical.blocks1) (b := q5n2048TwoCorrupt.classical.blocks2 ++ (q5n2048TwoCorrupt.classical.blocks3 ++ (q5n2048TwoCorrupt.classical.blocks4 ++ (q5n2048TwoCorrupt.classical.blocks5 ++ (q5n2048TwoCorrupt.classical.blocks6 ++ (q5n2048TwoCorrupt.classical.blocks7 ++ (q5n2048TwoCorrupt.classical.blocks8)))))))
+      q5n2048TwoCorrupt.classical.hyb1 (hybridChunkOK_append (a := q5n2048TwoCorrupt.classical.blocks2) (b := q5n2048TwoCorrupt.classical.blocks3 ++ (q5n2048TwoCorrupt.classical.blocks4 ++ (q5n2048TwoCorrupt.classical.blocks5 ++ (q5n2048TwoCorrupt.classical.blocks6 ++ (q5n2048TwoCorrupt.classical.blocks7 ++ (q5n2048TwoCorrupt.classical.blocks8))))))
+      q5n2048TwoCorrupt.classical.hyb2 (hybridChunkOK_append (a := q5n2048TwoCorrupt.classical.blocks3) (b := q5n2048TwoCorrupt.classical.blocks4 ++ (q5n2048TwoCorrupt.classical.blocks5 ++ (q5n2048TwoCorrupt.classical.blocks6 ++ (q5n2048TwoCorrupt.classical.blocks7 ++ (q5n2048TwoCorrupt.classical.blocks8)))))
+      q5n2048TwoCorrupt.classical.hyb3 (hybridChunkOK_append (a := q5n2048TwoCorrupt.classical.blocks4) (b := q5n2048TwoCorrupt.classical.blocks5 ++ (q5n2048TwoCorrupt.classical.blocks6 ++ (q5n2048TwoCorrupt.classical.blocks7 ++ (q5n2048TwoCorrupt.classical.blocks8))))
+      q5n2048TwoCorrupt.classical.hyb4 (hybridChunkOK_append (a := q5n2048TwoCorrupt.classical.blocks5) (b := q5n2048TwoCorrupt.classical.blocks6 ++ (q5n2048TwoCorrupt.classical.blocks7 ++ (q5n2048TwoCorrupt.classical.blocks8)))
+      q5n2048TwoCorrupt.classical.hyb5 (hybridChunkOK_append (a := q5n2048TwoCorrupt.classical.blocks6) (b := q5n2048TwoCorrupt.classical.blocks7 ++ (q5n2048TwoCorrupt.classical.blocks8))
+      q5n2048TwoCorrupt.classical.hyb6 (hybridChunkOK_append (a := q5n2048TwoCorrupt.classical.blocks7) (b := q5n2048TwoCorrupt.classical.blocks8)
+      q5n2048TwoCorrupt.classical.hyb7 q5n2048TwoCorrupt.classical.hyb8)))))))))
 
 /-- The dual check does not pass at `136.4` bits. -/
 theorem q5n2048TwoCorrupt.classical.dual_check_fails_above :
@@ -330,7 +504,7 @@ theorem q5n2048TwoCorrupt.classical.dual_check_fails_above :
 theorem q5n2048TwoCorrupt.primalAttained : PrimalAttainedAt q5n2048TwoCorrupt.params spikeClassical 1856 469 :=
   primalAttainedAt_of_witness (by decide) 1856 469 (by decide) (by decide +kernel)
 
-def q5n2048TwoCorrupt.quantum.blocks : List Block :=
+def q5n2048TwoCorrupt.quantum.blocks0 : List Block :=
   [mkBlock q5n2048TwoCorrupt.weights 0 2047 393 [],
    mkBlock q5n2048TwoCorrupt.weights 2 2045 393 [],
    mkBlock q5n2048TwoCorrupt.weights 4 2043 393 [],
@@ -340,8 +514,10 @@ def q5n2048TwoCorrupt.quantum.blocks : List Block :=
    mkBlock q5n2048TwoCorrupt.weights 12 2035 393 [],
    mkBlock q5n2048TwoCorrupt.weights 14 2033 393 [],
    mkBlock q5n2048TwoCorrupt.weights 16 2031 393 [],
-   mkBlock q5n2048TwoCorrupt.weights 18 2029 393 [],
-   mkBlock q5n2048TwoCorrupt.weights 20 2027 393 [],
+   mkBlock q5n2048TwoCorrupt.weights 18 2029 393 []]
+
+def q5n2048TwoCorrupt.quantum.blocks1 : List Block :=
+  [mkBlock q5n2048TwoCorrupt.weights 20 2027 393 [],
    mkBlock q5n2048TwoCorrupt.weights 22 2025 393 [],
    mkBlock q5n2048TwoCorrupt.weights 24 2023 393 [],
    mkBlock q5n2048TwoCorrupt.weights 26 2021 393 [],
@@ -350,8 +526,10 @@ def q5n2048TwoCorrupt.quantum.blocks : List Block :=
    mkBlock q5n2048TwoCorrupt.weights 32 2015 393 [],
    mkBlock q5n2048TwoCorrupt.weights 34 2013 393 [],
    mkBlock q5n2048TwoCorrupt.weights 36 2011 393 [],
-   mkBlock q5n2048TwoCorrupt.weights 38 2009 393 [],
-   mkBlock q5n2048TwoCorrupt.weights 40 2007 393 [],
+   mkBlock q5n2048TwoCorrupt.weights 38 2009 393 []]
+
+def q5n2048TwoCorrupt.quantum.blocks2 : List Block :=
+  [mkBlock q5n2048TwoCorrupt.weights 40 2007 393 [],
    mkBlock q5n2048TwoCorrupt.weights 42 2005 393 [],
    mkBlock q5n2048TwoCorrupt.weights 44 2003 393 [],
    mkBlock q5n2048TwoCorrupt.weights 46 2001 393 [],
@@ -360,8 +538,10 @@ def q5n2048TwoCorrupt.quantum.blocks : List Block :=
    mkBlock q5n2048TwoCorrupt.weights 52 1995 393 [],
    mkBlock q5n2048TwoCorrupt.weights 54 1993 393 [],
    mkBlock q5n2048TwoCorrupt.weights 56 1991 393 [],
-   mkBlock q5n2048TwoCorrupt.weights 58 1989 393 [],
-   mkBlock q5n2048TwoCorrupt.weights 60 1987 393 [],
+   mkBlock q5n2048TwoCorrupt.weights 58 1989 393 []]
+
+def q5n2048TwoCorrupt.quantum.blocks3 : List Block :=
+  [mkBlock q5n2048TwoCorrupt.weights 60 1987 393 [],
    mkBlock q5n2048TwoCorrupt.weights 62 1985 393 [],
    mkBlock q5n2048TwoCorrupt.weights 64 1983 393 [],
    mkBlock q5n2048TwoCorrupt.weights 66 1981 393 [],
@@ -370,8 +550,10 @@ def q5n2048TwoCorrupt.quantum.blocks : List Block :=
    mkBlock q5n2048TwoCorrupt.weights 72 1975 393 [],
    mkBlock q5n2048TwoCorrupt.weights 74 1973 393 [],
    mkBlock q5n2048TwoCorrupt.weights 76 1971 393 [],
-   mkBlock q5n2048TwoCorrupt.weights 78 1969 393 [],
-   mkBlock q5n2048TwoCorrupt.weights 80 1967 393 [],
+   mkBlock q5n2048TwoCorrupt.weights 78 1969 393 []]
+
+def q5n2048TwoCorrupt.quantum.blocks4 : List Block :=
+  [mkBlock q5n2048TwoCorrupt.weights 80 1967 393 [],
    mkBlock q5n2048TwoCorrupt.weights 82 1965 393 [],
    mkBlock q5n2048TwoCorrupt.weights 84 1963 393 [],
    mkBlock q5n2048TwoCorrupt.weights 86 1961 393 [],
@@ -380,8 +562,10 @@ def q5n2048TwoCorrupt.quantum.blocks : List Block :=
    mkBlock q5n2048TwoCorrupt.weights 92 1955 393 [],
    mkBlock q5n2048TwoCorrupt.weights 94 1953 393 [],
    mkBlock q5n2048TwoCorrupt.weights 96 1951 393 [],
-   mkBlock q5n2048TwoCorrupt.weights 98 1949 393 [],
-   mkBlock q5n2048TwoCorrupt.weights 100 1947 393 [],
+   mkBlock q5n2048TwoCorrupt.weights 98 1949 393 []]
+
+def q5n2048TwoCorrupt.quantum.blocks5 : List Block :=
+  [mkBlock q5n2048TwoCorrupt.weights 100 1947 393 [],
    mkBlock q5n2048TwoCorrupt.weights 102 1945 393 [],
    mkBlock q5n2048TwoCorrupt.weights 104 1943 393 [],
    mkBlock q5n2048TwoCorrupt.weights 106 1941 393 [],
@@ -390,8 +574,10 @@ def q5n2048TwoCorrupt.quantum.blocks : List Block :=
    mkBlock q5n2048TwoCorrupt.weights 112 1935 393 [109],
    mkBlock q5n2048TwoCorrupt.weights 114 1933 393 [111],
    mkBlock q5n2048TwoCorrupt.weights 116 1931 393 [113],
-   mkBlock q5n2048TwoCorrupt.weights 118 1929 393 [114],
-   mkBlock q5n2048TwoCorrupt.weights 120 1927 393 [116],
+   mkBlock q5n2048TwoCorrupt.weights 118 1929 393 [114]]
+
+def q5n2048TwoCorrupt.quantum.blocks6 : List Block :=
+  [mkBlock q5n2048TwoCorrupt.weights 120 1927 393 [116],
    mkBlock q5n2048TwoCorrupt.weights 122 1925 393 [118],
    mkBlock q5n2048TwoCorrupt.weights 124 1923 393 [119],
    mkBlock q5n2048TwoCorrupt.weights 126 1921 393 [121],
@@ -400,8 +586,10 @@ def q5n2048TwoCorrupt.quantum.blocks : List Block :=
    mkBlock q5n2048TwoCorrupt.weights 144 1897 393 [135],
    mkBlock q5n2048TwoCorrupt.weights 152 1889 393 [142, 147],
    mkBlock q5n2048TwoCorrupt.weights 160 1881 393 [148, 156],
-   mkBlock q5n2048TwoCorrupt.weights 168 1873 393 [155, 164, 165],
-   mkBlock q5n2048TwoCorrupt.weights 176 1865 393 [162, 172, 173],
+   mkBlock q5n2048TwoCorrupt.weights 168 1873 393 [155, 164, 165]]
+
+def q5n2048TwoCorrupt.quantum.blocks7 : List Block :=
+  [mkBlock q5n2048TwoCorrupt.weights 176 1865 393 [162, 172, 173],
    mkBlock q5n2048TwoCorrupt.weights 184 1857 393 [169, 180, 181],
    mkBlock q5n2048TwoCorrupt.weights 192 1849 393 [176, 187],
    mkBlock q5n2048TwoCorrupt.weights 200 1841 393 [182, 195],
@@ -411,12 +599,50 @@ def q5n2048TwoCorrupt.quantum.blocks : List Block :=
    mkBlock q5n2048TwoCorrupt.weights 232 1811 393 [209],
    mkBlock q5n2048TwoCorrupt.weights 238 0 50 [32, 38, 44, 50, 56, 62, 68, 74, 80, 86, 92, 98, 104, 110, 116, 122, 128, 134, 140, 146, 152, 158, 164, 170, 176, 182, 188, 194, 200, 206, 212, 218, 224, 230]]
 
+def q5n2048TwoCorrupt.quantum.blocks : List Block :=
+  q5n2048TwoCorrupt.quantum.blocks0 ++ (q5n2048TwoCorrupt.quantum.blocks1 ++ (q5n2048TwoCorrupt.quantum.blocks2 ++ (q5n2048TwoCorrupt.quantum.blocks3 ++ (q5n2048TwoCorrupt.quantum.blocks4 ++ (q5n2048TwoCorrupt.quantum.blocks5 ++ (q5n2048TwoCorrupt.quantum.blocks6 ++ (q5n2048TwoCorrupt.quantum.blocks7)))))))
+
+theorem q5n2048TwoCorrupt.quantum.hyb0 :
+    hybridChunkOK q5n2048TwoCorrupt.params spikeQuantum 0 574 5 q5n2048TwoCorrupt.weights 434 1811 393 q5n2048TwoCorrupt.quantum.blocks0 = true := by decide +kernel
+
+theorem q5n2048TwoCorrupt.quantum.hyb1 :
+    hybridChunkOK q5n2048TwoCorrupt.params spikeQuantum 0 574 5 q5n2048TwoCorrupt.weights 434 1811 393 q5n2048TwoCorrupt.quantum.blocks1 = true := by decide +kernel
+
+theorem q5n2048TwoCorrupt.quantum.hyb2 :
+    hybridChunkOK q5n2048TwoCorrupt.params spikeQuantum 0 574 5 q5n2048TwoCorrupt.weights 434 1811 393 q5n2048TwoCorrupt.quantum.blocks2 = true := by decide +kernel
+
+theorem q5n2048TwoCorrupt.quantum.hyb3 :
+    hybridChunkOK q5n2048TwoCorrupt.params spikeQuantum 0 574 5 q5n2048TwoCorrupt.weights 434 1811 393 q5n2048TwoCorrupt.quantum.blocks3 = true := by decide +kernel
+
+theorem q5n2048TwoCorrupt.quantum.hyb4 :
+    hybridChunkOK q5n2048TwoCorrupt.params spikeQuantum 0 574 5 q5n2048TwoCorrupt.weights 434 1811 393 q5n2048TwoCorrupt.quantum.blocks4 = true := by decide +kernel
+
+theorem q5n2048TwoCorrupt.quantum.hyb5 :
+    hybridChunkOK q5n2048TwoCorrupt.params spikeQuantum 0 574 5 q5n2048TwoCorrupt.weights 434 1811 393 q5n2048TwoCorrupt.quantum.blocks5 = true := by decide +kernel
+
+theorem q5n2048TwoCorrupt.quantum.hyb6 :
+    hybridChunkOK q5n2048TwoCorrupt.params spikeQuantum 0 574 5 q5n2048TwoCorrupt.weights 434 1811 393 q5n2048TwoCorrupt.quantum.blocks6 = true := by decide +kernel
+
+theorem q5n2048TwoCorrupt.quantum.hyb7 :
+    hybridChunkOK q5n2048TwoCorrupt.params spikeQuantum 0 574 5 q5n2048TwoCorrupt.weights 434 1811 393 q5n2048TwoCorrupt.quantum.blocks7 = true := by decide +kernel
+
+theorem q5n2048TwoCorrupt.quantum.hybPre :
+    hybridPreOK q5n2048TwoCorrupt.params spikeQuantum 574 5 q5n2048TwoCorrupt.weights 434 1811 393 q5n2048TwoCorrupt.quantum.blocks = true := by decide +kernel
+
 /-- `q5n2048TwoCorrupt`, quantum: primal `β ≥ 469` (124.3 bits), dual `≥ 123.7`, hybrid `≥ 114.8` bits. -/
 theorem q5n2048TwoCorrupt.quantum :
     RowBound q5n2048TwoCorrupt.params spikeQuantum q5n2048TwoCorrupt.weights 469 (1237, 10) (574, 5) :=
-  rowBound_of_checks (βd := 467) (βh := 434) (nr0 := 1811) (β0 := 393)
+  rowBound_of_parts (βd := 467) (βh := 434) (nr0 := 1811) (β0 := 393)
     (blocks := q5n2048TwoCorrupt.quantum.blocks) (by decide) (by decide +kernel) (by decide) (by decide)
-    (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) (by exact q5n2048TwoCorrupt.quantum.hybPre)
+    (by exact (hybridChunkOK_append (a := q5n2048TwoCorrupt.quantum.blocks0) (b := q5n2048TwoCorrupt.quantum.blocks1 ++ (q5n2048TwoCorrupt.quantum.blocks2 ++ (q5n2048TwoCorrupt.quantum.blocks3 ++ (q5n2048TwoCorrupt.quantum.blocks4 ++ (q5n2048TwoCorrupt.quantum.blocks5 ++ (q5n2048TwoCorrupt.quantum.blocks6 ++ (q5n2048TwoCorrupt.quantum.blocks7)))))))
+      q5n2048TwoCorrupt.quantum.hyb0 (hybridChunkOK_append (a := q5n2048TwoCorrupt.quantum.blocks1) (b := q5n2048TwoCorrupt.quantum.blocks2 ++ (q5n2048TwoCorrupt.quantum.blocks3 ++ (q5n2048TwoCorrupt.quantum.blocks4 ++ (q5n2048TwoCorrupt.quantum.blocks5 ++ (q5n2048TwoCorrupt.quantum.blocks6 ++ (q5n2048TwoCorrupt.quantum.blocks7))))))
+      q5n2048TwoCorrupt.quantum.hyb1 (hybridChunkOK_append (a := q5n2048TwoCorrupt.quantum.blocks2) (b := q5n2048TwoCorrupt.quantum.blocks3 ++ (q5n2048TwoCorrupt.quantum.blocks4 ++ (q5n2048TwoCorrupt.quantum.blocks5 ++ (q5n2048TwoCorrupt.quantum.blocks6 ++ (q5n2048TwoCorrupt.quantum.blocks7)))))
+      q5n2048TwoCorrupt.quantum.hyb2 (hybridChunkOK_append (a := q5n2048TwoCorrupt.quantum.blocks3) (b := q5n2048TwoCorrupt.quantum.blocks4 ++ (q5n2048TwoCorrupt.quantum.blocks5 ++ (q5n2048TwoCorrupt.quantum.blocks6 ++ (q5n2048TwoCorrupt.quantum.blocks7))))
+      q5n2048TwoCorrupt.quantum.hyb3 (hybridChunkOK_append (a := q5n2048TwoCorrupt.quantum.blocks4) (b := q5n2048TwoCorrupt.quantum.blocks5 ++ (q5n2048TwoCorrupt.quantum.blocks6 ++ (q5n2048TwoCorrupt.quantum.blocks7)))
+      q5n2048TwoCorrupt.quantum.hyb4 (hybridChunkOK_append (a := q5n2048TwoCorrupt.quantum.blocks5) (b := q5n2048TwoCorrupt.quantum.blocks6 ++ (q5n2048TwoCorrupt.quantum.blocks7))
+      q5n2048TwoCorrupt.quantum.hyb5 (hybridChunkOK_append (a := q5n2048TwoCorrupt.quantum.blocks6) (b := q5n2048TwoCorrupt.quantum.blocks7)
+      q5n2048TwoCorrupt.quantum.hyb6 q5n2048TwoCorrupt.quantum.hyb7))))))))
 
 /-- The dual check does not pass at `123.8` bits. -/
 theorem q5n2048TwoCorrupt.quantum.dual_check_fails_above :

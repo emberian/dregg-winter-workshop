@@ -99,21 +99,21 @@ theorem pt6n2560Joint.primalAttained.real : Lattice.primalSucceeds realLog pt6n2
 theorem q5n2048Joint.primalAttained.real : Lattice.primalSucceeds realLog q5n2048Joint.params spikeClassical 1872 495 :=
   PrimalAttainedAt.real q5n2048Joint.primalAttained
 
-theorem planes1.classical.real : RowBoundReal planes1.params spikeClassical planes1.weights 439 (128, 1) (128, 1) := RowBound.real planes1.classical
+theorem planes1.classical.real : RowBoundReal planes1.params spikeClassical planes1.weights 658 (192, 1) (192, 1) := RowBound.real planes1.classical
 
-theorem planes1.quantum.real : RowBoundReal planes1.params spikeQuantum planes1.weights 484 (128, 1) (128, 1) := RowBound.real planes1.quantum
+theorem planes1.quantum.real : RowBoundReal planes1.params spikeQuantum planes1.weights 725 (192, 1) (192, 1) := RowBound.real planes1.quantum
 
-theorem planes2.classical.real : RowBoundReal planes2.params spikeClassical planes2.weights 439 (128, 1) (128, 1) := RowBound.real planes2.classical
+theorem planes2.classical.real : RowBoundReal planes2.params spikeClassical planes2.weights 658 (192, 1) (192, 1) := RowBound.real planes2.classical
 
-theorem planes2.quantum.real : RowBoundReal planes2.params spikeQuantum planes2.weights 484 (128, 1) (128, 1) := RowBound.real planes2.quantum
+theorem planes2.quantum.real : RowBoundReal planes2.params spikeQuantum planes2.weights 725 (192, 1) (192, 1) := RowBound.real planes2.quantum
 
-theorem planes3.classical.real : RowBoundReal planes3.params spikeClassical planes3.weights 439 (128, 1) (128, 1) := RowBound.real planes3.classical
+theorem planes3.classical.real : RowBoundReal planes3.params spikeClassical planes3.weights 658 (192, 1) (192, 1) := RowBound.real planes3.classical
 
-theorem planes3.quantum.real : RowBoundReal planes3.params spikeQuantum planes3.weights 484 (128, 1) (128, 1) := RowBound.real planes3.quantum
+theorem planes3.quantum.real : RowBoundReal planes3.params spikeQuantum planes3.weights 725 (192, 1) (192, 1) := RowBound.real planes3.quantum
 
-theorem planes4.classical.real : RowBoundReal planes4.params spikeClassical planes4.weights 439 (128, 1) (128, 1) := RowBound.real planes4.classical
+theorem planes4.classical.real : RowBoundReal planes4.params spikeClassical planes4.weights 640 (186, 1) (908, 5) := RowBound.real planes4.classical
 
-theorem planes4.quantum.real : RowBoundReal planes4.params spikeQuantum planes4.weights 484 (128, 1) (128, 1) := RowBound.real planes4.quantum
+theorem planes4.quantum.real : RowBoundReal planes4.params spikeQuantum planes4.weights 640 (844, 5) (1603, 10) := RowBound.real planes4.quantum
 
 theorem planes5.classical.real : RowBoundReal planes5.params spikeClassical planes5.weights 485 (141, 1) (692, 5) := RowBound.real planes5.classical
 
