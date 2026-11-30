@@ -2,8 +2,8 @@ import Dsig.Compiler.RegionDescriptor.WordCompile
 
 /-! # `Dsig.Compiler.RegionDescriptor.WordTeeth` — the word descriptor without one of its checks
 
-Each tooth removes one check from the word descriptor of a one-operation region on the inputs
-`2` and `3`, writes down an assignment for a wrong output that the weakened descriptor accepts,
+Each tooth removes one check from the word descriptor of a one-operation region on small
+inputs (`2` and `3`, or `1` and `1` for the multiplication), writes down an assignment for a wrong output that the weakened descriptor accepts,
 and shows that the real descriptor accepts no assignment for that output (`compileRegionW_sound`).
 
 * `tooth_word_carry_bool_needed`: without the booleanity gate of the low carry `c0`, `prim .add`
