@@ -12,6 +12,7 @@ import Hfhss.ConcreteSecurity.Shipped.TwoCorrupt
 import Hfhss.ConcreteSecurity.Shipped.Teeth
 import Hfhss.ConcreteSecurity.Shipped.Ring
 import Hfhss.ConcreteSecurity.Shipped.Tier1
+import Hfhss.ConcreteSecurity.Shipped.PrimalHybridRows
 
 /-!
 # Concrete-security audit (`ConcreteSecurity/Audit.lean`)
@@ -58,6 +59,9 @@ def costModels : List (Name × String) :=
    (``Hfhss.ConcreteSecurity.Lattice.hybridCostAut,
       "probability-ordered dual hybrid with the automorphism-orbit credit of "
         ++ "validation/concrete_lattice_estimator.py (ePrint 2026/2117; orbit credit after ePrint 2026/1460)"),
+   (``Hfhss.ConcreteSecurity.Lattice.primalHybridCost,
+      "primal hybrid: guess g coordinates from a candidate list, then primal uSVP on the n - g others, "
+        ++ "one reduction per candidate: s beta + log2 N - log2 mass"),
    (``Hfhss.ConcreteSecurity.GuessList,
       "candidate lists: any N distinct vectors over the per-coordinate support"),
    (``Hfhss.ConcreteSecurity.PrangeSuccessLe,
@@ -166,6 +170,14 @@ def describe (type : Expr) : MetaM (List String) := do
       s!"proved: primal uSVP needs beta >= {X} ({dec3 (s * X) 2000} bits) for every sample count",
       s!"proved: dual cost >= {dec3 dn dd} bits for every lattice dimension and beta >= 50",
       s!"proved: hybrid cost (orbit credit) >= {dec3 hn hd} bits for every guess count, dimension, beta >= 50 and candidate list"]
+  | (``Hfhss.ConcreteSecurity.PrimalHybridBound, #[P, C, w, T]) =>
+    let (_, m) ← modelOf C
+    let (tn, td) ← pairOf T
+    return [s!"parameters: {← paramsStr P}",
+      s!"per-coordinate secret weights: {← ppExpr (← whnf w)}",
+      s!"model: {m}",
+      s!"proved: primal hybrid cost >= {dec3 tn td} bits for every guess count, sample count, beta >= 50 "
+        ++ "solving the reduced instance, and candidate list"]
   | (``Hfhss.ConcreteSecurity.Views.VarOK, #[P, w, _]) =>
     return [s!"parameters: {← paramsStr P}",
       s!"proved: secret weights {← ppExpr (← whnf w)} and the error weights have the recorded variances"]
@@ -230,6 +242,9 @@ def entries : List Name := Id.run do
     cs ++ `tmhss_modulus_divisible,
     cs ++ `tooth_log2_one_ulp, cs ++ `tooth_log2_consistent, cs ++ `tooth_weigh_needs_distinct,
     cs ++ `tooth_hybrid_rejects_above, cs ++ `tooth_hybrid_needs_tail, cs ++ `tooth_primal_rejects_at_bound]
+  for m in [`classical, `quantum] do
+    out := out ++ [sh ++ `planes6 ++ m ++ `ph, sh ++ `planes6 ++ m ++ `ph ++ `cost_fails_above,
+      sh ++ `planes6 ++ m ++ `ph ++ `scan0_tight]
   return out
 
 elab "#concrete_security_audit" : command => do
