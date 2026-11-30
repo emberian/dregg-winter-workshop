@@ -25,11 +25,12 @@ walking the exported sequents and their axioms (including the definitions
 inside provenance), so a definition no exported theorem mentions is not
 seen; it cannot matter to any exported theorem.
 
-This is an executable check only. `checkText_sound` covers each article by
-itself; that the theorems of a linked set hold together, with each imported
-constant read as the constant its ancestor defines, needs a lemma that
-re-interprets undefined constants and type operators in a model, which is
-not proved here.
+This is an executable check only, and nothing is proved about it. The
+verified check is `PanZk.HolMeta.linkValidate`: `linked_validated` proves
+that when it succeeds, the theorems of a linked set hold together in the
+model of definitions, with each imported constant read as the definition
+its ancestor records, given the axioms it leaves open. It covers constant
+definitions; this linker also checks type operators by name.
 -/
 
 namespace PanZk.OpenTheory.Link

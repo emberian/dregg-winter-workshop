@@ -9,8 +9,9 @@ open or proved by an export of an earlier article once both are relabeled
 by `E`, and every export agrees with `E` on the constants it defines, then
 every export of every article, relabeled, holds in the model of
 definitions at every type instance and under every valuation, given only
-that the open axioms do. Induction runs along the article order: each
-earlier export is satisfied, so each resolved axiom is.
+that the open axioms, relabeled by `E` (which is what `Open` lists), do.
+Induction runs along the article order: each earlier export is satisfied,
+so each resolved axiom is.
 
 Only constant definitions are covered: `DefsAgree` fails for an export
 that records a type definition, so such articles cannot be linked here.
