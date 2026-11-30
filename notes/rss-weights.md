@@ -101,6 +101,11 @@ MAC). Suite, each row against the real checker and against the weakened one:
 | `rss_check_wr` | 2: shifts its share of `W^T r` inside the check | rejects by check | (none: no check, no deviation) |
 | `rss_curious` | 1, honest but curious | key candidate misses `Delta_1` | `rss_mask` off: candidate equals `Delta_1` |
 
+On the real Bonsai layer 0 (mode s, 2 tokens, hbox, 5f89964): `--deviate rss_local:1` aborts at the
+`linear_gdn_in` batch's flush (MAC-stream comparison), and with `:freivalds` completes (the `2^8` shift at `2^37`
+does not move the output measurably: cos 0.999999); `--deviate rss_vec_copy:1` (wrong copy of the secret
+`ln_in` share) aborts at the first opening that uses it (`rmsnorm_in`), and with `:mac` completes.
+
 Unit tests: the fold identity; dealt shares sum to `W` and co-holders agree; malformed weight messages refused;
 the lazily reduced kernel exact at `p61 - 1` and against one `fp61_mul` per term at a ragged token count.
 
