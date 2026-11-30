@@ -137,6 +137,27 @@ impl Cluster {
         c
     }
 
+    /// Tensor reads at plaintext `(row, column)` indices with ideal preprocessing; outputs reconstructed.
+    pub fn read_batch_tensor(&mut self, shape: crate::tensor::TensorShape, idx: &[(u64, u64)], dealer: &mut crate::tensor::TensorDealer) -> Result<Vec<Vec<u64>>, RamError> {
+        let t0 = self.parties[0].ram.t;
+        let hs = self.share_words(&idx.iter().map(|x| x.0).collect::<Vec<_>>());
+        let ls = self.share_words(&idx.iter().map(|x| x.1).collect::<Vec<_>>());
+        let mut preps: [Vec<crate::tensor::TensorPrep>; 3] = Default::default();
+        for i in 0..idx.len() {
+            for (p, x) in dealer.deal(t0 + i as u64, shape).into_iter().enumerate() {
+                self.dealer_bytes[p] += x.keys.iter().flatten().map(|k| k.to_bytes().len() as u64).sum::<u64>() + 32;
+                preps[p].push(x);
+            }
+        }
+        let inputs: [(Vec<crate::tensor::RssIndex2>, Vec<crate::tensor::TensorPrep>); 3] = {
+            let mut pr = preps.into_iter();
+            std::array::from_fn(|j| ((0..idx.len()).map(|i| crate::tensor::RssIndex2 { h: hs[j][i], l: ls[j][i] }).collect(), pr.next().unwrap()))
+        };
+        let [a, b, c] = self.run3(inputs, |p, ch, (ix, pr)| p.ram.read_batch_tensor(&mut p.ctx, ch, shape, &ix, &pr));
+        let (a, b, c) = (a?, b?, c?);
+        Ok((0..idx.len()).map(|i| reconstruct(&[a[i].clone(), b[i].clone(), c[i].clone()]).expect("read output replicas disagree")).collect())
+    }
+
     /// Replica check run by the parties ([`DpfRam::check_replicas`]).
     pub fn check_replicas(&mut self) -> Result<(), RamError> {
         let salts: [[u8; 16]; 3] = std::array::from_fn(|_| (self.rnd() as u128 | (self.rnd() as u128) << 64).to_le_bytes());

@@ -404,6 +404,16 @@ impl DpfRam {
         Self { mem, g: AesGgm::new(), cfg, t: 0, pool: None }
     }
 
+    pub(crate) fn pool_threads(&self) -> Option<usize> {
+        self.pool.as_ref().map(|p| p.0)
+    }
+    pub(crate) fn build_pool(&mut self, th: usize) {
+        self.pool = Some((th, rayon::ThreadPoolBuilder::new().num_threads(th).build().expect("thread pool")));
+    }
+    pub(crate) fn pool_ref(&self) -> Option<&rayon::ThreadPool> {
+        self.pool.as_ref().map(|p| &p.1)
+    }
+
     /// One pass with this party's pool.
     fn run_pass(&mut self, jobs: &[Job], n_slots: usize) -> Vec<u64> {
         let th = self.cfg.threads.max(1);
