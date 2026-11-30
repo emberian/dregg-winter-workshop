@@ -13,7 +13,10 @@ layer's communication rounds. Maps:
   `C_l(y) = y + y A_l + b_l` fitted by ridge regression on the exact trajectories of calibration text
   (wikitext-2 train). `C_l` is linear, so its sequential pass is local in the dark engine (0 rounds).
 
-Either map may be Anderson-accelerated (type II, `m` most recent residual differences, Tikhonov-regularized).
+Any map may be Anderson-accelerated (type II, `m` most recent residual differences, Tikhonov-regularized; spec `m`).
+Spec `ms` keeps the exact head: after sweep `k` layers `1..k` are exact under the plain map (they read exact inputs),
+so those layers take the plain update and only the tail is mixed. Plain Anderson perturbs the head and loses the
+exactness at sweep `L`; the kept head restores it.
 Starts: `cold` (`y_l = y_0`), `warm` (the previous token's trajectory), `shift` (previous trajectory plus the change
 in embedding), `coarse` (the sequential pass of the fitted `C_l` from `y_0`).
 
@@ -225,7 +228,10 @@ class Iter:
     """A batch of independent fixed-point solves, one per row, advanced one sweep at a time."""
 
     def __init__(self, st, maps, ms, y0, Y, lam):
-        self.st, self.maps, self.ms, self.y0, self.Y, self.lam = st, maps, ms, y0, Y, lam
+        self.st, self.maps, self.y0, self.Y, self.lam = st, maps, y0, Y, lam
+        self.ms = [int(str(m).rstrip("s")) for m in ms]
+        self.safe = [str(m).endswith("s") for m in ms]
+        self.count = [0] * len(maps)
         self.hist = [[] for _ in maps]  # (G, residual) pairs, flattened
 
     def sweep(self, rows, pos, ck, cv):
@@ -255,6 +261,7 @@ class Iter:
             G[par] = torch.stack(out, 1)
         res = []
         for i, r in enumerate(rows):
+            self.count[r] += 1
             g = G[i].reshape(-1).double()
             y = Yr[i].reshape(-1).double()
             rk = g - y
@@ -276,6 +283,9 @@ class Iter:
             A = A + self.lam * torch.trace(A) / A.shape[0] * torch.eye(A.shape[0], dtype=A.dtype)
             gamma = torch.linalg.solve(A, dR.T @ rk)
             self.Y[r] = (g - dG @ gamma).float().view_as(self.Y[r])
+            if self.safe[r]:
+                kh = min(self.count[r], st.L)
+                self.Y[r, :kh] = G[i, :kh]
         return ks, vs, res
 
 
@@ -283,7 +293,8 @@ def variants(names):
     out = []
     for n in names.split(","):
         mp, init, m = n.split(":")
-        out.append((n, mp, init, int(m)))
+        int(m.rstrip("s"))
+        out.append((n, mp, init, m))
     return out
 
 
