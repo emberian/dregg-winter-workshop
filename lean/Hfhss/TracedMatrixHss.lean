@@ -1,7 +1,7 @@
 /-!
 # Bivariate Gentry-Lee Trace Contraction, Traced-Axis HSS & Reversed-Column `M1`
 
-Standalone zero-Mathlib mechanization of:
+Standalone mechanization of:
 1. Finite summation combinators (`rangeSum`, `finSum`) and Fubini/indicator lemmas over `Int`.
 2. Bivariate polynomial ring `R'_n = Z[X, Y]/(X^n + 1, Y^n + 1)` represented as `Mat n` for
    arbitrary `n : Nat`, with negacyclic actions `mulX`, `mulY`, `mulXInv`, `mulYInv`, and

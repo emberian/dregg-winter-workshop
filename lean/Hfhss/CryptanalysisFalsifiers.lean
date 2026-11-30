@@ -5,7 +5,7 @@ import Hfhss.CarryRoundingAndFolding
 /-!
 # Mechanized Cryptanalytic Attacks & Primary-Source Literature Refutations
 
-Standalone zero-Mathlib mechanization of concrete cryptanalytic falsifiers and bug fixes:
+Standalone mechanization of concrete cryptanalytic falsifiers and bug fixes:
 1. **Public Ring-Splitting Attack on Power-of-Two `Φ_{2^k}(W)` in Gentry-Lee Matrix-FHE**:
    Over `R_8 = Z[I, X]/(I^2 + 1, X^4 - I)`, `W^4 + 1` has 4 distinct public roots
    `ρ_r = X^{2(2r + 1)}` (`r ∈ {0, 1, 2, 3}`), projecting nominal degree-32 RLWE publicly

@@ -4,7 +4,7 @@ import Hfhss.CarryRoundingAndFolding
 /-!
 # Dark-PoUW: Skinny Denoising, Prime Ozaki CRT, Tile Bijection, Stacked Cheater & Freivalds
 
-Zero-Mathlib Lean 4.36.0 mechanization of `Dark-PoUW` (building on Komargodski–Weinstein
+Lean 4.36.0 mechanization of `Dark-PoUW` (building on Komargodski–Weinstein
 `arXiv:2504.09971`, Pass `arXiv:2606.06700`, Basu `arXiv:2606.04819`, and Vaikuntanathan–Zamir
 `arXiv:2502.13065`):
 1. `skinny_denoise_exact`: exact `4 n^2 r` denoising over any noncommutative ring.

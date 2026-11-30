@@ -4,7 +4,7 @@ import Hfhss.Riesel61
 /-!
 # Verifiable 3-Custodian `DPF`/`DCF` Splines & `B61Ext5` SPDZ MAC Soundness
 
-Standalone zero-Mathlib mechanization of:
+Standalone mechanization of:
 1. Exact 1-corruption modular mask bijection `(x + r) mod M` on `Fin M`, together with
    non-vacuity falsifiers `#tooth tooth_dealer_seeing_hatx_leaks_x` and
    `#tooth tooth_colluding_evaluators_unmask` establishing the exact 1-corrupt-custodian bound.
