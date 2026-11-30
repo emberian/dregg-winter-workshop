@@ -1,11 +1,16 @@
 import Dsig.Emit.MlDsa.SoundNtt
 import Dsig.Emit.MlDsa.Tables
+import Dsig.Emit.MlDsa.Parts
 
 /-! # The `h` table of `mldsa65_verify`: Decompose, UseHint and the hint weight
 
-Row `t = 256 r + j < 1536` reads `w = w'_approx,r[j]` from `m` (`h_w`), checks `w < q`, and
-computes `UseHint(hb, w)` in the bits `o0..o3` (`useHint_circuit`, against Algorithms 36 and 40).
-The running sum `acc` of the hint bits is at most `omega` on the last live row.
+Row `t = 256 r + j < 1536` holds `w = w'_approx,r[j]`, checks `w < q`, and computes `UseHint(hb, w)`
+in the bits `o0..o3` (`useHint_circuit`, against Algorithms 36 and 40). The running sum `acc` of
+the hint bits is at most `omega` on the last live row.
+
+Everything but `h_w` is about the shared tables `DS` (`Dsig.Emit.MlDsa.Parts`), so it holds for
+every descriptor containing them. `h_w` is the pull of `mlDsa65Descriptor` that reads `w` from the
+row machine `m`.
 -/
 namespace Dsig.Emit.MlDsa
 
@@ -30,15 +35,15 @@ theorem useHint_circuit (w hp s : Nat) (pos hb : Bool) (o : Nat) (c1 c2 : Int)
 
 abbrev hT : EmitTable := hTable
 
-theorem find_h : D.tables.find? (fun t => t.name == "h") = some hT := rfl
+theorem find_h : DS.tables.find? (fun t => t.name == "h") = some hT := rfl
 
-theorem hGate_mem {g : EmitPolyGate} (hg : g ∈ hGates) : g ∈ D.polyGates :=
+theorem hGate_mem {g : EmitPolyGate} (hg : g ∈ hGates) : g ∈ DS.polyGates :=
   List.mem_append_left _ (List.mem_append_left _ (List.mem_append_left _
-    (List.mem_append_left _ (List.mem_append_right _ hg))))
+    (List.mem_append_left _ hg)))
 
-theorem hPull_mem {p : EmitLogUpPull} (hp : p ∈ hPulls) : p ∈ D.logupPulls :=
+theorem hPull_mem {p : EmitLogUpPull} (hp : p ∈ hPulls.tail) : p ∈ DS.logupPulls :=
   List.mem_append_left _ (List.mem_append_left _ (List.mem_append_left _
-    (List.mem_append_left _ (List.mem_append_right _ hp))))
+    (List.mem_append_left _ hp)))
 
 theorem find_h_live : hT.columns.find? (fun x => x.name == "live") =
     some (.preprocessedValues "live" ((List.range 2048).map fun t => b2n (t < hLive))) := rfl
@@ -56,10 +61,10 @@ theorem find_h_i : hT.columns.find? (fun x => x.name == "i") = some (.preprocess
 theorem b2n_lt (b : Bool) : b2n b < p61 := by cases b <;> decide
 
 section
-variable {pub wit : TableAssignment} (hsat : Sat D pub wit)
+variable {pub wit : TableAssignment} (hsat : Sat DS pub wit)
 include hsat
 
-abbrev he (pub wit : TableAssignment) (t : Nat) : String → Int := rowZ (d := D) pub wit hT t
+abbrev he (pub wit : TableAssignment) (t : Nat) : String → Int := rowZ (d := DS) pub wit hT t
 
 omit hsat in
 theorem he_nn (t : Nat) (c : String) : 0 ≤ he pub wit t c := rowZ_nonneg _ _ _ _ _
@@ -82,7 +87,7 @@ theorem h_pack {cs : List String} (hcs : ∀ c ∈ cs, c ∈ hBitCols) (t : Nat)
   packL_bounds _ cs fun c hc => h_bit hsat (hcs c hc) t htl
 
 theorem he_live (t : Nat) (ht : t < hLive) : he pub wit t "live" = 1 := by
-  show rowZ (d := D) pub wit hT t "live" = 1
+  show rowZ (d := DS) pub wit hT t "live" = 1
   rw [rowZ_pre find_h_live t (by unfold hLive at ht; omega) (b2n_lt _)]
   simp [b2n, ht]
 
@@ -170,7 +175,7 @@ theorem find_m_i : (memTable memLog mlProg).columns.find? (fun x => x.name == "i
     some (.preprocessedIndex "i") := rfl
 
 omit hsat in
-theorem find_kin : D.tables.find? (fun t => t.name == "kin") = some kinTable := rfl
+theorem find_kin : DS.tables.find? (fun t => t.name == "kin") = some kinTable := rfl
 
 omit hsat in
 theorem find_kin_i : kinTable.columns.find? (fun x => x.name == "i") = some (.preprocessedIndex "i") :=
@@ -186,55 +191,31 @@ theorem find_h_ka (b : Nat) (hb : b < 4) : hT.columns.find? (fun x => x.name == 
 omit hsat in
 theorem shift_lt (L : Nat) (hL : L ≤ 24) : (1 <<< L) < p61 := shift_lt_p61 hL
 
-/-- Row `t` of `h` holds `w'_approx` coefficient `t mod 256` of row `t / 256`. -/
-theorem h_w (t : Nat) (ht : t < hLive) :
-    evalZ (he pub wit t) (packL wbBits) = (mv pub wit (nttAddr (12 + t / 256) 0 (t % 256)) : Int) := by
-  have htl : t < 2048 := by unfold hLive at ht; omega
-  have ha : nttAddr (12 + t / 256) 0 (t % 256) < 65536 := by unfold nttAddr hLive at *; omega
-  have h := pull_idx (p := p_h_w) find_h find_m (shift_lt 11 (by decide)) (shift_lt 16 (by decide))
-    (hsat.2.1 _ (hPull_mem (by simp [hPulls]))) find_m_i rfl rfl t htl
-    (act_of_pre find_h_live t htl (by simp [b2n, ht]))
-    (a := nttAddr (12 + t / 256) 0 (t % 256))
-    (by
-      show rowZ (d := D) pub wit hT t "wa" = _
-      rw [rowZ_pre find_h_wa t htl (by simp only [ht, ite_true]; unfold nttAddr p61; omega)]
-      simp [ht])
-    ha
-  simp only [List.map_cons, List.map_nil, List.cons.injEq, and_true] at h
-  have hv := val_bounds hasMem hsat _ ha
-  have hc := memVal_cast hasMem hsat _ ha
-  have pWB := h_pack hsat (cs := wbBits) (by decide) t htl
-  rw [show wbBits.length = 23 by decide] at pWB
-  simp only [he, menv] at hv hc pWB h ⊢
-  have := int_eq_of_ofInt h (by constructor <;> omega) (by constructor <;> omega)
-  rw [← this]
-  exact hc.symm
-
 /-- The four bits of `UseHint` on row `t` of `h` are the message bits `512 + 4 t + b` the sponge
     absorbs. -/
 theorem h_k (t : Nat) (ht : t < hLive) (b : Nat) (hb : b < 4) :
-    rowZ (d := D) pub wit kinTable (kinRowOfMsgBit (512 + 4 * t + b)) "blk" = he pub wit t s!"o{b}" := by
+    rowZ (d := DS) pub wit kinTable (kinRowOfMsgBit (512 + 4 * t + b)) "blk" = he pub wit t s!"o{b}" := by
   have htl : t < 2048 := by unfold hLive at ht; omega
   have hrow : kinRowOfMsgBit (512 + 4 * t + b) < 16384 := by
     unfold kinRowOfMsgBit hLive at *; omega
   have hmem : pullIdx s!"h_k{b}" "h" "kin" "live" s!"mw{b}" (c s!"ka{b}") [c s!"o{b}"] [c "blk"] ∈
-      D.logupPulls :=
-    hPull_mem (List.mem_append_right _ (List.mem_map.mpr ⟨b, List.mem_range.mpr hb, rfl⟩))
+      DS.logupPulls :=
+    hPull_mem (List.mem_cons_of_mem _ (List.mem_map.mpr ⟨b, List.mem_range.mpr hb, rfl⟩))
   have h := pull_idx (p := pullIdx s!"h_k{b}" "h" "kin" "live" s!"mw{b}" (c s!"ka{b}") [c s!"o{b}"]
       [c "blk"]) find_h find_kin (shift_lt 11 (by decide)) (shift_lt 14 (by decide))
     (hsat.2.1 _ hmem) find_kin_i rfl rfl t htl
     (act_of_pre find_h_live t htl (by simp [b2n, ht]))
     (a := kinRowOfMsgBit (512 + 4 * t + b))
     (by
-      show rowZ (d := D) pub wit hT t s!"ka{b}" = _
+      show rowZ (d := DS) pub wit hT t s!"ka{b}" = _
       rw [rowZ_pre (find_h_ka b hb) t htl (by simp only [ht, ite_true]; unfold p61; omega)]
       simp [ht])
     hrow
   simp only [List.map_cons, List.map_nil, List.cons.injEq, and_true, ofInt_eq_iff] at h
   have u0 := he_nn (pub := pub) (wit := wit) t s!"o{b}"
   have u1 := he_lt (pub := pub) (wit := wit) t s!"o{b}"
-  have v0 := rowZ_nonneg (d := D) pub wit kinTable (kinRowOfMsgBit (512 + 4 * t + b)) "blk"
-  have v1 := rowZ_lt (d := D) pub wit kinTable (kinRowOfMsgBit (512 + 4 * t + b)) "blk"
+  have v0 := rowZ_nonneg (d := DS) pub wit kinTable (kinRowOfMsgBit (512 + 4 * t + b)) "blk"
+  have v1 := rowZ_lt (d := DS) pub wit kinTable (kinRowOfMsgBit (512 + 4 * t + b)) "blk"
   exact eq_of_emod_eq h (by omega) (by omega)
 
 /-! ## The hint weight -/
@@ -283,7 +264,7 @@ theorem h_acc_chain : ∀ t, t < hLive →
     simp only [g_h_acc0, g_h_acc, gate, live, c, evalZ, evalZAdd, evalZMul, Int.mul_one,
       Int.add_zero] at g0 gA
     rw [show he pub wit 0 "first" = 1 by
-      show rowZ (d := D) pub wit hT 0 "first" = 1
+      show rowZ (d := DS) pub wit hT 0 "first" = 1
       rw [rowZ_pre find_h_first 0 (by decide) (b2n_lt _)]; rfl] at g0
     rw [he_live hsat 0 ht, he_hb hsat 0 (by decide)] at gA
     have hb := h_bit hsat (c := "hb") (by decide) 0 (by decide)
@@ -309,7 +290,7 @@ theorem h_acc_chain : ∀ t, t < hLive →
       (t + 1) htl (act_of_pre find_h_nf (t + 1) htl (by simp [b2n, ht])) (a := t)
       (by
         simp only [k, evalZ]
-        show rowZ (d := D) pub wit hT (t + 1) "i" - _ = _
+        show rowZ (d := DS) pub wit hT (t + 1) "i" - _ = _
         rw [rowZ_idx find_h_i (t + 1) (by unfold p61; omega)]
         simp)
       (show t < 2048 by omega)
@@ -337,7 +318,7 @@ theorem h_weight : sumRange hLive (hbN pub wit) ≤ omega := by
   have gW := h_gate hsat (g := g_h_weight) (by simp [hGates]) rfl (hLive - 1) (by decide)
   simp only [g_h_weight, gate, c, k, evalZ, evalZAdd, evalZMul, Int.mul_one, Int.add_zero] at gW
   rw [show he pub wit (hLive - 1) "last" = 1 by
-    show rowZ (d := D) pub wit hT (hLive - 1) "last" = 1
+    show rowZ (d := DS) pub wit hT (hLive - 1) "last" = 1
     rw [rowZ_pre find_h_last (hLive - 1) (by decide) (b2n_lt _)]; rfl, Int.one_mul,
     h_acc_chain hsat (hLive - 1) (by decide)] at gW
   have pE := h_pack hsat (cs := eBits) (by decide) (hLive - 1) (by decide)
@@ -348,6 +329,44 @@ theorem h_weight : sumRange hLive (hbN pub wit) ≤ omega := by
   generalize sumRange hLive (hbN pub wit) = W at *
   have := eq_zero_of_emod_eq_zero gW (by unfold hLive at hs; omega) (by unfold hLive at hs; omega)
   omega
+
+end
+
+/-! ## The pull into the row machine -/
+
+section
+variable {pub wit : TableAssignment} (hsat : Sat D pub wit)
+include hsat
+
+/-- Row `t` of `h` holds `w'_approx` coefficient `t mod 256` of row `t / 256`. -/
+theorem h_w (t : Nat) (ht : t < hLive) :
+    evalZ (he pub wit t) (packL wbBits) = (mv pub wit (nttAddr (12 + t / 256) 0 (t % 256)) : Int) := by
+  have htl : t < 2048 := by unfold hLive at ht; omega
+  have ha : nttAddr (12 + t / 256) 0 (t % 256) < 65536 := by unfold nttAddr hLive at *; omega
+  have hmem : p_h_w ∈ D.logupPulls :=
+    List.mem_append_left _ (List.mem_append_left _ (List.mem_append_left _
+      (List.mem_append_left _ (List.mem_append_right _ (by simp [hPulls])))))
+  have h := pull_idx (p := p_h_w) (src := hT) (show D.tables.find? (fun t => t.name == "h") = some hT from rfl)
+    find_m (shift_lt 11 (by decide)) (shift_lt 16 (by decide)) (hsat.2.1 _ hmem) find_m_i rfl rfl t htl
+    (act_of_pre find_h_live t htl (by simp [b2n, ht]))
+    (a := nttAddr (12 + t / 256) 0 (t % 256))
+    (by
+      show rowZ (d := D) pub wit hT t "wa" = _
+      rw [rowZ_pre find_h_wa t htl (by simp only [ht, ite_true]; unfold nttAddr p61; omega)]
+      simp [ht])
+    ha
+  simp only [List.map_cons, List.map_nil, List.cons.injEq, and_true] at h
+  have hv := val_bounds hasMem hsat _ ha
+  have hc := memVal_cast hasMem hsat _ ha
+  have pWB : 0 ≤ evalZ (rowZ (d := D) pub wit hT t) (packL wbBits) ∧
+      evalZ (rowZ (d := D) pub wit hT t) (packL wbBits) < ((2 ^ wbBits.length : Nat) : Int) :=
+    h_pack (sharedPart_of_base hsat) (cs := wbBits) (by decide) t htl
+  rw [show wbBits.length = 23 by decide] at pWB
+  change evalZ (rowZ (d := D) pub wit hT t) (packL wbBits) = _
+  simp only [menv] at hv hc pWB h ⊢
+  have := int_eq_of_ofInt h (by constructor <;> omega) (by constructor <;> omega)
+  rw [← this]
+  exact hc.symm
 
 end
 

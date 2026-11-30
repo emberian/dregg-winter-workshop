@@ -39,7 +39,8 @@ theorem act_of_pre {t : EmitTable} {c : String} {T : Nat} {f : Nat → Nat}
     evalEmitExpr (evalEmitColAt (d := d) pub wit t r) (.col c) = Fp61.ofNat 1 := by
   simp only [evalEmitExpr, evalEmitColAt, h, getD_map_range_list T f r hr, h1]
 
-/-- A selected source row of an index-addressed pull sees the target row its address names. -/
+/-- A selected source row of an index-addressed one-source pull sees the target row its address
+    names. -/
 theorem pull_idx {p : EmitLogUpPull} {src tgt : EmitTable}
     (hS : d.tables.find? (fun t => t.name == p.source) = some src)
     (hT : d.tables.find? (fun t => t.name == p.target) = some tgt)
@@ -51,10 +52,10 @@ theorem pull_idx {p : EmitLogUpPull} {src tgt : EmitTable}
     (r : Nat) (hr : r < 1 <<< src.logRows)
     (hAct : evalEmitExpr (evalEmitColAt (d := d) pub wit src r) p.selector = Fp61.ofNat 1)
     {a : Nat} (ha : evalZ (rowZ (d := d) pub wit src r) addr = (a : Int))
-    (haLt : a < 1 <<< tgt.logRows) :
+    (haLt : a < 1 <<< tgt.logRows) (hOne : p.extraSources = [] := by rfl) :
     tvals.map (fun e => ofInt (evalZ (rowZ (d := d) pub wit tgt a) e)) =
       vals.map (fun e => ofInt (evalZ (rowZ (d := d) pub wit src r) e)) := by
-  obtain ⟨j, hj, htup, _⟩ := logupPullSat_sound_row hS hT hSrcLt hsat r hr hAct
+  obtain ⟨j, hj, htup, _⟩ := logupPullSat_sound_row hS hT hSrcLt hsat r hr hAct hOne
   rw [evalEmitTuple_row, evalEmitTuple_row, hsrcT, htgtT] at htup
   simp only [List.map_cons, List.cons.injEq] at htup
   obtain ⟨h1, h2⟩ := htup
