@@ -481,7 +481,8 @@ fn greater_is_exact_under_trunc_rns_at_every_rounding_extreme() {
 
 /// The bit-dealt argument (`y - round(delta / 2^9) in {0, 1}`, middle band `|delta| <= 1792`) is false for the
 /// two-plane truncation: masks exist that put an odd `delta` outside both (`RnsCompare.old_error_set_fails`,
-/// `old_middle_bound_fails`). The decisions survive only because the sign table reaches `|delta| < 2048`.
+/// `old_middle_bound_fails`). With the exact reads of `spline_v2` (`j = 0`), `delta = -2045` reaches the middle band
+/// when every remainder is `2^8 - 1`; the decision survives because the sign table reaches `|delta| < 2048`.
 #[test]
 fn old_comparison_argument_fails_under_trunc_rns() {
     let tabs = gates::CmpTables::new();
@@ -490,13 +491,12 @@ fn old_comparison_argument_fails_under_trunc_rns() {
     let y_of = |delta: i64, m: &[PairMask; 3]| trunc_reference(delta as i128, m, &prm) as i64;
     // y - round = -1 at delta = 1
     assert!(masks.iter().any(|m| y_of(1, m) - (1 + 256i64).div_euclid(512) == -1));
-    // the middle band [-2, 1] is reached at delta = 2047 > 1792, and greater is still right there
-    let m = masks.iter().find(|m| y_of(2047, m) == 1).expect("a mask set puts delta = 2047 in the middle band");
-    assert_eq!(greater_model(&tabs, 2047, m, 0, 0), 1);
+    let m = masks.iter().find(|m| y_of(-2045, m) == -2).expect("a mask set puts delta = -2045 in the middle band");
+    assert_eq!(greater_model(&tabs, -2045, m, 0, 0), 0);
 }
 
-/// The margin is zero: a sign read one tick above its input (`j2 = -1`) gives the wrong answer at `delta = 2047`, and
-/// a level-one read two ticks below wraps at the bottom of the domain (`RnsCompare.greater_wrong_with_upward_shift`,
+/// The margin: a sign read one tick above its input (`j2 = -1`) gives the wrong answer at `delta = -1`, and a
+/// level-one read two ticks below wraps at the bottom of the domain (`RnsCompare.greater_wrong_with_upward_shift`,
 /// `greater_wrong_with_two_tick_shift`). Any spline used by `greater` must read at `z` or `z - 1`.
 #[test]
 fn greater_rejects_reads_outside_z_and_z_minus_one() {
@@ -504,9 +504,12 @@ fn greater_rejects_reads_outside_z_and_z_minus_one() {
     let prm = RnsTruncParams::deployed(gates::CMP_VB, gates::CMP_S);
     let masks = extreme_masks();
     let y_of = |delta: i64, m: &[PairMask; 3]| trunc_reference(delta as i128, m, &prm) as i64;
-    let m = masks.iter().find(|m| y_of(2047, m) == 1).unwrap();
-    assert_eq!(greater_model(&tabs, 2047, m, 0, -1), 0, "an upward sign read stays right");
+    for m in &masks {
+        assert_eq!(greater_model(&tabs, -1, m, 0, 0), 0);
+        assert_eq!(greater_model(&tabs, -1, m, 0, -1), 1, "an upward sign read stays right");
+    }
     let bottom = -(gates::CMP_DELTA_MAX - 1);
     let m = masks.iter().find(|m| y_of(bottom, m) == -2047).expect("a mask set reaches y = -2047");
+    assert_eq!(greater_model(&tabs, bottom, m, 0, 0), 0);
     assert_eq!(greater_model(&tabs, bottom, m, 2, 0), 1, "a two-tick read stays right");
 }
