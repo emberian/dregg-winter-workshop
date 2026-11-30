@@ -13,3 +13,7 @@ root = "Main"
 [[lean_exe]]
 name = "hg-emit"
 root = "HgEmit"
+
+[[lean_exe]]
+name = "dsig-satcheck"
+root = "SatCheck"
