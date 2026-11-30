@@ -24,9 +24,10 @@ consumed token's birth `cq{k}`; produced slots `p{k}`, `pr{k}`, `pa{k}_{j}`.
 
 ## Checks
 
-* Booleanity of every selector and flag, and of `Σ r{i}`: a row fires at most one rule.
-* `e{k} = Σ { r{i} : k < |pers i| }`, likewise `c{k}`, `p{k}`: a slot is in use exactly when the
-  row's rule has that slot.
+* Booleanity of every selector and flag.
+* `g{i}_e{k}`, `g{i}_c{k}`, `g{i}_p{k}`: under `r{i} = 1` a slot is in use exactly when rule `i`
+  has it. `idle_*`: `(1 - Σ r{i}) · flag = 0`, so a row with no rule selected uses no slot. Two
+  selected rules would have to agree on every slot; either one then describes the row.
 * `g{i}_*`: under `r{i} = 1`, every slot in use holds rule `i`'s atom under `x`.
 * The LinMem bus `lin` pushes `(irel, ia*, 0)` for every initial fact and `(pr{k}, pa{k}_*, t + 1)`
   for every product, and pops `(cr{k}, ca{k}_*, cq{k})` for every consumed fact and
@@ -144,14 +145,13 @@ def ruleGates (w i : Nat) (r : LRule) : List EmitPolyGate :=
 
 def selSum (c : LinearCircuit) : EmitExpr := sumE ((List.range c.prog.rules.length).map fun i => .col (rCol i))
 
-/-- `flag = Σ { r{i} : k < len (rule i) }`. -/
-def flagGate (c : LinearCircuit) (name : String) (flag : String) (len : LRule → Nat) (k : Nat) : EmitPolyGate :=
-  { name := name, table := "step",
-    expr := .sub (.col flag) (sumE ((List.range c.prog.rules.length).filterMap fun i =>
-      if k < len (c.prog.rules.getD i ⟨[], [], []⟩) then some (.col (rCol i)) else none)) }
+/-- Under `r{i} = 1`, slot flag `flag` is `1` exactly when rule `i` has slot `k`. -/
+def shapeGate (i : Nat) (name flag : String) (used : Bool) : EmitPolyGate :=
+  guarded name (rCol i) (.sub (.col flag) (.const (if used then 1 else 0)))
 
-def oneGate (c : LinearCircuit) : EmitPolyGate :=
-  { name := "one", table := "step", expr := .mul [selSum c, .sub (.const 1) (selSum c)] }
+/-- On a row with no rule selected, slot flag `flag` is `0`. -/
+def idleGate (c : LinearCircuit) (name flag : String) : EmitPolyGate :=
+  { name := name, table := "step", expr := .mul [.sub (.const 1) (selSum c), .col flag] }
 
 def boolGates (c : LinearCircuit) : List EmitPolyGate :=
   (List.range c.prog.rules.length).map (fun i => mkBoolGate s!"bool_r{i}" "step" (rCol i)) ++
@@ -161,22 +161,33 @@ def boolGates (c : LinearCircuit) : List EmitPolyGate :=
   [mkBoolGate "bool_iv" "init" "iv", mkBoolGate "bool_fv" "final" "fv", mkBoolGate "bool_dv" "edb" "dv"]
 
 def flagGates (c : LinearCircuit) : List EmitPolyGate :=
-  (List.range c.persSlots).map (fun k => flagGate c s!"flag_e{k}" (eCol k) (fun r => r.pers.length) k) ++
-  (List.range c.consSlots).map (fun k => flagGate c s!"flag_c{k}" (cCol k) (fun r => r.cons.length) k) ++
-  (List.range c.prodSlots).map (fun k => flagGate c s!"flag_p{k}" (pCol k) (fun r => r.prod.length) k)
+  (List.range c.persSlots).map (fun k => idleGate c s!"idle_e{k}" (eCol k)) ++
+  (List.range c.consSlots).map (fun k => idleGate c s!"idle_c{k}" (cCol k)) ++
+  (List.range c.prodSlots).map (fun k => idleGate c s!"idle_p{k}" (pCol k)) ++
+  (List.finRange c.prog.rules.length).flatMap (fun i =>
+    let r := c.prog.rules.get i
+    (List.range c.persSlots).map (fun k => shapeGate i s!"g{i.val}_e{k}" (eCol k) (decide (k < r.pers.length))) ++
+    (List.range c.consSlots).map (fun k => shapeGate i s!"g{i.val}_c{k}" (cCol k) (decide (k < r.cons.length))) ++
+    (List.range c.prodSlots).map (fun k => shapeGate i s!"g{i.val}_p{k}" (pCol k) (decide (k < r.prod.length))))
+
+def initTerm (c : LinearCircuit) : EmitLinMemTerm :=
+  { op := "push", table := "init", multiplicity := .col "iv", tuple := tup "irel" iaCol c.prog.width [.const 0] }
+
+def prodTerm (c : LinearCircuit) (k : Nat) : EmitLinMemTerm :=
+  { op := "push", table := "step", multiplicity := .col (pCol k),
+    tuple := tup (prCol k) (paCol k) c.prog.width [.add [.col "t", .const 1]] }
+
+def consTerm (c : LinearCircuit) (k : Nat) : EmitLinMemTerm :=
+  { op := "pop", table := "step", multiplicity := .col (cCol k),
+    tuple := tup (crCol k) (caCol k) c.prog.width [.col (cqCol k)] }
+
+def finalTerm (c : LinearCircuit) : EmitLinMemTerm :=
+  { op := "pop", table := "final", multiplicity := .col "fv", tuple := tup "frel" faCol c.prog.width [.col "q"] }
 
 def linBus (c : LinearCircuit) : EmitLinMemBus :=
-  let w := c.prog.width
   { name := "lin"
-    terms :=
-      [{ op := "push", table := "init", multiplicity := .col "iv", tuple := tup "irel" iaCol w [.const 0] }] ++
-      (List.range c.prodSlots).map (fun k =>
-        { op := "push", table := "step", multiplicity := .col (pCol k),
-          tuple := tup (prCol k) (paCol k) w [.add [.col "t", .const 1]] }) ++
-      (List.range c.consSlots).map (fun k =>
-        { op := "pop", table := "step", multiplicity := .col (cCol k),
-          tuple := tup (crCol k) (caCol k) w [.col (cqCol k)] }) ++
-      [{ op := "pop", table := "final", multiplicity := .col "fv", tuple := tup "frel" faCol w [.col "q"] }] }
+    terms := [initTerm c] ++ (List.range c.prodSlots).map (prodTerm c) ++
+      (List.range c.consSlots).map (consTerm c) ++ [finalTerm c] }
 
 def persPull (c : LinearCircuit) (k : Nat) : EmitLogUpPull :=
   { name := s!"pers{k}", source := "step", target := "edb", selector := .col (eCol k), multiplicity := mCol k,
@@ -189,7 +200,7 @@ def bornBound (k : Nat) : EmitBeforeBound :=
 
 def compileLinearDescriptor (c : LinearCircuit) : CanonicalDescriptor :=
   { tables := [stepTable c, initTable c, finalTable c, edbTable c, rngTable c]
-    polyGates := boolGates c ++ [oneGate c] ++ flagGates c ++
+    polyGates := boolGates c ++ flagGates c ++
       (List.finRange c.prog.rules.length).flatMap (fun i => ruleGates c.prog.width i.val (c.prog.rules.get i))
     logupPulls := (List.range c.persSlots).map (persPull c)
     linmemBuses := [linBus c]
