@@ -1,0 +1,541 @@
+//! The MoE layer on three custodians: router, top-k, and the routed experts behind a selectable [`ExpertAccess`].
+//!
+//! Input: the post-attention RMSNorm output `x` (`t x d`, authenticated, at `2^FX`). Output: `routed + shared` (`t x d`,
+//! authenticated, at `2^FY`), the MoE block's contribution to the residual stream (Sarvam-30B `SarvamMoESparseMoeBlock`
+//! with `n_group = 1`).
+//!
+//! ## Router (common to every strategy, [`route`])
+//! `l = W_r x` (local, public `W_r`), `s = sigmoid(l)` (verified spline, `2^FS`), `c = s + bias` (public bias, selection
+//! only), `O = top-k(c)` by [`gates::topk_tournament`] (secret one-hot rows, exact), `w_i = sum_e O_ie s_e`,
+//! `g_i = 2.5 w_i / sum_i w_i` with `1 / sum` from the verified Newton rsqrt squared (public precondition
+//! `sum >= 2^-ROUTE_SUM_MIN_LOG2`).
+//!
+//! ## Strategies ([`ExpertAccess::routed`], all return `sum_i g_i W_down_(e_i) SwiGLU(W_gu_(e_i) x)` at `2^(FA + FW)`)
+//! - [`Leaky`]: opens `O` to every custodian (the routing leaks) and evaluates the `k` selected experts locally.
+//! - [`Dense`]: evaluates every expert, SwiGLU on `E f` elements per token, combines with `c_e = sum_i O_ie g_i`.
+//! - [`Dlsn`] (dense linear, sparse nonlinear): every expert's gate and up pre-activations are computed locally on a
+//!   replicated copy of `x` (`G_t`, `E x 2f`); the selection `O_t G_t` (`k x 2f`) is a product of replicated `O` and
+//!   `G` with one `auth3`, checked by [`check::LinCheck`] against the authenticated `O` and `x`; SwiGLU on `k` rows; the
+//!   scatter `S_t = O_t^T diag(g) H_t` (`E x f`) is a replicated product checked by `rep::ProdCheck`; the down
+//!   projection over all experts is local. Optionally restricted to a public expert subset (used by [`Union`]).
+//! - [`Union`] (batch-union routing): opens the union `U` of the batch's selected experts (an exact `[n_e >= 1]` gate
+//!   on the selection counts, then one opening) and runs [`Dlsn`] over `U` only.
+
+use super::check::{bilin_into, LinCheck};
+use super::gates::{int_table, topk_tournament, CmpTables};
+use super::mpc::{fp_from_i128, Au, Party, SplineSpec};
+use super::ops::Rsqrt;
+use super::rep::{local_product, replicate, transpose, vadd, Item, Layout, ProdCheck, Rep, RepSeeds};
+use super::weights::MoeWeights;
+use dark_nonlin::field61::{fp61_add, fp61_mul, fp61_reduce128, P61};
+use dark_nonlin::vec_spline3pc::VecSplineTable;
+
+/// Input `x` fraction bits.
+pub const FX: u32 = 16;
+/// Weight fraction bits (experts, shared expert, router).
+pub const FW: u32 = 20;
+/// Projection outputs (`W x`).
+pub const FG: u32 = FX + FW;
+/// Router scores and bias.
+pub const FS: u32 = 16;
+/// Activations (`silu`, `up`, `act`, weighted rows) and gate weights.
+pub const FA: u32 = 20;
+/// Output.
+pub const FY: u32 = 24;
+
+/// Public magnitude bounds (integer bits of the real value): violating one aborts in a range check.
+#[derive(Clone, Copy, Debug)]
+pub struct Bounds {
+    /// `|l| < 2^logit` (router logits; the sigmoid table covers `[-32, 32)`)
+    pub logit: u32,
+    /// `|gate| < 2^gate` (the SiLU table covers `[-64, 64)`)
+    pub gate: u32,
+    pub up: u32,
+    pub act: u32,
+    pub hw: u32,
+    pub y: u32,
+}
+
+impl Default for Bounds {
+    fn default() -> Self {
+        Self { logit: 5, gate: 6, up: 7, act: 13, hw: 15, y: 12 }
+    }
+}
+
+/// `sum_i w_i >= 2^-ROUTE_SUM_MIN_LOG2` is the router normalizer's public precondition.
+pub const ROUTE_SUM_MIN_LOG2: u32 = 7;
+/// Amount the tournament lowers a selected score by (real units): larger than any score spread (sigmoid in `[0, 1]`
+/// plus a bias spread below 1).
+pub const TOPK_BIG: f64 = 2.0;
+
+/// Spline tables, built once per custodian.
+pub struct Tables {
+    pub sigmoid: [VecSplineTable; 1],
+    pub silu: [VecSplineTable; 1],
+    pub cmp: CmpTables,
+    /// `[v >= 1]` on doubled counts (`Union`)
+    pub nonzero: [VecSplineTable; 1],
+}
+
+impl Tables {
+    pub fn new() -> Self {
+        Self {
+            sigmoid: [VecSplineTable::quad256(-32.0, 64.0, |x| 1.0 / (1.0 + (-x).exp()))],
+            silu: [VecSplineTable::quad256(-64.0, 128.0, |x| x / (1.0 + (-x).exp()))],
+            cmp: CmpTables::new(),
+            nonzero: [int_table(-2048, |v| (v >= 1) as i64)],
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Local linear algebra with public integer weights
+// ---------------------------------------------------------------------------------------------------------------
+
+fn to_fp(acc: i128) -> u64 {
+    let r = acc.rem_euclid(P61 as i128);
+    r as u64
+}
+
+/// `out[r][j] = sum_c w[j][c] x[r][c]` for public `w` (`rows x d`) and field `x` (`t x d`), over `Fp61`. Exact: each
+/// term is below `2^(61 + 31)`, so an `i128` accumulator holds `2^35` of them.
+pub fn gemm_pub(w: &[i32], rows: usize, d: usize, x: &[u64], t: usize) -> Vec<u64> {
+    assert_eq!(w.len(), rows * d);
+    assert_eq!(x.len(), t * d);
+    const RB: usize = 64;
+    let blocks = rows.div_ceil(RB);
+    let parts = dark_pouw::par::par_map(blocks * t, |bi| {
+        let (r, b) = (bi / blocks, bi % blocks);
+        let xr = &x[r * d..(r + 1) * d];
+        let hi = ((b + 1) * RB).min(rows);
+        (b * RB..hi)
+            .map(|j| {
+                let wr = &w[j * d..(j + 1) * d];
+                let mut acc: i128 = 0;
+                for c in 0..d {
+                    acc += wr[c] as i128 * xr[c] as i128;
+                }
+                to_fp(acc)
+            })
+            .collect::<Vec<u64>>()
+    });
+    let mut out = Vec::with_capacity(t * rows);
+    for p in parts {
+        out.extend(p);
+    }
+    out
+}
+
+/// [`gemm_pub`] on value and MAC shares.
+pub fn gemm_au(w: &[i32], rows: usize, d: usize, x: &Au, t: usize) -> Au {
+    Au { v: gemm_pub(w, rows, d, &x.v, t), m: gemm_pub(w, rows, d, &x.m, t) }
+}
+
+/// `w^T r` for public `w` (`rows x d`) and field `r` (`rows`): `d` entries.
+fn wt_r(w: &[i32], rows: usize, d: usize, r: &[u64]) -> Vec<u64> {
+    let mut acc = vec![0i128; d];
+    for j in 0..rows {
+        let rj = r[j] as i128;
+        let wr = &w[j * d..(j + 1) * d];
+        for c in 0..d {
+            acc[c] += wr[c] as i128 * rj;
+        }
+        if j % (1 << 20) == (1 << 20) - 1 {
+            for a in acc.iter_mut() {
+                *a = to_fp(*a) as i128;
+            }
+        }
+    }
+    acc.into_iter().map(to_fp).collect()
+}
+
+fn dot_fp(a: &[u64], b: &[u64]) -> u64 {
+    let mut res = 0u64;
+    for c0 in (0..a.len()).step_by(32) {
+        let acc: u128 = (c0..(c0 + 32).min(a.len())).map(|c| a[c] as u128 * b[c] as u128).sum();
+        res = fp61_add(res, fp61_reduce128(acc));
+    }
+    res
+}
+
+fn scale_au(x: &Au, c: u64) -> Au {
+    x.lin(|v| v.iter().map(|&a| fp61_mul(a, c)).collect())
+}
+
+/// Row sums of groups of `g`.
+fn group_sums(x: &Au, g: usize) -> Au {
+    x.lin(|v| v.chunks_exact(g).map(|c| c.iter().fold(0, |s, &a| fp61_add(s, a))).collect())
+}
+
+/// Verified truncation by `s` of `|x| < 2^vb`.
+fn tv(p: &mut Party, x: &Au, vb: u32, s: u32) -> Au {
+    if s == 0 || x.len() == 0 {
+        x.clone()
+    } else {
+        p.trunc_v(x, vb, s, true, None)
+    }
+}
+
+/// Every custodian learns the value of `x` (two MAC-checked pair openings, flushed before return).
+pub fn open_all(p: &mut Party, x: &Au) -> Vec<u64> {
+    let a = p.to_pair(x, 0);
+    let v1 = p.open_pair(0, &a, "open_all");
+    let b = p.to_pair(x, 1);
+    let v2 = p.open_pair(1, &b, "open_all");
+    p.flush();
+    match p.id {
+        0 => v2,
+        1 => v1,
+        _ => {
+            assert_eq!(v1, v2, "custodian 2: the two openings of the same value differ");
+            v1
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Router
+// ---------------------------------------------------------------------------------------------------------------
+
+/// The router's secret outputs.
+pub struct Routing {
+    /// one-hot rows, `t x k x e`, exactly 0/1
+    pub o: Au,
+    /// gate weights `g_i`, `t x k`, at `2^FA`
+    pub g: Au,
+}
+
+pub fn route(p: &mut Party, tabs: &Tables, w: &MoeWeights, b: &Bounds, x: &Au, t: usize) -> Routing {
+    let sh = w.sh;
+    let (d, e, k) = (sh.d, sh.e, sh.k);
+    p.stage("router_logits");
+    let l = gemm_au(&w.router, e, d, x, t); // 2^FG
+    p.stage("router_sigmoid");
+    let spec = SplineSpec { tables: &tabs.sigmoid, tab_of: None, in_frac: FG, val_bits: FG + b.logit };
+    let s = p.spline_to_v(&spec, &l, FS, 1); // [0, 1] at 2^FS
+    let bias: Vec<u64> = (0..t * e).map(|i| fp_from_i128(w.bias[i % e] as i128)).collect();
+    let c = p.add_public_vec(&s, &bias);
+    p.stage("router_topk");
+    let big = (TOPK_BIG * (1u64 << FS) as f64) as i64;
+    let o = topk_tournament(p, &tabs.cmp, &c, t, e, k, big);
+    p.stage("router_weights");
+    // w_i = sum_e O_ie s_e
+    let map: Vec<u32> = (0..t * k * e).map(|i| ((i / (k * e)) * e + i % e) as u32).collect();
+    let ws = p.mul_map(&o, &s, &map);
+    let wr = group_sums(&ws, e); // t x k at 2^FS
+    let sum = group_sums(&wr, k); // t at 2^FS
+    // v = sum / 8 at 2^(FS + 3) is the rsqrt's input; 1 / v = y^2
+    let rs = Rsqrt::new(FS + 3, ROUTE_SUM_MIN_LOG2 + 3);
+    let y = rs.eval(p, &sum);
+    let sq = p.square(&y);
+    let inv = tv(p, &sq, 2 * rs.fy + 2 * rs.y_int + 1, 2 * rs.fy - FA); // 1 / v at 2^FA
+    let pr = p.mul_rows(&wr, &inv, k); // w / v at 2^(FS + FA), at most 8 (w <= sum = 8 v)
+    // g = (scale16 / 16) w / sum = scale16 (w / v) / 128, at 2^FA: scale16 pr / 2^(FS + 7)
+    let prs = scale_au(&pr, w.scale16 as u64);
+    let g = tv(p, &prs, FS + FA + 3 + 64 - (w.scale16 as u64).leading_zeros(), FS + 7);
+    Routing { o, g }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Shared expert tail
+// ---------------------------------------------------------------------------------------------------------------
+
+/// SwiGLU of `gate`, `up` (both at `2^FG`) -> `act` at `2^FA`.
+pub fn swiglu(p: &mut Party, tabs: &Tables, b: &Bounds, gate: &Au, up: &Au) -> Au {
+    let spec = SplineSpec { tables: &tabs.silu, tab_of: None, in_frac: FG, val_bits: FG + b.gate };
+    let sg = p.spline_to_v(&spec, gate, FA, b.gate + 1);
+    let u = tv(p, up, FG + b.up, FG - FA);
+    let a = p.mul(&sg, &u); // 2^(2 FA)
+    tv(p, &a, 2 * FA + b.act, FA)
+}
+
+/// `act` rows (`n x f`) times their gate weight (`n`), at `2^FA`.
+fn weigh(p: &mut Party, b: &Bounds, act: &Au, g: &Au, f: usize) -> Au {
+    let pr = p.mul_rows(act, g, f);
+    tv(p, &pr, 2 * FA + b.hw, FA)
+}
+
+/// Split `n x 2f` rows into gate and up halves.
+fn split_gu(z: &Au, n: usize, f: usize) -> (Au, Au) {
+    let gi: Vec<usize> = (0..n).flat_map(|r| (0..f).map(move |j| r * 2 * f + j)).collect();
+    let ui: Vec<usize> = gi.iter().map(|&i| i + f).collect();
+    (z.gather(&gi), z.gather(&ui))
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Strategies
+// ---------------------------------------------------------------------------------------------------------------
+
+/// What a strategy did that the client should see in the report.
+#[derive(Default, Debug, Clone)]
+pub struct AccessReport {
+    /// experts each custodian learned were used (Leaky: per token; Union: the union), as opened
+    pub opened_experts: Vec<Vec<usize>>,
+    /// products checked by Freivalds tests
+    pub checked: usize,
+}
+
+pub trait ExpertAccess {
+    fn name(&self) -> &'static str;
+    /// `sum_i g_i W_down_(e_i) SwiGLU(W_gu_(e_i) x)` for every token (`t x d` at `2^(FA + FW)`).
+    fn routed(&mut self, p: &mut Party, seeds: &mut RepSeeds, tabs: &Tables, w: &MoeWeights, b: &Bounds, x: &Au, r: &Routing, t: usize) -> (Au, AccessReport);
+}
+
+/// Opens the routing.
+pub struct Leaky;
+
+impl ExpertAccess for Leaky {
+    fn name(&self) -> &'static str {
+        "leaky"
+    }
+    fn routed(&mut self, p: &mut Party, _seeds: &mut RepSeeds, tabs: &Tables, w: &MoeWeights, b: &Bounds, x: &Au, r: &Routing, t: usize) -> (Au, AccessReport) {
+        let sh = w.sh;
+        let (d, f, e, k) = (sh.d, sh.f, sh.e, sh.k);
+        p.stage("leaky_open");
+        let ov = open_all(p, &r.o);
+        let mut sel = vec![0usize; t * k];
+        for (ri, s) in sel.iter_mut().enumerate() {
+            let row = &ov[ri * e..(ri + 1) * e];
+            let ones: Vec<usize> = (0..e).filter(|&j| row[j] == 1).collect();
+            assert!(ones.len() == 1 && row.iter().all(|&v| v <= 1), "custodian {}: opened selection row {ri} is not one-hot", p.id);
+            *s = ones[0];
+        }
+        p.stage("leaky_gate_up");
+        // per (token, slot): the selected expert's 2f gate/up rows times x_t
+        let mut z = Au { v: Vec::with_capacity(t * k * 2 * f), m: Vec::with_capacity(t * k * 2 * f) };
+        for ti in 0..t {
+            let xt = x.range(ti * d..(ti + 1) * d);
+            for i in 0..k {
+                let ex = sel[ti * k + i];
+                let wr = &w.gate_up[ex * 2 * f * d..(ex + 1) * 2 * f * d];
+                z.extend(&gemm_au(wr, 2 * f, d, &xt, 1));
+            }
+        }
+        p.stage("leaky_swiglu");
+        let (gate, up) = split_gu(&z, t * k, f);
+        let act = swiglu(p, tabs, b, &gate, &up);
+        let hw = weigh(p, b, &act, &r.g, f);
+        p.stage("leaky_down");
+        let mut y = Au::zeros(t * d);
+        for ti in 0..t {
+            for i in 0..k {
+                let ex = sel[ti * k + i];
+                let h = hw.range((ti * k + i) * f..(ti * k + i + 1) * f);
+                // W_down_ex (d x f) h
+                let blk: Vec<i32> = (0..d).flat_map(|j| w.down[j * e * f + ex * f..j * e * f + (ex + 1) * f].iter().copied()).collect();
+                let yo = gemm_au(&blk, d, f, &h, 1);
+                for j in 0..d {
+                    y.v[ti * d + j] = fp61_add(y.v[ti * d + j], yo.v[j]);
+                    y.m[ti * d + j] = fp61_add(y.m[ti * d + j], yo.m[j]);
+                }
+            }
+        }
+        let opened = (0..t).map(|ti| sel[ti * k..(ti + 1) * k].to_vec()).collect();
+        (y, AccessReport { opened_experts: opened, checked: 0 })
+    }
+}
+
+/// Every expert, every SwiGLU.
+pub struct Dense;
+
+impl ExpertAccess for Dense {
+    fn name(&self) -> &'static str {
+        "dense"
+    }
+    fn routed(&mut self, p: &mut Party, _seeds: &mut RepSeeds, tabs: &Tables, w: &MoeWeights, b: &Bounds, x: &Au, r: &Routing, t: usize) -> (Au, AccessReport) {
+        let sh = w.sh;
+        let (d, f, e, k) = (sh.d, sh.f, sh.e, sh.k);
+        p.stage("dense_gate_up");
+        let z = gemm_au(&w.gate_up, e * 2 * f, d, x, t); // t x e x 2f
+        p.stage("dense_swiglu");
+        let (gate, up) = split_gu(&z, t * e, f);
+        let act = swiglu(p, tabs, b, &gate, &up);
+        // c_e = sum_i O_ie g_i
+        let map: Vec<u32> = (0..t * k * e).map(|i| (i / e) as u32).collect();
+        let og = p.mul_map(&r.o, &r.g, &map); // t x k x e
+        let mut c = Au::zeros(t * e);
+        for ti in 0..t {
+            for i in 0..k {
+                for j in 0..e {
+                    let s = (ti * k + i) * e + j;
+                    c.v[ti * e + j] = fp61_add(c.v[ti * e + j], og.v[s]);
+                    c.m[ti * e + j] = fp61_add(c.m[ti * e + j], og.m[s]);
+                }
+            }
+        }
+        let hw = weigh(p, b, &act, &c, f); // t x e x f
+        p.stage("dense_down");
+        (gemm_au(&w.down, d, e * f, &hw, t), AccessReport::default())
+    }
+}
+
+/// Dense linear, sparse nonlinear; `cols`: the public expert subset it runs over (`None`: all).
+pub struct Dlsn {
+    pub cols: Option<Vec<usize>>,
+}
+
+impl Dlsn {
+    /// The core: `cols` the experts it runs over (ascending), `o` the one-hot rows restricted to them.
+    fn run(&self, p: &mut Party, seeds: &mut RepSeeds, tabs: &Tables, w: &MoeWeights, b: &Bounds, x: &Au, o: &Au, g: &Au, cols: &[usize], t: usize) -> (Au, AccessReport) {
+        let sh = w.sh;
+        let (d, f, e, k) = (sh.d, sh.f, sh.e, sh.k);
+        let u = cols.len();
+        assert_eq!(o.len(), t * k * u);
+        // Public weights of the column subset.
+        let sub_gu: Vec<i32>;
+        let gu: &[i32] = if u == e {
+            &w.gate_up
+        } else {
+            sub_gu = cols.iter().flat_map(|&ex| w.gate_up[ex * 2 * f * d..(ex + 1) * 2 * f * d].iter().copied()).collect();
+            &sub_gu
+        };
+        let sub_dn: Vec<i32>;
+        let dn: &[i32] = if u == e {
+            &w.down
+        } else {
+            sub_dn = (0..d).flat_map(|j| cols.iter().flat_map(move |&ex| w.down[j * e * f + ex * f..j * e * f + (ex + 1) * f].iter().copied())).collect();
+            &sub_dn
+        };
+        // ---- selection O_t G_t ----
+        p.stage("dlsn_select");
+        let check = LinCheck::new(p, "moe/select");
+        let xr = replicate(p, seeds, x, "x_forward", 1 << FX);
+        let or = replicate(p, seeds, o, "onehot_forward", 1);
+        let g_own = gemm_pub(gu, u * 2 * f, d, &xr.own, t);
+        let g_next = gemm_pub(gu, u * 2 * f, d, &xr.next, t);
+        let g_sum = vadd(&g_own, &g_next);
+        let mut zl = Vec::with_capacity(t * k * 2 * f);
+        let gw = u * 2 * f;
+        for ti in 0..t {
+            let ot = Rep { own: or.own[ti * k * u..(ti + 1) * k * u].to_vec(), next: or.next[ti * k * u..(ti + 1) * k * u].to_vec(), sum: or.sum[ti * k * u..(ti + 1) * k * u].to_vec() };
+            let gt = Rep { own: g_own[ti * gw..(ti + 1) * gw].to_vec(), next: g_next[ti * gw..(ti + 1) * gw].to_vec(), sum: g_sum[ti * gw..(ti + 1) * gw].to_vec() };
+            zl.extend(local_product(p, seeds, &ot, &gt, Layout::Rows, k, u, 2 * f, "select_local", 1 << FG, 0));
+        }
+        let z = p.auth3(&zl); // t x k x 2f at 2^FG
+        p.stage("dlsn_select_check");
+        // coins: s_t (k per token), then one r (2f) shared by every token
+        let coin = check.reveal(p, t * k + 2 * f);
+        let checked = if p.checks.freivalds {
+            let r = &coin[t * k..];
+            // M[c] = sum_j r_j W_c[j, :] over the 2f gate/up rows of expert c (u x d)
+            let m: Vec<u64> = (0..u).flat_map(|c| wt_r(&gu[c * 2 * f * d..(c + 1) * 2 * f * d], 2 * f, d, r)).collect();
+            let mut uu = Au::default();
+            let mut ww = Au::default();
+            let mut zs = Au::zeros(1);
+            for ti in 0..t {
+                let s = &coin[ti * k..(ti + 1) * k];
+                let ot = o.range(ti * k * u..(ti + 1) * k * u);
+                uu.v.extend(super::rep::vec_mat(s, &ot.v, k, u));
+                uu.m.extend(super::rep::vec_mat(s, &ot.m, k, u));
+                let xt = x.range(ti * d..(ti + 1) * d);
+                ww.v.extend((0..u).map(|c| dot_fp(&m[c * d..(c + 1) * d], &xt.v)));
+                ww.m.extend((0..u).map(|c| dot_fp(&m[c * d..(c + 1) * d], &xt.m)));
+                let zt = z.range(ti * k * 2 * f..(ti + 1) * k * 2 * f);
+                bilin_into(&mut zs.v[0], s, &zt.v, r, k, 2 * f);
+                bilin_into(&mut zs.m[0], s, &zt.m, r, k, 2 * f);
+            }
+            LinCheck::finish(p, &uu, &ww, &zs) as usize * t
+        } else {
+            LinCheck::finish(p, &Au::default(), &Au::default(), &Au::zeros(1));
+            0
+        };
+        // ---- SwiGLU on the k selected rows ----
+        p.stage("dlsn_swiglu");
+        let (gate, up) = split_gu(&z, t * k, f);
+        let act = swiglu(p, tabs, b, &gate, &up);
+        let hw = weigh(p, b, &act, g, f); // t x k x f
+        // ---- scatter S_t = O_t^T hw_t ----
+        p.stage("dlsn_scatter");
+        let pc_coin = ProdCheck::new(p, "moe/scatter");
+        let hr = replicate(p, seeds, &hw, "hw_forward", 1 << FA);
+        let mut sl = Vec::with_capacity(t * u * f);
+        for ti in 0..t {
+            let ot = Rep { own: or.own[ti * k * u..(ti + 1) * k * u].to_vec(), next: or.next[ti * k * u..(ti + 1) * k * u].to_vec(), sum: or.sum[ti * k * u..(ti + 1) * k * u].to_vec() }.transpose(k, u);
+            let ht = Rep { own: hr.own[ti * k * f..(ti + 1) * k * f].to_vec(), next: hr.next[ti * k * f..(ti + 1) * k * f].to_vec(), sum: hr.sum[ti * k * f..(ti + 1) * k * f].to_vec() };
+            sl.extend(local_product(p, seeds, &ot, &ht, Layout::Rows, u, k, f, "scatter_local", 1 << FA, 0));
+        }
+        let s = p.auth3(&sl); // t x u x f at 2^FA
+        p.stage("dlsn_scatter_check");
+        let ots: Vec<Au> = (0..t).map(|ti| o.range(ti * k * u..(ti + 1) * k * u).lin(|v| transpose(v, k, u))).collect();
+        let hts: Vec<Au> = (0..t).map(|ti| hw.range(ti * k * f..(ti + 1) * k * f)).collect();
+        let mut pc = pc_coin;
+        for ti in 0..t {
+            pc.items.push(Item { x: &ots[ti], y: &hts[ti], layout: Layout::Rows, z: s.range(ti * u * f..(ti + 1) * u * f), m: u, k, n: f });
+        }
+        let checked2 = pc.verify(p);
+        // ---- down projection over the subset (local) ----
+        p.stage("dlsn_down");
+        let y = gemm_au(dn, d, u * f, &s, t);
+        (y, AccessReport { opened_experts: Vec::new(), checked: checked + checked2 })
+    }
+}
+
+impl ExpertAccess for Dlsn {
+    fn name(&self) -> &'static str {
+        "dlsn"
+    }
+    fn routed(&mut self, p: &mut Party, seeds: &mut RepSeeds, tabs: &Tables, w: &MoeWeights, b: &Bounds, x: &Au, r: &Routing, t: usize) -> (Au, AccessReport) {
+        let e = w.sh.e;
+        let all: Vec<usize> = (0..e).collect();
+        let cols = self.cols.clone().unwrap_or(all);
+        let o = restrict_cols(&r.o, t * w.sh.k, e, &cols);
+        self.run(p, seeds, tabs, w, b, x, &o, &r.g, &cols, t)
+    }
+}
+
+/// `o` (`rows x e`) restricted to the columns `cols`.
+fn restrict_cols(o: &Au, rows: usize, e: usize, cols: &[usize]) -> Au {
+    let idx: Vec<usize> = (0..rows).flat_map(|r| cols.iter().map(move |&c| r * e + c)).collect();
+    o.gather(&idx)
+}
+
+/// Opens the union of the batch's experts, then [`Dlsn`] over it.
+pub struct Union;
+
+impl ExpertAccess for Union {
+    fn name(&self) -> &'static str {
+        "union"
+    }
+    fn routed(&mut self, p: &mut Party, seeds: &mut RepSeeds, tabs: &Tables, w: &MoeWeights, b: &Bounds, x: &Au, r: &Routing, t: usize) -> (Au, AccessReport) {
+        let sh = w.sh;
+        let (e, k) = (sh.e, sh.k);
+        p.stage("union_open");
+        // n_e = sum over tokens and slots of O; [n_e >= 1] read on 2 n_e (exact under the one-tick shift)
+        let mut n2 = Au::zeros(e);
+        for row in 0..t * k {
+            for j in 0..e {
+                n2.v[j] = fp61_add(n2.v[j], fp61_mul(2, r.o.v[row * e + j]));
+                n2.m[j] = fp61_add(n2.m[j], fp61_mul(2, r.o.m[row * e + j]));
+            }
+        }
+        assert!(2 * t * k < 2048, "union: 2 t k must fit the count table");
+        let spec = SplineSpec { tables: &tabs.nonzero, tab_of: None, in_frac: 0, val_bits: 11 };
+        let ind = p.spline_v(&spec, &n2);
+        let uv = open_all(p, &ind);
+        assert!(uv.iter().all(|&v| v <= 1), "custodian {}: opened union indicator is not 0/1", p.id);
+        let cols: Vec<usize> = (0..e).filter(|&j| uv[j] == 1).collect();
+        let o = restrict_cols(&r.o, t * k, e, &cols);
+        let (y, mut rep) = Dlsn { cols: Some(cols.clone()) }.run(p, seeds, tabs, w, b, x, &o, &r.g, &cols, t);
+        rep.opened_experts = vec![cols];
+        (y, rep)
+    }
+}
+
+/// The layer: router, routed experts by `access`, shared expert, final truncation to `2^FY`.
+pub fn moe_forward(p: &mut Party, seeds: &mut RepSeeds, tabs: &Tables, w: &MoeWeights, b: &Bounds, access: &mut dyn ExpertAccess, x: &Au, t: usize) -> (Au, AccessReport) {
+    let sh = w.sh;
+    let d = sh.d;
+    let r = route(p, tabs, w, b, x, t);
+    let (mut y, rep) = access.routed(p, seeds, tabs, w, b, x, &r, t);
+    if sh.fs > 0 {
+        p.stage("shared");
+        let z = gemm_au(&w.sh_gate_up, 2 * sh.fs, d, x, t);
+        let (gate, up) = split_gu(&z, t, sh.fs);
+        let act = swiglu(p, tabs, b, &gate, &up);
+        let ys = gemm_au(&w.sh_down, d, sh.fs, &act, t);
+        y = y.add(&ys);
+    }
+    p.stage("output");
+    let out = tv(p, &y, FA + FW + b.y, FA + FW - FY);
+    (out, rep)
+}
