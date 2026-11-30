@@ -129,8 +129,9 @@ structure Statement where
   rpId : List UInt8
   /-- The challenge bytes the RP issued. -/
   challenge : List UInt8
-  /-- The expected origin, as code points. -/
-  origin : List Nat
+  /-- The expected origin. A `String`, so its code points are Unicode scalar values: CCDToString
+  is defined on those, and the clientDataJSON automaton's theorem needs it. -/
+  origin : String
   /-- The counter stored for the credential: a 32-bit number, as the authenticator's (§6.1). -/
   storedSignCount : UInt32
   requireUV : Bool
@@ -147,13 +148,24 @@ structure Assertion where
   sigR : Nat
   sigS : Nat
 
+/-- The code points of the expected origin. -/
+def Statement.originCps (st : Statement) : List Nat := st.origin.toList.map Char.toNat
+
+theorem Statement.originCps_scalar (st : Statement) : ∀ c ∈ st.originCps, c ≤ 0x10FFFF := by
+  intro c hc
+  simp only [Statement.originCps, List.mem_map] at hc
+  obtain ⟨ch, _, rfl⟩ := hc
+  have := ch.valid
+  simp only [Char.toNat, UInt32.isValidChar, Nat.isValidChar] at this ⊢
+  omega
+
 /-- The message the authenticator signs, §6.3.3: `authData ‖ SHA-256(clientDataJSON)`. -/
 def signedMessage (a : Assertion) : List UInt8 := a.authData ++ sha256 a.clientDataJSON
 
 /-- **An assertion verifies for a statement.** -/
 def verifies (st : Statement) (a : Assertion) : Bool :=
   decide (37 ≤ a.authData.length) &&
-  clientDataOk a.clientDataJSON st.challenge st.origin &&
+  clientDataOk a.clientDataJSON st.challenge st.originCps &&
   rpIdHash a.authData == sha256 st.rpId &&
   hasFlag a.authData flagUP &&
   (!st.requireUV || hasFlag a.authData flagUV) &&
@@ -172,7 +184,7 @@ def Relation (st : Statement) : Prop := ∃ a : Assertion, verifies st a = true
 one passes; test vectors use `failing` to say which check a negative vector breaks. -/
 def checks (st : Statement) (a : Assertion) : List (String × Bool) :=
   [ ("authDataLength", decide (37 ≤ a.authData.length)),
-    ("clientData", clientDataOk a.clientDataJSON st.challenge st.origin),
+    ("clientData", clientDataOk a.clientDataJSON st.challenge st.originCps),
     ("rpIdHash", rpIdHash a.authData == sha256 st.rpId),
     ("userPresent", hasFlag a.authData flagUP),
     ("userVerified", !st.requireUV || hasFlag a.authData flagUV),
