@@ -66,6 +66,7 @@ import PanZk.Compile.Recognize
 import PanZk.Compile.Tooth
 import PanZk.Compile.FragmentSimMem
 import PanZk.Zkvm.Slice
+import PanZk.Zkvm.GuardedEvents
 import PanZk.Zkvm.BinaryCircuit
 import PanZk.Zkvm.BinaryCompile
 import PanZk.Compile.PortMap
