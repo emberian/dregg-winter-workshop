@@ -86,8 +86,7 @@ use dsig_field::{Ext5, Fp, par};
 
 use crate::bitz_gkr::{self, GrandProductProof};
 
-/// Until the composed zero-knowledge prover calls it, only the tests use the leaf reduction.
-#[cfg_attr(not(test), allow(dead_code))]
+pub mod zk;
 pub mod zk_leaf;
 
 /// Statistical slack of the masks: the whole message `(hat, R)` of the masked round is within
