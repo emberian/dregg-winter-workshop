@@ -223,6 +223,14 @@ pub struct Party {
     pub spline_dual: bool,
     /// Spline elements evaluated by the bit-dealt construction.
     pub spline_bound: u64,
+    /// Counter of masked hand-overs of a dealer's input shares ([`Party::next_hand`]), advanced by every custodian.
+    hand: u64,
+    /// Test only: the old raw hand-over in `open_masked` (the dealer's share in the clear), for the privacy tooth.
+    #[cfg(test)]
+    pub raw_handover: bool,
+    /// Test only: per `open_masked` this custodian evaluated, its own share of `x` plus `d`'s message to it.
+    #[cfg(test)]
+    pub views: Vec<Vec<u64>>,
     tamper_fired: bool,
 }
 
@@ -267,6 +275,11 @@ impl Party {
             bit_checked: 0,
             spline_dual: false,
             spline_bound: 0,
+            hand: 0,
+            #[cfg(test)]
+            raw_handover: false,
+            #[cfg(test)]
+            views: Vec::new(),
         }
     }
 
@@ -290,6 +303,33 @@ impl Party {
         self.call += 1;
         let d = dealer.unwrap_or((c % 3) as usize);
         (c, d, (d + 1) % 3, (d + 2) % 3)
+    }
+
+    /// Index of the next masked hand-over; every custodian calls this once per hand-over, so the pads line up.
+    pub(super) fn next_hand(&mut self) -> u64 {
+        self.hand += 1;
+        self.hand - 1
+    }
+
+    /// Dealer `d`'s shares `parts` (value, MAC, ...) as the message to `a`, each minus a pad from `seed(d, b)`; `b` adds
+    /// the same pads to its own shares ([`Party::hand_recv_b`]). The pair's sums are kept, and `a` never sees `d`'s raw
+    /// share, which for an input pair-held by `d` and `a` (the previous call's output) would be the value.
+    fn hand_msg(&self, b: usize, hc: u64, parts: &[&[u64]]) -> Vec<u8> {
+        let mut s = Stream::new(&self.pair[b], "hand/pad", hc);
+        let mut msg = Vec::new();
+        for p in parts {
+            msg.extend(enc_u64(&vsub(p, &s.fps(p.len()))));
+        }
+        msg
+    }
+
+    /// `b`'s side of [`Party::hand_msg`]: add the pads to its shares, in the same order.
+    fn hand_recv_b(&self, d: usize, hc: u64, parts: &mut [&mut Vec<u64>]) {
+        let mut s = Stream::new(&self.pair[d], "hand/pad", hc);
+        for p in parts.iter_mut() {
+            let k = s.fps(p.len());
+            **p = vadd(p, &k);
+        }
     }
 
     fn ps(&self, j: usize, label: &str, call: u64) -> Stream {
@@ -679,6 +719,7 @@ impl Party {
         assert_eq!(map.len(), n);
         let (c, d, a, b) = self.begin(None);
         let me = self.id;
+        let hc = self.next_hand();
         // With BONSAI3P_PCG_TRIPLES (insecure against a malicious evaluator): the correlation comes from the PCG and `d`
         // only hands over its input shares below. Default --dealer-free: dealt, then shifted by the pair (rerand.rs).
         let pcg = if self.dealer_free && self.pcg_triples {
@@ -689,10 +730,7 @@ impl Party {
             None
         };
         if me == d && self.dealer_free && self.pcg_triples {
-            let mut msg = enc_u64(&x.v);
-            msg.extend(enc_u64(&x.m));
-            msg.extend(enc_u64(&y.v));
-            msg.extend(enc_u64(&y.m));
+            let msg = self.hand_msg(b, hc, &[&x.v, &x.m, &y.v, &y.m]);
             self.net.exchange(vec![(a, msg)], &[], Traffic::Online);
             return Au::zeros(n);
         }
@@ -725,10 +763,7 @@ impl Party {
             off.extend(enc_u64(&cm));
             off.extend(enc_u64(&g2b));
             self.net.exchange(vec![(b, off)], &[], Traffic::Offline);
-            let mut msg = enc_u64(&x.v);
-            msg.extend(enc_u64(&x.m));
-            msg.extend(enc_u64(&y.v));
-            msg.extend(enc_u64(&y.m));
+            let msg = self.hand_msg(b, hc, &[&x.v, &x.m, &y.v, &y.m]);
             self.net.exchange(vec![(a, msg)], &[], Traffic::Online);
             return Au::zeros(n);
         }
@@ -767,6 +802,9 @@ impl Party {
             (al, be, ga, a2, g2, mal, mbe, mga)
         };
         let (mut xv, mut xm, mut yv, mut ym) = (x.v.clone(), x.m.clone(), y.v.clone(), y.m.clone());
+        if !lead {
+            self.hand_recv_b(d, hc, &mut [&mut xv, &mut xm, &mut yv, &mut ym]);
+        }
         if lead {
             let v = dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Online).pop().unwrap());
             for i in 0..n {
@@ -834,6 +872,7 @@ impl Party {
         let n = x.len();
         let (c, d, a, b) = self.begin(None);
         let me = self.id;
+        let hc = self.next_hand();
         // With BONSAI3P_PCG_TRIPLES only (insecure): (alpha, alpha^2) and (alpha', alpha' alpha) from the PCG (Y = X).
         let pcg = if self.dealer_free && self.pcg_triples {
             let f = |x: &[u64], y: &[u64]| -> Vec<u64> { x.iter().zip(y).map(|(&u, &v)| fp61_mul(u, v)).collect() };
@@ -843,8 +882,7 @@ impl Party {
             None
         };
         if me == d && self.dealer_free && self.pcg_triples {
-            let mut msg = enc_u64(&x.v);
-            msg.extend(enc_u64(&x.m));
+            let msg = self.hand_msg(b, hc, &[&x.v, &x.m]);
             self.net.exchange(vec![(a, msg)], &[], Traffic::Online);
             return Au::zeros(n);
         }
@@ -868,8 +906,7 @@ impl Party {
             off.extend(enc_u64(&cm));
             off.extend(enc_u64(&wb));
             self.net.exchange(vec![(b, off)], &[], Traffic::Offline);
-            let mut msg = enc_u64(&x.v);
-            msg.extend(enc_u64(&x.m));
+            let msg = self.hand_msg(b, hc, &[&x.v, &x.m]);
             self.net.exchange(vec![(a, msg)], &[], Traffic::Online);
             return Au::zeros(n);
         }
@@ -906,6 +943,9 @@ impl Party {
             (al, a2, qs, w, mal, mq)
         };
         let (mut xs, mut xm) = (x.v.clone(), x.m.clone());
+        if !lead {
+            self.hand_recv_b(d, hc, &mut [&mut xs, &mut xm]);
+        }
         if lead {
             let v = dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Online).pop().unwrap());
             for i in 0..n {
@@ -946,25 +986,28 @@ impl Party {
         Au { v: z, m: mz }
     }
 
-    /// Hand `d`'s value and MAC shares to `a` so the pair holds 2-of-2 shares (one online message `d -> a`).
+    /// Hand `d`'s value and MAC shares to `a`, masked by pads `b` adds ([`Party::hand_msg`]), so the pair holds 2-of-2
+    /// shares (one online message `d -> a`).
     pub fn to_pair(&mut self, x: &Au, d: usize) -> Au {
-        let (a, _b) = ((d + 1) % 3, (d + 2) % 3);
+        let (a, b) = ((d + 1) % 3, (d + 2) % 3);
         let me = self.id;
         let n = x.len();
+        let hc = self.next_hand();
         if me == d {
             let mut v = x.v.clone();
             if self.fire("to_pair") {
                 v[0] = fp61_add(v[0], TAMPER_DELTA);
             }
-            let mut msg = enc_u64(&v);
-            msg.extend(enc_u64(&x.m));
+            let msg = self.hand_msg(b, hc, &[&v, &x.m]);
             self.net.exchange(vec![(a, msg)], &[], Traffic::Online);
             Au::zeros(n)
         } else if me == a {
             let v = dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Online).pop().unwrap());
             Au { v: vadd(&x.v, &v[..n]), m: vadd(&x.m, &v[n..]) }
         } else {
-            x.clone()
+            let (mut v, mut m) = (x.v.clone(), x.m.clone());
+            self.hand_recv_b(d, hc, &mut [&mut v, &mut m]);
+            Au { v, m }
         }
     }
 
