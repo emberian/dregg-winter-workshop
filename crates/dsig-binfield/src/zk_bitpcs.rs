@@ -42,7 +42,7 @@
 
 use crate::ext::BinExt;
 use crate::gf64::GF2_64;
-use crate::pcs::{BinPcsError, PhiLut, powers_alpha};
+use crate::pcs::{BinPcsError, powers_alpha};
 use crate::poly::eq_table;
 use crate::transcript::BinTranscript;
 use crate::zk_pcs::{self, ZkCommitment, ZkPcsParams, ZkPcsProof, ZkProverState};
@@ -185,17 +185,23 @@ fn ring_query(params: &ZkBitParams, z: &[BinExt], lanes: &[BinExt; 64], t: &mut 
 /// without [`ZkBitParams`]: weights over the `2^(n - 6)` packed words of the table, for a caller
 /// that places the table in a region of a larger `zk_pcs` oracle.
 pub fn ring_query_at(z: &[BinExt], lanes: &[BinExt; 64], t: &mut BinTranscript) -> zk_pcs::LinearQuery {
+    let (weight, sigma) = ring_query_weight(z, lanes, 0, t);
+    (weight.to_dense(z.len() - LANE_VARS), sigma)
+}
+
+/// [`ring_query_at`] with the weight placed at the region starting at symbol `at` of a larger
+/// oracle and kept as its description ([`zk_pcs::Weight::Ring`]): the same transcript and value,
+/// no table.
+pub fn ring_query_weight(z: &[BinExt], lanes: &[BinExt; 64], at: usize, t: &mut BinTranscript) -> zk_pcs::Query<'static> {
     t.absorb_ext(b"zkbitpcs/lanes", lanes);
     let alpha = t.challenge_ext();
     let pows = powers_alpha(alpha);
-    let phi = PhiLut::new(&pows);
     let mut sigma = BinExt::ZERO;
     for k in 0..320 {
         let ck = (0..64).fold(0u64, |acc, u| acc | (lanes[u].bit(k) << u));
         sigma ^= pows[k].mul_gf64(GF2_64(ck));
     }
-    let weights = eq_table(&z[LANE_VARS..]).into_iter().map(|e| phi.apply(e)).collect();
-    (weights, sigma)
+    (zk_pcs::Weight::Ring { at, z_hi: z[LANE_VARS..].to_vec(), alpha }, sigma)
 }
 
 /// The column check: `sum_u eq(z_lo, u) s_u = v` for the 6 lane coordinates `z_lo`.
