@@ -227,4 +227,10 @@ same object `notes/piop-soundness.md`'s `piop_sound` produces, so no conversion 
   affected.
 * **Pin binding of gfp circuits.** `NuCtlCertificate::new` checks that the descriptor is rank-free
   but cannot check that the manifest is a ν-program. Least-fixpoint rules read coinductively mean
-  weak until, so only the pins bind it.
+  weak until, and the tooth circuit passes both checks, so the constructor is crate-private and
+  only pinned circuits (`nu_fixture`) are offered. A public constructor needs a Rust `nuProgram`
+  to compare the manifest against.
+* **A leaner gfp descriptor.** `gfpDescriptor` only drops the bounds. The rank columns, the `rng`
+  table and the rank component of the body pulls remain, unconstrained (harmless: no gate reads
+  them). A descriptor without them saves `S + 1` columns and a table, but needs its own row
+  lemmas.
