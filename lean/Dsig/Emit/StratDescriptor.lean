@@ -264,6 +264,12 @@ def parseStratified (text : String) : Except String StratSpec := do
     { width := s.decls.foldl (fun m d => max m d.arity) 0, arity := s.decls.toList.map (·.arity),
       clauses := clauses, domain := domain, stratum := strata }
   unless prog.stratOk do throw "the program is not stratified"
+  -- count before enumerating: both sets are exponential in arities and variable counts
+  let cap := 1 <<< 24
+  let KH0 := prog.arity.foldl (fun n a => n + domain ^ a) 0
+  let KG0 := clauses.foldl (fun n cl => n + domain ^ cl.nvars) 0
+  unless KH0 ≤ cap ∧ KG0 ≤ cap do
+    throw s!"too large: {KH0} facts and {KG0} ground instances (each at most 2^24)"
   let KH := (herbrand prog).length
   let KG := (instances prog).length
   let c : StratCircuit :=
@@ -354,6 +360,7 @@ def perfectWitness (c : StratCircuit) (edbKeys : List Nat) : Array Bool × Array
   return (m, rank, sup)
 
 def buildStratWitness (c : StratCircuit) (edb : List Fact) (goal : Fact) : Except String (FinAssign × FinAssign) := do
+  unless c.wf && c.prog.stratOk do throw "the circuit is not well formed or its program is not stratified"
   let hb := herbrand c.prog
   let KH := hb.length
   let TH := 1 <<< c.logH
@@ -384,17 +391,31 @@ def buildStratWitness (c : StratCircuit) (edb : List Fact) (goal : Fact) : Excep
   let n (x : Nat) : Fp61 := Fp61.ofNat x
   let hcol (f : Nat → Fp61) : List Fp61 := (List.range TH).map f
   let gcol (f : Nat → Fp61) : List Fp61 := (List.range TG).map f
-  let cnt (rows : Nat) (p : Nat → Bool) : Nat := ((List.range rows).filter p).length
-  let pulledPos (s k : Nat) : Nat := cnt TG fun r => ((inst r).bind (·.pos[s]?)) == some k
-  let pulledNeg (l k : Nat) : Nat := cnt TG fun r => ((inst r).bind (·.neg[l]?)) == some k
+  -- histograms in one pass over the instances
+  let bump (a : Array Nat) (k : Nat) : Array Nat := if k < a.size then a.modify k (· + 1) else a
+  let hcA := (List.range TG).foldl (init := Array.replicate TH 0) fun a r =>
+    if fire r then match inst r with | some d => bump a d.head | none => a else a
+  let hpA : Array (Array Nat) := (List.range c.pslots).toArray.map fun s =>
+    (List.range TG).foldl (init := Array.replicate TH 0) fun a r =>
+      match (inst r).bind (·.pos[s]?) with | some k => bump a k | none => a
+  let hnA : Array (Array Nat) := (List.range c.nslots).toArray.map fun l =>
+    (List.range TG).foldl (init := Array.replicate TH 0) fun a r =>
+      match (inst r).bind (·.neg[l]?) with | some k => bump a k | none => a
+  let nrA := (List.range TH).foldl (init := Array.replicate RT 0) fun a k => bump a (rk k)
+  let nlA : Array (Array Nat) := (List.range c.pslots).toArray.map fun s =>
+    (List.range TG).foldl (init := Array.replicate RT 0) fun a r =>
+      if supRow r then match inst r, (inst r).bind (·.pos[s]?) with
+        | some d, some k => if rk k + 1 ≤ rk d.head then bump a (rk d.head - (rk k + 1)) else a
+        | _, _ => a
+      else a
   let pub : FinAssign := ⟨[("h", "e", hcol fun k => b (e k)), ("goal", "gk", [n gk, n 0])]⟩
   let wit : FinAssign := ⟨
     [("h", "m", hcol fun k => b (mb k)), ("h", "rank", hcol fun k => n (rk k)),
      ("h", "need", hcol fun k => b (mb k && !e k)),
-     ("h", "hc", hcol fun k => n (cnt TG fun r => fire r && (inst r).any (·.head == k))),
+     ("h", "hc", hcol fun k => n hcA[k]!),
      ("h", "hg", hcol fun k => b (k == gk))] ++
-    (List.range c.pslots).map (fun s => ("h", hpCol s, hcol fun k => n (pulledPos s k))) ++
-    (List.range c.nslots).map (fun l => ("h", hnCol l, hcol fun k => n (pulledNeg l k))) ++
+    (List.range c.pslots).map (fun s => ("h", hpCol s, hcol fun k => n hpA[s]![k]!)) ++
+    (List.range c.nslots).map (fun l => ("h", hnCol l, hcol fun k => n hnA[l]![k]!)) ++
     [("g", "fire", gcol fun r => b (fire r)), ("g", "sup", gcol fun r => b (supRow r)),
      ("g", "hrank", gcol fun r => n (if supRow r then ((inst r).map fun d => rk d.head).getD 0 else 0)),
      ("g", "ms", gcol fun r => b (supRow r))] ++
@@ -404,11 +425,8 @@ def buildStratWitness (c : StratCircuit) (edb : List Fact) (goal : Fact) : Excep
        ("g", spCol s, gcol fun r => b (supRow r && ((inst r).bind (·.pos[s]?)).isSome))]) ++
     (List.range c.nslots).map (fun l => ("g", nbCol l, gcol fun r => b (((inst r).bind (·.neg[l]?)).any mb))) ++
     (List.range L).map (fun t => ("g", cjCol t, gcol fun r => b (chain r t))) ++
-    [("rng", "nr", (List.range RT).map fun v => n (cnt TH fun k => rk k == v))] ++
-    (List.range c.pslots).map (fun s => ("rng", nlCol s, (List.range RT).map fun v => n (cnt TG fun r =>
-      supRow r && match (inst r).bind (·.pos[s]?) with
-        | some k => (inst r).any fun d => rk d.head == rk k + 1 + v
-        | none => false)))⟩
+    [("rng", "nr", (List.range RT).map fun v => n nrA[v]!)] ++
+    (List.range c.pslots).map (fun s => ("rng", nlCol s, (List.range RT).map fun v => n nlA[s]![v]!))⟩
   unless (List.range KH).all (fun k => rk k < RT) do throw "a rank exceeds the range table"
   pure (pub, wit)
 
