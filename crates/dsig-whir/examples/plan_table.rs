@@ -71,7 +71,8 @@ fn row(n: usize, zk: bool) -> Row {
     };
     let d0 = base.rounds[0].log_domain;
     let vars = base.vars;
-    let mut best: Option<Schedule> = None;
+    // The previous schedule is always a candidate, even when it has more rounds than the search.
+    let mut best: Option<Schedule> = Some(base.clone());
     for regime in regimes.clone() {
         let cfg = Config { num_vars: n, fold: DEFAULT_FOLD, regime, target_bits: DEFAULT_TARGET_BITS, zk };
         for p in plans_for(vars, 1) {
@@ -82,7 +83,7 @@ fn row(n: usize, zk: bool) -> Row {
             }
         }
     }
-    let best = best.expect("the fixed-fold plan itself is a candidate");
+    let best = best.expect("the previous schedule is a candidate");
     let folds: Vec<usize> = best.rounds.iter().map(|r| r.fold_vars).collect();
     let single = format!(
         "    Plan {{ num_vars: {n}, zk: {zk}, regime: Regime::{}, log_domain0: {d0}, folds: &[{}] }},",

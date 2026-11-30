@@ -1170,9 +1170,10 @@ pub fn verify(
 
 #[cfg(test)]
 mod tests {
-    /// Every rate `BinPcs` accepts is analysed at the unique-decoding radius, strictly inside
-    /// Johnson, and the query count is the one that radius needs: the same parameters at the
-    /// Johnson radius would claim fewer queries, so moving the radius outward fails here.
+    /// Every rate `BinPcs` accepts is analysed at the unique-decoding radius: `proximity_radius`
+    /// is exactly `(1 - rho)/2`, strictly inside Johnson, and `BinPcsParams::new` asks for the
+    /// queries that radius needs under both targets; at the Johnson radius it would ask for fewer.
+    /// (A move of the radius too small to change a query count is not detected by the count.)
     #[test]
     fn radius_is_unique_decoding_inside_johnson() {
         for log_inv_rate in 1..=4usize {
