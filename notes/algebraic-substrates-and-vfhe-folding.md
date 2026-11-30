@@ -1,23 +1,53 @@
 # Alternative Algebraic Substrates, Decomposition Subrings & Epoch-Folded Verifiable FHE
 
-**Executable companion**: [`spikes/subring_and_epoch_vfhe_pricing.py`](../spikes/subring_and_epoch_vfhe_pricing.py) (`python3 spikes/subring_and_epoch_vfhe_pricing.py`, pure Python 3 stdlib, `exit 0` in `~0.55 s`).
+**Executable companion**: [`spikes/subring_and_epoch_vfhe_pricing.py`](../spikes/subring_and_epoch_vfhe_pricing.py) (`python3 spikes/subring_and_epoch_vfhe_pricing.py`). Tags follow the README; `[Simulated]` is a check a spike executes.
 
 This note evaluates three structural questions for verifiable homomorphic encryption (`vFHE`) and threshold encrypted state machines:
 
 1. **Power-of-Two / Galois-Ring `vFHE` Revisited (`2025–2026` Subrings & Foldable Codes)**: Does combining abelian cyclotomic / Gaussian-period subrings ([Peikert–Pepin `2025/1760`]; [He et al. `2026/927`]), polylogarithmic Galois-ring BaseFold commitments ([Wu et al. `2025/1767`]), division-free base-valued prefix sumcheck folding, and power-of-two BFV/LWR rescaling overturn the prime-field advantage of 61-bit Riesel/Crandall arithmetic?
 2. **Quintic Challenge Extensions (`B61Ext5`) over 61-Bit Primes**: How does mod-5 residue structure govern binomial irreducibility $X^5 - \xi$, diagonal Frobenius automorphisms, and invertible Poseidon2 S-boxes $x^\alpha$ across $p_{61} = 2^{61} - 2^{54} + 1$ versus $p \equiv 1 \pmod 5$ 61-bit Solinas/Riesel/Crandall primes?
-3. **Epoch-Folded `vFHE` ([Chen `2025/1905` *Symphony*] $\times$ `HoistedB61`)**: Can we fold $T \in \{64, 256\}$ encrypted `Dark-GDN` / `BFV` steps—including hoisted integer BEHZ rescale witnesses and smudged threshold partial-decryption witnesses—into a single epoch-end PCS opening *without* embedding Fiat–Shamir hashes inside SNARK circuits, and what concrete speedup does this buy over the measured `66.504 s/step` continual fast-weight baseline?
+3. **Epoch-Folded `vFHE` ([Chen `2025/1905` *Symphony*] $\times$ `HoistedB61`)**: Can we fold $T \in \{64, 256\}$ encrypted `Dark-GDN` / `BFV` steps—including hoisted integer BEHZ rescale witnesses and smudged threshold partial-decryption witnesses—into a single epoch-end PCS opening *without* embedding Fiat–Shamir hashes inside SNARK circuits, and what does the folded epoch cost under the model, set beside the step breakdown of our earlier single-server prototype?
+
+## Target and status
+
+The substrate results of §1–2 and the two seams of §3.2 are settled, and the parts that are finite statements are
+`[Mechanized]`:
+
+| Result | Lean statement |
+|---|---|
+| `X^5 - X - 5` is irreducible over `GF(p61)` | `x5_x_5_irreducible_fp61` (with `x5_x_5_no_root_mod_p61`, `x5_x_5_no_linear_factor`, `x5_x_5_no_quadratic_factor`; `lean/Hfhss/SilentPcgAndRevocation.lean`) |
+| `|B61Ext5| > 2^304` | `b61ext5_card_gt_2pow_304` (`lean/Hfhss/DarkPouw.lean`) |
+| shift-add reduction of the degree-8 product mod `X^5 - X - 5` | `reduceB61Ext5Deg8_eq_polyRem`, `reduceB61Ext5Deg8_euclid_identity` (`lean/Hfhss/Riesel61.lean`) |
+| `Fp61Ext5` multiplication laws | `mulFp61Ext5_comm`, `mulFp61Ext5_one`, `mulFp61Ext5_left_distrib` (`lean/Hfhss/DeepSoundness.lean`) |
+| `2025/1767` char-2 bug and the Teichmüller repair | `wu2025_char2_bug_and_teichmuller_fix` (`lean/Hfhss/CryptanalysisFalsifiers.lean`) |
+| `u64` wrap breaks `ct × ct` rescaling (`Hole B`) | `hole_b_u64_wrap_counterexample` (`lean/Hfhss/CarryRoundingAndFolding.lean`) |
+| Approximate `Π_rg` admits the `Hole B` quotient forgery | `symphony_approx_slack_forgery` |
+| `Φ_81` monomial reduction and the exact signed lookup (Theorem 3.1) | `mulPhi81_monomial_reduction_sound`, `phi81_monomial_constant_term_lookup` |
+
+Irreducibility of `Φ_81` over `GF(p61)` is `[Simulated]` (Spike `3A`), not yet a Lean statement; it follows from
+`p61 ≡ 2 (mod 9)` having order `54` mod `81`, and stating it is a target. The Galois-ring and prime-candidate cost
+comparisons of §1.3 and §2.3 are `[Modeled]` comparisons between our own alternatives.
+
+**Target: the built epoch prover with a machine-checked relation.** The epoch folding of §3 exists only as Lean
+lemmas about its pieces and as spike pricing; no prover folds anything. The target is a `Symphony` epoch prover
+over `p61 + B61Ext5`, with the exact epoch-wide `D1b` LogUp in place of `Π_rg` alone, one `WhirPcs61` opening per
+epoch, and a relation whose statement is the Lean one (the adjoint identity and its epoch soundness for
+`Dark-GDN`, `adjoint_projected_gdn_identity` and `adjoint_epoch_soundness_random_vec`, plus the range and
+remainder windows above), with the constraint system generated from Lean rather than restated. It is measured
+first in the three-process `Dark-GDN` cluster ([`scaling-and-custody-validation.md`](./scaling-and-custody-validation.md));
+the design of that epoch is [`crosspollinated-dark-matrix-hss-vfhe.md`](./crosspollinated-dark-matrix-hss-vfhe.md) §3.
+Its figures are compared with the model in §3.3 and with our own earlier runs, never read as the model's speedups.
 
 ---
 
-## 0. Headline Verdicts (Numbers First)
+## 0. Headline Results (Numbers First)
 
-| Axis | Best Candidate Design | Concrete Numbers (`subring_and_epoch_vfhe_pricing.py`) | Verdict |
+| Axis | Best Candidate Design | Concrete Numbers (`subring_and_epoch_vfhe_pricing.py`, `[Modeled]`) | Result |
 |---|---|---|---|
 | **1. $\mathbb{Z}_{2^{64}}$ Subrings + `2025/1767` Foldable PCS vs `p61 + B61Ext5`** ($n = 2^{20}$ table, 128-bit soundness) | Steelmanned $\mathrm{GR}(2^{64}, 24)$ subring commit $\to \mathrm{GR}(2^{64}, 144)$ challenge + $2^4$-ary WHIR + prefix-$b=9$ sumcheck (`2025/1767` char-2 bug repaired via Teichmüller twist) | **`11,683.8` `u64` muls/pos** & **`5,091.7 KiB`** (`28,522.8` & `6,595.5 KiB` on binary BaseFold; **`35,051.5` & `10,064.2 KiB`** on $\mathbb{Z}_{2^{128}}$ when closing `ct × ct` `Hole B`) vs **`181.0` `u64`-eq/pos** & **`310.4 KiB`** on `p61 + B61Ext5` | **`Riesel p61 + B61Ext5` wins by `64.6×–851.8×` in prover `u64` muls and `16.4×–32.4×` in proof size.** $\mathbb{Z}_{2^{64}}$ survives only for LWR `ct × pt` + RMFE/VOLE-ZK (no LDE PCS, no `ct × ct`). |
 | **2A. Quintic Extension over $p_{61} = 127 \cdot 2^{54} + 1$** | $\mathbb{F}_{p_{61}}[X]/(X^5 - X - 5)$ (`B61Ext5`, $|E| \approx 2^{304.94}$) | $p_{61} \equiv 4 \pmod 5 \implies \gcd(5, p_{61}-1) = \gcd(5, p_{61}^5-1) = 1$: **$x \mapsto x^5$ (and $x^3$) is a bijection on BOTH $\mathbb{F}_{p_{61}}$ and $\mathbb{F}_{p_{61}^5}$**; $X^5 - \xi$ is always reducible; **$X^5 - X - 5$** reduces via **0 non-scalar muls** (`X^5 = X + 5`) | **Optimal when keeping $p_{61}$ + degree-5/degree-3 Poseidon2**; preserves prime-degree Frobenius HVZK (`5` distinct conjugates, zero intermediate subfields) and zero-grinding `[CDHZ25]` QROM soundness. |
 | **2B. Pure-Quintic 61-Bit Primes ($p \equiv 1 \pmod 5$)** | **`p_Sol61 = 2^61 - 2^21 + 1`** (`v2 = 21`, 3-term Solinas) and **`p_R46 = 17665 · 2^46 + 1`** (`v2 = 46`, 4-term Riesel, `p ≡ 5 mod 9`) | Both admit irreducible **$X^5 - 2$** with **4-mul diagonal Frobenius**; `p_R46 = 2^60 + 2^56 + 2^54 + 2^46 + 1` additionally has **full 3-adic cyclotomic inertia** AND **invertible degree-3 $x^3$ Poseidon2 S-box** on $\mathbb{F}_p$ and $\mathbb{F}_{p^5}$! | **`p_R46` is the single cleanest all-in-one 61-bit prime** if pure binomial $X^5 - 2$ + diagonal Frobenius + 3-adic FHE inertia + $x^3$ Poseidon2 are jointly desired; `p_Sol61` is already `bp[2]` in 8-prime `HoistedB61`. |
-| **3. Epoch-Folded `Symphony` $\times$ `HoistedB61` (`Dark-GDN`, $16 \times 128 \times 128$)** | High-arity $T$-step Commit-and-Open Ajtai folding over $R_{p_{61}, \Phi_{81}} \cong \mathbb{F}_{p_{61}^{54}}$ (or $R_{p_{61}}$) + **Epoch-Wide Exact `D1b` LogUp** + 1 epoch WHIR + FS-free CP-SNARK | **$T = 64$**: **`4.087 s/step`** (`16.27×` vs `66.5 s`, seq. masks) / **`1.117 s/step`** (**`59.52×`** vs `66.5 s`, **`95.43×`** vs `106.6 s` full-succinct eager, Rayon masks), **`9.97 KiB/step`**.<br>**$T = 256$**: **`3.959 s/step`** (`16.80×`) / **`0.989 s/step`** (**`67.23×`** vs `66.5 s`, **`107.78×`** vs `106.6 s`), **`2.49 KiB/step`** (`44.1b` no-wrap margin). | **Breakthrough (`16.3×–67.2×` over `66.5 s/step`; `95.4×–107.8×` over full-succinct eager).** Approximate range proofs (`Symphony` $\Pi_{\mathrm{rg}}$ alone) **fail `Hole B`** (constructive forgery exhibited); Epoch-Wide Exact LogUp seals it with zero slack. |
+| **3. Epoch-Folded `Symphony` $\times$ `HoistedB61` (`Dark-GDN`, $16 \times 128 \times 128$)** | High-arity $T$-step Commit-and-Open Ajtai folding over $R_{p_{61}, \Phi_{81}} \cong \mathbb{F}_{p_{61}^{54}}$ (or $R_{p_{61}}$) + **Epoch-Wide Exact `D1b` LogUp** + 1 epoch WHIR + FS-free CP-SNARK | **$T = 64$**: **`4.087 s/step`** (sequential masks) / **`1.117 s/step`** (Rayon masks), **`9.97 KiB/step`**.<br>**$T = 256$**: **`3.959 s/step`** / **`0.989 s/step`**, **`2.49 KiB/step`** (`44.1b` no-wrap margin). | **Modeled only; the prover is not built.** The earlier single-server prototype it is set beside took a *reported* `66.504 s/step`. Approximate range proofs (`Symphony` $\Pi_{\mathrm{rg}}$ alone) **fail `Hole B`** (`[Mechanized]` forgery); epoch-wide exact LogUp closes it with zero slack. |
 
 ---
 
@@ -82,7 +112,7 @@ Even with every optimization granted, four structural walls defeat $\mathbb{Z}_{
 | `GR(2^128, 24) -> GR(2^128, 144)` (`Hole B` `ct × ct` Sound `u128`, `2^4`-ary WHIR) | `21,834.0` | `1,040.5` | `12,177.0` | `35,051.5` | `193.65×` | `10,064.2` | `32.43×` |
 
 > [!IMPORTANT]
-> **Verdict on Question 1**: Even after repairing `2025/1767` for characteristic $2$, deploying `2025/1760` + `2026/927` Gaussian-period subrings to shrink the commitment ring to $\mathrm{GR}(2^{64}, 24)$, applying division-free base-valued prefix folding ($b = 9$), and upgrading BaseFold to $2^4$-ary WHIR, **the Galois-ring stack remains `64.6×` slower (`193.7×` when `ct × ct` `Hole B` soundness is enforced via `u128`) and `16.4×–32.4×` larger in proof bytes than `Riesel p61 + B61Ext5`.** The sole regime where $\mathbb{Z}_{2^{64}}$ + Gaussian-period subrings wins is **non-LDE VOLE-ZK / RMFE over linear LWR (`ct × pt` only)**, where neither BaseFold encoding nor `ct × ct` integer rescaling appears.
+> **Result on Question 1** (`[Modeled]`): Even after repairing `2025/1767` for characteristic $2$, deploying `2025/1760` + `2026/927` Gaussian-period subrings to shrink the commitment ring to $\mathrm{GR}(2^{64}, 24)$, applying division-free base-valued prefix folding ($b = 9$), and upgrading BaseFold to $2^4$-ary WHIR, **the Galois-ring stack remains `64.6×` slower (`193.7×` when `ct × ct` `Hole B` soundness is enforced via `u128`) and `16.4×–32.4×` larger in proof bytes than `Riesel p61 + B61Ext5`.** The sole regime where $\mathbb{Z}_{2^{64}}$ + Gaussian-period subrings wins is **non-LDE VOLE-ZK / RMFE over linear LWR (`ct × pt` only)**, where neither BaseFold encoding nor `ct × ct` integer rescaling appears.
 
 ---
 
@@ -90,7 +120,7 @@ Even with every optimization granted, four structural walls defeat $\mathbb{Z}_{
 
 ### 2.1 The Mod-5 Dichotomy Theorem (`Spike 2A`)
 
-To clear `[CDHZ25]` multi-round QROM soundness against $Q_{\mathrm{qrom}} = 2^{64}$ quantum oracle queries without proof-of-work grinding, round-by-round error must stay below $2^{-264.5}$ (`quintic-hem.typ` §2.1). For 61-bit primes ($p \approx 2^{61}$), quartic extensions ($|\mathbb{F}_{p^4}| < 2^{244}$) fall $> 20$ bits short, whereas **quintic extensions** ($|E| = p^5 \approx 2^{304.94} \gg 2^{264.5}$) clear the QROM bar with $> 34$ bits of algebraic round slack and **zero proper intermediate subfields** (since $[E : \mathbb{F}_p] = 5$ is prime).
+To clear `[CDHZ25]` multi-round QROM soundness against $Q_{\mathrm{qrom}} = 2^{64}$ quantum oracle queries without proof-of-work grinding, round-by-round error must stay below $2^{-264.5}$ (per `[CDHZ25]`). For 61-bit primes ($p \approx 2^{61}$), quartic extensions ($|\mathbb{F}_{p^4}| < 2^{244}$) fall $> 20$ bits short, whereas **quintic extensions** ($|E| = p^5 \approx 2^{304.94} \gg 2^{264.5}$) clear the QROM bar with $> 34$ bits of algebraic round slack and **zero proper intermediate subfields** (since $[E : \mathbb{F}_p] = 5$ is prime).
 
 However, a classic Fermat identity creates a hard dichotomy between **pure binomial irreducibility** ($X^5 - \xi$) and **degree-5 Poseidon2 S-box invertibility** ($x \mapsto x^5$):
 
@@ -120,7 +150,7 @@ $$r_0 = t_0 + 5 t_5, \quad r_1 = t_1 + t_5 + 5 t_6, \quad r_2 = t_2 + t_6 + 5 t_
 Multiplying by $5 = 4 + 1$ is one left-shift-by-2 plus one add (`(x << 2) + x`), costing **0 hardware `mul` instructions** and just 4 extra `u64` additions relative to $X^5 - 3$. Meanwhile:
 - **Frobenius $\sigma(u) = u^{p_{61}}$**: Linear over $\mathbb{F}_{p_{61}}$ with precomputed $5 \times 5$ matrix $M_\sigma$ (`col 0 = (1,0,0,0,0)`), executing in **5 lazy `u128` 4-term dot products** (`5` `red128` folds vs `4` for diagonal Frobenius—only evaluated on OOD/HVZK verifier steps, never inside the $O(n)$ sumcheck inner loop!).
 - **Itoh–Tsujii Inversion**: $u^{-1} = N(u)^{-1} \cdot \prod_{i=1}^4 \sigma^i(u)$ where $N(u) \in \mathbb{F}_{p_{61}}^\times$ costs `4` Frobenius maps + `4` `Ext5` products + `1` base-field inversion.
-- **HVZK Frobenius CRT Blinding (`quintic-hem.typ` Lemmas 3.1–3.4)**: Holds verbatim because $[B61\text{Ext}5 : \mathbb{F}_{p_{61}}] = 5$ is prime, so every $z \in B61\text{Ext}5 \setminus \mathbb{F}_{p_{61}}$ has 5 distinct conjugates $\{\sigma^i(z)\}_{i=0}^4$ (`Spike 2A`).
+- **HVZK Frobenius CRT Blinding** (the CRT-blinding lemmas of our earlier quintic-extension write-up, not in this repository): Holds verbatim because $[B61\text{Ext}5 : \mathbb{F}_{p_{61}}] = 5$ is prime, so every $z \in B61\text{Ext}5 \setminus \mathbb{F}_{p_{61}}$ has 5 distinct conjugates $\{\sigma^i(z)\}_{i=0}^4$ (`Spike 2A`).
 
 ### 2.3 Head-to-Head Against 61-Bit Pure-Quintic Primes ($p \equiv 1 \pmod 5$)
 
@@ -136,8 +166,8 @@ Multiplying by $5 = 4 + 1$ is one left-shift-by-2 plus one add (`(x << 2) + x`),
 | **`p_Crandall_inert3` (2-Fold Crandall)** | $2^{61} - 4,636,671$ ($\delta < 2^{23} < 2^{27}$) | `14` | `5` (**Yes**, $\Phi_{3^k}$ inert) | **$X^5 - 2$ (pure binomial)** | **`4` base muls (diagonal)** | **$x^3$ (2 muls)** |
 
 > [!TIP]
-> **Two Immediate Upgrades Discovered**:
-> 1. In the deployed 8-prime `HoistedB61` RNS basis, `qp[0] = 2^61 - 376,831` and `bp[2] = 2^61 - 2^21 + 1` **already satisfy $p \equiv 1 \pmod 5$**! Upgrading `WhirPcs61` from cubic `Ext3` (`~183` bits, insufficient for 128-bit `[CDHZ25]` QROM without grinding) to pure-quintic **`Fp5 = GF(qp[0])[X]/(X^5 - 3)`** (`~305` bits) is a drop-in 30-line change with diagonal 4-mul Frobenius.
+> **Two upgrades for the prover to build**:
+> 1. In the deployed 8-prime `HoistedB61` RNS basis, `qp[0] = 2^61 - 376,831` and `bp[2] = 2^61 - 2^21 + 1` **already satisfy $p \equiv 1 \pmod 5$**! Upgrading `WhirPcs61` from cubic `Ext3` (`~183` bits, insufficient for 128-bit `[CDHZ25]` QROM without grinding) to pure-quintic **`Fp5 = GF(qp[0])[X]/(X^5 - 3)`** (`~305` bits) is the extension field the prover should use for that prime, with diagonal 4-mul Frobenius.
 > 2. For greenfield single-prime / 3-adic-inert designs, **`p_R46_inert3 = 2^60 + 2^56 + 2^54 + 2^46 + 1`** achieves *simultaneously*: 46-bit 2-adicity, 4-term shift-add reduction, pure-quintic $X^5 - 2$ irreducibility, 4-mul diagonal Frobenius, full 3-adic cyclotomic inertia ($p \equiv 5 \pmod 9$), and a **degree-3 $x^3$ Poseidon2 S-box** across both $\mathbb{F}_p$ and $\mathbb{F}_{p^5}$! Meanwhile, keeping **`p61 = 2^61 - 2^54 + 1`** with trinomial **`X^5 - X - 5`** pays zero extra `Ext5` multiplication cost and supports both $x^3$ and $x^5$ S-boxes.
 
 ---
@@ -162,7 +192,7 @@ Binyi Chen's **Symphony** ([`2025/1905`], §§3–6) eliminates recursive verifi
 
 ### 3.2 Two Theorems Closing the `p61` + `HoistedB61` Soundness Seams
 
-Porting `Symphony` onto native 61-bit Riesel/Crandall primes (`p61`) and `HoistedRescaleCert` exposes two subtle traps—both closed constructively and verified in `Spikes 3A & 3B`:
+Porting `Symphony` onto native 61-bit Riesel/Crandall primes (`p61`) and the earlier prototype's hoisted rescale certificate (`HoistedRescaleCert`) exposes two traps, both closed constructively and checked in `Spikes 3A & 3B`:
 
 #### Seam A: Full Splitting of $X^{64} + 1 \bmod p_{61}$ vs `[LS18]` Invertible Differences
 
@@ -170,7 +200,7 @@ Porting `Symphony` onto native 61-bit Riesel/Crandall primes (`p61`) and `Hoiste
 
 We have two clean ways around this:
 1. **Signed-Monomial Challenge Repetition over $R_{p_{61}} = \mathbb{Z}_{p_{61}}[X]/(X^{64}+1)$**: Every root $\zeta$ of $X^{64}+1 \equiv 0 \pmod{p_{61}}$ has order $128$, so for $S_{\mathrm{mon}} = \{0\} \cup \{\pm X^j : 0 \le j < 64\}$ ($|S_{\mathrm{mon}}| = 129$, $\|S_{\mathrm{mon}}\|_{\mathrm{op}} = 1$), every distinct difference $\pm X^a \mp X^b$ is **unconditionally invertible** in $R_{p_{61}}$, and $A f^{(\ell)}$ enjoys fast radix-2 NTTs (folding $T \to 20$ vectors with $c_{\mathrm{rep}} = 20$ challenges, or $T \to 10$ over $X^{8192}+1$).
-2. **Exact 1-Shot Field Folding over Inert 3-Power Cyclotomic $\Phi_{81}(X) = X^{54} + X^{27} + 1$ (`Theorem 3.1`, Verified Exhaustively in `Spike 3A`)**:
+2. **Exact 1-Shot Field Folding over Inert 3-Power Cyclotomic $\Phi_{81}(X) = X^{54} + X^{27} + 1$ (`Theorem 3.1`; irreducibility `[Simulated]` in `Spike 3A`, the lookup `[Mechanized]` `phi81_monomial_constant_term_lookup`)**:
    Because $p_{61} \equiv 2 \pmod 9$ (and `p_R46` $\equiv 5 \pmod 9$, `qp[2]` $\equiv 2 \pmod 9$), $\Phi_{81}(X) = X^{54} + X^{27} + 1$ is **irreducible** over $\mathbb{F}_{p_{61}}$, making $R_{p_{61}, \Phi_{81}} \cong \mathbb{F}_{p_{61}^{54}}$ **a field**! Every nonzero difference $s_1 - s_2 \in S - S \setminus \{0\}$ is a unit with **zero norm restriction** ($S = \{-3,\dots,3\}^{54}$ gives $|S| = 7^{54} \approx 2^{151.6}$ in 1 shot!). Moreover, we prove the exact 3-power port of `LatticeFold+` / `Symphony` Lemma 2.1:
 
 **Theorem 3.1 (Exact Monomial Table Lookup over $\Phi_{3^{k+1}}$).** *Let $m = 3^k$ ($m = 27, d_R = 2m = 54$ for $\Phi_{81}$), $\mathcal{M} = \{0, 1, X, \dots, X^{2m-1}\} \subset R_{q, \Phi_{3^{k+1}}}$ (characterized without change by `Symphony` Lemma A.1: $\mathrm{ev}_b(\beta)^2 = \mathrm{ev}_b(\beta^2)$ over $K[X]$), and define:*
@@ -182,30 +212,32 @@ $$t_\Phi(X) := -\sum_{i=1}^{m-1} i \cdot X^{2m - i} \in \mathbb{Z}_q[X] / (X^{2m
 
 #### Seam B: Odd-$Q$ Symmetric Cancellation & Why Approximate $\Pi_{\mathrm{rg}}$ Alone Breaks `Hole B` (`Spike 3B`)
 
-First, because the RNS ciphertext modulus $Q = q_0 q_1 q_2$ is **odd**, $Q - 1 = 2 \lfloor Q/2 \rfloor$ is even, so the Euclidean remainder interval $s_j \in [0, Q - 1]$ is symmetric around $\lfloor Q/2 \rfloor$: setting $\tilde{s}_j := s_j - \lfloor Q/2 \rfloor \in [-\lfloor Q/2 \rfloor, +\lfloor Q/2 \rfloor]$ cancels $+\lfloor Q/2 \rfloor \sum_{j<N} X^j$ from both sides of `BfvHoistedRescale.lean`'s `HoistedRescaleCert`:
+First, because the RNS ciphertext modulus $Q = q_0 q_1 q_2$ is **odd**, $Q - 1 = 2 \lfloor Q/2 \rfloor$ is even, so the Euclidean remainder interval $s_j \in [0, Q - 1]$ is symmetric around $\lfloor Q/2 \rfloor$: setting $\tilde{s}_j := s_j - \lfloor Q/2 \rfloor \in [-\lfloor Q/2 \rfloor, +\lfloor Q/2 \rfloor]$ cancels $+\lfloor Q/2 \rfloor \sum_{j<N} X^j$ from both sides of the hoisted rescale certificate:
 $$t \cdot P_{\mathrm{sum}}^{(\ell)}(X) = Q \cdot y^{(\ell)}(X) + \tilde{s}^{(\ell)}(X) + t \cdot (X^N + 1) \cdot K_{\mathrm{quot}}^{(\ell)}(X), \qquad \|\tilde{s}^{(\ell)}\|_\infty \le \lfloor Q/2 \rfloor.$$
 
 > [!WARNING]
-> **Critical Soundness Catch (`Falsifier E-ApproxSlack` in `Spike 3B`)**:
+> **Soundness catch (`Falsifier E-ApproxSlack` in `Spike 3B`; `[Mechanized]` `symphony_approx_slack_forgery`)**:
 > `Symphony`'s random-projection range proof $\Pi_{\mathrm{rg}}$ (`2025/1905` Theorem 3.1) is **approximate**: for honest base-$2^w$ digits $|d_m| < 2^w$, extraction only guarantees $\|F_{i,j}\|_2 \le B' = \frac{16}{\sqrt{30}} B_{d_R, k_g} \approx 27.7 \sqrt{\ell_h} \cdot 2^{w-1} \gg 2^w$. If $\Pi_{\mathrm{rg}}$ alone guards the digits of $\tilde{s}^{(\ell)}$, a cheating prover can forge $y_{\mathrm{forge}} = y_{\mathrm{true}} - 1$ and $\tilde{s}_{\mathrm{forge}} = \tilde{s}_{\mathrm{true}} + Q$ by absorbing $+Q$ into slack digits $|d'_m| \le B'$ (`Spike 3B` constructively exhibits this forgery passing approximate-only verification!).
 >
 > **Exact Closure (Epoch-Wide Aggregated Multiplicity `D1b` LogUp + Ajtai Folding)**:
 > Every step $\ell \in [1, T]$ decomposes inputs and $\tilde{s}^{(\ell)} + \lfloor Q/2 \rfloor$ via zero-slack **`Exact-Garner-15`** (`w = 20`-bit digits in $[0, 2^{20})$) and accumulates all digit occurrences across the entire $T$-step epoch into **one shared multiplicity table `mult_epoch[0 .. 2^20)`** (`2^20` entries independent of $T$!). The LogUp rational sumcheck $\sum_{\ell, j} \frac{1}{\alpha - d_{\ell, j}} = \sum_{v < 2^{20}} \frac{\mathrm{mult}_{\mathrm{epoch}}[v]}{\alpha - v}$ batches directly into `Symphony`'s shared `B61Ext5` sumcheck, enforcing **exact** $0 \le s_j < Q$ on every step $\ell \in [1, T]$ while `Symphony` folds all $T$ witnesses into **one** epoch-end `WhirPcs61` opening!
 
-### 3.3 Epoch-Folded `Dark-GDN` Protocol & Concrete Speedup Over `66.5 s/step`
+### 3.3 Epoch-Folded `Dark-GDN` Protocol and Its Cost Model `[Modeled]`
 
-#### Anatomy of the `66.504 s/step` Baseline (`dark_gdn_continual.rs`, Apple M2 Max, 8 Rayon Threads)
+#### Where the Earlier Prototype's `66.504 s/step` Went (`dark_gdn_continual`, Apple M2 Max, 8 Rayon Threads, *reported*)
+
+This is our own earlier single-server prototype (threshold BFV, per-step state proofs). Its run is not archived and is not in this repository, so the phase times are *reported*; they are what the model below starts from.
 
 On the full `Qwen3.5-0.8B` fast-weight geometry (`16` heads $\times 128 \times 128 = 262,144$ weights in `32` `B61` $N = 8192$ ciphertexts), one steady-state adaptation step (`Adapt Ep1`, $\tau = 1$ with depth-1 refresh) takes **`66,504.11 ms`**:
 
-| Baseline Phase (`Adapt Ep1`, $\tau = 1$) | Measured ms | Root Bottleneck Identified in Source | Epoch-Folded Resolution ($T \in \{64, 256\}$) |
+| Prototype Phase (`Adapt Ep1`, $\tau = 1$) | Reported ms | Root Bottleneck Identified in Source | Epoch-Folded Resolution ($T \in \{64, 256\}$) |
 |---|---:|---|---|
 | 1. `refresh_depth1_state_if_needed` | `28,696.89` (`43.2%`) | Runs after *every* $\tau=1$ step: `32` `e2s_ct3` crossings (`96` eager `SuccinctPcs` LDE+Merkle proofs!) + `32` `s2e` + RNS precompute | Division-free Neumann WY identity `(I + L)^{-1} (V - K S_0^T)` keeps `S_0` at **depth 1 across the entire $T$-step epoch**: refresh runs **once per $T$ steps**, and its `96` `R_PD` proofs fold into the epoch! |
 | 2. `spdz_wy_cross_ms` | `29,894.17` (`45.0%`) | Scales linearly even at $\tau = 2$ (`64.33 s`) because `32 τ` `e2s_ct3` reads run **`96 τ` eager `SuccinctPcs` LDE+Merkle proofs** (`~26.40 s/step`) + `240` single-threaded RLWE mask encryptions (`~3.49 s/step`) | Replace per-step `96` `SuccinctPcs` LDE openings of $R_{\mathrm{PD}}$ with **streaming Ajtai commit + Symphony folding** (`~0.18 s`), leaving only raw RNS-NTT crossing (`3.49 s` seq. / `0.52 s` 16-head Rayon)! |
 | 3. `whir_prove_ms` + `whir_vfy_ms` | `6,842.69` (`10.3%`) | Full 32-ciphertext `WhirPcs61 + MonolithicC4 LogUp` state opening emitted **every step** (`478.1 KiB/step`) | Emitted **once per $T$-step epoch** alongside the single folded witness `WhirPcs61` + FS-free CP-SNARK $\pi_{\mathrm{cp}}$ (`~8.79 s / T`)! |
 | 4. `read_prove` + `adapt_prove` + `cert_vfy` | `1,070.36` (`1.6%`) | Un-succinct `HoistedWitness` (`+40.12 s/step` if eager succinct `prove_hoisted_whir` is enabled across all 16 heads -> **`106.62 s/step`**!) | `decay` (`16` heads) and hoisted rank-$T$ `delta` BEHZ rescale/relin (`16` heads) run **once per epoch** (`0.62 s / T`); per-step work is pure RNS-NTT read/outer accumulate (`0.14 s`) + streaming Ajtai/sumcheck (`0.28 s`)! |
 
-#### Concrete Pricing Table Across Epoch Sizes $T \in \{1, 64, 256\}$ (`Spike 3C`)
+#### Cost Model Across Epoch Sizes $T \in \{1, 64, 256\}$ (`Spike 3C`, `[Modeled]`)
 
 ```mermaid
 flowchart LR
@@ -221,17 +253,19 @@ flowchart LR
     Stream --> EpochEnd
 ```
 
-| Configuration | Epoch $T$ | Worst $\|f^*\|_\infty$ | Spare Bits Below $p_{61}/2$ | $\log_2 \beta_{\mathrm{SIS}}$ ($\kappa=14$, $>128$b PQ) | WY-Only (`s/step`) | **Symphony (Seq. Mask `s/step`)** | **Symphony + 16-Head Rayon (`s/step`)** | **Speedup vs `66.5 s` (`Seq` / `Rayon`)** | **Speedup vs `106.6 s` Full-Succinct** | Amortized Proof (`KiB/step`) |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Baseline `dark_gdn_continual` (eager state WHIR, un-succinct compute) | `1` | — | — | — | `66.504` | — | — | `1.00×` | — | `478.13` |
-| Eager Full-Succinct (`+ 16`-head `HoistedWhir`) | `1` | — | — | — | `106.624` | — | — | — | `1.00×` | `7,319.80` |
-| **Epoch-Folded `Symphony × HoistedB61`** | **`1`** | `240` | `52.08 b` | `27.64 b` | `66.660` | **`15.173`** | **`12.203`** | **`4.38×` / `5.45×`** | **`8.74×`** | `638.00` |
-| **Epoch-Folded `Symphony × HoistedB61`** | **`64`** | `15,360` | `46.08 b` | `33.64 b` | `31.067` | **`4.087`** | **`1.117`** | **`16.27×` / `59.52×`** | **`95.43×`** | **`9.97`** |
-| **Epoch-Folded `Symphony × HoistedB61`** | **`256`** | `61,440` | `44.08 b` | `35.64 b` | `30.647` | **`3.959`** | **`0.989`** | **`16.80×` / `67.23×`** | **`107.78×`** | **`2.49`** |
+| Configuration (`[Modeled]` unless marked) | Epoch $T$ | Worst $\|f^*\|_\infty$ | Spare Bits Below $p_{61}/2$ | $\log_2 \beta_{\mathrm{SIS}}$ ($\kappa=14$, $>128$b PQ) | WY-Only (`s/step`) | **Symphony (Seq. Mask `s/step`)** | **Symphony + 16-Head Rayon (`s/step`)** | Amortized Proof (`KiB/step`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Earlier prototype `dark_gdn_continual` (eager state WHIR, un-succinct compute), *reported* | `1` | — | — | — | `66.504` | — | — | `478.13` |
+| Eager Full-Succinct (`+ 16`-head `HoistedWhir`) | `1` | — | — | — | `106.624` | — | — | `7,319.80` |
+| **Epoch-Folded `Symphony × HoistedB61`** | **`1`** | `240` | `52.08 b` | `27.64 b` | `66.660` | **`15.173`** | **`12.203`** | `638.00` |
+| **Epoch-Folded `Symphony × HoistedB61`** | **`64`** | `15,360` | `46.08 b` | `33.64 b` | `31.067` | **`4.087`** | **`1.117`** | **`9.97`** |
+| **Epoch-Folded `Symphony × HoistedB61`** | **`256`** | `61,440` | `44.08 b` | `35.64 b` | `30.647` | **`3.959`** | **`0.989`** | **`2.49`** |
 
 > [!NOTE]
-> **Why WY Chunking Alone Plateaus at `~30.6 s/step` While `Symphony × HoistedB61` Reaches `0.99–1.12 s/step`**:
-> Observe the `WY-Only` column: amortizing depth-1 state refresh (`28.70 s`) and terminal state `WHIR` (`6.84 s`) across $T = 64..256$ steps only achieves a `2.17×` speedup (`66.5 s -> 30.6 s/step`) because `spdz_wy_cross_ms` (`29.89 s/step`) runs `96` eager Reed–Solomon `SuccinctPcs` proofs per step inside `e2s_ct3`. Folding those `96` per-step $R_{\mathrm{PD}}$ proofs and all `HoistedB61` rescale witnesses via `Symphony` + Epoch-Wide Exact LogUp eliminates **every** per-step LDE/Merkle tree, unlocking **`16.3×–16.8×`** immediately and **`59.5×–67.2×`** (`0.99–1.12 s/step`, sub-second at $T = 256$!) once the embarrassingly parallel 16-head RLWE mask encryptions run under `rayon`—while upgrading compute soundness from custodian-checked witnesses to **full public succinct ZK** (`95.4×–107.8×` faster than eager full-succinct proving) at **`2.49–9.97 KiB/step`**.
+> **Why WY chunking alone plateaus near `30.6 s/step` in the model while `Symphony × HoistedB61` reaches `0.99–1.12 s/step`**:
+> In the `WY-Only` column, amortizing the depth-1 state refresh (`28.70 s` reported in the prototype) and the terminal state `WHIR` (`6.84 s`) across $T = 64..256$ steps leaves `~30.6 s/step`, because `spdz_wy_cross_ms` (`29.89 s/step`) runs `96` eager Reed–Solomon `SuccinctPcs` proofs per step inside `e2s_ct3`. Folding those `96` per-step $R_{\mathrm{PD}}$ proofs and all `HoistedB61` rescale witnesses via `Symphony` + epoch-wide exact LogUp removes every per-step LDE/Merkle tree in the model (`~4.0 s/step` with sequential masks, `0.99–1.12 s/step` once the 16 independent per-head RLWE mask encryptions run under `rayon`), while moving compute soundness from custodian-checked witnesses to public succinct ZK at `2.49–9.97 KiB/step`. These are model outputs from the prototype's reported phase times; the built prover's figures replace them.
+>
+> The prototype's per-step crossing floor (`32` full-ring decryptions, `240` mask encryptions) is what the TM-HSS crossing removes; the joint model is in [`crosspollinated-dark-matrix-hss-vfhe.md`](./crosspollinated-dark-matrix-hss-vfhe.md) §3.
 
 ---
 
