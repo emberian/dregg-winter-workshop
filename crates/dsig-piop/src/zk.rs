@@ -561,7 +561,10 @@ impl Cells<'_> {
     fn at(&self, i: usize) -> Ext5 {
         match self {
             Cells::Base { vals, .. } => Ext5::from_base(vals.get(i).copied().unwrap_or(Fp::ZERO)),
-            Cells::Limbs { stack, starts, .. } => Ext5(starts.map(|s| stack[s + i])),
+            Cells::Limbs { stack, starts, len } => {
+                debug_assert!(i < *len, "a limb read past its block would read the next block");
+                Ext5(starts.map(|s| stack[s + i]))
+            }
             Cells::Owned(v) => v[i],
         }
     }
@@ -1503,6 +1506,7 @@ mod tests {
     fn tooth_a_tampered_block_is_caught_by_its_batched_claims() {
         let desc = common::load(common::KRIPKE_BOX_CBOR, common::KRIPKE_BOX_PIN);
         let w = common::box_witness(&desc, &common::BOX_EDGES, &[0, 4, 9]);
+        // The block count does not depend on the Libra slots (one block either way).
         let blocks = BatchLayout::for_descriptor(&desc, 1).0.blocks.len();
         assert!(blocks >= 3, "several committed columns and the Libra block");
         let run = |tamper: Option<usize>, drop: Option<usize>| {
