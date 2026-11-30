@@ -40,7 +40,7 @@ Signing and verification measurements reported in [Cut-the-Hash](paper/cut-the-h
 
 ### Threshold signing: keep only the secret hashes in MPC
 
-Cut-the-Hash evaluates four secret oracle families under MPC, checks the custodians' contributions, opens the boundary digests, and computes the public tree above them in the clear. Each Winternitz chain takes at most 15 sequential secret hashes for SLH-DSA (radix 16) and three for Jorts, Baggy and Corduroy (radix 4), independent of tree height.
+Cut-the-Hash evaluates four secret oracle families under MPC, checks the custodians' contributions, opens the boundary digests, and computes the public tree above them in the clear. Each Winternitz chain's sequential secret depth is one PRF plus at most w − 1 chain steps: 16 hashes for SLH-DSA (radix 16) and four for Jorts, Baggy and Corduroy (radix 4), independent of tree height.
 
 For **SLH-DSA (FIPS 205)**, the public assembler uses the standard wire format. Lean proves byte identity for the replicated-sharing oracle model on matched key and randomness. Rust supplies bitsliced 2-of-3 Keccak and per-custodian honest-majority CNF parties. In `IsolatedCnfParty`, custodians compute the shared mask product before drawing the public coin, then open a masked sum and a blinded check value. The SPDZ cluster also implements the SLH-DSA oracles. Authenticated arithmetic over Goldilocks serves the Poseidon2 paths. Per-party protocols share a `no_std` `WireTransport` interface. A local ceremony that loads several custodian files runs within one host's trust boundary.
 
@@ -49,7 +49,7 @@ For **SLH-DSA (FIPS 205)**, the public assembler uses the standard wire format. 
 | **Baggy** | Stateless signing; cached public upper layers, pruned PORS+FP few-time tree | At most 71,654 B |
 | **Jorts** / **JortsPoseidon2** | Stateful, one online round after preprocessing; Poseidon2 variant feeds Hem | 4,328–4,776 B |
 | **Corduroy** | Stateless Poseidon2 hypertree for public aggregation | 76,896 B |
-| **FrontierSumFts** (`fts-compact-1122`) | Single-use live votes; SIMD batch verification | 1,122 B; 1,194 B as a vote with its 72-byte header |
+| **FrontierSumFts** (`fts-compact-1122`) | Single-use live votes; SIMD batch verification | 1,122 B; 1,194 B as a `RotatedEpochVote` (8-byte epoch, 32-byte digest, 32-byte next root), before transport framing |
 
 ### Quorum switching: share a key without reusing a leaf
 
