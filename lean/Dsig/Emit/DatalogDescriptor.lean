@@ -267,6 +267,8 @@ structure SAtom where
   rel : String
   args : List STerm
   line : Nat
+  /-- Written `!rel(...)`. -/
+  neg : Bool := false
   deriving Repr
 
 structure Decl where
@@ -277,8 +279,8 @@ structure Decl where
 structure Surface where
   decls : Array Decl := #[]
   rules : Array (SAtom × List SAtom) := #[]
-  logRows : Option Nat := none
-  logRange : Option Nat := none
+  /-- The `.circuit key value …` pairs. -/
+  circuit : Option (List (String × Nat)) := none
   deriving Repr
 
 abbrev Toks := List (Tok × Nat)
@@ -307,13 +309,22 @@ private def parseTerm : Toks → Except String (STerm × Toks)
   | (.ident s, _) :: rest => pure (.name s, rest)
   | ts => throw s!"line {lineOf ts}: expected a number, variable or _"
 
-private def parseAtom : Toks → Except String (SAtom × Toks)
-  | (.bang, l) :: _ => throw s!"line {l}: negation is not supported by the positive datalog certificate"
-  | (.ident r, l) :: (.lparen, _) :: (.rparen, _) :: rest => pure (⟨r, [], l⟩, rest)
+private def parsePlainAtom : Toks → Except String (SAtom × Toks)
+  | (.ident r, l) :: (.lparen, _) :: (.rparen, _) :: rest => pure (⟨r, [], l, false⟩, rest)
   | (.ident r, l) :: (.lparen, _) :: rest => do
     let (args, rest) ← sepBy parseTerm .rparen 4096 rest []
-    pure (⟨r, args, l⟩, rest)
+    pure (⟨r, args, l, false⟩, rest)
   | ts => throw s!"line {lineOf ts}: expected an atom `rel(...)`"
+
+private def parseAtom : Toks → Except String (SAtom × Toks)
+  | (.bang, _) :: rest => do
+    let (a, rest) ← parsePlainAtom rest
+    pure ({ a with neg := true }, rest)
+  | ts => parsePlainAtom ts
+
+private def parseCircuitPairs : Nat → Toks → List (String × Nat) → List (String × Nat) × Toks
+  | fuel + 1, (.ident k, _) :: (.num v, _) :: rest, acc => parseCircuitPairs fuel rest (acc ++ [(k, v)])
+  | _, ts, acc => (acc, ts)
 
 private def parseParam : Toks → Except String (String × Toks)
   | (.ident n, _) :: (.colon, _) :: (.ident "number", _) :: rest => pure (n, rest)
@@ -331,14 +342,15 @@ private def parseItems : Nat → Toks → Surface → Except String Surface
     unless allUniqueStrings ps do throw s!"line {l}: {name} repeats a parameter name"
     parseItems fuel rest { s with decls := s.decls.push ⟨name, ps.length⟩ }
   | fuel + 1, (.directive "circuit", l) :: rest, s => do
-    match rest with
-    | (.ident "log_rows", _) :: (.num a, _) :: (.ident "log_range", _) :: (.num b, _) :: rest =>
-      if s.logRows.isSome then throw s!"line {l}: .circuit given twice"
-      parseItems fuel rest { s with logRows := some a, logRange := some b }
-    | _ => throw s!"line {l}: expected `.circuit log_rows <n> log_range <n>`"
+    if s.circuit.isSome then throw s!"line {l}: .circuit given twice"
+    let (pairs, rest) := parseCircuitPairs (rest.length + 1) rest []
+    if pairs.isEmpty then throw s!"line {l}: expected `.circuit <key> <n> …`"
+    unless allUniqueStrings (pairs.map (·.1)) do throw s!"line {l}: .circuit repeats a key"
+    parseItems fuel rest { s with circuit := some pairs }
   | _, (.directive d, l) :: _, _ => throw s!"line {l}: unsupported directive .{d}"
   | fuel + 1, ts, s => do
     let (head, rest) ← parseAtom ts
+    if head.neg then throw s!"line {head.line}: a head cannot be negated"
     match rest with
     | (.period, _) :: rest => parseItems fuel rest { s with rules := s.rules.push (head, []) }
     | (.turnstile, _) :: rest =>
@@ -347,7 +359,7 @@ private def parseItems : Nat → Toks → Surface → Except String Surface
     | _ => throw s!"line {head.line}: expected `.` or `:-` after the head"
 
 /-- Number a rule's variables by first occurrence, body first; `_` gets a fresh number. -/
-private def numberTerms (names : List String) : List STerm → List String × List Term
+def numberTerms (names : List String) : List STerm → List String × List Term
   | [] => (names, [])
   | .num n :: ts => let (ns, rest) := numberTerms names ts; (ns, .const n :: rest)
   | .wild :: ts =>
@@ -362,7 +374,7 @@ private def numberTerms (names : List String) : List STerm → List String × Li
       let (ns, rest) := numberTerms (names ++ [x]) ts
       (ns, .var v :: rest)
 
-private def resolveAtom (decls : Array Decl) (names : List String) (a : SAtom) :
+def resolveAtom (decls : Array Decl) (names : List String) (a : SAtom) :
     Except String (List String × Atom) := do
   let some i := decls.findIdx? (·.name == a.rel) | throw s!"line {a.line}: undeclared relation {a.rel}"
   unless decls[i]!.arity == a.args.length do
@@ -378,6 +390,8 @@ private def resolveRule (decls : Array Decl) (head : SAtom) (body : List SAtom) 
   let mut names : List String := []
   let mut atoms : List Atom := []
   for a in body do
+    if a.neg then
+      throw s!"line {a.line}: negation needs the stratified certificate (`dsig-emit stratified`)"
     let (ns, atom) ← resolveAtom decls names a
     names := ns
     atoms := atoms ++ [atom]
@@ -394,11 +408,26 @@ structure DatalogSpec where
   relations : List (String × Nat)
   deriving Repr
 
-def parseDatalog (text : String) : Except String DatalogSpec := do
+/-- Tokens, declarations, rules and `.circuit` pairs of a `.dl` file. -/
+def parseSurface (text : String) : Except String Surface := do
   let toks ← tokenize text.toList
   let s ← parseItems (toks.size + 1) toks.toList {}
   if s.decls.isEmpty then throw "no .decl"
-  let (some logRows, some logRange) := (s.logRows, s.logRange) | throw "missing .circuit"
+  pure s
+
+/-- The value of `.circuit` key `k`, refusing keys outside `keys`. -/
+def circuitKey (s : Surface) (keys : List String) (k : String) : Except String Nat := do
+  let some pairs := s.circuit | throw "missing .circuit"
+  for (k', _) in pairs do
+    unless keys.contains k' do throw s!".circuit: unknown key {k'}"
+  match pairs.find? (·.1 == k) with
+  | some (_, v) => pure v
+  | none => throw s!".circuit: missing {k}"
+
+def parseDatalog (text : String) : Except String DatalogSpec := do
+  let s ← parseSurface text
+  let logRows ← circuitKey s ["log_rows", "log_range"] "log_rows"
+  let logRange ← circuitKey s ["log_rows", "log_range"] "log_range"
   let mut rules : List Rule := []
   let mut vars := 0
   for (h, b) in s.rules do
