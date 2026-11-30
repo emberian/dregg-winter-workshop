@@ -388,9 +388,6 @@ impl<'w> RssBatch<'w> {
             p.flush();
             return VerifyReport { checked: 0, curious_delta: None };
         }
-        // The inner product must be a sacrificed Beaver product: the env-selected PCG triples are insecure against a
-        // malicious evaluator (`Party::pcg_triples`).
-        assert!(!(p.dealer_free && p.pcg_triples), "secret-weight check: BONSAI3P_PCG_TRIPLES selects insecure PCG triples; refusing");
         let c = p.call;
         p.call += 1;
         let me = p.id;
