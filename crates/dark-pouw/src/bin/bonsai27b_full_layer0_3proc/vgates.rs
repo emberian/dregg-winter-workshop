@@ -42,7 +42,7 @@
 //!
 //! Splines still run under two dealers. Each run evaluates bucket `b` or `b + 1` of the input (depending on its own
 //! mask), so `|y_1 - y_2|` is range-checked against the table's adjacent-bucket discrepancy `dmax`
-//! ([`adjacent_discrepancy`]). A corrupt dealer moves a spline output by about `3 dmax` at most. **This dual check
+//! ([`adjacent_discrepancy`]). A corrupt dealer moves a spline output by at most the proven tolerance interval: with `k = ceil(log2(2 dmax + 1))`, `range_check(delta + dmax, k)` accepts only `delta in [-dmax - 2^(k-1) - 1, 2^(k+1) - dmax - 1)`, i.e. up to about `2 dmax` below and `7 dmax` above (the earlier "about `3 dmax`" was not what the check proves). **This dual check
 //! still has a boundary leak**: whether a corrupt dealer's shifted output passes the tolerance depends on which bucket
 //! each run evaluated, i.e. on the input against each mask, so the spline's abort can depend on the data. Not closed.
 //!

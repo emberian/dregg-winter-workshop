@@ -365,9 +365,9 @@ pub fn run_block(p: &mut Party, plan: &Plan, x0: &Au, t: usize, trace: bool, mut
     //   w = dlt 2^20 + 4092 2^20 - 1, honest dlt in (-4092, 4) gives w in [0, 2^32) and passes, and anything the check
     //   accepts has w >= -2^32 (range_check_sound), i.e. dlt > -8188. Completeness: every gate is > -64 (its spline's
     //   output range), so honest sums stay above -4092 for t <= 64 tokens; longer prompts abort here.
-    // - Upper side, not checked here: it follows from the verified gate splines. Each gate is within 3 dmax_g of a
+    // - Upper side, not checked here: it follows from the verified gate splines. Each gate is within 7 dmax_g (the spline tolerance interval) of a
     //   table value of -exp(A) softplus(.) < 0, plus at most 2^-19 from its two truncations, so
-    //   dlt < (t - 1) (3 dmax_g + 2^-19) < 4 for any t below 10^4 (dmax_g <= 1.6e-4).
+    //   dlt < (t - 1) (7 dmax_g + 2^-19) < 4 for any t below about 3500 (dmax_g <= 1.6e-4).
     // An out-of-window decay sum therefore aborts instead of wrapping to a wrong bucket.
     if p.checks.range {
         let w = p.add_const(&dlt, (4092u64 << 20) - 1);
