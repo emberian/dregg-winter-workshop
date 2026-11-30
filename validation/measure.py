@@ -95,9 +95,16 @@ def busy_fraction_by_core(window=5.0):
     return {c: (b[c][0] - a[c][0]) / max(1, b[c][1] - a[c][1]) for c in b}
 
 
+def foreign_mean_limit(n):
+    """Foreign CPU allowed on an n-core measurement set, in cores (mean over a capture, and the set's total busy load
+    before one): a fixed floor plus 2% of each core for the background noise spread thinly over every core."""
+    return 0.10 + 0.02 * n
+
+
 def choose_cpus(spec):
-    """`auto` takes every allowed core that is at least AUTO_IDLE_MIN idle over 5 s, keeps the busiest of those outside
-    for the driver, and caps the set at 22; it exits with status 75 (temporary failure) if fewer than 8 qualify.
+    """`auto` adds allowed cores from the quietest up (by busy fraction over 5 s, each at least AUTO_IDLE_MIN idle)
+    while the set's total busy load stays within foreign_mean_limit of its size, keeps at least one allowed core
+    outside for the driver, and caps the set at 22; it exits with status 75 (temporary failure) below 6 cores.
     `auto:N` takes the N least busy allowed cores. Anything else is an explicit core list."""
     if not spec.startswith("auto"):
         return parse_cpus(spec)
@@ -105,10 +112,13 @@ def choose_cpus(spec):
     frac = busy_fraction_by_core()
     ranked = sorted(allowed, key=lambda c: (frac[c], c))
     if spec == "auto":
-        idle = [c for c in ranked if 1 - frac[c] >= AUTO_IDLE_MIN]
-        n = min(22, len(idle) - (1 if len(idle) == len(allowed) else 0))
-        if n < 8:
-            print(f"no idle core set: {len(idle)} of {len(allowed)} allowed cores are at least {AUTO_IDLE_MIN} idle; "
+        n, total = 0, 0.0
+        for c in ranked[:min(22, len(allowed) - 1)]:
+            if 1 - frac[c] < AUTO_IDLE_MIN or total + frac[c] > foreign_mean_limit(n + 1):
+                break
+            n, total = n + 1, total + frac[c]
+        if n < 6:
+            print(f"no quiet core set: {n} cores fit the noise budget; "
                   f"idle fraction by core {dict((c, round(1 - frac[c], 3)) for c in allowed)}", flush=True)
             raise SystemExit(75)
     else:
@@ -130,7 +140,7 @@ CAPTURE_TIMEOUT = float(os.getenv("HFHSS_CAPTURE_TIMEOUT", "900"))
 # Foreign CPU allowed on MEAS, in cores: a fixed floor plus a per-core allowance for the background noise that a
 # desktop or a shared box spreads thinly over every core (2% of each core on average, 4% in the worst second).
 # This is the harness's resolution: foreign load below these limits is not detected, and the limits are recorded.
-FOREIGN_MEAN_MAX = 0.10 + 0.02 * len(MEAS)
+FOREIGN_MEAN_MAX = foreign_mean_limit(len(MEAS))
 FOREIGN_PEAK_MAX = 0.50 + 0.04 * len(MEAS)
 
 
@@ -372,8 +382,8 @@ def main():
     if BOX == "hbox" and os.getenv("HFHSS_CPUS") is None:  # the original whole-scope hbox sweep
         if "i9-12900" not in cpu or not set(range(22)) < set(cpus) or mem_max != str(8 << 30):
             raise SystemExit("Expected the i9-12900 build scope with CPUs 0-21 plus a driver core, and an 8 GiB cap")
-    elif not set(MEAS) <= set(cpus) or len(MEAS) < 8 or mem_max == "max":
-        raise SystemExit(f"Expected HFHSS_CPUS ({MEAS}, at least 8 cores) inside the affinity mask {cpus} "
+    elif not set(MEAS) <= set(cpus) or len(MEAS) < 6 or mem_max == "max":
+        raise SystemExit(f"Expected HFHSS_CPUS ({MEAS}, at least 6 cores) inside the affinity mask {cpus} "
                          f"and a finite cgroup memory cap")
     build = json.loads(subprocess.check_output([BINARY, "buildinfo"]))
     worker_build = json.loads(subprocess.check_output([BINARY.with_name("custodian_worker"), "buildinfo"]))
