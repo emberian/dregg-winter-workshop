@@ -60,6 +60,8 @@ mod net;
 mod ops;
 #[path = "dark_attention_3proc/rep.rs"]
 mod rep;
+#[path = "dark_attention_3proc/gdn.rs"]
+mod gdn;
 
 use dark_nonlin::field61::{fp61_add, fp61_mul, fp61_reduce128, fp61_sub, P61};
 use dark_nonlin::vec_spline3pc::VecSplineTable;
@@ -201,7 +203,11 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     let id: usize = arg(args, "--custodian").unwrap().parse().map_err(|_| "bad --custodian")?;
     let dir = PathBuf::from(arg(args, "--dir").ok_or("--dir missing")?);
     let threads: usize = arg(args, "--threads").map(|s| s.parse().unwrap()).unwrap_or(2);
-    let sh = Shape::parse(&arg(args, "--shape").ok_or("--shape missing")?)?;
+    let sh = arg(args, "--shape").map(|x| Shape::parse(&x)).transpose()?;
+    let gsh = arg(args, "--gdn-shape").map(|x| gdn::GdnShape::parse(&x)).transpose()?;
+    if sh.is_none() && gsh.is_none() {
+        return Err("--shape or --gdn-shape missing".into());
+    }
     dark_pouw::par::set_num_threads(threads);
     let mut net = Mesh::start(id, &dir, false).map_err(|e| format!("mesh: {e}"))?;
     let (mut pair, mut kvpair) = ([[0u8; 32]; 3], [[0u8; 32]; 3]);
@@ -230,6 +236,25 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
             _ => return Err(format!("unknown --weaken {w}")),
         }
     }
+    if let Some(gs) = &gsh {
+        let inp = dec_u64(&p.net.client.recv().map_err(|e| e.to_string())?);
+        p.net.client.send(b"READY").map_err(|e| e.to_string())?;
+        if p.net.client.recv().map_err(|e| e.to_string())? != b"GO" {
+            return Err("expected GO".into());
+        }
+        let t_on = Instant::now();
+        let o = gdn::custodian(&mut p, &mut seeds, gs, &inp)?;
+        let mut ov = o.v.clone();
+        if p.fire("output") {
+            ov[0] = fp61_add(ov[0], 1 << gdn::FV);
+        }
+        p.open_to_client("gdn_o", gdn::FV, &ov);
+        p.send_output_macs(&o);
+        let online_ms = t_on.elapsed().as_secs_f64() * 1e3;
+        p.net.set_stage("done");
+        return send_stats(&mut p, id, threads, online_ms, 0.0, "gdn_");
+    }
+    let sh = sh.expect("--shape");
     let (t, g, d, rope) = (sh.t, sh.g, sh.d, sh.rope);
     // Inputs: cached K, V (t x d, pre-RoPE), and the token's q (g x d), k, v (d), all at 2^FQ.
     let inp = dec_u64(&p.net.client.recv().map_err(|e| e.to_string())?);
@@ -312,20 +337,25 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     p.send_output_macs(&o);
     let online_ms = t_on.elapsed().as_secs_f64() * 1e3;
     p.net.set_stage("done");
+    let _ = (checked1, checked2);
+    send_stats(&mut p, id, threads, online_ms, prefill_ms, "dec_")
+}
+
+/// Per-custodian stats to the client: totals over the stages named `prefix*`, and every stage.
+fn send_stats(p: &mut Party, id: usize, threads: usize, online_ms: f64, prefill_ms: f64, prefix: &str) -> Result<(), String> {
     let stages: Vec<String> = p
         .net
         .stats
         .iter()
-        .map(|(k, s)| format!("\"{k}\":{{\"ms\":{:.2},\"online_sent\":{},\"offline_sent\":{},\"rounds\":{}}}", s.ms, s.online_sent, s.offline_sent, s.rounds))
+        .map(|(k, s)| format!("\"{k}\":{{\"ms\":{:.2},\"online_sent\":{},\"offline_sent\":{},\"rounds\":{},\"calls\":{}}}", s.ms, s.online_sent, s.offline_sent, s.rounds, s.calls))
         .collect();
-    let dec = |f: &dyn Fn(&net::StageStat) -> u64| -> u64 { p.net.stats.iter().filter(|(k, _)| k.starts_with("dec_")).map(|(_, s)| f(s)).sum() };
+    let tot = |f: &dyn Fn(&net::StageStat) -> u64| -> u64 { p.net.stats.iter().filter(|(k, _)| k.starts_with(prefix)).map(|(_, s)| f(s)).sum() };
     let json = format!(
-        "{{\"id\":{id},\"threads\":{threads},\"prefill_ms\":{prefill_ms:.1},\"online_ms\":{online_ms:.2},\"decode_online_sent\":{},\"decode_offline_sent\":{},\"decode_rounds\":{},\"products_checked\":{},\"spline_gates\":{},\
+        "{{\"id\":{id},\"threads\":{threads},\"prefill_ms\":{prefill_ms:.1},\"online_ms\":{online_ms:.2},\"decode_online_sent\":{},\"decode_offline_sent\":{},\"decode_rounds\":{},\"spline_gates\":{},\
 \"checks\":{{\"mac\":{},\"freivalds\":{}}},\"tamper\":{:?},\"tamper_fired\":{},\"stages\":{{{}}}}}",
-        dec(&|s| s.online_sent),
-        dec(&|s| s.offline_sent),
-        dec(&|s| s.rounds),
-        checked1 + checked2,
+        tot(&|s| s.online_sent),
+        tot(&|s| s.offline_sent),
+        tot(&|s| s.rounds),
         p.spline_gates,
         p.checks.mac,
         p.checks.freivalds,
@@ -527,16 +557,30 @@ fn run(sh0: &Shape, threads: usize, tamper: Option<(&str, usize)>, weaken: Optio
     flat.extend_from_slice(&q);
     flat.extend_from_slice(&k[t * d..]);
     flat.extend_from_slice(&v[t * d..]);
-    let mut s0 = Stream::new(&urandom32(), "client/attn/share0", 0);
-    let mut s1 = Stream::new(&urandom32(), "client/attn/share1", 0);
+    let (o, client_mac_ok, stats, online_ms) = run_procs(&sh.args(), &flat, g * d, "o", threads, tamper, weaken)?;
+    let of: Vec<f64> = o.iter().map(|&x| fp_signed(x) as f64 / (1u64 << OUT_F) as f64).collect();
+    let err = |r: &[f64]| of.iter().zip(r).fold(0.0f64, |m, (a, b)| m.max((a - b).abs()));
+    let mac_checked = !weaken.unwrap_or("").split(',').any(|w| w == "mac");
+    if mac_checked && !client_mac_ok {
+        return Err("CLIENT_MAC_REJECT".into());
+    }
+    Ok(Run { online_ms, err_maxfree: err(&mf), err_exact: err(&ex), min_sum, max_abs_s, client_mac_ok, custodians: stats })
+}
+
+/// Share `flat` 3-way to three custodian processes started with `custodian_args`, release them (`GO`) after `READY`,
+/// receive the opening tagged `tag` (`out_len` elements), its MACs and the custodians' stats. `Err("CUSTODIAN_ABORT
+/// ...")` when a custodian aborts (its stderr tail is included).
+fn run_procs(custodian_args: &[String], flat: &[i64], out_len: usize, tag: &str, threads: usize, tamper: Option<(&str, usize)>, weaken: Option<&str>) -> Result<(Vec<u64>, bool, Vec<String>, f64), String> {
+    let mut s0 = Stream::new(&urandom32(), "client/share0", 0);
+    let mut s1 = Stream::new(&urandom32(), "client/share1", 0);
     let mut shares: [Vec<u64>; 3] = std::array::from_fn(|_| Vec::with_capacity(flat.len()));
-    for &x in &flat {
+    for &x in flat {
         let (a, b) = (s0.fp(), s1.fp());
         shares[0].push(a);
         shares[1].push(b);
         shares[2].push(fp61_sub(fp61_sub(fp_from_i128(x as i128), a), b));
     }
-    let dir = std::env::temp_dir().join(format!("attn3p-{}-{}", std::process::id(), urandom32()[..6].iter().map(|b| format!("{b:02x}")).collect::<String>()));
+    let dir = std::env::temp_dir().join(format!("dark3p-{}-{}", std::process::id(), urandom32()[..6].iter().map(|b| format!("{b:02x}")).collect::<String>()));
     std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
     let listener = UnixListener::bind(dir.join("client.sock")).map_err(|e| e.to_string())?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -544,7 +588,7 @@ fn run(sh0: &Shape, threads: usize, tamper: Option<(&str, usize)>, weaken: Optio
     let errs: Vec<PathBuf> = (0..3).map(|i| dir.join(format!("custodian{i}.err"))).collect();
     for i in 0..3 {
         let mut c = Command::new(&exe);
-        c.args(["--custodian", &i.to_string(), "--dir"]).arg(&dir).args(sh.args()).args(["--threads", &threads.to_string()]);
+        c.args(["--custodian", &i.to_string(), "--dir"]).arg(&dir).args(custodian_args).args(["--threads", &threads.to_string()]);
         if let Some((class, who)) = tamper {
             if who == i {
                 c.args(["--tamper", class]);
@@ -602,10 +646,10 @@ fn run(sh0: &Shape, threads: usize, tamper: Option<(&str, usize)>, weaken: Optio
         Ok(m) => m,
         Err(e) => return Err(abort(&mut children, format!("output: {e}"))),
     };
-    let mut o = vec![0u64; g * d];
+    let mut o = vec![0u64; out_len];
     for m in &outs {
         let tl = u32::from_le_bytes(m[..4].try_into().unwrap()) as usize;
-        if &m[4..4 + tl] != b"o" {
+        if &m[4..4 + tl] != tag.as_bytes() {
             return Err(abort(&mut children, "unexpected opening tag".into()));
         }
         let sv = dec_u64(&m[8 + tl..]);
@@ -636,13 +680,7 @@ fn run(sh0: &Shape, threads: usize, tamper: Option<(&str, usize)>, weaken: Optio
         }
     }
     cleanup(&dir);
-    let of: Vec<f64> = o.iter().map(|&x| fp_signed(x) as f64 / (1u64 << OUT_F) as f64).collect();
-    let err = |r: &[f64]| of.iter().zip(r).fold(0.0f64, |m, (a, b)| m.max((a - b).abs()));
-    let mac_checked = !weaken.unwrap_or("").split(',').any(|w| w == "mac");
-    if mac_checked && !client_mac_ok {
-        return Err("CLIENT_MAC_REJECT".into());
-    }
-    Ok(Run { online_ms, err_maxfree: err(&mf), err_exact: err(&ex), min_sum, max_abs_s, client_mac_ok, custodians: stats })
+    Ok((o, client_mac_ok, stats, online_ms))
 }
 
 /// Deviation classes: (tamper class, deviating custodian, what it does).
@@ -654,7 +692,104 @@ const CLASSES: [(&str, usize, &str); 5] = [
     ("value_local", 2, "adds 2 to one entry of its local value product before authenticating it"),
 ];
 
+/// `--layer gdn`: the chunked Gated-DeltaNet decode (`gdn.rs`), per-token traffic and time, and its suite.
+fn gdn_bench(args: &[String]) -> Result<(), String> {
+    let threads: usize = arg(args, "--threads").map(|s| s.parse().unwrap()).unwrap_or(2);
+    let heads: usize = arg(args, "--heads").map(|s| s.parse().unwrap()).unwrap_or(16);
+    let dk: usize = arg(args, "--dk").map(|s| s.parse().unwrap()).unwrap_or(128);
+    let chunks: Vec<usize> = arg(args, "--chunks").unwrap_or_else(|| "16,32,64".into()).split(',').map(|x| x.parse().unwrap()).collect();
+    let mut st = Stream::new(&urandom32(), "client/gdn/a", 0);
+    let a_coef: Vec<f64> = (0..heads).map(|_| (st.below(1 << 20) as f64 / (1u64 << 20) as f64 * 3.0 - 1.0).exp()).collect();
+    let shape = |c: usize, steps: usize| gdn::GdnShape { heads, dk, dv: dk, chunk: c, steps, a_coef: a_coef.clone() };
+    // largest over the custodians of the sum over the stages named `prefix*`
+    let per = |r: &gdn::GdnRun, prefix: &str, key: &str| -> f64 {
+        r.custodians
+            .iter()
+            .map(|c| {
+                let mut tot = 0.0;
+                let mut from = 0;
+                while let Some(i) = c[from..].find(&format!("\"{prefix}")) {
+                    let at = from + i;
+                    let obj = at + c[at..].find('{').unwrap();
+                    let end = obj + c[obj..].find('}').unwrap();
+                    tot += json_num(&c[obj..=end], key);
+                    from = end;
+                }
+                tot
+            })
+            .fold(0.0, f64::max)
+    };
+    let mut rows = Vec::new();
+    println!("{:>4} {:>6} {:>12} {:>14} {:>9} {:>14} {:>16} {:>12} {:>10}", "C", "steps", "tok sent (B)", "chunk end (B)", "tok rnds", "amortized (B)", "amortized ms/tok", "max |err|", "max |o|");
+    for &c in &chunks {
+        let steps = c + c / 2;
+        let sh = shape(c, steps);
+        let r = gdn::run(&sh, threads, None, None)?;
+        let (tok_b, tok_r, tok_ms) = (per(&r, "gdn_tok", "online_sent"), per(&r, "gdn_tok", "rounds"), per(&r, "gdn_tok", "ms"));
+        let (end_b, end_ms) = (per(&r, "gdn_end", "online_sent"), per(&r, "gdn_end", "ms"));
+        let amort_b = (tok_b + end_b) / steps as f64;
+        let amort_ms = (tok_ms + end_ms) / steps as f64;
+        println!("{c:>4} {steps:>6} {:>12.0} {:>14.0} {:>9.0} {:>14.0} {:>16.2} {:>12.3e} {:>10.3}", tok_b / steps as f64, end_b, tok_r / steps as f64, amort_b, amort_ms, r.err, r.max_out);
+        if !r.client_mac_ok || r.err > 2e-2 * r.max_out.max(1.0) {
+            return Err(format!("honest gdn run C = {c}: client MAC {}, error {:.3e} against the f64 recurrence", r.client_mac_ok, r.err));
+        }
+        rows.push(format!(
+            "{{\"chunk\":{c},\"steps\":{steps},\"heads\":{heads},\"dk\":{dk},\"dv\":{dk},\"online_ms\":{:.2},\"per_token_sent_in_chunk\":{:.0},\"chunk_end_sent\":{end_b:.0},\"amortized_sent_per_token\":{amort_b:.0},\"amortized_ms_per_token\":{amort_ms:.3},\"rounds_per_token\":{:.1},\"max_abs_err\":{:.4e},\"max_abs_out\":{:.4},\"max_abs_state\":{:.4},\"custodians\":[{}]}}",
+            r.online_ms, tok_b / steps as f64, tok_r / steps as f64, r.err, r.max_out, r.max_state, r.custodians.join(",")
+        ));
+    }
+    let mut suite = Vec::new();
+    let mut all_ok = true;
+    if args.iter().any(|a| a == "--suite") {
+        let c = chunks[0];
+        let sd = shape(c, c + 1);
+        let fired = |r: &gdn::GdnRun| r.custodians.iter().any(|x| x.contains("\"tamper_fired\":true"));
+        for (class, who, what) in gdn::CLASSES {
+            let strong = gdn::run(&sd, threads, Some((class, who)), None);
+            let strong_by_check = matches!(&strong, Err(e) if e.starts_with("CUSTODIAN_ABORT") && e.contains("MAC check with custodian") && e.contains("_check, flush"));
+            let weak = gdn::run(&sd, threads, Some((class, who)), Some("freivalds,range"));
+            let (weak_ok, weak_fired, weak_err) = match &weak {
+                Ok(w) => (true, fired(w), w.err),
+                Err(e) => {
+                    println!("  {class} weakened run: {}", e.chars().take(300).collect::<String>());
+                    (false, false, f64::NAN)
+                }
+            };
+            // The output effect is reported, not required: a forged S_0^T k entry reaches u scaled by the token's
+            // cumulative decay, which a strongly decaying head makes negligible (observed: 3e-5 in one run, 3 in another).
+            let ok = strong_by_check && weak_ok && weak_fired;
+            all_ok &= ok;
+            let stage = strong.as_ref().err().and_then(|e| e.find("(stage ").map(|i| e[i + 7..].split(',').next().unwrap_or("").to_string())).unwrap_or_default();
+            println!(
+                "{class} (custodian {who}): real checker {} (stage {stage}); without the Freivalds and range checks {} with output error {weak_err:.3e} -> {}",
+                if strong_by_check { "rejects at a Freivalds check" } else { "DOES NOT reject at a Freivalds check" },
+                if weak_ok { "accepts" } else { "rejects" },
+                if ok { "ok" } else { "FAIL" }
+            );
+            suite.push(format!(
+                "{{\"class\":\"{class}\",\"custodian\":{who},\"deviation\":\"{what}\",\"real_checker_rejects_by_check\":{strong_by_check},\"abort_stage\":\"{stage}\",\"weakened\":\"freivalds,range\",\"weakened_accepts\":{weak_ok},\"weakened_fired\":{weak_fired},\"weakened_output_error\":{weak_err:.4e},\"ok\":{ok}}}"
+            ));
+        }
+    }
+    if let Some(path) = arg(args, "--json") {
+        let json = format!(
+            "{{\n\"benchmark\":\"dark_attention_3proc --layer gdn\",\n\"computation\":\"Gated-DeltaNet decode (S <- alpha S, u = S^T k, delta = beta (v - u), S += k delta^T, o = S^T q) for H heads of d_k = d_v, chunked: the state is touched once per C tokens\",\n\
+\"protocol\":\"3 custodian OS processes over UnixStream, at most one actively malicious, abort; replicated copies for every product of secrets, each checked by a Freivalds test against the authenticated operands; alpha, beta by verified splines; coefficient and gate products by verified Beaver products\",\n\"threads_per_custodian\":{threads},\n\
+\"notes\":[\"per_token_sent_in_chunk averages the gdn_tok* stages over all steps; chunk_end_sent is the gdn_end* stages total (one chunk end per run); amortized = both over steps\",\"bytes include 8-byte frame headers\",\"single machine, Unix sockets: add rounds x RTT for a network\"],\n\
+\"runs\":[\n{}\n],\n\"suite\":[\n{}\n]\n}}\n",
+            rows.join(",\n"),
+            suite.join(",\n")
+        );
+        std::fs::write(&path, json).map_err(|e| e.to_string())?;
+        println!("wrote {path}");
+    }
+    if all_ok { Ok(()) } else { Err("gdn suite: a deviation class was not rejected by the real checker or not accepted without it".into()) }
+}
+
 fn bench_main(args: &[String]) -> Result<(), String> {
+    if arg(args, "--layer").as_deref() == Some("gdn") {
+        return gdn_bench(args);
+    }
     let threads: usize = arg(args, "--threads").map(|s| s.parse().unwrap()).unwrap_or(2);
     let g: usize = arg(args, "--g").map(|s| s.parse().unwrap()).unwrap_or(4);
     let d: usize = arg(args, "--d").map(|s| s.parse().unwrap()).unwrap_or(256);
