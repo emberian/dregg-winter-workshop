@@ -37,7 +37,7 @@ given only where it is not dsig-v2. The owner is the workstream that holds the f
 | 12 | P1 | dsig-piop | `crates/dsig-piop/src/ir/loader.rs:84` vs `Ir/UnifiedSatAndDcbor.lean:508` | A refinement from the Rust loader and constraint interpreter to `Sat`, or at least `sat` KAT lines for every pinned descriptor on honest and mutated witnesses | open |
 | 13 | P1 | (no live owner) | `Emit/GuardrailTurnSound.lean:550` | Prove the perm / `hash_io` / `merkle_chain` part (`decodeState w` is the leaf under `root`), then induct `Inv` from genesis | open |
 | 14 | P1 | zero-knowledge | `Crypto/ZkBaseFold.lean:184` | The docstring named a nonexistent `ZkBaseFoldPads`; it must say Lemma 4.4 (`RightInverse S Ainv`) is a hypothesis | **fixed** `a7e4b67` (the lemma is still unproved) |
-| 15 | P1 | zero-knowledge | all ZK components | One composed statement for one shipped protocol: sumcheck ZK + PCS hiding + coin distribution as a distributional equality | open. Partial: `zk_bitpcs_simulator` (`Crypto/ZkBitPcs.lean:137`, `be76046`) composes the lane blinding with the BaseFold simulator into a fixed-coin bijection of the bit-table opening view for any two tables. It takes Lemma 4.4 (`RightInverse S Ainv`) and the ring-switch identity `hring` as hypotheses, and neither is instantiated for the real packing. No shipped prover is composed with it yet |
+| 15 | P1 | zero-knowledge | all ZK components | One composed statement for one shipped protocol: sumcheck ZK + PCS hiding + coin distribution as a distributional equality | open. Partial: `zk_bitpcs_simulator` (`Crypto/ZkBitPcs.lean:137`, `be76046`) composes the lane blinding with the BaseFold simulator into a fixed-coin bijection of the bit-table opening view for any two tables. It takes Lemma 4.4 (`RightInverse S Ainv`) and the ring-switch identity `hring` as hypotheses, and neither is instantiated for the real packing. Its `view` is the lanes plus the BaseFold `View` (opened symbols, mask claim, combined oracle). It leaves out the Merkle roots, salts and siblings, and the fold messages, all of which `zk_pcs::verify` reads (`zk_pcs.rs:256-264`). No shipped prover is composed with it yet |
 | 16 | P1 | hfhss fhe-active | hfhss `lean/Hfhss/ActiveFhe.lean:296`, `crates/dark-pouw/src/coheld5/fp.rs:30` | The Z_Q5 fingerprint bound: of the `Q5^8` key tuples at most `(Q5/229)^8` accept a deviation with `e_j ≢ 0 (mod Q5)` | **fixed** hfhss `b83167d`: `fingerprint_tau8_forgery_zq5` (count ≤ `(Q5/229)^8` of `Q5^8`), composed through `crt5_nonzero` and `fingerprint_forgery_mod_prime`. The inhabitant is `e = [1]`; the tooth is `tooth_fingerprint_zq5_multiple` (`e = [Q5]` is accepted by every key) |
 | 17 | P1 | hfhss | hfhss `AuthenticatedShares.lean:225`, `ActiveFhe.lean` | An execution model in which the corrupt custodian's view is independent of `Δ_p`, `η`, `ξ`, and a union over a run of the per-check bounds | open |
 | 18 | P1 | hfhss | hfhss `AuthenticatedShares.lean:196,206`; `VerifiedGates.lean:91`; `DarkPouw.lean:875` | State "≤ 2/p61 per sacrificed tuple", the two-dealer argument behind `range_check_sound`, and the p61, k = 2 instance of in-MPC Freivalds | open |
@@ -53,7 +53,7 @@ given only where it is not dsig-v2. The owner is the workstream that holds the f
 | 28 | P1 | qsag | qsag `ZkHemV2ComposedZkAndCerts.lean:1345` | A simulator for the full Thm V2.Z view: front rounds 1–5, LogUp sumchecks, Merkle and leaf hiding, Stage ≥ 1, the abort/retry of G1–G3, and the programmable-ROM Fiat–Shamir step | open |
 | 29 | P1 | qsag | qsag `ZkHemV2.lean` vs `protocol.rs:758` | The Lean simulators take coins as monomial coefficients, while Rust samples hypercube cells. Prove the Lemma V2.1 bridge, and refine the Lean messages to `pcs.rs::stage0_reduce_with` | open |
 | 30 | P1 | qsag | qsag `ZkHemV2Migration.lean:222` | The docstring said the wire view is simulated independently of `sk`; it is three separate coin bijections | **fixed** qsag `99187b15`, `6ee3bfa2` (docstring); SECURITY.md split-share hiding and the FS-ZK loss are labelled `[open]` |
-| 31 | P2 | panzk compiler | panzk `lean/lakefile.toml` | Move panzk onto the dsig revision where `compileRegion_sound` wraps the word backend `compileRegionW_sound`, with the descriptor, statement, witness, port map and cost bound moved to the word layout | **fixed** panzk `c5cd307` (pins dsig `7cfcb5e`; `emitted_sound`/`emitted_pan_sound` re-established, plus `_decode` forms). The committed artifacts and the Rust prover move in a later commit |
+| 31 | P2 | panzk compiler | panzk `lean/lakefile.toml` | Move panzk onto the dsig revision where `compileRegion_sound` wraps the word backend `compileRegionW_sound`, with the descriptor, statement, witness, port map and cost bound moved to the word layout | **fixed** panzk `c5cd307` (pins dsig `7cfcb5e`; `emitted_sound`/`emitted_pan_sound` re-established, plus `_decode` forms). Machine-checked at panzk `b39030b` (dsig `70d27e9`): `emitted_sound`, `emitted_pan_sound` and their `_decode` forms elaborate with axioms {propext, Classical.choice, Quot.sound}. panzk `5776276` adds a descriptor-tamper tooth for `emitted_sound` |
 
 ## Summary
 
@@ -151,7 +151,7 @@ What *is* solid: every Lean link that exists is proved with only `propext`, `Cla
 | 3 | `compile_prog_correct` | lean/PanZk/Pancake/CompileProof.lean:108 | proved, about the Lean port | (feba94b, 981a52d) |
 | 4A | `pan_sound` | lean/PanZk/Compile/PanCorrect.lean:88 | proved | (8c47280, feba94b) |
 | 5A | `emitted_pan_sound` / `emitted_sound` | lean/PanZk/Compile/Artifact.lean:503 / :480 | proved | (e642a7b) |
-| 6A | `compileRegion_sound` (dsig, pinned rev bda0f8a) | dsig-v2 lean/Dsig/Compiler/RegionDescriptor/Compile.lean:243 | proved | dsig-v2 (file unchanged bda0f8a..HEAD) |
+| 6A | `compileRegion_sound` (dsig; panzk pinned bda0f8a at the audit, 70d27e9 as of panzk b39030b) | Compile.lean:243 at bda0f8a; Compile.lean:71 since 7cfcb5e, a wrapper of `compileRegionW_sound` (WordCompile.lean:632) | proved | dsig-v2 |
 | 7A | dsig-piop (WHIR) accepts ⟹ ∃ wit, `Sat d pub wit` | none | **missing** in Lean; tested (crates/panzk-prove/tests/examples.rs:60,74,89,102) | none (SEMANTIC_ZKVM.md row 14: "not proved in Lean") |
 | 4B | `binary_compile_sound` | lean/PanZk/Zkvm/BinaryCompile.lean:142 | proved, about a panzk-local GF(2) row model | (ec845a6) |
 | 5B | Rust `dsig_spine::circuit` checks the same `RowSat` | dsig-v2 crates/dsig-spine/src/circuit.rs:1-17,296 | **mirror**, tested only | — |
@@ -309,7 +309,7 @@ theorem emitted_pan_sound {name : String} {prog : Pan.Prog} {initial : PanState}
 - **Composition with the Rust verifier (answer to (c), path A).**
  - Bytes: the Lean theorem quantifies over `d` decoded from `a.cbor`. Rust loads `a.cbor` under a TurboSHAKE256 pin (`PiopDescriptor::from_canonical_dcbor`, dsig-v2 crates/dsig-piop/src/ir/loader.rs:87). `panzk-emit --check` (Emit.lean:24,37) compares the bytes on disk with the Lean output. **The bytes are the same.**
  - Decode and meaning: Rust's decode, `build` and constraint checking of those bytes, and the WHIR prover/verifier, are not proved to implement Lean `Dsig.Ir.Sat` (UnifiedSatAndDcbor.lean:508). The loader comment claims backing by "bijection theorems", but those are Lean encode/decode round-trips. No theorem is stated about the Rust code.
- - Revisions: the Lean dep is dsig bda0f8a (lakefile.toml). `panzk-prove` uses ecdb82b and `panzk-zkvm` uses 50949a9. I checked that `crates/dsig-piop/src` and `lean/Dsig/Ir` have no diff between ecdb82b and bda0f8a, so this is not a live mismatch today. Still, three pins is a drift hazard (P2).
+ - Revisions (at the audit; since panzk c5cd307 the Lean dep has moved to the word backend, 70d27e9 as of b39030b): the Lean dep is dsig bda0f8a (lakefile.toml). `panzk-prove` uses ecdb82b and `panzk-zkvm` uses 50949a9. I checked that `crates/dsig-piop/src` and `lean/Dsig/Ir` have no diff between ecdb82b and bda0f8a, so this is not a live mismatch today. Still, three pins is a drift hazard (P2).
 - **Axioms.** Checked: clean, for both.
 - **Teeth.**
  - Lean: Artifact.lean:587 `tooth_prev_clock`, :608 `tooth_no_wf`; Compile/Tooth.lean:34 `tooth_wrong_final_value_unsat`, :66 `tooth_no_exit_check`.
@@ -324,7 +324,7 @@ theorem compileRegion_sound {a b : Nat} (r : Region a b) (hr : r.IsWord) (hfit :
  outs = r.eval ins := by
 ```
 - **Status.** Proved, axioms clean (checked).
-- **Composition.** It is used on the same constants by `pan_sound` (PanCorrect.lean:103). The new word-level backend in dsig-v2 HEAD (`Word*.lean`, +2589 lines) is not what panzk uses at bda0f8a.
+- **Composition.** It is used on the same constants by `pan_sound` (PanCorrect.lean:103). At bda0f8a panzk used the bit backend. Since panzk c5cd307, `compileRegion` is the word backend (`Compile.lean:40-48`), with the same `outs = r.eval ins` conclusion; see action row 31.
 
 #### 4B. `binary_compile_sound` (BinaryCompile.lean:142)
 
