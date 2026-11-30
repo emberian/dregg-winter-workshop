@@ -1054,15 +1054,16 @@ theorem le_foldr_max' {α : Type} (f : α → Nat) {l : List α} {a : α} (h : a
   Nat.le_trans hB (le_foldr_max f l a h)
 
 /-- A bus clause with the hypotheses of `verify_bus_sound` is bounded by `piopErr`. -/
-theorem bus_le_piopErr (hι : FpHom ι) (ha : Admissible d) (S : List F) (hS : S.Nodup) (bi : Nat)
+theorem bus_le_piopErr (deferred : List (Nat × Nat)) (hι : FpHom ι) (ha : Admissible d)
+    (S : List F) (hS : S.Nodup) (bi : Nat)
     (hbi : bi < (buses d).length) (hpos : 0 < ((buses d).getD bi []).length) (A : Nat)
-    (hA : ∀ r ∈ busRows ι d pub C [] bi, r.2.length = A)
-    (t : List F) (ht : t.length = A) (hW : tupleW (busRows ι d pub C [] bi) t ≠ zero) :
-    ((tuples S (numChallenges d)).filter (RunGood ι P d pub C [])).length * S.length
+    (hA : ∀ r ∈ busRows ι d pub C deferred bi, r.2.length = A)
+    (t : List F) (ht : t.length = A) (hW : tupleW (busRows ι d pub C deferred bi) t ≠ zero) :
+    ((tuples S (numChallenges d)).filter (RunGood ι P d pub C deferred)).length * S.length
       ≤ piopErr d * S.length ^ numChallenges d := by
-  have h := verify_bus_sound ι P d pub C [] hι.toNodeEmb S hS bi hbi ha.hN
+  have h := verify_bus_sound ι P d pub C deferred hι.toNodeEmb S hS bi hbi ha.hN
     (fun _ _ bk _ => ha.termAffine bk) A hA t ht hW
-  rw [busRows_length, arity_eq ι d pub C [] bi A hA hpos] at h
+  rw [busRows_length, arity_eq ι d pub C deferred bi A hA hpos] at h
   refine Nat.le_trans h (Nat.mul_le_mul_right _ ?_)
   exact Nat.le_trans (le_foldr_max' (busErr d) (List.mem_range.mpr hbi) _ (Nat.le_refl _))
     (Nat.le_max_right _ _)
@@ -1099,14 +1100,14 @@ theorem piop_sound (hι : FpHom ι) (hval : validateDescriptor d = .ok ()) (S : 
         exact Classical.byContradiction (fun h => hn (Or.inr (Or.inr ⟨j, hj, by simpa using h⟩)))
     rcases hb with ⟨j, hj, hsat⟩ | ⟨j, hj, hsat⟩ | ⟨j, hj, hsat⟩
     · obtain ⟨hA, t, ht, hW⟩ := logup_hyps ι d pub C hι ha hg j hj hsat
-      exact bus_le_piopErr ι P d pub C hι ha S hS j (by rw [buses_length]; omega)
+      exact bus_le_piopErr ι P d pub C [] hι ha S hS j (by rw [buses_length]; omega)
         (by rw [buses_getD_left d j hj]; simp) _ hA t ht hW
     · obtain ⟨A, hA, t, ht, hW⟩ := linmem_hyps ι d pub C hι ha hg j hj hsat
       obtain ⟨_, first, rest, hterms, _⟩ := ha.linmem _ (List.getElem_mem hj)
-      exact bus_le_piopErr ι P d pub C hι ha S hS _ (by rw [buses_length]; omega)
+      exact bus_le_piopErr ι P d pub C [] hι ha S hS _ (by rw [buses_length]; omega)
         (by rw [buses_getD_mid d j hj, List.length_map, hterms]; simp) A hA t ht hW
     · obtain ⟨hA, t, ht, hW⟩ := before_hyps ι d pub C hι ha hg j hj hsat
-      exact bus_le_piopErr ι P d pub C hι ha S hS _ (by rw [buses_length]; omega)
+      exact bus_le_piopErr ι P d pub C [] hι ha S hS _ (by rw [buses_length]; omega)
         (by rw [buses_getD_right d j hj]; simp) _ hA t ht hW
   · -- a gate fails
     obtain ⟨g, hgm, hgf⟩ : ∃ g ∈ d.polyGates, polyGateSat d pub C g = false := by
@@ -1128,5 +1129,217 @@ theorem piop_extract (hι : FpHom ι) (hval : validateDescriptor d = .ok ()) (S 
   Classical.byContradiction (fun h => Nat.not_le.mpr hmany (piop_sound ι P d pub C hι hval S hS h))
 
 end Main
+
+/-! ## 9. Deferred public columns -/
+
+section Deferred
+
+variable {F : Type} [LawfulField F] [DecidableEq F] (ι : Fp61 → F) (P : List F → Nat → List F)
+  (d : CanonicalDescriptor) (pub C : TableAssignment)
+
+theorem nodup_of_allUnique : ∀ l : List String, allUniqueStrings l = true → l.Nodup
+  | [], _ => List.nodup_nil
+  | x :: l, h => by
+    simp only [allUniqueStrings, Bool.and_eq_true, Bool.not_eq_true', List.contains_eq_mem,
+      decide_eq_false_iff_not] at h
+    exact List.nodup_cons.mpr ⟨h.1, nodup_of_allUnique l h.2⟩
+
+/-- Table names are distinct and, in each table, column names are. -/
+theorem names_of_validate (h : validateDescriptor d = .ok ()) :
+    (d.tables.map EmitTable.name).Nodup ∧ ∀ t ∈ d.tables, (t.columns.map EmitColumn.name).Nodup := by
+  unfold validateDescriptor at h
+  obtain ⟨_, h⟩ := ite_jp h
+  obtain ⟨_, h1, h⟩ := bind_ok h
+  obtain ⟨hu, _⟩ := ite_jp h
+  refine ⟨nodup_of_allUnique _ hu, forIn_ok_all _ _ (fun t s hs => by
+      obtain ⟨_, hv, hs⟩ := bind_ok hs
+      cases hs
+      refine ⟨?_, rfl⟩
+      unfold validateTable at hv
+      obtain ⟨_, hv⟩ := ite_jp hv
+      obtain ⟨_, hv⟩ := ite_jp hv
+      obtain ⟨_, hv⟩ := ite_jp hv
+      obtain ⟨hc, _⟩ := ite_jp hv
+      exact nodup_of_allUnique _ hc) _ _ h1⟩
+
+/-- The public assignment with the deferred columns read from `C`: the statement a run with
+deferred columns establishes, the deferred columns being part of the extracted witness. -/
+def pubWith (deferred : List (Nat × Nat)) : TableAssignment := fun tn cn =>
+  if deferred.any (fun (ti, ci) => (d.tables.getD ti ⟨"", 0, []⟩).name == tn &&
+      ((d.tables.getD ti ⟨"", 0, []⟩).columns.getD ci (.committed "")).name == cn)
+  then C tn cn else pub tn cn
+
+theorem nodup_map_inj {α : Type} (f : α → String) (z : α) : ∀ (l : List α), (l.map f).Nodup →
+    ∀ {i j : Nat}, i < l.length → j < l.length → f (l.getD i z) = f (l.getD j z) → i = j
+  | [], _, _, _, hi, _, _ => absurd hi (Nat.not_lt_zero _)
+  | x :: l, hl, i, j, hi, hj, h => by
+    rw [List.map_cons, List.nodup_cons] at hl
+    have hmem : ∀ k, k < l.length → f (l.getD k z) ∈ l.map f := fun k hk => by
+      rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hk, Option.getD_some]
+      exact List.mem_map_of_mem (List.getElem_mem hk)
+    cases i with
+    | zero =>
+      cases j with
+      | zero => rfl
+      | succ j =>
+        simp only [List.getD_cons_zero, List.getD_cons_succ] at h
+        exact absurd (h ▸ hmem j (by simpa using hj)) hl.1
+    | succ i =>
+      cases j with
+      | zero =>
+        simp only [List.getD_cons_zero, List.getD_cons_succ] at h
+        exact absurd (h.symm ▸ hmem i (by simpa using hi)) hl.1
+      | succ j =>
+        simp only [List.getD_cons_succ] at h
+        exact congrArg (· + 1) (nodup_map_inj f z l hl.2 (by simpa using hi) (by simpa using hj) h)
+
+/-- **With deferred columns, the true columns are those of `pubWith` without any.** -/
+theorem colTab_deferred (hval : validateDescriptor d = .ok ()) (deferred : List (Nat × Nat))
+    (hok : deferredOk d deferred = true) :
+    colTab ι d pub C deferred = colTab ι d (pubWith d pub C deferred) C [] := by
+  obtain ⟨htn, hcn⟩ := names_of_validate d hval
+  funext ti c
+  unfold colTab
+  generalize ht : d.tables.getD ti ⟨"", 0, []⟩ = t
+  dsimp only
+  cases hc : t.columns[c]? with
+  | none => rfl
+  | some col =>
+    cases col with
+    | committed _ => rfl
+    | preprocessedIndex _ => rfl
+    | preprocessedValues _ _ => rfl
+    | pubCol nm =>
+      dsimp only
+      have hnil : ¬ (([] : List (Nat × Nat)).contains (ti, c) = true) := by simp
+      rw [ite_eq_right_of_eq_false _ _ (eq_false hnil)]
+      have hcl : c < t.columns.length := by
+        refine Nat.lt_of_not_le (fun hge => ?_); rw [List.getElem?_eq_none (by omega)] at hc; cases hc
+      have hti : ti < d.tables.length := by
+        refine Nat.lt_of_not_le (fun hge => ?_)
+        rw [List.getD_eq_getElem?_getD, List.getElem?_eq_none (by omega), Option.getD_none] at ht
+        subst ht; simp at hcl
+      have hnm : (t.columns.getD c (.committed "")).name = nm := by
+        rw [List.getD_eq_getElem?_getD, hc]; rfl
+      have htm : t ∈ d.tables := by rw [← ht]; exact getD_mem_tables d hti
+      by_cases hd : deferred.contains (ti, c) = true
+      · rw [ite_eq_left_of_eq_true _ _ (eq_true hd)]
+        funext j
+        unfold pubWith
+        rw [ite_eq_left_of_eq_true _ _ (eq_true (List.any_eq_true.mpr ⟨(ti, c),
+          List.contains_iff_mem.mp hd, by
+            simp only [Bool.and_eq_true, beq_iff_eq]; exact ⟨by rw [ht], by rw [ht, hnm]⟩⟩))]
+      · rw [ite_eq_right_of_eq_false _ _ (eq_false hd)]
+        funext j
+        unfold pubWith
+        rw [ite_eq_right_of_eq_false _ _ (eq_false (fun hany => by
+          obtain ⟨⟨ti', c'⟩, hm, hmatch⟩ := List.any_eq_true.mp hany
+          simp only [Bool.and_eq_true, beq_iff_eq] at hmatch
+          have hok1 := hok
+          unfold deferredOk at hok1
+          simp only [Bool.and_eq_true] at hok1
+          have hok2 := (List.all_eq_true.mp hok1.2) _ hm
+          dsimp only at hok2
+          cases hgt : d.tables[ti']? with
+          | none => rw [hgt] at hok2; cases hok2
+          | some t' =>
+            rw [hgt] at hok2
+            dsimp only at hok2
+            have hti' : ti' < d.tables.length := by
+              refine Nat.lt_of_not_le (fun hge => ?_); rw [List.getElem?_eq_none (by omega)] at hgt; cases hgt
+            have hgd : d.tables.getD ti' ⟨"", 0, []⟩ = t' := by
+              rw [List.getD_eq_getElem?_getD, hgt]; rfl
+            have e1 : ti' = ti := nodup_map_inj EmitTable.name ⟨"", 0, []⟩ d.tables htn hti' hti
+              (by rw [hmatch.1, ht])
+            subst e1
+            rw [hgd] at hmatch
+            rw [hgd] at ht
+            subst ht
+            cases hgc : t'.columns[c']? with
+            | none => rw [hgc] at hok2; cases hok2
+            | some col' =>
+              have hc' : c' < t'.columns.length := by
+                refine Nat.lt_of_not_le (fun hge => ?_); rw [List.getElem?_eq_none (by omega)] at hgc; cases hgc
+              have e2 : c' = c := nodup_map_inj EmitColumn.name (.committed "") t'.columns (hcn _ htm)
+                hc' hcl (by rw [hmatch.2, hnm])
+              subst e2
+              exact hd (List.contains_iff_mem.mpr hm)))]
+
+theorem rowEnv_deferred (hval : validateDescriptor d = .ok ()) (deferred : List (Nat × Nat))
+    (hok : deferredOk d deferred = true) :
+    rowEnv ι d pub C deferred = rowEnv ι d (pubWith d pub C deferred) C [] := by
+  funext ti x
+  unfold rowEnv
+  rw [colTab_deferred ι d pub C hval deferred hok]
+
+theorem busRows_deferred (hval : validateDescriptor d = .ok ()) (deferred : List (Nat × Nat))
+    (hok : deferredOk d deferred = true) :
+    busRows ι d pub C deferred = busRows ι d (pubWith d pub C deferred) C [] := by
+  funext bi
+  unfold busRows
+  rw [rowEnv_deferred ι d pub C hval deferred hok]
+
+theorem runGood_not_ok (deferred : List (Nat × Nat)) (hok : deferredOk d deferred = false)
+    (u : List F) : RunGood ι P d pub C deferred u = false := by
+  unfold RunGood verify
+  simp [hok]
+  rfl
+
+/-- **`piop_sound` with deferred public columns.** The deferred columns are part of the
+extracted witness: the statement is `Sat` of `pubWith`, `pub` with the deferred columns read
+from `C`. -/
+theorem piop_sound_deferred (hι : FpHom ι) (hval : validateDescriptor d = .ok ())
+    (deferred : List (Nat × Nat)) (S : List F) (hS : S.Nodup)
+    (hnot : ¬ Sat d (pubWith d pub C deferred) C) :
+    ((tuples S (numChallenges d)).filter (RunGood ι P d pub C deferred)).length * S.length
+      ≤ piopErr d * S.length ^ numChallenges d := by
+  by_cases hok : deferredOk d deferred = true
+  · have ha := admissible_of_validate d hval
+    have hct := colTab_deferred ι d pub C hval deferred hok
+    have hbr := busRows_deferred ι d pub C hval deferred hok
+    generalize pubWith d pub C deferred = pub' at hnot hct hbr
+    by_cases hg : ∀ g ∈ d.polyGates, polyGateSat d pub' C g = true
+    · have hb : (∃ j, ∃ hj : j < d.logupPulls.length, logupPullSat d pub' C d.logupPulls[j] = false) ∨
+          (∃ j, ∃ hj : j < d.linmemBuses.length, linmemBusSat d pub' C d.linmemBuses[j] = false) ∨
+          (∃ j, ∃ hj : j < d.beforeBounds.length, beforeBoundSat d pub' C d.beforeBounds[j] = false) := by
+        refine Classical.byContradiction (fun hn => hnot ⟨hg, ?_, ?_, ?_⟩)
+        · intro p hp
+          obtain ⟨j, hj, rfl⟩ := List.mem_iff_getElem.mp hp
+          exact Classical.byContradiction (fun h => hn (Or.inl ⟨j, hj, by simpa using h⟩))
+        · intro b hb
+          obtain ⟨j, hj, rfl⟩ := List.mem_iff_getElem.mp hb
+          exact Classical.byContradiction (fun h => hn (Or.inr (Or.inl ⟨j, hj, by simpa using h⟩)))
+        · intro bb hbb
+          obtain ⟨j, hj, rfl⟩ := List.mem_iff_getElem.mp hbb
+          exact Classical.byContradiction (fun h => hn (Or.inr (Or.inr ⟨j, hj, by simpa using h⟩)))
+      rcases hb with ⟨j, hj, hsat⟩ | ⟨j, hj, hsat⟩ | ⟨j, hj, hsat⟩
+      · obtain ⟨hA, t, ht, hW⟩ := logup_hyps ι d pub' C hι ha hg j hj hsat
+        rw [← hbr] at hA hW
+        exact bus_le_piopErr ι P d pub C deferred hι ha S hS j (by rw [buses_length]; omega)
+          (by rw [buses_getD_left d j hj]; simp) _ hA t ht hW
+      · obtain ⟨A, hA, t, ht, hW⟩ := linmem_hyps ι d pub' C hι ha hg j hj hsat
+        rw [← hbr] at hA hW
+        obtain ⟨_, first, rest, hterms, _⟩ := ha.linmem _ (List.getElem_mem hj)
+        exact bus_le_piopErr ι P d pub C deferred hι ha S hS _ (by rw [buses_length]; omega)
+          (by rw [buses_getD_mid d j hj, List.length_map, hterms]; simp) A hA t ht hW
+      · obtain ⟨hA, t, ht, hW⟩ := before_hyps ι d pub' C hι ha hg j hj hsat
+        rw [← hbr] at hA hW
+        exact bus_le_piopErr ι P d pub C deferred hι ha S hS _ (by rw [buses_length]; omega)
+          (by rw [buses_getD_right d j hj]; simp) _ hA t ht hW
+    · obtain ⟨g, hgm, hgf⟩ : ∃ g ∈ d.polyGates, polyGateSat d pub' C g = false := by
+        refine Classical.byContradiction (fun hn => hg (fun g hgm => ?_))
+        exact Classical.byContradiction (fun h => hn ⟨g, hgm, by simpa using h⟩)
+      have hbad := zerocheck_hbad_of_not_polyGateSat ι hι d pub' C g hgm (ha.gates g hgm).1 hgf
+      simp only [zcTab, ← hct] at hbad
+      have h := verify_gate_sound ι P d pub C deferred hι.toNodeEmb S hS _
+        (tableIdx_mem_zcTables d g hgm (ha.gates g hgm).1) (ha.hdeg _) hbad
+      refine Nat.le_trans h (Nat.mul_le_mul_right _ ?_)
+      exact Nat.le_trans (le_foldr_max' (gateErr d)
+        (tableIdx_mem_zcTables d g hgm (ha.gates g hgm).1) _ (Nat.le_refl _)) (Nat.le_max_left _ _)
+  · rw [List.filter_eq_nil_iff.mpr (fun u _ h => by
+      rw [runGood_not_ok ι P d pub C deferred (by simpa using hok)] at h; cases h)]
+    simp
+
+end Deferred
 
 end Dsig.Piop.Verifier

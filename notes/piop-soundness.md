@@ -138,10 +138,12 @@ soundness is a separate theorem, and the composition is a corollary.
 
 ### Open, in order
 
-1. **Deferred columns.** `piop_sound` is for `deferred = []`. With deferred public columns the
-   witness is `C` on them too (`colTab`), and `Sat` reads `pub`; the statement needs `C = pub`
-   on the deferred columns as a hypothesis (or a claim on them), and `colTab_evalEmitColAt`
-   generalised.
+1. **Deferred columns: done** (`piop_sound_deferred`): for any deferred list the statement is
+   `¬ Sat d (pubWith d pub C deferred) C`, `pub` with the deferred columns read from `C` (the
+   extracted witness covers them; the caller binds them to their commitment). The true columns
+   with deferred columns are `pubWith`'s without (`colTab_deferred`, from distinct table and
+   column names, `names_of_validate`); a list `deferredOk` rejects gives no accepting run. No
+   inhabitation lemma for a deferred run yet (the KAT has accepting deferred cases).
 2. **KAT gaps**: no deferred columns (`verify_deferring` with a nonempty list) and no LinMem
    fixture (the `umem_rw` witness builder lives in `tests/dfa_and_umem.rs`); `ZeroDenominator`
    never exercised.
