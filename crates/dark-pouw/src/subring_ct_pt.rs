@@ -26,9 +26,22 @@ use hfhss_benches::{add_p61, mul_p61, reduce_p61_u128, sub_p61, NegacyclicNtt, C
 pub const PRIMES6_PT: [u32; 6] = [251, 241, 239, 233, 229, 227];
 pub const Q_PT6: u64 = 251 * 241 * 239 * 233 * 229 * 227; // 175,107,974,924,611 (~2^47.315)
 pub const NY_PT: usize = 128;
-/// `2,304`; `gcd(256, 127) = 1` (zero splitting). At `Q_PT6`, one corrupt custodian, this set estimates to
-/// 128.1 bits classical (`validation/concrete_lattice_estimator.py`): 0.1 bit of margin over 128.
+/// `2,304`; `gcd(256, 127) = 1` (zero splitting). At `Q_PT6`, one corrupt custodian faces two honest uniform
+/// ternary shares and two honest per-party noises: `validation/concrete_lattice_estimator.py` puts the best
+/// lattice attack (ordered dual hybrid) at `2^134.3` classical, [`PT6_ONE_CORRUPT_MIN_BITS`] the floor its test
+/// holds it to. With the earlier sparse shares (`P(+-1) = 1/9`) and noises (`P(+-1) = 1/8`) it was `2^128.1`.
 pub const RING_N_PT: usize = C127_DEG * NY_PT;
+/// Floor on the one-corrupt row's classical estimate: 128 bits plus the 2.6 bits by which reduced-dimension
+/// primal runs on these samplers beat the estimator's prediction (`notes/cryptanalysis-sample-caps-and-reduced-attacks.md`),
+/// rounded up to 4.
+pub const PT6_ONE_CORRUPT_MIN_BITS: f64 = 132.0;
+
+/// One coefficient of a custodian's key share, and one per-party noise draw of the 3-custodian encryption:
+/// uniform on `{-1, 0, 1}`. Only `|v| <= 1` enters correctness (`RING_PRODUCT_BOUND`, `DEC_3C_NOISE_ABS_MAX`),
+/// so the density is free; a sparser draw only lowers the entropy the one- and two-corrupt views face.
+fn pt6_ternary(st: &mut FieldStream) -> i8 {
+    st.next_mod(3) as i8 - 1
+}
 /// Ciphertext entries (`b_tok * k` per encryption) a key may produce. Each entry is an LWE sample in
 /// `RING_N_PT` unknowns, so with known plaintext (activations of a public prompt prefix under public weights)
 /// Arora-Ge linearisation needs `C(2304 + D, D)` of them, `D` the size of the noise support the attacker faces.
@@ -432,28 +445,17 @@ impl Pt6CustodianKeys {
     }
 }
 
-/// Custodian `party`'s key share from its own seed alone: sparse ternary `s_p in {-1, 0, 1}^{2304}` with
-/// `400 <= ||s_p||_1 <= 570` (`sum ||s_p||_1 <= 1710 <= 1720`).
+/// Custodian `party`'s key share from its own seed alone: uniform ternary `s_p in {-1, 0, 1}^{2304}`
+/// ([`pt6_ternary`]), unfiltered, so the estimator's pmf is the sampler's exactly.
 pub fn keygen_pt6_share(ctx: &SubringPt6Ctx, party: usize, own_seed: &Digest) -> Pt6SecretKey {
-    for attempt in 0u32.. {
-        let mut h = Ts::new(ds::KEYGEN);
-        h.absorb(own_seed).absorb(b"pt6_3pc_sk").absorb_u32(party as u32).absorb_u32(attempt);
-        let mut st = h.reader();
-        let mut l1 = 0usize;
-        let s: Vec<i8> = (0..RING_N_PT)
-            .map(|_| match st.next_mod(9) {
-                0 => { l1 += 1; -1 }
-                1 => { l1 += 1; 1 }
-                _ => 0,
-            })
-            .collect();
-        if (400..=570).contains(&l1) {
-            let s_eval = ctx.eval_ternary(&s);
-            let rows_used = row_ledger(b"single", &[&s_eval]);
-            return Pt6SecretKey { s_eval, l1_norm: l1, batches: BatchCounter::default(), rows_used };
-        }
-    }
-    unreachable!()
+    let mut h = Ts::new(ds::KEYGEN);
+    h.absorb(own_seed).absorb(b"pt6_3pc_sk_u3").absorb_u32(party as u32);
+    let mut st = h.reader();
+    let s: Vec<i8> = (0..RING_N_PT).map(|_| pt6_ternary(&mut st)).collect();
+    let l1 = s.iter().filter(|&&v| v != 0).count();
+    let s_eval = ctx.eval_ternary(&s);
+    let rows_used = row_ledger(b"single", &[&s_eval]);
+    Pt6SecretKey { s_eval, l1_norm: l1, batches: BatchCounter::default(), rows_used }
 }
 
 /// The three custodians' independent [`keygen_pt6_share`] calls, one seed each (single-process simulation).
@@ -705,7 +707,7 @@ impl SeededPt6ActCt {
                 he.absorb(&seed_e[p]).absorb(b"pt6_3pc_e").absorb_u32(p as u32).absorb(&seed_a).absorb_u64(batch).absorb_u32(col as u32);
                 let mut ste = he.reader();
                 for (row, dst) in b_col.iter_mut().enumerate() {
-                    let e_p = if ste.next_mod(4) == 0 { (ste.next_mod(2) as i128) * 2 - 1 } else { 0 };
+                    let e_p = pt6_ternary(&mut ste) as i128;
                     let msg_p = (m_shares[row * k + col][p] as i128) * delta;
                     // `|msg_p| < 2^(64 + 30)`, inside the `2^96` Barrett range.
                     let part = BQPT6.reduce_i128(msg_p + e_p - (sa_p[row] as i128));
@@ -1005,6 +1007,90 @@ mod tests {
             assert_eq!((sk.rows_used(), sk.batches_issued()), (PT6_SINGLE_KEY_ROW_CAP, issued));
         }
         assert_eq!(keys.rows_used(), PT6_JOINT_KEY_ROW_CAP);
+    }
+
+    /// The Tier-1 rows of `validation/results/concrete_lattice_security.json` price the distributions these samplers
+    /// draw: every share coefficient and per-party noise is uniform ternary (each value within 4.5 standard errors
+    /// of `1/3` over 3 x 2304 coefficients and 3 x 2304 noises), each view's secret pmf is the share-sum of that,
+    /// and the one-corrupt row clears [`PT6_ONE_CORRUPT_MIN_BITS`]. Sparse shares (`P(+-1) = 1/9`) or noises
+    /// (`P(+-1) = 1/8`) fail the frequency check; the estimate of the earlier sparse rows (`2^128.1`) fails the floor.
+    #[test]
+    fn tier1_samplers_match_the_priced_rows_and_one_corrupt_clears_the_floor() {
+        let ctx = SubringPt6Ctx::new();
+        let mut counts = [0usize; 3];
+        let n = 3 * RING_N_PT;
+        for p in 0..3 {
+            let mut h = Ts::new(ds::KEYGEN);
+            h.absorb(&[p as u8 + 7; 32]).absorb(b"pt6_3pc_sk_u3").absorb_u32(p as u32);
+            let mut st = h.reader();
+            let s: Vec<i8> = (0..RING_N_PT).map(|_| pt6_ternary(&mut st)).collect();
+            // the keygen draws exactly this vector
+            assert_eq!(keygen_pt6_share(&ctx, p, &[p as u8 + 7; 32]).s_eval, ctx.eval_ternary(&s));
+            for v in s {
+                counts[(v + 1) as usize] += 1;
+            }
+        }
+        let keys = keygen_pt6_3custodian(&ctx, &SeedSource::OsEntropy);
+        let (b_tok, k) = (RING_N_PT, 3usize);
+        let zeros = vec![[0i64; 3]; b_tok * k];
+        let ct = SeededPt6ActCt::encrypt_3custodian_shares(&ctx, &keys, &zeros, b_tok, k, &SeedSource::OsEntropy).unwrap();
+        // b = sum_p (e_p - <a, s_p>) on a zero message, so b + sum_p <a, s_p> is the noise sum
+        let mut sums = [0usize; 7];
+        for col in 0..k {
+            let a_col = expand_a_col(&ct.seed_a, ct.batch, col);
+            let sa: Vec<Vec<u64>> = (0..3).map(|p| ctx.mul_mod_qpt6(&keys.shares[p].s_eval, &a_col)).collect();
+            for row in 0..b_tok {
+                let mut e = ct.b_body[row * k + col] as i128;
+                for p in 0..3 {
+                    e += sa[p][row] as i128;
+                }
+                let e = e.rem_euclid(Q_PT6 as i128);
+                let e = if e > (Q_PT6 / 2) as i128 { e - Q_PT6 as i128 } else { e };
+                assert!((-3..=3).contains(&e), "noise sum {e} outside [-3, 3]");
+                sums[(e + 3) as usize] += 1;
+            }
+        }
+        // the sum of three uniform ternary draws: P(0) = 7/27; three quarter-ternary draws give P(0) = 27/64
+        let p0 = sums[3] as f64 / (b_tok * k) as f64;
+        let se0 = (7.0 / 27.0 * 20.0 / 27.0 / (b_tok * k) as f64).sqrt();
+        assert!((p0 - 7.0 / 27.0).abs() < 4.5 * se0, "noise-sum P(0) = {p0}, uniform ternary gives 7/27");
+        let se = (1.0 / 3.0 * 2.0 / 3.0 / n as f64).sqrt();
+        for (v, &c) in counts.iter().enumerate() {
+            let f = c as f64 / n as f64;
+            assert!((f - 1.0 / 3.0).abs() < 4.5 * se, "share coefficient {} has frequency {f}", v as i64 - 1);
+        }
+
+        let json: serde_json::Value =
+            serde_json::from_str(include_str!("../../../validation/results/concrete_lattice_security.json")).unwrap();
+        let row = |view: &str| {
+            json["parameter_sets"].as_array().unwrap().iter().find(|r| r["name"] == format!("darkpouw_tier1_pt6_n2304_{view}")).unwrap().clone()
+        };
+        for (view, honest) in [("joint", 3i64), ("one_corrupt", 2), ("two_corrupt", 1)] {
+            let r = row(view);
+            assert_eq!(r["n"].as_u64(), Some(RING_N_PT as u64));
+            assert_eq!(r["q"].as_u64(), Some(Q_PT6));
+            let pmf = r["secret"]["pmf"].as_object().unwrap();
+            // share-sum of `honest` uniform ternary coefficients: P(0) of the sum by direct count
+            let mut dist = vec![1.0f64];
+            for _ in 0..honest {
+                let mut nx = vec![0.0; dist.len() + 2];
+                for (i, &pi) in dist.iter().enumerate() {
+                    for j in 0..3 {
+                        nx[i + j] += pi / 3.0;
+                    }
+                }
+                dist = nx;
+            }
+            for (i, &pi) in dist.iter().enumerate() {
+                let v = i as i64 - honest;
+                let got = pmf[&v.to_string()].as_f64().unwrap();
+                assert!((got - pi).abs() < 1e-12, "{view}: priced P({v}) = {got}, sampler gives {pi}");
+            }
+            assert!((r["error"]["var"].as_f64().unwrap() - honest as f64 * 2.0 / 3.0).abs() < 1e-12, "{view}: priced noise variance");
+            assert_eq!(r["arora_ge"]["sample_cap"].as_u64(), Some(PT6_JOINT_KEY_ROW_CAP));
+        }
+        let bits = row("one_corrupt")["summary"]["classical_bits"].as_f64().unwrap();
+        assert!(bits >= PT6_ONE_CORRUPT_MIN_BITS, "one-corrupt estimate 2^{bits} below the 2^{PT6_ONE_CORRUPT_MIN_BITS} floor");
     }
 
     /// Tooth: a key re-derived from the same seed holds the same secret and the same counter, so a copy

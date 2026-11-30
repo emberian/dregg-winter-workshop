@@ -28,9 +28,12 @@ def load(d):
     runs = {}
     for f in sorted(glob.glob(os.path.join(d, "*.json"))):
         try:
-            r = json.load(open(f))
+            with open(f) as fh:
+                r = json.load(fh)
         except json.JSONDecodeError:
-            continue  # a cancelled placeholder
+            print(f"{f}: not a result (cancelled or truncated); skipped")
+            continue
+        r["_file"] = f
         runs.setdefault(r["arm"], []).append(r)
     return runs
 
@@ -70,6 +73,9 @@ def read(d, out, data=None, boot=2000):
     res = {"arms": {}, "comparisons": []}
     win = {}
     for arm, rs in sorted(runs.items()):
+        seeds = [r["args"]["seed"] for r in rs]
+        if len(seeds) != len(set(seeds)):
+            raise SystemExit(f"{arm}: the same seed appears twice: {[r['_file'] for r in rs]}")
         bad = [r["args"]["seed"] for r in rs if r.get("nonfinite_steps") or r.get("diverged_at")]
         if bad:
             print(f"{arm}: seeds {bad} had non-finite steps; they are excluded")
@@ -95,6 +101,10 @@ def read(d, out, data=None, boot=2000):
         a = res["arms"][arm]
         print(f"{arm:12s} seeds {a['seeds']}  test bpb {a['test_bpb_mean']:.4f}  range {a['seed_range']:.4f}  "
               f"params {a['params']:>9,}  depth {a['fhe_product_depth']}")
+    for key in ("steps", "T"):
+        vals = {r["args"][key] for rs in runs.values() for r in rs}
+        if len(vals) > 1:
+            raise SystemExit(f"runs with different {key} in one directory: {vals}")
     rng = np.random.default_rng(0)
     for x, y, claim in COMPARISONS:
         if x not in win or y not in win:
@@ -102,7 +112,7 @@ def read(d, out, data=None, boot=2000):
         dw = np.array(win[y]) - np.array(win[x])  # positive: x better
         bs = dw[rng.integers(0, len(dw), size=(boot, len(dw)))].mean(1)
         lo, hi = float(np.quantile(bs, 0.025)), float(np.quantile(bs, 0.975))
-        diff = res["arms"][y]["test_bpb_mean"] - res["arms"][x]["test_bpb_mean"]
+        diff = float(dw.mean())  # equals the difference of seed means: every window scores T/2 bytes
         rng_max = max(res["arms"][x]["seed_range"], res["arms"][y]["seed_range"])
         called = (lo > 0 or hi < 0) and abs(diff) > rng_max
         verdict = ("yes" if diff > 0 else "no, the reverse") if called else "no difference called"
@@ -118,7 +128,7 @@ def read(d, out, data=None, boot=2000):
                 res.setdefault("gap_recovered", {})[arm] = r
                 print(f"{arm:12s} recovers {100 * r:5.1f}% of the flat2 -> flat8 gap ({gap:.4f} bpb)")
     if data:
-        T = next(iter(runs.values()))[0]["args"]["T"]
+        T = next(r["args"]["T"] for rs in runs.values() for r in rs)  # one T: checked above
         res["byte_bigram_test_bpb"] = bigram(data, T)
         print(f"byte bigram floor on the same windows: {res['byte_bigram_test_bpb']:.4f} bpb")
     if out:

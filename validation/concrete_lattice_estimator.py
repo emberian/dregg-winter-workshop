@@ -63,7 +63,7 @@ TM_SECRET_ROW_CAP = 1 << 24  # validation/src/custody.rs: rows one connector sec
 
 # Per-custodian share distributions (exact pmfs) and what each view leaves the attacker.
 UNIFORM_TERNARY_PMF = {-1: 1.0 / 3.0, 0: 1.0 / 3.0, 1: 1.0 / 3.0}
-TIER1_SHARE_PMF = {-1: 1.0 / 9.0, 0: 7.0 / 9.0, 1: 1.0 / 9.0}   # subring_ct_pt: next_mod(9) in {0, 1}
+TIER1_SHARE_PMF = UNIFORM_TERNARY_PMF                            # subring_ct_pt: pt6_ternary, next_mod(3) - 1
 CMLWE_SHARE_PMF = {-1: 1.0 / 6.0, 0: 2.0 / 3.0, 1: 1.0 / 6.0}   # compact_mlwe: next_mod(6) in {0, 1}
 VIEW_NOTES = {
     "joint": "outsider view: all three custodian shares unknown",
@@ -199,17 +199,17 @@ def param_sets() -> list[dict]:
             plaintext=dict(t=P61, delta=1 << 27), threshold_decryption=True, sample_cap=TM_SECRET_ROW_CAP,
             note="N = 2304 is the half-size C_127^(7) ring at the same 88-bit modulus" if n == 2304 else "deployed TM-HSS ring",
         ))
-    # dark-pouw Tier-1: s = s_0 + s_1 + s_2, each sparse ternary (P(+-1) = 1/9 each, L1 in [400, 570]);
-    # e = e_0 + e_1 + e_2, e_p in {-1,0,1} with P(+-1) = 1/8 each. Threat model: one corrupt custodian.
+    # dark-pouw Tier-1: s = s_0 + s_1 + s_2 and e = e_0 + e_1 + e_2, every s_p coefficient and e_p uniform
+    # ternary (`pt6_ternary`). Threat model: one corrupt custodian.
     for honest, view in ((3, "joint"), (2, "one_corrupt"), (1, "two_corrupt")):
         sec_pmf = share_sum_pmf(TIER1_SHARE_PMF, honest)
         sets.append(dict(
             name=f"darkpouw_tier1_pt6_n2304_{view}",
             source="crates/dark-pouw/src/subring_ct_pt.rs (keygen_pt6_3custodian, encrypt_3custodian_shares)",
             ring="C_127^(7)[Y]/(Y^128+1)", ny=128, n=2304, q=Q_PT6,
-            secret=dict(kind=f"sum_of_{honest}_sparse_ternary_p2/9", var=honest * 2.0 / 9.0,
+            secret=dict(kind=f"sum_of_{honest}_uniform_ternary", var=honest * 2.0 / 3.0,
                         p_nonzero=1 - sec_pmf[0], pmf=sec_pmf),
-            error=dict(kind=f"sum_of_{honest}_quarter_ternary", var=honest * 0.25, support=2 * honest + 1),
+            error=dict(kind=f"sum_of_{honest}_uniform_ternary", var=honest * 2.0 / 3.0, support=2 * honest + 1),
             plaintext=dict(t=None, delta=1 << 20), threshold_decryption=True, sample_cap=PT6_JOINT_KEY_ROW_CAP,
             note=VIEW_NOTES[view],
         ))

@@ -72,7 +72,12 @@ fn weights(p: &Params, rows: usize, json: Option<&str>) {
     let (n, nn, slots) = (p.n(), p.n() * p.n(), p.big_n());
     let (ej, ei) = p.split.unwrap();
     let (k, cols) = (n << ei, n << ej);
-    eprintln!("weight layout {p:?}: {} batches of X {rows} x {k}, W^T {k} x {cols}, {slots} slots", 1usize << (p.e - ej - ei));
+    eprintln!(
+        "weight layout {p:?}: {} batches of X {rows} x {k}, W^T {k} x {cols}, {slots} slots; samples live in |G_L| = 2^{}, |G_R| = 2^{}",
+        1usize << (p.e - ej - ei),
+        2 * p.m + p.left_free().1,
+        2 * p.m + p.right_free().1
+    );
     let t0 = Instant::now();
     let pb = Public::new(*p, [0x5a; 16]);
     let public_s = t0.elapsed().as_secs_f64();
@@ -115,13 +120,36 @@ fn weights(p: &Params, rows: usize, json: Option<&str>) {
     let pass_s = t0.elapsed().as_secs_f64();
     let exp: Vec<f64> = per.iter().map(|x| x.0).collect();
     let mean = exp.iter().sum::<f64>() / 3.0;
+    // Roofline: this core's raw AES block and lazy multiply-accumulate rates, the protocol's exact counts per party,
+    // and the floor they imply, beside the measured split.
+    let aes_ns = {
+        let a = dark_nonlin::aes_ggm::Aes128::new(&[3; 16]);
+        let mut blocks = vec![[7u8; 16]; 1 << 16];
+        let t0 = Instant::now();
+        for _ in 0..32 {
+            a.encrypt_blocks(&mut blocks);
+        }
+        t0.elapsed().as_secs_f64() * 1e9 / (32 << 16) as f64
+    };
+    let mac_ns = pass_s * 1e9 / (slots * rows * n * n) as f64;
+    let leaf_words = 2 * p.c * p.c * pb.layout.eval_words(); // two partners, c^2 sums
+    let aes_blocks = leaf_words + leaf_words / 4; // one per leaf word, two per internal node (one node per leaf)
+    let macs = p.c * p.c * slots * rows * n * n; // c^2 rows-row products per slot
+    let psi_butterflies = p.c * p.c * p.len() * (p.m + p.e); // c^2 transforms over the m + e Walsh-Hadamard bits
+    let floor_spfss = aes_blocks as f64 * aes_ns * 1e-9;
+    let floor_mm = macs as f64 * mac_ns * 1e-9;
+    let m0 = &per[0].1;
+    eprintln!(
+        "roofline (party 0): AES {aes_ns:.2} ns/block, MAC {mac_ns:.2} ns; ideal: {leaf_words} leaf words ({aes_blocks} AES blocks, floor {floor_spfss:.2} s) vs measured point functions {:.2} s; {macs} MACs (floor {floor_mm:.2} s) vs measured matmul {:.2} s; {psi_butterflies} Psi butterflies vs measured {:.2} s",
+        m0.spfss, m0.matmul, m0.psi
+    );
     let batches = 1usize << (p.e - ej - ei);
     let opened = 2 * rows * k * 8 * batches;
     println!("weights n {n} rows {rows} k {k} cols {cols} c {} t {}: seed/party {:.1} MB  gen {gen_s:.2} s  setup B_p {setup_s:.2} s  expand/party {mean:.2} s  one {rows}-row pass {pass_s:.3} s  expand/pass {:.1}  D bytes sent/party {opened}",
         p.c, p.t, seed[0] as f64 / 1e6, mean / pass_s);
     if let Some(path) = json {
         let times: Vec<String> = per.iter().map(|(s, t)| format!("{{\"total_s\":{s:.4},\"sparse_dense_s\":{:.4},\"spfss_s\":{:.4},\"psi_s\":{:.4},\"matmul_s\":{:.4}}}", t.sparse_dense, t.spfss, t.psi, t.matmul)).collect();
-        let body = format!("{{\"bench\":\"bench_matpcg_weights\",\"m\":{},\"n\":{n},\"e_j\":{ej},\"e_i\":{ei},\"e_r\":{},\"rows\":{rows},\"k\":{k},\"cols\":{cols},\"c\":{},\"t\":{},\"threads\":1,\"public_s\":{public_s:.3},\"setup_right_value_s_per_party\":{setup_s:.3},\"gen_s\":{gen_s:.3},\"seed_bytes_per_party\":{seed:?},\"expand_s_per_party\":{exp:?},\"row_pass_s\":{pass_s:.4},\"d_bytes_sent_per_party\":{opened},\"parties\":[{}],\"relation_checked_slots\":[0,{}],\"buckets\":{},\"eval_words_per_product\":{}}}\n",
+        let body = format!("{{\"bench\":\"bench_matpcg_weights\",\"m\":{},\"n\":{n},\"e_j\":{ej},\"e_i\":{ei},\"e_r\":{},\"rows\":{rows},\"k\":{k},\"cols\":{cols},\"c\":{},\"t\":{},\"threads\":1,\"public_s\":{public_s:.3},\"setup_right_value_s_per_party\":{setup_s:.3},\"gen_s\":{gen_s:.3},\"seed_bytes_per_party\":{seed:?},\"expand_s_per_party\":{exp:?},\"row_pass_s\":{pass_s:.4},\"d_bytes_sent_per_party\":{opened},\"parties\":[{}],\"relation_checked_slots\":[0,{}],\"buckets\":{},\"eval_words_per_product\":{},\"roofline\":{{\"aes_ns_per_block\":{aes_ns:.3},\"mac_ns\":{mac_ns:.3},\"leaf_words\":{leaf_words},\"aes_blocks\":{aes_blocks},\"macs\":{macs},\"psi_butterflies\":{psi_butterflies},\"floor_spfss_s\":{floor_spfss:.3},\"floor_matmul_s\":{floor_mm:.3}}}}}\n",
             p.m, p.e - ej - ei, p.c, p.t, times.join(","), slots - 1, pb.layout.buckets, pb.layout.eval_words());
         std::fs::write(path, body).unwrap();
         eprintln!("wrote {path}");

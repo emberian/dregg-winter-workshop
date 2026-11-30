@@ -41,8 +41,9 @@ CLEN's pieces:
     multiply by a public vector, with no key switch and no noise growth.
   - There is no wrap while `T + s <= n`. At `n = 512` a 256-token batch can carry shifts of up to 256, not the
     proposal's 1,024-token window. That needs either a larger ring or half-occupied ciphertexts.
-  - Public taps cost one memory pass per tap and channel, about 0.7 µs. At `d = 1024` with 16 taps that is
-    11 ms per 512 tokens and plaintext prime, under 0.1% of a block in every row of the table below.
+  - Public taps cost one pass over a ciphertext per tap: about 1.4 µs for two components and two RNS limbs,
+    read and written at 432 GB/s. The script bills it per channel, which is 18 times generous. At `d = 1024` with
+    16 taps that is 45 ms per block for both plaintext primes, under 0.5% of a block in every row below.
   - **The cheap case is taps shared by a ciphertext's 18 channels.** An operand ciphertext holds 18 channels,
     one per `W`-slot (`encode_x` in `c127_ctct_lora.rs`).
     - A tap shared by all 18 is the small-norm multiplier `w X^s`, and it grows the noise by `|w|`.
@@ -99,9 +100,10 @@ for one plaintext prime, and exact CRT runs both, so every device and bus figure
 | 2048 | public | dense bilinear | 269 s | 97% | 35 | 31 s | 301 s | 587 ms |
 
 - **Secret weights.** Every weight product is then a `ct x ct` product. Magnitude still forces most of the
-  refreshes; the router needs 39 instead of 35. The totals rise by 4-8%.
+  refreshes, but the noise budget adds four to the router (39 instead of 35). Conversions are 92-93% of
+  compute, and the totals rise by 4-9%.
 - **Decoding.** One token at a time does not amortise the 512-token ring, so a decoded token costs the whole
-  per-512-token total: 148-301 s.
+  per-512-token total: 148-301 s with public weights, 154-324 s with secret weights.
 - **Refreshes are round trips.** Thirty-one to thirty-nine per pass means as many network round trips and
   client decrypt/encrypt steps, neither of which is counted.
 
@@ -124,13 +126,14 @@ Inputs and assumptions (`MEASURED` and `ASSUMED` in the script and the JSON):
 What the table says, and what it does not:
 
 - **The proposal's accounting is wrong, and its 385 ms/token holds only as a prefill average.**
-  - Its arithmetic, `8 x 30 ms + 16 x 9 ms`, uses the per-batch relinearization time. Read per 512-token
-    batch, it is 0.75 ms/token, and the corrected model is about 400x that.
+  - Its arithmetic, `8 x 30 ms + 16 x 9 ms` (the proposal's own figures: 30 ms is roughly our measured
+    relinearization; the 9 ms `ct x pt` GEMM is not a primitive we have measured), uses per-batch times. Read
+    per 512-token batch it is 0.75 ms/token, and the corrected model is 390-840x that.
   - Read per token, the corrected model gives 290-630 ms over a 512-token prefill at `d = 1024-2048`.
-  - Single-stream decoding gives 148-301 s per token.
+  - Single-stream decoding gives 148-324 s per token.
   - The sources of the gap:
     - the router's gate times the expert output is a second sequential product;
-    - elementwise products need packing conversions (93-98% of compute) and new plaintext primes;
+    - elementwise products need packing conversions (92-98% of compute) and new plaintext primes;
     - exact BGV needs a refresh four to five times per block;
     - both plaintext primes run.
 - **The conversions are what to attack.** Under these estimates, any FHE-native student for this encoding

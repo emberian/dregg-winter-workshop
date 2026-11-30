@@ -111,12 +111,13 @@ impl Rsqrt {
     }
 }
 
-/// `x' rsqrt(sum_j x'_j^2 / D + c / D)` per row (`rows x d`): `x'` at `2^24` (for the output) and at `2^20` (for the
-/// sum of squares; the client sends both encodings of its own values), `c` at `2^32`; output at `2^24`.
-pub fn rms_norm(p: &mut Party, x: &Au, x20: &Au, c: &Au, d: usize) -> Au {
-    let rows = x.len() / d;
+/// The per-row scalar of RMSNorm, `rsqrt(sum_j x'_j^2 / D + c / D)` (`rows x d` in, `rows` out): `x'` at `2^20`, `c` at
+/// `2^32`, output at `2^24`, at most `2 sqrt(d)`. This is all of [`rms_norm`] but its last product: a client that
+/// defers the norm (`RMS_SCALE`) multiplies its own `x` by this after its projection, `RMSNorm(x) W = s (x * g) W`, so
+/// the `d` products per row of `mul_rows`, their truncations and the `d`-wide opening are gone.
+pub fn rms_scale(p: &mut Party, x20: &Au, c: &Au, d: usize) -> Au {
+    let rows = x20.len() / d;
     assert_eq!(c.len(), rows);
-    assert_eq!(x20.len(), x.len());
     let sq = p.square(x20); // x'^2 <= 1, at 2^40
     let ss = sq.lin(|v| row_sums(v, d)); // <= d 2^40 <= 2^53, at 2^40
     let ss = tv(p, &ss, 54, 8); // at 2^32, c's scale (one truncation per row)
@@ -129,11 +130,77 @@ pub fn rms_norm(p: &mut Party, x: &Au, x20: &Au, c: &Au, d: usize) -> Au {
     // per row: ys = y sqrt(d / W) (the constant at 2^24) = rsqrt(mean x'^2 + c / d) <= 2 sqrt(d), at 2^24
     let sd = ((d as f64 / (1u64 << lw) as f64).sqrt() * (1u64 << 24) as f64).round() as u64;
     let ys = y.lin(|v| v.iter().map(|&a| fp61_mul(a, sd)).collect());
-    let ys = tv(p, &ys, rs.y_int + rs.fy + 24 + 1, rs.fy);
+    tv(p, &ys, rs.y_int + rs.fy + 24 + 1, rs.fy)
+}
+
+/// `x' rsqrt(sum_j x'_j^2 / D + c / D)` per row (`rows x d`): `x'` at `2^24` (for the output) and at `2^20` (for the
+/// sum of squares; the client sends both encodings of its own values), `c` at `2^32`; output at `2^24`.
+pub fn rms_norm(p: &mut Party, x: &Au, x20: &Au, c: &Au, d: usize) -> Au {
+    assert_eq!(x20.len(), x.len());
+    let ys = rms_scale(p, x20, c, d);
     // x' ys = x / rms, |.| <= sqrt(d); |x'| <= 1 at 2^24 times ys < 2^(log2(2 sqrt d) + 24)
     let pr = p.mul_rows(x, &ys, d);
     let ob = 48 + (((d as f64).sqrt() * 2.0).log2().ceil() as u32) + 1;
     tv(p, &pr, ob, 24)
+}
+
+/// `GELU` with the tanh approximation (`gelu_pytorch_tanh`, Gemma's MLP activation).
+pub fn gelu_tanh(x: f64) -> f64 {
+    0.5 * x * (1.0 + ((2.0 / std::f64::consts::PI).sqrt() * (x + 0.044715 * x * x * x)).tanh())
+}
+
+/// `GELU` (tanh form) on `[-64, 64)` with the SiLU table's layout (512 quadratic buckets of width `1/4`, `Q46`), so
+/// the client window and the input tick are the same as for `SILU`.
+pub fn gelu_table() -> VecSplineTable {
+    let t = VecSplineTable::from_fn(9, 15, 2, 46, -GATE_ABS, 2.0 * GATE_ABS, gelu_tanh);
+    let bucket = t.width / t.buckets() as f64;
+    assert!(GATE_WINDOW <= GATE_ABS - 2.0 * bucket, "gate window reaches the table's last bucket");
+    t
+}
+
+/// `GELU(g) u` (Gemma's GeGLU), with [`swiglu_op`]'s windows and scales.
+pub fn geglu_op(p: &mut Party, g: &Au, u: &Au) -> Au {
+    let t = [gelu_table()];
+    let spec = SplineSpec { tables: &t, tab_of: None, in_frac: GATE_FRAC, val_bits: GATE_FRAC + 6 };
+    let s = p.spline_to_v(&spec, g, OUT_FRAC, 7); // |gelu| < 64, at 2^24
+    let pr = p.mul(&s, u);
+    tv(p, &pr, 42 + 15, 42 - OUT_FRAC)
+}
+
+/// No parent: the node hangs off the cached prefix (a root of the draft tree).
+pub const TREE_ROOT: u32 = u32::MAX;
+
+/// The tree-attention mask of a draft tree of `b = parents.len()` nodes appended after `cached` tokens, for
+/// `rows = heads b` score rows of `cols = cached + b` entries (row `r` is node `r % b`): node `i` sees every cached
+/// token and exactly the nodes on its own root path, itself included (`true` = masked). A node's parent must come
+/// before it (`parents[i] < i` or [`TREE_ROOT`]); the rows of a chain (`parents[i] = i - 1`) are the causal mask.
+pub fn tree_mask(parents: &[u32], cached: usize, rows: usize, cols: usize) -> Result<Vec<bool>, String> {
+    let b = parents.len();
+    if b == 0 || rows % b != 0 || cols != cached + b {
+        return Err(format!("tree mask: {b} nodes do not fit {rows} rows of {cols} = {cached} cached + nodes"));
+    }
+    let mut on_path = vec![false; b * b]; // on_path[i * b + j]: node j is on node i's root path
+    for i in 0..b {
+        let pa = parents[i];
+        if pa != TREE_ROOT {
+            let pa = pa as usize;
+            if pa >= i {
+                return Err(format!("tree mask: node {i} has parent {pa}, not an earlier node"));
+            }
+            for j in 0..b {
+                on_path[i * b + j] = on_path[pa * b + j];
+            }
+        }
+        on_path[i * b + i] = true;
+    }
+    let mut m = vec![false; rows * cols];
+    for r in 0..rows {
+        let i = r % b;
+        for j in 0..b {
+            m[r * cols + cached + j] = !on_path[i * b + j];
+        }
+    }
+    Ok(m)
 }
 
 pub fn silu_op(p: &mut Party, g: &Au) -> Au {
@@ -170,4 +237,67 @@ pub fn soft_max(p: &mut Party, s: &Au, masked: &[bool], len: usize) -> Au {
     let inv = tv(p, &inv, 2 * rs.fy + lw + 1, 2 * rs.fy - 24 + lw); // 1 / sum, at 2^24
     let pr = p.mul_rows(&e, &inv, len); // <= 1, at 2^48
     tv(p, &pr, 49, 24)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Node `i`'s root path by walking parents (independent of [`tree_mask`]'s row propagation).
+    fn path(parents: &[u32], i: usize) -> Vec<usize> {
+        let mut v = vec![i];
+        let mut k = parents[i];
+        while k != TREE_ROOT {
+            v.push(k as usize);
+            k = parents[k as usize];
+        }
+        v
+    }
+
+    #[test]
+    fn tree_mask_of_a_chain_is_the_causal_mask() {
+        let (b, cached, heads) = (6usize, 5usize, 3usize);
+        let parents: Vec<u32> = (0..b).map(|i| if i == 0 { TREE_ROOT } else { (i - 1) as u32 }).collect();
+        let m = tree_mask(&parents, cached, heads * b, cached + b).unwrap();
+        for r in 0..heads * b {
+            for j in 0..cached + b {
+                assert_eq!(m[r * (cached + b) + j], j > cached + r % b, "row {r} col {j}");
+            }
+        }
+    }
+
+    #[test]
+    fn tree_mask_hides_every_other_branch() {
+        // two roots; node 1 and 2 are siblings under 0, 5 a sibling subtree of 3 under 1
+        let parents = [TREE_ROOT, 0, 0, 1, 2, 1, TREE_ROOT, 6];
+        let (b, cached) = (parents.len(), 4usize);
+        let m = tree_mask(&parents, cached, 2 * b, cached + b).unwrap();
+        for r in 0..2 * b {
+            let p = path(&parents, r % b);
+            for j in 0..cached {
+                assert!(!m[r * (cached + b) + j]);
+            }
+            for j in 0..b {
+                assert_eq!(m[r * (cached + b) + cached + j], !p.contains(&j), "node {} sees node {j}", r % b);
+            }
+        }
+        // a sibling's row differs from its sibling's in exactly the two siblings' columns
+        let (r1, r2) = (1usize, 2usize);
+        let diff: Vec<usize> = (0..cached + b).filter(|&j| m[r1 * (cached + b) + j] != m[r2 * (cached + b) + j]).collect();
+        assert_eq!(diff, vec![cached + 1, cached + 2]);
+    }
+
+    #[test]
+    fn rejects_parent_at_or_after_its_child() {
+        assert!(tree_mask(&[TREE_ROOT, 1], 3, 2, 5).is_err()); // a node as its own parent
+        assert!(tree_mask(&[TREE_ROOT, 2, 0], 3, 3, 6).is_err()); // a forward edge (cycle candidate)
+        assert!(tree_mask(&[TREE_ROOT, 0, 1], 3, 3, 6).is_ok());
+    }
+
+    #[test]
+    fn rejects_tree_that_does_not_fit_the_rows() {
+        assert!(tree_mask(&[TREE_ROOT, 0, 0], 4, 4, 7).is_err()); // 4 rows for 3 nodes
+        assert!(tree_mask(&[TREE_ROOT, 0, 0], 4, 6, 8).is_err()); // cols != cached + nodes
+        assert!(tree_mask(&[], 4, 1, 4).is_err());
+    }
 }
