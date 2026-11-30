@@ -9,9 +9,10 @@
 //! open the output to the client with its MAC shares. The client accepts the output only if `sum m = Delta sum y`.
 //! Threat model and checks: `notes/bonsai27b-3proc-malicious.md` (at most one actively malicious custodian, abort).
 //!
-//! Request frame (little-endian): `b"DNL1"`, `op: u8`, `rows: u32`, `cols: u32`, then the arrays of the op as
-//! `n: u64` + `n` shares (`u64`), and for `SOFT_MAX` the public mask (`rows cols` bits). Ops: 1 `RMS_NORM` (`x'`,
-//! `c`), 2 `SILU` (`g`), 3 `SWIGLU` (`g`, `u`), 4 `SOFT_MAX` (`s`, mask), 0 quit (reply: stats JSON).
+//! Request frame (little-endian): `b"DNL2"`, `op: u8`, `rows: u32`, `cols: u32`, then the arrays of the op as
+//! `n: u64` + `n` shares (`u64`), and for `SOFT_MAX` the public mask (`rows cols` bits). Ops: 1 `RMS_NORM` (`x'` at
+//! `2^24`, `x'` at `2^20`, `c`), 2 `SILU` (`g`), 3 `SWIGLU` (`g`, `u`), 4 `SOFT_MAX` (`s`, mask), 0 quit (reply: stats
+//! JSON).
 //!
 //! `--selftest [--weaken C] [--tamper CLASS:CUSTODIAN]` runs the client side here: random inputs in the op windows,
 //! all four ops, outputs against an `f64` reference.
@@ -113,13 +114,17 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     loop {
         let req = p.net.client.recv().map_err(|e| format!("client: {e}"))?;
         let mut r = Reader { b: &req, o: 0 };
-        if r.take(4) != b"DNL1" {
+        if r.take(4) != b"DNL2" {
             return Err("bad request magic".into());
         }
         let op = r.take(1)[0];
         let (rows, cols) = (r.u32() as usize, r.u32() as usize);
         if op != OP_QUIT && (rows == 0 || cols == 0) {
             return Err("empty shape".into());
+        }
+        // RMS_NORM and SOFT_MAX rows: the rsqrt keeps >= 18 fraction bits up to 8192 entries
+        if (op == OP_RMS_NORM || op == OP_SOFT_MAX) && cols > 8192 {
+            return Err("rows longer than 8192 entries".into());
         }
         let t0 = Instant::now();
         let name = ["quit", "rms_norm", "silu", "swiglu", "soft_max"].get(op as usize).copied().ok_or("unknown op")?;
@@ -148,13 +153,13 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
         p.stage(&format!("{name}_in"));
         let y = match op {
             OP_RMS_NORM => {
-                let (x, c) = (r.arr(), r.arr());
-                if x.len() != rows * cols || c.len() != rows {
+                let (x, x20, c) = (r.arr(), r.arr(), r.arr());
+                if x.len() != rows * cols || x20.len() != rows * cols || c.len() != rows {
                     return Err("rms_norm: shape".into());
                 }
-                let (xa, ca) = (p.auth3(&x), p.auth3(&c));
+                let (xa, x20a, ca) = (p.auth3(&x), p.auth3(&x20), p.auth3(&c));
                 p.stage(name);
-                ops::rms_norm(&mut p, &xa, &ca, cols)
+                ops::rms_norm(&mut p, &xa, &x20a, &ca, cols)
             }
             OP_SILU => {
                 let g = r.arr();
@@ -271,7 +276,7 @@ impl Client {
     fn call(&mut self, op: u8, rows: usize, cols: usize, arrays: &[Vec<u64>], mask: Option<&[bool]>) -> Result<Vec<f64>, String> {
         let shared: Vec<[Vec<u64>; 3]> = arrays.iter().map(|a| self.share(a)).collect();
         for i in 0..3 {
-            let mut m = b"DNL1".to_vec();
+            let mut m = b"DNL2".to_vec();
             m.push(op);
             m.extend_from_slice(&(rows as u32).to_le_bytes());
             m.extend_from_slice(&(cols as u32).to_le_bytes());
@@ -286,12 +291,18 @@ impl Client {
         }
         let outs: Result<Vec<Vec<u8>>, _> = self.links.iter_mut().map(|l| l.recv()).collect();
         let outs = outs.map_err(|e| format!("CUSTODIAN_ABORT ({e})"))?;
-        let parse = |m: &[u8]| -> (u32, Vec<u64>) {
-            let tl = u32::from_le_bytes(m[..4].try_into().unwrap()) as usize;
-            (u32::from_le_bytes(m[4 + tl..8 + tl].try_into().unwrap()), dec_u64(&m[8 + tl..]))
+        let parse = |m: &[u8]| -> Option<(u32, Vec<u64>)> {
+            let tl = u32::from_le_bytes(m.get(..4)?.try_into().ok()?) as usize;
+            if m.len() < 8 + tl || (m.len() - 8 - tl) % 8 != 0 {
+                return None;
+            }
+            Some((u32::from_le_bytes(m[4 + tl..8 + tl].try_into().ok()?), dec_u64(&m[8 + tl..])))
         };
-        let parts: Vec<_> = outs.iter().map(|m| parse(m)).collect();
-        let n = parts[0].1.len();
+        let parts: Vec<_> = outs.iter().map(|m| parse(m)).collect::<Option<Vec<_>>>().ok_or("CLIENT_FRAME_REJECT")?;
+        let n = rows * cols;
+        if parts.iter().any(|p| p.1.len() != n) {
+            return Err("CLIENT_SHAPE_REJECT".into());
+        }
         let y: Vec<u64> = (0..n).map(|i| fp61_add(fp61_add(parts[0].1[i], parts[1].1[i]), parts[2].1[i])).collect();
         let macs: Result<Vec<Vec<u8>>, _> = self.links.iter_mut().map(|l| l.recv()).collect();
         let macs = macs.map_err(|e| format!("CUSTODIAN_ABORT ({e})"))?;
@@ -308,7 +319,7 @@ impl Client {
     fn quit(mut self) -> Result<Vec<String>, String> {
         let mut stats = Vec::new();
         for l in self.links.iter_mut() {
-            let mut m = b"DNL1".to_vec();
+            let mut m = b"DNL2".to_vec();
             m.push(OP_QUIT);
             m.extend_from_slice(&[0u8; 8]);
             l.send(&m).map_err(|e| e.to_string())?;
@@ -391,6 +402,7 @@ fn run_ops(c: &mut Client, seed: u64) -> Result<(Vec<(&'static str, f64, usize)>
         x.extend((0..d).map(|_| (g.f() * 2.0 - 1.0) * 2.5e-4));
         x.extend((0..d).map(|j| if j == 77 { 1024.0 } else { 0.0 }));
         let mut xs = Vec::new();
+        let mut x20 = Vec::new();
         let mut cs = Vec::new();
         for r in 0..rows {
             let row = &x[r * d..(r + 1) * d];
@@ -408,9 +420,10 @@ fn run_ops(c: &mut Client, seed: u64) -> Result<(Vec<(&'static str, f64, usize)>
             let e = ex.max(ec);
             let sc = (2f64).powi(-e);
             xs.extend(row.iter().map(|&v| fp_of(v * sc, ops::X_FRAC)));
+            x20.extend(row.iter().map(|&v| fp_of(v * sc, 20)));
             cs.push(fp_of(d as f64 * eps * sc * sc, 32));
         }
-        let y = c.call(OP_RMS_NORM, rows, d, &[xs, cs], None)?;
+        let y = c.call(OP_RMS_NORM, rows, d, &[xs, x20, cs], None)?;
         let mut err = 0f64;
         for r in 0..rows {
             let row = &x[r * d..(r + 1) * d];
@@ -492,9 +505,9 @@ fn selftest_main(args: &[String]) -> Result<(), String> {
     // tolerances: max abs error per op (outputs of O(1); RMS_NORM outputs reach sqrt(D))
     // Absolute error budgets. SILU: the table's two-window worst case 2.0e-4, the input's rounding to the tick
     // (2^-18 times the slope <= 1.1) and the output's (2^-25): 2.05e-4. SWIGLU: that times |up| <= 256 plus up's
-    // rounding (2^-19 times |silu| < 64): 5.3e-2. RMS_NORM: relative 2e-6 (the 2^-25 constant, Newton at 2^-20,
-    // the 2^-16 copy behind the sum of squares) on outputs up to sqrt(5120) = 71.6, plus output rounding: 1.5e-4 is
-    // the bound; outputs of O(1) see about 1e-6. SOFT_MAX: exp table and its rounding (2e-6 relative), 1/sum at
+    // rounding (2^-19 times |silu| < 64): 5.3e-2. RMS_NORM: the 2^-25 constant, Newton at 2^-fy (fy >= 19) and the
+    // 2^-20 encoding of x' behind the sum of squares, on outputs up to sqrt(5120) = 71.6 (the sparse row): 1.5e-4;
+    // outputs of O(1) see about 1e-6. SOFT_MAX: exp table and its rounding (2e-6 relative), 1/sum at
     // 2^-23 (relative 2.4e-7) on probabilities <= 1: 2.5e-6.
     let tol = [("rms_norm", 1.5e-4), ("silu", 2.05e-4), ("swiglu", 5.3e-2), ("soft_max", 2.5e-6)];
     // (RMS_NORM: the sum of squares from a 2^-20 copy of x' and one carry give relative 2^-19 on the sparse row's
