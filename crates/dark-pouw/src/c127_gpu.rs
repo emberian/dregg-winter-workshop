@@ -1896,8 +1896,16 @@ pub mod gate {
         let u = g.batched(|g| g.relin_accumulate(&c2, &c3, &keys.k_z, &keys.k_xz));
         g.fuse_ip = saved_ip;
         let restored = g.write(a, &good);
-        let u = u?;
-        restored?;
+        let u = match (u, restored) {
+            (Ok(u), Ok(())) => u,
+            (Err(e), Ok(())) => return Err(e),
+            (Ok(u), Err(r)) => {
+                let [u0, u1] = u;
+                free_all(g, u0.into_iter().chain(u1));
+                return Err(format!("restoring the corrupted key word failed: {r}"));
+            }
+            (Err(e), Err(r)) => return Err(format!("{e}; restoring the corrupted key word also failed: {r}")),
+        };
         let ran = count(g, "ks_ntt") > before;
         let mut mism = 0;
         for comp in 0..2 {
@@ -2373,22 +2381,24 @@ pub mod bench {
     }
 
     /// The `HybridR2` LoRA forward pass stage by stage and whole, CPU against device (operands and keys resident),
-    /// RX 6750 XT issue rates for the basis-conversion roofline: 40 CUs x 64 lanes at the 2.6 GHz boost clock;
-    /// 32-bit `v_mul_lo/hi_u32` at a quarter of that, packed `v_dot4_u32_u8` at full rate.
+    /// RX 6750 XT issue rate for the basis-conversion roofline: 40 CUs x 64 lanes at the 2.6 GHz boost clock,
+    /// at most one instruction per lane per clock.
     const LANE_HZ: f64 = 2560.0 * 2.6e9;
-    /// Issue slots per 54-bit multiply-accumulate: `mac128` is four 32 x 32 -> 64 products, each a `mul_lo` and
-    /// a `mul_hi` at quarter rate (32 slots); the byte-sliced form is 49 dot products per 4 contraction steps.
-    const SLOTS_NATIVE: f64 = 32.0;
+    /// Issue slots per 54-bit multiply-accumulate, lower bounds: `mac128` is four 32 x 32 -> 64 products, eight
+    /// multiply instructions of at least one slot each; the byte-sliced form is 49 dot products per 4
+    /// contraction steps. AMD does not publish the RDNA2 rates of `v_mul_lo/hi_u32` or `v_dot4_u32_u8`; the
+    /// compiler's cost model has the multiplies at a quarter rate (32 slots), printed as a model, not a bound.
+    const SLOTS_NATIVE: f64 = 8.0;
+    const SLOTS_NATIVE_QUARTER_RATE_MODEL: f64 = 32.0;
     const SLOTS_I8: f64 = 49.0 / 4.0;
 
     /// The basis conversion (`rns_bconv`) through both kernels, interleaved: `alpha = beta` from 1 to 64 (and
     /// C127's `alpha = 1, beta = 2`), at 32,768 points (inputs and outputs inside the 96 MB Infinity Cache) and at
-    /// 4,718,592 points (one `n = 512` R2 component per limb, far past it). Each run is one submission of 4
-    /// conversions; the row is the per-conversion GPU time, minimum of 10 interleaved runs, with the median and
-    /// maximum. Roofline rows: bytes once at 432 GB/s, and the larger of that and the issue-slot count.
-    pub fn bconv(g: &mut GpuFhe, reps: usize) -> Result<Vec<Row>, String> {
+    /// 4,718,592 points (one `n = 512` R2 component per limb: past the cache once `alpha + beta >= 3`). Each run is
+    /// one submission of 4 conversions; the row is the per-conversion GPU time, minimum of 10 interleaved runs,
+    /// with the median and maximum. Roofline rows: DRAM bytes once at 432 GB/s, and the issue-slot lower bound.
+    pub fn bconv(g: &mut GpuFhe) -> Result<Vec<Row>, String> {
         use crate::rns_bconv::{primes_below, Bconv};
-        let _ = reps;
         let mut rows: Vec<Row> = Vec::new();
         let mut push = |phase: String, gpu: Option<(f64, Vec<(&'static str, f64, u64)>)>, bytes: Option<usize>| {
             let (gpu_ms, kernels) = gpu.map_or((None, Vec::new()), |(m, k)| (Some(m), k));
@@ -2439,6 +2449,10 @@ pub mod bench {
                     let issue = macs * slots / LANE_HZ * 1e3;
                     let (ideal, how) = if resident { (issue, "issue slots; data cache-resident") } else { (floor.max(issue), "max of DRAM bytes and issue slots") };
                     push(format!("roofline bconv alpha {alpha} beta {beta}, {npts} points, {what}: protocol ideal ({how})"), Some((ideal, Vec::new())), None);
+                    if !int8 {
+                        let model = macs * SLOTS_NATIVE_QUARTER_RATE_MODEL / LANE_HZ * 1e3;
+                        push(format!("model bconv alpha {alpha} beta {beta}, {npts} points, 64-bit words: multiplies at a quarter rate (compiler cost model, not a bound)"), Some((model, Vec::new())), None);
+                    }
                 }
                 let what = if resident { "DRAM streaming reference, not a floor (data fits the 96 MB cache)" } else { "physical floor (inputs and outputs once through DRAM at 432 GB/s)" };
                 push(format!("roofline bconv alpha {alpha} beta {beta}, {npts} points: {what}"), Some((floor, Vec::new())), Some(bytes));
@@ -2942,10 +2956,14 @@ pub mod bench {
             }
             // A stub label that names no kernel of the unstubbed run of the same schedule would time the whole
             // computation under a stub's name.
-            for (what, fuse_ip, stub) in &variants {
+            for (v, (what, fuse_ip, stub)) in variants.iter().enumerate() {
                 let base = &t[if *fuse_ip { 1 } else { 0 }][0].1;
                 if let Some(l) = stub.iter().find(|l| !base.iter().any(|(k, _, _)| k == *l)) {
                     return Err(format!("bench row '{what}': stubbed label {l} is not dispatched by its schedule"));
+                }
+                // And the stubbed runs really left those kernels out.
+                if let Some(l) = stub.iter().find(|l| t[v].iter().any(|(_, k)| k.iter().any(|(kl, _, _)| kl == *l))) {
+                    return Err(format!("bench row '{what}': stubbed label {l} was dispatched anyway"));
                 }
             }
             for (v, (what, _, _)) in variants.iter().enumerate() {

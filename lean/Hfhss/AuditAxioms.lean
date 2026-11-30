@@ -928,3 +928,11 @@ and zero custom `axiom` declarations.
 /-- info: 'Hfhss.PcgSacrifice.sacrifice_mac_accepts_error_chosen_after_coin' does not depend on any axioms -/
 #guard_msgs in
 #print axioms Hfhss.PcgSacrifice.sacrifice_mac_accepts_error_chosen_after_coin
+
+/-- info: 'Hfhss.RnsBconvBytes.byte_diagonals_nat' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.RnsBconvBytes.byte_diagonals_nat
+
+/-- info: 'Hfhss.RnsBconvBytes.word_product_diagonals' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.RnsBconvBytes.word_product_diagonals
