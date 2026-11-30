@@ -253,9 +253,8 @@ structure StratSpec where
   relations : List (String × Nat)
   deriving Repr
 
-def parseStratified (text : String) : Except String StratSpec := do
-  let s ← Datalog.parseSurface text
-  let domain ← Datalog.circuitKey s ["domain"] "domain"
+/-- Resolve, stratify and size a parsed surface over the domain `[0, domain)`. -/
+def compileSurface (s : Datalog.Surface) (domain : Nat) : Except String StratSpec := do
   unless 1 ≤ domain do throw "the domain must be nonempty"
   let mut clauses : List Clause := []
   for (h, b) in s.rules do
@@ -288,6 +287,10 @@ def parseStratified (text : String) : Except String StratSpec := do
     throw s!"too large: {KH} facts and {KG} ground instances (each at most 2^24)"
   unless c.wf do throw "internal: parsed program is not well-formed"
   pure ⟨c, s.decls.toList.map fun d => (d.name, d.arity)⟩
+
+def parseStratified (text : String) : Except String StratSpec := do
+  let s ← Datalog.parseSurface text
+  compileSurface s (← Datalog.circuitKey s ["domain"] "domain")
 
 /-! ### The program manifest the Rust witness builder reads
 
