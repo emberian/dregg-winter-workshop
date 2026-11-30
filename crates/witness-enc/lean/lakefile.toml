@@ -1,0 +1,16 @@
+name = "witnessenc"
+version = "0.1.0"
+defaultTargets = ["WitnessEnc"]
+
+[[require]]
+name = "panzk"
+git = "https://github.com/emberian/panzk"
+rev = "6ae552b24efb2744ef6030e8f661f8e5192aac34"
+subDir = "lean"
+
+[[lean_lib]]
+name = "WitnessEnc"
+
+[[lean_exe]]
+name = "witnessenc-emit"
+root = "Emit"
