@@ -178,30 +178,35 @@ fn counts_match_the_protocol_ideal() {
     }
 }
 
-/// With two slots per bucket and a one-slot stash the stash fills; the access that finds it full fails with
-/// `Overflow` (it does not drop the block), and every access before it returned the right record.
+/// A legal state with a full stash: one real block moved from its bucket into the single stash slot (the stash may
+/// hold any block). An access to another index removes its block from the path, so the stash is still full when the
+/// block is written back: the access must fail with `Overflow` instead of dropping either block.
 #[test]
 fn stash_overflow_aborts_visibly() {
-    // Z = 2 and a one-slot stash: the client's initial placement fits in the buckets, and an access overflows as soon
-    // as an eviction leaves a block in the stash before the next insertion.
     let p = TreeParams { n_bits: 6, w: 1, z: 2, stash: 1, pack_bits: 3, base_bits: 3 };
     let mut c = TreeCluster::new(p, 5);
     let plain = random_memory(p.n_bits, p.w, 8);
     c.load(&plain);
-    let mut failed = None;
-    for k in 0..400u64 {
-        let i = mix(k) % 64;
-        let idx = c.share_words(&[i]);
-        match c.access_shared([idx[0][0], idx[1][0], idx[2][0]], [Op::Read, Op::Read, Op::Read]) {
-            Ok(r) => assert_eq!(reconstruct(&r).unwrap(), vec![plain[i as usize]], "access {k}"),
-            Err(e) => {
-                failed = Some((k, e));
-                break;
-            }
+    let f = c.lay.trees[0].f();
+    let open_stash = |c: &TreeCluster| reconstruct(&std::array::from_fn(|j| RssVec { a: c.parties[j].trees[0].sa.clone(), b: c.parties[j].trees[0].sb.clone() })).unwrap();
+    assert_eq!(open_stash(&c)[F_VALID], 0, "the initial placement left the stash empty");
+    let buckets = reconstruct(&std::array::from_fn(|j| RssVec { a: c.parties[j].trees[0].a.clone(), b: c.parties[j].trees[0].b.clone() })).unwrap();
+    let moved = 9u64;
+    let slot = buckets.chunks(f).position(|s| s[F_VALID] == 1 && s[F_ID] == 2 * moved + 1).unwrap();
+    for party in c.parties.iter_mut() {
+        let tr = &mut party.trees[0];
+        for k in 0..f {
+            tr.sa[k] = tr.a[slot * f + k];
+            tr.sb[k] = tr.b[slot * f + k];
+            tr.a[slot * f + k] = 0;
+            tr.b[slot * f + k] = 0;
         }
     }
-    let (k, e) = failed.expect("a one-slot stash with Z = 2 never overflowed in 400 accesses");
-    assert!(matches!(e, TreeError::Overflow(_)), "access {k} failed with {e:?}");
+    c.check_invariants().unwrap();
+    assert_eq!(open_stash(&c)[F_ID], 2 * moved + 1);
+    let idx = c.share_words(&[moved + 1]);
+    let r = c.access_shared([idx[0][0], idx[1][0], idx[2][0]], [Op::Read, Op::Read, Op::Read]);
+    assert_eq!(r.err(), Some(TreeError::Overflow("stash full at insertion")));
 }
 
 /// A block whose id field was changed in the shared state (both holders of a component shifted alike, so the

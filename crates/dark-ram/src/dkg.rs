@@ -33,7 +33,8 @@
 //!
 //! ## Cost
 //! Each of `A`, `B` expands its whole tree once (the same AES work as a full evaluation) and keeps one level of
-//! seeds at a time, `16 * 2^(n-3)` bytes per pair in flight. Rounds: `1 + 2 (n - 3) + 5`, shared by all pairs of a
+//! seeds at a time, `16 * 2^(n-3)` bytes per pair in flight. Rounds counted at `A` and `B`: `6 + 2 (n - 3)`, plus one when `L > 1` (the
+//! payload products), plus the key-copy round of [`access_preps`]; shared by all pairs of a
 //! batch.
 
 use crate::dpf::{ctr_block, leaf_blocks, DpfKey, LEAF_BITS, LEAF_SLOTS};
@@ -63,6 +64,21 @@ const P_OT1: u64 = 1; // A receives a * D_B, B sends
 const P_OT2: u64 = 2; // A sends, B receives b * D_A
 const P_MUL: u64 = 3;
 const P_OWN: u64 = 4;
+/// Pairwise zero sharing between `B` and `H` that gives `H` a uniform share of the point and the payload masks.
+const P_RERAND: u64 = 5;
+
+/// Masks `z` shared by `B` and `H` for batch `batch`: `H` takes `z` as its share and `B` subtracts it from its own.
+///
+/// The masked opening ([`PartyCtx::open_masked`]) has party `j` send `X_{j+1} - m_j`; party `j - 1` holds `X_{j+1}`
+/// and so learns `m_j`. Each party must therefore not know the mask share of the party before it: `A` must not
+/// know `H`'s. The generation leaves `r` and `beta` shared between `A` and `B` only, so without this step `H`'s
+/// share would be the public `0` and `A` would recover `r = r_A + r_B`, and with it the index from the opened
+/// shift. With it, `H`'s share `z` comes from a stream `A` does not have, and `H` does not learn `B`'s share
+/// `r_B - z` because `r_B` is uniform to it.
+fn rerandomizer(ctx: &PartyCtx, peer: usize, batch: u64, n: usize) -> Vec<u64> {
+    let mut st = ctx.pair_stream(peer, tag(batch, P_RERAND));
+    (0..n).map(|_| st.word()).collect()
+}
 
 fn tag(batch: u64, purpose: u64) -> u64 {
     assert!(batch < (1 << 58));
@@ -122,6 +138,10 @@ struct Triple {
 /// One round of Beaver multiplications between `A` and `B` (each holds additive shares of `x`, `y`).
 fn mul_round(ctx: &mut PartyCtx, chan: &mut impl Chan3, peer: usize, is_a: bool, x: &[u64], y: &[u64], tr: &[Triple]) -> Result<Vec<u64>, RamError> {
     let n = x.len();
+    if n == 0 {
+        // Both parties skip together: the product count is a function of the public shape.
+        return Ok(Vec::new());
+    }
     assert_eq!(y.len(), n);
     assert_eq!(tr.len(), n);
     let mut msg = Vec::with_capacity(16 * n);
@@ -510,13 +530,16 @@ pub fn access_preps(ctx: &mut PartyCtx, chan: &mut impl Chan3, g: &AesGgm, t0: u
         let [pa, pb, ph] = parties;
         let batch = ctx.next_dkg_batch();
         let pairs = dkg_pairs(ctx, chan, g, parties, n_bits, l, 2 * ts.len(), batch)?;
-        let zeros = vec![0u64; if kind == AccessKind::Modify { w } else { 0 }];
+        let bw = if kind == AccessKind::Modify { w } else { 0 };
+        let per_access = 2 + 2 * bw;
         if ctx.me == ph {
+            let z = rerandomizer(ctx, pb, batch, per_access * ts.len());
             ctx.stats.rounds += 1;
             let (ma, mb) = (chan.recv(pa), chan.recv(pb));
             let (mut oa, mut ob) = (0usize, 0usize);
             let klen = DpfKey::wire_bytes(n_bits, l);
-            for &t in ts.iter() {
+            for (i, &t) in ts.iter().enumerate() {
+                let zi = &z[i * per_access..(i + 1) * per_access];
                 if (ma.len(), mb.len()) != (ts.len() * klen, ts.len() * klen) {
                     return Err(RamError::Malformed("key copy length"));
                 }
@@ -524,19 +547,24 @@ pub fn access_preps(ctx: &mut PartyCtx, chan: &mut impl Chan3, g: &AesGgm, t0: u
                 let kb = DpfKey::from_bytes(&mb[ob..ob + klen], n_bits, l).map_err(|_| RamError::Malformed("beta key copy from B"))?;
                 oa += klen;
                 ob += klen;
-                out[(t - t0) as usize] = Some(AccessPrep { t, kind, keys: [ka, kb], r_share: [0, 0], beta_share: [zeros.clone(), zeros.clone()] });
+                let beta_share = [zi[2..2 + bw].to_vec(), zi[2 + bw..2 + 2 * bw].to_vec()];
+                out[(t - t0) as usize] = Some(AccessPrep { t, kind, keys: [ka, kb], r_share: [zi[0], zi[1]], beta_share });
             }
         } else {
             let is_a = ctx.me == pa;
+            let z = if is_a { vec![0u64; per_access * ts.len()] } else { rerandomizer(ctx, ph, batch, per_access * ts.len()) };
             let mut copy = Vec::new();
             for (i, &t) in ts.iter().enumerate() {
+                let zi = &z[i * per_access..(i + 1) * per_access];
                 let (pal, pbe) = (&pairs[2 * i], &pairs[2 * i + 1]);
                 copy.extend(if is_a { pal.key.to_bytes() } else { pbe.key.to_bytes() });
+                let sub = |v: &[u64], m: &[u64]| -> Vec<u64> { v.iter().zip(m).map(|(x, y)| x.wrapping_sub(*y)).collect() };
                 let beta_share = match kind {
                     AccessKind::Read => [vec![], vec![]],
-                    AccessKind::Modify => [pal.beta_share.clone(), pbe.beta_share.clone()],
+                    AccessKind::Modify => [sub(&pal.beta_share, &zi[2..2 + bw]), sub(&pbe.beta_share, &zi[2 + bw..2 + 2 * bw])],
                 };
-                out[(t - t0) as usize] = Some(AccessPrep { t, kind, keys: [pal.key.clone(), pbe.key.clone()], r_share: [pal.r_share, pbe.r_share], beta_share });
+                let r_share = [pal.r_share.wrapping_sub(zi[0]), pbe.r_share.wrapping_sub(zi[1])];
+                out[(t - t0) as usize] = Some(AccessPrep { t, kind, keys: [pal.key.clone(), pbe.key.clone()], r_share, beta_share });
             }
             ctx.stats.rounds += 1;
             ctx.send_to(chan, ph, copy);
@@ -563,6 +591,7 @@ pub fn tensor_preps(ctx: &mut PartyCtx, chan: &mut impl Chan3, g: &AesGgm, t0: u
         let cb = ctx.next_dkg_batch();
         let cols = dkg_pairs(ctx, chan, g, parties, shape.c_bits, 1, 2 * ts.len(), cb)?;
         if ctx.me == ph {
+            let z = rerandomizer(ctx, pb, rb, 4 * ts.len());
             ctx.stats.rounds += 1;
             let (ma, mb) = (chan.recv(pa), chan.recv(pb));
             let (lr, lc) = (DpfKey::wire_bytes(shape.r_bits, 1), DpfKey::wire_bytes(shape.c_bits, 1));
@@ -571,24 +600,29 @@ pub fn tensor_preps(ctx: &mut PartyCtx, chan: &mut impl Chan3, g: &AesGgm, t0: u
             }
             let bad = |_| RamError::Malformed("key copy");
             let (mut oa, mut ob) = (0usize, 0usize);
-            for &t in ts.iter() {
+            for (i, &t) in ts.iter().enumerate() {
+                let zi = &z[4 * i..4 * i + 4];
                 let ra = DpfKey::from_bytes(&ma[oa..oa + lr], shape.r_bits, 1).map_err(bad)?;
                 let ca = DpfKey::from_bytes(&ma[oa + lr..oa + lr + lc], shape.c_bits, 1).map_err(bad)?;
                 let rb = DpfKey::from_bytes(&mb[ob..ob + lr], shape.r_bits, 1).map_err(bad)?;
                 let cb = DpfKey::from_bytes(&mb[ob + lr..ob + lr + lc], shape.c_bits, 1).map_err(bad)?;
                 oa += lr + lc;
                 ob += lr + lc;
-                out[(t - t0) as usize] = Some(TensorPrep { t, keys: [[ra, ca], [rb, cb]], r_share: [[0, 0], [0, 0]] });
+                out[(t - t0) as usize] = Some(TensorPrep { t, keys: [[ra, ca], [rb, cb]], r_share: [[zi[0], zi[1]], [zi[2], zi[3]]] });
             }
         } else {
             let is_a = ctx.me == pa;
+            let z = if is_a { vec![0u64; 4 * ts.len()] } else { rerandomizer(ctx, ph, rb, 4 * ts.len()) };
             let mut copy = Vec::new();
             for (i, &t) in ts.iter().enumerate() {
                 let pick = if is_a { 2 * i } else { 2 * i + 1 };
                 copy.extend(rows[pick].key.to_bytes());
                 copy.extend(cols[pick].key.to_bytes());
                 let keys = [[rows[2 * i].key.clone(), cols[2 * i].key.clone()], [rows[2 * i + 1].key.clone(), cols[2 * i + 1].key.clone()]];
-                let r_share = [[rows[2 * i].r_share, cols[2 * i].r_share], [rows[2 * i + 1].r_share, cols[2 * i + 1].r_share]];
+                let r_share = [
+                    [rows[2 * i].r_share.wrapping_sub(z[4 * i]), cols[2 * i].r_share.wrapping_sub(z[4 * i + 1])],
+                    [rows[2 * i + 1].r_share.wrapping_sub(z[4 * i + 2]), cols[2 * i + 1].r_share.wrapping_sub(z[4 * i + 3])],
+                ];
                 out[(t - t0) as usize] = Some(TensorPrep { t, keys, r_share });
             }
             ctx.stats.rounds += 1;
@@ -675,6 +709,45 @@ mod tests {
             }
         }
         assert!(same <= 1, "{same} of 6 points repeated");
+    }
+
+    /// The masked opening reveals to each party the mask share of the next one (`A` learns `r_B` from `B`'s
+    /// message). The party before `H` is `A`, so `H`'s share must be unknown to `A`: `A`'s best guess of the point,
+    /// `r_A + r_B`, must miss. With `H`'s share fixed at `0`, as generated before, it always hit.
+    #[test]
+    fn party_a_cannot_reconstruct_the_point_from_its_share_and_the_next_partys() {
+        let seeds = local_pair_seeds(43);
+        let chans = mem_mesh();
+        let g = AesGgm::new();
+        let g = &g;
+        let outs: Vec<Vec<AccessPrep>> = std::thread::scope(|sc| {
+            let hs: Vec<_> = chans
+                .into_iter()
+                .enumerate()
+                .map(|(me, mut ch)| {
+                    sc.spawn(move || {
+                        let mut ctx = PartyCtx::new(me, seeds[me], local_own_seed(43, me));
+                        access_preps(&mut ctx, &mut ch, g, 0, 6, 10, 2, AccessKind::Modify).unwrap()
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        // A's guess of a point mod 2^10 is right with probability 2^-10 by chance; before the fix it was always right.
+        let mut hits = 0;
+        for t in 0..6usize {
+            let [a, b, _h] = roles(t as u64);
+            for pair in 0..2 {
+                let r = (0..3).fold(0u64, |acc, p| acc.wrapping_add(outs[p][t].r_share[pair]));
+                let guess = outs[a][t].r_share[pair].wrapping_add(outs[b][t].r_share[pair]);
+                hits += (guess & 1023 == r & 1023) as usize;
+                for j in 0..2 {
+                    let beta = (0..3).fold(0u64, |acc, p| acc.wrapping_add(outs[p][t].beta_share[pair][j]));
+                    assert_ne!(outs[a][t].beta_share[pair][j].wrapping_add(outs[b][t].beta_share[pair][j]), beta, "t {t}: A recovers beta");
+                }
+            }
+        }
+        assert!(hits <= 2, "A recovered {hits} of 12 points");
     }
 }
 
