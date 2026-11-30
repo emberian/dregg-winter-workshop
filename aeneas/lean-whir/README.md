@@ -4,7 +4,7 @@ Run `AENEAS_TOOLS_DIR=<tool-directory> ./aeneas/extract_whir.sh` from the reposi
 
 ## Production Linkage (`crates/qsag-agg`)
 
-`qsag-whir-verified` is a zero-dependency `#![no_std]` + `#![forbid(unsafe_code)]` Rust crate linked directly by `crates/qsag-agg` on its live quintic `Fp5 = F_p[X]/(X^5 - 3)` (`p = 2^64 - 2^32 + 1`, `FP5_NONRESIDUE_W = 3`) `zk-Hem v2` and `QSAGHQM2` verification paths:
+`qsag-whir-verified` is a `#![no_std]` + `#![forbid(unsafe_code)]` Rust crate with no dependencies (so the extraction sees all of it), linked directly by `crates/qsag-agg` on its live quintic `Fp5 = F_p[X]/(X^5 - 3)` (`p = 2^64 - 2^32 + 1`, `FP5_NONRESIDUE_W = 3`) `zk-Hem v2` and `QSAGHQM2` verification paths:
 
 - **Canonical Wire Decoding (`zk_hem/v2/field5.rs`, `zk_hem/v2/pcs.rs`):** `load_le_u64_40`, `load_le_u64_56`, `decode_canonical_u64`, `decode_canonical_fp5_limbs`, `decode_canonical_fp5` (40-byte LE `Fp5`), `decode_canonical_gl24_limbs`, and `decode_canonical_gl24_digest` (56-byte LE 7-limb `Poseidon2-GL-w24` digest) enforce `< GOLDILOCKS_P` on every wire limb.
 - **Quintic `Fp5` Ring, Frobenius & Affine/CWYZ Folding (`zk_hem/v2/field5.rs`, `zk_hem/v2/pcs.rs`):** `fp5_zero`, `fp5_one`, `fp5_from_base`, `fp5_eq`, `fp5_add`, `fp5_sub`, `fp5_neg`, `fp5_scale`, `fp5_mul` (`X^5 = 3`), and `fp5_frobenius` (`FROBENIUS_ZETA5_1..4`) use the exact power basis `[1, X, X^2, X^3, X^4]` shared coordinate-for-coordinate with `Qsag.QuinticGoldilocks`. Production folding and dual-bridge gates call `affine_combine_fp5`, `duet_fold_fp5`, `verify_affine_duet_fold_step_fp5`, `cwyz_duet_fold_fp5`, `verify_cwyz_duet_fold_step_fp5`, `cwyz_bridge_claim_step_fp5`, `verify_cwyz_bridge_claim_step_fp5`, and `eval_quadratic_sumcheck_wire_fp5`.
