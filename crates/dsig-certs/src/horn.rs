@@ -661,6 +661,15 @@ pub struct Nba {
     pub accepting: Vec<bool>,
 }
 
+/// `Dsig.Horn.Omega.enc`: `w * Q + q`, refusing a world outside the structure (whose position could
+/// otherwise wrap onto a real one; Lean's `enc` does not wrap).
+fn product_pos(worlds: usize, q: usize, u: u64, st: u64) -> Result<u64, String> {
+    if u as usize >= worlds || u >= worlds as u64 {
+        return Err(format!("successor {u} is not a world of the structure"));
+    }
+    u.checked_mul(q as u64).and_then(|x| x.checked_add(st)).ok_or_else(|| "product position overflows".into())
+}
+
 /// `Dsig.Horn.Omega.dpaProduct`: Adam moves along the structure, the automaton follows on the letter
 /// of the world left; position `w * Q + q`. Eve winning from `w0 * Q + init` means every infinite
 /// path from `w0` is accepted (`allPaths_accepted_of_eveWins`).
@@ -676,7 +685,7 @@ pub fn dpa_product(succs: &[Vec<u64>], letter: &[u64], d: &Dpa) -> Result<Game, 
             let next = *d.step[st].get(a).ok_or("a letter outside the automaton's alphabet")?;
             g.eve.push(false);
             g.prio.push(d.prio[st]);
-            g.succs.push(ss.iter().map(|&u| u * q as u64 + next).collect());
+            g.succs.push(ss.iter().map(|&u| product_pos(succs.len(), q, u, next)).collect::<Result<_, _>>()?);
         }
     }
     Ok(g)
@@ -697,7 +706,13 @@ pub fn nba_product(succs: &[Vec<u64>], letter: &[u64], b: &Nba) -> Result<Game, 
             let nexts = b.step[st].get(a).ok_or("a letter outside the automaton's alphabet")?;
             g.eve.push(true);
             g.prio.push(if b.accepting[st] { 2 } else { 1 });
-            g.succs.push(ss.iter().flat_map(|&u| nexts.iter().map(move |&n| u * q as u64 + n)).collect());
+            let mut out = Vec::new();
+            for &u in ss {
+                for &n in nexts {
+                    out.push(product_pos(succs.len(), q, u, n)?);
+                }
+            }
+            g.succs.push(out);
         }
     }
     Ok(g)
