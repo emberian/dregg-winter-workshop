@@ -13,6 +13,7 @@
 //! Pairwise PRF keys stand for the output of a key agreement run once at setup.
 
 use dark_nonlin::aes_ggm::Aes128;
+use crate::scan::RamError;
 use dark_nonlin::dpf_dkg3::Chan3;
 
 /// Replicated shares of a vector: `a = X_{me+1}`, `b = X_{me+2}`.
@@ -235,21 +236,24 @@ impl PartyCtx {
     }
 
     /// Open `v - mask` for replicated `v` and additive `mask` shares: every party learns `sum_j (X_{j+1} - m_j)`.
-    pub fn open_masked(&mut self, chan: &mut impl Chan3, a_minus_mask: &[u64]) -> Vec<u64> {
+    pub fn open_masked(&mut self, chan: &mut impl Chan3, a_minus_mask: &[u64]) -> Result<Vec<u64>, RamError> {
         let [x, y] = self.broadcast(chan, words_to_bytes(a_minus_mask));
-        let (x, y) = (bytes_to_words(&x), bytes_to_words(&y));
-        assert_eq!(x.len(), a_minus_mask.len(), "peer sent a different number of words");
-        assert_eq!(y.len(), a_minus_mask.len(), "peer sent a different number of words");
-        (0..a_minus_mask.len()).map(|i| a_minus_mask[i].wrapping_add(x[i]).wrapping_add(y[i])).collect()
+        let (x, y) = (bytes_to_words(&x)?, bytes_to_words(&y)?);
+        if x.len() != a_minus_mask.len() || y.len() != a_minus_mask.len() {
+            return Err(RamError::Malformed("peer opened a different number of words"));
+        }
+        Ok((0..a_minus_mask.len()).map(|i| a_minus_mask[i].wrapping_add(x[i]).wrapping_add(y[i])).collect())
     }
 
     /// Additive shares `o` (one per party) to replicated shares.
-    pub fn reshare(&mut self, chan: &mut impl Chan3, o: &[u64]) -> RssVec {
+    pub fn reshare(&mut self, chan: &mut impl Chan3, o: &[u64]) -> Result<RssVec, RamError> {
         let z = self.zero_share(o.len());
         let y: Vec<u64> = o.iter().zip(&z).map(|(a, b)| a.wrapping_add(*b)).collect();
-        let got = bytes_to_words(&self.pass_forward(chan, words_to_bytes(&y)));
-        assert_eq!(got.len(), o.len());
-        RssVec { a: got, b: y }
+        let got = bytes_to_words(&self.pass_forward(chan, words_to_bytes(&y)))?;
+        if got.len() != o.len() {
+            return Err(RamError::Malformed("peer reshared a different number of words"));
+        }
+        Ok(RssVec { a: got, b: y })
     }
 }
 
@@ -261,9 +265,11 @@ pub fn words_to_bytes(w: &[u64]) -> Vec<u8> {
     out
 }
 
-pub fn bytes_to_words(b: &[u8]) -> Vec<u64> {
-    assert!(b.len() % 8 == 0, "message is not a whole number of words");
-    b.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect()
+pub fn bytes_to_words(b: &[u8]) -> Result<Vec<u64>, RamError> {
+    if b.len() % 8 != 0 {
+        return Err(RamError::Malformed("message is not a whole number of words"));
+    }
+    Ok(b.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect())
 }
 
 /// Private seed of party `me` for an in-process cluster.
@@ -320,8 +326,8 @@ mod tests {
                     let o = o[me].clone();
                     sc.spawn(move || {
                         let mut ctx = PartyCtx::new(me, seeds[me], local_own_seed(9, me));
-                        let r = ctx.reshare(&mut ch, &o);
-                        let opened = ctx.open_masked(&mut ch, &r.a);
+                        let r = ctx.reshare(&mut ch, &o).unwrap();
+                        let opened = ctx.open_masked(&mut ch, &r.a).unwrap();
                         (r, opened)
                     })
                 })
@@ -335,4 +341,33 @@ mod tests {
             assert_eq!(opened, &want);
         }
     }
+
+    /// A peer whose opening is not a whole number of words, or has the wrong count, is refused with an error
+    /// rather than a panic in the receiving party.
+    #[test]
+    fn open_refuses_ragged_and_short_peer_messages() {
+        for bad in [vec![1u8, 2, 3], vec![0u8; 8]] {
+            let seeds = local_pair_seeds(2);
+            let mut chans = mem_mesh().into_iter();
+            let (mut c0, mut c1, mut c2) = (chans.next().unwrap(), chans.next().unwrap(), chans.next().unwrap());
+            let r = std::thread::scope(|sc| {
+                let bad1 = bad.clone();
+                let h1 = sc.spawn(move || {
+                    c1.send(0, bad1);
+                    c1.recv(0)
+                });
+                let h2 = sc.spawn(move || {
+                    c2.send(0, words_to_bytes(&[5, 6]));
+                    c2.recv(0)
+                });
+                let mut ctx = PartyCtx::new(0, seeds[0], local_own_seed(2, 0));
+                let r = ctx.open_masked(&mut c0, &[1, 2]);
+                h1.join().unwrap();
+                h2.join().unwrap();
+                r
+            });
+            assert!(matches!(r, Err(RamError::Malformed(_))), "{bad:?} gave {r:?}");
+        }
+    }
 }
+

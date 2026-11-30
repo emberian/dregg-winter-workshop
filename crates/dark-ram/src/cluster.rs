@@ -68,12 +68,13 @@ impl Cluster {
         share_plain(v, || self.rnd())
     }
 
-    fn deal(&mut self, count: usize, kind: AccessKind) -> [Vec<AccessPrep>; 3] {
+    fn deal(&mut self, count: usize, kind: AccessKind) -> Result<[Vec<AccessPrep>; 3], RamError> {
         let t0 = self.parties[0].ram.t;
         assert!(self.parties.iter().all(|p| p.ram.t == t0), "parties disagree on the access counter");
         if self.dealer_free {
             let (n_bits, w) = (self.n_bits, self.w);
-            return self.run3([(), (), ()], |p, ch, ()| crate::dkg::access_preps(&mut p.ctx, ch, &p.ram.g, t0, count, n_bits, w, kind));
+            let [a, b, c] = self.run3([(), (), ()], |p, ch, ()| crate::dkg::access_preps(&mut p.ctx, ch, &p.ram.g, t0, count, n_bits, w, kind));
+            return Ok([a?, b?, c?]);
         }
         let mut out: [Vec<AccessPrep>; 3] = Default::default();
         for i in 0..count {
@@ -83,7 +84,7 @@ impl Cluster {
                 out[p].push(x);
             }
         }
-        out
+        Ok(out)
     }
 
     /// Run `f` on all three parties concurrently with a fresh in-process mesh.
@@ -99,7 +100,7 @@ impl Cluster {
 
     /// Batched reads at shared indices; returns each party's replicated output shares.
     pub fn read_batch_shared(&mut self, idx: [Vec<RssWord>; 3]) -> Result<[Vec<RssVec>; 3], RamError> {
-        let preps = self.deal(idx[0].len(), AccessKind::Read);
+        let preps = self.deal(idx[0].len(), AccessKind::Read)?;
         let inputs: [(Vec<RssWord>, Vec<AccessPrep>); 3] = {
             let mut i = idx.into_iter().zip(preps);
             std::array::from_fn(|_| i.next().unwrap())
@@ -111,7 +112,7 @@ impl Cluster {
 
     /// Batched additive updates at shared indices.
     pub fn add_batch_shared(&mut self, idx: [Vec<RssWord>; 3], delta: [Vec<RssVec>; 3]) -> Result<(), RamError> {
-        let preps = self.deal(idx[0].len(), AccessKind::Modify);
+        let preps = self.deal(idx[0].len(), AccessKind::Modify)?;
         let inputs: [(Vec<RssWord>, Vec<RssVec>, Vec<AccessPrep>); 3] = {
             let mut ish = idx.into_iter();
             let mut d = delta.into_iter();
@@ -126,7 +127,7 @@ impl Cluster {
 
     /// Overwrite at a shared index with a shared value.
     pub fn write_shared(&mut self, idx: [RssWord; 3], val: [RssVec; 3]) -> Result<(), RamError> {
-        let preps = self.deal(1, AccessKind::Modify);
+        let preps = self.deal(1, AccessKind::Modify)?;
         let inputs: [(RssWord, RssVec, AccessPrep); 3] = {
             let mut v = val.into_iter();
             let mut pr = preps.into_iter();
@@ -147,7 +148,8 @@ impl Cluster {
         let mut preps: [Vec<crate::tensor::TensorPrep>; 3] = Default::default();
         if self.dealer_free {
             let count = idx.len();
-            preps = self.run3([(), (), ()], |p, ch, ()| crate::dkg::tensor_preps(&mut p.ctx, ch, &p.ram.g, t0, count, shape));
+            let [a, b, c] = self.run3([(), (), ()], |p, ch, ()| crate::dkg::tensor_preps(&mut p.ctx, ch, &p.ram.g, t0, count, shape));
+            preps = [a?, b?, c?];
         } else {
             for i in 0..idx.len() {
                 for (p, x) in dealer.deal(t0 + i as u64, shape).into_iter().enumerate() {

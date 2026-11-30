@@ -390,6 +390,8 @@ pub enum RamError {
     ReplicaMismatch { component: usize },
     /// A peer's coin contribution does not match its commitment.
     CoinMismatch,
+    /// A peer's message has the wrong length or encoding.
+    Malformed(&'static str),
     /// A peer's replica sketch opening does not match the commitment it sent as itself.
     DigestCommitMismatch { peer: usize },
 }
@@ -456,11 +458,11 @@ impl DpfRam {
     }
 
     /// Open `s_k = i - r_k mod 2^n` for every access and both pairs (one round).
-    fn open_shifts(&self, ctx: &mut PartyCtx, chan: &mut impl Chan3, idx: &[RssWord], preps: &[AccessPrep]) -> Vec<[u64; 2]> {
+    fn open_shifts(&self, ctx: &mut PartyCtx, chan: &mut impl Chan3, idx: &[RssWord], preps: &[AccessPrep]) -> Result<Vec<[u64; 2]>, RamError> {
         let msg: Vec<u64> = idx.iter().zip(preps).flat_map(|(i, p)| [i.a.wrapping_sub(p.r_share[0]), i.a.wrapping_sub(p.r_share[1])]).collect();
-        let s = ctx.open_masked(chan, &msg);
+        let s = ctx.open_masked(chan, &msg)?;
         let mask = (1u64 << self.mem.n_bits) - 1;
-        s.chunks_exact(2).map(|c| [c[0] & mask, c[1] & mask]).collect()
+        Ok(s.chunks_exact(2).map(|c| [c[0] & mask, c[1] & mask]).collect())
     }
 
     /// The dot products of this party's read share for access `t` (slot `slot`).
@@ -529,7 +531,7 @@ impl DpfRam {
         for (i, p) in preps.iter().enumerate() {
             self.check_prep(p, self.t + i as u64, AccessKind::Read)?;
         }
-        let shifts = self.open_shifts(ctx, chan, idx, preps);
+        let shifts = self.open_shifts(ctx, chan, idx, preps)?;
         let out = self.read_pass(preps, &shifts);
         Ok((out, shifts))
     }
@@ -538,7 +540,7 @@ impl DpfRam {
     pub fn read_batch(&mut self, ctx: &mut PartyCtx, chan: &mut impl Chan3, idx: &[RssWord], preps: &[AccessPrep]) -> Result<Vec<RssVec>, RamError> {
         let (out, _) = self.read_additive(ctx, chan, idx, preps)?;
         self.t += idx.len() as u64;
-        let r = ctx.reshare(chan, &out);
+        let r = ctx.reshare(chan, &out)?;
         let w = self.mem.w;
         Ok((0..idx.len()).map(|i| RssVec { a: r.a[i * w..(i + 1) * w].to_vec(), b: r.b[i * w..(i + 1) * w].to_vec() }).collect())
     }
@@ -560,7 +562,7 @@ impl DpfRam {
                 msg.extend((0..w).map(|j| delta[k].a[j].wrapping_sub(p.beta_share[pair][j])));
             }
         }
-        let opened = ctx.open_masked(chan, &msg);
+        let opened = ctx.open_masked(chan, &msg)?;
         let mask = (1u64 << self.mem.n_bits) - 1;
         let mut jobs = Vec::new();
         for (k, p) in preps.iter().enumerate() {
@@ -581,7 +583,7 @@ impl DpfRam {
         let (old, shifts) = self.read_additive(ctx, chan, &[idx], std::slice::from_ref(prep))?;
         // c_k = M - old - beta_k: this party's additive contribution is M.a - old_me - beta_k,me.
         let msg: Vec<u64> = (0..2).flat_map(|k| (0..w).map(move |j| (k, j))).map(|(k, j)| val.a[j].wrapping_sub(old[j]).wrapping_sub(prep.beta_share[k][j])).collect();
-        let opened = ctx.open_masked(chan, &msg);
+        let opened = ctx.open_masked(chan, &msg)?;
         let c = [opened[..w].to_vec(), opened[w..].to_vec()];
         let mut jobs = Vec::new();
         self.add_jobs(self.t, prep, shifts[0], c, &mut jobs);
