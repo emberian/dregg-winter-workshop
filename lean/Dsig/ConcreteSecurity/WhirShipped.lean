@@ -248,6 +248,14 @@ covered by this tooth.) -/
 #tooth shipped_one_fewer_ood_sample_fails :
     (shippedUD ++ shippedJ ++ shippedJL).all (fun p => oodTight p.2) = true := by decide +kernel
 
+/-- Every shipped Johnson-linear schedule passes `check`, and the same schedule with one query
+fewer in any one of its rounds fails `check`: the per-code `[DKT26]` bound (`jlCodeMca`) leaves no
+round a spare query. -/
+theorem shippedJL_check_fails_with_one_fewer_query :
+    shippedJL.all (fun p => check p.2 &&
+      (List.range p.2.rounds.length).all fun i => !check (fewerQueries p.2 i)) = true := by
+  decide +kernel
+
 /-- The Johnson schedule without its initial out-of-domain sample fails the term check. -/
 #tooth shippedJ_without_ood0_fails :
     shippedJ.all (fun p => !termsOk (fewerOod0 p.2)) = true := by decide +kernel
