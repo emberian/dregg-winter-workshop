@@ -19,6 +19,9 @@ Student variants, each one change on top of the previous, so a loss can be attri
   Norm and attention replacements are reached by a curriculum: the block computes
   (1 - lam) * original + lam * replacement, lam rising 0 -> 1 over the first half of the
   alignment steps. Every evaluation runs at lam = 1: it is set before evaluating.
+  static_tok, poly_tok : static / poly whose scale for an <|endoftext|> after position 0
+             is its own measured constant, selected by the token id (a public-table
+             lookup by the secret token, like the embedding)
   loop     : one poly block, weight-tied, applied k times to replace k teacher blocks,
              with the range's input re-injected each step: h <- f(h) + a_t * x0.
 
@@ -151,14 +154,19 @@ class Student(nn.Module):
         self.wg, self.wu = P("mlp.gate_proj.weight"), P("mlp.up_proj.weight")
         self.wd = P("mlp.down_proj.weight")
         self.n1, self.n2 = P("input_layernorm.weight"), P("post_attention_layernorm.weight")
-        self.static = kind in ("static", "poly", "loop")
-        self.poly = kind in ("poly", "loop")
+        self.static = kind in ("static", "poly", "loop", "static_tok", "poly_tok")
+        self.poly = kind in ("poly", "loop", "poly_tok")
+        # _tok: the scale of an <|endoftext|> token after position 0 is its own constant,
+        # selected by the token id. Under 3PC or FHE that is a lookup of a public table by
+        # the secret token, the same lookup the embedding already is, plus one product.
+        self.tok = kind.endswith("_tok")
+        self.ids = None
         if self.static:
             # public scale: gamma / sigma, sigma measured on the teacher's own activations,
-            # one constant for position 0 and one for the rest
-            (s1_0, s1), (s2_0, s2) = sigma
-            self.register_buffer("inv1", torch.tensor([1 / s1_0, 1 / s1]))
-            self.register_buffer("inv2", torch.tensor([1 / s2_0, 1 / s2]))
+            # one constant for position 0, one for the rest, and (for _tok) one for EOT
+            (s1_0, s1, s1_e), (s2_0, s2, s2_e) = sigma
+            self.register_buffer("inv1", torch.tensor([1 / s1_0, 1 / s1, 1 / s1_e]))
+            self.register_buffer("inv2", torch.tensor([1 / s2_0, 1 / s2, 1 / s2_e]))
         if not hasattr(self, "lam"):
             self.register_buffer("lam", torch.tensor(1.0))
         if self.poly:
@@ -179,6 +187,11 @@ class Student(nn.Module):
         s = torch.full((T,), float(inv[1]), device=x.device)
         s[0] = inv[0]
         s = s[None, :, None]
+        if self.tok:
+            if self.ids is None or self.ids.shape[:2] != x.shape[:2]:
+                raise RuntimeError("token-scaled norm called without this batch's token ids")
+            eot = (self.ids == EOT) & (torch.arange(T, device=x.device) > 0)[None]
+            s = torch.where(eot[:, :, None], inv[2], s)
         lam = float(self.lam)
         if lam < 1.0:  # curriculum: data-dependent RMS -> public scale
             s = (1 - lam) * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.t.eps) + lam * s
@@ -286,9 +299,19 @@ def window(ids, j, T, bos, eot_at=None):
 
 # ---------------------------------------------------------------- forward with replacements
 
+def set_ids(repl, ids):
+    """Give every student block the token ids of the batch it is about to see."""
+    for m in (repl if isinstance(repl, (list, nn.ModuleList)) else [repl]):
+        for sub in m.modules():
+            if isinstance(sub, Student):
+                sub.ids = ids
+
+
 def run(t: Teacher, ids, cs, lo, hi, repl=None, capture=None):
     """Teacher forward; blocks lo..hi-1 replaced by `repl` (a list of modules, or one module
     for the whole range, or 'skip')."""
+    if repl is not None and not isinstance(repl, str):
+        set_ids(repl, ids)
     h = t.embed(ids)
     i = 0
     while i < t.L:
@@ -365,21 +388,29 @@ def evaluate(t, cs, lo, hi, repl, wins):
 
 @torch.no_grad()
 def measure_sigma(t, train_ids, cs, lo, hi, T, device, bos):
-    """Mean RMS of each norm's input, position 0 separately, over 8 sequences."""
-    cap = {}
-    ids = torch.stack([window(train_ids, j, T, bos)[:-1] for j in range(8)]).to(device)
-    run(t, ids, cs, 0, 0, None, capture=cap)
-    out = {}
-    for i in range(lo, hi):
+    """Mean RMS of each norm's input over 8 training windows: at position 0, at the other
+    positions, and at an <|endoftext|> placed at position T // 2 (for the _tok norms)."""
+    def rms_pair(ids, i, cap):
         h = cap[i]
         r1 = h.pow(2).mean(-1).sqrt()
         a = rms(h, t.lw(i, "input_layernorm.weight"), t.eps)
         h2 = h + softmax_attn(a, t.lw(i, "self_attn.q_proj.weight"), t.lw(i, "self_attn.k_proj.weight"),
                               t.lw(i, "self_attn.v_proj.weight"), t.lw(i, "self_attn.o_proj.weight"),
                               t.nh, t.nkv, cs)
-        r2 = h2.pow(2).mean(-1).sqrt()
-        out[i] = ((r1[:, 0].mean().item(), r1[:, 1:].mean().item()),
-                  (r2[:, 0].mean().item(), r2[:, 1:].mean().item()))
+        return r1, h2.pow(2).mean(-1).sqrt()
+
+    ids = torch.stack([window(train_ids, j, T, bos)[:-1] for j in range(8)]).to(device)
+    ide = ids.clone()
+    ide[:, T // 2] = EOT
+    cap, cape = {}, {}
+    run(t, ids, cs, 0, 0, None, capture=cap)
+    run(t, ide, cs, 0, 0, None, capture=cape)
+    out = {}
+    for i in range(lo, hi):
+        r1, r2 = rms_pair(ids, i, cap)
+        e1, e2 = rms_pair(ide, i, cape)
+        out[i] = ((r1[:, 0].mean().item(), r1[:, 1:].mean().item(), e1[:, T // 2].mean().item()),
+                  (r2[:, 0].mean().item(), r2[:, 1:].mean().item(), e2[:, T // 2].mean().item()))
     return out
 
 
@@ -509,6 +540,7 @@ def main():
                     cap[i] = h
                     h = t.block(i, h, cs)
                 cap[hi] = h
+            set_ids(repl, ids)
             if kind == "loop":
                 y = repl(cap[lo], cs)
                 loss = (y - cap[hi]).pow(2).sum() / (cap[hi] - cap[lo]).pow(2).sum()
@@ -591,6 +623,7 @@ def main():
             mid_max = [0.0] * len(out_max)
             for w in plain + sinks:
                 x = w[:-1][None].to(dev)
+                set_ids(repl, x)
                 h = t.embed(x)
                 for i in range(lo):
                     h = t.block(i, h, cs)
