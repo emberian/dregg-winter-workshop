@@ -526,7 +526,8 @@ fn eval_line(
 enum Cells<'a> {
     /// `vals` then zeros up to `len`.
     Base { vals: &'a [Fp], len: usize },
-    Ext(&'a [Ext5]),
+    /// `E` cells stored as their 5 base-field limbs, limb `l` of cell `i` at `stack[starts[l] + i]`.
+    Limbs { stack: &'a [Fp], starts: [usize; 5], len: usize },
     Owned(Vec<Ext5>),
 }
 
@@ -534,7 +535,7 @@ impl Cells<'_> {
     fn len(&self) -> usize {
         match self {
             Cells::Base { len, .. } => *len,
-            Cells::Ext(v) => v.len(),
+            Cells::Limbs { len, .. } => *len,
             Cells::Owned(v) => v.len(),
         }
     }
@@ -548,7 +549,10 @@ impl Cells<'_> {
                 let hi = vals.get(i + 1).copied().unwrap_or(Fp::ZERO);
                 (Ext5::from_base(lo), Ext5::from_base(hi - lo))
             }
-            Cells::Ext(v) => (v[i], v[i + 1] - v[i]),
+            Cells::Limbs { .. } => {
+                let (lo, hi) = (self.at(i), self.at(i + 1));
+                (lo, hi - lo)
+            }
             Cells::Owned(v) => (v[i], v[i + 1] - v[i]),
         }
     }
@@ -557,7 +561,7 @@ impl Cells<'_> {
     fn at(&self, i: usize) -> Ext5 {
         match self {
             Cells::Base { vals, .. } => Ext5::from_base(vals.get(i).copied().unwrap_or(Fp::ZERO)),
-            Cells::Ext(v) => v[i],
+            Cells::Limbs { stack, starts, .. } => Ext5(starts.map(|s| stack[s + i])),
             Cells::Owned(v) => v[i],
         }
     }
@@ -571,7 +575,10 @@ impl Cells<'_> {
                     if lo == hi { Ext5::from_base(lo) } else { r * (hi - lo) + lo }
                 })
             }
-            Cells::Ext(v) => poly::fold(v, r),
+            Cells::Limbs { len, .. } => dsig_field::par::map_range(len / 2, 1 << 13, |j| {
+                let (lo, hi) = (self.at(2 * j), self.at(2 * j + 1));
+                if lo == hi { lo } else { lo + r * (hi - lo) }
+            }),
             Cells::Owned(v) => poly::fold(v, r),
         }
     }
@@ -828,7 +835,6 @@ pub fn prove_zk(
     // committed as its 5 base-field limb columns. Every limb column is one block of the `psi`
     // commitment at its own table's size ([`psi_layout`]), packed largest first like the batch.
     let total_terms: usize = plan.gkrs.iter().map(|g| g.terms.len()).sum();
-    let mut psi_tables: Vec<Vec<Vec<Ext5>>> = Vec::with_capacity(plan.gkrs.len());
     let psi_lay = psi_layout(desc, &plan);
     let mut psi_stack: Vec<Fp> = Vec::new();
 
@@ -838,7 +844,6 @@ pub fn prove_zk(
         for g in &plan.gkrs {
             let rows = desc.tables()[g.table].rows();
             let tc = &raw_cols[g.table];
-            let mut g_psis = Vec::with_capacity(g.terms.len());
             for &(b, k) in &g.terms {
                 let term = &desc.buses()[b].terms()[k];
                 let mut psi = vec![Ext5::ZERO; 4 * rows];
@@ -857,9 +862,7 @@ pub fn prove_zk(
                     }
                 }
                 col += 5;
-                g_psis.push(psi);
             }
-            psi_tables.push(g_psis);
         }
         let params = WhirParams::new(lay.vars, true).expect("psi WHIR schedule");
         #[cfg(test)]
@@ -879,6 +882,11 @@ pub fn prove_zk(
         None
     };
     memstat::phase("zk/commit-psi");
+    // Term `j`'s `psi`, read from its five limb blocks of the `psi` commitment.
+    let psi_cells = |j: usize| {
+        let lay = psi_lay.as_ref().expect("a bus term has a psi block");
+        Cells::Limbs { stack: &psi_stack, starts: core::array::from_fn(|l| lay.range(5 * j + l).start), len: 1 << lay.blocks[5 * j].0 }
+    };
 
     let mut per_column_claims: Vec<Vec<(Vec<Ext5>, Ext5)>> = vec![Vec::new(); layout.blocks.len() - 1];
     let mut libra_whir_claims: Vec<(Vec<Ext5>, Ext5)> = Vec::new();
@@ -923,7 +931,7 @@ pub fn prove_zk(
     // 4. Round-2 denominator-inverse checks & global cross-table fractional sumcheck.
     let mut inv_checks = Vec::with_capacity(plan.gkrs.len());
     let mut term_offset = 0usize;
-    for (gi, g) in plan.gkrs.iter().enumerate() {
+    for g in &plan.gkrs {
         let table = &desc.tables()[g.table];
         let m = table.log_rows() + 2;
         let rows = table.rows();
@@ -935,8 +943,8 @@ pub fn prove_zk(
         let mut tables = vec![SumTable::plain(Cells::Owned(poly::eq_table(&tau))), SumTable::plain(Cells::Base { vals: &ones, len: 4 * rows })];
         tables.extend(g.refs.iter().map(|&c| hats.table(g.table, c)));
         let psi_start_in_tabs = tables.len();
-        for psi in &psi_tables[gi] {
-            tables.push(SumTable::plain(Cells::Ext(psi)));
+        for ti_local in 0..g.terms.len() {
+            tables.push(SumTable::plain(psi_cells(term_offset + ti_local)));
         }
 
         let raw_deg = 4;
@@ -1013,22 +1021,22 @@ pub fn prove_zk(
         let mut nums: Vec<Vec<Fp>> = Vec::with_capacity(total_terms);
         let mut weights = Vec::with_capacity(total_terms);
         let mut lifts = Vec::with_capacity(total_terms);
-        for (gi, g) in plan.gkrs.iter().enumerate() {
+        for g in &plan.gkrs {
             let table = &desc.tables()[g.table];
             let n_t = table.log_rows();
             let rows_t = table.rows();
             let inv_rep = Ext5::from_base(Fp::TWO.pow((n_max - n_t) as u64).inverse());
-            for (ti_local, &(b, k)) in g.terms.iter().enumerate() {
+            for &(b, k) in &g.terms {
                 let term = &desc.buses()[b].terms()[k];
                 weights.push(lpows[b] * inv_rep);
                 nums.push((0..4 * rows_t).map(|i| term.numerator().eval(|c| hats.get(g.table, c, i))).collect());
-                lifts.push((gi, ti_local, rows_t, 1usize << (n_max - n_t)));
+                lifts.push((lifts.len(), rows_t, 1usize << (n_max - n_t)));
             }
         }
         let mut tables = vec![SumTable::plain(Cells::Base { vals: &ones, len: 4 * max_rows })];
-        for (num, &(gi, ti_local, rows_t, rep)) in nums.iter().zip(&lifts) {
+        for (num, &(j, rows_t, rep)) in nums.iter().zip(&lifts) {
             tables.push(SumTable::lifted(Cells::Base { vals: num, len: num.len() }, rows_t, rep));
-            tables.push(SumTable::lifted(Cells::Ext(&psi_tables[gi][ti_local]), rows_t, rep));
+            tables.push(SumTable::lifted(psi_cells(j), rows_t, rep));
         }
 
         let raw_deg = 3; // `mask_z01 * num * psi`
@@ -1553,9 +1561,18 @@ mod tests {
             let got = run(vec![
                 SumTable::lifted(Cells::Base { vals: &base, len: base.len() }, rows, rep),
                 SumTable::lifted(Cells::Base { vals: &public, len: 4 * rows }, rows, rep),
-                SumTable::lifted(Cells::Ext(&ext), rows, rep),
+                SumTable::lifted(Cells::Owned(ext.clone()), rows, rep),
             ]);
-            let want = run(explicit.iter().map(|v| SumTable::plain(Cells::Ext(v))).collect());
+            let want = run(explicit.iter().map(|v| SumTable::plain(Cells::Owned(v.clone()))).collect());
+            // The same `E` cells read from five limb columns of a stack, as `psi` is.
+            let limbs: Vec<Fp> = (0..5).flat_map(|l| ext.iter().map(move |e| e.0[l])).collect();
+            let starts = core::array::from_fn(|l| l * ext.len());
+            let from_limbs = run(vec![
+                SumTable::lifted(Cells::Base { vals: &base, len: base.len() }, rows, rep),
+                SumTable::lifted(Cells::Base { vals: &public, len: 4 * rows }, rows, rep),
+                SumTable::lifted(Cells::Limbs { stack: &limbs, starts, len: ext.len() }, rows, rep),
+            ]);
+            assert_eq!(from_limbs, want, "limbs, n_t = {n_t}");
             assert_eq!(got, want, "n_t = {n_t}");
             if rep == 1 || rows == 1 {
                 continue;
@@ -1565,7 +1582,7 @@ mod tests {
             let wrong = run(vec![
                 SumTable::lifted(Cells::Base { vals: &base, len: base.len() }, rows / 2, rep),
                 SumTable::lifted(Cells::Base { vals: &public, len: 4 * rows }, rows, rep),
-                SumTable::lifted(Cells::Ext(&ext), rows, rep),
+                SumTable::lifted(Cells::Owned(ext.clone()), rows, rep),
             ]);
             assert_ne!(wrong.2, want.2, "n_t = {n_t}");
         }
