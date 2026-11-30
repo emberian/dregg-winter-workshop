@@ -17,6 +17,7 @@ with the preprocessed index `v` and a committed multiplicity `m`, and the LogUp 
 * `tooth_balance`: on the unsatisfying tables, the honest GKR (true roots, true claims) passes a
   verifier without the balance check; the real verifier rejects it as unbalanced. This is the
   event `logup_count` bounds.
+* `balance_zero_root`: the balance check's zero-denominator branch on a zero root.
 -/
 import Dsig.Piop.PiopSoundSat
 import Dsig.Piop.PiopSoundTeeth
@@ -156,5 +157,15 @@ theorem tooth_balance :
       | .error (.unbalanced [0]) => true
       | _ => false) = true := by
   constructor <;> decide +kernel
+
+/-- The balance check's zero-denominator branch, which the differential KAT cannot reach
+(an honest or tampered proof reaches the balance check with true roots, and those vanish only if
+`alpha` hits a compressed tuple): a zero root makes bus `0` fail with `zeroDen`, before any
+numerator is looked at. -/
+theorem balance_zero_root :
+    (match balance (fun _ k => if k = 0 then ((zero : Fp61), zero) else (one, one)) (buses toyBus) with
+      | .error (.zeroDen 0) => true
+      | _ => false) = true := by
+  decide
 
 end Dsig.Piop.Verifier
