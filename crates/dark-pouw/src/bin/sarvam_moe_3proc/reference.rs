@@ -4,7 +4,8 @@
 //! The reference computes exact integer projections, `f64` sigmoid, SiLU and normalizer, and the router's order
 //! "higher `round(sigmoid 2^FS) + bias`, then lower expert index". The custodians differ from it only through the gates:
 //! the spline tables' interpolation (their `sup_error` over both window cases), the truncation of a spline's input to
-//! its tick, and the verified truncations' `+-1` at each output scale. [`RefOut::err`] carries those errors through
+//! its tick, and the verified truncations' error at each output scale (`tu` output ulps: `1.5` for the bit-dealt
+//! `trunc_v`, `round + {-1, 0, 1}`, and `2` for `trunc_rns`, `MoeRing::TRUNC_ULPS`). [`RefOut::err`] carries those errors through
 //! the products to every output element (first- and second-order terms); a selection is compared only when its k-th
 //! gap exceeds twice [`RefOut::score_err`] (otherwise two orders are both within the gates' error).
 
@@ -39,21 +40,22 @@ pub struct RefOut {
     pub min_sum: f64,
 }
 
-pub fn reference(w: &MoeWeights, x: &[i64], t: usize, tabs: &Tables) -> RefOut {
+pub fn reference(w: &MoeWeights, x: &[i64], t: usize, tabs: &Tables, tu: f64) -> RefOut {
     let sh = w.sh;
     let (d, f, e, k) = (sh.d, sh.f, sh.e, sh.k);
     assert_eq!(x.len(), t * d);
     let g_scale = 2f64.powi(-(FG as i32));
     let w_scale = 2f64.powi(-(FW as i32));
-    let ua = 2f64.powi(-(FA as i32));
+    // one truncation's error at the activation scale
+    let ua = tu * 2f64.powi(-(FA as i32));
     let st = &tabs.sigmoid[0];
     let sl = &tabs.silu[0];
     // score: table error, input truncated to the tick (|sigmoid'| <= 1/4), output truncated to 2^-FS
-    let score_err = st.sup_error(sigmoid) + st.tick() / 4.0 + 2f64.powi(-(FS as i32));
+    let score_err = st.sup_error(sigmoid) + st.tick() / 4.0 + tu * 2f64.powi(-(FS as i32));
     // silu: table error, input tick (|silu'| <= 1.1), output truncated to 2^-FA
     let silu_err = sl.sup_error(silu) + 1.1 * sl.tick() + ua;
     let mut y = vec![0f64; t * d];
-    let mut err = vec![2f64.powi(-(FY as i32)); t * d];
+    let mut err = vec![tu * 2f64.powi(-(FY as i32)); t * d];
     let mut sel = Vec::with_capacity(t);
     let mut gap = Vec::with_capacity(t);
     let mut mx = [0f64; 5];
