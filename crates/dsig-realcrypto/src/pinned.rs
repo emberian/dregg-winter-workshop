@@ -2,7 +2,7 @@
 //! Regenerate with `lake exe dsig-emit` (`Dsig.Emit.RealCrypto.realCryptoEmittedDescriptors`,
 //! `Dsig.Emit.Aes128Gcm.aes128GcmEmittedDescriptors`,
 //! `Dsig.Emit.Aes128Gcm.aes128GcmPtEmittedDescriptors`, `Dsig.Emit.P256.p256EmittedDescriptors`,
-//! `Dsig.Emit.MlDsa.mlDsaEmittedDescriptors`).
+//! `Dsig.Emit.MlDsa.mlDsaEmittedDescriptors`, `Dsig.Emit.P256.Link.linkEmittedDescriptors`).
 
 use dsig_piop::PiopDescriptor;
 
@@ -32,10 +32,14 @@ pub enum Pinned {
     MlDsa65Verify,
     /// `mlDsa65ResidueDescriptor` (`w'_approx` by one eval check instead of the row machine).
     MlDsa65Residue,
+    /// `Dsig.Emit.P256.Link.linkDescriptor 1`: the passkey's MAC link, one repetition.
+    P256Link1,
+    /// `Dsig.Emit.P256.Link.linkDescriptor 3`: the passkey's MAC link, three repetitions.
+    P256Link3,
 }
 
 impl Pinned {
-    pub const ALL: [Pinned; 12] = [
+    pub const ALL: [Pinned; 14] = [
         Pinned::Sha256Compress,
         Pinned::Aes128GcmM2,
         Pinned::Aes128GcmM4,
@@ -48,6 +52,8 @@ impl Pinned {
         Pinned::P256EcdsaA,
         Pinned::MlDsa65Verify,
         Pinned::MlDsa65Residue,
+        Pinned::P256Link1,
+        Pinned::P256Link3,
     ];
 
     pub fn name(self) -> &'static str {
@@ -64,6 +70,8 @@ impl Pinned {
             Pinned::P256EcdsaA => "p256_ecdsa_a",
             Pinned::MlDsa65Verify => "mldsa65_verify",
             Pinned::MlDsa65Residue => "mldsa65_residue",
+            Pinned::P256Link1 => "p256_link_r1",
+            Pinned::P256Link3 => "p256_link_r3",
         }
     }
 
@@ -117,6 +125,14 @@ impl Pinned {
             Pinned::MlDsa65Residue => (
                 include_bytes!("../descriptors/mldsa65_residue.dsig.cbor"),
                 "4927e12a2cda20a3b81e3c61bc3c08c26440695d3c1d958cd2870e443ee197c7",
+            ),
+            Pinned::P256Link1 => (
+                include_bytes!("../descriptors/p256_link_r1.dsig.cbor"),
+                "c553ac787d6651e565f64038fbbf0082aa8cf4b26b4f97f4439661e764df3bd3",
+            ),
+            Pinned::P256Link3 => (
+                include_bytes!("../descriptors/p256_link_r3.dsig.cbor"),
+                "d423362566fdf276e705712211e04e99960ee173da533b47e07ee847b15b1a63",
             ),
         }
     }
