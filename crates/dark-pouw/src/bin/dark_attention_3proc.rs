@@ -52,12 +52,14 @@
 //! RMSNorm gains `g` and computes the bound from them; it checks the opened `o` against an `f64` evaluation of the
 //! same max-free softmax (and reports the error against exact softmax).
 
-#![allow(dead_code, unused_imports)]
-
+// The framework modules are shared with other binaries, which use parts this one does not.
+#[allow(dead_code, unused_imports)]
 #[path = "bonsai27b_full_layer0_3proc/mpc.rs"]
 mod mpc;
+#[allow(dead_code)]
 #[path = "bonsai27b_full_layer0_3proc/net.rs"]
 mod net;
+#[allow(dead_code)]
 #[path = "dark_custodiand/ops.rs"]
 mod ops;
 #[path = "dark_attention_3proc/rep.rs"]
@@ -65,9 +67,9 @@ mod rep;
 #[path = "dark_attention_3proc/gdn.rs"]
 mod gdn;
 
-use dark_nonlin::field61::{fp61_add, fp61_mul, fp61_reduce128, fp61_sub, P61};
+use dark_nonlin::field61::{fp61_add, fp61_mul, fp61_sub};
 use dark_nonlin::vec_spline3pc::VecSplineTable;
-use rep::{local_product, replicate, vadd, vsub, Item, Layout, ProdCheck, Rep, RepSeeds};
+use rep::{local_product, replicate, Item, Layout, ProdCheck, RepSeeds};
 use mpc::{fp_from_i128, fp_signed, Au, Party, SplineSpec};
 use net::*;
 use std::os::unix::net::UnixListener;
@@ -89,13 +91,16 @@ const ROPE_THETA: f64 = 10_000_000.0;
 fn tamper_delta(class: &str) -> u64 {
     match class {
         // a rotated key or query entry at 2^(FQ + FR): +8
-        "key_forward" | "query_forward" => 1 << (FQ + FR + 3),
+        "key_forward" | "query_forward" | "prefill_key_forward" => 1 << (FQ + FR + 3),
+        // a value entry at 2^FQ: +8
+        "value_forward" | "prefill_value_forward" => 1 << (FQ + 3),
         // z = 16 s at 2^ZF: s + 1/4
         "score_local" => 1 << (ZF + 2),
         // an exp weight at 2^OF: +1
         "weight_forward" => 1 << OF,
         // o' at 2^(OF + FQ): +2
-        _ => 1 << (OF + FQ + 1),
+        "value_local" => 1 << (OF + FQ + 1),
+        _ => panic!("tamper_delta: no delta for class {class}"),
     }
 }
 
@@ -148,6 +153,27 @@ impl Shape {
     /// `log2` of the power of two `W >= 2 (t + 1)` the normalizer divides by.
     fn lw(&self) -> u32 {
         (2 * self.rows()).next_power_of_two().trailing_zeros()
+    }
+    /// The bit budgets every gate of the decode needs, checked before anything runs (the gates would otherwise
+    /// abort deep inside, or, for the exp table, read a wrapped input): truncation and spline inputs below `2^58`, and
+    /// the rsqrt's 18 fraction bits.
+    fn validate(&self) -> Result<(), String> {
+        let log2_rows = (self.rows() as f64).log2().ceil() as u32;
+        let checks = [
+            ("exp spline input", self.score_val_bits()),
+            ("o' truncation", OF + FQ + log2_rows + VMAX_LOG2 + 1),
+            ("o truncation", 20 + INV_F + VMAX_LOG2 + 2),
+        ];
+        for (what, vb) in checks {
+            if vb > 58 {
+                return Err(format!("shape {self:?}: {what} needs {vb} bits, more than the gates' 58"));
+            }
+        }
+        let y_int = (self.lw() + self.sum_min_log2).div_ceil(2) + 1;
+        if 57u32.saturating_sub(2 * y_int) / 2 < 18 {
+            return Err(format!("shape {self:?}: the rsqrt of a row sum >= 2^-{} over 2^{} keys keeps fewer than 18 fraction bits", self.sum_min_log2, self.lw()));
+        }
+        Ok(())
     }
     /// `rho = max(c^2 + s^2, (2^FR)^2)` over the RoPE coefficients of every position `0..=t` (`cos_sin`).
     fn rho(&self) -> u128 {
@@ -289,6 +315,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
         return send_stats(&mut p, id, threads, online_ms, 0.0, "gdn_");
     }
     let sh = sh.expect("--shape");
+    sh.validate()?;
     let (t, g, d, rope) = (sh.t, sh.g, sh.d, sh.rope);
     // Inputs: cached K, V (t x d, pre-RoPE), and the token's q (g x d), k, v (d), all at 2^FQ.
     let inp = dec_u64(&p.net.client.recv().map_err(|e| e.to_string())?);
@@ -302,8 +329,8 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     let kv = p.auth3(&inp[..2 * t * d]);
     let mut k_au = rope_au(&kv.range(0..t * d), d, rope, |r| r);
     let mut v_au = kv.range(t * d..2 * t * d);
-    let mut k_rep = replicate(&mut p, &mut seeds, &k_au, "prefill_forward", tamper_delta("prefill_forward"));
-    let mut v_rep = replicate(&mut p, &mut seeds, &v_au, "prefill_forward", tamper_delta("prefill_forward"));
+    let mut k_rep = replicate(&mut p, &mut seeds, &k_au, "prefill_key_forward", tamper_delta("prefill_key_forward"));
+    let mut v_rep = replicate(&mut p, &mut seeds, &v_au, "prefill_value_forward", tamper_delta("prefill_value_forward"));
     p.flush();
     let prefill_ms = t_pre.elapsed().as_secs_f64() * 1e3;
     p.net.client.send(b"READY").map_err(|e| e.to_string())?;
@@ -330,7 +357,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     p.net.set_stage("dec_scores");
     let mut check1 = ProdCheck::new(&mut p, "attn/scores");
     let qr = replicate(&mut p, &mut seeds, &q, "query_forward", tamper_delta("query_forward"));
-    let zl = local_product(&mut p, &mut seeds, &qr, &k_rep, Layout::Transposed, g, d, rows, "score_local", tamper_delta("score_local"));
+    let zl = local_product(&mut p, &mut seeds, &qr, &k_rep, Layout::Transposed, g, d, rows, "score_local", tamper_delta("score_local"), 0);
     let z = p.auth3(&zl);
     check1.items.push(Item { x: &q, y: &k_au, layout: Layout::Transposed, z: z.clone(), m: g, k: d, n: rows });
     p.net.set_stage("dec_check_scores");
@@ -353,7 +380,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     p.net.set_stage("dec_values");
     let mut check2 = ProdCheck::new(&mut p, "attn/values");
     let wrep = replicate(&mut p, &mut seeds, &w, "weight_forward", tamper_delta("weight_forward"));
-    let ol = local_product(&mut p, &mut seeds, &wrep, &v_rep, Layout::Rows, g, rows, d, "value_local", tamper_delta("value_local"));
+    let ol = local_product(&mut p, &mut seeds, &wrep, &v_rep, Layout::Rows, g, rows, d, "value_local", tamper_delta("value_local"), 0);
     let o1 = p.auth3(&ol); // sum_t w_t v_t at 2^(OF + FQ)
     check2.items.push(Item { x: &w, y: &v_au, layout: Layout::Rows, z: o1.clone(), m: g, k: rows, n: d });
     p.net.set_stage("dec_check_values");
@@ -579,6 +606,7 @@ fn run(sh0: &Shape, threads: usize, tamper: Option<(&str, usize)>, weaken: Optio
     if sh.shift.is_nan() {
         sh.shift = sh.bound();
     }
+    sh.validate()?;
     let (t, g, d) = (sh.t, sh.g, sh.d);
     let q: Vec<i64> = data.q.iter().map(|&x| fx(x, FQ)).collect();
     let k: Vec<i64> = data.k.iter().map(|&x| fx(x, FQ)).collect();
@@ -732,7 +760,10 @@ fn run_procs(custodian_args: &[String], flat: &[i64], out_len: usize, tag: &str,
 }
 
 /// Deviation classes: (tamper class, deviating custodian, what it does).
-const CLASSES: [(&str, usize, &str); 5] = [
+const CLASSES: [(&str, usize, &str); 8] = [
+    ("prefill_key_forward", 0, "forwards its re-randomized share of the cached (rotated) keys with 8 added to one entry at append time"),
+    ("prefill_value_forward", 2, "forwards its re-randomized share of the cached values with 8 added to one entry at append time"),
+    ("value_forward", 0, "forwards its re-randomized share of the new value with 8 added to one entry"),
     ("key_forward", 1, "forwards its re-randomized share of the new rotated key with 8 added to one entry (the honest receiver's copy is wrong)"),
     ("query_forward", 2, "forwards its re-randomized share of the rotated q with 8 added to one entry"),
     ("score_local", 0, "adds 1/4 (in s) to one entry of its local score product before authenticating it"),

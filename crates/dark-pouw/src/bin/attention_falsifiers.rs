@@ -3,10 +3,11 @@
 //! `Qwen/Qwen3.5-0.8B-Base` (layers 3, 7, 11, 15, 19, 23: 8 query heads and 2 KV heads of dimension 256, `q_norm`
 //! and `k_norm` RMSNorms, RoPE on 64 of the 256 dimensions, score scale `1/16`).
 //!
-//! A dark softmax cannot take the row maximum without a comparison tree. The proposal: subtract a public constant
-//! `c_l` instead, saturate `s - c_l` into the table domain `[-r, 0]`, read `exp` from a 2,049-entry table on
-//! `[-r, 0]` (index = the nearest of 2,048 equal steps), round each weight to `2^-frac` (the dark path's output
-//! scale), and divide by the row sum. This binary measures what that does to the model, against exact softmax:
+//! A dark softmax cannot take the row maximum without a comparison tree. The proposal, as `dark_attention_3proc`
+//! builds it: subtract a public constant `c_l` instead and evaluate `exp(min(s - c_l, 0))` with the protocol's
+//! 2,048-bucket quadratic spline (`Shift`: the same table, built for the layer's bound `B`, domain
+//! `[-(B + c), B - c]`), round each weight to `2^-frac` (the protocol's weight scale `2^-28` by default), and divide
+//! by the row sum. This binary measures what that does to the model, against exact softmax:
 //!
 //! * **The logit bound.** After the RMSNorms `q = D_q u`, `k = D_k v` with `|u|^2, |v|^2 <= 256` (the norm divides
 //!   by `sqrt(mean + eps)`) and `D = diag(1 + g)`. RoPE at positions `t, t'` contributes `R_{t'-t}`, so
@@ -24,9 +25,10 @@
 //!   variation distance to the exact softmax of the same scores, the fraction of saturated scores and the number of
 //!   rows whose weights all round to 0 (their output is the zero vector, and they are counted).
 //!
-//! Modes (`--modes`, comma separated): `exact`; `bound` (`c_l = B_l`, `r = 2 B_l`); `fixed:C:R` (`c_l = C`,
-//! `r = R` for every layer); `calib:R` (`c_l` = the largest row maximum of layer `l` on the calibration text under
-//! exact softmax, `r = R`). `--frac F` sets the weight rounding (default 24, the dark custodian's output scale).
+//! Modes (`--modes`, comma separated): `exact`; `bound` (`c_l` = the table's bound, `16 max|1 + g_q| max|1 + g_k|`, the
+//! bound the protocol proves up to rounding slack); `fixed:C` (`c_l = C` for every layer); `calib` (`c_l` = the largest
+//! row maximum of layer `l` on the calibration text under exact softmax). `--frac F` sets the weight rounding
+//! (default 28, `dark_attention_3proc`'s `OF`). Every table input is also checked to lie inside the table's domain.
 //!
 //! The normalizer is computed in `f64` from the rounded weights; the run reports the smallest row sum, which sets
 //! the domain a scalar reciprocal gate must cover.
@@ -35,13 +37,14 @@
 //! that fix a dark recurrent decode's fixed point (`gdn_stats`).
 //!
 //! Usage: `attention_falsifiers --eval A.txt[,B.txt] --haystack H.txt --calib C.txt [--tokens 8192] [--gdn-stats]
-//! [--modes exact,bound,fixed:16:12,calib:16] [--frac 24] [--needles 2] [--depths 0.1,0.5,0.9] [--threads N]
+//! [--modes exact,bound,fixed:16,calib] [--frac 28] [--needles 2] [--depths 0.1,0.5,0.9] [--threads N]
 //! [--json PATH]`, or `attention_falsifiers --selfcheck [--tokens 48]` (the fast path against the reference
 //! `qwen35_clear` forward). Text files are reduced to ASCII (the tokenizer's domain) after any Project Gutenberg
 //! header. Qwen from `QWEN35_SNAPSHOT_DIR` or the HF cache.
 
 use dark_pouw::par::{num_threads, par_map, set_num_threads};
 use dark_pouw::qwen35_clear::{forward_full_attn_mixer, proj_f32_rm, rmsnorm_zero_centred, sigmoid, silu, softplus, ClearLayer, EMBED_TENSOR, FINAL_NORM_TENSOR};
+use dark_nonlin::vec_spline3pc::VecSplineTable;
 use hfhss_benches::qwen35_bridge::{
     discover_hf_cache_snapshot, snapshot_dir_from_env, QwenBpeTokenizer, SafetensorsShard, QWEN35_D_FF, QWEN35_D_MODEL,
     QWEN35_SAFETENSORS, QWEN35_TOKENIZER, QWEN35_VOCAB,
@@ -56,7 +59,6 @@ const HK: usize = 2;
 const HD: usize = 256;
 const ROPE_HALF: usize = 32;
 const SCALE: f32 = 0.0625;
-const LUT_STEPS: usize = 2048;
 const ATTN_LAYERS: [usize; 6] = [3, 7, 11, 15, 19, 23];
 
 fn ms(t: Instant) -> f64 {
@@ -78,9 +80,11 @@ fn proj(x: &[f32], m: usize, w: &[f32], n: usize, k: usize) -> Vec<f32> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Mode {
     Exact,
+    /// `c = B`
     Bound,
-    Fixed { c: f32, r: f32 },
-    Calib { r: f32 },
+    Fixed { c: f32 },
+    /// `c` = the largest row maximum of the layer on the calibration text under exact softmax
+    Calib,
 }
 
 impl Mode {
@@ -90,8 +94,8 @@ impl Mode {
         match p.as_slice() {
             ["exact"] => Ok(Mode::Exact),
             ["bound"] => Ok(Mode::Bound),
-            ["fixed", c, r] => Ok(Mode::Fixed { c: f(c)?, r: f(r)? }),
-            ["calib", r] => Ok(Mode::Calib { r: f(r)? }),
+            ["fixed", c] => Ok(Mode::Fixed { c: f(c)? }),
+            ["calib"] => Ok(Mode::Calib),
             _ => Err(format!("unknown mode {s}")),
         }
     }
@@ -99,32 +103,46 @@ impl Mode {
         match self {
             Mode::Exact => "exact".into(),
             Mode::Bound => "bound".into(),
-            Mode::Fixed { c, r } => format!("fixed:{c}:{r}"),
-            Mode::Calib { r } => format!("calib:{r}"),
+            Mode::Fixed { c } => format!("fixed:{c}"),
+            Mode::Calib => "calib".into(),
         }
     }
 }
 
-/// The replaced softmax of one layer: shift `c`, table range `r`, weight rounding `2^-frac`.
-#[derive(Clone, Copy, Debug)]
+/// The replaced softmax of one layer, as `dark_attention_3proc` evaluates it: shift `c`, the 2,048-bucket quadratic
+/// spline of `exp(min(x, 0))` built exactly as `Shape::exp_table` builds it for the layer's bound `B` (domain
+/// `[-(B + c), B - c]` with two buckets to spare), evaluated at the input's ring point (bucket `b`, tick offset `dx`,
+/// the same fixed-point coefficients the custodians hold), then rounded to `2^-frac`.
+const NO_SHIFTS: [Option<Shift>; 6] = [None, None, None, None, None, None];
+
 struct Shift {
-    c: f32,
-    r: f32,
+    c: f64,
+    table: VecSplineTable,
     frac: u32,
 }
 
 impl Shift {
-    /// `exp(clamp(x, -r, 0))` from the 2,049-entry table (nearest entry), rounded to `2^-frac`; returns
-    /// `(weight, saturated above)`.
-    fn weight(&self, s: f32) -> (f64, bool) {
-        let x = s - self.c;
-        let above = x > 0.0;
-        let xc = x.clamp(-self.r, 0.0) as f64;
-        let step = self.r as f64 / LUT_STEPS as f64;
-        let idx = ((xc + self.r as f64) / step).round();
-        let e = (-(self.r as f64) + idx * step).exp();
+    fn new(bound: f64, c: f64, frac: u32) -> Self {
+        let (lo, hi) = (-(bound + c), bound - c);
+        let mut width = 1.0f64;
+        while hi - lo + 4.0 * width / 2048.0 > width {
+            width *= 2.0;
+        }
+        let bucket = width / 2048.0;
+        let x_min = ((lo - 2.0 * bucket) / bucket).floor() * bucket;
+        Shift { c, table: VecSplineTable::from_fn(11, 13, 2, 46, x_min, width, |x| x.min(0.0).exp()), frac }
+    }
+
+    /// `(weight, saturated above, outside the table's domain)`.
+    fn weight(&self, s: f32) -> (f64, bool, bool) {
+        let x = s as f64 - self.c;
+        let t = &self.table;
+        let outside = x < t.x_min || x >= t.x_min + t.width;
+        let ring = t.encode_ring(x);
+        let (b, dx) = ((ring >> t.frac_bits) as usize, (ring & ((1u32 << t.frac_bits) - 1)) as i64);
+        let e = t.decode(t.eval_bucket_fp61(b, dx));
         let q = (e * (1u64 << self.frac) as f64).round() / (1u64 << self.frac) as f64;
-        (q, above)
+        (q, x > 0.0, outside)
     }
 }
 
@@ -135,6 +153,7 @@ struct RowStat {
     min_s: f32,
     tv: f64,
     saturated: u32,
+    outside: u32,
     sum: f64,
     dead: bool,
 }
@@ -182,7 +201,7 @@ struct Model {
 
 /// One full-attention mixer `hidden + o(gate * softmax(q k^T / 16) v)` over a single segment `[0, n)`, with the
 /// softmax per `shift` (`None`: exact, with the row maximum subtracted), and its row statistics.
-fn attn_mixer(layer: &ClearLayer, hidden: &[f32], shift: Option<Shift>, stats: Option<&mut LayerStats>) -> Vec<f32> {
+fn attn_mixer(layer: &ClearLayer, hidden: &[f32], shift: Option<&Shift>, stats: Option<&mut LayerStats>) -> Vec<f32> {
     let ClearLayer::FullAttn { ln_w, q_w, k_w, v_w, q_norm, k_norm, o_w, .. } = layer else { panic!("not a full-attention layer") };
     let n = hidden.len() / D;
     let x1 = rmsnorm_zero_centred(hidden, ln_w, D);
@@ -225,8 +244,9 @@ fn attn_mixer(layer: &ClearLayer, hidden: &[f32], shift: Option<Shift>, stats: O
                 let raw: Vec<f64> = sc
                     .iter()
                     .map(|&s| {
-                        let (e, above) = sh.weight(s);
+                        let (e, above, outside) = sh.weight(s);
                         st.saturated += above as u32;
+                        st.outside += outside as u32;
                         sum += e;
                         e
                     })
@@ -295,7 +315,7 @@ impl Model {
                 lay @ ClearLayer::Gdn { .. } => lay.forward_mixer_with(&h, &[(0, n)], &proj),
                 lay @ ClearLayer::FullAttn { .. } => {
                     let i = ATTN_LAYERS.iter().position(|&a| a == l).expect("attention layer index");
-                    attn_mixer(lay, &h, shifts[i], Some(&mut stats[i]))
+                    attn_mixer(lay, &h, shifts[i].as_ref(), Some(&mut stats[i]))
                 }
             };
             h = mlp(&self.layers[l], &h1);
@@ -372,6 +392,7 @@ struct Agg {
     rowmax: Vec<f64>,
     tv: Vec<f64>,
     saturated: u64,
+    outside: u64,
     entries: u64,
     dead: u64,
     min_sum: f64,
@@ -392,6 +413,7 @@ impl Agg {
             self.rowmax.push(r.max_s as f64);
             self.tv.push(r.tv);
             self.saturated += r.saturated as u64;
+            self.outside += r.outside as u64;
             self.entries += (idx / HQ + 1) as u64;
             self.dead += r.dead as u64;
             if r.sum > 0.0 || r.dead {
@@ -542,7 +564,7 @@ fn gdn_stats(model: &Model, ids: &[u32]) -> Vec<String> {
             println!("gdn {line}");
             out.push(line);
         }
-        h = model.run(h, l, l + 1, &[None; 6], &mut none);
+        h = model.run(h, l, l + 1, &NO_SHIFTS, &mut none);
     }
     out
 }
@@ -576,7 +598,7 @@ fn selfcheck(model: &Model, tok: &QwenBpeTokenizer, n: usize) -> Result<(), Stri
         hr = l.forward_full(&hr, &[(0, n)]);
     }
     let mut stats: [LayerStats; 6] = Default::default();
-    let hf = model.run(h0.clone(), 0, 24, &[None; 6], &mut stats);
+    let hf = model.run(h0.clone(), 0, 24, &NO_SHIFTS, &mut stats);
     let rows: Vec<usize> = (0..n).collect();
     let (lr, lf) = (model.logits_rows(&hr, &rows), model.logits_rows(&hf, &rows));
     let scale = lr.iter().fold(0.0f32, |m, x| m.max(x.abs()));
@@ -639,8 +661,8 @@ fn real_main() -> Result<(), String> {
     }
 
     let n: usize = arg(&args, "--tokens").unwrap_or("8192").parse().map_err(|e| format!("--tokens: {e}"))?;
-    let frac: u32 = arg(&args, "--frac").unwrap_or("24").parse().map_err(|e| format!("--frac: {e}"))?;
-    let modes: Vec<Mode> = arg(&args, "--modes").unwrap_or("exact,bound,fixed:16:12,calib:16").split(',').map(Mode::parse).collect::<Result<_, _>>()?;
+    let frac: u32 = arg(&args, "--frac").unwrap_or("28").parse().map_err(|e| format!("--frac: {e}"))?;
+    let modes: Vec<Mode> = arg(&args, "--modes").unwrap_or("exact,bound,fixed:16,calib").split(',').map(Mode::parse).collect::<Result<_, _>>()?;
     if modes.first() != Some(&Mode::Exact) {
         return Err("--modes must start with exact (the reference for agreement)".into());
     }
@@ -674,7 +696,7 @@ fn real_main() -> Result<(), String> {
     // layers 0..3 do not depend on the softmax: run them once per input
     let t0 = Instant::now();
     let mut none: [LayerStats; 6] = Default::default();
-    let pre = |ids: &[u32], none: &mut [LayerStats; 6]| model.run(model.embed(ids), 0, ATTN_LAYERS[0], &[None; 6], none);
+    let pre = |ids: &[u32], none: &mut [LayerStats; 6]| model.run(model.embed(ids), 0, ATTN_LAYERS[0], &NO_SHIFTS, none);
     let pre_eval: Vec<Vec<f32>> = evals.iter().map(|ids| pre(ids, &mut none)).collect();
     let pre_trials: Vec<Vec<f32>> = trials.iter().map(|t| pre(&t.ids, &mut none)).collect();
     println!("shared prefix (layers 0..{}) for {} inputs: {:.1} s", ATTN_LAYERS[0], evals.len() + trials.len(), ms(t0) / 1e3);
@@ -682,7 +704,7 @@ fn real_main() -> Result<(), String> {
     // calibration: largest row maximum per layer under exact softmax on the calibration text
     let t0 = Instant::now();
     let mut cstats: [LayerStats; 6] = Default::default();
-    let hc = model.run(model.embed(&calib), 0, 24, &[None; 6], &mut cstats);
+    let hc = model.run(model.embed(&calib), 0, 24, &NO_SHIFTS, &mut cstats);
     let calib_nll = model.nll_argmax(&hc, &calib);
     let calib_c: Vec<f32> = cstats.iter().map(|s| s.rows.iter().fold(f32::NEG_INFINITY, |m, r| m.max(r.max_s))).collect();
     println!(
@@ -702,12 +724,23 @@ fn real_main() -> Result<(), String> {
     let mut violations = 0u64;
     for (mi, mode) in modes.iter().enumerate() {
         let t0 = Instant::now();
+        // the table's domain follows the bound the protocol relies on: 16 max|1 + g_q| max|1 + g_k| (`crude`), which
+        // the proved T = rho ceil(sqrt(nq nk)) of dark_attention_3proc matches to the rounding slack of nq, nk
         let shifts: [Option<Shift>; 6] = std::array::from_fn(|i| match *mode {
             Mode::Exact => None,
-            Mode::Bound => Some(Shift { c: bounds[i].0 as f32, r: 2.0 * bounds[i].0 as f32, frac }),
-            Mode::Fixed { c, r } => Some(Shift { c, r, frac }),
-            Mode::Calib { r } => Some(Shift { c: calib_c[i], r, frac }),
+            Mode::Bound => Some(Shift::new(bounds[i].1, bounds[i].1, frac)),
+            Mode::Fixed { c } => Some(Shift::new(bounds[i].1, c as f64, frac)),
+            Mode::Calib => Some(Shift::new(bounds[i].1, calib_c[i] as f64, frac)),
         });
+        for (i, sh) in shifts.iter().enumerate() {
+            if let Some(sh) = sh {
+                let t = &sh.table;
+                println!(
+                    "  [{}] layer {}: c = {:.3}, table [{:.3}, {:.3}), bucket {:.4}, sup |table - exp(min(x, 0))| = {:.3e}",
+                    mode.name(), ATTN_LAYERS[i], sh.c, t.x_min, t.x_min + t.width, t.width / 2048.0, t.sup_error(|x| x.min(0.0).exp())
+                );
+            }
+        }
         let mut aggs: Vec<Agg> = (0..6).map(|_| Agg::new()).collect();
         let run = |h: &Vec<f32>, aggs: &mut Vec<Agg>| {
             let mut st: [LayerStats; 6] = Default::default();
@@ -763,7 +796,8 @@ fn real_main() -> Result<(), String> {
         let mut layer_json = Vec::new();
         for (i, a) in aggs.iter_mut().enumerate() {
             let b = bounds[i].0;
-            let v = (a.max_s as f64 > b * (1.0 + 1e-4)) as u64 + ((-a.min_s) as f64 > b * (1.0 + 1e-4)) as u64;
+            // every score within the tight bound, and no table input outside the table (the crude bound's domain)
+            let v = (a.max_s as f64 > b * (1.0 + 1e-4)) as u64 + ((-a.min_s) as f64 > b * (1.0 + 1e-4)) as u64 + a.outside;
             violations += v;
             let mut gap: Vec<f64> = a.rowmax.iter().map(|m| b - m).collect();
             let gq = [0.0, 0.01, 0.5, 0.99, 1.0].map(|q| quantile(&mut gap, q));
@@ -774,11 +808,11 @@ fn real_main() -> Result<(), String> {
                 ATTN_LAYERS[i], a.min_s, a.max_s, if v > 0 { ", VIOLATED" } else { "" }, gq[0], gq[1], gq[2], gq[3], gq[4], tq[0], tq[1], tq[2], a.dead, a.min_sum, a.sum_below
             );
             layer_json.push(format!(
-                "{{\"layer\": {}, \"min_s\": {:.4}, \"max_s\": {:.4}, \"gap_q\": [{}], \"tv_q\": [{}], \"saturated_frac\": {sat:.4e}, \"dead_rows\": {}, \"rows\": {}, \"min_row_sum\": {:.4e}, \"rows_sum_below_1_q_e_s\": [{}]}}",
+                "{{\"layer\": {}, \"min_s\": {:.4}, \"max_s\": {:.4}, \"gap_q\": [{}], \"tv_q\": [{}], \"saturated_frac\": {sat:.4e}, \"outside_table\": {}, \"dead_rows\": {}, \"rows\": {}, \"min_row_sum\": {:.4e}, \"rows_sum_below_1_q_e_s\": [{}]}}",
                 ATTN_LAYERS[i], a.min_s, a.max_s,
                 gq.iter().map(|x| format!("{x:.4}")).collect::<Vec<_>>().join(", "),
                 tq.iter().map(|x| format!("{x:.4e}")).collect::<Vec<_>>().join(", "),
-                a.dead, a.rowmax.len(), if a.min_sum.is_finite() { a.min_sum } else { -1.0 },
+                a.outside, a.dead, a.rowmax.len(), if a.min_sum.is_finite() { a.min_sum } else { -1.0 },
                 a.sum_below.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(", ")
             ));
         }
