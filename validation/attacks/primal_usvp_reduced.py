@@ -120,11 +120,27 @@ def predict(n: int, q: int, dist: str, bmax: int = 160) -> tuple[int, int] | Non
 
 
 def run_one(task: dict) -> dict:
+    """One instance. A `ReductionError` (GSO precision lost) is rerun once from scratch in MPFR at
+    `--mpfr-bits`; the row records the float type that produced it and the first error."""
+    import traceback
+
+    from fpylll import FPLLL
+    from fpylll.util import ReductionError
+
     try:
         return _run_one(task)
+    except ReductionError as exc:
+        first = f"{type(exc).__name__}: {exc}"
     except Exception as exc:  # reported per task, never swallowed: the row records the failure
-        import traceback
         return dict(task, beta=None, seconds=None, error=f"{type(exc).__name__}: {exc}", tb=traceback.format_exc())
+    FPLLL.set_precision(task["mpfr_bits"])
+    try:
+        out = _run_one(dict(task, float_type="mpfr"))
+        out.update(first_error=first)
+        return out
+    except Exception as exc:
+        return dict(task, float_type="mpfr", beta=None, seconds=None, first_error=first,
+                    error=f"{type(exc).__name__}: {exc}", tb=traceback.format_exc())
 
 
 def _run_one(task: dict) -> dict:
@@ -199,12 +215,20 @@ def main() -> None:
     ap.add_argument("--out", required=True)
     ap.add_argument("--predict-only", action="store_true")
     ap.add_argument("--float-type", default="long double")
+    ap.add_argument("--mpfr-bits", type=int, default=100)
     ap.add_argument("--strategies", default="", help="fplll strategies JSON (pip wheels do not ship one)")
     a = ap.parse_args()
     assert is_prime(a.q)
+    done = set()
+    if os.path.exists(a.out):
+        for line in open(a.out):
+            r = json.loads(line)
+            if not r.get("error"):
+                done.add((r["dist"], r["n"], r["q"], r["trial"], r["tours"]))
     tasks = []
-    for dist in a.dists.split(","):
-        for n in (int(x) for x in a.ns.split(",")):
+    # dimension-major: every distribution at a dimension before the next, larger one
+    for n in (int(x) for x in a.ns.split(",")):
+        for dist in a.dists.split(","):
             pr = predict(n, a.q, dist)
             if pr is None:
                 print(f"{dist} n={n}: no prediction below bmax", file=sys.stderr)
@@ -212,8 +236,11 @@ def main() -> None:
             beta_pred, m = pr
             print(f"{dist} n={n} q={a.q} m={m} predicted beta={beta_pred}", file=sys.stderr)
             for t in range(a.trials):
+                if (dist, n, a.q, t, a.tours) in done:
+                    continue
                 tasks.append(dict(dist=dist, n=n, q=a.q, m=m, beta_pred=beta_pred, seed=int.from_bytes(hashlib.sha256(f"{dist}/{n}/{a.q}/{t}".encode()).digest()[:4], "little"),
-                                  trial=t, bmax=a.bmax, tours=a.tours, strategies=a.strategies, float_type=a.float_type))
+                                  trial=t, bmax=a.bmax, tours=a.tours, strategies=a.strategies, float_type=a.float_type,
+                                  mpfr_bits=a.mpfr_bits))
     if a.predict_only:
         return
     import fpylll  # noqa: F401  (cysignals must initialise in the main thread)
