@@ -81,6 +81,13 @@ impl ClearLayer {
 
     /// Computes ONLY the attention/GDN sub-block `h1 = hidden + Mixer(hidden)` (the residual stream entering SwiGLU).
     pub fn forward_mixer(&self, hidden: &[f32], segments: &[(usize, usize)]) -> Vec<f32> {
+        self.forward_mixer_with(hidden, segments, &proj_f32_rm)
+    }
+
+    /// [`Self::forward_mixer`] with the Gated-DeltaNet projections computed by `proj` (same contract as
+    /// [`proj_f32_rm`]: `x` is `m_tok x k_in`, `w_rm` is `n_out x k_in` row-major, output `m_tok x n_out`). The
+    /// full-attention branch always uses [`proj_f32_rm`].
+    pub fn forward_mixer_with(&self, hidden: &[f32], segments: &[(usize, usize)], proj_f32_rm: &(dyn Fn(&[f32], usize, &[f32], usize, usize) -> Vec<f32> + Sync)) -> Vec<f32> {
         let m_tok = hidden.len() / QWEN35_D_MODEL;
         match self {
             Self::Gdn { ln_w, qkv, z, a_w, b_w, conv_w, a_log, dt_bias, norm_w, out_w, .. } => {
@@ -103,7 +110,9 @@ impl ClearLayer {
                             conv[t * QWEN35_QKV_DIM + ch] = silu(acc);
                         }
                     }
-                    for h in 0..GDN_HEADS {
+                    // heads are independent recurrences: run them in parallel, each into its own buffer
+                    let per_head = par_map(GDN_HEADS, |h| {
+                        let mut out = vec![0.0f32; slen * GDN_DIM];
                         let mut st = vec![0.0f32; GDN_DIM * GDN_DIM];
                         for t in 0..slen {
                             let row = &conv[t * QWEN35_QKV_DIM..(t + 1) * QWEN35_QKV_DIM];
@@ -125,10 +134,16 @@ impl ClearLayer {
                             for (i, &ki) in kt.iter().enumerate() {
                                 for (sv, &dj) in st[i * GDN_DIM..(i + 1) * GDN_DIM].iter_mut().zip(&delta) { *sv += ki * dj; }
                             }
-                            let out_h = &mut core[(s0 + t) * hd + h * GDN_DIM..(s0 + t) * hd + (h + 1) * GDN_DIM];
+                            let out_h = &mut out[t * GDN_DIM..(t + 1) * GDN_DIM];
                             for (i, &qi) in qt.iter().enumerate() {
                                 for (yv, &sv) in out_h.iter_mut().zip(&st[i * GDN_DIM..(i + 1) * GDN_DIM]) { *yv += sv * qi; }
                             }
+                        }
+                        out
+                    });
+                    for (h, out) in per_head.iter().enumerate() {
+                        for t in 0..slen {
+                            core[(s0 + t) * hd + h * GDN_DIM..(s0 + t) * hd + (h + 1) * GDN_DIM].copy_from_slice(&out[t * GDN_DIM..(t + 1) * GDN_DIM]);
                         }
                     }
                 }
