@@ -393,31 +393,80 @@ def row_params(q, n, view):
 
 
 
-# Blocks per chunk theorem. The kernel's peak memory follows the largest single declaration, so the
-# hybrid check is split into chunks of this many blocks (`hybridChunkOK`), joined by `hybridChunkOK_append`.
-CHUNK = 10
+# Kernel work per declaration. Evaluating a block costs about one `advLo` per block size it scans
+# (12-17 ms each in the kernel) plus about 1/24 of that per band; peak memory grows with the work of
+# the declaration. Blocks are grouped into chunks of at most WORK_BUDGET units, and a block above
+# the budget gets its own chunk with its scan split into slices of block sizes (`blockSliceOK`).
+WORK_BUDGET = 360
 
 
-def emit_hybrid_blocks(pre, wname, blocks, out):
+def block_work(betaT, blk):
+    ga, nr, blo, nus = blk
+    return (betaT - max(blo, 50)) * (1 + len(nus) / 24)
+
+
+def chunk_plan(betaT, blocks):
+    """[(blocks, slices)]: slices is None for a chunk of whole blocks, else [(s, k)] covering
+    [50, betaT) for its single block."""
+    plan, cur, w = [], [], 0.0
+    for blk in blocks:
+        bw = block_work(betaT, blk)
+        if bw > WORK_BUDGET:
+            if cur:
+                plan.append((cur, None)); cur, w = [], 0.0
+            lo = max(blk[2], 50)
+            n = -(-int(bw) // WORK_BUDGET)
+            cuts = [lo + (betaT - lo) * j // n for j in range(n + 1)]
+            slices = [(50, cuts[1] - 50)] + [(cuts[j], cuts[j + 1] - cuts[j]) for j in range(1, n)]
+            plan.append(([blk], slices))
+            continue
+        if cur and w + bw > WORK_BUDGET:
+            plan.append((cur, None)); cur, w = [], 0.0
+        cur.append(blk); w += bw
+    if cur:
+        plan.append((cur, None))
+    return plan
+
+
+def emit_hybrid_blocks(pre, wname, betaT, blocks, out):
     """`{pre}.blocks{i}` chunk definitions and `{pre}.blocks` as their right-nested append."""
-    chunks = [blocks[i:i + CHUNK] for i in range(0, len(blocks), CHUNK)]
-    for i, ch in enumerate(chunks):
-        out.append(f"\ndef {pre}.blocks{i} : List Block :=\n  [" + ",\n   ".join(
-            f"mkBlock {wname} {ga} {nr} {blo} {lean_list(nus)}" for ga, nr, blo, nus in ch) + "]")
-    names = [f"{pre}.blocks{i}" for i in range(len(chunks))]
+    plan = chunk_plan(betaT, blocks)
+    mk = lambda blk: f"mkBlock {wname} {blk[0]} {blk[1]} {blk[2]} {lean_list(blk[3])}"
+    for i, (ch, slices) in enumerate(plan):
+        if slices is None:
+            out.append(f"\ndef {pre}.blocks{i} : List Block :=\n  [" + ",\n   ".join(mk(b) for b in ch) + "]")
+        else:
+            out.append(f"\ndef {pre}.blocks{i}.b : Block :=\n  {mk(ch[0])}")
+            out.append(f"\ndef {pre}.blocks{i} : List Block := [{pre}.blocks{i}.b]")
+    names = [f"{pre}.blocks{i}" for i in range(len(plan))]
     out.append(f"\ndef {pre}.blocks : List Block :=\n  " + " ++ (".join(names) + ")" * (len(names) - 1))
-    return len(chunks)
+    return plan
 
 
-def emit_hybrid_checks(pre, args, nchunks, out):
-    """One `decide +kernel` theorem per chunk, the prefilter theorem, and the joined chunk proof term.
-    `args` is `(P, C, credit, Tnum, Tden, w, betaH, nr0, beta0)` as Lean terms."""
+def emit_hybrid_checks(pre, args, plan, out):
+    """One `decide +kernel` theorem per chunk (per slice for a sliced block), the prefilter theorem,
+    and the joined chunk proof term. `args` is `(P, C, credit, Tnum, Tden, w, betaH, nr0, beta0)`."""
     P, C, credit, tn, tdn, w, bh, nr0, b0 = args
-    for i in range(nchunks):
+    nchunks = len(plan)
+    for i, (ch, slices) in enumerate(plan):
+        if slices is None:
+            out.append(f"\ntheorem {pre}.hyb{i} :\n    hybridChunkOK {P} {C} {credit} {tn} {tdn} {w} {bh} {nr0} {b0} "
+                       f"{pre}.blocks{i} = true := by decide +kernel")
+            continue
+        for j, (st, k) in enumerate(slices):
+            out.append(f"\ntheorem {pre}.hyb{i}.s{j} :\n    blockSliceOK {P} {C} {credit} {tn} {tdn} {w} {pre}.blocks{i}.b "
+                       f"{st} {k} = true := by decide +kernel")
+        term = f"{pre}.hyb{i}.s{len(slices) - 1}"
+        for j in reversed(range(len(slices) - 1)):
+            st, k = slices[j]
+            rest = sum(kk for _, kk in slices[j + 1:])
+            term = (f"(blockSliceOK_join (s' := {slices[j + 1][0]}) (k₂ := {rest}) (k := {k + rest})\n      "
+                    f"{pre}.hyb{i}.s{j} {term} rfl rfl)")
         out.append(f"\ntheorem {pre}.hyb{i} :\n    hybridChunkOK {P} {C} {credit} {tn} {tdn} {w} {bh} {nr0} {b0} "
-                   f"{pre}.blocks{i} = true := by decide +kernel")
+                   f"{pre}.blocks{i} = true :=\n  hybridChunkOK_singleton (blockOK_of_slice (by decide)\n    {term})")
     out.append(f"\ntheorem {pre}.hybPre :\n    hybridPreOK {P} {C} {tn} {tdn} {w} {bh} {nr0} {b0} {pre}.blocks = true "
                f":= by decide +kernel")
+
     def tail(j):
         return " ++ (".join(f"{pre}.blocks{i}" for i in range(j, nchunks)) + ")" * (nchunks - j - 1)
     # the append arguments are given explicitly: left to unification, `?a ++ ?b =?= {pre}.blocks` makes the
@@ -453,9 +502,9 @@ def emit_row(name, q, n, view, fixed, note, out, summary):
             assert cert is not None, name
         nr0, b0, blocks = cert
         pre = f"{name}.{tag}"
-        nch = emit_hybrid_blocks(pre, f"{name}.weights", blocks, out)
+        plan = emit_hybrid_blocks(pre, f"{name}.weights", beta_T(C, th), blocks, out)
         hch = emit_hybrid_checks(pre, (f"{name}.params", cname, 0, th.numerator, th.denominator, f"{name}.weights",
-                                       beta_T(C, th), nr0, b0), nch, out)
+                                       beta_T(C, th), nr0, b0), plan, out)
         out.append(f"\n/-- `{name}`, {tag}: primal `β ≥ {pb}` ({float(s * pb):.1f} bits), dual `≥ {float(td):.1f}`, "
                    f"hybrid `≥ {float(th):.1f}` bits. -/")
         out.append(f"theorem {pre} :\n    RowBound {name}.params {cname} {name}.weights {pb} "
@@ -614,9 +663,9 @@ def emit_ring_row(name, q, n, ss, se, w, noise, aut, note, shares, out, summary)
             th, _ = best(lambda t: hybrid_cert(P, C, t, w, width, do_prune=False), td)
         nr0, b0, blocks = hybrid_cert(P, C, th, w, width)
         pre = f"{name}.{tag}"
-        nch = emit_hybrid_blocks(pre, f"{name}.weights", blocks, out)
+        plan = emit_hybrid_blocks(pre, f"{name}.weights", beta_T(C, th), blocks, out)
         hch = emit_hybrid_checks(pre, (f"{name}.params", cname, f"(log2Hi {aut})", th.numerator, th.denominator,
-                                       f"{name}.weights", beta_T(C, th), nr0, b0), nch, out)
+                                       f"{name}.weights", beta_T(C, th), nr0, b0), plan, out)
         out.append(f"\n/-- `{name}`, {tag}: primal `β ≥ {pb}` ({float(s * pb):.1f} bits), dual `≥ {float(td):.1f}`, "
                    f"hybrid `≥ {float(th):.1f}` bits. -/")
         out.append(f"theorem {pre} :\n    RowBoundAut {name}.params {cname} {aut} {name}.weights {pb} "

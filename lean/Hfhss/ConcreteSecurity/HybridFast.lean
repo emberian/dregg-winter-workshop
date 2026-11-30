@@ -264,6 +264,61 @@ theorem hybridOK_of_parts {P : LweParams} {C : CostModel} {credit : Int} {Tnum T
   obtain ⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, h7⟩ := hpre
   exact ⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h7⟩, h6, hch⟩
 
+/-! ### One block in slices of block sizes
+
+`hybridChunkOK` can split a certificate between blocks but not inside one, and the last block (every
+larger guess count, `nrmin = 0`, scanned from `β = 50` with many bands) can be the heaviest
+evaluation of a row by itself. `blockSliceOK b s k` is the scan of `blockOK` over `[s, s + k)` alone;
+`blockSliceOK_join` joins adjacent slices and `blockOK_of_slice` turns the full range into `blockOK`. -/
+
+theorem allFrom_append {f : Nat → Bool} : ∀ {s k₁ k₂ : Nat}, allFrom f s k₁ = true →
+    allFrom f (s + k₁) k₂ = true → allFrom f s (k₁ + k₂) = true
+  | s, 0, k₂, _, h₂ => by simpa using h₂
+  | s, k₁ + 1, k₂, h₁, h₂ => by
+    simp only [allFrom, Bool.and_eq_true] at h₁
+    rw [Nat.add_right_comm, allFrom, Bool.and_eq_true]
+    exact ⟨h₁.1, allFrom_append h₁.2 (by rw [Nat.add_assoc, Nat.add_comm 1 k₁]; exact h₂)⟩
+
+/-- The scan of one block over block sizes `[s, s + k)`, shared values forced once. -/
+def blockSliceOK (P : LweParams) (C : CostModel) (credit : Int) (Tnum Tden : Nat) (w : List Nat) (b : Block)
+    (s k : Nat) : Bool :=
+  forceInt credit fun credit => forceAtoms (atomsOf P) fun a => forceIv ivLogPi fun lpi =>
+    forceIv ivLogE fun le =>
+      forcePairs (b.bands.map fun x => (x.1, rhoLo w b.ga x.1 x.2)) fun ρs =>
+        forceIvList (wTableA lpi le s k) fun wtab =>
+          allTab (fun β wβ => decide (β < b.βlo) ||
+            forceInt (advLoA C b.nrmin β a wβ) fun adv => bandsOKρ C credit Tnum Tden adv β 0 ρs) s wtab
+
+theorem blockSliceOK_eq (P : LweParams) (C : CostModel) (credit : Int) (Tnum Tden : Nat) (w : List Nat)
+    (b : Block) (s k : Nat) :
+    blockSliceOK P C credit Tnum Tden w b s k
+      = allFrom (fun β => decide (β < b.βlo) || bandsOK C credit Tnum Tden w b.ga (advLo P C b.nrmin β) β 0 b.bands)
+          s k := by
+  simp only [blockSliceOK, forceInt_eq, forceAtoms_eq, forceIv_eq, forcePairs_eq, forceIvList_eq, wTableA_eq,
+    allTab_wTable, advLoA_eq, bandsOKρ_eq]
+
+theorem blockSliceOK_join {P : LweParams} {C : CostModel} {credit : Int} {Tnum Tden : Nat} {w : List Nat}
+    {b : Block} {s k₁ s' k₂ k : Nat} (h₁ : blockSliceOK P C credit Tnum Tden w b s k₁ = true)
+    (h₂ : blockSliceOK P C credit Tnum Tden w b s' k₂ = true) (hs : s + k₁ = s') (hk : k₁ + k₂ = k) :
+    blockSliceOK P C credit Tnum Tden w b s k = true := by
+  subst hs hk
+  rw [blockSliceOK_eq] at h₁ h₂ ⊢
+  exact allFrom_append h₁ h₂
+
+theorem blockOK_of_slice {P : LweParams} {C : CostModel} {credit : Int} {Tnum Tden : Nat} {w : List Nat}
+    {βT nr0 β0 : Nat} {b : Block}
+    (hpre : (decide (b.βlo ≤ 50) || (decide (nr0 ≤ b.nrmin) && decide (b.βlo ≤ β0))) = true)
+    (h : blockSliceOK P C credit Tnum Tden w b 50 (βT - 50) = true) :
+    blockOK P C credit Tnum Tden w βT nr0 β0 b = true := by
+  rw [blockSliceOK_eq] at h
+  unfold blockOK
+  rw [hpre, h]; rfl
+
+theorem hybridChunkOK_singleton {P : LweParams} {C : CostModel} {credit : Int} {Tnum Tden : Nat}
+    {w : List Nat} {βT nr0 β0 : Nat} {b : Block} (h : blockOK P C credit Tnum Tden w βT nr0 β0 b = true) :
+    hybridChunkOK P C credit Tnum Tden w βT nr0 β0 [b] = true := by
+  rw [hybridChunkOK_eq, List.all_cons, List.all_nil, h]; rfl
+
 /-! Rejection by a piece: a chunk the per-block check rejects, or a block list whose adjacency fails,
 makes `hybridOK` itself false. Teeth use these to evaluate only the piece that fails. -/
 
