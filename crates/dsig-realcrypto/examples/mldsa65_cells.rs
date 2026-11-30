@@ -2,7 +2,8 @@
 //! columns (`4 rows` cells each in the batched commitment, `dsig_piop::zk::BatchLayout`) and bus
 //! terms (`5` limbs of `4 rows` cells each in the `psi` commitment), and the power-of-two sizes
 //! both commitments pad to with and without the row machine `m` (whose rows are the 18 NTTs and
-//! the pointwise products of `A z - c t1 2^d`).
+//! the pointwise products of `A z - c t1 2^d`). The batch also holds one Libra mask block
+//! (`BatchLayout::for_descriptor`), which is not counted here.
 //!
 //! `cargo run -p dsig-realcrypto --example mldsa65_cells`
 
