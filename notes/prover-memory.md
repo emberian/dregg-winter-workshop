@@ -83,17 +83,20 @@ Per-phase effects that the largest-peak column hides (MiB):
 
 - `031b993`: P-256 zerocheck phase peak 898 to 748 over the same 575 live; ML-DSA 9,796 to 9,499.
 - `795eb7b`: ML-DSA channel-check phase peak 10,750 to 9,364.
-- `a580862`: peak RSS falls (P-256 2,128 to 1,623, AES 1,046 to 734): the per-claim dense
-  monomial tables were transient per worker and never all live at once, so the allocator's
-  phase peak barely moves while the resident set does. Prove times fell with it (P-256 16.9 s to
-  12.8 s, AES 11.7 s to 7.3 s, ML-DSA 48.7 s to 41.9 s).
+- `a580862`: peak RSS falls (P-256 2,128 to 1,623, AES 1,046 to 734) while the largest phase
+  peak of the heap does not move (it is set by a later phase). The change removed a dense
+  monomial table per claim and worker; why the resident set fell by more than the heap peak
+  (allocator retention of those buffers is the likely reason) was not measured. Prove times fell
+  with it (P-256 16.9 s to 12.8 s, AES 11.7 s to 7.3 s, ML-DSA 48.7 s to 41.9 s).
 - `198f61a`: one block per table doubled P-256's committed table. Its stacks are 8,454,144 cells
   (each table rounds its column count up to a power of two) and the batch rounds the sum up again
   to 16,777,216. `31d5eb5` packs one block per column: 7,529,776 cells, rounded to 8,388,608.
 - `3574322`: ML-DSA's `psi` commitment fell from about 8 GiB live to about 2 GiB.
-- `661b844` took ML-DSA from about 21 s to 116 s on the box: late rounds have thousands of small
-  blocks and each paid two thread spawns. `448a342` computes those in waves of one block per
-  thread; its measurement is the next row when it lands.
+- `661b844` took ML-DSA from about 21 s to 116 s on the box. Late rounds have many small blocks
+  and they were computed one after another, each with its own parallel NTT and hash where large
+  enough; the cause of the slowdown was not profiled. `448a342` computes many small blocks in
+  waves of one block per thread (P-256 locally at four threads: 5.5 s back to 5.1 s, 4.6 s
+  before streaming); its box measurement is the next row when it lands.
 
 ## HEAD (`661b844`) phase by phase
 
@@ -125,8 +128,9 @@ WHIR states do, held from commitment to opening.
   values and the Merkle tree. Keeping the coefficients only, or the evaluations only, would need
   `dsig_whir::commit` and `open` to change their interface, which other crates call.
 - **The initial oracle lives until `open` returns.** It must coexist with round 1's commitment
-  (Fiat-Shamir order: round 0's queries depend on round 1's root), which is the opening's peak,
-  so freeing it after round 0 would not lower the peak.
+  (Fiat-Shamir order: round 0's queries depend on round 1's root). In these four circuits the
+  opening phase peaks no higher than the sumcheck phases before it, so freeing the initial oracle
+  after round 0 was not tried; whether it would matter for another schedule is not measured.
 - **Two concurrent openings.** Running the batch and `psi` openings one after the other was
   tried on AES-128-GCM and raised the opening peak (271.6 against 244.9 MiB at two threads): each
   opening alone gets every thread and its per-thread transients.
