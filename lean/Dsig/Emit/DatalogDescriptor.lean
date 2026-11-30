@@ -499,7 +499,9 @@ def neededDerived (known : Array Known) (goalIdx : Nat) : List Nat :=
       match known[i]!.just with
       | none => go fuel rest seen
       | some (_, _, body) => go fuel (body ++ rest) (seen.set! i true)
-  let seen := go (known.size * (known.size + 1) + 1) [goalIdx] (Array.replicate known.size false)
+  -- every derived fact is expanded at most once, so this many steps empty the worklist
+  let pops := 1 + (known.toList.map fun k => match k.just with | some (_, _, b) => b.length | none => 0).sum
+  let seen := go pops [goalIdx] (Array.replicate known.size false)
   (List.range known.size).filter fun i => seen[i]!
 
 def fpInv (x : Nat) : Nat := (Fp61.inv (Fp61.ofNat x)).val

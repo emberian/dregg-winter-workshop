@@ -9,11 +9,13 @@
 //! | [`reg_aut`] | `Dsig.Automata.checkRegAutRun` | `checkRegAutRun_sound` |
 //! | [`lrat_farkas`] | `Dsig.CertCheckers.checkLratUnsat`, `checkFarkasUnsat` | `lratUnsat_implies_unsatisfiable`, `farkasUnsat_implies_infeasible` |
 //! | [`atl_tropical`] | `Dsig.Kripke.checkAtlReachCert`, `checkTropicalDualCert` | `atlReachCert_sound`, `tropicalDualCert_exact_min_cost` |
+//! | [`datalog`] | `Dsig.Emit.Datalog.compileDatalogDescriptor` | `compileDatalogDescriptor_sound` |
 //! | [`delta_spine`] | `Dsig.Incremental.checkTick` | `deltaTick_ideal_sound` |
 
 #![deny(warnings)]
 
 pub mod atl_tropical;
+pub mod datalog;
 pub mod delta_spine;
 pub mod farkas_circuit;
 pub mod lrat_farkas;
