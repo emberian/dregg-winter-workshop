@@ -754,4 +754,113 @@ theorem zerocheck_sound (hι : NodeEmb ι) (S : List F) (hS : S.Nodup) (pre0 : L
 
 end Zerocheck
 
+/-! ## 5. The gate clause of `Sat` -/
+
+section SatGates
+
+variable {F : Type} [LawfulField F] [DecidableEq F] (ι : Fp61 → F)
+
+/-- A ring embedding of `Fp61`. -/
+structure FpHom (ι : Fp61 → F) : Prop extends NodeEmb ι where
+  map_zero' : ι CommRingOps.zero = zero
+  map_one' : ι CommRingOps.one = one
+  map_add : ∀ a b, ι (CommRingOps.add a b) = add (ι a) (ι b)
+  map_mul : ∀ a b, ι (CommRingOps.mul a b) = mul (ι a) (ι b)
+  map_neg : ∀ a, ι (CommRingOps.neg a) = neg (ι a)
+  map_sub : ∀ a b, ι (CommRingOps.sub a b) = sub (ι a) (ι b)
+
+theorem ringPow_hom (hι : FpHom ι) (a : Fp61) : ∀ k, ι (ringPow a k) = ringPow (ι a) k
+  | 0 => hι.map_one'
+  | k + 1 => by
+    show ι (CommRingOps.mul a (ringPow a k)) = mul (ι a) (ringPow (ι a) k)
+    rw [hι.map_mul, ringPow_hom hι a k]
+
+mutual
+/-- **`ι` commutes with expression evaluation**: `Sat`'s base-field gate value, embedded, is the
+verifier's. -/
+theorem evalEmitExpr_hom (hι : FpHom ι) (env : String → Fp61) :
+    ∀ e : EmitExpr, ι (evalEmitExpr env e) = evalF ι (fun n => ι (env n)) e
+  | .col _ => rfl
+  | .const _ => rfl
+  | .add xs => evalEmitAdd_hom hι env xs
+  | .mul xs => evalEmitMul_hom hι env xs
+  | .sub a b => by
+    show ι (CommRingOps.sub _ _) = sub _ _
+    rw [hι.map_sub, evalEmitExpr_hom hι env a, evalEmitExpr_hom hι env b]
+  | .neg a => by
+    show ι (CommRingOps.neg _) = neg _
+    rw [hι.map_neg, evalEmitExpr_hom hι env a]
+  | .pow a k => by
+    show ι (ringPow _ k) = ringPow _ k
+    rw [ringPow_hom ι hι, evalEmitExpr_hom hι env a]
+
+theorem evalEmitAdd_hom (hι : FpHom ι) (env : String → Fp61) :
+    ∀ xs : List EmitExpr, ι (evalEmitAdd env xs) = evalFAdd ι (fun n => ι (env n)) xs
+  | [] => hι.map_zero'
+  | e :: es => by
+    show ι (CommRingOps.add _ _) = add _ _
+    rw [hι.map_add, evalEmitExpr_hom hι env e, evalEmitAdd_hom hι env es]
+
+theorem evalEmitMul_hom (hι : FpHom ι) (env : String → Fp61) :
+    ∀ xs : List EmitExpr, ι (evalEmitMul env xs) = evalFMul ι (fun n => ι (env n)) xs
+  | [] => hι.map_one'
+  | e :: es => by
+    show ι (CommRingOps.mul _ _) = mul _ _
+    rw [hι.map_mul, evalEmitExpr_hom hι env e, evalEmitMul_hom hι env es]
+end
+
+/-- With no deferred columns, the verifier's true column table is `Sat`'s column reading. -/
+theorem colTab_evalEmitColAt (hι : FpHom ι) (d : CanonicalDescriptor) (pub C : TableAssignment)
+    (ti : Nat) (nm : String) (r : Nat) :
+    colTab ι d pub C [] ti (colIdx (d.tables.getD ti ⟨"", 0, []⟩) nm) r
+      = ι (evalEmitColAt (d := d) pub C (d.tables.getD ti ⟨"", 0, []⟩) r nm) := by
+  unfold colTab evalEmitColAt colIdx
+  generalize d.tables.getD ti ⟨"", 0, []⟩ = t
+  rw [← List.find?_eq_getElem?_findIdx]
+  cases t.columns.find? (fun c => c.name == nm) with
+  | none => exact hι.map_zero.symm
+  | some col =>
+    cases col with
+    | committed _ => rfl
+    | pubCol _ => rfl
+    | preprocessedIndex _ => rfl
+    | preprocessedValues _ vs => show ι (Fp61.ofNat (vs.getD r 0)) = ι (Fp61.ofNat (vs[r]?.getD 0)); rw [List.getD_eq_getElem?_getD]
+
+/-- **A gate `Sat` rejects is a gate the zerocheck sees fail.** If `polyGateSat` is false for a
+gate whose table exists, the zerocheck of that table has a gate that is nonzero on a row of
+the true columns: the hypothesis of `zerocheck_sound`. -/
+theorem zerocheck_hbad_of_not_polyGateSat (hι : FpHom ι) (d : CanonicalDescriptor)
+    (pub C : TableAssignment) (g : EmitPolyGate) (hg : g ∈ d.polyGates)
+    (ht : (findTable d g.table).isSome) (hsat : polyGateSat d pub C g = false) :
+    ∃ g' ∈ gatesOf d (tableIdx d g.table), ∃ x, x < 2 ^ (zcTable d (tableIdx d g.table)).logRows ∧
+      evalF ι (fun nm => zcTab ι d pub C [] (tableIdx d g.table) nm x) g'.expr ≠ zero := by
+  obtain ⟨t, hft⟩ := Option.isSome_iff_exists.mp ht
+  have htab : d.tables.getD (tableIdx d g.table) ⟨"", 0, []⟩ = t := by
+    unfold findTable at hft
+    rw [List.find?_eq_getElem?_findIdx] at hft
+    rw [List.getD_eq_getElem?_getD]
+    unfold tableIdx
+    rw [hft]; rfl
+  unfold polyGateSat at hsat
+  unfold findTable at hft
+  rw [hft] at hsat
+  simp only [List.all_eq_false, List.mem_range, beq_iff_eq] at hsat
+  obtain ⟨x, hx, hne⟩ := hsat
+  refine ⟨g, ?_, x, ?_, ?_⟩
+  · simp only [gatesOf, List.mem_filter, hg, true_and, beq_iff_eq]
+  · show x < 2 ^ (d.tables.getD (tableIdx d g.table) ⟨"", 0, []⟩).logRows
+    rw [htab]
+    rwa [Nat.shiftLeft_eq, Nat.one_mul] at hx
+  · intro h0
+    apply hne
+    apply hι.inj
+    rw [hι.map_zero, ← h0, evalEmitExpr_hom ι hι]
+    apply evalF_congr
+    intro nm _
+    show ι (evalEmitColAt (d := d) pub C t x nm) = colTab ι d pub C [] (tableIdx d g.table)
+      (colIdx (d.tables.getD (tableIdx d g.table) ⟨"", 0, []⟩) nm) x
+    rw [colTab_evalEmitColAt ι hι, htab]
+
+end SatGates
+
 end Dsig.Piop.Verifier
