@@ -84,8 +84,25 @@ fn rand_u64(st: &mut Stream) -> u64 {
 /// Rows `T[i_l]` (`L x width`, authenticated, pair-held by `d`'s evaluators) of the public table `table`
 /// (`2^n x width`, row-major) at the authenticated indices `idx` (`L` values in `[0, 2^n)`). `dealer` is `d`.
 pub fn pir_lookup(p: &mut Party, table: &[i32], n: usize, width: usize, idx: &Au, dealer: usize, own: &mut Stream) -> (Au, PirReport) {
+    assert_eq!(table.len(), (1usize << n) * width, "pir: table is not 2^n x width");
+    let (u, mut report) = pir_select(p, n, idx, dealer, own);
+    let l = idx.len();
+    let mut out = Au { v: vec![0; l * width], m: vec![0; l * width] };
+    if p.id != dealer {
+        for i in 0..l {
+            let (ov, om) = scan(table, width, 1 << n, &u[i]);
+            out.v[i * width..(i + 1) * width].copy_from_slice(&ov);
+            out.m[i * width..(i + 1) * width].copy_from_slice(&om);
+        }
+        report.scan_macs = (2 * l * (1usize << n) * width) as u64;
+    }
+    (out, report)
+}
+
+/// Steps 1-4 of the module doc: per lookup the authenticated unit vector `u_l` at `i_l` (`u_l[j] = e_l[(j - s) mod V]`),
+/// checked, held by the evaluators (`d` holds zeros). A row is then `sum_j u_l[j] T[j]`, a local scan.
+pub fn pir_select(p: &mut Party, n: usize, idx: &Au, dealer: usize, own: &mut Stream) -> (Vec<Au>, PirReport) {
     let v = 1usize << n;
-    assert_eq!(table.len(), v * width, "pir: table is not 2^n x width");
     // the scan's i128 accumulators hold 2^35 terms below 2^92
     assert!(n >= dark_nonlin::dpf::DPF_LEAF_BITS && n <= 34 && n as u32 + 2 < H_BITS);
     let l = idx.len();
@@ -254,23 +271,22 @@ pub fn pir_lookup(p: &mut Party, table: &[i32], n: usize, width: usize, idx: &Au
     }
     p.zero_test(&tb);
     p.flush();
-    // ---- scan ----
-    let mut out = Au { v: vec![0; l * width], m: vec![0; l * width] };
-    if me != d {
-        for i in 0..l {
-            let s = (z[i] % vf) as usize;
-            let (ov, om) = scan(table, width, v, &e[i], s);
-            out.v[i * width..(i + 1) * width].copy_from_slice(&ov);
-            out.m[i * width..(i + 1) * width].copy_from_slice(&om);
+    // ---- rotation by s = z mod V ----
+    let mut u = Vec::with_capacity(l);
+    for i in 0..l {
+        if me == d {
+            u.push(Au::zeros(v));
+            continue;
         }
-        report.scan_macs = (2 * l * v * width) as u64;
+        let sft = (z[i] % vf) as usize;
+        let rot = |x: &[u64]| -> Vec<u64> { (0..v).map(|j| x[(j + v - sft) % v]).collect() };
+        u.push(Au { v: rot(&e[i].v), m: rot(&e[i].m) });
     }
-    (out, report)
+    (u, report)
 }
 
-/// `sum_j e[(j - s) mod V] T[j]` on value and MAC shares: row `j` of the table meets entry `(j - s) mod V` of the
-/// unit-vector shares.
-fn scan(table: &[i32], width: usize, v: usize, e: &Au, s: usize) -> (Vec<u64>, Vec<u64>) {
+/// `sum_j u[j] T[j]` on value and MAC shares.
+pub fn scan(table: &[i32], width: usize, v: usize, e: &Au) -> (Vec<u64>, Vec<u64>) {
     const CB: usize = 256;
     let blocks = width.div_ceil(CB);
     let parts = dark_pouw::par::par_map(blocks, |bi| {
@@ -278,8 +294,7 @@ fn scan(table: &[i32], width: usize, v: usize, e: &Au, s: usize) -> (Vec<u64>, V
         let mut av = vec![0i128; c1 - c0];
         let mut am = vec![0i128; c1 - c0];
         for j in 0..v {
-            let q = (j + v - s) % v;
-            let (ev, em) = (e.v[q] as i128, e.m[q] as i128);
+            let (ev, em) = (e.v[j] as i128, e.m[j] as i128);
             let row = &table[j * width + c0..j * width + c1];
             for (c, &t) in row.iter().enumerate() {
                 av[c] += ev * t as i128;
