@@ -598,7 +598,8 @@ theorem mask_bound_payload_of_support (n : Nat) (hn : n + 1 ≤ 12) (F : Nat) (h
   exact mul_left_cancel fp61Field (pow_ne_zero fp61Field hω α) hbind
 
 /-- **The vector payload is bound to the authenticated mask**, composed with the vector one-hot check. Same bits,
-    square checks and tie as `mask_bound_key`, `α` the honest index it yields (so component 0 is `e_α`), a payload
+    square checks and tie as `mask_bound_key`, `α` the index given by those bits (the one `mask_bound_key` forces
+    component 0 to, outside its error event), the residual taken with component 0 equal to `e_α`, a payload
     component `v` (length `≤ K`) and `w'`, the other components' part of `w = w' + λ v`. If the binding check for
     component `m` holds, then either `v_α = (S mod 2^F)^m`, or `v` has an entry off `α` at some `i`, in which case
     at most one `λ` hides it, and for every other `λ` the one-hot residual vanishes for at most `K p61` of the
@@ -612,7 +613,7 @@ theorem mask_bound_payload (n : Nat) (hn : n + 1 ≤ 12) (F : Nat) (hR : F + (n 
     (hbind : evalPoly fp61Field v (omegaK (n + 1)) =
       fp61Field.mul (wProd (omegaK (n + 1)) (2 ^ (n + 1)) F b (n + 1)) (fp61Field.pow (tieSum b F) m)) (ν : Fp61) :
     v.getD α fp61Field.zero = fp61Field.pow ⟨S.val % 2 ^ F, Nat.lt_of_le_of_lt (Nat.mod_le _ _) S.isLt⟩ m ∨
-    ∃ i, i ≠ α ∧
+    ∃ i, i ≠ α ∧ v.getD i fp61Field.zero ≠ fp61Field.zero ∧
       finCount p61 (fun q => coef fp61Field (polyAdd fp61Field w' (polyScale fp61Field (fp61Field.ofFin q) v)) i == fp61Field.zero) ≤ 1 ∧
       ∀ q : Fin p61, coef fp61Field (polyAdd fp61Field w' (polyScale fp61Field (fp61Field.ofFin q) v)) i ≠ fp61Field.zero →
         pairCount fp61Field (fun x r => vecResidual fp61Field (oneHot fp61Field (2 ^ (n + 1)) α fp61Field.one)
@@ -625,7 +626,7 @@ theorem mask_bound_payload (n : Nat) (hn : n + 1 ≤ 12) (F : Nat) (hR : F + (n 
     have ⟨i, hi⟩ : ∃ i, ¬ (i ≠ α → v.getD i fp61Field.zero = fp61Field.zero) := Classical.not_forall.mp hsupp
     have hiα : i ≠ α := fun h => hi (fun h' => absurd h h')
     have hvi : v.getD i fp61Field.zero ≠ fp61Field.zero := fun h => hi (fun _ => h)
-    refine ⟨i, hiα, lambda_keeps_entry fp61Field w' v i hvi, fun q hq => ?_⟩
+    refine ⟨i, hiα, hvi, lambda_keeps_entry fp61Field w' v i hvi, fun q hq => ?_⟩
     have hlen : (polyAdd fp61Field w' (polyScale fp61Field (fp61Field.ofFin q) v)).length ≤ 2 ^ (n + 1) := by
       rw [length_polyAdd]; unfold polyScale; rw [List.length_map]; omega
     exact vector_support_sound fp61Field _ α hαlt _ hlen i hiα hq ν
