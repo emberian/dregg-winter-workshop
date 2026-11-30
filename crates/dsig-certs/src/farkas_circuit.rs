@@ -33,14 +33,21 @@ impl FarkasCircuit {
     }
 
     /// A descriptor `dsig-emit farkas` wrote, loaded under the pin it printed (with
-    /// [`pinned::load_user`]). The dimensions are read from the descriptor.
+    /// [`pinned::load_user`]). The dimensions are read from the descriptor and must be ones
+    /// `compileFarkasDescriptor_sound` covers. The infeasibility guarantee rests on the pin: only
+    /// the shape is checked here, so a descriptor of the same shape with a check removed would
+    /// load too, under its own pin.
     pub fn from_user(desc: PiopDescriptor) -> Result<Self, String> {
         let (_, row) = desc.table("row").ok_or("no row table")?;
         let (_, rng) = desc.table("rng").ok_or("no rng table")?;
         let vars = (0..).take_while(|j| row.column(&format!("a{j}")).is_some()).count();
         let range_bits = rng.rows().trailing_zeros();
-        if vars == 0 || rng.rows() != 1 << range_bits || desc.table("bnd").is_none() {
+        let log_rows = row.rows().trailing_zeros();
+        if vars == 0 || rng.rows() != 1 << range_bits || row.rows() != 1 << log_rows || desc.table("bnd").is_none() {
             return Err("not a farkas descriptor".into());
+        }
+        if !(1..=24).contains(&range_bits) || log_rows + 2 * range_bits > 60 {
+            return Err("dimensions outside those the soundness theorem covers".into());
         }
         Ok(Self::load(desc, vars, range_bits))
     }
