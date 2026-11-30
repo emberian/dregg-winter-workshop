@@ -17,6 +17,10 @@ both commit the bits P-256 reads: the key `(x, y)` and the digest `e`, 768 bits 
   `Σ a_j X_j + b` is a XOR of bits, and the XOR of bits `c_k ∧ x_k` is the parity of the integer
   `S = Σ c_k x_k`; if `S = 2 q + m` with `m ≤ 1`, then `m` is that XOR.
 
+The link runs three such MACs with independent challenges and masks (`crates/panzk-passkey/src/
+mac.rs`, `REPS`): `mac_change_one` bounds each by `1 / |F|`, and their independence (not
+formalised here) gives `|F|^-3 = 2^-384` per query, above the `2^-265` of the QROM parameter sets.
+
 Not here: the composition with each proof's soundness (that each proof's copy of the blocks is
 what its relation reads), which needs the link itself, not built. -/
 

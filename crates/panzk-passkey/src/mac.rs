@@ -13,6 +13,12 @@
 //! `t` of `a_j X_j` is the XOR of the bits `k` of `X_j` for which bit `t` of `a_j X^k` is set, so
 //! each bit of `m` is a `GF(2)`-linear form of committed bits ([`mac_forms`]), free on the VOLE
 //! side. Binding is `mac_change_one`, hiding `mac_hiding`.
+//!
+//! **Repetitions.** The link challenge is a Fiat-Shamir round of its own, and one MAC over
+//! `GF(2^128)` lets a forger succeed with probability `2^-128` per query, below the `2^-265` of
+//! `panzk-voleith`'s QROM sets. So the link runs [`REPS`] independent MACs, each with its own six
+//! challenges and its own 128-bit mask: different bits survive all of them with probability
+//! `2^-128 REPS = 2^-384` per query (the repetitions' challenges are independent).
 
 use panzk_xorand::Lin;
 
@@ -20,6 +26,10 @@ use panzk_xorand::Lin;
 pub const SHARED_BITS: usize = 768;
 /// Blocks of 128 bits.
 pub const BLOCKS: usize = SHARED_BITS / 128;
+/// Independent MACs.
+pub const REPS: usize = 3;
+/// Mask bits: one 128-bit mask per MAC.
+pub const MASK_BITS: usize = 128 * REPS;
 
 /// `a · X` in `GF(2^128)`.
 fn mul_x(a: u128) -> u128 {
@@ -39,16 +49,30 @@ pub fn mul(a: u128, b: u128) -> u128 {
     acc
 }
 
-/// The six challenges from the link challenge: `a_j` is the first 16 bytes of
-/// `SHA-256("panzk-passkey/mac" || j || link)`.
-pub fn challenges(link: &[u8]) -> [u128; BLOCKS] {
-    core::array::from_fn(|j| {
-        let mut buf = b"panzk-passkey/mac".to_vec();
-        buf.push(j as u8);
-        buf.extend_from_slice(link);
-        let h = dsig_realcrypto::sha256::sha256(&buf);
-        u128::from_le_bytes(h[..16].try_into().expect("16 bytes"))
+/// The challenges from the link challenge, six per MAC: `a_{r,j}` is the first 16 bytes of
+/// `SHA-256("panzk-passkey/mac" || r || j || link)`.
+pub fn challenges(link: &[u8]) -> [[u128; BLOCKS]; REPS] {
+    core::array::from_fn(|r| {
+        core::array::from_fn(|j| {
+            let mut buf = b"panzk-passkey/mac".to_vec();
+            buf.push(r as u8);
+            buf.push(j as u8);
+            buf.extend_from_slice(link);
+            let h = dsig_realcrypto::sha256::sha256(&buf);
+            u128::from_le_bytes(h[..16].try_into().expect("16 bytes"))
+        })
     })
+}
+
+/// The forms of every MAC's bits, MAC `r` bit `t` at `128 r + t`, with mask bits `128 r ..`.
+pub fn all_forms(a: &[[u128; BLOCKS]; REPS], shared: &[Lin], mask: &[Lin]) -> Vec<Lin> {
+    assert_eq!(mask.len(), MASK_BITS);
+    a.iter().enumerate().flat_map(|(r, ar)| mac_forms(ar, shared, &mask[128 * r..128 * (r + 1)])).collect()
+}
+
+/// Every MAC's value, under the mask `b` (MAC `r`'s mask is `b[r]`).
+pub fn all_macs(a: &[[u128; BLOCKS]; REPS], x: &[bool], b: &[u128; REPS]) -> [u128; REPS] {
+    core::array::from_fn(|r| mac(&a[r], x, b[r]))
 }
 
 /// The 128 bits of `sum_j a_j X_j`, each as the XOR of the shared bits it selects, plus the
@@ -106,7 +130,7 @@ mod tests {
     fn the_forms_compute_the_mac() {
         let shared: Vec<Lin> = (0..SHARED_BITS as u32).map(|i| Lin { c: false, ws: vec![i] }).collect();
         let mask: Vec<Lin> = (0..128u32).map(|i| Lin { c: false, ws: vec![SHARED_BITS as u32 + i] }).collect();
-        let a = challenges(b"some link challenge");
+        let a = challenges(b"some link challenge")[1];
         let forms = mac_forms(&a, &shared, &mask);
         let x: Vec<bool> = (0..SHARED_BITS).map(|i| (i * 7 + i / 5) % 3 == 0).collect();
         let b = 0x0f0f_1234_u128 << 40;
