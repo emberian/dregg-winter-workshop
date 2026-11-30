@@ -160,42 +160,70 @@ struct Streamed {
 }
 
 impl Streamed {
+    /// Blocks of the codeword computed together. With many small blocks (at least 8 per thread)
+    /// a wave of one block per thread runs in parallel, each NTT on one thread, holding at most an
+    /// eighth of the codeword; otherwise blocks go one at a time with their NTT split across
+    /// threads.
+    fn wave(blocks: usize) -> usize {
+        let t = par::threads();
+        if blocks >= 8 * t { t } else { 1 }
+    }
+
+    /// `f(b, block b of the codeword)` for every `b` in `which`, in order, a wave at a time.
+    fn for_blocks<R: Send>(&self, which: &[usize], f: impl Fn(usize, &[Ext5]) -> R + Sync) -> Vec<R> {
+        let (_, s) = encode_blocks(self.coef.len(), self.log_domain);
+        let wave = Self::wave(1 << s);
+        let mut out = Vec::with_capacity(which.len());
+        for part in which.chunks(wave) {
+            if wave == 1 {
+                out.push(f(part[0], &encode_block(&self.coef, self.log_domain, part[0], true)));
+            } else {
+                out.extend(par::map_range(part.len(), 1, |i| f(part[i], &encode_block(&self.coef, self.log_domain, part[i], false))));
+            }
+        }
+        out
+    }
+
     /// Hash every fiber, `fiber j = code[bitrev(j) 2^k + bitrev(x)]` for `x < 2^k` (the
-    /// [`crate::domain::to_fibers`] order), one block of the codeword at a time.
+    /// [`crate::domain::to_fibers`] order), a few blocks of the codeword at a time.
     fn new(coef: Vec<Ext5>, log_domain: usize, fold_vars: usize) -> Self {
         let (block, s) = encode_blocks(coef.len(), log_domain);
         let width = 1usize << fold_vars;
         assert!(block % width == 0, "a block holds whole fibers");
         let bits = log_domain - fold_vars;
-        let mut digests: Vec<Digest> = vec![[0u8; 50]; 1 << bits];
-        for b in 0..1usize << s {
-            let blk = encode_block(&coef, log_domain, b);
-            let leaves = par::map_range(block / width, 256, |t| {
+        let mut this = Self { tree: MerkleTree::new(vec![[0u8; 50]]), coef, log_domain, fold_vars };
+        let single = Self::wave(1 << s) == 1;
+        let all: Vec<usize> = (0..1usize << s).collect();
+        let per_block = this.for_blocks(&all, |_, blk| {
+            let leaf = |t: usize| {
                 let vals: Vec<Ext5> = (0..width).map(|x| blk[t * width + bit_reverse(x, fold_vars)]).collect();
                 hash_leaf_ext(&vals)
-            });
+            };
+            if single { par::map_range(block / width, 256, leaf) } else { (0..block / width).map(leaf).collect() }
+        });
+        let mut digests: Vec<Digest> = vec![[0u8; 50]; 1 << bits];
+        for (b, leaves) in per_block.into_iter().enumerate() {
             for (t, d) in leaves.into_iter().enumerate() {
                 digests[bit_reverse((b * block + t * width) >> fold_vars, bits)] = d;
             }
         }
-        Self { tree: MerkleTree::new(digests), coef, log_domain, fold_vars }
+        this.tree = MerkleTree::new(digests);
+        this
     }
 
     /// The codeword's cells (bit-reversed order) at `positions`, computing each block that holds
     /// one of them once.
     fn cells(&self, positions: &[usize]) -> Vec<Ext5> {
         let (block, _) = encode_blocks(self.coef.len(), self.log_domain);
-        let mut order: Vec<usize> = (0..positions.len()).collect();
-        order.sort_by_key(|&i| positions[i]);
+        let mut needed: Vec<usize> = positions.iter().map(|p| p / block).collect();
+        needed.sort_unstable();
+        needed.dedup();
+        let found = self.for_blocks(&needed, |b, blk| {
+            positions.iter().enumerate().filter(|(_, p)| **p / block == b).map(|(i, p)| (i, blk[p % block])).collect::<Vec<_>>()
+        });
         let mut out = vec![Ext5::ZERO; positions.len()];
-        let mut i = 0;
-        while i < order.len() {
-            let b = positions[order[i]] / block;
-            let blk = encode_block(&self.coef, self.log_domain, b);
-            while i < order.len() && positions[order[i]] / block == b {
-                out[order[i]] = blk[positions[order[i]] % block];
-                i += 1;
-            }
+        for (i, v) in found.into_iter().flatten() {
+            out[i] = v;
         }
         out
     }

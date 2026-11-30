@@ -232,12 +232,13 @@ pub fn encode_blocks(len: usize, log_domain: usize) -> (usize, usize) {
     ((1usize << log_domain) >> s, s)
 }
 
-/// Block `b` of [`encode`]`(coeffs, log_domain)`, computed alone.
-pub fn encode_block<T: NttValue>(coeffs: &[T], log_domain: usize, b: usize) -> Vec<T> {
+/// Block `b` of [`encode`]`(coeffs, log_domain)`, computed alone; `parallel` splits its NTT across
+/// threads.
+pub fn encode_block<T: NttValue>(coeffs: &[T], log_domain: usize, b: usize, parallel: bool) -> Vec<T> {
     let (block, s) = encode_blocks(coeffs.len(), log_domain);
     assert!(b < 1 << s);
     let mut blk = vec![T::default(); block];
-    fill_block(coeffs, log_domain, s, b, &mut blk, true);
+    fill_block(coeffs, log_domain, s, b, &mut blk, parallel);
     blk
 }
 
@@ -373,7 +374,7 @@ mod tests {
         for (len, log) in [(64usize, 8usize), (64, 6), (40, 9), (1, 4)] {
             let c = &coeffs[..len];
             let (block, s) = encode_blocks(len, log);
-            let blocks: Vec<Fp> = (0..1 << s).flat_map(|b| encode_block(c, log, b)).collect();
+            let blocks: Vec<Fp> = (0..1 << s).flat_map(|b| encode_block(c, log, b, b % 2 == 0)).collect();
             assert_eq!(blocks, encode(c, log), "len {len}, log_domain {log}");
             assert_eq!(block << s, 1 << log);
         }
