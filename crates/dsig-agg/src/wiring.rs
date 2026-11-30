@@ -1338,7 +1338,8 @@ mod tests {
     /// the encoding, the honest table and the honest auxiliaries define.
     /// The statement and the equations the derivation hands the sumcheck meet the model of
     /// `lean/Dsig/Emit/WotsMerkleWiringStmt.lean`: `DigestCover`, `SpongeCover` and, per
-    /// permutation, every clause of `PermInfoOf` (the hypotheses of `wiringStmt_sound`).
+    /// permutation, every clause of `PermInfoOf`. These are the hypotheses of `wiringStmt_sound`
+    /// other than `PermInfoHolds`, which is what the sumcheck and `check_direct` decide.
     #[test]
     fn derived_equations_meet_the_lean_statement_model() {
         use std::collections::HashSet;
@@ -1383,7 +1384,9 @@ mod tests {
         let (mut checked, mut chained, mut copying, mut expecting) = (0, 0, 0, 0);
         wots_merkle_relation()
             .for_each_perm(&columns, |info| {
+                // Permutations arrive in order, each once: `infos p` for every `p < perms`.
                 let p = info.perm as usize;
+                assert_eq!(p, checked);
                 let anchored = |c: usize| flag(byte(0, p, c), KIN_IS_CONST) || flag(byte(0, p, c), KIN_COPY);
                 let chain_src = |(q, sc): (usize, usize), c: usize| p > 0 && q == p - 1 && sc == c;
                 let srcs = |c: usize| {
@@ -1444,6 +1447,78 @@ mod tests {
             .unwrap();
         assert_eq!(checked, perms);
         assert!(chained > 0 && copying > 0 && expecting > 0, "{chained} {copying} {expecting}");
+    }
+
+    /// A statement from per-permutation runs (no bit-column bytes).
+    fn runs_statement(perms: usize, kin: &[Vec<Run>], kout: &[Vec<Run>]) -> WiringPub {
+        let runs = |side: &[Vec<Run>]| {
+            let mut out = Runs::default();
+            out.first.push(0);
+            for p in 0..perms {
+                out.runs.extend(side.get(p).into_iter().flatten().copied());
+                out.first.push(out.runs.len() as u32);
+            }
+            out
+        };
+        WiringPub { perms, kin: runs(kin), kout: runs(kout), bits: Vec::new() }
+    }
+
+    fn run(start: u8, len: u8, flags: u8, link: u32) -> Run {
+        Run { start, len, flags, link_byte: 0, link, bits: NO_BITS }
+    }
+
+    /// The Rust analogue of `tooth_wiring_stmt_needs_one_to_one_pointers`: two input lanes
+    /// naming the one copied output lane fail the pointer cover (`DigestPtrInj`); one lane
+    /// passes. Likewise two `next` states naming one continuation.
+    #[test]
+    fn tooth_duplicate_pointers_are_matching_errors() {
+        let rel = wots_merkle_relation();
+        let copy = 1 << KIN_COPY;
+        let digest = vec![vec![run(0, 8, 1 << KOUT_DIGEST, 0)]];
+        let one = runs_statement(1, &[vec![run(0, 8, copy, 0)]], &digest);
+        assert!(rel.for_each_perm(&one, |_| ()).is_ok());
+        let two = runs_statement(1, &[vec![run(0, 8, copy, 0), run(8, 8, copy, 0)]], &digest);
+        assert!(matches!(rel.for_each_perm(&two, |_| ()), Err(WiringError::Matching("two pops with one key"))));
+
+        let sponge = vec![Vec::new(), Vec::new(), vec![run(0, 8, 1 << KIN_SPONGE, 0)]];
+        let next = |p: u32| run(0, 8, 1 << KOUT_NEXT, p);
+        let once = runs_statement(3, &sponge, &[Vec::new(), vec![next(2)]]);
+        assert!(rel.for_each_perm(&once, |_| ()).is_ok());
+        let twice = runs_statement(3, &sponge, &[vec![next(2)], vec![next(2)]]);
+        assert!(matches!(rel.for_each_perm(&twice, |_| ()), Err(WiringError::Matching("two pushes with one key"))));
+    }
+
+    /// `PermInfoOf` classifies sources, not permutations: a continuation from an older
+    /// permutation is a lane copy, and two previous-permutation sources of one byte cancel (the
+    /// chain bit is their parity).
+    #[test]
+    fn sources_are_classified_by_pointer_and_parity() {
+        let rel = wots_merkle_relation();
+        let infos = |w: &WiringPub| {
+            let mut v = Vec::new();
+            rel.for_each_perm(w, |i| v.push(i.clone())).unwrap();
+            v
+        };
+        // Input lane 0 of permutation 2 continues permutation 0's output.
+        let older = runs_statement(
+            3,
+            &[Vec::new(), Vec::new(), vec![run(0, 8, 1 << KIN_IS_CONST | 1 << KIN_SPONGE, 0)]],
+            &[vec![run(0, 8, 1 << KOUT_NEXT, 2)]],
+        );
+        let i = &infos(&older)[2];
+        assert!(!i.chain);
+        assert_eq!(i.copies, vec![(0, 0, 0)]);
+        assert_eq!(i.masks[0], 0xFF);
+        // Input lane 0 of permutation 1 copies and continues permutation 0's lane 0.
+        let both = run(0, 8, 1 << KIN_COPY | 1 << KIN_SPONGE, 0);
+        let twice = runs_statement(2, &[Vec::new(), vec![both]], &[vec![run(0, 8, 1 << KOUT_DIGEST | 1 << KOUT_NEXT, 1)]]);
+        let i = &infos(&twice)[1];
+        assert!(!i.chain);
+        assert!(i.copies.is_empty());
+        assert_eq!(i.masks[0], 0xFF);
+        // One previous-permutation source: the chain bit.
+        let once = runs_statement(2, &[Vec::new(), vec![run(0, 8, 1 << KIN_COPY, 0)]], &[vec![run(0, 8, 1 << KOUT_DIGEST, 0)]]);
+        assert!(infos(&once)[1].chain);
     }
 
     #[test]
