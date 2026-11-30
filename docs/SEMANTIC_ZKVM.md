@@ -407,15 +407,27 @@ handlers' check for one step on a memory of their own.
 
 **What is restricted, and what is missing.**
 
-* Events sit at fixed positions of the step list, not inside an `ite` arm or a `while` body.
-  **Open.** The construction for `ite` needs no conditional constraint. Every event of either
-  arm keeps its cycle. A store `Store a v` in an arm becomes a read-modify-write: a response
-  variable `old` is read at the request address `q`; before the conditional the program assigns
-  `qv := old`; inside the arm it assigns `q := a; qv := v`. A disabled arm then writes back what
-  it read, and a load in a disabled arm is a harmless in-range read whose response nothing uses.
-  A `while` body with events needs one request and response variable per iteration, so such a
-  loop has to be unrolled at the source before externalization. Neither is built; both need
-  `run_sound` for nested step lists, with link 7 as a hypothesis on variable use.
+* **Events inside `ite`** (`lean/PanZk/Zkvm/GuardedEvents.lean`, **proved**). A load or store
+  may run under a guard variable, `GStep.when g st`:
+  - its source semantics is the fragment's own `ite (var g) st skip`, under which a disabled
+    load assigns nothing and a disabled store writes nothing;
+  - its externalized statement is `ite (var g) st.ext skip`, still memory-free;
+  - its handler checks the event when `g != 0` and does nothing otherwise.
+
+  The results:
+  - `grun_sound` is `run_sound` for programs of guarded steps;
+  - `flatIte_exec`: a conditional with one event in each arm runs, in the source semantics,
+    exactly as two fresh guard assignments (`gt := c != 0`, `ge := c = 0`) followed by the two
+    guarded events;
+  - `disabled_load_is_accepted_and_an_unguarded_handler_refuses_it` shows the guard in the
+    handler is needed.
+
+  What a disabled event is in the proof system is the wiring's choice; in Rust it is an access
+  that changes nothing, a read-only cycle or a read-modify-write that writes back what it read,
+  and that is tested, not proved. **Open:** arms with several events in sequence, nested
+  conditionals (both need guards composed as `g_outer && c`), and a `while` body with events,
+  which needs its bound's copies each guarded by that copy's live flag, with `mloop`'s clock and
+  `ok` bookkeeping flattened. The slice's program has no events inside control flow.
 * `Step.handle` reads a response from the state *before* its step and a request from the state
   *after* it. The proof system reads responses from the *initial* state and requests from the
   *final* state of the whole run (those are the rows the wiring can name). The two agree when
