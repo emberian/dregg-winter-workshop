@@ -71,6 +71,26 @@ for a pencil of symmetric matrices with zero anti-diagonal sums. A formula with 
 therefore an `(r - 9)`-dimensional subspace of a 6-dimensional dual. Formulas with integer
 coefficients are valid in every characteristic, including the binary tower.
 
-Results (hbox): no formula with 11 products. With 12 products there are 15 formulas, and every one
-needs non-integer coefficients (`1/6`, `1/2`). Those are useless over GF(2), and over F_p the
-division costs more multiplications than the three products it saves. Rank 13 is running.
+Results (hbox): no formula with 11 products. With 12 products there are 15 subspaces. For each,
+every 12-subset of its isotropic vectors was tried (none hit the cap), and every basis needs
+non-integer coefficients (`1/6`, `1/2`). So over `{0, +-1}` symmetric products there is no
+12-product integral formula. Fractions are useless over GF(2), and over F_p the divisions cost more
+multiplications than the three products saved. Rank 13 is running.
+
+## 3. Measured slack: the Phi_71 LaBRADOR fold bound
+
+`lab.rs` bounds a fold of three base-2^15 digit vectors by
+`FINAL_MAX_ABS71 = (1 + 136 + 136^2) 2^14` (`2^28.2`). The `c^2` term does not need
+`(2 ||c||_1)^2`. Multiplication by `c^2` reduced mod `Phi_71` is `reduce_cyclic` of a cyclic
+product by `c^2 mod (X^71 - 1)`, whose `l1` norm is at most `||c||_1^2 = 68^2`. So its row `l1`
+norm is at most `2 * 68^2 = 9248`. A hill climb over weight-34 challenges in `{+-1, +-2}` (4 seeds
+on hbox) reaches **9248** exactly (seed 3), so this bound is attained:
+`[0, -2, 0, 0, -2, 2, 0, 0, 2, -2, 0, 0, -2, 2, 0, -2, 2, 0, 0, 2, -2, 0, 0, -2, 2, 0, 0, 2, -2, 0,
+2, -2, 0, 0, -2, 2, 0, 0, 2, -2, 0, 0, -2, 0, 0, 0, 2, 0, 0, 2, -2, 0, 0, -2, 2, 0, 0, 2, 0, 0, 2,
+-2, 0, 0, -2, 2, 0, 0, 2, -2]`.
+
+The exact bound is `(1 + 136 + 9248) 2^14` (`2^27.2`): one bit of slack. It moves no parameter.
+Base-2^14 digits would need `balanced_coverage(14, 2) ~ 1.34e8`, while the `c^2` term alone reaches
+`9248 (2^14 - 1) ~ 1.52e8`. So `LIMBS = 2` and `DIGIT_BITS = 15` stay. The bit would shorten each
+final-witness coefficient by one bit, about 26 bytes of a 146 KiB proof. That is not worth a
+change to a verifier bound.
