@@ -169,6 +169,11 @@ impl System {
         if circuit.inputs() != 64 * io || circuit.outputs() != 64 * io {
             return Err(art("the gate table does not have the schedule's interface".into()));
         }
+        // `PanZk.Passkey.dfaAnswer`, the answer the chain theorem assumes, runs the automaton on 256
+        // symbols.
+        if dfa.rows() != 256 {
+            return Err(art(format!("the automaton reads {} symbols, the chain's answer 256", dfa.rows())));
+        }
         if sh.cdj_len > dfa.rows() {
             return Err(art(format!("a clientDataJSON of {} bytes, the automaton takes {}", sh.cdj_len, dfa.rows())));
         }
