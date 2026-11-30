@@ -124,12 +124,13 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     let id: usize = arg(args, "--custodian").unwrap().parse().map_err(|_| "bad --custodian")?;
     let dir = PathBuf::from(arg(args, "--dir").ok_or("--dir missing")?);
     let threads: usize = arg(args, "--threads").map(|s| s.parse().unwrap()).unwrap_or(2);
+    if let Some(spec) = arg(args, "--pir-bench") {
+        dark_pouw::par::set_num_threads(threads);
+        return pir_custodian(args, id, &dir, threads, &spec);
+    }
     let t: usize = arg(args, "--t").ok_or("--t missing")?.parse().map_err(|_| "bad --t")?;
     let mut access = strategy(&arg(args, "--strategy").ok_or("--strategy missing")?)?;
     dark_pouw::par::set_num_threads(threads);
-    if let Some(spec) = arg(args, "--pir-bench") {
-        return pir_custodian(args, id, &dir, threads, &spec);
-    }
     let t_load = Instant::now();
     let w = load_weights(args)?;
     let load_ms = t_load.elapsed().as_secs_f64() * 1e3;
@@ -382,8 +383,23 @@ fn run_procs(cargs: &[String], x: &[i64], out_len: usize, threads: usize, tamper
         format!("CUSTODIAN_ABORT ({what}) exit codes {codes:?} stderr {tails:?}")
     };
     let mut links: Vec<Option<Link>> = vec![None, None, None];
+    // Poll the listener: a custodian that exits before connecting (bad arguments, load failure) aborts the run
+    // instead of leaving the client in accept() forever.
+    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     for _ in 0..3 {
-        let (s, _) = listener.accept().map_err(|e| e.to_string())?;
+        let s = loop {
+            match listener.accept() {
+                Ok((s, _)) => break s,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if children.iter_mut().any(|c| c.try_wait().ok().flatten().is_some()) {
+                        return Err(abort(&mut children, "a custodian exited before connecting".into()));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(e) => return Err(abort(&mut children, format!("accept: {e}"))),
+            }
+        };
+        s.set_nonblocking(false).map_err(|e| e.to_string())?;
         let mut l = Link::new(s).map_err(|e| e.to_string())?;
         let id = l.recv().map_err(|e| e.to_string())?[0] as usize;
         links[id] = Some(l);
