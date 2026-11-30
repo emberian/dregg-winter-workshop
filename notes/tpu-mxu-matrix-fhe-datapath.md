@@ -45,7 +45,8 @@ i9-12900 host (22 threads), AMDVLK:
 | `GaloisBsgs`, one submission, int8 GEMM | `idle_amdvlk_galois_lora_k1_285_rank_32_at_210c5f2` | 2,884.3 | **112.3** |
 
 The int8 GEMM against the native-word GEMM on the full tensor at `K_1 = 285`, GPU timestamps: 38.8 ms
-against 48.2 ms (minima), `1.4e13` int8 MAC/s, about half of the card's packed-dot peak.
+against 48.2 ms (minima). From those minima, about `1.4e13` int8 MAC/s, about half of the card's
+packed-dot peak (derivation in [`gpu-fhe-rx6750xt.md`](gpu-fhe-rx6750xt.md)).
 
 Earlier CPU versions of the same pass, same shape, on a 32-vCPU EPYC-Milan: 5,219 / 5,309 ms per plaintext
 prime at `b24e791`, 3,584 / 3,504 ms at `f45b94a` (`[Measured]` `validation/results/c127_ctct_lora.json`),

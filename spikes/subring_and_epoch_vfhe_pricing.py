@@ -662,7 +662,7 @@ def verify_gr_challenges_foldable_pcs_and_prefix_sumcheck() -> Dict[str, object]
         pref_last_evals.append(acc)
     assert pref_last_evals == eager_rounds[-1]
 
-    # Calibrate VERDICTS.md:1551 formula at n = 2^25, d = 162, b = 9 (using unbalanced Karatsuba m_S(162) = 4323):
+    # Calibrate the earlier prototype's pricing formula at n = 2^25, d = 162, b = 9 (using unbalanced Karatsuba m_S(162) = 4323):
     m_s_162 = karatsuba_u64_muls(162)
     c_per_pos_162 = (1.5 ** 9) + 2 * 162 + 3 * m_s_162 * ((1 << 25) / (1 << 9) - 1) / (1 << 25)
     assert 387.0 <= c_per_pos_162 <= 389.0

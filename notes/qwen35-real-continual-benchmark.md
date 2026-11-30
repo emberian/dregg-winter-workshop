@@ -13,7 +13,7 @@ QWEN35_SNAPSHOT_DIR=<hf-cache>/models--Qwen--Qwen3.5-0.8B-Base/snapshots/<rev> \
 ```
 
 Tag: **reported**. The run was on an Apple M2 Max (12 threads), macOS 27.2, `rustc 1.98.0-nightly`, snapshot revision
-`dc7cdfe2`, while other workloads shared the machine, and its output is not archived under `validation/results/`.
+`dc7cdfe2` (a snapshot not in this repository's history), while other workloads shared the machine, and its output is not archived under `validation/results/`.
 Timings below are from the final run; the run before it on the same code is given in parentheses where it differed, as
 an indication of the spread. Target: the driver writes a JSON result file, the run is archived under
 `validation/results/`, and later versions of this epoch are compared against it. The bit-exactness, recall and
