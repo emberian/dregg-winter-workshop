@@ -127,6 +127,9 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     let t: usize = arg(args, "--t").ok_or("--t missing")?.parse().map_err(|_| "bad --t")?;
     let mut access = strategy(&arg(args, "--strategy").ok_or("--strategy missing")?)?;
     dark_pouw::par::set_num_threads(threads);
+    if let Some(spec) = arg(args, "--pir-bench") {
+        return pir_custodian(args, id, &dir, threads, &spec);
+    }
     let t_load = Instant::now();
     let w = load_weights(args)?;
     let load_ms = t_load.elapsed().as_secs_f64() * 1e3;
@@ -202,6 +205,103 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
         stages.join(","),
     );
     p.net.client.send(format!("STATS{json}").as_bytes()).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// `--pir-bench n,width,L`: the deterministic `2^n x width` table every custodian builds.
+fn pir_table(n: usize, width: usize) -> Vec<i32> {
+    (0..(1usize << n) * width).map(|q| ((q as u64).wrapping_mul(0x9E37_79B9) % 200_003) as i32 - 100_000).collect()
+}
+
+fn parse3(spec: &str) -> Result<(usize, usize, usize), String> {
+    let v: Vec<usize> = spec.split(',').map(|x| x.parse::<usize>().map_err(|_| format!("bad --pir-bench {spec}"))).collect::<Result<_, _>>()?;
+    if v.len() != 3 {
+        return Err(format!("--pir-bench {spec}: want n,width,lookups"));
+    }
+    Ok((v[0], v[1], v[2]))
+}
+
+/// One batch of `L` authenticated PIR row lookups (`pir.rs`), output opened to the client with its MAC.
+fn pir_custodian(_args: &[String], id: usize, dir: &Path, threads: usize, spec: &str) -> Result<(), String> {
+    let (n, width, l) = parse3(spec)?;
+    let table = pir_table(n, width);
+    let mut net = Mesh::start(id, dir, false).map_err(|e| format!("mesh: {e}"))?;
+    let mut pair = [[0u8; 32]; 3];
+    for j in 0..3 {
+        if j == id {
+            continue;
+        }
+        if id < j {
+            pair[j] = urandom32();
+            net.send_to(j, pair[j].to_vec(), Traffic::Offline);
+        } else {
+            pair[j].copy_from_slice(&net.recv_from(j, Traffic::Offline)[..32]);
+        }
+    }
+    let mut p = Party::new(net, pair, urandom32());
+    let mut own = Stream::new(&urandom32(), "pir/own", 0);
+    let inp = dec_u64(&p.net.client.recv().map_err(|e| e.to_string())?);
+    if inp.len() != l {
+        return Err(format!("pir bench: {} indices, expected {l}", inp.len()));
+    }
+    p.net.client.send(b"READY").map_err(|e| e.to_string())?;
+    if p.net.client.recv().map_err(|e| e.to_string())? != b"GO" {
+        return Err("expected GO".into());
+    }
+    let t_on = Instant::now();
+    p.net.set_stage("input");
+    let idx = p.auth3(&inp);
+    p.stage("pir_select");
+    let t_sel = Instant::now();
+    let (u, rep) = pir::pir_select(&mut p, n, &idx, 0, &mut own);
+    let select_ms = t_sel.elapsed().as_secs_f64() * 1e3;
+    p.stage("pir_scan");
+    let t_scan = Instant::now();
+    let mut out = mpc::Au { v: vec![0; l * width], m: vec![0; l * width] };
+    if id != 0 {
+        for i in 0..l {
+            let (ov, om) = pir::scan(&table, width, 1 << n, &u[i]);
+            out.v[i * width..(i + 1) * width].copy_from_slice(&ov);
+            out.m[i * width..(i + 1) * width].copy_from_slice(&om);
+        }
+    }
+    let scan_ms = t_scan.elapsed().as_secs_f64() * 1e3;
+    p.stage("output_check");
+    p.open_to_client("rows", 0, &out.v);
+    p.send_output_macs(&out);
+    let online_ms = t_on.elapsed().as_secs_f64() * 1e3;
+    p.net.set_stage("done");
+    let tot = |f: &dyn Fn(&net::StageStat) -> u64| -> u64 { p.net.stats.iter().map(|(_, s)| f(s)).sum() };
+    let json = format!(
+        "{{\"id\":{id},\"threads\":{threads},\"strategy\":\"pir-bench\",\"online_ms\":{online_ms:.2},\"select_ms\":{select_ms:.2},\"scan_ms\":{scan_ms:.2},\"online_sent\":{},\"offline_sent\":{},\"rounds\":{},\"key_bytes\":{},\"stages\":{{}}}}",
+        tot(&|s| s.online_sent),
+        tot(&|s| s.offline_sent),
+        tot(&|s| s.rounds),
+        rep.key_bytes,
+    );
+    p.net.client.send(format!("STATS{json}").as_bytes()).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn pir_bench(args: &[String], spec: &str) -> Result<(), String> {
+    let threads: usize = arg(args, "--threads").map(|s| s.parse().unwrap()).unwrap_or(2);
+    let (n, width, l) = parse3(spec)?;
+    let mut st = Stream::new(&urandom32(), "pir/client-idx", 0);
+    let idx: Vec<i64> = (0..l).map(|_| st.below(1u64 << n) as i64).collect();
+    let out = run_procs(&["--pir-bench".to_string(), spec.to_string()], &idx, l * width, threads, None, None)?;
+    let table = pir_table(n, width);
+    let want: Vec<u64> = idx.iter().flat_map(|&i| table[i as usize * width..(i as usize + 1) * width].iter().map(|&v| fp_from_i128(v as i128))).collect();
+    let exact = out.y == want;
+    println!("pir n={n} width={width} L={l}: rows exact {exact}, client MAC {}, wall {:.1} ms", if out.mac_ok { "ok" } else { "FAIL" }, out.wall_ms);
+    for s in &out.stats {
+        println!("   custodian {}: select {:.1} ms, scan {:.1} ms, online sent {:.0} B, offline {:.0} B, rounds {}", json_num(s, "id"), json_num(s, "select_ms"), json_num(s, "scan_ms"), json_num(s, "online_sent"), json_num(s, "offline_sent"), json_num(s, "rounds"));
+    }
+    if let Some(path) = arg(args, "--json") {
+        std::fs::write(&path, format!("{{\"n\":{n},\"width\":{width},\"lookups\":{l},\"rows_exact\":{exact},\"client_mac_ok\":{},\"wall_ms\":{:.2},\"custodians\":[{}]}}\n", out.mac_ok, out.wall_ms, out.stats.join(","))).map_err(|e| e.to_string())?;
+    }
+    if !exact || !out.mac_ok {
+        return Err("pir bench: wrong rows or MAC".into());
+    }
     Ok(())
 }
 
@@ -373,6 +473,9 @@ fn inputs(args: &[String], t: usize, d: usize) -> Result<Vec<i64>, String> {
 }
 
 fn bench_main(args: &[String]) -> Result<(), String> {
+    if let Some(spec) = arg(args, "--pir-bench") {
+        return pir_bench(args, &spec);
+    }
     let threads: usize = arg(args, "--threads").map(|s| s.parse().unwrap()).unwrap_or(2);
     let t: usize = arg(args, "--t").unwrap_or("1".into()).parse().map_err(|_| "bad --t")?;
     let names = arg(args, "--strategy").unwrap_or("leaky,dense,dlsn,union".into());

@@ -627,13 +627,11 @@ pub fn moe_forward(p: &mut Party, seeds: &mut RepSeeds, tabs: &Tables, w: &MoeWe
 /// authenticated fetched block and activation. Lookups rotate over the three dealers. `E` must be a power of two.
 pub struct PirExperts {
     pub own: super::net::Stream,
-    /// expert table: row `e` = `gate_up_e` (`2f x d`) then `down_e` (`d x f`), built on first use
-    table: Option<Vec<i32>>,
 }
 
 impl PirExperts {
     pub fn new(seed: [u8; 32]) -> Self {
-        Self { own: super::net::Stream::new(&seed, "pir/own", 0), table: None }
+        Self { own: super::net::Stream::new(&seed, "pir/own", 0) }
     }
 }
 
@@ -647,15 +645,6 @@ impl ExpertAccess for PirExperts {
         assert!(e.is_power_of_two(), "pir: E must be a power of two");
         let n = e.trailing_zeros() as usize;
         let width = 3 * f * d;
-        let table = self.table.get_or_insert_with(|| {
-            let mut tb = Vec::with_capacity(e * width);
-            for ex in 0..e {
-                tb.extend(w.gate_up.decode_rows(ex * 2 * f, (ex + 1) * 2 * f));
-                tb.extend(w.down.decode_rows(ex * d, (ex + 1) * d));
-            }
-            tb
-        });
-        p.stage("pir_fetch");
         // index of slot (t, i): sum_e e O[t, i, e]
         let idx = r.o.lin(|v| v.chunks_exact(e).map(|row| row.iter().enumerate().fold(0u64, |acc, (j, &o)| fp61_add(acc, fp61_mul(j as u64, o)))).collect());
         let l = t * k;
@@ -665,10 +654,15 @@ impl ExpertAccess for PirExperts {
             if sel.is_empty() {
                 continue;
             }
-            let (got, _) = super::pir::pir_lookup(p, table, n, width, &idx.gather(&sel), dealer, &mut self.own);
+            let (us, _) = super::pir::pir_select(p, n, &idx.gather(&sel), dealer, &mut self.own);
+            if p.id == dealer {
+                continue;
+            }
+            // the scan over the expert table, straight from the FP8 codes: block = sum_x u[x] [gate_up_x | down_x]
             for (z, &q) in sel.iter().enumerate() {
-                blocks.v[q * width..(q + 1) * width].copy_from_slice(&got.v[z * width..(z + 1) * width]);
-                blocks.m[q * width..(q + 1) * width].copy_from_slice(&got.m[z * width..(z + 1) * width]);
+                let (bv, bm) = expert_scan(w, &us[z]);
+                blocks.v[q * width..(q + 1) * width].copy_from_slice(&bv);
+                blocks.m[q * width..(q + 1) * width].copy_from_slice(&bm);
             }
         }
         // ---- gate / up: W_gu_sel (2f x d) x_t ----
@@ -728,4 +722,34 @@ impl ExpertAccess for PirExperts {
         let y = yq.lin(|v| (0..t).flat_map(|ti| (0..d).map(move |j| (0..k).fold(0u64, |acc, i| fp61_add(acc, v[(ti * k + i) * d + j])))).collect());
         (y, AccessReport { opened_experts: Vec::new(), checked: c1 + c2 })
     }
+}
+
+/// `sum_x u[x] [gate_up_x | down_x]` (`3 f d` entries) for an authenticated unit vector `u` over the experts, on value
+/// and MAC shares, reading each expert's FP8 codes once (columns in parallel blocks, experts outer).
+fn expert_scan(w: &MoeWeights, u: &Au) -> (Vec<u64>, Vec<u64>) {
+    let (d, f, e) = (w.sh.d, w.sh.f, w.sh.e);
+    let gu_len = 2 * f * d;
+    let width = gu_len + d * f;
+    const CB: usize = 1 << 14;
+    let parts = dark_pouw::par::par_map(width.div_ceil(CB), |bi| {
+        let (c0, c1) = (bi * CB, ((bi + 1) * CB).min(width));
+        let mut av = vec![0i128; c1 - c0];
+        let mut am = vec![0i128; c1 - c0];
+        for x in 0..e {
+            let (uv, um) = (u.v[x] as i128, u.m[x] as i128);
+            for c in c0..c1 {
+                let wv = if c < gu_len { w.gate_up.get(x * 2 * f + c / d, c % d) } else { let q = c - gu_len; w.down.get(x * d + q / f, q % f) } as i128;
+                av[c - c0] += uv * wv;
+                am[c - c0] += um * wv;
+            }
+        }
+        let red = |a: i128| to_fp(a);
+        (av.into_iter().map(red).collect::<Vec<_>>(), am.into_iter().map(red).collect::<Vec<_>>())
+    });
+    let (mut ov, mut om) = (Vec::with_capacity(width), Vec::with_capacity(width));
+    for (a, b) in parts {
+        ov.extend(a);
+        om.extend(b);
+    }
+    (ov, om)
 }
