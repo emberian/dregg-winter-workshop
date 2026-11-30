@@ -75,7 +75,7 @@
 //! openings than a semi-honest one, since every opened value is masked or a fresh leaf.
 
 use crate::dkg;
-use crate::mpc::{cst, open, prefix_product, product_reduce, Gates, MpcStats, Out, Part, Round, Spec};
+use crate::mpc::{cst, delay_mesh, DelayChan, open, prefix_product, product_reduce, Gates, MpcStats, Out, Part, Round, Spec};
 use crate::rss::{local_own_seed, local_pair_seeds, PartyCtx, RssVec, RssWord};
 use crate::scan::{AccessKind, DpfRam, RamError, RssMem, ScanConfig};
 use crate::{CostReport, RamBackend};
@@ -957,6 +957,8 @@ pub struct TreeCluster {
     rng: ChaCha20Rng,
     /// Each party's work per access, in access order.
     pub access_log: Vec<[AccessWork; 3]>,
+    /// One-way latency added to every message ([`crate::mpc::DelayChan`]); `None` runs over plain channels.
+    pub latency: Option<std::time::Duration>,
 }
 
 impl TreeCluster {
@@ -964,7 +966,7 @@ impl TreeCluster {
     pub fn new(p: TreeParams, seed: u64) -> Self {
         let lay = Layout::new(p);
         let parties = std::array::from_fn(|me| TreeParty::new(&lay, me, seed));
-        let mut c = Self { parties, lay, rng: ChaCha20Rng::seed_from_u64(seed ^ 0x7ee0_5eed_0b1a_57a5), access_log: Vec::new() };
+        let mut c = Self { parties, lay, rng: ChaCha20Rng::seed_from_u64(seed ^ 0x7ee0_5eed_0b1a_57a5), access_log: Vec::new(), latency: None };
         let zeros = vec![0u64; (1usize << p.n_bits) * p.w];
         c.load(&zeros);
         c
@@ -1054,8 +1056,14 @@ impl TreeCluster {
         }
     }
 
-    fn run3<I: Send, R: Send>(&mut self, inputs: [I; 3], f: impl Fn(&mut TreeParty, &mut MemChan, I) -> R + Sync) -> [R; 3] {
-        let chans = mem_mesh();
+    fn run3<I: Send, R: Send>(&mut self, inputs: [I; 3], f: impl Fn(&mut TreeParty, &mut DelayChan<MemChan>, I) -> R + Sync) -> [R; 3] {
+        let chans = match self.latency {
+            Some(l) => delay_mesh(l),
+            None => {
+                let epoch = std::time::Instant::now();
+                mem_mesh().map(|inner| DelayChan { inner, epoch, latency: std::time::Duration::ZERO })
+            }
+        };
         let f = &f;
         std::thread::scope(|sc| {
             let hs: Vec<_> = self.parties.iter_mut().zip(chans).zip(inputs).map(|((p, mut ch), inp)| sc.spawn(move || f(p, &mut ch, inp))).collect();
