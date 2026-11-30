@@ -208,13 +208,25 @@ impl<L> Pending<L> {
     }
 }
 
-/// Verify the pending products of one lane (module docs, steps 1 to 3).
-fn verify<L: Lane, C: Physical>(c: &mut C, p: &mut Pending<L>, check_cut: bool) -> Result<(), Error> {
-    let m = p.z.len();
-    if m == 0 {
-        return Ok(());
-    }
+/// Verify the pending products of one lane in chunks of at most [`CHUNK`].
+fn verify<L: Lane, C: Physical>(c: &mut C, p: &mut Pending<L>, skip: Skip) -> Result<(), Error> {
     let (x, y, z) = (std::mem::take(&mut p.x), std::mem::take(&mut p.y), std::mem::take(&mut p.z));
+    for start in (0..z.len()).step_by(CHUNK) {
+        let end = (start + CHUNK).min(z.len());
+        verify_chunk(c, &x[start..end], &y[start..end], &z[start..end], skip)?;
+    }
+    Ok(())
+}
+
+/// Verify `z_q = x_q y_q` for one chunk (module docs, steps 1 to 3).
+fn verify_chunk<L: Lane, C: Physical>(
+    c: &mut C,
+    x: &[Shares<L>],
+    y: &[Shares<L>],
+    z: &[Shares<L>],
+    skip: Skip,
+) -> Result<(), Error> {
+    let m = z.len();
     let b = if m == CHUNK { chunk_bucket_size() } else { bucket_size(m) };
     let buckets = m.max(MIN_BUCKETS);
     let n = buckets * b + b;
@@ -241,46 +253,62 @@ fn verify<L: Lane, C: Physical>(c: &mut C, p: &mut Pending<L>, check_cut: bool) 
         }
     }
     let opened = open(c, &masked);
-    c.compare_views()?;
+    // A forwarded `ρ + δ` would make the check below open `δ b_0`: compare first.
+    if !skip.drops(Skip::MidViews) {
+        c.compare_views()?;
+    }
     let (clear, opened) = opened.split_at(3 * b);
-    let cut_ok = clear.chunks_exact(3).all(|t| t[0].mul(t[1]) == t[2]);
+    let cut_ok = skip.drops(Skip::Cut) || clear.chunks_exact(3).all(|t| t[0].mul(t[1]) == t[2]);
     let mut checks = Vec::with_capacity(n);
     let mut pairs = opened.chunks_exact(2);
     for q in 0..buckets {
         let t0 = rest[q * b];
-        let mut check = |prod: Shares<L>, a: Shares<L>, bb: Shares<L>, c0: Shares<L>| {
+        let mut check = |prod: Shares<L>, a: Shares<L>, bb: Shares<L>, c0: Shares<L>, keep: bool| {
             let rs = pairs.next().expect("two openings per check");
             let (rho, sigma) = (rs[0], rs[1]);
             let v = sub(sub(sub(prod, c0), scale(a, sigma)), scale(bb, rho));
-            checks.push(sub_public(v, rho.mul(sigma)));
+            if keep {
+                checks.push(sub_public(v, rho.mul(sigma)));
+            }
         };
         for &tj in &rest[q * b + 1..(q + 1) * b] {
-            check(tc[t0], ta[tj], tb[tj], tc[tj]);
+            check(tc[t0], ta[tj], tb[tj], tc[tj], !skip.drops(Skip::Buckets));
         }
         if q < m {
-            check(z[q], ta[t0], tb[t0], tc[t0]);
+            check(z[q], ta[t0], tb[t0], tc[t0], true);
         }
     }
     let zeros = open(c, &checks);
     c.compare_views()?;
-    if (cut_ok || !check_cut) && zeros.iter().all(|v| *v == L::ZERO) {
+    if cut_ok && zeros.iter().all(|v| *v == L::ZERO) {
         Ok(())
     } else {
         Err(Error::Deviation)
     }
 }
 
-/// Which verification steps run. Only [`Skip::None`] is reachable outside the tests; the other
-/// modes exist so the teeth can show what each dropped step lets through.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Which verification step is dropped. Outside the tests the only constructor is
+/// [`Checked::new`], with [`Skip::None`]; the other modes exist so the teeth can show what each
+/// dropped step lets through.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum Skip {
     None,
-    #[cfg(test)]
+    /// No product is verified.
     Products,
-    #[cfg(test)]
+    /// The views are not compared after an application opening.
     Views,
-    #[cfg(test)]
+    /// The views are not compared between the `ρ, σ` openings and the checks.
+    MidViews,
+    /// The opened triples are not checked.
     Cut,
+    /// The bucket members are not checked against the head.
+    Buckets,
+}
+impl Skip {
+    fn drops(self, step: Skip) -> bool {
+        self == step
+    }
 }
 
 /// The semi-honest engine `C` with every product verified before any opening.
@@ -290,93 +318,120 @@ pub(crate) struct Checked<'a, C: Physical> {
     fps: Pending<Fp>,
     failed: Option<Error>,
     skip: Skip,
+    /// Circuit multiplications so far (word `AND`s and `Fp` products, not verification ones),
+    /// in the order the semi-honest engine counts them.
+    #[cfg(test)]
+    circuit_products: u64,
+    /// Test-only: custodian `party` XORs (`Fp`: adds) `delta` into its message of circuit
+    /// multiplication `index`, so a deviation found on the semi-honest run lands on the same
+    /// circuit gate here.
+    #[cfg(test)]
+    pub gate_deviation: Option<(u64, usize, u64)>,
 }
 impl<'a, C: Physical> Checked<'a, C> {
     pub fn new(inner: &'a mut C) -> Self {
-        Self::with_skip(inner, Skip::None)
+        Self::build(inner, Skip::None)
     }
+    #[cfg(test)]
     pub fn with_skip(inner: &'a mut C, skip: Skip) -> Self {
-        Self { inner, words: Pending::new(), fps: Pending::new(), failed: None, skip }
+        Self::build(inner, skip)
+    }
+    fn build(inner: &'a mut C, skip: Skip) -> Self {
+        Self {
+            inner,
+            words: Pending::new(),
+            fps: Pending::new(),
+            failed: None,
+            skip,
+            #[cfg(test)]
+            circuit_products: 0,
+            #[cfg(test)]
+            gate_deviation: None,
+        }
+    }
+    /// The party and delta of a test deviation in the next circuit multiplication, if any.
+    #[allow(unused_variables, unused_mut)]
+    fn deviation(&mut self, count: u64) -> Option<(usize, u64, u64)> {
+        let mut hit = None;
+        #[cfg(test)]
+        {
+            let first = self.circuit_products;
+            self.circuit_products += count;
+            if let Some((index, party, delta)) = self.gate_deviation
+                && (first..self.circuit_products).contains(&index)
+            {
+                hit = Some((party, delta, index - first));
+            }
+        }
+        hit
     }
     fn record_words(&mut self, x: Shares<u64>, y: Shares<u64>, z: Shares<u64>) {
         self.words.x.push(x);
         self.words.y.push(y);
         self.words.z.push(z);
         if self.words.z.len() >= CHUNK {
-            self.verify_words();
+            self.verify_lane_words();
         }
     }
-    fn verify_words(&mut self) {
-        if self.failed.is_none() && self.check_products() {
-            let check_cut = self.cut();
-            if let Err(e) = verify(self.inner, &mut self.words, check_cut) {
+    fn verify_lane_words(&mut self) {
+        if self.failed.is_none() && !self.skip.drops(Skip::Products) {
+            if let Err(e) = verify(self.inner, &mut self.words, self.skip) {
                 self.failed = Some(e);
             }
         } else {
             self.words = Pending::new();
         }
     }
-    fn cut(&self) -> bool {
-        #[cfg(test)]
-        if self.skip == Skip::Cut {
-            return false;
-        }
-        true
-    }
-    fn check_products(&self) -> bool {
-        #[cfg(test)]
-        if self.skip == Skip::Products {
-            return false;
-        }
-        let _ = self.skip;
-        true
-    }
-    /// Verify everything pending; an error from any earlier chunk is reported here.
-    fn flush(&mut self) -> Result<(), Error> {
-        self.verify_words();
-        if self.failed.is_none() && self.check_products() {
-            let check_cut = self.cut();
-            if let Err(e) = verify(self.inner, &mut self.fps, check_cut) {
+    fn verify_lane_fps(&mut self) {
+        if self.failed.is_none() && !self.skip.drops(Skip::Products) {
+            if let Err(e) = verify(self.inner, &mut self.fps, self.skip) {
                 self.failed = Some(e);
             }
         } else {
             self.fps = Pending::new();
         }
+    }
+    /// Verify everything pending; an error from any earlier chunk is reported here.
+    fn flush(&mut self) -> Result<(), Error> {
+        self.verify_lane_words();
+        self.verify_lane_fps();
         match self.failed {
             Some(e) => Err(e),
             None => self.inner.status(),
         }
     }
     fn views(&mut self) -> Result<(), Error> {
-        #[cfg(test)]
-        if self.skip == Skip::Views {
+        if self.skip.drops(Skip::Views) {
             return Ok(());
         }
         self.inner.compare_views()
+    }
+    fn words_out(&mut self, a: &[Shares<u64>], b: &[Shares<u64>], mut z: Vec<Shares<u64>>) -> Vec<Shares<u64>> {
+        if let Some((party, delta, k)) = self.deviation(z.len() as u64) {
+            z[k as usize].0[party] ^= delta;
+        }
+        for i in 0..z.len() {
+            self.record_words(a[i], b[i], z[i]);
+        }
+        z
     }
 }
 impl<C: Physical> Circuit for Checked<'_, C> {
     type W = Shares<u64>;
     fn and(&mut self, a: Self::W, b: Self::W) -> Self::W {
         let z = self.inner.and(a, b);
-        self.record_words(a, b, z);
-        z
+        self.words_out(&[a], &[b], vec![z])[0]
     }
 }
 impl<C: Physical> Physical for Checked<'_, C> {
     fn products<const N: usize>(&mut self, a: [Shares<u64>; N], b: [Shares<u64>; N]) -> [Shares<u64>; N] {
         let z = self.inner.products(a, b);
-        for i in 0..N {
-            self.record_words(a[i], b[i], z[i]);
-        }
-        z
+        let z = self.words_out(&a, &b, z.to_vec());
+        core::array::from_fn(|i| z[i])
     }
     fn and_vec(&mut self, a: &[Shares<u64>], b: &[Shares<u64>]) -> Vec<Shares<u64>> {
         let z = self.inner.and_vec(a, b);
-        for i in 0..z.len() {
-            self.record_words(a[i], b[i], z[i]);
-        }
-        z
+        self.words_out(a, b, z)
     }
     fn coin_word(&mut self) -> Shares<u64> {
         self.inner.coin_word()
@@ -397,15 +452,15 @@ impl<C: Physical> Physical for Checked<'_, C> {
         self.inner.coin_fp()
     }
     fn mul_fp_vec(&mut self, a: &[Shares<Fp>], b: &[Shares<Fp>]) -> Vec<Shares<Fp>> {
-        let z = self.inner.mul_fp_vec(a, b);
+        let mut z = self.inner.mul_fp_vec(a, b);
+        if let Some((party, delta, k)) = self.deviation(z.len() as u64) {
+            z[k as usize].0[party] += Fp::new(delta);
+        }
         self.fps.x.extend_from_slice(a);
         self.fps.y.extend_from_slice(b);
         self.fps.z.extend_from_slice(&z);
-        if self.fps.z.len() >= CHUNK && self.failed.is_none() && self.check_products() {
-            let check_cut = self.cut();
-            if let Err(e) = verify(self.inner, &mut self.fps, check_cut) {
-                self.failed = Some(e);
-            }
+        if self.fps.z.len() >= CHUNK {
+            self.verify_lane_fps();
         }
         z
     }
@@ -481,11 +536,15 @@ mod tests {
     /// `GATES` word `AND`s and `GATES` `Fp` products of fresh inputs, then one opening of all
     /// outputs, on the checked engine over a simulation with `deviation`.
     fn toy(deviation: Option<Deviation>, skip: Skip) -> (Result<(Vec<u64>, Vec<Fp>), Error>, Vec<u64>, Vec<Fp>) {
-        let (got, w, f, _) = toy_counted(deviation, skip);
+        let (got, w, f, _, _) = toy_counted(deviation, skip);
         (got, w, f)
     }
-    /// [`toy`], also returning the number of multiplications the engine ran.
-    fn toy_counted(deviation: Option<Deviation>, skip: Skip) -> (Result<(Vec<u64>, Vec<Fp>), Error>, Vec<u64>, Vec<Fp>, u64) {
+    /// [`toy`], also returning the numbers of multiplications and of openings the engine ran.
+    #[allow(clippy::type_complexity)]
+    fn toy_counted(
+        deviation: Option<Deviation>,
+        skip: Skip,
+    ) -> (Result<(Vec<u64>, Vec<Fp>), Error>, Vec<u64>, Vec<Fp>, u64, u64) {
         let mut rng = XofRng::from_seed([61; 32]);
         let mut engine = Replicated::new(&mut rng);
         engine.deviation = deviation;
@@ -504,7 +563,7 @@ mod tests {
         let (fa, fb): (Vec<_>, Vec<_>) = (0..GATES).map(|i| (fsh[2 * i], fsh[2 * i + 1])).unzip();
         let fz = c.mul_fp_vec(&fa, &fb);
         let got = c.reveal_vec(&z).and_then(|w| Ok((w, c.reveal_fp_vec(&fz)?)));
-        (got, want_w, want_f, engine.gates)
+        (got, want_w, want_f, engine.gates, engine.opens)
     }
 
     #[test]
@@ -528,18 +587,53 @@ mod tests {
 
     /// Tooth: the deviation is in the triple generation (multiplication number `2 GATES + 5`,
     /// after the circuit's `GATES` word `AND`s and `GATES` `Fp` products, which share the
-    /// counter), so the gates are honest and only the triple checks see it. Without the product
-    /// checks no triple is made and the run ends at multiplication `2 GATES`.
+    /// counter), so the gates are honest and only the triple checks see it: without the bucket
+    /// checks the same run opens the right values and passes. The honest run's count shows the
+    /// index lies in the word triples (`2 GATES` circuit products, then `n` word triples).
     #[test]
     fn deviating_triple_is_caught() {
         let index = 2 * GATES as u64 + 5;
         let d = Some(Deviation::And { index, party: 1, delta: 1 });
         assert_eq!(toy(d, Skip::None).0, Err(Error::Deviation));
-        let (got, w, f, gates) = toy_counted(None, Skip::None);
+        let (got, w, f) = toy(d, Skip::Buckets);
         assert_eq!(got.unwrap(), (w, f));
+        let (got, _, _, gates, _) = toy_counted(None, Skip::None);
+        assert!(got.is_ok());
         let b = bucket_size(GATES) as u64;
         assert_eq!(gates, 2 * GATES as u64 + 2 * (MIN_BUCKETS as u64 * b + b));
-        assert_eq!(toy_counted(None, Skip::Products).3, 2 * GATES as u64);
+    }
+
+    /// One `mul_fp_vec` call of `CHUNK + 1` products is verified as two chunks (three openings
+    /// each, then the reveal), so no verification is larger than a chunk; a deviation in the
+    /// lone product of the second chunk is refused.
+    #[test]
+    fn an_oversized_fp_batch_is_verified_in_chunks() {
+        let run = |deviation: Option<Deviation>| {
+            let mut rng = XofRng::from_seed([62; 32]);
+            let mut engine = Replicated::new(&mut rng);
+            engine.deviation = deviation;
+            let xs: Vec<Shares<Fp>> = (0..CHUNK + 1).map(|_| engine.coin_fp()).collect();
+            let mut c = Checked::new(&mut engine);
+            let z = c.mul_fp_vec(&xs, &xs);
+            let got = c.reveal_fp_vec(&z[..1]).map(|_| ());
+            (got, engine.opens)
+        };
+        assert_eq!(run(None), (Ok(()), 7));
+        let d = Deviation::Fp { index: CHUNK as u64, party: 0, delta: 9 };
+        assert_eq!(run(Some(d)).0, Err(Error::Deviation));
+    }
+
+    /// Tooth of the comparison between the `ρ, σ` openings and the checks: custodian 1 forwards
+    /// a wrong component in opening 1 (the words' masks; opening 0 is the permutation coins).
+    /// With the comparison the run stops there, before opening 2 (the checks, which would carry
+    /// `δ b_0`); without it opening 2 happens and only the later comparison refuses the run.
+    #[test]
+    fn lie_in_a_mask_stops_before_the_dependent_opening() {
+        let d = Some(Deviation::Open { index: 1, party: 1, delta: 1 << 5 });
+        let (got, _, _, _, opens) = toy_counted(d, Skip::None);
+        assert_eq!((got, opens), (Err(Error::Deviation), 2));
+        let (got, _, _, _, opens) = toy_counted(d, Skip::MidViews);
+        assert_eq!((got, opens), (Err(Error::Deviation), 3));
     }
 
     /// Tooth of the cut and choose: custodian 0 adds the same error to every word `AND` from
