@@ -27,6 +27,10 @@ name = "panzk-zkvm-emit"
 root = "ZkvmEmit"
 
 [[lean_exe]]
+name = "panzk-xorand-emit"
+root = "XorAndEmit"
+
+[[lean_exe]]
 name = "panzk-passkey-emit"
 root = "PasskeyEmit"
 
