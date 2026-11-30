@@ -217,6 +217,9 @@ pub struct Party {
     pub trunc_dual: bool,
     /// Elements whose dealt mask bits were bit-checked.
     pub bit_checked: u64,
+    /// Elements of dealt (dealer-MAC'd) correlations this custodian produced as a dealer: every dealt correlation
+    /// passes through [`Party::mac_corr`]. Zero under `--dealer-free` (deleted-path counter).
+    pub dealt_elements: std::sync::atomic::AtomicU64,
     /// Splines use the old construction: two dealers and a tolerance check on the difference, whose abort can depend
     /// on the input against each mask. Off (default, and not with `dealer_free`): one bit-dealt run, `Party::spline_x`.
     pub spline_dual: bool,
@@ -295,6 +298,7 @@ impl Party {
             hide_shift: None,
             trunc_dual: false,
             bit_checked: 0,
+            dealt_elements: std::sync::atomic::AtomicU64::new(0),
             spline_dual: false,
             spline_bound: 0,
             hand: 0,
@@ -528,6 +532,7 @@ impl Party {
 
     /// Dealer side: shares of `(Delta_a + Delta_b) full` for `b`, given `a`'s mask `mu`.
     fn mac_corr(&self, a: usize, b: usize, full: &[u64], mu: &[u64]) -> Vec<u64> {
+        self.dealt_elements.fetch_add(full.len() as u64, std::sync::atomic::Ordering::Relaxed);
         let kd = fp61_add(self.dk[a], self.dk[b]);
         full.iter().zip(mu).map(|(&x, &u)| fp61_sub(fp61_mul(kd, x), u)).collect()
     }
