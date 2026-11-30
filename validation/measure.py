@@ -102,7 +102,7 @@ def foreign_mean_limit(n):
     return 0.10 + 0.05 * n
 
 
-HOLDER_MAX = 0.30  # cores: one foreign thread using more than this on the measurement set contests the capture
+HOLDER_MAX = 0.30  # cores: one foreign thread averaging more than this on the measurement set over a capture contests it
 # Foreign threads at nice >= NICED (other lanes' builds run at nice 15 under swarm-build) get about 36/1024 of a core
 # against one of our nice-0 threads, so they fill our idle gaps rather than take our time. Their CPU on the measurement
 # set is recorded separately and does not contest a capture; the self-test's niced trial checks that the workload
@@ -277,17 +277,41 @@ def tree_pids(root, parent):
 
 def foreign_threads(before, after, ours, dt):
     """Foreign CPU on the measurement set between two samples, charged to each thread's last core: (the busiest
-    un-niced foreign thread as (cores, tid, comm, cpu), total niced foreign cores)."""
-    worst, niced = (0.0, None, None, None), 0.0
+    un-niced foreign thread as (cores, tid, comm, cpu), total niced foreign cores, total un-niced foreign cores, and
+    each un-niced foreign thread's CPU seconds on the set keyed by (tid, comm)).
+    A thread absent from `before`, or whose counter went backwards (tid reuse), is charged its whole count."""
+    worst, niced, unniced, per = (0.0, None, None, None), 0.0, 0.0, {}
     for tid, (tgid, ticks, cpu, comm, nice) in after.items():
         if tgid in ours or cpu not in MEAS:
             continue
-        rate = (ticks - before.get(tid, (tgid, ticks))[1]) / HZ / dt
+        prev = before.get(tid)
+        delta = ticks - prev[1] if prev is not None and prev[0] == tgid and ticks >= prev[1] else ticks
+        rate = delta / HZ / dt
         if nice >= NICED:
             niced += rate
-        elif rate > worst[0]:
-            worst = (rate, tid, comm, cpu)
-    return worst, niced
+        else:
+            unniced += rate
+            if delta:
+                per[(tid, comm)] = delta / HZ
+            if rate > worst[0]:
+                worst = (rate, tid, comm, cpu)
+    return worst, niced, unniced, per
+
+
+def window(last, now, last_ticks, ticks, ours_delta, last_threads, threads, mine):
+    """One sampling window of a capture: (diffuse foreign cores after niced, worst thread, niced cores, per-thread
+    CPU seconds). Foreign CPU
+    on the set that no sampled thread accounts for (threads that ran on a measurement core and moved off before the
+    sample, or lived and died inside the window) is charged as one 'unattributed' holder."""
+    dt = now - last
+    worst, niced, unniced, per = foreign_threads(last_threads, threads, mine, dt)
+    gross = (busy_seconds(last_ticks, ticks, MEAS) - ours_delta) / dt
+    residual = gross - niced - unniced
+    if residual > worst[0]:
+        worst = (residual, None, "unattributed", None)
+    if residual > 0:
+        per[(None, "unattributed")] = residual * dt
+    return gross - niced, worst, niced, per
 
 
 def run_pinned(cmd, cores):
@@ -304,7 +328,7 @@ def run_pinned(cmd, cores):
         t0, ticks0 = time.monotonic(), core_ticks()
         child = subprocess.Popen(cmd, stdout=out, start_new_session=True)
         last_t, last_ticks, last_ours, last_threads = t0, ticks0, 0.0, threads0
-        holder, niced_s = (0.0, None, None, None), 0.0
+        holder, niced_s, per_thread = (0.0, None, None, None), 0.0, {}
         limit = min(t0 + CAPTURE_TIMEOUT, DEADLINE)
         while True:
             if os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
@@ -320,20 +344,27 @@ def run_pinned(cmd, cores):
                 ticks, ours = core_ticks(), tree_cpu_seconds(child.pid)
                 threads, parent = thread_sample()
                 mine = tree_pids(child.pid, parent) | {os.getpid()}
-                worst, niced = foreign_threads(last_threads, threads, mine, now - last_t)
+                diffuse, worst, niced, per = window(last_t, now, last_ticks, ticks, ours - last_ours, last_threads,
+                                                    threads, mine)
                 holder = max(holder, worst, key=lambda h: h[0])
+                for k, v in per.items():
+                    per_thread[k] = per_thread.get(k, 0.0) + v
                 niced_s += niced * (now - last_t)
-                peak_foreign = max(peak_foreign, (busy_seconds(last_ticks, ticks, MEAS) - (ours - last_ours)) / (now - last_t)
-                                   - niced)
+                peak_foreign = max(peak_foreign, diffuse)
                 last_t, last_ticks, last_ours, last_threads = now, ticks, ours, threads
         t1, ticks1 = time.monotonic(), core_ticks()
         threads, parent = thread_sample()
+        ours_total = zombie_cpu_seconds(child.pid)
         if t1 - last_t > 0.05:  # the tail after the last one-second sample
             mine = tree_pids(child.pid, parent) | {os.getpid()}
-            worst, niced = foreign_threads(last_threads, threads, mine, t1 - last_t)
+            diffuse, worst, niced, per = window(last_t, t1, last_ticks, ticks1, ours_total - last_ours, last_threads,
+                                                threads, mine)
             holder = max(holder, worst, key=lambda h: h[0])
+            for k, v in per.items():
+                per_thread[k] = per_thread.get(k, 0.0) + v
             niced_s += niced * (t1 - last_t)
-        ours_total = zombie_cpu_seconds(child.pid)
+            if t1 - last_t >= 0.25:  # shorter tails are too coarse at 100 ticks per second for a peak
+                peak_foreign = max(peak_foreign, diffuse)
         child.wait()
         out.seek(0)
         stdout = out.read()
@@ -341,14 +372,18 @@ def run_pinned(cmd, cores):
         raise subprocess.CalledProcessError(child.returncode, cmd)
     busy = busy_seconds(ticks0, ticks1, MEAS)
     mean_foreign = (busy - ours_total - niced_s) / (t1 - t0)
+    # the sustained holder: the foreign thread with the most CPU on the set over the whole capture, per second of it
+    top = max(per_thread.items(), key=lambda kv: kv[1], default=((None, None), 0.0))
+    sustained = top[1] / (t1 - t0)
     stats = dict(measurement_cpus=list(cores), seconds=round(t1 - t0, 3), meas_busy_cpu_s=round(busy, 3),
                  own_cpu_s=round(ours_total, 3), niced_foreign_cpu_s=round(niced_s, 3), foreign_mean_cores=round(mean_foreign, 3),
-                 foreign_peak_cores=round(peak_foreign, 3), worst_foreign_thread_cores=round(holder[0], 3),
-                 worst_foreign_thread=[holder[1], holder[2], holder[3]], loadavg=os.getloadavg(),
+                 foreign_peak_cores=round(peak_foreign, 3), worst_foreign_thread_cores=round(sustained, 3),
+                 worst_foreign_thread=list(top[0]), worst_foreign_thread_one_second=[round(holder[0], 3), *holder[1:]],
+                 loadavg=os.getloadavg(),
                  sampled_group_rss_kib=int(peak_rss))
     # a strongly negative figure means our own tree ran off the measurement set: just as untrustworthy
     stats["contested"] = (mean_foreign > FOREIGN_MEAN_MAX or peak_foreign > FOREIGN_PEAK_MAX
-                          or mean_foreign < -FOREIGN_MEAN_MAX or holder[0] > HOLDER_MAX)
+                          or mean_foreign < -FOREIGN_MEAN_MAX or sustained > HOLDER_MAX)
     return stdout, stats
 
 
@@ -388,6 +423,21 @@ def capture(requested):
 
 
 SPIN = ["sh", "-c", "for i in 1 2 3 4; do timeout 3 sh -c 'while :; do :; done' & done; wait"]
+
+
+def fixed_work(iterations):
+    """Four counting loops of a fixed length: their wall time, not their CPU share, is what a slowdown would show in."""
+    loop = f"i=0; while [ $i -lt {iterations} ]; do i=$((i+1)); done"
+    return ["sh", "-c", f"for i in 1 2 3 4; do sh -c '{loop}' & done; wait"]
+
+
+def smt_siblings(cores):
+    """The other hardware threads of the physical cores behind `cores` (empty without SMT)."""
+    out = []
+    for c in cores:
+        spec = Path(f"/sys/devices/system/cpu/cpu{c}/topology/thread_siblings_list").read_text().strip()
+        out += [x for x in parse_cpus(spec) if x != c and x not in cores]
+    return sorted(set(out))
 
 
 def intruder(core, nice=0):
@@ -460,6 +510,35 @@ def self_test_isolation():
     ok = ok and report["inside_unused"]["capture"]["worst_foreign_thread_cores"] >= 0.7
     ok = ok and report["inside_workload"]["capture"]["worst_foreign_thread_cores"] >= 0.35
     ok = ok and all(report[w]["capture"]["worst_foreign_thread_cores"] <= HOLDER_MAX for w in ("baseline", "outside"))
+    # Niced load is not counted as contention (NICED). Check that it does not slow fixed work either: the same counting
+    # loops, timed alone, next to nice-15 loops on the same logical cores, and next to nice-15 loops on their SMT
+    # siblings, must finish within 10% of the time alone (best of three attempts each).
+    t = time.monotonic()
+    subprocess.run(["taskset", "-c", str(work[0]), "sh", "-c", "i=0; while [ $i -lt 200000 ]; do i=$((i+1)); done"],
+                   check=True)
+    iterations = max(200000, int(200000 * 2.5 / max(0.05, time.monotonic() - t)))
+    siblings = smt_siblings(work)
+    timing = dict(iterations=iterations, siblings=siblings)
+    for where, cores in (("alone", []), ("niced_same_cores", list(work)), ("niced_smt_siblings", siblings)):
+        best = None
+        for _ in range(3):
+            procs = [intruder(c, 15) for c in cores]
+            try:
+                time.sleep(0.5)
+                _, stats = run_pinned(fixed_work(iterations), work)
+            finally:
+                for p in procs:
+                    p.kill()
+                    p.wait()
+            best = stats["seconds"] if best is None else min(best, stats["seconds"])
+            time.sleep(2)
+        timing[where] = best
+    timing["slowdown_same_cores"] = round(timing["niced_same_cores"] / timing["alone"], 3)
+    timing["slowdown_smt_siblings"] = round(timing["niced_smt_siblings"] / timing["alone"], 3) if siblings else None
+    report["niced_timing"] = timing
+    print("niced_timing", timing, flush=True)
+    ok = ok and timing["slowdown_same_cores"] <= 1.10
+    ok = ok and (timing["slowdown_smt_siblings"] is None or timing["slowdown_smt_siblings"] <= 1.10)
     report["passed"] = ok
     print(json.dumps(report), flush=True)
     if not ok:
