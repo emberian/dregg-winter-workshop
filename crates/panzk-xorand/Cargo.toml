@@ -13,3 +13,4 @@ dsig-spine = { git = "https://github.com/emberian/dsig-v2", rev = "50949a966ccdb
 
 [dev-dependencies]
 dsig-realcrypto = { git = "https://github.com/emberian/dsig-v2", rev = "50949a966ccdb0a2f2ae6d61a29e26e3d7084650" }
+dsig-piop = { git = "https://github.com/emberian/dsig-v2", rev = "50949a966ccdb0a2f2ae6d61a29e26e3d7084650" }
