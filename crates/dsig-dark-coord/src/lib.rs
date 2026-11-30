@@ -10,6 +10,7 @@
 
 mod active;
 mod circuit;
+pub mod optcert;
 pub mod committee;
 pub mod dark_dispatch;
 pub mod dark_fba;
