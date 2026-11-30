@@ -173,6 +173,12 @@ fn each_tampered_message_is_rejected_by_its_check() {
     let mut t = proof.clone();
     t.msg2.d[0] ^= 1 << 6;
     assert_eq!(core(&t), Err(VoleError::Shape("d or u_hash")));
+    // The last bit of a correction is the top bit of the hash mask. A flip there in a tree whose
+    // hidden index makes the correction count moves that column's key off the consistency hash.
+    let mut t = proof.clone();
+    let last = t.msg1.corrections[used[0] - 1].len() - 1;
+    t.msg1.corrections[used[0] - 1][last] ^= 1 << 63;
+    assert_eq!(core(&t), Err(VoleError::Consistency));
     let mut t = proof.clone();
     t.msg1.corrections[0].push(0);
     assert_eq!(core(&t), Err(VoleError::Shape("corrections")));
