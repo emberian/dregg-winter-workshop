@@ -530,6 +530,55 @@ pub fn access_preps(ctx: &mut PartyCtx, chan: &mut impl Chan3, g: &AesGgm, t0: u
     out.into_iter().map(|p| p.expect("every access prepared")).collect()
 }
 
+/// Dealer-free preprocessing of tensor reads `t0 .. t0 + count`: per role rotation, one DKG batch of row pairs and
+/// one of column pairs (two of each per access, `alpha` then `beta`), then `A` sends `H` its `alpha` keys and `B`
+/// its `beta` keys. Batch tags are disjoint from [`access_preps`]'s.
+pub fn tensor_preps(ctx: &mut PartyCtx, chan: &mut impl Chan3, g: &AesGgm, t0: u64, count: usize, shape: crate::tensor::TensorShape) -> Vec<crate::tensor::TensorPrep> {
+    use crate::tensor::TensorPrep;
+    let mut out: Vec<Option<TensorPrep>> = (0..count).map(|_| None).collect();
+    for rot in 0..3u64 {
+        let ts: Vec<u64> = (0..count as u64).map(|i| t0 + i).filter(|t| t % 3 == (t0 + rot) % 3).collect();
+        if ts.is_empty() {
+            continue;
+        }
+        let parties = roles(ts[0]);
+        let [pa, pb, ph] = parties;
+        let base = (1u64 << 57) | (t0 << 3) | (rot << 1);
+        let rows = dkg_pairs(ctx, chan, g, parties, shape.r_bits, 1, 2 * ts.len(), base);
+        let cols = dkg_pairs(ctx, chan, g, parties, shape.c_bits, 1, 2 * ts.len(), base | 1);
+        if ctx.me == ph {
+            ctx.stats.rounds += 1;
+            let (ma, mb) = (chan.recv(pa), chan.recv(pb));
+            let (lr, lc) = (DpfKey::wire_bytes(shape.r_bits, 1), DpfKey::wire_bytes(shape.c_bits, 1));
+            let (mut oa, mut ob) = (0usize, 0usize);
+            for &t in ts.iter() {
+                let ra = DpfKey::from_bytes(&ma[oa..oa + lr], shape.r_bits, 1).expect("alpha row key from A");
+                let ca = DpfKey::from_bytes(&ma[oa + lr..oa + lr + lc], shape.c_bits, 1).expect("alpha column key from A");
+                let rb = DpfKey::from_bytes(&mb[ob..ob + lr], shape.r_bits, 1).expect("beta row key from B");
+                let cb = DpfKey::from_bytes(&mb[ob + lr..ob + lr + lc], shape.c_bits, 1).expect("beta column key from B");
+                oa += lr + lc;
+                ob += lr + lc;
+                out[(t - t0) as usize] = Some(TensorPrep { t, keys: [[ra, ca], [rb, cb]], r_share: [[0, 0], [0, 0]] });
+            }
+            assert_eq!((oa, ob), (ma.len(), mb.len()), "key copy length");
+        } else {
+            let is_a = ctx.me == pa;
+            let mut copy = Vec::new();
+            for (i, &t) in ts.iter().enumerate() {
+                let pick = if is_a { 2 * i } else { 2 * i + 1 };
+                copy.extend(rows[pick].key.to_bytes());
+                copy.extend(cols[pick].key.to_bytes());
+                let keys = [[rows[2 * i].key.clone(), cols[2 * i].key.clone()], [rows[2 * i + 1].key.clone(), cols[2 * i + 1].key.clone()]];
+                let r_share = [[rows[2 * i].r_share, cols[2 * i].r_share], [rows[2 * i + 1].r_share, cols[2 * i + 1].r_share]];
+                out[(t - t0) as usize] = Some(TensorPrep { t, keys, r_share });
+            }
+            ctx.stats.rounds += 1;
+            ctx.send_to(chan, ph, copy);
+        }
+    }
+    out.into_iter().map(|p| p.expect("every access prepared")).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

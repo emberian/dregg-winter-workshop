@@ -137,16 +137,22 @@ impl Cluster {
         c
     }
 
-    /// Tensor reads at plaintext `(row, column)` indices with ideal preprocessing; outputs reconstructed.
+    /// Tensor reads at plaintext `(row, column)` indices; preprocessing from `dealer` or, with `dealer_free`, the
+    /// custodians' DKG. Outputs reconstructed.
     pub fn read_batch_tensor(&mut self, shape: crate::tensor::TensorShape, idx: &[(u64, u64)], dealer: &mut crate::tensor::TensorDealer) -> Result<Vec<Vec<u64>>, RamError> {
         let t0 = self.parties[0].ram.t;
         let hs = self.share_words(&idx.iter().map(|x| x.0).collect::<Vec<_>>());
         let ls = self.share_words(&idx.iter().map(|x| x.1).collect::<Vec<_>>());
         let mut preps: [Vec<crate::tensor::TensorPrep>; 3] = Default::default();
-        for i in 0..idx.len() {
-            for (p, x) in dealer.deal(t0 + i as u64, shape).into_iter().enumerate() {
-                self.dealer_bytes[p] += x.keys.iter().flatten().map(|k| k.to_bytes().len() as u64).sum::<u64>() + 32;
-                preps[p].push(x);
+        if self.dealer_free {
+            let count = idx.len();
+            preps = self.run3([(), (), ()], |p, ch, ()| crate::dkg::tensor_preps(&mut p.ctx, ch, &p.ram.g, t0, count, shape));
+        } else {
+            for i in 0..idx.len() {
+                for (p, x) in dealer.deal(t0 + i as u64, shape).into_iter().enumerate() {
+                    self.dealer_bytes[p] += x.keys.iter().flatten().map(|k| k.to_bytes().len() as u64).sum::<u64>() + 32;
+                    preps[p].push(x);
+                }
             }
         }
         let inputs: [(Vec<crate::tensor::RssIndex2>, Vec<crate::tensor::TensorPrep>); 3] = {
