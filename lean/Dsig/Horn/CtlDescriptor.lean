@@ -57,6 +57,12 @@ def ctlFixture : Ctl :=
 
 example : (ctlCircuit ctlFixture 6 6).wf = true := by decide
 
+/-- The subformula indices `crates/dsig-certs/tests/horn.rs` names its goals by. -/
+example : (subs ctlFixture).idxOf (.eu (.prop 0) (.prop 1)) = 2 ∧
+    (subs ctlFixture).idxOf (.ax (.nprop 1)) = 4 ∧ (subs ctlFixture).idxOf (.ex .tt) = 6 ∧
+    (subs ctlFixture).idxOf (.au (.prop 0) (.prop 1)) = 11 ∧ (subs ctlFixture).idxOf ctlFixture = 12 := by
+  decide
+
 #guard ((parseDatalog (ctlDlText ctlFixture 6 6)).toOption.map (·.circuit)) ==
   some (ctlCircuit ctlFixture 6 6)
 

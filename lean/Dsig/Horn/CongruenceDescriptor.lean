@@ -9,6 +9,10 @@ shows the decoded terms are equal modulo the rewrite system `R` with a private e
 rules fired where, the congruence steps and the transitivity chain. `egraphDescriptor_sound` is
 `Dsig.Horn.hornDescriptor_sound` followed by `dagEqProgram_sound`.
 
+`decode` is total: an id outside the DAG decodes to `.leaf 0`, so the conclusion is about the
+DAG's terms only when `x` and `y` are below its length. `dsig_certs::horn::EgraphCertificate`
+refuses other ids, and a DAG `dagWfB` refuses, before building the statement.
+
 The public DAG must contain every e-node the explanation mentions, including the right-hand
 sides the rules produced, so the size of the e-graph is public. Hiding it needs e-nodes as private
 facts with a functional key, which the `datalog` descriptor does not have (its EDB rows are public).
