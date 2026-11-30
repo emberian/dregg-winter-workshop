@@ -359,12 +359,14 @@ pub fn run_block(p: &mut Party, plan: &Plan, x0: &Au, t: usize, trace: bool, mut
         }
         dlt
     });
-    // Gamma = exp(dlt) = exp(dlt / 8)^8. The table covers exp on [-1023.5, 0.5), i.e. dlt in [-8188, 4), and nothing
-    // bounds dlt by construction (it is a sum of up to t - 1 negative gates), so the window is enforced: honest
-    // dlt in [-4096, 0] passes the range check below, and anything it accepts is >= -8192 (range_check_sound). An
-    // out-of-window decay sum therefore aborts instead of wrapping to a wrong bucket.
+    // Gamma = exp(dlt) = exp(dlt / 8)^8. The table covers exp on [-1023.5, 0.5), i.e. dlt in [-8188, 4). The lower side
+    // is not bounded by construction (dlt is a sum of up to t - 1 negative gates), so it is enforced: with
+    // w = dlt 2^20 + 4092 2^20 - 1, honest dlt in (-4092, 4) gives w in [0, 2^32) and passes, and anything the check
+    // accepts has w >= -2^32 (range_check_sound), i.e. dlt > -8188, inside the window. The upper side holds by
+    // construction: every gate is a table value <= 0 up to the spline slack, so dlt < 4. An out-of-window decay sum
+    // therefore aborts instead of wrapping to a wrong bucket.
     if p.checks.range {
-        let w = p.add_const(&dlt, (1u64 << 32) - 1); // dlt at 2^20: w in [0, 2^32) iff dlt in [-4096, 2^-20)
+        let w = p.add_const(&dlt, (4092u64 << 20) - 1);
         p.range_check(&w, 32);
     }
     let texp = [plan.exp.clone()];

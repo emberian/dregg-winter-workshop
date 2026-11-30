@@ -163,6 +163,11 @@ impl Party {
         if lead && self.fire(tclass) {
             mine[0] = fp61_add(mine[0], TAMPER_DELTA);
         }
+        if lead && tclass == "pc_open" {
+            if let Some(sh) = self.hide_shift.take() {
+                mine[0] = fp61_add(mine[0], sh);
+            }
+        }
         let r = self.net.exchange(vec![(other, enc_u64(&mine))], &[d, other], Traffic::Online);
         let (fd, th) = (dec_u64(&r[0]), dec_u64(&r[1]));
         let ne = extra.len();
@@ -210,6 +215,14 @@ impl Party {
                 // Wrong floors with consistent MACs: only the second dealer's run can see it.
                 fl[0] = fp61_add(fl[0], TAMPER_DELTA);
                 fh[0] = fp61_add(fh[0], TAMPER_DELTA);
+            }
+            if primary && self.fire("bias_and_hide") {
+                // Floors + 2 (output - 2, carry difference in {-3, -2, -1}); this custodian is the lead evaluator of the
+                // carry check that follows and will shift its share of e by + 2 so the cube residual vanishes. Only the
+                // MAC check of the opening of e can catch it.
+                fl[0] = fp61_add(fl[0], 2);
+                fh[0] = fp61_add(fh[0], 2);
+                self.hide_shift = Some(2);
             }
             let mut off = vsub(&u, &ua);
             off.extend(vsub(&fl, &fla));
