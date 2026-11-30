@@ -18,10 +18,11 @@ Two facts bound it below:
 * `primalExcluded_mono`: the primal test is monotone in the dimension, so one check at the smallest
   dimension of a block of guess counts covers the block.
 
-`PrimalHybridOK` is a decidable check of a certificate of blocks `(g₀, X)`: on the block `g₀ ≤ g < g₁`, BKZ needs
-`β ≥ X` at dimension `n - (g₁ - 1)`, and `s X + g₀ (log2 W - log2 wmax) ≥ T`; the last block needs only
-`g₀ (log2 W - log2 wmax) ≥ T`. `primal_hybrid_cost_ge` is the bound for every `g`, every sample count,
-every `β ≥ 50` and every candidate list.
+`PrimalHybridOK` is what a certificate of blocks `(g₀, X)` and a guessing rate `gb ≤ guessBitsLo w` must
+satisfy: on the block `g₀ ≤ g < g₁`, BKZ needs `β ≥ X` at dimension `n - (g₁ - 1)`, and
+`s X + g₀ gb / 2^40 ≥ T`; the last block needs only `g₀ gb / 2^40 ≥ T`. A row establishes it with
+`primalHybridOK_of_checks`, whose block hypothesis is the `Bool` `phBlocksCheck`. `primal_hybrid_cost_ge`
+is the bound for every `g`, every sample count, every `β ≥ 50` and every candidate list.
 -/
 
 namespace Hfhss.ConcreteSecurity
@@ -155,49 +156,79 @@ theorem primalExcluded_mono {P : LweParams} (kannan : Bool) (hs : PrimalSlope P)
 /-- `2^40 · (log2 W - log2 wmax)`, rounded down. -/
 def guessBitsLo (w : List Nat) : Int := (log2Lo w.sum : Int) - log2Hi (wmax w)
 
-/-- The cost part of a block: `s X + g₀ (log2 W - log2 wmax) ≥ T`, scaled by `2000 · 2^40 · Tden`. -/
-def PhCost (C : CostModel) (Tnum Tden : Nat) (w : List Nat) (g₀ X : Nat) : Prop :=
-  (2000 * Tnum * scale : Int) ≤ (C.sieveNum * X * scale : Int) * Tden + 2000 * g₀ * guessBitsLo w * Tden
+/-! The block conditions take the guessing rate as an integer `gb` (any value with
+`gb ≤ guessBitsLo w` will do) rather than computing `guessBitsLo w` inside. With `w` a variable, the
+kernel compares definitions containing `guessBitsLo w` by unfolding it, and so runs the `log2`
+squaring loop on a symbolic argument; that is what made these checks time out. `guessBitsLo w` is only
+ever evaluated on a closed `w`, once per row. -/
 
-instance (C : CostModel) (Tnum Tden : Nat) (w : List Nat) (g₀ X : Nat) : Decidable (PhCost C Tnum Tden w g₀ X) := by
+/-- The cost part of a block: `s X + g₀ gb / 2^40 ≥ T`, scaled by `2000 · 2^40 · Tden`. -/
+def PhCost (C : CostModel) (Tnum Tden : Nat) (gb : Int) (g₀ X : Nat) : Prop :=
+  (2000 * Tnum * scale : Int) ≤ (C.sieveNum * X * scale : Int) * Tden + 2000 * g₀ * gb * Tden
+
+instance (C : CostModel) (Tnum Tden : Nat) (gb : Int) (g₀ X : Nat) : Decidable (PhCost C Tnum Tden gb g₀ X) := by
   unfold PhCost; infer_instance
 
 /-- A block `g₀ ≤ g < g₁` that needs `β ≥ X` at dimension `n - (g₁ - 1)`. -/
-def PhBlock (P : LweParams) (C : CostModel) (Tnum Tden : Nat) (w : List Nat) (g₀ X g₁ : Nat) : Prop :=
+def PhBlock (P : LweParams) (C : CostModel) (Tnum Tden : Nat) (gb : Int) (g₀ X g₁ : Nat) : Prop :=
   g₀ < g₁ ∧ g₁ ≤ P.n + 1 ∧ 50 ≤ X ∧ allFrom (primalExcluded (P.drop (g₁ - 1)) C.kannan) 50 (X - 50) = true ∧
-    PhCost C Tnum Tden w g₀ X
-
-instance (P : LweParams) (C : CostModel) (Tnum Tden : Nat) (w : List Nat) (g₀ X g₁ : Nat) :
-    Decidable (PhBlock P C Tnum Tden w g₀ X g₁) := by
-  unfold PhBlock; infer_instance
+    PhCost C Tnum Tden gb g₀ X
 
 /-- Blocks `(g₀, X)` in increasing order; the last block, `g ≥ g_last`, is covered by guessing alone. -/
-def PhBlocks (P : LweParams) (C : CostModel) (Tnum Tden : Nat) (w : List Nat) : List (Nat × Nat) → Prop
+def PhBlocks (P : LweParams) (C : CostModel) (Tnum Tden : Nat) (gb : Int) : List (Nat × Nat) → Prop
   | [] => False
   | (g₀, X) :: rest =>
     match rest with
-    | [] => PhCost C Tnum Tden w g₀ 0
-    | (g₁, _) :: _ => PhBlock P C Tnum Tden w g₀ X g₁ ∧ PhBlocks P C Tnum Tden w rest
+    | [] => PhCost C Tnum Tden gb g₀ 0
+    | (g₁, _) :: _ => PhBlock P C Tnum Tden gb g₀ X g₁ ∧ PhBlocks P C Tnum Tden gb rest
 
-instance phBlocksDec (P : LweParams) (C : CostModel) (Tnum Tden : Nat) (w : List Nat) :
-    (l : List (Nat × Nat)) → Decidable (PhBlocks P C Tnum Tden w l)
-  | [] => isFalse (fun h => h)
+/-- What a primal-hybrid certificate `(gb, blocks)` must satisfy. -/
+def PrimalHybridOK (P : LweParams) (C : CostModel) (Tnum Tden : Nat) (w : List Nat) (gb : Int)
+    (blocks : List (Nat × Nat)) : Prop :=
+  0 < Tden ∧ 0 < w.sum ∧ 0 < wmax w ∧ gb ≤ guessBitsLo w ∧ 0 ≤ gb ∧ PrimalSlope P ∧
+    blocks.head?.map Prod.fst = some 0 ∧ PhBlocks P C Tnum Tden gb blocks
+
+/-! The block check that shipped rows evaluate: structural recursion over the certificate with one
+integer comparison per block and one `allFrom` scan of the primal test, so the kernel evaluates it
+with GMP arithmetic. -/
+
+/-- `PhBlocks` as a `Bool`, by the same recursion. -/
+def phBlocksCheck (P : LweParams) (C : CostModel) (Tnum Tden : Nat) (gb : Int) : List (Nat × Nat) → Bool
+  | [] => false
   | (g₀, X) :: rest =>
     match rest with
-    | [] => inferInstanceAs (Decidable (PhCost C Tnum Tden w g₀ 0))
-    | (g₁, X') :: rest' =>
-      have := phBlocksDec P C Tnum Tden w ((g₁, X') :: rest')
-      inferInstanceAs (Decidable (PhBlock P C Tnum Tden w g₀ X g₁ ∧ PhBlocks P C Tnum Tden w ((g₁, X') :: rest')))
+    | [] => decide (PhCost C Tnum Tden gb g₀ 0)
+    | (g₁, _) :: _ =>
+      decide (g₀ < g₁) && decide (g₁ ≤ P.n + 1) && decide (50 ≤ X) &&
+        allFrom (primalExcluded (P.drop (g₁ - 1)) C.kannan) 50 (X - 50) &&
+        decide (PhCost C Tnum Tden gb g₀ X) && phBlocksCheck P C Tnum Tden gb rest
 
-/-- The primal-hybrid certificate check. -/
-def PrimalHybridOK (P : LweParams) (C : CostModel) (Tnum Tden : Nat) (w : List Nat) (blocks : List (Nat × Nat)) :
-    Prop :=
-  0 < Tden ∧ 0 < wmax w ∧ 0 ≤ guessBitsLo w ∧ PrimalSlope P ∧ blocks.head?.map Prod.fst = some 0 ∧
-    PhBlocks P C Tnum Tden w blocks
+theorem phBlocksCheck_sound {P : LweParams} {C : CostModel} {Tnum Tden : Nat} {gb : Int}
+    (l : List (Nat × Nat)) : phBlocksCheck P C Tnum Tden gb l = true → PhBlocks P C Tnum Tden gb l := by
+  induction l with
+  | nil => exact Bool.false_ne_true
+  | cons b rest ih =>
+    obtain ⟨g₀, X⟩ := b
+    cases rest with
+    | nil => exact of_decide_eq_true
+    | cons b' rest' =>
+      obtain ⟨g₁, X'⟩ := b'
+      intro h
+      have h' : (decide (g₀ < g₁) && decide (g₁ ≤ P.n + 1) && decide (50 ≤ X) &&
+          allFrom (primalExcluded (P.drop (g₁ - 1)) C.kannan) 50 (X - 50) &&
+          decide (PhCost C Tnum Tden gb g₀ X) && phBlocksCheck P C Tnum Tden gb ((g₁, X') :: rest')) = true := h
+      rw [Bool.and_eq_true, Bool.and_eq_true, Bool.and_eq_true, Bool.and_eq_true, Bool.and_eq_true] at h'
+      obtain ⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩ := h'
+      exact ⟨⟨of_decide_eq_true h1, of_decide_eq_true h2, of_decide_eq_true h3, h4, of_decide_eq_true h5⟩,
+        ih h6⟩
 
-instance (P : LweParams) (C : CostModel) (Tnum Tden : Nat) (w : List Nat) (blocks : List (Nat × Nat)) :
-    Decidable (PrimalHybridOK P C Tnum Tden w blocks) := by
-  unfold PrimalHybridOK; infer_instance
+/-- A certificate from evaluated checks. Each hypothesis is about closed data in a shipped row and is
+    closed by `decide` (`decide +kernel` for the two that run the `log2` certificates and the scan). -/
+theorem primalHybridOK_of_checks {P : LweParams} {C : CostModel} {Tnum Tden : Nat} {w : List Nat} {gb : Int}
+    {blocks : List (Nat × Nat)} (hT : 0 < Tden) (hW : 0 < w.sum) (hm : 0 < wmax w)
+    (hgb : gb ≤ guessBitsLo w) (hgb0 : 0 ≤ gb) (hs : PrimalSlope P) (hhead : blocks.head?.map Prod.fst = some 0)
+    (hbl : phBlocksCheck P C Tnum Tden gb blocks = true) : PrimalHybridOK P C Tnum Tden w gb blocks :=
+  ⟨hT, hW, hm, hgb, hgb0, hs, hhead, phBlocksCheck_sound _ hbl⟩
 
 section Field
 
@@ -232,19 +263,20 @@ theorem GuessList.guess_bits (R : RealLog K) {w : List Nat} {g N : Nat} {mass : 
   grind
 
 theorem phBlocksOK_sound (R : RealLog K) {P : LweParams} (C : CostModel) (hP : P.WF) {Tnum Tden : Nat}
-    {w : List Nat} (hT : 0 < Tden) (hW : 0 < w.sum) (hm : 0 < wmax w) (hH : 0 ≤ guessBitsLo w)
+    {w : List Nat} {gb : Int} (hT : 0 < Tden) (hW : 0 < w.sum) (hm : 0 < wmax w) (hgb : gb ≤ guessBitsLo w)
+    (hH : 0 ≤ gb)
     (hs : PrimalSlope P) {g m β N : Nat} {mass : K} (hβ : 50 ≤ β)
     (hsucc : Lattice.primalSucceeds R (P.drop g) C m β) (hG : GuessList w g N mass) :
-    ∀ (b : Nat × Nat) (rest : List (Nat × Nat)), PhBlocks P C Tnum Tden w (b :: rest) → b.1 ≤ g →
+    ∀ (b : Nat × Nat) (rest : List (Nat × Nat)), PhBlocks P C Tnum Tden gb (b :: rest) → b.1 ≤ g →
       (Tnum : K) / (Tden : K) ≤ Lattice.primalHybridCost C R β N mass := by
   have hTK : (0 : K) < (Tden : K) := natCast_pos' hT
   have hs0 := scale_pos (K := K)
-  have hgb := hG.guess_bits R hW hm
+  have hgs := hG.guess_bits R hW hm
   have eH : (Iv.log2 w.sum).sub (Iv.log2 (wmax w)) |>.Encl
       (R.log2 ((w.sum : Nat) : K) - R.log2 ((wmax w : Nat) : K)) :=
     (Iv.Encl.log2 R hW).sub (Iv.Encl.log2 R hm)
-  have hHK : ((guessBitsLo w : Int) : K) ≤ (scale : K) * (R.log2 ((w.sum : Nat) : K) - R.log2 ((wmax w : Nat) : K)) :=
-    eH.1
+  have hHK : ((gb : Int) : K) ≤ (scale : K) * (R.log2 ((w.sum : Nat) : K) - R.log2 ((wmax w : Nat) : K)) :=
+    Std.le_trans (intCast_le' hgb) eH.1
   have hH0 : (0 : K) ≤ R.log2 ((w.sum : Nat) : K) - R.log2 ((wmax w : Nat) : K) := by
     have := intCast_le' (K := K) hH
     have h00 : ((0 : Int) : K) = 0 := by grind
@@ -253,7 +285,7 @@ theorem phBlocksOK_sound (R : RealLog K) {P : LweParams} (C : CostModel) (hP : P
   generalize R.log2 ((w.sum : Nat) : K) - R.log2 ((wmax w : Nat) : K) = H at *
   -- a lower bound from "s β' + g₀ H ≥ T" for β' ≤ β and g₀ ≤ g
   have key : ∀ (g₀ X : Nat), g₀ ≤ g → X ≤ β →
-      PhCost C Tnum Tden w g₀ X →
+      PhCost C Tnum Tden gb g₀ X →
       (Tnum : K) / (Tden : K) ≤ Lattice.primalHybridCost C R β N mass := by
     intro g₀ X hg hX hc
     unfold PhCost at hc
@@ -274,9 +306,9 @@ theorem phBlocksOK_sound (R : RealLog K) {P : LweParams} (C : CostModel) (hP : P
     have b1 := OrderedRing.mul_le_mul_of_nonneg_right a3 (Preorder.le_of_lt hTK)
     have b2 := OrderedRing.mul_le_mul_of_nonneg_right a1 (Preorder.le_of_lt (OrderedRing.mul_pos hs0 hTK))
     have b3 := OrderedRing.mul_le_mul_of_nonneg_right a2 (Preorder.le_of_lt (OrderedRing.mul_pos hs0 hTK))
-    have b4 := OrderedRing.mul_le_mul_of_nonneg_right hgb (Preorder.le_of_lt (OrderedRing.mul_pos hs0 hTK))
+    have b4 := OrderedRing.mul_le_mul_of_nonneg_right hgs (Preorder.le_of_lt (OrderedRing.mul_pos hs0 hTK))
     generalize R.log2 (N : K) - R.log2 mass = L at *
-    generalize ((guessBitsLo w : Int) : K) = gh at *
+    generalize ((gb : Int) : K) = gh at *
     generalize (scale : K) = S at *
     generalize (Tden : K) = td at *
     generalize (Tnum : K) = tn at *
@@ -329,15 +361,15 @@ theorem phBlocksOK_sound (R : RealLog K) {P : LweParams} (C : CostModel) (hP : P
     coordinates, every sample count `m`, every block size `β ≥ 50` for which BKZ-`β` solves the reduced
     instance, and every candidate list, the primal hybrid costs at least `Tnum / Tden` bits. -/
 theorem primal_hybrid_cost_ge (R : RealLog K) {P : LweParams} (C : CostModel) (hP : P.WF) {Tnum Tden : Nat}
-    {w : List Nat} {blocks : List (Nat × Nat)} (h : PrimalHybridOK P C Tnum Tden w blocks)
+    {w : List Nat} {gb : Int} {blocks : List (Nat × Nat)} (h : PrimalHybridOK P C Tnum Tden w gb blocks)
     (g m β N : Nat) (mass : K) (hβ : 50 ≤ β) (hsucc : Lattice.primalSucceeds R (P.drop g) C m β)
-    (hG : GuessList w g N mass) (hW : 0 < w.sum) :
+    (hG : GuessList w g N mass) :
     (Tnum : K) / (Tden : K) ≤ Lattice.primalHybridCost C R β N mass := by
-  obtain ⟨hT, hm, hH, hs, hhead, hbl⟩ := h
+  obtain ⟨hT, hW, hm, hgb, hH, hs, hhead, hbl⟩ := h
   match blocks, hhead, hbl with
   | b :: rest, hhead, hbl =>
     have h0 : b.1 = 0 := by simpa using hhead
-    exact phBlocksOK_sound R C hP hT hW hm hH hs hβ hsucc hG b rest hbl (by omega)
+    exact phBlocksOK_sound R C hP hT hW hm hgb hH hs hβ hsucc hG b rest hbl (by omega)
 
 end Field
 
