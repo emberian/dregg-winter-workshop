@@ -15,9 +15,10 @@ ark-std = { version = "0.5", features = ["parallel"] }
 rand = "0.8"
 rand_chacha = "0.3"
 rayon = "1.10"
-sha2 = "0.10"
+sha2 = { version = "0.10", features = ["compress"] }
 sha3 = "0.10"
 anyhow = "1"
+panzk-xorand = { git = "https://github.com/emberian/panzk", rev = "6ae552b24efb2744ef6030e8f661f8e5192aac34" }
 
 [profile.release]
 codegen-units = 1
