@@ -630,7 +630,8 @@ theorem far_of_not_in_list (w : Witness) (D : List QuinticGoldilocks)
 
 /-- **Mask line.** The arithmetic hypotheses of DKT26 Theorem 5.12 at multiplicity `maskM`. -/
 theorem check_mask (w : Witness) (h : check w = true) :
-    3 ≤ w.maskM ∧
+    3 ≤ w.maskM ∧ 2 ^ (w.logCells - folds w) + 2 ≤ w.A ∧
+    fibers w * (2 ^ (w.logCells - folds w) + 1) < w.A * w.A ∧
     (2 * w.maskM + 1) ^ 2 * fibers w * (2 ^ (w.logCells - folds w) + 2) ≤
       (2 * w.maskM * w.A) ^ 2 ∧
     2 ^ target * (natCeilDiv ((2 * w.maskM + 1) ^ 3 * fibers w * fibers w)
@@ -638,8 +639,8 @@ theorem check_mask (w : Witness) (h : check w = true) :
       fibers w * (w.A - (2 ^ (w.logCells - folds w) + 1)) /
         (w.A * w.A - fibers w * (2 ^ (w.logCells - folds w) + 1))) < fieldOrder - 1 := by
   have hm := (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp h).1).2
-  obtain ⟨h3, _, _, hc, hb⟩ := of_decide_eq_true hm
-  exact ⟨h3, hc, hb⟩
+  obtain ⟨h3, hD, hden, hc, hb⟩ := of_decide_eq_true hm
+  exact ⟨h3, hD, hden, hc, hb⟩
 
 /-- **Queries on a far final word.** If the final folded word is `Far` at level `0` and the claimed
     final polynomial has at most `degAt 0 + 1` coefficients, the fibers where they agree are fewer
@@ -663,7 +664,8 @@ theorem check_queries (w : Witness) (h : check w = true) (U : List QuinticGoldil
 
 /-! ## The rate-1/2 table -/
 
-/-- The certified rate-1/2 Stage-0 witness for `2^logCells` cells. -/
+/-- The certified rate-1/2 Stage-0 witness for `2^logCells` cells, `16 ≤ logCells ≤ 28`. Any other
+    size gets a witness with agreement `0`, which `check` rejects (`table_out_of_range`). -/
 @[expose] def table (logCells : Nat) : Witness :=
   match logCells with
   | 16 => ⟨16, 5848, [(5795, 70, 1166), (11590, 40, 769), (23179, 33, 647), (46358, 27, 631)], 54, 526⟩
@@ -678,14 +680,19 @@ theorem check_queries (w : Witness) (h : check w = true) (U : List QuinticGoldil
   | 25 => ⟨25, 754555, [(741458, 12, 153), (1482915, 12, 153), (2965830, 12, 153), (5931659, 12, 153), (11863318, 12, 152), (23726635, 12, 152)], 29, 561⟩
   | 26 => ⟨26, 1511568, [(1482913, 10, 137), (2965826, 10, 137), (5931651, 10, 137), (11863301, 10, 137), (23726601, 10, 136), (47453201, 10, 136)], 26, 564⟩
   | 27 => ⟨27, 3029470, [(2965823, 10, 102), (5931646, 10, 102), (11863292, 10, 102), (23726584, 10, 101), (47453167, 10, 101), (94906334, 10, 101)], 24, 567⟩
-  | _ => ⟨28, 6070352, [(5931644, 8, 96), (11863288, 8, 96), (23726575, 8, 96), (47453150, 8, 96), (94906300, 8, 96), (189812600, 8, 95)], 22, 570⟩
+  | 28 => ⟨28, 6070352, [(5931644, 8, 96), (11863288, 8, 96), (23726575, 8, 96), (47453150, 8, 96), (94906300, 8, 96), (189812600, 8, 95)], 22, 570⟩
+  | _ => ⟨logCells, 0, [], 0, 0⟩
 
 /-- Every size `2^16 … 2^28` is accepted. -/
 theorem table_certified :
     (List.range 13).all (fun i => check (table (16 + i))) = true := by
   decide +kernel
 
-/-- Stage-0 query budget of the certified table. -/
+/-- Sizes outside `2^16 … 2^28` have no certified witness. -/
+theorem table_out_of_range : check (table 15) = false ∧ check (table 29) = false := by
+  decide +kernel
+
+/-- Stage-0 query budget of the certified table (`0` outside `16 … 28`). -/
 @[expose] def queries (logCells : Nat) : Nat := (table logCells).queries
 
 theorem queries_table :
