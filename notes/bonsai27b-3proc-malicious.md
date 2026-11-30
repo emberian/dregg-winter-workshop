@@ -32,14 +32,14 @@ Custodians `0, 1, 2`; in each call the dealer is `d` and the evaluators are `a =
 - **Linear maps.** Local; nobody learns anything.
 - **Beaver products** (`mul_map`, `square`, `matmul_pair`, `gdn_forward_sub`).
   - `d` samples and knows the whole tuple `(alpha, beta, gamma)` and its MAC corrections. `a` knows its shares from `seed(d, a)`; `b` knows its shares from `seed(d, b)` plus `d`'s corrections.
-  - `d` hands its own input shares (value and MAC) to `a`; `a` learns `d`'s share, never the value.
+  - `d` hands its own input shares (value and MAC) to `a` minus pads from `seed(d, b)`, which `b` adds to its shares; `a` sees `d`'s share only padded, so it never completes the value.
   - `a` and `b` open `e = x - alpha`, `f = y - beta`, which each sees but which `alpha`, `beta` hide from them. `d` sees no opening.
   - The sacrifice coins `t`, `tau` come from `seed(a, b)`, so the dealer whose tuple they check does not know them.
 - **Bit-dealt truncation** (`trunc_x`, default).
   - `d` samples `u` from `own(d)` and knows `u` and its 61 bits.
   - `a` gets its bit shares and MAC bases from `seed(d, a)`; `b` gets its value and MAC corrections from `d`. Nothing else is dealt: the mask and the floor are linear in the same bits.
-  - `d` sends its share of `x` to both evaluators; `a` and `b` open `z = x + u`, which hides `x` because neither knows `u`. `d` does not see `z`.
-- **Bit check** (`poly_check`, roots `{0, 1}`, no sacrifice). Custodian `d + 2` (one of the bit holders, not the bit dealer) deals the power tuple `(alpha, alpha^2)` and hands its bit shares to the other two (`d` and `d + 1`), who open `e = b - alpha`, hidden by `alpha`. The bits depend only on `d`'s randomness, never on `x`.
+  - `d` sends each evaluator its share of `x` minus the other evaluator's pad; `a` and `b` open `z = x + u`, which hides `x` because neither knows `u`. `d` does not see `z`.
+- **Bit check** (`poly_check`, roots `{0, 1}`, no sacrifice). Custodian `d + 2` (one of the bit holders, not the bit dealer) deals the power tuple `(alpha, alpha^2)` and hands its bit shares, padded as in every opening, to the other two (`d` and `d + 1`), who open `e = b - alpha`, hidden by `alpha`. The bits depend only on `d`'s randomness, never on `x`.
 - **Old construction** (`--trunc-dual`). `trunc_lin` under `d` (who knows `u`, `F_lo`, `F_hi`) and again under `d + 1` (where `d` is an evaluator and sees `z' = x + u'`), then the carry check `delta^3 = delta` with a power tuple from `d + 2`.
 - **Range check.** A bit-dealt truncation of `w + 1`, then a power tuple from the third custodian, sacrificed against a second tuple with a coin from its evaluator pair's seed.
 - **Dealer's input share** (every opening and Beaver hand-over). The previous call's output is pair-held by this call's `d` and `a`, so `d` never hands its share over raw (590458e; before it `a` read the value off its own share plus `d`'s message, tooth `handover_privacy_tooth`). In an opening each evaluator adds a pad it shares with `d` to the half it sends the other evaluator, and `d` sends its share minus the other evaluator's pad; in a Beaver hand-over `d` sends its share minus a pad from `seed(d, b)` to `a`, and `b` adds the pad.
