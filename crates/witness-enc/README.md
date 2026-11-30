@@ -1,0 +1,112 @@
+# witness-enc
+
+Witness encryption to Boolean quadratic systems (BQS) on BN254, written from the paper
+*Praxis: Practical Witness Encryption for NP* (Tse, Vanjani, Vesely, ePrint 2026/2971,
+Figures 9 and 10). A ciphertext is made for a public statement and opened by anyone who holds a
+witness for it. No trusted party is involved: setup is deterministic and has no secret.
+
+The crate also has relation front ends:
+
+- `sha256`: SHA-256 preimages, with the carry-linear encoding (26,525 unknowns for a one-block
+  message);
+- `xorand`: panzk's XOR-AND circuits (Lean `PanZk.Zkvm.XorAnd`), so the SHA-256 circuit covered by
+  `sha256_xorand_sound` can be encrypted to;
+- `escrow`: "a leaf under this meter-signed Merkle root is a telemetry batch outside the
+  envelope", which is aikwua's `Within` negated, under an RFC 6962 or one-compression Merkle tree.
+
+This is a research implementation. Nobody has audited it. Read **Security** before you escrow
+anything with it.
+
+## Using it
+
+```rust
+use witness_enc::{escrow, params::Params, scheme};
+let (statement, _) = escrow::build(&st, None)?;           // public: root, depth, meter, epoch
+scheme::encrypt(&statement, &Params::table4(), &key, &mut out, &mut rand::rngs::OsRng)?;
+// later, whoever holds a violating batch and its path:
+let (statement, w) = escrow::build(&st, Some(&evidence))?;
+let (outcome, report) = scheme::decrypt(&statement, &Params::table4(), &w.unwrap(), &mut ct, &Default::default())?;
+```
+
+`src/bin/we_escrow.rs` runs the escrow end to end and prints sizes and timings as JSON.
+
+## Security
+
+**What the security rests on.** These are the paper's assumptions, at its Table 4 parameters
+(`Params::table4()`):
+
+- the **generic bilinear group model** for BN254 (Definition 3.1). The concrete attack this
+  model does not capture is a discrete logarithm in `G_T` by the special extended tower number
+  field sieve, estimated at about 2^103 operations for BN254;
+- the **random oracle model** for the two hashes. `H_seed` expands the MSIS matrix from a
+  seed, and `H_key` derives the key stream from `[kappa]_T`. Both are SHAKE256 with domain
+  separators of this crate;
+- **Module-SIS** `MSIS_{k,l,beta}` over `R_q = F_q[Y]/(Y^64 + 1)` with `k = 71`. The paper's
+  lattice estimate is about 2^103.5. Its reductions lose about 4.5 bits against that estimate;
+- **admissibility**. The paper's certificate (conditions P1, P2, P5 and I1 to I6 of Section
+  5.4) holds for statements with at most **391,693** unknowns at these parameters.
+  `Params::admit` refuses larger statements. This crate does not recompute the certificate.
+  The 391,693 figure comes from an earlier probe, which ran another implementation's checker
+  with the paper's pinned rational constants. Recomputing it here is an open item.
+
+Under these assumptions the paper proves extractability with error about `(Q + 1)/2^101`
+plus the MSIS advantage, for adversaries making `Q < 2^100` queries (Corollary 5.10).
+
+**Not post-quantum.** BN254 pairings fall to Shor's algorithm. A ciphertext published today
+can be opened by anyone who later has a large quantum computer. So escrow **per-epoch
+symmetric keys**, never a long-term secret, and assume that every ciphertext will eventually
+be read.
+
+**What this implementation adds or changes.**
+
+- The first 32 bytes of `H_key`'s output are published as a check value, and the rest masks
+  the message. In the random-oracle model this is one oracle with a longer output, so the
+  check value is uniform until `[kappa]_T` is queried. It lets a decryptor tell a recovered
+  key from garbage. The paper publishes no check value.
+- The search names `G_T` elements by sign class, using the `F_{p^6}` part of a norm-one
+  element. The search table holds fingerprints of that name taken from two limbs, not the
+  paper's random linear form. A fingerprint match is always confirmed by a full scalar
+  multiplication, so a collision costs time and never gives a wrong answer. A malicious
+  encryptor could choose elements whose fingerprints collide often and make decryption
+  slow.
+- The ciphertext layout is this crate's own. It binds the statement digest, the parameters
+  and the message length.
+
+**What a decryptor should know.**
+
+- Decryption is not constant-time. Its running time depends on the witness: the Boolean sums
+  depend on its ones, and the search length depends on `r(w)`. Do not decrypt where an
+  adversary can time you, if the witness must stay secret.
+- A malformed ciphertext can make the recovered "key" depend on the witness. The check value
+  limits what a malicious encryptor can learn this way: it can confirm one guessed witness per
+  ciphertext, and only if the decryptor publishes the result. If witness privacy matters,
+  check that the ciphertext came from an honest encryptor, for example by re-encrypting from
+  published coins.
+- Points are decompressed with full subgroup checks (`DecryptOptions::validate_points`).
+
+**What the escrow statement does and does not cover.** The meter's signature on the root is
+checked by the encryptor, before encrypting and outside the statement. The statement
+quantifies over batches under one root, one meter and one epoch. Batches the meter never
+saw are outside it. The tree has exactly `2^depth` leaves, so the meter must pad a short
+epoch with batches that are within the envelope.
+
+## Parameters and sizes
+
+`Params::table4()` is the paper's Table 4: `d_R = 64, k = 71, n = 4608, K1 = 192, K2 = 12,
+c0 = 5, g = 1,736,375,024,658,487, J = J' = 11`. `Params::insecure_toy()` is for functional
+tests only. `params::ciphertext_bytes` counts the layout exactly, and the escrow binary checks
+the written file against it.
+
+Measured sizes and timings are recorded in `notes/witness-encryption.md` at the repository root.
+
+## Open items
+
+- The admissibility certificate is not recomputed here (see above). Neither is a larger-N
+  certificate, which would need the inverse-theorem checks of the paper's Lemma B.2.
+- No Lean proof yet that each front end's Boolean solutions are exactly its relation's
+  witnesses. The Rust tests check this against native references (`sha2`, panzk's evaluator,
+  `escrow::holds`) and check that every single-unknown flip breaks a constraint.
+- Horn relations (dsig-v2 `Dsig.Horn`) have no front end yet.
+- The search does one full `G_T` multiplication per giant step. The paper's XTR-style trace
+  recurrence (6 base-field multiplications per candidate) is not implemented.
+- The whole scheme has not yet been cross-checked against an independent implementation.
