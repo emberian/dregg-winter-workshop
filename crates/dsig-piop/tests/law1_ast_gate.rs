@@ -41,8 +41,9 @@
 //!   of a generic protocol (the descriptor interpreters, the FIPS 202 `Keccak-f[1600]`
 //!   coprocessor, the LogUp GKR layer, ring switching, the Twist memory argument). Exempt only
 //!   from the authoring rules, and only inside those items.
-//! * [`TAPE_HOME`]: the dark-coord R1CS tape and its prover, and the pinned loader that is the
-//!   tape's only constructor. Exempt from the authoring rules, file by file.
+//! * [`TAPE_HOME`]: the named items of the dark-coord R1CS tape and its prover, and of the
+//!   pinned loader that is the tape's only constructor. Exempt from the authoring rules, only
+//!   inside those items (functions, types, `Type::method`s); the rest of those files is scanned.
 //! * [`ENGINE_TEST_FIXTURES`]: generic engines whose `#[cfg(test)]` modules check random
 //!   relations against brute force; only lines inside those modules are exempt.
 //! * [`VALUE_TYPES`]: exact `(file, type)` pairs of generic value trees (the dCBOR value).
@@ -68,14 +69,50 @@ use std::path::{Path, PathBuf};
 /// Where IR types live. Relative to `crates/`.
 const IR_HOME: &[&str] = &["dsig-piop/src/ir.rs", "dsig-piop/src/ir/loader.rs", "dsig-piop/src/ir/loader/tests.rs"];
 
-/// The dark-coord R1CS tape (`Lin`, `QuadRow`, `MulStep`, `Tape`): the file that defines it and
-/// proves over it, and the pinned loader, its only constructor (rows only from the Lean-emitted
-/// bytes, instantiated as `R1csSubst.instTape` and placed as `R1csPlace.place` do). Exempt from
-/// the authoring rules as a whole; everywhere else building, returning or mutating a tape value
-/// is a violation. Relative to `crates/`.
-const TAPE_HOME: &[(&str, &str)] = &[
-    ("dsig-dark-coord/src/proof.rs", "the tape and its prover"),
-    ("dsig-dark-coord/src/tape_loader.rs", "the pinned loader and composer of Lean templates"),
+/// The dark-coord R1CS tape (`Lin`, `QuadRow`, `MulStep`, `Tape`): the items that define it and
+/// prove over it, and the items of the pinned loader, its only constructor (rows only from the
+/// Lean-emitted bytes, instantiated as `R1csSubst.instTape` and placed as `R1csPlace.place` do),
+/// as (file, items, reason). An item is a free function or a type by name, or `Type::method` for
+/// a method of an `impl` or `trait` block ([`tape_items`]). The authoring rules are waived only
+/// inside those items; the rest of each file is scanned, so a new function there that builds,
+/// returns or mutates a tape value fails the gate, as it does everywhere else. Relative to
+/// `crates/`.
+const TAPE_HOME: &[(&str, &[&str], &str)] = &[
+    (
+        "dsig-dark-coord/src/proof.rs",
+        &[
+            "QuadRow",
+            "Relation::build_tape",
+            "Tape::finalize_layout",
+            "Tape::new",
+            "prove",
+            "prove_local",
+            "prove_role",
+            "read_checked",
+            "satisfied",
+            "satisfied_base",
+            "verify",
+        ],
+        "the tape and its prover",
+    ),
+    (
+        "dsig-dark-coord/src/tape_loader.rs",
+        &[
+            "LoadedCircuit::instantiate",
+            "Pinned::build_tape",
+            "PinnedFba::build_tape",
+            "ProvedClearingRelation::build_tape",
+            "TickLiar::build_tape",
+            "assemble",
+            "batch_tape",
+            "load_pinned_circuit",
+            "load_pinned_clearing_tape",
+            "parse_tape",
+            "pinned_circuit",
+            "place",
+        ],
+        "the pinned loader and composer of Lean templates",
+    ),
 ];
 
 /// Functions allowed to contain fixed constraint polynomials, as (file, functions, reason); the
@@ -1229,11 +1266,101 @@ fn test_modules(t: &[Tok]) -> Vec<(usize, usize)> {
     out
 }
 
+/// Item-level `impl` and `trait` blocks: `(self type or trait name, body open, body close)`
+/// token indices. An `impl` in argument or return position (`x: impl Trait`) is not a block.
+fn impl_blocks(t: &[Tok]) -> Vec<(String, usize, usize)> {
+    let mut out = Vec::new();
+    for k in 0..t.len() {
+        let is_impl = t[k].s == "impl" && (k == 0 || ["}", ";", "]", "{", "unsafe"].contains(&t[k - 1].s.as_str()));
+        let is_trait = t[k].s == "trait" && t.get(k + 1).is_some_and(|x| is_ident(&x.s));
+        if !is_impl && !is_trait {
+            continue;
+        }
+        // The body is the first `{` outside brackets and generics.
+        let (mut j, mut depth, mut for_at) = (k + 1, 0i32, None);
+        while j < t.len() {
+            match t[j].s.as_str() {
+                "(" | "[" => {
+                    j = close(t, j);
+                    continue;
+                }
+                "<" => depth += 1,
+                ">" => depth -= 1,
+                "for" if depth == 0 => for_at = Some(j),
+                "{" if depth == 0 => break,
+                ";" if depth == 0 => break,
+                _ => {}
+            }
+            j += 1;
+        }
+        if j >= t.len() || t[j].s != "{" {
+            continue;
+        }
+        let name = if is_trait {
+            t[k + 1].s.clone()
+        } else {
+            // The self type: after `for`, or after the impl's generics; its last path segment.
+            let mut s = for_at.map_or(k + 1, |f| f + 1);
+            if for_at.is_none() && t[s].s == "<" {
+                let mut d = 0i32;
+                while s < j {
+                    d += i32::from(t[s].s == "<") - i32::from(t[s].s == ">");
+                    s += 1;
+                    if d == 0 {
+                        break;
+                    }
+                }
+            }
+            let mut name = String::new();
+            while s < j && t[s].s != "<" {
+                if is_ident(&t[s].s) && !["mut", "dyn"].contains(&t[s].s.as_str()) {
+                    name = t[s].s.clone();
+                }
+                s += 1;
+            }
+            name
+        };
+        out.push((name, j, close(t, j) - 1));
+    }
+    out
+}
+
+/// `(name, first line, last line)` of the items a [`TAPE_HOME`] entry can name: `struct`/`enum`
+/// items and free functions by name, and the methods of `impl` and `trait` blocks as
+/// `Type::method` (a trait method without a body covers its declaration).
+fn tape_items(t: &[Tok]) -> Vec<(String, usize, usize)> {
+    let blocks = impl_blocks(t);
+    let mut out = Vec::new();
+    for k in 0..t.len() {
+        let item = (t[k].s == "struct" || t[k].s == "enum") && t.get(k + 1).is_some_and(|x| is_ident(&x.s)) && (k == 0 || t[k - 1].s != "::");
+        if let Some(e) = (k + 2..t.len()).find(|&j| t[j].s == ";" || t[j].s == "{").filter(|_| item) {
+            let last = if t[e].s == "{" { t[close(t, e) - 1].line } else { t[e].line };
+            out.push((t[k + 1].s.clone(), t[k].line, last));
+        }
+        if t[k].s == "fn" && t.get(k + 1).is_some_and(|x| is_ident(&x.s)) {
+            let Some(p) = (k + 2..t.len()).find(|&j| t[j].s == "(") else { continue };
+            let mut j = close(t, p);
+            while j < t.len() && t[j].s != "{" && t[j].s != ";" {
+                j = if t[j].s == "(" || t[j].s == "[" { close(t, j) } else { j + 1 };
+            }
+            if j >= t.len() {
+                continue;
+            }
+            let last = if t[j].s == "{" { t[close(t, j) - 1].line } else { t[j].line };
+            // The innermost enclosing block names the method.
+            let owner = blocks.iter().filter(|(_, a, b)| *a < k && k < *b).max_by_key(|(_, a, _)| *a);
+            let name = owner.map_or_else(|| t[k + 1].s.clone(), |(o, _, _)| format!("{o}::{}", t[k + 1].s));
+            out.push((name, t[k].line, last));
+        }
+    }
+    out
+}
+
 /// The exemption lists a scan honours (the constants, or variations of them in tests).
 #[derive(Clone)]
 struct Exempt<'a> {
     authoring: Vec<(&'a str, &'a str)>,
-    tape_home: Vec<&'a str>,
+    tape_home: Vec<(&'a str, &'a str)>,
     ffi_transmute: Vec<&'a str>,
     fixtures: Vec<&'a str>,
     values: Vec<(&'a str, &'a str)>,
@@ -1243,7 +1370,7 @@ impl Exempt<'static> {
     fn real() -> Self {
         Exempt {
             authoring: AUTHORING_ALLOWLIST.iter().flat_map(|(p, fns, _)| fns.iter().map(move |f| (*p, *f))).collect(),
-            tape_home: TAPE_HOME.iter().map(|(p, _)| *p).collect(),
+            tape_home: TAPE_HOME.iter().flat_map(|(p, items, _)| items.iter().map(move |i| (*p, *i))).collect(),
             ffi_transmute: FFI_TRANSMUTE_ALLOWLIST.iter().map(|(p, _)| *p).collect(),
             fixtures: ENGINE_TEST_FIXTURES.iter().map(|(p, _)| *p).collect(),
             values: VALUE_TYPES.iter().map(|(p, n, _)| (*p, *n)).collect(),
@@ -1273,22 +1400,26 @@ fn scan_with(files: &[(String, String)], ex: &Exempt) -> Vec<Violation> {
             continue;
         }
         let home = IR_HOME.contains(&path.as_str());
-        let tape_home = ex.tape_home.contains(&path.as_str());
         let transmute_ok = ex.ffi_transmute.contains(&path.as_str());
         let lines = lex(text);
         let toks = tokens(&lines);
-        // Line ranges where authoring rules are waived: allowlisted functions; and, for the
-        // gate-polynomial rules only, the test modules of engine fixtures.
+        // Line ranges where authoring rules are waived: allowlisted functions and tape-home
+        // items; and, for the gate-polynomial rules only, the test modules of engine fixtures.
         let mut waived: Vec<(usize, usize)> = Vec::new();
         for (name, a, b) in fn_ranges(&toks) {
             if ex.authoring.contains(&(path.as_str(), name.as_str())) {
                 waived.push((a, b));
             }
         }
+        for (name, a, b) in tape_items(&toks) {
+            if ex.tape_home.contains(&(path.as_str(), name.as_str())) {
+                waived.push((a, b));
+            }
+        }
         let fixture = if ex.fixtures.contains(&path.as_str()) { test_modules(&toks) } else { Vec::new() };
         let mut flag = |line: usize, rule: &'static str| {
             let inside = |r: &[(usize, usize)]| r.iter().any(|&(a, b)| a <= line && line <= b);
-            if AUTHORING_RULES.contains(&rule) && (home || tape_home || inside(&waived)) {
+            if AUTHORING_RULES.contains(&rule) && (home || inside(&waived)) {
                 return;
             }
             if rule.starts_with("gate-polynomial") && inside(&fixture) {
@@ -1616,14 +1747,28 @@ fn allowlist_entries_exist_are_exact_and_each_is_needed() {
     assert_sorted_exact(&allow_paths, &files, "AUTHORING_ALLOWLIST");
     assert_sorted_exact(&real.ffi_transmute, &files, "FFI_TRANSMUTE_ALLOWLIST");
     assert_sorted_exact(&real.fixtures, &files, "ENGINE_TEST_FIXTURES");
-    assert_sorted_exact(&real.tape_home, &files, "TAPE_HOME");
-    // A tape home waives only the authoring rules, only in that file, and each needs it.
+    let tape_paths: Vec<&str> = TAPE_HOME.iter().map(|(p, _, _)| *p).collect();
+    assert_sorted_exact(&tape_paths, &files, "TAPE_HOME");
+    for (p, items, _) in TAPE_HOME {
+        let mut sorted = items.to_vec();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(*items, sorted.as_slice(), "TAPE_HOME items of {p} must be sorted and duplicate-free");
+    }
+    // A tape-home item waives only the authoring rules, only inside that item, and each needs
+    // it: dropping one must add violations, all inside the item.
     for k in 0..real.tape_home.len() {
         let mut ex = real.clone();
-        let removed = ex.tape_home.remove(k);
+        let (path, item) = ex.tape_home.remove(k);
         let v = added(&files, &base, &ex);
-        assert!(!v.is_empty(), "{removed} is a tape home but authors nothing");
-        assert!(v.iter().all(|x| x.path == removed && AUTHORING_RULES.contains(&x.rule)), "{removed} tape home hides others: {v:?}");
+        assert!(!v.is_empty(), "{path}::{item} is a tape-home item but needs no exemption");
+        let (_, text) = files.iter().find(|(f, _)| f == path).unwrap();
+        let ranges: Vec<(usize, usize)> =
+            tape_items(&tokens(&lex(text))).into_iter().filter(|(n, _, _)| n == item).map(|(_, a, b)| (a, b)).collect();
+        assert!(
+            v.iter().all(|x| x.path == path && AUTHORING_RULES.contains(&x.rule) && ranges.iter().any(|&(a, b)| a < x.line && x.line <= b + 1)),
+            "{path}::{item} tape-home exemption reaches outside the item: {v:?}"
+        );
     }
     for p in IR_HOME {
         assert!(files.iter().any(|(f, _)| f == p), "{p} does not exist");
@@ -1744,6 +1889,30 @@ fn planted_violations_fire() {
     ];
     for (src, rule) in cases {
         assert!(one(APP, src).contains(rule), "{rule} did not fire on {src:?}: {:?}", one(APP, src));
+    }
+}
+
+/// The tape home is item-scoped: a new function in the pinned loader's own file that authors
+/// tape rows (mutating, returning or building a tape value), or a new impl's `build_tape`, fails
+/// the gate, while the real file passes.
+#[test]
+fn planted_tape_home_violations_fire() {
+    let path = "dsig-dark-coord/src/tape_loader.rs";
+    let real = tree().into_iter().find(|(p, _)| p == path).unwrap().1;
+    assert_eq!(one_at(path, &real).into_iter().filter(|x| AUTHORING_RULES.contains(&x.1)).count(), 0);
+    let cases: &[(&str, &str)] = &[
+        ("pub(crate) fn extra_rows(t: &mut Tape) {\n    t.rows.push(QuadRow { a: Lin::zero(), b: Lin::zero(), c: Lin::zero() });\n}", "mutates-constraint-value"),
+        ("fn forged_tape() -> Tape {\n    Tape::new(0, 0)\n}", "returns-constraint-value"),
+        ("struct Liar;\nimpl Relation for Liar {\n    fn build_tape(&self, t: &mut Tape) {\n        t.rows.clear();\n    }\n}", "mutates-constraint-value"),
+    ];
+    let base = real.lines().count();
+    for (src, rule) in cases {
+        let planted = format!("{real}\n{src}\n");
+        let v = one_at(path, &planted);
+        assert!(
+            v.iter().any(|(line, r)| r == rule && *line > base),
+            "{rule} did not fire on {src:?} appended to {path}: {v:?}"
+        );
     }
 }
 
