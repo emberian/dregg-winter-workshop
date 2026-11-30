@@ -20,11 +20,13 @@ Two facts bound it below:
 * `primalExcluded_mono`: the primal test is monotone in the dimension, so one check at the smallest
   dimension of a block of guess counts covers the block.
 
-`PrimalHybridOK` is what a certificate of blocks `(g₀, X)` and a guessing rate `gb ≤ guessBitsLo w` must
-satisfy: on the block `g₀ ≤ g < g₁`, BKZ needs `β ≥ X` at dimension `n - (g₁ - 1)`, and
-`s X + g₀ gb / 2^40 ≥ T`; the last block needs only `g₀ gb / 2^40 ≥ T`. A row establishes it with
-`primalHybridOK_of_checks`, whose block hypothesis is the `Bool` `phBlocksCheck`. `primal_hybrid_cost_ge`
-is the bound for every `g`, every sample count, every `β ≥ 50` and every candidate list.
+`PrimalHybridOK` is what a certificate of blocks `(g₀, X)` and a guessing rate `gb` with `GuessRateOK C
+w gb` (`gb ≤ guessBitsLo w`, `2 gb ≤ guessBitsLo w` under Grover) must satisfy: on the block `g₀ ≤ g <
+g₁`, BKZ needs `β ≥ X` at dimension `n - (g₁ - 1)`, and `s X + g₀ gb / 2^40 ≥ T`; the last block needs
+only `g₀ gb / 2^40 ≥ T`. A shipped row builds it with `phBlocks_cons`, one kernel evaluation per block;
+`primalHybridOK_of_checks` builds it from the single `Bool` `phBlocksCheck` instead.
+`primal_hybrid_cost_ge` is the bound for every `g`, every sample count, every `β ≥ 50` and every
+candidate list.
 -/
 
 namespace Hfhss.ConcreteSecurity

@@ -245,7 +245,7 @@ def entries : List Name := Id.run do
     cs ++ `tooth_hybrid_needs_every_block, cs ++ `tooth_primal_rejects_at_bound]
   for m in [`classical, `quantum] do
     out := out ++ [sh ++ `planes6 ++ m ++ `ph, sh ++ `planes6 ++ m ++ `ph ++ `check_fails_above,
-      sh ++ `planes6 ++ m ++ `ph ++ `first_block_attained]
+      sh ++ `planes6 ++ m ++ `ph ++ `scan0_tight, sh ++ `planes6 ++ m ++ `ph ++ `first_block_attained]
   out := out ++ [sh ++ `planes6 ++ `quantum ++ `ph ++ `rate_halved]
   return out
 
@@ -855,6 +855,9 @@ cost model aroraGeMonomials: Arora-Ge linearisation: C(n + D, D) monomials, as m
 == Shipped.planes6.classical.ph.check_fails_above
    statement: phBlocksCheck Shipped.planes6.params spikeClassical 1507 10 1099511627775 Shipped.planes6.classical.ph.blocks = false
    rests on: cost models [none]; model assumptions [none]; axioms [none]
+== Shipped.planes6.classical.ph.scan0_tight
+   statement: primalExcluded (Shipped.planes6.params.drop 7) spikeClassical.kannan 516 = false
+   rests on: cost models [none]; model assumptions [none]; axioms [none]
 == Shipped.planes6.classical.ph.first_block_attained
    parameters: n = 2553, q = 175107974924611 (2^47 <= q < 2^48), var_s = 2/3, var_e = 1/2
    proved: BKZ-516 with m = 2366 samples satisfies the primal condition
@@ -867,6 +870,9 @@ cost model aroraGeMonomials: Arora-Ge linearisation: C(n + D, D) monomials, as m
    rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds, Lattice.primalHybridCost, GuessList]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
 == Shipped.planes6.quantum.ph.check_fails_above
    statement: phBlocksCheck Shipped.planes6.params spikeQuantum 684 5 549755813887 Shipped.planes6.quantum.ph.blocks = false
+   rests on: cost models [none]; model assumptions [none]; axioms [none]
+== Shipped.planes6.quantum.ph.scan0_tight
+   statement: primalExcluded (Shipped.planes6.params.drop 7) spikeQuantum.kannan 516 = false
    rests on: cost models [none]; model assumptions [none]; axioms [none]
 == Shipped.planes6.quantum.ph.first_block_attained
    parameters: n = 2553, q = 175107974924611 (2^47 <= q < 2^48), var_s = 2/3, var_e = 1/2

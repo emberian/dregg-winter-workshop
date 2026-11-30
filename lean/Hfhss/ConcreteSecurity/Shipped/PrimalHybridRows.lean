@@ -90,6 +90,10 @@ theorem planes6.classical.ph : PrimalHybridBound planes6.params spikeClassical p
 theorem planes6.classical.ph.check_fails_above :
     phBlocksCheck planes6.params spikeClassical 1507 10 (1099511627775) planes6.classical.ph.blocks = false := by decide +kernel
 
+/-- The primal test does not exclude BKZ-`516` at dimension `n - 7`: the scan of the first block stops where it must. -/
+theorem planes6.classical.ph.scan0_tight :
+    primalExcluded (planes6.params.drop 7) spikeClassical.kannan 516 = false := by decide +kernel
+
 /-- The first block's bound is attained: at dimension `n - 7`, BKZ-`516` with `m = 2366` samples satisfies the primal condition. -/
 theorem planes6.classical.ph.first_block_attained :
     PrimalAttainedAt (planes6.params.drop 7) spikeClassical 2366 516 :=
@@ -215,6 +219,10 @@ theorem planes6.quantum.ph : PrimalHybridBound planes6.params spikeQuantum plane
 /-- One notch above, the block checker rejects the same certificate (block `g₀ = 0` falls short); it evaluates only up to that block. -/
 theorem planes6.quantum.ph.check_fails_above :
     phBlocksCheck planes6.params spikeQuantum 684 5 (549755813887) planes6.quantum.ph.blocks = false := by decide +kernel
+
+/-- The primal test does not exclude BKZ-`516` at dimension `n - 7`: the scan of the first block stops where it must. -/
+theorem planes6.quantum.ph.scan0_tight :
+    primalExcluded (planes6.params.drop 7) spikeQuantum.kannan 516 = false := by decide +kernel
 
 /-- The first block's bound is attained: at dimension `n - 7`, BKZ-`516` with `m = 2366` samples satisfies the primal condition. -/
 theorem planes6.quantum.ph.first_block_attained :

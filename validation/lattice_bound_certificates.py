@@ -626,6 +626,10 @@ def emit_primal_hybrid_row(name, q, n, view, out, summary):
         Pd = Params(P.n - (g1 - 1), P.q, P.ss, P.se)
         m = witness_m(Pd, C.kannan, X)
         assert m is not None, f"{name} {tag}: no sample count attains beta = {X} at n = {Pd.n}"
+        out.append(f"\n/-- The primal test does not exclude BKZ-`{X}` at dimension `n - {g1 - 1}`: the scan of the first "
+                   f"block stops where it must. -/")
+        out.append(f"theorem {pre}.scan0_tight :\n    primalExcluded ({name}.params.drop {g1 - 1}) {cname}.kannan {X} = false "
+                   f":= by decide +kernel")
         out.append(f"\n/-- The first block's bound is attained: at dimension `n - {g1 - 1}`, BKZ-`{X}` with `m = {m}` "
                    f"samples satisfies the primal condition. -/")
         out.append(f"theorem {pre}.first_block_attained :\n    PrimalAttainedAt ({name}.params.drop {g1 - 1}) {cname} {m} {X} :=\n"
