@@ -62,17 +62,32 @@ What `lean/PanZk/HolMeta` proves about the OpenTheory checker in
   Occurrences inside the derivation or inside recorded axioms are not
   checked; they do not affect the truth of the conclusion.
 
-## Type definitions (open)
+## Type definitions
 
-- `checkText_tdModel` still assumes each type definition's predicate is
-  inhabited at every instance (`TdefInh`). The article proves it, by the
-  theorem it gives `defineTypeOp`, but the recorded `DefTag.tdef` drops the
-  witness. Carrying it needs the witness's derivation from the definitions
-  made before this one; definitions after it may depend on it, so the
-  invariant needs a creation order on definitions (an index in the tag),
-  kept through every rule that merges definition lists, and the semantic
-  proof is an induction on that order. Not started.
-- The linker refuses exports that record a type definition.
+- `DefTag.tdef` carries the existence theorem `defineTypeOp` was given: the
+  witness and that theorem's axioms and definitions. `DefOk` (an inductive
+  predicate) requires `pred wit` derivable from them, and `defineTypeOp`
+  establishes it from the checker's run.
+- `ThmOk.cover`: those nested axioms are among the theorem's own.
+- `checkText_tdModel_axs` (TypeDefInh): every export holds in the model of
+  definitions whenever its recorded axioms do; no inhabitedness is
+  assumed. If an article assumes its existence theorem as an axiom, the
+  hypothesis contains it.
+- No vendored article uses `defineTypeOp`; the exported HOL4 articles that
+  do (fcp and others) check, but nothing kernel-checked runs this path on a
+  real article.
+- The linker still refuses exports that record a type definition.
+
+## DNE underivability (not started)
+
+Frames cannot refute DNE: deductAntisym's soundness forces boolean
+extensionality, which makes truth two-valued. A tooth needs booleans in a
+Heyting algebra (the 3-element chain), types as Omega-valued equivalence
+relations with function equality an infinite meet, a logical-relations
+lemma that every denotation respects equality, and soundness of every
+rule, including type instantiation and substitution, proved again for that
+semantics. Then `p := middle` refutes `~~p |- p`. The cost is comparable
+to the standard semantics and its soundness, Sem through Deriv.
 
 ## Completeness
 

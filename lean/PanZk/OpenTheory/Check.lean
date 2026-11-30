@@ -544,6 +544,9 @@ def defEq : DefTag → DefTag → Bool
       n == n' && a == a' && r == r' && vs == vs' && p.id == p'.id
   | _, _ => false
 
+/-- The union of two definition lists. Tags `defEq` identifies are kept
+once, the first copy: two copies of a type definition may differ in the
+existence theorem they carry, and either one is a valid record. -/
 def mergeDefs (a b : List DefTag) : List DefTag :=
   (a ++ b).foldl (fun acc d => if acc.any (defEq d) then acc else acc ++ [d]) []
 
