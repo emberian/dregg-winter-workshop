@@ -41,7 +41,7 @@ macro_rules! kat_tests_heavy {
 }
 
 kat_tests!("piop.txt": dfa_routing, umem_rw, kripke_box, kripke_mu, detvpa_json, treeaut_bool, keccak_calls);
-kat_tests!("certs.txt": datalog_path, datalog_rbac, strat_guard, policy_tool, farkas_r8_v3, nfa_absence_kth20, nfa_absence_akia, tropical_dual_e16_v8, aws_access_key);
+kat_tests!("certs.txt": datalog_path, datalog_rbac, strat_guard, policy_tool, farkas_r8_v3, nfa_absence_kth20, nfa_absence_akia, tropical_dual_e16_v8, aws_access_key, horn_cfg_brackets, horn_ctl, horn_ctl_gfp_tooth, horn_ctl_nu, horn_egraph_ring);
 kat_tests!("zkstripe.txt": zkstripe_json, zkstripe_policy, zkstripe_exfil);
 kat_tests!("agg.txt": guardrail_genesis, guardrail_turn);
 kat_tests_heavy!("agg.txt": wots_merkle_wiring, wots_merkle_wiring_tooth_no_root_bit, wots_merkle_wiring_tooth_no_sponge_copy, wots_merkle_wiring_tooth_no_digest_copy, wots_merkle_wiring_tooth_no_sponge_xor, wots_merkle_wiring_tooth_no_block_bool);
