@@ -284,8 +284,10 @@ impl Party {
         let xn = dec_u64(&self.net.exchange(vec![(pv, enc_u64(&send))], &[nx], Traffic::Online).pop().unwrap());
         assert_eq!(xn.len(), t * k, "rss_matmul: forwarded share has the wrong length");
         let bad_copy = self.fire("rss_weight_copy");
+        // `rss_weight_copy_product`: the wrong copy in the product only; the check then uses the dealt one.
+        let bad_product = self.fire("rss_weight_copy_product");
         let tampered: (Vec<u64>, Vec<u64>);
-        let (ws, ss): (&[u64], &[u64]) = if bad_copy {
+        let (ws, ss): (&[u64], &[u64]) = if bad_copy || bad_product {
             let (mut wt, mut st) = (w.w.clone(), w.s.clone());
             wt[0] = fp61_add(wt[0], TAMPER_DELTA);
             st[0] = fp61_add(st[0], TAMPER_DELTA);
@@ -347,6 +349,9 @@ impl<'w> RssBatch<'w> {
             p.flush();
             return VerifyReport { checked: 0, curious_delta: None };
         }
+        // The inner product must be a sacrificed Beaver product: the env-selected PCG triples are insecure against a
+        // malicious evaluator (`Party::pcg_triples`).
+        assert!(!(p.dealer_free && p.pcg_triples), "secret-weight check: BONSAI3P_PCG_TRIPLES selects insecure PCG triples; refusing");
         let c = p.call;
         p.call += 1;
         let me = p.id;
@@ -374,6 +379,10 @@ impl<'w> RssBatch<'w> {
             wr.v.extend(w_r);
             zsum.v[0] = fp61_add(zsum.v[0], bilin(s, &it.z.v, r, t, n));
             zsum.m[0] = fp61_add(zsum.m[0], bilin(s, &it.z.m, r, t, n));
+        }
+        if p.fire("rss_check_wr") {
+            // A deviation inside the check only (the product is honest): a shifted value share of `W^T r`.
+            wr.v[0] = fp61_add(wr.v[0], TAMPER_DELTA);
         }
         // One Beaver inner product `u . wr` with dealer 0 (both inputs handed to custodians 1, 2 first).
         const D: usize = 0;
