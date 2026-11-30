@@ -20,55 +20,65 @@
    "h": 2048,
    "weights": "public",
    "mixer": "router",
-   "block_ms": 12632.824810666665,
+   "block_ms": 8459.617310666667,
    "sequential_products": 16,
    "client_refreshes": 7,
-   "elementwise_share": 0.994507577544487,
-   "total_s": 104.25459848533332
+   "elementwise_share": 0.9917981147233245,
+   "total_s": 70.86893848533333,
+   "prefill_s_per_token": 0.13841589547916666,
+   "decode_s_per_token": 70.86893848533333
   },
   {
    "d": 1024,
    "h": 2048,
    "weights": "public",
    "mixer": "dense",
-   "block_ms": 8354.784810666666,
+   "block_ms": 8354.784810666664,
    "sequential_products": 8,
    "client_refreshes": 3,
-   "elementwise_share": 0.992159605285939,
-   "total_s": 68.20627848533333
+   "elementwise_share": 0.9921596052859393,
+   "total_s": 68.20627848533331,
+   "prefill_s_per_token": 0.13321538766666663,
+   "decode_s_per_token": 68.20627848533331
   },
   {
    "d": 1024,
    "h": 2048,
    "weights": "secret",
    "mixer": "router",
-   "block_ms": 13002.324810666665,
+   "block_ms": 8829.117310666667,
    "sequential_products": 40,
    "client_refreshes": 19,
-   "elementwise_share": 0.9662456662898761,
-   "total_s": 112.68259848533332
+   "elementwise_share": 0.9502912018015165,
+   "total_s": 79.29693848533333,
+   "prefill_s_per_token": 0.15487683297916666,
+   "decode_s_per_token": 79.29693848533333
   },
   {
    "d": 1024,
    "h": 2048,
    "weights": "secret",
    "mixer": "dense",
-   "block_ms": 8748.704810666664,
+   "block_ms": 8748.704810666666,
    "sequential_products": 32,
    "client_refreshes": 15,
-   "elementwise_share": 0.9474865342231548,
-   "total_s": 76.82963848533332
+   "elementwise_share": 0.9474865342231545,
+   "total_s": 76.82963848533333,
+   "prefill_s_per_token": 0.15005788766666667,
+   "decode_s_per_token": 76.82963848533333
   },
   {
    "d": 2048,
    "h": 4096,
    "weights": "public",
    "mixer": "router",
-   "block_ms": 25244.76962133333,
+   "block_ms": 16983.52212133333,
    "sequential_products": 16,
    "client_refreshes": 7,
-   "elementwise_share": 0.9901995690574947,
-   "total_s": 208.34215697066662
+   "elementwise_share": 0.9854323726512207,
+   "total_s": 142.25217697066665,
+   "prefill_s_per_token": 0.2778362831458333,
+   "decode_s_per_token": 142.25217697066665
   },
   {
    "d": 2048,
@@ -79,18 +89,22 @@
    "sequential_products": 8,
    "client_refreshes": 3,
    "elementwise_share": 0.9857505866124212,
-   "total_s": 137.28167697066667
+   "total_s": 137.28167697066667,
+   "prefill_s_per_token": 0.26812827533333333,
+   "decode_s_per_token": 137.28167697066667
   },
   {
    "d": 2048,
    "h": 4096,
    "weights": "secret",
    "mixer": "router",
-   "block_ms": 26064.10962133333,
+   "block_ms": 17802.86212133333,
    "sequential_products": 40,
    "client_refreshes": 19,
-   "elementwise_share": 0.9590720866037102,
-   "total_s": 225.84087697066664
+   "elementwise_share": 0.9400798807482176,
+   "total_s": 159.75089697066664,
+   "prefill_s_per_token": 0.3120134706458333,
+   "decode_s_per_token": 159.75089697066664
   },
   {
    "d": 2048,
@@ -101,7 +115,9 @@
    "sequential_products": 32,
    "client_refreshes": 15,
    "elementwise_share": 0.9358651127612689,
-   "total_s": 155.39751697066666
+   "total_s": 155.39751697066666,
+   "prefill_s_per_token": 0.3035107753333333,
+   "decode_s_per_token": 155.39751697066666
   }
  ],
  "hoisted_conversions": true

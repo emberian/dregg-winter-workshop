@@ -9,8 +9,11 @@ FHE-shaped block: no normalisation, no softmax, no SiLU. A block is
                                                     router: M(z) = sum_e (z r_e)^2 (z U_e) V_e (2 products)
 
 `a`, `b` are learned scalars (public constants under FHE). The router's expert width is 1.5x the dense
-hidden width so both mixers have the same parameters and the same matmul FLOPs (dense: 3 d h, router:
-2 d (1.5 h) + d E).
+hidden width, so the two mixers have the same matmul parameters and FLOPs except the router's d E gate
+projection (dense: 3 d h, router: 2 d (1.5 h) + d E).
+
+`flat8_norm` adds an RMSNorm before each mixer of flat8. It is not an FHE candidate: it shows whether the
+norm-free block is being trained badly rather than being a worse architecture.
 
 Looped arms apply a core of `--core` blocks `--loops` times. With input injection each pass reads
 z + c * (e(x) W_in) (c learned, W_in learned); without it the core just iterates on z.
@@ -52,8 +55,10 @@ class DelayConv(nn.Module):
 
 
 class PolyBlock(nn.Module):
-    def __init__(self, d, h, mixer, experts):
+    def __init__(self, d, h, mixer, experts, norm=False):
         super().__init__()
+        self.n1 = nn.RMSNorm(d) if norm else nn.Identity()
+        self.n2 = nn.RMSNorm(d) if norm else nn.Identity()
         self.conv = DelayConv(d)
         self.P = nn.Linear(d, d, bias=False)
         self.mixer = mixer
@@ -78,13 +83,14 @@ class PolyBlock(nn.Module):
         return 1 if self.mixer == "dense" else 2
 
     def forward(self, z):
-        z = z + self.a * self.P(self.conv(z))
+        z = z + self.a * self.P(self.conv(self.n1(z)))
+        x = self.n2(z)
         if self.mixer == "dense":
-            m = self.W3(self.W1(z) * self.W2(z))
+            m = self.W3(self.W1(x) * self.W2(x))
         else:
-            g = self.R(z).pow(2)  # B T E
-            u = self.U(z).view(*z.shape[:2], self.E, self.de) * g.unsqueeze(-1)
-            m = self.V(u.reshape(*z.shape[:2], -1))
+            g = self.R(x).pow(2)  # B T E
+            u = self.U(x).view(*x.shape[:2], self.E, self.de) * g.unsqueeze(-1)
+            m = self.V(u.reshape(*x.shape[:2], -1))
         return z + self.b * m
 
 
@@ -109,7 +115,7 @@ class RefBlock(nn.Module):
 
 
 class Model(nn.Module):
-    def __init__(self, arm, d, h, core, loops, inject, mixer, experts, heads=6):
+    def __init__(self, arm, d, h, core, loops, inject, mixer, experts, heads=4, norm=False):
         super().__init__()
         self.emb = nn.Embedding(256, d)
         nn.init.normal_(self.emb.weight, 0, 1.0)
@@ -118,12 +124,13 @@ class Model(nn.Module):
             self.blocks = nn.ModuleList(RefBlock(d, h, heads) for _ in range(core))
             self.final = nn.RMSNorm(d)
         else:
-            self.blocks = nn.ModuleList(PolyBlock(d, h, mixer, experts) for _ in range(core))
+            self.blocks = nn.ModuleList(PolyBlock(d, h, mixer, experts, norm) for _ in range(core))
             self.final = nn.Identity()
         if inject:
             self.Win = nn.Linear(d, d, bias=False)
             self.c = nn.Parameter(torch.tensor(1.0))
         self.head = nn.Linear(d, 256, bias=False)
+        nn.init.zeros_(self.head.weight)  # every arm starts at exactly 8 bits per byte
         self.arm = arm
 
     def depth(self):
@@ -144,14 +151,17 @@ class Model(nn.Module):
 
 
 ARMS = {
-    # name: (core blocks, loops, inject, mixer)
-    "clen": (2, 4, True, "router"),
-    "loop_noinj": (2, 4, False, "router"),
-    "loop_dense": (2, 4, True, "dense"),
-    "flat8": (8, 1, False, "router"),
-    "flat2": (2, 1, False, "router"),
-    "flat8_dense": (8, 1, False, "dense"),
-    "ref": (8, 1, False, None),
+    # name: (core blocks, loops, inject, mixer, norm)
+    "clen": (2, 4, True, "router", False),
+    "loop_noinj": (2, 4, False, "router", False),
+    "loop_dense": (2, 4, True, "dense", False),
+    "loop4x2": (4, 2, True, "router", False),
+    "loop1x8": (1, 8, True, "router", False),
+    "flat8": (8, 1, False, "router", False),
+    "flat2": (2, 1, False, "router", False),
+    "flat8_dense": (8, 1, False, "dense", False),
+    "flat8_norm": (8, 1, False, "router", True),
+    "ref": (8, 1, False, None, True),
 }
 
 
@@ -164,9 +174,9 @@ def batches(data, B, T, gen):
 
 
 @torch.no_grad()
-def evaluate(model, data, T, max_windows):
+def evaluate(model, data, T, max_windows, per_window=None):
     """bits per byte over disjoint windows, each scored on its second half (positions T/2..T-1) so every
-    scored byte sees at least T/2 bytes of context."""
+    scored byte sees at least T/2 bytes of context. Appends each window's mean bpb to per_window if given."""
     model.eval()
     n = min((len(data) - 1) // T, max_windows)
     tot, cnt, worst = 0.0, 0, 0.0
@@ -182,6 +192,8 @@ def evaluate(model, data, T, max_windows):
         tot += l.sum().item()
         cnt += l.numel()
         worst = max(worst, l.mean(1).max().item())
+        if per_window is not None:
+            per_window.extend((l.mean(1) / math.log(2)).tolist())
     model.train()
     return tot / cnt / math.log(2), worst / math.log(2)
 
@@ -190,11 +202,11 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--arm", required=True, choices=sorted(ARMS))
     ap.add_argument("--data", default=".")
-    ap.add_argument("--d", type=int, default=192)
-    ap.add_argument("--h", type=int, default=384)
+    ap.add_argument("--d", type=int, default=128)
+    ap.add_argument("--h", type=int, default=256)
     ap.add_argument("--experts", type=int, default=8)
     ap.add_argument("--T", type=int, default=256)
-    ap.add_argument("--B", type=int, default=32)
+    ap.add_argument("--B", type=int, default=16)
     ap.add_argument("--steps", type=int, default=800)
     ap.add_argument("--lr", type=float, default=3e-3)
     ap.add_argument("--warmup", type=int, default=50)
@@ -202,23 +214,34 @@ def main():
     ap.add_argument("--threads", type=int, default=6)
     ap.add_argument("--eval-every", type=int, default=100)
     ap.add_argument("--eval-windows", type=int, default=512)
-    ap.add_argument("--split", default="val", choices=["val", "test"])
+    ap.add_argument("--final-test", action="store_true",
+                    help="after training, score every test window once (the read that is reported)")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
     torch.set_num_threads(args.threads)
     torch.manual_seed(args.seed)
-    core, loops, inject, mixer = ARMS[args.arm]
-    load = lambda s: torch.from_numpy(np.fromfile(os.path.join(args.data, f"wt103_{s}.bin"), dtype=np.uint8).astype(np.int64))
-    train, val = load("train"), load(args.split)
+    core, loops, inject, mixer, norm = ARMS[args.arm]
+    sizes = {"train": 80_000_000, "val": 1_144_248, "test": 1_287_656}  # bytes written by the data prep
+
+    def load(s):
+        a = np.fromfile(os.path.join(args.data, f"wt103_{s}.bin"), dtype=np.uint8)
+        if len(a) != sizes[s]:
+            raise SystemExit(f"wt103_{s}.bin has {len(a)} bytes, expected {sizes[s]}")
+        return torch.from_numpy(a.astype(np.int64))
+    train, val, test = load("train"), load("val"), load("test")
     h = args.h
     if args.arm == "ref":
         # match the poly router block's parameters: attention 4 d^2 + SwiGLU 3 d h_ref
         poly = sum(p.numel() for p in PolyBlock(args.d, args.h, "router", args.experts).parameters())
         h = round((poly - 4 * args.d * args.d) / (3 * args.d))
-    model = Model(args.arm, args.d, h, core, loops, inject, mixer, args.experts)
+    model = Model(args.arm, args.d, h, core, loops, inject, mixer, args.experts, norm=norm)
     params = sum(p.numel() for p in model.parameters())
     body = sum(p.numel() for n, p in model.named_parameters() if not n.startswith(("emb", "head")))
-    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.1, betas=(0.9, 0.95))
+    # weight decay on matrices only: decaying the residual and injection gates would pull blocks to identity
+    decay = [p for p in model.parameters() if p.dim() >= 2]
+    no_decay = [p for p in model.parameters() if p.dim() < 2]
+    opt = torch.optim.AdamW([{"params": decay, "weight_decay": 0.1}, {"params": no_decay, "weight_decay": 0.0}],
+                            lr=args.lr, betas=(0.9, 0.95))
     sched = lambda s: min(1.0, (s + 1) / args.warmup) * 0.5 * (1 + math.cos(math.pi * min(1.0, s / args.steps)))
     gen = torch.Generator().manual_seed(1000 + args.seed)
     it = batches(train, args.B, args.T, gen)
@@ -248,9 +271,16 @@ def main():
                                  "train_bpb": loss.item() / math.log(2), "val_bpb": bpb, "worst_window_bpb": worst,
                                  "seconds": time.time() - t0})
             print(json.dumps(rec["curve"][-1]), flush=True)
-    rec["final_val_bpb"] = rec["curve"][-1]["val_bpb"] if rec["curve"] else float("nan")
+    rec["final_val_bpb"] = rec["curve"][-1]["val_bpb"] if rec["curve"] else None
+    if args.final_test:
+        windows = []
+        rec["test_bpb"], rec["test_worst_window_bpb"] = evaluate(model, test, args.T, 10**9, windows)
+        rec["test_window_bpb"] = windows
     rec["seconds"] = time.time() - t0
-    json.dump(rec, open(args.out, "w"), indent=1)
+    finite = lambda v: None if isinstance(v, float) and not math.isfinite(v) else v
+    clean = lambda o: {k: clean(v) for k, v in o.items()} if isinstance(o, dict) else \
+        [clean(v) for v in o] if isinstance(o, list) else finite(o)
+    json.dump(clean(rec), open(args.out, "w"), indent=1, allow_nan=False)
 
 
 if __name__ == "__main__":
