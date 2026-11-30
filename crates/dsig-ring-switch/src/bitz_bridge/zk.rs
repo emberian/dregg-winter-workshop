@@ -17,7 +17,7 @@
 //!    last-layer `R` values.
 //! 5. Ring switching for each table claim, as in `zk_bitpcs`:
 //!    - the 64 lanes are sent and checked against the claim (`zk_bitpcs::check_lanes`);
-//!    - each table's linear query (`zk_bitpcs::ring_query_at`) is placed at its region.
+//!    - each table's linear query (`zk_bitpcs::ring_query_weight`) is placed at its region.
 //! 6. Every mask value the protocol revealed is a sparse linear query on the bank: the GKR
 //!    sumcheck masks, the layer triples, `R_a(r_0, r_1)`, `R_c(r_0, r_1)` and the leaf mask. These
 //!    are combined with powers of a challenge `gamma`, drawn after all their values are bound,
@@ -25,8 +25,11 @@
 //!
 //! One opening of the shared oracle replaces three. That is what makes the proof smaller than
 //! the WHIR route's at log_n 16 and above in `crate::bitz_zk` §6. Combining the bank queries
-//! first keeps the opening to three dense weight tables, so prover memory and verifier time do
-//! not grow with the number of mask values.
+//! first keeps the opening to three queries, so prover memory and verifier time do not grow with
+//! the number of mask values. The verifier keeps them structured
+//! (`zk_pcs::verify_structured`): the bank query as its nonzero entries and the two ring-switch
+//! weights as `(region, z_hi, alpha)`, evaluated at the folding point without a table of the
+//! oracle's size. The prover still builds the three tables.
 //!
 //! # Zero knowledge
 //!
@@ -69,9 +72,9 @@
 //! `ring_switch_certifies_the_limb_zero_table`.
 
 use dsig_binfield::poly::mle_eval_bits;
-use dsig_binfield::zk_bitpcs::{LANE_VARS, blinding_spans, check_lanes, lanes, ring_query_at};
+use dsig_binfield::zk_bitpcs::{LANE_VARS, blinding_spans, check_lanes, lanes, ring_query_weight};
 use dsig_binfield::zk_masks::{MaskBank, MaskLayout, SparseQuery, sumcheck_queries};
-use dsig_binfield::zk_pcs::{self, LinearQuery, ZkCommitment, ZkPcsParams, ZkPcsProof};
+use dsig_binfield::zk_pcs::{self, Query, Weight, ZkCommitment, ZkPcsParams, ZkPcsProof};
 use dsig_binfield::zk_sumcheck::Char2Mask;
 use dsig_binfield::pcs::BinPcsError;
 use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, GF2_64};
@@ -227,7 +230,7 @@ fn opening_queries(
     data_lanes: &[BinExt; 64],
     mask_lanes: &[BinExt; 64],
     t: &mut BinTranscript,
-) -> Result<Vec<LinearQuery>, ZkBitzError> {
+) -> Result<Vec<Query<'static>>, ZkBitzError> {
     let (z_d, v_d) = &leaf.data;
     let (z_m, v_m) = &leaf.mask;
     if !blinding_spans(z_d) || !blinding_spans(z_m) {
@@ -236,31 +239,27 @@ fn opening_queries(
     if !check_lanes(&z_d[..LANE_VARS], data_lanes, *v_d) || !check_lanes(&z_m[..LANE_VARS], mask_lanes, *v_m) {
         return Err(ZkBitzError::Lanes);
     }
-    let size = layout.size();
     let mut out = Vec::with_capacity(3);
     let values: Vec<BinExt> = bank.iter().map(|q| q.value).collect();
     t.absorb_ext(b"bitz-zk/bank-values", &values);
     let gamma = t.challenge_ext();
-    let (mut w, mut value, mut pow) = (vec![BinExt::ZERO; size], BinExt::ZERO, BinExt::ONE);
+    let (mut terms, mut value, mut pow) = (Vec::new(), BinExt::ZERO, BinExt::ONE);
     for q in bank {
         for &(slot, c) in &q.terms {
             if slot >= layout.bank_len {
                 return Err(ZkBitzError::Shape);
             }
-            w[layout.bank_at + slot] += pow * c;
+            terms.push((layout.bank_at + slot, pow * c));
         }
         value += pow * q.value;
         pow *= gamma;
     }
-    out.push((w, value));
+    out.push((Weight::sparse(terms), value));
     for ((z, lanes_), (at, len)) in [(z_d, data_lanes), (z_m, mask_lanes)].into_iter().zip([(0, layout.data_len), (layout.data_len, layout.mask_len)]) {
-        let (rw, sigma) = ring_query_at(z, lanes_, t);
-        if rw.len() != len {
+        if z.len() < LANE_VARS || 1usize << (z.len() - LANE_VARS) != len {
             return Err(ZkBitzError::Shape);
         }
-        let mut w = vec![BinExt::ZERO; size];
-        w[at..at + len].copy_from_slice(&rw);
-        out.push((w, sigma));
+        out.push(ring_query_weight(z, lanes_, at, t));
     }
     Ok(out)
 }
@@ -335,7 +334,7 @@ struct Cheat<'a> {
 }
 
 /// The committed message and the opening's queries, when `Cheat::keep_message` is set.
-type Opened = Option<(Vec<BinExt>, Vec<LinearQuery>)>;
+type Opened = Option<(Vec<BinExt>, Vec<Query<'static>>)>;
 
 /// The prover on the random choices `rand`, with the deviations of `cheat`.
 fn prove_inner(
@@ -433,7 +432,7 @@ fn prove_inner(
     let sparse = bank_queries(&layout, &hat_q, &corr_q, &claims);
     debug_assert!(cheat.other_masks.is_some() || cheat.adapt_leaf.is_some() || sparse.iter().all(|q| bank.evaluate(q) == q.value));
     let queries = opening_queries(&layout, &sparse, &claims, &data_lanes, &mask_lanes, &mut t)?;
-    let opening = zk_pcs::open(state, &queries, &mut t)?;
+    let opening = zk_pcs::open_structured(state, &queries, &mut t)?;
     let opened = kept.map(|m| (m, queries));
     let proof = ZkBitzProof {
         hat: round.hat,
@@ -479,7 +478,7 @@ pub fn verify_opening_zk(params: &BitzParams, r_p: &[Ext5], v_p: Ext5, proof: &Z
     let claims = zk_leaf::verify_leaf(params, &public, &hat_claim, &corr_claim, &proof.leaf, &mut t)?;
     let sparse = bank_queries(&layout, &hat_q, &corr_q, &claims);
     let queries = opening_queries(&layout, &sparse, &claims, &proof.data_lanes, &proof.mask_lanes, &mut t)?;
-    zk_pcs::verify(&layout.pcs, &proof.commitment, &queries, &proof.opening, &mut t)?;
+    zk_pcs::verify_structured(&layout.pcs, &proof.commitment, &queries, &proof.opening, &mut t)?;
     Ok(())
 }
 
@@ -695,6 +694,7 @@ mod tests {
     #[test]
     fn ring_switch_certifies_the_limb_zero_table() {
         use dsig_binfield::poly::eq_table;
+        use dsig_binfield::zk_bitpcs::ring_query_at;
         let n = 18;
         let pcs = ZkPcsParams::qrom_128(n - LANE_VARS).unwrap();
         let mut rng = XofRng::from_seed([13; 32]);
@@ -1004,6 +1004,7 @@ mod tests {
         assert_ne!(msg, msg2);
         assert_eq!(q, q2);
         for (w, value) in &q {
+            let w = w.to_dense(msg.len().trailing_zeros() as usize);
             let ip = |m: &[BinExt]| w.iter().zip(m).fold(BinExt::ZERO, |a, (&x, &y)| a + x * y);
             assert_eq!((ip(&msg), ip(&msg2)), (*value, *value));
         }

@@ -29,7 +29,18 @@
 //! from [`BinPcsParams`] for `v`, and the queries are distinct fibers), plus `J / |K|` for the
 //! batching and about `2^d0 / |K|` for the correlated agreement of the `alpha`-line with the mask
 //! \[Dia25, Thm. 4.2\]. The verifier accepts only the canonical [`ZkPcsParams::qrom_128`]
-//! parameters, and binds every query's weight (its nonzero entries) and value before `beta`.
+//! parameters, and binds every query's weight and value before `beta`: a table by its nonzero
+//! entries, a structured weight ([`Weight`]) by its description.
+//!
+//! # Structured weights
+//!
+//! The verifier needs the batched weight only folded at the BaseFold challenges, on the last
+//! `FINAL_VARS` variables. [`verify`] folds the tables; [`verify_structured`] takes
+//! [`Weight::Sparse`] (cost per nonzero entry) and [`Weight::Ring`], the ring-switch weight
+//! `phi_alpha(eq(z_hi, y))` of a region, evaluated through the rank-one tensor of
+//! `crate::pcs::ring_tensor` in `O(k)` steps of 320 products, as `crate::pcs::verify` does for its
+//! ring switch. A sparse weight binds the same bytes as its table, so [`open`]/[`verify`] proofs
+//! are unchanged.
 //!
 //! # Zero knowledge
 //!
@@ -50,8 +61,8 @@ use dsig_field::keccak::Digest;
 use crate::ext::BinExt;
 use crate::gf64::GF2_64;
 use crate::merkle::{MerkleTree, hash_leaf_ext, root_from_opening};
-use crate::pcs::{BinPcsError, BinPcsParams, FINAL_VARS};
-use crate::poly::fold;
+use crate::pcs::{BinPcsError, BinPcsParams, FINAL_VARS, PhiLut, powers_alpha, ring_tensor};
+use crate::poly::{eq_at_index, eq_table, fold};
 use crate::transcript::BinTranscript;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -277,36 +288,165 @@ impl ZkPcsProof {
 /// A linear query `<M, weights> = value`.
 pub type LinearQuery = (Vec<BinExt>, BinExt);
 
-fn bind_statement(params: &ZkPcsParams, commitment: &ZkCommitment, queries: &[LinearQuery], t: &mut BinTranscript) -> Result<(), BinPcsError> {
-    if queries.is_empty() || queries.iter().any(|(w, _)| w.len() != 1 << params.vars) {
+/// A query weight `T : {0, 1}^l -> K`, given by every entry or by its structure. The verifier
+/// needs only `T~` at the folding point (with the last few variables on the hypercube); the
+/// structured forms give that without the table.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Weight<'a> {
+    /// Every entry, `2^l` of them.
+    Dense(std::borrow::Cow<'a, [BinExt]>),
+    /// The nonzero entries `(index, value)`, indices increasing ([`Weight::sparse`]).
+    Sparse(Vec<(usize, BinExt)>),
+    /// The ring-switch weight of the `2^k`-symbol region at `at` (`k = z_hi.len()`, `at` a
+    /// multiple of `2^k`): `T(at + y) = phi_alpha(eq(z_hi, y))` for `y < 2^k`, where
+    /// `phi_alpha(sum_k c_k gamma_k) = sum_k c_k alpha^k`; `0` outside the region.
+    Ring { at: usize, z_hi: Vec<BinExt>, alpha: BinExt },
+}
+
+/// A linear query `<M, T> = value` with a structured weight.
+pub type Query<'a> = (Weight<'a>, BinExt);
+
+impl Weight<'_> {
+    /// The sparse weight with these terms: equal indices add, zero entries are dropped.
+    pub fn sparse(terms: impl IntoIterator<Item = (usize, BinExt)>) -> Weight<'static> {
+        let mut map = std::collections::BTreeMap::new();
+        for (i, c) in terms {
+            *map.entry(i).or_insert(BinExt::ZERO) += c;
+        }
+        Weight::Sparse(map.into_iter().filter(|&(_, c)| c != BinExt::ZERO).collect())
+    }
+
+    fn valid(&self, l: usize) -> bool {
+        match self {
+            Weight::Dense(w) => w.len() == 1 << l,
+            Weight::Sparse(t) => t.windows(2).all(|p| p[0].0 < p[1].0) && t.iter().all(|&(i, c)| i < 1 << l && c != BinExt::ZERO),
+            Weight::Ring { at, z_hi, .. } => {
+                let k = z_hi.len();
+                k <= l && at % (1 << k) == 0 && at + (1 << k) <= 1 << l
+            }
+        }
+    }
+
+    /// Every entry.
+    pub fn to_dense(&self, l: usize) -> Vec<BinExt> {
+        match self {
+            Weight::Dense(w) => w.to_vec(),
+            Weight::Sparse(t) => {
+                let mut w = vec![BinExt::ZERO; 1 << l];
+                t.iter().for_each(|&(i, c)| w[i] = c);
+                w
+            }
+            Weight::Ring { at, z_hi, alpha } => {
+                let phi = PhiLut::new(&powers_alpha(*alpha));
+                let mut w = vec![BinExt::ZERO; 1 << l];
+                for (slot, e) in w[*at..*at + (1 << z_hi.len())].iter_mut().zip(eq_table(z_hi)) {
+                    *slot = phi.apply(e);
+                }
+                w
+            }
+        }
+    }
+
+    /// Dense and sparse weights are bound by their nonzero entries `(index, value)` (the same bytes
+    /// for the same table); a ring weight by `(at, z_hi, alpha)`, which determine it.
+    fn bind(&self, t: &mut BinTranscript) {
+        let mut bytes = Vec::new();
+        let mut entry = |i: usize, x: BinExt| {
+            bytes.extend_from_slice(&(i as u64).to_le_bytes());
+            bytes.extend_from_slice(&x.to_bytes());
+        };
+        match self {
+            Weight::Dense(w) => w.iter().enumerate().filter(|(_, x)| **x != BinExt::ZERO).for_each(|(i, &x)| entry(i, x)),
+            Weight::Sparse(terms) => terms.iter().for_each(|&(i, x)| entry(i, x)),
+            Weight::Ring { at, z_hi, alpha } => {
+                bytes.extend_from_slice(&(*at as u64).to_le_bytes());
+                bytes.extend_from_slice(&(z_hi.len() as u64).to_le_bytes());
+                z_hi.iter().chain([alpha]).for_each(|x| bytes.extend_from_slice(&x.to_bytes()));
+                t.absorb(b"zkpcs/weight-ring", &bytes);
+                return;
+            }
+        }
+        t.absorb(b"zkpcs/weight", &bytes);
+    }
+
+    /// `T~(r, x)` for every `x` in `{0, 1}^(l - r.len())`, little-endian: the table folded at `r`.
+    fn folded(&self, r: &[BinExt], l: usize) -> Vec<BinExt> {
+        let m = r.len();
+        assert!(m <= l);
+        match self {
+            Weight::Dense(w) => r.iter().fold(w.to_vec(), |cur, &ri| fold(&cur, ri)),
+            Weight::Sparse(terms) => {
+                let mut out = vec![BinExt::ZERO; 1 << (l - m)];
+                for &(i, c) in terms {
+                    out[i >> m] += c * eq_at_index(r, i & ((1 << m) - 1));
+                }
+                out
+            }
+            Weight::Ring { at, z_hi, alpha } => {
+                let (k, sel) = (z_hi.len(), at >> z_hi.len());
+                let pows = powers_alpha(*alpha);
+                let mut out = vec![BinExt::ZERO; 1 << (l - m)];
+                if k <= m {
+                    // The region's variables are all folded; its selector bits are folded up to `m`.
+                    let tensor = ring_tensor(&r[..k], z_hi, BinExt::ONE);
+                    let ring = tensor.iter().zip(&pows).fold(BinExt::ZERO, |s, (&a, &p)| s ^ (a * p));
+                    let low = m - k;
+                    out[sel >> low] = ring * eq_at_index(&r[k..], sel & ((1 << low) - 1));
+                } else {
+                    // Variables `m..k` of the region are on the hypercube: a coordinate `b` there
+                    // multiplies the right factor by `1 + z` (`b = 0`) or `z` (`b = 1`), so the
+                    // value is `sum_j tensor[j] phi_alpha(gamma_j c)` with `c` the product.
+                    let tensor = ring_tensor(r, &z_hi[..m], BinExt::ONE);
+                    let phi = PhiLut::new(&pows);
+                    let free = k - m;
+                    for b in 0..1usize << free {
+                        let c = (0..free).fold(BinExt::ONE, |c, i| {
+                            let zi = z_hi[m + i];
+                            c * if (b >> i) & 1 == 1 { zi } else { BinExt::ONE ^ zi }
+                        });
+                        out[b | (sel << free)] =
+                            tensor.iter().enumerate().fold(BinExt::ZERO, |s, (j, &a)| s ^ (a * phi.apply(BinExt::basis(j) * c)));
+                    }
+                }
+                out
+            }
+        }
+    }
+}
+
+fn bind_statement(params: &ZkPcsParams, commitment: &ZkCommitment, queries: &[Query], t: &mut BinTranscript) -> Result<(), BinPcsError> {
+    if queries.is_empty() || queries.iter().any(|(w, _)| !w.valid(params.vars)) {
         return Err(BinPcsError::Claims);
     }
     t.absorb(b"zkpcs/params", &params.descriptor());
     t.absorb_digest(b"zkpcs/root", &commitment.root);
     t.absorb(b"zkpcs/num-queries", &(queries.len() as u64).to_le_bytes());
-    // Each weight is bound by its nonzero entries (index, value), then its value.
+    // Each weight is bound by its description ([`Weight::bind`]), then its value.
     for (w, s) in queries {
-        let mut bytes = Vec::new();
-        for (i, x) in w.iter().enumerate().filter(|(_, x)| **x != BinExt::ZERO) {
-            bytes.extend_from_slice(&(i as u64).to_le_bytes());
-            bytes.extend_from_slice(&x.to_bytes());
-        }
-        t.absorb(b"zkpcs/weight", &bytes);
+        w.bind(t);
         t.absorb_ext(b"zkpcs/value", &[*s]);
     }
     Ok(())
 }
 
-/// `T = sum_j beta^j T_j`, `s = sum_j beta^j s_j`.
-fn batch(queries: &[LinearQuery], beta: BinExt) -> (Vec<BinExt>, BinExt) {
-    let mut weight = vec![BinExt::ZERO; queries[0].0.len()];
+/// `T = sum_j beta^j T_j` (every entry), `s = sum_j beta^j s_j`.
+fn batch(queries: &[Query], beta: BinExt, l: usize) -> (Vec<BinExt>, BinExt) {
+    let mut weight = vec![BinExt::ZERO; 1 << l];
     let (mut s, mut pow) = (BinExt::ZERO, BinExt::ONE);
     for (w, v) in queries {
-        weight.iter_mut().zip(w).for_each(|(a, &b)| *a ^= pow * b);
+        match w {
+            Weight::Dense(w) => weight.iter_mut().zip(w.iter()).for_each(|(a, &b)| *a ^= pow * b),
+            Weight::Sparse(terms) => terms.iter().for_each(|&(i, c)| weight[i] ^= pow * c),
+            ring => weight.iter_mut().zip(ring.to_dense(l)).for_each(|(a, b)| *a ^= pow * b),
+        }
         s ^= pow * *v;
         pow *= beta;
     }
     (weight, s)
+}
+
+fn dense_queries(queries: &[LinearQuery]) -> Vec<Query<'_>> {
+    queries.iter().map(|(w, s)| (Weight::Dense(std::borrow::Cow::Borrowed(&w[..])), *s)).collect()
 }
 
 /// `queries` distinct stage-0 fibers (sampling without replacement), so the query count is the
@@ -324,11 +464,16 @@ fn sample_queries(params: &ZkPcsParams, t: &mut BinTranscript) -> Vec<usize> {
 /// Open the linear queries `<M, T_j> = s_j`. Every query's weight and value is bound to `t`
 /// before `beta` ([`bind_statement`]).
 pub fn open(state: ZkProverState, queries: &[LinearQuery], t: &mut BinTranscript) -> Result<ZkPcsProof, BinPcsError> {
+    open_structured(state, &dense_queries(queries), t)
+}
+
+/// [`open`] for structured weights.
+pub fn open_structured(state: ZkProverState, queries: &[Query], t: &mut BinTranscript) -> Result<ZkPcsProof, BinPcsError> {
     let params = &state.params;
     let (l, v) = (params.vars, params.v());
     bind_statement(params, &state.commitment, queries, t)?;
     let beta = t.challenge_ext();
-    let (weight, _) = batch(queries, beta);
+    let (weight, _) = batch(queries, beta, l);
     let mut p2_low = state.p2[..1 << l].to_vec();
     xor_transform(&mut p2_low);
     let mask_claim = weight.iter().zip(&p2_low).fold(BinExt::ZERO, |a, (&x, &y)| a ^ (x * y));
@@ -409,6 +554,12 @@ fn fold_fiber(mut cur: Vec<BinExt>, q: usize, step0: usize, challenges: &[BinExt
 
 /// Verify [`open`].
 pub fn verify(params: &ZkPcsParams, commitment: &ZkCommitment, queries: &[LinearQuery], proof: &ZkPcsProof, t: &mut BinTranscript) -> Result<(), BinPcsError> {
+    verify_structured(params, commitment, &dense_queries(queries), proof, t)
+}
+
+/// Verify [`open_structured`]. The batched weight is evaluated at the folding point from each
+/// query's structure ([`Weight`]), never as a table unless a query is [`Weight::Dense`].
+pub fn verify_structured(params: &ZkPcsParams, commitment: &ZkCommitment, queries: &[Query], proof: &ZkPcsProof, t: &mut BinTranscript) -> Result<(), BinPcsError> {
     let v = params.v();
     let total = v - FINAL_VARS;
     if proof.fold_sumcheck.len() != total
@@ -423,12 +574,10 @@ pub fn verify(params: &ZkPcsParams, commitment: &ZkCommitment, queries: &[Linear
     }
     bind_statement(params, commitment, queries, t)?;
     let beta = t.challenge_ext();
-    let (weight, s) = batch(queries, beta);
+    let s = queries.iter().rev().fold(BinExt::ZERO, |acc, (_, v)| (acc * beta) ^ *v);
     t.absorb_ext(b"zkpcs/mask-claim", &[proof.mask_claim]);
     let alpha = t.challenge_ext();
     let mut claim = (alpha * s) ^ proof.mask_claim;
-    let mut w_hyp = weight;
-    w_hyp.resize(1 << v, BinExt::ZERO);
     let mut challenges = Vec::with_capacity(total);
     let mut idx = 0usize;
     for (stage, &k_fold) in params.fold_schedule.iter().enumerate() {
@@ -437,7 +586,6 @@ pub fn verify(params: &ZkPcsParams, commitment: &ZkCommitment, queries: &[Linear
             t.absorb_ext(b"zkpcs/fold-sc", &msg);
             let r = t.challenge_ext();
             claim = dsig_field::sumcheck::quadratic_step(claim, msg, r);
-            w_hyp = fold(&w_hyp, r);
             challenges.push(r);
             idx += 1;
         }
@@ -447,7 +595,15 @@ pub fn verify(params: &ZkPcsParams, commitment: &ZkCommitment, queries: &[Linear
     }
     let mut final_hyp = proof.final_coeffs.clone();
     xor_transform(&mut final_hyp);
-    let final_sum = w_hyp.iter().zip(&final_hyp).fold(BinExt::ZERO, |a, (&x, &y)| a ^ (x * y));
+    // `T'(x, x_l) = T(x) (1 + x_l)` folded at the challenges: `T~(r, x)` on the half `x_l = 0`
+    // of the last `FINAL_VARS` variables, `0` on the other.
+    let mut w_final = vec![BinExt::ZERO; 1 << (params.vars - total)];
+    let mut pow = BinExt::ONE;
+    for (w, _) in queries {
+        w_final.iter_mut().zip(w.folded(&challenges, params.vars)).for_each(|(a, b)| *a ^= pow * b);
+        pow *= beta;
+    }
+    let final_sum = w_final.iter().zip(&final_hyp).fold(BinExt::ZERO, |a, (&x, &y)| a ^ (x * y));
     if final_sum != claim {
         return Err(BinPcsError::BaseFoldSumcheck);
     }
@@ -781,5 +937,72 @@ mod tests {
             assert_ne!(leading_divided_difference(&xs[..j + 1], &e[..j + 1]), BinExt::ZERO, "degree of X_{j} is at least j");
             assert_eq!(leading_divided_difference(&xs, &e[..j + 2]), BinExt::ZERO, "degree of X_{j} is at most j");
         }
+    }
+
+    /// Structured test weights on `L` variables: a sparse one, a ring weight whose region is
+    /// folded completely (`k = 3 <= L - 5`) and one with region variables on the hypercube
+    /// (`k = L - 1`).
+    fn structured(s: &mut impl FnMut() -> BinExt) -> Vec<Weight<'static>> {
+        let small: Vec<BinExt> = (0..3).map(|_| s()).collect();
+        let big: Vec<BinExt> = (0..L - 1).map(|_| s()).collect();
+        vec![
+            Weight::sparse([(5, s()), (900, s()), (5, s()), (4095, s())]),
+            Weight::Ring { at: 37 << 3, z_hi: small, alpha: s() },
+            Weight::Ring { at: 1 << (L - 1), z_hi: big, alpha: s() },
+        ]
+    }
+
+    /// Every structured weight folds to the same values as its table, at every number of folded
+    /// variables.
+    #[test]
+    fn structured_weights_fold_like_their_tables() {
+        let mut s = sampler(9);
+        for w in structured(&mut s) {
+            let dense = Weight::Dense(std::borrow::Cow::Owned(w.to_dense(L)));
+            for m in 0..=L {
+                let r: Vec<BinExt> = (0..m).map(|_| s()).collect();
+                assert_eq!(w.folded(&r, L), dense.folded(&r, L), "{w:?} folded at {m} variables");
+            }
+        }
+    }
+
+    /// The structured verifier accepts honest openings of structured queries, rejects a false
+    /// value, and rejects a ring weight other than the one the proof was made for; a sparse weight
+    /// gives the same proof as its table.
+    #[test]
+    fn structured_queries_open_verify_and_bind() {
+        let (params, msg, _) = setup(3);
+        let mut s = sampler(4);
+        let qs: Vec<Query> = structured(&mut s).into_iter().map(|w| {
+            let v = dot(&w.to_dense(L), &msg);
+            (w, v)
+        }).collect();
+        let run = |qs: &[Query]| {
+            let (c, st) = commit(&params, &msg, sampler_wide(5));
+            let mut t = BinTranscript::new(b"zkpcs-test");
+            (c, open_structured(st, qs, &mut t).unwrap())
+        };
+        let check = |c: &ZkCommitment, qs: &[Query], p: &ZkPcsProof| {
+            verify_structured(&params, c, qs, p, &mut BinTranscript::new(b"zkpcs-test"))
+        };
+        let (c, p) = run(&qs);
+        check(&c, &qs, &p).unwrap();
+
+        let mut bad = qs.clone();
+        bad[2].1 ^= BinExt::ONE;
+        assert!(check(&c, &bad, &p).is_err(), "false ring value");
+        let mut other = qs.clone();
+        if let Weight::Ring { alpha, .. } = &mut other[1].0 {
+            *alpha ^= BinExt::ONE;
+        }
+        other[1].1 = dot(&other[1].0.to_dense(L), &msg);
+        assert!(check(&c, &other, &p).is_err(), "another ring weight with its true value");
+
+        let as_table: Vec<Query> = qs.iter().map(|(w, v)| match w {
+            Weight::Sparse(_) => (Weight::Dense(std::borrow::Cow::Owned(w.to_dense(L))), *v),
+            _ => (w.clone(), *v),
+        }).collect();
+        assert_eq!(run(&as_table).1, p, "a sparse weight binds like its table");
+        check(&c, &as_table, &p).unwrap();
     }
 }

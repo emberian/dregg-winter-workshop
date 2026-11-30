@@ -573,8 +573,14 @@ impl PhiLut {
 /// Verifier's `O(word_vars)` evaluation of `W~(r_prime) = sum_y eq(r_prime, y) phi_alpha(eq(z_hi, y) * weight)`
 /// via the factored rank-1 tensor product in `E (x)_{F_2} E`.
 fn eval_ring_weight_single(r_prime: &[BinExt], z_hi: &[BinExt], weight: BinExt, pows: &[BinExt; 320]) -> BinExt {
+    ring_tensor(r_prime, z_hi, weight).iter().zip(pows).fold(BinExt::ZERO, |s, (&a, &p)| s ^ (a * p))
+}
+
+/// `sum_y eq(r_prime, y) (x) (eq(z_hi, y) * weight)` in `E (x)_{F_2} E`, as its left coefficients
+/// `acc[k]` in the right basis `{1 (x) gamma_k}`: the tensor is `sum_k acc[k] (x) gamma_k`, and
+/// `(id (x) phi_alpha)` of it is `sum_k acc[k] alpha^k`.
+pub(crate) fn ring_tensor(r_prime: &[BinExt], z_hi: &[BinExt], weight: BinExt) -> [BinExt; 320] {
     assert_eq!(r_prime.len(), z_hi.len());
-    // Represent an element of `E (x)_{F_2} E` in the right basis `{1 (x) gamma_k}_{k=0..319}` as `[BinExt; 320]`.
     let mut acc = [BinExt::ZERO; 320];
     for k in 0..320 {
         if weight.bit(k) == 1 {
@@ -582,42 +588,30 @@ fn eval_ring_weight_single(r_prime: &[BinExt], z_hi: &[BinExt], weight: BinExt, 
         }
     }
     for (&rp, &zh) in r_prime.iter().zip(z_hi) {
+        // One factor `(1 + r) (x) (1 + z) + r (x) z`. Since `gamma_k (1 + z) = gamma_k + gamma_k z` and
+        // `(1 + r) + r = 1`, the product with `sum_k acc[k] (x) gamma_k` is
+        // `sum_k ((1 + r) acc[k]) (x) gamma_k + acc[k] (x) (gamma_k z)`.
         let a0 = BinExt::ONE ^ rp;
-        let b0 = BinExt::ONE ^ zh;
-        let a1 = rp;
-        let b1 = zh;
-        // Precompute `gamma_k * b0` and `gamma_k * b1` in `E` for `k = 0..320`.
         let mut next = [BinExt::ZERO; 320];
         for k in 0..320 {
-            let left_k = acc[k];
-            if left_k == BinExt::ZERO {
+            let left = acc[k];
+            if left == BinExt::ZERO {
                 continue;
             }
-            // Contribution of `(a0 * left_k) (x) (gamma_k * b0) + (a1 * left_k) (x) (gamma_k * b1)`.
-            let l0 = a0 * left_k;
-            let r0 = BinExt::basis(k) * b0;
-            let l1 = a1 * left_k;
-            let r1 = BinExt::basis(k) * b1;
-            for (limb_idx, limb) in r0.0.iter().enumerate() {
+            next[k] ^= a0 * left;
+            let gz = BinExt::basis(k) * zh;
+            for (limb_idx, limb) in gz.0.iter().enumerate() {
                 let mut bits = limb.0;
                 while bits != 0 {
                     let b = bits.trailing_zeros() as usize;
-                    next[64 * limb_idx + b] ^= l0;
-                    bits &= bits - 1;
-                }
-            }
-            for (limb_idx, limb) in r1.0.iter().enumerate() {
-                let mut bits = limb.0;
-                while bits != 0 {
-                    let b = bits.trailing_zeros() as usize;
-                    next[64 * limb_idx + b] ^= l1;
+                    next[64 * limb_idx + b] ^= left;
                     bits &= bits - 1;
                 }
             }
         }
         acc = next;
     }
-    acc.iter().zip(pows).fold(BinExt::ZERO, |s, (&a, &p)| s ^ (a * p))
+    acc
 }
 
 fn bind_pcs_statement(
@@ -1217,6 +1211,23 @@ mod tests {
         let expected = crate::poly::mle_eval_gf64(&evals, &r);
         for v in cur {
             assert_eq!(v, expected);
+        }
+    }
+
+    /// The factored ring weight equals its dense definition
+    /// `sum_y eq(r, y) phi_alpha(eq(z, y) * weight)`.
+    #[test]
+    fn ring_weight_matches_its_dense_sum() {
+        let mut rng = SplitMix64::new(808);
+        let mut ext = || BinExt([(); 5].map(|_| GF2_64(rng.next_u64())));
+        for k in 0..5usize {
+            let (r, z): (Vec<BinExt>, Vec<BinExt>) = ((0..k).map(|_| ext()).collect(), (0..k).map(|_| ext()).collect());
+            let (alpha, weight) = (ext(), ext());
+            let pows = powers_alpha(alpha);
+            let phi = PhiLut::new(&pows);
+            let (er, ez) = (crate::poly::eq_table(&r), crate::poly::eq_table(&z));
+            let dense = er.iter().zip(&ez).fold(BinExt::ZERO, |a, (&x, &y)| a ^ (x * phi.apply(y * weight)));
+            assert_eq!(eval_ring_weight_single(&r, &z, weight, &pows), dense, "k = {k}");
         }
     }
 
