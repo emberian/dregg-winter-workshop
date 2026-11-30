@@ -36,7 +36,7 @@ The public copy said "you cannot win without doing the multiply". For this miner
   - the dims and primes are the record's;
   - every opened strip verifies against the registered root;
   - the block's rank modulo `p_t`, computed by the verifier from the opened bytes, is at least `r - RANK_SLACK`
-    (`RANK_SLACK = 8`; zero blocks, where the stacked factorization is exact, and low-rank blocks fail);
+    (`RANK_SLACK = 1`, enough for the real weights' rank 127; zero blocks, where the stacked factorization is exact, and low-rank blocks fail);
   - the proof's `B` strip is strip `sv` of the randomized block `W_{l,j} S_{t,j}` (below).
 
   `chain::verify_block` uses it. The fork's verifier does the opening and the rank check, but not yet the randomizer.
@@ -57,7 +57,7 @@ The public copy said "you cannot win without doing the multiply". For this miner
   all five Q5 plane primes, for both the stacked `gate|up` weight (`5120 x 34816`) and `down` (`17408 x 5120`)
   (`validation/results/bonsai27b_layer0_registry_ranks.json`).
 
-With `B = W` registered, every valid tile is `A'_{i,l} W_{l,j} + (A'_{i,l} F_{L,l}) F_{R,j}`, whatever left operand the
+With `B` registered, every valid tile is `A'_{i,l} W~_{l,j} + (A'_{i,l} F_{L,l}) F_{R,j}` with `W~ = W S`, whatever left operand the
 miner commits. Two remaining degrees of freedom do not help:
 - **Choosing `A`.** `A` cannot cancel the noise: the noise is a hash of the root, which already commits to `A`.
 - **Reusing work across nonces.** The noise absorbs the nonce.
@@ -121,7 +121,7 @@ That run is queued; its numbers are not here yet.
 - Crate (`weight_binding::tests`, `dark_pouw_suite`):
   - `tooth_edited_rank_field_cheater_wins_old_verifier_loses_new`: the trusted-rank verifier accepts the cheater's own
     zero-weight record with the rank edited to `r`; the current verifier rejects it with the cheater's own opening.
-  - `admissibility_gate_and_slack_pinned`: on the winning block, rank `r - 9` is rejected and `r - 8` accepted; a
+  - `admissibility_gate_and_slack_pinned`: on the winning block, rank `r - 2` is rejected and `r - 1` accepted; a
     full-rank block of the same weight passes.
   - `opening_must_be_the_winning_block`: a swapped strip, another block's opening, a truncated opening and a mismatched
     `B` strip are all rejected.
@@ -131,7 +131,7 @@ That run is queued; its numbers are not here yet.
     verifier and fails the registered one, with either opening.
 - The C++ test, at `M = 128, 48, 16`:
   - the old trusted-rank check accepts the cheater's own record and opening; the current verifier rejects them;
-  - the slack, pinned on the winning block (`R - 9` rejected, `R - 8` accepted);
+  - the slack, pinned on the winning block (`R - 2` rejected, `R - 1` accepted);
   - swapped strips are rejected;
   - the registered root equals the crate's.
 - `chain::tests`:
