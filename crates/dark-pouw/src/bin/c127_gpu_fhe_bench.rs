@@ -67,6 +67,11 @@ fn main() {
         if flag("--fuse") {
             g.fuse = true;
         }
+        if let Some(i) = args.iter().position(|a| a == "--ntt-spv") {
+            // `--ntt-spv PATH`: another build of ntt.comp (timing experiments; use with --skip-gate only if it
+            // is not a correct transform).
+            g.load_ntt(&std::fs::read(&args[i + 1]).expect("read SPIR-V")).expect("load ntt variant");
+        }
         if let Some(i) = args.iter().position(|a| a == "--ks-ntt-spv") {
             // `--ks-ntt-spv PATH`: a ks_ntt.comp build with another workgroup size.
             g.load_ks_ntt(&std::fs::read(&args[i + 1]).expect("read SPIR-V")).expect("load ks_ntt variant");
