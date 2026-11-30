@@ -1,7 +1,8 @@
 //! The Lean-emitted artifacts the system is built from.
 //!
 //! * `glue_{CDJLEN}_{PREFIXLEN}.gates` and `.schedule`: `panzk-passkey-emit gates|schedule CDJLEN
-//!   PREFIXLEN` for the glue program of that shape (`lean/PasskeyEmit.lean`).
+//!   PREFIXLEN` for the glue program of that shape (`lean/PasskeyEmit.lean`), each with a `.pin` (its
+//!   SHA-256) that loading checks; `panzk-passkey-emit check` re-emits them byte for byte.
 //! * `cdj_dfa.dsig.cbor`: `panzk-passkey-dfa-emit cdj-dfa 8`, the descriptor
 //!   `compileDfaRoutingDescriptor cdjDfa 8 16` (clientDataJSON up to 256 bytes), loaded under the pin
 //!   in `cdj_dfa.pin` that the emitter printed; `--check` re-emits it byte for byte.
@@ -14,11 +15,27 @@ use crate::json::DfaCo;
 use crate::statement::Statement;
 use crate::system::{PasskeyError, System};
 
-/// The glue program's gate table and schedule for a clientDataJSON length and prefix length.
+/// A glue artifact checked against its pin: SHA-256 of the file `panzk-passkey-emit` wrote, which
+/// `panzk-passkey-emit check` re-emits byte for byte.
+fn pinned(text: &'static str, pin: &'static str) -> &'static str {
+    assert_eq!(dsig_realcrypto::sha256::sha256(text.as_bytes()), hex32(pin), "a glue artifact does not match its pin");
+    text
+}
+
+macro_rules! glue_files {
+    ($name:literal) => {
+        (
+            pinned(include_str!(concat!("../artifacts/", $name, ".schedule")), include_str!(concat!("../artifacts/", $name, ".schedule.pin"))),
+            pinned(include_str!(concat!("../artifacts/", $name, ".gates")), include_str!(concat!("../artifacts/", $name, ".gates.pin"))),
+        )
+    };
+}
+
+/// The glue program's schedule and gate table for a clientDataJSON length and prefix length.
 pub fn glue(cdj_len: usize, prefix_len: usize) -> Option<(&'static str, &'static str)> {
     match (cdj_len, prefix_len) {
-        (132, 131) => Some((include_str!("../artifacts/glue_132_131.schedule"), include_str!("../artifacts/glue_132_131.gates"))),
-        (241, 131) => Some((include_str!("../artifacts/glue_241_131.schedule"), include_str!("../artifacts/glue_241_131.gates"))),
+        (132, 131) => Some(glue_files!("glue_132_131")),
+        (241, 131) => Some(glue_files!("glue_241_131")),
         _ => None,
     }
 }
