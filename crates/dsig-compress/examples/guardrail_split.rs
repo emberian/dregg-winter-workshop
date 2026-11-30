@@ -20,20 +20,14 @@ fn main() {
 
     let p = &turn.proof;
     let total = p.to_bytes().len();
-    let table_openings: Vec<usize> = p.table_whir_proofs.iter().map(|w| w.to_bytes().len()).collect();
-    let libra = p.libra_whir_proof.to_bytes().len();
+    let batch = p.batch_whir_proof.to_bytes().len();
     let psi = p.psi_whir_proof.as_ref().map_or(0, |w| w.to_bytes().len());
-    let commits: usize = p.table_commits.iter().map(|c| c.to_bytes().len()).sum::<usize>()
-        + p.libra_commit.to_bytes().len()
-        + p.psi_commit.as_ref().map_or(0, |c| c.to_bytes().len());
-    let openings = table_openings.iter().sum::<usize>() + libra + psi;
+    let commits = p.batch_commit.to_bytes().len() + p.psi_commit.as_ref().map_or(0, |c| c.to_bytes().len());
+    let openings = batch + psi;
     let kib = |b: usize| b as f64 / 1024.0;
     println!("guardrail turn proof: {:.1} KiB", kib(total));
     println!("  WHIR openings: {:.1} KiB ({:.1}%)", kib(openings), 100.0 * openings as f64 / total as f64);
-    for (i, b) in table_openings.iter().enumerate() {
-        println!("    table {i}: {:.1} KiB", kib(*b));
-    }
-    println!("    Libra masks: {:.1} KiB", kib(libra));
+    println!("    committed tables and Libra masks (one batch): {:.1} KiB", kib(batch));
     println!("    inverse columns: {:.1} KiB", kib(psi));
     println!("  WHIR commitments: {:.1} KiB", kib(commits));
     println!("  PIOP transcript (sumchecks, evaluations, framing): {:.1} KiB", kib(total - openings - commits));

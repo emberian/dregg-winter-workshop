@@ -87,15 +87,15 @@ pub struct GlobalChannelProof {
 /// Complete self-contained HVZK PIOP + WHIR proof.
 #[derive(Clone, Debug)]
 pub struct ZkPiopProof {
-    pub table_commits: Vec<WhirCommitment>,
-    pub libra_commit: WhirCommitment,
+    /// One commitment to every committed table's stack and the Libra masks ([`BatchLayout`]).
+    pub batch_commit: WhirCommitment,
     pub psi_commit: Option<WhirCommitment>,
     pub zerochecks: Vec<TableRoundProof>,
     pub inv_checks: Vec<InverseRoundProof>,
     pub channel_check: Option<GlobalChannelProof>,
-    pub unreferenced_evals: Vec<Ext5>,
-    pub table_whir_proofs: Vec<WhirProof>,
-    pub libra_whir_proof: WhirProof,
+    /// The Libra block's first cell, sent only when the batch has no other claim to open.
+    pub anchor_eval: Option<Ext5>,
+    pub batch_whir_proof: WhirProof,
     pub psi_whir_proof: Option<WhirProof>,
 }
 
@@ -128,11 +128,7 @@ impl ZkPiopProof {
             out.extend_from_slice(&b);
         };
 
-        put_u32(&mut out, self.table_commits.len());
-        for c in &self.table_commits {
-            put_comm(&mut out, c);
-        }
-        put_comm(&mut out, &self.libra_commit);
+        put_comm(&mut out, &self.batch_commit);
         match &self.psi_commit {
             Some(c) => {
                 out.push(1);
@@ -163,12 +159,14 @@ impl ZkPiopProof {
             }
             None => out.push(0),
         }
-        put_exts(&mut out, &self.unreferenced_evals);
-        put_u32(&mut out, self.table_whir_proofs.len());
-        for wp in &self.table_whir_proofs {
-            put_whir(&mut out, wp);
+        match &self.anchor_eval {
+            Some(v) => {
+                out.push(1);
+                out.extend_from_slice(&v.to_bytes());
+            }
+            None => out.push(0),
         }
-        put_whir(&mut out, &self.libra_whir_proof);
+        put_whir(&mut out, &self.batch_whir_proof);
         match &self.psi_whir_proof {
             Some(wp) => {
                 out.push(1);
@@ -184,12 +182,7 @@ impl ZkPiopProof {
     /// remaining input. Shape against a descriptor is checked by [`verify_zk`], not here.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ZkVerifyError> {
         let mut r = ProofReader(bytes);
-        let n = r.count(4)?;
-        let mut table_commits = Vec::with_capacity(n);
-        for _ in 0..n {
-            table_commits.push(r.commitment()?);
-        }
-        let libra_commit = r.commitment()?;
+        let batch_commit = r.commitment()?;
         let psi_commit = if r.flag()? { Some(r.commitment()?) } else { None };
         let n = r.count(4)?;
         let mut zerochecks = Vec::with_capacity(n);
@@ -216,29 +209,13 @@ impl ZkPiopProof {
         } else {
             None
         };
-        let unreferenced_evals = r.exts()?;
-        let n = r.count(4)?;
-        let mut table_whir_proofs = Vec::with_capacity(n);
-        for _ in 0..n {
-            table_whir_proofs.push(r.whir()?);
-        }
-        let libra_whir_proof = r.whir()?;
+        let anchor_eval = if r.flag()? { Some(r.ext()?) } else { None };
+        let batch_whir_proof = r.whir()?;
         let psi_whir_proof = if r.flag()? { Some(r.whir()?) } else { None };
         if !r.0.is_empty() {
             return Err(ZkVerifyError::Whir(WhirError::Encoding));
         }
-        Ok(Self {
-            table_commits,
-            libra_commit,
-            psi_commit,
-            zerochecks,
-            inv_checks,
-            channel_check,
-            unreferenced_evals,
-            table_whir_proofs,
-            libra_whir_proof,
-            psi_whir_proof,
-        })
+        Ok(Self { batch_commit, psi_commit, zerochecks, inv_checks, channel_check, anchor_eval, batch_whir_proof, psi_whir_proof })
     }
 }
 
@@ -335,11 +312,113 @@ fn batch_inverse(values: &mut [Ext5]) {
     }
 }
 
-/// The blinded columns `C_hat` of every table: committed columns are stored extended (`ext`),
-/// the others are `C_hat(x, 0, 0) = raw(x)` and zero on the three blinding copies.
+/// Per column of `table`, its rank among the table's committed columns.
+fn committed_ords(table: &crate::ir::Table) -> Vec<Option<usize>> {
+    let mut n = 0;
+    table
+        .columns()
+        .iter()
+        .map(|c| {
+            (c.kind() == ColumnKind::Committed).then(|| {
+                n += 1;
+                n - 1
+            })
+        })
+        .collect()
+}
+
+/// The batched commitment's layout: block `b` holds `2^width` cells from `offset`, inside
+/// `2^vars` cells. Block `pos < plan.committed.len()` is committed table `plan.committed[pos]`'s
+/// stack of committed columns, and the last block is the Libra masks.
+///
+/// The blocks are packed largest first (stably, in block order), so every offset is a multiple
+/// of its block's size (`Dsig.Piop.Batch.packFrom_aligned`) and a claim at `pt` on block `b` is the
+/// claim at `pt` followed by the Boolean bits of `offset / 2^width` on the batch
+/// (`Dsig.Piop.Batch.mle_batchPoint`); [`BatchLayout::point`] is that map.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BatchLayout {
+    vars: usize,
+    /// `(width, offset)` per block.
+    blocks: Vec<(usize, usize)>,
+}
+
+impl BatchLayout {
+    fn new(widths: &[usize]) -> Self {
+        let mut order: Vec<usize> = (0..widths.len()).collect();
+        order.sort_by(|&a, &b| widths[b].cmp(&widths[a]));
+        let mut blocks = vec![(0, 0); widths.len()];
+        let mut end = 0usize;
+        for &b in &order {
+            blocks[b] = (widths[b], end);
+            end += 1 << widths[b];
+        }
+        let vars = padded_whir_vars(end.max(1).next_power_of_two().trailing_zeros() as usize);
+        Self { vars, blocks }
+    }
+
+    /// Every committed table's stack, then the Libra masks of `total_sc_rounds` slots.
+    fn for_descriptor(desc: &crate::ir::PiopDescriptor, plan: &Schedule, total_sc_rounds: usize) -> Self {
+        let mut widths: Vec<usize> = plan
+            .committed
+            .iter()
+            .map(|&ti| {
+                let table = &desc.tables()[ti];
+                table.log_rows() + 2 + column_vars(committed_ords(table).iter().flatten().count())
+            })
+            .collect();
+        let slot_vars = total_sc_rounds.max(1).next_power_of_two().trailing_zeros() as usize;
+        widths.push(LIMB_SLOT_VARS + slot_vars + column_vars(5));
+        Self::new(&widths)
+    }
+
+    fn range(&self, b: usize) -> core::ops::Range<usize> {
+        let (w, off) = self.blocks[b];
+        off..off + (1 << w)
+    }
+
+    /// The batched point of the claim at `pt` on block `b`.
+    fn point(&self, b: usize, pt: &[Ext5]) -> Vec<Ext5> {
+        let (w, off) = self.blocks[b];
+        assert_eq!(pt.len(), w, "a block claim has one coordinate per block variable");
+        let idx = off >> w;
+        let mut out = pt.to_vec();
+        out.extend((0..self.vars - w).map(|i| Ext5::from_u64((idx >> i) as u64 & 1)));
+        out
+    }
+}
+
+/// The claims of the batched opening: each committed table's claims (points on its block), then
+/// the Libra claims, all sent to the batch by [`BatchLayout::point`]. If there are none, the
+/// opening needs one: the returned anchor is the point of the Libra block's first cell, a uniform
+/// mask value the caller opens.
+fn batched_claims(
+    layout: &BatchLayout,
+    #[cfg_attr(not(test), allow(unused_mut))] mut per_table: Vec<Vec<(Vec<Ext5>, Ext5)>>,
+    #[cfg_attr(not(test), allow(unused_mut))] mut libra: Vec<(Vec<Ext5>, Ext5)>,
+) -> (Vec<(Vec<Ext5>, Ext5)>, Option<Vec<Ext5>>) {
+    let libra_block = per_table.len();
+    assert_eq!(layout.blocks.len(), libra_block + 1);
+    #[cfg(test)]
+    if let Some(b) = teeth::DROP_BLOCK.get() {
+        if b < libra_block { per_table[b].clear() } else { libra.clear() }
+    }
+    let claims: Vec<(Vec<Ext5>, Ext5)> = per_table
+        .into_iter()
+        .enumerate()
+        .flat_map(|(pos, cs)| cs.into_iter().map(move |(z, v)| (layout.point(pos, &z), v)))
+        .chain(libra.into_iter().map(|(z, v)| (layout.point(libra_block, &z), v)))
+        .collect();
+    let anchor = claims.is_empty().then(|| layout.point(libra_block, &vec![Ext5::ZERO; layout.blocks[libra_block].0]));
+    (claims, anchor)
+}
+
+/// The blinded columns `C_hat` of every table: committed columns are slices of their table's
+/// block of the batch, the others are `C_hat(x, 0, 0) = raw(x)` and zero on the three blinding
+/// copies.
 struct ColumnHats<'a> {
-    /// Per table, its WHIR stack (tables with a committed column).
-    stacks: &'a [Option<Vec<Fp>>],
+    batch: &'a [Fp],
+    /// Per table, the offset of its block in the batch (tables with a committed column).
+    table_off: &'a [Option<usize>],
     /// Per table and column, the column's rank among the table's committed columns.
     ords: &'a [Vec<Option<usize>>],
     raw: &'a [Vec<Vec<Fp>>],
@@ -350,7 +429,8 @@ impl ColumnHats<'_> {
     fn committed(&self, ti: usize, ci: usize) -> Option<&[Fp]> {
         let o = self.ords[ti][ci]?;
         let len = 4 * self.raw[ti][ci].len();
-        Some(&self.stacks[ti].as_ref()?[o * len..(o + 1) * len])
+        let start = self.table_off[ti]? + o * len;
+        Some(&self.batch[start..start + len])
     }
 
     /// `C_hat[i]` for `i < 4 rows`.
@@ -369,6 +449,7 @@ impl ColumnHats<'_> {
 }
 
 fn pad_point(mut pt: Vec<Ext5>, target_vars: usize) -> Vec<Ext5> {
+    assert!(pt.len() <= target_vars, "padding never drops coordinates");
     pt.resize(target_vars, Ext5::ZERO);
     pt
 }
@@ -680,62 +761,6 @@ pub fn prove_zk(
     protocol::bind_statement(desc, raw_cols, &[], t);
     memstat::phase("zk/before-prove");
 
-    // 1. Build each table's WHIR stack in place: committed column `ord` (its rank among the
-    // table's committed columns) is `C_hat`, `4 rows` cells at `ord * 4 rows`, with the raw values
-    // on `z_0 = z_1 = 0` and fresh blinding on the other three copies; the rest of the stack is
-    // zero up to `2^wvars`. A public or preprocessed column is zero off `z_0 = z_1 = 0` and is
-    // read from `raw_cols` through [`ColumnHats`]. All blinding is drawn before any commitment,
-    // table by table and column by column.
-    let mut stacks: Vec<Option<Vec<Fp>>> = Vec::with_capacity(desc.tables().len());
-    let mut ords: Vec<Vec<Option<usize>>> = Vec::with_capacity(desc.tables().len());
-    for (ti, table) in desc.tables().iter().enumerate() {
-        let rows = table.rows();
-        let mut ord = vec![None; table.columns().len()];
-        let mut n_comm = 0;
-        for (ci, col) in table.columns().iter().enumerate() {
-            if col.kind() == ColumnKind::Committed {
-                ord[ci] = Some(n_comm);
-                n_comm += 1;
-            }
-        }
-        if n_comm == 0 {
-            stacks.push(None);
-            ords.push(ord);
-            continue;
-        }
-        let wvars = padded_whir_vars(table.log_rows() + 2 + column_vars(n_comm));
-        let mut stack = vec![Fp::ZERO; 1 << wvars];
-        for (ci, o) in ord.iter().enumerate() {
-            if let Some(o) = *o {
-                let hat = &mut stack[o * 4 * rows..(o + 1) * 4 * rows];
-                hat[..rows].copy_from_slice(&raw_cols[ti][ci]);
-                for slot in &mut hat[rows..] {
-                    *slot = rng.fp();
-                }
-            }
-        }
-        stacks.push(Some(stack));
-        ords.push(ord);
-    }
-    memstat::phase("zk/blind-columns");
-
-    // Commit each table's stack via `dsig_whir::commit(..., zk = true)`.
-    let mut table_commits = Vec::with_capacity(plan.committed.len());
-    let mut table_states = Vec::with_capacity(plan.committed.len());
-    for &ti in &plan.committed {
-        let stack = stacks[ti].as_ref().expect("a committed table has a stack");
-        let n_comm = ords[ti].iter().flatten().count();
-        let wvars = stack.len().trailing_zeros() as usize;
-        let params = WhirParams::new(wvars, true).expect("WHIR ZK schedule");
-        let blind_val = Ext5::from_base(stack[desc.tables()[ti].rows()]);
-        let (comm, state) = dsig_whir::commit(&params, stack, rng);
-        t.absorb(b"dsig-piop/zk/table-commit", &comm.to_bytes());
-        table_commits.push(comm);
-        table_states.push((ti, n_comm, blind_val, params, state));
-    }
-    let hats = ColumnHats { stacks: &stacks, ords: &ords, raw: raw_cols };
-    memstat::phase("zk/commit-tables");
-
     // Count total sumcheck rounds across all phases to size `LibraPool`.
     let zc_rounds: usize = plan.zerochecks.iter().map(|zc| desc.tables()[zc.table].log_rows() + 2).sum();
     let inv_rounds: usize = plan.gkrs.iter().map(|g| desc.tables()[g.table].log_rows() + 2).sum();
@@ -743,15 +768,64 @@ pub fn prove_zk(
     let bus_rounds = if plan.gkrs.is_empty() { 0 } else { n_max + 2 };
     let total_sc_rounds = zc_rounds + inv_rounds + bus_rounds;
 
+    // 1. One batched table holds every committed table's stack and the Libra masks, one block each
+    // ([`BatchLayout`]). In table `t`'s block, committed column `ord` (its rank among the table's
+    // committed columns) is `C_hat`, `4 rows` cells at `ord * 4 rows`: the raw values on
+    // `z_0 = z_1 = 0` and fresh blinding on the other three copies. A public or preprocessed column
+    // is zero off `z_0 = z_1 = 0` and is read from `raw_cols` through [`ColumnHats`]. The blinding
+    // is drawn table by table and column by column, then the Libra masks, then the commitment's own.
+    let ords: Vec<Vec<Option<usize>>> = desc.tables().iter().map(committed_ords).collect();
+    let layout = BatchLayout::for_descriptor(desc, &plan, total_sc_rounds);
+    let mut batch = vec![Fp::ZERO; 1 << layout.vars];
+    for (pos, &ti) in plan.committed.iter().enumerate() {
+        let rows = desc.tables()[ti].rows();
+        let block = &mut batch[layout.range(pos)];
+        for (ci, o) in ords[ti].iter().enumerate() {
+            if let Some(o) = *o {
+                let hat = &mut block[o * 4 * rows..(o + 1) * 4 * rows];
+                hat[..rows].copy_from_slice(&raw_cols[ti][ci]);
+                for slot in &mut hat[rows..] {
+                    *slot = rng.fp();
+                }
+            }
+        }
+    }
+    memstat::phase("zk/blind-columns");
+
     let mut pool = LibraPool::new(total_sc_rounds, rng);
-    let libra_slices: Vec<&[Fp]> = pool.bank.limbs.iter().map(|v| v.as_slice()).collect();
-    let libra_stacked = stack_columns(&libra_slices);
-    let libra_wvars = padded_whir_vars(libra_stacked.len().trailing_zeros() as usize);
-    let libra_params = WhirParams::new(libra_wvars, true).expect("Libra WHIR schedule");
-    let (libra_commit, libra_state) =
-        dsig_whir::commit(&libra_params, &pad_table_evals(libra_stacked, libra_wvars), rng);
-    t.absorb(b"dsig-piop/zk/libra-commit", &libra_commit.to_bytes());
-    memstat::phase("zk/commit-libra");
+    let libra_block = plan.committed.len();
+    let libra_wvars = layout.blocks[libra_block].0;
+    {
+        let block = &mut batch[layout.range(libra_block)];
+        let limb_len = pool.bank.limbs[0].len();
+        assert_eq!(limb_len << column_vars(5), block.len(), "Libra block width");
+        for (l, limb) in pool.bank.limbs.iter().enumerate() {
+            block[l * limb_len..(l + 1) * limb_len].copy_from_slice(limb);
+        }
+    }
+    let batch_params = WhirParams::new(layout.vars, true).expect("batched WHIR ZK schedule");
+    #[cfg(test)]
+    let tampered = teeth::TAMPER_BLOCK.get().map(|b| {
+        let mut copy = batch.clone();
+        copy[layout.range(b).start] += Fp::ONE;
+        copy
+    });
+    #[cfg(test)]
+    let committed: &[Fp] = tampered.as_deref().unwrap_or(&batch);
+    #[cfg(not(test))]
+    let committed: &[Fp] = &batch;
+    let (batch_commit, batch_state) = dsig_whir::commit(&batch_params, committed, rng);
+    t.absorb(b"dsig-piop/zk/batch-commit", &batch_commit.to_bytes());
+    let table_off: Vec<Option<usize>> = {
+        let mut off = vec![None; desc.tables().len()];
+        for (pos, &ti) in plan.committed.iter().enumerate() {
+            off[ti] = Some(layout.blocks[pos].1);
+        }
+        off
+    };
+    let n_comms: Vec<usize> = ords.iter().map(|o| o.iter().flatten().count()).collect();
+    let hats = ColumnHats { batch: &batch, table_off: &table_off, ords: &ords, raw: raw_cols };
+    memstat::phase("zk/commit-batch");
 
     // 2. Draw channel challenges `(alpha, beta)` and commit Round-2 blinded `psi` inverses if buses exist.
     let alpha = t.challenge_ext();
@@ -846,10 +920,8 @@ pub fn prove_zk(
             if table.columns()[c].kind() == ColumnKind::Committed {
                 committed_evals.push(val);
                 let pos = comm_table_pos(zc.table).unwrap();
-                let (_, n_comm, _, ref wparams, _) = table_states[pos];
                 let ord = comm_col_ordinal(zc.table, c);
-                let sp = pad_point(stacked_point(ord, n_comm, &point), wparams.num_vars());
-                per_table_claims[pos].push((sp, val));
+                per_table_claims[pos].push((stacked_point(ord, n_comms[zc.table], &point), val));
             }
         }
         t.absorb_ext(b"dsig-piop/zk/zc-evals", &committed_evals);
@@ -910,10 +982,8 @@ pub fn prove_zk(
             if table.columns()[c].kind() == ColumnKind::Committed {
                 committed_evals.push(val);
                 let pos = comm_table_pos(g.table).unwrap();
-                let (_, n_comm, _, ref wparams, _) = table_states[pos];
                 let ord = comm_col_ordinal(g.table, c);
-                let sp = pad_point(stacked_point(ord, n_comm, &point), wparams.num_vars());
-                per_table_claims[pos].push((sp, val));
+                per_table_claims[pos].push((stacked_point(ord, n_comms[g.table], &point), val));
             }
         }
         t.absorb_ext(b"dsig-piop/zk/inv-col-evals", &committed_evals);
@@ -1017,10 +1087,8 @@ pub fn prove_zk(
                     let val = poly::mle_eval_base(hats.committed(g.table, c).expect("committed"), &sub_pt);
                     comm_evals.push(val);
                     let pos = comm_table_pos(g.table).unwrap();
-                    let (_, n_comm, _, ref wparams, _) = table_states[pos];
                     let ord = comm_col_ordinal(g.table, c);
-                    let sp = pad_point(stacked_point(ord, n_comm, &sub_pt), wparams.num_vars());
-                    per_table_claims[pos].push((sp, val));
+                    per_table_claims[pos].push((stacked_point(ord, n_comms[g.table], &sub_pt), val));
                 }
             }
             let mut pad_pt = sub_pt.clone();
@@ -1047,25 +1115,17 @@ pub fn prove_zk(
     };
     memstat::phase("zk/channel-check");
 
-    // 5. Open all WHIR commitments (`table_states`, `libra_state`, and optional `psi_state`).
-    let mut unreferenced_evals = Vec::new();
-    for ((ti, _, blind_val, params, _), claims) in table_states.iter().zip(&mut per_table_claims) {
-        if claims.is_empty() {
-            let mut z = vec![Ext5::ZERO; params.num_vars()];
-            z[desc.tables()[*ti].log_rows()] = Ext5::ONE;
-            unreferenced_evals.push(*blind_val);
-            claims.push((z, *blind_val));
-        }
-    }
-    if !unreferenced_evals.is_empty() {
-        t.absorb_ext(b"dsig-piop/zk/unref-evals", &unreferenced_evals);
-    }
-    let table_count = table_states.len();
-    let mut jobs = Vec::with_capacity(table_count + 2);
-    for ((_, _, _, params, state), claims) in table_states.into_iter().zip(per_table_claims) {
-        jobs.push((params, Some(state), claims, None));
-    }
-    jobs.push((libra_params, Some(libra_state), libra_whir_claims, None));
+    // 5. Open the batched commitment and the `psi` commitment.
+    let (mut batch_claims, anchor) = batched_claims(&layout, per_table_claims, libra_whir_claims);
+    let anchor_eval = anchor.map(|z| {
+        let v = Ext5::from_base(batch[layout.range(libra_block).start]);
+        t.absorb_ext(b"dsig-piop/zk/anchor-eval", &[v]);
+        batch_claims.push((z, v));
+        v
+    });
+    drop(hats);
+    drop(batch);
+    let mut jobs = vec![(batch_params, Some(batch_state), batch_claims, None)];
     let psi_commit = match psi_bundle {
         Some((comm, params, state, _, _)) => {
             jobs.push((params, Some(state), psi_whir_claims, None));
@@ -1076,26 +1136,23 @@ pub fn prove_zk(
     dsig_field::par::for_each_chunk_mut(&mut jobs, 1, |off, part| {
         for (j, (params, state, claims, out)) in part.iter_mut().enumerate() {
             let mut branch = t.clone();
-            branch.absorb(b"dsig-piop/zk/open-v2", &((off + j) as u64).to_le_bytes());
+            branch.absorb(b"dsig-piop/zk/open-batch", &((off + j) as u64).to_le_bytes());
             *out = Some(dsig_whir::open(params, state.take().unwrap(), claims, &mut branch).expect("WHIR open"));
         }
     });
     let mut opened = jobs.into_iter().map(|(_, _, _, proof)| proof.unwrap());
-    let table_whir_proofs = opened.by_ref().take(table_count).collect();
-    let libra_whir_proof = opened.next().expect("Libra opening");
+    let batch_whir_proof = opened.next().expect("batched opening");
     let psi_whir_proof = opened.next();
     memstat::phase("zk/whir-open");
 
     let proof = ZkPiopProof {
-        table_commits,
-        libra_commit,
+        batch_commit,
         psi_commit,
         zerochecks,
         inv_checks,
         channel_check,
-        unreferenced_evals,
-        table_whir_proofs,
-        libra_whir_proof,
+        anchor_eval,
+        batch_whir_proof,
         psi_whir_proof,
     };
     if memstat::ENABLED {
@@ -1124,9 +1181,7 @@ pub fn verify_zk(
     let plan = Schedule::new(desc);
     protocol::bind_statement(desc, pub_cols, &[], t);
 
-    if proof.table_commits.len() != plan.committed.len()
-        || proof.table_whir_proofs.len() != plan.committed.len()
-        || proof.zerochecks.len() != plan.zerochecks.len()
+    if proof.zerochecks.len() != plan.zerochecks.len()
         || proof.inv_checks.len() != plan.gkrs.len()
         || proof.channel_check.is_some() != (!plan.gkrs.is_empty())
         || proof.psi_commit.is_some() != (!plan.gkrs.is_empty())
@@ -1135,27 +1190,18 @@ pub fn verify_zk(
         return Err(ZkVerifyError::Shape);
     }
 
-    let mut table_infos = Vec::with_capacity(plan.committed.len());
-    for (&ti, comm) in plan.committed.iter().zip(&proof.table_commits) {
-        let table = &desc.tables()[ti];
-        let n_comm = table.columns().iter().filter(|c| c.kind() == ColumnKind::Committed).count();
-        let raw_vars = table.log_rows() + 2 + column_vars(n_comm);
-        let wvars = padded_whir_vars(raw_vars);
-        let params = WhirParams::new(wvars, true).map_err(|_| ZkVerifyError::Shape)?;
-        t.absorb(b"dsig-piop/zk/table-commit", &comm.to_bytes());
-        table_infos.push((ti, n_comm, params));
-    }
-
     let zc_rounds: usize = plan.zerochecks.iter().map(|zc| desc.tables()[zc.table].log_rows() + 2).sum();
     let inv_rounds: usize = plan.gkrs.iter().map(|g| desc.tables()[g.table].log_rows() + 2).sum();
     let n_max = desc.tables().iter().map(|tb| tb.log_rows()).max().unwrap_or(1);
     let bus_rounds = if plan.gkrs.is_empty() { 0 } else { n_max + 2 };
     let total_sc_rounds = zc_rounds + inv_rounds + bus_rounds;
-    let slots = total_sc_rounds.max(1).next_power_of_two();
-    let slot_vars = slots.trailing_zeros() as usize;
-    let libra_wvars = padded_whir_vars(LIMB_SLOT_VARS + slot_vars + column_vars(5));
-    let libra_params = WhirParams::new(libra_wvars, true).map_err(|_| ZkVerifyError::Shape)?;
-    t.absorb(b"dsig-piop/zk/libra-commit", &proof.libra_commit.to_bytes());
+    let slot_vars = total_sc_rounds.max(1).next_power_of_two().trailing_zeros() as usize;
+    let layout = BatchLayout::for_descriptor(desc, &plan, total_sc_rounds);
+    let libra_block = plan.committed.len();
+    let libra_wvars = layout.blocks[libra_block].0;
+    let batch_params = WhirParams::new(layout.vars, true).map_err(|_| ZkVerifyError::Shape)?;
+    t.absorb(b"dsig-piop/zk/batch-commit", &proof.batch_commit.to_bytes());
+    let n_comms: Vec<usize> = desc.tables().iter().map(|tb| committed_ords(tb).iter().flatten().count()).collect();
 
     let alpha = t.challenge_ext();
     let bpows = protocol::powers(t.challenge_ext(), protocol::max_arity(desc));
@@ -1200,10 +1246,8 @@ pub fn verify_zk(
             ColumnKind::Committed => {
                 let val = *sent_iter.next().ok_or(ZkVerifyError::Shape)?;
                 let pos = comm_table_pos(ti).ok_or(ZkVerifyError::Shape)?;
-                let (_, n_comm, ref wparams) = table_infos[pos];
                 let ord = comm_col_ordinal(ti, c);
-                let sp = pad_point(stacked_point(ord, n_comm, pt), wparams.num_vars());
-                per_table_claims[pos].push((sp, val));
+                per_table_claims[pos].push((stacked_point(ord, n_comms[ti], pt), val));
                 val
             }
             ColumnKind::Public => z01_scale * poly::mle_eval_base(&pub_cols[ti][c], &pt[..n_t]),
@@ -1378,38 +1422,24 @@ pub fn verify_zk(
         }
     }
 
-    // 5. Verify all WHIR openings.
-    let mut unref_iter = proof.unreferenced_evals.iter();
-    for ((ti, _, params), claims) in table_infos.iter().zip(&mut per_table_claims) {
-        if claims.is_empty() {
-            let v = *unref_iter.next().ok_or(ZkVerifyError::Shape)?;
-            let mut z = vec![Ext5::ZERO; params.num_vars()];
-            z[desc.tables()[*ti].log_rows()] = Ext5::ONE;
-            claims.push((z, v));
+    // 5. Verify the batched opening and the `psi` opening.
+    let (mut batch_claims, anchor) = batched_claims(&layout, per_table_claims, libra_whir_claims);
+    match (anchor, proof.anchor_eval) {
+        (None, None) => {}
+        (Some(z), Some(v)) => {
+            t.absorb_ext(b"dsig-piop/zk/anchor-eval", &[v]);
+            batch_claims.push((z, v));
         }
+        _ => return Err(ZkVerifyError::Shape),
     }
-    if unref_iter.next().is_some() {
-        return Err(ZkVerifyError::Shape);
-    }
-    if !proof.unreferenced_evals.is_empty() {
-        t.absorb_ext(b"dsig-piop/zk/unref-evals", &proof.unreferenced_evals);
-    }
-    let mut jobs = Vec::with_capacity(table_infos.len() + 2);
-    for (((_, _, params), comm), (wp, claims)) in table_infos
-        .into_iter()
-        .zip(&proof.table_commits)
-        .zip(proof.table_whir_proofs.iter().zip(per_table_claims))
-    {
-        jobs.push((params, comm, claims, wp));
-    }
-    jobs.push((libra_params, &proof.libra_commit, libra_whir_claims, &proof.libra_whir_proof));
+    let mut jobs = vec![(batch_params, &proof.batch_commit, batch_claims, &proof.batch_whir_proof)];
     if let (Some((params, _, _)), Some(comm), Some(wp)) = (&psi_info, &proof.psi_commit, &proof.psi_whir_proof) {
         jobs.push((params.clone(), comm, psi_whir_claims, wp));
     }
     let checks = dsig_field::par::map_range(jobs.len(), 1, |j| {
         let (params, comm, claims, wp) = &jobs[j];
         let mut branch = t.clone();
-        branch.absorb(b"dsig-piop/zk/open-v2", &(j as u64).to_le_bytes());
+        branch.absorb(b"dsig-piop/zk/open-batch", &(j as u64).to_le_bytes());
         dsig_whir::verify(params, comm, claims, wp, &mut branch).map_err(ZkVerifyError::Whir)
     });
     for check in checks {
@@ -1419,9 +1449,67 @@ pub fn verify_zk(
     Ok(crate::oracle::Claims::new(desc).keccak)
 }
 
+/// Hooks for the batched opening's teeth: commit a batch whose block `TAMPER_BLOCK` differs from
+/// the one the sumchecks read in its first cell, and run a weakened protocol that leaves block
+/// `DROP_BLOCK`'s claims out of the batched opening (prover and verifier both).
+#[cfg(test)]
+mod teeth {
+    thread_local! {
+        pub static TAMPER_BLOCK: core::cell::Cell<Option<usize>> = const { core::cell::Cell::new(None) };
+        pub static DROP_BLOCK: core::cell::Cell<Option<usize>> = const { core::cell::Cell::new(None) };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::test_common as common;
+
+    /// The batch layout packs largest first and pins the offsets `Dsig.Piop.Batch` computes for
+    /// widths `[12, 10, 10, 4]` (`packFrom [12, 10, 10, 4] 0 = [0, 4096, 5120, 6144]`), here given
+    /// out of order; the point of a block claim is the claim followed by its block bits.
+    #[test]
+    fn batch_layout_packs_largest_first() {
+        let layout = BatchLayout::new(&[10, 12, 4, 10]);
+        assert_eq!(layout.blocks, vec![(10, 4096), (12, 0), (4, 6144), (10, 5120)]);
+        assert_eq!(layout.vars, 13);
+        for &(w, off) in &layout.blocks {
+            assert_eq!(off % (1 << w), 0, "aligned");
+        }
+        let mut rng = XofRng::from_seed([2; 32]);
+        let batch: Vec<Fp> = (0..1 << layout.vars).map(|_| rng.fp()).collect();
+        for b in 0..4 {
+            let z: Vec<Ext5> = (0..layout.blocks[b].0).map(|_| rng.ext5()).collect();
+            assert_eq!(poly::mle_eval_base(&batch, &layout.point(b, &z)), poly::mle_eval_base(&batch[layout.range(b)], &z), "block {b}");
+        }
+    }
+
+    /// Tooth: the prover commits a batch in which one block's first cell differs from the table
+    /// its sumchecks read. The batched opening rejects it, for every block (each committed table
+    /// and the Libra masks), and a weakened protocol that leaves that block's claims out of the
+    /// batch accepts the same tampering.
+    #[test]
+    fn tooth_a_tampered_block_is_caught_by_its_batched_claims() {
+        let desc = common::load(common::KRIPKE_BOX_CBOR, common::KRIPKE_BOX_PIN);
+        let w = common::box_witness(&desc, &common::BOX_EDGES, &[0, 4, 9]);
+        let blocks = Schedule::new(&desc).committed.len() + 1;
+        assert!(blocks >= 2);
+        let run = |tamper: Option<usize>, drop: Option<usize>| {
+            teeth::TAMPER_BLOCK.set(tamper);
+            teeth::DROP_BLOCK.set(drop);
+            let (proof, _) = prove_zk(&w, &mut XofRng::from_seed([3; 32]), &mut Transcript::new(common::PROTOCOL)).unwrap();
+            let got = verify_zk(&w.public_inputs(), &proof, &mut Transcript::new(common::PROTOCOL));
+            teeth::TAMPER_BLOCK.set(None);
+            teeth::DROP_BLOCK.set(None);
+            got
+        };
+        run(None, None).expect("honest proof verifies");
+        for b in 0..blocks {
+            assert!(matches!(run(Some(b), None), Err(ZkVerifyError::Whir(_))), "tampered block {b} is rejected by the batched opening");
+            run(Some(b), Some(b)).unwrap_or_else(|e| panic!("without block {b}'s claims the tampered block {b} passes: {e:?}"));
+        }
+    }
     use dsig_field::ext5::limb_kronecker_point;
 
     /// A lifted table runs the same sumcheck as its explicit replication: the same round
