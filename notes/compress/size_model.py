@@ -25,7 +25,7 @@ def model(n, kappa_t, kappa_l, lanes, k1, kw, arity, limbs, final_bits, d0=32, d
     return best
 for label, args in [
     ("X^64+1, as shipped (rank 12, 3 lanes)", (64, 12, 12, 3, 3, 4, 4, 2, 26)),
-    ("Phi_71, rank 9 tiers, rank 15 LaBRADOR, 1 lane, arity 4", (70, 9, 15, 1, 2, 2, 4, 2, 35)),
+    ("Phi_71, rank 9 tiers, rank 12 LaBRADOR, 1 lane, arity 3", (70, 9, 12, 1, 2, 2, 3, 2, 30)),
 ]:
     t, r, c, x, f, n0 = model(*args)
     print(f"{label}: witness {n0} rings, {r} rounds; commitments {c/1024:.1f} + cross {x/1024:.1f} + final {f/1024:.1f} = {t/1024:.1f} KiB")
@@ -50,7 +50,7 @@ def model_outer(n, kappa_t, kappa_l, kappa_o, lanes, k1, kw, arity, limbs, final
         if best is None or total < best[0]:
             best = (total, rounds, sent * ring_b, fin, widths[-1])
     return best
-t, r, s, f, bw = model_outer(70, 9, 15, 15, 1, 2, 2, 4, 2, 35)
+t, r, s, f, bw = model_outer(70, 9, 12, 12, 1, 2, 2, 3, 2, 30)
 print(f"Phi_71 + outer commitments: {r} rounds, sent {s/1024:.1f} + final {f/1024:.1f} ({bw} rings) = {t/1024:.1f} KiB")
 t, r, s, f, bw = model_outer(64, 12, 12, 12, 3, 3, 4, 4, 2, 26)
 print(f"X^64+1 + outer commitments: {r} rounds, sent {s/1024:.1f} + final {f/1024:.1f} ({bw} rings) = {t/1024:.1f} KiB")
