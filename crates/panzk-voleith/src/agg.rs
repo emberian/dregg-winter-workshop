@@ -37,8 +37,9 @@
 //!
 //! **Soundness.** The PCS binds the table before `chall1`. Given the committed `(c, d)`, the
 //! verifier's checks are the plain verifier's on that `(c, d)`, evaluated by three sumcheck
-//! stages and one random linear combination. Lean: `PanZk.Zkvm.VoleAggRbr` composes the plain
-//! rounds (`VoleQsRbr`) with these.
+//! stages and one random linear combination. Lean: `PanZk.Zkvm.VoleAggRbr` bounds each of
+//! these rounds from the parameters, beside the plain rounds (`VoleQsRbr`). The link from this
+//! file's tables to those bounds is named there, not proved.
 
 use dsig_binfield::poly::eq_table;
 use dsig_binfield::{BinTarget, BinTranscript};
@@ -432,7 +433,7 @@ impl CoVerifier for QsVerifier<'_> {
         let y1 = (1..self.params.tau()).fold(delta * proof.cols[0], |acc, i| acc + self.deltas[i] * proof.cols[i]);
         let y2 = (1..self.params.tau()).fold(Gf::ZERO, |acc, i| acc + b.beta[i - 1] * proof.cols[i]);
         if reduced2 != p_r * y1 + w_r * y2 {
-            return Err(VoleError::Quicksilver);
+            return Err(VoleError::Linear);
         }
         t.absorb_ext(LABEL_COLS, &proof.cols);
         let rc = t.challenge_exts(self.ts.sel_vars);
@@ -553,6 +554,26 @@ fn finish_agg(msg1: Msg1, st: ProverState<'_>, params: &Params, lie: Lie) -> Res
         qs,
         opening,
     })
+}
+
+/// The hidden leaves a proof was made under (soundness tests, to aim a lie at a tree whose
+/// hidden index leaves it out of the consistency hash).
+#[doc(hidden)]
+pub fn hidden_of(inst: &Instance<'_>, params: &Params, proof: &AggProof) -> Result<Vec<usize>, VoleError> {
+    let shape = Shape::new(inst, params)?;
+    let ts = TableShape::new(&shape, params);
+    let mut t = BinTranscript::new(b"panzk-voleith/agg");
+    let stmt = statement(&shape, &proof.iv, &proof.h_com);
+    SpineVerifier::new(ts.layout(), &proof.opening.commitment, BinTarget::Qrom128, &stmt, &mut t).map_err(|_| VoleError::Shape("table"))?;
+    let _c1 = seed(&mut t);
+    absorb_words(&mut t, &proof.u_hash);
+    t.absorb(LABEL_MSG, &proof.h_v);
+    proof.hc.iter().for_each(|x| absorb_words(&mut t, x));
+    t.absorb_ext(LABEL_MSG, &proof.cstar);
+    let _c2 = seed(&mut t);
+    t.absorb_ext(LABEL_MSG, &[proof.msg3.a_tilde, proof.msg3.b_tilde]);
+    let c3seed = seed(&mut t);
+    Ok(decode_delta(params, &chall3_at(&chall3_prefix(&c3seed, &proof.msg3), proof.ctr)).0)
 }
 
 /// Verify an aggregate proof of `inst`.
