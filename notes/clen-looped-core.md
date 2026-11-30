@@ -42,7 +42,16 @@ CLEN's pieces:
   - There is no wrap while `T + s <= n`. At `n = 512` a 256-token batch can carry shifts of up to 256, not the
     proposal's 1,024-token window. That needs either a larger ring or half-occupied ciphertexts.
   - Public taps cost one memory pass per tap and channel, about 0.7 µs. At `d = 1024` with 16 taps that is
-    11 ms per 512 tokens, under 0.1% of a block in every row of the table below.
+    11 ms per 512 tokens and plaintext prime, under 0.1% of a block in every row of the table below.
+  - **The cheap case is taps shared by a ciphertext's 18 channels.** An operand ciphertext holds 18 channels,
+    one per `W`-slot (`encode_x` in `c127_ctct_lora.rs`).
+    - A tap shared by all 18 is the small-norm multiplier `w X^s`, and it grows the noise by `|w|`.
+    - Per-channel (depthwise) taps, as in CLEN and in `clen_train.py`, need a slot-encoded multiplier.
+      `TMod::encode` gives it coefficients up to `t / 2 ~ 2^20`, so it grows the noise by about `N t / 2 ~ 2^33`.
+      The measured output noise has about 27 bits of margin (`2^79.9` against `Q / 2 = 2^107`). Depthwise taps
+      therefore need a fresh encryption after the convolution, or a larger modulus.
+    - The training study uses depthwise taps. A grouped variant with taps shared by 18 channels was not
+      trained.
 - **Elementwise products: not native.**
   - CLEN's bilinear gate `(z W_1) * (z W_2)`, its router square `<r_e, z>^2` and its gate-times-expert product
     are all elementwise over (token, channel).
@@ -84,16 +93,16 @@ for one plaintext prime, and exact CRT runs both, so every device and bus figure
 
 | `d` | Weights | Mixer | Compute (8 applications) | Conversions' share | Refreshes | Refresh transfer | Total per 512 tokens | Per token, 512-token prefill |
 |---:|---|---|---:|---:|---:|---:|---:|---:|
-| 1024 | public | router | 135 s | 97% | 39 | 19 s | 154 s | 302 ms |
-| 1024 | public | dense bilinear | 134 s | 98% | 35 | 16 s | 149 s | 291 ms |
-| 2048 | public | router | 271 s | 97% | 39 | 38 s | 310 s | 605 ms |
-| 2048 | public | dense bilinear | 269 s | 97% | 35 | 31 s | 300 s | 585 ms |
+| 1024 | public | router | 136 s | 97% | 35 | 13 s | 149 s | 290 ms |
+| 1024 | public | dense bilinear | 134 s | 98% | 31 | 14 s | 148 s | 289 ms |
+| 2048 | public | router | 272 s | 96% | 35 | 26 s | 298 s | 583 ms |
+| 2048 | public | dense bilinear | 269 s | 97% | 35 | 31 s | 301 s | 587 ms |
 
-- **Secret weights.** Every weight product is then a `ct x ct` product. The refresh count does not change,
-  because magnitude, not noise, forces the refreshes. The totals rise by 4%.
+- **Secret weights.** Every weight product is then a `ct x ct` product. Magnitude still forces most of the
+  refreshes; the router needs 39 instead of 35. The totals rise by 4-8%.
 - **Decoding.** One token at a time does not amortise the 512-token ring, so a decoded token costs the whole
-  per-512-token total: 149-310 s.
-- **Refreshes are round trips.** Thirty-five to thirty-nine per pass means as many network round trips and
+  per-512-token total: 148-301 s.
+- **Refreshes are round trips.** Thirty-one to thirty-nine per pass means as many network round trips and
   client decrypt/encrypt steps, neither of which is counted.
 
 Inputs and assumptions (`MEASURED` and `ASSUMED` in the script and the JSON):
@@ -108,7 +117,8 @@ Inputs and assumptions (`MEASURED` and `ASSUMED` in the script and the JSON):
     so it may be low. Read it as within about 2x either way.
   - A `ct x pt` tensor costs half a `ct x ct` tensor and needs no relinearization. It is not built in the RLWE
     datapath.
-  - Fixed-point residual gates take 8 bits.
+  - Activations start, and return from a refresh, as INT8 (7 bits of magnitude). Fixed-point residual gates
+    take 8 bits.
   - Client-side work and network latency are not counted.
 
 What the table says, and what it does not:
@@ -117,7 +127,7 @@ What the table says, and what it does not:
   - Its arithmetic, `8 x 30 ms + 16 x 9 ms`, uses the per-batch relinearization time. Read per 512-token
     batch, it is 0.75 ms/token, and the corrected model is about 400x that.
   - Read per token, the corrected model gives 290-630 ms over a 512-token prefill at `d = 1024-2048`.
-  - Single-stream decoding gives 149-310 s per token.
+  - Single-stream decoding gives 148-301 s per token.
   - The sources of the gap:
     - the router's gate times the expert output is a second sequential product;
     - elementwise products need packing conversions (93-98% of compute) and new plaintext primes;
@@ -129,7 +139,7 @@ What the table says, and what it does not:
   non-causal bilinear attention, `(Q K^T) V`: `Q K^T` is exactly `sum_k q_k(X) k_k(Z)`. Its layout transposes and
   its causal mask are not costed here.
 - **The router costs about the same time as the dense mixer, plus twice the product depth** (16 against 8;
-  39 refreshes against 35). Evaluating every expert removes any sparsity saving, so the router has to win on
+  35 refreshes against 31 at `d = 1024`). Evaluating every expert removes any sparsity saving, so the router has to win on
   quality to be worth keeping. Section 3 tests that.
 - **These are estimates on measured primitives, not measurements of CLEN.**
 
