@@ -35,6 +35,8 @@ mod check;
 mod gates;
 #[path = "sarvam_moe_3proc/moe.rs"]
 mod moe;
+#[path = "sarvam_moe_3proc/pir.rs"]
+mod pir;
 #[path = "sarvam_moe_3proc/reference.rs"]
 mod reference;
 #[path = "sarvam_moe_3proc/weights.rs"]
@@ -68,7 +70,8 @@ pub fn strategy(name: &str) -> Result<Box<dyn ExpertAccess>, String> {
         "dense" => Box::new(moe::Dense),
         "dlsn" => Box::new(moe::Dlsn { cols: None }),
         "union" => Box::new(moe::Union),
-        _ => return Err(format!("unknown strategy {name} (leaky, dense, dlsn, union)")),
+        "pir" => Box::new(moe::PirExperts::new(urandom32())),
+        _ => return Err(format!("unknown strategy {name} (leaky, dense, dlsn, union, pir)")),
     })
 }
 

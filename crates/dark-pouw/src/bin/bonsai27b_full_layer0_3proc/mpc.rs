@@ -393,6 +393,13 @@ impl Party {
         self.dk[(self.id + 1) % 3]
     }
 
+    /// `Delta_i` for `i != id`: the MAC key parts this custodian holds. A gate outside this module that receives a dealt
+    /// payload `(Delta_a + Delta_b) alpha` completes its MAC share with `Delta_d alpha` (`sarvam_moe_3proc/pir.rs`).
+    pub fn key_part(&self, i: usize) -> u64 {
+        assert_ne!(i, self.id, "custodian {} does not hold Delta_{i}", self.id);
+        self.dk[i]
+    }
+
     /// `x + c` elementwise for a public vector `c`.
     pub fn add_public_vec(&self, x: &Au, c: &[u64]) -> Au {
         let k = self.kappa();

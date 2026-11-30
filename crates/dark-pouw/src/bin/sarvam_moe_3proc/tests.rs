@@ -168,7 +168,7 @@ fn every_strategy_matches_leaky_and_the_cleartext_reference() {
     assert!(scale > 0.05, "reference output too small to compare ({scale})");
     let e_ref = max_err(&leaky, &r.y);
     assert!(e_ref < 2e-3 * scale.max(1.0), "leaky vs reference: {e_ref} (scale {scale})");
-    for name in ["dense", "dlsn", "union"] {
+    for name in ["dense", "dlsn", "union", "pir"] {
         let y = open_y(&run_strategy(name, t, None, false));
         let e = max_err(&y, &leaky);
         assert!(e < 2e-3 * scale.max(1.0), "{name} vs leaky: {e} (scale {scale})");
@@ -221,4 +221,60 @@ fn rejects_forged_scatter_product() {
 #[test]
 fn rejects_wrong_weighted_row_copy_in_the_scatter() {
     caught_only_by_freivalds("dlsn", "hw_forward", 2);
+}
+
+/// Table `2^n x w` with distinct rows.
+fn pir_table(n: usize, w: usize) -> Vec<i32> {
+    (0..(1usize << n) * w).map(|q| ((q * 7919) % 100_003) as i32 - 50_000).collect()
+}
+
+fn run_pir(n: usize, w: usize, idx: Vec<i64>, tamper: Option<(&'static str, usize)>) -> Vec<Result<Vec<u64>, String>> {
+    let tag = format!("pir-{n}-{}", tamper.map(|x| x.0).unwrap_or("none"));
+    run3(&tag, move |id, p, _| {
+        if let Some((class, who)) = tamper {
+            if who == id {
+                p.tamper = Some(class.into());
+            }
+        }
+        let table = pir_table(n, w);
+        let ia = input(p, id, &idx);
+        let mut own = Stream::new(&[id as u8 + 1; 32], "test/pir-own", 0);
+        let (y, _) = pir::pir_lookup(p, &table, n, w, &ia, 0, &mut own);
+        p.flush();
+        y.v
+    })
+}
+
+#[test]
+fn pir_lookup_returns_the_exact_rows_at_the_domain_edges() {
+    let (n, w) = (6usize, 5usize);
+    let idx = vec![0i64, 63, 17, 17, 1];
+    let table = pir_table(n, w);
+    let want: Vec<u64> = idx.iter().flat_map(|&i| table[i as usize * w..(i as usize + 1) * w].iter().map(|&v| fp_from_i128(v as i128))).collect();
+    assert_eq!(open(&run_pir(n, w, idx, None)), want);
+}
+
+#[test]
+fn rejects_pir_keys_at_a_shifted_point() {
+    // a consistent DPF pair at r + 1: a valid unit vector, but not at the authenticated r
+    let per = run_pir(6, 3, vec![5, 9], Some(("pir_key_point", 0)));
+    assert!(per.iter().any(|r| r.is_err()), "keys at a shifted point were accepted");
+}
+
+#[test]
+fn rejects_wrong_pir_key_share_payload() {
+    // the MAC payload is (Delta_a + Delta_b + 1), not (Delta_a + Delta_b)
+    let per = run_pir(6, 3, vec![5, 9], Some(("pir_key_payload", 0)));
+    assert!(per.iter().any(|r| r.is_err()), "a wrong MAC payload was accepted");
+}
+
+#[test]
+fn rejects_an_evaluator_shifting_its_unit_vector_share() {
+    let per = run_pir(6, 3, vec![5, 9], Some(("pir_eval_share", 1)));
+    assert!(per.iter().any(|r| r.is_err()), "an evaluator's shifted share was accepted");
+}
+
+#[test]
+fn rejects_a_forged_product_with_a_pir_fetched_block() {
+    caught_only_by_freivalds("pir", "pir_gate_up_local", 1);
 }
