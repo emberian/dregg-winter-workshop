@@ -30,11 +30,11 @@
 //! per plane as `C_t = (A W~_t) S_t^{-1}` ([`derandomize_product`]), before the CRT.
 //!
 //! [`RegisteredWeight`] is the registry record: the weight's dims, the tile size `r`, the plane primes and the Merkle
-//! root over the same `B` strip leaves [`Job::commit`] hashes, in the same `(t, bl, bj, sv)` order. A [`WeightOpening`]
+//! root over the same `B` strip leaves [`crate::pouw::Job::commit`] hashes, in the same `(t, bl, bj, sv)` order. A [`WeightOpening`]
 //! is the winning block's `r / 16` strips with their paths in that tree.
 
 use crate::field::Prime;
-use crate::pouw::{extract_b_strip, strip_leaf_hash, DigestMode, Dims, Header, Job, SUB_R};
+use crate::pouw::{extract_b_strip, strip_leaf_hash, DigestMode, Dims, Header, SUB_R};
 use crate::proof_freivalds::{verify_winning_tile, WinningTileProof};
 use crate::xof::{merkle_verify, Digest, Merkle};
 
