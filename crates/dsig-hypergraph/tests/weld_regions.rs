@@ -99,7 +99,10 @@ fn pinned_lean_circuits_equal_the_rust_lowering() {
     for h in hand {
         assert!(names.contains(&h), "{h} is pinned");
     }
-    assert_eq!(pinned.len(), pan.len() + hand.len());
+    // The rest are the regions `dsig-catena` proves (its `tests/weld_pins.rs`).
+    let catena = names.iter().filter(|n| n.starts_with("catena_")).count();
+    assert!(catena > 0);
+    assert_eq!(pinned.len(), pan.len() + hand.len() + catena);
 }
 
 /// A region that is not pinned has no circuit; neither has a pinned region at other widths.
@@ -184,7 +187,9 @@ fn hint_table_fills_the_honest_witness() {
             assert_eq!(&out[..p.circuit.n_outputs], &want[..], "{name}: outputs differ from Region::eval");
             filled += 1;
         }
-        assert!(filled >= 4, "{name}: only {filled} sample inputs have an honest witness");
+        // The regions of `dsig-catena` are checked on their own honest samples there
+        // (`tests/weld_pins.rs`); random inputs rarely stay in their proof regime.
+        assert!(filled >= 4 || name.starts_with("catena_"), "{name}: only {filled} sample inputs have an honest witness");
     }
     // The boundary vectors that must have an honest witness: equal operands of the comparisons,
     // and the untaken arm's overflow.
