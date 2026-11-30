@@ -139,7 +139,7 @@ fn pinned_steps_agree_with_the_lean_evaluator() {
         assert_eq!(step.hg.eval(&csv(f[3])).unwrap(), csv(f[4]), "{}", f[0]);
         n += 1;
     }
-    assert_eq!(n, training_steps().len() - 1, "every step but the bench one has a KAT line");
+    assert_eq!(n, training_steps().len() - 2, "every step but the two bench ones has a KAT line");
 }
 
 /// A source, parameter count or learning rate with no emitted step is refused.

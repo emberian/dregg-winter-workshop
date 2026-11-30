@@ -37,17 +37,17 @@ pub const OPTICS_PIN: &str = "311078e71d8d7a7f613213d0560a070bd3b10e68c27285ccf0
 /// forward of `agentic_pipeline` (`Dsig.Hypergraph.modelBundle`).
 pub const MODEL_CIRCUITS_CBOR: &[u8] = include_bytes!("../../descriptors/model_circuits.dsig.cbor");
 /// `TurboSHAKE256(MODEL_CIRCUITS_CBOR, 0x21, 32)`.
-pub const MODEL_CIRCUITS_PIN: &str = "2994dd639f2dfc773bf83f4ab1c847ef4b8f2a02f80e202324d10449dfd64679";
+pub const MODEL_CIRCUITS_PIN: &str = "f72828f2410ef2f421ff7cff94e8562ac28e071ce5321b4d53b905fb0fa1bce0";
 
 /// The optics of the model circuits (`Dsig.Hypergraph.modelOptics`).
 pub const MODEL_OPTICS_CBOR: &[u8] = include_bytes!("../../descriptors/model_optics.dsig.cbor");
 /// `TurboSHAKE256(MODEL_OPTICS_CBOR, 0x21, 32)`.
-pub const MODEL_OPTICS_PIN: &str = "5971579d06cc60748af63ed988e0aed42a67d5a0c90881cdc7e2617d4c01d108";
+pub const MODEL_OPTICS_PIN: &str = "c2770ea581795196a09e350fff83b2b9f135cc8c947bdb7b64d6b56824cd2574";
 
 /// The training steps (`Dsig.Hypergraph.stepFixtures`).
 pub const TRAINING_STEPS_CBOR: &[u8] = include_bytes!("../../descriptors/training_steps.dsig.cbor");
 /// `TurboSHAKE256(TRAINING_STEPS_CBOR, 0x21, 32)`.
-pub const TRAINING_STEPS_PIN: &str = "45f63d422ff2afadeb2c38c8f052560c337967fd46b3c9e3218e359d15611fd4";
+pub const TRAINING_STEPS_PIN: &str = "05b7e826ca33ef2bb538166f208b2bc305cef55ec396156da98559b2314b9c26";
 
 /// The links of the chained-training steps (`Dsig.Hypergraph.linkFixtures`).
 pub const CHAIN_LINKS_CBOR: &[u8] = include_bytes!("../../descriptors/chain_links.dsig.cbor");
@@ -57,12 +57,12 @@ pub const CHAIN_LINKS_PIN: &str = "3c39a3bd3a9440e3602946db744c78b825dd7c889dc20
 /// The circuits of `examples/bench.rs` (`Dsig.Hypergraph.benchBundle`); loaded only by the bench.
 pub const BENCH_CIRCUITS_CBOR: &[u8] = include_bytes!("../../descriptors/bench_circuits.dsig.cbor");
 /// `TurboSHAKE256(BENCH_CIRCUITS_CBOR, 0x21, 32)`.
-pub const BENCH_CIRCUITS_PIN: &str = "2931ab11af1e385c288774bca766846532582c790eb06d40eff7ae9897122c1a";
+pub const BENCH_CIRCUITS_PIN: &str = "f9635ae8d43ce3617d46ed8be053a33a94cdf280aa58fcd9551c53103c14e877";
 
 /// The optic of the bench recurrence (`Dsig.Hypergraph.benchOptics`).
 pub const BENCH_OPTICS_CBOR: &[u8] = include_bytes!("../../descriptors/bench_optics.dsig.cbor");
 /// `TurboSHAKE256(BENCH_OPTICS_CBOR, 0x21, 32)`.
-pub const BENCH_OPTICS_PIN: &str = "91f117f9ab58e610de378902008f71710a96465cd9a0dcd841a0a59229879d74";
+pub const BENCH_OPTICS_PIN: &str = "000fca1a37015a9d0352a05e3bc040e3571f4c2bd62ef65183d2310ceb83359f";
 
 const MAX_BYTES: usize = 1 << 24;
 
