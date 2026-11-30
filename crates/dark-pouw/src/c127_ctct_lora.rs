@@ -1310,6 +1310,66 @@ impl<'r> C127CtCt<'r> {
         RVecCt { k, b, a, seed_a: Some(seed_a) }
     }
 
+    /// Multiplies `R`-ciphertext `kk` of `ct` by the plaintext `R` element whose slot form is
+    /// `plain[kk * rlen..]` (`[l][x]`: one polynomial in `X` per `W`-slot). In each `W`-slot this is the
+    /// negacyclic product over `X` of the message and the plaintext polynomial. No key switch: `(b, a)` both
+    /// scale, so the ciphertext decrypts to `p (m + t e)`; the noise grows by the plaintext's norm.
+    pub fn mul_plain_rvec(&self, ct: &RVecCt, plain: &[i64]) -> RVecCt {
+        let ring = self.ring;
+        let (n, rl) = (ring.n, ring.rlen());
+        assert_eq!(plain.len(), ct.k * rl);
+        let coeffs: Vec<Vec<i64>> = par_map(ct.k, |kk| self.tm.encode(&plain[kk * rl..(kk + 1) * rl], n));
+        let (mut b, mut a) = (ct.b.clone(), ct.a.clone());
+        for j in 0..L {
+            let pr = &ring.pr[j];
+            let pe: Vec<Vec<u64>> = par_map(ct.k, |kk| {
+                let mut c: Vec<u64> = coeffs[kk].iter().map(|&v| pr.from_i64(v)).collect();
+                ring.fwd_r(j, &mut c);
+                c
+            });
+            for (part, src) in [(&mut b[j], &ct.b[j]), (&mut a[j], &ct.a[j])] {
+                par_chunks_mut(part, rl, |kk, row| {
+                    for (d, (&s, &p)) in row.iter_mut().zip(src[kk * rl..(kk + 1) * rl].iter().zip(&pe[kk])) {
+                        *d = pr.mul(s, p);
+                    }
+                });
+            }
+        }
+        RVecCt { k: ct.k, b, a, seed_a: None }
+    }
+
+    /// Per-channel causal convolution along the token axis of a left operand laid out by
+    /// [`Self::encode_x`] (token `tok` is the coefficient of `X^tok`, channel `l k1 + kk` is `W`-slot `l` of
+    /// ciphertext `kk`): `y[tok][c] = sum_{tau <= tok} kernels[c][tau] x[tok - tau][c]`, `kernels` laid out
+    /// `[c * taps + tau]`. This is a linear time-invariant sequence mixer with public coefficients, one
+    /// plaintext multiplication per ciphertext. Refused when `t_tok + taps - 1 > n`: the product is negacyclic
+    /// in `X`, so a later token would wrap onto an earlier one with its sign flipped. The result is exact
+    /// while every output stays below `t / 2` in absolute value; that is the caller's magnitude budget.
+    pub fn causal_conv(&self, ct: &RVecCt, kernels: &[i64], sh: &LoraShape, taps: usize) -> Result<RVecCt, &'static str> {
+        let (n, rl) = (self.ring.n, self.ring.rlen());
+        if taps == 0 || kernels.len() != sh.k_in * taps {
+            return Err("kernels must hold taps coefficients for each of k_in channels");
+        }
+        if sh.t_tok + taps - 1 > n {
+            return Err("t_tok + taps - 1 exceeds n: the negacyclic product would wrap");
+        }
+        if ct.k != sh.k1 {
+            return Err("ciphertext count does not match the shape's k1");
+        }
+        let mut plain = vec![0i64; sh.k1 * rl];
+        for kk in 0..sh.k1 {
+            for l in 0..DEG_W {
+                let col = l * sh.k1 + kk;
+                if col < sh.k_in {
+                    for tau in 0..taps {
+                        plain[kk * rl + l * n + tau] = kernels[col * taps + tau];
+                    }
+                }
+            }
+        }
+        Ok(self.mul_plain_rvec(ct, &plain))
+    }
+
     /// `left ⊛ right`: per `(prime, slot)` the `(2n x K) * (K x 2n)` product of `[b_u; a_u]` and `[b_v, a_v]`.
     pub fn tensor(&self, left: &RVecCt, right: &RVecCt) -> TensorCt {
         let ring = self.ring;
@@ -2798,4 +2858,96 @@ mod tests {
         let b5 = GaloisKeys::split(N_SECURE);
         assert_eq!((2 * b5, N_SECURE / (2 * b5) - 1), (32, 15));
     }
+
+    fn conv_case(sh: &LoraShape, taps: usize, seed: u64) -> (Vec<i8>, Vec<i64>) {
+        let mut s = seed;
+        let x = rnd_i8(&mut s, sh.t_tok * sh.k_in);
+        let k: Vec<i64> = rnd_i8(&mut s, sh.k_in * taps).into_iter().map(|v| v as i64 % 9).collect();
+        (x, k)
+    }
+
+    fn causal_conv_clear(x: &[i8], k: &[i64], sh: &LoraShape, taps: usize) -> Vec<i64> {
+        (0..sh.t_tok * sh.k_in)
+            .map(|i| {
+                let (tok, c) = (i / sh.k_in, i % sh.k_in);
+                (0..taps.min(tok + 1)).map(|tau| k[c * taps + tau] * x[(tok - tau) * sh.k_in + c] as i64).sum()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn causal_conv_decrypts_to_the_per_channel_causal_convolution_and_feeds_the_matrix_product() {
+        let ring = C127Ring::new(16);
+        let (n, rl) = (ring.n, ring.rlen());
+        let seeds = SeedSource::FixedForBenchmark(b"c127-conv-test");
+        let t = T_PRIMES[0];
+        let fhe = C127CtCt::keygen(&ring, t, RelinMode::HybridR2, &seeds);
+        // t_tok + taps - 1 = 16 = n: the longest kernel that does not wrap
+        let (sh, taps) = (LoraShape::new(n, 10, 50, 4, 70), 7);
+        let (x, k) = conv_case(&sh, taps, 0xC0DE);
+        let want = causal_conv_clear(&x, &k, &sh, taps);
+        let ct = fhe.encrypt(&fhe.encode_x(&x, &sh), sh.k1, &seeds);
+        let y = fhe.causal_conv(&ct, &k, &sh, taps).expect("fits");
+        let (d, _) = fhe.decrypt_rvec(&y);
+        let tt = t as i64;
+        for tok in 0..sh.t_tok {
+            for c in 0..sh.k_in {
+                let (kk, l) = (c % sh.k1, c / sh.k1);
+                assert_eq!((d[kk * rl + l * n + tok] - want[tok * sh.k_in + c]).rem_euclid(tt), 0, "tok {tok} ch {c}");
+            }
+        }
+        // the mixed operand is still a left operand: (conv X) A through the ct x ct tensor
+        let mut s = 0xA11CEu64;
+        let a = rnd_i8(&mut s, sh.k_in * sh.r);
+        let ct_a = fhe.encrypt(&fhe.encode_a(&a, &sh), sh.k1, &seeds);
+        let tc = fhe.tensor(&y, &ct_a);
+        let (p1, _) = fhe.decrypt_r2(&[&tc.c[0], &tc.c[1], &tc.c[2], &tc.c[3]]);
+        for l in 0..DEG_W {
+            for tok in 0..sh.t_tok {
+                for j in 0..sh.r {
+                    let w: i64 = (0..sh.k1)
+                        .map(|kk| l * sh.k1 + kk)
+                        .filter(|&c| c < sh.k_in)
+                        .map(|c| want[tok * sh.k_in + c] * a[c * sh.r + j] as i64)
+                        .sum();
+                    assert_eq!((p1[(l * n + tok) * n + j] - w).rem_euclid(tt), 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn causal_conv_refuses_a_kernel_that_would_wrap() {
+        let ring = C127Ring::new(16);
+        let seeds = SeedSource::FixedForBenchmark(b"c127-conv-test");
+        let fhe = C127CtCt::keygen(&ring, T_PRIMES[0], RelinMode::HybridR2, &seeds);
+        let (sh, taps) = (LoraShape::new(ring.n, 10, 50, 4, 70), 8);
+        let (x, k) = conv_case(&sh, taps, 0xC0DE);
+        let ct = fhe.encrypt(&fhe.encode_x(&x, &sh), sh.k1, &seeds);
+        assert!(fhe.causal_conv(&ct, &k, &sh, taps).is_err());
+        assert!(fhe.causal_conv(&ct, &k[1..], &sh, taps).is_err(), "a short kernel table is refused");
+        // Without the check the same kernel wraps: token 9 times tap 7 lands on X^16 = -1, i.e. on token 0
+        // with its sign flipped, and token 0 no longer decrypts to the causal convolution.
+        let (n, rl) = (ring.n, ring.rlen());
+        let mut plain = vec![0i64; sh.k1 * rl];
+        for kk in 0..sh.k1 {
+            for l in 0..DEG_W {
+                let c = l * sh.k1 + kk;
+                if c < sh.k_in {
+                    for tau in 0..taps {
+                        plain[kk * rl + l * n + tau] = k[c * taps + tau];
+                    }
+                }
+            }
+        }
+        let (d, _) = fhe.decrypt_rvec(&fhe.mul_plain_rvec(&ct, &plain));
+        let want = causal_conv_clear(&x, &k, &sh, taps);
+        let tt = T_PRIMES[0] as i64;
+        let wrapped = (0..sh.k_in).filter(|&c| {
+            let (kk, l) = (c % sh.k1, c / sh.k1);
+            (d[kk * rl + l * n] - want[c]).rem_euclid(tt) != 0
+        });
+        assert!(wrapped.count() > sh.k_in / 2, "the wrap corrupts token 0 of most channels");
+    }
+
 }
