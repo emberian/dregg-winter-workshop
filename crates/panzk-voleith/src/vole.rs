@@ -189,8 +189,8 @@ pub fn small_vole_prover(seeds: &[Seed], iv: &[u8; 16], tree: u32, lhat: usize, 
 }
 
 /// The verifier's small VOLE of one tree: `Q_i[b] = sum_{j != h} (j_b + h_b) r_{i,j}`, which
-/// is [`convert`]'s column `b` on the leaves re-indexed by `j' = j + h`, the hidden leaf (at
-/// `j' = 0`) being zero.
+/// is [`convert`]'s column `b` on the leaves re-indexed by `j' = j XOR h` (bit `b` of `j'` is
+/// `j_b + h_b`), the hidden leaf (at `j' = 0`) being zero.
 pub fn small_vole_verifier(seeds: &[Option<Seed>], iv: &[u8; 16], tree: u32, lhat: usize, k: usize, hidden: usize) -> Vec<Vec<u64>> {
     convert(k, words(lhat), |j, r| match &seeds[j ^ hidden] {
         Some(sd) => {

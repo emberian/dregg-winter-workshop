@@ -112,13 +112,13 @@ fn main() {
     let log_cells = sh.log_cells();
     let mut mem: Vec<Vec<Lin>> = vec![vec![Lin { c: false, ws: vec![] }; 64]; sh.cells()];
     let mut read_at: Vec<Option<Vec<Lin>>> = vec![None; sh.schedule().len()];
-    let mut next_input = 0;
     let last_hout = |i: usize, j: usize| remap(&sha.outputs()[32 * i + j], &|w| sw(blocks - 1, w));
     for (cycle, ev) in sh.schedule().into_iter().enumerate() {
         let (request, cell) = match ev {
             Event::Input(cell) => {
-                mem[cell] = (0..64).map(|b| wire(m0 + 64 * next_input + b)).collect();
-                next_input += 1;
+                // Message cell `cell` is input slot `cell` (magic, length, then the payload).
+                assert!(cell < cells_in, "an input event writes a message cell");
+                mem[cell] = (0..64).map(|b| wire(m0 + 64 * cell + b)).collect();
                 continue;
             }
             Event::Idle => {
