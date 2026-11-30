@@ -744,6 +744,19 @@ pub fn challenges(inst: &Instance<'_>, params: &Params, proof: &Proof) -> Result
     Ok((c1, c2, chall3(&c2, &proof.msg3, proof.ctr)))
 }
 
+/// What a verifier knows after checking a Fiat-Shamir proof: the key of every wire, `Delta`
+/// and the batching coefficients `chi`. For distinguishers in the zero-knowledge test.
+#[doc(hidden)]
+pub fn verifier_view(inst: &Instance<'_>, params: &Params, proof: &Proof) -> Result<(Vec<Gf>, Gf, Vec<Gf>), VoleError> {
+    let shape = Shape::new(inst, params)?;
+    check_shapes(&shape, params, &proof.msg1, &proof.msg2, &proof.openings)?;
+    let (_, c2, c3) = challenges(inst, params, proof)?;
+    let (hidden, delta) = decode_delta(params, c3);
+    let v = view(&shape, params, &proof.msg1, &proof.openings, &hidden, delta)?;
+    let (key, _) = v.wire_keys(inst, &shape, &proof.msg2.d);
+    Ok((key, delta, chis(&c2, shape.constraints(inst))))
+}
+
 /// The honest-verifier simulator: a transcript for the challenges `(chall1, chall2, chall3)`
 /// without a witness. The GGM trees are honest; the corrections, `d`, `u~` and `A~` are
 /// uniform; `h_V` and `B~` are the values the verifier's two checks force.
