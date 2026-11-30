@@ -251,3 +251,52 @@ impl<'a> ProdCheck<'a> {
         self.items.len()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `replicate` on a value pair-held by custodians 1 and 2 (custodian 0 holds zero, as after a pair primitive):
+    /// custodian 1 receives `X'_2` and holds its own share and the seed it shares with 2, which together do not give
+    /// the value; the forwarded copies still sum to it. Dropping the zero sharing would make `x_1 + X'_2 = X`.
+    #[test]
+    fn replicated_copy_of_a_pair_held_value_does_not_give_it_to_the_receiver() {
+        const X: u64 = 123_456_789;
+        let r = 987_654_321u64;
+        let dir = std::env::temp_dir().join(format!("rep-hand-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(dir.join("client.sock")).unwrap();
+        let client = std::thread::spawn(move || (0..3).map(|_| Link::new(listener.accept().unwrap().0).unwrap()).collect::<Vec<_>>());
+        let hs: Vec<_> = (0..3)
+            .map(|id| {
+                let dir = dir.clone();
+                std::thread::spawn(move || {
+                    let pair: [[u8; 32]; 3] = std::array::from_fn(|j| [(id.min(j) * 3 + id.max(j)) as u8 + 21; 32]);
+                    let kvpair: [[u8; 32]; 3] = std::array::from_fn(|j| [(id.min(j) * 3 + id.max(j)) as u8 + 41; 32]);
+                    let mut p = Party::new(Mesh::start(id, &dir, false).unwrap(), pair, [id as u8 + 70; 32]);
+                    let mut seeds = RepSeeds { id, pair: kvpair, call: 0 };
+                    let share = match id {
+                        1 => r,
+                        2 => fp61_sub(X, r),
+                        _ => 0,
+                    };
+                    let x = Au { v: vec![share], m: vec![0] };
+                    let rep = replicate(&mut p, &mut seeds, &x, "none", 0);
+                    // Custodian 1's readings: own raw share plus the received copy, with and without the term of the
+                    // copy's zero sharing it can expand (the seed of the pair {1, 2}).
+                    let readings = (id == 1).then(|| {
+                        let plain = fp61_add(r, rep.next[0]);
+                        [plain, fp61_add(plain, Stream::new(&kvpair[2], "rep/x", 0).fps(1)[0])]
+                    });
+                    (rep.own[0], readings)
+                })
+            })
+            .collect();
+        let per: Vec<(u64, Option<[u64; 2]>)> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+        drop(client.join().unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(fp61_add(fp61_add(per[0].0, per[1].0), per[2].0), X, "the re-randomized copies still sum to the value");
+        assert!(!per[1].1.unwrap().contains(&X), "custodian 1 reads the value off its share and the forwarded copy");
+    }
+}
