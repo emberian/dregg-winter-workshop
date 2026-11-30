@@ -1,0 +1,46 @@
+//! Where the pinned `mldsa65_verify` descriptor's committed cells are, per table: committed
+//! columns (`4 rows` cells each in the batched commitment, `dsig_piop::zk::BatchLayout`) and bus
+//! terms (`5` limbs of `4 rows` cells each in the `psi` commitment), and the power-of-two sizes
+//! both commitments pad to with and without the row machine `m` (whose rows are the 18 NTTs and
+//! the pointwise products of `A z - c t1 2^d`).
+//!
+//! `cargo run -p dsig-realcrypto --example mldsa65_cells`
+
+use dsig_piop::ir::ColumnKind;
+use dsig_realcrypto::pinned::Pinned;
+
+fn log2_ceil(x: usize) -> u32 {
+    x.max(1).next_power_of_two().trailing_zeros()
+}
+
+fn main() {
+    let desc = Pinned::MlDsa65Verify.load();
+    let mut terms = vec![0usize; desc.tables().len()];
+    for bus in desc.buses() {
+        for t in bus.terms() {
+            terms[t.table()] += 1;
+        }
+    }
+    let (mut batch, mut psi, mut batch_m, mut psi_m) = (0usize, 0usize, 0usize, 0usize);
+    println!("{:<8} {:>7} {:>5} {:>6} {:>11} {:>11}", "table", "rows", "cols", "terms", "batch cells", "psi cells");
+    for (i, t) in desc.tables().iter().enumerate() {
+        let cols = t.columns().iter().filter(|c| c.kind() == ColumnKind::Committed).count();
+        let b = cols * 4 * t.rows();
+        let p = terms[i] * 5 * 4 * t.rows();
+        batch += b;
+        psi += p;
+        if t.name() == "m" {
+            batch_m = b;
+            psi_m = p;
+        }
+        println!("{:<8} {:>7} {:>5} {:>6} {:>11} {:>11}", t.name(), t.rows(), cols, terms[i], b, p);
+    }
+    println!("total batch {batch} (2^{}), psi {psi} (2^{})", log2_ceil(batch), log2_ceil(psi));
+    println!(
+        "without m: batch {} (2^{}), psi {} (2^{})",
+        batch - batch_m,
+        log2_ceil(batch - batch_m),
+        psi - psi_m,
+        log2_ceil(psi - psi_m)
+    );
+}
