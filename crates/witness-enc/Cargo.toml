@@ -22,6 +22,15 @@ num-bigint = "0.4"
 num-rational = "0.4"
 panzk-xorand = { git = "https://github.com/emberian/panzk", rev = "6ae552b24efb2744ef6030e8f661f8e5192aac34" }
 
+[features]
+# The scheme without the QAP's Booleanity points, for one negative test. Never enable it
+# otherwise.
+insecure-ablation = []
+
+[[test]]
+name = "booleanity"
+required-features = ["insecure-ablation"]
+
 [profile.release]
 codegen-units = 1
 lto = "thin"

@@ -110,7 +110,7 @@ fn main() -> Result<()> {
                 );
             }
             println!(
-                "{{\"node\":\"{node:?}\",\"depth\":{depth},\"samples\":{samples},\"unknowns\":{},\"constraints\":{},\"fmax\":{},\"nonzeros\":{},\"build_s\":{build_s:.2},\"threads\":{},\"ciphertext_bytes\":{ct_len},\"g1\":{},\"g2\":{},\"encrypt_s\":{enc_s:.1},\"encrypt_qap_s\":{:.1},\"decrypt_s\":{dec_s:.1},\"decrypt_prepare_s\":{:.1},\"decrypt_combine_s\":{:.1},\"decrypt_search_s\":{:.1},\"baby_steps\":{},\"giant_steps\":{},\"full_checks\":{},\"t\":{},\"roundtrip\":{ok},\"forced_non_witness\":{forced_json}}}",
+                "{{\"node\":\"{node:?}\",\"depth\":{depth},\"samples\":{samples},\"unknowns\":{},\"constraints\":{},\"fmax\":{},\"nonzeros\":{},\"build_s\":{build_s:.2},\"threads\":{},\"ciphertext_bytes\":{ct_len},\"g1\":{},\"g2\":{},\"encrypt_s\":{enc_s:.1},\"encrypt_qap_s\":{:.1},\"decrypt_s\":{dec_s:.1},\"decrypt_prepare_s\":{:.1},\"decrypt_combine_s\":{:.1},\"decrypt_search_s\":{:.1},\"baby_steps\":{},\"giant_steps\":{},\"full_checks\":{},\"roundtrip\":{ok},\"forced_non_witness\":{forced_json}}}",
                 sh.unknowns,
                 sh.constraints,
                 sh.fmax,
@@ -125,7 +125,6 @@ fn main() -> Result<()> {
                 rep.search.baby_steps,
                 rep.search.giant_steps,
                 rep.search.full_checks,
-                rep.t.unwrap_or_default(),
             );
             Ok(())
         }

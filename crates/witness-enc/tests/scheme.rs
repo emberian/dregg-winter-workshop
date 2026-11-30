@@ -115,3 +115,20 @@ fn chunked_powers_and_padding_constraints_round_trip() {
         assert!(matches!(out, Outcome::Message(ref m) if m == b"chunked"), "witness {ab:?}: {rep:?}");
     }
 }
+
+/// n = 128 forms, so the weights U and V take the FFT multiplication path (the toy n = 4 is
+/// schoolbook); both witnesses still decrypt.
+#[test]
+fn round_trip_with_forms_long_enough_for_fft_multiplication() {
+    let p = Params { ring_degree: 64, rows: 1, left_legs: 8, right_legs: 8, ..Params::insecure_toy() };
+    p.validate().unwrap();
+    assert!(p.n() > 64);
+    let (s, _) = factor_statement(None);
+    let mut ct = vec![];
+    encrypt(&s, &p, b"fft", &mut ct, &mut rng(13)).unwrap();
+    for ab in [(11, 13), (13, 11)] {
+        let (_, w) = factor_statement(Some(ab));
+        let (out, rep) = decrypt(&s, &p, &w.unwrap(), &mut &ct[..], &DecryptOptions::default()).unwrap();
+        assert!(matches!(out, Outcome::Message(ref m) if m == b"fft"), "witness {ab:?}: {rep:?}");
+    }
+}

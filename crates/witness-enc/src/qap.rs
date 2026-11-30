@@ -9,7 +9,7 @@
 //! union of at most `2 log m` such blocks, which gives vanishing polynomials, exact divisions
 //! and interpolation on a prefix of the order in `O(m log m)`.
 
-use crate::bqs::{dot, Bqs};
+use crate::bqs::Bqs;
 use crate::params::Layout;
 use crate::poly;
 use anyhow::{ensure, Result};
@@ -135,6 +135,12 @@ pub struct AtTau {
 }
 
 pub fn at_tau(s: &Bqs, l: &Layout, tau: Fr) -> Result<AtTau> {
+    at_tau_with(s, l, tau, true)
+}
+
+/// `booleanity = false` drops the Booleanity points `d_1 .. d_N` from the table (both `A` and
+/// `B` zero there). Only the `insecure-ablation` negative tests use it.
+pub(crate) fn at_tau_with(s: &Bqs, l: &Layout, tau: Fr, booleanity: bool) -> Result<AtTau> {
     let dom = Domain::new(l.domain)?;
     let lag = dom.lagrange_at(l.points, tau)?;
     let base = l.base();
@@ -166,7 +172,7 @@ pub fn at_tau(s: &Bqs, l: &Layout, tau: Fr) -> Result<AtTau> {
         a[0] += lag[j] * z0v[dom.pos(j)];
     }
     b[0] += lag[base];
-    for i in 1..=s.unknowns {
+    for i in (1..=s.unknowns).filter(|_| booleanity) {
         let li = lag[base + i];
         a[i] += li;
         a[0] -= li;
@@ -206,7 +212,14 @@ pub enum Division {
     Truncating,
 }
 
-pub fn quotients(s: &Bqs, l: &Layout, w: &[u8], mode: Division) -> Result<Quotients> {
+/// The quotients for an assignment `w` (any field values; a witness is Boolean).
+pub fn quotients(s: &Bqs, l: &Layout, w: &[Fr], mode: Division) -> Result<Quotients> {
+    quotients_with(s, l, w, mode, true)
+}
+
+pub(crate) fn quotients_with(s: &Bqs, l: &Layout, w: &[Fr], mode: Division, booleanity: bool) -> Result<Quotients> {
+    ensure!(w.len() == s.unknowns + 1, "assignment length");
+    let dot = |f: &[(u32, Fr)]| -> Fr { f.iter().map(|(i, c)| *c * w[*i as usize]).sum() };
     let dom = Domain::new(l.domain)?;
     let base = l.base();
     let z0 = dom.vanishing(base, l.points);
@@ -217,14 +230,14 @@ pub fn quotients(s: &Bqs, l: &Layout, w: &[u8], mode: Division) -> Result<Quotie
     for (t, c) in s.constraints.iter().enumerate() {
         for (f, (af, bf)) in c.products.iter().enumerate() {
             let j = t * l.nu + f;
-            let (x, y) = (dot(af, w), dot(bf, w));
+            let (x, y) = (dot(af), dot(bf));
             av[j] = z0v[dom.pos(j)] * x;
             bv[j] = y;
             rv[j] = x * y;
         }
         let j = t * l.nu + c.products.len();
         av[j] = z0v[dom.pos(j)];
-        bv[j] = -dot(&c.c, w);
+        bv[j] = -dot(&c.c);
         rv[j] = bv[j];
     }
     for t in s.constraints.len()..l.constraints {
@@ -232,9 +245,9 @@ pub fn quotients(s: &Bqs, l: &Layout, w: &[u8], mode: Division) -> Result<Quotie
         av[j] = z0v[dom.pos(j)];
     }
     bv[base] = Fr::one();
-    for i in 1..=s.unknowns {
-        av[base + i] = Fr::from(w[i] as u64) - Fr::one();
-        bv[base + i] = Fr::from(w[i] as u64);
+    for i in (1..=s.unknowns).filter(|_| booleanity) {
+        av[base + i] = w[i] - Fr::one();
+        bv[base + i] = w[i];
     }
     let rho_i = l.points - 1;
     av[rho_i] = Fr::one();

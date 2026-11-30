@@ -57,6 +57,7 @@ fn xor_maj(b: &mut Builder, x: &Lin, y: &Lin, z: &Lin) -> (Lin, Lin) {
 
 fn ch(b: &mut Builder, e: &Lin, f: &Lin, g: &Lin) -> Lin {
     if e.is_const() {
+        assert!(e.cval() == 0 || e.cval() == 1, "Ch selector is a constant that is not a bit");
         return if e.cval() == 1 { f.clone() } else { g.clone() };
     }
     if f.is_const() && g.is_const() {

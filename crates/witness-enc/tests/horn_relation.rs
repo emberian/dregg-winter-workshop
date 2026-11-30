@@ -120,3 +120,45 @@ fn horn_round_trip_at_toy_parameters() {
     let (out, _) = decrypt_forced(&s, &p, &bad, &mut &ct[..], &DecryptOptions::default()).unwrap();
     assert!(matches!(out, Outcome::Refused));
 }
+
+/// With no secret facts the commitment must be that of the empty encoding: a statement with any
+/// other commitment is refused, since nothing in the system could check it.
+#[test]
+fn a_commitment_without_secret_facts_must_be_the_empty_one() {
+    let (mut st, _) = setup(path(1, 2));
+    st.secret_count = 0;
+    st.secret_rels = vec![];
+    st.public = vec![edge(1, 2)];
+    st.steps = 1;
+    st.commitment = [0u8; 32];
+    assert!(build(&st, None).is_err());
+    st.commitment = commit(2, &[]);
+    let ev = Evidence { secret: vec![], derivation: vec![Step { rule: 0, env: vec![1, 2, 0], uses: vec![0, 0] }], goal_step: 0 };
+    let (s, w) = build(&st, Some(&ev)).unwrap();
+    s.check(&w.unwrap()).unwrap();
+}
+
+/// Every Boolean assignment of a tiny statement: q(x) :- p(x) over public p(0), p(1), two steps,
+/// one-bit values. The system is satisfiable exactly for the goals in the least model (the
+/// statement's goal is a derived fact, so the public p(1) itself is not one).
+#[test]
+fn a_tiny_statement_is_satisfiable_exactly_for_derivable_goals() {
+    let prog = Program { width: 1, rules: vec![Rule { head: Atom { rel: 1, args: vec![Term::Var(0)] }, body: vec![Atom { rel: 0, args: vec![Term::Var(0)] }] }] };
+    let public: Vec<Fact> = vec![(0, vec![1])];
+    let model = prog.least_model(&public);
+    // Goals are facts some step derives (here relation 1), or unreachable ones.
+    for goal in [(1u32, vec![0u32]), (1, vec![1]), (0, vec![0])] {
+        let st = Statement { program: prog.clone(), public: public.clone(), secret_rels: vec![], secret_count: 0, commitment: commit(1, &[]), steps: 1, goal: goal.clone(), bits: 1 };
+        let (s, _) = build(&st, None).unwrap();
+        assert!(s.unknowns <= 22, "{} unknowns is too many to enumerate", s.unknowns);
+        let mut w = vec![0u8; s.unknowns + 1];
+        w[0] = 1;
+        let sat = (0u64..1 << s.unknowns).any(|m| {
+            for i in 0..s.unknowns {
+                w[i + 1] = ((m >> i) & 1) as u8;
+            }
+            s.check(&w).is_ok()
+        });
+        assert_eq!(sat, model.contains(&goal), "goal {goal:?}: {} unknowns", s.unknowns);
+    }
+}
