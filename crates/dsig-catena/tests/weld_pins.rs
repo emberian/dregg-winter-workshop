@@ -22,11 +22,13 @@ use std::fmt::Write as _;
 
 use catena_lang::codegen::GpuDialect;
 use dsig_catena::{CatenaProgram, catena_to_region, eval_u64, sources};
-use dsig_field::Fp;
-use dsig_field::rng::SplitMix64;
+use dsig_field::rng::{SplitMix64, XofRng};
+use dsig_field::{Fp, Transcript};
+use dsig_hypergraph::LoadError;
 use dsig_hypergraph::pancake_catena_weld::{
-    LORA_PARAMS, Node, ProofSpec, Region, Val, agentic_pipeline, fill_witness, layout, packet_tag,
-    pinned_region, pinned_region_circuit, region_lean_term, region_witness,
+    LORA_PARAMS, Node, ProofSpec, Region, Val, WeldError, agentic_pipeline, fill_witness, layout,
+    lower_region_to_circuit, packet_tag, pinned_region, pinned_region_circuit, prove_region,
+    region_lean_term, region_witness,
 };
 
 const LEAN_FILE: &str = concat!(
@@ -513,7 +515,8 @@ fn every_proved_region_is_pinned() {
 }
 
 /// The pinned hint table fills an honest witness on every sample: it satisfies every zero check,
-/// the circuit's outputs are the region's, and it is the witness the Rust lowering computes.
+/// and the circuit's outputs are the region's. (Before the Rust lowering was deleted this also
+/// checked it equal to that lowering's witness, at the commit that pinned these regions.)
 #[test]
 fn hint_table_fills_the_honest_witness_on_the_samples() {
     for p in pins() {
@@ -538,7 +541,7 @@ fn hint_table_fills_the_honest_witness_on_the_samples() {
             assert_eq!(
                 w,
                 region_witness(&p.region, &spec, ins).unwrap(),
-                "{}: differs from the Rust lowering",
+                "{}",
                 p.name
             );
         }
@@ -546,8 +549,9 @@ fn hint_table_fills_the_honest_witness_on_the_samples() {
 }
 
 /// Tooth (a region edited after pinning): the genuine tile row with its divisor constant changed
-/// is a well-typed region that the old lowering would have lowered and proved; it has no pinned
-/// circuit, so it is refused. The genuine region is pinned.
+/// is a well-typed region that the Rust lowering this replaced would have lowered and proved; it
+/// has no pinned circuit, so the circuit lookup, the witness and the prover refuse it before any
+/// proving. The genuine region is pinned, at its widths only.
 #[test]
 fn edited_region_is_refused() {
     let tile = compile(sources::qwen35_tile_hip(), &[ROW]);
@@ -565,6 +569,21 @@ fn edited_region_is_refused() {
     edited.nodes[k] = Node::Const(15);
     edited.check().unwrap();
     assert!(pinned_region_circuit(&edited, &spec).is_err());
+    let unpinned =
+        |r: Result<(), WeldError>| matches!(r, Err(WeldError::Load(LoadError::Unpinned)));
+    assert!(unpinned(
+        lower_region_to_circuit(&edited, &spec).map(|_| ())
+    ));
+    let ins = [Val::W(37), Val::W(5)];
+    assert!(unpinned(region_witness(&edited, &spec, &ins).map(|_| ())));
+    let proved = prove_region(
+        &edited,
+        &spec,
+        &ins,
+        &mut Transcript::new(b"t"),
+        &mut XofRng::from_seed([0; 32]),
+    );
+    assert!(unpinned(proved.map(|_| ())));
     assert!(
         pinned_region_circuit(
             &genuine,
