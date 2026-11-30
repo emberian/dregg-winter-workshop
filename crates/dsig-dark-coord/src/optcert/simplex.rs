@@ -154,8 +154,22 @@ fn invert(cols: &[Vec<(usize, f64)>], basic: &[usize], m: usize) -> Option<Vec<f
     Some(inv)
 }
 
-/// Solve `lp` by the bounded dual simplex from `warm` (or the slack basis), at most `cap` pivots.
+/// Solve `lp` by the bounded dual simplex from `warm` (or the slack basis), at most `cap` pivots,
+/// and make the final basis exact.
 pub fn solve(lp: &Lp, warm: Option<&Basis>, cap: usize) -> Result<SimplexResult, SimplexError> {
+    let (basis, pivots, slack_hi) = pivot(lp, warm, cap)?;
+    let (certificate, cert_bits, lifting_steps) = exact_vertex(lp, &basis, &slack_hi)?;
+    certificate.check(lp, &GapBound::Absolute(Q::zero())).map_err(SimplexError::NotExactlyOptimal)?;
+    Ok(SimplexResult { basis, pivots, certificate, cert_bits, lifting_steps })
+}
+
+/// The float pivoting phase alone: the basis the dual simplex stops at and its pivot count.
+/// Its optimality is a floating-point belief until [`solve`] makes it exact.
+pub fn solve_float(lp: &Lp, warm: Option<&Basis>, cap: usize) -> Result<(Basis, usize), SimplexError> {
+    pivot(lp, warm, cap).map(|(b, p, _)| (b, p))
+}
+
+fn pivot(lp: &Lp, warm: Option<&Basis>, cap: usize) -> Result<(Basis, usize, Vec<Q>), SimplexError> {
     lp.validate().map_err(|_| SimplexError::BadBasis)?;
     let (s, slack_hi) = standard_form(lp)?;
     let (n, m) = (s.n, s.m);
@@ -268,9 +282,7 @@ pub fn solve(lp: &Lp, warm: Option<&Basis>, cap: usize) -> Result<SimplexResult,
             }
         }
     }
-    let (certificate, cert_bits, lifting_steps) = exact_vertex(lp, &basis, &slack_hi)?;
-    certificate.check(lp, &GapBound::Absolute(Q::zero())).map_err(SimplexError::NotExactlyOptimal)?;
-    Ok(SimplexResult { basis, pivots, certificate, cert_bits, lifting_steps })
+    Ok((basis, pivots, slack_hi))
 }
 
 /// The exact vertex and duals of `basis`.

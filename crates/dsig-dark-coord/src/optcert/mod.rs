@@ -7,3 +7,4 @@
 pub mod lp;
 pub mod exact;
 pub mod simplex;
+pub mod dcopf;
