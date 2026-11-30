@@ -28,6 +28,7 @@ import PanZk.HolMeta.LinkChain
 import PanZk.HolMeta.LinkCheck
 import PanZk.HolMeta.LinkFast
 import PanZk.HolMeta.LinkFastCheck
+import PanZk.HolMeta.LinkFastBase
 import PanZk.HolMeta.BaseTerms
 import PanZk.HolMeta.BoolDefsAx
 import PanZk.HolMeta.BaseModel
