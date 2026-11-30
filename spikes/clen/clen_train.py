@@ -174,6 +174,8 @@ ARMS = {
     "flat8": (8, 1, False, "router", False),
     "flat2": (2, 1, False, "router", False),
     "flat8_dense": (8, 1, False, "dense", False),
+    "flat2_dense": (2, 1, False, "dense", False),
+    "loop_dense_noinj": (2, 4, False, "dense", False),
     "flat8_norm": (8, 1, False, "router", True),
     "ref": (8, 1, False, None, True),
 }

@@ -218,6 +218,17 @@ The parameter counts include the 65k of embedding and head.
 - A difference is called only if the bootstrap 95% interval excludes zero **and** the difference exceeds the
   larger arm's seed range.
 
+**Added after the learning-rate confirmation (1,000 steps, validation), before any main result.** The
+dense mixer was ahead of the router by about 0.3 bpb in both the looped and the unlooped family. If that holds,
+the student to build is dense, and the looping question has to be answered there too. Two dense arms were
+added, four seeds each:
+
+- `flat2_dense`: the matched-parameter baseline for the dense family;
+- `loop_dense_noinj`: the dense loop without injection.
+
+With them come the dense versions of the looping and injection comparisons. The `ref` locator also got RoPE at
+this point: it had no positional encoding at all. Its learning rate is re-checked with RoPE.
+
 **What would refute each claim.** Claims stay at this scale and these settings.
 
 - *Looping keeps most of the matched-compute quality.* Refuted if `loop_noinj` recovers less than half of the
