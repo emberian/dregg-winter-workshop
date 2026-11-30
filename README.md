@@ -10,6 +10,8 @@
 
 QSAG is a research prototype without an external audit. Applications supply their own consensus and settlement rules. The papers and crate security specifications state the assumptions behind the cryptographic claims.
 
+The target is post-quantum signature aggregation proved end to end: the Hem row AIR and the recursive `IvcTreeStepRelation` authored in Lean with soundness theorems, emitted as pinned descriptors that the Rust prover loads, and a refinement from the Rust verifier to the Lean acceptance predicate. Today both constraint systems are written in Rust (`crates/qsag-agg/src/hem_quintic/rows.rs`, `crates/qsag-agg/src/zk_hem/recursive_ivc/tree.rs`), and Lean has a model of the Rust AIR; [`crates/qsag-agg/SECURITY.md`](crates/qsag-agg/SECURITY.md) says which claims rest on a paper argument and Rust regressions.
+
 ## Performance and scaling
 
 | Proof | Input and profile | Serialized size |
@@ -59,7 +61,8 @@ All three proof formats use $\mathbb F_{p^5} = \mathbb F_p[X]/(X^5-3)$ with $p=2
 
 ## Quickstart
 
-The workspace pins Rust `1.99.1` and has zero `crates.io` runtime dependencies.
+The workspace pins Rust `1.99.1`. It has no `crates.io` runtime dependencies today; that is not a
+design constraint, and community crates are welcome where they serve.
 
 ```sh
 # Known-answer tests and supported formats.
@@ -104,7 +107,7 @@ The standalone hardware repository contains the silicon and FPGA designs and the
 | Crates / directory | Contents |
 | --- | --- |
 | `qsag-core`, `qsag-quorum`, `qsag-fts` | Hash-based signatures, MPC engines, quorum switching, hardware anchors, few-time votes |
-| `qsag-agg`, `qsag-accel`, `qsag-asm` | Hem / `HemQuintic128` / `zk-Hem v2` / `QSAGIVC1`, RX 6750 XT Vulkan measurements, SIMD and ISA-level assembly evidence |
+| `qsag-agg`, `qsag-accel`, `qsag-asm` | Hem / `HemQuintic128` / `zk-Hem v2` / `QSAGIVC1` / `QSAGIVC2`, RX 6750 XT Vulkan measurements, SIMD and ISA-level assembly evidence |
 | `qsag-hd`, `qsag-addr`, `qsag-policy`, `qsag-cred`, `qsag-migrate` | Wallet, capability, credential, and 19-kind migration crates |
 | `qsag-cli` | CLI (`qsag`, synced bijectively to `dregg-sig`) and runnable examples |
 | `lean/`, `aeneas/`, `validation/` | Protocol proofs, MIR extractions, six-kernel replay and differential validation |
