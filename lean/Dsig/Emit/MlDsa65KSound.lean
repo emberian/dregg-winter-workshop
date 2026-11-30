@@ -26,7 +26,7 @@ theorem mlDsa65K_sound_witness {pub wit : TableAssignment} (hsat : Sat mlDsa65De
     (aHat : Nat → Nat → Nat → Nat) (t1 : Nat → Nat → Nat) (mu : List UInt8)
     (hA : PublicAHat pub aHat) (hT : PublicT1 pub t1) (hmu : PublicMu pub mu) :
     verifyDecoded 1 aHat t1 mu (ctildeOf pub wit) (zOf pub wit) (hintOf pub wit) = true :=
-  mlDsa65_sound_witness (KF.sat_base hsat) aHat t1 mu (KF.keccakPermutationRelation_of_sat hsat) hA hT hmu
+  mlDsa65_sound_witness (KF.sat_base hsat) aHat t1 mu (KF.keccakPermutationRelation_of_sat (keccakPart_of_K hsat)) hA hT hmu
 
 /-- The existential corollary of `mlDsa65K_sound_witness`. -/
 theorem mlDsa65K_sound {pub wit : TableAssignment} (hsat : Sat mlDsa65DescriptorK pub wit)

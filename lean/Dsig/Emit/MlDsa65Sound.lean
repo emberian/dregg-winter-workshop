@@ -97,7 +97,7 @@ theorem w1Encode_bit (w : Nat → Nat → Nat) (hw : ∀ r j, w r j < 16) (m b :
   · simp only [h4, ite_false, show b / 4 = 1 by omega, show b % 4 = b - 4 by omega]
 
 section
-variable {pub wit : TableAssignment} (hsat : Sat D pub wit)
+variable {pub wit : TableAssignment} (hsat : Sat DS pub wit)
 include hsat
 
 /-! ## The SampleInBall bytes and signs -/
@@ -114,17 +114,17 @@ theorem find_sp_sa : spTable.columns.find? (fun x => x.name == "sa") =
 
 /-- Bit `b` of candidate byte `t` of `st` is output bit `64 + 8 t + b` of permutation `7`. -/
 theorem st_byte_bit (t : Nat) (ht : t < 128) (b : Nat) (hb : b < 8) :
-    rowZ (d := D) pub wit stTable t s!"b{b}" =
-      rowZ (d := D) pub wit koutTable (sibOutRow (64 + 8 * t + b)) "bit" := by
+    rowZ (d := DS) pub wit stTable t s!"b{b}" =
+      rowZ (d := DS) pub wit koutTable (sibOutRow (64 + 8 * t + b)) "bit" := by
   have hmem :
       ({ name := s!"st_b{b}", source := "st", target := "kout", selector := .const 1,
          multiplicity := s!"mb{b}", sourceTuple := [c s!"ba{b}", c s!"b{b}"],
-         targetTuple := [c "i", c "bit"] } : EmitLogUpPull) ∈ D.logupPulls :=
+         targetTuple := [c "i", c "bit"] } : EmitLogUpPull) ∈ DS.logupPulls :=
     stPull_mem (List.mem_append_right _ (List.mem_map.mpr ⟨b, List.mem_range.mpr hb, rfl⟩))
   have h := pull_idx (src := stTable) (tgt := koutTable) find_st find_kout (shift_lt 7 (by decide))
     (shift_lt 14 (by decide)) (hsat.2.1 _ hmem) find_kout_i rfl rfl t ht rfl (a := sibOutRow (64 + 8 * t + b))
     (by
-      show rowZ (d := D) pub wit stTable t s!"ba{b}" = _
+      show rowZ (d := DS) pub wit stTable t s!"ba{b}" = _
       rw [rowZ_pre (find_st_ba b hb) t ht (by unfold sibOutRow p61; omega)])
     (by unfold sibOutRow; show _ < 16384; omega)
   simp only [List.map_cons, List.map_nil, List.cons.injEq, and_true, ofInt_eq_iff, c, evalZ] at h
@@ -132,13 +132,13 @@ theorem st_byte_bit (t : Nat) (ht : t < 128) (b : Nat) (hb : b < 8) :
 
 /-- The sign bit of step `k` is output bit `k` of permutation `7`. -/
 theorem sp_sign_bit (k : Nat) (hk : k < tau) :
-    rowZ (d := D) pub wit spTable k "s" = rowZ (d := D) pub wit koutTable (sibOutRow k) "bit" := by
+    rowZ (d := DS) pub wit spTable k "s" = rowZ (d := DS) pub wit koutTable (sibOutRow k) "bit" := by
   have hkl : k < 64 := by unfold tau at hk; omega
   have h := pull_idx (p := p_sp_sign) find_sp find_kout (shift_lt 6 (by decide)) (shift_lt 14 (by decide))
     (hsat.2.1 _ (spPull_mem (by simp [spPulls]))) find_kout_i rfl rfl k hkl
     (act_of_pre find_sp_live k hkl (by simp [b2n, hk])) (a := sibOutRow k)
     (by
-      show rowZ (d := D) pub wit spTable k "sa" = _
+      show rowZ (d := DS) pub wit spTable k "sa" = _
       rw [rowZ_pre find_sp_sa k hkl (by simp only [hk, ite_true]; unfold sibOutRow p61; omega)]
       simp [hk])
     (by unfold sibOutRow tau at *; show _ < 16384; omega)
@@ -147,8 +147,8 @@ theorem sp_sign_bit (k : Nat) (hk : k < tau) :
 
 omit hsat in
 theorem kout_bit01 (hK : KeccakPermutationRelation pub wit) (p n : Nat) (hp : p < 8) (hn : n < 1600) :
-    rowZ (d := D) pub wit koutTable (2048 * p + n) "bit" = 0 ∨
-      rowZ (d := D) pub wit koutTable (2048 * p + n) "bit" = 1 := by
+    rowZ (d := DS) pub wit koutTable (2048 * p + n) "bit" = 0 ∨
+      rowZ (d := DS) pub wit koutTable (2048 * p + n) "bit" = 1 := by
   rw [hK p hp n hn]; split <;> simp
 
 omit hsat in
@@ -162,19 +162,19 @@ theorem stBytes_length : stBytes.length = 8 := by decide
 /-- Candidate byte `t` of `st` is byte `8 + t` of the stream. -/
 theorem st_byte_val (s : List UInt8)
     (hbit : ∀ k b, k < 136 → b < 8 → ((s.getD k 0).toNat.testBit b) =
-      decide (rowZ (d := D) pub wit koutTable (2048 * 7 + (8 * k + b)) "bit" = 1))
+      decide (rowZ (d := DS) pub wit koutTable (2048 * 7 + (8 * k + b)) "bit" = 1))
     (t : Nat) (ht : t < 128) :
-    evalZ (rowZ (d := D) pub wit stTable t) (packL stBytes) = (((s.drop 8).getD t 0).toNat : Int) := by
-  have hbits : ∀ c ∈ stBytes, rowZ (d := D) pub wit stTable t c = 0 ∨
-      rowZ (d := D) pub wit stTable t c = 1 := fun c hc =>
+    evalZ (rowZ (d := DS) pub wit stTable t) (packL stBytes) = (((s.drop 8).getD t 0).toNat : Int) := by
+  have hbits : ∀ c ∈ stBytes, rowZ (d := DS) pub wit stTable t c = 0 ∨
+      rowZ (d := DS) pub wit stTable t c = 1 := fun c hc =>
     st_bit hsat (List.mem_append_left _ (List.mem_append_left _ (List.mem_append_left _ hc))) t ht
   rw [packL_eval _ _ hbits]
   have hd : (s.drop 8).getD t 0 = s.getD (8 + t) 0 := by
     simp only [List.getD_eq_getElem?_getD, List.getElem?_drop]
   rw [hd]
-  have hpl := packNat_lt (rowZ (d := D) pub wit stTable t) stBytes
+  have hpl := packNat_lt (rowZ (d := DS) pub wit stTable t) stBytes
   rw [stBytes_length] at hpl
-  have heq : packNat (rowZ (d := D) pub wit stTable t) stBytes = (s.getD (8 + t) 0).toNat := by
+  have heq : packNat (rowZ (d := DS) pub wit stTable t) stBytes = (s.getD (8 + t) 0).toNat := by
     apply eq_of_testBit_lt (n := 8) hpl (UInt8.toNat_lt _)
     intro j hj
     rw [packNat_testBit, hbit (8 + t) j (by omega) hj, stBytes_length, stBytes_getD j hj,
@@ -187,8 +187,8 @@ theorem st_byte_val (s : List UInt8)
 /-- The sign of step `k` is bit `k` of the stream. -/
 theorem sp_sign_val (s : List UInt8)
     (hbit : ∀ k b, k < 136 → b < 8 → ((s.getD k 0).toNat.testBit b) =
-      decide (rowZ (d := D) pub wit koutTable (2048 * 7 + (8 * k + b)) "bit" = 1))
-    (k : Nat) (hk : k < tau) : (rowZ (d := D) pub wit spTable k "s" = 1 ↔ byteBit s k = true) := by
+      decide (rowZ (d := DS) pub wit koutTable (2048 * 7 + (8 * k + b)) "bit" = 1))
+    (k : Nat) (hk : k < tau) : (rowZ (d := DS) pub wit spTable k "s" = 1 ↔ byteBit s k = true) := by
   rw [sp_sign_bit hsat k hk]
   have hk8 : k / 8 < 136 := by unfold tau at hk; omega
   have h := hbit (k / 8) (k % 8) hk8 (Nat.mod_lt _ (by decide))
@@ -206,7 +206,7 @@ theorem sampleInBall_eq (hK : KeccakPermutationRelation pub wit) :
   have hlen : (shake256 (ctildeOf pub wit) (136 * 1)).length = 136 := by
     rw [shake256_sib _ (ctildeOf_length pub wit)]; simp
   have hbit : ∀ k b, k < 136 → b < 8 → (((shake256 (ctildeOf pub wit) (136 * 1)).getD k 0).toNat.testBit b) =
-      decide (rowZ (d := D) pub wit koutTable (2048 * 7 + (8 * k + b)) "bit" = 1) :=
+      decide (rowZ (d := DS) pub wit koutTable (2048 * 7 + (8 * k + b)) "bit" = 1) :=
     fun k b hk hb => shake_sib hsat hK k b hk hb
   have hd : ((shake256 (ctildeOf pub wit) (136 * 1)).drop 8).length = 128 := by
     rw [List.length_drop, hlen]
@@ -235,13 +235,14 @@ theorem w1Row_lt (r j : Nat) : w1Row pub wit r j < 16 := by
 theorem he_bit01 {c : String} (hc : c ∈ hBitCols) (t : Nat) (ht : t < hLive) :
     he pub wit t c = 0 ∨ he pub wit t c = 1 := h_bit hsat hc t (by unfold hLive at ht; omega)
 
-/-- **UseHint, row by row.** -/
+/-- **UseHint, row by row**: on a live row of `h`, `UseHint(hb, w)` of the row's `w` is its bits
+    `o`. -/
 theorem w1_row (t : Nat) (ht : t < hLive) :
-    useHint (decide (he pub wit t "hb" = 1)) (mv pub wit (nttAddr (12 + t / 256) 0 (t % 256))) =
+    useHint (decide (he pub wit t "hb" = 1)) (evalZ (he pub wit t) (packL wbBits)).toNat =
       packNat (he pub wit t) oBits := by
   have hr := h_row hsat t ht
-  have hw := h_w hsat t ht
   have htl : t < 2048 := by unfold hLive at ht; omega
+  have pWB := h_pack hsat (cs := wbBits) (by decide) t htl
   have pHP := h_pack hsat (cs := hpBits) (by decide) t htl
   have pS := h_pack hsat (cs := sBits) (by decide) t htl
   have hbO : ∀ c ∈ oBits, he pub wit t c = 0 ∨ he pub wit t c = 1 := fun c hc =>
@@ -252,9 +253,8 @@ theorem w1_row (t : Nat) (ht : t < hLive) :
   have bpos := he_bit01 hsat (c := "pos") (by decide) t ht
   have bhb := he_bit01 hsat (c := "hb") (by decide) t ht
   obtain ⟨hwb, hdec, hsr, hpos, huse⟩ := hr
-  rw [hw] at hwb hdec
   rw [hO] at huse
-  apply useHint_circuit (mv pub wit (nttAddr (12 + t / 256) 0 (t % 256)))
+  apply useHint_circuit (evalZ (he pub wit t) (packL wbBits)).toNat
     (evalZ (he pub wit t) (packL hpBits)).toNat (evalZ (he pub wit t) (packL sBits)).toNat
     (decide (he pub wit t "pos" = 1)) _ _ (he pub wit t "c1") (he pub wit t "c2")
   · unfold q at *; omega
@@ -266,12 +266,12 @@ theorem w1_row (t : Nat) (ht : t < hLive) :
 
 /-- The message bits the sponge absorbs are `mu || w1Encode(w1)`. -/
 theorem msg_bits (mu : List UInt8) (hmu : PublicMu pub mu) (n : Nat) (hn : n < 6656) :
-    rowZ (d := D) pub wit kinTable (kinRowOfMsgBit n) "blk" =
+    rowZ (d := DS) pub wit kinTable (kinRowOfMsgBit n) "blk" =
       bI (((mu ++ w1Encode (w1Row pub wit)).getD (n / 8) 0).toNat.testBit (n % 8)) := by
   obtain ⟨hml, hmb⟩ := hmu
   by_cases h512 : n < 512
   · rw [show kinRowOfMsgBit n = n by unfold kinRowOfMsgBit; omega, kin_mu hsat n h512]
-    have hp : rowZ (d := D) pub wit kinTable n "mub" = ((pub "kin" "mub" n).val : Int) := rfl
+    have hp : rowZ (d := DS) pub wit kinTable n "mub" = ((pub "kin" "mub" n).val : Int) := rfl
     have hg : (mu ++ w1Encode (w1Row pub wit)).getD (n / 8) 0 = mu.getD (n / 8) 0 := by
       simp only [List.getD_eq_getElem?_getD, List.getElem?_append_left (show n / 8 < mu.length by omega)]
     rw [hp, hmb n h512, hg]
@@ -313,7 +313,61 @@ theorem w1Encode_congr (f g : Nat → Nat → Nat) (h : ∀ r j, r < kRows → j
   unfold kRows at *
   rw [h _ _ (by omega) (by omega), h _ _ (by omega) (by omega)]
 
+/-! ## Verification from the rows of `h` -/
+
+/-- **Algorithm 8 accepts the extracted signature once the rows of `h` hold `w'_approx`.** From
+    the shared tables (`DS`) and the Keccak relation: SampleInBall yields `sibSeq 49`, the hint
+    has weight at most `omega`, `UseHint` turns the rows' `w` into the `w1` the sponge absorbs
+    with `mu`, and `H(mu || w1Encode(w1), 48)` is `c_tilde`. What the descriptors add is how
+    row `256 r + j` of `h` comes to hold `w'_approx[r][j]` (`hw`) for the `z` they extract, and
+    that `z` is short (`hz`). -/
+theorem verify_of_rows (aHat : Nat → Nat → Nat → Nat) (t1 : Nat → Nat → Nat) (mu : List UInt8)
+    (z : Nat → Nat → Int) (hkeccak : KeccakPermutationRelation pub wit) (hmu : PublicMu pub mu)
+    (hz : zNormOk z = true)
+    (hw : ∀ r j, r < kRows → j < 256 →
+      (evalZ (he pub wit (256 * r + j)) (packL wbBits)).toNat =
+        (wApprox aHat t1 (sibSeq pub wit tau) z r).getD j 0) :
+    verifyDecoded 1 aHat t1 mu (ctildeOf pub wit) z (hintOf pub wit) = true := by
+  -- `w1 = UseHint(h, w'_approx)`
+  have hw1 : ∀ r j, r < kRows → j < 256 →
+      ((w1Of aHat t1 (sibSeq pub wit tau) z (hintOf pub wit)).getD r #[]).getD j 0 =
+        w1Row pub wit r j := by
+    intro r j hr hj
+    unfold w1Of
+    rw [getD_map_range _ _ _ _ hr, tab_getD _ hj]
+    have ht : 256 * r + j < hLive := by unfold hLive kRows at *; omega
+    have := w1_row hsat (256 * r + j) ht
+    rw [hw r j hr hj] at this
+    unfold w1Row
+    rw [ite_eq_left_of_eq_true _ _ (eq_true ⟨hr, hj⟩), ← this]
+    rfl
+  unfold verifyDecoded
+  rw [sampleInBall_eq hsat hkeccak]
+  dsimp only
+  have hwt : hintWeight (hintOf pub wit) ≤ omega := by
+    have := h_weight hsat
+    unfold hintWeight
+    have e : (fun r => sumRange 256 fun j => if hintOf pub wit r j = true then 1 else 0) =
+        (fun r => sumRange 256 fun j => hbN pub wit (256 * r + j)) := by
+      funext r; apply congrArg (sumRange 256); funext j; simp only [hintOf, hbN, decide_eq_true_eq]
+    rw [e, sumRange_nest 256 (hbN pub wit) kRows]
+    exact this
+  have hct : shake256 (mu ++ w1Encode fun r j =>
+      ((w1Of aHat t1 (sibSeq pub wit tau) z (hintOf pub wit)).getD r #[]).getD j 0) ctildeBytes =
+      ctildeOf pub wit := by
+    rw [w1Encode_congr _ (w1Row pub wit) hw1]
+    exact shake_ctilde hsat hkeccak _ (by rw [List.length_append, hmu.1]; simp [w1Encode, kRows])
+      (msg_bits hsat mu hmu)
+  rw [hz, hct, ctildeOf_length]
+  simp [hwt, ctildeBytes]
+
+end
+
 /-! ## The theorem -/
+
+section
+variable {pub wit : TableAssignment} (hsat : Sat D pub wit)
+include hsat
 
 /-- **Soundness of the base descriptor `mlDsa65Descriptor`, given the Keccak relation.** The
     pinned descriptor is `mlDsa65DescriptorK`, and its theorem is
@@ -362,48 +416,19 @@ theorem mlDsa65_sound_witness (aHat : Nat → Nat → Nat → Nat) (t1 : Nat →
     intro j hj
     have ht : 256 * r + j < hLive := by unfold hLive; omega
     have hw := h_w hsat _ ht
-    have hb := (h_row hsat _ ht).wb_lt
+    have hb := (h_row (sharedPart_of_base hsat) _ ht).wb_lt
     rw [show (256 * r + j) / 256 = r by omega, show (256 * r + j) % 256 = j by omega] at hw
     rw [hw] at hb
     unfold q at *; omega
-  -- `w1 = UseHint(h, w'_approx)`
-  have hw1 : ∀ r j, r < kRows → j < 256 →
-      ((w1Of aHat t1 (sibSeq pub wit tau) (zOf pub wit) (hintOf pub wit)).getD r #[]).getD j 0 =
-        w1Row pub wit r j := by
-    intro r j hr hj
-    unfold w1Of
-    rw [getD_map_range _ _ _ _ hr, tab_getD _ hj]
-    have ht : 256 * r + j < hLive := by unfold hLive kRows at *; omega
-    have := w1_row hsat (256 * r + j) ht
-    rw [show (256 * r + j) / 256 = r by omega, show (256 * r + j) % 256 = j by omega,
-      hwA r (by unfold kRows at hr; omega) j hj] at this
-    unfold w1Row
-    rw [ite_eq_left_of_eq_true _ _ (eq_true ⟨hr, hj⟩), ← this]
-    rfl
-  unfold verifyDecoded
-  rw [sampleInBall_eq hsat hkeccak]
-  dsimp only
-  have hz : zNormOk (zOf pub wit) = true := by
-    unfold zNormOk
+  refine verify_of_rows (sharedPart_of_base hsat) aHat t1 mu (zOf pub wit) hkeccak hmu ?_ ?_
+  · unfold zNormOk
     simp only [List.all_eq_true, List.mem_range, decide_eq_true_eq]
     intro s hs j hj
     exact z_bound hsat s j (by unfold lCols at hs; omega) hj
-  have hwt : hintWeight (hintOf pub wit) ≤ omega := by
-    have := h_weight hsat
-    unfold hintWeight
-    have e : (fun r => sumRange 256 fun j => if hintOf pub wit r j = true then 1 else 0) =
-        (fun r => sumRange 256 fun j => hbN pub wit (256 * r + j)) := by
-      funext r; apply congrArg (sumRange 256); funext j; simp only [hintOf, hbN, decide_eq_true_eq]
-    rw [e, sumRange_nest 256 (hbN pub wit) kRows]
-    exact this
-  have hct : shake256 (mu ++ w1Encode fun r j =>
-      ((w1Of aHat t1 (sibSeq pub wit tau) (zOf pub wit) (hintOf pub wit)).getD r #[]).getD j 0) ctildeBytes =
-      ctildeOf pub wit := by
-    rw [w1Encode_congr _ (w1Row pub wit) hw1]
-    exact shake_ctilde hsat hkeccak _ (by rw [List.length_append, hmu.1]; simp [w1Encode, kRows])
-      (msg_bits hsat mu hmu)
-  rw [hz, hct, ctildeOf_length]
-  simp [hwt, ctildeBytes]
+  · intro r j hr hj
+    have ht : 256 * r + j < hLive := by unfold hLive kRows at *; omega
+    rw [h_w hsat _ ht, show (256 * r + j) / 256 = r by omega, show (256 * r + j) % 256 = j by omega,
+      Int.toNat_natCast, hwA r (by unfold kRows at hr; omega) j hj]
 
 /-- The existential corollary of `mlDsa65_sound_witness`, under the same hypotheses. -/
 theorem mlDsa65_sound (aHat : Nat → Nat → Nat → Nat) (t1 : Nat → Nat → Nat) (mu : List UInt8)

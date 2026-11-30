@@ -18,23 +18,24 @@ set_option autoImplicit false
 
 /-- The input state of permutation `p`, read from `kin.bit`. -/
 def kinState (pub wit : TableAssignment) (p : Nat) : Array UInt64 :=
-  ofBits fun n => decide (rowZ (d := mlDsa65Descriptor) pub wit kinTable (2048 * p + n) "bit" = 1)
+  ofBits fun n => decide (rowZ (d := DS) pub wit kinTable (2048 * p + n) "bit" = 1)
 
 /-- **The Keccak relation of the base descriptor's `keccak24` call** `mldsa_perm`: output bit
     `n < 1600` of each of the eight permutations is bit `n` of Keccak-f[1600] of its input bits.
-    For the pinned descriptor `mlDsa65DescriptorK` it follows from `Sat`
+    For the descriptors with the Keccak-f tables (`mlDsa65DescriptorK`,
+    `mlDsa65ResidueDescriptor`) it follows from `Sat` of their part `DK`
     (`Dsig.Emit.MlDsa.KF.keccakPermutationRelation_of_sat`). The ideal check of `dsig-piop`
     (`IdealOracle::keccak_relation`) also requires the bits `1600 ..` of each instance to be `0`,
     so it implies this relation. -/
 def KeccakPermutationRelation (pub wit : TableAssignment) : Prop :=
   ∀ p, p < 8 → ∀ n, n < 1600 →
-    rowZ (d := mlDsa65Descriptor) pub wit koutTable (2048 * p + n) "bit" =
+    rowZ (d := DS) pub wit koutTable (2048 * p + n) "bit" =
       if laneBit (keccakF (kinState pub wit p)) n then 1 else 0
 
-theorem kGate_mem {g : EmitPolyGate} (hg : g ∈ kGates) : g ∈ D.polyGates :=
+theorem kGate_mem {g : EmitPolyGate} (hg : g ∈ kGates) : g ∈ DS.polyGates :=
   List.mem_append_left _ (List.mem_append_left _ (List.mem_append_left _ (List.mem_append_right _ hg)))
 
-theorem kPull_mem {p : EmitLogUpPull} (hp : p ∈ kPulls) : p ∈ D.logupPulls :=
+theorem kPull_mem {p : EmitLogUpPull} (hp : p ∈ kPulls) : p ∈ DS.logupPulls :=
   List.mem_append_left _ (List.mem_append_left _ (List.mem_append_left _ (List.mem_append_right _ hp)))
 
 theorem find_kout_i : koutTable.columns.find? (fun x => x.name == "i") = some (.preprocessedIndex "i") := rfl
@@ -68,24 +69,24 @@ theorem kinConst_lt (p i : Nat) : (kinConst p i).getD 0 < 2 := by
       · simp only [Option.getD_some]; unfold b2n; split <;> decide
 
 section
-variable {pub wit : TableAssignment} (hsat : Sat D pub wit)
+variable {pub wit : TableAssignment} (hsat : Sat DS pub wit)
 include hsat
 
 theorem kin_bitcol {c : String} (hc : c ∈ ["bit", "blk", "prev"]) (r : Nat) (hr : r < 16384) :
-    rowZ (d := D) pub wit kinTable r c = 0 ∨ rowZ (d := D) pub wit kinTable r c = 1 :=
+    rowZ (d := DS) pub wit kinTable r c = 0 ∨ rowZ (d := DS) pub wit kinTable r c = 1 :=
   bit_col hsat (n := s!"kinb_{c}") (kGate_mem (List.mem_append_left _ (List.mem_map.mpr ⟨c, hc, rfl⟩)))
     find_kin r hr
 
 theorem kin_gate {g : EmitPolyGate} (hg : g ∈ kGates) (ht : g.table = "kin") (r : Nat) (hr : r < 16384) :
-    evalZ (rowZ (d := D) pub wit kinTable r) g.expr % (p61 : Int) = 0 :=
+    evalZ (rowZ (d := DS) pub wit kinTable r) g.expr % (p61 : Int) = 0 :=
   polyGate_rowZ (t := kinTable) (by rw [ht]; exact find_kin) (hsat.1 g (kGate_mem hg)) r hr
 
 /-- The input bit of row `r` of `kin`: `prev XOR blk` on continuation rows, `blk` otherwise. -/
 theorem kin_bit (r : Nat) (hr : r < 16384) :
-    rowZ (d := D) pub wit kinTable r "bit" =
+    rowZ (d := DS) pub wit kinTable r "bit" =
       if kinXor (r / 2048) (r % 2048) then
-        (if rowZ (d := D) pub wit kinTable r "prev" = rowZ (d := D) pub wit kinTable r "blk" then 0 else 1)
-      else rowZ (d := D) pub wit kinTable r "blk" := by
+        (if rowZ (d := DS) pub wit kinTable r "prev" = rowZ (d := DS) pub wit kinTable r "blk" then 0 else 1)
+      else rowZ (d := DS) pub wit kinTable r "blk" := by
   have gX := kin_gate hsat (g := g_k_xor) (by simp [kGates]) rfl r hr
   have gP := kin_gate hsat (g := g_k_plain) (by simp [kGates]) rfl r hr
   simp only [g_k_xor, g_k_plain, gate, c, k, one_minus, evalZ, evalZAdd, evalZMul, Int.mul_one,
@@ -95,9 +96,9 @@ theorem kin_bit (r : Nat) (hr : r < 16384) :
   have bl := kin_bitcol hsat (c := "blk") (by decide) r hr
   have bp := kin_bitcol hsat (c := "prev") (by decide) r hr
   unfold b2n at gX gP
-  generalize rowZ (d := D) pub wit kinTable r "bit" = B at *
-  generalize rowZ (d := D) pub wit kinTable r "blk" = L at *
-  generalize rowZ (d := D) pub wit kinTable r "prev" = P at *
+  generalize rowZ (d := DS) pub wit kinTable r "bit" = B at *
+  generalize rowZ (d := DS) pub wit kinTable r "blk" = L at *
+  generalize rowZ (d := DS) pub wit kinTable r "prev" = P at *
   generalize kinXor (r / 2048) (r % 2048) = X at *
   cases X <;>
     rcases bb with rfl | rfl <;> rcases bl with rfl | rfl <;> rcases bp with rfl | rfl <;>
@@ -105,8 +106,8 @@ theorem kin_bit (r : Nat) (hr : r < 16384) :
 
 /-- A continuation row reads `prev` from the output row `pa`. -/
 theorem kin_prev (r : Nat) (hr : r < 16384) (hx : kinXor (r / 2048) (r % 2048) = true) :
-    rowZ (d := D) pub wit kinTable r "prev" =
-      rowZ (d := D) pub wit koutTable
+    rowZ (d := DS) pub wit kinTable r "prev" =
+      rowZ (d := DS) pub wit koutTable
         ((if r / 2048 == 7 then 6 * 2048 else 2048 * (r / 2048 - 1)) + r % 2048) "bit" := by
   have hpa : (if r / 2048 == 7 then 6 * 2048 else 2048 * (r / 2048 - 1)) + r % 2048 < 16384 := by
     cases h : (r / 2048 == 7) <;> simp only [ite_true, ite_false, Bool.false_eq_true] <;> omega
@@ -115,7 +116,7 @@ theorem kin_prev (r : Nat) (hr : r < 16384) (hx : kinXor (r / 2048) (r % 2048) =
     (act_of_pre find_kin_sx r hr (by simp [b2n, hx]))
     (a := (if r / 2048 == 7 then 6 * 2048 else 2048 * (r / 2048 - 1)) + r % 2048)
     (by
-      show rowZ (d := D) pub wit kinTable r "pa" = _
+      show rowZ (d := DS) pub wit kinTable r "pa" = _
       rw [rowZ_pre find_kin_pa r hr (by simp only [hx, ite_true]; unfold p61; omega)]
       simp [hx])
     hpa
@@ -124,29 +125,29 @@ theorem kin_prev (r : Nat) (hr : r < 16384) (hx : kinXor (r / 2048) (r % 2048) =
 
 /-- A row with a fixed block bit holds it. -/
 theorem kin_const (r : Nat) (hr : r < 16384) (v : Nat) (hv : kinConst (r / 2048) (r % 2048) = some v) :
-    rowZ (d := D) pub wit kinTable r "blk" = v := by
+    rowZ (d := DS) pub wit kinTable r "blk" = v := by
   have g := kin_gate hsat (g := g_k_const) (by simp [kGates]) rfl r hr
   simp only [g_k_const, gate, c, evalZ, evalZAdd, evalZMul, Int.mul_one, Int.add_zero] at g
   have hv2 : v < 2 := by have := kinConst_lt (r / 2048) (r % 2048); rw [hv] at this; simpa using this
   rw [rowZ_pre find_kin_isc r hr (b2n_lt _), rowZ_pre find_kin_cv r hr (by rw [hv]; simp; unfold p61; omega),
     hv] at g
   simp only [b2n, Option.isSome_some, ite_true, Int.ofNat_one, Int.one_mul, Option.getD_some] at g
-  have := rowZ_nonneg (d := D) pub wit kinTable r "blk"
-  have := rowZ_lt (d := D) pub wit kinTable r "blk"
+  have := rowZ_nonneg (d := DS) pub wit kinTable r "blk"
+  have := rowZ_lt (d := DS) pub wit kinTable r "blk"
   have := eq_zero_of_emod_eq_zero g (by omega) (by omega)
   omega
 
 /-- The first 512 block bits are the public bits of `mu`. -/
 theorem kin_mu (r : Nat) (hr : r < 512) :
-    rowZ (d := D) pub wit kinTable r "blk" = rowZ (d := D) pub wit kinTable r "mub" := by
+    rowZ (d := DS) pub wit kinTable r "blk" = rowZ (d := DS) pub wit kinTable r "mub" := by
   have g := kin_gate hsat (g := g_k_mu) (by simp [kGates]) rfl r (by omega)
   simp only [g_k_mu, gate, c, evalZ, evalZAdd, evalZMul, Int.mul_one, Int.add_zero] at g
   rw [rowZ_pre find_kin_ismu r (by unfold kRowsN; omega) (b2n_lt _)] at g
   simp only [b2n, hr, decide_true, ite_true, Int.ofNat_one, Int.one_mul] at g
-  have := rowZ_nonneg (d := D) pub wit kinTable r "blk"
-  have := rowZ_lt (d := D) pub wit kinTable r "blk"
-  have := rowZ_nonneg (d := D) pub wit kinTable r "mub"
-  have := rowZ_lt (d := D) pub wit kinTable r "mub"
+  have := rowZ_nonneg (d := DS) pub wit kinTable r "blk"
+  have := rowZ_lt (d := DS) pub wit kinTable r "blk"
+  have := rowZ_nonneg (d := DS) pub wit kinTable r "mub"
+  have := rowZ_lt (d := DS) pub wit kinTable r "mub"
   have := eq_zero_of_emod_eq_zero g (by omega) (by omega)
   omega
 
@@ -158,7 +159,7 @@ theorem decide_bI (b : Bool) : decide (bI b = 1) = b := by cases b <;> decide
 
 omit hsat in
 theorem kinState_eq (p : Nat) (st : Array UInt64) (hst : st.size = 25)
-    (h : ∀ n, n < 1600 → rowZ (d := D) pub wit kinTable (2048 * p + n) "bit" = bI (laneBit st n)) :
+    (h : ∀ n, n < 1600 → rowZ (d := DS) pub wit kinTable (2048 * p + n) "bit" = bI (laneBit st n)) :
     kinState pub wit p = st := by
   unfold kinState
   rw [ofBits_congr _ (laneBit st) (fun n hn => by rw [h n hn, decide_bI]), ofBits_laneBit st hst]
@@ -171,7 +172,7 @@ theorem bI_xor (a b : Bool) : (if bI a = bI b then (0 : Int) else 1) = bI (a ^^ 
 /-- **The absorb phase.** With the 832-byte message `msg` in the message rows of `kin`, the input of
     permutation `p ≤ 6` is the absorb state of SHAKE256(`msg`) XOR block `p`. -/
 theorem kin_chain (hK : KeccakPermutationRelation pub wit) (msg : List UInt8) (hlen : msg.length = 832)
-    (hmsg : ∀ n, n < 6656 → rowZ (d := D) pub wit kinTable (kinRowOfMsgBit n) "blk" =
+    (hmsg : ∀ n, n < 6656 → rowZ (d := DS) pub wit kinTable (kinRowOfMsgBit n) "blk" =
       bI ((msg.getD (n / 8) 0).toNat.testBit (n % 8))) :
     ∀ p, p ≤ 6 → kinState pub wit p = xorBytes (absorbChain msg p) (padBlock msg p) := by
   have hpad := shakePad_832 msg hlen
@@ -229,7 +230,7 @@ theorem kin_chain (hK : KeccakPermutationRelation pub wit) (msg : List UInt8) (h
       simp only [absorbChain, ihp]
     rw [hst]
     -- the block bit
-    have hblk : rowZ (d := D) pub wit kinTable (2048 * (p + 1) + n) "blk" =
+    have hblk : rowZ (d := DS) pub wit kinTable (2048 * (p + 1) + n) "blk" =
         bI (decide (n / 8 < 136) && ((padBlock msg (p + 1)).getD (n / 8) 0).toNat.testBit (n % 8)) := by
       by_cases hn1 : n < 1088
       · by_cases hm : 1088 * (p + 1) + n < 6656
@@ -283,7 +284,7 @@ theorem ctildeOf_length (pub wit : TableAssignment) : (ctildeOf pub wit).length 
 
 /-- **The commitment hash.** `H(msg, 48)` is `c_tilde`. -/
 theorem shake_ctilde (hK : KeccakPermutationRelation pub wit) (msg : List UInt8) (hlen : msg.length = 832)
-    (hmsg : ∀ n, n < 6656 → rowZ (d := D) pub wit kinTable (kinRowOfMsgBit n) "blk" =
+    (hmsg : ∀ n, n < 6656 → rowZ (d := DS) pub wit kinTable (kinRowOfMsgBit n) "blk" =
       bI ((msg.getD (n / 8) 0).toNat.testBit (n % 8))) :
     shake256 msg 48 = ctildeOf pub wit := by
   rw [shake256_ctilde msg hlen, absorbChain.eq_2, ← kin_chain hsat hK msg hlen hmsg 6 (by decide)]
@@ -350,7 +351,7 @@ theorem kin_sib (hK : KeccakPermutationRelation pub wit) :
     of permutation `7`. -/
 theorem shake_sib (hK : KeccakPermutationRelation pub wit) (k b : Nat) (hk : k < 136) (hb : b < 8) :
     ((shake256 (ctildeOf pub wit) (136 * 1)).getD k 0).toNat.testBit b =
-      decide (rowZ (d := D) pub wit koutTable (2048 * 7 + (8 * k + b)) "bit" = 1) := by
+      decide (rowZ (d := DS) pub wit koutTable (2048 * 7 + (8 * k + b)) "bit" = 1) := by
   rw [shake256_sib _ (ctildeOf_length pub wit)]
   have hst : absorbChain (ctildeOf pub wit) 1 = keccakF (kinState pub wit 7) := by
     rw [absorbChain.eq_2, kin_sib hsat hK]; rfl

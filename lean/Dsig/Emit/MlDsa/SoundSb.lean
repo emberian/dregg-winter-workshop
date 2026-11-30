@@ -3,9 +3,11 @@ import Dsig.Emit.MlDsa.SoundSib
 /-! # The challenge polynomial `c` in `mldsa65_verify`
 
 `sb` row `256 k + x` holds, as one-hot bits `(pl, mi)` for the values `1` and `q - 1`, coefficient
-`x` of `c` before (`plp, mip`) and after (`pl, mi`) step `k` of `sp` (`sb_block`). Block `48`
-is copied into the rows `cplAddr x`, `cmiAddr x` of `m` that the NTT of `c` starts from, so the
-layer-0 row `x` of operand `5` is coefficient `x` of `sibSeq 49` mod `q` (`c_rows`).
+`x` of `c` before (`plp, mip`) and after (`pl, mi`) step `k` of `sp` (`sb_block`); block `48`
+holds `sibSeq 49` (`sb_last`). These are facts about the shared tables `DS`. In
+`mlDsa65Descriptor`, block `48` is copied into the rows `cplAddr x`, `cmiAddr x` of `m` that the
+NTT of `c` starts from, so the layer-0 row `x` of operand `5` is coefficient `x` of `sibSeq 49`
+mod `q` (`c_rows`).
 -/
 namespace Dsig.Emit.MlDsa
 
@@ -13,12 +15,12 @@ open Dsig.Piop Dsig.Ir Dsig.Ir.IntReflect
 
 set_option autoImplicit false
 
-theorem find_sb : D.tables.find? (fun t => t.name == "sb") = some sbTable := rfl
+theorem find_sb : DS.tables.find? (fun t => t.name == "sb") = some sbTable := rfl
 
-theorem sbGate_mem {g : EmitPolyGate} (hg : g ∈ sbGates) : g ∈ D.polyGates :=
+theorem sbGate_mem {g : EmitPolyGate} (hg : g ∈ sbGates) : g ∈ DS.polyGates :=
   List.mem_append_right _ hg
 
-theorem sbPull_mem {p : EmitLogUpPull} (hp : p ∈ sbPulls) : p ∈ D.logupPulls :=
+theorem sbPull_mem {p : EmitLogUpPull} (hp : p ∈ sbPulls.take 2) : p ∈ DS.logupPulls :=
   List.mem_append_right _ hp
 
 theorem find_sb_i : sbTable.columns.find? (fun x => x.name == "i") = some (.preprocessedIndex "i") := rfl
@@ -88,27 +90,27 @@ theorem enc_val (v : Nat) (h : v = 0 ∨ v = 1 ∨ v = q - 1) :
   rcases h with rfl | rfl | rfl <;> simp [q]
 
 section
-variable {pub wit : TableAssignment} (hsat : Sat D pub wit)
+variable {pub wit : TableAssignment} (hsat : Sat DS pub wit)
 include hsat
 
 theorem sb_bit {c : String} (hc : c ∈ ["pl", "mi", "plp", "mip", "e", "s"]) (r : Nat) (hr : r < 16384) :
-    rowZ (d := D) pub wit sbTable r c = 0 ∨ rowZ (d := D) pub wit sbTable r c = 1 :=
+    rowZ (d := DS) pub wit sbTable r c = 0 ∨ rowZ (d := DS) pub wit sbTable r c = 1 :=
   bit_col hsat (n := s!"sbb_{c}") (sbGate_mem (List.mem_append_left _ (List.mem_map.mpr ⟨c, hc, rfl⟩)))
     find_sb r hr
 
 theorem sb_gate {g : EmitPolyGate} (hg : g ∈ sbGates) (ht : g.table = "sb") (r : Nat) (hr : r < 16384) :
-    evalZ (rowZ (d := D) pub wit sbTable r) g.expr % (p61 : Int) = 0 :=
+    evalZ (rowZ (d := DS) pub wit sbTable r) g.expr % (p61 : Int) = 0 :=
   polyGate_rowZ (t := sbTable) (by rw [ht]; exact find_sb) (hsat.1 g (sbGate_mem hg)) r hr
 
 theorem sb_step_row (r : Nat) (hr : r < sbLive) :
-    rowZ (d := D) pub wit sbTable r "j" = rowZ (d := D) pub wit spTable (r / 256) "j" ∧ rowZ (d := D) pub wit sbTable r "s" = rowZ (d := D) pub wit spTable (r / 256) "s" ∧
-      rowZ (d := D) pub wit sbTable r "rvp" = rowZ (d := D) pub wit spTable (r / 256) "rvp" ∧ rowZ (d := D) pub wit sbTable r "rvm" = rowZ (d := D) pub wit spTable (r / 256) "rvm" := by
+    rowZ (d := DS) pub wit sbTable r "j" = rowZ (d := DS) pub wit spTable (r / 256) "j" ∧ rowZ (d := DS) pub wit sbTable r "s" = rowZ (d := DS) pub wit spTable (r / 256) "s" ∧
+      rowZ (d := DS) pub wit sbTable r "rvp" = rowZ (d := DS) pub wit spTable (r / 256) "rvp" ∧ rowZ (d := DS) pub wit sbTable r "rvm" = rowZ (d := DS) pub wit spTable (r / 256) "rvm" := by
   have hrl : r < 16384 := by unfold sbLive tau at hr; omega
   have h := pull_idx (p := p_sb_step) find_sb find_sp (shift_lt 14 (by decide)) (shift_lt 6 (by decide))
     (hsat.2.1 _ (sbPull_mem (by simp [sbPulls]))) find_sp_i rfl rfl r hrl
     (act_of_pre find_sb_live r hrl (by simp [b2n, hr])) (a := r / 256)
     (by
-      show rowZ (d := D) pub wit sbTable r "blk" = _
+      show rowZ (d := DS) pub wit sbTable r "blk" = _
       rw [rowZ_pre find_sb_blk r hrl (by simp only [hr, ite_true]; unfold p61; omega)]
       simp [hr])
     (show r / 256 < 64 by unfold sbLive tau at hr; omega)
@@ -118,32 +120,32 @@ theorem sb_step_row (r : Nat) (hr : r < sbLive) :
     (rowZ_eq_of_ofInt h4).symm⟩
 
 theorem sp_read_row (k : Nat) (hk : k < tau) :
-    rowZ (d := D) pub wit spTable k "rvp" = rowZ (d := D) pub wit sbTable (256 * k + (rowZ (d := D) pub wit spTable k "j").toNat) "plp" ∧
-      rowZ (d := D) pub wit spTable k "rvm" = rowZ (d := D) pub wit sbTable (256 * k + (rowZ (d := D) pub wit spTable k "j").toNat) "mip" := by
+    rowZ (d := DS) pub wit spTable k "rvp" = rowZ (d := DS) pub wit sbTable (256 * k + (rowZ (d := DS) pub wit spTable k "j").toNat) "plp" ∧
+      rowZ (d := DS) pub wit spTable k "rvm" = rowZ (d := DS) pub wit sbTable (256 * k + (rowZ (d := DS) pub wit spTable k "j").toNat) "mip" := by
   have hkl : k < 64 := by unfold tau at hk; omega
   have hj := sp_j_lt hsat k hk
   have h := pull_idx (p := p_sp_read) find_sp find_sb (shift_lt 6 (by decide)) (shift_lt 14 (by decide))
     (hsat.2.1 _ (spPull_mem (by simp [spPulls]))) find_sb_i rfl rfl k hkl
-    (act_of_pre find_sp_live k hkl (by simp [b2n, hk])) (a := 256 * k + (rowZ (d := D) pub wit spTable k "j").toNat)
+    (act_of_pre find_sp_live k hkl (by simp [b2n, hk])) (a := 256 * k + (rowZ (d := DS) pub wit spTable k "j").toNat)
     (by
-      have hbase : rowZ (d := D) pub wit spTable k "base" = ((256 * k : Nat) : Int) := by
+      have hbase : rowZ (d := DS) pub wit spTable k "base" = ((256 * k : Nat) : Int) := by
         rw [rowZ_pre find_sp_base k hkl (by simp only [hk, ite_true]; unfold p61; omega)]
         simp only [hk, ite_true]
       simp only [c, evalZ, evalZAdd, hbase, Int.add_zero]
       omega)
-    (show 256 * k + (rowZ (d := D) pub wit spTable k "j").toNat < 16384 by unfold tau at hk; omega)
+    (show 256 * k + (rowZ (d := DS) pub wit spTable k "j").toNat < 16384 by unfold tau at hk; omega)
   simp only [List.map_cons, List.map_nil, List.cons.injEq, and_true, ofInt_eq_iff, c, evalZ] at h
   obtain ⟨h1, h2⟩ := h
   exact ⟨(rowZ_eq_of_ofInt h1).symm, (rowZ_eq_of_ofInt h2).symm⟩
 
 theorem sb_prev_row (r : Nat) (hr1 : 256 ≤ r) (hr : r < sbLive) :
-    rowZ (d := D) pub wit sbTable r "plp" = rowZ (d := D) pub wit sbTable (r - 256) "pl" ∧ rowZ (d := D) pub wit sbTable r "mip" = rowZ (d := D) pub wit sbTable (r - 256) "mi" := by
+    rowZ (d := DS) pub wit sbTable r "plp" = rowZ (d := DS) pub wit sbTable (r - 256) "pl" ∧ rowZ (d := DS) pub wit sbTable r "mip" = rowZ (d := DS) pub wit sbTable (r - 256) "mi" := by
   have hrl : r < 16384 := by unfold sbLive tau at hr; omega
   have h := pull_idx (p := p_sb_prev) find_sb find_sb (shift_lt 14 (by decide)) (shift_lt 14 (by decide))
     (hsat.2.1 _ (sbPull_mem (by simp [sbPulls]))) find_sb_i rfl rfl r hrl
     (act_of_pre find_sb_nfb r hrl (by simp [b2n, hr, hr1])) (a := r - 256)
     (by
-      have hpa : rowZ (d := D) pub wit sbTable r "pa" = ((r - 256 : Nat) : Int) := by
+      have hpa : rowZ (d := DS) pub wit sbTable r "pa" = ((r - 256 : Nat) : Int) := by
         have hv : (if 256 ≤ r && r < sbLive then r - 256 else 0) = r - 256 := by simp [hr, hr1]
         rw [rowZ_pre find_sb_pa r hrl (by rw [hv]; unfold p61; omega), hv]
       exact hpa)
@@ -152,25 +154,25 @@ theorem sb_prev_row (r : Nat) (hr1 : 256 ≤ r) (hr : r < sbLive) :
   obtain ⟨h1, h2⟩ := h
   exact ⟨(rowZ_eq_of_ofInt h1).symm, (rowZ_eq_of_ofInt h2).symm⟩
 
-theorem sb_init (x : Nat) (hx : x < 256) : rowZ (d := D) pub wit sbTable x "plp" = 0 ∧ rowZ (d := D) pub wit sbTable x "mip" = 0 := by
+theorem sb_init (x : Nat) (hx : x < 256) : rowZ (d := DS) pub wit sbTable x "plp" = 0 ∧ rowZ (d := DS) pub wit sbTable x "mip" = 0 := by
   have g1 := sb_gate hsat (g := g_sb_init_pl) (by simp [sbGates]) rfl x (by omega)
   have g2 := sb_gate hsat (g := g_sb_init_mi) (by simp [sbGates]) rfl x (by omega)
   simp only [g_sb_init_pl, g_sb_init_mi, gate, c, evalZ, evalZMul, Int.mul_one] at g1 g2
   rw [rowZ_pre find_sb_fb x (by unfold kRowsN; omega) (b2n_lt _)] at g1 g2
   simp only [b2n, hx, decide_true, ite_true, Int.ofNat_one, Int.one_mul] at g1 g2
-  have := rowZ_nonneg (d := D) pub wit sbTable x "plp"
-  have := rowZ_lt (d := D) pub wit sbTable x "plp"
-  have := rowZ_nonneg (d := D) pub wit sbTable x "mip"
-  have := rowZ_lt (d := D) pub wit sbTable x "mip"
+  have := rowZ_nonneg (d := DS) pub wit sbTable x "plp"
+  have := rowZ_lt (d := DS) pub wit sbTable x "plp"
+  have := rowZ_nonneg (d := DS) pub wit sbTable x "mip"
+  have := rowZ_lt (d := DS) pub wit sbTable x "mip"
   exact ⟨eq_zero_of_emod_eq_zero g1 (by omega) (by omega),
     eq_zero_of_emod_eq_zero g2 (by omega) (by omega)⟩
 
 /-- One row of block `k`: the gates are steps 10 and 11 of Algorithm 29 at position `x`. -/
 theorem sb_row (k x : Nat) (hk : k < tau) (hx : x < 256)
-    (hprev : ∀ y, y < 256 → rowZ (d := D) pub wit sbTable (256 * k + y) "plp" = encP ((sibSeq pub wit k).getD y 0) ∧
-      rowZ (d := D) pub wit sbTable (256 * k + y) "mip" = encM ((sibSeq pub wit k).getD y 0)) :
-    rowZ (d := D) pub wit sbTable (256 * k + x) "pl" = encP ((sibSeq pub wit (k + 1)).getD x 0) ∧
-      rowZ (d := D) pub wit sbTable (256 * k + x) "mi" = encM ((sibSeq pub wit (k + 1)).getD x 0) := by
+    (hprev : ∀ y, y < 256 → rowZ (d := DS) pub wit sbTable (256 * k + y) "plp" = encP ((sibSeq pub wit k).getD y 0) ∧
+      rowZ (d := DS) pub wit sbTable (256 * k + y) "mip" = encM ((sibSeq pub wit k).getD y 0)) :
+    rowZ (d := DS) pub wit sbTable (256 * k + x) "pl" = encP ((sibSeq pub wit (k + 1)).getD x 0) ∧
+      rowZ (d := DS) pub wit sbTable (256 * k + x) "mi" = encM ((sibSeq pub wit (k + 1)).getD x 0) := by
   have hr : 256 * k + x < sbLive := by unfold sbLive tau at *; omega
   have hrl : 256 * k + x < 16384 := by unfold sbLive tau at *; omega
   have hdiv : (256 * k + x) / 256 = k := by omega
@@ -179,7 +181,7 @@ theorem sb_row (k x : Nat) (hk : k < tau) (hx : x < 256)
   rw [hdiv] at sj ss srp srm
   obtain ⟨rp, rm⟩ := sp_read_row hsat k hk
   have hjl := sp_j_lt hsat k hk
-  obtain ⟨hpj, hmj⟩ := hprev (rowZ (d := D) pub wit spTable k "j").toNat (by omega)
+  obtain ⟨hpj, hmj⟩ := hprev (rowZ (d := DS) pub wit spTable k "j").toNat (by omega)
   obtain ⟨hpx, hmx⟩ := hprev x hx
   have gEq := sb_gate hsat (g := g_sb_eq) (by simp [sbGates]) rfl _ hrl
   have gNe := sb_gate hsat (g := g_sb_ne) (by simp [sbGates]) rfl _ hrl
@@ -187,11 +189,11 @@ theorem sb_row (k x : Nat) (hk : k < tau) (hx : x < 256)
   have gMi := sb_gate hsat (g := g_sb_mi) (by simp [sbGates]) rfl _ hrl
   simp only [g_sb_eq, g_sb_ne, g_sb_pl, g_sb_mi, sbNext, gate, live, c, Dsig.Emit.MlDsa.k, one_minus, evalZ, evalZAdd,
     evalZMul, Int.mul_one, Int.add_zero] at gEq gNe gPl gMi
-  have hlive : rowZ (d := D) pub wit sbTable (256 * k + x) "live" = 1 := by
+  have hlive : rowZ (d := DS) pub wit sbTable (256 * k + x) "live" = 1 := by
     rw [rowZ_pre find_sb_live _ (by unfold kRowsN; omega) (b2n_lt _)]; simp [b2n, hr]
-  have hxc : rowZ (d := D) pub wit sbTable (256 * k + x) "xc" = x := by
+  have hxc : rowZ (d := DS) pub wit sbTable (256 * k + x) "xc" = x := by
     rw [rowZ_pre find_sb_xc _ (by unfold kRowsN; omega) (by unfold p61; omega), hmod]
-  have hds : rowZ (d := D) pub wit sbTable (256 * k + x) "dsel" = if x = 256 - tau + k then 1 else 0 := by
+  have hds : rowZ (d := DS) pub wit sbTable (256 * k + x) "dsel" = if x = 256 - tau + k then 1 else 0 := by
     rw [rowZ_pre find_sb_dsel _ (by unfold kRowsN; omega) (b2n_lt _)]
     simp only [b2n, hr, decide_true, Bool.true_and, hmod, hdiv, beq_iff_eq]
     split <;> simp_all
@@ -207,9 +209,9 @@ theorem sb_row (k x : Nat) (hk : k < tau) (hx : x < 256)
   have bs := sb_bit hsat (c := "s") (by decide) _ hrl
   rw [ss] at bs
   have hnext : (sibSeq pub wit (k + 1)).getD x 0 =
-      if x = (rowZ (d := D) pub wit spTable k "j").toNat then
-        (if rowZ (d := D) pub wit spTable k "s" = 1 then q - 1 else 1)
-      else if x = 256 - tau + k then (sibSeq pub wit k).getD (rowZ (d := D) pub wit spTable k "j").toNat 0
+      if x = (rowZ (d := DS) pub wit spTable k "j").toNat then
+        (if rowZ (d := DS) pub wit spTable k "s" = 1 then q - 1 else 1)
+      else if x = 256 - tau + k then (sibSeq pub wit k).getD (rowZ (d := DS) pub wit spTable k "j").toNat 0
       else (sibSeq pub wit k).getD x 0 := by
     simp only [sibSeq, sibApply]; rw [tab_getD _ hx]; simp
   rw [hnext]
@@ -217,16 +219,16 @@ theorem sb_row (k x : Nat) (hk : k < tau) (hx : x < 256)
   have bmi := sb_bit hsat (c := "mi") (by decide) _ hrl
   have hjl' := hjl
   have hp := p61_cast
-  generalize hJ : rowZ (d := D) pub wit spTable k "j" = J at *
-  generalize rowZ (d := D) pub wit spTable k "s" = S at *
+  generalize hJ : rowZ (d := DS) pub wit spTable k "j" = J at *
+  generalize rowZ (d := DS) pub wit spTable k "s" = S at *
   have ePJ := encP_bit ((sibSeq pub wit k).getD J.toNat 0)
   have eMJ := encM_bit ((sibSeq pub wit k).getD J.toNat 0)
   have ePX := encP_bit ((sibSeq pub wit k).getD x 0)
   have eMX := encM_bit ((sibSeq pub wit k).getD x 0)
-  generalize rowZ (d := D) pub wit sbTable (256 * k + x) "e" = E at *
-  generalize rowZ (d := D) pub wit sbTable (256 * k + x) "pl" = PL at *
-  generalize rowZ (d := D) pub wit sbTable (256 * k + x) "mi" = MI at *
-  generalize rowZ (d := D) pub wit sbTable (256 * k + x) "inv" = INV at *
+  generalize rowZ (d := DS) pub wit sbTable (256 * k + x) "e" = E at *
+  generalize rowZ (d := DS) pub wit sbTable (256 * k + x) "pl" = PL at *
+  generalize rowZ (d := DS) pub wit sbTable (256 * k + x) "mi" = MI at *
+  generalize rowZ (d := DS) pub wit sbTable (256 * k + x) "inv" = INV at *
   have hE : (E = 1 ↔ x = J.toNat) := by
     constructor
     · intro he; subst he
@@ -273,8 +275,8 @@ theorem sb_row (k x : Nat) (hk : k < tau) (hx : x < 256)
         by have := eq_zero_of_emod_eq_zero gMi (by omega) (by omega); omega⟩
 
 theorem sb_block : ∀ k, k < tau → ∀ x, x < 256 →
-    rowZ (d := D) pub wit sbTable (256 * k + x) "plp" = encP ((sibSeq pub wit k).getD x 0) ∧
-      rowZ (d := D) pub wit sbTable (256 * k + x) "mip" = encM ((sibSeq pub wit k).getD x 0)
+    rowZ (d := DS) pub wit sbTable (256 * k + x) "plp" = encP ((sibSeq pub wit k).getD x 0) ∧
+      rowZ (d := DS) pub wit sbTable (256 * k + x) "mip" = encM ((sibSeq pub wit k).getD x 0)
   | 0, _, x, hx => by
     obtain ⟨h1, h2⟩ := sb_init hsat x hx
     simp only [Nat.mul_zero, Nat.zero_add, h1, h2, sibSeq]
@@ -288,25 +290,40 @@ theorem sb_block : ∀ k, k < tau → ∀ x, x < 256 →
     obtain ⟨hr1, hr2⟩ := sb_row hsat k x (by omega) hx ih
     exact ⟨hp1.trans hr1, hp2.trans hr2⟩
 
+/-- **The challenge in the last block.** Row `256 · 48 + x` of `sb` holds coefficient `x` of
+    `sibSeq 49`, the challenge after the last SampleInBall step, one-hot in `(pl, mi)`. -/
+theorem sb_last (x : Nat) (hx : x < 256) :
+    rowZ (d := DS) pub wit sbTable (256 * 48 + x) "pl" = encP ((sibSeq pub wit tau).getD x 0) ∧
+      rowZ (d := DS) pub wit sbTable (256 * 48 + x) "mi" = encM ((sibSeq pub wit tau).getD x 0) :=
+  sb_row hsat 48 x (by decide) hx (sb_block hsat 48 (by decide))
+
+end
+
+/-! ## The pulls into the row machine -/
+
+section
+variable {pub wit : TableAssignment} (hsat : Sat D pub wit)
+include hsat
+
 theorem sb_out (x : Nat) (hx : x < 256) :
     (mv pub wit (cplAddr x) : Int) = encP ((sibSeq pub wit tau).getD x 0) ∧
       (mv pub wit (cmiAddr x) : Int) = encM ((sibSeq pub wit tau).getD x 0) := by
   have hr : 256 * 48 + x < sbLive := by unfold sbLive tau; omega
   have hrl : 256 * 48 + x < 16384 := by omega
-  obtain ⟨pl, mi⟩ := sb_row hsat 48 x (by decide) hx (sb_block hsat 48 (by decide))
+  obtain ⟨pl, mi⟩ := sb_last (sharedPart_of_base hsat) x hx
   have hlast : (sbLive - 256 ≤ 256 * 48 + x && 256 * 48 + x < sbLive) = true := by
     unfold sbLive tau; simp; omega
   have go : ∀ (p : EmitLogUpPull) (col pre : String) (addr : Nat → Nat),
-      p ∈ sbPulls → p.source = "sb" → p.target = "m" → p.selector = c "lastb" →
+      p ∈ sbPulls → p.extraSources = [] → p.source = "sb" → p.target = "m" → p.selector = c "lastb" →
       p.sourceTuple = [c pre, c col] → p.targetTuple = [c "i", valE] →
       sbTable.columns.find? (fun y => y.name == pre) =
         some (.preprocessedValues pre ((List.range kRowsN).map fun r => addr (r % 256))) →
       addr x < 65536 →
       (mv pub wit (addr x) : Int) = rowZ (d := D) pub wit sbTable (256 * 48 + x) col := by
-    intro p col pre addr hp hs ht hsel hst htt hpre ha
+    intro p col pre addr hp hone hs ht hsel hst htt hpre ha
     have h := pull_idx (p := p) (src := sbTable) (tgt := memTable memLog mlProg)
-      (by rw [hs]; exact find_sb) (by rw [ht]; exact find_m)
-      (shift_lt 14 (by decide)) (shift_lt 16 (by decide)) (hsat.2.1 _ (sbPull_mem hp)) find_m_i
+      (by rw [hs]; rfl) (by rw [ht]; exact find_m)
+      (shift_lt 14 (by decide)) (shift_lt 16 (by decide)) (hsat.2.1 _ (List.mem_append_right _ hp)) find_m_i
       hst htt (256 * 48 + x) hrl
       (by rw [hsel]; exact act_of_pre find_sb_lastb _ hrl (by simp only [b2n, hlast, ite_true]))
       (a := addr x)
@@ -314,11 +331,10 @@ theorem sb_out (x : Nat) (hx : x < 256) :
         show rowZ (d := D) pub wit sbTable _ pre = _
         rw [rowZ_pre hpre _ hrl (by rw [show (256 * 48 + x) % 256 = x by omega]; unfold p61; omega),
           show (256 * 48 + x) % 256 = x by omega])
-      ha
+      ha hone
     simp only [List.map_cons, List.map_nil, List.cons.injEq, and_true] at h
     have hv := val_bounds hasMem hsat _ ha
     have hc := memVal_cast hasMem hsat _ ha
-    have b := sb_bit hsat (c := col)
     simp only [menv] at hv hc
     rw [ofInt_eq_iff] at h
     simp only [c, evalZ] at h
@@ -326,13 +342,11 @@ theorem sb_out (x : Nat) (hx : x < 256) :
     have := rowZ_lt (d := D) pub wit sbTable (256 * 48 + x) col
     rw [hc]
     exact eq_of_emod_eq h (by omega) (by omega)
-  have bpl := sb_bit hsat (c := "pl") (by decide) _ hrl
-  have bmi := sb_bit hsat (c := "mi") (by decide) _ hrl
   refine ⟨?_, ?_⟩
-  · rw [go p_sb_out_pl "pl" "mpa" cplAddr (by simp [sbPulls]) rfl rfl rfl rfl rfl find_sb_mpa
+  · rw [go p_sb_out_pl "pl" "mpa" cplAddr (by simp [sbPulls]) rfl rfl rfl rfl rfl rfl find_sb_mpa
       (by unfold cplAddr; omega)]
     exact pl
-  · rw [go p_sb_out_mi "mi" "mma" cmiAddr (by simp [sbPulls]) rfl rfl rfl rfl rfl find_sb_mma
+  · rw [go p_sb_out_mi "mi" "mma" cmiAddr (by simp [sbPulls]) rfl rfl rfl rfl rfl rfl find_sb_mma
       (by unfold cmiAddr; omega)]
     exact mi
 
