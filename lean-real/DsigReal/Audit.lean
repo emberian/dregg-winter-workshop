@@ -74,10 +74,11 @@ WHIR, unique decoding: list size of the round codes
   axioms: Classical.choice, Quot.sound, propext
 WHIR, unique decoding: mutual correlated agreement of the round codes
   theorem: DsigReal.WhirUD.rsMca_ud
-  for all: (d : ℕ) (rho : Frac)
+  for all: (d : ℕ) (k : ℕ) (rho : Frac)
   given: BCIKS20_Thm4_1
   given: rho.num < rho.den
-  proved: rsMca d rho (udTheta rho) ≤ udMca d
+  given: k * rho.den ≤ rho.num * 2 ^ d
+  proved: rsMca d k (udTheta rho) ≤ udMca d
   named hypotheses: DsigReal.ReedSolomon.BCIKS20_Thm4_1
   axioms: Classical.choice, Quot.sound, propext
 WHIR, unique decoding: the proximity hypothesis for Reed-Solomon codes
