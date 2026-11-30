@@ -1,0 +1,224 @@
+//! Three custodians in threads over a temp-dir socket mesh (the real `Party`, real gates and checks).
+
+use super::*;
+use mpc::Au;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
+/// Run `f` as custodians 0, 1, 2; `Err` for a custodian that panicked (an abort).
+fn run3<T: Send + 'static>(tag: &str, f: impl Fn(usize, &mut Party, &mut RepSeeds) -> T + Send + Sync + 'static) -> Vec<Result<T, String>> {
+    let dir = std::env::temp_dir().join(format!("moe3t-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let listener = UnixListener::bind(dir.join("client.sock")).unwrap();
+    let client = std::thread::spawn(move || (0..3).map(|_| Link::new(listener.accept().unwrap().0).unwrap()).collect::<Vec<_>>());
+    let f = std::sync::Arc::new(f);
+    let hs: Vec<_> = (0..3)
+        .map(|id| {
+            let (dir, f) = (dir.clone(), f.clone());
+            std::thread::spawn(move || {
+                let pair: [[u8; 32]; 3] = std::array::from_fn(|j| [(id.min(j) * 3 + id.max(j)) as u8 + 31; 32]);
+                let rpair: [[u8; 32]; 3] = std::array::from_fn(|j| [(id.min(j) * 3 + id.max(j)) as u8 + 91; 32]);
+                let mut p = Party::new(Mesh::start(id, &dir, false).unwrap(), pair, [id as u8 + 50; 32]);
+                let mut seeds = RepSeeds { id, pair: rpair, call: 0 };
+                catch_unwind(AssertUnwindSafe(|| f(id, &mut p, &mut seeds))).map_err(|e| e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default())
+            })
+        })
+        .collect();
+    let out = hs.into_iter().map(|h| h.join().unwrap()).collect();
+    drop(client.join().unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+    out
+}
+
+/// Sum of the custodians' value shares (all must have succeeded).
+fn open(per: &[Result<Vec<u64>, String>]) -> Vec<u64> {
+    let ok: Vec<&Vec<u64>> = per.iter().map(|r| r.as_ref().expect("a custodian aborted")).collect();
+    (0..ok[0].len()).map(|i| fp61_add(fp61_add(ok[0][i], ok[1][i]), ok[2][i])).collect()
+}
+
+/// Custodian 0 holds the values, the others zero; authenticated by `auth3`.
+fn input(p: &mut Party, id: usize, vals: &[i64]) -> Au {
+    let sh: Vec<u64> = vals.iter().map(|&v| if id == 0 { fp_from_i128(v as i128) } else { 0 }).collect();
+    p.auth3(&sh)
+}
+
+#[test]
+fn int_table_reads_exact_values_in_both_window_cases() {
+    let f = |y: i64| y * y - 3 * y + (y >= 5) as i64 * 1000;
+    let t = gates::int_table(-2048, f);
+    for b in 0..4096usize {
+        let y = -2048 + b as i64;
+        assert_eq!(fp_signed(t.eval_bucket_fp61(b, 0)) as i64, f(y), "case 0 at {y}");
+        assert_eq!(fp_signed(t.eval_bucket_fp61(b + 1, -1)) as i64, f(y), "case 1 at {y}");
+    }
+}
+
+#[test]
+fn greater_is_exact_on_ties_neighbours_and_far_pairs() {
+    // a beats b iff a > b, or a == b and a wins ties
+    let pairs: Vec<(i64, i64, bool)> = vec![
+        (0, 0, true),
+        (0, 0, false),
+        (5, 4, false),
+        (4, 5, true),
+        (-7, -7, true),
+        (300, 299, false),
+        (299, 300, true),
+        (1 << 17, -(1 << 17), false),
+        (-(1 << 17), (1 << 17), true),
+        (1500, 1, false),
+        (1, 1500, true),
+        (256, 0, false),
+        (0, 256, true),
+        (511, 512, true),
+        (512, 511, false),
+        (2000, 2001, true),
+    ];
+    let want: Vec<u64> = pairs.iter().map(|&(a, b, w)| (a > b || (a == b && w)) as u64).collect();
+    let pp = pairs.clone();
+    let per = run3("greater", move |id, p, _| {
+        let tabs = gates::CmpTables::new();
+        let a = input(p, id, &pp.iter().map(|x| x.0).collect::<Vec<_>>());
+        let b = input(p, id, &pp.iter().map(|x| x.1).collect::<Vec<_>>());
+        let w: Vec<bool> = pp.iter().map(|x| x.2).collect();
+        let r = gates::greater(p, &tabs, &a, &b, &w);
+        p.flush();
+        r.v
+    });
+    assert_eq!(open(&per), want);
+}
+
+#[test]
+fn topk_tournament_selects_the_cleartext_top_k_with_ties_to_the_lower_index() {
+    let (t, e, k) = (3usize, 7usize, 3usize);
+    let scores: Vec<i64> = vec![
+        5, 9, 9, 1, 9, 0, 2, // ties at the top: 1, 2, 4
+        -3, 100, 50, 50, 7, 100, -1, // 1, 6 then 2 before 3
+        0, 0, 0, 0, 0, 0, 0, // all tied: 0, 1, 2
+    ];
+    let mut want = vec![0u64; t * k * e];
+    for r in 0..t {
+        let mut order: Vec<usize> = (0..e).collect();
+        order.sort_by(|&a, &b| scores[r * e + b].cmp(&scores[r * e + a]).then(a.cmp(&b)));
+        for i in 0..k {
+            want[(r * k + i) * e + order[i]] = 1;
+        }
+    }
+    let sc = scores.clone();
+    let per = run3("topk", move |id, p, _| {
+        let tabs = gates::CmpTables::new();
+        let c = input(p, id, &sc);
+        let o = gates::topk_tournament(p, &tabs, &c, t, e, k, 1000);
+        p.flush();
+        o.v
+    });
+    assert_eq!(open(&per), want);
+}
+
+const TINY: MoeShape = MoeShape { d: 32, f: 8, e: 8, k: 2, fs: 8 };
+
+/// Run one strategy on synthetic weights; `tamper` = (class, custodian), `weak`: disable the Freivalds checks.
+fn run_strategy(name: &'static str, t: usize, tamper: Option<(&'static str, usize)>, weak: bool) -> Vec<Result<(Vec<u64>, moe::AccessReport), String>> {
+    let tag = format!("{name}-{}-{}", tamper.map(|x| x.0).unwrap_or("none"), weak as u8);
+    run3(&tag, move |id, p, seeds| {
+        let w = MoeWeights::synthetic(TINY, 3);
+        let x = tiny_x(t);
+        if let Some((class, who)) = tamper {
+            if who == id {
+                p.tamper = Some(class.into());
+            }
+        }
+        p.checks.freivalds = !weak;
+        let xa = input(p, id, &x);
+        let tabs = Tables::new();
+        let mut acc = strategy(name).unwrap();
+        let (y, rep) = moe_forward(p, seeds, &tabs, &w, &Bounds::default(), acc.as_mut(), &xa, t);
+        p.flush();
+        (y.v, rep)
+    })
+}
+
+fn tiny_x(t: usize) -> Vec<i64> {
+    let mut st = Stream::new(&[9u8; 32], "moe/test-x", 0);
+    (0..t * TINY.d).map(|_| (0.5 * gauss(&mut st) * (1u64 << FX) as f64).round() as i64).collect()
+}
+
+fn decode(y: &[u64]) -> Vec<f64> {
+    y.iter().map(|&v| fp_signed(v) as f64 / (1u64 << FY) as f64).collect()
+}
+
+fn open_y(per: &[Result<(Vec<u64>, moe::AccessReport), String>]) -> Vec<f64> {
+    let v: Vec<Result<Vec<u64>, String>> = per.iter().map(|r| r.as_ref().map(|x| x.0.clone()).map_err(|e| e.clone())).collect();
+    decode(&open(&v))
+}
+
+fn max_err(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0, f64::max)
+}
+
+#[test]
+fn every_strategy_matches_leaky_and_the_cleartext_reference() {
+    let t = 3;
+    let w = MoeWeights::synthetic(TINY, 3);
+    let r = reference::reference(&w, &tiny_x(t), t);
+    let min_gap = r.gap.iter().cloned().fold(f64::INFINITY, f64::min);
+    assert!(min_gap > 1e-3, "test input has a near-tie at the k-th selection ({min_gap}); pick another seed");
+    let leaky = open_y(&run_strategy("leaky", t, None, false));
+    let scale = r.y.iter().map(|v| v.abs()).fold(0.0, f64::max);
+    assert!(scale > 0.05, "reference output too small to compare ({scale})");
+    let e_ref = max_err(&leaky, &r.y);
+    assert!(e_ref < 2e-3 * scale.max(1.0), "leaky vs reference: {e_ref} (scale {scale})");
+    for name in ["dense", "dlsn", "union"] {
+        let y = open_y(&run_strategy(name, t, None, false));
+        let e = max_err(&y, &leaky);
+        assert!(e < 2e-3 * scale.max(1.0), "{name} vs leaky: {e} (scale {scale})");
+    }
+}
+
+#[test]
+fn leaky_opens_exactly_the_reference_selection() {
+    let t = 3;
+    let w = MoeWeights::synthetic(TINY, 3);
+    let r = reference::reference(&w, &tiny_x(t), t);
+    let per = run_strategy("leaky", t, None, false);
+    let rep = &per[0].as_ref().expect("custodian 0 aborted").1;
+    assert_eq!(rep.opened_experts, r.sel);
+}
+
+/// A deviation the Freivalds checks must catch: with them the run aborts; without them (`weak`) it completes with an
+/// output that differs from the honest one, so the check, not some other gate, is what rejects it.
+fn caught_only_by_freivalds(name: &'static str, class: &'static str, who: usize) {
+    let t = 2;
+    let honest = open_y(&run_strategy(name, t, None, false));
+    let per = run_strategy(name, t, Some((class, who)), false);
+    assert!(per.iter().any(|r| r.is_err()), "{class} on custodian {who} was not rejected");
+    let weak = run_strategy(name, t, Some((class, who)), true);
+    assert!(weak.iter().all(|r| r.is_ok()), "{class}: the run without the Freivalds check aborted elsewhere: {:?}", weak.iter().filter_map(|r| r.as_ref().err()).collect::<Vec<_>>());
+    let y = open_y(&weak);
+    assert!(max_err(&y, &honest) > 1e-2, "{class}: the deviation did not change the output, so the test proves nothing");
+}
+
+#[test]
+fn rejects_tampered_one_hot_selection_copy() {
+    caught_only_by_freivalds("dlsn", "onehot_forward", 1);
+}
+
+#[test]
+fn rejects_forged_selection_product() {
+    caught_only_by_freivalds("dlsn", "select_local", 2);
+}
+
+#[test]
+fn rejects_wrong_activation_copy_in_the_selection() {
+    caught_only_by_freivalds("dlsn", "x_forward", 0);
+}
+
+#[test]
+fn rejects_forged_scatter_product() {
+    caught_only_by_freivalds("dlsn", "scatter_local", 1);
+}
+
+#[test]
+fn rejects_wrong_weighted_row_copy_in_the_scatter() {
+    caught_only_by_freivalds("dlsn", "hw_forward", 2);
+}
