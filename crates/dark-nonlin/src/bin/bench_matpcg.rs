@@ -5,7 +5,7 @@
 //! Checks `sum_p C_p = (sum_p A_p)(sum_p B_p)` on slot 0 and on the last slot before reporting.
 
 use dark_nonlin::field61::fp61_add;
-use dark_nonlin::matpcg::{batch_mm_acc, expand, gen3, ExpandTimes, Params, Public};
+use dark_nonlin::matpcg::{batch_mm_acc, expand, expand_weights, gen3, gen3_with_right, right_value, rows_mm_acc, sample_right, ExpandTimes, Params, Public};
 use std::time::Instant;
 
 /// Per-primitive costs on this core: raw and MMO AES, one Fp61 word reduced from 128 bits, VDPF full
@@ -57,6 +57,69 @@ fn arg(args: &[String], k: &str, d: usize) -> usize {
     args.iter().position(|a| a == k).map(|i| args[i + 1].parse().expect(k)).unwrap_or(d)
 }
 
+/// The weight layout at one product `X W^T`: `X` is `rows x (2^e_i n)`, `W^T` is `(2^e_i n) x (2^e_j n)`, one
+/// batch slot. Times every party's setup (`B_p`, once per weight), the dealer, and each party's per-batch
+/// expansion; then the two `rows`-row passes over all slots that the protocol adds per batch (`A_p E` offline,
+/// `D W_p` online, same shape), and checks `sum C_p = (sum A_p)(sum B_p)` on the first and last slot.
+fn weights(p: &Params, rows: usize, json: Option<&str>) {
+    let (n, nn, slots) = (p.n(), p.n() * p.n(), p.big_n());
+    let (ej, ei) = p.split.unwrap();
+    let (k, cols) = (n << ei, n << ej);
+    eprintln!("weight layout {p:?}: X {rows} x {k}, W^T {k} x {cols}, {slots} slots");
+    let t0 = Instant::now();
+    let pb = Public::new(*p, [0x5a; 16]);
+    let public_s = t0.elapsed().as_secs_f64();
+    let right = sample_right(p, [0x33; 16]);
+    let t0 = Instant::now();
+    let bv: Vec<Vec<u64>> = right.iter().map(|e| right_value(&pb, e)).collect();
+    let setup_s = t0.elapsed().as_secs_f64() / 3.0;
+    let t0 = Instant::now();
+    let keys = gen3_with_right(&pb, &right, [0x17; 16]).expect("cuckoo placement failed; rerun with another dealer seed");
+    let gen_s = t0.elapsed().as_secs_f64();
+    let seed: Vec<usize> = keys.iter().map(|k| k.seed_bytes()).collect();
+    let mut outs = Vec::new();
+    let mut per = Vec::new();
+    for (q, key) in keys.iter().enumerate() {
+        let mut tm = ExpandTimes::default();
+        let t0 = Instant::now();
+        outs.push(expand_weights(&pb, key, &bv[q], rows, &mut tm));
+        per.push((t0.elapsed().as_secs_f64(), tm));
+        eprintln!("party {q}: {:.2} s {tm:?}", per[q].0);
+    }
+    let rn = rows * n;
+    for l in [0, slots - 1] {
+        let lc = l >> ej;
+        let sum3 = |f: &dyn Fn(usize) -> Vec<u64>| -> Vec<u64> {
+            let (x, y, z) = (f(0), f(1), f(2));
+            (0..x.len()).map(|i| fp61_add(fp61_add(x[i], y[i]), z[i])).collect()
+        };
+        let a = sum3(&|q| outs[q].a[lc * rn..(lc + 1) * rn].to_vec());
+        let b = sum3(&|q| bv[q][l * nn..(l + 1) * nn].to_vec());
+        let c = sum3(&|q| outs[q].c[l * rn..(l + 1) * rn].to_vec());
+        let mut ab = vec![0u64; rn];
+        rows_mm_acc(rows, n, 1, |_| &a, |_| &b, &mut ab);
+        assert_eq!(ab, c, "triple relation fails at slot {l}");
+    }
+    // One rows-row pass over every slot: the shape of A_p E (offline) and of D W_p (online).
+    let mut z = vec![0u64; slots * rn];
+    let (xa, wb) = (&outs[0].a, &bv[0]);
+    let t0 = Instant::now();
+    rows_mm_acc(rows, n, slots, |l| &xa[(l >> ej) * rn..((l >> ej) + 1) * rn], |l| &wb[l * nn..(l + 1) * nn], &mut z);
+    let pass_s = t0.elapsed().as_secs_f64();
+    let exp: Vec<f64> = per.iter().map(|x| x.0).collect();
+    let mean = exp.iter().sum::<f64>() / 3.0;
+    let opened = 2 * rows * k * 8;
+    println!("weights n {n} rows {rows} k {k} cols {cols} c {} t {}: seed/party {:.1} MB  gen {gen_s:.2} s  setup B_p {setup_s:.2} s  expand/party {mean:.2} s  one {rows}-row pass {pass_s:.3} s  expand/pass {:.1}  D bytes sent/party {opened}",
+        p.c, p.t, seed[0] as f64 / 1e6, mean / pass_s);
+    if let Some(path) = json {
+        let times: Vec<String> = per.iter().map(|(s, t)| format!("{{\"total_s\":{s:.4},\"sparse_dense_s\":{:.4},\"spfss_s\":{:.4},\"psi_s\":{:.4},\"matmul_s\":{:.4}}}", t.sparse_dense, t.spfss, t.psi, t.matmul)).collect();
+        let body = format!("{{\"bench\":\"bench_matpcg_weights\",\"m\":{},\"n\":{n},\"e_j\":{ej},\"e_i\":{ei},\"e_r\":{},\"rows\":{rows},\"k\":{k},\"cols\":{cols},\"c\":{},\"t\":{},\"threads\":1,\"public_s\":{public_s:.3},\"setup_right_value_s_per_party\":{setup_s:.3},\"gen_s\":{gen_s:.3},\"seed_bytes_per_party\":{seed:?},\"expand_s_per_party\":{exp:?},\"row_pass_s\":{pass_s:.4},\"d_bytes_sent_per_party\":{opened},\"parties\":[{}],\"relation_checked_slots\":[0,{}],\"buckets\":{},\"eval_words_per_product\":{}}}\n",
+            p.m, p.e - ej - ei, p.c, p.t, times.join(","), slots - 1, pb.layout.buckets, pb.layout.eval_words());
+        std::fs::write(path, body).unwrap();
+        eprintln!("wrote {path}");
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let (m, c, t) = (arg(&args, "--m", 7), arg(&args, "--c", 2), arg(&args, "--t", 64));
@@ -71,6 +134,10 @@ fn main() {
     let json = args.iter().position(|a| a == "--json").map(|i| args[i + 1].clone());
     if args.iter().any(|a| a == "--micro") {
         micro(&p);
+        return;
+    }
+    if p.split.is_some() {
+        weights(&p, arg(&args, "--rows", 48), json.as_deref());
         return;
     }
     let (n, nb) = (p.n(), p.big_n());
