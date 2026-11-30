@@ -509,6 +509,8 @@ pub fn extract(lp: &Lp, x: &[f64], y: &[f64], bits: u32) -> Result<LpCertificate
             dyadic(v, bits).ok_or(ExtractError::NonFinite)
         })
         .collect::<Result<_, _>>()?;
+    let x = polish_equalities(lp, x);
+    let x = &x[..];
     let mut xq: Vec<Q> = (0..n)
         .map(|j| {
             let v = dyadic(x[j], bits).ok_or(ExtractError::NonFinite)?;
@@ -540,6 +542,90 @@ pub fn extract(lp: &Lp, x: &[f64], y: &[f64], bits: u32) -> Result<LpCertificate
         }
     }
     Ok(LpCertificate { x: xq, y })
+}
+
+/// Feasibility polishing of the equality rows in `f64`: the correction `Δx` of least
+/// room-weighted norm `Σ Δx_j² / ρ_j²` with `A_E Δx = b_E − A_E x`, where `ρ_j` is the distance
+/// from `x_j` to the nearer bound of the true box. Variables at a bound do not move, and the
+/// residual is spread over every variable in proportion to its room, instead of landing on
+/// the few basic columns of the exact repair. Two passes, clamped to the box after each. The
+/// exact repair that follows then only corrects float rounding.
+fn polish_equalities(lp: &Lp, x: &[f64]) -> Vec<f64> {
+    let n = lp.vars();
+    let eq: Vec<usize> = (0..lp.rows.len()).filter(|&i| lp.rows[i].sense == Sense::Eq).collect();
+    let me = eq.len();
+    let lo: Vec<f64> = lp.lo.iter().map(to_f64).collect();
+    let hi: Vec<f64> = lp.hi.iter().map(to_f64).collect();
+    let mut x: Vec<f64> = (0..n).map(|j| x[j].clamp(lo[j], hi[j])).collect();
+    if me == 0 {
+        return x;
+    }
+    let rows: Vec<Vec<(usize, f64)>> = eq.iter().map(|&i| lp.rows[i].coeffs.iter().map(|(j, a)| (*j, to_f64(a))).collect()).collect();
+    let rhs: Vec<f64> = eq.iter().map(|&i| to_f64(&lp.rows[i].rhs)).collect();
+    for _ in 0..2 {
+        let w: Vec<f64> = (0..n).map(|j| (x[j] - lo[j]).min(hi[j] - x[j]).max(0.0).powi(2)).collect();
+        let r: Vec<f64> = (0..me).map(|k| rhs[k] - rows[k].iter().map(|&(j, a)| a * x[j]).sum::<f64>()).collect();
+        // M = A_E W A_Eᵀ, dense me × me
+        let mut mm = vec![0.0; me * me];
+        let mut colrows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
+        for (k, row) in rows.iter().enumerate() {
+            for &(j, a) in row {
+                colrows[j].push((k, a));
+            }
+        }
+        for j in 0..n {
+            if w[j] == 0.0 {
+                continue;
+            }
+            for &(k1, a1) in &colrows[j] {
+                for &(k2, a2) in &colrows[j] {
+                    mm[k1 * me + k2] += a1 * w[j] * a2;
+                }
+            }
+        }
+        let tr: f64 = (0..me).map(|k| mm[k * me + k]).sum::<f64>() / me as f64;
+        for k in 0..me {
+            mm[k * me + k] += 1e-12 * tr.max(1e-300);
+        }
+        let Some(z) = dense_solve(mm, r, me) else { return x };
+        for j in 0..n {
+            if w[j] > 0.0 {
+                let d: f64 = colrows[j].iter().map(|&(k, a)| a * z[k]).sum();
+                x[j] = (x[j] + w[j] * d).clamp(lo[j], hi[j]);
+            }
+        }
+    }
+    x
+}
+
+fn dense_solve(mut a: Vec<f64>, mut b: Vec<f64>, m: usize) -> Option<Vec<f64>> {
+    for k in 0..m {
+        let piv = (k..m).max_by(|&p, &q| a[p * m + k].abs().total_cmp(&a[q * m + k].abs()))?;
+        if a[piv * m + k] == 0.0 {
+            return None;
+        }
+        if piv != k {
+            for j in 0..m {
+                a.swap(k * m + j, piv * m + j);
+            }
+            b.swap(k, piv);
+        }
+        for i in k + 1..m {
+            let f = a[i * m + k] / a[k * m + k];
+            if f != 0.0 {
+                for j in k..m {
+                    a[i * m + j] -= f * a[k * m + j];
+                }
+                b[i] -= f * b[k];
+            }
+        }
+    }
+    let mut x = vec![0.0; m];
+    for i in (0..m).rev() {
+        let s: f64 = (i + 1..m).map(|j| a[i * m + j] * x[j]).sum();
+        x[i] = (b[i] - s) / a[i * m + i];
+    }
+    x.iter().all(|v| v.is_finite()).then_some(x)
 }
 
 /// Independent equality rows and as many columns, chosen greedily by float elimination with a
