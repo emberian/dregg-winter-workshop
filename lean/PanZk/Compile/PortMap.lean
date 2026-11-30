@@ -9,7 +9,8 @@ The statement of a compiled program holds each input and output port word as its
 `regionOutputRow r j`. `statementOf_input` / `statementOf_output` (and `panStatement_input` /
 `panStatement_output` for an entry body) prove that the statement holds exactly the halves of
 the port word there, so a consumer can read or write the statement through this map instead of
-through the table layout. Every other public cell is `0` (`regionStatement_other`). -/
+through the table layout. On the other rows of table `w` both public columns of the region statement
+are `0` (dsig's `regionStatement_other`); this file does not restate that. -/
 
 namespace PanZk.Compile
 
