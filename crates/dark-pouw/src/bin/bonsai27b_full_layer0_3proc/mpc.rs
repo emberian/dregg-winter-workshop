@@ -142,8 +142,11 @@ pub struct SplineSpec<'a> {
 pub struct Checks {
     pub mac: bool,
     pub sacrifice: bool,
-    /// Second-dealer comparison of every verified gate ([`vgates`]).
+    /// Second-dealer comparison of every verified spline, and of every truncation under the old dual construction
+    /// ([`Party::trunc_dual`]).
     pub dual: bool,
+    /// Bit check `b^2 = b` of the dealt mask bits of every bit-dealt truncation ([`vgates`], `Party::trunc_x`).
+    pub bits: bool,
     /// Range check of every verified truncation's output (and hence its input precondition).
     pub range: bool,
     /// Freivalds check of the Mode B decrypted product against its authenticated input.
@@ -200,6 +203,12 @@ pub struct Party {
     pub echo_digests: bool,
     /// Malicious-custodian suite (`bias_and_hide`): shift to add to this custodian's share of the next carry-check opening.
     pub hide_shift: Option<u64>,
+    /// Truncations use the old construction: `trunc_lin` under two dealers and a carry check on the difference, whose
+    /// abort can depend on the discarded low bits (selective failure). Off (default): one run of `trunc_x` on a
+    /// bit-dealt mask, whose only checks are MAC checks and a data-independent bit check.
+    pub trunc_dual: bool,
+    /// Elements whose dealt mask bits were bit-checked.
+    pub bit_checked: u64,
     tamper_fired: bool,
 }
 
@@ -221,7 +230,7 @@ impl Party {
             dk,
             sig: [Vec::new(), Vec::new(), Vec::new()],
             flushes: 0,
-            checks: Checks { mac: true, sacrifice: true, dual: true, range: true, freivalds: true, fingerprint: true, settle: true, msg: true, digest_labels: true, pcg_verify: true },
+            checks: Checks { mac: true, sacrifice: true, dual: true, bits: true, range: true, freivalds: true, fingerprint: true, settle: true, msg: true, digest_labels: true, pcg_verify: true },
             ggm: AesGgm::new(),
             one_hot_gates: 0,
             spline_gates: 0,
@@ -240,6 +249,8 @@ impl Party {
             tamper_fired: false,
             echo_digests: false,
             hide_shift: None,
+            trunc_dual: false,
+            bit_checked: 0,
         }
     }
 
