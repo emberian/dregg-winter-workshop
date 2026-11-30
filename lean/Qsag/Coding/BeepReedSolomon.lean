@@ -461,10 +461,10 @@ theorem checkWhirDeepListWitness_sound [DecidableEq F] (w : WhirDeepListWitness)
 /-! ## The rate-1/2 table and its teeth -/
 
 /-- `|F_{p^5}|` for the Goldilocks prime `p = 2^64 - 2^32 + 1`. -/
-def quinticGoldilocksOrder : Nat := (2 ^ 64 - 2 ^ 32 + 1) ^ 5
+@[expose] def quinticGoldilocksOrder : Nat := (2 ^ 64 - 2 ^ 32 + 1) ^ 5
 
 /-- Stage-0 folds of `pcs.rs::stage_geometry` for `16 ≤ logCells ≤ 28`. -/
-def stage0Folds (logCells : Nat) : Nat :=
+@[expose] def stage0Folds (logCells : Nat) : Nat :=
   if logCells ≤ 16 then 4 else if logCells ≤ 20 then 5 else 6
 
 /-- Rate-1/2 Stage-0 agreement threshold and query count at `T = 267`, five evader points. -/
