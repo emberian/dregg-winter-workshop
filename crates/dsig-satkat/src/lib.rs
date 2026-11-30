@@ -4,25 +4,27 @@
 //! own code; [`Case`]s are that witness and mutations of it, each mutation naming the
 //! constraint it is meant to break. `satkat-write` renders every case as a column file;
 //! `lake exe dsig-satcheck` (Lean, `lean/SatCheck.lean`) decodes the pinned bytes, evaluates
-//! `checkSatBool` on each file and writes one line per case to `kat/sat.txt`:
+//! `checkSatBool` on each file and writes one line per case to `kat/<group>.txt`:
 //!
 //! ```text
-//! sat DESCRIPTOR CASE 0|1 PIN WITNESS_HASH FAILS
+//! sat DESCRIPTOR CASE 0|1 PIN WITNESS_HASH FAILS WEAK_PIN
 //! ```
 //!
 //! `tests/sat_kat.rs` regenerates every case, checks its column file hashes to `WITNESS_HASH`
 //! (so the file Lean judged is the one regenerated here), checks `PIN` against the descriptor
 //! the owning crate loads, runs the Rust interpreter (prove, verify, discharge against an
 //! [`IdealOracle`]) and requires its verdict to equal Lean's. For a mutated case it then drops
-//! exactly the constraints Lean lists in `FAILS` from the descriptor and requires the weakened
-//! interpreter to accept: the mutation breaks those constraints and nothing else.
+//! exactly the constraints Lean lists in `FAILS` from the descriptor bytes
+//! (`dsig_piop::ir::canonical_dcbor_without`), loads the result under `WEAK_PIN`, the pin Lean
+//! computed for the descriptor without them (so the weakened descriptor is Lean's, not
+//! authored here), and requires the weakened interpreter to accept: the mutation breaks those
+//! constraints and nothing else the Rust interpreter checks.
 //!
 //! The column files are not committed (the largest are tens of megabytes); the verdicts and
 //! the witness hashes are, and the witnesses are regenerated deterministically.
 
 use dsig_field::keccak::turboshake256;
 use dsig_field::{Fp, Transcript};
-use dsig_piop::dcbor::{self, Cbor};
 use dsig_piop::ir::ColumnKind;
 use dsig_piop::{DescriptorError, IdealOracle, PiopDescriptor, Witness, prove, verify};
 
@@ -34,11 +36,22 @@ pub mod zkstripe;
 
 /// The `0x1F`-domain TurboSHAKE256 of a rendered column file.
 pub const WITNESS_HASH_DOMAIN: u8 = 0x1F;
-/// The descriptor pin domain.
-pub const PIN_DOMAIN: u8 = 0x21;
-
 pub fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    bytes.iter().flat_map(|b| [DIGITS[(b >> 4) as usize] as char, DIGITS[(b & 15) as usize] as char]).collect()
+}
+
+pub fn unhex32(s: &str) -> Option<[u8; 32]> {
+    let b = s.as_bytes();
+    if b.len() != 64 {
+        return None;
+    }
+    let nib = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    let mut out = [0u8; 32];
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = nib(b[2 * i])? << 4 | nib(b[2 * i + 1])?;
+    }
+    Some(out)
 }
 
 pub fn turboshake32(data: &[u8], domain: u8) -> [u8; 32] {
@@ -47,13 +60,7 @@ pub fn turboshake32(data: &[u8], domain: u8) -> [u8; 32] {
     out
 }
 
-/// Load `cbor` under its own digest. Only for fixtures whose crate keeps the pin private; the
-/// KAT test still compares this pin with the one Lean computed from the same bytes.
-pub fn load_self_pinned(cbor: &[u8]) -> PiopDescriptor {
-    PiopDescriptor::from_canonical_dcbor(cbor, &turboshake32(cbor, PIN_DOMAIN)).expect("descriptor loads")
-}
-
-pub struct Column {
+pub struct AssignedColumn {
     pub public: bool,
     pub table: String,
     pub column: String,
@@ -64,7 +71,7 @@ pub struct Column {
 /// descriptor order, then the committed ones, which is the order `dsig-satcheck` requires.
 pub struct Cols {
     desc: &'static PiopDescriptor,
-    cols: Vec<Column>,
+    cols: Vec<AssignedColumn>,
 }
 
 impl Cols {
@@ -79,7 +86,7 @@ impl Cols {
                         .get(t.name(), c.name())
                         .unwrap_or_else(|| panic!("honest witness leaves {}.{} unset", t.name(), c.name()))
                         .to_vec();
-                    cols.push(Column { public: kind == ColumnKind::Public, table: t.name().into(), column: c.name().into(), values });
+                    cols.push(AssignedColumn { public: kind == ColumnKind::Public, table: t.name().into(), column: c.name().into(), values });
                 }
             }
         }
@@ -90,7 +97,7 @@ impl Cols {
         self.desc
     }
 
-    pub fn columns(&self) -> &[Column] {
+    pub fn columns(&self) -> &[AssignedColumn] {
         &self.cols
     }
 
@@ -172,7 +179,7 @@ impl Case {
 
 /// `honest` with `f` applied, breaking `breaks`.
 pub fn mutate(honest: &Cols, name: &'static str, breaks: Breaks, f: impl FnOnce(&mut Cols)) -> Case {
-    let mut cols = Cols { desc: honest.desc, cols: honest.cols.iter().map(|c| Column { public: c.public, table: c.table.clone(), column: c.column.clone(), values: c.values.clone() }).collect() };
+    let mut cols = Cols { desc: honest.desc, cols: honest.cols.iter().map(|c| AssignedColumn { public: c.public, table: c.table.clone(), column: c.column.clone(), values: c.values.clone() }).collect() };
     f(&mut cols);
     Case { name, breaks, cols }
 }
@@ -219,35 +226,22 @@ pub fn interpret(w: &Witness) -> Verdict {
     Verdict { sat, keccak }
 }
 
-/// `cbor` with the named constraints (`gate:NAME`, ...) removed, loaded under its new digest.
-/// Removing a constraint another one depends on (a booleanity gate guarding a selector) makes
-/// the loader refuse, which is returned as is. `keccak:NAME` removes a `keccak_gkr_calls`
-/// entry (whose input bits need a booleanity gate).
-pub fn weakened(cbor: &[u8], drop: &[&str]) -> Result<PiopDescriptor, DescriptorError> {
-    let Some(Cbor::Map(mut kvs)) = dcbor::decode(cbor) else { panic!("descriptor bytes are not a dCBOR map") };
-    for want in drop {
-        let (kind, name) = want.split_once(':').unwrap_or_else(|| panic!("bad constraint id {want}"));
-        let key = match kind {
-            "gate" => "poly_gates",
-            "logup" => "logup_pulls",
-            "linmem" => "linmem_buses",
-            "before" => "before_bounds",
-            "keccak" => "keccak_gkr_calls",
-            _ => panic!("bad constraint kind {kind}"),
-        };
-        let (_, Cbor::Array(items)) = kvs.iter_mut().find(|(k, _)| *k == Cbor::Text(key.as_bytes().to_vec())).unwrap_or_else(|| panic!("no {key}")) else {
-            panic!("{key} is not an array")
-        };
-        let before = items.len();
-        items.retain(|it| {
-            let Cbor::Map(f) = it else { return true };
-            !f.iter().any(|(k, v)| *k == Cbor::Text(b"name".to_vec()) && *v == Cbor::Text(name.as_bytes().to_vec()))
-        });
-        assert_eq!(items.len() + 1, before, "{want} names exactly one constraint");
-    }
-    let mut out = Vec::new();
-    dcbor::encode(&Cbor::Map(kvs), &mut out);
-    PiopDescriptor::from_canonical_dcbor(&out, &turboshake32(&out, PIN_DOMAIN))
+/// The weakened descriptor of a rejected case: `cbor` without the constraints Lean lists as
+/// failing, loaded under the pin Lean computed for the same removal (`WEAK_PIN`). If that pin
+/// does not match, the removal also drops the descriptor's Keccak calls (`keccak_calls`, as
+/// `keccak:NAME`), as Lean's `weakened` does when a dropped booleanity gate leaves a call's
+/// bits ungated.
+pub fn weakened(cbor: &[u8], fails: &[&str], keccak_calls: &[&str], weak_pin: &[u8; 32]) -> Result<PiopDescriptor, DescriptorError> {
+    let load = |drop: &[String]| {
+        let drop: Vec<&str> = drop.iter().map(String::as_str).collect();
+        let bytes = dsig_piop::ir::canonical_dcbor_without(cbor, &drop).unwrap_or_else(|| panic!("cannot remove {drop:?}"));
+        PiopDescriptor::from_canonical_dcbor(&bytes, weak_pin)
+    };
+    let mut drop: Vec<String> = fails.iter().map(|f| f.to_string()).collect();
+    load(&drop).or_else(|_| {
+        drop.extend(keccak_calls.iter().map(|k| ["keccak:", k].concat()));
+        load(&drop)
+    })
 }
 
 /// One parsed line of `kat/sat.txt`.
@@ -258,6 +252,8 @@ pub struct KatLine<'a> {
     pub pin: &'a str,
     pub witness_hash: &'a str,
     pub fails: Vec<&'a str>,
+    /// The pin of the descriptor without `fails` (`None` on accepted cases).
+    pub weak_pin: Option<[u8; 32]>,
 }
 
 pub fn parse_kat(text: &str) -> Vec<KatLine<'_>> {
@@ -265,14 +261,15 @@ pub fn parse_kat(text: &str) -> Vec<KatLine<'_>> {
         .filter(|l| !l.starts_with('#') && !l.is_empty())
         .map(|l| {
             let f: Vec<&str> = l.split(' ').collect();
-            assert!(f.len() == 7 && f[0] == "sat", "bad KAT line: {l}");
+            assert!(f.len() == 8 && f[0] == "sat", "bad KAT line: {l}");
             let sat = match f[3] {
                 "1" => true,
                 "0" => false,
                 v => panic!("bad verdict {v}"),
             };
             let fails = if f[6] == "-" { Vec::new() } else { f[6].split(',').collect() };
-            KatLine { descriptor: f[1], case: f[2], sat, pin: f[4], witness_hash: f[5], fails }
+            let weak_pin = if f[7] == "-" { None } else { Some(unhex32(f[7]).unwrap_or_else(|| panic!("bad WEAK_PIN in {l}"))) };
+            KatLine { descriptor: f[1], case: f[2], sat, pin: f[4], witness_hash: f[5], fails, weak_pin }
         })
         .collect()
 }
@@ -281,7 +278,6 @@ pub fn parse_kat(text: &str) -> Vec<KatLine<'_>> {
 pub fn check_entry(name: &str, kat: &str) {
     let e = entry(name);
     let desc = (e.descriptor)();
-    assert_eq!(&turboshake32(e.cbor, PIN_DOMAIN), desc.pin(), "{name}: compiled-in bytes are not the loaded descriptor's");
     let kat = parse_kat(kat);
     let cases = (e.cases)();
     let ours: Vec<&KatLine> = kat.iter().filter(|l| l.descriptor == name).collect();
@@ -289,7 +285,7 @@ pub fn check_entry(name: &str, kat: &str) {
     let mut constraint_teeth = 0;
     for c in &cases {
         let line = ours.iter().find(|l| l.case == c.name).unwrap_or_else(|| panic!("{name}/{}: no KAT line", c.name));
-        let id = format!("{name}/{}", c.name);
+        let id = [name, "/", c.name].concat();
         assert_eq!(line.pin, hex(desc.pin()), "{id}: Lean decoded different descriptor bytes");
         let text = c.cols.render();
         assert_eq!(line.witness_hash, hex(&turboshake32(text.as_bytes(), WITNESS_HASH_DOMAIN)), "{id}: regenerated witness differs from the one Lean checked");
@@ -297,7 +293,7 @@ pub fn check_entry(name: &str, kat: &str) {
         assert_eq!(v.sat, line.sat, "{id}: Rust interpreter says {}, Lean checkSatBool says {}", v.sat, line.sat);
         match c.breaks {
             Breaks::Nothing => {
-                assert!(line.sat && line.fails.is_empty(), "{id}: honest witness rejected by Lean ({:?})", line.fails);
+                assert!(line.sat && line.fails.is_empty() && line.weak_pin.is_none(), "{id}: honest witness rejected by Lean ({:?})", line.fails);
                 assert!(v.keccak, "{id}: honest witness fails the Keccak relation");
             }
             Breaks::Keccak(call) => {
@@ -310,13 +306,9 @@ pub fn check_entry(name: &str, kat: &str) {
                 assert!(line.fails.contains(&want), "{id}: Lean does not list {want} among {:?}", line.fails);
                 // A Keccak call needs its input and midpoint bits gated boolean; dropping such a
                 // gate drops the call too (the Rust `sat` verdict does not read it anyway).
-                let keccak: Vec<String> = desc.keccak_gkr_calls().iter().map(|k| format!("keccak:{}", k.name())).collect();
-                let weak = weakened(e.cbor, &line.fails).or_else(|_| {
-                    let mut all = line.fails.clone();
-                    all.extend(keccak.iter().map(String::as_str));
-                    weakened(e.cbor, &all)
-                });
-                let weak = weak.unwrap_or_else(|err| panic!("{id}: weakened descriptor refused: {err:?}"));
+                let keccak: Vec<&str> = desc.keccak_gkr_calls().iter().map(|k| k.name()).collect();
+                let weak_pin = line.weak_pin.unwrap_or_else(|| panic!("{id}: rejected case without WEAK_PIN"));
+                let weak = weakened(e.cbor, &line.fails, &keccak, &weak_pin).unwrap_or_else(|err| panic!("{id}: weakened descriptor refused: {err:?}"));
                 assert!(interpret(&c.cols.witness_for(&weak)).sat, "{id}: still rejected without {:?}: Lean missed a failing constraint", line.fails);
                 constraint_teeth += 1;
             }

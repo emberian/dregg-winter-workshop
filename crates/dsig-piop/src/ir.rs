@@ -8,7 +8,7 @@ mod loader;
 use core::ops::{Add, Mul, Neg, Sub};
 use dsig_field::{Ext5, Fp, poly};
 
-pub use loader::{DCBOR_PIN_DOMAIN, DescriptorError};
+pub use loader::{DCBOR_PIN_DOMAIN, DescriptorError, canonical_dcbor_without};
 
 /// A loaded, validated descriptor.
 #[derive(Debug)]
