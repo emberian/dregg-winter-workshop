@@ -205,6 +205,10 @@ fn rotated(g: &AesGgm, key: &DpfKey, s: u64, sc: &mut DpfScratch) -> Vec<u64> {
 impl DpfRam {
     /// Tensor reads of `idx` (one prep per access), `shape.r_bits + shape.c_bits == n_bits`. Three rounds.
     pub fn read_batch_tensor(&mut self, ctx: &mut PartyCtx, chan: &mut impl Chan3, shape: TensorShape, idx: &[RssIndex2], preps: &[TensorPrep]) -> Result<Vec<RssVec>, RamError> {
+        // The batch size is public: an empty batch exchanges nothing.
+        if idx.is_empty() && preps.is_empty() {
+            return if self.is_poisoned() { Err(RamError::Aborted) } else { Ok(Vec::new()) };
+        }
         self.guarded(ctx, chan, |s, ctx, chan| s.read_batch_tensor_inner(ctx, chan, shape, idx, preps))
     }
 

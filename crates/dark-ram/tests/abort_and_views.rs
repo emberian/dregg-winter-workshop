@@ -42,8 +42,10 @@ fn splitmix(mut z: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// Party 1's first opening message to party 0 arrives cut to one byte. Every party ends the operation (none
-/// blocks), the next operation fails at every party, and after that every party refuses with `Aborted`.
+/// Party 1's first opening message to party 0 arrives cut to one byte. Every party ends that operation (some may
+/// complete it: an abort gives no agreement on the outcome). Each later operation runs on a fresh mesh, as
+/// `Cluster` does: the next one must fail at every party without anyone waiting forever (a poisoned party re-sends
+/// its abort markers), and the one after must be refused with `Aborted` everywhere.
 #[test]
 fn malformed_opening_aborts_every_party_without_hanging() {
     let (n_bits, w) = (6usize, 1usize);
@@ -57,36 +59,35 @@ fn malformed_opening_aborts_every_party_without_hanging() {
             splitmix(c)
         }
     });
-    let results: Vec<[Result<(), RamError>; 3]> = std::thread::scope(|sc| {
-        let hs: Vec<_> = taps([None, Some(0), None])
-            .into_iter()
-            .enumerate()
-            .map(|(me, mut ch)| {
-                let preps = &preps;
-                let ix = &idx[me];
-                sc.spawn(move || {
-                    let mut ram = DpfRam::new(RssMem::zeros(me, n_bits, w), ScanConfig::default());
-                    let mut ctx = PartyCtx::new(me, seeds[me], local_own_seed(3, me));
-                    let r: [Result<(), RamError>; 3] = std::array::from_fn(|t| {
-                        let t0 = ram.t;
-                        let p = &preps[t.min(2)][me];
-                        let p = dark_ram::scan::AccessPrep { t: t0, ..p.clone() };
-                        ram.read_batch(&mut ctx, &mut ch, &[ix.word(t)], &[p]).map(|_| ())
-                    });
-                    // Keep this endpoint open until every party is done (a peer may still send an abort marker).
-                    (r, ch)
+    let mut rams: Vec<DpfRam> = (0..3).map(|me| DpfRam::new(RssMem::zeros(me, n_bits, w), ScanConfig::default())).collect();
+    let mut ctxs: Vec<PartyCtx> = (0..3).map(|me| PartyCtx::new(me, seeds[me], local_own_seed(3, me))).collect();
+    let mut phase = |op: usize, truncate: [Option<usize>; 3]| -> Vec<Result<(), RamError>> {
+        std::thread::scope(|sc| {
+            let hs: Vec<_> = rams
+                .iter_mut()
+                .zip(ctxs.iter_mut())
+                .zip(taps(truncate))
+                .enumerate()
+                .map(|(me, ((ram, ctx), mut ch))| {
+                    let p = &preps[op][me];
+                    let ix = idx[me].word(op);
+                    sc.spawn(move || {
+                        let r = ram.read_batch(ctx, &mut ch, &[ix], std::slice::from_ref(p)).map(|_| ());
+                        // Keep this endpoint open until every party is done (a peer may still send a marker).
+                        (r, ch)
+                    })
                 })
-            })
-            .collect();
-        let done: Vec<_> = hs.into_iter().map(|h| h.join().unwrap()).collect();
-        done.into_iter().map(|(r, _ch)| r).collect()
-    });
-    // Party 0 received the cut message; party 1 then reads party 0's abort marker.
-    assert!(results[0][0].is_err() && results[1][0].is_err(), "{results:?}");
-    for p in 0..3 {
-        assert!(results[p][1].is_err(), "party {p} second operation: {:?}", results[p][1]);
-        assert_eq!(results[p][2], Err(RamError::Aborted), "party {p} third operation");
-    }
+                .collect();
+            let done: Vec<_> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+            done.into_iter().map(|(r, _ch)| r).collect()
+        })
+    };
+    let first = phase(0, [None, Some(0), None]);
+    assert!(first[0].is_err() && first[1].is_err(), "{first:?}");
+    let second = phase(1, [None, None, None]);
+    assert!(second.iter().all(|r| r.is_err()), "second operation on a fresh mesh: {second:?}");
+    let third = phase(2, [None, None, None]);
+    assert!(third.iter().all(|r| *r == Err(RamError::Aborted)), "third operation: {third:?}");
 }
 
 /// What a party can add up about a DPF point from its own preprocessing, what it shares with others by
