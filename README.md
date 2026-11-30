@@ -345,7 +345,7 @@ means a Lean theorem whose statement we paraphrase. "Tested" and "measured" mean
 | Dark computation | [hfhss](https://github.com/emberian/hfhss) | Every ternary matrix product of a 27B model run under encryption to three custodians (all parties in one process, the rest of the model in the clear): 32.8 s per token against 69.7 ms stock. A three-process MPC secure with abort against one malicious custodian, on layer 0 of that model: 48 tokens in 16.2 s semi-honest and 56.2 s with verified gates. Dark-PoUW proves *settlement* soundness (a wrong integer matrix product passes at most a 1/M61^3 fraction of probes), not that useful work was done. LPN-masked delegation keeps a miner honest under decisional LPN. Private LoRA (BGV) has no integrity. No simulation proof composes these. |
 | Dark coordination | dsig-v2 `crates/dsig-dark-coord` | A three-custodian sealed batch auction and dispatch, with a Lean clearing specification (`compileClearingR1cs_sound`). The collaborative prover's privacy against an active custodian is open. |
 | Verified silicon | hfhss `rtl/`, `paper2/` | A modular-reduction unit, processing element and tile, cosimulated against reference arithmetic (110,661 vectors) with structural checks. A hand-transcribed Lean model; "no mechanical RTL-to-Lean … equivalence"; no timing or area results. |
-| A hardware security enclave and a proof-verifier chip | [qsag-chip](https://github.com/emberian/qsag-chip) `hardware/ass2`, `hardware/asic`, `history/dregg180-latch-prototype` | A 5 V GF180 enclave (ASS2-0P5) with a key derived on chip from a ring-oscillator PUF, secrets held only in asynchronous-clear latches, a tamper pin that wipes them, and hash-based one-time signing. An earlier prototype (Dregg-180, now archived) also had a distance-bounding responder, an NFC presence token, glitch canaries and a clock monitor. A WHIR proof-verifier ASIC (QSAG-NI). All of it is simulation, SPICE and formal checks: nothing has been fabricated. |
+| A hardware security enclave and a proof-verifier chip | [qsag-chip](https://github.com/emberian/qsag-chip) `hardware/ass2`, `hardware/asic`, `history/dregg180-latch-prototype` | A 5 V GF180 enclave (ASS2-0P5) with a key derived on chip from a ring-oscillator PUF, secrets held only in asynchronous-clear latches, a tamper pin that wipes them, and hash-based one-time signing. An earlier prototype (Dregg-180, now archived) also had a distance-bounding responder (its keying only specified), an NFC presence token, glitch canaries and a clock-monitor area proxy. A WHIR proof-verifier ASIC (QSAG-NI). All of it is simulation, SPICE and formal checks: nothing has been fabricated. |
 | A verified in-path recorder | [degg-research](https://github.com/emberian/degg-research) `experiments/chokepoint-step` | A device step function in Lean that persists a hashed leaf before it forwards anything, with rollback-resistant state continuity (`commit_before_forward`, `non_omission`), concretised over BLAKE3 and exported as a C symbol. |
 | Accounting checks for a physical envelope | [obend](https://github.com/emberian/obend) `lean/Obend/ClusterGov/PhysicalEnvelope.lean` | Lean checks for a round-trip-time budget fixed by the verifier, sealed-memory spot openings, and an energy residual that bounds uncredited operations, each with its soundness lemma. These are small arithmetic and Merkle statements whose physical premises are hypotheses. |
 | Exact recomputation and model identity | [zkml-research](https://github.com/emberian/zkml-research) `docs/EXACT-RECOMPUTE.md`, `research/model_identity_receipt_2026_11_06/`; [minidregg](https://github.com/emberian/minidregg) `Selvage/` | An exact-integer derivative of gpt-oss-20b recomputed bit for bit on four kinds of hardware, with a commit-then-audit protocol run live and a Lean bound on it. A receipt that binds a signed evaluation to the published weights of a 400B-parameter model. A proof of a full forward pass of a 0.8B model. A Lean bound for beacon-sampled audits. |
@@ -409,7 +409,7 @@ logs) and the Assurance Node's formal policy. The workload classifiers of 2.4. P
 this committed log matches pattern P", "this request was admitted by allow rule r and no deny rule",
 "the declared job state machine never entered state *train* (an AG invariant)". This is a second,
 independent assurance beside a TEE that runs the same rule. It does not trust the enclave, its
-host or its vendor.
+host or its vendor; it does trust our Rust verifier, which is not proved (§3.6).
 
 *Gap:* the data must be committed by something trusted to be complete. The rule must be exact
 (a threshold, an automaton, a Datalog program), not a learned classifier. dsig-v2's own audit lists
@@ -473,8 +473,9 @@ run. FlashProve's limits page reports that no honest stock-engine reply passed i
 operators would have to serve the integer model.
 
 *Verdict:* the strongest item we have for "which model". Exact recompute of a pinned integer model
-works across CPUs, a GPU's integer units and a TPU at research scale, and it closes the tolerance
-channel that the surveyed recomputation schemes leave open. It does not address the recomputation
+matches across CPUs for the full model and on a T4 and a TPU for layer 0. An abstracted tolerance
+checker accepts steered transcripts that exact recompute refuses, which is the channel tolerance
+leaves open; TOPLOC and DiFR themselves were not run. It does not address the recomputation
 server's own integrity, which Amodo grades "not on track" (§3.7 bears on that).
 
 ### 3.4 Multi-party custody of what no single party may see (inspection, evaluation)
@@ -607,11 +608,11 @@ model is not joined to it; nothing is fabricated; no sensor front end (power shu
 exists in any of these. The recorder is not a line-rate tap: its design note says it "is not a
 400 Gb/s packet tap".
 
-*Verdict:* the pieces of a verified monitor exist separately: a proved recorder that boots on seL4
-with a checked capability layout, a DMA-confinement model, an enclave for its key, a proof checker.
-They are at model, emulator and pre-silicon level, and nobody has put them in one device. That
-device is what Plan A's tap-installation and recomputation-server items, and the MIRI/SPAR
-requirement that "every inter-node link is monitored", would rest on. It would still need a sensor
+*Verdict:* the pieces of a verified monitor exist separately: a proved step function, a QEMU boot
+of it on seL4 with a checked capability layout, a DMA-confinement model, an enclave for its key and
+a proof checker, the last two pre-silicon. Nobody has put them in one device. Plan A's
+tap-installation and recomputation-server items, and the MIRI/SPAR requirement that "every
+inter-node link is monitored", need a device in that role; these pieces are not yet that device. It would still need a sensor
 whose readings track the activity (§1, assumption 2).
 
 ### 3.8 Releasing a key on evidence of violation (witness encryption)
@@ -661,19 +662,22 @@ on tamper. O'Gara et al. ask for keys generated on the device.
   predates the 256-bit Vault. The post-route bench asserts the same wipe through the pad cells, but
   its log is not committed.
 - **Timing side channels.** `ass2_dit_step_noninterference` (`lean/Ass2DitNoninterference.lean`,
-  `bf47e57`): one step from two states that agree on public data gives the same program counter,
-  memory address, cycle count and next public state. That is timing only, not power or EM. The Lean
+  `bf47e57`): when an instruction's address base, branch condition and control-register source are
+  public, one step from two states that agree on public data gives the same program counter, memory
+  address, cycle count and next public state. Secret-dependent addresses are outside the theorem. That is timing only, not power or EM. The Lean
   files import modules that are not in that repository, so they cannot be rebuilt from it. At RTL, a
   Z3 relational check finds the completion edge independent of the secrets
   (`lec/lec_timing.log`). A lockstep simulation checks the RTL against the Rust model on 1,028
   programs.
-- **Signing.** One-time hash-based signatures whose chains are derived inside the sponge from
+- **Signing.** One-time hash-based (Winternitz, WOTS+C) signatures whose chains are derived inside the sponge from
   `k_root` and never exported, with an FRAM generation counter (`firmware/signing.s`).
 - **Explored and archived** (Dregg-180, `history/dregg180-latch-prototype`): glitch canaries, a
-  clock-monitor area proxy (not simulated), a top-metal serpentine that its own notes say "is not a
-  shield", laser-fault checks on control encoding, and 19 fault scenarios with tamper and glitch
-  logs. Its SPICE study of pad back-powering found that "a signal pin at 5 V lifts the unpowered
-  rail to 4.4–5.3 V", with "no on-chip supply monitor". These were cut for area.
+  clock-monitor area proxy (not simulated), laser-fault checks on control encoding, and 19 fault
+  scenarios, including tamper and glitch, that passed in simulation. Its shield was a chain of
+  sixteen buffers that its own notes say "is not a shield"; the top-metal serpentine meant to replace
+  it was never drawn. The shield, distance bounding and the NFC token were cut for area. Its SPICE
+  study of pad back-powering found a limit that applies to any 5 V part on this process: "a signal
+  pin at 5 V lifts the unpowered rail to 4.4–5.3 V", and there is "no on-chip supply monitor".
 
 *Gap:*
 - **Nothing is fabricated.** The signed-off GDS passes DRC and LVS but predates the current RTL,
@@ -698,16 +702,20 @@ measurement, sensors, an enclosure and an attestation format remain.
 distance by network round-trip time and authenticate a key, not silicon.
 
 *What we have:*
-- **A distance-bounding responder in silicon design** (Dregg-180, archived;
-  `history/dregg180-latch-prototype/rtl/dregg_distance_tdc.sv`, `671cf82`). It runs a 64-round
-  Hancke–Kuhn rapid-bit exchange with response bits keyed by TurboSHAKE256 of a token key and both
-  nonces, and has a 32-tap Vernier time-to-digital converter so the chip can also act as verifier.
+- **A distance-bounding responder in RTL, with its keying only specified** (Dregg-180, archived;
+  `history/dregg180-latch-prototype/rtl/dregg_distance_tdc.sv`, `671cf82`). The RTL has a 64-round
+  Hancke–Kuhn rapid-bit responder and a 32-tap Vernier time-to-digital converter, so the chip could
+  also act as verifier. In that RTL the response bits are loaded from a host packet
+  (`rtl/qsag_wire_engine.sv`), and a distance is accepted once 64 rounds finish within a cycle cap,
+  with no check against a keyed string. The architecture note (§6.3) specifies the secure version:
+  microcode loads the bits from TurboSHAKE256 of a token key and both nonces, the host cannot load
+  them, and the verifier checks every returned bit. That version was never written.
   SPICE across corners (`spice/results/RESULTS.md`) gives a pad-to-pad turnaround of 2.42 ns (fast,
   −40 °C) to 6.16 ns (slow, 125 °C, which misses its 5 ns budget) and a converter step of 73–184 ps.
-  Its architecture notes put the spread at "a distance uncertainty of about 0.6 m". A unit test
+  Its architecture notes put the spread at "a distance uncertainty of about 0.6 m". The SPICE
+  is a corner survey of the pad path, with "no RTL or extracted-layout timing closure". A unit test
   exists; its log is not committed. It was cut from ASS2-0P5 for area (47,600 µm²) and because "its
-  two pins cannot be protected by a resistor". The carrier board still brings the pins out for bench
-  measurement.
+  two pins cannot be protected by a resistor". The ASS2-0P5 die ties those pads off.
 - **Verifier-side checks in Lean** (obend `PhysicalEnvelope.lean`, added `5926d278`).
   `authorityPinnedRtt_sound`: acceptance depends on the measured time and the verifier's pinned
   budget, never on a budget the prover claims. `sealedVramOpening_sound`: an accepted response opens
@@ -716,7 +724,8 @@ distance by network round-trip time and authenticate a key, not silicon.
 - **A design** (redregg-notes `designs/SILICON-TO-SEMANTICS-ALIGNMENT-2026-11-05.md`, item (n)):
   distance bounding at the physical layer, bound to a non-exportable key and the receipt's epoch.
 
-*Gap:* the responder is not fabricated or measured. Rapid-bit exchange bounds distance to a
+*Gap:* the keyed responder exists only as a specification, and the timing path is neither
+fabricated nor measured. Rapid-bit exchange bounds distance to a
 verifier device next to the chip (metres), which suits an inspector's device or a seal, not
 continental location. Like network ping, it shows "near", never "not far". It also authenticates the
 key, so it rests on §3.9.
@@ -724,8 +733,9 @@ key, so it rests on §3.9.
 *Verdict:* a different scale from the surveyed proposals. Network round-trip time places a key
 at the scale of fibre latency (about 100 km per millisecond of round trip); an on-die responder could
 place the key's die within metres of an inspector's device. A die that both answers the rapid bits and holds the key in
-latches that wipe on tamper is the combination §2.2's key-transplant attack calls for. We have
-designed both halves, in different revisions of one chip, and built neither.
+latches that wipe on tamper is the combination §2.2's key-transplant attack calls for. We have the
+tamper wipe in simulation (§3.9), the rapid-bit timing path in archived RTL and SPICE, and the keyed
+exchange that would join them only in a specification. None of it is fabricated.
 
 ### 3.11 Completeness (no other workload ran)
 
@@ -800,9 +810,10 @@ Certificate Transparency's split-view problem. Plan A's "integrity of verificati
 *Verdict:* for "who and how" this is our most developed work. MPC-TLS call trees remove a gateway
 from the trusted path for the content of a sampled call: the bytes are authenticated by the
 provider's TLS key under a notary the auditor can run. They do not help against a colluding
-provider, which is the TLS server, nor with calls never recorded. Like Tracekit and Agent Flight
-Recorder, our logs lack witness cosigning, so a host can still show two auditors two histories;
-the fork evidence above is the start of that, without attribution.
+provider, which is the TLS server, nor with calls never recorded. Tracekit reports witness
+cosigning, and Agent Flight Recorder reports fork detection with on-chain anchoring. Our call trees
+and session logs have neither, so a host can still show two auditors two histories. The fork
+evidence above is a start, without attribution.
 
 ### 3.13 Other work with a narrower bearing
 
