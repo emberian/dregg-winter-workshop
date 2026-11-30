@@ -153,7 +153,10 @@ pub fn width_a(table: &str, column: &str) -> usize {
             return lay.uw;
         }
     }
-    0
+    match column {
+        "fa" | "fb" | "fc" | "fd" | "fe" | "so" | "sg" | "sq" | "sgq" | "inf1" | "inf2" | "inf3" | "gqinf" => 1,
+        _ => 0,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
