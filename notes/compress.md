@@ -301,7 +301,7 @@ coefficients in `{+-1, +-2}` (`|C| = C(70, w) 4^w`, `||c||_1 <= 2 w`):
 | use | degree of the check | `w` | `log2 abs(C)` | error per check |
 |---|---|---|---|---|
 | Akita tier folds | 1 | 32 | 130.2 | `2^-130.2` |
-| LaBRADOR fold, arity 3 | 4 | 34 | 134.6 | `2^-132.6` |
+| LaBRADOR fold, arity 3 | 4 | 34 | 134.56 | `2^-132.56` |
 
 One lane everywhere: the three tier fold lanes, the three LaBRADOR linear lanes and the per-slot
 weakness all go. Today the LaBRADOR link is `2^-58.4` per round.
