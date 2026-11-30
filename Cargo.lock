@@ -840,6 +840,7 @@ dependencies = [
  "dsig-spine",
  "dsig-twist",
  "flate2",
+ "panzk-voleith",
  "panzk-xorand",
  "serde_json",
 ]
