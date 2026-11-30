@@ -24,6 +24,10 @@ path = "src/bin/bench_dark_ram.rs"
 name = "bench_hss_gate"
 path = "src/bin/bench_hss_gate.rs"
 
+[[bin]]
+name = "bench_tree_ram"
+path = "src/bin/bench_tree_ram.rs"
+
 [profile.release]
 opt-level = 3
 codegen-units = 1

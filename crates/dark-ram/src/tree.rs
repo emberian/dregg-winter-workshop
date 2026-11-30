@@ -1170,7 +1170,8 @@ impl TreeCluster {
         (0..self.lay.trees.len())
             .map(|t| {
                 let f = self.lay.trees[t].f();
-                let (_, st) = self.open_tree(t).expect("replicas");
+                let sh: [RssVec; 3] = std::array::from_fn(|j| RssVec { a: self.parties[j].trees[t].sa.clone(), b: self.parties[j].trees[t].sb.clone() });
+                let st = crate::rss::reconstruct(&sh).expect("stash replicas");
                 st.chunks(f).filter(|s| s[F_VALID] == 1).count()
             })
             .collect()
