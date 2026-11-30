@@ -442,13 +442,12 @@ end Swap
 theorem regionWitness_bits_not_forced {a b : Nat} (r : Region a b) (hr : r.IsWord)
     (hfit : regionCost r ≤ 2 ^ 24) (ins : Fin a → Nat) (hin : ∀ i, ins i < W64) :
     ∃ wit : TableAssignment, Sat (compileRegion r) (regionStatement r ins (r.eval ins)) wit ∧
-      wit "r" "b0" 1 ≠ Fp61.ofNat (1 / 2 ^ 0 % 2) := by
+      wit "r" "b0" 1 = Fp61.ofNat 0 ∧ Fp61.ofNat 0 ≠ Fp61.ofNat (1 / 2 ^ 0 % 2) := by
   refine ⟨rSwap (regionWitness r ins), rSwap_sat _ _ _ (compileRegion_complete r hr hfit ins hin), ?_⟩
   have h0 : rSwap (regionWitness r ins) "r" "b0" 1 = regionWitness r ins "r" "b0" 0 :=
     if_pos ⟨rfl, by decide⟩
   have h1 : regionWitness r ins "r" "b0" 0 = Fp61.ofNat (0 / 2 ^ 0 % 2) :=
     regionWitness_bit r ins 0 (by decide) 0 (by decide)
-  rw [h0, h1]
-  decide
+  exact ⟨h0.trans h1, by decide⟩
 
 end Dsig.Compiler.RegionDescriptor

@@ -20,9 +20,9 @@ def glist(name):
 wg=glist('wGatesW'); rg=glist('rGates')
 gates=wg+rg
 # degrees via lean
-stdout=lean_eval('import Dsig.Compiler.RegionDescriptor.WordDescriptor\nopen Dsig.Compiler.RegionDescriptor Dsig.Ir\n#eval IO.println (String.intercalate " " (wGates.map fun g => toString (exprDegree g.expr)))\n#eval IO.println (String.intercalate " " (wPulls.map fun p => p.name))\n')
+stdout=lean_eval('import Dsig.Compiler.RegionDescriptor.WordDescriptor\nopen Dsig.Compiler.RegionDescriptor Dsig.Ir\n#eval IO.println (String.intercalate " " (wGates.map fun g => toString (exprDegree g.expr)))\n')
 lines=stdout.strip().split('\n')
-if len(lines)<2: sys.exit(stdout)
+if len(lines)!=1: sys.exit(stdout)
 degs=lines[0].split()
 if len(degs) != len(gates): sys.exit(f'{len(gates)} gates but {len(degs)} degrees')
 L=[]
