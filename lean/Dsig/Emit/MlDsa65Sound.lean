@@ -315,22 +315,22 @@ theorem w1Encode_congr (f g : Nat → Nat → Nat) (h : ∀ r j, r < kRows → j
 
 /-! ## The theorem -/
 
-/-- **Soundness of `mldsa65_verify`** (the headline theorem; `mlDsa65_sound` is its existential
-    corollary). From a satisfying assignment, the extractors `ctildeOf`, `zOf` and `hintOf` read a
-    signature `(c_tilde, z, h)` off the witness columns, and `verifyDecoded 1` accepts it:
-    Algorithm 8 after `ExpandA`, `tr` and `mu`, with SampleInBall reading only the first SHAKE256
-    block of `H(c_tilde)`. When that block suffices the result is the FIPS one; a signature whose
-    challenge needs a second block is accepted by FIPS 204 and has no witness here.
+/-- **Soundness of the base descriptor `mlDsa65Descriptor`, given the Keccak relation.** The
+    pinned descriptor is `mlDsa65DescriptorK`, and its theorem is
+    `Dsig.Emit.MlDsa.mlDsa65K_sound_witness`, which derives both hypotheses `hsat` and `hkeccak`
+    below from `Sat` of the pinned descriptor. From a satisfying assignment, the extractors
+    `ctildeOf`, `zOf` and `hintOf` read a signature `(c_tilde, z, h)` off the witness columns, and
+    `verifyDecoded 1` accepts it: Algorithm 8 after `ExpandA`, `tr` and `mu`, with SampleInBall
+    reading only the first SHAKE256 block of `H(c_tilde)`. When that block suffices the result is
+    the FIPS one; a signature whose challenge needs a second block is accepted by FIPS 204 and has
+    no witness here.
 
     Hypotheses:
-    * `hsat`: `Sat` of `mlDsa65Descriptor`, which is what `dsig_piop::verify_zk` checks.
-    * `hkeccak`: **open obligation.** `KeccakPermutationRelation` (each `kout` instance is
-      Keccak-f[1600] of its `kin` instance) is not part of `Sat` and is not checked by
-      `verify_zk`. A Keccak-GKR proof whose boundary claims are bound to the committed
-      `kin.bit` / `kout.bit` columns would discharge it; none exists for ZK proofs yet.
-      `crates/dsig-realcrypto/src/mldsa65_circuit.rs` returns it from `MlDsaCircuit::verify` as
-      `KeccakPending`, and its test `tampered_ctilde_passes_verify_zk_and_breaks_only_the_undischarged_keccak_relation`
-      shows an assignment that `verify_zk` accepts and that only this relation refutes.
+    * `hsat`: `Sat` of `mlDsa65Descriptor` (`KF.sat_base` derives it from the pinned descriptor's).
+    * `hkeccak`: `KeccakPermutationRelation` (each `kout` instance is Keccak-f[1600] of its `kin`
+      instance). It is not part of the base descriptor's `Sat`;
+      `KF.keccakPermutationRelation_of_sat` derives it from the pinned descriptor's `Sat`, whose
+      `kf` tables compute the permutations.
     * `hA`, `hT`, `hmu`: the public columns `m.pub` and `kin.mub` hold `A_hat`, `t1` and the bits
       of `mu`. In `mldsa65_circuit.rs` the verifier builds those columns itself
       (`MlDsaCircuit::public_inputs`) from a `Statement` computed natively from the public key:
@@ -404,10 +404,7 @@ theorem mlDsa65_sound_witness (aHat : Nat → Nat → Nat → Nat) (t1 : Nat →
   rw [hz, hct, ctildeOf_length]
   simp [hwt, ctildeBytes]
 
-/-- **Corollary of `mlDsa65_sound_witness`**: some signature is accepted by `verifyDecoded 1`.
-    The existential carries no knowledge content by itself; the extractors of
-    `mlDsa65_sound_witness` are the statement to cite. The same hypotheses apply, including the
-    open Keccak obligation `hkeccak` (see `mlDsa65_sound_witness`). -/
+/-- The existential corollary of `mlDsa65_sound_witness`, under the same hypotheses. -/
 theorem mlDsa65_sound (aHat : Nat → Nat → Nat → Nat) (t1 : Nat → Nat → Nat) (mu : List UInt8)
     (hkeccak : KeccakPermutationRelation pub wit)
     (hA : PublicAHat pub aHat) (hT : PublicT1 pub t1) (hmu : PublicMu pub mu) :

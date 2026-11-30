@@ -135,6 +135,10 @@ import Dsig.Emit.P256EcdsaSound
 import Dsig.Emit.P256.EcdsaKeyTeeth
 import Dsig.Emit.MlDsa65Descriptor
 import Dsig.Emit.MlDsa65Sound
+import Dsig.Emit.MlDsa.KeccakBits
+import Dsig.Emit.MlDsa.KeccakF
+import Dsig.Emit.MlDsa.KeccakFSound
+import Dsig.Emit.MlDsa65KSound
 import Dsig.Emit.MlDsa65Teeth
 import Dsig.Emit.MlDsa.Kat
 import Dsig.Emit.Relations

@@ -1,4 +1,5 @@
 import Dsig.Emit.MlDsa65Descriptor
+import Dsig.Emit.MlDsa.KeccakBits
 
 /-! # Keccak-f[1600] inside the `mldsa65_verify` descriptor
 
@@ -42,15 +43,6 @@ def kfRowsN : Nat := 256
 def kfLive : Nat := 192
 def kpLog : Nat := 9
 def kpRowsN : Nat := 512
-
-/-- Lane `x + 5 y`, bit `z`. -/
-def kn (l z : Nat) : Nat := 64 * l + z
-
-/-- The source lane of `pi` for destination lane `i`. -/
-def piSrc (i : Nat) : Nat := (i % 5 + 3 * (i / 5)) % 5 + 5 * (i % 5)
-
-/-- Bit `z` of the `rho` rotation of lane `l` is bit `rhoSrc l z` of the lane before it. -/
-def rhoSrc (l z : Nat) : Nat := (z + 64 - (keccakRho.getD l 0).toNat % 64) % 64
 
 def rcBit (r z : Nat) : Nat := b2n ((keccakRC.getD r 0).toNat.testBit z)
 
@@ -109,9 +101,10 @@ def outK (i z : Nat) : EmitExpr :=
 
 /-! ## Tables -/
 
+/-- Preprocessed columns come first, so that looking one up by name reads only the first `71`. -/
 def kfTable : EmitTable :=
   { name := "kf", logRows := kfLog
-    columns := kfBitCols.map .committed ++
+    columns :=
       [.preprocessedIndex "i",
        pre kfRowsN "live" fun t => b2n (t < kfLive),
        pre kfRowsN "pp" fun t => if t < kfLive then t / 24 else 0,
@@ -119,12 +112,13 @@ def kfTable : EmitTable :=
        pre kfRowsN "lst" fun t => b2n (t < kfLive && t % 24 == 23),
        pre kfRowsN "nfst" fun t => b2n (t < kfLive && t % 24 != 0),
        pre kfRowsN "nlst" fun t => b2n (t < kfLive && t % 24 != 23)] ++
-      (List.range 64).map fun z => pre kfRowsN (rcCol z) fun t => if t < kfLive then rcBit (t % 24) z else 0 }
+      ((List.range 64).map fun z => pre kfRowsN (rcCol z) fun t => if t < kfLive then rcBit (t % 24) z else 0) ++
+      kfBitCols.map .committed }
 
 def kpTable (name : String) : EmitTable :=
   { name := name, logRows := kpLog
-    columns := ((List.range 32).map fun j => .committed (pbCol j)) ++
-      [.preprocessedIndex "i", pre kpRowsN "wl" fun r => b2n (r % 64 < 50)] }
+    columns := [.preprocessedIndex "i", pre kpRowsN "wl" fun r => b2n (r % 64 < 50)] ++
+      (List.range 32).map fun j => .committed (pbCol j) }
 
 def kpinTable : EmitTable := kpTable "kpin"
 def kpoutTable : EmitTable := kpTable "kpout"
@@ -191,5 +185,9 @@ def mlDsa65DescriptorK : CanonicalDescriptor :=
     linmemBuses := mlDsa65Descriptor.linmemBuses ++ kfBuses
     beforeBounds := mlDsa65Descriptor.beforeBounds
     keccakCalls := [] }
+
+/-- The pinned ML-DSA-65 verification descriptor is the one with Keccak-f inside. -/
+def mlDsaEmittedDescriptors : List (String × CanonicalDescriptor) :=
+  [("mldsa65_verify", mlDsa65DescriptorK)]
 
 end Dsig.Emit.MlDsa
