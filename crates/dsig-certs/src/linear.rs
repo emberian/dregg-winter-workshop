@@ -261,6 +261,12 @@ pub fn assemble(p: &LinearProgram, edb: &[Fact], rows: &[Row], fin_births: &[u64
     if rows.len() > t_rows || fin_births.len() > io {
         return Err("too many rows".into());
     }
+    for (t, r) in rows.iter().enumerate() {
+        let rule = p.rules.get(r.firing.rule).ok_or_else(|| format!("row {t}: no such rule"))?;
+        if r.firing.env.len() != p.vars || r.births.len() != rule.cons.len() {
+            return Err(format!("row {t}: environment or births do not fit the rule"));
+        }
+    }
     let row = |t: usize| rows.get(t);
     let rule = |t: usize| row(t).map(|r| &p.rules[r.firing.rule]);
     let col = |f: &dyn Fn(usize) -> u64| (0..t_rows).map(f).collect::<Vec<_>>();
