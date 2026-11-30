@@ -194,6 +194,30 @@ impl Layer0 {
         }
         Ok(m)
     }
+
+    /// Everything but the eight matrices that `--mode s` keeps secret (the six ternary projections with their
+    /// rotation signs, `in_proj_a`, `in_proj_b`): those tensors are never read, and the fields are empty with
+    /// their shapes kept.
+    pub fn load_public(dir: &Path) -> Result<Self, String> {
+        let sh = SafetensorsShard::open(&dir.join("layer0_real.safetensors"))?;
+        let absent = |rows: usize, cols: usize| TernaryProj { codes: Vec::new(), scales: Vec::new(), signs: Vec::new(), rows, cols };
+        Ok(Self {
+            ln_in: read_f32(&sh, "input_layernorm.weight", D)?,
+            ln_post: read_f32(&sh, "post_attention_layernorm.weight", D)?,
+            qkv: absent(QKV, D),
+            z: absent(VAL_DIM, D),
+            a: Dense { w: Vec::new(), rows: NV, cols: D },
+            b: Dense { w: Vec::new(), rows: NV, cols: D },
+            conv: read_f32(&sh, "linear_attn.conv1d.weight", QKV * CONV_K)?,
+            a_log: read_f32(&sh, "linear_attn.A_log", NV)?,
+            dt_bias: read_f32(&sh, "linear_attn.dt_bias", NV)?,
+            norm_w: read_f32(&sh, "linear_attn.norm.weight", HD)?,
+            out: absent(D, VAL_DIM),
+            gate: absent(I, D),
+            up: absent(I, D),
+            down: absent(D, I),
+        })
+    }
 }
 
 /// Embedding rows of `ids` (2-bit affine, inverse-rotated: `x = signs * H(row) / 32`).

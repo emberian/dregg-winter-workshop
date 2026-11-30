@@ -246,7 +246,7 @@ impl Party {
     /// Authenticated shares of `X W^T` for authenticated `x` (`t x k`) and the secret `w` (`n x k`); unchecked until
     /// the enclosing [`RssBatch::verify`] (module doc). The flag is the `rss_weight_copy` deviation (this custodian
     /// computed with a wrong copy of `W_p`, and its check must use the same copy).
-    fn rss_matmul_flagged(&mut self, x: &Au, w: &RssWeight, t: usize) -> (Au, bool) {
+    fn rss_matmul(&mut self, x: &Au, w: &RssWeight, t: usize) -> (Au, bool) {
         let (n, k) = (w.n, w.k);
         assert_eq!(x.len(), t * k, "rss_matmul: activation is not t x k");
         let c = self.call;
@@ -277,10 +277,6 @@ impl Party {
         (self.auth3(&z), bad_copy)
     }
 
-    /// [`Party::rss_matmul_flagged`] without the flag. Only for products a [`RssBatch`] checks.
-    pub fn rss_matmul(&mut self, x: &Au, w: &RssWeight, t: usize) -> Au {
-        self.rss_matmul_flagged(x, w, t).0
-    }
 }
 
 /// One product of a batch: the authenticated input, the weight and the authenticated output.
@@ -306,7 +302,7 @@ impl<'w> RssBatch<'w> {
 
     /// [`Party::rss_matmul`], recorded for the check.
     pub fn matmul(&mut self, p: &mut Party, x: &Au, w: &'w RssWeight, t: usize) -> Au {
-        let (z, bad_copy) = p.rss_matmul_flagged(x, w, t);
+        let (z, bad_copy) = p.rss_matmul(x, w, t);
         self.items.push(Item { x: x.clone(), w, z: z.clone(), t, bad_copy });
         z
     }
@@ -355,5 +351,53 @@ impl<'w> RssBatch<'w> {
         p.zero_test(&diff);
         p.flush();
         self.items.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seeded(tag: u8) -> [u8; 32] {
+        [tag; 32]
+    }
+
+    #[test]
+    fn dealt_shares_sum_to_the_weight_and_co_holders_agree() {
+        let (n, k) = (7, 33);
+        let w: Vec<u64> = Stream::new(&seeded(9), "test/w", 0).fps(n * k);
+        let deal = RssDeal::new(&w, n, k, [seeded(1), seeded(2)]);
+        let parts: Vec<RssWeight> = (0..3).map(|p| RssWeight::from_message(&deal.message(p)).unwrap()).collect();
+        for p in 0..3 {
+            // W_{p+1} held by p (as S_p - W_p) equals W_{p+1} held by p + 1.
+            assert_eq!(vsub(&parts[p].s, &parts[p].w), parts[(p + 1) % 3].w, "custodians {p} and {} disagree on W_{}", p + 1, (p + 1) % 3);
+        }
+        assert_eq!(vadd(&vadd(&parts[0].w, &parts[1].w), &parts[2].w), w);
+    }
+
+    #[test]
+    fn weight_message_with_trailing_bytes_or_unreduced_share_is_refused() {
+        let (n, k) = (2, 3);
+        let deal = RssDeal::new(&vec![5u64; n * k], n, k, [seeded(1), seeded(2)]);
+        let mut m = deal.message(1);
+        assert!(RssWeight::from_message(&m).is_ok());
+        m.push(0);
+        assert!(RssWeight::from_message(&m).is_err());
+        // Custodian 1's second component is the explicit W_2: replace its first element by p61.
+        let mut m = deal.message(1);
+        let off = 16 + 1 + 32 + 1;
+        m[off..off + 8].copy_from_slice(&P61.to_le_bytes());
+        assert!(RssWeight::from_message(&m).is_err());
+    }
+
+    #[test]
+    fn gemm2_nt_is_exact_at_the_largest_field_elements() {
+        // Every input p61 - 1: each lazily accumulated product is (p61 - 1)^2, the worst case for the u128 sum.
+        let (t, k, n) = (2, 100, 3);
+        let big = vec![P61 - 1; t * k];
+        let wb = vec![P61 - 1; n * k];
+        let y = gemm2_nt(&big, &wb, &big, &wb, t, k, n);
+        // sum over k of 2 (-1)(-1) = 2 k.
+        assert!(y.iter().all(|&v| v == 2 * k as u64));
     }
 }

@@ -6,6 +6,7 @@
 //! [`Party`]. Each stage ends with the batched MAC check of its openings ([`Party::stage`]).
 
 use super::model::*;
+use super::mpc::rss::{RssBatch, RssDeal, RssWeight};
 use super::mpc::*;
 use dark_nonlin::field61::{fp61_add, fp61_mul, fp61_sub, P61};
 use dark_nonlin::vec_spline3pc::VecSplineTable;
@@ -45,6 +46,7 @@ impl IntProj {
         let (n, k) = (self.n, self.k);
         let g = k / GROUP;
         assert_eq!(x.len(), t * k);
+        assert_eq!(self.codes.len(), n * k, "IntProj::gemm on a projection this custodian does not hold (--mode s)");
         let mut planes = vec![0u8; t * 8 * k];
         for r in 0..t {
             for c in 0..k {
@@ -91,6 +93,26 @@ impl IntProj {
         y
     }
 
+    /// The matrix the secret-weight path multiplies by (`n x k`): `W_eff[j] = signs * H(W_int[j])` with
+    /// `W_int[j][c] = codes[j][c] q[j][c / 128]`. Since `rotate(x) = H(signs * x)` blockwise and `H` is symmetric,
+    /// `x W_eff^T = gemm(rotate(x))` exactly over `Fp61`, so the rotation signs stay with the owner as well.
+    pub fn folded(&self) -> Vec<u64> {
+        let (n, k) = (self.n, self.k);
+        let g = k / GROUP;
+        let ones = vec![1i8; k];
+        let rows = par_map(n, |j| {
+            let mut row: Vec<u64> = (0..k).map(|c| fp61_mul(fp_from_i128(self.codes[j * k + c] as i128), self.q[j * g + c / GROUP])).collect();
+            signed_fwht_fp61(&mut row, &ones, HADAMARD_BLOCK);
+            for (v, &s) in row.iter_mut().zip(&self.signs) {
+                if s < 0 {
+                    *v = fp61_sub(0, *v);
+                }
+            }
+            row
+        });
+        rows.concat()
+    }
+
     /// Exact reference for one output entry (`i128` over the full share value), used by the self-check.
     pub fn entry_ref(&self, x: &[u64], r: usize, j: usize) -> u64 {
         let k = self.k;
@@ -113,6 +135,65 @@ pub fn rotate(x: &[u64], t: usize, signs: &[i8]) -> Vec<u64> {
         signed_fwht_fp61(&mut y[r * k..(r + 1) * k], signs, HADAMARD_BLOCK);
     }
     y
+}
+
+/// `in_proj_a` / `in_proj_b` weights at `2^FDW`.
+pub fn quant_dense(w: &[f32]) -> Vec<i64> {
+    w.iter().map(|&v| (v as f64 * (1u64 << FDW) as f64).round() as i64).collect()
+}
+
+/// The block's secret matrices (`--mode s`): the six ternary projections with their rotations folded in
+/// ([`IntProj::folded`]) and the dense `a`, `b` maps, each `n x k`, as this custodian's replicated shares.
+/// Not secret in this version, and loaded by every custodian: the RMSNorm weights, the conv taps, `A_log` and
+/// `dt_bias` (inside the gate spline tables) and the gated-norm weight.
+pub struct SecretWeights {
+    pub qkv: RssWeight,
+    pub z: RssWeight,
+    pub a: RssWeight,
+    pub b: RssWeight,
+    pub out: RssWeight,
+    pub gate: RssWeight,
+    pub up: RssWeight,
+    pub down: RssWeight,
+}
+
+/// Dealing order and shapes `(name, n, k)` of [`SecretWeights`].
+pub const SECRET_SHAPES: [(&str, usize, usize); 8] = [("qkv", QKV, D), ("z", VAL_DIM, D), ("a", NV, D), ("b", NV, D), ("out", D, VAL_DIM), ("gate", I, D), ("up", I, D), ("down", D, I)];
+
+impl SecretWeights {
+    /// From the owner's eight messages in [`SECRET_SHAPES`] order; errors on a shape mismatch.
+    pub fn from_messages(msgs: &[Vec<u8>]) -> Result<Self, String> {
+        if msgs.len() != SECRET_SHAPES.len() {
+            return Err(format!("{} secret weight messages, expected {}", msgs.len(), SECRET_SHAPES.len()));
+        }
+        let mut ws = Vec::with_capacity(8);
+        for (msg, &(name, n, k)) in msgs.iter().zip(&SECRET_SHAPES) {
+            let w = RssWeight::from_message(msg)?;
+            if (w.n, w.k) != (n, k) {
+                return Err(format!("secret weight {name} is {} x {}, expected {n} x {k}", w.n, w.k));
+            }
+            ws.push(w);
+        }
+        let mut it = ws.into_iter();
+        let mut next = || it.next().unwrap();
+        Ok(Self { qkv: next(), z: next(), a: next(), b: next(), out: next(), gate: next(), up: next(), down: next() })
+    }
+}
+
+/// Owner side of `--mode s`: the dealing of every secret matrix of `m`, in [`SECRET_SHAPES`] order.
+pub fn secret_deals(m: &Layer0, seed: &mut dyn FnMut() -> [u8; 32]) -> Vec<RssDeal> {
+    let dense_field = |w: &[f32]| -> Vec<u64> { quant_dense(w).iter().map(|&v| fp_from_i128(v as i128)).collect() };
+    let mats: [(Vec<u64>, usize, usize); 8] = [
+        (IntProj::from(&m.qkv).folded(), QKV, D),
+        (IntProj::from(&m.z).folded(), VAL_DIM, D),
+        (dense_field(&m.a.w), NV, D),
+        (dense_field(&m.b.w), NV, D),
+        (IntProj::from(&m.out).folded(), D, VAL_DIM),
+        (IntProj::from(&m.gate).folded(), I, D),
+        (IntProj::from(&m.up).folded(), I, D),
+        (IntProj::from(&m.down).folded(), D, I),
+    ];
+    mats.into_iter().map(|(w, n, k)| RssDeal::new(&w, n, k, [seed(), seed()])).collect()
 }
 
 fn dense(x: &[u64], t: usize, w: &[i64], rows: usize, cols: usize) -> Vec<u64> {
@@ -220,6 +301,8 @@ pub struct Plan {
     pub ln_in: Vec<u64>,
     pub ln_post: Vec<u64>,
     pub norm_w: Vec<u64>,
+    /// `--mode s`: this custodian's shares of the secret matrices; the projections above are then empty.
+    pub secret: Option<SecretWeights>,
 }
 
 impl Plan {
@@ -251,12 +334,13 @@ impl Plan {
             gate: IntProj::from(&m.gate),
             up: IntProj::from(&m.up),
             down: IntProj::from(&m.down),
-            wa: m.a.w.iter().map(|&v| (v as f64 * (1u64 << FDW) as f64).round() as i64).collect(),
-            wb: m.b.w.iter().map(|&v| (v as f64 * (1u64 << FDW) as f64).round() as i64).collect(),
+            wa: quant_dense(&m.a.w),
+            wb: quant_dense(&m.b.w),
             conv: m.conv.iter().map(|&v| (v as f64 * (1u64 << FCW) as f64).round() as i64).collect(),
             ln_in: m.ln_in.iter().map(|&w| qint(w as f64 * sd, FNW)).collect(),
             ln_post: m.ln_post.iter().map(|&w| qint(w as f64 * sd, FNW)).collect(),
             norm_w: m.norm_w.iter().map(|&w| qint(w as f64 * (HD as f64).sqrt(), 10)).collect(),
+            secret: None,
         }
     }
 }
@@ -285,15 +369,28 @@ pub fn run_block(p: &mut Party, plan: &Plan, x0: &Au, t: usize, trace: bool, mut
 
     // ---- projections (local) ----
     p.stage("linear_gdn_in");
-    let xr = xn1.lin(|v| rotate(v, t, &plan.qkv.signs));
-    let mut qkv = xr.lin(|v| plan.qkv.gemm(v, t)); // 2^37
-    if p.fire("linear") {
-        qkv.v[0] = fp61_add(qkv.v[0], TAMPER_DELTA);
-    }
-    let xz = if plan.z.signs == plan.qkv.signs { xr } else { xn1.lin(|v| rotate(v, t, &plan.z.signs)) };
-    let z = xz.lin(|v| plan.z.gemm(v, t));
-    let a = xn1.lin(|v| dense(v, t, &plan.wa, NV, D)); // 2^32
-    let b = xn1.lin(|v| dense(v, t, &plan.wb, NV, D));
+    // Secret weights: the same field values (the rotation is folded into the weight), checked by one batched
+    // Freivalds test before the conv and the splines read them.
+    let (qkv, z, a, b) = if let Some(sw) = &plan.secret {
+        let mut batch = RssBatch::new(p);
+        let qkv = batch.matmul(p, &xn1, &sw.qkv, t);
+        let z = batch.matmul(p, &xn1, &sw.z, t);
+        let a = batch.matmul(p, &xn1, &sw.a, t);
+        let b = batch.matmul(p, &xn1, &sw.b, t);
+        batch.verify(p);
+        (qkv, z, a, b)
+    } else {
+        let xr = xn1.lin(|v| rotate(v, t, &plan.qkv.signs));
+        let mut qkv = xr.lin(|v| plan.qkv.gemm(v, t)); // 2^37
+        if p.fire("linear") {
+            qkv.v[0] = fp61_add(qkv.v[0], TAMPER_DELTA);
+        }
+        let xz = if plan.z.signs == plan.qkv.signs { xr } else { xn1.lin(|v| rotate(v, t, &plan.z.signs)) };
+        let z = xz.lin(|v| plan.z.gemm(v, t));
+        let a = xn1.lin(|v| dense(v, t, &plan.wa, NV, D)); // 2^32
+        let b = xn1.lin(|v| dense(v, t, &plan.wb, NV, D));
+        (qkv, z, a, b)
+    };
     tr(p, "qkv", FN + FROT + FQ, &qkv);
     // conv1d (causal, depthwise), 2^49
     let conv = qkv.lin(|qkv| {
@@ -484,10 +581,17 @@ pub fn run_block(p: &mut Party, plan: &Plan, x0: &Au, t: usize, trace: bool, mut
 
     // ---- out_proj + residual ----
     p.stage("out_proj");
-    let gr = gated.lin(|v| rotate(v, t, &plan.out.signs)); // 2^25
     let attn24 = if let Some(hook) = out_hook.as_mut() {
+        assert!(plan.secret.is_none(), "Mode B outsources a public out_proj");
+        let gr = gated.lin(|v| rotate(v, t, &plan.out.signs)); // 2^25
         hook(p, &gr, t)
+    } else if let Some(sw) = &plan.secret {
+        let mut batch = RssBatch::new(p);
+        let attn = batch.matmul(p, &gated, &sw.out, t); // 2^41
+        batch.verify(p);
+        tv(p, &attn, 47, 17)
     } else {
+        let gr = gated.lin(|v| rotate(v, t, &plan.out.signs)); // 2^25
         let attn = gr.lin(|v| plan.out.gemm(v, t)); // 2^41
         tv(p, &attn, 47, 17)
     };
@@ -509,9 +613,18 @@ pub fn run_block(p: &mut Party, plan: &Plan, x0: &Au, t: usize, trace: bool, mut
 
     // ---- SwiGLU MLP ----
     p.stage("linear_mlp_gate_up");
-    let xr2 = xn2.lin(|v| rotate(v, t, &plan.gate.signs));
-    let gt = xr2.lin(|v| plan.gate.gemm(v, t)); // 2^37
-    let upv = xr2.lin(|v| plan.up.gemm(v, t));
+    let (gt, upv) = if let Some(sw) = &plan.secret {
+        let mut batch = RssBatch::new(p);
+        let gt = batch.matmul(p, &xn2, &sw.gate, t);
+        let upv = batch.matmul(p, &xn2, &sw.up, t);
+        batch.verify(p);
+        (gt, upv)
+    } else {
+        let xr2 = xn2.lin(|v| rotate(v, t, &plan.gate.signs));
+        let gt = xr2.lin(|v| plan.gate.gemm(v, t)); // 2^37
+        let upv = xr2.lin(|v| plan.up.gemm(v, t));
+        (gt, upv)
+    };
     tr(p, "gate", FN + FROT + FQ, &gt);
     p.stage("silu_mlp");
     let t16 = [plan.silu16.clone()];
@@ -521,8 +634,15 @@ pub fn run_block(p: &mut Party, plan: &Plan, x0: &Au, t: usize, trace: bool, mut
     let act = tv(p, &act, 49, 24); // 2^20
     tr(p, "act", 20, &act);
     p.stage("linear_mlp_down");
-    let ar = act.lin(|v| rotate(v, t, &plan.down.signs)); // 2^25
-    let dn = ar.lin(|v| plan.down.gemm(v, t)); // 2^41
+    let dn = if let Some(sw) = &plan.secret {
+        let mut batch = RssBatch::new(p);
+        let dn = batch.matmul(p, &act, &sw.down, t);
+        batch.verify(p);
+        dn
+    } else {
+        let ar = act.lin(|v| rotate(v, t, &plan.down.signs)); // 2^25
+        ar.lin(|v| plan.down.gemm(v, t)) // 2^41
+    };
     p.stage("residual_out");
     let dn24 = tv(p, &dn, 47, 17);
     tr(p, "down", 24, &dn24);
@@ -550,4 +670,27 @@ pub fn spline_schedule(plan: &Plan, t: usize) -> Vec<(dark_nonlin::dpf_dkg3::Sha
         (sh(&plan.rs_post.table), t),                  // post RMSNorm
         (sh(&plan.silu16), t * plan.gate.n),           // MLP SiLU
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::mpc::rss::gemm2_nt;
+
+    #[test]
+    fn folded_weight_times_x_equals_gemm_of_rotated_x() {
+        let (n, k, t) = (5, 2 * HADAMARD_BLOCK, 3);
+        let mut s = super::super::net::Stream::new(&[3u8; 32], "test/fold", 0);
+        let proj = IntProj {
+            codes: (0..n * k).map(|_| s.below(3) as i8 - 1).collect(),
+            q: (0..n * k / GROUP).map(|_| s.below(1 << 16)).collect(),
+            signs: (0..k).map(|_| if s.below(2) == 0 { -1 } else { 1 }).collect(),
+            n,
+            k,
+        };
+        let x = s.fps(t * k);
+        let want = proj.gemm(&rotate(&x, t, &proj.signs), t);
+        let zero = vec![0u64; n * k];
+        assert_eq!(gemm2_nt(&x, &proj.folded(), &x, &zero, t, k, n), want);
+    }
 }
