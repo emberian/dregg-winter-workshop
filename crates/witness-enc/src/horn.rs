@@ -280,6 +280,9 @@ pub fn build(st: &Statement, ev: Option<&Evidence>) -> Result<(Bqs, Option<Vec<u
     }
     ensure!(!st.secret_rels.is_empty() || st.secret_count == 0, "secret facts need allowed relations");
     ensure!(st.secret_rels.iter().all(|r| fits(*r)), "a secret relation id exceeds the value width");
+    // With no secret facts the system has nothing to hash, so the commitment must be the one of
+    // the empty encoding; otherwise the system would accept what `holds` refuses.
+    ensure!(st.secret_count > 0 || st.commitment == commit(p.width, &[]), "no secret facts, but the commitment is not that of the empty encoding");
     ensure!(p.max_body() == 0 || st.public.len() + st.secret_count > 0, "body atoms need at least one public or secret fact");
     if let Some(ev) = ev {
         if !holds(st, ev)? {

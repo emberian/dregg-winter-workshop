@@ -136,9 +136,11 @@ impl Builder {
     /// A fresh unknown `x` with the constraint `a * b = x`, for bit forms `a`, `b`.
     pub fn and(&mut self, a: &Lin, b: &Lin) -> Lin {
         if a.is_const() {
+            assert!(a.cval() == 0 || a.cval() == 1, "and of a constant that is not a bit");
             return if a.cval() == 0 { Lin::default() } else { b.clone() };
         }
         if b.is_const() {
+            assert!(b.cval() == 0 || b.cval() == 1, "and of a constant that is not a bit");
             return if b.cval() == 0 { Lin::default() } else { a.clone() };
         }
         let v = self.val(a).zip(self.val(b)).map(|(x, y)| x * y == 1);

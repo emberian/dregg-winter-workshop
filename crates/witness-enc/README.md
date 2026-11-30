@@ -115,7 +115,8 @@ Measured sizes and timings are recorded in `notes/witness-encryption.md` at the 
 ## Open items
 
 - The admissibility certificate is not recomputed here (see above). Neither is a larger-N
-  certificate, which would need the inverse-theorem checks of the paper's Lemma B.2.
+  certificate, which would need the inverse theorem's conditions (I1) to (I6) of the paper's Lemma B.7
+  and (P4) of Lemma B.9.
 - Lean proofs of the front ends. `lean/WitnessEnc/XorAndBqs.lean` proves the XOR-AND
   translation sound (`toBqs_sound`): a solution of the system gives a circuit assignment
   satisfying panzk's `Sat` with the fixed inputs and the required outputs. With panzk's

@@ -106,6 +106,38 @@ pub fn witness_form(seed: &[u8; 32], w: &[u8], p: &Params) -> Vec<Fr> {
     z
 }
 
+/// The coefficients of `z(w)` for an assignment with arbitrary field values.
+pub fn witness_form_field(seed: &[u8; 32], w: &[Fr], p: &Params) -> Vec<Fr> {
+    let d = p.ring_degree;
+    let ell = columns(w.len() - 1, p);
+    let mut z = vec![Fr::zero(); p.n()];
+    z[0] = w[0];
+    z[d..].par_chunks_mut(d).enumerate().for_each(|(r, acc)| {
+        let m0 = matrix_entry(seed, r + 1, 0, d);
+        for (a, m) in acc.iter_mut().zip(&m0) {
+            *a = *m * w[0];
+        }
+        for j in 1..=ell {
+            let coeffs: Vec<(usize, Fr)> =
+                (0..d).filter_map(|t| w.get((j - 1) * d + t + 1).filter(|x| !x.is_zero()).map(|x| (t, *x))).collect();
+            if coeffs.is_empty() {
+                continue;
+            }
+            let m = matrix_entry(seed, r + 1, j, d);
+            for (t, x) in coeffs {
+                for (s, c) in m.iter().enumerate() {
+                    if s + t < d {
+                        acc[s + t] += *c * x;
+                    } else {
+                        acc[s + t - d] -= *c * x;
+                    }
+                }
+            }
+        }
+    });
+    z
+}
+
 /// The weights of an assignment: `U = z sigma^{n/2-1}(z)`, `V = z sigma^{n/2}(z)` in `F_{q^n}`,
 /// and the weight of every cell (index `k1 * legs + leg`).
 pub struct Weights {

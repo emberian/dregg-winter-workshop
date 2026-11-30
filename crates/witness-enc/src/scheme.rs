@@ -26,7 +26,7 @@ use crate::forms::{self, CROSS, TIE};
 use crate::params::{Layout, Params};
 use crate::qap::{self, Division};
 use crate::search::{self, Gt, SearchStats};
-use anyhow::{bail, ensure, Result};
+use anyhow::{ensure, Result};
 use ark_bn254::{Bn254, Fr, G1Affine, G1Projective, G2Affine, G2Projective};
 use ark_ec::pairing::Pairing;
 use ark_ec::scalar_mul::BatchMulPreprocessing;
@@ -75,6 +75,17 @@ fn key_stream(k: &Gt, len: usize) -> ([u8; 32], Vec<u8>) {
     let mut mask = vec![0u8; len];
     XofReader::read(&mut x, &mut mask);
     (check, mask)
+}
+
+/// `1, x, x^2, ..., x^(n-1)`.
+fn powers(x: Fr, n: usize) -> Vec<Fr> {
+    let mut v = Vec::with_capacity(n);
+    let mut acc = Fr::one();
+    for _ in 0..n {
+        v.push(acc);
+        acc *= x;
+    }
+    v
 }
 
 fn nonzero(rng: &mut (impl RngCore + CryptoRng)) -> Fr {
@@ -155,6 +166,17 @@ pub fn encrypt<W: Write>(
     out: &mut W,
     rng: &mut (impl RngCore + CryptoRng),
 ) -> Result<EncryptReport> {
+    encrypt_with(s, p, message, out, rng, true)
+}
+
+fn encrypt_with<W: Write>(
+    s: &Bqs,
+    p: &Params,
+    message: &[u8],
+    out: &mut W,
+    rng: &mut (impl RngCore + CryptoRng),
+    booleanity: bool,
+) -> Result<EncryptReport> {
     let t0 = Instant::now();
     s.validate()?;
     ensure!(message.len() <= MAX_MESSAGE, "message longer than {MAX_MESSAGE} bytes");
@@ -168,7 +190,7 @@ pub fn encrypt<W: Write>(
             break t;
         }
     };
-    let at = qap::at_tau(s, &l, tau)?;
+    let at = qap::at_tau_with(s, &l, tau, booleanity)?;
     let rho = qap::Domain::new(l.domain)?.point(l.points - 1);
     let seconds_qap = t0.elapsed().as_secs_f64();
 
@@ -222,15 +244,17 @@ pub fn encrypt<W: Write>(
         wr.g1(n_unk + 1, |i| *pk * y[i])?;
         wr.g1(n_unk + 1, |i| *pk * (y[i] * o12 + at.a[i] * o22))?;
     }
+    let tau_pows = powers(tau, l.delta.max(l.delta_rem));
     let tau_pow = |k: usize| tau.pow([k as u64]);
-    wr.g1(l.delta, |k| zeta[0] * tau_pow(k))?;
+    wr.g1(l.delta, |k| zeta[0] * tau_pows[k])?;
     let nu = l.nu;
-    wr.g1(l.rem_powers(), |j| zeta[1] * tau_pow(j / (nu - 1) * nu + j % (nu - 1) + 1))?;
+    wr.g1(l.rem_powers(), |j| zeta[1] * tau_pows[j / (nu - 1) * nu + j % (nu - 1) + 1])?;
     wr.g1(n_unk + 1, |i| zeta[2] * y[i])?;
 
     let o22_inv = o22.inverse().unwrap();
     let zeta_inv = zeta.map(|z| z.inverse().unwrap());
     let p_ups = ups.pow([p.n() as u64]) - Fr::from(p.c0);
+    let ups_pows = powers(ups, 2 * p.n() - 1);
     for copy in [Fr::one(), alpha] {
         for (leg, sl) in s_leg.iter().enumerate() {
             let ke = p.leg_exponent(leg) as u64;
@@ -265,12 +289,12 @@ pub fn encrypt<W: Write>(
         }
         for a in TIE {
             let f = copy * pi * eta[a - 1] * p_ups * zeta_inv[2];
-            wr.g2(p.n() - 1, |e| f * ups.pow([e as u64]))?;
+            wr.g2(p.n() - 1, |e| f * ups_pows[e])?;
         }
         for (a, iota) in CROSS {
             let ei = if iota > 0 { eps } else { eps_inv };
             let f = copy * pi * eta[a - 1] * ei * zeta_inv[2];
-            wr.g2(2 * p.n() - 1, |e| f * ups.pow([e as u64]))?;
+            wr.g2(2 * p.n() - 1, |e| f * ups_pows[e])?;
         }
     }
     wr.out.flush()?;
@@ -324,6 +348,38 @@ where
     Ok(acc)
 }
 
+/// A decryptor's assignment: a Boolean witness, or (for attack simulation) field values.
+#[derive(Clone, Copy)]
+enum Assign<'a> {
+    Bits(&'a [u8]),
+    Field(&'a [Fr]),
+}
+
+impl Assign<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Assign::Bits(w) => w.len(),
+            Assign::Field(w) => w.len(),
+        }
+    }
+    fn field(&self) -> Vec<Fr> {
+        match self {
+            Assign::Bits(w) => w.iter().map(|b| Fr::from(*b as u64)).collect(),
+            Assign::Field(w) => w.to_vec(),
+        }
+    }
+    /// `sum_i w_i P_i` over the next `len` points.
+    fn sum<A: AffineRepr<ScalarField = Fr> + CanonicalDeserialize>(&self, r: &mut impl Read, v: Validate) -> Result<A::Group>
+    where
+        A::Group: VariableBaseMSM<MulBase = A>,
+    {
+        match self {
+            Assign::Bits(w) => bool_sum::<A>(r, w, v),
+            Assign::Field(w) => Ok(msms::<A>(r, w.len(), &[w.to_vec()], v)?[0]),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct DecryptOptions {
     /// Memory for the search's baby-step table.
@@ -353,7 +409,9 @@ pub struct DecryptReport {
 pub enum Outcome {
     /// The key was recovered and its check value matched.
     Message(Vec<u8>),
-    /// No integer within the search bound fits, or the recovered key fails its check value.
+    /// The ciphertext did not open: no integer within the search bound fits, the recovered key
+    /// fails its check value, or `xi_key(w) = 0`. These are not told apart, so the outcome of
+    /// decrypting an untrusted ciphertext with a witness carries one bit, not three.
     Refused,
 }
 
@@ -367,7 +425,7 @@ pub fn decrypt(
     opts: &DecryptOptions,
 ) -> Result<(Outcome, DecryptReport)> {
     s.check(w)?;
-    decrypt_inner(s, p, w, input, opts, Division::Exact)
+    decrypt_inner(s, p, Assign::Bits(w), input, opts, Division::Exact, true, None)
 }
 
 /// Decrypt with any Boolean assignment, witness or not: the quotients drop their remainders
@@ -381,16 +439,66 @@ pub fn decrypt_forced(
     opts: &DecryptOptions,
 ) -> Result<(Outcome, DecryptReport)> {
     ensure!(w.len() == s.unknowns + 1 && w[0] == 1 && w.iter().all(|b| *b <= 1), "not a Boolean assignment");
-    decrypt_inner(s, p, w, input, opts, Division::Truncating)
+    decrypt_inner(s, p, Assign::Bits(w), input, opts, Division::Truncating, true, None)
 }
 
+/// Decrypt with an assignment of arbitrary field values, as an attacker who satisfies the
+/// constraints with non-Boolean values would: truncating quotients, full multi-scalar sums, and
+/// a search of `|t| <= bound` around `center` (the attacker's `r(w)` is not centred like a
+/// witness's). For negative tests of the QAP's Booleanity points.
+pub fn decrypt_field(
+    s: &Bqs,
+    p: &Params,
+    w: &[Fr],
+    input: &mut impl Read,
+    opts: &DecryptOptions,
+    center: i128,
+    bound: u128,
+) -> Result<(Outcome, DecryptReport)> {
+    ensure!(w.len() == s.unknowns + 1 && w[0] == Fr::one(), "an assignment has N + 1 entries and w_0 = 1");
+    decrypt_inner(s, p, Assign::Field(w), input, opts, Division::Truncating, true, Some((center, bound)))
+}
+
+/// The scheme with the QAP's Booleanity points removed, for one negative test: it shows that
+/// without them a non-Boolean solution of a false statement decrypts. Never use it otherwise.
+#[cfg(feature = "insecure-ablation")]
+pub mod ablation {
+    use super::*;
+
+    pub fn encrypt_without_booleanity<W: Write>(
+        s: &Bqs,
+        p: &Params,
+        message: &[u8],
+        out: &mut W,
+        rng: &mut (impl RngCore + CryptoRng),
+    ) -> Result<EncryptReport> {
+        encrypt_with(s, p, message, out, rng, false)
+    }
+
+    pub fn decrypt_field_without_booleanity(
+        s: &Bqs,
+        p: &Params,
+        w: &[Fr],
+        input: &mut impl Read,
+        opts: &DecryptOptions,
+        center: i128,
+        bound: u128,
+    ) -> Result<(Outcome, DecryptReport)> {
+        ensure!(w.len() == s.unknowns + 1 && w[0] == Fr::one(), "an assignment has N + 1 entries and w_0 = 1");
+        decrypt_inner(s, p, Assign::Field(w), input, opts, Division::Truncating, false, Some((center, bound)))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn decrypt_inner(
     s: &Bqs,
     p: &Params,
-    w: &[u8],
+    w: Assign,
     input: &mut impl Read,
     opts: &DecryptOptions,
     mode: Division,
+    booleanity: bool,
+    search_range: Option<(i128, u128)>,
 ) -> Result<(Outcome, DecryptReport)> {
     let t0 = Instant::now();
     let mut rep = DecryptReport::default();
@@ -415,13 +523,20 @@ fn decrypt_inner(
     let mut masked = vec![0u8; len];
     input.read_exact(&mut masked)?;
 
-    let z = forms::witness_form(&seed, w, p);
+    ensure!(w.len() == s.unknowns + 1, "assignment length");
+    let wf = w.field();
+    let z = match w {
+        Assign::Bits(b) => forms::witness_form(&seed, b, p),
+        Assign::Field(f) => forms::witness_form_field(&seed, f, p),
+    };
     let wt = forms::weights(&z, p)?;
     let xi_key = wt.cells[0];
     if xi_key.is_zero() {
-        bail!("xi_key(w) = 0: this witness cannot decrypt this ciphertext (probability 2/q)");
+        // Probability 2/q for an honest ciphertext. Reported as a refusal, like every other way
+        // a ciphertext fails to open, so the outcome reveals as little as it can.
+        return Ok((Outcome::Refused, rep));
     }
-    let q = qap::quotients(s, &l, w, mode)?;
+    let q = qap::quotients_with(s, &l, &wf, mode, booleanity)?;
     let x = forms::cancellation(&z, &wt, p)?;
     rep.seconds_prepare = t0.elapsed().as_secs_f64();
     let t1 = Instant::now();
@@ -429,8 +544,8 @@ fn decrypt_inner(
     // G1 side.
     let mut f_k1 = Vec::with_capacity(p.left_legs);
     for _ in 0..p.left_legs {
-        let a = bool_sum::<G1Affine>(input, w, v)?;
-        let b = bool_sum::<G1Affine>(input, w, v)?;
+        let a = w.sum::<G1Affine>(input, v)?;
+        let b = w.sum::<G1Affine>(input, v)?;
         f_k1.push([a, b]);
     }
     let f_leg: Vec<[G1Projective; 2]> = (0..p.legs())
@@ -463,15 +578,15 @@ fn decrypt_inner(
         })
         .collect();
     let p_rem = msms::<G1Affine>(input, l.rem_powers(), &rem_coeffs, v)?;
-    let y_w = bool_sum::<G1Affine>(input, w, v)?;
+    let y_w = w.sum::<G1Affine>(input, v)?;
 
     // G2 side, twice.
     let mut comb = || -> Result<(Gt, Gt)> {
         let mut pairs: Vec<(G1Projective, G2Projective)> = vec![];
         let mut search_pairs: Vec<(G1Projective, G2Projective)> = vec![];
         for fl in &f_leg {
-            let h1 = bool_sum::<G2Affine>(input, w, v)?;
-            let h2 = bool_sum::<G2Affine>(input, w, v)?;
+            let h1 = w.sum::<G2Affine>(input, v)?;
+            let h2 = w.sum::<G2Affine>(input, v)?;
             let sb = read_points::<G2Affine>(input, 1, v)?[0];
             pairs.push((fl[0], h1));
             pairs.push((fl[1], h2));
@@ -510,10 +625,12 @@ fn decrypt_inner(
 
     let t2 = Instant::now();
     let n_unk = s.unknowns;
-    let weight = w[1..].iter().filter(|b| **b == 1).count();
-    let c_w = center(n_unk, p.g, weight);
+    let (c_w, bound) = match (w, search_range) {
+        (_, Some(cb)) => cb,
+        (Assign::Bits(b), None) => (center(n_unk, p.g, b[1..].iter().filter(|x| **x == 1).count()), (n_unk as u128 + 1) * (p.g as u128 + 1)),
+        (Assign::Field(_), None) => anyhow::bail!("a field assignment needs an explicit search range"),
+    };
     let target = lam_a - k_alpha * xi_key - psi_a * search::signed(c_w);
-    let bound = (n_unk as u128 + 1) * (p.g as u128 + 1);
     let spread = p.g as f64 * ((1.0 + n_unk as f64 / 4.0) / 12.0).sqrt();
     let babies = opts.babies.unwrap_or_else(|| search::baby_steps_for(spread, opts.max_table_bytes));
     let (t, st) = search::search(psi_a, target, bound, babies);
@@ -524,9 +641,6 @@ fn decrypt_inner(
     let key = (lam - psi * search::signed(c_w + t)) * xi_key.inverse().unwrap();
     let (chk, mask) = key_stream(&key, len);
     if chk != check {
-        if mode == Division::Exact {
-            bail!("recovered key fails its check value: malformed ciphertext");
-        }
         return Ok((Outcome::Refused, rep));
     }
     Ok((Outcome::Message(masked.iter().zip(&mask).map(|(m, k)| m ^ k).collect()), rep))

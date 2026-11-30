@@ -140,16 +140,24 @@ fn sample_values_at_and_around_the_thresholds_agree_with_within() {
     }
 }
 
-/// The deepest tree each node hash fits under the certificate, and the next depth does not.
+/// The deepest tree each node hash fits under the certificate with 16 samples per batch, and
+/// the next depth does not. Measured: RFC 6962 at depth 7 is N = 391,892, 199 over 391,693.
 #[test]
-fn deepest_tree_under_the_certificate() {
-    for (kind, fits) in [(NodeHash::Rfc6962, 7), (NodeHash::Compress, 13)] {
-        for (depth, ok) in [(fits, true), (fits + 1, false)] {
-            let st = Statement { root: [0; 32], depth, node: kind, meter_id: METER, epoch: EPOCH, samples: S, envelope: DEMO_ENVELOPE };
-            let (s, _) = build(&st, None).unwrap();
-            eprintln!("{kind:?} depth {depth}: N = {}, n_c = {}, F_max = {}, nonzeros = {}", s.unknowns, s.constraints.len(), s.fmax(), s.nonzeros());
-            assert_eq!(s.unknowns <= witness_enc::params::TABLE4_CERTIFIED_UNKNOWNS, ok, "{kind:?} depth {depth}");
-        }
+fn deepest_rfc6962_tree_under_the_certificate_is_six() {
+    deepest(NodeHash::Rfc6962, 6);
+}
+
+#[test]
+fn deepest_one_compression_tree_under_the_certificate_is_thirteen() {
+    deepest(NodeHash::Compress, 13);
+}
+
+fn deepest(kind: NodeHash, fits: usize) {
+    for (depth, ok) in [(fits, true), (fits + 1, false)] {
+        let st = Statement { root: [0; 32], depth, node: kind, meter_id: METER, epoch: EPOCH, samples: S, envelope: DEMO_ENVELOPE };
+        let (s, _) = build(&st, None).unwrap();
+        eprintln!("{kind:?} depth {depth}: N = {}, n_c = {}, F_max = {}, nonzeros = {}", s.unknowns, s.constraints.len(), s.fmax(), s.nonzeros());
+        assert_eq!(s.unknowns <= witness_enc::params::TABLE4_CERTIFIED_UNKNOWNS, ok, "{kind:?} depth {depth}");
     }
 }
 
