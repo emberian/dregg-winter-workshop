@@ -479,7 +479,7 @@ impl ProverState<'_> {
 /// The hidden leaf of every tree, and `Delta`, from the low `n_Delta` bits of `chall3`.
 pub fn decode_delta(params: &Params, chall3: u128) -> (Vec<usize>, Gf) {
     let hidden = params.offsets().iter().zip(&params.k).map(|(&o, &k)| ((chall3 >> o) & ((1 << k) - 1)) as usize).collect();
-    (hidden, Gf(chall3 & ((1u128 << params.n_delta()) - 1)))
+    (hidden, Gf(chall3 & low_mask(params.n_delta())))
 }
 
 /// What the verifier knows after the openings: the corrected columns and `Delta`.
@@ -664,8 +664,13 @@ fn chall3(chall2: &[u8; 32], msg3: &Msg3, ctr: u32) -> u128 {
     u128::from_le_bytes(out)
 }
 
+/// The low `bits` bits of a `u128` (`bits <= 128`).
+fn low_mask(bits: usize) -> u128 {
+    u128::MAX.checked_shr(128 - bits as u32).unwrap_or(0)
+}
+
 fn grinding_ok(params: &Params, c: u128) -> bool {
-    c >> params.n_delta() == 0
+    c & !low_mask(params.n_delta()) == 0
 }
 
 /// Prove `inst` with the wires `w` (non-interactive, Fiat-Shamir).
