@@ -147,7 +147,7 @@ fn rlwe_rows(log_n: u32, reps: usize, key_bits: usize, threads: usize, rows: &mu
     let pd: &AhmacPd = &st.pd;
     let (_k1, t1v) = pd.auth(&st.sk, 1, &mut rng);
     let (_k2, t2v) = pd.auth(&st.sk, 1, &mut rng);
-    let c = pd.mul_count() + pd.to_ntt_count().times(2);
+    let c = pd.mul_count(Some((1, 1))) + pd.to_ntt_count().times(2);
     let ta = time_per(reps, || {
         let (a, b) = (pd.to_ntt(&t1v), pd.to_ntt(&t2v));
         black_box(pd.eval_tag_mul(&a, &b, 1, 1, 7));
@@ -190,7 +190,7 @@ fn rlwe_rows(log_n: u32, reps: usize, key_bits: usize, threads: usize, rows: &mu
     let tc = time_per(reps.max(2) / 2, || {
         black_box(st.prf.mul_chi(hss, &st.prf_pd, &mm, 3, 1 << 50));
     });
-    let tcm = time_par(batch, 1, |i| {
+    let tcm = time_par(batch, 2, |i| {
         black_box(st.prf.mul_chi(hss, &st.prf_pd, &mm, 3 + i as u64, 1 << 51 | (8 * i as u64)));
     });
     rows.push(Row { what: "PRF mask inside HSS: M * (-1)^PRF(id), 5 Mults".into(), n: size.clone(), ideal: ideal_str(&[&c]), floor: floor_of(&c, &rates), st: tc, mt: tcm });
@@ -203,7 +203,7 @@ fn rlwe_rows(log_n: u32, reps: usize, key_bits: usize, threads: usize, rows: &mu
     let tg = time_per(reps.max(4) / 4, || {
         black_box(ctx.garble(&st.one.0, &[&auth[0].0, &auth[1].0], &gate, &[1, 2], 3, 1));
     });
-    let tgm = time_par(batch, 1, |i| {
+    let tgm = time_par(batch, 2, |i| {
         black_box(ctx.garble(&st.one.0, &[&auth[0].0, &auth[1].0], &gate, &[1, 2], 3, 1 + i as u64));
     });
     rows.push(Row { what: format!("private HGate AND2, garbler ({} HSS Mults)", PrivateCtx::hss_muls(2)), n: size.clone(), ideal: ideal_str(&[&ca, &ch]), floor: floor_of(&ca, &rates) + floor_of(&ch, &rates), st: tg, mt: tgm });
@@ -211,7 +211,7 @@ fn rlwe_rows(log_n: u32, reps: usize, key_bits: usize, threads: usize, rows: &mu
     let te = time_per(reps.max(4) / 4, || {
         black_box(ctx.eval(&st.one.1, &[&auth[0].1, &auth[1].1], &xbar, &gate, &[1, 2], 3, 1, msg));
     });
-    let tem = time_par(batch, 1, |i| {
+    let tem = time_par(batch, 2, |i| {
         black_box(ctx.eval(&st.one.1, &[&auth[0].1, &auth[1].1], &xbar, &gate, &[1, 2], 3, 1 + i as u64, msg));
     });
     rows.push(Row { what: "private HGate AND2, evaluator".into(), n: size.clone(), ideal: ideal_str(&[&ca, &ch]), floor: floor_of(&ca, &rates) + floor_of(&ch, &rates), st: te, mt: tem });
@@ -254,7 +254,7 @@ fn paillier_rows(bits: u64, reps: usize, threads: usize, rows: &mut Vec<Row>) {
         black_box(hss.mul(&ek0, &ix, &my0, 1));
     });
     let batch = 2 * threads;
-    let tm = time_par(batch, 1, |i| {
+    let tm = time_par(batch, 2, |i| {
         black_box(hss.mul(&ek0, &ix, &my0, 1 + i as u64));
     });
     rows.push(Row { what: "Paillier HSS Mult, evaluator (no factorization)".into(), n: format!("|N|={bits}"), ideal, floor, st: t1, mt: tm });
@@ -269,7 +269,7 @@ fn paillier_rows(bits: u64, reps: usize, threads: usize, rows: &mut Vec<Row>) {
     let tcrt = time_per(reps, || {
         black_box(hss.mul_crt(pp, &ek0, &ix, &my0, 1));
     });
-    let tcm = time_par(batch, 1, |i| {
+    let tcm = time_par(batch, 2, |i| {
         black_box(hss.mul_crt(pp, &ek0, &ix, &my0, 1 + i as u64));
     });
     rows.push(Row {

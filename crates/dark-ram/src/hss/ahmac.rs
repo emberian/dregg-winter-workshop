@@ -158,11 +158,13 @@ impl AhmacPd {
     }
 
     /// The count for one product (one party), excluding the operands' forward NTTs (which are cached per wire
-    /// and counted where they are taken). The evaluator's pointwise count is its worst case `x = y = 1`.
-    pub fn mul_count(&self) -> OpCount {
+    /// and counted where they are taken): `bits = None` is EvalKey (2 pointwise passes), `Some((x, y))` is
+    /// EvalTag (`2 + x + y` passes).
+    pub fn mul_count(&self, bits: Option<(u8, u8)>) -> OpCount {
         let l = self.rns.limbs() as u64;
         let n = self.n() as u64;
-        OpCount { ntt: l, pmul: 4 * l * n, prg_words: l * n, round_coeffs: n, round_limbs: l }
+        let passes = 2 + bits.map_or(0, |(x, y)| (x + y) as u64);
+        OpCount { ntt: l, pmul: passes * l * n, prg_words: l * n, round_coeffs: n, round_limbs: l }
     }
 
     /// The count for one operand's forward transform.
@@ -173,15 +175,31 @@ impl AhmacPd {
     /// `a + b`, `a - b`, `c * a` on tags or keys mod `p`.
     pub fn lin(&self, terms: &[(i64, &[u64])]) -> Vec<u64> {
         let p = self.rns.p();
+        let ctx = self.rns.ctx(0);
         let n = self.n();
         let mut out = vec![0u64; n];
         for &(c, v) in terms {
             let cm = c.rem_euclid(p as i64) as u64;
-            if cm == 0 {
-                continue;
-            }
-            for (o, &x) in out.iter_mut().zip(v) {
-                *o = ((*o as u128 + cm as u128 * x as u128) % p as u128) as u64;
+            match cm {
+                0 => continue,
+                1 => {
+                    for (o, &x) in out.iter_mut().zip(v) {
+                        let s = *o + x;
+                        *o = if s >= p { s - p } else { s };
+                    }
+                }
+                _ if cm == p - 1 => {
+                    for (o, &x) in out.iter_mut().zip(v) {
+                        *o = if *o >= x { *o - x } else { *o + p - x };
+                    }
+                }
+                _ => {
+                    let c_mont = ctx.to_mont(cm);
+                    for (o, &x) in out.iter_mut().zip(v) {
+                        let s = *o + ctx.mul(x, c_mont);
+                        *o = if s >= p { s - p } else { s };
+                    }
+                }
             }
         }
         out

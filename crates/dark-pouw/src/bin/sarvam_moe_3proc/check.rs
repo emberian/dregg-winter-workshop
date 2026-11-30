@@ -10,10 +10,13 @@
 //! replicated copy (of `O` or of `x`) or authenticated a wrong local product shifts `Z` away from `X Y` for the
 //! authenticated `X`, `Y`, and the zero test of `sum_t (s_t^T X_t)(Y_t r) - s_t^T Z_t r` fails except with probability
 //! `<= 2 / p61` over the coin (committed before the products), plus the MAC forgery bound of the opened zero.
+//!
+//! Generic over the wire ring (`ring.rs`): at `Zm` the coins are the same integers in both planes and the zero test
+//! is one per plane, so a product wrong in either plane is caught by that plane's test.
 
-use super::mpc::{Au, Party};
-use super::rep::{dot, vsub};
-use dark_nonlin::field61::fp61_add;
+use super::mpc::ring::{Arith, Aw, Ring};
+use super::mpc::Party;
+use super::rep_r::dot_r;
 
 pub struct LinCheck {
     coin: ([u8; 32], [[u8; 32]; 3]),
@@ -32,7 +35,7 @@ impl LinCheck {
 
     /// Zero test of `u . w - zs` (one Beaver inner product with dealer 0), then flush. `u`, `w` of equal length; `zs` one
     /// element. Returns whether the test ran (`false` under `--weaken freivalds`, which only flushes).
-    pub fn finish(p: &mut Party, u: &Au, w: &Au, zs: &Au) -> bool {
+    pub fn finish<R: Ring>(p: &mut Party, u: &Aw<R>, w: &Aw<R>, zs: &Aw<R>) -> bool {
         assert_eq!(u.len(), w.len(), "lincheck: u and w differ in length");
         assert_eq!(zs.len(), 1);
         if !p.checks.freivalds || u.len() == 0 {
@@ -41,20 +44,19 @@ impl LinCheck {
         }
         const DEALER: usize = 0;
         let k = u.len();
-        let up = p.to_pair(u, DEALER);
-        let wp = p.to_pair(w, DEALER);
-        let d = p.matmul_pair(DEALER, &[up], &[wp], 1, k, 1, false).pop().unwrap();
-        let diff = Au { v: vsub(&d.v, &zs.v), m: vsub(&d.m, &zs.m) };
-        p.zero_test(&diff);
+        let up = p.to_pair_r(u, DEALER);
+        let wp = p.to_pair_r(w, DEALER);
+        let d = p.matmul_pair_r(DEALER, &[up], &[wp], 1, k, 1, false).pop().unwrap();
+        p.zero_test_r(&d.sub(zs));
         p.flush();
         true
     }
 }
 
-/// `s^T Z r` for `Z` (`m x n`, value or MAC shares) accumulated into `acc`.
-pub fn bilin_into(acc: &mut u64, s: &[u64], z: &[u64], r: &[u64], m: usize, n: usize) {
+/// `s^T Z r` for `Z` (`m x n`, value or MAC shares) accumulated into `acc`, in ring `R`.
+pub fn bilin_into<R: Arith>(acc: &mut R::E, s: &[R::E], z: &[R::E], r: &[R::E], m: usize, n: usize) {
     assert_eq!(z.len(), m * n);
     for i in 0..m {
-        *acc = fp61_add(*acc, dark_nonlin::field61::fp61_mul(s[i], dot(&z[i * n..(i + 1) * n], r)));
+        *acc = R::add(*acc, R::mul(s[i], dot_r::<R>(&z[i * n..(i + 1) * n], r)));
     }
 }
