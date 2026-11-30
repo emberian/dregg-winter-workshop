@@ -22,14 +22,21 @@
 //! Everything else (`w'_approx`, the challenge `c`, the sponge input bits, every quotient, bit
 //! decomposition and multiplicity) is derived from those, running the descriptor's own
 //! preprocessed program for the row machine `m`.
+//!
+//! The same type proves the residue descriptor `mlDsa65ResidueDescriptor`
+//! ([`MlDsaDescriptor::Residue`], [`MlDsaCircuit::residue`], `crate::mldsa65_residue_circuit`),
+//! which replaces `m` by one eval check. Both share the statement, the choices, the hint table
+//! and the sponge and SampleInBall tables ([`Shared`]); only the filling of the tables each has
+//! alone and the public columns differ.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use dsig_field::keccak::{RC, State, keccak_f, round};
 use dsig_field::rng::XofRng;
 use dsig_field::{Fp, Transcript};
-use dsig_piop::ir::ColumnKind;
+use dsig_piop::ir::{ColumnKind, EvalCheck, EvalPoly};
 use dsig_piop::{PiopDescriptor, PublicInputs, Witness, ZkPiopProof, ZkVerifyError, prove_zk, verify_zk_closed};
 
 use crate::mldsa65::{
@@ -79,14 +86,14 @@ const ZOFF: i64 = GAMMA1 - BETA - 1;
 /// Every column of one table, by name. Preprocessed columns come from the descriptor.
 #[derive(Clone, Debug)]
 pub struct Fill {
-    table: usize,
+    pub(crate) table: usize,
     rows: usize,
     index: HashMap<String, usize>,
-    cols: Vec<Vec<Fp>>,
+    pub(crate) cols: Vec<Vec<Fp>>,
 }
 
 impl Fill {
-    fn new(desc: &PiopDescriptor, name: &str) -> Fill {
+    pub(crate) fn new(desc: &PiopDescriptor, name: &str) -> Fill {
         let (table, t) = desc.table(name).expect("table");
         let rows = t.rows();
         let index = t.columns().iter().enumerate().map(|(i, c)| (c.name().to_string(), i)).collect();
@@ -98,7 +105,7 @@ impl Fill {
         self.rows
     }
 
-    fn col(&self, name: &str) -> usize {
+    pub(crate) fn col(&self, name: &str) -> usize {
         *self.index.get(name).unwrap_or_else(|| panic!("column {name}"))
     }
 
@@ -120,7 +127,7 @@ impl Fill {
         self.set_fp(name, row, Fp::new(v));
     }
 
-    fn bump(&mut self, name: &str, row: usize) {
+    pub(crate) fn bump(&mut self, name: &str, row: usize) {
         let c = self.col(name);
         self.cols[c][row] += Fp::ONE;
     }
@@ -131,6 +138,20 @@ impl Fill {
             self.set(&format!("{prefix}{j}"), row, (v >> j) & 1);
         }
         v >> n == 0
+    }
+
+    /// The bit columns `<prefix>0 ..` holding `v` exactly in `Fp`: the low `n - 1` bits of
+    /// `v mod 2^(n-1)`, and the rest `(v - low) / 2^(n-1)` in the top column, which is a bit iff
+    /// `0 <= v < 2^n`. A value out of range is refused by the booleanity of the top column alone.
+    /// Returns whether `v < 2^n` and `v >= 0`.
+    pub fn set_bits_exact(&mut self, prefix: &str, n: usize, row: usize, v: i128) -> bool {
+        let half = 1i128 << (n - 1);
+        let low = v.rem_euclid(half);
+        for j in 0..n - 1 {
+            self.set(&format!("{prefix}{j}"), row, ((low >> j) & 1) as u64);
+        }
+        self.set_fp(&format!("{prefix}{}", n - 1), row, fp_of((v - low) / half));
+        (0..2 * half).contains(&v)
     }
 
     pub fn bits(&self, prefix: &str, n: usize, row: usize) -> u64 {
@@ -259,7 +280,10 @@ impl Choices {
 /// A full assignment, one [`Fill`] per table in descriptor order.
 #[derive(Clone, Debug)]
 pub struct Assignment {
+    /// One per table, in descriptor order.
     pub fills: Vec<Fill>,
+    /// The table names, in descriptor order.
+    pub tables: &'static [&'static str],
     /// Every derived value fits its decomposition and every derived equation closes. A sanity
     /// flag of the filler, not the relation: [`MlDsaCircuit::violations`] is the exact check.
     pub closes: bool,
@@ -272,11 +296,11 @@ pub struct Assignment {
 
 impl Assignment {
     pub fn fill(&self, table: &str) -> &Fill {
-        &self.fills[TABLES.iter().position(|t| *t == table).expect("table")]
+        &self.fills[self.tables.iter().position(|t| *t == table).expect("table")]
     }
 
     pub fn fill_mut(&mut self, table: &str) -> &mut Fill {
-        &mut self.fills[TABLES.iter().position(|t| *t == table).expect("table")]
+        &mut self.fills[self.tables.iter().position(|t| *t == table).expect("table")]
     }
 
     /// Whether each `kout` state is Keccak-f[1600] of its `kin` state (with the bits `1600 ..`
@@ -295,12 +319,50 @@ impl Assignment {
 }
 
 
-/// The pinned descriptor.
+/// Which pinned ML-DSA-65 descriptor a [`MlDsaCircuit`] proves against.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MlDsaDescriptor {
+    /// `mlDsa65DescriptorK`: `w'_approx` from the row machine `m` (eighteen NTTs).
+    Verify,
+    /// `mlDsa65ResidueDescriptor`: `w'_approx` from the eval check `residue` over `Z[X]`.
+    Residue,
+}
+
+impl MlDsaDescriptor {
+    pub const ALL: [MlDsaDescriptor; 2] = [MlDsaDescriptor::Verify, MlDsaDescriptor::Residue];
+
+    pub fn pinned(self) -> Pinned {
+        match self {
+            MlDsaDescriptor::Verify => Pinned::MlDsa65Verify,
+            MlDsaDescriptor::Residue => Pinned::MlDsa65Residue,
+        }
+    }
+
+    /// The table names, in descriptor order.
+    pub fn tables(self) -> &'static [&'static str] {
+        match self {
+            MlDsaDescriptor::Verify => &TABLES,
+            MlDsaDescriptor::Residue => &crate::mldsa65_residue_circuit::RESIDUE_TABLES,
+        }
+    }
+
+    /// The transcript label of its proofs.
+    pub fn protocol(self) -> &'static [u8] {
+        match self {
+            MlDsaDescriptor::Verify => PROTOCOL,
+            MlDsaDescriptor::Residue => crate::mldsa65_residue_circuit::RESIDUE_PROTOCOL,
+        }
+    }
+}
+
+/// A pinned ML-DSA-65 descriptor and the filling of its witness.
 pub struct MlDsaCircuit {
-    desc: PiopDescriptor,
+    pub(crate) desc: PiopDescriptor,
+    variant: MlDsaDescriptor,
 }
 
 impl MlDsaCircuit {
+    /// The `mldsa65_verify` circuit.
     pub fn get() -> &'static Self {
         static CIRCUIT: OnceLock<MlDsaCircuit> = OnceLock::new();
         CIRCUIT.get_or_init(|| {
@@ -319,15 +381,31 @@ impl MlDsaCircuit {
                 free(cpl_addr(j)) && free(cmi_addr(j)) && (0..L).all(|s| free(zs_addr(s, j))) && (0..K).all(|r| free(ntt_addr(12 + r, 0, j)))
             });
             assert!(inputs, "z, c and w'_approx sit at free rows");
-            let kin = Fill::new(&desc, "kin");
-            let msg_rows = (0..kin.rows()).all(|r| {
-                let (p, i) = (r / STATE_ROWS, r % STATE_ROWS);
-                (kin.u("isc", r) == 1 || (p < PERMS - 1 && i < RATE_BITS)) && (kin.u("ismu", r) == 0 || r < 512)
-            });
-            assert!(msg_rows, "only absorbed message bits are unfixed, and mu is the first 512");
-            assert!(desc.keccak_gkr_calls().is_empty(), "Keccak-f is constrained by the kf tables, not by a coprocessor call");
-            Self { desc }
+            check_shared_layout(&desc);
+            Self { desc, variant: MlDsaDescriptor::Verify }
         })
+    }
+
+    /// The `mldsa65_residue` circuit.
+    pub fn residue() -> &'static Self {
+        static CIRCUIT: OnceLock<MlDsaCircuit> = OnceLock::new();
+        CIRCUIT.get_or_init(|| {
+            let desc = Pinned::MlDsa65Residue.load();
+            crate::mldsa65_residue_circuit::check_layout(&desc);
+            check_shared_layout(&desc);
+            Self { desc, variant: MlDsaDescriptor::Residue }
+        })
+    }
+
+    pub fn of(variant: MlDsaDescriptor) -> &'static Self {
+        match variant {
+            MlDsaDescriptor::Verify => Self::get(),
+            MlDsaDescriptor::Residue => Self::residue(),
+        }
+    }
+
+    pub fn variant(&self) -> MlDsaDescriptor {
+        self.variant
     }
 
     pub fn descriptor(&self) -> &PiopDescriptor {
@@ -350,10 +428,278 @@ impl MlDsaCircuit {
 
     /// The assignment derived from `ch` for statement `st`.
     pub fn assign(&self, st: &Statement, ch: &Choices) -> Assignment {
-        let mut fills: Vec<Fill> = TABLES.iter().map(|t| Fill::new(&self.desc, t)).collect();
-        let mut closes = true;
-        let [m, h, kin, kout, stt, sp, sb, kf, kpin, kpout] = fills.as_mut_slice() else { unreachable!("ten tables") };
+        match self.variant {
+            MlDsaDescriptor::Verify => self.assign_rows(st, ch),
+            MlDsaDescriptor::Residue => {
+                self.assign_residue(st, ch, &|_| {}, crate::mldsa65_residue_circuit::Quotient::Integer)
+            }
+        }
+    }
 
+    /// `mldsa65_verify`: the shared tables, then the row machine `m`.
+    fn assign_rows(&self, st: &Statement, ch: &Choices) -> Assignment {
+        let mut sh = Shared::new(&self.desc);
+        let mut m = Fill::new(&self.desc, "m");
+        let (mut closes, c) = sh.fill_challenge(ch);
+        for r in 0..sh.sb.rows() {
+            if sh.sb.u("lastb", r) == 1 {
+                m.bump("m2", sh.sb.u("mpa", r) as usize);
+                m.bump("m3", sh.sb.u("mma", r) as usize);
+            }
+        }
+
+        // w'_approx from the claimed challenge, and its UseHint.
+        let w_approx = mldsa65::w_approx(&st.a_hat, &st.t1, &c.c(), &ch.z);
+        let (ok, w1) = sh.fill_hint(&w_approx, &ch.h);
+        closes &= ok;
+        for t in 0..H_LIVE {
+            m.bump("m1", sh.h.u("wa", t) as usize);
+        }
+
+        // m: free inputs, public multipliers, then the program.
+        let mut free: Vec<Option<u64>> = vec![None; m.rows()];
+        for j in 0..N {
+            for s in 0..L {
+                // The representative mod q; the exact row `3144 + 8 zs` decides whether it is small.
+                free[zs_addr(s, j)] = Some((ch.z[s][j] as i64 + ZOFF).rem_euclid(Q) as u64);
+            }
+            free[cpl_addr(j)] = Some(c.pl[j]);
+            free[cmi_addr(j)] = Some(c.mi[j]);
+            for r in 0..K {
+                free[ntt_addr(12 + r, 0, j)] = Some(w_approx[r][j] as u64);
+                m.set("pub", ntt_addr(6 + r, 0, j), st.t1[r][j] as u64);
+                for s in 0..L {
+                    m.set("pub", pw_addr(r, j, s), st.a_hat[r][s][j] as u64);
+                }
+            }
+        }
+        closes &= run_program(&mut m, &free);
+
+        sh.fill_sponge(&st.mu, &w1);
+        Assignment { fills: sh.into_fills(vec![m]), tables: &TABLES, closes, c: c.c(), w_approx, w1 }
+    }
+
+    /// Every gate (`table/gate`) that does not vanish on some row, every bus (`bus/name`) whose
+    /// fractional sum is not zero, and every eval check (`eval/name`) whose polynomial is not
+    /// zero: exactly the constraints the assignment violates.
+    pub fn violations(&self, a: &Assignment) -> Vec<String> {
+        let mut out = Vec::new();
+        for g in self.desc.poly_gates() {
+            let f = &a.fills[g.table()];
+            if (0..f.rows).any(|row| g.expr().eval(|c| f.cols[c][row]) != Fp::ZERO) {
+                out.push(format!("{}/{}", a.tables[g.table()], g.name()));
+            }
+        }
+        for bus in self.desc.buses() {
+            let mut sums: HashMap<Vec<u64>, Fp> = HashMap::new();
+            for term in bus.terms() {
+                let f = &a.fills[term.table()];
+                for row in 0..f.rows {
+                    let n = term.numerator().eval(|c| f.cols[c][row]);
+                    if n != Fp::ZERO {
+                        let key = term.tuple().iter().map(|e| e.eval(|c| f.cols[c][row]).value()).collect();
+                        *sums.entry(key).or_insert(Fp::ZERO) += n;
+                    }
+                }
+            }
+            if sums.values().any(|v| *v != Fp::ZERO) {
+                out.push(format!("bus/{}", bus.name()));
+            }
+        }
+        for check in self.desc.eval_checks() {
+            if !eval_check_holds(&a.fills, check) {
+                out.push(format!("eval/{}", check.name()));
+            }
+        }
+        out
+    }
+
+    /// Every committed and public column.
+    pub fn witness(&self, a: &Assignment) -> Witness<'_> {
+        let mut wit = Witness::new(&self.desc);
+        for f in &a.fills {
+            let t = &self.desc.tables()[f.table];
+            for (i, c) in t.columns().iter().enumerate() {
+                if matches!(c.kind(), ColumnKind::Committed | ColumnKind::Public) {
+                    wit.set(t.name(), c.name(), f.cols[i].clone()).expect("column");
+                }
+            }
+        }
+        wit
+    }
+
+    /// The statement as the verifier's public columns.
+    pub fn public_inputs(&self, st: &Statement) -> PublicInputs<'_> {
+        let mut p = PublicInputs::new(&self.desc);
+        match self.variant {
+            MlDsaDescriptor::Verify => {
+                let mut m = Fill::new(&self.desc, "m");
+                for j in 0..N {
+                    for r in 0..K {
+                        m.set("pub", ntt_addr(6 + r, 0, j), st.t1[r][j] as u64);
+                        for s in 0..L {
+                            m.set("pub", pw_addr(r, j, s), st.a_hat[r][s][j] as u64);
+                        }
+                    }
+                }
+                p.set("m", "pub", m.cols[m.col("pub")].clone()).expect("m.pub");
+            }
+            MlDsaDescriptor::Residue => {
+                let (pa, pt) = crate::mldsa65_residue_circuit::public_tables(&self.desc, st);
+                p.set("pa", "a", pa.cols[pa.col("a")].clone()).expect("pa.a");
+                p.set("pt", "t", pt.cols[pt.col("t")].clone()).expect("pt.t");
+            }
+        }
+        let mut kin = Fill::new(&self.desc, "kin");
+        set_mu(&mut kin, &st.mu);
+        p.set("kin", "mub", kin.cols[kin.col("mub")].clone()).expect("kin.mub");
+        p
+    }
+
+    /// Prove an arbitrary (possibly dishonest) assignment.
+    pub fn prove_assignment(&self, a: &Assignment, rng: &mut XofRng) -> ZkPiopProof {
+        let (proof, keccak) =
+            prove_zk(&self.witness(a), rng, &mut Transcript::new(self.variant.protocol())).expect("complete witness");
+        assert!(keccak.is_empty(), "no coprocessor obligation");
+        proof
+    }
+
+    /// Verify `proof` for the public key `pk` and the formatted message `m_prime`: the statement
+    /// (`A_hat = ExpandA(rho)`, `t1`, `mu = H(H(pk, 64) || M', 64)`) is computed here from them
+    /// ([`Statement::for_message`]). This is the statement `mlDsa65K_sound_witness` names.
+    pub fn verify_message(&self, pk: &[u8], m_prime: &[u8], proof: &ZkPiopProof) -> Result<(), VerifyError> {
+        self.verify(&Statement::for_message(pk, m_prime)?, proof)
+    }
+
+    /// Run `verify_zk` on `proof` for the public columns of `st`. The descriptor constrains
+    /// Keccak-f itself, so an accepting result leaves nothing to discharge. The proof is about
+    /// the `A_hat`, `t1` and `mu` in `st` as given; [`Self::verify_message`] computes them from a
+    /// public key and message. The residue descriptor's public `A = NTT^{-1}(A_hat)` is computed
+    /// here from `st.a_hat`.
+    pub fn verify(&self, st: &Statement, proof: &ZkPiopProof) -> Result<(), VerifyError> {
+        if !st.in_range() {
+            return Err(VerifyError::Range);
+        }
+        verify_zk_closed(&self.public_inputs(st), proof, &mut Transcript::new(self.variant.protocol()))
+            .map_err(VerifyError::Proof)
+    }
+}
+
+/// Whether the polynomial of `check` is zero on the assignment's columns, computed exactly in
+/// `Fp[X]`: every term `coeff X^shift F(X) V(X)` expanded over the rows of its tables. An
+/// exponent above the check's degree bound is a violation too.
+fn eval_check_holds(fills: &[Fill], check: &EvalCheck) -> bool {
+    let deg = check.degree();
+    let sparse = |p: &EvalPoly| -> Vec<(u64, Fp)> {
+        let f = &fills[p.table()];
+        (0..f.rows)
+            .filter_map(|x| {
+                let v = f.cols[p.weight()][x] * p.value().eval(|c| f.cols[c][x]);
+                (v != Fp::ZERO).then(|| (f.cols[p.exponent()][x].value(), v))
+            })
+            .collect()
+    };
+    let mut acc = vec![Fp::ZERO; deg as usize + 1];
+    for term in check.terms() {
+        let fac = term.factor().map_or_else(|| vec![(0, Fp::ONE)], sparse);
+        let val = sparse(term.poly());
+        for &(ef, fv) in &fac {
+            let s = term.coeff() * fv;
+            for &(ev, vv) in &val {
+                let e = term.shift() + ef + ev;
+                if e > deg {
+                    return false;
+                }
+                acc[e as usize] += s * vv;
+            }
+        }
+    }
+    acc.iter().all(|v| *v == Fp::ZERO)
+}
+
+/// The sponge rows of `kin`: only absorbed message bits are unfixed, and `mu` is the first 512.
+fn check_shared_layout(desc: &PiopDescriptor) {
+    let kin = Fill::new(desc, "kin");
+    let msg_rows = (0..kin.rows()).all(|r| {
+        let (p, i) = (r / STATE_ROWS, r % STATE_ROWS);
+        (kin.u("isc", r) == 1 || (p < PERMS - 1 && i < RATE_BITS)) && (kin.u("ismu", r) == 0 || r < 512)
+    });
+    assert!(msg_rows, "only absorbed message bits are unfixed, and mu is the first 512");
+    assert!(desc.keccak_gkr_calls().is_empty(), "Keccak-f is constrained by the kf tables, not by a coprocessor call");
+}
+
+/// `kin.mub`: the bits of `mu`.
+fn set_mu(kin: &mut Fill, mu: &[u8; 64]) {
+    for r in 0..kin.rows() {
+        if kin.u("ismu", r) == 1 {
+            kin.set("mub", r, ((mu[r / 8] >> (r % 8)) & 1) as u64);
+        }
+    }
+}
+
+/// `v` in `Fp` (`v` may be negative).
+pub(crate) fn fp_of(v: i128) -> Fp {
+    Fp::new(v.rem_euclid(dsig_field::fp::P as i128) as u64)
+}
+
+/// The challenge as SampleInBall leaves it: `c = pl - mi`.
+pub(crate) struct Challenge {
+    pub(crate) pl: [u64; N],
+    pub(crate) mi: [u64; N],
+}
+
+impl Challenge {
+    pub(crate) fn c(&self) -> [i32; N] {
+        core::array::from_fn(|x| self.pl[x] as i32 - self.mi[x] as i32)
+    }
+}
+
+/// The tables both descriptors share, filled the same way: the hint table `h`, SampleInBall
+/// (`st`, `sp`, `sb`) and the sponge (`kin`, `kout`, `kf`, `kpin`, `kpout`). Pulls into tables
+/// only one descriptor has (`m`) are the caller's.
+pub(crate) struct Shared {
+    pub(crate) h: Fill,
+    kin: Fill,
+    kout: Fill,
+    st: Fill,
+    sp: Fill,
+    pub(crate) sb: Fill,
+    kf: Fill,
+    kpin: Fill,
+    kpout: Fill,
+}
+
+impl Shared {
+    pub(crate) fn new(desc: &PiopDescriptor) -> Shared {
+        let f = |n: &str| Fill::new(desc, n);
+        Shared {
+            h: f("h"),
+            kin: f("kin"),
+            kout: f("kout"),
+            st: f("st"),
+            sp: f("sp"),
+            sb: f("sb"),
+            kf: f("kf"),
+            kpin: f("kpin"),
+            kpout: f("kpout"),
+        }
+    }
+
+    /// Every fill, with `others`, in descriptor order.
+    pub(crate) fn into_fills(self, others: Vec<Fill>) -> Vec<Fill> {
+        let Shared { h, kin, kout, st, sp, sb, kf, kpin, kpout } = self;
+        let mut fills = others;
+        fills.extend([h, kin, kout, st, sp, sb, kf, kpin, kpout]);
+        fills.sort_by_key(|f| f.table);
+        fills
+    }
+
+    /// `kout` from the claimed permutation outputs, then SampleInBall: the rejection loop over
+    /// the candidate bytes (`st`) and the steps of Algorithm 29 (`sp`, `sb`). Returns whether
+    /// every derived value fits and the challenge.
+    pub(crate) fn fill_challenge(&mut self, ch: &Choices) -> (bool, Challenge) {
+        let Shared { kout, st: stt, sp, sb, .. } = self;
+        let mut closes = true;
         // kout: the claimed permutation outputs.
         for p in 0..PERMS {
             for i in 0..STATE_ROWS {
@@ -434,43 +780,22 @@ impl MlDsaCircuit {
             if sb.u("nfb", r) == 1 {
                 sb.bump("mnx", sb.u("pa", r) as usize);
             }
-            if sb.u("lastb", r) == 1 {
-                m.bump("m2", sb.u("mpa", r) as usize);
-                m.bump("m3", sb.u("mma", r) as usize);
-            }
         }
-        let c: [i32; N] = core::array::from_fn(|x| pl[x] as i32 - mi[x] as i32);
+        (closes, Challenge { pl, mi })
+    }
 
-        // w'_approx from the claimed challenge, and its UseHint.
-        let w_approx = mldsa65::w_approx(&st.a_hat, &st.t1, &c, &ch.z);
+    /// `h`: Decompose, UseHint and the hint weight of each coefficient of `w_approx` (canonical,
+    /// in `[0, q)`). Returns whether every derived value fits and `w1 = UseHint(h, w_approx)`.
+    pub(crate) fn fill_hint(&mut self, w_approx: &[[i64; N]], hint: &[[bool; N]]) -> (bool, Vec<[u8; N]>) {
+        let Shared { h, kin, .. } = self;
+        let mut closes = true;
         let w1: Vec<[u8; N]> =
-            w_approx.iter().zip(&ch.h).map(|(w, hr)| core::array::from_fn(|j| mldsa65::use_hint(hr[j], w[j]) as u8)).collect();
-
-        // m: free inputs, public multipliers, then the program.
-        let mut free: Vec<Option<u64>> = vec![None; m.rows()];
-        for j in 0..N {
-            for s in 0..L {
-                // The representative mod q; the exact row `3144 + 8 zs` decides whether it is small.
-                free[zs_addr(s, j)] = Some((ch.z[s][j] as i64 + ZOFF).rem_euclid(Q) as u64);
-            }
-            free[cpl_addr(j)] = Some(pl[j]);
-            free[cmi_addr(j)] = Some(mi[j]);
-            for r in 0..K {
-                free[ntt_addr(12 + r, 0, j)] = Some(w_approx[r][j] as u64);
-                m.set("pub", ntt_addr(6 + r, 0, j), st.t1[r][j] as u64);
-                for s in 0..L {
-                    m.set("pub", pw_addr(r, j, s), st.a_hat[r][s][j] as u64);
-                }
-            }
-        }
-        closes &= run_program(m, &free);
-
-        // h: Decompose, UseHint and the hint weight of each coefficient.
+            w_approx.iter().zip(hint).map(|(w, hr)| core::array::from_fn(|j| mldsa65::use_hint(hr[j], w[j]) as u8)).collect();
         let mut acc = 0u64;
         for t in 0..H_LIVE {
             let (r, j) = (t / N, t % N);
             let w = w_approx[r][j] as u64;
-            let hb = ch.h[r][j] as u64;
+            let hb = hint[r][j] as u64;
             let g2 = GAMMA2 as u64;
             let (hp, s) = ((w + g2 - 1) / (2 * g2), (w + g2 - 1) % (2 * g2));
             let pos = s >= g2;
@@ -492,16 +817,20 @@ impl MlDsaCircuit {
             if t + 1 < H_LIVE {
                 h.bump("macc", t);
             }
-            m.bump("m1", h.u("wa", t) as usize);
             for b in 0..4 {
                 kin.bump(&format!("mw{b}"), h.u(&format!("ka{b}"), t) as usize);
             }
         }
         let e = (OMEGA as u64).wrapping_sub(acc);
         closes &= h.set_bits("e", 6, H_LIVE - 1, e & 0x3f) && acc <= OMEGA as u64;
+        (closes, w1)
+    }
 
-        // kin: the absorbed blocks of `mu || w1Encode(w1)` and of `c_tilde`, XOR the previous output.
-        let msg: Vec<u8> = [&st.mu[..], &mldsa65::w1_encode(&w1)].concat();
+    /// `kin`: the absorbed blocks of `mu || w1Encode(w1)` and of `c_tilde`, XOR the previous
+    /// output; the reads of `kout`; then the Keccak tables.
+    pub(crate) fn fill_sponge(&mut self, mu: &[u8; 64], w1: &[[u8; N]]) {
+        let Shared { kin, kout, st: stt, sp, kf, kpin, kpout, .. } = self;
+        let msg: Vec<u8> = [&mu[..], &mldsa65::w1_encode(w1)].concat();
         let padded = |m: &[u8], blocks: usize| -> Vec<u8> {
             let mut v = m.to_vec();
             v.resize(blocks * RATE_BITS / 8, 0);
@@ -513,7 +842,7 @@ impl MlDsaCircuit {
         for p in 0..PERMS {
             for i in 0..STATE_ROWS {
                 let r = STATE_ROWS * p + i;
-                // Rows without a fixed block bit are message bits (checked in `get`).
+                // Rows without a fixed block bit are message bits (`check_shared_layout`).
                 let blk = if kin.u("isc", r) == 1 {
                     kin.u("cv", r)
                 } else {
@@ -546,99 +875,17 @@ impl MlDsaCircuit {
             }
         }
         fill_keccak(kin, kout, kf, kpin, kpout);
-        Assignment { fills, closes, c, w_approx, w1 }
     }
+}
 
-    /// Every gate (`table/gate`) that does not vanish on some row, and every bus (`bus/name`)
-    /// whose fractional sum is not zero: exactly the constraints the assignment violates.
-    pub fn violations(&self, a: &Assignment) -> Vec<String> {
-        let mut out = Vec::new();
-        for g in self.desc.poly_gates() {
-            let f = &a.fills[g.table()];
-            if (0..f.rows).any(|row| g.expr().eval(|c| f.cols[c][row]) != Fp::ZERO) {
-                out.push(format!("{}/{}", TABLES[g.table()], g.name()));
-            }
-        }
-        for bus in self.desc.buses() {
-            let mut sums: HashMap<Vec<u64>, Fp> = HashMap::new();
-            for term in bus.terms() {
-                let f = &a.fills[term.table()];
-                for row in 0..f.rows {
-                    let n = term.numerator().eval(|c| f.cols[c][row]);
-                    if n != Fp::ZERO {
-                        let key = term.tuple().iter().map(|e| e.eval(|c| f.cols[c][row]).value()).collect();
-                        *sums.entry(key).or_insert(Fp::ZERO) += n;
-                    }
-                }
-            }
-            if sums.values().any(|v| *v != Fp::ZERO) {
-                out.push(format!("bus/{}", bus.name()));
-            }
-        }
-        out
-    }
+thread_local! {
+    static ROW_MACHINE_RUNS: Cell<usize> = const { Cell::new(0) };
+}
 
-    /// Every committed and public column.
-    pub fn witness(&self, a: &Assignment) -> Witness<'_> {
-        let mut wit = Witness::new(&self.desc);
-        for f in &a.fills {
-            let t = &self.desc.tables()[f.table];
-            for (i, c) in t.columns().iter().enumerate() {
-                if matches!(c.kind(), ColumnKind::Committed | ColumnKind::Public) {
-                    wit.set(t.name(), c.name(), f.cols[i].clone()).expect("column");
-                }
-            }
-        }
-        wit
-    }
-
-    /// The statement as the verifier's public columns.
-    pub fn public_inputs(&self, st: &Statement) -> PublicInputs<'_> {
-        let mut m = Fill::new(&self.desc, "m");
-        let mut kin = Fill::new(&self.desc, "kin");
-        for j in 0..N {
-            for r in 0..K {
-                m.set("pub", ntt_addr(6 + r, 0, j), st.t1[r][j] as u64);
-                for s in 0..L {
-                    m.set("pub", pw_addr(r, j, s), st.a_hat[r][s][j] as u64);
-                }
-            }
-        }
-        for r in 0..kin.rows() {
-            if kin.u("ismu", r) == 1 {
-                kin.set("mub", r, ((st.mu[r / 8] >> (r % 8)) & 1) as u64);
-            }
-        }
-        let mut p = PublicInputs::new(&self.desc);
-        p.set("m", "pub", m.cols[m.col("pub")].clone()).expect("m.pub");
-        p.set("kin", "mub", kin.cols[kin.col("mub")].clone()).expect("kin.mub");
-        p
-    }
-
-    /// Prove an arbitrary (possibly dishonest) assignment.
-    pub fn prove_assignment(&self, a: &Assignment, rng: &mut XofRng) -> ZkPiopProof {
-        let (proof, keccak) = prove_zk(&self.witness(a), rng, &mut Transcript::new(PROTOCOL)).expect("complete witness");
-        assert!(keccak.is_empty(), "no coprocessor obligation");
-        proof
-    }
-
-    /// Verify `proof` for the public key `pk` and the formatted message `m_prime`: the statement
-    /// (`A_hat = ExpandA(rho)`, `t1`, `mu = H(H(pk, 64) || M', 64)`) is computed here from them
-    /// ([`Statement::for_message`]). This is the statement `mlDsa65K_sound_witness` names.
-    pub fn verify_message(&self, pk: &[u8], m_prime: &[u8], proof: &ZkPiopProof) -> Result<(), VerifyError> {
-        self.verify(&Statement::for_message(pk, m_prime)?, proof)
-    }
-
-    /// Run `verify_zk` on `proof` for the public columns of `st`. The descriptor constrains
-    /// Keccak-f itself, so an accepting result leaves nothing to discharge. The proof is about
-    /// the `A_hat`, `t1` and `mu` in `st` as given; [`Self::verify_message`] computes them from a
-    /// public key and message.
-    pub fn verify(&self, st: &Statement, proof: &ZkPiopProof) -> Result<(), VerifyError> {
-        if !st.in_range() {
-            return Err(VerifyError::Range);
-        }
-        verify_zk_closed(&self.public_inputs(st), proof, &mut Transcript::new(PROTOCOL)).map_err(VerifyError::Proof)
-    }
+/// How many times this thread has run the row machine `m` (the NTTs and pointwise products of
+/// `mldsa65_verify`, [`run_program`]).
+pub fn row_machine_runs() -> usize {
+    ROW_MACHINE_RUNS.with(Cell::get)
 }
 
 /// Fill `kf`, `kpin`, `kpout`: the 24 rounds of Keccak-f[1600] of each `kin` state, and the state
@@ -684,6 +931,7 @@ fn fill_keccak(kin: &Fill, kout: &Fill, kf: &mut Fill, kpin: &mut Fill, kpout: &
 /// reduced pair `(t mod q, t / q)`. Returns whether every computed row closes: quotients below
 /// `2^24`, `[k] = 0` on exact rows and `x + zp y ≡ 0` on zero rows.
 fn run_program(m: &mut Fill, free: &[Option<u64>]) -> bool {
+    ROW_MACHINE_RUNS.with(|n| n.set(n.get() + 1));
     let rows = m.rows();
     let mut val: Vec<Option<u64>> = vec![None; rows];
     let mut ok = true;

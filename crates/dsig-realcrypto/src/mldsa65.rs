@@ -312,6 +312,41 @@ pub fn w_approx(a_hat: &[[[i64; N]; L]], t1: &[[u16; N]], c: &[i32; N], z: &[[i3
         .collect()
 }
 
+/// `A = NTT^{-1}(A_hat)`: the coefficient form of every entry of `A_hat`, in `[0, q)`.
+pub fn a_from_a_hat(a_hat: &[[[i64; N]; L]]) -> Vec<[[i64; N]; L]> {
+    a_hat
+        .iter()
+        .map(|row| {
+            core::array::from_fn(|s| {
+                let mut p = row[s];
+                ntt_inv(&mut p);
+                p
+            })
+        })
+        .collect()
+}
+
+/// `P = sum_s A_rs z_s - 2^d c t1_r` over `Z[X]`, unreduced: `2 n - 1` coefficients. `a_row` is
+/// row `r` of `A` in coefficient form, `z` and `c` centered. Every coefficient is below
+/// `l n q gamma1 + n 2^(d + 10) < 2^53` in absolute value.
+pub fn residue_product(a_row: &[[i64; N]; L], t1_r: &[u16; N], c: &[i32; N], z: &[[i32; N]]) -> Vec<i64> {
+    let mut p = vec![0i64; 2 * N - 1];
+    for (a, zs) in a_row.iter().zip(z) {
+        for i in 0..N {
+            for j in 0..N {
+                p[i + j] += a[i] * zs[j] as i64;
+            }
+        }
+    }
+    for i in 0..N {
+        let t = (t1_r[i] as i64) << D;
+        for j in 0..N {
+            p[i + j] -= t * c[j] as i64;
+        }
+    }
+    p
+}
+
 /// Algorithm 29 `SampleInBall(rho)` on the full `lambda / 4`-byte `c_tilde`. Coefficients in
 /// `{-1, 0, 1}`.
 fn sample_in_ball(c_tilde: &[u8; CTILDE_BYTES], log: &mut KeccakLog) -> [i32; N] {
