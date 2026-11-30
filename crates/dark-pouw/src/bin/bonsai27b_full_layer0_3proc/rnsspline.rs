@@ -1215,8 +1215,8 @@ mod tests {
         o.ys().iter().zip(pr).any(|(y, p)| !p.2.contains(y))
     }
 
-    /// Each deviation, on trials whose first element (the one the deviation hits) is steep and on trials where it is
-    /// flat: the real checker aborts every one (so the abort does not depend on the input); the weakened checker
+    /// Each deviation, on trials whose elements are all steep and on trials whose elements are all flat (`f = 0`
+    /// around them): the real checker aborts every one (so the abort does not depend on the input); the weakened checker
     /// accepts every one, and on the steep trials the output differs from the exact honest output (which the pair masks
     /// fix), or, for the MAC-half error, keeps the value and carries a wrong MAC. All but the wrong carry put every
     /// steep output outside the honest band `{p_b(o), p_(b+1)(o - 2^F)}`; the wrong carry lands in the band when its
@@ -1225,7 +1225,8 @@ mod tests {
     #[test]
     fn rejects_deviations_that_the_weakened_checker_accepts() {
         let spec = Spec::one(steep_table(), 19, 21);
-        let trials = |first: i128| -> Vec<Vec<i128>> { (0..6).map(|r| vec![first + r * 7919, X_FLAT, (3i128 << 19) + 77]).collect() };
+        // Every element of a trial is of one kind (a deviation that needs an eligible element may hit any of them).
+        let trials = |first: i128| -> Vec<Vec<i128>> { (0..6).map(|r| vec![first + r * 7919, first + 100_003 + r, first + 300_007 - r * 13]).collect() };
         let bind = Cfg { weaken_bind: true, ..Default::default() };
         let bind_mac = Cfg { weaken_bind: true, weaken_mac: true, ..Default::default() };
         let bits = Cfg { weaken_bits: true, ..Default::default() };
