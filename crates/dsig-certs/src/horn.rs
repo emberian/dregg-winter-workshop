@@ -213,15 +213,19 @@ fn kripke_layout(c: &DatalogCircuit) -> Result<(), String> {
 /// A ground rule instance: the rule's index, its variable values, its body facts.
 type Instance = (usize, Vec<u64>, Vec<Fact>);
 
-/// Every ground instance of `p`'s rules whose body lies in `set`, with its head.
+/// Every ground instance of `p`'s rules whose body lies in `set`, with its head, in an order that
+/// depends on `set`'s contents only (facts by relation, then arguments), so that the supporting
+/// instance [`greatest_model`] keeps, and the witness built from it, are the same on every run.
 fn instances(p: &Program, set: &HashSet<Fact>) -> Vec<(Fact, Instance)> {
+    let mut sorted: Vec<&Fact> = set.iter().collect();
+    sorted.sort_by(|x, y| (x.rel, &x.args).cmp(&(y.rel, &y.args)));
     let mut out = Vec::new();
     for (ri, r) in p.rules.iter().enumerate() {
         let mut partial: Vec<(Vec<Option<u64>>, Vec<Fact>)> = vec![(vec![None; p.vars], Vec::new())];
         for a in &r.body {
             let mut next = Vec::new();
             for (env, body) in &partial {
-                'facts: for f in set.iter().filter(|f| f.rel == a.rel) {
+                'facts: for f in sorted.iter().copied().filter(|f| f.rel == a.rel) {
                     let mut e = env.clone();
                     for j in 0..p.width {
                         match a.args.get(j).copied().unwrap_or(Term::Const(0)) {
