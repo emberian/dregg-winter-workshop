@@ -292,6 +292,9 @@ theorem strata_bounded (P : Program) (edb : List Fact) :
     ∀ r ∈ groundProgram P edb, stratumOf P (predOf P r.head) ≤ maxStratum P :=
   fun _ _ => relStratum_le_max P _
 
+/-- An input relation: no clause has it as its head. EDB facts are facts of input relations. -/
+def Program.isInput (P : Program) (r : Nat) : Bool := P.clauses.all (·.head.rel != r)
+
 /-! ### The perfect model -/
 
 def perfectModel (P : Program) (edb : List Fact) : DB Fact :=
@@ -302,5 +305,50 @@ theorem perfect_unique {P : Program} (hwf : P.wf = true) (hs : P.stratOk = true)
     (M : DB Fact) (hM : Stable (groundProgram P edb) M) : ∀ a, M a = perfectModel P edb a :=
   (evalStrat_perfect (predOf P) (stratumOf P) (groundProgram P edb) (stratOk_ground hwf hs edb)
     (maxStratum P) (strata_bounded P edb)).2 M hM
+
+/-! ### Derived facts of a stable model -/
+
+theorem instRule_head_rel {P : Program} {ie : Nat × List Nat} (h : ie ∈ instances P) :
+    ¬ P.isInput (instRule P ie).head.1 = true := by
+  obtain ⟨i, env⟩ := ie
+  have hc := clauses_getD_mem (mem_instances.mp h).1
+  unfold Program.isInput
+  intro hall
+  have := List.all_eq_true.mp hall _ hc
+  have h2 : (instRule P (i, env)).head.1 = (P.clauses.getD i default).head.rel := rfl
+  rw [h2, bne_self_eq_false] at this
+  cases this
+
+/-- In a stable model of the ground program over an EDB of input facts, a fact of a defined
+relation holds iff some ground instance with that head fires. -/
+theorem stable_derived_iff {P : Program} {edb : List Fact} (hedb : ∀ f ∈ edb, P.isInput f.1 = true)
+    {M : DB Fact} (hM : Stable (groundProgram P edb) M) {f : Fact} (hf : P.isInput f.1 = false) :
+    M f = true ↔ ∃ ie ∈ instances P, (instRule P ie).head = f ∧ fires (instRule P ie) M = true := by
+  constructor
+  · intro h
+    cases (hM f).mp h with
+    | fire r hr hneg hpos =>
+      rcases List.mem_append.mp hr with he | hi
+      · obtain ⟨g, hg, rfl⟩ := List.mem_map.mp he
+        have := hedb g hg
+        simp only at hf
+        rw [hf] at this; cases this
+      · obtain ⟨ie, hie, rfl⟩ := List.mem_map.mp hi
+        refine ⟨ie, hie, rfl, (fires_iff _ _).mpr ⟨fun b hb => (hM b).mpr (hpos b hb), fun b hb => ?_⟩⟩
+        cases hb' : M b
+        · rfl
+        · exact absurd hb' (hneg b hb)
+  · rintro ⟨ie, hie, rfl, hfire⟩
+    obtain ⟨hp, hn⟩ := (fires_iff _ _).mp hfire
+    exact (hM _).mpr (.fire _ (List.mem_append_right _ (List.mem_map.mpr ⟨ie, hie, rfl⟩))
+      (fun b hb h' => by rw [hn b hb] at h'; cases h') (fun b hb => (hM b).mp (hp b hb)))
+
+/-- The same statement for the perfect model of a well-formed, stratified program. -/
+theorem perfect_derived_iff {P : Program} (hwf : P.wf = true) (hs : P.stratOk = true) {edb : List Fact}
+    (hedb : ∀ f ∈ edb, P.isInput f.1 = true) {f : Fact} (hf : P.isInput f.1 = false) :
+    perfectModel P edb f = true ↔
+      ∃ ie ∈ instances P, (instRule P ie).head = f ∧ fires (instRule P ie) (perfectModel P edb) = true :=
+  stable_derived_iff hedb (evalStrat_perfect (predOf P) (stratumOf P) (groundProgram P edb)
+    (stratOk_ground hwf hs edb) (maxStratum P) (strata_bounded P edb)).1 hf
 
 end Dsig.Datalog.Strat

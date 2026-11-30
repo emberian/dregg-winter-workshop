@@ -27,7 +27,8 @@ running product `cj{t}`, `fire`, the support flag `sup`, the head's rank `hrank`
 * `need`: every model fact outside the EDB is the head of an instance with `sup = 1` and
   `hrank = rank`; `sup` implies `fire`, and `lt{s}` puts each positive premise of a supporting
   instance at a strictly smaller, range-checked rank (well-founded support).
-* `h_edb`: the EDB lies in the model; `goal`: the public goal key's bit is `1`.
+* `h_edb`: the EDB lies in the model; `h_edbok`: EDB facts are facts of input relations (no
+  clause defines them); `goal`: the public goal key's bit is `1`.
 
 Closure and well-founded support make the model stable (`Dsig.Datalog.SccStratification.Stable`);
 for a stratified program that is the perfect model. The descriptor does not depend on the strata:
@@ -85,6 +86,11 @@ def psVal (c : StratCircuit) (s r : Nat) : Nat := ((ruleAt c r).map fun ru => if
 def nkVal (c : StratCircuit) (l r : Nat) : Nat := ((ruleAt c r).bind fun ru => ru.neg[l]?.map (keyOf c)).getD 0
 def nsVal (c : StratCircuit) (l r : Nat) : Nat := ((ruleAt c r).map fun ru => if l < ru.neg.length then 1 else 0).getD 0
 def validVal (c : StratCircuit) (k : Nat) : Nat := if k < (herbrand c.prog).length then 1 else 0
+/-- `1` on the facts of input relations (those no clause defines): only they may be EDB facts. -/
+def edbOkVal (c : StratCircuit) (k : Nat) : Nat :=
+  match (herbrand c.prog)[k]? with
+  | some f => if c.prog.isInput f.1 then 1 else 0
+  | none => 0
 
 def gRows (c : StratCircuit) : List Nat := List.range (1 <<< c.logG)
 def hRows (c : StratCircuit) : List Nat := List.range (1 <<< c.logH)
@@ -95,7 +101,8 @@ def hTable (c : StratCircuit) : EmitTable :=
   { name := "h"
     logRows := c.logH
     columns :=
-      [.preprocessedIndex "k", .preprocessedValues "valid" ((hRows c).map (validVal c)), .pubCol "e",
+      [.preprocessedIndex "k", .preprocessedValues "valid" ((hRows c).map (validVal c)),
+       .preprocessedValues "edbok" ((hRows c).map (edbOkVal c)), .pubCol "e",
        .committed "m", .committed "rank", .committed "need", .committed "hc", .committed "hg"] ++
       (List.range c.pslots).map (fun s => .committed (hpCol s)) ++
       (List.range c.nslots).map (fun l => .committed (hnCol l)) }
@@ -137,6 +144,7 @@ def hGates : List EmitPolyGate :=
   [mkBoolGate "bool_m" "h" "m", mkBoolGate "bool_e" "h" "e", mkBoolGate "bool_need" "h" "need",
    gate "h_valid" "h" (.mul [.sub (.const 1) (.col "valid"), .col "m"]),
    gate "h_edb" "h" (.mul [.col "e", .sub (.const 1) (.col "m")]),
+   gate "h_edbok" "h" (.mul [.col "e", .sub (.const 1) (.col "edbok")]),
    gate "h_need" "h" (.sub (.col "need") (.mul [.col "m", .sub (.const 1) (.col "e")]))]
 
 def gGates (c : StratCircuit) : List EmitPolyGate :=
@@ -367,6 +375,7 @@ def buildStratWitness (c : StratCircuit) (edb : List Fact) (goal : Fact) : Excep
   let TG := 1 <<< c.logG
   let RT := 1 <<< c.logRange
   unless (goal :: edb).all (hb.contains ·) do throw "a fact lies outside the Herbrand base (relation, width or domain)"
+  unless edb.all (fun f => c.prog.isInput f.1) do throw "an EDB fact belongs to a relation the program defines"
   let edbKeys := edb.map (keyOf c)
   let (m, rank, sup) := perfectWitness c edbKeys
   let gk := keyOf c goal

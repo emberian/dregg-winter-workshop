@@ -14,7 +14,10 @@ kernel evaluations.
 * `tooth_strat_drop_close`: allow-unless-denied with `blocked(1)` and `request(1)`. Without
   `close`, a model that omits the firing `deny(1)` proves `allow(1)`.
 * `tooth_strat_drop_need`: without `need`, a model with the unsupported fact `deny(0)` proves it.
-* `tooth_strat_drop_lt`: `p(x) :- p(x).` Without the `lt*` bounds, `p(0)` supports itself. -/
+* `tooth_strat_drop_lt`: `p(x) :- p(x).` Without the `lt*` bounds, `p(0)` supports itself.
+* `tooth_strat_drop_edbok`: without `h_edbok`, the public EDB may hold `allow(1)` itself, so the
+  goal holds with no allow rule firing; `perfect_derived_iff`, which policies rest on, needs the
+  gate. -/
 namespace Dsig.Emit.Strat.Teeth
 
 open Dsig.Piop Dsig.Ir Dsig.Datalog.Positive Dsig.Datalog.Strat Dsig.Datalog.SccStratification
@@ -26,6 +29,9 @@ private def col (xs : List Nat) : List Fp61 := xs.map Fp61.ofNat
 
 def dropPull (c : StratCircuit) (nm : String) : CanonicalDescriptor :=
   { compileStratDescriptor c with logupPulls := (compileStratDescriptor c).logupPulls.filter (·.name != nm) }
+
+def dropGate (c : StratCircuit) (nm : String) : CanonicalDescriptor :=
+  { compileStratDescriptor c with polyGates := (compileStratDescriptor c).polyGates.filter (·.name != nm) }
 
 def dropLt (c : StratCircuit) : CanonicalDescriptor :=
   { compileStratDescriptor c with beforeBounds := [rankBound] }
@@ -154,5 +160,35 @@ theorem loop_underivable : perfectModel loopCircuit.prog [] (1, [0]) = false := 
     have := compileStratDescriptor_sound loopCircuit (by decide) (by decide) _ _ h
     rw [loop_public.1, loop_public.2, loop_underivable] at this
     cases this⟩
+
+/-! ### EDB facts of defined relations -/
+
+/-- EDB `blocked(1)`, `request(1)` and `allow(1)` itself; goal `allow(1)`. -/
+def edbAllowPub : FinAssign := ⟨[("h", "e", col [0, 1, 0, 1, 0, 0, 0, 1]), ("goal", "gk", col [7, 0])]⟩
+
+/-- The perfect model over that EDB: `deny(1)` fires, the allow rule does not, `allow(1)` is a fact. -/
+def edbAllowWit : FinAssign :=
+  ⟨[("h", "m", col [0, 1, 0, 1, 0, 1, 0, 1]), ("h", "rank", col [0, 0, 0, 0, 0, 1, 0, 0]),
+    ("h", "need", col [0, 0, 0, 0, 0, 1, 0, 0]), ("h", "hc", col [0, 0, 0, 0, 0, 1, 0, 0]),
+    ("h", "hg", col [0, 0, 0, 0, 0, 0, 0, 1]),
+    ("h", "hp0", col [1, 1, 1, 1, 0, 0, 0, 0]), ("h", "hn0", col [0, 0, 0, 0, 1, 1, 0, 0]),
+    ("g", "fire", col [0, 1, 0, 0]), ("g", "sup", col [0, 1, 0, 0]), ("g", "hrank", col [0, 1, 0, 0]),
+    ("g", "ms", col [0, 1, 0, 0]), ("g", "mb0", col [0, 1, 0, 1]), ("g", "nb0", col [0, 0, 0, 1]),
+    ("g", "sp0", col [0, 1, 0, 0]), ("g", "cj0", col [0, 1, 0, 1]), ("g", "cj1", col [0, 1, 0, 0]),
+    ("rng", "nr", col [7, 1, 0, 0]), ("rng", "nl0", col [1, 0, 0, 0])]⟩
+
+theorem edbAllow_public : edbFacts guardCircuit edbAllowPub.toAssign = [(1, [1]), (2, [1]), (4, [1])] := rfl
+
+/-- `allow(1)` holds with no allow instance firing. -/
+theorem edbAllow_unexplained :
+    perfectModel guardCircuit.prog [(1, [1]), (2, [1]), (4, [1])] (4, [1]) = true ∧
+    ¬ ∃ ie ∈ instances guardCircuit.prog, (instRule guardCircuit.prog ie).head = (4, [1]) ∧
+      fires (instRule guardCircuit.prog ie) (perfectModel guardCircuit.prog [(1, [1]), (2, [1]), (4, [1])]) = true := by
+  decide
+
+#tooth tooth_strat_drop_edbok :
+    checkSatBool (dropGate guardCircuit "h_edbok") edbAllowPub.toAssign edbAllowWit.toAssign = true ∧
+    checkSatBool (compileStratDescriptor guardCircuit) edbAllowPub.toAssign edbAllowWit.toAssign = false :=
+  ⟨by rfl, by rfl⟩
 
 end Dsig.Emit.Strat.Teeth

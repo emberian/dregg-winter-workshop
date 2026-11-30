@@ -257,6 +257,9 @@ pub fn public_columns(p: &Program, edb: &[Fact], goal: &Fact) -> Result<Columns,
     let th = 1usize << p.log_h;
     let mut e = vec![0u64; th];
     for f in edb {
+        if p.clauses.iter().any(|c| c.head.rel == f.rel) {
+            return Err("an EDB fact belongs to a relation the program defines".into());
+        }
         e[*g.key.get(f).ok_or("an EDB fact lies outside the Herbrand base")?] = 1;
     }
     let gk = *g.key.get(goal).ok_or("the goal lies outside the Herbrand base")?;

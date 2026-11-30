@@ -74,7 +74,7 @@ impl Pinned {
             ),
             Pinned::StratGuard => (
                 include_bytes!("../descriptors/strat_guard.dsig.cbor"),
-                "c4952e5c26a0aa5af25dd66ce9bb176940551aebc177d690b93e3c0975345fc4",
+                "a27ddec4de36ae6fed8a4d7a4ff89de6b883c8719e9d9f8f3676d852bc6d3799",
             ),
         }
     }
