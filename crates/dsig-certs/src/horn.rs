@@ -74,8 +74,10 @@ impl CfgCertificate {
         Self::new(c, 0).expect("bracket grammar layout")
     }
 
-    /// A circuit `cfgCircuit G` with relations `tok/3`, `pos/1`, `n0/2`, … (`cfgNames G`).
-    pub fn new(c: DatalogCircuit, start: u64) -> Result<Self, String> {
+    /// A circuit `cfgCircuit G` with relations `tok/3`, `pos/1`, `n0/2`, … (`cfgNames G`). Not
+    /// public: the layout does not identify `cfgProgram G` (a weakened grammar program has the same
+    /// relations); the pins do, so only pinned circuits are offered.
+    pub(crate) fn new(c: DatalogCircuit, start: u64) -> Result<Self, String> {
         let start = format!("n{start}");
         let ok = relation_is(&c, 0, "tok", 3)
             && relation_is(&c, 1, "pos", 1)
@@ -144,7 +146,9 @@ impl CtlCertificate {
 
     /// A circuit `ctlCircuit φ` with relations `lab/2`, `nlab/2`, `edge/4`, `deg/2`, `s0/1`, `c0/2`,
     /// … (`ctlNames φ`), whose descriptor is the rank-bounded one. Refuses a rank-free descriptor.
-    pub fn new(c: DatalogCircuit) -> Result<Self, String> {
+    /// Not public: a weakened CTL program (`ctl_ax_lowered_as_ex_accepts_false_ax`) has the same
+    /// layout; only the pins identify `ctlProgram φ`.
+    pub(crate) fn new(c: DatalogCircuit) -> Result<Self, String> {
         kripke_layout(&c)?;
         if !rank_bounded(&c) {
             return Err("a CTL (least-fixpoint) certificate needs the rank-bounded descriptor".into());
@@ -180,6 +184,10 @@ fn kripke_statement(c: &DatalogCircuit, m: &Kripke, subformula: usize, world: u6
     let props = m.label.first().map_or(0, Vec::len);
     if m.label.iter().any(|l| l.len() != props) {
         return Err("every world labels the same propositions".into());
+    }
+    let n = m.succs.len() as u64;
+    if world >= n || m.succs.iter().flatten().any(|&u| u >= n) {
+        return Err("a world or successor id is not a world of the structure".into());
     }
     let p = c.program();
     let mut edb = Vec::new();
@@ -563,7 +571,8 @@ impl ParityCertificate {
     /// bounds do not identify `parityProgram d`; the pins do.
     pub(crate) fn new(c: DatalogCircuit, d: usize) -> Result<Self, String> {
         let names = [("pos", 3), ("move", 4), ("deg", 2), ("lt", 2), ("num", 1), ("eve_wins", 1), ("win", d + 1)];
-        let ok = names.iter().enumerate().all(|(i, (n, a))| relation_is(&c, i, n, *a))
+        let ok = c.program().relations.len() == 8 + 2 * d
+            && names.iter().enumerate().all(|(i, (n, a))| relation_is(&c, i, n, *a))
             && (0..=2 * d).all(|p| relation_is(&c, 7 + p, &format!("c{p}"), d + 2));
         if !ok {
             return Err("not a parityCircuit relation layout".into());
@@ -586,6 +595,13 @@ impl ParityCertificate {
         }
         if g.prio.iter().any(|&p| p > 2 * self.d as u64) {
             return Err(format!("priorities above {} have no rules in this circuit", 2 * self.d));
+        }
+        if v0 >= n as u64 || g.succs.iter().flatten().any(|&u| u >= n as u64) {
+            return Err("a position or successor id is not a position of the game".into());
+        }
+        let rows = 1u64 << self.c.program().log_rows;
+        if n_ranks.saturating_mul(n_ranks.saturating_add(1)) / 2 > rows {
+            return Err(format!("a comparison table up to {n_ranks} has more rows than the circuit"));
         }
         let p = self.c.program();
         let mut edb = Vec::new();
@@ -659,8 +675,9 @@ impl EgraphCertificate {
         Self::new(c).expect("egraph layout")
     }
 
-    /// A circuit `eqCircuit R` with relations `leaf/2`, `node/4`, `eq/2` (`eqNames`).
-    pub fn new(c: DatalogCircuit) -> Result<Self, String> {
+    /// A circuit `eqCircuit R` with relations `leaf/2`, `node/4`, `eq/2` (`eqNames`). Not public:
+    /// a weakened rewrite program has the same layout; only the pins identify `eqProgram R`.
+    pub(crate) fn new(c: DatalogCircuit) -> Result<Self, String> {
         let ok = relation_is(&c, 0, "leaf", 2) && relation_is(&c, 1, "node", 4) && relation_is(&c, 2, "eq", 2);
         if !ok {
             return Err("not an eqCircuit relation layout".into());
