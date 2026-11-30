@@ -20,7 +20,9 @@ open Dsig.Compiler.RegionDescriptor
       read F Q CELL            -- one per cell a call reads
       write F Q CELL WORD      -- one per cell a call writes, with the index of the output word
 
-  in program order. -/
+  in program order.
+* `panzk-passkey-emit check (gates | schedule) CDJLEN PREFIXLEN FILE`: re-emit and compare with
+  `FILE` byte for byte (exit 1 on a difference), for the committed artifacts. -/
 
 def bitStr (b : Bool) : String := if b then "1" else "0"
 
@@ -64,6 +66,16 @@ def main (args : List String) : IO UInt32 := do
       | "gates" => IO.print sh.gateTable; return 0
       | "schedule" => IO.print sh.schedule; return 0
       | _ => IO.eprintln s!"unknown mode {mode}"; return 2
+  | ["check", mode, a, b, path] =>
+    match parseShape a b with
+    | none => IO.eprintln "CDJLEN and PREFIXLEN must be natural numbers with PREFIXLEN < CDJLEN"; return 2
+    | some sh =>
+      let text ← match mode with
+        | "gates" => pure sh.gateTable
+        | "schedule" => pure sh.schedule
+        | _ => IO.eprintln s!"unknown mode {mode}"; return 2
+      if (← IO.FS.readFile path) == text then IO.println s!"OK {path}"; return 0
+      else IO.eprintln s!"DIFFERS {path}"; return 1
   | _ =>
-    IO.eprintln "usage: panzk-passkey-emit (gates | schedule) CDJLEN PREFIXLEN"
+    IO.eprintln "usage: panzk-passkey-emit (gates | schedule) CDJLEN PREFIXLEN | panzk-passkey-emit check (gates | schedule) CDJLEN PREFIXLEN FILE"
     return 2

@@ -143,6 +143,11 @@ impl DfaCo {
         PiopVerifier { map: &self.map, public }
     }
 
+    /// Table position of bit `j` of symbol `r`.
+    pub fn symbol_bit(&self, layout: &Layout, r: usize, j: usize) -> Result<usize, String> {
+        self.map.position(layout, "step", "sym", j, r).map_err(|e| format!("{e:?}"))
+    }
+
     /// Tie symbol `r` to the byte whose bit `j` is at `byte_bit(r, j)` for `r < len`, and to `0`
     /// for `r >= len`.
     pub fn wiring(&self, layout: &Layout, w: &mut Wiring, len: usize, byte_bit: impl Fn(usize, usize) -> usize) -> Result<(), String> {
