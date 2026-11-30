@@ -59,7 +59,7 @@ use std::fmt::Write as _;
 use dsig_field::rng::XofRng;
 use dsig_field::{Fp, Transcript};
 
-use crate::open_hypergraph::loader::{LoadError, array, hypergraph_of, pinned_cbor, uint};
+use crate::open_hypergraph::loader::{LoadError, array, digested_cbor, hypergraph_of, pinned_cbor, uint};
 use crate::open_hypergraph::{HgError, Op, OpenHypergraph, Sort, WireId};
 use crate::optic_shout::{
     OpticShoutError, OpticShoutProof, prove_optic_with_shout, verify_optic_with_shout,
@@ -2325,54 +2325,108 @@ pub fn pinned_region_circuits() -> &'static [PinnedRegionCircuit] {
     })
 }
 
-/// An entry of the pinned bundle by its key and widths, decoded on first use.
-struct IndexedEntry {
-    key: String,
-    input_bits: Vec<u32>,
-    entry: std::sync::OnceLock<Result<PinnedRegionCircuit, LoadError>>,
+/// The index of [`WELD_CIRCUITS_CBOR`] (`Dsig.Hypergraph.Weld.encodeWeldIndex`): one entry per
+/// bundle entry, `[digest of key, input_bits, digest of entry, offset, length]`, so a lookup
+/// hashes and decodes only its own entry (Lean `weldIndex_slices`: the offsets and lengths cut
+/// out exactly the entries' encodings).
+pub const WELD_INDEX_CBOR: &[u8] = include_bytes!("../descriptors/weld_index.dsig.cbor");
+/// TurboSHAKE256 pin of [`WELD_INDEX_CBOR`].
+pub const WELD_INDEX_PIN: &str = "837214b665e051c6402f36d3585922d92ab73834e7138687de573d94b4765664";
+
+/// One entry of a weld index. A digest is `TurboSHAKE256(bytes, 0x21, 32)`, of the key's UTF-8
+/// text and of the entry's bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WeldIndexEntry {
+    pub key_digest: [u8; 32],
+    pub input_bits: Vec<u32>,
+    pub entry_digest: [u8; 32],
+    pub offset: usize,
+    pub len: usize,
 }
 
-/// The pinned bundle, its pin and canonical form checked once.
-fn weld_bundle() -> &'static [dsig_field::dcbor::Cbor] {
-    static ITEM: std::sync::OnceLock<dsig_field::dcbor::Cbor> = std::sync::OnceLock::new();
-    let item = ITEM.get_or_init(|| pinned_cbor(WELD_CIRCUITS_CBOR, WELD_CIRCUITS_PIN).expect("the pinned weld bundle loads"));
-    array(item).expect("the pinned weld bundle is an array")
+fn digest(bytes: &[u8]) -> [u8; 32] {
+    let mut h = [0u8; 32];
+    dsig_field::keccak::turboshake256(bytes, 0x21, &mut h);
+    h
 }
 
-/// The entries of [`weld_bundle`] by key and widths, in bundle order; an entry's circuit is
-/// decoded, with the checks of [`load_pinned_region_circuits`], when it is first looked up, so
-/// a lookup does not pay for the other entries.
-fn weld_index() -> &'static [IndexedEntry] {
-    static INDEX: std::sync::OnceLock<Vec<IndexedEntry>> = std::sync::OnceLock::new();
-    INDEX.get_or_init(|| {
-        weld_bundle()
-            .iter()
-            .map(|e| {
-                let fields = array(e)?;
-                let (Some(key), Some(bits)) = (fields.get(1), fields.get(2)) else {
-                    return Err(LoadError::Shape);
-                };
-                Ok(IndexedEntry {
-                    key: cbor_text(key)?,
-                    input_bits: array(bits)?.iter().map(cbor_u32).collect::<Result<_, _>>()?,
-                    entry: std::sync::OnceLock::new(),
-                })
+fn cbor_digest(c: &dsig_field::dcbor::Cbor) -> Result<[u8; 32], LoadError> {
+    match c {
+        dsig_field::dcbor::Cbor::Bytes(b) => b.as_slice().try_into().map_err(|_| LoadError::Shape),
+        _ => Err(LoadError::Shape),
+    }
+}
+
+/// Load a pinned weld index.
+pub fn load_weld_index(bytes: &[u8], pin_hex: &str) -> Result<Vec<WeldIndexEntry>, LoadError> {
+    let item = pinned_cbor(bytes, pin_hex)?;
+    array(&item)?
+        .iter()
+        .map(|e| {
+            let [key, bits, entry, offset, len] = array(e)? else {
+                return Err(LoadError::Shape);
+            };
+            let size = |c| uint(c).and_then(|n| usize::try_from(n).map_err(|_| LoadError::Shape));
+            Ok(WeldIndexEntry {
+                key_digest: cbor_digest(key)?,
+                input_bits: array(bits)?.iter().map(cbor_u32).collect::<Result<_, _>>()?,
+                entry_digest: cbor_digest(entry)?,
+                offset: size(offset)?,
+                len: size(len)?,
             })
-            .collect::<Result<_, LoadError>>()
-            .expect("the pinned weld bundle is indexed")
+        })
+        .collect()
+}
+
+/// The position in `index` of the entry for `key` at `input_bits`.
+fn index_position(index: &[WeldIndexEntry], key: &str, input_bits: &[u32]) -> Result<usize, LoadError> {
+    let d = digest(key.as_bytes());
+    index.iter().position(|e| e.key_digest == d && e.input_bits == input_bits).ok_or(LoadError::Unpinned)
+}
+
+/// The entry `e` of `bundle`: its bytes checked against its digest, decoded canonically and
+/// shape-checked as by [`load_pinned_region_circuits`]. Its key and widths must be the ones it
+/// was looked up by.
+fn indexed_entry(bundle: &[u8], e: &WeldIndexEntry, key: &str) -> Result<PinnedRegionCircuit, LoadError> {
+    let bytes = e.offset.checked_add(e.len).and_then(|end| bundle.get(e.offset..end)).ok_or(LoadError::Shape)?;
+    let p = weld_entry(&digested_cbor(bytes, &e.entry_digest)?)?;
+    if p.key != key || p.circuit.input_bits != e.input_bits {
+        return Err(LoadError::Shape);
+    }
+    Ok(p)
+}
+
+/// The entry of `bundle` that `index` lists for `key` at `input_bits`, checked as by
+/// [`pinned_region`]; an unlisted key or width is refused.
+pub fn indexed_region(
+    bundle: &[u8],
+    index: &[WeldIndexEntry],
+    key: &str,
+    input_bits: &[u32],
+) -> Result<PinnedRegionCircuit, LoadError> {
+    indexed_entry(bundle, &index[index_position(index, key, input_bits)?], key)
+}
+
+/// The pinned index, and each entry once it has been looked up.
+fn weld_index() -> &'static (Vec<WeldIndexEntry>, Vec<std::sync::OnceLock<Result<PinnedRegionCircuit, LoadError>>>) {
+    static INDEX: std::sync::OnceLock<(Vec<WeldIndexEntry>, Vec<std::sync::OnceLock<Result<PinnedRegionCircuit, LoadError>>>)> =
+        std::sync::OnceLock::new();
+    INDEX.get_or_init(|| {
+        let ix = load_weld_index(WELD_INDEX_CBOR, WELD_INDEX_PIN).expect("the pinned weld index loads");
+        let cells = ix.iter().map(|_| std::sync::OnceLock::new()).collect();
+        (ix, cells)
     })
 }
 
-/// The pinned entry of `region` at the widths of `spec`; an unpinned region is refused.
+/// The pinned entry of `region` at the widths of `spec`; an unpinned region is refused. Only the
+/// index and this entry are hashed and decoded: the entry's bytes are checked against the digest
+/// the pinned index gives for it.
 pub fn pinned_region(region: &Region, spec: &ProofSpec) -> Result<&'static PinnedRegionCircuit, LoadError> {
     let key = region_lean_term(region);
-    let (i, ix) = weld_index()
-        .iter()
-        .enumerate()
-        .find(|(_, e)| e.key == key && e.input_bits == spec.input_bits)
-        .ok_or(LoadError::Unpinned)?;
-    match ix.entry.get_or_init(|| weld_entry(&weld_bundle()[i])) {
-        Ok(p) if p.key == ix.key && p.circuit.input_bits == ix.input_bits => Ok(p),
+    let (ix, cells) = weld_index();
+    let i = index_position(ix, &key, &spec.input_bits)?;
+    match cells[i].get_or_init(|| indexed_entry(WELD_CIRCUITS_CBOR, &ix[i], &key)) {
+        Ok(p) if p.key == key => Ok(p),
         Ok(_) => Err(LoadError::Shape),
         Err(e) => Err(e.clone()),
     }
@@ -2493,7 +2547,7 @@ pub fn pinned_regions() -> Result<Vec<(String, Region, ProofSpec)>, WeldError> {
 /// inverse of `region_lean_term`, which renders the result back to the same text. A `Box`
 /// netlist's payloads are laid out in edge order, so an op's `at` must be its payload's offset
 /// in that layout; the netlist must pass `validate`.
-fn region_of_lean_term(src: &str) -> Result<Region, WeldError> {
+pub fn region_of_lean_term(src: &str) -> Result<Region, WeldError> {
     struct P<'a> {
         s: &'a str,
     }

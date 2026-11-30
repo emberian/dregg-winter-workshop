@@ -101,10 +101,14 @@ fn parse_pin(hex: &str) -> Result<[u8; 32], LoadError> {
 
 /// Pin check, then canonical decode.
 pub(crate) fn pinned_cbor(bytes: &[u8], pin_hex: &str) -> Result<Cbor, LoadError> {
-    let want = parse_pin(pin_hex)?;
+    digested_cbor(bytes, &parse_pin(pin_hex)?)
+}
+
+/// [`pinned_cbor`] against a digest given as bytes.
+pub(crate) fn digested_cbor(bytes: &[u8], want: &[u8; 32]) -> Result<Cbor, LoadError> {
     let mut got = [0u8; 32];
     turboshake256(bytes, 0x21, &mut got);
-    if got.iter().zip(&want).fold(0u8, |acc, (a, b)| acc | (a ^ b)) != 0 {
+    if got.iter().zip(want).fold(0u8, |acc, (a, b)| acc | (a ^ b)) != 0 {
         return Err(LoadError::Pin);
     }
     if bytes.len() > MAX_BYTES {
