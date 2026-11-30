@@ -27,8 +27,9 @@ set_option autoImplicit false
 open CommRingOps RoundPoly
 open Qsag.ZkHem (vadd)
 
-/-- **Hiding at the Johnson-radius budget.** For a table of `2^logCells` cells, `Q` the certified
-    rate-1/2 Stage-0 query count and `s` its folds, any `Q 2^s` opened base points and
+/-- **Hiding at the Johnson-radius budget.** For a table of `2^logCells` cells, `Q` the
+    rate-1/2 Stage-0 query count of `RateHalfJohnson.table` (certified for `16 ≤ logCells ≤ 28` by
+    `table_certified`, and `0` elsewhere) and `s` its folds, any `Q 2^s` opened base points and
     `maskPoints 2^s` exposed points with duplicate-free blinding points are perfectly simulated by
     a uniform blinder with exactly `blindCells s Q` coefficients. -/
 theorem rateHalfJohnson_view_simulated (logCells : Nat) (qs : List Goldilocks)
