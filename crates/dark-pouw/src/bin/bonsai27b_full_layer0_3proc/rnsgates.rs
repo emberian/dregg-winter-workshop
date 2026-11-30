@@ -717,9 +717,10 @@ mod tests {
             let w = run(&tag, Cfg { tamper: Some((class, who)), ..weak }, &xs, vb, s);
             let outside = |o: &Outcome, x: i128| ((o.out() << s) - x).abs() >= 1 << (s + 1);
             assert!(w.iter().all(|o| matches!(o, Outcome::Out(_))), "{class} by {who}: the weakened checker did not accept: {w:?}");
-            // The deviation fires on the first input only.
-            assert_eq!(outside(&w[0], xs[0]), moves, "{class} by {who}: {w:?}");
-            assert!(!outside(&w[1], xs[1]));
+            // The harness re-arms the deviation for every input, so it fires on each.
+            for (o, &x) in w.iter().zip(&xs) {
+                assert_eq!(outside(o, x), moves, "{class} by {who}: {w:?}");
+            }
         }
     }
 
