@@ -222,10 +222,11 @@ pub fn pack_final<R: LabRing>(z: &[i64]) -> Option<Vec<u8>> {
 pub fn unpack_final<R: LabRing>(bytes: &[u8], elems: usize) -> Result<Vec<i64>, LabradorError> {
     let (&width, body) = bytes.split_first().ok_or(LabradorError::Shape)?;
     let width = width as u32;
-    if !(2..=final_bits::<R>()).contains(&width) {
+    if !(2..=final_bits::<R>().min(40)).contains(&width) {
         return Err(LabradorError::Shape);
     }
-    let z = unpack_signed_flat(body, width, elems * R::DEG).ok_or(LabradorError::Shape)?;
+    let count = elems.checked_mul(R::DEG).ok_or(LabradorError::Shape)?;
+    let z = unpack_signed_flat(body, width, count).ok_or(LabradorError::Shape)?;
     let max_abs = z.iter().map(|v| v.unsigned_abs()).max().unwrap_or(0);
     if max_abs > R::FINAL_MAX_ABS as u64 {
         return Err(LabradorError::NormBound);
@@ -430,12 +431,18 @@ pub fn prove<R: LabRing>(crs: &Crs<R>, tr: &mut Transcript, committed: Committed
     unreachable!("the schedule is never empty")
 }
 
+/// Verify `proof` after [`absorb_commit`] on the same transcript, and after the caller has bound
+/// everything the lanes and right-hand sides are computed from: neither is absorbed here, and the
+/// initial block commitments are bound only by [`absorb_commit`].
 pub fn verify<R: LabRing>(crs: &Crs<R>, tr: &mut Transcript, mut lanes: Vec<Vec<R>>, mut rhs: Vec<R>, proof: &Proof<R>) -> Result<(), LabradorError> {
     if lanes.len() != R::LANES || rhs.len() != R::LANES {
         return Err(LabradorError::Shape);
     }
     let n0 = lanes[0].len();
-    if lanes.iter().any(|l| l.len() != n0) || proof.initial_blocks.len() != R::ARITY {
+    if lanes.iter().any(|l| l.len() != n0)
+        || proof.initial_blocks.len() != R::ARITY
+        || proof.initial_blocks.iter().any(|c| c.len() != R::RANK)
+    {
         return Err(LabradorError::Shape);
     }
     let sched = schedule::<R>(n0);
@@ -564,6 +571,18 @@ mod tests {
         let mut bad = proof.clone();
         bad.final_witness = pack_final::<Ring71>(&z).unwrap();
         assert!(matches!(check(&crs, &lanes, &rhs, &bad), Err(LabradorError::LinearLane | LabradorError::AjtaiCommitment | LabradorError::Shape)));
+    }
+
+    /// A proof whose initial block commitment is one element short is refused, not indexed past
+    /// its end: `verify` checks every commitment's length itself.
+    #[test]
+    fn a_short_initial_commitment_is_a_shape_error() {
+        let (crs, lanes, rhs, proof) = run(400, 9);
+        let mut bad = proof.clone();
+        bad.initial_blocks[0].pop();
+        let mut tr = Transcript::new(b"lab71-test");
+        assert_eq!(verify(&crs, &mut tr, lanes.clone(), rhs.clone(), &bad), Err(LabradorError::Shape));
+        assert_eq!(check(&crs, &lanes, &rhs, &bad), Err(LabradorError::Shape));
     }
 
     #[test]

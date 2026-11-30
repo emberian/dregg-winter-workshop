@@ -10,7 +10,7 @@ power-basis coefficients, `K m71` with `m71 = Phi_71 = X^70 + X^69 + ... + 1`
 * `chal n w`: the coefficient vectors of length `n` with exactly `w` entries in `{±1, ±2}` and the
   rest zero, the set `sample_challenge71` draws from uniformly.
 * `chal_length`: it has `chalCount n w` elements, computed by the recurrence
-  `c(n + 1, w + 1) = c(n, w + 1) + 4 c(n, w)` (so `C(n, w) 4^w`).
+  `c(n + 1, w + 1) = c(n, w + 1) + 4 c(n, w)`; `chalCount_eq` proves that is `C(n, w) 4^w`.
 * `chalSet_nodup`: as ring elements (`chalR`) they are pairwise distinct, because their
   coefficients lie in `[-2, 2]`, far below `p61`.
 -/
@@ -71,6 +71,24 @@ theorem chalCount_succ (n w : Nat) :
       rw [List.getD_eq_getElem?_getD, List.getElem?_eq_none (by rw [chalRow_length]; omega)]; rfl
     rw [h1, h2]
     split <;> simp_all
+
+/-- Binomial coefficients by Pascal's rule. -/
+def binom : Nat → Nat → Nat
+  | _, 0 => 1
+  | 0, _ + 1 => 0
+  | n + 1, w + 1 => binom n w + binom n (w + 1)
+
+/-- The closed form: `chalCount n w = C(n, w) 4^w`. -/
+theorem chalCount_eq : ∀ n w, chalCount n w = binom n w * 4 ^ w
+  | 0, 0 => rfl
+  | 0, w + 1 => by rw [chalCount_zero_left]; simp [binom]
+  | n + 1, 0 => by rw [chalCount_succ, chalCount_eq n 0]; simp [binom]
+  | n + 1, w + 1 => by
+    simp only [chalCount_succ, Nat.add_one_ne_zero, ↓reduceIte, Nat.add_sub_cancel]
+    rw [chalCount_eq n (w + 1), chalCount_eq n w, binom, Nat.pow_succ, Nat.add_mul]
+    have h : 4 * (binom n w * 4 ^ w) = binom n w * (4 ^ w * 4) := by
+      rw [Nat.mul_comm 4, Nat.mul_assoc]
+    rw [h, Nat.add_comm]
 
 theorem chal_length : ∀ n w, (chal n w).length = chalCount n w
   | 0, 0 => rfl

@@ -329,7 +329,7 @@ pub fn dot71(a: &[Ring71Ntt], b: &[Ring71Ntt]) -> Ring71Coeff {
         for s in 0..NTT71_LEN {
             acc[s] += x.0[s].value() as u128 * y.0[s].value() as u128;
         }
-        // Each product is below `p^2 < 2^122`; fold before 64 of them can overflow `u128`.
+        // Each product is below `p^2 < 2^122`; folding every 32 keeps the sum below `2^127`.
         if k % 32 == 31 {
             out.add_assign(&Ring71Acc(acc.map(Fp::from_u128)));
             acc = [0u128; NTT71_LEN];
