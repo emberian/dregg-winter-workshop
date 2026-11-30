@@ -71,6 +71,34 @@ fn row(tag: &str, s: &Schedule) {
     );
 }
 
+/// The smallest proof-size bound over fold plans (up to 6 rounds, folds 2..=7) at the initial
+/// domain `2^(num_vars + 1)`, the domain `cheapest_proven` uses, so the prover's codeword does
+/// not grow.
+fn best_at_shipped_domain(n: usize, regime: Regime, target: f64) -> Option<Schedule> {
+    fn go(cfg: Config, d0: usize, cur: &mut Vec<usize>, best: &mut Option<Schedule>) {
+        let used: usize = cur.iter().sum();
+        if !cur.is_empty() {
+            if let Ok(s) = Schedule::from_plan(cfg, d0, cur.clone()) {
+                if best.as_ref().is_none_or(|b| s.proof_bytes_max < b.proof_bytes_max) {
+                    *best = Some(s);
+                }
+            }
+        }
+        if cur.len() >= 6 || used + 2 > cfg.num_vars {
+            return;
+        }
+        for kv in 2..=7 {
+            cur.push(kv);
+            go(cfg, d0, cur, best);
+            cur.pop();
+        }
+    }
+    let cfg = Config { num_vars: n, fold: DEFAULT_FOLD, regime, target_bits: target, zk: true };
+    let mut best = None;
+    go(cfg, n + 1, &mut Vec::new(), &mut best);
+    best
+}
+
 fn main() {
     let sizes: Vec<usize> = std::env::args().skip(1).filter_map(|a| a.parse().ok()).collect();
     let sizes = if sizes.is_empty() { vec![20, 22, 25] } else { sizes };
@@ -85,6 +113,13 @@ fn main() {
                     Ok(s) => row(&label, &s),
                     Err(e) => println!("{label:<44} {e:?}"),
                 }
+            }
+        }
+        for regime in [Regime::UniqueDecoding, Regime::JohnsonLinear] {
+            let label = format!("{} best at shipped domain, QROM128", if regime == Regime::UniqueDecoding { "UD" } else { "JohnsonLinear" });
+            match best_at_shipped_domain(n, regime, 128.0) {
+                Some(s) => row(&label, &s),
+                None => println!("{label:<44} infeasible"),
             }
         }
         let fixed = Schedule::new(Config { num_vars: n, fold: DEFAULT_FOLD, regime: Regime::JohnsonLinear, target_bits: 128.0, zk: true });
