@@ -186,15 +186,18 @@ def compileFarkasDescriptor (logRows vars logRange : Nat) : CanonicalDescriptor 
 
 /-! ## `lp_bound`: a lower bound on a linear objective over a committed right-hand side
 
-`compileLpBoundDescriptor logRows vars logRange` proves `L < c · x` for every rational `x` with
+`compileLpBoundDescriptor logRows vars logRange` proves `L ≤ c · x` for every rational `x` with
 `A x ≤ b`, where the constraint matrix `A` (`2^logRows` rows over `vars` variables), the
 objective `c` and the claimed bound `L` are public and the right-hand side `b` is committed.
-The certificate is a Farkas combination of `{A x ≤ b, c · x ≤ L}`: committed multipliers `y ≥ 0`
-for the rows and `y0 ≥ 1` for the objective row, with `yᵀA + y0 c = 0` and `yᵀb + y0 L < 0`.
-Padding rows are `0 ≤ b` with `y = 0`.
+The certificate is a scaled dual solution: committed multipliers `y ≥ 0` for the rows and
+`y0 ≥ 1` for the objective, with `yᵀA + y0 c = 0` and `yᵀb + y0 L ≤ 0`, so that `-(y / y0)` is a
+dual feasible point of value at least `L`. An optimal dual point certifies the optimum itself.
+`y0 ≥ 1` is necessary: with `y0 = 0` the multipliers `y = 0` pass for every claim
+(`LpBoundSound.lpBound_rejects_zero_objective_multiplier`). The proof does not show that
+`A x ≤ b` has a solution. Padding rows are `0 ≤ b` with `y = 0`.
 
 Use: in a dispatch problem the network (`A`) and the cost (`c`) are public, the loads and limits
-(`b`) are private, and the claim is that every dispatch meeting them costs more than `L`.
+(`b`) are private, and the claim is that every dispatch meeting them costs at least `L`.
 
 Layout:
 * table `row` (`2^logRows` rows): public `a{j}`, committed `b`, `y`, and the running sums
@@ -209,7 +212,8 @@ Layout:
   `Σ_i y_i a_j[i] + y0 c_j = 0` for every `j` and `Σ_i y_i b[i] + y0 L = fb` in the field.
 
 Checks: `y_range` (`0 ≤ y < 2^logRange`), `y0_range` (`1 ≤ y0 ≤ 2^logRange`, row `0` of `bnd`),
-windows `[-half, half)` on `a{j}`, `b`, `c{j}`, `claim`, and `fb_negative`.
+windows `[-half, half)` on `a{j}`, `b`, `c{j}`, `claim`, and `fb_nonpositive` (`fb ≤ 0` read as
+`-fb < 2^logRange`).
 
 Side conditions as for `farkas`: `1 ≤ vars ≤ 62`, `logRows + 2 · logRange ≤ 60`. -/
 def compileLpBoundDescriptor (logRows vars logRange : Nat) : CanonicalDescriptor :=
@@ -262,7 +266,7 @@ def compileLpBoundDescriptor (logRows vars logRange : Nat) : CanonicalDescriptor
     beforeBounds :=
       [rangeBound "y_range" "row" (.const 1) (.const 0) (.add [.col "y", .const 1]) "m_y",
        windowBound "b_range" "row" "b" half "m_b",
-       rangeBound "fb_negative" "bnd" (.col "pop") (.col "fb") (.const 0) "m_fb",
+       rangeBound "fb_nonpositive" "bnd" (.col "pop") (.col "fb") (.const 1) "m_fb",
        rangeBound "y0_range" "bnd" (.col "push") (.const 0) (.col "y0") "m_y0",
        windowBound "claim_range" "bnd" "claim" half "m_claim"] ++
       js.map (fun j => windowBound s!"a{j}_range" "row" s!"a{j}" half s!"m_a{j}") ++
@@ -416,7 +420,7 @@ def lpBoundAssign (logRows vars logRange : Nat) (a : List (List Int)) (b c : Lis
    js.map (fun j => ("bnd", s!"o{j}", [intFp (y0 * cv j), intFp 0])) ++
    [("rng", "m_y", countsOf R (is.map yv)),
     ("rng", "m_b", countsOf R (is.map fun i => bv i + half)),
-    ("rng", "m_fb", countsOf R [-(preB T) - 1]),
+    ("rng", "m_fb", countsOf R [-(preB T)]),
     ("rng", "m_y0", countsOf R [y0 - 1]),
     ("rng", "m_claim", countsOf R [L + half, half])] ++
    js.map (fun j => ("rng", s!"m_a{j}", countsOf R (is.map fun i => av i j + half))) ++
@@ -433,20 +437,24 @@ def lpBoundSmallSat (a : List (List Int)) (b c : List Int) (L : Int) (y : List I
 def lpBoundGuardA : List (List Int) := [[-1, 0], [0, -1]]
 def lpBoundGuardB : List Int := [-1, -2]
 
--- `y = (1, 1)`, `y0 = 1`: `yᵀA + c = 0` and `yᵀb + 2 = -1 < 0`.
+-- `y = (1, 1)`, `y0 = 1`: `yᵀA + c = 0` and `yᵀb + 3 = 0`, the optimum itself.
+#guard lpBoundSmallSat lpBoundGuardA lpBoundGuardB [1, 1] 3 [1, 1] 1
+-- A lower claim, and the certificate scaled by two.
 #guard lpBoundSmallSat lpBoundGuardA lpBoundGuardB [1, 1] 2 [1, 1] 1
--- The same certificate scaled by two.
-#guard lpBoundSmallSat lpBoundGuardA lpBoundGuardB [1, 1] 2 [2, 2] 2
--- A claim equal to the optimum: `yᵀb + 3 = 0` is not negative.
-#guard !lpBoundSmallSat lpBoundGuardA lpBoundGuardB [1, 1] 3 [1, 1] 1
--- A claim above the optimum, with any multipliers that cancel the objective.
+#guard lpBoundSmallSat lpBoundGuardA lpBoundGuardB [1, 1] 3 [2, 2] 2
+-- A claim above the optimum: `yᵀb + 4 = 1 > 0`.
 #guard !lpBoundSmallSat lpBoundGuardA lpBoundGuardB [1, 1] 4 [1, 1] 1
 -- One row multiplier with its sign flipped: the coefficients no longer cancel.
-#guard !lpBoundSmallSat lpBoundGuardA lpBoundGuardB [1, 1] 2 [-1, 1] 1
--- Flipping the sign of the objective multiplier as well makes them cancel, but `y0 ≥ 1` fails.
-#guard !lpBoundSmallSat lpBoundGuardA lpBoundGuardB [1, 1] (-4) [-1, -1] (-1)
--- A different committed right-hand side: with `b = (-1, -1)` the minimum is `2`, so the claim `2`
--- needs `yᵀb + 2 < 0` and the honest multipliers give `0`.
-#guard !lpBoundSmallSat lpBoundGuardA [-1, -1] [1, 1] 2 [1, 1] 1
+#guard !lpBoundSmallSat lpBoundGuardA lpBoundGuardB [1, 1] 3 [-1, 1] 1
+-- Every multiplier negated cancels too, but `y ≥ 0` and `y0 ≥ 1` fail.
+#guard !lpBoundSmallSat lpBoundGuardA lpBoundGuardB [1, 1] (-3) [-1, -1] (-1)
+-- No multipliers at all: `y = 0`, `y0 = 0` satisfies every other check for any claim.
+#guard !lpBoundSmallSat lpBoundGuardA lpBoundGuardB [1, 1] 100 [0, 0] 0
+-- A different committed right-hand side: with `b = (-1, -1)` the minimum is `2`, so the claim `3`
+-- needs `yᵀb + 3 ≤ 0` and the honest multipliers give `1`.
+#guard !lpBoundSmallSat lpBoundGuardA [-1, -1] [1, 1] 3 [1, 1] 1
+-- Against that `b`, the claim `2` with the same multipliers passes: the proof is about the
+-- committed `b`, whatever it is.
+#guard lpBoundSmallSat lpBoundGuardA [-1, -1] [1, 1] 2 [1, 1] 1
 
 end Dsig.Emit.Certs

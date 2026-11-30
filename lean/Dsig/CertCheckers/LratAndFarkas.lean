@@ -481,27 +481,26 @@ theorem FarkasCombination.infeasible {rows : List Inequality} {y : Nat → Int}
 
 /-! ## Lower bounds on a linear objective
 
-`LpBoundCertificate rows obj claim y y0` is a Farkas combination of the system
-`rows ∪ {obj · x ≤ claim}` in which the objective row has multiplier `y0 > 0`. It shows that
-`claim < obj · x` at every rational solution of `rows` (`lower_bound_rat`).
+`LpBoundCertificate rows obj claim y y0` weighs the rows by `y ≥ 0` and the objective by
+`y0 > 0` so that `Σ_i y i · rows[i] + y0 · obj = 0` and `Σ_i y i · bound i + y0 · claim ≤ 0`.
+Then `-(y / y0)` is a feasible point of the dual of `min obj · x` over `rows`, its value is at
+least `claim`, and weak duality gives `claim ≤ obj · x` at every rational solution of `rows`
+(`lower_bound_rat`). The claim may equal the optimum: an optimal dual point certifies it.
 
-That conclusion holds for `y0 = 0` too: a combination that leaves out the objective row shows
-that `rows` has no solution at all, and then every claim is vacuously a lower bound. Requiring
-`y0 > 0` does not exclude this case (an infeasible system whose objective is bounded below on
-every other right-hand side still admits certificates for every claim). What it buys is a
-statement about the objective: `-(y / y0)` is a feasible point of the dual, so `obj · x` is
-bounded below on the solutions of every right-hand side `β` (`dual_bound`,
-`objective_bounded`). A combination with `y0 = 0` says nothing about `obj`. -/
+`y0 > 0` is what makes this sound. With `y0 = 0` the multipliers `y = 0` satisfy both
+conditions for every claim. The certificate does not show that `rows` has a solution; if it has
+none, every claim holds vacuously. Independently of `claim` and of the right-hand side, the dual
+point bounds `obj · x` below on the solutions of every `β` (`dual_bound`, `objective_bounded`). -/
 
 /-- A lower-bound certificate for `obj · x` on the solutions of `rows`: multipliers `y ≥ 0` for
-the rows and `y0 > 0` for the objective row `obj · x ≤ claim`, with
-`Σ_i y i · rows[i] + y0 · obj = 0` columnwise and `Σ_i y i · bound i + y0 · claim < 0`. -/
+the rows and `y0 > 0` for the objective, with `Σ_i y i · rows[i] + y0 · obj = 0` columnwise and
+`Σ_i y i · bound i + y0 · claim ≤ 0`. -/
 structure LpBoundCertificate (rows : List Inequality) (obj : List Int) (claim : Int) (y : Nat → Int)
     (y0 : Int) : Prop where
   nonneg : ∀ i < rows.length, 0 ≤ y i
   obj_pos : 0 < y0
   coeff : ∀ j, colCombination rows y j + y0 * obj.getD j 0 = 0
-  bound : boundCombination rows y + y0 * claim < 0
+  bound : boundCombination rows y + y0 * claim ≤ 0
 
 /-- **Weak duality with the certificate's dual point.** For every right-hand side `β` and every
 rational `x` with `rows[i] · x ≤ β i`, `-Σ_i y i · β i ≤ y0 · (obj · x)`. -/
@@ -530,19 +529,19 @@ theorem LpBoundCertificate.dual_bound {rows : List Inequality} {obj : List Int} 
   rw [hobj] at hle
   grind
 
-/-- **The claim is a lower bound.** Every rational solution of `rows` has `claim < obj · x`. -/
+/-- **The claim is a lower bound.** Every rational solution of `rows` has `claim ≤ obj · x`. -/
 theorem LpBoundCertificate.lower_bound_rat {rows : List Inequality} {obj : List Int} {claim : Int}
     {y : Nat → Int} {y0 : Int} (h : LpBoundCertificate rows obj claim y y0) (x : List Rat)
-    (hx : ∀ r ∈ rows, dotRat r.coeff x ≤ r.bound) : (claim : Rat) < dotRat obj x := by
+    (hx : ∀ r ∈ rows, dotRat r.coeff x ≤ r.bound) : (claim : Rat) ≤ dotRat obj x := by
   have hd := h.dual_bound (fun i => ((rowAt rows i).bound : Rat)) x fun i hi => hx _ (rowAt_mem hi)
-  have hb : (((boundCombination rows y + y0 * claim : Int)) : Rat) < 0 := by exact_mod_cast h.bound
+  have hb : (((boundCombination rows y + y0 * claim : Int)) : Rat) ≤ 0 := by exact_mod_cast h.bound
   rw [Rat.intCast_add, Rat.intCast_mul, boundCombination, intCast_sum] at hb
   simp only [Rat.intCast_mul] at hb
-  have hlt : (y0 : Rat) * claim < (y0 : Rat) * dotRat obj x := by grind
-  exact Rat.lt_of_mul_lt_mul_left hlt (by exact_mod_cast Int.le_of_lt h.obj_pos)
+  have hle : (y0 : Rat) * claim ≤ (y0 : Rat) * dotRat obj x := by grind
+  exact Rat.le_of_mul_le_mul_left hle (by exact_mod_cast h.obj_pos)
 
-/-- **The objective is bounded below for every right-hand side.** This is the content of
-`y0 > 0`; without it the certificate may only show that `rows` is infeasible. -/
+/-- **The objective is bounded below for every right-hand side**, by the certificate's dual
+point. -/
 theorem LpBoundCertificate.objective_bounded {rows : List Inequality} {obj : List Int} {claim : Int}
     {y : Nat → Int} {y0 : Int} (h : LpBoundCertificate rows obj claim y y0) (β : Nat → Rat) :
     ∃ m : Rat, ∀ x : List Rat, (∀ i < rows.length, dotRat (rowAt rows i).coeff x ≤ β i) →
