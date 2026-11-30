@@ -2,7 +2,7 @@
 //! inputs and reconstructs outputs) and the trusted preprocessing dealer; each party's protocol code sees only
 //! its own state, its preprocessing and the messages it receives.
 
-use crate::rss::{local_pair_seeds, reconstruct, share_plain, PartyCtx, RssVec, RssWord};
+use crate::rss::{local_own_seed, local_pair_seeds, reconstruct, share_plain, PartyCtx, RssVec, RssWord};
 use crate::scan::{AccessKind, AccessPrep, DpfRam, RamError, RssMem, ScanConfig, TrustedDealer};
 use dark_nonlin::dpf_dkg3::{mem_mesh, MemChan};
 
@@ -19,6 +19,8 @@ pub struct Cluster {
     pub w: usize,
     /// Bytes of preprocessing sent by the dealer, per party.
     pub dealer_bytes: [u64; 3],
+    /// Preprocessing source: the trusted dealer (`false`) or the custodians' own DPF generation (`true`).
+    pub dealer_free: bool,
     rng: u64,
 }
 
@@ -26,8 +28,8 @@ impl Cluster {
     /// An all-zero memory of `2^n_bits` records of `w` words.
     pub fn new(n_bits: usize, w: usize, cfg: ScanConfig, seed: u64) -> Self {
         let seeds = local_pair_seeds(seed);
-        let parties = std::array::from_fn(|me| Party { ram: DpfRam::new(RssMem::zeros(me, n_bits, w), cfg), ctx: PartyCtx::new(me, seeds[me]) });
-        Self { parties, dealer: TrustedDealer::new(seed), n_bits, w, dealer_bytes: [0; 3], rng: seed ^ 0x5851_f42d_4c95_7f2d }
+        let parties = std::array::from_fn(|me| Party { ram: DpfRam::new(RssMem::zeros(me, n_bits, w), cfg), ctx: PartyCtx::new(me, seeds[me], local_own_seed(seed, me)) });
+        Self { parties, dealer: TrustedDealer::new(seed), n_bits, w, dealer_bytes: [0; 3], dealer_free: false, rng: seed ^ 0x5851_f42d_4c95_7f2d }
     }
 
     /// The client's randomness for input sharing.
@@ -68,6 +70,10 @@ impl Cluster {
     fn deal(&mut self, count: usize, kind: AccessKind) -> [Vec<AccessPrep>; 3] {
         let t0 = self.parties[0].ram.t;
         assert!(self.parties.iter().all(|p| p.ram.t == t0), "parties disagree on the access counter");
+        if self.dealer_free {
+            let (n_bits, w) = (self.n_bits, self.w);
+            return self.run3([(), (), ()], |p, ch, ()| crate::dkg::access_preps(&mut p.ctx, ch, &p.ram.g, t0, count, n_bits, w, kind));
+        }
         let mut out: [Vec<AccessPrep>; 3] = Default::default();
         for i in 0..count {
             let d = self.dealer.deal(t0 + i as u64, self.n_bits, self.w, kind);

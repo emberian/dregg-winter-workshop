@@ -30,13 +30,14 @@
 //! and two DPF pairs per access instead of three.
 //!
 //! ## Security model
-//! Semi-honest, one corrupt custodian out of three. The preprocessing (keys, `r`- and `beta`-shares) comes from
-//! [`TrustedDealer`], an ideal functionality: no custodian can play it, because every DPF pair is evaluated by
-//! all three. Replacing it by a distributed generation among the custodians (Doerner–shelat, as `dpf_dkg3`
-//! does for spline correlations) is not done yet. Against a malicious custodian only the stored state is
-//! checked: [`DpfRam::replica_digest`] lets the two holders of each component compare a sketch, which catches
-//! a party that applied a wrong write increment to its copy. A malicious party can still change its own read
-//! output share undetected; read outputs are not authenticated.
+//! Semi-honest, one corrupt custodian out of three. No custodian can deal the preprocessing (keys, `r`- and
+//! `beta`-shares), because every DPF pair is evaluated by all three. Two sources exist: [`TrustedDealer`], an
+//! ideal functionality for tests and benchmarks, and [`crate::dkg::access_preps`], where `A` and `B` generate each
+//! pair jointly with `H`'s commodity randomness (semi-honest too: a malicious `H` can make the keys wrong). Against a
+//! malicious custodian only the stored state is checked: [`DpfRam::check_replicas`] lets the two holders of each
+//! component compare a sketch, which catches a party whose copy of a component diverged (for example by a wrong
+//! write increment). A malicious party can still change its own read output share or its opened contributions
+//! undetected; read outputs are not authenticated.
 //!
 //! ## Engine
 //! Memory is visited in chunks of `C = 2^(sub + 3)` records. For a key with shift `s`, chunk `[c0, c0 + C)` needs
