@@ -328,6 +328,15 @@ Max-byte model over query placements, single prover, $\log_2 N$ row variables, $
 | 27 | 4,194,304 | 567 | 265.151 | 128.251 | 128.805 | 1,262,634 | 1,175,316 | -6.9% |
 | 28 | 8,388,608 | 570 | 265.001 | 128.188 | 128.655 | 1,469,634 | 1,382,018 | -6.0% |
 
+**Measured.** `measure::rate_half_regime_verify_timing` proves once per budget with the real rate-half prover and times the real verifier single-worker, interleaved, median of nine (release, `-C target-cpu=native`, 32-core EPYC-Milan, bb2). It compares the deployed count against the earlier 644:
+
+| case | Stage-0 queries | verify median (min) | proof bytes |
+| --- | --- | --- | --- |
+| `s17` ($2^{18}$ cells) | 644 / 536 | 143.7 (141.9) / 139.5 (139.1) ms | 514,166 / 465,342 (−9.5%) |
+| `s20` ($2^{21}$ cells) | 644 / 549 | 1.164 (0.993) / 1.184 (1.005) s | 774,470 / 698,240 (−9.8%) |
+
+At `s17` verification is 3.0% faster. At `s20` the box ran at load 31–46 during the measurement, and the two medians do not resolve a difference. Verification time is dominated by work outside the Stage-0 queries.
+
 **Space and time.** For $L=b_0N$, one base transform and five mask-limb transforms take exactly $[L\log_2 L+5(L/2^s)\log_2(L/2^s)]/2$ radix-2 butterflies. Halving $L$ also removes one Merkle level. At $\log_2 N=28$ this reduces 17,112,760,320 butterflies to 8,266,973,184, an exact work ratio of $1360/657$. In a paired CPU measurement at $\log_2 N=20$ the two Stage-0 encoders together took **462.372 ms and 211.395 ms** (2.19×). These are single-worker release medians from three alternating runs after warmup on an i9-12900. The timing includes coset scaling and output allocation.
 
 At $\log_2 N=28$, the base codeword drops from 8 GiB to 4 GiB, the mask codeword from 640 MiB to 320 MiB, and the Vulkan Canopy heap (two slots per leaf at 56 bytes each) from 1,792 MiB to 896 MiB. The three device payloads of the Canopy dispatch thus shrink by **5,312 MiB** in total, counting the mask in its metadata buffer once. These are exact buffer lengths. Allocator headroom, staging and retained buffers affect device residency. The RX 6750 XT reports a maximum storage-buffer range of 4,294,967,295 bytes, one byte short of the smaller base buffer. A peak VRAM measurement for this size requires a chunked backend.
