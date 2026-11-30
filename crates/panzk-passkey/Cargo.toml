@@ -1,0 +1,9 @@
+[package]
+name = "panzk-passkey"
+description = "A zero-knowledge WebAuthn assertion verifier on the semantic zkVM: Pancake glue, SHA-256, P-256 and parser coprocessors on one committed bit table"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
