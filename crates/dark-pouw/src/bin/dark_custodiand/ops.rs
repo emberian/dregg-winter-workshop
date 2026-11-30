@@ -5,15 +5,15 @@
 //! - `rms_norm`: rows pre-scaled by a power of two `2^-e` (secret to the custodians) with `max |x'| <= 1`; the row value
 //!   `c = D eps 2^(-2e)` is shared with the row, so `x' rsqrt(sum x'^2 / D + eps 2^(-2e)) = x rsqrt(mean x^2 + eps)`
 //!   exactly. `e` is the larger of the exponent that puts `max |x'|` in `(1/2, 1]` and the smallest with `c < D/2`
-//!   (then `c >= D/8`), so `w = sum x'^2 + c` lies in `(1/4, 3 D / 2)` and `v = w / W < 3/4` for `W = next_pow2(2 D)`,
-//!   inside the rsqrt seed table's domain `[-1/64, 63/64)`.
+//!   (then `c >= D/8`), so `w = sum x'^2 + c` lies in `(min(1/4, D/8), 3 D / 2)` and `v = w / W < 3/4` for
+//!   `W = next_pow2(2 D)` (the rsqrt's public seed `1` is below `v^-1/2`).
 //! - `silu`, `swiglu`: `|gate| < 63.5` (two buckets inside the table); `swiglu`: `|up| < 256`.
 //! - `soft_max`: rows shifted by their maximum and clamped below at `-32` (`softmax(s - m) = softmax(s)`;
 //!   `exp(-32) < 1.3e-14`), so every entry is in `[-32, 0]`; masked entries are named by a public bitmap; every row has
 //!   an unmasked entry (its maximum, `exp(0) = 1`), so the row sum is in `[1, len]` and `v = sum / W <= 1/2`.
 //! - shapes: `rows, cols >= 1`, `cols <= 8192` (the rsqrt bound keeps 20 fraction bits up to there).
 //!
-//! Fixed point (fraction bits): inputs `x'` at `2^24`, gate at `2^17`, up at `2^18`, scores at `2^18`; every output at
+//! Fixed point (fraction bits): inputs `x'` at `2^24` and `2^20`, gate at `2^17`, up at `2^18`, scores at `2^18`; every output at
 //! `2^24`.
 
 use super::mpc::*;
@@ -111,28 +111,29 @@ impl Rsqrt {
     }
 }
 
-/// `x' rsqrt(sum_j x'_j^2 / D + c / D)` per row (`rows x d`, `x'` at `2^24`, `c` at `2^32`), output at `2^24`.
-pub fn rms_norm(p: &mut Party, x: &Au, c: &Au, d: usize) -> Au {
+/// `x' rsqrt(sum_j x'_j^2 / D + c / D)` per row (`rows x d`): `x'` at `2^24` (for the output) and at `2^20` (for the
+/// sum of squares; the client sends both encodings of its own values), `c` at `2^32`; output at `2^24`.
+pub fn rms_norm(p: &mut Party, x: &Au, x20: &Au, c: &Au, d: usize) -> Au {
     let rows = x.len() / d;
     assert_eq!(c.len(), rows);
-    // sum of squares from x' at 2^20 (|x'| <= 1): <= d 2^40 < 2^54 for d <= 8192, at 2^40
-    let xs = tv(p, x, X_FRAC + 1, X_FRAC - 20);
-    let sq = p.square(&xs);
+    assert_eq!(x20.len(), x.len());
+    let sq = p.square(x20); // x'^2 <= 1, at 2^40
     let ss = sq.lin(|v| row_sums(v, d)); // <= d 2^40 <= 2^53, at 2^40
     let ss = tv(p, &ss, 54, 8); // at 2^32, c's scale (one truncation per row)
     let w = ss.add(c);
-    // w = sum x'^2 + c in (1/4, 3d/2) (client precondition); v = w / W in (1/(4W), 3/4)
+    // w = sum x'^2 + c in (min(1/4, d/8), 3d/2) (client precondition); v = w / W in (vmin, 3/4)
     let lw = (2 * d).next_power_of_two().trailing_zeros();
-    let rs = Rsqrt::new(32 + lw, lw + 2); // v > 1/(4W) = 2^-(lw + 2)
-    let y_int = rs.y_int;
-    let y = rs.eval(p, &w); // rsqrt(w / W), at 2^fy
-    let pr = p.mul_rows(x, &y, d); // |x' y| <= sqrt(W), at 2^(24 + fy)
-    let pr = tv(p, &pr, 24 + rs.fy + y_int + 1, rs.fy); // at 2^24
-    // x rsqrt(mean x^2 + eps) = x' y sqrt(d / W); |result| <= sqrt(d). The constant at 2^24 (relative rounding 2^-25).
+    let inv_wmin_log2 = if d >= 2 { 2 } else { 3 }; // 1/4 for d >= 2, d/8 = 1/8 for d = 1
+    let rs = Rsqrt::new(32 + lw, lw + inv_wmin_log2); // v > wmin / W
+    let y = rs.eval(p, &w); // rsqrt(w / W) < 2^y_int, at 2^fy
+    // per row: ys = y sqrt(d / W) (the constant at 2^24) = rsqrt(mean x'^2 + c / d) <= 2 sqrt(d), at 2^24
     let sd = ((d as f64 / (1u64 << lw) as f64).sqrt() * (1u64 << 24) as f64).round() as u64;
-    let out = pr.lin(|v| v.iter().map(|&a| fp61_mul(a, sd)).collect());
-    let ob = 48 + (((d as f64).sqrt()).log2().ceil() as u32) + 1;
-    tv(p, &out, ob, 24)
+    let ys = y.lin(|v| v.iter().map(|&a| fp61_mul(a, sd)).collect());
+    let ys = tv(p, &ys, rs.y_int + rs.fy + 24 + 1, rs.fy);
+    // x' ys = x / rms, |.| <= sqrt(d); |x'| <= 1 at 2^24 times ys < 2^(log2(2 sqrt d) + 24)
+    let pr = p.mul_rows(x, &ys, d);
+    let ob = 48 + (((d as f64).sqrt() * 2.0).log2().ceil() as u32) + 1;
+    tv(p, &pr, ob, 24)
 }
 
 pub fn silu_op(p: &mut Party, g: &Au) -> Au {
@@ -152,12 +153,13 @@ pub fn soft_max(p: &mut Party, s: &Au, masked: &[bool], len: usize) -> Au {
     assert_eq!(masked.len(), s.len());
     let t = [exp_table()];
     let spec = SplineSpec { tables: &t, tab_of: None, in_frac: SCORE_FRAC, val_bits: SCORE_FRAC + 6 };
-    let mut e = p.spline_to_v(&spec, s, OUT_FRAC, 2); // (0, 1] (+ table error), at 2^24
-    for (i, &mk) in masked.iter().enumerate() {
-        if mk {
-            e.v[i] = 0;
-            e.m[i] = 0;
-        }
+    // the mask is public: evaluate exp only on unmasked entries; masked ones are an authenticated 0
+    let idx: Vec<usize> = (0..s.len()).filter(|&i| !masked[i]).collect();
+    let eu = p.spline_to_v(&spec, &s.gather(&idx), OUT_FRAC, 2); // (0, 1] (+ table error), at 2^24
+    let mut e = Au::zeros(s.len());
+    for (k, &i) in idx.iter().enumerate() {
+        e.v[i] = eu.v[k];
+        e.m[i] = eu.m[k];
     }
     let sum = e.lin(|v| row_sums(v, len)); // [1, len] (the row maximum contributes exp(0) = 1), at 2^24
     // v = sum / W in [1/W, 1), rsqrt(v) <= sqrt(W); 1 / sum = rsqrt(v)^2 / W
