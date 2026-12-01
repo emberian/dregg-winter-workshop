@@ -35,6 +35,8 @@
 //! Not proved in Lean: the two sumchecks and the rearrangement of step 2 (argued here); the same
 //! gap as the spine's gate and wiring coprocessors. Zero knowledge: none (a plain spine run).
 
+pub mod blake3;
+pub mod chacha20;
 pub mod zk;
 
 use dsig_binfield::poly::{eq_eval, eq_table};
@@ -67,9 +69,156 @@ pub struct Lin {
 }
 
 impl Lin {
+    pub const fn zero() -> Self {
+        Self { c: false, ws: Vec::new() }
+    }
+
+    pub const fn one() -> Self {
+        Self { c: true, ws: Vec::new() }
+    }
+
+    pub const fn constant(c: bool) -> Self {
+        Self { c, ws: Vec::new() }
+    }
+
+    pub fn wire(w: u32) -> Self {
+        Self { c: false, ws: vec![w] }
+    }
+
+    /// XOR of two linear forms over `GF(2)`, cancelling duplicate wire indices so form widths
+    /// stay compact across deep ARX rounds.
+    pub fn xor(&self, other: &Self) -> Self {
+        let mut ws = Vec::with_capacity(self.ws.len() + other.ws.len());
+        ws.extend_from_slice(&self.ws);
+        ws.extend_from_slice(&other.ws);
+        ws.sort_unstable();
+        let mut dedup = Vec::with_capacity(ws.len());
+        let mut i = 0;
+        while i < ws.len() {
+            if i + 1 < ws.len() && ws[i] == ws[i + 1] {
+                i += 2;
+            } else {
+                dedup.push(ws[i]);
+                i += 1;
+            }
+        }
+        Self { c: self.c ^ other.c, ws: dedup }
+    }
+
     pub fn eval(&self, w: &[bool]) -> bool {
         self.ws.iter().fold(self.c, |acc, &i| acc ^ w[i as usize])
     }
+}
+
+/// Append-only builder of ordered XOR-AND circuits (`PanZk.Zkvm.XorAnd.B` over arbitrary bit widths),
+/// serialized through [`Circuit::parse`] so every circuit passes the same structural check and
+/// receives its canonical `DOMAIN_GATE_TABLE` digest.
+pub(crate) struct CircuitBuilder {
+    inputs: usize,
+    rows: Vec<Row>,
+}
+
+impl CircuitBuilder {
+    pub(crate) fn new(inputs: usize) -> Self {
+        Self { inputs, rows: Vec::new() }
+    }
+
+    pub(crate) fn input_bits(&self, offset: usize, len: usize) -> Vec<Lin> {
+        assert!(offset + len <= self.inputs);
+        (0..len).map(|i| Lin::wire((offset + i) as u32)).collect()
+    }
+
+    pub(crate) fn input_word32(&self, word_idx: usize) -> [Lin; 32] {
+        assert!((word_idx + 1) * 32 <= self.inputs);
+        core::array::from_fn(|j| Lin::wire((32 * word_idx + j) as u32))
+    }
+
+    /// Emit `w(out) = A(w) * B(w) + C(w)` for the next wire `out = inputs + rows.len()`.
+    pub(crate) fn emit(&mut self, a: Lin, b: Lin, c: Lin) -> Lin {
+        let out = (self.inputs + self.rows.len()) as u32;
+        self.rows.push(Row { out, a, b, c });
+        Lin::wire(out)
+    }
+
+    /// Materialize an XOR form `x` into a single committed wire (`out = 0 * 0 + x`).
+    pub(crate) fn pin_form(&mut self, x: Lin) -> Lin {
+        self.emit(Lin::zero(), Lin::zero(), x)
+    }
+
+    /// `n`-bit wrapping addition `z = (x + y) mod 2^n` in `n` rows with uncommitted carries
+    /// (`PanZk.Zkvm.XorAnd.addW` generalized to `n` bits):
+    /// * `z_0 = 0 * 0 + x_0 + y_0` (`cin_0 = 0`),
+    /// * `z_{i+1} = (y_i + z_i)(x_i + z_i) + x_{i+1} + y_{i+1} + x_i + y_i + z_i`
+    ///   since `cin_{i+1} = maj(x_i, y_i, cin_i) = cin_i + (x_i + cin_i)(y_i + cin_i)` with
+    ///   `cin_i = x_i + y_i + z_i`.
+    pub(crate) fn add_bits(&mut self, x: &[Lin], y: &[Lin]) -> Vec<Lin> {
+        assert_eq!(x.len(), y.len());
+        let n = x.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let mut z = Vec::with_capacity(n);
+        let z0 = self.emit(Lin::zero(), Lin::zero(), x[0].xor(&y[0]));
+        z.push(z0);
+        for i in 0..n - 1 {
+            let cin_i = x[i].xor(&y[i]).xor(&z[i]);
+            let a = y[i].xor(&z[i]);
+            let b = x[i].xor(&z[i]);
+            let c = x[i + 1].xor(&y[i + 1]).xor(&cin_i);
+            z.push(self.emit(a, b, c));
+        }
+        z
+    }
+
+    pub(crate) fn add32(&mut self, x: &[Lin; 32], y: &[Lin; 32]) -> [Lin; 32] {
+        self.add_bits(x, y).try_into().expect("32 sum bits")
+    }
+
+    /// Render to `.xorand` text and parse through [`Circuit::parse`] (enforcing wire ordering and
+    /// computing the canonical circuit digest).
+    pub(crate) fn finish(self, outputs: Vec<Lin>) -> Circuit {
+        use std::fmt::Write as _;
+        fn write_lin(buf: &mut String, l: &Lin) {
+            buf.push(if l.c { '1' } else { '0' });
+            for &w in &l.ws {
+                let _ = write!(buf, " {w}");
+            }
+        }
+        let mut text = String::with_capacity(64 + self.rows.len() * 48 + outputs.len() * 16);
+        let _ = writeln!(text, "xorand inputs {} rows {} outputs {}", self.inputs, self.rows.len(), outputs.len());
+        for r in &self.rows {
+            let _ = write!(text, "{} | ", r.out);
+            write_lin(&mut text, &r.a);
+            text.push_str(" | ");
+            write_lin(&mut text, &r.b);
+            text.push_str(" | ");
+            write_lin(&mut text, &r.c);
+            text.push('\n');
+        }
+        for o in &outputs {
+            write_lin(&mut text, o);
+            text.push('\n');
+        }
+        Circuit::parse(&text).expect("builder produces a well-formed ordered xorand circuit")
+    }
+}
+
+pub(crate) fn const_word32(v: u32) -> [Lin; 32] {
+    core::array::from_fn(|j| Lin::constant(((v >> j) & 1) == 1))
+}
+
+pub(crate) fn xor_word32(a: &[Lin; 32], b: &[Lin; 32]) -> [Lin; 32] {
+    core::array::from_fn(|j| a[j].xor(&b[j]))
+}
+
+pub(crate) fn rotr_word32(x: &[Lin; 32], r: usize) -> [Lin; 32] {
+    assert!(r < 32);
+    core::array::from_fn(|j| x[(j + r) % 32].clone())
+}
+
+pub(crate) fn rotl_word32(x: &[Lin; 32], r: usize) -> [Lin; 32] {
+    assert!(r > 0 && r < 32);
+    rotr_word32(x, 32 - r)
 }
 
 /// `w(out) = A(w) B(w) + C(w)`.
