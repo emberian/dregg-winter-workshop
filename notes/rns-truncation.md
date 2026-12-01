@@ -307,8 +307,9 @@ The proposal claims about 764 B per one-tick ReLU or degree-0 `exp` gate against
   - The 14-core row is the box's best plaintext. Use it when the dark run is given 14 cores.
 - **GPU rows: only the earlier style of comparison.** They answer what the earlier figure answered: how far the dark system is from the fastest stock inference available on the hardware. They do not measure the cost of darkness, because the dark side does not use that GPU for the same work.
   - The two drivers differ by 2.6x in decode on the same card.
-  - The 470x comparator's 69.7 ms/token sits at the AMDVLK speed, which is the default ICD when `VK_DRIVER_FILES` is unset, even though the note's machine line says Mesa RADV.
-  - Against RADV the same arithmetic would be 32.8 s / 26.3 ms, about 1,250x, but on a different prompt. The Fibonacci-prompt run under each driver is queued (open item).
+  - The 470x comparator ran on AMDVLK, not on Mesa RADV as the note's machine line says. Rerunning the earlier figure's own stock commands (Fibonacci prompt, `-n 64`, `VK_DRIVER_FILES` unset) shows why: the default ICD is AMDVLK, it decodes at 68.3 ms/token (the note had 69.7), and it reproduces the earlier MTP draft counts exactly (59 drafted, 47 accepted).
+  - Under RADV, the same prompt gives 25.4 ms/token plain and 15.4 ms/token with MTP (91% acceptance). The hook path's 32.8 s and 15.7 s are then 1,290x plain and 1,020x with MTP, not 470x and 250x.
+  - The driver check is a reserved-core job with one CPU core, and the result file's `driver_check` has its numbers.
 - **Where the fully dark model stands today, as a projection only.**
   - Layer 0's two-plane 48-token block is 68.5 s of wall (section 8, 8 reserved cores).
   - The plaintext model's whole 64-layer prefill on the same cores is 8.24 s, about 0.13 s per layer if the layers cost alike.
