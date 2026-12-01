@@ -390,8 +390,15 @@ The deployed key form, BGV drop and RNS digits are re-implemented over a runtime
 
 The toy uses the actual weight of its dense ternary key for the noise bound
 (`(1 + 14 |s|_1) / 2 + 1`), and a single linear-map level per map (all 72 Galois elements) instead of the
-baby-step giant-step decomposition. Test results are listed with the commit that introduced them in the git
-log.
+baby-step giant-step decomposition. Build-box run at `54cf53d` (bb2, job `6960936720bae9`): all 30 `c127_bootstrap` tests pass in 16 s. These
+include:
+
+- the end-to-end refresh, bit-exact against `round(v M / p)` and against `client_refresh` for `M = 1` and 7;
+- three refresh rounds alternating with a plaintext product;
+- the three mutation tests, each of which gives a wrong plaintext as required.
+
+Measured parameters: the key's noise-digit bound is `B = 351` (noise polynomial of degree 2,107, against the
+worst-case 504 / 3,029 planned below for an all-nonzero key). The refresh leaves 5 of 44 levels.
 
 The plan below was written before the build; the table of components still describes what each part reuses.
 
