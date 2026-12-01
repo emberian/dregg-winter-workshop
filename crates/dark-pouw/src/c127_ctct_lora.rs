@@ -62,14 +62,13 @@ use hfhss_benches::{Mont64Ctx, NegacyclicNtt};
 
 pub const DEG_W: usize = 18;
 /// Data primes `q_0, q_1` and special prime `P`: each `= 1 mod 127 * 2048` (54 bits).
+///
+/// These are the deployed parameter set ([`Chain::deployed`]); the arithmetic reads its primes from the ring.
 pub const RNS_PRIMES: [u64; 3] = [18_014_398_506_876_929, 18_014_398_492_311_553, 18_014_398_489_710_593];
-pub const L: usize = 2;
 /// Output prime `q_out = 1 mod 127 * 2048`, the largest such prime below `2^38` (38 bits): the downloaded
 /// ciphertext lives modulo `q_out` after the switch `q_0 -> q_out`. The worst-case output bound needs
 /// `q_out > 2^37.903` (see [`noise_bound`]; checked in exact integers in `lean/Hfhss/C127OutputSwitch.lean`).
 pub const Q_OUT: u64 = 274_876_735_489;
-/// Index of `q_out` in [`C127Ring::pr`].
-pub const OUT: usize = L + 1;
 /// Plaintext primes, `= 1 mod 127` (21 bits each, product `> 2^41.9`).
 pub const T_PRIMES: [u64; 2] = [2_096_009, 2_091_437];
 pub const N_SECURE: usize = 512;
@@ -466,6 +465,12 @@ impl PrimeRing {
         if v < 0 && m != 0 { self.p - m } else { m }
     }
 
+    /// Montgomery form of `v mod p` for any `i128`.
+    #[inline(always)]
+    pub fn from_i128(&self, v: i128) -> u64 {
+        self.ctx().to_mont(v.rem_euclid(self.p as i128) as u64)
+    }
+
     #[inline(always)]
     pub fn centered(&self, mont: u64) -> i64 {
         let r = self.ctx().from_mont(mont);
@@ -637,10 +642,124 @@ impl Shape {
     }
 }
 
-/// RNS context for `R` and `R2` at ring degree `n` (`n | 1024`).
+/// A modulus chain: data primes `q_0 .. q_{l-1}` (a ciphertext at level `lvl` lives modulo
+/// `q_0 ... q_{lvl-1}`; modulus switching drops the last one), special primes for hybrid key switching, and an
+/// optional output prime. Every prime is `= 1 mod 127 * 2n` and below `2^55`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Chain {
+    pub data: Vec<u64>,
+    pub special: Vec<u64>,
+    pub out: Option<u64>,
+}
+
+impl Chain {
+    /// The deployed LoRA parameter set: `q_0, q_1`, one special prime `P`, and `q_out`.
+    pub fn deployed() -> Self {
+        Self { data: RNS_PRIMES[..2].to_vec(), special: vec![RNS_PRIMES[2]], out: Some(Q_OUT) }
+    }
+
+    /// `count` primes `= 1 mod 127 * 2n` below `2^bits`, largest first, skipping `exclude`.
+    pub fn primes_below(n: usize, bits: u32, count: usize, exclude: &[u64]) -> Vec<u64> {
+        let step = 127 * 2 * n as u64;
+        let mut v = ((1u64 << bits) - 1) / step * step + 1;
+        let mut out = Vec::with_capacity(count);
+        while out.len() < count {
+            assert!(v > step, "not enough primes = 1 mod {step} below 2^{bits}");
+            if is_prime_u64(v) && !exclude.contains(&v) {
+                out.push(v);
+            }
+            v -= step;
+        }
+        out
+    }
+}
+
+/// Deterministic Miller-Rabin for `u64`.
+pub fn is_prime_u64(n: u64) -> bool {
+    if n < 2 {
+        return false;
+    }
+    for p in [2u64, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37] {
+        if n % p == 0 {
+            return n == p;
+        }
+    }
+    let (mut d, mut r) = (n - 1, 0);
+    while d % 2 == 0 {
+        d /= 2;
+        r += 1;
+    }
+    'w: for a in [2u64, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37] {
+        let mut x = powmod(a, d, n);
+        if x == 1 || x == n - 1 {
+            continue;
+        }
+        for _ in 1..r {
+            x = mulmod(x, x, n);
+            if x == n - 1 {
+                continue 'w;
+            }
+        }
+        return false;
+    }
+    true
+}
+
+/// The digit structure of a hybrid key-switching key: data primes `groups[i] = (start, end)` form digit `i`
+/// (`[c]_{q_start ... q_{end-1}}`, extended to the other primes by centered fast basis conversion, exact for a
+/// one-prime group), and `specials` (indices into [`C127Ring::pr`]) form `P`. A ciphertext at level `lvl` uses the
+/// groups truncated to `lvl` and the primes `0..lvl` followed by `specials` (its `Q P` basis).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KsLayout {
+    pub groups: Vec<(usize, usize)>,
+    pub specials: Vec<usize>,
+}
+
+impl KsLayout {
+    /// One digit per data prime of `0..lvl`, with every special prime of the ring (the deployed layout).
+    pub fn per_prime(ring: &C127Ring, lvl: usize) -> Self {
+        Self { groups: (0..lvl).map(|i| (i, i + 1)).collect(), specials: ring.specials.clone() }
+    }
+
+    /// Digits of `alpha` consecutive data primes over `0..lvl`, with the given special primes.
+    pub fn grouped(lvl: usize, alpha: usize, specials: Vec<usize>) -> Self {
+        assert!(alpha >= 1 && !specials.is_empty());
+        Self { groups: (0..lvl).step_by(alpha).map(|s| (s, (s + alpha).min(lvl))).collect(), specials }
+    }
+
+    /// Number of data primes the key covers.
+    pub fn top(&self) -> usize {
+        self.groups.last().map_or(0, |g| g.1)
+    }
+
+    /// Groups truncated to a ciphertext at level `lvl`.
+    pub fn at(&self, lvl: usize) -> Vec<(usize, usize)> {
+        assert!(lvl <= self.top(), "ciphertext level {lvl} above the key's {}", self.top());
+        self.groups.iter().filter(|g| g.0 < lvl).map(|&(s, e)| (s, e.min(lvl))).collect()
+    }
+
+    /// Ring prime indices of the `Q P` basis at level `lvl`.
+    pub fn qp(&self, lvl: usize) -> Vec<usize> {
+        (0..lvl).chain(self.specials.iter().copied()).collect()
+    }
+
+    /// Position of ring prime `j` of the `Q P` basis at level `lvl` within the key's own basis.
+    fn key_pos(&self, lvl: usize, pos: usize) -> usize {
+        if pos < lvl { pos } else { self.top() + pos - lvl }
+    }
+}
+
+/// RNS context for `R` and `R2` at ring degree `n`, over a [`Chain`].
 pub struct C127Ring {
     pub n: usize,
+    /// Data primes, then special primes, then the output prime.
     pub pr: Vec<PrimeRing>,
+    /// Number of data primes.
+    pub l: usize,
+    /// Indices of the special primes in [`Self::pr`].
+    pub specials: Vec<usize>,
+    /// Index of the output prime, if the chain has one.
+    pub out: Option<usize>,
     pub gamma_w: u64,
     /// `exp_of[j][x] = e`: NTT output `x` modulo prime `j` is the evaluation at `omega_j^e`, `e` odd mod `2n`.
     pub exp_of: Vec<Vec<usize>>,
@@ -672,11 +791,39 @@ fn ntt_exponents(pr: &PrimeRing, n: usize) -> (Vec<usize>, Vec<usize>) {
 }
 
 impl C127Ring {
+    /// The deployed chain ([`Chain::deployed`]) at ring degree `n`.
     pub fn new(n: usize) -> Self {
-        assert!(n.is_power_of_two() && (4..=1024).contains(&n));
-        let pr: Vec<PrimeRing> = RNS_PRIMES.iter().chain([&Q_OUT]).map(|&p| PrimeRing::new(p, n)).collect();
+        Self::with_chain(n, &Chain::deployed())
+    }
+
+    pub fn with_chain(n: usize, chain: &Chain) -> Self {
+        assert!(n.is_power_of_two() && (4..=1 << 15).contains(&n));
+        assert!(!chain.data.is_empty() && !chain.special.is_empty());
+        let all: Vec<u64> = chain.data.iter().chain(&chain.special).chain(chain.out.iter()).copied().collect();
+        for (i, &p) in all.iter().enumerate() {
+            assert!(p < 1 << 55 && (p - 1) % (127 * 2 * n as u64) == 0, "prime {p} is not = 1 mod 127 * 2n below 2^55");
+            assert!(!all[..i].contains(&p), "prime {p} repeated in the chain");
+        }
+        let pr: Vec<PrimeRing> = all.iter().map(|&p| PrimeRing::new(p, n)).collect();
         let (exp_of, idx_of) = pr.iter().map(|p| ntt_exponents(p, n)).unzip();
-        Self { n, pr, gamma_w: gamma_w(), exp_of, idx_of }
+        let (l, k) = (chain.data.len(), chain.special.len());
+        Self { n, pr, l, specials: (l..l + k).collect(), out: chain.out.map(|_| l + k), gamma_w: gamma_w(), exp_of, idx_of }
+    }
+
+    /// Index of the output prime; the deployed output path needs one.
+    pub fn out_idx(&self) -> usize {
+        self.out.expect("this chain has no output prime")
+    }
+
+    /// The single special prime of the deployed layout.
+    pub fn sp(&self) -> usize {
+        assert_eq!(self.specials.len(), 1, "the deployed path has one special prime");
+        self.specials[0]
+    }
+
+    /// `log2` of `q_0 ... q_{lvl-1}`.
+    pub fn log2_q(&self, lvl: usize) -> f64 {
+        self.pr[..lvl].iter().map(|p| (p.p as f64).log2()).sum()
     }
 
     pub fn rlen(&self) -> usize {
@@ -687,9 +834,10 @@ impl C127Ring {
         DEG_W * self.n * self.n
     }
 
-    /// `Q = q_0 q_1`.
+    /// `Q = q_0 q_1` of the deployed two-prime chain.
     pub fn q_data(&self) -> u128 {
-        RNS_PRIMES[0] as u128 * RNS_PRIMES[1] as u128
+        assert_eq!(self.l, 2, "q_data is the deployed two-prime modulus");
+        self.pr[0].p as u128 * self.pr[1].p as u128
     }
 
     /// NTT index of `omega_j^(h e(x))`: `(X -> X^h)(f)[x] = f[galois_index(j, h, x)]` in the evaluation domain.
@@ -766,12 +914,222 @@ impl C127Ring {
         out
     }
 
+    /// `(X -> X^h, W -> sigma^rot(W))` of one `R` element in the evaluation domain modulo prime `j`:
+    /// entry `(l, x)` of the result is entry `((l + rot) mod 18, galois_index(j, h, x))` of `v`.
+    pub fn automorphism_eval(&self, j: usize, v: &[u64], h: usize, rot: usize) -> Vec<u64> {
+        let n = self.n;
+        assert_eq!(v.len(), self.rlen());
+        let perm: Vec<usize> = (0..n).map(|x| self.galois_index(j, h, x)).collect();
+        let mut out = vec![0u64; v.len()];
+        for (l, dl) in out.chunks_exact_mut(n).enumerate() {
+            let src = &v[((l + rot) % DEG_W) * n..((l + rot) % DEG_W + 1) * n];
+            for (d, &px) in dl.iter_mut().zip(&perm) {
+                *d = src[px];
+            }
+        }
+        out
+    }
+
     /// Rotates the `18` slot planes of every element left by `j` (`sigma^j`, `zeta -> zeta^(3^j)`).
     fn sigma_slots(&self, v: &mut [u64], j: usize, shape: Shape) {
         match shape {
             Shape::R2 => v.rotate_left((j % DEG_W) * self.n * self.n),
             Shape::RVec(_) => par_chunks_mut(v, self.rlen(), |_, b| b.rotate_left((j % DEG_W) * self.n)),
         }
+    }
+}
+
+impl C127Ring {
+    /// Zero accumulators over the `Q P` basis of level `lvl` with `k` special primes.
+    pub fn zero_qp(&self, shape: Shape, lvl: usize, k: usize) -> QpPair {
+        std::array::from_fn(|_| vec![vec![0u64; shape.len(self)]; lvl + k])
+    }
+
+    /// `(u - delta) / P` over the data primes, `u` given over `0..lvl` followed by `specials` (whose product is
+    /// `P`), `delta = T [u T^{-1}]_P` by centered fast basis conversion: `delta = 0 (mod T)` and
+    /// `delta = u (mod P)`, so the result is unchanged modulo `T` and differs from `u / P` by at most
+    /// `T (1/2 + k / 2)` per coefficient. Exact rounding for one special prime.
+    pub fn mod_down(&self, mut u: Vec<Vec<u64>>, shape: Shape, tmul: u64, specials: &[usize]) -> Vec<Vec<u64>> {
+        let k = specials.len();
+        assert!(k >= 1 && u.len() > k);
+        let lvl = u.len() - k;
+        let sp: Vec<u64> = specials.iter().map(|&j| self.pr[j].p).collect();
+        let phat_mod = |i: usize, m: u64| (0..k).filter(|&o| o != i).fold(1u64, |acc, o| mulmod(acc, sp[o] % m, m));
+        let ws: Vec<Vec<i64>> = (0..k)
+            .map(|i| {
+                let (sj, pp) = (specials[i], &self.pr[specials[i]]);
+                let mut r = std::mem::take(&mut u[lvl + i]);
+                self.inv(sj, shape, &mut r);
+                let c = pp.ctx().to_mont(mulmod(invmod(tmul % pp.p, pp.p), invmod(phat_mod(i, pp.p), pp.p), pp.p));
+                par_map_slice(&r, |&v| pp.centered(pp.mul(v, c)))
+            })
+            .collect();
+        (0..lvl)
+            .map(|j| {
+                let pr = &self.pr[j];
+                let coef: Vec<u64> = (0..k).map(|i| pr.ctx().to_mont(mulmod(tmul % pr.p, phat_mod(i, pr.p), pr.p))).collect();
+                let pmod = sp.iter().fold(1u64, |acc, &q| mulmod(acc, q % pr.p, pr.p));
+                let pinv = pr.ctx().to_mont(invmod(pmod, pr.p));
+                let mut delta: Vec<u64> = if k == 1 {
+                    par_map_slice(&ws[0], |&wv| pr.mul(pr.from_i64(wv), coef[0]))
+                } else {
+                    par_map_index(ws[0].len(), |x| (0..k).fold(0u64, |acc, i| pr.add(acc, pr.mul(pr.from_i64(ws[i][x]), coef[i]))))
+                };
+                self.fwd(j, shape, &mut delta);
+                let mut v = std::mem::take(&mut u[j]);
+                self.par_zip2(&mut v, &delta, |d, s| *d = pr.mul(pr.sub(*d, s), pinv));
+                v
+            })
+            .collect()
+    }
+
+    /// Digits of `c` (level `c.len()`) for `layout`, each in the evaluation domain over the `Q P` basis:
+    /// `[digit][position in layout.qp(lvl)]`. Digit `i` is `sum_{m in group} [c_m Qhat_m^{-1}]_{q_m} Qhat_m`
+    /// (centered), which is `[c]_{Q_group}` plus a multiple of `Q_group` smaller than the group size; the
+    /// multiple vanishes against the key's gadget modulo `Q P`. A one-prime digit is the exact centered residue.
+    pub fn mod_up(&self, c: &[Vec<u64>], shape: Shape, layout: &KsLayout) -> Vec<Vec<Vec<u64>>> {
+        let lvl = c.len();
+        let qp = layout.qp(lvl);
+        layout
+            .at(lvl)
+            .into_iter()
+            .map(|(s, e)| {
+                let qhat = |i: usize, m: u64| (s..e).filter(|&o| o != i).fold(1u64, |acc, o| mulmod(acc, self.pr[o].p % m, m));
+                let xs: Vec<Vec<i64>> = (s..e)
+                    .map(|i| {
+                        let pri = &self.pr[i];
+                        let mut coef = c[i].clone();
+                        self.inv(i, shape, &mut coef);
+                        if e - s == 1 {
+                            par_map_slice(&coef, |&v| pri.centered(v))
+                        } else {
+                            let kk = pri.ctx().to_mont(invmod(qhat(i, pri.p), pri.p));
+                            par_map_slice(&coef, |&v| pri.centered(pri.mul(v, kk)))
+                        }
+                    })
+                    .collect();
+                qp.iter()
+                    .map(|&j| {
+                        if s <= j && j < e {
+                            return c[j].clone();
+                        }
+                        let pr = &self.pr[j];
+                        let mut d: Vec<u64> = if e - s == 1 {
+                            par_map_slice(&xs[0], |&v| pr.from_i64(v))
+                        } else {
+                            let coef: Vec<u64> = (s..e).map(|i| pr.ctx().to_mont(qhat(i, pr.p))).collect();
+                            par_map_index(xs[0].len(), |x| {
+                                (0..e - s).fold(0u64, |acc, m| pr.add(acc, pr.mul(pr.from_i64(xs[m][x]), coef[m])))
+                            })
+                        };
+                        self.fwd(j, shape, &mut d);
+                        d
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// `u_0 += <digits, b>`, `u_1 += <digits, a>` over the `Q P` basis for an `R2` key on `R2` data. One pass per
+    /// prime: both components and all digits share the digit loads and one lazy `u128` reduction.
+    pub fn ks_acc_r2key(&self, digits: &[Vec<Vec<u64>>], key: &KsKey, u: &mut QpPair) {
+        assert_eq!(key.shape, KeyShape::R2);
+        let lay = &key.layout;
+        let lvl = u[0].len() - lay.specials.len();
+        let nd = digits.len();
+        assert!(nd == lay.at(lvl).len() && nd < 256);
+        let qp = lay.qp(lvl);
+        let n = self.n;
+        let rows_per = (4096 / n).max(1);
+        let chunk = n * rows_per;
+        for (pos, &j) in qp.iter().enumerate() {
+            let pr = &self.pr[j];
+            let kj = lay.key_pos(lvl, pos);
+            let [u0, u1] = &mut *u;
+            let u1p = SyncPtr(u1[pos].as_mut_ptr());
+            par_chunks_mut(&mut u0[pos], chunk, |cidx, dst0| {
+                let off = cidx * chunk;
+                // SAFETY: chunk `cidx` of `u_1` is touched only by this task; same length as `u_0`.
+                let dst1 = unsafe { std::slice::from_raw_parts_mut(u1p.get().add(off), dst0.len()) };
+                let mut a = vec![0u64; nd * 4096];
+                for (i, ai) in a.chunks_exact_mut(4096).enumerate() {
+                    key.a_rows(self, i, j, cidx * rows_per, &mut ai[..dst0.len()]);
+                }
+                for (k, (o0, o1)) in dst0.iter_mut().zip(dst1.iter_mut()).enumerate() {
+                    let (mut s0, mut s1) = (0u128, 0u128);
+                    for i in 0..nd {
+                        let dv = digits[i][pos][off + k] as u128;
+                        s0 += dv * key.b[i][kj][off + k] as u128;
+                        s1 += dv * a[i * 4096 + k] as u128;
+                    }
+                    *o0 = pr.add(*o0, pr.ctx().redc(s0));
+                    *o1 = pr.add(*o1, pr.ctx().redc(s1));
+                }
+            });
+        }
+    }
+
+    /// `u_0 += <tau(digits), b>`, `u_1 += <tau(digits), a>` over the `Q P` basis with `R`-sized keys, `tau` the
+    /// automorphism `(X -> X^h, W -> sigma^rot(W))` (`h = 1` for `R2` data). Digits decomposed once serve every
+    /// automorphism of the same ciphertext (hoisting). Element `blk` of an [`Shape::RVec`] uses `key_of(blk)`
+    /// (`None` skips it); `R2` data is one element.
+    pub fn ks_acc_rkey<'k>(
+        &self,
+        digits: &[Vec<Vec<u64>>],
+        shape: Shape,
+        (h, rot): (usize, usize),
+        key_of: impl Fn(usize) -> Option<&'k KsKey> + Sync,
+        u: &mut QpPair,
+    ) {
+        let (n, rl) = (self.n, self.rlen());
+        let f = shape.fiber(n);
+        assert!(h == 1 || f == 1, "X-automorphisms of R2 data are not supported");
+        let rows_per = (4096 / f).max(1);
+        debug_assert!(n.is_power_of_two());
+        let (sh, mask) = (n.trailing_zeros(), n - 1);
+        let rot_base: [usize; DEG_W] = std::array::from_fn(|l| ((l + rot) % DEG_W) * n);
+        let specials = self.specials_of(&key_of, shape);
+        let lvl = u[0].len() - specials.len();
+        for (i, di) in digits.iter().enumerate() {
+            for (pos, d) in di.iter().enumerate() {
+                let j = if pos < lvl { pos } else { specials[pos - lvl] };
+                let pr = &self.pr[j];
+                let perm: Vec<usize> = if h == 1 { (0..n).collect() } else { (0..n).map(|x| self.galois_index(j, h, x)).collect() };
+                let src_row = |row: usize| rot_base[row >> sh] + perm[row & mask];
+                for (comp, uc) in u.iter_mut().enumerate() {
+                    par_chunks_mut(&mut uc[pos], f * rows_per, |cidx, dst| {
+                        let g0 = cidx * rows_per;
+                        let (mut blk, mut row) = (g0 / rl, g0 % rl);
+                        let mut key = key_of(blk);
+                        for drow in dst.chunks_exact_mut(f) {
+                            if row == rl {
+                                (blk, row) = (blk + 1, 0);
+                                key = key_of(blk);
+                            }
+                            let r = row;
+                            row += 1;
+                            let Some(key) = key else { continue };
+                            debug_assert_eq!(key.shape, KeyShape::R);
+                            let kj = key.layout.key_pos(lvl, pos);
+                            let kv = if comp == 0 { key.b[i][kj][r] } else { key.a_r[i][kj][r] };
+                            let s0 = (blk * rl + src_row(r)) * f;
+                            for (o, &dv) in drow.iter_mut().zip(&d[s0..s0 + f]) {
+                                *o = pr.add(*o, pr.mul(dv, kv));
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    /// The special primes of the first key `key_of` yields.
+    fn specials_of<'k>(&self, key_of: &impl Fn(usize) -> Option<&'k KsKey>, shape: Shape) -> Vec<usize> {
+        let blocks = match shape {
+            Shape::R2 => 1,
+            Shape::RVec(k) => k,
+        };
+        (0..blocks).find_map(key_of).expect("no key").layout.specials.clone()
     }
 }
 
@@ -837,10 +1195,34 @@ pub struct SecretKey {
 }
 
 impl SecretKey {
+    /// Uniform ternary secret.
     pub fn keygen(ring: &C127Ring, seeds: &SeedSource) -> Self {
         let seed = seeds.draw(b"c127ctct/sk");
         let mut st = stream(ds::KEYGEN, &seed, b"c127ctct_sk", &[]);
         let s: Vec<i8> = (0..ring.rlen()).map(|_| st.next_mod(3) as i8 - 1).collect();
+        Self::from_coeffs(ring, s)
+    }
+
+    /// Sparse ternary secret: exactly `weight` nonzero coefficients (in the basis `X^x eta_w`), positions uniform
+    /// without replacement, signs uniform. The secret of sparse-secret encapsulation.
+    pub fn keygen_sparse(ring: &C127Ring, weight: usize, seeds: &SeedSource) -> Self {
+        let rl = ring.rlen();
+        assert!(weight <= rl);
+        let seed = seeds.draw(b"c127ctct/sk_sparse");
+        let mut st = stream(ds::KEYGEN, &seed, b"c127ctct_sk_sparse", &[weight as u64]);
+        // Partial Fisher-Yates over the positions.
+        let mut pos: Vec<u32> = (0..rl as u32).collect();
+        let mut s = vec![0i8; rl];
+        for i in 0..weight {
+            let j = i + st.next_below((rl - i) as u64) as usize;
+            pos.swap(i, j);
+            s[pos[i] as usize] = if st.next_byte() & 1 == 0 { 1 } else { -1 };
+        }
+        Self::from_coeffs(ring, s)
+    }
+
+    pub fn from_coeffs(ring: &C127Ring, s: Vec<i8>) -> Self {
+        assert_eq!(s.len(), ring.rlen());
         let s_eval = (0..ring.pr.len())
             .map(|j| {
                 let mut b: Vec<u64> = s.iter().map(|&v| ring.pr[j].from_i64(v as i64)).collect();
@@ -851,10 +1233,19 @@ impl SecretKey {
         Self { s, s_eval }
     }
 
-    /// `(X -> X^h)(s)` in the evaluation domain modulo every prime of `Q P`.
-    fn galois(&self, ring: &C127Ring, h: usize) -> Vec<Vec<u64>> {
-        let (n, rl) = (ring.n, ring.rlen());
-        (0..=L).map(|j| (0..rl).map(|i| self.s_eval[j][(i / n) * n + ring.galois_index(j, h, i % n)]).collect()).collect()
+    /// `sum |s_i|` over the coefficients.
+    pub fn l1(&self) -> u64 {
+        self.s.iter().map(|v| v.unsigned_abs() as u64).sum()
+    }
+
+    /// `(X -> X^h)(s)` in the evaluation domain modulo every prime of the ring.
+    pub fn galois(&self, ring: &C127Ring, h: usize) -> Vec<Vec<u64>> {
+        self.automorphism(ring, h, 0)
+    }
+
+    /// `(X -> X^h, W -> sigma^rot(W))(s)` in the evaluation domain modulo every prime of the ring.
+    pub fn automorphism(&self, ring: &C127Ring, h: usize, rot: usize) -> Vec<Vec<u64>> {
+        (0..ring.pr.len()).map(|j| ring.automorphism_eval(j, &self.s_eval[j], h, rot)).collect()
     }
 }
 
@@ -878,7 +1269,7 @@ pub struct ConvOperand {
 
 /// Bytes per `Z_Q` coefficient on the wire.
 pub fn q_bytes() -> usize {
-    (RNS_PRIMES[..L].iter().map(|p| 64 - p.leading_zeros() as usize).sum::<usize>()).div_ceil(8)
+    (RNS_PRIMES[..2].iter().map(|p| 64 - p.leading_zeros() as usize).sum::<usize>()).div_ceil(8)
 }
 
 /// Bits per `Z_{q_out}` coefficient on the (bit-packed) output wire.
@@ -893,7 +1284,12 @@ impl RVecCt {
     }
 
     pub fn expand_a(ring: &C127Ring, seed_a: &Digest, k: usize) -> Vec<Vec<u64>> {
-        (0..L)
+        Self::expand_a_level(ring, seed_a, k, ring.l)
+    }
+
+    /// The expansion of `seed_a` over the data primes `0..lvl`.
+    pub fn expand_a_level(ring: &C127Ring, seed_a: &Digest, k: usize, lvl: usize) -> Vec<Vec<u64>> {
+        (0..lvl)
             .map(|j| {
                 let mut a = vec![0u64; k * ring.rlen()];
                 par_chunks_mut(&mut a, ring.rlen(), |kk, row| {
@@ -990,12 +1386,14 @@ impl OutCt {
     }
 }
 
-/// Coefficient-wise sum of two `[component][prime][point]` ciphertexts over the primes of `Q`.
-fn add_parts(ring: &C127Ring, a: &mut [Vec<Vec<u64>>; 2], b: &[Vec<Vec<u64>>; 2]) {
+/// Coefficient-wise sum of two `[component][prime][point]` ciphertexts over the primes of `a` (a prefix of the
+/// data primes).
+pub(crate) fn add_parts(ring: &C127Ring, a: &mut [Vec<Vec<u64>>; 2], b: &[Vec<Vec<u64>>; 2]) {
     for (dc, oc) in a.iter_mut().zip(b) {
-        for j in 0..L {
+        assert!(oc.len() >= dc.len());
+        for (j, d) in dc.iter_mut().enumerate() {
             let pr = &ring.pr[j];
-            ring.par_zip2(&mut dc[j], &oc[j], |d, s| *d = pr.add(*d, s));
+            ring.par_zip2(d, &oc[j], |d, s| *d = pr.add(*d, s));
         }
     }
 }
@@ -1006,17 +1404,24 @@ pub enum KeyShape {
     R2,
 }
 
-/// Hybrid key-switching key to `s_X`: digit `i`, prime `j`: `b = -a s_X + T e + [j == i] (P mod q_i) s'`
-/// modulo `q_0 q_1 P`, `a` expanded from `seed_a`, `T` the noise multiple (`t`, or `t n` for orbit keys).
+/// Hybrid key-switching key to `s_X` with digit structure `layout`: digit `i`, key prime `j` (the data primes
+/// `0..layout.top()` then `layout.specials`): `b = -a s_X + T e + [j in group i] (P mod q_j) s'`, `a` expanded
+/// from `seed_a`, `T` the noise multiple (`t`, or `t n` for orbit keys), `P` the product of the special primes.
 pub struct KsKey {
     pub shape: KeyShape,
+    pub layout: KsLayout,
     pub seed_a: Digest,
     pub b: Vec<Vec<Vec<u64>>>,
     /// `R` keys only: the expansion of `seed_a`, `[i][j][18 n]`, kept by the evaluator.
-    a_r: Vec<Vec<Vec<u64>>>,
+    pub(crate) a_r: Vec<Vec<Vec<u64>>>,
 }
 
 impl KsKey {
+    /// Ring prime indices of the key's basis.
+    pub fn primes(&self) -> Vec<usize> {
+        self.layout.qp(self.layout.top())
+    }
+
     fn len(&self, ring: &C127Ring) -> usize {
         match self.shape {
             KeyShape::R => ring.rlen(),
@@ -1024,9 +1429,9 @@ impl KsKey {
         }
     }
 
-    /// Wire size: the seed plus `b` at 7 bytes per coefficient of `Z_{q_0 q_1 P}` per digit.
+    /// Wire size: the seed plus `b` at 7 bytes per coefficient of every key prime per digit.
     pub fn bytes(&self, ring: &C127Ring) -> usize {
-        32 + L * (L + 1) * self.len(ring) * 7
+        32 + self.layout.groups.len() * self.primes().len() * self.len(ring) * 7
     }
 
     /// `a` for digit `i`, prime `j`, `n` values per row (`R`: `18` rows; `R2`: `18 n` rows).
@@ -1038,6 +1443,7 @@ impl KsKey {
         }
     }
 
+    /// A key with the deployed layout ([`KsLayout::per_prime`] over every data prime).
     fn gen(
         ring: &C127Ring,
         sk: &SecretKey,
@@ -1047,19 +1453,38 @@ impl KsKey {
         seeds: &SeedSource,
         label: &[u8],
     ) -> Self {
+        Self::gen_layout(ring, sk, noise_mult, target, shape, KsLayout::per_prime(ring, ring.l), seeds, label)
+    }
+
+    /// Switching key from `target` (evaluation domain, indexed by ring prime) to `sk`, for `layout`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gen_layout(
+        ring: &C127Ring,
+        sk: &SecretKey,
+        noise_mult: u64,
+        target: &[Vec<u64>],
+        shape: KeyShape,
+        layout: KsLayout,
+        seeds: &SeedSource,
+        label: &[u8],
+    ) -> Self {
         let n = ring.n;
+        let kp = layout.qp(layout.top());
+        let specials = layout.specials.clone();
+        let pmod = |j: usize| specials.iter().fold(1u64, |acc, &s| mulmod(acc, ring.pr[s].p % ring.pr[j].p, ring.pr[j].p));
         let seed_a = seeds.draw(&[b"c127ctct/ksk_a/".as_slice(), label].concat());
         let seed_e = seeds.draw(&[b"c127ctct/ksk_e/".as_slice(), label].concat());
         let len = match shape {
             KeyShape::R => ring.rlen(),
             KeyShape::R2 => ring.r2len(),
         };
-        let mut key = KsKey { shape, seed_a, b: Vec::new(), a_r: Vec::new() };
+        let groups = layout.groups.clone();
+        let mut key = KsKey { shape, layout, seed_a, b: Vec::new(), a_r: Vec::new() };
         if shape == KeyShape::R {
-            key.a_r = (0..L)
+            key.a_r = (0..groups.len())
                 .map(|i| {
-                    (0..=L)
-                        .map(|j| {
+                    kp.iter()
+                        .map(|&j| {
                             let mut a = vec![0u64; len];
                             key.a_rows(ring, i, j, 0, &mut a);
                             a
@@ -1068,17 +1493,18 @@ impl KsKey {
                 })
                 .collect();
         }
-        let b = (0..L)
+        let b = (0..groups.len())
             .map(|i| {
-                (0..=L)
-                    .map(|j| {
+                kp.iter()
+                    .enumerate()
+                    .map(|(kj, &j)| {
                         let pr = &ring.pr[j];
                         let mut e = vec![0u64; len];
                         par_chunks_mut(&mut e, n, |row, dst| {
                             let mut tmp = vec![0i64; n];
                             cbd1(&mut stream(ds::NOISE, &seed_e, b"c127ctct_ksk_e", &[i as u64, row as u64]), &mut tmp);
                             for (d, &v) in dst.iter_mut().zip(&tmp) {
-                                *d = pr.from_i64(noise_mult as i64 * v);
+                                *d = pr.from_i128(noise_mult as i128 * v as i128);
                             }
                         });
                         match shape {
@@ -1086,11 +1512,11 @@ impl KsKey {
                             KeyShape::R2 => ring.fwd_r2(j, &mut e),
                         }
                         let s = &sk.s_eval[j];
-                        let gadget = (j == i).then(|| pr.ctx().to_mont(RNS_PRIMES[L] % pr.p));
+                        let gadget = (groups[i].0 <= j && j < groups[i].1).then(|| pr.ctx().to_mont(pmod(j)));
                         par_chunks_mut(&mut e, n, |row, dst| {
                             let mut a = vec![0u64; n];
                             match shape {
-                                KeyShape::R => a.copy_from_slice(&key.a_r[i][j][row * n..(row + 1) * n]),
+                                KeyShape::R => a.copy_from_slice(&key.a_r[i][kj][row * n..(row + 1) * n]),
                                 KeyShape::R2 => key.a_rows(ring, i, j, row, &mut a),
                             }
                             for (z, d) in dst.iter_mut().enumerate() {
@@ -1256,7 +1682,7 @@ impl<'r> C127CtCt<'r> {
         let sk = SecretKey::keygen(ring, seeds);
         let (n, nn) = (ring.n, ring.n * ring.n);
         let sz = || -> Vec<Vec<u64>> {
-            (0..=L).map(|j| (0..ring.r2len()).map(|idx| sk.s_eval[j][(idx / nn) * n + idx % n]).collect()).collect()
+            (0..ring.pr.len()).map(|j| (0..ring.r2len()).map(|idx| sk.s_eval[j][(idx / nn) * n + idx % n]).collect()).collect()
         };
         let sxz: Vec<Vec<u64>> = sz()
             .into_iter()
@@ -1301,7 +1727,7 @@ impl<'r> C127CtCt<'r> {
             m.iter().zip(&e).map(|(&m, &e)| m + t * e).collect()
         });
         let a = RVecCt::expand_a(ring, &seed_a, k);
-        let b = (0..L)
+        let b = (0..ring.l)
             .map(|j| {
                 let pr = &ring.pr[j];
                 let mut b = vec![0u64; k * rl];
@@ -1329,7 +1755,7 @@ impl<'r> C127CtCt<'r> {
         assert_eq!(plain.len(), ct.k * rl);
         let coeffs: Vec<Vec<i64>> = par_map(ct.k, |kk| self.tm.encode(&plain[kk * rl..(kk + 1) * rl], n));
         let (mut b, mut a) = (ct.b.clone(), ct.a.clone());
-        for j in 0..L {
+        for j in 0..ct.b.len() {
             let pr = &ring.pr[j];
             let pe: Vec<Vec<u64>> = par_map(ct.k, |kk| {
                 let mut c: Vec<u64> = coeffs[kk].iter().map(|&v| pr.from_i64(v)).collect();
@@ -1404,7 +1830,7 @@ impl<'r> C127CtCt<'r> {
     /// exceed its modulus. The operand's support must still fit the ring (it does by construction).
     pub fn lora_forward_operand(&self, x: &ConvOperand, ct_a: &RVecCt, ct_b: &RVecCt, sh: &LoraShape) -> Result<OutCt, String> {
         let b = noise_bound_left(self.ring.n, self.t(), self.ring.gamma_w, self.mode, sh, x.coeff_bound);
-        let (lq, lq0, lqo) = ((self.ring.q_data() as f64).log2(), (RNS_PRIMES[0] as f64).log2(), (Q_OUT as f64).log2());
+        let (lq, lq0, lqo) = ((self.ring.q_data() as f64).log2(), (self.ring.pr[0].p as f64).log2(), (self.ring.pr[self.ring.out_idx()].p as f64).log2());
         if !(b.stage2 < lq - 1.0 && b.out_q0 < lq0 - 1.0 && b.out < lqo - 1.0) {
             return Err(format!("left operand bound 2^{:.1} does not fit: {b:?}", x.coeff_bound.log2()));
         }
@@ -1419,8 +1845,10 @@ impl<'r> C127CtCt<'r> {
         let (n, rl, kdim) = (ring.n, ring.rlen(), left.k);
         assert_eq!(right.k, kdim);
         let (nn, n2) = (n * n, 2 * n);
-        let mut c: [Vec<Vec<u64>>; 4] = std::array::from_fn(|_| vec![vec![0u64; ring.r2len()]; L]);
-        let planes = par_map(L * DEG_W, |jl| {
+        let lv = left.b.len();
+        assert_eq!(right.b.len(), lv);
+        let mut c: [Vec<Vec<u64>>; 4] = std::array::from_fn(|_| vec![vec![0u64; ring.r2len()]; lv]);
+        let planes = par_map(lv * DEG_W, |jl| {
             let (j, l) = (jl / DEG_W, jl % DEG_W);
             let pr = &ring.pr[j];
             let gather = |ct: &RVecCt| -> Vec<u64> {
@@ -1464,14 +1892,16 @@ impl<'r> C127CtCt<'r> {
         let rp = r.next_multiple_of(4);
         let (nn, n2, cols) = (n * n, 2 * n, rp + n);
         // `b_v` with `Z` in the coefficient domain (slots stay evaluated): one inverse NTT per row.
-        let bz: Vec<Vec<u64>> = (0..L)
+        let lv = left.b.len();
+        assert_eq!(right.b.len(), lv);
+        let bz: Vec<Vec<u64>> = (0..lv)
             .map(|j| {
                 let mut v = right.b[j].clone();
                 ring.pr[j].ntt_rows(&mut v, true);
                 v
             })
             .collect();
-        let planes = par_map(L * DEG_W, |jl| {
+        let planes = par_map(lv * DEG_W, |jl| {
             let (j, l) = (jl / DEG_W, jl % DEG_W);
             let pr = &ring.pr[j];
             let mut lm = vec![0u64; n2 * kdim];
@@ -1491,8 +1921,8 @@ impl<'r> C127CtCt<'r> {
             mod_gemm_abt(pr, &lm, &rm, n2, cols, kdim, &mut out);
             (j, l, out)
         });
-        let mut c01: [Vec<Vec<u64>>; 2] = std::array::from_fn(|_| vec![vec![0u64; r * rl]; L]);
-        let mut c23: [Vec<Vec<u64>>; 2] = std::array::from_fn(|_| vec![vec![0u64; ring.r2len()]; L]);
+        let mut c01: [Vec<Vec<u64>>; 2] = std::array::from_fn(|_| vec![vec![0u64; r * rl]; lv]);
+        let mut c23: [Vec<Vec<u64>>; 2] = std::array::from_fn(|_| vec![vec![0u64; ring.r2len()]; lv]);
         for (j, l, out) in planes {
             for xp in 0..n2 {
                 let (hx, x) = (xp / n, xp % n);
@@ -1506,96 +1936,24 @@ impl<'r> C127CtCt<'r> {
         TensorCtRank { r, c01, c23 }
     }
 
-    /// `(u - delta) / P` modulo `Q`, `delta = T [u T^{-1}]_P`, so the result is unchanged modulo `T`.
-    pub(crate) fn mod_down(&self, mut u: Vec<Vec<u64>>, shape: Shape, tmul: u64) -> Vec<Vec<u64>> {
-        let ring = self.ring;
-        let pp = &ring.pr[L];
-        let mut r = std::mem::take(&mut u[L]);
-        ring.inv(L, shape, &mut r);
-        let tinv = pp.ctx().to_mont(invmod(tmul % pp.p, pp.p));
-        let w: Vec<i64> = par_map_slice(&r, |&v| pp.centered(pp.mul(v, tinv)));
-        drop(r);
-        (0..L)
-            .map(|j| {
-                let pr = &ring.pr[j];
-                let tm = pr.ctx().to_mont(tmul % pr.p);
-                let pinv = pr.ctx().to_mont(invmod(RNS_PRIMES[L] % pr.p, pr.p));
-                let mut delta: Vec<u64> = par_map_slice(&w, |&wv| pr.mul(pr.from_i64(wv), tm));
-                ring.fwd(j, shape, &mut delta);
-                let mut v = std::mem::take(&mut u[j]);
-                ring.par_zip2(&mut v, &delta, |d, s| *d = pr.mul(pr.sub(*d, s), pinv));
-                v
-            })
-            .collect()
+    /// [`C127Ring::mod_down`] by the deployed special prime, keeping the plaintext modulo `tmul`.
+    pub(crate) fn mod_down(&self, u: Vec<Vec<u64>>, shape: Shape, tmul: u64) -> Vec<Vec<u64>> {
+        self.ring.mod_down(u, shape, tmul, &self.ring.specials)
     }
 
-    /// RNS digits `[c]_{q_i}` (centered) in the evaluation domain modulo every prime of `Q P`: `[i][j]`.
+    /// [`C127Ring::mod_up`] with one digit per data prime (the deployed layout).
     pub(crate) fn mod_up(&self, c: &[Vec<u64>], shape: Shape) -> Vec<Vec<Vec<u64>>> {
-        let ring = self.ring;
-        (0..L)
-            .map(|i| {
-                let mut coef = c[i].clone();
-                ring.inv(i, shape, &mut coef);
-                let pri = &ring.pr[i];
-                let digit: Vec<i64> = par_map_slice(&coef, |&v| pri.centered(v));
-                drop(coef);
-                (0..=L)
-                    .map(|j| {
-                        if j == i {
-                            return c[i].clone();
-                        }
-                        let pr = &ring.pr[j];
-                        let mut d: Vec<u64> = par_map_slice(&digit, |&v| pr.from_i64(v));
-                        ring.fwd(j, shape, &mut d);
-                        d
-                    })
-                    .collect()
-            })
-            .collect()
+        self.ring.mod_up(c, shape, &KsLayout::per_prime(self.ring, c.len()))
     }
 
     pub(crate) fn zero_qp(&self, shape: Shape) -> QpPair {
-        std::array::from_fn(|_| vec![vec![0u64; shape.len(self.ring)]; L + 1])
+        self.ring.zero_qp(shape, self.ring.l, self.ring.specials.len())
     }
 
-    /// `u_0 += <digits, b>`, `u_1 += <digits, a>` modulo `Q P` for an `R2` key on `R2` data. One pass per prime:
-    /// both components and all `L` digits share the digit loads and one lazy `u128` reduction (`L p^2 < p 2^64`).
     pub(crate) fn ks_acc_r2key(&self, digits: &[Vec<Vec<u64>>], key: &KsKey, u: &mut QpPair) {
-        assert_eq!(key.shape, KeyShape::R2);
-        assert_eq!(digits.len(), L);
-        let ring = self.ring;
-        let n = ring.n;
-        let rows_per = (4096 / n).max(1);
-        let chunk = n * rows_per;
-        for j in 0..=L {
-            let pr = &ring.pr[j];
-            let [u0, u1] = u;
-            let u1p = SyncPtr(u1[j].as_mut_ptr());
-            par_chunks_mut(&mut u0[j], chunk, |cidx, dst0| {
-                let off = cidx * chunk;
-                // SAFETY: chunk `cidx` of `u_1` is touched only by this task; same length as `u_0`.
-                let dst1 = unsafe { std::slice::from_raw_parts_mut(u1p.get().add(off), dst0.len()) };
-                let mut a = [[0u64; 4096]; L];
-                for (i, ai) in a.iter_mut().enumerate() {
-                    key.a_rows(ring, i, j, cidx * rows_per, &mut ai[..dst0.len()]);
-                }
-                for (k, (o0, o1)) in dst0.iter_mut().zip(dst1.iter_mut()).enumerate() {
-                    let (mut s0, mut s1) = (0u128, 0u128);
-                    for i in 0..L {
-                        let dv = digits[i][j][off + k] as u128;
-                        s0 += dv * key.b[i][j][off + k] as u128;
-                        s1 += dv * a[i][k] as u128;
-                    }
-                    *o0 = pr.add(*o0, pr.ctx().redc(s0));
-                    *o1 = pr.add(*o1, pr.ctx().redc(s1));
-                }
-            });
-        }
+        self.ring.ks_acc_r2key(digits, key, u)
     }
 
-    /// `u_0 += <sigma^rot(digits), b>`, `u_1 += <sigma^rot(digits), a>` modulo `Q P` with `R`-sized keys
-    /// (`rot` rotates slot planes, so digits decomposed once serve every automorphism of the same ciphertext).
-    /// Element `blk` of an [`Shape::RVec`] uses `key_of(blk)` (`None` skips it); `R2` data is one element.
     fn ks_acc_rkey<'k>(
         &self,
         digits: &[Vec<Vec<u64>>],
@@ -1604,42 +1962,7 @@ impl<'r> C127CtCt<'r> {
         key_of: impl Fn(usize) -> Option<&'k KsKey> + Sync,
         u: &mut QpPair,
     ) {
-        let ring = self.ring;
-        let (n, rl) = (ring.n, ring.rlen());
-        let f = shape.fiber(n);
-        let rows_per = (4096 / f).max(1);
-        debug_assert!(n.is_power_of_two());
-        let (sh, mask) = (n.trailing_zeros(), n - 1);
-        // Source row of `sigma^rot`, per slot: `((l + rot) mod 18) n`.
-        let rot_base: [usize; DEG_W] = std::array::from_fn(|l| ((l + rot) % DEG_W) * n);
-        let src_row = |row: usize| rot_base[row >> sh] + (row & mask);
-        for (i, di) in digits.iter().enumerate() {
-            for (j, d) in di.iter().enumerate() {
-                let pr = &ring.pr[j];
-                for (comp, uc) in u.iter_mut().enumerate() {
-                    par_chunks_mut(&mut uc[j], f * rows_per, |cidx, dst| {
-                        let g0 = cidx * rows_per;
-                        let (mut blk, mut row) = (g0 / rl, g0 % rl);
-                        let mut key = key_of(blk);
-                        for drow in dst.chunks_exact_mut(f) {
-                            if row == rl {
-                                (blk, row) = (blk + 1, 0);
-                                key = key_of(blk);
-                            }
-                            let r = row;
-                            row += 1;
-                            let Some(key) = key else { continue };
-                            debug_assert_eq!(key.shape, KeyShape::R);
-                            let kv = if comp == 0 { key.b[i][j][r] } else { key.a_r[i][j][r] };
-                            let s0 = (blk * rl + src_row(r)) * f;
-                            for (o, &dv) in drow.iter_mut().zip(&d[s0..s0 + f]) {
-                                *o = pr.add(*o, pr.mul(dv, kv));
-                            }
-                        }
-                    });
-                }
-            }
-        }
+        self.ring.ks_acc_rkey(digits, shape, (1, rot), key_of, u)
     }
 
     pub(crate) fn mod_down_pair(&self, u: QpPair, shape: Shape) -> QpPair {
@@ -1682,11 +2005,13 @@ impl<'r> C127CtCt<'r> {
     pub(crate) fn untwist_s_z(&self, c: &[Vec<u64>], u: &mut QpPair) {
         let ring = self.ring;
         let gk = self.keys.galois.as_ref().expect("orbit keys");
+        let (lq, sp) = (ring.l, ring.sp());
+        assert_eq!(sp, lq, "the orbit untwist runs on the deployed layout");
         let (n, rl, b5) = (ring.n, ring.rlen(), gk.b5);
         let orbits: Vec<_> = (0..n).map(|o| orbit_params(n, b5, o)).collect();
         let shape = Shape::RVec(n);
         // Gather `sigma_G^{-1}(p_g)`: entry `x` is `c(x', z_g(x'))` with `x' = index of G^{-1} e(x)`.
-        let gathered: Vec<Vec<u64>> = (0..L)
+        let gathered: Vec<Vec<u64>> = (0..lq)
             .map(|j| {
                 let mut out = vec![0u64; n * rl];
                 par_chunks_mut(&mut out, rl, |o, blk| {
@@ -1708,14 +2033,14 @@ impl<'r> C127CtCt<'r> {
         let [v0, v1] = v;
         let v1m = self.mod_down(v1, shape, self.t() * n as u64);
         let mut w: QpPair = [
-            (0..=L).map(|j| self.galois_blocks(j, &v0[j], |o| orbits[o].3)).collect(),
-            vec![vec![0u64; n * rl]; L + 1],
+            (0..=lq).map(|j| self.galois_blocks(j, &v0[j], |o| orbits[o].3)).collect(),
+            vec![vec![0u64; n * rl]; lq + 1],
         ];
         drop(v0);
-        let mut h: Vec<Vec<u64>> = (0..L).map(|j| self.galois_blocks(j, &v1m[j], |o| orbits[o].3)).collect();
-        for j in 0..L {
+        let mut h: Vec<Vec<u64>> = (0..lq).map(|j| self.galois_blocks(j, &v1m[j], |o| orbits[o].3)).collect();
+        for j in 0..lq {
             let pr = &ring.pr[j];
-            let pm = pr.ctx().to_mont(RNS_PRIMES[L] % pr.p);
+            let pm = pr.ctx().to_mont(ring.pr[sp].p % pr.p);
             for o in (0..n).filter(|&o| orbits[o].2 == 0) {
                 for (d, s) in w[1][j][o * rl..(o + 1) * rl].iter_mut().zip(&mut h[j][o * rl..(o + 1) * rl]) {
                     *d = pr.mul(*s, pm);
@@ -1727,7 +2052,7 @@ impl<'r> C127CtCt<'r> {
         drop(h);
         // Scatter orbit `g`'s `R` element back to the points `(x, z_g(x))`.
         for (uc, wc) in u.iter_mut().zip(&w) {
-            for j in 0..=L {
+            for j in 0..=lq {
                 let pr = &ring.pr[j];
                 let src = &wc[j];
                 par_chunks_mut(&mut uc[j], n, |row, dst| {
@@ -1814,7 +2139,7 @@ impl<'r> C127CtCt<'r> {
                     v
                 })
                 .collect();
-            add_parts(ring, &mut out, &[rot, vec![vec![0u64; shape.len(ring)]; L]]);
+            add_parts(ring, &mut out, &[rot, vec![vec![0u64; shape.len(ring)]; d[0].len()]]);
         }
         add_parts(ring, &mut out, &self.mod_down_pair(u, shape));
         out
@@ -1855,12 +2180,14 @@ impl<'r> C127CtCt<'r> {
     fn mod_down_to_q0(&self, mut u: Vec<Vec<u64>>) -> Vec<u64> {
         let ring = self.ring;
         let t = self.t();
-        let (q0, q1, p) = (RNS_PRIMES[0], RNS_PRIMES[1], RNS_PRIMES[L]);
-        let (pr0, pr1, pp) = (&ring.pr[0], &ring.pr[1], &ring.pr[L]);
+        let sp = ring.sp();
+        assert_eq!((ring.l, sp), (2, 2), "the output path runs on the deployed two-prime chain");
+        let (q0, q1, p) = (ring.pr[0].p, ring.pr[1].p, ring.pr[sp].p);
+        let (pr0, pr1, pp) = (&ring.pr[0], &ring.pr[1], &ring.pr[sp]);
         let mut r1 = std::mem::take(&mut u[1]);
         ring.inv_r2(1, &mut r1);
-        let mut rp = std::mem::take(&mut u[L]);
-        ring.inv_r2(L, &mut rp);
+        let mut rp = std::mem::take(&mut u[sp]);
+        ring.inv_r2(sp, &mut rp);
         // `v = [u t^{-1}]_{P q_1}` by CRT from its residues, centered, then `delta = t v` reduced modulo `q_0`
         // without leaving Montgomery form: `v = a + P h - [v > P q_1 / 2] P q_1`.
         let (c0, c1, cp) = (pr0.ctx(), pr1.ctx(), pp.ctx());
@@ -1896,10 +2223,10 @@ impl<'r> C127CtCt<'r> {
     /// `|delta| <= t q_0 / 2`. Modulo `q_out` the term `q_out c` vanishes: `c' = -t q_0^{-1} w`,
     /// `w = [q_out t^{-1} c]_{q_0}`. Returns canonical residues modulo `q_out`.
     fn switch_q0_to_out(&self, v: &[u64]) -> Vec<u64> {
-        let (pr0, po) = (&self.ring.pr[0], &self.ring.pr[OUT]);
-        let (q0, t) = (RNS_PRIMES[0], self.t());
-        let k0 = pr0.ctx().to_mont(mulmod(Q_OUT % q0, invmod(t % q0, q0), q0));
-        let ko = po.ctx().to_mont(mulmod(Q_OUT - t % Q_OUT, invmod(q0 % Q_OUT, Q_OUT), Q_OUT));
+        let (pr0, po) = (&self.ring.pr[0], &self.ring.pr[self.ring.out_idx()]);
+        let (q0, qo, t) = (pr0.p, po.p, self.t());
+        let k0 = pr0.ctx().to_mont(mulmod(qo % q0, invmod(t % q0, q0), q0));
+        let ko = po.ctx().to_mont(mulmod(qo - t % qo, invmod(q0 % qo, qo), qo));
         par_map_slice(v, |&c| po.ctx().from_mont(po.mul(po.from_i64(pr0.centered(pr0.mul(c, k0))), ko)))
     }
 
@@ -1910,9 +2237,9 @@ impl<'r> C127CtCt<'r> {
         let mut u = self.relin_accumulate(&tc.c[2], &tc.c[3]);
         let [c0, c1, _, _] = tc.c;
         for (uc, cc) in u.iter_mut().zip([c0, c1]) {
-            for j in 0..L {
+            for j in 0..ring.l {
                 let pr = &ring.pr[j];
-                let pm = pr.ctx().to_mont(RNS_PRIMES[L] % pr.p);
+                let pm = pr.ctx().to_mont(ring.pr[ring.sp()].p % pr.p);
                 ring.par_zip2(&mut uc[j], &cc[j], |d, s| *d = pr.add(*d, pr.mul(s, pm)));
             }
         }
@@ -1924,22 +2251,23 @@ impl<'r> C127CtCt<'r> {
     pub fn decrypt_out(&self, ct: &OutCt) -> (Vec<i64>, f64) {
         let ring = self.ring;
         let (n, nn) = (ring.n, ring.n * ring.n);
-        let pr = &ring.pr[OUT];
-        let s = &self.keys.sk.s_eval[OUT];
+        let out = ring.out_idx();
+        let pr = &ring.pr[out];
+        let s = &self.keys.sk.s_eval[out];
         assert!(ct.d.iter().all(|c| c.len() == ring.r2len()));
         let mut m: Vec<u64> = par_map_slice(&ct.d[1], |&v| pr.ctx().to_mont(v));
-        ring.fwd_r2(OUT, &mut m);
+        ring.fwd_r2(out, &mut m);
         par_chunks_mut(&mut m, n, |row, dst| {
             let sv = s[row];
             for d in dst {
                 *d = pr.mul(*d, sv);
             }
         });
-        ring.inv_r2(OUT, &mut m);
+        ring.inv_r2(out, &mut m);
         ring.par_zip2(&mut m, &ct.d[0], |d, c| *d = pr.add(*d, pr.ctx().to_mont(c)));
         let t = self.t();
         // The message is `q_out (q_0 q_1)^{-1} m` modulo `t`; undo the factor.
-        let fix = mulmod(mulmod(RNS_PRIMES[0] % t, RNS_PRIMES[1] % t, t), invmod(Q_OUT % t, t), t) as i64;
+        let fix = mulmod(mulmod(ring.pr[0].p % t, ring.pr[1].p % t, t), invmod(pr.p % t, t), t) as i64;
         let mx = par_map(m.len().div_ceil(1 << 14), |c| {
             m[c << 14..((c + 1) << 14).min(m.len())].iter().map(|&v| pr.centered(v).unsigned_abs()).max().unwrap_or(0)
         })
@@ -1957,7 +2285,7 @@ impl<'r> C127CtCt<'r> {
         let ring = self.ring;
         let (n, nn) = (ring.n, ring.n * ring.n);
         assert!(comps.len() == 2 || comps.len() == 4);
-        let res: Vec<Vec<u64>> = (0..L)
+        let res: Vec<Vec<u64>> = (0..ring.l)
             .map(|j| {
                 let pr = &ring.pr[j];
                 let s = &self.keys.sk.s_eval[j];
@@ -1984,7 +2312,7 @@ impl<'r> C127CtCt<'r> {
     pub fn decrypt_rvec(&self, ct: &RVecCt) -> (Vec<i64>, f64) {
         let ring = self.ring;
         let rl = ring.rlen();
-        let res: Vec<Vec<u64>> = (0..L)
+        let res: Vec<Vec<u64>> = (0..ring.l)
             .map(|j| {
                 let pr = &ring.pr[j];
                 let mut out = vec![0u64; ct.k * rl];
@@ -2006,7 +2334,8 @@ impl<'r> C127CtCt<'r> {
     }
 
     fn crt_center_mod_t(&self, r0: &[u64], r1: &[u64]) -> (Vec<i64>, f64) {
-        let (q0, q1) = (RNS_PRIMES[0], RNS_PRIMES[1]);
+        assert_eq!(self.ring.l, 2, "two-prime CRT decryption of the deployed chain");
+        let (q0, q1) = (self.ring.pr[0].p, self.ring.pr[1].p);
         let q0inv = invmod(q0 % q1, q1);
         let qq = q0 as u128 * q1 as u128;
         let t = self.t() as i128;
@@ -2095,7 +2424,7 @@ impl<'r> C127CtCt<'r> {
     /// Asserts the worst-case noise of every stage fits its modulus.
     pub fn check_noise(&self, sh: &LoraShape) -> NoiseBound {
         let b = self.lora_noise_bound_log2(sh);
-        let (lq, lq0, lqo) = ((self.ring.q_data() as f64).log2(), (RNS_PRIMES[0] as f64).log2(), (Q_OUT as f64).log2());
+        let (lq, lq0, lqo) = ((self.ring.q_data() as f64).log2(), (self.ring.pr[0].p as f64).log2(), (self.ring.pr[self.ring.out_idx()].p as f64).log2());
         assert!(b.stage2 < lq - 1.0, "worst-case stage-2 noise 2^{:.1} exceeds Q / 2", b.stage2);
         assert!(b.out_q0 < lq0 - 1.0, "worst-case output noise 2^{:.1} exceeds q_0 / 2", b.out_q0);
         assert!(b.out < lqo - 1.0, "worst-case output noise 2^{:.1} exceeds q_out / 2", b.out);
@@ -2125,18 +2454,19 @@ pub fn noise_bound(n: usize, t: u64, gamma_w: u64, mode: RelinMode, sh: &LoraSha
 /// [`noise_bound`] with the left operand's coefficients bounded by `left` instead of a fresh `1.5 t`.
 pub fn noise_bound_left(n: usize, t: u64, gamma_w: u64, mode: RelinMode, sh: &LoraShape, left: f64) -> NoiseBound {
     let (t, n, g) = (t as f64, n as f64, gamma_w as f64);
-    let qmax = RNS_PRIMES[..L].iter().copied().max().unwrap() as f64;
-    let (p, q1) = (RNS_PRIMES[L] as f64, RNS_PRIMES[1] as f64);
+    let lq = 2usize;
+    let qmax = RNS_PRIMES[..lq].iter().copied().max().unwrap() as f64;
+    let (p, q1) = (RNS_PRIMES[lq] as f64, RNS_PRIMES[1] as f64);
     let fresh = 1.5 * t;
     let b1 = sh.k1 as f64 * g * left * fresh;
     let round = t * (0.5 + 0.5 * n * g);
     // One hybrid key switch before its final rounding: digits times key noise over `exp` monomials, `/ P`.
-    let digit = |exp: f64| t * L as f64 * (qmax / 2.0) * exp * g / p;
+    let digit = |exp: f64| t * lq as f64 * (qmax / 2.0) * exp * g / p;
     let c2_term = match mode {
         RelinMode::HybridR2 => digit(n * n),
         // Per orbit, in units of `t n`: baby and giant digit terms, plus the baby `ModDown` rounding times
         // `s`; reassembly sums `n` orbits.
-        RelinMode::GaloisBsgs => t * n * (2.0 * L as f64 * (qmax / 2.0) * n * g / p + 0.5 * (1.0 + n * g)),
+        RelinMode::GaloisBsgs => t * n * (2.0 * lq as f64 * (qmax / 2.0) * n * g / p + 0.5 * (1.0 + n * g)),
     };
     let c3_term = digit(n * n);
     let b_relin = b1 + c2_term + c3_term + round;
@@ -2391,7 +2721,7 @@ mod tests {
         }
         gs.sort();
         assert_eq!(gs, (1..two_n).step_by(2).collect::<Vec<_>>(), "orbits are indexed by all of (Z/2n)^*");
-        for j in 0..=L {
+        for j in 0..=ring.l {
             let mut seen = vec![false; n * n];
             for &g in &gs {
                 for x in 0..n {
@@ -2419,7 +2749,7 @@ mod tests {
                     g[w * n + pos] += sign * f[w * n + x];
                 }
             }
-            for j in 0..=L {
+            for j in 0..=ring.l {
                 let pr = &ring.pr[j];
                 let (mut fe, mut ge): (Vec<u64>, Vec<u64>) =
                     (f.iter().map(|&v| pr.from_i64(v)).collect(), g.iter().map(|&v| pr.from_i64(v)).collect());
@@ -2469,7 +2799,7 @@ mod tests {
                     }
                 }
                 // #tooth: dropping `c_3` (the `a_u ⊛ a_v` trace) breaks decryption.
-                let zero = vec![vec![0u64; ring.r2len()]; L];
+                let zero = vec![vec![0u64; ring.r2len()]; ring.l];
                 let (bad, _) = fhe.decrypt_r2(&[&tc.c[0], &tc.c[1], &tc.c[2], &zero]);
                 assert_ne!(bad, p1);
 
@@ -2484,7 +2814,7 @@ mod tests {
                 let tr = fhe.tensor_rank(&ct_x, &ct_a, sh.r);
                 let tc_full = fhe.tensor(&ct_x, &ct_a);
                 for (h, c) in tr.c01.iter().enumerate() {
-                    let want: Vec<Vec<u64>> = (0..L).map(|j| ring.extract_cols(j, &tc_full.c[h][j], sh.r)).collect();
+                    let want: Vec<Vec<u64>> = (0..ring.l).map(|j| ring.extract_cols(j, &tc_full.c[h][j], sh.r)).collect();
                     assert_eq!(c, &want, "c_{h} columns");
                 }
                 assert!(tr.c23[0] == tc_full.c[2] && tr.c23[1] == tc_full.c[3]);
@@ -2535,9 +2865,9 @@ mod tests {
                 let mut u = fhe.relin_accumulate(&tc2.c[2], &tc2.c[3]);
                 let [c0, c1, _, _] = tc2.c;
                 for (uc, cc) in u.iter_mut().zip([c0, c1]) {
-                    for j in 0..L {
+                    for j in 0..ring.l {
                         let pr = &ring.pr[j];
-                        let pm = pr.ctx().to_mont(RNS_PRIMES[L] % pr.p);
+                        let pm = pr.ctx().to_mont(ring.pr[ring.sp()].p % pr.p);
                         ring.par_zip2(&mut uc[j], &cc[j], |d, s| *d = pr.add(*d, pr.mul(s, pm)));
                     }
                 }
@@ -2858,8 +3188,8 @@ mod tests {
     /// computation as `lean/Hfhss/C127OutputSwitch.lean` (`chain`, `fits`).
     fn exact_fits(qs: u128, t: u128, galois: bool) -> bool {
         let cd = |a: u128, b: u128| a.div_ceil(b);
-        let (q0, q1, p) = (RNS_PRIMES[0] as u128, RNS_PRIMES[1] as u128, RNS_PRIMES[L] as u128);
-        let (n, g, l, qmax) = (N_SECURE as u128, gamma_w() as u128, L as u128, q0.max(q1));
+        let (q0, q1, p) = (RNS_PRIMES[0] as u128, RNS_PRIMES[1] as u128, RNS_PRIMES[2] as u128);
+        let (n, g, l, qmax) = (N_SECURE as u128, gamma_w() as u128, 2u128, q0.max(q1));
         let sh = LoraShape::new(N_SECURE, 512, 5120, 32, 5120);
         let fresh = cd(3 * t, 2);
         let b1 = sh.k1 as u128 * g * fresh * fresh;
