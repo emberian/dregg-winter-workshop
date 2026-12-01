@@ -1153,11 +1153,14 @@ mod tests {
         L.get_or_init(|| Arc::new(AttnLayer::load(shard(), 3).expect("layer 3"))).clone()
     }
 
-    /// The prompt's token ids (chat template of `model::PROMPT`), `n` of them.
+    /// The prompt's token ids (chat template of `model::PROMPT`, 48 tokens), `n` of them; past the prompt, the tokens of
+    /// a fixed continuation (`CONTINUATION`) stand for the decoded ones.
     fn prompt_ids(n: usize) -> Vec<u32> {
+        const CONTINUATION: &str = "Each custodian holds only a share";
         let tok = hfhss_benches::qwen35_bridge::QwenBpeTokenizer::from_file(&model_dir().join("tokenizer.json")).expect("tokenizer.json in the model dir");
-        let ids = tok.encode_with_specials(&super::super::model::chat_render(None, super::super::model::PROMPT)).unwrap();
-        assert!(ids.len() >= n, "prompt has {} tokens", ids.len());
+        let mut ids = tok.encode_with_specials(&super::super::model::chat_render(None, super::super::model::PROMPT)).unwrap();
+        ids.extend(tok.encode(CONTINUATION).unwrap());
+        assert!(ids.len() >= n, "prompt and continuation have {} tokens", ids.len());
         ids[..n].to_vec()
     }
 
