@@ -22,6 +22,7 @@
 use aes::cipher::{BlockEncrypt, KeyInit, generic_array::GenericArray};
 use aes::{Aes128, Aes256};
 use dsig_binfield::ext::dot;
+use zeroize::Zeroize;
 
 use crate::field::{FIELD_BITS, FIELD_WORDS, Gf, from_words};
 use crate::ro::{DIGEST_BYTES, Ro};
@@ -107,6 +108,7 @@ fn children(s: &Seed, len: SeedLen, iv: &[u8; 16], tree: u32, node: u32) -> (See
         l[8 * k..8 * k + 8].copy_from_slice(&out[k].to_le_bytes());
         r[8 * k..8 * k + 8].copy_from_slice(&out[n + k].to_le_bytes());
     }
+    out.zeroize();
     (l, r)
 }
 
@@ -119,7 +121,9 @@ pub fn leaf_commit(key: &Seed, len: SeedLen, iv: &[u8; 16], tree: u32, leaf: u32
     ro.squeeze(&mut out[..b + DIGEST_BYTES]);
     let mut sd = [0u8; 32];
     sd[..b].copy_from_slice(&out[..b]);
-    (sd, out[b..b + DIGEST_BYTES].try_into().unwrap())
+    let com: Com = out[b..b + DIGEST_BYTES].try_into().unwrap();
+    out.zeroize();
+    (sd, com)
 }
 
 /// The leaf keys of a full tree of depth `k` from its root key.
@@ -209,6 +213,9 @@ pub fn convert(k: usize, nw: usize, mut fill: impl FnMut(usize, &mut [u64])) -> 
         }
     }
     // The last leaf has every bit set, so it carried all the way up: `cur` is the total.
+    for s in &mut stack {
+        s.zeroize();
+    }
     (cur, cols)
 }
 
