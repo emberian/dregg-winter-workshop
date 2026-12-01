@@ -36,11 +36,13 @@ come from the primal-uSVP function of `spikes/compact_mlwe_lwe_estimate.py` with
 - Cost per refresh ciphertext (147,456 values), derived: about 12 minutes on the RX 6750 XT (memory-capacity
   bound), 1.8 to 2.6 s on B200, 3.1 to 4.4 s on MI300X. Amortised over the KBN schedule (6.76 refresh
   ciphertexts per token with the slots full) that is 12 to 17 s per token on B200, against 10.0 s per token for
-  today's client refresh at 100 Mbit/s and 50 ms RTT (6.8 s with a single plaintext modulus). At this placement
-  and these parameters the client refresh stays cheaper in throughput on every device costed and much cheaper in
-  latency; the server-side refresh buys non-interactivity, not speed.
-- The smallest bit-exact implementation is a toy-parameter module of about 1,100 lines, mostly generalizing the
-  fixed two-prime RNS of `c127_ctct_lora.rs` to a modulus chain (section 6).
+  today's client refresh at 100 Mbit/s and 50 ms RTT (6.8 s with a single plaintext modulus). This comparison is
+  a cost-model result for one placement (KBN's 71 refresh points), one parameter set (`p = 1,032,193`,
+  `N = 294,912`) and one link (100 Mbit/s, 50 ms). Under those assumptions the client refresh is cheaper in
+  throughput on every device costed and much cheaper in latency. What would change it is listed at the end of
+  section 3.
+- The smallest bit-exact implementation is built: `crates/dark-pouw/src/c127_bootstrap.rs`, toy parameters
+  (`n = 4`, `p = 3,049`), checked against decrypt, round, re-encrypt (section 6 gives the status).
 
 ## 1. What the refresh has to compute
 
@@ -290,12 +292,28 @@ Per token, KBN as proposed (`notes/fhe-native-archs.md` line 70, `validation/res
 - **Break-even on the link.** At 10 Mbit/s the single-modulus client refresh is 36 s per token, above the B200
   figure. At 100 Mbit/s it is below.
 
-So at this parameter set the exact server-side refresh is slower than the client refresh on every device costed,
-in both throughput and latency, by 1.2 to 2.5 times on B200 and by orders of magnitude on the RX 6750 XT. The cost
-is structural to truncating about 20 bits exactly in one step. The full-range digit costs `~2 sqrt(p)` key switches
-and `~p` scalar products, and `p` is pinned near `2^20` by the int8 GEMM growth. Better digit polynomials
-(2024/115 reports `O(sqrt(p) e^(1/4))`-type improvements for the general case) change the constant, not the
-`sqrt(p)` and `p` terms.
+Scope of this result. It is a cost model, not a measurement. It holds at one placement (KBN as proposed: 71
+refresh points and about 997,000 refreshed values per token), one parameter set (`p = 1,032,193`, `N = 294,912`,
+the polynomial degrees of section 2), one link (100 Mbit/s, 50 ms RTT) and the devices costed. Under those
+assumptions the exact server-side refresh is slower than the client refresh in both throughput and latency: by
+1.2 to 2.5 times on B200 and by orders of magnitude on the RX 6750 XT. What would move it:
+
+- **Link speed.** The client refresh is linear in bytes and round trips. Below about 25 to 40 Mbit/s (where the
+  single-modulus client refresh reaches 12 to 17 s per token: `323 Mbit / rate + 3.55 s`), or at a much longer
+  RTT, the B200 refresh is cheaper in throughput.
+- **Values per refresh ciphertext.** The key-switch and scalar counts are per ciphertext, and a ciphertext holds
+  147,456 values. A schedule that refreshes fewer values per token (narrower refresh points, fewer of them)
+  scales the server cost down linearly. The single plaintext modulus also halves the client bytes; that is already in
+  the 6.8 s figure.
+- **Smaller digit polynomials.** The full-range digit costs `~2 sqrt(p)` key switches and `~p` scalar products,
+  and `p` is pinned near `2^20` by the int8 GEMM growth. Better polynomials (2024/115 reports
+  `O(sqrt(p) e^(1/4))`-type gains, and Chen-Han's degree `p` is half of the Hermite `2p - 1` the toy uses)
+  change the constant. A GBFV-style plaintext with lower noise growth per level (2024/1587 Table 1) would
+  shorten the chain and might bring `N = 147,456` back. Either would move the B200 figure toward or below the
+  client figure.
+- **Accelerator class.** The scalar step is an int8-matrix GEMM and the key switches are bandwidth- and
+  int8-bound. A part with several times B200's int8 or HBM rate moves the comparison proportionally. On parts
+  without an int8 matrix unit (RX 6750 XT) the scalar step alone exceeds the client refresh.
 
 ## 4. Placement
 
@@ -355,6 +373,27 @@ refresh key). Unpacking is one key switch to `s(Y^32)` plus traces over `Gal(R_b
 
 Goal: a refresh that is bit-identical to decrypt, `round(x M / p)`, re-encrypt, at toy parameters on the CPU,
 in a new module next to `c127_ctct_lora.rs`.
+
+**Status: built** as `crates/dark-pouw/src/c127_bootstrap.rs`, in five stages. Its arithmetic is self-contained:
+from the deployed module it reuses only `normal_basis_mul_table` and `DEG_W` (and `slot_matrices` in one test).
+The deployed key form, BGV drop and RNS digits are re-implemented over a runtime prime chain, because
+`c127_ctct_lora.rs` fixes `L = 2` at compile time.
+
+1. Slots modulo `p^e` (`SlotTr`, Teichmüller-lifted roots) and the C127 values encoding.
+2. `digit_retain_poly`: Hermite interpolation of multiplicity `e`, which covers the full-range digit
+   (degree `2p - 1`, not Chen-Han's `p`), the noise digit and the lift.
+3. A leveled toy BGV over primes `= 1 mod 127 * 2n * p^3`: BGV drop, alpha = 1 hybrid key switching and
+   relinearized products.
+4. The Galois group, hoisted linear maps by generalized diagonals, and the CoeffToSlot, `W`-decode and
+   values-to-plaintext matrices.
+5. ModRaise (BGV form), log-depth polynomial evaluation, `refresh` and `client_refresh`.
+
+The toy uses the actual weight of its dense ternary key for the noise bound
+(`(1 + 14 |s|_1) / 2 + 1`), and a single linear-map level per map (all 72 Galois elements) instead of the
+baby-step giant-step decomposition. Test results are listed with the commit that introduced them in the git
+log.
+
+The plan below was written before the build; the table of components still describes what each part reuses.
 
 **Toy parameters.**
 
