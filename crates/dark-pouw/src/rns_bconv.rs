@@ -190,8 +190,7 @@ impl Bconv {
     /// With `alpha = 1`, the conversion is C127's `ModUp` digit extension (`centred_{q_0}(x) mod p_j`), on
     /// canonical residues. Checks that on `x` against `PrimeRing::centered` / `from_i64` of the scheme's primes.
     pub fn matches_c127_digit_extension(ring: &crate::c127_ctct_lora::C127Ring, i: usize, x: &[u64]) -> bool {
-        use crate::c127_ctct_lora::L;
-        let targets: Vec<usize> = (0..=L).filter(|&j| j != i).collect();
+        let targets: Vec<usize> = (0..ring.l).chain(ring.specials.iter().copied()).filter(|&j| j != i).collect();
         let bc = Self::new(&[ring.pr[i].p], &targets.iter().map(|&j| ring.pr[j].p).collect::<Vec<_>>());
         let y = bc.convert(x, x.len());
         let pri = &ring.pr[i];

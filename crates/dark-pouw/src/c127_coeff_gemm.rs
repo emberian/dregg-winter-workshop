@@ -23,7 +23,7 @@
 //!
 //! `lean/Hfhss/C127CoeffGemm.lean` proves the decryption statement and the arithmetic of the GPU kernel.
 
-use crate::c127_ctct_lora::{mod_gemm_abt, C127CtCt, LoraShape, RVecCt, DEG_W, L, RNS_PRIMES};
+use crate::c127_ctct_lora::{mod_gemm_abt, C127CtCt, LoraShape, RVecCt, DEG_W, RNS_PRIMES};
 use crate::par::par_map;
 use crate::limb_gemm::gemm_at_w;
 use crate::par::par_chunks_mut;
@@ -132,7 +132,7 @@ impl C127CtCt<'_> {
             return Err(format!("output bound 2^{:.1} does not fit Q / 2 = 2^{:.1}", coeff_bound.log2(), lq - 1.0));
         }
         let gemm = |part: &Vec<Vec<u64>>| -> Vec<Vec<u64>> {
-            (0..L)
+            (0..part.len())
                 .map(|j| {
                     let pr = &self.ring.pr[j];
                     debug_assert_eq!(pr.p, RNS_PRIMES[j]);
@@ -162,7 +162,7 @@ impl C127CtCt<'_> {
         let sh = LoraShape::new(n, n, k_in, r, n);
         let slots = self.encode_a(w, &sh);
         let coeffs: Vec<Vec<i64>> = par_map(sh.k1, |kk| self.tm.encode(&slots[kk * rl..(kk + 1) * rl], n));
-        (0..L)
+        (0..self.ring.l)
             .map(|j| {
                 let pr = &self.ring.pr[j];
                 let mut v: Vec<u64> = coeffs.iter().flatten().map(|&c| pr.from_i64(c)).collect();
@@ -179,9 +179,10 @@ impl C127CtCt<'_> {
     pub fn tensor_plain_rank(&self, left: &RVecCt, wz: &[Vec<u64>], r: usize) -> RVecCt {
         let ring = self.ring;
         let (n, rl, kdim) = (ring.n, ring.rlen(), left.k);
-        assert!(r <= n && wz.len() == L && wz.iter().all(|v| v.len() == kdim * rl));
+        let lv = left.b.len();
+        assert!(r <= n && wz.len() == lv && wz.iter().all(|v| v.len() == kdim * rl));
         let (n2, rp) = (2 * n, r.next_multiple_of(4));
-        let planes = par_map(L * DEG_W, |jl| {
+        let planes = par_map(lv * DEG_W, |jl| {
             let (j, l) = (jl / DEG_W, jl % DEG_W);
             let mut lm = vec![0u64; n2 * kdim];
             let mut rm = vec![0u64; rp * kdim];
@@ -199,7 +200,7 @@ impl C127CtCt<'_> {
             mod_gemm_abt(&ring.pr[j], &lm, &rm, n2, rp, kdim, &mut out);
             (j, l, out)
         });
-        let mut c: [Vec<Vec<u64>>; 2] = std::array::from_fn(|_| vec![vec![0u64; r * rl]; L]);
+        let mut c: [Vec<Vec<u64>>; 2] = std::array::from_fn(|_| vec![vec![0u64; r * rl]; lv]);
         for (j, l, out) in planes {
             for xp in 0..n2 {
                 let (hx, x) = (xp / n, xp % n);

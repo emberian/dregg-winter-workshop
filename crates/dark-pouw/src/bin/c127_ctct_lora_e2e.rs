@@ -6,7 +6,7 @@
 //! (`--n` below `512` is for smoke runs only: it is not 128-bit secure).
 
 use dark_pouw::c127_ctct_lora::{
-    crt_t, q_bytes, C127CtCt, C127Ring, LoraShape, OutCt, RelinMode, DEG_W, L, N_SECURE, Q_OUT, RNS_PRIMES, T_PRIMES,
+    crt_t, q_bytes, C127CtCt, C127Ring, LoraShape, OutCt, RelinMode, DEG_W, N_SECURE, T_PRIMES,
 };
 use dark_pouw::limb_gemm::{gemm_at_w, transpose};
 use dark_pouw::xof::SeedSource;
@@ -140,7 +140,7 @@ fn main() {
                 ct_x.wire_bytes(&ring),
                 ct_a.wire_bytes(&ring) + ct_b.wire_bytes(&ring),
                 wire.len(),
-                2 * ring.r2len() * (64 - RNS_PRIMES[0].leading_zeros() as usize).div_ceil(8),
+                2 * ring.r2len() * (64 - ring.pr[0].p.leading_zeros() as usize).div_ceil(8),
                 4 * ring.r2len() * q_bytes()
             ));
             per_t.push(res);
@@ -160,10 +160,10 @@ fn main() {
         "\"n\": {}, \"ring_dim\": {}, \"deg_w\": {DEG_W}, \"data_primes\": [{}, {}], \"special_prime\": {}, \"output_prime\": {}, \"t_primes\": [{}, {}], \"log2_q\": {:.2}",
         ring.n,
         ring.rlen(),
-        RNS_PRIMES[0],
-        RNS_PRIMES[1],
-        RNS_PRIMES[L],
-        Q_OUT,
+        ring.pr[0].p,
+        ring.pr[1].p,
+        ring.pr[ring.sp()].p,
+        ring.pr[ring.out_idx()].p,
         T_PRIMES[0],
         T_PRIMES[1],
         (ring.q_data() as f64).log2()

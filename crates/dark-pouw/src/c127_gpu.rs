@@ -23,7 +23,7 @@
 //! A device vector ([`DVec`]) is one RNS component of one ring element (or of an `RVec`), in the CPU layout.
 //! Each has its own allocation: the driver used for the measurements caps a single allocation at 2 GiB.
 
-use crate::c127_ctct_lora::{orbit_params, C127CtCt, C127Ring, GaloisKeys, KeyShape, KsKey, RVecCt, RelinMode, Shape, DEG_W, L, OUT, Q_OUT, RNS_PRIMES, TRACE_STEPS};
+use crate::c127_ctct_lora::{orbit_params, C127CtCt, C127Ring, GaloisKeys, KeyShape, KsKey, RVecCt, RelinMode, Shape, DEG_W, TRACE_STEPS};
 use crate::vulkan_ffi::{BatchTimes, GpuBuffer, PipeId, VkCompute};
 use crate::xof::ds;
 use std::collections::BTreeMap;
@@ -288,7 +288,7 @@ pub struct GpuFhe<'r> {
 
 impl<'r> GpuFhe<'r> {
     pub fn new(ring: &'r C127Ring) -> Result<Self, String> {
-        assert!(L == 2, "ks_ip.comp is written for two RNS digits");
+        assert!(ring.l == 2 && ring.specials == [2], "ks_ip.comp is written for the deployed layout: two one-prime digits and one special prime");
         // The packed int8 dot product (Vulkan 1.3) is only needed by gemm_i8.comp; without it that kernel is
         // unavailable and everything else runs.
         let (mut vk, int8_unavailable) = match VkCompute::open(true) {
@@ -622,13 +622,13 @@ impl<'r> GpuFhe<'r> {
         if self.fuse {
             return self.mod_up_fused(c, shape, last_cols);
         }
-        assert_eq!(c.len(), L);
-        let mut out = Vec::with_capacity(L);
-        for i in 0..L {
+        assert_eq!(c.len(), self.ring.l);
+        let mut out = Vec::with_capacity(self.ring.l);
+        for i in 0..self.ring.l {
             let coef = self.copy(&c[i])?;
             self.inv(i, shape, &coef)?;
-            let mut row = Vec::with_capacity(L + 1);
-            for j in 0..=L {
+            let mut row = Vec::with_capacity(self.ring.l + 1);
+            for j in 0..=self.ring.l {
                 if j == i {
                     row.push(None);
                     continue;
@@ -669,18 +669,18 @@ impl<'r> GpuFhe<'r> {
     }
 
     fn mod_down_unfused(&mut self, mut u: Vec<DVec>, shape: Shape, tmul: u64) -> Result<Vec<DVec>, String> {
-        assert_eq!(u.len(), L + 1);
+        assert_eq!(u.len(), self.ring.l + 1);
         let ring = self.ring;
-        let pp = &ring.pr[L];
+        let pp = &ring.pr[self.ring.l];
         let r = u.pop().unwrap();
-        self.inv(L, shape, &r)?;
+        self.inv(self.ring.l, shape, &r)?;
         let tinv = pp.ctx().to_mont(invmod(tmul % pp.p, pp.p));
         let delta = self.alloc(r.len)?;
         for (j, uj) in u.iter().enumerate() {
             let pr = &ring.pr[j];
             let tm = pr.ctx().to_mont(tmul % pr.p);
-            let pinv = pr.ctx().to_mont(invmod(RNS_PRIMES[L] % pr.p, pr.p));
-            self.pointwise("convert", OP_MD_DELTA, &r, &delta, L, j, [tinv, tm])?;
+            let pinv = pr.ctx().to_mont(invmod(self.ring.pr[self.ring.sp()].p % pr.p, pr.p));
+            self.pointwise("convert", OP_MD_DELTA, &r, &delta, self.ring.l, j, [tinv, tm])?;
             self.fwd(j, shape, &delta)?;
             self.pointwise("md_fin", OP_MD_FIN, uj, &delta, j, j, [pinv, 0])?;
         }
@@ -737,15 +737,15 @@ impl<'r> GpuFhe<'r> {
     /// [`Self::mod_up`] with the copy folded into the first inverse NTT pass and the inverse slot transform,
     /// digit conversion and forward slot transforms in one kernel.
     fn mod_up_fused(&mut self, c: &[DVec], shape: Shape, last_cols: bool) -> Result<Vec<Vec<Option<DVec>>>, String> {
-        assert_eq!(c.len(), L);
+        assert_eq!(c.len(), self.ring.l);
         let plane = self.plane(shape);
-        let mut out = Vec::with_capacity(L);
-        for i in 0..L {
+        let mut out = Vec::with_capacity(self.ring.l);
+        for i in 0..self.ring.l {
             let coef = self.alloc(c[i].len)?;
             self.inv_xz_from(i, shape, Some(&c[i]), &coef)?;
             let one = |j: usize, me: &Self| me.ring.pr[j].ctx().to_mont(1);
-            let mut row: Vec<Option<DVec>> = Vec::with_capacity(L + 1);
-            let js: Vec<usize> = (0..=L).filter(|&j| j != i).collect();
+            let mut row: Vec<Option<DVec>> = Vec::with_capacity(self.ring.l + 1);
+            let js: Vec<usize> = (0..=self.ring.l).filter(|&j| j != i).collect();
             let outs: Vec<DVec> = js.iter().map(|_| self.alloc(coef.len)).collect::<Result<_, _>>()?;
             let targets: Vec<(usize, u64, &DVec)> = js.iter().zip(&outs).map(|(&j, d)| (j, one(j, self), d)).collect();
             self.slot_conv(&coef, i, one(i, self), &targets, plane)?;
@@ -761,7 +761,7 @@ impl<'r> GpuFhe<'r> {
                 }
             }
             let mut it = outs.into_iter();
-            for j in 0..=L {
+            for j in 0..=self.ring.l {
                 row.push(if j == i { None } else { it.next() });
             }
             out.push(row);
@@ -772,20 +772,20 @@ impl<'r> GpuFhe<'r> {
     /// [`Self::mod_down`] with the inverse slot transform, delta conversion and forward slot transforms in one
     /// kernel and the subtraction and division by `P` in the last forward NTT pass.
     fn mod_down_fused(&mut self, mut u: Vec<DVec>, shape: Shape, tmul: u64) -> Result<Vec<DVec>, String> {
-        assert_eq!(u.len(), L + 1);
+        assert_eq!(u.len(), self.ring.l + 1);
         let ring = self.ring;
         let plane = self.plane(shape);
-        let pp = &ring.pr[L];
+        let pp = &ring.pr[self.ring.l];
         let r = u.pop().unwrap();
-        self.inv_xz_from(L, shape, None, &r)?;
+        self.inv_xz_from(self.ring.l, shape, None, &r)?;
         let tinv = pp.ctx().to_mont(invmod(tmul % pp.p, pp.p));
-        let deltas: Vec<DVec> = (0..L).map(|_| self.alloc(r.len)).collect::<Result<_, _>>()?;
-        let targets: Vec<(usize, u64, &DVec)> = (0..L).map(|j| (j, ring.pr[j].ctx().to_mont(tmul % ring.pr[j].p), &deltas[j])).collect();
-        self.slot_conv(&r, L, tinv, &targets, plane)?;
+        let deltas: Vec<DVec> = (0..self.ring.l).map(|_| self.alloc(r.len)).collect::<Result<_, _>>()?;
+        let targets: Vec<(usize, u64, &DVec)> = (0..self.ring.l).map(|j| (j, ring.pr[j].ctx().to_mont(tmul % ring.pr[j].p), &deltas[j])).collect();
+        self.slot_conv(&r, self.ring.l, tinv, &targets, plane)?;
         self.free(r);
         for (j, (uj, d)) in u.iter().zip(deltas).enumerate() {
             let pr = &ring.pr[j];
-            let pinv = pr.ctx().to_mont(invmod(RNS_PRIMES[L] % pr.p, pr.p));
+            let pinv = pr.ctx().to_mont(invmod(self.ring.pr[self.ring.sp()].p % pr.p, pr.p));
             self.fwd_xz(j, shape, &d, NttIo::ModDownInto(uj, pinv))?;
             self.free(d);
         }
@@ -802,9 +802,9 @@ impl<'r> GpuFhe<'r> {
     /// inner product re-expands it into a transient tile.
     pub fn upload_key(&mut self, key: &KsKey, resident_a: bool) -> Result<DevKey, String> {
         assert_eq!(key.shape, KeyShape::R2);
-        let mut b = Vec::with_capacity(L);
+        let mut b = Vec::with_capacity(self.ring.l);
         for bi in &key.b {
-            let mut row = Vec::with_capacity(L + 1);
+            let mut row = Vec::with_capacity(self.ring.l + 1);
             for bij in bi {
                 row.push(self.upload(bij)?);
             }
@@ -812,10 +812,10 @@ impl<'r> GpuFhe<'r> {
         }
         let a = if resident_a {
             let rows = self.ring.r2len() / self.ring.n;
-            let mut a = Vec::with_capacity(L);
-            for i in 0..L {
-                let mut row = Vec::with_capacity(L + 1);
-                for j in 0..=L {
+            let mut a = Vec::with_capacity(self.ring.l);
+            for i in 0..self.ring.l {
+                let mut row = Vec::with_capacity(self.ring.l + 1);
+                for j in 0..=self.ring.l {
                     let v = self.alloc(self.ring.r2len())?;
                     self.expand_a(&key.seed_a, i, j, 0, rows, &v)?;
                     row.push(v);
@@ -877,7 +877,7 @@ impl<'r> GpuFhe<'r> {
             // Resident `a`: one dispatch per prime over the whole component.
             let count = rows * n;
             let (gx, groups) = Self::grid(count, 64);
-            for j in 0..=L {
+            for j in 0..=self.ring.l {
                 let dig = |i: usize| digits[i][j].as_ref().unwrap_or(&c[i]);
                 let push = Push::default().u32s(&[count as u32, gx, self.pb(j), 0, 0, first as u32]);
                 let bufs = [
@@ -900,7 +900,7 @@ impl<'r> GpuFhe<'r> {
         };
         let dig = |i: usize, j: usize| digits[i][j].as_ref().unwrap_or(&c[i]);
         let mut result = Ok(());
-        'outer: for j in 0..=L {
+        'outer: for j in 0..=self.ring.l {
             for row0 in (0..rows).step_by(tile) {
                 let nrows = tile.min(rows - row0);
                 for (i, at) in a_tile.iter().enumerate() {
@@ -957,10 +957,10 @@ impl<'r> GpuFhe<'r> {
         for k in keys {
             a_of.push(k.a.as_ref().ok_or("ks_ntt.comp needs resident key a halves (upload_key(.., true))")?);
         }
-        for j in 0..=L {
+        for j in 0..=self.ring.l {
             let mut srcs = Vec::with_capacity(2 * keys.len());
             for (k, key) in keys.iter().enumerate() {
-                for i in 0..L {
+                for i in 0..self.ring.l {
                     let (d, tr) = match &digits[k][i][j] {
                         Some(d) => (d, true),
                         None => (&c[k][i], false),
@@ -1035,7 +1035,7 @@ impl<'r> GpuFhe<'r> {
     }
 
     pub fn alloc_qp(&mut self, len: usize) -> Result<DevQp, String> {
-        let mut mk = || (0..=L).map(|_| self.alloc(len)).collect::<Result<Vec<_>, _>>();
+        let mut mk = || (0..=self.ring.l).map(|_| self.alloc(len)).collect::<Result<Vec<_>, _>>();
         Ok([mk()?, mk()?])
     }
 
@@ -1123,7 +1123,7 @@ impl GpuFhe<'_> {
         let n2 = 2 * n;
         let (gl, gr) = (self.alloc(DEG_W * n2 * kdim)?, self.alloc(DEG_W * n2 * kdim)?);
         let mut c: [Vec<DVec>; 4] = Default::default();
-        for j in 0..L {
+        for j in 0..self.ring.l {
             for (ct, g) in [(left, &gl), (right, &gr)] {
                 self.gather(&ct.b[j], g, kdim, n2, 0, n)?;
                 self.gather(&ct.a[j], g, kdim, n2, n, n)?;
@@ -1149,7 +1149,7 @@ impl GpuFhe<'_> {
         let (n2, cols) = (2 * n, rp + n);
         let (gl, gr) = (self.alloc(DEG_W * n2 * kdim)?, self.alloc(DEG_W * cols * kdim)?);
         let (mut c01, mut c23): ([Vec<DVec>; 2], [Vec<DVec>; 2]) = Default::default();
-        for j in 0..L {
+        for j in 0..self.ring.l {
             // `b_v` with `Z` in the coefficient domain: one inverse NTT per row.
             let bz = self.copy(&right.b[j])?;
             self.ntt("ntt_rows", j, &bz, false, true)?;
@@ -1230,8 +1230,8 @@ impl GpuFhe<'_> {
             return Err(format!("matmul_plain: output bound 2^{:.1} does not fit Q / 2", out_bound.log2()));
         }
         let rl = self.ring.rlen();
-        let (mut b, mut a) = (Vec::with_capacity(L), Vec::with_capacity(L));
-        for j in 0..L {
+        let (mut b, mut a) = (Vec::with_capacity(self.ring.l), Vec::with_capacity(self.ring.l));
+        for j in 0..self.ring.l {
             for (src, dst) in [(&x.b[j], &mut b), (&x.a[j], &mut a)] {
                 let o = self.alloc(w.n_out * rl)?;
                 self.gemm_pt(j, src, rl, w, &o)?;
@@ -1245,11 +1245,11 @@ impl GpuFhe<'_> {
     /// right operand (`wz[prime]`, `Z` in coefficients), through the selected GEMM kernel.
     pub fn tensor_plain_rank(&mut self, left: &DevRVec, wz: &[DVec], r: usize) -> Result<DevRVec, String> {
         let (n, rl, kdim) = (self.ring.n, self.ring.rlen(), left.k);
-        assert!(r <= n && wz.len() == L);
+        assert!(r <= n && wz.len() == self.ring.l);
         let (n2, rp) = (2 * n, r.next_multiple_of(4));
         let (gl, gr) = (self.alloc(DEG_W * n2 * kdim)?, self.alloc(DEG_W * rp * kdim)?);
-        let (mut b, mut a) = (Vec::with_capacity(L), Vec::with_capacity(L));
-        for j in 0..L {
+        let (mut b, mut a) = (Vec::with_capacity(self.ring.l), Vec::with_capacity(self.ring.l));
+        for j in 0..self.ring.l {
             self.gather(&left.b[j], &gl, kdim, n2, 0, n)?;
             self.gather(&left.a[j], &gl, kdim, n2, n, n)?;
             self.gather(&wz[j], &gr, kdim, rp, 0, r)?;
@@ -1284,11 +1284,11 @@ pub struct DevGalois {
     /// Per orbit: baby key index; giant key index or `u32::MAX` (no giant step).
     kidx_baby: DVec,
     kidx_giant: DVec,
-    /// Per prime `j < L`: gather table `x' n + z_g(x')`, by `o n + x`.
+    /// Per prime `j < self.ring.l`: gather table `x' n + z_g(x')`, by `o n + x`.
     gather: Vec<DVec>,
-    /// Per prime `j <= L`: `(X -> X^G)` index of `x` for orbit `o`'s giant element, by `o n + x`.
+    /// Per prime `j <= self.ring.l`: `(X -> X^G)` index of `x` for orbit `o`'s giant element, by `o n + x`.
     perm_giant: Vec<DVec>,
-    /// Per prime `j <= L`: the orbit of the point `(x, z)`, by `x n + z`.
+    /// Per prime `j <= self.ring.l`: the orbit of the point `(x, z)`, by `x n + z`.
     orbit_of: Vec<DVec>,
     /// The plaintext modulus the keys were made for (orbit noise is a multiple of `t n`).
     t: u64,
@@ -1334,9 +1334,9 @@ impl GpuFhe<'_> {
     /// Uploads the `b` half of an `R`-sized key and expands its `a` half on the device.
     pub fn upload_rkey(&mut self, key: &KsKey) -> Result<DevRKey, String> {
         assert_eq!(key.shape, KeyShape::R);
-        let (mut b, mut a) = (Vec::with_capacity(L), Vec::with_capacity(L));
+        let (mut b, mut a) = (Vec::with_capacity(self.ring.l), Vec::with_capacity(self.ring.l));
         for (i, bi) in key.b.iter().enumerate() {
-            let (mut rb, mut ra) = (Vec::with_capacity(L + 1), Vec::with_capacity(L + 1));
+            let (mut rb, mut ra) = (Vec::with_capacity(self.ring.l + 1), Vec::with_capacity(self.ring.l + 1));
             for (j, bij) in bi.iter().enumerate() {
                 rb.push(self.upload(bij)?);
                 let v = self.alloc(self.ring.rlen())?;
@@ -1386,7 +1386,7 @@ impl GpuFhe<'_> {
         let n = self.ring.n;
         let count = c1[0].len;
         let (gx, groups) = Self::grid(count, 64);
-        for j in 0..=L {
+        for j in 0..=self.ring.l {
             let dig = |i: usize| digits[i][j].as_ref().unwrap_or(&c1[i]);
             let push = Push::default().u32s(&[count as u32, gx, self.pb(j), n as u32, (rot % DEG_W) as u32, first as u32, 0, kidx.is_some() as u32]);
             let kb = kidx.map_or(&self.tab, |k| &k.buf);
@@ -1420,7 +1420,7 @@ impl GpuFhe<'_> {
         }
         self.free_digits(digits);
         let ks = self.mod_down_pair(u, shape, t)?;
-        let (mut b, mut a) = (Vec::with_capacity(L), Vec::with_capacity(L));
+        let (mut b, mut a) = (Vec::with_capacity(self.ring.l), Vec::with_capacity(self.ring.l));
         let [ks0, ks1] = ks;
         for (j, (k0, k1)) in ks0.into_iter().zip(ks1).enumerate() {
             let (ob, oa) = (self.copy(&ct.b[j])?, self.copy(&ct.a[j])?);
@@ -1487,11 +1487,11 @@ impl GpuFhe<'_> {
     /// components modulo `q_out` in the coefficient domain, canonical (`C127CtCt::relin_switch_out`, `OutCt::d`).
     pub fn relin_switch_out(&mut self, c: [Vec<DVec>; 4], keys: &DevKeys, t: u64) -> Result<[DVec; 2], String> {
         let ring = self.ring;
-        let (q0, q1, p) = (RNS_PRIMES[0], RNS_PRIMES[1], RNS_PRIMES[L]);
-        let (c0, c1, cp) = (ring.pr[0].ctx(), ring.pr[1].ctx(), ring.pr[L].ctx());
+        let (q0, q1, p) = (self.ring.pr[0].p, self.ring.pr[1].p, self.ring.pr[self.ring.sp()].p);
+        let (c0, c1, cp) = (ring.pr[0].ctx(), ring.pr[1].ctx(), ring.pr[self.ring.l].ctx());
         let u = self.relin_accumulate(&c[2], &c[3], &keys.k_z, &keys.k_xz)?;
         for (uc, cc) in u.iter().zip(&c[..2]) {
-            for j in 0..L {
+            for j in 0..self.ring.l {
                 let pr = &ring.pr[j];
                 self.mul_add_assign(j, &uc[j], &cc[j], pr.ctx().to_mont(p % pr.p))?;
             }
@@ -1510,10 +1510,10 @@ impl GpuFhe<'_> {
             half as u64,
         ];
         let inv = c0.to_mont(invmod((pq1 % q0 as u128) as u64, q0));
-        let co = ring.pr[OUT].ctx();
+        let co = ring.pr[self.ring.out_idx()].ctx();
         let k_switch = [
-            c0.to_mont(mulmod(Q_OUT % q0, invmod(t % q0, q0), q0)),
-            co.to_mont(mulmod(Q_OUT - t % Q_OUT, invmod(q0 % Q_OUT, Q_OUT), Q_OUT)),
+            c0.to_mont(mulmod(self.ring.pr[self.ring.out_idx()].p % q0, invmod(t % q0, q0), q0)),
+            co.to_mont(mulmod(self.ring.pr[self.ring.out_idx()].p - t % self.ring.pr[self.ring.out_idx()].p, invmod(q0 % self.ring.pr[self.ring.out_idx()].p, self.ring.pr[self.ring.out_idx()].p), self.ring.pr[self.ring.out_idx()].p)),
             0,
             0,
             0,
@@ -1525,10 +1525,10 @@ impl GpuFhe<'_> {
         for uc in u {
             let [v0, r1, rp]: [DVec; 3] = uc.try_into().map_err(|_| "accumulator shape")?;
             self.inv(1, Shape::R2, &r1)?;
-            self.inv(L, Shape::R2, &rp)?;
+            self.inv(self.ring.l, Shape::R2, &rp)?;
             let delta = self.alloc(rp.len)?;
             let (gx, groups) = Self::grid(rp.len, 64);
-            let head = |op: u32, me: &Self| [op, rp.len as u32, gx, me.pb(0), me.pb(1), me.pb(L), me.pb(OUT), 0];
+            let head = |op: u32, me: &Self| [op, rp.len as u32, gx, me.pb(0), me.pb(1), me.pb(self.ring.l), me.pb(self.ring.out_idx()), 0];
             let push = Push::default().u32s(&head(0, self)).u64s(&k_delta);
             dispatch!(self, "out_switch", self.p_out, &[&rp.buf, &r1.buf, &delta.buf, &self.tab], &push.0, groups)?;
             self.inv(0, Shape::R2, &v0)?;
@@ -1569,10 +1569,10 @@ impl GpuFhe<'_> {
     fn upload_rkeys(&mut self, keys: &[KsKey]) -> Result<DevRKeys, String> {
         let rl = self.ring.rlen();
         let total = keys.len().max(1) * rl;
-        let (mut b, mut a) = (Vec::with_capacity(L), Vec::with_capacity(L));
-        for i in 0..L {
-            let (mut rb, mut ra) = (Vec::with_capacity(L + 1), Vec::with_capacity(L + 1));
-            for j in 0..=L {
+        let (mut b, mut a) = (Vec::with_capacity(self.ring.l), Vec::with_capacity(self.ring.l));
+        for i in 0..self.ring.l {
+            let (mut rb, mut ra) = (Vec::with_capacity(self.ring.l + 1), Vec::with_capacity(self.ring.l + 1));
+            for j in 0..=self.ring.l {
                 let mut host = vec![0u64; total];
                 for (k, key) in keys.iter().enumerate() {
                     assert_eq!(key.shape, KeyShape::R);
@@ -1602,8 +1602,8 @@ impl GpuFhe<'_> {
         let kg: Vec<u32> = orbits.iter().map(|o| o.2.checked_sub(1).map_or(u32::MAX, |m| m as u32)).collect();
         let (kidx_baby, kidx_giant) = (self.upload_u32(&kb)?, self.upload_u32(&kg)?);
         let (mut gather, mut perm_giant, mut orbit_of) = (Vec::new(), Vec::new(), Vec::new());
-        for j in 0..=L {
-            if j < L {
+        for j in 0..=self.ring.l {
+            if j < self.ring.l {
                 let mut t = vec![0u32; n * n];
                 for (o, &(g, _, _, _, ginv)) in orbits.iter().enumerate() {
                     for x in 0..n {
@@ -1656,8 +1656,8 @@ impl GpuFhe<'_> {
         let shape = Shape::RVec(n);
         let len = n * rl;
         // Gather sigma_G^{-1}(p_g) for every orbit.
-        let gathered: Vec<DVec> = (0..L).map(|_| self.alloc(len)).collect::<Result<_, _>>()?;
-        for j in 0..L {
+        let gathered: Vec<DVec> = (0..self.ring.l).map(|_| self.alloc(len)).collect::<Result<_, _>>()?;
+        for j in 0..self.ring.l {
             self.bsgs(0, &c[j], &gathered[j], &gk.gather[j], j, len, false, 0)?;
         }
         // Baby step.
@@ -1669,25 +1669,25 @@ impl GpuFhe<'_> {
         let [v0, v1] = v;
         let v1m = self.mod_down(v1, shape, ring.n as u64 * gk.t)?;
         // Giant step: w_0 = sigma_G(v_0), h = sigma_G(v_1 / P); orbits without a giant step move h P into w_1.
-        let mut w0 = Vec::with_capacity(L + 1);
+        let mut w0 = Vec::with_capacity(self.ring.l + 1);
         for (j, v) in v0.into_iter().enumerate() {
             let o = self.alloc(len)?;
             self.bsgs(1, &v, &o, &gk.perm_giant[j], j, len, false, 0)?;
             self.free(v);
             w0.push(o);
         }
-        let mut h = Vec::with_capacity(L);
+        let mut h = Vec::with_capacity(self.ring.l);
         for (j, v) in v1m.into_iter().enumerate() {
             let o = self.alloc(len)?;
             self.bsgs(1, &v, &o, &gk.perm_giant[j], j, len, false, 0)?;
             self.free(v);
             h.push(o);
         }
-        let mut w1 = Vec::with_capacity(L + 1);
-        for j in 0..=L {
+        let mut w1 = Vec::with_capacity(self.ring.l + 1);
+        for j in 0..=self.ring.l {
             let o = self.alloc(len)?;
-            if j < L {
-                let pm = ring.pr[j].ctx().to_mont(RNS_PRIMES[L] % ring.pr[j].p);
+            if j < self.ring.l {
+                let pm = ring.pr[j].ctx().to_mont(self.ring.pr[self.ring.sp()].p % ring.pr[j].p);
                 self.bsgs(2, &h[j], &o, &gk.kidx_giant, j, len, false, pm)?;
             } else {
                 // Modulo P, w_1 starts at zero (P h vanishes there).
@@ -1702,7 +1702,7 @@ impl GpuFhe<'_> {
         h.into_iter().for_each(|d| self.free(d));
         // Scatter each orbit's R element back to its points of R2.
         for (uc, wc) in u.iter().zip(&w) {
-            for j in 0..=L {
+            for j in 0..=self.ring.l {
                 self.bsgs(3, &uc[j], &wc[j], &gk.orbit_of[j], j, ring.r2len(), true, 0)?;
             }
         }
@@ -1794,7 +1794,7 @@ pub mod gate {
         let ring = g.ring;
         let n = ring.n;
         let mut st = 0x9E37_79B9_7F4A_7C15u64;
-        for (j, pr) in ring.pr.iter().enumerate().take(L + 1) {
+        for (j, pr) in ring.pr.iter().enumerate().take(ring.l + 1) {
             let src = rnd(&mut st, ring.r2len(), pr.p);
             let dv = g.upload(&src)?;
             let mut cpu = src.clone();
@@ -1925,7 +1925,7 @@ pub mod gate {
         let (dx, da) = (g.upload_rvec(&fx.ct_x)?, g.upload_rvec(&fx.ct_a)?);
         let c = g.tensor(&dx, &da)?;
         for comp in 0..4 {
-            for j in 0..L {
+            for j in 0..g.ring.l {
                 rep.check(format!("tensor c{comp} prime {j}{tag}"), &g.download(&c[comp][j])?, &fx.tc.c[comp][j]);
             }
         }
@@ -1933,7 +1933,7 @@ pub mod gate {
         let cpu = fx.fhe.tensor_rank(&fx.ct_x, &fx.ct_a, fx.r);
         let (c01, c23) = g.tensor_rank(&dx, &da, fx.r)?;
         for hx in 0..2 {
-            for j in 0..L {
+            for j in 0..g.ring.l {
                 rep.check(format!("tensor_rank c{hx} (r = {}) prime {j}{tag}", fx.r), &g.download(&c01[hx][j])?, &cpu.c01[hx][j]);
                 rep.check(format!("tensor_rank c{} prime {j}{tag}", 2 + hx), &g.download(&c23[hx][j])?, &cpu.c23[hx][j]);
             }
@@ -1947,7 +1947,7 @@ pub mod gate {
         let c = g.tensor(&dx, &da)?;
         let mut mism = 0;
         for comp in 0..4 {
-            for j in 0..L {
+            for j in 0..g.ring.l {
                 mism += diff(&g.download(&c[comp][j])?, &fx.tc.c[comp][j]);
             }
         }
@@ -1990,25 +1990,25 @@ pub mod gate {
             };
             let mut mism = 0;
             for comp in 0..2 {
-                for j in 0..=L {
+                for j in 0..=ring.l {
                     mism += diff(&g.download(&u[comp][j])?, &cpu_acc[comp][j]);
                 }
             }
-            rep.checks.push(Check { name: format!("relin_accumulate ({mode}, {tag})"), len: 2 * (L + 1) * ring.r2len(), mismatches: mism });
+            rep.checks.push(Check { name: format!("relin_accumulate ({mode}, {tag})"), len: 2 * (ring.l + 1) * ring.r2len(), mismatches: mism });
             let [u0, u1] = u;
             free_all(g, u0.into_iter().chain(u1));
         }
         let (sep, fused) = (runs[0], runs[1]);
         let expect = |ok: bool| (!ok) as usize;
         rep.checks.push(Check { name: format!("fused relin_accumulate ({mode}) dispatches ks_ip.comp zero times"), len: 1, mismatches: expect(fused[0] == 0 && sep[0] > 0) });
-        rep.checks.push(Check { name: format!("fused relin_accumulate ({mode}) dispatches ks_ntt.comp once per prime"), len: 1, mismatches: expect(fused[1] == (L as u64 + 1) && sep[1] == 0) });
+        rep.checks.push(Check { name: format!("fused relin_accumulate ({mode}) dispatches ks_ntt.comp once per prime"), len: 1, mismatches: expect(fused[1] == (ring.l as u64 + 1) && sep[1] == 0) });
         rep.checks.push(Check {
-            name: format!("fused relin_accumulate ({mode}) runs none of the {} digit column passes, the other column passes unchanged", r2_keys * L * L),
+            name: format!("fused relin_accumulate ({mode}) runs none of the {} digit column passes, the other column passes unchanged", r2_keys * ring.l * ring.l),
             len: 1,
-            mismatches: expect(sep[2] == (r2_keys * L * L) as u64 && fused[2] == 0 && sep[3] == fused[3]),
+            mismatches: expect(sep[2] == (r2_keys * ring.l * ring.l) as u64 && fused[2] == 0 && sep[3] == fused[3]),
         });
         // One word of k_XZ's resident a half (digit 1, prime P) off by one: the fused accumulation must differ.
-        let a = &keys.k_xz.a.as_ref().expect("resident a")[1][L];
+        let a = &keys.k_xz.a.as_ref().expect("resident a")[1][ring.l];
         let good = g.download(a)?;
         let mut bad = good.clone();
         let pos = bad.len() / 2 + 3;
@@ -2033,7 +2033,7 @@ pub mod gate {
         let ran = count(g, "ks_ntt") > before;
         let mut mism = 0;
         for comp in 0..2 {
-            for j in 0..=L {
+            for j in 0..=ring.l {
                 mism += diff(&g.download(&u[comp][j])?, &cpu_acc[comp][j]);
             }
         }
@@ -2052,7 +2052,7 @@ pub mod gate {
         use crate::rns_bconv::{primes_below, Bconv};
         let ring = g.ring;
         let mut st = 0xB0C0_77EE_1234_5678u64;
-        for i in 0..L {
+        for i in 0..ring.l {
             let x = rnd(&mut st, 4099, ring.pr[i].p);
             let ok = Bconv::matches_c127_digit_extension(ring, i, &x);
             rep.checks.push(Check { name: format!("bconv reference, alpha = 1, equals the C127 digit extension of prime {i}"), len: 1, mismatches: (!ok) as usize });
@@ -2127,7 +2127,7 @@ pub mod gate {
         let u = g.alloc_qp(ring.r2len())?;
         g.untwist_s_z(&c2, gk, &u)?;
         for comp in 0..2 {
-            for j in 0..=L {
+            for j in 0..=ring.l {
                 rep.check(format!("untwist_s_z u{comp} prime {j}"), &g.download(&u[comp][j])?, &cpu_u[comp][j]);
             }
         }
@@ -2137,7 +2137,7 @@ pub mod gate {
         let cpu_acc = fhe.relin_accumulate(&tc.c[2], &tc.c[3]);
         let u = g.batched(|g| g.relin_accumulate(&c2, &c3, &keys.k_z, &keys.k_xz))?;
         for comp in 0..2 {
-            for j in 0..=L {
+            for j in 0..=ring.l {
                 rep.check(format!("relin_accumulate (GaloisBsgs) u{comp} prime {j}"), &g.download(&u[comp][j])?, &cpu_acc[comp][j]);
             }
         }
@@ -2147,7 +2147,7 @@ pub mod gate {
         let c: [Vec<DVec>; 4] = [upload_rns(g, &tc.c[0])?, upload_rns(g, &tc.c[1])?, c2, c3];
         g.batched(|g| g.relinearize(&c, &keys.k_z, &keys.k_xz, fhe.t()))?;
         for comp in 0..2 {
-            for j in 0..L {
+            for j in 0..ring.l {
                 rep.check(format!("relinearize (GaloisBsgs) d{comp} prime {j}"), &g.download(&c[comp][j])?, &cpu_relin.d[comp][j]);
             }
         }
@@ -2162,7 +2162,7 @@ pub mod gate {
         let u = g.batched(|g| g.relin_accumulate(&c[2], &c[3], &keys.k_z, &keys.k_xz))?;
         let mut mism = 0;
         for comp in 0..2 {
-            for j in 0..=L {
+            for j in 0..=ring.l {
                 mism += diff(&g.download(&u[comp][j])?, &cpu_acc[comp][j]);
             }
         }
@@ -2221,7 +2221,7 @@ pub mod gate {
         let dwb = g.upload_weights(&wbad, k, n_out)?;
         let (y, _) = g.matmul_plain(&dx, &dwb, xo.coeff_bound)?;
         let mut mism = 0;
-        for j in 0..L {
+        for j in 0..ring.l {
             mism += diff(&g.download(&y.b[j])?, &cpu.ct.b[j]) + diff(&g.download(&y.a[j])?, &cpu.ct.a[j]);
         }
         rep.mutation("one weight off by one (gemm_pt, row 5, column 3)", mism);
@@ -2270,7 +2270,7 @@ pub mod gate {
     }
 
     fn check_rvec(g: &mut GpuFhe, rep: &mut Report, name: &str, dev: &DevRVec, cpu: &RVecCt) -> Result<(), String> {
-        for j in 0..L {
+        for j in 0..g.ring.l {
             rep.check(format!("{name} b prime {j}"), &g.download(&dev.b[j])?, &cpu.b[j]);
             rep.check(format!("{name} a prime {j}"), &g.download(&dev.a[j])?, &cpu.a[j]);
         }
@@ -2342,8 +2342,8 @@ pub mod gate {
         // Key `a` rows from the seed.
         let rows = ring.r2len() / n;
         let at = g.alloc(ring.r2len())?;
-        for i in 0..L {
-            for j in 0..=L {
+        for i in 0..ring.l {
+            for j in 0..=ring.l {
                 g.expand_a(&k_xz.seed_a, i, j, 0, rows, &at)?;
                 let mut cpu = vec![0u64; ring.r2len()];
                 crate::par::par_chunks_mut(&mut cpu, n, |row, dst| k_xz.a_rows(ring, i, j, row, dst));
@@ -2362,8 +2362,8 @@ pub mod gate {
         let c2 = upload_rns(g, &tc.c[2])?;
         let digits = g.mod_up(&c2, Shape::R2)?;
         let cpu_digits = fhe.mod_up(&tc.c[2], Shape::R2);
-        for i in 0..L {
-            for j in 0..=L {
+        for i in 0..ring.l {
+            for j in 0..=ring.l {
                 if let Some(d) = &digits[i][j] {
                     rep.check(format!("mod_up digit {i} prime {j}"), &g.download(d)?, &cpu_digits[i][j]);
                 }
@@ -2385,7 +2385,7 @@ pub mod gate {
                 g.ks_acc_r2key(&c2, &digits, &dk_z, &u, true)?;
             }
             for comp in 0..2 {
-                for j in 0..=L {
+                for j in 0..=ring.l {
                     rep.check(format!("ks inner product u{comp} prime {j} (tile {tile} rows{})", if tile < saved_tile { ", batched" } else { "" }), &g.download(&u[comp][j])?, &cpu_u[comp][j]);
                 }
             }
@@ -2398,7 +2398,7 @@ pub mod gate {
         let u = g.alloc_qp(ring.r2len())?;
         g.ks_acc_r2key(&c2, &digits, &dk_res, &u, true)?;
         for comp in 0..2 {
-            for j in 0..=L {
+            for j in 0..=ring.l {
                 rep.check(format!("ks inner product u{comp} prime {j} (resident a)"), &g.download(&u[comp][j])?, &cpu_u[comp][j]);
             }
         }
@@ -2414,7 +2414,7 @@ pub mod gate {
         g.ks_acc_r2key(&c2, &digits, &dk_z, &u, true)?;
         let mut mism = 0;
         for comp in 0..2 {
-            for j in 0..=L {
+            for j in 0..=ring.l {
                 mism += diff(&g.download(&u[comp][j])?, &cpu_u[comp][j]);
             }
         }
@@ -2428,7 +2428,7 @@ pub mod gate {
         let down = g.mod_down_pair(u_dev, Shape::R2, fhe.t())?;
         let cpu_down = fhe.mod_down_pair(cpu_u, Shape::R2);
         for comp in 0..2 {
-            for j in 0..L {
+            for j in 0..ring.l {
                 rep.check(format!("mod_down component {comp} prime {j}"), &g.download(&down[comp][j])?, &cpu_down[comp][j]);
             }
         }
@@ -2440,7 +2440,7 @@ pub mod gate {
         let rv = Shape::RVec(3);
         let cut = |c: &[Vec<u64>], len: usize| -> Vec<Vec<u64>> { c.iter().map(|v| v[..len].to_vec()).collect() };
         let qp_cut = |len: usize| -> Vec<Vec<u64>> {
-            (0..=L).map(|j| if j < L { tc.c[3][j][..len].to_vec() } else { tc.c[2][0][..len].iter().map(|&x| x % ring.pr[L].p).collect() }).collect()
+            (0..=ring.l).map(|j| if j < ring.l { tc.c[3][j][..len].to_vec() } else { tc.c[2][0][..len].iter().map(|&x| x % ring.pr[ring.l].p).collect() }).collect()
         };
         for fuse in [false, true] {
             g.fuse = fuse;
@@ -2452,14 +2452,14 @@ pub mod gate {
                 let dig = g.mod_up(&dsrc, shape)?;
                 let cpu = fhe.mod_up(&src, shape);
                 let mut mism = 0;
-                for i in 0..L {
-                    for j in 0..=L {
+                for i in 0..ring.l {
+                    for j in 0..=ring.l {
                         if let Some(d) = &dig[i][j] {
                             mism += diff(&g.download(d)?, &cpu[i][j]);
                         }
                     }
                 }
-                rep.checks.push(Check { name: format!("mod_up {shape:?} ({tag})"), len: L * L * len, mismatches: mism });
+                rep.checks.push(Check { name: format!("mod_up {shape:?} ({tag})"), len: ring.l * ring.l * len, mismatches: mism });
                 g.free_digits(dig);
                 free_all(g, dsrc);
                 let u = qp_cut(len);
@@ -2467,10 +2467,10 @@ pub mod gate {
                 let down = g.mod_down(du, shape, fhe.t())?;
                 let cpu = fhe.mod_down(u, shape, fhe.t());
                 let mut mism = 0;
-                for j in 0..L {
+                for j in 0..ring.l {
                     mism += diff(&g.download(&down[j])?, &cpu[j]);
                 }
-                rep.checks.push(Check { name: format!("mod_down {shape:?} ({tag})"), len: L * len, mismatches: mism });
+                rep.checks.push(Check { name: format!("mod_down {shape:?} ({tag})"), len: ring.l * len, mismatches: mism });
                 free_all(g, down);
             }
         }
@@ -2479,7 +2479,7 @@ pub mod gate {
         {
             let good = tables(ring);
             let mut bad = good.clone();
-            let at = L * table_block(ring.n) + TAB_SLOT_INV + 20;
+            let at = ring.l * table_block(ring.n) + TAB_SLOT_INV + 20;
             bad[at] = if bad[at] == 0 { 1 } else { bad[at] - 1 };
             g.set_tables(&bad)?;
             let u = qp_cut(rv.len(ring));
@@ -2494,7 +2494,7 @@ pub mod gate {
             rep.checks.push(Check { name: "fused ModDown mutation run went through slot_conv.comp".into(), len: 1, mismatches: (!ran) as usize });
             let cpu = fhe.mod_down(u, rv, fhe.t());
             let mut mism = 0;
-            for j in 0..L {
+            for j in 0..ring.l {
                 mism += diff(&g.download(&down[j])?, &cpu[j]);
             }
             free_all(g, down);
@@ -2508,7 +2508,7 @@ pub mod gate {
         let u = g.relin_accumulate(&c2, &c3, &dk_z, &dk_xz)?;
         let cpu_acc = fhe.relin_accumulate(&tc.c[2], &tc.c[3]);
         for comp in 0..2 {
-            for j in 0..=L {
+            for j in 0..=ring.l {
                 rep.check(format!("relin_accumulate u{comp} prime {j}"), &g.download(&u[comp][j])?, &cpu_acc[comp][j]);
             }
         }
@@ -2518,7 +2518,7 @@ pub mod gate {
         let c: [Vec<DVec>; 4] = [upload_rns(g, &tc.c[0])?, upload_rns(g, &tc.c[1])?, c2, c3];
         g.relinearize(&c, &dk_z, &dk_xz, fhe.t())?;
         for comp in 0..2 {
-            for j in 0..L {
+            for j in 0..ring.l {
                 rep.check(format!("relinearize d{comp} prime {j}"), &g.download(&c[comp][j])?, &cpu_relin.d[comp][j]);
             }
         }
@@ -2534,7 +2534,7 @@ pub mod gate {
         g.relinearize(&c, &dk_z, &dk_xz, fhe.t())?;
         let mut mism = 0;
         for comp in 0..2 {
-            for j in 0..L {
+            for j in 0..ring.l {
                 mism += diff(&g.download(&c[comp][j])?, &cpu_relin.d[comp][j]);
             }
         }
@@ -2818,7 +2818,7 @@ pub mod bench {
         let kern: Vec<_> = g.prof.0.iter().map(|(k, v)| (*k, v.0, v.1)).collect();
         let key_bytes = (g.uploaded_bytes - up0) as usize;
         push("upload all evaluation-key b halves, expand a halves on the device (once per key set)", None, Some((key_ms, kern)), Some(key_bytes));
-        let ct_bytes = |ct: &RVecCt| 2 * L * ct.k * ring.rlen() * 8;
+        let ct_bytes = |ct: &RVecCt| 2 * ring.l * ct.k * ring.rlen() * 8;
         let up = best_gpu(g, reps, |g| {
             let cts = [g.upload_rvec(&fx.ct_x)?, g.upload_rvec(&fx.ct_a)?, g.upload_rvec(&fx.ct_b)?];
             cts.into_iter().for_each(|c| g.free_rvec(c));
@@ -2950,7 +2950,7 @@ pub mod bench {
 
         // Stage tensors on device-resident operands.
         let kdim = fx.ct_x.k;
-        let ct_bytes = 2 * 2 * L * kdim * ring.rlen() * 8;
+        let ct_bytes = 2 * 2 * ring.l * kdim * ring.rlen() * 8;
         let dev_cts = match g.as_deref_mut() {
             Some(g) => Some((g.upload_rvec(&fx.ct_x)?, g.upload_rvec(&fx.ct_a)?)),
             None => None,
@@ -3078,7 +3078,7 @@ pub mod bench {
                 let t0 = Instant::now();
                 let keys = (g.upload_key(k_z, false)?, g.upload_key(k_xz, false)?);
                 let ms = t0.elapsed().as_secs_f64() * 1e3;
-                push("upload b halves of both R2 keys (once per key set)", None, Some((ms, Vec::new())), Some(2 * L * (L + 1) * comp_bytes));
+                push("upload b halves of both R2 keys (once per key set)", None, Some((ms, Vec::new())), Some(2 * ring.l * (ring.l + 1) * comp_bytes));
                 Some(keys)
             }
             None => None,
@@ -3103,14 +3103,14 @@ pub mod bench {
             }
             Ok(())
         });
-        push("upload tensor ciphertext (4 components x 2 primes)", None, up, Some(4 * L * comp_bytes));
+        push("upload tensor ciphertext (4 components x 2 primes)", None, up, Some(4 * ring.l * comp_bytes));
         let down = gpu!(|g| {
             for d in dc.as_ref().unwrap()[..2].iter().flatten() {
                 g.download(d)?;
             }
             Ok(())
         });
-        push("download relinearized ciphertext (2 components x 2 primes)", None, down, Some(2 * L * comp_bytes));
+        push("download relinearized ciphertext (2 components x 2 primes)", None, down, Some(2 * ring.l * comp_bytes));
 
         // Key-switch phases on device-resident data.
         let mut cpu_digits = Vec::new();
@@ -3218,7 +3218,7 @@ pub mod bench {
             let keys = (g.upload_key(k_z, true)?, g.upload_key(k_xz, true)?);
             let ms = t0.elapsed().as_secs_f64() * 1e3;
             let kern: Vec<_> = g.prof.0.iter().map(|(k, v)| (*k, v.0, v.1)).collect();
-            push("upload b halves and expand a halves of both R2 keys on the device (once per key set)", None, Some((ms, kern)), Some(2 * L * (L + 1) * comp_bytes));
+            push("upload b halves and expand a halves of both R2 keys on the device (once per key set)", None, Some((ms, kern)), Some(2 * ring.l * (ring.l + 1) * comp_bytes));
             let gp = best_gpu(g, reps, |g| g.relinearize(c, &keys.0, &keys.1, fhe.t()))?;
             push("relinearize, operands on device, key a-halves resident", Some(cpu), Some(gp), None);
             let saved = g.fuse;
@@ -3286,16 +3286,16 @@ pub mod bench {
             g.fuse_ip = saved_ip;
             g.fuse = saved;
             // Roofline of the key inner product of one HybridR2 relinearization at 432 GB/s (RX 6750 XT GDDR6),
-            // in R2 components of `comp_bytes`. Floor: the key words (b and resident a, 2 keys x L digits x
-            // (L + 1) primes x 2 halves) read once. Ideal of each schedule: the bytes it must move.
-            //   separate: 2 L^2 converted digits' last column pass (read + write), then per prime ks_ip reads
-            //             L digits + 2 L key halves and writes u (first key) or reads and writes u (second key);
-            //   ks_ntt:   per prime 2 L digits (L^2 of them before their column pass) + 4 L key halves read,
+            // in R2 components of `comp_bytes`. Floor: the key words (b and resident a, 2 keys x ring.l digits x
+            // (ring.l + 1) primes x 2 halves) read once. Ideal of each schedule: the bytes it must move.
+            //   separate: 2 ring.l^2 converted digits' last column pass (read + write), then per prime ks_ip reads
+            //             ring.l digits + 2 ring.l key halves and writes u (first key) or reads and writes u (second key);
+            //   ks_ntt:   per prime 2 ring.l digits (ring.l^2 of them before their column pass) + 4 ring.l key halves read,
             //             u written once.
             let gbs = 432e9;
-            let floor = (2 * L * (L + 1) * 2) as f64;
-            let sep = (2 * 2 * L * L + (L + 1) * ((3 * L + 2) + (3 * L + 4))) as f64;
-            let fused = ((L + 1) * (2 * L + 4 * L + 2)) as f64;
+            let floor = (2 * ring.l * (ring.l + 1) * 2) as f64;
+            let sep = (2 * 2 * ring.l * ring.l + (ring.l + 1) * ((3 * ring.l + 2) + (3 * ring.l + 4))) as f64;
+            let fused = ((ring.l + 1) * (2 * ring.l + 4 * ring.l + 2)) as f64;
             for (what, comps) in [
                 ("physical floor: key words read once", floor),
                 ("protocol ideal: last column pass of the converted digits + ks_ip (bytes)", sep),
