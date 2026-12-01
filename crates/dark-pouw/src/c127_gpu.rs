@@ -43,6 +43,7 @@ const SPV_XOF_A: &[u8] = include_bytes!("../shaders/fhe/xof_a.spv");
 const SPV_GATHER: &[u8] = include_bytes!("../shaders/fhe/gather.spv");
 const SPV_GEMM: &[u8] = include_bytes!("../shaders/fhe/gemm.spv");
 const SPV_GEMM_I8: &[u8] = include_bytes!("../shaders/fhe/gemm_i8.spv");
+const SPV_GEMM_PT: &[u8] = include_bytes!("../shaders/fhe/gemm_pt.spv");
 const SPV_EXTRACT: &[u8] = include_bytes!("../shaders/fhe/extract.spv");
 const SPV_KS_IP_R: &[u8] = include_bytes!("../shaders/fhe/ks_ip_r.spv");
 const SPV_OUT_SWITCH: &[u8] = include_bytes!("../shaders/fhe/out_switch.spv");
@@ -179,6 +180,15 @@ pub struct DevRVec {
     pub a: Vec<DVec>,
 }
 
+/// A public int8 weight matrix (`k x n_out`) on the device for [`GpuFhe::matmul_plain`]: offset bytes
+/// `w + 128`, four consecutive `k` per `u32`, `[j * k4 + k / 4]`, zero bytes past `k`.
+pub struct DevWeights {
+    pub k: usize,
+    pub n_out: usize,
+    k4: usize,
+    buf: DVec,
+}
+
 /// A basis conversion's tables on the device ([`GpuFhe::upload_bconv`]).
 pub struct DevBconv {
     pub alpha: usize,
@@ -243,6 +253,10 @@ pub struct GpuFhe<'r> {
     pub gemm_i8: bool,
     /// Output tile (rows, columns) of the loaded `gemm_i8` module: `16 BR x 16 BC`.
     pub gemm_i8_tile: (usize, usize),
+    /// `gemm_pt.comp` (plaintext-weight GEMM over ciphertext coefficients), when the device has packed int8 dot
+    /// products, and its output tile (points, outputs).
+    p_gemm_pt: Option<PipeId>,
+    pub gemm_pt_tile: (usize, usize),
     /// Why the device was opened without packed int8 dot products, if it was (the int8 GEMM and its gate checks
     /// are then absent; the bench prints this).
     pub int8_unavailable: Option<String>,
@@ -294,6 +308,7 @@ impl<'r> GpuFhe<'r> {
         let p_gather = vk.add_pipeline(&spv_words(SPV_GATHER), 2, 24)?;
         let p_gemm = vk.add_pipeline(&spv_words(SPV_GEMM), 7, 28)?;
         let p_gemm_i8 = if int_dot { Some(vk.add_pipeline(&spv_words(SPV_GEMM_I8), 7, 28)?) } else { None };
+        let p_gemm_pt = if int_dot { Some(vk.add_pipeline(&spv_words(SPV_GEMM_PT), 5, 24)?) } else { None };
         let p_extract = vk.add_pipeline(&spv_words(SPV_EXTRACT), 2, 16)?;
         let p_ip_r = vk.add_pipeline(&spv_words(SPV_KS_IP_R), 10, 32)?;
         let p_out = vk.add_pipeline(&spv_words(SPV_OUT_SWITCH), 4, 96)?;
@@ -301,7 +316,7 @@ impl<'r> GpuFhe<'r> {
         let t = tables(ring);
         let tab = vk.alloc(8 * t.len() as u64)?;
         vk.upload(&tab, as_bytes(&t))?;
-        Ok(Self { vk, ring, tab, p_ntt, p_ntt_from, p_ntt_md, p_slot_conv, fuse: false, p_slot, p_pw, p_ip, p_ks_ntt, p_bconv, p_bconv_i8, fuse_ip: false, p_xof, p_gather, p_gemm, p_gemm_i8, gemm_i8: p_gemm_i8.is_some(), gemm_i8_tile: (32, 16), int8_unavailable, p_extract, p_ip_r, p_out, p_bsgs, pool: BTreeMap::new(), tile_rows: DEG_W * ring.n, col_strip: 8, row_strip: 1, batch_labels: None, a_tile: None, prof: Profile::default(), skip: Vec::new(), uploaded_bytes: 0 })
+        Ok(Self { vk, ring, tab, p_ntt, p_ntt_from, p_ntt_md, p_slot_conv, fuse: false, p_slot, p_pw, p_ip, p_ks_ntt, p_bconv, p_bconv_i8, fuse_ip: false, p_xof, p_gather, p_gemm, p_gemm_i8, gemm_i8: p_gemm_i8.is_some(), gemm_i8_tile: (32, 16), p_gemm_pt, gemm_pt_tile: (64, 32), int8_unavailable, p_extract, p_ip_r, p_out, p_bsgs, pool: BTreeMap::new(), tile_rows: DEG_W * ring.n, col_strip: 8, row_strip: 1, batch_labels: None, a_tile: None, prof: Profile::default(), skip: Vec::new(), uploaded_bytes: 0 })
     }
 
     /// Records a dispatch's time under `label`: its submit-to-fence time, or (inside a batch) a slot that
@@ -345,6 +360,16 @@ impl<'r> GpuFhe<'r> {
         self.batch_labels.is_some()
     }
 
+    /// Replaces the `gemm_pt` module (register-blocking sweeps); `tile` is its (points, outputs) tile.
+    pub fn load_gemm_pt(&mut self, spv: &[u8], tile: (usize, usize)) -> Result<(), String> {
+        if self.p_gemm_pt.is_none() {
+            return Err("gemm_pt needs shaderIntegerDotProduct".into());
+        }
+        self.p_gemm_pt = Some(self.vk.add_pipeline(&spv_words(spv), 5, 24)?);
+        self.gemm_pt_tile = tile;
+        Ok(())
+    }
+
     /// Replaces the `gemm_i8` module (for sweeps over its register blocking); `tile` is its output tile.
     pub fn load_gemm_i8(&mut self, spv: &[u8], tile: (usize, usize)) -> Result<(), String> {
         if self.p_gemm_i8.is_none() {
@@ -379,6 +404,9 @@ impl<'r> GpuFhe<'r> {
             ("ntt_md", self.vk.pipeline_stats(self.p_ntt_md)?),
             ("gemm", self.vk.pipeline_stats(self.p_gemm)?),
         ];
+        if let Some(p) = self.p_gemm_pt {
+            out.push(("gemm_pt", self.vk.pipeline_stats(p)?));
+        }
         if let Some(p) = self.p_gemm_i8 {
             out.push(("gemm_i8", self.vk.pipeline_stats(p)?));
         }
@@ -1138,6 +1166,85 @@ impl GpuFhe<'_> {
         self.free(gl);
         self.free(gr);
         Ok((c01, c23))
+    }
+}
+
+impl GpuFhe<'_> {
+    pub fn upload_weights(&mut self, w: &[i8], k: usize, n_out: usize) -> Result<DevWeights, String> {
+        assert_eq!(w.len(), k * n_out);
+        let k4 = k.div_ceil(4);
+        let mut words = vec![0u32; n_out * k4];
+        for kk in 0..k {
+            for j in 0..n_out {
+                words[j * k4 + kk / 4] |= ((w[kk * n_out + j] as i32 + 128) as u32) << (8 * (kk % 4));
+            }
+        }
+        let packed: Vec<u64> = words.chunks(2).map(|c| c[0] as u64 | (c.get(1).copied().unwrap_or(0) as u64) << 32).collect();
+        Ok(DevWeights { k, n_out, k4, buf: self.upload(&packed)? })
+    }
+
+    pub fn free_weights(&mut self, w: DevWeights) {
+        self.free(w.buf);
+    }
+
+    /// `out[j][i] = sum_k w[k][j] src[k][i] mod p_j` for `rows` points (`gemm_pt.comp`: the offset column sum,
+    /// then the GEMM), the device form of `c127_coeff_gemm::coeff_gemm_residues`.
+    pub fn gemm_pt(&mut self, j: usize, src: &DVec, rows: usize, w: &DevWeights, out: &DVec) -> Result<(), String> {
+        let pipe = self.p_gemm_pt.ok_or("gemm_pt needs shaderIntegerDotProduct")?;
+        assert!(src.len == w.k * rows && out.len == w.n_out * rows);
+        let s = self.alloc(rows)?;
+        let pb = self.pb(j);
+        let (tr, tc) = self.gemm_pt_tile;
+        for mode in [0u32, 1] {
+            let push = Push::default().u32s(&[rows as u32, w.k as u32, w.n_out as u32, pb, mode, w.k4 as u32]);
+            let bufs = [&src.buf, &w.buf.buf, &s.buf, &out.buf, &self.tab];
+            if mode == 0 {
+                dispatch!(self, "gemm_pt_colsum", pipe, &bufs, &push.0, [rows.div_ceil(256) as u32, 1, 1])?;
+            } else {
+                dispatch!(self, "gemm_pt", pipe, &bufs, &push.0, [w.n_out.div_ceil(tc) as u32, rows.div_ceil(tr) as u32, 1])?;
+            }
+        }
+        self.free(s);
+        Ok(())
+    }
+
+    /// `C127CtCt::matmul_plain` on the device: output ciphertext `j` is `sum_k W_kj ct_k`, per prime and
+    /// component. The caller certifies the noise bound (the CPU function computes it).
+    pub fn matmul_plain(&mut self, x: &DevRVec, w: &DevWeights) -> Result<DevRVec, String> {
+        assert_eq!(x.k, w.k);
+        let rl = self.ring.rlen();
+        let (mut b, mut a) = (Vec::with_capacity(L), Vec::with_capacity(L));
+        for j in 0..L {
+            for (src, dst) in [(&x.b[j], &mut b), (&x.a[j], &mut a)] {
+                let o = self.alloc(w.n_out * rl)?;
+                self.gemm_pt(j, src, rl, w, &o)?;
+                dst.push(o);
+            }
+        }
+        Ok(DevRVec { k: w.n_out, b, a })
+    }
+
+    /// `C127CtCt::tensor_plain_rank` on the device: the `c_0, c_1` columns of the stage tensor for a plaintext
+    /// right operand (`wz[prime]`, `Z` in coefficients), through the selected GEMM kernel.
+    pub fn tensor_plain_rank(&mut self, left: &DevRVec, wz: &[DVec], r: usize) -> Result<DevRVec, String> {
+        let (n, rl, kdim) = (self.ring.n, self.ring.rlen(), left.k);
+        assert!(r <= n && wz.len() == L);
+        let (n2, rp) = (2 * n, r.next_multiple_of(4));
+        let (gl, gr) = (self.alloc(DEG_W * n2 * kdim)?, self.alloc(DEG_W * rp * kdim)?);
+        let (mut b, mut a) = (Vec::with_capacity(L), Vec::with_capacity(L));
+        for j in 0..L {
+            self.gather(&left.b[j], &gl, kdim, n2, 0, n)?;
+            self.gather(&left.a[j], &gl, kdim, n2, n, n)?;
+            self.gather(&wz[j], &gr, kdim, rp, 0, r)?;
+            let (o0, o1) = (self.alloc(r * rl)?, self.alloc(r * rl)?);
+            // mode 1 with cols = rp: columns below r go to c_0 / c_1, the padding up to rp is not stored
+            self.gemm(j, &gl, &gr, rp, kdim, 1, r, rp, [&o0, &o1, &o0, &o1])?;
+            b.push(o0);
+            a.push(o1);
+        }
+        self.free(gl);
+        self.free(gr);
+        Ok(DevRVec { k: r, b, a })
     }
 }
 
@@ -2050,6 +2157,99 @@ pub mod gate {
         Ok(())
     }
 
+    /// The plaintext-weight GEMM over ciphertext coefficients (`gemm_pt.comp`) against
+    /// `C127CtCt::matmul_plain`, one submission per kernel and as one batch, and the comparison path
+    /// (`tensor_plain_rank` then `trace_w_rvec`) against `C127CtCt::matmul_plain_slots`. A separate comparison
+    /// runs the kernel's fold path at the edge of its u32 bound. Mutation it must detect: one weight off by one.
+    pub fn coeff_gemm(g: &mut GpuFhe, fx: &Fixture, rep: &mut Report) -> Result<(), String> {
+        if !g.has_int_dot() {
+            return Ok(());
+        }
+        let before = g.prof.0.get("gemm_pt").map_or(0, |e| e.1);
+        let (fhe, ring) = (&fx.fhe, g.ring);
+        let rl = ring.rlen();
+        let seeds = SeedSource::FixedForBenchmark(b"c127-gpu-gate-pt");
+        let mut st = 0x7F4A_7C15u64;
+        let mut gen = |len: usize| -> Vec<i8> {
+            (0..len)
+                .map(|i| match i % 11 {
+                    0 => -128,
+                    1 => 127,
+                    _ => {
+                        st ^= st << 13;
+                        st ^= st >> 7;
+                        st ^= st << 17;
+                        (st % 256) as u8 as i8
+                    }
+                })
+                .collect()
+        };
+        // Neither K nor n_out is a multiple of a tile or of 4.
+        let (k, n_out) = (37, 70);
+        let (x, w) = (gen(rl * k), gen(k * n_out));
+        let xo = fhe.encrypt_channels(&x, rl, k, &seeds);
+        let cpu = fhe.matmul_plain(&xo, &w, n_out).map_err(|e| format!("gate operand: {e}"))?;
+        let dx = g.upload_rvec(&xo.ct)?;
+        let dw = g.upload_weights(&w, k, n_out)?;
+        let y = g.matmul_plain(&dx, &dw)?;
+        check_rvec(g, rep, "matmul_plain (gemm_pt)", &y, &cpu.ct)?;
+        g.free_rvec(y);
+        let y = g.batched(|g| g.matmul_plain(&dx, &dw))?;
+        check_rvec(g, rep, "matmul_plain (gemm_pt), one batch", &y, &cpu.ct)?;
+        g.free_rvec(y);
+        let mut wbad = w.clone();
+        wbad[5 * n_out + 3] = if wbad[5 * n_out + 3] == 127 { 126 } else { wbad[5 * n_out + 3] + 1 };
+        let dwb = g.upload_weights(&wbad, k, n_out)?;
+        let y = g.matmul_plain(&dx, &dwb)?;
+        let mut mism = 0;
+        for j in 0..L {
+            mism += diff(&g.download(&y.b[j])?, &cpu.ct.b[j]) + diff(&g.download(&y.a[j])?, &cpu.ct.a[j]);
+        }
+        rep.mutation("one weight off by one (gemm_pt, row 5, column 3)", mism);
+        g.free_rvec(y);
+        g.free_rvec(dx);
+        g.free_weights(dw);
+        g.free_weights(dwb);
+        // The fold path: every word p - 1 (bytes 0, 3, 4 and 5 are 255) against w = 127 (offset byte 255) makes
+        // diagonal 0 reach 65,536 * 255^2, the most the u32 bound allows, just before the fold at 65,536 steps;
+        // K = 65,636 crosses it. Column 1 is w = -128 (offset byte 0).
+        let (rows, kbig) = (64usize, 65_636usize);
+        let pr = &ring.pr[0];
+        let src = vec![pr.p - 1; kbig * rows];
+        let wb: Vec<i8> = (0..kbig * 2).map(|i| if i % 2 == 0 { 127 } else { -128 }).collect();
+        let want: Vec<u64> = (0..2 * rows)
+            .map(|o| {
+                let wv = if o / rows == 0 { 127i128 } else { -128 };
+                (wv * kbig as i128 * (pr.p - 1) as i128).rem_euclid(pr.p as i128) as u64
+            })
+            .collect();
+        let (ds, dwb2, out) = (g.upload(&src)?, g.upload_weights(&wb, kbig, 2)?, g.alloc(2 * rows)?);
+        g.gemm_pt(0, &ds, rows, &dwb2, &out)?;
+        rep.check("gemm_pt fold path (K = 65,636, words p - 1, w = 127 and -128)", &g.download(&out)?, &want);
+        g.free(ds);
+        g.free(out);
+        g.free_weights(dwb2);
+        let ran = g.prof.0.get("gemm_pt").map_or(0, |e| e.1) > before;
+        rep.checks.push(Check { name: "coefficient GEMM checks ran gemm_pt".into(), len: 1, mismatches: (!ran) as usize });
+        // The comparison path, through the selected tensor GEMM and the device trace.
+        let (r, k_in) = (fx.r.min(ring.n), 18 * fx.ct_x.k);
+        let wp = gen(k_in * r);
+        let wz = fhe.encode_plain_right(&wp, k_in, r);
+        let cpu = fhe.matmul_plain_slots(&fx.ct_x, &wz, r);
+        let keys = g.upload_keys(fhe, true)?;
+        let dwz: Vec<DVec> = wz.iter().map(|v| g.upload(v)).collect::<Result<_, _>>()?;
+        let dx = g.upload_rvec(&fx.ct_x)?;
+        let c = g.tensor_plain_rank(&dx, &dwz, r)?;
+        let y = g.trace_w_rvec(&c, &keys, fhe.t())?;
+        check_rvec(g, rep, "matmul_plain_slots (tensor_plain_rank, trace_w_rvec)", &y, &cpu)?;
+        g.free_rvec(c);
+        g.free_rvec(y);
+        g.free_rvec(dx);
+        free_all(g, dwz);
+        g.free_keys(keys);
+        Ok(())
+    }
+
     fn check_rvec(g: &mut GpuFhe, rep: &mut Report, name: &str, dev: &DevRVec, cpu: &RVecCt) -> Result<(), String> {
         for j in 0..L {
             rep.check(format!("{name} b prime {j}"), &g.download(&dev.b[j])?, &cpu.b[j]);
@@ -2466,6 +2666,95 @@ pub mod bench {
     }
 
     /// with the transfers a host-resident caller pays.
+    /// `X W` for a public int8 `W` (`k x n_out`) both ways. The coefficient GEMM (`matmul_plain`) takes the
+    /// channel layout, `18 n` tokens per call; the comparison path (`tensor_plain_rank` + `trace_w_rvec`) takes
+    /// the slot-packed layout, `n` tokens per call and `n` output columns per block, so its rows run
+    /// `ceil(n_out / n)` blocks. Device rows are one submission each. CPU rows run when `cpu` is set.
+    pub fn pt_matmul(mut g: Option<&mut GpuFhe>, fx: &Fixture, reps: usize, k: usize, n_out: usize, cpu: bool) -> Result<Vec<Row>, String> {
+        let (fhe, t) = (&fx.fhe, fx.fhe.t());
+        let ring = fhe.ring;
+        let (n, rl) = (ring.n, ring.rlen());
+        let seeds = crate::xof::SeedSource::FixedForBenchmark(b"c127-pt-matmul-bench");
+        let mut st = 5u64;
+        let mut gen = |len: usize| -> Vec<i8> {
+            (0..len)
+                .map(|_| {
+                    st ^= st << 13;
+                    st ^= st >> 7;
+                    st ^= st << 17;
+                    (st % 256) as u8 as i8
+                })
+                .collect()
+        };
+        let mut rows: Vec<Row> = Vec::new();
+        // Coefficient GEMM, full occupancy.
+        let (x, w) = (gen(rl * k), gen(k * n_out));
+        let xo = fhe.encrypt_channels(&x, rl, k, &seeds);
+        let c_coef = cpu.then(|| best(reps, || drop(fhe.matmul_plain(&xo, &w, n_out).expect("fits"))));
+        // Comparison path: K = 18 k_1 slot-packed channels, blocks of at most n columns.
+        let k1 = k.div_ceil(DEG_W);
+        let k_in = DEG_W * k1;
+        let sh = crate::c127_ctct_lora::LoraShape::new(n, n, k_in, 1, n);
+        let xs = gen(n * k_in);
+        let ct_xs = fhe.encrypt(&fhe.encode_x(&xs, &sh), k1, &seeds);
+        let blocks: Vec<(usize, Vec<Vec<u64>>)> = (0..n_out.div_ceil(n))
+            .map(|b| {
+                let r = n.min(n_out - b * n);
+                (r, fhe.encode_plain_right(&gen(k_in * r), k_in, r))
+            })
+            .collect();
+        let c_slots = cpu.then(|| {
+            best(reps, || {
+                for (r, wz) in &blocks {
+                    drop(fhe.matmul_plain_slots(&ct_xs, wz, *r));
+                }
+            })
+        });
+        let label_c = format!("pt matmul, coefficient GEMM, K = {k}, n_out = {n_out}, {rl} tokens per call");
+        let label_s = format!("pt matmul, slot tensor + trace, K = {k_in}, n_out = {n_out}, {n} tokens per call ({} blocks)", blocks.len());
+        let Some(g) = g.as_deref_mut() else {
+            rows.push(Row { phase: label_c, cpu_ms: c_coef, gpu_ms: None, bytes: None, kernels: Vec::new() });
+            rows.push(Row { phase: label_s, cpu_ms: c_slots, gpu_ms: None, bytes: None, kernels: Vec::new() });
+            return Ok(rows);
+        };
+        let dx = g.upload_rvec(&xo.ct)?;
+        let dw = g.upload_weights(&w, k, n_out)?;
+        let (d_coef, kern_c) = best_gpu(g, reps, |g| {
+            let y = g.batched(|g| g.matmul_plain(&dx, &dw))?;
+            g.free_rvec(y);
+            Ok(())
+        })?;
+        g.free_rvec(dx);
+        g.free_weights(dw);
+        rows.push(Row { phase: label_c, cpu_ms: c_coef, gpu_ms: Some(d_coef), bytes: None, kernels: kern_c });
+        let keys = g.upload_keys(fhe, true)?;
+        let dxs = g.upload_rvec(&ct_xs)?;
+        let dblocks: Vec<(usize, Vec<DVec>)> =
+            blocks.iter().map(|(r, wz)| Ok((*r, wz.iter().map(|v| g.upload(v)).collect::<Result<Vec<_>, String>>()?))).collect::<Result<_, String>>()?;
+        let (d_slots, kern_s) = best_gpu(g, reps, |g| {
+            g.batched(|g| {
+                for (r, dwz) in &dblocks {
+                    let c = g.tensor_plain_rank(&dxs, dwz, *r)?;
+                    let y = g.trace_w_rvec(&c, &keys, t)?;
+                    g.free_rvec(c);
+                    g.free_rvec(y);
+                }
+                Ok(())
+            })
+        })?;
+        for (_, d) in dblocks {
+            free_all_dev(g, d);
+        }
+        g.free_rvec(dxs);
+        g.free_keys(keys);
+        rows.push(Row { phase: label_s, cpu_ms: c_slots, gpu_ms: Some(d_slots), bytes: None, kernels: kern_s });
+        Ok(rows)
+    }
+
+    fn free_all_dev(g: &mut GpuFhe, v: Vec<DVec>) {
+        v.into_iter().for_each(|d| g.free(d));
+    }
+
     pub fn forward(mut g: Option<&mut GpuFhe>, fx: &Fixture, reps: usize) -> Result<Vec<Row>, String> {
         let (fhe, t) = (&fx.fhe, fx.fhe.t());
         let ring = fhe.ring;

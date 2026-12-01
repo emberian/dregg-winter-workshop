@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// Plaintext-weight matrix product over ciphertext coefficients (C127CtCt::matmul_plain on the device):
+//   out[j][i] = sum_k w[k][j] c[k][i] mod p,
+// c the residues of one (prime, component) of K channel ciphertexts ([k * rows + i], Montgomery, canonical),
+// w a signed int8 matrix. Nothing here depends on the ring: the map is linear on the stored words.
+//
+// Weights arrive offset to unsigned bytes, w' = w + 128 in [0, 255], packed 4 consecutive k per uint
+// ([j * k4 + k / 4], zero bytes past K). Residues are 7 bytes, c = sum_u c_u 2^(8u). Then
+//   sum_k w_k c_k = sum_u 2^(8u) D_u - 128 S,   D_u = sum_k w'_k c_u[k],   S = sum_k c_k,
+// and every inner sum over 4 consecutive k is one v_dot4_u32_u8. D_u <= 65536 * 255 * 255 < 2^32 over 65,536
+// contraction steps, so the saturating accumulate never saturates; the diagonals are folded into a residue
+// (one Montgomery reduction, hi < 2^15 < p) every 65,536 steps and at the end. Per output and per 4 steps:
+// 7 dot products (the ct x ct GEMM gemm_i8.comp needs 49).
+//
+// mode 0: S128[i] = 128 S mod p, one invocation per point, 256 points per workgroup (grid x only).
+// mode 1: the GEMM. A workgroup of 16 x 16 invocations owns (16 BR) points x (16 BC) outputs.
+// lean/Hfhss/C127CoeffGemm.lean proves the offset, byte and bound facts.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+#include "common.glsl"
+
+#ifndef BR
+#define BR 4u
+#endif
+#ifndef BC
+#define BC 2u
+#endif
+#define NB (BR * BC)
+#define TR (16u * BR)
+#define TC (16u * BC)
+#ifndef KQ
+#define KQ 8u
+#endif
+#define KC (4u * KQ)
+#define NBYTE 7u
+// Contraction steps between folds of the u32 diagonals: 65536 * 255 * 255 < 2^32.
+#define KFOLD 65536u
+
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(set = 0, binding = 0) readonly buffer Src { uint64_t src[]; };
+layout(set = 0, binding = 1) readonly buffer Wt { uint wp[]; };
+layout(set = 0, binding = 2) buffer S128 { uint64_t s128[]; };
+layout(set = 0, binding = 3) writeonly buffer Out { uint64_t outv[]; };
+layout(set = 0, binding = 4) readonly buffer Tab { uint64_t tab[]; };
+layout(push_constant) uniform Push {
+    uint rows;
+    uint kdim;
+    uint nout;
+    uint pb;
+    uint mode;
+    uint k4;
+} pc;
+
+// [point][byte][k/4] and [output][k/4]
+shared uint sl[TR * NBYTE * KQ];
+shared uint sw[TC * KQ];
+
+void colsum() {
+    uint i = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.y * 16u + gl_LocalInvocationID.x;
+    if (i >= pc.rows) {
+        return;
+    }
+    uint64_t p = tab[pc.pb + TAB_P];
+    uint64_t s = 0ul;
+    for (uint k = 0u; k < pc.kdim; k++) {
+        s = addmod(s, src[k * pc.rows + i], p);
+    }
+    [[unroll]] for (uint d = 0u; d < 7u; d++) {
+        s = addmod(s, s, p);
+    }
+    s128[i] = s;
+}
+
+void fold(inout uint64_t res, uint dacc[NBYTE], uint64_t p, uint64_t mu) {
+    uint64_t lo = 0ul, hi = 0ul;
+    [[unroll]] for (uint u = 0u; u < NBYTE; u++) {
+        uint64_t dv = uint64_t(dacc[u]);
+        uint sh = 8u * u;
+        uint64_t t = dv << sh;
+        lo += t;
+        hi += (sh == 0u ? 0ul : dv >> (64u - sh)) + (lo < t ? 1ul : 0ul);
+    }
+    res = addmod(res, redc(hi, lo, p, mu), p);
+}
+
+void main() {
+    if (pc.mode == 0u) {
+        colsum();
+        return;
+    }
+    uint lr = gl_LocalInvocationID.y, lc = gl_LocalInvocationID.x, lid = lr * 16u + lc;
+    uint rows = pc.rows, K = pc.kdim;
+    uint i0 = gl_WorkGroupID.y * TR, j0 = gl_WorkGroupID.x * TC;
+    uint64_t p = tab[pc.pb + TAB_P], mu = tab[pc.pb + TAB_MU];
+    uint64_t res[NB];
+    uint dacc[NB][NBYTE];
+    [[unroll]] for (uint q = 0u; q < NB; q++) {
+        res[q] = 0ul;
+        [[unroll]] for (uint u = 0u; u < NBYTE; u++) {
+            dacc[q][u] = 0u;
+        }
+    }
+    for (uint k0 = 0u; k0 < K; k0 += KC) {
+        // Residues: e -> (point rr fastest, kq), so a wave reads consecutive points of one k.
+        for (uint e = lid; e < TR * KQ; e += 256u) {
+            uint rr = e % TR, kq = e / TR;
+            uint w[NBYTE];
+            [[unroll]] for (uint u = 0u; u < NBYTE; u++) {
+                w[u] = 0u;
+            }
+            [[unroll]] for (uint t = 0u; t < 4u; t++) {
+                uint k = k0 + 4u * kq + t;
+                uint64_t v = (k < K && i0 + rr < rows) ? src[k * rows + i0 + rr] : 0ul;
+                [[unroll]] for (uint u = 0u; u < NBYTE; u++) {
+                    w[u] |= uint((v >> (8u * u)) & 0xFFul) << (8u * t);
+                }
+            }
+            [[unroll]] for (uint u = 0u; u < NBYTE; u++) {
+                sl[(rr * NBYTE + u) * KQ + kq] = w[u];
+            }
+        }
+        for (uint e = lid; e < TC * KQ; e += 256u) {
+            uint cc = e / KQ, kq = e % KQ;
+            uint kw = k0 / 4u + kq;
+            sw[cc * KQ + kq] = (j0 + cc < pc.nout && kw < pc.k4) ? wp[(j0 + cc) * pc.k4 + kw] : 0u;
+        }
+        memoryBarrierShared();
+        barrier();
+        for (uint kq = 0u; kq < KQ; kq++) {
+            uint a[BR * NBYTE], b[BC];
+            [[unroll]] for (uint s = 0u; s < BR; s++) {
+                [[unroll]] for (uint u = 0u; u < NBYTE; u++) {
+                    a[s * NBYTE + u] = sl[((BR * lr + s) * NBYTE + u) * KQ + kq];
+                }
+            }
+            [[unroll]] for (uint s = 0u; s < BC; s++) {
+                b[s] = sw[(BC * lc + s) * KQ + kq];
+            }
+            [[unroll]] for (uint q = 0u; q < NB; q++) {
+                [[unroll]] for (uint u = 0u; u < NBYTE; u++) {
+                    dacc[q][u] = dotPacked4x8AccSatEXT(a[(q / BC) * NBYTE + u], b[q % BC], dacc[q][u]);
+                }
+            }
+        }
+        if ((k0 + KC) % KFOLD == 0u || k0 + KC >= K) {
+            [[unroll]] for (uint q = 0u; q < NB; q++) {
+                fold(res[q], dacc[q], p, mu);
+                [[unroll]] for (uint u = 0u; u < NBYTE; u++) {
+                    dacc[q][u] = 0u;
+                }
+            }
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+    uint64_t r2 = tab[pc.pb + TAB_R2];
+    [[unroll]] for (uint q = 0u; q < NB; q++) {
+        uint i = i0 + BR * lr + q / BC, j = j0 + BC * lc + q % BC;
+        if (i < rows && j < pc.nout) {
+            // res = X 2^-64 (each fold divided by 2^64); montmul by 2^128 restores X, then the offset term.
+            outv[j * rows + i] = submod(montmul(res[q], r2, p, mu), s128[i], p);
+        }
+    }
+}

@@ -2,7 +2,7 @@
 //! Bit-exact gate and phase timings of the C127 `ct x ct` datapath on a Vulkan device against the CPU path.
 //!
 //! Usage: `c127_gpu_fhe_bench [--n 512] [--k1 8] [--rank 8] [--reps 5] [--tile-rows R] [--col-strip S] [--row-strip S] [--fuse] [--native-gemm] [--bconv | --bconv-only] [--skip-gate]
-//! [--tensor-only] [--cpu-only] [--relin hybrid|galois] [--json PATH]`
+//! [--tensor-only] [--cpu-only] [--relin hybrid|galois] [--pt K N_OUT [--pt-cpu]] [--json PATH]`
 //!
 //! The gate compares every device phase with its CPU function word for word and runs the mutations it must detect; the
 //! process exits non-zero if any word differs or a mutation goes undetected. `--cpu-only` times the CPU phases
@@ -94,6 +94,7 @@ fn main() {
             }
             gate::bconv(g, &mut rep).expect("basis conversion gate");
             gate::tensors(g, &fx, &mut rep).expect("tensor gate");
+            gate::coeff_gemm(g, &fx, &mut rep).expect("coefficient GEMM gate");
             gate::lora(g, &fx, &mut rep).expect("LoRA forward gate");
             for c in rep.checks.iter().filter(|c| c.mismatches != 0) {
                 println!("MISMATCH {:<60} {} of {} words", c.name, c.mismatches, c.len);
@@ -111,7 +112,12 @@ fn main() {
         }
     }
     // --bconv adds the basis-conversion sweep; --bconv-only runs the gate and that sweep alone.
-    let mut rows = if flag("--bconv-only") {
+    // `--pt K N_OUT`: the plaintext-weight matmul both ways (coefficient GEMM, slot tensor + trace), alone;
+    // `--pt-cpu` adds the CPU rows.
+    let pt = args.iter().position(|a| a == "--pt").map(|i| (args[i + 1].parse::<usize>().unwrap(), args[i + 2].parse::<usize>().unwrap()));
+    let mut rows = if let Some((k, n_out)) = pt {
+        bench::pt_matmul(g.as_mut(), &fx, reps, k, n_out, flag("--pt-cpu")).expect("pt matmul bench")
+    } else if flag("--bconv-only") {
         Vec::new()
     } else {
         let mut rows = bench::run(g.as_mut(), &fx, reps, !tensor_only && mode == RelinMode::HybridR2).expect("bench");
