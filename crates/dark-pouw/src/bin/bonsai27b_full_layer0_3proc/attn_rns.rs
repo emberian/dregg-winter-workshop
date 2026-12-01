@@ -337,16 +337,30 @@ impl Default for AttnCalib {
     }
 }
 
-/// An `rsqrt` site for `w` at `2^fw` with `w in [w_lo, w_hi]`: a 4,096-bucket seed table of `max(w, W / 1024)^-1/2`
-/// on `[-W / 1024, W - W / 1024)`, `W` the power of two at or above `w_hi`, and as many Newton steps as the `f64`
+/// An `rsqrt` site for `w` at `2^fw` with `w in [w_lo, w_hi]`: a 4,096-bucket seed table of `max(w, W / 2^c)^-1/2`
+/// on `[-W / 2^c, W - W / 2^c)`, `W` the power of two at or above `w_hi`, and as many Newton steps as the `f64`
 /// simulation of the seed and the iteration ([`newton_steps`]) needs for a relative error below `2^-21` on the whole
-/// range. The output at `2^fy`.
+/// range; the floor shift `c in 6..=12` is the one with the fewest steps among those whose every seed converges (a
+/// lower floor reaches small `w` with a better seed, but reads the steep part of `w^-1/2` with fewer buckets). The
+/// output at `2^fy`.
 fn rsqrt_site(w_lo: f64, w_hi: f64, fw: u32, fy: u32) -> RsqrtSite {
     let wl = ceil_log2(w_hi * 1.0001);
     let wmax = (2f64).powi(wl as i32);
-    let floor = wmax / 1024.0;
-    let table = VecSplineTable::from_fn(12, 10, 2, 46, -floor, wmax, move |w: f64| 1.0 / w.max(floor).sqrt());
-    let newton = newton_steps(&table, w_lo, w_hi, (2f64).powi(-21));
+    let mut best: Option<(usize, VecSplineTable, f64)> = None;
+    for c in 6..=12 {
+        let floor = wmax / (2f64).powi(c);
+        // The table's output at 2^46 must stay below 2^58: floor^-1/2 < 2^12.
+        if floor < (2f64).powi(-24) {
+            continue;
+        }
+        let table = VecSplineTable::from_fn(12, 10, 2, 46, -floor, wmax, move |w: f64| 1.0 / w.max(floor).sqrt());
+        if let Some(n) = try_newton_steps(&table, w_lo, w_hi, (2f64).powi(-21)) {
+            if best.as_ref().map_or(true, |b| n < b.0) {
+                best = Some((n, table, floor));
+            }
+        }
+    }
+    let (newton, table, floor) = best.expect("no rsqrt seed table converges on the range");
     let y_int_bits = ((1.0 / w_lo.min(floor).sqrt()).log2().ceil().max(0.0) as u32) + 1;
     let w_val_bits = fw + wl + 1;
     assert!(w_val_bits <= 58, "rsqrt site: w below 2^{wl} at 2^{fw} needs {w_val_bits} bits");
@@ -452,27 +466,36 @@ fn seed_at(table: &VecSplineTable, w: f64) -> (f64, f64) {
     (y0.min(y1), y0.max(y1))
 }
 
-/// Newton steps `y <- y (3 - w y^2) / 2` from the table's seed until `|y sqrt(w) - 1| <= tol` for every `w` of a
-/// geometric grid of `[w_lo, w_hi]` (and both seed readings); panics if a seed diverges.
-pub fn newton_steps(table: &VecSplineTable, w_lo: f64, w_hi: f64, tol: f64) -> usize {
+/// [`newton_steps`], `None` where a seed is outside `(0, sqrt(3 / w))` or 60 steps do not reach `tol`.
+fn try_newton_steps(table: &VecSplineTable, w_lo: f64, w_hi: f64, tol: f64) -> Option<usize> {
     let n = 4000;
     let mut worst = 0;
     for i in 0..=n {
         let w = w_lo * (w_hi / w_lo).powf(i as f64 / n as f64);
         let (a, b) = seed_at(table, w);
         for y0 in [a, b] {
-            assert!(y0 > 0.0 && y0 * y0 * w < 3.0, "rsqrt seed {y0} at w = {w} diverges");
+            if !(y0 > 0.0 && y0 * y0 * w < 3.0) {
+                return None;
+            }
             let mut y = y0;
             let mut k = 0;
             while ((y * w.sqrt()) - 1.0).abs() > tol {
                 y = y * (3.0 - w * y * y) / 2.0;
                 k += 1;
-                assert!(k < 60, "rsqrt: no convergence at w = {w}");
+                if k >= 60 {
+                    return None;
+                }
             }
             worst = worst.max(k);
         }
     }
-    worst
+    Some(worst)
+}
+
+/// Newton steps `y <- y (3 - w y^2) / 2` from the table's seed until `|y sqrt(w) - 1| <= tol` for every `w` of a
+/// geometric grid of `[w_lo, w_hi]` (and both seed readings); panics if a seed diverges.
+pub fn newton_steps(table: &VecSplineTable, w_lo: f64, w_hi: f64, tol: f64) -> usize {
+    try_newton_steps(table, w_lo, w_hi, tol).expect("an rsqrt seed diverges or does not converge in 60 steps")
 }
 
 /// Public parameters of one layer's mixer: tables, sites, bounds and the declared truncation input bounds.
