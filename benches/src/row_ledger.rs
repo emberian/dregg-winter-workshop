@@ -54,6 +54,43 @@ impl RowLedger {
             .clone()
     }
 
+    /// Durable file-backed counter of secret `id` under `label` in the configured [`state_dir`].
+    /// Refuses to fall back to process memory when [`set_state_dir`] has not been called.
+    pub fn shared_durable(label: &str, id: &[u8; 32]) -> std::io::Result<Arc<Self>> {
+        let dir = state_dir().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "row ledger state directory is not set; call row_ledger::set_state_dir or use ephemeral_for_test",
+            )
+        })?;
+        Ok(Self::shared_at(dir, label, id))
+    }
+
+    /// Durable file-backed counter of secret `id` under `label` in `dir`, shared within this process and
+    /// persisted across restarts.
+    pub fn shared_at(dir: &Path, label: &str, id: &[u8; 32]) -> Arc<Self> {
+        static DIR_MAP: OnceLock<Mutex<HashMap<(PathBuf, String, [u8; 32]), Arc<RowLedger>>>> = OnceLock::new();
+        let key_dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        let mut map = DIR_MAP.get_or_init(Default::default).lock().expect("row ledger map poisoned");
+        map.entry((key_dir.clone(), label.to_owned(), *id))
+            .or_insert_with(|| Arc::new(Self::at(&key_dir, label, id)))
+            .clone()
+    }
+
+    /// Explicitly ephemeral process-memory counter for tests and benchmarks only.
+    pub fn ephemeral_for_test(label: &str, id: &[u8; 32]) -> Arc<Self> {
+        static TEST_MAP: OnceLock<Mutex<HashMap<(String, [u8; 32]), Arc<RowLedger>>>> = OnceLock::new();
+        let mut map = TEST_MAP.get_or_init(Default::default).lock().expect("row ledger map poisoned");
+        map.entry((label.to_owned(), *id))
+            .or_insert_with(|| Arc::new(Self::in_memory()))
+            .clone()
+    }
+
+    /// Whether this counter persists to a locked file on disk.
+    pub fn is_durable(&self) -> bool {
+        self.file.is_some()
+    }
+
     /// A counter that lives as long as the process.
     pub fn in_memory() -> Self {
         Self { file: None, mem: Mutex::new(0) }
@@ -176,5 +213,23 @@ mod tests {
         let l = RowLedger::at(&dir, "tm", &[1u8; 32]);
         std::fs::write(dir.join(format!("tm-{}", "01".repeat(32))), [0u8; 5]).unwrap();
         let _ = l.charge(1, 10);
+    }
+
+    #[test]
+    fn shared_durable_refuses_unset_state_dir_and_shared_at_persists() {
+        if state_dir().is_none() {
+            assert!(RowLedger::shared_durable("tm", &[3u8; 32]).is_err());
+        }
+        let dir = temp_dir("shared_at");
+        let id = [0x42u8; 32];
+        let a = RowLedger::shared_at(&dir, "c127", &id);
+        assert!(a.is_durable());
+        assert_eq!(a.charge(128, 256), Ok(128));
+        let b = RowLedger::shared_at(&dir, "c127", &id);
+        assert_eq!(b.used(), 128);
+        assert_eq!(b.charge(129, 256), Err(128));
+        let eph = RowLedger::ephemeral_for_test("c127", &id);
+        assert!(!eph.is_durable());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

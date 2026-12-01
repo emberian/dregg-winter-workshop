@@ -177,22 +177,197 @@ impl From<RowCapExceeded> for io::Error {
     }
 }
 
+/// Durable per-secret row ledger for [`TmClientSecret`].
+///
+/// Keyed by a 256-bit keyed digest of `s_conj_slots`. When backed by a directory (`file = Some`), each
+/// charge locks, reads, updates, and `sync_data()`s `<dir>/tm-val-<hex>` before returning so restarts
+/// and re-derived keys never reset the sample cap.
+pub struct TmRowLedger {
+    file: Option<std::path::PathBuf>,
+    mem: std::sync::Mutex<u64>,
+}
+
+static TM_LEDGER_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Persist every [`TmClientSecret`] counter created from now on under `dir` (created if missing).
+pub fn set_tm_ledger_dir(dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let dir = dir.canonicalize()?;
+    let set = TM_LEDGER_DIR.get_or_init(|| dir.clone());
+    if *set != dir {
+        return Err(io::Error::other(format!("tm row ledger directory already set to {}", set.display())));
+    }
+    Ok(())
+}
+
+/// The directory [`set_tm_ledger_dir`] fixed, if any.
+pub fn tm_ledger_dir() -> Option<&'static Path> {
+    TM_LEDGER_DIR.get().map(std::path::PathBuf::as_path)
+}
+
+fn tm_secret_digest(s_conj_slots: &[Q]) -> [u8; 32] {
+    // 256-bit sponge digest over 4 64-bit lanes using Sip/SplitMix-free ARX permutation (ChaCha-quarter-round
+    // sponge) keyed by a fixed domain tag so identical secrets always map to the same ledger file.
+    let mut st = [
+        0x6a09_e667_f3bc_c908u64,
+        0xbb67_ae85_84ca_a73bu64,
+        0x3c6e_f372_fe94_f82bu64,
+        0xa54f_f53a_5f1d_36f1u64,
+        0x510e_527f_ade6_82d1u64,
+        0x9b05_688c_2b3e_6c1fu64,
+        0x1f83_d9ab_fb41_bd6bu64,
+        0x5be0_cd19_137e_2179u64,
+    ];
+    let permute = |s: &mut [u64; 8]| {
+        for r in 0..12u64 {
+            for i in 0..4 {
+                let (a, b, c, d) = (i, i + 4, (i + 1) % 4, ((i + 1) % 4) + 4);
+                s[a] = s[a].wrapping_add(s[b]).wrapping_add(r ^ (i as u64));
+                s[d] = (s[d] ^ s[a]).rotate_left(32);
+                s[c] = s[c].wrapping_add(s[d]);
+                s[b] = (s[b] ^ s[c]).rotate_left(24);
+                s[a] = s[a].wrapping_add(s[b]);
+                s[d] = (s[d] ^ s[a]).rotate_left(16);
+                s[c] = s[c].wrapping_add(s[d]);
+                s[b] = (s[b] ^ s[c]).rotate_left(63);
+            }
+        }
+    };
+    st[0] ^= s_conj_slots.len() as u64;
+    permute(&mut st);
+    for chunk in s_conj_slots.chunks(2) {
+        st[0] ^= chunk[0].0;
+        st[1] ^= chunk[0].1;
+        if let Some(q1) = chunk.get(1) {
+            st[2] ^= q1.0;
+            st[3] ^= q1.1;
+        }
+        permute(&mut st);
+    }
+    let mut out = [0u8; 32];
+    for i in 0..4 {
+        out[i * 8..(i + 1) * 8].copy_from_slice(&st[i].to_le_bytes());
+    }
+    out
+}
+
+impl TmRowLedger {
+    fn at(dir: &Path, id: &[u8; 32]) -> Self {
+        let hex: String = id.iter().map(|b| format!("{b:02x}")).collect();
+        Self { file: Some(dir.join(format!("tm-val-{hex}"))), mem: std::sync::Mutex::new(0) }
+    }
+
+    fn shared_at(dir: &Path, id: &[u8; 32]) -> std::sync::Arc<Self> {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex, OnceLock};
+        static MAP: OnceLock<Mutex<HashMap<(std::path::PathBuf, [u8; 32]), Arc<TmRowLedger>>>> = OnceLock::new();
+        let key_dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        let mut map = MAP.get_or_init(Default::default).lock().expect("tm row ledger map poisoned");
+        map.entry((key_dir.clone(), *id))
+            .or_insert_with(|| Arc::new(Self::at(&key_dir, id)))
+            .clone()
+    }
+
+    fn ephemeral_for_test(id: &[u8; 32]) -> std::sync::Arc<Self> {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex, OnceLock};
+        static MAP: OnceLock<Mutex<HashMap<[u8; 32], Arc<TmRowLedger>>>> = OnceLock::new();
+        let mut map = MAP.get_or_init(Default::default).lock().expect("tm row ledger map poisoned");
+        map.entry(*id)
+            .or_insert_with(|| Arc::new(Self { file: None, mem: Mutex::new(0) }))
+            .clone()
+    }
+
+    fn is_durable(&self) -> bool {
+        self.file.is_some()
+    }
+
+    fn read_count(f: &mut File, path: &Path) -> u64 {
+        let mut buf = Vec::with_capacity(8);
+        f.read_to_end(&mut buf).unwrap_or_else(|e| panic!("tm row ledger {}: read: {e}", path.display()));
+        match buf.len() {
+            0 => 0,
+            8 => u64::from_le_bytes(buf.try_into().unwrap()),
+            n => panic!("tm row ledger {}: {n} bytes, not a count", path.display()),
+        }
+    }
+
+    fn charge(&self, rows: u64, cap: u64) -> Result<u64, u64> {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut mem = self.mem.lock().expect("tm row ledger poisoned");
+        let Some(path) = &self.file else {
+            let next = mem.checked_add(rows).filter(|&n| n <= cap).ok_or(*mem)?;
+            *mem = next;
+            return Ok(next);
+        };
+        let fail = |what: &str, e: io::Error| -> ! { panic!("tm row ledger {}: {what}: {e}", path.display()) };
+        let mut f = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path).unwrap_or_else(|e| fail("open", e));
+        f.lock().unwrap_or_else(|e| fail("lock", e));
+        let used = Self::read_count(&mut f, path);
+        let next = used.checked_add(rows).filter(|&n| n <= cap).ok_or(used)?;
+        f.seek(SeekFrom::Start(0)).unwrap_or_else(|e| fail("seek", e));
+        f.write_all(&next.to_le_bytes()).unwrap_or_else(|e| fail("write", e));
+        f.sync_data().unwrap_or_else(|e| fail("sync", e));
+        *mem = next;
+        Ok(next)
+    }
+
+    fn used(&self) -> u64 {
+        let mem = self.mem.lock().expect("tm row ledger poisoned");
+        let Some(path) = &self.file else { return *mem };
+        match fs::OpenOptions::new().read(true).open(path) {
+            Ok(mut f) => {
+                f.lock_shared().unwrap_or_else(|e| panic!("tm row ledger {}: lock: {e}", path.display()));
+                Self::read_count(&mut f, path)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+            Err(e) => panic!("tm row ledger {}: open: {e}", path.display()),
+        }
+    }
+}
+
 /// A client's connector secret `s_conj_slots` with the count of rows encrypted under it. The uncapped
 /// encryption is private to this module, so every ciphertext a caller can produce is charged here.
 pub struct TmClientSecret {
     s_conj_slots: Vec<Q>,
     d: usize,
     cap: u64,
-    rows_used: std::sync::atomic::AtomicU64,
+    ledger: std::sync::Arc<TmRowLedger>,
 }
 
 impl TmClientSecret {
+    /// Production constructor requiring a durable directory-backed row ledger so process restarts never
+    /// reset the sample cap.
+    pub fn new_durable(s_conj_slots: Vec<Q>, d: usize, dir: &Path) -> io::Result<Self> {
+        fs::create_dir_all(dir)?;
+        let id = tm_secret_digest(&s_conj_slots);
+        let ledger = TmRowLedger::shared_at(dir, &id);
+        Ok(Self { s_conj_slots, d, cap: TM_SECRET_ROW_CAP, ledger })
+    }
+
+    /// Explicitly ephemeral process-memory secret for tests and in-memory benchmarks only.
+    pub fn ephemeral_for_test(s_conj_slots: Vec<Q>, d: usize) -> Self {
+        let id = tm_secret_digest(&s_conj_slots);
+        let ledger = TmRowLedger::ephemeral_for_test(&id);
+        Self { s_conj_slots, d, cap: TM_SECRET_ROW_CAP, ledger }
+    }
+
     fn new(s_conj_slots: Vec<Q>, d: usize) -> Self {
-        Self { s_conj_slots, d, cap: TM_SECRET_ROW_CAP, rows_used: std::sync::atomic::AtomicU64::new(0) }
+        let id = tm_secret_digest(&s_conj_slots);
+        let ledger = match tm_ledger_dir() {
+            Some(dir) => TmRowLedger::shared_at(dir, &id),
+            None => TmRowLedger::ephemeral_for_test(&id),
+        };
+        Self { s_conj_slots, d, cap: TM_SECRET_ROW_CAP, ledger }
+    }
+
+    /// Whether this secret's row counter is backed by a locked file on disk.
+    pub fn is_durable(&self) -> bool {
+        self.ledger.is_durable()
     }
 
     pub fn rows_used(&self) -> u64 {
-        self.rows_used.load(std::sync::atomic::Ordering::SeqCst)
+        self.ledger.used()
     }
 
     pub fn d(&self) -> usize {
@@ -201,10 +376,8 @@ impl TmClientSecret {
 
     fn charge(&self) -> Result<(), RowCapExceeded> {
         let req = self.d as u64;
-        self.rows_used
-            .fetch_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |used| {
-                used.checked_add(req).filter(|&t| t <= self.cap)
-            })
+        self.ledger
+            .charge(req, self.cap)
             .map(|_| ())
             .map_err(|used| RowCapExceeded { requested: req, used, cap: self.cap })
     }
@@ -226,9 +399,7 @@ impl TmClientSecret {
     }
 }
 
-/// Samples ternary secret `s in O_M[Y]/(Y^{ny}+1)`, returning `s_slots` (`nsec` `Q`s, for enrollment) and the
-/// client's connector secret over `s_conj_slots`.
-pub fn sample_subring_secret(d: usize, rng: &mut Entropy) -> (Vec<Q>, TmClientSecret) {
+fn sample_subring_raw(d: usize, rng: &mut Entropy) -> (Vec<Q>, Vec<Q>) {
     let ny = ny_for(d);
     let nsec = C127_DEG * ny;
     let mut s_slots = vec![Q::default(); nsec];
@@ -248,6 +419,19 @@ pub fn sample_subring_secret(d: usize, rng: &mut Entropy) -> (Vec<Q>, TmClientSe
             s_conj[base + y] = Q::default().minus(s_slots[base + ny - y]);
         }
     }
+    (s_slots, s_conj)
+}
+
+/// Samples ternary secret `s in O_M[Y]/(Y^{ny}+1)` with a durable disk-backed row ledger in `dir`.
+pub fn sample_subring_secret_durable(d: usize, dir: &Path, rng: &mut Entropy) -> io::Result<(Vec<Q>, TmClientSecret)> {
+    let (s_slots, s_conj) = sample_subring_raw(d, rng);
+    Ok((s_slots, TmClientSecret::new_durable(s_conj, d, dir)?))
+}
+
+/// Samples ternary secret `s in O_M[Y]/(Y^{ny}+1)`, returning `s_slots` (`nsec` `Q`s, for enrollment) and the
+/// client's connector secret over `s_conj_slots`. Persists to [`tm_ledger_dir`] when configured.
+pub fn sample_subring_secret(d: usize, rng: &mut Entropy) -> (Vec<Q>, TmClientSecret) {
+    let (s_slots, s_conj) = sample_subring_raw(d, rng);
     (s_slots, TmClientSecret::new(s_conj, d))
 }
 
@@ -1588,7 +1772,7 @@ mod gate_tests {
         let q = vec![1i64; d];
         let (b, a) = secret.connector(&q, &mut rng).unwrap();
         assert_eq!((b.len(), a.len(), secret.rows_used()), (d, nsec_for(d), d as u64));
-        secret.rows_used.store(TM_SECRET_ROW_CAP - d as u64, std::sync::atomic::Ordering::SeqCst);
+        secret.ledger.charge(TM_SECRET_ROW_CAP - 2 * d as u64, TM_SECRET_ROW_CAP).unwrap();
         assert!(secret.connector(&q, &mut rng).is_ok());
         assert_eq!(secret.rows_used(), TM_SECRET_ROW_CAP);
         let err = secret.connector_traced(&q, &mut rng).unwrap_err();
@@ -1596,6 +1780,32 @@ mod gate_tests {
         assert_eq!(secret.rows_used(), TM_SECRET_ROW_CAP);
         let io_err: io::Error = err.into();
         assert!(io_err.to_string().contains("row cap"));
+    }
+
+    /// Durable `TmClientSecret` persists its row count across drop/reopen so restarting the client process
+    /// cannot reset the Arora-Ge sample cap.
+    #[test]
+    fn durable_client_secret_persists_row_cap_across_reopen() {
+        let dir = std::env::temp_dir().join(format!("tm-custody-ledger-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut rng = Entropy::open().unwrap();
+        let d = 256;
+        let (_, s_conj) = sample_subring_raw(d, &mut rng);
+        let q = vec![1i64; d];
+        {
+            let sec = TmClientSecret::new_durable(s_conj.clone(), d, &dir).unwrap();
+            assert!(sec.is_durable());
+            sec.ledger.charge(TM_SECRET_ROW_CAP - d as u64, TM_SECRET_ROW_CAP).unwrap();
+            assert!(sec.connector(&q, &mut rng).is_ok());
+            assert_eq!(sec.rows_used(), TM_SECRET_ROW_CAP);
+        }
+        // Re-opening the same secret from disk sees the exhausted cap and refuses encryption.
+        let reopened = TmClientSecret::new_durable(s_conj, d, &dir).unwrap();
+        assert!(reopened.is_durable());
+        assert_eq!(reopened.rows_used(), TM_SECRET_ROW_CAP);
+        assert!(reopened.connector(&q, &mut rng).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// The cap against the algebraic attacks on the deployed `nsec = 4,608`, ternary connector noise

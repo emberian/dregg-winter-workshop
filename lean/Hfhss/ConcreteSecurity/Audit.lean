@@ -1,6 +1,7 @@
 import Lean
 import Hfhss.ConcreteSecurity.Findings
 import Hfhss.ConcreteSecurity.CheckerTeeth
+import Hfhss.ConcreteSecurity.SamplerLink
 import Hfhss.ConcreteSecurity.Shipped.Planes1to4
 import Hfhss.ConcreteSecurity.Shipped.Planes5
 import Hfhss.ConcreteSecurity.Shipped.Planes6
@@ -236,6 +237,8 @@ def entries : List Name := Id.run do
     cs ++ `prange_iterations_with_shift_credit,
     cs ++ `aroraGe_cap_2560_one_corrupt, cs ++ `aroraGe_cap_2560_two_corrupt, cs ++ `aroraGe_cap_2560_joint,
     cs ++ `aroraGe_cap_2048, cs ++ `tooth_aroraGe_cost_below_128_without_cap, cs ++ `tooth_aroraGe_cap_2_50,
+    cs ++ `aroraGe_cap_pt6_2304, cs ++ `tooth_aroraGe_pt6_2_40_fails_two_corrupt,
+    cs ++ `pt6_oneCorrupt_from_sampler, cs ++ `pt6_joint_from_sampler, cs ++ `pt6_twoCorrupt_from_sampler,
     cs ++ `mac_many_streams, cs ++ `mac_many_streams_bits, cs ++ `one_hot_sketch_fraction,
     cs ++ `one_hot_sketch_bits,
     cs ++ `finding_aroraGe_tmhss_4608, cs ++ `finding_aroraGe_n2304_support3, cs ++ `finding_scaling_residues,
@@ -665,84 +668,79 @@ cost model aroraGeMonomials: Arora-Ge linearisation: C(n + D, D) monomials, as m
    proved: BKZ-749 with m = 2080 samples satisfies the primal condition
    rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
 == Shipped.tier1Joint.dist
-   parameters: n = 2304, q = 175107974924611 (2^47 <= q < 2^48), var_s = 2/3, var_e = 3/4
-   proved: secret weights [1, 21, 150, 385, 150, 21, 1] and the error weights have the recorded variances
+   parameters: n = 2304, q = 175107974924611 (2^47 <= q < 2^48), var_s = 2/1, var_e = 2/1
+   proved: secret weights [1, 3, 6, 7, 6, 3, 1] and the error weights have the recorded variances
    rests on: cost models [none]; model assumptions [none]; axioms [none]
 == Shipped.tier1Joint.classical
-   parameters: n = 2304, q = 175107974924611 (2^47 <= q < 2^48), var_s = 2/3, var_e = 3/4, |Aut| = 2304
-   per-coordinate secret weights: [1, 21, 150, 385, 150, 21, 1]
+   parameters: n = 2304, q = 175107974924611 (2^47 <= q < 2^48), var_s = 2/1, var_e = 2/1, |Aut| = 2304
+   per-coordinate secret weights: [1, 3, 6, 7, 6, 3, 1]
    model: sieve 0.292 beta, vectors 0.2075 beta, dual length delta^(d-0), eps constant 2^0, kannan factor true, grover on list false
-   proved: primal uSVP needs beta >= 453 (132.276 bits) for every sample count
-   proved: dual cost >= 131.900 bits for every lattice dimension and beta >= 50
-   proved: hybrid cost (orbit credit) >= 129.200 bits for every guess count, dimension, beta >= 50 and candidate list
+   proved: primal uSVP needs beta >= 473 (138.116 bits) for every sample count
+   proved: dual cost >= 137.800 bits for every lattice dimension and beta >= 50
+   proved: hybrid cost (orbit credit) >= 136.000 bits for every guess count, dimension, beta >= 50 and candidate list
    rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds, Lattice.dualCost, Lattice.hybridCostAut, GuessList]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
 == Shipped.tier1Joint.quantum
-   parameters: n = 2304, q = 175107974924611 (2^47 <= q < 2^48), var_s = 2/3, var_e = 3/4, |Aut| = 2304
-   per-coordinate secret weights: [1, 21, 150, 385, 150, 21, 1]
+   parameters: n = 2304, q = 175107974924611 (2^47 <= q < 2^48), var_s = 2/1, var_e = 2/1, |Aut| = 2304
+   per-coordinate secret weights: [1, 3, 6, 7, 6, 3, 1]
    model: sieve 0.257 beta, vectors 0.2075 beta, dual length delta^(d-0), eps constant 2^0, kannan factor true, grover on list true
-   proved: primal uSVP needs beta >= 453 (116.421 bits) for every sample count
-   proved: dual cost >= 116.100 bits for every lattice dimension and beta >= 50
-   proved: hybrid cost (orbit credit) >= 111.700 bits for every guess count, dimension, beta >= 50 and candidate list
+   proved: primal uSVP needs beta >= 473 (121.561 bits) for every sample count
+   proved: dual cost >= 121.300 bits for every lattice dimension and beta >= 50
+   proved: hybrid cost (orbit credit) >= 118.900 bits for every guess count, dimension, beta >= 50 and candidate list
    rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds, Lattice.dualCost, Lattice.hybridCostAut, GuessList]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
 == Shipped.tier1Joint.primalAttained
-   parameters: n = 2304, q = 175107974924611 (2^47 <= q < 2^48), var_s = 2/3, var_e = 3/4
-   proved: BKZ-453 with m = 2096 samples satisfies the primal condition
+   parameters: n = 2304, q = 175107974924611 (2^47 <= q < 2^48), var_s = 2/1, var_e = 2/1
+   proved: BKZ-473 with m = 2160 samples satisfies the primal condition
    rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
 == Shipped.tier1OneCorrupt.dist
-   parameters: n = 2304, q = 175107974924611 (2^47 <= q < 2^48), var_s = 4/9, var_e = 1/2
-   proved: secret weights [1, 14, 51, 14, 1] and the error weights have the recorded variances
+   parameters: n = 2304, q = 175107974924611 (2^47 <= q < 2^48), var_s = 4/3, var_e = 4/3
+   proved: secret weights [1, 2, 3, 2, 1] and the error weights have the recorded variances
    rests on: cost models [none]; model assumptions [none]; axioms [none]
 == Shipped.tier1OneCorrupt.classical
-   parameters: n = 2304, q = 175107974924611 (2^47 <= q < 2^48), var_s = 4/9, var_e = 1/2, |Aut| = 2304
-   per-coordinate secret weights: [1, 14, 51, 14, 1]
+   parameters: n = 2304, q = 175107974924611 (2^47 <= q < 2^48), var_s = 4/3, var_e = 4/3, |Aut| = 2304
+   per-coordinate secret weights: [1, 2, 3, 2, 1]
    model: sieve 0.292 beta, vectors 0.2075 beta, dual length delta^(d-0), eps constant 2^0, kannan factor true, grover on list false
-   proved: primal uSVP needs beta >= 445 (129.940 bits) for every sample count
-   proved: dual cost >= 129.900 bits for every lattice dimension and beta >= 50
-   proved: hybrid cost (orbit credit) >= 126.100 bits for every guess count, dimension, beta >= 50 and candidate list
+   proved: primal uSVP needs beta >= 465 (135.780 bits) for every sample count
+   proved: dual cost >= 135.400 bits for every lattice dimension and beta >= 50
+   proved: hybrid cost (orbit credit) >= 133.400 bits for every guess count, dimension, beta >= 50 and candidate list
    rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds, Lattice.dualCost, Lattice.hybridCostAut, GuessList]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
 == Shipped.tier1OneCorrupt.quantum
-   parameters: n = 2304, q = 175107974924611 (2^47 <= q < 2^48), var_s = 4/9, var_e = 1/2, |Aut| = 2304
-   per-coordinate secret weights: [1, 14, 51, 14, 1]
+   parameters: n = 2304, q = 175107974924611 (2^47 <= q < 2^48), var_s = 4/3, var_e = 4/3, |Aut| = 2304
+   per-coordinate secret weights: [1, 2, 3, 2, 1]
    model: sieve 0.257 beta, vectors 0.2075 beta, dual length delta^(d-0), eps constant 2^0, kannan factor true, grover on list true
-   proved: primal uSVP needs beta >= 445 (114.365 bits) for every sample count
-   proved: dual cost >= 114.300 bits for every lattice dimension and beta >= 50
-   proved: hybrid cost (orbit credit) >= 107.600 bits for every guess count, dimension, beta >= 50 and candidate list
+   proved: primal uSVP needs beta >= 465 (119.505 bits) for every sample count
+   proved: dual cost >= 119.200 bits for every lattice dimension and beta >= 50
+   proved: hybrid cost (orbit credit) >= 116.600 bits for every guess count, dimension, beta >= 50 and candidate list
    rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds, Lattice.dualCost, Lattice.hybridCostAut, GuessList]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
 == Shipped.tier1OneCorrupt.primalAttained
-   parameters: n = 2304, q = 175107974924611 (2^47 <= q < 2^48), var_s = 4/9, var_e = 1/2
-   proved: BKZ-445 with m = 2144 samples satisfies the primal condition
+   parameters: n = 2304, q = 175107974924611 (2^47 <= q < 2^48), var_s = 4/3, var_e = 4/3
+   proved: BKZ-465 with m = 2144 samples satisfies the primal condition
    rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
 == Shipped.tier1TwoCorrupt.dist
-   parameters: n = 2304, q = 175107974924611 (2^47 <= q < 2^48), var_s = 2/9, var_e = 1/4
-   proved: secret weights [1, 7, 1] and the error weights have the recorded variances
+   parameters: n = 2304, q = 175107974924611 (2^47 <= q < 2^48), var_s = 2/3, var_e = 2/3
+   proved: secret weights [1, 1, 1] and the error weights have the recorded variances
    rests on: cost models [none]; model assumptions [none]; axioms [none]
 == Shipped.tier1TwoCorrupt.classical
-   parameters: n = 2304, q = 175107974924611 (2^47 <= q < 2^48), var_s = 2/9, var_e = 1/4, |Aut| = 2304
-   per-coordinate secret weights: [1, 7, 1]
+   parameters: n = 2304, q = 175107974924611 (2^47 <= q < 2^48), var_s = 2/3, var_e = 2/3, |Aut| = 2304
+   per-coordinate secret weights: [1, 1, 1]
    model: sieve 0.292 beta, vectors 0.2075 beta, dual length delta^(d-0), eps constant 2^0, kannan factor true, grover on list false
-   proved: primal uSVP needs beta >= 433 (126.436 bits) for every sample count
-   proved: dual cost >= 126.100 bits for every lattice dimension and beta >= 50
-   proved: hybrid cost (orbit credit) >= 118.800 bits for every guess count, dimension, beta >= 50 and candidate list
+   proved: primal uSVP needs beta >= 452 (131.984 bits) for every sample count
+   proved: dual cost >= 131.600 bits for every lattice dimension and beta >= 50
+   proved: hybrid cost (orbit credit) >= 129.000 bits for every guess count, dimension, beta >= 50 and candidate list
    rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds, Lattice.dualCost, Lattice.hybridCostAut, GuessList]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
 == Shipped.tier1TwoCorrupt.quantum
-   parameters: n = 2304, q = 175107974924611 (2^47 <= q < 2^48), var_s = 2/9, var_e = 1/4, |Aut| = 2304
-   per-coordinate secret weights: [1, 7, 1]
+   parameters: n = 2304, q = 175107974924611 (2^47 <= q < 2^48), var_s = 2/3, var_e = 2/3, |Aut| = 2304
+   per-coordinate secret weights: [1, 1, 1]
    model: sieve 0.257 beta, vectors 0.2075 beta, dual length delta^(d-0), eps constant 2^0, kannan factor true, grover on list true
-   proved: primal uSVP needs beta >= 433 (111.281 bits) for every sample count
-   proved: dual cost >= 111.000 bits for every lattice dimension and beta >= 50
-   proved: hybrid cost (orbit credit) >= 98.400 bits for every guess count, dimension, beta >= 50 and candidate list
+   proved: primal uSVP needs beta >= 452 (116.164 bits) for every sample count
+   proved: dual cost >= 115.900 bits for every lattice dimension and beta >= 50
+   proved: hybrid cost (orbit credit) >= 112.000 bits for every guess count, dimension, beta >= 50 and candidate list
    rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds, Lattice.dualCost, Lattice.hybridCostAut, GuessList]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
 == Shipped.tier1TwoCorrupt.primalAttained
-   parameters: n = 2304, q = 175107974924611 (2^47 <= q < 2^48), var_s = 2/9, var_e = 1/4
-   proved: BKZ-433 with m = 2032 samples satisfies the primal condition
+   parameters: n = 2304, q = 175107974924611 (2^47 <= q < 2^48), var_s = 2/3, var_e = 2/3
+   proved: BKZ-452 with m = 2096 samples satisfies the primal condition
    rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
 == Shipped.tmhssN2304.primalAttackBelow128
    parameters: n = 2304, q = 307067158182115810509586432 (2^87 <= q < 2^88), var_s = 2/3, var_e = 1/2
-   model: sieve 0.292 beta, vectors 0.2075 beta, dual length delta^(d-0), eps constant 2^0, kannan factor true, grover on list false
-   proved: some (m, beta >= 50) satisfies the primal condition with sieving cost below 128 bits
-   rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
-== Shipped.tier1TwoCorrupt.primalAttackBelow128
-   parameters: n = 2304, q = 175107974924611 (2^47 <= q < 2^48), var_s = 2/9, var_e = 1/4
    model: sieve 0.292 beta, vectors 0.2075 beta, dual length delta^(d-0), eps constant 2^0, kannan factor true, grover on list false
    proved: some (m, beta >= 50) satisfies the primal condition with sieving cost below 128 bits
    rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
@@ -801,6 +799,21 @@ cost model aroraGeMonomials: Arora-Ge linearisation: C(n + D, D) monomials, as m
 == tooth_aroraGe_cap_2_50
    statement: ¬2 ^ 50 < aroraGeMonomials 2560 5
    rests on: cost models [aroraGeMonomials]; model assumptions [none]; axioms [propext, Quot.sound]
+== aroraGe_cap_pt6_2304
+   statement: pt6JointCap < aroraGeMonomials 2304 3 ∧ pt6JointCap < aroraGeMonomials 2304 5
+   rests on: cost models [aroraGeMonomials]; model assumptions [none]; axioms [propext, Classical.choice, Quot.sound]
+== tooth_aroraGe_pt6_2_40_fails_two_corrupt
+   statement: ¬2 ^ 40 < aroraGeMonomials 2304 3
+   rests on: cost models [aroraGeMonomials]; model assumptions [none]; axioms [propext, Quot.sound]
+== pt6_oneCorrupt_from_sampler
+   statement: Views.shareSum pt6TernaryWeights 2 = [1, 2, 3, 2, 1] ∧ Views.VarianceIs (Views.shareSum pt6TernaryWeights 2) 4 3
+   rests on: cost models [none]; model assumptions [none]; axioms [propext, Classical.choice, Quot.sound]
+== pt6_joint_from_sampler
+   statement: Views.shareSum pt6TernaryWeights 3 = [1, 3, 6, 7, 6, 3, 1] ∧ Views.VarianceIs (Views.shareSum pt6TernaryWeights 3) 2 1
+   rests on: cost models [none]; model assumptions [none]; axioms [propext, Classical.choice, Quot.sound]
+== pt6_twoCorrupt_from_sampler
+   statement: Views.shareSum pt6TernaryWeights 1 = [1, 1, 1] ∧ Views.VarianceIs (Views.shareSum pt6TernaryWeights 1) 2 3
+   rests on: cost models [none]; model assumptions [none]; axioms [propext, Classical.choice, Quot.sound]
 == mac_many_streams
    statement: ∀ (K : Fp61) (L : List (List (Fp61 × Fp61))), (∀ (s : List (Fp61 × Fp61)), s ∈ L → BadStream s) → (finCount p61 fun x => anyStreamAccepts K (fp61Field.ofFin x) L) ≤ L.length
    rests on: cost models [none]; model assumptions [none]; axioms [propext, Classical.choice, Quot.sound]
