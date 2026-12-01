@@ -7,7 +7,7 @@
 
 use std::sync::OnceLock;
 
-use super::{DIGEST_BYTES, DOMAIN_NODE, Digest, RATE, RC, State, keccak_p, round};
+use super::{DIGEST_BYTES, DOMAIN_NODE, DOMAIN_SALTED_NODE, Digest, Digest32, RATE, RC, State, keccak_p, round};
 
 /// Active multi-way `Keccak-p[1600, 12]` SIMD backend.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,6 +163,61 @@ pub fn hash_nodes_batch(children: &[Digest], parents: &mut [Digest]) {
         let mut s = load_node_state(&children[2 * j], &children[2 * j + 1]);
         keccak_p(&mut s, 12);
         store_digest(&s, &mut parents[j]);
+        j += 1;
+    }
+}
+
+#[inline(always)]
+fn load_salted_node_state(salt_lanes: &[u64; 4], node_idx: u64, left: &Digest32, right: &Digest32) -> State {
+    let mut s = [0u64; 25];
+    s[0] = salt_lanes[0];
+    s[1] = salt_lanes[1];
+    s[2] = salt_lanes[2];
+    s[3] = salt_lanes[3];
+    s[4] = node_idx;
+    for i in 0..4 {
+        s[5 + i] = u64::from_le_bytes(left[8 * i..8 * i + 8].try_into().unwrap());
+    }
+    for i in 0..4 {
+        s[9 + i] = u64::from_le_bytes(right[8 * i..8 * i + 8].try_into().unwrap());
+    }
+    s[13] = DOMAIN_SALTED_NODE as u64;
+    s[16] = 0x8000_0000_0000_0000;
+    s
+}
+
+#[inline(always)]
+fn store_digest32(s: &State, out: &mut Digest32) {
+    for i in 0..4 {
+        out[8 * i..8 * i + 8].copy_from_slice(&s[i].to_le_bytes());
+    }
+}
+
+/// Hash `parents.len()` pairs of adjacent 32-byte `children` (`children.len() >= 2 * parents.len()`)
+/// with `tree_salt` and per-node heap index `first_parent_idx + j` using multi-way SIMD `Keccak-p[1600, 12]`.
+pub fn hash_salted_nodes_batch(tree_salt: &[u8; 32], first_parent_idx: u64, children: &[Digest32], parents: &mut [Digest32]) {
+    debug_assert!(children.len() >= 2 * parents.len());
+    let salt_lanes: [u64; 4] = core::array::from_fn(|i| u64::from_le_bytes(tree_salt[8 * i..8 * i + 8].try_into().unwrap()));
+    let n = parents.len();
+    let mut j = 0;
+    let mut states = [[0u64; 25]; 8];
+    let w = width();
+    while j + w <= n && w > 1 {
+        for k in 0..w {
+            let idx = first_parent_idx + (j + k) as u64;
+            states[k] = load_salted_node_state(&salt_lanes, idx, &children[2 * (j + k)], &children[2 * (j + k) + 1]);
+        }
+        keccak_p12_batch(&mut states[..w]);
+        for k in 0..w {
+            store_digest32(&states[k], &mut parents[j + k]);
+        }
+        j += w;
+    }
+    while j < n {
+        let idx = first_parent_idx + j as u64;
+        let mut s = load_salted_node_state(&salt_lanes, idx, &children[2 * j], &children[2 * j + 1]);
+        keccak_p(&mut s, 12);
+        store_digest32(&s, &mut parents[j]);
         j += 1;
     }
 }

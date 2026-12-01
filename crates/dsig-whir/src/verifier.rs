@@ -1,11 +1,10 @@
 //! Verification, and the transcript steps shared with the prover.
 
-use dsig_field::keccak::Digest;
 use dsig_field::poly::horner;
 use dsig_field::{Ext5, Transcript};
 
-use crate::domain::{fiber_base, fiber_point, fold_fiber, pow_point};
-use crate::merkle::{hash_leaf0, hash_leaf_ext, root_from_opening};
+use crate::domain::{fiber_base, fiber_point, fold_fiber, pow_point, recover_folded_leaf};
+use crate::merkle::{Digest, derive_salt0, hash_leaf0, hash_leaf_ext, root_from_opening};
 use crate::params::WhirParams;
 use crate::proof::{Commitment, Opening, WhirError, WhirProof};
 use crate::schedule::{MAX_CLAIMS, RoundSpec};
@@ -105,19 +104,30 @@ pub(crate) fn sample_queries(t: &mut Transcript, spec: &RoundSpec) -> Vec<usize>
     q
 }
 
-/// Check an opening of round `round` against `root` and return the folded value of every
-/// queried fiber (plus `beta` times its mask value in the zero-knowledge initial round).
+/// Check an opening of round `round` against `root` (with `tree_salt`) and return the folded value
+/// of every queried fiber (plus `beta` times its mask value in the zero-knowledge initial round).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn folded_values(
     params: &WhirParams,
     round: usize,
+    tree_salt: &[u8; 32],
     root: &Digest,
-    nonce: Option<&[u8; 32]>,
     opening: &Opening,
     queries: &[usize],
     r: &[Ext5],
     beta: Option<Ext5>,
 ) -> Result<Vec<Ext5>, WhirError> {
-    folded_values_at(params.schedule.rounds[round], round, round == 0 && params.zk(), root, nonce, opening, queries, r, beta)
+    folded_values_at(
+        params.schedule.rounds[round],
+        round,
+        round == 0 && params.zk(),
+        tree_salt,
+        root,
+        opening,
+        queries,
+        r,
+        beta,
+    )
 }
 
 /// [`folded_values`] for an explicit round `spec` (`zk0`: the zero-knowledge initial round, whose
@@ -127,8 +137,8 @@ pub(crate) fn folded_values_at(
     spec: RoundSpec,
     round: usize,
     zk0: bool,
+    tree_salt: &[u8; 32],
     root: &Digest,
-    nonce: Option<&[u8; 32]>,
     opening: &Opening,
     queries: &[usize],
     r: &[Ext5],
@@ -150,10 +160,14 @@ pub(crate) fn folded_values_at(
         let digest = if round == 0 {
             let base = &opening.base[k * width..(k + 1) * width];
             fiber = base.iter().map(|v| Ext5::from_base(*v)).collect();
-            if zk0 { hash_leaf0(nonce, Some(&opening.salts[k]), base, Some(opening.ext[k])) } else { hash_leaf0(None, None, base, None) }
+            if zk0 {
+                hash_leaf0(tree_salt, q as u64, Some(&opening.salts[k]), base, Some(opening.ext[k]))
+            } else {
+                hash_leaf0(tree_salt, q as u64, None, base, None)
+            }
         } else {
             fiber = opening.ext[k * width..(k + 1) * width].to_vec();
-            hash_leaf_ext(&fiber)
+            hash_leaf_ext(tree_salt, q as u64, &fiber)
         };
         leaves.push((q, digest));
         let (x0, zeta) = fiber_base(spec.log_domain, spec.fold_vars, q);
@@ -164,10 +178,46 @@ pub(crate) fn folded_values_at(
         values.push(v);
     }
     let height = spec.log_domain - spec.fold_vars;
-    if root_from_opening(height, &leaves, &opening.siblings).as_ref() != Some(root) {
+    if root_from_opening(tree_salt, height, &leaves, &opening.siblings).as_ref() != Some(root) {
         return Err(WhirError::Merkle { round });
     }
     Ok(values)
+}
+
+/// Verify a compressed final-round (`round > 0`, `Ext5` leaves) opening where each queried leaf
+/// omits the canonical pivot entry and the verifier recovers it from `expected_ys[k] = final_poly(y_k)`
+/// before checking the salted Merkle root.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_compressed_final(
+    spec: RoundSpec,
+    round: usize,
+    tree_salt: &[u8; 32],
+    root: &Digest,
+    opening: &Opening,
+    queries: &[usize],
+    r: &[Ext5],
+    final_poly: &[Ext5],
+) -> Result<(), WhirError> {
+    let (d, width) = (queries.len(), 1usize << spec.fold_vars);
+    let sent = width - 1;
+    if !opening.base.is_empty() || opening.ext.len() != d * sent || !opening.salts.is_empty() {
+        return Err(WhirError::Shape);
+    }
+    let mut leaves = Vec::with_capacity(d);
+    for (k, &q) in queries.iter().enumerate() {
+        let reduced = &opening.ext[k * sent..(k + 1) * sent];
+        let y = Ext5::from_base(fiber_point(spec.log_domain, spec.fold_vars, q));
+        let expected = horner(final_poly, y);
+        let (x0, zeta) = fiber_base(spec.log_domain, spec.fold_vars, q);
+        let full = recover_folded_leaf(reduced, expected, x0, zeta, r);
+        let digest = hash_leaf_ext(tree_salt, q as u64, &full);
+        leaves.push((q, digest));
+    }
+    let height = spec.log_domain - spec.fold_vars;
+    if root_from_opening(tree_salt, height, &leaves, &opening.siblings).as_ref() != Some(root) {
+        return Err(WhirError::Merkle { round });
+    }
+    Ok(())
 }
 
 /// Verify `proof` for `claims` against `commitment` (see [`crate::open`] for the transcript).
@@ -178,16 +228,16 @@ pub fn verify(
     proof: &WhirProof,
     transcript: &mut Transcript,
 ) -> Result<(), WhirError> {
-    let d0 = params.schedule.rounds.first().map_or(0, |r| r.log_domain);
+    let log_domains: Vec<usize> = params.schedule.rounds.iter().map(|r| r.log_domain).collect();
     let folds: Vec<usize> = params.schedule.rounds.iter().map(|r| r.fold_vars).collect();
     let grind = params.schedule.rounds.first().map_or(0, |r| r.grind_bits);
-    let canonical = crate::schedule::Schedule::from_plan_grinding(params.schedule.config, d0, folds, grind)
+    let canonical = crate::schedule::Schedule::from_plan_with_domains(params.schedule.config, log_domains, folds, grind)
         .map_err(|_| WhirError::Shape)?;
     if params.schedule != canonical {
         return Err(WhirError::Shape);
     }
     bind_statement(params, commitment, claims, transcript)?;
-    let nonce0 = commitment.tree_nonce.as_ref();
+    let salt0 = commitment.tree_nonce.unwrap_or_else(|| derive_salt0(&params.descriptor()));
     verify_rounds_with_round0(
         &params.schedule,
         params.zk(),
@@ -196,7 +246,7 @@ pub fn verify(
         proof,
         transcript,
         |_spec, opening, queries, r, beta, root| {
-            folded_values(params, 0, root, nonce0, opening, queries, r, beta)
+            folded_values(params, 0, &salt0, root, opening, queries, r, beta)
         },
     )
 }
@@ -276,6 +326,7 @@ fn verify_rounds_with_round0_inner(
 
     let mut r_all = Vec::with_capacity(m);
     let mut root = root0;
+    let mut tree_salt = [0u8; 32];
     let last = s.rounds.len() - 1;
     let fake_params = WhirParams { schedule: s.clone() };
     for (i, (spec, rp)) in s.rounds.iter().zip(&proof.rounds).enumerate() {
@@ -299,21 +350,19 @@ fn verify_rounds_with_round0_inner(
             sigma += beta * mu;
             beta
         });
-        let fold_cur = |queries: &[usize], r: &[Ext5], root: &Digest, round0_fold: &mut dyn FnMut(&RoundSpec, &Opening, &[usize], &[Ext5], Option<Ext5>, &Digest) -> Result<Vec<Ext5>, WhirError>| -> Result<Vec<Ext5>, WhirError> {
-            if i == 0 {
-                round0_fold(spec, &rp.opening, queries, r, beta, root)
-            } else {
-                folded_values(&fake_params, i, root, None, &rp.opening, queries, r, beta)
-            }
-        };
         if i < last {
+            let next_salt = t.challenge_bytes32();
             let next_root = rp.next_root.expect("shape checked");
-            t.absorb_digest(b"whir/root", &next_root);
+            t.absorb_digest32(b"whir/root", &next_root);
             let omegas = t.challenge_exts(spec.ood_next);
             t.absorb_ext(b"whir/ood", &rp.next_ood);
             check_grinding(t, spec, proof.pow_nonces.get(i).copied(), i)?;
             let queries = sample_queries(t, spec);
-            let shift = fold_cur(&queries, &r, &root, round0_fold)?;
+            let shift = if i == 0 {
+                round0_fold(spec, &rp.opening, &queries, &r, beta, &root)?
+            } else {
+                folded_values(&fake_params, i, &tree_salt, &root, &rp.opening, &queries, &r, beta)?
+            };
             let gamma = t.challenge_ext();
             let cs = powers_from_one(gamma, omegas.len() + queries.len());
             let offset = r_all.len();
@@ -323,16 +372,21 @@ fn verify_rounds_with_round0_inner(
                 terms.push(Term { coef: *c, offset, point: pow_point(y, m - offset) });
             }
             root = next_root;
+            tree_salt = next_salt;
         } else {
             t.absorb_ext(b"whir/final", &proof.final_poly);
             check_grinding(t, spec, proof.pow_nonces.get(i).copied(), i)?;
             let queries = sample_queries(t, spec);
-            let folded = fold_cur(&queries, &r, &root, round0_fold)?;
-            for (&q, v) in queries.iter().zip(&folded) {
-                let y = Ext5::from_base(fiber_point(spec.log_domain, spec.fold_vars, q));
-                if horner(&proof.final_poly, y) != *v {
-                    return Err(WhirError::FinalFold);
+            if i == 0 {
+                let folded = round0_fold(spec, &rp.opening, &queries, &r, beta, &root)?;
+                for (&q, v) in queries.iter().zip(&folded) {
+                    let y = Ext5::from_base(fiber_point(spec.log_domain, spec.fold_vars, q));
+                    if horner(&proof.final_poly, y) != *v {
+                        return Err(WhirError::FinalFold);
+                    }
                 }
+            } else {
+                verify_compressed_final(*spec, i, &tree_salt, &root, &rp.opening, &queries, &r, &proof.final_poly)?;
             }
         }
     }
@@ -359,7 +413,7 @@ mod grinding_tests {
         let n = 12;
         let p = crate::plans::plan(n, true).unwrap();
         let cfg = Config { num_vars: n, fold: DEFAULT_FOLD, regime: p.regime, target_bits: DEFAULT_TARGET_BITS, zk: true };
-        WhirParams::with_plan_grinding(cfg, p.log_domain0, p.folds.to_vec(), grind).unwrap()
+        WhirParams::with_plan_domains_grinding(cfg, p.log_domains.to_vec(), p.folds.to_vec(), grind).unwrap()
     }
 
     fn instance(p: &WhirParams, seed: u8) -> (Commitment, Claims, WhirProof) {
@@ -466,7 +520,8 @@ mod grinding_tests {
     fn descriptor_binds_grinding_and_is_unchanged_without_it() {
         let plain = params(0);
         let shipped = WhirParams::new(12, true).unwrap();
-        assert_eq!(plain.descriptor(), shipped.descriptor());
+        assert_eq!(params(crate::schedule::DEFAULT_GRIND_BITS).descriptor(), shipped.descriptor());
+        assert!(!plain.descriptor().windows(8).any(|w| w == b"whir/pow"));
         assert_ne!(params(10).descriptor(), params(11).descriptor());
         assert_ne!(params(10).descriptor(), plain.descriptor());
         // Every round's bits are bound, not only round 0's.

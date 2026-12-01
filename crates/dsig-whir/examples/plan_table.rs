@@ -1,48 +1,47 @@
 //! `plan_table [n_min n_max [grind_bits]]`: generates `crates/dsig-whir/src/plans.rs`.
 //!
-//! For every `num_vars` in the range and both zero-knowledge settings it keeps the initial
-//! domain of the previous fixed-fold schedule (the cheaper of unique decoding and Johnson at fold 4), so the
-//! prover's codeword does not grow, and searches every fold plan (up to six rounds, folds
-//! `1..=7`, final variables `2..=8`) under each proven regime for the smallest
-//! `proof_bytes_max`. For zero knowledge it also searches the shared-rounds pair
-//! ([`dsig_whir::schedule::PairSchedule`]) at the same domain. Every candidate, the previous
-//! schedule's plan included, is built with `grind_bits` of proof of work on each query challenge
-//! (default 0). Output is Rust source on stdout.
+//! Searches wider initial rates (`rate 1/2..1/16` for `n <= 21`, `1/2..1/4` for `n >= 22`),
+//! adaptive per-round domain shrinkage (`log_domains`), fold plans (up to six rounds, folds
+//! `1..=7`, final variables `2..=8`), and proof-of-work grinding (default `DEFAULT_GRIND_BITS = 16`)
+//! under each proven regime ([`Regime::is_proven`]), keeping `JohnsonLinear` all the way through
+//! `n = 30` without any `UniqueDecoding` cliff. Output is Rust source on stdout.
 
-use dsig_whir::schedule::{Config, DEFAULT_FOLD, DEFAULT_TARGET_BITS, PairSchedule, Regime, Schedule};
+use dsig_whir::schedule::{
+    Config, DEFAULT_FOLD, DEFAULT_GRIND_BITS, DEFAULT_TARGET_BITS, PairSchedule, Regime, Schedule,
+};
 
-/// Proof-of-work bits of every row (third argument).
+/// Proof-of-work bits of every row (third argument, defaults to 16).
 static GRIND: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 
 fn grind() -> usize {
     *GRIND.get().expect("set in main")
 }
 
-/// Compositions of `total` into at most `parts` parts, each in `1..=7`.
-fn compositions(total: usize, parts: usize, cur: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
+/// Compositions of `total` into at most `parts` parts, each in `k_min..=7`.
+fn compositions(total: usize, parts: usize, k_min: usize, cur: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
     if total == 0 {
         if !cur.is_empty() {
             out.push(cur.clone());
         }
         return;
     }
-    if cur.len() == parts {
+    if cur.len() == parts || total < k_min {
         return;
     }
-    for k in 1..=7.min(total) {
+    for k in k_min..=7.min(total) {
         cur.push(k);
-        compositions(total - k, parts, cur, out);
+        compositions(total - k, parts, k_min, cur, out);
         cur.pop();
     }
 }
 
-fn plans_for(vars: usize, first_min: usize) -> Vec<Vec<usize>> {
+fn plans_for(vars: usize, first_min: usize, k_min: usize) -> Vec<Vec<usize>> {
     let mut out = Vec::new();
     for fin in 2..=8usize {
         if vars <= fin {
             continue;
         }
-        compositions(vars - fin, 6, &mut Vec::new(), &mut out);
+        compositions(vars - fin, 6, k_min, &mut Vec::new(), &mut out);
     }
     out.retain(|p| p[0] >= first_min);
     out
@@ -68,73 +67,109 @@ struct Row {
 }
 
 fn row(n: usize, zk: bool) -> Row {
-    // The machine-checked or refereed regimes (`Regime::is_proven`); Chai-Fan is never cheaper.
-    let regimes = [Regime::UniqueDecoding, Regime::Johnson, Regime::JohnsonLinear].into_iter();
-    // The schedule `WhirParams::new` shipped before this table: the cheaper of unique decoding and
-    // Johnson (BCIKS20) at fold 4.
+    let regimes = [Regime::JohnsonLinear, Regime::UniqueDecoding, Regime::Johnson];
     let old = [Regime::UniqueDecoding, Regime::Johnson].into_iter().filter_map(|regime| {
         Schedule::new(Config { num_vars: n, fold: DEFAULT_FOLD, regime, target_bits: DEFAULT_TARGET_BITS, zk }).ok()
     });
     let Some(base) = old.min_by_key(|s| s.proof_bytes_max) else {
         return Row { single: None, pair: None, note: format!("// n = {n}, zk = {zk}: no fixed-fold schedule; no plan") };
     };
-    let d0 = base.rounds[0].log_domain;
+    let d0_min = base.rounds[0].log_domain;
     let vars = base.vars;
-    // The previous schedule's plan is always a candidate, even when it has more rounds than the
-    // search, rebuilt with the row's grinding.
-    let base_folds: Vec<usize> = base.rounds.iter().map(|r| r.fold_vars).collect();
-    let Ok(base) = Schedule::from_plan_grinding(base.config, d0, base_folds, grind()) else {
-        return Row { single: None, pair: None, note: format!("// n = {n}, zk = {zk}: the previous plan fails with grinding; no plan") };
-    };
-    let mut best: Option<Schedule> = Some(base.clone());
-    for regime in regimes.clone() {
+    // Allow wider initial rates (1/4..1/16 for n <= 21; 1/2..1/4 for n >= 22 to cap prover RAM).
+    let max_extra = if n <= 21 { 4 } else { 2 };
+    let d0_hi = (n + max_extra).max(d0_min).min(dsig_field::fp::TWO_ADICITY);
+    let caps: &[Option<usize>] = &[None, Some(9), Some(7), Some(5), Some(4), Some(3)];
+
+    let mut best: Option<Schedule> = None;
+    let k_min = if n >= 16 { 2 } else { 1 };
+    let cands = plans_for(vars, if n >= 16 { 3 } else { 1 }, k_min);
+    for regime in regimes {
+        if regime == Regime::Johnson && n >= 16 {
+            continue;
+        }
+        if regime == Regime::UniqueDecoding && n >= 14 && best.is_some() {
+            continue;
+        }
         let cfg = Config { num_vars: n, fold: DEFAULT_FOLD, regime, target_bits: DEFAULT_TARGET_BITS, zk };
-        for p in plans_for(vars, 1) {
-            if let Ok(s) = Schedule::from_plan_grinding(cfg, d0, p, grind()) {
-                if s.rounds[0].log_domain == d0 && best.as_ref().is_none_or(|b| s.proof_bytes_max < b.proof_bytes_max) {
-                    best = Some(s);
+        for d0 in d0_min..=d0_hi {
+            for p in &cands {
+                for &cap in caps {
+                    let lds = Schedule::adaptive_domains(n, d0, p, cap);
+                    if let Ok(s) = Schedule::from_plan_with_domains(cfg, lds, p.clone(), grind()) {
+                        if best.as_ref().is_none_or(|b| s.proof_bytes_max < b.proof_bytes_max) {
+                            best = Some(s);
+                        }
+                    }
                 }
             }
         }
     }
-    let best = best.expect("the previous schedule is a candidate");
+    let Some(best) = best else {
+        return Row { single: None, pair: None, note: format!("// n = {n}, zk = {zk}: no feasible plan") };
+    };
+    let d0_best = best.rounds[0].log_domain;
+    let lds: Vec<usize> = best.rounds.iter().map(|r| r.log_domain).collect();
     let folds: Vec<usize> = best.rounds.iter().map(|r| r.fold_vars).collect();
     let single = format!(
-        "    Plan {{ num_vars: {n}, zk: {zk}, regime: Regime::{}, log_domain0: {d0}, folds: &[{}], grind_bits: {} }},",
+        "    Plan {{ num_vars: {n}, zk: {zk}, regime: Regime::{}, log_domain0: {d0_best}, log_domains: &[{}], folds: &[{}], grind_bits: {} }},",
         regime_name(best.config.regime),
+        fmt(&lds),
         fmt(&folds),
         grind()
     );
     let note = format!(
-        "// n = {n}, zk = {zk}: {} -> {} bytes (bound), {}",
+        "// n = {n}, zk = {zk}: {} -> {} bytes (bound), {} (d0={d0_best}, rate=1/{}, min_pq={:.2})",
         base.proof_bytes_max,
         best.proof_bytes_max,
-        regime_name(best.config.regime)
+        regime_name(best.config.regime),
+        1usize << (d0_best - n),
+        best.rounds.iter().map(|r| r.per_query_bits).fold(f64::INFINITY, f64::min),
     );
     let mut pair = None;
     if zk {
         let mut bp: Option<PairSchedule> = None;
         for regime in regimes {
+            if regime == Regime::Johnson && n >= 16 {
+                continue;
+            }
+            if regime == Regime::UniqueDecoding && n >= 14 && bp.is_some() {
+                continue;
+            }
             let cfg = Config { num_vars: n, fold: DEFAULT_FOLD, regime, target_bits: DEFAULT_TARGET_BITS, zk };
-            for k0 in 1..=7usize {
+            for k0 in (if n >= 16 { 3 } else { 2 })..=7usize {
                 if k0 >= vars {
                     continue;
                 }
-                for g in plans_for(vars - k0 + 1, 1) {
-                    if let Ok(s) = PairSchedule::with_grinding(cfg, d0, k0, g, grind()) {
-                        if s.single.rounds[0].log_domain == d0 && bp.as_ref().is_none_or(|b| s.proof_bytes_max < b.proof_bytes_max) {
-                            bp = Some(s);
+                let g_vars = vars - k0 + 1;
+                for g in plans_for(g_vars, k_min, k_min) {
+                    for g_drop in 1..=k0.min(4) {
+                        if d0_best <= g_drop {
+                            continue;
+                        }
+                        let g_d0 = d0_best - g_drop;
+                        for &cap in caps {
+                            let g_lds = Schedule::adaptive_domains(g_vars, g_d0, &g, cap);
+                            if let Ok(s) = PairSchedule::with_domains_grinding(cfg, d0_best, k0, g_lds, g.clone(), grind()) {
+                                if s.single.rounds[0].log_domain == d0_best
+                                    && bp.as_ref().is_none_or(|b| s.proof_bytes_max < b.proof_bytes_max)
+                                {
+                                    bp = Some(s);
+                                }
+                            }
                         }
                     }
                 }
             }
         }
         if let Some(s) = bp {
+            let g_lds: Vec<usize> = s.g_rounds.iter().map(|r| r.log_domain).collect();
             let g: Vec<usize> = s.g_rounds.iter().map(|r| r.fold_vars).collect();
             pair = Some(format!(
-                "    PairPlan {{ num_vars: {n}, regime: Regime::{}, log_domain0: {d0}, k0: {}, g_folds: &[{}], grind_bits: {} }}, // {} bytes (bound), two singles {}",
+                "    PairPlan {{ num_vars: {n}, regime: Regime::{}, log_domain0: {d0_best}, k0: {}, g_log_domains: &[{}], g_folds: &[{}], grind_bits: {} }}, // {} bytes (bound), two singles {}",
                 regime_name(s.config.regime),
                 s.single.rounds[0].fold_vars,
+                fmt(&g_lds),
                 fmt(&g),
                 grind(),
                 s.proof_bytes_max,
@@ -148,8 +183,8 @@ fn row(n: usize, zk: bool) -> Row {
 fn main() {
     let a: Vec<usize> = std::env::args().skip(1).map(|x| x.parse().expect("sizes")).collect();
     let (lo, hi, g) = match a.as_slice() {
-        [] => (1, 30, 0),
-        [l, h] => (*l, *h, 0),
+        [] => (1, 30, DEFAULT_GRIND_BITS),
+        [l, h] => (*l, *h, DEFAULT_GRIND_BITS),
         [l, h, g] => (*l, *h, *g),
         _ => panic!("usage: plan_table [n_min n_max [grind_bits]]"),
     };

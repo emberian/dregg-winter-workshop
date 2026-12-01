@@ -335,6 +335,105 @@ pub fn fold_fiber(values: &[Ext5], x0: Fp, zeta: Fp, r: &[Ext5]) -> Ext5 {
     }
 }
 
+/// Compute the linear weights `out[0..2^k]` such that
+/// `fold_fiber(values, x0, zeta, r) == sum_s out[s] * values[s]`.
+///
+/// By induction over the halving steps, `sum_s out[s] == Ext5::ONE` identically for all `(x0, zeta, r)`,
+/// so at least one weight is always nonzero.
+pub fn fold_fiber_weights_into(x0: Fp, zeta: Fp, r: &[Ext5], out: &mut [Ext5]) {
+    let k = r.len();
+    let n = 1usize << k;
+    assert_eq!(out.len(), n);
+    const INV_TWO: Fp = Fp::TWO.inverse();
+    let mut x0_inv = [Fp::ZERO; 16];
+    let mut zeta_inv = [Fp::ZERO; 16];
+    assert!(k <= 16);
+    if k > 0 {
+        x0_inv[0] = x0.inverse();
+        zeta_inv[0] = zeta.inverse();
+        for i in 1..k {
+            x0_inv[i] = x0_inv[i - 1] * x0_inv[i - 1];
+            zeta_inv[i] = zeta_inv[i - 1] * zeta_inv[i - 1];
+        }
+    }
+    out[0] = Ext5::ONE;
+    for i in (0..k).rev() {
+        let half = 1usize << (k - 1 - i);
+        let mut scale = x0_inv[i] * INV_TWO;
+        let ri = r[i];
+        let zi = zeta_inv[i];
+        let inv_two = Ext5::from_base(INV_TWO);
+        for s in 0..half {
+            let t = ri * scale;
+            let w_lo = inv_two + t;
+            let w_hi = inv_two - t;
+            let cur = out[s];
+            out[s] = cur * w_lo;
+            out[s + half] = cur * w_hi;
+            scale *= zi;
+        }
+    }
+}
+
+/// Canonical nonzero pivot index of a fiber's folding weights (the largest `p` with `weights[p] != 0`).
+#[inline]
+pub fn fold_fiber_pivot(weights: &[Ext5]) -> usize {
+    weights
+        .iter()
+        .rposition(|&w| w != Ext5::ZERO)
+        .expect("fold_fiber weights sum to 1 so at least one weight is nonzero")
+}
+
+/// Strip the canonical pivot entry `values[p]` from a leaf whose folded value `y` is known to the
+/// verifier (leaf syndrome compression: saves 1 `Ext5` = 40 B per opened leaf).
+pub fn compress_folded_leaf(values: &[Ext5], x0: Fp, zeta: Fp, r: &[Ext5], out: &mut Vec<Ext5>) {
+    let n = values.len();
+    debug_assert_eq!(n, 1 << r.len());
+    let mut w_stack = [Ext5::ZERO; 256];
+    let mut w_heap;
+    let weights: &mut [Ext5] = if n <= 256 {
+        &mut w_stack[..n]
+    } else {
+        w_heap = vec![Ext5::ZERO; n];
+        &mut w_heap[..]
+    };
+    fold_fiber_weights_into(x0, zeta, r, weights);
+    let pivot = fold_fiber_pivot(weights);
+    out.extend_from_slice(&values[..pivot]);
+    out.extend_from_slice(&values[pivot + 1..]);
+}
+
+/// Recover the full `2^k`-element leaf from the `2^k - 1` transmitted entries and the expected
+/// folded value `expected_y = Fold(leaf, r)`, so the verifier can hash the full leaf into the
+/// Merkle tree.
+pub fn recover_folded_leaf(reduced: &[Ext5], expected_y: Ext5, x0: Fp, zeta: Fp, r: &[Ext5]) -> Vec<Ext5> {
+    let n = 1usize << r.len();
+    debug_assert_eq!(reduced.len() + 1, n);
+    let mut w_stack = [Ext5::ZERO; 256];
+    let mut w_heap;
+    let weights: &mut [Ext5] = if n <= 256 {
+        &mut w_stack[..n]
+    } else {
+        w_heap = vec![Ext5::ZERO; n];
+        &mut w_heap[..]
+    };
+    fold_fiber_weights_into(x0, zeta, r, weights);
+    let pivot = fold_fiber_pivot(weights);
+    let mut partial = Ext5::ZERO;
+    for s in 0..pivot {
+        partial += weights[s] * reduced[s];
+    }
+    for s in (pivot + 1)..n {
+        partial += weights[s] * reduced[s - 1];
+    }
+    let missing = (expected_y - partial) * weights[pivot].inverse();
+    let mut full = Vec::with_capacity(n);
+    full.extend_from_slice(&reduced[..pivot]);
+    full.push(missing);
+    full.extend_from_slice(&reduced[pivot..]);
+    full
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -419,6 +518,33 @@ mod tests {
             assert_eq!(got, want, "dense {dense}, suffix {suffix:?}, len {len}");
             let ones = suffix.iter().filter(|&&b| b == 1).count();
             assert!(got.len() <= 1 << (dense + ones));
+        }
+    }
+
+    #[test]
+    fn leaf_syndrome_compression_round_trips_generic_and_degenerate() {
+        let mut rng = SplitMix64::new(0x5eed_c0de);
+        let log_domain = 10;
+        let fold = 4;
+        for leaf in [0usize, 1, 7, 31, 63] {
+            let (x0, zt) = fiber_base(log_domain, fold, leaf);
+            let fiber: Vec<Ext5> = (0..(1 << fold)).map(|_| rng.ext5()).collect();
+            let cases: Vec<Vec<Ext5>> = vec![
+                (0..fold).map(|_| rng.ext5()).collect(),
+                // Degenerate r[0] == +x0 (first half weights zero)
+                vec![Ext5::from_base(x0), rng.ext5(), rng.ext5(), rng.ext5()],
+                // Degenerate r[0] == -x0 (second half weights zero)
+                vec![Ext5::from_base(-x0), rng.ext5(), rng.ext5(), rng.ext5()],
+            ];
+            for r in cases {
+                let y = fold_fiber(&fiber, x0, zt, &r);
+                let mut compressed = Vec::new();
+                compress_folded_leaf(&fiber, x0, zt, &r, &mut compressed);
+                assert_eq!(compressed.len(), fiber.len() - 1);
+                let recovered = recover_folded_leaf(&compressed, y, x0, zt, &r);
+                assert_eq!(recovered, fiber);
+                assert_eq!(fold_fiber(&recovered, x0, zt, &r), y);
+            }
         }
     }
 }

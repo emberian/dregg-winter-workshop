@@ -11,17 +11,20 @@ use crate::committee::{Channels, Physical, Role};
 use crate::poseidon2;
 use crate::{Digest, Error};
 use dsig_field::ext5::dot_base;
-use dsig_field::keccak::{DIGEST_BYTES, hash_node};
+use dsig_field::keccak::hash_salted_node;
 use dsig_field::poly::{eq_eval, eq_table, fold, horner};
 use dsig_field::libra::{self, LibraMask, LibraRounds};
 use dsig_field::sumcheck::{quadratic_message, reduce_round};
 use dsig_field::rng::XofRng;
 use dsig_field::{Ext5, Fp, Transcript, par};
 use dsig_whir::domain::{
-    bit_reverse, encode, fiber_base, fiber_point, fold_fiber, mobius, mono_table, pow_point,
-    to_fibers, zeta,
+    bit_reverse, compress_folded_leaf, encode, fiber_base, fiber_point, fold_fiber, mobius,
+    mono_table, pow_point, to_fibers, zeta,
 };
-use dsig_whir::merkle::{MerkleTree, hash_leaf0, hash_leaf_ext, hash_leaves, root_from_opening};
+use dsig_whir::merkle::{
+    DIGEST_BYTES as WHIR_DIGEST_BYTES, Digest as WhirDigest, MerkleTree, hash_leaf0, hash_leaf_ext,
+    hash_leaves, root_from_opening,
+};
 use dsig_whir::proof::{Opening, RoundProof, WhirProof};
 use dsig_whir::schedule::{Regime, RoundSpec, Schedule};
 use dsig_whir::sumcheck::{
@@ -352,7 +355,7 @@ struct ExtraR0 {
 #[derive(Clone)]
 pub struct Proof {
     parties: u8,
-    root0: Digest,
+    root0: WhirDigest,
     nonces: Vec<[u8; 32]>,
     s_g1: Ext5,
     sc1_rounds: Vec<[Ext5; 3]>,
@@ -507,12 +510,24 @@ fn schedule_descriptor(s: &Schedule) -> Vec<u8> {
     out
 }
 
-fn combine_leaf_digests(ds: &[Digest]) -> Digest {
+fn combine_leaf_digests(tree_salt: &[u8; 32], leaf_idx: u64, ds: &[WhirDigest]) -> WhirDigest {
     if ds.len() == 1 {
         ds[0]
     } else {
-        hash_node(&hash_node(&ds[0], &ds[1]), &ds[2])
+        let mid = hash_salted_node(tree_salt, leaf_idx << 1, &ds[0], &ds[1]);
+        hash_salted_node(tree_salt, (leaf_idx << 1) | 1, &mid, &ds[2])
     }
+}
+
+fn collab_tree0_salt(nonces: &[[u8; 32]]) -> [u8; 32] {
+    let mut s = dsig_field::keccak::Sponge::new(12);
+    s.absorb(b"dark-coord/tree0-salt");
+    for n in nonces {
+        s.absorb(n);
+    }
+    let mut out = [0u8; 32];
+    s.finalize_into(dsig_field::keccak::DOMAIN_SALTED_LEAF, &mut out);
+    out
 }
 
 fn sample_whir_queries(t: &mut Transcript, spec: &RoundSpec) -> Vec<usize> {
@@ -592,17 +607,19 @@ fn verify_collab_whir(
                         let e = &p.extra_r0[party - 1];
                         (&e.base[qi * width..(qi + 1) * width], e.ext[qi], &e.salts[qi])
                     };
-                    ds.push(hash_leaf0(Some(&p.nonces[party]), Some(sl), bs, Some(ex)));
+                    ds.push(hash_leaf0(&p.nonces[party], q as u64, Some(sl), bs, Some(ex)));
                     for (acc, &v) in sum_base.iter_mut().zip(bs) {
                         *acc += Ext5::from_base(v);
                     }
                     sum_mask += ex;
                 }
-                leaves.push((q, combine_leaf_digests(&ds)));
+                let tree0_salt = collab_tree0_salt(&p.nonces);
+                leaves.push((q, combine_leaf_digests(&tree0_salt, q as u64, &ds)));
                 let (x0, zt) = fiber_base(spec.log_domain, spec.fold_vars, q);
                 values.push(fold_fiber(&sum_base, x0, zt, r) + b_chal * sum_mask);
             }
-            if root_from_opening(spec.log_domain - spec.fold_vars, &leaves, &o0.siblings).as_ref() != Some(root) {
+            let tree0_salt = collab_tree0_salt(&p.nonces);
+            if root_from_opening(&tree0_salt, spec.log_domain - spec.fold_vars, &leaves, &o0.siblings).as_ref() != Some(root) {
                 return Err(dsig_whir::WhirError::Merkle { round: 0 });
             }
             Ok(values)
@@ -636,7 +653,7 @@ pub(crate) fn verify(rel: &impl Relation, p: &Proof) -> Result<(), Error> {
     fs.absorb_digest(b"statement", &rel.statement());
     fs.absorb(b"whir-desc", &schedule_descriptor(&sched));
     fs.absorb(b"parties", &[p.parties]);
-    fs.absorb_digest(b"root0", &p.root0);
+    fs.absorb_digest32(b"root0", &p.root0);
     for n in &p.nonces {
         fs.absorb(b"nonce", n);
     }
@@ -709,7 +726,7 @@ pub(crate) fn read_checked(
         return Err(Error::Encoding);
     }
     let p_cnt = parties as usize;
-    let root0: Digest = take::<DIGEST_BYTES>(r)?;
+    let root0: WhirDigest = take::<WHIR_DIGEST_BYTES>(r)?;
     let mut nonces = Vec::with_capacity(p_cnt);
     for _ in 0..p_cnt {
         nonces.push(take::<32>(r)?);
@@ -788,7 +805,7 @@ struct PartyR0 {
     leaves: Vec<Fp>,
     blinding: Blinding,
     mask_values: Vec<Ext5>,
-    leaf_digests: Vec<Digest>,
+    leaf_digests: Vec<WhirDigest>,
 }
 
 impl PartyR0 {
@@ -806,7 +823,8 @@ impl PartyR0 {
         let width = 1 << r0.fold_vars;
         let leaf_digests = hash_leaves(fibers, |j| {
             hash_leaf0(
-                Some(&blinding.tree_nonce),
+                &blinding.tree_nonce,
+                j as u64,
                 Some(&blinding.salts[j]),
                 &leaves[j * width..(j + 1) * width],
                 Some(mask_values[j]),
@@ -914,18 +932,20 @@ fn finish_whir_rounds(
             next_ood: Vec::new(),
             opening: Opening::default(),
         });
+        let mut r_round = Vec::with_capacity(spec.fold_vars);
         if i > 0 {
             for _ in 0..spec.fold_vars {
                 let msg = quadratic_message(&hyp, &w);
                 let (r, next) = sumcheck_step(t, sigma, msg);
                 rp.sumcheck.push(msg);
                 sigma = next;
+                r_round.push(r);
                 hyp = fold(&hyp, r);
                 w = fold(&w, r);
                 coef = fold_coeffs(&coef, r);
             }
         }
-        let open_cur = |qs: &[usize], lat: &Option<(Vec<Ext5>, MerkleTree, usize)>| -> Opening {
+        let open_cur = |qs: &[usize], lat: &Option<(Vec<Ext5>, MerkleTree, usize)>, compress: bool, r_ch: &[Ext5]| -> Opening {
             if i == 0 {
                 Opening { siblings: tree0.open(qs), ..Opening::default() }
             } else {
@@ -933,21 +953,31 @@ fn finish_whir_rounds(
                 let width = 1 << *fv;
                 let mut o = Opening { siblings: tr.open(qs), ..Opening::default() };
                 for &q in qs {
-                    o.ext.extend_from_slice(&fibs[q * width..(q + 1) * width]);
+                    let leaf = &fibs[q * width..(q + 1) * width];
+                    if compress {
+                        let (x0, zt) = fiber_base(spec.log_domain, *fv, q);
+                        compress_folded_leaf(leaf, x0, zt, r_ch, &mut o.ext);
+                    } else {
+                        o.ext.extend_from_slice(leaf);
+                    }
                 }
                 o
             }
         };
         if i + 1 < rounds.len() {
             let next = rounds[i + 1];
+            let next_salt = t.challenge_bytes32();
             let code = encode(&coef, next.log_domain);
             let width = 1 << next.fold_vars;
             let fibers = to_fibers(&code, next.fold_vars);
-            let tree = MerkleTree::new(hash_leaves(next.fibers(), |j| {
-                hash_leaf_ext(&fibers[j * width..(j + 1) * width])
-            }));
+            let tree = MerkleTree::new(
+                next_salt,
+                hash_leaves(next.fibers(), |j| {
+                    hash_leaf_ext(&next_salt, j as u64, &fibers[j * width..(j + 1) * width])
+                }),
+            );
             let root = tree.root();
-            t.absorb_digest(b"whir/root", &root);
+            t.absorb_digest32(b"whir/root", &root);
             rp.next_root = Some(root);
             let omegas = t.challenge_exts(spec.ood_next);
             rp.next_ood = omegas.iter().map(|x| horner(&coef, *x)).collect();
@@ -956,11 +986,12 @@ fn finish_whir_rounds(
             if i == 0 {
                 queries0 = qs.clone();
             }
-            rp.opening = open_cur(&qs, &later);
+            rp.opening = open_cur(&qs, &later, false, &r_round);
             let ys: Vec<Fp> = qs.iter().map(|&q| fiber_point(spec.log_domain, spec.fold_vars, q)).collect();
+            let domain_shift = next.log_domain - (spec.log_domain - spec.fold_vars);
             let shift: Vec<Ext5> = qs
                 .iter()
-                .map(|&q| code[bit_reverse(q << (spec.fold_vars - 1), next.log_domain)])
+                .map(|&q| code[bit_reverse(q << domain_shift, next.log_domain)])
                 .collect();
             let gamma = t.challenge_ext();
             let cs = powers_from_one(gamma, omegas.len() + ys.len());
@@ -977,7 +1008,7 @@ fn finish_whir_rounds(
             if i == 0 {
                 queries0 = qs.clone();
             }
-            rp.opening = open_cur(&qs, &later);
+            rp.opening = open_cur(&qs, &later, i > 0, &r_round);
         }
         proofs.push(rp);
     }
@@ -1151,12 +1182,18 @@ fn prove_core<L: Channels>(
     let r0_spec = sched.rounds[0];
     let fibers = r0_spec.fibers();
     let (parties, tree0, nonces): (u8, MerkleTree, Vec<[u8; 32]>) = match &mut mode {
-        Mode::Local { r0, .. } => (1, MerkleTree::new(r0.leaf_digests.clone()), vec![r0.blinding.tree_nonce]),
+        Mode::Local { r0, .. } => {
+            let nonces = vec![r0.blinding.tree_nonce];
+            let salt0 = collab_tree0_salt(&nonces);
+            (1, MerkleTree::new(salt0, r0.leaf_digests.clone()), nonces)
+        }
         Mode::Sim3 { r0s, .. } => {
+            let nonces: Vec<[u8; 32]> = r0s.iter().map(|p| p.blinding.tree_nonce).collect();
+            let salt0 = collab_tree0_salt(&nonces);
             let comb = hash_leaves(fibers, |j| {
-                combine_leaf_digests(&[r0s[0].leaf_digests[j], r0s[1].leaf_digests[j], r0s[2].leaf_digests[j]])
+                combine_leaf_digests(&salt0, j as u64, &[r0s[0].leaf_digests[j], r0s[1].leaf_digests[j], r0s[2].leaf_digests[j]])
             });
-            (3, MerkleTree::new(comb), r0s.iter().map(|p| p.blinding.tree_nonce).collect())
+            (3, MerkleTree::new(salt0, comb), nonces)
         }
         Mode::Role3 { r0, role, .. } => {
             let mut msg = to_words(&r0.blinding.tree_nonce);
@@ -1168,13 +1205,14 @@ fn prove_core<L: Channels>(
                 ws.iter().flat_map(|w| w.to_le_bytes()).take(len).collect()
             };
             let nonces: Vec<[u8; 32]> = (0..3).map(|p| read_bytes(&pub_w[p][..4], 32).try_into().unwrap()).collect();
+            let salt0 = collab_tree0_salt(&nonces);
             let comb = hash_leaves(fibers, |j| {
-                let ds: [Digest; 3] = array::from_fn(|p| {
-                    read_bytes(&pub_w[p][4 + 7 * j..4 + 7 * (j + 1)], 50).try_into().unwrap()
+                let ds: [WhirDigest; 3] = array::from_fn(|p| {
+                    read_bytes(&pub_w[p][4 + 4 * j..4 + 4 * (j + 1)], WHIR_DIGEST_BYTES).try_into().unwrap()
                 });
-                combine_leaf_digests(&ds)
+                combine_leaf_digests(&salt0, j as u64, &ds)
             });
-            (3, MerkleTree::new(comb), nonces)
+            (3, MerkleTree::new(salt0, comb), nonces)
         }
     };
     let root0 = tree0.root();
@@ -1205,7 +1243,7 @@ fn prove_core<L: Channels>(
     fs.absorb_digest(b"statement", &statement);
     fs.absorb(b"whir-desc", &schedule_descriptor(&sched));
     fs.absorb(b"parties", &[parties]);
-    fs.absorb_digest(b"root0", &root0);
+    fs.absorb_digest32(b"root0", &root0);
     for n in &nonces {
         fs.absorb(b"nonce", n);
     }
@@ -1389,7 +1427,7 @@ fn finish_inner_and_whir<L: Channels>(
     pub_wires: &[(u32, Fp)],
     sched: &Schedule,
     tree0: &MerkleTree,
-    root0: Digest,
+    root0: WhirDigest,
     parties: u8,
     nonces: Vec<[u8; 32]>,
     s_g1: Ext5,
