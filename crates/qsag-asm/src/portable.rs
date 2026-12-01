@@ -865,15 +865,15 @@ macro_rules! keccak_rho_pi_lanes {
     };
 }
 
-/// Portable 4-way (`256`-bit per lane) `Keccak-f[1600]` 24-round permutation
+/// Portable 4-way (`256`-bit per lane) `Keccak-p[1600]` over an arbitrary round-constant slice
 /// (`0` variable-count rotations, `0` integer divisions, volatile scratch zeroization).
-pub fn keccak_f1600_4x_portable(state: &mut KeccakState4x) {
+fn keccak_p1600_4x_rounds_portable(state: &mut KeccakState4x, round_constants: &[u64]) {
     let s = &mut state.0;
     let mut c = [[0u64; 4]; 5];
     let mut d = [[0u64; 4]; 5];
     let mut b = [[0u64; 4]; 25];
 
-    for &rc in &KECCAK_ROUND_CONSTANTS {
+    for &rc in round_constants {
         for x in 0..5 {
             for lane in 0..4 {
                 c[x][lane] = s[x][lane]
@@ -961,6 +961,18 @@ pub fn keccak_f1600_4x_portable(state: &mut KeccakState4x) {
     crate::wipe::wipe_vector_scratch();
 }
 
+/// Portable 4-way (`256`-bit per lane) `Keccak-f[1600]` 24-round permutation
+/// (`0` variable-count rotations, `0` integer divisions, volatile scratch zeroization).
+pub fn keccak_f1600_4x_portable(state: &mut KeccakState4x) {
+    keccak_p1600_4x_rounds_portable(state, &KECCAK_ROUND_CONSTANTS);
+}
+
+/// Portable 4-way (`256`-bit per lane) 12-round `Keccak-p[1600, 12]` permutation
+/// (rounds `12..24`, used by RFC 9861 `TurboSHAKE256`).
+pub fn keccak_p1600_12_4x_portable(state: &mut KeccakState4x) {
+    keccak_p1600_4x_rounds_portable(state, &KECCAK_ROUND_CONSTANTS[12..]);
+}
+
 /// Portable 8-way (`512`-bit per lane) `Keccak-f[1600]` 24-round permutation.
 pub fn keccak_f1600_8x_portable(state: &mut KeccakState8x) {
     let mut lo = KeccakState4x::default();
@@ -971,6 +983,42 @@ pub fn keccak_f1600_8x_portable(state: &mut KeccakState8x) {
     }
     keccak_f1600_4x_portable(&mut lo);
     keccak_f1600_4x_portable(&mut hi);
+    for (lane, words) in state.0.iter_mut().enumerate() {
+        *words = [
+            lo.0[lane][0],
+            lo.0[lane][1],
+            lo.0[lane][2],
+            lo.0[lane][3],
+            hi.0[lane][0],
+            hi.0[lane][1],
+            hi.0[lane][2],
+            hi.0[lane][3],
+        ];
+    }
+    for row in &mut lo.0 {
+        for word in row {
+            unsafe { core::ptr::write_volatile(word, 0) };
+        }
+    }
+    for row in &mut hi.0 {
+        for word in row {
+            unsafe { core::ptr::write_volatile(word, 0) };
+        }
+    }
+    compiler_fence(Ordering::SeqCst);
+    crate::wipe::wipe_vector_scratch();
+}
+
+/// Portable 8-way (`512`-bit per lane) 12-round `Keccak-p[1600, 12]` permutation.
+pub fn keccak_p1600_12_8x_portable(state: &mut KeccakState8x) {
+    let mut lo = KeccakState4x::default();
+    let mut hi = KeccakState4x::default();
+    for (lane, words) in state.0.iter().enumerate() {
+        lo.0[lane] = [words[0], words[1], words[2], words[3]];
+        hi.0[lane] = [words[4], words[5], words[6], words[7]];
+    }
+    keccak_p1600_12_4x_portable(&mut lo);
+    keccak_p1600_12_4x_portable(&mut hi);
     for (lane, words) in state.0.iter_mut().enumerate() {
         *words = [
             lo.0[lane][0],

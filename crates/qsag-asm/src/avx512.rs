@@ -16,18 +16,8 @@ use crate::portable::{
     GFNI_MAT_POLY_TO_T3, GFNI_MAT_T3_TO_POLY, KECCAK_ROUND_CONSTANTS, KeccakState8x,
 };
 
-/// Execute 24-round `Keccak-f[1600]` across 8 independent 1600-bit sponge states in `zmm0..zmm31`
-/// with zero stack spills.
-///
-/// # Safety
-/// Caller must verify runtime `AVX512F + AVX512VL` and OS `XCR0[7:5] == 0b111` (`caps.avx512`).
-#[target_feature(enable = "avx512f,avx512vl")]
-pub(crate) unsafe fn keccak_f1600_avx512_8x(state: &mut KeccakState8x) {
-    let st_ptr = state.0.as_mut_ptr().cast::<u8>();
-    let rc_ptr = KECCAK_ROUND_CONSTANTS.as_ptr();
-    // SAFETY: `state` holds `25 * 64 = 1600` writable bytes, `KECCAK_ROUND_CONSTANTS` holds
-    // `24 * 8 = 192` readable bytes, and all 32 ZMM registers are wiped + `vzeroupper` before exit.
-    unsafe {
+macro_rules! keccak_p1600_avx512_8x_asm {
+    ($st_ptr:expr, $rc_ptr:expr, $rounds:expr) => {
         core::arch::asm!(
             "vmovdqu64 zmm0,  zmmword ptr [{st} + 0]",
             "vmovdqu64 zmm1,  zmmword ptr [{st} + 64]",
@@ -257,9 +247,9 @@ pub(crate) unsafe fn keccak_f1600_avx512_8x(state: &mut KeccakState8x) {
             "vxorps zmm30, zmm30, zmm30",
             "vxorps zmm31, zmm31, zmm31",
             "vzeroupper",
-            st = in(reg) st_ptr,
-            rc = inout(reg) rc_ptr => _,
-            inout("rcx") 24usize => _,
+            st = in(reg) $st_ptr,
+            rc = inout(reg) $rc_ptr => _,
+            inout("rcx") $rounds => _,
             out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
             out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
             out("zmm8") _, out("zmm9") _, out("zmm10") _, out("zmm11") _,
@@ -269,7 +259,40 @@ pub(crate) unsafe fn keccak_f1600_avx512_8x(state: &mut KeccakState8x) {
             out("zmm24") _, out("zmm25") _, out("zmm26") _, out("zmm27") _,
             out("zmm28") _, out("zmm29") _, out("zmm30") _, out("zmm31") _,
             options(nostack),
-        );
+        )
+    };
+}
+
+/// Execute 24-round `Keccak-f[1600]` across 8 independent 1600-bit sponge states in `zmm0..zmm31`
+/// with zero stack spills.
+///
+/// # Safety
+/// Caller must verify runtime `AVX512F + AVX512VL` and OS `XCR0[7:5] == 0b111` (`caps.avx512`).
+#[target_feature(enable = "avx512f,avx512vl")]
+pub(crate) unsafe fn keccak_f1600_avx512_8x(state: &mut KeccakState8x) {
+    let st_ptr = state.0.as_mut_ptr().cast::<u8>();
+    let rc_ptr = KECCAK_ROUND_CONSTANTS.as_ptr();
+    // SAFETY: `state` holds `25 * 64 = 1600` writable bytes, `KECCAK_ROUND_CONSTANTS` holds
+    // `24 * 8 = 192` readable bytes, and all 32 ZMM registers are wiped + `vzeroupper` before exit.
+    unsafe {
+        keccak_p1600_avx512_8x_asm!(st_ptr, rc_ptr, 24usize);
+    }
+}
+
+/// Execute 12-round `Keccak-p[1600, 12]` (rounds `12..24`, RFC 9861 `TurboSHAKE256`) across 8
+/// independent 1600-bit sponge states in `zmm0..zmm31` with zero stack spills.
+///
+/// # Safety
+/// Caller must verify runtime `AVX512F + AVX512VL` and OS `XCR0[7:5] == 0b111` (`caps.avx512`).
+#[target_feature(enable = "avx512f,avx512vl")]
+pub(crate) unsafe fn keccak_p1600_12_avx512_8x(state: &mut KeccakState8x) {
+    let st_ptr = state.0.as_mut_ptr().cast::<u8>();
+    // SAFETY: `KECCAK_ROUND_CONSTANTS` has 24 elements, so `add(12)` points to the 12-element tail.
+    let rc_ptr = unsafe { KECCAK_ROUND_CONSTANTS.as_ptr().add(12) };
+    // SAFETY: `state` holds `25 * 64 = 1600` writable bytes, `rc_ptr` points to 12 `u64`s,
+    // and all 32 ZMM registers are wiped + `vzeroupper` before exit.
+    unsafe {
+        keccak_p1600_avx512_8x_asm!(st_ptr, rc_ptr, 12usize);
     }
 }
 

@@ -434,3 +434,12 @@ pub(crate) unsafe fn run_keccak_f1600_sha3_neon_4x(state: &mut KeccakState4x) {
         qsag_asm_ct_memzero_aarch64(b_bytes.as_mut_ptr(), b_bytes.len());
     }
 }
+
+/// Execute register-resident 12-round `Keccak-p[1600, 12]` across all 4 sponges in `state`
+/// using zero-spill `FEAT_SHA3` NEON (`eor3` + `rax1` + `xar` + `bcax`) with zero stack copies.
+#[inline]
+pub(crate) unsafe fn run_keccak_p1600_12_sha3_neon_4x(state: &mut KeccakState4x) {
+    unsafe {
+        crate::aarch64_simd::keccak_p1600_12_sha3_neon_4x(state);
+    }
+}
