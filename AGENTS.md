@@ -1,8 +1,8 @@
 # `keygate` Engineering Rules (`AGENTS.md`)
 
-1. **Zero macOS Compilation Rule**:
-   - **NEVER** execute `cargo` or `rustc` locally on macOS.
-   - Run all compilation, clippy, and tests remotely over SSH on a designated Linux build host (`BUILD_HOST`) using an isolated remote directory (`/tmp/keygate-build`) wrapped in `SWARM_MEM_MAX=12G timeout --kill-after=10s 600s`:
+1. **Platform Compilation & Verification Rule**:
+   - Native macOS `cargo test`, `cargo clippy`, and `cargo fmt` are allowed on macOS for Darwin-specific verification (`PT_DENY_ATTACH`, Seatbelt `sandbox-exec`, and macOS broker/CLI paths).
+   - Verify Linux-specific paths (`PR_SET_DUMPABLE`, Bubblewrap/`prlimit` worker jail, `bwrap` `ENOSPC`, and multi-UID tests) remotely over SSH on a designated Linux build host (`BUILD_HOST`) using an isolated remote directory (`/tmp/keygate-build`) wrapped in `SWARM_MEM_MAX=12G timeout --kill-after=10s 600s`:
      ```bash
      rsync -az --delete --exclude target --exclude .git ./ "$BUILD_HOST":/tmp/keygate-build/
      ssh "$BUILD_HOST" 'cd /tmp/keygate-build && CARGO_TARGET_DIR=/tmp/keygate-build/target timeout --kill-after=10s 600s cargo test --workspace'

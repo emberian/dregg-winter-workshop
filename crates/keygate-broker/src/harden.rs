@@ -20,15 +20,18 @@ pub fn effective_uid() -> u32 {
 /// What [`harden_process`] managed to apply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Hardening {
-    /// `PR_SET_DUMPABLE = 0`: no core dumps, and another process of the
-    /// same uid can neither `ptrace` this one nor read `/proc/<pid>/mem`.
+    /// On Linux, `PR_SET_DUMPABLE = 0`: no core dumps, and another process of
+    /// the same uid can neither `ptrace` this one nor read `/proc/<pid>/mem`.
+    /// On macOS, `ptrace(PT_DENY_ATTACH)`: XNU sets `P_LNOATTACH` and rejects
+    /// debugger/`ptrace` attachment from same-uid processes.
     pub not_dumpable: bool,
     /// `RLIMIT_CORE = 0`.
     pub no_core: bool,
 }
 
 /// Make this process's memory unavailable to its own uid and keep its
-/// files private: umask `077`, `RLIMIT_CORE = 0`, `PR_SET_DUMPABLE = 0`.
+/// files private: umask `077`, `RLIMIT_CORE = 0`, and `PR_SET_DUMPABLE = 0`
+/// (Linux) or `PT_DENY_ATTACH` (macOS).
 /// Call once at startup, before any secret is loaded.
 pub fn harden_process() -> Hardening {
     rustix::process::umask(rustix::fs::Mode::from_bits_truncate(0o077));
@@ -53,7 +56,16 @@ fn set_not_dumpable() -> bool {
         && matches!(dumpable_behavior(), Ok(DumpableBehavior::NotDumpable))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn set_not_dumpable() -> bool {
+    // SAFETY: `PT_DENY_ATTACH` takes no dereferenced pointers; it marks the
+    // calling process `P_LNOATTACH` in XNU so debugger attachment is denied.
+    #[allow(unsafe_code)]
+    let rc = unsafe { libc::ptrace(libc::PT_DENY_ATTACH, 0, std::ptr::null_mut(), 0) };
+    rc == 0
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn set_not_dumpable() -> bool {
     // No equivalent is applied here; a separated deployment refuses to
     // start without it.
@@ -508,5 +520,45 @@ mod tests {
         chmod(&target, 0o600);
         std::os::unix::fs::symlink(&target, &lock_path).unwrap();
         assert!(StateLock::acquire(dir.path(), uid).is_err());
+    }
+
+    /// #tooth: on macOS `harden_process` sets `PT_DENY_ATTACH`, `RLIMIT_CORE=0`,
+    /// and umask `077`. Runs in a child process so process-wide umask and
+    /// resource limits do not affect parallel tests.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn tooth_harden_process_sets_no_core_and_no_attach() {
+        const CHILD: &str = "KEYGATE_TEST_HARDEN_MACOS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "harden::tests::tooth_harden_process_sets_no_core_and_no_attach",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "child failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let hardening = harden_process();
+        assert_eq!(
+            hardening,
+            Hardening {
+                not_dumpable: true,
+                no_core: true,
+            }
+        );
+        let core = rustix::process::getrlimit(rustix::process::Resource::Core);
+        assert_eq!(core.current, Some(0));
+        assert_eq!(core.maximum, Some(0));
+        let prev_umask = rustix::process::umask(rustix::fs::Mode::from_bits_truncate(0o077));
+        assert_eq!(prev_umask.bits(), 0o077);
     }
 }

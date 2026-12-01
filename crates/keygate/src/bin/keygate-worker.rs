@@ -1,10 +1,11 @@
 //! Length-framed worker pool. Each pool serves one attenuated authority.
 //!
 //! Before any worker starts, the supervisor verifies its sandbox toolchain
-//! (prlimit, Bubblewrap and Node, each named by absolute path), and a worker
-//! restarted after a timeout or crash runs only if those files are still the
-//! ones it verified. The pool's macaroon admits only the rows and paths its
-//! `--allow` operations need, and it never enters the jail.
+//! (prlimit, Bubblewrap and Node on Linux; Seatbelt `sandbox-exec` and Node on
+//! macOS, each named by absolute path), and a worker restarted after a timeout
+//! or crash runs only if those files are still the ones it verified. The pool's
+//! macaroon admits only the rows and paths its `--allow` operations need, and
+//! it never enters the jail.
 use clap::Parser;
 use keygate_broker::{
     client::Client,
@@ -80,32 +81,51 @@ struct Options {
     check_toolchain_only: bool,
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const DEFAULT_NODE_BIN: &str = "/opt/homebrew/bin/node";
+#[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
+const DEFAULT_NODE_BIN: &str = "/usr/local/bin/node";
+#[cfg(not(target_os = "macos"))]
+const DEFAULT_NODE_BIN: &str = "/usr/bin/node";
+
 /// The sandbox toolchain. Each binary is named by absolute path and PATH is
 /// never searched: whoever decides what a bare name resolves to would choose
 /// the jail.
 #[derive(clap::Args)]
 struct ToolchainOptions {
     /// util-linux prlimit.
+    #[cfg(not(target_os = "macos"))]
     #[arg(long, value_name = "ABS_PATH", default_value = "/usr/bin/prlimit", value_parser = absolute_path)]
     prlimit_bin: PathBuf,
     /// Bubblewrap. Where only profiled binaries may create user namespaces
     /// (Ubuntu's AppArmor restriction), name one that has a profile.
+    #[cfg(not(target_os = "macos"))]
     #[arg(long, value_name = "ABS_PATH", default_value = "/usr/bin/bwrap", value_parser = absolute_path)]
     bwrap_bin: PathBuf,
+    /// macOS Seatbelt sandbox-exec.
+    #[cfg(target_os = "macos")]
+    #[arg(long, value_name = "ABS_PATH", default_value = "/usr/bin/sandbox-exec", value_parser = absolute_path)]
+    sandbox_exec_bin: PathBuf,
     /// Node.js, bound read-only into each sandbox at its canonical path.
-    #[arg(long, value_name = "ABS_PATH", default_value = "/usr/bin/node", value_parser = absolute_path)]
+    #[arg(long, value_name = "ABS_PATH", default_value = DEFAULT_NODE_BIN, value_parser = absolute_path)]
     node_bin: PathBuf,
     /// Expected SHA-256 of the prlimit binary (64 hex digits).
+    #[cfg(not(target_os = "macos"))]
     #[arg(long, value_name = "HEX64", value_parser = sha256_hex)]
     prlimit_sha256: Option<Digest>,
     /// Expected SHA-256 of the Bubblewrap binary.
+    #[cfg(not(target_os = "macos"))]
     #[arg(long, value_name = "HEX64", value_parser = sha256_hex)]
     bwrap_sha256: Option<Digest>,
+    /// Expected SHA-256 of the sandbox-exec binary (64 hex digits).
+    #[cfg(target_os = "macos")]
+    #[arg(long, value_name = "HEX64", value_parser = sha256_hex)]
+    sandbox_exec_sha256: Option<Digest>,
     /// Expected SHA-256 of the Node binary.
     #[arg(long, value_name = "HEX64", value_parser = sha256_hex)]
     node_sha256: Option<Digest>,
-    /// Directory bound read-only into each sandbox, for a Node whose shared
-    /// libraries live outside /usr/lib (repeatable).
+    /// Directory readable inside each sandbox, for a Node whose shared
+    /// libraries live outside standard system library paths (repeatable).
     #[arg(long = "node-lib-dir", value_name = "ABS_PATH", value_parser = absolute_path)]
     node_lib_dirs: Vec<PathBuf>,
 }
@@ -382,11 +402,197 @@ fn verify_lib_dir(path: &Path, uid: u32) -> io::Result<PathBuf> {
 
 /// The toolchain as verified at startup. Workers run only these files.
 struct VerifiedToolchain {
+    #[cfg(not(target_os = "macos"))]
     prlimit: Binary,
+    #[cfg(not(target_os = "macos"))]
     bwrap: Binary,
+    #[cfg(target_os = "macos")]
+    sandbox_exec: Binary,
     node: Binary,
     lib_dirs: Vec<PathBuf>,
     configured_lib_dirs: Vec<PathBuf>,
+    #[cfg(target_os = "macos")]
+    sandbox_profile: String,
+}
+
+#[cfg(target_os = "macos")]
+const HOMEBREW_PREFIXES: [&str; 2] = ["/opt/homebrew", "/usr/local"];
+
+#[cfg(target_os = "macos")]
+fn sbpl_path(flag: &str, path: &Path) -> io::Result<String> {
+    let text = path
+        .to_str()
+        .ok_or_else(|| misspelt(flag, "path is not valid UTF-8 for Seatbelt profile".into()))?;
+    if text
+        .chars()
+        .any(|c| matches!(c, '\0' | '"' | '\\' | '\n' | '\r') || c.is_control())
+    {
+        return Err(misspelt(
+            flag,
+            "path contains characters forbidden in Seatbelt profile".into(),
+        ));
+    }
+    Ok(text.to_owned())
+}
+
+#[cfg(target_os = "macos")]
+fn build_macos_sbpl_profile(node: &Path, lib_dirs: &[PathBuf]) -> io::Result<String> {
+    use std::collections::BTreeSet;
+    use std::fmt::Write;
+
+    let node_str = sbpl_path("--node-bin", node)?;
+    let lib_strs: Vec<String> = lib_dirs
+        .iter()
+        .map(|dir| sbpl_path("--node-lib-dir", dir))
+        .collect::<io::Result<_>>()?;
+
+    let mut metadata_literals: BTreeSet<String> = [
+        "/",
+        "/System",
+        "/System/Volumes",
+        "/System/Volumes/Preboot",
+        "/private",
+        "/private/var",
+        "/private/var/db",
+        "/usr",
+        "/dev",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+
+    let mut insert_ancestors = |path: &Path| -> io::Result<()> {
+        for ancestor in path.ancestors().skip(1) {
+            metadata_literals.insert(sbpl_path("toolchain", ancestor)?);
+        }
+        Ok(())
+    };
+    insert_ancestors(node)?;
+    for dir in lib_dirs {
+        insert_ancestors(dir)?;
+    }
+
+    let mut homebrew: Vec<&str> = Vec::new();
+    for prefix in HOMEBREW_PREFIXES {
+        let opt = Path::new(prefix).join("opt");
+        let cellar = Path::new(prefix).join("Cellar");
+        if opt.is_dir() && cellar.is_dir() {
+            homebrew.push(prefix);
+            for ancestor in opt.ancestors() {
+                metadata_literals.insert(ancestor.display().to_string());
+            }
+            metadata_literals.insert(cellar.display().to_string());
+        }
+    }
+
+    let mut profile = String::new();
+    let _ = writeln!(profile, "(version 1)");
+    let _ = writeln!(profile, "(deny default)");
+    let _ = writeln!(profile, "(deny network*)");
+    let _ = writeln!(profile, "(deny file-write*)");
+    let _ = writeln!(profile, "(deny process-fork)");
+    let _ = writeln!(profile, "(allow process-exec (literal \"{node_str}\"))");
+    let _ = writeln!(profile, "(allow sysctl-read)");
+
+    let _ = writeln!(profile, "(allow file-read-metadata");
+    for literal in &metadata_literals {
+        let _ = writeln!(profile, "  (literal \"{literal}\")");
+    }
+    for subpath in [
+        "/usr/lib",
+        "/System/Library",
+        "/System/Volumes/Preboot/Cryptexes",
+        "/System/Cryptexes",
+    ] {
+        let _ = writeln!(profile, "  (subpath \"{subpath}\")");
+    }
+    for dir in &lib_strs {
+        let _ = writeln!(profile, "  (subpath \"{dir}\")");
+    }
+    for prefix in &homebrew {
+        let _ = writeln!(profile, "  (regex #\"^{prefix}/opt/[^/]+(/lib(/.*)?)?$\")");
+        let _ = writeln!(
+            profile,
+            "  (regex #\"^{prefix}/Cellar/[^/]+/[^/]+(/lib(/.*)?)?$\")"
+        );
+    }
+    let _ = writeln!(profile, ")");
+
+    let _ = writeln!(profile, "(allow file-map-executable");
+    let _ = writeln!(profile, "  (literal \"{node_str}\")");
+    for subpath in [
+        "/usr/lib",
+        "/System/Library",
+        "/System/Volumes/Preboot/Cryptexes",
+        "/System/Cryptexes",
+    ] {
+        let _ = writeln!(profile, "  (subpath \"{subpath}\")");
+    }
+    for dir in &lib_strs {
+        let _ = writeln!(profile, "  (subpath \"{dir}\")");
+    }
+    for prefix in &homebrew {
+        let _ = writeln!(profile, "  (regex #\"^{prefix}/opt/[^/]+/lib(/|$)\")");
+        let _ = writeln!(
+            profile,
+            "  (regex #\"^{prefix}/Cellar/[^/]+/[^/]+/lib(/|$)\")"
+        );
+    }
+    let _ = writeln!(profile, ")");
+
+    let _ = writeln!(profile, "(allow file-read*");
+    let _ = writeln!(profile, "  (literal \"/\")");
+    let _ = writeln!(profile, "  (literal \"{node_str}\")");
+    for subpath in [
+        "/usr/lib",
+        "/System/Library",
+        "/System/Volumes/Preboot/Cryptexes",
+        "/System/Cryptexes",
+        "/private/var/db/dyld",
+    ] {
+        let _ = writeln!(profile, "  (subpath \"{subpath}\")");
+    }
+    for device in ["/dev/null", "/dev/urandom", "/dev/random"] {
+        let _ = writeln!(profile, "  (literal \"{device}\")");
+    }
+    for dir in &lib_strs {
+        let _ = writeln!(profile, "  (subpath \"{dir}\")");
+    }
+    for prefix in &homebrew {
+        let _ = writeln!(profile, "  (regex #\"^{prefix}/opt/[^/]+(/lib(/.*)?)?$\")");
+        let _ = writeln!(
+            profile,
+            "  (regex #\"^{prefix}/Cellar/[^/]+/[^/]+/lib(/|$)\")"
+        );
+    }
+    let _ = writeln!(profile, ")");
+
+    Ok(profile)
+}
+
+#[cfg(target_os = "macos")]
+fn clamp_rlimit(resource: libc::c_int, cap: libc::rlim_t) -> io::Result<()> {
+    // SAFETY: `getrlimit` and `setrlimit` are async-signal-safe syscalls taking
+    // a valid stack `libc::rlimit` pointer.
+    #[allow(unsafe_code)]
+    unsafe {
+        let mut current = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        if libc::getrlimit(resource, &mut current) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let limit = current.rlim_max.min(cap);
+        let next = libc::rlimit {
+            rlim_cur: limit,
+            rlim_max: limit,
+        };
+        if libc::setrlimit(resource, &next) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 impl VerifiedToolchain {
@@ -395,21 +601,42 @@ impl VerifiedToolchain {
         let binary = |flag, path: &Path, pin: &Option<Digest>| {
             Binary::verify(flag, path, pin.as_ref(), uid, digest)
         };
-        Ok(VerifiedToolchain {
-            prlimit: binary(
-                "--prlimit-bin",
-                &options.prlimit_bin,
-                &options.prlimit_sha256,
-            )?,
-            bwrap: binary("--bwrap-bin", &options.bwrap_bin, &options.bwrap_sha256)?,
-            node: binary("--node-bin", &options.node_bin, &options.node_sha256)?,
-            configured_lib_dirs: options.node_lib_dirs.clone(),
-            lib_dirs: options
-                .node_lib_dirs
-                .iter()
-                .map(|dir| verify_lib_dir(dir, uid))
-                .collect::<io::Result<_>>()?,
-        })
+        let node = binary("--node-bin", &options.node_bin, &options.node_sha256)?;
+        let lib_dirs: Vec<PathBuf> = options
+            .node_lib_dirs
+            .iter()
+            .map(|dir| verify_lib_dir(dir, uid))
+            .collect::<io::Result<_>>()?;
+        #[cfg(not(target_os = "macos"))]
+        {
+            Ok(VerifiedToolchain {
+                prlimit: binary(
+                    "--prlimit-bin",
+                    &options.prlimit_bin,
+                    &options.prlimit_sha256,
+                )?,
+                bwrap: binary("--bwrap-bin", &options.bwrap_bin, &options.bwrap_sha256)?,
+                node,
+                configured_lib_dirs: options.node_lib_dirs.clone(),
+                lib_dirs,
+            })
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let sandbox_exec = binary(
+                "--sandbox-exec-bin",
+                &options.sandbox_exec_bin,
+                &options.sandbox_exec_sha256,
+            )?;
+            let sandbox_profile = build_macos_sbpl_profile(&node.path, &lib_dirs)?;
+            Ok(VerifiedToolchain {
+                sandbox_exec,
+                node,
+                configured_lib_dirs: options.node_lib_dirs.clone(),
+                lib_dirs,
+                sandbox_profile,
+            })
+        }
     }
 
     /// Before a worker is restarted, each binary must still be the file that
@@ -418,7 +645,11 @@ impl VerifiedToolchain {
         // Reading a pinned executable must not block the watchdogs of other workers.
         let tools = self.clone();
         tokio::task::spawn_blocking(move || {
-            for binary in [&tools.prlimit, &tools.bwrap, &tools.node] {
+            #[cfg(not(target_os = "macos"))]
+            let binaries = [&tools.prlimit, &tools.bwrap, &tools.node];
+            #[cfg(target_os = "macos")]
+            let binaries = [&tools.sandbox_exec, &tools.node];
+            for binary in binaries {
                 binary.recheck()?;
             }
             for (configured, canonical) in tools.configured_lib_dirs.iter().zip(&tools.lib_dirs) {
@@ -439,6 +670,7 @@ impl VerifiedToolchain {
     /// file size, then runs Bubblewrap, which gives Node private namespaces,
     /// no capabilities, an empty environment and a read-only root holding
     /// only the runtime.
+    #[cfg(not(target_os = "macos"))]
     fn command(&self) -> Command {
         let node = &self.node.path;
         let mut sandbox = Command::new(&self.prlimit.path);
@@ -491,6 +723,42 @@ impl VerifiedToolchain {
         sandbox
     }
 
+    /// Seatbelt (`sandbox-exec`) runs Node with a default-deny profile that
+    /// blocks network access, filesystem writes, process spawning and
+    /// arbitrary reads, while `pre_exec` clamps `RLIMIT_CORE=0`,
+    /// `RLIMIT_FSIZE=0` and `RLIMIT_NOFILE=64`.
+    #[cfg(target_os = "macos")]
+    fn command(&self) -> Command {
+        use std::os::unix::process::CommandExt;
+
+        let mut sandbox = Command::new(&self.sandbox_exec.path);
+        sandbox
+            .env_clear()
+            .current_dir("/")
+            .arg("-p")
+            .arg(&self.sandbox_profile)
+            .arg(&self.node.path)
+            .args([
+                "--openssl-config=/dev/null",
+                "--jitless",
+                "--max-old-space-size=48",
+                "-e",
+                include_str!("context.cjs"),
+            ]);
+        // SAFETY: closure invokes only async-signal-safe `getrlimit` /
+        // `setrlimit` syscalls without allocating or acquiring locks.
+        #[allow(unsafe_code)]
+        unsafe {
+            sandbox.pre_exec(|| {
+                clamp_rlimit(libc::RLIMIT_CORE, 0)?;
+                clamp_rlimit(libc::RLIMIT_FSIZE, 0)?;
+                clamp_rlimit(libc::RLIMIT_NOFILE, 64)?;
+                Ok(())
+            });
+        }
+        sandbox
+    }
+
     fn report(&self) -> Value {
         let entry = |binary: &Binary| {
             json!({
@@ -498,16 +766,32 @@ impl VerifiedToolchain {
                 "sha256": binary.sha256.map(hex::encode),
             })
         };
-        json!({
-            "prlimit": entry(&self.prlimit),
-            "bwrap": entry(&self.bwrap),
-            "node": entry(&self.node),
-            "node_lib_dirs": self
-                .lib_dirs
-                .iter()
-                .map(|dir| dir.display().to_string())
-                .collect::<Vec<_>>(),
-        })
+        #[cfg(not(target_os = "macos"))]
+        {
+            json!({
+                "prlimit": entry(&self.prlimit),
+                "bwrap": entry(&self.bwrap),
+                "node": entry(&self.node),
+                "node_lib_dirs": self
+                    .lib_dirs
+                    .iter()
+                    .map(|dir| dir.display().to_string())
+                    .collect::<Vec<_>>(),
+            })
+        }
+        #[cfg(target_os = "macos")]
+        {
+            json!({
+                "sandbox_exec": entry(&self.sandbox_exec),
+                "node": entry(&self.node),
+                "node_lib_dirs": self
+                    .lib_dirs
+                    .iter()
+                    .map(|dir| dir.display().to_string())
+                    .collect::<Vec<_>>(),
+                "sandbox_profile": self.sandbox_profile,
+            })
+        }
     }
 }
 
@@ -970,8 +1254,8 @@ impl Pool {
         let grant = Grant::new(&options.allow, options.pod_row, options.git_row)?;
         // Every jail can read a library directory, so none may hold what the
         // supervisor keeps from the jail.
-        if !toolchain.lib_dirs.is_empty() {
-            for (flag, path) in [("--token-file", &token_file), ("--socket", &socket)] {
+        for (flag, path) in [("--token-file", &token_file), ("--socket", &socket)] {
+            if !toolchain.lib_dirs.is_empty() {
                 let path = resolve(path).map_err(|e| format!("{flag} {}: {e}", path.display()))?;
                 if let Some(dir) = toolchain.lib_dirs.iter().find(|dir| path.starts_with(dir)) {
                     return Err(format!(
@@ -980,6 +1264,22 @@ impl Pool {
                         dir.display()
                     )
                     .into());
+                }
+            }
+            #[cfg(target_os = "macos")]
+            if let Ok(resolved) = resolve(path) {
+                for prefix in HOMEBREW_PREFIXES {
+                    for sub in ["opt", "Cellar"] {
+                        let dir = Path::new(prefix).join(sub);
+                        if resolved.starts_with(&dir) {
+                            return Err(format!(
+                                "{flag} {} is inside {}, which every sandbox can read",
+                                resolved.display(),
+                                dir.display()
+                            )
+                            .into());
+                        }
+                    }
                 }
             }
         }
@@ -1554,13 +1854,53 @@ buffered_paths = ["/"]
             )
         };
         assert!(parse(&[]).is_ok());
-        for (flag, path) in [
+        #[cfg(not(target_os = "macos"))]
+        let cases = [
             ("--node-bin", "node"),
             ("--bwrap-bin", "/usr/bin/../bin/bwrap"),
             ("--prlimit-bin", "usr/bin/prlimit"),
             ("--node-lib-dir", "/opt/../usr/lib"),
-        ] {
+        ];
+        #[cfg(target_os = "macos")]
+        let cases = [
+            ("--node-bin", "node"),
+            ("--sandbox-exec-bin", "/usr/bin/../bin/sandbox-exec"),
+            ("--sandbox-exec-bin", "usr/bin/sandbox-exec"),
+            ("--node-lib-dir", "/opt/../usr/lib"),
+        ];
+        for (flag, path) in cases {
             assert!(parse(&[flag, path]).is_err(), "{flag} {path}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sbpl_escaping_refuses_unsafe_characters_and_emits_deny_default() {
+        for bad in [
+            "/tmp/has\"quote",
+            "/tmp/has\\slash",
+            "/tmp/has\nnewline",
+            "/tmp/has\rcarriage",
+            "/tmp/has\0nul",
+        ] {
+            let err = sbpl_path("--node-bin", Path::new(bad)).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{bad:?}: {err}");
+        }
+        let profile = build_macos_sbpl_profile(
+            Path::new("/opt/node/bin/node"),
+            &[PathBuf::from("/opt/node/lib")],
+        )
+        .unwrap();
+        for expected in [
+            "(version 1)",
+            "(deny default)",
+            "(deny network*)",
+            "(deny file-write*)",
+            "(deny process-fork)",
+            "(allow process-exec (literal \"/opt/node/bin/node\"))",
+            "(subpath \"/opt/node/lib\")",
+        ] {
+            assert!(profile.contains(expected), "missing {expected}:\n{profile}");
         }
     }
 

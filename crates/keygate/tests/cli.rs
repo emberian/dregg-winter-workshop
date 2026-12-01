@@ -45,12 +45,12 @@ impl Daemon {
         Daemon(Some(child))
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn id(&self) -> u32 {
         self.0.as_ref().expect("live child").id()
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
         self.0.as_mut().expect("live child").try_wait()
     }
@@ -321,7 +321,7 @@ fn start(state: &Path, config: Option<&str>) -> Daemon {
 /// Run a command that is expected to exit on its own. If it is still
 /// running after ten seconds (a broker that started when it should have
 /// refused), it is killed and reported as having succeeded.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn exits(command: &mut Command) -> Output {
     let mut child = Daemon::new(
         command
@@ -444,10 +444,194 @@ fn tooth_serve_hardens_the_process_and_checks_custody() {
     refuses("development transport");
 }
 
+/// #tooth (audit 3, 19): on macOS the serving process marks itself
+/// `PT_DENY_ATTACH` (`P_LNOATTACH` in XNU), rejecting same-uid `ptrace`
+/// attachment with `EBUSY` + `SIGSEGV` while an unhardened control child does
+/// not, and refuses to start on untrusted config or state custody.
+#[cfg(target_os = "macos")]
+#[test]
+fn tooth_serve_hardens_the_process_and_checks_custody() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const PROBE_ENV: &str = "KEYGATE_TEST_PT_PROBE_PID";
+    if let Ok(pid_str) = std::env::var(PROBE_ENV) {
+        use std::sync::atomic::{AtomicI32, Ordering};
+
+        static SEGV_PIPE_WR: AtomicI32 = AtomicI32::new(-1);
+        extern "C" fn on_segv(_: libc::c_int) {
+            let fd = SEGV_PIPE_WR.load(Ordering::Relaxed);
+            if fd >= 0 {
+                let byte = b'S';
+                // SAFETY: `write(2)` to a valid pipe fd is async-signal-safe.
+                #[allow(unsafe_code)]
+                unsafe {
+                    let _ = libc::write(fd, (&raw const byte).cast(), 1);
+                }
+            }
+        }
+        let pid: libc::pid_t = pid_str.parse().unwrap();
+        // SAFETY: installs an async-signal-safe `SIGSEGV` handler writing one
+        // byte to a self-pipe, probes `PT_ATTACHEXC` against `pid`, and detaches
+        // if attachment succeeded. On XNU, a target with `P_LNOATTACH` causes
+        // the kernel to return `-1` / `EBUSY` and deliver process-directed
+        // `SIGSEGV` (which may run on the main thread while `libtest` runs this
+        // test on a worker thread, so `poll` waits on the self-pipe).
+        #[allow(unsafe_code)]
+        let (rc, err, got_segv) = unsafe {
+            let mut fds = [-1i32; 2];
+            assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
+            SEGV_PIPE_WR.store(fds[1], Ordering::Release);
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = on_segv as *const () as usize;
+            assert_eq!(
+                libc::sigaction(libc::SIGSEGV, &action, std::ptr::null_mut()),
+                0
+            );
+            let rc = libc::ptrace(libc::PT_ATTACHEXC, pid, std::ptr::null_mut(), 0);
+            let err = std::io::Error::last_os_error().raw_os_error();
+            if rc == 0 {
+                let mut status: libc::c_int = 0;
+                libc::waitpid(pid, &mut status, libc::WUNTRACED);
+                libc::ptrace(libc::PT_DETACH, pid, std::ptr::dangling_mut(), 0);
+            }
+            let got_segv = if rc == -1 && err == Some(libc::EBUSY) {
+                let mut pfd = libc::pollfd {
+                    fd: fds[0],
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let ready = libc::poll(&mut pfd, 1, 500);
+                ready > 0 && (pfd.revents & libc::POLLIN) != 0
+            } else {
+                false
+            };
+            SEGV_PIPE_WR.store(-1, Ordering::Release);
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+            (rc, err, got_segv)
+        };
+        if rc == -1 && err == Some(libc::EBUSY) && got_segv {
+            println!("KEYGATE_PT_PROBE=deny_attach");
+        } else {
+            println!("KEYGATE_PT_PROBE=normal rc={rc} errno={err:?} segv={got_segv}");
+        }
+        return;
+    }
+
+    let probe_deny_attach = |pid: u32| -> bool {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tooth_serve_hardens_the_process_and_checks_custody",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(PROBE_ENV, pid.to_string())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "ptrace probe failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            stderr(&output)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if stdout.contains("KEYGATE_PT_PROBE=deny_attach") {
+            true
+        } else if stdout.contains("KEYGATE_PT_PROBE=normal") {
+            false
+        } else {
+            panic!("unexpected probe output: {stdout}");
+        }
+    };
+
+    let (origin, _heads) = upstream();
+    let dir = private_tempdir();
+    let state = dir.path().join("state");
+    let config =
+        format!("{DEV}[services.gh]\norigin = \"{origin}\"\nbuffered_paths = [\"/repos\"]\n");
+    let mut daemon = start(&state, Some(&config));
+    let pid = daemon.id();
+
+    // Control: an ordinary process does not have `P_LNOATTACH` set.
+    let plain = Daemon::new(Command::new("sleep").arg("30").spawn().unwrap());
+    assert!(
+        !probe_deny_attach(plain.id()),
+        "plain sleep unexpectedly tripped P_LNOATTACH"
+    );
+    drop(plain);
+
+    // The broker called `PT_DENY_ATTACH`, so XNU enforces `P_LNOATTACH`.
+    assert!(
+        probe_deny_attach(pid),
+        "broker pid {pid} did not enforce PT_DENY_ATTACH"
+    );
+    assert!(
+        daemon.try_wait().unwrap().is_none(),
+        "broker died during attach probe"
+    );
+
+    // It still works, and both duplicate `serve` and `init` refuse while
+    // the running daemon holds the state lock.
+    let dup_serve = exits(keygate(&state).arg("serve"));
+    assert!(!dup_serve.status.success());
+    assert!(
+        stderr(&dup_serve).contains("already owned by a running broker"),
+        "{}",
+        stderr(&dup_serve)
+    );
+    let dup_init = exits(keygate(&state).arg("init"));
+    assert!(!dup_init.status.success());
+    assert!(
+        stderr(&dup_init).contains("already owned by a running broker"),
+        "{}",
+        stderr(&dup_init)
+    );
+    assert!(ok(keygate(&state).arg("ls"), "").contains("unset"));
+    drop(daemon);
+
+    // Custody: each of these refuses to start, and says why.
+    let config_path = state.join("keygate.toml");
+    let refuses = |why: &str| {
+        let output = exits(keygate(&state).arg("serve"));
+        assert!(!output.status.success(), "served despite: {why}");
+        assert!(stderr(&output).contains(why), "{}", stderr(&output));
+    };
+    for writable in [0o660, 0o606, 0o666] {
+        std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(writable)).unwrap();
+        refuses("writable");
+    }
+    std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let real = state.join("real.toml");
+    std::fs::rename(&config_path, &real).unwrap();
+    std::os::unix::fs::symlink(&real, &config_path).unwrap();
+    assert!(
+        !exits(keygate(&state).arg("serve")).status.success(),
+        "served a symlinked config"
+    );
+    std::fs::remove_file(&config_path).unwrap();
+    std::fs::rename(&real, &config_path).unwrap();
+    for loose in [0o750, 0o755] {
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(loose)).unwrap();
+        refuses("must be 0700");
+    }
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    // A separated deployment over plain-http loopback, or with no operator
+    // list, is a config error.
+    std::fs::write(&config_path, config.replace("development", "separated")).unwrap();
+    refuses("operator_uids is empty");
+    std::fs::write(
+        &config_path,
+        config.replace("deployment = \"development\"", "operator_uids = [1]"),
+    )
+    .unwrap();
+    refuses("development transport");
+}
+
 /// #tooth (audit 3): what `keygate init` writes is a separated deployment,
 /// and it boots as one: the initializing uid operates it and is not served
 /// as a caller.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn tooth_default_init_boots_separated() {
     let dir = private_tempdir();
@@ -484,8 +668,8 @@ fn tooth_default_init_boots_separated() {
     assert!(stderr(&refused).contains("own uid"), "{}", stderr(&refused));
 }
 
-/// Separated mode requires process memory protection implemented on Linux.
-#[cfg(not(target_os = "linux"))]
+/// Separated mode requires process memory protection implemented on Linux and macOS.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 #[test]
 fn separated_startup_refuses_missing_memory_protection() {
     let dir = private_tempdir();
