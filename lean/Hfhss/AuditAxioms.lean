@@ -990,6 +990,22 @@ and zero custom `axiom` declarations.
 #guard_msgs in
 #print axioms Hfhss.RnsSpline.dealer_view_l1
 
+/-- info: 'Hfhss.RnsSpline.batch_coin_count' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.RnsSpline.batch_coin_count
+
+/-- info: 'Hfhss.RnsSpline.batch_coin_deployed' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.RnsSpline.batch_coin_deployed
+
+/-- info: 'Hfhss.RnsSpline.batch_square_identity' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.RnsSpline.batch_square_identity
+
+/-- info: 'Hfhss.RnsSpline.batch_dealer_shift' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.RnsSpline.batch_dealer_shift
+
 -- RnsCompare: sarvam's exact comparison with trunc_rns's two-unit error
 /-- info: 'Hfhss.RnsCompare.greater_exact' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
