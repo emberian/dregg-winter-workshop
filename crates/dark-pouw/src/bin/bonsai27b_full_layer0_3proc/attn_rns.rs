@@ -343,6 +343,7 @@ fn rsqrt_site(w_lo: f64, w_hi: f64, fw: u32, fy: u32) -> RsqrtSite {
     let y_int_bits = ((1.0 / w_lo.min(floor).sqrt()).log2().ceil().max(0.0) as u32) + 1;
     let w_val_bits = fw + wl + 1;
     assert!(w_val_bits <= 58, "rsqrt site: w below 2^{wl} at 2^{fw} needs {w_val_bits} bits");
+    assert!(2 * fy + 2 * y_int_bits + 1 <= 58, "rsqrt site: y below 2^{y_int_bits} at 2^{fy} overflows the Newton square");
     RsqrtSite { table, fw, w_val_bits, fy, y_int_bits, newton, fwn: fw.min(30) }
 }
 
@@ -458,6 +459,8 @@ pub struct AttnPlan {
     pub max_ctx: usize,
     pub ln_in: Vec<i128>,
     pub rs_in: RsqrtSite,
+    /// Scale of `x` in the input norm.
+    pub fxn: u32,
     pub rs_qk: RsqrtSite,
     /// Scale of the RoPE coefficients.
     pub fc: u32,
@@ -554,13 +557,21 @@ impl AttnPlan {
         let sigmoid_t = VecSplineTable::from_fn(12, 10, 2, 46, -(2f64).powi(kg as i32), (2f64).powi(kg as i32 + 1), sigmoid);
         // Sites. q / k: |q16|^2 + 256 eps at 2^32; the calibrated lower end of |q_h|^2 (measured above 2^-4 on layer 3)
         // with a 2^4 margin.
-        let rs_in = rsqrt_site(cal.x_ss.0 / 16.0, cal.x_ss.1 * 64.0, 40, 24);
+        // Input norm: x at 2^fxn so that |x|^2 < 64 hi fits the spline's 58 bits at 2^(2 fxn); y as precise as the
+        // product x y (<= 1) times ln_in sqrt(D) (2^8, |xn| < 2^6 calibrated) allows: fxn + fy + 8 + 6 <= 58.
+        let fxn = ((57 - ceil_log2(cal.x_ss.1 * 64.0 * 1.0001)) / 2).min(20);
+        let rs_in = {
+            let probe = rsqrt_site(cal.x_ss.0 / 16.0, cal.x_ss.1 * 64.0, 2 * fxn, 20);
+            let fy = ((57 - 2 * probe.y_int_bits) / 2).min(44 - fxn);
+            RsqrtSite { fy, ..probe }
+        };
         let s_hi = max_ctx as f64 * max_err.exp() * 1.01;
         let rs_s = recip_site(0.25, s_hi);
         Self {
             max_ctx,
             ln_in: ln_in.iter().map(|&g| qi(g as f64 * sd, 8)).collect(),
             rs_in,
+            fxn,
             rs_qk,
             fc,
             rs_s,
@@ -763,16 +774,18 @@ pub fn run_attn_mixer_traced(p: &mut Party, w: &AttnLayer, x0: &W, cache: &mut K
 
     // ---- input RMSNorm ----
     p.stage("attn_rmsnorm_in");
-    // |x0| < 2^6 on layer 3 (calibration), so x20 below 2^27.
-    let x20 = tv(p, x0, FX + 7, FX - 20);
-    let sq = p.square_r(&x20); // 2^40
+    // |x0| < 2^7 on layer 3 (calibration).
+    let fxn = pl.fxn;
+    let xs = tv(p, x0, FX + 7, FX - fxn);
+    let sq = p.square_r(&xs); // 2^(2 fxn)
     let ss = row_sums_w(&sq, D);
-    let wv = p.add_const_r(&ss, Zm::from_i128(qi(D as f64 * EPS, 40)));
-    let y = rsqrt_wide_r(p, &pl.rs_in, &wv); // 2^24
-    let prd = p.mul_rows_r(&x20, &y, D); // 2^44, |.| <= 2^44 (x y <= 1)
-    let prd = prd.lin(|v| linear::scale_cols::<Fp61>(v, &pl.ln_in), |v| linear::scale_cols::<Fm61>(v, &pl.ln_in)); // 2^52
+    let wv = p.add_const_r(&ss, Zm::from_i128(qi(D as f64 * EPS, 2 * fxn)));
+    let y = rsqrt_wide_r(p, &pl.rs_in, &wv); // 2^fy
+    let fxy = fxn + pl.rs_in.fy;
+    let prd = p.mul_rows_r(&xs, &y, D); // 2^fxy, |.| <= 2^fxy (x y <= 1)
+    let prd = prd.lin(|v| linear::scale_cols::<Fp61>(v, &pl.ln_in), |v| linear::scale_cols::<Fm61>(v, &pl.ln_in)); // 2^(fxy + 8)
     // |xn| < 2^6 on layer 3 (calibration; the rigorous bound is max|g| sqrt(D)).
-    let xn = tv(p, &prd, 52 + 6, 52 - FQK);
+    let xn = tv(p, &prd, fxy + 8 + 6, fxy + 8 - FQK);
     tr(p, "xn", FQK, &xn);
 
     // ---- projections (local) ----
@@ -1087,7 +1100,7 @@ mod tests {
     #[test]
     fn attn_rns_rsqrt_sites_converge() {
         for (lo, hi) in [(0.25, 4096.0 * 2.8), (2f64.powi(-8), 1e5), (1.0 / 16.0, 4096.0 * 64.0)] {
-            let s = rsqrt_site(lo, hi, 20, 24);
+            let s = rsqrt_site(lo, hi, 20, 20);
             let n = newton_steps(&s.table, lo, hi, (2f64).powi(-21));
             assert_eq!(n, s.newton);
             assert!(n > 0);
