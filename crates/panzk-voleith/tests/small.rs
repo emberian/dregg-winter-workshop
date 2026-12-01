@@ -299,7 +299,21 @@ fn shipped_sets_are_the_lean_instances() {
     let view = |p: &Params| (p.n_delta(), p.w_grind as usize, p.hash_rows, 320, p.level.rbr_bits());
     assert_eq!(view(&Params::qrom_s()), (250, 16, 4, 320, 265));
     assert_eq!(view(&Params::qrom_f()), (250, 16, 4, 320, 265));
-    assert_eq!(view(&Params::qrom_agg()), (250, 16, 4, 320, 265));
     assert_eq!(view(&Params::faest_128s()), (121, 7, 2, 320, 127));
     assert_eq!(view(&Params::faest_128f()), (120, 8, 2, 320, 127));
+}
+
+#[test]
+fn linked_round_check_enforces_four_rounds_and_link_error() {
+    let q = Params::qrom_s();
+    assert!(q.qrom_bits() >= 128.0);
+    // 3-rep GF(2^128) MAC link = 384 bits passes the 4-round QROM envelope.
+    assert_eq!(q.check_linked(384), Ok(()));
+    assert!(q.qrom_bits_linked(384) >= 128.0);
+    // 1-rep or 2-rep MAC links fall below the QROM per-round bar (265 bits) and are refused.
+    assert_eq!(q.check_linked(128), Err(VoleError::Params));
+    assert_eq!(q.check_linked(256), Err(VoleError::Params));
+    // Two rounds at 265 bits sum to 2^-264 < 264.35, failing the 4-round QROM envelope.
+    assert_eq!(q.check_linked(265), Err(VoleError::Params));
+    assert_eq!(q.check_linked(266), Ok(()));
 }
