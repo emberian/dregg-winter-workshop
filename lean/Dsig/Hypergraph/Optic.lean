@@ -158,7 +158,7 @@ def revOp (st : OSt) (op : Op) (pl : List Fp61) (srcs g : List Nat) : OSt × Lis
   | .scale c =>
     if c = Fp61.zero then (st, [none])
     else let (st1, d) := st.edge1 (.scale c) [] [g.getD 0 0]; (st1, [some d])
-  | .mul =>
+  | .mul | .gateIndex =>
     let (st1, x) := st.resW (srcs.getD 0 0)
     let (st2, y) := st1.resW (srcs.getD 1 0)
     let (st3, dx) := st2.edge1 .mul [] [y, g.getD 0 0]

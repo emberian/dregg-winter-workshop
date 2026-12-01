@@ -187,6 +187,11 @@ def addW (a b : Nat) : LSt → Nat × LSt := edge1 .add [] [a, b]
 def mulW (a b : Nat) : LSt → Nat × LSt := edge1 .mul [] [a, b]
 def scaleW (c : Fp61) (a : Nat) : LSt → Nat × LSt := edge1 (.scale c) [] [a]
 
+/-- Gate an `Index` wire by a `Field` activity bit: `eff = act * idx` (sort `Index`). -/
+def gateIndexW (act idx : Nat) (st : LSt) : Nat × LSt :=
+  (st.nw, { st with nw := st.nw + 1, sorts := WSort.index :: st.sorts,
+                    edges := (⟨.gateIndex, [], [act, idx], [st.nw]⟩ : Edge) :: st.edges })
+
 /-- `Lower::sub`: `a + (-1) b`. -/
 def subW (a b : Nat) (st : LSt) : Nat × LSt :=
   let (nb, st) := scaleW (Fp61.neg Fp61.one) b st
@@ -267,6 +272,13 @@ theorem edgeOk_mul (a b o : Nat) (v : Assign) :
   simp only [edgeOk, Op.lookupLen?, polyOk, Op.arity, List.length, List.map] at h
   simpa [portVal_mul] using h
 
+theorem edgeOk_gateIndex (a b o : Nat) (v : Assign) :
+    edgeOk ⟨.gateIndex, [], [a, b], [o]⟩ v = true → v o = Fp61.mul (v a) (v b) := by
+  intro h
+  simp only [edgeOk, Op.lookupLen?, polyOk, Op.arity, List.length, List.map] at h
+  rw [show Op.terms .gateIndex [] = Op.terms .mul [] from rfl] at h
+  simpa [portVal_mul] using h
+
 theorem edgeOk_scale (c : Fp61) (a o : Nat) (v : Assign) :
     edgeOk ⟨.scale c, [], [a], [o]⟩ v = true → v o = Fp61.mul c (v a) := by
   intro h
@@ -302,6 +314,18 @@ theorem edge1_mem (op : Op) (pl : List Fp61) (ins : List Nat) (st : LSt) :
 theorem edge1_good (op : Op) (pl : List Fp61) (ins : List Nat) : Good (edge1 op pl ins) := by
   intro st hi
   refine ⟨edge1_ext op pl ins st, fun w hw => List.mem_cons_of_mem _ (hi.1 w hw),
+    fun p hp => List.mem_cons_of_mem _ (hi.2 p hp)⟩
+
+theorem gateIndexW_ext (act idx : Nat) (st : LSt) :
+    Ext st (gateIndexW act idx st).2 := ⟨⟨[_], rfl⟩, ⟨[], rfl⟩⟩
+
+theorem gateIndexW_mem (act idx : Nat) (st : LSt) :
+    (⟨.gateIndex, [], [act, idx], [(gateIndexW act idx st).1]⟩ : Edge) ∈ (gateIndexW act idx st).2.edges :=
+  List.mem_cons_self
+
+theorem gateIndexW_good (act idx : Nat) : Good (gateIndexW act idx) := by
+  intro st hi
+  refine ⟨gateIndexW_ext act idx st, fun w hw => List.mem_cons_of_mem _ (hi.1 w hw),
     fun p hp => List.mem_cons_of_mem _ (hi.2 p hp)⟩
 
 theorem witW_good (s : WSort) : Good (witW s) := by

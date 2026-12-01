@@ -52,6 +52,7 @@ inductive Op where
   | outer (rows cols : Nat)
   | rankOneUpdate (d : Nat) (alpha : Fp61)
   | lookup (len off : Nat)
+  | gateIndex
   deriving DecidableEq, Repr
 
 namespace Op
@@ -59,7 +60,7 @@ namespace Op
 /-- `(sources, targets)`. -/
 def arity : Op → Nat × Nat
   | .const _ => (0, 1)
-  | .add | .mul => (2, 1)
+  | .add | .mul | .gateIndex => (2, 1)
   | .scale _ => (1, 1)
   | .matVec r c _ => (c, r)
   | .varMatVec r c t => if t then (r * c + r, c) else (r * c + c, r)
@@ -84,6 +85,18 @@ def withAt (o : Nat) : Op → Op
 
 def sourceSort : Op → WSort
   | .lookup _ _ => .index
+  | _ => .field
+
+/-- Expected sort of source port `i` (`Op::source_sort`). -/
+def sourceSortAt (op : Op) (i : Nat) : WSort :=
+  match op with
+  | .lookup _ _ => .index
+  | .gateIndex => if i = 0 then .field else .index
+  | _ => .field
+
+/-- Expected sort of every target port (`Op::target_sort`). -/
+def targetSort : Op → WSort
+  | .gateIndex => .index
   | _ => .field
 
 def isQuadratic : Op → Bool
@@ -116,7 +129,7 @@ def Op.terms (op : Op) (pl : List Fp61) : List (Nat × QTerm) :=
   | .const c => [(0, .const c)]
   | .add => [(0, .lin Fp61.one 0), (0, .lin Fp61.one 1)]
   | .scale c => [(0, .lin c 0)]
-  | .mul => [(0, .bil Fp61.one 0 1)]
+  | .mul | .gateIndex => [(0, .bil Fp61.one 0 1)]
   | .matVec r c _ =>
     (List.range r).flatMap fun i => (List.range c).flatMap fun j =>
       let m := pl.getD (i * c + j) Fp61.zero
@@ -215,7 +228,7 @@ private def csrOk (ne nw : Nat) (off ws : List Nat) : Bool :=
 private def u32 (n : Nat) : Bool := decide (n < 2 ^ 32)
 
 private def opBounded : Op → Bool
-  | .const _ | .add | .scale _ | .mul => true
+  | .const _ | .add | .scale _ | .mul | .gateIndex => true
   | .matVec r c o => u32 r && u32 c && u32 o && u32 (r * c)
   | .varMatVec r c _ => u32 r && u32 c && u32 (r * c + r + c)
   | .outer r c => u32 r && u32 c && u32 (r * c + r + c)
@@ -235,8 +248,8 @@ def wf (g : Hg) : Bool :=
     opBounded op &&
     (g.srcs e).length == op.arity.1 && (g.tgts e).length == op.arity.2 &&
     decide (op.payloadAt + op.payloadLen ≤ g.params.length) &&
-    (g.srcs e).all (fun w => g.wires.getD w WSort.field == op.sourceSort) &&
-    (g.tgts e).all (fun w => g.wires.getD w WSort.index == WSort.field)
+    (g.srcs e).zipIdx.all (fun (w, i) => g.wires.getD w WSort.field == op.sourceSortAt i) &&
+    (g.tgts e).all (fun w => g.wires.getD w WSort.index == op.targetSort)
 
 /-- `wf` over arrays: the compiled `wf` (`wf_eq_arr`). The list form indexes `ops`, `wires` and
 the CSR offsets by position, which is quadratic in the size of the graph. -/
@@ -265,8 +278,8 @@ def wfArr (g : Hg) : Bool :=
     opBounded op &&
     ss.length == op.arity.1 && ts.length == op.arity.2 &&
     decide (op.payloadAt + op.payloadLen ≤ np) &&
-    ss.all (fun w => wa.getD w WSort.field == op.sourceSort) &&
-    ts.all (fun w => wa.getD w WSort.index == WSort.field)
+    ss.zipIdx.all (fun (w, i) => wa.getD w WSort.field == op.sourceSortAt i) &&
+    ts.all (fun w => wa.getD w WSort.index == op.targetSort)
 
 @[csimp] theorem wf_eq_arr : @wf = @wfArr := by
   funext g
@@ -367,6 +380,50 @@ def evalEdges : List Edge → Assign → Option Assign
     match outVals ed (ed.srcs.map v) with
     | some outs => evalEdges es (writeAll v ed.tgts outs)
     | none => none
+
+/-- Like `outVals`, but totalizes out-of-range `Lookup` reads to `0` (matching
+`Dsig.Compiler.PanCatenaWeld` and Rust `emit_box`). -/
+def outValsTotal (ed : Edge) (ins : List Fp61) : Option (List Fp61) :=
+  match ed.op.lookupLen? with
+  | some len =>
+    if ed.srcs.length = 1 ∧ ed.tgts.length = 1 ∧ ed.pl.length = len then
+      let idx := (ins.getD 0 Fp61.zero).val
+      some [if idx < len then ed.pl.getD idx Fp61.zero else Fp61.zero]
+    else none
+  | none => outVals ed ins
+
+def evalEdgesTotal : List Edge → Assign → Option Assign
+  | [], v => some v
+  | ed :: es, v =>
+    match outValsTotal ed (ed.srcs.map v) with
+    | some outs => evalEdgesTotal es (writeAll v ed.tgts outs)
+    | none => none
+
+theorem outVals_eq_total {ed : Edge} {ins outs : List Fp61} (h : outVals ed ins = some outs) :
+    outValsTotal ed ins = some outs := by
+  unfold outValsTotal
+  cases hlk : ed.op.lookupLen? with
+  | none => exact h
+  | some len =>
+    simp only [outVals, hlk] at h
+    by_cases hsh : ed.srcs.length = 1 ∧ ed.tgts.length = 1 ∧ ed.pl.length = len
+    · simp only [hsh] at h ⊢
+      by_cases hlt : (ins.getD 0 Fp61.zero).val < len
+      · simp only [hlt, ↓reduceIte] at h ⊢; exact h
+      · simp only [hlt, ↓reduceIte] at h; cases h
+    · simp only [hsh, ↓reduceIte] at h; cases h
+
+theorem evalEdges_eq_total : ∀ (es : List Edge) (v u : Assign),
+    evalEdges es v = some u → evalEdgesTotal es v = some u
+  | [], v, u, h => by simpa [evalEdges, evalEdgesTotal] using h
+  | ed :: es, v, u, h => by
+    simp only [evalEdges] at h
+    cases ho : outVals ed (ed.srcs.map v) with
+    | none => rw [ho] at h; cases h
+    | some outs =>
+      rw [ho] at h
+      simp only [evalEdgesTotal, outVals_eq_total ho]
+      exact evalEdges_eq_total es _ u h
 
 namespace Hg
 

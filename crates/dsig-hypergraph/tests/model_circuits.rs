@@ -1,41 +1,22 @@
-//! The Lean-emitted model circuits (`lean/Dsig/Hypergraph/Bonsai.lean`, `ModelEmit.lean`) against
-//! the Rust evaluator and the Rust fast transforms.
+//! Lean-compiled model circuits (`lean/Dsig/Hypergraph/Bonsai.lean`, `ModelEmit.lean`, via `dsigc`)
+//! against the Rust evaluator and the Rust fast transforms.
 
-use dsig_field::keccak::turboshake256;
 use dsig_field::rng::SplitMix64;
 use dsig_field::{Ext5, Fp};
-use dsig_hypergraph::open_hypergraph::loader::{
-    MODEL_CIRCUITS_CBOR, MODEL_CIRCUITS_PIN, MODEL_OPTICS_CBOR, MODEL_OPTICS_PIN, TRAINING_STEPS_CBOR, TRAINING_STEPS_PIN,
-};
 use dsig_hypergraph::reverse_ad_grad::LoraBonsaiBlock;
-use dsig_hypergraph::open_hypergraph::loader::{BENCH_CIRCUITS_CBOR, BENCH_CIRCUITS_PIN, BENCH_OPTICS_CBOR, BENCH_OPTICS_PIN, bench_circuit};
-use dsig_hypergraph::{LoadError, apply_rotated_hadamard, load_pinned_bundle, model_circuit, model_circuits, optic_of};
-
-mod common;
+use dsig_hypergraph::{apply_rotated_hadamard, bench_circuit, model_circuit, optic_of};
 
 const KAT: &str = include_str!("kat/model_kat.txt");
 
 fn csv(s: &str) -> Vec<Fp> {
-    s.split(',').filter(|x| !x.is_empty()).map(|x| Fp::from_canonical(x.parse().unwrap()).unwrap()).collect()
+    s.split(',')
+        .filter(|x| !x.is_empty())
+        .map(|x| Fp::from_canonical(x.parse().unwrap()).unwrap())
+        .collect()
 }
 
-fn pin_hex(bytes: &[u8]) -> String {
-    let mut out = [0u8; 32];
-    turboshake256(bytes, 0x21, &mut out);
-    out.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-#[test]
-fn pins_are_the_hashes_of_the_embedded_bundles() {
-    assert_eq!(pin_hex(MODEL_CIRCUITS_CBOR), MODEL_CIRCUITS_PIN);
-    assert_eq!(pin_hex(MODEL_OPTICS_CBOR), MODEL_OPTICS_PIN);
-    assert_eq!(pin_hex(TRAINING_STEPS_CBOR), TRAINING_STEPS_PIN);
-    assert_eq!(pin_hex(BENCH_CIRCUITS_CBOR), BENCH_CIRCUITS_PIN);
-    assert_eq!(pin_hex(BENCH_OPTICS_CBOR), BENCH_OPTICS_PIN);
-}
-
-/// The pinned bench recurrence is `S_t = 3 S_(t-1) + u_t k_t^T` from `S_(-1) = 0`, computed here
-/// directly (`recurrence_step` proves it in Lean), and its optic saves `2 d T` residuals.
+/// The dynamically compiled bench recurrence is `S_t = 3 S_(t-1) + u_t k_t^T` from `S_(-1) = 0`,
+/// and its dynamically compiled optic saves `2 d T` residuals.
 #[test]
 fn bench_recurrence_is_the_rank_one_recurrence() {
     let (t_steps, d) = (256usize, 32usize);
@@ -60,52 +41,30 @@ fn bench_recurrence_is_the_rank_one_recurrence() {
     assert_eq!(optic_of(&g).unwrap().residual_wires.len(), 2 * d * t_steps);
 }
 
-/// The names of the KAT lines on which the Rust evaluator disagrees with Lean, and the count of
-/// lines checked.
-fn kat_mismatches(bundle: &[(String, dsig_hypergraph::OpenHypergraph)]) -> (Vec<String>, usize) {
-    let (mut bad, mut n) = (Vec::new(), 0);
+/// Every model circuit in `kat/model_kat.txt`: dynamically compiled via `dsigc` and checked
+/// against the Lean evaluator's known answers.
+#[test]
+fn rust_evaluator_agrees_with_the_lean_evaluator() {
+    let mut n = 0usize;
     for l in KAT.lines().filter_map(|l| l.strip_prefix("eval ")) {
         let f: Vec<&str> = l.split(' ').collect();
         assert_eq!(f.len(), 3, "eval line {l}");
         assert_ne!(f[2], "none", "Lean evaluator failed on {}", f[0]);
-        let g = &bundle.iter().find(|(n, _)| n == f[0]).expect("fixture in bundle").1;
-        if g.eval(&csv(f[1])).as_ref() != Ok(&csv(f[2])) {
-            bad.push(f[0].to_string());
-        }
+        let g = model_circuit(f[0]).unwrap_or_else(|e| panic!("{}: {e:?}", f[0]));
+        assert_eq!(g.eval(&csv(f[1])).unwrap(), csv(f[2]), "{}", f[0]);
         n += 1;
     }
-    (bad, n)
+    assert!(n >= 7, "checked {n} model KAT lines");
 }
 
-/// Every LoRA block and the `agentic_pipeline` LoRA: the Rust evaluator on the pinned circuit
-/// equals the Lean evaluator.
-#[test]
-fn rust_evaluator_agrees_with_the_lean_evaluator() {
-    let (bad, n) = kat_mismatches(model_circuits());
-    assert!(bad.is_empty(), "{bad:?}");
-    assert_eq!(n, model_circuits().len() - 3, "all but the Hadamard and the two bench blocks");
-}
-
-/// A changed base-matrix entry under a fresh pin loads, and the known answers catch it.
-#[test]
-fn a_changed_matrix_entry_is_caught_by_the_known_answers() {
-    let mut bundle = load_pinned_bundle(MODEL_CIRCUITS_CBOR, MODEL_CIRCUITS_PIN).unwrap();
-    let i = bundle.iter().position(|(n, _)| n == "lora_8x128_s77_r2_b64").unwrap();
-    let k = bundle[i].1.params().iter().position(|v| *v != Fp::ZERO).unwrap();
-    bundle[i].1 = common::patched(MODEL_CIRCUITS_CBOR, "lora_8x128_s77_r2_b64", "params", common::bump(k));
-    assert_eq!(kat_mismatches(&bundle).0, ["lora_8x128_s77_r2_b64"]);
-    let mut bytes = MODEL_CIRCUITS_CBOR.to_vec();
-    bytes[1000] ^= 1;
-    assert_eq!(load_pinned_bundle(&bytes, MODEL_CIRCUITS_PIN).unwrap_err(), LoadError::Pin);
-}
-
-/// The base of each pinned LoRA block (`A = 0`) is `TernaryGroupMatrix::forward_eval` of the
-/// Rust-sampled layer: the Lean sampler, dense matrix and rotation agree with the Rust fast path.
+/// The base of each LoRA block (`A = 0`) — including an unseen shape — is
+/// `TernaryGroupMatrix::forward_eval` of the Rust-sampled layer.
 #[test]
 fn lora_bases_are_the_bonsai_forward() {
     for (block, seed) in [
         (LoraBonsaiBlock { rows: 8, cols: 128, seed: 77, rank: 2, block: 64, square: false }, 1),
         (LoraBonsaiBlock { rows: 8, cols: 128, seed: 77, rank: 1, block: 64, square: true }, 2),
+        (LoraBonsaiBlock { rows: 4, cols: 128, seed: 42, rank: 2, block: 64, square: true }, 5),
         (LoraBonsaiBlock { rows: 64, cols: 256, seed: 3, rank: 4, block: 256, square: true }, 3),
         (LoraBonsaiBlock { rows: 256, cols: 1024, seed: 3, rank: 16, block: 1024, square: true }, 4),
     ] {
@@ -120,8 +79,8 @@ fn lora_bases_are_the_bonsai_forward() {
     }
 }
 
-/// The pinned Hadamard-1024 is the fast rotated transform on its signs, and its optic is the
-/// fast cotangent pull.
+/// Hadamard-1024 compiled via `dsigc` is the fast rotated transform on its signs, and its
+/// dynamically compiled optic is the fast cotangent pull.
 #[test]
 fn hadamard_is_the_fast_rotated_transform() {
     let mut rng = SplitMix64::new(2026);

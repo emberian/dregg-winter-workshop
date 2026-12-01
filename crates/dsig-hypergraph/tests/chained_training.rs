@@ -309,7 +309,13 @@ fn pinned_link_is_the_loss_and_the_update_difference() {
     next[3] += Fp::ONE;
     want[4] = Fp::ZERO - Fp::ONE;
     assert_eq!(cs.link.eval(&[&w[..], &next, &x, &t].concat()).unwrap(), want);
-    // An unpinned learning rate has no step and no link.
+    // An unseen learning rate compiles dynamically via `dsigc chain-link` and evaluates accurately.
     let block = LoraBonsaiBlock { rows: 8, cols: 128, seed: 77, rank: 1, block: 64, square: true };
-    assert!(chain_step(&block.hypergraph().unwrap(), block.n_params(), Fp::new(17).inverse()).is_err());
+    let cs2 = chain_step(&block.hypergraph().unwrap(), block.n_params(), Fp::new(17).inverse()).unwrap();
+    let out2 = cs2.step.eval(&w, &x, &t).unwrap();
+    let mut want2 = vec![out2.loss];
+    want2.extend(vec![Fp::ZERO; p]);
+    assert_eq!(cs2.link.eval(&[&w[..], &out2.params_next, &x, &t].concat()).unwrap(), want2);
+    // Invalid parameter count is refused.
+    assert!(chain_step(&block.hypergraph().unwrap(), 9999, Fp::new(17).inverse()).is_err());
 }

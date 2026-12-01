@@ -406,4 +406,33 @@ def shortVals : Assign := fun w =>
     shortPayloadCircuit.net.edges.all (fun ed => edgeOk ed shortVals) = false := by
   decide +kernel
 
+/-- A `Gamma` whose then-arm reads `lookupBox` (`[10, 20]`) and whose else-arm returns `99`.
+When the predicate is `0` (else-arm taken) and the index is `99` (out of bounds for `[10, 20]`):
+* `Region.eval` returns `99` (and when the then-arm is taken with `idx = 99`, totalized
+  `Region.eval` returns `0`);
+* `lowerChecked` gates the lookup via `Op.gateIndex`, so the lowered circuit is well formed,
+  evaluates cleanly with `0 * 99 = 0 < 2`, and outputs `99`. -/
+def const99Box : Net :=
+  { wires := [.index, .field],
+    edges := [⟨.const (Fp61.ofNat 99), [], [], [1]⟩],
+    inputs := [0], outputs := [1] }
+
+def rGammaGatedLookup : Region :=
+  .mk [.word, .index]
+    [.gamma (.inp 0) [.inp 1]
+      (.mk [.index] [.box lookupBox [.inp 0]] [.out 0 0])
+      (.mk [.index] [.box const99Box [.inp 0]] [.out 0 0])]
+    [.out 0 0]
+
+#tooth tooth_gamma_untaken_oob_lookup_gated :
+    rGammaGatedLookup.eval [.w 0, .w 99] = some [.f (Fp61.ofNat 99)] ∧
+    rGammaGatedLookup.eval [.w 1, .w 99] = some [.f Fp61.zero] ∧
+    rGammaGatedLookup.eval [.w 1, .w 1] = some [.f (Fp61.ofNat 20)] ∧
+    (match lowerChecked rGammaGatedLookup [1, 0] with
+     | .ok c => c.hg.wf && c.net.ordered &&
+       (c.hg.eval [Fp61.zero, Fp61.ofNat 99] == some [Fp61.ofNat 99]) &&
+       (c.hg.eval [Fp61.one, Fp61.ofNat 1] == some [Fp61.ofNat 20])
+     | .error _ => false) = true := by
+  decide +kernel
+
 end Dsig.Hypergraph.Weld

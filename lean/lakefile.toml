@@ -21,3 +21,7 @@ root = "SatCheck"
 [[lean_exe]]
 name = "dsig-wiringkat"
 root = "WiringKat"
+
+[[lean_exe]]
+name = "dsigc"
+root = "Dsigc"

@@ -33,14 +33,100 @@
 //!    `sum_e eq(tau, e) * W(e) * (W(e) - 1) * (W(e) + 1) = 0`.
 
 use dsig_field::par;
-use dsig_field::poly::{eq_eval, eq_table, mle_eval, mle_eval_base};
+use dsig_field::poly::{eq_eval, eq_table, fold_into, mle_eval, mle_eval_base};
 use dsig_field::rng::XofRng;
 use dsig_field::{Ext5, Fp, Transcript};
 use dsig_whir::{Commitment, WhirError, WhirParams, WhirProof, commit, open, verify};
 
 use crate::scalar::Scalar;
-use crate::row_sis::prove_eq_shifted_product;
 use dsig_field::sumcheck::{DEFAULT_ROUND_LABEL, prove_product, verify_rounds};
+
+/// Largest product length [`prove_eq_shifted_product`] supports (`eq` plus up to 6 shifts).
+const MAX_SHIFTED_DEGREE: usize = 7;
+
+/// `sum_x eq(x) prod_s (w(x) + shifts[s])` as a product sumcheck whose transcript and outputs are
+/// those of `prove_product(t, DEFAULT_ROUND_LABEL, vec![eq, w + shifts[0], ..], None)`. Round 0
+/// reads the base-field `w(i)` (`i < n`) directly, so only `eq` and one folded `Ext5` copy of `w`
+/// (from `n / 2` on) are ever materialized. Returns `(rounds, point, eq(point), w(point))`.
+fn prove_eq_shifted_product(
+    t: &mut Transcript,
+    mut eq: Vec<Ext5>,
+    w: impl Fn(usize) -> Fp + Sync,
+    shifts: &[Fp],
+) -> (Vec<Vec<Ext5>>, Vec<Ext5>, Ext5, Ext5) {
+    let n = eq.len();
+    let degree = 1 + shifts.len();
+    assert!(n.is_power_of_two() && degree <= MAX_SHIFTED_DEGREE);
+    let vars = n.trailing_zeros() as usize;
+    if vars == 0 {
+        return (Vec::new(), Vec::new(), eq[0], Ext5::from_base(w(0)));
+    }
+    let mut msgs = Vec::with_capacity(vars);
+    let mut point = Vec::with_capacity(vars);
+    type Acc = [Ext5; MAX_SHIFTED_DEGREE + 1];
+    let combine = |a: Acc, b: Acc| -> Acc { std::array::from_fn(|i| a[i] + b[i]) };
+    let mut send = |t: &mut Transcript, evals: Acc| {
+        let (msg, r) = dsig_field::sumcheck::prover_round(t, DEFAULT_ROUND_LABEL, &evals[..=degree]);
+        msgs.push(msg);
+        point.push(r);
+        r
+    };
+
+    let evals = par::fold_range(
+        n / 2,
+        1 << 12,
+        || [Ext5::ZERO; MAX_SHIFTED_DEGREE + 1],
+        |mut acc, m| {
+            let (w0, w1) = (w(2 * m), w(2 * m + 1));
+            let (dw, e0) = (w1 - w0, eq[2 * m]);
+            let de = eq[2 * m + 1] - e0;
+            let (mut wt, mut et) = (w0, e0);
+            for a in acc.iter_mut().take(degree + 1) {
+                let prod = shifts.iter().fold(Fp::ONE, |p, &c| p * (wt + c));
+                *a += et.mul_base(prod);
+                wt += dw;
+                et += de;
+            }
+            acc
+        },
+        combine,
+    );
+    let r = send(t, evals);
+    let mut wv: Vec<Ext5> =
+        par::map_range(n / 2, 1 << 12, |m| r.mul_base(w(2 * m + 1) - w(2 * m)) + Ext5::from_base(w(2 * m)));
+    let mut scratch = vec![Ext5::ZERO; n / 2];
+    fold_into(&eq, r, &mut scratch);
+    std::mem::swap(&mut eq, &mut scratch);
+    let shifts_ext: Vec<Ext5> = shifts.iter().map(|&c| Ext5::from_base(c)).collect();
+
+    for _ in 1..vars {
+        let evals = par::fold_range(
+            wv.len() / 2,
+            1 << 12,
+            || [Ext5::ZERO; MAX_SHIFTED_DEGREE + 1],
+            |mut acc, m| {
+                let (w0, e0) = (wv[2 * m], eq[2 * m]);
+                let (dw, de) = (wv[2 * m + 1] - w0, eq[2 * m + 1] - e0);
+                let (mut wt, mut et) = (w0, e0);
+                for a in acc.iter_mut().take(degree + 1) {
+                    let prod = shifts_ext.iter().fold(et, |p, &c| p * (wt + c));
+                    *a += prod;
+                    wt += dw;
+                    et += de;
+                }
+                acc
+            },
+            combine,
+        );
+        let r = send(t, evals);
+        for v in [&mut wv, &mut eq] {
+            scratch.truncate(v.len() / 2);
+            fold_into(v, r, &mut scratch);
+            std::mem::swap(v, &mut scratch);
+        }
+    }
+    (msgs, point, eq[0], wv[0])
+}
 
 /// `Ternary Bonsai 2.5 27B` (`Qwen3.8-27B` hybrid) architectural constants.
 pub const BONSAI_HIDDEN_SIZE: usize = 5_120;
@@ -963,25 +1049,29 @@ mod tests {
             .collect();
         let scales: Vec<Fp> = (0..rows * (cols / 128)).map(|_| Fp::new((rng.next_u64() & 0xFF) + 1)).collect();
         let signs: Vec<i8> = (0..cols).map(|_| if (rng.next_u64() & 1) == 0 { 1 } else { -1 }).collect();
-        let run = |w: &[Fp], tag: &str| {
+        let run = |w: &[Fp], tag: &str, expect_ok: bool| {
             let mut t = Transcript::new(b"kat-wit");
             let (y, pf) = prove_bonsai_witness_trits(
                 rows, cols, w, &scales, &signs, &x, block, &mut t, &mut XofRng::from_seed([9; 32]),
             )
             .unwrap();
             let after: String = (0..2).map(|_| format!("{:?}", t.challenge_ext())).collect();
+            let ver = verify_bonsai_witness_trits(
+                rows, cols, &scales, &signs, &y, block, &pf, &mut Transcript::new(b"kat-wit"),
+            );
+            assert_eq!(ver.is_ok(), expect_ok, "{tag}: {ver:?}");
             kat_of(tag, format!("{y:?}{pf:?}{after}"))
         };
-        let honest = run(&w_fp, "witness_trits");
+        let honest = run(&w_fp, "witness_trits", true);
         w_fp[5] = Fp::new(2);
         w_fp[700] = Fp::new(0x1234_5678_9abc);
-        let planted = run(&w_fp, "witness_non_trits");
+        let planted = run(&w_fp, "witness_non_trits", false);
         assert_eq!(
             [gemv, honest, planted],
             [
                 "0fac4e062de0bfb8114c71f635162c220220475a73d23b4f02f9bba8ed010f07",
-                "0635e1d032738db3082837af1af75ecb0cf2c70c03608b1b0fddd1dd91bb944f",
-                "1d88f0f200d79a9c147e1c7778ec702c0b10d6b5faba48a1064f2de8f279252c",
+                "02acf93c2f7ef9601b1a934ccb870b40059cdbeefa6eff190495b4bb225f005a",
+                "19ea62258091ae7317b1d117e3fe5a3b133b33d7490da37115bb0dc90d672d47",
             ]
         );
     }
