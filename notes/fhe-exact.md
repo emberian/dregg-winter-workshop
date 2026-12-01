@@ -273,3 +273,14 @@ not yet argued out with a second reviewer; see that note for its scope and what 
 - The CPU coefficient GEMM uses two 27-bit limbs through a generic `i32 x i8` GEMM. A byte-sliced CPU kernel
   using VNNI would be the CPU analogue of the device kernel and is not built.
 - Wall 2 implementation: see `fhe-exact-bootstrap.md` for the stages built and not built.
+- Review: Devin's weekly quota was exhausted, and Grok produced no findings in six attempts (the tool loop
+  hung, and a 900 s single-turn run with the code pasted in returned nothing). The study-design review of
+  the bootstrap cost verdict, which the lane rules require from a second model family, has therefore not
+  happened. An independent read of the diff by a fresh agent of the same model found no wrong result. Its
+  findings (unchecked bounds in the refresh and on the device path, a NaN bypass, a fold schedule that
+  assumed KC divides KFOLD, a CRT test that could not fail, overclaiming comments) are fixed in `0b5e8bd`.
+- The device `matmul_plain` now certifies its bound, but `DevRVec` does not carry one, so a chain of device
+  operations still relies on the caller to thread the bound through.
+- The refresh mutation tests assert only that the output differs from the right one. None of them shows
+  that the noise polynomial's worst-case bound is large enough; the empirical ModRaise test samples random
+  inputs.
