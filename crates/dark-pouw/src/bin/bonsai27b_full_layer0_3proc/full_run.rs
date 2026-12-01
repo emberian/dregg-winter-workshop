@@ -73,8 +73,8 @@ pub fn load_model(dir: &Path, nlayers: usize, attn: &mut dyn FnMut(&SafetensorsS
 /// Custodian side of `--full-model`.
 pub fn full_custodian(mut p: Party, dir: &Path, nlayers: usize) -> Result<(), String> {
     let t_load = Instant::now();
-    let mut no_attn = |_: &SafetensorsShard, i: usize| -> Result<Box<dyn super::model_rns::AttnMixer>, String> { Err(format!("layer {i} is a full-attention layer and the two-plane attention mixer (attn_rns.rs) is not in this build; run --layers {i} or fewer")) };
-    let (model, attn) = load_model(dir, nlayers, &mut no_attn)?;
+    let mut attn_loader = |sh: &SafetensorsShard, i: usize| -> Result<Box<dyn super::model_rns::AttnMixer>, String> { Ok(Box::new(AttnRns { w: super::attn_rns::AttnLayer::load(sh, i)?, cache: super::attn_rns::KvCache2::new() })) };
+    let (model, attn) = load_model(dir, nlayers, &mut attn_loader)?;
     let load_ms = t_load.elapsed().as_secs_f64() * 1e3;
     let tabs = CmpTables::new();
     let mut st = ModelState { gdn: Vec::new(), attn, tokens: 0 };
@@ -272,12 +272,29 @@ pub fn full_client(args: &[String]) -> Result<(), String> {
         }
     };
     println!("full model: {nlayers} layers, prompt {tp} tokens, {n_new} new, {threads} threads");
+    // The cleartext greedy tokens of the same layers (f64/f32 reference, model_full.rs), with each step's top-2 margin.
+    let reference = if args.iter().any(|a| a == "--ref") {
+        let t0 = Instant::now();
+        let m = super::model_full::FullModel::<PackedTernary>::load_as(&dir, nlayers)?;
+        let g = super::model_full::greedy_with(&m, prompt, n_new)?;
+        println!("reference: tokens {:?}, margins {:?} ({:.0} ms)", g.ids, g.margins, t0.elapsed().as_secs_f64() * 1e3);
+        Some(g)
+    } else {
+        None
+    };
     let run = generate(&dir, threads, nlayers, prompt, n_new, tamper, weaken.as_deref())?;
     println!("tokens {:?}; MACs {:?}; step ms {:?}", run.tokens, run.mac_ok, run.step_ms);
+    let agree = reference.as_ref().map(|g| g.ids.iter().zip(&run.tokens).take_while(|(a, b)| a == b).count());
+    if let (Some(g), Some(a)) = (&reference, agree) {
+        println!("token agreement with the cleartext reference: {a} of {} (reference {:?})", run.tokens.len(), g.ids);
+    }
     let json = format!(
-        "{{\n\"benchmark\":\"bonsai27b_full_model_3proc\",\n\"layers\":{nlayers},\n\"prompt_ids\":{:?},\n\"tokens\":{:?},\n\"client_mac_ok\":{:?},\n\"client_step_ms\":{:?},\n\"wall_ms\":{:.1},\n\"threads\":{threads},\n\"deviation\":{:?},\n\"custodians\":[{}]\n}}\n",
+        "{{\n\"benchmark\":\"bonsai27b_full_model_3proc\",\n\"layers\":{nlayers},\n\"prompt_ids\":{:?},\n\"tokens\":{:?},\n\"reference_tokens\":{:?},\n\"reference_margins\":{:?},\n\"agreeing_prefix\":{:?},\n\"client_mac_ok\":{:?},\n\"client_step_ms\":{:?},\n\"wall_ms\":{:.1},\n\"threads\":{threads},\n\"deviation\":{:?},\n\"custodians\":[{}]\n}}\n",
         prompt,
         run.tokens,
+        reference.as_ref().map(|g| g.ids.clone()),
+        reference.as_ref().map(|g| g.margins.clone()),
+        agree,
         run.mac_ok,
         run.step_ms,
         run.wall_ms,
@@ -337,4 +354,18 @@ pub fn norm_site(ss: f64, gmax: f64, newton: usize) -> (super::layer::RsqrtSite,
 /// A SiLU table over `[-2^k, 2^k)` for inputs below `bound` (margin 2), and `k`: layer 0's `silu64` is `k = 6`.
 pub fn silu_k(bound: f64, k0: u32) -> u32 {
     (clog2(2.0 * bound).max(0) as u32).max(k0)
+}
+
+/// A full-attention layer's mixer (`attn_rns.rs`, lane rns-attn) with its KV cache: positions follow the cache.
+struct AttnRns {
+    w: super::attn_rns::AttnLayer,
+    cache: super::attn_rns::KvCache2,
+}
+
+impl super::model_rns::AttnMixer for AttnRns {
+    fn mix(&mut self, p: &mut Party, x0: &Aw<Zm>) -> Aw<Zm> {
+        let pos0 = self.cache.len();
+        let y = super::attn_rns::run_attn_mixer_rns(p, &self.w, &x0.to_au2(), &mut self.cache, pos0);
+        (&y).into()
+    }
 }
