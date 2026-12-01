@@ -6,6 +6,9 @@
 //! 12-round permutation.
 
 pub mod bitsliced;
+pub mod simd;
+
+pub use simd::{KeccakBackend, hash_nodes_batch, keccak_p12_batch};
 
 /// Lanes of the state, `A[x + 5y]`.
 pub type State = [u64; 25];
@@ -151,6 +154,21 @@ impl Sponge {
             }
         }
         self
+    }
+
+    /// Pad with `domain` and the final `0x80` in-place, returning the pre-permutation state ready
+    /// for [`keccak_p12_batch`].
+    #[inline]
+    pub fn into_padded_state(mut self, domain: u8) -> State {
+        self.xor_byte(self.pos, domain);
+        self.xor_byte(RATE - 1, 0x80);
+        self.state
+    }
+
+    /// Current byte offset inside the rate block (`0..RATE`).
+    #[inline(always)]
+    pub const fn pos(&self) -> usize {
+        self.pos
     }
 
     /// Pad with `domain` (`0x01` for Keccak, the TurboSHAKE domain byte otherwise) and the final

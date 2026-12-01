@@ -8,7 +8,8 @@
 use crate::ext5::Ext5;
 use crate::field::{Field, FromXof};
 use crate::fp::{Fp, P};
-use crate::keccak::{DOMAIN_TRANSCRIPT, Digest, Sponge};
+use crate::keccak::{DOMAIN_TRANSCRIPT, Digest, Sponge, keccak_p12_batch};
+use crate::par;
 
 #[derive(Clone)]
 pub struct Transcript {
@@ -107,6 +108,66 @@ impl Transcript {
         self.challenges(n)
     }
 
+    /// Find the smallest `u64` nonce `n` such that absorbing `(label, n.to_le_bytes())` and
+    /// squeezing `next_u64()` has its low `bits` bits equal to zero, using multi-way SIMD
+    /// `Keccak-p[1600, 12]` on the shared persistent thread pool.
+    ///
+    /// Pass `workers_override = Some(w)` in tests to verify thread-count invariance without
+    /// mutating process-wide environment variables.
+    pub fn find_pow_nonce(&self, label: &[u8], bits: u32, workers_override: Option<usize>) -> u64 {
+        assert!((1..=63).contains(&bits));
+        let mask = (1u64 << bits) - 1;
+        let workers = workers_override.unwrap_or_else(par::threads).max(1);
+        // Pre-absorb the framed header once: `len(label) | label | 8u64`.
+        let mut base = self.sponge.clone();
+        base.absorb(&(label.len() as u64).to_le_bytes());
+        base.absorb(label);
+        base.absorb(&8u64.to_le_bytes());
+
+        const CHUNK: u64 = 1 << 12;
+        let best = std::sync::atomic::AtomicU64::new(u64::MAX);
+        let search_worker = |j: usize| {
+            let mut c = j as u64;
+            let mut states = [[0u64; 25]; 8];
+            let w = crate::keccak::simd::width().max(1);
+            while c * CHUNK < best.load(std::sync::atomic::Ordering::Relaxed) {
+                let start = c * CHUNK;
+                let end = start + CHUNK;
+                let mut n = start;
+                while n < end {
+                    let batch = w.min((end - n) as usize);
+                    for k in 0..batch {
+                        let mut s = base.clone();
+                        s.absorb(&(n + k as u64).to_le_bytes());
+                        states[k] = s.into_padded_state(DOMAIN_TRANSCRIPT);
+                    }
+                    keccak_p12_batch(&mut states[..batch]);
+                    for k in 0..batch {
+                        if states[k][0] & mask == 0 {
+                            best.fetch_min(n + k as u64, std::sync::atomic::Ordering::Relaxed);
+                            return;
+                        }
+                    }
+                    n += batch as u64;
+                }
+                c += workers as u64;
+            }
+        };
+        if workers == 1 {
+            search_worker(0);
+        } else if workers <= par::threads() {
+            par::for_each_worker(workers, search_worker);
+        } else {
+            // Only reached when a test explicitly overrides workers > par::threads().
+            std::thread::scope(|sc| {
+                for j in 0..workers {
+                    sc.spawn(move || search_worker(j));
+                }
+            });
+        }
+        best.into_inner()
+    }
+
     /// A uniform index in `[0, 2^bits)`.
     pub fn challenge_index(&mut self, bits: usize) -> usize {
         assert!(bits < 64);
@@ -135,5 +196,25 @@ mod tests {
         let mut d = Transcript::new(b"t");
         d.absorb(b"x", b"12");
         assert_eq!(first, d.challenge_ext());
+    }
+
+    #[test]
+    fn find_pow_nonce_matches_naive_across_alignments_and_threads() {
+        for pad_len in [0usize, 1, 7, 100, 104, 105, 111, 112, 113, 127, 128, 135] {
+            let mut t = Transcript::new(b"pow-test");
+            t.absorb(b"pad", &vec![0x5Au8; pad_len]);
+            let bits = 8;
+            let mask = (1u64 << bits) - 1;
+            let want = (0u64..)
+                .find(|&n| {
+                    let mut x = t.clone();
+                    x.absorb(b"whir/pow", &n.to_le_bytes());
+                    x.next_u64() & mask == 0
+                })
+                .unwrap();
+            for w in [1, 3, 8] {
+                assert_eq!(t.find_pow_nonce(b"whir/pow", bits, Some(w)), want, "pad={pad_len}, w={w}");
+            }
+        }
     }
 }

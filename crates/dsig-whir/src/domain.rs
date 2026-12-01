@@ -12,7 +12,8 @@ use core::ops::{Add, Mul, Sub};
 use dsig_field::{Ext5, Fp, par};
 
 /// Run `f(offset, part)` in parallel over parts of `data` whose lengths are multiples of
-/// `block` (and at least `min_len` long unless `data` is shorter).
+/// `block` (and at least `min_len` long unless `data` is shorter), using the shared persistent
+/// thread pool.
 pub fn for_each_block_mut<T: Send>(data: &mut [T], block: usize, min_len: usize, f: impl Fn(usize, &mut [T]) + Sync) {
     let blocks = data.len() / block;
     let per = blocks.div_ceil(par::threads()).max(min_len.div_ceil(block)).max(1);
@@ -20,11 +21,16 @@ pub fn for_each_block_mut<T: Send>(data: &mut [T], block: usize, min_len: usize,
         f(0, data);
         return;
     }
-    std::thread::scope(|s| {
-        for (k, part) in data.chunks_mut(per * block).enumerate() {
-            let f = &f;
-            s.spawn(move || f(k * per * block, part));
-        }
+    let chunks = blocks.div_ceil(per);
+    let ptr = data.as_mut_ptr() as usize;
+    let total_len = data.len();
+    par::for_each_worker(chunks, |k| {
+        let start = k * per * block;
+        let len = (per * block).min(total_len - start);
+        // SAFETY: chunks `[start, start + len)` are pairwise disjoint sub-slices of `data`
+        // spanning `0..total_len`, and `T: Send`.
+        let part = unsafe { core::slice::from_raw_parts_mut((ptr as *mut T).add(start), len) };
+        f(start, part);
     });
 }
 
@@ -148,54 +154,42 @@ pub fn ntt_dif<T: NttValue>(values: &mut [T]) {
 fn ntt_dif_with<T: NttValue>(values: &mut [T], parallel: bool) {
     let n = values.len();
     assert!(n.is_power_of_two());
-    let parts = if n < 1 << 14 || !parallel { 1 } else { par::threads().next_power_of_two().min(n / 2) };
-    let part = n / parts;
     let mut len = n;
+    let mut log_len = n.trailing_zeros() as usize;
     while len >= 2 {
-        let w_len = Fp::two_adic_generator(len.trailing_zeros() as usize);
-        let half = len / 2;
-        if len <= part {
-            if parts == 1 {
-                dif_blocks(values, len, w_len);
-            } else {
-                std::thread::scope(|s| {
-                    for piece in values.chunks_mut(part) {
-                        s.spawn(move || dif_blocks(piece, len, w_len));
-                    }
-                });
-            }
+        let twiddles = dsig_field::fp::ntt_twiddles(log_len);
+        if !parallel || n < (1 << 14) {
+            dif_blocks(values, len, twiddles);
+        } else if n / len >= par::threads() {
+            for_each_block_mut(values, len, 1 << 13, |_, part| {
+                dif_blocks(part, len, twiddles);
+            });
         } else {
-            let split = (half / parts).max(1);
-            for block in values.chunks_mut(len) {
-                let (lo, hi) = block.split_at_mut(half);
-                std::thread::scope(|s| {
-                    for (k, (l, h)) in lo.chunks_mut(split).zip(hi.chunks_mut(split)).enumerate() {
-                        s.spawn(move || {
-                            let mut w = w_len.pow((k * split) as u64);
-                            for (a, b) in l.iter_mut().zip(h.iter_mut()) {
-                                let (x, y) = (*a, *b);
-                                *a = x + y;
-                                *b = (x - y) * w;
-                                w *= w_len;
-                            }
-                        });
-                    }
-                });
-            }
+            // Jointly parallelize across `(block, butterfly)` on the shared persistent thread pool
+            // with cached twiddles (zero per-stage allocation or thread spawn).
+            par::for_each_block_pair_mut(values, len, 1 << 13, |off, lo, hi| {
+                let tw = &twiddles[off..off + lo.len()];
+                for ((a, b), &w) in lo.iter_mut().zip(hi.iter_mut()).zip(tw) {
+                    let (x, y) = (*a, *b);
+                    *a = x + y;
+                    *b = (x - y) * w;
+                }
+            });
         }
         len /= 2;
+        log_len -= 1;
     }
 }
 
-fn dif_blocks<T: NttValue>(values: &mut [T], len: usize, w_len: Fp) {
+#[inline]
+fn dif_blocks<T: NttValue>(values: &mut [T], len: usize, twiddles: &[Fp]) {
     let half = len / 2;
-    let twiddles: Vec<Fp> = core::iter::successors(Some(Fp::ONE), |w| Some(*w * w_len)).take(half).collect();
-    for chunk in values.chunks_mut(len) {
+    for chunk in values.chunks_exact_mut(len) {
         let (lo, hi) = chunk.split_at_mut(half);
-        for ((a, b), w) in lo.iter_mut().zip(hi.iter_mut()).zip(&twiddles) {
+        for ((a, b), &w) in lo.iter_mut().zip(hi.iter_mut()).zip(twiddles) {
             let (x, y) = (*a, *b);
             *a = x + y;
-            *b = (x - y) * *w;
+            *b = (x - y) * w;
         }
     }
 }
@@ -309,25 +303,36 @@ pub fn fiber_point(log_domain: usize, k: usize, j: usize) -> Fp {
 
 /// Fold the values of one fiber (`values[s] = f(x_0 zeta^s)`) by `r` (variable 0 first):
 /// `f'(x^2) = (f(x) + f(-x)) / 2 + r (f(x) - f(-x)) / (2x)`. Returns `Fold(f, r)(x_0^(2^k))`.
+/// Uses an in-place stack buffer for standard fold widths (`<= 128`) with zero heap allocation.
 pub fn fold_fiber(values: &[Ext5], x0: Fp, zeta: Fp, r: &[Ext5]) -> Ext5 {
-    assert_eq!(values.len(), 1 << r.len());
-    let mut cur = values.to_vec();
-    let inv_two = Fp::TWO.inverse();
+    let n = values.len();
+    assert_eq!(n, 1 << r.len());
+    const INV_TWO: Fp = Fp::TWO.inverse();
     let (mut x0_inv, mut zeta_inv) = (x0.inverse(), zeta.inverse());
-    for ri in r {
-        let half = cur.len() / 2;
-        let mut scale = x0_inv * inv_two;
-        let mut next = Vec::with_capacity(half);
-        for s in 0..half {
-            let (a, b) = (cur[s], cur[s + half]);
-            next.push((a + b) * inv_two + *ri * ((a - b) * scale));
-            scale *= zeta_inv;
+    let mut fold_buf = |buf: &mut [Ext5]| {
+        let mut len = n;
+        for ri in r {
+            let half = len / 2;
+            let mut scale = x0_inv * INV_TWO;
+            for s in 0..half {
+                let (a, b) = (buf[s], buf[s + half]);
+                buf[s] = (a + b) * INV_TWO + *ri * ((a - b) * scale);
+                scale *= zeta_inv;
+            }
+            len = half;
+            x0_inv = x0_inv * x0_inv;
+            zeta_inv = zeta_inv * zeta_inv;
         }
-        cur = next;
-        x0_inv = x0_inv * x0_inv;
-        zeta_inv = zeta_inv * zeta_inv;
+        buf[0]
+    };
+    if n <= 128 {
+        let mut stack = [Ext5::ZERO; 128];
+        stack[..n].copy_from_slice(values);
+        fold_buf(&mut stack[..n])
+    } else {
+        let mut heap = values.to_vec();
+        fold_buf(&mut heap)
     }
-    cur[0]
 }
 
 #[cfg(test)]

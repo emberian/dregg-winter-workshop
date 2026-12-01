@@ -1,8 +1,9 @@
-//! Carryless 64x64 -> 128-bit multiplication over `GF(2)[X]`.
+//! Carryless `64 x 64 -> 128`-bit multiplication over `GF(2)[X]` and runtime-cached SIMD
+//! dispatch (`vpclmulqdq+avx2`, `pclmulqdq+avx2`, `pclmulqdq`, `aarch64 pmull`).
 
-/// Branch-free portable carryless multiplication over `GF(2)[X]`, processing 4-bit slices
-/// (`b` bits `k, k+4, ..., k+60` have non-overlapping 64-bit products when `a` is masked
-/// or accumulated across the 4 residue classes modulo 4).
+use std::sync::OnceLock;
+
+/// Branch-free portable carryless multiplication over `GF(2)[X]`.
 #[inline(always)]
 pub const fn clmul_portable(a: u64, b: u64) -> u128 {
     let a128 = a as u128;
@@ -19,7 +20,6 @@ pub const fn clmul_portable(a: u64, b: u64) -> u128 {
 
 /// Portable carryless multiplication with a 4-bit window: a table of `a * u` for the sixteen
 /// polynomials `u` of degree below 4, then one table lookup, shift and XOR per nibble of `b`.
-/// About eight times fewer operations than [`clmul_portable`], and still branch-free in `b`.
 #[inline]
 pub fn clmul_window(a: u64, b: u64) -> u128 {
     let a = a as u128;
@@ -47,20 +47,58 @@ pub fn clmul_window(a: u64, b: u64) -> u128 {
 pub enum Backend {
     /// The instruction is enabled at compile time and inlined.
     Inline,
-    /// The instruction was found at run time; each product is a call into a function compiled
-    /// with the feature enabled. Building with `-C target-feature=+pclmulqdq` (x86) or `+aes`
-    /// (aarch64), or `-C target-cpu=native`, gives [`Backend::Inline`].
+    /// The instruction was found at run time; whole-function/whole-loop kernels in `ext` and
+    /// `pcs` run under `#[target_feature]` without per-call dispatch overhead.
     Detected,
-    /// No instruction: [`clmul_window`].
+    /// No hardware carryless multiply instruction: [`clmul_window`].
     Portable,
+}
+
+/// Runtime-cached SIMD ISA tier for whole-function and whole-loop carryless kernels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SimdLevel {
+    #[cfg(target_arch = "x86_64")]
+    VpclmulAvx2,
+    #[cfg(target_arch = "x86_64")]
+    PclmulAvx2,
+    #[cfg(target_arch = "x86_64")]
+    Pclmul,
+    #[cfg(target_arch = "aarch64")]
+    ArmPmull,
+    Portable,
+}
+
+#[inline(always)]
+pub(crate) fn simd_level() -> SimdLevel {
+    static LEVEL: OnceLock<SimdLevel> = OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("vpclmulqdq") && std::arch::is_x86_feature_detected!("avx2") {
+                return SimdLevel::VpclmulAvx2;
+            }
+            if std::arch::is_x86_feature_detected!("pclmulqdq") && std::arch::is_x86_feature_detected!("avx2") {
+                return SimdLevel::PclmulAvx2;
+            }
+            if std::arch::is_x86_feature_detected!("pclmulqdq") {
+                return SimdLevel::Pclmul;
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            if std::arch::is_aarch64_feature_detected!("aes") && std::arch::is_aarch64_feature_detected!("pmull") {
+                return SimdLevel::ArmPmull;
+            }
+        }
+        SimdLevel::Portable
+    })
 }
 
 #[cfg(all(target_arch = "x86_64", target_feature = "pclmulqdq"))]
 #[inline(always)]
 fn clmul_hw_inline(a: u64, b: u64) -> u128 {
     use core::arch::x86_64::{_mm_clmulepi64_si128, _mm_set_epi64x, _mm_storeu_si128};
-    // SAFETY: `target_feature = "pclmulqdq"` (which implies SSE2) is enabled for this build, and
-    // `out` is 16 writable bytes (`_mm_storeu_si128` has no alignment requirement).
+    // SAFETY: `target_feature = "pclmulqdq"` is enabled at compile time.
     unsafe {
         let prod = _mm_clmulepi64_si128::<0x00>(_mm_set_epi64x(0, a as i64), _mm_set_epi64x(0, b as i64));
         let mut out = 0u128;
@@ -84,30 +122,17 @@ unsafe fn clmul_x86(a: u64, b: u64) -> u128 {
     use core::arch::x86_64::{_mm_clmulepi64_si128, _mm_set_epi64x, _mm_storeu_si128};
     let prod = _mm_clmulepi64_si128::<0x00>(_mm_set_epi64x(0, a as i64), _mm_set_epi64x(0, b as i64));
     let mut out = 0u128;
-    // SAFETY: `out` is 16 writable bytes; `_mm_storeu_si128` has no alignment requirement.
+    // SAFETY: `out` is 16 writable bytes.
     unsafe { _mm_storeu_si128((&raw mut out).cast(), prod) };
     out
 }
 
 /// # Safety
-/// The CPU must support `PMULL` (the `aes` feature).
+/// The CPU must support `PMULL` (`aes` feature).
 #[cfg(all(target_arch = "aarch64", not(target_feature = "aes")))]
 #[target_feature(enable = "aes")]
 unsafe fn clmul_arm(a: u64, b: u64) -> u128 {
     core::arch::aarch64::vmull_p64(a, b)
-}
-
-#[cfg(any(
-    all(target_arch = "x86_64", not(target_feature = "pclmulqdq")),
-    all(target_arch = "aarch64", not(target_feature = "aes"))
-))]
-#[inline(always)]
-fn detected() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    return std::arch::is_x86_feature_detected!("pclmulqdq");
-    // `vmull_p64` is `PMULL`, which Linux reports separately from `AES` (`HWCAP_PMULL`).
-    #[cfg(target_arch = "aarch64")]
-    return std::arch::is_aarch64_feature_detected!("aes") && std::arch::is_aarch64_feature_detected!("pmull");
 }
 
 /// The implementation [`clmul_u64`] uses.
@@ -117,21 +142,14 @@ pub fn backend() -> Backend {
         all(target_arch = "aarch64", target_feature = "aes")
     ))]
     return Backend::Inline;
-    #[cfg(any(
-        all(target_arch = "x86_64", not(target_feature = "pclmulqdq")),
-        all(target_arch = "aarch64", not(target_feature = "aes"))
-    ))]
-    return if detected() { Backend::Detected } else { Backend::Portable };
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    return Backend::Portable;
+    #[allow(unreachable_code)]
+    match simd_level() {
+        SimdLevel::Portable => Backend::Portable,
+        _ => Backend::Detected,
+    }
 }
 
 /// Carryless `64 x 64 -> 128` multiplication: `PCLMULQDQ` on `x86_64`, `PMULL` on `aarch64`.
-///
-/// The instruction is used inline when the build enables it, and otherwise found at run time
-/// ([`backend`]). Without run-time detection, a default `x86_64` build (whose baseline lacks
-/// `pclmulqdq`) would use the software product for every field multiplication, about two orders
-/// of magnitude slower.
 #[inline(always)]
 pub fn clmul_u64(a: u64, b: u64) -> u128 {
     dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 1);
@@ -141,21 +159,206 @@ pub fn clmul_u64(a: u64, b: u64) -> u128 {
     ))]
     return clmul_hw_inline(a, b);
     #[cfg(all(target_arch = "x86_64", not(target_feature = "pclmulqdq")))]
-    return if detected() {
-        // SAFETY: `detected` checked that the CPU supports `PCLMULQDQ`.
-        unsafe { clmul_x86(a, b) }
-    } else {
-        clmul_window(a, b)
+    return match simd_level() {
+        SimdLevel::VpclmulAvx2 | SimdLevel::PclmulAvx2 | SimdLevel::Pclmul => {
+            // SAFETY: `simd_level` verified `PCLMULQDQ`.
+            unsafe { clmul_x86(a, b) }
+        }
+        SimdLevel::Portable => clmul_window(a, b),
     };
     #[cfg(all(target_arch = "aarch64", not(target_feature = "aes")))]
-    return if detected() {
-        // SAFETY: `detected` checked that the CPU supports `PMULL`.
-        unsafe { clmul_arm(a, b) }
-    } else {
-        clmul_window(a, b)
+    return match simd_level() {
+        SimdLevel::ArmPmull => {
+            // SAFETY: `simd_level` verified `PMULL`.
+            unsafe { clmul_arm(a, b) }
+        }
+        SimdLevel::Portable => clmul_window(a, b),
     };
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     return clmul_window(a, b);
+}
+
+/// Whole-loop additive-FFT butterfly kernel (`out_pair[0] = lo = src[base+j] ^ (tw * o)`,
+/// `out_pair[1] = lo ^ o`) compiled under a single `#[target_feature]` boundary so every
+/// `GF(2^64)` multiply stays in SIMD registers with zero per-butterfly dispatch or call overhead.
+pub(crate) fn additive_fft_chunk(
+    src: &[crate::gf64::GF2_64],
+    out_chunk: &mut [crate::gf64::GF2_64],
+    p_start: usize,
+    half_bits: usize,
+    half: usize,
+    half_mask: usize,
+    block: usize,
+    lut: &[[crate::gf64::GF2_64; 256]; 4],
+) {
+    dsig_field::opcount::count(dsig_field::opcount::Op::BaseMul, (out_chunk.len() / 2) as u64);
+    dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, (out_chunk.len() / 2) as u64);
+    #[cfg(target_arch = "x86_64")]
+    match simd_level() {
+        SimdLevel::VpclmulAvx2 => {
+            // SAFETY: `vpclmulqdq` + `avx2` verified by `simd_level`.
+            unsafe {
+                additive_fft_chunk_vpclmul(src, out_chunk, p_start, half_bits, half, half_mask, block, lut);
+            }
+            return;
+        }
+        SimdLevel::PclmulAvx2 | SimdLevel::Pclmul => {
+            // SAFETY: `pclmulqdq` verified by `simd_level`.
+            unsafe {
+                additive_fft_chunk_pclmul(src, out_chunk, p_start, half_bits, half, half_mask, block, lut);
+            }
+            return;
+        }
+        SimdLevel::Portable => {}
+    }
+    #[cfg(target_arch = "aarch64")]
+    if simd_level() == SimdLevel::ArmPmull {
+        // SAFETY: `aes`+`pmull` verified by `simd_level`.
+        unsafe {
+            additive_fft_chunk_arm(src, out_chunk, p_start, half_bits, half, half_mask, block, lut);
+        }
+        return;
+    }
+    for (k, out_pair) in out_chunk.chunks_exact_mut(2).enumerate() {
+        let p = p_start + k;
+        let b = p >> half_bits;
+        let j = p & half_mask;
+        let base = b * block;
+        let jb = (j as u32).to_le_bytes();
+        let tw = lut[0][jb[0] as usize].0
+            ^ lut[1][jb[1] as usize].0
+            ^ lut[2][jb[2] as usize].0
+            ^ lut[3][jb[3] as usize].0;
+        let o = src[base + half + j].0;
+        let prod = crate::gf64::reduce128(clmul_window(tw, o));
+        let lo = src[base + j].0 ^ prod;
+        out_pair[0] = crate::gf64::GF2_64(lo);
+        out_pair[1] = crate::gf64::GF2_64(lo ^ o);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "pclmulqdq")]
+unsafe fn additive_fft_chunk_pclmul(
+    src: &[crate::gf64::GF2_64],
+    out_chunk: &mut [crate::gf64::GF2_64],
+    p_start: usize,
+    half_bits: usize,
+    half: usize,
+    half_mask: usize,
+    block: usize,
+    lut: &[[crate::gf64::GF2_64; 256]; 4],
+) {
+    use core::arch::x86_64::*;
+    let poly = _mm_set_epi64x(0, crate::gf64::MOD_POLY_LOW as i64);
+    for (k, out_pair) in out_chunk.chunks_exact_mut(2).enumerate() {
+        let p = p_start + k;
+        let b = p >> half_bits;
+        let j = p & half_mask;
+        let base = b * block;
+        let jb = (j as u32).to_le_bytes();
+        let tw = lut[0][jb[0] as usize].0
+            ^ lut[1][jb[1] as usize].0
+            ^ lut[2][jb[2] as usize].0
+            ^ lut[3][jb[3] as usize].0;
+        let o = src[base + half + j].0;
+        let prod = _mm_clmulepi64_si128::<0x00>(_mm_set_epi64x(0, tw as i64), _mm_set_epi64x(0, o as i64));
+        let t1 = _mm_clmulepi64_si128::<0x01>(prod, poly);
+        let t2 = _mm_clmulepi64_si128::<0x01>(t1, poly);
+        let red = _mm_cvtsi128_si64(_mm_xor_si128(_mm_xor_si128(prod, t1), t2)) as u64;
+        let lo = src[base + j].0 ^ red;
+        out_pair[0] = crate::gf64::GF2_64(lo);
+        out_pair[1] = crate::gf64::GF2_64(lo ^ o);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "vpclmulqdq,avx2")]
+unsafe fn additive_fft_chunk_vpclmul(
+    src: &[crate::gf64::GF2_64],
+    out_chunk: &mut [crate::gf64::GF2_64],
+    p_start: usize,
+    half_bits: usize,
+    half: usize,
+    half_mask: usize,
+    block: usize,
+    lut: &[[crate::gf64::GF2_64; 256]; 4],
+) {
+    use core::arch::x86_64::*;
+    let poly2 = _mm256_set_epi64x(0, crate::gf64::MOD_POLY_LOW as i64, 0, crate::gf64::MOD_POLY_LOW as i64);
+    let pairs = out_chunk.len() / 2;
+    let mut k = 0usize;
+    while k + 2 <= pairs {
+        let p0 = p_start + k;
+        let p1 = p0 + 1;
+        let (b0, j0) = (p0 >> half_bits, p0 & half_mask);
+        let (b1, j1) = (p1 >> half_bits, p1 & half_mask);
+        let base0 = b0 * block;
+        let base1 = b1 * block;
+        let jb0 = (j0 as u32).to_le_bytes();
+        let jb1 = (j1 as u32).to_le_bytes();
+        let tw0 = lut[0][jb0[0] as usize].0
+            ^ lut[1][jb0[1] as usize].0
+            ^ lut[2][jb0[2] as usize].0
+            ^ lut[3][jb0[3] as usize].0;
+        let tw1 = lut[0][jb1[0] as usize].0
+            ^ lut[1][jb1[1] as usize].0
+            ^ lut[2][jb1[2] as usize].0
+            ^ lut[3][jb1[3] as usize].0;
+        let o0 = src[base0 + half + j0].0;
+        let o1 = src[base1 + half + j1].0;
+        let va = _mm256_set_epi64x(0, tw1 as i64, 0, tw0 as i64);
+        let vb = _mm256_set_epi64x(0, o1 as i64, 0, o0 as i64);
+        let prod = _mm256_clmulepi64_epi128::<0x00>(va, vb);
+        let t1 = _mm256_clmulepi64_epi128::<0x01>(prod, poly2);
+        let t2 = _mm256_clmulepi64_epi128::<0x01>(t1, poly2);
+        let red = _mm256_xor_si256(_mm256_xor_si256(prod, t1), t2);
+        let r0 = _mm256_extract_epi64::<0>(red) as u64;
+        let r1 = _mm256_extract_epi64::<2>(red) as u64;
+        let lo0 = src[base0 + j0].0 ^ r0;
+        let lo1 = src[base1 + j1].0 ^ r1;
+        out_chunk[2 * k] = crate::gf64::GF2_64(lo0);
+        out_chunk[2 * k + 1] = crate::gf64::GF2_64(lo0 ^ o0);
+        out_chunk[2 * k + 2] = crate::gf64::GF2_64(lo1);
+        out_chunk[2 * k + 3] = crate::gf64::GF2_64(lo1 ^ o1);
+        k += 2;
+    }
+    if k < pairs {
+        // SAFETY: `vpclmulqdq` implies `pclmulqdq`.
+        unsafe {
+            additive_fft_chunk_pclmul(src, &mut out_chunk[2 * k..], p_start + k, half_bits, half, half_mask, block, lut);
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "aes")]
+unsafe fn additive_fft_chunk_arm(
+    src: &[crate::gf64::GF2_64],
+    out_chunk: &mut [crate::gf64::GF2_64],
+    p_start: usize,
+    half_bits: usize,
+    half: usize,
+    half_mask: usize,
+    block: usize,
+    lut: &[[crate::gf64::GF2_64; 256]; 4],
+) {
+    for (k, out_pair) in out_chunk.chunks_exact_mut(2).enumerate() {
+        let p = p_start + k;
+        let b = p >> half_bits;
+        let j = p & half_mask;
+        let base = b * block;
+        let jb = (j as u32).to_le_bytes();
+        let tw = lut[0][jb[0] as usize].0
+            ^ lut[1][jb[1] as usize].0
+            ^ lut[2][jb[2] as usize].0
+            ^ lut[3][jb[3] as usize].0;
+        let o = src[base + half + j].0;
+        let prod = core::arch::aarch64::vmull_p64(tw, o);
+        let lo = src[base + j].0 ^ crate::gf64::reduce128(prod);
+        out_pair[0] = crate::gf64::GF2_64(lo);
+        out_pair[1] = crate::gf64::GF2_64(lo ^ o);
+    }
 }
 
 #[cfg(test)]

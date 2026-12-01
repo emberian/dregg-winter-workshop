@@ -7,16 +7,19 @@
 //! the verifier cannot recompute from an already-opened partner.
 
 use crate::field::Field;
-use crate::keccak::{Digest, hash_leaf, hash_node};
+use crate::keccak::{DIGEST_BYTES, DOMAIN_LEAF, Digest, Sponge, hash_node, hash_nodes_batch};
 use crate::par;
 
-/// Hash a slice of field elements into a 50-byte leaf digest (`TurboSHAKE256(bytes, DOMAIN_LEAF)`).
+/// Hash a slice of field elements into a 50-byte leaf digest (`TurboSHAKE256(bytes, DOMAIN_LEAF)`)
+/// directly on the stack with zero heap allocation.
 pub fn hash_field_leaf<F: Field>(values: &[F]) -> Digest {
-    let mut buf = Vec::with_capacity(8 * values.len());
+    let mut sponge = Sponge::new(12);
     for v in values {
-        v.append_bytes(&mut buf);
+        v.absorb_bytes(&mut sponge);
     }
-    hash_leaf(&buf)
+    let mut out = [0u8; DIGEST_BYTES];
+    sponge.finalize_into(DOMAIN_LEAF, &mut out);
+    out
 }
 
 /// Compute `count` leaf digests in parallel via `leaf(j)`.
@@ -37,12 +40,8 @@ pub struct MerkleTree {
 }
 
 impl MerkleTree {
-    /// Build a Merkle tree from `leaf_digests` (`leaf_digests.len()` must be a power of two).
-    pub fn new(leaf_digests: Vec<Digest>) -> Self {
-        let leaves = leaf_digests.len();
-        assert!(leaves.is_power_of_two() && leaves >= 1);
-        let mut nodes = vec![[0u8; 50]; 2 * leaves];
-        nodes[leaves..].copy_from_slice(&leaf_digests);
+    fn build_internal(mut nodes: Vec<Digest>, leaves: usize) -> Self {
+        debug_assert_eq!(nodes.len(), 2 * leaves);
         let mut width = leaves;
         while width > 1 {
             let half = width / 2;
@@ -50,19 +49,40 @@ impl MerkleTree {
             let children = &lower[..width];
             let parents = &mut upper[half..width];
             par::for_each_chunk_mut(parents, 512, |off, chunk| {
-                for (k, p) in chunk.iter_mut().enumerate() {
-                    let j = off + k;
-                    *p = hash_node(&children[2 * j], &children[2 * j + 1]);
-                }
+                hash_nodes_batch(&children[2 * off..2 * (off + chunk.len())], chunk);
             });
             width = half;
         }
         Self { nodes, leaves }
     }
 
-    /// Build a Merkle tree over `count` leaves hashed in parallel by `leaf`.
+    /// Build a Merkle tree from `leaf_digests` (`leaf_digests.len()` must be a power of two).
+    pub fn new(leaf_digests: Vec<Digest>) -> Self {
+        let leaves = leaf_digests.len();
+        assert!(leaves.is_power_of_two() && leaves >= 1);
+        let mut nodes = vec![[0u8; 50]; 2 * leaves];
+        nodes[leaves..].copy_from_slice(&leaf_digests);
+        Self::build_internal(nodes, leaves)
+    }
+
+    /// Build a Merkle tree from an already heap-allocated `2 * leaves` buffer whose second half
+    /// (`nodes[leaves..]`) holds the leaf digests. Zero extra copies or allocations.
+    pub fn from_heap_nodes(nodes: Vec<Digest>) -> Self {
+        assert!(nodes.len() >= 2 && nodes.len().is_power_of_two());
+        let leaves = nodes.len() / 2;
+        Self::build_internal(nodes, leaves)
+    }
+
+    /// Build a Merkle tree over `count` leaves hashed in parallel directly into the tree buffer.
     pub fn from_leaves(count: usize, leaf: impl Fn(usize) -> Digest + Sync) -> Self {
-        Self::new(hash_leaves(count, leaf))
+        assert!(count.is_power_of_two() && count >= 1);
+        let mut nodes = vec![[0u8; 50]; 2 * count];
+        par::for_each_chunk_mut(&mut nodes[count..], 256, |off, chunk| {
+            for (k, d) in chunk.iter_mut().enumerate() {
+                *d = leaf(off + k);
+            }
+        });
+        Self::build_internal(nodes, count)
     }
 
     #[inline]
@@ -140,6 +160,7 @@ pub fn root_from_opening(height: usize, leaves: &[(usize, Digest)], siblings: &[
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keccak::hash_leaf;
 
     #[test]
     fn multi_opening_round_trips_and_rejects_tampering() {

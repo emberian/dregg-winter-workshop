@@ -8,7 +8,7 @@ use dsig_field::rng::XofRng;
 use dsig_field::{Ext5, Fp, Transcript, par};
 
 use crate::domain::{bit_reverse, encode, encode_block, encode_blocks, fiber_point, into_fibers, mobius, mono_entries, mono_table, pow_point, zeta};
-use crate::merkle::{MerkleTree, hash_leaf0, hash_leaf_ext, hash_leaves};
+use crate::merkle::{MerkleTree, hash_leaf0, hash_leaves};
 use crate::params::WhirParams;
 use crate::proof::{Commitment, Opening, RoundProof, WhirError, WhirProof};
 use crate::sumcheck::{
@@ -186,30 +186,47 @@ impl Streamed {
     }
 
     /// Hash every fiber, `fiber j = code[bitrev(j) 2^k + bitrev(x)]` for `x < 2^k` (the
-    /// [`crate::domain::to_fibers`] order), a few blocks of the codeword at a time.
+    /// [`crate::domain::to_fibers`] order), a few blocks of the codeword at a time, writing leaf
+    /// digests directly into the heap tree buffer with zero per-leaf heap allocations.
     pub(crate) fn new(coef: Vec<Ext5>, log_domain: usize, fold_vars: usize) -> Self {
         let (block, s) = encode_blocks(coef.len(), log_domain);
         let width = 1usize << fold_vars;
         assert!(block % width == 0, "a block holds whole fibers");
         let bits = log_domain - fold_vars;
-        let mut this = Self { tree: MerkleTree::new(vec![[0u8; 50]]), coef, log_domain, fold_vars };
-        let single = Self::wave(1 << s) == 1;
-        let all: Vec<usize> = (0..1usize << s).collect();
-        let per_block = this.for_blocks(&all, |_, blk| {
-            let leaf = |t: usize| {
-                let vals: Vec<Ext5> = (0..width).map(|x| blk[t * width + bit_reverse(x, fold_vars)]).collect();
-                hash_leaf_ext(&vals)
-            };
-            if single { par::map_range(block / width, 256, leaf) } else { (0..block / width).map(leaf).collect() }
-        });
-        let mut digests: Vec<Digest> = vec![[0u8; 50]; 1 << bits];
-        for (b, leaves) in per_block.into_iter().enumerate() {
-            for (t, d) in leaves.into_iter().enumerate() {
-                digests[bit_reverse((b * block + t * width) >> fold_vars, bits)] = d;
+        let num_leaves = 1usize << bits;
+        let fibers_per_block = block / width;
+        let bitrev_x: Vec<usize> = (0..width).map(|x| bit_reverse(x, fold_vars)).collect();
+        let wave = Self::wave(1 << s);
+        let mut nodes: Vec<Digest> = vec![[0u8; 50]; 2 * num_leaves];
+        let leaf_base_ptr = nodes[num_leaves..].as_mut_ptr() as usize;
+        let blocks_total = 1usize << s;
+        for b_start in (0..blocks_total).step_by(wave) {
+            let b_end = (b_start + wave).min(blocks_total);
+            if wave == 1 {
+                let blk = encode_block(&coef, log_domain, b_start, true);
+                let out_leaf_digests = par::map_range(fibers_per_block, 256, |t| {
+                    crate::merkle::hash_leaf_ext_iter(width, |x| blk[t * width + bitrev_x[x]])
+                });
+                for (t, d) in out_leaf_digests.into_iter().enumerate() {
+                    let idx = bit_reverse((b_start * block + t * width) >> fold_vars, bits);
+                    nodes[num_leaves + idx] = d;
+                }
+            } else {
+                par::for_each_worker(b_end - b_start, |off| {
+                    let b = b_start + off;
+                    let blk = encode_block(&coef, log_domain, b, false);
+                    for t in 0..fibers_per_block {
+                        let d = crate::merkle::hash_leaf_ext_iter(width, |x| blk[t * width + bitrev_x[x]]);
+                        let idx = bit_reverse((b * block + t * width) >> fold_vars, bits);
+                        // SAFETY: `(b, t)` maps bijectively to `idx in 0..num_leaves` across
+                        // all blocks in the wave, so each worker writes strictly disjoint slots.
+                        unsafe { *(leaf_base_ptr as *mut Digest).add(idx) = d };
+                    }
+                });
             }
         }
-        this.tree = MerkleTree::new(digests);
-        this
+        let tree = MerkleTree::from_heap_nodes(nodes);
+        Self { coef, log_domain, fold_vars, tree }
     }
 
     /// The codeword's cells (bit-reversed order) at `positions`, computing each block that holds
