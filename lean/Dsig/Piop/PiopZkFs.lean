@@ -102,15 +102,20 @@ inductive Item where
 def scItems (sc : ScMsg) : List Item :=
   [.cnt sc.rounds.length, .msg [sc.maskSum]] ++ sc.rounds.map .msg ++ [.msg sc.maskEvals]
 
-/-- The queue; `external` is the caller's bytes of a second phase, received after the batch. -/
-def items (p : ZkProofData) (external : Option (List UInt8)) : List Item :=
+/-- The queue; `external` is the caller's bytes of a second phase, received after the batch, and
+`nGkr` is the number of bus tables whose channel entries carry `psi` evaluations (later channel
+entries belong to eval tables and must carry empty `psi` lists). -/
+def items (p : ZkProofData) (external : Option (List UInt8)) (nGkr : Nat) : List Item :=
   [.blob p.batch] ++ (match external with | some e => [.blob e] | none => []) ++
   (match p.phase2 with | some b => [.blob b] | none => []) ++
   (match p.psi with | some b => [.blob b] | none => []) ++
   p.zerochecks.flatMap (fun (sc, ce) => scItems sc ++ [.msg ce]) ++
   p.invChecks.flatMap (fun (sc, ce, pe) => scItems sc ++ [.msg ce, .msg pe]) ++
   (match p.channel with
-    | some (sc, tes) => [.cnt tes.length] ++ scItems sc ++ tes.flatMap (fun (ce, pe) => [.msg ce, .msg pe])
+    | some (sc, tes) =>
+      [.cnt tes.length] ++ scItems sc ++
+      (tes.take nGkr).flatMap (fun (ce, pe) => [.msg ce, .msg pe]) ++
+      (tes.drop nGkr).flatMap (fun (ce, pe) => [.msg ce, .cnt pe.length])
     | none => [])
 
 def zfsChan : ZChan Ext5 (FsSt × List Item) where
@@ -143,10 +148,12 @@ def verifyZkBytes (protocol descBytes : List UInt8) (d : CanonicalDescriptor) (p
     Except ZErr (ZClaims Ext5) := do
   let p ← parseProof proof
   let bus := !(gkrTables d).isEmpty
+  let chan := bus || !(evalTables d).isEmpty
   if p.zerochecks.length ≠ (zcTables d).length || p.invChecks.length ≠ (gkrTables d).length ||
-      p.channel.isSome ≠ bus || p.psi.isSome ≠ bus ||
+      p.channel.isSome ≠ chan || p.psi.isSome ≠ bus ||
       p.phase2.isSome ≠ !(secondColumns d isCommittedCol).isEmpty then throw .shape
   let ext := if d.secondPhase.isSome then some external else none
-  verifyZk ext5Base ext5Limb zfsChan d pub K pub2 (initState protocol descBytes d pub [] [], items p ext)
+  verifyZk ext5Base ext5Limb zfsChan d pub K pub2
+    (initState protocol descBytes d pub [] [], items p ext (gkrTables d).length)
 
 end Dsig.Piop.PiopZkFs

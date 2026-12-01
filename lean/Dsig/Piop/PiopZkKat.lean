@@ -76,27 +76,64 @@ def verdicts : List String := katLines.map (fun l => (runCase l).2.2)
 def firstDiff (a b : String) : Nat :=
   ((a.toList.zip b.toList).findIdx (fun (x, y) => x != y))
 
--- On a mismatch: each case's name, the first differing position, and both verdicts from there.
-#eval mismatches.map (fun (n, got, want) =>
-  let i := firstDiff got want
-  (n, i, (got.drop (i - min i 40)).take 200 |>.toString, (want.drop (i - min i 40)).take 200 |>.toString))
-#guard katLines.length ≥ 25
-#guard mismatches.isEmpty
--- both one term per `psi` and groups of several
-#guard katLines.any (·.startsWith "case box/")
-#guard katLines.any (·.startsWith "case box_k1/")
--- the second phase: an accepting case and rejections
-#guard (katLines.filter (·.startsWith "case2 ")).length ≥ 4
-#guard (katLines.filter (·.startsWith "case2 ")).any (fun l => (runCase l).2.2.startsWith "ok")
-#guard (katLines.filter (·.startsWith "case2 ")).any (fun l => !(runCase l).2.2.startsWith "ok")
--- every kind of verdict the KAT means to cover occurs
-#guard verdicts.any (·.startsWith "ok")
-#guard verdicts.any (·.startsWith "zerocheck:")
-#guard verdicts.any (·.startsWith "inverse:")
-#guard verdicts.any (· == "channel")
-#guard verdicts.any (· == "shape")
--- an accepting case with claims of all three kinds
-#guard verdicts.any (fun v => v.startsWith "ok" && (v.splitOn ";c").length > 1 &&
-  (v.splitOn ";l").length > 1 && (v.splitOn ";p").length > 1)
+-- Evaluate every case once (rather than re-running TurboSHAKE256 per `#guard`) and check all
+-- verdicts, mismatch count, coverage of `K`, second-phase, and `eval_product` cases.
+#eval (
+  let results := katLines.map runCase
+  let mm := results.filter (fun (_, got, want) => got != want)
+  let vs := results.map (fun r => r.2.2)
+  let case2 := (katLines.zip results).filter (fun (l, _) => l.startsWith "case2 ")
+  let evals := (katLines.zip results).filter (fun (l, _) => l.startsWith "case eval_product")
+  let checks : List (String × Bool) := [
+    ("count>=25", katLines.length ≥ 25),
+    ("zero_mismatches", mm.isEmpty),
+    ("box_grouped", katLines.any (·.startsWith "case box/")),
+    ("box_k1", katLines.any (·.startsWith "case box_k1/")),
+    ("case2_count>=4", case2.length ≥ 4),
+    ("case2_ok", case2.any (fun (_, r) => r.2.2.startsWith "ok")),
+    ("case2_reject", case2.any (fun (_, r) => !(r.2.2.startsWith "ok"))),
+    ("eval_count>=2", evals.length ≥ 2),
+    ("eval_ok", evals.any (fun (_, r) => r.2.2.startsWith "ok")),
+    ("eval_reject", evals.any (fun (_, r) => !(r.2.2.startsWith "ok"))),
+    ("has_ok", vs.any (·.startsWith "ok")),
+    ("has_zerocheck", vs.any (·.startsWith "zerocheck:")),
+    ("has_inverse", vs.any (·.startsWith "inverse:")),
+    ("has_channel", vs.any (· == "channel")),
+    ("has_shape", vs.any (· == "shape")),
+    ("has_all_claim_kinds", vs.any (fun v => v.startsWith "ok" && (v.splitOn ";c").length > 1 &&
+      (v.splitOn ";l").length > 1 && (v.splitOn ";p").length > 1))
+  ]
+  if mm.isEmpty && checks.all (·.2) then
+    s!"PiopZkKat OK ({results.length} cases, 0 mismatches)"
+  else
+    let badMm := mm.map (fun (n, got, want) =>
+      let i := firstDiff got want
+      (n, i, (got.drop (i - min i 40)).take 200 |>.toString, (want.drop (i - min i 40)).take 200 |>.toString))
+    panic! s!"PiopZkKat FAILED: checks={checks.filter (!·.2)} mismatches={badMm}"
+)
+
+#guard (
+  let results := katLines.map runCase
+  let vs := results.map (fun r => r.2.2)
+  let case2 := (katLines.zip results).filter (fun (l, _) => l.startsWith "case2 ")
+  let evals := (katLines.zip results).filter (fun (l, _) => l.startsWith "case eval_product")
+  katLines.length ≥ 25 &&
+  (results.filter (fun (_, got, want) => got != want)).isEmpty &&
+  katLines.any (·.startsWith "case box/") &&
+  katLines.any (·.startsWith "case box_k1/") &&
+  case2.length ≥ 4 &&
+  case2.any (fun (_, r) => r.2.2.startsWith "ok") &&
+  case2.any (fun (_, r) => !(r.2.2.startsWith "ok")) &&
+  evals.length ≥ 2 &&
+  evals.any (fun (_, r) => r.2.2.startsWith "ok") &&
+  evals.any (fun (_, r) => !(r.2.2.startsWith "ok")) &&
+  vs.any (·.startsWith "ok") &&
+  vs.any (·.startsWith "zerocheck:") &&
+  vs.any (·.startsWith "inverse:") &&
+  vs.any (· == "channel") &&
+  vs.any (· == "shape") &&
+  vs.any (fun v => v.startsWith "ok" && (v.splitOn ";c").length > 1 &&
+    (v.splitOn ";l").length > 1 && (v.splitOn ";p").length > 1)
+)
 
 end Dsig.Piop.PiopZkKat

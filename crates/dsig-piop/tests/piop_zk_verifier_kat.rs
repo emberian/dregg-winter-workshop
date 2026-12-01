@@ -124,7 +124,7 @@ fn tampers(p: &ZkPiopProof) -> Vec<(&'static str, ZkPiopProof)> {
         ("inv_col_eval", |p| p.inv_checks.first_mut().and_then(|z| z.committed_evals.first_mut()).map(bump).is_some()),
         ("inv_psi_eval", |p| p.inv_checks.first_mut().map(|z| bump(&mut z.psi_evals[2])).is_some()),
         ("ch_mask_sum", |p| p.channel_check.as_mut().map(|c| bump(&mut c.sumcheck.mask_sum)).is_some()),
-        ("ch_psi_eval", |p| p.channel_check.as_mut().map(|c| bump(&mut c.table_evals[0].1[3])).is_some()),
+        ("ch_psi_eval", |p| p.channel_check.as_mut().and_then(|c| c.table_evals.first_mut()).and_then(|t| t.1.get_mut(3)).map(bump).is_some()),
         ("ch_col_eval", |p| {
             p.channel_check.as_mut().and_then(|c| c.table_evals.last_mut().unwrap().0.first_mut()).map(bump).is_some()
         }),
@@ -194,7 +194,25 @@ fn kat() -> String {
     cases("umem_time_travel", g, UMEM_CBOR, &umem_witness(&umem, 2, 1, 5, 1, 0, 0, 2, 5), 6, Some(&[]), &mut out);
     cases("umem_bad_final", g, UMEM_CBOR, &umem_witness(&umem, 1, 0, 0, 2, 1, 0, 2, 6), 7, Some(&[]), &mut out);
     phase2_cases(&mut out);
+    eval_cases(&mut out);
     out
+}
+
+/// The eval-check fixture `eval_product`: `A(X) V(X) - R(X) = 0`.
+const EVAL_PRODUCT_CBOR: &[u8] = include_bytes!("../descriptors/eval_product.dsig.cbor");
+const EVAL_PRODUCT_PIN: &str = "32947d222af674bab3a22bbeea8e036881aed4cace0376a1d1e2acf085387482";
+
+fn eval_cases(out: &mut String) {
+    let desc = load(EVAL_PRODUCT_CBOR, EVAL_PRODUCT_PIN);
+    let make = |r: [u64; 4]| {
+        let mut w = Witness::new(&desc);
+        set(&mut w, "t", "a", &[2, 3, 0, 0]);
+        set(&mut w, "t", "v", &[5, 7, 0, 0]);
+        set(&mut w, "t", "r", &r);
+        w
+    };
+    cases("eval_product", None, EVAL_PRODUCT_CBOR, &make([10, 29, 21, 0]), 10, Some(&["ch_col_eval", "shape_ch_rounds"]), out);
+    cases("eval_product_bad", None, EVAL_PRODUCT_CBOR, &make([10, 29, 22, 0]), 11, Some(&[]), out);
 }
 
 /// The second-phase fixture `phase2_parity` (`Dsig.Ir.phase2ParityDescriptor`).
@@ -295,10 +313,7 @@ fn lean_zk_kat_file_is_current() {
 }
 
 #[test]
-fn descriptors_have_no_eval_checks() {
-    // The Lean model refuses descriptors with eval checks (`ZErr.unmodelled`); the KAT uses none.
-    for (cbor, pin) in [(KRIPKE_BOX_CBOR, KRIPKE_BOX_PIN), (DETVPA_CBOR, DETVPA_PIN), (UMEM_CBOR, UMEM_PIN), (PHASE2_CBOR, PHASE2_PIN)] {
-        let d: PiopDescriptor = load(cbor, pin);
-        assert!(d.eval_checks().is_empty());
-    }
+fn eval_product_fixture_has_eval_check() {
+    let d: PiopDescriptor = load(EVAL_PRODUCT_CBOR, EVAL_PRODUCT_PIN);
+    assert_eq!(d.eval_checks().len(), 1);
 }

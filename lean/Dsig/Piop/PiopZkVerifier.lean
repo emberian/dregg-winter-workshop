@@ -129,6 +129,7 @@ def labelInvCol : List UInt8 := "dsig-piop/zk/inv-col-evals".toUTF8.toList
 def labelInvPsi : List UInt8 := "dsig-piop/zk/inv-psi-evals".toUTF8.toList
 def labelBusCol : List UInt8 := "dsig-piop/zk/bus-col-evals".toUTF8.toList
 def labelBusPsi : List UInt8 := "dsig-piop/zk/bus-psi-evals".toUTF8.toList
+def labelEvalCol : List UInt8 := "dsig-piop/zk/eval-col-evals".toUTF8.toList
 def labelPhase2External : List UInt8 := "dsig-piop/zk/phase2-external".toUTF8.toList
 def labelPhase2Public : List UInt8 := "dsig-piop/zk/phase2-public".toUTF8.toList
 def labelPhase2Commit : List UInt8 := "dsig-piop/zk/phase2-commit".toUTF8.toList
@@ -332,19 +333,51 @@ def chanTables (d : CanonicalDescriptor) (pub : TableAssignment) (K : Nat) (lp :
     let ((b, cb), s) ← chanTables d pub K lp alpha bp ptb tts s
     .ok ((add a b, ca.app cb), s)
 
+/-- One eval table's part of the channel check at the bus point `ptb`: its column values at
+`(ptb[..n_t], zeta)`, an empty `psi` list check (`ch.count 0`), and
+`Σ_terms 2^-(n_max - n_t) · value(vals) · (W~(ptb[..n_t]) · sliceMask)`. -/
+def chanEvalTable (d : CanonicalDescriptor) (pub : TableAssignment) (rho : F) (cw : List F)
+    (ptb : List F) (ti : Nat) (s : σ) : Except ZErr ((F × ZClaims F) × σ) := do
+  let t := d.tables.getD ti ⟨"", 0, []⟩
+  let sub' := ptb.take t.logRows ++ (ptb.drop (nMax d)).take 2
+  let refs := refsOf t ((evalTermsOf d ti).flatMap (fun ct => exprNames ct.2.poly.value))
+  let ((value, cls), s) ← readZ ι ch d pub ti refs sub' labelEvalCol s
+  let s ← ch.count s 0
+  let invRep := LawfulField.inv (ringPow (ι (Fp61.ofNat 2)) (nMax d - t.logRows))
+  let maskVal := sliceMask (nMax d) ptb
+  let tot := sumF ((evalTermsOf d ti).map (fun ct =>
+    mul (mul invRep (evalF ι (envOf t value) ct.2.poly.value))
+      (mul (mle (evalWeight ι pub d rho cw ct) (ptb.take t.logRows)) maskVal)))
+  .ok ((tot, ⟨cls, [], []⟩), s)
+
+def chanEvalTables (d : CanonicalDescriptor) (pub : TableAssignment) (rho : F) (cw : List F)
+    (ptb : List F) : List Nat → σ → Except ZErr ((F × ZClaims F) × σ)
+  | [], s => .ok ((zero, .empty), s)
+  | ti :: tis, s => do
+    let ((a, ca), s) ← chanEvalTable ι ch d pub rho cw ptb ti s
+    let ((b, cb), s) ← chanEvalTables d pub rho cw ptb tis s
+    .ok ((add a b, ca.app cb), s)
+
 /-- The channel check's degree: the slice mask, `psi` and a group's `N` (`|group|`). -/
 def chanDeg (d : CanonicalDescriptor) (K : Nat) : Nat :=
   2 + ((gkrTables d).map (maxGroup d K)).foldr max 1
 
-/-- The channel check; `slot0` is its first Libra slot. -/
+/-- The channel check (buses and eval checks combined); `slot0` is its first Libra slot. -/
 def channelZ (d : CanonicalDescriptor) (pub : TableAssignment) (K : Nat) (alpha : F) (bp : List F)
     (slot0 : Nat) (s : σ) : Except ZErr (ZClaims F × σ) := do
-  let (lam, s) ← ch.draw s
-  let lp := powers lam (buses d).length
-  let s ← ch.count s (gkrTables d).length
+  let (lp, s) ← if (gkrTables d).isEmpty then .ok ([], s) else do
+    let (lam, s) ← ch.draw s
+    .ok (powers lam (buses d).length, s)
+  let ((rho, cw), s) ← if (evalTables d).isEmpty then .ok ((zero, []), s) else do
+    let (rho, s) ← ch.draw s
+    let (eps, s) ← ch.draw s
+    .ok ((rho, (powers eps (d.evalChecks.length + 1)).drop 1), s)
+  let s ← ch.count s ((gkrTables d).length + (evalTables d).length)
   let (((ptb, f), lc), s) ← maskedSc ι ch (nMax d + 2) (chanDeg d K) slot0 s
-  let ((tot, cls), s) ← chanTables ι limb ch d pub K lp alpha bp ptb (groupOffsets d K (gkrTables d) 0) s
-  if f = mul (sliceMask (nMax d) ptb) tot then .ok (⟨cls.cols, lc, cls.psi⟩, s)
+  let ((totB, clsB), s) ← chanTables ι limb ch d pub K lp alpha bp ptb (groupOffsets d K (gkrTables d) 0) s
+  let ((totE, clsE), s) ← chanEvalTables ι ch d pub rho cw ptb (evalTables d) s
+  if f = mul (sliceMask (nMax d) ptb) (add totB totE) then
+    .ok (⟨clsB.cols ++ clsE.cols, lc, clsB.psi ++ clsE.psi⟩, s)
   else .error .channel
 
 /-- The Libra slots used by the zerochecks, then by the inverse checks. -/
@@ -366,12 +399,12 @@ def phase2Z (d : CanonicalDescriptor) (pub : TableAssignment) (pub2 : F → Tabl
     let s ← if (secondColumns d isCommittedCol).isEmpty then pure s else ch.blob s labelPhase2Commit
     .ok (pubC, s)
 
-/-- **`verify_zk` up to its openings**, with `K` bus terms per committed inverse. On success, the
-claims left for the commitment scheme. `pub2` is the verifier's second-phase public columns as a
-function of the challenge (unused without a second phase). -/
+/-- **`verify_zk` up to its openings**, with `K` bus terms per committed inverse (covering both
+bus balance and `evalChecks`). On success, the claims left for the commitment scheme. `pub2` is
+the verifier's second-phase public columns as a function of the challenge (unused without a
+second phase). -/
 def verifyZk (d : CanonicalDescriptor) (pub : TableAssignment) (K : Nat) (pub2 : F → TableAssignment) (s : σ) :
     Except ZErr (ZClaims F) := do
-  if !d.evalChecks.isEmpty then throw (.unmodelled "eval checks")
   let s ← ch.blob s labelBatch
   let (pub, s) ← phase2Z ch d pub pub2 s
   let (alpha, s) ← ch.draw s
@@ -381,7 +414,7 @@ def verifyZk (d : CanonicalDescriptor) (pub : TableAssignment) (K : Nat) (pub2 :
   let (zc, s) ← mapZ (fun (ti, o) s => zcZ ι ch d pub ti o s) (offsets d (zcTables d) 0) s
   let (ic, s) ← mapZ (fun ((ti, o), (_, g0)) s => invZ ι limb ch d pub K alpha bp ti o g0 s)
     ((offsets d (gkrTables d) (zcRounds d)).zip (groupOffsets d K (gkrTables d) 0)) s
-  if (gkrTables d).isEmpty then .ok (zc.app ic)
+  if (gkrTables d).isEmpty && (evalTables d).isEmpty then .ok (zc.app ic)
   else do
     let (cc, _) ← channelZ ι limb ch d pub K alpha bp (zcRounds d + invRounds d) s
     .ok ((zc.app ic).app cc)
