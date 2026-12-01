@@ -570,6 +570,23 @@ pub fn greedy<P: Proj>(model: &FullModel<P>, prompt_ids: &[u32], n_new: usize) -
 // Calibration
 // ------------------------------------------------------------------------------------------------------
 
+/// Public calibration texts besides `CALIB` (each chat-templated as a user turn): the custodians' tables are public
+/// parameters, so they are sized on public text only, never on a client's prompt.
+pub const PUBLIC_CALIB_TEXTS: &[(&str, &str)] = &[
+    (
+        "code",
+        "Review this function and say whether it is correct:\n\nfn merge_sorted(a: &[i64], b: &[i64]) -> Vec<i64> {\n    let (mut i, mut j) = (0, 0);\n    let mut out = Vec::with_capacity(a.len() + b.len());\n    while i < a.len() && j < b.len() {\n        if a[i] <= b[j] { out.push(a[i]); i += 1; } else { out.push(b[j]); j += 1; }\n    }\n    out.extend_from_slice(&a[i..]);\n    out.extend_from_slice(&b[j..]);\n    out\n}\n\nThen write a test that merges [1, 4, 9] with [2, 3, 10, 11] and checks the result.",
+    ),
+    (
+        "numbers",
+        "Here are the monthly rainfall totals in millimetres for one station over two years: 78.2, 64.9, 55.1, 41.7, 30.3, 12.8, 4.1, 6.6, 19.4, 47.0, 69.5, 88.3, 81.0, 59.2, 61.4, 38.8, 27.5, 15.1, 2.9, 8.0, 22.7, 51.3, 73.6, 92.4. Compute the yearly totals, the wettest and driest month of each year, and the mean of the 24 values, and list the months above 60 mm.",
+    ),
+    (
+        "dialogue",
+        "Continue this conversation between a librarian and a visitor.\nVisitor: Hi, I am looking for a book about the history of bridges, ideally with lots of drawings.\nLibrarian: We have a few. Are you interested in a particular period, like Roman aqueducts or modern suspension bridges?\nVisitor: Mostly the nineteenth century, iron and early steel. My grandfather worked on a railway viaduct.\nLibrarian: Then you might like the engineering shelf on the second floor. Do you know which viaduct it was?\nVisitor:",
+    ),
+];
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct LayerCalib {
     pub layer: usize,
@@ -667,6 +684,39 @@ impl Calib {
                 }
             }
         }
+        out
+    }
+
+    /// Every `(layer, site)` of `other` (`None` for the final sites) outside this calibration's range widened by
+    /// `factor`: a site this calibration saw only at `>= 0` (sums of squares, `beta`) must keep `max <= factor max` and
+    /// `min >= min / factor`; a signed site must keep `max |.| <= factor max |.|`. A site this one never saw is outside.
+    pub fn outside(&self, other: &Calib, factor: f64) -> Vec<(Option<usize>, String, String)> {
+        let check = |l: Option<usize>, mine: &Sites, theirs: &Sites, out: &mut Vec<(Option<usize>, String, String)>| {
+            for (k, r) in &theirs.0 {
+                let Some(p) = mine.get(k) else {
+                    out.push((l, k.clone(), "not in the public calibration".into()));
+                    continue;
+                };
+                if p.lo >= 0.0 {
+                    if r.hi > factor * p.hi {
+                        out.push((l, k.clone(), format!("max {:e} > {factor} x public max {:e}", r.hi, p.hi)));
+                    }
+                    if r.lo < p.lo / factor {
+                        out.push((l, k.clone(), format!("min {:e} < public min {:e} / {factor}", r.lo, p.lo)));
+                    }
+                } else if r.abs() > factor * p.abs() {
+                    out.push((l, k.clone(), format!("max |.| {:e} > {factor} x public max |.| {:e}", r.abs(), p.abs())));
+                }
+            }
+        };
+        let mut out = Vec::new();
+        for lt in &other.layers {
+            match self.layers.iter().find(|l| l.layer == lt.layer) {
+                Some(lm) => check(Some(lt.layer), &lm.sites, &lt.sites, &mut out),
+                None => out.push((Some(lt.layer), "*".into(), "layer not in the public calibration".into())),
+            }
+        }
+        check(None, &self.fin, &other.fin, &mut out);
         out
     }
 
@@ -874,6 +924,26 @@ mod tests {
         }
     }
 
+    fn calib_of(sites: &[(&str, f64, f64)]) -> Calib {
+        let mut s = Sites::default();
+        for &(k, lo, hi) in sites {
+            s.note(k, [lo, hi]);
+        }
+        Calib { commit: String::new(), texts: Vec::new(), layers: vec![LayerCalib { layer: 0, kind: "gdn".into(), sites: s }], fin: Sites::default() }
+    }
+
+    #[test]
+    fn calib_outside_rejects_ranges_past_the_margin_and_round_trips() {
+        let public = calib_of(&[("x_ss", 0.5, 3.0), ("gate", -10.0, 8.0)]);
+        assert!(public.outside(&calib_of(&[("x_ss", 0.3, 6.0), ("gate", -20.0, 1.0)]), 2.0).is_empty());
+        let names = |o: Vec<(Option<usize>, String, String)>| o.into_iter().map(|(_, s, _)| s).collect::<Vec<_>>();
+        assert_eq!(names(public.outside(&calib_of(&[("x_ss", 0.5, 6.1)]), 2.0)), ["x_ss"]);
+        assert_eq!(names(public.outside(&calib_of(&[("x_ss", 0.2, 1.0)]), 2.0)), ["x_ss"]);
+        assert_eq!(names(public.outside(&calib_of(&[("gate", -20.5, 0.0)]), 2.0)), ["gate"]);
+        assert_eq!(names(public.outside(&calib_of(&[("up", 0.0, 1.0)]), 2.0)), ["up"]);
+        assert_eq!(Calib::from_json(&public.to_json()).unwrap(), public);
+    }
+
     fn find_greedy_ids(j: &Json) -> Option<Vec<u32>> {
         if let Some(a) = j.get("greedy_ids").and_then(Json::as_arr) {
             return a.iter().map(|v| v.as_u64().map(|x| x as u32)).collect();
@@ -886,7 +956,8 @@ mod tests {
     }
 
     /// The whole model: greedy continuation of the 48-token prompt (checked against a one-pass prefill and, when present,
-    /// the plaintext baseline), then calibration on `CALIB` and the prompt with its continuation, written as JSON.
+    /// the plaintext baseline), then calibration on `CALIB` and [`PUBLIC_CALIB_TEXTS`] (written as JSON) and, as a check only, the prompt
+    /// with its continuation against the public ranges at margin 2.
     #[test]
     #[ignore = "the whole 64-layer model: run on the box with --ignored (env BONSAI27B_COMMIT, optional BONSAI27B_CALIB_OUT, BONSAI27B_NEW)"]
     fn full_model_greedy_and_calibration() {
@@ -933,16 +1004,32 @@ mod tests {
         } else {
             println!("no plaintext baseline at validation/results/bonsai27b_plaintext_baseline.json yet");
         }
-        // calibration
-        let calib_ids = tok.encode_with_specials(&chat_render(None, crate::CALIB)).unwrap();
-        let mut full_seq = prompt.clone();
-        full_seq.extend_from_slice(&g.ids);
+        // calibration on public texts only (the custodians' tables are public; the client's prompt is not)
+        let mut pub_ids = vec![tok.encode_with_specials(&chat_render(None, crate::CALIB)).unwrap()];
+        for (_, text) in PUBLIC_CALIB_TEXTS {
+            pub_ids.push(tok.encode_with_specials(&chat_render(None, text)).unwrap());
+        }
         let tc = std::time::Instant::now();
-        let mut cal = calibrate(&m, &[calib_ids, full_seq]).unwrap();
+        let mut cal = calibrate(&m, &pub_ids).unwrap();
         let calib_s = tc.elapsed().as_secs_f64();
         cal.commit = commit.clone();
         cal.texts[0].0 = "CALIB (chat template)".into();
-        cal.texts[1].0 = format!("PROMPT first 48 tokens + {n_new} greedy tokens");
+        for (i, (name, _)) in PUBLIC_CALIB_TEXTS.iter().enumerate() {
+            cal.texts[i + 1].0 = format!("{name} (chat template)");
+        }
+        // check only, not part of the sizing: the prompt and its continuation against the public ranges at margin 2
+        let mut full_seq = prompt.clone();
+        full_seq.extend_from_slice(&g.ids);
+        let private = calibrate(&m, &[full_seq]).unwrap();
+        let outside = cal.outside(&private, 2.0);
+        println!("prompt + continuation: {} (layer, site) ranges outside 2x the public calibration", outside.len());
+        for (l, site, why) in &outside {
+            println!("  layer {l:?} {site}: {why}");
+        }
+        let check_json = format!(
+            "{{\"text\": \"PROMPT first 48 tokens + {n_new} greedy tokens\", \"margin\": 2, \"outside\": [{}]}}",
+            outside.iter().map(|(l, s, w)| format!("{{\"layer\": {}, \"site\": \"{s}\", \"why\": \"{}\"}}", l.map_or("null".to_string(), |x| x.to_string()), esc(w))).collect::<Vec<_>>().join(", ")
+        );
         let back = Calib::from_json(&cal.to_json()).unwrap();
         assert_eq!(back.layers.len(), cal.layers.len());
         assert_eq!(back.to_json(), cal.to_json(), "Calib JSON does not round-trip");
@@ -953,7 +1040,7 @@ mod tests {
         }
         let ids_s = |v: &[u32]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(", ");
         let out = format!(
-            "{{\n\"model\": \"Ternary-Bonsai-2.5-27B (64 layers, MLX pack, packed ternary projections)\",\n\"commit\": \"{commit}\",\n\"greedy\": {{\"prompt_ids\": [{}], \"ids\": [{}], \"text\": \"{}\", \"margins\": [{}], \"one_pass_agrees\": true, \"baseline\": {baseline}}},\n\"timing_s\": {{\"load\": {load_s:.2}, \"prefill_48\": {:.3}, \"decode_per_token_mean\": {dec_mean:.4}, \"one_pass_{}_tokens_with_{}_logit_rows\": {onepass_s:.3}, \"calibration\": {calib_s:.2}, \"threads\": {}}},\n\"calibration\": {}\n}}\n",
+            "{{\n\"model\": \"Ternary-Bonsai-2.5-27B (64 layers, MLX pack, packed ternary projections)\",\n\"commit\": \"{commit}\",\n\"greedy\": {{\"prompt_ids\": [{}], \"ids\": [{}], \"text\": \"{}\", \"margins\": [{}], \"one_pass_agrees\": true, \"baseline\": {baseline}}},\n\"timing_s\": {{\"load\": {load_s:.2}, \"prefill_48\": {:.3}, \"decode_per_token_mean\": {dec_mean:.4}, \"one_pass_{}_tokens_with_{}_logit_rows\": {onepass_s:.3}, \"calibration\": {calib_s:.2}, \"threads\": {}}},\n\"private_check\": {check_json},\n\"calibration\": {}\n}}\n",
             ids_s(&prompt),
             ids_s(&g.ids),
             esc(&text),
