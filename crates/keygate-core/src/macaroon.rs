@@ -53,6 +53,9 @@ pub enum Caveat {
         repo: String,
         reference: String,
     },
+    /// Require the request body to carry a valid guardrail receipt verified
+    /// against this policy identifier, compiled descriptor pin, and verifier key.
+    GuardrailPolicy(GuardrailPolicy),
     /// The token's seat is exactly this one.
     Seat(String),
     Namespace(Namespace),
@@ -69,6 +72,17 @@ pub enum Caveat {
     /// token attenuated from it, stays within this many micro-USD.
     MaxSpendMicroUsd(u64),
     ExpiresAtUnixS(u64),
+}
+
+/// Cryptographic guardrail admission requirement bound into a macaroon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuardrailPolicy {
+    #[serde(with = "crate::hexser")]
+    pub policy_id: [u8; 32],
+    #[serde(with = "crate::hexser")]
+    pub descriptor_pin: [u8; 32],
+    #[serde(with = "crate::hexser")]
+    pub verifier_pk: [u8; 32],
 }
 
 /// Exact service rows for the four buffered worker operations. A missing
@@ -355,6 +369,17 @@ impl Verified {
             .min()
     }
 
+    /// Every `GuardrailPolicy` caveat carried by this token, in chain order.
+    pub fn guardrail_policies(&self) -> Vec<&GuardrailPolicy> {
+        self.caveats
+            .iter()
+            .filter_map(|c| match c {
+                Caveat::GuardrailPolicy(policy) => Some(policy),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Check every stateless caveat against `facts`. Spend ceilings are
     /// stateful and are enforced by the ticket journal via `spend_scopes`.
     pub fn admit(&self, facts: &Facts<'_>) -> Result<(), CaveatDenied> {
@@ -574,6 +599,12 @@ fn encode_caveat(caveat: &Caveat) -> Result<Vec<u8>, MacaroonError> {
             put_str(&mut w, repo)?;
             put_str(&mut w, reference)?;
         }
+        Caveat::GuardrailPolicy(policy) => {
+            w.push(12);
+            w.extend_from_slice(&policy.policy_id);
+            w.extend_from_slice(&policy.descriptor_pin);
+            w.extend_from_slice(&policy.verifier_pk);
+        }
         Caveat::Seat(seat) => {
             if !crate::valid_name(seat) {
                 return Err(MacaroonError::Malformed("invalid seat"));
@@ -667,6 +698,16 @@ fn decode_caveat(enc: &[u8]) -> Result<Caveat, MacaroonError> {
                 done: row()?,
                 land: row()?,
                 reconcile: row()?,
+            })
+        }
+        12 => {
+            let policy_id: [u8; 32] = r.take(32)?.try_into().expect("took 32");
+            let descriptor_pin: [u8; 32] = r.take(32)?.try_into().expect("took 32");
+            let verifier_pk: [u8; 32] = r.take(32)?.try_into().expect("took 32");
+            Caveat::GuardrailPolicy(GuardrailPolicy {
+                policy_id,
+                descriptor_pin,
+                verifier_pk,
             })
         }
         // An unknown caveat is a restriction this broker cannot evaluate;
@@ -1073,5 +1114,89 @@ mod tests {
         assert!(std::mem::needs_drop::<MacaroonV1>());
         token.zeroize();
         assert_eq!(token.tag, [0; 32]);
+    }
+
+    /// #tooth: `Caveat::GuardrailPolicy` uses tag 12, round-trips canonically in
+    /// binary and JSON, rejects malformed lengths, and tampering any field or
+    /// stripping the caveat breaks MAC verification.
+    #[test]
+    fn tooth_guardrail_policy_caveat_round_trip_and_tampering() {
+        let policy = GuardrailPolicy {
+            policy_id: [0x11; 32],
+            descriptor_pin: [0x22; 32],
+            verifier_pk: [0x33; 32],
+        };
+        let caveat = Caveat::GuardrailPolicy(policy);
+        let enc = encode_caveat(&caveat).unwrap();
+        assert_eq!(enc.len(), 97);
+        assert_eq!(enc[0], 12);
+        assert_eq!(decode_caveat(&enc).unwrap(), caveat);
+
+        // Truncated or overlong tag-12 payloads are refused.
+        assert!(decode_caveat(&enc[..96]).is_err());
+        let mut extra = enc.clone();
+        extra.push(0);
+        assert!(decode_caveat(&extra).is_err());
+
+        // JSON serde uses lowercase 64-hex strings.
+        let json = serde_json::to_value(&caveat).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "guardrail_policy": {
+                    "policy_id": "11".repeat(32),
+                    "descriptor_pin": "22".repeat(32),
+                    "verifier_pk": "33".repeat(32),
+                }
+            })
+        );
+        let decoded_json: Caveat = serde_json::from_value(json).unwrap();
+        assert_eq!(decoded_json, caveat);
+
+        // Full macaroon mint -> offline attenuation -> encode -> decode -> verify.
+        let root_tok = MacaroonV1::mint(&KEY, root()).encode();
+        let second = GuardrailPolicy {
+            policy_id: [0x44; 32],
+            descriptor_pin: [0x55; 32],
+            verifier_pk: [0x66; 32],
+        };
+        let attenuated = MacaroonV1::decode(&root_tok)
+            .unwrap()
+            .attenuate(Caveat::GuardrailPolicy(policy))
+            .unwrap()
+            .attenuate(Caveat::GuardrailPolicy(second))
+            .unwrap();
+        let wire = attenuated.encode();
+        let verified = MacaroonV1::decode(&wire).unwrap().verify(&KEY).unwrap();
+        assert_eq!(verified.guardrail_policies(), vec![&policy, &second]);
+
+        // Modifying any field or stripping the caveat invalidates the MAC.
+        for tamper in [
+            GuardrailPolicy {
+                policy_id: [0x99; 32],
+                ..policy
+            },
+            GuardrailPolicy {
+                descriptor_pin: [0x99; 32],
+                ..policy
+            },
+            GuardrailPolicy {
+                verifier_pk: [0x99; 32],
+                ..policy
+            },
+        ] {
+            let mut forged = attenuated.clone();
+            forged.caveats[0] = Caveat::GuardrailPolicy(tamper);
+            assert_eq!(
+                forged.verify(&KEY).unwrap_err(),
+                MacaroonError::BadSignature
+            );
+        }
+        let mut stripped = attenuated.clone();
+        stripped.caveats.remove(0);
+        assert_eq!(
+            stripped.verify(&KEY).unwrap_err(),
+            MacaroonError::BadSignature
+        );
     }
 }

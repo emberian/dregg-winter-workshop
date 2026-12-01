@@ -216,6 +216,51 @@ fn tooth_cli_init_serve_set_mint_attenuate_forward_revoke() {
             && inspected.contains("expires_at_unix_s")
     );
 
+    // Offline attenuation with `--guardrail-policy` / `--guardrail-descriptor-pin` / `--guardrail-pk`.
+    let policy_hex = "11".repeat(32);
+    let pin_hex = "22".repeat(32);
+    let pk_hex = "33".repeat(32);
+    let guarded = ok(
+        keygate(&nowhere).args([
+            "attenuate",
+            "--token-file",
+            "-",
+            "--guardrail-policy",
+            &policy_hex,
+            "--guardrail-descriptor-pin",
+            &pin_hex,
+            "--guardrail-pk",
+            &pk_hex,
+        ]),
+        &narrowed,
+    );
+    let guarded_inspected = ok(
+        keygate(&nowhere)
+            .arg("inspect")
+            .env("KEYGATE_TOKEN", &guarded),
+        "",
+    );
+    assert!(
+        guarded_inspected.contains("\"guardrail_policy\"")
+            && guarded_inspected.contains(&policy_hex)
+            && guarded_inspected.contains(&pin_hex)
+            && guarded_inspected.contains(&pk_hex),
+        "{guarded_inspected}"
+    );
+    // Partial guardrail flags are refused by CLI parsing.
+    assert!(!run(
+        keygate(&nowhere).args([
+            "attenuate",
+            "--token-file",
+            "-",
+            "--guardrail-policy",
+            &policy_hex,
+        ]),
+        &narrowed,
+    )
+    .status
+    .success());
+
     let forward = |token: &str, path: &str| {
         run(
             keygate(&state)

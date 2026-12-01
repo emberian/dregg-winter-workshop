@@ -8,6 +8,7 @@
 pub mod client;
 pub mod engine;
 pub mod gateway;
+pub mod guardrail;
 pub mod harden;
 mod provider;
 pub mod unix;
@@ -18,6 +19,7 @@ pub use engine::{
     Authorized, Broker, BrokerOptions, BufferedReply, Caller, HeaderMode, LiveStream, StreamItem,
     StreamOutcome,
 };
+pub use guardrail::GuardrailVerifier;
 pub use keygate_core as core;
 pub use vault::RowEpoch;
 

@@ -10,7 +10,7 @@ use keygate_broker::engine::CONFIG_FILE;
 use keygate_broker::harden;
 use keygate_broker::{Broker, BrokerOptions, Listeners};
 use keygate_core::config::{self, Config, Deployment};
-use keygate_core::macaroon::{Caveat, MacaroonV1};
+use keygate_core::macaroon::{Caveat, GuardrailPolicy, MacaroonV1};
 use keygate_core::proto::{Call, Request, Response, ServiceAuthorize};
 use keygate_core::{unix_time, Namespace};
 use std::error::Error;
@@ -139,12 +139,43 @@ struct TokenArgs {
     token_file: Option<PathBuf>,
 }
 
+fn hex32(text: &str) -> Result<[u8; 32], String> {
+    let mut out = [0u8; 32];
+    hex::decode_to_slice(text, &mut out)
+        .map_err(|_| "expected 64 hexadecimal digits (32 bytes)".to_owned())?;
+    Ok(out)
+}
+
 #[derive(Args)]
 struct CaveatArgs {
     #[arg(long, requires = "git_ref")]
     git_repo: Option<String>,
     #[arg(long, requires = "git_repo")]
     git_ref: Option<String>,
+    /// Require a verified guardrail receipt for this 32-byte policy id (64 hex digits).
+    #[arg(
+        long,
+        value_name = "HEX64",
+        value_parser = hex32,
+        requires_all = ["guardrail_descriptor_pin", "guardrail_pk"]
+    )]
+    guardrail_policy: Option<[u8; 32]>,
+    /// Expected 32-byte compiled guardrail descriptor pin (64 hex digits).
+    #[arg(
+        long,
+        value_name = "HEX64",
+        value_parser = hex32,
+        requires_all = ["guardrail_policy", "guardrail_pk"]
+    )]
+    guardrail_descriptor_pin: Option<[u8; 32]>,
+    /// Expected 32-byte guardrail verifier public key (64 hex digits).
+    #[arg(
+        long,
+        value_name = "HEX64",
+        value_parser = hex32,
+        requires_all = ["guardrail_policy", "guardrail_descriptor_pin"]
+    )]
+    guardrail_pk: Option<[u8; 32]>,
     /// Require the token's seat to be exactly this.
     #[arg(long)]
     bind_seat: Option<String>,
@@ -186,10 +217,25 @@ impl CaveatArgs {
         let list = |items: Vec<String>, make: fn(Vec<String>) -> Caveat| {
             (!items.is_empty()).then(|| make(items))
         };
+        let guardrail = match (
+            self.guardrail_policy,
+            self.guardrail_descriptor_pin,
+            self.guardrail_pk,
+        ) {
+            (Some(policy_id), Some(descriptor_pin), Some(verifier_pk)) => {
+                Some(Caveat::GuardrailPolicy(GuardrailPolicy {
+                    policy_id,
+                    descriptor_pin,
+                    verifier_pk,
+                }))
+            }
+            _ => None,
+        };
         [
             self.git_repo
                 .zip(self.git_ref)
                 .map(|(repo, reference)| Caveat::GitRef { repo, reference }),
+            guardrail,
             self.bind_seat.map(Caveat::Seat),
             self.namespace.map(Caveat::Namespace),
             list(self.rows, Caveat::Rows),
@@ -221,6 +267,9 @@ struct CallArgs {
     /// Request body file, or `-` for stdin.
     #[arg(long)]
     body_file: Option<PathBuf>,
+    /// Binary guardrail verification receipt file.
+    #[arg(long)]
+    guardrail_receipt_file: Option<PathBuf>,
     /// Distinguishes deliberate repeats of an otherwise identical request.
     #[arg(long)]
     request_id: Option<String>,
@@ -281,6 +330,10 @@ impl CallArgs {
             Some(path) => read_source(path)?,
             None => Vec::new(),
         };
+        let guardrail_receipt = match &self.guardrail_receipt_file {
+            Some(path) => Some(read_source(path)?),
+            None => None,
+        };
         let call = Call {
             token,
             row: self.row,
@@ -291,6 +344,7 @@ impl CallArgs {
             body,
             request_id: self.request_id,
             last_event_id: self.last_event_id,
+            guardrail_receipt,
         };
         Ok((self.namespace, call))
     }

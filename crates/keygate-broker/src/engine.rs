@@ -118,6 +118,9 @@ pub enum StreamOutcome {
 pub struct BrokerOptions {
     /// Use this audit log instead of opening `<state>/audit.log`.
     pub audit: Option<AuditLog>,
+    /// Verifier for `Caveat::GuardrailPolicy` caveats. When `None`, any token
+    /// carrying a `GuardrailPolicy` caveat fails closed with `Code::Denied`.
+    pub guardrail_verifier: Option<Arc<dyn crate::guardrail::GuardrailVerifier>>,
     /// Storage fault injection for the ticket journal (tests only).
     #[doc(hidden)]
     pub journal_faults: Option<Arc<JournalFaults>>,
@@ -134,6 +137,7 @@ struct Inner {
     audit: AuditLog,
     http: reqwest::Client,
     root_key: SecretBytes,
+    guardrail_verifier: Option<Arc<dyn crate::guardrail::GuardrailVerifier>>,
     operator_uids: Vec<u32>,
     /// The uid this process runs as: the uid that can read the master key.
     broker_uid: u32,
@@ -460,6 +464,7 @@ impl Broker {
                 audit,
                 http,
                 root_key: master.derive(macaroon::ROOT_KEY_CONTEXT),
+                guardrail_verifier: options.guardrail_verifier,
                 operator_uids,
                 broker_uid,
                 seats: watch::Sender::new(Arc::new(seats)),
@@ -1102,6 +1107,32 @@ impl Broker {
                 invocation,
             )
             .map_err(|e| Refusal::new(Code::Denied, e.to_string()))?;
+
+        let guardrail_policies = verified.guardrail_policies();
+        if !guardrail_policies.is_empty() {
+            let verifier = self.inner.guardrail_verifier.as_ref().ok_or_else(|| {
+                Refusal::new(
+                    Code::Denied,
+                    "token requires guardrail verification, but no guardrail verifier is configured",
+                )
+            })?;
+            let receipt = call.guardrail_receipt.as_deref().ok_or_else(|| {
+                Refusal::new(
+                    Code::Denied,
+                    "token requires a guardrail receipt (x-keygate-guardrail-receipt)",
+                )
+            })?;
+            for (index, policy) in guardrail_policies.iter().enumerate() {
+                verifier
+                    .verify(policy, &call.body, receipt)
+                    .map_err(|why| {
+                        Refusal::new(
+                            Code::Denied,
+                            format!("guardrail policy {index} refused the request: {why}"),
+                        )
+                    })?;
+            }
+        }
 
         let headers = forwarded_headers(upstream, &call, mode)?;
         token_stays_home(&call, query, &headers)?;
@@ -2241,6 +2272,7 @@ stream_paths = ["/events"]
             body: vec![],
             request_id: None,
             last_event_id: None,
+            guardrail_receipt: None,
         };
         let (p, flight) = broker
             .disk(move |b| {
@@ -2446,6 +2478,7 @@ stream_paths = ["/events"]
             body: vec![],
             request_id: None,
             last_event_id: None,
+            guardrail_receipt: None,
         };
         let StreamOutcome::Live(mut live) = broker
             .stream(Namespace::Service, caller, call, HeaderMode::Strict)
@@ -2516,6 +2549,7 @@ stream_paths = ["/events"]
             body: vec![],
             request_id: None,
             last_event_id: None,
+            guardrail_receipt: None,
         };
         let p = broker
             .prepare(
@@ -2566,6 +2600,7 @@ stream_paths = ["/events"]
             body: vec![],
             request_id: Some("second".into()),
             last_event_id: None,
+            guardrail_receipt: None,
         };
         let mut flight = broker
             .disk(move |b| {
@@ -2590,5 +2625,259 @@ stream_paths = ["/events"]
             Cut::Expired
         );
         flight.guard.finish(TicketState::Uncertain).await.unwrap();
+    }
+
+    struct MacGuardrailVerifier;
+
+    impl MacGuardrailVerifier {
+        fn sign(policy: &keygate_core::macaroon::GuardrailPolicy, body: &[u8]) -> Vec<u8> {
+            let mut hasher = blake3::Hasher::new_keyed(&policy.verifier_pk);
+            hasher.update(b"test-guardrail-v1");
+            hasher.update(&policy.policy_id);
+            hasher.update(&policy.descriptor_pin);
+            hasher.update(body);
+            hasher.finalize().as_bytes().to_vec()
+        }
+    }
+
+    impl crate::guardrail::GuardrailVerifier for MacGuardrailVerifier {
+        fn verify(
+            &self,
+            policy: &keygate_core::macaroon::GuardrailPolicy,
+            body: &[u8],
+            receipt: &[u8],
+        ) -> Result<(), String> {
+            let expected = Self::sign(policy, body);
+            if receipt.len() == expected.len()
+                && blake3::Hash::from(<[u8; 32]>::try_from(receipt).unwrap())
+                    == blake3::Hash::from(<[u8; 32]>::try_from(expected.as_slice()).unwrap())
+            {
+                Ok(())
+            } else {
+                Err("invalid guardrail receipt".into())
+            }
+        }
+    }
+
+    /// #tooth: `Caveat::GuardrailPolicy` fails closed when unconfigured, when
+    /// the receipt is absent, invalid, bound to a different body, or fails any
+    /// chained policy — always before ticketing, `AuditEvent::Begin`, or any
+    /// upstream connection.
+    #[tokio::test]
+    async fn tooth_guardrail_policy_fails_closed_before_ticketing_audit_and_network() {
+        use keygate_core::macaroon::GuardrailPolicy;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = hits.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                read_request_head(&mut socket).await;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            }
+        });
+
+        let policy_a = GuardrailPolicy {
+            policy_id: [0x11; 32],
+            descriptor_pin: [0x22; 32],
+            verifier_pk: [0x33; 32],
+        };
+        let policy_b = GuardrailPolicy {
+            policy_id: [0x44; 32],
+            descriptor_pin: [0x55; 32],
+            verifier_pk: [0x66; 32],
+        };
+        let cfg_text = format!(
+            "[broker]\ndeployment = \"development\"\n[services.api]\norigin = \"http://{addr}\"\nmethods = [\"POST\"]\nbuffered_paths = [\"/\"]\n"
+        );
+        let caller = Caller { uid: None };
+
+        // 1. No verifier configured -> fails closed before ticketing/audit/network.
+        let dir_none = tempfile::tempdir().unwrap();
+        Broker::init_state(dir_none.path()).unwrap();
+        let broker_none = Broker::open(
+            dir_none.path(),
+            Config::parse(&cfg_text).unwrap(),
+            BrokerOptions::default(),
+        )
+        .unwrap();
+        broker_none
+            .set(
+                Namespace::Service,
+                "api",
+                SecretBytes::new(b"secret-key-for-guardrail".to_vec()),
+                false,
+                false,
+                caller,
+            )
+            .unwrap();
+        let tok_none = broker_none
+            .mint(
+                "seat",
+                None,
+                vec![Caveat::GuardrailPolicy(policy_a)],
+                caller,
+            )
+            .unwrap();
+        let err = broker_none
+            .forward(
+                Namespace::Service,
+                caller,
+                Call {
+                    token: tok_none,
+                    row: "api".into(),
+                    method: "POST".into(),
+                    path: "/check".into(),
+                    query: None,
+                    headers: vec![],
+                    body: b"hello".to_vec(),
+                    request_id: Some("r0".into()),
+                    last_event_id: None,
+                    guardrail_receipt: Some(MacGuardrailVerifier::sign(&policy_a, b"hello")),
+                },
+                HeaderMode::Strict,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, Code::Denied);
+        assert!(err.message.contains("no guardrail verifier"), "{err}");
+        assert_eq!(broker_none.status().journal.tickets, 0);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        let audit_none = std::fs::read_to_string(dir_none.path().join(AUDIT_FILE)).unwrap();
+        assert!(!audit_none.contains("\"begin\""), "{audit_none}");
+
+        // 2. Verifier configured: missing, wrong, tampered-body, and multi-policy
+        //    refusals all fail closed before ticketing/audit/network; valid receipt passes.
+        let dir = tempfile::tempdir().unwrap();
+        Broker::init_state(dir.path()).unwrap();
+        let broker = Broker::open(
+            dir.path(),
+            Config::parse(&cfg_text).unwrap(),
+            BrokerOptions {
+                guardrail_verifier: Some(Arc::new(MacGuardrailVerifier)),
+                ..BrokerOptions::default()
+            },
+        )
+        .unwrap();
+        broker
+            .set(
+                Namespace::Service,
+                "api",
+                SecretBytes::new(b"secret-key-for-guardrail".to_vec()),
+                false,
+                false,
+                caller,
+            )
+            .unwrap();
+        let tok_a = broker
+            .mint(
+                "seat",
+                None,
+                vec![Caveat::GuardrailPolicy(policy_a)],
+                caller,
+            )
+            .unwrap();
+        let make_call = |token: &str, body: &[u8], receipt: Option<Vec<u8>>, req_id: &str| Call {
+            token: token.to_owned(),
+            row: "api".into(),
+            method: "POST".into(),
+            path: "/check".into(),
+            query: None,
+            headers: vec![],
+            body: body.to_vec(),
+            request_id: Some(req_id.to_owned()),
+            last_event_id: None,
+            guardrail_receipt: receipt,
+        };
+
+        // Missing receipt
+        let err = broker
+            .forward(
+                Namespace::Service,
+                caller,
+                make_call(&tok_a, b"hello", None, "r1"),
+                HeaderMode::Strict,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, Code::Denied);
+        assert!(
+            err.message.contains("requires a guardrail receipt"),
+            "{err}"
+        );
+
+        // Wrong receipt
+        let err = broker
+            .forward(
+                Namespace::Service,
+                caller,
+                make_call(&tok_a, b"hello", Some(vec![0u8; 32]), "r2"),
+                HeaderMode::Strict,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, Code::Denied);
+        assert!(err.message.contains("guardrail policy 0"), "{err}");
+
+        // Valid receipt for "hello" replayed on tampered body "evil"
+        let valid_a = MacGuardrailVerifier::sign(&policy_a, b"hello");
+        let err = broker
+            .forward(
+                Namespace::Service,
+                caller,
+                make_call(&tok_a, b"evil", Some(valid_a.clone()), "r3"),
+                HeaderMode::Strict,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, Code::Denied);
+
+        // Chained attenuation with a second policy: satisfying only policy_a fails closed.
+        let tok_ab = Broker::attenuate(&tok_a, vec![Caveat::GuardrailPolicy(policy_b)]).unwrap();
+        let err = broker
+            .forward(
+                Namespace::Service,
+                caller,
+                make_call(&tok_ab, b"hello", Some(valid_a.clone()), "r4"),
+                HeaderMode::Strict,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, Code::Denied);
+        assert!(err.message.contains("guardrail policy 1"), "{err}");
+
+        // None of the four refused calls opened a ticket, audited Begin, or hit upstream.
+        assert_eq!(broker.status().journal.tickets, 0);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        let audit_before = std::fs::read_to_string(dir.path().join(AUDIT_FILE)).unwrap();
+        assert!(!audit_before.contains("\"begin\""), "{audit_before}");
+
+        // Valid receipt admits and forwards cleanly.
+        let reply = broker
+            .forward(
+                Namespace::Service,
+                caller,
+                make_call(&tok_a, b"hello", Some(valid_a), "r5"),
+                HeaderMode::Strict,
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.body, b"ok");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(broker.status().journal.tickets, 1);
+
+        server.abort();
     }
 }

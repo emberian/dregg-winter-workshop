@@ -112,6 +112,15 @@ pub struct Call {
     /// allows that header.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_event_id: Option<String>,
+    /// Optional guardrail verification receipt (base64 in JSON; extracted from
+    /// `x-keygate-guardrail-receipt` on the HTTP gateway). Never forwarded
+    /// upstream.
+    #[serde(
+        default,
+        with = "crate::b64_opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub guardrail_receipt: Option<Vec<u8>>,
 }
 
 /// Service rows route by path into buffered or stream handling, so an
@@ -343,11 +352,31 @@ mod tests {
             body: b"{}".to_vec(),
             request_id: None,
             last_event_id: None,
+            guardrail_receipt: None,
         };
         let json = serde_json::to_value(Request::ProviderStream(call.clone())).unwrap();
         assert_eq!(json["op"], "provider-stream");
         assert_eq!(json["body"], "e30=");
         assert!(json.get("query").is_none());
+        assert!(json.get("guardrail_receipt").is_none());
+
+        let mut with_receipt = call.clone();
+        with_receipt.guardrail_receipt = Some(b"receipt-bytes".to_vec());
+        let json_r = serde_json::to_value(Request::ProviderForward(with_receipt)).unwrap();
+        assert_eq!(json_r["guardrail_receipt"], "cmVjZWlwdC1ieXRlcw==");
+        let back_r: Request = serde_json::from_value(json_r).unwrap();
+        assert!(
+            matches!(back_r, Request::ProviderForward(c) if c.guardrail_receipt.as_deref() == Some(b"receipt-bytes".as_slice()))
+        );
+        let null_r: Request = serde_json::from_str(
+            r#"{"op":"service-forward","token":"kgm_x","row":"gh","method":"GET","path":"/user","guardrail_receipt":null}"#,
+        )
+        .unwrap();
+        assert!(matches!(null_r, Request::ServiceForward(c) if c.guardrail_receipt.is_none()));
+        let bad_b64: Result<Request, _> = serde_json::from_str(
+            r#"{"op":"service-forward","token":"kgm_x","row":"gh","method":"GET","path":"/user","guardrail_receipt":"!!!not-b64!!!"}"#,
+        );
+        assert!(bad_b64.is_err());
 
         let json = serde_json::to_value(Request::ServiceAuthorize(ServiceAuthorize {
             call,

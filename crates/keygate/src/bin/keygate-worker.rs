@@ -953,6 +953,7 @@ fn service_call(
         body: serde_json::to_vec(body)?,
         request_id: Some(request_id),
         last_event_id: None,
+        guardrail_receipt: None,
     })
 }
 
