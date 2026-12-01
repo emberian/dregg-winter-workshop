@@ -31,6 +31,7 @@ import Dsig.Ir.SecondPhase
 import Dsig.Piop.PiopZkVerifier
 import Dsig.Piop.PiopZkGroup
 import Dsig.Piop.PiopZkSound
+import Dsig.Piop.PiopZkSoundMain
 import Dsig.Piop.PiopSound
 import Dsig.Piop.PiopSoundTeeth
 import Dsig.Piop.PiopSoundRun
@@ -161,6 +162,7 @@ import Dsig.Emit.Aes128GcmTeethLinks
 import Dsig.Emit.Aes128GcmTeethGates
 import Dsig.Emit.Aes128GcmTeethGhBool
 import Dsig.Emit.P256EcdsaDescriptor
+import Dsig.Emit.P256.EcdsaLinked
 import Dsig.Emit.P256EcdsaSound
 import Dsig.Emit.P256EcdsaASound
 import Dsig.Emit.P256.EcdsaKeyTeeth
@@ -201,6 +203,7 @@ import Dsig.ConcreteSecurity.WhirShipped
 import Dsig.Spine.Batch
 import Dsig.ConcreteSecurity.Audit
 import Dsig.Spine.Wiring
+import Dsig.Spine.Circuit
 import Dsig.BinField.Poly
 import Dsig.BinField.Algebra
 import Dsig.BinField.Quot

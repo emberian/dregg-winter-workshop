@@ -29,11 +29,7 @@ impl KeccakCo {
         ROW_VARS + instances.trailing_zeros() as usize + 1
     }
 
-    fn claims(&self, layout: &Layout, proof: &GkrProof, t: &mut BinTranscript) -> Result<Vec<Claim>, GkrError> {
-        if !self.instances.is_power_of_two() || layout.segment(self.seg).vars != Self::vars(self.instances) {
-            return Err(GkrError::InstanceCount);
-        }
-        let boundary = dsig_keccak_gkr::verify(self.variant, self.instances, STATEMENT, proof, t)?;
+    fn lift_claims(&self, layout: &Layout, boundary: Vec<dsig_keccak_gkr::BoundaryClaim>) -> Result<Vec<Claim>, GkrError> {
         boundary
             .into_iter()
             .map(|c| {
@@ -48,6 +44,14 @@ impl KeccakCo {
             })
             .collect()
     }
+
+    fn claims(&self, layout: &Layout, proof: &GkrProof, t: &mut BinTranscript) -> Result<Vec<Claim>, GkrError> {
+        if !self.instances.is_power_of_two() || layout.segment(self.seg).vars != Self::vars(self.instances) {
+            return Err(GkrError::InstanceCount);
+        }
+        let boundary = dsig_keccak_gkr::verify(self.variant, self.instances, STATEMENT, proof, t)?;
+        self.lift_claims(layout, boundary)
+    }
 }
 
 impl CoProver for KeccakCo {
@@ -61,12 +65,14 @@ impl CoProver for KeccakCo {
         if !self.instances.is_power_of_two() || table.layout.segment(self.seg).vars != Self::vars(self.instances) {
             return Err(GkrError::InstanceCount);
         }
+        if self.variant == Variant::Keccak24Checkpointed {
+            return Err(GkrError::ProofShape);
+        }
         let words = table.segment(self.seg);
         let inputs: Vec<State> =
             (0..self.instances).map(|i| core::array::from_fn(|lane| words[i * WORDS_PER_STATE + lane])).collect();
-        let mut replay = t.clone();
-        let (_, proof) = dsig_keccak_gkr::prove(self.variant, STATEMENT, &inputs, t);
-        let claims = self.claims(table.layout, &proof, &mut replay)?;
+        let (boundary, proof) = dsig_keccak_gkr::prove(self.variant, STATEMENT, &inputs, t);
+        let claims = self.lift_claims(table.layout, boundary.claims)?;
         Ok((proof, claims))
     }
 }
