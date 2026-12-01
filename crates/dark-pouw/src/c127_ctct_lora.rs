@@ -2539,6 +2539,629 @@ pub fn crt_t(r0: &[i64], r1: &[i64]) -> Vec<i64> {
         })
         .collect()
 }
+// ---------------------------------------------------------------------------------------------------------------
+// Prime-power plaintext slots and leveled BGV over a chain: the arithmetic of the exact refresh.
+
+/// `a^{-1} mod m` for any odd modulus `m` and unit `a` (extended Euclid).
+pub fn inv_mod_any(a: u64, m: u64) -> u64 {
+    let (mut r0, mut r1) = (m as i128, (a % m) as i128);
+    let (mut s0, mut s1) = (0i128, 1i128);
+    while r1 != 0 {
+        let q = r0 / r1;
+        (r0, r1) = (r1, r0 - q * r1);
+        (s0, s1) = (s1, s0 - q * s1);
+    }
+    assert_eq!(r0, 1, "{a} is not a unit modulo {m}");
+    s0.rem_euclid(m as i128) as u64
+}
+
+/// Characteristic polynomial of an integer matrix modulo `m` (Faddeev-LeVerrier; needs `1..=18` invertible mod
+/// `m`). Coefficients low to high, monic.
+fn charpoly_mod(c: &[[i64; DEG_W]; DEG_W], m: u64) -> Vec<u64> {
+    let cm: Vec<Vec<u64>> = c.iter().map(|r| r.iter().map(|&v| v.rem_euclid(m as i64) as u64).collect()).collect();
+    let mut coef = vec![0u64; DEG_W + 1];
+    coef[DEG_W] = 1;
+    let mut mk = vec![vec![0u64; DEG_W]; DEG_W];
+    for k in 1..=DEG_W {
+        // M_k = C M_{k-1} + c_{n-k+1} I
+        let mut next = vec![vec![0u64; DEG_W]; DEG_W];
+        for i in 0..DEG_W {
+            for j in 0..DEG_W {
+                let mut acc = 0u64;
+                for l in 0..DEG_W {
+                    acc = (acc + mulmod(cm[i][l], mk[l][j], m)) % m;
+                }
+                next[i][j] = acc;
+            }
+            next[i][i] = (next[i][i] + coef[DEG_W - k + 1]) % m;
+        }
+        mk = next;
+        // c_{n-k} = -tr(C M_k) / k
+        let mut tr = 0u64;
+        for i in 0..DEG_W {
+            for l in 0..DEG_W {
+                tr = (tr + mulmod(cm[i][l], mk[l][i], m)) % m;
+            }
+        }
+        coef[DEG_W - k] = mulmod(m - tr % m, inv_mod_any(k as u64, m), m) % m;
+    }
+    coef
+}
+
+fn poly_eval_mod(f: &[u64], x: u64, m: u64) -> u64 {
+    f.iter().rev().fold(0u64, |acc, &c| (mulmod(acc, x, m) + c) % m)
+}
+
+/// One root modulo the prime `p` of `f` (which splits into distinct linear factors), by Cantor-Zassenhaus.
+fn some_root_mod_p(f: &[u64], p: u64) -> u64 {
+    fn trim(mut v: Vec<u64>) -> Vec<u64> {
+        while v.len() > 1 && *v.last().unwrap() == 0 {
+            v.pop();
+        }
+        v
+    }
+    fn monic(v: Vec<u64>, p: u64) -> Vec<u64> {
+        let inv = invmod(*v.last().unwrap(), p);
+        v.iter().map(|&c| mulmod(c, inv, p)).collect()
+    }
+    fn divrem(a: &[u64], b: &[u64], p: u64) -> (Vec<u64>, Vec<u64>) {
+        let (mut r, db) = (a.to_vec(), b.len() - 1);
+        if r.len() <= db {
+            return (vec![0], trim(r));
+        }
+        let mut q = vec![0u64; r.len() - db];
+        let inv = invmod(b[db], p);
+        for top in (db..r.len()).rev() {
+            let c = mulmod(r[top], inv, p);
+            q[top - db] = c;
+            for i in 0..=db {
+                r[top - db + i] = (r[top - db + i] + p - mulmod(c, b[i], p)) % p;
+            }
+        }
+        r.truncate(db.max(1));
+        (trim(q), trim(r))
+    }
+    fn mulm(a: &[u64], b: &[u64], g: &[u64], p: u64) -> Vec<u64> {
+        let mut r = vec![0u64; a.len() + b.len() - 1];
+        for (i, &x) in a.iter().enumerate() {
+            for (j, &y) in b.iter().enumerate() {
+                r[i + j] = (r[i + j] + mulmod(x, y, p)) % p;
+            }
+        }
+        divrem(&r, g, p).1
+    }
+    fn gcd(a: &[u64], b: &[u64], p: u64) -> Vec<u64> {
+        let (mut a, mut b) = (trim(a.to_vec()), trim(b.to_vec()));
+        while !(b.len() == 1 && b[0] == 0) {
+            let r = divrem(&a, &b, p).1;
+            (a, b) = (b, r);
+        }
+        monic(a, p)
+    }
+    let mut g = monic(trim(f.to_vec()), p);
+    let mut shift = 1u64;
+    while g.len() > 2 {
+        let (mut acc, mut base, mut e) = (vec![1u64], divrem(&[shift % p, 1], &g, p).1, (p - 1) / 2);
+        while e > 0 {
+            if e & 1 == 1 {
+                acc = mulm(&acc, &base, &g, p);
+            }
+            base = mulm(&base, &base, &g, p);
+            e >>= 1;
+        }
+        acc[0] = (acc[0] + p - 1) % p;
+        let d = gcd(&g, &acc, p);
+        if d.len() > 1 && d.len() < g.len() {
+            let q = monic(divrem(&g, &d, p).0, p);
+            g = if d.len() <= q.len() { d } else { q };
+        }
+        shift += 1;
+        assert!(shift < 1000, "root finding did not converge");
+    }
+    (p - mulmod(g[0], invmod(g[1], p), p)) % p
+}
+
+/// `W`-slot matrices modulo `t = p^e` for a prime `p` that splits completely in `O_W` (`p mod 127` in `<2>`):
+/// `fwd[l][w] = phi_l(eta_w) = v_{(l + w) mod 18}`, where `v_k = phi(eta_k)` for one ring homomorphism
+/// `phi: O_W -> Z / p^e` and `phi_l = phi o sigma^l`. `v` is the eigenvector of multiplication by `eta_0` (in the
+/// normal basis, from [`normal_basis_mul_table`]) for a root of its characteristic polynomial, lifted to `p^e`
+/// by Newton's method, normalized by `sum_k v_k = phi(-1) = -1`.
+pub fn w_slot_matrices_prime_power(p: u64, e: u32) -> ([[u64; DEG_W]; DEG_W], [[u64; DEG_W]; DEG_W]) {
+    let t = p.checked_pow(e).expect("p^e overflows u64");
+    assert!(is_prime_u64(p) && p > DEG_W as u64 && [1u64, 2, 4, 8, 16, 32, 64].contains(&(p % 127)), "p must split in O_W");
+    let table = normal_basis_mul_table();
+    let c0: [[i64; DEG_W]; DEG_W] = std::array::from_fn(|b| table[0][b]);
+    let chi_t = charpoly_mod(&c0, t);
+    let chi_p: Vec<u64> = chi_t.iter().map(|&c| c % p).collect();
+    let mut r = some_root_mod_p(&chi_p, p);
+    let dchi: Vec<u64> = (1..chi_t.len()).map(|i| mulmod(chi_t[i], i as u64 % t, t)).collect();
+    for _ in 0..e.max(1) {
+        let fr = poly_eval_mod(&chi_t, r, t);
+        let dr = poly_eval_mod(&dchi, r, t);
+        r = (r + t - mulmod(fr, inv_mod_any(dr, t), t)) % t;
+    }
+    assert_eq!(poly_eval_mod(&chi_t, r, t), 0);
+    // Solve (C0 - r I) v = 0, sum v = -1 modulo t with unit pivots.
+    let mut rows: Vec<Vec<u64>> = (0..DEG_W)
+        .map(|b| {
+            let mut row: Vec<u64> = (0..DEG_W).map(|k| c0[b][k].rem_euclid(t as i64) as u64).collect();
+            row[b] = (row[b] + t - r) % t;
+            row.push(0);
+            row
+        })
+        .collect();
+    let mut ones = vec![1u64; DEG_W];
+    ones.push(t - 1);
+    rows.push(ones);
+    let mut piv_row = 0;
+    for col in 0..DEG_W {
+        let pr = (piv_row..rows.len()).find(|&i| rows[i][col] % p != 0).expect("rank deficient modulo p");
+        rows.swap(piv_row, pr);
+        let inv = inv_mod_any(rows[piv_row][col], t);
+        for k in 0..=DEG_W {
+            rows[piv_row][k] = mulmod(rows[piv_row][k], inv, t);
+        }
+        for i in 0..rows.len() {
+            if i != piv_row && rows[i][col] != 0 {
+                let f = rows[i][col];
+                for k in 0..=DEG_W {
+                    rows[i][k] = (rows[i][k] + t - mulmod(f, rows[piv_row][k], t)) % t;
+                }
+            }
+        }
+        piv_row += 1;
+    }
+    assert!(rows[DEG_W].iter().all(|&v| v == 0), "inconsistent eigen-system");
+    let v: Vec<u64> = (0..DEG_W).map(|k| rows[k][DEG_W]).collect();
+    for a in 0..DEG_W {
+        for b in 0..DEG_W {
+            let rhs = (0..DEG_W).fold(0u64, |acc, k| (acc + mulmod(table[a][b][k].rem_euclid(t as i64) as u64, v[k], t)) % t);
+            assert_eq!(mulmod(v[a], v[b], t), rhs, "phi is not a ring homomorphism");
+        }
+    }
+    let fwd: [[u64; DEG_W]; DEG_W] = std::array::from_fn(|l| std::array::from_fn(|w| v[(l + w) % DEG_W]));
+    (fwd, invert_mod_any(&fwd, p, t))
+}
+
+/// Inverse of an 18 x 18 matrix modulo `t = p^k` (unit pivots).
+fn invert_mod_any(m: &[[u64; DEG_W]; DEG_W], p: u64, t: u64) -> [[u64; DEG_W]; DEG_W] {
+    let mut a = *m;
+    let mut inv = [[0u64; DEG_W]; DEG_W];
+    for (i, row) in inv.iter_mut().enumerate() {
+        row[i] = 1;
+    }
+    for col in 0..DEG_W {
+        let piv = (col..DEG_W).find(|&r| a[r][col] % p != 0).expect("matrix not invertible modulo p");
+        a.swap(piv, col);
+        inv.swap(piv, col);
+        let pinv = inv_mod_any(a[col][col], t);
+        for k in 0..DEG_W {
+            a[col][k] = mulmod(a[col][k], pinv, t);
+            inv[col][k] = mulmod(inv[col][k], pinv, t);
+        }
+        for r in 0..DEG_W {
+            if r != col && a[r][col] != 0 {
+                let f = a[r][col];
+                for k in 0..DEG_W {
+                    a[r][k] = (a[r][k] + t - mulmod(f, a[col][k], t)) % t;
+                    inv[r][k] = (inv[r][k] + t - mulmod(f, inv[col][k], t)) % t;
+                }
+            }
+        }
+    }
+    inv
+}
+
+/// A leveled BGV ciphertext of one `R` element: `(b, a)` in the evaluation domain over the data primes
+/// `0..level`, plaintext modulus `t`, decrypting to `scale * mu (mod t)` for the message `mu`. `bound` is `log2` of
+/// a worst-case bound on the centered integer `b + a s` (message plus noise), tracked through every operation.
+#[derive(Clone)]
+pub struct LevelCt {
+    pub b: Vec<Vec<u64>>,
+    pub a: Vec<Vec<u64>>,
+    pub t: u64,
+    pub scale: u64,
+    pub bound: f64,
+}
+
+impl LevelCt {
+    pub fn level(&self) -> usize {
+        self.b.len()
+    }
+}
+
+/// Evaluation keys of the leveled path for one secret: relinearization (`s^2`) and automorphism keys
+/// `(X -> X^h, W -> sigma^rot(W))`, all with noise multiple `t_key` and digit structure `layout`.
+pub struct LevelKeys {
+    pub sk: SecretKey,
+    pub t_key: u64,
+    pub layout: KsLayout,
+    pub relin: KsKey,
+    pub autos: std::collections::BTreeMap<(usize, usize), KsKey>,
+}
+
+fn log2_add(a: f64, b: f64) -> f64 {
+    let (hi, lo) = if a > b { (a, b) } else { (b, a) };
+    if lo == f64::NEG_INFINITY { hi } else { hi + (1.0 + (lo - hi).exp2()).log2() }
+}
+
+impl LevelKeys {
+    pub fn gen(ring: &C127Ring, sk: SecretKey, t_key: u64, layout: KsLayout, autos: &[(usize, usize)], seeds: &SeedSource) -> Self {
+        let s2: Vec<Vec<u64>> = (0..ring.pr.len())
+            .map(|j| sk.s_eval[j].iter().map(|&v| ring.pr[j].mul(v, v)).collect())
+            .collect();
+        let relin = KsKey::gen_layout(ring, &sk, t_key, &s2, KeyShape::R, layout.clone(), seeds, b"level/relin");
+        let autos = autos
+            .iter()
+            .map(|&(h, rot)| {
+                let tgt = sk.automorphism(ring, h, rot);
+                let label = format!("level/auto/{h}/{rot}");
+                ((h, rot), KsKey::gen_layout(ring, &sk, t_key, &tgt, KeyShape::R, layout.clone(), seeds, label.as_bytes()))
+            })
+            .collect();
+        Self { sk, t_key, layout, relin, autos }
+    }
+
+    pub fn bytes(&self, ring: &C127Ring) -> usize {
+        self.relin.bytes(ring) + self.autos.values().map(|k| k.bytes(ring)).sum::<usize>()
+    }
+}
+
+impl C127Ring {
+    /// `n gamma_W`: `|x y|_inf <= n gamma_W |x|_inf |y|_inf` in the basis `X^x eta_w`.
+    pub fn mul_factor(&self) -> f64 {
+        self.n as f64 * self.gamma_w as f64
+    }
+
+    /// Worst-case `|delta_0 + delta_1 s|_inf` of a rounding with `|delta_i|_inf <= t c / 2`, for `|s|_inf <= 1`.
+    fn round_bound(&self, t: u64, c: f64) -> f64 {
+        (t as f64 * c / 2.0 * (1.0 + self.mul_factor())).log2()
+    }
+
+    /// `log2` of the worst-case noise one key switch with `key` adds at level `lvl` for plaintext modulus `t`:
+    /// the digits times the key noise divided by `P`, plus the `ModDown` rounding.
+    pub fn ks_bound(&self, key: &KsKey, lvl: usize, t: u64, t_key: u64) -> f64 {
+        let lp: f64 = key.layout.specials.iter().map(|&j| (self.pr[j].p as f64).log2()).sum();
+        let mut acc = f64::NEG_INFINITY;
+        for (s, e) in key.layout.at(lvl) {
+            let lgroup: f64 = (s..e).map(|j| (self.pr[j].p as f64).log2()).sum();
+            let digit = lgroup + ((e - s) as f64 / 2.0).log2();
+            acc = log2_add(acc, digit + (t_key as f64).log2() + self.mul_factor().log2() - lp);
+        }
+        log2_add(acc, self.round_bound(t, key.layout.specials.len() as f64))
+    }
+
+    /// Plaintext coefficients (centered or canonical residues modulo `t`, layout `[w n + x]`) in the evaluation
+    /// domain modulo each of the ring primes `primes`.
+    pub fn encode_plain(&self, coeffs: &[u64], t: u64, primes: &[usize]) -> Vec<Vec<u64>> {
+        assert_eq!(coeffs.len(), self.rlen());
+        primes
+            .iter()
+            .map(|&j| {
+                let pr = &self.pr[j];
+                let mut v: Vec<u64> = coeffs.iter().map(|&c| pr.from_i128(center_mod(c, t))).collect();
+                self.fwd_r(j, &mut v);
+                v
+            })
+            .collect()
+    }
+
+    /// Encrypts the plaintext `coeffs` (residues modulo `t`, layout `[w n + x]`) at level `lvl` with scale 1.
+    pub fn level_encrypt(&self, sk: &SecretKey, coeffs: &[u64], t: u64, lvl: usize, seeds: &SeedSource) -> LevelCt {
+        let rl = self.rlen();
+        assert!(coeffs.len() == rl && lvl >= 1 && lvl <= self.l);
+        let (seed_a, seed_e) = (seeds.draw(b"c127level/seed_a"), seeds.draw(b"c127level/seed_e"));
+        let mut e = vec![0i64; rl];
+        cbd1(&mut stream(ds::NOISE, &seed_e, b"c127level_e", &[]), &mut e);
+        let m: Vec<i128> = coeffs.iter().zip(&e).map(|(&c, &ev)| center_mod(c, t) + t as i128 * ev as i128).collect();
+        let a = RVecCt::expand_a_level(self, &seed_a, 1, lvl);
+        let b = (0..lvl)
+            .map(|j| {
+                let pr = &self.pr[j];
+                let mut c: Vec<u64> = m.iter().map(|&v| pr.from_i128(v)).collect();
+                self.fwd_r(j, &mut c);
+                c.iter().zip(&a[j]).zip(&sk.s_eval[j]).map(|((&cv, &av), &sv)| pr.sub(cv, pr.mul(av, sv))).collect()
+            })
+            .collect();
+        LevelCt { b, a, t, scale: 1, bound: (1.5 * t as f64).log2() }
+    }
+
+    /// Exact decryption: the message `mu = scale^{-1} (b + a s) mod t` (canonical residues, layout `[w n + x]`)
+    /// and `log2 max |b + a s|` over the coefficients, the integer reconstructed from all `level` residues by
+    /// Garner's mixed-radix CRT and centered modulo `q_0 ... q_{level-1}`.
+    pub fn level_decrypt(&self, sk: &SecretKey, ct: &LevelCt) -> (Vec<u64>, f64) {
+        let (lvl, rl, t) = (ct.level(), self.rlen(), ct.t);
+        let res: Vec<Vec<u64>> = (0..lvl)
+            .map(|j| {
+                let pr = &self.pr[j];
+                let mut m: Vec<u64> = (0..rl).map(|i| pr.add(ct.b[j][i], pr.mul(ct.a[j][i], sk.s_eval[j][i]))).collect();
+                self.inv_r(j, &mut m);
+                m.iter().map(|&v| pr.ctx().from_mont(v)).collect()
+            })
+            .collect();
+        let q: Vec<u64> = self.pr[..lvl].iter().map(|p| p.p).collect();
+        // `prefix[j][i] = q_0 ... q_{i-1} mod q_j` and `mod t`.
+        let prefix = |m: u64| -> Vec<u64> {
+            let mut v = vec![1u64 % m; lvl + 1];
+            for i in 0..lvl {
+                v[i + 1] = mulmod(v[i], q[i] % m, m);
+            }
+            v
+        };
+        let pre_q: Vec<Vec<u64>> = q.iter().map(|&m| prefix(m)).collect();
+        let pre_t = prefix(t);
+        let inv_pre: Vec<u64> = (0..lvl).map(|j| invmod(pre_q[j][j], q[j])).collect();
+        let garner = |r: &dyn Fn(usize) -> u64| -> Vec<u64> {
+            let mut v = vec![0u64; lvl];
+            for j in 0..lvl {
+                let mut acc = 0u64;
+                for i in 0..j {
+                    acc = (acc + mulmod(v[i] % q[j], pre_q[j][i], q[j])) % q[j];
+                }
+                v[j] = mulmod((r(j) + q[j] - acc) % q[j], inv_pre[j], q[j]);
+            }
+            v
+        };
+        // `(Q - 1) / 2 = -2^{-1} mod q_j`.
+        let half = garner(&|j| q[j] - invmod(2, q[j]));
+        let magnitude = |v: &[u64]| -> f64 {
+            match (0..lvl).rev().find(|&i| v[i] != 0) {
+                None => f64::NEG_INFINITY,
+                Some(top) => {
+                    let lower = if top > 0 { v[top - 1] as f64 / q[top - 1] as f64 } else { 0.0 };
+                    (v[top] as f64 + lower).log2() + q[..top].iter().map(|&x| (x as f64).log2()).sum::<f64>()
+                }
+            }
+        };
+        let sinv = inv_mod_any(ct.scale % t, t);
+        let out = par_map_index(rl, |i| {
+            let v = garner(&|j| res[j][i]);
+            let above = (0..lvl).rev().find(|&k| v[k] != half[k]).is_some_and(|k| v[k] > half[k]);
+            let (xt, mag) = if above {
+                let neg = garner(&|j| (q[j] - res[j][i]) % q[j]);
+                let nt = (0..lvl).fold(0u64, |acc, k| (acc + mulmod(neg[k] % t, pre_t[k], t)) % t);
+                ((t - nt) % t, magnitude(&neg))
+            } else {
+                ((0..lvl).fold(0u64, |acc, k| (acc + mulmod(v[k] % t, pre_t[k], t)) % t), magnitude(&v))
+            };
+            (mulmod(xt, sinv, t), mag)
+        });
+        let mx = out.iter().map(|o| o.1).fold(f64::NEG_INFINITY, f64::max);
+        (out.into_iter().map(|o| o.0).collect(), mx)
+    }
+
+    fn level_check(&self, ct: &LevelCt) {
+        assert!(ct.bound < self.log2_q(ct.level()) - 1.0, "noise bound 2^{:.1} exceeds Q / 2 at level {}", ct.bound, ct.level());
+    }
+
+    /// `x += y` (same level, plaintext modulus and scale).
+    pub fn level_add(&self, x: &mut LevelCt, y: &LevelCt) {
+        assert!(x.level() == y.level() && x.t == y.t && x.scale == y.scale, "operands differ in level, modulus or scale");
+        let mut d = [std::mem::take(&mut x.b), std::mem::take(&mut x.a)];
+        add_parts(self, &mut d, &[y.b.clone(), y.a.clone()]);
+        [x.b, x.a] = d;
+        x.bound = log2_add(x.bound, y.bound);
+    }
+
+    /// `mu -> c mu` for a constant `c` modulo `t` (applied to the ciphertext as its centered representative).
+    pub fn level_mul_const(&self, x: &mut LevelCt, c: u64) {
+        let cc = center_mod(c, x.t);
+        for (j, (bj, aj)) in x.b.iter_mut().zip(x.a.iter_mut()).enumerate() {
+            let pr = &self.pr[j];
+            let k = pr.from_i128(cc);
+            for v in bj.iter_mut().chain(aj.iter_mut()) {
+                *v = pr.mul(*v, k);
+            }
+        }
+        x.bound += (cc.unsigned_abs().max(1) as f64).log2();
+    }
+
+    /// `mu -> mu + c` for a constant `c` modulo `t` (the constant ring element `c`).
+    pub fn level_add_const(&self, x: &mut LevelCt, c: u64) {
+        let v = center_mod(mulmod(c % x.t, x.scale % x.t, x.t), x.t);
+        for (j, bj) in x.b.iter_mut().enumerate() {
+            let pr = &self.pr[j];
+            let k = pr.from_i128(v);
+            for e in bj.iter_mut() {
+                *e = pr.add(*e, k);
+            }
+        }
+        x.bound = log2_add(x.bound, (v.unsigned_abs().max(1) as f64).log2());
+    }
+
+    /// `mu -> pt mu` for a plaintext given by its coefficients (residues modulo `t`).
+    pub fn level_mul_plain(&self, x: &mut LevelCt, coeffs: &[u64]) {
+        let pt = self.encode_plain(coeffs, x.t, &(0..x.level()).collect::<Vec<_>>());
+        for (j, (bj, aj)) in x.b.iter_mut().zip(x.a.iter_mut()).enumerate() {
+            let pr = &self.pr[j];
+            for ((bv, av), &pv) in bj.iter_mut().zip(aj.iter_mut()).zip(&pt[j]) {
+                *bv = pr.mul(*bv, pv);
+                *av = pr.mul(*av, pv);
+            }
+        }
+        x.bound += plain_log2_inf(coeffs, x.t) + self.mul_factor().log2();
+    }
+
+    /// BGV modulus switch dropping the last data prime `q`: `c' = (c - delta) / q`, `delta = t [c t^{-1}]_q`
+    /// (the same `ModDown` as key switching, with `q` as `P`). The plaintext becomes `q^{-1} mu`, recorded in
+    /// `scale`.
+    pub fn level_mod_switch(&self, x: &mut LevelCt) {
+        let lvl = x.level();
+        assert!(lvl >= 2, "no prime left to drop");
+        let q = self.pr[lvl - 1].p;
+        let sh = Shape::RVec(1);
+        x.b = self.mod_down(std::mem::take(&mut x.b), sh, x.t, &[lvl - 1]);
+        x.a = self.mod_down(std::mem::take(&mut x.a), sh, x.t, &[lvl - 1]);
+        x.scale = mulmod(x.scale % x.t, inv_mod_any(q % x.t, x.t), x.t);
+        x.bound = log2_add(x.bound - (q as f64).log2(), self.round_bound(x.t, 1.0));
+    }
+
+    /// Drops primes while that lowers the bound by more than one bit, stopping at `min_level`.
+    pub fn level_reduce(&self, x: &mut LevelCt, min_level: usize) {
+        while x.level() > min_level.max(1) {
+            let q = (self.pr[x.level() - 1].p as f64).log2();
+            if log2_add(x.bound - q, self.round_bound(x.t, 1.0)) > x.bound - 1.0 {
+                break;
+            }
+            self.level_mod_switch(x);
+        }
+    }
+
+    /// Switches `x` down to level `lvl`.
+    pub fn level_to(&self, x: &mut LevelCt, lvl: usize) {
+        assert!(x.level() >= lvl, "cannot raise a level");
+        while x.level() > lvl {
+            self.level_mod_switch(x);
+        }
+    }
+
+    /// `(b + v_0, v_1)` with `v_0 + v_1 s = c s' + noise`, `key` switching `s'` to `s`.
+    fn level_switch_part(&self, c: &[Vec<u64>], key: &KsKey, t: u64) -> QpPair {
+        let sh = Shape::RVec(1);
+        let lvl = c.len();
+        let digits = self.mod_up(c, sh, &key.layout);
+        let mut u = self.zero_qp(sh, lvl, key.layout.specials.len());
+        self.ks_acc_rkey(&digits, sh, (1, 0), |_| Some(key), &mut u);
+        let [u0, u1] = u;
+        [self.mod_down(u0, sh, t, &key.layout.specials), self.mod_down(u1, sh, t, &key.layout.specials)]
+    }
+
+    /// Key switch of the whole ciphertext with `key` (from the key's source secret to its target secret).
+    pub fn level_key_switch(&self, x: &LevelCt, key: &KsKey, t_key: u64) -> LevelCt {
+        assert_eq!(t_key % x.t, 0, "key noise must be a multiple of the plaintext modulus");
+        let v = self.level_switch_part(&x.a, key, x.t);
+        let mut d = [x.b.clone(), vec![vec![0u64; self.rlen()]; x.level()]];
+        add_parts(self, &mut d, &v);
+        let [b, a] = d;
+        LevelCt { b, a, t: x.t, scale: x.scale, bound: log2_add(x.bound, self.ks_bound(key, x.level(), x.t, t_key)) }
+    }
+
+    /// `x y` with relinearization by the `s^2` key; operands are first brought to a common level.
+    pub fn level_mul(&self, x: &LevelCt, y: &LevelCt, keys: &LevelKeys) -> LevelCt {
+        assert_eq!(x.t, y.t);
+        let (mut x, mut y) = (x.clone(), y.clone());
+        let lvl = x.level().min(y.level());
+        self.level_to(&mut x, lvl);
+        self.level_to(&mut y, lvl);
+        let rl = self.rlen();
+        let mut d0 = vec![vec![0u64; rl]; lvl];
+        let mut d1 = vec![vec![0u64; rl]; lvl];
+        let mut d2 = vec![vec![0u64; rl]; lvl];
+        for j in 0..lvl {
+            let pr = &self.pr[j];
+            for i in 0..rl {
+                let (b1, a1, b2, a2) = (x.b[j][i], x.a[j][i], y.b[j][i], y.a[j][i]);
+                d0[j][i] = pr.mul(b1, b2);
+                d1[j][i] = pr.add(pr.mul(b1, a2), pr.mul(a1, b2));
+                d2[j][i] = pr.mul(a1, a2);
+            }
+        }
+        assert_eq!(keys.t_key % x.t, 0);
+        let v = self.level_switch_part(&d2, &keys.relin, x.t);
+        let mut d = [d0, d1];
+        add_parts(self, &mut d, &v);
+        let [b, a] = d;
+        let prod = x.bound + y.bound + self.mul_factor().log2();
+        let out = LevelCt {
+            b,
+            a,
+            t: x.t,
+            scale: mulmod(x.scale % x.t, y.scale % x.t, x.t),
+            bound: log2_add(prod, self.ks_bound(&keys.relin, lvl, x.t, keys.t_key)),
+        };
+        self.level_check(&out);
+        out
+    }
+
+    /// The automorphism `(X -> X^h, W -> sigma^rot(W))` of the message, switched back to `s`.
+    pub fn level_auto(&self, x: &LevelCt, (h, rot): (usize, usize), keys: &LevelKeys) -> LevelCt {
+        if (h % (2 * self.n), rot % DEG_W) == (1, 0) {
+            return x.clone();
+        }
+        let key = keys.autos.get(&(h, rot)).unwrap_or_else(|| panic!("no key for the automorphism ({h}, {rot})"));
+        let perm = |v: &[Vec<u64>]| -> Vec<Vec<u64>> { v.iter().enumerate().map(|(j, e)| self.automorphism_eval(j, e, h, rot)).collect() };
+        let y = LevelCt { b: perm(&x.b), a: perm(&x.a), t: x.t, scale: x.scale, bound: x.bound };
+        self.level_key_switch(&y, key, keys.t_key)
+    }
+
+    /// `sum_i pt_i tau_i(x)` for automorphisms `tau_i = (h_i, rot_i)` and plaintexts `pt_i` (coefficients modulo
+    /// `t`), hoisted: one `ModUp` of `a`, one key inner product per non-identity term, each multiplied by its
+    /// plaintext over `Q P`, and one `ModDown` for the sum, so every term's key-switch noise is scaled by its
+    /// plaintext before a single rounding.
+    pub fn level_linear(&self, x: &LevelCt, terms: &[((usize, usize), Vec<u64>)], keys: &LevelKeys) -> LevelCt {
+        let (lvl, sh, rl, t) = (x.level(), Shape::RVec(1), self.rlen(), x.t);
+        assert_eq!(keys.t_key % t, 0);
+        let lay = &keys.layout;
+        let qp = lay.qp(lvl);
+        let k = lay.specials.len();
+        let ident = |a: (usize, usize)| (a.0 % (2 * self.n), a.1 % DEG_W) == (1, 0);
+        let digits = terms.iter().any(|(a, _)| !ident(*a)).then(|| self.mod_up(&x.a, sh, lay));
+        let mut u = self.zero_qp(sh, lvl, k);
+        let mut bound = f64::NEG_INFINITY;
+        let lp: Vec<u64> = qp.iter().map(|&j| lay.specials.iter().fold(1u64, |acc, &s| mulmod(acc, self.pr[s].p % self.pr[j].p, self.pr[j].p))).collect();
+        for ((h, rot), coeffs) in terms {
+            let (h, rot) = (*h, *rot);
+            let pt = self.encode_plain(coeffs, t, &qp);
+            let ptb = plain_log2_inf(coeffs, t) + self.mul_factor().log2();
+            // b part: pt tau(b) P over the data primes; a part for the identity: pt a P.
+            for j in 0..lvl {
+                let pr = &self.pr[j];
+                let pm = pr.ctx().to_mont(lp[j]);
+                let tb = self.automorphism_eval(j, &x.b[j], h, rot);
+                for (o, (&bv, &pv)) in u[0][j].iter_mut().zip(tb.iter().zip(&pt[j])) {
+                    *o = pr.add(*o, pr.mul(pr.mul(bv, pv), pm));
+                }
+                if ident((h, rot)) {
+                    for (o, (&av, &pv)) in u[1][j].iter_mut().zip(x.a[j].iter().zip(&pt[j])) {
+                        *o = pr.add(*o, pr.mul(pr.mul(av, pv), pm));
+                    }
+                }
+            }
+            if ident((h, rot)) {
+                bound = log2_add(bound, ptb + x.bound);
+                continue;
+            }
+            let key = keys.autos.get(&(h, rot)).unwrap_or_else(|| panic!("no key for the automorphism ({h}, {rot})"));
+            let mut tmp = self.zero_qp(sh, lvl, k);
+            self.ks_acc_rkey(digits.as_ref().unwrap(), sh, (h, rot), |_| Some(key), &mut tmp);
+            for (uc, tc) in u.iter_mut().zip(&tmp) {
+                for (pos, &j) in qp.iter().enumerate() {
+                    let pr = &self.pr[j];
+                    for ((o, &tv), &pv) in uc[pos].iter_mut().zip(&tc[pos]).zip(&pt[pos]) {
+                        *o = pr.add(*o, pr.mul(tv, pv));
+                    }
+                }
+            }
+            // Key noise before the shared rounding: the digit term of `ks_bound` without its own rounding.
+            let lpk: f64 = key.layout.specials.iter().map(|&j| (self.pr[j].p as f64).log2()).sum();
+            let mut dig = f64::NEG_INFINITY;
+            for (s, e) in key.layout.at(lvl) {
+                let lg: f64 = (s..e).map(|j| (self.pr[j].p as f64).log2()).sum::<f64>() + ((e - s) as f64 / 2.0).log2();
+                dig = log2_add(dig, lg + (keys.t_key as f64).log2() + self.mul_factor().log2() - lpk);
+            }
+            bound = log2_add(bound, ptb + log2_add(x.bound, dig));
+        }
+        let [u0, u1] = u;
+        let b = self.mod_down(u0, sh, t, &lay.specials);
+        let a = self.mod_down(u1, sh, t, &lay.specials);
+        let _ = rl;
+        let out = LevelCt { b, a, t, scale: x.scale, bound: log2_add(bound, self.round_bound(t, k as f64)) };
+        self.level_check(&out);
+        out
+    }
+}
+
+/// Centered representative of `c mod t` as an `i128`.
+pub fn center_mod(c: u64, t: u64) -> i128 {
+    let r = c % t;
+    if r > t / 2 { r as i128 - t as i128 } else { r as i128 }
+}
+
+/// `log2` of the largest centered coefficient (at least 1).
+pub fn plain_log2_inf(coeffs: &[u64], t: u64) -> f64 {
+    (coeffs.iter().map(|&c| center_mod(c, t).unsigned_abs()).max().unwrap_or(1).max(1) as f64).log2()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3419,4 +4042,211 @@ mod tests {
         }
     }
 
+    // ---- leveled BGV over a runtime chain (grouped digits, two special primes, plaintext modulus p^3) ----
+
+    /// Test-sized parameters of the leveled path: `n = 16`, eight 54-bit data primes, two special primes, digits
+    /// of two primes, plaintext prime `p = 2161` (`= 2 mod 127`, `= 1 mod 16`).
+    const LV_P: u64 = 2161;
+
+    fn lv_ring(n: usize, data: usize) -> C127Ring {
+        let d = Chain::primes_below(n, 54, data, &[]);
+        let sp = Chain::primes_below(n, 55, 2, &d);
+        C127Ring::with_chain(n, &Chain { data: d, special: sp, out: None })
+    }
+
+    fn lv_keys(ring: &C127Ring, t_key: u64, autos: &[(usize, usize)]) -> LevelKeys {
+        let seeds = SeedSource::FixedForBenchmark(b"c127-level-test");
+        let sk = SecretKey::keygen(ring, &seeds);
+        LevelKeys::gen(ring, sk, t_key, KsLayout::grouped(ring.l, 2, ring.specials.clone()), autos, &seeds)
+    }
+
+    fn lv_rand(seed: &mut u64, len: usize, t: u64) -> Vec<u64> {
+        (0..len)
+            .map(|_| {
+                *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (*seed >> 11) % t
+            })
+            .collect()
+    }
+
+    /// Plaintext product in `Z_t[X, W] / (X^n + 1, O_W)` from the definition (normal-basis table, negacyclic `X`).
+    fn lv_ring_mul(a: &[u64], b: &[u64], n: usize, t: u64) -> Vec<u64> {
+        let table = normal_basis_mul_table();
+        let mut c = vec![0u64; DEG_W * n];
+        for w1 in 0..DEG_W {
+            for x1 in 0..n {
+                let av = a[w1 * n + x1];
+                if av == 0 {
+                    continue;
+                }
+                for w2 in 0..DEG_W {
+                    for x2 in 0..n {
+                        let prod = mulmod(av, b[w2 * n + x2], t);
+                        let (x, neg) = if x1 + x2 >= n { (x1 + x2 - n, true) } else { (x1 + x2, false) };
+                        for k in 0..DEG_W {
+                            let coef = table[w1][w2][k].rem_euclid(t as i64) as u64;
+                            let v = mulmod(prod, coef, t);
+                            let i = k * n + x;
+                            c[i] = if neg { (c[i] + t - v) % t } else { (c[i] + v) % t };
+                        }
+                    }
+                }
+            }
+        }
+        c
+    }
+
+    /// `(X -> X^h, eta_w -> eta_{w + rot})` on plaintext coefficients.
+    fn lv_ring_auto(a: &[u64], n: usize, t: u64, h: usize, rot: usize) -> Vec<u64> {
+        let mut c = vec![0u64; DEG_W * n];
+        for w in 0..DEG_W {
+            for x in 0..n {
+                let e = (h * x) % (2 * n);
+                let (xx, neg) = if e >= n { (e - n, true) } else { (e, false) };
+                let v = a[w * n + x];
+                c[((w + rot) % DEG_W) * n + xx] = if neg { (t - v) % t } else { v };
+            }
+        }
+        c
+    }
+
+    #[test]
+    fn prime_power_w_slots_are_homomorphisms_and_agree_with_the_deployed_matrix() {
+        // `t = 1 mod 127`: the eigenvector construction must give the deployed matrix up to the choice of
+        // which embedding is slot 0 (a cyclic shift of the Hankel generator).
+        let t = T_PRIMES[0];
+        let (fwd, inv) = w_slot_matrices_prime_power(t, 1);
+        let (dep, _) = slot_matrices(t);
+        let shift = (0..DEG_W).find(|&s| (0..DEG_W).all(|k| fwd[0][k] == dep[0][(k + s) % DEG_W])).expect("not a shift of the deployed matrix");
+        assert!(shift < DEG_W);
+        for (p, e) in [(LV_P, 3u32), (1_032_193, 2), (1_032_193, 3)] {
+            let tt = p.pow(e);
+            let (f, i) = w_slot_matrices_prime_power(p, e);
+            for r in 0..DEG_W {
+                for c in 0..DEG_W {
+                    let v = (0..DEG_W).fold(0u64, |acc, k| (acc + mulmod(f[r][k], i[k][c], tt)) % tt);
+                    assert_eq!(v, (r == c) as u64, "fwd inv != I modulo {p}^{e}");
+                }
+            }
+        }
+        let _ = inv;
+    }
+
+    #[test]
+    fn level_encrypt_decrypt_and_mod_switch_keep_the_plaintext_exact() {
+        let ring = lv_ring(16, 8);
+        let t = LV_P.pow(3);
+        let keys = lv_keys(&ring, t, &[]);
+        let mut seed = 7u64;
+        let m = lv_rand(&mut seed, ring.rlen(), t);
+        let mut ct = ring.level_encrypt(&keys.sk, &m, t, ring.l, &SeedSource::FixedForBenchmark(b"enc"));
+        let (got, noise) = ring.level_decrypt(&keys.sk, &ct);
+        assert_eq!(got, m);
+        assert!(noise <= ct.bound + 1e-9);
+        while ct.level() > 2 {
+            ring.level_mod_switch(&mut ct);
+            let (got, noise) = ring.level_decrypt(&keys.sk, &ct);
+            assert_eq!(got, m, "plaintext changed at level {}", ct.level());
+            assert!(noise <= ct.bound + 1e-9, "noise 2^{noise:.1} above the tracked bound 2^{:.1}", ct.bound);
+        }
+    }
+
+    #[test]
+    fn mod_switch_without_the_t_multiple_corrupts_the_plaintext() {
+        let ring = lv_ring(16, 4);
+        let t = LV_P.pow(3);
+        let keys = lv_keys(&ring, t, &[]);
+        let m = lv_rand(&mut 9u64, ring.rlen(), t);
+        let mut ct = ring.level_encrypt(&keys.sk, &m, t, ring.l, &SeedSource::FixedForBenchmark(b"enc"));
+        let lvl = ct.level();
+        let q = ring.pr[lvl - 1].p;
+        // Plain rounding (delta a multiple of 1, not of t): the plaintext is no longer q^{-1} m.
+        ct.b = ring.mod_down(std::mem::take(&mut ct.b), Shape::RVec(1), 1, &[lvl - 1]);
+        ct.a = ring.mod_down(std::mem::take(&mut ct.a), Shape::RVec(1), 1, &[lvl - 1]);
+        ct.scale = inv_mod_any(q % t, t);
+        assert_ne!(ring.level_decrypt(&keys.sk, &ct).0, m);
+    }
+
+    #[test]
+    fn level_mul_is_the_ring_product_through_a_chain_of_squarings() {
+        let ring = lv_ring(16, 8);
+        let t = LV_P.pow(3);
+        let keys = lv_keys(&ring, t, &[]);
+        let mut seed = 11u64;
+        let (m1, m2) = (lv_rand(&mut seed, ring.rlen(), t), lv_rand(&mut seed, ring.rlen(), t));
+        let seeds = SeedSource::FixedForBenchmark(b"enc");
+        let c1 = ring.level_encrypt(&keys.sk, &m1, t, ring.l, &seeds);
+        let c2 = ring.level_encrypt(&keys.sk, &m2, t, ring.l, &SeedSource::FixedForBenchmark(b"enc2"));
+        let mut acc = ring.level_mul(&c1, &c2, &keys);
+        let mut want = lv_ring_mul(&m1, &m2, ring.n, t);
+        for round in 0..2 {
+            let (got, noise) = ring.level_decrypt(&keys.sk, &acc);
+            assert_eq!(got, want, "product wrong after {round} squarings");
+            assert!(noise <= acc.bound + 1e-9);
+            ring.level_reduce(&mut acc, 1);
+            acc = ring.level_mul(&acc, &acc, &keys);
+            want = lv_ring_mul(&want, &want, ring.n, t);
+        }
+        // Relinearizing with an automorphism key in place of the `s^2` key gives a different plaintext.
+        let mut wrong = lv_keys(&ring, t, &[(5, 0)]);
+        wrong.relin = wrong.autos.remove(&(5, 0)).unwrap();
+        let swapped = wrong;
+        assert_ne!(ring.level_decrypt(&keys.sk, &ring.level_mul(&c1, &c2, &swapped)).0, lv_ring_mul(&m1, &m2, ring.n, t));
+    }
+
+    #[test]
+    fn level_automorphisms_and_hoisted_linear_maps_match_the_plaintext_maps() {
+        let ring = lv_ring(16, 6);
+        let t = LV_P.pow(3);
+        let autos = [(5, 0), (31, 0), (1, 3), (9, 7)];
+        let keys = lv_keys(&ring, t, &autos);
+        let mut seed = 13u64;
+        let m = lv_rand(&mut seed, ring.rlen(), t);
+        let ct = ring.level_encrypt(&keys.sk, &m, t, ring.l, &SeedSource::FixedForBenchmark(b"enc"));
+        for &(h, rot) in &autos {
+            let got = ring.level_decrypt(&keys.sk, &ring.level_auto(&ct, (h, rot), &keys)).0;
+            assert_eq!(got, lv_ring_auto(&m, ring.n, t, h, rot), "automorphism ({h}, {rot})");
+        }
+        let terms: Vec<((usize, usize), Vec<u64>)> =
+            [(1usize, 0usize), (5, 0), (9, 7)].iter().map(|&a| (a, lv_rand(&mut seed, ring.rlen(), t))).collect();
+        let out = ring.level_linear(&ct, &terms, &keys);
+        let mut want = vec![0u64; ring.rlen()];
+        for ((h, rot), pt) in &terms {
+            let term = lv_ring_mul(pt, &lv_ring_auto(&m, ring.n, t, *h, *rot), ring.n, t);
+            for (w, v) in want.iter_mut().zip(term) {
+                *w = (*w + v) % t;
+            }
+        }
+        let (got, noise) = ring.level_decrypt(&keys.sk, &out);
+        assert_eq!(got, want);
+        assert!(noise <= out.bound + 1e-9);
+        // An automorphism switched with another automorphism's key decrypts to something else.
+        let mut wrong = lv_keys(&ring, t, &autos);
+        let k31 = wrong.autos.remove(&(31, 0)).unwrap();
+        wrong.autos.insert((5, 0), k31);
+        assert_ne!(ring.level_decrypt(&keys.sk, &ring.level_auto(&ct, (5, 0), &wrong)).0, lv_ring_auto(&m, ring.n, t, 5, 0));
+    }
+
+    #[test]
+    fn sparse_secret_has_exact_weight_and_switches_both_ways() {
+        let ring = lv_ring(16, 4);
+        let t = LV_P.pow(3);
+        let seeds = SeedSource::FixedForBenchmark(b"sparse");
+        let dense = lv_keys(&ring, t, &[]);
+        let sparse = SecretKey::keygen_sparse(&ring, 32, &seeds);
+        assert_eq!(sparse.s.iter().filter(|&&v| v != 0).count(), 32);
+        assert_eq!(sparse.l1(), 32);
+        let small = KsLayout { groups: vec![(0, 1), (1, 2)], specials: vec![ring.specials[0]] };
+        let to_sparse = KsKey::gen_layout(&ring, &sparse, t, &dense.sk.s_eval, KeyShape::R, small, &seeds, b"enc/d2s");
+        assert!(to_sparse.b[0].len() == 3 && to_sparse.primes() == vec![0, 1, ring.specials[0]]);
+        let to_dense = KsKey::gen_layout(&ring, &dense.sk, t, &sparse.s_eval, KeyShape::R, dense.layout.clone(), &seeds, b"enc/s2d");
+        let m = lv_rand(&mut 5u64, ring.rlen(), t);
+        let mut ct = ring.level_encrypt(&dense.sk, &m, t, ring.l, &SeedSource::FixedForBenchmark(b"enc"));
+        ring.level_to(&mut ct, 2);
+        let cs = ring.level_key_switch(&ct, &to_sparse, t);
+        assert_eq!(ring.level_decrypt(&sparse, &cs).0, m);
+        assert_ne!(ring.level_decrypt(&dense.sk, &cs).0, m);
+        let fresh = ring.level_encrypt(&sparse, &m, t, ring.l, &SeedSource::FixedForBenchmark(b"enc3"));
+        assert_eq!(ring.level_decrypt(&dense.sk, &ring.level_key_switch(&fresh, &to_dense, t)).0, m);
+    }
 }
