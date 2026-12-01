@@ -24,6 +24,11 @@ pub const EPS: f64 = 1e-6;
 const LAYER: &str = "language_model.model.layers.0.";
 const EMBED: &str = "language_model.model.embed_tokens.";
 
+/// Tensor-name prefix of decoder layer `i` in the pack's `model.safetensors`.
+pub fn layer_prefix(i: usize) -> String {
+    format!("language_model.model.layers.{i}.")
+}
+
 pub const PROMPT: &str = "Three custodians each hold a random-looking share of this sentence. Explain in one paragraph why none of them alone can read it, and what the gated delta rule does with each token.";
 
 pub fn chat_render(system: Option<&str>, user: &str) -> String {
@@ -65,14 +70,20 @@ pub struct TernaryProj {
 }
 
 impl TernaryProj {
+    /// Layer 0's projection `name` (prefix `language_model.model.layers.0.`).
     pub fn load(sh: &SafetensorsShard, name: &str, rows: usize, cols: usize) -> Result<Self, String> {
-        let words = u32s(&sh.read_raw(&format!("{LAYER}{name}.weight"))?);
-        let scales = u16s(&sh.read_raw(&format!("{LAYER}{name}.scales"))?);
-        let biases = u16s(&sh.read_raw(&format!("{LAYER}{name}.biases"))?);
-        let signs = signs_i8(&f32s(&sh.read_raw(&format!("{LAYER}{name}.signs"))?));
+        Self::load_named(sh, &format!("{LAYER}{name}"), rows, cols)
+    }
+
+    /// The projection whose tensors are `{stem}.weight`, `.scales`, `.biases`, `.signs`.
+    pub fn load_named(sh: &SafetensorsShard, stem: &str, rows: usize, cols: usize) -> Result<Self, String> {
+        let words = u32s(&sh.read_raw(&format!("{stem}.weight"))?);
+        let scales = u16s(&sh.read_raw(&format!("{stem}.scales"))?);
+        let biases = u16s(&sh.read_raw(&format!("{stem}.biases"))?);
+        let signs = signs_i8(&f32s(&sh.read_raw(&format!("{stem}.signs"))?));
         let (codes, scales) = BonsaiPacked { rows, cols, words: &words, scales: &scales, biases: &biases }.ternary()?;
         if signs.len() != cols {
-            return Err(format!("{name}: {} signs for {cols} inputs", signs.len()));
+            return Err(format!("{stem}: {} signs for {cols} inputs", signs.len()));
         }
         Ok(Self { codes, scales, signs, rows, cols })
     }
@@ -121,6 +132,145 @@ impl TernaryProj {
     }
 }
 
+/// The same projection as [`TernaryProj`] at two bits per weight: `words[j * cols / 16 + w]` holds the codes of
+/// inputs `16 w .. 16 w + 16` of output `j`, two bits each (lane `l` at bits `2 l, 2 l + 1`), `code = weight + 1` in
+/// `{0, 1, 2}` (the pack's affine `q * s + b` with `b = -s`). Loaded straight from the pack's words with the same
+/// validation as [`BonsaiPacked::ternary`] (every bias is `-scale`, no code 3), never expanded to `i8` as a whole:
+/// [`PackedTernary::apply`] unpacks one output row at a time and computes exactly [`TernaryProj::apply`]'s sums.
+pub struct PackedTernary {
+    pub words: Vec<u32>,
+    pub scales: Vec<f32>,
+    pub signs: Vec<i8>,
+    pub rows: usize,
+    pub cols: usize,
+}
+
+impl PackedTernary {
+    pub fn load_named(sh: &SafetensorsShard, stem: &str, rows: usize, cols: usize) -> Result<Self, String> {
+        if cols % GROUP != 0 {
+            return Err(format!("{stem}: {cols} inputs, not a multiple of {GROUP}"));
+        }
+        let words = u32s(&sh.read_raw(&format!("{stem}.weight"))?);
+        let scales = u16s(&sh.read_raw(&format!("{stem}.scales"))?);
+        let biases = u16s(&sh.read_raw(&format!("{stem}.biases"))?);
+        let signs = signs_i8(&f32s(&sh.read_raw(&format!("{stem}.signs"))?));
+        if words.len() != rows * cols / 16 || scales.len() != rows * cols / GROUP || biases.len() != scales.len() {
+            return Err(format!("{stem}: tensor shapes do not match {rows} x {cols}"));
+        }
+        for (&s, &b) in scales.iter().zip(&biases) {
+            if s ^ 0x8000 != b && !(s & 0x7fff == 0 && b & 0x7fff == 0) {
+                return Err(format!("{stem}: bias != -scale: not a ternary affine block"));
+            }
+        }
+        if words.iter().any(|&w| w & (w >> 1) & 0x5555_5555 != 0) {
+            return Err(format!("{stem}: code 3 present: not ternary"));
+        }
+        if signs.len() != cols {
+            return Err(format!("{stem}: {} signs for {cols} inputs", signs.len()));
+        }
+        Ok(Self { words, scales: scales.iter().map(|&h| f16_to_f32(h)).collect(), signs, rows, cols })
+    }
+
+    /// Ternary weights of output row `j` (`out.len() == cols`), in `{-1, 0, 1}`.
+    pub fn row_codes(&self, j: usize, out: &mut [i8]) {
+        assert_eq!(out.len(), self.cols);
+        let wpr = self.cols / 16;
+        for (w, &word) in self.words[j * wpr..(j + 1) * wpr].iter().enumerate() {
+            for lane in 0..16 {
+                out[16 * w + lane] = ((word >> (2 * lane)) & 3) as i8 - 1;
+            }
+        }
+    }
+
+    /// `y = x W^T` for already-rotated `x` (`t x cols`): [`TernaryProj::apply`]'s arithmetic, bit for bit.
+    pub fn apply(&self, x: &[f32], t: usize) -> Vec<f32> {
+        let (n, k, g) = (self.rows, self.cols, self.cols / GROUP);
+        let cols = par_map(n.div_ceil(64), |cb| {
+            let (n0, n1) = (cb * 64, ((cb + 1) * 64).min(n));
+            let mut out = vec![0f32; t * (n1 - n0)];
+            let mut cr = vec![0i8; k];
+            for j in n0..n1 {
+                self.row_codes(j, &mut cr);
+                let sr = &self.scales[j * g..(j + 1) * g];
+                for r in 0..t {
+                    let xr = &x[r * k..(r + 1) * k];
+                    let mut acc = 0f64;
+                    for gi in 0..g {
+                        let mut s = 0f32;
+                        for c in gi * GROUP..(gi + 1) * GROUP {
+                            s += cr[c] as f32 * xr[c];
+                        }
+                        acc += s as f64 * sr[gi] as f64;
+                    }
+                    out[r * (n1 - n0) + (j - n0)] = acc as f32;
+                }
+            }
+            out
+        });
+        let mut y = vec![0f32; t * n];
+        for (cb, blk) in cols.into_iter().enumerate() {
+            let (n0, n1) = (cb * 64, ((cb + 1) * 64).min(n));
+            for r in 0..t {
+                y[r * n + n0..r * n + n1].copy_from_slice(&blk[r * (n1 - n0)..(r + 1) * (n1 - n0)]);
+            }
+        }
+        y
+    }
+
+    /// Bytes held by the weights (words, scales, signs).
+    pub fn bytes(&self) -> usize {
+        4 * self.words.len() + 4 * self.scales.len() + self.signs.len()
+    }
+}
+
+/// A rotated ternary projection as the full-model reference holds it: [`TernaryProj`] (one `i8` per weight) or
+/// [`PackedTernary`] (two bits per weight); both compute the same `f32` outputs.
+pub trait Proj: Sync + Sized {
+    fn load_named(sh: &SafetensorsShard, stem: &str, rows: usize, cols: usize) -> Result<Self, String>;
+    fn cols(&self) -> usize;
+    fn signs(&self) -> &[i8];
+    fn apply(&self, x: &[f32], t: usize) -> Vec<f32>;
+    /// Rotate (`H_1024 (signs * x) / 32` per row), then apply.
+    fn apply_rotated(&self, x: &[f32], t: usize) -> Vec<f32> {
+        let k = self.cols();
+        let mut xr = x.to_vec();
+        for r in 0..t {
+            signed_fwht_f32(&mut xr[r * k..(r + 1) * k], self.signs(), HADAMARD_BLOCK);
+        }
+        self.apply(&xr, t)
+    }
+}
+
+impl Proj for TernaryProj {
+    fn load_named(sh: &SafetensorsShard, stem: &str, rows: usize, cols: usize) -> Result<Self, String> {
+        TernaryProj::load_named(sh, stem, rows, cols)
+    }
+    fn cols(&self) -> usize {
+        self.cols
+    }
+    fn signs(&self) -> &[i8] {
+        &self.signs
+    }
+    fn apply(&self, x: &[f32], t: usize) -> Vec<f32> {
+        TernaryProj::apply(self, x, t)
+    }
+}
+
+impl Proj for PackedTernary {
+    fn load_named(sh: &SafetensorsShard, stem: &str, rows: usize, cols: usize) -> Result<Self, String> {
+        PackedTernary::load_named(sh, stem, rows, cols)
+    }
+    fn cols(&self) -> usize {
+        self.cols
+    }
+    fn signs(&self) -> &[i8] {
+        &self.signs
+    }
+    fn apply(&self, x: &[f32], t: usize) -> Vec<f32> {
+        PackedTernary::apply(self, x, t)
+    }
+}
+
 /// Dense `f32` matrix `rows x cols` (in_proj_a / in_proj_b).
 pub struct Dense {
     pub w: Vec<f32>,
@@ -144,11 +294,13 @@ impl Dense {
     }
 }
 
-pub struct Layer0 {
+/// One Gated-DeltaNet decoder layer (layer 0 through [`Layer0::load`], any `i % 4 != 3` through
+/// [`Layer0::load_layer`] / [`Layer0::load_layer_as`]), its projections held as `P`.
+pub struct Layer0<P = TernaryProj> {
     pub ln_in: Vec<f32>,
     pub ln_post: Vec<f32>,
-    pub qkv: TernaryProj,
-    pub z: TernaryProj,
+    pub qkv: P,
+    pub z: P,
     pub a: Dense,
     pub b: Dense,
     /// `conv[ch * 4 + j]`: tap `j` multiplies `x[t - 3 + j]`.
@@ -156,43 +308,72 @@ pub struct Layer0 {
     pub a_log: Vec<f32>,
     pub dt_bias: Vec<f32>,
     pub norm_w: Vec<f32>,
-    pub out: TernaryProj,
-    pub gate: TernaryProj,
-    pub up: TernaryProj,
-    pub down: TernaryProj,
+    pub out: P,
+    pub gate: P,
+    pub up: P,
+    pub down: P,
 }
 
 fn read_f32(sh: &SafetensorsShard, name: &str, n: usize) -> Result<Vec<f32>, String> {
-    let v = f32s(&sh.read_raw(&format!("{LAYER}{name}"))?);
+    read_f32_named(sh, &format!("{LAYER}{name}"), n)
+}
+
+/// A whole `F32` tensor of `n` values.
+pub fn read_f32_named(sh: &SafetensorsShard, name: &str, n: usize) -> Result<Vec<f32>, String> {
+    let v = f32s(&sh.read_raw(name)?);
     if v.len() != n {
         return Err(format!("{name}: {} values, expected {n}", v.len()));
     }
     Ok(v)
 }
 
+/// `layer_types[i]` of the 64-layer pack: every fourth layer (`i % 4 == 3`) is full attention.
+pub fn is_full_attention(i: usize) -> bool {
+    i % 4 == 3
+}
+
+impl<P: Proj> Layer0<P> {
+    /// Gated-DeltaNet layer `i` of `sh` (the pack's `model.safetensors`, or `layer0_real.safetensors` for `i = 0`)
+    /// with its projections as `P`.
+    pub fn load_layer_as(sh: &SafetensorsShard, i: usize) -> Result<Self, String> {
+        if is_full_attention(i) {
+            return Err(format!("layer {i} is a full-attention layer, not Gated-DeltaNet"));
+        }
+        let pre = layer_prefix(i);
+        let f = |name: &str, n: usize| read_f32_named(sh, &format!("{pre}{name}"), n);
+        let pr = |name: &str, rows: usize, cols: usize| P::load_named(sh, &format!("{pre}{name}"), rows, cols);
+        let m = Self {
+            ln_in: f("input_layernorm.weight", D)?,
+            ln_post: f("post_attention_layernorm.weight", D)?,
+            qkv: pr("linear_attn.in_proj_qkv", QKV, D)?,
+            z: pr("linear_attn.in_proj_z", VAL_DIM, D)?,
+            a: Dense { w: f("linear_attn.in_proj_a.weight", NV * D)?, rows: NV, cols: D },
+            b: Dense { w: f("linear_attn.in_proj_b.weight", NV * D)?, rows: NV, cols: D },
+            conv: f("linear_attn.conv1d.weight", QKV * CONV_K)?,
+            a_log: f("linear_attn.A_log", NV)?,
+            dt_bias: f("linear_attn.dt_bias", NV)?,
+            norm_w: f("linear_attn.norm.weight", HD)?,
+            out: pr("linear_attn.out_proj", D, VAL_DIM)?,
+            gate: pr("mlp.gate_proj", I, D)?,
+            up: pr("mlp.up_proj", I, D)?,
+            down: pr("mlp.down_proj", D, I)?,
+        };
+        if m.gate.signs() != m.up.signs() {
+            return Err(format!("layer {i}: gate/up rotations differ"));
+        }
+        Ok(m)
+    }
+}
+
 impl Layer0 {
     pub fn load(dir: &Path) -> Result<Self, String> {
         let sh = SafetensorsShard::open(&dir.join("layer0_real.safetensors"))?;
-        let m = Self {
-            ln_in: read_f32(&sh, "input_layernorm.weight", D)?,
-            ln_post: read_f32(&sh, "post_attention_layernorm.weight", D)?,
-            qkv: TernaryProj::load(&sh, "linear_attn.in_proj_qkv", QKV, D)?,
-            z: TernaryProj::load(&sh, "linear_attn.in_proj_z", VAL_DIM, D)?,
-            a: Dense { w: read_f32(&sh, "linear_attn.in_proj_a.weight", NV * D)?, rows: NV, cols: D },
-            b: Dense { w: read_f32(&sh, "linear_attn.in_proj_b.weight", NV * D)?, rows: NV, cols: D },
-            conv: read_f32(&sh, "linear_attn.conv1d.weight", QKV * CONV_K)?,
-            a_log: read_f32(&sh, "linear_attn.A_log", NV)?,
-            dt_bias: read_f32(&sh, "linear_attn.dt_bias", NV)?,
-            norm_w: read_f32(&sh, "linear_attn.norm.weight", HD)?,
-            out: TernaryProj::load(&sh, "linear_attn.out_proj", D, VAL_DIM)?,
-            gate: TernaryProj::load(&sh, "mlp.gate_proj", I, D)?,
-            up: TernaryProj::load(&sh, "mlp.up_proj", I, D)?,
-            down: TernaryProj::load(&sh, "mlp.down_proj", D, I)?,
-        };
-        if m.gate.signs != m.up.signs {
-            return Err("gate/up rotations differ".into());
-        }
-        Ok(m)
+        Self::load_layer(&sh, 0)
+    }
+
+    /// Gated-DeltaNet layer `i` with `i8` codes ([`Layer0::load_layer_as`] at [`TernaryProj`]).
+    pub fn load_layer(sh: &SafetensorsShard, i: usize) -> Result<Self, String> {
+        Self::load_layer_as(sh, i)
     }
 
     /// Everything but the weights `--mode s` keeps secret (the six ternary projections with their rotation signs,
@@ -220,9 +401,78 @@ impl Layer0 {
     }
 }
 
+/// Post-attention RMSNorm and SwiGLU MLP of any decoder layer.
+pub struct Mlp<P = TernaryProj> {
+    pub ln_post: Vec<f32>,
+    pub gate: P,
+    pub up: P,
+    pub down: P,
+}
+
+impl<P: Proj> Mlp<P> {
+    pub fn load_as(sh: &SafetensorsShard, i: usize) -> Result<Self, String> {
+        let pre = layer_prefix(i);
+        let m = Self {
+            ln_post: read_f32_named(sh, &format!("{pre}post_attention_layernorm.weight"), D)?,
+            gate: P::load_named(sh, &format!("{pre}mlp.gate_proj"), I, D)?,
+            up: P::load_named(sh, &format!("{pre}mlp.up_proj"), I, D)?,
+            down: P::load_named(sh, &format!("{pre}mlp.down_proj"), D, I)?,
+        };
+        if m.gate.signs() != m.up.signs() {
+            return Err(format!("layer {i}: gate/up rotations differ"));
+        }
+        Ok(m)
+    }
+}
+
+pub const ATTN_HEADS: usize = 24;
+pub const ATTN_KV_HEADS: usize = 4;
+pub const ATTN_HD: usize = 256;
+/// `q_proj` rows: per query head, 256 query rows then 256 output-gate rows.
+pub const ATTN_Q_ROWS: usize = 2 * ATTN_HEADS * ATTN_HD; // 12288
+pub const ATTN_KV_DIM: usize = ATTN_KV_HEADS * ATTN_HD; // 1024
+pub const ATTN_O_DIM: usize = ATTN_HEADS * ATTN_HD; // 6144
+
+/// The full-attention mixer of a layer `i % 4 == 3` (reference only): input RMSNorm, `q_proj` (query and sigmoid output
+/// gate interleaved per head), `k_proj`, `v_proj`, per-head `q_norm`/`k_norm` (MLX weights, already `1 + w`), `o_proj`.
+pub struct AttnRef<P = TernaryProj> {
+    pub ln_in: Vec<f32>,
+    pub q: P,
+    pub k: P,
+    pub v: P,
+    pub o: P,
+    pub q_norm: Vec<f32>,
+    pub k_norm: Vec<f32>,
+}
+
+impl<P: Proj> AttnRef<P> {
+    pub fn load_as(sh: &SafetensorsShard, i: usize) -> Result<Self, String> {
+        if !is_full_attention(i) {
+            return Err(format!("layer {i} is a Gated-DeltaNet layer, not full attention"));
+        }
+        let pre = layer_prefix(i);
+        let pr = |name: &str, rows: usize, cols: usize| P::load_named(sh, &format!("{pre}self_attn.{name}"), rows, cols);
+        Ok(Self {
+            ln_in: read_f32_named(sh, &format!("{pre}input_layernorm.weight"), D)?,
+            q: pr("q_proj", ATTN_Q_ROWS, D)?,
+            k: pr("k_proj", ATTN_KV_DIM, D)?,
+            v: pr("v_proj", ATTN_KV_DIM, D)?,
+            o: pr("o_proj", D, ATTN_O_DIM)?,
+            q_norm: read_f32_named(sh, &format!("{pre}self_attn.q_norm.weight"), ATTN_HD)?,
+            k_norm: read_f32_named(sh, &format!("{pre}self_attn.k_norm.weight"), ATTN_HD)?,
+        })
+    }
+}
+
 /// Embedding rows of `ids` (2-bit affine, inverse-rotated: `x = signs * H(row) / 32`).
 pub fn embed_rows(dir: &Path, ids: &[u32]) -> Result<Vec<f32>, String> {
     let sh = SafetensorsShard::open(&dir.join("embed_tokens.safetensors"))?;
+    embed_rows_from(&sh, ids)
+}
+
+/// [`embed_rows`] from an open shard holding `language_model.model.embed_tokens.*` (the split embedding file or the
+/// pack's `model.safetensors`).
+pub fn embed_rows_from(sh: &SafetensorsShard, ids: &[u32]) -> Result<Vec<f32>, String> {
     let rows: Vec<usize> = ids.iter().map(|&i| i as usize).collect();
     let words = u32s(&sh.read_rows_raw(&format!("{EMBED}weight"), &rows)?);
     let scales = u16s(&sh.read_rows_raw(&format!("{EMBED}scales"), &rows)?);
