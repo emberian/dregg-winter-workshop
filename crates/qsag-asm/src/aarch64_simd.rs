@@ -745,6 +745,236 @@ pub unsafe fn mldsa_pointwise_mul_neon(
     }
 }
 
+/// Zero-spill, register-resident 2-way `FEAT_SHA3` (`eor3` + `rax1` + `xar` + `bcax`)
+/// `Keccak-p[1600, rounds]` operating directly on a 32-byte-strided `KeccakState4x` half
+/// (`base_ptr = &state.0[0][0]` for lanes `0..2`, `base_ptr = &state.0[0][2]` for lanes `2..4`).
+///
+/// All 25 2-way state lanes live in `v0..v24` across all rounds (`0` stack spills, `0` pack/unpack
+/// copies, `0` per-round FFI calls). Every NEON register `v0..v31` is explicitly zeroed before exit.
+#[target_feature(enable = "neon,sha3")]
+unsafe fn keccak_p1600_sha3_neon_2x_strided(base_ptr: *mut u8, rc_ptr: *const u64, rounds: usize) {
+    // SAFETY: Caller verified runtime `NEON + FEAT_SHA3`, `base_ptr` points to 25 16-byte lane
+    // pairs spaced 32 bytes apart inside a valid `KeccakState4x`, and `rc_ptr` has `rounds` `u64`s.
+    unsafe {
+        core::arch::asm!(
+            "ldr q0,  [{st}, #0]",
+            "ldr q1,  [{st}, #32]",
+            "ldr q2,  [{st}, #64]",
+            "ldr q3,  [{st}, #96]",
+            "ldr q4,  [{st}, #128]",
+            "ldr q5,  [{st}, #160]",
+            "ldr q6,  [{st}, #192]",
+            "ldr q7,  [{st}, #224]",
+            "ldr q8,  [{st}, #256]",
+            "ldr q9,  [{st}, #288]",
+            "ldr q10, [{st}, #320]",
+            "ldr q11, [{st}, #352]",
+            "ldr q12, [{st}, #384]",
+            "ldr q13, [{st}, #416]",
+            "ldr q14, [{st}, #448]",
+            "ldr q15, [{st}, #480]",
+            "ldr q16, [{st}, #512]",
+            "ldr q17, [{st}, #544]",
+            "ldr q18, [{st}, #576]",
+            "ldr q19, [{st}, #608]",
+            "ldr q20, [{st}, #640]",
+            "ldr q21, [{st}, #672]",
+            "ldr q22, [{st}, #704]",
+            "ldr q23, [{st}, #736]",
+            "ldr q24, [{st}, #768]",
+
+            "2:",
+            // Theta C[0..4] -> v25..v29 via 2x eor3 per column
+            "eor3 v25.16b, v0.16b,  v5.16b,  v10.16b",
+            "eor3 v25.16b, v25.16b, v15.16b, v20.16b",
+            "eor3 v26.16b, v1.16b,  v6.16b,  v11.16b",
+            "eor3 v26.16b, v26.16b, v16.16b, v21.16b",
+            "eor3 v27.16b, v2.16b,  v7.16b,  v12.16b",
+            "eor3 v27.16b, v27.16b, v17.16b, v22.16b",
+            "eor3 v28.16b, v3.16b,  v8.16b,  v13.16b",
+            "eor3 v28.16b, v28.16b, v18.16b, v23.16b",
+            "eor3 v29.16b, v4.16b,  v9.16b,  v14.16b",
+            "eor3 v29.16b, v29.16b, v19.16b, v24.16b",
+
+            // Theta D[0..4] in-place via rax1:
+            // v30 = D[0], v31 = D[1], v28 = D[2], v27 = D[3], v25 = D[4]; v26 free scratch
+            "rax1 v30.2d, v29.2d, v26.2d",
+            "rax1 v31.2d, v25.2d, v27.2d",
+            "rax1 v25.2d, v28.2d, v25.2d",
+            "rax1 v28.2d, v26.2d, v28.2d",
+            "rax1 v27.2d, v27.2d, v29.2d",
+
+            // Fused Theta-XOR + Rho + Pi in-place via 1x eor + 24x xar
+            "eor  v0.16b, v0.16b, v30.16b",
+            "xar  v26.2d, v1.2d,  v31.2d, #63",
+            "xar  v1.2d,  v6.2d,  v31.2d, #20",
+            "xar  v6.2d,  v9.2d,  v25.2d, #44",
+            "xar  v9.2d,  v22.2d, v28.2d, #3",
+            "xar  v22.2d, v14.2d, v25.2d, #25",
+            "xar  v14.2d, v20.2d, v30.2d, #46",
+            "xar  v20.2d, v2.2d,  v28.2d, #2",
+            "xar  v2.2d,  v12.2d, v28.2d, #21",
+            "xar  v12.2d, v13.2d, v27.2d, #39",
+            "xar  v13.2d, v19.2d, v25.2d, #56",
+            "xar  v19.2d, v23.2d, v27.2d, #8",
+            "xar  v23.2d, v15.2d, v30.2d, #23",
+            "xar  v15.2d, v4.2d,  v25.2d, #37",
+            "xar  v4.2d,  v24.2d, v25.2d, #50",
+            "xar  v24.2d, v21.2d, v31.2d, #62",
+            "xar  v21.2d, v8.2d,  v27.2d, #9",
+            "xar  v8.2d,  v16.2d, v31.2d, #19",
+            "xar  v16.2d, v5.2d,  v30.2d, #28",
+            "xar  v5.2d,  v3.2d,  v27.2d, #36",
+            "xar  v3.2d,  v18.2d, v27.2d, #43",
+            "xar  v18.2d, v17.2d, v28.2d, #49",
+            "xar  v17.2d, v11.2d, v31.2d, #54",
+            "xar  v11.2d, v7.2d,  v28.2d, #58",
+            "xar  v7.2d,  v10.2d, v30.2d, #61",
+            "mov  v10.16b, v26.16b",
+
+            // Chi row 0 (v0..v4) via bcax
+            "mov  v25.16b, v0.16b",
+            "mov  v26.16b, v1.16b",
+            "bcax v0.16b,  v0.16b, v2.16b,  v1.16b",
+            "bcax v1.16b,  v1.16b, v3.16b,  v2.16b",
+            "bcax v2.16b,  v2.16b, v4.16b,  v3.16b",
+            "bcax v3.16b,  v3.16b, v25.16b, v4.16b",
+            "bcax v4.16b,  v4.16b, v26.16b, v25.16b",
+
+            // Chi row 1 (v5..v9)
+            "mov  v25.16b, v5.16b",
+            "mov  v26.16b, v6.16b",
+            "bcax v5.16b,  v5.16b, v7.16b,  v6.16b",
+            "bcax v6.16b,  v6.16b, v8.16b,  v7.16b",
+            "bcax v7.16b,  v7.16b, v9.16b,  v8.16b",
+            "bcax v8.16b,  v8.16b, v25.16b, v9.16b",
+            "bcax v9.16b,  v9.16b, v26.16b, v25.16b",
+
+            // Chi row 2 (v10..v14)
+            "mov  v25.16b, v10.16b",
+            "mov  v26.16b, v11.16b",
+            "bcax v10.16b, v10.16b, v12.16b, v11.16b",
+            "bcax v11.16b, v11.16b, v13.16b, v12.16b",
+            "bcax v12.16b, v12.16b, v14.16b, v13.16b",
+            "bcax v13.16b, v13.16b, v25.16b, v14.16b",
+            "bcax v14.16b, v14.16b, v26.16b, v25.16b",
+
+            // Chi row 3 (v15..v19)
+            "mov  v25.16b, v15.16b",
+            "mov  v26.16b, v16.16b",
+            "bcax v15.16b, v15.16b, v17.16b, v16.16b",
+            "bcax v16.16b, v16.16b, v18.16b, v17.16b",
+            "bcax v17.16b, v17.16b, v19.16b, v18.16b",
+            "bcax v18.16b, v18.16b, v25.16b, v19.16b",
+            "bcax v19.16b, v19.16b, v26.16b, v25.16b",
+
+            // Chi row 4 (v20..v24)
+            "mov  v25.16b, v20.16b",
+            "mov  v26.16b, v21.16b",
+            "bcax v20.16b, v20.16b, v22.16b, v21.16b",
+            "bcax v21.16b, v21.16b, v23.16b, v22.16b",
+            "bcax v22.16b, v22.16b, v24.16b, v23.16b",
+            "bcax v23.16b, v23.16b, v25.16b, v24.16b",
+            "bcax v24.16b, v24.16b, v26.16b, v25.16b",
+
+            // Iota
+            "ld1r {{v25.2d}}, [{rc}], #8",
+            "eor  v0.16b, v0.16b, v25.16b",
+
+            "subs {cnt}, {cnt}, #1",
+            "b.ne 2b",
+
+            "str q0,  [{st}, #0]",
+            "str q1,  [{st}, #32]",
+            "str q2,  [{st}, #64]",
+            "str q3,  [{st}, #96]",
+            "str q4,  [{st}, #128]",
+            "str q5,  [{st}, #160]",
+            "str q6,  [{st}, #192]",
+            "str q7,  [{st}, #224]",
+            "str q8,  [{st}, #256]",
+            "str q9,  [{st}, #288]",
+            "str q10, [{st}, #320]",
+            "str q11, [{st}, #352]",
+            "str q12, [{st}, #384]",
+            "str q13, [{st}, #416]",
+            "str q14, [{st}, #448]",
+            "str q15, [{st}, #480]",
+            "str q16, [{st}, #512]",
+            "str q17, [{st}, #544]",
+            "str q18, [{st}, #576]",
+            "str q19, [{st}, #608]",
+            "str q20, [{st}, #640]",
+            "str q21, [{st}, #672]",
+            "str q22, [{st}, #704]",
+            "str q23, [{st}, #736]",
+            "str q24, [{st}, #768]",
+
+            // Zeroize all 32 NEON registers before exit (callee-saved d8..d15 are restored by epilogue)
+            "eor v0.16b,  v0.16b,  v0.16b",
+            "eor v1.16b,  v1.16b,  v1.16b",
+            "eor v2.16b,  v2.16b,  v2.16b",
+            "eor v3.16b,  v3.16b,  v3.16b",
+            "eor v4.16b,  v4.16b,  v4.16b",
+            "eor v5.16b,  v5.16b,  v5.16b",
+            "eor v6.16b,  v6.16b,  v6.16b",
+            "eor v7.16b,  v7.16b,  v7.16b",
+            "eor v8.16b,  v8.16b,  v8.16b",
+            "eor v9.16b,  v9.16b,  v9.16b",
+            "eor v10.16b, v10.16b, v10.16b",
+            "eor v11.16b, v11.16b, v11.16b",
+            "eor v12.16b, v12.16b, v12.16b",
+            "eor v13.16b, v13.16b, v13.16b",
+            "eor v14.16b, v14.16b, v14.16b",
+            "eor v15.16b, v15.16b, v15.16b",
+            "eor v16.16b, v16.16b, v16.16b",
+            "eor v17.16b, v17.16b, v17.16b",
+            "eor v18.16b, v18.16b, v18.16b",
+            "eor v19.16b, v19.16b, v19.16b",
+            "eor v20.16b, v20.16b, v20.16b",
+            "eor v21.16b, v21.16b, v21.16b",
+            "eor v22.16b, v22.16b, v22.16b",
+            "eor v23.16b, v23.16b, v23.16b",
+            "eor v24.16b, v24.16b, v24.16b",
+            "eor v25.16b, v25.16b, v25.16b",
+            "eor v26.16b, v26.16b, v26.16b",
+            "eor v27.16b, v27.16b, v27.16b",
+            "eor v28.16b, v28.16b, v28.16b",
+            "eor v29.16b, v29.16b, v29.16b",
+            "eor v30.16b, v30.16b, v30.16b",
+            "eor v31.16b, v31.16b, v31.16b",
+
+            st = in(reg) base_ptr,
+            rc = inout(reg) rc_ptr => _,
+            cnt = inout(reg) rounds => _,
+            out("v0") _, out("v1") _, out("v2") _, out("v3") _,
+            out("v4") _, out("v5") _, out("v6") _, out("v7") _,
+            out("v8") _, out("v9") _, out("v10") _, out("v11") _,
+            out("v12") _, out("v13") _, out("v14") _, out("v15") _,
+            out("v16") _, out("v17") _, out("v18") _, out("v19") _,
+            out("v20") _, out("v21") _, out("v22") _, out("v23") _,
+            out("v24") _, out("v25") _, out("v26") _, out("v27") _,
+            out("v28") _, out("v29") _, out("v30") _, out("v31") _,
+            options(nostack),
+        );
+    }
+}
+
+/// Execute register-resident 12-round `Keccak-p[1600, 12]` across all 4 sponges in `state` via
+/// two zero-spill 2-way `FEAT_SHA3` passes (`eor3` + `rax1` + `xar` + `bcax`).
+#[target_feature(enable = "neon,sha3")]
+pub(crate) unsafe fn keccak_p1600_12_sha3_neon_4x(state: &mut crate::portable::KeccakState4x) {
+    let base = state.0.as_mut_ptr().cast::<u8>();
+    // SAFETY: `KECCAK_ROUND_CONSTANTS` has 24 elements, so `add(12)` points to rounds `12..24`.
+    let rc_ptr = unsafe { crate::portable::KECCAK_ROUND_CONSTANTS.as_ptr().add(12) };
+    // SAFETY: `state.0` is `[[u64; 4]; 25]` (`800` bytes). Sponges `(0, 1)` lie at `32 * lane + 0`
+    // and sponges `(2, 3)` lie at `32 * lane + 16`.
+    unsafe {
+        keccak_p1600_sha3_neon_2x_strided(base, rc_ptr, 12);
+        keccak_p1600_sha3_neon_2x_strided(base.add(16), rc_ptr, 12);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
