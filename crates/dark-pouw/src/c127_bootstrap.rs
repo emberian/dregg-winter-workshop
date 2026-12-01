@@ -939,6 +939,258 @@ pub fn mat_vec(mat: &[Vec<u64>], v: &[u64], m: u64) -> Vec<u64> {
     mat.iter().map(|row| row.iter().zip(v).fold(0u64, |acc, (&a, &b)| addmod(acc, mulmod(a, b, m), m))).collect()
 }
 
+
+// ---------------------------------------------------------------------------------------------------------
+// Stage 5: polynomial evaluation on ciphertexts, ModRaise and the refresh.
+
+impl Toy {
+    /// Adds the integer constant `c` (centred modulo `ct.t`) to every slot: `1` evaluates to `1` in every slot.
+    pub fn add_const(&self, ct: &Ct, c: i64) -> Ct {
+        let mut ct = ct.clone();
+        for j in 0..=ct.lvl {
+            let cj = from_i128(c as i128, self.q[j]);
+            for v in ct.b[j].iter_mut() {
+                *v = addmod(*v, cj, self.q[j]);
+            }
+        }
+        ct
+    }
+
+    /// The trivial encryption `(c, 0)` of a constant at level `lvl`.
+    fn const_ct(&self, c: i64, t: u64, lvl: usize) -> Ct {
+        let zero = vec![vec![0u64; self.len()]; lvl + 1];
+        self.add_const(&Ct { lvl, t, b: zero.clone(), a: zero }, c)
+    }
+
+    /// Divides the plaintext by `p`: requires every slot to be `= 0 (mod p)`. Multiplies by `p^{-1}` modulo the
+    /// ciphertext primes, so `b + a s = p y + t E` becomes `y + (t / p) E`, plaintext modulus `t / p`.
+    pub fn div_p(&self, ct: &Ct) -> Ct {
+        assert!(ct.t % self.p == 0 && ct.t > self.p);
+        let mut out = self.mul_int_mod_q(ct, |q| invmod(self.p, q).unwrap());
+        out.t /= self.p;
+        out
+    }
+
+    fn mul_int_mod_q(&self, ct: &Ct, c_of: impl Fn(u64) -> u64) -> Ct {
+        let mut ct = ct.clone();
+        for j in 0..=ct.lvl {
+            let qj = self.q[j];
+            let cj = c_of(qj);
+            for v in 0..self.len() {
+                ct.b[j][v] = mulmod(ct.b[j][v], cj, qj);
+                ct.a[j][v] = mulmod(ct.a[j][v], cj, qj);
+            }
+        }
+        ct
+    }
+
+    /// `f(x)` slotwise for `f` with coefficients modulo `x.t` (ascending), with log depth: baby powers
+    /// `x^1 .. x^k`, giant powers `x^(k 2^i)`, and the split `f = f_lo + x^(k 2^(m-1)) f_hi`. Depth
+    /// `log2 k + 1 + m` for `deg f < k 2^m`.
+    pub fn eval_poly(&self, x: &Ct, coeffs: &[u64]) -> Ct {
+        let len = coeffs.len();
+        let k = 1usize << ((len as f64).sqrt().log2().round() as u32).max(1);
+        let mut baby: Vec<Option<Ct>> = vec![None; k + 1];
+        baby[1] = Some(x.clone());
+        for i in 2..=k {
+            let hi = 1usize << (usize::BITS - 1 - i.leading_zeros());
+            let lo = i - hi;
+            baby[i] = Some(if lo == 0 {
+                let h = baby[hi / 2].as_ref().unwrap();
+                self.mul(h, h)
+            } else {
+                self.mul(baby[hi].as_ref().unwrap(), baby[lo].as_ref().unwrap())
+            });
+        }
+        let baby: Vec<Ct> = baby.into_iter().skip(1).map(Option::unwrap).collect(); // baby[i - 1] = x^i
+        let mut m = 0;
+        while k << m < len {
+            m += 1;
+        }
+        let mut giant = vec![baby[k - 1].clone()];
+        for i in 1..m {
+            let g = giant[i - 1].clone();
+            giant.push(self.mul(&g, &g));
+        }
+        self.eval_rec(coeffs, k, m, &baby, &giant, x.t)
+    }
+
+    fn eval_rec(&self, c: &[u64], k: usize, m: usize, baby: &[Ct], giant: &[Ct], t: u64) -> Ct {
+        if m == 0 {
+            // `c_0 + sum_{1 <= i < k} c_i x^i`, then one mod-switch.
+            let mut acc: Option<Ct> = None;
+            for (i, &ci) in c.iter().enumerate().skip(1) {
+                if ci == 0 {
+                    continue;
+                }
+                let term = self.mul_int(&baby[i - 1], centered(ci, t));
+                acc = Some(match acc {
+                    None => term,
+                    Some(a) => self.add(&a, &term),
+                });
+            }
+            let c0 = centered(c.first().copied().unwrap_or(0), t);
+            return match acc {
+                None => self.const_ct(c0, t, baby[k - 1].lvl.saturating_sub(1)),
+                Some(mut a) => {
+                    self.mod_switch(&mut a);
+                    self.add_const(&a, c0)
+                }
+            };
+        }
+        let split = (k << (m - 1)).min(c.len());
+        let lo = self.eval_rec(&c[..split], k, m - 1, baby, giant, t);
+        if split == c.len() || c[split..].iter().all(|&v| v == 0) {
+            return lo;
+        }
+        let hi = self.eval_rec(&c[split..], k, m - 1, baby, giant, t);
+        self.add(&lo, &self.mul(&giant[m - 1], &hi))
+    }
+
+    /// ModRaise of a level-0 ciphertext with plaintext modulus `p^2` to an encryption of
+    /// `w = p x + J (mod p^3)` under plaintext modulus `p^3`, `x` the plaintext coefficients and
+    /// `|J| <= (1 + 14 |s|_1) / 2 + 1` (BGV form, eprint 2022/1363 eq. 8, with `q_0 = 1 mod p^3`):
+    /// `c'_i = [p c_i]_{q_0}`, `w = [c'_0 + c'_1 s]_{p^3}`, evaluated as `c'_0 + c'_1 Enc(s)`.
+    pub fn mod_raise(&self, ct: &Ct, bk: &Ct) -> Ct {
+        assert_eq!(ct.lvl, 0, "ModRaise starts from level 0");
+        assert_eq!(ct.t, self.p * self.p);
+        let (q0, t3) = (self.q[0], self.p.pow(3));
+        assert_eq!(bk.t, t3);
+        let raise = |c: &Vec<u64>| -> Vec<u64> {
+            self.tr[0].inverse(c).iter().map(|&v| from_i128(centered(mulmod(v, self.p, q0), q0) as i128, t3)).collect()
+        };
+        let (c0, c1) = (raise(&ct.b[0]), raise(&ct.a[0]));
+        let mut out = self.add_plain(&self.mul_plain(bk, &c1), &c0);
+        self.mod_switch(&mut out);
+        out
+    }
+
+    /// The bootstrapping key: `Enc(s)` with plaintext modulus `p^3` at the top level.
+    pub fn bootstrap_key(&self, rng: &mut ToyRng) -> Ct {
+        let t3 = self.p.pow(3);
+        self.encrypt(&lift(&self.s, t3), t3, self.l - 1, rng)
+    }
+
+    /// Worst-case ModRaise noise digit for this key: `(1 + 14 |s|_1) / 2 + 1`, from the normal-basis table
+    /// (an output coordinate draws on at most 14 table terms per nonzero coordinate of `s`).
+    pub fn noise_digit_bound(&self) -> u64 {
+        let table = normal_basis_mul_table();
+        let per = (0..NW)
+            .flat_map(|b| (0..NW).map(move |k| (b, k)))
+            .map(|(b, k)| (0..NW).map(|a| table[a][b][k].unsigned_abs()).sum::<u64>())
+            .max()
+            .unwrap();
+        let weight = self.s.iter().filter(|&&v| v != 0).count() as u64;
+        (1 + per * weight) / 2 + 1
+    }
+}
+
+/// What a refresh needs besides the evaluator: Galois keys, the bootstrapping key, the three polynomials and the
+/// three slot maps.
+pub struct RefreshKit {
+    pub gk: GaloisKeys,
+    pub bk: Ct,
+    /// Noise digit, modulo `p^3`, bound [`Toy::noise_digit_bound`].
+    pub noise_poly: Vec<u64>,
+    /// Full-range lowest-digit retain modulo `p^2`.
+    pub digit_poly: Vec<u64>,
+    /// Lift of `|y| <= lift_bound` from `y + p g` modulo `p^2`.
+    pub lift_poly: Vec<u64>,
+    pub lift_bound: u64,
+    pub cts_diags: Vec<Vec<u64>>,
+    pub wdec_diags: Vec<Vec<u64>>,
+    pub stc_diags: Vec<Vec<u64>>,
+}
+
+/// One deliberate corruption of the refresh, for the tests that show each step is load-bearing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RefreshMutation {
+    None,
+    /// One coefficient of the full-range digit polynomial plus one.
+    PerturbDigitPolyCoefficient,
+    /// The noise digit is not subtracted before the division by `p`.
+    SkipNoiseDigit,
+    /// One entry of one CoeffToSlot diagonal plus one.
+    PerturbCoeffToSlotDiagonal,
+}
+
+impl RefreshKit {
+    pub fn new(toy: &Toy, lift_bound: u64, rng: &mut ToyRng) -> Self {
+        let gk = toy.galois_keys(rng);
+        let bk = toy.bootstrap_key(rng);
+        let p = toy.p;
+        let noise_poly = digit_retain_poly(p, 3, toy.noise_digit_bound());
+        let digit_poly = digit_retain_poly(p, 2, (p - 1) / 2);
+        let lift_poly = digit_retain_poly(p, 2, lift_bound);
+        let cts_diags = matrix_diagonals(&coeff_to_slot_matrix(toy.plain_tr(p.pow(3))), &gk.src);
+        let wdec_diags = matrix_diagonals(&w_decode_matrix(toy.plain_tr(p * p)), &gk.src);
+        let stc_diags = matrix_diagonals(&values_to_plaintext_matrix(toy.plain_tr(p * p)), &gk.src);
+        Self { gk, bk, noise_poly, digit_poly, lift_poly, lift_bound, cts_diags, wdec_diags, stc_diags }
+    }
+}
+
+impl Toy {
+    /// Exact refresh with truncation: a ciphertext with plaintext modulus `p^2` and C127 values `v` becomes a
+    /// fresh-level ciphertext with C127 values `round(v M / p)`, provided `|v M| < p^2 / 2` and
+    /// `|round(v M / p)| <= kit.lift_bound` (the caller's bound; the refresh cannot see the plaintext).
+    ///
+    /// Steps: multiply by `M`; ModRaise (`w = p x + J` modulo `p^3`); CoeffToSlot; subtract the noise digit `J`
+    /// and divide by `p` (modulus `p^2`); `W`-decode to the values `u = v M`; subtract the lowest digit of `u` and
+    /// divide by `p` (modulus `p`, slots `round(u / p) mod p`); reinterpret modulo `p^2` (BGV: the top digit is
+    /// the old noise modulo `p`) and lift; `W`-encode and SlotToCoeff.
+    pub fn refresh(&self, ct: &Ct, mult: i64, kit: &RefreshKit, mutation: RefreshMutation) -> Ct {
+        let p = self.p;
+        assert_eq!(ct.t, p * p, "the refresh input has plaintext modulus p^2");
+        let mut x = ct.clone();
+        self.mod_switch_to(&mut x, 0);
+        let x = self.mul_int(&x, mult);
+        let w = self.mod_raise(&x, &kit.bk);
+        let mut cts = kit.cts_diags.clone();
+        if mutation == RefreshMutation::PerturbCoeffToSlotDiagonal {
+            cts[7][11] = addmod(cts[7][11], 1, p.pow(3));
+        }
+        let w = self.linear_map(&w, &cts, &kit.gk);
+        let px = if mutation == RefreshMutation::SkipNoiseDigit {
+            w
+        } else {
+            let j = self.eval_poly(&w, &kit.noise_poly);
+            self.add(&w, &self.neg(&j))
+        };
+        let xs = self.div_p(&px);
+        let u = self.linear_map(&xs, &kit.wdec_diags, &kit.gk);
+        let mut digit = kit.digit_poly.clone();
+        if mutation == RefreshMutation::PerturbDigitPolyCoefficient {
+            let mid = digit.len() / 2;
+            digit[mid] = addmod(digit[mid], 1, p * p);
+        }
+        let u0 = self.eval_poly(&u, &digit);
+        let mut y = self.div_p(&self.add(&u, &self.neg(&u0)));
+        y.t = p * p;
+        let y = self.eval_poly(&y, &kit.lift_poly);
+        self.linear_map(&y, &kit.stc_diags, &kit.gk)
+    }
+
+    /// The client refresh the server-side one must reproduce: decrypt, `round(v M / p)` on the C127 values,
+    /// re-encrypt at level `lvl`.
+    pub fn client_refresh(&self, ct: &Ct, mult: i64, lvl: usize, rng: &mut ToyRng) -> Ct {
+        let p = self.p;
+        let t = p * p;
+        let tr = self.plain_tr(t);
+        let vals = tr.decode_values(&self.decrypt(ct).0);
+        let out: Vec<u64> = vals
+            .iter()
+            .map(|&v| {
+                let u = centered(v, t) as i128 * mult as i128;
+                assert!(u.unsigned_abs() < (t / 2) as u128, "|v M| must stay below p^2 / 2");
+                let r = (u as f64 / p as f64).round() as i128;
+                debug_assert_eq!((u - r * p as i128).unsigned_abs() as u64 <= p / 2, true);
+                from_i128(r, t)
+            })
+            .collect();
+        self.encrypt(&tr.encode_values(&out), t, lvl, rng)
+    }
+}
+
 /// Signed coefficients modulo `q`.
 fn lift(v: &[i64], q: u64) -> Vec<u64> {
     v.iter().map(|&x| from_i128(x as i128, q)).collect()
@@ -1302,5 +1554,135 @@ mod tests {
         let mut diags = matrix_diagonals(&coeff_to_slot_matrix(&tr), &gk.src);
         diags[7][11] = addmod(diags[7][11], 1, t);
         assert_ne!(tr.forward(&toy.decrypt(&toy.linear_map(&ct, &diags, &gk)).0), m);
+    }
+
+    // ----- stage 5 -----
+
+    /// Chain length for the refresh: 41 levels of depth plus margin.
+    const REFRESH_LEVELS: usize = 44;
+    const LIFT_BOUND: u64 = 64;
+
+    fn refresh_setup() -> &'static (Toy, RefreshKit) {
+        static SETUP: std::sync::OnceLock<(Toy, RefreshKit)> = std::sync::OnceLock::new();
+        SETUP.get_or_init(|| {
+            let mut rng = Rng(50);
+            let toy = Toy::new(TOY_N, TOY_P, REFRESH_LEVELS, &mut rng);
+            let kit = RefreshKit::new(&toy, LIFT_BOUND, &mut rng);
+            (toy, kit)
+        })
+    }
+
+    /// Values `v` with `|round(v M / p)| <= LIFT_BOUND` (so also `|v M| < p^2 / 2`), including the extremes.
+    fn refresh_values(rng: &mut Rng, len: usize, mult: i64) -> Vec<i64> {
+        let lim = ((LIFT_BOUND as i64) * TOY_P as i64 + (TOY_P as i64 - 1) / 2) / mult;
+        let mut v: Vec<i64> = (0..len).map(|_| rng.below(2 * lim as u64 + 1) as i64 - lim).collect();
+        v[0] = lim;
+        v[1] = -lim;
+        v[2] = 0;
+        v
+    }
+
+    fn encrypt_values(toy: &Toy, v: &[i64], lvl: usize, rng: &mut Rng) -> Ct {
+        let t = TOY_P * TOY_P;
+        let tr = toy.plain_tr(t);
+        toy.encrypt(&tr.encode_values(&lift(v, t)), t, lvl, rng)
+    }
+
+    fn decrypt_values(toy: &Toy, ct: &Ct) -> Vec<i64> {
+        let tr = toy.plain_tr(ct.t);
+        tr.decode_values(&toy.decrypt(ct).0).iter().map(|&x| centered(x, ct.t)).collect()
+    }
+
+    fn rounded(v: &[i64], mult: i64) -> Vec<i64> {
+        v.iter().map(|&x| ((x * mult) as f64 / TOY_P as f64).round() as i64).collect()
+    }
+
+    #[test]
+    fn eval_poly_on_ciphertexts_is_the_slotwise_polynomial() {
+        let (toy, mut rng) = toy(16, 51);
+        let t = TOY_P.pow(2);
+        let tr = toy.plain_tr(t).clone();
+        let m = rand_plain(&mut rng, toy.len(), t);
+        let ct = toy.encrypt(&m, t, 15, &mut rng);
+        for deg in [1usize, 2, 5, 17, 100, 257] {
+            let f = rand_plain(&mut rng, deg + 1, t);
+            let want: Vec<u64> = tr.forward(&m).iter().map(|&x| poly_eval(&f, x, t)).collect();
+            assert_eq!(tr.forward(&toy.decrypt(&toy.eval_poly(&ct, &f)).0), want, "deg {deg}");
+        }
+    }
+
+    #[test]
+    fn mod_raise_gives_p_x_plus_a_bounded_noise_digit() {
+        let (toy, mut rng) = toy(3, 52);
+        let bk = toy.bootstrap_key(&mut rng);
+        let (t2, t3) = (TOY_P * TOY_P, TOY_P.pow(3));
+        let bound = toy.noise_digit_bound() as i64;
+        let m = rand_plain(&mut rng, toy.len(), t2);
+        let ct = toy.encrypt(&m, t2, 0, &mut rng);
+        let w = toy.decrypt(&toy.mod_raise(&ct, &bk)).0;
+        for (&wi, &mi) in w.iter().zip(&m) {
+            let mc = centered(mi, t2) as i128;
+            let j = centered(submod(wi, from_i128(TOY_P as i128 * mc, t3), t3), t3);
+            assert!(j.abs() <= bound, "noise digit {j} above {bound}");
+        }
+    }
+
+    #[test]
+    fn refresh_is_bit_exact_against_decrypt_round_reencrypt() {
+        let (toy, kit) = refresh_setup();
+        let mut rng = Rng(53);
+        for mult in [1i64, 7] {
+            let v = refresh_values(&mut rng, toy.len(), mult);
+            let ct = encrypt_values(toy, &v, 0, &mut rng);
+            let out = toy.refresh(&ct, mult, kit, RefreshMutation::None);
+            assert!(out.lvl >= 1, "level {} left after the refresh", out.lvl);
+            let client = toy.client_refresh(&ct, mult, out.lvl, &mut rng);
+            let got = decrypt_values(toy, &out);
+            assert_eq!(got, rounded(&v, mult), "M = {mult}");
+            assert_eq!(got, decrypt_values(toy, &client), "M = {mult}");
+        }
+    }
+
+    #[test]
+    fn refresh_composes_with_plaintext_products_three_times() {
+        let (toy, kit) = refresh_setup();
+        let mut rng = Rng(54);
+        let mut v = refresh_values(&mut rng, toy.len(), 1);
+        let mut ct = encrypt_values(toy, &v, 0, &mut rng);
+        for round in 0..3 {
+            ct = toy.refresh(&ct, 1, kit, RefreshMutation::None);
+            v = rounded(&v, 1);
+            assert_eq!(decrypt_values(toy, &ct), v, "round {round}");
+            // A plaintext product that brings the values back up: `|y| <= 64` times 3,000 stays below the bound.
+            ct = toy.mul_int(&ct, 3000);
+            v = v.iter().map(|&x| x * 3000).collect();
+            assert_eq!(decrypt_values(toy, &ct), v, "round {round}, after the product");
+        }
+    }
+
+    fn refresh_with(mutation: RefreshMutation) -> (Vec<i64>, Vec<i64>) {
+        let (toy, kit) = refresh_setup();
+        let mut rng = Rng(55);
+        let v = refresh_values(&mut rng, toy.len(), 1);
+        let ct = encrypt_values(toy, &v, 0, &mut rng);
+        (decrypt_values(toy, &toy.refresh(&ct, 1, kit, mutation)), rounded(&v, 1))
+    }
+
+    #[test]
+    fn refresh_with_a_perturbed_digit_polynomial_coefficient_is_wrong() {
+        let (got, want) = refresh_with(RefreshMutation::PerturbDigitPolyCoefficient);
+        assert_ne!(got, want);
+    }
+
+    #[test]
+    fn refresh_without_the_noise_digit_step_is_wrong() {
+        let (got, want) = refresh_with(RefreshMutation::SkipNoiseDigit);
+        assert_ne!(got, want);
+    }
+
+    #[test]
+    fn refresh_with_a_perturbed_coeff_to_slot_diagonal_is_wrong() {
+        let (got, want) = refresh_with(RefreshMutation::PerturbCoeffToSlotDiagonal);
+        assert_ne!(got, want);
     }
 }
