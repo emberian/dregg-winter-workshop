@@ -35,6 +35,8 @@
 
 #[path = "bonsai27b_full_layer0_3proc/layer.rs"]
 mod layer;
+#[path = "bonsai27b_full_layer0_3proc/argmax.rs"]
+mod argmax;
 #[path = "bonsai27b_full_layer0_3proc/layer_rns.rs"]
 mod layer_rns;
 #[path = "bonsai27b_full_layer0_3proc/model.rs"]
