@@ -608,17 +608,30 @@ struct Batch {
     queries: u32,
     /// Dispatches recorded in the open command buffer.
     pending: u32,
-    /// Per-dispatch GPU time of every dispatch submitted so far in this batch, in milliseconds.
+    /// Whether per-dispatch timestamps were enabled when this command buffer began recording.
+    profile_dispatches: bool,
+    /// Buffers written since the last compute barrier in the open command buffer.
+    written: Vec<U64Handle>,
+    /// Buffers read since the last compute barrier in the open command buffer.
+    read: Vec<U64Handle>,
+    /// Total compute barriers emitted across this batch.
+    barriers: u64,
+    /// Per-dispatch GPU time of every dispatch submitted so far in this batch, in milliseconds (empty when
+    /// `profile_dispatches` is false).
     times: Vec<f64>,
+    /// Total GPU timestamp interval across submissions of this batch, in milliseconds.
+    gpu_ms: f64,
     /// Host wall time spent in submissions of this batch, and their number.
     wall_ms: f64,
     submissions: u32,
 }
 
-/// What [`VkCompute::end_batch`] returns: one GPU time per recorded dispatch, in order, and the host wall time of
-/// the submissions.
+/// What [`VkCompute::end_batch`] returns: per-dispatch GPU times (when `profile_dispatches` is set),
+/// total GPU time, barrier count, and host wall time of the submissions.
 pub struct BatchTimes {
     pub dispatch_ms: Vec<f64>,
+    pub gpu_ms: f64,
+    pub barriers: u64,
     pub wall_ms: f64,
     pub submissions: u32,
 }
@@ -674,6 +687,10 @@ pub struct VkCompute {
     ts_mask: u64,
     /// Batch state: `Some` between `begin_batch` and `end_batch`.
     batch: Option<Batch>,
+    /// When `true`, `begin_batch` records a `PIPE_BOTTOM` timestamp and barrier after every dispatch for
+    /// per-kernel profiling. When `false` (default), only true buffer-hazard barriers and start/end
+    /// submission timestamps are emitted so independent dispatches overlap across CUs.
+    pub profile_dispatches: bool,
     /// Bytes of workgroup memory a compute shader may use.
     pub max_shared_memory: u32,
     /// Staging for downloads, in host-cached memory when the device offers it: reading back through
@@ -941,6 +958,7 @@ impl VkCompute {
             ts_period_ns: f32::from_le_bytes(pr.limits[LIMIT_TIMESTAMP_PERIOD..LIMIT_TIMESTAMP_PERIOD + 4].try_into().unwrap()) as f64,
             ts_mask: u64::MAX,
             batch: None,
+            profile_dispatches: false,
             max_shared_memory: u32::from_le_bytes(pr.limits[LIMIT_MAX_COMPUTE_SHARED..LIMIT_MAX_COMPUTE_SHARED + 4].try_into().unwrap()),
             readback: None,
             device_name,
@@ -1378,7 +1396,6 @@ impl VkCompute {
         let st = self.readback.as_ref().unwrap();
         unsafe {
             core::ptr::copy_nonoverlapping(st.ptr, out.as_mut_ptr(), out.len());
-            core::ptr::write_bytes(st.ptr, 0, padded as usize);
         }
         Ok(())
     }
@@ -1420,8 +1437,17 @@ impl VkCompute {
     }
 
     /// Dispatch `groups` workgroups of `pipe` with `bufs[b]` at binding `b` and push constants `push`; returns
-    /// the host wall time of submit + fence wait in milliseconds.
+    /// the host wall time of submit + fence wait in milliseconds. Conservatively assumes all bindings may be
+    /// written for batch hazard tracking; use [`Self::run_rw`] to enable concurrent overlap of independent
+    /// dispatches across CUs.
     pub fn run(&mut self, pipe: PipeId, bufs: &[&GpuBuffer], push: &[u8], groups: [u32; 3]) -> Result<f64, String> {
+        self.run_rw(pipe, bufs, u32::MAX, push, groups)
+    }
+
+    /// Dispatch `groups` workgroups of `pipe` with explicit `write_mask` (bit `b` is 1 iff binding `b` is
+    /// written by the shader). In batch mode (`profile_dispatches == false`), compute barriers are emitted
+    /// only when a true RAW, WAW, or WAR buffer hazard occurs against prior dispatches since the last barrier.
+    pub fn run_rw(&mut self, pipe: PipeId, bufs: &[&GpuBuffer], write_mask: u32, push: &[u8], groups: [u32; 3]) -> Result<f64, String> {
         let n_bindings = self.pipes[pipe.0].n_bindings;
         if bufs.len() != n_bindings as usize {
             return Err(format!("{} buffers for {} bindings", bufs.len(), n_bindings));
@@ -1429,7 +1455,8 @@ impl VkCompute {
         if groups.contains(&0) {
             return Ok(0.0);
         }
-        let key = (pipe.0, bufs.iter().map(|b| b.buf).collect::<Vec<_>>());
+        let handles: Vec<U64Handle> = bufs.iter().map(|b| b.buf).collect();
+        let key = (pipe.0, handles.clone());
         let dset = match self.sets.get(&key) {
             Some(&s) => s,
             None => {
@@ -1448,18 +1475,18 @@ impl VkCompute {
             }
         };
         if self.batch.is_some() {
-            self.record_dispatch(pipe.0, dset, push, groups)?;
+            self.record_dispatch(pipe.0, dset, &handles, write_mask, push, groups)?;
             return Ok(0.0);
         }
         self.submit_dispatch(&self.pipes[pipe.0], dset, push, groups)
     }
 
-    /// Starts recording: until [`Self::end_batch`], [`Self::run`] records instead of submitting.
+    /// Starts recording: until [`Self::end_batch`], [`Self::run`] / [`Self::run_rw`] records instead of submitting.
     pub fn begin_batch(&mut self) -> Result<(), String> {
         if self.batch.is_some() {
             return Err("batch already open".into());
         }
-        self.batch = Some(Batch::default());
+        self.batch = Some(Batch { profile_dispatches: self.profile_dispatches, ..Batch::default() });
         Ok(())
     }
 
@@ -1467,16 +1494,31 @@ impl VkCompute {
     pub fn end_batch(&mut self) -> Result<BatchTimes, String> {
         self.flush()?;
         let b = self.batch.take().ok_or("no batch open")?;
-        Ok(BatchTimes { submissions: b.submissions, dispatch_ms: b.times, wall_ms: b.wall_ms })
+        Ok(BatchTimes {
+            dispatch_ms: b.times,
+            gpu_ms: b.gpu_ms,
+            barriers: b.barriers,
+            wall_ms: b.wall_ms,
+            submissions: b.submissions,
+        })
     }
 
-    fn record_dispatch(&mut self, pipe: usize, dset: U64Handle, push: &[u8], groups: [u32; 3]) -> Result<(), String> {
+    fn record_dispatch(
+        &mut self,
+        pipe: usize,
+        dset: U64Handle,
+        handles: &[U64Handle],
+        write_mask: u32,
+        push: &[u8],
+        groups: [u32; 3],
+    ) -> Result<(), String> {
         let p = &self.pipes[pipe];
         if push.len() != p.push_size as usize {
             return Err(format!("push block of {} bytes, pipeline expects {}", push.len(), p.push_size));
         }
         let (pipeline, playout, push_size) = (p.pipeline, p.playout, p.push_size);
-        let needs_flush = self.batch.as_ref().is_some_and(|b| b.recording && b.queries >= MAX_QUERIES);
+        let prof = self.batch.as_ref().unwrap().profile_dispatches;
+        let needs_flush = self.batch.as_ref().is_some_and(|b| b.recording && prof && b.queries >= MAX_QUERIES);
         if needs_flush {
             self.flush()?;
         }
@@ -1485,12 +1527,37 @@ impl VkCompute {
             self.begin()?;
             if self.qpool != 0 {
                 unsafe {
-                    (self.f.cmd_reset_query_pool)(self.cmd, self.qpool, 0, MAX_QUERIES);
+                    (self.f.cmd_reset_query_pool)(self.cmd, self.qpool, 0, if prof { MAX_QUERIES } else { 2 });
                     (self.f.cmd_write_timestamp)(self.cmd, PIPE_BOTTOM, self.qpool, 0);
                 }
             }
             let b = self.batch.as_mut().unwrap();
-            (b.recording, b.queries, b.pending) = (true, 1, 0);
+            b.recording = true;
+            b.queries = 1;
+            b.pending = 0;
+            b.written.clear();
+            b.read.clear();
+        }
+        // Hazard detection: emit a compute barrier BEFORE this dispatch only if it reads a buffer
+        // written since the last barrier (RAW), writes a buffer written since the last barrier (WAW),
+        // or writes a buffer read since the last barrier (WAR).
+        let need_barrier = {
+            let b = self.batch.as_ref().unwrap();
+            if prof {
+                false // per-dispatch profiling already emits a post-dispatch barrier below
+            } else {
+                handles.iter().enumerate().any(|(idx, &h)| {
+                    let is_write = idx < 32 && ((write_mask >> idx) & 1) != 0;
+                    b.written.contains(&h) || (is_write && b.read.contains(&h))
+                })
+            }
+        };
+        if need_barrier {
+            self.barrier(PIPE_COMPUTE, ACC_SHADER_WRITE, PIPE_COMPUTE, ACC_SHADER_READ | ACC_SHADER_WRITE);
+            let b = self.batch.as_mut().unwrap();
+            b.written.clear();
+            b.read.clear();
+            b.barriers += 1;
         }
         unsafe {
             (self.f.cmd_bind_pipeline)(self.cmd, BIND_POINT_COMPUTE, pipeline);
@@ -1500,13 +1567,29 @@ impl VkCompute {
             }
             (self.f.cmd_dispatch)(self.cmd, groups[0], groups[1], groups[2]);
         }
-        self.barrier(PIPE_COMPUTE, ACC_SHADER_WRITE, PIPE_COMPUTE | PIPE_TRANSFER, ACC_SHADER_READ | ACC_SHADER_WRITE | ACC_TRANSFER_READ);
-        let b = self.batch.as_mut().unwrap();
-        if self.qpool != 0 {
-            unsafe { (self.f.cmd_write_timestamp)(self.cmd, PIPE_BOTTOM, self.qpool, b.queries) };
+        if prof {
+            self.barrier(PIPE_COMPUTE, ACC_SHADER_WRITE, PIPE_COMPUTE | PIPE_TRANSFER, ACC_SHADER_READ | ACC_SHADER_WRITE | ACC_TRANSFER_READ);
+            let b = self.batch.as_mut().unwrap();
+            if self.qpool != 0 {
+                unsafe { (self.f.cmd_write_timestamp)(self.cmd, PIPE_BOTTOM, self.qpool, b.queries) };
+            }
+            b.queries += 1;
+            b.barriers += 1;
+            b.pending += 1;
+        } else {
+            let b = self.batch.as_mut().unwrap();
+            for (idx, &h) in handles.iter().enumerate() {
+                let is_write = idx < 32 && ((write_mask >> idx) & 1) != 0;
+                if is_write {
+                    if !b.written.contains(&h) {
+                        b.written.push(h);
+                    }
+                } else if !b.read.contains(&h) {
+                    b.read.push(h);
+                }
+            }
+            b.pending += 1;
         }
-        b.queries += 1;
-        b.pending += 1;
         Ok(())
     }
 
@@ -1517,17 +1600,27 @@ impl VkCompute {
         if !b.recording {
             return Ok(());
         }
-        let (queries, pending) = (b.queries, b.pending);
+        let (prof, mut queries, pending) = (b.profile_dispatches, b.queries, b.pending);
+        if !prof {
+            // Make all written compute outputs visible to subsequent transfers/submissions, and capture
+            // one end-of-submission GPU timestamp.
+            self.barrier(PIPE_COMPUTE, ACC_SHADER_WRITE, PIPE_COMPUTE | PIPE_TRANSFER, ACC_SHADER_READ | ACC_SHADER_WRITE | ACC_TRANSFER_READ);
+            if self.qpool != 0 {
+                unsafe { (self.f.cmd_write_timestamp)(self.cmd, PIPE_BOTTOM, self.qpool, 1) };
+                queries = 2;
+            }
+        }
         let t0 = std::time::Instant::now();
         let res = self.submit_wait();
         let wall = t0.elapsed().as_secs_f64() * 1e3;
         let b = self.batch.as_mut().unwrap();
         b.recording = false;
+        b.written.clear();
+        b.read.clear();
         b.wall_ms += wall;
         b.submissions += 1;
-        b.times.reserve(pending as usize);
         res?;
-        if self.qpool != 0 {
+        if self.qpool != 0 && queries >= 2 {
             let mut ts = vec![0u64; queries as usize];
             check("vkGetQueryPoolResults", unsafe {
                 (self.f.get_query_pool_results)(
@@ -1542,12 +1635,17 @@ impl VkCompute {
                 )
             })?;
             let period = self.ts_period_ns;
-            let b = self.batch.as_mut().unwrap();
-            // Timestamps count modulo 2^timestampValidBits.
             let mask = self.ts_mask;
-            b.times.extend(ts.windows(2).map(|w| (w[1].wrapping_sub(w[0]) & mask) as f64 * period * 1e-6));
-        } else {
             let b = self.batch.as_mut().unwrap();
+            let total_ms = (ts[queries as usize - 1].wrapping_sub(ts[0]) & mask) as f64 * period * 1e-6;
+            b.gpu_ms += total_ms;
+            if prof {
+                b.times.reserve(pending as usize);
+                b.times.extend(ts.windows(2).map(|w| (w[1].wrapping_sub(w[0]) & mask) as f64 * period * 1e-6));
+            }
+        } else if prof {
+            let b = self.batch.as_mut().unwrap();
+            b.times.reserve(pending as usize);
             b.times.extend(std::iter::repeat_n(f64::NAN, pending as usize));
         }
         Ok(())

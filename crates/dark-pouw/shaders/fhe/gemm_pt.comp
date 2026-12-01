@@ -1,20 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-// Plaintext-weight matrix product over ciphertext coefficients (C127CtCt::matmul_plain on the device):
-//   out[j][i] = sum_k w[k][j] c[k][i] mod p,
-// c the residues of one (prime, component) of K channel ciphertexts ([k * rows + i], Montgomery, canonical),
-// w a signed int8 matrix. Nothing here depends on the ring: the map is linear on the stored words.
+// Plaintext-weight matrix product over 54-bit ciphertext coefficients (C127CtCt::matmul_plain on GPU):
+//   out[j][i] = sum_k w[k][j] c[k][i] mod p
 //
-// Weights arrive offset to unsigned bytes, w' = w + 128 in [0, 255], packed 4 consecutive k per uint
-// ([j * k4 + k / 4], zero bytes past K). Residues are 7 bytes, c = sum_u c_u 2^(8u). Then
-//   sum_k w_k c_k = sum_u 2^(8u) D_u - 128 S,   D_u = sum_k w'_k c_u[k],   S = sum_k c_k,
-// and every inner sum over 4 consecutive k is one v_dot4_u32_u8. D_u < 2^32 for up to 66,051 contraction steps
-// (66,051 * 255^2 < 2^32), so the saturating accumulate never saturates; the diagonals are folded into a
-// residue (one Montgomery reduction, hi < 2^17 < p) every 65,536 steps and at the end. Per output and per 4 steps:
-// 7 dot products (the ct x ct GEMM gemm_i8.comp needs 49).
-//
-// mode 0: S128[i] = 128 S mod p, one invocation per point, 256 points per workgroup (grid x only).
-// mode 1: the GEMM. A workgroup of 16 x 16 invocations owns (16 BR) points x (16 BC) outputs.
-// lean/Hfhss/C127CoeffGemm.lean proves the offset, byte and bound facts.
+// Upgrades:
+//   1. Signed `u7 x i8` packed dot4 (`dotPacked4x8AccSatEXT(int(u7_pack), int(w_i8_pack), acc)`):
+//      each 54-bit residue decomposes into 8 unsigned 7-bit chunks in `[0, 127]` (valid non-negative
+//      signed `int8`), multiplied directly against signed `int8` weights `[-128, 127]`. Eliminates
+//      the `+128` weight offset, the `S128` buffer, and the entire `colsum()` HBM pass!
+//      Up to 132,104 steps fit signed `int32` without saturating (`lean/Hfhss/C127Rescale30.lean`);
+//      we fold every `KFOLD = 65536` steps.
+//   2. 2D Infinity-Cache workgroup swizzling (`SWIZZLE_R = 8` row tiles x all column tiles):
+//      each super-strip keeps `8 * 64 = 512` rows of `src` (~21 MB at K=5120) + `W` (26 MB) = 47 MB
+//      100% resident in RX 6750 XT's 96 MB Infinity Cache instead of evicting 1.51 GB 160 times.
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_integer_dot_product : require
@@ -34,93 +31,87 @@
 #define KQ 8u
 #endif
 #define KC (4u * KQ)
-#define NBYTE 7u
-// Contraction steps between folds of the u32 diagonals (at most 66,051: 66,051 * 255^2 < 2^32).
+#define NCHUNK 8u
+#define SWIZZLE_R 8u
+// Steps between folds of signed i32 accumulators (max 132,104: 132,104 * 127 * 128 < 2^31).
 #define KFOLD 65536u
 
 layout(local_size_x = 16, local_size_y = 16) in;
 layout(set = 0, binding = 0) readonly buffer Src { uint64_t src[]; };
 layout(set = 0, binding = 1) readonly buffer Wt { uint wp[]; };
-layout(set = 0, binding = 2) buffer S128 { uint64_t s128[]; };
-layout(set = 0, binding = 3) writeonly buffer Out { uint64_t outv[]; };
-layout(set = 0, binding = 4) readonly buffer Tab { uint64_t tab[]; };
+layout(set = 0, binding = 2) writeonly buffer Out { uint64_t outv[]; };
+layout(set = 0, binding = 3) readonly buffer Tab { uint64_t tab[]; };
 layout(push_constant) uniform Push {
     uint rows;
     uint kdim;
     uint nout;
     uint pb;
-    uint mode;
     uint k4;
+    uint swizzle_r; // super-strip height in row tiles (default SWIZZLE_R = 8)
 } pc;
 
-// [point][byte][k/4] and [output][k/4]
-shared uint sl[TR * NBYTE * KQ];
+// [point][chunk][k/4] (64 * 8 * 8 * 4 B = 16 KiB) and [output][k/4] (32 * 8 * 4 B = 1 KiB)
+shared uint sl[TR * NCHUNK * KQ];
 shared uint sw[TC * KQ];
 
-void colsum() {
-    uint i = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.y * 16u + gl_LocalInvocationID.x;
-    if (i >= pc.rows) {
-        return;
+void fold(inout uint64_t res, int dacc[NCHUNK], uint64_t p, uint64_t mu) {
+    uint64_t plo = 0ul, phi = 0ul, nlo = 0ul, nhi = 0ul;
+    [[unroll]] for (uint u = 0u; u < NCHUNK; u++) {
+        int dv = dacc[u];
+        uint sh = 7u * u;
+        if (dv >= 0) {
+            uint64_t mag = uint64_t(uint(dv));
+            uint64_t t = mag << sh;
+            plo += t;
+            phi += (sh == 0u ? 0ul : (mag >> (64u - sh))) + (plo < t ? 1ul : 0ul);
+        } else {
+            uint64_t mag = uint64_t(uint(-dv));
+            uint64_t t = mag << sh;
+            nlo += t;
+            nhi += (sh == 0u ? 0ul : (mag >> (64u - sh))) + (nlo < t ? 1ul : 0ul);
+        }
     }
-    uint64_t p = tab[pc.pb + TAB_P];
-    uint64_t s = 0ul;
-    for (uint k = 0u; k < pc.kdim; k++) {
-        s = addmod(s, src[k * pc.rows + i], p);
-    }
-    [[unroll]] for (uint d = 0u; d < 7u; d++) {
-        s = addmod(s, s, p);
-    }
-    s128[i] = s;
-}
-
-void fold(inout uint64_t res, uint dacc[NBYTE], uint64_t p, uint64_t mu) {
-    uint64_t lo = 0ul, hi = 0ul;
-    [[unroll]] for (uint u = 0u; u < NBYTE; u++) {
-        uint64_t dv = uint64_t(dacc[u]);
-        uint sh = 8u * u;
-        uint64_t t = dv << sh;
-        lo += t;
-        hi += (sh == 0u ? 0ul : dv >> (64u - sh)) + (lo < t ? 1ul : 0ul);
-    }
-    res = addmod(res, redc(hi, lo, p, mu), p);
+    uint64_t pr = redc(phi, plo, p, mu);
+    uint64_t nr = redc(nhi, nlo, p, mu);
+    res = addmod(res, submod(pr, nr, p), p);
 }
 
 void main() {
-    if (pc.mode == 0u) {
-        colsum();
+    uint swz = pc.swizzle_r == 0u ? 1u : pc.swizzle_r;
+    uint tile_c = gl_WorkGroupID.x / swz;
+    uint tile_r = gl_WorkGroupID.y * swz + (gl_WorkGroupID.x - tile_c * swz);
+    uint rows = pc.rows, K = pc.kdim;
+    uint i0 = tile_r * TR, j0 = tile_c * TC;
+    if (i0 >= rows || j0 >= pc.nout) {
         return;
     }
     uint lr = gl_LocalInvocationID.y, lc = gl_LocalInvocationID.x, lid = lr * 16u + lc;
-    uint rows = pc.rows, K = pc.kdim;
-    uint i0 = gl_WorkGroupID.y * TR, j0 = gl_WorkGroupID.x * TC;
     uint64_t p = tab[pc.pb + TAB_P], mu = tab[pc.pb + TAB_MU];
     uint64_t res[NB];
-    uint dacc[NB][NBYTE];
+    int dacc[NB][NCHUNK];
     [[unroll]] for (uint q = 0u; q < NB; q++) {
         res[q] = 0ul;
-        [[unroll]] for (uint u = 0u; u < NBYTE; u++) {
-            dacc[q][u] = 0u;
+        [[unroll]] for (uint u = 0u; u < NCHUNK; u++) {
+            dacc[q][u] = 0;
         }
     }
-    // Steps accumulated since the last fold: a fold runs before the next chunk could pass KFOLD, whatever KC is.
     uint since = 0u;
     for (uint k0 = 0u; k0 < K; k0 += KC) {
-        // Residues: e -> (point rr fastest, kq), so a wave reads consecutive points of one k.
         for (uint e = lid; e < TR * KQ; e += 256u) {
             uint rr = e % TR, kq = e / TR;
-            uint w[NBYTE];
-            [[unroll]] for (uint u = 0u; u < NBYTE; u++) {
+            uint w[NCHUNK];
+            [[unroll]] for (uint u = 0u; u < NCHUNK; u++) {
                 w[u] = 0u;
             }
             [[unroll]] for (uint t = 0u; t < 4u; t++) {
                 uint k = k0 + 4u * kq + t;
                 uint64_t v = (k < K && i0 + rr < rows) ? src[k * rows + i0 + rr] : 0ul;
-                [[unroll]] for (uint u = 0u; u < NBYTE; u++) {
-                    w[u] |= uint((v >> (8u * u)) & 0xFFul) << (8u * t);
+                [[unroll]] for (uint u = 0u; u < NCHUNK; u++) {
+                    w[u] |= uint((v >> (7u * u)) & 0x7Ful) << (8u * t);
                 }
             }
-            [[unroll]] for (uint u = 0u; u < NBYTE; u++) {
-                sl[(rr * NBYTE + u) * KQ + kq] = w[u];
+            [[unroll]] for (uint u = 0u; u < NCHUNK; u++) {
+                sl[(rr * NCHUNK + u) * KQ + kq] = w[u];
             }
         }
         for (uint e = lid; e < TC * KQ; e += 256u) {
@@ -131,18 +122,18 @@ void main() {
         memoryBarrierShared();
         barrier();
         for (uint kq = 0u; kq < KQ; kq++) {
-            uint a[BR * NBYTE], b[BC];
-            [[unroll]] for (uint s = 0u; s < BR; s++) {
-                [[unroll]] for (uint u = 0u; u < NBYTE; u++) {
-                    a[s * NBYTE + u] = sl[((BR * lr + s) * NBYTE + u) * KQ + kq];
-                }
-            }
+            uint b[BC];
             [[unroll]] for (uint s = 0u; s < BC; s++) {
                 b[s] = sw[(BC * lc + s) * KQ + kq];
             }
-            [[unroll]] for (uint q = 0u; q < NB; q++) {
-                [[unroll]] for (uint u = 0u; u < NBYTE; u++) {
-                    dacc[q][u] = dotPacked4x8AccSatEXT(a[(q / BC) * NBYTE + u], b[q % BC], dacc[q][u]);
+            [[unroll]] for (uint sr = 0u; sr < BR; sr++) {
+                uint base_a = ((BR * lr + sr) * NCHUNK) * KQ + kq;
+                [[unroll]] for (uint u = 0u; u < NCHUNK; u++) {
+                    int av = int(sl[base_a + u * KQ]);
+                    [[unroll]] for (uint sc = 0u; sc < BC; sc++) {
+                        uint q = sr * BC + sc;
+                        dacc[q][u] = dotPacked4x8AccSatEXT(av, int(b[sc]), dacc[q][u]);
+                    }
                 }
             }
         }
@@ -151,8 +142,8 @@ void main() {
             since = 0u;
             [[unroll]] for (uint q = 0u; q < NB; q++) {
                 fold(res[q], dacc[q], p, mu);
-                [[unroll]] for (uint u = 0u; u < NBYTE; u++) {
-                    dacc[q][u] = 0u;
+                [[unroll]] for (uint u = 0u; u < NCHUNK; u++) {
+                    dacc[q][u] = 0;
                 }
             }
         }
@@ -163,8 +154,7 @@ void main() {
     [[unroll]] for (uint q = 0u; q < NB; q++) {
         uint i = i0 + BR * lr + q / BC, j = j0 + BC * lc + q % BC;
         if (i < rows && j < pc.nout) {
-            // res = X 2^-64 (each fold divided by 2^64); montmul by 2^128 restores X, then the offset term.
-            outv[j * rows + i] = submod(montmul(res[q], r2, p, mu), s128[i], p);
+            outv[j * rows + i] = montmul(res[q], r2, p, mu);
         }
     }
 }

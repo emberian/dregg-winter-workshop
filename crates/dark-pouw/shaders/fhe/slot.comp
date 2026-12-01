@@ -1,16 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-// W-slot transform of the Gaussian-period ring: at every point, y_l = sum_w h[(l + w) mod 18] x_w mod p over
-// the 18 slot planes, in place, canonical in [0, p).
-//
-// The Hankel matrix is the cyclic convolution y = h * x~ (x~_v = x_{-v}), evaluated by CRT over
-// x^18 - 1 = Phi_1 Phi_2 Phi_3 Phi_6 Phi_9 Phi_18 exactly as the CPU `SlotConv::apply`: reductions and
-// reconstructions are additions, and the six leaf products cost 1 + 1 + 4 + 4 + 36 + 36 = 82 multiplications
-// in place of 324. The leaf matrices come from the table buffer in Montgomery form with the reconstruction's
-// divisions folded in, so Montgomery inputs give Montgomery outputs.
-//
-// Element e of the buffer holds 18 planes of `plane` points: point g -> base + e 18 plane + l plane + (g mod plane).
+// W-slot transform of the Gaussian-period ring: zero-spill scalarized CRT convolution.
 #version 450
 #extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
 #include "common.glsl"
 
 layout(local_size_x = 64) in;
@@ -35,11 +27,11 @@ void main() {
     uint b0 = pc.base + e * 18u * pc.plane + pt;
     uint64_t p = tab[pc.pb + TAB_P], mu = tab[pc.pb + TAB_MU];
     uint64_t xs[18];
-    for (uint w = 0u; w < 18u; w++) {
+    [[unroll]] for (uint w = 0u; w < 18u; w++) {
         xs[w] = d[b0 + w * pc.plane];
     }
     slot_point(xs, pc.hoff, p, mu);
-    for (uint l = 0u; l < 18u; l++) {
+    [[unroll]] for (uint l = 0u; l < 18u; l++) {
         d[b0 + l * pc.plane] = xs[l];
     }
 }
