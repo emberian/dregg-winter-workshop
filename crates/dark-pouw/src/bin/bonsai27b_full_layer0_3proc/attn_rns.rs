@@ -354,6 +354,20 @@ fn rsqrt_site(w_lo: f64, w_hi: f64, fw: u32, fy: u32) -> RsqrtSite {
     RsqrtSite { table, fw, w_val_bits, fy, y_int_bits, newton, fwn: fw.min(30) }
 }
 
+/// An `rsqrt` site centred on the calibrated range `[c_lo, c_hi]` of `w` (the window `[w_lo, w_hi]` around it): the site
+/// reads `w' = w / 4^c` (the same integer at `2^(fw + 2c)`) with `c = round(log2(c_lo c_hi) / 4)`, so that `y' = w'^-1/2 =
+/// 2^c y` is near 1 on calibrated inputs. [`rsqrt_wide_r`]'s Newton steps hold `y'^2` at `2^20`, which for `y' << 1`
+/// keeps few bits (`y^2 = 3e-4` on `|x0|^2 = 3405` is 303 units, a 0.7% relative error in the fixed point the iteration
+/// settles on). Returns the site (its `fy` the largest the Newton square allows, at most `total_cap - c`) and `c`; the
+/// caller reads `y` at `2^(fy + c)`.
+fn rsqrt_site_centered(w_lo: f64, w_hi: f64, c_lo: f64, c_hi: f64, fw: u32, total_cap: u32) -> (RsqrtSite, u32) {
+    let c = ((c_lo * c_hi).log2() / 4.0).round().max(0.0) as u32;
+    let k = (4f64).powi(c as i32);
+    let probe = rsqrt_site(w_lo / k, w_hi / k, fw + 2 * c, 20);
+    let fy = ((57 - 2 * probe.y_int_bits) / 2).min(total_cap - c);
+    (RsqrtSite { fy, ..probe }, c)
+}
+
 /// Scale of the reciprocal `r = 1 / S`.
 pub const FR: u32 = 34;
 
@@ -468,6 +482,9 @@ pub struct AttnPlan {
     pub rs_in: RsqrtSite,
     /// Scale of `x` in the input norm.
     pub fxn: u32,
+    /// Centring shifts of the two rsqrt sites ([`rsqrt_site_centered`]): `y` at `2^(fy + c)`.
+    pub in_c: u32,
+    pub qk_c: u32,
     pub rs_qk: RsqrtSite,
     /// Scale of the RoPE coefficients.
     pub fc: u32,
@@ -527,13 +544,9 @@ impl AttnPlan {
         let wmin = q_norm.iter().chain(k_norm).map(|g| g.abs() as f64).fold(f64::INFINITY, f64::min).max(1e-3);
         // q / k site: y as precise as rsqrt_wide_r's square allows (`2 fy + 2 y_int_bits + 1 <= 58`); the RoPE scale
         // fills what remains of the truncation's 58 bits: `|out| <= 2^(16 + fy + fc) 23 max|w|` (`|q_i y| <= 1`).
-        let rs_qk = {
-            let probe = rsqrt_site(cal.qk_ss.0 / 16.0, cal.qk_ss.1 * 64.0, 2 * FQK, 20);
-            let fy = ((57 - 2 * probe.y_int_bits) / 2).min(26);
-            RsqrtSite { fy, ..probe }
-        };
+        let (rs_qk, qk_c) = rsqrt_site_centered(cal.qk_ss.0 / 16.0, cal.qk_ss.1 * 64.0, cal.qk_ss.0, cal.qk_ss.1, 2 * FQK, 24);
         let nb = ceil_log2(23.0 * mq.max(mk));
-        let fc = (58 - 16 - rs_qk.fy - nb).min(14);
+        let fc = (58 - 16 - (rs_qk.fy + qk_c) - nb).min(14);
         assert!(fc >= 8, "RoPE coefficients at 2^{fc}: q/k norm weights up to {} leave too few bits", mq.max(mk));
         let rho = 2.0 * (2f64).powi(-(fc as i32)) / (16.0 * wmin) + 1e-4;
         let score_bound = 16.0 * mq * mk * (1.0 + rho).powi(2) + 1e-3;
@@ -567,11 +580,7 @@ impl AttnPlan {
         // Input norm: x at 2^fxn so that |x|^2 < 64 hi fits the spline's 58 bits at 2^(2 fxn); y as precise as the
         // product x y (<= 1) times ln_in sqrt(D) (2^8, |xn| < 2^7 calibrated) allows: fxn + fy + 8 + 7 <= 58.
         let fxn = ((57 - ceil_log2(cal.x_ss.1 * 64.0 * 1.0001)) / 2).min(20);
-        let rs_in = {
-            let probe = rsqrt_site(cal.x_ss.0 / 16.0, cal.x_ss.1 * 64.0, 2 * fxn, 20);
-            let fy = ((57 - 2 * probe.y_int_bits) / 2).min(43 - fxn);
-            RsqrtSite { fy, ..probe }
-        };
+        let (rs_in, in_c) = rsqrt_site_centered(cal.x_ss.0 / 16.0, cal.x_ss.1 * 64.0, cal.x_ss.0, cal.x_ss.1, 2 * fxn, 43 - fxn);
         let s_hi = max_ctx as f64 * max_err.exp() * 1.01;
         let rs_s = recip_site(0.25, s_hi);
         Self {
@@ -579,6 +588,8 @@ impl AttnPlan {
             ln_in: ln_in.iter().map(|&g| qi(g as f64 * sd, 8)).collect(),
             rs_in,
             fxn,
+            in_c,
+            qk_c,
             rs_qk,
             fc,
             rs_s,
@@ -787,8 +798,8 @@ pub fn run_attn_mixer_traced(p: &mut Party, w: &AttnLayer, x0: &W, cache: &mut K
     let sq = p.square_r(&xs); // 2^(2 fxn)
     let ss = row_sums_w(&sq, D);
     let wv = p.add_const_r(&ss, Zm::from_i128(qi(D as f64 * EPS, 2 * fxn)));
-    let y = rsqrt_wide_r(p, &pl.rs_in, &wv); // 2^fy
-    let fxy = fxn + pl.rs_in.fy;
+    let y = rsqrt_wide_r(p, &pl.rs_in, &wv); // 2^(fy + in_c)
+    let fxy = fxn + pl.rs_in.fy + pl.in_c;
     let prd = p.mul_rows_r(&xs, &y, D); // 2^fxy, |.| <= 2^fxy (x y <= 1)
     let prd = prd.lin(|v| linear::scale_cols::<Fp61>(v, &pl.ln_in), |v| linear::scale_cols::<Fm61>(v, &pl.ln_in)); // 2^(fxy + 8)
     // |xn| < 2^7 on layer 3 (calibration: 88.4 on the prompt; the rigorous bound is max|g| sqrt(D)).
@@ -833,9 +844,9 @@ pub fn run_attn_mixer_traced(p: &mut Party, w: &AttnLayer, x0: &W, cache: &mut K
     let sq = p.square_r(&qk16); // 2^32
     let ss = row_sums_w(&sq, AHD);
     let wv = p.add_const_r(&ss, Zm::from_i128(qi(AHD as f64 * EPS, 2 * FQK)));
-    let y = rsqrt_wide_r(p, &pl.rs_qk, &wv); // 2^fy
-    let prd = p.mul_rows_r(&qk16, &y, AHD); // 2^(16 + fy), |.| <= 2^(16 + fy)
-    let fp = 16 + pl.rs_qk.fy + pl.fc;
+    let y = rsqrt_wide_r(p, &pl.rs_qk, &wv); // 2^(fy + qk_c)
+    let prd = p.mul_rows_r(&qk16, &y, AHD); // 2^(16 + fy + qk_c), |q_i y| <= 1
+    let fp = 16 + pl.rs_qk.fy + pl.qk_c + pl.fc;
     let mut rows: Vec<RopeRow> = Vec::with_capacity(t * (NH + NKV));
     for r in 0..t {
         for _h in 0..NH {
@@ -1297,8 +1308,9 @@ mod tests {
         lines.push(line("v", get(o, "v"), &rows(&rf.v, KVD, r0, t)));
         lines.push(line("s", get(o, "s"), &score_rows(&rf.s, r0, t)));
         lines.push(line("m", get(o, "m"), &rf.smax[r0 * NH..(r0 + t) * NH]));
-        // e, S and r against the reference scores shifted by the protocol's own m (softmax is shift-invariant).
-        let (s_ref, m) = (score_rows(&rf.s, r0, t), get(o, "m").to_vec());
+        // e, S, r and the weights against the protocol's own scores s and shift m: what the softmax gates compute from
+        // their input (softmax is shift-invariant). The end-to-end weight error against the reference is reported too.
+        let (s_ref, m) = (get(o, "s").to_vec(), get(o, "m").to_vec());
         let lens: Vec<usize> = (0..t * NH).map(|rho| r0 + rho / NH + 1).collect();
         let mut e_ref = Vec::new();
         let mut at = 0;
@@ -1315,18 +1327,21 @@ mod tests {
         }
         lines.push(line("S", get(o, "S"), &s_sum_ref));
         lines.push(line("r", get(o, "r"), &s_sum_ref.iter().map(|s| 1.0 / s).collect::<Vec<_>>()));
-        // The weights the output uses, w^ = e r^, against the reference softmax, per row (l1), against the bound.
+        // The weights the output uses, w^ = e r, per row (l1): against softmax(s) of the protocol's scores (the gate's
+        // bound) and against the reference softmax (end to end).
         let (e, rc) = (get(o, "e"), get(o, "r"));
         let p_ref = score_rows(&rf.p, r0, t);
-        let (mut worst, mut worst_ratio) = (0f64, 0f64);
+        let (mut worst, mut worst_ratio, mut worst_e2e) = (0f64, 0f64, 0f64);
         let mut at = 0;
         for (rho, &n) in lens.iter().enumerate() {
-            let l1: f64 = (0..n).map(|j| (e[at + j] * rc[rho] - p_ref[at + j]).abs()).sum();
+            let w_own: Vec<f64> = (0..n).map(|j| e_ref[at + j] / s_sum_ref[rho]).collect();
+            let l1: f64 = (0..n).map(|j| (e[at + j] * rc[rho] - w_own[j]).abs()).sum();
             worst = worst.max(l1);
             worst_ratio = worst_ratio.max(l1 / w.plan.weight_l1_bound(n));
+            worst_e2e = worst_e2e.max((0..n).map(|j| (e[at + j] * rc[rho] - p_ref[at + j]).abs()).sum::<f64>());
             at += n;
         }
-        lines.push(format!("  weights: max_row l1 |w^ - w| {worst:.3e}, worst ratio to the stated bound {worst_ratio:.3}"));
+        lines.push(format!("  weights: max_row l1 vs softmax(s) {worst:.3e} (ratio to the stated bound {worst_ratio:.3}); vs the reference softmax {worst_e2e:.3e}"));
         let ou = get(o, "o_unnorm");
         let o_norm: Vec<f64> = ou.iter().enumerate().map(|(i, &x)| x * rc[i / AHD]).collect();
         lines.push(line("o", &o_norm, &rows(&rf.o, OD, r0, t)));
