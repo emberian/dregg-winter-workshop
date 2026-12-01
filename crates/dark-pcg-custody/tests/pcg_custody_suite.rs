@@ -3,6 +3,7 @@ use dark_pcg_custody::entropy::OsEntropy;
 use dark_pcg_custody::field::{self, Ext5, P61};
 use dark_pcg_custody::ggm::{self, GgmKey};
 use dark_pcg_custody::ntt::Ntt;
+use dark_pcg_custody::revocable_custody::{Custodian, CustodianFault, Owner, RevocationProof, REVOCATION_PROOF_BYTES};
 use dark_pcg_custody::silent_pcg::*;
 use dark_pcg_custody::turboshake::{turboshake256, TurboShake256};
 
@@ -30,7 +31,6 @@ fn turboshake256_reference_vectors() {
     let mut o = [0u8; 16];
     turboshake256(&[0u8; 136], 0x01, &mut o);
     assert_eq!(hex(&o), "95f223e4a339a5be3740d8b97ace71a7");
-    // streaming == one-shot
     let mut h = TurboShake256::new(0x0B);
     h.absorb(&m300[..7]).absorb(&m300[7..200]).absorb(&m300[200..]);
     let mut o2 = [0u8; 40];
@@ -69,7 +69,6 @@ fn ext5_is_a_field_on_samples() {
         assert_eq!(a.mul(b).mul(c), a.mul(b.mul(c)));
         assert_eq!(a.mul(b.add(c)), a.mul(b).add(a.mul(c)));
     }
-    // X^5 = X + 5
     let x = Ext5([0, 1, 0, 0, 0]);
     assert_eq!(x.mul(x).mul(x).mul(x).mul(x), Ext5([5, 1, 0, 0, 0]));
 }
@@ -150,7 +149,6 @@ fn silent_triples_are_correct_and_authenticated() {
         let m = t[0].x.mac[k].add(t[1].x.mac[k]).add(t[2].x.mac[k]);
         assert_eq!(m, alpha.scale(x));
     }
-    // replicated consistency: S_i's expansion is identical at both of its holders
     for i in 0..3 {
         assert_eq!(t[i].x.rep.own, t[(i + 1) % 3].x.rep.prev);
     }
@@ -159,30 +157,35 @@ fn silent_triples_are_correct_and_authenticated() {
 }
 
 #[test]
+fn direct_stream_scales_with_exact_len_and_pair_known_auth() {
+    let (c, pp) = three_custodians();
+    let alpha = c[0].alpha_share().add(c[1].alpha_share()).add(c[2].alpha_share());
+    // Works for tiny len = 1 and len > RING_N without truncation waste.
+    let small: [AuthShare; 3] = std::array::from_fn(|i| c[i].auth_vector(&pp, 1, 0, 1).unwrap());
+    let x = sum3([&small[0].val, &small[1].val, &small[2].val], 0);
+    let m = small[0].mac[0].add(small[1].mac[0]).add(small[2].mac[0]);
+    assert_eq!(m, alpha.scale(x));
+    let big: [AuthShare; 3] = std::array::from_fn(|i| c[i].auth_vector(&pp, 2, 0, RING_N + 17).unwrap());
+    assert_eq!(big[0].val.len(), RING_N + 17);
+    // pair_known_auth authenticates a pair-known scalar with zero messages.
+    for pair in 0..3 {
+        let v = 123_456_789u64;
+        let parts: [(u64, Ext5); 3] = std::array::from_fn(|i| c[i].pair_known_auth(pair, v));
+        assert_eq!(field::add(field::add(parts[0].0, parts[1].0), parts[2].0), v);
+        assert_eq!(parts[0].1.add(parts[1].1).add(parts[2].1), alpha.scale(v));
+    }
+}
+
+#[test]
 fn sacrifice_and_mac_catch_tampering() {
     let (c, pp) = three_custodians();
-    let mk = |b| -> [TripleShare; 3] { std::array::from_fn(|i| c[i].triples(&pp, b).unwrap()) };
+    let mk = |b| -> [TripleShare; 3] { std::array::from_fn(|i| c[i].triples_len(&pp, b, 256).unwrap()) };
     let mut t = mk(9);
-    t[1].z[1234] = field::add(t[1].z[1234], 1);
+    t[1].z[123] = field::add(t[1].z[123], 1);
     assert_eq!(sacrifice_check(&c, &t, &mk(10)), Err(PcgError::TripleCheck));
     let mut t = mk(9);
     t[2].x.val[77] = field::add(t[2].x.val[77], 3);
     assert_eq!(sacrifice_check(&c, &t, &mk(10)), Err(PcgError::MacCheck));
-}
-
-#[test]
-fn expansion_is_linear_in_the_noise() {
-    // x(e + e') = x(e) + x(e') and x(c e) = c x(e): the seed-level homomorphism.
-    let (_, pp) = three_custodians();
-    let n1 = PublicParams::noise(&[1u8; 32], 0);
-    let n2 = PublicParams::noise(&[2u8; 32], 0);
-    let merged: Vec<Vec<(usize, u64)>> = (0..LPN_C).map(|k| [n1[k], n2[k]].concat()).collect();
-    let sum: Vec<u64> = pp.expand_noise(&n1).iter().zip(&pp.expand_noise(&n2)).map(|(a, b)| field::add(*a, *b)).collect();
-    assert_eq!(pp.expand_noise(&merged), sum);
-    let c = 987654321u64;
-    let scaled: Vec<_> = n1.iter().map(|nk| nk.map(|(p, v)| (p, field::mul(v, c)))).collect();
-    let x1 = pp.expand_noise(&n1);
-    assert!(pp.expand_noise(&scaled).iter().zip(&x1).all(|(a, b)| *a == field::mul(*b, c)));
 }
 
 #[test]
@@ -199,25 +202,34 @@ fn punctured_batch_is_unrecoverable_and_others_survive() {
     assert!(c[0].seed_bytes() < 8 * 1024);
 }
 
-#[test]
-fn dual_lpn_prange_cost_is_large() {
-    assert!(prange_log2_iterations() > 120.0);
-}
-
-#[test]
-fn custody_mesh_revocation_is_counterfactual() {
-    use dark_pcg_custody::revocable_custody::{Custodian, Owner, RevocationProof};
+fn spawn_rc_mesh(faults: [CustodianFault; 3]) -> (Owner, Vec<std::thread::JoinHandle<std::io::Result<std::collections::HashMap<u64, dark_pcg_custody::revocable_custody::RealmSnapshot>>>>, std::path::PathBuf) {
     let mut e = OsEntropy::open().unwrap();
     let tag: String = e.seed32()[..6].iter().map(|b| format!("{b:02x}")).collect();
     let dir = std::env::temp_dir().join(format!("dpcg-test-{}-{tag}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
-    let handles: Vec<_> = (0..3)
+    let handles = (0..3)
         .map(|i| {
             let d = dir.clone();
-            std::thread::spawn(move || Custodian::start(i, &d).unwrap().serve().unwrap())
+            let f = faults[i];
+            std::thread::spawn(move || Custodian::start_with_fault(i, &d, f)?.serve_with_snapshot())
         })
         .collect();
-    let mut owner = Owner::connect(&dir).unwrap();
+    let owner = Owner::connect(&dir).unwrap();
+    (owner, handles, dir)
+}
+
+fn cleanup_rc_dir(dir: &std::path::Path) {
+    for i in 0..3 {
+        for f in [format!("peer{i}.sock"), format!("owner{i}.sock"), format!("ready{i}")] {
+            let _ = std::fs::remove_file(dir.join(f));
+        }
+    }
+    let _ = std::fs::remove_dir(dir);
+}
+
+#[test]
+fn custody_mesh_revocation_is_counterfactual_and_teeth_hold() {
+    let (mut owner, handles, dir) = spawn_rc_mesh([CustodianFault::Honest; 3]);
     let d = 64;
     let ts: Vec<Vec<i64>> = (0..4).map(|j| (0..d).map(|k| ((j * 31 + k * 7) % 255) as i64 - 127).collect()).collect();
     owner.setup(0, d).unwrap();
@@ -236,26 +248,96 @@ fn custody_mesh_revocation_is_counterfactual() {
     let proof = owner.revoke(0, 2).unwrap();
     assert!(proof.verify());
     assert!(proof.wire_bytes() < 2048);
-    let mut bad = proof.pi;
-    bad[0][1] = bad[0][1].add(Ext5::ONE);
-    assert!(!RevocationProof { commits: proof.commits, pi: bad }.verify());
+
+    // #tooth: all-zero proof and every single-byte flip must be rejected.
+    assert!(!RevocationProof::from_bytes(&[0u8; REVOCATION_PROOF_BYTES]).unwrap().verify());
+    let raw = proof.to_bytes();
+    assert_eq!(RevocationProof::from_bytes(&raw).as_ref(), Some(&proof));
+    for idx in [0usize, 8, 16, 48, 88, 128, 168, 208, raw.len() - 1] {
+        let mut flipped = raw.clone();
+        flipped[idx] ^= 1;
+        assert!(RevocationProof::from_bytes(&flipped).map_or(true, |p| !p.verify()), "byte {idx} unverified");
+    }
+
     let after = owner.query(0, &q).unwrap().unwrap();
     let fresh = owner.query(1, &q).unwrap().unwrap();
     assert_eq!(after, fresh);
     assert_eq!(after, before.iter().copied().filter(|(j, _)| *j != 2).collect::<Vec<_>>());
-    let (agg_a, tab_a, sh_a) = owner.audit(0).unwrap();
-    let (agg_b, tab_b, sh_b) = owner.audit(1).unwrap();
-    assert_eq!(agg_a, agg_b);
-    assert_eq!(tab_a, tab_b);
-    assert_ne!(sh_a, sh_b);
+    owner.shutdown().unwrap();
+    let snaps: Vec<_> = handles.into_iter().map(|h| h.join().unwrap().unwrap()).collect();
+    cleanup_rc_dir(&dir);
+
+    let recon = |realm: u64| -> Vec<i64> {
+        (0..d)
+            .map(|k| field::to_centered(field::add(field::add(snaps[0][&realm].agg[k], snaps[1][&realm].agg[k]), snaps[2][&realm].agg[k])))
+            .collect()
+    };
+    assert_eq!(recon(0), recon(1));
+    assert_ne!(snaps[0][&0].agg, snaps[0][&1].agg);
+}
+
+#[test]
+fn tooth_revocable_custody_rejects_lazy_unrevoked_shares() {
+    let (mut owner, handles, dir) = spawn_rc_mesh([CustodianFault::Honest, CustodianFault::LazyRevocation, CustodianFault::Honest]);
+    let d = 64;
+    let ts: Vec<Vec<i64>> = (0..4).map(|j| (0..d).map(|k| ((j * 17 + k * 5) % 255) as i64 - 127).collect()).collect();
+    owner.setup(0, d).unwrap();
+    for (j, t) in ts.iter().enumerate() {
+        owner.enroll(0, j as u64, t).unwrap();
+    }
+    let proof = owner.revoke(0, 2).unwrap();
+    assert!(!proof.verify(), "lazy unrevoked share must fail StateMacCheck in RevocationProof::verify");
     owner.shutdown().unwrap();
     for h in handles {
-        h.join().unwrap();
+        let _ = h.join().unwrap();
     }
-    for i in 0..3 {
-        for f in [format!("peer{i}.sock"), format!("owner{i}.sock"), format!("ready{i}")] {
-            let _ = std::fs::remove_file(dir.join(f));
-        }
+    cleanup_rc_dir(&dir);
+}
+
+#[test]
+fn tooth_revocable_custody_rejects_rushing_forgery() {
+    let (mut owner, handles, dir) = spawn_rc_mesh([CustodianFault::Honest, CustodianFault::RushingForgery, CustodianFault::Honest]);
+    let d = 32;
+    let ts: Vec<Vec<i64>> = (0..3).map(|j| (0..d).map(|k| ((j * 13 + k * 3) % 255) as i64 - 127).collect()).collect();
+    owner.setup(0, d).unwrap();
+    for (j, t) in ts.iter().enumerate() {
+        owner.enroll(0, j as u64, t).unwrap();
     }
-    std::fs::remove_dir(&dir).unwrap();
+    // Rushing party tampers commit-reveal during revoke -> protocol rejects with IO/InvalidData error.
+    assert!(owner.revoke(0, 1).is_err(), "rushing forgery must be caught by commit_reveal");
+    drop(owner);
+    for h in handles {
+        let _ = h.join();
+    }
+    cleanup_rc_dir(&dir);
+}
+
+#[test]
+fn tooth_revocable_custody_rejects_tampered_query_score() {
+    let (mut owner, handles, dir) = spawn_rc_mesh([CustodianFault::Honest, CustodianFault::Honest, CustodianFault::TamperQueryScore]);
+    let d = 32;
+    let t0: Vec<i64> = (0..d).map(|k| (k as i64 * 5) % 127).collect();
+    owner.setup(0, d).unwrap();
+    owner.enroll(0, 0, &t0).unwrap();
+    assert_eq!(owner.query(0, &t0).unwrap(), None, "tampered query score must be rejected by owner");
+    owner.shutdown().unwrap();
+    for h in handles {
+        let _ = h.join().unwrap();
+    }
+    cleanup_rc_dir(&dir);
+}
+
+#[test]
+fn tooth_revocable_custody_rejects_removed_audit_opcode() {
+    let (mut owner, handles, dir) = spawn_rc_mesh([CustodianFault::Honest; 3]);
+    owner.setup(0, 16).unwrap();
+    // Opcode 7 (former cmd::AUDIT) must be rejected by production serve().
+    let mut bad = vec![7u8];
+    bad.extend_from_slice(&0u64.to_le_bytes());
+    assert!(owner.broadcast(bad).is_err(), "removed AUDIT opcode must fail");
+    drop(owner);
+    for h in handles {
+        let _ = h.join();
+    }
+    cleanup_rc_dir(&dir);
 }

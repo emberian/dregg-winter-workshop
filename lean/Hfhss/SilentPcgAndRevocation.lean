@@ -692,6 +692,43 @@ theorem tooth_refresh_needs_zero_sum :
     recon (R := Int) (fun i => (0 : Int) + (if i = 0 then 1 else 0)) ≠ recon (R := Int) (fun _ => 0) := by
   decide
 
+/-- **Pair-known SPDZ authentication** (`CustodianPcg::pair_known_auth`): for pair `S_j = {j, j+1}`,
+    `j` holds `(v, (α_{S_j} + α_{S_{j-1}}) v)` and `j+1` holds `(0, α_{S_{j+1}} v)`. The value
+    shares reconstruct to `v` and the MAC shares reconstruct to `α v = (α_0 + α_1 + α_2) v`. -/
+theorem pair_known_auth_recon (α : Fin 3 → R) (v : R) :
+    recon (fun i : Fin 3 => if i = 0 then v else 0) = v ∧
+    recon (fun i : Fin 3 =>
+      if i = 0 then (α 0 + α 2) * v else if i = 1 then α 1 * v else 0) = recon α * v := by
+  constructor
+  · unfold recon; simp only [Fin.isValue, ite_true,
+      show ((1 : Fin 3) = 0) = False from by decide,
+      show ((2 : Fin 3) = 0) = False from by decide, ite_false]; grind
+  · unfold recon; simp only [Fin.isValue, ite_true,
+      show ((1 : Fin 3) = 0) = False from by decide,
+      show ((2 : Fin 3) = 0) = False from by decide,
+      show ((2 : Fin 3) = 1) = False from by decide, ite_false]; grind
+
+/-- **Authenticated replicated masked opening** (`Owner::query` / `PlasticOwner::query`): given
+    the custodian-MAC-checked public masked score `u = s + (r_0 + r_1 + r_2)` and the pairwise
+    replicated mask components `(r_0, r_1, r_2)` verified by the owner across pairs, subtracting
+    `r_0 + r_1 + r_2` recovers `s` exactly without revealing `α`. -/
+theorem replicated_masked_open_recon (s : R) (r : Fin 3 → R) :
+    (s + recon r) - recon r = s := by
+  unfold recon; grind
+
+/-- Scalar right-pullout for `dotN`: `Σ_i c_i (u_i s) = (Σ_i c_i u_i) s`. -/
+theorem dotN_scale_right (m : Nat) (c u : Nat → R) (s : R) :
+    dotN m c u * s = dotN m c (fun i => u i * s) := by
+  induction m with
+  | zero => simp only [dotN]; grind
+  | succ m ih => simp only [dotN]; rw [← ih]; grind
+
+/-- **Compact rank-1 query equivalence** (`verifiable_unlearn`): storing rank-1 factors `(U_e, V_e)`
+    and evaluating `(c · U_e)(V_e · q)` equals the dense quadratic form `c^T (U_e V_e^T) q`. -/
+theorem rank1_bilinear_eq_dense (n : Nat) (c u v q : Nat → R) :
+    dotN n c u * dotN n v q = dotN n c (fun i => u i * dotN n v q) :=
+  dotN_scale_right n c u (dotN n v q)
+
 end Custody
 
 /-! ## 9. Axiom audit -/
@@ -739,6 +776,18 @@ end Custody
 /-- info: 'Hfhss.SilentPcg.enroll_recon' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms enroll_recon
+
+/-- info: 'Hfhss.SilentPcg.pair_known_auth_recon' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms pair_known_auth_recon
+
+/-- info: 'Hfhss.SilentPcg.replicated_masked_open_recon' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms replicated_masked_open_recon
+
+/-- info: 'Hfhss.SilentPcg.rank1_bilinear_eq_dense' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms rank1_bilinear_eq_dense
 
 /-- info: 'Hfhss.SilentPcg.tooth_x5_minus_x_factors' depends on axioms: [propext] -/
 #guard_msgs in
