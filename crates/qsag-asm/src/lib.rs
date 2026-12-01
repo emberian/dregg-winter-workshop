@@ -182,6 +182,95 @@ pub fn keccak_f1600_x4_with_backend(state: &mut KeccakState4x, backend: SimdBack
     portable::keccak_f1600_4x_portable(state);
 }
 
+/// Execute 12-round `Keccak-p[1600, 12]` (rounds `12..24`, RFC 9861 `TurboSHAKE256`) across 8
+/// parallel 1600-bit states (`512` bits per lane).
+#[inline]
+pub fn keccak_p1600_12_x8(state: &mut KeccakState8x) {
+    keccak_p1600_12_x8_with_backend(state, detect_backend());
+}
+
+/// Execute `keccak_p1600_12_x8` on a specific [`SimdBackend`] (falling back safely if unsupported).
+pub fn keccak_p1600_12_x8_with_backend(state: &mut KeccakState8x, backend: SimdBackend) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if backend == SimdBackend::X86Avx512GfniVpclmul && cpuid::probe_capabilities().avx512 {
+            // SAFETY: `probe_capabilities().avx512` verified `AVX512F + AVX512VL` and OS ZMM save.
+            unsafe {
+                avx512::keccak_p1600_12_avx512_8x(state);
+            }
+            return;
+        }
+    }
+    if backend != SimdBackend::Portable {
+        let mut lo = KeccakState4x::default();
+        let mut hi = KeccakState4x::default();
+        for (lane, words) in state.0.iter().enumerate() {
+            lo.0[lane] = [words[0], words[1], words[2], words[3]];
+            hi.0[lane] = [words[4], words[5], words[6], words[7]];
+        }
+        keccak_p1600_12_x4_with_backend(&mut lo, backend);
+        keccak_p1600_12_x4_with_backend(&mut hi, backend);
+        for (lane, words) in state.0.iter_mut().enumerate() {
+            *words = [
+                lo.0[lane][0],
+                lo.0[lane][1],
+                lo.0[lane][2],
+                lo.0[lane][3],
+                hi.0[lane][0],
+                hi.0[lane][1],
+                hi.0[lane][2],
+                hi.0[lane][3],
+            ];
+        }
+        volatile_fill(&mut lo.0, [0; 4]);
+        volatile_fill(&mut hi.0, [0; 4]);
+        return;
+    }
+    portable::keccak_p1600_12_8x_portable(state);
+}
+
+/// Execute 12-round `Keccak-p[1600, 12]` (rounds `12..24`, RFC 9861 `TurboSHAKE256`) across 4
+/// parallel 1600-bit states (`256` bits per lane).
+#[inline]
+pub fn keccak_p1600_12_x4(state: &mut KeccakState4x) {
+    keccak_p1600_12_x4_with_backend(state, detect_backend());
+}
+
+/// Execute `keccak_p1600_12_x4` on a specific [`SimdBackend`] (falling back safely if unsupported).
+pub fn keccak_p1600_12_x4_with_backend(state: &mut KeccakState4x, backend: SimdBackend) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if matches!(
+            backend,
+            SimdBackend::X86Avx2Pclmul
+                | SimdBackend::X86Avx2GfniVpclmul
+                | SimdBackend::X86Avx512GfniVpclmul
+        ) && cpuid::probe_capabilities().avx2
+        {
+            // SAFETY: `probe_capabilities().avx2` verified both CPUID AVX2 and OS XCR0 YMM save.
+            unsafe {
+                x86_64_asm::run_keccak_p1600_12_avx2_4x(state);
+            }
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let caps = cpuid::probe_capabilities();
+        if backend == SimdBackend::Aarch64NeonSha3Pmull && caps.aarch64_neon && caps.aarch64_sha3 {
+            let _dit_guard = cpuid::ensure_aarch64_dit_enabled();
+            // SAFETY: `probe_capabilities()` verified runtime `NEON` + `FEAT_SHA3` (`eor3`, `rax1`,
+            // `xar`, `bcax`) before invoking `run_keccak_p1600_12_sha3_neon_4x`.
+            unsafe {
+                aarch64_asm::run_keccak_p1600_12_sha3_neon_4x(state);
+            }
+            return;
+        }
+    }
+    let _ = backend;
+    portable::keccak_p1600_12_4x_portable(state);
+}
+
 /// Execute 256-way bitsliced 3-party symmetric RSS MPC $\chi$-row gate:
 /// `out[x] = s0[x] ^ s0[x+2] ^ (s0[x+1] & (s0[x+2] ^ s1[x+2])) ^ (s1[x+1] & s0[x+2]) ^ r_mask[x]`.
 #[inline]
@@ -1598,6 +1687,129 @@ mod tests {
         }
     }
 
+    /// Independent scalar Keccak-p[1600, 12] (rounds 12..24) reference for differential testing.
+    fn scalar_keccak_p1600_12_ref(state: &mut [u64; 25]) {
+        for &rc in &KECCAK_ROUND_CONSTANTS[12..] {
+            let mut c = [0u64; 5];
+            for x in 0..5 {
+                c[x] = state[x] ^ state[x + 5] ^ state[x + 10] ^ state[x + 15] ^ state[x + 20];
+            }
+            let mut d = [0u64; 5];
+            for x in 0..5 {
+                d[x] = c[(x + 4) % 5] ^ c[(x + 1) % 5].rotate_left(1);
+            }
+            for y in 0..5 {
+                for x in 0..5 {
+                    state[x + 5 * y] ^= d[x];
+                }
+            }
+            let mut b = [0u64; 25];
+            for y in 0..5 {
+                for x in 0..5 {
+                    let src = x + 5 * y;
+                    let dst = y + 5 * ((2 * x + 3 * y) % 5);
+                    b[dst] = state[src].rotate_left(KECCAK_ROTATION_OFFSETS[src]);
+                }
+            }
+            for y in 0..5 {
+                let row = 5 * y;
+                for x in 0..5 {
+                    state[row + x] = b[row + x] ^ ((!b[row + (x + 1) % 5]) & b[row + (x + 2) % 5]);
+                }
+            }
+            state[0] ^= rc;
+        }
+    }
+
+    #[test]
+    fn keccak_p1600_12_x4_x8_and_batch_match_scalar_reference() {
+        let mut rng = KeccakTestStream::new(0x1212_1600_CAFE_F00D);
+        for trial in 0..32 {
+            let mut init4 = KeccakState4x::default();
+            let mut init8 = KeccakState8x::default();
+            for lane in 0..25 {
+                for inst in 0..4 {
+                    init4.0[lane][inst] = match trial {
+                        0 => 0,
+                        1 => u64::MAX,
+                        2 => 1u64 << ((lane * 4 + inst) % 64),
+                        _ => rng.next_u64(),
+                    };
+                }
+                for inst in 0..8 {
+                    init8.0[lane][inst] = match trial {
+                        0 => 0,
+                        1 => u64::MAX,
+                        2 => 1u64 << ((lane * 8 + inst) % 64),
+                        _ => rng.next_u64(),
+                    };
+                }
+            }
+
+            let mut exp4 = KeccakState4x::default();
+            for inst in 0..4 {
+                let mut s = core::array::from_fn(|lane| init4.0[lane][inst]);
+                scalar_keccak_p1600_12_ref(&mut s);
+                for lane in 0..25 {
+                    exp4.0[lane][inst] = s[lane];
+                }
+            }
+            let mut exp8 = KeccakState8x::default();
+            for inst in 0..8 {
+                let mut s = core::array::from_fn(|lane| init8.0[lane][inst]);
+                scalar_keccak_p1600_12_ref(&mut s);
+                for lane in 0..25 {
+                    exp8.0[lane][inst] = s[lane];
+                }
+            }
+
+            let mut got_default4 = init4;
+            keccak_p1600_12_x4(&mut got_default4);
+            assert_eq!(got_default4.0, exp4.0, "default x4 mismatch trial={trial}");
+            let mut got_default8 = init8;
+            keccak_p1600_12_x8(&mut got_default8);
+            assert_eq!(got_default8.0, exp8.0, "default x8 mismatch trial={trial}");
+
+            for backend in [
+                SimdBackend::Portable,
+                SimdBackend::X86Avx2Pclmul,
+                SimdBackend::X86Avx2GfniVpclmul,
+                SimdBackend::X86Avx512GfniVpclmul,
+                SimdBackend::Aarch64NeonSha3Pmull,
+            ] {
+                let mut got4 = init4;
+                keccak_p1600_12_x4_with_backend(&mut got4, backend);
+                assert_eq!(
+                    got4.0, exp4.0,
+                    "keccak_p1600_12_x4 mismatch on {backend:?} trial={trial}"
+                );
+                let mut got8 = init8;
+                keccak_p1600_12_x8_with_backend(&mut got8, backend);
+                assert_eq!(
+                    got8.0, exp8.0,
+                    "keccak_p1600_12_x8 mismatch on {backend:?} trial={trial}"
+                );
+            }
+        }
+
+        for len in 0..=19 {
+            let mut states = [[0u64; 25]; 19];
+            let mut expected = states;
+            for i in 0..len {
+                let input = core::array::from_fn(|j| {
+                    ((25 * i + j) as u64)
+                        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                        .rotate_left((j % 63) as u32)
+                });
+                states[i] = input;
+                expected[i] = input;
+                scalar_keccak_p1600_12_ref(&mut expected[i]);
+            }
+            keccak_p1600_12_batch(&mut states[..len]);
+            assert_eq!(states, expected, "p1600_12 batch len={len}");
+        }
+    }
+
     #[test]
     fn tower128_bdoz_2lane_mac_vpclmul_pclmul_wiedemann_parity() {
         let mut rng = KeccakTestStream::new(0xCAFE_BABE_DEAD_BEEF);
@@ -1884,6 +2096,53 @@ pub fn keccak_f1600_batch_with_backend(states: &mut [[u64; 25]], backend: SimdBa
             }
         }
         keccak_f1600_x4_with_backend(&mut packed, backend);
+        for (i, state) in block.iter_mut().enumerate() {
+            for (lane, value) in state.iter_mut().enumerate() {
+                *value = packed.0[lane][i];
+            }
+        }
+        volatile_fill(&mut packed.0, [0; 4]);
+    }
+}
+
+/// Permute independent states with 12-round `Keccak-p[1600, 12]` in eight-state (`AVX-512`) or
+/// four-state SIMD blocks, including a padded tail with explicit volatile scratch zeroization.
+#[inline]
+pub fn keccak_p1600_12_batch(states: &mut [[u64; 25]]) {
+    keccak_p1600_12_batch_with_backend(states, detect_backend());
+}
+
+/// Execute [`keccak_p1600_12_batch`] on an explicit [`SimdBackend`].
+pub fn keccak_p1600_12_batch_with_backend(states: &mut [[u64; 25]], backend: SimdBackend) {
+    let mut rest = states;
+    if backend == SimdBackend::X86Avx512GfniVpclmul {
+        while rest.len() > 4 {
+            let take = rest.len().min(8);
+            let (block, next) = rest.split_at_mut(take);
+            rest = next;
+            let mut packed8 = KeccakState8x::default();
+            for (i, state) in block.iter().enumerate() {
+                for (lane, value) in state.iter().enumerate() {
+                    packed8.0[lane][i] = *value;
+                }
+            }
+            keccak_p1600_12_x8_with_backend(&mut packed8, backend);
+            for (i, state) in block.iter_mut().enumerate() {
+                for (lane, value) in state.iter_mut().enumerate() {
+                    *value = packed8.0[lane][i];
+                }
+            }
+            volatile_fill(&mut packed8.0, [0; 8]);
+        }
+    }
+    for block in rest.chunks_mut(4) {
+        let mut packed = KeccakState4x::default();
+        for (i, state) in block.iter().enumerate() {
+            for (lane, value) in state.iter().enumerate() {
+                packed.0[lane][i] = *value;
+            }
+        }
+        keccak_p1600_12_x4_with_backend(&mut packed, backend);
         for (i, state) in block.iter_mut().enumerate() {
             for (lane, value) in state.iter_mut().enumerate() {
                 *value = packed.0[lane][i];
