@@ -1548,9 +1548,11 @@ mod tests {
         }
     }
 
-    /// The zero test's hand-over is padded: no custodian reads its own missing key part `-Delta_r`. Under
-    /// [`PointCheck::Cubic`] the zero test's dealer is the key dealer `d`, whose MAC share of the unit test `C_0 - 1` is
-    /// the bare constant term `-Delta_(d+1)`; with the raw hand-over (`raw_handover`) custodian `d + 1` reads it.
+    /// The zero test's hand-over is padded: no custodian reads its own missing key part `-Delta_r`. The tested value is
+    /// `w = x - 1` for `x = 1` held by the two custodians other than the zero test's dealer, so the dealer's MAC share of
+    /// `w` is the bare constant term `-Delta_(dealer+1)`; with the raw hand-over (`raw_handover`) custodian
+    /// `dealer + 1` reads it. (Inside `spline_v2` the single tested value is a coin combination whose dealer share is
+    /// also masked by its square-mask MAC shares; the padding does not rely on that.)
     #[test]
     fn zero_test2_hand_over_does_not_reveal_a_key_part() {
         for raw in [false, true] {
@@ -1568,14 +1570,12 @@ mod tests {
                         let pair: [[u8; 32]; 3] = std::array::from_fn(|j| if j == id { [0u8; 32] } else { seed(&tag, id, j) });
                         let mut p = Party::new(Mesh::start(id, &dir, false).unwrap(), pair, seed(&tag, id, id + 10));
                         p.raw_handover = raw;
-                        let tabs = [steep_table()];
-                        let spec = SplineSpec { tables: &tabs, tab_of: None, in_frac: 19, val_bits: 21 };
                         // Calls rotate the zero test's dealer through every custodian.
-                        for r in 0..3 {
-                            let xa = p.pair_value(1, 2, &[X_STEEP + r, X_FLAT]);
-                            // The cubic variant's extra gate makes the zero test's dealer the key dealer, whose share
-                            // of `C_0 - 1` is the bare constant term `-Delta_(d+1)`.
-                            let _ = p.spline_rns(&spec, &xa, PointCheck::Cubic);
+                        for _ in 0..3 {
+                            let dz = (p.call % 3) as usize;
+                            let x = p.pair_value((dz + 1) % 3, (dz + 2) % 3, &[1]);
+                            let w = p.add_const2(&x, -1);
+                            p.zero_test2(&w);
                         }
                         p.flush();
                         (std::mem::take(&mut p.zero_test_seen), p.dk, p.dk_q)
