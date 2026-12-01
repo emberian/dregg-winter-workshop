@@ -330,11 +330,11 @@ theorem prony_2m_syndromes_zero_sound (m : Nat) (poles : List Fp61) (delta : Fp6
 
 /-! ## 3. Pay-Per-Bit Transpose-Dual `Row-SIS` Inner Ajtai Tier (`rowSis_no_wraparound_sound`)
 
-Models the exact arithmetic invariants of `crates/dsig-hypergraph/src/row_sis.rs`:
+Models the exact arithmetic invariants of an inner-Ajtai Pay-Per-Bit Transpose-Dual `Row-SIS` tier:
 1. **Zero-Wraparound Bound**: With `rows ≤ 1024`, signed witness digits `|M_{r,j}| ≤ 2^15`, and
    signed challenge digits `|u_r| ≤ 2^15`, every folded coordinate `w_j = ∑_r M_{r,j} * u_r` satisfies
    `2 * |w_j| ≤ 2 * (1024 * 2^15 * 2^15) = 2^41 < p61`, guaranteeing **zero `mod p61` wraparound**!
-   (As documented in `row_sis.rs`, raw inner-Ajtai opening sends `O(m) = O(√N)` folded elements
+   (A raw inner-Ajtai opening sends `O(m) = O(√N)` folded elements
    unless paired with an outer `LaBRADOR`/`Akita` norm-and-dot-product compressor.)
 2. **Mandatory `{0, 1}` Booleanity Pairing (`#tooth tooth_rowsis_norm_alone_admits_nonbinary`)**:
    Norm bound `|w_j| ≤ 1024 * 2^15` alone admits small non-binary integers (`2`, `-1`); pairing

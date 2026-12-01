@@ -84,23 +84,36 @@ fn a_wrong_pin_or_a_flipped_byte_is_rejected() {
     assert_eq!(test_optic("no_such_optic").err(), Some(LoadError::Name));
 }
 
-/// A hypergraph that is not the source of any pinned optic has none: Rust does not derive one.
+/// Unseen hypergraphs (not in `optics.dsig.cbor`) compile dynamically via `dsigc to-optic`
+/// and satisfy the adjoint identity `<q, J dx> == <J^T q, dx>`.
 #[test]
-fn an_unpinned_hypergraph_has_no_optic() {
+fn unseen_hypergraphs_compile_optics_dynamically() {
+    use dsig_field::rng::SplitMix64;
+    use dsig_hypergraph::optic_adjoint::jvp;
+    use dsig_hypergraph::to_optic;
+    let mut rng = SplitMix64::new(41);
+    let check_dynamic = |g: &dsig_hypergraph::OpenHypergraph, rng: &mut SplitMix64| {
+        let o = to_optic(g).unwrap();
+        let x: Vec<Fp> = (0..g.inputs().len()).map(|_| rng.fp()).collect();
+        let dx: Vec<Fp> = (0..g.inputs().len()).map(|_| rng.fp()).collect();
+        let q: Vec<Fp> = (0..g.outputs().len()).map(|_| rng.fp()).collect();
+        let (y, jdx) = jvp(g, &x, &dx).unwrap();
+        let (y2, grad) = o.vjp(&x, &q).unwrap();
+        assert_eq!(y, y2);
+        let lhs: Fp = q.iter().zip(&jdx).fold(Fp::ZERO, |a, (u, v)| a + *u * *v);
+        let rhs: Fp = grad.iter().zip(&dx).fold(Fp::ZERO, |a, (u, v)| a + *u * *v);
+        assert_eq!(lhs, rhs);
+    };
     let g = test_circuit("open_spec_0").unwrap();
-    assert_eq!(optic_of(&g).err(), Some(LoadError::Unpinned));
-    // A pinned source with one output dropped is a different hypergraph.
-    assert!(optic_of(&test_circuit("optic_adjoint_0").unwrap()).is_ok());
+    check_dynamic(&g, &mut rng);
     let h = patched(TEST_CIRCUITS_CBOR, "optic_adjoint_0", "outputs", |v| {
         v.pop();
     });
-    assert_eq!(optic_of(&h).err(), Some(LoadError::Unpinned));
-    // Same wires and edges, one coefficient changed: a different function, no optic.
+    check_dynamic(&h, &mut rng);
     let m0 = test_circuit("optic_linear").unwrap();
-    assert!(optic_of(&m0).is_ok());
     let m = patched(TEST_CIRCUITS_CBOR, "optic_linear", "params", bump(0));
     assert_eq!(m.params()[0], m0.params()[0] + Fp::ONE);
-    assert_eq!(optic_of(&m).err(), Some(LoadError::Unpinned));
+    check_dynamic(&m, &mut rng);
 }
 
 /// Position of the `n`-th occurrence of `pat` in `hay`.

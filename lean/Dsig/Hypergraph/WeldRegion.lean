@@ -152,9 +152,10 @@ def iterateO {α : Type} (f : α → Option α) : Nat → α → Option α
   | 0, a => some a
   | n + 1, a => f a >>= iterateO f n
 
-/-- The outputs of a `Box` netlist on `F_p` arguments. -/
+/-- The outputs of a `Box` netlist on `F_p` arguments (out-of-range `Lookup` reads totalized to
+`0`, matching `Dsig.Compiler.PanCatenaWeld` and Rust `emit_box`). -/
 def boxEval (hg : Net) (args : List Fp61) : Option (List Val) :=
-  (hg.evalWires args).map fun u => hg.outputs.map fun w => Val.f (u w)
+  (hg.evalWiresTotal args).map fun u => hg.outputs.map fun w => Val.f (u w)
 
 mutual
 /-- `Region::eval`. -/
@@ -375,34 +376,45 @@ def wordOpL (op : WOp) (x y : Lv) (act : Option Nat) : LM Lv := fun st => do
     let ((_, r), st) ← divremL x y act st
     pure (r, st)
 
-/-- `n` fresh `Field` targets. -/
-def freshN (st : LSt) : Nat → List Nat × LSt
+/-- `n` fresh targets of sort `s`. -/
+def freshNS (s : WSort) (st : LSt) : Nat → List Nat × LSt
   | 0 => ([], st)
   | m + 1 =>
-    let (w, st) := fresh .field st
-    let (ws, st) := freshN st m
+    let (w, st) := fresh s st
+    let (ws, st) := freshNS s st m
     (w :: ws, st)
+
+/-- `n` fresh `Field` targets. -/
+def freshN (st : LSt) (m : Nat) : List Nat × LSt := freshNS .field st m
 
 /-- One copied edge. -/
 def edgeN (op : Op) (pl : List Fp61) (srcs : List Nat) (m : Nat) (st : LSt) : List Nat × LSt :=
-  let (ts, st) := freshN st m
+  let (ts, st) := freshNS op.targetSort st m
   (ts, { st with edges := (⟨op, pl, srcs, ts⟩ : Edge) :: st.edges })
 
-def spliceGo : Array (Option Nat) → List Edge → LSt → Array (Option Nat) × LSt
+def spliceGo (act : Option Nat) : Array (Option Nat) → List Edge → LSt → Array (Option Nat) × LSt
   | map, [], st => (map, st)
   | map, ed :: es, st =>
-    let r := edgeN ed.op ed.pl (ed.srcs.map (mget map)) ed.tgts.length st
-    spliceGo (setAll map ed.tgts r.1) es r.2
+    match ed.op, act, ed.srcs with
+    | .lookup len off, some a, [s] =>
+      let (eff, st1) := gateIndexW a (mget map s) st
+      let r := edgeN (.lookup len off) ed.pl [eff] ed.tgts.length st1
+      spliceGo act (setAll map ed.tgts r.1) es r.2
+    | _, _, _ =>
+      let r := edgeN ed.op ed.pl (ed.srcs.map (mget map)) ed.tgts.length st
+      spliceGo act (setAll map ed.tgts r.1) es r.2
 
 /-- Copy the ordered netlist `g` with its inputs identified with `ins`; the images of its
-outputs (`splice` of the Rust weld, in list order). -/
-def spliceW (g : Net) (ins : List Nat) : LM (List Nat) := fun st =>
+outputs (`splice` of the Rust weld, in list order). Inside a `Gamma` arm (`act = some a`),
+every `Lookup` address is gated by `a` via `Op.gateIndex` (`eff = a * idx`), so an untaken arm
+(`a = 0`) reads index `0` and never fails Shout even when `idx` is out of range. -/
+def spliceW (g : Net) (ins : List Nat) (act : Option Nat) : LM (List Nat) := fun st =>
   if ins.length ≠ g.inputs.length then .error "box: argument count"
   else if g.ordered = false then .error "box: netlist not ordered"
   else if !(g.inputs.all (· < g.wires.length) && g.outputs.all (· < g.wires.length) &&
       g.edges.all fun ed => ed.tgts.all (· < g.wires.length)) then .error "box: wire out of range"
   else
-    let r := spliceGo (setAll (Array.replicate g.wires.length none) g.inputs ins) g.edges st
+    let r := spliceGo act (setAll (Array.replicate g.wires.length none) g.inputs ins) g.edges st
     .ok (g.outputs.map (mget r.1), r.2)
 
 def getL (ins : List Lv) (vals : List (List Lv)) : Port → Except String Lv
@@ -572,9 +584,9 @@ def lowerNode : Node → List Lv → Option Nat → List (List Lv) → LM (List 
   | .theta trip args body, ins, act, vals, st => do
     let argv ← args.mapM (getL ins vals)
     iterateL (fun c => lowerRegion body c act) trip argv st
-  | .box hg args, ins, _, vals, st => do
+  | .box hg args, ins, act, vals, st => do
     let argv ← args.mapM (getL ins vals)
-    let (os, st) ← spliceW hg (argv.map Lv.wire) st
+    let (os, st) ← spliceW hg (argv.map Lv.wire) act st
     pure (os.map fun w => ⟨w, none⟩, st)
 end
 

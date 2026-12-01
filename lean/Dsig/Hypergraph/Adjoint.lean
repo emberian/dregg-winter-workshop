@@ -195,6 +195,7 @@ theorem terms_bounds (op : Op) (pl : List Fp61) (hnl : op.lookupLen? = none) :
   | add => simp [Op.terms] at hpt; rcases hpt with rfl | rfl <;> simp [Op.arity, QTerm.idxLt]
   | scale c => simp [Op.terms] at hpt; subst hpt; simp [Op.arity, QTerm.idxLt]
   | mul => simp [Op.terms] at hpt; subst hpt; simp [Op.arity, QTerm.idxLt]
+  | gateIndex => simp [Op.terms] at hpt; subst hpt; simp [Op.arity, QTerm.idxLt]
   | matVec r c o =>
     simp only [Op.terms, List.mem_flatMap, List.mem_range] at hpt
     obtain ⟨i, hi, j, hj, hm⟩ := hpt

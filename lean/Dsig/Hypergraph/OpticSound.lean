@@ -1301,6 +1301,7 @@ theorem revOp_spec {st : OSt} {u : Assign} (v : Assign) (h : Sim N nout u0 st u)
   | add => exact revOp_add N nout u0 v h pl srcs g hsl hgl hg
   | scale c => exact revOp_scale N nout u0 v h c pl srcs g hsl hgl hg
   | mul => exact revOp_mul N nout u0 v h pl srcs g hres hsl hgl hg
+  | gateIndex => exact revOp_mul N nout u0 v h pl srcs g hres hsl hgl hg
   | matVec r c o => exact revOp_matVec N nout u0 v h r c o pl srcs g hsl hgl
   | varMatVec r c t =>
     cases t with
@@ -1379,6 +1380,9 @@ theorem revOp_ext (st : OSt) (op : Op) (pl : List Fp61) (srcs g : List Nat) : Ex
   | add => exact Ext.refl _
   | scale c => simp only [revOp]; split <;> exact Ext.of_eq rfl
   | mul =>
+    simp only [revOp]
+    exact ((resW_ext _ _).trans (resW_ext _ _)).trans (Ext.of_eq rfl)
+  | gateIndex =>
     simp only [revOp]
     exact ((resW_ext _ _).trans (resW_ext _ _)).trans (Ext.of_eq rfl)
   | matVec r c o => exact Ext.refl _

@@ -69,6 +69,9 @@ pub enum Op {
     RankOneUpdate { d: u32, alpha: Fp },
     /// `[i] -> [table[i]]` for the public table `params[at..at + len]`; `i` is an `Index` wire.
     Lookup { len: u32, at: u32 },
+    /// `[act (Field), idx (Index)] -> [act * idx (Index)]`: gates a `Lookup` address under a
+    /// `Gamma` arm's `{0, 1}` activity wire so untaken arms read index `0`.
+    GateIndex,
 }
 
 /// One monomial of an output port as a polynomial in the source ports.
@@ -107,7 +110,7 @@ impl Op {
     pub fn arity(&self) -> (usize, usize) {
         match *self {
             Op::Const(_) => (0, 1),
-            Op::Add | Op::Mul => (2, 1),
+            Op::Add | Op::Mul | Op::GateIndex => (2, 1),
             Op::Scale(_) => (1, 1),
             Op::MatVec { rows, cols, .. } => (cols as usize, rows as usize),
             Op::VarMatVec { rows, cols, transpose } => {
@@ -148,12 +151,19 @@ impl Op {
         }
     }
 
-    pub fn source_sort(&self, _port: usize) -> Sort {
-        if matches!(self, Op::Lookup { .. }) { Sort::Index } else { Sort::Field }
+    pub fn source_sort(&self, port: usize) -> Sort {
+        if matches!(self, Op::Lookup { .. }) || (matches!(self, Op::GateIndex) && port != 0) {
+            Sort::Index
+        } else {
+            Sort::Field
+        }
     }
 
     pub fn target_sort(&self, _port: usize) -> Sort {
-        Sort::Field
+        match self {
+            Op::GateIndex => Sort::Index,
+            _ => Sort::Field,
+        }
     }
 
     pub fn is_quadratic(&self) -> bool {
@@ -169,7 +179,7 @@ impl Op {
                 f(0, QTerm::Lin(Fp::ONE, 1));
             }
             Op::Scale(c) => f(0, QTerm::Lin(c, 0)),
-            Op::Mul => f(0, QTerm::Bil(Fp::ONE, 0, 1)),
+            Op::Mul | Op::GateIndex => f(0, QTerm::Bil(Fp::ONE, 0, 1)),
             Op::MatVec { rows, cols, .. } => {
                 let (r, c) = (rows as usize, cols as usize);
                 for i in 0..r {
@@ -222,7 +232,7 @@ impl Op {
             Op::Const(c) => outs[0] = F::from_fp(c),
             Op::Add => outs[0] = ins[0] + ins[1],
             Op::Scale(c) => outs[0] = F::from_fp(c) * ins[0],
-            Op::Mul => outs[0] = ins[0] * ins[1],
+            Op::Mul | Op::GateIndex => outs[0] = ins[0] * ins[1],
             Op::MatVec { rows, cols, .. } => {
                 let c = cols as usize;
                 for (i, o) in outs.iter_mut().enumerate().take(rows as usize) {
@@ -280,6 +290,7 @@ impl Op {
             Op::Outer { .. } => 6,
             Op::RankOneUpdate { .. } => 7,
             Op::Lookup { .. } => 8,
+            Op::GateIndex => 9,
         }
     }
 
@@ -289,7 +300,7 @@ impl Op {
         let mut put = |x: u64| out.extend_from_slice(&x.to_le_bytes());
         match *self {
             Op::Const(c) | Op::Scale(c) => put(c.value()),
-            Op::Add | Op::Mul => {}
+            Op::Add | Op::Mul | Op::GateIndex => {}
             Op::MatVec { rows, cols, .. } | Op::Outer { rows, cols } => {
                 put(rows as u64);
                 put(cols as u64);
@@ -584,10 +595,13 @@ impl OpenHypergraph {
                 *p = NONE;
             }
         }
-        // Kahn over edges: an edge waits for the producers of its sources.
+        // Kahn over non-cut edges: each non-cut edge waits for the non-cut producers of its sources.
         let mut pending = vec![0u32; ne];
         let mut consumers_off = vec![0u32; ne + 1];
         for e in 0..ne {
+            if is_cut[e] {
+                continue;
+            }
             for w in self.sources(e) {
                 let p = producer[*w as usize];
                 if p != NONE {
@@ -602,6 +616,9 @@ impl OpenHypergraph {
         let mut fill = consumers_off.clone();
         let mut consumers = vec![0u32; consumers_off[ne] as usize];
         for e in 0..ne {
+            if is_cut[e] {
+                continue;
+            }
             for w in self.sources(e) {
                 let p = producer[*w as usize];
                 if p != NONE {
@@ -701,6 +718,43 @@ impl OpenHypergraph {
 
     pub fn eval<F: Scalar>(&self, inputs: &[F]) -> Result<Vec<F>, HgError> {
         let vals = self.eval_wires(inputs)?;
+        Ok(self.outputs.iter().map(|w| vals[*w as usize]).collect())
+    }
+
+    /// Evaluate on `inputs`, totalizing out-of-range `Op::Lookup` reads to `F::ZERO`
+    /// (matching Lean `Weld.boxEval`, `PanCatenaWeld`, and Rust `emit_box`).
+    pub fn eval_total<F: Scalar>(&self, inputs: &[F]) -> Result<Vec<F>, HgError> {
+        let layers = self.stratify_parallel_layers()?;
+        if inputs.len() != self.inputs.len() {
+            return Err(HgError::InputLen);
+        }
+        let mut vals = vec![F::ZERO; self.wires.len()];
+        for (w, v) in self.inputs.iter().zip(inputs) {
+            vals[*w as usize] = *v;
+        }
+        let mut ins = Vec::new();
+        let mut outs = Vec::new();
+        for l in 1..layers.depth() {
+            for &e in layers.layer(l) {
+                let e = e as usize;
+                ins.clear();
+                ins.extend(self.sources(e).iter().map(|w| vals[*w as usize]));
+                outs.clear();
+                outs.resize(self.targets(e).len(), F::ZERO);
+                match self.ops[e] {
+                    Op::Lookup { len, .. } => {
+                        outs[0] = match ins[0].as_index().filter(|&i| i < len as u64) {
+                            Some(i) => F::from_fp(self.payload(e)[i as usize]),
+                            None => F::ZERO,
+                        };
+                    }
+                    op => op.eval(self.payload(e), &ins, &mut outs, e)?,
+                }
+                for (w, v) in self.targets(e).iter().zip(&outs) {
+                    vals[*w as usize] = *v;
+                }
+            }
+        }
         Ok(self.outputs.iter().map(|w| vals[*w as usize]).collect())
     }
 

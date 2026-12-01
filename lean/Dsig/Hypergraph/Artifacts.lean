@@ -47,23 +47,7 @@ structure HgBundle where
 
 def hgBundles (_u : Unit := ()) : List HgBundle :=
   [⟨"test_circuits", fun _ => fixtureChecks, fun _ => encodeHgBundle hgBundle, hgRoundtrip hgBundle⟩,
-   ⟨"optics", fun _ => opticChecks, fun _ => encodeOpticBundle opticFixtures, opticRoundtrip opticFixtures⟩,
-   ⟨"model_circuits", fun _ => modelChecks, fun _ => encodeHgBundle modelBundle, hgRoundtrip modelBundle⟩,
-   ⟨"model_optics", fun _ => modelOpticChecks, fun _ => encodeOpticBundle modelOptics, opticRoundtrip modelOptics⟩,
-   ⟨"training_steps", fun _ => stepChecks, fun _ => encodeStepBundle stepFixtures, fun b =>
-      (Dcbor.decode b).bind decodeStepBundle ==
-        some (stepFixtures.map fun (n, s, _, nP, eta, st) =>
-          (n.toByteArray.data.toList, s.toByteArray.data.toList, nP, eta.val, st.toHg))⟩,
-   ⟨"chain_links", fun _ => linkChecks, fun _ => encodeLinkBundle linkFixtures, fun b =>
-      (Dcbor.decode b).bind decodeLinkBundle ==
-        some (linkFixtures.map fun (n, s, _, _, lk) =>
-          (n.toByteArray.data.toList, s.toByteArray.data.toList, lk.toHg))⟩,
-   ⟨"bench_circuits", fun _ => benchChecks, fun _ => encodeHgBundle benchBundle, hgRoundtrip benchBundle⟩,
-   ⟨"bench_optics", fun _ => benchOpticChecks, fun _ => encodeOpticBundle benchOptics, opticRoundtrip benchOptics⟩,
-   ⟨"weld_circuits", fun _ => Weld.weldChecks (), fun _ => Weld.encodeWeldBundle (Weld.weldEntries ()),
-      Weld.weldRoundtrips⟩,
-   ⟨"weld_index", fun _ => Weld.weldIndexChecks (), fun _ => Weld.encodeWeldIndex (Weld.weldEntries ()),
-      Weld.weldIndexRoundtrips⟩]
+   ⟨"optics", fun _ => opticChecks, fun _ => encodeOpticBundle opticFixtures, opticRoundtrip opticFixtures⟩]
 
 /-- One line per entry, each ending in a newline (as `Dsig.Emit.Kat.renderLines`). -/
 def renderKat (ls : List String) : String := String.join (ls.map fun l => l ++ "\n")

@@ -104,6 +104,19 @@ def Net.evalWires (n : Net) (x : List Fp61) : Option Assign :=
   if x.length = n.inputs.length then evalEdges n.edges (writeAll (fun _ => Fp61.zero) n.inputs x)
   else none
 
+/-- Like `Net.evalWires`, totalizing out-of-range `Lookup` reads to `0`. -/
+def Net.evalWiresTotal (n : Net) (x : List Fp61) : Option Assign :=
+  if x.length = n.inputs.length then evalEdgesTotal n.edges (writeAll (fun _ => Fp61.zero) n.inputs x)
+  else none
+
+theorem Net.evalWires_eq_total {n : Net} {x : List Fp61} {u : Assign}
+    (h : n.evalWires x = some u) : n.evalWiresTotal x = some u := by
+  unfold Net.evalWires at h
+  unfold Net.evalWiresTotal
+  split at h
+  · rename_i hl; simp only [hl, ↓reduceIte]; exact evalEdges_eq_total _ _ _ h
+  · cases h
+
 /-! ## Placing offsets changes nothing the semantics sees -/
 
 theorem lookupLen_withAt (o : Nat) (op : Op) : (op.withAt o).lookupLen? = op.lookupLen? := by

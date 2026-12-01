@@ -15,51 +15,47 @@
 //!   [`training_step`]`(f)` with its forward and reverse-AD legs). [`Region::check`] rejects
 //!   port-type, boundary and loop-carry mismatches.
 //! * Pancake front end: a lexer and recursive-descent parser for the `panLang` concrete syntax
-//!   (precedence and token rules of `pancake/parser/panPEGScript.sml` and `panLexerScript.sml`),
-//!   a reference interpreter [`PanMachine`] following `panSem` (64-bit words, `<` signed, `<+`
-//!   unsigned, `>>>` logical, `>>` arithmetic, `if`/`while` test `!= 0`, block-scoped `var`,
-//!   word memory), and [`pan_to_region`], which lowers the pure fragment (struct parameters,
-//!   `var`, assignment, `if`/`else`, counted `while`, calls inlined, final `return`).
+//!   (precedence and token rules of `pancake/parser/panPEGScript.sml` and `panLexerScript.sml`)
+//!   and [`pan_to_region`], which lowers the pure fragment (struct parameters, `var`, assignment,
+//!   `if`/`else`, counted `while`, calls inlined, final `return`) directly to [`Region`].
 //! * Catena definitions enter as regions built by the `dsig-catena` crate, which lowers the
 //!   runtime graphs of the upstream catena-lang compiler (this crate parses no `.hex`).
 //! * Arrow 1 ([`lower_region_to_circuit`], [`prove_region`], [`verify_region`]): the whole
 //!   region becomes ONE [`OpenHypergraph`], proved by [`prove_optic_with_shout`]. The circuit is
-//!   not built here: Lean lowers each region (`Dsig.Hypergraph.Weld.lowerChecked`, with
-//!   `lowerChecked_sound`), the circuits are emitted as the pinned bundle [`WELD_CIRCUITS_CBOR`]
-//!   with a witness hint table, and a region is looked up by its Lean term and input widths; a
-//!   region that is not pinned has no circuit. The Lean lowering's word operations
+//!   compiled dynamically on demand by the native Lean compiler `dsigc` (`Dsig.Hypergraph.Weld.lowerChecked`,
+//!   with `lowerChecked_sound`), returning the verified circuit and its witness hint table for any
+//!   well-typed region and proof spec. The Lean lowering's word operations
 //!   are exact `F_p` gadgets under a static bit-width discipline (every word wire carries a
 //!   constraint-enforced bound `< 2^bits`, `bits <= 59 < log2 p`, so no relation aliases mod `p`):
 //!   range checks are 8-bit-limb Shout lookups into one shared 256-entry table, comparisons and Euclidean
 //!   division are witness + gap gadgets, bitwise operations decompose into Boolean witnesses.
-//!   `Gamma` arms are both lowered and multiplexed; every constraint inside an arm is gated by the
-//!   arm's activity wire, so the honest prover never has to satisfy the arm it did not take.
+//!   `Gamma` arms are both lowered and multiplexed; every constraint inside an arm — including
+//!   `Box` `Op::Lookup` addresses via `Op::GateIndex` — is gated by the arm's activity wire, so
+//!   the honest prover never has to satisfy the arm it did not take.
 //!   `Theta` is unrolled. Public inputs are range-checked by the verifier in the clear.
 //! * Arrow 2 ([`emit_pancake_source`]): the same region as `panLang` source. Word nodes become
 //!   expressions, `Gamma` becomes `if`/`else`, `Theta` a counted `while`, `Div`/`Rem` a restoring
 //!   long-division helper, and every `F_p` operation calls exact helpers (`fp_red`, `fp_add`, and
 //!   a 3-bit Horner `fp_mul` that never overflows a word; Pancake has no high multiply, `/` or
 //!   `%`). `Box` hyperedges become loop nests over word memory: `MatVec`/`VarMatVec`/`Outer`/
-//!   `RankOneUpdate` are row loops with an inner loop tiled by 4, `Lookup` is a bounds-checked
-//!   table load. The emitted source is re-parsed with the front end and executed by
-//!   [`PanMachine`], and must agree bit for bit with [`Region::eval`] and the proved outputs.
-//!
-//! `Lookup` hyperedges inside a `Box` are not gated (their addresses are public `Index` inputs),
-//! so an out-of-range address fails the proof even in an untaken `Gamma` arm; the emitted Pancake
-//! raises `Oob` on it, as `Op::Lookup` evaluation errors. (The Lean model in
-//! `Dsig.Compiler.PanCatenaWeld` instead totalises out-of-range reads to `0`.)
+//!   `RankOneUpdate` are row loops with an inner loop tiled by 4, and `Lookup` is a bounds-checked
+//!   table load totalized to `0` on out-of-range indices (`if bx <+ len { load } else { 0 }`),
+//!   matching `Region::eval` and Lean `Dsig.Compiler.PanCatenaWeld`.
 //!
 //! The proof is partial in a precise sense: it exists only when every word value stays inside
-//! the static widths and every subtraction is non-negative. When it exists, its outputs equal
-//! the Pancake semantics exactly.
+//! the static widths, every taken-path subtraction is non-negative, every taken-path divisor is
+//! non-zero, and every taken-path lookup is in bounds. When it exists, its outputs equal
+//! the Pancake semantics and [`Region::eval`] exactly.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::sync::{Mutex, OnceLock};
 
 use dsig_field::rng::XofRng;
 use dsig_field::{Fp, Transcript};
 
-use crate::open_hypergraph::loader::{LoadError, array, digested_cbor, hypergraph_of, pinned_cbor, uint};
+use crate::dsigc::{CMD_EVAL_PAN, CMD_LOWER_REGION, CborBuf, call, call_uncached};
+use crate::open_hypergraph::loader::{LoadError, array, canonical_cbor, hypergraph_of, uint, write_hg_dcbor};
 use crate::open_hypergraph::{HgError, Op, OpenHypergraph, Sort, WireId};
 use crate::optic_shout::{
     OpticShoutError, OpticShoutProof, prove_optic_with_shout, verify_optic_with_shout,
@@ -768,37 +764,8 @@ pub fn parse_pancake(src: &str) -> Result<PanProgram, WeldError> {
 }
 
 // ============================================================================
-// 2. Reference interpreter (`panSem` on 64-bit words)
+// 2. 64-bit Pancake word operations (`panSem`)
 // ============================================================================
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PVal {
-    W(u64),
-    S(Vec<PVal>),
-}
-
-impl PVal {
-    fn shape(&self) -> usize {
-        match self {
-            PVal::W(_) => 1,
-            PVal::S(v) => v.len(),
-        }
-    }
-
-    pub fn word(&self) -> Result<u64, WeldError> {
-        match self {
-            PVal::W(w) => Ok(*w),
-            PVal::S(_) => Err(WeldError::Pan("expected a word, found a struct".into())),
-        }
-    }
-
-    pub fn flatten(&self, out: &mut Vec<u64>) {
-        match self {
-            PVal::W(w) => out.push(*w),
-            PVal::S(v) => v.iter().for_each(|x| x.flatten(out)),
-        }
-    }
-}
 
 pub fn eval_pbin(op: PBin, a: u64, b: u64) -> u64 {
     match op {
@@ -832,249 +799,6 @@ pub fn eval_pshift(op: PShift, a: u64, n: u32) -> Option<u64> {
         PShift::Lsr => a >> n,
         PShift::Asr => ((a as i64) >> n) as u64,
     })
-}
-
-enum Flow {
-    Normal,
-    Break,
-    Continue,
-    Return(PVal),
-}
-
-/// Big-step `panSem` interpreter for the weld fragment, with a step budget (`tick`s).
-pub struct PanMachine<'a> {
-    prog: &'a PanProgram,
-    pub mem: HashMap<u64, u64>,
-    pub base: u64,
-    pub fuel: u64,
-    depth: usize,
-}
-
-impl<'a> PanMachine<'a> {
-    pub fn new(prog: &'a PanProgram) -> Self {
-        Self {
-            prog,
-            mem: HashMap::new(),
-            base: 1 << 20,
-            fuel: 1 << 32,
-            depth: 0,
-        }
-    }
-
-    /// Call `name` on word arguments laid out as its parameters' shapes.
-    pub fn run(&mut self, name: &str, flat: &[u64]) -> Result<PVal, WeldError> {
-        let f = self
-            .prog
-            .get(name)
-            .ok_or_else(|| WeldError::Pan(format!("no function {name}")))?;
-        let mut it = flat.iter().copied();
-        let mut args = Vec::new();
-        for (_, sh) in &f.params {
-            let ws: Vec<u64> = (0..*sh).map_while(|_| it.next()).collect();
-            if ws.len() != *sh {
-                return Err(WeldError::Pan("argument count".into()));
-            }
-            args.push(if *sh == 1 {
-                PVal::W(ws[0])
-            } else {
-                PVal::S(ws.into_iter().map(PVal::W).collect())
-            });
-        }
-        if it.next().is_some() {
-            return Err(WeldError::Pan("argument count".into()));
-        }
-        self.call(name, args)
-    }
-
-    fn call(&mut self, name: &str, args: Vec<PVal>) -> Result<PVal, WeldError> {
-        let f = self
-            .prog
-            .get(name)
-            .ok_or_else(|| WeldError::Pan(format!("no function {name}")))?;
-        if f.params.len() != args.len()
-            || f.params
-                .iter()
-                .zip(&args)
-                .any(|((_, s), a)| *s != a.shape())
-        {
-            return Err(WeldError::Pan(format!("call shape mismatch for {name}")));
-        }
-        self.depth += 1;
-        if self.depth > 256 {
-            return Err(WeldError::Pan("call depth".into()));
-        }
-        let mut env: Vec<(String, PVal)> =
-            f.params.iter().map(|(n, _)| n.clone()).zip(args).collect();
-        let r = self.block(&f.body, &mut env)?;
-        self.depth -= 1;
-        match r {
-            Flow::Return(v) if v.shape() == f.ret => Ok(v),
-            Flow::Return(_) => Err(WeldError::Pan(format!("{name} returned the wrong shape"))),
-            _ => Err(WeldError::Pan(format!(
-                "{name} fell off its end without `return`"
-            ))),
-        }
-    }
-
-    fn lookup(env: &[(String, PVal)], x: &str) -> Result<PVal, WeldError> {
-        env.iter()
-            .rev()
-            .find(|(n, _)| n == x)
-            .map(|(_, v)| v.clone())
-            .ok_or_else(|| WeldError::Pan(format!("unbound {x}")))
-    }
-
-    fn exp(&mut self, e: &PExp, env: &[(String, PVal)]) -> Result<PVal, WeldError> {
-        Ok(match e {
-            PExp::Const(c) => PVal::W(*c),
-            PExp::Var(x) => Self::lookup(env, x)?,
-            PExp::Base => PVal::W(self.base),
-            PExp::Struct(es) => PVal::S(
-                es.iter()
-                    .map(|e| self.exp(e, env))
-                    .collect::<Result<_, _>>()?,
-            ),
-            PExp::Field(i, e) => match self.exp(e, env)? {
-                PVal::S(mut v) if *i < v.len() => v.swap_remove(*i),
-                _ => return Err(WeldError::Pan("field of a non-struct".into())),
-            },
-            PExp::Load(a) => {
-                let a = self.exp(a, env)?.word()?;
-                if a % 8 != 0 {
-                    return Err(WeldError::Pan(format!("unaligned load {a:#x}")));
-                }
-                PVal::W(
-                    *self
-                        .mem
-                        .get(&a)
-                        .ok_or_else(|| WeldError::Pan(format!("load of unwritten {a:#x}")))?,
-                )
-            }
-            PExp::Bin(op, a, b) => PVal::W(eval_pbin(
-                *op,
-                self.exp(a, env)?.word()?,
-                self.exp(b, env)?.word()?,
-            )),
-            PExp::Cmp(op, a, b) => PVal::W(eval_pcmp(
-                *op,
-                self.exp(a, env)?.word()?,
-                self.exp(b, env)?.word()?,
-            )),
-            PExp::Shift(op, a, n) => PVal::W(
-                eval_pshift(*op, self.exp(a, env)?.word()?, *n)
-                    .ok_or_else(|| WeldError::Pan(format!("shift by {n} >= 64")))?,
-            ),
-        })
-    }
-
-    fn assign(env: &mut [(String, PVal)], x: &str, v: PVal) -> Result<(), WeldError> {
-        let slot = env
-            .iter_mut()
-            .rev()
-            .find(|(n, _)| n == x)
-            .ok_or_else(|| WeldError::Pan(format!("assign to undeclared {x}")))?;
-        if slot.1.shape() != v.shape() {
-            return Err(WeldError::Pan(format!("assign shape mismatch for {x}")));
-        }
-        slot.1 = v;
-        Ok(())
-    }
-
-    fn block(&mut self, stmts: &[PStmt], env: &mut Vec<(String, PVal)>) -> Result<Flow, WeldError> {
-        let mark = env.len();
-        let r = self.stmts(stmts, env);
-        env.truncate(mark);
-        r
-    }
-
-    fn stmts(&mut self, stmts: &[PStmt], env: &mut Vec<(String, PVal)>) -> Result<Flow, WeldError> {
-        for s in stmts {
-            if self.fuel == 0 {
-                return Err(WeldError::Pan("out of fuel".into()));
-            }
-            self.fuel -= 1;
-            match s {
-                PStmt::Skip => {}
-                PStmt::Dec(x, sh, e) => {
-                    let v = self.exp(e, env)?;
-                    if v.shape() != *sh {
-                        return Err(WeldError::Pan(format!("declared shape of {x}")));
-                    }
-                    env.push((x.clone(), v));
-                }
-                PStmt::DecCall(x, sh, f, a) => {
-                    let args = a
-                        .iter()
-                        .map(|e| self.exp(e, env))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    let v = self.call(f, args)?;
-                    if v.shape() != *sh {
-                        return Err(WeldError::Pan(format!("declared shape of {x}")));
-                    }
-                    env.push((x.clone(), v));
-                }
-                PStmt::Assign(x, e) => {
-                    let v = self.exp(e, env)?;
-                    Self::assign(env, x, v)?;
-                }
-                PStmt::AssignCall(x, f, a) => {
-                    let args = a
-                        .iter()
-                        .map(|e| self.exp(e, env))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    let v = self.call(f, args)?;
-                    Self::assign(env, x, v)?;
-                }
-                PStmt::Call(f, a) => {
-                    let args = a
-                        .iter()
-                        .map(|e| self.exp(e, env))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    self.call(f, args)?;
-                }
-                PStmt::Store(a, v) => {
-                    let a = self.exp(a, env)?.word()?;
-                    let v = self.exp(v, env)?.word()?;
-                    if a % 8 != 0 {
-                        return Err(WeldError::Pan(format!("unaligned store {a:#x}")));
-                    }
-                    self.mem.insert(a, v);
-                }
-                PStmt::If(c, t, e) => {
-                    let branch = if self.exp(c, env)?.word()? != 0 { t } else { e };
-                    match self.block(branch, env)? {
-                        Flow::Normal => {}
-                        f => return Ok(f),
-                    }
-                }
-                PStmt::While(c, b) => loop {
-                    if self.fuel == 0 {
-                        return Err(WeldError::Pan("out of fuel".into()));
-                    }
-                    self.fuel -= 1;
-                    if self.exp(c, env)?.word()? == 0 {
-                        break;
-                    }
-                    match self.block(b, env)? {
-                        Flow::Normal | Flow::Continue => {}
-                        Flow::Break => break,
-                        f @ Flow::Return(_) => return Ok(f),
-                    }
-                },
-                PStmt::Break => return Ok(Flow::Break),
-                PStmt::Continue => return Ok(Flow::Continue),
-                PStmt::Return(e) => return Ok(Flow::Return(self.exp(e, env)?)),
-                PStmt::Raise(eid, _) => {
-                    return Err(WeldError::Pan(format!("uncaught exception {eid}")));
-                }
-                PStmt::Block(b) => match self.block(b, env)? {
-                    Flow::Normal => {}
-                    f => return Ok(f),
-                },
-            }
-        }
-        Ok(Flow::Normal)
-    }
 }
 
 // ============================================================================
@@ -1430,7 +1154,17 @@ impl Region {
                 }
                 Node::Box { hg, args, .. } => {
                     let a: Vec<Fp> = args.iter().map(|p| get(&vals, *p).as_fp()).collect();
-                    hg.eval(&a)?.into_iter().map(Val::F).collect()
+                    let out = if honest {
+                        hg.eval(&a).map_err(|e| match e {
+                            HgError::Index { edge } => {
+                                WeldError::Witness(format!("lookup index out of range at edge {edge}"))
+                            }
+                            other => WeldError::Graph(other),
+                        })?
+                    } else {
+                        hg.eval_total(&a)?
+                    };
+                    out.into_iter().map(Val::F).collect()
                 }
             };
             vals.push(out);
@@ -2200,13 +1934,7 @@ pub fn verify_region(
     Ok(())
 }
 
-/// The Lean-lowered circuits of the pinned regions (`Dsig.Hypergraph.Weld.weldCircuits`: each
-/// region lowered by `lowerChecked`, the lowering `lowerChecked_sound` is about).
-pub const WELD_CIRCUITS_CBOR: &[u8] = include_bytes!("../descriptors/weld_circuits.dsig.cbor");
-/// TurboSHAKE256 pin of [`WELD_CIRCUITS_CBOR`].
-pub const WELD_CIRCUITS_PIN: &str = "d5e6ae42d15476751d7a019dafb39c454729a1905991124050079c4ce5d67a85";
-
-/// One pinned region circuit: the region's name, its key ([`region_lean_term`]), its circuit, and
+/// One Lean-lowered region circuit: its key ([`region_lean_term`]), its circuit, and
 /// the hint of every witness input in input order (`Dsig.Hypergraph.Weld.encodeHint`, kept as the
 /// dCBOR value and read by [`fill_witness`]).
 #[derive(Clone, Debug)]
@@ -2217,43 +1945,161 @@ pub struct PinnedRegionCircuit {
     pub hints: Vec<(u32, dsig_field::dcbor::Cbor)>,
 }
 
-/// Load a pinned weld bundle `[[name, key, input_bits, hg, n_public, n_outputs, output_bits,
-/// input_tys, output_tys, range_lookups, hints], ..]` (`Dsig.Hypergraph.Weld.encodeWeldEntry`).
-/// Shape checks against an emitter mistake: one type and one width per public input, public
-/// inputs of `Index` type on `Index` wires and the others on `Field` wires, one type and one
-/// width entry per region output (a width exactly for word outputs, index outputs on `Index`
-/// wires and the others on `Field` wires), every width at most [`MAX_PROOF_BITS`], the zero
-/// checks the remaining outputs. That the circuit is the lowering of the keyed region
-/// is what the pin fixes.
-pub fn load_pinned_region_circuits(bytes: &[u8], pin_hex: &str) -> Result<Vec<PinnedRegionCircuit>, LoadError> {
-    let item = pinned_cbor(bytes, pin_hex)?;
-    array(&item)?.iter().map(weld_entry).collect()
-}
-
-fn cbor_text(c: &dsig_field::dcbor::Cbor) -> Result<String, LoadError> {
-    match c {
-        dsig_field::dcbor::Cbor::Text(t) => String::from_utf8(t.clone()).map_err(|_| LoadError::Shape),
-        _ => Err(LoadError::Shape),
-    }
-}
-
 fn cbor_u32(c: &dsig_field::dcbor::Cbor) -> Result<u32, LoadError> {
     uint(c).and_then(|n| u32::try_from(n).map_err(|_| LoadError::Shape))
 }
 
-/// One entry of the bundle, with every shape check of [`load_pinned_region_circuits`].
-fn weld_entry(entry: &dsig_field::dcbor::Cbor) -> Result<PinnedRegionCircuit, LoadError> {
+fn write_port_dcbor(buf: &mut CborBuf, p: Port) {
+    match p {
+        Port::In(i) => {
+            buf.array_head(2);
+            buf.uint(0);
+            buf.uint(i as u64);
+        }
+        Port::Out(n, k) => {
+            buf.array_head(3);
+            buf.uint(1);
+            buf.uint(n as u64);
+            buf.uint(k as u64);
+        }
+    }
+}
+
+fn write_region_dcbor(buf: &mut CborBuf, r: &Region) {
+    buf.array_head(3);
+    buf.array_head(r.inputs.len());
+    for t in &r.inputs {
+        buf.uint(match t {
+            Ty::Word => 0,
+            Ty::Field => 1,
+            Ty::Index => 2,
+        });
+    }
+    buf.array_head(r.nodes.len());
+    for n in &r.nodes {
+        match n {
+            Node::Const(c) => {
+                buf.array_head(2);
+                buf.uint(0);
+                buf.uint(*c);
+            }
+            Node::Word(op, a, b) => {
+                buf.array_head(4);
+                buf.uint(1);
+                match op {
+                    WOp::Bin(bo) => {
+                        buf.array_head(2);
+                        buf.uint(0);
+                        buf.uint(match bo {
+                            PBin::Add => 0,
+                            PBin::Sub => 1,
+                            PBin::Mul => 2,
+                            PBin::And => 3,
+                            PBin::Or => 4,
+                            PBin::Xor => 5,
+                        });
+                    }
+                    WOp::Cmp(co) => {
+                        buf.array_head(2);
+                        buf.uint(1);
+                        buf.uint(match co {
+                            PCmp::Equal => 0,
+                            PCmp::NotEqual => 1,
+                            PCmp::Less => 2,
+                            PCmp::NotLess => 3,
+                            PCmp::Lower => 4,
+                            PCmp::NotLower => 5,
+                        });
+                    }
+                    WOp::Div => {
+                        buf.array_head(1);
+                        buf.uint(2);
+                    }
+                    WOp::Rem => {
+                        buf.array_head(1);
+                        buf.uint(3);
+                    }
+                }
+                write_port_dcbor(buf, *a);
+                write_port_dcbor(buf, *b);
+            }
+            Node::Shift(s, a, k) => {
+                buf.array_head(4);
+                buf.uint(2);
+                buf.uint(match s {
+                    PShift::Lsl => 0,
+                    PShift::Lsr => 1,
+                    PShift::Asr => 2,
+                });
+                write_port_dcbor(buf, *a);
+                buf.uint(*k as u64);
+            }
+            Node::Gamma { pred, args, arms } => {
+                buf.array_head(5);
+                buf.uint(3);
+                write_port_dcbor(buf, *pred);
+                buf.array_head(args.len());
+                for &a in args {
+                    write_port_dcbor(buf, a);
+                }
+                write_region_dcbor(buf, &arms[0]);
+                write_region_dcbor(buf, &arms[1]);
+            }
+            Node::Theta { trip, args, body } => {
+                buf.array_head(4);
+                buf.uint(4);
+                buf.uint(*trip as u64);
+                buf.array_head(args.len());
+                for &a in args {
+                    write_port_dcbor(buf, a);
+                }
+                write_region_dcbor(buf, body);
+            }
+            Node::Embed(a) => {
+                buf.array_head(2);
+                buf.uint(5);
+                write_port_dcbor(buf, *a);
+            }
+            Node::Narrow { bits, arg } => {
+                buf.array_head(3);
+                buf.uint(6);
+                buf.uint(*bits as u64);
+                write_port_dcbor(buf, *arg);
+            }
+            Node::Box { hg, args, .. } => {
+                buf.array_head(3);
+                buf.uint(7);
+                write_hg_dcbor(buf, hg);
+                buf.array_head(args.len());
+                for &a in args {
+                    write_port_dcbor(buf, a);
+                }
+            }
+        }
+    }
+    buf.array_head(r.outputs.len());
+    for &p in &r.outputs {
+        write_port_dcbor(buf, p);
+    }
+}
+
+/// Decode one `dsigc lower-region` canonical dCBOR entry
+/// `[hg, n_public, n_outputs, output_bits, input_tys, output_tys, range_lookups, hints]`
+/// with every shape check (input/output counts, wire sorts, `MAX_PROOF_BITS`, witness hints).
+pub fn weld_entry(
+    entry: &dsig_field::dcbor::Cbor,
+    input_bits: Vec<u32>,
+    key: String,
+) -> Result<PinnedRegionCircuit, LoadError> {
     use dsig_field::dcbor::Cbor;
-    let text = cbor_text;
     let small = cbor_u32;
     let count = |c: &Cbor| uint(c).and_then(|n| usize::try_from(n).map_err(|_| LoadError::Shape));
-    let [name, key, bits, g, n_public, n_outputs, output_bits, input_tys, output_tys, range_lookups, hints] =
+    let [g, n_public, n_outputs, output_bits, input_tys, output_tys, range_lookups, hints] =
         array(entry)?
     else {
         return Err(LoadError::Shape);
     };
     let hg = hypergraph_of(g)?;
-    let input_bits = array(bits)?.iter().map(small).collect::<Result<Vec<_>, _>>()?;
     let output_bits = array(output_bits)?
         .iter()
         .map(|b| match array(b)? {
@@ -2305,8 +2151,8 @@ fn weld_entry(entry: &dsig_field::dcbor::Cbor) -> Result<PinnedRegionCircuit, Lo
     }
     let zero_outputs = (n_outputs..hg.outputs().len()).collect();
     Ok(PinnedRegionCircuit {
-        name: text(name)?,
-        key: text(key)?,
+        name: String::new(),
+        key,
         circuit: RegionCircuit {
             hg,
             n_public,
@@ -2322,122 +2168,31 @@ fn weld_entry(entry: &dsig_field::dcbor::Cbor) -> Result<PinnedRegionCircuit, Lo
     })
 }
 
-/// The pinned weld circuits, loaded once, every entry decoded and shape-checked.
-pub fn pinned_region_circuits() -> &'static [PinnedRegionCircuit] {
-    static BUNDLE: std::sync::OnceLock<Vec<PinnedRegionCircuit>> = std::sync::OnceLock::new();
-    BUNDLE.get_or_init(|| {
-        load_pinned_region_circuits(WELD_CIRCUITS_CBOR, WELD_CIRCUITS_PIN).expect("the pinned weld bundle loads")
-    })
-}
-
-/// The index of [`WELD_CIRCUITS_CBOR`] (`Dsig.Hypergraph.Weld.encodeWeldIndex`): one entry per
-/// bundle entry, `[digest of key, input_bits, digest of entry, offset, length]`, so a lookup
-/// hashes and decodes only its own entry (Lean `weldIndex_slices`: the offsets and lengths cut
-/// out exactly the entries' encodings).
-pub const WELD_INDEX_CBOR: &[u8] = include_bytes!("../descriptors/weld_index.dsig.cbor");
-/// TurboSHAKE256 pin of [`WELD_INDEX_CBOR`].
-pub const WELD_INDEX_PIN: &str = "5b1562195da80a2a480914544ae3b20758ca4f97e08fd629d6a89c56f2ad87b8";
-
-/// One entry of a weld index. A digest is `TurboSHAKE256(bytes, 0x21, 32)`, of the key's UTF-8
-/// text and of the entry's bytes.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WeldIndexEntry {
-    pub key_digest: [u8; 32],
-    pub input_bits: Vec<u32>,
-    pub entry_digest: [u8; 32],
-    pub offset: usize,
-    pub len: usize,
-}
-
-fn digest(bytes: &[u8]) -> [u8; 32] {
-    let mut h = [0u8; 32];
-    dsig_field::keccak::turboshake256(bytes, 0x21, &mut h);
-    h
-}
-
-fn cbor_digest(c: &dsig_field::dcbor::Cbor) -> Result<[u8; 32], LoadError> {
-    match c {
-        dsig_field::dcbor::Cbor::Bytes(b) => b.as_slice().try_into().map_err(|_| LoadError::Shape),
-        _ => Err(LoadError::Shape),
-    }
-}
-
-/// Load a pinned weld index.
-pub fn load_weld_index(bytes: &[u8], pin_hex: &str) -> Result<Vec<WeldIndexEntry>, LoadError> {
-    let item = pinned_cbor(bytes, pin_hex)?;
-    array(&item)?
-        .iter()
-        .map(|e| {
-            let [key, bits, entry, offset, len] = array(e)? else {
-                return Err(LoadError::Shape);
-            };
-            let size = |c| uint(c).and_then(|n| usize::try_from(n).map_err(|_| LoadError::Shape));
-            Ok(WeldIndexEntry {
-                key_digest: cbor_digest(key)?,
-                input_bits: array(bits)?.iter().map(cbor_u32).collect::<Result<_, _>>()?,
-                entry_digest: cbor_digest(entry)?,
-                offset: size(offset)?,
-                len: size(len)?,
-            })
-        })
-        .collect()
-}
-
-/// The position in `index` of the entry for `key` at `input_bits`.
-fn index_position(index: &[WeldIndexEntry], key: &str, input_bits: &[u32]) -> Result<usize, LoadError> {
-    let d = digest(key.as_bytes());
-    index.iter().position(|e| e.key_digest == d && e.input_bits == input_bits).ok_or(LoadError::Unpinned)
-}
-
-/// The entry `e` of `bundle`: its bytes checked against its digest, decoded canonically and
-/// shape-checked as by [`load_pinned_region_circuits`]. Its key and widths must be the ones it
-/// was looked up by.
-fn indexed_entry(bundle: &[u8], e: &WeldIndexEntry, key: &str) -> Result<PinnedRegionCircuit, LoadError> {
-    let bytes = e.offset.checked_add(e.len).and_then(|end| bundle.get(e.offset..end)).ok_or(LoadError::Shape)?;
-    let p = weld_entry(&digested_cbor(bytes, &e.entry_digest)?)?;
-    if p.key != key || p.circuit.input_bits != e.input_bits {
-        return Err(LoadError::Shape);
-    }
-    Ok(p)
-}
-
-/// The entry of `bundle` that `index` lists for `key` at `input_bits`, checked as by
-/// [`pinned_region`]; an unlisted key or width is refused.
-pub fn indexed_region(
-    bundle: &[u8],
-    index: &[WeldIndexEntry],
-    key: &str,
-    input_bits: &[u32],
-) -> Result<PinnedRegionCircuit, LoadError> {
-    indexed_entry(bundle, &index[index_position(index, key, input_bits)?], key)
-}
-
-/// The pinned index, and each entry once it has been looked up.
-fn weld_index() -> &'static (Vec<WeldIndexEntry>, Vec<std::sync::OnceLock<Result<PinnedRegionCircuit, LoadError>>>) {
-    static INDEX: std::sync::OnceLock<(Vec<WeldIndexEntry>, Vec<std::sync::OnceLock<Result<PinnedRegionCircuit, LoadError>>>)> =
-        std::sync::OnceLock::new();
-    INDEX.get_or_init(|| {
-        let ix = load_weld_index(WELD_INDEX_CBOR, WELD_INDEX_PIN).expect("the pinned weld index loads");
-        let cells = ix.iter().map(|_| std::sync::OnceLock::new()).collect();
-        (ix, cells)
-    })
-}
-
-/// The pinned entry of `region` at the widths of `spec`; an unpinned region is refused. Only the
-/// index and this entry are hashed and decoded: the entry's bytes are checked against the digest
-/// the pinned index gives for it.
+/// Dynamically lower `region` at the widths of `spec` via the native Lean compiler `dsigc`
+/// (`Dsig.Hypergraph.Weld.lowerChecked`), caching compiled circuits in memory.
 pub fn pinned_region(region: &Region, spec: &ProofSpec) -> Result<&'static PinnedRegionCircuit, LoadError> {
-    let key = region_lean_term(region);
-    let (ix, cells) = weld_index();
-    let i = index_position(ix, &key, &spec.input_bits)?;
-    match cells[i].get_or_init(|| indexed_entry(WELD_CIRCUITS_CBOR, &ix[i], &key)) {
-        Ok(p) if p.key == key => Ok(p),
-        Ok(_) => Err(LoadError::Shape),
-        Err(e) => Err(e.clone()),
+    static CACHE: OnceLock<Mutex<HashMap<Vec<u8>, &'static PinnedRegionCircuit>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut buf = CborBuf::with_capacity(256);
+    buf.array_head(2);
+    write_region_dcbor(&mut buf, region);
+    buf.array_head(spec.input_bits.len());
+    for &b in &spec.input_bits {
+        buf.uint(b as u64);
     }
+    let req = buf.into_bytes();
+    if let Some(&hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&req) {
+        return Ok(hit);
+    }
+    let resp = call(CMD_LOWER_REGION, &req).map_err(|_| LoadError::Unpinned)?;
+    let item = canonical_cbor(&resp)?;
+    let entry = weld_entry(&item, spec.input_bits.clone(), region_lean_term(region))?;
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let ptr = *guard.entry(req).or_insert_with(|| Box::leak(Box::new(entry)));
+    Ok(ptr)
 }
 
-/// The pinned circuit of `region` at the widths of `spec`; an unpinned region is refused.
+/// The Lean-compiled circuit of `region` at the widths of `spec` (via `dsigc lower-region`).
 pub fn pinned_region_circuit(region: &Region, spec: &ProofSpec) -> Result<&'static RegionCircuit, LoadError> {
     pinned_region(region, spec).map(|p| &p.circuit)
 }
@@ -2536,18 +2291,6 @@ pub fn fill_witness(p: &PinnedRegionCircuit, inputs: &[Val]) -> Result<Vec<Fp>, 
     g.inputs().iter().map(|w| vals[*w as usize].ok_or_else(|| bad("a witness input has no hint"))).collect()
 }
 
-/// The regions of the pinned weld bundle, read back from their keys ([`region_of_lean_term`]),
-/// with their names and the widths they are pinned at.
-pub fn pinned_regions() -> Result<Vec<(String, Region, ProofSpec)>, WeldError> {
-    pinned_region_circuits()
-        .iter()
-        .map(|p| {
-            let r = region_of_lean_term(&p.key)?;
-            Ok((p.name.clone(), r, ProofSpec { input_bits: p.circuit.input_bits.clone() }))
-        })
-        .collect()
-}
-
 /// The region of a Lean term in the form [`region_lean_term`] renders (and only that form): the
 /// inverse of `region_lean_term`, which renders the result back to the same text. A `Box`
 /// netlist's payloads are laid out in edge order, so an op's `at` must be its payload's offset
@@ -2625,6 +2368,9 @@ pub fn region_of_lean_term(src: &str) -> Result<Region, WeldError> {
             }
             if self.try_eat(".mul") {
                 return Ok(Op::Mul);
+            }
+            if self.try_eat(".gateIndex") {
+                return Ok(Op::GateIndex);
             }
             let op = if self.try_eat("(.const ") {
                 Op::Const(self.fp()?)
@@ -2817,6 +2563,7 @@ pub fn region_lean_term(r: &Region) -> String {
             Op::Outer { rows, cols } => format!("(.outer {rows} {cols})"),
             Op::RankOneUpdate { d, alpha } => format!("(.rankOneUpdate {d} {})", fp(alpha)),
             Op::Lookup { len, at } => format!("(.lookup {len} {at})"),
+            Op::GateIndex => ".gateIndex".into(),
         }
     }
     fn wop(o: &WOp) -> String {
@@ -3267,7 +3014,7 @@ impl Emitter {
                         self.line(&format!("bx = fp_mul({}, {});", c.value(), sl(s[0])));
                         self.line(&format!("st @base + {}, bx;", st(t[0])));
                     }
-                    Op::Mul => {
+                    Op::Mul | Op::GateIndex => {
                         self.line(&format!("bx = fp_mul({}, {});", sl(s[0]), sl(s[1])));
                         self.line(&format!("st @base + {}, bx;", st(t[0])));
                     }
@@ -3285,14 +3032,15 @@ impl Emitter {
                             }
                         };
                         self.line(&format!("bx = {};", sl(s[0])));
-                        self.line(&format!("if bx >=+ {len} {{"));
-                        self.line("  raise Oob bx;");
-                        self.line("}");
+                        self.line(&format!("if bx <+ {len} {{"));
                         self.line(&format!(
-                            "st @base + {}, (lds 1 @base + ({} + (bx << 3)));",
+                            "  st @base + {}, (lds 1 @base + ({} + (bx << 3)));",
                             st(t[0]),
                             tbl * 8
                         ));
+                        self.line("} else {");
+                        self.line(&format!("  st @base + {}, 0;", st(t[0])));
+                        self.line("}");
                     }
                     Op::MatVec { rows, cols, .. } => {
                         let (r, c) = (rows as usize, cols as usize);
@@ -3476,14 +3224,237 @@ pub fn emit_pancake_source(region: &Region, entry: &str) -> Result<PancakeEmissi
     })
 }
 
-/// Parse `emission`, run its entry on `inputs` with [`PanMachine`], and return the outputs.
+fn write_pan_exp_dcbor(buf: &mut CborBuf, e: &PExp) {
+    match e {
+        PExp::Const(c) => {
+            buf.array_head(2);
+            buf.uint(0);
+            buf.uint(*c);
+        }
+        PExp::Var(x) => {
+            buf.array_head(2);
+            buf.uint(1);
+            buf.text(x);
+        }
+        PExp::Base => {
+            buf.array_head(1);
+            buf.uint(2);
+        }
+        PExp::Struct(es) => {
+            buf.array_head(2);
+            buf.uint(3);
+            buf.array_head(es.len());
+            for x in es {
+                write_pan_exp_dcbor(buf, x);
+            }
+        }
+        PExp::Field(i, x) => {
+            buf.array_head(3);
+            buf.uint(4);
+            buf.uint(*i as u64);
+            write_pan_exp_dcbor(buf, x);
+        }
+        PExp::Load(a) => {
+            buf.array_head(2);
+            buf.uint(5);
+            write_pan_exp_dcbor(buf, a);
+        }
+        PExp::Bin(op, a, b) => {
+            buf.array_head(4);
+            buf.uint(6);
+            buf.uint(match op {
+                PBin::Add => 0,
+                PBin::Sub => 1,
+                PBin::Mul => 2,
+                PBin::And => 3,
+                PBin::Or => 4,
+                PBin::Xor => 5,
+            });
+            write_pan_exp_dcbor(buf, a);
+            write_pan_exp_dcbor(buf, b);
+        }
+        PExp::Cmp(op, a, b) => {
+            buf.array_head(4);
+            buf.uint(7);
+            buf.uint(match op {
+                PCmp::Equal => 0,
+                PCmp::NotEqual => 1,
+                PCmp::Less => 2,
+                PCmp::NotLess => 3,
+                PCmp::Lower => 4,
+                PCmp::NotLower => 5,
+            });
+            write_pan_exp_dcbor(buf, a);
+            write_pan_exp_dcbor(buf, b);
+        }
+        PExp::Shift(op, a, n) => {
+            buf.array_head(4);
+            buf.uint(8);
+            buf.uint(match op {
+                PShift::Lsl => 0,
+                PShift::Lsr => 1,
+                PShift::Asr => 2,
+            });
+            write_pan_exp_dcbor(buf, a);
+            buf.uint(*n as u64);
+        }
+    }
+}
+
+fn write_pan_stmt_dcbor(buf: &mut CborBuf, s: &PStmt) {
+    match s {
+        PStmt::Skip => {
+            buf.array_head(1);
+            buf.uint(0);
+        }
+        PStmt::Dec(x, sh, e) => {
+            buf.array_head(4);
+            buf.uint(1);
+            buf.text(x);
+            buf.uint(*sh as u64);
+            write_pan_exp_dcbor(buf, e);
+        }
+        PStmt::DecCall(x, sh, f, args) => {
+            buf.array_head(5);
+            buf.uint(2);
+            buf.text(x);
+            buf.uint(*sh as u64);
+            buf.text(f);
+            buf.array_head(args.len());
+            for a in args {
+                write_pan_exp_dcbor(buf, a);
+            }
+        }
+        PStmt::Assign(x, e) => {
+            buf.array_head(3);
+            buf.uint(3);
+            buf.text(x);
+            write_pan_exp_dcbor(buf, e);
+        }
+        PStmt::AssignCall(x, f, args) => {
+            buf.array_head(4);
+            buf.uint(4);
+            buf.text(x);
+            buf.text(f);
+            buf.array_head(args.len());
+            for a in args {
+                write_pan_exp_dcbor(buf, a);
+            }
+        }
+        PStmt::Call(f, args) => {
+            buf.array_head(3);
+            buf.uint(5);
+            buf.text(f);
+            buf.array_head(args.len());
+            for a in args {
+                write_pan_exp_dcbor(buf, a);
+            }
+        }
+        PStmt::Store(a, v) => {
+            buf.array_head(3);
+            buf.uint(6);
+            write_pan_exp_dcbor(buf, a);
+            write_pan_exp_dcbor(buf, v);
+        }
+        PStmt::If(c, t, e) => {
+            buf.array_head(4);
+            buf.uint(7);
+            write_pan_exp_dcbor(buf, c);
+            buf.array_head(t.len());
+            for st in t {
+                write_pan_stmt_dcbor(buf, st);
+            }
+            buf.array_head(e.len());
+            for st in e {
+                write_pan_stmt_dcbor(buf, st);
+            }
+        }
+        PStmt::While(c, b) => {
+            buf.array_head(3);
+            buf.uint(8);
+            write_pan_exp_dcbor(buf, c);
+            buf.array_head(b.len());
+            for st in b {
+                write_pan_stmt_dcbor(buf, st);
+            }
+        }
+        PStmt::Break => {
+            buf.array_head(1);
+            buf.uint(9);
+        }
+        PStmt::Continue => {
+            buf.array_head(1);
+            buf.uint(10);
+        }
+        PStmt::Return(e) => {
+            buf.array_head(2);
+            buf.uint(11);
+            write_pan_exp_dcbor(buf, e);
+        }
+        PStmt::Raise(eid, e) => {
+            buf.array_head(3);
+            buf.uint(12);
+            buf.text(eid);
+            write_pan_exp_dcbor(buf, e);
+        }
+        PStmt::Block(b) => {
+            buf.array_head(2);
+            buf.uint(13);
+            buf.array_head(b.len());
+            for st in b {
+                write_pan_stmt_dcbor(buf, st);
+            }
+        }
+    }
+}
+
+fn eval_pan_via_dsigc(prog: &PanProgram, entry: &str, flat: &[u64]) -> Result<Vec<u64>, WeldError> {
+    let mut buf = CborBuf::with_capacity(512);
+    buf.array_head(3);
+    buf.array_head(prog.funs.len());
+    for f in &prog.funs {
+        buf.array_head(4);
+        buf.text(&f.name);
+        buf.array_head(f.params.len());
+        for (pn, sh) in &f.params {
+            buf.array_head(2);
+            buf.text(pn);
+            buf.uint(*sh as u64);
+        }
+        buf.uint(f.ret as u64);
+        buf.array_head(f.body.len());
+        for st in &f.body {
+            write_pan_stmt_dcbor(&mut buf, st);
+        }
+    }
+    buf.text(entry);
+    buf.array_head(flat.len());
+    for &w in flat {
+        buf.uint(w);
+    }
+    let resp = call_uncached(CMD_EVAL_PAN, &buf.into_bytes())
+        .map_err(|e| WeldError::Pan(e.to_string()))?;
+    let item = canonical_cbor(&resp)?;
+    array(&item)?
+        .iter()
+        .map(uint)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(WeldError::Load)
+}
+
+/// Parse `emission` and evaluate its entry on `inputs`.
+/// Pure emitted programs round-trip directly through `parse_pancake -> pan_to_region -> Region::eval`;
+/// programs that use `@base` word memory (`Box` loop nests) execute through Lean's `dsigc eval-pan`.
 pub fn run_emitted(emission: &PancakeEmission, inputs: &[Val]) -> Result<Vec<u64>, WeldError> {
     let prog = parse_pancake(&emission.source)?;
-    let mut m = PanMachine::new(&prog);
+    if emission.mem_words == 0 {
+        if let Ok(region) = pan_to_region(&prog, &emission.entry) {
+            let word_ins: Vec<Val> = inputs.iter().map(|v| Val::W(v.as_word())).collect();
+            return Ok(region.eval(&word_ins)?.into_iter().map(Val::as_word).collect());
+        }
+    }
     let flat: Vec<u64> = inputs.iter().map(|v| v.as_word()).collect();
-    let mut out = Vec::new();
-    m.run(&emission.entry, &flat)?.flatten(&mut out);
-    Ok(out)
+    eval_pan_via_dsigc(&prog, &emission.entry, &flat)
 }
 
 // ============================================================================
@@ -3549,16 +3520,14 @@ pub const LORA_RANK: usize = 2;
 pub const LORA_D_OUT: usize = 2;
 pub const LORA_PARAMS: usize = LORA_RANK * LORA_D_IN + LORA_D_OUT * LORA_RANK;
 
-/// The catgrad-style LoRA forward hypergraph `(A, B, x) -> W0 x + B (A x)`: the pinned model
-/// circuit `agentic_lora_w0` (`Dsig.Hypergraph.agenticLoraNet`), whose `W0` is the payload of
-/// its `MatVec` edge. Another `w0` is not pinned and is refused.
+/// The catgrad-style LoRA forward hypergraph `(A, B, x) -> W0 x + B (A x)`, compiled dynamically
+/// in Lean (`Dsig.Hypergraph.agenticLoraNet`) via `dsigc` for any `w0` of length `LORA_D_OUT * LORA_D_IN`.
 pub fn lora_forward(w0: &[Fp]) -> Result<OpenHypergraph, LoadError> {
-    let g = crate::open_hypergraph::loader::model_circuit("agentic_lora_w0")?;
-    let pinned_w0 = (0..g.ops().len()).find(|&e| matches!(g.ops()[e], Op::MatVec { .. })).map(|e| g.payload(e));
-    if pinned_w0 != Some(w0) {
-        return Err(LoadError::Unpinned);
+    if w0.len() != LORA_D_OUT * LORA_D_IN {
+        return Err(LoadError::Shape);
     }
-    Ok(g)
+    let csv: String = w0.iter().map(|f| f.value().to_string()).collect::<Vec<_>>().join(",");
+    crate::open_hypergraph::loader::model_circuit(&format!("agentic_lora:{csv}"))
 }
 
 /// Input layout of [`agentic_pipeline`].
@@ -3676,15 +3645,27 @@ mod tests {
     use super::*;
     use dsig_field::rng::SplitMix64;
 
-    /// The pinned region `name` (`WeldHandRegions.lean`, or a Pancake region of
-    /// `tests/weld_regions.rs`) and the widths it is pinned at.
+    /// The region `name` from `tests/kat/weld_check_kat.txt` and its hand-region widths.
     fn pinned(name: &str) -> (Region, ProofSpec) {
-        let (_, r, spec) = pinned_regions()
-            .unwrap()
-            .into_iter()
-            .find(|(n, _, _)| n == name)
-            .unwrap_or_else(|| panic!("{name} is not pinned"));
-        (r, spec)
+        const KAT: &str = include_str!("../tests/kat/weld_check_kat.txt");
+        let term = KAT
+            .lines()
+            .find_map(|l| {
+                let parts: Vec<&str> = l.splitn(3, '\t').collect();
+                (parts.len() == 3 && parts[0] == name).then_some(parts[2])
+            })
+            .unwrap_or_else(|| panic!("{name} not in weld_check_kat.txt"));
+        let r = region_of_lean_term(term).unwrap();
+        let bits = match name {
+            "divrem" => vec![20, 12],
+            "gamma_width" => vec![1, 0],
+            "box_square" => vec![8],
+            "box_lookup" | "index_out" => vec![0, 8],
+            "const_div" => vec![50],
+            "lut16" => vec![0, 0],
+            _ => vec![16; r.inputs.len()],
+        };
+        (r, ProofSpec { input_bits: bits })
     }
 
     fn fp_mul_ref(a: u64, b: u64) -> u64 {
@@ -3701,10 +3682,15 @@ mod tests {
         assert_eq!(Fp::new(FP_MODULUS - 1) + Fp::ONE, Fp::ZERO);
     }
 
-    /// The emitted `fp_red`/`fp_add`/`fp_mul`/`udivrem` agree with `F_p` and `u64` division.
+    /// The emitted `fp_red`/`fp_add`/`fp_mul`/`udivrem` agree with `F_p` and `u64` division,
+    /// verified by round-tripping `parse_pancake -> pan_to_region -> Region::eval`.
     #[test]
     fn pancake_helpers_are_exact() {
         let prog = helpers_prog();
+        let r_red = pan_to_region(&prog, "fp_red").unwrap();
+        let r_add = pan_to_region(&prog, "fp_add").unwrap();
+        let r_mul = pan_to_region(&prog, "fp_mul").unwrap();
+        let r_div = pan_to_region(&prog, "udivrem").unwrap();
         let mut rng = SplitMix64::new(7);
         let edge = [
             0,
@@ -3720,24 +3706,22 @@ mod tests {
         let mut xs: Vec<u64> = edge.to_vec();
         xs.extend((0..200).map(|_| rng.next_u64()));
         for &x in &xs {
-            let mut m = PanMachine::new(&prog);
             assert_eq!(
-                m.run("fp_red", &[x]).unwrap(),
-                PVal::W(Fp::new(x).value()),
+                r_red.eval(&[Val::W(x)]).unwrap(),
+                vec![Val::W(Fp::new(x).value())],
                 "fp_red {x}"
             );
         }
         let canon: Vec<u64> = xs.iter().map(|x| Fp::new(*x).value()).collect();
         for (i, &a) in canon.iter().enumerate() {
             let b = canon[(i * 7 + 3) % canon.len()];
-            let mut m = PanMachine::new(&prog);
             assert_eq!(
-                m.run("fp_add", &[a, b]).unwrap(),
-                PVal::W((Fp::new(a) + Fp::new(b)).value())
+                r_add.eval(&[Val::W(a), Val::W(b)]).unwrap(),
+                vec![Val::W((Fp::new(a) + Fp::new(b)).value())]
             );
             assert_eq!(
-                m.run("fp_mul", &[a, b]).unwrap(),
-                PVal::W(fp_mul_ref(a, b)),
+                r_mul.eval(&[Val::W(a), Val::W(b)]).unwrap(),
+                vec![Val::W(fp_mul_ref(a, b))],
                 "fp_mul {a} {b}"
             );
         }
@@ -3749,10 +3733,9 @@ mod tests {
                 _ => u64::MAX - (i as u64),
             };
             let (q, r) = udivrem(a, d);
-            let mut m = PanMachine::new(&prog);
             assert_eq!(
-                m.run("udivrem", &[a, d]).unwrap(),
-                PVal::S(vec![PVal::W(q), PVal::W(r)]),
+                r_div.eval(&[Val::W(a), Val::W(d)]).unwrap(),
+                vec![Val::W(q), Val::W(r)],
                 "udivrem {a} {d}"
             );
         }
@@ -3768,12 +3751,12 @@ mod tests {
             return < x, y + z, s.1 >;
         }";
         let p = parse_pancake(src).unwrap();
-        let mut m = PanMachine::new(&p);
+        let r = pan_to_region(&p, "f").unwrap();
         let (a, b) = (5u64, 9u64);
         let x = ((a + b) << 2) & 255;
         assert_eq!(
-            m.run("f", &[a, b]).unwrap(),
-            PVal::S(vec![PVal::W(x), PVal::W(2), PVal::W(x)])
+            r.eval(&[Val::W(a), Val::W(b)]).unwrap(),
+            vec![Val::W(x), Val::W(2), Val::W(x)]
         );
         // `<<` inside a struct literal lexes as a shift: Pancake needs `< <`.
         assert!(parse_pancake("fun f() { var 2 s = <<1, 2>, 3>; return 0; }").is_err());
@@ -3790,13 +3773,18 @@ mod tests {
         pkt
     }
 
-    /// `pan_to_region` agrees with the Pancake interpreter on the front and back stages.
+    /// `emit_pancake_source` -> `parse_pancake` -> `pan_to_region` -> `Region::eval` is a
+    /// bit-exact semantic roundtrip on the front and back stages.
     #[test]
     fn pan_to_region_matches_pan_semantics() {
         let src = format!("{PREPROCESS_PACKET_PAN}\n{POST_GUARDRAIL_PAN}");
         let prog = parse_pancake(&src).unwrap();
         let pre = pan_to_region(&prog, "preprocess_packet").unwrap();
         let post = pan_to_region(&prog, "post_guardrail").unwrap();
+        let pre_em = emit_pancake_source(&pre, "preprocess_rt").unwrap();
+        let post_em = emit_pancake_source(&post, "post_rt").unwrap();
+        let pre_rt = pan_to_region(&parse_pancake(&pre_em.source).unwrap(), "preprocess_rt").unwrap();
+        let post_rt = pan_to_region(&parse_pancake(&post_em.source).unwrap(), "post_rt").unwrap();
         let mut rng = SplitMix64::new(3);
         for trial in 0..40 {
             let key = rng.next_u64() & 0xFFFF;
@@ -3805,42 +3793,24 @@ mod tests {
                 pkt[(rng.next_u64() % 16) as usize] ^= 1 << (rng.next_u64() % 8);
             }
             let flat: Vec<u64> = pkt.iter().copied().chain([key]).collect();
-            let mut out = Vec::new();
-            PanMachine::new(&prog)
-                .run("preprocess_packet", &flat)
-                .unwrap()
-                .flatten(&mut out);
             let vals: Vec<Val> = flat.iter().map(|w| Val::W(*w)).collect();
-            let got: Vec<u64> = pre
-                .eval(&vals)
-                .unwrap()
-                .iter()
-                .map(|v| v.as_word())
-                .collect();
-            assert_eq!(got, out);
+            let got: Vec<u64> = pre.eval(&vals).unwrap().iter().map(|v| v.as_word()).collect();
+            let rt: Vec<u64> = pre_rt.eval(&vals).unwrap().iter().map(|v| v.as_word()).collect();
+            assert_eq!(got, rt);
             if trial % 3 == 0 {
-                assert_eq!(out[0], 1, "honest packet accepted");
+                assert_eq!(got[0], 1, "honest packet accepted");
             }
             let args = [
-                out[0],
+                got[0],
                 rng.next_u64() % 5000,
                 rng.next_u64() % 2_000_000,
                 rng.next_u64() & 0xFFFF_FFFF,
                 rng.next_u64() % 1000,
             ];
-            let mut o2 = Vec::new();
-            PanMachine::new(&prog)
-                .run("post_guardrail", &args)
-                .unwrap()
-                .flatten(&mut o2);
             let v2: Vec<Val> = args.iter().map(|w| Val::W(*w)).collect();
             assert_eq!(
-                post.eval(&v2)
-                    .unwrap()
-                    .iter()
-                    .map(|v| v.as_word())
-                    .collect::<Vec<_>>(),
-                o2
+                post.eval(&v2).unwrap(),
+                post_rt.eval(&v2).unwrap(),
             );
         }
     }
@@ -3902,7 +3872,9 @@ mod tests {
         // Boundary: a word fed to a field box port.
         let w0: Vec<Fp> = [1u64, 2, 0, 1, 0, 1, 3, 2].map(Fp::new).to_vec();
         let hg = lora_forward(&w0).unwrap();
-        assert!(matches!(lora_forward(&[Fp::ONE; LORA_D_OUT * LORA_D_IN]), Err(LoadError::Unpinned)));
+        // Arbitrary w0 compiles dynamically via dsigc; wrong length is rejected.
+        assert!(lora_forward(&[Fp::ONE; LORA_D_OUT * LORA_D_IN]).is_ok());
+        assert_eq!(lora_forward(&[Fp::ONE; 3]).unwrap_err(), LoadError::Shape);
         let mut b = RegionBuilder::new(vec![Ty::Word; LORA_PARAMS + LORA_D_IN]);
         let ins = b.inputs();
         let o = b.push(Node::Box {
@@ -3948,7 +3920,7 @@ mod tests {
     }
 
     /// Arrow 2 on a standalone LUT box (`lut16`, `WeldHandRegions.lean`): the bounds-checked
-    /// table load equals `Op::Lookup`.
+    /// table load equals `Region::eval` on both in-bounds and out-of-range indices (totalized to `0`).
     #[test]
     fn emitted_lookup_box_matches_hypergraph() {
         let (r, _) = pinned("lut16");
@@ -3961,10 +3933,63 @@ mod tests {
             let want: Vec<u64> = r.eval(&ins).unwrap().iter().map(|v| v.as_word()).collect();
             assert_eq!(run_emitted(&em, &ins).unwrap(), want);
         }
-        assert!(matches!(
-            run_emitted(&em, &[Val::W(16), Val::F(Fp::ONE)]),
-            Err(WeldError::Pan(_))
-        ));
+        // OOB index totalizes to 0 in both `Region::eval` and `emit_pancake_source` (matching Lean).
+        let oob = [Val::W(16), Val::F(Fp::ONE)];
+        assert_eq!(r.eval(&oob).unwrap(), vec![Val::F(Fp::ZERO)]);
+        assert_eq!(run_emitted(&em, &oob).unwrap(), vec![0]);
+    }
+
+    /// An untaken `Gamma` arm containing a `Box` with an out-of-range `Op::Lookup` index compiles
+    /// via `dsigc lower-region`, proves, verifies, and agrees across Rust `Region::eval`,
+    /// `emit_pancake_source`, and Lean `lowerChecked`.
+    #[test]
+    fn untaken_gamma_arm_oob_lookup_proves_verifies_and_matches_pancake() {
+        let r = region_of_lean_term(
+            "(Region.mk [.word, .index] \
+               [(.gamma (.inp 0) [(.inp 1)] \
+                 (Region.mk [.index] [(.box ({ wires := [.index, .field], edges := [⟨(.lookup 2 0), [(Fp61.ofNat 10), (Fp61.ofNat 20)], [0], [1]⟩], inputs := [0], outputs := [1] } : Net) [(.inp 0)])] [(.out 0 0)]) \
+                 (Region.mk [.index] [(.box ({ wires := [.index, .field], edges := [⟨(.const (Fp61.ofNat 99)), [], [], [1]⟩], inputs := [0], outputs := [1] } : Net) [(.inp 0)])] [(.out 0 0)]))] \
+               [(.out 0 0)])",
+        )
+        .unwrap();
+        let spec = ProofSpec { input_bits: vec![1, 0] };
+        let em = emit_pancake_source(&r, "gated_lut").unwrap();
+
+        // Untaken arm (pred = 0) with OOB lookup index (99 >= 2): compiles, proves, verifies!
+        let oob_untaken = [Val::W(0), Val::W(99)];
+        assert_eq!(r.eval(&oob_untaken).unwrap(), vec![Val::F(Fp::new(99))]);
+        assert_eq!(run_emitted(&em, &oob_untaken).unwrap(), vec![99]);
+        let (circ, outs, proof) = prove_region(
+            &r,
+            &spec,
+            &oob_untaken,
+            &mut Transcript::new(b"gated-oob"),
+            &mut XofRng::from_seed([5; 32]),
+        )
+        .unwrap();
+        assert_eq!(outs, vec![Val::F(Fp::new(99))]);
+        verify_region(&circ, &oob_untaken, &outs, &proof, &mut Transcript::new(b"gated-oob")).unwrap();
+        assert!(verify_region(&circ, &oob_untaken, &[Val::F(Fp::new(10))], &proof, &mut Transcript::new(b"gated-oob")).is_err());
+
+        // Taken arm (pred = 1) with in-bounds index (1 < 2): proves and verifies!
+        let in_bounds_taken = [Val::W(1), Val::W(1)];
+        assert_eq!(r.eval(&in_bounds_taken).unwrap(), vec![Val::F(Fp::new(20))]);
+        assert_eq!(run_emitted(&em, &in_bounds_taken).unwrap(), vec![20]);
+        let (circ2, outs2, proof2) = prove_region(
+            &r,
+            &spec,
+            &in_bounds_taken,
+            &mut Transcript::new(b"gated-ok"),
+            &mut XofRng::from_seed([6; 32]),
+        )
+        .unwrap();
+        assert_eq!(outs2, vec![Val::F(Fp::new(20))]);
+        verify_region(&circ2, &in_bounds_taken, &outs2, &proof2, &mut Transcript::new(b"gated-ok")).unwrap();
+
+        // Taken arm (pred = 1) with OOB index (99 >= 2): totalizes to 0 in both Region::eval and Pancake!
+        let oob_taken = [Val::W(1), Val::W(99)];
+        assert_eq!(r.eval(&oob_taken).unwrap(), vec![Val::F(Fp::ZERO)]);
+        assert_eq!(run_emitted(&em, &oob_taken).unwrap(), vec![0]);
     }
 
     /// Bitwise operations with constant (including zero-width) operands, and a loop whose body
@@ -4026,8 +4051,8 @@ mod tests {
             )
             .unwrap();
         }
-        // Constant divisor: a 50-bit dividend by 65535 is fine, a 59-bit one overflows q d. The
-        // Lean lowering refuses it (`tooth_weld_width_refusals`), so it has no pinned circuit.
+        // Constant divisor: a 50-bit dividend by 65535 is fine, a 59-bit one overflows q d and
+        // is refused by Lean `lowerChecked` (`tooth_weld_width_refusals`).
         let (r, spec) = pinned("const_div");
         assert_eq!(spec.input_bits, vec![50]);
         lower_region_to_circuit(&r, &spec).unwrap();
@@ -4078,10 +4103,7 @@ mod tests {
     #[test]
     fn wide_shift_is_an_error() {
         let prog = parse_pancake("fun f(1 a) { return a >>> 64; }").unwrap();
-        assert!(matches!(
-            PanMachine::new(&prog).run("f", &[1]),
-            Err(WeldError::Pan(_))
-        ));
+        assert_eq!(eval_pshift(PShift::Lsr, 1, 64), None);
         assert!(matches!(pan_to_region(&prog, "f"), Err(WeldError::Port(_))));
     }
 

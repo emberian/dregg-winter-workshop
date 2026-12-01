@@ -48,6 +48,7 @@ def encodeOp : Op → Dcbor.Cbor
   | .outer r c => .array [.uint 6, .uint r, .uint c]
   | .rankOneUpdate d a => .array [.uint 7, .uint d, .uint a.val]
   | .lookup len o => .array [.uint 8, .uint len, .uint o]
+  | .gateIndex => .array [.uint 9]
 
 def decodeOp : Dcbor.Cbor → Option Op
   | .array [.uint 0, .uint c] => if h : c < p61 then some (.const ⟨c, h⟩) else none
@@ -60,6 +61,7 @@ def decodeOp : Dcbor.Cbor → Option Op
   | .array [.uint 6, .uint r, .uint c] => some (.outer r c)
   | .array [.uint 7, .uint d, .uint a] => if h : a < p61 then some (.rankOneUpdate d ⟨a, h⟩) else none
   | .array [.uint 8, .uint len, .uint o] => some (.lookup len o)
+  | .array [.uint 9] => some .gateIndex
   | _ => none
 
 theorem decodeOp_encodeOp (op : Op) : decodeOp (encodeOp op) = some op := by

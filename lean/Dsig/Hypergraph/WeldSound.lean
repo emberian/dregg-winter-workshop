@@ -697,22 +697,27 @@ theorem edgeOk_congr (e1 e2 : Edge) (v1 v2 : Assign) (hop : e1.op = e2.op) (hpl 
       have := h2 k hk
       rwa [getD_map_v (v := v2) hk, ← ht, ← getD_map_v (show k < e1.tgts.length by omega)] at this
 
-theorem freshN_length (st : LSt) : ∀ m, (freshN st m).1.length = m
+theorem freshNS_length (s : WSort) (st : LSt) : ∀ m, (freshNS s st m).1.length = m
   | 0 => rfl
-  | m + 1 => by simp [freshN, freshN_length _ m]
+  | m + 1 => by simp [freshNS, freshNS_length s _ m]
 
-theorem freshN_keep (st : LSt) : ∀ m, (freshN st m).2.edges = st.edges ∧ (freshN st m).2.zeros = st.zeros ∧
-    (freshN st m).2.one = st.one ∧ (freshN st m).2.consts = st.consts
+theorem freshNS_keep (s : WSort) (st : LSt) : ∀ m, (freshNS s st m).2.edges = st.edges ∧ (freshNS s st m).2.zeros = st.zeros ∧
+    (freshNS s st m).2.one = st.one ∧ (freshNS s st m).2.consts = st.consts
   | 0 => ⟨rfl, rfl, rfl, rfl⟩
   | m + 1 => by
-    simp only [freshN]
-    obtain ⟨h1, h2, h3, h4⟩ := freshN_keep (fresh .field st).2 m
+    simp only [freshNS]
+    obtain ⟨h1, h2, h3, h4⟩ := freshNS_keep s (fresh s st).2 m
     exact ⟨h1, h2, h3, h4⟩
+
+theorem freshN_length (st : LSt) (m : Nat) : (freshN st m).1.length = m := freshNS_length .field st m
+
+theorem freshN_keep (st : LSt) (m : Nat) : (freshN st m).2.edges = st.edges ∧ (freshN st m).2.zeros = st.zeros ∧
+    (freshN st m).2.one = st.one ∧ (freshN st m).2.consts = st.consts := freshNS_keep .field st m
 
 theorem edgeN_good (op : Op) (pl : List Fp61) (srcs : List Nat) (m : Nat) : Good (edgeN op pl srcs m) := by
   intro st hi
-  obtain ⟨h1, h2, h3, h4⟩ := freshN_keep st m
-  refine ⟨⟨⟨[⟨op, pl, srcs, (freshN st m).1⟩], by simp [edgeN, h1]⟩, ⟨[], by simp [edgeN, h2]⟩⟩, ?_, ?_⟩
+  obtain ⟨h1, h2, h3, h4⟩ := freshNS_keep op.targetSort st m
+  refine ⟨⟨⟨[⟨op, pl, srcs, (freshNS op.targetSort st m).1⟩], by simp [edgeN, h1]⟩, ⟨[], by simp [edgeN, h2]⟩⟩, ?_, ?_⟩
   · intro w hw; simp only [edgeN, h3] at hw ⊢; exact List.mem_cons_of_mem _ (h1 ▸ hi.1 w hw)
   · intro p hp; simp only [edgeN, h4] at hp ⊢; exact List.mem_cons_of_mem _ (h1 ▸ hi.2 p hp)
 
@@ -722,74 +727,134 @@ theorem edgeN_mem (op : Op) (pl : List Fp61) (srcs : List Nat) (m : Nat) (st : L
 
 theorem edgeN_ext (op : Op) (pl : List Fp61) (srcs : List Nat) (m : Nat) (st : LSt) :
     Ext st (edgeN op pl srcs m st).2 := by
-  obtain ⟨h1, h2, _, _⟩ := freshN_keep st m
-  exact ⟨⟨[⟨op, pl, srcs, (freshN st m).1⟩], by simp [edgeN, h1]⟩, ⟨[], by simp [edgeN, h2]⟩⟩
+  obtain ⟨h1, h2, _, _⟩ := freshNS_keep op.targetSort st m
+  exact ⟨⟨[⟨op, pl, srcs, (freshNS op.targetSort st m).1⟩], by simp [edgeN, h1]⟩, ⟨[], by simp [edgeN, h2]⟩⟩
 
-theorem spliceGo_ext : ∀ (es : List Edge) (map : Array (Option Nat)) (st : LSt), Ext st (spliceGo map es st).2
+theorem spliceGo_ext (act : Option Nat) : ∀ (es : List Edge) (map : Array (Option Nat)) (st : LSt), Ext st (spliceGo act map es st).2
   | [], _, st => Ext.refl st
   | ed :: es, map, st => by
-    simp only [spliceGo]
-    exact (edgeN_ext _ _ _ _ st).trans (spliceGo_ext es _ _)
+    unfold spliceGo
+    split
+    · exact ((gateIndexW_ext _ _ st).trans (edgeN_ext _ _ _ _ _)).trans (spliceGo_ext _ es _ _)
+    · exact (edgeN_ext _ _ _ _ st).trans (spliceGo_ext _ es _ _)
 
-theorem spliceGo_good : ∀ (es : List Edge) (map : Array (Option Nat)), Good (spliceGo map es)
+theorem spliceGo_good (act : Option Nat) : ∀ (es : List Edge) (map : Array (Option Nat)), Good (spliceGo act map es)
   | [], _ => fun st hi => ⟨Ext.refl st, hi⟩
   | ed :: es, map => fun st hi => by
-    simp only [spliceGo]
-    obtain ⟨e1, i1⟩ := edgeN_good ed.op ed.pl (ed.srcs.map (mget map)) ed.tgts.length st hi
-    obtain ⟨e2, i2⟩ := spliceGo_good es _ _ i1
-    exact ⟨e1.trans e2, i2⟩
+    unfold spliceGo
+    split
+    · obtain ⟨e0, i0⟩ := gateIndexW_good _ _ st hi
+      obtain ⟨e1, i1⟩ := edgeN_good _ _ _ _ _ i0
+      obtain ⟨e2, i2⟩ := spliceGo_good _ es _ _ i1
+      exact ⟨(e0.trans e1).trans e2, i2⟩
+    · obtain ⟨e1, i1⟩ := edgeN_good ed.op ed.pl (ed.srcs.map (mget map)) ed.tgts.length st hi
+      obtain ⟨e2, i2⟩ := spliceGo_good _ es _ _ i1
+      exact ⟨e1.trans e2, i2⟩
 
-/-- Pulled back along the final map, the copied edges are the netlist's edges, and the images of
-the wires defined before stay put. -/
-theorem spliceGo_sound (v : Assign) (N : Nat) : ∀ (es : List Edge) (map : Array (Option Nat)) (st : LSt)
+/-- Pulled back along the final map, the copied edges are the netlist's edges when the activity
+wire is on (`On v act`), and the images of the wires defined before stay put. -/
+theorem spliceGo_sound (act : Option Nat) (v : Assign) (N : Nat) : ∀ (es : List Edge) (map : Array (Option Nat)) (st : LSt)
     (d : List Nat), orderedFrom es d = true → map.size = N → (∀ ed ∈ es, ∀ t ∈ ed.tgts, t < N) →
-    Sat (spliceGo map es st).2 v →
-      (∀ w ∈ d, mget (spliceGo map es st).1 w = mget map w) ∧
-      (∀ ed ∈ es, edgeOk ed (fun w => v (mget (spliceGo map es st).1 w)) = true)
-  | [], map, st, d, _, _, _, _ => ⟨fun _ _ => rfl, fun _ h => by cases h⟩
-  | ed :: es, map, st, d, ho, hsz, htg, hs => by
+    Sat (spliceGo act map es st).2 v → On v act →
+      (∀ w ∈ d, mget (spliceGo act map es st).1 w = mget map w) ∧
+      (∀ ed ∈ es, edgeOk ed (fun w => v (mget (spliceGo act map es st).1 w)) = true)
+  | [], map, st, d, _, _, _, _, _ => ⟨fun _ _ => rfl, fun _ h => by cases h⟩
+  | ed :: es, map, st, d, ho, hsz, htg, hs, hon => by
     simp only [orderedFrom, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at ho
     obtain ⟨⟨⟨hsrc, htgt⟩, hnd⟩, hrest⟩ := ho
-    simp only [spliceGo] at hs ⊢
-    let r := edgeN ed.op ed.pl (ed.srcs.map (mget map)) ed.tgts.length st
-    let map1 := setAll map ed.tgts r.1
-    have hsz1 : map1.size = N := by simp only [map1, size_setAll, hsz]
-    obtain ⟨hkeep, hedges⟩ := spliceGo_sound v N es map1 r.2 (ed.tgts ++ d) hrest hsz1
-      (fun e he t ht => htg e (List.mem_cons_of_mem _ he) t ht) hs
-    have hd1 : ∀ w ∈ d, mget map1 w = mget map w := fun w hw => by
-      simp only [mget, map1]
-      rw [setAll_not_mem _ _ _ w (fun h => by have := htgt w h; simp_all)]
-    refine ⟨fun w hw => (hkeep w (List.mem_append_right _ hw)).trans (hd1 w hw), ?_⟩
-    intro e he
-    rcases List.mem_cons.mp he with rfl | he
-    · -- the copied edge
-      have hmem : (⟨e.op, e.pl, e.srcs.map (mget map), r.1⟩ : Edge) ∈ (spliceGo map1 es r.2).2.edges := by
-        obtain ⟨⟨es', hes⟩, _⟩ := spliceGo_ext es map1 r.2
-        rw [hes]; exact List.mem_append_right _ (edgeN_mem _ _ _ _ st)
-      rw [← hs.1 _ hmem]
-      apply edgeOk_congr e ⟨e.op, e.pl, e.srcs.map (mget map), r.1⟩ _ v rfl rfl
-      · rw [List.map_map]
-        apply List.map_congr_left
-        intro w hw
-        simp only [Function.comp]
-        rw [hkeep w (List.mem_append_right _ (hsrc w hw)), hd1 w (hsrc w hw)]
-      · have hl : r.1.length = e.tgts.length := freshN_length _ _
-        apply List.ext_getElem (by simp [hl])
-        intro j h1 h2
-        simp only [List.getElem_map]
-        have hj : j < e.tgts.length := by simpa using h1
-        rw [hkeep _ (List.mem_append_left _ (List.getElem_mem hj))]
-        have := setAll_mem map e.tgts r.1 hnd hl (fun t ht => hsz ▸ htg e he t ht) j hj
-        rw [getD_of_lt _ _ hj, getD_of_lt _ _ (by omega)] at this
-        simp only [mget, map1, this, Option.getD_some]
-    · exact hedges e he
+    have plain : ∀ (hstep : spliceGo act map (ed :: es) st =
+        let r := edgeN ed.op ed.pl (ed.srcs.map (mget map)) ed.tgts.length st
+        spliceGo act (setAll map ed.tgts r.1) es r.2),
+        (∀ w ∈ d, mget (spliceGo act map (ed :: es) st).1 w = mget map w) ∧
+        (∀ e ∈ ed :: es, edgeOk e (fun w => v (mget (spliceGo act map (ed :: es) st).1 w)) = true) := by
+      intro hstep
+      rw [hstep] at hs ⊢
+      let r := edgeN ed.op ed.pl (ed.srcs.map (mget map)) ed.tgts.length st
+      let map1 := setAll map ed.tgts r.1
+      have hsz1 : map1.size = N := by simp only [map1, size_setAll, hsz]
+      obtain ⟨hkeep, hedges⟩ := spliceGo_sound act v N es map1 r.2 (ed.tgts ++ d) hrest hsz1
+        (fun e he t ht => htg e (List.mem_cons_of_mem _ he) t ht) hs hon
+      have hd1 : ∀ w ∈ d, mget map1 w = mget map w := fun w hw => by
+        simp only [mget, map1]
+        rw [setAll_not_mem _ _ _ w (fun h => by have := htgt w h; simp_all)]
+      refine ⟨fun w hw => (hkeep w (List.mem_append_right _ hw)).trans (hd1 w hw), ?_⟩
+      intro e he
+      rcases List.mem_cons.mp he with rfl | he
+      · have hmem : (⟨e.op, e.pl, e.srcs.map (mget map), r.1⟩ : Edge) ∈ (spliceGo act map1 es r.2).2.edges := by
+          obtain ⟨⟨es', hes⟩, _⟩ := spliceGo_ext act es map1 r.2
+          rw [hes]; exact List.mem_append_right _ (edgeN_mem _ _ _ _ st)
+        rw [← hs.1 _ hmem]
+        apply edgeOk_congr e ⟨e.op, e.pl, e.srcs.map (mget map), r.1⟩ _ v rfl rfl
+        · rw [List.map_map]; apply List.map_congr_left; intro w hw; simp only [Function.comp]
+          rw [hkeep w (List.mem_append_right _ (hsrc w hw)), hd1 w (hsrc w hw)]
+        · have hl : r.1.length = e.tgts.length := freshNS_length _ _ _
+          apply List.ext_getElem (by simp [hl]); intro j h1 h2; simp only [List.getElem_map]
+          have hj : j < e.tgts.length := by simpa using h1
+          rw [hkeep _ (List.mem_append_left _ (List.getElem_mem hj))]
+          have := setAll_mem map e.tgts r.1 hnd hl (fun t ht => hsz ▸ htg e he t ht) j hj
+          rw [getD_of_lt _ _ hj, getD_of_lt _ _ (by omega)] at this
+          simp only [mget, map1, this, Option.getD_some]
+      · exact hedges e he
+    cases hop : ed.op with
+    | lookup len off =>
+      cases hact : act with
+      | some a =>
+        cases hsrcs : ed.srcs with
+        | cons s srest =>
+          cases srest with
+          | nil =>
+            simp only [spliceGo, hop, hact, hsrcs] at hs ⊢
+            let g1 := gateIndexW a (mget map s) st
+            let r := edgeN (.lookup len off) ed.pl [g1.1] ed.tgts.length g1.2
+            let map1 := setAll map ed.tgts r.1
+            have hsz1 : map1.size = N := by simp only [map1, size_setAll, hsz]
+            obtain ⟨hkeep, hedges⟩ := spliceGo_sound (some a) v N es map1 r.2 (ed.tgts ++ d) hrest hsz1
+              (fun e he t ht => htg e (List.mem_cons_of_mem _ he) t ht) hs (hact ▸ hon)
+            have hd1 : ∀ w ∈ d, mget map1 w = mget map w := fun w hw => by
+              simp only [mget, map1]
+              rw [setAll_not_mem _ _ _ w (fun h => by have := htgt w h; simp_all)]
+            refine ⟨fun w hw => (hkeep w (List.mem_append_right _ hw)).trans (hd1 w hw), ?_⟩
+            intro e he
+            rcases List.mem_cons.mp he with rfl | he
+            · have hmemL : (⟨.lookup len off, e.pl, [g1.1], r.1⟩ : Edge) ∈ (spliceGo (some a) map1 es r.2).2.edges := by
+                obtain ⟨⟨es', hes⟩, _⟩ := spliceGo_ext (some a) es map1 r.2
+                rw [hes]; exact List.mem_append_right _ (edgeN_mem _ _ _ _ g1.2)
+              have hmemG : (⟨.gateIndex, [], [a, mget map s], [g1.1]⟩ : Edge) ∈ (spliceGo (some a) map1 es r.2).2.edges := by
+                obtain ⟨⟨es', hes⟩, _⟩ := (edgeN_ext (.lookup len off) e.pl [g1.1] e.tgts.length g1.2).trans (spliceGo_ext (some a) es map1 r.2)
+                rw [hes]; exact List.mem_append_right _ (gateIndexW_mem a (mget map s) st)
+              have hvG : v g1.1 = Fp61.mul (v a) (v (mget map s)) := edgeOk_gateIndex a (mget map s) g1.1 v (hs.1 _ hmemG)
+              have hva : v a = Fp61.one := by simpa [hact, On] using hon
+              have hveff : v g1.1 = v (mget map s) := by
+                rw [hvG, hva]; apply Fp61.ext; simp [Fp61.mul_val, Fp61.one, Nat.mod_eq_of_lt (v (mget map s)).isLt]
+              rw [← hs.1 _ hmemL]
+              apply edgeOk_congr e ⟨.lookup len off, e.pl, [g1.1], r.1⟩ _ v hop rfl
+              · rw [hsrcs]
+                simp only [List.map_cons, List.map_nil, List.cons.injEq, and_true]
+                have hs_in : s ∈ d := hsrc s (by rw [hsrcs]; exact List.mem_cons_self)
+                rw [hkeep s (List.mem_append_right _ hs_in), hd1 s hs_in, hveff]
+              · have hl : r.1.length = e.tgts.length := freshNS_length _ _ _
+                apply List.ext_getElem (by simp [hl])
+                intro j h1 h2
+                simp only [List.getElem_map]
+                have hj : j < e.tgts.length := by simpa using h1
+                rw [hkeep _ (List.mem_append_left _ (List.getElem_mem hj))]
+                have := setAll_mem map e.tgts r.1 hnd hl (fun t ht => hsz ▸ htg e he t ht) j hj
+                rw [getD_of_lt _ _ hj, getD_of_lt _ _ (by omega)] at this
+                simp only [mget, map1, this, Option.getD_some]
+            · exact hedges e he
+          | cons s2 srest2 => rw [← hact]; exact plain (by simp [spliceGo, hop, hact, hsrcs])
+        | nil => rw [← hact]; exact plain (by simp [spliceGo, hop, hact, hsrcs])
+      | none => rw [← hact]; exact plain (by simp [spliceGo, hop, hact])
+    | const _ | add | scale _ | mul | matVec _ _ _ | varMatVec _ _ _ | outer _ _ | rankOneUpdate _ _ | gateIndex =>
+      exact plain (by simp [spliceGo, hop])
 
-/-- **Splicing is sound.** If the copied edges hold, the netlist evaluates on the argument values
-and the copies of its outputs carry its outputs. -/
-theorem spliceW_sound (g : Net) (ins : List Nat) (st st' : LSt) (outs : List Nat)
-    (h : spliceW g ins st = .ok (outs, st')) (hi : Inv st) :
-    Ext st st' ∧ Inv st' ∧ ∀ (v : Assign), Sat st' v →
-      ∃ u, g.evalWires (ins.map v) = some u ∧ outs.map v = g.outputs.map u := by
+/-- **Splicing is sound.** If the copied edges hold and the activity wire is on, the netlist
+evaluates (both strictly and under totalized lookups) on the argument values and the copies of its
+outputs carry its outputs. -/
+theorem spliceW_sound (g : Net) (ins : List Nat) (act : Option Nat) (st st' : LSt) (outs : List Nat)
+    (h : spliceW g ins act st = .ok (outs, st')) (hi : Inv st) :
+    Ext st st' ∧ Inv st' ∧ ∀ (v : Assign), Sat st' v → On v act →
+      ∃ u, g.evalWiresTotal (ins.map v) = some u ∧ outs.map v = g.outputs.map u := by
   unfold spliceW at h
   split at h
   · cases h
@@ -813,12 +878,12 @@ theorem spliceW_sound (g : Net) (ins : List Nat) (st st' : LSt) (outs : List Nat
   obtain ⟨⟨hin, hout⟩, htg⟩ := hrng'
   let N := g.wires.length
   let map0 := setAll (Array.replicate N none) g.inputs ins
-  obtain ⟨e1, i1⟩ := spliceGo_good g.edges map0 st hi
-  refine ⟨e1, i1, fun v hs => ?_⟩
+  obtain ⟨e1, i1⟩ := spliceGo_good act g.edges map0 st hi
+  refine ⟨e1, i1, fun v hs hon => ?_⟩
   have hsz : map0.size = N := by simp [map0, size_setAll, N]
-  obtain ⟨hkeep, hedges⟩ := spliceGo_sound v N g.edges map0 st g.inputs ho hsz
-    (fun ed hed t ht => htg ed hed t ht) hs
-  generalize hM : (spliceGo map0 g.edges st).1 = M at hkeep hedges
+  obtain ⟨hkeep, hedges⟩ := spliceGo_sound act v N g.edges map0 st g.inputs ho hsz
+    (fun ed hed t ht => htg ed hed t ht) hs hon
+  generalize hM : (spliceGo act map0 g.edges st).1 = M at hkeep hedges
   let a : Assign := fun w => v (mget M w)
   have hil : ins.length = g.inputs.length := by simpa using hlen
   have hxa : ∀ (k : Nat) (hk : k < g.inputs.length), a g.inputs[k] = (ins.map v)[k]'(by simp; omega) := by
@@ -836,7 +901,7 @@ theorem spliceW_sound (g : Net) (ins : List Nat) (st st' : LSt) (outs : List Nat
     rw [writeAll_inputs _ _ hnd hxl k hk, hxa k hk]
   obtain ⟨u, hu⟩ := evalEdges_complete g.edges g.inputs _ a ho hedges hagree
   have huniq := evalEdges_unique g.edges g.inputs _ u a ho hu hedges hagree
-  refine ⟨u, by simp only [Net.evalWires, hxl, ↓reduceIte]; exact hu, ?_⟩
+  refine ⟨u, Net.evalWires_eq_total (by simp only [Net.evalWires, hxl, ↓reduceIte]; exact hu), ?_⟩
   simp only [List.map_map]
   apply List.map_congr_left
   intro w hw
@@ -1288,10 +1353,10 @@ theorem node_box (hg : Net) (args : List Port) (ins : List Lv) (act : Option Nat
   obtain ⟨os, st1⟩ := r
   simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
   obtain ⟨rfl, rfl⟩ := h
-  obtain ⟨e1, i1, hsp⟩ := spliceW_sound hg _ st st1 os hr hi
-  refine ⟨e1, i1, fun v xs ys hs _ hin hv => ?_⟩
+  obtain ⟨e1, i1, hsp⟩ := spliceW_sound hg _ act st st1 os hr hi
+  refine ⟨e1, i1, fun v xs ys hs hon hin hv => ?_⟩
   obtain ⟨zs, hzs, hrz⟩ := mapM_getL_sound v ins xs vals ys hin hv args argv ha
-  obtain ⟨u, hu, hou⟩ := hsp v hs
+  obtain ⟨u, hu, hou⟩ := hsp v hs hon
   rw [map_asFp v argv zs hrz] at hu
   exact ⟨_, by simp [evalNode, hzs, boxEval, hu], box_outs v u os hg.outputs hou⟩
 

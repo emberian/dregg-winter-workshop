@@ -1,29 +1,23 @@
-//! The pinned loader of Lean-emitted hypergraphs (`lean/Dsig/Hypergraph/Encode.lean`).
+//! The canonical dCBOR loader and `dsigc` bridge for Lean-verified hypergraphs
+//! (`lean/Dsig/Hypergraph/Encode.lean`, `lean/Dsigc.lean`).
 //!
-//! A hypergraph file is RFC 8949 §4.2 canonical CBOR. [`load_pinned_bundle`] checks
-//! `TurboSHAKE256(bytes, 0x21, 32)` against the expected pin before parsing a byte, requires the
-//! bytes to be the canonical re-encoding of what they decode to, reads every field of
-//! [`OpenHypergraph`] exactly as `Dsig.Hypergraph.encodeHg` writes it, and accepts the result only
-//! if it passes [`OpenHypergraph::validate`] and is functional and acyclic
-//! ([`OpenHypergraph::stratify_parallel_layers`]) with its edges listed in a topological order
-//! (every source an input or a target of an earlier edge): exactly `Hg.wf` and `Hg.ordered` of the
-//! Lean side, the hypotheses of `evalWires_holds`, `evalWires_unique` and `evalWires_complete`.
-//!
-//! [`load_pinned_optics`] loads the optics `Dsig.Hypergraph.toOptic` emits
-//! (`lean/Dsig/Hypergraph/OpticEmit.lean`): both legs pass the same checks, and the legs must fit
-//! together (the forward leg's outputs end with the residual wires, the reverse leg takes one input
-//! per residual and per output and returns one cotangent per input). `toOptic_vjp` proves that
-//! every emitted reverse leg computes `J^T q`; Rust derives no adjoint itself, [`optic_of`] only
-//! looks one up.
+//! Every [`OpenHypergraph`] returned by this module comes from canonical RFC 8949 §4.2 dCBOR
+//! emitted by Lean (either the pinned `test_circuits` / `optics` test bundles or dynamically
+//! compiled on demand by the native Lean compiler `dsigc`), verified by [`OpenHypergraph::validate`],
+//! [`OpenHypergraph::stratify_parallel_layers`], and topological edge ordering (`Hg.wf` and
+//! `Hg.ordered`).
 
 use dsig_field::Fp;
 use dsig_field::dcbor::{self, Cbor};
 use dsig_field::keccak::turboshake256;
 
 use super::{HgError, Op, OpenHypergraph, Sort, WireId};
+use crate::dsigc::{
+    CMD_CHAIN_LINK, CMD_COMPILE_MODEL, CMD_TO_OPTIC, CMD_TRAINING_STEP, CborBuf, DsigcError, call,
+};
 use crate::optic_adjoint::OpticHypergraph;
 
-/// The test-circuit bundle (`Dsig.Hypergraph.hgBundle`, written by `lake exe dsig-emit`).
+/// The test-circuit bundle (`Dsig.Hypergraph.hgBundle`, written by `lake exe hg-emit`).
 pub const TEST_CIRCUITS_CBOR: &[u8] = include_bytes!("../../descriptors/test_circuits.dsig.cbor");
 /// `TurboSHAKE256(TEST_CIRCUITS_CBOR, 0x21, 32)`.
 pub const TEST_CIRCUITS_PIN: &str = "871730496b98848c89c528a71a76438f909faa38f6e9ee901676beb2015e4b19";
@@ -33,38 +27,7 @@ pub const OPTICS_CBOR: &[u8] = include_bytes!("../../descriptors/optics.dsig.cbo
 /// `TurboSHAKE256(OPTICS_CBOR, 0x21, 32)`.
 pub const OPTICS_PIN: &str = "311078e71d8d7a7f613213d0560a070bd3b10e68c27285ccf0fe4ed2f87f7ca7";
 
-/// The model circuits: the rotated Hadamard and LoRA-on-Bonsai blocks of the tests, and the LoRA
-/// forward of `agentic_pipeline` (`Dsig.Hypergraph.modelBundle`).
-pub const MODEL_CIRCUITS_CBOR: &[u8] = include_bytes!("../../descriptors/model_circuits.dsig.cbor");
-/// `TurboSHAKE256(MODEL_CIRCUITS_CBOR, 0x21, 32)`.
-pub const MODEL_CIRCUITS_PIN: &str = "88df7e002f3a899d0c5c23765408a142765ae6d85f82216cb5822848f8efcf6c";
-
-/// The optics of the model circuits (`Dsig.Hypergraph.modelOptics`).
-pub const MODEL_OPTICS_CBOR: &[u8] = include_bytes!("../../descriptors/model_optics.dsig.cbor");
-/// `TurboSHAKE256(MODEL_OPTICS_CBOR, 0x21, 32)`.
-pub const MODEL_OPTICS_PIN: &str = "bb794485ab3fcdbcf3e9e4c02b087d245b8743559bce11d79a4d596bbaf35e83";
-
-/// The training steps (`Dsig.Hypergraph.stepFixtures`).
-pub const TRAINING_STEPS_CBOR: &[u8] = include_bytes!("../../descriptors/training_steps.dsig.cbor");
-/// `TurboSHAKE256(TRAINING_STEPS_CBOR, 0x21, 32)`.
-pub const TRAINING_STEPS_PIN: &str = "05b7e826ca33ef2bb538166f208b2bc305cef55ec396156da98559b2314b9c26";
-
-/// The links of the chained-training steps (`Dsig.Hypergraph.linkFixtures`).
-pub const CHAIN_LINKS_CBOR: &[u8] = include_bytes!("../../descriptors/chain_links.dsig.cbor");
-/// `TurboSHAKE256(CHAIN_LINKS_CBOR, 0x21, 32)`.
-pub const CHAIN_LINKS_PIN: &str = "3c39a3bd3a9440e3602946db744c78b825dd7c889dc20c1a14d5489569424f37";
-
-/// The circuits of `examples/bench.rs` (`Dsig.Hypergraph.benchBundle`); loaded only by the bench.
-pub const BENCH_CIRCUITS_CBOR: &[u8] = include_bytes!("../../descriptors/bench_circuits.dsig.cbor");
-/// `TurboSHAKE256(BENCH_CIRCUITS_CBOR, 0x21, 32)`.
-pub const BENCH_CIRCUITS_PIN: &str = "f9635ae8d43ce3617d46ed8be053a33a94cdf280aa58fcd9551c53103c14e877";
-
-/// The optic of the bench recurrence (`Dsig.Hypergraph.benchOptics`).
-pub const BENCH_OPTICS_CBOR: &[u8] = include_bytes!("../../descriptors/bench_optics.dsig.cbor");
-/// `TurboSHAKE256(BENCH_OPTICS_CBOR, 0x21, 32)`.
-pub const BENCH_OPTICS_PIN: &str = "000fca1a37015a9d0352a05e3bc040e3571f4c2bd62ef65183d2310ceb83359f";
-
-const MAX_BYTES: usize = 1 << 24;
+const MAX_BYTES: usize = 1 << 25;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoadError {
@@ -76,15 +39,15 @@ pub enum LoadError {
     Shape,
     /// The hypergraph fails a structural, functionality or acyclicity check.
     Graph(HgError),
-    /// No fixture of that name in the bundle.
+    /// No fixture of that name.
     Name,
     /// Edge `edge` reads a wire that no input or earlier edge drives (`Hg.ordered` fails).
     Order { edge: usize },
     /// The two legs of an optic do not fit together.
     Optic,
-    /// No pinned optic has this hypergraph as its source.
+    /// Dynamic Lean compiler (`dsigc`) refused the input or could not be reached.
     Unpinned,
-    /// A training step does not fit its source (boundary lengths, sorts or parameter count).
+    /// A training step or chain link does not fit its source.
     Step,
 }
 
@@ -99,6 +62,18 @@ fn parse_pin(hex: &str) -> Result<[u8; 32], LoadError> {
     Ok(out)
 }
 
+/// Canonical dCBOR decode without a static pin (used for live `dsigc` compiler responses).
+pub(crate) fn canonical_cbor(bytes: &[u8]) -> Result<Cbor, LoadError> {
+    if bytes.len() > MAX_BYTES {
+        return Err(LoadError::Cbor);
+    }
+    let item = dcbor::decode(bytes).ok_or(LoadError::Cbor)?;
+    if dcbor::encode_to_vec(&item) != bytes {
+        return Err(LoadError::Cbor);
+    }
+    Ok(item)
+}
+
 /// Pin check, then canonical decode.
 pub(crate) fn pinned_cbor(bytes: &[u8], pin_hex: &str) -> Result<Cbor, LoadError> {
     digested_cbor(bytes, &parse_pin(pin_hex)?)
@@ -111,14 +86,7 @@ pub(crate) fn digested_cbor(bytes: &[u8], want: &[u8; 32]) -> Result<Cbor, LoadE
     if got.iter().zip(want).fold(0u8, |acc, (a, b)| acc | (a ^ b)) != 0 {
         return Err(LoadError::Pin);
     }
-    if bytes.len() > MAX_BYTES {
-        return Err(LoadError::Cbor);
-    }
-    let item = dcbor::decode(bytes).ok_or(LoadError::Cbor)?;
-    if dcbor::encode_to_vec(&item) != bytes {
-        return Err(LoadError::Cbor);
-    }
-    Ok(item)
+    canonical_cbor(bytes)
 }
 
 pub(crate) fn uint(c: &Cbor) -> Result<u64, LoadError> {
@@ -147,9 +115,134 @@ fn u32s(c: &Cbor) -> Result<Vec<u32>, LoadError> {
     array(c)?.iter().map(u32_of).collect()
 }
 
-/// `[tag, fields..]` as `Dsig.Hypergraph.encodeOp` writes it. Dimensions are `u32`, and the
-/// port counts they imply must fit a `u32` too (the Lean `Hg.wf` bound), so that
-/// [`Op::arity`] cannot overflow on a loaded op.
+/// Serialize `g` as canonical RFC 8949 §4.2 dCBOR matching `Dsig.Hypergraph.encodeHg`
+/// (keys in canonical order: length, then bytes).
+pub(crate) fn write_hg_dcbor(buf: &mut CborBuf, g: &OpenHypergraph) {
+    buf.map_head(10);
+    // 1. "ops"
+    buf.text("ops");
+    buf.array_head(g.ops.len());
+    for op in &g.ops {
+        match *op {
+            Op::Const(c) => {
+                buf.array_head(2);
+                buf.uint(0);
+                buf.uint(c.value());
+            }
+            Op::Add => {
+                buf.array_head(1);
+                buf.uint(1);
+            }
+            Op::Scale(c) => {
+                buf.array_head(2);
+                buf.uint(2);
+                buf.uint(c.value());
+            }
+            Op::Mul => {
+                buf.array_head(1);
+                buf.uint(3);
+            }
+            Op::MatVec { rows, cols, at } => {
+                buf.array_head(4);
+                buf.uint(4);
+                buf.uint(rows as u64);
+                buf.uint(cols as u64);
+                buf.uint(at as u64);
+            }
+            Op::VarMatVec { rows, cols, transpose } => {
+                buf.array_head(4);
+                buf.uint(5);
+                buf.uint(rows as u64);
+                buf.uint(cols as u64);
+                buf.uint(u64::from(transpose));
+            }
+            Op::Outer { rows, cols } => {
+                buf.array_head(3);
+                buf.uint(6);
+                buf.uint(rows as u64);
+                buf.uint(cols as u64);
+            }
+            Op::RankOneUpdate { d, alpha } => {
+                buf.array_head(3);
+                buf.uint(7);
+                buf.uint(d as u64);
+                buf.uint(alpha.value());
+            }
+            Op::Lookup { len, at } => {
+                buf.array_head(3);
+                buf.uint(8);
+                buf.uint(len as u64);
+                buf.uint(at as u64);
+            }
+            Op::GateIndex => {
+                buf.array_head(1);
+                buf.uint(9);
+            }
+        }
+    }
+    // 2. "wires"
+    buf.text("wires");
+    buf.array_head(g.wires.len());
+    for s in &g.wires {
+        buf.uint(match s {
+            Sort::Field => 0,
+            Sort::Index => 1,
+        });
+    }
+    // 3. "inputs"
+    buf.text("inputs");
+    buf.array_head(g.inputs.len());
+    for &w in &g.inputs {
+        buf.uint(w as u64);
+    }
+    // 4. "params"
+    buf.text("params");
+    buf.array_head(g.params.len());
+    for &p in &g.params {
+        buf.uint(p.value());
+    }
+    // 5. "outputs"
+    buf.text("outputs");
+    buf.array_head(g.outputs.len());
+    for &w in &g.outputs {
+        buf.uint(w as u64);
+    }
+    // 6. "s_wires"
+    buf.text("s_wires");
+    buf.array_head(g.s_wires.len());
+    for &w in &g.s_wires {
+        buf.uint(w as u64);
+    }
+    // 7. "t_wires"
+    buf.text("t_wires");
+    buf.array_head(g.t_wires.len());
+    for &w in &g.t_wires {
+        buf.uint(w as u64);
+    }
+    // 8. "version"
+    buf.text("version");
+    buf.uint(1);
+    // 9. "s_offsets"
+    buf.text("s_offsets");
+    buf.array_head(g.s_offsets.len());
+    for &o in &g.s_offsets {
+        buf.uint(o as u64);
+    }
+    // 10. "t_offsets"
+    buf.text("t_offsets");
+    buf.array_head(g.t_offsets.len());
+    for &o in &g.t_offsets {
+        buf.uint(o as u64);
+    }
+}
+
+pub(crate) fn encode_hg_dcbor(g: &OpenHypergraph) -> Vec<u8> {
+    let mut buf = CborBuf::with_capacity(64 + g.ops.len() * 8 + g.params.len() * 8);
+    write_hg_dcbor(&mut buf, g);
+    buf.into_bytes()
+}
+
+/// `[tag, fields..]` as `Dsig.Hypergraph.encodeOp` writes it.
 fn op_of(c: &Cbor) -> Result<Op, LoadError> {
     let xs = array(c)?;
     let (tag, rest) = xs.split_first().ok_or(LoadError::Shape)?;
@@ -172,6 +265,7 @@ fn op_of(c: &Cbor) -> Result<Op, LoadError> {
         (6, [r, c]) => Op::Outer { rows: u32_of(r)?, cols: u32_of(c)? },
         (7, [d, a]) => Op::RankOneUpdate { d: u32_of(d)?, alpha: fp_of(a)? },
         (8, [l, o]) => Op::Lookup { len: u32_of(l)?, at: u32_of(o)? },
+        (9, []) => Op::GateIndex,
         _ => return Err(LoadError::Shape),
     };
     let ok = match op {
@@ -188,11 +282,9 @@ fn op_of(c: &Cbor) -> Result<Op, LoadError> {
 const KEYS: [&str; 10] =
     ["ops", "wires", "inputs", "params", "outputs", "s_wires", "t_wires", "version", "s_offsets", "t_offsets"];
 
-/// One `Dsig.Hypergraph.encodeHg` map.
 /// A hypergraph from its netlist: wire sorts, edges `(op, payload, sources, targets)` in list
-/// order with each payload of its op's length at the offset its op names (payloads laid out in
-/// edge order), and the two legs; refused unless it passes `validate`. The constructor for netlists read from the
-/// Lean term of a pinned region (`pancake_catena_weld::region_of_lean_term`).
+/// order with each payload of its op's length at the offset its op names; refused unless it
+/// passes `validate`.
 pub(crate) fn hypergraph_of_netlist(
     wires: Vec<Sort>,
     edges: Vec<(Op, Vec<Fp>, Vec<WireId>, Vec<WireId>)>,
@@ -225,6 +317,7 @@ pub(crate) fn hypergraph_of_netlist(
     Ok(g)
 }
 
+/// One `Dsig.Hypergraph.encodeHg` map.
 pub(crate) fn hypergraph_of(c: &Cbor) -> Result<OpenHypergraph, LoadError> {
     let Cbor::Map(kvs) = c else { return Err(LoadError::Shape) };
     if kvs.len() != KEYS.len() || kvs.iter().zip(KEYS).any(|((k, _), want)| *k != Cbor::Text(want.as_bytes().to_vec())) {
@@ -258,8 +351,6 @@ pub(crate) fn hypergraph_of(c: &Cbor) -> Result<OpenHypergraph, LoadError> {
     }
     g.validate().map_err(LoadError::Graph)?;
     g.stratify_parallel_layers().map_err(LoadError::Graph)?;
-    // `Hg.ordered`: the edge list itself is a topological order. (Single drivers and full
-    // coverage are already checked by `producers` inside the layering.)
     let mut defined = vec![false; g.wires.len()];
     for w in &g.inputs {
         defined[*w as usize] = true;
@@ -300,7 +391,7 @@ pub fn test_circuit(name: &str) -> Result<OpenHypergraph, LoadError> {
     test_circuits().iter().find(|(n, _)| n == name).map(|(_, g)| g.clone()).ok_or(LoadError::Name)
 }
 
-/// One optic entry: the legs fit together (see the module docs).
+/// One optic entry: the legs fit together.
 fn optic_of_entry(fwd: OpenHypergraph, rev: OpenHypergraph, residual_wires: Vec<u32>) -> Result<OpticHypergraph, LoadError> {
     let n_res = residual_wires.len();
     let n_out = fwd.outputs.len().checked_sub(n_res).ok_or(LoadError::Optic)?;
@@ -340,50 +431,85 @@ pub fn test_optic(name: &str) -> Result<OpticHypergraph, LoadError> {
     test_optics().iter().find(|(n, _)| n == name).map(|(_, o)| o.clone()).ok_or(LoadError::Name)
 }
 
-/// The pinned model bundle, loaded once.
-pub fn model_circuits() -> &'static [(String, OpenHypergraph)] {
-    static BUNDLE: std::sync::OnceLock<Vec<(String, OpenHypergraph)>> = std::sync::OnceLock::new();
-    BUNDLE.get_or_init(|| load_pinned_bundle(MODEL_CIRCUITS_CBOR, MODEL_CIRCUITS_PIN).expect("the pinned model bundle loads"))
+fn parse_lora_spec(name: &str) -> Option<(u64, u64, u64, u64, u64, bool)> {
+    let rest = name.strip_prefix("lora_")?;
+    let (rest, sq) = match rest.strip_suffix("_sq") {
+        Some(r) => (r, true),
+        None => (rest, false),
+    };
+    let parts: Vec<&str> = rest.split('_').collect();
+    if parts.len() != 4 {
+        return None;
+    }
+    let (rows_s, cols_s) = parts[0].split_once('x')?;
+    let rows: u64 = rows_s.parse().ok()?;
+    let cols: u64 = cols_s.parse().ok()?;
+    let seed: u64 = parts[1].strip_prefix('s')?.parse().ok()?;
+    let rank: u64 = parts[2].strip_prefix('r')?.parse().ok()?;
+    let block: u64 = parts[3].strip_prefix('b')?.parse().ok()?;
+    if block == 0 || !block.is_power_of_two() {
+        return None;
+    }
+    Some((rows, cols, seed, rank, block.trailing_zeros() as u64, sq))
 }
 
-/// A named circuit of the pinned model bundle.
+fn model_req_for(name: &str) -> Result<Vec<u8>, LoadError> {
+    let mut buf = CborBuf::with_capacity(64);
+    if let Some(csv) = name.strip_prefix("agentic_lora:") {
+        let vals: Vec<u64> = csv
+            .split(',')
+            .filter(|s| !s.is_empty())
+            .map(|s| s.parse::<u64>().ok().and_then(Fp::from_canonical).map(Fp::value))
+            .collect::<Option<Vec<_>>>()
+            .ok_or(LoadError::Shape)?;
+        buf.array_head(2);
+        buf.uint(2);
+        buf.array_head(vals.len());
+        for v in vals {
+            buf.uint(v);
+        }
+        return Ok(buf.into_bytes());
+    }
+    if let Some((rows, cols, seed, rank, k, sq)) = parse_lora_spec(name) {
+        buf.array_head(7);
+        buf.uint(0);
+        buf.uint(rows);
+        buf.uint(cols);
+        buf.uint(seed);
+        buf.uint(rank);
+        buf.uint(k);
+        buf.uint(u64::from(sq));
+        return Ok(buf.into_bytes());
+    }
+    buf.array_head(2);
+    buf.uint(3);
+    buf.text(name);
+    Ok(buf.into_bytes())
+}
+
+/// Dynamically compile a model circuit in Lean via `dsigc compile-model` (cached in memory).
+/// Supports named circuits (`hadamard_1024_s2026`, `agentic_lora_w0`, `egraph_*`), arbitrary
+/// Bonsai LoRA shapes (`lora_{rows}x{cols}_s{seed}_r{rank}_b{block}[_sq]`), and arbitrary
+/// agentic LoRA weights (`agentic_lora:<w0_csv>`).
 pub fn model_circuit(name: &str) -> Result<OpenHypergraph, LoadError> {
-    model_circuits().iter().find(|(n, _)| n == name).map(|(_, g)| g.clone()).ok_or(LoadError::Name)
+    let req = model_req_for(name)?;
+    let resp = call(CMD_COMPILE_MODEL, &req).map_err(|e| match e {
+        DsigcError::Compiler(m) if m.contains("unknown circuit") => LoadError::Name,
+        _ => LoadError::Shape,
+    })?;
+    let item = canonical_cbor(&resp)?;
+    hypergraph_of(&item)
 }
 
-/// The pinned model optic bundle, loaded once.
-pub fn model_optics() -> &'static [(String, OpticHypergraph)] {
-    static BUNDLE: std::sync::OnceLock<Vec<(String, OpticHypergraph)>> = std::sync::OnceLock::new();
-    BUNDLE.get_or_init(|| load_pinned_optics(MODEL_OPTICS_CBOR, MODEL_OPTICS_PIN).expect("the pinned model optic bundle loads"))
-}
-
-/// The pinned bench bundle, loaded once.
-pub fn bench_circuits() -> &'static [(String, OpenHypergraph)] {
-    static BUNDLE: std::sync::OnceLock<Vec<(String, OpenHypergraph)>> = std::sync::OnceLock::new();
-    BUNDLE.get_or_init(|| load_pinned_bundle(BENCH_CIRCUITS_CBOR, BENCH_CIRCUITS_PIN).expect("the pinned bench bundle loads"))
-}
-
-/// A named circuit of the pinned bench bundle.
+/// Dynamically compile a named benchmark circuit in Lean via `dsigc compile-model`.
 pub fn bench_circuit(name: &str) -> Result<OpenHypergraph, LoadError> {
-    bench_circuits().iter().find(|(n, _)| n == name).map(|(_, g)| g.clone()).ok_or(LoadError::Name)
+    model_circuit(name)
 }
 
-/// The pinned bench optic bundle, loaded once.
-pub fn bench_optics() -> &'static [(String, OpticHypergraph)] {
-    static BUNDLE: std::sync::OnceLock<Vec<(String, OpticHypergraph)>> = std::sync::OnceLock::new();
-    BUNDLE.get_or_init(|| load_pinned_optics(BENCH_OPTICS_CBOR, BENCH_OPTICS_PIN).expect("the pinned bench optic bundle loads"))
-}
-
-/// A named circuit of the test or the model bundle.
-fn pinned_circuit(name: &str) -> Option<&'static OpenHypergraph> {
-    test_circuits().iter().chain(model_circuits()).find(|(n, _)| n == name).map(|(_, g)| g)
-}
-
-/// A Lean-emitted training step (`Dsig.Hypergraph.trainingStep`) of the source circuit `source`.
+/// A Lean-compiled training step (`Dsig.Hypergraph.trainingStep`).
 #[derive(Clone, Debug)]
 pub struct PinnedStep {
     pub name: String,
-    /// The name of the source circuit in the test or the model bundle.
     pub source: String,
     pub n_params: usize,
     pub eta: Fp,
@@ -391,108 +517,71 @@ pub struct PinnedStep {
     pub hg: OpenHypergraph,
 }
 
-/// Load a pinned step bundle `[[name, source, n_params, eta, step], ..]`
-/// (`Dsig.Hypergraph.encodeStepBundle`). Every source must be a pinned circuit, and the step's
-/// boundary must be the one `trainingStep` gives it: `inputs = |src.inputs| + |src.outputs|`,
-/// `outputs = |y| + 1 + |src.inputs| + n_params`, all `Field`, with `n_params <= |src.inputs|`.
-/// These are shape checks against an emitter mistake; that the step IS `trainingStep` of its
-/// source is what the pin fixes (the bytes the Lean emitter wrote after `stepChecks`).
-pub fn load_pinned_steps(bytes: &[u8], pin_hex: &str) -> Result<Vec<PinnedStep>, LoadError> {
-    let item = pinned_cbor(bytes, pin_hex)?;
-    array(&item)?
-        .iter()
-        .map(|entry| match array(entry)? {
-            [Cbor::Text(name), Cbor::Text(source), n_params, eta, g] => {
-                let name = String::from_utf8(name.clone()).map_err(|_| LoadError::Shape)?;
-                let source = String::from_utf8(source.clone()).map_err(|_| LoadError::Shape)?;
-                let n_params = usize::try_from(uint(n_params)?).map_err(|_| LoadError::Shape)?;
-                let eta = fp_of(eta)?;
-                let hg = hypergraph_of(g)?;
-                let src = pinned_circuit(&source).ok_or(LoadError::Name)?;
-                let (n_in, n_out) = (src.inputs.len(), src.outputs.len());
-                if n_params > n_in
-                    || hg.inputs.len() != n_in + n_out
-                    || hg.outputs.len() != n_out + 1 + n_in + n_params
-                    || hg.input_sorts().iter().chain(&hg.output_sorts()).any(|s| *s != Sort::Field)
-                {
-                    return Err(LoadError::Step);
-                }
-                Ok(PinnedStep { name, source, n_params, eta, hg })
-            }
-            _ => Err(LoadError::Shape),
-        })
-        .collect()
+/// Dynamically compile the training step (`Dsig.Hypergraph.trainingStep`) of ANY hypergraph `f`
+/// with `n_params` trainable parameters and learning rate `eta` via `dsigc training-step`.
+pub fn step_of(f: &OpenHypergraph, n_params: usize, eta: Fp) -> Result<PinnedStep, LoadError> {
+    let (n_in, n_out) = (f.inputs.len(), f.outputs.len());
+    if n_params > n_in || f.input_sorts().iter().chain(&f.output_sorts()).any(|s| *s != Sort::Field) {
+        return Err(LoadError::Step);
+    }
+    let mut buf = CborBuf::with_capacity(128 + f.ops.len() * 8 + f.params.len() * 8);
+    buf.array_head(3);
+    write_hg_dcbor(&mut buf, f);
+    buf.uint(n_params as u64);
+    buf.uint(eta.value());
+    let resp = call(CMD_TRAINING_STEP, &buf.into_bytes()).map_err(|_| LoadError::Step)?;
+    let item = canonical_cbor(&resp)?;
+    let hg = hypergraph_of(&item)?;
+    if hg.inputs.len() != n_in + n_out
+        || hg.outputs.len() != n_out + 1 + n_in + n_params
+        || hg.input_sorts().iter().chain(&hg.output_sorts()).any(|s| *s != Sort::Field)
+    {
+        return Err(LoadError::Step);
+    }
+    Ok(PinnedStep {
+        name: String::new(),
+        source: String::new(),
+        n_params,
+        eta,
+        hg,
+    })
 }
 
-/// The pinned training steps, loaded once.
-pub fn training_steps() -> &'static [PinnedStep] {
-    static BUNDLE: std::sync::OnceLock<Vec<PinnedStep>> = std::sync::OnceLock::new();
-    BUNDLE.get_or_init(|| load_pinned_steps(TRAINING_STEPS_CBOR, TRAINING_STEPS_PIN).expect("the pinned step bundle loads"))
+/// Dynamically compile the chain link (`Dsig.Hypergraph.chainLink`) of ANY hypergraph `f`
+/// with `n_params` trainable parameters and learning rate `eta` via `dsigc chain-link`.
+pub fn link_of(f: &OpenHypergraph, n_params: usize, eta: Fp) -> Result<OpenHypergraph, LoadError> {
+    let (n_in, n_out) = (f.inputs.len(), f.outputs.len());
+    if n_params > n_in || f.input_sorts().iter().chain(&f.output_sorts()).any(|s| *s != Sort::Field) {
+        return Err(LoadError::Step);
+    }
+    let mut buf = CborBuf::with_capacity(128 + f.ops.len() * 8 + f.params.len() * 8);
+    buf.array_head(3);
+    write_hg_dcbor(&mut buf, f);
+    buf.uint(n_params as u64);
+    buf.uint(eta.value());
+    let resp = call(CMD_CHAIN_LINK, &buf.into_bytes()).map_err(|_| LoadError::Step)?;
+    let item = canonical_cbor(&resp)?;
+    let link = hypergraph_of(&item)?;
+    if link.inputs.len() != n_params + n_in + n_out
+        || link.outputs.len() != 1 + n_params
+        || link.input_sorts().iter().chain(&link.output_sorts()).any(|s| *s != Sort::Field)
+    {
+        return Err(LoadError::Step);
+    }
+    Ok(link)
 }
 
-/// The pinned step of `f` with `n_params` parameters and learning rate `eta`.
-pub fn step_of(f: &OpenHypergraph, n_params: usize, eta: Fp) -> Result<&'static PinnedStep, LoadError> {
-    training_steps()
-        .iter()
-        .find(|s| s.n_params == n_params && s.eta == eta && pinned_circuit(&s.source).is_some_and(|src| src == f))
-        .ok_or(LoadError::Unpinned)
-}
-
-/// Load a pinned link bundle `[[name, step, link], ..]` (`Dsig.Hypergraph.encodeLinkBundle`):
-/// every step must be a pinned training step, and the link's boundary the one `chainLink` gives
-/// it: inputs `W ++ W_next ++ x ++ t`, outputs `[L] ++ (W' - W_next)`, all `Field`.
-/// As for steps, these are shape checks; the pin fixes that the link is `chainLink` of its step.
-pub fn load_pinned_links(bytes: &[u8], pin_hex: &str) -> Result<Vec<(String, String, OpenHypergraph)>, LoadError> {
-    let item = pinned_cbor(bytes, pin_hex)?;
-    array(&item)?
-        .iter()
-        .map(|entry| match array(entry)? {
-            [Cbor::Text(name), Cbor::Text(step), g] => {
-                let name = String::from_utf8(name.clone()).map_err(|_| LoadError::Shape)?;
-                let step = String::from_utf8(step.clone()).map_err(|_| LoadError::Shape)?;
-                let link = hypergraph_of(g)?;
-                let s = training_steps().iter().find(|s| s.name == step).ok_or(LoadError::Name)?;
-                let p = s.n_params;
-                if link.inputs.len() != p + s.hg.inputs.len()
-                    || link.outputs.len() != 1 + p
-                    || link.input_sorts().iter().chain(&link.output_sorts()).any(|s| *s != Sort::Field)
-                {
-                    return Err(LoadError::Step);
-                }
-                Ok((name, step, link))
-            }
-            _ => Err(LoadError::Shape),
-        })
-        .collect()
-}
-
-/// The pinned chain links, loaded once.
-pub fn chain_links() -> &'static [(String, String, OpenHypergraph)] {
-    static BUNDLE: std::sync::OnceLock<Vec<(String, String, OpenHypergraph)>> = std::sync::OnceLock::new();
-    BUNDLE.get_or_init(|| load_pinned_links(CHAIN_LINKS_CBOR, CHAIN_LINKS_PIN).expect("the pinned link bundle loads"))
-}
-
-/// The pinned link of the pinned step `step`.
-pub fn link_of(step: &str) -> Result<&'static OpenHypergraph, LoadError> {
-    chain_links().iter().find(|(_, s, _)| s == step).map(|(_, _, g)| g).ok_or(LoadError::Unpinned)
-}
-
-/// The pinned optic whose source is `hg` (its forward leg without the residual outputs).
+/// Dynamically compile the reverse-mode AD optic (`Dsig.Hypergraph.toOptic`) of ANY hypergraph
+/// `hg` via `dsigc to-optic`.
 pub fn optic_of(hg: &OpenHypergraph) -> Result<OpticHypergraph, LoadError> {
-    let source_is = |o: &&OpticHypergraph| {
-        let f = &o.fwd;
-        let n_out = f.outputs.len() - o.residual_wires.len();
-        f.wires == hg.wires
-            && f.ops == hg.ops
-            && f.s_offsets == hg.s_offsets
-            && f.s_wires == hg.s_wires
-            && f.t_offsets == hg.t_offsets
-            && f.t_wires == hg.t_wires
-            && f.inputs == hg.inputs
-            && f.params == hg.params
-            && f.outputs[..n_out] == hg.outputs[..]
-    };
-    let pinned = |b: &'static [(String, OpticHypergraph)]| b.iter().map(|(_, o)| o).find(|o| source_is(o)).cloned();
-    // The bench bundle is large and loaded only if no test or model optic matches.
-    pinned(test_optics()).or_else(|| pinned(model_optics())).or_else(|| pinned(bench_optics())).ok_or(LoadError::Unpinned)
+    let req = encode_hg_dcbor(hg);
+    let resp = call(CMD_TO_OPTIC, &req).map_err(|_| LoadError::Optic)?;
+    let item = canonical_cbor(&resp)?;
+    match array(&item)? {
+        [f, r, res] => optic_of_entry(hypergraph_of(f)?, hypergraph_of(r)?, u32s(res)?),
+        _ => Err(LoadError::Shape),
+    }
 }
+
+/// Alias for [`optic_of`]: dynamically compiles `(fwd, rev, residuals)` via Lean `toOptic`.
+pub use optic_of as to_optic;

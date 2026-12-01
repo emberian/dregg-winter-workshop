@@ -63,6 +63,7 @@ def opTerm : Op → String
   | .outer r c => s!"(.outer {r} {c})"
   | .rankOneUpdate d a => s!"(.rankOneUpdate {d} {fpTerm a})"
   | .lookup l a => s!"(.lookup {l} {a})"
+  | .gateIndex => ".gateIndex"
 
 def wopTerm : WOp → String
   | .bin b => "(.bin " ++ (match b with

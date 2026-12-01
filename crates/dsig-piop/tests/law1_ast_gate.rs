@@ -189,29 +189,22 @@ const SCOPED_HOMES: &[(&str, &[&str], &[&str], &[&str], &str)] = &[
     ),
     (
         "dsig-hypergraph/src/pancake_catena_weld.rs",
-        &["indexed_entry", "indexed_region", "lora_forward", "lower_region_to_circuit", "pinned_entry", "prove_region", "weld_index"],
+        &["lora_forward", "lower_region_to_circuit", "pinned_entry", "prove_region"],
         &[],
-        &["Op", "OpenHypergraph", "PinnedRegionCircuit", "Region", "RegionCircuit"],
-        "pinned lookups, which build nothing: the reader of the pinned index and its entries, the lookups that return a pinned circuit (`pinned_entry`, `lower_region_to_circuit`, `prove_region`), and the pinned LoRA model circuit (`lora_forward`)",
+        &["OpenHypergraph", "PinnedRegionCircuit", "Region", "RegionCircuit"],
+        "dynamic Lean compiler bridge and lookups, which build nothing: `lower_region_to_circuit`, `prove_region`, `pinned_entry`, and the LoRA model circuit (`lora_forward`)",
     ),
     (
         "dsig-hypergraph/src/pancake_catena_weld.rs",
         &[
             "PExp",
             "PStmt",
-            "PVal",
             "PanLower::arm",
             "PanLower::body",
             "PanLower::call",
             "PanLower::counted_loop",
             "PanLower::exp",
             "PanLower::stmts",
-            "PanMachine::block",
-            "PanMachine::call",
-            "PanMachine::exp",
-            "PanMachine::lookup",
-            "PanMachine::run",
-            "PanMachine::stmts",
             "PanProgram::get",
             "Parser::args",
             "Parser::exp",
@@ -233,12 +226,10 @@ const SCOPED_HOMES: &[(&str, &[&str], &[&str], &[&str], &str)] = &[
             "pan_to_region",
             "parse_pancake",
             "tests::helpers_prog",
-            "tests::pancake_helpers_are_exact",
-            "tests::parser_follows_panlang_precedence",
         ],
-        &["AgenticPipeline", "Flow", "Node", "PExp", "PFun", "PStmt", "PVal", "PanProgram", "Region", "RegionBuilder"],
+        &["AgenticPipeline", "Node", "PExp", "PFun", "PStmt", "PanProgram", "Region", "RegionBuilder"],
         &[],
-        "translators, which build regions and never circuits: the Pancake front end (its AST `PExp`/`PStmt`, the parser, the reference interpreter `PanMachine` over `PVal`, and `pan_to_region` through `PanLower`), the agentic pipeline's composition of Pancake regions with a pinned training step, and their unit tests. The Arrow 2 emitter (`Emitter`, `emit_pancake_source`) reads regions and authors nothing the gate sees, so it has no entry",
+        "translators, which build regions and never circuits: the Pancake front end (its AST `PExp`/`PStmt`, the parser, and `pan_to_region` through `PanLower`), the agentic pipeline's composition of Pancake regions with a dynamic Lean training step, and their unit tests. The Arrow 2 emitter (`Emitter`, `emit_pancake_source`) reads regions and authors nothing the gate sees, so it has no entry",
     ),
     (
         "dsig-hypergraph/tests/open_hypergraph.rs",
@@ -270,20 +261,15 @@ const SCOPED_COLLISIONS: &[(&str, &str, &str)] = &[
         "Builder::finish",
         "the regions' `RegionBuilder::finish`; the hypergraph `Builder` is private to open_hypergraph.rs",
     ),
-    (
-        "dsig-hypergraph/src/pancake_catena_weld.rs",
-        "PanMachine::call",
-        "the regions' `RegionBuilder::call`; `PanMachine::call` returns a Pancake value, not a circuit",
-    ),
 ];
 
 /// Functions allowed to contain fixed constraint polynomials, as (file, functions, reason); the
 /// waiver covers exactly those functions' lines. Relative to `crates/`.
 const AUTHORING_ALLOWLIST: &[(&str, &[&str], &str)] = &[
     ("dsig-catena/tests/weld_pins.rs", &["edited_region_is_refused", "kernel", "pins", "pipeline"], "test generator: the regions dsig-catena proves, built as its tests build them (catena_to_region, agentic_pipeline), the source of the generated Lean region file; and a tooth editing one after pinning"),
-    ("dsig-hypergraph/src/chained_training.rs", &["chain_step"], "pinned lookup of the Lean-emitted training step and chain link"),
-    ("dsig-hypergraph/src/open_hypergraph/loader.rs", &["bench_circuit", "bench_circuits", "bench_optics", "chain_links", "hypergraph_of", "hypergraph_of_netlist", "link_of", "load_pinned_bundle", "load_pinned_links", "load_pinned_optics", "load_pinned_steps", "model_circuit", "model_circuits", "model_optics", "op_of", "optic_of", "optic_of_entry", "pinned_circuit", "step_of", "test_circuit", "test_circuits", "test_optic", "test_optics", "training_steps"], "pinned loader of Lean-emitted hypergraphs, optics, training steps and chain links: builds values only from the pinned bytes"),
-    ("dsig-hypergraph/src/pancake_catena_weld.rs", &["load_pinned_region_circuits", "pinned_region", "pinned_region_circuit", "pinned_region_circuits", "pinned_regions", "region_of_lean_term", "weld_entry"], "pinned loader of the Lean-lowered weld circuits, and the reader of their keys (the Lean terms of the pinned regions): builds values only from the pinned bytes"),
+    ("dsig-hypergraph/src/chained_training.rs", &["chain_step"], "dynamic Lean-emitted training step and chain link"),
+    ("dsig-hypergraph/src/open_hypergraph/loader.rs", &["bench_circuit", "hypergraph_of", "hypergraph_of_netlist", "link_of", "load_pinned_bundle", "load_pinned_optics", "model_circuit", "op_of", "optic_of", "optic_of_entry", "step_of", "test_circuit", "test_circuits", "test_optic", "test_optics"], "loader of Lean-emitted hypergraphs, optics, training steps and chain links: builds values only from Lean-emitted bytes"),
+    ("dsig-hypergraph/src/pancake_catena_weld.rs", &["pinned_region", "pinned_region_circuit", "region_of_lean_term", "weld_entry"], "loader of Lean-lowered weld circuits and reader of Lean region terms: builds values only from Lean-emitted bytes"),
     ("dsig-hypergraph/src/reverse_ad_grad.rs", &["hypergraph", "training_step"], "pinned lookups of the Lean-emitted LoRA circuit and training step"),
     ("dsig-hypergraph/tests/chained_training.rs", &["setup"], "test helper: the pinned lookup of the Lean-emitted chain step"),
     ("dsig-hypergraph/tests/common/mod.rs", &["patched"], "test helper: a pinned hypergraph with one encoded field edited, made by the pinned loader from re-pinned bytes (the mutated input of a tooth)"),
@@ -322,7 +308,7 @@ const VALUE_TYPES: &[(&str, &str, &str)] = &[
 /// the count is pinned, so a change that adds a site fails the gate and a move that removes
 /// sites lowers the count (to deletion when the move lands). Relative to `crates/`.
 const OPEN_MOVES: &[(&str, usize, &str)] = &[
-    ("dsig-catena/src/lower.rs", 10, "M9: Catena runtime graphs to regions"),
+    ("dsig-catena/src/lower.rs", 9, "M9: Catena runtime graphs to regions"),
 ];
 
 /// Rules about authoring relations. Only these are covered by [`AUTHORING_ALLOWLIST`],

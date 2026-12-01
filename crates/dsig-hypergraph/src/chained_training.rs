@@ -53,7 +53,7 @@ use dsig_field::rng::XofRng;
 use dsig_field::{Ext5, Fp, Transcript};
 use dsig_whir::{Commitment, ProverState, WhirError, WhirParams, WhirProof, commit, open, verify};
 
-use crate::open_hypergraph::loader::{link_of, step_of};
+use crate::open_hypergraph::loader::link_of;
 use crate::open_hypergraph::{HgError, OpenHypergraph};
 use crate::optic_adjoint::{
     AdjointError, ZkAdjointProof, ZkClaims, ZkLayout, ZkShape, hiding_params, hiding_table, hiding_vars, prove_zk_from_trace,
@@ -85,12 +85,11 @@ impl ChainStep {
     }
 }
 
-/// The chain step for `f: W (n_params) ++ x -> y`, MSE loss, learning rate `eta`: the pinned
-/// training step and its pinned link (anything unpinned is [`HgError::Unpinned`]).
+/// Dynamically compile the chain step (`trainingStep` + `chainLink`) for ANY hypergraph
+/// `f: W (n_params) ++ x -> y`, MSE loss, and learning rate `eta` via `dsigc`.
 pub fn chain_step(f: &OpenHypergraph, n_params: usize, eta: Fp) -> Result<ChainStep, AdjointError> {
     let step = training_step(f, n_params, eta)?;
-    let name = &step_of(f, n_params, eta).map_err(|_| HgError::Unpinned)?.name;
-    let link = link_of(name).map_err(|_| HgError::Unpinned)?.clone();
+    let link = link_of(f, n_params, eta).map_err(|_| HgError::Boundary)?;
     let (p, d, o) = (step.n_params, step.n_data, step.n_out);
     let layout = ZkLayout { segments: vec![(p, true), (p, true), (d + o, false)] };
     let shape = zk_shape(&link, &layout)?;
