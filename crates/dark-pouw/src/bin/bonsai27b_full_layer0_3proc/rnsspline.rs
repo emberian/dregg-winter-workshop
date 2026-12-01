@@ -295,8 +295,9 @@ fn squared_per_elem(t: &VecSplineTable) -> usize {
 /// Exact bytes (all custodians, flush digests excluded) of one [`Party::spline_v2`] call on `n` elements of table `t`,
 /// itemized: the two evaluators' key correction words; the dealt bits (per element) and the MAC-half mask `rho` (per
 /// call); the input opening; the batched MAC-half opening (per call); the square tuples' MAC corrections (per
-/// squared value) and the combined `alpha^2` term (per call); the squares' openings (per squared value) with the coin
-/// seed riding in that round (per call); the single-element zero test's hand-over (per call).
+/// squared value) and the combined `alpha^2` term (per call); the squares' openings (6 words for a dealt bit, whose share
+/// at the square dealer the key dealer computes, 10 for the others) with the coin seed riding in that round (per call);
+/// the single-element zero test's hand-over (per call).
 pub(super) fn gate_bytes(t: &VecSplineTable, n: usize) -> Vec<(&'static str, u64)> {
     let l = payload_len(t);
     let n = n as u64;
@@ -308,7 +309,7 @@ pub(super) fn gate_bytes(t: &VecSplineTable, n: usize) -> Vec<(&'static str, u64
         ("opening", 80 * n),
         ("mac_half", 8 * 4),
         ("sq_tuples", 8 * 2 * nsq * n + 8 * 4),
-        ("sq_openings", 8 * 10 * nsq * n + 8 * 4),
+        ("sq_openings", 8 * (6 * nbit + 10 * (nsq - nbit)) * n + 8 * 4),
         ("zero_test", 8 * 2),
     ]
 }
@@ -359,6 +360,9 @@ pub(super) struct Batch {
     pub sq: Au2,
     pub tgt: Vec<usize>,
     pub coef: Vec<i64>,
+    /// The suite's `rs_batch_open`: a known squared value equal to `1` (a dealt bit), where the lead's half moves by
+    /// `-2` without moving `Z`.
+    pub open_tamper: Option<usize>,
 }
 
 impl Batch {
@@ -552,16 +556,16 @@ impl Party {
                 }
                 if q {
                     vals.extend(FQ::rands(&mut own, 1));
-                    self.deal2_dealer::<FQ>(a, b, c, &vals, &mut off);
+                    self.deal2_dealer::<FQ>(b, a, c, &vals, &mut off);
                 } else {
                     vals.extend(FP::rands(&mut own, 1));
-                    self.deal2_dealer::<FP>(a, b, c, &vals, &mut off);
+                    self.deal2_dealer::<FP>(b, a, c, &vals, &mut off);
                 }
             }
             self.dealt_elements.fetch_add((2 * nd) as u64, std::sync::atomic::Ordering::Relaxed);
-            let mut to_b = cws.clone();
-            to_b.extend(enc_u64(&off));
-            self.net.exchange(vec![(a, cws), (b, to_b)], &[], Traffic::Offline);
+            let mut to_a = cws.clone();
+            to_a.extend(enc_u64(&off));
+            self.net.exchange(vec![(a, to_a), (b, cws)], &[], Traffic::Offline);
             self.open2(d, &xhat);
             // The challenges are zero at `d`, whose shares of every challenged form are zero.
             (Au2::zeros(n), Au2::zeros(nd), vec![Au2::zeros(n); 9], zero_chal(), zero_chal())
@@ -571,7 +575,7 @@ impl Party {
             let msg = self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap();
             assert!(msg.len() >= n * kb_cw, "malformed spline keys: {} bytes", msg.len());
             let (cws, rest) = msg.split_at(n * kb_cw);
-            let words = if lead {
+            let words = if !lead {
                 assert!(rest.is_empty(), "malformed spline keys: {} bytes", msg.len());
                 Vec::new()
             } else {
@@ -712,7 +716,14 @@ impl Party {
             }
         }
         if bt.lin.len() > 0 {
-            self.batch_zero2(&bt, (d + 2) % 3);
+            // The bits lead the squared values; their share at `d + 2` (the square dealer) is seeded from `seed(d, d + 2)`,
+            // so `d` computes it and `d + 2` hands over only its MAC share.
+            let known = if self.checks.bits { n * nbit } else { 0 };
+            let kv = (me == d && known > 0).then(|| (FP::rands(&mut self.ps(b, "rs2/deal/p", c), known), FQ::rands(&mut self.ps(b, "rs2/deal/q", c), known)));
+            if me == d && known > 0 && self.tamper.as_deref() == Some("rs_batch_open") {
+                bt.open_tamper = (0..n).flat_map(|i| decompose(av[i], bv[i], fb, kb, hint).bits_p.into_iter().enumerate().map(move |(k, v)| (i * nbit + k, v))).find(|&(_, v)| v == 1).map(|(j, _)| j);
+            }
+            self.batch_zero2(&bt, (d + 2) % 3, known, kv);
         }
         self.spline_bound += n as u64;
         // Union bound over this run's openings, as `trunc_rns` (`opening_stat_dist`).
@@ -817,8 +828,9 @@ impl Party {
         }
     }
 
-    /// Dealer side of a two-plane dealing to its evaluators (one plane): `a`'s value shares and MAC bases come from
-    /// `seed(d, a)`, `b` receives the value and MAC corrections (appended to `off`).
+    /// Dealer side of a two-plane dealing to its evaluators (one plane): the seeded evaluator `a`'s value shares and MAC
+    /// bases come from `seed(d, a)`, the other (`b`) receives the value and MAC corrections (appended to `off`). The
+    /// spline seeds `d + 2`, so the dealer can compute that evaluator's value shares (the batched check uses them).
     fn deal2_dealer<F: Fld>(&self, a: usize, b: usize, c: u64, vals: &[u64], off: &mut Vec<u64>) {
         let nd = vals.len();
         let sa = F::rands(&mut self.ps(a, &format!("rs2/deal/{}", F::TAG), c), nd);
@@ -828,11 +840,11 @@ impl Party {
         off.extend(vals.iter().zip(&mu).map(|(&v, &u)| F::sub(F::mul(kd, v), u)));
     }
 
-    /// Evaluator side of [`Party::deal2_dealer`]: the authenticated dealt values (one plane), pair-held by `d`'s
-    /// evaluators; `b` reads its part of `msg` at `pos`.
+    /// Evaluator side of [`Party::deal2_dealer`] with `d + 2` seeded: the authenticated dealt values (one plane),
+    /// pair-held by `d`'s evaluators; `d + 1` reads its part of `msg` at `pos`.
     fn deal2_eval<F: Fld>(&self, d: usize, c: u64, nd: usize, msg: &[u64], pos: &mut usize) -> Au {
-        let lead = self.id == (d + 1) % 3;
-        let (sh, base) = if lead {
+        let seeded = self.id == (d + 2) % 3;
+        let (sh, base) = if seeded {
             (F::rands(&mut self.ps(d, &format!("rs2/deal/{}", F::TAG), c), nd), F::rands(&mut self.ps(d, &format!("rs2/dmac/{}", F::TAG), c), nd))
         } else {
             let v = msg[*pos..*pos + nd].to_vec();
@@ -881,7 +893,11 @@ impl Party {
     /// `1 / p` per plane. A corrupt `T` only shifts `Z` by `s' - s` (or breaks a MAC), a constant: an abort that depends
     /// on nothing, and the key it would be hiding is the honest `d`'s. A corrupt `b'` knows `gamma` early but cannot move
     /// any `w_k` away from zero without a MAC error; a wrong coin seed to `a'` only makes the zero test fail.
-    pub(super) fn batch_zero2(&mut self, bt: &Batch, dealer: usize) {
+    ///
+    /// The first `known` squared values have a share at `T` that `a'` can compute (`kv`, its value shares there): for
+    /// those `T` hands over only its MAC share and `a'` adds `T`'s value to its own half, so the opening costs 3 words
+    /// per plane instead of 5.
+    pub(super) fn batch_zero2(&mut self, bt: &Batch, dealer: usize, known: usize, kv: Option<(Vec<u64>, Vec<u64>)>) {
         let (m, nw) = (bt.sq.len(), bt.lin.len());
         let (c, t, a1, b1) = self.begin(Some(dealer));
         let me = self.id;
@@ -898,7 +914,7 @@ impl Party {
             self.deal_batch_sq::<FQ>(a1, b1, c, &omega(&gq, true), &mut off);
             self.dealt_elements.fetch_add((2 * (m + 1)) as u64, std::sync::atomic::Ordering::Relaxed);
             self.net.exchange(vec![(b1, enc_u64(&off))], &[], Traffic::Offline);
-            self.open2_ex(t, &bt.sq, &[], &[]);
+            self.batch_open_dealer(a1, b1, &bt.sq, known);
             let z = lin_part((&gp, &gq));
             self.zero_test2(&z);
             return;
@@ -917,8 +933,7 @@ impl Party {
         assert_eq!(pos, msg.len());
         let mine = if lead { [0, 0] } else { coin_words(&mut Stream::new(&self.pair[t], "rs2/bcoin", c)) };
         let xma = Au2 { p: Au { v: FP::vsub(&bt.sq.p.v, &alp), m: FP::vsub(&bt.sq.p.m, &malp) }, q: Au { v: FQ::vsub(&bt.sq.q.v, &alq), m: FQ::vsub(&bt.sq.q.m, &malq) } };
-        let (ep, mep, eq, meq, ex) = self.open2_ex(t, &xma, &mine, &[(2, P61)]);
-        check_layout(&ex, &[(2, P61)], "batch coin seed");
+        let (ep, mep, eq, meq, ex) = self.batch_open(t, &xma, known, kv, &mine, bt.open_tamper);
         self.record(t, &ep, &mep);
         self.record_q(t, &eq, &meq);
         let w = if lead { [ex[0], ex[1]] } else { mine };
@@ -932,6 +947,95 @@ impl Party {
         z.q.v[0] = FQ::add(z.q.v[0], vq);
         z.q.m[0] = FQ::add(z.q.m[0], mq);
         self.zero_test2(&z);
+    }
+
+    /// `T`'s side of [`Party::batch_open`]: for the squared values past `known`, its value share padded to each
+    /// evaluator (as `open2`); for all, its MAC share to `a'` padded with `kappa` from `seed(T, b')`.
+    fn batch_open_dealer(&mut self, a1: usize, b1: usize, x: &Au2, known: usize) {
+        let m = x.len();
+        let hc = self.next_hand();
+        let mut to_a = Vec::with_capacity(2 * (2 * m - known));
+        let mut to_b = Vec::with_capacity(2 * (m - known));
+        for q in [false, true] {
+            let tag = if q { "q" } else { "p" };
+            let (xv, xm) = if q { (&x.q.v, &x.q.m) } else { (&x.p.v, &x.p.m) };
+            let pad = |j: usize, lbl: &str| -> Vec<u64> {
+                let mut st = Stream::new(&self.pair[j], &format!("rs2/bo/{lbl}/{tag}"), hc);
+                if q { FQ::rands(&mut st, if lbl == "kappa" { m } else { m - known }) } else { FP::rands(&mut st, if lbl == "kappa" { m } else { m - known }) }
+            };
+            let (ka, kb, kappa) = (pad(a1, "k"), pad(b1, "k"), pad(b1, "kappa"));
+            let sub = |a: &[u64], b: &[u64]| if q { FQ::vsub(a, b) } else { FP::vsub(a, b) };
+            to_a.extend(sub(&xv[known..], &kb));
+            to_a.extend(sub(xm, &kappa));
+            to_b.extend(sub(&xv[known..], &ka));
+        }
+        self.net.exchange(vec![(a1, enc_u64(&to_a)), (b1, enc_u64(&to_b))], &[], Traffic::Online);
+    }
+
+    /// The evaluators' opening of `e = x - alpha` (`x` here already minus the mask) in both planes for
+    /// [`Party::batch_zero2`], with `b'` sending `a'` the coin seed `extra` in the same round. Returns, per plane, the
+    /// opened values and this side's MAC shares of them, then the other evaluator's extra words.
+    #[allow(clippy::type_complexity)]
+    fn batch_open(&mut self, t: usize, x: &Au2, known: usize, kv: Option<(Vec<u64>, Vec<u64>)>, extra: &[u64], open_tamper: Option<usize>) -> (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>) {
+        let m = x.len();
+        let (a1, b1) = ((t + 1) % 3, (t + 2) % 3);
+        let lead = self.id == a1;
+        let other = if lead { b1 } else { a1 };
+        let hc = self.next_hand();
+        let mut send = Vec::with_capacity(2 * m + 2);
+        let mut own = [Vec::new(), Vec::new()];
+        for (pi, q) in [false, true].into_iter().enumerate() {
+            let tag = if q { "q" } else { "p" };
+            let xv = if q { &x.q.v } else { &x.p.v };
+            let mut v = xv.clone();
+            if lead && known > 0 {
+                let kvv = kv.as_ref().expect("the known shares at a'");
+                let tv = if q { &kvv.1 } else { &kvv.0 };
+                for j in 0..known {
+                    v[j] = if q { FQ::add(v[j], tv[j]) } else { FP::add(v[j], tv[j]) };
+                }
+            }
+            if let (true, false, Some(j)) = (lead, q, open_tamper) {
+                if self.fire("rs_batch_open") {
+                    // `e_j - 2` for `x_j = 1`: `omega_j (e^2 + 2 e alpha)` is unchanged (`(x - 2)^2 = x^2` at `x = 1`), so only
+                    // the per-element MAC check of `e` can see it.
+                    v[j] = FP::sub(v[j], 2);
+                }
+            }
+            let mut st = Stream::new(&self.pair[t], &format!("rs2/bo/k/{tag}"), hc);
+            let k = if q { FQ::rands(&mut st, m - known) } else { FP::rands(&mut st, m - known) };
+            let mut sv = v[..known].to_vec();
+            sv.extend((known..m).map(|j| if q { FQ::add(v[j], k[j - known]) } else { FP::add(v[j], k[j - known]) }));
+            send.extend(sv);
+            own[pi] = v;
+        }
+        send.extend_from_slice(extra);
+        let from: Vec<usize> = vec![t, other];
+        let r = self.net.exchange(vec![(other, enc_u64(&send))], &from, Traffic::Online);
+        let (fd, th) = (dec_u64(&r[0]), dec_u64(&r[1]));
+        check_layout(&th, &[(m, P61), (m, M61), (extra.len(), P61)], "batch opening half");
+        let fdl = if lead { 2 * m - known } else { m - known };
+        check_layout(&fd, &[(fdl, P61), (fdl, M61)], "batch opening hand-over");
+        let mut out: Vec<Vec<u64>> = Vec::new();
+        for (pi, q) in [false, true].into_iter().enumerate() {
+            let tag = if q { "q" } else { "p" };
+            let f = &fd[pi * fdl..(pi + 1) * fdl];
+            let h = &th[pi * m..(pi + 1) * m];
+            let add = |a: u64, b: u64| if q { FQ::add(a, b) } else { FP::add(a, b) };
+            let e: Vec<u64> = (0..m).map(|j| { let s = add(own[pi][j], h[j]); if j < known { s } else { add(s, f[j - known]) } }).collect();
+            let xm = if q { &x.q.m } else { &x.p.m };
+            let me_ = if lead {
+                xm.iter().zip(&f[m - known..]).map(|(&a, &b)| add(a, b)).collect::<Vec<u64>>()
+            } else {
+                let mut st = Stream::new(&self.pair[t], &format!("rs2/bo/kappa/{tag}"), hc);
+                let kappa = if q { FQ::rands(&mut st, m) } else { FP::rands(&mut st, m) };
+                xm.iter().zip(&kappa).map(|(&a, &b)| add(a, b)).collect()
+            };
+            out.push(e);
+            out.push(me_);
+        }
+        let ex = th[2 * m..].to_vec();
+        (out[0].clone(), out[1].clone(), out[2].clone(), out[3].clone(), ex)
     }
 
     /// Dealer side of one plane of [`Party::batch_zero2`]'s tuple: masks `alpha` (shares from `seed(T, a')` and
@@ -1499,6 +1603,21 @@ mod tests {
                     assert_eq!(*y, p.3, "element {i} moved");
                 }
             }
+        }
+    }
+
+    /// The key dealer, as the batched opening's lead, moves its half of `e` by `-2` on a dealt bit equal to `1` (whose
+    /// square-dealer share it computes itself), a shift that leaves `Z` unchanged: the per-element MAC check of `e`
+    /// rejects it on flat and steep inputs alike; with the MAC checks off it is accepted (the opened `e` is wrong and
+    /// nothing else notices).
+    #[test]
+    fn rejects_a_wrong_half_in_the_batched_opening() {
+        let spec = Spec::one(steep_table(), 19, 21);
+        for xs in [vec![X_STEEP, X_STEEP + 999], vec![X_FLAT, X_FLAT + 999]] {
+            let real = run("batch-open", Cfg { tamper: Some(("rs_batch_open", 3)), ..Default::default() }, &spec, &[xs.clone(), xs.clone()]);
+            assert!(real.iter().all(|o| *o == Outcome::Abort), "{real:?}");
+            let w = run("batch-open", Cfg { tamper: Some(("rs_batch_open", 3)), weaken_mac: true, ..Default::default() }, &spec, &[xs.clone()]);
+            assert!(matches!(w[0], Outcome::Out { .. }), "{w:?}");
         }
     }
 
