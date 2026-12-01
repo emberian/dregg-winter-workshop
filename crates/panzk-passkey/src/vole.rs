@@ -484,6 +484,7 @@ impl VoleSystem {
         mask: [u128; crate::mac::REPS],
     ) -> Result<VoleLinked<'s>, PasskeyError> {
         self.check_statement(stmt)?;
+        params.check_linked(128 * crate::mac::REPS).map_err(|e| PasskeyError::Prove(format!("{e:?}")))?;
         let (fixed, claims, shared) = self.instance(stmt);
         let w = self.witness_masked(stmt, a, mask)?;
         let inst = panzk_voleith::Instance { circuit: &self.circuit, fixed, claims };
@@ -517,6 +518,7 @@ impl VoleSystem {
         m: &[u128; crate::mac::REPS],
     ) -> Result<(), PasskeyError> {
         self.check_statement(stmt)?;
+        params.check_linked(128 * crate::mac::REPS).map_err(|e| PasskeyError::Rejected { coprocessor: "vole", reason: format!("{e:?}") })?;
         let (fixed, claims, shared) = self.instance(stmt);
         let inst = panzk_voleith::Instance { circuit: &self.circuit, fixed, claims };
         let ch = panzk_voleith::link_challenge(&inst, params, proof, ext).map_err(|e| PasskeyError::Rejected { coprocessor: "vole", reason: format!("{e:?}") })?;

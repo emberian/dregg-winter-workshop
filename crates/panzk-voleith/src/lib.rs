@@ -61,7 +61,6 @@
 //! Lean: `PanZk.Zkvm.VoleQsRbr.Params.ok` is the same three conditions, and the round theorems
 //! there take a parameter set satisfying it.
 
-pub mod agg;
 pub mod field;
 pub mod ro;
 pub mod vole;
@@ -70,6 +69,37 @@ use field::{FIELD_BITS, FIELD_WORDS, Gf, and_bit, at_bit, pack};
 use panzk_xorand::{Circuit, Lin};
 use ro::{DIGEST_BYTES, Digest, Ro};
 use vole::{Com, Seed, SeedLen, VoleHash, words};
+use zeroize::Zeroize;
+
+/// Exact Fiat-Shamir challenge rounds of [`prove`] (`chall1`, `chall2`, `chall3`).
+pub const PROVE_ROUNDS: usize = 3;
+/// Exact Fiat-Shamir challenge rounds of [`prove_linked`] (`chall1`, `chall_link`, `chall2_linked`, `chall3`).
+pub const LINKED_ROUNDS: usize = 4;
+
+const QROM_RBR_CONST: f64 = 8.322;
+const QROM_COLLISION_CONST: f64 = 12.640;
+const QROM_SLACK: f64 = 0.023;
+const LOG_QUERY_BUDGET: f64 = 64.0;
+const DIGEST_BITS: f64 = (8 * DIGEST_BYTES) as f64;
+
+fn sum_bits(a: f64, b: f64) -> f64 {
+    let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+    if hi == f64::INFINITY {
+        return lo;
+    }
+    lo - (1.0 + (lo - hi).exp2()).log2()
+}
+
+/// `[CDHZ25]` multi-round QROM soundness in bits at `t = 2^64` quantum queries for a protocol
+/// whose exact Fiat-Shamir rounds have per-round RBR bits `round_rbr`.
+fn qrom_bits_for_rounds(round_rbr: &[usize]) -> f64 {
+    let k = round_rbr.len();
+    let eff_rbr = round_rbr.iter().fold(f64::INFINITY, |acc, &b| sum_bits(acc, b as f64));
+    let pair = 2.0 * LOG_QUERY_BUDGET + (2.0 * k as f64 + 1.0) * (-LOG_QUERY_BUDGET).exp2() * std::f64::consts::LOG2_E;
+    let rbr_term = eff_rbr - QROM_RBR_CONST - pair;
+    let collision_term = DIGEST_BITS - QROM_COLLISION_CONST - 3.0 * LOG_QUERY_BUDGET;
+    sum_bits(rbr_term, collision_term) - QROM_SLACK
+}
 
 /// The largest grinding parameter [`Params`] accepts.
 pub const MAX_GRIND: u32 = 16;
@@ -144,14 +174,6 @@ impl Params {
         Self { name: "qrom-f", k: split(250, 33), w_grind: 16, seed: SeedLen::L256, hash_rows: rows_for(250, Level::Qrom), level: Level::Qrom }
     }
 
-    /// The QROM set for the aggregate ([`agg`]): 32 trees (26 of depth 8, 6 of depth 7),
-    /// `n_Delta = 250`, `w_grind = 16`. The aggregate commits the corrections instead of sending
-    /// them, so `tau` costs only table width, and its table pads the `tau` columns to a power of
-    /// two: 32 trees fill it exactly, with 7,424 GGM leaves against `qrom_s`'s 61,440.
-    pub fn qrom_agg() -> Self {
-        Self { name: "qrom-agg", k: split(250, 32), w_grind: 16, seed: SeedLen::L256, hash_rows: rows_for(250, Level::Qrom), level: Level::Qrom }
-    }
-
     pub fn tau(&self) -> usize {
         self.k.len()
     }
@@ -166,29 +188,58 @@ impl Params {
         FIELD_BITS * self.hash_rows
     }
 
-    /// `-log2` of each challenge round's round-by-round error: `(chall1, chall2, chall3)`.
-    /// `chall1`'s counts ordered triples of openings, `N^3` of them, as the Lean bound does
-    /// (`VoleQsRbr.kos_round`).
-    pub fn rbr_bits(&self) -> [usize; 3] {
+    /// `-log2` of each challenge round's round-by-round error for [`prove`] (`PROVE_ROUNDS = 3`):
+    /// `(chall1, chall2, chall3)`. `chall1`'s counts ordered triples of openings, `N^3` of them,
+    /// as the Lean bound does (`VoleQsRbr.kos_round`).
+    pub fn rbr_bits(&self) -> [usize; PROVE_ROUNDS] {
         let n = self.n_delta();
         [self.hash_bits().saturating_sub(3 * n), FIELD_BITS, (n + self.w_grind as usize).saturating_sub(1)]
     }
 
-    /// The structural bounds (trees of depth 1 to 16, `n_Delta <= 320`, `w_grind <= 16`, so
-    /// the honest prover grinds `2^16` hashes at most) and the three round bounds of the level.
-    /// QROM sets use 256-bit keys, so the PRG and the leaf commitments hide against a quantum
-    /// search too.
-    pub fn check(&self) -> Result<(), VoleError> {
+    /// `-log2` of each challenge round's round-by-round error for [`prove_linked`]
+    /// (`LINKED_ROUNDS = 4`): `(chall1, chall_link, chall2_linked, chall3)`, where the caller
+    /// supplies the link round's RBR error `link_rbr_bits` (e.g. `384` for a 3-rep `GF(2^128)` MAC).
+    pub fn rbr_bits_linked(&self, link_rbr_bits: usize) -> [usize; LINKED_ROUNDS] {
+        let [c1, c2, c3] = self.rbr_bits();
+        [c1, link_rbr_bits, c2, c3]
+    }
+
+    /// QROM soundness in bits of [`prove`] (3 Fiat-Shamir rounds) at `2^64` quantum queries.
+    pub fn qrom_bits(&self) -> f64 {
+        qrom_bits_for_rounds(&self.rbr_bits())
+    }
+
+    /// QROM soundness in bits of [`prove_linked`] (4 Fiat-Shamir rounds) at `2^64` quantum queries.
+    pub fn qrom_bits_linked(&self, link_rbr_bits: usize) -> f64 {
+        qrom_bits_for_rounds(&self.rbr_bits_linked(link_rbr_bits))
+    }
+
+    fn check_rounds(&self, round_rbr: &[usize]) -> Result<(), VoleError> {
         let b = self.level.rbr_bits();
-        let ok = !self.k.is_empty()
+        let structural = !self.k.is_empty()
             && self.tau() <= MAX_TREES
             && self.k.iter().all(|&k| (1..=16).contains(&k))
             && self.n_delta() <= FIELD_BITS
             && self.w_grind <= MAX_GRIND
             && self.hash_rows >= 1
-            && self.rbr_bits().iter().all(|&r| r >= b)
-            && (self.level == Level::Classical || self.seed == SeedLen::L256);
-        ok.then_some(()).ok_or(VoleError::Params)
+            && round_rbr.iter().all(|&r| r >= b)
+            && (self.level == Level::Classical || (self.seed == SeedLen::L256 && qrom_bits_for_rounds(round_rbr) >= 128.0));
+        structural.then_some(()).ok_or(VoleError::Params)
+    }
+
+    /// The structural bounds (trees of depth 1 to 16, `n_Delta <= 320`, `w_grind <= 16`, so
+    /// the honest prover grinds `2^16` hashes at most) and the exact 3-round Fiat-Shamir bounds
+    /// of [`prove`]. At [`Level::Qrom`], enforces 256-bit keys and `>= 128` bits under the
+    /// multi-round `[CDHZ25]` QROM envelope across all 3 rounds.
+    pub fn check(&self) -> Result<(), VoleError> {
+        self.check_rounds(&self.rbr_bits())
+    }
+
+    /// [`Params::check`] for [`prove_linked`] (4 Fiat-Shamir rounds), counting `chall_link`'s
+    /// round-by-round error `link_rbr_bits` in both the per-round check and the multi-round QROM
+    /// envelope.
+    pub fn check_linked(&self, link_rbr_bits: usize) -> Result<(), VoleError> {
+        self.check_rounds(&self.rbr_bits_linked(link_rbr_bits))
     }
 
     fn offsets(&self) -> Vec<usize> {
@@ -220,9 +271,6 @@ pub enum VoleError {
     Grinding,
     /// The Quicksilver check fails.
     Quicksilver,
-    /// The aggregate's batched linear claims fail ([`agg`]'s inner sumcheck: the outer finals,
-    /// the hashes `H(c_i)` and the mask blocks, against the committed table).
-    Linear,
 }
 
 /// A statement: the circuit, input wires fixed to public bits, and public values of forms.
@@ -421,7 +469,8 @@ fn h_v_digest(cols: &[Vec<u64>]) -> Digest {
     ro.digest()
 }
 
-/// The values the prover keeps between messages.
+/// The values the prover keeps between messages. Secret witness, GGM tree keys, VOLE masks and
+/// tags are zeroized on drop.
 pub struct ProverState<'a> {
     inst: Instance<'a>,
     shape: Shape,
@@ -433,6 +482,34 @@ pub struct ProverState<'a> {
     cols: Vec<Vec<u64>>,
     tags: Vec<Gf>,
     masking: Masking,
+}
+
+impl ProverState<'_> {
+    fn zeroize_secrets(&mut self) {
+        for b in &mut self.w {
+            b.zeroize();
+        }
+        for heap in &mut self.heaps {
+            for seed in heap {
+                seed.zeroize();
+            }
+        }
+        self.u0.zeroize();
+        for col in &mut self.cols {
+            col.zeroize();
+        }
+        for tag in &mut self.tags {
+            for limb in &mut tag.0 {
+                limb.0.zeroize();
+            }
+        }
+    }
+}
+
+impl Drop for ProverState<'_> {
+    fn drop(&mut self) {
+        self.zeroize_secrets();
+    }
 }
 
 /// Round 1: build the trees, the small VOLEs and the corrections. `w` is every wire (the
@@ -470,12 +547,16 @@ pub fn commit_unchecked<'a>(inst: Instance<'a>, params: &Params, w: Vec<bool>, s
         let mut root = [0u8; 32];
         ro.clone().absorb(b"root").absorb(&(i as u32).to_le_bytes()).squeeze(&mut root[..len.bytes()]);
         let heap = vole::expand_heap(&root, len, &iv, i as u32, k);
-        let (sds, cs): (Vec<Seed>, Vec<Com>) =
+        root.zeroize();
+        let (mut sds, cs): (Vec<Seed>, Vec<Com>) =
             heap[1 << k..].iter().enumerate().map(|(j, key)| vole::leaf_commit(key, len, &iv, i as u32, j as u32)).unzip();
         cs.iter().for_each(|x| {
             hc.absorb(x);
         });
         let (u, v) = vole::small_vole_prover(&sds, len, &iv, i as u32, shape.lhat, k);
+        for sd in &mut sds {
+            sd.zeroize();
+        }
         heaps.push(heap);
         coms.push(cs);
         us.push(u);
@@ -483,6 +564,9 @@ pub fn commit_unchecked<'a>(inst: Instance<'a>, params: &Params, w: Vec<bool>, s
     }
     let u0 = us[0].clone();
     let corrections = us[1..].iter().map(|u| u.iter().zip(&u0).map(|(a, b)| a ^ b).collect()).collect();
+    for u in &mut us {
+        u.zeroize();
+    }
     let tags = vole::transpose(&cols.iter().map(Vec::as_slice).collect::<Vec<_>>(), shape.lhat);
     let msg1 = Msg1 { iv, h_com: hc.digest(), corrections };
     Ok((msg1, ProverState { inst, shape, params: params.clone(), w, heaps, coms, u0, cols, tags, masking }))
@@ -891,7 +975,12 @@ pub struct LinkedProver<'a> {
 }
 
 /// Start a linked proof: commit and send `Msg2`. The wires `w` must satisfy the instance.
+///
+/// Uses [`Params::check_linked`] with a 400-bit oracle bound for the link round (`chall_link`);
+/// callers whose link predicate has a larger per-round error (such as a MAC over a smaller field)
+/// must additionally call [`Params::check_linked`] with their link's exact RBR bits.
 pub fn commit_linked<'a>(inst: Instance<'a>, params: &Params, w: Vec<bool>, seed: [u8; 32]) -> Result<LinkedProver<'a>, VoleError> {
+    params.check_linked(8 * DIGEST_BYTES)?;
     let (msg1, st) = commit(inst, params, w, seed, Masking::Full)?;
     let c1 = chall1(&st.shape, &msg1);
     let msg2 = st.respond1(&c1);
@@ -966,6 +1055,7 @@ pub fn link_challenge(inst: &Instance<'_>, params: &Params, proof: &Proof, ext: 
 /// Verify a linked proof against `ext` and the late claims the caller computed from
 /// [`link_challenge`]: a caller that takes the late claims from the prover instead has no link.
 pub fn verify_linked(inst: &Instance<'_>, params: &Params, proof: &Proof, ext: &[u8], late: &[(Lin, bool)]) -> Result<(), VoleError> {
+    params.check_linked(8 * DIGEST_BYTES)?;
     let shape = Shape::new(inst, params)?;
     let c1 = chall1(&shape, &proof.msg1);
     let cl = chall_link(&c1, &proof.msg2, ext);
@@ -1070,4 +1160,29 @@ pub fn simulate(
     let a_tilde = field::from_words(&uniform(b"a_tilde", FIELD_BITS));
     let msg3 = Msg3 { a_tilde, b_tilde: s + q_star + a_tilde * delta };
     Ok((msg1, msg2, msg3, openings))
+}
+
+#[cfg(test)]
+mod state_tests {
+    use super::*;
+    use panzk_xorand::Circuit;
+
+    #[test]
+    fn prover_state_zeroizes_all_secrets() {
+        let c = Circuit::parse("xorand inputs 2 rows 1 outputs 1\n2 | 0 0 | 0 1 | 0\n0 2").unwrap();
+        let w = c.eval(&[true, true]);
+        let inst = Instance { circuit: &c, fixed: vec![], claims: vec![] };
+        let (_, mut st) = commit(inst, &Params::faest_128f(), w, [0xA5; 32], Masking::Full).unwrap();
+        assert!(st.w.iter().any(|&b| b));
+        assert!(st.u0.iter().any(|&x| x != 0));
+        assert!(st.heaps.iter().flatten().any(|s| s.iter().any(|&b| b != 0)));
+        assert!(st.cols.iter().flatten().any(|&x| x != 0));
+        assert!(st.tags.iter().any(|g| *g != Gf::ZERO));
+        st.zeroize_secrets();
+        assert!(st.w.iter().all(|&b| !b));
+        assert!(st.u0.iter().all(|&x| x == 0));
+        assert!(st.heaps.iter().flatten().all(|s| s.iter().all(|&b| b == 0)));
+        assert!(st.cols.iter().flatten().all(|&x| x == 0));
+        assert!(st.tags.iter().all(|g| *g == Gf::ZERO));
+    }
 }
