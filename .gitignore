@@ -49,3 +49,6 @@ __pycache__/
 *.swp
 *.swo
 *~
+
+evm/out/
+evm/cache/
