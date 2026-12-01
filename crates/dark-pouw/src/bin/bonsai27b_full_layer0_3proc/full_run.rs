@@ -472,14 +472,17 @@ fn clog2(v: f64) -> i32 {
 pub fn norm_site(ss: f64, gmax: f64, newton: usize) -> (super::layer::RsqrtSite, NormSite) {
     let lw = clog2(2.0 * ss).max(2) as u32;
     let hx = (lw + 1) / 2;
-    let fx = 24u32.min(25 - hx.min(25));
-    let pre = 24 - fx;
     // |x y g| <= gmax sqrt(D) (|x_i| y <= 1): its bits above 2^(fx + fy + FNW), kept within trunc_rns's 2^58
     let gbits = (clog2(gmax * (super::model::D as f64).sqrt()).max(0) + 1) as u32;
-    // fy <= 27 keeps the Newton square of y (at 2^(2 fy + 2 y_int)) within 2^58
-    let fy = (19 + lw / 2).min(27).min(58 - super::layer::FNW - gbits - fx);
+    // fy <= 27 keeps the Newton square of y (at 2^(2 fy + 2 y_int)) within 2^58, fy >= 20 its shifts positive
+    let fy = (19 + lw / 2).clamp(20, 27);
+    // the input gives up precision when the output budget is short: x y g at 2^(fx + fy + FNW) below 2^58
+    let fx = 24u32.min(25 - hx.min(25)).min((58 - super::layer::FNW - fy).saturating_sub(gbits));
+    assert!(fx >= 8, "norm site: sum of squares {ss} with norm weights up to {gmax} leaves {fx} input fraction bits");
+    let pre = 24 - fx;
     let y_int = (3i32 - lw as i32 / 2 + 1).max(1) as u32;
-    let rs = super::layer::RsqrtSite::new((1u64 << lw) as f64, 2 * fx, lw + 2 * fx + 1, fy, y_int, newton, 30);
+    // the Newton steps read w at 2^fwn, at most its own scale 2^(2 fx)
+    let rs = super::layer::RsqrtSite::new((1u64 << lw) as f64, 2 * fx, lw + 2 * fx + 1, fy, y_int, newton, (2 * fx).min(30));
     let site = NormSite { pre, vb_x: fx + hx + 1, vb_out: fx + fy + super::layer::FNW + gbits };
     (rs, site)
 }
