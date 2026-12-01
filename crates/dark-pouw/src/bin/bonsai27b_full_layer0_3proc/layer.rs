@@ -316,6 +316,7 @@ fn sto(p: &mut Party, spec: &SplineSpec, x: &Au, out_frac: u32, out_int_bits: u3
 
 /// Wide-range `rsqrt` site: spline initial guess `rsqrt(max(w, W/64))` on `[-W/64, W - W/64)`, then Newton
 /// steps `y <- y (3 - w y^2) / 2`, which increase monotonically towards `w^-1/2` from below.
+#[derive(Clone)]
 pub struct RsqrtSite {
     pub table: VecSplineTable,
     pub fw: u32,
