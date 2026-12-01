@@ -123,7 +123,7 @@ fn attn_calib(lc: &super::model_full::LayerCalib) -> super::attn_rns::AttnCalib 
 }
 
 /// Custodian side of `--full-model`; `calib`: the per-layer calibration (`model_full::Calib` JSON).
-pub fn full_custodian(mut p: Party, dir: &Path, nlayers: usize, calib: Option<&Path>) -> Result<(), String> {
+pub fn full_custodian(mut p: Party, dir: &Path, nlayers: usize, calib: Option<&Path>, layer_arg: Option<usize>) -> Result<(), String> {
     let t_load = Instant::now();
     let cal = match calib {
         Some(f) => Some(super::model_full::Calib::from_json(&std::fs::read_to_string(f).map_err(|e| format!("calibration {}: {e}", f.display()))?)?),
@@ -136,7 +136,15 @@ pub fn full_custodian(mut p: Party, dir: &Path, nlayers: usize, calib: Option<&P
     let (model, attn) = load_model(dir, nlayers, cal.as_ref(), &mut attn_loader)?;
     let load_ms = t_load.elapsed().as_secs_f64() * 1e3;
     let tabs = CmpTables::new();
-    let mut st = ModelState { gdn: Vec::new(), attn, tokens: 0 };
+    let tamper_layer = match (layer_arg, p.tamper.take()) {
+        (Some(l), Some(c)) => Some((l, c)),
+        (None, c) => {
+            p.tamper = c;
+            None
+        }
+        (Some(_), None) => return Err("--tamper-layer without --tamper".into()),
+    };
+    let mut st = ModelState { gdn: Vec::new(), attn, tokens: 0, tamper_layer };
     p.net.client.send(b"READY").map_err(|e| e.to_string())?;
     let mut steps = Vec::new();
     for k in 0u64.. {
@@ -228,7 +236,7 @@ pub struct GenRun {
 
 /// Spawn three custodians with `--full-model`, run a prefill of `prompt` (its embedding rows) and `n_new - 1` decode
 /// steps, and collect the tokens. `tamper`: `(class, custodian)` (`3`: all); `weaken`: checks off at every custodian.
-pub fn generate(dir: &Path, threads: usize, nlayers: usize, calib: Option<&Path>, prompt: &[u32], n_new: usize, tamper: Option<(&str, usize)>, weaken: Option<&str>) -> Result<GenRun, String> {
+pub fn generate(dir: &Path, threads: usize, nlayers: usize, calib: Option<&Path>, prompt: &[u32], n_new: usize, tamper: Option<(&str, usize, Option<usize>)>, weaken: Option<&str>) -> Result<GenRun, String> {
     use std::os::unix::net::UnixListener;
     use std::process::Command;
     let rd = std::env::temp_dir().join(format!("b3pfull-{}-{}", std::process::id(), super::urandom32()[..6].iter().map(|b| format!("{b:02x}")).collect::<String>()));
@@ -240,9 +248,12 @@ pub fn generate(dir: &Path, threads: usize, nlayers: usize, calib: Option<&Path>
     for i in 0..3 {
         let mut c = Command::new(&exe);
         c.args(["--custodian", &i.to_string(), "--dir"]).arg(&rd).args(["--mode", "a", "--full-model", "--threads", &threads.to_string(), "--layers", &nlayers.to_string()]);
-        if let Some((class, who)) = tamper {
+        if let Some((class, who, layer)) = tamper {
             if who == i || who == 3 {
                 c.args(["--tamper", class]);
+                if let Some(l) = layer {
+                    c.args(["--tamper-layer", &l.to_string()]);
+                }
             }
         }
         if let Some(f) = calib {
@@ -330,7 +341,8 @@ pub fn full_client(args: &[String]) -> Result<(), String> {
         None => (None, super::arg(args, "--weaken")),
         Some(d) => {
             let f: Vec<&str> = d.split(':').collect();
-            (Some((f[0], f.get(1).and_then(|w| w.parse().ok()).ok_or("--deviate CLASS:WHO[:WEAKEN]")?)), f.get(2).map(|w| w.to_string()))
+            let layer = super::arg(args, "--tamper-layer").map(|s| s.parse::<usize>().map_err(|_| "bad --tamper-layer")).transpose()?;
+            (Some((f[0], f.get(1).and_then(|w| w.parse().ok()).ok_or("--deviate CLASS:WHO[:WEAKEN]")?, layer)), f.get(2).map(|w| w.to_string()))
         }
     };
     println!("full model: {nlayers} layers, prompt {tp} tokens, {n_new} new, {threads} threads");

@@ -58,6 +58,8 @@ pub struct ModelState {
     pub gdn: Vec<GdnPast<Zm>>,
     pub attn: Vec<Box<dyn AttnMixer>>,
     pub tokens: usize,
+    /// `(layer, class)`: arm the deviation `class` (the custodian's `--tamper`) inside `layer` only.
+    pub tamper_layer: Option<(usize, String)>,
 }
 
 /// Peer bytes (sent, all stages) and rounds of this custodian so far.
@@ -82,11 +84,20 @@ pub fn step(p: &mut Party, m: &ModelR, st: &mut ModelState, tabs: &CmpTables, x0
     }
     let mut x = x0.clone();
     for (i, l) in m.layers.iter().enumerate() {
+        // Deviation suite: the deviation class is armed inside its target layer only (mixer and MLP).
+        if let Some((li, class)) = &st.tamper_layer {
+            if *li == i {
+                p.tamper = Some(class.clone());
+            }
+        }
         let h1 = match l {
             LayerR::Gdn { plan, pr } => gdn_mixer_r::<Zm>(p, plan, pr, &x, &mut st.gdn[i], false),
             LayerR::Attn { slot, .. } => st.attn[*slot].mix(p, &x),
         };
         x = mlp_r::<Zm>(p, l.mlp(), &h1, t, false);
+        if st.tamper_layer.as_ref().is_some_and(|(li, _)| *li == i) {
+            p.tamper = None;
+        }
     }
     st.tokens += t;
     // ---- final norm, LM head and the greedy token, on the last position only ----
