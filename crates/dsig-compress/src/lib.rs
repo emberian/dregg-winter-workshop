@@ -29,5 +29,11 @@ pub mod leanxmss;
 pub mod wrap;
 
 pub use batch::{BatchError, BatchProof, BinClaim, prove_batch, verify_batch};
-pub use bridge::{BridgeClaim, BridgeError, BridgeProof, prove_bridge, verify_bridge};
-pub use wrap::{WrapError, WrapParams, WrappedBytes, WrappedProof, prove_wrapped, verify_wrapped};
+pub use bridge::{
+    BridgeClaim, BridgeError, BridgeProof, prove_bridge, prove_bridge_with_masks,
+    sample_bridge_masks, verify_bridge,
+};
+pub use wrap::{
+    WrapError, WrapParams, WrappedBytes, WrappedProof, prove_wrapped, prove_wrapped_with_rng,
+    verify_wrapped,
+};

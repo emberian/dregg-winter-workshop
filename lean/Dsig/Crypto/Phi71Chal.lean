@@ -207,4 +207,192 @@ theorem nodup_map_of_inj_on {α β : Type} (f : α → β) : ∀ (l : List α), 
 theorem chalSet_nodup (w : Nat) : (chalSet w).Nodup :=
   nodup_map_of_inj_on chalR _ (chal_nodup 70 w) fun u hu v hv h => chalR_inj u v hu hv h
 
+/-! ## Split challenge set `C_{t1, t2}` (`t1` entries in `{±1}`, `t2` entries in `{±2}`)
+
+Matches `ring71::sample_chal71_28_9` (`t1 = 28`, `t2 = 9`):
+`|C_{28, 9}| = C(70, 28) * C(42, 9) * 2^37 = 2^130.327`, exact `||c||_1 = 46`, `||c||_2^2 = 64`. -/
+
+/-- Coefficient vectors of length `n` with exactly `t1` entries in `{1, -1}`, `t2` entries in
+`{2, -2}`, and the rest `0`. -/
+def chalSplit : Nat → Nat → Nat → List (List Int)
+  | 0, 0, 0 => [[]]
+  | 0, _, _ => []
+  | n + 1, t1, t2 =>
+      (chalSplit n t1 t2).map (0 :: ·) ++
+      (match t1 with
+        | 0 => []
+        | t1' + 1 => ([1, -1] : List Int).flatMap fun v => (chalSplit n t1' t2).map (v :: ·)) ++
+      (match t2 with
+        | 0 => []
+        | t2' + 1 => ([2, -2] : List Int).flatMap fun v => (chalSplit n t1 t2').map (v :: ·))
+
+/-- Closed-form cardinality `C(n, t1) * C(n - t1, t2) * 2^(t1 + t2)`. -/
+def chalSplitCount (n t1 t2 : Nat) : Nat :=
+  binom n t1 * binom (n - t1) t2 * 2 ^ (t1 + t2)
+
+private theorem binom_zero_of_lt : ∀ n k, n < k → binom n k = 0
+  | 0, _ + 1, _ => rfl
+  | 0, 0, h => absurd h (by omega)
+  | n + 1, 0, h => absurd h (by omega)
+  | n + 1, k + 1, h => by
+      simp [binom, binom_zero_of_lt n k (by omega), binom_zero_of_lt n (k + 1) (by omega)]
+
+/-- Multinomial Pascal identity:
+`C(n+1, t1+1) C(n-t1, t2+1) = C(n, t1+1) C(n-t1-1, t2+1) + C(n, t1) C(n-t1, t2+1) + C(n, t1+1) C(n-t1-1, t2)`. -/
+theorem binom_multinom_step (n t1 t2 : Nat) :
+    binom (n + 1) (t1 + 1) * binom (n - t1) (t2 + 1)
+      = binom n (t1 + 1) * binom (n - (t1 + 1)) (t2 + 1)
+        + binom n t1 * binom (n - t1) (t2 + 1)
+        + binom n (t1 + 1) * binom (n - (t1 + 1)) t2 := by
+  by_cases h1 : t1 + 1 ≤ n
+  · have hsub : n - t1 = (n - (t1 + 1)) + 1 := by omega
+    rw [binom, Nat.add_mul]
+    conv => lhs; rhs; rw [hsub, binom, Nat.mul_add]
+    omega
+  · have hlt : n < t1 + 1 := by omega
+    have hz : binom n (t1 + 1) = 0 := binom_zero_of_lt n (t1 + 1) hlt
+    simp [binom, hz]
+
+theorem chalSplit_length : ∀ n t1 t2, (chalSplit n t1 t2).length = chalSplitCount n t1 t2
+  | 0, 0, 0 => rfl
+  | 0, t1 + 1, t2 => by simp [chalSplit, chalSplitCount, binom]
+  | 0, 0, t2 + 1 => by simp [chalSplit, chalSplitCount, binom]
+  | n + 1, 0, 0 => by simp [chalSplit, chalSplitCount, chalSplit_length n 0 0, binom]
+  | n + 1, t1 + 1, 0 => by
+      rw [chalSplit, List.length_append, List.length_append, List.length_map, List.length_nil,
+        List.length_flatMap, chalSplit_length n (t1 + 1) 0]
+      simp only [List.map_cons, List.map_nil, List.length_map, chalSplit_length n t1 0,
+        List.sum_cons, List.sum_nil, Nat.add_zero, chalSplitCount, binom, Nat.mul_one]
+      rw [Nat.pow_succ, Nat.add_mul]
+      have h2 : binom n t1 * 2 ^ t1 + binom n t1 * 2 ^ t1 = binom n t1 * (2 ^ t1 * 2) := by
+        rw [Nat.mul_two (2 ^ t1), Nat.mul_add]
+      omega
+  | n + 1, 0, t2 + 1 => by
+      rw [chalSplit, List.length_append, List.length_append, List.length_map, List.length_nil,
+        List.length_flatMap, chalSplit_length n 0 (t2 + 1)]
+      simp only [List.map_cons, List.map_nil, List.length_map, chalSplit_length n 0 t2,
+        List.sum_cons, List.sum_nil, Nat.add_zero, chalSplitCount, Nat.sub_zero, Nat.zero_add,
+        binom, Nat.one_mul]
+      rw [Nat.pow_succ, Nat.add_mul]
+      have h2 : binom n t2 * 2 ^ t2 + binom n t2 * 2 ^ t2 = binom n t2 * (2 ^ t2 * 2) := by
+        rw [Nat.mul_two (2 ^ t2), Nat.mul_add]
+      omega
+  | n + 1, t1 + 1, t2 + 1 => by
+      rw [chalSplit, List.length_append, List.length_append, List.length_map,
+        List.length_flatMap, List.length_flatMap, chalSplit_length n (t1 + 1) (t2 + 1)]
+      simp only [List.map_cons, List.map_nil, List.length_map,
+        chalSplit_length n t1 (t2 + 1), chalSplit_length n (t1 + 1) t2,
+        List.sum_cons, List.sum_nil, Nat.add_zero, chalSplitCount]
+      have hs1 : n + 1 - (t1 + 1) = n - t1 := by omega
+      have hstep := binom_multinom_step n t1 t2
+      have hpow : 2 ^ (t1 + 1 + (t2 + 1)) = 2 * 2 ^ (t1 + (t2 + 1)) := by
+        rw [show t1 + 1 + (t2 + 1) = (t1 + (t2 + 1)) + 1 by omega, Nat.pow_succ, Nat.mul_comm]
+      have hpow2 : 2 ^ (t1 + 1 + t2) = 2 ^ (t1 + (t2 + 1)) := by
+        congr 1; omega
+      have e1 : ∀ A B, A * (2 * B) = A * B + A * B := fun A B => by
+        rw [Nat.two_mul, Nat.mul_add]
+      rw [hs1, hstep, Nat.add_mul, Nat.add_mul, hpow, hpow2,
+        e1 (binom n t1 * binom (n - t1) (t2 + 1)),
+        e1 (binom n (t1 + 1) * binom (n - (t1 + 1)) t2)]
+
+theorem chalSplit_mem_bounded : ∀ n t1 t2 (v : List Int), v ∈ chalSplit n t1 t2 →
+    v.length = n ∧ ∀ x ∈ v, -2 ≤ x ∧ x ≤ 2
+  | 0, 0, 0, v, h => by simp [chalSplit] at h; subst h; simp
+  | 0, _ + 1, _, v, h => by simp [chalSplit] at h
+  | 0, 0, _ + 1, v, h => by simp [chalSplit] at h
+  | n + 1, t1, t2, v, h => by
+      simp only [chalSplit, List.mem_append] at h
+      rcases h with (h0 | h1) | h2
+      · obtain ⟨u, hu, rfl⟩ := List.mem_map.mp h0
+        obtain ⟨hl, hb⟩ := chalSplit_mem_bounded n t1 t2 u hu
+        refine ⟨by simp [hl], fun x hx => ?_⟩
+        simp only [List.mem_cons] at hx
+        rcases hx with rfl | hx
+        · omega
+        · exact hb x hx
+      · cases t1 with
+        | zero => simp at h1
+        | succ t1' =>
+            simp only [List.mem_flatMap, List.mem_map] at h1
+            obtain ⟨c, hc, u, hu, rfl⟩ := h1
+            obtain ⟨hl, hb⟩ := chalSplit_mem_bounded n t1' t2 u hu
+            refine ⟨by simp [hl], fun x hx => ?_⟩
+            simp only [List.mem_cons] at hx
+            rcases hx with rfl | hx
+            · simp at hc; omega
+            · exact hb x hx
+      · cases t2 with
+        | zero => simp at h2
+        | succ t2' =>
+            simp only [List.mem_flatMap, List.mem_map] at h2
+            obtain ⟨c, hc, u, hu, rfl⟩ := h2
+            obtain ⟨hl, hb⟩ := chalSplit_mem_bounded n t1 t2' u hu
+            refine ⟨by simp [hl], fun x hx => ?_⟩
+            simp only [List.mem_cons] at hx
+            rcases hx with rfl | hx
+            · simp at hc; omega
+            · exact hb x hx
+
+theorem chalSplit_nodup : ∀ n t1 t2, (chalSplit n t1 t2).Nodup
+  | 0, 0, 0 => by simp [chalSplit]
+  | 0, _ + 1, _ => by simp [chalSplit]
+  | 0, 0, _ + 1 => by simp [chalSplit]
+  | n + 1, t1, t2 => by
+      rw [chalSplit.eq_def]
+      simp only [List.nodup_append]
+      refine ⟨⟨nodup_map_cons 0 _ (chalSplit_nodup n t1 t2), ?_, ?_⟩, ?_, ?_⟩
+      · cases t1 with
+        | zero => exact List.nodup_nil
+        | succ t1' => exact nodup_cons_maps _ (by decide) _ (chalSplit_nodup n t1' t2)
+      · intro x hx y hy hxy
+        obtain ⟨_, _, rfl⟩ := List.mem_map.mp hx
+        cases t1 with
+        | zero => simp at hy
+        | succ t1' =>
+            simp only [List.mem_flatMap, List.mem_map] at hy
+            obtain ⟨c, hc, _, _, rfl⟩ := hy
+            have := (List.cons.inj hxy).1; subst this; simp at hc
+      · cases t2 with
+        | zero => exact List.nodup_nil
+        | succ t2' => exact nodup_cons_maps _ (by decide) _ (chalSplit_nodup n t1 t2')
+      · intro x hx y hy hxy
+        cases t2 with
+        | zero => simp at hy
+        | succ t2' =>
+            simp only [List.mem_flatMap, List.mem_map] at hy
+            obtain ⟨c2, hc2, _, _, rfl⟩ := hy
+            rcases List.mem_append.mp hx with hx0 | hx1
+            · obtain ⟨_, _, rfl⟩ := List.mem_map.mp hx0
+              have := (List.cons.inj hxy).1; subst this; simp at hc2
+            · cases t1 with
+              | zero => simp at hx1
+              | succ t1' =>
+                  simp only [List.mem_flatMap, List.mem_map] at hx1
+                  obtain ⟨c1, hc1, _, _, rfl⟩ := hx1
+                  have := (List.cons.inj hxy).1; subst this; simp at hc1 hc2; omega
+
+theorem chalR_split_inj {t1 t2 : Nat} (u v : List Int) (hu : u ∈ chalSplit 70 t1 t2)
+    (hv : v ∈ chalSplit 70 t1 t2) (h : chalR u = chalR v) : u = v := by
+  obtain ⟨hul, hub⟩ := chalSplit_mem_bounded 70 t1 t2 u hu
+  obtain ⟨hvl, hvb⟩ := chalSplit_mem_bounded 70 t1 t2 v hv
+  have h' := congrArg Subtype.val h
+  simp only [chalR] at h'
+  rw [List.take_append_of_le_length (by simp [hul]), List.take_append_of_le_length (by simp [hvl]),
+    List.take_of_length_le (by simp [hul]), List.take_of_length_le (by simp [hvl])] at h'
+  apply List.ext_getElem (by rw [hul, hvl])
+  intro i hi1 hi2
+  have := congrArg (fun l => l[i]?) h'
+  simp only [List.getElem?_map, List.getElem?_eq_getElem hi1, List.getElem?_eq_getElem hi2,
+    Option.map_some, Option.some.injEq] at this
+  exact smallFp_inj _ _ (hub _ (List.getElem_mem hi1)) (hvb _ (List.getElem_mem hi2)) this
+
+/-- The split challenge set `C_{t1, t2}` as elements of `Fp61[X] / Phi_71`. -/
+def chalSplitSet (t1 t2 : Nat) : List (K m71) := (chalSplit 70 t1 t2).map chalR
+
+theorem chalSplitSet_length (t1 t2 : Nat) : (chalSplitSet t1 t2).length = chalSplitCount 70 t1 t2 := by
+  rw [chalSplitSet, List.length_map, chalSplit_length]
+
+theorem chalSplitSet_nodup (t1 t2 : Nat) : (chalSplitSet t1 t2).Nodup :=
+  nodup_map_of_inj_on chalR _ (chalSplit_nodup 70 t1 t2) fun u hu v hv h => chalR_split_inj u v hu hv h
+
 end Dsig.BinField

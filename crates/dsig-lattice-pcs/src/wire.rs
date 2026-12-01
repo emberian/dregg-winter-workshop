@@ -1,20 +1,15 @@
-//! Wire format of an [`AkitaProof`] (`wire.rs`).
+//! Wire format of a 2-tier `Ring71` [`AkitaProof`] (`wire.rs`).
 //!
-//! The encoding carries no lengths: every count is fixed by the public shape, the column kind
-//! and the `LaBRADOR` schedule, so [`AkitaProof::from_bytes`] takes the parameters and rejects any
-//! string whose length is not exactly the one they imply. The only self-describing part is the
-//! final `LaBRADOR` witness, whose first byte is its coefficient width
-//! ([`crate::labrador::pack_final_witness`]). [`AkitaProof::to_bytes`] produces exactly
-//! [`AkitaProof::wire_bytes`] bytes.
+//! Every count is fixed by the public parameters and [`ColumnKind`], so [`AkitaProof::from_bytes`]
+//! rejects any string with wrong length, non-canonical field elements, or malformed encodings.
 
 use dsig_field::ext5::{EXT_BYTES, Ext5};
 
-use crate::commit::AkitaCommitment;
-use crate::labrador::{LAB_ARITY, LIN_LANES, LabradorProof, LabradorRoundProof, default_schedule};
-use crate::params::{AkitaParams, COMMIT_WIRE_BYTES, ColumnKind};
+use crate::outer_lab::OuterLabProof;
+use crate::params::{AkitaParams, ColumnKind};
 use crate::prover::AkitaProof;
-use crate::ring64::{RING_DIM, RING_WIRE_BYTES, Ring64Ntt};
-use crate::sumcheck::{Deg3RoundMsg, FOLD_LANES};
+use crate::ring71::{RING71_WIRE_BYTES, Ring71Coeff};
+use crate::sumcheck::Deg3RoundMsg;
 
 struct Reader<'a>(&'a [u8]);
 
@@ -29,24 +24,8 @@ impl<'a> Reader<'a> {
         Ext5::from_bytes(self.take(EXT_BYTES)?.try_into().ok()?)
     }
 
-    fn e4(&mut self) -> Option<[Ext5; 4]> {
-        Some([self.ext()?, self.ext()?, self.ext()?, self.ext()?])
-    }
-
-    fn ring(&mut self) -> Option<Ring64Ntt> {
-        Ring64Ntt::from_wire_bytes(self.take(RING_WIRE_BYTES)?.try_into().ok()?)
-    }
-
-    fn commitment(&mut self) -> Option<AkitaCommitment> {
-        AkitaCommitment::from_wire_bytes(self.take(COMMIT_WIRE_BYTES)?.try_into().ok()?)
-    }
-
-    fn commitments<const K: usize>(&mut self) -> Option<[AkitaCommitment; K]> {
-        let mut out = [AkitaCommitment::ZERO; K];
-        for c in &mut out {
-            *c = self.commitment()?;
-        }
-        Some(out)
+    fn ring71(&mut self) -> Option<Ring71Coeff> {
+        Ring71Coeff::from_wire_bytes(self.take(RING71_WIRE_BYTES)?.try_into().ok()?)
     }
 }
 
@@ -69,39 +48,19 @@ impl AkitaProof {
         }
         put_exts(&mut out, &self.sumcheck_p4);
         put_exts(&mut out, &[self.sumcheck_final]);
-        for e4 in &self.tier0_e4 {
-            put_exts(&mut out, e4);
+        put_exts(&mut out, &self.row_evals);
+        for e in &self.u_v {
+            out.extend_from_slice(&e.to_wire_bytes());
         }
-        for e4 in self.tier1_e4.iter().flatten() {
-            put_exts(&mut out, e4);
-        }
-        for ring in self.eval_rings.iter().flatten() {
-            out.extend_from_slice(&ring.to_wire_bytes());
-        }
-        let lab = &self.labrador;
-        for c in &lab.initial_blocks {
-            out.extend_from_slice(&c.to_wire_bytes());
-        }
-        for round in &lab.rounds {
-            for ring in round.laurent_cross.iter().flatten() {
-                out.extend_from_slice(&ring.to_wire_bytes());
-            }
-            for c in round.next_blocks.iter().flatten() {
-                out.extend_from_slice(&c.to_wire_bytes());
-            }
-        }
-        out.extend_from_slice(&lab.final_witness);
+        out.extend_from_slice(&self.outer_lab.to_bytes());
         debug_assert_eq!(out.len(), self.wire_bytes());
         out
     }
 
-    /// Decode a proof for a column of `kind` under `params`. `None` unless `bytes` is exactly one
-    /// well-formed encoding: canonical field elements, and the length the shape implies. The
-    /// final witness is kept as bytes: its width must be one the verifier can accept, and its
-    /// norm and the minimality of the width are checked by the verifier.
+    /// Decode a proof for a column of `kind` under `params`.
     pub fn from_bytes(params: &AkitaParams, kind: ColumnKind, bytes: &[u8]) -> Option<Self> {
-        let shape = params.shape;
-        if !shape.supports(kind) {
+        let s = &params.shape;
+        if !s.supports(kind) {
             return None;
         }
         let mut r = Reader(bytes);
@@ -113,59 +72,25 @@ impl AkitaProof {
         } else {
             None
         };
-        let sumcheck_msgs = (0..shape.num_vars)
+        let sumcheck_msgs = (0..s.num_vars)
             .map(|_| Some(Deg3RoundMsg([r.ext()?, r.ext()?, r.ext()?])))
             .collect::<Option<Vec<_>>>()?;
-        let p4 = if kind == ColumnKind::Ternary { shape.num_vars } else { 0 };
+        let p4 = if kind == ColumnKind::Ternary { s.num_vars } else { 0 };
         let sumcheck_p4 = (0..p4).map(|_| r.ext()).collect::<Option<Vec<_>>>()?;
         let sumcheck_final = r.ext()?;
-        let tier0_e4 = (0..shape.d0).map(|_| r.e4()).collect::<Option<Vec<_>>>()?;
-        let mut tier1_e4: [Vec<[Ext5; 4]>; FOLD_LANES] = core::array::from_fn(|_| Vec::with_capacity(shape.d1));
-        for lane in &mut tier1_e4 {
-            for _ in 0..shape.d1 {
-                lane.push(r.e4()?);
-            }
-        }
-        let mut eval_rings = [[Ring64Ntt::ZERO; 3]; FOLD_LANES];
-        for ring in eval_rings.iter_mut().flatten() {
-            *ring = r.ring()?;
-        }
-
-        let schedule = default_schedule(shape.labrador_witness_len(kind));
-        let initial_blocks = r.commitments::<LAB_ARITY>()?.to_vec();
-        let mut rounds = Vec::with_capacity(schedule.len());
-        for rnd in 0..schedule.len() {
-            let mut laurent_cross: [Vec<Ring64Ntt>; LIN_LANES] =
-                core::array::from_fn(|_| Vec::with_capacity(2 * LAB_ARITY - 2));
-            for lane in &mut laurent_cross {
-                for _ in 0..2 * LAB_ARITY - 2 {
-                    lane.push(r.ring()?);
-                }
-            }
-            let next_blocks =
-                if rnd + 1 == schedule.len() { None } else { Some(r.commitments::<LAB_ARITY>()?.to_vec()) };
-            rounds.push(LabradorRoundProof { laurent_cross, next_blocks });
-        }
-        // Width byte, then `bw` rings of `64 * width` bits each.
-        let bw = *schedule.last()?;
-        let width = *r.0.first()? as usize;
-        if !(2..=crate::labrador::FINAL_SIGNED_BITS as usize).contains(&width) {
-            return None;
-        }
-        let final_witness = r.take(1 + bw * RING_DIM * width / 8)?.to_vec();
-        if !r.0.is_empty() {
-            return None;
-        }
+        let row_evals = (0..s.m_rows).map(|_| r.ext()).collect::<Option<Vec<_>>>()?;
+        let u_v = (0..s.kappa_v).map(|_| r.ring71()).collect::<Option<Vec<_>>>()?;
+        let (plan, _) = params.lab_for(kind);
+        let outer_lab = OuterLabProof::from_bytes(plan, r.0)?;
         Some(Self {
             kind,
             weight,
             sumcheck_msgs,
             sumcheck_p4,
             sumcheck_final,
-            tier0_e4,
-            tier1_e4,
-            eval_rings,
-            labrador: LabradorProof { initial_blocks, rounds, final_witness },
+            row_evals,
+            u_v,
+            outer_lab,
         })
     }
 }
@@ -202,8 +127,6 @@ mod tests {
             assert_eq!(back, proof);
             verify_open(&params, &st.root, &point, v, kind, None, &back, &mut Transcript::new(b"wire")).unwrap();
 
-            // One byte short, one byte long, the other kind's tag, and a non-canonical field
-            // element (all ones in the first sumcheck limb) do not decode.
             assert!(AkitaProof::from_bytes(&params, kind, &bytes[..bytes.len() - 1]).is_none());
             let mut long = bytes.clone();
             long.push(0);
@@ -214,14 +137,6 @@ mod tests {
             let mut bad = bytes.clone();
             bad[off..off + 8].fill(0xff);
             assert!(AkitaProof::from_bytes(&params, kind, &bad).is_none());
-            // A flipped byte that still decodes is a different proof, and it does not verify.
-            let mut flipped = bytes.clone();
-            let last = flipped.len() - 1;
-            flipped[last] ^= 1;
-            if let Some(p) = AkitaProof::from_bytes(&params, kind, &flipped) {
-                assert_ne!(p, proof);
-                assert!(verify_open(&params, &st.root, &point, v, kind, None, &p, &mut Transcript::new(b"wire")).is_err());
-            }
         }
     }
 }

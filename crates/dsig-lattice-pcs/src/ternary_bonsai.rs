@@ -29,10 +29,10 @@ use dsig_field::par;
 use dsig_field::poly::{eq_table, mle_eval_base};
 use dsig_field::transcript::Transcript;
 
-use crate::commit::{AkitaCommitment, AkitaProverState, finish_upper_tiers};
-use crate::params::{AkitaParams, ColumnKind, SIS_RANK};
+use crate::commit::{AkitaCommitment, AkitaProverState, finish_root};
+use crate::params::{AkitaParams, ColumnKind, LEAF_SCALARS_PER_RING};
 use crate::prover::{AkitaProof, prove_open};
-use crate::ring64::{RING_DIM, Ring64Coeff, Ring64Ntt, fp_from_signed};
+use crate::ring71::{DEG71, IDX71, Ring71Coeff, fp_from_signed, reduce_cyclic};
 use crate::verifier::{AkitaVerifyError, verify_open};
 
 /// Exact byte size of one `PTQ1_0` 128-trit block (`26` base-3 packed bytes + `2` FP16 scale bytes = `1.75 bpw`).
@@ -64,10 +64,10 @@ impl PackedTernaryTile {
     pub fn from_trits_padded(rows: usize, cols: usize, trits: &[i8], num_vars: usize) -> Option<Self> {
         let total = rows.checked_mul(cols)?;
         let padded_scalars = 1usize << num_vars;
-        if trits.len() != total || total > padded_scalars || !padded_scalars.is_multiple_of(RING_DIM) {
+        if trits.len() != total || total > padded_scalars || !padded_scalars.is_multiple_of(LEAF_SCALARS_PER_RING) {
             return None;
         }
-        let num_rings = padded_scalars / RING_DIM;
+        let num_rings = padded_scalars / LEAF_SCALARS_PER_RING;
         let mut pos_words = vec![0u64; num_rings];
         let mut neg_words = vec![0u64; num_rings];
         for (idx, &t) in trits.iter().enumerate() {
@@ -88,10 +88,10 @@ impl PackedTernaryTile {
     pub fn sample_bonsai_tile(rows: usize, cols: usize, num_vars: usize, seed: u64) -> Self {
         let active = rows * cols;
         let padded = 1usize << num_vars;
-        assert!(active <= padded && padded.is_multiple_of(RING_DIM));
-        let num_rings = padded / RING_DIM;
-        let full_active_rings = active / RING_DIM;
-        let rem_trits = active % RING_DIM;
+        assert!(active <= padded && padded.is_multiple_of(LEAF_SCALARS_PER_RING));
+        let num_rings = padded / LEAF_SCALARS_PER_RING;
+        let full_active_rings = active / LEAF_SCALARS_PER_RING;
+        let rem_trits = active % LEAF_SCALARS_PER_RING;
 
         let pairs: Vec<(u64, u64)> = par::map_range(num_rings, 4096, |w| {
             if w > full_active_rings || (w == full_active_rings && rem_trits == 0) {
@@ -190,17 +190,15 @@ pub fn akita_prover_state_bytes(st: &AkitaProverState) -> usize {
     let leaf_b: usize = st
         .leaf_limbs
         .iter()
-        .map(|v| v.len() * core::mem::size_of::<Ring64Coeff>())
+        .map(|v| v.len() * core::mem::size_of::<Ring71Coeff>())
         .sum();
-    let t1_b = st.tier1.len() * SIS_RANK * core::mem::size_of::<Ring64Ntt>();
-    let t1d_b: usize = st
-        .tier1_decomp
+    let t1_b: usize = st
+        .tier1
         .iter()
-        .map(|v| v.len() * core::mem::size_of::<Ring64Coeff>())
+        .map(|v| v.len() * core::mem::size_of::<Ring71Coeff>())
         .sum();
-    let t2_b = st.tier2.len() * SIS_RANK * core::mem::size_of::<Ring64Ntt>();
-    let t2d_b = st.tier2_decomp.len() * core::mem::size_of::<Ring64Coeff>();
-    evals_b + leaf_b + t1_b + t1d_b + t2_b + t2d_b
+    let gt_b = (st.g_t.len() + st.blinders.len() + st.g_m.len()) * core::mem::size_of::<Ring71Coeff>();
+    evals_b + leaf_b + t1_b + gt_b
 }
 
 /// Commit a packed `{-1, 0, +1}` ternary witness (`tile.num_rings_padded == params.shape.num_rings()`)
@@ -212,58 +210,71 @@ pub fn commit_ternary_packed(
 ) -> (AkitaProverState, TernaryCommitStats) {
     let shape = params.shape;
     assert_eq!(tile.num_rings_padded, shape.num_rings());
-    let num_slices = shape.d0 * shape.d1;
-    let d2 = shape.d2;
+    assert_eq!(shape.mask_counts, 0);
+    let m_rows = shape.m_rows;
+    let n_col = shape.n_col;
+    let kappa_1 = shape.kappa_1;
     let neg_one_fp = fp_from_signed(-1);
 
-    let slices: Vec<(Vec<Ring64Coeff>, [Ring64Ntt; SIS_RANK], usize, usize)> =
-        par::map_range(num_slices, 1, |s| {
-            // `+1` and `-1` columns go to separate nonnegative accumulators with branch-free
-            // modular adds (`a + b < 2p < 2^62`, one compare-select per slot); one subtraction
-            // per slot at the end.
-            let mut pos = [Ring64Ntt::ZERO; SIS_RANK];
-            let mut neg = [Ring64Ntt::ZERO; SIS_RANK];
-            let mut limbs = vec![Ring64Coeff::ZERO; d2];
-            let mut p_adds = 0usize;
-            let mut n_subs = 0usize;
-            for i2 in 0..d2 {
-                let w_idx = s * d2 + i2;
-                let mut pm = tile.pos_words[w_idx];
-                let mut nm = tile.neg_words[w_idx];
-                debug_assert_eq!(pm & nm, 0, "overlapping +1 and -1 bitmasks");
-                if pm == 0 && nm == 0 {
-                    continue;
-                }
-                let mut cf = [Fp::ZERO; RING_DIM];
-                while pm != 0 {
-                    let k = pm.trailing_zeros() as usize;
-                    pm &= pm - 1;
-                    cf[k] = Fp::ONE;
-                    for (a, c) in pos.iter_mut().zip(&params.a2_bit_add[i2][k]) {
-                        a.add_assign(c);
-                    }
-                    p_adds += 1;
-                }
-                while nm != 0 {
-                    let k = nm.trailing_zeros() as usize;
-                    nm &= nm - 1;
-                    cf[k] = neg_one_fp;
-                    for (a, c) in neg.iter_mut().zip(&params.a2_bit_add[i2][k]) {
-                        a.add_assign(c);
-                    }
-                    n_subs += 1;
-                }
-                limbs[i2] = Ring64Coeff(cf);
+    let rows: Vec<(Vec<Ring71Coeff>, Vec<Ring71Coeff>, usize, usize)> = par::map_range(m_rows, 1, |row| {
+        let mut pos = vec![[0u128; IDX71]; kappa_1];
+        let mut neg = vec![[0u128; IDX71]; kappa_1];
+        let mut limbs = vec![Ring71Coeff::ZERO; n_col];
+        let mut p_adds = 0usize;
+        let mut n_subs = 0usize;
+        for col in 0..n_col {
+            let w_idx = row * n_col + col;
+            let mut pm = tile.pos_words[w_idx];
+            let mut nm = tile.neg_words[w_idx];
+            debug_assert_eq!(pm & nm, 0, "overlapping +1 and -1 bitmasks");
+            if pm == 0 && nm == 0 {
+                continue;
             }
-            let acc: [Ring64Ntt; SIS_RANK] = core::array::from_fn(|r| pos[r].sub(&neg[r]));
-            (limbs, acc, p_adds, n_subs)
-        });
+            let mut cf = [Fp::ZERO; DEG71];
+            while pm != 0 {
+                let k = pm.trailing_zeros() as usize;
+                pm &= pm - 1;
+                cf[k] = Fp::ONE;
+                let shift = IDX71 - k;
+                for r in 0..kappa_1 {
+                    let src = &params.a_double[r][col][shift..shift + IDX71];
+                    let dst = &mut pos[r];
+                    for c in 0..IDX71 {
+                        dst[c] += src[c] as u128;
+                    }
+                }
+                p_adds += 1;
+            }
+            while nm != 0 {
+                let k = nm.trailing_zeros() as usize;
+                nm &= nm - 1;
+                cf[k] = neg_one_fp;
+                let shift = IDX71 - k;
+                for r in 0..kappa_1 {
+                    let src = &params.a_double[r][col][shift..shift + IDX71];
+                    let dst = &mut neg[r];
+                    for c in 0..IDX71 {
+                        dst[c] += src[c] as u128;
+                    }
+                }
+                n_subs += 1;
+            }
+            limbs[col] = Ring71Coeff(cf);
+        }
+        let t1: Vec<Ring71Coeff> = (0..kappa_1)
+            .map(|r| {
+                let h: [Fp; IDX71] = core::array::from_fn(|c| Fp::from_u128(pos[r][c]) - Fp::from_u128(neg[r][c]));
+                reduce_cyclic(&h)
+            })
+            .collect();
+        (limbs, t1, p_adds, n_subs)
+    });
 
-    let mut leaf_limbs = Vec::with_capacity(num_slices);
-    let mut tier1 = Vec::with_capacity(num_slices);
+    let mut leaf_limbs = Vec::with_capacity(m_rows);
+    let mut tier1 = Vec::with_capacity(m_rows);
     let mut pos_adds = 0usize;
     let mut neg_subs = 0usize;
-    for (l, c, pa, ns) in slices {
+    for (l, c, pa, ns) in rows {
         leaf_limbs.push(l);
         tier1.push(c);
         pos_adds += pa;
@@ -283,12 +294,13 @@ pub fn commit_ternary_packed(
         }
     });
 
-    let state = finish_upper_tiers(
+    let state = finish_root(
         params,
         ColumnKind::Ternary,
         evals,
         leaf_limbs,
         tier1,
+        Vec::new(),
         blinder_seed,
         0,
         pos_adds + neg_subs,
@@ -350,7 +362,7 @@ impl TiledBonsaiMatrix {
             let mut bseed = [0u8; 32];
             bseed[..8].copy_from_slice(&(seed ^ t_idx as u64).to_le_bytes());
             let (st, stats) = commit_ternary_packed(params, &tile, bseed);
-            roots.push(st.root);
+            roots.push(st.root.clone());
             states.push(st);
             total_pos_adds += stats.pos_adds;
             total_neg_subs += stats.neg_subs;
@@ -425,7 +437,7 @@ pub fn verify_open_tiled(
     let hi_eq = eq_table(&full_point[tile_vars..]);
     let rec: Ext5 = opening.tile_evals.iter().zip(&hi_eq).map(|(&e, &h)| h * e).sum();
     if rec != claimed_eval {
-        return Err(AkitaVerifyError::LimbEvalReconstruction);
+        return Err(AkitaVerifyError::RowEvalMismatch);
     }
     absorb_tiled_header(tr, rows, cols, tile_vars, roots, full_point, claimed_eval);
     for i in 0..roots.len() {
@@ -712,9 +724,9 @@ mod tests {
 
         // Non-ternary witness `[+2, 0, 0, ..., 0]`:
         // weight 1, yet `2 * (2 - 1) * (2 + 1) = 6 != 0` violates `w(w - 1)(w + 1) = 0`.
-        let num_slices = params.shape.d0 * params.shape.d1;
-        let d2 = params.shape.d2;
-        let mut bad_limbs: Vec<Vec<Ring64Coeff>> = (0..num_slices).map(|_| vec![Ring64Coeff::ZERO; d2]).collect();
+        let m_rows = params.shape.m_rows;
+        let n_col = params.shape.n_col;
+        let mut bad_limbs: Vec<Vec<Ring71Coeff>> = (0..m_rows).map(|_| vec![Ring71Coeff::ZERO; n_col]).collect();
         bad_limbs[0][0].0[0] = Fp::new(2);
         let mut bad_evals = vec![Fp::ZERO; 1 << log_n];
         bad_evals[0] = Fp::new(2);

@@ -27,7 +27,7 @@ use dsig_hypergraph::{
     prove_bonsai_public_optic, verify_bonsai_public_optic,
 };
 use dsig_lattice_pcs::commit::commit_fp;
-use dsig_lattice_pcs::params::{AkitaParams, COMMIT_WIRE_BYTES, ColumnKind};
+use dsig_lattice_pcs::params::{AkitaParams, ColumnKind};
 use dsig_lattice_pcs::prover::prove_open;
 use dsig_lattice_pcs::ternary_bonsai::{
     PackedTernaryTile, TiledBonsaiMatrix, akita_prover_state_bytes, commit_ternary_packed,
@@ -98,8 +98,7 @@ fn main() {
 
     println!("====================================================================================================");
     println!(
-        "  3. Norm-1 Akita Ring-SIS Ternary Weight Commitment vs 6-Limb Akita & Dense Fp61 WHIR (Root={:.2} KiB)",
-        COMMIT_WIRE_BYTES as f64 / 1024.0
+        "  3. Norm-1 Ring71 Ternary Weight Commitment vs 6-Limb Ring71 & Dense Fp61 WHIR"
     );
     println!("====================================================================================================");
     println!(

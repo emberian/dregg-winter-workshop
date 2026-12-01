@@ -446,6 +446,102 @@ theorem arity2_residual_bound (m : Nat) (hm : 0 < m) (eps : Int) (heps : eps = 1
   rw [e] at h
   exact h
 
+/-! ## Outer-committed LaBRADOR Cauchy-Schwarz residual & pre-tail relaxed two-transcript binding
+
+1. `outer_lab_fold_residual_bound`: when folding `a` blocks `u_0, ..., u_{a-1}` with `||u_b||_2 <= U_b`,
+   total squared norm `sum_b U_b^2 <= U_tot^2`, and challenge `l_1` bounds `||c_b||_1 <= L_b` with
+   `sum_b L_b^2 <= L_tot^2`, Cauchy-Schwarz (`ip_le`) tightens `fold_residual_bound` to
+   `||z - sum_b c_b u_b||_2 <= Z + L_tot * U_tot` (matching `outer_lab::outer_lab_sis_bound_sq`
+   with `L_0 = 1`, `L_b = 46` for `b >= 1`, `L_tot^2 = 1 + (a - 1) * 46^2`).
+2. `relaxed_two_transcript_binding_bound`: for the 2-tier `Ring71` PCS leaf matrix `A`, two
+   relaxed openings `(d, f)` and `(d', f')` extracted from rewinding row challenge `c_k` satisfy
+   `||d||_1, ||d'||_1 <= 2 L` and `||f||_2, ||f'||_2 <= 2 B_ext`, so their kernel difference
+   `d' * f - d * f'` satisfies `||d' * f - d * f'||_2 <= 8 L B_ext` (matching `params.rs`'s
+   `beta_a_sq = (8 * 46 * b_ext)^2`).
+3. `sisRankOk71`: exact conservative integer criterion matching `ring71::sis_rank_ring71`
+   (`delta_0 <= 1.0045`, `>= 128`-bit Module-SIS security). -/
+
+/-- **Cauchy-Schwarz block-fold residual bound.** If `sum_b L_b^2 <= L_tot^2` and
+`sum_b U_b^2 <= U_tot^2`, then `||z - sum_b c_b u_b||_2^2 <= (Z + L_tot * U_tot)^2`. -/
+theorem outer_lab_fold_residual_bound (m : Nat) (eps : Int) (heps : eps = 1 ∨ eps = -1) (a : Nat)
+    (z : Nat → Int) (c u : Nat → Nat → Int) (Z L_tot U_tot : Int) (U L : Nat → Int)
+    (hZ0 : 0 ≤ Z) (hz : sq m z ≤ Z * Z)
+    (hLtot0 : 0 ≤ L_tot) (hUtot0 : 0 ≤ U_tot)
+    (hL0 : ∀ b, b < a → 0 ≤ L b) (hc : ∀ b, b < a → l1 m (c b) ≤ L b)
+    (hU0 : ∀ b, b < a → 0 ≤ U b) (hu : ∀ b, b < a → sq m (u b) ≤ U b * U b)
+    (hLsq : sq a L ≤ L_tot * L_tot) (hUsq : sq a U ≤ U_tot * U_tot) :
+    sq m (fun i => z i - sumR a (fun b => conv m eps (c b) (u b) i))
+      ≤ (Z + L_tot * U_tot) * (Z + L_tot * U_tot) := by
+  have hres := fold_residual_bound m eps heps a z c u Z U L hZ0 hz hU0 hu hc
+  have hcs : sumR a (fun b => L b * U b) ≤ L_tot * U_tot :=
+    ip_le a L_tot U_tot L U hLtot0 hUtot0 hLsq hUsq
+  have hsum0 : 0 ≤ sumR a (fun b => L b * U b) :=
+    sumR_nonneg a _ (fun b hb => Int.mul_nonneg (hL0 b hb) (hU0 b hb))
+  have hmono : Z + sumR a (fun b => L b * U b) ≤ Z + L_tot * U_tot := by omega
+  have hnn : 0 ≤ Z + sumR a (fun b => L b * U b) := by omega
+  exact Int.le_trans hres (Int.mul_le_mul hmono hmono hnn (Int.le_trans hnn hmono))
+
+/-- **Pre-tail relaxed two-transcript binding bound (`8 L B_ext`).**
+Given two relaxed openings `(d, f)` and `(d', f')` of the same commitment `t_k = A s_k` with
+`||d||_1, ||d'||_1 <= 2 L` and `||f||_2, ||f'||_2 <= 2 B`, their cross-multiplied kernel vector
+`d' * f - d * f'` has squared Euclidean lift norm at most `(8 L B)^2`, independent of row count `m`. -/
+theorem relaxed_two_transcript_binding_bound (m : Nat) (eps : Int) (heps : eps = 1 ∨ eps = -1)
+    (d d' f f' : Nat → Int) (L B : Int)
+    (hL : 0 ≤ L) (hB : 0 ≤ B)
+    (hd : l1 m d ≤ 2 * L) (hd' : l1 m d' ≤ 2 * L)
+    (hf : sq m f ≤ (2 * B) * (2 * B)) (hf' : sq m f' ≤ (2 * B) * (2 * B)) :
+    sq m (fun i => conv m eps d' f i - conv m eps d f' i)
+      ≤ (8 * L * B) * (8 * L * B) := by
+  have h2B : 0 ≤ 2 * B := by omega
+  have h4LB : 0 ≤ 4 * L * B := Int.mul_nonneg (by omega) hB
+  have h1 : sq m (conv m eps d' f) ≤ (4 * L * B) * (4 * L * B) := by
+    have hy := young m eps heps d' f (2 * B) h2B hf
+    have hmul : l1 m d' * (2 * B) ≤ (2 * L) * (2 * B) := Int.mul_le_mul_of_nonneg_right hd' h2B
+    have hnn : 0 ≤ l1 m d' * (2 * B) := Int.mul_nonneg (l1_nonneg m d') h2B
+    have heq : (2 * L) * (2 * B) = 4 * L * B := by
+      rw [← Int.mul_assoc, Int.mul_assoc 2 L 2, Int.mul_comm L 2, ← Int.mul_assoc,
+        show (2 : Int) * 2 = 4 by rfl]
+    rw [heq] at hmul
+    exact Int.le_trans hy (Int.mul_le_mul hmul hmul hnn (Int.le_trans hnn hmul))
+  have h2 : sq m (fun i => -conv m eps d f' i) ≤ (4 * L * B) * (4 * L * B) := by
+    rw [sq_neg]
+    have hy := young m eps heps d f' (2 * B) h2B hf'
+    have hmul : l1 m d * (2 * B) ≤ (2 * L) * (2 * B) := Int.mul_le_mul_of_nonneg_right hd h2B
+    have hnn : 0 ≤ l1 m d * (2 * B) := Int.mul_nonneg (l1_nonneg m d) h2B
+    have heq : (2 * L) * (2 * B) = 4 * L * B := by
+      rw [← Int.mul_assoc, Int.mul_assoc 2 L 2, Int.mul_comm L 2, ← Int.mul_assoc,
+        show (2 : Int) * 2 = 4 by rfl]
+    rw [heq] at hmul
+    exact Int.le_trans hy (Int.mul_le_mul hmul hmul hnn (Int.le_trans hnn hmul))
+  have hm := minkowski m (4 * L * B) (4 * L * B) (conv m eps d' f) (fun i => -conv m eps d f' i) h4LB h4LB h1 h2
+  have hsub : (fun i => conv m eps d' f i - conv m eps d f' i)
+      = (fun i => conv m eps d' f i + -conv m eps d f' i) := by
+    funext i; omega
+  have h8 : 4 * L * B + 4 * L * B = 8 * L * B := by
+    rw [← Int.add_mul, ← Int.add_mul, show (4 : Int) + 4 = 8 by rfl]
+  rw [hsub, ← h8]
+  exact hm
+
+/-- Conservative integer root-Hermite `delta_0 <= 1.0045` check for `Ring71` (`deg = 70`,
+`log2 p61 >= 60.98`, `log2 1.0045 >= 0.0064775`), where `lb8 >= 8 * log2(beta_sq * 71^(1/70))`
+(1/16-bit precision on `log2 beta`), matching `ring71::sis_rank_ring71`. -/
+def sisRankOk71 (lb8 kappa : Nat) : Bool :=
+  decide (lb8 * lb8 * 1_000_000_000 ≤ kappa * (256 * 4 * 70 * 6098 * 64_775))
+
+/-- Verified 128-bit (`delta_0 <= 1.0045`) Module-SIS rank accounting across the `2^20`-bit
+2-tier `Ring71` PCS + 3-round outer-committed `LaBRADOR` tiers:
+- `root` / `u_v` (`kappa_0 = 3`, `log2 beta <= 17.5 -> lb8 <= 280`),
+- leaf matrix `A` (`kappa_1 = 6`, `log2 beta <= 25.0 -> lb8 <= 400`),
+- `OuterLab` round 0 (`k = 5`, `log2 beta <= 23.0 -> lb8 <= 368`),
+- `OuterLab` round 1 (`k = 7`, `log2 beta <= 27.0 -> lb8 <= 432`),
+- `OuterLab` round 2 (`k = 9`, `log2 beta <= 31.0 -> lb8 <= 496`). -/
+theorem sis_rank_ring71_tiers_128bit :
+    sisRankOk71 280 3 = true ∧
+    sisRankOk71 400 6 = true ∧
+    sisRankOk71 368 5 = true ∧
+    sisRankOk71 432 7 = true ∧
+    sisRankOk71 496 9 = true := by decide
+
 /-- The product formula is the ring product: `(1 + X) (1 + X^2) = 1 + X + X^2 + X^3` in
 `Z[X] / (X^3 + 1)` reduces `X^3` to `-1`, giving `X + X^2`. -/
 example : (List.range 3).map (conv 3 (-1) (fun i => if i ≤ 1 then 1 else 0) (fun i => if i = 0 ∨ i = 2 then 1 else 0))

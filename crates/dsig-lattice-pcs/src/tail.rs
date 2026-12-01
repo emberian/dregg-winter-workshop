@@ -48,13 +48,13 @@
 //! projection gives their last output's digits a proven bound.
 
 use dsig_field::fp::Fp;
+use dsig_field::keccak::{DOMAIN_RNG, State, keccak_p12_batch};
 use dsig_field::par;
 use dsig_field::rng::XofRng;
 use dsig_field::transcript::Transcript;
 
-use crate::lab::{Commit, Crs, LabRing, pack_final, unpack_final};
-use crate::labrador::final_width;
-use crate::ring64::fp_from_signed;
+use crate::lab::{Commit, Crs, LabRing, LabradorError, final_width, pack_final, unpack_final};
+use crate::ring71::{digit_pow2, fp_from_signed};
 
 /// Rows of every JL projection.
 pub const JL_ROWS: usize = 256;
@@ -390,7 +390,7 @@ fn commit_rank<R: LabRing>(crs: &Crs<R>, v: &[R], rank: usize) -> Commit<R> {
 // ---------------------------------------------------------------------------------------------
 // Wide signed packing (up to 62-bit fields).
 
-fn pack_wide(z: &[i64]) -> Option<Vec<u8>> {
+pub(crate) fn pack_wide(z: &[i64]) -> Option<Vec<u8>> {
     let max_abs = z.iter().map(|v| v.unsigned_abs()).max().unwrap_or(0);
     let width = final_width(max_abs);
     if width > WIDE_MAX_BITS {
@@ -416,7 +416,7 @@ fn pack_wide(z: &[i64]) -> Option<Vec<u8>> {
 
 /// Inverse of [`pack_wide`]: `None` on a wrong length, a nonzero pad bit, a width outside
 /// `2..=WIDE_MAX_BITS`, or a width other than the minimal one for the decoded values.
-fn unpack_wide(bytes: &[u8], count: usize) -> Option<Vec<i64>> {
+pub(crate) fn unpack_wide(bytes: &[u8], count: usize) -> Option<Vec<i64>> {
     let (&width, body) = bytes.split_first()?;
     let width = width as u32;
     if !(2..=WIDE_MAX_BITS).contains(&width) || body.len() != (count * width as usize).div_ceil(8) {
@@ -551,7 +551,7 @@ fn decompose<R: LabRing>(e: &R) -> Vec<R> {
     let mut digits = vec![vec![0i64; R::DEG]; R::LIMBS];
     for (k, mut cur) in e.centered().into_iter().enumerate() {
         for d in digits.iter_mut() {
-            let (dig, next) = crate::ring64::digit_pow2(cur, R::DIGIT_BITS);
+            let (dig, next) = digit_pow2(cur, R::DIGIT_BITS);
             d[k] = dig;
             cur = next;
         }
@@ -583,89 +583,316 @@ fn cross_terms<R: LabRing>(lane: &[R], u: &[R], bw: usize, arity: usize) -> Vec<
 // ---------------------------------------------------------------------------------------------
 // The JL projection.
 
-/// `Pi` in `{-1, 0, 1}^(JL_ROWS x coeffs)`, entries `+1` and `-1` with probability `1/4` each, as
-/// packed 2-bit codes (`0 -> +1`, `1 -> -1`, `2, 3 -> 0`), row-major, `coeffs.div_ceil(32)` words a
-/// row.
+/// Rate of TurboSHAKE256 in bytes (`17 * 8 = 136`): each `(blk, quad)` permutation directly yields
+/// `136` bytes where byte `k` encodes the 4 rows `4*quad .. 4*quad + 4` for coefficient
+/// `136 * blk + k` as four packed 2-bit codes (`0 -> +1`, `1 -> -1`, `2, 3 -> 0`).
+///
+/// Packing 4 rows per byte lets [`JlMatrix::combine_all`] index a 256-entry 4-row LUT directly by
+/// `bytes[k]` with zero bit-shifts or masks, while keeping all L1D working buffers under `16 KiB`
+/// and using zero heap allocation for the matrix itself.
+const JL_BLOCK_WORDS: usize = 17;
+const JL_BLOCK_COEFFS: usize = JL_BLOCK_WORDS * 8; // 136 bytes = 136 coefficients per 4-row quad
+const JL_QUADS: usize = JL_ROWS / 4; // 64 quads covering all 256 rows
+
+/// Initial TurboSHAKE256 sponge state for `(seed, blk, quad)` (`seed || blk_le32 || quad_le32`,
+/// domain `DOMAIN_RNG`, padded to the 136-byte rate).
+#[inline]
+fn jl_quad_state(seed: &[u64; 4], blk: usize, quad: usize) -> State {
+    let mut st = [0u64; 25];
+    st[0] = seed[0];
+    st[1] = seed[1];
+    st[2] = seed[2];
+    st[3] = seed[3];
+    st[4] = (blk as u64) | ((quad as u64) << 32);
+    st[5] = DOMAIN_RNG as u64;
+    st[16] = 1u64 << 63;
+    st
+}
+
+/// Extract the `136` rate bytes of a permuted Keccak state in little-endian lane order.
+#[inline(always)]
+fn state_rate_bytes(st: &State) -> [u8; JL_BLOCK_COEFFS] {
+    let mut out = [0u8; JL_BLOCK_COEFFS];
+    for w in 0..JL_BLOCK_WORDS {
+        out[8 * w..8 * w + 8].copy_from_slice(&st[w].to_le_bytes());
+    }
+    out
+}
+
+#[repr(align(32))]
+#[derive(Clone, Copy)]
+struct JlLane4([u64; 4]);
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn jl_accum_block_avx2(sub: &mut [JlLane4; JL_BLOCK_COEFFS], st: &State, table: &[JlLane4; 256]) {
+    use core::arch::x86_64::*;
+    let tbl_ptr = table.as_ptr() as *const __m256i;
+    let sub_ptr = sub.as_mut_ptr() as *mut __m256i;
+    for wi in 0..JL_BLOCK_WORDS {
+        let mut word = st[wi];
+        let base = wi * 8;
+        for bi in 0..8 {
+            let idx = (word & 0xff) as usize;
+            word >>= 8;
+            unsafe {
+                let dst = sub_ptr.add(base + bi);
+                let cur = _mm256_load_si256(dst);
+                let add = _mm256_load_si256(tbl_ptr.add(idx));
+                _mm256_store_si256(dst, _mm256_add_epi64(cur, add));
+            }
+        }
+    }
+}
+
+#[inline]
+fn jl_accum_block_scalar(sub: &mut [JlLane4; JL_BLOCK_COEFFS], st: &State, table: &[JlLane4; 256], n_coeffs: usize) {
+    let bytes = state_rate_bytes(st);
+    for k in 0..n_coeffs {
+        let e = &table[bytes[k] as usize].0;
+        let d = &mut sub[k].0;
+        d[0] += e[0];
+        d[1] += e[1];
+        d[2] += e[2];
+    }
+}
+
+/// `Pi` in `{-1, 0, 1}^(JL_ROWS x coeffs)`, entries `+1` and `-1` with probability `1/4` each,
+/// streamed on the fly in `136`-coefficient x `4`-row TurboSHAKE256 tiles using multi-way SIMD
+/// [`keccak_p12_batch`].
 pub struct JlMatrix {
     coeffs: usize,
-    words: usize,
-    data: Vec<u64>,
+    seed: [u64; 4],
 }
 
 impl JlMatrix {
     pub fn sample(tr: &mut Transcript, rnd: usize, coeffs: usize) -> Self {
         tr.absorb(b"lab/jl", &round_label(rnd, 0));
-        let mut seed = [0u8; 32];
-        for c in seed.chunks_mut(8) {
-            c.copy_from_slice(&tr.next_u64().to_le_bytes());
-        }
-        let mut rng = XofRng::from_seed(seed);
-        let words = coeffs.div_ceil(32);
-        let data = (0..JL_ROWS * words).map(|_| rng.next_u64()).collect();
-        Self { coeffs, words, data }
+        let seed = [tr.next_u64(), tr.next_u64(), tr.next_u64(), tr.next_u64()];
+        Self { coeffs, seed }
     }
 
     /// `Pi[row][t]`.
     pub fn entry(&self, row: usize, t: usize) -> i64 {
-        match (self.data[row * self.words + t / 32] >> (2 * (t % 32))) & 3 {
+        let blk = t / JL_BLOCK_COEFFS;
+        let k = t % JL_BLOCK_COEFFS;
+        let quad = row / 4;
+        let sub = row % 4;
+        let mut st = [jl_quad_state(&self.seed, blk, quad)];
+        keccak_p12_batch(&mut st);
+        let byte = (st[0][k / 8] >> (8 * (k % 8))) as u8;
+        match (byte >> (2 * sub)) & 3 {
             0 => 1,
             1 => -1,
             _ => 0,
         }
     }
 
-    /// `Pi s` over the integers: one pass over each row's packed words.
+    /// `Pi s` over the integers, streaming `136`-coefficient tiles in parallel with 8-way SIMD Keccak.
     pub fn project(&self, s: &[i64]) -> Vec<i128> {
         assert_eq!(s.len(), self.coeffs);
-        par::map_range(JL_ROWS, 8, |j| {
-            let row = &self.data[j * self.words..(j + 1) * self.words];
-            let (mut pos, mut neg) = (0i128, 0i128);
-            for (w, &word) in row.iter().enumerate() {
-                let base = 32 * w;
-                let n = 32.min(self.coeffs - base);
-                for k in 0..n {
-                    let v = s[base + k] as i128;
-                    match (word >> (2 * k)) & 3 {
-                        0 => pos += v,
-                        1 => neg += v,
-                        _ => {}
+        let n_blocks = self.coeffs.div_ceil(JL_BLOCK_COEFFS);
+        if n_blocks == 0 {
+            return vec![0; JL_ROWS];
+        }
+        let grain = (n_blocks / (par::threads() * 8)).max(1);
+        let totals = par::fold_range(
+            n_blocks,
+            grain,
+            || [0i128; JL_ROWS],
+            |mut acc, blk| {
+                let c_start = blk * JL_BLOCK_COEFFS;
+                let n_coeffs = JL_BLOCK_COEFFS.min(self.coeffs - c_start);
+                let s_blk = &s[c_start..c_start + n_coeffs];
+                for g in 0..(JL_QUADS / 8) {
+                    let q0 = 8 * g;
+                    let mut states: [State; 8] =
+                        core::array::from_fn(|r| jl_quad_state(&self.seed, blk, q0 + r));
+                    keccak_p12_batch(&mut states);
+                    for r in 0..8 {
+                        let bytes = state_rate_bytes(&states[r]);
+                        let row0 = 4 * (q0 + r);
+                        let mut p = [0i128; 4];
+                        let mut m = [0i128; 4];
+                        for k in 0..n_coeffs {
+                            let v = s_blk[k] as i128;
+                            let b = bytes[k];
+                            match b & 3 {
+                                0 => p[0] += v,
+                                1 => m[0] += v,
+                                _ => {}
+                            }
+                            match (b >> 2) & 3 {
+                                0 => p[1] += v,
+                                1 => m[1] += v,
+                                _ => {}
+                            }
+                            match (b >> 4) & 3 {
+                                0 => p[2] += v,
+                                1 => m[2] += v,
+                                _ => {}
+                            }
+                            match (b >> 6) & 3 {
+                                0 => p[3] += v,
+                                1 => m[3] += v,
+                                _ => {}
+                            }
+                        }
+                        for j in 0..4 {
+                            acc[row0 + j] += p[j] - m[j];
+                        }
                     }
                 }
-            }
-            pos - neg
-        })
+                acc
+            },
+            |mut a, b| {
+                for j in 0..JL_ROWS {
+                    a[j] += b[j];
+                }
+                a
+            },
+        );
+        totals.to_vec()
     }
 
-    /// `w_(c, t) = sum_j beta_(c, j) Pi[j][t]` in `F_p` for every batching vector `c`, in one pass
-    /// over the packed matrix: tasks own 32 columns (one word of each row), accumulate the `+1`
-    /// and `-1` entries' `beta`s separately in `u128` (256 terms of 61 bits), and reduce once.
+    /// `w_(c, t) = sum_j beta_(c, j) Pi[j][t]` in `F_p` for every batching vector `c`, streaming
+    /// `136`-coefficient tiles in parallel with 8-way SIMD Keccak, 4-row 256-entry byte-indexed
+    /// LUTs (`6 KiB`/quad in L1D), and overflow-free `u64` inner accumulators (flushed once per
+    /// 8-quad batch since `8 * (p61 - 1) < u64::MAX`).
     pub fn combine_all(&self, betas: &[Vec<Fp>]) -> Vec<Vec<Fp>> {
         assert!(betas.iter().all(|b| b.len() == JL_ROWS));
         let nb = betas.len();
-        let chunks: Vec<Vec<Fp>> = par::map_range(self.words, 16, |w| {
-            let mut pos = vec![0u128; 32 * nb];
-            let mut neg = vec![0u128; 32 * nb];
-            for j in 0..JL_ROWS {
-                let word = self.data[j * self.words + w];
-                for k in 0..32 {
-                    let acc = match (word >> (2 * k)) & 3 {
-                        0 => &mut pos,
-                        1 => &mut neg,
-                        _ => continue,
-                    };
-                    for (c, beta) in betas.iter().enumerate() {
-                        acc[c * 32 + k] += beta[j].value() as u128;
+        let n_blocks = self.coeffs.div_ceil(JL_BLOCK_COEFFS);
+        if n_blocks == 0 {
+            return vec![Vec::new(); nb];
+        }
+        let grain = (n_blocks / (par::threads() * 8)).max(1);
+        if nb == JL_COPIES {
+            #[cfg(target_arch = "x86_64")]
+            let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
+
+            let sgn = |code: usize, v: Fp| match code {
+                0 => v,
+                1 => -v,
+                _ => Fp::ZERO,
+            };
+            let lut: Vec<[JlLane4; 256]> = (0..JL_QUADS)
+                .map(|q| {
+                    let mut tbl = [JlLane4([0u64; 4]); 256];
+                    // Precompute the 16 low-pair and 16 high-pair sums, then combine into 256.
+                    let mut lo = [[Fp::ZERO; JL_COPIES]; 16];
+                    let mut hi = [[Fp::ZERO; JL_COPIES]; 16];
+                    for b1 in 0..4 {
+                        for b0 in 0..4 {
+                            let idx = b0 | (b1 << 2);
+                            for c in 0..JL_COPIES {
+                                lo[idx][c] = sgn(b0, betas[c][4 * q]) + sgn(b1, betas[c][4 * q + 1]);
+                                hi[idx][c] = sgn(b0, betas[c][4 * q + 2]) + sgn(b1, betas[c][4 * q + 3]);
+                            }
+                        }
+                    }
+                    for h in 0..16 {
+                        for l in 0..16 {
+                            let idx = l | (h << 4);
+                            for c in 0..JL_COPIES {
+                                tbl[idx].0[c] = (lo[l][c] + hi[h][c]).value();
+                            }
+                        }
+                    }
+                    tbl
+                })
+                .collect();
+
+            // `sub (4.3 KiB) + acc (6.5 KiB) + lut[q] (8 KiB) = 18.8 KiB` fits 100% in L1D.
+            let blocks: Vec<[[Fp; JL_BLOCK_COEFFS]; JL_COPIES]> = par::map_range(n_blocks, grain, |blk| {
+                let c_start = blk * JL_BLOCK_COEFFS;
+                let n_coeffs = JL_BLOCK_COEFFS.min(self.coeffs - c_start);
+                let mut acc = [[0u128; JL_COPIES]; JL_BLOCK_COEFFS];
+                for g in 0..(JL_QUADS / 8) {
+                    let q0 = 8 * g;
+                    let mut states: [State; 8] =
+                        core::array::from_fn(|r| jl_quad_state(&self.seed, blk, q0 + r));
+                    keccak_p12_batch(&mut states);
+                    // 8 quads per batch: max sum `8 * (p61 - 1) < u64::MAX`, zero overflow.
+                    let mut sub = [JlLane4([0u64; 4]); JL_BLOCK_COEFFS];
+                    #[cfg(target_arch = "x86_64")]
+                    if use_avx2 && n_coeffs == JL_BLOCK_COEFFS {
+                        for r in 0..8 {
+                            // SAFETY: AVX2 was detected above.
+                            unsafe { jl_accum_block_avx2(&mut sub, &states[r], &lut[q0 + r]) };
+                        }
+                    } else {
+                        for r in 0..8 {
+                            jl_accum_block_scalar(&mut sub, &states[r], &lut[q0 + r], n_coeffs);
+                        }
+                    }
+                    #[cfg(not(target_arch = "x86_64"))]
+                    for r in 0..8 {
+                        jl_accum_block_scalar(&mut sub, &states[r], &lut[q0 + r], n_coeffs);
+                    }
+                    for k in 0..n_coeffs {
+                        let s = &sub[k].0;
+                        acc[k][0] += s[0] as u128;
+                        acc[k][1] += s[1] as u128;
+                        acc[k][2] += s[2] as u128;
+                    }
+                }
+                let mut out = [[Fp::ZERO; JL_BLOCK_COEFFS]; JL_COPIES];
+                for k in 0..n_coeffs {
+                    out[0][k] = Fp::from_u128(acc[k][0]);
+                    out[1][k] = Fp::from_u128(acc[k][1]);
+                    out[2][k] = Fp::from_u128(acc[k][2]);
+                }
+                out
+            });
+            return (0..JL_COPIES)
+                .map(|c| {
+                    let mut out = Vec::with_capacity(self.coeffs);
+                    for (blk, chunk) in blocks.iter().enumerate() {
+                        let n = JL_BLOCK_COEFFS.min(self.coeffs - blk * JL_BLOCK_COEFFS);
+                        out.extend_from_slice(&chunk[c][..n]);
+                    }
+                    out
+                })
+                .collect();
+        }
+        let blocks: Vec<Vec<Fp>> = par::map_range(n_blocks, grain, |blk| {
+            let c_start = blk * JL_BLOCK_COEFFS;
+            let n_coeffs = JL_BLOCK_COEFFS.min(self.coeffs - c_start);
+            let mut pos = vec![0u128; n_coeffs * nb];
+            let mut neg = vec![0u128; n_coeffs * nb];
+            for g in 0..(JL_QUADS / 8) {
+                let q0 = 8 * g;
+                let mut states: [State; 8] =
+                    core::array::from_fn(|r| jl_quad_state(&self.seed, blk, q0 + r));
+                keccak_p12_batch(&mut states);
+                for r in 0..8 {
+                    let bytes = state_rate_bytes(&states[r]);
+                    let row0 = 4 * (q0 + r);
+                    for k in 0..n_coeffs {
+                        let b = bytes[k];
+                        for sub in 0..4 {
+                            let acc = match (b >> (2 * sub)) & 3 {
+                                0 => &mut pos,
+                                1 => &mut neg,
+                                _ => continue,
+                            };
+                            let j = row0 + sub;
+                            for (c, beta) in betas.iter().enumerate() {
+                                acc[c * n_coeffs + k] += beta[j].value() as u128;
+                            }
+                        }
                     }
                 }
             }
-            (0..32 * nb).map(|i| Fp::from_u128(pos[i]) - Fp::from_u128(neg[i])).collect()
+            (0..n_coeffs * nb).map(|i| Fp::from_u128(pos[i]) - Fp::from_u128(neg[i])).collect()
         });
         (0..nb)
             .map(|c| {
                 let mut out = Vec::with_capacity(self.coeffs);
-                for (w, chunk) in chunks.iter().enumerate() {
-                    let n = 32.min(self.coeffs - 32 * w);
-                    out.extend_from_slice(&chunk[c * 32..c * 32 + n]);
+                for (blk, chunk) in blocks.iter().enumerate() {
+                    let n = JL_BLOCK_COEFFS.min(self.coeffs - blk * JL_BLOCK_COEFFS);
+                    out.extend_from_slice(&chunk[c * n..(c + 1) * n]);
                 }
                 out
             })
@@ -682,7 +909,7 @@ fn lane_of_functional<R: TailRing>(w: &[Fp]) -> Vec<R> {
     w.chunks(R::DEG).map(R::coeff_dual).collect()
 }
 
-fn norm_sq_i128(p: &[i128]) -> u128 {
+pub(crate) fn norm_sq_i128(p: &[i128]) -> u128 {
     p.iter().fold(0u128, |acc, v| acc.saturating_add(v.unsigned_abs().saturating_mul(v.unsigned_abs())))
 }
 
@@ -951,7 +1178,7 @@ pub fn check_final<R: TailRing>(
     let bw = lf[0].len();
     let flat = match out {
         Output::FinalInf => unpack_final::<R>(final_witness, bw).map_err(|e| match e {
-            crate::labrador::LabradorError::NormBound => TailError::NormBound,
+            LabradorError::NormBound => TailError::NormBound,
             _ => TailError::Shape,
         })?,
         Output::FinalL2 { bound_sq } => {
@@ -1089,6 +1316,7 @@ impl TailRing for crate::lab::Ring71 {
     }
 }
 
+#[cfg(test)]
 impl TailRing for crate::lab_ring64::Ring64 {
     const CHAL_L1: u64 = crate::challenge::FOLD_CHALLENGE_L1 as u64;
     const SIS_GEOMETRY_SQ: (u128, u128) = (1, 1);
