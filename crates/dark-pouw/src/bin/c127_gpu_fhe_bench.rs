@@ -61,6 +61,12 @@ fn main() {
             let (br, bc): (usize, usize) = (args[i + 2].parse().unwrap(), args[i + 3].parse().unwrap());
             g.load_gemm_i8(&spv, (16 * br, 16 * bc)).expect("load gemm_i8 variant");
         }
+        if let Some(i) = args.iter().position(|a| a == "--gemm-pt-spv") {
+            // `--gemm-pt-spv PATH BR BC`: a gemm_pt.comp build with other register blocking.
+            let spv = std::fs::read(&args[i + 1]).expect("read SPIR-V");
+            let (br, bc): (usize, usize) = (args[i + 2].parse().unwrap(), args[i + 3].parse().unwrap());
+            g.load_gemm_pt(&spv, (16 * br, 16 * bc)).expect("load gemm_pt variant");
+        }
         if flag("--native-gemm") {
             g.gemm_i8 = false;
         }
