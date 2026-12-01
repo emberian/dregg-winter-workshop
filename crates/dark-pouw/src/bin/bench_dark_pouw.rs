@@ -92,9 +92,8 @@ fn sweep_shape(label: &str, m: usize, k: usize, n: usize, rs: &[usize], planes: 
             continue;
         }
         let d = Dims { m, k, n, r };
-        // The bench's "registered" weight is the B it generated; jobs mine its randomized form W S (weight_binding).
         let wtree = WeightTree::commit(k, n, r, &primes, &b_pl);
-        let job = Job::commit(d, primes.clone(), a_pl.clone(), wtree.randomized_planes(&primes));
+        let job = Job::commit(d, primes.clone(), a_pl.clone(), b_pl.clone());
         // Target fixed before the first nonce (E[winners] = 4 per nonce); timings use nonce 1 of the same template.
         let tmpl = BlockTemplate {
             prev_hash: GENESIS_PARENT, height: 0, target: u64::MAX / ((planes * d.transcript_subtiles()) as u64 / 4).max(1),

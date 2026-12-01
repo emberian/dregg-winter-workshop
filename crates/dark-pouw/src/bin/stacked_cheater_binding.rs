@@ -8,7 +8,7 @@ use dark_pouw::cheater::{denoise_plane_honest, mine_plane_honest, mine_plane_hon
 use dark_pouw::par::{num_threads, set_num_threads};
 use dark_pouw::pouw::{DigestMode, Dims, Header, Job, MineStats, TranscriptMode};
 use dark_pouw::proof_freivalds::{prove_winning_tile, verify_winning_tile};
-use dark_pouw::weight_binding::{derandomize_product, verify_winning_tile_registered, WeightTree};
+use dark_pouw::weight_binding::{verify_winning_tile_registered, WeightTree};
 use dark_pouw::primes18;
 use hfhss_benches::SplitMix64;
 use std::time::Instant;
@@ -61,52 +61,44 @@ fn main() {
         let mut rng = SplitMix64::new(0xc0de ^ (m * k * n) as u64);
         let a = vec![(0..m * k).map(|_| (rng.next_u64() % p) as u8).collect::<Vec<u8>>()];
         let w = vec![(0..k * n).map(|_| (rng.next_u64() % p) as u8).collect::<Vec<u8>>()];
-        // Registry side, once per weight: tree, and the randomized weight W S every valid job mines.
+        // Registry side, once per weight: direct commitment (zero dense W S expansion).
         let t_reg = Instant::now();
         let wtree = WeightTree::commit(k, n, 128, &primes, &w);
         let tree_ms = t_reg.elapsed().as_secs_f64() * 1e3;
-        let w_rand = wtree.randomized_planes(&primes);
         let subtiles = d.transcript_subtiles() as u64;
         let target = u64::MAX / (subtiles / 4).max(1);
         let sigma = [0x5a; 32];
-        let job = Job::commit(d, primes.clone(), a.clone(), w_rand.clone());
+        let job = Job::commit(d, primes.clone(), a.clone(), w.clone());
         let zjob = Job::commit(d, primes.clone(), vec![vec![0u8; m * k]], vec![vec![0u8; k * n]]);
-        let ajob = Job::commit(d, primes.clone(), vec![vec![0u8; m * k]], w_rand.clone());
+        let ajob = Job::commit(d, primes.clone(), vec![vec![0u8; m * k]], w.clone());
         let (h, hz, ha) = (
             Header { sigma, eta: 1, root: job.root() },
             Header { sigma, eta: 1, root: zjob.root() },
             Header { sigma, eta: 1, root: ajob.root() },
         );
-        // Pre-randomizer baseline: the same honest miner on the raw weight (what the randomizer changes per nonce).
-        let rawjob = Job::commit(d, primes.clone(), a.clone(), w.clone());
-        let hraw = Header { sigma, eta: 1, root: rawjob.root() };
-        // Interleaved rounds: every strategy once per round, the minimum per strategy over ROUNDS rounds, so that load
-        // drifting on a shared host hits all strategies alike.
         let (hon_st, c_prime) = { let (c, st, _) = mine_plane_honest(&job, &h, 0, tm, dm, target, true); (st, c) };
-        let c_den = denoise_plane_honest(&job, &h, 0, c_prime.clone());
+        let _c_den = denoise_plane_honest(&job, &h, 0, c_prime.clone());
         let stk_st = solve_plane_stacked_cheater(&d, &primes[0], &hz, 0, tm, dm, target, true);
         let za_st = mine_plane_honest(&ajob, &ha, 0, tm, dm, target, true).1;
         let hr_st = mine_plane_honest_reassoc(&job, &h, 0, tm, dm, target, true).1;
         let zr_st = mine_plane_honest_reassoc(&ajob, &ha, 0, tm, dm, target, true).1;
-        let mut best = [f64::INFINITY; 9];
+        let mut best = [f64::INFINITY; 6];
         let time = |f: &mut dyn FnMut()| { let t = Instant::now(); f(); t.elapsed().as_secs_f64() * 1e3 };
         for _ in 0..ROUNDS {
             let ts = [
                 time(&mut || { mine_plane_honest(&job, &h, 0, tm, dm, target, true); }),
                 time(&mut || { denoise_plane_honest(&job, &h, 0, c_prime.clone()); }),
-                time(&mut || { derandomize_product(&c_den, m, n, 128, &primes[0], &wtree.record.root, 0); }),
-                time(&mut || { mine_plane_honest_reassoc(&rawjob, &hraw, 0, tm, dm, target, true); }),
                 time(&mut || { solve_plane_stacked_cheater(&d, &primes[0], &hz, 0, tm, dm, target, true); }),
                 time(&mut || { mine_plane_honest(&ajob, &ha, 0, tm, dm, target, true); }),
                 time(&mut || { mine_plane_honest_reassoc(&job, &h, 0, tm, dm, target, true); }),
                 time(&mut || { mine_plane_honest_reassoc(&ajob, &ha, 0, tm, dm, target, true); }),
-                time(&mut || { wtree.randomized_planes(&primes); }),
             ];
             for (b, t) in best.iter_mut().zip(ts) {
                 *b = b.min(t);
             }
         }
-        let [hon_ms, den_ms, derand_ms, raw_ms, stk_ms, za_ms, hr_ms, zr_ms, rand_ms] = best;
+        let [hon_ms, den_ms, stk_ms, za_ms, hr_ms, zr_ms] = best;
+        let (raw_ms, derand_ms, rand_ms) = (hr_ms, 0.0f64, 0.0f64);
         assert_eq!((hon_st.subtiles, stk_st.subtiles, za_st.subtiles), (subtiles, subtiles, subtiles));
         assert_eq!((hr_st, zr_st), (hon_st, za_st), "reassociated miners reproduce the transcripts");
         let best_honest = hon_ms.min(hr_ms);

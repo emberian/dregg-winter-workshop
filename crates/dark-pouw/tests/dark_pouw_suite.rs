@@ -790,12 +790,11 @@ fn stacked_cheater_proof_rejected_by_registered_weight() {
     let primes = primes18();
     let wtree = WeightTree::commit(d.k, d.n, d.r, &primes, &w_planes);
     let registered = wtree.record.clone();
-    let w_rand = wtree.randomized_planes(&primes);
     let target = u64::MAX / 4;
     let dm = DigestMode::TurboShake256;
 
     // Honest.
-    let job = Job::commit(d, primes.clone(), a_planes.clone(), w_rand.clone());
+    let job = Job::commit(d, primes.clone(), a_planes.clone(), w_planes.clone());
     let h = Header { sigma: [0x11; 32], eta: 7, root: job.root() };
     let (_, st, _) = mine_plane_honest(&job, &h, 0, TranscriptMode::ProductTile, dm, target, true);
     let (i, l, j, su, sv) = st.best_at;
@@ -822,9 +821,9 @@ fn stacked_cheater_proof_rejected_by_registered_weight() {
     assert!(!verify_winning_tile_registered(&h, &d, &job.primes, &pf, dm, target, &other, &opening));
     assert!(!verify_winning_tile_registered(&h, &d, &job.primes, &pf, dm, target, &registered, &WeightOpening { strips: vec![], paths: vec![] }));
 
-    // Zeroing one B strip of the randomized weight: a win on that strip is rejected, wins on intact strips are accepted.
+    // Zeroing one B strip of the registered weight: a win on that strip is rejected, wins on intact strips are accepted.
     let (zl, zj, zsv) = (1usize, 2usize, 1usize);
-    let mut w_cut = w_rand.clone();
+    let mut w_cut = w_planes.clone();
     for row in 0..d.r {
         let off = (zl * d.r + row) * d.n + zj * d.r + zsv * SUB_R;
         w_cut[0][off..off + SUB_R].fill(0);

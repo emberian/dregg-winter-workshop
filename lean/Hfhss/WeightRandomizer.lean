@@ -233,4 +233,167 @@ theorem tooth_zero_block_not_rescued [Semiring R] {r : Nat} (S : Mat R r r) :
   rw [ringSum_congr (g := fun _ => (0 : R)) (fun t => Semiring.zero_mul _)]
   exact ringSum_zero r
 
+/-! ## `PTQ1_0`-native block admissibility teeth (zero dense `W S` overhead)
+
+In the unified `PTQ1_0`-native weight binding (`weight_binding::block_admissible`), an opened `128 × 128`
+ternary block must satisfy:
+1. full rank `≥ 127`,
+2. every one of the `12` off-diagonal `32 × 32` sub-blocks has rank `≥ 24`, and
+3. the `16 × 16` Kronecker unfolding `K[4a+b, 4c+d] = W[32a+c, 32b+d]` has rank `≥ 12`.
+
+Below we prove the structural rejection teeth:
+- **Pigeonhole for every permutation in `S_128`**: any `128 × 128` matrix with `≤ 128` total nonzeros across
+  the `12` off-diagonal `32 × 32` blocks must have at least one off-diagonal block with `≤ 10 < 24` nonzeros
+  (hence rank `≤ 10 < 24`).
+- **Diagonal / low-rank shift `D + u v^T`**: every off-diagonal block of a diagonal matrix is identically zero,
+  and every off-diagonal block of `D + u v^T` equals the rank-`≤ 1` outer product `u_i v_j`.
+- **Kronecker / Walsh-Hadamard `A ⊗ B`**: the `16 × 16` unfolding of any `A_4 ⊗ B_32` block factors as a
+  single outer product `vec(A) vec(B)^T` (rank `≤ 1 < 12`). -/
+
+/-- **Pigeonhole bound on 12 off-diagonal sub-blocks**: if the sum of nonnegative counts `c : Fin 12 → Nat`
+    is at most `128`, then some block has count `≤ 10` (strictly below the threshold `24`). -/
+theorem pigeonhole_12_offdiag_perm (c : Fin 12 → Nat)
+    (hsum : c 0 + c 1 + c 2 + c 3 + c 4 + c 5 + c 6 + c 7 + c 8 + c 9 + c 10 + c 11 ≤ 128) :
+    ∃ idx : Fin 12, c idx ≤ 10 := by
+  apply Classical.byContradiction
+  intro h
+  have hall : ∀ idx : Fin 12, 11 ≤ c idx := fun idx =>
+    Classical.byContradiction (fun hlt => h ⟨idx, by omega⟩)
+  have h0 := hall 0; have h1 := hall 1; have h2 := hall 2; have h3 := hall 3
+  have h4 := hall 4; have h5 := hall 5; have h6 := hall 6; have h7 := hall 7
+  have h8 := hall 8; have h9 := hall 9; have h10 := hall 10; have h11 := hall 11
+  omega
+
+/-- Every permutation `π : Fin 128 → Fin 128` contributes at most `1` nonzero per row, so the sum of
+    nonzeros across all `12` off-diagonal `32 × 32` blocks is at most `128`. -/
+def permBlockNnz (π : Fin 128 → Fin 128) (a b : Fin 4) : Nat :=
+  (List.finRange 128).countP fun i => i.val / 32 == a.val && (π i).val / 32 == b.val
+
+theorem perm_total_offdiag_nnz_le_128 (π : Fin 128 → Fin 128) :
+    ((List.finRange 4).flatMap fun a => (List.finRange 4).filterMap fun b =>
+      if a ≠ b then some (permBlockNnz π a b) else none).sum ≤ 128 := by
+  have hrow_fin : ∀ qa qb : Fin 4,
+      ((List.finRange 4).flatMap fun a => (List.finRange 4).filterMap fun b =>
+        if a ≠ b then some (if (qa.val == a.val && qb.val == b.val) then 1 else 0) else none).sum ≤ 1 := by
+    decide
+  have hrow : ∀ i : Fin 128,
+      ((List.finRange 4).flatMap fun a => (List.finRange 4).filterMap fun b =>
+        if a ≠ b then some (if (i.val / 32 == a.val && (π i).val / 32 == b.val) then 1 else 0) else none).sum ≤ 1 :=
+    fun i => hrow_fin ⟨i.val / 32, by omega⟩ ⟨(π i).val / 32, by omega⟩
+  -- Exchange the outer `(a, b)` sum and inner `i : Fin 128` countP sum.
+  have hcomm : ∀ (L : List (Fin 4 × Fin 4)),
+      (L.map fun p => permBlockNnz π p.1 p.2).sum =
+      ((List.finRange 128).map fun i =>
+        (L.map fun p => if (i.val / 32 == p.1.val && (π i).val / 32 == p.2.val) then 1 else 0).sum).sum := by
+    intro L
+    induction L with
+    | nil =>
+      simp only [List.map_nil, List.sum_nil]
+      have : ∀ xs : List (Fin 128), (xs.map fun _ => (0 : Nat)).sum = 0 := fun xs => by
+        induction xs with | nil => rfl | cons _ _ ih => simp [ih]
+      exact (this _).symm
+    | cons p rest ih =>
+      simp only [List.map_cons, List.sum_cons, ih]
+      have hcount : permBlockNnz π p.1 p.2 =
+          ((List.finRange 128).map fun i => if (i.val / 32 == p.1.val && (π i).val / 32 == p.2.val) then 1 else 0).sum := by
+        unfold permBlockNnz
+        generalize List.finRange 128 = xs
+        induction xs with
+        | nil => rfl
+        | cons x xs ihx =>
+          simp only [List.countP_cons, List.map_cons, List.sum_cons, ihx]
+          cases (x.val / 32 == p.1.val && (π x).val / 32 == p.2.val) <;> simp <;> omega
+      rw [hcount]
+      have hadd : ∀ (xs : List (Fin 128)) (f g : Fin 128 → Nat),
+          (xs.map f).sum + (xs.map g).sum = (xs.map fun i => f i + g i).sum := by
+        intro xs f g
+        induction xs with
+        | nil => rfl
+        | cons x xs ihs => simp only [List.map_cons, List.sum_cons]; omega
+      exact hadd _ _ _
+  let pairs : List (Fin 4 × Fin 4) :=
+    (List.finRange 4).flatMap fun a => (List.finRange 4).filterMap fun b => if a ≠ b then some (a, b) else none
+  have hmap_fm : ∀ {α β : Type} (g : α → β) (P : Fin 4 → Prop) [DecidablePred P] (f : Fin 4 → α) (xs : List (Fin 4)),
+      (xs.filterMap fun b => if P b then some (f b) else none).map g =
+      xs.filterMap fun b => if P b then some (g (f b)) else none := by
+    intro α β g P _ f xs
+    induction xs with
+    | nil => rfl
+    | cons x xs ihx =>
+      simp only [List.filterMap_cons]
+      by_cases hP : P x
+      · simp only [hP, ite_true, List.map_cons, ihx]
+      · simp only [hP, ite_false, ihx]
+  have heq :
+      ((List.finRange 4).flatMap fun a => (List.finRange 4).filterMap fun b =>
+        if a ≠ b then some (permBlockNnz π a b) else none) =
+      pairs.map (fun p => permBlockNnz π p.1 p.2) := by
+    simp only [pairs, List.map_flatMap]
+    congr 1; funext a
+    exact (hmap_fm (fun p : Fin 4 × Fin 4 => permBlockNnz π p.1 p.2) (fun b => a ≠ b) (fun b => (a, b)) (List.finRange 4)).symm
+  rw [heq, hcomm pairs]
+  have hle : ∀ (xs : List (Fin 128)) (f : Fin 128 → Nat), (∀ x ∈ xs, f x ≤ 1) → (xs.map f).sum ≤ xs.length := by
+    intro xs f hf
+    induction xs with
+    | nil => simp
+    | cons x xs ihs =>
+      simp only [List.map_cons, List.sum_cons, List.length_cons]
+      have hx := hf x (by simp)
+      have hxs := ihs (fun y hy => hf y (by simp [hy]))
+      omega
+  have hpair_row : ∀ i : Fin 128,
+      (pairs.map fun p => if (i.val / 32 == p.1.val && (π i).val / 32 == p.2.val) then 1 else 0).sum ≤ 1 := by
+    intro i
+    have hpeq :
+        (pairs.map fun p => if (i.val / 32 == p.1.val && (π i).val / 32 == p.2.val) then 1 else 0) =
+        ((List.finRange 4).flatMap fun a => (List.finRange 4).filterMap fun b =>
+          if a ≠ b then some (if (i.val / 32 == a.val && (π i).val / 32 == b.val) then 1 else 0) else none) := by
+      simp only [pairs, List.map_flatMap]
+      congr 1; funext a
+      exact hmap_fm (fun p : Fin 4 × Fin 4 => if (i.val / 32 == p.1.val && (π i).val / 32 == p.2.val) then 1 else 0)
+        (fun b => a ≠ b) (fun b => (a, b)) (List.finRange 4)
+    rw [hpeq]
+    exact hrow i
+  have hlen : (List.finRange 128).length = 128 := List.length_finRange
+  calc ((List.finRange 128).map _).sum ≤ (List.finRange 128).length := hle _ _ (fun i _ => hpair_row i)
+    _ = 128 := hlen
+
+/-- **#tooth (low-rank shift `D + u v^T`)**: on any off-diagonal sub-block (`row` and `col` disjoint,
+    `a ≠ b`), a diagonal matrix contributes `0`, so `D + u v^T` equals the rank-`≤ 1` outer product
+    `u_row * v_col` (rejected by the off-diagonal rank `≥ 24` check). -/
+theorem tooth_diag_plus_rank1_offdiag [Semiring R] (d u v : Fin 128 → R) (a b : Fin 4) (hab : a ≠ b)
+    (r c : Fin 32) :
+    let row : Fin 128 := ⟨32 * a.val + r.val, by omega⟩
+    let col : Fin 128 := ⟨32 * b.val + c.val, by omega⟩
+    (if row = col then d row else 0) + u row * v col = u row * v col := by
+  intro row col
+  have hne : row ≠ col := by
+    intro h
+    have hv : 32 * a.val + r.val = 32 * b.val + c.val := congrArg Fin.val h
+    have : a.val = b.val := by omega
+    exact hab (Fin.ext this)
+  simp only [hne, ite_false]
+  rw [Semiring.add_comm, Semiring.add_zero]
+
+/-- **#tooth (Kronecker / Walsh-Hadamard `A_4 ⊗ B_32`)**: the `16 × 16` Kronecker unfolding of any
+    block `W[32 a + c, 32 b + d] = A[a, b] * B[c, d]` factors identically as the rank-`≤ 1` outer
+    product `vec(A) * vec(B)^T` (rejected by the Kronecker unfolding rank `≥ 12` check). -/
+theorem tooth_kronecker_unfolding_rank_one [Semiring R] (A : Fin 4 → Fin 4 → R) (B : Fin 32 → Fin 32 → R)
+    (a b c d : Fin 4) :
+    let W := fun (i j : Fin 128) => A ⟨i.val / 32, by omega⟩ ⟨j.val / 32, by omega⟩ * B ⟨i.val % 32, by omega⟩ ⟨j.val % 32, by omega⟩
+    W ⟨32 * a.val + c.val, by omega⟩ ⟨32 * b.val + d.val, by omega⟩ =
+      A a b * B ⟨c.val, by omega⟩ ⟨d.val, by omega⟩ := by
+  intro W
+  dsimp only [W]
+  have ha : (32 * a.val + c.val) / 32 = a.val := by omega
+  have hb : (32 * b.val + d.val) / 32 = b.val := by omega
+  have hc : (32 * a.val + c.val) % 32 = c.val := by omega
+  have hd : (32 * b.val + d.val) % 32 = d.val := by omega
+  simp only [ha, hb, hc, hd]
+
 end Hfhss.DarkPouw.WeightRandomizer
+
+#print axioms Hfhss.DarkPouw.WeightRandomizer.pigeonhole_12_offdiag_perm
+#print axioms Hfhss.DarkPouw.WeightRandomizer.perm_total_offdiag_nnz_le_128
+#print axioms Hfhss.DarkPouw.WeightRandomizer.tooth_diag_plus_rank1_offdiag
+#print axioms Hfhss.DarkPouw.WeightRandomizer.tooth_kronecker_unfolding_rank_one
