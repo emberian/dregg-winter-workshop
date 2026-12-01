@@ -34,6 +34,11 @@ the truncation of the input), compute `hat = (cpub - x_min - q_ab) mod N` and re
    (`opening_stat_dist`), `< 2^-60` for `vb ≤ 58`. The dealer's view is pads only: distance `0`. The `DPF` key share
    is outside this statistical statement (it hides its point and payload computationally, fixed-key AES as in
    `aes_ggm`).
+5. **Batched checks** (`coin_at_most_one`, `batch_coin_count`, `batch_coin_deployed`, `batch_square_identity`,
+   `batch_dealer_shift`; `Party::batch_zero2` and the batched MAC-half opening): a combination `∑ γ_k w_k` with coins
+   drawn after `w` is fixed passes for a nonzero `w` with probability at most `1 / P` per plane (`< 2^-60` for both
+   deployed primes); the squares inside it are `∑ ω (e^2 + 2 e α) + s` with the square dealer's combined `s = ∑ ω α^2`,
+   and a wrong `s` shifts the combination by a constant only.
 
 Over `Int`, core Lean only.
 -/
@@ -596,6 +601,109 @@ theorem dealer_view_l1 (Ps : List Nat) (ss ss' : List Int) (M : List (List Int))
   induction M with
   | nil => rfl
   | cons a M ih => simp only [lsum, ih]
+
+/-! ## 5. Batched checks (`Party::batch_zero2`, the batched MAC-half opening) -/
+
+/-- Indicator that the coin `g` makes `g w + R` vanish modulo `P`. -/
+def passes (P w R g : Int) : Nat := if P ∣ g * w + R then 1 else 0
+
+theorem isum_zero_of (f : Int → Nat) (lo : Int) : ∀ n : Nat, (∀ j : Nat, j < n → f (lo + j) = 0) → isum f lo n = 0
+  | 0, _ => rfl
+  | n + 1, h => by simp only [isum]; rw [isum_zero_of f lo n (fun j hj => h j (by omega)), h n (by omega)]
+
+/-- **One coin.** Modulo a prime `P` (Euclid's property), if `P ∤ w`, at most one coin `g ∈ [0, P)` makes
+    `g w + R ≡ 0`, for every `R`. -/
+theorem coin_at_most_one (P w R : Int) (hP0 : 0 < P) (hP : ∀ x y : Int, P ∣ x * y → P ∣ x ∨ P ∣ y) (hw : ¬ P ∣ w) :
+    ∀ n : Nat, n ≤ P.toNat → isum (passes P w R) 0 n ≤ 1 := by
+  -- Two solutions `g₁ < g₂ < P` would give `P ∣ (g₂ - g₁) w`, so `P ∣ g₂ - g₁ ∈ (0, P)`.
+  have uniq : ∀ g₁ g₂ : Int, 0 ≤ g₁ → g₁ < g₂ → g₂ < P → passes P w R g₁ = 1 → passes P w R g₂ = 1 → False := by
+    intro g₁ g₂ h0 h12 h2 p1 p2
+    unfold passes at p1 p2
+    split at p1 <;> split at p2 <;> simp_all
+    rename_i d1 d2
+    have hd : P ∣ (g₂ - g₁) * w := by
+      have : (g₂ - g₁) * w = (g₂ * w + R) - (g₁ * w + R) := by rw [Int.sub_mul]; omega
+      rw [this]; exact Int.dvd_sub d2 d1
+    rcases hP _ _ hd with h | h
+    · obtain ⟨k, hk⟩ := h
+      rcases Int.lt_trichotomy k 0 with hk0 | hk0 | hk0
+      · have : P * k ≤ P * (-1) := Int.mul_le_mul_of_nonneg_left (by omega) (by omega)
+        omega
+      · subst hk0; omega
+      · have : P * 1 ≤ P * k := Int.mul_le_mul_of_nonneg_left (by omega) (by omega)
+        omega
+    · exact hw h
+  intro n
+  induction n with
+  | zero => intro; simp [isum]
+  | succ n ih =>
+    intro hn
+    simp only [isum]
+    have hb : passes P w R (0 + n) = 0 ∨ passes P w R (0 + n) = 1 := by unfold passes; split <;> simp
+    rcases hb with h0 | h1
+    · have := ih (by omega); omega
+    · have : isum (passes P w R) 0 n = 0 := isum_zero_of _ 0 n (fun j hj => by
+        have hb' : passes P w R (0 + j) = 0 ∨ passes P w R (0 + j) = 1 := by unfold passes; split <;> simp
+        rcases hb' with e | e
+        · exact e
+        · exact absurd (uniq (0 + j) (0 + n) (by omega) (by omega) (by omega) e h1) id)
+      omega
+
+/-- **The batch.** A batched check `Z = ∑_k γ_k w_k ≡ 0 (mod P)` with the coins drawn after `w` is fixed: if some
+    `w_j ≢ 0`, then over the coins (`γ_j` on `[0, P)`, the others on any enumeration `M` of their box, `R` their
+    contribution `∑_(k ≠ j) γ_k w_k`), at most `|M|` of the `P |M|` coin vectors pass: probability `≤ 1 / P`.
+    This is the soundness of `batch_zero2`'s `Z` and of the batched MAC-half opening's residual, per plane. -/
+theorem batch_coin_count {β : Type} (P w : Int) (R : β → Int) (M : List β) (hP0 : 0 < P)
+    (hP : ∀ x y : Int, P ∣ x * y → P ∣ x ∨ P ∣ y) (hw : ¬ P ∣ w) :
+    lsum (fun p : β × Int => passes P w (R p.1) p.2) (prodList M (window 0 P.toNat)) ≤ M.length := by
+  rw [lsum_prod]
+  dsimp only
+  have : ∀ b : β, lsum (fun g => passes P w (R b) g) (window 0 P.toNat) ≤ 1 := by
+    intro b
+    rw [← isum_eq_lsum]
+    exact coin_at_most_one P w (R b) hP0 hP hw P.toNat (Nat.le_refl _)
+  induction M with
+  | nil => simp [lsum]
+  | cons b M ih => simp only [lsum, List.length_cons]; have := this b; omega
+
+/-- **Deployed fields.** With `P ≥ p61` (both planes: `m61 > p61`), the passing fraction `|M| / (P |M|)` of
+    `batch_coin_count` is below `2^-60`: `2^60 · |M| < P · |M|` for nonempty `M`. -/
+theorem batch_coin_deployed (P : Int) (hP : p61 ≤ P) (m : Nat) (hm : 0 < m) : (2 : Int) ^ 60 * m < P * m := by
+  have : (2 : Int) ^ 60 < p61 := by decide
+  exact Int.mul_lt_mul_of_pos_right (by omega) (by omega)
+
+/-- `∑ ω x^2` over a list of `(ω, x, α)`. -/
+def sqSum : List (Int × Int × Int) → Int
+  | [] => 0
+  | (w, x, _) :: t => w * (x * x) + sqSum t
+
+/-- The evaluators' part: `∑ ω (e^2 + 2 e α)` with the opened `e = x - α`. -/
+def openedSum : List (Int × Int × Int) → Int
+  | [] => 0
+  | (w, x, a) :: t => w * ((x - a) * (x - a) + 2 * (x - a) * a) + openedSum t
+
+/-- The square dealer's combined term `s = ∑ ω α^2`. -/
+def maskSum : List (Int × Int × Int) → Int
+  | [] => 0
+  | (w, _, a) :: t => w * (a * a) + maskSum t
+
+/-- **The batched squares** (`batch_sq_plane`): `∑ ω (e^2 + 2 e α) + ∑ ω α^2 = ∑ ω x^2`, an integer identity, hence
+    one in both planes. -/
+theorem batch_square_identity : ∀ L : List (Int × Int × Int), openedSum L + maskSum L = sqSum L
+  | [] => rfl
+  | (w, x, a) :: t => by
+    simp only [openedSum, maskSum, sqSum]
+    have ih := batch_square_identity t
+    have : w * ((x - a) * (x - a) + 2 * (x - a) * a) + w * (a * a) = w * (x * x) := by grind
+    omega
+
+/-- **What a dealt combined term can do.** If the square dealer deals `s'` in place of `∑ ω α^2`, the custodians'
+    `Z = lin + ∑ ω (e^2 + 2 e α) + s'` differs from the true `lin + ∑ ω x^2` by exactly `s' - ∑ ω α^2`: a constant
+    of the dealer's choosing, independent of the squared values (no data-dependent abort). -/
+theorem batch_dealer_shift (lin s' : Int) (L : List (Int × Int × Int)) :
+    (lin + openedSum L + s') - (lin + sqSum L) = s' - maskSum L := by
+  have := batch_square_identity L
+  omega
 
 end RnsSpline
 end Hfhss

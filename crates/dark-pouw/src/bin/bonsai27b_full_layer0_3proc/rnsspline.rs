@@ -53,13 +53,22 @@
 //!
 //! ## The checks
 //! As `spline_x` (vgates module doc, checks 1, 3, 4, 5), run in each plane with that plane's challenges from the
-//! evaluator pair's seed: the MAC-half opening of `X + rho` per plane, the one-hot sketch, the support and unit tests,
-//! the point check above, the payload check `gamma_1 (C_1 - r_low) + s^2 (C_2 - r_low^2) = 0` with `r_low` from the bits,
-//! and the two carry checks. The squares come from one power-tuple gate ([`Party::square2`]) dealt by `b = d + 2`, not
-//! the key dealer, with no sacrifice (as `spline_x`): if `b` is corrupt the key is honest and a bad tuple only adds the
-//! constant `delta_2` to a residual, an abort that depends on nothing. All zero tests go through one two-plane zero
-//! test ([`Party::zero_test2`]) whose dealer hands its MAC shares over padded (the unpadded hand-over of
+//! evaluator pair's seed: the MAC-half check, the one-hot sketch, the support and unit tests, the point check above,
+//! the payload check `gamma_1 (C_1 - r_low) + s^2 (C_2 - r_low^2) = 0` with `r_low` from the bits, and the two carry
+//! checks. All of them are batched over the call:
+//! - the MAC-half check opens one value per plane, `sum_i gamma'_i X_i + rho`, with coins `gamma'` from the evaluator
+//!   pair's seed (the key dealer, who chose the MAC halves, never sees them);
+//! - every zero test is one combination `Z = sum_k gamma_k w_k`, checked by one single-element zero test
+//!   ([`Party::batch_zero2`]). The squares the `w_k` contain come from masks `alpha` dealt by `b = d + 2`, not the key
+//!   dealer: the evaluators open `e = x - alpha` per squared value (MAC-checked) and `b`, who knows the coins, deals the
+//!   one combined term `sum_j omega_j alpha_j^2`. The key dealer receives the coin seed only in the round its last
+//!   contribution (its half of `e`) is sent, so a nonzero `w` survives with probability `1 / p` per plane; a corrupt
+//!   `b` can only shift `Z` by a constant (its key dealer is honest), an abort that depends on nothing. A degree-2
+//!   square is what makes that constant: no `alpha^2` error reaches `Z` through `e`.
+//! The zero test's dealer hands its MAC share over padded ([`Party::zero_test2`]; the unpadded hand-over of
 //! `Party::zero_test` gives an evaluator its missing key part, test `spline_zero_test_hands_evaluator_its_missing_mac_key_part`).
+//! A one-tick table (`F = 0`) reads offset `0` only: its key carries the payload `(1)`, there are no carry bits (`S = 0`),
+//! and the support and payload tests vanish.
 //!
 //! Every abort is data-independent (design point 3): the checked values are functions of the dealer's key and dealt
 //! values, the pair values (functions of the pair seeds), the tuples and the challenges; the key's linear forms do not
@@ -265,23 +274,43 @@ struct DealtElem {
 }
 
 /// The honest decomposition of `A + B` for one element (`fb = F`, `kb = K`).
+/// Payload length of the key for table `t`: `(1, r_low, .., r_low^d)`, or `(1)` alone for a one-tick table (`F = 0`),
+/// where the offset is always `0` and only the constant column is read.
+pub(super) fn payload_len(t: &VecSplineTable) -> usize {
+    if t.frac_bits == 0 { 1 } else { t.payload_len() }
+}
+
+/// Dealt bits per element: the `F + 1` bits of `S` (none for `F = 0`, where `S = 0`), then the hint `c2`.
+fn dealt_bits(fb: usize) -> usize {
+    if fb == 0 { 1 } else { fb + 2 }
+}
+
+/// Squared values per element in the batched check: the bits, `A_0`, `C_lambda +- A_0` (payload length above 1),
+/// `I + r_top`, and `s r_low` (degree 2).
+fn squared_per_elem(t: &VecSplineTable) -> usize {
+    let l = payload_len(t);
+    dealt_bits(t.frac_bits) + 1 + if l > 1 { 2 } else { 0 } + 1 + (l == 3) as usize
+}
+
 /// Exact bytes (all custodians, flush digests excluded) of one [`Party::spline_v2`] call on `n` elements of table `t`,
-/// itemized: the two evaluators' key correction words, the dealt bits and masks, the input opening, the MAC-half
-/// opening, the square tuples, their openings, and the zero test's hand-over.
+/// itemized: the two evaluators' key correction words; the dealt bits (per element) and the MAC-half mask `rho` (per
+/// call); the input opening; the batched MAC-half opening (per call); the square tuples' MAC corrections (per
+/// squared value) and the combined `alpha^2` term (per call); the squares' openings (6 words for a dealt bit, whose share
+/// at the square dealer the key dealer computes, 10 for the others) with the coin seed riding in that round (per call);
+/// the single-element zero test's hand-over (per call).
 pub(super) fn gate_bytes(t: &VecSplineTable, n: usize) -> Vec<(&'static str, u64)> {
-    let (l, fb) = (t.payload_len() as u64, t.frac_bits as u64);
+    let l = payload_len(t);
     let n = n as u64;
-    let nbit = fb + 2;
-    let nsq = nbit + 4 + (l == 3) as u64;
-    let nzt = nbit + 6;
+    let nbit = dealt_bits(t.frac_bits) as u64;
+    let nsq = squared_per_elem(t) as u64;
     vec![
-        ("keys", 2 * (Vdpf2Key::key_bytes(t.k_bits, 2 * l as usize, 2 * l as usize) as u64 - 16) * n),
-        ("dealt", 8 * 4 * (nbit + 1) * n),
+        ("keys", 2 * (Vdpf2Key::key_bytes(t.k_bits, spline_leaf_bits(), 2 * l, 2 * l) as u64 - 16) * n),
+        ("dealt", 8 * 4 * nbit * n + 8 * 4),
         ("opening", 80 * n),
-        ("mac_half", 32 * n),
-        ("sq_tuples", 8 * 6 * nsq * n),
-        ("sq_openings", 8 * 10 * nsq * n),
-        ("zero_test", 8 * 2 * nzt * n),
+        ("mac_half", 8 * 4),
+        ("sq_tuples", 8 * 2 * nsq * n + 8 * 4),
+        ("sq_openings", 8 * (6 * nbit + 10 * (nsq - nbit)) * n + 8 * 4),
+        ("zero_test", 8 * 2),
     ]
 }
 
@@ -294,11 +323,87 @@ fn decompose(a: u64, b: u64, fb: usize, kb: usize, hint: bool) -> DealtElem {
     let c2 = (rp >= kb as u64) as u64;
     let rtop = rp - kb as u64 * c2;
     let alpha = (kb - rtop as usize) % kb;
-    let mut bits: Vec<i128> = (0..=fb).map(|i| ((s >> i) & 1) as i128).collect();
+    let mut bits: Vec<i128> = if fb == 0 { Vec::new() } else { (0..=fb).map(|i| ((s >> i) & 1) as i128).collect() };
     if hint {
         bits.push(c2 as i128);
     }
     DealtElem { alpha, alpha_q: alpha, rlow_p: rlow as i128, rlow_q: rlow as i128, bits_p: bits.clone(), bits_q: bits }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test only: every batch coin is `1` (a fixed combination), for the deviations aimed at the batching.
+    pub(super) static FIXED_COINS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test only: keys with eight slots per leaf (the `aes_ggm` layout), for the deviations that need slots in a leaf.
+    pub(super) static LEAF8: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Slots per key leaf, as `log2`: one slot (`0`). A leaf correction costs `8 S (4 l)` bytes and a tree level `16`, so
+/// with the spline's `4 l`-word payload one slot per leaf is the smallest key (eight slots cost `64 (4 l) - 48` more
+/// bytes per evaluator: `1,248` per gate at `l = 3`). With one slot the two planes' points cannot differ inside one key.
+fn spline_leaf_bits() -> usize {
+    #[cfg(test)]
+    if LEAF8.with(|f| f.get()) {
+        return 3;
+    }
+    0
+}
+
+/// `n` coins per plane from a stream (uniform `Fp61`, uniform `m61`).
+fn coins(st: &mut Stream, n: usize) -> (Vec<u64>, Vec<u64>) {
+    let (gp, gq) = (FP::rands(st, n), FQ::rands(st, n));
+    #[cfg(test)]
+    if FIXED_COINS.with(|f| f.get()) {
+        return (vec![1; n], vec![1; n]);
+    }
+    (gp, gq)
+}
+
+/// `sum_i g_i x_i` per plane, as a one-element wire.
+fn comb2(x: &Au2, gp: &[u64], gq: &[u64]) -> Au2 {
+    let f = |v: &[u64], g: &[u64], q: bool| -> Vec<u64> { vec![if q { m61_dot_lazy(v, g) } else { fp61_dot_lazy(v, g) }] };
+    Au2 { p: Au { v: f(&x.p.v, gp, false), m: f(&x.p.m, gp, false) }, q: Au { v: f(&x.q.v, gq, true), m: f(&x.q.m, gq, true) } }
+}
+
+/// The values a batched zero test combines: `w_k = lin_k + sum_(j : tgt_j = k) coef_j sq_j^2`, every `w_k` of an
+/// honest run zero ([`Party::batch_zero2`]).
+#[derive(Default)]
+pub(super) struct Batch {
+    pub lin: Au2,
+    pub sq: Au2,
+    pub tgt: Vec<usize>,
+    pub coef: Vec<i64>,
+    /// The suite's `rs_batch_open`: a known squared value equal to `1` (a dealt bit), where the lead's half moves by
+    /// `-2` without moving `Z`.
+    pub open_tamper: Option<usize>,
+}
+
+impl Batch {
+    /// Append the linear parts of a block of checks; returns the index of its first check.
+    pub fn term(&mut self, lin: &Au2) -> usize {
+        let base = self.lin.len();
+        self.lin = cat2(&[&self.lin, lin]);
+        base
+    }
+    /// Add `coef x_i^2` to check `base + i` for every element `i` of `x`.
+    pub fn square(&mut self, x: &Au2, base: usize, coef: i64) {
+        self.tgt.extend((0..x.len()).map(|i| base + i));
+        self.coef.extend(std::iter::repeat_n(coef, x.len()));
+        self.sq = cat2(&[&self.sq, x]);
+    }
+}
+
+/// The coin seed of a batch as two words below `p61` (so they pass the reduced-word checks of the opening round).
+fn coin_words(st: &mut Stream) -> [u64; 2] {
+    [st.fp(), st.fp()]
+}
+
+/// The batch coins `gamma` (per plane) from the coin seed's words.
+fn batch_coins(w: &[u64], call: u64, n: usize) -> (Vec<u64>, Vec<u64>) {
+    let mut seed = [0u8; 32];
+    seed[..8].copy_from_slice(&w[0].to_le_bytes());
+    seed[8..16].copy_from_slice(&w[1].to_le_bytes());
+    coins(&mut Stream::new(&seed, "rs2/bgamma", call), n)
 }
 
 impl Party {
@@ -333,8 +438,10 @@ impl Party {
         let xmin_ticks = (t0.x_min / t0.tick()).round() as i64;
         assert_eq!(xmin_ticks as f64 * t0.tick(), t0.x_min);
         let vb = spec.val_bits;
-        let (fb, kbits, kb, rb, l) = (t0.frac_bits, t0.k_bits, t0.buckets(), t0.ring_bits(), t0.payload_len());
-        assert!((2..=3).contains(&l), "spline_v2: degree 1 or 2 tables only (payload check by one square)");
+        let (fb, kbits, kb, rb) = (t0.frac_bits, t0.k_bits, t0.buckets(), t0.ring_bits());
+        // A one-tick table (`F = 0`) reads offset `0` only, so its key carries the payload `(1)` (the degree-0 key).
+        let l = payload_len(t0);
+        assert!(fb == 0 || (2..=3).contains(&l), "spline_v2: degree 1 or 2 tables only (payload check by one square)");
         // The bit sum and `A_low + B_low` are below `2^(F + 1)`, so the carry zero test cannot wrap either plane.
         assert!(fb + 2 <= 58, "spline_v2: frac bits {fb}");
         assert!(vb <= 58 && (1u128 << vb) + 3 * (1u128 << MASK_BITS) <= MODULUS / 2, "spline_v2: value bits {vb}");
@@ -342,7 +449,7 @@ impl Party {
         assert!(MASK_BITS >= s + rb as u32 + 1, "spline_v2: shift {s} leaves fewer than R = {rb} mask bits");
         let prm = (s >= 1).then(|| RnsTruncParams::deployed(vb, s));
         let hint = pc == PointCheck::Hint;
-        let nbit = fb + 1 + hint as usize;
+        let nbit = if fb == 0 { 0 } else { fb + 1 } + hint as usize;
         let n = x.len();
         let tab = |i: usize| -> usize { spec.tab_of.map(|v| v[i] as usize).unwrap_or(0) };
         self.spline_gates += n as u64;
@@ -393,18 +500,24 @@ impl Party {
         let pv_top = self.pair_value(d, a, &ints(&av, &topf)).add(&self.pair_value(d, b, &ints(&bv, &topf)));
         let pv_low = self.pair_value(d, a, &ints(&av, &lowf)).add(&self.pair_value(d, b, &ints(&bv, &lowf)));
 
-        let kb_cw = Vdpf2Key::key_bytes(kbits, 2 * l, 2 * l) - 16;
+        let lbits = spline_leaf_bits();
+        let kb_cw = Vdpf2Key::key_bytes(kbits, lbits, 2 * l, 2 * l) - 16;
         const CH: usize = 256;
         let chunks = n.div_ceil(CH);
         // Plane-`q` table columns: the integer coefficients (centered lift of the `Fp61` ones) modulo `m61`.
         let coef_q: Vec<Vec<Vec<u64>>> = spec.tables.iter().map(|t| t.c.iter().map(|col| col.iter().map(|&v| m61_from_i128(fp_signed(v))).collect()).collect()).collect();
-        let nd = n * nbit + n;
+        // The bits per element, then one MAC-half mask `rho` per plane for the whole call.
+        let nd = n * nbit + 1;
 
         let zero_chal = || Chal { pw: vec![], pw2: vec![], xp: vec![], lam: [0; 3], g1: 0, s: 0 };
         let (y, dealt, sc, chp, chq) = if me == d {
             let mut el: Vec<DealtElem> = (0..n).map(|i| decompose(av[i], bv[i], fb, kb, hint)).collect();
             self.dealer_deviations(&mut el, &av, &bv, fb, kb);
-            let live_blend = self.tamper.as_deref() == Some("rs_blend") && !self.tamper_fired;
+            let live_two = self.tamper.as_deref() == Some("rs_two_point") && !self.tamper_fired;
+            if live_two {
+                self.fire("rs_two_point");
+            }
+            let live_blend = lbits == 3 && self.tamper.as_deref() == Some("rs_blend") && !self.tamper_fired;
             if live_blend {
                 self.fire("rs_blend");
             }
@@ -437,7 +550,14 @@ impl Party {
                         // The MAC half only (plane `p`): the value half is honest.
                         bp[l] = FP::add(bp[l], 1);
                     }
-                    let (mut ka, _kb) = vdpf2_gen_split(g, kbits, e.alpha, e.alpha_q, &bp, &bq, seed_a, seed_b);
+                    let (mut ka, _kb) = vdpf2_gen_split(g, kbits, lbits, e.alpha, e.alpha_q, &bp, &bq, seed_a, seed_b);
+                    if live_two && i == 0 {
+                        // Flip the last level's control-bit correction on the side away from `alpha`: `alpha`'s sibling
+                        // leaf then also takes the leaf correction, a key with support on two points.
+                        let lvl = kbits - lbits - 1;
+                        let side = 1 - ((e.alpha >> lbits) & 1);
+                        ka.t_cw_packed ^= 1u64 << (2 * lvl + side);
+                    }
                     if live_blend && i == 0 {
                         // `e_alpha + delta e_j - delta e_(j+1)` on plane `p`'s value component 0 (`j = alpha mod 8`); the
                         // vector still sums to one, and the MAC half is left as it was.
@@ -460,17 +580,17 @@ impl Party {
                     vals.extend(bits.iter().map(|&t| if q { FQ::from_i128(t) } else { FP::from_i128(t) }));
                 }
                 if q {
-                    vals.extend(FQ::rands(&mut own, n));
-                    self.deal2_dealer::<FQ>(a, b, c, &vals, &mut off);
+                    vals.extend(FQ::rands(&mut own, 1));
+                    self.deal2_dealer::<FQ>(b, a, c, &vals, &mut off);
                 } else {
-                    vals.extend(FP::rands(&mut own, n));
-                    self.deal2_dealer::<FP>(a, b, c, &vals, &mut off);
+                    vals.extend(FP::rands(&mut own, 1));
+                    self.deal2_dealer::<FP>(b, a, c, &vals, &mut off);
                 }
             }
             self.dealt_elements.fetch_add((2 * nd) as u64, std::sync::atomic::Ordering::Relaxed);
-            let mut to_b = cws.clone();
-            to_b.extend(enc_u64(&off));
-            self.net.exchange(vec![(a, cws), (b, to_b)], &[], Traffic::Offline);
+            let mut to_a = cws.clone();
+            to_a.extend(enc_u64(&off));
+            self.net.exchange(vec![(a, to_a), (b, cws)], &[], Traffic::Offline);
             self.open2(d, &xhat);
             // The challenges are zero at `d`, whose shares of every challenged form are zero.
             (Au2::zeros(n), Au2::zeros(nd), vec![Au2::zeros(n); 9], zero_chal(), zero_chal())
@@ -480,7 +600,7 @@ impl Party {
             let msg = self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap();
             assert!(msg.len() >= n * kb_cw, "malformed spline keys: {} bytes", msg.len());
             let (cws, rest) = msg.split_at(n * kb_cw);
-            let words = if lead {
+            let words = if !lead {
                 assert!(rest.is_empty(), "malformed spline keys: {} bytes", msg.len());
                 Vec::new()
             } else {
@@ -531,7 +651,7 @@ impl Party {
                         let ti = tab(i);
                         let mut root = roots[i];
                         root[0] &= 0xfe;
-                        let key = Vdpf2Key::from_cw_bytes(kbits, 2 * l, 2 * l, party_bit, root, &cws[i * kb_cw..(i + 1) * kb_cw]).expect("malformed spline key");
+                        let key = Vdpf2Key::from_cw_bytes(kbits, lbits, 2 * l, 2 * l, party_bit, root, &cws[i * kb_cw..(i + 1) * kb_cw]).expect("malformed spline key");
                         vdpf2_eval_full_into(g, &key, &mut fp_, &mut fq_, &mut scr);
                         let hat = hats[i];
                         let top = (hat >> fb) as usize;
@@ -551,75 +671,84 @@ impl Party {
         let rho = part2(&dealt, n * nbit..nd);
         let tested = self.checks.bind;
 
-        // 1. MAC half, per plane: open `X + rho` (MAC-checked).
+        // 1. MAC half, batched: open `sum_i gamma'_i X_i + rho` per plane (MAC-checked), `gamma'` from the evaluator pair's
+        //    seed, which the key dealer never sees; its MAC residual is a polynomial in `(gamma', chi')` with no constant
+        //    term but `rho`'s, so MAC-half errors survive with probability `<= (l K + 2) / p` per plane.
+        let (gxp, gxq) = if me == d {
+            (vec![0; n], vec![0; n])
+        } else {
+            let other = if me == a { b } else { a };
+            let mut st = Stream::new(&self.pair[other], "rs2/xcoin", c);
+            coins(&mut st, n)
+        };
         let bk = self.checks.mac;
         self.checks.mac = bk && tested;
-        self.open_pair2(d, &sc[0].add(&rho));
+        self.open_pair2(d, &comb2(&sc[0], &gxp, &gxq).add(&rho));
         self.checks.mac = bk;
 
-        // The bit combinations: `S = sum_(i <= F) 2^i b_i`, `r_low`, `c`, and the hint `c2`.
-        let sbits = bit_comb(&bits, nbit, 0, fb + 1);
-        let rlow = bit_comb(&bits, nbit, 0, fb);
-        let cbit = bit_comb(&bits, nbit, fb, fb + 1);
+        // The bit combinations: `S = sum_(i <= F) 2^i b_i`, `r_low`, `c`, and the hint `c2` (the last bit); for `F = 0`,
+        // `S = r_low = c = 0` publicly.
+        let (sbits, rlow, cbit) = if fb == 0 {
+            (Au2::zeros(n), Au2::zeros(n), Au2::zeros(n))
+        } else {
+            (bit_comb(&bits, nbit, 0, fb + 1), bit_comb(&bits, nbit, 0, fb), bit_comb(&bits, nbit, fb, fb + 1))
+        };
         let (a0, b0, c0, ii, al, cl, c1, c2) = (&sc[1], &sc[2], &sc[3], &sc[4], &sc[5], &sc[6], &sc[7], &sc[8]);
         let rprime = pv_top.add(&cbit);
-        let ir = if hint { ii.add(&sub2(&rprime, &scale_int(&bit_comb(&bits, nbit, fb + 1, fb + 2), kb as i128))) } else { ii.add(&rprime) };
+        let ir = if hint { ii.add(&sub2(&rprime, &scale_int(&bit_comb(&bits, nbit, nbit - 1, nbit), kb as i128))) } else { ii.add(&rprime) };
 
-        // 2. Squares from custodian `d + 2` (not the key dealer); every challenge is folded into the squared inputs.
-        let srl = scale2(&rlow, chp.s, chq.s);
-        let mut sq_parts: Vec<&Au2> = vec![&bits, a0];
-        let (cpa, cma) = (cl.add(a0), sub2(cl, a0));
-        sq_parts.push(&cpa);
-        sq_parts.push(&cma);
-        if hint {
-            sq_parts.push(&ir);
-        }
-        if l == 3 {
-            sq_parts.push(&srl);
-        }
-        let sq_in = cat2(&sq_parts);
-        let sqs = self.square2(&sq_in, (d + 2) % 3);
-        let mut at = 0;
-        let mut take = |k: usize| {
-            let r = part2(&sqs, at..at + k);
-            at += k;
-            r
-        };
-        let sq_bits = take(n * nbit);
-        let (sq_a0, sq_cpa, sq_cma) = (take(n), take(n), take(n));
-        let sq_ir = if hint { Some(take(n)) } else { None };
-        let sq_srl = if l == 3 { Some(take(n)) } else { None };
-
-        // 3. Cubic alternative: `(I + r')(I + r' - K)(I + r' - 2K) = 0` with sacrificed degree-3 tuples.
+        // 2. Cubic alternative: `(I + r')(I + r' - K)(I + r' - 2K) = 0` with sacrificed degree-3 tuples.
         if !hint {
             self.poly_check2(&ir, &[0, kb as i64, 2 * kb as i64], (d + 2) % 3, "rs_point_tuple", tested);
         }
 
-        // 4. Zero tests: bits `b^2 - b`; one-hot `A_0^2 - B_0`; support `4 A_lambda - ((C_lambda + A_0)^2 - (C_lambda - A_0)^2)`;
-        //    unit `C_0 - 1`; point `(I + r_top)^2 - K (I + r_top)`; payload `gamma_1 (C_1 - r_low) [+ s^2 C_2 - (s r_low)^2]`;
-        //    carry `S - (A_low + B_low)`.
-        let mut zt = Au2::default();
-        if self.checks.bits {
-            zt = cat2(&[&zt, &sub2(&sq_bits, &bits)]);
+        // 3. Every zero test in one batched check (`batch_zero2`, squares dealt by `d + 2`, not the key dealer): bits
+        //    `b^2 - b`; one-hot `A_0^2 - B_0`; support `4 A_lambda - (C_lambda + A_0)^2 + (C_lambda - A_0)^2`; unit
+        //    `C_0 - 1`; point `(I + r_top)^2 - K (I + r_top)`; payload `gamma_1 (C_1 - r_low) [+ s^2 C_2 - (s r_low)^2]`;
+        //    carry `S - (A_low + B_low)`. Every challenge is folded into the squared inputs or the linear parts.
+        let mut bt = Batch::default();
+        if self.checks.bits && nbit > 0 {
+            let base = bt.term(&scale_int(&bits, -1));
+            bt.square(&bits, base, 1);
             self.bit_checked += n as u64;
         }
         if tested {
-            let t1 = sub2(&sq_a0, b0);
-            let t2 = sub2(&scale_int(al, 4), &sub2(&sq_cpa, &sq_cma));
-            let t3 = self.add_const2(c0, -1);
-            let mut t5 = scale2(&sub2(c1, &rlow), chp.g1, chq.g1);
-            if let Some(sq) = &sq_srl {
-                let s2 = (FP::mul(chp.s, chp.s), FQ::mul(chq.s, chq.s));
-                t5 = t5.add(&sub2(&scale2(c2, s2.0, s2.1), sq));
+            let base = bt.term(&scale_int(b0, -1));
+            bt.square(a0, base, 1);
+            if l > 1 {
+                let base = bt.term(&scale_int(al, 4));
+                bt.square(&cl.add(a0), base, -1);
+                bt.square(&sub2(cl, a0), base, 1);
             }
-            let t6 = sub2(&sbits, &pv_low);
-            zt = cat2(&[&zt, &t1, &t2, &t3, &t5, &t6]);
-            if let Some(sq) = &sq_ir {
-                zt = cat2(&[&zt, &sub2(sq, &scale_int(&ir, kb as i128))]);
+            bt.term(&self.add_const2(c0, -1));
+            if hint {
+                let base = bt.term(&scale_int(&ir, -(kb as i128)));
+                bt.square(&ir, base, 1);
+            }
+            if l > 1 {
+                let mut t5 = scale2(&sub2(c1, &rlow), chp.g1, chq.g1);
+                if l == 3 {
+                    let s2 = (FP::mul(chp.s, chp.s), FQ::mul(chq.s, chq.s));
+                    t5 = t5.add(&scale2(c2, s2.0, s2.1));
+                }
+                let base = bt.term(&t5);
+                if l == 3 {
+                    bt.square(&scale2(&rlow, chp.s, chq.s), base, -1);
+                }
+            }
+            if fb > 0 {
+                bt.term(&sub2(&sbits, &pv_low));
             }
         }
-        if zt.len() > 0 {
-            self.zero_test2(&zt);
+        if bt.lin.len() > 0 {
+            // The bits lead the squared values; their share at `d + 2` (the square dealer) is seeded from `seed(d, d + 2)`,
+            // so `d` computes it and `d + 2` hands over only its MAC share.
+            let known = if self.checks.bits { n * nbit } else { 0 };
+            let kv = (me == d && known > 0).then(|| (FP::rands(&mut self.ps(b, "rs2/deal/p", c), known), FQ::rands(&mut self.ps(b, "rs2/deal/q", c), known)));
+            if me == d && known > 0 && self.tamper.as_deref() == Some("rs_batch_open") {
+                bt.open_tamper = (0..n).flat_map(|i| decompose(av[i], bv[i], fb, kb, hint).bits_p.into_iter().enumerate().map(move |(k, v)| (i * nbit + k, v))).find(|&(_, v)| v == 1).map(|(j, _)| j);
+            }
+            self.batch_zero2(&bt, (d + 2) % 3, known, kv);
         }
         self.spline_bound += n as u64;
         // Union bound over this run's openings, as `trunc_rns` (`opening_stat_dist`).
@@ -652,8 +781,39 @@ impl Party {
             el[0].rlow_q += 1;
         }
         let h = 1i128 << fb;
+        if live(self, "rs_point_mid") {
+            // The point one bucket off on the middle element of the call only.
+            self.fire("rs_point_mid");
+            let i = el.len() / 2;
+            el[i].alpha = (el[i].alpha + 1) % kb;
+            el[i].alpha_q = el[i].alpha;
+        }
+        let hh = 1u64 << fb;
+        let sum = |i: usize| (av[i] & (hh - 1)) + (bv[i] & (hh - 1));
+        if fb > 0 && live(self, "rs_cancel") {
+            // Two errors that cancel in a fixed combination: element `i0` deals the bits of `S + 1`, element `i1` those of
+            // `S - 1` (both still bits, carries unchanged), each with the payload that follows; only the carry checks see
+            // them, as `+1` and `-1`.
+            let i0 = (0..el.len()).find(|&i| (sum(i) & (hh - 1)) + 1 < hh);
+            let i1 = (0..el.len()).find(|&i| Some(i) != i0 && sum(i) & (hh - 1) >= 1);
+            if let (Some(i0), Some(i1)) = (i0, i1) {
+                self.fire("rs_cancel");
+                for (i, dlt) in [(i0, 1i128), (i1, -1)] {
+                    let sv = sum(i) as i128 + dlt;
+                    let hint = el[i].bits_p.len() > fb + 1;
+                    let mut bits: Vec<i128> = (0..=fb).map(|k| (sv >> k) & 1).collect();
+                    if hint {
+                        bits.push(el[i].bits_p[fb + 1]);
+                    }
+                    el[i].bits_p = bits.clone();
+                    el[i].bits_q = bits;
+                    el[i].rlow_p += dlt;
+                    el[i].rlow_q += dlt;
+                }
+            }
+        }
         for (cls, planes) in [("rs_carry", (true, true)), ("rs_carry_q", (false, true))] {
-            if !live(self, cls) {
+            if fb == 0 || !live(self, cls) {
                 continue;
             }
             // The wrong carry `c' = 1 - c` with the key and payload that follow it: point `-(T + c') mod K` and payload
@@ -665,7 +825,7 @@ impl Party {
                 let c = (s >> fb) as i128;
                 let rp = ((av[i] >> fb) + (bv[i] >> fb)) as i128 + (1 - c);
                 let alpha_w = (kb as i128 - rp.rem_euclid(kb as i128)).rem_euclid(kb as i128) as usize;
-                planes.0 || alpha_w >> 3 == el[i].alpha >> 3
+                planes.0 || (alpha_w >> spline_leaf_bits() == el[i].alpha >> spline_leaf_bits() && alpha_w != el[i].alpha)
             });
             let Some(i) = pick else { continue };
             self.fire(cls);
@@ -693,8 +853,9 @@ impl Party {
         }
     }
 
-    /// Dealer side of a two-plane dealing to its evaluators (one plane): `a`'s value shares and MAC bases come from
-    /// `seed(d, a)`, `b` receives the value and MAC corrections (appended to `off`).
+    /// Dealer side of a two-plane dealing to its evaluators (one plane): the seeded evaluator `a`'s value shares and MAC
+    /// bases come from `seed(d, a)`, the other (`b`) receives the value and MAC corrections (appended to `off`). The
+    /// spline seeds `d + 2`, so the dealer can compute that evaluator's value shares (the batched check uses them).
     fn deal2_dealer<F: Fld>(&self, a: usize, b: usize, c: u64, vals: &[u64], off: &mut Vec<u64>) {
         let nd = vals.len();
         let sa = F::rands(&mut self.ps(a, &format!("rs2/deal/{}", F::TAG), c), nd);
@@ -704,11 +865,11 @@ impl Party {
         off.extend(vals.iter().zip(&mu).map(|(&v, &u)| F::sub(F::mul(kd, v), u)));
     }
 
-    /// Evaluator side of [`Party::deal2_dealer`]: the authenticated dealt values (one plane), pair-held by `d`'s
-    /// evaluators; `b` reads its part of `msg` at `pos`.
+    /// Evaluator side of [`Party::deal2_dealer`] with `d + 2` seeded: the authenticated dealt values (one plane),
+    /// pair-held by `d`'s evaluators; `d + 1` reads its part of `msg` at `pos`.
     fn deal2_eval<F: Fld>(&self, d: usize, c: u64, nd: usize, msg: &[u64], pos: &mut usize) -> Au {
-        let lead = self.id == (d + 1) % 3;
-        let (sh, base) = if lead {
+        let seeded = self.id == (d + 2) % 3;
+        let (sh, base) = if seeded {
             (F::rands(&mut self.ps(d, &format!("rs2/deal/{}", F::TAG), c), nd), F::rands(&mut self.ps(d, &format!("rs2/dmac/{}", F::TAG), c), nd))
         } else {
             let v = msg[*pos..*pos + nd].to_vec();
@@ -740,104 +901,227 @@ impl Party {
         self.record_q(d, &oq, &w.q.m);
     }
 
-    /// Dealer side of one plane's square tuple `(alpha, alpha^2)` with dealt MACs: `a`'s shares and MAC bases from
-    /// `seed(d, a)`, `b`'s `alpha` from `seed(d, b)` and the rest in the message. `bad`: `alpha^2 + TAMPER_DELTA` for
-    /// element 0 (consistent MAC).
-    fn deal_sq<F: Fld>(&self, a: usize, b: usize, c: u64, n: usize, bad: bool, off: &mut Vec<u64>) {
-        let mut sa = self.ps(a, &format!("rs2/sq/a/{}", F::TAG), c);
-        let al_b = F::rands(&mut self.ps(b, &format!("rs2/sq/b/{}", F::TAG), c), n);
-        let al_a = F::rands(&mut sa, n);
-        let al = F::vadd(&al_a, &al_b);
-        let mut al2: Vec<u64> = al.iter().map(|&v| F::mul(v, v)).collect();
-        if bad && n > 0 {
-            al2[0] = F::add(al2[0], TAMPER_DELTA);
-        }
-        off.extend(F::vsub(&al2, &F::rands(&mut sa, n)));
-        let mut mu = self.ps(a, &format!("rs2/sq/mac/{}", F::TAG), c);
-        let kd = F::add(self.dkf::<F>(a), self.dkf::<F>(b));
-        for v in [&al, &al2] {
-            let u = F::rands(&mut mu, n);
-            off.extend(v.iter().zip(&u).map(|(&x, &w)| F::sub(F::mul(kd, x), w)));
-        }
-    }
-
-    /// Evaluator side of [`Party::deal_sq`]: shares and MAC shares of `alpha`, `alpha^2`.
-    #[allow(clippy::type_complexity)]
-    fn recv_sq<F: Fld>(&self, d: usize, c: u64, n: usize, msg: &[u64], pos: &mut usize) -> (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>) {
-        let lead = self.id == (d + 1) % 3;
-        let take = |pos: &mut usize| {
-            let v = msg[*pos..*pos + n].to_vec();
-            *pos += n;
-            v
-        };
-        let (al, al2, ua, ua2) = if lead {
-            let mut s = self.ps(d, &format!("rs2/sq/a/{}", F::TAG), c);
-            let (al, al2) = (F::rands(&mut s, n), F::rands(&mut s, n));
-            let mut mu = self.ps(d, &format!("rs2/sq/mac/{}", F::TAG), c);
-            (al, al2, F::rands(&mut mu, n), F::rands(&mut mu, n))
-        } else {
-            let al = F::rands(&mut self.ps(d, &format!("rs2/sq/b/{}", F::TAG), c), n);
-            (al, take(pos), take(pos), take(pos))
-        };
-        let kd = self.dkf::<F>(d);
-        let mac = |u: &[u64], v: &[u64]| -> Vec<u64> { u.iter().zip(v).map(|(&x, &y)| F::add(x, F::mul(kd, y))).collect() };
-        let (mal, mal2) = (mac(&ua, &al), mac(&ua2, &al2));
-        (al, al2, mal, mal2)
-    }
-
-    /// One plane of the evaluators' square from the opened `e = x - alpha`: `x^2 = e^2 + 2 e alpha + alpha^2`.
-    fn sq_plane<F: Fld>(&self, d: usize, lead: bool, e: &[u64], al: &[u64], al2: &[u64], mal: &[u64], mal2: &[u64]) -> Au {
-        let k = self.kpf::<F>(d);
-        let n = e.len();
-        let mut v = Vec::with_capacity(n);
-        let mut m = Vec::with_capacity(n);
-        for i in 0..n {
-            let ee = F::mul(e[i], e[i]);
-            let te = F::add(e[i], e[i]);
-            let mut x = F::add(F::mul(te, al[i]), al2[i]);
-            if lead {
-                x = F::add(x, ee);
-            }
-            v.push(x);
-            m.push(F::add(F::add(F::mul(k, ee), F::mul(te, mal[i])), mal2[i]));
-        }
-        Au { v, m }
-    }
-
-    /// Authenticated `x^2` in both planes for any sharing of `x`, from a square tuple per plane dealt by `dealer`
-    /// (no sacrifice: the caller's checks must be such that a bad tuple only adds a constant to a residual, see the
-    /// module doc). One offline message, one opening round; pair-held by `dealer`'s evaluators.
-    pub(super) fn square2(&mut self, x: &Au2, dealer: usize) -> Au2 {
-        let n = x.len();
-        let (c, d, a, b) = self.begin(Some(dealer));
+    /// Batched zero test of `w_k = lin_k + sum_(tgt_j = k) coef_j sq_j^2` over a whole call, in both planes: the check
+    /// is `Z = sum_k gamma_k w_k = 0` for coins `gamma` that the key dealer learns only when its contributions are fixed.
+    ///
+    /// `dealer` (`T`, the spline's `d + 2`) deals a random mask `alpha_j` per squared value (shares from the seeds,
+    /// dealt MACs) and, since it knows the coins (they come from `seed(T, b')`, `b'` its second evaluator, the
+    /// spline's `a`), the combined term `s = sum_j omega_j alpha_j^2`, `omega_j = gamma_(tgt_j) coef_j`, as one dealt
+    /// value. The evaluators `a'` (the spline's key dealer `d`) and `b'` open `e = sq - alpha` (MAC-checked per
+    /// element); `b'` sends `a'` the coin seed in that same round. With `sq_j = e_j + alpha_j`,
+    /// `sum_j omega_j sq_j^2 = sum_j omega_j (e_j^2 + 2 e_j alpha_j) + s`, linear in the shares, so every custodian holds a
+    /// share of `Z` and one single-element zero test ([`Party::zero_test2`]) closes the call.
+    ///
+    /// Soundness (`batch_coin_count`, `batch_square_identity` in `RnsSpline.lean`): a corrupt `a'` fixes everything it
+    /// contributes (key, dealt values, its shares of `e`) before it sees `gamma` (its half of `e` is MAC-checked per
+    /// element, so seeing the coin while sending it changes nothing), and a nonzero `w` then passes with probability
+    /// `1 / p` per plane. A corrupt `T` only shifts `Z` by `s' - s` (or breaks a MAC), a constant: an abort that depends
+    /// on nothing, and the key it would be hiding is the honest `d`'s. A corrupt `b'` knows `gamma` early but cannot move
+    /// any `w_k` away from zero without a MAC error; a wrong coin seed to `a'` only makes the zero test fail.
+    ///
+    /// The first `known` squared values have a share at `T` that `a'` can compute (`kv`, its value shares there): for
+    /// those `T` hands over only its MAC share and `a'` adds `T`'s value to its own half, so the opening costs 3 words
+    /// per plane instead of 5.
+    pub(super) fn batch_zero2(&mut self, bt: &Batch, dealer: usize, known: usize, kv: Option<(Vec<u64>, Vec<u64>)>) {
+        let (m, nw) = (bt.sq.len(), bt.lin.len());
+        let (c, t, a1, b1) = self.begin(Some(dealer));
         let me = self.id;
-        if me == d {
-            let bad = self.fire("rs_sq_tuple");
-            let mut off = Vec::with_capacity(6 * n);
-            self.deal_sq::<FP>(a, b, c, n, bad, &mut off);
-            self.deal_sq::<FQ>(a, b, c, n, false, &mut off);
-            self.dealt_elements.fetch_add((4 * n) as u64, std::sync::atomic::Ordering::Relaxed);
-            self.net.exchange(vec![(b, enc_u64(&off))], &[], Traffic::Offline);
-            self.open2(d, x);
-            return Au2::zeros(n);
+        let omega = |g: &[u64], q: bool| -> Vec<u64> {
+            bt.tgt.iter().zip(&bt.coef).map(|(&k, &cf)| if q { FQ::mul(g[k], FQ::from_i128(cf as i128)) } else { FP::mul(g[k], FP::from_i128(cf as i128)) }).collect()
+        };
+        // Z's linear part, `sum_k gamma_k lin_k`, from this custodian's shares.
+        let lin_part = |g: (&[u64], &[u64])| -> Au2 { comb2(&bt.lin, g.0, g.1) };
+        if me == t {
+            let w = coin_words(&mut Stream::new(&self.pair[b1], "rs2/bcoin", c));
+            let (gp, gq) = batch_coins(&w, c, nw);
+            let mut off = Vec::with_capacity(2 * (m + 2));
+            self.deal_batch_sq::<FP>(a1, b1, c, &omega(&gp, false), &mut off);
+            self.deal_batch_sq::<FQ>(a1, b1, c, &omega(&gq, true), &mut off);
+            self.dealt_elements.fetch_add((2 * (m + 1)) as u64, std::sync::atomic::Ordering::Relaxed);
+            self.net.exchange(vec![(b1, enc_u64(&off))], &[], Traffic::Offline);
+            self.batch_open_dealer(a1, b1, &bt.sq, known);
+            let z = lin_part((&gp, &gq));
+            self.zero_test2(&z);
+            return;
         }
-        let lead = me == a;
+        let lead = me == a1;
         let msg = if lead {
             Vec::new()
         } else {
-            let m = dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap());
-            check_layout(&m, &[(3 * n, P61), (3 * n, M61)], "square tuples");
-            m
+            let v = dec_u64(&self.net.exchange(Vec::new(), &[t], Traffic::Offline).pop().unwrap());
+            check_layout(&v, &[(m + 2, P61), (m + 2, M61)], "batched square tuples");
+            v
         };
         let mut pos = 0;
-        let (alp, al2p, malp, mal2p) = self.recv_sq::<FP>(d, c, n, &msg, &mut pos);
-        let (alq, al2q, malq, mal2q) = self.recv_sq::<FQ>(d, c, n, &msg, &mut pos);
+        let (alp, malp, sp, msp) = self.recv_batch_sq::<FP>(t, c, m, &msg, &mut pos);
+        let (alq, malq, sq_, msq) = self.recv_batch_sq::<FQ>(t, c, m, &msg, &mut pos);
         assert_eq!(pos, msg.len());
-        let xma = Au2 { p: Au { v: FP::vsub(&x.p.v, &alp), m: FP::vsub(&x.p.m, &malp) }, q: Au { v: FQ::vsub(&x.q.v, &alq), m: FQ::vsub(&x.q.m, &malq) } };
-        let (ep, mep, eq, meq) = self.open2(d, &xma);
-        self.record(d, &ep, &mep);
-        self.record_q(d, &eq, &meq);
-        Au2 { p: self.sq_plane::<FP>(d, lead, &ep, &alp, &al2p, &malp, &mal2p), q: self.sq_plane::<FQ>(d, lead, &eq, &alq, &al2q, &malq, &mal2q) }
+        let mine = if lead { [0, 0] } else { coin_words(&mut Stream::new(&self.pair[t], "rs2/bcoin", c)) };
+        let xma = Au2 { p: Au { v: FP::vsub(&bt.sq.p.v, &alp), m: FP::vsub(&bt.sq.p.m, &malp) }, q: Au { v: FQ::vsub(&bt.sq.q.v, &alq), m: FQ::vsub(&bt.sq.q.m, &malq) } };
+        let (ep, mep, eq, meq, ex) = self.batch_open(t, &xma, known, kv, &mine, bt.open_tamper);
+        self.record(t, &ep, &mep);
+        self.record_q(t, &eq, &meq);
+        let w = if lead { [ex[0], ex[1]] } else { mine };
+        let (gp, gq) = batch_coins(&w, c, nw);
+        let mut z = lin_part((&gp, &gq));
+        let (op, oq) = (omega(&gp, false), omega(&gq, true));
+        let (vp, mp) = self.batch_sq_plane::<FP>(t, lead, &op, &ep, &alp, &malp, sp, msp);
+        let (vq, mq) = self.batch_sq_plane::<FQ>(t, lead, &oq, &eq, &alq, &malq, sq_, msq);
+        z.p.v[0] = FP::add(z.p.v[0], vp);
+        z.p.m[0] = FP::add(z.p.m[0], mp);
+        z.q.v[0] = FQ::add(z.q.v[0], vq);
+        z.q.m[0] = FQ::add(z.q.m[0], mq);
+        self.zero_test2(&z);
+    }
+
+    /// `T`'s side of [`Party::batch_open`]: for the squared values past `known`, its value share padded to each
+    /// evaluator (as `open2`); for all, its MAC share to `a'` padded with `kappa` from `seed(T, b')`.
+    fn batch_open_dealer(&mut self, a1: usize, b1: usize, x: &Au2, known: usize) {
+        let m = x.len();
+        let hc = self.next_hand();
+        let mut to_a = Vec::with_capacity(2 * (2 * m - known));
+        let mut to_b = Vec::with_capacity(2 * (m - known));
+        for q in [false, true] {
+            let tag = if q { "q" } else { "p" };
+            let (xv, xm) = if q { (&x.q.v, &x.q.m) } else { (&x.p.v, &x.p.m) };
+            let pad = |j: usize, lbl: &str| -> Vec<u64> {
+                let mut st = Stream::new(&self.pair[j], &format!("rs2/bo/{lbl}/{tag}"), hc);
+                if q { FQ::rands(&mut st, if lbl == "kappa" { m } else { m - known }) } else { FP::rands(&mut st, if lbl == "kappa" { m } else { m - known }) }
+            };
+            let (ka, kb, kappa) = (pad(a1, "k"), pad(b1, "k"), pad(b1, "kappa"));
+            let sub = |a: &[u64], b: &[u64]| if q { FQ::vsub(a, b) } else { FP::vsub(a, b) };
+            to_a.extend(sub(&xv[known..], &kb));
+            to_a.extend(sub(xm, &kappa));
+            to_b.extend(sub(&xv[known..], &ka));
+        }
+        self.net.exchange(vec![(a1, enc_u64(&to_a)), (b1, enc_u64(&to_b))], &[], Traffic::Online);
+    }
+
+    /// The evaluators' opening of `e = x - alpha` (`x` here already minus the mask) in both planes for
+    /// [`Party::batch_zero2`], with `b'` sending `a'` the coin seed `extra` in the same round. Returns, per plane, the
+    /// opened values and this side's MAC shares of them, then the other evaluator's extra words.
+    #[allow(clippy::type_complexity)]
+    fn batch_open(&mut self, t: usize, x: &Au2, known: usize, kv: Option<(Vec<u64>, Vec<u64>)>, extra: &[u64], open_tamper: Option<usize>) -> (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>) {
+        let m = x.len();
+        let (a1, b1) = ((t + 1) % 3, (t + 2) % 3);
+        let lead = self.id == a1;
+        let other = if lead { b1 } else { a1 };
+        let hc = self.next_hand();
+        let mut send = Vec::with_capacity(2 * m + 2);
+        let mut own = [Vec::new(), Vec::new()];
+        for (pi, q) in [false, true].into_iter().enumerate() {
+            let tag = if q { "q" } else { "p" };
+            let xv = if q { &x.q.v } else { &x.p.v };
+            let mut v = xv.clone();
+            if lead && known > 0 {
+                let kvv = kv.as_ref().expect("the known shares at a'");
+                let tv = if q { &kvv.1 } else { &kvv.0 };
+                for j in 0..known {
+                    v[j] = if q { FQ::add(v[j], tv[j]) } else { FP::add(v[j], tv[j]) };
+                }
+            }
+            if let (true, false, Some(j)) = (lead, q, open_tamper) {
+                if self.fire("rs_batch_open") {
+                    // `e_j - 2` for `x_j = 1`: `omega_j (e^2 + 2 e alpha)` is unchanged (`(x - 2)^2 = x^2` at `x = 1`), so only
+                    // the per-element MAC check of `e` can see it.
+                    v[j] = FP::sub(v[j], 2);
+                }
+            }
+            let mut st = Stream::new(&self.pair[t], &format!("rs2/bo/k/{tag}"), hc);
+            let k = if q { FQ::rands(&mut st, m - known) } else { FP::rands(&mut st, m - known) };
+            let mut sv = v[..known].to_vec();
+            sv.extend((known..m).map(|j| if q { FQ::add(v[j], k[j - known]) } else { FP::add(v[j], k[j - known]) }));
+            send.extend(sv);
+            own[pi] = v;
+        }
+        send.extend_from_slice(extra);
+        let from: Vec<usize> = vec![t, other];
+        let r = self.net.exchange(vec![(other, enc_u64(&send))], &from, Traffic::Online);
+        let (fd, th) = (dec_u64(&r[0]), dec_u64(&r[1]));
+        check_layout(&th, &[(m, P61), (m, M61), (extra.len(), P61)], "batch opening half");
+        let fdl = if lead { 2 * m - known } else { m - known };
+        check_layout(&fd, &[(fdl, P61), (fdl, M61)], "batch opening hand-over");
+        let mut out: Vec<Vec<u64>> = Vec::new();
+        for (pi, q) in [false, true].into_iter().enumerate() {
+            let tag = if q { "q" } else { "p" };
+            let f = &fd[pi * fdl..(pi + 1) * fdl];
+            let h = &th[pi * m..(pi + 1) * m];
+            let add = |a: u64, b: u64| if q { FQ::add(a, b) } else { FP::add(a, b) };
+            let e: Vec<u64> = (0..m).map(|j| { let s = add(own[pi][j], h[j]); if j < known { s } else { add(s, f[j - known]) } }).collect();
+            let xm = if q { &x.q.m } else { &x.p.m };
+            let me_ = if lead {
+                xm.iter().zip(&f[m - known..]).map(|(&a, &b)| add(a, b)).collect::<Vec<u64>>()
+            } else {
+                let mut st = Stream::new(&self.pair[t], &format!("rs2/bo/kappa/{tag}"), hc);
+                let kappa = if q { FQ::rands(&mut st, m) } else { FP::rands(&mut st, m) };
+                xm.iter().zip(&kappa).map(|(&a, &b)| add(a, b)).collect()
+            };
+            out.push(e);
+            out.push(me_);
+        }
+        let ex = th[2 * m..].to_vec();
+        (out[0].clone(), out[1].clone(), out[2].clone(), out[3].clone(), ex)
+    }
+
+    /// Dealer side of one plane of [`Party::batch_zero2`]'s tuple: masks `alpha` (shares from `seed(T, a')` and
+    /// `seed(T, b')`), their MAC corrections to `b'`, and the combined `s = sum_j omega_j alpha_j^2` (share of `a'` from
+    /// `seed(T, a')`, value and MAC corrections to `b'`). `rs_sq_tuple`: `s + TAMPER_DELTA` (consistent MAC). Returns `s`.
+    fn deal_batch_sq<F: Fld>(&mut self, a: usize, b: usize, c: u64, omega: &[u64], off: &mut Vec<u64>) -> u64 {
+        let m = omega.len();
+        let al_a = F::rands(&mut self.ps(a, &format!("rs2/bsq/a/{}", F::TAG), c), m);
+        let al_b = F::rands(&mut self.ps(b, &format!("rs2/bsq/b/{}", F::TAG), c), m);
+        let al = F::vadd(&al_a, &al_b);
+        let mut s = omega.iter().zip(&al).fold(0u64, |acc, (&w, &x)| F::add(acc, F::mul(w, F::mul(x, x))));
+        if F::TAG == "p" && self.fire("rs_sq_tuple") {
+            s = F::add(s, TAMPER_DELTA);
+        }
+        let kd = F::add(self.dkf::<F>(a), self.dkf::<F>(b));
+        let mut mu = self.ps(a, &format!("rs2/bsq/mac/{}", F::TAG), c);
+        let u = F::rands(&mut mu, m);
+        off.extend(al.iter().zip(&u).map(|(&x, &w)| F::sub(F::mul(kd, x), w)));
+        let (s_a, mu_s) = (F::rand(&mut mu), F::rand(&mut mu));
+        off.push(F::sub(s, s_a));
+        off.push(F::sub(F::mul(kd, s), mu_s));
+        s
+    }
+
+    /// Evaluator side of [`Party::deal_batch_sq`]: shares and MAC shares of `alpha` and of `s`.
+    #[allow(clippy::type_complexity)]
+    fn recv_batch_sq<F: Fld>(&self, t: usize, c: u64, m: usize, msg: &[u64], pos: &mut usize) -> (Vec<u64>, Vec<u64>, u64, u64) {
+        let lead = self.id == (t + 1) % 3;
+        let al = F::rands(&mut self.ps(t, &format!("rs2/bsq/{}/{}", if lead { "a" } else { "b" }, F::TAG), c), m);
+        let kd = self.dkf::<F>(t);
+        let (base, s, base_s) = if lead {
+            let mut mu = self.ps(t, &format!("rs2/bsq/mac/{}", F::TAG), c);
+            let u = F::rands(&mut mu, m);
+            let (s_a, mu_s) = (F::rand(&mut mu), F::rand(&mut mu));
+            (u, s_a, mu_s)
+        } else {
+            let v = msg[*pos..*pos + m].to_vec();
+            let (s_b, ms) = (msg[*pos + m], msg[*pos + m + 1]);
+            *pos += m + 2;
+            (v, s_b, ms)
+        };
+        let mal = base.iter().zip(&al).map(|(&u, &x)| F::add(u, F::mul(kd, x))).collect();
+        (al, mal, s, F::add(base_s, F::mul(kd, s)))
+    }
+
+    /// One plane of an evaluator's share of `sum_j omega_j sq_j^2 = sum_j omega_j (e_j^2 + 2 e_j alpha_j) + s`:
+    /// `(value share, MAC share)`.
+    #[allow(clippy::too_many_arguments)]
+    fn batch_sq_plane<F: Fld>(&self, t: usize, lead: bool, omega: &[u64], e: &[u64], al: &[u64], mal: &[u64], s: u64, ms: u64) -> (u64, u64) {
+        let k = self.kpf::<F>(t);
+        let (mut v, mut m) = (s, ms);
+        for j in 0..e.len() {
+            let ee = F::mul(e[j], e[j]);
+            let te = F::mul(omega[j], F::add(e[j], e[j]));
+            if lead {
+                v = F::add(v, F::mul(omega[j], ee));
+            }
+            v = F::add(v, F::mul(te, al[j]));
+            m = F::add(m, F::add(F::mul(F::mul(omega[j], k), ee), F::mul(te, mal[j])));
+        }
+        (v, m)
     }
 
     /// MAC-only zero test of a two-plane value under any sharing: the call's dealer hands its MAC shares to `a` padded
@@ -902,6 +1186,10 @@ mod tests {
         weaken_mac: bool,
         weaken_bits: bool,
         cubic: bool,
+        /// Every batch coin `1`: the weakened checker for deviations aimed at the batching.
+        fixed_coins: bool,
+        /// Keys with eight slots per leaf (deviations that move a point inside a leaf).
+        leaf8: bool,
     }
 
     /// An owned `SplineSpec`, with `spline_to_v2`'s `(out_frac, out_int_bits)` when the output is truncated.
@@ -976,6 +1264,8 @@ mod tests {
                     p.checks.bind = !cfg.weaken_bind;
                     p.checks.mac = !cfg.weaken_mac;
                     p.checks.bits = !cfg.weaken_bits;
+                    FIXED_COINS.with(|f| f.set(cfg.fixed_coins));
+                    LEAF8.with(|f| f.set(cfg.leaf8));
                     if let Some((class, who)) = cfg.tamper {
                         if who == id || who == 3 {
                             p.tamper = Some(class.into());
@@ -1278,16 +1568,23 @@ mod tests {
             ("rs_payload", bind, false, true),
             // The MAC half + 1 (plane p): the MAC-half check, and every MAC check of the key output's forms.
             ("rs_mac", bind_mac, true, false),
-            // A blended key (plane p value half): the one-hot check, and the MAC checks (the MAC half is unchanged).
-            ("rs_blend", bind_mac, false, true),
+            // A blended key (plane p value half, two slots of alpha's leaf; eight-slot keys): the one-hot check, and the
+            // MAC checks (the MAC half is unchanged).
+            ("rs_blend", Cfg { leaf8: true, ..bind_mac }, false, true),
+            // A key with support on two points (alpha's sibling leaf takes the leaf correction too): the one-hot check.
+            ("rs_two_point", bind_mac, false, true),
             // The dealer keys and authenticates with q_da + 2^F: the pair-value MAC and the point check.
             ("rs_dealer_q", bind_mac, false, true),
             // An evaluator shifts by q_ab + 2^F: its key share is read one bucket off; the output's MAC check.
             ("rs_eval_q", mac, false, true),
-            // Plane-mixed carry: plane q deals the wrong carry (key, payload, bits of that plane follow it).
-            ("rs_carry_q", bits, false, true),
+            // Plane-mixed carry: plane q deals the wrong carry (key, payload, bits of that plane follow it; the plane-q point
+            // moves inside alpha's leaf, so eight-slot keys).
+            ("rs_carry_q", Cfg { leaf8: true, ..bits }, false, true),
             // Plane-mixed payload: plane q reads r_low + 1.
             ("rs_payload_q", bind, false, true),
+            // Aimed at the batch: two elements deal the bits (and payloads) of S + 1 and S - 1, errors that cancel in a
+            // fixed combination of the carry checks; the weakened checker combines with coins all 1.
+            ("rs_cancel", Cfg { fixed_coins: true, ..Default::default() }, false, false),
         ] {
             for (first, x0) in [("steep", X_STEEP), ("flat", X_FLAT)] {
                 let tag = format!("dev-{class}-{first}");
@@ -1316,6 +1613,59 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// An error in one gate of a batch: the key point one bucket off on the middle element of 64-element calls. The real
+    /// checker aborts every call; with the binding checks off the call completes with exactly that element wrong and
+    /// every other element the exact honest output.
+    #[test]
+    fn rejects_an_error_in_one_gate_of_a_batch() {
+        let spec = Spec::one(steep_table(), 19, 21);
+        let ts: Vec<Vec<i128>> = (0..3).map(|r| (0..64).map(|i| X_STEEP + i * 4099 + r * 17).collect()).collect();
+        let real = run("batch-mid", Cfg { tamper: Some(("rs_point_mid", 3)), ..Default::default() }, &spec, &ts);
+        assert!(real.iter().all(|o| *o == Outcome::Abort), "{real:?}");
+        let w = run("batch-mid", Cfg { tamper: Some(("rs_point_mid", 3)), weaken_bind: true, ..Default::default() }, &spec, &ts);
+        for (o, xs) in w.iter().zip(&ts) {
+            let Outcome::Out { y, call, .. } = o else { panic!("{o:?}") };
+            let pr = predict("batch-mid", *call, &spec, xs);
+            for (i, (y, p)) in y.iter().zip(&pr).enumerate() {
+                if i == 32 {
+                    assert!(!p.2.contains(y), "the shifted element is still in the honest band");
+                } else {
+                    assert_eq!(*y, p.3, "element {i} moved");
+                }
+            }
+        }
+    }
+
+    /// The key dealer, as the batched opening's lead, moves its half of `e` by `-2` on a dealt bit equal to `1` (whose
+    /// square-dealer share it computes itself), a shift that leaves `Z` unchanged: the per-element MAC check of `e`
+    /// rejects it on flat and steep inputs alike; with the MAC checks off it is accepted (the opened `e` is wrong and
+    /// nothing else notices).
+    #[test]
+    fn rejects_a_wrong_half_in_the_batched_opening() {
+        let spec = Spec::one(steep_table(), 19, 21);
+        for xs in [vec![X_STEEP, X_STEEP + 999], vec![X_FLAT, X_FLAT + 999]] {
+            let real = run("batch-open", Cfg { tamper: Some(("rs_batch_open", 3)), ..Default::default() }, &spec, &[xs.clone(), xs.clone()]);
+            assert!(real.iter().all(|o| *o == Outcome::Abort), "{real:?}");
+            let w = run("batch-open", Cfg { tamper: Some(("rs_batch_open", 3)), weaken_mac: true, ..Default::default() }, &spec, &[xs.clone()]);
+            assert!(matches!(w[0], Outcome::Out { .. }), "{w:?}");
+        }
+    }
+
+    /// The degree-0 key of a one-tick table under the point deviation: rejected; weakened, the output is another
+    /// bucket's value.
+    #[test]
+    fn rejects_a_shifted_point_on_a_one_tick_table() {
+        let (t, f) = one_tick_table();
+        let spec = Spec::one(t, 0, 12);
+        let xs = vec![-2040i128, 7, 300, 2000];
+        let real = run("onetick-point", Cfg { tamper: Some(("rs_point", 3)), ..Default::default() }, &spec, &[xs.clone()]);
+        assert_eq!(real, vec![Outcome::Abort]);
+        let w = run("onetick-point", Cfg { tamper: Some(("rs_point", 3)), weaken_bind: true, ..Default::default() }, &spec, &[xs.clone()]);
+        let ys = w[0].ys();
+        assert_ne!(ys[0], f(xs[0] as i64) as i128, "the shifted point read the honest bucket");
+        assert_eq!(&ys[1..], &xs[1..].iter().map(|&x| f(x as i64) as i128).collect::<Vec<_>>()[..]);
     }
 
     /// The cubic point check (sacrificed degree-3 tuples) rejects the point one bucket off, and its own bad tuple; with
@@ -1349,9 +1699,11 @@ mod tests {
         }
     }
 
-    /// The zero test's hand-over is padded: no custodian reads its own missing key part `-Delta_r`. Under
-    /// [`PointCheck::Cubic`] the zero test's dealer is the key dealer `d`, whose MAC share of the unit test `C_0 - 1` is
-    /// the bare constant term `-Delta_(d+1)`; with the raw hand-over (`raw_handover`) custodian `d + 1` reads it.
+    /// The zero test's hand-over is padded: no custodian reads its own missing key part `-Delta_r`. The tested value is
+    /// `w = x - 1` for `x = 1` held by the two custodians other than the zero test's dealer, so the dealer's MAC share of
+    /// `w` is the bare constant term `-Delta_(dealer+1)`; with the raw hand-over (`raw_handover`) custodian
+    /// `dealer + 1` reads it. (Inside `spline_v2` the single tested value is a coin combination whose dealer share is
+    /// also masked by its square-mask MAC shares; the padding does not rely on that.)
     #[test]
     fn zero_test2_hand_over_does_not_reveal_a_key_part() {
         for raw in [false, true] {
@@ -1369,14 +1721,12 @@ mod tests {
                         let pair: [[u8; 32]; 3] = std::array::from_fn(|j| if j == id { [0u8; 32] } else { seed(&tag, id, j) });
                         let mut p = Party::new(Mesh::start(id, &dir, false).unwrap(), pair, seed(&tag, id, id + 10));
                         p.raw_handover = raw;
-                        let tabs = [steep_table()];
-                        let spec = SplineSpec { tables: &tabs, tab_of: None, in_frac: 19, val_bits: 21 };
                         // Calls rotate the zero test's dealer through every custodian.
-                        for r in 0..3 {
-                            let xa = p.pair_value(1, 2, &[X_STEEP + r, X_FLAT]);
-                            // The cubic variant's extra gate makes the zero test's dealer the key dealer, whose share
-                            // of `C_0 - 1` is the bare constant term `-Delta_(d+1)`.
-                            let _ = p.spline_rns(&spec, &xa, PointCheck::Cubic);
+                        for _ in 0..3 {
+                            let dz = (p.call % 3) as usize;
+                            let x = p.pair_value((dz + 1) % 3, (dz + 2) % 3, &[1]);
+                            let w = p.add_const2(&x, -1);
+                            p.zero_test2(&w);
                         }
                         p.flush();
                         (std::mem::take(&mut p.zero_test_seen), p.dk, p.dk_q)
@@ -1504,8 +1854,8 @@ mod tests {
             let model: u64 = items.iter().map(|i| i.1).sum();
             let line: Vec<String> = items.iter().map(|(k, v)| format!("{k} {:.1}", *v as f64 / ne as f64)).collect();
             eprintln!("spline_v2 cost {name}: {:.1} bytes per gate, {rounds} rounds; itemized: {}", bytes as f64 / ne as f64, line.join(", "));
-            // The flush: one 32-byte digest each way per pair that recorded something.
-            assert!(bytes >= model && bytes - model <= 6 * 32, "{name}: measured {bytes} against the itemization {model}");
+            // Beyond the itemization: the flush digests and the message framing, a constant per call.
+            assert!(bytes >= model && bytes - model <= 1024, "{name}: measured {bytes} against the itemization {model}");
         }
     }
 }
