@@ -24,8 +24,8 @@ namespace Dsig.Compiler.PanCatenaWeld
 
 set_option autoImplicit false
 
-/-- The operations the word backend lowers: all of them. -/
-def BOp.WordOk : BOp → Prop := fun _ => True
+/-- The operations the word backend lowers: `BOp.IsWord` (every operation except `div`/`rem`). -/
+def BOp.WordOk : BOp → Prop := BOp.IsWord
 
 /-- Word regions whose primitive operations the word backend lowers. -/
 def Region.WordBackendOk : {a b : Nat} → Region a b → Prop
@@ -41,10 +41,12 @@ def Region.WordBackendOk : {a b : Nat} → Region a b → Prop
   | _, _, .lut _ => False
   | _, _, .optic _ _ => False
 
-def BOp.wordOkB : BOp → Bool := fun _ => true
+def BOp.wordOkB : BOp → Bool
+  | .div | .rem => false
+  | _ => true
 
 theorem BOp.wordOkB_iff (op : BOp) : op.wordOkB = true ↔ op.WordOk := by
-  simp [BOp.wordOkB, BOp.WordOk]
+  cases op <;> simp [BOp.wordOkB, BOp.WordOk, BOp.IsWord]
 
 /-- `WordBackendOk` as a computation, for an emitter choosing the backend. -/
 def Region.wordBackendOkB : {a b : Nat} → Region a b → Bool
@@ -147,14 +149,25 @@ theorem eq_of_sub (a b : Nat) :
   simp only [evalBOp, W64]
   constructor <;> by_cases h : a % 18446744073709551616 = b % 18446744073709551616 <;> simp [h] <;> omega
 
+theorem notLower_of_ltu (a b : Nat) :
+    (if evalBOp .ltu a b ≠ 0 then 0 else 1) = evalBOp .notLower a b := by
+  simp only [evalBOp, W64]
+  by_cases h : a % 18446744073709551616 < b % 18446744073709551616
+  · have h' : ¬ (b % 18446744073709551616 ≤ a % 18446744073709551616) := by omega
+    simp [h, h']
+  · have h' : b % 18446744073709551616 ≤ a % 18446744073709551616 := by omega
+    simp [h, h']
+
 /-- The gates of one operation on two word wires. A shift by `0 < k < 64` multiplies by the
-constant `2^k` (`shl`, low word) or `2^(64 − k)` (`lsr`, high word of the 128-bit product); a
-shift by `0` is the operand and a shift by `64` or more is `0`. -/
+constant `2^k` (`shl`, low word) or `2^(64 − k)` (`lsr`, high word of the 128-bit product); `asr`
+adds the high-bit sign-fill mask when `x ≥ 2^63`; a shift by `0` is the operand. -/
 def wprimG (k : WConsts) : BOp → Nat → Nat → Ws → Nat × Ws
   | .add, x, y, gs => wgate (.add x y) gs
   | .sub, x, y, gs => wgate (.sub x y) gs
   | .ltu, x, y, gs => wgate (.ltu x y) gs
+  | .notLower, x, y, gs => let c := wgate (.ltu x y) gs; wgate (.mux c.1 k.zero k.one) c.2
   | .mul, x, y, gs => wgate (.mul x y) gs
+  | .div, _, _, gs | .rem, _, _, gs => (k.zero, gs)
   | .and, x, y, gs => wgate (.and x y) gs
   | .or, x, y, gs => wgate (.or x y) gs
   | .xor, x, y, gs => wgate (.xor x y) gs
@@ -166,12 +179,29 @@ def wprimG (k : WConsts) : BOp → Nat → Nat → Ws → Nat × Ws
   | .lsr n, x, _, gs =>
     if n = 0 then (x, gs) else if 64 ≤ n then (k.zero, gs)
     else let c := wgate (.const (2 ^ (64 - n))) gs; wgate (.mulh x c.1) c.2
+  | .asr n, x, _, gs =>
+    if n = 0 then (x, gs)
+    else if 64 ≤ n then
+      let s := wgate (.const 9223372036854775808) gs
+      let nonneg := wgate (.ltu x s.1) s.2
+      let ones := wgate (.const 18446744073709551615) nonneg.2
+      wgate (.mux nonneg.1 k.zero ones.1) ones.2
+    else
+      let c := wgate (.const (2 ^ (64 - n))) gs
+      let shifted := wgate (.mulh x c.1) c.2
+      let s := wgate (.const 9223372036854775808) shifted.2
+      let nonneg := wgate (.ltu x s.1) s.2
+      let mask := wgate (.const (W64 - 2 ^ (64 - n))) nonneg.2
+      let fill := wgate (.add shifted.1 mask.1) mask.2
+      wgate (.mux nonneg.1 shifted.1 fill.1) fill.2
 
 def wprimCost : BOp → Nat
   | .add | .sub | .ltu | .mul | .and | .or | .xor => 1
-  | .eq | .ne | .shl _ | .lsr _ => 2
+  | .notLower | .eq | .ne | .shl _ | .lsr _ => 2
+  | .asr _ => 7
+  | .div | .rem => 0
 
-theorem shl_val (a n : Nat) (ha : a < W64) (h0 : n ≠ 0) (h64 : n < 64) :
+theorem shl_val (a n : Nat) (h64 : n < 64) :
     evalBOp .mul a (2 ^ n % W64) = evalBOp (.shl n) a 0 := by
   have : 2 ^ n < W64 := Nat.pow_lt_pow_right (a := 2) (by decide) h64
   simp only [evalBOp, Nat.mod_eq_of_lt this]
@@ -200,7 +230,7 @@ theorem lsr_big (a n : Nat) (h64 : 64 ≤ n) : evalBOp (.lsr n) a 0 = 0 := by
 theorem wireR_lt {gs : Ws} {x a : Nat} (hx : WireR pin gs x a) : a < W64 := by
   rw [← hx.2]; exact evalW_lt pin gs x
 
-theorem wprimG_spec {gs : Ws} {k : WConsts} (hk : WConstsR pin gs k) (op : BOp) (_hop : op.WordOk)
+theorem wprimG_spec {gs : Ws} {k : WConsts} (hk : WConstsR pin gs k) (op : BOp) (hop : op.WordOk)
     {x y a b : Nat} (hx : WireR pin gs x a) (hy : WireR pin gs y b) :
     WStep gs (wprimG k op x y gs).2 ∧ WireR pin (wprimG k op x y gs).2 (wprimG k op x y gs).1 (evalBOp op a b) ∧
       (wprimG k op x y gs).2.length ≤ gs.length + wprimCost op := by
@@ -217,10 +247,17 @@ theorem wprimG_spec {gs : Ws} {k : WConsts} (hk : WConstsR pin gs k) (op : BOp) 
     obtain ⟨s, w⟩ := wgate2_spec (pin := pin) WGate.ltu .ltu (fun _ _ _ => rfl)
       (fun _ _ _ h1 h2 => ⟨h1, h2⟩) (fun _ _ => by simp) hx hy
     exact ⟨s, w, Nat.le_of_eq (wgate_length _ _)⟩
+  | notLower =>
+    obtain ⟨s1, w1⟩ := wgate2_spec (pin := pin) WGate.ltu .ltu (fun _ _ _ => rfl)
+      (fun _ _ _ h1 h2 => ⟨h1, h2⟩) (fun _ _ => by simp) hx hy
+    obtain ⟨s2, w2⟩ := wmux_spec w1 (hk.1.mono s1) (hk.2.mono s1)
+    exact ⟨s1.trans s2, w2.cast (notLower_of_ltu a b), by simp only [wprimG, wgate_length, wprimCost]; omega⟩
   | mul =>
     obtain ⟨s, w⟩ := wgate2_spec (pin := pin) WGate.mul .mul (fun _ _ _ => rfl)
       (fun _ _ _ h1 h2 => ⟨h1, h2⟩) (fun _ _ => by simp) hx hy
     exact ⟨s, w, Nat.le_of_eq (wgate_length _ _)⟩
+  | div => exact False.elim hop
+  | rem => exact False.elim hop
   | and =>
     obtain ⟨s, w⟩ := wgate2_spec (pin := pin) WGate.and .and (fun _ _ _ => rfl)
       (fun _ _ _ h1 h2 => ⟨h1, h2⟩) (fun _ _ => by simp) hx hy
@@ -257,7 +294,7 @@ theorem wprimG_spec {gs : Ws} {k : WConsts} (hk : WConstsR pin gs k) (op : BOp) 
         have wc := (wgate_wireR pin (.const (2 ^ n)) gs)
         obtain ⟨s2, w2⟩ := wgate2_spec (pin := pin) WGate.mul .mul (fun _ _ _ => rfl)
           (fun _ _ _ h1 h2 => ⟨h1, h2⟩) (fun _ _ => by simp) (hx.mono sc) wc
-        refine ⟨sc.trans s2, w2.cast (shl_val a n ha h0 (by omega)), ?_⟩
+        refine ⟨sc.trans s2, w2.cast (shl_val a n (by omega)), ?_⟩
         simp only [wgate_length, wprimCost]; omega
   | lsr n =>
     have hb : evalBOp (.lsr n) a b = evalBOp (.lsr n) a 0 := rfl
@@ -284,6 +321,89 @@ theorem wprimG_spec {gs : Ws} {k : WConsts} (hk : WConstsR pin gs k) (op : BOp) 
             (wv pin (wgate (.const (2 ^ (64 - n))) gs).2 (wgate (.const (2 ^ (64 - n))) gs).1) = _
           rw [(hx.mono sc).2, wc.2]
           exact lsr_val a n ha h0 (by omega)
+        · simp only [wgate_length, wprimCost]; omega
+  | asr n =>
+    have hb : evalBOp (.asr n) a b = evalBOp (.asr n) a 0 := rfl
+    rw [hb]
+    by_cases h0 : n = 0
+    · subst h0
+      simp only [wprimG, ↓reduceIte]
+      refine ⟨WStep.refl gs, hx.cast ?_, by simp [wprimCost]⟩
+      simp only [evalBOp, Nat.pow_zero, Nat.div_one, Nat.sub_zero, Nat.mod_eq_of_lt ha]
+      have hW : W64 - 2 ^ 64 = 0 := by decide
+      split <;> simp [hW]
+    · by_cases h64 : 64 ≤ n
+      · simp only [wprimG, h0, h64, ↓reduceIte]
+        let g1 := wgate (.const 9223372036854775808) gs
+        let g2 := wgate (.ltu x g1.1) g1.2
+        let g3 := wgate (.const 18446744073709551615) g2.2
+        have s1 : WStep gs g1.2 := wgate_step (g := .const 9223372036854775808) (gs := gs) trivial (by simp)
+        have w1 : WireR pin g1.2 g1.1 9223372036854775808 :=
+          (wgate_wireR pin (.const 9223372036854775808) gs).cast (by decide : 9223372036854775808 % W64 = 9223372036854775808)
+        obtain ⟨s2, w2⟩ := wgate2_spec (pin := pin) WGate.ltu .ltu (fun _ _ _ => rfl)
+          (fun _ _ _ h1 h2 => ⟨h1, h2⟩) (fun _ _ => by simp) (hx.mono s1) w1
+        have s12 : WStep gs g2.2 := s1.trans s2
+        have s3 : WStep g2.2 g3.2 := wgate_step (g := .const 18446744073709551615) (gs := g2.2) trivial (by simp)
+        have w3 : WireR pin g3.2 g3.1 (W64 - 1) :=
+          (wgate_wireR pin (.const 18446744073709551615) g2.2).cast (by decide : 18446744073709551615 % W64 = W64 - 1)
+        have s123 : WStep gs g3.2 := s12.trans s3
+        obtain ⟨s4, w4⟩ := wmux_spec (w2.mono s3) (hk.1.mono s123) w3
+        refine ⟨s123.trans s4, w4.cast ?_, ?_⟩
+        · have hsub : 64 - n = 0 := by omega
+          have hpow : W64 ≤ 2 ^ n := by rw [W64_eq]; exact Nat.pow_le_pow_right (by decide) h64
+          have hdiv : a / 2 ^ n = 0 := Nat.div_eq_of_lt (Nat.lt_of_lt_of_le ha hpow)
+          simp only [evalBOp, Nat.mod_eq_of_lt ha, hsub, hdiv, Nat.pow_zero, Nat.zero_add]
+          have hs : 9223372036854775808 % W64 = 9223372036854775808 := by decide
+          rw [hs]
+          by_cases hneg : a < 9223372036854775808 <;> simp [hneg]
+        · simp only [wgate_length, wprimCost]; omega
+      · simp only [wprimG, h0, h64, ↓reduceIte]
+        let g1 := wgate (.const (2 ^ (64 - n))) gs
+        let g2 := wgate (.mulh x g1.1) g1.2
+        let g3 := wgate (.const 9223372036854775808) g2.2
+        let g4 := wgate (.ltu x g3.1) g3.2
+        let g5 := wgate (.const (W64 - 2 ^ (64 - n))) g4.2
+        let g6 := wgate (.add g2.1 g5.1) g5.2
+        have s1 : WStep gs g1.2 := wgate_step (g := .const (2 ^ (64 - n))) (gs := gs) trivial (by simp)
+        have w1 := wgate_wireR pin (.const (2 ^ (64 - n))) gs
+        have hm : ∀ (x y : Nat) (acc : List Nat), (WGate.mulh x y).val pin acc = mulHi (acc.getD x 0) (acc.getD y 0) :=
+          fun _ _ _ => rfl
+        have s2 : WStep g1.2 g2.2 := wgate_step (g := .mulh x g1.1) (gs := g1.2) ⟨(hx.mono s1).1, w1.1⟩ (by simp)
+        have w2_raw := wgate_wireR pin (.mulh x g1.1) g1.2
+        have w2 : WireR pin g2.2 g2.1 (a / 2 ^ n) := by
+          refine w2_raw.cast ?_
+          rw [hm]
+          show mulHi (wv pin g1.2 x) (wv pin g1.2 g1.1) = a / 2 ^ n
+          rw [(hx.mono s1).2, w1.2]
+          have := lsr_val a n ha h0 (by omega)
+          simpa [WGate.val, evalBOp, Nat.mod_eq_of_lt ha] using this
+        have s12 : WStep gs g2.2 := s1.trans s2
+        have s3 : WStep g2.2 g3.2 := wgate_step (g := .const 9223372036854775808) (gs := g2.2) trivial (by simp)
+        have w3 : WireR pin g3.2 g3.1 9223372036854775808 :=
+          (wgate_wireR pin (.const 9223372036854775808) g2.2).cast (by decide : 9223372036854775808 % W64 = 9223372036854775808)
+        have s123 : WStep gs g3.2 := s12.trans s3
+        obtain ⟨s4, w4⟩ := wgate2_spec (pin := pin) WGate.ltu .ltu (fun _ _ _ => rfl)
+          (fun _ _ _ h1 h2 => ⟨h1, h2⟩) (fun _ _ => by simp) (hx.mono s123) w3
+        have s1234 : WStep gs g4.2 := s123.trans s4
+        have hmasklt : W64 - 2 ^ (64 - n) < W64 := by
+          have hpos : 0 < 2 ^ (64 - n) := Nat.two_pow_pos _
+          womega
+        have s5 : WStep g4.2 g5.2 := wgate_step (g := .const (W64 - 2 ^ (64 - n))) (gs := g4.2) trivial (by simp)
+        have w5 : WireR pin g5.2 g5.1 (W64 - 2 ^ (64 - n)) :=
+          (wgate_wireR pin (.const (W64 - 2 ^ (64 - n))) g4.2).cast (Nat.mod_eq_of_lt hmasklt)
+        have s12345 : WStep gs g5.2 := s1234.trans s5
+        obtain ⟨s6, w6⟩ := wgate2_spec (pin := pin) WGate.add .add (fun _ _ _ => rfl)
+          (fun _ _ _ h1 h2 => ⟨h1, h2⟩) (fun _ _ => by simp) (w2.mono (s3.trans (s4.trans s5))) w5
+        have s123456 : WStep gs g6.2 := s12345.trans s6
+        obtain ⟨s7, w7⟩ := wmux_spec (w4.mono (s5.trans s6)) (w2.mono (s3.trans (s4.trans (s5.trans s6)))) w6
+        refine ⟨s123456.trans s7, w7.cast ?_, ?_⟩
+        · simp only [evalBOp, Nat.mod_eq_of_lt ha]
+          have hs : 9223372036854775808 % W64 = 9223372036854775808 := by decide
+          rw [hs]
+          by_cases hneg : a < 9223372036854775808
+          · simp [hneg]
+          · simp only [hneg, ↓reduceIte, ne_eq, not_true_eq_false]
+            exact Nat.mod_eq_of_lt (asr_neg_lt a n ha)
         · simp only [wgate_length, wprimCost]; omega
 
 /-- `if c ≠ 0 then t else e` on each of `m` word wires. -/

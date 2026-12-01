@@ -17,10 +17,10 @@ namespace Dsig.Compiler.PanCatenaWeld
 
 set_option autoImplicit false
 
-/-- Regions over 64-bit words: no field tensor box, table read or optic, and constants below
-`W64`. -/
+/-- Regions over 64-bit words lowered by `RegionDescriptor`: `BOp.IsWord` ops (no `div`/`rem`),
+no field tensor box, table read or optic, and constants below `W64`. -/
 def Region.IsWord : {a b : Nat} → Region a b → Prop
-  | _, _, .prim _ => True
+  | _, _, .prim op => op.IsWord
   | _, _, .const c => c < W64
   | _, _, .wire _ => True
   | _, _, .seq f g => f.IsWord ∧ g.IsWord
@@ -32,11 +32,11 @@ def Region.IsWord : {a b : Nat} → Region a b → Prop
   | _, _, .lut _ => False
   | _, _, .optic _ _ => False
 
-/-- Every constant of the expression is a word. -/
+/-- Every constant of the expression is a word and every primitive op is in `BOp.IsWord`. -/
 def PureExp.constsOk {k : Nat} : PureExp k → Prop
   | .const c => c < W64
   | .var _ => True
-  | .bin _ a b => a.constsOk ∧ b.constsOk
+  | .bin op a b => op.IsWord ∧ a.constsOk ∧ b.constsOk
 
 /-- Every constant of the statement is a word. -/
 def PureStmt.constsOk {k : Nat} : PureStmt k → Prop
@@ -48,7 +48,7 @@ def PureStmt.constsOk {k : Nat} : PureStmt k → Prop
 theorem lowerExp_isWord {k : Nat} : ∀ e : PureExp k, e.constsOk → (lowerExp e).IsWord
   | .const _, h => ⟨trivial, h⟩
   | .var _, _ => trivial
-  | .bin _ a b, h => ⟨trivial, ⟨lowerExp_isWord a h.1, lowerExp_isWord b h.2⟩, trivial⟩
+  | .bin _ a b, h => ⟨trivial, ⟨lowerExp_isWord a h.2.1, lowerExp_isWord b h.2.2⟩, h.1⟩
 
 /-- A pure statement whose constants are words lowers to a word region. -/
 theorem lowerPanToRegion_isWord {k : Nat} : ∀ s : PureStmt k, s.constsOk → (lowerPanToRegion s).IsWord
@@ -177,8 +177,8 @@ theorem lowerRegion_spec {k : Consts} : ∀ {a b : Nat} (r : Region a b), r.IsWo
         (∀ j, WordR pin (lowerRegion k r ws gs).2 ((lowerRegion k r ws gs).1 j)
           (BitVec.ofNat 64 (r.eval v j))) ∧
         (∀ j, r.eval v j < W64) ∧ (lowerRegion k r ws gs).2.length ≤ gs.length + gateCost r
-  | _, _, .prim op, _, ws, v, gs, hk, hv, hw => by
-    obtain ⟨s, w⟩ := primG_spec hk op (hw ⟨0, by decide⟩) (hw ⟨1, by decide⟩)
+  | _, _, .prim op, hop, ws, v, gs, hk, hv, hw => by
+    obtain ⟨s, w⟩ := primG_spec hk op hop (hw ⟨0, by decide⟩) (hw ⟨1, by decide⟩)
     refine ⟨s, fun _ => w.cast (evalBOp_word op _ _ (hv _) (hv _)).symm, fun _ => evalBOp_lt _ _ _, ?_⟩
     exact primG_length k op _ _ gs (hw _).length (hw _).length
   | _, _, .const c, hc, _, _, gs, hk, _, _ =>

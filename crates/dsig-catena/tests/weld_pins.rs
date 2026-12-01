@@ -24,11 +24,10 @@ use catena_lang::codegen::GpuDialect;
 use dsig_catena::{CatenaProgram, catena_to_region, eval_u64, sources};
 use dsig_field::rng::{SplitMix64, XofRng};
 use dsig_field::{Fp, Transcript};
-use dsig_hypergraph::LoadError;
 use dsig_hypergraph::pancake_catena_weld::{
-    LORA_PARAMS, Node, ProofSpec, Region, Val, WeldError, agentic_pipeline, fill_witness, layout,
-    lower_region_to_circuit, packet_tag, pinned_region, pinned_region_circuit, prove_region,
-    region_lean_term, region_witness,
+    LORA_PARAMS, Node, Port, ProofSpec, Region, Val, WeldError, agentic_pipeline, fill_witness,
+    layout, lower_region_to_circuit, packet_tag, pinned_region, pinned_region_circuit,
+    prove_region, region_lean_term, region_witness, verify_region,
 };
 
 const LEAN_FILE: &str = concat!(
@@ -548,10 +547,9 @@ fn hint_table_fills_the_honest_witness_on_the_samples() {
     }
 }
 
-/// Tooth (a region edited after pinning): the genuine tile row with its divisor constant changed
-/// is a well-typed region that the Rust lowering this replaced would have lowered and proved; it
-/// has no pinned circuit, so the circuit lookup, the witness and the prover refuse it before any
-/// proving. The genuine region is pinned, at its widths only.
+/// Dynamic `dsigc` lowering handles an unseen edited region (dividing by 15 instead of 16)
+/// end-to-end while keeping circuit binding (the genuine verifier rejects the edited proof) and
+/// still rejecting malformed/ill-typed or >59-bit-width regions.
 #[test]
 fn edited_region_is_refused() {
     let tile = compile(sources::qwen35_tile_hip(), &[ROW]);
@@ -559,7 +557,7 @@ fn edited_region_is_refused() {
     let spec = ProofSpec {
         input_bits: vec![32, 32],
     };
-    assert!(pinned_region_circuit(&genuine, &spec).is_ok());
+    let vc_genuine = lower_region_to_circuit(&genuine, &spec).unwrap();
     let mut edited = genuine.clone();
     let k = edited
         .nodes
@@ -568,29 +566,38 @@ fn edited_region_is_refused() {
         .expect("the tile row divides by the constant 16");
     edited.nodes[k] = Node::Const(15);
     edited.check().unwrap();
-    assert!(pinned_region_circuit(&edited, &spec).is_err());
-    let unpinned =
-        |r: Result<(), WeldError>| matches!(r, Err(WeldError::Load(LoadError::Unpinned)));
-    assert!(unpinned(
-        lower_region_to_circuit(&edited, &spec).map(|_| ())
-    ));
-    let ins = [Val::W(37), Val::W(5)];
-    assert!(unpinned(region_witness(&edited, &spec, &ins).map(|_| ())));
-    let proved = prove_region(
+
+    // Unseen valid region lowers, witnesses, proves, and verifies dynamically via `dsigc`.
+    let vc_edited = lower_region_to_circuit(&edited, &spec).unwrap();
+    let ins = [Val::W(30), Val::W(5)];
+    let _w = region_witness(&edited, &spec, &ins).unwrap();
+    let (_, outs, proof) = prove_region(
         &edited,
         &spec,
         &ins,
         &mut Transcript::new(b"t"),
         &mut XofRng::from_seed([0; 32]),
-    );
-    assert!(unpinned(proved.map(|_| ())));
-    assert!(
-        pinned_region_circuit(
+    )
+    .unwrap();
+    assert_eq!(outs, vec![Val::W(30 / 15 + 10)]);
+    verify_region(&vc_edited, &ins, &outs, &proof, &mut Transcript::new(b"t")).unwrap();
+    // Circuit binding: genuine verifier (divisor 16, output 11) rejects the edited proof.
+    assert!(verify_region(&vc_genuine, &ins, &outs, &proof, &mut Transcript::new(b"t")).is_err());
+
+    // Malformed / ill-typed region and >59-bit widths are still refused.
+    let mut malformed = genuine.clone();
+    malformed.outputs = vec![Port::In(99)];
+    assert!(matches!(
+        lower_region_to_circuit(&malformed, &spec),
+        Err(WeldError::Port(_))
+    ));
+    assert!(matches!(
+        lower_region_to_circuit(
             &genuine,
             &ProofSpec {
-                input_bits: vec![32, 31]
+                input_bits: vec![60, 32],
             }
-        )
-        .is_err()
-    );
+        ),
+        Err(WeldError::Width(_))
+    ));
 }

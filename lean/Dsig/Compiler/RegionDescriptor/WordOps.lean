@@ -8,6 +8,18 @@ bits of a `BitVec 64`; the builders are specified against `BitVec` operations. `
 one `BOp` of `Dsig.Compiler.PanCatenaWeld`, and `primG_spec` with `evalBOp_word` says its wires
 carry `evalBOp` of the operand values. -/
 
+namespace Dsig.Compiler.PanCatenaWeld
+
+set_option autoImplicit false
+
+/-- The `BOp`s lowered by the `RegionDescriptor` bit-gate and word-gate backends
+(every operation except restoring unsigned `div`/`rem`). -/
+def BOp.IsWord : BOp → Prop
+  | .div | .rem => False
+  | _ => True
+
+end Dsig.Compiler.PanCatenaWeld
+
 namespace Dsig.Compiler.RegionDescriptor
 
 open Dsig.Compiler.PanCatenaWeld
@@ -212,6 +224,10 @@ def wShl (k : Consts) (a : List Nat) (n : Nat) : List Nat :=
 def wLsr (k : Consts) (a : List Nat) (n : Nat) : List Nat :=
   wireWord (fun i => if n + i < 64 then a.getD (n + i) 0 else k.ff)
 
+/-- `a.sshiftRight n`: bit `i` is bit `n + i` of `a`, and the sign bit (bit 63) from bit `64 - n` up. -/
+def wAsr (a : List Nat) (n : Nat) : List Nat :=
+  wireWord (fun i => if n + i < 64 then a.getD (n + i) 0 else a.getD 63 0)
+
 theorem wShl_spec {gs : Gs} {k : Consts} (hk : ConstsR pin gs k) {a : List Nat}
     {x : BitVec 64} (ha : WordR pin gs a x) (n : Nat) : WordR pin gs (wShl k a n) (x <<< n) := by
   refine wireWord_spec (fun i hi => ?_)
@@ -229,6 +245,16 @@ theorem wLsr_spec {gs : Gs} {k : Consts} (hk : ConstsR pin gs k) {a : List Nat}
     exact hk.2.cast (by
       have : x.getLsbD (n + i) = false := BitVec.getLsbD_of_ge x (n + i) (by omega)
       simp [-BitVec.getLsbD_eq_getElem, this])
+
+theorem wAsr_spec {gs : Gs} {a : List Nat} {x : BitVec 64} (ha : WordR pin gs a x) (n : Nat) :
+    WordR pin gs (wAsr a n) (x.sshiftRight n) := by
+  refine wireWord_spec (fun i hi => ?_)
+  by_cases h : n + i < 64
+  · simp only [h, ↓reduceIte]
+    exact (ha.bit h).cast (by simp [-BitVec.getLsbD_eq_getElem, BitVec.getLsbD_sshiftRight, hi, h])
+  · simp only [h, ↓reduceIte]
+    exact (ha.bit (i := 63) (by decide)).cast (by
+      simp [-BitVec.getLsbD_eq_getElem, BitVec.getLsbD_sshiftRight, BitVec.msb_eq_getLsbD_last, hi, h])
 
 /-! ## Arithmetic and comparisons -/
 
@@ -321,12 +347,16 @@ def wordBOp : BOp → BitVec 64 → BitVec 64 → BitVec 64
   | .add, x, y => x + y
   | .sub, x, y => x - y
   | .mul, x, y => x * y
+  | .div, x, y => if y == 0#64 then BitVec.allOnes 64 else x / y
+  | .rem, x, y => if y == 0#64 then x else x % y
   | .and, x, y => x &&& y
   | .or, x, y => x ||| y
   | .xor, x, y => x ^^^ y
   | .shl n, x, _ => x <<< n
   | .lsr n, x, _ => x >>> n
+  | .asr n, x, _ => x.sshiftRight n
   | .ltu, x, y => boolWord (!BitVec.carry 64 x (~~~y) true)
+  | .notLower, x, y => boolWord (BitVec.carry 64 x (~~~y) true)
   | .eq, x, y => boolWord (x == y)
   | .ne, x, y => boolWord (!(x == y))
 
@@ -335,17 +365,20 @@ def primG (k : Consts) : BOp → List Nat → List Nat → Gs → List Nat × Gs
   | .add, a, b, gs => let r := wAddC k.ff a b gs; (r.1.1, r.2)
   | .sub, a, b, gs => let r := wSubC k a b gs; (r.1.1, r.2)
   | .mul, a, b, gs => mulG k a b gs
+  | .div, _, _, gs | .rem, _, _, gs => (wConst k 0#64, gs)
   | .and, a, b, gs => wAnd a b gs
   | .or, a, b, gs => wOr a b gs
   | .xor, a, b, gs => wXor a b gs
   | .shl n, a, _, gs => (wShl k a n, gs)
   | .lsr n, a, _, gs => (wLsr k a n, gs)
+  | .asr n, a, _, gs => (wAsr a n, gs)
   | .ltu, a, b, gs => let r := wSubC k a b gs; let c := bNot r.1.2 r.2; (wBool k c.1, c.2)
+  | .notLower, a, b, gs => let r := wSubC k a b gs; (wBool k r.1.2, r.2)
   | .eq, a, b, gs => let e := wEq k a b gs; (wBool k e.1, e.2)
   | .ne, a, b, gs => let e := wEq k a b gs; let c := bNot e.1 e.2; (wBool k c.1, c.2)
 
-theorem primG_spec {gs : Gs} {k : Consts} (hk : ConstsR pin gs k) (op : BOp) {a b : List Nat}
-    {x y : BitVec 64} (ha : WordR pin gs a x) (hb : WordR pin gs b y) :
+theorem primG_spec {gs : Gs} {k : Consts} (hk : ConstsR pin gs k) (op : BOp) (hop : op.IsWord)
+    {a b : List Nat} {x y : BitVec 64} (ha : WordR pin gs a x) (hb : WordR pin gs b y) :
     Step gs (primG k op a b gs).2 ∧
       WordR pin (primG k op a b gs).2 (primG k op a b gs).1 (wordBOp op x y) := by
   cases op with
@@ -356,15 +389,21 @@ theorem primG_spec {gs : Gs} {k : Consts} (hk : ConstsR pin gs k) (op : BOp) {a 
     obtain ⟨s, r, _⟩ := wSubC_spec hk ha hb
     exact ⟨s, r⟩
   | mul => exact mulG_spec hk ha hb
+  | div => exact False.elim hop
+  | rem => exact False.elim hop
   | and => exact wAnd_spec ha hb
   | or => exact wOr_spec ha hb
   | xor => exact wXor_spec ha hb
   | shl n => exact ⟨Step.refl gs, wShl_spec hk ha n⟩
   | lsr n => exact ⟨Step.refl gs, wLsr_spec hk ha n⟩
+  | asr n => exact ⟨Step.refl gs, wAsr_spec ha n⟩
   | ltu =>
     obtain ⟨s1, _, c1⟩ := wSubC_spec hk ha hb
     obtain ⟨s2, r2⟩ := bNot_spec pin c1
     exact ⟨s1.trans s2, wBool_spec (hk.mono (s1.trans s2)) r2⟩
+  | notLower =>
+    obtain ⟨s1, _, c1⟩ := wSubC_spec hk ha hb
+    exact ⟨s1, wBool_spec (hk.mono s1) c1⟩
   | eq =>
     obtain ⟨s1, r1⟩ := wEq_spec hk ha hb
     exact ⟨s1, wBool_spec (hk.mono s1) r1⟩
@@ -393,6 +432,29 @@ theorem ofNat_eq_zero_iff {n : Nat} (h : n < W64) : BitVec.ofNat 64 n = 0#64 ↔
   simp
   omega
 
+theorem testBit_add_two_pow_mul (x q m i : Nat) (hx : x < 2 ^ m) :
+    (x + 2 ^ m * q).testBit i = if i < m then x.testBit i else q.testBit (i - m) := by
+  simp only [Nat.testBit_eq_decide_div_mod_eq]
+  by_cases h : i < m
+  · simp only [h, ↓reduceIte]
+    have hm : 2 ^ m = 2 ^ (m - i) * 2 ^ i := by
+      rw [← Nat.pow_add, show m - i + i = m by omega]
+    have hdiv : (x + 2 ^ m * q) / 2 ^ i = x / 2 ^ i + 2 ^ (m - i) * q := by
+      rw [hm, Nat.mul_assoc, Nat.mul_comm (2 ^ i), ← Nat.mul_assoc,
+        Nat.add_mul_div_right _ _ (Nat.two_pow_pos i)]
+    have heven : 2 ^ (m - i) = 2 * 2 ^ (m - i - 1) := by
+      rw [← Nat.pow_succ']
+      congr 1
+      omega
+    rw [hdiv, heven, Nat.mul_assoc, Nat.add_mul_mod_self_left]
+  · simp only [h, ↓reduceIte]
+    have hi : 2 ^ i = 2 ^ m * 2 ^ (i - m) := by
+      rw [← Nat.pow_add, show m + (i - m) = i by omega]
+    have hdiv : (x + 2 ^ m * q) / 2 ^ i = q / 2 ^ (i - m) := by
+      rw [hi, ← Nat.div_div_eq_div_mul, Nat.add_mul_div_left _ _ (Nat.two_pow_pos m),
+        Nat.div_eq_of_lt hx, Nat.zero_add]
+    rw [hdiv]
+
 theorem evalBOp_word (op : BOp) (a b : Nat) (ha : a < W64) (hb : b < W64) :
     BitVec.ofNat 64 (evalBOp op a b) = wordBOp op (BitVec.ofNat 64 a) (BitVec.ofNat 64 b) := by
   have hW : W64 = 2 ^ 64 := by decide
@@ -409,6 +471,26 @@ theorem evalBOp_word (op : BOp) (a b : Nat) (ha : a < W64) (hb : b < W64) :
     apply BitVec.eq_of_toNat_eq
     simp only [evalBOp, wordBOp, BitVec.toNat_mul, BitVec.toNat_ofNat, W64]
     rw [Nat.mod_mod, ← Nat.mul_mod]
+  | div =>
+    apply BitVec.eq_of_toNat_eq
+    by_cases hb0 : b = 0
+    · subst hb0
+      simp [evalBOp, wordBOp, W64]
+    · have hne : (BitVec.ofNat 64 b == 0#64) = false := by
+        simp [ofNat_eq_zero_iff hb, hb0]
+      have hdiv : a / b < 2 ^ 64 := Nat.lt_of_le_of_lt (Nat.div_le_self _ _) ha'
+      simp [evalBOp, wordBOp, hne, W64, Nat.mod_eq_of_lt ha', Nat.mod_eq_of_lt hb', hb0,
+        Nat.mod_eq_of_lt hdiv]
+  | rem =>
+    apply BitVec.eq_of_toNat_eq
+    by_cases hb0 : b = 0
+    · subst hb0
+      simp [evalBOp, wordBOp, W64, Nat.mod_eq_of_lt ha']
+    · have hne : (BitVec.ofNat 64 b == 0#64) = false := by
+        simp [ofNat_eq_zero_iff hb, hb0]
+      have hrem : a % b < 2 ^ 64 := Nat.lt_of_le_of_lt (Nat.mod_le _ _) ha'
+      simp [evalBOp, wordBOp, hne, W64, Nat.mod_eq_of_lt ha', Nat.mod_eq_of_lt hb', hb0,
+        Nat.mod_eq_of_lt hrem]
   | and =>
     apply BitVec.eq_of_toNat_eq
     have h := Nat.and_lt_two_pow a hb'
@@ -431,6 +513,58 @@ theorem evalBOp_word (op : BOp) (a b : Nat) (ha : a < W64) (hb : b < W64) :
     have h : a / 2 ^ k < 2 ^ 64 := Nat.lt_of_le_of_lt (Nat.div_le_self _ _) ha'
     simp only [evalBOp, wordBOp, BitVec.toNat_ushiftRight, BitVec.toNat_ofNat, W64,
       Nat.shiftRight_eq_div_pow, Nat.mod_eq_of_lt ha', Nat.mod_eq_of_lt h]
+  | asr k =>
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    have hni : ¬ (64 ≤ i) := by omega
+    simp only [evalBOp, wordBOp, W64, Nat.mod_eq_of_lt ha']
+    rw [BitVec.getLsbD_sshiftRight, BitVec.msb_eq_getLsbD_last]
+    simp only [BitVec.getLsbD_ofNat, hi, hni, decide_true, decide_false, Bool.not_false,
+      Bool.true_and]
+    have hmsb : a.testBit 63 = decide (9223372036854775808 ≤ a) := by
+      rw [Nat.testBit_eq_decide_div_mod_eq]
+      have h63 : (2 ^ 63 : Nat) = 9223372036854775808 := by decide
+      rw [h63]
+      have hq : a / 9223372036854775808 < 2 := by omega
+      apply Bool.eq_iff_iff.mpr
+      simp only [decide_eq_true_eq]
+      omega
+    by_cases hneg : a < 9223372036854775808
+    · simp only [hneg, ↓reduceIte, Nat.testBit_div_two_pow]
+      have hmf : a.testBit 63 = false := by rw [hmsb]; simp; omega
+      by_cases hki : k + i < 64
+      · simp [hki, Nat.add_comm]
+      · simp only [hki, ↓reduceIte, show (63 : Nat) < 64 by decide, decide_true, Bool.true_and, hmf]
+        have hlt : a < 2 ^ (k + i) :=
+          Nat.lt_of_lt_of_le ha' (Nat.pow_le_pow_right (by decide) (by omega))
+        rw [Nat.add_comm, Nat.testBit_lt_two_pow hlt]
+    · simp only [hneg, ↓reduceIte]
+      have hmt : a.testBit 63 = true := by rw [hmsb]; simp; omega
+      by_cases hk : 64 ≤ k
+      · have hsub : 64 - k = 0 := by omega
+        have hpow : 2 ^ 64 ≤ 2 ^ k := Nat.pow_le_pow_right (by decide) hk
+        have hdiv : a / 2 ^ k = 0 := Nat.div_eq_of_lt (Nat.lt_of_lt_of_le ha' hpow)
+        have hki : ¬ (k + i < 64) := by omega
+        rw [hsub, hdiv]
+        simp only [Nat.pow_zero, Nat.zero_add, hki, ↓reduceIte, show (63 : Nat) < 64 by decide,
+          decide_true, Bool.true_and, hmt]
+        have hW' : (18446744073709551616 : Nat) = 2 ^ 64 := by decide
+        rw [hW', Nat.testBit_two_pow_sub_one]; simp [hi]
+      · have hW' : (18446744073709551616 : Nat) = 2 ^ 64 := by decide
+        have hdivlt : a / 2 ^ k < 2 ^ (64 - k) := by
+          rw [Nat.div_lt_iff_lt_mul (Nat.two_pow_pos k), ← Nat.pow_add,
+            show 64 - k + k = 64 by omega]
+          exact ha'
+        have hmul : 2 ^ 64 - 2 ^ (64 - k) = 2 ^ (64 - k) * (2 ^ k - 1) := by
+          rw [Nat.mul_sub_left_distrib, Nat.mul_one, ← Nat.pow_add, show 64 - k + k = 64 by omega]
+        rw [hW', hmul, testBit_add_two_pow_mul _ _ _ _ hdivlt]
+        by_cases hki : k + i < 64
+        · have hil : i < 64 - k := by omega
+          simp [hki, hil, Nat.testBit_div_two_pow, Nat.add_comm]
+        · have hil : ¬ (i < 64 - k) := by omega
+          simp only [hki, hil, ↓reduceIte, show (63 : Nat) < 64 by decide, decide_true,
+            Bool.true_and, hmt, Nat.testBit_two_pow_sub_one, decide_eq_true_eq]
+          omega
   | ltu =>
     have hult : decide ((BitVec.ofNat 64 a).toNat < (BitVec.ofNat 64 b).toNat) =
         !BitVec.carry 64 (BitVec.ofNat 64 a) (~~~BitVec.ofNat 64 b) true :=
@@ -438,6 +572,20 @@ theorem evalBOp_word (op : BOp) (a b : Nat) (ha : a < W64) (hb : b < W64) :
     simp only [evalBOp, wordBOp, ← hult, boolWord, BitVec.toNat_ofNat, W64, Nat.mod_eq_of_lt ha',
       Nat.mod_eq_of_lt hb', decide_eq_true_eq]
     split <;> rfl
+  | notLower =>
+    have hult : decide ((BitVec.ofNat 64 a).toNat < (BitVec.ofNat 64 b).toNat) =
+        !BitVec.carry 64 (BitVec.ofNat 64 a) (~~~BitVec.ofNat 64 b) true :=
+      BitVec.ult_eq_not_carry _ _
+    have hge : BitVec.carry 64 (BitVec.ofNat 64 a) (~~~BitVec.ofNat 64 b) true =
+        !decide ((BitVec.ofNat 64 a).toNat < (BitVec.ofNat 64 b).toNat) := by
+      rw [hult, Bool.not_not]
+    simp only [evalBOp, wordBOp, hge, boolWord, BitVec.toNat_ofNat, W64, Nat.mod_eq_of_lt ha',
+      Nat.mod_eq_of_lt hb']
+    by_cases h : b ≤ a
+    · have h' : ¬ (a < b) := by omega
+      simp [h, h']
+    · have h' : a < b := by omega
+      simp [h, h']
   | eq =>
     simp only [evalBOp, wordBOp, boolWord, W64, Nat.mod_eq_of_lt ha', Nat.mod_eq_of_lt hb',
       beq_iff_eq, ofNat_inj ha hb]
@@ -534,9 +682,11 @@ def primCost : BOp → Nat
   | .add => 320
   | .sub => 384
   | .mul => 24256
+  | .div | .rem => 0
   | .and | .or | .xor => 64
-  | .shl _ | .lsr _ => 0
+  | .shl _ | .lsr _ | .asr _ => 0
   | .ltu => 385
+  | .notLower => 384
   | .eq => 129
   | .ne => 130
 
@@ -546,12 +696,16 @@ theorem primG_length (k : Consts) (op : BOp) (a b : List Nat) (gs : Gs) (ha : a.
   | add => have := addG_length k.ff a b gs; simp only [primG, wAddC, primCost]; omega
   | sub => have := wSubC_length k a b gs; simp only [primG, primCost]; omega
   | mul => exact mulG_length k a b gs (Nat.le_of_eq ha)
+  | div => simp [primG, primCost]
+  | rem => simp [primG, primCost]
   | and => have := wAnd_length a b gs; simp only [primG, primCost]; omega
   | or => have := wOr_length a b gs; simp only [primG, primCost]; omega
   | xor => have := wXor_length a b gs; simp only [primG, primCost]; omega
   | shl n => simp [primG, primCost]
   | lsr n => simp [primG, primCost]
+  | asr n => simp [primG, primCost]
   | ltu => have := wSubC_length k a b gs; simp only [primG, primCost, bNot_length]; omega
+  | notLower => have := wSubC_length k a b gs; simp only [primG, primCost]; omega
   | eq => have := wEq_length k a b gs; simp only [primG, primCost]; omega
   | ne => have := wEq_length k a b gs; simp only [primG, primCost, bNot_length]; omega
 
