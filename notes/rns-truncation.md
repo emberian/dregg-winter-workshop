@@ -230,8 +230,31 @@ Total: 15,243.5 MB and 1,109 stage rounds (bit-dealt) against 1,694.9 MB and 384
 | `input_auth` | 5.9 | 1 | 11.8 | 1 | 0.5x |
 | `setup` | 0.0 | 0 | 0.0 | 0 | 1.0x |
 
-Where the 10.5 GB goes: `silu_mlp` 4.92 GB and `silu_conv` 2.70 GB and `gated_norm` 1.88 GB, i.e. the splines (`spline_v2`'s carry bits, square tuples and zero tests, section 7) and the doubled products. The truncations themselves are now a small share; the next lever is the spline's check batching (section 9).
+Where the 10.5 GB goes: `silu_mlp` 4.92 GB and `silu_conv` 2.70 GB and `gated_norm` 1.88 GB, i.e. the splines (`spline_v2`'s carry bits, square tuples and zero tests, section 7) and the doubled products. The truncations themselves are now a small share; the next lever is the spline's check batching (section 9). Batched since: next subsection.
 
+
+### Ternary Bonsai 2.5 27B layer 0, Mode A, 48 tokens, with `spline_v2`'s batched checks
+
+`validation/results/bonsai27b_3proc_rns_overhead_t48_spline_batched.json` (13023e4, timing job on 8 reserved cores, same binary for both runs, same box as the run above). `--trunc-bits` again 96,313.3 MB (identical: it does not use `spline_v2`). Two planes: **5,742.5 MB**, against 10,523.3 MB before the batching (**1.83x**) and **16.77x** fewer bytes than `--trunc-bits` (was 9.15x). Stage rounds 464, unchanged. Wall 68.4 s (`--trunc-bits` 497.0 s). Output against the f64 reference: cos `0.9999992`, max abs error `0.053`; client MAC ok.
+
+| Stage | Bits MB | Rounds | Two planes before MB | Two planes now MB | Rounds | Ratio to bits |
+|---|---:|---:|---:|---:|---:|---:|
+| `silu_mlp` | 38,670.8 | 27 | 4,919.9 | 2,540.2 | 9 | 15.2x |
+| `silu_conv` | 12,881.8 | 16 | 2,697.5 | 1,297.6 | 6 | 9.9x |
+| `gated_norm` | 14,894.2 | 384 | 1,876.3 | 1,029.8 | 131 | 14.5x |
+| `decay_exp` | 3,333.1 | 40 | 337.9 | 201.0 | 15 | 16.6x |
+| `gdn_mix` | 4,603.6 | 26 | 131.7 | 131.7 | 10 | 34.9x |
+| `gdn_forward_sub` | 5,914.2 | 295 | 121.5 | 121.5 | 99 | 48.7x |
+| `rmsnorm_post` | 4,947.4 | 75 | 118.3 | 118.2 | 26 | 41.9x |
+| `l2norm_qk` | 2,791.8 | 364 | 108.9 | 104.6 | 123 | 26.7x |
+| `rmsnorm_in` | 2,495.7 | 70 | 98.7 | 98.5 | 25 | 25.3x |
+| `gdn_gram` | 750.6 | 9 | 36.2 | 36.2 | 5 | 20.7x |
+| `out_proj` | 2,451.7 | 6 | 19.7 | 19.7 | 2 | 124.7x |
+| `residual_out` | 2,451.7 | 6 | 19.7 | 19.7 | 2 | 124.7x |
+| `gates_beta_g` | 120.8 | 30 | 25.3 | 12.2 | 10 | 9.9x |
+| `input_auth` | 5.9 | 1 | 11.8 | 11.8 | 1 | 0.5x |
+
+The spline stages roughly halve, as the per-gate measurement predicts (`2.11x` on the `quad256` tables, section 7); the rest is the two-plane products and the stages' truncations. The same run showed that the driver's two-plane malicious-dealer test (`rs_blend` on custodian 0) no longer fired on one-slot keys (`ACCEPTED (check failed to fire)`); fixed in fe820c0 (on one-slot keys `rs_blend` is the two-point key), which does not change any byte count above.
 
 ## 9. The degree-0 spline proposal (Gemini reply #13, Q4), checked against `spline_v2`
 
