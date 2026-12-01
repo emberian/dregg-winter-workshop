@@ -1,0 +1,200 @@
+{
+ "what": "two-plane full-attention mixer of Ternary Bonsai 2.5 27B, layer 3 (attn_rns.rs): input RMSNorm through o_proj and residual, 3 custodians, one actively malicious, security with abort",
+ "commit": "55cbc10",
+ "box": "hbox (aux queue: bytes and rounds exact; wall times are not timing runs and are not reported)",
+ "tests": "cargo test --release --bin bonsai27b_full_layer0_3proc attn_rns_ (reference, rsqrt, calibration, mixer_matches, decode_equals, rejects, cost)",
+ "input": "true layer-3 input: the 48-token chat-rendered model::PROMPT embedded and run through the f64 references of layers 0..2; token 49 is the first token of the fixed continuation 'Each custodian holds only a share'",
+ "plan_layer3": {
+  "score_bound_B": 41.91,
+  "relu_window_log2": 7,
+  "exp_window_log2": 7,
+  "exp_squarings": 0,
+  "exp_table_err": 9.07e-06,
+  "tournament_err_bound": 0.0812,
+  "sigmoid_window_log2": 6,
+  "newton_steps": {
+   "input_norm": 11,
+   "qk_norm": 10,
+   "reciprocal": 7
+  }
+ },
+ "calibration_layer3_prompt": {
+  "x0_sq_norm": [
+   56.468,
+   3405.547
+  ],
+  "qk_head_sq_norm": [
+   35.16,
+   760.1
+  ],
+  "gate_abs_max": 9.26,
+  "score_abs_max": 19.525,
+  "row_max": [
+   1.921,
+   19.525
+  ],
+  "widest_row_spread": 13.432,
+  "row_sum_S": [
+   1.0,
+   14.572
+  ],
+  "public_bounds_reported": {
+   "gate": 320.94,
+   "qk_head_sq_norm": 5592000.0
+  }
+ },
+ "accuracy": {
+  "mixer_T6": {
+   "attn_cos": 0.999999995,
+   "attn_max_err": 0.002033,
+   "h1_max_err": 0.002033,
+   "weights_l1_vs_softmax_of_protocol_scores": 3.52e-05,
+   "ratio_to_stated_bound": 0.342,
+   "weights_l1_vs_reference": 0.0005556
+  },
+  "decode_after_prefill5": {
+   "attn_cos": 0.999999998,
+   "decode_vs_prefill6_last_row_max_diff": 3.606e-05,
+   "decode_vs_reference": 0.00175,
+   "prefill_vs_reference": 0.001786
+  },
+  "prefill48": {
+   "attn_cos": 0.9999999971124253
+  },
+  "decode1_at_49": {
+   "attn_cos": 0.9999999976462493
+  }
+ },
+ "deviations": {
+  "attn_qk_open (matmul_open in QK^T, custodian 1)": "real checker aborts; mac off accepts, s moves",
+  "attn_av_triple (mm_triple in E V, dealer 0)": "real checker aborts; sacrifice off accepts, o_raw moves",
+  "attn_kv_cache (custodian 1's stored key share, after the call)": "real checker aborts; mac off accepts, only the next token's values move"
+ },
+ "cost": {
+  "prefill48": {
+   "online_bytes": 830575520,
+   "offline_bytes": 586646896,
+   "rounds": 264,
+   "stages": {
+    "attn_av": [
+     29608152,
+     15826952,
+     4
+    ],
+    "attn_exp": [
+     32062824,
+     35223640,
+     6
+    ],
+    "attn_gate": [
+     122757472,
+     42485776,
+     6
+    ],
+    "attn_gate_sigmoid": [
+     335020392,
+     368050264,
+     6
+    ],
+    "attn_kv_append": [
+     12582920,
+     0,
+     1
+    ],
+    "attn_max": [
+     30755232,
+     33786384,
+     27
+    ],
+    "attn_out": [
+     19660912,
+     0,
+     2
+    ],
+    "attn_qk_norm": [
+     135581912,
+     48749912,
+     82
+    ],
+    "attn_recip": [
+     5180616,
+     2728136,
+     39
+    ],
+    "attn_rmsnorm_in": [
+     86917760,
+     31636592,
+     89
+    ],
+    "attn_scores": [
+     20447328,
+     8159240,
+     2
+    ]
+   }
+  },
+  "decode1": {
+   "online_bytes": 21814352,
+   "offline_bytes": 15265472,
+   "rounds": 264,
+   "stages": {
+    "attn_av": [
+     2210264,
+     1116552,
+     4
+    ],
+    "attn_exp": [
+     1336296,
+     1467736,
+     6
+    ],
+    "attn_gate": [
+     2557792,
+     885136,
+     6
+    ],
+    "attn_gate_sigmoid": [
+     6979944,
+     7667800,
+     6
+    ],
+    "attn_kv_append": [
+     262152,
+     0,
+     1
+    ],
+    "attn_max": [
+     1310112,
+     1438224,
+     27
+    ],
+    "attn_out": [
+     409712,
+     0,
+     2
+    ],
+    "attn_qk_norm": [
+     2826840,
+     1015960,
+     82
+    ],
+    "attn_recip": [
+     109128,
+     57032,
+     39
+    ],
+    "attn_rmsnorm_in": [
+     1813168,
+     659456,
+     89
+    ],
+    "attn_scores": [
+     1998944,
+     957576,
+     2
+    ]
+   }
+  }
+ },
+ "cost_note": "bytes summed over the three custodians per stage [online, offline, rounds]; rounds per stage the max over custodians, summed over stages. prefill48: 1417.2 MB = 29.5 MB per token, 264 rounds; decode1 at position 48: 37.1 MB, 264 rounds"
+}
