@@ -37,6 +37,9 @@ fn mlp_of(m: Mlp<PackedTernary>) -> MlpR {
         norm_post: NormSite { pre: 4, vb_x: 30, vb_out: 55 },
         gate_vb: layer::FN + layer::FROT + layer::FQ + 4,
         gate_out: 5,
+        vb_up: 37 + 5,
+        vb_act: 49,
+        vb_down: 47,
     }
 }
 
@@ -514,6 +517,12 @@ pub struct LayerSites {
     pub k_ab: u32,
     pub rs_qk: Option<super::layer::RsqrtSite>,
     pub rs_g: Option<super::layer::RsqrtSite>,
+    /// Declared bounds (bits at their scales) of out_proj's output (`2^41`), `up` (`2^37`), `act` (`2^44`), `down`
+    /// (`2^41`): the calibrated maximum with margin 2, at least layer 0's.
+    pub vb_attn: u32,
+    pub vb_up: u32,
+    pub vb_act: u32,
+    pub vb_down: u32,
 }
 
 fn site_hi(lc: &super::model_full::LayerCalib, name: &str) -> Option<f64> {
@@ -545,11 +554,13 @@ pub fn layer_sites(lc: &super::model_full::LayerCalib, gin: f64, gpost: f64) -> 
         assert!(lw + 45 <= 58, "layer {}: core sum of squares {core} needs a core pre-shift", lc.layer);
         super::layer::RsqrtSite::new((1u64 << lw) as f64, 44, lw + 45, 20, 7, 16, 36)
     });
-    LayerSites { norm_in, norm_post, k_silu, k_gate, k_ab, rs_qk, rs_g }
+    let vb = |name: &str, scale: u32, d: u32| site_abs(lc, name).map(|v| (scale as i32 + clog2(2.0 * v)).max(d as i32) as u32).unwrap_or(d);
+    LayerSites { norm_in, norm_post, k_silu, k_gate, k_ab, rs_qk, rs_g, vb_attn: vb("attn", 41, 47), vb_up: vb("up", 37, 42), vb_act: vb("act", 44, 49), vb_down: vb("down", 41, 47) }
 }
 
 /// Apply `ls` to a GDN layer's plan and its plane-wise sites.
 pub fn apply_gdn_sites(plan: &mut Plan, sites: &mut Sites, ls: &LayerSites, a_log: &[f32], dt_bias: &[f32]) {
+    sites.vb_attn = ls.vb_attn;
     use dark_nonlin::vec_spline3pc::VecSplineTable;
     if let Some((rs, ns)) = &ls.norm_in {
         plan.rs_in = rs.clone();
@@ -590,6 +601,7 @@ pub fn apply_gdn_sites(plan: &mut Plan, sites: &mut Sites, ls: &LayerSites, a_lo
 
 /// Apply `ls` to a layer's MLP (both layer kinds).
 pub fn apply_mlp_sites(m: &mut MlpR, ls: &LayerSites) {
+    (m.vb_up, m.vb_act, m.vb_down) = (ls.vb_up, ls.vb_act, ls.vb_down);
     if let Some((rs, ns)) = &ls.norm_post {
         m.rs_post = rs.clone();
         m.norm_post = *ns;
