@@ -702,6 +702,13 @@ impl Party {
     /// Deviations: `fs_triple` (`C + delta`, consistent MAC), `fs_open`, `fs_mac_corr`.
     #[allow(clippy::too_many_arguments)]
     pub fn gdn_forward_sub_r<R: Ring>(&mut self, d: usize, l: &[Aw<R>], p: &[Aw<R>], bv: &[Aw<R>], t: usize, hd: usize, fl: u32, fp: u32, fd: u32, core_frac: u32, delta_int_bits: u32, core_int_bits: u32) -> Vec<Aw<R>> {
+        self.gdn_forward_sub_deltas_r(d, l, p, bv, t, hd, fl, fp, fd, core_frac, delta_int_bits, core_int_bits).0
+    }
+
+    /// [`Party::gdn_forward_sub_r`] that also returns each step's truncated `delta_t` (`h hd` elements, head-major, at `2^fd`):
+    /// the carried state of a decode step. The same calls and messages.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_forward_sub_deltas_r<R: Ring>(&mut self, d: usize, l: &[Aw<R>], p: &[Aw<R>], bv: &[Aw<R>], t: usize, hd: usize, fl: u32, fp: u32, fd: u32, core_frac: u32, delta_int_bits: u32, core_int_bits: u32) -> (Vec<Aw<R>>, Vec<Aw<R>>) {
         self.assert_dealt("gdn_forward_sub_r");
         let h = l.len();
         let (a, b) = ((d + 1) % 3, (d + 2) % 3);
@@ -784,12 +791,14 @@ impl Party {
             self.net.exchange(vec![(b, off)], &[], Traffic::Offline);
             // The dealer's input to every truncation is zero (pair-held inputs); at Zm its truncation output shares are
             // the pair-known quotients it holds, handed over by the openings and returned with the core.
+            let mut deltas = Vec::with_capacity(t);
             for _ in 0..t {
                 let y = R::trunc(self, &Aw::zeros(h * hd), vb_delta, fl, Some(d));
                 R::open_trunc(self, d, &y, "gdn_open");
+                deltas.push(y);
             }
             let out = R::trunc(self, &Aw::zeros(h * thd), vb_core, sh_core, Some(d));
-            return split_out(&out);
+            return (split_out(&out), deltas);
         }
         let other = if me == a { b } else { a };
         let lead = me == a;
@@ -863,6 +872,7 @@ impl Party {
         self.record_zero_r::<R>(d, sres);
         let kk = self.kp_r::<R>(d);
         let mut f: Vec<Vec<E<R>>> = (0..h).map(|_| vec![R::zero(); thd]).collect();
+        let mut deltas = Vec::with_capacity(t);
         let up = R::from_i128(1i128 << fl);
         for ti in 0..t {
             let pre: Vec<(E<R>, E<R>)> = (0..h * hd)
@@ -887,6 +897,7 @@ impl Party {
             let dt = R::trunc(self, &Aw { v: pv, m: pm }, vb_delta, fl, Some(d));
             let mask = Aw::<R> { v: (0..h * hd).map(|ij| bm[ij / hd][ti * hd + ij % hd]).collect(), m: (0..h * hd).map(|ij| mbm[ij / hd][ti * hd + ij % hd]).collect() };
             let fo = R::open_trunc(self, d, &dt.sub(&mask), "gdn_open");
+            deltas.push(dt);
             for ij in 0..h * hd {
                 f[ij / hd][ti * hd + ij % hd] = fo[ij];
             }
@@ -912,7 +923,7 @@ impl Party {
             .collect();
         let (pv, pm): (Vec<E<R>>, Vec<E<R>>) = pre.into_iter().unzip();
         let out = R::trunc(self, &Aw { v: pv, m: pm }, vb_core, sh_core, Some(d));
-        split_out(&out)
+        (split_out(&out), deltas)
     }
 }
 

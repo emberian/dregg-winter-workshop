@@ -42,6 +42,7 @@
 //!   name. The client's input mask `rho` is random per plane and checked per plane by the client.
 
 use super::layer::{Ancestry, IntProj, Plan, RsqrtSite, FCW, FDW, FN, FNW, FQ, FROT, FX, TREE_ROOT};
+use super::mpc::ring::linear::Codes;
 use super::model::*;
 use super::mpc::ring::{linear, Arith, Aw, Fm61, Fp61, Ring, Zm};
 use super::mpc::*;
@@ -93,34 +94,120 @@ fn qi(v: f64, frac: u32) -> i128 {
     (v * (2f64).powi(frac as i32)).round() as i128
 }
 
-/// The plan's field constants as integers, for the plane-wise linear maps.
+/// One public ternary projection in the plane-wise form: codes, integer group scales `round(s 2^16)` (`IntProj`'s
+/// field values as integers), rotation signs.
+pub struct ProjR {
+    pub n: usize,
+    pub k: usize,
+    pub codes: Codes,
+    pub q: Vec<i128>,
+    pub signs: Vec<i8>,
+}
+
+impl ProjR {
+    /// The projection with byte codes (a copy of `p`'s).
+    pub fn of(p: &IntProj) -> Self {
+        assert_eq!(p.codes.len(), p.n * p.k, "the ring-generic block needs the public projection");
+        Self { n: p.n, k: p.k, codes: Codes::I8(p.codes.clone()), q: p.q.iter().map(|&x| fp_signed(x)).collect(), signs: p.signs.clone() }
+    }
+    /// The projection with packed codes; `p`'s byte codes are released.
+    pub fn packed(p: &mut IntProj) -> Self {
+        assert_eq!(p.codes.len(), p.n * p.k, "the ring-generic block needs the public projection");
+        let codes = Codes::pack(&p.codes);
+        p.codes = Vec::new();
+        Self { n: p.n, k: p.k, codes, q: p.q.iter().map(|&x| fp_signed(x)).collect(), signs: p.signs.clone() }
+    }
+}
+
+/// A token RMSNorm's scales: the input `x` (at `2^24`) is first truncated by `pre` bits (`|x| < 2^vb_x` there), its
+/// squares summed at `2^(2 (24 - pre))` (the `rsqrt` site's `fw`), and `x y g` truncated to `2^FN` (`|.| < 2^vb_out` at
+/// its scale). Layer 0: input norm `pre = 0`, `vb_out = 58`; post norm `pre = 4`, `vb_x = 30`, `vb_out = 55`.
+#[derive(Clone, Copy, Debug)]
+pub struct NormSite {
+    pub pre: u32,
+    pub vb_x: u32,
+    pub vb_out: u32,
+}
+
+/// Per-layer input bounds (`val_bits`) and output integer bits of the block's spline sites, and its norm scales.
+/// [`Sites::layer0`] is `layer.rs`'s layer-0 plan; the full model sets them per layer from the calibration.
+#[derive(Clone, Copy, Debug)]
+pub struct Sites {
+    pub conv_vb: u32,
+    pub conv_out: u32,
+    pub ab_vb: u32,
+    pub beta_out: u32,
+    pub g_out: u32,
+    pub z_vb: u32,
+    pub z_out: u32,
+    pub norm_in: NormSite,
+    /// Bits dropped from the core (at `2^22`) before the gated norm.
+    pub core_pre: u32,
+}
+
+impl Sites {
+    pub fn layer0() -> Self {
+        let cfrac = FN + FROT + FQ + FCW;
+        Self {
+            conv_vb: cfrac + 6,
+            conv_out: 7,
+            ab_vb: FN + FDW + 5,
+            beta_out: 1,
+            g_out: 6,
+            z_vb: FN + FROT + FQ + 6,
+            z_out: 7,
+            norm_in: NormSite { pre: 0, vb_x: 0, vb_out: 58 },
+            core_pre: 0,
+        }
+    }
+}
+
+/// Every layer's post-norm + SwiGLU MLP (GDN and full-attention layers alike): projections, post-norm weight and site,
+/// the SiLU table and its input bound.
+pub struct MlpR {
+    pub gate: ProjR,
+    pub up: ProjR,
+    pub down: ProjR,
+    pub ln_post: Vec<i128>,
+    pub rs_post: RsqrtSite,
+    pub silu16: dark_nonlin::vec_spline3pc::VecSplineTable,
+    pub norm_post: NormSite,
+    pub gate_vb: u32,
+    pub gate_out: u32,
+}
+
+/// The plan's projections and field constants in plane-wise form, and its sites.
 pub struct PlanR {
-    q_qkv: Vec<i128>,
-    q_z: Vec<i128>,
-    q_out: Vec<i128>,
-    q_gate: Vec<i128>,
-    q_up: Vec<i128>,
-    q_down: Vec<i128>,
+    pub qkv: ProjR,
+    pub z: ProjR,
+    pub out: ProjR,
+    pub mlp: MlpR,
     ln_in: Vec<i128>,
-    ln_post: Vec<i128>,
     norm_w: Vec<i128>,
+    pub sites: Sites,
 }
 
 impl PlanR {
+    /// From `plan` (byte codes copied), with layer 0's sites.
     pub fn new(plan: &Plan) -> Self {
         assert!(plan.secret.is_none(), "the ring-generic block takes public weights (mode a)");
+        Self::build(plan, [&plan.qkv, &plan.z, &plan.out, &plan.gate, &plan.up, &plan.down].map(ProjR::of))
+    }
+
+    /// From `plan`, packing its projections' codes and releasing the byte codes (the full model's form).
+    pub fn packed(plan: &mut Plan, sites: Sites) -> Self {
+        assert!(plan.secret.is_none(), "the ring-generic block takes public weights (mode a)");
+        let ps = [ProjR::packed(&mut plan.qkv), ProjR::packed(&mut plan.z), ProjR::packed(&mut plan.out), ProjR::packed(&mut plan.gate), ProjR::packed(&mut plan.up), ProjR::packed(&mut plan.down)];
+        let mut r = Self::build(plan, ps);
+        r.sites = sites;
+        r
+    }
+
+    fn build(plan: &Plan, ps: [ProjR; 6]) -> Self {
         let ints = |v: &[u64]| -> Vec<i128> { v.iter().map(|&x| fp_signed(x)).collect() };
-        Self {
-            q_qkv: ints(&plan.qkv.q),
-            q_z: ints(&plan.z.q),
-            q_out: ints(&plan.out.q),
-            q_gate: ints(&plan.gate.q),
-            q_up: ints(&plan.up.q),
-            q_down: ints(&plan.down.q),
-            ln_in: ints(&plan.ln_in),
-            ln_post: ints(&plan.ln_post),
-            norm_w: ints(&plan.norm_w),
-        }
+        let [qkv, z, out, gate, up, down] = ps;
+        let mlp = MlpR { gate, up, down, ln_post: ints(&plan.ln_post), rs_post: plan.rs_post.clone(), silu16: plan.silu16.clone(), norm_post: NormSite { pre: 4, vb_x: 30, vb_out: 55 }, gate_vb: FN + FROT + FQ + 4, gate_out: 5 };
+        Self { qkv, z, out, mlp, ln_in: ints(&plan.ln_in), norm_w: ints(&plan.norm_w), sites: Sites::layer0() }
     }
 }
 
@@ -128,9 +215,8 @@ fn rotate_r<R: Ring>(x: &Aw<R>, t: usize, signs: &[i8]) -> Aw<R> {
     x.lin(|v| linear::rotate::<Fp61>(v, t, signs, HADAMARD_BLOCK), |v| linear::rotate::<Fm61>(v, t, signs, HADAMARD_BLOCK))
 }
 
-fn gemm_r<R: Ring>(proj: &IntProj, q: &[i128], x: &Aw<R>, t: usize) -> Aw<R> {
-    assert_eq!(proj.codes.len(), proj.n * proj.k, "the ring-generic block needs the public projection");
-    x.lin(|v| linear::gemm::<Fp61>(&proj.codes, q, proj.n, proj.k, v, t), |v| linear::gemm::<Fm61>(&proj.codes, q, proj.n, proj.k, v, t))
+fn gemm_r<R: Ring>(proj: &ProjR, x: &Aw<R>, t: usize) -> Aw<R> {
+    x.lin(|v| linear::gemm::<Fp61>(&proj.codes, &proj.q, proj.n, proj.k, v, t), |v| linear::gemm::<Fm61>(&proj.codes, &proj.q, proj.n, proj.k, v, t))
 }
 
 fn dense_r<R: Ring>(x: &Aw<R>, t: usize, w: &[i64], rows: usize, cols: usize) -> Aw<R> {
@@ -271,47 +357,64 @@ pub fn rsqrt_wide_r<R: BlockRing>(p: &mut Party, s: &RsqrtSite, w: &Aw<R>) -> Aw
     y
 }
 
-/// [`super::layer::run_block_tree`]'s default Mode A path over ring `R` (module doc): `x0` at `2^24` (`t x D`), `trace`
-/// opens the named intermediates to the client in `R`'s encoding.
-pub fn run_block_tree_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, x0: &Aw<R>, anc: &Ancestry, trace: bool) -> Aw<R> {
-    assert!(plan.secret.is_none() && !plan.fold_norm && plan.norm_defer_in.is_none(), "the ring-generic block covers mode a without --fold-norm and --norm-defer-in");
-    let t = anc.parents.len();
-    assert_eq!(x0.len(), t * D);
-    let tr = |p: &mut Party, name: &str, frac: u32, v: &Aw<R>| {
-        if trace {
-            p.open_to_client_r::<R>(name, frac, &v.v);
-        }
-    };
+fn trc<R: BlockRing>(p: &mut Party, trace: bool, name: &str, frac: u32, v: &Aw<R>) {
+    if trace {
+        p.open_to_client_r::<R>(name, frac, &v.v);
+    }
+}
+
+/// A token RMSNorm (`layer.rs`'s input and post norms): `x` at `2^24` (`t x D`), weights `g` at `2^FNW`, output at
+/// `2^FN` ([`NormSite`]).
+fn rmsnorm_r<R: BlockRing>(p: &mut Party, rs: &RsqrtSite, site: &NormSite, x: &Aw<R>, g: &[i128]) -> Aw<R> {
+    let fx = FX - site.pre;
+    assert_eq!(rs.fw, 2 * fx, "rsqrt site reads the squares at 2^{} but the norm makes them at 2^{}", rs.fw, 2 * fx);
+    let xs = tv(p, x, site.vb_x, site.pre);
+    let sq = square(p, &xs);
+    let ss = row_sums_r(&sq, D);
+    let w = p.add_const_r(&ss, R::from_i128(qi(D as f64 * EPS, 2 * fx)));
+    let y = rsqrt_wide_r(p, rs, &w); // 2^fy
+    let prd = mul_rows(p, &xs, &y, D); // 2^(fx + fy)
+    let prd = scale_cols_r(&prd, g); // 2^(fx + fy + FNW)
+    tv(p, &prd, site.vb_out, fx + rs.fy + FNW - FN)
+}
+
+/// The GDN mixer's per-token front: input norm, projections, conv (`conv` maps the pre-conv `qkv` rows to the conv
+/// output rows), SiLU, q/k L2 norms, gates.
+pub struct GdnFront<R: Arith> {
+    pub qkv: Aw<R>,
+    pub z: Aw<R>,
+    pub qkn: Aw<R>,
+    pub v: Aw<R>,
+    pub beta: Aw<R>,
+    pub g: Aw<R>,
+}
+
+fn gdn_front_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, x0: &Aw<R>, t: usize, conv: &dyn Fn(&Aw<R>) -> Aw<R>, trace: bool) -> GdnFront<R> {
+    let st = &pr.sites;
     // ---- input RMSNorm ----
     p.stage("rmsnorm_in");
-    let sq = square(p, x0);
-    let ss = row_sums_r(&sq, D);
-    let w = p.add_const_r(&ss, R::from_i128(qi(D as f64 * EPS, 2 * FX)));
-    let y = rsqrt_wide_r(p, &plan.rs_in, &w);
-    let prd = mul_rows(p, x0, &y, D); // 2^(24+20)
-    let prd = scale_cols_r(&prd, &pr.ln_in); // 2^52
-    let xn1 = tv(p, &prd, 58, 44 + FNW - FN);
-    tr(p, "xn1", FN, &xn1);
+    let xn1 = rmsnorm_r(p, &plan.rs_in, &st.norm_in, x0, &pr.ln_in);
+    trc(p, trace, "xn1", FN, &xn1);
 
     // ---- projections (local) ----
     p.stage("linear_gdn_in");
-    let xr = rotate_r(&xn1, t, &plan.qkv.signs);
-    let mut qkv = gemm_r(&plan.qkv, &pr.q_qkv, &xr, t); // 2^37
+    let xr = rotate_r(&xn1, t, &pr.qkv.signs);
+    let mut qkv = gemm_r(&pr.qkv, &xr, t); // 2^37
     if p.fire("linear") {
         qkv.v[0] = R::add(qkv.v[0], R::from_i128(TAMPER_DELTA as i128));
     }
-    let xz = if plan.z.signs == plan.qkv.signs { xr } else { rotate_r(&xn1, t, &plan.z.signs) };
-    let z = gemm_r(&plan.z, &pr.q_z, &xz, t);
+    let xz = if pr.z.signs == pr.qkv.signs { xr } else { rotate_r(&xn1, t, &pr.z.signs) };
+    let z = gemm_r(&pr.z, &xz, t);
     let a = dense_r(&xn1, t, &plan.wa, NV, D); // 2^32
     let b = dense_r(&xn1, t, &plan.wb, NV, D);
-    tr(p, "qkv", FN + FROT + FQ, &qkv);
+    trc(p, trace, "qkv", FN + FROT + FQ, &qkv);
     // conv1d (causal, depthwise), 2^49
-    let conv = qkv.lin(|v| conv1d::<Fp61>(v, t, &plan.conv, anc), |v| conv1d::<Fm61>(v, t, &plan.conv, anc));
+    let cv = conv(&qkv);
     p.stage("silu_conv");
     let t64 = [plan.silu64.clone()];
     let cfrac = FN + FROT + FQ + FCW;
-    let conv_act = spline_to(p, &SplineSpec { tables: &t64, tab_of: None, in_frac: cfrac, val_bits: cfrac + 6 }, &conv, 16, 7);
-    tr(p, "conv_act", 16, &conv_act);
+    let conv_act = spline_to(p, &SplineSpec { tables: &t64, tab_of: None, in_frac: cfrac, val_bits: st.conv_vb }, &cv, 16, st.conv_out);
+    trc(p, trace, "conv_act", 16, &conv_act);
     let qk_idx: Vec<usize> = (0..t).flat_map(|r| r * QKV..r * QKV + 2 * KEY_DIM).collect();
     let v_idx: Vec<usize> = (0..t).flat_map(|r| r * QKV + 2 * KEY_DIM..(r + 1) * QKV).collect();
     let (qk, v) = (conv_act.gather(&qk_idx), conv_act.gather(&v_idx));
@@ -329,39 +432,120 @@ pub fn run_block_tree_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, x0
         m: prd.m.iter().enumerate().map(|(i, &e)| R::mul(e, if (i % (2 * KEY_DIM)) < KEY_DIM { qscale } else { kscale })).collect(),
     }; // 2^48
     let qkn = tv(p, &prd, 49, 24);
-    tr(p, "qkn", 24, &qkn);
+    trc(p, trace, "qkn", 24, &qkn);
 
     // ---- gates ----
     p.stage("gates_beta_g");
     let tsg = [plan.sigmoid.clone()];
-    let beta = spline_to(p, &SplineSpec { tables: &tsg, tab_of: None, in_frac: FN + FDW, val_bits: FN + FDW + 5 }, &b, 24, 1);
+    let beta = spline_to(p, &SplineSpec { tables: &tsg, tab_of: None, in_frac: FN + FDW, val_bits: st.ab_vb }, &b, 24, st.beta_out);
     let tab_of: Vec<u16> = (0..t * NV).map(|i| (i % NV) as u16).collect();
-    let g = spline_to(p, &SplineSpec { tables: &plan.gtabs, tab_of: Some(&tab_of), in_frac: FN + FDW, val_bits: FN + FDW + 5 }, &a, 20, 6);
-    tr(p, "beta", 24, &beta);
-    tr(p, "g", 20, &g);
+    let g = spline_to(p, &SplineSpec { tables: &plan.gtabs, tab_of: Some(&tab_of), in_frac: FN + FDW, val_bits: st.ab_vb }, &a, 20, st.g_out);
+    trc(p, trace, "beta", 24, &beta);
+    trc(p, trace, "g", 20, &g);
+    GdnFront { qkv, z, qkn, v, beta, g }
+}
 
-    // ---- decay matrix Gamma_ts = exp(c_t - c_s), s a strict ancestor of t ----
-    p.stage("decay_exp");
-    let np = anc.pairs.len();
-    let dlt = g.lin(|v| decay_dlt::<Fp61>(v, t, anc), |v| decay_dlt::<Fm61>(v, t, anc));
+/// The decay exponentials `Gamma = exp(dlt) = exp(dlt / 8)^8` of the pairs' gate-sum differences `dlt` (at `2^20`), with
+/// the window check ([`BlockRing::decay_window`]).
+fn decay_r<R: BlockRing>(p: &mut Party, plan: &Plan, dlt: &Aw<R>) -> Aw<R> {
     if p.checks.range {
         // range_check_rns_split(w, 32, 2): trunc_rns (5), 7-root power tuples (4 * 7 - 2 = 26 dealt), their opening (7).
         tally::<R>(p, "window_check", dlt.len(), 38 * dlt.len());
     }
-    R::decay_window(p, &dlt);
+    R::decay_window(p, dlt);
     let texp = [plan.exp.clone()];
     // in_frac 23 reads the 2^20-scaled dlt as dlt / 8.
-    let mut gam = spline_to(p, &SplineSpec { tables: &texp, tab_of: None, in_frac: 23, val_bits: 33 }, &dlt, 24, 2);
+    let mut gam = spline_to(p, &SplineSpec { tables: &texp, tab_of: None, in_frac: 23, val_bits: 33 }, dlt, 24, 2);
     for _ in 0..3 {
         // 2^48; |.| < 2^8 for any dlt < 4 (exp(dlt / 8)^8 <= e^4 < 2^6).
         let sq = square(p, &gam);
         gam = tv(p, &sq, 56, 24);
     }
+    gam
+}
+
+/// The GDN mixer's per-token back: gated RMSNorm against `SiLU(z)`, out_proj, residual. Returns `h1 = x0 + attn`.
+fn gdn_back_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, core: &Aw<R>, z: &Aw<R>, x0: &Aw<R>, t: usize, trace: bool) -> Aw<R> {
+    let st = &pr.sites;
+    // ---- gated RMSNorm ----
+    p.stage("gated_norm");
+    let fc = 22 - st.core_pre;
+    assert_eq!(plan.rs_g.fw, 2 * fc, "gated-norm rsqrt site scale");
+    let cs = tv(p, core, 22 + 3, st.core_pre);
+    let sq = square(p, &cs); // 2^(2 fc)
+    let ss = row_sums_r(&sq, HD);
+    let w = p.add_const_r(&ss, R::from_i128(qi(HD as f64 * EPS, 2 * fc)));
+    let y = rsqrt_wide_r(p, &plan.rs_g, &w); // 2^fy
+    let o = mul_rows(p, &cs, &y, HD); // 2^(fc + fy)
+    let o = scale_cols_r(&o, &pr.norm_w); // 2^(fc + fy + FGW)
+    let o = tv(p, &o, 56, fc + plan.rs_g.fy + super::layer::FGW - 20); // 2^20
+    let t64 = [plan.silu64.clone()];
+    let sz = spline_to(p, &SplineSpec { tables: &t64, tab_of: None, in_frac: FN + FROT + FQ, val_bits: st.z_vb }, z, 20, st.z_out);
+    let gated = mul(p, &o, &sz); // 2^40
+    let gated = tv(p, &gated, 49, 20);
+    trc(p, trace, "gated", 20, &gated);
+
+    // ---- out_proj + residual ----
+    p.stage("out_proj");
+    let gr = rotate_r(&gated, t, &pr.out.signs); // 2^25
+    let attn = gemm_r(&pr.out, &gr, t); // 2^41
+    let attn24 = tv(p, &attn, 47, 17);
+    let h1 = x0.add(&attn24);
+    trc(p, trace, "attn", 24, &attn24);
+    trc(p, trace, "h1", 24, &h1);
+    h1
+}
+
+/// The shared post-norm + SwiGLU MLP of every layer: `h1 -> y = h1 + down(SiLU(gate) up)`, at `2^24`.
+pub fn mlp_r<R: BlockRing>(p: &mut Party, m: &MlpR, h1: &Aw<R>, t: usize, trace: bool) -> Aw<R> {
+    let st = m;
+    // ---- post RMSNorm ----
+    p.stage("rmsnorm_post");
+    let xn2 = rmsnorm_r(p, &m.rs_post, &m.norm_post, h1, &m.ln_post);
+    trc(p, trace, "xn2", FN, &xn2);
+
+    // ---- SwiGLU MLP ----
+    p.stage("linear_mlp_gate_up");
+    let xr2 = rotate_r(&xn2, t, &m.gate.signs);
+    let gt = gemm_r(&m.gate, &xr2, t); // 2^37
+    let upv = gemm_r(&m.up, &xr2, t);
+    trc(p, trace, "gate", FN + FROT + FQ, &gt);
+    p.stage("silu_mlp");
+    let t16 = [m.silu16.clone()];
+    let sg = spline_to(p, &SplineSpec { tables: &t16, tab_of: None, in_frac: FN + FROT + FQ, val_bits: st.gate_vb }, &gt, 20, st.gate_out);
+    let up24 = tv(p, &upv, 37 + 5, 13);
+    let act = mul(p, &sg, &up24); // 2^44
+    let act = tv(p, &act, 49, 24); // 2^20
+    trc(p, trace, "act", 20, &act);
+    p.stage("linear_mlp_down");
+    let ar = rotate_r(&act, t, &m.down.signs); // 2^25
+    let dn = gemm_r(&m.down, &ar, t); // 2^41
+    p.stage("residual_out");
+    let dn24 = tv(p, &dn, 47, 17);
+    trc(p, trace, "down", 24, &dn24);
+    let y = h1.add(&dn24);
+    p.stage("done");
+    y
+}
+
+/// [`super::layer::run_block_tree`]'s default Mode A path over ring `R` (module doc): `x0` at `2^24` (`t x D`), `trace`
+/// opens the named intermediates to the client in `R`'s encoding.
+pub fn run_block_tree_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, x0: &Aw<R>, anc: &Ancestry, trace: bool) -> Aw<R> {
+    assert!(plan.secret.is_none() && !plan.fold_norm && plan.norm_defer_in.is_none(), "the ring-generic block covers mode a without --fold-norm and --norm-defer-in");
+    let t = anc.parents.len();
+    assert_eq!(x0.len(), t * D);
+    let conv = |qkv: &Aw<R>| qkv.lin(|v| conv1d::<Fp61>(v, t, &plan.conv, anc), |v| conv1d::<Fm61>(v, t, &plan.conv, anc));
+    let GdnFront { qkv: _, z, qkn, v, beta, g } = gdn_front_r(p, plan, pr, x0, t, &conv, trace);
+
+    // ---- decay matrix Gamma_ts = exp(c_t - c_s), s a strict ancestor of t ----
+    p.stage("decay_exp");
+    let np = anc.pairs.len();
+    let dlt = g.lin(|v| decay_dlt::<Fp61>(v, t, anc), |v| decay_dlt::<Fm61>(v, t, anc));
+    let gam = decay_r(p, plan, &dlt);
     let pair_idx = |h: usize, ti: usize, si: usize| h * np + anc.pidx[ti * t + si];
 
     // ---- GDN core (dealer 0 for the pair-held matrix work) ----
     p.stage("gdn_gram");
-    const D0: usize = 0;
     tally::<R>(p, "to_pair", qkn.len(), 2 * qkn.len());
     let qkp = p.to_pair_r(&qkn, D0);
     let heads = |off: usize| -> Vec<Aw<R>> {
@@ -369,10 +553,9 @@ pub fn run_block_tree_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, x0
     };
     let (qh, kh) = (heads(0), heads(KEY_DIM));
     let kt: Vec<Aw<R>> = kh.iter().map(|m| m.gather(&(0..HD * t).map(|i| (i % t) * HD + i / t).collect::<Vec<_>>())).collect();
-    let mm_words = |gram: bool| NK * (2 * t * t + t * HD + if gram { 0 } else { HD * t } + t * t + 2 * (2 * t * HD + if gram { 0 } else { HD * t }));
-    tally::<R>(p, "matmul", NK * t * t, mm_words(true));
+    tally::<R>(p, "matmul", NK * t * t, mm_words(NK, t, HD, t, true));
     let kk = p.matmul_pair_r(D0, &kh, &kh, t, HD, t, true);
-    tally::<R>(p, "matmul", NK * t * t, mm_words(false));
+    tally::<R>(p, "matmul", NK * t * t, mm_words(NK, t, HD, t, false));
     let qkm = p.matmul_pair_r(D0, &qh, &kt, t, HD, t, false);
     let mut flat = Aw::<R>::default();
     for x in kk.iter().chain(qkm.iter()) {
@@ -380,7 +563,7 @@ pub fn run_block_tree_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, x0
     }
     let flat = tvd(p, &flat, 49, 24, Some(D0)); // 2^24
     let (kk24, qk24) = (flat.range(0..NK * t * t), flat.range(NK * t * t..flat.len()));
-    tr(p, "qk24", 24, &qk24);
+    trc(p, trace, "qk24", 24, &qk24);
 
     p.stage("gdn_mix");
     let npairs = gam.len();
@@ -447,79 +630,285 @@ pub fn run_block_tree_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, x0
         }
     }
     p.stage("gdn_forward_sub");
-    {
-        // Dealt C, C' and MACs of A, A', B, C, C'; the four opened blocks each way; per step a truncation and a three-way
-        // opening of h hd elements (five words each); the core's truncation.
-        let (tt, thd) = (t * t, t * HD);
-        tally::<R>(p, "forward_sub", NV * thd, NV * (7 * thd + 2 * tt) + 8 * NV * tt + t * 10 * NV * HD + 5 * NV * thd);
-    }
+    tally::<R>(p, "forward_sub", NV * t * HD, fs_words(t));
     let core_h = p.gdn_forward_sub_r(D0, &lmat, &pmat, &bvh, t, HD, 24, 28, 22, 22, 6, 3);
+    let core = heads_to_rows(&core_h, t);
+    trc(p, trace, "core", 22, &core);
+    let h1 = gdn_back_r(p, plan, pr, &core, &z, x0, t, trace);
+    mlp_r(p, &pr.mlp, &h1, t, trace)
+}
+
+/// Dealer of the pair-held matrix work of every GDN core.
+const D0: usize = 0;
+
+/// Ideal words of a batch of `h` pair-held matrix products `m x k` by `k x n` (dealt `C`, sacrifice `C'` and the MACs of
+/// `A`, `B`, `C`; the opened `E`, `F` and sacrifice mask each way).
+fn mm_words(h: usize, m: usize, k: usize, n: usize, gram: bool) -> usize {
+    let b = if gram { 0 } else { k * n };
+    h * (2 * m * n + m * k + b + m * n + 2 * (2 * m * k + b))
+}
+
+/// Ideal words of the forward substitution over `t` tokens (dealt C, C' and MACs of A, A', B, C, C'; the four opened
+/// blocks each way; per step a truncation and a three-way opening of `NV HD` elements; the core's truncation).
+fn fs_words(t: usize) -> usize {
+    let (tt, thd) = (t * t, t * HD);
+    NV * (7 * thd + 2 * tt) + 8 * NV * tt + t * 10 * NV * HD + 5 * NV * thd
+}
+
+/// Per-head `t x HD` blocks to `t x VAL_DIM` rows.
+fn heads_to_rows<R: Arith>(hs: &[Aw<R>], t: usize) -> Aw<R> {
     let mut core = Aw::<R>::zeros(t * VAL_DIM);
-    for h in 0..NV {
+    for (h, ch) in hs.iter().enumerate() {
         for ti in 0..t {
-            core.v[ti * VAL_DIM + h * HD..ti * VAL_DIM + (h + 1) * HD].copy_from_slice(&core_h[h].v[ti * HD..(ti + 1) * HD]);
-            core.m[ti * VAL_DIM + h * HD..ti * VAL_DIM + (h + 1) * HD].copy_from_slice(&core_h[h].m[ti * HD..(ti + 1) * HD]);
+            core.v[ti * VAL_DIM + h * HD..ti * VAL_DIM + (h + 1) * HD].copy_from_slice(&ch.v[ti * HD..(ti + 1) * HD]);
+            core.m[ti * VAL_DIM + h * HD..ti * VAL_DIM + (h + 1) * HD].copy_from_slice(&ch.m[ti * HD..(ti + 1) * HD]);
         }
     }
-    tr(p, "core", 22, &core);
+    core
+}
 
-    // ---- gated RMSNorm ----
-    p.stage("gated_norm");
-    let sq = square(p, &core); // 2^44
-    let ss = row_sums_r(&sq, HD);
-    let w = p.add_const_r(&ss, R::from_i128(qi(HD as f64 * EPS, 44)));
-    let y = rsqrt_wide_r(p, &plan.rs_g, &w); // 2^20
-    let o = mul_rows(p, &core, &y, HD); // 2^42
-    let o = scale_cols_r(&o, &pr.norm_w); // 2^52
-    let o = tv(p, &o, 56, 32); // 2^20
-    let sz = spline_to(p, &SplineSpec { tables: &t64, tab_of: None, in_frac: FN + FROT + FQ, val_bits: FN + FROT + FQ + 6 }, &z, 20, 7);
-    let gated = mul(p, &o, &sz); // 2^40
-    let gated = tv(p, &gated, 49, 20);
-    tr(p, "gated", 20, &gated);
+/// The secret state one GDN layer carries from token to token (decode): for every past token, its normalized key and
+/// its `delta` (pair-held by `D0`'s evaluators, ready for the next step's matrix products), its cumulative gate sum,
+/// and the last `CONV_K - 1` pre-conv `qkv` rows. With it a step of `t` new tokens computes only their rows: the Gram
+/// and query rows against every key, the decay of every (new token, earlier token) pair, one Beaver matrix product
+/// with the carried deltas, and the forward substitution among the new tokens. Cost per new token
+/// `O(n NV HD)` for `n` carried tokens, against the recurrent state's `O(NV HD^2)` (below it for `n < HD = 128`).
+pub struct GdnPast<R: Arith> {
+    pub n: usize,
+    /// Per key head: `n x HD` at `2^24`, pair-held.
+    pub k: Vec<Aw<R>>,
+    /// Per value head: `n x HD` at `2^22`, pair-held.
+    pub delta: Vec<Aw<R>>,
+    /// `n x NV` cumulative gate sums `c_s` at `2^20`.
+    pub cum: Aw<R>,
+    /// The last `min(n, CONV_K - 1)` tokens' pre-conv `qkv` rows (`QKV` each), oldest first, at `2^37`.
+    pub qkv_tail: Aw<R>,
+}
 
-    // ---- out_proj + residual ----
-    p.stage("out_proj");
-    let gr = rotate_r(&gated, t, &plan.out.signs); // 2^25
-    let attn = gemm_r(&plan.out, &pr.q_out, &gr, t); // 2^41
-    let attn24 = tv(p, &attn, 47, 17);
-    let h1 = x0.add(&attn24);
-    tr(p, "attn", 24, &attn24);
-    tr(p, "h1", 24, &h1);
+impl<R: Arith> GdnPast<R> {
+    pub fn new() -> Self {
+        Self { n: 0, k: vec![Aw::default(); NK], delta: vec![Aw::default(); NV], cum: Aw::default(), qkv_tail: Aw::default() }
+    }
+}
 
-    // ---- post RMSNorm ----
-    p.stage("rmsnorm_post");
-    let h20 = tv(p, &h1, 30, 4);
-    let sq = square(p, &h20); // 2^40
-    let ss = row_sums_r(&sq, D);
-    let w = p.add_const_r(&ss, R::from_i128(qi(D as f64 * EPS, 40)));
-    let y = rsqrt_wide_r(p, &plan.rs_post, &w); // 2^24
-    let prd = mul_rows(p, &h20, &y, D); // 2^44
-    let prd = scale_cols_r(&prd, &pr.ln_post); // 2^52
-    let xn2 = tv(p, &prd, 55, 52 - FN);
-    tr(p, "xn2", FN, &xn2);
+impl<R: Arith> Default for GdnPast<R> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
-    // ---- SwiGLU MLP ----
-    p.stage("linear_mlp_gate_up");
-    let xr2 = rotate_r(&xn2, t, &plan.gate.signs);
-    let gt = gemm_r(&plan.gate, &pr.q_gate, &xr2, t); // 2^37
-    let upv = gemm_r(&plan.up, &pr.q_up, &xr2, t);
-    tr(p, "gate", FN + FROT + FQ, &gt);
-    p.stage("silu_mlp");
-    let t16 = [plan.silu16.clone()];
-    let sg = spline_to(p, &SplineSpec { tables: &t16, tab_of: None, in_frac: FN + FROT + FQ, val_bits: FN + FROT + FQ + 4 }, &gt, 20, 5);
-    let up24 = tv(p, &upv, 37 + 5, 13);
-    let act = mul(p, &sg, &up24); // 2^44
-    let act = tv(p, &act, 49, 24); // 2^20
-    tr(p, "act", 20, &act);
-    p.stage("linear_mlp_down");
-    let ar = rotate_r(&act, t, &plan.down.signs); // 2^25
-    let dn = gemm_r(&plan.down, &pr.q_down, &ar, t); // 2^41
-    p.stage("residual_out");
-    let dn24 = tv(p, &dn, 47, 17);
-    tr(p, "down", 24, &dn24);
-    let y = h1.add(&dn24);
-    p.stage("done");
-    y
+/// Rows `r` of an `rows x w` matrix stored row-major, transposed to `w x rows`.
+fn transpose<R: Arith>(x: &Aw<R>, rows: usize, w: usize) -> Aw<R> {
+    x.gather(&(0..w * rows).map(|i| (i % rows) * w + i / rows).collect::<Vec<_>>())
+}
+
+/// One GDN layer's mixer on `t` new tokens of a chain, after the `past.n` tokens `past` carries (prefill: `past` empty;
+/// decode: one token), updating `past`. Returns `h1 = x0 + attn(x0)` at `2^24`.
+pub fn gdn_mixer_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, x0: &Aw<R>, past: &mut GdnPast<R>, trace: bool) -> Aw<R> {
+    let t = x0.len() / D;
+    assert!(t >= 1 && x0.len() == t * D);
+    let pn = past.n;
+    let tn = pn + t;
+    // conv over [tail, new] as a chain; only the new rows are kept
+    let tail_rows = past.qkv_tail.len() / QKV;
+    let tail = past.qkv_tail.clone();
+    let anc_c = Ancestry::new(&super::layer::chain(tail_rows + t)).expect("a chain is a forest");
+    let conv = |qkv: &Aw<R>| {
+        let mut all = tail.clone();
+        all.extend(qkv);
+        let c = all.lin(|v| conv1d::<Fp61>(v, tail_rows + t, &plan.conv, &anc_c), |v| conv1d::<Fm61>(v, tail_rows + t, &plan.conv, &anc_c));
+        c.range(tail_rows * QKV..c.len())
+    };
+    let GdnFront { qkv, z, qkn, v, beta, g } = gdn_front_r(p, plan, pr, x0, t, &conv, trace);
+
+    // ---- decay over (new token, earlier token) pairs ----
+    p.stage("decay_exp");
+    // c_t = c_(t-1) + g_t along the chain
+    let last: Vec<usize> = if pn > 0 { ((pn - 1) * NV..pn * NV).collect() } else { Vec::new() };
+    let c_prev = if pn > 0 { past.cum.gather(&last) } else { Aw::zeros(NV) };
+    let mut cum_new = Aw::<R>::zeros(t * NV);
+    for r in 0..t {
+        for h in 0..NV {
+            let (pv, pm) = if r == 0 { (c_prev.v[h], c_prev.m[h]) } else { (cum_new.v[(r - 1) * NV + h], cum_new.m[(r - 1) * NV + h]) };
+            cum_new.v[r * NV + h] = R::add(pv, g.v[r * NV + h]);
+            cum_new.m[r * NV + h] = R::add(pm, g.m[r * NV + h]);
+        }
+    }
+    let mut c_all = past.cum.clone();
+    c_all.extend(&cum_new);
+    let pairs: Vec<(usize, usize)> = (0..t).flat_map(|r| (0..pn + r).map(move |s| (r, s))).collect();
+    let np = pairs.len();
+    let mut dlt = Aw::<R>::zeros(NV * np);
+    for h in 0..NV {
+        for (k, &(r, s)) in pairs.iter().enumerate() {
+            let (ti, si) = ((pn + r) * NV + h, s * NV + h);
+            dlt.v[h * np + k] = R::sub(c_all.v[ti], c_all.v[si]);
+            dlt.m[h * np + k] = R::sub(c_all.m[ti], c_all.m[si]);
+        }
+    }
+    let gam = if np > 0 { decay_r(p, plan, &dlt) } else { Aw::zeros(0) };
+
+    // ---- Gram and query rows against every key ----
+    p.stage("gdn_gram");
+    tally::<R>(p, "to_pair", qkn.len(), 2 * qkn.len());
+    let qkp = p.to_pair_r(&qkn, D0);
+    let heads = |off: usize| -> Vec<Aw<R>> {
+        (0..NK).map(|h| qkp.gather(&(0..t).flat_map(|r| r * 2 * KEY_DIM + off + h * HD..r * 2 * KEY_DIM + off + (h + 1) * HD).collect::<Vec<_>>())).collect()
+    };
+    let (qh, kh) = (heads(0), heads(KEY_DIM));
+    let k_all: Vec<Aw<R>> = (0..NK)
+        .map(|h| {
+            let mut a = past.k[h].clone();
+            a.extend(&kh[h]);
+            a
+        })
+        .collect();
+    let kt_all: Vec<Aw<R>> = k_all.iter().map(|m| transpose(m, tn, HD)).collect();
+    let mut lhs = kh.clone();
+    lhs.extend(qh.iter().cloned());
+    let mut rhs = kt_all.clone();
+    rhs.extend(kt_all.iter().cloned());
+    tally::<R>(p, "matmul", 2 * NK * t * tn, mm_words(2 * NK, t, HD, tn, false));
+    let mm = p.matmul_pair_r(D0, &lhs, &rhs, t, HD, tn, false);
+    let mut flat = Aw::<R>::default();
+    for x in &mm {
+        flat.extend(x);
+    }
+    let flat = tvd(p, &flat, 49, 24, Some(D0)); // 2^24
+    let ntt = NK * t * tn;
+    let (kk24, qk24) = (flat.range(0..ntt), flat.range(ntt..2 * ntt));
+
+    // ---- L, P rows ----
+    p.stage("gdn_mix");
+    let npairs = gam.len();
+    let mut gidx = Vec::with_capacity(npairs);
+    let mut bmap: Vec<u32> = Vec::with_capacity(npairs);
+    for h in 0..NV {
+        let kh_ = h / (NV / NK);
+        for &(r, s) in &pairs {
+            gidx.push(kh_ * t * tn + r * tn + s);
+            bmap.push((r * NV + h) as u32);
+        }
+    }
+    let (lb, pq) = if npairs > 0 {
+        let mut gk = kk24.gather(&gidx);
+        gk.extend(&qk24.gather(&gidx));
+        let mut gg = gam.clone();
+        gg.extend(&gam);
+        let prod = mul(p, &gg, &gk); // 2^48
+        let (pk, pq) = (prod.range(0..npairs), prod.range(npairs..2 * npairs));
+        let pk = tv(p, &pk, 49, 24);
+        let lb = mul_map(p, &pk, &beta, &bmap); // 2^48
+        (tvd(p, &lb, 49, 24, Some(D0)), tvd(p, &pq, 49, 20, Some(D0))) // L at 2^24, P off-diagonal at 2^28
+    } else {
+        (Aw::zeros(0), Aw::zeros(0))
+    };
+    let vmap: Vec<u32> = (0..t * VAL_DIM).map(|i| ((i / VAL_DIM) * NV + (i % VAL_DIM) / HD) as u32).collect();
+    let bv = mul_map(p, &v, &beta, &vmap); // 2^40
+    let bv = tvd(p, &bv, 46, 18, Some(D0)); // 2^22
+    let diag_idx: Vec<usize> = (0..NK).flat_map(|kh_| (0..t).map(move |r| kh_ * t * tn + r * tn + pn + r)).collect();
+    let mut cat = lb.clone();
+    for x in [&pq, &bv, &qk24.gather(&diag_idx)] {
+        cat.extend(x);
+    }
+    tally::<R>(p, "to_pair", cat.len(), if R::BYTES == 16 { 2 * cat.len() } else { 0 });
+    let cat = R::pair_held(p, &cat, D0);
+    let (o1, o2, o3) = (lb.len(), lb.len() + pq.len(), lb.len() + pq.len() + bv.len());
+    let (lb, pq, bv, qkd) = (cat.range(0..o1), cat.range(o1..o2), cat.range(o2..o3), cat.range(o3..cat.len()));
+    let sixteen = R::from_i128(1 << 4);
+    // Per value head: L and P among the new tokens (t x t), against the carried tokens (t x pn), bv (t x HD).
+    let mut lnn = vec![Aw::<R>::zeros(t * t); NV];
+    let mut pnn = vec![Aw::<R>::zeros(t * t); NV];
+    let mut lnp = vec![Aw::<R>::zeros(t * pn); NV];
+    let mut pnp = vec![Aw::<R>::zeros(t * pn); NV];
+    let mut bvh = vec![Aw::<R>::zeros(t * HD); NV];
+    for h in 0..NV {
+        let kh_ = h / (NV / NK);
+        for (k, &(r, s)) in pairs.iter().enumerate() {
+            let pi = h * np + k;
+            if s >= pn {
+                let c = r * t + (s - pn);
+                (lnn[h].v[c], lnn[h].m[c]) = (lb.v[pi], lb.m[pi]);
+                (pnn[h].v[c], pnn[h].m[c]) = (pq.v[pi], pq.m[pi]);
+            } else {
+                let c = r * pn + s;
+                (lnp[h].v[c], lnp[h].m[c]) = (lb.v[pi], lb.m[pi]);
+                (pnp[h].v[c], pnp[h].m[c]) = (pq.v[pi], pq.m[pi]);
+            }
+        }
+        for r in 0..t {
+            let di = kh_ * t + r;
+            (pnn[h].v[r * t + r], pnn[h].m[r * t + r]) = (R::mul(qkd.v[di], sixteen), R::mul(qkd.m[di], sixteen));
+            for j in 0..HD {
+                let bi = r * VAL_DIM + h * HD + j;
+                (bvh[h].v[r * HD + j], bvh[h].m[r * HD + j]) = (bv.v[bi], bv.m[bi]);
+            }
+        }
+    }
+    // The carried tokens' contribution: X = L_np Delta_past (2^46), Y = P_np Delta_past (2^50), one batched product.
+    let ypast = if pn > 0 {
+        p.stage("gdn_carry");
+        let mut l2 = lnp.clone();
+        l2.extend(pnp.iter().cloned());
+        let mut d2 = past.delta.clone();
+        d2.extend(past.delta.iter().cloned());
+        tally::<R>(p, "matmul", 2 * NV * t * HD, mm_words(2 * NV, t, pn, HD, false));
+        let xy = p.matmul_pair_r(D0, &l2, &d2, t, pn, HD, false);
+        let mut xs = Aw::<R>::default();
+        let mut ys = Aw::<R>::default();
+        for (h, m) in xy.iter().enumerate() {
+            if h < NV { xs.extend(m) } else { ys.extend(m) }
+        }
+        let xs = tvd(p, &xs, 24 + 22 + 6, 24, Some(D0)); // 2^22
+        let ys = tvd(p, &ys, 28 + 22 + 3, 28, Some(D0)); // 2^22
+        let mut bcat = Aw::<R>::default();
+        for x in &bvh {
+            bcat.extend(x);
+        }
+        let bcat = R::pair_held(p, &bcat.sub(&xs), D0);
+        tally::<R>(p, "to_pair", bcat.len(), if R::BYTES == 16 { 2 * bcat.len() } else { 0 });
+        for (h, b) in bvh.iter_mut().enumerate() {
+            *b = bcat.range(h * t * HD..(h + 1) * t * HD);
+        }
+        Some(ys)
+    } else {
+        None
+    };
+    p.stage("gdn_forward_sub");
+    tally::<R>(p, "forward_sub", NV * t * HD, fs_words(t));
+    let (core_h, deltas) = p.gdn_forward_sub_deltas_r(D0, &lnn, &pnn, &bvh, t, HD, 24, 28, 22, 22, 6, 3);
+    let mut core_cat = Aw::<R>::default();
+    for c in &core_h {
+        core_cat.extend(c);
+    }
+    if let Some(ys) = ypast {
+        core_cat = core_cat.add(&ys);
+    }
+    let core_h: Vec<Aw<R>> = (0..NV).map(|h| core_cat.range(h * t * HD..(h + 1) * t * HD)).collect();
+    let core = heads_to_rows(&core_h, t);
+    trc(p, trace, "core", 22, &core);
+
+    // ---- carry: keys, deltas (pair-held for the next step's products), gate sums, conv tail ----
+    let mut dcat = Aw::<R>::default();
+    for d in &deltas {
+        dcat.extend(d);
+    }
+    tally::<R>(p, "to_pair", dcat.len(), if R::BYTES == 16 { 2 * dcat.len() } else { 0 });
+    let dcat = R::pair_held(p, &dcat, D0); // step-major: step r holds NV x HD
+    for h in 0..NV {
+        let rows: Vec<usize> = (0..t).flat_map(|r| (r * NV * HD + h * HD)..(r * NV * HD + (h + 1) * HD)).collect();
+        past.delta[h].extend(&dcat.gather(&rows));
+    }
+    for h in 0..NK {
+        past.k[h].extend(&kh[h]);
+    }
+    past.cum = c_all;
+    let mut tl = tail;
+    tl.extend(&qkv);
+    let keep = (tail_rows + t).min(CONV_K - 1);
+    past.qkv_tail = tl.range((tail_rows + t - keep) * QKV..tl.len());
+    past.n = tn;
+    gdn_back_r(p, plan, pr, &core, &z, x0, t, trace)
 }
 
 #[cfg(test)]
@@ -536,7 +925,9 @@ mod tests {
         let qint: Vec<i128> = (0..n * k / dark_pouw::bonsai_ternary_pouw::GROUP).map(|_| s.below(1 << 17) as i128 - (1 << 16)).collect();
         let proj = IntProj { codes: (0..n * k).map(|_| s.below(3) as i8 - 1).collect(), q: qint.iter().map(|&v| fp_from_i128(v)).collect(), signs: vec![1; k], n, k };
         let x = s.fps(t * k);
-        assert_eq!(linear::gemm::<Fp61>(&proj.codes, &qint, n, k, &x, t), proj.gemm(&x, t));
+        assert_eq!(linear::gemm::<Fp61>(&Codes::I8(proj.codes.clone()), &qint, n, k, &x, t), proj.gemm(&x, t));
+        // Packed codes give the same products.
+        assert_eq!(linear::gemm::<Fp61>(&Codes::pack(&proj.codes), &qint, n, k, &x, t), proj.gemm(&x, t));
         let signs: Vec<i8> = (0..k).map(|_| if s.below(2) == 0 { -1 } else { 1 }).collect();
         assert_eq!(linear::rotate::<Fp61>(&x, t, &signs, HADAMARD_BLOCK), super::super::layer::rotate(&x, t, &signs));
     }

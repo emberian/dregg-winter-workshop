@@ -388,7 +388,22 @@ fn run_generic<R: layer_rns::BlockRing>(p: &mut Party, plan: &layer::Plan, anc: 
     let pub_in = R::dec(&p.net.client.recv().map_err(|e| e.to_string())?);
     assert_eq!(pub_in.len(), t * D, "client sent a masked input of the wrong length");
     let x0a = p.add_public_vec_r::<R>(&ra, &pub_in);
-    let y = layer_rns::run_block_tree_r::<R>(p, plan, &pr, &x0a, anc, trace);
+    let y = if std::env::args().any(|a| a == "--gdn-decode-check") {
+        // The carried-state GDN mixer against the one-pass block: h1 of all t tokens at once, then of t - 1 tokens
+        // followed by a one-token decode step on the carried state; both opened as "h1" (the client compares each with
+        // the f64 reference), and the output y from the decode path.
+        assert_eq!(anc.pairs.len(), t * (t - 1) / 2, "--gdn-decode-check runs on a chain");
+        let mut full = layer_rns::GdnPast::<R>::new();
+        let h1a = layer_rns::gdn_mixer_r::<R>(p, plan, &pr, &x0a, &mut full, false);
+        p.open_to_client_r::<R>("h1", layer::FX, &h1a.v);
+        let mut st = layer_rns::GdnPast::<R>::new();
+        let mut h1b = layer_rns::gdn_mixer_r::<R>(p, plan, &pr, &x0a.range(0..(t - 1) * D), &mut st, false);
+        h1b.extend(&layer_rns::gdn_mixer_r::<R>(p, plan, &pr, &x0a.range((t - 1) * D..t * D), &mut st, false));
+        p.open_to_client_r::<R>("h1", layer::FX, &h1b.v);
+        layer_rns::mlp_r::<R>(p, &pr.mlp, &h1b, t, false)
+    } else {
+        layer_rns::run_block_tree_r::<R>(p, plan, &pr, &x0a, anc, trace)
+    };
     let online_ms = t_on.elapsed().as_secs_f64() * 1e3;
     let mut yv = y.v.clone();
     if p.fire("output") {
@@ -698,6 +713,9 @@ fn run_mode(mode: &str, threads: usize, trace: bool, x0: &[f32], t: usize, r: &R
         }
         if cfg.fp61_generic {
             c.arg("--fp61-generic");
+        }
+        if cfg.two_plane && std::env::args().any(|a| a == "--gdn-decode-check") {
+            c.arg("--gdn-decode-check");
         }
         children.push(c.spawn().map_err(|e| e.to_string())?);
     }

@@ -413,13 +413,62 @@ pub mod linear {
         y
     }
 
+    /// Ternary codes of an `n x k` projection, row-major: one byte per code, or packed two bits per code (the MLX
+    /// layout, 16 codes per word, field `c + 1`), a quarter of the memory, for the full model's 64 layers held by every
+    /// custodian process.
+    pub enum Codes {
+        I8(Vec<i8>),
+        Packed(Vec<u32>),
+    }
+
+    impl Codes {
+        /// Pack `{-1, 0, 1}` codes (`k` per row, a multiple of 16).
+        pub fn pack(c: &[i8]) -> Self {
+            assert_eq!(c.len() % 16, 0);
+            Codes::Packed(
+                c.chunks_exact(16)
+                    .map(|ch| {
+                        ch.iter().enumerate().fold(0u32, |w, (l, &v)| {
+                            assert!((-1..=1).contains(&v), "code {v} is not ternary");
+                            w | (((v + 1) as u32) << (2 * l))
+                        })
+                    })
+                    .collect(),
+            )
+        }
+        /// Number of codes (`k` codes per row).
+        pub fn len(&self, k: usize) -> usize {
+            match self {
+                Codes::I8(c) => c.len(),
+                Codes::Packed(w) => {
+                    let _ = k;
+                    16 * w.len()
+                }
+            }
+        }
+        /// Row `j`'s `k` codes into `out`.
+        #[inline]
+        pub fn row(&self, j: usize, k: usize, out: &mut [i8]) {
+            match self {
+                Codes::I8(c) => out.copy_from_slice(&c[j * k..(j + 1) * k]),
+                Codes::Packed(w) => {
+                    for (i, &word) in w[j * k / 16..(j + 1) * k / 16].iter().enumerate() {
+                        for l in 0..16 {
+                            out[16 * i + l] = ((word >> (2 * l)) & 3) as i8 - 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// `IntProj::gemm` over the plane `F`: `codes` (`n x k`, ternary), integer group scales `q` (`n x k / GROUP`). Each
     /// 61-bit share entry is split into 8 unsigned byte planes; per `(row, group)` the eight `u8 x s8` dot products
     /// accumulate exactly in `i32`, recombine into an `i128`, reduce once into `F` and take the group scale.
-    pub fn gemm<F: Plane>(codes: &[i8], q: &[i128], n: usize, k: usize, x: &[u64], t: usize) -> Vec<u64> {
+    pub fn gemm<F: Plane>(codes: &Codes, q: &[i128], n: usize, k: usize, x: &[u64], t: usize) -> Vec<u64> {
         let g = k / GROUP;
         assert_eq!(x.len(), t * k);
-        assert_eq!(codes.len(), n * k);
+        assert_eq!(codes.len(k), n * k);
         let qf: Vec<u64> = q.iter().map(|&v| F::from_i128(v)).collect();
         let mut planes = vec![0u8; t * 8 * k];
         for r in 0..t {
@@ -434,8 +483,10 @@ pub mod linear {
         let blocks = par_map(n.div_ceil(NB), |cb| {
             let (n0, n1) = (cb * NB, ((cb + 1) * NB).min(n));
             let mut out = vec![0u64; t * (n1 - n0)];
+            let mut row = vec![0i8; k];
             for j in n0..n1 {
-                let cr = &codes[j * k..(j + 1) * k];
+                codes.row(j, k, &mut row);
+                let cr = &row[..];
                 let qr = &qf[j * g..(j + 1) * g];
                 for r in 0..t {
                     let mut acc = 0u64;
