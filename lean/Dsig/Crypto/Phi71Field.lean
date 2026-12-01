@@ -278,4 +278,37 @@ theorem tier_fold_error (p : UniPoly (K m71)) (hlen : p.coeffs.length ≤ 2)
   rw [chalSet_length]
   exact Nat.le_trans (Nat.mul_le_mul_right _ (by omega)) chal_counts.2
 
+/-- A nonzero polynomial of degree at most `d` over `Fp61[X] / Phi_71` vanishes at no more than `d`
+challenges of the split set `C_{t1, t2}`. -/
+theorem fold_split_error (t1 t2 d : Nat) (p : UniPoly (K m71)) (hlen : p.coeffs.length ≤ d + 1)
+    (hne : ∃ c ∈ p.coeffs, c ≠ zero) :
+    ((chalSplitSet t1 t2).filter fun x => decide (p.eval x = zero)).length ≤ d :=
+  schwartzZippel_roots_le_deg d p (chalSplitSet t1 t2) (chalSplitSet_nodup t1 t2) hlen hne
+
+/-- `|C_{28, 9}| = C(70, 28) * C(42, 9) * 2^37 = 2^130.327`, giving `<= 2^-129` for degree 2
+and `<= 2^-130` for degree 1. -/
+theorem chalSplit_28_9_counts :
+    2 * 2 ^ 129 ≤ chalSplitCount 70 28 9 ∧ 2 ^ 130 ≤ chalSplitCount 70 28 9 := by
+  decide +kernel
+
+/-- **Quadratic fold error in `C_{28, 9}` (`outer_lab.rs`).** A false degree-2 fold identity over
+`Fp61[X] / Phi_71` is accepted by at most 2 challenges, a fraction at most `2^-129` (`< 2^-128`). -/
+theorem outer_lab_fold_28_9_error (p : UniPoly (K m71)) (hlen : p.coeffs.length ≤ 3)
+    (hne : ∃ c ∈ p.coeffs, c ≠ zero) :
+    ((chalSplitSet 28 9).filter fun x => decide (p.eval x = zero)).length * 2 ^ 129
+      ≤ (chalSplitSet 28 9).length := by
+  have h := fold_split_error 28 9 2 p hlen hne
+  rw [chalSplitSet_length]
+  exact Nat.le_trans (Nat.mul_le_mul_right _ h) chalSplit_28_9_counts.1
+
+/-- **Tier fold error in `C_{28, 9}` (`prover.rs`).** A false degree-1 row-fold identity over
+`Fp61[X] / Phi_71` is accepted by at most 1 challenge, a fraction at most `2^-130`. -/
+theorem tier_fold_28_9_error (p : UniPoly (K m71)) (hlen : p.coeffs.length ≤ 2)
+    (hne : ∃ c ∈ p.coeffs, c ≠ zero) :
+    ((chalSplitSet 28 9).filter fun x => decide (p.eval x = zero)).length * 2 ^ 130
+      ≤ (chalSplitSet 28 9).length := by
+  have h := fold_split_error 28 9 1 p hlen hne
+  rw [chalSplitSet_length]
+  exact Nat.le_trans (Nat.mul_le_mul_right _ (by omega)) chalSplit_28_9_counts.2
+
 end Dsig.BinField

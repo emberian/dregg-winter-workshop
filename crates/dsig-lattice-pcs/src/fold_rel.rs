@@ -1,36 +1,38 @@
-//! `Akita -> LaBRADOR` relation assembly (`fold_rel.rs`).
+//! 2-tier `Ring71` PCS -> `OuterLab` relation assembly (`fold_rel.rs`).
 //!
-//! `LaBRADOR` witness layout (all digits balanced base-`2^11`):
-//! - `u2`: decomposed `tier2` and the `SIS_RANK` root blinders (`len_u2`);
-//! - for each fold lane `ln`: `G^{-1}(z1_ln)` with `z1_ln = sum_{i0} c0[ln][i0] tier1_decomp[i0]`
-//!   (`raw_u1_len * z1_limbs` rings);
-//! - for each fold lane `ln`: `G^{-1}(w_ln)` with `w_ln = sum_{i0,i1} c0[ln][i0] c1[ln][i1] leaf[i0,i1]`
-//!   (`gw * d2 * leaf_fold_limbs` rings).
+//! Witness `W_1` layout entering `OuterLab` round 0:
+//! - `z` (`gw * n_col` rings): folded leaf row `sum_{i < m_rows} c[i] * leaf_row[i]`
+//! - `g_t` (`m_rows * kappa_1 * d_t` rings): balanced base-`2^b_t` digits of `tier1`
+//! - `blinders` (`kappa_0` rings): short root blinders
+//! - `g_m` (`len_gm` rings): optional balanced base-`2^b_m` digits of blinded bridge masks
+//! - `g_v` (`3 * m_rows * d_v` rings): balanced base-`2^b_v` digits of row eval rings `v_{i, s} = <H_s, leaf_row[i]>`
 //!
-//! Constraints (each one ring equation, `12 + 3 * (2 * 12 + 3) = 93` in total), batched with the
-//! powers of one uniform ring challenge per `LaBRADOR` lane:
-//! `root = A0 u2`; `sum_{i0} c0 G u2[i0] = A1 z1_ln`; `sum_{i1} c1 G z1_ln[i1] = A2 w_ln`;
-//! `eval_rings[ln][s] = <H_s, w_ln>`.
-//!
-//! The folded tier commitments `t2_ln = sum_{i0} c0 G u2[i0]` and `t1_ln = sum_{i1} c1 G z1_ln[i1]`
-//! are not sent, and `z1_ln` and `w_ln` reach the transcript only inside the `LaBRADOR` witness
-//! commitment, after `c1` and `thetas`. What fixes them earlier is computational: `u2` is bound by
-//! `root` (in the header), so `t2_ln` is determined once `c0` is drawn, and an accepting `z1_ln`
-//! must be a short `A1`-preimage of it; a `z1_ln` that moved with `c1` would give a short
-//! `A1`-kernel vector. Likewise `t1_ln` is determined once `c1` is drawn and `w_ln` must be a
-//! short `A2`-preimage of it before `thetas`. This is Module-SIS for `A1` and `A2` at the norms
-//! the witness digits allow for `z1` and `w`, the same assumption the fold extraction already
-//! needs; it is not the unconditional fixing that absorbing `t2_ln` and `t1_ln` gave. Those norms
-//! are large (see `notes/compress.md`, finding 2).
+//! All `Ring71` equations (`root = B (g_t || blinders || g_m)`, `u_v = B_v g_v`,
+//! `A z - sum c[i] G(g_t[i]) = 0`, `<H_s, z> - sum c[i] G(g_v[i, s]) = 0`, and round 0's `3`
+//! merged JL + trace equations `<l_tr[t], W_1> = tr_rings[t]`) are batched into ONE `Ring71`
+//! linear form using powers of one uniform `alpha in Ring71 = GF(p61^70)`.
 
 use dsig_field::ext5::Ext5;
 use dsig_field::fp::Fp;
 use dsig_field::par;
+use dsig_field::transcript::Transcript;
 
 use crate::commit::AkitaCommitment;
-use crate::params::{AkitaParams, ColumnKind, DECOMP_BITS, DECOMP_LIMBS, SIS_RANK};
-use crate::ring64::{RING_DIM, Ring64Coeff, Ring64Ntt};
-use crate::sumcheck::{FOLD_LANES, Subring4Chal};
+use crate::outer_lab::ExtraTrace;
+use crate::params::{AkitaParams, ColumnKind, DECOMP_BITS, LEAF_SCALARS_PER_RING};
+use crate::ring71::{DEG71, NTT71_LEN, Ring71Acc, Ring71Coeff, Ring71Ntt, add_mul_deg2_acc, mul_deg2_71};
+use crate::tail::JL_COPIES;
+
+/// Optional linear-form claim on the committed blinded bridge mask `m`:
+/// proves `sum_{idx < mask_counts} eta_powers[idx] * m[idx] == mask_eval` in `Ext5`
+/// (checked via `JL_COPIES = 3` random `Fp61^5` projections merged into round 0's JL trace rings).
+#[derive(Clone, Copy, Debug)]
+pub struct BridgeMaskClaim<'a> {
+    /// Powers `eta^(320 * v + t)` for `0 <= idx < mask_counts` (len == `params.shape.mask_counts`).
+    pub eta_powers: &'a [Ext5],
+    /// Claimed `sum_{idx} eta_powers[idx] * m[idx]` in `Ext5`.
+    pub mask_eval: Ext5,
+}
 
 /// Radix weights `2^{11 l}` of the leaf limbs of `kind` (as `Ext5`).
 pub fn limb_weights(kind: ColumnKind) -> Vec<Ext5> {
@@ -39,23 +41,8 @@ pub fn limb_weights(kind: ColumnKind) -> Vec<Ext5> {
         .collect()
 }
 
-pub fn radix_fp<const K: usize>() -> [Fp; K] {
-    core::array::from_fn(|m| Fp::new(1u64 << (DECOMP_BITS as usize * m)))
-}
-
-pub fn radix_vec(k: usize) -> Vec<Fp> {
-    (0..k).map(|m| Fp::new(1u64 << (DECOMP_BITS as usize * m))).collect()
-}
-
-pub fn precompute_e_lo_conj_ntt(e_lo: &[Ext5; RING_DIM]) -> [Ring64Ntt; 5] {
-    core::array::from_fn(|c| {
-        let mut cf = [Fp::ZERO; RING_DIM];
-        cf[0] = e_lo[0].0[c];
-        for k in 1..RING_DIM {
-            cf[RING_DIM - k] = -e_lo[k].0[c];
-        }
-        Ring64Coeff(cf).to_ntt()
-    })
+pub fn radix_vec(bits: u32, limbs: usize) -> Vec<Fp> {
+    (0..limbs).map(|m| Fp::new(1u64 << (bits as usize * m))).collect()
 }
 
 #[inline]
@@ -72,176 +59,283 @@ fn dual_theta_weights(scale_ext: Ext5, theta: &[Fp; 5]) -> [Fp; 5] {
     })
 }
 
-/// `SuperNeo` conjugation polynomial vector `H_s` over the raw leaf layout (`len = gw * d2`).
-pub fn build_superneo_shared_poly(
-    e_lo: &[Ext5; RING_DIM],
-    e_2: &[Ext5],
-    limb_w: &[Ext5],
-    theta: &[Fp; 5],
-) -> Vec<Ring64Ntt> {
-    let elo_ntt = precompute_e_lo_conj_ntt(e_lo);
-    let d2 = e_2.len();
-    debug_assert!(d2.is_power_of_two());
-    let l2 = d2.trailing_zeros();
-    par::map_range(limb_w.len() * d2, 256, |j| {
-        let dual = dual_theta_weights(limb_w[j >> l2] * e_2[j & (d2 - 1)], theta);
-        let mut acc = [0u128; RING_DIM];
-        for c in 0..5 {
-            let dc = dual[c].value() as u128;
-            for s in 0..RING_DIM {
-                acc[s] += dc * elo_ntt[c].0[s].value() as u128;
-            }
-        }
-        Ring64Ntt(acc.map(Fp::from_u128))
+/// Precompute the `5` `Ring71` trace-duals of the `5` `Fp61` coordinate slices of `e_lo`.
+/// Only `5` `crt_forward` calls total!
+pub fn precompute_e_lo_duals(e_lo: &[Ext5; LEAF_SCALARS_PER_RING]) -> [Ring71Ntt; 5] {
+    core::array::from_fn(|c| {
+        let w: [Fp; LEAF_SCALARS_PER_RING] = core::array::from_fn(|k| e_lo[k].0[c]);
+        Ring71Coeff::coeff_dual_64(&w).to_ntt()
     })
 }
 
-/// Add `ring * radix[m]` to `dst[base + m]` for every digit `m`.
-#[inline]
-fn add_scaled_limbs(dst: &mut [Ring64Ntt], base: usize, ring: &Ring64Ntt, radix: &[Fp]) {
-    for (m, &s) in radix.iter().enumerate() {
-        let target = &mut dst[base + m];
-        for slot in 0..RING_DIM {
-            target.0[slot] += ring.0[slot] * s;
-        }
-    }
+/// Build the `3` shared evaluation dual vectors `H_s` (`s in 0..3`, each length `gw * n_col`),
+/// such that `Tr(<H_s, row>) == <theta_s, sum_{l, col} limb_w[l] * e_col[col] * <e_lo, coeffs(row[l, col])>>`.
+pub fn build_eval_duals(
+    e_lo: &[Ext5; LEAF_SCALARS_PER_RING],
+    e_col: &[Ext5],
+    limb_w: &[Ext5],
+    thetas: &[[Fp; 5]; 3],
+) -> [Vec<Ring71Ntt>; 3] {
+    let elo_duals = precompute_e_lo_duals(e_lo);
+    let n_col = e_col.len();
+    let l_col = n_col.trailing_zeros();
+    let total = limb_w.len() * n_col;
+    core::array::from_fn(|s| {
+        let theta = &thetas[s];
+        par::map_range(total, 16, |j| {
+            let scale = limb_w[j >> l_col] * e_col[j & (n_col - 1)];
+            let dual = dual_theta_weights(scale, theta);
+            let mut acc = [0u128; NTT71_LEN];
+            for c in 0..5 {
+                let dc = dual[c].value() as u128;
+                let ed = &elo_duals[c];
+                for slot in 0..NTT71_LEN {
+                    acc[slot] += dc * ed.0[slot].value() as u128;
+                }
+            }
+            Ring71Ntt(acc.map(Fp::from_u128))
+        })
+    })
 }
 
-/// Everything public the aggregated relation depends on.
+/// Build the extra `Fp61` trace equations merged into round 0's `JL_COPIES = 3` trace rings:
+/// 1. `sum_{i < m, s < 3} psi_t^(3i + s) Tr(G_{b_v}(g_v[i, s])) == sum_{i, s} psi_t^(3i + s) <theta_s, U[i]>`
+/// 2. If `mask_claim` is present:
+///    `sum_{idx < mask_counts} <phi_m_t, eta_powers[idx]> * G_{b_m}(g_m[idx]) == <phi_m_t, mask_eval>`.
+pub fn build_round0_extra_traces(
+    params: &AkitaParams,
+    kind: ColumnKind,
+    row_evals: &[Ext5],
+    thetas: &[[Fp; 5]; 3],
+    mask_claim: Option<BridgeMaskClaim<'_>>,
+    tr: &mut Transcript,
+) -> Vec<ExtraTrace> {
+    let s = &params.shape;
+    let gw = kind.limb_count();
+    let off_z = 0usize;
+    let off_gt = off_z + gw * s.n_col;
+    let off_gm = off_gt + s.len_gt() + s.kappa_0;
+    let off_gv = off_gm + s.len_gm();
+
+    let mut out = Vec::with_capacity(2);
+
+    // 1. Trace check on `g_v`: `Tr(G(g_v[i, s])) == <theta_s, U[i]>` for all `i < m, s < 3`.
+    let psis: [Fp; JL_COPIES] = core::array::from_fn(|_| tr.challenge_fp());
+    let radix_v = radix_vec(s.b_v, s.d_v);
+    let fp70 = Fp::new(70);
+    let mut weights_v: [Vec<Fp>; JL_COPIES] = core::array::from_fn(|_| vec![Fp::ZERO; s.len_gv() * DEG71]);
+    let mut targets_v = [Fp::ZERO; JL_COPIES];
+
+    for t in 0..JL_COPIES {
+        let psi = psis[t];
+        let mut pw = Fp::ONE;
+        for (i, u_i) in row_evals.iter().enumerate() {
+            for si in 0..3 {
+                let mut dot = Fp::ZERO;
+                for m in 0..5 {
+                    dot += thetas[si][m] * u_i.0[m];
+                }
+                targets_v[t] += pw * dot;
+                let ring_base = (i * 3 + si) * s.d_v;
+                for d in 0..s.d_v {
+                    let scale = pw * radix_v[d];
+                    let neg_scale = -scale;
+                    let base = (ring_base + d) * DEG71;
+                    weights_v[t][base] = scale * fp70;
+                    for k in 1..DEG71 {
+                        weights_v[t][base + k] = neg_scale;
+                    }
+                }
+                pw *= psi;
+            }
+        }
+    }
+    out.push(ExtraTrace { offset_rings: off_gv, weights: weights_v, targets: targets_v });
+
+    // 2. Optional blinded bridge mask check on `g_m`:
+    //    `sum_{idx} <phi_m_t, eta_powers[idx]> * G(g_m[idx]) == <phi_m_t, mask_eval>`.
+    if let Some(mc) = mask_claim {
+        assert_eq!(mc.eta_powers.len(), s.mask_counts);
+        let phis: [[Fp; 5]; JL_COPIES] = core::array::from_fn(|_| core::array::from_fn(|_| tr.challenge_fp()));
+        let radix_m = radix_vec(s.b_m, s.d_m);
+        let mut weights_m: [Vec<Fp>; JL_COPIES] = core::array::from_fn(|_| vec![Fp::ZERO; s.len_gm() * DEG71]);
+        let mut targets_m = [Fp::ZERO; JL_COPIES];
+        for t in 0..JL_COPIES {
+            let phi = &phis[t];
+            let mut tgt = Fp::ZERO;
+            for m in 0..5 {
+                tgt += phi[m] * mc.mask_eval.0[m];
+            }
+            targets_m[t] = tgt;
+            for (idx, eta_p) in mc.eta_powers.iter().enumerate() {
+                let mut w_fp = Fp::ZERO;
+                for m in 0..5 {
+                    w_fp += phi[m] * eta_p.0[m];
+                }
+                let q = idx / DEG71;
+                let k = idx % DEG71;
+                for d in 0..s.d_m {
+                    weights_m[t][(q * s.d_m + d) * DEG71 + k] = w_fp * radix_m[d];
+                }
+            }
+        }
+        out.push(ExtraTrace { offset_rings: off_gm, weights: weights_m, targets: targets_m });
+    }
+
+    out
+}
+
+/// Public data of the 2-tier `Ring71` PCS relation batched into `OuterLab` round 0.
 pub struct AkitaFoldPublic<'a> {
     pub params: &'a AkitaParams,
     pub kind: ColumnKind,
     pub root: &'a AkitaCommitment,
-    pub c0: &'a [Vec<Subring4Chal>; FOLD_LANES],
-    pub c1: &'a [Vec<Subring4Chal>; FOLD_LANES],
-    pub e_lo: &'a [Ext5; RING_DIM],
-    pub e_2: &'a [Ext5],
-    pub thetas: &'a [[Fp; 5]; 3],
-    pub eval_rings: &'a [[Ring64Ntt; 3]; FOLD_LANES],
+    pub u_v: &'a [Ring71Coeff],
+    pub c_rows: &'a [Ring71Ntt],
+    pub h_duals: &'a [Vec<Ring71Ntt>; 3],
 }
 
 impl AkitaFoldPublic<'_> {
-    pub fn witness_len(&self) -> usize {
-        self.params.shape.labrador_witness_len(self.kind)
-    }
-
-    /// One `LaBRADOR` lane: all constraints batched with the powers `alpha^1, alpha^2, ...`.
-    pub fn aggregated_lane(&self, alpha: &Ring64Ntt) -> (Vec<Ring64Ntt>, Ring64Ntt) {
-        let params = self.params;
-        let shape = params.shape;
-        let (d0, d1, d2) = (shape.d0, shape.d1, shape.d2);
+    /// Batch ALL PCS constraints (via powers of `alpha in GF(p61^70)`) plus round 0's `3` merged
+    /// JL/trace equations (via independent degree-2 challenges `gammas[0..3]` in `S_3`, `|S_3| = p61^3
+    /// ~ 2^182.97`) into ONE `Ring71` linear form `(lane, rhs)` over `W_1` (padded to `padded_len`).
+    ///
+    /// Multiplying the `3` JL duals by `gammas[0..3]` in coefficient domain and adding directly to
+    /// the reduced PCS accumulator eliminates `3 * padded_len` forward CRT transforms!
+    pub fn aggregated_lane(
+        &self,
+        alpha: &Ring71Ntt,
+        gammas: &[[Fp; 3]; JL_COPIES],
+        ws: &[Vec<Fp>; JL_COPIES],
+        tr_rings: &[Ring71Coeff; JL_COPIES],
+        padded_len: usize,
+    ) -> (Vec<Ring71Ntt>, Ring71Coeff) {
+        let p = self.params;
+        let s = &p.shape;
         let gw = self.kind.limb_count();
-        let len_u2 = shape.len_u2();
-        let raw_u1_len = shape.raw_u1_len();
-        let k1 = shape.z1_limbs();
-        let kw = shape.leaf_fold_limbs(self.kind);
-        let raw_leaf = gw * d2;
-        let off_z1 = len_u2;
-        let off_w = len_u2 + FOLD_LANES * raw_u1_len * k1;
-        debug_assert_eq!(off_w + FOLD_LANES * raw_leaf * kw, self.witness_len());
+        let len_z = gw * s.n_col;
+        let len_gt = s.len_gt();
+        let len_root = s.len_root_witness();
+        let w1_len = s.w1_len(self.kind);
+        debug_assert_eq!(len_z + len_root + s.len_gv(), w1_len);
+        debug_assert!(padded_len >= w1_len);
 
-        let mut l_vec = vec![Ring64Ntt::ZERO; self.witness_len()];
-        let mut rhs = Ring64Ntt::ZERO;
         let mut cur = *alpha;
         let mut next_w = || {
             let w = cur;
-            cur = cur.mul(alpha);
+            cur = cur.mul(alpha).reduce().to_ntt();
             w
         };
-        let radix6 = radix_vec(DECOMP_LIMBS);
-        let radix1 = radix_vec(k1);
-        let radixw = radix_vec(kw);
-        let c_ntt = |c: &[Vec<Subring4Chal>; FOLD_LANES], ln: usize| -> Vec<Ring64Ntt> {
-            c[ln].iter().map(|ch| ch.to_ring_coeff().to_ntt()).collect()
-        };
+        let mut rhs_acc = Ring71Acc::ZERO;
 
-        // root = A0 u2.
-        let w_root: [Ring64Ntt; SIS_RANK] = core::array::from_fn(|r| {
-            let w = next_w();
-            rhs = rhs.add(&self.root.0[r].mul(&w));
-            w
-        });
-        par::for_each_chunk_mut(&mut l_vec[..len_u2], 256, |off, part| {
-            for (q, slot) in part.iter_mut().enumerate() {
-                let mut acc = [0u128; RING_DIM];
-                for r in 0..SIS_RANK {
-                    let (a, w) = (&params.a0_ntt[r][off + q], &w_root[r]);
-                    for s in 0..RING_DIM {
-                        acc[s] += a.0[s].value() as u128 * w.0[s].value() as u128;
-                    }
-                }
-                // Twelve products below `p^2 < 2^122` fit `u128`.
-                *slot = Ring64Ntt(acc.map(Fp::from_u128));
-            }
-        });
-        for ln in 0..FOLD_LANES {
-            let c0n = c_ntt(self.c0, ln);
-            let c1n = c_ntt(self.c1, ln);
-
-            // sum_{i0} c0[i0] * G u2[i0] - A1 z1_ln = 0, and the `G z1_ln` half of
-            // sum_{i1} c1[i1] * G z1_ln[i1] - A2 w_ln = 0, over the raw z1 layout.
-            let mut z1_base = vec![Ring64Ntt::ZERO; raw_u1_len];
-            for r in 0..SIS_RANK {
+        let w_root: Vec<Ring71Ntt> = (0..s.kappa_0)
+            .map(|r| {
                 let w = next_w();
-                for (i0, c) in c0n.iter().enumerate().take(d0) {
-                    add_scaled_limbs(&mut l_vec, (i0 * SIS_RANK + r) * DECOMP_LIMBS, &w.mul(c), &radix6);
-                }
-                for j in 0..raw_u1_len {
-                    z1_base[j] = z1_base[j].sub(&params.a1_ntt[r][j].mul(&w));
-                }
-            }
-            // The weights of the second constraint's rows; `A2 w_ln` enters with the opposite sign.
-            let w_a2: [Ring64Ntt; SIS_RANK] = core::array::from_fn(|r| {
-                let w = next_w();
-                for (i1, c) in c1n.iter().enumerate().take(d1) {
-                    add_scaled_limbs(&mut z1_base, (i1 * SIS_RANK + r) * DECOMP_LIMBS, &w.mul(c), &radix6);
-                }
-                Ring64Ntt::ZERO.sub(&w)
-            });
-            let base_ln = off_z1 + ln * raw_u1_len * k1;
-            for (j, br) in z1_base.iter().enumerate() {
-                add_scaled_limbs(&mut l_vec, base_ln + j * k1, br, &radix1);
-            }
-
-            // eval_rings[ln][s] = <H_s, w_ln>.
-            let w_eval: [Ring64Ntt; 3] = core::array::from_fn(|s| {
-                let w = next_w();
-                rhs = rhs.add(&self.eval_rings[ln][s].mul(&w));
+                rhs_acc.add_assign(&w.mul(&self.root.0[r].to_ntt()));
                 w
-            });
-            let elo_ntt = precompute_e_lo_conj_ntt(self.e_lo);
-            let elo_w: [[Ring64Ntt; 5]; 3] =
-                core::array::from_fn(|s| core::array::from_fn(|c| elo_ntt[c].mul(&w_eval[s])));
-            let limb_w = limb_weights(self.kind);
-            let e_2 = self.e_2;
-            let thetas = self.thetas;
-            let leaf_coeffs: Vec<Ring64Ntt> = par::map_range(raw_leaf, 256, |j| {
-                let scale_ext = limb_w[j >> shape.l2] * e_2[j & (d2 - 1)];
-                let mut acc = [0u128; RING_DIM];
-                for r in 0..SIS_RANK {
-                    let a_ring = &params.a2_ntt[r][j];
-                    let wr = &w_a2[r];
-                    for slot in 0..RING_DIM {
-                        acc[slot] += a_ring.0[slot].value() as u128 * wr.0[slot].value() as u128;
-                    }
-                }
-                for s in 0..3 {
-                    let dual = dual_theta_weights(scale_ext, &thetas[s]);
-                    for c in 0..5 {
-                        let dc = dual[c].value() as u128;
-                        let er = &elo_w[s][c];
-                        for slot in 0..RING_DIM {
-                            acc[slot] += dc * er.0[slot].value() as u128;
-                        }
-                    }
-                }
-                Ring64Ntt(acc.map(Fp::from_u128))
-            });
-            let base_w = off_w + ln * raw_leaf * kw;
-            for (j, br) in leaf_coeffs.iter().enumerate() {
-                add_scaled_limbs(&mut l_vec, base_w + j * kw, br, &radixw);
-            }
+            })
+            .collect();
+        let w_uv: Vec<Ring71Ntt> = (0..s.kappa_v)
+            .map(|r| {
+                let w = next_w();
+                rhs_acc.add_assign(&w.mul(&self.u_v[r].to_ntt()));
+                w
+            })
+            .collect();
+        let w_a: Vec<Ring71Ntt> = (0..s.kappa_1).map(|_| next_w()).collect();
+        let w_h: [Ring71Ntt; 3] = core::array::from_fn(|_| next_w());
+
+        let mut rhs = rhs_acc.reduce();
+        for t in 0..JL_COPIES {
+            rhs = rhs.add(&mul_deg2_71(&tr_rings[t], &gammas[t]));
         }
-        (l_vec, rhs)
+
+        let radix_t = radix_vec(s.b_t, s.d_t);
+        let radix_v = radix_vec(s.b_v, s.d_v);
+
+        let neg_cw_a: Vec<Ring71Ntt> = (0..s.m_rows)
+            .flat_map(|i| {
+                let ci = self.c_rows[i];
+                let wa = &w_a;
+                (0..s.kappa_1).map(move |r| Ring71Ntt::ZERO.sub(&ci.mul(&wa[r]).reduce().to_ntt()))
+            })
+            .collect();
+
+        let neg_cw_h: Vec<Ring71Ntt> = (0..s.m_rows)
+            .flat_map(|i| {
+                let ci = self.c_rows[i];
+                let wh = &w_h;
+                (0..3).map(move |si| Ring71Ntt::ZERO.sub(&ci.mul(&wh[si]).reduce().to_ntt()))
+            })
+            .collect();
+
+        let lane: Vec<Ring71Ntt> = par::map_range(padded_len, 8, |idx| {
+            let mut tr_acc = [0u128; DEG71];
+            for t in 0..JL_COPIES {
+                let chunk: &[Fp; DEG71] = ws[t][idx * DEG71..(idx + 1) * DEG71].try_into().unwrap();
+                let c = Ring71Coeff::coeff_dual(chunk);
+                add_mul_deg2_acc(&mut tr_acc, &c, &gammas[t]);
+            }
+
+            if idx >= w1_len {
+                return Ring71Coeff(tr_acc.map(Fp::from_u128)).to_ntt();
+            }
+
+            let mut acc = [0u128; NTT71_LEN];
+            let mut out = Ring71Acc::ZERO;
+            let mut cnt = 0usize;
+            let mut add_prod = |a: &Ring71Ntt, b: &Ring71Ntt| {
+                for slot in 0..NTT71_LEN {
+                    acc[slot] += a.0[slot].value() as u128 * b.0[slot].value() as u128;
+                }
+                cnt += 1;
+                if cnt % 32 == 0 {
+                    for slot in 0..NTT71_LEN {
+                        out.0[slot] += Fp::from_u128(acc[slot]);
+                        acc[slot] = 0;
+                    }
+                }
+            };
+
+            if idx < len_z {
+                for r in 0..s.kappa_1 {
+                    add_prod(&p.a_ntt[r][idx], &w_a[r]);
+                }
+                for si in 0..3 {
+                    add_prod(&self.h_duals[si][idx], &w_h[si]);
+                }
+            } else if idx < len_z + len_root {
+                let col = idx - len_z;
+                for r in 0..s.kappa_0 {
+                    add_prod(&p.b_ntt[r][col], &w_root[r]);
+                }
+                if col < len_gt {
+                    let ring_idx = col / s.d_t;
+                    let d = col % s.d_t;
+                    let scaled = neg_cw_a[ring_idx].scale_fp(radix_t[d]);
+                    out.add_assign(&Ring71Acc(scaled.0));
+                }
+            } else {
+                let col = idx - (len_z + len_root);
+                for r in 0..s.kappa_v {
+                    add_prod(&p.bv_ntt[r][col], &w_uv[r]);
+                }
+                let ring_idx = col / s.d_v;
+                let d = col % s.d_v;
+                let scaled = neg_cw_h[ring_idx].scale_fp(radix_v[d]);
+                out.add_assign(&Ring71Acc(scaled.0));
+            }
+
+            for slot in 0..NTT71_LEN {
+                out.0[slot] += Fp::from_u128(acc[slot]);
+            }
+            let mut coeff = out.reduce();
+            for k in 0..DEG71 {
+                coeff.0[k] += Fp::from_u128(tr_acc[k]);
+            }
+            coeff.to_ntt()
+        });
+
+        (lane, rhs)
     }
 }

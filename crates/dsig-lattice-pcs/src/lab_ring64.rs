@@ -12,9 +12,15 @@ use dsig_field::transcript::Transcript;
 
 use crate::challenge::{sample_fold_challenge, sample_uniform_ring};
 use crate::lab::LabRing;
-use crate::labrador::{FINAL_MAX_ABS, LAB_ARITY, LAB_DECOMP_BITS, LAB_DECOMP_LIMBS, LAB_STOP_WIDTH, LIN_LANES};
-use crate::params::SIS_RANK;
 use crate::ring64::{RING_DIM, RING_WIRE_BYTES, Ring64Coeff, Ring64Ntt, dot_ring_ntt};
+
+const RING64_RANK: usize = 12;
+const RING64_LANES: usize = 3;
+const RING64_ARITY: usize = 4;
+const RING64_LIMBS: usize = 2;
+const RING64_DIGIT_BITS: u32 = 13;
+const RING64_FINAL_MAX_ABS: i64 = (1 + 16 + 256 + 4096) * (1 << 12);
+const RING64_STOP_WIDTH: usize = 309;
 
 /// An element of `R_{p61}` in its evaluation (NTT) representation. Every vector of 64 slots is
 /// the evaluation of exactly one element (the ring splits completely), so no canonicity check is
@@ -32,13 +38,13 @@ impl Ring64 {
 impl LabRing for Ring64 {
     const DEG: usize = RING_DIM;
     const WIRE_BYTES: usize = RING_WIRE_BYTES;
-    const RANK: usize = SIS_RANK;
-    const LANES: usize = LIN_LANES;
-    const ARITY: usize = LAB_ARITY;
-    const LIMBS: usize = LAB_DECOMP_LIMBS;
-    const DIGIT_BITS: u32 = LAB_DECOMP_BITS;
-    const FINAL_MAX_ABS: i64 = FINAL_MAX_ABS;
-    const STOP_WIDTH: usize = LAB_STOP_WIDTH;
+    const RANK: usize = RING64_RANK;
+    const LANES: usize = RING64_LANES;
+    const ARITY: usize = RING64_ARITY;
+    const LIMBS: usize = RING64_LIMBS;
+    const DIGIT_BITS: u32 = RING64_DIGIT_BITS;
+    const FINAL_MAX_ABS: i64 = RING64_FINAL_MAX_ABS;
+    const STOP_WIDTH: usize = RING64_STOP_WIDTH;
 
     fn zero() -> Self {
         Self(Ring64Ntt::ZERO)

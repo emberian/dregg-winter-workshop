@@ -1,50 +1,59 @@
-//! Parity bridge: a `GF(2^320)` multilinear claim on a bit table, as one linear form over `Fp61`.
+//! Blinded parity bridge: a `GF(2^320)` multilinear claim on a bit table, as one linear form over `Fp61`.
 //!
-//! The table `b : {0,1}^n -> {0,1}` is committed in a lattice commitment over `Fp61`, and the
-//! claim to discharge is `b~(r) = value` over `GF(2^320)`. Split the index as `x = u + 2^l1 v`
-//! (`u` the low `l1` bits) and write `alpha_u = eq(r[..l1], u)`, `beta_v = eq(r[l1..], v)`, so
-//! `b~(r) = sum_v beta_v S_v` with `S_v = sum_u b(u, v) alpha_u`.
+//! The table `b : {0,1}^n -> {0,1}` is committed in a `Ring71` lattice commitment over `Fp61`,
+//! together with `320 * 2^l2` random signed integer masks `m[v][t] in [-BRIDGE_MASK_MAX, BRIDGE_MASK_MAX]`
+//! bound inside the same root commitment. The claim to discharge is `b~(r) = value` over `GF(2^320)`.
+//! Split the index as `x = u + 2^l1 v` (`u` the low `l1` bits) and write `alpha_u = eq(r[..l1], u)`,
+//! `beta_v = eq(r[l1..], v)`, so `b~(r) = sum_v beta_v S_v` with `S_v = sum_u b(u, v) alpha_u`.
 //!
 //! Bit `t` of `S_v` is the parity of the integer
 //! `c[v][t] = #{u : b(u, v) = 1 and bit t of alpha_u is 1} <= 2^l1`.
-//! The prover sends all `320 * 2^l2` counts. The verifier
-//! 1. reads `S_v` off the parities and checks `sum_v beta_v S_v = value` in `GF(2^320)`;
-//! 2. draws `eta` in `Ext5` and is left with the single linear form
-//!    `sum_x b(x) W(x) = sum_{v,t} eta^(320 v + t) c[v][t]`, where
-//!    `W(u, v) = eta^(320 v) sum_t eta^t bit_t(alpha_u)`: equation `(v, t)` is weighted by the
-//!    power `eta^(320 v + t)`.
+//! To hide raw witness counts (and Hamming weights) while preserving every parity bit, the prover
+//! sends the blinded integer counts
+//! `c'[v][t] = c[v][t] + 2 * m[v][t]`
+//! (an even mask `2 * m[v][t]` preserves `c'[v][t] mod 2 == c[v][t] mod 2`).
 //!
-//! The form is over `Fp61`, where the commitment lives: [`BridgeClaim::weight_at`] evaluates
-//! `W~` in `O(2^l1)`, and the caller discharges `(W, value)` with a linear-form opening that also
-//! proves `b` is a bit vector.
+//! The verifier:
+//! 1. checks `|c'[v][t]| <= 2^l1 + 2 * BRIDGE_MASK_MAX`, reads `S_v` off the parities `c'[v][t] & 1`,
+//!    and checks `sum_v beta_v S_v = value` in `GF(2^320)`;
+//! 2. draws `eta` in `Ext5`, receives `mask_eval = sum_{v,t} eta^(320 v + t) m[v][t]`, and is left
+//!    with the single linear form on the committed bits `b`:
+//!    `sum_x b(x) W(x) = (sum_{v,t} eta^(320 v + t) c'[v][t]) - 2 * mask_eval`,
+//!    paired with the committed mask check `sum_{v,t} eta^(320 v + t) m[v][t] = mask_eval` inside
+//!    the same `Ring71` opening (which also proves `|m[v][t]| <= M_ext << p61 / 4` via round-0 JL).
 //!
-//! Soundness. Let `b` be a bit vector. If the linear form holds but some integer equation
-//! `sum_u b(u, v) bit_t(alpha_u) = c[v][t]` fails, then the polynomial
-//! `sum_{v,t} eta^(320 v + t) (lhs - c)[v][t]` is nonzero (both sides are at most `2^l1 < p61`, so
-//! a difference that is nonzero over the integers is nonzero in `Fp61`), has degree below
-//! `320 * 2^l2`, and vanishes at the drawn `eta` with probability below `320 * 2^l2 / |Ext5|`. If
-//! every equation holds, the parities are the bits of `S_v` and check 1 is the claim
-//! `b~(r) = value` itself. `Dsig.Crypto.OuterWrap` (Lean) proves the second half, and the first
-//! as a root bound over any integral domain into which the counts embed injectively, instantiated
-//! at `Ext5`, the field this crate draws `eta` from (`bridge_bad_challenges_le_ext5`). The counts
-//! are sent in the clear: this bridge hides nothing.
+//! Soundness (`Dsig.Crypto.OuterWrap.blinded_bridge_sound`): since `b` and `m` are bound by the
+//! root commitment before `eta`, and `|c[v][t] + 2 m[v][t] - c'[v][t]| < p61` (no wraparound mod
+//! `p61`), any forged blinded count makes the degree-`(< 320 * 2^l2)` polynomial in `eta` nonzero
+//! and passes with probability `< (320 * 2^l2 - 1) / |Ext5| < 2^-290`.
 
 use dsig_binfield::poly::eq_table as bin_eq_table;
 use dsig_binfield::{BinExt, BinTranscript, GF2_64};
+use dsig_field::ext5::EXT_BYTES;
+use dsig_field::fp::{P, reduce122};
+use dsig_field::rng::XofRng;
 use dsig_field::{Ext5, Fp, par, poly};
-use dsig_ring_switch::tables::{alpha_combined_table, build_nibble_lut, eval_lut, powers_ext};
+use dsig_lattice_pcs::params::BRIDGE_MASK_MAX;
+use dsig_lattice_pcs::ring71::fp_from_signed;
+use dsig_ring_switch::tables::{alpha_combined_table, powers_ext};
 
 /// Bits of a `GF(2^320)` element.
 pub const BIN_BITS: usize = 320;
 
-/// Largest `l2` any bridge accepts: `320 * 2^16` counts. Every length below is computed from a
-/// split that has passed [`check_split`], so no shift or table size depends on unchecked input.
+/// Largest `l2` any bridge accepts: `320 * 2^16` counts.
 pub const MAX_BRIDGE_L2: usize = 16;
 
-/// Counts `c[v][t]`, stored at index `BIN_BITS * v + t`.
+/// Signed two's-complement bit-width for each blinded count `c' = c + 2 * m`:
+/// `|c'| <= 2^31 + 2 * 2^31 = 3 * 2^31 < 2^33`, which fits in `34` signed bits (`[-2^33, 2^33)`).
+pub const BLINDED_COUNT_BITS: usize = 34;
+const _: () = assert!(((1i64 << 31) + 2 * BRIDGE_MASK_MAX) < (1i64 << (BLINDED_COUNT_BITS - 1)));
+
+/// Blinded counts `c'[v][t] = c[v][t] + 2 * m[v][t]` (index `BIN_BITS * v + t`) and the batched
+/// mask evaluation `mask_eval = sum_{v,t} eta^(320 v + t) m[v][t]`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BridgeProof {
-    pub counts: Vec<u32>,
+    pub counts: Vec<i64>,
+    pub mask_eval: Ext5,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,7 +61,7 @@ pub enum BridgeError {
     /// A split outside `6 <= l1 <= min(n, 31)` and `n - l1 <= MAX_BRIDGE_L2`, a point of the wrong
     /// length, or the wrong number of counts.
     Shape,
-    /// A count above `2^l1`, which no bit table produces.
+    /// A blinded count outside `[-2 * BRIDGE_MASK_MAX, 2^l1 + 2 * BRIDGE_MASK_MAX]`.
     CountRange,
     /// The parities do not give `sum_v beta_v S_v = value`.
     Parity,
@@ -60,61 +69,94 @@ pub enum BridgeError {
 
 /// The split `(l1, l2 = n - l1)` of an `n`-variable table, if the bridge supports it.
 pub fn check_split(n: usize, l1: usize) -> Result<usize, BridgeError> {
-    if (6..=31).contains(&l1) && l1 <= n && n - l1 <= MAX_BRIDGE_L2 { Ok(n - l1) } else { Err(BridgeError::Shape) }
+    if (6..=31).contains(&l1) && l1 <= n && n - l1 <= MAX_BRIDGE_L2 {
+        Ok(n - l1)
+    } else {
+        Err(BridgeError::Shape)
+    }
+}
+
+/// Sample `320 * 2^l2` uniform signed bridge masks in `[-BRIDGE_MASK_MAX, BRIDGE_MASK_MAX]`.
+pub fn sample_bridge_masks(l2: usize, rng: &mut XofRng) -> Vec<i64> {
+    let count = BIN_BITS << l2;
+    let span = (2 * BRIDGE_MASK_MAX as u64) + 1;
+    // Rejection-free mask via 64-bit uniform reduced modulo `span` (bias < 2^-28, negligible vs 2^36).
+    (0..count)
+        .map(|_| (rng.next_u64() % span) as i64 - BRIDGE_MASK_MAX)
+        .collect()
+}
+
+fn pack_blinded_counts(counts: &[i64]) -> Vec<u8> {
+    let bits = BLINDED_COUNT_BITS;
+    let mask = (1u64 << bits) - 1;
+    let mut out = Vec::with_capacity((counts.len() * bits).div_ceil(8));
+    let (mut acc, mut have) = (0u128, 0usize);
+    for &c in counts {
+        debug_assert!((-(1i64 << (bits - 1))..(1i64 << (bits - 1))).contains(&c));
+        acc |= ((c as u64 & mask) as u128) << have;
+        have += bits;
+        while have >= 8 {
+            out.push(acc as u8);
+            acc >>= 8;
+            have -= 8;
+        }
+    }
+    if have > 0 {
+        out.push(acc as u8);
+    }
+    out
+}
+
+fn unpack_blinded_counts(count: usize, bytes: &[u8]) -> Option<Vec<i64>> {
+    let bits = BLINDED_COUNT_BITS;
+    if bytes.len() != (count * bits).div_ceil(8) {
+        return None;
+    }
+    let mask = (1u128 << bits) - 1;
+    let shift = 64 - bits;
+    let mut counts = Vec::with_capacity(count);
+    let (mut acc, mut have) = (0u128, 0usize);
+    let mut src = bytes.iter();
+    for _ in 0..count {
+        while have < bits {
+            acc |= (*src.next()? as u128) << have;
+            have += 8;
+        }
+        let raw = (acc & mask) as u64;
+        counts.push(((raw << shift) as i64) >> shift);
+        acc >>= bits;
+        have -= bits;
+    }
+    (acc == 0 && src.next().is_none()).then_some(counts)
 }
 
 impl BridgeProof {
-    /// Bytes of the encoding for a split `(l1, l2)`: every count in `l1 + 1` bits.
-    pub fn byte_len_for(l1: usize, l2: usize) -> usize {
-        ((BIN_BITS << l2) * (l1 + 1)).div_ceil(8)
+    /// Bytes of the encoding for a split `(l1, l2)`: blinded counts packed at `BLINDED_COUNT_BITS`
+    /// signed bits each, plus `mask_eval` (`EXT_BYTES`).
+    pub fn byte_len_for(_l1: usize, l2: usize) -> usize {
+        ((BIN_BITS << l2) * BLINDED_COUNT_BITS).div_ceil(8) + EXT_BYTES
     }
 
-    /// The counts packed at `l1 + 1` bits each, low bit first.
-    pub fn to_bytes(&self, l1: usize) -> Vec<u8> {
-        let bits = l1 + 1;
-        let mut out = Vec::with_capacity((self.counts.len() * bits).div_ceil(8));
-        let (mut acc, mut have) = (0u64, 0usize);
-        for &c in &self.counts {
-            debug_assert!((c as u64) < 1u64 << bits);
-            acc |= (c as u64) << have;
-            have += bits;
-            while have >= 8 {
-                out.push(acc as u8);
-                acc >>= 8;
-                have -= 8;
-            }
-        }
-        if have > 0 {
-            out.push(acc as u8);
-        }
+    pub fn to_bytes(&self, _l1: usize) -> Vec<u8> {
+        let mut out = pack_blinded_counts(&self.counts);
+        out.extend_from_slice(&self.mask_eval.to_bytes());
         out
     }
 
-    /// Decode the counts of a split `(l1, l2)`. `None` on a wrong length or nonzero padding bits;
-    /// a count above `2^l1` decodes and is rejected by [`verify_bridge`].
+    /// Decode the blinded counts and `mask_eval` of a split `(l1, l2)`. `None` on wrong length,
+    /// nonzero padding bits, or non-canonical `Ext5`.
     pub fn from_bytes(l1: usize, l2: usize, bytes: &[u8]) -> Option<Self> {
-        let bits = l1 + 1;
         if !(6..=31).contains(&l1) || l2 > MAX_BRIDGE_L2 || bytes.len() != Self::byte_len_for(l1, l2) {
             return None;
         }
-        let mask = (1u64 << bits) - 1;
-        let mut counts = Vec::with_capacity(BIN_BITS << l2);
-        let (mut acc, mut have) = (0u64, 0usize);
-        let mut src = bytes.iter();
-        for _ in 0..BIN_BITS << l2 {
-            while have < bits {
-                acc |= (*src.next()? as u64) << have;
-                have += 8;
-            }
-            counts.push((acc & mask) as u32);
-            acc >>= bits;
-            have -= bits;
-        }
-        (acc == 0).then_some(Self { counts })
+        let count_bytes_len = bytes.len() - EXT_BYTES;
+        let counts = unpack_blinded_counts(BIN_BITS << l2, &bytes[..count_bytes_len])?;
+        let mask_eval = Ext5::from_bytes(bytes[count_bytes_len..].try_into().ok()?)?;
+        Some(Self { counts, mask_eval })
     }
 }
 
-/// The linear form the bridge leaves on the committed bit table.
+/// The linear form the blinded bridge leaves on the committed bit table and mask.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BridgeClaim {
     /// `r[..l1]`, which fixes `alpha_u`.
@@ -123,8 +165,161 @@ pub struct BridgeClaim {
     pub eta: Vec<Ext5>,
     /// `rho^(2^i)` for `i < l2`, with `rho = eta^320`: slice `v` is weighted by `rho^v`.
     pub rho_squares: Vec<Ext5>,
-    /// `sum_{v,t} eta^(320 v + t) c[v][t]`.
+    /// All `320 * 2^l2` powers `eta^(320 v + t)`, for checking `mask_eval` against the committed mask.
+    pub eta_powers: Vec<Ext5>,
+    /// Claimed `sum_{v,t} eta^(320 v + t) m[v][t]` (discharged inside the lattice opening).
+    pub mask_eval: Ext5,
+    /// `sum_{v,t} eta^(320 v + t) c'[v][t] - 2 * mask_eval == sum_x b(x) W(x)`.
     pub value: Ext5,
+}
+
+/// One 64-byte cache-line-aligned `Ext5` LUT entry (5 `Fp61` limbs + 3 zero pad lanes).
+/// Fits in a single cache line (zero split loads) and lets AVX2 add limbs `0..4` with one `vpaddq`.
+#[repr(align(64))]
+#[derive(Clone, Copy)]
+struct LutEntry([u64; 8]);
+
+/// 40 byte-lookup tables (`256` entries x `64` bytes = `16 KiB` per byte table).
+type ByteLut = Vec<[LutEntry; 256]>;
+
+fn build_byte_lut(eta: &[Ext5]) -> ByteLut {
+    debug_assert_eq!(eta.len(), BIN_BITS);
+    let mut lut = vec![[LutEntry([0u64; 8]); 256]; 40];
+    for b in 0..40 {
+        let tbl = &mut lut[b];
+        for m in 1usize..256 {
+            let lsb = m.trailing_zeros() as usize;
+            let prev = tbl[m & (m - 1)].0;
+            let w = eta[8 * b + lsb];
+            for l in 0..5 {
+                let s = Fp::from_canonical(prev[l]).unwrap() + w.0[l];
+                tbl[m].0[l] = s.value();
+            }
+        }
+    }
+    lut
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn accum_limb_avx2<const TILE: usize>(
+    words: &[u64; TILE],
+    tables: &[[LutEntry; 256]],
+    lacc: &mut [LutEntry; TILE],
+) {
+    use core::arch::x86_64::*;
+    let acc_ptr = lacc.as_mut_ptr() as *mut u64;
+    for bi in 0..8 {
+        let shift = bi * 8;
+        let tbl_ptr = tables[bi].as_ptr() as *const u64;
+        for i in 0..TILE {
+            let idx = ((words[i] >> shift) & 0xff) as usize;
+            unsafe {
+                let src = tbl_ptr.add(idx * 8);
+                let dst = acc_ptr.add(i * 8);
+                let a0 = _mm256_load_si256(dst as *const __m256i);
+                let b0 = _mm256_load_si256(src as *const __m256i);
+                _mm256_store_si256(dst as *mut __m256i, _mm256_add_epi64(a0, b0));
+                *dst.add(4) += *src.add(4);
+            }
+        }
+    }
+}
+
+/// Fast canonical reduction for `x <= 40 * (P - 1) < 2^67`:
+/// `2^61 = 2^54 - 1 (mod P)` gives `lo + (hi << 54) - hi < 167 * 2^54 < 2 * P`.
+#[inline(always)]
+fn reduce_40p(x: u128) -> u64 {
+    const MASK61: u64 = (1u64 << 61) - 1;
+    let lo = (x as u64) & MASK61;
+    let hi = (x >> 61) as u64;
+    let z = lo + (hi << 54) - hi;
+    if z >= P { z - P } else { z }
+}
+
+/// Batched Karatsuba dot product of `8` pairs `(eq[i], val[i])` in `Ext5`, accumulating the 15
+/// Karatsuba products in `u128` (`<= 8 * 4 * p^2 < 2^127`) and folding `X^5 = X + 5` + reducing
+/// modulo `P` ONCE per 8 elements (8x fewer `reduce128` calls and folds).
+#[inline(always)]
+fn ext5_dot8(eq: &[Ext5; 8], vals: &[[u64; 5]; 8]) -> Ext5 {
+    let mut d = [0u128; 5];
+    let mut s = [0u128; 10];
+    for i in 0..8 {
+        let a = [
+            eq[i].0[0].value() as u128,
+            eq[i].0[1].value() as u128,
+            eq[i].0[2].value() as u128,
+            eq[i].0[3].value() as u128,
+            eq[i].0[4].value() as u128,
+        ];
+        let b = [
+            vals[i][0] as u128,
+            vals[i][1] as u128,
+            vals[i][2] as u128,
+            vals[i][3] as u128,
+            vals[i][4] as u128,
+        ];
+        d[0] += a[0] * b[0];
+        d[1] += a[1] * b[1];
+        d[2] += a[2] * b[2];
+        d[3] += a[3] * b[3];
+        d[4] += a[4] * b[4];
+        s[0] += (a[0] + a[1]) * (b[0] + b[1]);
+        s[1] += (a[0] + a[2]) * (b[0] + b[2]);
+        s[2] += (a[0] + a[3]) * (b[0] + b[3]);
+        s[3] += (a[0] + a[4]) * (b[0] + b[4]);
+        s[4] += (a[1] + a[2]) * (b[1] + b[2]);
+        s[5] += (a[1] + a[3]) * (b[1] + b[3]);
+        s[6] += (a[1] + a[4]) * (b[1] + b[4]);
+        s[7] += (a[2] + a[3]) * (b[2] + b[3]);
+        s[8] += (a[2] + a[4]) * (b[2] + b[4]);
+        s[9] += (a[3] + a[4]) * (b[3] + b[4]);
+    }
+    let k01 = s[0] - d[0] - d[1];
+    let k02 = s[1] - d[0] - d[2];
+    let k03 = s[2] - d[0] - d[3];
+    let k04 = s[3] - d[0] - d[4];
+    let k12 = s[4] - d[1] - d[2];
+    let k13 = s[5] - d[1] - d[3];
+    let k14 = s[6] - d[1] - d[4];
+    let k23 = s[7] - d[2] - d[3];
+    let k24 = s[8] - d[2] - d[4];
+    let k34 = s[9] - d[3] - d[4];
+
+    // Reduce c[0..9] to Fp before folding `X^5 = X + 5` (avoids any u128 overflow on `5 * c[5..9]`).
+    let c0 = Fp::from_u128(d[0]);
+    let c1 = Fp::from_u128(k01);
+    let c2 = Fp::from_u128(k02 + d[1]);
+    let c3 = Fp::from_u128(k03 + k12);
+    let c4 = Fp::from_u128(k04 + k13 + d[2]);
+    let c5 = Fp::from_u128(k14 + k23);
+    let c6 = Fp::from_u128(k24 + d[3]);
+    let c7 = Fp::from_u128(k34);
+    let c8 = Fp::from_u128(d[4]);
+    let five = Fp::new(5);
+    Ext5([
+        c0 + c5 * five,
+        c1 + c5 + c6 * five,
+        c2 + c6 + c7 * five,
+        c3 + c7 + c8 * five,
+        c4 + c8,
+    ])
+}
+
+/// Expand `eq(r_lo, u_lo) * scale` into a stack buffer of length `1 << r_lo.len()` with zero heap allocs.
+#[inline]
+fn fill_bin_eq_scaled(r_lo: &[BinExt], scale: BinExt, out: &mut [BinExt]) {
+    out[0] = scale;
+    let mut len = 1usize;
+    for &ri in r_lo {
+        for j in 0..len {
+            let cur = out[j];
+            let hi = cur * ri;
+            out[j + len] = hi;
+            out[j] = cur ^ hi;
+        }
+        len <<= 1;
+    }
 }
 
 impl BridgeClaim {
@@ -139,22 +334,140 @@ impl BridgeClaim {
         out
     }
 
-    /// `W~(z)` for `W(u, v) = rho^v sum_t eta^t bit_t(alpha_u)`: `2^l1` field operations. The
-    /// extension of `v -> rho^v` is the product of `1 - z_i + z_i rho^(2^i)`.
+    /// Fast zero-alloc, L1-tiled parallel evaluation of `W~(z)` for
+    /// `W(u, v) = rho^v sum_t eta^t bit_t(alpha_u)`:
+    /// - Splits `u = (u_lo [7 bits], u_hi [l1 - 7 bits])` so `eq_u` and `alpha_u` are never
+    ///   materialized at full `2^l1` size (eliminating 10–40 MiB of DRAM allocation/bandwidth);
+    /// - Evaluates the 40 bytes of `alpha_u` in byte-major passes over 128-element stack tiles,
+    ///   reduces `<= 40 p` in 3 instructions, and batches `eq_lo[i] * val[i]` 8 at a time via
+    ///   unreduced Karatsuba (8x fewer `reduce128` calls and folds).
     pub fn weight_at(&self, z: &[Ext5]) -> Ext5 {
         let l1 = self.r_u.len();
         assert_eq!(z.len(), l1 + self.rho_squares.len());
-        let eq_u = poly::eq_table(&z[..l1]);
-        let alphas = bin_eq_table(&self.r_u);
-        let lut = build_nibble_lut(&self.eta);
-        let a_at = par::fold_range(
-            alphas.len(),
-            1 << 10,
-            || Ext5::ZERO,
-            |acc, u| acc + eq_u[u] * eval_lut(&lut, alphas[u]),
-            |a, b| a + b,
-        );
-        z[l1..].iter().zip(&self.rho_squares).fold(a_at, |acc, (&zi, &sq)| acc * (Ext5::ONE - zi + zi * sq))
+        let byte_lut = build_byte_lut(&self.eta);
+
+        const L_LO: usize = 7;
+        const TILE: usize = 1 << L_LO; // 128 elements
+
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
+
+        let a_at = if l1 <= L_LO {
+            let eq_u = poly::eq_table(&z[..l1]);
+            let alphas = bin_eq_table(&self.r_u);
+            let mut sum = Ext5::ZERO;
+            for (u, &au) in alphas.iter().enumerate() {
+                let mut total = [0u128; 5];
+                for limb in 0..5 {
+                    let mut w = au.0[limb].0;
+                    let mut lacc = [0u64; 5];
+                    for bi in 0..8 {
+                        let e = &byte_lut[8 * limb + bi][(w & 0xff) as usize].0;
+                        for l in 0..5 {
+                            lacc[l] += e[l];
+                        }
+                        w >>= 8;
+                    }
+                    for l in 0..5 {
+                        total[l] += lacc[l] as u128;
+                    }
+                }
+                let val = Ext5(total.map(|x| Fp::from_canonical(reduce122(x)).unwrap()));
+                sum += eq_u[u] * val;
+            }
+            sum
+        } else {
+            let r_lo = &self.r_u[..L_LO];
+            let eq_lo = poly::eq_table(&z[..L_LO]);
+            let eq_hi = poly::eq_table(&z[L_LO..l1]);
+            let alpha_hi = bin_eq_table(&self.r_u[L_LO..l1]);
+            let n_tiles = alpha_hi.len();
+            let grain = (n_tiles / (par::threads() * 8)).max(1);
+
+            par::fold_range(
+                n_tiles,
+                grain,
+                || Ext5::ZERO,
+                |outer_acc, u_hi| {
+                    let mut alphas = [BinExt::ZERO; TILE];
+                    fill_bin_eq_scaled(r_lo, alpha_hi[u_hi], &mut alphas);
+                    let mut totals = [[0u128; 5]; TILE];
+
+                    // Process one 64-bit limb (8 bytes) at a time; `8 * p61 < 2^64` fits in `u64`
+                    // without overflow, and each 64B-aligned `LutEntry` stays in one cache line.
+                    for limb in 0..5 {
+                        let mut lacc = [LutEntry([0u64; 8]); TILE];
+                        let words: [u64; TILE] = core::array::from_fn(|i| alphas[i].0[limb].0);
+                        let tables = &byte_lut[8 * limb..8 * limb + 8];
+                        #[cfg(target_arch = "x86_64")]
+                        if use_avx2 {
+                            // SAFETY: AVX2 was detected above.
+                            unsafe { accum_limb_avx2(&words, tables, &mut lacc) };
+                        } else {
+                            for bi in 0..8 {
+                                let shift = bi * 8;
+                                let tbl = &tables[bi];
+                                for i in 0..TILE {
+                                    let e = &tbl[((words[i] >> shift) & 0xff) as usize].0;
+                                    let dst = &mut lacc[i].0;
+                                    dst[0] += e[0];
+                                    dst[1] += e[1];
+                                    dst[2] += e[2];
+                                    dst[3] += e[3];
+                                    dst[4] += e[4];
+                                }
+                            }
+                        }
+                        #[cfg(not(target_arch = "x86_64"))]
+                        for bi in 0..8 {
+                            let shift = bi * 8;
+                            let tbl = &tables[bi];
+                            for i in 0..TILE {
+                                let e = &tbl[((words[i] >> shift) & 0xff) as usize].0;
+                                let dst = &mut lacc[i].0;
+                                dst[0] += e[0];
+                                dst[1] += e[1];
+                                dst[2] += e[2];
+                                dst[3] += e[3];
+                                dst[4] += e[4];
+                            }
+                        }
+                        for i in 0..TILE {
+                            let dst = &mut totals[i];
+                            let src = &lacc[i].0;
+                            dst[0] += src[0] as u128;
+                            dst[1] += src[1] as u128;
+                            dst[2] += src[2] as u128;
+                            dst[3] += src[3] as u128;
+                            dst[4] += src[4] as u128;
+                        }
+                    }
+
+                    let mut tile_sum = Ext5::ZERO;
+                    for blk in (0..TILE).step_by(8) {
+                        let vals: [[u64; 5]; 8] = core::array::from_fn(|k| {
+                            let t = &totals[blk + k];
+                            [
+                                reduce_40p(t[0]),
+                                reduce_40p(t[1]),
+                                reduce_40p(t[2]),
+                                reduce_40p(t[3]),
+                                reduce_40p(t[4]),
+                            ]
+                        });
+                        let eq8: &[Ext5; 8] = eq_lo[blk..blk + 8].try_into().unwrap();
+                        tile_sum += ext5_dot8(eq8, &vals);
+                    }
+                    outer_acc + eq_hi[u_hi] * tile_sum
+                },
+                |a, b| a + b,
+            )
+        };
+
+        z[l1..]
+            .iter()
+            .zip(&self.rho_squares)
+            .fold(a_at, |acc, (&zi, &sq)| acc * (Ext5::ONE - zi + zi * sq))
     }
 
     /// The weight table `W` on the hypercube (index `u + 2^l1 v`), for the prover's opening.
@@ -204,54 +517,118 @@ fn slice_counts(words: &[u64], alphas: &[BinExt], l1: usize) -> [u32; BIN_BITS] 
     counts
 }
 
-/// Absorb the counts, draw `eta` and form the linear-form claim.
-fn derive_claim(r: &[BinExt], l1: usize, proof: &BridgeProof, t: &mut BinTranscript) -> BridgeClaim {
+/// Absorb the blinded counts, draw `eta`, absorb `mask_eval`, and form the linear-form claim.
+fn derive_claim(
+    r: &[BinExt],
+    l1: usize,
+    counts: &[i64],
+    mask_eval_fn: impl FnOnce(&[Ext5]) -> Ext5,
+    t: &mut BinTranscript,
+) -> (Ext5, BridgeClaim) {
     let l2 = r.len() - l1;
     let mut head = [0u8; 16];
     head[..8].copy_from_slice(&(l1 as u64).to_le_bytes());
     head[8..].copy_from_slice(&(l2 as u64).to_le_bytes());
-    t.absorb(b"dsig-compress/bridge", &head);
-    t.absorb(b"dsig-compress/bridge-counts", &proof.to_bytes(l1));
+    t.absorb(b"dsig-compress/bridge-blinded", &head);
+    t.absorb(b"dsig-compress/bridge-counts", &pack_blinded_counts(counts));
     let eta = powers_ext(t.inner_mut().challenge_ext(), BIN_BITS);
     let rho = eta[BIN_BITS - 1] * eta[1];
     let rho_squares: Vec<Ext5> = core::iter::successors(Some(rho), |s| Some(*s * *s)).take(l2).collect();
-    let mut claim = BridgeClaim { r_u: r[..l1].to_vec(), eta, rho_squares, value: Ext5::ZERO };
-    claim.value = proof
-        .counts
-        .chunks_exact(BIN_BITS)
-        .zip(claim.slice_weights())
-        .map(|(row, w)| {
-            let inner: Ext5 = row.iter().zip(&claim.eta).map(|(&c, &p)| p.mul_base(Fp::new(c as u64))).sum();
-            w * inner
-        })
+
+    let mut slice_w = vec![Ext5::ONE];
+    for &sq in &rho_squares {
+        for k in 0..slice_w.len() {
+            slice_w.push(slice_w[k] * sq);
+        }
+    }
+    let mut eta_powers = Vec::with_capacity(BIN_BITS << l2);
+    for &sw in &slice_w {
+        for &ep in &eta {
+            eta_powers.push(sw * ep);
+        }
+    }
+
+    let mask_eval = mask_eval_fn(&eta_powers);
+    t.inner_mut().absorb_ext(b"dsig-compress/bridge-mask-eval", &[mask_eval]);
+
+    let blinded_eval: Ext5 = counts
+        .iter()
+        .zip(&eta_powers)
+        .map(|(&c, &p)| p.mul_base(fp_from_signed(c)))
         .sum();
-    claim
+    let value = blinded_eval - mask_eval.mul_base(Fp::TWO);
+
+    let claim = BridgeClaim {
+        r_u: r[..l1].to_vec(),
+        eta,
+        rho_squares,
+        eta_powers,
+        mask_eval,
+        value,
+    };
+    (mask_eval, claim)
 }
 
-/// Prove the bridge for the claim `b~(r) = value` on the packed table `words`, with the low
-/// `l1` index bits as `u`. Returns the counts and the linear form left on the commitment.
+/// Prove the blinded bridge with caller-provided masks (`masks.len() == 320 << (n - l1)`, already
+/// committed inside `root` by [`crate::wrap::prove_wrapped`]).
+pub fn prove_bridge_with_masks(
+    words: &[u64],
+    r: &[BinExt],
+    l1: usize,
+    masks: &[i64],
+    t: &mut BinTranscript,
+) -> Result<(BridgeProof, BridgeClaim), BridgeError> {
+    let n = r.len();
+    let l2 = check_split(n, l1)?;
+    if words.len() != 1usize << (n - 6) || masks.len() != BIN_BITS << l2 {
+        return Err(BridgeError::Shape);
+    }
+    if masks.iter().any(|&m| !(-BRIDGE_MASK_MAX..=BRIDGE_MASK_MAX).contains(&m)) {
+        return Err(BridgeError::CountRange);
+    }
+    let alphas = bin_eq_table(&r[..l1]);
+    let slice_words = 1usize << (l1 - 6);
+    let rows = par::map_range(1usize << l2, 1, |v| {
+        slice_counts(&words[v * slice_words..(v + 1) * slice_words], &alphas, l1)
+    });
+    let raw_counts: Vec<u32> = rows.into_iter().flatten().collect();
+    let counts: Vec<i64> = raw_counts
+        .iter()
+        .zip(masks)
+        .map(|(&c, &m)| c as i64 + 2 * m)
+        .collect();
+    let (mask_eval, claim) = derive_claim(
+        r,
+        l1,
+        &counts,
+        |eta_pows| {
+            masks
+                .iter()
+                .zip(eta_pows)
+                .map(|(&m, &ep)| ep.mul_base(fp_from_signed(m)))
+                .sum()
+        },
+        t,
+    );
+    Ok((BridgeProof { counts, mask_eval }, claim))
+}
+
+/// Prove the blinded bridge using fresh OS CSPRNG masks (`XofRng::from_os()`).
 pub fn prove_bridge(
     words: &[u64],
     r: &[BinExt],
     l1: usize,
     t: &mut BinTranscript,
 ) -> Result<(BridgeProof, BridgeClaim), BridgeError> {
-    let n = r.len();
-    let l2 = check_split(n, l1)?;
-    if words.len() != 1usize << (n - 6) {
-        return Err(BridgeError::Shape);
-    }
-    let alphas = bin_eq_table(&r[..l1]);
-    let slice_words = 1usize << (l1 - 6);
-    let rows = par::map_range(1usize << l2, 1, |v| slice_counts(&words[v * slice_words..(v + 1) * slice_words], &alphas, l1));
-    let proof = BridgeProof { counts: rows.into_iter().flatten().collect() };
-    let claim = derive_claim(r, l1, &proof, t);
-    Ok((proof, claim))
+    let l2 = check_split(r.len(), l1)?;
+    let mut rng = XofRng::from_os().expect("OS CSPRNG unavailable");
+    let masks = sample_bridge_masks(l2, &mut rng);
+    prove_bridge_with_masks(words, r, l1, &masks, t)
 }
 
-/// Verify the bridge for the claim `b~(r) = value`. On success the caller must still prove, on
-/// the commitment of `b`, that `b` is a bit vector and that `sum_x b(x) W(x) = claim.value` for
-/// `W~ = claim.weight_at`.
+/// Verify the blinded bridge for the claim `b~(r) = value`. On success the caller must still prove,
+/// on the commitment of `(b, masks)`, that `b` is a bit vector, `sum_x b(x) W(x) = claim.value`,
+/// and `sum_idx claim.eta_powers[idx] * masks[idx] = claim.mask_eval` with bounded integer masks.
 pub fn verify_bridge(
     r: &[BinExt],
     value: BinExt,
@@ -263,7 +640,9 @@ pub fn verify_bridge(
     if proof.counts.len() != BIN_BITS << l2 {
         return Err(BridgeError::Shape);
     }
-    if proof.counts.iter().any(|&c| c > 1 << l1) {
+    let lo = -2 * BRIDGE_MASK_MAX;
+    let hi = (1i64 << l1) + 2 * BRIDGE_MASK_MAX;
+    if proof.counts.iter().any(|&c| !(lo..=hi).contains(&c)) {
         return Err(BridgeError::CountRange);
     }
     let betas = bin_eq_table(&r[l1..]);
@@ -278,7 +657,8 @@ pub fn verify_bridge(
     if acc != value {
         return Err(BridgeError::Parity);
     }
-    Ok(derive_claim(r, l1, proof, t))
+    let (_, claim) = derive_claim(r, l1, &proof.counts, |_| proof.mask_eval, t);
+    Ok(claim)
 }
 
 #[cfg(test)]
@@ -303,39 +683,42 @@ mod tests {
         (words[i >> 6] >> (i & 63)) & 1 == 1
     }
 
-    /// `sum_x b(x) W(x)` computed from the weight table.
     fn form(words: &[u64], weights: &[Ext5]) -> Ext5 {
         (0..weights.len()).filter(|&x| bit(words, x)).map(|x| weights[x]).sum()
     }
 
     #[test]
-    fn counts_are_the_integer_lifts_and_the_form_is_the_table() {
+    fn blinded_counts_preserve_parities_hide_raw_counts_and_match_fast_weight_at() {
         for (n, l1) in [(10usize, 6usize), (12, 8), (13, 13), (14, 9)] {
             let words = table(n, 5 + n as u64);
             let r = BinTranscript::new(b"bridge-test/r").challenge_exts(n);
             let value = mle_eval_bits(&words, &r);
-            let (proof, claim) = prove_bridge(&words, &r, l1, &mut BinTranscript::new(b"bridge-test")).unwrap();
+            let (proof1, claim1) = prove_bridge(&words, &r, l1, &mut BinTranscript::new(b"bridge-test")).unwrap();
+            let (proof2, _) = prove_bridge(&words, &r, l1, &mut BinTranscript::new(b"bridge-test")).unwrap();
 
-            // Every count against the definition.
+            // Fresh OS randomness blinds raw counts while preserving every parity bit!
+            assert_ne!(proof1.counts, proof2.counts, "blinded counts must be freshly randomized");
             let alphas = bin_eq_table(&r[..l1]);
             for v in [0, (1usize << (n - l1)) - 1] {
                 for tbit in [0, 63, 64, 200, 319] {
-                    let direct = (0..1usize << l1).filter(|&u| bit(&words, u + (v << l1)) && alphas[u].bit(tbit) == 1).count();
-                    assert_eq!(proof.counts[BIN_BITS * v + tbit] as usize, direct);
+                    let direct = (0..1usize << l1)
+                        .filter(|&u| bit(&words, u + (v << l1)) && alphas[u].bit(tbit) == 1)
+                        .count();
+                    assert_eq!((proof1.counts[BIN_BITS * v + tbit] & 1) as usize, direct & 1);
+                    assert_eq!((proof2.counts[BIN_BITS * v + tbit] & 1) as usize, direct & 1);
                 }
             }
-            let got = verify_bridge(&r, value, l1, &proof, &mut BinTranscript::new(b"bridge-test")).unwrap();
-            assert_eq!(got, claim);
+            let got = verify_bridge(&r, value, l1, &proof1, &mut BinTranscript::new(b"bridge-test")).unwrap();
+            assert_eq!(got, claim1);
 
-            // The linear form holds on the table, and `weight_at` is the extension of `weights`.
-            let weights = claim.weights();
-            assert_eq!(form(&words, &weights), claim.value);
+            let weights = claim1.weights();
+            assert_eq!(form(&words, &weights), claim1.value);
             let z = BinTranscript::new(b"bridge-test/z").inner_mut().challenge_exts(n);
-            assert_eq!(claim.weight_at(&z), poly::mle_eval(&weights, &z));
+            assert_eq!(claim1.weight_at(&z), poly::mle_eval(&weights, &z));
 
-            let bytes = proof.to_bytes(l1);
+            let bytes = proof1.to_bytes(l1);
             assert_eq!(bytes.len(), BridgeProof::byte_len_for(l1, n - l1));
-            assert_eq!(BridgeProof::from_bytes(l1, n - l1, &bytes).unwrap(), proof);
+            assert_eq!(BridgeProof::from_bytes(l1, n - l1, &bytes).unwrap(), proof1);
             assert!(BridgeProof::from_bytes(l1, n - l1, &bytes[..bytes.len() - 1]).is_none());
         }
     }
@@ -347,24 +730,29 @@ mod tests {
         let r = BinTranscript::new(b"bridge-test/r").challenge_exts(n);
         let value = mle_eval_bits(&words, &r);
         let (proof, _) = prove_bridge(&words, &r, l1, &mut BinTranscript::new(b"bridge-test")).unwrap();
-        let verify = |value: BinExt, proof: &BridgeProof| verify_bridge(&r, value, l1, proof, &mut BinTranscript::new(b"bridge-test"));
+        let verify = |value: BinExt, proof: &BridgeProof| {
+            verify_bridge(&r, value, l1, proof, &mut BinTranscript::new(b"bridge-test"))
+        };
         assert_eq!(verify(value ^ BinExt::ONE, &proof), Err(BridgeError::Parity));
         let mut high = proof.clone();
-        high.counts[7] = (1 << l1) + 1;
+        high.counts[7] = (1i64 << l1) + 2 * BRIDGE_MASK_MAX + 1;
         assert_eq!(verify(value, &high), Err(BridgeError::CountRange));
+        let mut low = proof.clone();
+        low.counts[7] = -2 * BRIDGE_MASK_MAX - 1;
+        assert_eq!(verify(value, &low), Err(BridgeError::CountRange));
         let mut short = proof.clone();
         short.counts.pop();
         assert_eq!(verify(value, &short), Err(BridgeError::Shape));
-        assert_eq!(verify_bridge(&r, value, 5, &proof, &mut BinTranscript::new(b"bridge-test")), Err(BridgeError::Shape));
+        assert_eq!(
+            verify_bridge(&r, value, 5, &proof, &mut BinTranscript::new(b"bridge-test")),
+            Err(BridgeError::Shape)
+        );
     }
 
-    /// A point with more high variables than the bridge supports is refused before any table is
-    /// built from it: `320 << 61` wraps to zero, so an empty proof would otherwise pass the length
-    /// check and send the verifier into a `2^61`-entry table.
     #[test]
     fn tooth_an_oversized_split_is_refused_before_any_allocation() {
         let r = BinTranscript::new(b"bridge-test/r").challenge_exts(67);
-        let empty = BridgeProof { counts: Vec::new() };
+        let empty = BridgeProof { counts: Vec::new(), mask_eval: Ext5::ZERO };
         assert_eq!((BIN_BITS as u64) << 61, 0);
         assert_eq!(
             verify_bridge(&r, BinExt::ZERO, 6, &empty, &mut BinTranscript::new(b"bridge-test")),
@@ -375,10 +763,6 @@ mod tests {
         assert!(BridgeProof::from_bytes(6, MAX_BRIDGE_L2 + 1, &[]).is_none());
     }
 
-    /// Counts with the right parities and the wrong magnitudes pass the `GF(2^320)` check, and
-    /// the linear form they define is false on the table. This test establishes that fact about
-    /// the form; that the opening then rejects it is `tooth_tampered_outer_witness_is_rejected`
-    /// in `tests/wrap.rs`, and the parity check itself is pinned by the test above.
     #[test]
     fn tooth_counts_with_honest_parities_but_wrong_values_break_the_linear_form() {
         let (n, l1) = (12, 8);
@@ -387,18 +771,16 @@ mod tests {
         let value = mle_eval_bits(&words, &r);
         let (proof, _) = prove_bridge(&words, &r, l1, &mut BinTranscript::new(b"bridge-test")).unwrap();
         let mut forged = proof.clone();
-        let slot = forged.counts.iter().position(|&c| c + 2 <= 1 << l1).unwrap();
+        let max_c = (1i64 << l1) + 2 * BRIDGE_MASK_MAX;
+        let slot = forged.counts.iter().position(|&c| c + 2 <= max_c).unwrap();
         forged.counts[slot] += 2;
         let claim = verify_bridge(&r, value, l1, &forged, &mut BinTranscript::new(b"bridge-test")).unwrap();
         assert_ne!(form(&words, &claim.weights()), claim.value);
 
-        // A false binary claim needs an odd change of some count, and then the form fails too.
         let flip_bit = 3;
         let mut wrong = value;
         wrong.0[0].0 ^= 1 << flip_bit;
         let mut forged = proof.clone();
-        // Move the flip into `S_0`: `beta_0 S_0` changes by `beta_0 e_t`, so solve for `delta`
-        // with `beta_0 delta = e_flip` and add its bits to the parities of slice 0.
         let betas = bin_eq_table(&r[l1..]);
         let mut e = BinExt::ZERO;
         e.0[0].0 = 1 << flip_bit;
@@ -406,7 +788,7 @@ mod tests {
         for tbit in 0..BIN_BITS {
             if delta.bit(tbit) == 1 {
                 let c = &mut forged.counts[tbit];
-                *c = if *c == 0 { 1 } else { *c - 1 };
+                *c = if *c + 1 <= max_c { *c + 1 } else { *c - 1 };
             }
         }
         let claim = verify_bridge(&r, wrong, l1, &forged, &mut BinTranscript::new(b"bridge-test")).unwrap();

@@ -760,4 +760,169 @@ theorem tooth_without_the_extractor_every_triple_can_be_accepted :
     id [zero] (by decide) [()] [zero, one] (by decide) (by decide)
   exact absurd h (by decide)
 
+/-! ## 12. Blinded parity counts (`c' = c + 2 m`) -/
+
+/-- Cast a signed integer into any commutative ring (`n` for `n >= 0`, `-(|n|)` for `n < 0`). -/
+def castInt {R : Type} [CommRingOps R] : Int → R
+  | Int.ofNat n => castNat n
+  | Int.negSucc n => neg (castNat (n + 1))
+
+/-- Adding an even integer mask `2 m` preserves parity over `Int`. -/
+theorem parity_add_two_mul (c : Nat) (m : Int) :
+    decide ((((c : Int) + 2 * m) % 2) = 1) = decide (c % 2 = 1) := by
+  have h : ((c : Int) + 2 * m) % 2 = ((c % 2 : Nat) : Int) := by omega
+  rw [h]
+  cases Nat.mod_two_eq_zero_or_one c with
+  | inl h0 => simp [h0]
+  | inr h1 => simp [h1]
+
+/-- If `a % q = b % q` and `-q < a - b < q` for `q > 0`, then `a = b`. -/
+theorem int_eq_of_emod_eq_of_diff_lt (q : Nat) (a b : Int)
+    (hdiff : -(q : Int) < a - b ∧ a - b < (q : Int))
+    (hmod : a % (q : Int) = b % (q : Int)) : a = b := by
+  have hsub_mod : (a - b) % (q : Int) = 0 := Int.emod_eq_emod_iff_emod_sub_eq_zero.mp hmod
+  obtain ⟨k, hk⟩ := Int.dvd_iff_emod_eq_zero.mpr hsub_mod
+  have hq : 0 < (q : Int) := by omega
+  by_cases hk0 : k = 0
+  · subst hk0; omega
+  · by_cases hkpos : 0 < k
+    · have : (q : Int) * 1 ≤ (q : Int) * k := Int.mul_le_mul_of_nonneg_left (by omega) (by omega)
+      omega
+    · have : (q : Int) * k ≤ (q : Int) * (-1) := Int.mul_le_mul_of_nonneg_left (by omega) (by omega)
+      omega
+
+/-- **No wrap for blinded counts.** If `(c + 2 m)` and `c'` agree modulo `q` and their integer
+difference is strictly bounded by `q` (`|c + 2 m - c'| < q`), they are equal over `Int`, and
+therefore `c'` has the exact parity of `c`. -/
+theorem blinded_count_eq_of_mod_eq (q : Nat) (c : Nat) (m cp : Int)
+    (hdiff : -(q : Int) < (c : Int) + 2 * m - cp ∧ (c : Int) + 2 * m - cp < (q : Int))
+    (hmod : ((c : Int) + 2 * m) % (q : Int) = cp % (q : Int)) :
+    (c : Int) + 2 * m = cp :=
+  int_eq_of_emod_eq_of_diff_lt q ((c : Int) + 2 * m) cp hdiff hmod
+
+/-- **Parities of honest blinded counts equal the `GF(2)` linear combination coordinates.** -/
+theorem blinded_bridge_parities (q : Nat) (as : List BitVecF) (bs : List Bool)
+    (m cp : Nat → Int)
+    (hdiff : ∀ t, -(q : Int) < (countAt as bs t : Int) + 2 * m t - cp t ∧
+      (countAt as bs t : Int) + 2 * m t - cp t < (q : Int))
+    (hmod : ∀ t, ((countAt as bs t : Int) + 2 * m t) % (q : Int) = cp t % (q : Int))
+    (t : Nat) :
+    xorComb as bs t = decide ((cp t % 2) = 1) := by
+  have heq : (countAt as bs t : Int) + 2 * m t = cp t :=
+    blinded_count_eq_of_mod_eq q (countAt as bs t) (m t) (cp t) (hdiff t) (hmod t)
+  rw [← heq, parity_add_two_mul, xorComb_coord]
+  exact parity_of_count (as.map fun a => a t) bs (countAt as bs t) rfl
+
+theorem castInt_ext5_c0 : ∀ z : Int,
+    ((castInt z : Ext5).c0.val : Int) = z % (Dsig.Piop.p61 : Int)
+  | Int.ofNat n => by
+      simp only [castInt, castNat_ext5, Fp61.ofNat, Int.ofNat_eq_natCast]
+      omega
+  | Int.negSucc n => by
+      have hp : Dsig.Piop.p61 = 2287828610704211969 := rfl
+      have hneg : (neg (castNat (n + 1) : Ext5)).c0 = Fp61.neg (Fp61.ofNat (n + 1)) := by
+        rw [castNat_ext5]; rfl
+      simp only [castInt]
+      rw [hneg, Fp61.neg_val]
+      change (((Dsig.Piop.p61 - (n + 1) % Dsig.Piop.p61) % Dsig.Piop.p61 : Nat) : Int)
+        = (Int.negSucc n) % (Dsig.Piop.p61 : Int)
+      have hns : Int.negSucc n = -((n + 1 : Nat) : Int) := by omega
+      rw [hns]
+      let r := (n + 1) % Dsig.Piop.p61
+      change (((Dsig.Piop.p61 - r) % Dsig.Piop.p61 : Nat) : Int) = -((n + 1 : Nat) : Int) % (Dsig.Piop.p61 : Int)
+      have hr : r < Dsig.Piop.p61 := Nat.mod_lt _ (by omega)
+      have hdiv : ((n + 1 : Nat) : Int) = (Dsig.Piop.p61 : Int) * ((n + 1) / Dsig.Piop.p61 : Nat) + (r : Int) := by
+        have h := Nat.div_add_mod (n + 1) Dsig.Piop.p61
+        have h' : (((Dsig.Piop.p61 * ((n + 1) / Dsig.Piop.p61) + r : Nat) : Int)) = ((n + 1 : Nat) : Int) :=
+          congrArg (fun k : Nat => (k : Int)) h
+        simpa [Int.natCast_add, Int.natCast_mul] using h'.symm
+      by_cases hr0 : r = 0
+      · have h0 : (-((n + 1 : Nat) : Int)) % (Dsig.Piop.p61 : Int) = 0 := by
+          apply Int.emod_eq_zero_of_dvd
+          refine ⟨-((n + 1) / Dsig.Piop.p61 : Nat), ?_⟩
+          rw [hdiv, hr0]; simp [Int.mul_neg]
+        rw [h0, hr0, Nat.sub_zero, Nat.mod_self]; rfl
+      · have hlt : Dsig.Piop.p61 - r < Dsig.Piop.p61 := by omega
+        rw [Nat.mod_eq_of_lt hlt]
+        have hmod : (-((n + 1 : Nat) : Int)) % (Dsig.Piop.p61 : Int) = ((Dsig.Piop.p61 - r : Nat) : Int) := by
+          have heq : -((n + 1 : Nat) : Int) = (Dsig.Piop.p61 : Int) * (-(((n + 1) / Dsig.Piop.p61 : Nat) + 1)) + ((Dsig.Piop.p61 - r : Nat) : Int) := by
+            have hsub : ((Dsig.Piop.p61 - r : Nat) : Int) = (Dsig.Piop.p61 : Int) - (r : Int) := by omega
+            rw [hsub, hdiv, Int.mul_neg, Int.mul_add, Int.mul_one]
+            omega
+          rw [heq, Int.mul_add_emod_self_left, Int.emod_eq_of_lt (by omega) (by omega)]
+        exact hmod.symm
+
+/-- **Injectivity of `castInt` on `Ext5` within `(-p61, p61)`.** If two signed integers differ
+by strictly less than `p61` and cast to the same `Ext5` element, they are equal over `Int`. -/
+theorem castInt_ext5_eq_of_diff_lt (a b : Int)
+    (hdiff : -(Dsig.Piop.p61 : Int) < a - b ∧ a - b < (Dsig.Piop.p61 : Int))
+    (h : (castInt a : Ext5) = castInt b) : a = b := by
+  have hc := congrArg (fun e : Ext5 => (e.c0.val : Int)) h
+  rw [castInt_ext5_c0 a, castInt_ext5_c0 b] at hc
+  exact int_eq_of_emod_eq_of_diff_lt Dsig.Piop.p61 a b hdiff hc
+
+/-- The blinded true counts `c_i + 2 m_i` over `Int`. -/
+def blindedTrueCounts (rows : List (List Bool)) (bs : List Bool) (masks : List Int) : List Int :=
+  (trueCounts rows bs).zipWith (fun (c : Nat) (m : Int) => (c : Int) + 2 * m) masks
+
+/-- What the lattice opening + committed mask check certify for challenge `η`:
+`Σ_i η^i (c_true_i + 2 m_i) = Σ_i η^i c'_i` in `Ext5`. -/
+def BlindedFormHolds (η : Ext5) (rows : List (List Bool)) (bs : List Bool)
+    (masks blindedCounts : List Int) : Prop :=
+  rlc η ((blindedTrueCounts rows bs masks).map (castInt : Int → Ext5))
+    = rlc η (blindedCounts.map (castInt : Int → Ext5))
+
+instance (η : Ext5) (rows : List (List Bool)) (bs : List Bool) (masks blindedCounts : List Int) :
+    Decidable (BlindedFormHolds η rows bs masks blindedCounts) := by
+  unfold BlindedFormHolds; infer_instance
+
+theorem map_castInt_ext5_inj :
+    ∀ (xs ys : List Int), xs.length = ys.length →
+      (∀ i (hx : i < xs.length) (hy : i < ys.length),
+        -(Dsig.Piop.p61 : Int) < xs[i] - ys[i] ∧ xs[i] - ys[i] < (Dsig.Piop.p61 : Int)) →
+      xs.map (castInt : Int → Ext5) = ys.map castInt → xs = ys
+  | [], [], _, _, _ => rfl
+  | x :: xs, y :: ys, hlen, hdiff, h => by
+      have hcons : (castInt x : Ext5) = castInt y ∧
+          xs.map (castInt : Int → Ext5) = ys.map castInt := by simpa using h
+      have hxy : x = y := castInt_ext5_eq_of_diff_lt x y
+        (hdiff 0 (Nat.zero_lt_succ _) (Nat.zero_lt_succ _)) hcons.1
+      have hrest : xs = ys := map_castInt_ext5_inj xs ys (Nat.succ.inj hlen)
+        (fun i hx hy => hdiff (i + 1) (Nat.succ_lt_succ hx) (Nat.succ_lt_succ hy)) hcons.2
+      rw [hxy, hrest]
+
+/-- **Blinded bridge soundness over `Ext5` (`bridge.rs` + `wrap.rs`).**
+If the claimed blinded counts `c'` do not equal `c_true + 2 m` over `Int` (under the JL-enforced
+no-wrap bound `|c_true_i + 2 m_i - c'_i| < p61`), then the blinded linear form holds for at most
+`K - 1` distinct challenges `η ∈ Ext5`. -/
+theorem blinded_bridge_bad_challenges_le_ext5
+    (rows : List (List Bool)) (bs : List Bool) (masks blindedCounts : List Int)
+    (hm_len : masks.length = rows.length)
+    (hc_len : blindedCounts.length = rows.length)
+    (hdiff : ∀ i (h1 : i < (blindedTrueCounts rows bs masks).length)
+      (h2 : i < blindedCounts.length),
+      -(Dsig.Piop.p61 : Int) < (blindedTrueCounts rows bs masks)[i] - blindedCounts[i] ∧
+        (blindedTrueCounts rows bs masks)[i] - blindedCounts[i] < (Dsig.Piop.p61 : Int))
+    (hne : blindedCounts ≠ blindedTrueCounts rows bs masks)
+    (S : List Ext5) (hS : S.Nodup) :
+    (S.filter fun η => decide (BlindedFormHolds η rows bs masks blindedCounts)).length
+      ≤ rows.length - 1 := by
+  have hbt_len : (blindedTrueCounts rows bs masks).length = rows.length := by
+    simp [blindedTrueCounts, trueCounts, hm_len]
+  have hlen_eq : (blindedTrueCounts rows bs masks).length = blindedCounts.length := by omega
+  have hne' : (blindedTrueCounts rows bs masks).map (castInt : Int → Ext5)
+      ≠ blindedCounts.map (castInt : Int → Ext5) := fun h =>
+    hne (map_castInt_ext5_inj _ _ hlen_eq hdiff h).symm
+  have hlen' : (blindedCounts.map (castInt : Int → Ext5)).length
+      = ((blindedTrueCounts rows bs masks).map (castInt : Int → Ext5)).length := by simp [hlen_eq]
+  have h := batch_bad_challenges_le _ _ hlen' hne'.symm S hS
+  simpa [BlindedFormHolds, hc_len] using h
+
+/-- **Tooth: why the JL norm bound on the mask `m` is load-bearing.**
+Without `|m| << p61 / 4`, a cheating prover can pick `m = (p61 + 1) / 2` so that
+`2 * m ≡ 1 (mod p61)` and `0 + 2 * m ≡ 1 (mod p61)`, flipping parity `0` to `1` modulo `p61`! -/
+#tooth tooth_unbounded_mask_flips_parity_mod_p61 :
+    (0 + 2 * ((Dsig.Piop.p61 + 1) / 2 : Int)) % (Dsig.Piop.p61 : Int) = 1 % (Dsig.Piop.p61 : Int) ∧
+      decide ((1 : Int) % 2 = 1) ≠ decide ((0 : Nat) % 2 = 1) := by decide
+
 end Dsig.Crypto.OuterWrap

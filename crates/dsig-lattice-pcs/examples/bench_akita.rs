@@ -8,14 +8,13 @@ use dsig_field::fp::Fp;
 use dsig_field::rng::SplitMix64;
 use dsig_field::transcript::Transcript;
 use dsig_lattice_pcs::commit::{commit_bits_packed, commit_fp, commit_sparse_ones};
-use dsig_lattice_pcs::params::{AkitaParams, COMMIT_WIRE_BYTES, ColumnKind};
+use dsig_lattice_pcs::params::{AkitaParams, ColumnKind};
 use dsig_lattice_pcs::prover::prove_open;
 use dsig_lattice_pcs::verifier::verify_open;
 
 fn main() {
     println!(
-        "=== dsig-lattice-pcs Multi-Tier Akita + LaBRADOR Benchmark (Root Commit = {:.2} KiB) ===",
-        COMMIT_WIRE_BYTES as f64 / 1024.0
+        "=== dsig-lattice-pcs 2-Tier Ring71 + OuterLab + Exact-l2 Tail Benchmark ===",
     );
     println!(
         "{:<10} {:<18} {:>10} {:>11} {:>11} {:>11} {:>11}",

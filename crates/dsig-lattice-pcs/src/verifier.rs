@@ -1,23 +1,23 @@
-//! Multi-tier `Akita` + `LaBRADOR` verifier (`verifier.rs`). Work is linear in the `LaBRADOR`
-//! witness length, which is `O(N^{1/3})` for every [`crate::params::AkitaShape`], plus the
-//! `O(N^{1/3})` tier checks and the `O(log N)` sumcheck.
+//! 2-tier `Ring71` + Outer-Committed `LaBRADOR` + Exact-`l_2` Tail PCS verifier (`verifier.rs`).
 
 use dsig_field::ext5::Ext5;
 use dsig_field::fp::Fp;
-use dsig_field::par;
 use dsig_field::poly::{eq_eval, eq_table};
 use dsig_field::transcript::Transcript;
 
-use crate::challenge::sample_uniform_ring;
 use crate::commit::AkitaCommitment;
-use crate::fold_rel::AkitaFoldPublic;
-use crate::labrador::{LIN_LANES, LabradorError, absorb_labrador_commit, verify_labrador};
-use crate::params::{AkitaParams, ColumnKind};
-use crate::prover::{
-    AkitaProof, absorb_linear_header, absorb_open_header, agg_label, sample_fold_chals, sample_opening_terms,
+use crate::fold_rel::{
+    AkitaFoldPublic, BridgeMaskClaim, build_eval_duals, build_round0_extra_traces, limb_weights,
 };
-use crate::ring64::{RING_DIM, Ring64Ntt};
-use crate::sumcheck::{FOLD_LANES, verify_opening_sumcheck};
+use crate::outer_lab::{absorb_round0_commit, verify_after_round0_jl, verify_round0_jl};
+use crate::params::{AkitaParams, ColumnKind, LEAF_SCALARS_PER_RING};
+use crate::prover::{
+    AkitaProof, absorb_linear_header, absorb_open_header, sample_opening_terms,
+    sample_row_fold_chals,
+};
+use crate::ring71::{sample_deg2_71, sample_uniform71};
+use crate::sumcheck::verify_opening_sumcheck;
+use crate::tail::TailError;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AkitaVerifyError {
@@ -27,18 +27,12 @@ pub enum AkitaVerifyError {
     /// A weight bound was requested for a `GeneralFp` column, which carries no norm claim.
     WeightClaimUnsupported,
     WeightBoundExceeded,
-    LimbEvalReconstruction,
     SumcheckFinalMismatch,
-    Tier0EvalMismatch,
-    Tier1EvalMismatch,
-    SuperNeoConstantTermMismatch,
-    Labrador(LabradorError),
+    RowEvalMismatch,
+    Tail(TailError),
 }
 
 /// Verify an opening of `root` (committed as `expected_kind`) at `point` to `v_claim`.
-///
-/// `max_weight` bounds the exact Hamming weight `sum_x w(x)^2` of a `Bit` / `Ternary` column
-/// (`None`: only the trivial bound `N`); it must be `None` for `GeneralFp`.
 #[allow(clippy::too_many_arguments)]
 pub fn verify_open(
     params: &AkitaParams,
@@ -50,7 +44,7 @@ pub fn verify_open(
     proof: &AkitaProof,
     tr: &mut Transcript,
 ) -> Result<(), AkitaVerifyError> {
-    if point.len() != params.shape.num_vars {
+    if point.len() != params.shape.num_vars || params.shape.mask_counts != 0 {
         return Err(AkitaVerifyError::Shape);
     }
     verify_open_with(
@@ -61,15 +55,13 @@ pub fn verify_open(
         v_claim,
         expected_kind,
         max_weight,
+        None,
         proof,
         tr,
     )
 }
 
-/// Verify an opening of the linear form `sum_x W(x) f(x) = v_claim` made by
-/// [`crate::prover::prove_open_linear`]. `weight_at(z)` must return the multilinear extension of
-/// the weight table `W` at `z`, and `tr` must already bind everything `W` is computed from: the
-/// form is not absorbed here.
+/// Verify an opening of the linear form `sum_x W(x) f(x) = v_claim`.
 #[allow(clippy::too_many_arguments)]
 pub fn verify_open_linear(
     params: &AkitaParams,
@@ -81,6 +73,9 @@ pub fn verify_open_linear(
     proof: &AkitaProof,
     tr: &mut Transcript,
 ) -> Result<(), AkitaVerifyError> {
+    if params.shape.mask_counts != 0 {
+        return Err(AkitaVerifyError::Shape);
+    }
     verify_open_with(
         params,
         root,
@@ -89,6 +84,42 @@ pub fn verify_open_linear(
         v_claim,
         expected_kind,
         max_weight,
+        None,
+        proof,
+        tr,
+    )
+}
+
+/// Verify an opening of a linear form together with an optional blinded bridge mask evaluation claim.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_open_linear_with_mask(
+    params: &AkitaParams,
+    root: &AkitaCommitment,
+    weight_at: impl FnOnce(&[Ext5]) -> Ext5,
+    v_claim: Ext5,
+    expected_kind: ColumnKind,
+    max_weight: Option<u128>,
+    mask_claim: Option<BridgeMaskClaim<'_>>,
+    proof: &AkitaProof,
+    tr: &mut Transcript,
+) -> Result<(), AkitaVerifyError> {
+    if mask_claim.is_some() != (params.shape.mask_counts > 0) {
+        return Err(AkitaVerifyError::Shape);
+    }
+    if let Some(mc) = mask_claim {
+        if mc.eta_powers.len() != params.shape.mask_counts {
+            return Err(AkitaVerifyError::Shape);
+        }
+    }
+    verify_open_with(
+        params,
+        root,
+        |tr| absorb_linear_header(tr, params, expected_kind, root),
+        weight_at,
+        v_claim,
+        expected_kind,
+        max_weight,
+        mask_claim,
         proof,
         tr,
     )
@@ -103,10 +134,11 @@ fn verify_open_with(
     v_claim: Ext5,
     expected_kind: ColumnKind,
     max_weight: Option<u128>,
+    mask_claim: Option<BridgeMaskClaim<'_>>,
     proof: &AkitaProof,
     tr: &mut Transcript,
 ) -> Result<(), AkitaVerifyError> {
-    let shape = params.shape;
+    let s = &params.shape;
     let kind = expected_kind;
     if proof.kind != kind {
         return Err(AkitaVerifyError::KindMismatch);
@@ -114,32 +146,31 @@ fn verify_open_with(
     if !kind.has_weight_claim() && max_weight.is_some() {
         return Err(AkitaVerifyError::WeightClaimUnsupported);
     }
-    let (d0, d1) = (shape.d0, shape.d1);
-    let expected_p4 = if kind == ColumnKind::Ternary { shape.num_vars } else { 0 };
-    if !shape.supports(kind)
+    let expected_p4 = if kind == ColumnKind::Ternary { s.num_vars } else { 0 };
+    if !s.supports(kind)
+        || root.rank() != s.kappa_0
         || proof.weight.is_some() != kind.has_weight_claim()
-        || proof.sumcheck_msgs.len() != shape.num_vars
+        || proof.sumcheck_msgs.len() != s.num_vars
         || proof.sumcheck_p4.len() != expected_p4
-        || proof.tier0_e4.len() != d0
-        || proof.tier1_e4.iter().any(|v| v.len() != d1)
+        || proof.row_evals.len() != s.m_rows
+        || proof.u_v.len() != s.kappa_v
     {
         return Err(AkitaVerifyError::Shape);
     }
 
     // 1. Header, evaluation and weight claims.
     header(tr);
-    tr.absorb_ext(b"akita/v_claim", &[v_claim]);
+    tr.absorb_ext(b"akita71/v_claim", &[v_claim]);
     if let Some(wt) = proof.weight {
-        let bound = max_weight.unwrap_or(u128::MAX).min(shape.num_scalars() as u128);
+        let bound = max_weight.unwrap_or(u128::MAX).min(s.num_scalars() as u128);
         if wt > bound {
             return Err(AkitaVerifyError::WeightBoundExceeded);
         }
-        tr.absorb(b"akita/weight", &wt.to_le_bytes());
+        tr.absorb(b"akita71/weight", &wt.to_le_bytes());
     }
 
-    // 2. Opening sumcheck: `w` in range (zerocheck), `sum w^2 = weight` (exact: no wrap once in range),
-    //    and `f(point) = v_claim`, all reduced to `f(z*)`.
-    let (terms, tau) = sample_opening_terms(tr, kind, shape.num_vars);
+    // 2. Opening sumcheck.
+    let (terms, tau) = sample_opening_terms(tr, kind, s.num_vars);
     let initial_claim = terms.c_sq.mul_base(Fp::from_u128(proof.weight.unwrap_or(0))) + terms.c_eval * v_claim;
     let (final_claim, z_star) =
         verify_opening_sumcheck(tr, initial_claim, &proof.sumcheck_msgs, &proof.sumcheck_p4);
@@ -147,88 +178,48 @@ fn verify_open_with(
     if terms.summand(proof.sumcheck_final, weight_at(&z_star), eq_tau_z) != final_claim {
         return Err(AkitaVerifyError::SumcheckFinalMismatch);
     }
-    tr.absorb_ext(b"akita/sc_final", &[proof.sumcheck_final]);
+    tr.absorb_ext(b"akita71/sc_final", &[proof.sumcheck_final]);
 
-    // 3. Tier checks at `z*`.
-    let e_lo: [Ext5; RING_DIM] = eq_table(&z_star[..6]).try_into().unwrap();
-    let e_2 = eq_table(&z_star[6..6 + shape.l2]);
-    let e_1 = eq_table(&z_star[6 + shape.l2..6 + shape.l2 + shape.l1]);
-    let e_0 = eq_table(&z_star[6 + shape.l2 + shape.l1..]);
+    // 3. 2-tier `Ring71` row evaluation check at `z*`.
+    let e_lo: [Ext5; LEAF_SCALARS_PER_RING] = eq_table(&z_star[..6]).try_into().unwrap();
+    let e_col = eq_table(&z_star[6..6 + s.l_col]);
+    let e_row = eq_table(&z_star[6 + s.l_col..]);
 
-    let t0_sum: Ext5 = (0..d0).map(|i0| e_0[i0] * proof.tier0_e4[i0][0]).sum();
-    if t0_sum != proof.sumcheck_final {
-        return Err(AkitaVerifyError::Tier0EvalMismatch);
+    let row_sum: Ext5 = e_row.iter().zip(&proof.row_evals).map(|(&er, &u)| er * u).sum();
+    if row_sum != proof.sumcheck_final {
+        return Err(AkitaVerifyError::RowEvalMismatch);
     }
-    for e4 in &proof.tier0_e4 {
-        tr.absorb_ext(b"akita/t0_e4", e4);
-    }
-    let c0 = sample_fold_chals(tr, d0, 0);
-    for ln in 0..FOLD_LANES {
-        let mut expected_ln = [Ext5::ZERO; 4];
-        for i0 in 0..d0 {
-            let app = c0[ln][i0].apply_e4(proof.tier0_e4[i0]);
-            for a in 0..4 {
-                expected_ln[a] += app[a];
-            }
-        }
-        let mut got_ln = [Ext5::ZERO; 4];
-        for i1 in 0..d1 {
-            for a in 0..4 {
-                got_ln[a] += e_1[i1] * proof.tier1_e4[ln][i1][a];
-            }
-        }
-        if got_ln != expected_ln {
-            return Err(AkitaVerifyError::Tier1EvalMismatch);
-        }
-    }
-    for lane in &proof.tier1_e4 {
-        for e4 in lane {
-            tr.absorb_ext(b"akita/t1_e4", e4);
-        }
-    }
-    let c1 = sample_fold_chals(tr, d1, 1);
-    let leaf_expected_eval: [Ext5; FOLD_LANES] = core::array::from_fn(|ln| {
-        (0..d1).map(|i1| c1[ln][i1].apply_e4(proof.tier1_e4[ln][i1])[0]).sum()
-    });
+    tr.absorb_ext(b"akita71/row_evals", &proof.row_evals);
+
     let thetas: [[Fp; 5]; 3] = core::array::from_fn(|_| core::array::from_fn(|_| tr.challenge_fp()));
-    for ln in 0..FOLD_LANES {
-        for s in 0..3 {
-            let mut exp_ct = Fp::ZERO;
-            for m in 0..5 {
-                exp_ct += thetas[s][m] * leaf_expected_eval[ln].0[m];
-            }
-            if proof.eval_rings[ln][s].to_coeff().0[0] != exp_ct {
-                return Err(AkitaVerifyError::SuperNeoConstantTermMismatch);
-            }
-        }
-    }
-    for lane in &proof.eval_rings {
-        for er in lane {
-            tr.absorb(b"akita/eval_ring", &er.to_wire_bytes());
-        }
-    }
+    let limb_w = limb_weights(kind);
+    let h_duals = build_eval_duals(&e_lo, &e_col, &limb_w, &thetas);
 
-    // 4. `LaBRADOR`: witness commitment, aggregation lanes, commit-and-fold.
+    for e in &proof.u_v {
+        tr.absorb(b"akita71/u_v", &e.to_wire_bytes());
+    }
+    let c_rows = sample_row_fold_chals(tr, s.m_rows);
+
+    // 4. Outer-committed LaBRADOR + Exact-`l_2` Tail verification.
+    let (plan, crs) = params.lab_for(kind);
+    absorb_round0_commit(plan, tr, &proof.outer_lab).map_err(AkitaVerifyError::Tail)?;
+    let ws0 = verify_round0_jl(plan, tr, &proof.outer_lab.rounds[0].jl, |t| {
+        build_round0_extra_traces(params, kind, &proof.row_evals, &thetas, mask_claim, t)
+    })
+    .map_err(AkitaVerifyError::Tail)?;
+
+    let alpha0 = sample_uniform71(tr, b"akita71/alpha0").to_ntt();
+    let gammas0: [[Fp; 3]; 3] = core::array::from_fn(|t| sample_deg2_71(tr, b"akita71/jl_gamma", &[t as u8]));
     let fold_pub = AkitaFoldPublic {
         params,
         kind,
         root,
-        c0: &c0,
-        c1: &c1,
-        e_lo: &e_lo,
-        e_2: &e_2,
-        thetas: &thetas,
-        eval_rings: &proof.eval_rings,
+        u_v: &proof.u_v,
+        c_rows: &c_rows,
+        h_duals: &h_duals,
     };
-    absorb_labrador_commit(tr, fold_pub.witness_len(), &proof.labrador).map_err(AkitaVerifyError::Labrador)?;
-    let alphas: [Ring64Ntt; LIN_LANES] = core::array::from_fn(|k| sample_uniform_ring(tr, &agg_label(k)));
-    // The three lanes are independent and each is linear in the witness length.
-    let mut lanes = Vec::with_capacity(LIN_LANES);
-    let mut rhs = [Ring64Ntt::ZERO; LIN_LANES];
-    for (k, (l, r)) in par::map_range(LIN_LANES, 1, |k| fold_pub.aggregated_lane(&alphas[k])).into_iter().enumerate() {
-        lanes.push(l);
-        rhs[k] = r;
-    }
-    let lanes: [Vec<Ring64Ntt>; LIN_LANES] = lanes.try_into().expect("LIN_LANES lanes");
-    verify_labrador(&params.labrador_crs, tr, lanes, rhs, &proof.labrador).map_err(AkitaVerifyError::Labrador)
+    let padded_len = plan.rounds[0].arity * plan.rounds[0].bw;
+    let (lane0, rhs0) =
+        fold_pub.aggregated_lane(&alpha0, &gammas0, &ws0, &proof.outer_lab.rounds[0].jl.trace_elems, padded_len);
+    verify_after_round0_jl(crs, plan, tr, lane0, rhs0, &proof.outer_lab).map_err(AkitaVerifyError::Tail)
 }

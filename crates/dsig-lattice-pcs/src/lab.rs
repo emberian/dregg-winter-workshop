@@ -28,11 +28,74 @@ use dsig_field::par;
 use dsig_field::rng::XofRng;
 use dsig_field::transcript::Transcript;
 
-use crate::labrador::{LabradorError, final_width, pack_signed_flat, unpack_signed_flat};
 use crate::ring71::{
-    DEG71, FOLD_WEIGHT71, RING71_WIRE_BYTES, Ring71Acc, Ring71Coeff, Ring71Ntt, sample_challenge71,
-    sample_uniform71,
+    DEG71, FOLD_WEIGHT71, RING71_WIRE_BYTES, Ring71Acc, Ring71Coeff, Ring71Ntt, digit_pow2,
+    sample_challenge71, sample_uniform71,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LabradorError {
+    Shape,
+    LinearLane,
+    AjtaiCommitment,
+    NormBound,
+}
+
+/// Signed field width the final witness is packed at: `bitlen(max |z|) + 1` (at least `2`).
+pub const fn final_width(max_abs: u64) -> u32 {
+    let len = 64 - max_abs.leading_zeros();
+    (if len == 0 { 1 } else { len }) + 1
+}
+
+/// Pack a flat list of signed coefficients as `bits`-bit two's complement, low bit first, the
+/// last byte padded with zero bits.
+pub fn pack_signed_flat(z: &[i64], bits: u32) -> Vec<u8> {
+    assert!((2..=40).contains(&bits));
+    let mask = (1u64 << bits) - 1;
+    let mut out = Vec::with_capacity((z.len() * bits as usize).div_ceil(8));
+    let (mut acc, mut n) = (0u64, 0u32);
+    for &v in z {
+        debug_assert!((-(1i64 << (bits - 1))..(1i64 << (bits - 1))).contains(&v));
+        acc |= ((v as u64) & mask) << n;
+        n += bits;
+        while n >= 8 {
+            out.push(acc as u8);
+            acc >>= 8;
+            n -= 8;
+        }
+    }
+    if n > 0 {
+        out.push(acc as u8);
+    }
+    out
+}
+
+/// Inverse of [`pack_signed_flat`] for exactly `count` coefficients. `None` on a wrong length or a
+/// nonzero pad bit, so each list has one encoding.
+pub fn unpack_signed_flat(bytes: &[u8], bits: u32, count: usize) -> Option<Vec<i64>> {
+    assert!((2..=40).contains(&bits));
+    if bytes.len() != (count * bits as usize).div_ceil(8) {
+        return None;
+    }
+    let mask = (1u64 << bits) - 1;
+    let shift = 64 - bits;
+    let mut out = Vec::with_capacity(count);
+    let mut src = bytes.iter();
+    let (mut acc, mut n) = (0u64, 0u32);
+    for _ in 0..count {
+        while n < bits {
+            acc |= (*src.next()? as u64) << n;
+            n += 8;
+        }
+        out.push((((acc & mask) << shift) as i64) >> shift);
+        acc >>= bits;
+        n -= bits;
+    }
+    if acc != 0 || src.next().is_some() {
+        return None;
+    }
+    Some(out)
+}
 
 /// A ring element in the representation the protocol computes with, and the protocol's
 /// parameters over that ring.
@@ -359,7 +422,7 @@ fn decompose<R: LabRing>(e: &R, bits: u32, limbs: usize) -> Vec<R> {
     let mut digits = vec![vec![0i64; R::DEG]; limbs];
     for (k, mut cur) in e.centered().into_iter().enumerate() {
         for d in digits.iter_mut() {
-            let (dig, next) = crate::ring64::digit_pow2(cur, bits);
+            let (dig, next) = digit_pow2(cur, bits);
             d[k] = dig;
             cur = next;
         }
