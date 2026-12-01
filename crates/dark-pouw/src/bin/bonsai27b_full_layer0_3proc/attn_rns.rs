@@ -83,13 +83,13 @@
 
 use super::layer::{RsqrtSite, FX};
 use super::layer_rns::rsqrt_wide_r;
-use super::model::{f32s, sigmoid, signs_i8, TernaryProj, D, EPS};
+use super::model::{f32s, sigmoid, PackedTernary, Proj, D, EPS};
 use super::mpc::ring::{Arith, Aw, Fm61, Fp61, Plane, Ring, Zm};
 use super::mpc::rnsgates::Au2;
-use super::mpc::ring::linear;
+use super::mpc::ring::linear::{self, Codes};
 use super::mpc::*;
 use dark_nonlin::vec_spline3pc::VecSplineTable;
-use dark_pouw::bonsai_ternary_pouw::{BonsaiPacked, GROUP, HADAMARD_BLOCK};
+use dark_pouw::bonsai_ternary_pouw::{GROUP, HADAMARD_BLOCK};
 use hfhss_benches::qwen35_bridge::SafetensorsShard;
 
 /// Query heads.
@@ -123,14 +123,6 @@ const FO: u32 = 20;
 
 type W = Aw<Zm>;
 
-fn u16s(raw: &[u8]) -> Vec<u16> {
-    raw.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect()
-}
-
-fn u32s(raw: &[u8]) -> Vec<u32> {
-    raw.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
-}
-
 /// Integer `round(v 2^frac)`.
 fn qi(v: f64, frac: u32) -> i128 {
     (v * (2f64).powi(frac as i32)).round() as i128
@@ -146,16 +138,8 @@ fn tname(layer: usize, name: &str) -> String {
     format!("language_model.model.layers.{layer}.{name}")
 }
 
-fn load_proj(sh: &SafetensorsShard, layer: usize, name: &str, rows: usize, cols: usize) -> Result<TernaryProj, String> {
-    let words = u32s(&sh.read_raw(&tname(layer, &format!("{name}.weight")))?);
-    let scales = u16s(&sh.read_raw(&tname(layer, &format!("{name}.scales")))?);
-    let biases = u16s(&sh.read_raw(&tname(layer, &format!("{name}.biases")))?);
-    let signs = signs_i8(&f32s(&sh.read_raw(&tname(layer, &format!("{name}.signs")))?));
-    let (codes, scales) = BonsaiPacked { rows, cols, words: &words, scales: &scales, biases: &biases }.ternary().map_err(|e| format!("{name}: {e}"))?;
-    if signs.len() != cols {
-        return Err(format!("{name}: {} signs for {cols} inputs", signs.len()));
-    }
-    Ok(TernaryProj { codes, scales, signs, rows, cols })
+fn load_proj(sh: &SafetensorsShard, layer: usize, name: &str, rows: usize, cols: usize) -> Result<PackedTernary, String> {
+    PackedTernary::load_named(sh, &tname(layer, name), rows, cols)
 }
 
 fn load_f32(sh: &SafetensorsShard, layer: usize, name: &str, n: usize) -> Result<Vec<f32>, String> {
@@ -172,22 +156,22 @@ pub struct AttnLayer {
     pub ln_in: Vec<f32>,
     pub q_norm: Vec<f32>,
     pub k_norm: Vec<f32>,
-    pub q: TernaryProj,
-    pub k: TernaryProj,
-    pub v: TernaryProj,
-    pub o: TernaryProj,
+    pub q: PackedTernary,
+    pub k: PackedTernary,
+    pub v: PackedTernary,
+    pub o: PackedTernary,
     pub plan: AttnPlan,
 }
 
 impl AttnLayer {
     /// The layer's `self_attn` and `input_layernorm` tensors from the full checkpoint (`model.safetensors`), with the
     /// plan for contexts of at most `max_ctx` tokens ([`AttnPlan::new`], calibration of the input norm's window from
-    /// [`InNormCalib::default`]).
+    /// [`AttnCalib::default`]).
     pub fn load(sh: &SafetensorsShard, layer: usize) -> Result<Self, String> {
-        Self::load_with(sh, layer, DEFAULT_MAX_CTX, InNormCalib::default())
+        Self::load_with(sh, layer, DEFAULT_MAX_CTX, AttnCalib::default())
     }
 
-    pub fn load_with(sh: &SafetensorsShard, layer: usize, max_ctx: usize, cal: InNormCalib) -> Result<Self, String> {
+    pub fn load_with(sh: &SafetensorsShard, layer: usize, max_ctx: usize, cal: AttnCalib) -> Result<Self, String> {
         if layer % 4 != 3 {
             return Err(format!("layer {layer} is a linear-attention layer (full attention at i % 4 == 3)"));
         }
@@ -332,18 +316,19 @@ pub fn attn_reference(w: &AttnLayer, x0: &[f32], t: usize) -> AttnRef {
 /// Default context bound of the plan (sets the reciprocal's window and the tournament depth).
 pub const DEFAULT_MAX_CTX: usize = 4096;
 
-/// Calibrated window of the input RMSNorm's `|x0|^2` (module doc: no public bound exists), in real units. The plan
-/// covers `[lo / 16, hi * 64]`.
+/// Calibrated windows (real units) of the values with no usable public bound (module doc): `|x0|^2` of a token, `|q_h|^2`
+/// and `|k_g|^2` of a head, `|gate|`. The plan covers `[lo / 16, 64 hi]` of the squared norms and `4 gate` of the gate.
 #[derive(Clone, Copy, Debug)]
-pub struct InNormCalib {
-    pub lo: f64,
-    pub hi: f64,
+pub struct AttnCalib {
+    pub x_ss: (f64, f64),
+    pub qk_ss: (f64, f64),
+    pub gate: f64,
 }
 
-impl Default for InNormCalib {
-    /// Measured on layer 3 (`attn_rns_calibration`, see the field values there).
+impl Default for AttnCalib {
+    /// Layer 3 on the 48-token prompt (`attn_rns_calibration` prints the measured values).
     fn default() -> Self {
-        Self { lo: 1.0, hi: 4096.0 }
+        Self { x_ss: (1.0, 4096.0), qk_ss: (1.0, 4096.0), gate: 16.0 }
     }
 }
 
@@ -411,8 +396,12 @@ pub struct AttnPlan {
     pub exp_sq: u32,
     /// Score bound `B` (module doc).
     pub score_bound: f64,
-    /// `max_j |gate_j|` from the weights.
+    /// `max_j |gate_j|` from the weights (public, reported).
     pub gate_bound: f64,
+    /// sigmoid window `[-2^kg, 2^kg)`.
+    pub kg: u32,
+    /// The calibration the windows were built from.
+    pub cal: AttnCalib,
     /// `max_h |q_h|^2`, `max_g |k_g|^2` from the weights.
     pub qk_ss_bound: f64,
     /// Bound on the tournament's error `|m - max_j s_j|`.
@@ -429,27 +418,24 @@ pub struct AttnPlan {
     pub norm_max: f64,
 }
 
-/// `max_j |W_j|_2` of a projection's rows `rows` (rotated basis: the Hadamard rotation is orthonormal).
-fn row_norm_max(p: &TernaryProj, rows: impl Iterator<Item = usize>) -> f64 {
+/// `|W_j|_2^2` of row `j` (rotated basis: the Hadamard rotation is orthonormal).
+fn row_norm2(p: &PackedTernary, j: usize, buf: &mut [i8]) -> f64 {
     let g = p.cols / GROUP;
-    rows.map(|j| (0..p.cols).map(|c| (p.codes[j * p.cols + c] as f64 * p.scales[j * g + c / GROUP] as f64).powi(2)).sum::<f64>().sqrt()).fold(0.0, f64::max)
+    p.row_codes(j, buf);
+    (0..p.cols).map(|c| (buf[c] as f64 * p.scales[j * g + c / GROUP] as f64).powi(2)).sum::<f64>()
 }
 
 impl AttnPlan {
-    pub fn new(ln_in: &[f32], q_norm: &[f32], k_norm: &[f32], q: &TernaryProj, k: &TernaryProj, max_ctx: usize, cal: InNormCalib) -> Self {
+    pub fn new(ln_in: &[f32], q_norm: &[f32], k_norm: &[f32], q: &PackedTernary, k: &PackedTernary, max_ctx: usize, cal: AttnCalib) -> Self {
         let sd = (D as f64).sqrt();
         let gmax = ln_in.iter().map(|g| g.abs() as f64).fold(0.0, f64::max);
         let xn_norm = sd * gmax;
-        // Gate rows: 256..512 of every 512-row head block.
-        let wg = row_norm_max(q, (0..QG).filter(|j| j % (2 * AHD) >= AHD));
-        let gate_bound = wg * xn_norm * 1.001;
-        // |q_h|^2 <= |W_h|_F^2 |xn|^2 per head block.
-        let frob = |p: &TernaryProj, j0: usize| -> f64 {
-            let g = p.cols / GROUP;
-            (j0..j0 + AHD).map(|j| (0..p.cols).map(|c| (p.codes[j * p.cols + c] as f64 * p.scales[j * g + c / GROUP] as f64).powi(2)).sum::<f64>()).sum::<f64>()
-        };
-        let fq = (0..NH).map(|h| frob(q, h * 2 * AHD)).fold(0.0, f64::max);
-        let fk = (0..NKV).map(|g| frob(k, g * AHD)).fold(0.0, f64::max);
+        // Public bounds, reported: gate rows are 256..512 of every 512-row head block, |gate_j| <= |W_j| |xn|; and
+        // |q_h|^2 <= |W_h|_F^2 |xn|^2.
+        let mut buf = vec![0i8; D];
+        let gate_bound = (0..QG).filter(|j| j % (2 * AHD) >= AHD).map(|j| row_norm2(q, j, &mut buf)).fold(0.0, f64::max).sqrt() * xn_norm * 1.001;
+        let fq = (0..NH).map(|h| (h * 2 * AHD..h * 2 * AHD + AHD).map(|j| row_norm2(q, j, &mut buf)).sum::<f64>()).fold(0.0, f64::max);
+        let fk = (0..NKV).map(|g| (g * AHD..(g + 1) * AHD).map(|j| row_norm2(k, j, &mut buf)).sum::<f64>()).fold(0.0, f64::max);
         let qk_ss_bound = fq.max(fk) * xn_norm * xn_norm * 1.001;
         let mq = q_norm.iter().map(|g| g.abs() as f64).fold(0.0, f64::max);
         let mk = k_norm.iter().map(|g| g.abs() as f64).fold(0.0, f64::max);
@@ -481,11 +467,12 @@ impl AttnPlan {
             }
         }
         let (exp_sq, exp, exp_err) = pick.unwrap();
-        let sigmoid_t = VecSplineTable::from_fn(12, 10, 2, 46, -(2f64).powi(ceil_log2(gate_bound + 1.0) as i32), (2f64).powi(ceil_log2(gate_bound + 1.0) as i32 + 1), sigmoid);
+        let kg = ceil_log2(4.0 * cal.gate);
+        let sigmoid_t = VecSplineTable::from_fn(12, 10, 2, 46, -(2f64).powi(kg as i32), (2f64).powi(kg as i32 + 1), sigmoid);
         // Sites. q / k: |q16|^2 + 256 eps at 2^32; the calibrated lower end of |q_h|^2 (measured above 2^-4 on layer 3)
         // with a 2^4 margin.
-        let rs_qk = rsqrt_site(2f64.powi(-8), qk_ss_bound.max(1.0), 2 * FQK, 20);
-        let rs_in = rsqrt_site(cal.lo / 16.0, cal.hi * 64.0, 40, 24);
+        let rs_qk = rsqrt_site(cal.qk_ss.0 / 16.0, cal.qk_ss.1 * 64.0, 2 * FQK, 20);
+        let rs_in = rsqrt_site(cal.x_ss.0 / 16.0, cal.x_ss.1 * 64.0, 40, 24);
         let s_hi = max_ctx as f64 * max_err.exp() * 1.01;
         let rs_s = rsqrt_site(0.25, s_hi, FE, 24);
         Self {
@@ -501,6 +488,8 @@ impl AttnPlan {
             score_bound,
             gate_bound,
             qk_ss_bound,
+            kg,
+            cal,
             max_err,
             kw,
             ke,
@@ -575,8 +564,10 @@ fn rotate_w(x: &W, t: usize, signs: &[i8]) -> W {
     x.lin(|v| linear::rotate::<Fp61>(v, t, signs, HADAMARD_BLOCK), |v| linear::rotate::<Fm61>(v, t, signs, HADAMARD_BLOCK))
 }
 
-fn gemm_w(proj: &TernaryProj, q: &[i128], x: &W, t: usize) -> W {
-    x.lin(|v| linear::gemm::<Fp61>(&proj.codes, q, proj.rows, proj.cols, v, t), |v| linear::gemm::<Fm61>(&proj.codes, q, proj.rows, proj.cols, v, t))
+/// The ternary GEMM on packed codes (the pack's own words, `code = weight + 1`, two bits per lane, as [`Codes::Packed`]).
+fn gemm_w(proj: &PackedTernary, q: &[i128], x: &W, t: usize) -> W {
+    let codes = Codes::Packed(proj.words.clone());
+    x.lin(|v| linear::gemm::<Fp61>(&codes, q, proj.rows, proj.cols, v, t), |v| linear::gemm::<Fm61>(&codes, q, proj.rows, proj.cols, v, t))
 }
 
 fn row_sums_w(x: &W, group: usize) -> W {
@@ -597,7 +588,7 @@ fn seg_sums(x: &W, lens: &[usize]) -> W {
     W { v: f(&x.v), m: f(&x.m) }
 }
 
-fn qscales(p: &TernaryProj) -> Vec<i128> {
+fn qscales(p: &PackedTernary) -> Vec<i128> {
     p.scales.iter().map(|&s| qi(s as f64, 16)).collect()
 }
 
@@ -723,8 +714,7 @@ pub fn run_attn_mixer_traced(p: &mut Party, w: &AttnLayer, x0: &W, cache: &mut K
 
     // ---- gate sigmoid (off the attention's path) ----
     p.stage("attn_gate_sigmoid");
-    let gb = ceil_log2(pl.gate_bound + 1.0);
-    let sig = spline_to(p, &pl.sigmoid, &gate, 37, 37 + gb + 1, FO, 1); // 2^20
+    let sig = spline_to(p, &pl.sigmoid, &gate, 37, 37 + pl.kg + 1, FO, 1); // 2^20
     tr(p, "sig", FO, &sig);
 
     // ---- q / k norms and RoPE ----
@@ -934,12 +924,11 @@ pub fn run_attn_mixer_traced(p: &mut Party, w: &AttnLayer, x0: &W, cache: &mut K
 
 #[cfg(test)]
 mod tests {
-    use super::super::model::{cosine, reference_forward, Dense, Layer0, CONV_K, HD, I, NV, QKV, VAL_DIM};
+    use super::super::model::{cosine, embed_rows_from, reference_forward, Layer0};
     use super::*;
     use crate::net::{Link, Mesh, Stream};
     use dark_nonlin::rns_trunc::{crt_centered, p61_inv_mod_m61};
     use dark_nonlin::turboshake::turboshake128;
-    use dark_pouw::bonsai_ternary_pouw::{f16_to_f32, signed_fwht_f32};
     use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::path::PathBuf;
     use std::sync::{Arc, OnceLock};
@@ -1042,59 +1031,6 @@ mod tests {
         L.get_or_init(|| Arc::new(AttnLayer::load(shard(), 3).expect("layer 3"))).clone()
     }
 
-    /// A linear-attention layer of the full checkpoint as `model.rs`'s [`Layer0`] (same tensors, layer `i`'s prefix).
-    fn gdn_layer(i: usize) -> Layer0 {
-        let sh = shard();
-        let f = |name: &str, n: usize| load_f32(sh, i, name, n).unwrap();
-        let pj = |name: &str, r: usize, c: usize| load_proj(sh, i, name, r, c).unwrap();
-        Layer0 {
-            ln_in: f("input_layernorm.weight", D),
-            ln_post: f("post_attention_layernorm.weight", D),
-            qkv: pj("linear_attn.in_proj_qkv", QKV, D),
-            z: pj("linear_attn.in_proj_z", VAL_DIM, D),
-            a: Dense { w: f("linear_attn.in_proj_a.weight", NV * D), rows: NV, cols: D },
-            b: Dense { w: f("linear_attn.in_proj_b.weight", NV * D), rows: NV, cols: D },
-            conv: f("linear_attn.conv1d.weight", QKV * CONV_K),
-            a_log: f("linear_attn.A_log", NV),
-            dt_bias: f("linear_attn.dt_bias", NV),
-            norm_w: f("linear_attn.norm.weight", HD),
-            out: pj("linear_attn.out_proj", D, VAL_DIM),
-            gate: pj("mlp.gate_proj", I, D),
-            up: pj("mlp.up_proj", I, D),
-            down: pj("mlp.down_proj", D, I),
-        }
-    }
-
-    /// Embedding rows of the full checkpoint (`model::embed_rows` on `model.safetensors`).
-    fn embed(ids: &[u32]) -> Vec<f32> {
-        let sh = shard();
-        let rows: Vec<usize> = ids.iter().map(|&i| i as usize).collect();
-        let e = "language_model.model.embed_tokens.";
-        let words = u32s(&sh.read_rows_raw(&format!("{e}weight"), &rows).unwrap());
-        let scales = u16s(&sh.read_rows_raw(&format!("{e}scales"), &rows).unwrap());
-        let biases = u16s(&sh.read_rows_raw(&format!("{e}biases"), &rows).unwrap());
-        let signs = signs_i8(&f32s(&sh.read_raw(&format!("{e}signs")).unwrap()));
-        let g = D / GROUP;
-        let ones = vec![1i8; D];
-        let mut out = vec![0f32; ids.len() * D];
-        for r in 0..ids.len() {
-            let row = &mut out[r * D..(r + 1) * D];
-            for (wi, &word) in words[r * D / 16..(r + 1) * D / 16].iter().enumerate() {
-                for lane in 0..16 {
-                    let c = 16 * wi + lane;
-                    row[c] = ((word >> (2 * lane)) & 3) as f32 * f16_to_f32(scales[r * g + c / GROUP]) + f16_to_f32(biases[r * g + c / GROUP]);
-                }
-            }
-            signed_fwht_f32(row, &ones, HADAMARD_BLOCK);
-            for (v, &s) in row.iter_mut().zip(&signs) {
-                if s < 0 {
-                    *v = -*v;
-                }
-            }
-        }
-        out
-    }
-
     /// The prompt's token ids (chat template of `model::PROMPT`), `n` of them.
     fn prompt_ids(n: usize) -> Vec<u32> {
         let tok = hfhss_benches::qwen35_bridge::QwenBpeTokenizer::from_file(&model_dir().join("tokenizer.json")).expect("tokenizer.json in the model dir");
@@ -1110,9 +1046,9 @@ mod tests {
         if let Some((_, x)) = c.lock().unwrap().iter().find(|e| e.0 == n) {
             return x.clone();
         }
-        let mut x = embed(&prompt_ids(n));
+        let mut x = embed_rows_from(shard(), &prompt_ids(n)).unwrap();
         for i in 0..3 {
-            x = reference_forward(&gdn_layer(i), &x, n).y;
+            x = reference_forward(&Layer0::load_layer(shard(), i).unwrap(), &x, n).y;
         }
         c.lock().unwrap().push((n, x.clone()));
         x
@@ -1307,7 +1243,7 @@ mod tests {
         let nrm2: Vec<f64> = x.chunks(D).map(|r| r.iter().map(|&v| (v as f64).powi(2)).sum()).collect();
         let (n_lo, n_hi) = (nrm2.iter().cloned().fold(f64::INFINITY, f64::min), nrm2.iter().cloned().fold(0.0, f64::max));
         eprintln!("layer 3 plan: B {:.2} (max|q_norm| {:.3}, max|k_norm| {:.3}), relu window 2^{}, exp window 2^{} with {} squarings (table error {:.2e}), tournament error <= {:.3e}", pl.score_bound, w.q_norm.iter().map(|g| g.abs()).fold(0.0, f32::max), w.k_norm.iter().map(|g| g.abs()).fold(0.0, f32::max), pl.kw, pl.ke, pl.exp_sq, pl.exp_err, pl.max_err);
-        eprintln!("  gate bound {:.2}, |q|^2 bound {:.3e}; Newton steps: in {}, qk {}, 1/S {}", pl.gate_bound, pl.qk_ss_bound, pl.rs_in.newton, pl.rs_qk.newton, pl.rs_s.newton);
+        eprintln!("  public bounds (reported): |gate| {:.2}, |q_h|^2 {:.3e}; sigmoid window 2^{}; Newton steps: in {}, qk {}, 1/S {}", pl.gate_bound, pl.qk_ss_bound, pl.kg, pl.rs_in.newton, pl.rs_qk.newton, pl.rs_s.newton);
         eprintln!("  mean q_norm {:.3}, mean k_norm {:.3}, mean ln_in {:.3}", w.q_norm.iter().sum::<f32>() / AHD as f32, w.k_norm.iter().sum::<f32>() / AHD as f32, w.ln_in.iter().sum::<f32>() / D as f32);
         let xn: Vec<f32> = rf.xn.iter().map(|&v| v as f32).collect();
         let qg = w.q.apply_rotated(&xn, t);
@@ -1341,12 +1277,14 @@ mod tests {
         eprintln!("  |v| max {:.3}, |o| max {:.3}, |gated| max {:.3}, |attn| max {:.3}, |h1| max {:.3}", amax(&rf.v), amax(&rf.o), amax(&rf.gated), amax(&rf.attn), amax(&rf.h1));
         // Public bounds hold.
         assert!(amax(&rf.s) <= pl.score_bound, "a score beyond B");
-        assert!(amax(&rf.gate) <= pl.gate_bound, "a gate beyond its bound");
+        assert!(amax(&rf.gate) <= pl.gate_bound, "a gate beyond its public bound");
         assert!(qss.iter().all(|&v| v <= pl.qk_ss_bound));
-        // Calibrated windows hold with their margins.
-        let cal = InNormCalib::default();
-        assert!(n_lo >= cal.lo && n_hi <= cal.hi, "|x0|^2 in [{n_lo}, {n_hi}] outside the calibration [{}, {}]", cal.lo, cal.hi);
-        assert!(qss.iter().all(|&v| v >= (2f64).powi(-8)), "a q/k head norm below the qk site's Newton range");
+        // The calibration the plan was built from covers the measured values (its margins come on top).
+        let cal = pl.cal;
+        let (q_lo, q_hi) = (qss.iter().cloned().fold(f64::INFINITY, f64::min), qss.iter().cloned().fold(0.0, f64::max));
+        assert!(n_lo >= cal.x_ss.0 && n_hi <= cal.x_ss.1, "|x0|^2 in [{n_lo}, {n_hi}] outside the calibration {:?}", cal.x_ss);
+        assert!(q_lo >= cal.qk_ss.0 && q_hi <= cal.qk_ss.1, "|q_h|^2 in [{q_lo}, {q_hi}] outside the calibration {:?}", cal.qk_ss);
+        assert!(amax(&rf.gate) <= cal.gate, "|gate| {} beyond the calibration {}", amax(&rf.gate), cal.gate);
         assert!(qmax < 256.0 && amax(&rf.xn) < 64.0 && amax(&rf.attn) < 128.0 && amax(&rf.v) < 256.0, "a declared truncation bound fails");
         assert!(x.iter().all(|v| v.abs() < 128.0));
     }
