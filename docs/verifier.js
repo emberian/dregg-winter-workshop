@@ -279,6 +279,118 @@
     return new Ts(DS.LEAF).absorb(new Uint8Array([which, t, sub])).absorbU32(b0).absorbU32(b1).absorb(data).digest();
   }
 
+  // ---------------------------------------------------------------- PTQ1_0-native weight binding & admissibility
+  const PTQ1_TILE = 128;
+  const PTQ1_BLOCK_BYTES = 28;
+  const RANK_SLACK = 1;
+  const KRON_MIN_RANK = 12;
+
+  function ptq1Trit(blk, off, e) {
+    let b, n;
+    if (e < 80) { b = blk[off + (e & 15)]; n = e >> 4; }
+    else if (e < 120) { b = blk[off + 16 + ((e - 80) & 7)]; n = (e - 80) >> 3; }
+    else { b = blk[off + 24 + ((e - 120) & 1)]; n = (e - 120) >> 1; }
+    const pw = [1, 3, 9, 27, 81][n];
+    const q = (b * pw) & 255;
+    return ((q * 3) >> 8) - 1;
+  }
+
+  function ptq1BlockLeafHash(bl, bj, blocks, q) {
+    if (blocks.length !== PTQ1_TILE * PTQ1_BLOCK_BYTES || q.length !== PTQ1_TILE) throw new Error("bad PTQ1_0 block size");
+    const qb = new Uint8Array(PTQ1_TILE);
+    for (let c = 0; c < PTQ1_TILE; c++) qb[c] = q[c] & 0xff;
+    return new Ts(DS.LEAF).absorb(new Uint8Array([0x50])).absorbU32(bl).absorbU32(bj).absorb(blocks).absorb(qb).digest();
+  }
+
+  function decodePtq1BlockModP(blocks, q, p) {
+    const out = new Uint8Array(PTQ1_TILE * PTQ1_TILE);
+    for (let col = 0; col < PTQ1_TILE; col++) {
+      const bo = col * PTQ1_BLOCK_BYTES;
+      const sc = q[col] > 127 ? q[col] - 256 : q[col];
+      for (let row = 0; row < PTQ1_TILE; row++) {
+        const v = ptq1Trit(blocks, bo, row) * sc;
+        out[row * PTQ1_TILE + col] = ((v % p) + p) % p;
+      }
+    }
+    return out;
+  }
+
+  function invModP(a, p) {
+    let r = 1, b = a % p, e = p - 2;
+    while (e > 0) {
+      if (e & 1) r = (r * b) % p;
+      b = (b * b) % p;
+      e >>= 1;
+    }
+    return r;
+  }
+
+  function rankModP(m, r, p) {
+    const a = new Int32Array(r * r);
+    for (let i = 0; i < r * r; i++) a[i] = m[i] % p;
+    let rank = 0;
+    for (let col = 0; col < r; col++) {
+      let piv = -1;
+      for (let row = rank; row < r; row++) if (a[row * r + col] !== 0) { piv = row; break; }
+      if (piv < 0) continue;
+      if (piv !== rank) {
+        for (let k = 0; k < r; k++) {
+          const tmp = a[piv * r + k]; a[piv * r + k] = a[rank * r + k]; a[rank * r + k] = tmp;
+        }
+      }
+      const inv = invModP(a[rank * r + col], p);
+      for (let row = 0; row < r; row++) {
+        const v = a[row * r + col];
+        if (row === rank || v === 0) continue;
+        const c = (v * inv) % p;
+        for (let k = col; k < r; k++) a[row * r + k] = (a[row * r + k] + (p - c) * a[rank * r + k]) % p;
+      }
+      rank++;
+    }
+    return rank;
+  }
+
+  function blockAdmissible(block, r, p) {
+    if (r < 16 || r % 4 !== 0 || block.length !== r * r) return { ok: false, reason: "bad block dims" };
+    const full = rankModP(block, r, p);
+    if (full < r - RANK_SLACK) return { ok: false, reason: `full rank ${full} < ${r - RANK_SLACK}`, full };
+    const sub = r >> 2;
+    const offMin = (3 * sub) >> 2;
+    const sb = new Uint8Array(sub * sub);
+    let minOff = sub;
+    for (let a = 0; a < 4; a++) for (let b = 0; b < 4; b++) {
+      if (a === b) continue;
+      for (let row = 0; row < sub; row++) sb.set(block.subarray((a * sub + row) * r + b * sub, (a * sub + row) * r + b * sub + sub), row * sub);
+      const rk = rankModP(sb, sub, p);
+      if (rk < minOff) minOff = rk;
+      if (rk < offMin) return { ok: false, reason: `off-diag (${a},${b}) rank ${rk} < ${offMin}`, full, minOff };
+    }
+    const kmat = new Uint8Array(256);
+    for (let a = 0; a < 4; a++) for (let b = 0; b < 4; b++) {
+      const row = 4 * a + b;
+      for (let c = 0; c < 4; c++) for (let d = 0; d < 4; d++) kmat[row * 16 + 4 * c + d] = block[(a * sub + c) * r + (b * sub + d)];
+    }
+    const kron = rankModP(kmat, 16, p);
+    if (kron < KRON_MIN_RANK) return { ok: false, reason: `Kronecker rank ${kron} < ${KRON_MIN_RANK}`, full, minOff, kron };
+    return { ok: true, full, minOff, kron };
+  }
+
+  function verifyRegisteredPtq1(pf, d, p, reg, opening) {
+    if (d.r !== PTQ1_TILE || d.k !== reg.k || d.n !== reg.n) return { ok: false, detail: "registered dims mismatch" };
+    if (!opening || opening.blocks.length !== PTQ1_TILE * PTQ1_BLOCK_BYTES || opening.q.length !== PTQ1_TILE) return { ok: false, detail: "bad PTQ1_0 opening" };
+    const leaf = ptq1BlockLeafHash(pf.l, pf.j, opening.blocks, opening.q);
+    const { root: got, idxLeft } = merkleRoot(leaf, pf.l * (reg.n / PTQ1_TILE) + pf.j, opening.path);
+    if (idxLeft !== 0 || !bytesEq(got, reg.root)) return { ok: false, detail: "PTQ1_0 weight Merkle root mismatch" };
+    const block = decodePtq1BlockModP(opening.blocks, opening.q, p);
+    for (let row = 0; row < PTQ1_TILE; row++) {
+      const off = row * PTQ1_TILE + pf.sv * SUB_R;
+      for (let v = 0; v < SUB_R; v++) if (block[off + v] !== pf.b_strip[row * SUB_R + v]) return { ok: false, detail: `decoded PTQ1_0 strip byte (${row},${v}) != pf.b_strip` };
+    }
+    const adm = blockAdmissible(block, PTQ1_TILE, p);
+    if (!adm.ok) return { ok: false, detail: `block inadmissible: ${adm.reason}` };
+    return { ok: true, detail: `PTQ1_0 block (${pf.l},${pf.j}) verified: full=${adm.full}/128, min_off32=${adm.minOff}/32, kron16=${adm.kron}/16` };
+  }
+
   // ---------------------------------------------------------------- strict deterministic CBOR (cbor.rs)
   function cborDecode(src) {
     let pos = 0;
@@ -825,6 +937,12 @@
       return { ok: diff === 0, detail: diff === 0 ? `256/256 entries exact; E_R, F_L ∈ GL_${r}(F_${p}) after ${noiseStats.attempts.join(" / ")} draw(s)` : `${diff}/256 entries differ from A'_strip · B'_strip mod ${p}` };
     })) return Object.assign(finish(false, `REJECTED: sub-tile ≠ A'_strip · B'_strip mod ${p} (${diff}/256 entries wrong)`), { diff });
 
+    if (pub.registered_ptq1 && pub.ptq1_opening) {
+      if (!step("PTQ1_0 weight binding & admissibility (full rank >= 127, off-diag 32x32 >= 24, Kronecker >= 12)", () => {
+        return verifyRegisteredPtq1(pf, d, p, pub.registered_ptq1, pub.ptq1_opening);
+      })) return finish(false, "REJECTED: PTQ1_0 weight binding or admissibility failed");
+    }
+
     if (pub.y5) {
       let sres;
       if (!step("Settlement range checks: |B_c|, |Y5| ≤ (Q5−1)/2, |Z| ≤ z_max, bound < p61·M61/2", () => {
@@ -968,6 +1086,7 @@
     Ts, FieldStream, keccakP12, hex, unhex, decodeProof, cborDecode, verifyAll, settleQ5Lift, selfTest, loadVector,
     operandDigest, operandWidth,
     ticketMidstate, ticketFrom, bareSubtile, noisedSubtile, stripLeafHash, merkleRoot,
+    ptq1Trit, ptq1BlockLeafHash, decodePtq1BlockModP, rankModP, blockAdmissible, verifyRegisteredPtq1,
     PRIMES5, Q5, H5, P61, M61, SUB_R,
     perms: () => permCount,
   };
