@@ -8,7 +8,7 @@
 use crate::ext5::Ext5;
 use crate::field::{Field, FromXof};
 use crate::fp::{Fp, P};
-use crate::keccak::{DOMAIN_TRANSCRIPT, Digest, Sponge, keccak_p12_batch};
+use crate::keccak::{DOMAIN_TRANSCRIPT, Digest, Digest32, Sponge, keccak_p12_batch};
 use crate::par;
 
 #[derive(Clone)]
@@ -57,6 +57,19 @@ impl Transcript {
 
     pub fn absorb_digest(&mut self, label: &[u8], digest: &Digest) {
         self.absorb(label, digest);
+    }
+
+    pub fn absorb_digest32(&mut self, label: &[u8], digest: &Digest32) {
+        self.absorb(label, digest);
+    }
+
+    /// Squeeze 32 uniform challenge bytes (e.g. a per-round Merkle tree salt).
+    pub fn challenge_bytes32(&mut self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        for i in 0..4 {
+            out[8 * i..8 * i + 8].copy_from_slice(&self.next_u64().to_le_bytes());
+        }
+        out
     }
 
     fn refill(&mut self) {

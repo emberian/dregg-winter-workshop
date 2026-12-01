@@ -195,8 +195,8 @@ fn lean_pair_lines_match_the_calculator() {
 #[test]
 #[cfg_attr(debug_assertions, ignore = "slow unoptimised; run with --release")]
 fn lean_optimized_lines_match_the_calculator() {
-    assert_eq!(compare_lines(|plan| plan == "optimized"), 17);
-    assert_eq!(pinned_sizes("optimized"), (11..=27).collect::<Vec<_>>());
+    assert_eq!(compare_lines(|plan| plan == "optimized"), 20);
+    assert_eq!(pinned_sizes("optimized"), (11..=30).collect::<Vec<_>>());
 }
 
 /// Prints candidate lines for the Lean table (`--ignored --nocapture`); Lean accepts a line only

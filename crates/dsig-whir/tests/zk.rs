@@ -129,7 +129,8 @@ fn control_without_zero_knowledge_is_distinguishable() {
     assert!(chi_square_two_sample(&oa, &od) > 1000.0);
     let mut coeffs = dense;
     mobius(&mut coeffs);
-    let mut plain: Vec<u64> = encode(&coeffs, N + 1).iter().map(|v| v.value()).collect();
+    let log_domain = WhirParams::new(N, false).unwrap().schedule.rounds[0].log_domain;
+    let mut plain: Vec<u64> = encode(&coeffs, log_domain).iter().map(|v| v.value()).collect();
     plain.sort_unstable();
     assert!(proofs.iter().flat_map(|p| &p.rounds[0].opening.base).all(|v| plain.binary_search(&v.value()).is_ok()));
 }

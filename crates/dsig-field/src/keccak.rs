@@ -8,7 +8,7 @@
 pub mod bitsliced;
 pub mod simd;
 
-pub use simd::{KeccakBackend, hash_nodes_batch, keccak_p12_batch};
+pub use simd::{KeccakBackend, hash_nodes_batch, hash_salted_nodes_batch, keccak_p12_batch};
 
 /// Lanes of the state, `A[x + 5y]`.
 pub type State = [u64; 25];
@@ -240,6 +240,10 @@ pub const fn permutations(len: usize) -> usize {
 pub const DIGEST_BYTES: usize = 50;
 pub type Digest = [u8; DIGEST_BYTES];
 
+/// The 256-bit tree-salted, index-tweaked commitment digest (WHIR salted Merkle trees).
+pub const DIGEST32_BYTES: usize = 32;
+pub type Digest32 = [u8; DIGEST32_BYTES];
+
 /// Every TurboSHAKE domain byte used in the workspace. Each purpose owns exactly one byte
 /// (RFC 9861 allows `0x01..=0x7F`); a new purpose adds a constant here and to [`DOMAINS`].
 pub const DOMAIN_LEAF: u8 = 0x1A;
@@ -257,8 +261,12 @@ pub const DOMAIN_MPC_STREAM: u8 = 0x20;
 pub const DOMAIN_DESCRIPTOR_DCBOR_PIN: u8 = 0x21;
 /// The digest of a binary gate table that a transcript binds (`dsig-spine::circuit`).
 pub const DOMAIN_GATE_TABLE: u8 = 0x22;
+/// Tree-salted, index-tweaked 32-byte Merkle leaf (`TurboSHAKE256(tree_salt || leaf_idx || data)`).
+pub const DOMAIN_SALTED_LEAF: u8 = 0x23;
+/// Tree-salted, index-tweaked 32-byte Merkle internal node (`TurboSHAKE256(tree_salt || node_idx || L || R)`).
+pub const DOMAIN_SALTED_NODE: u8 = 0x24;
 /// The registry, for the distinctness test.
-pub const DOMAINS: [u8; 9] = [
+pub const DOMAINS: [u8; 11] = [
     DOMAIN_LEAF,
     DOMAIN_NODE,
     DOMAIN_TRANSCRIPT,
@@ -268,6 +276,8 @@ pub const DOMAINS: [u8; 9] = [
     DOMAIN_MPC_STREAM,
     DOMAIN_DESCRIPTOR_DCBOR_PIN,
     DOMAIN_GATE_TABLE,
+    DOMAIN_SALTED_LEAF,
+    DOMAIN_SALTED_NODE,
 ];
 
 /// A Merkle leaf: `TurboSHAKE256(data, DOMAIN_LEAF, 50)`.
@@ -291,6 +301,32 @@ pub fn hash_node(left: &Digest, right: &Digest) -> Digest {
     }
     keccak_p(&mut state, 12);
     squeeze_digest(&state)
+}
+
+/// A tree-salted, index-tweaked 32-byte internal Merkle node:
+/// `TurboSHAKE256(tree_salt || node_idx_le || left || right, DOMAIN_SALTED_NODE, 32)`.
+/// Input is `32 + 8 + 32 + 32 = 104` bytes (< 136-byte rate), costing one 12-round permutation.
+#[inline]
+pub fn hash_salted_node(tree_salt: &[u8; 32], node_idx: u64, left: &Digest32, right: &Digest32) -> Digest32 {
+    let mut s = [0u64; 25];
+    for i in 0..4 {
+        s[i] = u64::from_le_bytes(tree_salt[8 * i..8 * i + 8].try_into().unwrap());
+    }
+    s[4] = node_idx;
+    for i in 0..4 {
+        s[5 + i] = u64::from_le_bytes(left[8 * i..8 * i + 8].try_into().unwrap());
+    }
+    for i in 0..4 {
+        s[9 + i] = u64::from_le_bytes(right[8 * i..8 * i + 8].try_into().unwrap());
+    }
+    s[13] = DOMAIN_SALTED_NODE as u64;
+    s[16] = 0x8000_0000_0000_0000;
+    keccak_p(&mut s, 12);
+    let mut out = [0u8; DIGEST32_BYTES];
+    for i in 0..4 {
+        out[8 * i..8 * i + 8].copy_from_slice(&s[i].to_le_bytes());
+    }
+    out
 }
 
 fn squeeze_digest(state: &State) -> Digest {

@@ -103,7 +103,7 @@ def Dsig.ConcreteSecurity.Whir.setNames (l : List (String × Schedule)) : List S
 /--
 info: WHIR, unique decoding: every round-by-round term
   theorem: Dsig.ConcreteSecurity.Whir.shippedUD_terms_le
-  parameter sets (12): shipped n=7 zk=0, shipped n=8 zk=0, shipped n=9 zk=0, shipped n=10 zk=0, shipped n=11 zk=0, shipped n=12 zk=0, shipped n=13 zk=0, shipped n=28 zk=1, shipped n=29 zk=0, shipped n=29 zk=1, shipped n=30 zk=0, shipped n=30 zk=1
+  parameter sets (7): shipped n=7 zk=0, shipped n=8 zk=0, shipped n=9 zk=0, shipped n=10 zk=0, shipped n=11 zk=0, shipped n=30 zk=0, shipped n=30 zk=1
   for all: (p : String × Schedule)
   given: p ∈ shippedUD
   proved: (∀ (t : Frac), t ∈ terms p.snd → t ≤ budget (kBound p.snd)) ∧ budget (kBound p.snd) ≤ Frac.twoNeg 264
@@ -138,12 +138,12 @@ WHIR, unique decoding: 2^64 classical queries
   given: ProofOfWork_RbrTerms_AsAnalysed U
   given: RomEnvelope_AsStated U
   given: p ∈ shippedUD
-  proved: U.rom p.snd logQueryBudget ≤ Frac.twoNeg 200
+  proved: U.rom p.snd logQueryBudget ≤ Frac.twoNeg 125
   named hypotheses: Dsig.ConcreteSecurity.Whir.BCIKS20_Thm1_4_UniqueDecoding, Dsig.ConcreteSecurity.Whir.ACFY24_Thm5_2_RbrTerms, Dsig.ConcreteSecurity.Whir.ProofOfWork_RbrTerms_AsAnalysed, Dsig.ConcreteSecurity.Whir.RomEnvelope_AsStated
   axioms: Quot.sound, propext
 WHIR, Johnson linear-n (preprint): every round-by-round term
   theorem: Dsig.ConcreteSecurity.Whir.shippedJL_terms_le
-  parameter sets (68): shipped n=8 zk=1, shipped n=9 zk=1, shipped n=10 zk=1, shipped n=11 zk=1, shipped n=12 zk=1, shipped n=13 zk=1, shipped n=14 zk=0, shipped n=14 zk=1, shipped n=15 zk=0, shipped n=15 zk=1, shipped n=16 zk=0, shipped n=16 zk=1, shipped n=17 zk=0, shipped n=17 zk=1, shipped n=18 zk=0, shipped n=18 zk=1, shipped n=19 zk=0, shipped n=19 zk=1, shipped n=20 zk=0, shipped n=20 zk=1, shipped n=21 zk=0, shipped n=21 zk=1, shipped n=22 zk=0, shipped n=22 zk=1, shipped n=23 zk=0, shipped n=23 zk=1, shipped n=24 zk=0, shipped n=24 zk=1, shipped n=25 zk=0, shipped n=25 zk=1, shipped n=26 zk=0, shipped n=26 zk=1, shipped n=27 zk=0, shipped n=27 zk=1, shipped n=28 zk=0, regime n=8 zk=1, regime n=9 zk=1, regime n=10 zk=1, regime n=11 zk=1, regime n=12 zk=1, regime n=13 zk=1, regime n=14 zk=1, regime n=15 zk=1, regime n=16 zk=1, regime n=17 zk=1, regime n=18 zk=1, regime n=19 zk=1, regime n=20 zk=1, regime n=21 zk=1, regime n=22 zk=1, regime n=23 zk=1, optimized n=11 zk=1, optimized n=12 zk=1, optimized n=13 zk=1, optimized n=14 zk=1, optimized n=15 zk=1, optimized n=16 zk=1, optimized n=17 zk=1, optimized n=18 zk=1, optimized n=19 zk=1, optimized n=20 zk=1, optimized n=21 zk=1, optimized n=22 zk=1, optimized n=23 zk=1, optimized n=24 zk=1, optimized n=25 zk=1, optimized n=26 zk=1, optimized n=27 zk=1
+  parameter sets (76): shipped n=8 zk=1, shipped n=9 zk=1, shipped n=10 zk=1, shipped n=11 zk=1, shipped n=12 zk=0, shipped n=12 zk=1, shipped n=13 zk=0, shipped n=13 zk=1, shipped n=14 zk=0, shipped n=14 zk=1, shipped n=15 zk=0, shipped n=15 zk=1, shipped n=16 zk=0, shipped n=16 zk=1, shipped n=17 zk=0, shipped n=17 zk=1, shipped n=18 zk=0, shipped n=18 zk=1, shipped n=19 zk=0, shipped n=19 zk=1, shipped n=20 zk=0, shipped n=20 zk=1, shipped n=21 zk=0, shipped n=21 zk=1, shipped n=22 zk=0, shipped n=22 zk=1, shipped n=23 zk=0, shipped n=23 zk=1, shipped n=24 zk=0, shipped n=24 zk=1, shipped n=25 zk=0, shipped n=25 zk=1, shipped n=26 zk=0, shipped n=26 zk=1, shipped n=27 zk=0, shipped n=27 zk=1, shipped n=28 zk=0, shipped n=28 zk=1, shipped n=29 zk=0, shipped n=29 zk=1, regime n=8 zk=1, regime n=9 zk=1, regime n=10 zk=1, regime n=11 zk=1, regime n=12 zk=1, regime n=13 zk=1, regime n=14 zk=1, regime n=15 zk=1, regime n=16 zk=1, regime n=17 zk=1, regime n=18 zk=1, regime n=19 zk=1, regime n=20 zk=1, regime n=21 zk=1, regime n=22 zk=1, regime n=23 zk=1, optimized n=11 zk=1, optimized n=12 zk=1, optimized n=13 zk=1, optimized n=14 zk=1, optimized n=15 zk=1, optimized n=16 zk=1, optimized n=17 zk=1, optimized n=18 zk=1, optimized n=19 zk=1, optimized n=20 zk=1, optimized n=21 zk=1, optimized n=22 zk=1, optimized n=23 zk=1, optimized n=24 zk=1, optimized n=25 zk=1, optimized n=26 zk=1, optimized n=27 zk=1, optimized n=28 zk=1, optimized n=29 zk=1, optimized n=30 zk=1
   for all: (p : String × Schedule)
   given: p ∈ shippedJL
   proved: (∀ (t : Frac), t ∈ terms p.snd → t ≤ budget (kBound p.snd)) ∧ budget (kBound p.snd) ≤ Frac.twoNeg 264
@@ -178,7 +178,7 @@ WHIR, Johnson linear-n (preprint): 2^64 classical queries
   given: ProofOfWork_RbrTerms_AsAnalysed U
   given: RomEnvelope_AsStated U
   given: p ∈ shippedJL
-  proved: U.rom p.snd logQueryBudget ≤ Frac.twoNeg 200
+  proved: U.rom p.snd logQueryBudget ≤ Frac.twoNeg 125
   named hypotheses: Dsig.ConcreteSecurity.Whir.DKT26_Thm5_12_JohnsonLinear_Preprint, Dsig.ConcreteSecurity.Whir.ACFY24_Thm5_2_RbrTerms, Dsig.ConcreteSecurity.Whir.ProofOfWork_RbrTerms_AsAnalysed, Dsig.ConcreteSecurity.Whir.RomEnvelope_AsStated
   axioms: Quot.sound, propext
 WHIR pairs: every pair passes the check
@@ -267,12 +267,12 @@ WHIR negative check: pairs, one query fewer
   axioms: none
 WHIR negative check: pairs, eta one lower in a round of G
   theorem: Dsig.ConcreteSecurity.Whir.shippedPairsJL_smaller_eta_fails
-  proved: (List.filter (fun x => x.numVars != 12) shippedPairsJL).all pairEtaTight = true
+  proved: shippedPairsJL.all pairEtaTight = true
   named hypotheses: none
   axioms: none
-WHIR pairs: the one round of G with eta slack
-  theorem: Dsig.ConcreteSecurity.Whir.shippedPairsJL_n12_eta_slack
-  proved: ((List.filter (fun x => x.numVars == 12) shippedPairsJL).all fun p => !pairTermsOk (p.smallerEta 1) && pairTermsOk (p.smallerEta 2)) = true
+WHIR: 256-bit salted Merkle QROM second-preimage bound
+  theorem: Dsig.ConcreteSecurity.Whir.saltedMerklePreimage_le_128
+  proved: saltedMerklePreimageBound logQueryBudget ≤ Frac.twoNeg targetBits
   named hypotheses: none
   axioms: none
 WHIR negative check: 129-bit target
@@ -330,7 +330,7 @@ open Dsig.ConcreteSecurity Dsig.ConcreteSecurity.Whir in
   "WHIR: the one round with eta slack" shippedJLRegime_n23_eta_slack
   "WHIR negative check: pairs, one query fewer" shippedPairs_one_fewer_query_fails
   "WHIR negative check: pairs, eta one lower in a round of G" shippedPairsJL_smaller_eta_fails
-  "WHIR pairs: the one round of G with eta slack" shippedPairsJL_n12_eta_slack
+  "WHIR: 256-bit salted Merkle QROM second-preimage bound" saltedMerklePreimage_le_128
   "WHIR negative check: 129-bit target" shipped_envelope_fails_at_129_bits
   "WHIR negative check: pairs, 129-bit target" shippedPairs_envelope_fails_at_129_bits
   "WHIR negative check: Johnson-linear schedules under the unique-decoding analysis" shippedJL_fails_as_uniqueDecoding

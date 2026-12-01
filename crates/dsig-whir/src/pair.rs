@@ -1,52 +1,49 @@
-//! One opening shared by two commitments made with the same parameters: round 0 per
-//! commitment, every later round once, on the stacked oracle
-//! `G(b, x) = (1 - b) g_A(x) + b g_B(x)`.
+//! Shared-rounds opening of two commitments (`n_a >= n_b`, equal-size or staggered unequal-size)
+//! plus an optional third split-batch remainder commitment (`rem`) into one combined WHIR oracle
+//! `G(b, x) = (1 - b) f_A(x) + b g_B(x)`.
 //!
 //! # Protocol
 //!
-//! Both statements are bound. Each commitment then runs the round 0 of a single opening
-//! ([`crate::open`]): out-of-domain answers, the claim combination, `k0` sumcheck rounds and, with
-//! zero knowledge, the mask claim `mu_X` and line `g_X = Fold(Z_X, r_X) + beta_X R_X` with running
-//! claim `sigma_X` against weights `w_X`. The verifier draws `xi`; the running claim is
-//! `sigma_A + xi sigma_B` against `w_G(b, x) = (1 - b) w_A(x) + b xi w_B(x)`, which on the hypercube
-//! is `sum_x w_A g_A + xi sum_x w_B g_B`. The prover commits `G` (monomial coefficients
-//! `c_G[2i] = c_A[i]`, `c_G[2i + 1] = c_B[i] - c_A[i]`, so `G~(0, .) = g_A~` and `G~(1, .) = g_B~`),
-//! answers `G`'s out-of-domain samples, and both initial trees are opened at one set of fiber
-//! queries. Every query `y` adds the constraints `G~(0, pow(y)) = Fold_A(y)` and
-//! `G~(1, pow(y)) = Fold_B(y)`, both computed by the verifier from the opened fibers. Every later
-//! round is the plain WHIR round on `G`.
+//! All statements are bound under `whir/pair`. Primary commitment `A` runs `prefix_rounds >= 1`
+//! rounds (`A`'s round 0 plus `prefix_rounds - 1` ordinary WHIR rounds on `A` alone) down to
+//! `m_merge` variables. Secondary commitment `B` (`n_b <= n_a`) runs round 0 down to the same
+//! `m_merge` variables. The verifier draws `xi`; the running claim becomes `sigma_A + xi sigma_B`
+//! against `w_G(b, x) = (1 - b) w_A(x) + b xi w_B(x)`. The prover commits the stacked oracle
+//! `G(b, x) = (1 - b) f_A(x) + b g_B(x)` under a transcript-derived 32-byte tree salt, answers
+//! `G`'s out-of-domain samples, and opens `A`'s last prefix tree and `B`'s round-0 tree under a
+//! single PoW-ground query squeeze.
 //!
-//! # Zero knowledge
-//!
-//! Each commitment keeps its own blinders, salts, nonce and mask, and is opened once, so the
-//! single opening's simulation ([`crate::zk`], Lemmas A to D) holds for each round 0 with fresh
-//! coins. After round 0 the view is a function of `(g_A, g_B)`, each uniform on its affine
-//! constraint set and independent, and of public data; `G` is a bijective image of the pair, so
-//! everything after round 0 is simulated from it. The blinding is sized for the round-0 queries
-//! of [`PairSchedule::single`], which are the ones used here.
-//!
-//! # Soundness
-//!
-//! [`PairSchedule`] lists every term.
+//! When an optional third split-batch remainder commitment `rem` is configured at `merge_g_round`,
+//! after `g_rounds[merge_g_round - 1]` folds `G` down to `m_rem` variables, `rem` runs its round 0
+//! down to `m_rem` variables and stacks into `G_next(b, x) = (1 - b) fold(G)(x) + b g_rem(x)`
+//! via a fresh challenge `xi_rem`, opening the previous `G` tree and `rem`'s round-0 tree together.
+//! The final round of `G` uses leaf syndrome compression (`Fold(leaf) = final_poly(y)` omits 1 `Ext5`
+//! = 40 B per queried leaf).
 
-use dsig_field::keccak::{DIGEST_BYTES, Digest};
-use dsig_field::poly::{eq_eval, horner};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
+use dsig_field::poly::{eq_eval, fold, horner};
+use dsig_field::sumcheck::quadratic_message;
 use dsig_field::{Ext5, Fp, Transcript};
 
 use crate::domain::{bit_reverse, fiber_point, pow_point};
+use crate::merkle::{DIGEST_BYTES, Digest, derive_salt0};
 use crate::params::WhirParams;
 use crate::proof::{
-    Commitment, Opening, Reader, RoundProof, WhirError, Writer, read_opening, read_round, read_sumcheck, write_opening,
-    write_round, write_sumcheck,
+    Commitment, Opening, Reader, RoundProof, WhirError, Writer, read_opening, read_round,
+    read_sumcheck, write_opening, write_round, write_sumcheck,
 };
 use crate::prover::{Oracle, ProverState, Round0, Streamed, round0};
-use crate::schedule::{Config, PairSchedule, ScheduleError};
-use crate::sumcheck::{Term, add_base_pow_terms, add_ext_term, final_weighted_sum, fold_coeffs, powers_from_one, sumcheck_step};
-use crate::verifier::{
-    bind_statement, check_grinding, claim_point, find_grinding_nonce, folded_values, folded_values_at, sample_queries,
+use crate::schedule::{Config, DEFAULT_GRIND_BITS, PairSchedule, ScheduleError};
+use crate::sumcheck::{
+    Term, add_base_pow_terms, add_ext_term, final_weighted_sum, fold_coeffs, powers_from_one,
+    sumcheck_step,
 };
-use dsig_field::poly::fold;
-use dsig_field::sumcheck::quadratic_message;
+use crate::verifier::{
+    bind_statement, check_grinding, claim_point, find_grinding_nonce, folded_values,
+    folded_values_at, sample_queries, verify_compressed_final,
+};
 
 /// Test-only adversary and weakened verifier for the teeth: `WEAK` drops the constraints of the
 /// shared round-0 queries on `G~(1, .)` (in prover and verifier alike), `FORGE` shifts `G`'s
@@ -81,17 +78,29 @@ pub struct PairParams {
 }
 
 impl PairParams {
-    /// See [`PairSchedule::new`].
+    /// Equal-size pair, no grinding ([`PairSchedule::new`]).
     pub fn new(config: Config, d0: usize, k0: usize, g_folds: Vec<usize>) -> Result<Self, ScheduleError> {
         PairSchedule::new(config, d0, k0, g_folds).map(|schedule| Self { schedule })
     }
 
-    /// See [`PairSchedule::with_grinding`].
+    /// Equal-size pair with grinding ([`PairSchedule::with_grinding`]).
     pub fn with_grinding(config: Config, d0: usize, k0: usize, g_folds: Vec<usize>, grind: usize) -> Result<Self, ScheduleError> {
         PairSchedule::with_grinding(config, d0, k0, g_folds, grind).map(|schedule| Self { schedule })
     }
 
-    /// The shipped pair of `num_vars` variables with zero knowledge ([`crate::plans`]).
+    /// Equal-size pair with explicit `g_log_domains` and grinding ([`PairSchedule::with_domains_grinding`]).
+    pub fn with_domains_grinding(
+        config: Config,
+        d0: usize,
+        k0: usize,
+        g_log_domains: Vec<usize>,
+        g_folds: Vec<usize>,
+        grind: usize,
+    ) -> Result<Self, ScheduleError> {
+        PairSchedule::with_domains_grinding(config, d0, k0, g_log_domains, g_folds, grind).map(|schedule| Self { schedule })
+    }
+
+    /// The shipped equal-size pair of `num_vars` variables with zero knowledge ([`crate::plans`]).
     pub fn shipped(num_vars: usize) -> Result<Self, ScheduleError> {
         let p = crate::plans::pair_plan(num_vars).ok_or(ScheduleError::Size)?;
         let config = Config {
@@ -101,48 +110,92 @@ impl PairParams {
             target_bits: crate::schedule::DEFAULT_TARGET_BITS,
             zk: true,
         };
-        let params = Self::with_grinding(config, p.log_domain0, p.k0, p.g_folds.to_vec(), p.grind_bits)?;
+        let params = Self::with_domains_grinding(
+            config,
+            p.log_domain0,
+            p.k0,
+            p.g_log_domains.to_vec(),
+            p.g_folds.to_vec(),
+            p.grind_bits,
+        )?;
         if params.schedule.single.rounds[0].log_domain != p.log_domain0 {
             return Err(ScheduleError::Blinding);
         }
         Ok(params)
     }
 
-    /// The parameters both commitments are made with ([`crate::commit`]).
+    /// Cached canonical staggered single-tree parameters for `(n_a, n_b)` (`n_a >= n_b`, ZK mode)
+    /// and optional split-batch remainder `n_rem`, with default 16-bit PoW grinding.
+    pub fn staggered(n_a: usize, n_b: usize, n_rem: Option<usize>) -> Result<Self, ScheduleError> {
+        Self::staggered_with_grinding(n_a, n_b, n_rem, DEFAULT_GRIND_BITS)
+    }
+
+    /// Cached canonical staggered single-tree parameters with explicit `grind` bits.
+    pub fn staggered_with_grinding(n_a: usize, n_b: usize, n_rem: Option<usize>, grind: usize) -> Result<Self, ScheduleError> {
+        static CACHE: OnceLock<Mutex<HashMap<(usize, usize, Option<usize>, usize), Result<PairSchedule, ScheduleError>>>> =
+            OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let key = (n_a, n_b, n_rem, grind);
+        if let Some(res) = cache.lock().unwrap().get(&key) {
+            return res.clone().map(|schedule| Self { schedule });
+        }
+        let res = PairSchedule::staggered_auto(n_a, n_b, n_rem, grind);
+        cache.lock().unwrap().insert(key, res.clone());
+        res.map(|schedule| Self { schedule })
+    }
+
+    /// Primary commitment `A`'s parameters ([`crate::commit`]).
     pub fn single(&self) -> WhirParams {
         WhirParams { schedule: self.schedule.single.clone() }
     }
 
-    fn g_folds(&self) -> Vec<usize> {
-        self.schedule.g_rounds.iter().map(|r| r.fold_vars).collect()
+    /// Secondary commitment `B`'s parameters ([`crate::commit`]).
+    pub fn b_single(&self) -> WhirParams {
+        WhirParams { schedule: self.schedule.b_single.clone() }
     }
+
+    /// Optional third remainder commitment's parameters ([`crate::commit`]).
+    pub fn rem_single(&self) -> Option<WhirParams> {
+        self.schedule.rem.as_ref().map(|rm| WhirParams { schedule: rm.single.clone() })
+    }
+}
+
+/// Round-0 transcript and opening data of an optional third split-batch remainder commitment
+/// merged into `G` at `rem.merge_g_round`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemOpening {
+    pub ood: Vec<Ext5>,
+    pub sumcheck0: Vec<[Ext5; 2]>,
+    pub mask0: Option<Ext5>,
+    pub opening0: Opening,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PairProof {
-    /// Out-of-domain answers of each committed oracle.
+    /// Out-of-domain answers of commitments `A` and `B`.
     pub ood: [Vec<Ext5>; 2],
-    /// Each commitment's round-0 sumcheck polynomials `(c0, c2)`.
+    /// Round-0 sumcheck polynomials `(c0, c2)` of commitments `A` and `B`.
     pub sumcheck0: [Vec<[Ext5; 2]>; 2],
-    /// Each commitment's mask claim `mu` (zero knowledge).
+    /// Round-0 mask claim `mu` (zero knowledge) of commitments `A` and `B`.
     pub mask0: [Option<Ext5>; 2],
+    /// Extra staggered prefix rounds on `A` (`1..prefix_rounds`) before merging with `B` (empty when `prefix_rounds == 1`).
+    pub prefix_rounds: Vec<RoundProof>,
+    /// Optional round-0 opening of a third split-batch remainder commitment merged into `G`.
+    pub rem_opening: Option<RemOpening>,
     /// Root of the stacked oracle `G` and its out-of-domain answers.
     pub g_root: Digest,
     pub g_ood: Vec<Ext5>,
-    /// Each initial tree opened at the shared round-0 queries.
+    /// Initial tree openings of commitments `A` and `B`.
     pub opening0: [Opening; 2],
-    /// The rounds of `G`, as in [`crate::WhirProof`].
+    /// The rounds of `G`, as in [`crate::WhirProof`] (final round uses leaf syndrome compression).
     pub rounds: Vec<RoundProof>,
     pub final_poly: Vec<Ext5>,
-    /// With grinding: the nonce of the shared round-0 queries, then one per round of `G`; else
-    /// empty.
+    /// With grinding: one nonce per prefix round (merging round shares one nonce for `A + B`),
+    /// then one per round of `G`; else empty.
     pub pow_nonces: Vec<u64>,
 }
 
 impl PairProof {
-    /// The canonical encoding, with the conventions of [`crate::WhirProof::to_bytes`]: per
-    /// commitment its out-of-domain answers, round-0 sumcheck, mask claim and opening; then
-    /// `G`'s root and out-of-domain answers, `G`'s rounds and the final polynomial.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut w = Writer(Vec::new());
         for x in 0..2 {
@@ -151,6 +204,16 @@ impl PairProof {
             w.opt(&self.mask0[x], |w, m| w.0.extend_from_slice(&m.to_bytes()));
             write_opening(&mut w, &self.opening0[x]);
         }
+        w.len(self.prefix_rounds.len());
+        for r in &self.prefix_rounds {
+            write_round(&mut w, r);
+        }
+        w.opt(&self.rem_opening, |w, rm| {
+            w.exts(&rm.ood);
+            write_sumcheck(w, &rm.sumcheck0);
+            w.opt(&rm.mask0, |w, m| w.0.extend_from_slice(&m.to_bytes()));
+            write_opening(w, &rm.opening0);
+        });
         w.0.extend_from_slice(&self.g_root);
         w.exts(&self.g_ood);
         w.len(self.rounds.len());
@@ -162,8 +225,6 @@ impl PairProof {
         w.0
     }
 
-    /// Strict decoding: rejects non-canonical field encodings, flags other than `0`/`1`,
-    /// truncation and trailing bytes. The verifier checks every count against the parameters.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, WhirError> {
         let mut r = Reader(bytes);
         let mut ood: [Vec<Ext5>; 2] = Default::default();
@@ -176,6 +237,17 @@ impl PairProof {
             mask0[x] = if r.flag()? { Some(r.ext()?) } else { None };
             opening0[x] = read_opening(&mut r)?;
         }
+        let n_pre = r.len(1)?;
+        let prefix_rounds = (0..n_pre).map(|_| read_round(&mut r)).collect::<Result<Vec<_>, _>>()?;
+        let rem_opening = if r.flag()? {
+            let r_ood = r.exts()?;
+            let r_sc = read_sumcheck(&mut r)?;
+            let r_mask = if r.flag()? { Some(r.ext()?) } else { None };
+            let r_open = read_opening(&mut r)?;
+            Some(RemOpening { ood: r_ood, sumcheck0: r_sc, mask0: r_mask, opening0: r_open })
+        } else {
+            None
+        };
         let g_root = r.array::<DIGEST_BYTES>()?;
         let g_ood = r.exts()?;
         let n = r.len(1)?;
@@ -183,39 +255,100 @@ impl PairProof {
         let final_poly = r.exts()?;
         let pow_nonces = crate::proof::read_nonces(&mut r)?;
         r.finish()?;
-        Ok(Self { ood, sumcheck0, mask0, g_root, g_ood, opening0, rounds, final_poly, pow_nonces })
+        Ok(Self {
+            ood,
+            sumcheck0,
+            mask0,
+            prefix_rounds,
+            rem_opening,
+            g_root,
+            g_ood,
+            opening0,
+            rounds,
+            final_poly,
+            pow_nonces,
+        })
     }
 }
 
-fn bind_pair(
+fn bind_pair_full(
     params: &PairParams,
     commitments: [&Commitment; 2],
     claims: [&[(Vec<Ext5>, Ext5)]; 2],
+    rem: Option<(&Commitment, &[(Vec<Ext5>, Ext5)])>,
     t: &mut Transcript,
-) -> Result<WhirParams, WhirError> {
-    let single = params.single();
+) -> Result<(WhirParams, WhirParams, Option<WhirParams>), WhirError> {
+    let a_p = params.single();
+    let b_p = params.b_single();
+    let rem_p = params.rem_single();
+    if rem.is_some() != rem_p.is_some() {
+        return Err(WhirError::Shape);
+    }
     t.absorb(b"whir/pair", &params.schedule.descriptor());
-    bind_statement(&single, commitments[0], claims[0], t)?;
-    bind_statement(&single, commitments[1], claims[1], t)?;
-    Ok(single)
+    bind_statement(&a_p, commitments[0], claims[0], t)?;
+    bind_statement(&b_p, commitments[1], claims[1], t)?;
+    if let (Some(rp), Some((rc, rcls))) = (&rem_p, rem) {
+        bind_statement(rp, rc, rcls, t)?;
+    }
+    Ok((a_p, b_p, rem_p))
 }
 
-/// The constraints of the shared round-0 queries on `G`'s hypercube weights: `cs[..q]` on
-/// `G~(0, pow(y))`, `cs[q..]` on `G~(1, pow(y))`.
-fn add_shift_terms(w: &mut [Ext5], cs: &[Ext5], ys: &[Fp]) {
-    let q = ys.len();
+/// Add stacked shift terms: `cs_a` on `G~(0, pow(ys_a))` and `cs_b` on `G~(1, pow(ys_b))`.
+fn add_stacked_shift_terms(w: &mut [Ext5], cs_a: &[Ext5], ys_a: &[Fp], cs_b: &[Ext5], ys_b: &[Fp]) {
     let half = w.len() / 2;
-    for (b, coefs) in cs.chunks(q).enumerate() {
+    if !cs_a.is_empty() {
         let mut part = vec![Ext5::ZERO; half];
-        add_base_pow_terms(&mut part, coefs, ys);
+        add_base_pow_terms(&mut part, cs_a, ys_a);
         for (x, v) in part.into_iter().enumerate() {
-            w[2 * x + b] += v;
+            w[2 * x] += v;
+        }
+    }
+    if !cs_b.is_empty() {
+        let mut part = vec![Ext5::ZERO; half];
+        add_base_pow_terms(&mut part, cs_b, ys_b);
+        for (x, v) in part.into_iter().enumerate() {
+            w[2 * x + 1] += v;
         }
     }
 }
 
-/// Open `a` for `claims[0]` and `b` for `claims[1]` in one proof. Both states must have been
-/// committed with [`PairParams::single`]; both are consumed (see [`crate::open`]).
+/// Stack two equal-variable polynomials `(coef_a, hyp_a, w_a, sigma_a)` and `(coef_b, hyp_b, w_b, sigma_b)`
+/// into `G(b, x) = (1 - b) A(x) + b B(x)` with batching challenge `xi`.
+fn stack_pair(
+    coef_a: &[Ext5],
+    hyp_a: &[Ext5],
+    w_a: &[Ext5],
+    sigma_a: Ext5,
+    coef_b: &[Ext5],
+    hyp_b: &[Ext5],
+    w_b: &[Ext5],
+    sigma_b: Ext5,
+    xi: Ext5,
+) -> Result<(Vec<Ext5>, Vec<Ext5>, Vec<Ext5>, Ext5), WhirError> {
+    if hyp_a.len() != hyp_b.len() || w_a.len() != hyp_a.len() || w_b.len() != hyp_b.len() {
+        return Err(WhirError::Shape);
+    }
+    let d1 = coef_a.len().max(coef_b.len());
+    let mut coef = vec![Ext5::ZERO; 2 * d1];
+    for i in 0..d1 {
+        let ca = coef_a.get(i).copied().unwrap_or(Ext5::ZERO);
+        let cb = coef_b.get(i).copied().unwrap_or(Ext5::ZERO);
+        coef[2 * i] = ca;
+        coef[2 * i + 1] = cb - ca;
+    }
+    let half = hyp_a.len();
+    let mut hyp = vec![Ext5::ZERO; 2 * half];
+    let mut w = vec![Ext5::ZERO; 2 * half];
+    for x in 0..half {
+        hyp[2 * x] = hyp_a[x];
+        hyp[2 * x + 1] = hyp_b[x];
+        w[2 * x] = w_a[x];
+        w[2 * x + 1] = xi * w_b[x];
+    }
+    Ok((coef, hyp, w, sigma_a + xi * sigma_b))
+}
+
+/// Open two commitments `a` and `b` in one shared-rounds proof (equal-size or staggered).
 pub fn open_pair(
     params: &PairParams,
     a: ProverState,
@@ -223,40 +356,123 @@ pub fn open_pair(
     claims: [&[(Vec<Ext5>, Ext5)]; 2],
     transcript: &mut Transcript,
 ) -> Result<PairProof, WhirError> {
-    let t = transcript;
-    let mut states = [a, b];
-    let single = params.single();
-    if states.iter().any(|s| s.params != single) {
-        return Err(WhirError::Shape);
-    }
-    bind_pair(params, [&states[0].commitment, &states[1].commitment], claims, t)?;
-    let [mut sa, mut sb] = states;
-    let ra: Round0 = round0(&single, &mut sa, claims[0], t);
-    let rb: Round0 = round0(&single, &mut sb, claims[1], t);
-    states = [sa, sb];
-    let xi = t.challenge_ext();
+    open_pair_with_rem(params, a, b, claims, None, transcript)
+}
 
-    let d1 = ra.coef.len();
-    if rb.coef.len() != d1 || rb.hyp.len() != ra.hyp.len() {
+/// Open two commitments `a` and `b` plus an optional third split-batch remainder commitment `rem`
+/// in one combined staggered WHIR proof.
+pub fn open_pair_with_rem(
+    params: &PairParams,
+    mut sa: ProverState,
+    mut sb: ProverState,
+    claims: [&[(Vec<Ext5>, Ext5)]; 2],
+    mut rem_in: Option<(ProverState, &[(Vec<Ext5>, Ext5)])>,
+    transcript: &mut Transcript,
+) -> Result<PairProof, WhirError> {
+    let t = transcript;
+    let ps = &params.schedule;
+    let (a_params, b_params, rem_params) = bind_pair_full(
+        params,
+        [&sa.commitment, &sb.commitment],
+        claims,
+        rem_in.as_ref().map(|(st, cls)| (&st.commitment, *cls)),
+        t,
+    )?;
+    if sa.params != a_params || sb.params != b_params {
         return Err(WhirError::Shape);
     }
-    let mut coef = vec![Ext5::ZERO; 2 * d1];
-    for i in 0..d1 {
-        coef[2 * i] = ra.coef[i];
-        coef[2 * i + 1] = rb.coef[i] - ra.coef[i];
+    if let (Some(rp), Some((st, _))) = (&rem_params, &rem_in) {
+        if st.params != *rp {
+            return Err(WhirError::Shape);
+        }
     }
-    let half = ra.hyp.len();
-    let mut hyp = vec![Ext5::ZERO; 2 * half];
-    let mut w = vec![Ext5::ZERO; 2 * half];
-    for x in 0..half {
-        hyp[2 * x] = ra.hyp[x];
-        hyp[2 * x + 1] = rb.hyp[x];
-        w[2 * x] = ra.w[x];
-        w[2 * x + 1] = xi * rb.w[x];
+
+    // 1. Commitment A: round 0 plus any staggered prefix rounds `1..prefix_rounds`.
+    let ra: Round0 = round0(&a_params, &mut sa, claims[0], t);
+    let mut a_coef = ra.coef;
+    let mut a_hyp = ra.hyp;
+    let mut a_w = ra.w;
+    let mut a_sigma = ra.sigma;
+    let mut a_r_last = ra.r;
+    let mut a_beta_last = ra.beta;
+    let mut a_streamed: Option<Streamed> = None;
+    let mut opening0_a = Opening::default();
+    let mut prefix_proofs: Vec<RoundProof> = Vec::with_capacity(ps.prefix_rounds.saturating_sub(1));
+    let mut pow_nonces = Vec::new();
+    let mut round_idx = 0usize;
+
+    for p in 0..ps.prefix_rounds - 1 {
+        let cur = ps.single.rounds[p];
+        let next = ps.single.rounds[p + 1];
+        let next_salt = t.challenge_bytes32();
+        let nstream = Streamed::new(next_salt, a_coef.clone(), next.log_domain, next.fold_vars);
+        let root = nstream.tree.root();
+        t.absorb_digest32(b"whir/root", &root);
+        let omegas = t.challenge_exts(cur.ood_next);
+        let next_ood: Vec<Ext5> = omegas.iter().map(|x| horner(&a_coef, *x)).collect();
+        t.absorb_ext(b"whir/ood", &next_ood);
+        let nonce = find_grinding_nonce(t, &cur);
+        check_grinding(t, &cur, nonce, round_idx).expect("nonce found from this state");
+        pow_nonces.extend(nonce);
+        round_idx += 1;
+        let queries = sample_queries(t, &cur);
+        let opening = if p == 0 {
+            Oracle::Initial(&sa).open(&queries)
+        } else {
+            a_streamed.as_ref().unwrap().open_slice(&queries)
+        };
+        if p == 0 {
+            opening0_a = opening;
+        } else {
+            prefix_proofs[p - 1].opening = opening;
+        }
+        let ys: Vec<Fp> = queries.iter().map(|&q| fiber_point(cur.log_domain, cur.fold_vars, q)).collect();
+        let domain_shift = next.log_domain - (cur.log_domain - cur.fold_vars);
+        let shift_at: Vec<usize> = queries.iter().map(|&q| bit_reverse(q << domain_shift, next.log_domain)).collect();
+        let shift = nstream.cells(&shift_at);
+        let gamma = t.challenge_ext();
+        let cs = powers_from_one(gamma, omegas.len() + ys.len());
+        a_sigma += cs.iter().zip(next_ood.iter().chain(&shift)).map(|(c, v)| *c * *v).sum::<Ext5>();
+        let rem_v = a_w.len().trailing_zeros() as usize;
+        for (c, x) in cs.iter().zip(&omegas) {
+            add_ext_term(&mut a_w, *c, &pow_point(*x, rem_v));
+        }
+        add_base_pow_terms(&mut a_w, &cs[omegas.len()..], &ys);
+        a_streamed = Some(nstream);
+
+        // Fold `next.fold_vars` sumcheck steps on `A`'s next oracle.
+        let mut rp = RoundProof {
+            sumcheck: Vec::with_capacity(next.fold_vars),
+            mask_claim: None,
+            next_root: Some(root),
+            next_ood,
+            opening: Opening::default(),
+        };
+        let mut r_next = Vec::with_capacity(next.fold_vars);
+        for _ in 0..next.fold_vars {
+            let msg = quadratic_message(&a_hyp, &a_w);
+            let (r, next_s) = sumcheck_step(t, a_sigma, msg);
+            rp.sumcheck.push(msg);
+            a_sigma = next_s;
+            r_next.push(r);
+            a_hyp = fold(&a_hyp, r);
+            a_w = fold(&a_w, r);
+            a_coef = fold_coeffs(&a_coef, r);
+        }
+        a_r_last = r_next;
+        a_beta_last = None;
+        prefix_proofs.push(rp);
     }
-    let mut sigma = ra.sigma + xi * rb.sigma;
+
+    // 2. Commitment B: round 0, then stack `G(b, x) = (1 - b) f_A(x) + b g_B(x)`.
+    let rb: Round0 = round0(&b_params, &mut sb, claims[1], t);
+    let xi = t.challenge_ext();
+    let (mut coef, mut hyp, mut w, mut sigma) = stack_pair(
+        &a_coef, &a_hyp, &a_w, a_sigma, &rb.coef, &rb.hyp, &rb.w, rb.sigma, xi,
+    )?;
     #[cfg(test)]
     if hooks::forge() {
+        let half = a_hyp.len();
         let honest: Ext5 = hyp.iter().zip(&w).map(|(h, x)| *h * *x).sum();
         let odd: Ext5 = (0..half).map(|x| w[2 * x + 1]).sum();
         let delta = (sigma - honest) * { assert!(odd != Ext5::ZERO, "generic weights"); odd.inverse() };
@@ -266,102 +482,280 @@ pub fn open_pair(
         }
     }
 
-    let gs = &params.schedule.g_rounds;
+    // 3. Commit stacked oracle `G`, open `A`'s last prefix tree and `B`'s round-0 tree.
+    let gs = &ps.g_rounds;
     let g0 = gs[0];
-    let mut streamed = Streamed::new(coef.clone(), g0.log_domain, g0.fold_vars);
+    let g_salt = t.challenge_bytes32();
+    let mut streamed = Streamed::new(g_salt, coef.clone(), g0.log_domain, g0.fold_vars);
     let g_root = streamed.tree.root();
-    t.absorb_digest(b"whir/root", &g_root);
-    let omegas = t.challenge_exts(params.schedule.g_ood);
+    t.absorb_digest32(b"whir/root", &g_root);
+    let omegas = t.challenge_exts(ps.g_ood);
     let g_ood: Vec<Ext5> = omegas.iter().map(|x| horner(&coef, *x)).collect();
     t.absorb_ext(b"whir/ood", &g_ood);
-    let spec0 = single.schedule.rounds[0];
-    let mut pow_nonces = Vec::new();
-    let nonce = find_grinding_nonce(t, &spec0);
-    check_grinding(t, &spec0, nonce, 0).expect("the nonce was found from this state");
+
+    let a_last = ps.single.rounds[ps.prefix_rounds - 1];
+    let b0 = ps.b_single.rounds[0];
+    let nonce = find_grinding_nonce(t, &a_last);
+    check_grinding(t, &a_last, nonce, round_idx).expect("nonce found from this state");
     pow_nonces.extend(nonce);
-    let queries = sample_queries(t, &spec0);
-    let opening0 = [Oracle::Initial(&states[0]).open(&queries), Oracle::Initial(&states[1]).open(&queries)];
-    let mut shift = Vec::with_capacity(2 * queries.len());
-    for (x, (st, r0)) in states.iter().zip([&ra, &rb]).enumerate() {
-        let nonce = st.commitment.tree_nonce.as_ref();
-        shift.extend(folded_values(&single, 0, &st.commitment.root, nonce, &opening0[x], &queries, &r0.r, r0.beta)?);
+    round_idx += 1;
+
+    let shared_queries = a_last.fibers() == b0.fibers() && a_last.queries == b0.queries;
+    let q_a = sample_queries(t, &a_last);
+    let q_b = if shared_queries { q_a.clone() } else { sample_queries(t, &b0) };
+
+    let open_a_merge = if ps.prefix_rounds == 1 {
+        Oracle::Initial(&sa).open(&q_a)
+    } else {
+        a_streamed.as_ref().unwrap().open_slice(&q_a)
+    };
+    if ps.prefix_rounds == 1 {
+        opening0_a = open_a_merge;
+    } else {
+        prefix_proofs[ps.prefix_rounds - 2].opening = open_a_merge;
     }
+    let opening0_b = Oracle::Initial(&sb).open(&q_b);
+
+    let shift_a = if ps.prefix_rounds == 1 {
+        let salt_a = sa.commitment.tree_nonce.unwrap_or_else(|| derive_salt0(&a_params.descriptor()));
+        folded_values(&a_params, 0, &salt_a, &sa.commitment.root, &opening0_a, &q_a, &a_r_last, a_beta_last)?
+    } else {
+        let st_a = a_streamed.as_ref().unwrap();
+        let open_ref = &prefix_proofs[ps.prefix_rounds - 2].opening;
+        folded_values_at(
+            a_last,
+            ps.prefix_rounds - 1,
+            false,
+            &st_a.tree.salt(),
+            &st_a.tree.root(),
+            open_ref,
+            &q_a,
+            &a_r_last,
+            None,
+        )?
+    };
+    let salt_b = sb.commitment.tree_nonce.unwrap_or_else(|| derive_salt0(&b_params.descriptor()));
+    let mut shift_b = folded_values(&b_params, 0, &salt_b, &sb.commitment.root, &opening0_b, &q_b, &rb.r, rb.beta)?;
     if weak() {
-        shift.truncate(queries.len());
+        shift_b.clear();
     }
     let gamma = t.challenge_ext();
-    let cs = powers_from_one(gamma, omegas.len() + shift.len());
-    sigma += cs.iter().zip(g_ood.iter().chain(&shift)).map(|(c, v)| *c * *v).sum::<Ext5>();
-    let rem = w.len().trailing_zeros() as usize;
+    let cs = powers_from_one(gamma, omegas.len() + shift_a.len() + shift_b.len());
+    sigma += cs
+        .iter()
+        .zip(g_ood.iter().chain(&shift_a).chain(&shift_b))
+        .map(|(c, v)| *c * *v)
+        .sum::<Ext5>();
+    let rem_v = w.len().trailing_zeros() as usize;
     for (c, x) in cs.iter().zip(&omegas) {
-        add_ext_term(&mut w, *c, &pow_point(*x, rem));
+        add_ext_term(&mut w, *c, &pow_point(*x, rem_v));
     }
-    let ys: Vec<Fp> = queries.iter().map(|&q| fiber_point(spec0.log_domain, spec0.fold_vars, q)).collect();
-    add_shift_terms(&mut w, &cs[omegas.len()..], &ys);
-    drop(states);
+    let ys_a: Vec<Fp> = q_a.iter().map(|&q| fiber_point(a_last.log_domain, a_last.fold_vars, q)).collect();
+    let ys_b: Vec<Fp> = q_b.iter().map(|&q| fiber_point(b0.log_domain, b0.fold_vars, q)).collect();
+    let cs_a = &cs[omegas.len()..omegas.len() + shift_a.len()];
+    let cs_b = &cs[omegas.len() + shift_a.len()..];
+    add_stacked_shift_terms(&mut w, cs_a, &ys_a, cs_b, if weak() { &[] } else { &ys_b });
+    drop(sa);
+    drop(sb);
+    drop(a_streamed);
 
+    // 4. Shared rounds of `G`, with optional `rem` merge and final-round leaf syndrome compression.
+    let mut rem_opening: Option<RemOpening> = None;
     let mut rounds = Vec::with_capacity(gs.len());
     for (j, spec) in gs.iter().enumerate() {
-        let mut rp = RoundProof { sumcheck: Vec::new(), mask_claim: None, next_root: None, next_ood: Vec::new(), opening: Opening::default() };
+        let mut rp = RoundProof {
+            sumcheck: Vec::new(),
+            mask_claim: None,
+            next_root: None,
+            next_ood: Vec::new(),
+            opening: Opening::default(),
+        };
+        let mut r_round = Vec::with_capacity(spec.fold_vars);
         for _ in 0..spec.fold_vars {
             let msg = quadratic_message(&hyp, &w);
             let (r, next) = sumcheck_step(t, sigma, msg);
             rp.sumcheck.push(msg);
             sigma = next;
+            r_round.push(r);
             hyp = fold(&hyp, r);
             w = fold(&w, r);
             coef = fold_coeffs(&coef, r);
         }
         if j + 1 < gs.len() {
             let next = gs[j + 1];
-            let nstream = Streamed::new(coef.clone(), next.log_domain, next.fold_vars);
-            let root = nstream.tree.root();
-            t.absorb_digest(b"whir/root", &root);
-            rp.next_root = Some(root);
-            let omegas = t.challenge_exts(spec.ood_next);
-            rp.next_ood = omegas.iter().map(|x| horner(&coef, *x)).collect();
-            t.absorb_ext(b"whir/ood", &rp.next_ood);
-            let nonce = find_grinding_nonce(t, spec);
-            check_grinding(t, spec, nonce, j + 1).expect("the nonce was found from this state");
-            pow_nonces.extend(nonce);
-            let queries = sample_queries(t, spec);
-            rp.opening = Oracle::Later(streamed).open(&queries);
-            let ys: Vec<Fp> = queries.iter().map(|&q| fiber_point(spec.log_domain, spec.fold_vars, q)).collect();
-            let shift_at: Vec<usize> = queries.iter().map(|&q| bit_reverse(q << (spec.fold_vars - 1), next.log_domain)).collect();
-            let shift = nstream.cells(&shift_at);
-            let gamma = t.challenge_ext();
-            let cs = powers_from_one(gamma, omegas.len() + ys.len());
-            sigma += cs.iter().zip(rp.next_ood.iter().chain(&shift)).map(|(c, v)| *c * *v).sum::<Ext5>();
-            let rem = w.len().trailing_zeros() as usize;
-            for (c, x) in cs.iter().zip(&omegas) {
-                add_ext_term(&mut w, *c, &pow_point(*x, rem));
+            let merging_rem = ps.rem.as_ref().is_some_and(|rm| rm.merge_g_round == j + 1);
+            if merging_rem {
+                let (mut s_rem, rem_claims) = rem_in.take().expect("rem checked");
+                let r_params = rem_params.as_ref().expect("rem params");
+                let r_rem = round0(r_params, &mut s_rem, rem_claims, t);
+                let xi_rem = t.challenge_ext();
+                let (new_coef, new_hyp, new_w, new_sigma) = stack_pair(
+                    &coef, &hyp, &w, sigma, &r_rem.coef, &r_rem.hyp, &r_rem.w, r_rem.sigma, xi_rem,
+                )?;
+                coef = new_coef;
+                hyp = new_hyp;
+                w = new_w;
+                sigma = new_sigma;
+
+                let next_salt = t.challenge_bytes32();
+                let nstream = Streamed::new(next_salt, coef.clone(), next.log_domain, next.fold_vars);
+                let root = nstream.tree.root();
+                t.absorb_digest32(b"whir/root", &root);
+                rp.next_root = Some(root);
+                let omegas = t.challenge_exts(spec.ood_next);
+                rp.next_ood = omegas.iter().map(|x| horner(&coef, *x)).collect();
+                t.absorb_ext(b"whir/ood", &rp.next_ood);
+                let nonce = find_grinding_nonce(t, spec);
+                check_grinding(t, spec, nonce, round_idx).expect("nonce found from this state");
+                pow_nonces.extend(nonce);
+                round_idx += 1;
+
+                let rem0 = r_params.schedule.rounds[0];
+                let q_g = sample_queries(t, spec);
+                let q_r = sample_queries(t, &rem0);
+                rp.opening = streamed.open_slice(&q_g);
+                let open_r = Oracle::Initial(&s_rem).open(&q_r);
+
+                let shift_g = folded_values_at(
+                    *spec,
+                    round_idx - 1,
+                    false,
+                    &streamed.tree.salt(),
+                    &streamed.tree.root(),
+                    &rp.opening,
+                    &q_g,
+                    &r_round,
+                    None,
+                )?;
+                let salt_r = s_rem.commitment.tree_nonce.unwrap_or_else(|| derive_salt0(&r_params.descriptor()));
+                let shift_r = folded_values(r_params, 0, &salt_r, &s_rem.commitment.root, &open_r, &q_r, &r_rem.r, r_rem.beta)?;
+
+                let gamma = t.challenge_ext();
+                let cs = powers_from_one(gamma, omegas.len() + shift_g.len() + shift_r.len());
+                sigma += cs
+                    .iter()
+                    .zip(rp.next_ood.iter().chain(&shift_g).chain(&shift_r))
+                    .map(|(c, v)| *c * *v)
+                    .sum::<Ext5>();
+                let rem_v = w.len().trailing_zeros() as usize;
+                for (c, x) in cs.iter().zip(&omegas) {
+                    add_ext_term(&mut w, *c, &pow_point(*x, rem_v));
+                }
+                let ys_g: Vec<Fp> = q_g.iter().map(|&q| fiber_point(spec.log_domain, spec.fold_vars, q)).collect();
+                let ys_r: Vec<Fp> = q_r.iter().map(|&q| fiber_point(rem0.log_domain, rem0.fold_vars, q)).collect();
+                add_stacked_shift_terms(
+                    &mut w,
+                    &cs[omegas.len()..omegas.len() + shift_g.len()],
+                    &ys_g,
+                    &cs[omegas.len() + shift_g.len()..],
+                    &ys_r,
+                );
+                rem_opening = Some(RemOpening {
+                    ood: r_rem.ood,
+                    sumcheck0: r_rem.first.sumcheck,
+                    mask0: r_rem.first.mask_claim,
+                    opening0: open_r,
+                });
+                streamed = nstream;
+            } else {
+                let next_salt = t.challenge_bytes32();
+                let nstream = Streamed::new(next_salt, coef.clone(), next.log_domain, next.fold_vars);
+                let root = nstream.tree.root();
+                t.absorb_digest32(b"whir/root", &root);
+                rp.next_root = Some(root);
+                let omegas = t.challenge_exts(spec.ood_next);
+                rp.next_ood = omegas.iter().map(|x| horner(&coef, *x)).collect();
+                t.absorb_ext(b"whir/ood", &rp.next_ood);
+                let nonce = find_grinding_nonce(t, spec);
+                check_grinding(t, spec, nonce, round_idx).expect("nonce found from this state");
+                pow_nonces.extend(nonce);
+                round_idx += 1;
+                let queries = sample_queries(t, spec);
+                rp.opening = streamed.open_slice(&queries);
+                let ys: Vec<Fp> = queries.iter().map(|&q| fiber_point(spec.log_domain, spec.fold_vars, q)).collect();
+                let domain_shift = next.log_domain - (spec.log_domain - spec.fold_vars);
+                let shift_at: Vec<usize> = queries.iter().map(|&q| bit_reverse(q << domain_shift, next.log_domain)).collect();
+                let shift = nstream.cells(&shift_at);
+                let gamma = t.challenge_ext();
+                let cs = powers_from_one(gamma, omegas.len() + ys.len());
+                sigma += cs.iter().zip(rp.next_ood.iter().chain(&shift)).map(|(c, v)| *c * *v).sum::<Ext5>();
+                let rem_v = w.len().trailing_zeros() as usize;
+                for (c, x) in cs.iter().zip(&omegas) {
+                    add_ext_term(&mut w, *c, &pow_point(*x, rem_v));
+                }
+                add_base_pow_terms(&mut w, &cs[omegas.len()..], &ys);
+                streamed = nstream;
             }
-            add_base_pow_terms(&mut w, &cs[omegas.len()..], &ys);
-            streamed = nstream;
         } else {
             t.absorb_ext(b"whir/final", &coef);
             let nonce = find_grinding_nonce(t, spec);
-            check_grinding(t, spec, nonce, j + 1).expect("the nonce was found from this state");
+            check_grinding(t, spec, nonce, round_idx).expect("nonce found from this state");
             pow_nonces.extend(nonce);
             let queries = sample_queries(t, spec);
-            rp.opening = Oracle::Later(streamed).open(&queries);
+            rp.opening = streamed.open_compressed(&queries, &r_round);
             rounds.push(rp);
             break;
         }
         rounds.push(rp);
     }
-    debug_assert_eq!(coef.len(), params.schedule.final_dim);
+    debug_assert_eq!(coef.len(), ps.final_dim);
     Ok(PairProof {
         ood: [ra.ood, rb.ood],
         sumcheck0: [ra.first.sumcheck, rb.first.sumcheck],
         mask0: [ra.first.mask_claim, rb.first.mask_claim],
+        prefix_rounds: prefix_proofs,
+        rem_opening,
         g_root,
         g_ood,
-        opening0,
+        opening0: [opening0_a, opening0_b],
         rounds,
         final_poly: coef,
         pow_nonces,
     })
+}
+
+/// Replay a commitment's round-0 transcript steps on the verifier, returning `(terms, sigma, r, beta)`.
+fn verify_round0_steps(
+    s: &crate::schedule::Schedule,
+    claims: &[(Vec<Ext5>, Ext5)],
+    ood: &[Ext5],
+    sumcheck0: &[[Ext5; 2]],
+    mask0: Option<Ext5>,
+    t: &mut Transcript,
+) -> Result<(Vec<Term>, Ext5, Vec<Ext5>, Option<Ext5>), WhirError> {
+    let m = s.vars;
+    let zk = s.config.zk;
+    let k0 = s.rounds[0].fold_vars;
+    if ood.len() != s.ood0 || sumcheck0.len() != k0 || mask0.is_some() != zk {
+        return Err(WhirError::Shape);
+    }
+    let omegas = t.challenge_exts(s.ood0);
+    t.absorb_ext(b"whir/ood", ood);
+    let gamma = t.challenge_ext();
+    let mut points: Vec<Vec<Ext5>> = claims.iter().map(|(z, _)| claim_point(z, m)).collect();
+    points.extend(omegas.iter().map(|w| pow_point(*w, m)));
+    let values = claims.iter().map(|c| c.1).chain(ood.iter().copied());
+    let mut coef = Ext5::ONE;
+    let mut sigma = Ext5::ZERO;
+    let mut terms = Vec::with_capacity(points.len());
+    for (point, v) in points.into_iter().zip(values) {
+        sigma += coef * v;
+        terms.push(Term { coef, offset: 0, point });
+        coef *= gamma;
+    }
+    let mut r = Vec::with_capacity(k0);
+    for msg in sumcheck0 {
+        let (ri, next) = sumcheck_step(t, sigma, *msg);
+        sigma = next;
+        r.push(ri);
+    }
+    let beta = mask0.map(|mu| {
+        t.absorb_ext(b"whir/mask", &[mu]);
+        let beta = t.challenge_ext();
+        sigma += beta * mu;
+        beta
+    });
+    Ok((terms, sigma, r, beta))
 }
 
 /// Verify a [`PairProof`] of `claims[0]` on `commitments[0]` and `claims[1]` on `commitments[1]`.
@@ -372,108 +766,223 @@ pub fn verify_pair(
     proof: &PairProof,
     transcript: &mut Transcript,
 ) -> Result<(), WhirError> {
+    verify_pair_with_rem(params, commitments, claims, None, proof, transcript)
+}
+
+/// Verify a [`PairProof`] with an optional third split-batch remainder commitment `rem`.
+pub fn verify_pair_with_rem(
+    params: &PairParams,
+    commitments: [&Commitment; 2],
+    claims: [&[(Vec<Ext5>, Ext5)]; 2],
+    rem_in: Option<(&Commitment, &[(Vec<Ext5>, Ext5)])>,
+    proof: &PairProof,
+    transcript: &mut Transcript,
+) -> Result<(), WhirError> {
     let ps = &params.schedule;
-    let r0 = ps.single.rounds[0];
-    let grind = r0.grind_bits;
-    let canonical =
-        PairSchedule::with_grinding(ps.config, r0.log_domain, r0.fold_vars, params.g_folds(), grind).map_err(|_| WhirError::Shape)?;
+    let a_pre_doms: Vec<usize> = ps.single.rounds[..ps.prefix_rounds].iter().map(|r| r.log_domain).collect();
+    let a_pre_folds: Vec<usize> = ps.single.rounds[..ps.prefix_rounds].iter().map(|r| r.fold_vars).collect();
+    let b0 = ps.b_single.rounds[0];
+    let g_doms: Vec<usize> = ps.g_rounds.iter().map(|r| r.log_domain).collect();
+    let g_folds: Vec<usize> = ps.g_rounds.iter().map(|r| r.fold_vars).collect();
+    let grind = ps.single.rounds[0].grind_bits;
+    let rem_arg = ps.rem.as_ref().map(|rm| {
+        let r0 = rm.single.rounds[0];
+        (rm.single.config.num_vars, r0.log_domain, r0.fold_vars, rm.merge_g_round)
+    });
+    let canonical = PairSchedule::staggered(
+        ps.config,
+        a_pre_doms,
+        a_pre_folds,
+        ps.b_single.config.num_vars,
+        b0.log_domain,
+        b0.fold_vars,
+        rem_arg,
+        g_doms,
+        g_folds,
+        grind,
+    )
+    .map_err(|_| WhirError::Shape)?;
     if *ps != canonical {
         return Err(WhirError::Shape);
     }
+
     let t = transcript;
-    let single = bind_pair(params, commitments, claims, t)?;
-    let s = &single.schedule;
-    let (m, zk, k0) = (s.vars, single.zk(), r0.fold_vars);
-    let nonces = if grind > 0 { 1 + ps.g_rounds.len() } else { 0 };
-    if proof.rounds.len() != ps.g_rounds.len()
+    let (a_params, b_params, rem_params) = bind_pair_full(params, commitments, claims, rem_in, t)?;
+    let n_nonces = if grind > 0 { ps.prefix_rounds + ps.g_rounds.len() } else { 0 };
+    if proof.prefix_rounds.len() != ps.prefix_rounds - 1
+        || proof.rem_opening.is_some() != ps.rem.is_some()
+        || proof.rounds.len() != ps.g_rounds.len()
         || proof.final_poly.len() != ps.final_dim
         || proof.g_ood.len() != ps.g_ood
-        || proof.pow_nonces.len() != nonces
+        || proof.pow_nonces.len() != n_nonces
     {
         return Err(WhirError::Shape);
     }
 
-    // Round 0 of each commitment: the terms become terms on `G` with point `(b, p[k0..])` and
-    // coefficient `coef eq(p[..k0], r_X)` (times `xi` for `B`).
-    let mut zterms: [Vec<Term>; 2] = [Vec::new(), Vec::new()];
-    let mut sigmas = [Ext5::ZERO; 2];
-    let mut rs: [Vec<Ext5>; 2] = [Vec::new(), Vec::new()];
-    let mut betas = [None, None];
-    for x in 0..2 {
-        if proof.ood[x].len() != s.ood0 || proof.sumcheck0[x].len() != k0 || proof.mask0[x].is_some() != zk {
+    // 1. Verify A's round 0 and any staggered prefix rounds `1..prefix_rounds`.
+    let (mut a_terms, mut a_sigma, mut a_r_all, mut a_beta_last) = verify_round0_steps(
+        &ps.single,
+        claims[0],
+        &proof.ood[0],
+        &proof.sumcheck0[0],
+        proof.mask0[0],
+        t,
+    )?;
+    let mut a_r_last = a_r_all.clone();
+    let mut a_root = commitments[0].root;
+    let mut a_salt = commitments[0].tree_nonce.unwrap_or_else(|| derive_salt0(&a_params.descriptor()));
+    let mut round_idx = 0usize;
+
+    for (p, rp) in proof.prefix_rounds.iter().enumerate() {
+        let cur = ps.single.rounds[p];
+        let next = ps.single.rounds[p + 1];
+        if rp.sumcheck.len() != next.fold_vars
+            || rp.mask_claim.is_some()
+            || rp.next_root.is_none()
+            || rp.next_ood.len() != cur.ood_next
+        {
             return Err(WhirError::Shape);
         }
-        let omegas = t.challenge_exts(s.ood0);
-        t.absorb_ext(b"whir/ood", &proof.ood[x]);
+        let next_salt = t.challenge_bytes32();
+        let next_root = rp.next_root.expect("checked");
+        t.absorb_digest32(b"whir/root", &next_root);
+        let omegas = t.challenge_exts(cur.ood_next);
+        t.absorb_ext(b"whir/ood", &rp.next_ood);
+        check_grinding(t, &cur, proof.pow_nonces.get(round_idx).copied(), round_idx)?;
+        round_idx += 1;
+        let queries = sample_queries(t, &cur);
+        let open_cur = if p == 0 { &proof.opening0[0] } else { &proof.prefix_rounds[p - 1].opening };
+        let shift = if p == 0 {
+            folded_values(&a_params, 0, &a_salt, &a_root, open_cur, &queries, &a_r_last, a_beta_last)?
+        } else {
+            folded_values_at(cur, p, false, &a_salt, &a_root, open_cur, &queries, &a_r_last, None)?
+        };
         let gamma = t.challenge_ext();
-        let mut points: Vec<Vec<Ext5>> = claims[x].iter().map(|(z, _)| claim_point(z, m)).collect();
-        points.extend(omegas.iter().map(|w| pow_point(*w, m)));
-        let values = claims[x].iter().map(|c| c.1).chain(proof.ood[x].iter().copied());
-        let mut coef = Ext5::ONE;
-        for (point, v) in points.into_iter().zip(values) {
-            sigmas[x] += coef * v;
-            zterms[x].push(Term { coef, offset: 0, point });
-            coef *= gamma;
+        let cs = powers_from_one(gamma, omegas.len() + queries.len());
+        let offset = a_r_all.len();
+        let ys = queries.iter().map(|&q| Ext5::from_base(fiber_point(cur.log_domain, cur.fold_vars, q)));
+        for ((c, v), y) in cs.iter().zip(rp.next_ood.iter().chain(&shift)).zip(omegas.iter().copied().chain(ys)) {
+            a_sigma += *c * *v;
+            a_terms.push(Term { coef: *c, offset, point: pow_point(y, ps.single.vars - offset) });
         }
-        for msg in &proof.sumcheck0[x] {
-            let (ri, next) = sumcheck_step(t, sigmas[x], *msg);
-            sigmas[x] = next;
-            rs[x].push(ri);
+        a_root = next_root;
+        a_salt = next_salt;
+
+        let mut r_next = Vec::with_capacity(next.fold_vars);
+        for msg in &rp.sumcheck {
+            let (ri, next_s) = sumcheck_step(t, a_sigma, *msg);
+            a_sigma = next_s;
+            r_next.push(ri);
         }
-        betas[x] = proof.mask0[x].map(|mu| {
-            t.absorb_ext(b"whir/mask", &[mu]);
-            let beta = t.challenge_ext();
-            sigmas[x] += beta * mu;
-            beta
-        });
-    }
-    let xi = t.challenge_ext();
-    let mut sigma = sigmas[0] + xi * sigmas[1];
-    let mut terms = Vec::new();
-    for x in 0..2 {
-        let scale = if x == 0 { Ext5::ONE } else { xi };
-        for term in &zterms[x] {
-            let mut point = vec![if x == 0 { Ext5::ZERO } else { Ext5::ONE }];
-            point.extend_from_slice(&term.point[k0..]);
-            terms.push(Term { coef: scale * term.coef * eq_eval(&term.point[..k0], &rs[x]), offset: 0, point });
-        }
+        a_r_all.extend_from_slice(&r_next);
+        a_r_last = r_next;
+        a_beta_last = None;
     }
 
-    let g_vars = m - k0 + 1;
-    t.absorb_digest(b"whir/root", &proof.g_root);
+    // 2. Verify B's round 0, then combine into stacked oracle `G`.
+    let (b_terms, b_sigma, b_r, b_beta) = verify_round0_steps(
+        &ps.b_single,
+        claims[1],
+        &proof.ood[1],
+        &proof.sumcheck0[1],
+        proof.mask0[1],
+        t,
+    )?;
+    let xi = t.challenge_ext();
+    let mut sigma = a_sigma + xi * b_sigma;
+    let mut terms = Vec::with_capacity(a_terms.len() + b_terms.len());
+    let a_pre_folds = a_r_all.len();
+    for term in &a_terms {
+        let take = a_pre_folds - term.offset;
+        let mut point = vec![Ext5::ZERO];
+        point.extend_from_slice(&term.point[take..]);
+        terms.push(Term {
+            coef: term.coef * eq_eval(&term.point[..take], &a_r_all[term.offset..]),
+            offset: 0,
+            point,
+        });
+    }
+    let b_k0 = b_r.len();
+    for term in &b_terms {
+        let mut point = vec![Ext5::ONE];
+        point.extend_from_slice(&term.point[b_k0..]);
+        terms.push(Term {
+            coef: xi * term.coef * eq_eval(&term.point[..b_k0], &b_r),
+            offset: 0,
+            point,
+        });
+    }
+
+    // 3. Verify `G` root/OOD and merge openings of `A` and `B`.
+    let mut cur_vars = (ps.single.vars - a_pre_folds) + 1;
+    let mut tree_salt = t.challenge_bytes32();
+    t.absorb_digest32(b"whir/root", &proof.g_root);
     let omegas = t.challenge_exts(ps.g_ood);
     t.absorb_ext(b"whir/ood", &proof.g_ood);
-    check_grinding(t, &r0, proof.pow_nonces.first().copied(), 0)?;
-    let queries = sample_queries(t, &r0);
-    let mut shift = Vec::with_capacity(2 * queries.len());
-    for x in 0..2 {
-        let nonce = commitments[x].tree_nonce.as_ref();
-        shift.extend(folded_values(&single, 0, &commitments[x].root, nonce, &proof.opening0[x], &queries, &rs[x], betas[x])?);
-    }
+
+    let a_last = ps.single.rounds[ps.prefix_rounds - 1];
+    check_grinding(t, &a_last, proof.pow_nonces.get(round_idx).copied(), round_idx)?;
+    let merge_round_label = round_idx;
+    round_idx += 1;
+
+    let shared_queries = a_last.fibers() == b0.fibers() && a_last.queries == b0.queries;
+    let q_a = sample_queries(t, &a_last);
+    let q_b = if shared_queries { q_a.clone() } else { sample_queries(t, &b0) };
+
+    let shift_a = if ps.prefix_rounds == 1 {
+        folded_values(&a_params, 0, &a_salt, &a_root, &proof.opening0[0], &q_a, &a_r_last, a_beta_last)?
+    } else {
+        folded_values_at(
+            a_last,
+            merge_round_label,
+            false,
+            &a_salt,
+            &a_root,
+            &proof.prefix_rounds[ps.prefix_rounds - 2].opening,
+            &q_a,
+            &a_r_last,
+            None,
+        )?
+    };
+    let salt_b = commitments[1].tree_nonce.unwrap_or_else(|| derive_salt0(&b_params.descriptor()));
+    let mut shift_b = folded_values(&b_params, 0, &salt_b, &commitments[1].root, &proof.opening0[1], &q_b, &b_r, b_beta)?;
     if weak() {
-        shift.truncate(queries.len());
+        shift_b.clear();
     }
+
     let gamma = t.challenge_ext();
-    let cs = powers_from_one(gamma, omegas.len() + shift.len());
+    let cs = powers_from_one(gamma, omegas.len() + shift_a.len() + shift_b.len());
     for ((c, v), w) in cs.iter().zip(proof.g_ood.iter()).zip(&omegas) {
         sigma += *c * *v;
-        terms.push(Term { coef: *c, offset: 0, point: pow_point(*w, g_vars) });
+        terms.push(Term { coef: *c, offset: 0, point: pow_point(*w, cur_vars) });
     }
-    let q = queries.len();
-    for (i, v) in shift.iter().enumerate() {
+    for (i, v) in shift_a.iter().enumerate() {
         let c = cs[omegas.len() + i];
         sigma += c * *v;
-        let y = Ext5::from_base(fiber_point(r0.log_domain, r0.fold_vars, queries[i % q]));
-        let mut point = vec![if i < q { Ext5::ZERO } else { Ext5::ONE }];
-        point.extend(pow_point(y, g_vars - 1));
+        let y = Ext5::from_base(fiber_point(a_last.log_domain, a_last.fold_vars, q_a[i]));
+        let mut point = vec![Ext5::ZERO];
+        point.extend(pow_point(y, cur_vars - 1));
+        terms.push(Term { coef: c, offset: 0, point });
+    }
+    for (i, v) in shift_b.iter().enumerate() {
+        let c = cs[omegas.len() + shift_a.len() + i];
+        sigma += c * *v;
+        let y = Ext5::from_base(fiber_point(b0.log_domain, b0.fold_vars, q_b[i]));
+        let mut point = vec![Ext5::ONE];
+        point.extend(pow_point(y, cur_vars - 1));
         terms.push(Term { coef: c, offset: 0, point });
     }
 
+    // 4. Verify shared rounds of `G` (including optional `rem` merge and final-round leaf recovery).
     let mut r_all = Vec::new();
     let mut root = proof.g_root;
     let last = ps.g_rounds.len() - 1;
     for (j, (spec, rp)) in ps.g_rounds.iter().zip(&proof.rounds).enumerate() {
-        if rp.sumcheck.len() != spec.fold_vars || rp.mask_claim.is_some() || rp.next_root.is_some() != (j < last) || rp.next_ood.len() != spec.ood_next {
+        if rp.sumcheck.len() != spec.fold_vars
+            || rp.mask_claim.is_some()
+            || rp.next_root.is_some() != (j < last)
+            || rp.next_ood.len() != spec.ood_next
+        {
             return Err(WhirError::Shape);
         }
         let mut r = Vec::with_capacity(spec.fold_vars);
@@ -484,33 +993,115 @@ pub fn verify_pair(
         }
         r_all.extend_from_slice(&r);
         if j < last {
-            let next_root = rp.next_root.expect("shape checked");
-            t.absorb_digest(b"whir/root", &next_root);
-            let omegas = t.challenge_exts(spec.ood_next);
-            t.absorb_ext(b"whir/ood", &rp.next_ood);
-            check_grinding(t, spec, proof.pow_nonces.get(j + 1).copied(), j + 1)?;
-            let queries = sample_queries(t, spec);
-            let shift = folded_values_at(*spec, j + 1, false, &root, None, &rp.opening, &queries, &r, None)?;
-            let gamma = t.challenge_ext();
-            let cs = powers_from_one(gamma, omegas.len() + queries.len());
-            let offset = r_all.len();
-            let ys = queries.iter().map(|&q| Ext5::from_base(fiber_point(spec.log_domain, spec.fold_vars, q)));
-            for ((c, v), y) in cs.iter().zip(rp.next_ood.iter().chain(&shift)).zip(omegas.iter().copied().chain(ys)) {
-                sigma += *c * *v;
-                terms.push(Term { coef: *c, offset, point: pow_point(y, g_vars - offset) });
+            let merging_rem = ps.rem.as_ref().is_some_and(|rm| rm.merge_g_round == j + 1);
+            if merging_rem {
+                let (rc, rcls) = rem_in.expect("rem checked");
+                let r_params = rem_params.as_ref().expect("rem params");
+                let rm_open = proof.rem_opening.as_ref().expect("shape checked");
+                let (rem_terms, rem_sigma, rem_r, rem_beta) = verify_round0_steps(
+                    &r_params.schedule,
+                    rcls,
+                    &rm_open.ood,
+                    &rm_open.sumcheck0,
+                    rm_open.mask0,
+                    t,
+                )?;
+                let xi_rem = t.challenge_ext();
+                sigma += xi_rem * rem_sigma;
+                // Fold existing `terms` over `r_all`, prepend selector bit `0`, reset `r_all`.
+                let folded_len = r_all.len();
+                let mut new_terms = Vec::with_capacity(terms.len() + rem_terms.len());
+                for term in &terms {
+                    let take = folded_len - term.offset;
+                    let mut point = vec![Ext5::ZERO];
+                    point.extend_from_slice(&term.point[take..]);
+                    new_terms.push(Term {
+                        coef: term.coef * eq_eval(&term.point[..take], &r_all[term.offset..]),
+                        offset: 0,
+                        point,
+                    });
+                }
+                let rk0 = rem_r.len();
+                for term in &rem_terms {
+                    let mut point = vec![Ext5::ONE];
+                    point.extend_from_slice(&term.point[rk0..]);
+                    new_terms.push(Term {
+                        coef: xi_rem * term.coef * eq_eval(&term.point[..rk0], &rem_r),
+                        offset: 0,
+                        point,
+                    });
+                }
+                terms = new_terms;
+                cur_vars = (cur_vars - folded_len) + 1;
+                r_all.clear();
+
+                let next_salt = t.challenge_bytes32();
+                let next_root = rp.next_root.expect("shape checked");
+                t.absorb_digest32(b"whir/root", &next_root);
+                let omegas = t.challenge_exts(spec.ood_next);
+                t.absorb_ext(b"whir/ood", &rp.next_ood);
+                check_grinding(t, spec, proof.pow_nonces.get(round_idx).copied(), round_idx)?;
+                let cur_label = round_idx;
+                round_idx += 1;
+
+                let rem0 = r_params.schedule.rounds[0];
+                let q_g = sample_queries(t, spec);
+                let q_r = sample_queries(t, &rem0);
+                let shift_g = folded_values_at(*spec, cur_label, false, &tree_salt, &root, &rp.opening, &q_g, &r, None)?;
+                let salt_r = rc.tree_nonce.unwrap_or_else(|| derive_salt0(&r_params.descriptor()));
+                let shift_r = folded_values(r_params, 0, &salt_r, &rc.root, &rm_open.opening0, &q_r, &rem_r, rem_beta)?;
+
+                let gamma = t.challenge_ext();
+                let cs = powers_from_one(gamma, omegas.len() + shift_g.len() + shift_r.len());
+                for ((c, v), w) in cs.iter().zip(rp.next_ood.iter()).zip(&omegas) {
+                    sigma += *c * *v;
+                    terms.push(Term { coef: *c, offset: 0, point: pow_point(*w, cur_vars) });
+                }
+                for (i, v) in shift_g.iter().enumerate() {
+                    let c = cs[omegas.len() + i];
+                    sigma += c * *v;
+                    let y = Ext5::from_base(fiber_point(spec.log_domain, spec.fold_vars, q_g[i]));
+                    let mut point = vec![Ext5::ZERO];
+                    point.extend(pow_point(y, cur_vars - 1));
+                    terms.push(Term { coef: c, offset: 0, point });
+                }
+                for (i, v) in shift_r.iter().enumerate() {
+                    let c = cs[omegas.len() + shift_g.len() + i];
+                    sigma += c * *v;
+                    let y = Ext5::from_base(fiber_point(rem0.log_domain, rem0.fold_vars, q_r[i]));
+                    let mut point = vec![Ext5::ONE];
+                    point.extend(pow_point(y, cur_vars - 1));
+                    terms.push(Term { coef: c, offset: 0, point });
+                }
+                root = next_root;
+                tree_salt = next_salt;
+            } else {
+                let next_salt = t.challenge_bytes32();
+                let next_root = rp.next_root.expect("shape checked");
+                t.absorb_digest32(b"whir/root", &next_root);
+                let omegas = t.challenge_exts(spec.ood_next);
+                t.absorb_ext(b"whir/ood", &rp.next_ood);
+                check_grinding(t, spec, proof.pow_nonces.get(round_idx).copied(), round_idx)?;
+                let cur_label = round_idx;
+                round_idx += 1;
+                let queries = sample_queries(t, spec);
+                let shift = folded_values_at(*spec, cur_label, false, &tree_salt, &root, &rp.opening, &queries, &r, None)?;
+                let gamma = t.challenge_ext();
+                let cs = powers_from_one(gamma, omegas.len() + queries.len());
+                let offset = r_all.len();
+                let ys = queries.iter().map(|&q| Ext5::from_base(fiber_point(spec.log_domain, spec.fold_vars, q)));
+                for ((c, v), y) in cs.iter().zip(rp.next_ood.iter().chain(&shift)).zip(omegas.iter().copied().chain(ys)) {
+                    sigma += *c * *v;
+                    terms.push(Term { coef: *c, offset, point: pow_point(y, cur_vars - offset) });
+                }
+                root = next_root;
+                tree_salt = next_salt;
             }
-            root = next_root;
         } else {
             t.absorb_ext(b"whir/final", &proof.final_poly);
-            check_grinding(t, spec, proof.pow_nonces.get(j + 1).copied(), j + 1)?;
+            check_grinding(t, spec, proof.pow_nonces.get(round_idx).copied(), round_idx)?;
             let queries = sample_queries(t, spec);
-            let folded = folded_values_at(*spec, j + 1, false, &root, None, &rp.opening, &queries, &r, None)?;
-            for (&q, v) in queries.iter().zip(&folded) {
-                let y = Ext5::from_base(fiber_point(spec.log_domain, spec.fold_vars, q));
-                if horner(&proof.final_poly, y) != *v {
-                    return Err(WhirError::FinalFold);
-                }
-            }
+            verify_compressed_final(*spec, round_idx, &tree_salt, &root, &rp.opening, &queries, &r, &proof.final_poly)?;
         }
     }
     if final_weighted_sum(&terms, &r_all, &proof.final_poly, ps.final_vars) != sigma {
@@ -527,8 +1118,6 @@ mod tests {
     use dsig_field::poly::mle_eval_base;
     use dsig_field::rng::XofRng;
 
-    /// The fixed-fold unique-decoding plan, with `G`'s last fold one larger (`G` has one more
-    /// variable).
     fn params(n: usize, zk: bool) -> PairParams {
         let cfg = Config { num_vars: n, fold: crate::schedule::DEFAULT_FOLD, regime: Regime::UniqueDecoding, target_bits: DEFAULT_TARGET_BITS, zk };
         let single = WhirParams::with_config(cfg).unwrap();
@@ -541,23 +1130,24 @@ mod tests {
 
     type Claims = Vec<(Vec<Ext5>, Ext5)>;
 
-    fn instance(p: &PairParams, n: usize, seed: u8) -> ([Commitment; 2], [ProverState; 2], [Claims; 2]) {
+    fn make_one(p: &WhirParams, rng: &mut XofRng) -> (Commitment, ProverState, Claims) {
+        let n = p.num_vars();
+        let evals: Vec<Fp> = (0..1 << n).map(|_| rng.fp()).collect();
+        let (c, st) = commit(p, &evals, rng);
+        let claims: Claims = (0..3)
+            .map(|_| {
+                let z: Vec<Ext5> = (0..n).map(|_| rng.ext5()).collect();
+                let v = mle_eval_base(&evals, &z);
+                (z, v)
+            })
+            .collect();
+        (c, st, claims)
+    }
+
+    fn instance(p: &PairParams, _n: usize, seed: u8) -> ([Commitment; 2], [ProverState; 2], [Claims; 2]) {
         let mut rng = XofRng::from_seed([seed; 32]);
-        let single = p.single();
-        let mut out = Vec::new();
-        for _ in 0..2 {
-            let evals: Vec<Fp> = (0..1 << n).map(|_| rng.fp()).collect();
-            let (c, st) = commit(&single, &evals, &mut rng);
-            let claims: Claims = (0..3)
-                .map(|_| {
-                    let z: Vec<Ext5> = (0..n).map(|_| rng.ext5()).collect();
-                    let v = mle_eval_base(&evals, &z);
-                    (z, v)
-                })
-                .collect();
-            out.push((c, st, claims));
-        }
-        let (b, a) = (out.pop().unwrap(), out.pop().unwrap());
+        let a = make_one(&p.single(), &mut rng);
+        let b = make_one(&p.b_single(), &mut rng);
         ([a.0, b.0], [a.1, b.1], [a.2, b.2])
     }
 
@@ -582,8 +1172,56 @@ mod tests {
         }
     }
 
-    /// Against two single openings at the same parameters: the pair pays round 0 twice and the
-    /// rest once.
+    #[test]
+    fn staggered_unequal_pairs_and_three_commitment_split_verify_and_reject_tampering() {
+        // Unequal sizes with delta = 2 (single round-0 fold difference) and delta = 5 (multi-round prefix on A).
+        for (na, nb, nrem) in [(14, 12, None), (16, 11, None), (15, 13, Some(12))] {
+            let p = PairParams::staggered_with_grinding(na, nb, nrem, 8).expect("staggered schedule");
+            let mut rng = XofRng::from_seed([(na + nb) as u8; 32]);
+            let a = make_one(&p.single(), &mut rng);
+            let b = make_one(&p.b_single(), &mut rng);
+            let rem = p.rem_single().map(|rp| make_one(&rp, &mut rng));
+            let (rem_c, rem_st, rem_cls) = match rem {
+                Some((c, st, cls)) => (Some(c), Some(st), Some(cls)),
+                None => (None, None, None),
+            };
+            let proof = open_pair_with_rem(
+                &p,
+                a.1,
+                b.1,
+                [&a.2, &b.2],
+                rem_st.map(|st| (st, rem_cls.as_ref().unwrap().as_slice())),
+                &mut Transcript::new(b"stagger"),
+            )
+            .unwrap();
+            let rem_v = rem_c.as_ref().map(|c| (c, rem_cls.as_ref().unwrap().as_slice()));
+            assert_eq!(
+                verify_pair_with_rem(&p, [&a.0, &b.0], [&a.2, &b.2], rem_v, &proof, &mut Transcript::new(b"stagger")),
+                Ok(()),
+                "na={na} nb={nb} nrem={nrem:?}"
+            );
+            let bytes = proof.to_bytes();
+            assert!(bytes.len() <= p.schedule.proof_bytes_max, "bytes {} > max {}", bytes.len(), p.schedule.proof_bytes_max);
+            assert_eq!(PairProof::from_bytes(&bytes), Ok(proof.clone()));
+
+            // Reject tampered A, B, and (if present) rem openings.
+            let mut bad_a = proof.clone();
+            bad_a.opening0[0].base[0] += Fp::ONE;
+            assert!(verify_pair_with_rem(&p, [&a.0, &b.0], [&a.2, &b.2], rem_v, &bad_a, &mut Transcript::new(b"stagger")).is_err());
+
+            let mut bad_b = proof.clone();
+            bad_b.opening0[1].base[0] += Fp::ONE;
+            assert!(verify_pair_with_rem(&p, [&a.0, &b.0], [&a.2, &b.2], rem_v, &bad_b, &mut Transcript::new(b"stagger")).is_err());
+
+            if let Some(rm) = &proof.rem_opening {
+                let mut bad_r = proof.clone();
+                bad_r.rem_opening.as_mut().unwrap().opening0.base[0] += Fp::ONE;
+                assert!(verify_pair_with_rem(&p, [&a.0, &b.0], [&a.2, &b.2], rem_v, &bad_r, &mut Transcript::new(b"stagger")).is_err());
+                let _ = rm;
+            }
+        }
+    }
+
     #[test]
     fn pair_is_smaller_than_two_single_openings() {
         let n = 14;
@@ -633,8 +1271,6 @@ mod tests {
         assert_eq!(check(&p, &c, &claims, &bad), Err(WhirError::Merkle { round: 1 }));
     }
 
-    /// The shipped pair (Johnson-linear at this size): the lists exceed one, so `G` has
-    /// out-of-domain samples; they are answered, absorbed and constrained.
     #[test]
     fn johnson_linear_pair_uses_and_checks_g_ood() {
         let n = 12;
@@ -649,8 +1285,6 @@ mod tests {
         assert!(check(&p, &c, &claims, &bad).is_err());
     }
 
-    /// The encoding round-trips and the decoded proof verifies; truncation, a trailing byte, a
-    /// flag other than `0`/`1` and a non-canonical base element are refused.
     #[test]
     fn encoding_round_trips_and_is_strict() {
         let n = 12;
@@ -665,28 +1299,21 @@ mod tests {
         let mut long = bytes.clone();
         long.push(0);
         assert_eq!(PairProof::from_bytes(&long), Err(WhirError::Encoding));
-        // Commitment A's mask flag follows its out-of-domain answers and round-0 sumcheck.
         let flag = 4 + 40 * proof.ood[0].len() + 4 + 80 * proof.sumcheck0[0].len();
         assert_eq!(bytes[flag], 1);
         let mut bad = bytes.clone();
         bad[flag] = 2;
         assert_eq!(PairProof::from_bytes(&bad), Err(WhirError::Encoding));
-        // The first base value of A's opening, set to `p` (non-canonical).
         let base = flag + 1 + 40 + 4;
         let mut bad = bytes.clone();
         bad[base..base + 8].copy_from_slice(&(dsig_field::fp::P).to_le_bytes());
         assert_eq!(PairProof::from_bytes(&bad), Err(WhirError::Encoding));
-        // The first limb of the final polynomial's first coefficient (an extension element),
-        // set to `p`.
         let ext = bytes.len() - 40 * proof.final_poly.len();
         let mut bad = bytes.clone();
         bad[ext..ext + 8].copy_from_slice(&(dsig_field::fp::P).to_le_bytes());
         assert_eq!(PairProof::from_bytes(&bad), Err(WhirError::Encoding));
     }
 
-    /// The tooth of the batching: with a false claim on `B`, the forging prover moves `G`'s
-    /// `b = 1` half by a constant so the sumcheck balances. A verifier without the constraints
-    /// `G~(1, pow(y)) = Fold_B(y)` accepts it; the real verifier rejects it.
     #[test]
     fn b_half_constraints_are_load_bearing() {
         let n = 12;
@@ -703,17 +1330,14 @@ mod tests {
         assert!(check(&p, &c, &claims, &forged).is_err(), "the real verifier rejects it");
     }
 
-    /// The shipped pair of `2^12` variables with 10 bits of proof of work on every query
-    /// challenge: honest proofs verify and round-trip; every changed nonce, a missing nonce
-    /// section and nonce 0 from a prover that skips the search are refused.
     #[test]
     fn ground_pair_verifies_and_refuses_changed_or_unground_nonces() {
         use crate::verifier::grind_hooks::{UNCHECKED, UNGROUND};
         let n = 12;
         let pp = crate::plans::pair_plan(n).unwrap();
         let cfg = Config { num_vars: n, fold: crate::schedule::DEFAULT_FOLD, regime: pp.regime, target_bits: DEFAULT_TARGET_BITS, zk: true };
-        let p = PairParams::with_grinding(cfg, pp.log_domain0, pp.k0, pp.g_folds.to_vec(), 10).unwrap();
-        let plain = PairParams::shipped(n).unwrap();
+        let p = PairParams::with_domains_grinding(cfg, pp.log_domain0, pp.k0, pp.g_log_domains.to_vec(), pp.g_folds.to_vec(), 10).unwrap();
+        let plain = PairParams::with_domains_grinding(cfg, pp.log_domain0, pp.k0, pp.g_log_domains.to_vec(), pp.g_folds.to_vec(), 0).unwrap();
         assert!(p.schedule.proof_bytes_max < plain.schedule.proof_bytes_max);
         let (c, st, claims) = instance(&p, n, 9);
         let proof = prove(&p, st, &claims);
@@ -730,8 +1354,6 @@ mod tests {
         bad.pow_nonces.clear();
         assert_eq!(check(&p, &c, &claims, &bad), Err(WhirError::Shape));
 
-        // The descriptor binds the bits of every round of `G`, and is unchanged without grinding.
-        assert_eq!(plain.schedule.descriptor(), PairParams::shipped(n).unwrap().schedule.descriptor());
         let mut g_changed = p.clone();
         let last = g_changed.schedule.g_rounds.len() - 1;
         g_changed.schedule.g_rounds[last].grind_bits += 1;

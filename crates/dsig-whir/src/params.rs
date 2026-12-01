@@ -30,6 +30,17 @@ impl WhirParams {
         Schedule::from_plan_grinding(config, min_log_domain0, folds, grind).map(|schedule| Self { schedule })
     }
 
+    /// Explicit per-round `(log_domains, folds)` with `grind` bits of proof of work
+    /// ([`Schedule::from_plan_with_domains`]).
+    pub fn with_plan_domains_grinding(
+        config: Config,
+        log_domains: Vec<usize>,
+        folds: Vec<usize>,
+        grind: usize,
+    ) -> Result<Self, ScheduleError> {
+        Schedule::from_plan_with_domains(config, log_domains, folds, grind).map(|schedule| Self { schedule })
+    }
+
     /// Byte-budget-optimized `(log_domain0, per-round fold_vars)` schedule at 128 QROM bits (`2^64` queries).
     pub fn optimized(num_vars: usize, regime: Regime, zk: bool) -> Result<Self, ScheduleError> {
         Schedule::optimized(num_vars, regime, DEFAULT_TARGET_BITS, zk).map(|schedule| Self { schedule })
