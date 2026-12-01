@@ -1,0 +1,1557 @@
+//! The full-attention mixer of Ternary Bonsai 2.5 27B (layers `i % 4 == 3`) on the two-plane path (`Zm = F_p61 x F_m61`,
+//! [`super::mpc::ring`]): input RMSNorm, the `q_proj` / `k_proj` / `v_proj` projections, per-head `q_norm` / `k_norm`,
+//! partial RoPE, causal GQA softmax attention against a secret KV cache, the sigmoid output gate, `o_proj` and the
+//! residual add. Interface: [`AttnLayer`], [`KvCache2`], [`run_attn_mixer_rns`].
+//!
+//! ## The model (mlx-lm `Qwen3NextAttention`, which `qwen3_5` uses for its full-attention layers)
+//! Per token, `xn = RMSNorm(x) * ln_in` (the pack stores `1 + w`, as for every norm of this MLX conversion), then
+//! `q_proj(xn)` (12,288 rows) read per head as `[q_h (256) | gate_h (256)]` (`reshape(.., 24, 512)` then `split(2)`),
+//! `k = k_proj(xn)`, `v = v_proj(xn)` (1,024 rows each, 4 KV heads of 256). Each `q_h`, `k_g` is RMS-normalized over
+//! its 256 entries and multiplied by `q_norm` / `k_norm`; RoPE (`traditional = False`, `dims = 64` from
+//! `partial_rotary_factor = 0.25`, base `1e7`; the `mrope_section` reduces to plain RoPE for text, all three position
+//! ids being equal) rotates the pairs `(i, i + 32)`, `i < 32`, by `pos * 1e7^(-2i / 64)` and leaves dimensions
+//! `64..256` alone. Query head `h` reads KV head `h / 6`; scores `q.k / 16`, causal, softmax; `o_h = sum_j w_j v_j`;
+//! `o * sigmoid(gate)` (the 6,144-wide concatenation of the heads); `o_proj`; `h1 = x + attn`. [`attn_reference`] is
+//! that formula in `f64`; [`attn_core_hf`] (test) transcribes the mlx code path literally and the two agree on random
+//! inputs (`attn_rns_reference_matches_hf_formula`).
+//!
+//! ## Fixed point (fraction bits) and the gates
+//! | value | scale | how |
+//! |---|---|---|
+//! | `x0` | `2^24` | input |
+//! | `x20` | `2^20` | `trunc_rns`, then `square`, row sums: `\|x\|^2 + D eps` at `2^40` |
+//! | `y_in` | `2^24` | [`rsqrt_wide_r`] (spline seed + Newton steps) |
+//! | `xn` | `2^16` | `mul_rows(x20, y_in)`, `ln_in sqrt(D)` at `2^8` (local), `trunc_rns` by 36 |
+//! | `q`, `gate`, `k`, `v` | `2^37` | rotation and ternary GEMM (local, as `layer_rns`) |
+//! | `q16`, `k16`, `v16` | `2^16` | one `trunc_rns` by 21 |
+//! | `y_qk` | `2^20` | `square`, row sums over 256 (`+ 256 eps`), [`rsqrt_wide_r`] |
+//! | `qn`, `kn` | `2^16` | `mul_rows(q16, y_qk)` (`2^36`), RoPE with `16 * norm weight` folded into its public coefficients at `2^12` (local), `trunc_rns` by 32 |
+//! | `z = q.k` | `2^32`, i.e. the score `s = z / 16` at `2^36` | `matmul_pair` against the cache |
+//! | `m` (row max) | `2^36` | tournament of `max(a, b) = b + relu(a - b)`, relu by `spline_to_v2` to `2^20` (scaled by `2^16` locally) |
+//! | `e = exp(s - m)` | `2^20` | `spline_to_v2` of `exp(u)`, `u = (s - m) / 2^j`, then `j` squarings |
+//! | `S = sum_j e_j` | `2^20` | local |
+//! | `r = 1 / S` | `2^24` | [`rsqrt_wide_r`], `square`, `trunc_rns` |
+//! | `o' = E V` | `2^36` -> `2^20` | `matmul_pair` of the unnormalized weights and the cached values, `trunc_rns` |
+//! | `g' = sigmoid(gate) r` | `2^20` | `spline_to_v2` (`2^20`), `mul_rows` with `r`, `trunc_rns` |
+//! | `o = o' g'` | `2^20` | product, `trunc_rns` |
+//! | `attn` | `2^41` -> `2^24` | rotation and `o_proj` GEMM, `trunc_rns` by 17 |
+//!
+//! ## Softmax: a secret row maximum
+//! The exponent needs a shift `m` with `s_j - m` inside the exp table's window for every key and the largest term not
+//! underflowing. A public shift (the max-free softmax of `dark_attention_3proc`, `c = B` from the score bound) gives
+//! `e^(max_j s_j - B)` for the largest term, and on this model `B` is far above the typical row maximum (measured in
+//! `attn_rns_calibration`), so every weight of such a row underflows. The shift here is a secret approximate row
+//! maximum: a tournament over the row's scores, each node `max(a, b) = b + relu(a - b)` with `relu` read from a
+//! `spline_v2` table, all nodes of a tree level in one call (`ceil(log2 n)` levels for an `n`-key row). Softmax is
+//! exactly invariant under the shift, so the tournament's error does not reach the weights: it only moves the window.
+//! Each node errs by at most `eps_relu` (the table's interpolation error around the kink plus the output truncation's
+//! two units), so `|m - max_j s_j| <= L eps_relu` with `L = ceil(log2 max_ctx)`; [`AttnPlan::new`] asserts
+//! `L eps_relu <= 1`.
+//!
+//! Windows (no range check is needed, because each is implied by a public bound on honest values; a corrupt custodian
+//! cannot move an authenticated value without failing a MAC check):
+//! - Scores. `qn_h = RoPE(16 y q_h * w_q)` with `y <= 1 / sqrt(|q_h|^2 + 256 eps)` (the Newton iteration approaches
+//!   `w^-1/2` from below, `RsqrtSite`), so `|qn_h|_2 <= 16 max|w_q| (1 + rho)` (RoPE is a rotation; `rho` covers its
+//!   coefficients' rounding at `2^-12` and the truncations), and likewise `kn`. Hence `|s| <= B = 16 max|w_q| max|w_k|
+//!   (1 + rho)^2` for every honest score, whatever the input: [`AttnPlan::score_bound`].
+//! - relu input `a - b` (two scores or running maxima): `|a - b| <= 2 B + L eps_relu`, inside `[-2^kw, 2^kw - h)`.
+//! - exp input `s - m`: in `[-(2 B + L eps_relu), L eps_relu]`, inside the window `[2 - 2^ke, 2)` (scaled by `2^-j`).
+//! - `S`: at least the largest term `e^(max - m) >= e^(-L eps_relu) > 1/4`, at most `max_ctx e^(L eps_relu)`; the
+//!   reciprocal's table covers `[1/4, W_s)`.
+//! - `sigmoid(gate)`: `|gate_j| <= |W_j|_2 |xn|_2 <= |W_j|_2 sqrt(D) max|ln_in|` (the rotation is orthonormal, the
+//!   RMSNorm output has norm `sqrt(D)` before its weights): [`AttnPlan::gate_bound`], public.
+//! - `y_qk`: `|q_h|^2 <= |W_h|_F^2 |xn|^2`, again public ([`AttnPlan::qk_ss_bound`]); the Newton steps are counted for
+//!   the calibrated lower end, below which `y` is under-converged (from below: the score bound still holds).
+//! - `y_in`: `|x0|^2` has no public bound (the residual stream); its window is a calibration precondition, as every
+//!   activation table of `layer_rns` ("nothing in the gate enforces the window"), with the margin stated in
+//!   [`AttnPlan::new`]. Outside it `spline_v2` reads a wrapped bucket, without an abort.
+//!
+//! ## Error of the attention weights
+//! With `e_j = e^(s_j - m)`, `w_j = e_j / S`, the computed `e^_j` (`|e^_j - e_j| <= eps_e`: table interpolation and
+//! truncations, amplified `2^j`-fold by the squarings), `S^ = sum_j e^_j` (exact, local) and `r^` with
+//! `|r^ S^ - 1| <= eps_r` (Newton residual plus truncations), the weights the output uses are `w^_j = e^_j r^`, and
+//! `sum_j |w^_j - w_j| <= (1 + eps_r) 2 n eps_e / S^ + eps_r` (`lean/Hfhss/RnsAttention.lean`,
+//! `softmax_weight_l1`), with `S^ >= e^(-L eps_relu) - n eps_e`. [`AttnPlan::weight_l1_bound`] evaluates it.
+//!
+//! ## Cache and matrix products
+//! [`KvCache2`] keeps `kn` (after norm and RoPE) and `v16` per KV head, authenticated in both planes and pair-held by
+//! the evaluators of the fixed dealer [`DA`] (the dealer holds zeros), so a decode step hands over only the new
+//! token's rows; [`Party::matmul_pair_r`] masks the cache afresh in every call. `QK^T` is one batched product per KV
+//! head (`6t x 256` by `256 x Tc`), `E V` one per KV head (`6t x Tc` by `Tc x 256`), the non-causal entries of `E`
+//! authenticated zeros. Every abort is the abort of a gate whose checks are data-independent (MAC checks, sacrifices,
+//! the spline's checks); the mixer adds no comparison or range check of its own.
+
+use super::layer::{RsqrtSite, FX};
+use super::layer_rns::rsqrt_wide_r;
+use super::model::{f32s, sigmoid, signs_i8, TernaryProj, D, EPS};
+use super::mpc::ring::{Arith, Aw, Fm61, Fp61, Plane, Ring, Zm};
+use super::mpc::rnsgates::Au2;
+use super::mpc::ring::linear;
+use super::mpc::*;
+use dark_nonlin::vec_spline3pc::VecSplineTable;
+use dark_pouw::bonsai_ternary_pouw::{BonsaiPacked, GROUP, HADAMARD_BLOCK};
+use hfhss_benches::qwen35_bridge::SafetensorsShard;
+
+/// Query heads.
+pub const NH: usize = 24;
+/// KV heads.
+pub const NKV: usize = 4;
+/// Query heads per KV head.
+pub const GQA: usize = NH / NKV;
+/// Head dimension.
+pub const AHD: usize = 256;
+/// `q_proj` rows: per head the query and the output gate.
+pub const QG: usize = 2 * NH * AHD;
+/// `k_proj`, `v_proj` rows.
+pub const KVD: usize = NKV * AHD;
+/// `o_proj` columns.
+pub const OD: usize = NH * AHD;
+/// Rotary dimensions (`partial_rotary_factor * head_dim`).
+pub const ROT: usize = 64;
+/// RoPE base.
+pub const THETA: f64 = 1e7;
+/// The dealer whose evaluators hold the cache and run the attention products.
+pub const DA: usize = 0;
+/// Scale of the RoPE coefficients.
+const FC: u32 = 12;
+/// Scale of the q / k / v after their first truncation, and of `qn`, `kn`.
+const FQK: u32 = 16;
+/// Scale of the exp outputs `e`, of `S` and of the truncated `E V`.
+const FE: u32 = 20;
+/// Scale of the gated output `o` and of the `sigmoid` output.
+const FO: u32 = 20;
+
+type W = Aw<Zm>;
+
+fn u16s(raw: &[u8]) -> Vec<u16> {
+    raw.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect()
+}
+
+fn u32s(raw: &[u8]) -> Vec<u32> {
+    raw.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
+}
+
+/// Integer `round(v 2^frac)`.
+fn qi(v: f64, frac: u32) -> i128 {
+    (v * (2f64).powi(frac as i32)).round() as i128
+}
+
+fn ceil_log2(v: f64) -> u32 {
+    assert!(v > 0.0);
+    v.log2().ceil().max(0.0) as u32
+}
+
+/// `language_model.model.layers.{layer}.{name}` of the full MLX checkpoint.
+fn tname(layer: usize, name: &str) -> String {
+    format!("language_model.model.layers.{layer}.{name}")
+}
+
+fn load_proj(sh: &SafetensorsShard, layer: usize, name: &str, rows: usize, cols: usize) -> Result<TernaryProj, String> {
+    let words = u32s(&sh.read_raw(&tname(layer, &format!("{name}.weight")))?);
+    let scales = u16s(&sh.read_raw(&tname(layer, &format!("{name}.scales")))?);
+    let biases = u16s(&sh.read_raw(&tname(layer, &format!("{name}.biases")))?);
+    let signs = signs_i8(&f32s(&sh.read_raw(&tname(layer, &format!("{name}.signs")))?));
+    let (codes, scales) = BonsaiPacked { rows, cols, words: &words, scales: &scales, biases: &biases }.ternary().map_err(|e| format!("{name}: {e}"))?;
+    if signs.len() != cols {
+        return Err(format!("{name}: {} signs for {cols} inputs", signs.len()));
+    }
+    Ok(TernaryProj { codes, scales, signs, rows, cols })
+}
+
+fn load_f32(sh: &SafetensorsShard, layer: usize, name: &str, n: usize) -> Result<Vec<f32>, String> {
+    let v = f32s(&sh.read_raw(&tname(layer, name))?);
+    if v.len() != n {
+        return Err(format!("{name}: {} values, expected {n}", v.len()));
+    }
+    Ok(v)
+}
+
+/// Public weights of one full-attention layer's mixer, with its fixed-point plan.
+pub struct AttnLayer {
+    pub layer: usize,
+    pub ln_in: Vec<f32>,
+    pub q_norm: Vec<f32>,
+    pub k_norm: Vec<f32>,
+    pub q: TernaryProj,
+    pub k: TernaryProj,
+    pub v: TernaryProj,
+    pub o: TernaryProj,
+    pub plan: AttnPlan,
+}
+
+impl AttnLayer {
+    /// The layer's `self_attn` and `input_layernorm` tensors from the full checkpoint (`model.safetensors`), with the
+    /// plan for contexts of at most `max_ctx` tokens ([`AttnPlan::new`], calibration of the input norm's window from
+    /// [`InNormCalib::default`]).
+    pub fn load(sh: &SafetensorsShard, layer: usize) -> Result<Self, String> {
+        Self::load_with(sh, layer, DEFAULT_MAX_CTX, InNormCalib::default())
+    }
+
+    pub fn load_with(sh: &SafetensorsShard, layer: usize, max_ctx: usize, cal: InNormCalib) -> Result<Self, String> {
+        if layer % 4 != 3 {
+            return Err(format!("layer {layer} is a linear-attention layer (full attention at i % 4 == 3)"));
+        }
+        let ln_in = load_f32(sh, layer, "input_layernorm.weight", D)?;
+        let q_norm = load_f32(sh, layer, "self_attn.q_norm.weight", AHD)?;
+        let k_norm = load_f32(sh, layer, "self_attn.k_norm.weight", AHD)?;
+        let q = load_proj(sh, layer, "self_attn.q_proj", QG, D)?;
+        let k = load_proj(sh, layer, "self_attn.k_proj", KVD, D)?;
+        let v = load_proj(sh, layer, "self_attn.v_proj", KVD, D)?;
+        let o = load_proj(sh, layer, "self_attn.o_proj", D, OD)?;
+        let plan = AttnPlan::new(&ln_in, &q_norm, &k_norm, &q, &k, max_ctx, cal);
+        Ok(Self { layer, ln_in, q_norm, k_norm, q, k, v, o, plan })
+    }
+}
+
+// =====================================================================================================================
+// f64 reference
+// =====================================================================================================================
+
+/// `inv_freq[i] = THETA^(-2i / ROT)`.
+fn inv_freq(i: usize) -> f64 {
+    THETA.powf(-((2 * i) as f64) / ROT as f64)
+}
+
+/// RoPE of one head vector at position `pos` (`traditional = False`: pairs `(i, i + ROT / 2)`).
+pub fn rope_f64(x: &mut [f64], pos: usize) {
+    for i in 0..ROT / 2 {
+        let a = pos as f64 * inv_freq(i);
+        let (c, s) = (a.cos(), a.sin());
+        let (x1, x2) = (x[i], x[i + ROT / 2]);
+        x[i] = x1 * c - x2 * s;
+        x[i + ROT / 2] = x2 * c + x1 * s;
+    }
+}
+
+fn rms_head(x: &[f64], w: &[f32]) -> Vec<f64> {
+    let inv = 1.0 / (x.iter().map(|v| v * v).sum::<f64>() / x.len() as f64 + EPS).sqrt();
+    x.iter().zip(w).map(|(&v, &g)| v * inv * g as f64).collect()
+}
+
+/// Every intermediate of the reference mixer over positions `0..t`. Scores and weights are listed per row `(r, h)`
+/// (`r` the token, `h` the query head), keys `0..=r`.
+pub struct AttnRef {
+    pub t: usize,
+    pub xn: Vec<f64>,
+    /// After norm and RoPE, `t x NH x AHD`.
+    pub q: Vec<f64>,
+    /// After norm and RoPE, `t x NKV x AHD`.
+    pub k: Vec<f64>,
+    pub v: Vec<f64>,
+    pub gate: Vec<f64>,
+    /// Scores `q.k / 16`.
+    pub s: Vec<f64>,
+    /// Row maxima of `s`.
+    pub smax: Vec<f64>,
+    pub p: Vec<f64>,
+    /// Row sums of `exp(s - smax)`.
+    pub ssum: Vec<f64>,
+    /// Attention output before the gate, `t x OD`.
+    pub o: Vec<f64>,
+    pub gated: Vec<f64>,
+    pub attn: Vec<f64>,
+    pub h1: Vec<f64>,
+}
+
+/// The mixer's core after the projections, in `f64` (the formula of the module doc): `q_raw` `t x NH x AHD`, `k_raw`,
+/// `v` `t x KVD`, positions `0..t`. Returns `(q, k, s, smax, p, ssum, o)`.
+#[allow(clippy::type_complexity)]
+pub fn attn_core_f64(q_raw: &[f64], k_raw: &[f64], v: &[f64], qn: &[f32], kn: &[f32], t: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
+    let mut q = vec![0f64; t * NH * AHD];
+    let mut k = vec![0f64; t * NKV * AHD];
+    for r in 0..t {
+        for h in 0..NH {
+            let o = (r * NH + h) * AHD;
+            let mut row = rms_head(&q_raw[o..o + AHD], qn);
+            rope_f64(&mut row, r);
+            q[o..o + AHD].copy_from_slice(&row);
+        }
+        for g in 0..NKV {
+            let o = (r * NKV + g) * AHD;
+            let mut row = rms_head(&k_raw[o..o + AHD], kn);
+            rope_f64(&mut row, r);
+            k[o..o + AHD].copy_from_slice(&row);
+        }
+    }
+    let scale = 1.0 / (AHD as f64).sqrt();
+    let (mut s, mut smax, mut p, mut ssum) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut o = vec![0f64; t * OD];
+    for r in 0..t {
+        for h in 0..NH {
+            let g = h / GQA;
+            let qh = &q[(r * NH + h) * AHD..(r * NH + h + 1) * AHD];
+            let sc: Vec<f64> = (0..=r).map(|j| qh.iter().zip(&k[(j * NKV + g) * AHD..(j * NKV + g + 1) * AHD]).map(|(a, b)| a * b).sum::<f64>() * scale).collect();
+            let mx = sc.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+            let ex: Vec<f64> = sc.iter().map(|&x| (x - mx).exp()).collect();
+            let sum: f64 = ex.iter().sum();
+            for (j, &e) in ex.iter().enumerate() {
+                let w = e / sum;
+                for i in 0..AHD {
+                    o[r * OD + h * AHD + i] += w * v[j * KVD + g * AHD + i];
+                }
+                p.push(w);
+            }
+            s.extend(sc);
+            smax.push(mx);
+            ssum.push(sum);
+        }
+    }
+    (q, k, s, smax, p, ssum, o)
+}
+
+/// The reference mixer on `x0` (`t x D`, real values) at positions `0..t`.
+pub fn attn_reference(w: &AttnLayer, x0: &[f32], t: usize) -> AttnRef {
+    let xn = super::model::rmsnorm(x0, &w.ln_in, D);
+    let qg = w.q.apply_rotated(&xn, t);
+    let kr = w.k.apply_rotated(&xn, t);
+    let vr = w.v.apply_rotated(&xn, t);
+    let mut q_raw = vec![0f64; t * NH * AHD];
+    let mut gate = vec![0f64; t * OD];
+    for r in 0..t {
+        for h in 0..NH {
+            for i in 0..AHD {
+                q_raw[(r * NH + h) * AHD + i] = qg[r * QG + h * 2 * AHD + i] as f64;
+                gate[r * OD + h * AHD + i] = qg[r * QG + h * 2 * AHD + AHD + i] as f64;
+            }
+        }
+    }
+    let k_raw: Vec<f64> = kr.iter().map(|&x| x as f64).collect();
+    let v: Vec<f64> = vr.iter().map(|&x| x as f64).collect();
+    let (q, k, s, smax, p, ssum, o) = attn_core_f64(&q_raw, &k_raw, &v, &w.q_norm, &w.k_norm, t);
+    let gated: Vec<f64> = o.iter().zip(&gate).map(|(&a, &g)| a * sigmoid(g)).collect();
+    let g32: Vec<f32> = gated.iter().map(|&x| x as f32).collect();
+    let attn: Vec<f64> = w.o.apply_rotated(&g32, t).iter().map(|&x| x as f64).collect();
+    let h1: Vec<f64> = x0.iter().zip(&attn).map(|(&a, &b)| a as f64 + b).collect();
+    AttnRef { t, xn: xn.iter().map(|&x| x as f64).collect(), q, k, v, gate, s, smax, p, ssum, o, gated, attn, h1 }
+}
+
+// =====================================================================================================================
+// Plan
+// =====================================================================================================================
+
+/// Default context bound of the plan (sets the reciprocal's window and the tournament depth).
+pub const DEFAULT_MAX_CTX: usize = 4096;
+
+/// Calibrated window of the input RMSNorm's `|x0|^2` (module doc: no public bound exists), in real units. The plan
+/// covers `[lo / 16, hi * 64]`.
+#[derive(Clone, Copy, Debug)]
+pub struct InNormCalib {
+    pub lo: f64,
+    pub hi: f64,
+}
+
+impl Default for InNormCalib {
+    /// Measured on layer 3 (`attn_rns_calibration`, see the field values there).
+    fn default() -> Self {
+        Self { lo: 1.0, hi: 4096.0 }
+    }
+}
+
+/// An `rsqrt` site for `w` at `2^fw` with `w in [w_lo, w_hi]`: a 4,096-bucket seed table of `max(w, W / 1024)^-1/2`
+/// on `[-W / 1024, W - W / 1024)`, `W` the power of two at or above `w_hi`, and as many Newton steps as the `f64`
+/// simulation of the seed and the iteration ([`newton_steps`]) needs for a relative error below `2^-21` on the whole
+/// range. The output at `2^fy`.
+fn rsqrt_site(w_lo: f64, w_hi: f64, fw: u32, fy: u32) -> RsqrtSite {
+    let wl = ceil_log2(w_hi * 1.0001);
+    let wmax = (2f64).powi(wl as i32);
+    let floor = wmax / 1024.0;
+    let table = VecSplineTable::from_fn(12, 10, 2, 46, -floor, wmax, move |w: f64| 1.0 / w.max(floor).sqrt());
+    let newton = newton_steps(&table, w_lo, w_hi, (2f64).powi(-21));
+    let y_int_bits = ((1.0 / w_lo.min(floor).sqrt()).log2().ceil().max(0.0) as u32) + 1;
+    let w_val_bits = fw + wl + 1;
+    assert!(w_val_bits <= 58, "rsqrt site: w below 2^{wl} at 2^{fw} needs {w_val_bits} bits");
+    RsqrtSite { table, fw, w_val_bits, fy, y_int_bits, newton, fwn: fw.min(30) }
+}
+
+/// The table's value at `w` (both adjacent-bucket readings of the two-sided window, the larger one: the iteration is
+/// slowest from the furthest seed below and the overshoot is largest from the furthest above).
+fn seed_at(table: &VecSplineTable, w: f64) -> (f64, f64) {
+    let xr = ((w - table.x_min) / table.tick()).round() as i64;
+    let f = 1i64 << table.frac_bits;
+    let (b, low) = ((xr >> table.frac_bits) as usize, xr & (f - 1));
+    let y0 = table.decode(table.eval_bucket_fp61(b, low));
+    let y1 = table.decode(table.eval_bucket_fp61(b + 1, low - f));
+    (y0.min(y1), y0.max(y1))
+}
+
+/// Newton steps `y <- y (3 - w y^2) / 2` from the table's seed until `|y sqrt(w) - 1| <= tol` for every `w` of a
+/// geometric grid of `[w_lo, w_hi]` (and both seed readings); panics if a seed diverges.
+pub fn newton_steps(table: &VecSplineTable, w_lo: f64, w_hi: f64, tol: f64) -> usize {
+    let n = 4000;
+    let mut worst = 0;
+    for i in 0..=n {
+        let w = w_lo * (w_hi / w_lo).powf(i as f64 / n as f64);
+        let (a, b) = seed_at(table, w);
+        for y0 in [a, b] {
+            assert!(y0 > 0.0 && y0 * y0 * w < 3.0, "rsqrt seed {y0} at w = {w} diverges");
+            let mut y = y0;
+            let mut k = 0;
+            while ((y * w.sqrt()) - 1.0).abs() > tol {
+                y = y * (3.0 - w * y * y) / 2.0;
+                k += 1;
+                assert!(k < 60, "rsqrt: no convergence at w = {w}");
+            }
+            worst = worst.max(k);
+        }
+    }
+    worst
+}
+
+/// Public parameters of one layer's mixer: tables, sites, bounds and the declared truncation input bounds.
+pub struct AttnPlan {
+    pub max_ctx: usize,
+    pub ln_in: Vec<i128>,
+    pub rs_in: RsqrtSite,
+    pub rs_qk: RsqrtSite,
+    pub rs_s: RsqrtSite,
+    pub sigmoid: VecSplineTable,
+    pub relu: VecSplineTable,
+    pub exp: VecSplineTable,
+    /// Squarings after the exp table (`u = (s - m) / 2^exp_sq`).
+    pub exp_sq: u32,
+    /// Score bound `B` (module doc).
+    pub score_bound: f64,
+    /// `max_j |gate_j|` from the weights.
+    pub gate_bound: f64,
+    /// `max_h |q_h|^2`, `max_g |k_g|^2` from the weights.
+    pub qk_ss_bound: f64,
+    /// Bound on the tournament's error `|m - max_j s_j|`.
+    pub max_err: f64,
+    /// relu window `[-2^kw, 2^kw)`.
+    pub kw: u32,
+    /// exp window `[2 - 2^ke, 2)` in `s - m`.
+    pub ke: u32,
+    /// Sup error of the exp table (in `e`, after the squarings, before truncations).
+    pub exp_err: f64,
+    /// RoPE coefficient rounding factor `rho`.
+    pub rho: f64,
+    /// `max(max|w_q|, max|w_k|)`.
+    pub norm_max: f64,
+}
+
+/// `max_j |W_j|_2` of a projection's rows `rows` (rotated basis: the Hadamard rotation is orthonormal).
+fn row_norm_max(p: &TernaryProj, rows: impl Iterator<Item = usize>) -> f64 {
+    let g = p.cols / GROUP;
+    rows.map(|j| (0..p.cols).map(|c| (p.codes[j * p.cols + c] as f64 * p.scales[j * g + c / GROUP] as f64).powi(2)).sum::<f64>().sqrt()).fold(0.0, f64::max)
+}
+
+impl AttnPlan {
+    pub fn new(ln_in: &[f32], q_norm: &[f32], k_norm: &[f32], q: &TernaryProj, k: &TernaryProj, max_ctx: usize, cal: InNormCalib) -> Self {
+        let sd = (D as f64).sqrt();
+        let gmax = ln_in.iter().map(|g| g.abs() as f64).fold(0.0, f64::max);
+        let xn_norm = sd * gmax;
+        // Gate rows: 256..512 of every 512-row head block.
+        let wg = row_norm_max(q, (0..QG).filter(|j| j % (2 * AHD) >= AHD));
+        let gate_bound = wg * xn_norm * 1.001;
+        // |q_h|^2 <= |W_h|_F^2 |xn|^2 per head block.
+        let frob = |p: &TernaryProj, j0: usize| -> f64 {
+            let g = p.cols / GROUP;
+            (j0..j0 + AHD).map(|j| (0..p.cols).map(|c| (p.codes[j * p.cols + c] as f64 * p.scales[j * g + c / GROUP] as f64).powi(2)).sum::<f64>()).sum::<f64>()
+        };
+        let fq = (0..NH).map(|h| frob(q, h * 2 * AHD)).fold(0.0, f64::max);
+        let fk = (0..NKV).map(|g| frob(k, g * AHD)).fold(0.0, f64::max);
+        let qk_ss_bound = fq.max(fk) * xn_norm * xn_norm * 1.001;
+        let mq = q_norm.iter().map(|g| g.abs() as f64).fold(0.0, f64::max);
+        let mk = k_norm.iter().map(|g| g.abs() as f64).fold(0.0, f64::max);
+        // RoPE coefficients are rounded to 2^-12 on |16 w| >= 16 min|w|; the rotation's operator norm grows by at most
+        // the coefficient error over the smallest weight, plus the truncations' units.
+        let wmin = q_norm.iter().chain(k_norm).map(|g| g.abs() as f64).fold(f64::INFINITY, f64::min).max(1e-3);
+        let rho = 2.0 * (2f64).powi(-(FC as i32)) / (16.0 * wmin) + 1e-4;
+        let score_bound = 16.0 * mq * mk * (1.0 + rho).powi(2) + 1e-3;
+        // Tournament depth and relu table.
+        let depth = ceil_log2(max_ctx as f64).max(1);
+        let kw = ceil_log2(2.0 * score_bound + 2.0);
+        let relu = VecSplineTable::from_fn(12, 10, 2, 40, -(2f64).powi(kw as i32), (2f64).powi(kw as i32 + 1), |d: f64| d.max(0.0));
+        let relu_err = relu.sup_error(|d: f64| d.max(0.0)) + 2.0 * (2f64).powi(-20);
+        let max_err = depth as f64 * relu_err;
+        assert!(max_err <= 1.0, "tournament error bound {max_err} above 1 (relu window 2^{kw}, depth {depth})");
+        // exp window [2 - 2^ke, 2) in s - m; the smallest number of squarings whose table error, amplified, is below
+        // 2^-16 (the e^2 factor: the largest value the window admits).
+        let ke = ceil_log2(2.0 * score_bound + max_err + 2.0 + 1.0);
+        let mut pick = None;
+        for j in 0..=4u32 {
+            let lo = (2.0 - (2f64).powi(ke as i32)) / (2f64).powi(j as i32);
+            let width = (2f64).powi(ke as i32 - j as i32);
+            let tab = VecSplineTable::from_fn(12, 10, 2, 46, lo, width, |u: f64| u.exp());
+            // Relative error of exp(u) amplified by 2^j through the squarings, at the window's top e^2.
+            let err = tab.sup_error(|u: f64| u.exp()) * (2f64).powi(j as i32) * (2.0f64).exp().powf(1.0 - 1.0 / (2f64).powi(j as i32));
+            if err <= (2f64).powi(-16) || j == 4 {
+                pick = Some((j, tab, err));
+                break;
+            }
+        }
+        let (exp_sq, exp, exp_err) = pick.unwrap();
+        let sigmoid_t = VecSplineTable::from_fn(12, 10, 2, 46, -(2f64).powi(ceil_log2(gate_bound + 1.0) as i32), (2f64).powi(ceil_log2(gate_bound + 1.0) as i32 + 1), sigmoid);
+        // Sites. q / k: |q16|^2 + 256 eps at 2^32; the calibrated lower end of |q_h|^2 (measured above 2^-4 on layer 3)
+        // with a 2^4 margin.
+        let rs_qk = rsqrt_site(2f64.powi(-8), qk_ss_bound.max(1.0), 2 * FQK, 20);
+        let rs_in = rsqrt_site(cal.lo / 16.0, cal.hi * 64.0, 40, 24);
+        let s_hi = max_ctx as f64 * max_err.exp() * 1.01;
+        let rs_s = rsqrt_site(0.25, s_hi, FE, 24);
+        Self {
+            max_ctx,
+            ln_in: ln_in.iter().map(|&g| qi(g as f64 * sd, 8)).collect(),
+            rs_in,
+            rs_qk,
+            rs_s,
+            sigmoid: sigmoid_t,
+            relu,
+            exp,
+            exp_sq,
+            score_bound,
+            gate_bound,
+            qk_ss_bound,
+            max_err,
+            kw,
+            ke,
+            exp_err,
+            rho,
+            norm_max: mq.max(mk),
+        }
+    }
+
+    /// `sum_j |w^_j - w_j|` for an `n`-key row (module doc), with `eps_e` the exp error (table plus the truncation units,
+    /// amplified by the squarings) and `eps_r` the reciprocal's relative error (Newton tolerance `2^-21` plus truncation
+    /// units).
+    pub fn weight_l1_bound(&self, n: usize) -> f64 {
+        let ulp = (2f64).powi(-(FE as i32));
+        let eps_e = self.exp_err + 2.0 * ulp * (2f64).powi(self.exp_sq as i32 + 1);
+        let eps_r = (2f64).powi(-20) + 4.0 * (2f64).powi(-20);
+        let shat = (-self.max_err).exp() - n as f64 * eps_e;
+        assert!(shat > 0.0);
+        (1.0 + eps_r) * 2.0 * n as f64 * eps_e / shat + eps_r
+    }
+}
+
+// =====================================================================================================================
+// The mixer
+// =====================================================================================================================
+
+/// Per-layer secret KV cache: per KV head, `len x AHD` keys (after norm and RoPE, `2^16`) and values (`2^16`), both planes,
+/// pair-held by [`DA`]'s evaluators.
+pub struct KvCache2 {
+    pub k: Vec<W>,
+    pub v: Vec<W>,
+    len: usize,
+}
+
+impl Default for KvCache2 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl KvCache2 {
+    pub fn new() -> Self {
+        Self { k: vec![W::default(); NKV], v: vec![W::default(); NKV], len: 0 }
+    }
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+fn tv(p: &mut Party, x: &W, vb: u32, s: u32) -> W {
+    if s == 0 {
+        return x.clone();
+    }
+    Zm::trunc(p, x, vb, s, None)
+}
+
+fn scale(x: &W, c: i128) -> W {
+    let k = Zm::from_i128(c);
+    W { v: x.v.iter().map(|&e| Zm::mul(e, k)).collect(), m: x.m.iter().map(|&e| Zm::mul(e, k)).collect() }
+}
+
+fn spline_to(p: &mut Party, table: &VecSplineTable, x: &W, in_frac: u32, val_bits: u32, out_frac: u32, out_int_bits: u32) -> W {
+    let tables = [table.clone()];
+    let spec = SplineSpec { tables: &tables, tab_of: None, in_frac, val_bits };
+    (&p.spline_to_v2(&spec, &x.to_au2(), out_frac, out_int_bits)).into()
+}
+
+fn rotate_w(x: &W, t: usize, signs: &[i8]) -> W {
+    x.lin(|v| linear::rotate::<Fp61>(v, t, signs, HADAMARD_BLOCK), |v| linear::rotate::<Fm61>(v, t, signs, HADAMARD_BLOCK))
+}
+
+fn gemm_w(proj: &TernaryProj, q: &[i128], x: &W, t: usize) -> W {
+    x.lin(|v| linear::gemm::<Fp61>(&proj.codes, q, proj.rows, proj.cols, v, t), |v| linear::gemm::<Fm61>(&proj.codes, q, proj.rows, proj.cols, v, t))
+}
+
+fn row_sums_w(x: &W, group: usize) -> W {
+    x.lin(|v| linear::row_sums::<Fp61>(v, group), |v| linear::row_sums::<Fm61>(v, group))
+}
+
+/// Sums of consecutive segments of lengths `lens`.
+fn seg_sums(x: &W, lens: &[usize]) -> W {
+    let f = |v: &[(u64, u64)]| -> Vec<(u64, u64)> {
+        let mut out = Vec::with_capacity(lens.len());
+        let mut at = 0;
+        for &n in lens {
+            out.push(v[at..at + n].iter().fold(Zm::zero(), |s, &e| Zm::add(s, e)));
+            at += n;
+        }
+        out
+    };
+    W { v: f(&x.v), m: f(&x.m) }
+}
+
+fn qscales(p: &TernaryProj) -> Vec<i128> {
+    p.scales.iter().map(|&s| qi(s as f64, 16)).collect()
+}
+
+/// Per row of `AHD` entries: `out_i = a_i x_i + b_i x_partner(i)` (partner `i + 32` for `i < 32`, `i - 32` for
+/// `32 <= i < 64`, none above), the RoPE at the row's position with `16 w` (the norm weight) folded in, at `2^FC`.
+struct RopeRow {
+    a: Vec<i128>,
+    b: Vec<i128>,
+}
+
+fn rope_row(pos: usize, w: &[f32]) -> RopeRow {
+    let mut a = vec![0i128; AHD];
+    let mut b = vec![0i128; ROT];
+    let c16 = |i: usize| 16.0 * w[i] as f64;
+    for i in 0..ROT / 2 {
+        let ang = pos as f64 * inv_freq(i);
+        let (c, s) = (ang.cos(), ang.sin());
+        let j = i + ROT / 2;
+        a[i] = qi(c16(i) * c, FC);
+        b[i] = qi(-c16(j) * s, FC);
+        a[j] = qi(c16(j) * c, FC);
+        b[j] = qi(c16(i) * s, FC);
+    }
+    for i in ROT..AHD {
+        a[i] = qi(c16(i), FC);
+    }
+    RopeRow { a, b }
+}
+
+fn rope_apply<F: Plane>(x: &[u64], rows: &[RopeRow]) -> Vec<u64> {
+    let mut out = vec![0u64; x.len()];
+    for (r, rr) in rows.iter().enumerate() {
+        let xr = &x[r * AHD..(r + 1) * AHD];
+        let o = &mut out[r * AHD..(r + 1) * AHD];
+        for i in 0..AHD {
+            let mut acc = F::mul(F::from_i128(rr.a[i]), xr[i]);
+            if i < ROT {
+                let pi = if i < ROT / 2 { i + ROT / 2 } else { i - ROT / 2 };
+                acc = F::add(acc, F::mul(F::from_i128(rr.b[i]), xr[pi]));
+            }
+            o[i] = acc;
+        }
+    }
+    out
+}
+
+/// Retarget the tamper class `alias` of the deviation suite to the primitive's own class `class` for the calls in `f`
+/// (so a deviation can name one site of the mixer: `attn_qk_open`, `attn_av_triple`).
+fn site_tamper<T>(p: &mut Party, alias: &str, class: &str, f: impl FnOnce(&mut Party) -> T) -> T {
+    let hit = p.tamper.as_deref() == Some(alias);
+    if hit {
+        p.tamper = Some(class.into());
+    }
+    let r = f(p);
+    if hit {
+        p.tamper = Some(alias.into());
+    }
+    r
+}
+
+/// Diagnostic hook: called at every custodian with a name, the scale and the value; the tests open the value. Never
+/// pass one in a deployment (it opens intermediates).
+pub type Trace<'a> = Option<&'a mut dyn FnMut(&mut Party, &str, u32, &W)>;
+
+/// Input RMSNorm, projections, q / k norms, RoPE, causal GQA softmax attention against the cache plus the new tokens,
+/// sigmoid output gate, `o_proj`, residual add (module doc). `x0`: `t x D` residual at `2^24`, both planes; positions
+/// `pos0 .. pos0 + t` (`pos0` must equal `cache.len()`); appends the new tokens' K and V to `cache`. Returns
+/// `h1 = x0 + attn(x0)` at `2^24`.
+pub fn run_attn_mixer_rns(p: &mut Party, w: &AttnLayer, x0: &Au2, cache: &mut KvCache2, pos0: usize) -> Au2 {
+    run_attn_mixer_traced(p, w, &W::from(x0), cache, pos0, None).to_au2()
+}
+
+/// [`run_attn_mixer_rns`] on an [`Aw`] with the diagnostic [`Trace`].
+pub fn run_attn_mixer_traced(p: &mut Party, w: &AttnLayer, x0: &W, cache: &mut KvCache2, pos0: usize, mut trace: Trace) -> W {
+    let pl = &w.plan;
+    assert_eq!(x0.len() % D, 0);
+    let t = x0.len() / D;
+    assert!(t > 0);
+    assert_eq!(pos0, cache.len(), "attention positions must continue the cache");
+    let tc = pos0 + t;
+    assert!(tc <= pl.max_ctx, "context {tc} beyond the plan's {}", pl.max_ctx);
+    let mut tr = |p: &mut Party, name: &str, frac: u32, v: &W| {
+        if let Some(f) = trace.as_mut() {
+            f(p, name, frac, v);
+        }
+    };
+
+    // ---- input RMSNorm ----
+    p.stage("attn_rmsnorm_in");
+    // |x0| < 2^6 on layer 3 (calibration), so x20 below 2^27.
+    let x20 = tv(p, x0, FX + 7, FX - 20);
+    let sq = p.square_r(&x20); // 2^40
+    let ss = row_sums_w(&sq, D);
+    let wv = p.add_const_r(&ss, Zm::from_i128(qi(D as f64 * EPS, 40)));
+    let y = rsqrt_wide_r(p, &pl.rs_in, &wv); // 2^24
+    let prd = p.mul_rows_r(&x20, &y, D); // 2^44, |.| <= 2^44 (x y <= 1)
+    let prd = prd.lin(|v| linear::scale_cols::<Fp61>(v, &pl.ln_in), |v| linear::scale_cols::<Fm61>(v, &pl.ln_in)); // 2^52
+    // |xn| < 2^6 on layer 3 (calibration; the rigorous bound is max|g| sqrt(D)).
+    let xn = tv(p, &prd, 52 + 6, 52 - FQK);
+    tr(p, "xn", FQK, &xn);
+
+    // ---- projections (local) ----
+    p.stage("attn_proj");
+    let xr = rotate_w(&xn, t, &w.q.signs);
+    let qg = gemm_w(&w.q, &qscales(&w.q), &xr, t); // 2^37
+    let xk = if w.k.signs == w.q.signs { xr.clone() } else { rotate_w(&xn, t, &w.k.signs) };
+    let kr = gemm_w(&w.k, &qscales(&w.k), &xk, t);
+    let xv = if w.v.signs == w.q.signs { xr } else { rotate_w(&xn, t, &w.v.signs) };
+    let vr = gemm_w(&w.v, &qscales(&w.v), &xv, t);
+    // q rows (r, h), then k rows (r, g), then v rows (r, g).
+    let mut qkv_idx: Vec<usize> = Vec::with_capacity(t * (NH + 2 * NKV) * AHD);
+    for r in 0..t {
+        for h in 0..NH {
+            qkv_idx.extend(r * QG + h * 2 * AHD..r * QG + h * 2 * AHD + AHD);
+        }
+    }
+    let gate_idx: Vec<usize> = (0..t).flat_map(|r| (0..NH).flat_map(move |h| r * QG + h * 2 * AHD + AHD..r * QG + (h + 1) * 2 * AHD)).collect();
+    let gate = qg.gather(&gate_idx); // t x OD, (r, h, i)
+    let mut qkv = qg.gather(&qkv_idx);
+    qkv.extend(&kr);
+    qkv.extend(&vr);
+    tr(p, "gate", 37, &gate);
+
+    // ---- gate sigmoid (off the attention's path) ----
+    p.stage("attn_gate_sigmoid");
+    let gb = ceil_log2(pl.gate_bound + 1.0);
+    let sig = spline_to(p, &pl.sigmoid, &gate, 37, 37 + gb + 1, FO, 1); // 2^20
+    tr(p, "sig", FO, &sig);
+
+    // ---- q / k norms and RoPE ----
+    p.stage("attn_qk_norm");
+    // |q|, |k|, |v| < 2^8 on layer 3 (calibration): 37 + 9 bits.
+    let qkv16 = tv(p, &qkv, 37 + 9, 37 - FQK);
+    let nq = t * NH * AHD;
+    let nk = t * NKV * AHD;
+    let qk16 = qkv16.range(0..nq + nk);
+    let v16 = qkv16.range(nq + nk..nq + 2 * nk);
+    let sq = p.square_r(&qk16); // 2^32
+    let ss = row_sums_w(&sq, AHD);
+    let wv = p.add_const_r(&ss, Zm::from_i128(qi(AHD as f64 * EPS, 2 * FQK)));
+    let y = rsqrt_wide_r(p, &pl.rs_qk, &wv); // 2^20
+    let prd = p.mul_rows_r(&qk16, &y, AHD); // 2^36
+    let mut rows: Vec<RopeRow> = Vec::with_capacity(t * (NH + NKV));
+    for r in 0..t {
+        for _h in 0..NH {
+            rows.push(rope_row(pos0 + r, &w.q_norm));
+        }
+    }
+    for r in 0..t {
+        for _g in 0..NKV {
+            rows.push(rope_row(pos0 + r, &w.k_norm));
+        }
+    }
+    let rot = prd.lin(|v| rope_apply::<Fp61>(v, &rows), |v| rope_apply::<Fm61>(v, &rows)); // 2^48
+    // |qn| <= 16 sqrt(2) max|w| (module doc), at 2^48.
+    let qkn = tv(p, &rot, 48 + ceil_log2(16.0 * 1.5 * pl.norm_max) + 1, 48 - FQK); // 2^16
+    tr(p, "q", FQK, &qkn.range(0..nq));
+    tr(p, "k", FQK, &qkn.range(nq..nq + nk));
+    tr(p, "v", FQK, &v16);
+
+    // ---- hand the new rows to the pair, append to the cache ----
+    p.stage("attn_kv_append");
+    let mut cat = qkn.clone();
+    cat.extend(&v16);
+    let cat = p.to_pair_r(&cat, DA);
+    let qn = cat.range(0..nq);
+    let kn = cat.range(nq..nq + nk);
+    let vn = cat.range(nq + nk..nq + 2 * nk);
+    for r in 0..t {
+        for g in 0..NKV {
+            let o = (r * NKV + g) * AHD;
+            cache.k[g].extend(&kn.range(o..o + AHD));
+            cache.v[g].extend(&vn.range(o..o + AHD));
+        }
+    }
+    cache.len = tc;
+
+    // ---- scores ----
+    p.stage("attn_scores");
+    let xs: Vec<W> = (0..NKV).map(|g| qn.gather(&(0..t).flat_map(|r| (0..GQA).flat_map(move |hh| (r * NH + g * GQA + hh) * AHD..(r * NH + g * GQA + hh + 1) * AHD)).collect::<Vec<_>>())).collect();
+    let ys: Vec<W> = (0..NKV).map(|g| cache.k[g].gather(&(0..AHD * tc).map(|i| (i % tc) * AHD + i / tc).collect::<Vec<_>>())).collect();
+    let zs = site_tamper(p, "attn_qk_open", "matmul_open", |p| p.matmul_pair_r(DA, &xs, &ys, GQA * t, AHD, tc, false)); // 2^32 = s 2^36
+    // Rows rho = r NH + h, keys 0 ..= pos0 + r.
+    let lens: Vec<usize> = (0..t * NH).map(|rho| pos0 + rho / NH + 1).collect();
+    let mut zflat = W::default();
+    for z in &zs {
+        zflat.extend(z);
+    }
+    let mut zidx = Vec::with_capacity(lens.iter().sum());
+    for r in 0..t {
+        for h in 0..NH {
+            let (g, hh) = (h / GQA, h % GQA);
+            let base = g * GQA * t * tc + (r * GQA + hh) * tc;
+            zidx.extend(base..base + pos0 + r + 1);
+        }
+    }
+    let z = zflat.gather(&zidx);
+    tr(p, "s", 36, &z);
+
+    // ---- secret row maximum: tournament of relu splines ----
+    p.stage("attn_max");
+    let mut vals = z.clone();
+    let mut lists: Vec<Vec<usize>> = Vec::with_capacity(lens.len());
+    let mut at = 0;
+    for &n in &lens {
+        lists.push((at..at + n).collect());
+        at += n;
+    }
+    while lists.iter().any(|l| l.len() > 1) {
+        let (mut ai, mut bi, mut carry) = (Vec::new(), Vec::new(), Vec::new());
+        // Per row: its pairs, then its carried element.
+        let mut shape: Vec<(usize, bool)> = Vec::with_capacity(lists.len());
+        for l in &lists {
+            let np = l.len() / 2;
+            for k in 0..np {
+                ai.push(l[2 * k]);
+                bi.push(l[2 * k + 1]);
+            }
+            let odd = l.len() % 2 == 1;
+            if odd {
+                carry.push(l[l.len() - 1]);
+            }
+            shape.push((np, odd));
+        }
+        let (a, b) = (vals.gather(&ai), vals.gather(&bi));
+        let d = a.sub(&b);
+        let rl = spline_to(p, &pl.relu, &d, 36, 36 + pl.kw + 1, 20, pl.kw + 1); // 2^20
+        let mx = b.add(&scale(&rl, 1 << 16)); // 2^36
+        let np_total = ai.len();
+        let mut next = mx;
+        next.extend(&vals.gather(&carry));
+        let (mut pi, mut ci) = (0, np_total);
+        lists = shape
+            .iter()
+            .map(|&(np, odd)| {
+                let mut l: Vec<usize> = (pi..pi + np).collect();
+                pi += np;
+                if odd {
+                    l.push(ci);
+                    ci += 1;
+                }
+                l
+            })
+            .collect();
+        vals = next;
+    }
+    let m = vals.gather(&lists.iter().map(|l| l[0]).collect::<Vec<_>>());
+    tr(p, "m", 36, &m);
+
+    // ---- exponent ----
+    p.stage("attn_exp");
+    let row_of: Vec<usize> = lens.iter().enumerate().flat_map(|(rho, &n)| std::iter::repeat(rho).take(n)).collect();
+    let xe = z.sub(&m.gather(&row_of)); // s - m at 2^36, i.e. u = (s - m) / 2^j at 2^(36 + j)
+    let j = pl.exp_sq;
+    let mut e = if j == 0 {
+        spline_to(p, &pl.exp, &xe, 36, 36 + pl.ke + 1, FE, 3)
+    } else {
+        spline_to(p, &pl.exp, &xe, 36 + j, 36 + pl.ke + 1, 24, 3)
+    };
+    for k in 0..j {
+        let sq = p.square_r(&e); // 2^48
+        e = tv(p, &sq, 48 + 6, if k + 1 == j { 48 - FE } else { 24 });
+    }
+    tr(p, "e", FE, &e);
+    let s_sum = seg_sums(&e, &lens); // 2^20
+    tr(p, "S", FE, &s_sum);
+
+    // ---- reciprocal of the row sum ----
+    p.stage("attn_recip");
+    let yr = rsqrt_wide_r(p, &pl.rs_s, &s_sum); // 2^24, < 2
+    let r2 = p.square_r(&yr); // 2^48
+    let rcp = tv(p, &r2, 48 + 3, 24); // 2^24
+    tr(p, "r", 24, &rcp);
+
+    // ---- E V ----
+    p.stage("attn_av");
+    let ep = p.to_pair_r(&e, DA);
+    let mut es: Vec<W> = (0..NKV).map(|_| W::zeros(GQA * t * tc)).collect();
+    let mut at = 0;
+    for r in 0..t {
+        for h in 0..NH {
+            let (g, hh) = (h / GQA, h % GQA);
+            let n = pos0 + r + 1;
+            let base = (r * GQA + hh) * tc;
+            es[g].v[base..base + n].copy_from_slice(&ep.v[at..at + n]);
+            es[g].m[base..base + n].copy_from_slice(&ep.m[at..at + n]);
+            at += n;
+        }
+    }
+    let ou = site_tamper(p, "attn_av_triple", "mm_triple", |p| p.matmul_pair_r(DA, &es, &cache.v, GQA * t, tc, AHD, false)); // 2^36
+    let mut o_idx = vec![0usize; t * OD];
+    let mut oflat = W::default();
+    for x in &ou {
+        oflat.extend(x);
+    }
+    for r in 0..t {
+        for h in 0..NH {
+            let (g, hh) = (h / GQA, h % GQA);
+            for i in 0..AHD {
+                o_idx[r * OD + h * AHD + i] = g * GQA * t * AHD + (r * GQA + hh) * AHD + i;
+            }
+        }
+    }
+    let ou = oflat.gather(&o_idx); // (r, h, i)
+    // |o'| <= S max|v| < max_ctx e 2^8.
+    let sbits = ceil_log2(pl.max_ctx as f64 * 3.0);
+    tr(p, "o_raw", 36, &ou);
+    let ou20 = tv(p, &ou, 36 + sbits + 8, 36 - FO); // 2^20
+    tr(p, "o_unnorm", FO, &ou20);
+
+    // ---- normalization and gate ----
+    p.stage("attn_gate");
+    let gr = p.mul_rows_r(&sig, &rcp, AHD); // 2^44, sigmoid r <= r < 4
+    let gr = tv(p, &gr, 44 + 3, 24); // 2^20
+    let o = p.mul_r(&ou20, &gr); // 2^40, |o r| <= max|v|
+    let gated = tv(p, &o, 40 + 9, 20); // 2^20
+    tr(p, "gated", FO, &gated);
+
+    // ---- o_proj and residual ----
+    p.stage("attn_out");
+    let orot = rotate_w(&gated, t, &w.o.signs); // 2^25
+    let attn = gemm_w(&w.o, &qscales(&w.o), &orot, t); // 2^41
+    let attn24 = tv(p, &attn, 41 + 7, 41 - FX);
+    tr(p, "attn", FX, &attn24);
+    let h1 = x0.add(&attn24);
+    tr(p, "h1", FX, &h1);
+    if p.fire("attn_kv_cache") {
+        // A cache share changed after this call's last use: only the next call reads it.
+        cache.k[0].v[0] = Zm::add(cache.k[0].v[0], Zm::from_i128(TAMPER_DELTA as i128));
+    }
+    p.stage("attn_done");
+    h1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::model::{cosine, reference_forward, Dense, Layer0, CONV_K, HD, I, NV, QKV, VAL_DIM};
+    use super::*;
+    use crate::net::{Link, Mesh, Stream};
+    use dark_nonlin::rns_trunc::{crt_centered, p61_inv_mod_m61};
+    use dark_nonlin::turboshake::turboshake128;
+    use dark_pouw::bonsai_ternary_pouw::{f16_to_f32, signed_fwht_f32};
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::path::PathBuf;
+    use std::sync::{Arc, OnceLock};
+
+    // ---------------------------------------------------------------------------------------------------------------
+    // The f64 reference against a literal transcription of the mlx code path
+    // ---------------------------------------------------------------------------------------------------------------
+
+    /// `Qwen3NextAttention.__call__` after the projections, transcribed literally: `nn.RMSNorm` per head, `nn.RoPE(64,
+    /// traditional=False)` as `x * cos + rotate_half(x) * sin` on the first 64 dimensions with `freqs` concatenated
+    /// twice, `repeat_kv` for GQA, scores with an additive `-inf` causal mask, `softmax` as `exp / sum exp`.
+    fn attn_core_hf(q_raw: &[f64], k_raw: &[f64], v: &[f64], qn: &[f32], kn: &[f32], t: usize) -> Vec<f64> {
+        let norm = |x: &[f64], w: &[f32]| -> Vec<f64> {
+            let ms = x.iter().map(|a| a * a).sum::<f64>() / x.len() as f64;
+            x.iter().zip(w).map(|(a, &g)| g as f64 * (a / (ms + 1e-6).sqrt())).collect()
+        };
+        let rope = |x: &[f64], pos: usize| -> Vec<f64> {
+            let half = ROT / 2;
+            let freqs: Vec<f64> = (0..half).map(|i| 1.0 / THETA.powf((2 * i) as f64 / ROT as f64)).collect();
+            let emb: Vec<f64> = freqs.iter().chain(freqs.iter()).map(|f| pos as f64 * f).collect();
+            let rot_half: Vec<f64> = (0..ROT).map(|i| if i < half { -x[i + half] } else { x[i - half] }).collect();
+            let mut out = x.to_vec();
+            for i in 0..ROT {
+                out[i] = x[i] * emb[i].cos() + rot_half[i] * emb[i].sin();
+            }
+            out
+        };
+        let qh = |r: usize, h: usize| rope(&norm(&q_raw[(r * NH + h) * AHD..(r * NH + h + 1) * AHD], qn), r);
+        let kh = |r: usize, g: usize| rope(&norm(&k_raw[(r * NKV + g) * AHD..(r * NKV + g + 1) * AHD], kn), r);
+        let mut out = vec![0f64; t * OD];
+        for h in 0..NH {
+            // repeat_kv: query head h reads kv head h // n_rep.
+            let g = h / (NH / NKV);
+            for r in 0..t {
+                let q = qh(r, h);
+                let scores: Vec<f64> = (0..t).map(|j| if j > r { f64::NEG_INFINITY } else { q.iter().zip(&kh(j, g)).map(|(a, b)| a * b).sum::<f64>() * (AHD as f64).powf(-0.5) }).collect();
+                let ex: Vec<f64> = scores.iter().map(|s| s.exp()).collect();
+                let z: f64 = ex.iter().sum();
+                for j in 0..t {
+                    for i in 0..AHD {
+                        out[r * OD + h * AHD + i] += ex[j] / z * v[j * KVD + g * AHD + i];
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn attn_rns_reference_matches_hf_formula() {
+        let t = 7;
+        let mut s = Stream::new(&[3u8; 32], "attn/ref", 0);
+        let mut unif = |n: usize, sd: f64| -> Vec<f64> { (0..n).map(|_| ((s.below(1 << 20) as f64 / (1u64 << 20) as f64) - 0.5) * 3.46 * sd).collect() };
+        let q_raw = unif(t * NH * AHD, 2.0);
+        let k_raw = unif(t * KVD, 2.0);
+        let v = unif(t * KVD, 1.0);
+        let qn: Vec<f32> = unif(AHD, 1.0).iter().map(|x| (1.0 + x) as f32).collect();
+        let kn: Vec<f32> = unif(AHD, 1.0).iter().map(|x| (1.0 + x) as f32).collect();
+        let (_, _, sc, _, p, _, o) = attn_core_f64(&q_raw, &k_raw, &v, &qn, &kn, t);
+        let o_hf = attn_core_hf(&q_raw, &k_raw, &v, &qn, &kn, t);
+        let err = o.iter().zip(&o_hf).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+        assert!(err < 1e-9, "reference and mlx transcription differ by {err}");
+        // The inputs exercise the softmax: some row is far from uniform, and the scores are not small.
+        assert!(p.iter().cloned().fold(0.0, f64::max) > 0.5, "flat softmax: the comparison would not see a weight error");
+        assert!(sc.iter().map(|x| x.abs()).fold(0.0, f64::max) > 2.0);
+        eprintln!("reference vs mlx transcription: max |diff| {err:.2e} over {} outputs", o.len());
+    }
+
+    /// The site builder's Newton count is enough: the `f64` iteration from the table's seeds meets `2^-21` on the whole
+    /// range, and one step fewer does not (so the count is the least one).
+    #[test]
+    fn attn_rns_rsqrt_sites_converge() {
+        for (lo, hi) in [(0.25, 4096.0 * 2.8), (2f64.powi(-8), 1e5), (1.0 / 16.0, 4096.0 * 64.0)] {
+            let s = rsqrt_site(lo, hi, 20, 24);
+            let n = newton_steps(&s.table, lo, hi, (2f64).powi(-21));
+            assert_eq!(n, s.newton);
+            assert!(n > 0);
+            eprintln!("rsqrt site [{lo}, {hi}]: {n} Newton steps, y below 2^{}", s.y_int_bits);
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------------------------
+    // Model inputs
+    // ---------------------------------------------------------------------------------------------------------------
+
+    fn model_dir() -> PathBuf {
+        std::env::var("BONSAI27B_DIR").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("hfhss/models/Ternary-Bonsai-2.5-27B"))
+    }
+
+    fn shard() -> &'static SafetensorsShard {
+        static S: OnceLock<SafetensorsShard> = OnceLock::new();
+        S.get_or_init(|| {
+            let p = model_dir().join("model.safetensors");
+            SafetensorsShard::open(&p).unwrap_or_else(|e| panic!("the full checkpoint {} is required: {e}", p.display()))
+        })
+    }
+
+    fn layer3() -> Arc<AttnLayer> {
+        static L: OnceLock<Arc<AttnLayer>> = OnceLock::new();
+        L.get_or_init(|| Arc::new(AttnLayer::load(shard(), 3).expect("layer 3"))).clone()
+    }
+
+    /// A linear-attention layer of the full checkpoint as `model.rs`'s [`Layer0`] (same tensors, layer `i`'s prefix).
+    fn gdn_layer(i: usize) -> Layer0 {
+        let sh = shard();
+        let f = |name: &str, n: usize| load_f32(sh, i, name, n).unwrap();
+        let pj = |name: &str, r: usize, c: usize| load_proj(sh, i, name, r, c).unwrap();
+        Layer0 {
+            ln_in: f("input_layernorm.weight", D),
+            ln_post: f("post_attention_layernorm.weight", D),
+            qkv: pj("linear_attn.in_proj_qkv", QKV, D),
+            z: pj("linear_attn.in_proj_z", VAL_DIM, D),
+            a: Dense { w: f("linear_attn.in_proj_a.weight", NV * D), rows: NV, cols: D },
+            b: Dense { w: f("linear_attn.in_proj_b.weight", NV * D), rows: NV, cols: D },
+            conv: f("linear_attn.conv1d.weight", QKV * CONV_K),
+            a_log: f("linear_attn.A_log", NV),
+            dt_bias: f("linear_attn.dt_bias", NV),
+            norm_w: f("linear_attn.norm.weight", HD),
+            out: pj("linear_attn.out_proj", D, VAL_DIM),
+            gate: pj("mlp.gate_proj", I, D),
+            up: pj("mlp.up_proj", I, D),
+            down: pj("mlp.down_proj", D, I),
+        }
+    }
+
+    /// Embedding rows of the full checkpoint (`model::embed_rows` on `model.safetensors`).
+    fn embed(ids: &[u32]) -> Vec<f32> {
+        let sh = shard();
+        let rows: Vec<usize> = ids.iter().map(|&i| i as usize).collect();
+        let e = "language_model.model.embed_tokens.";
+        let words = u32s(&sh.read_rows_raw(&format!("{e}weight"), &rows).unwrap());
+        let scales = u16s(&sh.read_rows_raw(&format!("{e}scales"), &rows).unwrap());
+        let biases = u16s(&sh.read_rows_raw(&format!("{e}biases"), &rows).unwrap());
+        let signs = signs_i8(&f32s(&sh.read_raw(&format!("{e}signs")).unwrap()));
+        let g = D / GROUP;
+        let ones = vec![1i8; D];
+        let mut out = vec![0f32; ids.len() * D];
+        for r in 0..ids.len() {
+            let row = &mut out[r * D..(r + 1) * D];
+            for (wi, &word) in words[r * D / 16..(r + 1) * D / 16].iter().enumerate() {
+                for lane in 0..16 {
+                    let c = 16 * wi + lane;
+                    row[c] = ((word >> (2 * lane)) & 3) as f32 * f16_to_f32(scales[r * g + c / GROUP]) + f16_to_f32(biases[r * g + c / GROUP]);
+                }
+            }
+            signed_fwht_f32(row, &ones, HADAMARD_BLOCK);
+            for (v, &s) in row.iter_mut().zip(&signs) {
+                if s < 0 {
+                    *v = -*v;
+                }
+            }
+        }
+        out
+    }
+
+    /// The prompt's token ids (chat template of `model::PROMPT`), `n` of them.
+    fn prompt_ids(n: usize) -> Vec<u32> {
+        let tok = hfhss_benches::qwen35_bridge::QwenBpeTokenizer::from_file(&model_dir().join("tokenizer.json")).expect("tokenizer.json in the model dir");
+        let ids = tok.encode_with_specials(&super::super::model::chat_render(None, super::super::model::PROMPT)).unwrap();
+        assert!(ids.len() >= n, "prompt has {} tokens", ids.len());
+        ids[..n].to_vec()
+    }
+
+    /// The true layer-3 input of the prompt's first `n` tokens: embeddings through the `f64` references of layers 0..2.
+    fn layer3_input(n: usize) -> Vec<f32> {
+        static C: OnceLock<std::sync::Mutex<Vec<(usize, Vec<f32>)>>> = OnceLock::new();
+        let c = C.get_or_init(Default::default);
+        if let Some((_, x)) = c.lock().unwrap().iter().find(|e| e.0 == n) {
+            return x.clone();
+        }
+        let mut x = embed(&prompt_ids(n));
+        for i in 0..3 {
+            x = reference_forward(&gdn_layer(i), &x, n).y;
+        }
+        c.lock().unwrap().push((n, x.clone()));
+        x
+    }
+
+    // ---------------------------------------------------------------------------------------------------------------
+    // Three custodians
+    // ---------------------------------------------------------------------------------------------------------------
+
+    fn seed(tag: &str, i: usize, j: usize) -> [u8; 32] {
+        let mut h = [0u8; 32];
+        turboshake128(format!("attn-rns/{tag}/{}/{}", i.min(j), i.max(j)).as_bytes(), 0x1F, &mut h);
+        h
+    }
+
+    /// Three custodians in threads over a temp-dir mesh (as `ringmpc`'s harness). Per custodian: `body`'s result (`None`
+    /// on a panic, i.e. an abort).
+    fn three<T: Send + 'static>(tag: &str, cfg: impl Fn(&mut Party) + Send + Sync + Clone + 'static, body: impl Fn(&mut Party) -> T + Send + Sync + Clone + 'static) -> Vec<Option<T>> {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let msg = info.payload().downcast_ref::<String>().cloned().unwrap_or_default();
+            if !msg.contains("MAC check with custodian") {
+                prev(info);
+            }
+        }));
+        let dir = std::env::temp_dir().join(format!("attn-rns-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(dir.join("client.sock")).unwrap();
+        let client = std::thread::spawn(move || {
+            let mut links: Vec<Link> = (0..3).map(|_| Link::new(listener.accept().unwrap().0).unwrap()).collect();
+            for l in links.iter_mut() {
+                while l.recv().is_ok() {}
+            }
+        });
+        let tag = tag.to_string();
+        let hs: Vec<_> = (0..3)
+            .map(|id| {
+                let (dir, tag, body, cfg) = (dir.clone(), tag.clone(), body.clone(), cfg.clone());
+                std::thread::spawn(move || {
+                    let pair: [[u8; 32]; 3] = std::array::from_fn(|j| if j == id { [0u8; 32] } else { seed(&tag, id, j) });
+                    let mut p = Party::new(Mesh::start(id, &dir, false).unwrap(), pair, seed(&tag, id, id + 10));
+                    cfg(&mut p);
+                    catch_unwind(AssertUnwindSafe(|| {
+                        let r = body(&mut p);
+                        p.flush();
+                        r
+                    }))
+                    .ok()
+                })
+            })
+            .collect();
+        let per: Vec<_> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+        client.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::panic::take_hook();
+        per
+    }
+
+    /// Custodian 0's real inputs at `2^24`, authenticated (`auth3`).
+    fn input(p: &mut Party, x: &[f32]) -> W {
+        let mine: Vec<(u64, u64)> = x.iter().map(|&v| if p.id == 0 { Zm::from_i128(qi(v as f64, FX)) } else { Zm::zero() }).collect();
+        p.auth3_r::<Zm>(&mine)
+    }
+
+    /// Open `x` to custodians 0 and 1 (dealer 2), MAC-checked in both planes, as real values at `2^frac`.
+    fn open(p: &mut Party, x: &W, frac: u32) -> Option<Vec<f64>> {
+        let (z, mz) = p.open_any_r::<Zm>(2, x, "attn_trace");
+        if p.id == 2 {
+            return None;
+        }
+        p.record_r::<Zm>(2, &z, &mz);
+        let pinv = p61_inv_mod_m61();
+        Some(z.iter().map(|&(a, b)| crt_centered(a, b, pinv) as f64 / (2f64).powi(frac as i32)).collect())
+    }
+
+    type Opened = Vec<(String, Vec<f64>)>;
+
+    /// One mixer call with every intermediate opened to custodians 0 and 1 (custodian 2 records nothing).
+    fn traced(p: &mut Party, w: &AttnLayer, x: &W, cache: &mut KvCache2, pos0: usize, out: &mut Opened) -> W {
+        let mut f = |p: &mut Party, name: &str, frac: u32, v: &W| {
+            if let Some(o) = open(p, v, frac) {
+                out.push((name.to_string(), o));
+            }
+        };
+        run_attn_mixer_traced(p, w, x, cache, pos0, Some(&mut f))
+    }
+
+    fn get<'a>(o: &'a Opened, name: &str) -> &'a [f64] {
+        &o.iter().rev().find(|e| e.0 == name).unwrap_or_else(|| panic!("no trace {name}")).1
+    }
+
+    fn maxerr(a: &[f64], b: &[f64]) -> f64 {
+        assert_eq!(a.len(), b.len());
+        a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0, f64::max)
+    }
+
+    fn cos64(a: &[f64], b: &[f64]) -> f64 {
+        let fa: Vec<f32> = a.iter().map(|&x| x as f32).collect();
+        let fb: Vec<f32> = b.iter().map(|&x| x as f32).collect();
+        cosine(&fa, &fb)
+    }
+
+    /// Rows `r0..r0 + t` of a `width`-wide reference matrix.
+    fn rows(v: &[f64], width: usize, r0: usize, t: usize) -> Vec<f64> {
+        v[r0 * width..(r0 + t) * width].to_vec()
+    }
+
+    /// The scores (or weights) of rows `(r, h)`, `r in r0..r0 + t`, from a reference over positions `0..r0 + t`.
+    fn score_rows(v: &[f64], r0: usize, t: usize) -> Vec<f64> {
+        let mut out = Vec::new();
+        let mut at = 0;
+        for r in 0..r0 + t {
+            for _h in 0..NH {
+                if r >= r0 {
+                    out.extend_from_slice(&v[at..at + r + 1]);
+                }
+                at += r + 1;
+            }
+        }
+        out
+    }
+
+    /// Per intermediate: cosine and max error of the opened values against the reference, rows `r0..r0 + t`. Returns
+    /// the report lines, the worst row's `l1` weight error over its stated bound, and the cosine of `attn`.
+    fn compare(w: &AttnLayer, o: &Opened, rf: &AttnRef, r0: usize, t: usize) -> (Vec<String>, f64, f64) {
+        let mut lines = Vec::new();
+        let line = |name: &str, got: &[f64], want: &[f64]| -> String { format!("{name:>9}: cos {:.9}  max|err| {:.3e}  max|ref| {:.3e}", cos64(got, want), maxerr(got, want), want.iter().map(|x| x.abs()).fold(0.0, f64::max)) };
+        lines.push(line("xn", get(o, "xn"), &rows(&rf.xn, D, r0, t)));
+        lines.push(line("gate", get(o, "gate"), &rows(&rf.gate, OD, r0, t)));
+        let sig_ref: Vec<f64> = rows(&rf.gate, OD, r0, t).iter().map(|&g| sigmoid(g)).collect();
+        lines.push(line("sigmoid", get(o, "sig"), &sig_ref));
+        lines.push(line("q", get(o, "q"), &rows(&rf.q, NH * AHD, r0, t)));
+        lines.push(line("k", get(o, "k"), &rows(&rf.k, KVD, r0, t)));
+        lines.push(line("v", get(o, "v"), &rows(&rf.v, KVD, r0, t)));
+        lines.push(line("s", get(o, "s"), &score_rows(&rf.s, r0, t)));
+        lines.push(line("m", get(o, "m"), &rf.smax[r0 * NH..(r0 + t) * NH]));
+        // e, S and r against the reference scores shifted by the protocol's own m (softmax is shift-invariant).
+        let (s_ref, m) = (score_rows(&rf.s, r0, t), get(o, "m").to_vec());
+        let lens: Vec<usize> = (0..t * NH).map(|rho| r0 + rho / NH + 1).collect();
+        let mut e_ref = Vec::new();
+        let mut at = 0;
+        for (rho, &n) in lens.iter().enumerate() {
+            e_ref.extend(s_ref[at..at + n].iter().map(|&s| (s - m[rho]).exp()));
+            at += n;
+        }
+        lines.push(line("e", get(o, "e"), &e_ref));
+        let mut s_sum_ref = Vec::new();
+        let mut at = 0;
+        for &n in &lens {
+            s_sum_ref.push(e_ref[at..at + n].iter().sum::<f64>());
+            at += n;
+        }
+        lines.push(line("S", get(o, "S"), &s_sum_ref));
+        lines.push(line("r", get(o, "r"), &s_sum_ref.iter().map(|s| 1.0 / s).collect::<Vec<_>>()));
+        // The weights the output uses, w^ = e r^, against the reference softmax, per row (l1), against the bound.
+        let (e, rc) = (get(o, "e"), get(o, "r"));
+        let p_ref = score_rows(&rf.p, r0, t);
+        let (mut worst, mut worst_ratio) = (0f64, 0f64);
+        let mut at = 0;
+        for (rho, &n) in lens.iter().enumerate() {
+            let l1: f64 = (0..n).map(|j| (e[at + j] * rc[rho] - p_ref[at + j]).abs()).sum();
+            worst = worst.max(l1);
+            worst_ratio = worst_ratio.max(l1 / w.plan.weight_l1_bound(n));
+            at += n;
+        }
+        lines.push(format!("  weights: max_row l1 |w^ - w| {worst:.3e}, worst ratio to the stated bound {worst_ratio:.3}"));
+        let ou = get(o, "o_unnorm");
+        let o_norm: Vec<f64> = ou.iter().enumerate().map(|(i, &x)| x * rc[i / AHD]).collect();
+        lines.push(line("o", &o_norm, &rows(&rf.o, OD, r0, t)));
+        lines.push(line("gated", get(o, "gated"), &rows(&rf.gated, OD, r0, t)));
+        lines.push(line("attn", get(o, "attn"), &rows(&rf.attn, D, r0, t)));
+        lines.push(line("h1", get(o, "h1"), &rows(&rf.h1, D, r0, t)));
+        let ca = cos64(get(o, "attn"), &rows(&rf.attn, D, r0, t));
+        (lines, worst_ratio, ca)
+    }
+
+    // ---------------------------------------------------------------------------------------------------------------
+    // Layer 3
+    // ---------------------------------------------------------------------------------------------------------------
+
+    /// The plan of layer 3 and the reference statistics of the true layer-3 input of the 48-token prompt: every window
+    /// of the module doc holds on it (the public bounds by construction, the input norm's calibrated window measured).
+    #[test]
+    fn attn_rns_calibration() {
+        let w = layer3();
+        let pl = &w.plan;
+        let t = 48;
+        let x = layer3_input(t);
+        let rf = attn_reference(&w, &x, t);
+        let amax = |v: &[f64]| v.iter().map(|x| x.abs()).fold(0.0, f64::max);
+        let nrm2: Vec<f64> = x.chunks(D).map(|r| r.iter().map(|&v| (v as f64).powi(2)).sum()).collect();
+        let (n_lo, n_hi) = (nrm2.iter().cloned().fold(f64::INFINITY, f64::min), nrm2.iter().cloned().fold(0.0, f64::max));
+        eprintln!("layer 3 plan: B {:.2} (max|q_norm| {:.3}, max|k_norm| {:.3}), relu window 2^{}, exp window 2^{} with {} squarings (table error {:.2e}), tournament error <= {:.3e}", pl.score_bound, w.q_norm.iter().map(|g| g.abs()).fold(0.0, f32::max), w.k_norm.iter().map(|g| g.abs()).fold(0.0, f32::max), pl.kw, pl.ke, pl.exp_sq, pl.exp_err, pl.max_err);
+        eprintln!("  gate bound {:.2}, |q|^2 bound {:.3e}; Newton steps: in {}, qk {}, 1/S {}", pl.gate_bound, pl.qk_ss_bound, pl.rs_in.newton, pl.rs_qk.newton, pl.rs_s.newton);
+        eprintln!("  mean q_norm {:.3}, mean k_norm {:.3}, mean ln_in {:.3}", w.q_norm.iter().sum::<f32>() / AHD as f32, w.k_norm.iter().sum::<f32>() / AHD as f32, w.ln_in.iter().sum::<f32>() / D as f32);
+        let xn: Vec<f32> = rf.xn.iter().map(|&v| v as f32).collect();
+        let qg = w.q.apply_rotated(&xn, t);
+        let kr = w.k.apply_rotated(&xn, t);
+        let vr = w.v.apply_rotated(&xn, t);
+        let mut qss = Vec::new();
+        for r in 0..t {
+            for h in 0..NH {
+                qss.push(qg[r * QG + h * 2 * AHD..r * QG + h * 2 * AHD + AHD].iter().map(|&v| (v as f64).powi(2)).sum::<f64>());
+            }
+            for g in 0..NKV {
+                qss.push(kr[r * KVD + g * AHD..r * KVD + (g + 1) * AHD].iter().map(|&v| (v as f64).powi(2)).sum::<f64>());
+            }
+        }
+        let qmax = qg.iter().chain(&kr).chain(&vr).map(|v| v.abs() as f64).fold(0.0, f64::max);
+        let spread: f64 = {
+            let mut at = 0;
+            let mut worst = 0f64;
+            for r in 0..t {
+                for h in 0..NH {
+                    let row = &rf.s[at..at + r + 1];
+                    worst = worst.max(rf.smax[r * NH + h] - row.iter().cloned().fold(f64::INFINITY, f64::min));
+                    at += r + 1;
+                }
+            }
+            worst
+        };
+        eprintln!("  |x0| max {:.3}, |x0|^2 in [{n_lo:.3}, {n_hi:.3}], |xn| max {:.3}", x.iter().map(|v| v.abs()).fold(0.0, f32::max), amax(&rf.xn));
+        eprintln!("  |q|,|k|,|v| raw max {qmax:.3}, |q_h|^2 / |k_g|^2 in [{:.3e}, {:.3e}], |gate| max {:.3}", qss.iter().cloned().fold(f64::INFINITY, f64::min), qss.iter().cloned().fold(0.0, f64::max), amax(&rf.gate));
+        eprintln!("  scores: max|s| {:.3}, row max in [{:.3}, {:.3}], widest row spread {spread:.3}; S in [{:.3}, {:.3}]", amax(&rf.s), rf.smax.iter().cloned().fold(f64::INFINITY, f64::min), rf.smax.iter().cloned().fold(f64::NEG_INFINITY, f64::max), rf.ssum.iter().cloned().fold(f64::INFINITY, f64::min), rf.ssum.iter().cloned().fold(0.0, f64::max));
+        eprintln!("  |v| max {:.3}, |o| max {:.3}, |gated| max {:.3}, |attn| max {:.3}, |h1| max {:.3}", amax(&rf.v), amax(&rf.o), amax(&rf.gated), amax(&rf.attn), amax(&rf.h1));
+        // Public bounds hold.
+        assert!(amax(&rf.s) <= pl.score_bound, "a score beyond B");
+        assert!(amax(&rf.gate) <= pl.gate_bound, "a gate beyond its bound");
+        assert!(qss.iter().all(|&v| v <= pl.qk_ss_bound));
+        // Calibrated windows hold with their margins.
+        let cal = InNormCalib::default();
+        assert!(n_lo >= cal.lo && n_hi <= cal.hi, "|x0|^2 in [{n_lo}, {n_hi}] outside the calibration [{}, {}]", cal.lo, cal.hi);
+        assert!(qss.iter().all(|&v| v >= (2f64).powi(-8)), "a q/k head norm below the qk site's Newton range");
+        assert!(qmax < 256.0 && amax(&rf.xn) < 64.0 && amax(&rf.attn) < 128.0 && amax(&rf.v) < 256.0, "a declared truncation bound fails");
+        assert!(x.iter().all(|v| v.abs() < 128.0));
+    }
+
+    /// The mixer on real layer-3 weights and the true layer-3 input of the prompt's first `T` tokens against the `f64`
+    /// reference, every intermediate.
+    #[test]
+    fn attn_rns_mixer_matches_reference_layer3() {
+        let t = 6;
+        let w = layer3();
+        let x = layer3_input(t);
+        let rf = attn_reference(&w, &x, t);
+        let (wc, xc) = (w.clone(), x.clone());
+        let r = three("mix", |_| {}, move |p| {
+            let xa = input(p, &xc);
+            let mut cache = KvCache2::new();
+            let mut o = Opened::new();
+            traced(p, &wc, &xa, &mut cache, 0, &mut o);
+            (p.id != 2).then_some(o)
+        });
+        let o = r[0].as_ref().expect("custodian 0 aborted").as_ref().unwrap();
+        let (lines, ratio, ca) = compare(&w, o, &rf, 0, t);
+        for l in &lines {
+            eprintln!("{l}");
+        }
+        assert!(ratio <= 1.0, "weights beyond the stated l1 bound (ratio {ratio})");
+        assert!(ca > 0.9999, "attn cosine {ca}");
+    }
+
+    /// Prefill of `T` then decode of one token gives the same last row as a prefill of `T + 1` (same weights, same
+    /// input), within the two runs' distances to the reference; both against the reference.
+    #[test]
+    fn attn_rns_decode_equals_prefill() {
+        let t = 5;
+        let w = layer3();
+        let x = layer3_input(t + 1);
+        let rf = attn_reference(&w, &x, t + 1);
+        let (wc, xc) = (w.clone(), x.clone());
+        let r = three("dec", |_| {}, move |p| {
+            let xa = input(p, &xc);
+            let mut c1 = KvCache2::new();
+            let mut o1 = Opened::new();
+            traced(p, &wc, &xa.range(0..t * D), &mut c1, 0, &mut o1);
+            let mut od = Opened::new();
+            traced(p, &wc, &xa.range(t * D..(t + 1) * D), &mut c1, t, &mut od);
+            assert_eq!(c1.len(), t + 1);
+            let mut c2 = KvCache2::new();
+            let mut o2 = Opened::new();
+            traced(p, &wc, &xa, &mut c2, 0, &mut o2);
+            (p.id != 2).then_some((od, o2))
+        });
+        let (od, o2) = r[0].as_ref().expect("custodian 0 aborted").as_ref().unwrap();
+        let (ld, rd, cd) = compare(&w, od, &rf, t, 1);
+        eprintln!("decode of token {t} after a {t}-token prefill:");
+        for l in &ld {
+            eprintln!("{l}");
+        }
+        let h_dec = get(od, "h1");
+        let h_pre = &get(o2, "h1")[t * D..];
+        let a_dec = get(od, "attn");
+        let a_pre = &get(o2, "attn")[t * D..];
+        let ref_last = rows(&rf.attn, D, t, 1);
+        let (e_dec, e_pre, e_dp) = (maxerr(a_dec, &ref_last), maxerr(a_pre, &ref_last), maxerr(a_dec, a_pre));
+        eprintln!("last row attn: decode vs reference {e_dec:.3e}, prefill vs reference {e_pre:.3e}, decode vs prefill {e_dp:.3e} (cos {:.9}); h1 decode vs prefill {:.3e}", cos64(a_dec, a_pre), maxerr(h_dec, h_pre));
+        assert!(rd <= 1.0 && cd > 0.9999);
+        assert!(cos64(a_dec, a_pre) > 0.9999);
+        // The cache read by the decode is the prefill's own K and V: the decode's keys equal the T + 1 prefill's keys.
+        let k_dec = get(od, "k");
+        let k_pre = &get(o2, "k")[t * KVD..];
+        assert!(maxerr(k_dec, k_pre) < 1e-3, "the decode's new key differs from the prefill's");
+    }
+
+    /// Scenario of the deviation suite: a 3-token prefill then a 1-token decode; everything opened, in order.
+    fn deviate(tag: &str, class: &'static str, who: usize, weaken: &'static str) -> Option<Opened> {
+        let w = layer3();
+        let x = layer3_input(4);
+        let r = three(
+            tag,
+            move |p: &mut Party| {
+                if p.id == who {
+                    p.tamper = Some(class.into());
+                }
+                match weaken {
+                    "mac" => p.checks.mac = false,
+                    "sacrifice" => p.checks.sacrifice = false,
+                    _ => {}
+                }
+            },
+            move |p| {
+                let xa = input(p, &x);
+                let mut c = KvCache2::new();
+                let mut o = Opened::new();
+                traced(p, &w, &xa.range(0..3 * D), &mut c, 0, &mut o);
+                o.push(("decode".into(), Vec::new()));
+                traced(p, &w, &xa.range(3 * D..4 * D), &mut c, 3, &mut o);
+                o
+            },
+        );
+        match (&r[0], &r[1], &r[2]) {
+            (Some(a), Some(_), Some(_)) => Some(a.clone()),
+            _ => None,
+        }
+    }
+
+    /// The attention-specific sites: a wrong share in the `QK^T` opening (`matmul_open` there, by the lead evaluator), a
+    /// bad matrix triple of `E V` (`mm_triple` there, by the dealer), a wrong KV-cache share carried to the next token
+    /// (an evaluator's stored key share). The real checker aborts; with the targeted check off the run completes and an
+    /// opened value differs from the honest run with the same seeds.
+    #[test]
+    fn attn_rns_rejects_deviations_that_the_weakened_checker_accepts() {
+        let honest = deviate("dev", "none", 9, "").expect("the honest run aborted");
+        let split = honest.iter().position(|e| e.0 == "decode").unwrap();
+        for (class, who, weaken) in [("attn_qk_open", (DA + 1) % 3, "mac"), ("attn_av_triple", DA, "sacrifice"), ("attn_kv_cache", (DA + 1) % 3, "mac")] {
+            assert!(deviate("dev", class, who, "").is_none(), "{class} by {who}: the real checker did not abort");
+            let weak = deviate("dev", class, who, weaken).unwrap_or_else(|| panic!("{class}: the weakened checker ({weaken} off) aborted"));
+            let moved: Vec<(usize, &str)> = honest.iter().zip(&weak).enumerate().filter(|(_, (h, w))| h.1 != w.1).map(|(i, (h, _))| (i, h.0.as_str())).collect();
+            assert!(!moved.is_empty(), "{class}: the weakened run equals the honest one");
+            eprintln!("{class} by custodian {who}: real checker aborts; {weaken} off accepts, moved values {:?}", moved.iter().map(|m| m.1).collect::<Vec<_>>());
+            if class == "attn_kv_cache" {
+                // Carried: the call that made the deviation is untouched; the next token's scores move.
+                assert!(moved.iter().all(|m| m.0 > split), "the cache deviation changed the call that made it");
+                assert_eq!(moved[0].1, "s");
+            }
+            if class == "attn_qk_open" {
+                assert_eq!(moved[0].1, "s");
+            }
+            if class == "attn_av_triple" {
+                assert_eq!(moved[0].1, "o_raw");
+            }
+        }
+    }
+
+    /// Bytes (online, offline, summed over the custodians) and rounds per stage for a 48-token prefill and one decode
+    /// token on layer 3, with the accuracy of both against the reference.
+    #[test]
+    fn attn_rns_cost_layer3_prefill48_decode1() {
+        let t = 48;
+        let w = layer3();
+        let x = layer3_input(t + 1);
+        let rf = attn_reference(&w, &x, t + 1);
+        let (wc, xc) = (w.clone(), x.clone());
+        type Snap = std::collections::BTreeMap<String, (u64, u64, u64)>;
+        fn snap(p: &Party) -> Snap {
+            p.net.stats.iter().map(|(k, s)| (k.clone(), (s.online_sent, s.offline_sent, s.rounds))).collect()
+        }
+        let r = three("cost", |_| {}, move |p| {
+            let xa = input(p, &xc);
+            p.stage("input");
+            let s0 = snap(p);
+            let d0 = p.rns_stat_dist;
+            let mut c = KvCache2::new();
+            let tp = std::time::Instant::now();
+            let h_pre = run_attn_mixer_traced(p, &wc, &xa.range(0..t * D), &mut c, 0, None);
+            let ms_pre = tp.elapsed().as_secs_f64() * 1e3;
+            p.stage("between");
+            let s1 = snap(p);
+            let d1 = p.rns_stat_dist;
+            let td = std::time::Instant::now();
+            let h_dec = run_attn_mixer_traced(p, &wc, &xa.range(t * D..(t + 1) * D), &mut c, t, None);
+            let ms_dec = td.elapsed().as_secs_f64() * 1e3;
+            p.stage("after");
+            let s2 = snap(p);
+            let d2 = p.rns_stat_dist;
+            let hp = open(p, &h_pre, FX);
+            let hd = open(p, &h_dec, FX);
+            (s0, s1, s2, d1 - d0, d2 - d1, ms_pre, ms_dec, hp, hd)
+        });
+        let res: Vec<_> = r.into_iter().map(|x| x.expect("a custodian aborted")).collect();
+        let diff = |a: &Snap, b: &Snap| -> Snap {
+            b.iter()
+                .map(|(k, v)| {
+                    let u = a.get(k).copied().unwrap_or_default();
+                    (k.clone(), (v.0 - u.0, v.1 - u.1, v.2 - u.2))
+                })
+                .filter(|(k, v)| k.starts_with("attn") && (v.0 + v.1 + v.2) > 0)
+                .collect()
+        };
+        let mut json = Vec::new();
+        for (label, which) in [("prefill48", 0usize), ("decode1", 1)] {
+            let mut tot: Snap = Default::default();
+            for c in &res {
+                let d = if which == 0 { diff(&c.0, &c.1) } else { diff(&c.1, &c.2) };
+                for (k, v) in d {
+                    let e = tot.entry(k).or_default();
+                    e.0 += v.0;
+                    e.1 += v.1;
+                    e.2 = e.2.max(v.2);
+                }
+            }
+            let (on, off, rounds) = tot.values().fold((0, 0, 0), |a, v| (a.0 + v.0, a.1 + v.1, a.2 + v.2));
+            eprintln!("{label}: online {:.3} MB, offline {:.3} MB, rounds {rounds} (per stage the max over custodians), wall {:.1} ms (custodian 0; not a timing run)", on as f64 / 1e6, off as f64 / 1e6, if which == 0 { res[0].5 } else { res[0].6 });
+            for (k, v) in &tot {
+                eprintln!("  {k:<20} online {:>12} offline {:>12} rounds {:>4}", v.0, v.1, v.2);
+            }
+            let ntok = if which == 0 { t } else { 1 };
+            eprintln!("  per token: {:.3} MB online+offline; rns_stat_dist added {:.3e} (custodian 0)", (on + off) as f64 / 1e6 / ntok as f64, if which == 0 { res[0].3 } else { res[0].4 });
+            json.push(format!("\"{label}\":{{\"online_bytes\":{on},\"offline_bytes\":{off},\"rounds\":{rounds},\"stages\":{{{}}}}}", tot.iter().map(|(k, v)| format!("\"{k}\":[{},{},{}]", v.0, v.1, v.2)).collect::<Vec<_>>().join(",")));
+        }
+        let hp = res[0].7.as_ref().unwrap();
+        let hd = res[0].8.as_ref().unwrap();
+        let attn_pre: Vec<f64> = hp.iter().zip(&x[..t * D]).map(|(h, &x)| h - x as f64).collect();
+        let attn_dec: Vec<f64> = hd.iter().zip(&x[t * D..]).map(|(h, &x)| h - x as f64).collect();
+        let (cp, cd) = (cos64(&attn_pre, &rows(&rf.attn, D, 0, t)), cos64(&attn_dec, &rows(&rf.attn, D, t, 1)));
+        eprintln!("accuracy: attn cos prefill {cp:.9} (max err {:.3e}), decode {cd:.9} (max err {:.3e})", maxerr(&attn_pre, &rows(&rf.attn, D, 0, t)), maxerr(&attn_dec, &rows(&rf.attn, D, t, 1)));
+        eprintln!("ATTN_COST_JSON {{\"layer\":3,{},\"attn_cos_prefill\":{cp},\"attn_cos_decode\":{cd}}}", json.join(","));
+        assert!(cp > 0.9999 && cd > 0.9999);
+    }
+}
