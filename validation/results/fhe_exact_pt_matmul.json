@@ -115,5 +115,65 @@
    "row": "relinearize, Amdahl, separate, every NTT pass and ks_ip not run, 10 interleaved runs, sum of GPU kernel intervals (min)",
    "gpu_timestamp_ms": 8.23
   }
- ]
+ ],
+ "sweep": {
+  "note": "gemm_pt register blocking, one job (69609704933f72) at 4e71c1f, each build gated at n = 16; the default 4x2 build measured 1063 ms in the first run and 1586 ms here at 5120x5120, so absolute figures carry that spread",
+  "rows": [
+   {
+    "blocking": "4x2",
+    "shape": "5120 5120",
+    "device_ms": 1586.34
+   },
+   {
+    "blocking": "4x2",
+    "shape": "576 512",
+    "device_ms": 10.94
+   },
+   {
+    "blocking": "2x4",
+    "shape": "5120 5120",
+    "device_ms": 1671.38
+   },
+   {
+    "blocking": "2x4",
+    "shape": "576 512",
+    "device_ms": 10.61
+   },
+   {
+    "blocking": "1x8",
+    "shape": "5120 5120",
+    "device_ms": 2063.51
+   },
+   {
+    "blocking": "1x8",
+    "shape": "576 512",
+    "device_ms": 16.1
+   },
+   {
+    "blocking": "2x2",
+    "shape": "5120 5120",
+    "device_ms": 2018.32
+   },
+   {
+    "blocking": "2x2",
+    "shape": "576 512",
+    "device_ms": 9.58
+   },
+   {
+    "blocking": "1x4",
+    "shape": "5120 5120",
+    "device_ms": 1730.41
+   },
+   {
+    "blocking": "1x4",
+    "shape": "576 512",
+    "device_ms": 16.17
+   },
+   {
+    "blocking": "4x4",
+    "shape": "576 512",
+    "device_ms": 129.04
+   }
+  ]
+ }
 }

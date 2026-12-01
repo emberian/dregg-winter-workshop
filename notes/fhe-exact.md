@@ -119,7 +119,33 @@ Roofline of `gemm_pt` at 5,120 x 5,120: `6.76e12` int8 MACs in 1,052 ms is `6.4e
 `gemm_i8`'s measured `1.4e13` on the same card, and a quarter of the `v_dot4` issue-rate estimate (`2.7e13`,
 not published by AMD). The DRAM floor is 7 ms. Its 4 x 2 outputs per invocation read 0.54 workgroup-memory
 words per dot product; `gemm_i8`'s 2 x 1 reads 0.21. The register-blocking sweep (`--gemm-pt-spv`) is in
-section 1a.
+section 1a. The sweep did not find a faster blocking.
+
+### 1a. Register-blocking sweep of `gemm_pt`
+
+Six builds (outputs per invocation `BR x BC`), each through the `n = 16` gate first (all equal, all mutations
+detected), then timed at `n = 512` in one job, GPU idle for 15 s before each run (`validation/results/fhe_exact_pt_matmul.json`,
+`sweep`):
+
+| `BR x BC` | VGPRs | scratch bytes | 5,120 x 5,120, ms | 576 x 512, ms |
+|---|---:|---:|---:|---:|
+| 4 x 2 (default) | 112 | 0 | 1,586 | 10.94 |
+| 2 x 4 | 104 | 0 | 1,671 | 10.61 |
+| 1 x 4 | 74 | 0 | 1,730 | 16.17 |
+| 2 x 2 | 78 | 0 | 2,018 | 9.58 |
+| 1 x 8 | 126 | 0 | 2,063 | 16.10 |
+| 4 x 4 | 48 | 592 | did not finish | 129.0 |
+
+The default build took 1,586 ms here and 1,063 ms in the first run, on the same binary and shape. The host
+was under CPU load from other jobs in both runs, and the idle check covers the GPU only. So the absolute
+figures of this sweep are not reliable to better than that 49%; the ranking inside the run is what it shows.
+
+Read at that scope: the hypothesis that workgroup-memory reads bound the kernel is refuted. 2 x 4 and 1 x 8
+halve those reads per dot product and are not faster. The remaining suspect is the input re-read: each
+workgroup covers 32 outputs, so the 1.51 GB of residues are read `N_out / 32 = 160` times (240 GB, against a
+96 MB Infinity Cache), and wider output tiles did not cut the time either. Not done: the hardware counters
+that would separate the two; a schedule that keeps a weight tile resident and streams the residues once per
+output tile of several hundred columns; a quiet-host rerun of the default build.
 
 ### Cost on other hardware (derived from `accelerator-specs-fhe-cost.md`)
 
