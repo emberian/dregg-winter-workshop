@@ -33,6 +33,9 @@
 //! run per deviation class with the real checks, and one with the checks it targets disabled.
 //! Model directory: `$BONSAI27B_DIR`, else `$HOME/hfhss/models/Ternary-Bonsai-2.5-27B`.
 
+#[path = "bonsai27b_full_layer0_3proc/attn_rns.rs"]
+#[allow(dead_code)]
+mod attn_rns;
 #[path = "bonsai27b_full_layer0_3proc/layer.rs"]
 mod layer;
 #[path = "bonsai27b_full_layer0_3proc/argmax.rs"]
