@@ -513,10 +513,13 @@ impl Party {
         let (y, dealt, sc, chp, chq) = if me == d {
             let mut el: Vec<DealtElem> = (0..n).map(|i| decompose(av[i], bv[i], fb, kb, hint)).collect();
             self.dealer_deviations(&mut el, &av, &bv, fb, kb);
-            let live_two = self.tamper.as_deref() == Some("rs_two_point") && !self.tamper_fired;
-            if live_two {
+            // `tamper_onehot` is the driver's built-in malicious-dealer test (`--mode a` runs it on four tokens): the
+            // first key of this custodian's first dealt spline call has support on two points.
+            let live_two = (self.tamper.as_deref() == Some("rs_two_point") && !self.tamper_fired) || self.tamper_onehot;
+            if live_two && !self.tamper_onehot {
                 self.fire("rs_two_point");
             }
+            self.tamper_onehot = false;
             let live_blend = lbits == 3 && self.tamper.as_deref() == Some("rs_blend") && !self.tamper_fired;
             if live_blend {
                 self.fire("rs_blend");
