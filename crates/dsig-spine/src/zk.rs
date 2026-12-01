@@ -116,6 +116,7 @@ pub trait ZkCoVerifier {
     type Proof;
     type Error;
     fn mask_degrees(&self, layout: &Layout) -> Vec<Vec<usize>>;
+    #[must_use = "returned claims and mask queries must be discharged against the hiding commitments"]
     fn verify_zk(&self, layout: &Layout, proof: &Self::Proof, t: &mut BinTranscript)
     -> Result<(Vec<ZkClaim>, Vec<MaskQueries>), Self::Error>;
 }

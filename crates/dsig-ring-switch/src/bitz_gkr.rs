@@ -128,6 +128,7 @@ pub fn prove(
 
 /// Verify the products `outputs` (`2^batch_vars` entries) against `proof`; returns the leaf claim
 /// `(point, value)` that the caller must discharge, or `None` on rejection.
+#[must_use = "returned leaf claim (point, value) must be discharged against the committed leaves"]
 pub fn verify(
     outputs: &[BinExt],
     batch_vars: usize,
@@ -289,6 +290,7 @@ impl ZkGrandProductProof {
 /// the summand `eq(point, x) [leaf(x) + kappa R_d(x_0, x_1)]` and opens `R_d` at its final point,
 /// whose coordinate `x*_1` must differ from `point_1` (`BitzZkGkr.tooth_equal_coordinates_leak`:
 /// opening `R_d` at `(point_0, point_1)` reveals `V_d~(point)`).
+#[must_use = "leaf claim must be discharged against the committed leaf table and R_d mask"]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ZkLeafClaim {
     pub point: Vec<BinExt>,
@@ -298,6 +300,7 @@ pub struct ZkLeafClaim {
 
 /// Mask openings the verifier leaves to the caller: every layer's sumcheck mask values and every
 /// `R_m(u, v) = value` with `(m, u, v, value)`, `m` 0-based (`lde[m]`).
+#[must_use = "mask queries must be discharged against the hiding mask commitment"]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ZkGkrQueries {
     pub sumcheck: Vec<MaskQueries>,
@@ -483,6 +486,7 @@ pub(crate) fn zk_layer_witness(
 
 /// Verify [`prove_zk`]. Returns the leaf claim and the mask openings the caller must discharge
 /// (without them the protocol is not sound: the mask values are otherwise unconstrained).
+#[must_use = "returned leaf claim and mask queries must be discharged against the hiding commitments"]
 pub fn verify_zk(
     outputs: &[BinExt],
     batch_vars: usize,

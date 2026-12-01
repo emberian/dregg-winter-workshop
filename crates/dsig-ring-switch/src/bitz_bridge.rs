@@ -954,6 +954,7 @@ fn prove_round(
 
 /// Verify a [`prove`] transcript for the claim `bits~(r_p) = v_p`. Returns the claim `(z, value)`
 /// on the data table that the caller's `BinPcs` opening of the table must include.
+#[must_use = "returned data-table claim must be discharged against the BinPcs commitment"]
 pub fn verify(
     params: &BitzParams,
     r_p: &[Ext5],

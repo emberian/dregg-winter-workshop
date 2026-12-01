@@ -156,6 +156,7 @@ impl ZkLeafProof {
 }
 
 /// What the caller must discharge.
+#[must_use = "returned table and mask claims must be discharged against the hiding commitments"]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LeafClaims {
     /// `D'~(z_D) = v_D` on the blinded data table.
@@ -385,6 +386,7 @@ pub(super) fn leaf_alpha(params: &BitzParams, hat: &ZkLeafClaim, corr: &ZkLeafCl
 }
 
 /// Verify [`prove_leaf`]. Returns what the caller must discharge.
+#[must_use = "returned table and mask claims must be discharged against the hiding commitments"]
 pub(super) fn verify_leaf(
     params: &BitzParams,
     public: &Public,
@@ -581,7 +583,8 @@ mod tests {
         for w in &mut s.mask[mreal..] {
             *w = !*w;
         }
-        run(&s, |_| ()).unwrap();
+        let (p, v) = run(&s, |_| ()).unwrap();
+        assert_eq!(p, v);
     }
 
     #[test]
@@ -705,11 +708,12 @@ mod tests {
             let s = setup(log_n, 13, None);
             let t0 = std::time::Instant::now();
             let mut tp = s.t.clone();
-            let (proof, _) = prove_leaf(&s.params, &s.public, &s.hat_claim, &s.corr_claim, &witness(&s), &mut tp).unwrap();
+            let (proof, pclaims) = prove_leaf(&s.params, &s.public, &s.hat_claim, &s.corr_claim, &witness(&s), &mut tp).unwrap();
             let p = t0.elapsed();
             let t0 = std::time::Instant::now();
             let mut tv = s.t.clone();
-            verify_leaf(&s.params, &s.public, &s.hat_claim, &s.corr_claim, &proof, &mut tv).unwrap();
+            let vclaims = verify_leaf(&s.params, &s.public, &s.hat_claim, &s.corr_claim, &proof, &mut tv).unwrap();
+            assert_eq!(pclaims, vclaims);
             println!(
                 "log_n {log_n}: leaf sumcheck {} rounds, {} B, prove {p:?}, verify {:?}",
                 LeafShape::new(&s.params).unwrap().n + 1,

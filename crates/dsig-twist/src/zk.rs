@@ -294,6 +294,7 @@ pub fn prove_zk(
 /// Check a [`ZkTwistProof`]. The caller must have absorbed the same commitments into `t` as the
 /// prover, and must open every returned claim on the blinded columns and every returned mask
 /// query on the mask commitment; the trace is consistent only if all of those verify.
+#[must_use = "returned column claims and mask queries must be discharged against the hiding commitments"]
 pub fn verify_zk(
     params: &TwistParams,
     init: &Init,
