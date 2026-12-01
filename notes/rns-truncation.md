@@ -101,7 +101,7 @@ Table: `K = 2^k` buckets of `h = 2^F` ticks, ring `N = 2^R`, `R = k + F`. Input 
 
 - **Carry, exactly (design point 1).** The dealer deals the `F + 1` bits of `S` in both planes (pair-held by `a`, `b`, dealt MACs). Checks per plane: `b^2 = b`, and the zero test `sum_(i <= F) 2^i b_i - (A_low + B_low) = 0` against the free pair values. In each plane the bits are integer bits (`bit_of_square`, modulo a prime) and the sum is below `2^(F+1)`, so the zero test is an integer equation (`carry_plane_sum`, needs `2^(F+2) <= p`; the gate asserts `F + 2 <= 58`), and a binary representation is unique: both planes hold the same bits, `b_F = c` and `sum_(i < F) 2^i b_i = r_low` exactly (`carry_bits_exact`, `carry_planes_agree`). A CRT idempotent carry (`0` mod `p61`, `1` mod `m61`) is a bit in each plane but not the representation of `S` in one of them, so that plane's zero test rejects it. `range_check_rns` is not used: its `[-3 2^k + 3, 4 2^k)` cannot separate `r_low` from `r_low +- 2^F`.
 - **Point.** Quadratic with a dealt hint bit `c2` (honestly `[r' >= K]`): `(I + r_top)(I + r_top - K) = 0` per plane, `r_top = A_top + B_top + c - K c2`. For any bit `c2`, in either plane, `I + r_top` is an integer in `[-K, 3K)` and the product is below `6 K^2 < p`, so it forces `K | I + A_top + B_top + c` (`point_check_hint`; `point_check_hint_complete` for the honest hint). So `c2` needs no binding beyond its bit check: it is a hint, both values give the same conclusion, and it can even differ between planes. The cubic `(I + r')(I + r' - K)(I + r' - 2K) = 0` (`point_check_cubic`) is built as `PointCheck::Cubic` through `poly_check2` (sacrificed tuples). It cannot use the unsacrificed tuple gate: a corrupt tuple dealer's errors in `alpha^2`, `alpha^3` enter the cubic's residual as `3 e delta_2 + delta_3` with `e = (I + r') - alpha`, which depends on the masks `A`, `B` that hide the input (a selective failure). The degree-2 residual error is the constant `delta_2`.
-- **The rest, per plane**, as `spline_x`: MAC-half opening of `X + rho`, one-hot sketch, support, unit, payload `gamma_1 (C_1 - r_low) + s^2 (C_2 - r_low^2)` with `r_low` from the bits. Squares from one unsacrificed degree-2 tuple gate dealt by `d + 2` (`square2`), all zero tests in one `zero_test2` whose hand-over is padded (the unpadded `zero_test` hands an evaluator its missing key part when the zero test's dealer is the key dealer; test `zero_test2_hand_over_does_not_reveal_a_key_part` shows the raw hand-over doing so).
+- **The rest, per plane**, as `spline_x`: MAC-half check, one-hot sketch, support, unit, payload `gamma_1 (C_1 - r_low) + s^2 (C_2 - r_low^2)` with `r_low` from the bits. All of them are batched over the call (subsection *Batched checks* below); the single zero test's hand-over is padded (`zero_test2`; the unpadded `zero_test` hands an evaluator its missing key part when the dealer's share is a bare constant term, test `zero_test2_hand_over_does_not_reveal_a_key_part` shows the raw hand-over doing so).
 - **Data independence (design point 3).** Every checked value is a function of the dealer's key and dealt values, the pair values, the tuples and the evaluator pair's challenges; the key's check forms do not depend on `hat`. Openings are MAC-checked whatever their values.
 
 ### Window (design point 2)
@@ -120,25 +120,46 @@ The dealer receives no opening: only padded hand-overs and openings of uniformly
 - `rejects_deviations_that_the_weakened_checker_accepts`: nine deviations (point one bucket off; wrong carry with consistent key and payload; payload `r_low + 1`; MAC half `+ 1`; blended key; dealer keying with `q_da + 2^F`; evaluator shifting by `q_ab + 2^F`; plane-mixed carry; plane-mixed payload), six trials of all-steep and six of all-flat inputs each: the real checker aborts all of them; the weakened checker accepts all, and every steep output differs from the exact honest one (out of the honest band in every trial for all but the wrong carry, which lands in the band when its shift and the input's borrow cancel and two buckets away otherwise; the MAC-half error keeps the value and breaks the output's MAC).
 - `cubic_point_check_rejects_the_shifted_point_and_a_bad_tuple`, `rejects_a_bad_square_tuple_on_every_input`, `zero_test2_hand_over_does_not_reveal_a_key_part`; `vdpf2` unit tests in `dark-nonlin`.
 
+### Batched checks (second round)
+
+Code: `Party::batch_zero2`, `batch_open`, the batched MAC-half opening in `spline_rns`, `vdpf2`'s `leaf_bits`. Lean: `RnsSpline.lean` section 5.
+
+- **One zero test per call.** Every check of a call is a `w_k = lin_k + sum_(tgt_j = k) coef_j x_j^2` that is zero in an honest run. The custodians test `Z = sum_k gamma_k w_k` with one single-element zero test per plane. The squares use a mask `alpha_j` per squared value dealt by `d + 2` (shares from seeds, one MAC-correction word per plane); the evaluators `d` and `d + 1` open `e_j = x_j - alpha_j` (MAC-checked per element), and `d + 2`, who knows the coins, deals the one combined term `s = sum_j omega_j alpha_j^2` (`omega_j = gamma_(tgt_j) coef_j`), so `sum_j omega_j x_j^2 = sum_j omega_j (e_j^2 + 2 e_j alpha_j) + s` (`batch_square_identity`) is linear in shares. The coins come from `seed(d + 1, d + 2)`; `d + 1` sends `d` their seed inside the opening round of `e`, when `d` has fixed its key, its dealt values and its half of `e` (that half is MAC-checked per element, so a rushing `d` that sees the coin first gains nothing). A nonzero `w` then passes with probability `<= 1 / p` per plane (`coin_at_most_one`, `batch_coin_count`; `< 2^-60`, `batch_coin_deployed`). A corrupt `d + 2` knows the coins from the start, but its key dealer is honest, and its only levers are `s` (a constant shift of `Z`: `batch_dealer_shift`) and its MAC words (per-element MAC checks): aborts that depend on nothing. A corrupt `d + 1` knows the coins early too and cannot move any `w_k` without a MAC error; a wrong coin seed sent to `d` only makes the test fail.
+- **Why the squares stay degree 2 and one opening per squared value.** Higher-degree checks (base-4 digits, the cubic point check) would need `e`-dependent combinations of `alpha^2, alpha^3, ...` that `d + 2` cannot form without seeing `e` (which would reveal `x`); and an inner-product relation `<gamma o b, b - 1>` on additive shares opens two masked vectors, twice the openings. So each squared value still costs an opening; the batching removes the per-value tuple words and zero-test words.
+- **Bits opened in 3 words per plane.** The dealt bits are seeded at `d + 2` (from `seed(d, d + 2)`) and corrected at `d + 1`, so `d`, the opening's lead, computes `d + 2`'s value share of every bit itself; `d + 2` hands over only its MAC share (`batch_open`). `d` learns nothing new (it dealt the bits).
+- **One MAC-half opening per call**: `sum_i gamma'_i X_i + rho` per plane, `gamma'` from `seed(d + 1, d + 2)`, one dealt `rho` per plane per call.
+- **One-slot key leaves.** `vdpf2` takes the slots per leaf as a parameter; a leaf correction costs `8 S (4 l)` bytes, a tree level `16`, so `S = 1` is the smallest key for the spline's `4 l`-word payload: `8 + 16 k + 32 l` bytes per evaluator (`232` at `k = 8`, `l = 3`, against `856` with eight slots). The evaluation does the same AES work. With one slot the planes' points cannot differ inside a key; the blended-key and plane-mixed-carry deviations, which move a point inside a leaf, are tested on eight-slot keys, and a two-point key (the sibling leaf takes the correction) on one-slot keys.
+- **Degree-0 key for one-tick tables.** At `F = 0` the offset is `0`, so the key carries the payload `(1)`, no carry bits are dealt (`S = 0`) and the support and payload tests vanish.
+
 ### Measured cost
 
-`spline_v2_cost_per_element` (1000 elements, the 64-bucket degree-2 test table, same custodians):
+`spline_v2_cost_on_block_tables` (1000 elements per call, three custodians; the exact itemization `gate_bytes` is asserted to add up to the measured bytes less a per-call constant of under 1 KB). Before: 3ebded8 (hbox-aux job `69608859729e70`); after: 13023e4 (job `69609018529bb6`). Five online rounds before and after (incl. flush).
 
-| Gate | Bytes per element (all custodians) | Online rounds (incl. flush) |
-|---|---:|---:|
-| `spline_v` (bit-dealt, one plane), input in ticks | `6,192.3` | 6 |
-| `spline_v2` (two planes, hint), same input | `5,696.3` | 5 |
-| `spline_rns` cubic (two planes), same input | `5,648.3` | 6 |
-| `spline_v`, input `2^4` finer (its `trunc_v` first) | `16,168.6` | 11 |
-| `spline_v2`, same input | `5,696.3` | 5 |
+| Table (sites) | Bytes per gate before | after | Ratio | After, itemized: keys / bits / opening / square MAC words / square openings |
+|---|---:|---:|---:|---|
+| `quad256`: silu64 (conv, `z`), silu16, sigmoid, gate tables with `tab_of`, rsqrt seeds | `5,408.3` | `2,560.4` | `2.11x` | `464 / 512 / 80 / 336 / 1,168` |
+| `exp` (4,096 buckets, `F = 10`) | `4,832.3` | `2,304.4` | `2.10x` | `592 / 384 / 80 / 272 / 976` |
+| one-tick (`F = 0`, degree 1, 4,096 buckets) | `2,432.3` | `832.4` | `2.92x` | `464 / 32 / 80 / 48 / 208` |
 
-Every Bonsai site truncates its input first, so the last two rows are the comparison that matters there: `2.84x` fewer bytes, in both planes. The exact `5,696` decomposes as keys `1,648` (two evaluators, `8 + 16 (k - 3) + 64 (2 l + 2 l)` each), dealt bits and `rho` `608`, the opening `80`, the MAC-half opening `32`, the square tuples `1,104` and their openings `1,840` (23 squared values, 18 of them bits), the zero test hand-over `384`. The `F + 2` bits account for about `3.2 KB`: the carry binding is the dominant cost.
+Before, the `quad256` gate was keys `1,712`, bits and `rho` `544`, opening `80`, MAC-half `32`, square tuples `1,008`, square openings `1,680`, zero test `352`. What is left is mostly openings: the input's (`80`) and one per squared value (16 bits at 3 words per plane, 5 other values at 5).
+
+`spline_v2_cost_per_element` (the 64-bucket degree-2 `F = 16` test table of the first round, against today's one-plane `spline_v` on the same custodians):
+
+| Gate | First round | Now | Rounds |
+|---|---:|---:|---:|
+| `spline_v` (bit-dealt, one plane), input in ticks | `6,192.3` | `6,192.3` | 6 |
+| `spline_v2` (two planes, hint), same input | `5,696.3` | `2,688.4` | 5 |
+| `spline_rns` cubic (two planes), same input | `5,648.3` | `2,768.5` | 6 |
+| `spline_v`, input `2^4` finer (its `trunc_v` first) | `16,168.6` | `16,168.6` | 11 |
+| `spline_v2`, same input | `5,696.3` | `2,688.4` | 5 |
+
+The cubic variant now costs more than the hint (its `poly_check2` keeps per-element sacrificed tuples, which the batch cannot absorb); it stays built as the alternative.
 
 ### Open
 
 - Nothing outside the tests calls `spline_v2` yet (`rns-port` is wiring the two-plane block).
 - `m61 = 2^61 - 1` is not proved prime in Lean, so `bit_of_square` and the one-hot sketch soundness (`one_hot_sketch_soundness`, generic over `FinFieldSpec`) are instantiated for `p61` only; plane `q` relies on the (classical) primality of `m61`.
-- The bit cost could shrink: the zero test is one element per check (a coin-combined test would hand over one word per call at two more rounds), and the carry bits are checked one square each.
+- Each squared value still costs one masked opening (section 7, *Batched checks*); the remaining per-gate bytes are those openings, the bits' dealing and the keys. The other key forms' square-dealer shares are computable by `d` too (it holds both keys), at the price of a second `EvalFull` at `d`; not built.
 - The privacy theorem models the pads as independent uniform field elements and the key share as simulatable; the latter is the computational `DPF` assumption, outside the statistical statement.
 
 ## 8. Measured in place (two planes against `--trunc-bits`, same binary, same box)
@@ -218,8 +239,7 @@ The proposal claims about 764 B per one-tick ReLU or degree-0 `exp` gate against
 
 - *Masks expanded from the dealer's pair seed with each evaluator, in range by construction*: this is already `spline_v2`'s construction (`A = q_da`, `B = q_db`, section 7).
 - *The DPF index read linearly from the verified one-hot*: already `spline_v2`'s point check (`I = sum_i i u_i`).
-- *One carry bit instead of F + 2*: at `F = 0` `spline_v2` already deals `F + 1 = 1` bit of `S` plus the hint bit `c2`. The `F + 2` bits cost about 3.2 KB only at the 16-fraction-bit test table the 5,696 B was measured on (18 of its 23 squared values are those bits). The 764 B and 5,696 B figures are for different tables, so the ratio between them is not a measurement of the proposal.
-- *Degree-0 payload*: the key size `8 + 16 (k - 3) + 64 (2 l + 2 l)` already scales with the payload length `l`; a degree-0 table has `l = 1`.
-- *Bit squares and zero tests batched across the layer* (one coin-combined zero test per call, the bits checked with one sacrificed inner-product relation instead of one square each): not built. This is the part of the proposal that would change the bytes; it is listed as open in section 7.
-
-Not measured yet: `spline_v2`'s bytes per gate on the one-tick (`F = 0`) tables and the 4,096-bucket `exp` table actually used, which is the baseline any batching has to be compared against.
+- *One carry bit instead of F + 2*: at `F = 0` `spline_v2` first dealt `F + 1 = 1` bit of `S` plus the hint bit `c2`; it now deals the hint alone (`S = 0` there). The `F + 2` bits cost about 3.2 KB only at the 16-fraction-bit test table the 5,696 B was measured on (18 of its 23 squared values are those bits). The 764 B and 5,696 B figures are for different tables, so the ratio between them is not a measurement of the proposal.
+- *Degree-0 payload*: the key size scales with the payload length `l`; a one-tick table now uses `l = 1` whatever its degree (only the constant column is read), and the keys have one slot per leaf: `8 + 16 k + 32 l` bytes per evaluator.
+- *Bit squares and zero tests batched across the layer* (one coin-combined zero test per call, the bits checked with one sacrificed inner-product relation instead of one square each): the zero tests are batched per call (one element per call, so batching across calls would save nothing more), the squares are batched into one dealt term with one MAC word per value; the inner-product relation would open two masked vectors and is not built (section 7, *Batched checks*). Built and measured: `quad256` gates `5,408 -> 2,560` bytes, `exp` `4,832 -> 2,304`, one-tick `2,432 -> 832` (section 7).
+- *764 B per one-tick gate*: the one-tick gate now measures `832` B, of which `464` are the two evaluators' keys for a 4,096-bucket domain and `80` the input opening.
