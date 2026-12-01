@@ -20,22 +20,28 @@
 //! mode folds into its channel check. The 96 byte limbs of `qx ‖ qy ‖ e` (little-endian) are
 //! tied to the bits by a second eval check (`pack`); they are the interface to P-256.
 //!
-//! The challenges are drawn as in `panzk-passkey`'s `mac::challenges`: `a_{r,j}` is the first 16
-//! bytes of `SHA-256("panzk-passkey/mac" || r || j || link)`, with `link` the 40 bytes of the
-//! second-phase challenge here.
+//! The challenges are drawn as in `panzk-passkey`'s `mac::challenges` via 400-bit
+//! `TurboSHAKE256` (`DOMAIN_IDEAL_ORACLE`): first a 400-bit digest of
+//! `("panzk-passkey/mac/v2" || len(link) || link)`, then per `(r, j)` the first 16 bytes of
+//! `TurboSHAKE256(seed400 || r || j)`.
 
 use std::sync::OnceLock;
 
+use dsig_binfield::clmul::clmul_u64;
+use dsig_field::keccak::{DOMAIN_IDEAL_ORACLE, turboshake256};
 use dsig_field::rng::XofRng;
 use dsig_field::{Ext5, Fp, Transcript};
 use dsig_piop::ir::ColumnKind;
 use dsig_piop::{Phase2Public, PiopDescriptor, PublicInputs, Witness, WitnessError, ZkPiopProof, ZkVerifyError, commit_zk, verify_zk2_closed};
 
+use crate::p256_ecdsa::{PublicKey, U256, verify_prehash};
+use crate::p256_ecdsa_circuit::{Choices, EcdsaCircuit, Pt};
 use crate::pinned::Pinned;
-use crate::sha256::sha256;
 
-/// Transcript label of the link.
+/// Transcript label of the standalone link (`p256_link_r1`, `p256_link_r3`).
 pub const PROTOCOL: &[u8] = b"dsig-realcrypto/p256-link";
+/// Transcript label of the composed P-256 ECDSA + 3-repetition MAC link (`p256_ecdsa_a_linked`).
+pub const LINKED_PROTOCOL: &[u8] = b"dsig-realcrypto/p256-ecdsa-a-linked";
 /// Shared bits: `qx`, `qy`, `e`.
 pub const SHARED_BITS: usize = 768;
 /// Blocks of 128 bits.
@@ -52,28 +58,43 @@ pub fn mul_x(a: u128) -> u128 {
     (a << 1) ^ ((a >> 127) * 0x87)
 }
 
-/// The product in `GF(2^128)`, as `panzk-passkey`'s `mac::mul`.
+/// Constant-time product in `GF(2^128) = GF(2)[Z] / (Z^128 + Z^7 + Z^2 + Z + 1)` via carryless
+/// 64×64 multiplication (`clmul_u64`, Karatsuba) and branch-free polynomial reduction.
+#[inline]
 pub fn gf_mul(a: u128, b: u128) -> u128 {
-    let (mut acc, mut p) = (0u128, a);
-    for i in 0..128 {
-        if (b >> i) & 1 == 1 {
-            acc ^= p;
-        }
-        p = mul_x(p);
-    }
-    acc
+    let (a0, a1) = (a as u64, (a >> 64) as u64);
+    let (b0, b1) = (b as u64, (b >> 64) as u64);
+    let p0 = clmul_u64(a0, b0);
+    let p2 = clmul_u64(a1, b1);
+    let pm = clmul_u64(a0 ^ a1, b0 ^ b1) ^ p0 ^ p2;
+    let lo = p0 ^ (pm << 64);
+    let hi = p2 ^ (pm >> 64);
+    // Reduce `hi * Z^128` mod `Z^128 + Z^7 + Z^2 + Z + 1`:
+    // overflow bits above degree 127 come from `hi << 7`, `hi << 2`, `hi << 1`.
+    let top = (hi >> 121) ^ (hi >> 126) ^ (hi >> 127);
+    let red_top = top ^ (top << 1) ^ (top << 2) ^ (top << 7);
+    lo ^ hi ^ (hi << 1) ^ (hi << 2) ^ (hi << 7) ^ red_top
 }
 
-/// The challenges of `reps` repetitions from the link bytes.
+/// The challenges of `reps` repetitions from the link bytes via 400-bit `TurboSHAKE256`
+/// (`DOMAIN_IDEAL_ORACLE`) for full 128-bit QROM consistency.
 pub fn challenges(link: &[u8], reps: usize) -> Vec<[u128; BLOCKS]> {
+    let mut pre = Vec::with_capacity(20 + 8 + link.len());
+    pre.extend_from_slice(b"panzk-passkey/mac/v2");
+    pre.extend_from_slice(&(link.len() as u64).to_le_bytes());
+    pre.extend_from_slice(link);
+    let mut seed = [0u8; 50];
+    turboshake256(&pre, DOMAIN_IDEAL_ORACLE, &mut seed);
     (0..reps)
         .map(|r| {
             core::array::from_fn(|j| {
-                let mut buf = b"panzk-passkey/mac".to_vec();
-                buf.push(r as u8);
-                buf.push(j as u8);
-                buf.extend_from_slice(link);
-                u128::from_le_bytes(sha256(&buf)[..16].try_into().expect("16 bytes"))
+                let mut buf = [0u8; 52];
+                buf[..50].copy_from_slice(&seed);
+                buf[50] = r as u8;
+                buf[51] = j as u8;
+                let mut out = [0u8; 16];
+                turboshake256(&buf, DOMAIN_IDEAL_ORACLE, &mut out);
+                u128::from_le_bytes(out)
             })
         })
         .collect()
@@ -351,6 +372,221 @@ impl LinkCircuit {
             Ok(())
         };
         verify_zk2_closed(&public, proof, external, values, &mut Transcript::new(PROTOCOL))
+    }
+}
+
+/// Composed P-256 ECDSA (`p256_ecdsa_a_shared`, committed `(qx, qy, e)`) + 3-repetition
+/// `GF(2^128)` MAC link (`p256_ecdsa_a_linked`), sharing one hiding WHIR commitment and opening.
+///
+/// The statement has **zero** public `(qx, qy, e)` columns: the verifier checks only the
+/// 3-repetition MACs `m_0, m_1, m_2` at the joint Phase-2 challenge `c` drawn after binding
+/// `external` (the binary VOLE-in-the-head commitment) to the hiding WHIR commitment.
+pub struct EcdsaLinkedCircuit {
+    desc: PiopDescriptor,
+}
+
+impl EcdsaLinkedCircuit {
+    /// Fixed number of `GF(2^128)` MAC repetitions (`3` for 128-bit QROM soundness).
+    pub const REPS: usize = 3;
+
+    pub fn get() -> &'static Self {
+        static CIRCUIT: OnceLock<EcdsaLinkedCircuit> = OnceLock::new();
+        CIRCUIT.get_or_init(|| {
+            let desc = Pinned::P256EcdsaALinked.load();
+            let c = Self { desc };
+            c.check_layout();
+            c
+        })
+    }
+
+    fn check_layout(&self) {
+        let names: Vec<&str> = self.desc.tables().iter().map(|t| t.name()).collect();
+        assert_eq!(names, ["ec", "fin", "key", "rng", "link", "link_rng"]);
+        let checks: Vec<&str> = self.desc.eval_checks().iter().map(|c| c.name()).collect();
+        assert_eq!(checks, ["pack", "iface", "mac0", "mac1", "mac2"]);
+    }
+
+    pub fn descriptor(&self) -> &PiopDescriptor {
+        &self.desc
+    }
+
+    pub fn committed_cells(&self) -> usize {
+        self.desc
+            .tables()
+            .iter()
+            .map(|t| t.rows() * t.columns().iter().filter(|c| c.kind() == ColumnKind::Committed).count())
+            .sum()
+    }
+
+    fn public_phase2(&self, c: Ext5, macs: &[u128; Self::REPS]) -> Vec<(String, Vec<Fp>)> {
+        let rows = self.desc.table("link").expect("link").1.rows();
+        let a = challenges(&link_bytes(c), Self::REPS);
+        let mut out = Vec::with_capacity(Self::REPS + 1);
+        for (r, ar) in a.iter().enumerate() {
+            let mut col = vec![0u64; rows];
+            for (j, &aj) in ar.iter().enumerate() {
+                for i in 0..128 {
+                    col[128 * j + i] = bit(aj, i);
+                }
+            }
+            out.push((format!("a{r}"), fps(&col)));
+        }
+        let mut m = vec![0u64; rows];
+        for (r, &mr) in macs.iter().enumerate() {
+            for i in 0..128 {
+                m[128 * r + i] = bit(mr, i);
+            }
+        }
+        out.push(("m".to_string(), fps(&m)));
+        out
+    }
+
+    fn second_phase_committed(
+        &self,
+        s: &LinkSecret,
+        a: &[[u128; BLOCKS]],
+        macs: &[u128; Self::REPS],
+        half: Half,
+    ) -> (Vec<Fp>, Vec<Fp>, Vec<Fp>) {
+        let rows = self.desc.table("link").expect("link").1.rows();
+        let rng_rows = self.desc.table("link_rng").expect("link_rng").1.rows();
+        let mut tcol = vec![Fp::ZERO; rows];
+        let mut qcol = vec![Fp::new(QOFF as u64); rows];
+        for (r, ar) in a.iter().enumerate() {
+            let (tq, q) = quotient_and_half(ar, &s.x, s.masks[r], macs[r], half);
+            for i in 0..128 {
+                tcol[128 * r + i] = Fp::new(bit(tq, i));
+            }
+            for (n, &v) in q.iter().enumerate() {
+                qcol[256 * r + n] = v;
+            }
+        }
+        let mut mult = vec![0u64; rng_rows];
+        for v in &qcol {
+            if let Some(m) = mult.get_mut(v.value() as usize) {
+                *m += 1;
+            }
+        }
+        (tcol, qcol, fps(&mult))
+    }
+
+    /// Prove a FIPS 186-5 P-256 signature `(r, s)` on hidden `(qx, qy, e)` together with its
+    /// 3-repetition `GF(2^128)` MAC link bound to `external` (the binary VOLE commitment).
+    ///
+    /// Returns `None` if `(qx, qy, e, r, s)` is not a valid FIPS 186-5 P-256 signature.
+    /// Otherwise returns `(proof, macs, phase2_challenge)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prove_linked(
+        &self,
+        qx: &[u8; 32],
+        qy: &[u8; 32],
+        e: &[u8; 32],
+        r: &[u8; 32],
+        s: &[u8; 32],
+        masks: &[u128; Self::REPS],
+        external: &[u8],
+        rng: &mut XofRng,
+    ) -> Option<(ZkPiopProof, [u128; Self::REPS], Ext5)> {
+        let secret = LinkSecret::new(qx, qy, e, masks);
+        self.prove_linked_with_secret(qx, qy, e, r, s, &secret, external, Reveal::HONEST, rng)
+    }
+
+    /// Lower-level prover allowing explicit `link_secret` and `reveal` overrides (used to test
+    /// interface-mismatch and forged-MAC rejection).
+    #[allow(clippy::too_many_arguments)]
+    pub fn prove_linked_with_secret(
+        &self,
+        qx: &[u8; 32],
+        qy: &[u8; 32],
+        e: &[u8; 32],
+        r: &[u8; 32],
+        s: &[u8; 32],
+        link_secret: &LinkSecret,
+        external: &[u8],
+        reveal: Reveal<'_>,
+        rng: &mut XofRng,
+    ) -> Option<(ZkPiopProof, [u128; Self::REPS], Ext5)> {
+        assert_eq!(link_secret.masks.len(), Self::REPS, "one mask per repetition");
+        let (qxu, qyu, eu, ru, su) = (
+            U256::from_be_bytes(qx),
+            U256::from_be_bytes(qy),
+            U256::from_be_bytes(e),
+            U256::from_be_bytes(r),
+            U256::from_be_bytes(s),
+        );
+        let pk = PublicKey::from_affine(qxu, qyu)?;
+        if !verify_prehash(&pk, e, r, s) {
+            return None;
+        }
+        let q = Pt::affine(qxu, qyu);
+        let assign = EcdsaCircuit::get_a_shared().assign(&q, &eu, &Choices::honest(&q, &eu, &ru, &su));
+        if !assign.closes {
+            return None;
+        }
+        let mut w = Witness::new(&self.desc);
+        assign.fill_into_by_name(&self.desc, &mut w);
+
+        let link_rows = self.desc.table("link").expect("link").1.rows();
+        let mut x = vec![0u64; link_rows];
+        let mut b = vec![0u64; link_rows];
+        let mut limb = vec![0u64; link_rows];
+        for (k, &v) in link_secret.x.iter().enumerate() {
+            x[k] = v as u64;
+        }
+        for (rep, &m) in link_secret.masks.iter().enumerate() {
+            for i in 0..128 {
+                b[128 * rep + i] = bit(m, i);
+            }
+        }
+        for (l, &v) in link_secret.limbs.iter().enumerate() {
+            limb[l] = v as u64;
+        }
+        for (col, v) in [("x", &x), ("b", &b), ("limb", &limb)] {
+            w.set("link", col, fps(v)).expect("first-phase link column");
+        }
+
+        let mut t = Transcript::new(LINKED_PROTOCOL);
+        let p2 = commit_zk(&w, rng, &mut t).expect("complete first phase").draw_phase2(external, &mut t);
+        let c = p2.challenge();
+        let a = challenges(&link_bytes(c), Self::REPS);
+        let macs: [u128; Self::REPS] = reveal
+            .macs
+            .map_or_else(|| link_secret.macs(&a), <[u128]>::to_vec)
+            .try_into()
+            .expect("3 MACs");
+        for (name, v) in self.public_phase2(c, &macs) {
+            w.set("link", &name, v).expect("second-phase public column");
+        }
+        let (tcol, qcol, mult) = self.second_phase_committed(link_secret, &a, &macs, reveal.half);
+        w.set("link", "t", tcol).expect("t");
+        w.set("link", "q", qcol).expect("q");
+        w.set("link_rng", "mult", mult).expect("mult");
+        let (proof, keccak) = p2.finish(&w, rng, &mut t).expect("complete witness");
+        assert!(keccak.is_empty());
+        Some((proof, macs, c))
+    }
+
+    /// Verify a composed linked P-256 proof against `external` and revealed `macs`, returning the
+    /// joint Phase-2 challenge `c` so the binary VOLE verifier checks its half against the exact
+    /// same challenge.
+    #[must_use = "the returned Phase-2 challenge must be verified against the binary VOLE MAC half"]
+    pub fn verify_linked(
+        &self,
+        external: &[u8],
+        macs: &[u128; Self::REPS],
+        proof: &ZkPiopProof,
+    ) -> Result<Ext5, ZkVerifyError> {
+        let public = PublicInputs::new(&self.desc);
+        let mut drawn = None;
+        let values = |c: Ext5, p: &mut Phase2Public<'_>| -> Result<(), WitnessError> {
+            drawn = Some(c);
+            for (name, v) in self.public_phase2(c, macs) {
+                p.set("link", &name, v)?;
+            }
+            Ok(())
+        };
+        verify_zk2_closed(&public, proof, external, values, &mut Transcript::new(LINKED_PROTOCOL))?;
+        Ok(drawn.expect("phase-2 closure ran"))
     }
 }
 

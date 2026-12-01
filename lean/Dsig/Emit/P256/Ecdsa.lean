@@ -91,6 +91,9 @@ structure ECfg where
   balanced against one multiplicity column `m`, instead of one pull and one multiplicity per
   column. -/
   sharedRng : Bool := false
+  /-- Commit `(qx, qy, e)` on `key` and `fin` instead of exposing them as public columns, and add
+  a zero preprocessed column `z0` for linking via an `EmitEvalCheck`. -/
+  committedInterface : Bool := false
 
 def eqG (name tbl : String) (a b : EmitExpr) : EmitPolyGate := { name, table := tbl, expr := .sub a b }
 
@@ -332,8 +335,13 @@ def finPubCols : List String := limbCols "e" c.L
 
 def finTable : EmitTable :=
   { name := finT, logRows := 1
-    columns := [.preprocessedValues "live" [1, 0]] ++ c.finPubCols.map .pubCol ++
-      (c.finValueCols ++ c.finBitCols).map .committed }
+    columns :=
+      if c.committedInterface then
+        [.preprocessedValues "live" [1, 0], .preprocessedValues "z0" [0, 0]] ++
+          (c.finPubCols ++ c.finValueCols ++ c.finBitCols).map .committed
+      else
+        [.preprocessedValues "live" [1, 0]] ++ c.finPubCols.map .pubCol ++
+          (c.finValueCols ++ c.finBitCols).map .committed }
 
 def finGates : List EmitPolyGate :=
   boolGates finT c.finBitCols ++ c.numGates finT c.finNums ++ c.finSlots.flatMap (slotGates c.cfg finT)
@@ -371,8 +379,13 @@ def keyPubCols : List String := limbCols "qx" c.L ++ limbCols "qy" c.L
 
 def keyTable : EmitTable :=
   { name := keyT, logRows := 1
-    columns := [.preprocessedValues "live" [1, 0]] ++ c.keyPubCols.map .pubCol ++
-      (c.keyValueCols ++ c.keyBitCols ++ (if c.keyPull then ["km"] else [])).map .committed }
+    columns :=
+      if c.committedInterface then
+        [.preprocessedValues "live" [1, 0], .preprocessedValues "z0" [0, 0]] ++
+          (c.keyPubCols ++ c.keyValueCols ++ c.keyBitCols ++ (if c.keyPull then ["km"] else [])).map .committed
+      else
+        [.preprocessedValues "live" [1, 0]] ++ c.keyPubCols.map .pubCol ++
+          (c.keyValueCols ++ c.keyBitCols ++ (if c.keyPull then ["km"] else [])).map .committed }
 
 /-- `live · (Σ (xc_l{i} - m_i) · wit_l{i} - 1)`: on row `0`, `xc` differs from `m` in some limb. -/
 def neGate (name wit : String) (m : Nat) : EmitPolyGate :=

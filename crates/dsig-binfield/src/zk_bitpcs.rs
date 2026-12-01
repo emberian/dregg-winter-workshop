@@ -43,7 +43,7 @@
 use crate::ext::BinExt;
 use crate::gf64::GF2_64;
 use crate::pcs::{BinPcsError, powers_alpha};
-use crate::poly::eq_table;
+use crate::poly::{eq_at_index, eq_table};
 use crate::transcript::BinTranscript;
 use crate::zk_pcs::{self, ZkCommitment, ZkPcsParams, ZkPcsProof, ZkProverState};
 
@@ -81,36 +81,83 @@ impl ZkBitParams {
     }
 }
 
-/// `GF(2)`-rank of a list of `GF(2^320)` elements, as 320-bit vectors.
-pub fn gf2_rank(vectors: &[BinExt]) -> usize {
-    let mut basis: Vec<[u64; 5]> = Vec::new();
-    let mut pivots: Vec<usize> = Vec::new();
-    for v in vectors {
-        let mut x: [u64; 5] = core::array::from_fn(|i| v.0[i].0);
-        for (b, &p) in basis.iter().zip(&pivots) {
-            if (x[p / 64] >> (p % 64)) & 1 == 1 {
-                for i in 0..5 {
-                    x[i] ^= b[i];
-                }
-            }
-        }
-        if let Some(p) = (0..320).find(|&p| (x[p / 64] >> (p % 64)) & 1 == 1) {
-            // Keep the basis reduced: clear the new pivot from the earlier rows.
-            for b in basis.iter_mut() {
-                if (b[p / 64] >> (p % 64)) & 1 == 1 {
-                    for i in 0..5 {
-                        b[i] ^= x[i];
-                    }
-                }
-            }
-            basis.push(x);
-            pivots.push(p);
-            if basis.len() == 320 {
-                break;
+/// Insert one 320-bit vector into a reduced `GF(2)` echelon basis. Returns `true` when the basis
+/// reaches full rank `320`.
+fn gf2_insert(basis: &mut Vec<[u64; 5]>, pivots: &mut Vec<usize>, v: BinExt) -> bool {
+    let mut x: [u64; 5] = core::array::from_fn(|i| v.0[i].0);
+    for (b, &p) in basis.iter().zip(pivots.iter()) {
+        if (x[p / 64] >> (p % 64)) & 1 == 1 {
+            for i in 0..5 {
+                x[i] ^= b[i];
             }
         }
     }
+    if let Some(p) = (0..320).find(|&p| (x[p / 64] >> (p % 64)) & 1 == 1) {
+        for b in basis.iter_mut() {
+            if (b[p / 64] >> (p % 64)) & 1 == 1 {
+                for i in 0..5 {
+                    b[i] ^= x[i];
+                }
+            }
+        }
+        basis.push(x);
+        pivots.push(p);
+    }
+    basis.len() == 320
+}
+
+/// `GF(2)`-rank of a list of `GF(2^320)` elements, as 320-bit vectors.
+pub fn gf2_rank(vectors: &[BinExt]) -> usize {
+    let mut basis: Vec<[u64; 5]> = Vec::with_capacity(320);
+    let mut pivots: Vec<usize> = Vec::with_capacity(320);
+    for &v in vectors {
+        if gf2_insert(&mut basis, &mut pivots, v) {
+            break;
+        }
+    }
     basis.len()
+}
+
+/// Whether the `GF(2)`-span of `{eq(z_span, y)}_y` is all of `GF(2^320)`.
+///
+/// Checks a small prefix (`<= 10` variables, `<= 1,024` vectors = `40 KiB`) at a guaranteed
+/// nonzero high-coordinate assignment first — reaching rank 320 on the first slice with
+/// probability `> 1 - 2^-700` for random points without ever allocating a `2^m` `eq_table` — and
+/// streams additional slices into the same basis only if the first slice falls short.
+pub fn eq_spans_gf320(z_span: &[BinExt]) -> bool {
+    let m = z_span.len();
+    if m < MIN_SPAN_VARS {
+        return false;
+    }
+    let prefix_vars = m.min(10);
+    let eq_lo = eq_table(&z_span[..prefix_vars]);
+    let hi = &z_span[prefix_vars..];
+    let hi_vars = hi.len();
+    // Pick the initial high-coordinate bit pattern where every factor `eq(hi[j], b_j)` is nonzero.
+    let mut init_hi = 0usize;
+    for (j, &zj) in hi.iter().enumerate() {
+        if zj == BinExt::ONE && j < usize::BITS as usize {
+            init_hi |= 1usize << j;
+        }
+    }
+    let mut basis: Vec<[u64; 5]> = Vec::with_capacity(320);
+    let mut pivots: Vec<usize> = Vec::with_capacity(320);
+    // Stream slices `y_hi = init_hi ^ delta` so `delta == 0` is guaranteed nonzero; for huge
+    // `hi_vars`, cap fallback slices cleanly while always covering every slice for `hi_vars <= 20`.
+    let max_slices: usize = if hi_vars >= 20 { 1 << 20 } else { 1usize << hi_vars };
+    for delta in 0..max_slices {
+        let y_hi = init_hi ^ delta;
+        let scale = eq_at_index(hi, y_hi);
+        if scale == BinExt::ZERO {
+            continue;
+        }
+        for &v in &eq_lo {
+            if gf2_insert(&mut basis, &mut pivots, v * scale) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Whether the claim point `z` hides the lanes: its blinding coordinate is nonzero and the
@@ -118,7 +165,7 @@ pub fn gf2_rank(vectors: &[BinExt]) -> usize {
 /// variable) is all of `GF(2^320)`.
 pub fn blinding_spans(z: &[BinExt]) -> bool {
     let n = z.len();
-    n > LANE_VARS + MIN_SPAN_VARS && z[n - 1] != BinExt::ZERO && gf2_rank(&eq_table(&z[LANE_VARS..n - 1])) == 320
+    n > LANE_VARS + MIN_SPAN_VARS && z[n - 1] != BinExt::ZERO && eq_spans_gf320(&z[LANE_VARS..n - 1])
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -326,5 +373,23 @@ mod tests {
         let (wb, _) = ring_query_at(&z, &bad, &mut BinTranscript::new(b"rq"));
         let inner_bad = wb.iter().zip(&words).fold(BinExt::ZERO, |a, (&x, &m)| a + x * BinExt::from_gf64(GF2_64(m)));
         assert_ne!(inner_bad, sigma_bad);
+    }
+
+    #[test]
+    fn blinding_spans_prefix_check_scales_to_large_n_and_handles_degenerate_prefixes() {
+        let mut rng = XofRng::from_seed([42; 32]);
+        // n = 40 -> n - 7 = 33 span vars: allocating eq_table would require 320 GiB!
+        let z_large: Vec<BinExt> = (0..40).map(|_| ext(&mut rng)).collect();
+        assert!(blinding_spans(&z_large));
+        // Degenerate prefix (first 10 span coords = 0), random suffix: fallback slices find rank 320.
+        let mut z_deg: Vec<BinExt> = (0..26).map(|_| ext(&mut rng)).collect();
+        for slot in &mut z_deg[LANE_VARS..LANE_VARS + 10] {
+            *slot = BinExt::ZERO;
+        }
+        assert!(blinding_spans(&z_deg));
+        // Truly rank-deficient point (all span coords in GF(2)): rejected.
+        let mut z_bad = vec![BinExt::ZERO; 20];
+        z_bad[19] = BinExt::ONE;
+        assert!(!blinding_spans(&z_bad));
     }
 }
