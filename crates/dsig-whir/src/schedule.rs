@@ -1115,14 +1115,14 @@ impl PairSchedule {
             let mut full_doms = pre_doms.to_vec();
             let mut rem_v = vars_est - pre_sum;
             let mut ld = *pre_doms.last().unwrap();
-            // Add minimal valid tail folds down to `final_vars in 2..=8`.
+            // Add minimal valid tail folds down to `final_vars in 2..=8`, keeping rate ~1/4 so
+            // `JohnsonLinear` never goes infeasible on the unused dummy tail.
             while rem_v > 8 {
-                let kv = (rem_v - 6).clamp(1, 7).min(ld.saturating_sub(2));
-                if kv == 0 {
-                    return Err(ScheduleError::Size);
-                }
-                let next_ld = ld.saturating_sub(1);
-                if next_ld <= kv {
+                let prev_k = *full_folds.last().unwrap();
+                let min_ld = ld.saturating_sub(prev_k);
+                let next_ld = min_ld.max(rem_v + 2).min(ld.saturating_sub(1));
+                let kv = (rem_v - 6).clamp(1, 4).min(next_ld.saturating_sub(2));
+                if kv == 0 || next_ld <= kv || next_ld >= ld || next_ld < min_ld {
                     return Err(ScheduleError::Size);
                 }
                 full_folds.push(kv);
@@ -1441,19 +1441,19 @@ impl PairSchedule {
         let vars_b = n_b + 1;
         let delta = vars_a - vars_b;
 
-        let extra_a_range: &[usize] = if n_a <= 21 {
+        let extra_a_range: &[usize] = if n_a <= 20 {
             &[2, 3, 4]
-        } else if n_a <= 24 {
+        } else if n_a == 21 {
             &[2, 3]
         } else {
-            &[1, 2]
+            &[2]
         };
-        let extra_b_range: &[usize] = if n_b <= 21 {
+        let extra_b_range: &[usize] = if n_b <= 20 {
             &[2, 3, 4]
-        } else if n_b <= 24 {
+        } else if n_b == 21 {
             &[2, 3]
         } else {
-            &[1, 2]
+            &[2]
         };
 
         for regime in regimes {

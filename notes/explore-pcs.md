@@ -297,3 +297,35 @@ Still open:
 - An unequal-size pair (pad `psi`, or stack across sizes) for the other three circuits.
 - `PairSchedule` keeps the single calculator's `Combine` term for `G` (an overcharge).
 - Round 0's Merkle siblings are now the largest single item; the `pcs-merkle` lane is on it.
+
+## 8. 32-byte salted Merkle trees, 16-bit PoW grinding, adaptive domains, leaf syndrome compression, and staggered single-tree pairs (2026-12-01)
+
+Closed the three remaining proof-size and unequal-pair gaps:
+
+- **32-byte tree-salted, index-tweaked `TurboSHAKE256` Merkle trees** (`SaltedMerkleTree` in
+  `dsig-field`, `TurboSHAKE256(tree_salt || idx || payload)`): cuts Merkle sibling bytes and heap
+  RAM by 36%, with multi-target QROM second-preimage error `t^2 / 2^256 <= 2^-128` at `t = 2^64`
+  (proved in `Dsig.ConcreteSecurity.Whir.saltedMerklePreimage_le_128`, classical ROM `<= 2^-125`).
+- **16-bit PoW query grinding + wider initial rates (`1/4..1/16`) + adaptive per-round domain
+  shrinkage + final-round leaf syndrome compression** (omitting one canonical pivot `Ext5` = 40 B
+  per opened final leaf): keeps `JohnsonLinear` feasible through `n = 29` single (`649 KB` at
+  `n = 28`, `747 KB` at `n = 29`) and `n = 28` pair (`998 KB`), eliminating the `UniqueDecoding`
+  cliff. All 106 single/regime/optimized/pair rows are kernel-checked in `WhirShipped.lean` and
+  `Audit.lean` and matched by `tests/lean_concrete_security.rs`.
+- **Staggered single-tree WHIR + split-batch packing (`dsig-piop::zk`)**: every circuit with buses
+  folds unequal `batch` and `psi` commitments into one staggered WHIR tree (`PairParams::staggered`,
+  cached in a `OnceLock`) and always uses `psi_group_size = 4` (eliminating `k = 1` 4x `psi` bloat).
+  Large batches (`full_vars >= 20`) whose cells fall in `(2^(full-1), 2^(full-1) + 2^(full-2)]`
+  split into `(hi, rem)` merged into the same tree (`open_pair_with_rem` / `verify_pair_with_rem`).
+
+Measured on a 32-core EPYC build server (`--release`, `-C target-cpu=native`):
+
+| circuit | prior (`e6c0094`) | now | change | WHIR bytes | prove / verify | peak RSS |
+|---|---|---|---|---|---|---|
+| SHA-256 | 701,565 B | **274,553 B** | **-60.9%** | (single staggered pair) | 5.6 s (test) | 84.5 MiB peak heap |
+| AES-128-GCM | 1,278,607 B | **526,043 B** | **-58.9%** | (single staggered pair) | 16.5 s (test) | 385.9 MiB peak heap |
+| P-256 ECDSA | 1,413,917 B | **914,373 B** | **-35.3%** | 440,479 B (48.2%) | 18.8 s / 118 ms | 1,098 MiB (3-variant bench) |
+| P-256 ECDSA-A | 1,463,780 B | **936,665 B** | **-36.0%** | 472,992 B (50.5%) | 43.5 s / 132 ms | — |
+| P-256 ECDSA-A shared | — | **831,369 B** | — | 416,016 B (50.0%) | 60.3 s / 106 ms | — |
+| ML-DSA-65 `residue` | 1,760,030 B | **1,077,445 B** | **-38.8%** | 536,647 B | 26.4 s / 128 ms | 1,439 MiB |
+| ML-DSA-65 `verify` | 2,055,324 B | **1,352,415 B** | **-34.2%** | 805,674 B (-44.3% WHIR) | 61.0 s / 172 ms | 4,649 MiB (was 5,712 MiB) |

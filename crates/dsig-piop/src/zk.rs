@@ -220,14 +220,19 @@ pub struct GlobalChannelProof {
 /// A complete proof of the hiding-mode PIOP and its WHIR openings.
 #[derive(Clone, Debug)]
 pub struct ZkPiopProof {
-    /// One commitment to every committed table's stack and the Libra masks ([`BatchLayout`]).
+    /// Primary commitment to first-phase committed columns and Libra masks ([`SplitBatchLayout`]).
     pub batch_commit: WhirCommitment,
+    /// Optional power-of-two remainder batch commitment for large circuits where power-of-two
+    /// padding would waste >25% of cells, opened in the same staggered WHIR tree.
+    pub batch_rem_commit: Option<WhirCommitment>,
     pub psi_commit: Option<WhirCommitment>,
     pub zerochecks: Vec<TableRoundProof>,
     pub inv_checks: Vec<InverseRoundProof>,
     pub channel_check: Option<GlobalChannelProof>,
-    /// The Libra block's first cell, sent only when the batch has no other claim to open.
+    /// Anchor cell for the primary batch, sent only when it has no other claim to open.
     pub anchor_eval: Option<Ext5>,
+    /// Anchor cell for the remainder batch, sent only when `batch_rem_commit` has no other claim.
+    pub batch_rem_anchor: Option<Ext5>,
     pub whir: WhirOpenings,
     /// The second-phase commitment and its opening, present exactly when the descriptor has a
     /// second-phase committed column. Serialized after everything else, so a proof without it
@@ -255,47 +260,64 @@ pub enum WhirOpenings {
     Pair(PairProof),
 }
 
-/// How a descriptor's commitments are made and opened: one shared-rounds pair when the `psi`
-/// stack has exactly the batch's variables, separate shipped schedules otherwise. Prover and
-/// verifier both derive it from the descriptor. A size without the schedule it needs (a pair plan
-/// for equal sizes, a single plan otherwise) is an error, never a different form.
+/// How a descriptor's commitments are made and opened: a single staggered-folding WHIR tree
+/// ([`WhirPlan::Pair`]) whenever `psi` exists (equal or unequal sizes, plus optional split-batch
+/// remainder), and a single shipped schedule ([`WhirPlan::Separate`]) when there are no buses.
+/// Prover and verifier both derive it from the descriptor.
 enum WhirPlan {
     Separate { batch: WhirParams, psi: Option<WhirParams> },
-    Pair(PairParams),
+    Pair { params: PairParams, swapped: bool },
 }
 
-fn whir_plan(batch_vars: usize, psi_vars: Option<usize>) -> Result<WhirPlan, usize> {
-    whir_plan_with(batch_vars, psi_vars, PairParams::shipped)
+fn whir_plan(batch_hi_vars: usize, batch_rem_vars: Option<usize>, psi_vars: Option<usize>) -> Result<WhirPlan, usize> {
+    whir_plan_with(batch_hi_vars, batch_rem_vars, psi_vars, PairParams::staggered)
 }
 
-/// [`whir_plan`] with the pair lookup as a parameter (the test replaces it to show that a missing
-/// pair plan is an error even where single plans exist).
+/// [`whir_plan`] with the staggered pair lookup as a parameter.
 fn whir_plan_with<E>(
-    batch_vars: usize,
+    batch_hi_vars: usize,
+    batch_rem_vars: Option<usize>,
     psi_vars: Option<usize>,
-    pair: impl Fn(usize) -> Result<PairParams, E>,
+    pair: impl Fn(usize, usize, Option<usize>) -> Result<PairParams, E>,
 ) -> Result<WhirPlan, usize> {
-    if psi_vars == Some(batch_vars) {
-        return pair(batch_vars).map(WhirPlan::Pair).map_err(|_| batch_vars);
+    if let Some(pv) = psi_vars {
+        let (na, nb, swapped) = if batch_hi_vars >= pv {
+            (batch_hi_vars, pv, false)
+        } else {
+            (pv, batch_hi_vars, true)
+        };
+        return pair(na, nb, batch_rem_vars)
+            .map(|params| WhirPlan::Pair { params, swapped })
+            .map_err(|_| na);
     }
-    let psi = match psi_vars {
-        Some(v) => Some(WhirParams::new(v, true).map_err(|_| v)?),
-        None => None,
-    };
-    Ok(WhirPlan::Separate { batch: WhirParams::new(batch_vars, true).map_err(|_| batch_vars)?, psi })
+    if let Some(rv) = batch_rem_vars {
+        return Err(rv);
+    }
+    Ok(WhirPlan::Separate {
+        batch: WhirParams::new(batch_hi_vars, true).map_err(|_| batch_hi_vars)?,
+        psi: None,
+    })
 }
 
 impl WhirPlan {
     fn batch(&self) -> WhirParams {
         match self {
             WhirPlan::Separate { batch, .. } => batch.clone(),
-            WhirPlan::Pair(p) => p.single(),
+            WhirPlan::Pair { params, swapped: false } => params.single(),
+            WhirPlan::Pair { params, swapped: true } => params.b_single(),
+        }
+    }
+    fn batch_rem(&self) -> Option<WhirParams> {
+        match self {
+            WhirPlan::Separate { .. } => None,
+            WhirPlan::Pair { params, .. } => params.rem_single(),
         }
     }
     fn psi(&self) -> Option<WhirParams> {
         match self {
             WhirPlan::Separate { psi, .. } => psi.clone(),
-            WhirPlan::Pair(p) => Some(p.single()),
+            WhirPlan::Pair { params, swapped: false } => Some(params.b_single()),
+            WhirPlan::Pair { params, swapped: true } => Some(params.single()),
         }
     }
 }
@@ -395,7 +417,34 @@ impl ZkPiopProof {
                 out.extend_from_slice(&b);
             }
         }
-        if let Some(p2) = &self.phase2 {
+        if let Some(rc) = &self.batch_rem_commit {
+            // Sentinel `u32::MAX` distinguishes a split-batch trailer from a plain `phase2` blob
+            // (whose leading `u32` is a `WhirCommitment` length of 65 bytes).
+            out.extend_from_slice(&u32::MAX.to_le_bytes());
+            put_comm(&mut out, rc);
+            match &self.batch_rem_anchor {
+                Some(v) => {
+                    out.push(1);
+                    out.extend_from_slice(&v.to_bytes());
+                }
+                None => out.push(0),
+            }
+            match &self.phase2 {
+                Some(p2) => {
+                    out.push(1);
+                    put_comm(&mut out, &p2.commit);
+                    match &p2.anchor_eval {
+                        Some(v) => {
+                            out.push(1);
+                            out.extend_from_slice(&v.to_bytes());
+                        }
+                        None => out.push(0),
+                    }
+                    put_whir(&mut out, &p2.proof);
+                }
+                None => out.push(0),
+            }
+        } else if let Some(p2) = &self.phase2 {
             put_comm(&mut out, &p2.commit);
             match &p2.anchor_eval {
                 Some(v) => {
@@ -449,17 +498,40 @@ impl ZkPiopProof {
             let psi = if r.flag()? { Some(r.whir()?) } else { None };
             WhirOpenings::Separate { batch, psi }
         };
-        let phase2 = if r.0.is_empty() {
-            None
+        let (batch_rem_commit, batch_rem_anchor, phase2) = if r.0.is_empty() {
+            (None, None, None)
+        } else if r.0.len() >= 4 && r.0[..4] == u32::MAX.to_le_bytes() {
+            let _ = r.take(4)?;
+            let rc = r.commitment()?;
+            let ra = if r.flag()? { Some(r.ext()?) } else { None };
+            let p2 = if r.flag()? {
+                let commit = r.commitment()?;
+                let anchor_eval = if r.flag()? { Some(r.ext()?) } else { None };
+                Some(Phase2Opening { commit, anchor_eval, proof: r.whir()? })
+            } else {
+                None
+            };
+            (Some(rc), ra, p2)
         } else {
             let commit = r.commitment()?;
             let anchor_eval = if r.flag()? { Some(r.ext()?) } else { None };
-            Some(Phase2Opening { commit, anchor_eval, proof: r.whir()? })
+            (None, None, Some(Phase2Opening { commit, anchor_eval, proof: r.whir()? }))
         };
         if !r.0.is_empty() {
             return Err(ZkVerifyError::Whir(WhirError::Encoding));
         }
-        Ok(Self { batch_commit, psi_commit, zerochecks, inv_checks, channel_check, anchor_eval, whir, phase2 })
+        Ok(Self {
+            batch_commit,
+            batch_rem_commit,
+            psi_commit,
+            zerochecks,
+            inv_checks,
+            channel_check,
+            anchor_eval,
+            batch_rem_anchor,
+            whir,
+            phase2,
+        })
     }
 }
 
@@ -582,26 +654,9 @@ impl BatchLayout {
 
     /// One block per first-phase committed column of the descriptor, then the Libra masks of
     /// `total_sc_rounds` slots; with, per table and column, the column's block.
+    #[cfg(test)]
     fn for_descriptor(desc: &crate::ir::PiopDescriptor, total_sc_rounds: usize) -> (Self, Vec<Vec<Option<usize>>>) {
-        let mut widths = Vec::new();
-        let col_block = desc
-            .tables()
-            .iter()
-            .map(|table| {
-                table
-                    .columns()
-                    .iter()
-                    .map(|c| {
-                        (c.kind() == ColumnKind::Committed && !c.second_phase()).then(|| {
-                            widths.push(table.log_rows() + 2);
-                            widths.len() - 1
-                        })
-                    })
-                    .collect()
-            })
-            .collect();
-        let slot_vars = total_sc_rounds.max(1).next_power_of_two().trailing_zeros() as usize;
-        widths.push(LIMB_SLOT_VARS + slot_vars + column_vars(5));
+        let (widths, col_block) = first_phase_block_widths(desc, total_sc_rounds);
         (Self::new(&widths), col_block)
     }
 
@@ -621,30 +676,155 @@ impl BatchLayout {
     }
 }
 
+/// Widths of all first-phase committed blocks (each first-phase committed column, then the Libra
+/// mask bank), together with per-table/column block indices.
+fn first_phase_block_widths(desc: &crate::ir::PiopDescriptor, total_sc_rounds: usize) -> (Vec<usize>, Vec<Vec<Option<usize>>>) {
+    let mut widths = Vec::new();
+    let col_block = desc
+        .tables()
+        .iter()
+        .map(|table| {
+            table
+                .columns()
+                .iter()
+                .map(|c| {
+                    (c.kind() == ColumnKind::Committed && !c.second_phase()).then(|| {
+                        widths.push(table.log_rows() + 2);
+                        widths.len() - 1
+                    })
+                })
+                .collect()
+        })
+        .collect();
+    let slot_vars = total_sc_rounds.max(1).next_power_of_two().trailing_zeros() as usize;
+    widths.push(LIMB_SLOT_VARS + slot_vars + column_vars(5));
+    (widths, col_block)
+}
+
+/// Which first-phase commitment holds a logical block: primary (`Hi`) or split remainder (`Rem`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BatchPart {
+    Hi(usize),
+    Rem(usize),
+}
+
+/// Power-of-two + remainder layout for first-phase committed blocks.
+///
+/// When `allow_split` is set and the total cells fall in `(2^(full-1), 2^(full-1) + 2^(full-2)]`
+/// with `full >= 20`, blocks are greedily packed largest-first into `hi` (capacity `2^(full-1)`,
+/// filled cleanly with power-of-two alignment) and the leftover blocks into `rem` (at most
+/// `2^(full-2)` cells), cutting padded cells and WHIR prover RAM by up to ~44%.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SplitBatchLayout {
+    hi: BatchLayout,
+    rem: Option<BatchLayout>,
+    place: Vec<BatchPart>,
+}
+
+impl SplitBatchLayout {
+    fn new(widths: &[usize], allow_split: bool) -> Self {
+        let total_cells: usize = widths.iter().map(|&w| 1usize << w).sum();
+        let full_pow2 = total_cells.max(1).next_power_of_two();
+        let full_vars = padded_whir_vars(full_pow2.trailing_zeros() as usize);
+        if allow_split
+            && full_vars >= 20
+            && total_cells > (full_pow2 >> 1)
+            && total_cells <= (full_pow2 >> 1) + (full_pow2 >> 2)
+        {
+            let hi_cap = full_pow2 >> 1;
+            let mut order: Vec<usize> = (0..widths.len()).collect();
+            order.sort_by(|&a, &b| widths[b].cmp(&widths[a]));
+            let mut hi_ids = Vec::new();
+            let mut rem_ids = Vec::new();
+            let mut hi_end = 0usize;
+            for &b in &order {
+                let sz = 1usize << widths[b];
+                if hi_end + sz <= hi_cap {
+                    hi_ids.push(b);
+                    hi_end += sz;
+                } else {
+                    rem_ids.push(b);
+                }
+            }
+            if !hi_ids.is_empty() && !rem_ids.is_empty() {
+                let hi_widths: Vec<usize> = hi_ids.iter().map(|&b| widths[b]).collect();
+                let rem_widths: Vec<usize> = rem_ids.iter().map(|&b| widths[b]).collect();
+                let hi = BatchLayout::new(&hi_widths);
+                let rem = BatchLayout::new(&rem_widths);
+                if hi.vars < full_vars && rem.vars < hi.vars {
+                    let mut place = vec![BatchPart::Hi(0); widths.len()];
+                    for (local, &b) in hi_ids.iter().enumerate() {
+                        place[b] = BatchPart::Hi(local);
+                    }
+                    for (local, &b) in rem_ids.iter().enumerate() {
+                        place[b] = BatchPart::Rem(local);
+                    }
+                    return Self { hi, rem: Some(rem), place };
+                }
+            }
+        }
+        Self {
+            hi: BatchLayout::new(widths),
+            rem: None,
+            place: (0..widths.len()).map(BatchPart::Hi).collect(),
+        }
+    }
+
+    fn for_descriptor_with_plan(
+        desc: &crate::ir::PiopDescriptor,
+        total_sc_rounds: usize,
+        psi_vars: Option<usize>,
+    ) -> Result<(Self, Vec<Vec<Option<usize>>>, WhirPlan), usize> {
+        let (widths, col_block) = first_phase_block_widths(desc, total_sc_rounds);
+        let split = Self::new(&widths, psi_vars.is_some());
+        if let Some(ref rem) = split.rem {
+            if let Ok(wp) = whir_plan(split.hi.vars, Some(rem.vars), psi_vars) {
+                return Ok((split, col_block, wp));
+            }
+            let unsplit = Self::new(&widths, false);
+            let wp = whir_plan(unsplit.hi.vars, None, psi_vars)?;
+            return Ok((unsplit, col_block, wp));
+        }
+        let wp = whir_plan(split.hi.vars, None, psi_vars)?;
+        Ok((split, col_block, wp))
+    }
+
+    fn num_blocks(&self) -> usize {
+        self.place.len()
+    }
+
+    fn block_width(&self, b: usize) -> usize {
+        match self.place[b] {
+            BatchPart::Hi(i) => self.hi.blocks[i].0,
+            BatchPart::Rem(i) => self.rem.as_ref().expect("rem layout").blocks[i].0,
+        }
+    }
+
+    fn slice<'a>(&self, hi: &'a [Fp], rem: Option<&'a [Fp]>, b: usize) -> &'a [Fp] {
+        match self.place[b] {
+            BatchPart::Hi(i) => &hi[self.hi.range(i)],
+            BatchPart::Rem(i) => &rem.expect("rem stack")[self.rem.as_ref().expect("rem layout").range(i)],
+        }
+    }
+
+    fn slice_mut<'a>(&self, hi: &'a mut [Fp], rem: Option<&'a mut [Fp]>, b: usize) -> &'a mut [Fp] {
+        match self.place[b] {
+            BatchPart::Hi(i) => &mut hi[self.hi.range(i)],
+            BatchPart::Rem(i) => &mut rem.expect("rem stack")[self.rem.as_ref().expect("rem layout").range(i)],
+        }
+    }
+}
+
 /// The group sizes [`psi_group_size`] chooses from, largest first.
 pub const PSI_GROUP_SIZES: [usize; 3] = [4, 2, 1];
 
 /// How many bus terms of one table share one committed blinded inverse ([`PsiGroups`]) in
-/// [`prove_zk`], [`commit_zk`] and the `verify_zk_*` entry points on `desc`: the largest of
-/// [`PSI_GROUP_SIZES`] whose `psi` stack has the batch's variables, so that the two share one
-/// WHIR opening ([`whir_plan`]); `4` when none has. A function of the descriptor alone, so prover
-/// and verifier agree.
-///
-/// `4` is the largest size whose inverse check keeps the masked round degree of one inverse per
-/// term (`3 + 4 = 7 = 2^3 - 1`); the channel's rounds go from degree `3` to `7`. The shared
-/// opening is worth more than grouping where grouping would lose it. Proof bytes at
-/// `k = 1 / 2 / 4 / 8` (`p256_bench`, `mldsa65_bench`): `p256_ecdsa_a` 1904807 / 1743109 /
-/// 1463780 (shared) / 1555875, `p256_ecdsa` 1414247 / 1397553 / 1394143 / 1362431 (never
-/// shared), `mldsa65_residue` 1800220 (shared) / 1760030 (shared) / 1883955 / 1848185. This rule
-/// picks `4`, `4` and `2` on them, and `1` on `mldsa65_verify`, whose `psi` stack has the batch's
-/// `2^25` variables only at `k = 1`.
-pub fn psi_group_size(desc: &crate::ir::PiopDescriptor) -> usize {
-    let plan = Schedule::new(desc);
-    let batch_vars = BatchLayout::for_descriptor(desc, total_sc_rounds(desc, &plan)).0.vars;
-    PSI_GROUP_SIZES
-        .into_iter()
-        .find(|&k| psi_layout(desc, &plan, &PsiGroups::new(&plan, k)).is_some_and(|l| l.vars == batch_vars))
-        .unwrap_or(PSI_GROUP_SIZES[0])
+/// [`prove_zk`], [`commit_zk`] and the `verify_zk_*` entry points on `desc`: always `4`
+/// (`PSI_GROUP_SIZES[0]`), because staggered single-tree WHIR ([`whir_plan`]) folds unequal
+/// `batch` and `psi` commitments into one combined oracle without needing to bloat `psi` down to
+/// `k = 1` just to match the batch size.
+pub fn psi_group_size(_desc: &crate::ir::PiopDescriptor) -> usize {
+    PSI_GROUP_SIZES[0]
 }
 
 /// The rounds of every masked sum-check (zerochecks, inverse checks, the channel check): the
@@ -762,29 +942,59 @@ fn psi_claims(tagged: Vec<(usize, Vec<Ext5>, Ext5)>) -> Vec<(Vec<Ext5>, Ext5)> {
     tagged.into_iter().filter(|(b, _, _)| Some(*b) != drop).map(|(_, z, v)| (z, v)).collect()
 }
 
-/// The claims of the batched opening: each committed column's claims (points on its block), then
-/// the Libra claims, all sent to the batch by [`BatchLayout::point`]. If there are none, the
-/// opening needs one: the returned anchor is the point of the Libra block's first cell, a uniform
-/// mask value the caller opens.
+/// Choose a uniform blinding anchor cell `(point, cell_index)` on `lay` when a commitment has no
+/// claims yet: if the Libra block lives at `libra_local` inside `lay`, use its first cell (matching
+/// the unsplit protocol); otherwise use block 0's first blinding cell `(x = 0, z_0 = 1, z_1 = 0)`.
+fn part_anchor(lay: &BatchLayout, libra_local: Option<usize>) -> (Vec<Ext5>, usize) {
+    if let Some(li) = libra_local {
+        return (lay.point(li, &vec![Ext5::ZERO; lay.blocks[li].0]), lay.range(li).start);
+    }
+    let w = lay.blocks[0].0;
+    let mut z = vec![Ext5::ZERO; w];
+    z[w - 2] = Ext5::ONE;
+    (lay.point(0, &z), lay.range(0).start + (1 << (w - 2)))
+}
+
+/// The claims of the batched opening(s): each committed column's claims (points on its block), then
+/// the Libra claims, routed to `hi` and (when split) `rem`. If either part has no claims, returns a
+/// uniform anchor cell `(point, cell_index)` for that part.
 fn batched_claims(
-    layout: &BatchLayout,
+    layout: &SplitBatchLayout,
     #[cfg_attr(not(test), allow(unused_mut))] mut per_column: Vec<Vec<(Vec<Ext5>, Ext5)>>,
     #[cfg_attr(not(test), allow(unused_mut))] mut libra: Vec<(Vec<Ext5>, Ext5)>,
-) -> (Vec<(Vec<Ext5>, Ext5)>, Option<Vec<Ext5>>) {
+) -> (
+    Vec<(Vec<Ext5>, Ext5)>,
+    Option<(Vec<Ext5>, usize)>,
+    Vec<(Vec<Ext5>, Ext5)>,
+    Option<(Vec<Ext5>, usize)>,
+) {
     let libra_block = per_column.len();
-    assert_eq!(layout.blocks.len(), libra_block + 1);
+    assert_eq!(layout.num_blocks(), libra_block + 1);
     #[cfg(test)]
     if let Some(b) = teeth::DROP_BLOCK.get() {
         if b < libra_block { per_column[b].clear() } else { libra.clear() }
     }
-    let claims: Vec<(Vec<Ext5>, Ext5)> = per_column
-        .into_iter()
-        .enumerate()
-        .flat_map(|(pos, cs)| cs.into_iter().map(move |(z, v)| (layout.point(pos, &z), v)))
-        .chain(libra.into_iter().map(|(z, v)| (layout.point(libra_block, &z), v)))
-        .collect();
-    let anchor = claims.is_empty().then(|| layout.point(libra_block, &vec![Ext5::ZERO; layout.blocks[libra_block].0]));
-    (claims, anchor)
+    let mut hi_claims = Vec::new();
+    let mut rem_claims = Vec::new();
+    let mut push = |b: usize, z: Vec<Ext5>, v: Ext5| match layout.place[b] {
+        BatchPart::Hi(i) => hi_claims.push((layout.hi.point(i, &z), v)),
+        BatchPart::Rem(i) => rem_claims.push((layout.rem.as_ref().expect("rem layout").point(i, &z), v)),
+    };
+    for (pos, cs) in per_column.into_iter().enumerate() {
+        for (z, v) in cs {
+            push(pos, z, v);
+        }
+    }
+    for (z, v) in libra {
+        push(libra_block, z, v);
+    }
+    let (hi_libra, rem_libra) = match layout.place[libra_block] {
+        BatchPart::Hi(li) => (Some(li), None),
+        BatchPart::Rem(li) => (None, Some(li)),
+    };
+    let hi_anchor = hi_claims.is_empty().then(|| part_anchor(&layout.hi, hi_libra));
+    let rem_anchor = layout.rem.as_ref().and_then(|rem| rem_claims.is_empty().then(|| part_anchor(rem, rem_libra)));
+    (hi_claims, hi_anchor, rem_claims, rem_anchor)
 }
 
 /// Where each committed column's blinded extension is: its block of the batch (first phase) or of
@@ -813,8 +1023,8 @@ struct ColClaims {
 }
 
 impl ColClaims {
-    fn new(batch: &BatchLayout, late: Option<&BatchLayout>) -> Self {
-        Self { batch: vec![Vec::new(); batch.blocks.len() - 1], late: vec![Vec::new(); late.map_or(0, |l| l.blocks.len())] }
+    fn new(batch: &SplitBatchLayout, late: Option<&BatchLayout>) -> Self {
+        Self { batch: vec![Vec::new(); batch.num_blocks() - 1], late: vec![Vec::new(); late.map_or(0, |l| l.blocks.len())] }
     }
 
     fn push(&mut self, b: Block, pt: Vec<Ext5>, v: Ext5) {
@@ -877,7 +1087,8 @@ fn late_claims(layout: &BatchLayout, #[cfg_attr(not(test), allow(unused_mut))] m
 /// blinding copies.
 struct ColumnHats<'a> {
     batch: &'a [Fp],
-    layout: &'a BatchLayout,
+    batch_rem: Option<&'a [Fp]>,
+    layout: &'a SplitBatchLayout,
     /// The second-phase stack and its layout.
     late: Option<(&'a [Fp], &'a BatchLayout)>,
     blocks: &'a Blocks,
@@ -888,7 +1099,7 @@ impl ColumnHats<'_> {
     /// The `4 rows` cells of committed column `ci` of table `ti`.
     fn committed(&self, ti: usize, ci: usize) -> Option<&[Fp]> {
         match self.blocks.of(ti, ci)? {
-            Block::Batch(b) => Some(&self.batch[self.layout.range(b)]),
+            Block::Batch(b) => Some(self.layout.slice(self.batch, self.batch_rem, b)),
             Block::Late(b) => {
                 let (stack, layout) = self.late.expect("a second-phase block has a second-phase stack");
                 Some(&stack[layout.range(b)])
@@ -1277,15 +1488,18 @@ pub fn commit_zk<'d>(witness: &Witness<'d>, rng: &mut XofRng, t: &mut Transcript
 pub struct ZkCommitted<'d> {
     desc: &'d crate::ir::PiopDescriptor,
     plan: Schedule,
-    layout: BatchLayout,
+    layout: SplitBatchLayout,
     blocks: Blocks,
     batch: Vec<Fp>,
+    batch_rem: Option<Vec<Fp>>,
     pool: LibraPool,
     groups: PsiGroups,
     psi_lay: Option<BatchLayout>,
     whir_plan: WhirPlan,
     batch_commit: WhirCommitment,
     batch_state: dsig_whir::ProverState,
+    batch_rem_commit: Option<WhirCommitment>,
+    batch_rem_state: Option<dsig_whir::ProverState>,
     public_digest: [u8; 32],
 }
 
@@ -1352,7 +1566,8 @@ impl<'d> ZkPhase2<'d> {
                 let rows = desc.tables()[ti].rows();
                 for (ci, b) in blocks.iter().enumerate() {
                     if let Some(b) = *b {
-                        c.batch[c.layout.range(b)][..rows].copy_from_slice(&raw_cols[ti][ci]);
+                        c.layout.slice_mut(&mut c.batch, c.batch_rem.as_deref_mut(), b)[..rows]
+                            .copy_from_slice(&raw_cols[ti][ci]);
                     }
                 }
             }
@@ -1361,7 +1576,7 @@ impl<'d> ZkPhase2<'d> {
             let rows = desc.tables()[ti].rows();
             for (ci, b) in blocks.iter().enumerate() {
                 if let Some(b) = *b {
-                    if c.batch[c.layout.range(b)][..rows] != raw_cols[ti][ci][..] {
+                    if c.layout.slice(&c.batch, c.batch_rem.as_deref(), b)[..rows] != raw_cols[ti][ci][..] {
                         let (table, column) = (desc.tables()[ti].name(), desc.tables()[ti].columns()[ci].name());
                         return Err(WitnessError::FirstPhaseChanged { table: table.into(), column: column.into() });
                     }
@@ -1489,13 +1704,18 @@ fn zk_commit<'d>(witness: &Witness<'d>, k: usize, rng: &mut XofRng, t: &mut Tran
     // [`ColumnHats`]. The blinding is drawn table by table and column by column, then the Libra
     // masks, then the commitment's own. Second-phase committed columns are committed after the
     // second-phase challenge ([`commit_late`]).
-    let (layout, col_block) = BatchLayout::for_descriptor(desc, total_sc_rounds);
-    let mut batch = vec![Fp::ZERO; 1 << layout.vars];
+    let groups = PsiGroups::new(&plan, k);
+    let psi_lay = psi_layout(desc, &plan, &groups);
+    let (layout, col_block, whir_plan) =
+        SplitBatchLayout::for_descriptor_with_plan(desc, total_sc_rounds, psi_lay.as_ref().map(|l| l.vars))
+            .map_err(|vars| WitnessError::NoSchedule { vars })?;
+    let mut batch = vec![Fp::ZERO; 1 << layout.hi.vars];
+    let mut batch_rem = layout.rem.as_ref().map(|r| vec![Fp::ZERO; 1 << r.vars]);
     for (ti, blocks) in col_block.iter().enumerate() {
         let rows = desc.tables()[ti].rows();
         for (ci, b) in blocks.iter().enumerate() {
             if let Some(b) = *b {
-                let hat = &mut batch[layout.range(b)];
+                let hat = layout.slice_mut(&mut batch, batch_rem.as_deref_mut(), b);
                 hat[..rows].copy_from_slice(&raw_cols[ti][ci]);
                 for slot in &mut hat[rows..] {
                     *slot = rng.fp();
@@ -1506,35 +1726,70 @@ fn zk_commit<'d>(witness: &Witness<'d>, k: usize, rng: &mut XofRng, t: &mut Tran
     memstat::phase("zk/blind-columns");
 
     let pool = LibraPool::new(total_sc_rounds, rng);
-    let libra_block = layout.blocks.len() - 1;
+    let libra_block = layout.num_blocks() - 1;
     {
-        let block = &mut batch[layout.range(libra_block)];
+        let block = layout.slice_mut(&mut batch, batch_rem.as_deref_mut(), libra_block);
         let limb_len = pool.bank.limbs[0].len();
         assert_eq!(limb_len << column_vars(5), block.len(), "Libra block width");
         for (l, limb) in pool.bank.limbs.iter().enumerate() {
             block[l * limb_len..(l + 1) * limb_len].copy_from_slice(limb);
         }
     }
-    let groups = PsiGroups::new(&plan, k);
-    let psi_lay = psi_layout(desc, &plan, &groups);
-    let whir_plan = whir_plan(layout.vars, psi_lay.as_ref().map(|l| l.vars)).map_err(|vars| WitnessError::NoSchedule { vars })?;
     let batch_params = whir_plan.batch();
     #[cfg(test)]
-    let tampered = teeth::TAMPER_BLOCK.get().map(|b| {
-        let mut copy = batch.clone();
-        copy[layout.range(b).start] += Fp::ONE;
-        copy
-    });
+    let (tampered_hi, tampered_rem) = match teeth::TAMPER_BLOCK.get() {
+        Some(b) => match layout.place[b] {
+            BatchPart::Hi(i) => {
+                let mut copy = batch.clone();
+                copy[layout.hi.range(i).start] += Fp::ONE;
+                (Some(copy), None)
+            }
+            BatchPart::Rem(i) => {
+                let mut copy = batch_rem.as_ref().expect("rem stack").clone();
+                copy[layout.rem.as_ref().unwrap().range(i).start] += Fp::ONE;
+                (None, Some(copy))
+            }
+        },
+        None => (None, None),
+    };
     #[cfg(test)]
-    let committed: &[Fp] = tampered.as_deref().unwrap_or(&batch);
+    let committed: &[Fp] = tampered_hi.as_deref().unwrap_or(&batch);
     #[cfg(not(test))]
     let committed: &[Fp] = &batch;
     let (batch_commit, batch_state) = dsig_whir::commit(&batch_params, committed, rng);
     t.absorb(b"dsig-piop/zk/batch-commit", &batch_commit.to_bytes());
+    let (batch_rem_commit, batch_rem_state) = if let Some(ref rem_vec) = batch_rem {
+        let rem_params = whir_plan.batch_rem().expect("split batch has rem params");
+        #[cfg(test)]
+        let rem_committed: &[Fp] = tampered_rem.as_deref().unwrap_or(rem_vec);
+        #[cfg(not(test))]
+        let rem_committed: &[Fp] = rem_vec;
+        let (rc, rs) = dsig_whir::commit(&rem_params, rem_committed, rng);
+        t.absorb(b"dsig-piop/zk/batch-rem-commit", &rc.to_bytes());
+        (Some(rc), Some(rs))
+    } else {
+        (None, None)
+    };
     memstat::phase("zk/commit-batch");
     let blocks = Blocks { batch: col_block, late: late_blocks(desc) };
     let public_digest = first_public_digest(desc, raw_cols);
-    Ok(ZkCommitted { desc, plan, layout, blocks, batch, pool, groups, psi_lay, whir_plan, batch_commit, batch_state, public_digest })
+    Ok(ZkCommitted {
+        desc,
+        plan,
+        layout,
+        blocks,
+        batch,
+        batch_rem,
+        pool,
+        groups,
+        psi_lay,
+        whir_plan,
+        batch_commit,
+        batch_state,
+        batch_rem_commit,
+        batch_rem_state,
+        public_digest,
+    })
 }
 
 /// Steps 2-5 of the hiding prover, over every column of `raw_cols`, with the second-phase
@@ -1546,14 +1801,30 @@ fn zk_finish(
     rng: &mut XofRng,
     t: &mut Transcript,
 ) -> Result<(ZkPiopProof, Vec<KeccakObligation>), WitnessError> {
-    let ZkCommitted { desc, plan, layout, blocks, batch, mut pool, groups, psi_lay, whir_plan, batch_commit, batch_state, public_digest: _ } =
-        committed;
+    let ZkCommitted {
+        desc,
+        plan,
+        layout,
+        blocks,
+        batch,
+        batch_rem,
+        mut pool,
+        groups,
+        psi_lay,
+        whir_plan,
+        batch_commit,
+        batch_state,
+        batch_rem_commit,
+        batch_rem_state,
+        public_digest: _,
+    } = committed;
     let n_max = desc.tables().iter().map(|tb| tb.log_rows()).max().unwrap_or(1);
-    let libra_block = layout.blocks.len() - 1;
-    let libra_wvars = layout.blocks[libra_block].0;
+    let libra_block = layout.num_blocks() - 1;
+    let libra_wvars = layout.block_width(libra_block);
     let batch_params = whir_plan.batch();
     let hats = ColumnHats {
         batch: &batch,
+        batch_rem: batch_rem.as_deref(),
         layout: &layout,
         late: late.as_ref().map(|l| (l.stack.as_slice(), &l.layout)),
         blocks: &blocks,
@@ -1911,12 +2182,18 @@ fn zk_finish(
     };
     memstat::phase("zk/channel-check");
 
-    // 5. Open the batched commitment and the `psi` commitment.
-    let (mut batch_claims, anchor) = batched_claims(&layout, claims.batch, libra_whir_claims);
-    let anchor_eval = anchor.map(|z| {
-        let v = Ext5::from_base(batch[layout.range(libra_block).start]);
+    // 5. Open the batched commitment(s) and the `psi` commitment.
+    let (mut batch_claims, hi_anchor, mut rem_claims, rem_anchor) = batched_claims(&layout, claims.batch, libra_whir_claims);
+    let anchor_eval = hi_anchor.map(|(z, cell)| {
+        let v = Ext5::from_base(batch[cell]);
         t.absorb_ext(b"dsig-piop/zk/anchor-eval", &[v]);
         batch_claims.push((z, v));
+        v
+    });
+    let batch_rem_anchor = rem_anchor.map(|(z, cell)| {
+        let v = Ext5::from_base(batch_rem.as_ref().expect("rem stack")[cell]);
+        t.absorb_ext(b"dsig-piop/zk/batch-rem-anchor-eval", &[v]);
+        rem_claims.push((z, v));
         v
     });
     drop(hats);
@@ -1931,16 +2208,23 @@ fn zk_finish(
         (l.commit, l.params, l.state, lclaims, anchor_eval)
     });
     drop(batch);
+    drop(batch_rem);
     drop(psi_stack);
     let (psi_commit, whir) = match (&whir_plan, psi_bundle) {
-        (WhirPlan::Pair(pp), Some((comm, _, state))) => {
+        (WhirPlan::Pair { params: pp, swapped }, Some((comm, _, state))) => {
             let mut branch = t.clone();
             branch.absorb(b"dsig-piop/zk/open-pair", &[]);
             let pclaims = psi_claims(psi_whir_claims);
-            let proof = dsig_whir::pair::open_pair(pp, batch_state, state, [&batch_claims, &pclaims], &mut branch).expect("WHIR pair open");
+            let rem_open = batch_rem_state.map(|rs| (rs, rem_claims.as_slice()));
+            let proof = if !swapped {
+                dsig_whir::pair::open_pair_with_rem(pp, batch_state, state, [&batch_claims, &pclaims], rem_open, &mut branch)
+            } else {
+                dsig_whir::pair::open_pair_with_rem(pp, state, batch_state, [&pclaims, &batch_claims], rem_open, &mut branch)
+            }
+            .expect("WHIR pair open");
             (Some(comm), WhirOpenings::Pair(proof))
         }
-        (WhirPlan::Pair(_), None) => unreachable!("a pair plan has a psi layout"),
+        (WhirPlan::Pair { .. }, None) => unreachable!("a pair plan has a psi layout"),
         (WhirPlan::Separate { .. }, psi_bundle) => {
             let mut jobs = vec![(batch_params, Some(batch_state), batch_claims, None)];
             let psi_commit = match psi_bundle {
@@ -1972,11 +2256,13 @@ fn zk_finish(
 
     let proof = ZkPiopProof {
         batch_commit,
+        batch_rem_commit,
         psi_commit,
         zerochecks,
         inv_checks,
         channel_check,
         anchor_eval,
+        batch_rem_anchor,
         whir,
         phase2,
     };
@@ -2067,7 +2353,7 @@ pub fn verify_zk2_unopened<'d>(
 /// What [`verify_zk_piop`] hands to the openings: the claims mapped onto each commitment.
 struct PiopHalf {
     claims: ZkClaims,
-    layout: BatchLayout,
+    layout: SplitBatchLayout,
     whir_plan: WhirPlan,
     psi_params: Option<WhirParams>,
     col_claims: ColClaims,
@@ -2088,13 +2374,21 @@ fn verify_zk<'d>(
     let batch_params = whir_plan.batch();
     let ColClaims { batch: per_column_claims, late: late_per_block } = col_claims;
 
-    // 5. Verify the batched opening, the `psi` opening and the second-phase opening.
-    let (mut batch_claims, anchor) = batched_claims(&layout, per_column_claims, libra_whir_claims);
-    match (anchor, proof.anchor_eval) {
+    // 5. Verify the batched opening(s), the `psi` opening and the second-phase opening.
+    let (mut batch_claims, hi_anchor, mut rem_claims, rem_anchor) = batched_claims(&layout, per_column_claims, libra_whir_claims);
+    match (hi_anchor, proof.anchor_eval) {
         (None, None) => {}
-        (Some(z), Some(v)) => {
+        (Some((z, _)), Some(v)) => {
             t.absorb_ext(b"dsig-piop/zk/anchor-eval", &[v]);
             batch_claims.push((z, v));
+        }
+        _ => return Err(ZkVerifyError::Shape),
+    }
+    match (rem_anchor, proof.batch_rem_anchor) {
+        (None, None) => {}
+        (Some((z, _)), Some(v)) => {
+            t.absorb_ext(b"dsig-piop/zk/batch-rem-anchor-eval", &[v]);
+            rem_claims.push((z, v));
         }
         _ => return Err(ZkVerifyError::Shape),
     }
@@ -2115,13 +2409,18 @@ fn verify_zk<'d>(
         _ => return Err(ZkVerifyError::Shape),
     };
     match (&whir_plan, &proof.whir) {
-        (WhirPlan::Pair(pp), WhirOpenings::Pair(wp)) => {
+        (WhirPlan::Pair { params: pp, swapped }, WhirOpenings::Pair(wp)) => {
             let comm = proof.psi_commit.as_ref().ok_or(ZkVerifyError::Shape)?;
             let pclaims = psi_claims(psi_whir_claims);
+            let rem_ver = proof.batch_rem_commit.as_ref().map(|rc| (rc, rem_claims.as_slice()));
             let mut branch = t.clone();
             branch.absorb(b"dsig-piop/zk/open-pair", &[]);
-            dsig_whir::pair::verify_pair(pp, [&proof.batch_commit, comm], [&batch_claims, &pclaims], wp, &mut branch)
-                .map_err(ZkVerifyError::Whir)?;
+            if !swapped {
+                dsig_whir::pair::verify_pair_with_rem(pp, [&proof.batch_commit, comm], [&batch_claims, &pclaims], rem_ver, wp, &mut branch)
+            } else {
+                dsig_whir::pair::verify_pair_with_rem(pp, [comm, &proof.batch_commit], [&pclaims, &batch_claims], rem_ver, wp, &mut branch)
+            }
+            .map_err(ZkVerifyError::Whir)?;
         }
         (WhirPlan::Separate { .. }, WhirOpenings::Separate { batch, psi }) => {
             if psi.is_some() != psi_params.is_some() {
@@ -2208,11 +2507,18 @@ fn verify_zk_piop<'d>(
     let n_max = desc.tables().iter().map(|tb| tb.log_rows()).max().unwrap_or(1);
     let total_sc_rounds = total_sc_rounds(desc, &plan);
     let slot_vars = total_sc_rounds.max(1).next_power_of_two().trailing_zeros() as usize;
-    let (layout, col_block) = BatchLayout::for_descriptor(desc, total_sc_rounds);
-    let libra_block = layout.blocks.len() - 1;
-    let libra_wvars = layout.blocks[libra_block].0;
-    let whir_plan = whir_plan(layout.vars, psi_lay.as_ref().map(|l| l.vars)).map_err(|_| ZkVerifyError::Shape)?;
+    let (layout, col_block, whir_plan) =
+        SplitBatchLayout::for_descriptor_with_plan(desc, total_sc_rounds, psi_lay.as_ref().map(|l| l.vars))
+            .map_err(|_| ZkVerifyError::Shape)?;
+    if proof.batch_rem_commit.is_some() != layout.rem.is_some() {
+        return Err(ZkVerifyError::Shape);
+    }
+    let libra_block = layout.num_blocks() - 1;
+    let libra_wvars = layout.block_width(libra_block);
     t.absorb(b"dsig-piop/zk/batch-commit", &proof.batch_commit.to_bytes());
+    if let Some(rc) = &proof.batch_rem_commit {
+        t.absorb(b"dsig-piop/zk/batch-rem-commit", &rc.to_bytes());
+    }
 
     // The second phase: the external bytes, the challenge, the caller's public columns at it, and
     // the second-phase commitment.
@@ -2546,23 +2852,56 @@ mod teeth {
 
 #[cfg(test)]
 mod tests {
-    /// The pair is used exactly when the `psi` stack has the batch's variables and a pair plan
-    /// is shipped for that size; otherwise both commitments get their own shipped schedule.
+    /// Whenever `psi` is present, `whir_plan` always selects staggered single-tree `Pair` (equal
+    /// size, unequal size in either direction, or three-commitment split batch), and uses `Separate`
+    /// only when there is no `psi` commitment.
     #[test]
-    fn whir_plan_pairs_equal_sizes_only() {
-        assert!(matches!(whir_plan(25, Some(25)), Ok(WhirPlan::Pair(_))));
-        let Ok(WhirPlan::Separate { batch, psi: Some(psi) }) = whir_plan(25, Some(24)) else { panic!("separate") };
-        assert_eq!((batch, psi), (WhirParams::new(25, true).unwrap(), WhirParams::new(24, true).unwrap()));
-        assert!(matches!(whir_plan(25, None), Ok(WhirPlan::Separate { psi: None, .. })));
-        let Ok(WhirPlan::Pair(p)) = whir_plan(25, Some(25)) else { unreachable!() };
-        assert_eq!(p, dsig_whir::pair::PairParams::shipped(25).unwrap());
-        assert_eq!(whir_plan(64, None).err(), Some(64), "a size without a shipped schedule is refused");
-        assert_eq!(whir_plan(64, Some(64)).err(), Some(64));
-        assert_eq!(whir_plan(25, Some(64)).err(), Some(64));
-        // Equal sizes return the pair or an error, never separate openings: with a pair lookup that
-        // refuses, size 8 (which has single plans) is an error.
+    fn whir_plan_staggers_equal_unequal_and_split_batch() {
+        let Ok(WhirPlan::Pair { params, swapped }) = whir_plan(25, None, Some(25)) else { panic!("equal pair") };
+        assert!(!swapped);
+        assert_eq!(params, dsig_whir::pair::PairParams::shipped(25).unwrap());
+
+        let Ok(WhirPlan::Pair { params: p_hi, swapped: s_hi }) = whir_plan(24, None, Some(22)) else { panic!("unequal hi") };
+        assert!(!s_hi);
+        assert_eq!(p_hi.single().schedule.config.num_vars, 24);
+        assert_eq!(p_hi.b_single().schedule.config.num_vars, 22);
+
+        let Ok(WhirPlan::Pair { params: p_sw, swapped: s_sw }) = whir_plan(18, None, Some(21)) else { panic!("unequal swapped") };
+        assert!(s_sw);
+        assert_eq!(p_sw.single().schedule.config.num_vars, 21);
+        assert_eq!(p_sw.b_single().schedule.config.num_vars, 18);
+
+        let Ok(WhirPlan::Pair { params: p_rem, swapped: s_rem }) = whir_plan(24, Some(21), Some(23)) else { panic!("split 3-comm") };
+        assert!(!s_rem);
+        assert_eq!(p_rem.rem_single().expect("rem").schedule.config.num_vars, 21);
+
+        assert!(matches!(whir_plan(25, None, None), Ok(WhirPlan::Separate { psi: None, .. })));
+        assert_eq!(whir_plan(25, Some(21), None).err(), Some(21), "split without psi is refused");
+        assert_eq!(whir_plan(64, None, None).err(), Some(64), "a size without a shipped schedule is refused");
+        assert_eq!(whir_plan(64, None, Some(64)).err(), Some(64));
+        assert_eq!(whir_plan(25, None, Some(64)).err(), Some(64));
         assert!(WhirParams::new(8, true).is_ok());
-        assert_eq!(whir_plan_with(8, Some(8), |_| Err::<PairParams, ()>(())).err(), Some(8));
+        assert_eq!(whir_plan_with(8, None, Some(8), |_, _, _| Err::<PairParams, ()>(())).err(), Some(8));
+    }
+
+    #[test]
+    fn split_batch_layout_packs_aligned_and_saves_padding() {
+        // Mimic an ML-DSA-like batch: 16.78M + 1.05M + 0.26M = 18.09M cells (unsplit = 2^25 = 33.55M).
+        let widths = [23, 23, 20, 18, 12];
+        let split = SplitBatchLayout::new(&widths, true);
+        assert_eq!(split.hi.vars, 24);
+        let rem = split.rem.as_ref().expect("splits when total in (2^24, 2^24 + 2^23]");
+        assert_eq!(rem.vars, 21);
+        for &(w, off) in &split.hi.blocks {
+            assert_eq!(off % (1 << w), 0);
+        }
+        for &(w, off) in &rem.blocks {
+            assert_eq!(off % (1 << w), 0);
+        }
+        assert_eq!((1usize << split.hi.vars) + (1usize << rem.vars), (1 << 24) + (1 << 21));
+        // Small batches (< 2^20) or near-full batches (> 3/4 of full_pow2) stay unsplit.
+        assert!(SplitBatchLayout::new(&[10, 12, 4, 10], true).rem.is_none());
+        assert!(SplitBatchLayout::new(&[23, 23, 22, 22, 20], true).rem.is_none());
     }
 
     use super::*;
