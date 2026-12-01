@@ -17,6 +17,7 @@ import Hfhss.RnsBconvBytes
 import Hfhss.RnsTruncation
 import Hfhss.RnsCompare
 import Hfhss.RnsSpline
+import Hfhss.RnsAttention
 
 /-!
 # Kernel Axiom Audit (`seL4` Verification Bar)
@@ -1026,3 +1027,12 @@ and zero custom `axiom` declarations.
 /-- info: 'Hfhss.RnsCompare.greater_wrong_with_two_tick_shift' does not depend on any axioms -/
 #guard_msgs in
 #print axioms Hfhss.RnsCompare.greater_wrong_with_two_tick_shift
+
+-- RnsAttention: the softmax normalization of the two-plane attention mixer
+/-- info: 'Hfhss.RnsAttention.softmax_weight_l1' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.RnsAttention.softmax_weight_l1
+
+/-- info: 'Hfhss.RnsAttention.weight_l1_needs_the_reciprocal_bound' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.RnsAttention.weight_l1_needs_the_reciprocal_bound

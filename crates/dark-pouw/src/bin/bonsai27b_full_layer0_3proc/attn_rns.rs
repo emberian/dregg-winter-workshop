@@ -112,8 +112,6 @@ pub const ROT: usize = 64;
 pub const THETA: f64 = 1e7;
 /// The dealer whose evaluators hold the cache and run the attention products.
 pub const DA: usize = 0;
-/// Scale of the RoPE coefficients.
-const FC: u32 = 12;
 /// Scale of the q / k / v after their first truncation, and of `qn`, `kn`.
 const FQK: u32 = 16;
 /// Scale of the exp outputs `e`, of `S` and of the truncated `E V`.
@@ -348,6 +346,79 @@ fn rsqrt_site(w_lo: f64, w_hi: f64, fw: u32, fy: u32) -> RsqrtSite {
     RsqrtSite { table, fw, w_val_bits, fy, y_int_bits, newton, fwn: fw.min(30) }
 }
 
+/// Scale of the reciprocal `r = 1 / S`.
+pub const FR: u32 = 34;
+
+/// The reciprocal `1 / S` of a row sum `S` at `2^FE`, `S in [s_lo, s_hi]`: a 4,096-bucket seed table of
+/// `1 / max(S, W / 2^c)` on `[-W / 2^c, W - W / 2^c)` (`c` the floor shift that needs the fewest steps), then Newton
+/// steps `r <- r (2 - S r)` ([`recip_steps`]: relative error below `2^-21` on the whole range). `r` at `2^FR`.
+pub struct RecipSite {
+    pub table: VecSplineTable,
+    pub s_val_bits: u32,
+    pub newton: usize,
+}
+
+fn recip_site(s_lo: f64, s_hi: f64) -> RecipSite {
+    let wl = ceil_log2(s_hi * 1.0001);
+    let wmax = (2f64).powi(wl as i32);
+    let mut best: Option<(usize, VecSplineTable)> = None;
+    for c in 9..=12 {
+        let floor = wmax / (2f64).powi(c);
+        let table = VecSplineTable::from_fn(12, 10, 2, 46, -floor, wmax, move |w: f64| 1.0 / w.max(floor));
+        if let Some(n) = recip_steps(&table, s_lo, s_hi, (2f64).powi(-21)) {
+            if best.as_ref().map_or(true, |b| n < b.0) {
+                best = Some((n, table));
+            }
+        }
+    }
+    let (newton, table) = best.expect("no reciprocal seed table converges");
+    let s_val_bits = FE + wl + 1;
+    assert!(s_val_bits <= 58);
+    RecipSite { table, s_val_bits, newton }
+}
+
+/// Newton steps `r <- r (2 - S r)` from the table's seeds until `|S r - 1| <= tol` on a geometric grid of
+/// `[s_lo, s_hi]`; `None` if a seed is outside `(0, 2 / S)` (divergence).
+pub fn recip_steps(table: &VecSplineTable, s_lo: f64, s_hi: f64, tol: f64) -> Option<usize> {
+    let n = 4000;
+    let mut worst = 0;
+    for i in 0..=n {
+        let s = s_lo * (s_hi / s_lo).powf(i as f64 / n as f64);
+        let (a, b) = seed_at(table, s);
+        for r0 in [a, b] {
+            if !(r0 > 0.0 && r0 * s < 2.0) {
+                return None;
+            }
+            let mut r = r0;
+            let mut k = 0;
+            while (s * r - 1.0).abs() > tol {
+                r *= 2.0 - s * r;
+                k += 1;
+                if k >= 60 {
+                    return None;
+                }
+            }
+            worst = worst.max(k);
+        }
+    }
+    Some(worst)
+}
+
+/// `1 / S` (module doc): seed spline to `2^FR`, then [`RecipSite::newton`] steps, each `S r` (`2^(FE + FR)`, below 2
+/// for a seed from below or within the convergence region) truncated to `2^20`, `t = 2 - S r`, `r t` (`2^(FR + 20)`,
+/// below `8` in real units since `r <= 4`) truncated back to `2^FR`.
+fn recip(p: &mut Party, site: &RecipSite, s: &W) -> W {
+    let mut r = spline_to(p, &site.table, s, FE, site.s_val_bits, FR, 3);
+    for _ in 0..site.newton {
+        let sr = p.mul_r(s, &r);
+        let sr = tv(p, &sr, FE + FR + 2, FE + FR - 20);
+        let t = p.add_const_r(&sr.neg(), Zm::from_i128(2i128 << 20));
+        let rt = p.mul_r(&r, &t);
+        r = tv(p, &rt, FR + 20 + 4, 20);
+    }
+    r
+}
+
 /// The table's value at `w` (both adjacent-bucket readings of the two-sided window, the larger one: the iteration is
 /// slowest from the furthest seed below and the overshoot is largest from the furthest above).
 fn seed_at(table: &VecSplineTable, w: f64) -> (f64, f64) {
@@ -388,7 +459,9 @@ pub struct AttnPlan {
     pub ln_in: Vec<i128>,
     pub rs_in: RsqrtSite,
     pub rs_qk: RsqrtSite,
-    pub rs_s: RsqrtSite,
+    /// Scale of the RoPE coefficients.
+    pub fc: u32,
+    pub rs_s: RecipSite,
     pub sigmoid: VecSplineTable,
     pub relu: VecSplineTable,
     pub exp: VecSplineTable,
@@ -442,7 +515,17 @@ impl AttnPlan {
         // RoPE coefficients are rounded to 2^-12 on |16 w| >= 16 min|w|; the rotation's operator norm grows by at most
         // the coefficient error over the smallest weight, plus the truncations' units.
         let wmin = q_norm.iter().chain(k_norm).map(|g| g.abs() as f64).fold(f64::INFINITY, f64::min).max(1e-3);
-        let rho = 2.0 * (2f64).powi(-(FC as i32)) / (16.0 * wmin) + 1e-4;
+        // q / k site: y as precise as rsqrt_wide_r's square allows (`2 fy + 2 y_int_bits + 1 <= 58`); the RoPE scale
+        // fills what remains of the truncation's 58 bits: `|out| <= 2^(16 + fy + fc) 23 max|w|` (`|q_i y| <= 1`).
+        let rs_qk = {
+            let probe = rsqrt_site(cal.qk_ss.0 / 16.0, cal.qk_ss.1 * 64.0, 2 * FQK, 20);
+            let fy = ((57 - 2 * probe.y_int_bits) / 2).min(26);
+            RsqrtSite { fy, ..probe }
+        };
+        let nb = ceil_log2(23.0 * mq.max(mk));
+        let fc = (58 - 16 - rs_qk.fy - nb).min(14);
+        assert!(fc >= 8, "RoPE coefficients at 2^{fc}: q/k norm weights up to {} leave too few bits", mq.max(mk));
+        let rho = 2.0 * (2f64).powi(-(fc as i32)) / (16.0 * wmin) + 1e-4;
         let score_bound = 16.0 * mq * mk * (1.0 + rho).powi(2) + 1e-3;
         // Tournament depth and relu table.
         let depth = ceil_log2(max_ctx as f64).max(1);
@@ -471,15 +554,15 @@ impl AttnPlan {
         let sigmoid_t = VecSplineTable::from_fn(12, 10, 2, 46, -(2f64).powi(kg as i32), (2f64).powi(kg as i32 + 1), sigmoid);
         // Sites. q / k: |q16|^2 + 256 eps at 2^32; the calibrated lower end of |q_h|^2 (measured above 2^-4 on layer 3)
         // with a 2^4 margin.
-        let rs_qk = rsqrt_site(cal.qk_ss.0 / 16.0, cal.qk_ss.1 * 64.0, 2 * FQK, 20);
         let rs_in = rsqrt_site(cal.x_ss.0 / 16.0, cal.x_ss.1 * 64.0, 40, 24);
         let s_hi = max_ctx as f64 * max_err.exp() * 1.01;
-        let rs_s = rsqrt_site(0.25, s_hi, FE, 24);
+        let rs_s = recip_site(0.25, s_hi);
         Self {
             max_ctx,
             ln_in: ln_in.iter().map(|&g| qi(g as f64 * sd, 8)).collect(),
             rs_in,
             rs_qk,
+            fc,
             rs_s,
             sigmoid: sigmoid_t,
             relu,
@@ -499,16 +582,18 @@ impl AttnPlan {
         }
     }
 
-    /// `sum_j |w^_j - w_j|` for an `n`-key row (module doc), with `eps_e` the exp error (table plus the truncation units,
-    /// amplified by the squarings) and `eps_r` the reciprocal's relative error (Newton tolerance `2^-21` plus truncation
-    /// units).
+    /// `sum_j |w^_j - w_j|` for an `n`-key row: `rho / U + 2 n eps_e / S^` (`softmax_weight_l1`), with `eps_e` the exp
+    /// error (table, amplified by the squarings, plus two truncation units per squaring and at the end), `rho / U` the
+    /// reciprocal's relative error (Newton tolerance `2^-21`, its last truncation's two units at `2^FR` times
+    /// `S^ <= n e^max_err`, and the squared table residue), and `S^ >= e^-max_err - n eps_e`.
     pub fn weight_l1_bound(&self, n: usize) -> f64 {
         let ulp = (2f64).powi(-(FE as i32));
-        let eps_e = self.exp_err + 2.0 * ulp * (2f64).powi(self.exp_sq as i32 + 1);
-        let eps_r = (2f64).powi(-20) + 4.0 * (2f64).powi(-20);
+        let eps_e = self.exp_err + 2.0 * ulp * (self.exp_sq as f64 + 1.0) * (2.0f64).exp();
+        let s_hi = n as f64 * self.max_err.exp() + n as f64 * eps_e;
+        let eps_r = (2f64).powi(-21) + 2.0 * (2f64).powi(-(FR as i32)) * s_hi + 2.0 * (2f64).powi(-20);
         let shat = (-self.max_err).exp() - n as f64 * eps_e;
         assert!(shat > 0.0);
-        (1.0 + eps_r) * 2.0 * n as f64 * eps_e / shat + eps_r
+        eps_r + 2.0 * n as f64 * eps_e / shat
     }
 }
 
@@ -593,13 +678,13 @@ fn qscales(p: &PackedTernary) -> Vec<i128> {
 }
 
 /// Per row of `AHD` entries: `out_i = a_i x_i + b_i x_partner(i)` (partner `i + 32` for `i < 32`, `i - 32` for
-/// `32 <= i < 64`, none above), the RoPE at the row's position with `16 w` (the norm weight) folded in, at `2^FC`.
+/// `32 <= i < 64`, none above), the RoPE at the row's position with `16 w` (the norm weight) folded in, at `2^fc`.
 struct RopeRow {
     a: Vec<i128>,
     b: Vec<i128>,
 }
 
-fn rope_row(pos: usize, w: &[f32]) -> RopeRow {
+fn rope_row(pos: usize, w: &[f32], fc: u32) -> RopeRow {
     let mut a = vec![0i128; AHD];
     let mut b = vec![0i128; ROT];
     let c16 = |i: usize| 16.0 * w[i] as f64;
@@ -607,13 +692,13 @@ fn rope_row(pos: usize, w: &[f32]) -> RopeRow {
         let ang = pos as f64 * inv_freq(i);
         let (c, s) = (ang.cos(), ang.sin());
         let j = i + ROT / 2;
-        a[i] = qi(c16(i) * c, FC);
-        b[i] = qi(-c16(j) * s, FC);
-        a[j] = qi(c16(j) * c, FC);
-        b[j] = qi(c16(i) * s, FC);
+        a[i] = qi(c16(i) * c, fc);
+        b[i] = qi(-c16(j) * s, fc);
+        a[j] = qi(c16(j) * c, fc);
+        b[j] = qi(c16(i) * s, fc);
     }
     for i in ROT..AHD {
-        a[i] = qi(c16(i), FC);
+        a[i] = qi(c16(i), fc);
     }
     RopeRow { a, b }
 }
@@ -728,22 +813,23 @@ pub fn run_attn_mixer_traced(p: &mut Party, w: &AttnLayer, x0: &W, cache: &mut K
     let sq = p.square_r(&qk16); // 2^32
     let ss = row_sums_w(&sq, AHD);
     let wv = p.add_const_r(&ss, Zm::from_i128(qi(AHD as f64 * EPS, 2 * FQK)));
-    let y = rsqrt_wide_r(p, &pl.rs_qk, &wv); // 2^20
-    let prd = p.mul_rows_r(&qk16, &y, AHD); // 2^36
+    let y = rsqrt_wide_r(p, &pl.rs_qk, &wv); // 2^fy
+    let prd = p.mul_rows_r(&qk16, &y, AHD); // 2^(16 + fy), |.| <= 2^(16 + fy)
+    let fp = 16 + pl.rs_qk.fy + pl.fc;
     let mut rows: Vec<RopeRow> = Vec::with_capacity(t * (NH + NKV));
     for r in 0..t {
         for _h in 0..NH {
-            rows.push(rope_row(pos0 + r, &w.q_norm));
+            rows.push(rope_row(pos0 + r, &w.q_norm, pl.fc));
         }
     }
     for r in 0..t {
         for _g in 0..NKV {
-            rows.push(rope_row(pos0 + r, &w.k_norm));
+            rows.push(rope_row(pos0 + r, &w.k_norm, pl.fc));
         }
     }
-    let rot = prd.lin(|v| rope_apply::<Fp61>(v, &rows), |v| rope_apply::<Fm61>(v, &rows)); // 2^48
+    let rot = prd.lin(|v| rope_apply::<Fp61>(v, &rows), |v| rope_apply::<Fm61>(v, &rows)); // 2^fp
     // |qn| <= 16 sqrt(2) max|w| (module doc), at 2^48.
-    let qkn = tv(p, &rot, 48 + ceil_log2(16.0 * 1.5 * pl.norm_max) + 1, 48 - FQK); // 2^16
+    let qkn = tv(p, &rot, fp + ceil_log2(23.0 * pl.norm_max), fp - FQK); // 2^16
     tr(p, "q", FQK, &qkn.range(0..nq));
     tr(p, "k", FQK, &qkn.range(nq..nq + nk));
     tr(p, "v", FQK, &v16);
@@ -857,10 +943,8 @@ pub fn run_attn_mixer_traced(p: &mut Party, w: &AttnLayer, x0: &W, cache: &mut K
 
     // ---- reciprocal of the row sum ----
     p.stage("attn_recip");
-    let yr = rsqrt_wide_r(p, &pl.rs_s, &s_sum); // 2^24, < 2
-    let r2 = p.square_r(&yr); // 2^48
-    let rcp = tv(p, &r2, 48 + 3, 24); // 2^24
-    tr(p, "r", 24, &rcp);
+    let rcp = recip(p, &pl.rs_s, &s_sum); // 2^FR, <= 4
+    tr(p, "r", FR, &rcp);
 
     // ---- E V ----
     p.stage("attn_av");
@@ -895,15 +979,16 @@ pub fn run_attn_mixer_traced(p: &mut Party, w: &AttnLayer, x0: &W, cache: &mut K
     // |o'| <= S max|v| < max_ctx e 2^8.
     let sbits = ceil_log2(pl.max_ctx as f64 * 3.0);
     tr(p, "o_raw", 36, &ou);
-    let ou20 = tv(p, &ou, 36 + sbits + 8, 36 - FO); // 2^20
-    tr(p, "o_unnorm", FO, &ou20);
+    let ou16 = tv(p, &ou, 36 + sbits + 8, 20); // 2^16
+    tr(p, "o_unnorm", 16, &ou16);
 
     // ---- normalization and gate ----
     p.stage("attn_gate");
-    let gr = p.mul_rows_r(&sig, &rcp, AHD); // 2^44, sigmoid r <= r < 4
-    let gr = tv(p, &gr, 44 + 3, 24); // 2^20
-    let o = p.mul_r(&ou20, &gr); // 2^40, |o r| <= max|v|
-    let gated = tv(p, &o, 40 + 9, 20); // 2^20
+    // g' = sigmoid(gate) r keeps 2^32: for a long row r is small, and o' = S o large.
+    let gr = p.mul_rows_r(&sig, &rcp, AHD); // 2^(20 + FR), sigmoid r <= r <= 4
+    let gr = tv(p, &gr, FO + FR + 3, FO + FR - 32); // 2^32
+    let o = p.mul_r(&ou16, &gr); // 2^48, |o' g'| <= max|v| < 2^8
+    let gated = tv(p, &o, 48 + 9, 48 - FO); // 2^20
     tr(p, "gated", FO, &gated);
 
     // ---- o_proj and residual ----
@@ -997,8 +1082,8 @@ mod tests {
         eprintln!("reference vs mlx transcription: max |diff| {err:.2e} over {} outputs", o.len());
     }
 
-    /// The site builder's Newton count is enough: the `f64` iteration from the table's seeds meets `2^-21` on the whole
-    /// range, and one step fewer does not (so the count is the least one).
+    /// The site builders' Newton counts are what the `f64` iteration from the table's seeds needs to meet `2^-21` on the
+    /// whole range (`rsqrt` and reciprocal sites).
     #[test]
     fn attn_rns_rsqrt_sites_converge() {
         for (lo, hi) in [(0.25, 4096.0 * 2.8), (2f64.powi(-8), 1e5), (1.0 / 16.0, 4096.0 * 64.0)] {
@@ -1007,6 +1092,12 @@ mod tests {
             assert_eq!(n, s.newton);
             assert!(n > 0);
             eprintln!("rsqrt site [{lo}, {hi}]: {n} Newton steps, y below 2^{}", s.y_int_bits);
+        }
+        for ctx in [64usize, 4096] {
+            let hi = ctx as f64 * 2.8;
+            let s = recip_site(0.25, hi);
+            assert_eq!(recip_steps(&s.table, 0.25, hi, (2f64).powi(-21)), Some(s.newton));
+            eprintln!("reciprocal site [0.25, {hi}]: {} Newton steps", s.newton);
         }
     }
 
