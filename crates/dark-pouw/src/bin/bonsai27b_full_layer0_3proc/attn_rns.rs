@@ -47,7 +47,7 @@
 //! such a row underflows. The shift here is a secret approximate row maximum: a tournament over the row's scores, each
 //! node `max(a, b) = b + relu(a - b)` with `relu` read from a `spline_v2` table, all nodes of a tree level in one call
 //! (`ceil(log2 n)` levels for an `n`-key row). Softmax is exactly invariant under the shift, so the tournament's error
-//! does not reach the weights: it only moves the window. Each node errs by at most `eps_relu` (the table's
+//! reaches the weights only through the window it moves (the exp error `eps_e` below is bounded over the whole window). Each node errs by at most `eps_relu` (the table's
 //! interpolation error around the kink plus the output truncation's two units), so `|m - max_j s_j| <= L eps_relu`
 //! with `L = ceil(log2 max_ctx)`; [`AttnPlan::new`] asserts `L eps_relu <= 1` (`0.081` on layer 3).
 //!
@@ -60,7 +60,8 @@
 //!   (RoPE is a rotation; `rho` covers its coefficients' rounding and the truncations), likewise `kn`, and
 //!   `|s| <= B = 16 max|w_q| max|w_k| (1 + rho)^2` ([`AttnPlan::score_bound`]; `lean/Hfhss/MaxFreeSoftmax.lean`,
 //!   `score_in_table`, is this bound for the fixed-point integers). From it: the relu input `a - b` (two scores or
-//!   running maxima) lies in `[-(2 B + L eps_relu), 2 B + L eps_relu]`, inside `[-2^kw, 2^kw - h)`; the exp input
+//!   running maxima, each within `(L - 1) eps_relu` of its subset's maximum) lies in `[-(2 B + 2 L eps_relu), 2 B + 2 L eps_relu]`,
+//!   inside `[-2^kw, 2^kw - h)`; the exp input
 //!   `s - m` in `[-(2 B + L eps_relu), L eps_relu]`, inside `[2 - 2^ke, 2)` (scaled by `2^-j`); `S` at least the largest
 //!   term `e^(max - m) >= e^(-L eps_relu) > 1/4` and at most `max_ctx e^(L eps_relu)`, inside the reciprocal's table.
 //! - Calibrated ([`AttnCalib`], measured by `attn_rns_calibration` and widened, then the plan's margins): `|x0|^2` (the
@@ -68,8 +69,17 @@
 //!   the typical head six orders of magnitude under the table's resolution) and `|gate|` (the public bound
 //!   `max_j |W_j|_2 sqrt(D) max|ln_in|` is `321` on layer 3, measured `9.3`; a sigmoid table that wide errs by about
 //!   `6e-4`). These are calibration preconditions as every activation table of `layer_rns` ("nothing in the gate
-//!   enforces the window"): outside them `spline_v2` reads a wrapped bucket, without an abort. Enforcing them would
-//!   abort on honest data past the calibration, an abort that depends on the data.
+//!   enforces the window"): outside them `spline_v2` reads a wrapped bucket, without an abort, and the output is wrong
+//!   but authenticated: a soundness condition on the inputs, chosen over a range check that would abort on honest data
+//!   past the calibration (an abort that depends on the data). The truncations' declared `vb` are privacy accounting
+//!   only (`trunc_rns` is exact for any `|x| < M / 2 - 3 2^119`); `x0`, `xn`, `q`, `k`, `v` and `attn` are declared
+//!   below `2^7`, `2^7`, `2^8`, `2^8`, `2^8`, `2^7` from the same calibration (measured `56.5`, `88.4`, `15.7`, `15.7`,
+//!   `4.8`, `10.3`).
+//!
+//! The Newton counts of the sites come from an exact-arithmetic simulation (relative `2^-21`); the fixed-point
+//! iteration settles within its truncation units of that (about `2^-15` relative at the smallest calibrated `y'`), which
+//! the `1e-4` in `rho` covers for the score bound; the relu and exp windows have further slack (`2^7` against
+//! `2 B + 2 = 85.8` on layer 3).
 //!
 //! ## Error of the attention weights
 //! With `e_j = e^(s_j - m)`, `w_j = e_j / S`, the computed `e^_j` (`|e^_j - e_j| <= eps_e`: table interpolation and
@@ -344,7 +354,8 @@ impl Default for AttnCalib {
 /// lower floor reaches small `w` with a better seed, but reads the steep part of `w^-1/2` with fewer buckets). The
 /// output at `2^fy`.
 fn rsqrt_site(w_lo: f64, w_hi: f64, fw: u32, fy: u32) -> RsqrtSite {
-    let wl = ceil_log2(w_hi * 1.0001);
+    // The table reads [-floor, W - floor - h) (the top bucket's window excluded); floor <= W / 64, h = W / 4096.
+    let wl = ceil_log2(w_hi / (1.0 - 1.0 / 64.0 - 1.0 / 4096.0));
     let wmax = (2f64).powi(wl as i32);
     let mut best: Option<(usize, VecSplineTable, f64)> = None;
     for c in 6..=12 {
@@ -361,6 +372,9 @@ fn rsqrt_site(w_lo: f64, w_hi: f64, fw: u32, fy: u32) -> RsqrtSite {
         }
     }
     let (newton, table, floor) = best.expect("no rsqrt seed table converges on the range");
+    // The bound y <= w^-1/2 (module doc, windows) needs at least one step.
+    assert!(newton >= 1, "rsqrt site with no Newton step");
+    assert!(w_hi <= wmax - floor - wmax / 4096.0);
     let y_int_bits = ((1.0 / w_lo.min(floor).sqrt()).log2().ceil().max(0.0) as u32) + 1;
     let w_val_bits = fw + wl + 1;
     assert!(w_val_bits <= 58, "rsqrt site: w below 2^{wl} at 2^{fw} needs {w_val_bits} bits");
@@ -395,7 +409,8 @@ pub struct RecipSite {
 }
 
 fn recip_site(s_lo: f64, s_hi: f64) -> RecipSite {
-    let wl = ceil_log2(s_hi * 1.0001);
+    // [-floor, W - floor - h) with floor <= W / 512, h = W / 4096.
+    let wl = ceil_log2(s_hi / (1.0 - 1.0 / 512.0 - 1.0 / 4096.0));
     let wmax = (2f64).powi(wl as i32);
     let mut best: Option<(usize, VecSplineTable)> = None;
     for c in 9..=12 {
@@ -440,9 +455,9 @@ pub fn recip_steps(table: &VecSplineTable, s_lo: f64, s_hi: f64, tol: f64) -> Op
     Some(worst)
 }
 
-/// `1 / S` (module doc): seed spline to `2^FR`, then [`RecipSite::newton`] steps, each `S r` (`2^(FE + FR)`, below 2
-/// for a seed from below or within the convergence region) truncated to `2^20`, `t = 2 - S r`, `r t` (`2^(FR + 20)`,
-/// below `8` in real units since `r <= 4`) truncated back to `2^FR`.
+/// `1 / S` (module doc): seed spline to `2^FR`, then [`RecipSite::newton`] steps, each `S r` (`2^(FE + FR)`, in `(0, 2)`
+/// while the seed is in the convergence region; declared below 4) truncated to `2^20`, `t = 2 - S r`, `r t`
+/// (`2^(FR + 20)`, below `8` in real units since `S >= 1/4`; declared below 16) truncated back to `2^FR`.
 fn recip(p: &mut Party, site: &RecipSite, s: &W) -> W {
     let mut r = spline_to(p, &site.table, s, FE, site.s_val_bits, FR, 3);
     for _ in 0..site.newton {
@@ -569,17 +584,21 @@ impl AttnPlan {
         // fills what remains of the truncation's 58 bits: `|out| <= 2^(16 + fy + fc) 23 max|w|` (`|q_i y| <= 1`).
         let (rs_qk, qk_c) = rsqrt_site_centered(cal.qk_ss.0 / 16.0, cal.qk_ss.1 * 64.0, cal.qk_ss.0, cal.qk_ss.1, 2 * FQK, 24);
         let nb = ceil_log2(23.0 * mq.max(mk));
-        let fc = (58 - 16 - (rs_qk.fy + qk_c) - nb).min(14);
+        let fc = (58i64 - 16 - (rs_qk.fy + qk_c) as i64 - nb as i64).min(14);
         assert!(fc >= 8, "RoPE coefficients at 2^{fc}: q/k norm weights up to {} leave too few bits", mq.max(mk));
+        let fc = fc as u32;
         let rho = 2.0 * (2f64).powi(-(fc as i32)) / (16.0 * wmin) + 1e-4;
         let score_bound = 16.0 * mq * mk * (1.0 + rho).powi(2) + 1e-3;
         // Tournament depth and relu table.
         let depth = ceil_log2(max_ctx as f64).max(1);
-        let kw = ceil_log2(2.0 * score_bound + 2.0);
+        // Two partial maxima each within (L - 1) eps_relu of their subsets: |a - b| <= 2 B + 2 L eps_relu <= 2 B + 2
+        // (asserted below), inside [-2^kw, 2^kw - h), h = 2^(kw + 1) / 4096.
+        let kw = ceil_log2((2.0 * score_bound + 2.0) / (1.0 - 1.0 / 2048.0));
         let relu = VecSplineTable::from_fn(12, 10, 2, 40, -(2f64).powi(kw as i32), (2f64).powi(kw as i32 + 1), |d: f64| d.max(0.0));
         let relu_err = relu.sup_error(|d: f64| d.max(0.0)) + 2.0 * (2f64).powi(-20);
         let max_err = depth as f64 * relu_err;
         assert!(max_err <= 1.0, "tournament error bound {max_err} above 1 (relu window 2^{kw}, depth {depth})");
+        assert!(2.0 * score_bound + 2.0 * max_err <= (2f64).powi(kw as i32) * (1.0 - 1.0 / 2048.0));
         // exp window [2 - 2^ke, 2) in s - m; the smallest number of squarings whose table error, amplified, is below
         // 2^-16 (the e^2 factor: the largest value the window admits).
         let ke = ceil_log2(2.0 * score_bound + max_err + 2.0 + 1.0);
@@ -588,24 +607,30 @@ impl AttnPlan {
             let lo = (2.0 - (2f64).powi(ke as i32)) / (2f64).powi(j as i32);
             let width = (2f64).powi(ke as i32 - j as i32);
             let tab = VecSplineTable::from_fn(12, 10, 2, 46, lo, width, |u: f64| u.exp());
-            // Relative error of exp(u) amplified by 2^j through the squarings, at the window's top e^2.
+            // Absolute error of exp(u)^(2^j) from the table's absolute error, through the squarings' derivative at the
+            // window's top (e^(2 - 2 / 2^j) per unit of exp(u)).
             let err = tab.sup_error(|u: f64| u.exp()) * (2f64).powi(j as i32) * (2.0f64).exp().powf(1.0 - 1.0 / (2f64).powi(j as i32));
-            if err <= (2f64).powi(-16) || j == 4 {
+            if err <= (2f64).powi(-16) {
                 pick = Some((j, tab, err));
                 break;
             }
         }
-        let (exp_sq, exp, exp_err) = pick.unwrap();
+        let (exp_sq, exp, exp_err) = pick.unwrap_or_else(|| panic!("no exp table within 2^-16 for the window 2^{ke} with up to 4 squarings"));
         let kg = ceil_log2(4.0 * cal.gate);
         let sigmoid_t = VecSplineTable::from_fn(12, 10, 2, 46, -(2f64).powi(kg as i32), (2f64).powi(kg as i32 + 1), sigmoid);
         // Sites. q / k: |q16|^2 + 256 eps at 2^32; the calibrated lower end of |q_h|^2 (measured above 2^-4 on layer 3)
         // with a 2^4 margin.
         // Input norm: x at 2^fxn so that |x|^2 < 64 hi fits the spline's 58 bits at 2^(2 fxn); y as precise as the
         // product x y (<= 1) times ln_in sqrt(D) (2^8, |xn| < 2^7 calibrated) allows: fxn + fy + 8 + 7 <= 58.
-        let fxn = ((57 - ceil_log2(cal.x_ss.1 * 64.0 * 1.0001)) / 2).min(20);
+        let fxn = ((57 - ceil_log2(cal.x_ss.1 * 64.0 / (1.0 - 1.0 / 64.0 - 1.0 / 4096.0))) / 2).min(20);
         let (rs_in, in_c) = rsqrt_site_centered(cal.x_ss.0 / 16.0, cal.x_ss.1 * 64.0, cal.x_ss.0, cal.x_ss.1, 2 * fxn, 43 - fxn);
         let s_hi = max_ctx as f64 * max_err.exp() * 1.01;
         let rs_s = recip_site(0.25, s_hi);
+        // S^ >= e^-max_err - n eps_e must stay above the reciprocal's 1/4 for the longest row.
+        let eps_e = exp_err + 2.0 * (2f64).powi(-(FE as i32)) * (exp_sq as f64 + 1.0) * (2.0f64).exp();
+        assert!((-max_err).exp() - max_ctx as f64 * eps_e >= 0.25, "a {max_ctx}-key row's sum can fall under the reciprocal's window");
+        // o' = E V at 2^36 below S max|v| < 2^(sbits + 8) must fit trunc_rns's 58 bits.
+        assert!(36 + ceil_log2(max_ctx as f64 * 3.0) + 8 <= 58, "max_ctx {max_ctx}: E V at 2^36 does not fit 58 bits");
         Self {
             max_ctx,
             ln_in: ln_in.iter().map(|&g| qi(g as f64 * sd, 8)).collect(),
@@ -858,8 +883,8 @@ pub fn run_attn_mixer_traced(p: &mut Party, w: &AttnLayer, x0: &W, cache: &mut K
 
     // ---- q / k norms and RoPE ----
     p.stage("attn_qk_norm");
-    // |q|, |k|, |v| < 2^8 on layer 3 (calibration): 37 + 9 bits.
-    let qkv16 = tv(p, &qkv, 37 + 9, 37 - FQK);
+    // |q|, |k|, |v| < 2^8 on layer 3 (calibration, 15.7 measured): 37 + 8 bits.
+    let qkv16 = tv(p, &qkv, 37 + 8, 37 - FQK);
     let nq = t * NH * AHD;
     let nk = t * NKV * AHD;
     let qk16 = qkv16.range(0..nq + nk);
@@ -1375,6 +1400,11 @@ mod tests {
         lines.push(line("attn", get(o, "attn"), &rows(&rf.attn, D, r0, t)));
         lines.push(line("h1", get(o, "h1"), &rows(&rf.h1, D, r0, t)));
         let ca = cos64(get(o, "attn"), &rows(&rf.attn, D, r0, t));
+        // End-to-end tolerances against the reference (the layer-3 runs measure 2.7e-3 on s, 2.0e-3 on attn and h1).
+        for (name, got, want) in [("s", get(o, "s").to_vec(), score_rows(&rf.s, r0, t)), ("attn", get(o, "attn").to_vec(), rows(&rf.attn, D, r0, t)), ("h1", get(o, "h1").to_vec(), rows(&rf.h1, D, r0, t))] {
+            let e = maxerr(&got, &want);
+            assert!(e < 1e-2, "{name}: max |err| {e} against the reference");
+        }
         (lines, worst_ratio, ca)
     }
 
