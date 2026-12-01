@@ -744,12 +744,8 @@ fn prove_discharge_inner(oracle: &mut SeamOracle, claims: &Claims, forge_line: b
         let held_idx = |held: &[Held], table: usize| held.iter().position(|h| h.table == table).ok_or(DischargeError::NotCommitted(table));
         let input = &oracle.held[held_idx(&oracle.held, k.input.0)?];
         let inputs = states_of(&input.bits);
-        let mut tv = t.clone();
-        let gkr = dsig_keccak_gkr::prove(variant, &statement, &inputs, &mut t).1;
-        let bclaims = dsig_keccak_gkr::verify(variant, inputs.len(), &statement, &gkr, &mut tv)
-            .map_err(|e| DischargeError::Gkr { call: k.name.clone(), cause: e.to_string() })?;
-        t = tv;
-        let (inp, mid, out) = boundary_by_side(variant, bclaims)?;
+        let (boundary, gkr) = dsig_keccak_gkr::prove(variant, &statement, &inputs, &mut t);
+        let (inp, mid, out) = boundary_by_side(variant, boundary.claims)?;
         let (mid, line) = match (mid, k.midpoint) {
             (Some((a, b)), Some((mt, _))) => {
                 let mut q = line_restriction(&oracle.held[held_idx(&oracle.held, mt)?].bits, &a.point, &b.point);

@@ -10,11 +10,19 @@ use crate::layers::ChiGate;
 use crate::layout::{ROW_VARS, Trace, Variant, stacked_boundary_words};
 use crate::proof::{GkrProof, LayerProof};
 use crate::sumcheck::{fold_instances_bitsliced, prove_main, prove_wiring};
+use crate::verifier::{Boundary, BoundaryClaim};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BoundaryStates {
     pub outputs: Vec<State>,
     pub midpoints: Vec<State>,
+    /// Evaluation point at the top boundary table (`ROW_VARS + log2(instances)` variables).
+    pub top_point: Vec<BinExt>,
+    /// Evaluation point at the bottom boundary table (`ROW_VARS + log2(instances)` variables).
+    pub bottom_point: Vec<BinExt>,
+    /// Boundary multilinear claims in the exact order returned by [`crate::verify`], so callers
+    /// do not need to replay the GKR verifier inside the prover.
+    pub claims: Vec<BoundaryClaim>,
 }
 
 /// Complete self-contained Keccak batch proof with committed `Input || Output` boundary PCS.
@@ -90,8 +98,27 @@ pub fn prove(
     transcript: &mut BinTranscript,
 ) -> (BoundaryStates, GkrProof) {
     let (trace, outputs, midpoints) = Trace::build(variant, inputs);
-    let proof = prove_trace(variant, boundary_statement, &trace, transcript);
-    (BoundaryStates { outputs, midpoints }, proof)
+    let (proof, raw_top, raw_bottom) = prove_trace_inner(variant, boundary_statement, &trace, transcript);
+    let bottom = &proof.layers.last().expect("layers").below;
+    let (top_point, bottom_point, claims) = if variant.mixed() {
+        let n = raw_top.len();
+        let tp = raw_top[..n - 1].to_vec();
+        let bp = raw_bottom[..n - 1].to_vec();
+        let claims = vec![
+            BoundaryClaim { table: Boundary::Output, point: tp.clone(), value: proof.top[1] },
+            BoundaryClaim { table: Boundary::Midpoint, point: tp.clone(), value: proof.top[0] },
+            BoundaryClaim { table: Boundary::Midpoint, point: bp.clone(), value: bottom[1] },
+            BoundaryClaim { table: Boundary::Input, point: bp.clone(), value: bottom[0] },
+        ];
+        (tp, bp, claims)
+    } else {
+        let claims = vec![
+            BoundaryClaim { table: Boundary::Output, point: raw_top.clone(), value: proof.top[0] },
+            BoundaryClaim { table: Boundary::Input, point: raw_bottom.clone(), value: bottom[0] },
+        ];
+        (raw_top, raw_bottom, claims)
+    };
+    (BoundaryStates { outputs, midpoints, top_point, bottom_point, claims }, proof)
 }
 
 /// Commit `inputs` and `outputs` into one 1-bit-per-bit `TurboSHAKE400` Merkle tree (`BinPcs`),
@@ -151,6 +178,7 @@ pub fn prove_committed_with<X, E: From<BinPcsError>>(
     Ok((outputs, BatchCommitProof { commitment, gkr, pcs }, x))
 }
 
+#[cfg(test)]
 pub(crate) fn prove_trace(
     variant: Variant,
     boundary_statement: &[u8],

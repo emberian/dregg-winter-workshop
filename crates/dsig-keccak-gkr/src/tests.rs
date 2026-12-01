@@ -108,3 +108,22 @@ fn lying_about_one_layer_bit_is_caught() {
         }
     }
 }
+
+#[test]
+fn prove_returns_exact_boundary_points_and_claims_without_verifier_replay() {
+    for (variant, count) in [
+        (Variant::TurboShake12, 8),
+        (Variant::Keccak24, 8),
+        (Variant::Keccak24Checkpointed, 4),
+    ] {
+        let inputs = states(count, 42);
+        let mut pt = BinTranscript::new(b"direct-boundary");
+        let (boundary, proof) = crate::prove(variant, b"stmt", &inputs, &mut pt);
+        let mut vt = BinTranscript::new(b"direct-boundary");
+        let verified = verify(variant, count, b"stmt", &proof, &mut vt).unwrap();
+        assert_eq!(boundary.claims, verified, "{variant:?} claims mismatch");
+        assert_eq!(boundary.top_point, verified[0].point, "{variant:?} top_point mismatch");
+        assert_eq!(boundary.bottom_point, verified.last().unwrap().point, "{variant:?} bottom_point mismatch");
+        assert_eq!(pt.challenge_ext(), vt.challenge_ext(), "{variant:?} post-GKR transcript mismatch");
+    }
+}
