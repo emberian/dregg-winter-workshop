@@ -5,6 +5,7 @@ import Hfhss.CryptanalysisFalsifiers
 import Hfhss.DarkPouw
 import Hfhss.DeepSoundness
 import Hfhss.C127OutputSwitch
+import Hfhss.C127CoeffGemm
 import Hfhss.ThreeCustodianNoise
 import Hfhss.ActiveFhe
 import Hfhss.ValidationLiftAndRounding
@@ -1036,3 +1037,56 @@ and zero custom `axiom` declarations.
 /-- info: 'Hfhss.RnsAttention.weight_l1_needs_the_reciprocal_bound' does not depend on any axioms -/
 #guard_msgs in
 #print axioms Hfhss.RnsAttention.weight_l1_needs_the_reciprocal_bound
+
+-- C127CoeffGemm: plaintext-weight matmul as a GEMM over ciphertext coefficients, and gemm_pt.comp arithmetic
+/-- info: 'Hfhss.C127CoeffGemm.gemm_relation' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.C127CoeffGemm.gemm_relation
+
+/-- info: 'Hfhss.C127CoeffGemm.gemm_decrypts' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.C127CoeffGemm.gemm_decrypts
+
+/-- info: 'Hfhss.C127CoeffGemm.slots_of_gemm' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.C127CoeffGemm.slots_of_gemm
+
+/-- info: 'Hfhss.C127CoeffGemm.channel_layout_matmul' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.C127CoeffGemm.channel_layout_matmul
+
+/-- info: 'Hfhss.C127CoeffGemm.residues_determine_mod_Q' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.C127CoeffGemm.residues_determine_mod_Q
+
+/-- info: 'Hfhss.C127CoeffGemm.q0_q1_bezout' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.C127CoeffGemm.q0_q1_bezout
+
+/-- info: 'Hfhss.C127CoeffGemm.montgomery_words_commute' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.C127CoeffGemm.montgomery_words_commute
+
+/-- info: 'Hfhss.C127CoeffGemm.offset_weights' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.C127CoeffGemm.offset_weights
+
+/-- info: 'Hfhss.C127CoeffGemm.offset_byte_diagonals' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.C127CoeffGemm.offset_byte_diagonals
+
+/-- info: 'Hfhss.C127CoeffGemm.diagonal_fits_u32_until_fold' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.C127CoeffGemm.diagonal_fits_u32_until_fold
+
+/-- info: 'Hfhss.C127CoeffGemm.fold_bound_is_tight' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.C127CoeffGemm.fold_bound_is_tight
+
+/-- info: 'Hfhss.C127CoeffGemm.fold_fits_one_reduction' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.C127CoeffGemm.fold_fits_one_reduction
+
+/-- info: 'Hfhss.C127CoeffGemm.montgomery_restore' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.C127CoeffGemm.montgomery_restore

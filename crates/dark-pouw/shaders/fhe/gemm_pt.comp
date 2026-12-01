@@ -7,9 +7,9 @@
 // Weights arrive offset to unsigned bytes, w' = w + 128 in [0, 255], packed 4 consecutive k per uint
 // ([j * k4 + k / 4], zero bytes past K). Residues are 7 bytes, c = sum_u c_u 2^(8u). Then
 //   sum_k w_k c_k = sum_u 2^(8u) D_u - 128 S,   D_u = sum_k w'_k c_u[k],   S = sum_k c_k,
-// and every inner sum over 4 consecutive k is one v_dot4_u32_u8. D_u <= 65536 * 255 * 255 < 2^32 over 65,536
-// contraction steps, so the saturating accumulate never saturates; the diagonals are folded into a residue
-// (one Montgomery reduction, hi < 2^15 < p) every 65,536 steps and at the end. Per output and per 4 steps:
+// and every inner sum over 4 consecutive k is one v_dot4_u32_u8. D_u < 2^32 for up to 66,051 contraction steps
+// (66,051 * 255^2 < 2^32), so the saturating accumulate never saturates; the diagonals are folded into a
+// residue (one Montgomery reduction, hi < 2^15 < p) every 65,536 steps and at the end. Per output and per 4 steps:
 // 7 dot products (the ct x ct GEMM gemm_i8.comp needs 49).
 //
 // mode 0: S128[i] = 128 S mod p, one invocation per point, 256 points per workgroup (grid x only).
@@ -35,7 +35,7 @@
 #endif
 #define KC (4u * KQ)
 #define NBYTE 7u
-// Contraction steps between folds of the u32 diagonals: 65536 * 255 * 255 < 2^32.
+// Contraction steps between folds of the u32 diagonals (at most 66,051: 66,051 * 255^2 < 2^32).
 #define KFOLD 65536u
 
 layout(local_size_x = 16, local_size_y = 16) in;

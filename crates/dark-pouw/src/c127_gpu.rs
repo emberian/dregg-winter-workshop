@@ -2211,9 +2211,9 @@ pub mod gate {
         g.free_weights(dw);
         g.free_weights(dwb);
         // The fold path: every word p - 1 (bytes 0, 3, 4 and 5 are 255) against w = 127 (offset byte 255) makes
-        // diagonal 0 reach 65,536 * 255^2, the most the u32 bound allows, just before the fold at 65,536 steps;
-        // K = 65,636 crosses it. Column 1 is w = -128 (offset byte 0).
-        let (rows, kbig) = (64usize, 65_636usize);
+        // diagonal 0 grow by 255^2 per step. K = 131,172 crosses two folds (every 65,536 steps); without them the
+        // diagonal would pass 66,051 steps, the most a u32 holds, and saturate. Column 1 is w = -128 (byte 0).
+        let (rows, kbig) = (64usize, 131_172usize);
         let pr = &ring.pr[0];
         let src = vec![pr.p - 1; kbig * rows];
         let wb: Vec<i8> = (0..kbig * 2).map(|i| if i % 2 == 0 { 127 } else { -128 }).collect();
@@ -2225,7 +2225,7 @@ pub mod gate {
             .collect();
         let (ds, dwb2, out) = (g.upload(&src)?, g.upload_weights(&wb, kbig, 2)?, g.alloc(2 * rows)?);
         g.gemm_pt(0, &ds, rows, &dwb2, &out)?;
-        rep.check("gemm_pt fold path (K = 65,636, words p - 1, w = 127 and -128)", &g.download(&out)?, &want);
+        rep.check("gemm_pt fold path (K = 131,172, words p - 1, w = 127 and -128)", &g.download(&out)?, &want);
         g.free(ds);
         g.free(out);
         g.free_weights(dwb2);
