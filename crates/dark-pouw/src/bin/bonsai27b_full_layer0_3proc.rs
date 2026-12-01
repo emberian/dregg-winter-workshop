@@ -274,8 +274,12 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
             p.send_output_macs(&y);
             online_ms
         }
-        Block::Fp61Generic => run_generic::<mpc::ring::Fp61>(&mut p, &plan, &anc, t, trace, t_on)?,
-        Block::TwoPlane => run_generic::<mpc::ring::Zm>(&mut p, &plan, &anc, t, trace, t_on)?,
+        Block::Fp61Generic => run_generic::<mpc::ring::Fp61>(&mut p, &plan, &anc, t, trace, t_on, None)?,
+        Block::TwoPlane => {
+            let mut hook = |pp: &mut Party, gr: &mpc::ring::Aw<mpc::ring::Zm>, tt: usize| mb.as_mut().unwrap().run_zm(pp, gr, tt);
+            let h: layer_rns::OutProjHookR<'_, mpc::ring::Zm> = if mode_b { Some(&mut hook) } else { None };
+            run_generic::<mpc::ring::Zm>(&mut p, &plan, &anc, t, trace, t_on, h)?
+        }
     };
     let peer = p.net.peer_bytes();
     let stages: Vec<String> = p
@@ -362,9 +366,9 @@ fn block_kind(args: &[String], modes: &[&str]) -> Result<Block, String> {
         return Ok(Block::Bits);
     }
     let fix = "add --trunc-bits to run today's bit-dealt truncation path";
-    if let Some(m) = modes.iter().find(|&&m| m != "a") {
+    if let Some(m) = modes.iter().find(|&&m| m != "a" && m != "b") {
         let what = if modes.len() > 1 { format!("--mode {} (the default without --mode is a and b)", modes.join(",")) } else { format!("--mode {m}") };
-        return Err(format!("{what}: the two-plane block (the default) covers mode a only; {fix}"));
+        return Err(format!("{what}: the two-plane block (the default) covers modes a and b only; {fix}"));
     }
     if let Some(o) = GENERIC_UNSUPPORTED.iter().find(|o| has(o)) {
         return Err(format!("{o} is not implemented by the two-plane block (the default); {fix}"));
@@ -381,16 +385,18 @@ fn block_kind(args: &[String], modes: &[&str]) -> Result<Block, String> {
 }
 
 /// Deviation classes with a site in the two-plane block: the ring-generic primitives (ringmpc.rs), `trunc_rns` and its
-/// range check (rnsgates.rs), `spline_v2` (rnsspline.rs), and the driver's input/output and projection sites.
-const TWO_PLANE_CLASSES: [&str; 35] = [
+/// range check (rnsgates.rs), `spline_v2` (rnsspline.rs), Mode B (`modeb.rs` / `coheld5.rs`), and the driver's
+/// input/output and projection sites.
+const TWO_PLANE_CLASSES: [&str; 42] = [
     "input_auth", "input_rho", "output", "linear", "mul_triple", "mac_corr", "mul_open", "mul_out", "sq_triple", "sq_open", "sq_mac_corr", "square_out", "to_pair", "mm_triple", "matmul_open", "mm_mac_corr", "fs_triple", "fs_open", "fs_mac_corr", "gdn_open", "rns_pair_mask", "rns_pair_mac",
     "rns_open", "rns_open_q", "rns_equivocate", "range_tuple2", "rs_dealer_q", "rs_blend", "rs_mac", "rs_eval_q", "rs_point", "rs_payload", "rs_payload_q", "rs_sq_tuple", "echo_mul_open",
+    "modeb_key", "modeb_msg", "modeb_body", "modeb_dec", "modeb_miner", "msg_tuple", "wrap_tuple",
 ];
 
-/// Mode A online phase over ring `R` ([`layer_rns`]): the masked client input (`auth3` of `rho`, its value and MAC shares
+/// Mode A/B online phase over ring `R` ([`layer_rns`]): the masked client input (`auth3` of `rho`, its value and MAC shares
 /// to the client, the public `x0 - rho` back), the block, then the output and its MACs. At `R = Fp61` every message is
 /// the [`Block::Bits`] path's. Returns the online time up to the output.
-fn run_generic<R: layer_rns::BlockRing>(p: &mut Party, plan: &layer::Plan, anc: &layer::Ancestry, t: usize, trace: bool, t_on: Instant) -> Result<f64, String> {
+fn run_generic<R: layer_rns::BlockRing>(p: &mut Party, plan: &layer::Plan, anc: &layer::Ancestry, t: usize, trace: bool, t_on: Instant, out_hook: layer_rns::OutProjHookR<'_, R>) -> Result<f64, String> {
     let rho = p.input_mask_share_r::<R>(t * D);
     let pr = layer_rns::PlanR::new(plan);
     p.net.set_stage("input_auth");
@@ -420,7 +426,7 @@ fn run_generic<R: layer_rns::BlockRing>(p: &mut Party, plan: &layer::Plan, anc: 
         p.open_to_client_r::<R>("h1", layer::FX, &h1b.v);
         layer_rns::mlp_r::<R>(p, &pr.mlp, &h1b, t, false)
     } else {
-        layer_rns::run_block_tree_r::<R>(p, plan, &pr, &x0a, anc, trace)
+        layer_rns::run_block_tree_r::<R>(p, plan, &pr, &x0a, anc, trace, out_hook)
     };
     let online_ms = t_on.elapsed().as_secs_f64() * 1e3;
     let mut yv = y.v.clone();

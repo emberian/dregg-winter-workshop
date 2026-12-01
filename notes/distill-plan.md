@@ -25,12 +25,12 @@ section 4 ran on an M2 Max laptop (MPS); everything else is arithmetic on stated
 
   This is the RADLADS / MOHAWK recipe (hidden-state alignment, then logit distillation) with the nonlinear
   functions removed as well as attention.
-- **Feasibility (done, section 4).** On 4 of SmolLM2-135M's 30 blocks, the students aligned on 5.5M
-  tokens. Each replacement (bilinear GLU, public norm scale, polynomial attention) cost at most 0.033 nats of
+- **Feasibility (done, section 4).** On 4 of SmolLM2-135M's 30 blocks, the students trained on 4.9M tokens of
+  alignment and 0.6M of joint KL. Each replacement (bilinear GLU, public norm scale, polynomial attention) cost at most 0.033 nats of
   KL, against 0.58 for deleting the blocks. The test that mattered was not
   the mean. A public norm scale failed outright (KL 13, or 2.4 after training on the failure case) on windows
   holding a massive-activation token at a position the scale cannot know. A per-token scale fixed that (KL 0.019,
-  equal to its plain-window KL).
+  matching its plain-window KL of 0.020).
 - **Where it pays:** on the fully dark 3-custodian layer, an estimated **2.4x in time and 3.3x fewer rounds**
   per layer, costed on our own measured stages (section 1.1). It does not make single-server leveled FHE of a
   deep model bootstrap-free inside our parameters: depth still grows with the number of layers (section 1.2).
@@ -274,7 +274,9 @@ T1 as an ablation once the norm question is settled.
 **Setup.** Script `spikes/distill_feasibility.py`; results `validation/results/distill_feasibility_smollm2.json`.
 
 - **Teacher.** SmolLM2-135M (Llama architecture, 30 blocks, `d = 576`). Blocks 12-15 are replaced: 14.2M trainable
-  parameters. The script's own Llama forward matches transformers to 1.4e-4 in the logits on a 512-token window.
+  parameters. The script's own Llama forward matches transformers to 1.4e-4 in the logits on a 512-token window
+  (printed by the run B checks; run A's check was on a 9-token sentence, 3.8e-4). Runs from this commit on record
+  the value in their results.
 - **Stage 1, alignment.** Each student block is trained on the teacher's input to it, to match the teacher's
   output: 1,200 steps of 8 x 512 tokens (4.9M tokens), AdamW at 1e-3 with cosine decay. The norm and softmax
   replacements are blended in over the first 600 steps. The loss is `|student - teacher|^2 / |teacher block's own
@@ -296,11 +298,13 @@ T1 as an ablation once the norm question is settled.
 **The massive activations.** At the input of block 12 the residual RMS is about 830 at position 0 and 5-8 elsewhere.
 Measured on all 589 test windows:
 
-- **Cut from running text:** 11 windows also have a sink at position 1, on some tokens only (a digit after a
-  digit, for one). The same token at position 16 or later is ordinary.
-- **With BOS in front,** as inference has: no window has a sink after position 0.
-- **An `<|endoftext|>` placed anywhere** after position 0 becomes a sink every time (40 of 40, RMS about 700).
-  In private multi-document or chat input, that position is secret.
+- **Cut from running text:** 11 windows also have a sink after position 0, all at positions 1-3. The tokens are
+  digits (`0`, `1`, `2`) and the ` =` of wikitext's heading marks.
+- **With BOS in front,** as inference has: 0 of 589 windows have a sink after position 0.
+- Both counts are in `distill_sink_checks_smollm2.json` (`test_window_scan`).
+- **An `<|endoftext|>` placed anywhere** after position 0 becomes a sink every time: at the inserted position
+  in all 589 windows, once and twice per window (`distill_sink_checks_smollm2.json`), with RMS about 700. In
+  private multi-document or chat input, that position is secret.
 
 An earlier version of the stress set re-centred its windows on the sink token, which removed the sink. A review
 caught it. Its numbers, which looked clean, are discarded.
@@ -313,7 +317,7 @@ caught it. Its numbers, which looked clean, are discarded.
 | skip blocks 12-15 | 40.09 | 0.584 | 0.543 | 0.547 / 0.729 / 0.815 | | |
 | bilinear GLU (`bilin`) | 22.37 | 0.0150 | 0.0124 | 0.0139 / 0.0224 / 0.0403 | 0 | 0 |
 | + public norm scale (`static`) | 22.47 | 0.0205 | **13.1** | 0.265 / **12.9 / 14.3** | **11** | 0 |
-| + polynomial attention (`poly`) | 22.70 | 0.0326 | **non-finite** | non-finite | 3 (non-finite) | 16 of 300 (KL stage) |
+| + polynomial attention (`poly`) | 22.70 | 0.0326 | **non-finite** | non-finite in 12 windows | 15 | 16 of 300 (KL stage) |
 | looped, weight-tied `poly` core (`loop`), alignment only | 24.81 | 0.122 | non-finite | not reached | | 96 of 1,200 |
 
 **Run B: BOS on every window, half the training windows given one `<|endoftext|>`, stress = an `<|endoftext|>`
@@ -338,15 +342,16 @@ full curves are in the results file.
 | `static` (B) | 0.883 | 0.152 | 0.122 | 0.120 | 0.186 | 0.136 | 0.144 | 0.132 |
 | `static_tok` (B) | 0.883 | 0.061 | 0.053 | 0.050 | 0.053 | 0.054 | 0.057 | 0.051 |
 | `poly_tok` (B) | 0.847 | 0.065 | 0.056 | 0.058 | 0.095 | 0.082 | 0.081 | 0.080 |
-The spikes are batches that contain a sink. `poly` (A) also had steps at 1.2e14 (step 500) and 2.7e12 (step 700),
-which fall between the sampled steps.
+The spikes are batches that contain a sink. `poly` (A) also had relative losses of 1.9e12, 1.2e14, 1.2e15 and
+2.7e12, at steps 350, 500, 675 and 700, which fall between the sampled steps.
 
 **Dynamic range.**
 
 - The teacher's residual has a maximum of 20,219 (2^14.3), at the position-0 sink.
 - **`bilin`** stays there, and its bilinear product peaks at 2^5.2.
-- **`static`** on run A's windows grows to 2^47.2 at block 15, with the product at 2^45.9. With 20-24 fractional
-  bits that does not fit the 61-bit 3PC field.
+- **`static`** on run A's windows grows to 2^47.2 at block 15, with the product at 2^45.9. On run B's windows
+  (with `<|endoftext|>`) it reaches 2^43.7, product 2^39.3. With 20-24 fractional bits neither fits the
+  61-bit 3PC field.
 - **`poly`** overflows: a bilinear product is infinite in float32 on a stress window.
 - **`static_tok` and `poly_tok`** stay at the teacher's 2^14.3, with products at 2^5.1 and 2^8.2: about 35 bits
   with 20 fractional bits, inside the field.
@@ -361,8 +366,11 @@ which fall between the sampled steps.
 
    The bilinear GLU alone is clean on every window, max KL 0.040.
 2. **Removing the norm fails exactly where the teacher puts a massive activation at a position the public scale
-   cannot know.** The failure is not small: stress KL 13 against 0.02 plain, and 11 windows worse than deleting
-   the blocks. A mean over plain windows hides it entirely.
+   cannot know.** The failure is not small:
+   - stress KL 13 against 0.02 plain;
+   - 11 windows worse than deleting the blocks, as many as the windows that have such a sink.
+
+   A mean over plain windows hides it entirely.
 3. **Training does not fix it at this budget.** With BOS and half the training windows carrying an
    `<|endoftext|>`, the stress KL fell from 5.9 to 2.4 over the joint stage, still 87 times the plain KL.
 4. **Selecting the `<|endoftext|>` scale by the token fixes it, for that token.**
@@ -384,16 +392,17 @@ which fall between the sampled steps.
    - **Cost.** In our setting the client holds its tokens and already supplies the embedding as input
      (`input_auth` in the dark layer), so it supplies the per-token scale the same way. The custodians then pay
      one product per element, counted in section 1.1.
-5. **Polynomial attention is numerically fragile on the same tokens.** It produced inf, and 16 of 300 joint
-   steps were non-finite. The weight-tied loop was worse still: 96 of 1,200 non-finite steps, and 3.2 times the
-   untied KL after alignment. That does not support Student B at this budget.
+5. **Polynomial attention is numerically fragile on the same tokens.** It was non-finite on 12 of the 589 test
+   windows, and 16 of 300 joint steps were non-finite. The weight-tied loop was worse still: 96 of 1,200
+   non-finite steps, and 3.2 times the untied KL after alignment. That does not support Student B at this
+   budget.
 
 **What it does not show.** Whether a whole model trained without norms stops creating massive activations in
 the first place, which is T1's question. Whether any of this holds for Qwen3.5's Gated-DeltaNet layers (step
 0c). Quality on benchmarks.
 
 **Throughput.** The joint stage ran at 1,300-2,500 tokens/s on the shared M2 Max: 614,400 tokens in 241-461 s,
-slowest for the polynomial attention. That puts T1's 0.5B tokens at 55-105 hours there, too long for a shared
+slowest for the polynomial attention. That puts T1's 0.5B tokens at 54-104 hours there, too long for a shared
 machine.
 
 
@@ -417,7 +426,7 @@ is a realistic figure for models this small with materialised polynomial attenti
 | T1 SmolLM2-135M, whole model | 0.5B | 5.4e17 | 0.5 | 1 .. 2 | 1.0 | 2 .. 5 | whether norm removal survives the layers that create the sink tokens; end-to-end perplexity and relative scores |
 | T2 Qwen3.5-0.8B-Base | 3B | 1.9e19 | 18 | 39 .. 83 | 36 | 78 .. 165 | the Gated-DeltaNet hybrid as a polynomial; relative scores; a converted layer measured in the 3PC binary |
 | T3 Qwen3.5-4B-Base | 8B | 2.6e20 | 240 | 518 .. 1,100 | 479 | 1,035 .. 2,200 | whether the gap to the teacher closes or widens with scale |
-| T4 Qwen3.5-27B (Bonsai base) | 10B | 2.2e21 | 2,022 | 4,368 .. 9,282 | 4,045 | 8,736 .. 18,564 | the model our dark benchmark runs, end to end |
+| T4 Qwen3.5-27B (Bonsai base) | 10B | 2.2e21 | 2,022 | 4,368 .. 9,282 | 4,044 | 8,736 .. 18,564 | the model our dark benchmark runs, end to end |
 
 - **Token budgets.** They follow the checked results: MOHAWK 3B at 1.3B, Llamba 8-12B at 1-8B, RADLADS 0.35-0.7B
   for attention only. Ours are larger than RADLADS's because we also remove the norms and every SiLU.
@@ -425,7 +434,7 @@ is a realistic figure for models this small with materialised polynomial attenti
   is an 8-GPU node for about 250-500 hours.
 - **Hardware we have.**
   - The M2 Max laptop is shared, which limits it to small measured runs. The feasibility run's throughput
-    (section 4) puts T1 at 55-105 hours on it, which is too long for a shared machine.
+    (section 4) puts T1 at 54-104 hours on it, which is too long for a shared machine.
   - The RX 6750 XT box has no PyTorch backend installed: it runs our Vulkan kernels, and ROCm does not officially
     support gfx1031.
   - The 32-vCPU EPYC build box has CPU PyTorch, which runs about two orders of magnitude below what T1 needs.
@@ -434,8 +443,8 @@ is a realistic figure for models this small with materialised polynomial attenti
 ## 6. Risks and kill criteria
 
 - **Massive-activation tokens.** In SmolLM2 the residual at position 0, and at position 1 on some tokens (a digit
-  after a digit, for one), has an RMS of about 820 against a typical 5-8 (section 4). A public per-position scale
-  cannot tell which position-1 tokens these are. Scaled as ordinary tokens, they are about 145 times too large,
+  after a digit, for one), has an RMS of about 830 against a typical 5-8 (section 4). A public per-position scale
+  cannot tell which position-1 tokens these are. Scaled as ordinary tokens, they are about 147 times too large,
   and the degree-2 MLP squares that.
   - Block-local alignment of middle layers cannot remove them, because the teacher's earlier layers create them.
   - With BOS in front, the position-1 kind disappears. The kind that remains (`<|endoftext|>` anywhere) broke the
@@ -451,10 +460,24 @@ is a realistic figure for models this small with materialised polynomial attenti
       window, once with no separator and once with each enumerated sink token inserted (as `distill_eot_tail.py`
       does).
 
+    The control must itself be within 0.05 nats of KL of the teacher on plain windows, or T1 has not trained
+    long enough to judge anything.
+    - The scan for sink-making tokens is re-run at T1's own context length, over at least 8 contexts, with
+      positions across the whole window.
+    - A held-out scan of BOS-prefixed windows must find no sink after position 0 at a token missing from the
+      table. Finding one is a kill: it is the context-dependent kind, which no per-token table can cover.
+    - Every stress window must carry a teacher sink at each inserted token. A stress set with none is a failed
+      check, not a pass.
+    - Besides the window mean, the KL over the inserted token and the 16 positions after it must also be within
+      2x of the control's plain KL, so that one broken position cannot hide in a 512-token mean.
+
     Section 4's numbers against the `bilin` control (plain KL 0.015, worst plain window 0.040). The control ran
     without BOS (run A); T1 runs both students in one setting:
-    - `static_tok`: stress KL 0.019 = 1.3x, worst window with an `<|endoftext|>` 0.065 = 1.6x. Passes.
-    - `static`: 2.36 = 157x. Fails.
+    - `static_tok`: stress KL 0.019 = 1.3x, worst window with an `<|endoftext|>` 0.065 = 1.6x. It would pass.
+    - `static`: 2.36 = 157x. It would fail.
+
+    These are an analogy, not a T1 result: four blocks instead of a whole model, and a control from another
+    run.
 
     Both are measured as in section 4. Beating the skip baseline is not the test: for a whole model, "skip" is
     the embedding and the head, which almost anything beats.
@@ -463,17 +486,30 @@ is a realistic figure for models this small with materialised polynomial attenti
     experiment that matters.
 - **Quality.**
   - **Kill at T2** if the mean relative score over the seven tasks is below 0.80.
+    - A task where the teacher is within 5 points of chance is reported and left out of the mean, since
+      `(s - r) / (t - r)` is meaningless there.
+    - A task that did not run counts as 0.
   - **Stop before T4** if T3's relative score is below T2's. A gap that widens with scale does not get cheaper
     to close.
-- **Payoff.** Measure the converted layer in the 3PC binary before T3. **Stop** if it is under 1.5x in time and
-  under 2x in rounds, against section 1.1's 2.44x and 3.32x. The truncations are the floor, so a fused
-  truncation, which another lane is building, makes the student's payoff larger, not smaller.
-- **Dynamic range.** Without norms the residual stream's range can grow with depth. **Kill or add public
-  rescale points** if the activations at any layer need more bits than the 3PC field leaves after its
-  truncation points.
-- **Context use.** Fixed decays forget. RADLADS needed a long-context step for its own decays. Measure at
-  lengths 512, 2k and 8k on T2.
-- **Spend.** Every tier has a hard cap of twice its 15% column. A run is stopped at the cap, not extended.
+- **Payoff.** Measure the converted layer in the 3PC binary before T3.
+  - **Stop** if it is under 1.5x in time *or* under 2x in rounds, against section 1.1's 2.44x and 3.32x. The
+    norms-kept fallback (1.81x, 1.06x) stops here, as it should: rounds are the payoff that needs the norms gone.
+  - Going on after a stop is the human's decision.
+  - The truncations are the floor, so a fused truncation, which another lane is building, makes the student's
+    payoff larger, not smaller.
+- **Dynamic range.** Without norms the residual stream's range can grow with depth.
+  - Measure the maximum at every block output on the stress and tail windows, as section 4 does.
+  - At most one public rescale point per block is allowed, at one more truncation per element, which is
+    counted in the payoff.
+  - **Kill** if any block needs more than that to stay inside the 61-bit field with 20 fractional bits.
+- **Context use.** Fixed decays forget. RADLADS needed a long-context step for its own decays.
+  - Measure KL to the teacher at lengths 512, 2k and 8k on T2.
+  - If the KL at 8k is more than twice the KL at 512, a long-context step joins T3's budget, about 10% more
+    tokens, priced before T3 is approved.
+- **Spend.** Every tier has a hard cap of twice the upper dollar figure of its 15% column: T1 $10, T2 $330,
+  T3 $4,400, T4 $37,000.
+  - A run is stopped at the cap, not extended.
+  - A stopped run counts as a failed tier until the human says otherwise.
 
 ## 7. Not done
 - The loop variant's joint KL stage: its run terminated abnormally during it, cause not identified. The

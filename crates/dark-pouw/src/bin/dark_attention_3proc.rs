@@ -66,43 +66,20 @@ mod ops;
 mod rep;
 #[path = "dark_attention_3proc/gdn.rs"]
 mod gdn;
+#[path = "dark_attention_3proc/gdn_suite.rs"]
+mod gdn_suite;
+#[path = "dark_attention_3proc/attn.rs"]
+mod attn;
 
 use dark_nonlin::field61::{fp61_add, fp61_mul, fp61_sub};
-use dark_nonlin::vec_spline3pc::VecSplineTable;
-use rep::{local_product, replicate, Item, Layout, ProdCheck, RepSeeds};
-use mpc::{fp_from_i128, fp_signed, Au, Party, SplineSpec};
+use attn::*;
+use rep::{replicate, RepSeeds};
+use mpc::{fp_from_i128, fp_signed, Party};
 use net::*;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::Instant;
-
-const FQ: u32 = 11;
-const FR: u32 = 11;
-/// `z = q.k` (rotated) is at `2^ZF`; `s = z / 16` is at `2^(ZF + 4)`.
-const ZF: u32 = 2 * (FQ + FR);
-const OF: u32 = 28;
-const INV_F: u32 = 24;
-const OUT_F: u32 = 24;
-const ROPE_THETA: f64 = 10_000_000.0;
-/// What a deviation of the suite adds to one element, per class, at that element's scale: large enough to move the
-/// output visibly, small enough to stay inside every gate's range (a deviation that leaves a range is caught by the
-/// gate's own range check, which would hide whether the Freivalds check sees it).
-fn tamper_delta(class: &str) -> u64 {
-    match class {
-        // a rotated key or query entry at 2^(FQ + FR): +8
-        "key_forward" | "query_forward" | "prefill_key_forward" => 1 << (FQ + FR + 3),
-        // a value entry at 2^FQ: +8
-        "value_forward" | "prefill_value_forward" => 1 << (FQ + 3),
-        // z = 16 s at 2^ZF: s + 1/4
-        "score_local" => 1 << (ZF + 2),
-        // an exp weight at 2^OF: +1
-        "weight_forward" => 1 << OF,
-        // o' at 2^(OF + FQ): +2
-        "value_local" => 1 << (OF + FQ + 1),
-        _ => panic!("tamper_delta: no delta for class {class}"),
-    }
-}
 
 fn urandom32() -> [u8; 32] {
     use std::io::Read;
@@ -113,194 +90,6 @@ fn urandom32() -> [u8; 32] {
 
 fn arg(args: &[String], k: &str) -> Option<String> {
     args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned()
-}
-
-/// Public shape and constants of one run.
-#[derive(Clone, Debug)]
-struct Shape {
-    /// cached keys before the new token (the new token sits at position `t`)
-    t: usize,
-    g: usize,
-    d: usize,
-    /// rotated dimensions (pairs `(i, i + rope / 2)`)
-    rope: usize,
-    /// public bounds on the squared norms of the fixed-point `q`, `k` rows (at `2^(2 FQ)`), before RoPE
-    nq: u64,
-    nk: u64,
-    /// public shift `c` (public-shift mode only)
-    shift: f64,
-    sum_min_log2: u32,
-    /// per-row shift from a tree of verified ReLU splines (the default); `false`: the public shift `c`
-    rowmax: bool,
-}
-
-impl Shape {
-    fn args(&self) -> Vec<String> {
-        vec![
-            "--shape".into(),
-            format!("{},{},{},{},{},{},{},{},{}", self.t, self.g, self.d, self.rope, self.nq, self.nk, self.shift, self.sum_min_log2, self.rowmax as u8),
-        ]
-    }
-    fn parse(s: &str) -> Result<Self, String> {
-        let p: Vec<&str> = s.split(',').collect();
-        if p.len() != 9 {
-            return Err(format!("bad shape {s}"));
-        }
-        let u = |x: &str| x.parse::<usize>().map_err(|e| format!("shape {s}: {e}"));
-        let f = |x: &str| x.parse::<f64>().map_err(|e| format!("shape {s}: {e}"));
-        Ok(Shape { t: u(p[0])?, g: u(p[1])?, d: u(p[2])?, rope: u(p[3])?, nq: u(p[4])? as u64, nk: u(p[5])? as u64, shift: f(p[6])?, sum_min_log2: u(p[7])? as u32, rowmax: u(p[8])? == 1 })
-    }
-    fn rows(&self) -> usize {
-        self.t + 1
-    }
-    /// `log2` of the power of two `W >= 2 (t + 1)` the normalizer divides by.
-    fn lw(&self) -> u32 {
-        (2 * self.rows()).next_power_of_two().trailing_zeros()
-    }
-    /// The bit budgets every gate of the decode needs, checked before anything runs (the gates would otherwise
-    /// abort deep inside, or, for the exp table, read a wrapped input): truncation and spline inputs below `2^58`, and
-    /// the rsqrt's 18 fraction bits.
-    fn validate(&self) -> Result<(), String> {
-        // the RoPE layout of `rope_rows` is the Lean `RopeVec` (pairs `(i, i + rope / 2)`, the rest times `2^FR`) only
-        // for an even `rope <= d`
-        if self.rope % 2 != 0 || self.rope > self.d {
-            return Err(format!("shape {self:?}: rope must be even and at most d"));
-        }
-        let log2_rows = (self.rows() as f64).log2().ceil() as u32;
-        if self.rowmax && 2f64.powi(-(self.sum_min_log2 as i32)) > (-self.row_margin()).exp() {
-            return Err(format!("shape {self:?}: row-maximum mode guarantees a row sum >= exp(-{:.3}), below the public 2^-{}", self.row_margin(), self.sum_min_log2));
-        }
-        let checks = [
-            ("exp spline input", self.score_val_bits()),
-            ("relu spline input", self.relu_val_bits()),
-            ("o' truncation", OF + FQ + log2_rows + VMAX_LOG2 + 1),
-            ("o truncation", 20 + INV_F + VMAX_LOG2 + 2),
-        ];
-        for (what, vb) in checks {
-            if vb > 58 {
-                return Err(format!("shape {self:?}: {what} needs {vb} bits, more than the gates' 58"));
-            }
-        }
-        let y_int = (self.lw() + self.sum_min_log2).div_ceil(2) + 1;
-        if 57u32.saturating_sub(2 * y_int) / 2 < 18 {
-            return Err(format!("shape {self:?}: the rsqrt of a row sum >= 2^-{} over 2^{} keys keeps fewer than 18 fraction bits", self.sum_min_log2, self.lw()));
-        }
-        Ok(())
-    }
-    /// `rho = max(c^2 + s^2, (2^FR)^2)` over the RoPE coefficients of every position `0..=t` (`cos_sin`).
-    fn rho(&self) -> u128 {
-        let mut r = 1u128 << (2 * FR);
-        for pos in 0..=self.t {
-            for i in 0..self.rope / 2 {
-                let (c, s) = cos_sin(pos, i, self.rope);
-                r = r.max((c * c + s * s) as u128);
-            }
-        }
-        r
-    }
-    /// The proved score bound `T = rho ceil(sqrt(nq nk))`: every integer score `z` of rows within the norm bounds has
-    /// `|z| <= T` (`lean/Hfhss/MaxFreeSoftmax.lean`, `score_in_table`, with `T^2 >= rho^2 nq nk`).
-    fn bound_int(&self) -> u128 {
-        let p = self.nq as u128 * self.nk as u128;
-        let mut r = (p as f64).sqrt() as u128;
-        while r * r < p {
-            r += 1;
-        }
-        while r > 0 && (r - 1) * (r - 1) >= p {
-            r -= 1;
-        }
-        self.rho() * r
-    }
-    /// `T` in units of `s = z / 16`.
-    fn bound(&self) -> f64 {
-        self.bound_int() as f64 / 2f64.powi((ZF + 4) as i32)
-    }
-    /// Depth of the row-maximum tree over `t + 1` scores.
-    fn levels(&self) -> u32 {
-        (self.rows() as f64).log2().ceil() as u32
-    }
-    /// The ReLU table of the row-maximum tree: `max(x, 0)` on `[-W/2, W/2)`, 4,096 one-tick linear buckets, `W` the
-    /// power of two holding every difference of two scores (`|a - b| <= 2B` plus the tree's accumulated
-    /// underestimate) with a bucket to spare. Linear pieces reproduce ReLU exactly on each side of its knot at 0; the
-    /// spline's other window case reads the neighbouring bucket one tick away, so each level underestimates the
-    /// maximum by at most one tick and never overestimates it.
-    fn relu_table(&self) -> VecSplineTable {
-        let need = 2.0 * self.bound() + 64.0;
-        let mut w = 1.0f64;
-        while w / 2.0 < need + w / 4096.0 {
-            w *= 2.0;
-        }
-        VecSplineTable::from_fn(12, 0, 1, 46, -w / 2.0, w, |x| x.max(0.0))
-    }
-    /// The shift margin of the row-maximum mode: the tree's largest underestimate (one tick per level) plus one tick,
-    /// so `c_row = m + margin` is at least the row's maximum and every exp input is at most 0.
-    fn row_margin(&self) -> f64 {
-        (self.levels() + 1) as f64 * self.relu_table().tick()
-    }
-    /// The exp table, 2,048 quadratic buckets with two to spare on each side, `x_min` on a bucket boundary.
-    /// Public shift: `f(x) = exp(min(x, 0))` on `[-(B + c), B - c]` (saturating above `c`, a kink at 0).
-    /// Row maximum: `f(x) = exp(x)` on `[-(2B + margin), 0]` (no kink: every input is at most 0).
-    fn exp_table(&self) -> VecSplineTable {
-        let b = self.bound();
-        let (lo, hi) = if self.rowmax { (-(2.0 * b + self.row_margin()), 0.0) } else { (-(b + self.shift), b - self.shift) };
-        let mut width = 1.0f64;
-        loop {
-            let bucket = width / 2048.0;
-            if hi - lo + 4.0 * bucket <= width {
-                break;
-            }
-            width *= 2.0;
-        }
-        let bucket = width / 2048.0;
-        let x_min = ((lo - 2.0 * bucket) / bucket).floor() * bucket;
-        assert!(x_min + width >= hi + 2.0 * bucket);
-        if self.rowmax {
-            VecSplineTable::from_fn(11, 13, 2, 46, x_min, width, f64::exp)
-        } else {
-            VecSplineTable::from_fn(11, 13, 2, 46, x_min, width, |x| x.min(0.0).exp())
-        }
-    }
-    /// `|exp input| < 2^val_bits` at `2^(ZF + 4)`. Public shift: `|z - C| <= T + |C|` (`score_in_table`). Row
-    /// maximum: `|z - c_row| <= 2T + margin`.
-    fn score_val_bits(&self) -> u32 {
-        let c = if self.rowmax { 2 * self.bound_int() + (self.row_margin() * 2f64.powi((ZF + 4) as i32)).ceil() as u128 } else { self.bound_int() + (self.shift.abs() * 2f64.powi((ZF + 4) as i32)).round() as u128 };
-        128 - c.leading_zeros()
-    }
-    /// `|a - b| < 2^val_bits` for two scores (the ReLU spline's input).
-    fn relu_val_bits(&self) -> u32 {
-        128 - (2 * self.bound_int() + (self.row_margin() * 2f64.powi((ZF + 4) as i32)).ceil() as u128).leading_zeros()
-    }
-}
-
-fn cos_sin(pos: usize, i: usize, rope: usize) -> (i64, i64) {
-    let ang = pos as f64 / ROPE_THETA.powf((2 * i) as f64 / rope as f64);
-    ((ang.cos() * (1u64 << FR) as f64).round() as i64, (ang.sin() * (1u64 << FR) as f64).round() as i64)
-}
-
-/// RoPE at `pos` on rows of `d` (values mod `p61`, at `2^FQ`): output at `2^(FQ + FR)`. Linear, so it applies to value
-/// shares, MAC shares and replicated copies alike.
-fn rope_rows(x: &[u64], d: usize, rope: usize, pos_of: impl Fn(usize) -> usize) -> Vec<u64> {
-    let h = rope / 2;
-    let one = 1u64 << FR;
-    let mut out = vec![0u64; x.len()];
-    for (r, (xr, or)) in x.chunks_exact(d).zip(out.chunks_exact_mut(d)).enumerate() {
-        let pos = pos_of(r);
-        for i in 0..h {
-            let (c, s) = cos_sin(pos, i, rope);
-            let (c, s) = (fp_from_i128(c as i128), fp_from_i128(s as i128));
-            let (x0, x1) = (xr[i], xr[i + h]);
-            or[i] = fp61_sub(fp61_mul(x0, c), fp61_mul(x1, s));
-            or[i + h] = fp61_add(fp61_mul(x1, c), fp61_mul(x0, s));
-        }
-        for i in rope..d {
-            or[i] = fp61_mul(xr[i], one);
-        }
-    }
-    out
-}
-
-fn rope_au(x: &Au, d: usize, rope: usize, pos_of: impl Fn(usize) -> usize + Copy) -> Au {
-    Au { v: rope_rows(&x.v, d, rope, pos_of), m: rope_rows(&x.m, d, rope, pos_of) }
 }
 
 fn custodian_main(args: &[String]) -> Result<(), String> {
@@ -381,10 +170,10 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     p.net.set_stage("prefill");
     let t_pre = Instant::now();
     let kv = p.auth3(&inp[..2 * t * d]);
-    let mut k_au = rope_au(&kv.range(0..t * d), d, rope, |r| r);
-    let mut v_au = kv.range(t * d..2 * t * d);
-    let mut k_rep = replicate(&mut p, &mut seeds, &k_au, "prefill_key_forward", tamper_delta("prefill_key_forward"));
-    let mut v_rep = replicate(&mut p, &mut seeds, &v_au, "prefill_value_forward", tamper_delta("prefill_value_forward"));
+    let k_au = rope_au(&kv.range(0..t * d), d, rope, |r| r);
+    let v_au = kv.range(t * d..2 * t * d);
+    let k_rep = replicate(&mut p, &mut seeds, &k_au, "prefill_key_forward", tamper_delta("prefill_key_forward"));
+    let v_rep = replicate(&mut p, &mut seeds, &v_au, "prefill_value_forward", tamper_delta("prefill_value_forward"));
     p.flush();
     let prefill_ms = t_pre.elapsed().as_secs_f64() * 1e3;
     p.net.client.send(b"READY").map_err(|e| e.to_string())?;
@@ -395,105 +184,10 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
 
     // ---- decode step for the token at position t ----
     let t_on = Instant::now();
-    let rows = sh.rows();
     p.net.set_stage("dec_input");
     let tok = p.auth3(&inp[2 * t * d..]);
-    let q = rope_au(&tok.range(0..g * d), d, rope, |_| t);
-    let k_new = rope_au(&tok.range(g * d..g * d + d), d, rope, |_| t);
-    let v_new = tok.range(g * d + d..g * d + 2 * d);
-    p.net.set_stage("dec_append");
-    let kr = replicate(&mut p, &mut seeds, &k_new, "key_forward", tamper_delta("key_forward"));
-    let vr = replicate(&mut p, &mut seeds, &v_new, "value_forward", tamper_delta("value_forward"));
-    k_au.extend(&k_new);
-    v_au.extend(&v_new);
-    k_rep.extend(&kr);
-    v_rep.extend(&vr);
-    p.net.set_stage("dec_scores");
-    let mut check1 = ProdCheck::new(&mut p, "attn/scores");
-    let qr = replicate(&mut p, &mut seeds, &q, "query_forward", tamper_delta("query_forward"));
-    let zl = local_product(&mut p, &mut seeds, &qr, &k_rep, Layout::Transposed, g, d, rows, "score_local", tamper_delta("score_local"), 0);
-    let z = p.auth3(&zl);
-    check1.items.push(Item { x: &q, y: &k_au, layout: Layout::Transposed, z: z.clone(), m: g, k: d, n: rows });
-    p.net.set_stage("dec_check_scores");
-    let checked1 = check1.verify(&mut p);
-    p.net.set_stage("dec_exp");
-    // x = z / 16 - c at 2^(ZF + 4): z is at 2^ZF as 16 s, i.e. s at 2^(ZF + 4)
-    let x = if sh.rowmax {
-        // the row maximum by a tree of verified ReLU splines: max(a, b) = b + relu(a - b), the ReLU read at Q46 and
-        // lifted to the scores' 2^(ZF + 4) by the public factor 4 (no truncation)
-        p.net.set_stage("dec_rowmax");
-        let relu = [sh.relu_table()];
-        let rspec = SplineSpec { tables: &relu, tab_of: None, in_frac: ZF + 4, val_bits: sh.relu_val_bits() };
-        let lift = 1u64 << (ZF + 4 - 46);
-        let mut cur: Vec<Au> = (0..g).map(|h| z.range(h * rows..(h + 1) * rows)).collect();
-        let mut n = rows;
-        while n > 1 {
-            let half = n / 2;
-            let (mut a, mut b) = (Au { v: Vec::new(), m: Vec::new() }, Au { v: Vec::new(), m: Vec::new() });
-            for r in &cur {
-                a.extend(&r.gather(&(0..half).map(|i| 2 * i).collect::<Vec<_>>()));
-                b.extend(&r.gather(&(0..half).map(|i| 2 * i + 1).collect::<Vec<_>>()));
-            }
-            let dif = Au { v: rep::vsub(&a.v, &b.v), m: rep::vsub(&a.m, &b.m) };
-            let rl = p.spline_v(&rspec, &dif);
-            let rl = rl.lin(|v| v.iter().map(|&e| fp61_mul(e, lift)).collect());
-            let mx = Au { v: rep::vadd(&b.v, &rl.v), m: rep::vadd(&b.m, &rl.m) };
-            cur = cur
-                .iter()
-                .enumerate()
-                .map(|(h, r)| {
-                    let mut next = mx.range(h * half..(h + 1) * half);
-                    if n % 2 == 1 {
-                        next.extend(&r.range(n - 1..n));
-                    }
-                    next
-                })
-                .collect();
-            n = n.div_ceil(2);
-        }
-        // c_row = m + margin >= the row's maximum; x = z - c_row (z is 16 s at 2^ZF, i.e. s at 2^(ZF + 4))
-        let margin = fp_from_i128((sh.row_margin() * 2f64.powi((ZF + 4) as i32)).ceil() as i128);
-        let mut cz = Au { v: Vec::new(), m: Vec::new() };
-        for c in &cur {
-            let c = p.add_const(c, margin);
-            for _ in 0..rows {
-                cz.extend(&c);
-            }
-        }
-        p.net.set_stage("dec_exp");
-        Au { v: rep::vsub(&z.v, &cz.v), m: rep::vsub(&z.m, &cz.m) }
-    } else {
-        let c_fx = fp_from_i128(-((sh.shift * 2f64.powi((ZF + 4) as i32)).round() as i128));
-        p.add_const(&z, c_fx)
-    };
-    let table = [sh.exp_table()];
-    let spec = SplineSpec { tables: &table, tab_of: None, in_frac: ZF + 4, val_bits: sh.score_val_bits() };
-    let w = p.spline_to_v(&spec, &x, OF, 2); // [0, 1] (+ table error), at 2^OF
-    p.net.set_stage("dec_norm");
-    let sums = w.lin(|v| v.chunks_exact(rows).map(|c| c.iter().fold(0, |s, &e| fp61_add(s, e))).collect());
-    let lw = sh.lw();
-    let rs = ops::Rsqrt::new(OF + lw, lw + sh.sum_min_log2);
-    let y = rs.eval(&mut p, &sums); // rsqrt(S / W) at 2^fy
-    let inv = p.square(&y); // W / S at 2^(2 fy)
-    // 1 / S <= 2^m at 2^INV_F
-    let inv = p.trunc_v(&inv, 2 * rs.fy + lw + sh.sum_min_log2 + 1, 2 * rs.fy - INV_F + lw, true, None);
-    p.net.set_stage("dec_values");
-    let mut check2 = ProdCheck::new(&mut p, "attn/values");
-    let wrep = replicate(&mut p, &mut seeds, &w, "weight_forward", tamper_delta("weight_forward"));
-    let ol = local_product(&mut p, &mut seeds, &wrep, &v_rep, Layout::Rows, g, rows, d, "value_local", tamper_delta("value_local"), 0);
-    let o1 = p.auth3(&ol); // sum_t w_t v_t at 2^(OF + FQ)
-    check2.items.push(Item { x: &w, y: &v_au, layout: Layout::Rows, z: o1.clone(), m: g, k: rows, n: d });
-    p.net.set_stage("dec_check_values");
-    let checked2 = check2.verify(&mut p);
-    p.net.set_stage("dec_output");
-    if late_bit {
-        p.tamper = Some("bit_dealer".into());
-    }
-    // o' / S: o' at 2^(OF + FQ) -> 2^20 first (|o'| <= S max|v| <= rows 2^VMAX), then times 1 / S at 2^INV_F
-    let o20 = p.trunc_v(&o1, OF + FQ + (rows as f64).log2().ceil() as u32 + VMAX_LOG2 + 1, OF + FQ - 20, true, None);
-    let pr = p.mul_rows(&o20, &inv, d); // |o| <= max|v| at 2^(20 + INV_F)
-    let o = p.trunc_v(&pr, 20 + INV_F + VMAX_LOG2 + 2, 20 + INV_F - OUT_F, true, None);
-    // The output gates' bit checks and the product's sacrifice are compared only at a flush: flush before opening.
+    let mut cache = KvCache { k_au, v_au, k_rep, v_rep };
+    let o = decode(&mut p, &mut seeds, &sh, &mut cache, &tok.range(0..g * d), &tok.range(g * d..g * d + d), &tok.range(g * d + d..g * d + 2 * d), late_bit);
     p.net.set_stage("dec_output_check");
     if final_flush {
         p.flush();
@@ -506,7 +200,6 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     p.send_output_macs(&o);
     let online_ms = t_on.elapsed().as_secs_f64() * 1e3;
     p.net.set_stage("done");
-    let _ = (checked1, checked2);
     send_stats(&mut p, id, threads, online_ms, prefill_ms, "dec_")
 }
 
@@ -535,9 +228,6 @@ fn send_stats(p: &mut Party, id: usize, threads: usize, online_ms: f64, prefill_
     p.net.client.send(format!("STATS{json}").as_bytes()).map_err(|e| e.to_string())?;
     Ok(())
 }
-
-/// `|v| < 2^VMAX_LOG2` for every value the client shares (checked by the client).
-const VMAX_LOG2: u32 = 4;
 
 // ------------------------------------------------------------------------------------------------------
 // Client
@@ -927,7 +617,7 @@ fn gdn_bench(args: &[String]) -> Result<(), String> {
     let gate_bound: f64 = arg(args, "--gate-bound").map(|s| s.parse().unwrap()).unwrap_or(106.05);
     let shape = |c: usize, steps: usize| gdn::GdnShape { heads, dk, dv: dk, chunk: c, steps, a_coef: a_coef.clone(), gate_bound };
     // largest over the custodians of the sum over the stages named `prefix*`
-    let per = |r: &gdn::GdnRun, prefix: &str, key: &str| -> f64 {
+    let per = |r: &gdn_suite::GdnRun, prefix: &str, key: &str| -> f64 {
         r.custodians
             .iter()
             .map(|c| {
@@ -949,7 +639,7 @@ fn gdn_bench(args: &[String]) -> Result<(), String> {
     for &c in &chunks {
         let steps = c + c / 2;
         let sh = shape(c, steps);
-        let r = gdn::run(&sh, threads, None, None)?;
+        let r = gdn_suite::run(&sh, threads, None, None)?;
         let (tok_b, tok_r, tok_ms) = (per(&r, "gdn_tok", "online_sent"), per(&r, "gdn_tok", "rounds"), per(&r, "gdn_tok", "ms"));
         let (end_b, end_ms) = (per(&r, "gdn_end", "online_sent"), per(&r, "gdn_end", "ms"));
         let amort_b = (tok_b + end_b) / steps as f64;
@@ -968,11 +658,11 @@ fn gdn_bench(args: &[String]) -> Result<(), String> {
     if args.iter().any(|a| a == "--suite") {
         let c = chunks[0];
         let sd = shape(c, c + 1);
-        let fired = |r: &gdn::GdnRun| r.custodians.iter().any(|x| x.contains("\"tamper_fired\":true"));
-        for (class, who, what) in gdn::CLASSES {
-            let strong = gdn::run(&sd, threads, Some((class, who)), None);
+        let fired = |r: &gdn_suite::GdnRun| r.custodians.iter().any(|x| x.contains("\"tamper_fired\":true"));
+        for (class, who, what) in gdn_suite::CLASSES {
+            let strong = gdn_suite::run(&sd, threads, Some((class, who)), None);
             let strong_by_check = matches!(&strong, Err(e) if e.starts_with("CUSTODIAN_ABORT") && e.contains("MAC check with custodian") && e.contains("_check, flush"));
-            let weak = gdn::run(&sd, threads, Some((class, who)), Some("freivalds,range"));
+            let weak = gdn_suite::run(&sd, threads, Some((class, who)), Some("freivalds,range"));
             let (weak_ok, weak_fired, weak_err) = match &weak {
                 Ok(w) => (true, fired(w), w.err),
                 Err(e) => {
@@ -998,7 +688,7 @@ fn gdn_bench(args: &[String]) -> Result<(), String> {
     }
     if args.iter().any(|a| a == "--suite") {
         let c = chunks[0];
-        let (line, js, ok) = final_gate_class(threads, |who, weaken| gdn::run(&shape(c, c + 1), threads, Some(("final_bit_dealer", who)), weaken).map(|r| (r.custodians, r.err)));
+        let (line, js, ok) = final_gate_class(threads, |who, weaken| gdn_suite::run(&shape(c, c + 1), threads, Some(("final_bit_dealer", who)), weaken).map(|r| (r.custodians, r.err)));
         println!("{line}");
         suite.push(js);
         all_ok &= ok;
@@ -1032,7 +722,7 @@ fn bench_main(args: &[String]) -> Result<(), String> {
     let shift: f64 = shift_arg.map(|s| if s == "bound" { f64::NAN } else { s.parse().unwrap() }).unwrap_or(0.0);
     let m: u32 = arg(args, "--sum-min-log2").map(|s| s.parse().unwrap()).unwrap_or(3);
     let ts: Vec<usize> = arg(args, "--ts").unwrap_or_else(|| "64,256,1024".into()).split(',').map(|x| x.parse().unwrap()).collect();
-    let shape = |t: usize| Shape { t, g, d, rope, nq: 0, nk: 0, shift, sum_min_log2: m, rowmax };
+    let shape = |t: usize| Shape { t, g, d, rope, nq: 0, nk: 0, shift, sum_min_log2: m, rowmax, vmax_log2: VMAX_LOG2 };
     let per = |r: &Run, key: &str| -> Vec<f64> { r.custodians.iter().map(|c| json_num(c, key)).collect() };
     let mut rows = Vec::new();
     println!("{:>6} {:>10} {:>26} {:>9} {:>11} {:>11} {:>10} {:>9} {:>15}", "T", "online ms", "decode sent/custodian (B)", "rounds", "err maxfree", "err exact", "min sum", "max |s|", "B proved/tight");

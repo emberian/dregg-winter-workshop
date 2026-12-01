@@ -22,7 +22,3 @@ path = "src/bin/bench_dpf_dkg3.rs"
 [[bin]]
 name = "bench_matpcg"
 path = "src/bin/bench_matpcg.rs"
-
-[[bin]]
-name = "bench_wrapfree_lut"
-path = "src/bin/bench_wrapfree_lut.rs"
