@@ -128,7 +128,7 @@ impl C127CtCt<'_> {
         }
         let coeff_bound = max_col_l1(w, k, n_out) as f64 * x.coeff_bound;
         let lq = (self.ring.q_data() as f64).log2();
-        if coeff_bound.log2() >= lq - 1.0 {
+        if !(coeff_bound >= 0.0 && coeff_bound.log2() < lq - 1.0) {
             return Err(format!("output bound 2^{:.1} does not fit Q / 2 = 2^{:.1}", coeff_bound.log2(), lq - 1.0));
         }
         let gemm = |part: &Vec<Vec<u64>>| -> Vec<Vec<u64>> {
@@ -179,7 +179,7 @@ impl C127CtCt<'_> {
     pub fn tensor_plain_rank(&self, left: &RVecCt, wz: &[Vec<u64>], r: usize) -> RVecCt {
         let ring = self.ring;
         let (n, rl, kdim) = (ring.n, ring.rlen(), left.k);
-        assert!(r <= n && wz.iter().all(|v| v.len() == kdim * rl));
+        assert!(r <= n && wz.len() == L && wz.iter().all(|v| v.len() == kdim * rl));
         let (n2, rp) = (2 * n, r.next_multiple_of(4));
         let planes = par_map(L * DEG_W, |jl| {
             let (j, l) = (jl / DEG_W, jl % DEG_W);
@@ -270,11 +270,20 @@ mod tests {
     fn matmul_plain_decrypts_to_the_exact_integer_product() {
         let ring = C127Ring::new(16);
         let rl = ring.rlen();
-        let (t_tok, k, n_out) = (rl, 40, 9);
+        let (t_tok, n_out) = (rl, 9);
         let mut s = 0xC0EFu64;
-        let x: Vec<i8> = (0..t_tok * k).map(|_| rnd(&mut s, 127) as i8).collect();
-        let w: Vec<i8> = (0..k * n_out).map(|i| if i % n_out < 3 { rnd(&mut s, 1) as i8 } else { rnd(&mut s, 127) as i8 }).collect();
+        // Token 0 is all 127, token 1 all -127, column 3 all 127: outputs (0, 3) and (1, 3) are +-80 * 127^2 =
+        // +-1,290,320, past t_0 / 2 = 1,048,004, so the CRT across both plaintext primes is needed.
+        let k = 80;
+        let mut x: Vec<i8> = (0..t_tok * k).map(|_| rnd(&mut s, 127) as i8).collect();
+        x[..k].fill(127);
+        x[k..2 * k].fill(-127);
+        let mut w: Vec<i8> = (0..k * n_out).map(|i| if i % n_out < 3 { rnd(&mut s, 1) as i8 } else { rnd(&mut s, 127) as i8 }).collect();
+        for kk in 0..k {
+            w[kk * n_out + 3] = 127;
+        }
         let want = clear_matmul(&x, &w, t_tok, k, n_out);
+        assert!(want.iter().any(|&v| 2 * v.unsigned_abs() > T_PRIMES[0]), "some output must need both plaintext primes");
         let seeds = SeedSource::FixedForBenchmark(b"c127-coeff-gemm-test");
         let dec: Vec<Vec<i64>> = T_PRIMES
             .iter()
@@ -328,8 +337,13 @@ mod tests {
         let w = vec![127i8; k];
         x.coeff_bound = 2f64.powi(107) / (3.0 * 127.0) * 1.01;
         assert!(fhe.matmul_plain(&x, &w, 1).is_err());
-        x.coeff_bound = 2f64.powi(106) / (3.0 * 127.0) * 0.99;
+        x.coeff_bound = 2f64.powi(107) / (3.0 * 127.0) * 0.99;
         assert!(fhe.matmul_plain(&x, &w, 1).is_ok());
+        x.coeff_bound = f64::NAN;
+        assert!(fhe.matmul_plain(&x, &w, 1).is_err(), "a NaN bound");
+        x.coeff_bound = -1.0;
+        assert!(fhe.matmul_plain(&x, &w, 1).is_err(), "a negative bound");
+        x.coeff_bound = 2f64.powi(106) / (3.0 * 127.0) * 0.99;
         assert!(fhe.matmul_plain(&x, &w[..2], 1).is_err(), "a weight matrix of the wrong size");
     }
 }
