@@ -227,47 +227,36 @@ sum-check lemma; (d) the three phase theorems and their placement in the run (as
 (a prover that knows `G` before `rho` fakes a nonzero sum), no inverse check, no channel
 check, no `(1 - z0)(1 - z1)` factor (a blinded copy off the slice satisfies the gates).
 
-### Hiding mode: state and continuation (2026-11-30)
+### Hiding mode: completed (`Dsig.Piop.PiopZkSoundMain`)
 
 Done:
-- (a) `Dsig.Piop.ZkVerifier.verifyZk` (b97f70b), `PiopZkFs`, the Rust split
-  (`verify_zk_piop` / `verify_zk_unopened`). (b) the KAT harness; its data file is written on a
-  box (`DSIG_WRITE_PIOP_ZK_KAT=1 cargo test -p dsig-piop --test piop_zk_verifier_kat`) and
-  checked with `lake env lean Dsig/Piop/PiopZkKat.lean`.
-- (c) `Dsig.Piop.ZkSound.masked_sumcheck_sound` (a49ed1b).
-- (d, gate part) `zk_zerocheck_sound`, `zk_hbad_of_not_polyGateSat` (45a80c8): one table's
-  masked zerocheck, any prefix and first Libra slot, bound `(G - 1) + m + (1 + m d_zk)`,
-  `m = n + 2`. The extracted witness is `Chat` (blinded committed columns, `Sat d pub Chat`
-  reads its slice), `Gc` (Libra cells), `Psi` (inverse limbs); `ZkClaimsOk` is what the
-  openings must give.
+- (a) `Dsig.Piop.ZkVerifier.verifyZk` (including `EvalCheck` channel-table modelling:
+  `labelEvalCol`, `chanEvalTable`, `chanEvalTables`), `PiopZkFs`, and the Rust split
+  (`verify_zk_piop` / `verify_zk_unopened`).
+- (b) Differential KAT harness (`crates/dsig-piop/tests/piop_zk_verifier_kat.rs` +
+  `Dsig/Piop/PiopZkKat.lean`) covering LogUp, LinMem, grouped inverses (`K = 1, 2, 3, 4`),
+  two-phase (`phase2_parity`), and eval checks (`eval_product`).
+- (c) `Dsig.Piop.ZkSound.masked_sumcheck_sound`, `zk_zerocheck_sound`, and
+  `zk_hbad_of_not_polyGateSat` (`Dsig.Piop.PiopZkSound`).
+- (d) Full end-to-end hiding-mode PIOP soundness in `Dsig.Piop.PiopZkSoundMain`:
+  - `zk_inv_sound`: masked inverse-check soundness for arbitrary inverse group size `K`
+    (`D_j(x) · psi_j(x, 0, 0) = 1` on every row of the `z = 0` slice).
+  - `zk_channel_sound`: replicated-table (`repHat` / `mle_repHat` / `cubeSum_slice_rep`) channel
+    check soundness reducing to `Σ_b lambda^b · Σ_{rows of b} num / den = 0` via
+    `Dsig.Piop.ZkGroup.{grouped_dens_ne_zero, grouped_row_sum}`.
+  - `verifyZk_gate_sound`, `verifyZk_inv_sound`, `verifyZk_channel_sound`: placement in `verifyZk`.
+  - **`piop_zk_sound`** and **`piop_zk_extract`**: end-to-end soundness and extraction of
+    `verifyZk` against `Dsig.Ir.Sat` (for any validated descriptor with `d.evalChecks = []` and
+    `d.secondPhase = none`, any inverse grouping `K` with `dzkOf (3 + max K 1) + 1 ≤ p61`).
+  - **`piop_zk_sound_phase2`** and **`piop_zk_extract_phase2`**: two-phase hiding-mode soundness
+    and extraction against `SatAt` via channel simulation `ZChanSim`.
 
-Next, in order:
-1. Inverse check (`invZ`): terms `slice · eq(tau, ·) · Σ_k iota^k (den_k psi_k - 1)` with
-   `den_k = alpha - Σ_j beta^j tuple_j(C^)` (affine, `TermAffine`) and `psi_k` the combined
-   limb table `Σ_l limb_l Psi(term, l, ·)`; per-variable degree 4 (`raw_deg = 4`, `d_zk = 7`).
-   Conclusion off `(K - 1) + m + (1 + 7 m)`: `den_k(x) psi_k(x, 0, 0) = 1` on every row of the
-   slice (so no denominator vanishes and `psi_k = 1/den_k` there). Same shape as
-   `zk_zerocheck_sound` with `iota` for `gamma` and the constant term `-1`.
-2. Channel check (`channelZ`): one masked sum-check over `n_max + 2` variables. A table with
-   `n_t < n_max` reads `(x[..n_t], z)`; its factor tables over `n_max + 2` variables are
-   `T(lo + 2^n_t z)` replicated over the middle bits, whose extension at `r` is
-   `mle T (r[..n_t] ++ zeta)` (`mle_append` plus independence of the middle variables), and
-   the cube sum counts each row `2^(n_max - n_t)` times, cancelled by `invRep`. With the
-   inverse checks passed (`psi = 1/den` on the slice), `masked_sumcheck_sound` with `D = 3`
-   gives, off `1 + 3 (n_max + 2)`, `Σ_b lambda^b Σ_rows num/den = 0`; off `B - 1` values of
-   `lambda` every bus is balanced, which is `BalEvent` at `(alpha, beta)`, and `logup_count`
-   plus `PiopSoundSat`'s bus clauses apply.
-3. Placement (`PiopSoundRun`'s `Adv`/`mapM'_mid` for `mapZ`), the run predicate
-   `RunGoodZk u := verifyZk … (zInteractive P) … = .ok cls ∧ ZkClaimsOk … cls`, and
-   `piop_zk_sound : validateDescriptor d = .ok () → d.evalChecks = [] → ¬ Sat d pub Chat →
-   #{u | RunGoodZk} · |S| ≤ zkErr d · |S|^numChallengesZk d`.
-4. Teeth: (i) Libra values unbound (`MaskedGood` without the mask claims: the prover picks
-   `Σ g_i(r_i) = (reduced - F(r)) / rho` after `r`, so every run with `rho ≠ 0` passes);
-   (ii) `rho` drawn before `S_G` (`S_G := Σ_cube G + Σ_cube F / rho` makes the claim true and
-   the honest rounds pass); (iii) no inverse check (the channel check alone accepts `psi` with
-   `Σ num psi = 0` on an unbalanced bus, on `toyBus`); (iv) no slice factor.
-5. Eval checks: `verifyZk` refuses descriptors with `evalChecks` (`.unmodelled`); modelling the
-   extra channel groups (`eval_channel_weights`) is open, in both modes.
+Open:
+- Teeth for `verifyZk` (unbound Libra values, `rho` before `S_G`, missing inverse check, missing
+  slice factor).
+- Soundness theorem for `d.evalChecks ≠ []` against `SatEval` (both plain and hiding modes; the
+  verifier model in `verifyZk` and `PiopZkFs` already covers `evalChecks` and matches Rust via
+  `eval_product` in the KAT).
 
 ### PCS composition (statement only; not started)
 
