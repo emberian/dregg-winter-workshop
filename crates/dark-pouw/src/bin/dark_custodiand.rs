@@ -108,6 +108,8 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
         }
     }
     let mut p = Party::new(net, pair, urandom32());
+    p.trunc_dual = args.iter().any(|a| a == "--trunc-dual");
+    p.spline_dual = args.iter().any(|a| a == "--spline-dual");
     p.tamper = arg(args, "--tamper");
     if let Some(ws) = arg(args, "--weaken") {
         for w in ws.split(',') {
@@ -807,8 +809,13 @@ fn selftest_main(args: &[String]) -> Result<(), String> {
     ];
     // DNL_TAMPER_CLASSES=a,b runs only those classes (diagnosis)
     let only: Option<Vec<String>> = std::env::var("DNL_TAMPER_CLASSES").ok().map(|v| v.split(',').map(String::from).collect());
+    let has_spline = sel.iter().any(|op| matches!(op.as_str(), "silu" | "swiglu" | "geglu" | "soft_max" | "soft_max_tree"));
     let mut tamper_rows = Vec::new();
-    for (class, weaken) in classes.iter().copied().filter(|c| !honest_only && only.as_ref().map_or(true, |o| o.iter().any(|x| x == c.0))) {
+    for (class, weaken) in classes
+        .iter()
+        .copied()
+        .filter(|c| !honest_only && (has_spline || !c.0.starts_with("spline_")) && only.as_ref().map_or(true, |o| o.iter().any(|x| x == c.0)))
+    {
         // (accepted, deviation fired, rejected by a check): a rejection counts only if it came from a check, i.e. a
         // custodian's MAC stream comparison (every opening, zero test, sacrifice, dual-dealer and range check feeds it)
         // or the client's MAC / scale check; a crash or a start failure is neither acceptance nor a detection.
@@ -835,10 +842,20 @@ fn selftest_main(args: &[String]) -> Result<(), String> {
         };
         // The deviating role of a step rotates with the call counter; take the first custodian whose weakened run
         // shows the deviation fired.
+        let mut mode_flags: Vec<String> = Vec::new();
+        if class == "trunc_dealer" {
+            mode_flags.push("--trunc-dual".to_string());
+        }
+        if class == "spline_dealer" || class == "spline_open" {
+            mode_flags.push("--spline-dual".to_string());
+        }
         let (mut who, mut weak_ok, mut weak_fired, mut weak_dy) = (1usize, false, false, f64::NAN);
         for cand in [1usize, 2, 0] {
             who = cand;
-            let weak = vec![(cand, vec!["--tamper".to_string(), class.to_string()]), (usize::MAX, vec!["--weaken".to_string(), weaken.to_string()])];
+            let mut weak = vec![(cand, vec!["--tamper".to_string(), class.to_string()]), (usize::MAX, vec!["--weaken".to_string(), weaken.to_string()])];
+            if !mode_flags.is_empty() {
+                weak.push((usize::MAX, mode_flags.clone()));
+            }
             (weak_ok, weak_fired, _, weak_dy) = run(weak);
             if std::env::var("DNL_VERBOSE").is_ok() {
                 eprintln!("  {class}: custodian {cand} weakened (-{weaken}): accepted {weak_ok}, fired {weak_fired}, error / budget {weak_dy:.3e}");
@@ -847,7 +864,11 @@ fn selftest_main(args: &[String]) -> Result<(), String> {
                 break;
             }
         }
-        let (real_ok, _, real_by_check, _) = run(vec![(who, vec!["--tamper".to_string(), class.to_string()])]);
+        let mut real_cfg = vec![(who, vec!["--tamper".to_string(), class.to_string()])];
+        if !mode_flags.is_empty() {
+            real_cfg.push((usize::MAX, mode_flags));
+        }
+        let (real_ok, _, real_by_check, _) = run(real_cfg);
         let detected = !real_ok && real_by_check && weak_ok && weak_fired;
         println!("selftest: tamper {class:>14} (custodian {who}): real {} / weakened (-{weaken}) {} (error / budget {weak_dy:.2e}) {}", if real_ok { "ACCEPTS" } else if real_by_check { "rejects" } else { "fails (not a check)" }, if weak_ok && weak_fired { "accepts" } else { "rejects" }, if detected { "detected" } else { "FAIL" });
         ok &= detected;

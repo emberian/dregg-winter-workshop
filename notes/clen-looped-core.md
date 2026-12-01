@@ -180,8 +180,11 @@ The parameter counts include the 65k of embedding and head.
 
 **How it differs from the proposal.**
 
-- The proposal distils a 3.4B looped MoE (Inkling 2 Mini, whose availability we have not checked) on 1B tokens
-  of trajectories and scores SWE-bench. Here the models are trained from scratch at 0.2-1M parameters on 12M
+- The proposal distils a looped MoE on 1B tokens of trajectories and scores SWE-bench. The teacher it names
+  exists with open weights (model cards read 2026-11-30):
+  - Inkling 2 Mini: 26.4B total and 3.4B active parameters, 24 layers whose middle 12 run three times with
+    shared weights, 8 of 128 experts per token, hybrid local and global attention;
+  - `thinkingmachines/TML-d24-varloop-research`: the same shape, trained with one to five passes. Here the models are trained from scratch at 0.2-1M parameters on 12M
   bytes, and scored by bits per byte.
 - This study can say whether, at this scale, the looped FHE-shaped core keeps up with its unlooped twin, and
   whether the router and the injection pay. It cannot say whether distillation from a strong looped teacher

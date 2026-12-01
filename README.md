@@ -31,9 +31,10 @@ Lean statement in `lean/Hfhss/` or `lean-real/`.
   data-dependent abort of the earlier two-dealer construction (Rust test
   `selective_failure_tooth`; Lean `bit_check_residual`, `bit_check_bit_independent` in
   `lean/Hfhss/BitTruncation.lean`). Still open: `--dealer-free` splines use the old dual check
-  and keep that leak, and Mode B can leak about one bit through a data-dependent abort
+  and keep that leak; Mode B can leak about one bit through a data-dependent abort; and on a
+  value in a range check's slack zone a corrupt dealer can still move the threshold
   ([`notes/bonsai27b-3proc-malicious.md`](notes/bonsai27b-3proc-malicious.md)). `[Measured]` on
-  bb2 (EPYC-Milan), 48 tokens, 8 threads per custodian: 44.8 s wall with the rotating dealer;
+  a 32-core EPYC-Milan host, 48 tokens, 8 threads per custodian: 44.8 s wall with the rotating dealer;
   with `--dealer-free`, 41.4 s online and 312 s including offline correlation generation
   (`bonsai27b_3proc_bb2_dealer_native.json`, `bonsai27b_3proc_bb2_dealer_free_native.json`;
   the files record no commit). Other modes:
@@ -54,10 +55,14 @@ Lean statement in `lean/Hfhss/` or `lean-real/`.
 - **Attention and Gated-DeltaNet decode on three custodians** (`dark_attention_3proc`). Attention
   over a replicated KV cache, with each row's maximum taken by verified ReLU splines, and chunked
   Gated-DeltaNet decode whose traffic does not grow with context. Malicious security with abort.
-  `[Measured]` on a heavily loaded bb2: attention at 8,192 cached keys in 37 s, at most 306 MB per
-  custodian; Gated-DeltaNet at Qwen3.5's shape about 30 MB per token per layer at chunk size 64
-  (`dark_attention_3proc_bb2.json`, `dark_gdn_3proc_bb2.json`). Lean proves the score and gate
-  input bounds and that the chunked formulas equal the recurrence.
+  `[Measured]` on a heavily loaded 32-core EPYC-Milan host: attention at 8,192 cached keys in 37 s, with at most 306 MB
+  of online sends per custodian; Gated-DeltaNet at Qwen3.5's shape, 29.6 MB of online sends per
+  token per layer averaged over a 96-token run with one chunk closure at chunk size 64 (a chunk
+  end alone is 0.8 GB) (`dark_attention_3proc_bb2.json`, `dark_gdn_3proc_bb2.json`). Lean proves
+  the exp and gate table-input bounds given norm and RoPE-coefficient bounds it does not prove
+  (`score_in_table`, `projection_in_table`), and that the chunked formulas equal the recurrence
+  in exact ring arithmetic (`state_unrolled`, `u_unrolled`); fixed-point rounding is outside
+  both.
   [`notes/dark-attention.md`](notes/dark-attention.md).
 - **C127 `ct x ct` and private LoRA.** Gentry–Lee style encrypted matrix products over the
   Gaussian-period subring `C_127^(7)`, with hybrid key switching and a Galois trace. They carry a
@@ -157,7 +162,7 @@ state per head), commit only the boundary matrices $(S_0, S_T)$ and the per-step
 $(k_t, u_t, q_t, y_t)$. A backward $O(T d)$ adjoint scan $A_{t-1} = \alpha_t A_t + M_t$ reduces all
 $T$ readout and transition checks $\sum_{t=1}^T \langle S_t, M_t \rangle$ to
 $\langle S_0, A_0 \rangle + \sum_{t=1}^T \beta_t (k_t^\top A_{t-1}) u_t$. No intermediate
-$d\times d$ matrix enters the witness: `128×` fewer state scalars at $d = 128$ `[Modeled]`.
+$d\times d$ matrix enters the witness; the witness is $2d^2 + 4Td$ scalars instead of $T$ matrices of $d^2$ `[Modeled]`.
 
 ---
 
@@ -167,12 +172,12 @@ We read published constructions as specifications to test. Each row is checked i
 
 | Construction | What fails | What `hfhss` does instead | Backing |
 |---|---|---|---|
-| 3-custodian local rounding (`BKS` / `2026/485` lift) | Falsifier R1: 3-party local rounding fails on about `1/4` of coefficients however large $\Delta/B$ is, from the uniform mod-$q$ wrap of shares; a whole ring of $n = 8192$ fails with probability $1 - 2^{-3400}$. | A divisible modulus `q = Δ · t` with one-round carry extraction (`2026/1058`): the carry is in `{0, 1, 2}` and the result is exact. | `[Simulated]` `spikes/matrix_hss_rounding_proto.py` (rate in `[0.22, 0.28]`); `[Mechanized]` `damgard_divisible_modulus_carry_rounding` (carry `≤ 2`, exact quotient mod `t`) |
-| Static-`evk` distributed rounding (`2026/485`) | Falsifier R2: a corrupt custodian knows its share remainder, and even zero-error steps near $\pm\Delta/2$ reveal half-spaces on the `evk` noise (`661` passive steps recover the noise, `88` active queries the key). Four apparent errata in `2026/485`. | Exact carry extraction removes the conditioning on the remainder. | `[Mechanized]` `zero_error_halfspace_leakage` (the zero-error condition), `okdm_2026_485_sign_erratum` (one erratum); step and query counts `[Simulated]`; the other errata are in the note |
+| 3-custodian local rounding (`BKS` / `2026/485` lift) | Falsifier R1: 3-party local rounding fails on about `1/4` of coefficients however large $\Delta/B$ is, from the uniform mod-$q$ wrap of shares; a whole ring of $n = 8192$ fails with probability $1 - 2^{-3400}$. | A divisible modulus `q = Δ · t` with one-round carry extraction (`2026/1058`): when each share is below `Δ · t`, the carry is at most 2 and the opened value is $\lfloor x/\Delta \rfloor$ mod `t`. | `[Simulated]` `spikes/matrix_hss_rounding_proto.py` (rate in `[0.22, 0.28]`); `[Mechanized]` `damgard_divisible_modulus_carry_rounding` (carry `≤ 2`, exact quotient mod `t`) |
+| Static-`evk` distributed rounding (`2026/485`) | Falsifier R2: a corrupt custodian knows its share remainder, and even zero-error steps near $\pm\Delta/2$ reveal half-spaces on the `evk` noise (toy simulation: `661` observations recover one bounded noise scalar at $\Delta = 256$; `88` chosen queries recover a constructed 16-dimensional ternary secret, assuming outputs are seen without a MAC or proof check first). Four apparent errata in `2026/485`. | Exact carry extraction removes the conditioning on the remainder. | `[Mechanized]` `zero_error_halfspace_leakage` (the zero-error condition), `okdm_2026_485_sign_erratum` (one erratum); step and query counts `[Simulated]`; the other errata are in the note |
 | Galois-ring foldable PCS (`2025/1767`) with $\mathbb{Z}_{2^{64}}$ subrings | Def. 10 sets $T'_i = -T_i$, so $T_i - T'_i = 2T_i$ is not invertible mod $2^{64}$. Wrapping `u64` breaks BFV `ct×ct` rescaling (`a = 2^33`, `b = 2^32`). After a Teichmüller repair and `2^4`-ary WHIR, the model prices the Galois ring at `64.6×` more prover `u64` multiplications (`193.7×` on the `u128` row) and `16.4×–32.4×` larger proofs than our `p61 + B61Ext5`, at $n = 2^{20}$ `[Modeled]`. | Twist $T'_i = \zeta T_i$; `p61 + B61Ext5` for `vFHE`; $\mathbb{Z}_{2^{64}}$ kept for LWR `ct×pt` and VOLE-ZK. | `[Mechanized]` `wu2025_char2_bug_and_teichmuller_fix` (non-invertibility mod $2^{64}$ and one degree-2 unit), `hole_b_u64_wrap_counterexample`; ratios `[Modeled]` `price_gr_subring_vs_p61(20)` in `spikes/subring_and_epoch_vfhe_pricing.py` |
-| Symphony (`2025/1905`) approximate range proof on BFV rescaling | Hole B: the extracted norm bound exceeds $2^w$ enough that a prover forges $y' = y - 1$ by absorbing $+Q$ into slack digits. | An epoch-wide `D1b` LogUp with exact digits (designed, not built). | `[Mechanized]` `symphony_approx_slack_forgery` (the forgery, for $B' \ge 2 \cdot 2^w$); the LogUp's parameters are in the note |
+| Symphony (`2025/1905`) approximate range proof on BFV rescaling | Hole B: the extracted norm bound exceeds $2^w$ enough that a prover forges $y' = y - 1$ by absorbing $+Q$ into slack digits. | An epoch-wide `D1b` LogUp with exact digits (designed, not built). | `[Mechanized]` `symphony_approx_slack_forgery` (a three-digit witness that keeps the rescale identity, for $w$-bit digits, $Q < 2^{3w}$ and $B' \ge 2 \cdot 2^w$; not an acceptance proof against a verifier); the LogUp's parameters are in the note |
 | Power-of-two $\Phi_{2^k}(W)$ in Gentry–Lee matrix FHE | $\gcd(4n, 2^k) \ne 1$ factors $W^{2^{k-1}} + 1$ publicly, splitting the RLWE instance into smaller independent ones (`<15`-bit each at the note's parameters). | Odd conductors: $p = 17$, $51$, or the $p = 127$ Gaussian-period subring. | `[Mechanized]` `gl8_pow2_cyclotomic_four_public_roots`, `gl_pow2_phi_rlwe_projection` (the projection in the toy ring `R_8`); bit sizes in `notes/tpu-mxu-matrix-fhe-datapath.md` |
-| Ultraflat Littlewood polynomials (`F076`) as NTRU secrets | If $f f(X^{-1}) = N + \delta$ with small $\delta$ (which ultraflatness gives), $N h h(X^{-1})$ is congruent to $g g(X^{-1})$ up to $\delta$ terms, a Gentry–Szydlo leak. | Use them only as public blinding multipliers. | `[Mechanized]` `f076_ultraflat_ntru_autocorrelation_leak` (the congruence, given $f f(X^{-1}) = N + \delta$); `spikes/ozaki_subring_matrix_boot_spike.py` (Suite 4) |
+| Ultraflat Littlewood polynomials (`F076`) as NTRU secrets | If $f f(X^{-1}) = N + \delta$, then $N h h(X^{-1}) \equiv g g(X^{-1}) - \delta h h(X^{-1})$; for an exactly flat $f$ ($\delta = 0$) this discloses $g g(X^{-1})$, a Gentry–Szydlo leak. For $\delta \ne 0$ only a toy experiment with low-defect $f$ and $g$ recovers it. | Use them only as public blinding multipliers. | `[Mechanized]` `f076_ultraflat_ntru_autocorrelation_leak` (the congruence, given $f f(X^{-1}) = N + \delta$); `spikes/ozaki_subring_matrix_boot_spike.py` (Suite 4) |
 
 ---
 
@@ -193,8 +198,8 @@ We read published constructions as specifications to test. Each row is checked i
   `validation/results/`, the archived measurements every `[Measured]` tag points at.
 - `lean/`: Lean 4 (`leanprover/lean4:v4.36.0`) proofs of the algebra, rounding, Dark-PoUW arithmetic,
   authenticated shares, verified gates, active FHE, concrete lattice security and the cryptanalytic
-  falsifiers, plus the RTL reducer: about 1,760 theorems and 201 `#guard_msgs` axiom-footprint pins in
-  `AuditAxioms.lean`.
+  falsifiers, plus the RTL reducer: about 1,750 theorems and over 200 `#guard_msgs` axiom-footprint pins
+  in `AuditAxioms.lean`.
 - `lean-real/`: statements over the reals that need Mathlib (`HfhssReal`), built on `lean/`.
 - `spikes/`: Python analytical models and falsifier suites (`python3 spikes/<script>.py`), and one
   Rust package (`spikes/fhe_native/xorand_ddlgn`). Their figures are

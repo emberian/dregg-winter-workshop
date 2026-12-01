@@ -212,6 +212,48 @@ impl ModeBActive {
         (mine, held)
     }
 
+    /// Two-plane (`Zm`) version of [`Self::message_components`]: checks `sum X_ij - X in {0, Q5, 2 Q5, 3 Q5}` in both
+    /// planes via [`Party::poly_check2`] before any body share exists.
+    pub fn message_components_zm(&self, p: &mut Party, ctx: &BatchCtx, x: &super::rnsgates::Au2, xq: &[u64]) -> (Vec<u64>, Vec<u64>) {
+        use super::rnsgates::Au2;
+        use dark_nonlin::rns_trunc::m61_sub;
+        let (me, len) = (self.me, xq.len());
+        assert_eq!(x.len(), len);
+        let out_pad = cf::pair_pad(&p.pair_seed(next(me)), ctx, &[b'x', me as u8], len);
+        let in_pad = cf::pair_pad(&p.pair_seed(prev(me)), ctx, &[b'x', prev(me) as u8], len);
+        let mut mine: Vec<u64> = (0..len).map(|i| zq::sub(zq::add(xq[i], out_pad[i]), in_pad[i])).collect();
+        if p.fire("modeb_msg") {
+            mine[0] = zq::add(mine[0], 1);
+        }
+        let held = dec_w(&p.net.exchange(vec![(next(me), enc_w(&mine, 5))], &[prev(me)], Traffic::Online).pop().unwrap(), 5);
+        assert_eq!(held.len(), len);
+        if held.iter().any(|&v| v >= Q5) {
+            p.reject("mode-b message component", Reject::Range);
+        }
+        let mut sum = Au2::zeros(len);
+        let zeros = vec![0i128; len];
+        let mine_i: Vec<i128> = mine.iter().map(|&v| v as i128).collect();
+        let held_i: Vec<i128> = held.iter().map(|&v| v as i128).collect();
+        for i in 0..3 {
+            let vals = if i == me { &mine_i } else if next(i) == me { &held_i } else { &zeros };
+            sum = sum.add(&p.pair_value(i, next(i), vals));
+        }
+        if p.checks.msg {
+            let d = Au2 {
+                p: Au { v: vsub(&sum.p.v, &x.p.v), m: vsub(&sum.p.m, &x.p.m) },
+                q: Au {
+                    v: sum.q.v.iter().zip(&x.q.v).map(|(&a, &b)| m61_sub(a, b)).collect(),
+                    m: sum.q.m.iter().zip(&x.q.m).map(|(&a, &b)| m61_sub(a, b)).collect(),
+                },
+            };
+            let q = Q5 as i64;
+            let dealer = (p.call % 3) as usize;
+            p.poly_check2(&d, &[0, q, 2 * q, 3 * q], dealer, "msg_tuple", true);
+            p.flush();
+        }
+        (mine, held)
+    }
+
     /// Step 3: body share under this custodian's key, broadcast to the peers and the miner, the peers' body shares
     /// fingerprint-checked, the ciphertext assembled from checked shares, and the miner's product settled.
     #[allow(clippy::too_many_arguments)]
@@ -356,6 +398,118 @@ impl ModeBActive {
         // the MAC streams now rather than at the next stage boundary.
         p.flush();
         Au { v: (0..len).map(|i| fp61_sub(z.v[i], fp61_mul(Q5, wrap.v[i]))).collect(), m: (0..len).map(|i| fp61_sub(z.m[i], fp61_mul(Q5, wrap.m[i]))).collect() }
+    }
+
+    /// Two-plane (`Zm`) version of [`Self::decrypt_phase`]: authenticates the pair-known `Q5` masks in both planes
+    /// and decodes the wrap quotient `w in {0, 1, 2}` via a 64-bucket `F = 0` [`Party::spline_rns`] step table
+    /// (`Q5 / 2^36 = 11.23`, `H5 / 2^36 = 5.61`, leaving >= 3-bucket margins between `w = 0, 1, 2`).
+    pub fn decrypt_phase_zm(&self, p: &mut Party, ctx: &BatchCtx, a: &[u64], prod: &MinerProduct, jr: &JointRoundParams) -> super::rnsgates::Au2 {
+        use super::rnsgates::Au2;
+        use super::rnsspline::PointCheck;
+        use dark_nonlin::rns_trunc::{m61_mul, m61_sub};
+        use dark_nonlin::vec_spline3pc::VecSplineTable;
+        let (me, n) = (self.me, self.n);
+        let t = ctx.t;
+        let dctx = DecCtx { batch: *ctx, ct_digest: signed_operand_digest(&prod.b_c, t, self.k, H5), w_digest: self.w_digest };
+        let y5: &[i64] = match &prod.settled {
+            Some(s) => {
+                let st = s.statement();
+                if st.a_digest != dctx.ct_digest || st.w_digest != dctx.w_digest || st.m != t || st.n != n {
+                    p.reject("mode-b settlement statement", Reject::Settlement);
+                }
+                s.value()
+            }
+            None => {
+                assert!(!p.checks.settle);
+                &prod.y5
+            }
+        };
+        let rho = |p: &Party, owner: usize, with: usize| cf::mask_component(&p.pair_seed(if owner == me { with } else { owner }), &dctx, owner, n);
+        let (r_nx, r_pv) = (rho(p, me, next(me)), rho(p, me, prev(me)));
+        let mut own = cf::partial_dec(me, &dctx, a, &self.hint, n, [&r_nx, &r_pv]);
+        if p.fire("modeb_dec") {
+            own.d[0] = (own.d[0] + 16 * jr.delta()) % Q5;
+        }
+        if let Some(class) = p.tamper.clone().filter(|c| c.starts_with("modeb_dec_eighths:")) {
+            let k: u64 = class["modeb_dec_eighths:".len()..].parse().expect("modeb_dec_eighths:<k>");
+            if p.fire(&class) {
+                own.d[0] = (own.d[0] + k * jr.delta() / 8) % Q5;
+            }
+        }
+        let od = enc_w(&own.d, 5);
+        let r = p.net.exchange(vec![(next(me), od.clone()), (prev(me), od)], &[next(me), prev(me)], Traffic::Online);
+        let partials: Vec<PartialDec> = [next(me), prev(me)].iter().zip(r).map(|(&o, b)| PartialDec { owner: o, ctx: dctx, d: dec_w(&b, 5) }).collect();
+        let halves: Vec<Vec<u64>> = partials
+            .iter()
+            .map(|m| {
+                let (fp, key) = self.fp(m.owner);
+                cf::dec_half(fp, key, a, t, &rho(p, m.owner, m.owner))
+            })
+            .collect();
+        let other = |o: usize| 3 - o - me;
+        let r = p.net.exchange(partials.iter().zip(&halves).map(|(m, h)| (other(m.owner), enc_w(h, 5))).collect(), &[other(partials[0].owner), other(partials[1].owner)], Traffic::Online);
+        let pol = policy(p);
+        let mut checked: Vec<Checked<PartialDec>> = Vec::new();
+        for ((m, mine), peer) in partials.into_iter().zip(&halves).zip(r) {
+            let (fp, key) = self.fp(m.owner);
+            match cf::verify_partial(&pol, &dctx, &dctx, m, fp, key, mine, &dec_w(&peer, 5)) {
+                Ok(c) => checked.push(c),
+                Err(e) => p.reject("mode-b partial decryption", e),
+            }
+        }
+        strict_or_weakened(&pol, &checked.iter().collect::<Vec<_>>()).unwrap_or_else(|e| p.reject("mode-b partial decryption", e));
+        let off = jr.offset() % Q5;
+        let v_pub: Vec<u64> = (0..t * n)
+            .map(|i| {
+                let s = checked.iter().fold(own.d[i], |acc, c| zq::add(acc, c.value().d[i]));
+                zq::add(zq::add(zq::from_i64(y5[i]), off), s)
+            })
+            .collect();
+        let m_with = |p: &Party, c: usize| -> Vec<u64> {
+            let (lo, hi) = if next(me) == c { (me, c) } else { (c, me) };
+            zq::add_vec(&rho(p, lo, hi), &rho(p, hi, lo))
+        };
+        let len = t * n;
+        let zeros = vec![0i128; len];
+        let r1: Vec<i128> = if me == 0 || me == 1 { zq::sub_vec(&v_pub, &m_with(p, 1 - me)).into_iter().map(|v| v as i128).collect() } else { zeros.clone() };
+        let m12: Vec<i128> = if me == 1 || me == 2 { m_with(p, 3 - me).into_iter().map(|v| v as i128).collect() } else { zeros.clone() };
+        let m20: Vec<i128> = if me == 2 || me == 0 { m_with(p, 2 - me).into_iter().map(|v| v as i128).collect() } else { zeros };
+        let a1 = p.pair_value(0, 1, &r1);
+        let a2 = p.pair_value(1, 2, &m12);
+        let a3 = p.pair_value(2, 0, &m20);
+        let z = Au2 {
+            p: Au {
+                v: (0..len).map(|i| fp61_sub(fp61_sub(a1.p.v[i], a2.p.v[i]), a3.p.v[i])).collect(),
+                m: (0..len).map(|i| fp61_sub(fp61_sub(a1.p.m[i], a2.p.m[i]), a3.p.m[i])).collect(),
+            },
+            q: Au {
+                v: (0..len).map(|i| m61_sub(m61_sub(a1.q.v[i], a2.q.v[i]), a3.q.v[i])).collect(),
+                m: (0..len).map(|i| m61_sub(m61_sub(a1.q.m[i], a2.q.m[i]), a3.q.m[i])).collect(),
+            },
+        };
+        let z = p.add_const2(&z, 2 * Q5 as i128);
+        let wrap_tab = [VecSplineTable {
+            k_bits: 6,
+            frac_bits: 0,
+            degree: 0,
+            out_bits: 0,
+            x_min: -2.0,
+            width: 64.0,
+            c: vec![(0..64).map(|b| if b < 11 { 0 } else if b < 22 { 1 } else { 2 }).collect()],
+        }];
+        let wrap_spec = SplineSpec { tables: &wrap_tab, tab_of: None, in_frac: 36, val_bits: 42 };
+        let wrap = p.spline_rns(&wrap_spec, &z, PointCheck::Hint);
+        p.flush();
+        Au2 {
+            p: Au {
+                v: (0..len).map(|i| fp61_sub(z.p.v[i], fp61_mul(Q5, wrap.p.v[i]))).collect(),
+                m: (0..len).map(|i| fp61_sub(z.p.m[i], fp61_mul(Q5, wrap.p.m[i]))).collect(),
+            },
+            q: Au {
+                v: (0..len).map(|i| m61_sub(z.q.v[i], m61_mul(Q5, wrap.q.v[i]))).collect(),
+                m: (0..len).map(|i| m61_sub(z.q.m[i], m61_mul(Q5, wrap.q.m[i]))).collect(),
+            },
+        }
     }
 }
 

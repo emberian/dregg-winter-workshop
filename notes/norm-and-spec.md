@@ -74,7 +74,7 @@ conv and spline windows) at `2^(FI + 41)`, so `FI + 48 <= 60` caps the deferred 
 
 ## 4. The rsqrt's rounds
 
-`rs_qk` and `rs_g` run 16 Newton steps (437 and 466 rounds of 1,608 in the bb2 run) because the spline seed is accurate
+`rs_qk` and `rs_g` run 16 Newton steps (437 and 466 rounds of 1,608 in the 32-core EPYC run) because the spline seed is accurate
 only on the top `1/64` of the input range, and below it Newton climbs from below at 1.5x per step. A better seed over
 the whole range needs the input's binary exponent, and uniform-bucket splines cannot supply it:
 - a ReLU clamp (`min(w, c)`) evaluated by a spline truncates its input to the table's tick, which for a table over
@@ -92,8 +92,34 @@ and one Newton step: about 80 to 100 rounds in place of about 440, per site. **N
 
 (pending the box runs)
 
-## 6. Accelerator costing
+## 6. Accelerator costing (public spec-sheet figures, dense, no sparsity; approximate)
 
-(pending)
+**The verification GEMMs.** One Gemma 3 12B pass reads every weight once and does `2 B` operations per weight byte
+(int8 weights, `B` draft nodes). A pass is memory-bound, so `B` nodes cost what one does, up to the ridge point
+`B* = (int8 ops/s) / (2 x HBM bytes/s)`:
+
+| Accelerator | int8 (or FP8) dense ops/s | HBM | ridge `B*` | weight read per pass (11.8 GB int8) |
+|---|---:|---:|---:|---:|
+| NVIDIA B200 | ~4.5e15 (int8 and FP8) | 8 TB/s | ~280 | ~1.5 ms |
+| NVIDIA GB300 (Blackwell Ultra) | FP8 ~5e15; int8 is cut back on this part, so cost the masked GEMM as FP8 | 8 TB/s | ~300 (FP8) | ~1.5 ms |
+| AMD MI300X | ~2.6e15 | 5.3 TB/s | ~245 | ~2.2 ms |
+| AMD MI355X | ~5e15 (FP8) | 8 TB/s | ~310 | ~1.5 ms |
+| Google TPU v6e | ~1.8e15 (int8) | 1.6 TB/s | ~570 | ~7.4 ms |
+| Google TPU v7 (Ironwood) | ~4.6e15 (FP8) | 7.4 TB/s | ~310 | ~1.6 ms |
+| CPU with AMX (per core, int8) | ~2048 ops/cycle | shared DRAM | memory-bound far past 64 | - |
+
+So the linear side of a `B = 64` tree pass costs the same as `B = 1` on all of these, in the clear and on the
+LPN-masked delegated path (a masked GEMM is an ordinary integer GEMM on masked rows, with the same intensity). On the
+Matrix-LWE residue path (`gemm_i8.comp`), each operand product is 49 byte products (7-byte limbs), so the ridge
+falls by about 49x, to `B*` of about 5 to 12. There, batching still amortizes up to the shader's 32-row output tile
+(`16 BR`, `BR = 2`), but a 64-node tree is past it. The RX 6750 XT `M = 1` vs `M = 64` sweep of `gemm_i8.comp` was
+**not run** in this lane (section 7). The hook's measured ms per matmul call by row count `T`
+(`validation/results/bonsai27b_mtp_dark_gpu.json`, used by `spikes/spec_tree_cost.py`) is the in-tree measurement of
+that amortization.
+
+**The nonlinear stages** (custodians' DPF splines, Beaver products, truncations) scale linearly with the number of
+verified nodes. A tree pass amortizes only their rounds, which stay constant in `B`. The DPF expansion is AES/PRG work
+plus a table inner product per element, with no matrix-unit mapping, and AES throughput on these accelerators was not
+measured here. So their accelerator cost is not given; on CPUs it is the measured custodian time in section 5.
 
 ## 7. Open

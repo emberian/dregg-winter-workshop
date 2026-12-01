@@ -479,8 +479,11 @@ fn decay_r<R: BlockRing>(p: &mut Party, plan: &Plan, dlt: &Aw<R>) -> Aw<R> {
     gam
 }
 
+/// Optional outsourced `out_proj` hook (Mode B): takes rotated `gated` at `2^25` (`t x K`) and returns `attn` at `2^24`.
+pub type OutProjHookR<'a, R> = Option<&'a mut dyn FnMut(&mut Party, &Aw<R>, usize) -> Aw<R>>;
+
 /// The GDN mixer's per-token back: gated RMSNorm against `SiLU(z)`, out_proj, residual. Returns `h1 = x0 + attn`.
-fn gdn_back_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, core: &Aw<R>, z: &Aw<R>, x0: &Aw<R>, t: usize, trace: bool) -> Aw<R> {
+fn gdn_back_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, core: &Aw<R>, z: &Aw<R>, x0: &Aw<R>, t: usize, trace: bool, out_hook: OutProjHookR<'_, R>) -> Aw<R> {
     let st = &pr.sites;
     // ---- gated RMSNorm ----
     p.stage("gated_norm");
@@ -503,8 +506,13 @@ fn gdn_back_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, core: &Aw<R>
     // ---- out_proj + residual ----
     p.stage("out_proj");
     let gr = rotate_r(&gated, t, &pr.out.signs); // 2^25
-    let attn = gemm_r(&pr.out, &gr, t); // 2^41
-    let attn24 = tv(p, &attn, st.vb_attn, 17);
+    let attn24 = match out_hook {
+        Some(h) => h(p, &gr, t),
+        None => {
+            let attn = gemm_r(&pr.out, &gr, t); // 2^41
+            tv(p, &attn, st.vb_attn, 17)
+        }
+    };
     let h1 = x0.add(&attn24);
     trc(p, trace, "attn", 24, &attn24);
     trc(p, trace, "h1", 24, &h1);
@@ -543,9 +551,9 @@ pub fn mlp_r<R: BlockRing>(p: &mut Party, m: &MlpR, h1: &Aw<R>, t: usize, trace:
     y
 }
 
-/// [`super::layer::run_block_tree`]'s default Mode A path over ring `R` (module doc): `x0` at `2^24` (`t x D`), `trace`
+/// [`super::layer::run_block_tree`]'s Mode A/B path over ring `R` (module doc): `x0` at `2^24` (`t x D`), `trace`
 /// opens the named intermediates to the client in `R`'s encoding.
-pub fn run_block_tree_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, x0: &Aw<R>, anc: &Ancestry, trace: bool) -> Aw<R> {
+pub fn run_block_tree_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, x0: &Aw<R>, anc: &Ancestry, trace: bool, out_hook: OutProjHookR<'_, R>) -> Aw<R> {
     assert!(plan.secret.is_none() && !plan.fold_norm && plan.norm_defer_in.is_none(), "the ring-generic block covers mode a without --fold-norm and --norm-defer-in");
     let t = anc.parents.len();
     assert_eq!(x0.len(), t * D);
@@ -649,7 +657,7 @@ pub fn run_block_tree_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, x0
     let core_h = p.gdn_forward_sub_r(D0, &lmat, &pmat, &bvh, t, HD, 24, 28, 22, 22, 6, 3);
     let core = heads_to_rows(&core_h, t);
     trc(p, trace, "core", 22, &core);
-    let h1 = gdn_back_r(p, plan, pr, &core, &z, x0, t, trace);
+    let h1 = gdn_back_r(p, plan, pr, &core, &z, x0, t, trace, out_hook);
     mlp_r(p, &pr.mlp, &h1, t, trace)
 }
 
@@ -923,7 +931,7 @@ pub fn gdn_mixer_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, x0: &Aw
     let keep = (tail_rows + t).min(CONV_K - 1);
     past.qkv_tail = tl.range((tail_rows + t - keep) * QKV..tl.len());
     past.n = tn;
-    gdn_back_r(p, plan, pr, &core, &z, x0, t, trace)
+    gdn_back_r(p, plan, pr, &core, &z, x0, t, trace, None)
 }
 
 #[cfg(test)]

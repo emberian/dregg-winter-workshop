@@ -68,10 +68,56 @@ Any conclusion is stated at the scope of the models, maps and starts measured.
 Qwen3.5 and Bonsai are excluded by the brief. The models run here are Qwen3-4B (Qwen, April 2025: dense GQA,
 per-head QK RMSNorm, SwiGLU, 36 layers) and SmolLM3-3B (Hugging Face, July 2025: Llama-style GQA, NoPE in every
 fourth layer, 36 layers, ungated). Both are current dense decoders from different families and training data, with
-the same depth, so `K / L` compares directly. Both fit in f32 on bb2. A 64-layer model (the proposal's depth) is
-65 GB in bf16 and would take bb2's disk from 82% to over 90%. It is deferred until the 36-layer curve says whether
+the same depth, so `K / L` compares directly. Both fit in f32 on the 32-core EPYC build host. A 64-layer model (the proposal's depth) is
+65 GB in bf16 and would take the build host's disk from 82% to over 90%. It is deferred until the 36-layer curve says whether
 depth scaling is the question that matters.
 
 ## Results
 
-Pending.
+### 1. Depth iteration with an exact cache (`--mode converge`)
+
+Setup: 4 prompts (prose, code, arithmetic, physics) x 8 greedy decode steps = 32 steps per model, f32 on CPU.
+The layer evaluation reproduces the Hugging Face logits to `1.2e-6` (SmolLM3) and `7.6e-7` (Qwen3) relative. Each
+cell is the fraction of the 32 steps whose greedy token after `k` sweeps equals the sequential one. `L = 36`.
+Commit `5409dd7`; raw per-step records are in the JSON results.
+
+SmolLM3-3B-Base:
+
+| variant | k=4 | 6 | 9 | 12 | 15 | 18 | 21 | 24 | 27 | 30 | 36 | mean k at which the token settles |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| jacobi cold | 0.00 | 0.00 | 0.00 | 0.03 | 0.00 | 0.19 | 0.19 | 0.12 | 0.25 | 0.31 | 1.00 | 32.4 |
+| jacobi warm | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 1.00 | 36.0 |
+| prefix cold | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.09 | 0.16 | 0.41 | 0.72 | 1.00 | 1.00 | 26.6 |
+| prefix warm | 0.00 | 0.00 | 0.03 | 0.00 | 0.06 | 0.00 | 0.19 | 0.38 | 0.84 | 1.00 | 1.00 | 25.8 |
+| prefix shift | 0.00 | 0.03 | 0.00 | 0.00 | 0.00 | 0.09 | 0.12 | 0.44 | 0.88 | 1.00 | 1.00 | 26.3 |
+| prefix cold + Anderson(4) | 0.00 | 0.03 | 0.06 | 0.06 | 0.38 | 0.50 | 0.69 | 0.81 | 0.81 | 0.88 | 0.97 | never (22.8 over the steps that settle) |
+| prefix warm + Anderson(4) | 0.00 | 0.38 | 0.50 | 0.78 | 0.88 | 0.81 | 0.75 | 0.84 | 0.88 | 0.88 | 0.94 | never (17.3) |
+| jacobi warm + Anderson(4) | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | never |
+
+Qwen3-4B-Base:
+
+| variant | k=4 | 6 | 9 | 12 | 15 | 18 | 21 | 24 | 27 | 30 | 36 | mean settle k |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| jacobi cold | 0.03 | 0.03 | 0.06 | 0.00 | 0.12 | 0.06 | 0.12 | 0.03 | 0.12 | 0.16 | 1.00 | 35.9 |
+| jacobi warm | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 1.00 | 36.0 |
+| prefix cold | 0.03 | 0.00 | 0.06 | 0.00 | 0.09 | 0.12 | 0.28 | 0.69 | 0.88 | 0.97 | 1.00 | 25.3 |
+| prefix warm | 0.16 | 0.00 | 0.00 | 0.03 | 0.16 | 0.09 | 0.53 | 0.69 | 0.94 | 1.00 | 1.00 | 24.2 |
+| prefix shift | 0.12 | 0.06 | 0.00 | 0.06 | 0.12 | 0.19 | 0.47 | 0.69 | 0.94 | 1.00 | 1.00 | 23.9 |
+| prefix cold + Anderson(4) | 0.06 | 0.09 | 0.22 | 0.19 | 0.38 | 0.44 | 0.53 | 0.75 | 0.78 | 0.84 | 0.81 | never |
+| prefix warm + Anderson(4) | 0.00 | 0.03 | 0.06 | 0.31 | 0.56 | 0.84 | 0.88 | 0.88 | 0.94 | 0.94 | 0.97 | never |
+| jacobi warm + Anderson(4) | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | never |
+
+Readings:
+
+* Jacobi from the previous token's trajectory cannot be right before sweep `L`: it carries the new token's
+  embedding one layer per sweep, so until sweep `L` the last layer still reads the previous token's state and
+  predicts the token that was just generated. The proposal's `H <- T(H)` warm-started from the previous token's
+  trajectory is this map.
+* Prefix sums carry each layer's update to every later layer in the same sweep. On both models the token is right
+  on about half the steps at sweep 21-24 and on all of them by sweep 30: a saving of about 6 of 36 sweeps.
+* Plain Anderson mixing gets earlier hits (Qwen3 warm: 0.84 at sweep 18; SmolLM3 warm: 0.78 at sweep 12) but never
+  settles. It mixes older iterates whose head layers were still wrong into layers the plain map had already made
+  exact, so even at sweep 36 it is wrong on 3-19% of steps.
+* On these two models and maps, the proposal's 48-hour kill (`K > 14` Anderson-accelerated iterations to match
+  sequential greedy) is met: no variant matches on every step by sweep 14. This says nothing yet about the variants
+  in the next sections.

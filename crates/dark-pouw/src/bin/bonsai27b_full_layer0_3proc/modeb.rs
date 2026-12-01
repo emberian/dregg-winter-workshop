@@ -35,6 +35,7 @@ pub struct ModeBCustodian {
     pub fb: u32,
     active: ModeBActive,
     cs_int: Vec<u64>,
+    cs_int_i128: Vec<i128>,
     pub offline_ms: f64,
     pub hint_bytes: usize,
     pub fingerprint_bytes: usize,
@@ -53,9 +54,10 @@ impl ModeBCustodian {
         let active = ModeBActive::new(p, &w);
         let plan = active_plan(&w, 2 * t * n);
         let fcs = FCS_TOTAL - fb - LIMB_BITS;
-        let cs_int = w.col_scale.iter().map(|&c| fp_from_i128((c as f64 * (2f64).powi(fcs as i32)).round() as i128)).collect();
+        let cs_int_i128: Vec<i128> = w.col_scale.iter().map(|&c| (c as f64 * (2f64).powi(fcs as i32)).round() as i128).collect();
+        let cs_int = cs_int_i128.iter().map(|&v| fp_from_i128(v)).collect();
         let (hint_bytes, fingerprint_bytes) = (4 * active.hint.len(), active.fingerprint_bytes);
-        Self { w, plan, fb, active, cs_int, offline_ms: t0.elapsed().as_secs_f64() * 1e3, hint_bytes, fingerprint_bytes }
+        Self { w, plan, fb, active, cs_int, cs_int_i128, offline_ms: t0.elapsed().as_secs_f64() * 1e3, hint_bytes, fingerprint_bytes }
     }
 
     /// `gr`: authenticated shares of the rotated `gated` activation at `2^25` (`t x K`). Returns authenticated `attn`
@@ -138,6 +140,116 @@ impl ModeBCustodian {
         let comb = |x: &[u64]| -> Vec<u64> { (0..t * n).map(|i| fp61_mul(fp61_add(fp61_mul(x[i], 1 << LIMB_BITS), x[t * n + i]), self.cs_int[i % n])).collect() };
         let scaled = Au { v: comb(&xw.v), m: comb(&xw.m) };
         p.trunc_v(&scaled, FCS_TOTAL + 6, FCS_TOTAL - 24, true, None)
+    }
+
+    /// Two-plane (`Zm`) Mode B: same actively-secure Matrix-LWE `out_proj` outsourcing, using wrap-free two-plane
+    /// `trunc_rns` (`80 B/elem`, zero dealer) and `F = 0` `spline_rns` wrap/carry tables end to end.
+    pub fn run_zm(&mut self, p: &mut Party, gr: &super::mpc::ring::Aw<super::mpc::ring::Zm>, t: usize) -> super::mpc::ring::Aw<super::mpc::ring::Zm> {
+        use super::mpc::ring::{Arith, Aw, Zm};
+        use super::mpc::rnsgates::Au2;
+        use super::mpc::rnsspline::PointCheck;
+        use dark_nonlin::rns_trunc::{m61_add, m61_from_i128, m61_mul, m61_sub};
+        use dark_nonlin::vec_spline3pc::VecSplineTable;
+        let (k, n) = (self.w.k, self.w.n);
+        assert_eq!(gr.len(), t * k);
+        let jr = self.plan.jr;
+        assert!(self.plan.x_l2_max >= 24.0 * (k as f64).sqrt(), "low limb exceeds the message bound");
+        let fx = self.fb + LIMB_BITS;
+        let gr2 = gr.to_au2();
+        let xf = p.trunc_rns(&gr2, 25 + 4, 25 - fx, None);
+        let hi = p.trunc_rns(&xf, fx + 4 + 1, LIMB_BITS, None);
+        let lo = Au2 {
+            p: Au {
+                v: (0..xf.len()).map(|i| fp61_sub(xf.p.v[i], fp61_mul(hi.p.v[i], 1 << LIMB_BITS))).collect(),
+                m: (0..xf.len()).map(|i| fp61_sub(xf.p.m[i], fp61_mul(hi.p.m[i], 1 << LIMB_BITS))).collect(),
+            },
+            q: Au {
+                v: (0..xf.len()).map(|i| m61_sub(xf.q.v[i], m61_mul(hi.q.v[i], 1 << LIMB_BITS))).collect(),
+                m: (0..xf.len()).map(|i| m61_sub(xf.q.m[i], m61_mul(hi.q.m[i], 1 << LIMB_BITS))).collect(),
+            },
+        };
+        let mut stack = hi;
+        stack.p.extend(&lo.p);
+        stack.q.extend(&lo.q);
+        let off = 1u64 << (fx + 5);
+        let xq = p.trunc_mod(&stack.p.v, P61, off, 0, false, fx + 6, off, None, Q5);
+        let coin = p.coin_commit("mode-b/freivalds");
+        let t_rows = 2 * t;
+        let seed_a = public_seed_a();
+        let ctx = self.active.next_batch(p, t_rows, &seed_a);
+        let a = expand_a5(&seed_a, ctx.batch, t_rows);
+        let (x_mine, x_held) = self.active.message_components_zm(p, &ctx, &stack, &xq);
+        let tm = Instant::now();
+        let prod = self.active.encrypt_and_settle(p, &ctx, &a, jr.delta(), &self.w, &x_mine, &x_held);
+        p.net.stats.entry("mode_b_miner_wait".into()).or_default().ms += tm.elapsed().as_secs_f64() * 1e3;
+        let db = jr.delta_bits;
+        assert!(db >= 4, "modeb run_zm: delta_bits {db} < 4");
+        let delta = 1u64 << db;
+        let ua = self.active.decrypt_phase_zm(p, &ctx, &a, &prod, &jr);
+        let y1 = p.trunc_rns(&ua, 40, db, None);
+        let rem = Au2 {
+            p: Au {
+                v: (0..ua.len()).map(|i| fp61_sub(ua.p.v[i], fp61_mul(delta, y1.p.v[i]))).collect(),
+                m: (0..ua.len()).map(|i| fp61_sub(ua.p.m[i], fp61_mul(delta, y1.p.m[i]))).collect(),
+            },
+            q: Au {
+                v: (0..ua.len()).map(|i| m61_sub(ua.q.v[i], m61_mul(delta, y1.q.v[i]))).collect(),
+                m: (0..ua.len()).map(|i| m61_sub(ua.q.m[i], m61_mul(delta, y1.q.m[i]))).collect(),
+            },
+        };
+        let carry_tab = [VecSplineTable {
+            k_bits: 6,
+            frac_bits: 0,
+            degree: 0,
+            out_bits: 0,
+            x_min: -24.0,
+            width: 64.0,
+            c: vec![(0..64).map(|b| if b < 14 { 3 } else if b < 22 { 2 } else if b < 30 { 1 } else { 0 }).collect()],
+        }];
+        let carry_spec = SplineSpec { tables: &carry_tab, tab_of: None, in_frac: db - 3, val_bits: db + 2 };
+        let c_plus1 = p.spline_rns(&carry_spec, &rem, PointCheck::Hint);
+        let cbit = p.add_const2(&c_plus1, -1);
+        let xw_raw = Au2 {
+            p: Au { v: vsub(&y1.p.v, &cbit.p.v), m: vsub(&y1.p.m, &cbit.p.m) },
+            q: Au {
+                v: y1.q.v.iter().zip(&cbit.q.v).map(|(&a, &b)| m61_sub(a, b)).collect(),
+                m: y1.q.m.iter().zip(&cbit.q.m).map(|(&a, &b)| m61_sub(a, b)).collect(),
+            },
+        };
+        let xw = p.add_const2(&xw_raw, -(jr.m_bias as i128));
+        // Freivalds in both planes (Zm).
+        const PROBES: usize = 2;
+        let rv = p.coin_reveal(coin, PROBES * n);
+        if p.checks.freivalds {
+            let xw_z: Aw<Zm> = (&xw).into();
+            let stack_z: Aw<Zm> = (&stack).into();
+            let dot_z = |v: &[(u64, u64)], r: &[(u64, u64)]| v.iter().zip(r).fold((0u64, 0u64), |acc, (&a, &b)| Zm::add(acc, Zm::mul(a, b)));
+            let mut diff = Aw::<Zm>::zeros(PROBES * t_rows);
+            for j in 0..PROBES {
+                let r: Vec<(u64, u64)> = rv[j * n..(j + 1) * n].iter().map(|&v| Zm::from_i128(v as i128)).collect();
+                let wr: Vec<(u64, u64)> = (0..k).map(|kk| (0..n).fold((0u64, 0u64), |acc, c| Zm::add(acc, Zm::mul(Zm::from_i128(self.w.w[kk * n + c] as i128), r[c])))).collect();
+                for row in 0..t_rows {
+                    diff.v[j * t_rows + row] = Zm::sub(dot_z(&xw_z.v[row * n..(row + 1) * n], &r), dot_z(&stack_z.v[row * k..(row + 1) * k], &wr));
+                    diff.m[j * t_rows + row] = Zm::sub(dot_z(&xw_z.m[row * n..(row + 1) * n], &r), dot_z(&stack_z.m[row * k..(row + 1) * k], &wr));
+                }
+            }
+            p.zero_test_r::<Zm>(&diff);
+        }
+        if p.checks.range {
+            let mm = self.plan.msg_abs_max as i128;
+            let kw = 64 - (2 * mm as u64 + 1).leading_zeros();
+            let shifted = p.add_const2(&xw, mm);
+            p.range_check_rns(&shifted, kw);
+        }
+        let cs_q: Vec<u64> = self.cs_int_i128.iter().map(|&v| m61_from_i128(v)).collect();
+        let comb_p = |x: &[u64]| -> Vec<u64> { (0..t * n).map(|i| fp61_mul(fp61_add(fp61_mul(x[i], 1 << LIMB_BITS), x[t * n + i]), self.cs_int[i % n])).collect() };
+        let comb_q = |x: &[u64]| -> Vec<u64> { (0..t * n).map(|i| m61_mul(m61_add(m61_mul(x[i], 1 << LIMB_BITS), x[t * n + i]), cs_q[i % n])).collect() };
+        let scaled = Au2 {
+            p: Au { v: comb_p(&xw.p.v), m: comb_p(&xw.p.m) },
+            q: Au { v: comb_q(&xw.q.v), m: comb_q(&xw.q.m) },
+        };
+        let out = p.trunc_rns(&scaled, FCS_TOTAL + 6, FCS_TOTAL - 24, None);
+        (&out).into()
     }
 }
 
