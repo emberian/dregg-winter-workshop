@@ -58,15 +58,11 @@ fn zk_piop_accepts_honest_and_rejects_bad_witness() {
     let (vpa_proof, _) = prove_zk(&vpa_w, &mut rng, &mut Transcript::new(PROTOCOL)).unwrap();
     let _ = verify_zk_closed(&vpa_w.public_inputs(), &vpa_proof, &mut Transcript::new(PROTOCOL)).unwrap();
     // A proof whose WHIR openings do not have the form the descriptor fixes is refused: the
-    // `LogUp` descriptor has a `psi` commitment, so dropping its opening is a shape error.
+    // `LogUp` descriptor uses staggered single-tree `Pair` opening, so dropping `psi_commit` is a
+    // shape error.
+    assert!(matches!(vpa_proof.whir, dsig_piop::zk::WhirOpenings::Pair(_)), "LogUp uses staggered single-tree Pair");
     let mut no_psi = vpa_proof.clone();
-    match &mut no_psi.whir {
-        dsig_piop::zk::WhirOpenings::Separate { psi, .. } => {
-            assert!(psi.is_some(), "the LogUp descriptor opens psi");
-            *psi = None;
-        }
-        dsig_piop::zk::WhirOpenings::Pair(_) => panic!("this descriptor's psi stack is smaller than its batch"),
-    }
+    no_psi.psi_commit = None;
     assert!(matches!(
         verify_zk_closed(&vpa_w.public_inputs(), &no_psi, &mut Transcript::new(PROTOCOL)),
         Err(dsig_piop::ZkVerifyError::Shape)
@@ -154,8 +150,9 @@ fn distinct_witnesses_for_same_public_statement_produce_indistinguishable_unifor
 /// committed table and the Libra masks moved into one batched commitment and opening, and
 /// (`detvpa_json` only: the box descriptor has one table size, so its `psi` layout did not move)
 /// when each `psi` limb column became a block at its own table's size, when every committed
-/// column became its own block of the batch, and when the public entry points moved to
-/// `psi_group_size` bus terms per committed inverse.
+/// column became its own block of the batch, when the public entry points moved to
+/// `psi_group_size` bus terms per committed inverse, and when `dsig-whir` moved to 32-byte salted
+/// Merkle trees, 16-bit PoW grinding, leaf syndrome compression, and staggered single-tree pairs.
 fn seeded_digests(k: Option<usize>) -> [String; 2] {
     let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
     let digest = |w: &dsig_piop::Witness<'_>, seed: u8| {
@@ -185,16 +182,14 @@ fn seeded_digests(k: Option<usize>) -> [String; 2] {
 
 #[test]
 fn seeded_proof_bytes_are_pinned() {
-    // Neither descriptor's `psi` stack reaches its batch's variables at any group size, so the
-    // public entry points group four bus terms per inverse.
     for (cbor, pin) in [(KRIPKE_BOX_CBOR, KRIPKE_BOX_PIN), (DETVPA_CBOR, DETVPA_PIN)] {
         assert_eq!(psi_group_size(&load(cbor, pin)), 4);
     }
     assert_eq!(
         seeded_digests(None),
         [
-            "3f267cdce774fa2453f36857db275f51549bff4f6b6464f3812eab5375db6c4e",
-            "1b1a0f4086b54fcd983e6747475fb13ba5547a0944b371b775a280060ff547af",
+            "cce63ade7b952f6ddb1d235353c0294a063abbc079627d035ee374844c57437b",
+            "4330eee91b6c16d936967457fa6fedfa189936b5b0fbcd680b4838fe3e817115",
         ]
     );
 }
@@ -205,8 +200,8 @@ fn group_of_one_reproduces_the_per_term_proof_bytes() {
     assert_eq!(
         seeded_digests(Some(1)),
         [
-            "d85e8c425aef8f24038606cb7e972bfc6ea2d542a5c67c00bffe6b7dbe266a5f",
-            "8e44791cd63cc409d3debfc83aaac64d4ffb03f1f6da898fbce4d4a44d31d38b",
+            "ad8112f6e9dd9473a08c1e49b36aa3bb3c31db719f1a610c5f96f159f02a719c",
+            "9f4c5ca110649469e30ede096b519875af387622878a3269b93e0c2f2ddfd0ca",
         ]
     );
 }
