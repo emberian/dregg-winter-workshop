@@ -134,6 +134,45 @@ def phi_int_of(nz, phi):
     return np.array([[int(x * den) for x in phi[u]] for u in nz], dtype=object)
 
 
+def hnf_rows(vectors):
+    """Row-style Hermite normal form (echelon, integer) of the lattice the vectors span."""
+    rows = [list(v) for v in vectors if any(v)]
+    out = []
+    col = 0
+    ncol = len(rows[0]) if rows else 0
+    while rows and col < ncol:
+        nz = [r for r in rows if r[col] != 0]
+        if not nz:
+            col += 1
+            continue
+        while len(nz) > 1:
+            nz.sort(key=lambda r: abs(r[col]))
+            piv = nz[0]
+            for r in nz[1:]:
+                q = r[col] // piv[col]
+                for c in range(ncol):
+                    r[c] -= q * piv[c]
+            nz = [r for r in nz if r[col] != 0]
+            rows = [r for r in rows if any(r)]
+        piv = nz[0]
+        out.append(piv)
+        rows = [r for r in rows if r is not piv and any(r)]
+        col += 1
+    return out
+
+
+def in_lattice(basis_hnf, target):
+    """Whether the integer vector lies in the lattice of an echelon integer basis."""
+    t = list(target)
+    for row in basis_hnf:
+        c = next(i for i, x in enumerate(row) if x != 0)
+        if t[c] % row[c] != 0:
+            return False
+        q = t[c] // row[c]
+        t = [a - q * b for a, b in zip(t, row)]
+    return not any(t)
+
+
 def best_basis(U):
     """The best basis of span{u u^T : u in U} among r-subsets of U: integral gamma first, then the
     smallest max |gamma|, then the fewest nonzero gamma. Returns (formula or None, capped)."""
@@ -178,6 +217,11 @@ def search_from(first):
         seen.add(members)
         U = zero + list(members)
         if rank([sym(u) for u in U]) < r:
+            continue
+        # An integral formula needs every target in the integer lattice of the u u^T; when one is
+        # not, no basis drawn from U is integral, so only the best fractional one is kept.
+        lat = hnf_rows([sym(u) for u in U])
+        if not all(in_lattice(lat, t) for t in G["targets"]):
             continue
         f, cap = best_basis(U)
         capped += cap
