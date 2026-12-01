@@ -36,6 +36,14 @@ shared uint64_t sm[4096];
 
 #include "ntt_fwd_stages.glsl"
 
+// One Gentleman-Sande butterfly: (u, v) -> (u + v reduced below 2p, (u + 2p - v) w).
+void ntt_bfly_inv(inout uint64_t u, inout uint64_t v, uint64_t w, uint64_t ws, uint64_t p, uint64_t p2) {
+    uint64_t s = u + v;
+    uint64_t d = u + p2 - v;
+    u = s >= p2 ? s - p2 : s;
+    v = NTT_MUL(d, w, ws, p);
+}
+
 void store(uint a, uint64_t x, uint64_t p) {
 #ifdef NTT_EPILOGUE
     aux[a] = montmul(submod(aux[a], x, p), pc.k, p, tab[pc.pb + TAB_MU]);
@@ -85,23 +93,46 @@ void main() {
             store(a0 + (q >> pc.logs) * estride + (q & cm) * cstride, x >= p ? x - p : x, p);
         }
     } else {
+        // Gentleman-Sande stages (m, t) and (m / 2, 2t) in pairs over e0, e0 + t, e0 + 2t, e0 + 3t (e0 = 4 I t + j,
+        // j < t), in registers, the same butterflies in the same order as one stage at a time; an odd last stage
+        // (m = 1) runs alone.
         uint tw = pc.pb + TAB_TW + 2u * n;
-        uint lt = 0u;
-        for (uint m = hn; m >= 1u; m >>= 1) {
+        uint lt = 0u, m = hn, quads = (n >> 2) << pc.logs;
+        for (; m >= 2u; m >>= 2) {
             uint t = 1u << lt;
-            for (uint q = tid; q < bfs; q += 256u) {
+            for (uint q = tid; q < quads; q += 256u) {
                 uint b = q >> pc.logs, c = q & cm;
-                uint i = b >> lt, j = b & (t - 1u);
-                uint iu = ((2u * i * t + j) << pc.logs) + c, iv = iu + (t << pc.logs);
-                uint64_t w = tab[tw + 2u * (m + i)], ws = tab[tw + 2u * (m + i) + 1u];
-                uint64_t u = sm[iu], v = sm[iv];
-                uint64_t s = u + v;
-                sm[iu] = s >= p2 ? s - p2 : s;
-                sm[iv] = NTT_MUL(u + p2 - v, w, ws, p);
+                uint I = b >> lt, j = b & (t - 1u);
+                uint e0 = 4u * I * t + j;
+                uint i0 = (e0 << pc.logs) + c, i1 = ((e0 + t) << pc.logs) + c, i2 = ((e0 + 2u * t) << pc.logs) + c, i3 = ((e0 + 3u * t) << pc.logs) + c;
+                uint64_t x0 = sm[i0], x1 = sm[i1], x2 = sm[i2], x3 = sm[i3];
+                uint ma = m + 2u * I, mb = (m >> 1) + I;
+                ntt_bfly_inv(x0, x1, tab[tw + 2u * ma], tab[tw + 2u * ma + 1u], p, p2);
+                ntt_bfly_inv(x2, x3, tab[tw + 2u * (ma + 1u)], tab[tw + 2u * (ma + 1u) + 1u], p, p2);
+                ntt_bfly_inv(x0, x2, tab[tw + 2u * mb], tab[tw + 2u * mb + 1u], p, p2);
+                ntt_bfly_inv(x1, x3, tab[tw + 2u * mb], tab[tw + 2u * mb + 1u], p, p2);
+                sm[i0] = x0;
+                sm[i1] = x1;
+                sm[i2] = x2;
+                sm[i3] = x3;
             }
             memoryBarrierShared();
             barrier();
-            lt += 1u;
+            lt += 2u;
+        }
+        if (m == 1u) {
+            uint t = 1u << lt;
+            for (uint q = tid; q < bfs; q += 256u) {
+                uint b = q >> pc.logs, c = q & cm;
+                uint j = b & (t - 1u);
+                uint iu = (j << pc.logs) + c, iv = iu + (t << pc.logs);
+                uint64_t u = sm[iu], v = sm[iv];
+                ntt_bfly_inv(u, v, tab[tw + 2u], tab[tw + 3u], p, p2);
+                sm[iu] = u;
+                sm[iv] = v;
+            }
+            memoryBarrierShared();
+            barrier();
         }
         uint64_t ni = tab[pc.pb + TAB_NINV], nis = tab[pc.pb + TAB_NINV + 1u];
         for (uint q = tid; q < total; q += 256u) {
