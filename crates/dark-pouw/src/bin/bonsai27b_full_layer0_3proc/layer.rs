@@ -357,6 +357,16 @@ pub fn rsqrt_wide(p: &mut Party, s: &RsqrtSite, w: &Au) -> Au {
     y
 }
 
+/// The post-norm `rsqrt` site of layer 0 (sum of squares of `h1` at `2^40`, table top 2048).
+pub fn rs_post_site() -> RsqrtSite {
+    RsqrtSite::new(2048.0, 40, 52, 24, 1, 2, 30)
+}
+
+/// The MLP's SiLU table on `[-16, 16)`.
+pub fn silu16_table() -> VecSplineTable {
+    VecSplineTable::quad256(-16.0, 32.0, silu)
+}
+
 /// Public per-custodian configuration of the block.
 pub struct Plan {
     pub silu64: VecSplineTable,
@@ -419,6 +429,12 @@ impl NormDefer {
 
 impl Plan {
     pub fn new(m: &Layer0) -> Self {
+        Self::from_layer(m, IntProj::from)
+    }
+
+    /// [`Plan::new`] for a layer with any projection type: the tables, sites and dense weights from `m`, each
+    /// projection through `proj` (the full model passes empty projections and keeps packed codes in `layer_rns::PlanR`).
+    pub fn from_layer<P: Proj>(m: &Layer0<P>, proj: impl Fn(&P) -> IntProj) -> Self {
         let gtabs = (0..NV)
             .map(|h| {
                 let (al, dt) = (m.a_log[h] as f64, m.dt_bias[h] as f64);
@@ -428,7 +444,7 @@ impl Plan {
         let sd = (D as f64).sqrt();
         Self {
             silu64: VecSplineTable::quad256(-64.0, 128.0, silu),
-            silu16: VecSplineTable::quad256(-16.0, 32.0, silu),
+            silu16: silu16_table(),
             sigmoid: VecSplineTable::quad256(-32.0, 64.0, sigmoid),
             gtabs,
             // exp on [-1023.5, 0.5), evaluated at dlt / 8 (see the decay stage). A smooth function on the whole window
@@ -439,13 +455,13 @@ impl Plan {
             rs_in: RsqrtSite::new(4.0, 48, 51, 20, 3, 2, 30),
             rs_qk: RsqrtSite::new(4096.0, 32, 45, 20, 4, 16, 30),
             rs_g: RsqrtSite::new(128.0, 44, 52, 20, 7, 16, 36),
-            rs_post: RsqrtSite::new(2048.0, 40, 52, 24, 1, 2, 30),
-            qkv: IntProj::from(&m.qkv),
-            z: IntProj::from(&m.z),
-            out: IntProj::from(&m.out),
-            gate: IntProj::from(&m.gate),
-            up: IntProj::from(&m.up),
-            down: IntProj::from(&m.down),
+            rs_post: rs_post_site(),
+            qkv: proj(&m.qkv),
+            z: proj(&m.z),
+            out: proj(&m.out),
+            gate: proj(&m.gate),
+            up: proj(&m.up),
+            down: proj(&m.down),
             wa: quant_dense(&m.a.w),
             wb: quant_dense(&m.b.w),
             conv: m.conv.iter().map(|&v| (v as f64 * (1u64 << FCW) as f64).round() as i64).collect(),
