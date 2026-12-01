@@ -120,7 +120,14 @@ partial def tmLean : Term → Option String
   | .mk _ (.abs b x ty) => do return s!"(lm {← tyLean b} {← tmLean x} {← tyLean ty})"
 end
 
-/-- Replay OpenTheory articles and print the theorems they export. With
+/-- An exported theorem printed without depth cut-off. -/
+def ppThmDeep (th : Thm) : String :=
+  let hs := th.hyps.map (ppTerm 100000 [])
+  let c := ppTerm 100000 [] th.concl
+  if hs.isEmpty then "|- " ++ c else ", ".intercalate hs ++ " |- " ++ c
+
+/-- Replay OpenTheory articles and print the theorems they export (the
+first eight, or all of them in full with `--exports`). With
 `--link`, also link them in the order given (see `PanZk.OpenTheory.Link`)
 and list every axiom no earlier article exports. The verified check `PanZk.HolMeta.linkFast` also runs and
 prints its own count of open axioms (`VLINK`); `linkFast_sound` makes that
@@ -133,7 +140,8 @@ a refusal by the verified check, 2 on bad usage, 3 when the verified check
 succeeds but some open axiom is not the base's. -/
 def main (args : List String) : IO UInt32 := do
   let link := args.contains "--link"
-  let files := args.filter (fun a => a != "--link" && a != "--open" && a != "--lean-axioms")
+  let files := args.filter (fun a => a != "--link" && a != "--open" && a != "--lean-axioms" &&
+    a != "--exports")
   let whole := args.contains "--whole"
   let files := files.filter (· != "--whole")
   if files.isEmpty then
@@ -157,10 +165,13 @@ def main (args : List String) : IO UInt32 := do
       if link then
         reports := reports.push (path, r)
       else
-        let n := min 8 r.exports.length
+        let n := if args.contains "--exports" then r.exports.length else min 8 r.exports.length
         for i in List.range n do
           match r.exports[i]? with
-          | some th => IO.println s!"  [{i}] {ppThm th}"
+          | some th =>
+            if args.contains "--exports" then
+              IO.println s!"  [{i}] {ppThmDeep th}"
+            else IO.println s!"  [{i}] {ppThm th}"
           | none => pure ()
         if r.exports.length > 8 then
           IO.println s!"  … {r.exports.length - 8} more"
@@ -179,7 +190,8 @@ def main (args : List String) : IO UInt32 := do
         IO.println s!"LINK {a.name} exports={a.exports} axioms={a.axioms} resolved={a.resolved} open={a.open_.length}"
         total := total + a.open_.length
         for ax in a.open_ do
-          IO.println s!"  open: {ppThm { hyps := ax.hyps, concl := ax.concl, axioms := [], defs := [] }}"
+          let th : Thm := { hyps := ax.hyps, concl := ax.concl, axioms := [], defs := [] }
+          IO.println s!"  open: {if args.contains "--exports" then ppThmDeep th else ppThm th}"
       IO.println s!"LINK total open axioms: {total}"
     do
       let rs := reports.toList.map Prod.snd
