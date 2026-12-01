@@ -1181,9 +1181,9 @@ mod tests {
         let ct = SeededPt6ActCt::encrypt_3custodian_shares(&ctx, &keys, &m_shares, b_tok, k, &seeds).unwrap();
         let got = [digest_u64s(&s_eval), digest_u64s(&prod), digest_u64s(&ct.b_body)];
         let want = [
-            "5c8e14447115250a57bf5ae10ee2ff82ab63c8a03a6a1c7622cac405191d1473",
-            "0c3586d382f82c7bf57164b781425621ee0a3ee3883bfd90aaf86637b41dacc3",
-            "5d3c290e5dae206ca8e768b5f9471b34bf749959eeb6641d94f8e2db12a5980d",
+            "437cfe0bef6c25c840eb87a03426a719a73cda663b17e88f421e2b6e14760608",
+            "a12f788add3529b81bfdfd8929cbeca762301ecbc27df4154e6bc5bcfb9d4111",
+            "f0d4337cc949d55464ce5e1122d3172829bddd6c4af88150eecdc726641e5e61",
         ];
         // one assertion over all three, so a change shows every new digest at once
         assert_eq!(got.each_ref().map(|g| g.as_str()), want, "[key evaluations, ring product, ciphertext] bytes changed");

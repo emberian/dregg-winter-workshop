@@ -48,8 +48,15 @@ const SPV_EXTRACT: &[u8] = include_bytes!("../shaders/fhe/extract.spv");
 const SPV_KS_IP_R: &[u8] = include_bytes!("../shaders/fhe/ks_ip_r.spv");
 const SPV_OUT_SWITCH: &[u8] = include_bytes!("../shaders/fhe/out_switch.spv");
 const SPV_BSGS: &[u8] = include_bytes!("../shaders/fhe/bsgs.spv");
+const SPV_NTT32: &[u8] = include_bytes!("../shaders/fhe/ntt32.spv");
+const SPV_SLOT32: &[u8] = include_bytes!("../shaders/fhe/slot32.spv");
+const SPV_GEMM_PT32: &[u8] = include_bytes!("../shaders/fhe/gemm_pt32.spv");
+const SPV_GEMM_I8_32: &[u8] = include_bytes!("../shaders/fhe/gemm_i8_32.spv");
+const SPV_BCONV32: &[u8] = include_bytes!("../shaders/fhe/bconv32.spv");
+const SPV_KS32: &[u8] = include_bytes!("../shaders/fhe/ks32.spv");
+const SPV_XOF_A32: &[u8] = include_bytes!("../shaders/fhe/xof_a32.spv");
 
-/// Offsets inside one prime's table block (`shaders/fhe/common.glsl`).
+/// Offsets inside one prime's table block (`shaders/fhe/common.glsl` & `common32.glsl`).
 const TAB_NINV: usize = 3;
 const TAB_SLOT_FWD: usize = 8;
 const TAB_SLOT_INV: usize = 90;
@@ -96,6 +103,88 @@ fn as_bytes(v: &[u64]) -> &[u8] {
 fn as_bytes_mut(v: &mut [u64]) -> &mut [u8] {
     // SAFETY: as above; every bit pattern is a valid `u64`.
     unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, std::mem::size_of_val(v)) }
+}
+
+fn as_bytes_u32(v: &[u32]) -> &[u8] {
+    // SAFETY: `u32` has no padding and the device is little-endian like the host.
+    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
+}
+
+fn as_bytes_u32_mut(v: &mut [u32]) -> &mut [u8] {
+    // SAFETY: as above; every bit pattern is a valid `u32`.
+    unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, std::mem::size_of_val(v)) }
+}
+
+/// 32-bit Montgomery constants `(mu32 = -p^{-1} mod 2^32, r2_32 = 2^64 mod p)` for an odd prime `p < 2^30`.
+pub fn mont32_params(p: u32) -> (u32, u32) {
+    debug_assert!(p & 1 == 1 && p < (1u32 << 30));
+    let mut inv = 1u32;
+    for _ in 0..5 {
+        inv = inv.wrapping_mul(2u32.wrapping_sub(p.wrapping_mul(inv)));
+    }
+    let mu = inv.wrapping_neg();
+    let r = ((1u64 << 32) % (p as u64)) as u64;
+    let r2 = ((r * r) % (p as u64)) as u32;
+    (mu, r2)
+}
+
+#[inline]
+pub fn to_mont32(x: u32, p: u32) -> u32 {
+    (((x as u64) << 32) % (p as u64)) as u32
+}
+
+#[inline]
+pub fn from_mont32(x: u32, p: u32, mu: u32) -> u32 {
+    let m = x.wrapping_mul(mu);
+    let prod = (m as u64) * (p as u64);
+    let u = ((prod >> 32) as u32) + u32::from(x != 0);
+    if u >= p { u - p } else { u }
+}
+
+/// 32-bit table buffer (`common32.glsl`) for a 30-bit [`C127Ring`]: one block of `TAB_TW + 4n` `u32` words
+/// per prime (`p < 2^30`), holding 32-bit Montgomery constants, 32-bit CRT slot matrices, and 32-bit Shoup
+/// twiddles `(w, floor(w * 2^32 / p))`.
+pub fn tables32(ring: &C127Ring) -> Vec<u32> {
+    assert!(ring.is_rns30(), "tables32 requires all primes < 2^30");
+    let n = ring.n;
+    let mut t = Vec::with_capacity(ring.pr.len() * table_block(n));
+    for pr in &ring.pr {
+        let p = pr.p as u32;
+        let (mu, r2) = mont32_params(p);
+        let c64 = pr.ctx();
+        let shoup32 = |w: u64| -> (u32, u32) { (w as u32, ((w << 32) / pr.p) as u32) };
+        let mut blk = vec![0u32; table_block(n)];
+        blk[0] = p;
+        blk[1] = mu;
+        blk[2] = r2;
+        (blk[TAB_NINV], blk[TAB_NINV + 1]) = shoup32(pr.fntt.ninv.0);
+        for (off, conv) in [(TAB_SLOT_FWD, &pr.fwd_conv), (TAB_SLOT_INV, &pr.inv_conv)] {
+            let words = conv.l1.iter().chain(conv.l2.iter().flatten().flatten()).chain(conv.l6.iter().flatten().flatten());
+            for (dst, &w_m64) in blk[off..off + 82].iter_mut().zip(words) {
+                let plain = c64.from_mont(w_m64) as u32;
+                *dst = to_mont32(plain, p);
+            }
+        }
+        for i in 0..n {
+            (blk[TAB_TW + 2 * i], blk[TAB_TW + 2 * i + 1]) = shoup32(pr.fntt.tw[i].0);
+            (blk[TAB_TW + 2 * n + 2 * i], blk[TAB_TW + 2 * n + 2 * i + 1]) = shoup32(pr.fntt.itw[i].0);
+        }
+        t.extend_from_slice(&blk);
+    }
+    t
+}
+
+/// One 30-bit RNS component on the device (`len` `u32` words = 4 bytes/residue).
+pub struct DVec32 {
+    buf: GpuBuffer,
+    pub len: usize,
+}
+
+/// A 30-bit RNS basis conversion's table on the device (`bconv32.comp`).
+pub struct DevBconv32 {
+    pub alpha: usize,
+    pub beta: usize,
+    t: DVec32,
 }
 
 /// The table buffer: one block of `TAB_TW + 4n` words per prime of the ring (see `shaders/fhe/common.glsl`).
@@ -202,15 +291,15 @@ pub struct DevBconv {
 /// `[component][prime]` accumulators modulo `Q P`.
 pub type DevQp = [Vec<DVec>; 2];
 
-/// Runs a pipeline (`vk.run` arguments) and books its time under `label`, unless `label` is in
-/// `GpuFhe::skip`: `Result<(), String>`.
-macro_rules! dispatch {
-    ($s:ident, $label:expr, $($a:expr),+ $(,)?) => {{
+/// Runs a pipeline (`vk.run_rw` with explicit buffer write mask) and books its time under `label`, unless
+/// `label` is in `GpuFhe::skip`: `Result<(), String>`.
+macro_rules! dispatch_rw {
+    ($s:ident, $label:expr, $pipe:expr, $bufs:expr, $wmask:expr, $push:expr, $groups:expr $(,)?) => {{
         let label: &'static str = $label;
         if $s.skip.contains(&label) {
             Ok(())
         } else {
-            match $s.vk.run($($a),+) {
+            match $s.vk.run_rw($pipe, $bufs, $wmask, $push, $groups) {
                 Ok(ms) => {
                     $s.note(label, ms);
                     Ok(())
@@ -266,13 +355,29 @@ pub struct GpuFhe<'r> {
     p_ip_r: PipeId,
     p_out: PipeId,
     p_bsgs: PipeId,
-    /// Freed device vectors by length, reused by [`Self::alloc`].
+    /// Native 30-bit `uint32` GPU pipelines & table buffer (`Some` when `ring.is_rns30()`, or compiled on demand).
+    tab32: Option<GpuBuffer>,
+    p_ntt32: PipeId,
+    p_slot32: PipeId,
+    p_gemm_pt32: Option<PipeId>,
+    p_gemm_i8_32: Option<PipeId>,
+    p_bconv32: PipeId,
+    p_ks32: PipeId,
+    p_xof32: PipeId,
+    /// Super-strip height (in row tiles) for 2D Infinity-Cache swizzling in `gemm_pt` / `gemm_pt32`.
+    pub gemm_pt_swizzle: u32,
+    /// Freed 64-bit device vectors by length, reused by [`Self::alloc`].
     pool: BTreeMap<usize, Vec<DVec>>,
+    /// Freed 32-bit device vectors by length, reused by [`Self::alloc32`].
+    pool32: BTreeMap<usize, Vec<DVec32>>,
     /// Rows of `n` points per key inner-product tile (XOF expansion followed by the inner product on the
     /// same rows). `18 n` rows is one whole `R2` component.
     pub tile_rows: usize,
     /// Labels of the dispatches recorded in the open batch, in order.
     batch_labels: Option<Vec<&'static str>>,
+    /// Barriers emitted and total GPU ms of the most recently ended batch.
+    pub last_batch_barriers: u64,
+    pub last_batch_gpu_ms: f64,
     /// Adjacent columns (rows) one NTT workgroup transforms together in column (row) mode.
     pub col_strip: usize,
     pub row_strip: usize,
@@ -288,9 +393,7 @@ pub struct GpuFhe<'r> {
 
 impl<'r> GpuFhe<'r> {
     pub fn new(ring: &'r C127Ring) -> Result<Self, String> {
-        assert!(ring.l == 2 && ring.specials == [2], "ks_ip.comp is written for the deployed layout: two one-prime digits and one special prime");
-        // The packed int8 dot product (Vulkan 1.3) is only needed by gemm_i8.comp; without it that kernel is
-        // unavailable and everything else runs.
+        // Supports arbitrary runtime modulus chains (54-bit deployed `L = 2` AND multi-limb 30-bit `L >= 2`).
         let (mut vk, int8_unavailable) = match VkCompute::open(true) {
             Ok(vk) => (vk, None),
             Err(e) => (VkCompute::open(false)?, Some(e)),
@@ -310,15 +413,49 @@ impl<'r> GpuFhe<'r> {
         let p_gather = vk.add_pipeline(&spv_words(SPV_GATHER), 2, 24)?;
         let p_gemm = vk.add_pipeline(&spv_words(SPV_GEMM), 7, 28)?;
         let p_gemm_i8 = if int_dot { Some(vk.add_pipeline(&spv_words(SPV_GEMM_I8), 7, 28)?) } else { None };
-        let p_gemm_pt = if int_dot { Some(vk.add_pipeline(&spv_words(SPV_GEMM_PT), 5, 24)?) } else { None };
+        let p_gemm_pt = if int_dot { Some(vk.add_pipeline(&spv_words(SPV_GEMM_PT), 4, 24)?) } else { None };
         let p_extract = vk.add_pipeline(&spv_words(SPV_EXTRACT), 2, 16)?;
         let p_ip_r = vk.add_pipeline(&spv_words(SPV_KS_IP_R), 10, 32)?;
         let p_out = vk.add_pipeline(&spv_words(SPV_OUT_SWITCH), 4, 96)?;
         let p_bsgs = vk.add_pipeline(&spv_words(SPV_BSGS), 4, 32)?;
+        // 30-bit native uint32 pipelines.
+        let p_ntt32 = vk.add_pipeline(&spv_words(SPV_NTT32), 2, 32)?;
+        let p_slot32 = vk.add_pipeline(&spv_words(SPV_SLOT32), 2, 24)?;
+        let p_gemm_pt32 = if int_dot { Some(vk.add_pipeline(&spv_words(SPV_GEMM_PT32), 4, 24)?) } else { None };
+        let p_gemm_i8_32 = if int_dot { Some(vk.add_pipeline(&spv_words(SPV_GEMM_I8_32), 7, 28)?) } else { None };
+        let p_bconv32 = vk.add_pipeline(&spv_words(SPV_BCONV32), 3, 16)?;
+        let p_ks32 = vk.add_pipeline(&spv_words(SPV_KS32), 6, 16)?;
+        let p_xof32 = vk.add_pipeline(&spv_words(SPV_XOF_A32), 1, 112)?;
         let t = tables(ring);
         let tab = vk.alloc(8 * t.len() as u64)?;
         vk.upload(&tab, as_bytes(&t))?;
-        Ok(Self { vk, ring, tab, p_ntt, p_ntt_from, p_ntt_md, p_slot_conv, fuse: false, p_slot, p_pw, p_ip, p_ks_ntt, p_bconv, p_bconv_i8, fuse_ip: false, p_xof, p_gather, p_gemm, p_gemm_i8, gemm_i8: p_gemm_i8.is_some(), gemm_i8_tile: (32, 16), p_gemm_pt, gemm_pt_tile: (64, 32), int8_unavailable, p_extract, p_ip_r, p_out, p_bsgs, pool: BTreeMap::new(), tile_rows: DEG_W * ring.n, col_strip: 8, row_strip: 1, batch_labels: None, a_tile: None, prof: Profile::default(), skip: Vec::new(), uploaded_bytes: 0 })
+        let tab32 = if ring.is_rns30() {
+            let t32 = tables32(ring);
+            let b32 = vk.alloc(4 * t32.len() as u64)?;
+            vk.upload(&b32, as_bytes_u32(&t32))?;
+            Some(b32)
+        } else {
+            None
+        };
+        Ok(Self {
+            vk, ring, tab, p_ntt, p_ntt_from, p_ntt_md, p_slot_conv, fuse: false, p_slot, p_pw, p_ip, p_ks_ntt,
+            p_bconv, p_bconv_i8, fuse_ip: false, p_xof, p_gather, p_gemm, p_gemm_i8, gemm_i8: p_gemm_i8.is_some(),
+            gemm_i8_tile: (32, 16), p_gemm_pt, gemm_pt_tile: (64, 32), int8_unavailable, p_extract, p_ip_r, p_out,
+            p_bsgs, tab32, p_ntt32, p_slot32, p_gemm_pt32, p_gemm_i8_32, p_bconv32, p_ks32, p_xof32,
+            gemm_pt_swizzle: 8, pool: BTreeMap::new(), pool32: BTreeMap::new(), tile_rows: DEG_W * ring.n,
+            col_strip: 8, row_strip: 1, batch_labels: None, last_batch_barriers: 0, last_batch_gpu_ms: 0.0,
+            a_tile: None, prof: Profile::default(), skip: Vec::new(), uploaded_bytes: 0,
+        })
+    }
+
+    /// Enable or disable per-dispatch `PIPE_BOTTOM` timestamps inside [`Self::batched`].
+    /// When `false` (default), independent dispatches overlap across CUs with hazard-only barriers.
+    pub fn set_profile_dispatches(&mut self, enable: bool) {
+        self.vk.profile_dispatches = enable;
+    }
+
+    pub fn profile_dispatches(&self) -> bool {
+        self.vk.profile_dispatches
     }
 
     /// Records a dispatch's time under `label`: its submit-to-fence time, or (inside a batch) a slot that
@@ -337,13 +474,24 @@ impl<'r> GpuFhe<'r> {
         Ok(())
     }
 
-    /// Submits the batch, waits, and adds each dispatch's GPU time to the profile under its label.
+    /// Submits the batch, waits, and updates profile stats (per-dispatch GPU times when
+    /// `profile_dispatches` is set, or dispatch counts + total batch GPU time when overlapped).
     pub fn end_batch(&mut self) -> Result<BatchTimes, String> {
         let labels = self.batch_labels.take().ok_or("no batch open")?;
         let t = self.vk.end_batch()?;
-        assert_eq!(t.dispatch_ms.len(), labels.len(), "one timestamp interval per recorded dispatch");
-        for (l, ms) in labels.iter().zip(&t.dispatch_ms) {
-            self.prof.add(l, *ms);
+        self.last_batch_barriers = t.barriers;
+        self.last_batch_gpu_ms = t.gpu_ms;
+        if t.dispatch_ms.len() == labels.len() {
+            for (l, ms) in labels.iter().zip(&t.dispatch_ms) {
+                self.prof.add(l, *ms);
+            }
+        } else {
+            for l in &labels {
+                self.prof.add(l, 0.0);
+            }
+            if t.gpu_ms > 0.0 {
+                self.prof.add("batch_gpu", t.gpu_ms);
+            }
         }
         Ok(t)
     }
@@ -367,7 +515,7 @@ impl<'r> GpuFhe<'r> {
         if self.p_gemm_pt.is_none() {
             return Err("gemm_pt needs shaderIntegerDotProduct".into());
         }
-        self.p_gemm_pt = Some(self.vk.add_pipeline(&spv_words(spv), 5, 24)?);
+        self.p_gemm_pt = Some(self.vk.add_pipeline(&spv_words(spv), 4, 24)?);
         self.gemm_pt_tile = tile;
         Ok(())
     }
@@ -411,6 +559,16 @@ impl<'r> GpuFhe<'r> {
         }
         if let Some(p) = self.p_gemm_i8 {
             out.push(("gemm_i8", self.vk.pipeline_stats(p)?));
+        }
+        out.push(("ntt32", self.vk.pipeline_stats(self.p_ntt32)?));
+        out.push(("slot32", self.vk.pipeline_stats(self.p_slot32)?));
+        out.push(("bconv32", self.vk.pipeline_stats(self.p_bconv32)?));
+        out.push(("ks32", self.vk.pipeline_stats(self.p_ks32)?));
+        if let Some(p) = self.p_gemm_pt32 {
+            out.push(("gemm_pt32", self.vk.pipeline_stats(p)?));
+        }
+        if let Some(p) = self.p_gemm_i8_32 {
+            out.push(("gemm_i8_32", self.vk.pipeline_stats(p)?));
         }
         Ok(out)
     }
@@ -464,6 +622,9 @@ impl<'r> GpuFhe<'r> {
 
     pub fn trim(&mut self) {
         for v in std::mem::take(&mut self.pool).into_values().flatten() {
+            self.vk.free(v.buf);
+        }
+        for v in std::mem::take(&mut self.pool32).into_values().flatten() {
             self.vk.free(v.buf);
         }
     }
@@ -521,20 +682,20 @@ impl<'r> GpuFhe<'r> {
         }
         let ngroups = lines >> logs;
         let (gx, groups) = Self::grid(ngroups, 1);
-        let (pipe, aux, k) = match io {
-            NttIo::InPlace => (self.p_ntt, v, 0),
+        let (pipe, aux, k, wmask) = match io {
+            NttIo::InPlace => (self.p_ntt, v, 0, 1u32 << 0),
             NttIo::From(src) => {
                 assert_eq!(src.len, v.len);
-                (self.p_ntt_from, src, 0)
+                (self.p_ntt_from, src, 0, 1u32 << 0)
             }
             NttIo::ModDownInto(u, k) => {
                 assert_eq!(u.len, v.len);
-                (self.p_ntt_md, u, k)
+                (self.p_ntt_md, u, k, 1u32 << 2)
             }
         };
         let mode = inverse as u32 | (cols as u32) << 1;
         let push = Push::default().u32s(&[n as u32, n.trailing_zeros(), mode, self.pb(j), 0, gx, ngroups as u32, logs]).u64s(&[k]);
-        dispatch!(self, label, pipe, &[&v.buf, &self.tab, &aux.buf], &push.0, groups)?;
+        dispatch_rw!(self, label, pipe, &[&v.buf, &self.tab, &aux.buf], wmask, &push.0, groups)?;
         Ok(())
     }
 
@@ -545,7 +706,7 @@ impl<'r> GpuFhe<'r> {
         let (gx, groups) = Self::grid(count, 64);
         let hoff = self.pb(j) + if inverse { TAB_SLOT_INV } else { TAB_SLOT_FWD } as u32;
         let push = Push::default().u32s(&[plane as u32, self.pb(j), hoff, 0, gx, count as u32]);
-        dispatch!(self, label, self.p_slot, &[&v.buf, &self.tab], &push.0, groups)?;
+        dispatch_rw!(self, label, self.p_slot, &[&v.buf, &self.tab], 1u32 << 0, &push.0, groups)?;
         Ok(())
     }
 
@@ -587,8 +748,12 @@ impl<'r> GpuFhe<'r> {
     fn pointwise(&mut self, label: &'static str, op: u32, a: &DVec, b: &DVec, pi: usize, pj: usize, k: [u64; 2]) -> Result<(), String> {
         assert_eq!(a.len, b.len);
         let (gx, groups) = Self::grid(a.len, 64);
+        let wmask = match op {
+            OP_CONVERT | OP_MD_DELTA | OP_COPY => 1u32 << 1,
+            _ => 1u32 << 0,
+        };
         let push = Push::default().u32s(&[op, a.len as u32, gx, self.pb(pi), self.pb(pj), 0]).u64s(&k);
-        dispatch!(self, label, self.p_pw, &[&a.buf, &b.buf, &self.tab], &push.0, groups)?;
+        dispatch_rw!(self, label, self.p_pw, &[&a.buf, &b.buf, &self.tab], wmask, &push.0, groups)?;
         Ok(())
     }
 
@@ -723,7 +888,8 @@ impl<'r> GpuFhe<'r> {
         let push = Push::default()
             .u32s(&[plane as u32, count as u32, gx, self.pb(i), self.pb(targets[0].0), self.pb(t1.0), targets.len() as u32, 0])
             .u64s(&[k0, targets[0].1, t1.1]);
-        dispatch!(self, "slot_conv", self.p_slot_conv, &[&src.buf, &targets[0].2.buf, &t1.2.buf, &self.tab], &push.0, groups)?;
+        let wmask = if targets.len() > 1 { (1u32 << 1) | (1u32 << 2) } else { 1u32 << 1 };
+        dispatch_rw!(self, "slot_conv", self.p_slot_conv, &[&src.buf, &targets[0].2.buf, &t1.2.buf, &self.tab], wmask, &push.0, groups)?;
         Ok(())
     }
 
@@ -847,6 +1013,32 @@ impl<'r> GpuFhe<'r> {
         std::array::from_fn(|k| u64::from_le_bytes(blk[8 * k..8 * k + 8].try_into().unwrap()))
     }
 
+    /// Lanes 0..9 of the single absorbed block of `RVecCt::expand_a_level` for `kk = 0`, prime `j`:
+    /// `seed (32) || "c127ctct_a" (10) || kk (8 at offset 42) || j (8 at offset 50) || ds::KEYGEN (offset 58)`.
+    fn xof_rvec_template(seed: &crate::xof::Digest, j: usize) -> [u64; 9] {
+        let mut blk = [0u8; 72];
+        blk[..32].copy_from_slice(seed);
+        blk[32..42].copy_from_slice(b"c127ctct_a");
+        blk[50..58].copy_from_slice(&(j as u64).to_le_bytes());
+        blk[58] = ds::KEYGEN;
+        std::array::from_fn(|k| u64::from_le_bytes(blk[8 * k..8 * k + 8].try_into().unwrap()))
+    }
+
+    /// Expands `ct.seed_a` for `k` `R`-ciphertexts modulo prime `j` on the GPU (`xof_a.comp`, `pad = 1`),
+    /// avoiding PCIe transfer of `ct.a` (`84-178 MB`). Bit-identical to `RVecCt::expand_a_level`.
+    pub fn expand_rvec_a(&mut self, seed_a: &crate::xof::Digest, j: usize, k: usize, out: &DVec) -> Result<(), String> {
+        let rl = self.ring.rlen();
+        assert_eq!(out.len, k * rl);
+        let p = self.ring.pr[j].p;
+        let (gx, groups) = Self::grid(k, 64);
+        let push = Push::default()
+            .u32s(&[rl as u32, k as u32, 0, gx, 0, 1])
+            .u64s(&[p, p.next_power_of_two().wrapping_sub(1)])
+            .u64s(&Self::xof_rvec_template(seed_a, j));
+        dispatch_rw!(self, "xof_a", self.p_xof, &[&out.buf], 1u32 << 0, &push.0, groups)?;
+        Ok(())
+    }
+
     /// Rows `row0 .. row0 + rows` of the `a` half of `(digit i, prime j)` into `out[..rows * n]`
     /// (`KsKey::a_rows`).
     pub fn expand_a(&mut self, seed: &crate::xof::Digest, i: usize, j: usize, row0: usize, rows: usize, out: &DVec) -> Result<(), String> {
@@ -864,7 +1056,7 @@ impl<'r> GpuFhe<'r> {
             .u32s(&[n as u32, rows as u32, row0 as u32, gx, obase as u32, 0])
             .u64s(&[p, p.next_power_of_two().wrapping_sub(1)])
             .u64s(&Self::xof_template(seed, i, j));
-        dispatch!(self, "xof_a", self.p_xof, &[&out.buf], &push.0, groups)?;
+        dispatch_rw!(self, "xof_a", self.p_xof, &[&out.buf], 1u32 << 0, &push.0, groups)?;
         Ok(())
     }
 
@@ -884,7 +1076,7 @@ impl<'r> GpuFhe<'r> {
                     &dig(0).buf, &dig(1).buf, &key.b[0][j].buf, &key.b[1][j].buf, &a[0][j].buf, &a[1][j].buf, &u[0][j].buf, &u[1][j].buf,
                     &self.tab,
                 ];
-                dispatch!(self, "ks_ip", self.p_ip, &bufs, &push.0, groups)?;
+                dispatch_rw!(self, "ks_ip", self.p_ip, &bufs, (1u32 << 6) | (1u32 << 7), &push.0, groups)?;
             }
             return Ok(());
         }
@@ -916,7 +1108,7 @@ impl<'r> GpuFhe<'r> {
                     &dig(0, j).buf, &dig(1, j).buf, &key.b[0][j].buf, &key.b[1][j].buf, &a_tile[0].buf, &a_tile[1].buf, &u[0][j].buf,
                     &u[1][j].buf, &self.tab,
                 ];
-                match dispatch!(self, "ks_ip", self.p_ip, &bufs, &push.0, groups) {
+                match dispatch_rw!(self, "ks_ip", self.p_ip, &bufs, (1u32 << 6) | (1u32 << 7), &push.0, groups) {
                     Ok(()) => {}
                     Err(e) => {
                         result = Err(e);
@@ -947,7 +1139,7 @@ impl<'r> GpuFhe<'r> {
             &at(0).0.buf, &at(1).0.buf, &at(2).0.buf, &at(3).0.buf, &at(0).1.buf, &at(1).1.buf, &at(2).1.buf, &at(3).1.buf,
             &at(0).2.buf, &at(1).2.buf, &at(2).2.buf, &at(3).2.buf, &u[0].buf, &u[1].buf, &self.tab,
         ];
-        dispatch!(self, "ks_ntt", self.p_ks_ntt, &bufs, &push.0, groups)
+        dispatch_rw!(self, "ks_ntt", self.p_ks_ntt, &bufs, (1u32 << 12) | (1u32 << 13), &push.0, groups)
     }
 
     /// The fused accumulation of the `R2` keys `keys[k]` over the digits `digits[k]` of `c[k]` (left by
@@ -1031,7 +1223,7 @@ impl<'r> GpuFhe<'r> {
         };
         let (gx, groups) = Self::grid(npts, 64);
         let push = Push::default().u32s(&[npts as u32, b.alpha as u32, b.beta as u32, gx]);
-        dispatch!(self, label, pipe, &[&x.buf, &y.buf, &b.t.buf, &b.tb.buf], &push.0, groups)
+        dispatch_rw!(self, label, pipe, &[&x.buf, &y.buf, &b.t.buf, &b.tb.buf], 1u32 << 1, &push.0, groups)
     }
 
     pub fn alloc_qp(&mut self, len: usize) -> Result<DevQp, String> {
@@ -1080,9 +1272,22 @@ impl<'r> GpuFhe<'r> {
 }
 
 impl GpuFhe<'_> {
+    /// Uploads `ct.b` to device VRAM, and expands `ct.a` directly on the GPU via `xof_a.comp` whenever
+    /// `ct.seed_a` is present (saving 2x PCIe upload bandwidth!). Falls back to uploading `ct.a` when unseeded.
     pub fn upload_rvec(&mut self, ct: &RVecCt) -> Result<DevRVec, String> {
         let b = ct.b.iter().map(|v| self.upload(v)).collect::<Result<_, _>>()?;
-        let a = ct.a.iter().map(|v| self.upload(v)).collect::<Result<_, _>>()?;
+        let a = if let Some(seed_a) = &ct.seed_a {
+            let rl = self.ring.rlen();
+            let mut out = Vec::with_capacity(ct.b.len());
+            for j in 0..ct.b.len() {
+                let dv = self.alloc(ct.k * rl)?;
+                self.expand_rvec_a(seed_a, j, ct.k, &dv)?;
+                out.push(dv);
+            }
+            out
+        } else {
+            ct.a.iter().map(|v| self.upload(v)).collect::<Result<_, _>>()?
+        };
         Ok(DevRVec { k: ct.k, b, a })
     }
 
@@ -1096,7 +1301,7 @@ impl GpuFhe<'_> {
         assert!(src.len == kdim * DEG_W * n && dst.len == DEG_W * rtot * kdim && row0 + nrows <= rtot && nrows <= n);
         let (gx, groups) = Self::grid(DEG_W * nrows * kdim, 64);
         let push = Push::default().u32s(&[n as u32, kdim as u32, rtot as u32, row0 as u32, nrows as u32, gx]);
-        dispatch!(self, "gather", self.p_gather, &[&src.buf, &dst.buf], &push.0, groups)?;
+        dispatch_rw!(self, "gather", self.p_gather, &[&src.buf, &dst.buf], 1u32 << 1, &push.0, groups)?;
         Ok(())
     }
 
@@ -1112,7 +1317,7 @@ impl GpuFhe<'_> {
         };
         let groups = [cols.div_ceil(tc) as u32, (2 * n).div_ceil(tr) as u32, DEG_W as u32];
         let bufs = [&gl.buf, &gr.buf, &out[0].buf, &out[1].buf, &out[2].buf, &out[3].buf, &self.tab];
-        dispatch!(self, label, pipe, &bufs, &push.0, groups)?;
+        dispatch_rw!(self, label, pipe, &bufs, 0b0011_1100, &push.0, groups)?;
         Ok(())
     }
 
@@ -1172,13 +1377,15 @@ impl GpuFhe<'_> {
 }
 
 impl GpuFhe<'_> {
+    /// Packs raw signed `int8` weights `w` (`k x n_out`) four consecutive `k` per `u32` (NO `+128` offset —
+    /// `gemm_pt.comp` and `gemm_pt32.comp` use signed `u7 x i8` packed dot4 directly!).
     pub fn upload_weights(&mut self, w: &[i8], k: usize, n_out: usize) -> Result<DevWeights, String> {
         assert_eq!(w.len(), k * n_out);
         let k4 = k.div_ceil(4);
         let mut words = vec![0u32; n_out * k4];
         for kk in 0..k {
             for j in 0..n_out {
-                words[j * k4 + kk / 4] |= ((w[kk * n_out + j] as i32 + 128) as u32) << (8 * (kk % 4));
+                words[j * k4 + kk / 4] |= (w[kk * n_out + j] as u8 as u32) << (8 * (kk % 4));
             }
         }
         let packed: Vec<u64> = words.chunks(2).map(|c| c[0] as u64 | (c.get(1).copied().unwrap_or(0) as u64) << 32).collect();
@@ -1190,8 +1397,9 @@ impl GpuFhe<'_> {
         self.free(w.buf);
     }
 
-    /// `out[j][i] = sum_k w[k][j] src[k][i] mod p_j` for `rows` points (`gemm_pt.comp`: the offset column sum,
-    /// then the GEMM), the device form of `c127_coeff_gemm::coeff_gemm_residues`.
+    /// `out[j][i] = sum_k w[k][j] src[k][i] mod p_j` for `rows` points (`gemm_pt.comp`: signed `u7 x i8`
+    /// dot4 + 2D Infinity-Cache workgroup swizzling, ZERO `colsum()` pass!), the device form of
+    /// `c127_coeff_gemm::coeff_gemm_residues`.
     pub fn gemm_pt(&mut self, j: usize, src: &DVec, rows: usize, w: &DevWeights, out: &DVec) -> Result<(), String> {
         let pipe = self.p_gemm_pt.ok_or("gemm_pt needs shaderIntegerDotProduct")?;
         if src.len != w.k * rows || out.len != w.n_out * rows {
@@ -1201,19 +1409,14 @@ impl GpuFhe<'_> {
         if [w.k * rows, w.n_out * rows, w.n_out * w.k4].iter().any(|&v| v >= 1 << 32) {
             return Err(format!("gemm_pt: K = {}, n_out = {}, {rows} points overflow the kernel's 32-bit indices", w.k, w.n_out));
         }
-        let s = self.alloc(rows)?;
         let pb = self.pb(j);
         let (tr, tc) = self.gemm_pt_tile;
-        for mode in [0u32, 1] {
-            let push = Push::default().u32s(&[rows as u32, w.k as u32, w.n_out as u32, pb, mode, w.k4 as u32]);
-            let bufs = [&src.buf, &w.buf.buf, &s.buf, &out.buf, &self.tab];
-            if mode == 0 {
-                dispatch!(self, "gemm_pt_colsum", pipe, &bufs, &push.0, [rows.div_ceil(256) as u32, 1, 1])?;
-            } else {
-                dispatch!(self, "gemm_pt", pipe, &bufs, &push.0, [w.n_out.div_ceil(tc) as u32, rows.div_ceil(tr) as u32, 1])?;
-            }
-        }
-        self.free(s);
+        let n_rtiles = rows.div_ceil(tr) as u32;
+        let n_ctiles = w.n_out.div_ceil(tc) as u32;
+        let swz = self.gemm_pt_swizzle.max(1).min(n_rtiles.max(1));
+        let push = Push::default().u32s(&[rows as u32, w.k as u32, w.n_out as u32, pb, w.k4 as u32, swz]);
+        let bufs = [&src.buf, &w.buf.buf, &out.buf, &self.tab];
+        dispatch_rw!(self, "gemm_pt", pipe, &bufs, 1u32 << 2, &push.0, [n_ctiles * swz, n_rtiles.div_ceil(swz), 1])?;
         Ok(())
     }
 
@@ -1225,13 +1428,13 @@ impl GpuFhe<'_> {
             return Err(format!("matmul_plain: {} ciphertexts against K = {}", x.k, w.k));
         }
         let out_bound = w.max_col_l1 as f64 * coeff_bound;
-        let lq = (self.ring.q_data() as f64).log2();
+        let lq = self.ring.log2_q(x.b.len());
         if !(coeff_bound >= 0.0 && out_bound.log2() < lq - 1.0) {
             return Err(format!("matmul_plain: output bound 2^{:.1} does not fit Q / 2", out_bound.log2()));
         }
         let rl = self.ring.rlen();
-        let (mut b, mut a) = (Vec::with_capacity(self.ring.l), Vec::with_capacity(self.ring.l));
-        for j in 0..self.ring.l {
+        let (mut b, mut a) = (Vec::with_capacity(x.b.len()), Vec::with_capacity(x.a.len()));
+        for j in 0..x.b.len() {
             for (src, dst) in [(&x.b[j], &mut b), (&x.a[j], &mut a)] {
                 let o = self.alloc(w.n_out * rl)?;
                 self.gemm_pt(j, src, rl, w, &o)?;
@@ -1394,7 +1597,7 @@ impl GpuFhe<'_> {
                 &dig(0).buf, &dig(1).buf, &key.b[0][j].buf, &key.b[1][j].buf, &key.a[0][j].buf, &key.a[1][j].buf, &u[0][j].buf, &u[1][j].buf,
                 &self.tab, kb,
             ];
-            dispatch!(self, "ks_ip_r", self.p_ip_r, &bufs, &push.0, groups)?;
+            dispatch_rw!(self, "ks_ip_r", self.p_ip_r, &bufs, (1u32 << 6) | (1u32 << 7), &push.0, groups)?;
         }
         Ok(())
     }
@@ -1405,7 +1608,7 @@ impl GpuFhe<'_> {
         let push = Push::default().u32s(&[dst.len as u32, gx, self.pb(j), self.ring.n as u32, (rot % DEG_W) as u32, 0, 1, 0]);
         // Mode 1 reads binding 0 and updates binding 6; the others only need to be valid buffers.
         let bufs = [&src.buf, &src.buf, &src.buf, &src.buf, &src.buf, &src.buf, &dst.buf, &src.buf, &self.tab, &self.tab];
-        dispatch!(self, "rot_add", self.p_ip_r, &bufs, &push.0, groups)?;
+        dispatch_rw!(self, "rot_add", self.p_ip_r, &bufs, 1u32 << 6, &push.0, groups)?;
         Ok(())
     }
 
@@ -1455,7 +1658,7 @@ impl GpuFhe<'_> {
         let out = self.alloc(r * rl)?;
         let (gx, groups) = Self::grid(r * rl, 64);
         let push = Push::default().u32s(&[n as u32, rl as u32, (r * rl) as u32, gx]);
-        dispatch!(self, "extract", self.p_extract, &[&zc.buf, &out.buf], &push.0, groups)?;
+        dispatch_rw!(self, "extract", self.p_extract, &[&zc.buf, &out.buf], 1u32 << 1, &push.0, groups)?;
         self.free(zc);
         Ok(out)
     }
@@ -1530,12 +1733,12 @@ impl GpuFhe<'_> {
             let (gx, groups) = Self::grid(rp.len, 64);
             let head = |op: u32, me: &Self| [op, rp.len as u32, gx, me.pb(0), me.pb(1), me.pb(self.ring.l), me.pb(self.ring.out_idx()), 0];
             let push = Push::default().u32s(&head(0, self)).u64s(&k_delta);
-            dispatch!(self, "out_switch", self.p_out, &[&rp.buf, &r1.buf, &delta.buf, &self.tab], &push.0, groups)?;
+            dispatch_rw!(self, "out_switch", self.p_out, &[&rp.buf, &r1.buf, &delta.buf, &self.tab], 1u32 << 2, &push.0, groups)?;
             self.inv(0, Shape::R2, &v0)?;
             self.pointwise("md_fin", OP_MD_FIN, &v0, &delta, 0, 0, [inv, 0])?;
             // The switch writes binding 1; `delta` is reused as its output.
             let push = Push::default().u32s(&head(1, self)).u64s(&k_switch);
-            dispatch!(self, "out_switch", self.p_out, &[&v0.buf, &delta.buf, &rp.buf, &self.tab], &push.0, groups)?;
+            dispatch_rw!(self, "out_switch", self.p_out, &[&v0.buf, &delta.buf, &rp.buf, &self.tab], 1u32 << 1, &push.0, groups)?;
             self.free(v0);
             self.free(r1);
             self.free(rp);
@@ -1642,8 +1845,13 @@ impl GpuFhe<'_> {
     #[allow(clippy::too_many_arguments)]
     fn bsgs(&mut self, op: u32, a: &DVec, b: &DVec, idx: &DVec, j: usize, count: usize, first: bool, k: u64) -> Result<(), String> {
         let (gx, groups) = Self::grid(count, 64);
+        let wmask = match op {
+            0 | 1 => 1u32 << 1,
+            2 => (1u32 << 0) | (1u32 << 1),
+            _ => 1u32 << 0,
+        };
         let push = Push::default().u32s(&[op, count as u32, gx, self.ring.n as u32, self.pb(j), first as u32]).u64s(&[k]);
-        dispatch!(self, "bsgs_index", self.p_bsgs, &[&a.buf, &b.buf, &idx.buf, &self.tab], &push.0, groups)?;
+        dispatch_rw!(self, "bsgs_index", self.p_bsgs, &[&a.buf, &b.buf, &idx.buf, &self.tab], wmask, &push.0, groups)?;
         Ok(())
     }
 
@@ -2645,6 +2853,8 @@ pub mod bench {
                 drop(x);
                 let dy = g.alloc(beta * npts)?;
                 let mut t: Vec<Vec<f64>> = vec![Vec::new(); kernels.len()];
+                let saved_prof = g.profile_dispatches();
+                g.set_profile_dispatches(true);
                 for _ in 0..10 {
                     for (side, &int8) in kernels.iter().enumerate() {
                         g.prof = Profile::default();
@@ -2652,6 +2862,7 @@ pub mod bench {
                         t[side].push(g.prof.ms(if int8 { "bconv_i8" } else { "bconv" }) / 4.0);
                     }
                 }
+                g.set_profile_dispatches(saved_prof);
                 let macs = (alpha * beta * npts) as f64;
                 let bytes = 8 * (alpha + beta) * npts;
                 // The same buffers are converted 4 times per submission: when inputs and outputs fit the 96 MB
@@ -2706,9 +2917,34 @@ pub mod bench {
                 .collect()
         };
         let mut rows: Vec<Row> = Vec::new();
-        // Coefficient GEMM, full occupancy.
-        let (x, w) = (gen(rl * k), gen(k * n_out));
-        let xo = fhe.encrypt_channels(&x, rl, k, &seeds);
+        // Coefficient GEMM, full occupancy. Respect C127_SAMPLE_CAP: when K * rlen exceeds the per-key
+        // sample cap (e.g. throughput benchmark at K = 5120 -> 47M samples), generate synthetic canonical
+        // residues for the matmul timing instead of bypassing the secret-key cap.
+        let w = gen(k * n_out);
+        let xo = if (k * rl) as u64 <= crate::c127_ctct_lora::C127_SAMPLE_CAP - fhe.keys.sk.samples_used() {
+            let x = gen(rl * k);
+            fhe.encrypt_channels(&x, rl, k, &seeds)
+        } else {
+            let mut st_ct = 0x51a7_c127_u64;
+            let mut mk = || -> Vec<Vec<u64>> {
+                (0..ring.l)
+                    .map(|j| {
+                        let p = ring.pr[j].p;
+                        (0..k * rl)
+                            .map(|_| {
+                                st_ct = st_ct.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                                st_ct % p
+                            })
+                            .collect()
+                    })
+                    .collect()
+            };
+            crate::c127_coeff_gemm::ChannelOperand {
+                ct: crate::c127_ctct_lora::RVecCt { k, b: mk(), a: mk(), seed_a: None },
+                t_tok: rl,
+                coeff_bound: 1.5 * fhe.t() as f64,
+            }
+        };
         let c_coef = cpu.then(|| best(reps, || drop(fhe.matmul_plain(&xo, &w, n_out).expect("fits"))));
         // Comparison path: K = 18 k_1 slot-packed channels, blocks of at most n columns.
         let k1 = k.div_ceil(DEG_W);
@@ -3251,6 +3487,8 @@ pub mod bench {
                 ("Amdahl, ks_ntt, every NTT pass and ks_ntt not run", true, &["ks_ntt", "ntt_rows", "ntt_cols"]),
             ];
             let mut t: Vec<Vec<(f64, Vec<(&'static str, f64, u64)>)>> = vec![Vec::new(); variants.len()];
+            let saved_prof = g.profile_dispatches();
+            g.set_profile_dispatches(true);
             for _ in 0..10 {
                 for (v, (_, fuse_ip, stub)) in variants.iter().enumerate() {
                     g.fuse_ip = *fuse_ip;
@@ -3262,6 +3500,7 @@ pub mod bench {
                     t[v].push((g.prof.total(), g.prof.0.iter().map(|(k, e)| (*k, e.0, e.1)).collect()));
                 }
             }
+            g.set_profile_dispatches(saved_prof);
             // A stub label that names no kernel of the unstubbed run of the same schedule would time the whole
             // computation under a stub's name.
             for (v, (what, fuse_ip, stub)) in variants.iter().enumerate() {
@@ -3313,5 +3552,486 @@ pub mod bench {
             g.trim();
         }
         Ok(rows)
+    }
+}
+
+// ============================================================================
+// Native 30-bit `uint32` GPU FHE Pipelines (`p_j < 2^30`, 4 bytes/residue)
+// ============================================================================
+
+impl GpuFhe<'_> {
+    fn tab32(&self) -> Result<&GpuBuffer, String> {
+        self.tab32.as_ref().ok_or_else(|| "30-bit uint32 GPU pipelines require Chain::rns30 (all primes < 2^30)".into())
+    }
+
+    pub fn alloc32(&mut self, len: usize) -> Result<DVec32, String> {
+        if let Some(v) = self.pool32.get_mut(&len).and_then(Vec::pop) {
+            return Ok(v);
+        }
+        Ok(DVec32 { buf: self.vk.alloc(4 * len as u64)?, len })
+    }
+
+    pub fn free32(&mut self, v: DVec32) {
+        self.pool32.entry(v.len).or_default().push(v);
+    }
+
+    pub fn upload32(&mut self, data: &[u32]) -> Result<DVec32, String> {
+        let v = self.alloc32(data.len())?;
+        self.uploaded_bytes += 4 * data.len() as u64;
+        self.vk.upload(&v.buf, as_bytes_u32(data))?;
+        Ok(v)
+    }
+
+    pub fn download32(&mut self, v: &DVec32) -> Result<Vec<u32>, String> {
+        let mut out = vec![0u32; v.len];
+        self.vk.download(&v.buf, as_bytes_u32_mut(&mut out))?;
+        Ok(out)
+    }
+
+    /// 30-bit `uint32` Negacyclic NTT / INTT (`ntt32.comp`, 8192-word LDS -> 2x lines/workgroup).
+    pub fn ntt32(&mut self, label: &'static str, j: usize, v: &DVec32, cols: bool, inverse: bool) -> Result<(), String> {
+        let n = self.ring.n;
+        assert!(v.len % n == 0 && (!cols || v.len % (n * n) == 0));
+        let lines = v.len / n;
+        let want = if cols { self.col_strip } else { self.row_strip };
+        let mut logs = 0u32;
+        while (2usize << logs) <= want && (n << (logs + 1)) <= 8192 && (if cols { n } else { lines }) % (2 << logs) == 0 {
+            logs += 1;
+        }
+        let ngroups = lines >> logs;
+        let (gx, groups) = Self::grid(ngroups, 1);
+        let mode = inverse as u32 | (cols as u32) << 1;
+        let push = Push::default().u32s(&[n as u32, n.trailing_zeros(), mode, self.pb(j), 0, gx, ngroups as u32, logs]);
+        let tab32 = self.tab32()? as *const GpuBuffer;
+        // SAFETY: `self.tab32` is immutable for the lifetime of `GpuFhe`.
+        let tab32_ref = unsafe { &*tab32 };
+        dispatch_rw!(self, label, self.p_ntt32, &[&v.buf, tab32_ref], 1u32 << 0, &push.0, groups)
+    }
+
+    /// 30-bit `uint32` zero-spill W-slot CRT transform (`slot32.comp`).
+    pub fn slot32(&mut self, label: &'static str, j: usize, v: &DVec32, plane: usize, inverse: bool) -> Result<(), String> {
+        assert_eq!(v.len % (DEG_W * plane), 0);
+        let count = v.len / DEG_W;
+        let (gx, groups) = Self::grid(count, 64);
+        let hoff = self.pb(j) + if inverse { TAB_SLOT_INV } else { TAB_SLOT_FWD } as u32;
+        let push = Push::default().u32s(&[plane as u32, self.pb(j), hoff, 0, gx, count as u32]);
+        let tab32 = self.tab32()? as *const GpuBuffer;
+        let tab32_ref = unsafe { &*tab32 };
+        dispatch_rw!(self, label, self.p_slot32, &[&v.buf, tab32_ref], 1u32 << 0, &push.0, groups)
+    }
+
+    /// 30-bit `uint32` plaintext-weight GEMM (`gemm_pt32.comp`): `NCHUNK = 5` signed `u7 x i8` dot4,
+    /// `64 x 64` tile, 2D Infinity-Cache swizzling, 0 `colsum()` pass, 4 bytes/residue!
+    pub fn gemm_pt32(&mut self, j: usize, src: &DVec32, rows: usize, w: &DevWeights, out: &DVec32) -> Result<(), String> {
+        let pipe = self.p_gemm_pt32.ok_or("gemm_pt32 needs shaderIntegerDotProduct")?;
+        if src.len != w.k * rows || out.len != w.n_out * rows {
+            return Err(format!("gemm_pt32: mismatched buffer sizes {} / {}", src.len, out.len));
+        }
+        let pb = self.pb(j);
+        let (tr, tc) = (64usize, 32usize);
+        let n_rtiles = rows.div_ceil(tr) as u32;
+        let n_ctiles = w.n_out.div_ceil(tc) as u32;
+        let swz = self.gemm_pt_swizzle.max(1).min(n_rtiles.max(1));
+        let push = Push::default().u32s(&[rows as u32, w.k as u32, w.n_out as u32, pb, w.k4 as u32, swz]);
+        let tab32 = self.tab32()? as *const GpuBuffer;
+        let tab32_ref = unsafe { &*tab32 };
+        dispatch_rw!(self, "gemm_pt32", pipe, &[&src.buf, &w.buf.buf, &out.buf, tab32_ref], 1u32 << 2, &push.0, [n_ctiles * swz, n_rtiles.div_ceil(swz), 1])
+    }
+
+    /// 30-bit `uint32` `ct x ct` tensor GEMM (`gemm_i8_32.comp`): 4 bytes -> 16 dot4s (3.06x fewer than 54-bit!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_i8_32(&mut self, j: usize, gl: &DVec32, gr: &DVec32, cols: usize, kdim: usize, mode: u32, r: usize, rp: usize, out: [&DVec32; 4]) -> Result<(), String> {
+        let pipe = self.p_gemm_i8_32.ok_or("gemm_i8_32 needs shaderIntegerDotProduct")?;
+        let n = self.ring.n;
+        let push = Push::default().u32s(&[n as u32, cols as u32, kdim as u32, self.pb(j), mode, r as u32, rp as u32]);
+        let groups = [cols.div_ceil(32) as u32, (2 * n).div_ceil(32) as u32, DEG_W as u32];
+        let tab32 = self.tab32()? as *const GpuBuffer;
+        let tab32_ref = unsafe { &*tab32 };
+        let bufs = [&gl.buf, &gr.buf, &out[0].buf, &out[1].buf, &out[2].buf, &out[3].buf, tab32_ref];
+        dispatch_rw!(self, "gemm_i8_32", pipe, &bufs, 0b0011_1100, &push.0, groups)
+    }
+
+    /// Builds and uploads a 30-bit `bconv32.comp` conversion table from source primes `q` to target primes `p`.
+    pub fn upload_bconv32(&mut self, q: &[u32], p: &[u32]) -> Result<DevBconv32, String> {
+        let (a, b) = (q.len(), p.len());
+        assert!(a >= 1 && a <= 64 && b >= 1);
+        let mut tbl = Vec::with_capacity(4 * a + 3 * b + a * b);
+        let mut h_src = Vec::with_capacity(a);
+        for (i, &qi) in q.iter().enumerate() {
+            let (mui, _) = mont32_params(qi);
+            let qhat = q.iter().enumerate().filter(|&(o, _)| o != i).fold(1u64, |acc, (_, &qo)| (acc * (qo as u64 % qi as u64)) % qi as u64);
+            let qhat_inv = invmod(qhat, qi as u64) as u32;
+            let hi = qi / 2;
+            h_src.push(hi);
+            tbl.extend_from_slice(&[qi, mui, to_mont32(qhat_inv, qi), hi]);
+        }
+        let mut m_mat = vec![0u32; b * a];
+        for (j, &pj) in p.iter().enumerate() {
+            let (muj, _) = mont32_params(pj);
+            let mut hj_sum = 0u64;
+            for (i, &qi) in q.iter().enumerate() {
+                let qhat_j = q.iter().enumerate().filter(|&(o, _)| o != i).fold(1u64, |acc, (_, &qo)| (acc * (qo as u64 % pj as u64)) % pj as u64);
+                m_mat[j * a + i] = to_mont32(qhat_j as u32, pj);
+                hj_sum = (hj_sum + (h_src[i] as u64) * qhat_j) % pj as u64;
+                let _ = qi;
+            }
+            tbl.extend_from_slice(&[pj, muj, hj_sum as u32]);
+        }
+        tbl.extend_from_slice(&m_mat);
+        Ok(DevBconv32 { alpha: a, beta: b, t: self.upload32(&tbl)? })
+    }
+
+    pub fn free_bconv32(&mut self, b: DevBconv32) {
+        self.free32(b.t);
+    }
+
+    /// 30-bit `uint32` arbitrary-`(alpha, beta)` RNS basis conversion (`bconv32.comp`).
+    pub fn bconv32(&mut self, b: &DevBconv32, x: &DVec32, y: &DVec32, npts: usize) -> Result<(), String> {
+        assert!(x.len >= b.alpha * npts && y.len >= b.beta * npts);
+        let (gx, groups) = Self::grid(npts, 64);
+        let push = Push::default().u32s(&[npts as u32, b.alpha as u32, b.beta as u32, gx]);
+        dispatch_rw!(self, "bconv32", self.p_bconv32, &[&x.buf, &y.buf, &b.t.buf], 1u32 << 1, &push.0, groups)
+    }
+
+    /// 30-bit `uint32` arbitrary-`L` key-switching inner product (`ks32.comp`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ks_acc32(&mut self, j: usize, d: &DVec32, kb: &DVec32, ka: &DVec32, u0: &DVec32, u1: &DVec32, first: bool) -> Result<(), String> {
+        let count = d.len;
+        let (gx, groups) = Self::grid(count, 64);
+        let push = Push::default().u32s(&[count as u32, gx, self.pb(j), first as u32]);
+        let tab32 = self.tab32()? as *const GpuBuffer;
+        let tab32_ref = unsafe { &*tab32 };
+        dispatch_rw!(self, "ks32", self.p_ks32, &[&d.buf, &kb.buf, &ka.buf, &u0.buf, &u1.buf, tab32_ref], (1u32 << 3) | (1u32 << 4), &push.0, groups)
+    }
+
+    /// 30-bit `uint32` on-GPU `seed_a` expansion directly into `DVec32` (`xof_a32.comp`, `mode = 1`).
+    pub fn expand_rvec_a32(&mut self, seed_a: &crate::xof::Digest, j: usize, k: usize, out: &DVec32) -> Result<(), String> {
+        let rl = self.ring.rlen();
+        assert_eq!(out.len, k * rl);
+        let p = self.ring.pr[j].p;
+        let (gx, groups) = Self::grid(k, 64);
+        let push = Push::default()
+            .u32s(&[rl as u32, k as u32, 0, gx, 0, 1])
+            .u64s(&[p, p.next_power_of_two().wrapping_sub(1)])
+            .u64s(&Self::xof_rvec_template(seed_a, j));
+        dispatch_rw!(self, "xof_a32", self.p_xof32, &[&out.buf], 1u32 << 0, &push.0, groups)
+    }
+}
+
+/// Bit-exact gate and benchmark suite for the 30-bit `uint32` GPU FHE datapath (`ntt32`, `slot32`,
+/// `gemm_pt32`, `gemm_i8_32`, `bconv32`, `ks32`, `xof_a32`) and upgraded 54-bit `gemm_pt` + hazard barriers.
+pub mod rns30_gpu {
+    use super::*;
+    use crate::c127_coeff_gemm::coeff_gemm_residues;
+    use crate::c127_ctct_lora::{Chain, RVecCt};
+    use crate::xof::SeedSource;
+
+    pub fn gate_30bit(g: &mut GpuFhe) -> Result<Vec<(String, usize, usize)>, String> {
+        let ring = g.ring;
+        assert!(ring.is_rns30());
+        let (n, rl) = (ring.n, ring.rlen());
+        let mut checks = Vec::new();
+        let mut st = 0x3030_F4E1_ABCD_1234u64;
+        let mut nxt = || {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            st
+        };
+
+        // 1. ntt32 (forward + inverse, rows + cols) bit-exact vs CPU FastNtt
+        let p0 = ring.pr[0].p as u32;
+        let raw_r: Vec<u32> = (0..rl).map(|_| (nxt() % p0 as u64) as u32).collect();
+        let mut cpu_ntt: Vec<u64> = raw_r.iter().map(|&v| v as u64).collect();
+        ring.pr[0].ntt_rows(&mut cpu_ntt, false);
+        let d_ntt = g.upload32(&raw_r)?;
+        g.ntt32("ntt32_fwd", 0, &d_ntt, false, false)?;
+        let gpu_fwd = g.download32(&d_ntt)?;
+        let mism_fwd = gpu_fwd.iter().zip(&cpu_ntt).filter(|(&a, &b)| a as u64 != b).count();
+        checks.push(("ntt32 forward rows vs CPU".into(), rl, mism_fwd));
+        g.ntt32("ntt32_inv", 0, &d_ntt, false, true)?;
+        let gpu_inv = g.download32(&d_ntt)?;
+        let mism_inv = gpu_inv.iter().zip(&raw_r).filter(|(&a, &b)| a != b).count();
+        checks.push(("ntt32 roundtrip inv(fwd(x)) == x".into(), rl, mism_inv));
+        g.free32(d_ntt);
+
+        // 2. slot32 (forward + inverse) bit-exact vs CPU SlotConv (converting between Mont64 and Mont32)
+        let (mu0, _) = mont32_params(p0);
+        let plain_r: Vec<u32> = (0..rl).map(|_| (nxt() % p0 as u64) as u32).collect();
+        let m32_in: Vec<u32> = plain_r.iter().map(|&v| to_mont32(v, p0)).collect();
+        let mut m64_cpu: Vec<u64> = plain_r.iter().map(|&v| ring.pr[0].ctx().to_mont(v as u64)).collect();
+        ring.pr[0].slot_apply(false, &mut m64_cpu, n);
+        let cpu_slot_plain: Vec<u32> = m64_cpu.iter().map(|&v| ring.pr[0].ctx().from_mont(v) as u32).collect();
+        let d_sl = g.upload32(&m32_in)?;
+        g.slot32("slot32_fwd", 0, &d_sl, n, false)?;
+        let gpu_sl_plain: Vec<u32> = g.download32(&d_sl)?.into_iter().map(|v| from_mont32(v, p0, mu0)).collect();
+        let mism_sl = gpu_sl_plain.iter().zip(&cpu_slot_plain).filter(|(&a, &b)| a != b).count();
+        checks.push(("slot32 forward vs CPU SlotConv".into(), rl, mism_sl));
+        g.slot32("slot32_inv", 0, &d_sl, n, true)?;
+        let gpu_sl_rt: Vec<u32> = g.download32(&d_sl)?.into_iter().map(|v| from_mont32(v, p0, mu0)).collect();
+        let mism_sl_rt = gpu_sl_rt.iter().zip(&plain_r).filter(|(&a, &b)| a != b).count();
+        checks.push(("slot32 roundtrip inv(fwd(x)) == x".into(), rl, mism_sl_rt));
+        g.free32(d_sl);
+
+        // 3. gemm_pt32 (signed u7 x i8 dot4 + 2D IC swizzle, 0 colsum) bit-exact vs CPU coeff_gemm_residues
+        let (k, n_out) = (67usize, 133usize);
+        let src_u32: Vec<u32> = (0..k * rl).map(|i| match i % 5 { 0 => 0, 1 => p0 - 1, _ => (nxt() % p0 as u64) as u32 }).collect();
+        let src_u64: Vec<u64> = src_u32.iter().map(|&v| v as u64).collect();
+        let w: Vec<i8> = (0..k * n_out).map(|i| match i % 7 { 0 => -128, 1 => 127, _ => (nxt() % 256) as u8 as i8 }).collect();
+        let cpu_pt = coeff_gemm_residues(ring.pr[0].ctx(), p0 as u64, &src_u64, k, rl, &w, n_out);
+        let d_src = g.upload32(&src_u32)?;
+        let dw = g.upload_weights(&w, k, n_out)?;
+        let d_out = g.alloc32(n_out * rl)?;
+        g.gemm_pt32(0, &d_src, rl, &dw, &d_out)?;
+        let gpu_pt = g.download32(&d_out)?;
+        let mism_pt = gpu_pt.iter().zip(&cpu_pt).filter(|(&a, &b)| a as u64 != b).count();
+        checks.push(("gemm_pt32 (u7 x i8 + IC swizzle) vs CPU".into(), n_out * rl, mism_pt));
+        g.free32(d_src);
+        g.free32(d_out);
+        g.free_weights(dw);
+
+        // 4. gemm_i8_32 (4-byte 16-dot4 tensor GEMM) bit-exact vs u64 reference
+        let kdim = 37usize;
+        let n2 = 2 * n;
+        let gl_plain: Vec<u32> = (0..DEG_W * n2 * kdim).map(|_| (nxt() % p0 as u64) as u32).collect();
+        let gr_plain: Vec<u32> = (0..DEG_W * n2 * kdim).map(|_| (nxt() % p0 as u64) as u32).collect();
+        let gl_m32: Vec<u32> = gl_plain.iter().map(|&v| to_mont32(v, p0)).collect();
+        let gr_m32: Vec<u32> = gr_plain.iter().map(|&v| to_mont32(v, p0)).collect();
+        let d_gl = g.upload32(&gl_m32)?;
+        let d_gr = g.upload32(&gr_m32)?;
+        let o0 = g.alloc32(ring.r2len())?;
+        let o1 = g.alloc32(ring.r2len())?;
+        let o2 = g.alloc32(ring.r2len())?;
+        let o3 = g.alloc32(ring.r2len())?;
+        g.gemm_i8_32(0, &d_gl, &d_gr, n2, kdim, 0, 0, 0, [&o0, &o1, &o2, &o3])?;
+        let g0: Vec<u32> = g.download32(&o0)?.into_iter().map(|v| from_mont32(v, p0, mu0)).collect();
+        let mut mism_t = 0usize;
+        for l in 0..DEG_W {
+            for x in 0..n.min(4) {
+                for z in 0..n.min(8) {
+                    let mut sum = 0u128;
+                    for kk in 0..kdim {
+                        sum += gl_plain[(l * n2 + x) * kdim + kk] as u128 * gr_plain[(l * n2 + z) * kdim + kk] as u128;
+                    }
+                    let want = (sum % p0 as u128) as u32;
+                    if g0[(l * n + x) * n + z] != want {
+                        mism_t += 1;
+                    }
+                }
+            }
+        }
+        checks.push(("gemm_i8_32 (16-dot4 tensor) vs exact reference".into(), DEG_W * n.min(4) * n.min(8), mism_t));
+        g.free32(d_gl);
+        g.free32(d_gr);
+        for o in [o0, o1, o2, o3] { g.free32(o); }
+
+        // 5. bconv32 (6 -> 2 multi-limb basis conversion) bit-exact vs exact centered CRT reference
+        let (alpha, beta) = (ring.l.min(6), ring.specials.len().min(2));
+        let qs: Vec<u32> = (0..alpha).map(|i| ring.pr[i].p as u32).collect();
+        let ps: Vec<u32> = (0..beta).map(|j| ring.pr[ring.l + j].p as u32).collect();
+        let npts = 513usize;
+        let mut x_bc = Vec::with_capacity(alpha * npts);
+        for &qi in &qs {
+            for _ in 0..npts {
+                x_bc.push((nxt() % qi as u64) as u32);
+            }
+        }
+        let db32 = g.upload_bconv32(&qs, &ps)?;
+        let dx32 = g.upload32(&x_bc)?;
+        let dy32 = g.alloc32(beta * npts)?;
+        g.bconv32(&db32, &dx32, &dy32, npts)?;
+        let gy32 = g.download32(&dy32)?;
+        let mut mism_bc = 0usize;
+        // Exact CPU centered fast basis conversion check
+        for pt in 0..npts {
+            let cs: Vec<i64> = (0..alpha)
+                .map(|i| {
+                    let qi = qs[i] as u64;
+                    let qhat = (0..alpha).filter(|&o| o != i).fold(1u64, |acc, o| (acc * (qs[o] as u64 % qi)) % qi);
+                    let qhat_inv = invmod(qhat, qi);
+                    let c = (x_bc[i * npts + pt] as u64 * qhat_inv) % qi;
+                    let c_shifted = (c + qi / 2) % qi;
+                    c_shifted as i64 - (qi / 2) as i64
+                })
+                .collect();
+            for j in 0..beta {
+                let pj = ps[j] as i128;
+                let mut acc = 0i128;
+                for i in 0..alpha {
+                    let qhat_j = (0..alpha).filter(|&o| o != i).fold(1u64, |acc, o| (acc * (qs[o] as u64 % ps[j] as u64)) % ps[j] as u64) as i128;
+                    acc += cs[i] as i128 * qhat_j;
+                }
+                let want = acc.rem_euclid(pj) as u32;
+                if gy32[j * npts + pt] != want {
+                    mism_bc += 1;
+                }
+            }
+        }
+        checks.push((format!("bconv32 ({alpha} -> {beta}) vs exact centered CRT"), beta * npts, mism_bc));
+        g.free_bconv32(db32);
+        g.free32(dx32);
+        g.free32(dy32);
+
+        // 6. ks32 (arbitrary-L 30-bit key-switching inner product across 6 digits)
+        let cnt = rl;
+        let d_u0 = g.alloc32(cnt)?;
+        let d_u1 = g.alloc32(cnt)?;
+        let mut want0 = vec![0u64; cnt];
+        let mut want1 = vec![0u64; cnt];
+        for dig in 0..ring.l {
+            let dv: Vec<u32> = (0..cnt).map(|_| (nxt() % p0 as u64) as u32).collect();
+            let kb: Vec<u32> = (0..cnt).map(|_| (nxt() % p0 as u64) as u32).collect();
+            let ka: Vec<u32> = (0..cnt).map(|_| (nxt() % p0 as u64) as u32).collect();
+            for i in 0..cnt {
+                want0[i] = (want0[i] + dv[i] as u64 * kb[i] as u64) % p0 as u64;
+                want1[i] = (want1[i] + dv[i] as u64 * ka[i] as u64) % p0 as u64;
+            }
+            let dd = g.upload32(&dv.iter().map(|&v| to_mont32(v, p0)).collect::<Vec<_>>())?;
+            let dkb = g.upload32(&kb.iter().map(|&v| to_mont32(v, p0)).collect::<Vec<_>>())?;
+            let dka = g.upload32(&ka.iter().map(|&v| to_mont32(v, p0)).collect::<Vec<_>>())?;
+            g.ks_acc32(0, &dd, &dkb, &dka, &d_u0, &d_u1, dig == 0)?;
+            g.free32(dd);
+            g.free32(dkb);
+            g.free32(dka);
+        }
+        let gu0: Vec<u32> = g.download32(&d_u0)?.into_iter().map(|v| from_mont32(v, p0, mu0)).collect();
+        let gu1: Vec<u32> = g.download32(&d_u1)?.into_iter().map(|v| from_mont32(v, p0, mu0)).collect();
+        let mism_ks = gu0.iter().zip(&want0).filter(|(&a, &b)| a as u64 != b).count()
+            + gu1.iter().zip(&want1).filter(|(&a, &b)| a as u64 != b).count();
+        checks.push((format!("ks32 ({}-digit arbitrary-L) vs CPU", ring.l), 2 * cnt, mism_ks));
+        g.free32(d_u0);
+        g.free32(d_u1);
+
+        // 7. xof_a32 (on-GPU seed_a expansion directly into uint32) bit-exact vs CPU RVecCt::expand_a_level
+        let seed_a = SeedSource::FixedForBenchmark(b"xof32-gate").draw(b"seed");
+        let k_xof = 11usize;
+        let cpu_a = RVecCt::expand_a_level(ring, &seed_a, k_xof, 2);
+        let d_a0 = g.alloc32(k_xof * rl)?;
+        let d_a1 = g.alloc32(k_xof * rl)?;
+        g.expand_rvec_a32(&seed_a, 0, k_xof, &d_a0)?;
+        g.expand_rvec_a32(&seed_a, 1, k_xof, &d_a1)?;
+        let ga0 = g.download32(&d_a0)?;
+        let ga1 = g.download32(&d_a1)?;
+        let mism_xof = ga0.iter().zip(&cpu_a[0]).filter(|(&a, &b)| a as u64 != b).count()
+            + ga1.iter().zip(&cpu_a[1]).filter(|(&a, &b)| a as u64 != b).count();
+        checks.push(("xof_a32 on-GPU seed_a expansion vs CPU".into(), 2 * k_xof * rl, mism_xof));
+        g.free32(d_a0);
+        g.free32(d_a1);
+
+        Ok(checks)
+    }
+
+    /// Runs the 30-bit GPU bit-exact gate + multi-limb RX 6750 XT performance benchmark (called from
+    /// ignored test `rns30_gpu_gate_and_bench` on the GPU host).
+    pub fn run_30bit_gate_and_bench_json() -> Result<String, String> {
+        let n = 512usize;
+        let chain = Chain::rns30(n, 6, 2);
+        let ring = C127Ring::with_chain(n, &chain);
+        let mut g = GpuFhe::new(&ring)?;
+        let checks = gate_30bit(&mut g)?;
+        let all_ok = checks.iter().all(|c| c.2 == 0);
+        if !all_ok {
+            return Err(format!("30-bit GPU gate failed: {checks:?}"));
+        }
+        let rl = ring.rlen(); // 9216
+        let (k, n_out) = (5120usize, 5120usize);
+        let mut st = 0x5EED_3030u64;
+        let mut nxt = || { st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); st };
+        let w: Vec<i8> = (0..k * n_out).map(|_| (nxt() % 256) as u8 as i8).collect();
+        let dw = g.upload_weights(&w, k, n_out)?;
+        let p0 = ring.pr[0].p as u32;
+        let src32: Vec<u32> = (0..k * rl).map(|_| (nxt() % p0 as u64) as u32).collect();
+        let d_src32 = g.upload32(&src32)?;
+        let d_out32 = g.alloc32(n_out * rl)?;
+
+        // Measure swizzled vs unswizzled 30-bit gemm_pt32 (1 limb, 9216 x 5120 x 5120).
+        let mut bench_gemm_pt32 = |swz: u32| -> Result<f64, String> {
+            g.gemm_pt_swizzle = swz;
+            let mut best = f64::INFINITY;
+            for _ in 0..3 {
+                let t0 = Instant::now();
+                g.batched(|g| g.gemm_pt32(0, &d_src32, rl, &dw, &d_out32))?;
+                best = best.min(t0.elapsed().as_secs_f64() * 1e3);
+            }
+            Ok(best)
+        };
+        let pt32_noswz_ms = bench_gemm_pt32(1)?;
+        let pt32_swz8_ms = bench_gemm_pt32(8)?;
+        g.free32(d_src32);
+        g.free32(d_out32);
+        g.free_weights(dw);
+
+        // Measure 30-bit ntt32 & slot32 on one R2 component (4,718,592 words = 18.87 MB).
+        let r2 = ring.r2len();
+        let d_r2 = g.alloc32(r2)?;
+        let mut best_ntt32_r = f64::INFINITY;
+        let mut best_slot32 = f64::INFINITY;
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            g.batched(|g| g.ntt32("ntt32", 0, &d_r2, false, false))?;
+            best_ntt32_r = best_ntt32_r.min(t0.elapsed().as_secs_f64() * 1e3);
+            let t0 = Instant::now();
+            g.batched(|g| g.slot32("slot32", 0, &d_r2, n * n, false))?;
+            best_slot32 = best_slot32.min(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        g.free32(d_r2);
+
+        // Measure overlapped hazard-only batch vs serialized per-dispatch timestamps across 6 independent primes!
+        let mut d_vecs = Vec::new();
+        for _ in 0..6 { d_vecs.push(g.alloc32(rl * 32)?); }
+        let run_6primes = |g: &mut GpuFhe, prof: bool| -> Result<(f64, u64), String> {
+            g.set_profile_dispatches(prof);
+            let mut best = f64::INFINITY;
+            let mut bars = 0;
+            for _ in 0..5 {
+                let t0 = Instant::now();
+                g.batched(|g| {
+                    for j in 0..6 {
+                        g.ntt32("ntt32", j, &d_vecs[j], false, false)?;
+                    }
+                    for j in 0..6 {
+                        g.slot32("slot32", j, &d_vecs[j], n, false)?;
+                    }
+                    Ok(())
+                })?;
+                best = best.min(t0.elapsed().as_secs_f64() * 1e3);
+                bars = g.last_batch_barriers;
+            }
+            Ok((best, bars))
+        };
+        let (ov_ms, ov_bars) = run_6primes(&mut g, false)?;
+        let (ser_ms, ser_bars) = run_6primes(&mut g, true)?;
+        for v in d_vecs { g.free32(v); }
+        g.trim();
+
+        // Check pipeline scratch spill stats if DPW_VK_PIPELINE_STATS=1 is set.
+        let stats_str = match g.kernel_stats() {
+            Ok(st) => st
+                .into_iter()
+                .map(|(k, v)| {
+                    let inner: Vec<String> = v.into_iter().map(|(kk, vv)| format!("\"{}\":\"{}\"", kk, vv.replace('"', "'"))).collect();
+                    format!("\"{k}\":{{{}}}", inner.join(","))
+                })
+                .collect::<Vec<_>>()
+                .join(","),
+            Err(_) => String::new(),
+        };
+
+        let chk_json: Vec<String> = checks.iter().map(|(nm, len, m)| format!("{{\"name\":\"{nm}\",\"len\":{len},\"mismatches\":{m}}}")).collect();
+        Ok(format!(
+            "{{\"device\":\"{}\",\"n\":{n},\"l_data\":6,\"l_special\":2,\"gate_ok\":{all_ok},\"gate_checks\":[{}],\"gemm_pt32_5120x5120_9216tok_1limb_noswz_ms\":{pt32_noswz_ms:.3},\"gemm_pt32_5120x5120_9216tok_1limb_swz8_ms\":{pt32_swz8_ms:.3},\"ntt32_r2_rows_ms\":{best_ntt32_r:.3},\"slot32_r2_ms\":{best_slot32:.3},\"batch6_overlapped_ms\":{ov_ms:.3},\"batch6_overlapped_barriers\":{ov_bars},\"batch6_serialized_ms\":{ser_ms:.3},\"batch6_serialized_barriers\":{ser_bars},\"pipeline_stats\":{{{stats_str}}}}}",
+            g.device_name(),
+            chk_json.join(",")
+        ))
+    }
+}
+
+#[cfg(test)]
+mod rns30_gpu_tests {
+    use super::rns30_gpu;
+
+    #[test]
+    #[ignore = "requires Vulkan 1.3 GPU hardware (run with -- --ignored --nocapture)"]
+    fn rns30_gpu_gate_and_bench() {
+        let json = rns30_gpu::run_30bit_gate_and_bench_json().expect("30-bit GPU gate and bench");
+        println!("{json}");
     }
 }
