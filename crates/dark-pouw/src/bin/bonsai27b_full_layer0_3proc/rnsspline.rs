@@ -265,6 +265,26 @@ struct DealtElem {
 }
 
 /// The honest decomposition of `A + B` for one element (`fb = F`, `kb = K`).
+/// Exact bytes (all custodians, flush digests excluded) of one [`Party::spline_v2`] call on `n` elements of table `t`,
+/// itemized: the two evaluators' key correction words, the dealt bits and masks, the input opening, the MAC-half
+/// opening, the square tuples, their openings, and the zero test's hand-over.
+pub(super) fn gate_bytes(t: &VecSplineTable, n: usize) -> Vec<(&'static str, u64)> {
+    let (l, fb) = (t.payload_len() as u64, t.frac_bits as u64);
+    let n = n as u64;
+    let nbit = fb + 2;
+    let nsq = nbit + 4 + (l == 3) as u64;
+    let nzt = nbit + 6;
+    vec![
+        ("keys", 2 * (Vdpf2Key::key_bytes(t.k_bits, 2 * l as usize, 2 * l as usize) as u64 - 16) * n),
+        ("dealt", 8 * 4 * (nbit + 1) * n),
+        ("opening", 80 * n),
+        ("mac_half", 32 * n),
+        ("sq_tuples", 8 * 6 * nsq * n),
+        ("sq_openings", 8 * 10 * nsq * n),
+        ("zero_test", 8 * 2 * nzt * n),
+    ]
+}
+
 fn decompose(a: u64, b: u64, fb: usize, kb: usize, hint: bool) -> DealtElem {
     let h = 1u64 << fb;
     let s = (a & (h - 1)) + (b & (h - 1));
@@ -1116,16 +1136,7 @@ mod tests {
     /// output is `f(v)`, with shift `9` it is `f(t)` for the truncation `t` of the opening.
     #[test]
     fn one_tick_tables_are_read_exactly() {
-        let f = |y: i64| y * y - 3 * y + (y >= 5) as i64 * 1000;
-        let k = 4096usize;
-        let (mut c0, mut c1) = (vec![0u64; k], vec![0u64; k]);
-        for bk in 0..k {
-            let y = -2048 + bk as i64;
-            let prev = if bk == 0 { f(-2048 + 4095) } else { f(y - 1) };
-            c0[bk] = fp_from_i128(f(y) as i128);
-            c1[bk] = fp_from_i128((f(y) - prev) as i128);
-        }
-        let t = VecSplineTable { k_bits: 12, frac_bits: 0, degree: 1, out_bits: 0, x_min: -2048.0, width: 4096.0, c: vec![c0, c1] };
+        let (t, f) = one_tick_table();
         for s in [0u32, 9] {
             let spec = Spec::one(t.clone(), s, 12 + s);
             let xs: Vec<i128> = [-2040i128, -1, 0, 4, 5, 6, 2000, 2040].iter().map(|&y| (y << s) + if s > 0 { 300 } else { 0 }).collect();
@@ -1150,12 +1161,9 @@ mod tests {
     }
 
     /// Every table, `tab_of` and input scale of the Bonsai block, as `layer.rs` builds them (`Plan::new`, the `sto` and
-    /// `rsqrt_wide` call sites; restated here because this module is also compiled into binaries without `layer.rs`):
-    /// silu64 (conv and `z` sites), silu16, sigmoid, three per-head gate tables with `tab_of`, exp, and the four
-    /// `rsqrt_wide` seed tables, on in-window inputs. Each output is exactly the predicted table value; `spline_to_v2` at
-    /// the conv site is within two output units of it.
-    #[test]
-    fn bonsai_block_tables_are_exact_in_window() {
+    /// `rsqrt_wide` call sites; restated here because this module is also compiled into binaries without `layer.rs`),
+    /// with in-window test points (in input units).
+    fn block_sites() -> Vec<(&'static str, Spec, Vec<f64>)> {
         // layer.rs: FN, FQ, FROT, FCW, FDW; model.rs: silu, sigmoid, softplus.
         const FN: u32 = 16;
         const LFQ: u32 = 16;
@@ -1173,7 +1181,7 @@ mod tests {
         };
         let rs = [rsq(4.0, 48, 51), rsq(4096.0, 32, 45), rsq(128.0, 44, 52), rsq(2048.0, 40, 52)];
         let cfrac = FN + FROT + LFQ + FCW;
-        let mut sites: Vec<(&str, Spec, Vec<f64>)> = vec![
+        let mut sites: Vec<(&'static str, Spec, Vec<f64>)> = vec![
             ("silu64 conv", Spec::one(VecSplineTable::quad256(-64.0, 128.0, silu), cfrac, cfrac + 6), vec![-50.0, -3.3, 0.01, 7.5, 40.0]),
             ("silu64 z", Spec::one(VecSplineTable::quad256(-64.0, 128.0, silu), FN + FROT + LFQ, FN + FROT + LFQ + 6), vec![-20.0, 0.7, 13.0]),
             ("silu16", Spec::one(VecSplineTable::quad256(-16.0, 32.0, silu), FN + FROT + LFQ, FN + FROT + LFQ + 4), vec![-9.0, -0.2, 3.1, 14.0]),
@@ -1185,6 +1193,34 @@ mod tests {
             let w = t.width;
             sites.push((["rsqrt in", "rsqrt qk", "rsqrt g", "rsqrt post"][k], Spec::one(t.clone(), *fw, *vb), vec![w / 200.0, w / 7.0, w / 2.0, w * 0.9]));
         }
+        sites
+    }
+
+    /// `sarvam_moe_3proc::gates::int_table`'s layout: one tick per bucket (`F = 0`), degree 1, 4096 buckets on
+    /// `[-2048, 2048)`, `f(y) = y^2 - 3 y + 1000 [y >= 5]`.
+    fn one_tick_table() -> (VecSplineTable, fn(i64) -> i64) {
+        fn f(y: i64) -> i64 {
+            y * y - 3 * y + (y >= 5) as i64 * 1000
+        }
+        let k = 4096usize;
+        let (mut c0, mut c1) = (vec![0u64; k], vec![0u64; k]);
+        for bk in 0..k {
+            let y = -2048 + bk as i64;
+            let prev = if bk == 0 { f(-2048 + 4095) } else { f(y - 1) };
+            c0[bk] = fp_from_i128(f(y) as i128);
+            c1[bk] = fp_from_i128((f(y) - prev) as i128);
+        }
+        (VecSplineTable { k_bits: 12, frac_bits: 0, degree: 1, out_bits: 0, x_min: -2048.0, width: 4096.0, c: vec![c0, c1] }, f)
+    }
+
+    /// Every table, `tab_of` and input scale of the Bonsai block, as `layer.rs` builds them (`Plan::new`, the `sto` and
+    /// `rsqrt_wide` call sites; restated here because this module is also compiled into binaries without `layer.rs`):
+    /// silu64 (conv and `z` sites), silu16, sigmoid, three per-head gate tables with `tab_of`, exp, and the four
+    /// `rsqrt_wide` seed tables, on in-window inputs. Each output is exactly the predicted table value; `spline_to_v2` at
+    /// the conv site is within two output units of it.
+    #[test]
+    fn bonsai_block_tables_are_exact_in_window() {
+        let mut sites = block_sites();
         let mut conv_to = sites[0].1.clone();
         conv_to.to = Some((16, 7));
         sites.push(("silu64 conv to 2^16", conv_to, vec![-50.0, -3.3, 0.01, 7.5, 40.0]));
@@ -1422,5 +1458,54 @@ mod tests {
         // At shift 4 today's spline adds a bit-dealt truncation and its range check; the two-plane spline's opening is
         // already the truncation.
         assert!(rows[4] < rows[3], "two-plane spline at shift 4 is not cheaper than spline_v: {rows:?}");
+    }
+
+    /// Bytes and online rounds per `spline_v2` gate on every table shape the block uses and on a one-tick table, 1000
+    /// elements per call, three custodians; the exact itemization ([`gate_bytes`]) must add up to the measured bytes
+    /// less the flush digests.
+    #[test]
+    fn spline_v2_cost_on_block_tables() {
+        let ne: usize = std::env::var("SPCOST_N").ok().map(|v| v.parse().unwrap()).unwrap_or(1000);
+        let mut sites: Vec<(&'static str, Spec, Vec<f64>)> = block_sites().into_iter().filter(|s| !s.0.starts_with("rsqrt") || s.0 == "rsqrt in").collect();
+        let (ot, _) = one_tick_table();
+        sites.push(("one-tick F = 0 (shift 9)", Spec::one(ot, 9, 21), vec![-2000.0, -5.0, 3.0, 1999.0]));
+        for (name, spec, pts) in sites {
+            let tag = format!("cost-{}", name.replace([' ', '(', ')', '='], ""));
+            let dir = std::env::temp_dir().join(format!("rns-spline-{}-{tag}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let listener = std::os::unix::net::UnixListener::bind(dir.join("client.sock")).unwrap();
+            let client = std::thread::spawn(move || (0..3).map(|_| Link::new(listener.accept().unwrap().0).unwrap()).collect::<Vec<_>>());
+            let xs: Vec<i128> = (0..ne).map(|i| (pts[i % pts.len()] * 2f64.powi(spec.in_frac as i32)).round() as i128 + i as i128).collect();
+            let tab_of: Option<Vec<u16>> = spec.tab_of.as_ref().map(|v| (0..ne).map(|i| v[i % v.len()]).collect());
+            let hs: Vec<_> = (0..3)
+                .map(|id| {
+                    let dir = dir.clone();
+                    let (spec, xs, tab_of, tag) = (spec.clone(), xs.clone(), tab_of.clone(), tag.clone());
+                    std::thread::spawn(move || {
+                        let pair: [[u8; 32]; 3] = std::array::from_fn(|j| if j == id { [0u8; 32] } else { seed(&tag, id, j) });
+                        let mut p = Party::new(Mesh::start(id, &dir, false).unwrap(), pair, seed(&tag, id, id + 10));
+                        let sp = SplineSpec { tables: &spec.tables, tab_of: tab_of.as_deref(), in_frac: spec.in_frac, val_bits: spec.val_bits };
+                        let x2 = p.pair_value(1, 2, &xs);
+                        let (b0, r0) = (p.net.peer_bytes().iter().map(|x| x.0).sum::<u64>(), p.net.stats.values().map(|s| s.rounds).sum::<u64>());
+                        p.spline_v2(&sp, &x2);
+                        p.flush();
+                        let (b1, r1) = (p.net.peer_bytes().iter().map(|x| x.0).sum::<u64>(), p.net.stats.values().map(|s| s.rounds).sum::<u64>());
+                        (b1 - b0, r1 - r0)
+                    })
+                })
+                .collect();
+            let per: Vec<(u64, u64)> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+            drop(client.join().unwrap());
+            let _ = std::fs::remove_dir_all(&dir);
+            let bytes: u64 = per.iter().map(|v| v.0).sum();
+            let rounds = per.iter().map(|v| v.1).max().unwrap();
+            let items = gate_bytes(&spec.tables[0], ne);
+            let model: u64 = items.iter().map(|i| i.1).sum();
+            let line: Vec<String> = items.iter().map(|(k, v)| format!("{k} {:.1}", *v as f64 / ne as f64)).collect();
+            eprintln!("spline_v2 cost {name}: {:.1} bytes per gate, {rounds} rounds; itemized: {}", bytes as f64 / ne as f64, line.join(", "));
+            // The flush: one 32-byte digest each way per pair that recorded something.
+            assert!(bytes >= model && bytes - model <= 6 * 32, "{name}: measured {bytes} against the itemization {model}");
+        }
     }
 }
