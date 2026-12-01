@@ -3,6 +3,8 @@ import PanZk.OpenTheory.Link
 import PanZk.HolMeta.LinkCheck
 import PanZk.HolMeta.BoolDefsTrue
 import PanZk.HolMeta.LinkFastBase
+import PanZk.HolMeta.LinkFastSem
+import PanZk.HolMeta.PanSemPort
 import PanZk.OpenTheory.Stream
 
 open PanZk.OpenTheory
@@ -94,6 +96,86 @@ def orderOf (ls : List (List PanZk.HolMeta.XThm)) : List OTName := Id.run do
   let cyclic := (dm.toList.map Prod.fst).filter fun n => !done.contains n
   return cyclic ++ emitted.toList.reverse
 
+/-- Collect all dependency `DefKey`s referenced by a type (each type id visited once). -/
+partial def tyDepsInto (typeOwner : Std.HashMap OTName PanZk.HolMeta.DefKey) (ty : HolType)
+    (st : Std.HashSet Nat × Std.HashSet PanZk.HolMeta.DefKey) :
+    Std.HashSet Nat × Std.HashSet PanZk.HolMeta.DefKey :=
+  if st.1.contains ty.id then st else
+  let st := (st.1.insert ty.id, st.2)
+  match ty.kind with
+  | .var _ => st
+  | .op n _ args =>
+    let st := match typeOwner.get? n with
+      | some k => (st.1, st.2.insert k)
+      | none => st
+    args.foldl (fun acc a => tyDepsInto typeOwner a acc) st
+
+/-- Collect all dependency `DefKey`s (constants, abs/rep constants, and type operators) referenced by
+a term, visiting each term id and type id at most once. -/
+partial def tmDepsInto
+    (constOwner typeOwner : Std.HashMap OTName PanZk.HolMeta.DefKey) (t : Term)
+    (st : Std.HashSet Nat × Std.HashSet Nat × Std.HashSet PanZk.HolMeta.DefKey) :
+    Std.HashSet Nat × Std.HashSet Nat × Std.HashSet PanZk.HolMeta.DefKey :=
+  if st.1.contains t.id then st else
+  let st := (st.1.insert t.id, st.2.1, st.2.2)
+  match t.kind with
+  | .const n _ ty =>
+    let (vT, deps) := tyDepsInto typeOwner ty (st.2.1, st.2.2)
+    let deps := match constOwner.get? n with
+      | some k => deps.insert k
+      | none => deps
+    (st.1, vT, deps)
+  | .fvar _ ty | .bvar _ ty =>
+    let (vT, deps) := tyDepsInto typeOwner ty (st.2.1, st.2.2)
+    (st.1, vT, deps)
+  | .app f a ty =>
+    let st := tmDepsInto constOwner typeOwner f st
+    let st := tmDepsInto constOwner typeOwner a st
+    let (vT, deps) := tyDepsInto typeOwner ty (st.2.1, st.2.2)
+    (st.1, vT, deps)
+  | .abs b x ty =>
+    let (vT, deps) := tyDepsInto typeOwner b (st.2.1, st.2.2)
+    let (vT, deps) := tyDepsInto typeOwner ty (vT, deps)
+    tmDepsInto constOwner typeOwner x (st.1, vT, deps)
+
+/-- Unified topological order (latest definition first) over all `cdef` and `tdef` definitions
+recorded in the transferred exports. Untrusted: `linkFastSem` verifies the resulting DAG. -/
+def orderOfSem (ls : List (List PanZk.HolMeta.XFThm)) : List PanZk.HolMeta.DefKey := Id.run do
+  let dm := PanZk.HolMeta.defXMapOf ls
+  let mut constOwner : Std.HashMap OTName PanZk.HolMeta.DefKey := {}
+  let mut typeOwner : Std.HashMap OTName PanZk.HolMeta.DefKey := {}
+  for (k, entry) in dm.toList do
+    match entry with
+    | .cdef c _ => constOwner := constOwner.insert c k
+    | .tdef tn a r _ _ =>
+      typeOwner := typeOwner.insert tn k
+      constOwner := (constOwner.insert a k).insert r k
+  let mut users : Std.HashMap PanZk.HolMeta.DefKey (List PanZk.HolMeta.DefKey) := {}
+  let mut indeg : Std.HashMap PanZk.HolMeta.DefKey Nat := {}
+  for (k, entry) in dm.toList do
+    let root := match entry with | .cdef _ rhs => rhs | .tdef _ _ _ _ pred => pred
+    let (_, _, depSet) := tmDepsInto constOwner typeOwner root ({}, {}, {})
+    let ds := (depSet.erase k).toList
+    indeg := indeg.insert k ds.length
+    for m in ds do
+      users := users.insert m (k :: users.getD m [])
+  let mut queue := (dm.toList.map Prod.fst).filter fun k => indeg.getD k 0 == 0
+  let mut emitted : Array PanZk.HolMeta.DefKey := #[]
+  let mut done : Std.HashSet PanZk.HolMeta.DefKey := {}
+  while !queue.isEmpty do
+    match queue with
+    | [] => pure ()
+    | k :: rest =>
+      queue := rest
+      emitted := emitted.push k
+      done := done.insert k
+      for u in users.getD k [] do
+        let d := indeg.getD u 0 - 1
+        indeg := indeg.insert u d
+        if d == 0 then queue := u :: queue
+  let cyclic := (dm.toList.map Prod.fst).filter fun k => !done.contains k
+  return cyclic ++ emitted.toList.reverse
+
 def nameLean (n : OTName) : String :=
   "⟨[" ++ ", ".intercalate (n.comps.map fun c =>
     "\"" ++ (c.replace "\\" "\\\\").replace "\"" "\\\"" ++ "\"") ++ "]⟩"
@@ -140,8 +222,9 @@ a refusal by the verified check, 2 on bad usage, 3 when the verified check
 succeeds but some open axiom is not the base's. -/
 def main (args : List String) : IO UInt32 := do
   let link := args.contains "--link"
+  let checkPort := args.contains "--check-port"
   let files := args.filter (fun a => a != "--link" && a != "--open" && a != "--lean-axioms" &&
-    a != "--exports")
+    a != "--exports" && a != "--check-port")
   let whole := args.contains "--whole"
   let files := files.filter (· != "--whole")
   if files.isEmpty then
@@ -162,6 +245,15 @@ def main (args : List String) : IO UInt32 := do
       IO.eprintln s!"FAIL {path}: {e}"
     | .ok r =>
       IO.println s!"OK {path} version={r.version} cmds={r.commands} exports={r.exports.length} stack={r.stackSize} terms={r.termCount} types={r.typeCount} cdefsOnly={PanZk.HolMeta.cdefsOnlyB r}"
+      if checkPort then
+        let matching := (r.exports.zipIdx).filter fun (th, _) =>
+          PanZk.HolMeta.checkPanSemEvaluateExport th
+        if matching.isEmpty then
+          IO.eprintln s!"PORT_CHECK FAIL {path}: no export matched all 20 HOL4.panSem.evaluate clauses"
+          failed := true
+        else
+          let idxs := ", ".intercalate (matching.map fun (_, i) => toString i)
+          IO.println s!"PORT_CHECK OK {path}: export [{idxs}] matches all 20 HOL4.panSem.evaluate defining equations (PanSemPort.pan_evaluate_port)"
       if link then
         reports := reports.push (path, r)
       else
@@ -195,36 +287,33 @@ def main (args : List String) : IO UInt32 := do
       IO.println s!"LINK total open axioms: {total}"
     do
       let rs := reports.toList.map Prod.snd
-      match PanZk.HolMeta.linkFast rs orderOf with
-      | .ok (Lx, _, u) =>
+      match PanZk.HolMeta.linkFastSem rs orderOfSem with
+      | .ok (Dx, _, u) =>
         -- distinct open axioms, compared by the ids of their forgotten sequents
         let mut seenK : Std.HashSet (List Nat × Nat) := {}
-        let mut distinct : Array PanZk.HolMeta.XAx := #[]
+        let mut distinct : Array PanZk.HolMeta.XFAx := #[]
         for a in u do
-          let k := (a.hs.map (·.f.id), a.c.f.id)
+          let k := (a.hs.map (·.id), a.c.id)
           if !seenK.contains k then
             seenK := seenK.insert k
             distinct := distinct.push a
-        IO.println s!"VLINK verified: definitions={Lx.length} open={u.length} distinct={distinct.size}"
-        let base := PanZk.HolMeta.baseOpenF Lx u
-        let lm := PanZk.HolMeta.lmapOf Lx
+        let nCdefs := (Dx.filter fun d => match d with | .cdef .. => true | _ => false).length
+        let nTdefs := Dx.length - nCdefs
+        IO.println s!"VLINK verified: definitions={Dx.length} (cdefs={nCdefs} tdefs={nTdefs}) open={u.length} distinct={distinct.size}"
+        let base := PanZk.HolMeta.baseOpenSemF Dx u
         if base then
-          IO.println "BASE every open axiom is one of bool_defs' axioms: linkFast_bool (so linked_bool) applies, so every export's sequent holds in the base, assuming only these checks and that each file's lines were read as String.splitOn cuts its text (checkFile's reading is not verified; --whole reads the text whole for checkText)"
+          IO.println "BASE every open axiom is one of bool_defs' axioms: linkFastSem_bool applies, so every export's sequent holds in linkModel D V for every StdBase valuation V, assuming only these checks and that each file's lines were read as String.splitOn cuts its text (checkFile's reading is not verified; --whole reads the text whole for checkText)"
         else
           let off := u.filter fun a => !(a.hs.isEmpty &&
-            PanZk.HolMeta.BoolDefs.axioms.any fun b => PanZk.HolMeta.tmEqE a.c.f b)
-          let undefTop := u.filter fun a => !PanZk.HolMeta.topF lm a.c.e
-          let clash := PanZk.HolMeta.BoolDefs.axioms.filter fun b =>
-            !(PanZk.HolMeta.leafAllB (fun n p _ => PanZk.HolMeta.isUndefB p && !(lm.contains n))
-              (fun _ _ => true) (fun _ => true) b)
-          IO.println s!"BASE does not apply: {off.length} open axioms are not among bool_defs' axioms, {undefTop.length} mention a defined constant the list lacks, and {clash.length} of bool_defs' axioms mention a constant the list defines"
+            PanZk.HolMeta.BoolDefs.axioms.any fun b => PanZk.HolMeta.tmEqE a.c b)
+          IO.println s!"BASE does not apply: {off.length} open axioms are not among bool_defs' axioms"
         if args.contains "--lean-axioms" then
           let mut out : Array String := #[]
           for a in distinct do
             if !a.hs.isEmpty then
               IO.eprintln "an open axiom has hypotheses; the base covers only theorems"
               return 1
-            match tmLean a.c.f with
+            match tmLean a.c with
             | some src => out := out.push src
             | none =>
               IO.eprintln s!"an open axiom is outside the base fragment: {ppThm { hyps := [], concl := a.ax.concl, axioms := [], defs := [] }}"
@@ -237,11 +326,9 @@ def main (args : List String) : IO UInt32 := do
           for a in distinct do
             IO.println s!"  vopen: {ppThm { hyps := a.ax.hyps, concl := a.ax.concl, axioms := [], defs := [] }}"
         if nameFail then return 1
-        -- 0: linked_bool applies; 3: verified, but some open axioms are not the base's
+        -- 0: linkFastSem_bool applies; 3: verified, but some open axioms are not the base's
         return if base then 0 else 3
       | .error e =>
         IO.println s!"VLINK rejected: {e}"
-        for o in instOffenders (reports.toList.map Prod.fst) rs orderOf do
-          IO.println s!"  not at an instance: {o}"
         return 1
   return if failed then 1 else 0
