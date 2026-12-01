@@ -668,6 +668,7 @@ dependencies = [
  "hex",
  "keygate-broker",
  "keygate-core",
+ "libc",
  "ring",
  "rustix",
  "serde",
