@@ -56,9 +56,13 @@
 //! secret, CBD(1) noise, largest modulus `Q P` (`162` bits): primal and dual both above 128 bits classical.
 //! Ring sizes below `N_SECURE` exist for tests only.
 
+use crate::compact_mlwe::SampleCapExceeded;
 use crate::par::{par_chunks_mut, par_map};
-use crate::xof::{ds, Digest, FieldStream, SeedSource, Ts};
+use crate::xof::{ds, BatchCounter, Digest, FieldStream, SeedSource, Ts};
+use hfhss_benches::row_ledger::RowLedger;
 use hfhss_benches::{Mont64Ctx, NegacyclicNtt};
+use std::path::Path;
+use std::sync::Arc;
 
 pub const DEG_W: usize = 18;
 /// Data primes `q_0, q_1` and special prime `P`: each `= 1 mod 127 * 2048` (54 bits).
@@ -658,6 +662,18 @@ impl Chain {
         Self { data: RNS_PRIMES[..2].to_vec(), special: vec![RNS_PRIMES[2]], out: Some(Q_OUT) }
     }
 
+    /// Hardware-native 30-bit RNS chain (`p_j < 2^30`, `p_j = 1 mod 127 * 2n`): `x + y < 2^31` fits
+    /// signed `int32` on TPU VPU and unsigned `uint32` Montgomery arithmetic on RDNA2 GPU.
+    pub fn rns30(n: usize, l_data: usize, l_special: usize) -> Self {
+        assert!(l_data >= 2 && l_special >= 1);
+        let all = Self::primes_below(n, 30, l_data + l_special, &[]);
+        Self {
+            data: all[..l_data].to_vec(),
+            special: all[l_data..].to_vec(),
+            out: None,
+        }
+    }
+
     /// `count` primes `= 1 mod 127 * 2n` below `2^bits`, largest first, skipping `exclude`.
     pub fn primes_below(n: usize, bits: u32, count: usize, exclude: &[u64]) -> Vec<u64> {
         let step = 127 * 2 * n as u64;
@@ -824,6 +840,23 @@ impl C127Ring {
     /// `log2` of `q_0 ... q_{lvl-1}`.
     pub fn log2_q(&self, lvl: usize) -> f64 {
         self.pr[..lvl].iter().map(|p| (p.p as f64).log2()).sum()
+    }
+
+    /// Whether every prime of this ring fits strictly below `2^30` (native `i32`/`u32` RNS datapath).
+    pub fn is_rns30(&self) -> bool {
+        self.pr.iter().all(|p| p.p < (1u64 << 30))
+    }
+
+    /// Exact single-prime CKKS `ModDown` rescaling of an [`RVecCt`]: divides every component by the top
+    /// active prime `q_{lvl-1}` (`c' = (c - [c]_{q_top}) / q_top`), consuming one RNS limb with `0` key
+    /// switches and `0` client round-trips.
+    pub fn rescale_mod_down_rvec(&self, ct: &RVecCt) -> RVecCt {
+        let lvl = ct.b.len();
+        assert!(lvl >= 2 && ct.a.len() == lvl, "rescale_mod_down_rvec requires at least 2 active limbs");
+        let sh = Shape::RVec(ct.k);
+        let b = self.mod_down(ct.b.clone(), sh, 1, &[lvl - 1]);
+        let a = self.mod_down(ct.a.clone(), sh, 1, &[lvl - 1]);
+        RVecCt { k: ct.k, b, a, seed_a: None }
     }
 
     pub fn rlen(&self) -> usize {
@@ -1189,18 +1222,61 @@ impl TMod {
     }
 }
 
+/// Maximum RLWE/LWE ciphertext coordinates (`k * 18n`) one `SecretKey` may emit (`<= 2^24`), bounding
+/// Arora-Ge / XL algebraic attacks over `CBD(1)` noise (`D = 3`). Persisted via [`RowLedger`] when durable.
+pub const C127_SAMPLE_CAP: u64 = 1 << 24;
+
+fn secret_ledger_id(s: &[i8]) -> Digest {
+    let mut h = Ts::new(ds::KEYGEN);
+    h.absorb(b"c127ctct-row-ledger").absorb_u64(s.len() as u64);
+    for &c in s {
+        h.absorb(&[c as u8]);
+    }
+    h.digest()
+}
+
 pub struct SecretKey {
     pub s: Vec<i8>,
     pub s_eval: Vec<Vec<u64>>,
+    batches: BatchCounter,
+    samples_used: Arc<RowLedger>,
 }
 
 impl SecretKey {
-    /// Uniform ternary secret.
+    /// Uniform ternary secret (domain-separated by `tag = 0`).
     pub fn keygen(ring: &C127Ring, seeds: &SeedSource) -> Self {
-        let seed = seeds.draw(b"c127ctct/sk");
-        let mut st = stream(ds::KEYGEN, &seed, b"c127ctct_sk", &[]);
-        let s: Vec<i8> = (0..ring.rlen()).map(|_| st.next_mod(3) as i8 - 1).collect();
+        Self::keygen_with_tag(ring, 0, seeds)
+    }
+
+    /// Uniform ternary secret domain-separated by `tag` (e.g. the plaintext modulus `t`, so distinct `t`
+    /// instances never share `(s, a, e)` even under `SeedSource::FixedForBenchmark`).
+    pub fn keygen_with_tag(ring: &C127Ring, tag: u64, seeds: &SeedSource) -> Self {
+        let s = Self::sample_uniform_coeffs(ring, tag, seeds);
         Self::from_coeffs(ring, s)
+    }
+
+    /// Production keygen backed by a durable locked [`RowLedger`] file in `dir`.
+    pub fn keygen_durable(ring: &C127Ring, tag: u64, dir: &Path, seeds: &SeedSource) -> std::io::Result<Self> {
+        std::fs::create_dir_all(dir)?;
+        let s = Self::sample_uniform_coeffs(ring, tag, seeds);
+        let id = secret_ledger_id(&s);
+        let ledger = RowLedger::shared_at(dir, "c127-sk", &id);
+        Ok(Self::from_coeffs_with_ledger(ring, s, ledger))
+    }
+
+    /// Explicitly ephemeral process-memory keygen for tests and benchmarks.
+    pub fn keygen_ephemeral_for_test(ring: &C127Ring, tag: u64, seeds: &SeedSource) -> Self {
+        let s = Self::sample_uniform_coeffs(ring, tag, seeds);
+        let id = secret_ledger_id(&s);
+        let ledger = RowLedger::ephemeral_for_test("c127-sk", &id);
+        Self::from_coeffs_with_ledger(ring, s, ledger)
+    }
+
+    fn sample_uniform_coeffs(ring: &C127Ring, tag: u64, seeds: &SeedSource) -> Vec<i8> {
+        let label = format!("c127ctct/sk/{tag}");
+        let seed = seeds.draw(label.as_bytes());
+        let mut st = stream(ds::KEYGEN, &seed, b"c127ctct_sk", &[tag]);
+        (0..ring.rlen()).map(|_| st.next_mod(3) as i8 - 1).collect()
     }
 
     /// Sparse ternary secret: exactly `weight` nonzero coefficients (in the basis `X^x eta_w`), positions uniform
@@ -1222,6 +1298,12 @@ impl SecretKey {
     }
 
     pub fn from_coeffs(ring: &C127Ring, s: Vec<i8>) -> Self {
+        let id = secret_ledger_id(&s);
+        let ledger = RowLedger::shared("c127-sk", &id);
+        Self::from_coeffs_with_ledger(ring, s, ledger)
+    }
+
+    pub fn from_coeffs_with_ledger(ring: &C127Ring, s: Vec<i8>, samples_used: Arc<RowLedger>) -> Self {
         assert_eq!(s.len(), ring.rlen());
         let s_eval = (0..ring.pr.len())
             .map(|j| {
@@ -1230,7 +1312,32 @@ impl SecretKey {
                 b
             })
             .collect();
-        Self { s, s_eval }
+        Self { s, s_eval, batches: BatchCounter::default(), samples_used }
+    }
+
+    /// Charges `samples` LWE/RLWE coordinates against [`C127_SAMPLE_CAP`], failing before any draw if exceeded.
+    pub fn charge_samples(&self, samples: u64) -> Result<(), SampleCapExceeded> {
+        self.samples_used
+            .charge(samples, C127_SAMPLE_CAP)
+            .map(|_| ())
+            .map_err(|rows_used| SampleCapExceeded { requested_rows: samples, rows_used, cap: C127_SAMPLE_CAP })
+    }
+
+    /// Next monotone per-key encryption batch id.
+    pub fn next_batch(&self) -> u64 {
+        self.batches.next()
+    }
+
+    pub fn batches_issued(&self) -> u64 {
+        self.batches.issued()
+    }
+
+    pub fn samples_used(&self) -> u64 {
+        self.samples_used.used()
+    }
+
+    pub fn is_durable(&self) -> bool {
+        self.samples_used.is_durable()
     }
 
     /// `sum |s_i|` over the coefficients.
@@ -1596,12 +1703,12 @@ impl GaloisKeys {
             .map(|bi| {
                 let (a, kb) = (bi / b5, bi % b5);
                 let h = if a == 0 { pow5(kb, two_n) } else { two_n - pow5(kb, two_n) };
-                KsKey::gen(ring, sk, tn, &sk.galois(ring, h), KeyShape::R, seeds, format!("baby{a}_{kb}").as_bytes())
+                KsKey::gen(ring, sk, tn, &sk.galois(ring, h), KeyShape::R, seeds, format!("t{t}/baby{a}_{kb}").as_bytes())
             })
             .collect();
         let giant = (1..n / (2 * b5))
             .map(|m| {
-                KsKey::gen(ring, sk, tn, &sk.galois(ring, pow5(b5 * m, two_n)), KeyShape::R, seeds, format!("giant{m}").as_bytes())
+                KsKey::gen(ring, sk, tn, &sk.galois(ring, pow5(b5 * m, two_n)), KeyShape::R, seeds, format!("t{t}/giant{m}").as_bytes())
             })
             .collect();
         Self { b5, baby, giant }
@@ -1679,7 +1786,18 @@ pub struct C127CtCt<'r> {
 impl<'r> C127CtCt<'r> {
     pub fn keygen(ring: &'r C127Ring, t: u64, mode: RelinMode, seeds: &SeedSource) -> Self {
         assert!(T_PRIMES.contains(&t) || ring.n < N_SECURE);
-        let sk = SecretKey::keygen(ring, seeds);
+        let sk = SecretKey::keygen_with_tag(ring, t, seeds);
+        Self::from_secret(ring, sk, t, mode, seeds)
+    }
+
+    /// Production keygen with a durable file-backed [`RowLedger`] in `dir`.
+    pub fn keygen_durable(ring: &'r C127Ring, t: u64, mode: RelinMode, dir: &Path, seeds: &SeedSource) -> std::io::Result<Self> {
+        assert!(T_PRIMES.contains(&t) || ring.n < N_SECURE);
+        let sk = SecretKey::keygen_durable(ring, t, dir, seeds)?;
+        Ok(Self::from_secret(ring, sk, t, mode, seeds))
+    }
+
+    fn from_secret(ring: &'r C127Ring, sk: SecretKey, t: u64, mode: RelinMode, seeds: &SeedSource) -> Self {
         let (n, nn) = (ring.n, ring.n * ring.n);
         let sz = || -> Vec<Vec<u64>> {
             (0..ring.pr.len()).map(|j| (0..ring.r2len()).map(|idx| sk.s_eval[j][(idx / nn) * n + idx % n]).collect()).collect()
@@ -1692,9 +1810,9 @@ impl<'r> C127CtCt<'r> {
                 szj.iter().enumerate().map(|(idx, &v)| pr.mul(v, sk.s_eval[j][idx / n])).collect()
             })
             .collect();
-        let k_z = (mode == RelinMode::HybridR2).then(|| KsKey::gen(ring, &sk, t, &sz(), KeyShape::R2, seeds, b"z"));
+        let k_z = (mode == RelinMode::HybridR2).then(|| KsKey::gen(ring, &sk, t, &sz(), KeyShape::R2, seeds, format!("t{t}/z").as_bytes()));
         let galois = (mode == RelinMode::GaloisBsgs).then(|| GaloisKeys::gen(ring, &sk, t, seeds));
-        let k_xz = KsKey::gen(ring, &sk, t, &sxz, KeyShape::R2, seeds, b"xz");
+        let k_xz = KsKey::gen(ring, &sk, t, &sxz, KeyShape::R2, seeds, format!("t{t}/xz").as_bytes());
         let k_sigma = TRACE_STEPS.map(|st| {
             let tgt: Vec<Vec<u64>> = sk
                 .s_eval
@@ -1705,7 +1823,7 @@ impl<'r> C127CtCt<'r> {
                     v
                 })
                 .collect();
-            KsKey::gen(ring, &sk, t, &tgt, KeyShape::R, seeds, format!("sigma{st}").as_bytes())
+            KsKey::gen(ring, &sk, t, &tgt, KeyShape::R, seeds, format!("t{t}/sigma{st}").as_bytes())
         });
         Self { ring, tm: TMod::new(t), mode, keys: CtCtKeys { sk, k_z, galois, k_xz, k_sigma } }
     }
@@ -1714,15 +1832,25 @@ impl<'r> C127CtCt<'r> {
         self.tm.t
     }
 
-    /// Encrypts `k` messages given in slot form `slots[kk][l][x]` (values taken modulo `t`).
-    pub fn encrypt(&self, slots: &[i64], k: usize, seeds: &SeedSource) -> RVecCt {
+    /// Encrypts `k` messages given in slot form `slots[kk][l][x]` (values taken modulo `t`), enforcing
+    /// [`C127_SAMPLE_CAP`] and domain-separating `(t, batch_id)` into both `seed_a` and `seed_e`.
+    pub fn try_encrypt(&self, slots: &[i64], k: usize, seeds: &SeedSource) -> Result<RVecCt, SampleCapExceeded> {
         let ring = self.ring;
-        let (n, rl, t) = (ring.n, ring.rlen(), self.t() as i64);
+        let (n, rl, t_u64) = (ring.n, ring.rlen(), self.t());
+        let t = t_u64 as i64;
         assert_eq!(slots.len(), k * rl);
-        let (seed_a, seed_e) = (seeds.draw(b"c127ctct/seed_a"), seeds.draw(b"c127ctct/seed_e"));
+        self.keys.sk.charge_samples((k * rl) as u64)?;
+        let batch = self.keys.sk.next_batch();
+        let (raw_a, raw_e) = (seeds.draw(b"c127ctct/seed_a"), seeds.draw(b"c127ctct/seed_e"));
+        let mut ha = Ts::new(ds::SEED);
+        ha.absorb(&raw_a).absorb(b"c127ctct/batch_a").absorb_u64(t_u64).absorb_u64(batch);
+        let seed_a = ha.digest();
+        let mut he = Ts::new(ds::NOISE);
+        he.absorb(&raw_e).absorb(b"c127ctct/batch_e").absorb_u64(t_u64).absorb_u64(batch).absorb(&seed_a);
+        let seed_e = he.digest();
         let coeffs: Vec<Vec<i64>> = par_map(k, |kk| {
             let mut e = vec![0i64; rl];
-            cbd1(&mut stream(ds::NOISE, &seed_e, b"c127ctct_e", &[kk as u64]), &mut e);
+            cbd1(&mut stream(ds::NOISE, &seed_e, b"c127ctct_e", &[t_u64, batch, kk as u64]), &mut e);
             let m = self.tm.encode(&slots[kk * rl..(kk + 1) * rl], n);
             m.iter().zip(&e).map(|(&m, &e)| m + t * e).collect()
         });
@@ -1742,7 +1870,13 @@ impl<'r> C127CtCt<'r> {
                 b
             })
             .collect();
-        RVecCt { k, b, a, seed_a: Some(seed_a) }
+        Ok(RVecCt { k, b, a, seed_a: Some(seed_a) })
+    }
+
+    /// Encrypts `k` messages given in slot form `slots[kk][l][x]` (values taken modulo `t`). Panics if
+    /// [`C127_SAMPLE_CAP`] would be exceeded; use [`Self::try_encrypt`] to handle cap exhaustion.
+    pub fn encrypt(&self, slots: &[i64], k: usize, seeds: &SeedSource) -> RVecCt {
+        self.try_encrypt(slots, k, seeds).expect("C127 SecretKey sample cap exceeded")
     }
 
     /// Multiplies `R`-ciphertext `kk` of `ct` by the plaintext `R` element whose slot form is
@@ -2846,13 +2980,22 @@ impl C127Ring {
             .collect()
     }
 
-    /// Encrypts the plaintext `coeffs` (residues modulo `t`, layout `[w n + x]`) at level `lvl` with scale 1.
-    pub fn level_encrypt(&self, sk: &SecretKey, coeffs: &[u64], t: u64, lvl: usize, seeds: &SeedSource) -> LevelCt {
+    /// Encrypts the plaintext `coeffs` (residues modulo `t`, layout `[w n + x]`) at level `lvl` with scale 1,
+    /// enforcing [`C127_SAMPLE_CAP`] and domain-separating `(t, batch_id)` into both `seed_a` and `seed_e`.
+    pub fn try_level_encrypt(&self, sk: &SecretKey, coeffs: &[u64], t: u64, lvl: usize, seeds: &SeedSource) -> Result<LevelCt, SampleCapExceeded> {
         let rl = self.rlen();
         assert!(coeffs.len() == rl && lvl >= 1 && lvl <= self.l);
-        let (seed_a, seed_e) = (seeds.draw(b"c127level/seed_a"), seeds.draw(b"c127level/seed_e"));
+        sk.charge_samples(rl as u64)?;
+        let batch = sk.next_batch();
+        let (raw_a, raw_e) = (seeds.draw(b"c127level/seed_a"), seeds.draw(b"c127level/seed_e"));
+        let mut ha = Ts::new(ds::SEED);
+        ha.absorb(&raw_a).absorb(b"c127level/batch_a").absorb_u64(t).absorb_u64(batch);
+        let seed_a = ha.digest();
+        let mut he = Ts::new(ds::NOISE);
+        he.absorb(&raw_e).absorb(b"c127level/batch_e").absorb_u64(t).absorb_u64(batch).absorb(&seed_a);
+        let seed_e = he.digest();
         let mut e = vec![0i64; rl];
-        cbd1(&mut stream(ds::NOISE, &seed_e, b"c127level_e", &[]), &mut e);
+        cbd1(&mut stream(ds::NOISE, &seed_e, b"c127level_e", &[t, batch]), &mut e);
         let m: Vec<i128> = coeffs.iter().zip(&e).map(|(&c, &ev)| center_mod(c, t) + t as i128 * ev as i128).collect();
         let a = RVecCt::expand_a_level(self, &seed_a, 1, lvl);
         let b = (0..lvl)
@@ -2863,7 +3006,12 @@ impl C127Ring {
                 c.iter().zip(&a[j]).zip(&sk.s_eval[j]).map(|((&cv, &av), &sv)| pr.sub(cv, pr.mul(av, sv))).collect()
             })
             .collect();
-        LevelCt { b, a, t, scale: 1, bound: (1.5 * t as f64).log2() }
+        Ok(LevelCt { b, a, t, scale: 1, bound: (1.5 * t as f64).log2() })
+    }
+
+    /// Encrypts the plaintext `coeffs` (residues modulo `t`, layout `[w n + x]`) at level `lvl` with scale 1.
+    pub fn level_encrypt(&self, sk: &SecretKey, coeffs: &[u64], t: u64, lvl: usize, seeds: &SeedSource) -> LevelCt {
+        self.try_level_encrypt(sk, coeffs, t, lvl, seeds).expect("C127 SecretKey sample cap exceeded")
     }
 
     /// Exact decryption: the message `mu = scale^{-1} (b + a s) mod t` (canonical residues, layout `[w n + x]`)
@@ -4248,5 +4396,63 @@ mod tests {
         assert_ne!(ring.level_decrypt(&dense.sk, &cs).0, m);
         let fresh = ring.level_encrypt(&sparse, &m, t, ring.l, &SeedSource::FixedForBenchmark(b"enc3"));
         assert_eq!(ring.level_decrypt(&dense.sk, &ring.level_key_switch(&fresh, &to_dense, t)).0, m);
+    }
+
+    /// #tooth: two consecutive `encrypt` calls under `SeedSource::FixedForBenchmark` produce independent `(a, e)`
+    /// (preventing two-time pad `b_x - b_a = m_x - m_a`), two distinct `T_PRIMES` instances produce independent
+    /// `(s, a, e)`, and durable `RowLedger` persistence stops sample-cap exhaustion across key drop/reopen.
+    #[test]
+    fn tooth_fixed_benchmark_never_reuses_nonce_or_secret_across_batches_or_t_and_enforces_cap() {
+        let ring = C127Ring::new(8);
+        let rl = ring.rlen();
+        let seeds = SeedSource::FixedForBenchmark(b"c127-nonce-reuse-tooth");
+        let fhe0 = C127CtCt::keygen(&ring, T_PRIMES[0], RelinMode::HybridR2, &seeds);
+        let fhe1 = C127CtCt::keygen(&ring, T_PRIMES[1], RelinMode::HybridR2, &seeds);
+
+        // Distinct `t` instances must never share `s` or key-switching keys.
+        assert_ne!(fhe0.keys.sk.s, fhe1.keys.sk.s, "T_PRIMES[0] and T_PRIMES[1] shared secret s!");
+        assert_ne!(fhe0.keys.k_xz.seed_a, fhe1.keys.k_xz.seed_a, "distinct t shared k_xz seed_a!");
+
+        // Two consecutive encryptions of distinct plaintexts under the same FixedForBenchmark seed
+        // must draw independent `(seed_a, a, e)` so `b_x - b_a != m_x - m_a`.
+        let m1: Vec<i64> = (0..rl).map(|i| (i as i64 % 17) - 8).collect();
+        let m2: Vec<i64> = (0..rl).map(|i| ((i as i64 * 5) % 19) - 9).collect();
+        let ct1 = fhe0.encrypt(&m1, 1, &seeds);
+        let ct2 = fhe0.encrypt(&m2, 1, &seeds);
+        assert_ne!(ct1.seed_a, ct2.seed_a, "two consecutive encrypts reused seed_a!");
+        assert_ne!(ct1.a, ct2.a, "two consecutive encrypts reused public mask a!");
+
+        // Verify `b_1 - b_2` does NOT equal `encode(m_1 - m_2)` in the evaluation domain (no two-time pad).
+        let diff_slots: Vec<i64> = m1.iter().zip(&m2).map(|(x, y)| x - y).collect();
+        let diff_coeffs = fhe0.tm.encode(&diff_slots, ring.n);
+        let pr0 = &ring.pr[0];
+        let mut diff_eval: Vec<u64> = diff_coeffs.iter().map(|&v| pr0.from_i64(v)).collect();
+        ring.fwd_r(0, &mut diff_eval);
+        let ct_b_diff: Vec<u64> = ct1.b[0].iter().zip(&ct2.b[0]).map(|(&x, &y)| pr0.sub(x, y)).collect();
+        assert_ne!(ct_b_diff, diff_eval, "two-time pad leaked m_1 - m_2 in cleartext!");
+
+        // Cross-t encryption with the exact same FixedForBenchmark seed also produces independent `(a, e)`.
+        let ct_t1 = fhe1.encrypt(&m1, 1, &seeds);
+        assert_ne!(ct1.seed_a, ct_t1.seed_a, "distinct t instances reused seed_a!");
+        assert_ne!(ct1.a, ct_t1.a, "distinct t instances reused public mask a!");
+
+        // Durable `RowLedger` enforces C127_SAMPLE_CAP across drop/reopen.
+        let dir = std::env::temp_dir().join(format!("c127-sk-ledger-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        {
+            let durable_fhe = C127CtCt::keygen_durable(&ring, T_PRIMES[0], RelinMode::HybridR2, &dir, &seeds).unwrap();
+            assert!(durable_fhe.keys.sk.is_durable());
+            let rem = C127_SAMPLE_CAP - rl as u64;
+            durable_fhe.keys.sk.charge_samples(rem).unwrap();
+            assert!(durable_fhe.try_encrypt(&m1, 1, &seeds).is_ok());
+            assert_eq!(durable_fhe.keys.sk.samples_used(), C127_SAMPLE_CAP);
+            let issued = durable_fhe.keys.sk.batches_issued();
+            assert!(durable_fhe.try_encrypt(&m1, 1, &seeds).is_err());
+            assert_eq!(durable_fhe.keys.sk.batches_issued(), issued, "refused encrypt must not advance batch");
+        }
+        let reopened = C127CtCt::keygen_durable(&ring, T_PRIMES[0], RelinMode::HybridR2, &dir, &seeds).unwrap();
+        assert_eq!(reopened.keys.sk.samples_used(), C127_SAMPLE_CAP);
+        assert!(reopened.try_encrypt(&m1, 1, &seeds).is_err(), "reopened key must preserve exhausted sample cap");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

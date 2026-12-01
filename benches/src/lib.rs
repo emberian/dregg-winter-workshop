@@ -85,6 +85,18 @@ impl TmRng {
         rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut s);
         s
     }
+
+    /// Unbiased uniform draw in `{-1, 0, 1}` by rejection sampling from bytes (`255 = 3 * 85`).
+    #[inline]
+    pub fn next_ternary(&mut self) -> i64 {
+        loop {
+            let mut b = [0u8; 1];
+            rand_core::RngCore::fill_bytes(&mut self.0, &mut b);
+            if b[0] < 255 {
+                return (b[0] % 3) as i64 - 1;
+            }
+        }
+    }
 }
 
 impl Draw64 for TmRng {
@@ -1801,10 +1813,7 @@ pub struct TmRowCapExceeded {
     pub cap: u64,
 }
 
-/// Row counter of one client secret, shared by every [`TmClientKey`] holding it: keyed by a SHA3-256 digest of
-/// the secret, so a key re-derived from the same seed charges the same count, in this process and, with a
-/// [`row_ledger::set_state_dir`] directory, across restarts.
-fn tm_row_ledger(slots: &[[Q27P61; GDN_NY]; C127_DEG]) -> std::sync::Arc<row_ledger::RowLedger> {
+fn tm_secret_id(slots: &[[Q27P61; GDN_NY]; C127_DEG]) -> [u8; 32] {
     use sha3::Digest;
     let mut h = sha3::Sha3_256::new();
     h.update(b"hfhss tm-hss client secret row ledger");
@@ -1814,8 +1823,14 @@ fn tm_row_ledger(slots: &[[Q27P61; GDN_NY]; C127_DEG]) -> std::sync::Arc<row_led
             h.update(v.1.to_le_bytes());
         }
     }
-    let id: [u8; 32] = h.finalize().into();
-    row_ledger::RowLedger::shared("tmhss", &id)
+    h.finalize().into()
+}
+
+/// Row counter of one client secret, shared by every [`TmClientKey`] holding it: keyed by a SHA3-256 digest of
+/// the secret, so a key re-derived from the same seed charges the same count, in this process and, with a
+/// [`row_ledger::set_state_dir`] directory, across restarts.
+fn tm_row_ledger(slots: &[[Q27P61; GDN_NY]; C127_DEG]) -> std::sync::Arc<row_ledger::RowLedger> {
+    row_ledger::RowLedger::shared("tmhss", &tm_secret_id(slots))
 }
 
 /// The client's TM-HSS secret `s_conj` (`18 x 256` slots), from [`TmHssHeadState::enroll`]. Not `Clone`; the slots
@@ -1831,26 +1846,62 @@ impl TmClientKey {
         Self { s_conj_slots, rows_used }
     }
 
+    fn new_durable(s_conj_slots: Box<[[Q27P61; GDN_NY]; C127_DEG]>, dir: &std::path::Path) -> std::io::Result<Self> {
+        std::fs::create_dir_all(dir)?;
+        let rows_used = row_ledger::RowLedger::shared_at(dir, "tmhss", &tm_secret_id(&s_conj_slots));
+        Ok(Self { s_conj_slots, rows_used })
+    }
+
+    /// Whether this key's sample counter is backed by a locked file on disk.
+    pub fn is_durable(&self) -> bool {
+        self.rows_used.is_durable()
+    }
+
     /// Rows this secret has encrypted (in this process, or under the state directory).
     pub fn rows_used(&self) -> u64 {
         self.rows_used.used()
     }
 
-    /// Encrypts `vec_in` with `a` and noise from `rng`, charging [`GDN_DIM`] rows; the call that would cross
-    /// [`TM_SECRET_ROW_CAP`] is refused before `rng` is touched.
+    /// Encrypts `vec_in` with `a` and noise from `rng` (ChaCha20 `TmRng` only), charging [`GDN_DIM`] rows; the
+    /// call that would cross [`TM_SECRET_ROW_CAP`] is refused before `rng` is touched.
     pub fn encrypt(&self, vec_in: &[i64; GDN_DIM], rng: &mut TmRng) -> Result<TmSubringCt, TmRowCapExceeded> {
         let req = GDN_DIM as u64;
         self.rows_used
             .charge(req, TM_SECRET_ROW_CAP)
             .map_err(|rows_used| TmRowCapExceeded { requested_rows: req, rows_used, cap: TM_SECRET_ROW_CAP })?;
-        Ok(TmSubringCt::encrypt_with(&self.s_conj_slots, vec_in, rng))
+        Ok(TmSubringCt::encrypt_tm(&self.s_conj_slots, vec_in, rng))
     }
 }
 
 impl TmSubringCt {
-    /// Uncapped encryption of `vec_in` (`len = 128`) under `s_conj_slots` (`18 x 256` in slot domain), drawing `a`
-    /// and the noise from `rng`. Private: protocol code reaches it only through [`TmClientKey::encrypt`].
-    fn encrypt_with<R: Draw64>(
+    /// Production encryption using cryptographic [`TmRng`] (ChaCha20) and unbiased ternary noise.
+    /// Private: protocol code reaches it only through [`TmClientKey::encrypt`].
+    fn encrypt_tm(
+        s_conj_slots: &[[Q27P61; GDN_NY]; C127_DEG],
+        vec_in: &[i64; GDN_DIM],
+        rng: &mut TmRng,
+    ) -> Self {
+        let mut a_slots = [[Q27P61::ZERO; GDN_NY]; C127_DEG];
+        let mut e_slots = [[Q27P61::ZERO; GDN_NY]; C127_DEG];
+        for y in 0..GDN_NY {
+            let mut a_per = [Q27P61::ZERO; C127_DEG];
+            let mut e_per = [Q27P61::ZERO; C127_DEG];
+            for w in 0..C127_DEG {
+                a_per[w] = Q27P61::rand(rng);
+                e_per[w] = Q27P61::from_signed(rng.next_ternary());
+            }
+            let asl = c127_period_to_slots(&a_per);
+            let esl = c127_period_to_slots(&e_per);
+            for l in 0..C127_DEG {
+                a_slots[l][y] = asl[l];
+                e_slots[l][y] = esl[l];
+            }
+        }
+        Self::assemble(s_conj_slots, vec_in, &a_slots, &e_slots)
+    }
+
+    #[cfg(test)]
+    fn encrypt_with_for_attack_test<R: Draw64>(
         s_conj_slots: &[[Q27P61; GDN_NY]; C127_DEG],
         vec_in: &[i64; GDN_DIM],
         rng: &mut R,
@@ -1872,7 +1923,15 @@ impl TmSubringCt {
                 e_slots[l][y] = esl[l];
             }
         }
+        Self::assemble(s_conj_slots, vec_in, &a_slots, &e_slots)
+    }
 
+    fn assemble(
+        s_conj_slots: &[[Q27P61; GDN_NY]; C127_DEG],
+        vec_in: &[i64; GDN_DIM],
+        a_slots: &[[Q27P61; GDN_NY]; C127_DEG],
+        e_slots: &[[Q27P61; GDN_NY]; C127_DEG],
+    ) -> Self {
         let mut b_slots = [[Q27P61::ZERO; GDN_NY]; C127_DEG];
         for l in 0..C127_DEG {
             let sa = negacyclic_mul_q27p61(&s_conj_slots[l], &a_slots[l]);
@@ -1977,17 +2036,46 @@ pub struct TmHssHeadState {
 impl TmHssHeadState {
     /// Draws the client secret and the custodians' shares of it, of `S_0^T` and of `s S_0^T` from `rng`.
     pub fn enroll(s_init_row_major: &[i64], rng: &mut TmRng) -> (TmClientKey, Self) {
-        let (s_conj, st) = Self::enroll_with(s_init_row_major, rng);
+        let (s_conj, st) = Self::enroll_tm(s_init_row_major, rng);
         (TmClientKey::new(Box::new(s_conj)), st)
     }
 
-    fn enroll_with<R: Draw64>(
+    /// Durable enrollment whose client-secret row cap persists across restarts under `dir`.
+    pub fn enroll_durable(
+        s_init_row_major: &[i64],
+        dir: &std::path::Path,
+        rng: &mut TmRng,
+    ) -> std::io::Result<(TmClientKey, Self)> {
+        let (s_conj, st) = Self::enroll_tm(s_init_row_major, rng);
+        Ok((TmClientKey::new_durable(Box::new(s_conj), dir)?, st))
+    }
+
+    fn enroll_tm(
+        s_init_row_major: &[i64],
+        rng: &mut TmRng,
+    ) -> ([[Q27P61; GDN_NY]; C127_DEG], Self) {
+        assert_eq!(s_init_row_major.len(), GDN_DIM * GDN_DIM);
+        let mut s_slots = [[Q27P61::ZERO; GDN_NY]; C127_DEG];
+        for y in 0..GDN_NY {
+            let mut per = [Q27P61::ZERO; C127_DEG];
+            for w in &mut per {
+                *w = Q27P61::from_signed(rng.next_ternary());
+            }
+            let sl = c127_period_to_slots(&per);
+            for (slot_row, &sl_l) in s_slots.iter_mut().zip(&sl) {
+                slot_row[y] = sl_l;
+            }
+        }
+        Self::finish_enroll(s_init_row_major, &s_slots, rng)
+    }
+
+    #[cfg(test)]
+    fn enroll_with_for_attack_test<R: Draw64>(
         s_init_row_major: &[i64],
         rng: &mut R,
     ) -> ([[Q27P61; GDN_NY]; C127_DEG], Self) {
         assert_eq!(s_init_row_major.len(), GDN_DIM * GDN_DIM);
         let mut s_slots = [[Q27P61::ZERO; GDN_NY]; C127_DEG];
-        let mut s_conj_slots = [[Q27P61::ZERO; GDN_NY]; C127_DEG];
         for y in 0..GDN_NY {
             let mut per = [Q27P61::ZERO; C127_DEG];
             for w in &mut per {
@@ -1999,7 +2087,16 @@ impl TmHssHeadState {
                 slot_row[y] = sl_l;
             }
         }
-        for (conj_row, slot_row) in s_conj_slots.iter_mut().zip(&s_slots) {
+        Self::finish_enroll(s_init_row_major, &s_slots, rng)
+    }
+
+    fn finish_enroll<R: Draw64>(
+        s_init_row_major: &[i64],
+        s_slots: &[[Q27P61; GDN_NY]; C127_DEG],
+        rng: &mut R,
+    ) -> ([[Q27P61; GDN_NY]; C127_DEG], Self) {
+        let mut s_conj_slots = [[Q27P61::ZERO; GDN_NY]; C127_DEG];
+        for (conj_row, slot_row) in s_conj_slots.iter_mut().zip(s_slots) {
             let conj = negacyclic_conj_q27p61(slot_row);
             conj_row.copy_from_slice(&conj);
         }
@@ -3031,8 +3128,8 @@ mod tests {
         let q: [i64; GDN_DIM] = std::array::from_fn(|i| (i as i64 % 9) - 4);
 
         let mut rng = SplitMix64::new(0x0dd5_eed5);
-        let (s_conj, _st) = TmHssHeadState::enroll_with(&s0, &mut rng);
-        let ct = TmSubringCt::encrypt_with(&s_conj, &q, &mut rng);
+        let (s_conj, _st) = TmHssHeadState::enroll_with_for_attack_test(&s0, &mut rng);
+        let ct = TmSubringCt::encrypt_with_for_attack_test(&s_conj, &q, &mut rng);
         let got = recover_client_key_from_splitmix_ciphertext(&ct).expect("state confirmed from the public a");
         assert!(got == s_conj, "recovered secret differs from the client's");
 

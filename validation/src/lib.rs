@@ -229,18 +229,73 @@ pub fn buildinfo_json() -> String {
         i += 1;
     }
     let (mut features, mut probed) = (Vec::new(), Vec::new());
-    macro_rules! feat {
-        ($($f:literal),*) => { $(
-            probed.push(json_str($f));
-            if cfg!(target_feature = $f) { features.push(json_str($f)); }
-        )* };
+    #[cfg(target_arch = "x86_64")]
+    {
+        macro_rules! x86_chk {
+            ($det:expr, $cfg:expr, $name:expr) => {
+                if $det {
+                    probed.push(json_str($name));
+                }
+                if $cfg {
+                    features.push(json_str($name));
+                }
+            };
+        }
+        x86_chk!(std::arch::is_x86_feature_detected!("sse3"), cfg!(target_feature = "sse3"), "sse3");
+        x86_chk!(std::arch::is_x86_feature_detected!("ssse3"), cfg!(target_feature = "ssse3"), "ssse3");
+        x86_chk!(std::arch::is_x86_feature_detected!("sse4.1"), cfg!(target_feature = "sse4.1"), "sse4.1");
+        x86_chk!(std::arch::is_x86_feature_detected!("sse4.2"), cfg!(target_feature = "sse4.2"), "sse4.2");
+        x86_chk!(std::arch::is_x86_feature_detected!("sse4a"), cfg!(target_feature = "sse4a"), "sse4a");
+        x86_chk!(std::arch::is_x86_feature_detected!("popcnt"), cfg!(target_feature = "popcnt"), "popcnt");
+        x86_chk!(std::arch::is_x86_feature_detected!("avx"), cfg!(target_feature = "avx"), "avx");
+        x86_chk!(std::arch::is_x86_feature_detected!("avx2"), cfg!(target_feature = "avx2"), "avx2");
+        x86_chk!(std::arch::is_x86_feature_detected!("bmi1"), cfg!(target_feature = "bmi1"), "bmi1");
+        x86_chk!(std::arch::is_x86_feature_detected!("bmi2"), cfg!(target_feature = "bmi2"), "bmi2");
+        x86_chk!(std::arch::is_x86_feature_detected!("adx"), cfg!(target_feature = "adx"), "adx");
+        x86_chk!(std::arch::is_x86_feature_detected!("fma"), cfg!(target_feature = "fma"), "fma");
+        x86_chk!(std::arch::is_x86_feature_detected!("f16c"), cfg!(target_feature = "f16c"), "f16c");
+        x86_chk!(std::arch::is_x86_feature_detected!("lzcnt"), cfg!(target_feature = "lzcnt"), "lzcnt");
+        x86_chk!(std::arch::is_x86_feature_detected!("movbe"), cfg!(target_feature = "movbe"), "movbe");
+        x86_chk!(std::arch::is_x86_feature_detected!("pclmulqdq"), cfg!(target_feature = "pclmulqdq"), "pclmulqdq");
+        x86_chk!(std::arch::is_x86_feature_detected!("aes"), cfg!(target_feature = "aes"), "aes");
+        x86_chk!(std::arch::is_x86_feature_detected!("sha"), cfg!(target_feature = "sha"), "sha");
+        x86_chk!(std::arch::is_x86_feature_detected!("avx512f"), cfg!(target_feature = "avx512f"), "avx512f");
+        x86_chk!(std::arch::is_x86_feature_detected!("avx512dq"), cfg!(target_feature = "avx512dq"), "avx512dq");
+        x86_chk!(std::arch::is_x86_feature_detected!("avx512bw"), cfg!(target_feature = "avx512bw"), "avx512bw");
+        x86_chk!(std::arch::is_x86_feature_detected!("avx512vl"), cfg!(target_feature = "avx512vl"), "avx512vl");
+        x86_chk!(std::arch::is_x86_feature_detected!("avx512cd"), cfg!(target_feature = "avx512cd"), "avx512cd");
+        x86_chk!(std::arch::is_x86_feature_detected!("avx512ifma"), cfg!(target_feature = "avx512ifma"), "avx512ifma");
+        x86_chk!(std::arch::is_x86_feature_detected!("avx512vbmi"), cfg!(target_feature = "avx512vbmi"), "avx512vbmi");
+        x86_chk!(std::arch::is_x86_feature_detected!("avx512vbmi2"), cfg!(target_feature = "avx512vbmi2"), "avx512vbmi2");
+        x86_chk!(std::arch::is_x86_feature_detected!("avx512vnni"), cfg!(target_feature = "avx512vnni"), "avx512vnni");
+        x86_chk!(std::arch::is_x86_feature_detected!("avx512bitalg"), cfg!(target_feature = "avx512bitalg"), "avx512bitalg");
+        x86_chk!(std::arch::is_x86_feature_detected!("avx512vpopcntdq"), cfg!(target_feature = "avx512vpopcntdq"), "avx512vpopcntdq");
+        x86_chk!(std::arch::is_x86_feature_detected!("avx512bf16"), cfg!(target_feature = "avx512bf16"), "avx512bf16");
+        x86_chk!(std::arch::is_x86_feature_detected!("gfni"), cfg!(target_feature = "gfni"), "gfni");
+        x86_chk!(std::arch::is_x86_feature_detected!("vaes"), cfg!(target_feature = "vaes"), "vaes");
+        x86_chk!(std::arch::is_x86_feature_detected!("vpclmulqdq"), cfg!(target_feature = "vpclmulqdq"), "vpclmulqdq");
     }
-    feat!(
-        "sse3", "ssse3", "sse4.1", "sse4.2", "sse4a", "popcnt", "avx", "avx2", "bmi1", "bmi2", "adx", "fma", "f16c",
-        "lzcnt", "movbe", "pclmulqdq", "aes", "sha", "avx512f", "avx512dq", "avx512bw", "avx512vl", "avx512cd",
-        "avx512ifma", "avx512vbmi", "avx512vbmi2", "avx512vnni", "avx512bitalg", "avx512vpopcntdq", "avx512bf16",
-        "gfni", "vaes", "vpclmulqdq", "neon", "sha2", "sha3", "crc", "dotprod", "fp16", "sve", "sve2"
-    );
+    #[cfg(target_arch = "aarch64")]
+    {
+        macro_rules! arm_chk {
+            ($det:expr, $cfg:expr, $name:expr) => {
+                if $det {
+                    probed.push(json_str($name));
+                }
+                if $cfg {
+                    features.push(json_str($name));
+                }
+            };
+        }
+        arm_chk!(std::arch::is_aarch64_feature_detected!("neon"), cfg!(target_feature = "neon"), "neon");
+        arm_chk!(std::arch::is_aarch64_feature_detected!("sha2"), cfg!(target_feature = "sha2"), "sha2");
+        arm_chk!(std::arch::is_aarch64_feature_detected!("sha3"), cfg!(target_feature = "sha3"), "sha3");
+        arm_chk!(std::arch::is_aarch64_feature_detected!("crc"), cfg!(target_feature = "crc"), "crc");
+        arm_chk!(std::arch::is_aarch64_feature_detected!("dotprod"), cfg!(target_feature = "dotprod"), "dotprod");
+        arm_chk!(std::arch::is_aarch64_feature_detected!("fp16"), cfg!(target_feature = "fp16"), "fp16");
+        arm_chk!(std::arch::is_aarch64_feature_detected!("sve"), cfg!(target_feature = "sve"), "sve");
+        arm_chk!(std::arch::is_aarch64_feature_detected!("sve2"), cfg!(target_feature = "sve2"), "sve2");
+    }
     let list = |v: &[&str]| v.iter().map(|a| json_str(a)).collect::<Vec<_>>().join(",");
     format!(
         "{{\"arch\":{},\"rustflags\":[{}],\"target_cpu\":{},\"codegen_overrides\":[{}],\"target_features\":[{}],\"probed_features\":[{}],\"opt_level\":{},\"profile_debug\":{},\"debug_assertions\":{},\"rustc\":{}}}",
@@ -255,4 +310,28 @@ pub fn buildinfo_json() -> String {
         cfg!(debug_assertions),
         json_str(env!("HFHSS_RUSTC_VERSION")),
     )
+}
+
+#[cfg(test)]
+mod buildinfo_tests {
+    use super::*;
+
+    #[test]
+    fn buildinfo_probed_features_match_runtime_host_arch() {
+        let j = buildinfo_json();
+        let (_, rest) = j.split_once("\"probed_features\":[").expect("probed_features field");
+        let (arr, _) = rest.split_once(']').expect("closing bracket");
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert!(!arr.contains("\"neon\""), "x86_64 must not report ARM features: {arr}");
+            assert!(!arr.contains("\"sve\""), "x86_64 must not report SVE: {arr}");
+            assert_eq!(arr.contains("\"avx2\""), std::arch::is_x86_feature_detected!("avx2"));
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            assert!(!arr.contains("\"avx2\""), "aarch64 must not report x86 features: {arr}");
+            assert!(!arr.contains("\"sse3\""), "aarch64 must not report SSE3: {arr}");
+            assert_eq!(arr.contains("\"dotprod\""), std::arch::is_aarch64_feature_detected!("dotprod"));
+        }
+    }
 }

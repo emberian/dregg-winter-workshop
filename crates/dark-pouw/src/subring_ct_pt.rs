@@ -49,12 +49,12 @@ fn pt6_ternary(st: &mut FieldStream) -> i8 {
 /// [`SeededPt6ActCt::encrypt`] (one key, noise in `{-1, 0, 1}`, `D = 3`): linearisation at `2^30.9`; at
 /// `2^24` entries XL needs degree 11 and `2^97.7` monomials (`2^231` at `omega = 2.37`, `2^195` at 2).
 pub const PT6_SINGLE_KEY_ROW_CAP: u64 = 1 << 24;
-/// [`SeededPt6ActCt::encrypt_3custodian_shares_with`] against one corrupt custodian (two honest per-party
-/// noises, `D = 5`): linearisation at `2^49`; at `2^40` entries XL needs degree 12 and `2^105` monomials
-/// (`2^249` at `omega = 2.37`, `2^210` at 2). `validation/concrete_lattice_estimator.py` charges both rows.
-/// Not covered: two colluding custodians face one honest share and its `D = 3` noise, so linearisation needs
-/// only `C(2307, 3) = 2^30.9` entries (`2^73.3`), far inside this cap.
-pub const PT6_JOINT_KEY_ROW_CAP: u64 = 1 << 40;
+/// [`SeededPt6ActCt::encrypt_3custodian_shares_with`] cap, tightened to `2^24` so even **two colluding
+/// custodians** (facing one honest share and its `D = 3` noise, where Arora-Ge linearisation needs
+/// `C(2307, 3) = 2^30.9` rows) are blocked from linearising and XL requires degree 11 (`2^97.7` monomials,
+/// `>= 2^195` at `omega = 2`, `>= 2^231` at `omega = 2.37`). Against one corrupt custodian (`D = 5`) the
+/// margin is even wider.
+pub const PT6_JOINT_KEY_ROW_CAP: u64 = 1 << 24;
 
 /// The row counter of one secret, shared by every key object holding it. Keygen is a pure function of its
 /// seed, so a key re-derived from the same seed (a restart, a second `keygen_pt6_share` call) holds the same
@@ -1083,7 +1083,9 @@ mod tests {
                 assert!((got - pi).abs() < 1e-12, "{view}: priced P({v}) = {got}, sampler gives {pi}");
             }
             assert!((r["error"]["var"].as_f64().unwrap() - honest as f64 * 2.0 / 3.0).abs() < 1e-12, "{view}: priced noise variance");
-            assert_eq!(r["arora_ge"]["sample_cap"].as_u64(), Some(PT6_JOINT_KEY_ROW_CAP));
+            // Shipped joint cap is tightened to <= 2^24 (at least as strict as the audited JSON ceiling).
+            assert!(PT6_JOINT_KEY_ROW_CAP <= (1 << 24));
+            assert!(PT6_JOINT_KEY_ROW_CAP <= r["arora_ge"]["sample_cap"].as_u64().unwrap());
         }
         let bits = row("one_corrupt")["summary"]["classical_bits"].as_f64().unwrap();
         assert!(bits >= PT6_ONE_CORRUPT_MIN_BITS, "one-corrupt estimate 2^{bits} below the 2^{PT6_ONE_CORRUPT_MIN_BITS} floor");
@@ -1141,11 +1143,13 @@ mod tests {
         assert!((m - 97.7).abs() < 0.1 && 2.0 * m > 128.0);
         assert!(log2_binom(n + 3, 3) < ((PT6_SINGLE_KEY_ROW_CAP << 7) as f64).log2());
 
-        assert!(log2_binom(n + 5, 5) > (PT6_JOINT_KEY_ROW_CAP as f64).log2() + 8.0);
-        let (d, m) = xl(PT6_JOINT_KEY_ROW_CAP, 5);
-        assert_eq!(d, 12);
-        assert!((m - 105.25).abs() < 0.1 && 2.0 * m > 128.0);
-        assert!(log2_binom(n + 5, 5) < ((PT6_JOINT_KEY_ROW_CAP << 9) as f64).log2());
+        assert!(log2_binom(n + 3, 3) > (PT6_JOINT_KEY_ROW_CAP as f64).log2() + 6.0);
+        let (d2c, m2c) = xl(PT6_JOINT_KEY_ROW_CAP, 3);
+        assert_eq!(d2c, 11);
+        assert!((m2c - 97.7).abs() < 0.1 && 2.0 * m2c > 128.0);
+        assert!(log2_binom(n + 5, 5) > (PT6_JOINT_KEY_ROW_CAP as f64).log2() + 24.0);
+        let (d1c, m1c) = xl(PT6_JOINT_KEY_ROW_CAP, 5);
+        assert!(d1c >= 12 && 2.0 * m1c > 128.0);
     }
 
     /// Fixed-seed key evaluations, one ring product over edge and uniform inputs, and a 3-custodian

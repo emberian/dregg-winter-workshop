@@ -228,6 +228,23 @@ theorem tooth_aroraGe_cap_2_50 : ¬ (2 ^ 50 < aroraGeMonomials 2560 5) := by
     rw [← h2]; exact Nat.mul_lt_mul_of_pos_right h (by decide)
   exact absurd this (by decide +kernel)
 
+/-- `subring_ct_pt::PT6_JOINT_KEY_ROW_CAP` and `c127_ctct_lora::C127_SAMPLE_CAP`: `2^24` rows. -/
+def pt6JointCap : Nat := 2 ^ 24
+
+/-- **Tier-1 `n = 2304` tightened cap (`2^24`)**: blocks Arora–Ge linearisation even against two corrupt
+    custodians (`D = 3`, `C(2307, 3) = 2^30.9`) as well as one corrupt custodian (`D = 5`). -/
+theorem aroraGe_cap_pt6_2304 :
+    pt6JointCap < aroraGeMonomials 2304 3 ∧ pt6JointCap < aroraGeMonomials 2304 5 :=
+  ⟨aroraGe_needs_more_samples (by decide +kernel), aroraGe_needs_more_samples (by decide +kernel)⟩
+
+/-- Tooth: the former `2^40` joint cap left two-corrupt Arora–Ge (`D = 3`, `2^30.9` monomials) open. -/
+theorem tooth_aroraGe_pt6_2_40_fails_two_corrupt : ¬ (2 ^ 40 < aroraGeMonomials 2304 3) := by
+  intro h
+  have h2 := aroraGe_mul_factorial 2304 3
+  have : 2 ^ 40 * descFact 3 3 < descFact (2304 + 3) 3 := by
+    rw [← h2]; exact Nat.mul_lt_mul_of_pos_right h (by decide)
+  exact absurd this (by decide +kernel)
+
 /-! ## 4. MAC checks over a whole run -/
 
 /-- Some stream of the list is accepted by the key part `D`. -/
