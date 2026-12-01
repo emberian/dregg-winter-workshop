@@ -82,7 +82,7 @@ What `lean/PanZk/HolMeta` proves about the OpenTheory checker in
   accepts: a constant defined under a base constant's name at a type the
   base constant cannot have (tests/base_name_definitions_link.sh).
 
-### Measurements (hbox, under swarm-build)
+### Measurements
 
 `panzk-art` on one article, default (`checkFile`) against `--whole`
 (`readFile` then `checkText`), same reports; peak RSS from `/usr/bin/time`:
@@ -112,30 +112,42 @@ What is left is the store: about 2.5 million interned terms for words.
   `num -> num -> ordering?` (`ordering` imported, undefined) while its
   definition's type has `ordering!` (defined). That is gap 2 below.
 
-## Type definitions in linking (open, design)
+## Type definitions in linking (closed — `SemLink` + `LinkFastSem`)
 
-Every Pancake article defines datatypes, so the verified link check
-refuses the Pancake closure at `defOkB` whatever its memory. Two gaps:
+Both gaps above are now closed via semantic cross-article DAG linking:
 
-1. An export that records a type definition: its sequents mention the
-   predicate as a term, which relabeling changes, and inside the type's
-   provenance, which it does not. When the predicate mentions an imported
-   constant the two readings can differ.
-2. An imported type: a later article has `num` as an undefined operator,
-   the defining article has it with its predicate, so their sequents
-   never compare equal, and every axiom about an imported type stays open.
-
-Relabeling types syntactically, as constants are, does not keep
-derivability: it can merge two variables of the same name whose types
-differed only in provenance, and `absThm`'s freshness condition then
-fails. The design that avoids this is semantic: choose the base so that
-an imported constant is read as the denotation of its definition and an
-imported type operator as its defined subset, and show that a term and
-its relabeling denote alike in that model. Checked theorems are true
-there by `checkText_tdModel_axs` without relabeling any derivation, and
-an axiom is covered by an export whose relabeled sequent is the same.
-The base has to be coherent under type instantiation, and it is built by
-recursion along the definition list. Not started.
+- `SemLink.lean` constructs a provenance-blind `opLift` (`semTy_forgetTy` holds
+  unconditionally for all `HolType`) and a unified latest-first definition DAG
+  (`LinkDef.cdef` + `LinkDef.tdef`, `LinkDAGWF`) interpreted recursively by
+  `linkInterp` / `linkModel D V`.
+- Coherence under arbitrary type instantiation (`linkInterp_coh`,
+  `linkInterp_denote_coh`) is proved by structural induction on the DAG; each
+  `tdef`'s inhabitedness witness is discharged inductively through `DefOk` +
+  `ThmOk.cover` (`sat_defOk_link`), and cross-article matching works on fully
+  erased sequents (`forgetTy` + `forgetC`) with `NoFvCollision` checking
+  (`sat_of_forgetAll`, `linked_sem_sat`).
+- `LinkFastSem.lean` implements the shared-store computable linker
+  (`linkFastSem`, `linkFastSem_sound`, `linkFastSem_bool`), including
+  type-instantiation matching (`tmTyMatchG_sound`), automatic discharge of
+  defined-constant equalities (`isCdefEqF_sound`), and export-level instance
+  checking (`instSigTmB_sound`).
+- `panzk-art --link` now uses `linkFastSem` + `baseOpenSemF`:
+  - `articles/hol4/bool_defs.ot.art`: `VLINK verified: definitions=4 (cdefs=4 tdefs=0) open=28 distinct=13`, `BASE`, exit `0`.
+  - `articles/hol4/bool_defs.ot.art` + `articles/hol4/prove_base_assums.ot.art`:
+    `VLINK verified: definitions=10 (cdefs=9 tdefs=1)` (including `itself` via
+    `defineTypeOp`).
+  - `articles/hol4/bool_defs.ot.art` + all 99 vendored Pancake articles in
+    `articles/pancake/ORDER`: `VLINK verified: definitions=3449 (cdefs=3320 tdefs=129) open=264004 distinct=290`
+    (the 290 distinct remaining open axioms are the 162 unlogged `HOL4.bool`
+    theorems from `boolScript.sml` plus constants omitted by upstream `.otd`
+    `delconst` directives).
+  - CakeML Candle articles (`articles/candle/`, 8 vendored articles covering
+    `setSpec`, `setModel`, `standard/semantics`, and `overloading/semantics`
+    including the 7,035,516-command `overloading_holModelConservativity.ot.art`):
+    all replay cleanly through `panzk-art` and verify under `panzk-art --link`
+    (`VLINK verified: definitions=55 (cdefs=54 tdefs=1)` on the overloading chain).
+  - Both existing link teeth (`lean/tests/refused_link_exits_nonzero.sh` and
+    `lean/tests/base_name_definitions_link.sh`) pass.
 
 ## The base
 
@@ -194,10 +206,12 @@ to the standard semantics and its soundness, Sem through Deriv.
 
 - `completeness`, `completeness_classes` (Complete): for theories with
   `HasDNE` and clean axioms, against general models (frames).
-- `hasDNE_of_select` (Diaconescu): `SELECT_AX` alone gives `HasDNE`, by
-  Diaconescu's argument in `Deriv`; eta is not used.
-  `completeness_select` and `completeness_classes_select` need no DNE
-  hypothesis.
+- `hasDNE_of_select` / `hasDNE_of_choice_eta` / `hasDNE_of_boolDefs` (Diaconescu):
+  `SELECT_AX` alone gives `HasDNE`, by Diaconescu's argument in `Deriv`,
+  connected directly to the exact HOL4 constant spellings of `bool_defs.ot.art`
+  (`HOL4.bool.!`, `HOL4.min.==>`, `HOL4.min.@`, `HOL4.bool./\`, `HOL4.bool.T`).
+  `completeness_select`, `completeness_classes_select`, and
+  `completeness_classes_boolDefs` need no DNE hypothesis.
 - `consistent_of_sat`, `exists_derivModel_of_sat` (SelectModel): a theory
   containing `SELECT_AX` that some standard model satisfies is consistent
   and has a general model; `select_consistent` is the case `[selectAx]`.
@@ -205,10 +219,24 @@ to the standard semantics and its soundness, Sem through Deriv.
 - Restriction: completeness is about clean terms (identifier zero, arrows
   at identifier zero), which the erasure of every checker term is.
 
+## Port Equation (`PanSemPort`)
+
+- `PanZk/HolMeta/PanSemPort.lean` states and proves `pan_evaluate_port`
+  (and its forward projection `pan_evaluate_port_forward`), relating the
+  standard HOL model interpretation (`PanSemRep M`, `PanEvaluateEquations M R`)
+  of `HOL4.panSem.evaluate` to `PanZk.Pancake.Pan.evaluate` for every
+  shared-memory-free program (`noShMem`, `noShMemCode`, `StateWF`) under
+  deterministic FFI (`deterministicOracle`).
+- `pan_evaluate_port_nonvacuous` constructs a concrete standard HOL `Model`
+  satisfying all 18 `noShMem` equations and carrier injectivity, ruling out
+  vacuity.
+- `panzk-art --check-port` runs `checkPanSemEvaluateExport` against the
+  vendored upstream `articles/pancake/panSem.ot.art.xz` and verifies that
+  export `[139]` matches all 20 `HOL4.panSem.evaluate` defining equations.
+
 ## Open
 
 - A tooth that DNE is not derivable from the bare rules. Frames validate
   DNE (bool's carrier embeds in two-valued `Prop`), so it needs a separate
   Heyting-valued semantics with its own soundness proof for every rule.
   Not started.
-- Reading imported constants through the linker; see above.
