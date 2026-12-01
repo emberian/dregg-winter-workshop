@@ -62,7 +62,8 @@ fn run(texts: Vec<&str>, def: &str, bits: u32, args: &[u64]) {
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if let [path, def, bits, rest @ ..] = argv.as_slice() {
-        let text = std::fs::read_to_string(path).expect("read .hex file");
+        let raw_text = std::fs::read_to_string(path).expect("read .hex file");
+        let text = sources::instantiate_template(&raw_text);
         let bits: u32 = bits.parse().expect("input bits");
         let args: Vec<u64> = rest
             .iter()

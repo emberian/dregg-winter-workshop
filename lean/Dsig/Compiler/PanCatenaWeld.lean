@@ -56,24 +56,36 @@ theorem W64_eq : W64 = 2 ^ 64 := by decide
 theorem P_eq : P = 2 ^ 61 - 2 ^ 54 + 1 := by decide
 theorem P_eq_p61 : P = p61 := rfl
 
-/-- The panLang word operations used by the weld (`asm$binop`, `ast$shift`, `cmp`). -/
+/-- The panLang word operations used by the weld (`asm$binop`, `ast$shift`, `cmp`, plus
+restoring unsigned `div`/`rem`). -/
 inductive BOp where
-  | add | sub | mul | and | or | xor
-  | shl (k : Nat) | lsr (k : Nat)
-  | ltu | eq | ne
+  | add | sub | mul | div | rem | and | or | xor
+  | shl (k : Nat) | lsr (k : Nat) | asr (k : Nat)
+  | ltu | notLower | eq | ne
   deriving DecidableEq, Repr
 
-/-- Wrapping 64-bit semantics; comparisons return `1`/`0`; shifts ignore their second operand. -/
+/-- Alias for `BOp.shl` matching `PShift.lsl`. -/
+abbrev BOp.lsl : Nat → BOp := BOp.shl
+
+/-- Wrapping 64-bit semantics; comparisons return `1`/`0`; shifts ignore their second operand.
+`div`/`rem` match restoring unsigned 64-bit division (`WeldRegion.udiv`/`urem` and Rust `udivrem`):
+dividing by `0` gives quotient `W64 - 1` and remainder `a % W64`. `asr k` sign-extends from bit 63. -/
 def evalBOp : BOp → Nat → Nat → Nat
   | .add, a, b => (a + b) % W64
   | .sub, a, b => (a % W64 + (W64 - b % W64)) % W64
   | .mul, a, b => (a * b) % W64
+  | .div, a, b => if b % W64 = 0 then W64 - 1 else (a % W64) / (b % W64)
+  | .rem, a, b => if b % W64 = 0 then a % W64 else (a % W64) % (b % W64)
   | .and, a, b => (a &&& b) % W64
   | .or, a, b => (a ||| b) % W64
   | .xor, a, b => (a ^^^ b) % W64
   | .shl k, a, _ => (a * 2 ^ k) % W64
   | .lsr k, a, _ => (a % W64) / 2 ^ k
+  | .asr k, a, _ =>
+    let x := a % W64
+    if x < 9223372036854775808 then x / 2 ^ k else x / 2 ^ k + (W64 - 2 ^ (64 - k))
   | .ltu, a, b => if a % W64 < b % W64 then 1 else 0
+  | .notLower, a, b => if b % W64 ≤ a % W64 then 1 else 0
   | .eq, a, b => if a % W64 = b % W64 then 1 else 0
   | .ne, a, b => if a % W64 = b % W64 then 0 else 1
 
@@ -85,12 +97,35 @@ theorem ite_f {α : Type} {c : Prop} [Decidable c] (h : ¬ c) (a b : α) : (if c
 /-- `omega` after unfolding the two numeric constants. -/
 macro "womega" : tactic => `(tactic| (try simp only [W64, P] at *) <;> omega)
 
+theorem asr_neg_lt (x k : Nat) (hx : x < W64) : x / 2 ^ k + (W64 - 2 ^ (64 - k)) < W64 := by
+  by_cases hk : 64 ≤ k
+  · have hsub : 64 - k = 0 := by omega
+    have hpow : W64 ≤ 2 ^ k := by
+      rw [W64_eq]
+      exact Nat.pow_le_pow_right (by decide) hk
+    have hdiv : x / 2 ^ k = 0 := Nat.div_eq_of_lt (Nat.lt_of_lt_of_le hx hpow)
+    rw [hsub, hdiv]
+    simp only [Nat.pow_zero, Nat.zero_add]
+    womega
+  · have hlt : k < 64 := by omega
+    have hW : W64 = 2 ^ (64 - k) * 2 ^ k := by
+      rw [W64_eq, ← Nat.pow_add, show 64 - k + k = 64 by omega]
+    have hdiv : x / 2 ^ k < 2 ^ (64 - k) := by
+      rw [Nat.div_lt_iff_lt_mul (Nat.two_pow_pos k)]
+      exact hW ▸ hx
+    have hle : 2 ^ (64 - k) ≤ W64 := by
+      rw [W64_eq]
+      exact Nat.pow_le_pow_right (by decide) (by omega)
+    omega
+
 theorem evalBOp_lt (op : BOp) (a b : Nat) : evalBOp op a b < W64 := by
   cases op <;> simp only [evalBOp] <;> (try split) <;>
     first
     | exact Nat.mod_lt _ (by decide)
     | decide
     | exact Nat.lt_of_le_of_lt (Nat.div_le_self _ _) (Nat.mod_lt _ (by decide))
+    | exact Nat.lt_of_le_of_lt (Nat.mod_le _ _) (Nat.mod_lt _ (by decide))
+    | exact asr_neg_lt _ _ (Nat.mod_lt _ (by decide))
 
 /-! ## 2. The Pancake fragment -/
 
@@ -620,6 +655,7 @@ def Region.eval : {a b : Nat} → Region a b → (Fin a → Nat) → (Fin b → 
   | _, _, .theta n body, v => iterate body.eval n v
   | _, _, .matVec _ cols M, v => fun i => nsum cols (fun j => M i j * v j) % P
   | _, _, .hadamard _, v => fun i => (fstVec v i * sndVec v i) % P
+  -- Totalized table read: indices `>= table.length` evaluate to `0` (matched by `emitRegionToPan`).
   | _, _, .lut table, v => fun _ => table.getD (v ⟨0, by decide⟩) 0
   | _, _, .optic fwd _, v => fwd.eval v
 
@@ -1114,6 +1150,7 @@ def emitRegionToPan : {a b : Nat} → Region a b → (ib ob hp vd : Nat) → PSt
     .seq (cellWrites hp (fun t => .const (flatM rows cols M t)) (rows * cols))
       (forN vd rows (matVecOuter cols ib ob hp vd))
   | _, _, .hadamard n, ib, ob, _, vd => forN vd n (hadamardBody n ib ob vd)
+  -- Guarded table read totalized to `0` on out-of-bounds indices (`lut_emit_spec`).
   | _, _, .lut table, ib, ob, hp, _ =>
     .seq (cellWrites hp (fun t => .const (table.getD t 0)) table.length)
       (.ite (.bin .ltu (.load (.const ib)) (.const table.length))
@@ -1773,5 +1810,15 @@ rejected and fail at run time; the well-shaped one is accepted. -/
       checkShape (.seq (.wire 1 [0, 0, 0]) (.matVec 2 2 [1, 2, 3, 4])) = none ∧
       (URegion.seq (.wire 1 [0, 0, 0]) (.matVec 2 2 [1, 2, 3, 4])).run [7] = none ∧
       checkShape (.seq (.wire 1 [0, 0]) (.matVec 2 2 [1, 2, 3, 4])) = some (1, 2) := by decide
+
+/-- `#tooth` (extended `BOp`s): `div`/`rem` match restoring unsigned division (including `d = 0`),
+`notLower` is unsigned `>=`, and `lsl`/`lsr`/`asr` match 64-bit word shifts with sign extension. -/
+#tooth tooth_extended_bops :
+    evalBOp .div 17 5 = 3 ∧ evalBOp .rem 17 5 = 2 ∧
+      evalBOp .div 42 0 = W64 - 1 ∧ evalBOp .rem 42 0 = 42 ∧
+      evalBOp .notLower 5 5 = 1 ∧ evalBOp .notLower 6 5 = 1 ∧ evalBOp .notLower 4 5 = 0 ∧
+      evalBOp (.lsl 3) 5 0 = 40 ∧ evalBOp (.lsr 1) (W64 - 2) 0 = 9223372036854775807 ∧
+      evalBOp (.asr 1) (W64 - 2) 0 = W64 - 1 ∧ evalBOp (.asr 1) 14 0 = 7 ∧
+      evalBOp (.asr 64) (W64 - 1) 0 = W64 - 1 ∧ evalBOp (.asr 64) 14 0 = 0 := by decide
 
 end Dsig.Compiler.PanCatenaWeld

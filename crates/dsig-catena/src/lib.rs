@@ -23,36 +23,37 @@
 //!
 //! | operation | upstream codegen | here |
 //! |---|---|---|
-//! | `const.u64.0x…` | `ops/numeric.rs`: a `uint64_t` literal | constant word |
-//! | `stdlib.numeric.{+,-,*}` on `u64` | `ops/numeric.rs`: C `uint64_t` arithmetic (wrapping) | `Add`/`Sub`/`Mul` word node |
-//! | `stdlib.numeric./`, `escaped.25` (`%`) on `u64` | `assert(y != 0)`, then C `/`, `%` | `Div`/`Rem` word node; the evaluator traps on `y = 0` |
-//! | `stdlib.numeric.{less,less_equal,greater,greater_equal,equal,not_equal}` on `u64` | C comparison, `bool` result | unsigned comparison word node (`0`/`1`) |
-//! | `stdlib.numeric.{min,max}` on `u64` | `x < y ? x : y` | `Gamma` on the unsigned comparison |
-//! | `stdlib.numeric.numeric.u64`, `stdlib.numeric.integral.u64` | erased proofs | erased |
-//! | `smolcat.value.named_at`, `:.forget`, `:.ty` | forward the value, retype it | forward the value |
-//! | `:.param`, `meta.*` | erased outputs / forward the typed data prefix | same |
-//! | a call to another runtime definition | a device function call | inlined |
-//! | `name.<def>` | `lower.rs`: a statically known function reference | function reference |
-//! | `core.if` (and its converted name `core.ifc`) | `ops/control.rs`: both callbacks inlined into a C `if` | `Gamma` over both arms (both lowered, constraints gated); the evaluator runs only the taken arm |
-//! | `bool.t`, `bool.f`, `bool.and`, `bool.or` | `ops/numeric.rs`: `1`, `0`, `&&`, `\|\|` | constant word; bitwise `And`/`Or` of `0`/`1` words |
-//! | `unsafe.discard` | erases a proof | erased |
+//! | `const.{u64,u32}.0x…`, `stdlib.numeric.{zero,numeric_size}` | `ops/numeric.rs`: integer/float literals & `sizeof(T)` | constant word |
+//! | `stdlib.numeric.{+,-,*}` on `u64` / `u32` | C wrapping `uint64_t` / `uint32_t` arithmetic | `Add`/`Sub`/`Mul` word nodes (with 32-bit masking & bias-safe sub for `u32`) |
+//! | `stdlib.numeric.{/,escaped.25,ceil_div*}` on `u64` / `u32` | `assert(y != 0)`, then C `/`, `%`, ceil-div | `Div`/`Rem` word nodes; evaluator traps on `y = 0` |
+//! | `stdlib.numeric.{less,less_equal,greater,greater_equal,equal,not_equal,min,max}` | C comparison / ternary | unsigned comparison & `Gamma` (or IEEE-754 order key for `f32`/`bf16`) |
+//! | `stdlib.numeric.{+,-,*,/,negate}` on `f32` / `bf16` | C `float` / `bf16` RNE arithmetic | exact word-level IEEE-754 soft-float (`softfloat.rs`); evaluator uses native Rust `f32` |
+//! | `stdlib.numeric.{coerce,u64_to_u32,u32_to_f32}`, `stdlib.math.{f32_bits,from_bits,round_to_u32,shift_right}`, `u32.bitcast-f32`, `bf16*` | scalar casts, bitcasts, RNE rounding, shifts, `bf16x2` pack/unpack | exact word/shift/soft-float nodes (constant shift -> `Node::Shift`, dynamic -> 5-stage barrel shifter) |
+//! | `bool.{t,f,and,or}` & `bool` kernel inputs | `1`, `0`, `&&`, `\|\|` | `0`/`1` normalized words; bitwise `And`/`Or` |
+//! | `stdlib.assert.assert_true` | `catena_assert(cond)` | `0 / cond` proof gate (`eval_honest` & evaluator trap on `0`) |
+//! | `stdlib.gpu.memory.{mem_cast_*,global_*,size,ix,slot_name}` & `stdlib.gpu.geometry.*` | pure handle/descriptor & index struct ops | flattened multi-word structs (`MemOwn`/`MemRef` = 2 words, `Global` = 3 words, geometry structs) with bounds/alignment checks |
+//! | `smolcat.*`, `:.{forget,ty,param}`, `meta.*`, `unsafe.{discard,assume}`, `core.truth`, proof evidence | value retyping / erased witnesses | forwarded / erased |
+//! | direct calls, `name.<def>`, `eval` | call / statically known function ref | inlined |
+//! | `core.if` / `core.if_guarded` (`*c`) | both callbacks inlined into C `if` | `Gamma` over both arms (constraints gated); evaluator runs only taken arm |
+//! | `core.fold.{bounded,trace}[_u64]` (`*c`) | counted `for` loop | static constant bound -> `Node::Theta` (dynamic bound evaluated in `EvalBackend`, refused for `Region`) |
 //!
 //! Callbacks are bound as upstream `Callback::new` binds them: the environment's non-unit fields
 //! are the leading captures, the remaining flattened domain parameters take the runtime values
 //! of the context and contracts in order.
 //!
-//! Every other operation, and every runtime type other than `u64` and `bool`, is refused with
-//! [`CatenaError::Unsupported`]: in particular `u32` (it wraps at `2^32`, the region words at
-//! `2^64`), floats, memory capabilities, `eval` of a function value, folds and launches.
+//! Effectful operations (global/shared memory reads and writes, `allocate`/`free`, GPU kernel
+//! `launch`, barriers, WMMA/MMA hardware intrinsics, dynamic-bound folds, and transcendental
+//! hardware intrinsics) are refused with [`CatenaError::Unsupported`].
 //!
 //! Proof regime: the region proof exists only while every word stays below the static widths of
 //! [`dsig_hypergraph::pancake_catena_weld::ProofSpec`] (at most 59 bits) and no subtraction
 //! underflows; in that regime `u64` wrapping never happens, so a verified output equals the
-//! upstream `uint64_t` semantics. Division by zero has no proof (the gap gadget needs `d >= 1`),
-//! matching the upstream `assert(y != 0)`.
+//! upstream `uint64_t` semantics. Division by zero and failed `assert_true` checks have no proof
+//! (the gap gadget needs `d >= 1`), matching upstream `catena_assert`.
 
 pub mod lean;
 pub mod lower;
+mod softfloat;
 pub mod sources;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -67,7 +68,7 @@ use hexpr::{Hexpr, Operation};
 use metacat::theory::ast::RawTheoryArrow;
 use metacat::theory::{RawTheorySet, TheoryId};
 
-pub use lower::{catena_to_region, eval_u64};
+pub use lower::{catena_to_region, eval_u64, eval_words};
 
 /// One compiled runtime definition: the graph upstream code generation consumes.
 pub type RuntimeTerm = AnnotatedTerm<OperationWithBoundarySizes<Operation>>;
@@ -347,11 +348,10 @@ fn prune_to_roots(mut raw: RawTheorySet, roots: &[&str]) -> Result<RawTheorySet,
         if !used.insert(name.clone()) {
             continue;
         }
-        let Some(arrow) = program
-            .arrows
-            .iter()
-            .find(|(n, _)| n.as_str() == name)
-            .map(|(_, a)| a)
+        let Some(arrow) = name
+            .parse::<Operation>()
+            .ok()
+            .and_then(|op| program.arrows.get(&op))
         else {
             continue;
         };

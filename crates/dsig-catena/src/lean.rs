@@ -7,14 +7,14 @@
 //! of its translated arms over `args ++ [pred]` (the Lean predicate is the last port), and the
 //! outputs are a final `wire`.
 //!
-//! The Lean model's operations are `BOp` (`add sub mul and or xor shl lsr ltu eq ne`, wrapping
-//! 64-bit). Nodes it has no operation for are refused with [`LeanError`]: `Div`, `Rem`, the
-//! signed and the `>=` comparisons, shifts (Rust shifts carry no second operand, `BOp.shl k`
-//! does, so they are left out until a kernel needs them), `Theta`, and every `F_p` node.
+//! The Lean model's operations are `BOp` (`add sub mul div rem and or xor shl lsr asr ltu
+//! notLower eq ne`, wrapping 64-bit), plus `Gamma` and `Theta`. Nodes it has no operation for are
+//! refused with [`LeanError`]: signed comparisons (`PCmp::Less`, `PCmp::NotLess`) and `F_p` nodes
+//! (`Embed`, `Narrow`, `Box`).
 
 use std::fmt::{self, Write as _};
 
-use dsig_hypergraph::pancake_catena_weld::{Node, PBin, PCmp, Port, Region, Ty, WOp};
+use dsig_hypergraph::pancake_catena_weld::{Node, PBin, PCmp, PShift, Port, Region, Ty, WOp};
 
 /// A node or port the Lean region model does not express.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,14 +33,25 @@ fn bop(op: WOp) -> Result<&'static str, LeanError> {
         WOp::Bin(PBin::Add) => "add",
         WOp::Bin(PBin::Sub) => "sub",
         WOp::Bin(PBin::Mul) => "mul",
+        WOp::Div => "div",
+        WOp::Rem => "rem",
         WOp::Bin(PBin::And) => "and",
         WOp::Bin(PBin::Or) => "or",
         WOp::Bin(PBin::Xor) => "xor",
         WOp::Cmp(PCmp::Lower) => "ltu",
+        WOp::Cmp(PCmp::NotLower) => "notLower",
         WOp::Cmp(PCmp::Equal) => "eq",
         WOp::Cmp(PCmp::NotEqual) => "ne",
         other => return Err(LeanError(format!("{other:?}"))),
     })
+}
+
+fn shift_bop(op: PShift) -> &'static str {
+    match op {
+        PShift::Lsl => "shl",
+        PShift::Lsr => "lsr",
+        PShift::Asr => "asr",
+    }
 }
 
 fn list(xs: impl IntoIterator<Item = usize>) -> String {
@@ -79,6 +90,14 @@ pub fn region_to_uregion(r: &Region) -> Result<String, LeanError> {
                 format!("(.prim .{})", bop(*op)?),
                 1,
             ),
+            Node::Shift(op, x, shift) => {
+                let xi = idx(*x, &first)?;
+                (
+                    vec![xi, xi],
+                    format!("(.prim (.{} {shift}))", shift_bop(*op)),
+                    1,
+                )
+            }
             Node::Gamma { pred, args, arms } => {
                 let mut ops = args
                     .iter()
@@ -92,6 +111,18 @@ pub fn region_to_uregion(r: &Region) -> Result<String, LeanError> {
                 let t = region_to_uregion(&arms[0])?;
                 let e = region_to_uregion(&arms[1])?;
                 (ops, format!("(.gamma ({t}) ({e}))"), outs)
+            }
+            Node::Theta { trip, args, body } => {
+                let ops = args
+                    .iter()
+                    .map(|p| idx(*p, &first))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let outs = body.inputs.len();
+                if r.node_out_tys(n).iter().any(|t| *t != Ty::Word) {
+                    return Err(LeanError("a non-word Theta result".into()));
+                }
+                let b = region_to_uregion(body)?;
+                (ops, format!("(.theta {trip} ({b}))"), outs)
             }
             other => {
                 let name = format!("{other:?}");
