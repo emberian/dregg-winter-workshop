@@ -1,0 +1,119 @@
+{
+ "device": "AMD Radeon RX 6750 XT, AMDVLK",
+ "binary_commit": "2e39807",
+ "n": 512,
+ "reps": 3,
+ "note": "one submission per call, min of reps, GPU idle 15 s before each run; device ms",
+ "pt_matmul": [
+  {
+   "file": "pt_5120_512.log",
+   "row": "pt matmul, coefficient GEMM, K = 5120, n_out = 512, 9216 tokens per call",
+   "cpu_ms": null,
+   "device_ms": 91.68
+  },
+  {
+   "file": "pt_5120_512.log",
+   "row": "pt matmul, slot tensor + trace, K = 5130, n_out = 512, 512 tokens per call (1 blocks)",
+   "cpu_ms": null,
+   "device_ms": 65.15
+  },
+  {
+   "file": "pt_5120_5120.log",
+   "row": "pt matmul, coefficient GEMM, K = 5120, n_out = 5120, 9216 tokens per call",
+   "cpu_ms": null,
+   "device_ms": 1063.49
+  },
+  {
+   "file": "pt_5120_5120.log",
+   "row": "pt matmul, slot tensor + trace, K = 5130, n_out = 5120, 512 tokens per call (10 blocks)",
+   "cpu_ms": null,
+   "device_ms": 645.38
+  },
+  {
+   "file": "pt_576_512.log",
+   "row": "pt matmul, coefficient GEMM, K = 576, n_out = 512, 9216 tokens per call",
+   "cpu_ms": null,
+   "device_ms": 11.09
+  },
+  {
+   "file": "pt_576_512.log",
+   "row": "pt matmul, slot tensor + trace, K = 576, n_out = 512, 512 tokens per call (1 blocks)",
+   "cpu_ms": null,
+   "device_ms": 46.48
+  },
+  {
+   "file": "pt_cpu.log",
+   "row": "pt matmul, coefficient GEMM, K = 576, n_out = 512, 9216 tokens per call",
+   "cpu_ms": 369.79,
+   "device_ms": 21.22
+  },
+  {
+   "file": "pt_cpu.log",
+   "row": "pt matmul, slot tensor + trace, K = 576, n_out = 512, 512 tokens per call (1 blocks)",
+   "cpu_ms": 1664.18,
+   "device_ms": 54.45
+  }
+ ],
+ "relin_ntt_ab": [
+  {
+   "file": "relin_r2_1.log",
+   "row": "relinearize, separate inner product (ks_ip), 10 interleaved runs, sum of GPU kernel intervals (min)",
+   "gpu_timestamp_ms": 27.94
+  },
+  {
+   "file": "relin_r2_1.log",
+   "row": "relinearize, inner product in the digit column NTT (ks_ntt), 10 interleaved runs, sum of GPU kernel intervals (min)",
+   "gpu_timestamp_ms": 26.92
+  },
+  {
+   "file": "relin_r2_1.log",
+   "row": "relinearize, Amdahl, separate, every NTT pass and ks_ip not run, 10 interleaved runs, sum of GPU kernel intervals (min)",
+   "gpu_timestamp_ms": 8.23
+  },
+  {
+   "file": "relin_r2_2.log",
+   "row": "relinearize, separate inner product (ks_ip), 10 interleaved runs, sum of GPU kernel intervals (min)",
+   "gpu_timestamp_ms": 27.95
+  },
+  {
+   "file": "relin_r2_2.log",
+   "row": "relinearize, inner product in the digit column NTT (ks_ntt), 10 interleaved runs, sum of GPU kernel intervals (min)",
+   "gpu_timestamp_ms": 26.91
+  },
+  {
+   "file": "relin_r2_2.log",
+   "row": "relinearize, Amdahl, separate, every NTT pass and ks_ip not run, 10 interleaved runs, sum of GPU kernel intervals (min)",
+   "gpu_timestamp_ms": 8.22
+  },
+  {
+   "file": "relin_r4_1.log",
+   "row": "relinearize, separate inner product (ks_ip), 10 interleaved runs, sum of GPU kernel intervals (min)",
+   "gpu_timestamp_ms": 26.3
+  },
+  {
+   "file": "relin_r4_1.log",
+   "row": "relinearize, inner product in the digit column NTT (ks_ntt), 10 interleaved runs, sum of GPU kernel intervals (min)",
+   "gpu_timestamp_ms": 25.47
+  },
+  {
+   "file": "relin_r4_1.log",
+   "row": "relinearize, Amdahl, separate, every NTT pass and ks_ip not run, 10 interleaved runs, sum of GPU kernel intervals (min)",
+   "gpu_timestamp_ms": 8.22
+  },
+  {
+   "file": "relin_r4_2.log",
+   "row": "relinearize, separate inner product (ks_ip), 10 interleaved runs, sum of GPU kernel intervals (min)",
+   "gpu_timestamp_ms": 26.31
+  },
+  {
+   "file": "relin_r4_2.log",
+   "row": "relinearize, inner product in the digit column NTT (ks_ntt), 10 interleaved runs, sum of GPU kernel intervals (min)",
+   "gpu_timestamp_ms": 25.47
+  },
+  {
+   "file": "relin_r4_2.log",
+   "row": "relinearize, Amdahl, separate, every NTT pass and ks_ip not run, 10 interleaved runs, sum of GPU kernel intervals (min)",
+   "gpu_timestamp_ms": 8.23
+  }
+ ]
+}
