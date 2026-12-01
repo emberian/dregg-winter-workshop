@@ -324,9 +324,10 @@ pub struct AttnCalib {
 }
 
 impl Default for AttnCalib {
-    /// Layer 3 on the 48-token prompt (`attn_rns_calibration` prints the measured values).
+    /// Layer 3 on the 48-token prompt (`attn_rns_calibration`, at 855f794): `|x0|^2` in `[56.5, 3405.5]`, `|q_h|^2`,
+    /// `|k_g|^2` in `[35.2, 760.1]`, `|gate| <= 9.26`; each widened by a factor of 2 to 4 before the plan's own margins.
     fn default() -> Self {
-        Self { x_ss: (1.0, 4096.0), qk_ss: (1.0, 4096.0), gate: 16.0 }
+        Self { x_ss: (16.0, 8192.0), qk_ss: (8.0, 2048.0), gate: 16.0 }
     }
 }
 
@@ -558,11 +559,11 @@ impl AttnPlan {
         // Sites. q / k: |q16|^2 + 256 eps at 2^32; the calibrated lower end of |q_h|^2 (measured above 2^-4 on layer 3)
         // with a 2^4 margin.
         // Input norm: x at 2^fxn so that |x|^2 < 64 hi fits the spline's 58 bits at 2^(2 fxn); y as precise as the
-        // product x y (<= 1) times ln_in sqrt(D) (2^8, |xn| < 2^6 calibrated) allows: fxn + fy + 8 + 6 <= 58.
+        // product x y (<= 1) times ln_in sqrt(D) (2^8, |xn| < 2^7 calibrated) allows: fxn + fy + 8 + 7 <= 58.
         let fxn = ((57 - ceil_log2(cal.x_ss.1 * 64.0 * 1.0001)) / 2).min(20);
         let rs_in = {
             let probe = rsqrt_site(cal.x_ss.0 / 16.0, cal.x_ss.1 * 64.0, 2 * fxn, 20);
-            let fy = ((57 - 2 * probe.y_int_bits) / 2).min(44 - fxn);
+            let fy = ((57 - 2 * probe.y_int_bits) / 2).min(43 - fxn);
             RsqrtSite { fy, ..probe }
         };
         let s_hi = max_ctx as f64 * max_err.exp() * 1.01;
@@ -784,8 +785,8 @@ pub fn run_attn_mixer_traced(p: &mut Party, w: &AttnLayer, x0: &W, cache: &mut K
     let fxy = fxn + pl.rs_in.fy;
     let prd = p.mul_rows_r(&xs, &y, D); // 2^fxy, |.| <= 2^fxy (x y <= 1)
     let prd = prd.lin(|v| linear::scale_cols::<Fp61>(v, &pl.ln_in), |v| linear::scale_cols::<Fm61>(v, &pl.ln_in)); // 2^(fxy + 8)
-    // |xn| < 2^6 on layer 3 (calibration; the rigorous bound is max|g| sqrt(D)).
-    let xn = tv(p, &prd, fxy + 8 + 6, fxy + 8 - FQK);
+    // |xn| < 2^7 on layer 3 (calibration: 88.4 on the prompt; the rigorous bound is max|g| sqrt(D)).
+    let xn = tv(p, &prd, fxy + 8 + 7, fxy + 8 - FQK);
     tr(p, "xn", FQK, &xn);
 
     // ---- projections (local) ----
@@ -1389,7 +1390,7 @@ mod tests {
         assert!(n_lo >= cal.x_ss.0 && n_hi <= cal.x_ss.1, "|x0|^2 in [{n_lo}, {n_hi}] outside the calibration {:?}", cal.x_ss);
         assert!(q_lo >= cal.qk_ss.0 && q_hi <= cal.qk_ss.1, "|q_h|^2 in [{q_lo}, {q_hi}] outside the calibration {:?}", cal.qk_ss);
         assert!(amax(&rf.gate) <= cal.gate, "|gate| {} beyond the calibration {}", amax(&rf.gate), cal.gate);
-        assert!(qmax < 256.0 && amax(&rf.xn) < 64.0 && amax(&rf.attn) < 128.0 && amax(&rf.v) < 256.0, "a declared truncation bound fails");
+        assert!(qmax < 256.0 && amax(&rf.xn) < 128.0 && amax(&rf.attn) < 128.0 && amax(&rf.v) < 256.0, "a declared truncation bound fails");
         assert!(x.iter().all(|v| v.abs() < 128.0));
     }
 
