@@ -60,6 +60,9 @@ pub struct ModelState {
     pub tokens: usize,
     /// `(layer, class)`: arm the deviation `class` (the custodian's `--tamper`) inside `layer` only.
     pub tamper_layer: Option<(usize, String)>,
+    /// Diagnostics only (`--debug-open`, never in a measurement): open every layer's last row, the normed row and the
+    /// logits to the client.
+    pub debug: bool,
 }
 
 /// Peer bytes (sent, all stages) and rounds of this custodian so far.
@@ -95,6 +98,9 @@ pub fn step(p: &mut Party, m: &ModelR, st: &mut ModelState, tabs: &CmpTables, x0
             LayerR::Attn { slot, .. } => st.attn[*slot].mix(p, &x),
         };
         x = mlp_r::<Zm>(p, l.mlp(), &h1, t, false);
+        if st.debug {
+            p.open_to_client_r::<Zm>(&format!("res{i:02}"), super::layer::FX, &x.range((t - 1) * D..t * D).v);
+        }
         if st.tamper_layer.as_ref().is_some_and(|(li, _)| *li == i) {
             p.tamper = None;
         }
@@ -109,6 +115,10 @@ pub fn step(p: &mut Party, m: &ModelR, st: &mut ModelState, tabs: &CmpTables, x0
     let logits = gemm_r::<Zm>(&h.lm, &xr, 1); // 2^(FN + FROT + FQ)
     let _ = (FN, FROT, FQ);
     let lz = tv::<Zm>(p, &logits, h.logit_vb, h.logit_shift);
+    if st.debug {
+        p.open_to_client_r::<Zm>("normed", FN, &xn.v);
+        p.open_to_client_r::<Zm>("logits", FN + FROT + FQ - h.logit_shift, &lz.v);
+    }
     p.stage("argmax");
     let idx = argmax_index::<Zm>(p, tabs, &lz);
     p.stage("step_done");

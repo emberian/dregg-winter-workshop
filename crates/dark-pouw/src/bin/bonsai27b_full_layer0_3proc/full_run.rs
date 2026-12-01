@@ -144,7 +144,7 @@ pub fn full_custodian(mut p: Party, dir: &Path, nlayers: usize, calib: Option<&P
         }
         (Some(_), None) => return Err("--tamper-layer without --tamper".into()),
     };
-    let mut st = ModelState { gdn: Vec::new(), attn, tokens: 0, tamper_layer };
+    let mut st = ModelState { gdn: Vec::new(), attn, tokens: 0, tamper_layer, debug: std::env::args().any(|a| a == "--debug-open") };
     p.net.client.send(b"READY").map_err(|e| e.to_string())?;
     let mut steps = Vec::new();
     for k in 0u64.. {
@@ -199,6 +199,7 @@ pub fn full_custodian(mut p: Party, dir: &Path, nlayers: usize, calib: Option<&P
 pub struct ClientStep {
     pub token: Option<u32>,
     pub mac_ok: bool,
+    pub debug: Vec<(String, Vec<f32>)>,
 }
 
 /// Client side of one step: the masked input of `x` (`t x D` embeddings), then the token and its MACs.
@@ -210,8 +211,15 @@ pub fn client_step(links: &mut [Link], x: &[f32]) -> Result<ClientStep, String> 
     let xi: Vec<i128> = x.iter().map(|&v| (v as f64 * (1u64 << layer::FX) as f64).round() as i128).collect();
     let mut zc = super::client_two_plane_input(links, &xi)?;
     let recv3 = |links: &mut [Link]| -> Result<Vec<Vec<u8>>, String> { links.iter_mut().map(|l| l.recv().map_err(|e| format!("CUSTODIAN_ABORT: {e}"))).collect() };
-    let msgs = recv3(links)?;
-    let (tag, _, val) = zc.open(&msgs);
+    let mut debug = Vec::new();
+    let (tag, val) = loop {
+        let msgs = recv3(links)?;
+        let (tag, _, val) = zc.open(&msgs);
+        if tag == "y" {
+            break (tag, val);
+        }
+        debug.push((tag, val));
+    };
     if tag != "y" || val.len() != 1 {
         return Err(format!("expected the token opening, got {tag} with {} values", val.len()));
     }
@@ -219,7 +227,7 @@ pub fn client_step(links: &mut [Link], x: &[f32]) -> Result<ClientStep, String> 
     let mac_ok = macs.iter().all(|m| m.starts_with(b"MACS")) && zc.check_macs(&macs) && zc.plane_reject.is_none();
     let v = val[0] as f64;
     let token = if v >= 0.0 && v < VOCAB as f64 && v.fract() == 0.0 { Some(v as u32) } else { None };
-    Ok(ClientStep { token, mac_ok })
+    Ok(ClientStep { token, mac_ok, debug })
 }
 
 #[allow(dead_code)]
@@ -232,6 +240,8 @@ pub struct GenRun {
     pub step_ms: Vec<f64>,
     pub custodians: Vec<String>,
     pub wall_ms: f64,
+    /// `--debug-open`: the first step's diagnostic openings `(tag, values)`.
+    pub debug: Vec<(String, Vec<f32>)>,
 }
 
 /// Spawn three custodians with `--full-model`, run a prefill of `prompt` (its embedding rows) and `n_new - 1` decode
@@ -248,6 +258,9 @@ pub fn generate(dir: &Path, threads: usize, nlayers: usize, calib: Option<&Path>
     for i in 0..3 {
         let mut c = Command::new(&exe);
         c.args(["--custodian", &i.to_string(), "--dir"]).arg(&rd).args(["--mode", "a", "--full-model", "--threads", &threads.to_string(), "--layers", &nlayers.to_string()]);
+        if std::env::args().any(|a| a == "--debug-open") {
+            c.arg("--debug-open");
+        }
         if let Some((class, who, layer)) = tamper {
             if who == i || who == 3 {
                 c.args(["--tamper", class]);
@@ -290,6 +303,7 @@ pub fn generate(dir: &Path, threads: usize, nlayers: usize, calib: Option<&Path>
         }
     }
     let (mut tokens, mut mac_ok, mut step_ms) = (Vec::new(), Vec::new(), Vec::new());
+    let mut debug = Vec::new();
     let mut x = embed_rows(dir, prompt)?;
     for _ in 0..n_new {
         let t0 = Instant::now();
@@ -299,6 +313,9 @@ pub fn generate(dir: &Path, threads: usize, nlayers: usize, calib: Option<&Path>
         };
         step_ms.push(t0.elapsed().as_secs_f64() * 1e3);
         mac_ok.push(s.mac_ok);
+        if debug.is_empty() {
+            debug = s.debug;
+        }
         let Some(tok) = s.token else { return Err(abort(&mut children, "CLIENT_REJECT: the opened token is not a vocabulary index".into())) };
         if !s.mac_ok && !weaken.unwrap_or("").split(',').any(|w| w == "mac") {
             return Err(abort(&mut children, format!("CLIENT_MAC_REJECT at token {}", tokens.len())));
@@ -319,7 +336,7 @@ pub fn generate(dir: &Path, threads: usize, nlayers: usize, calib: Option<&Path>
         }
     }
     let _ = std::fs::remove_dir_all(&rd);
-    Ok(GenRun { tokens, mac_ok, step_ms, custodians, wall_ms: t_wall.elapsed().as_secs_f64() * 1e3 })
+    Ok(GenRun { tokens, mac_ok, step_ms, custodians, wall_ms: t_wall.elapsed().as_secs_f64() * 1e3, debug })
 }
 
 /// Client of `--full-model`: `--layers N` (default 64), `--gen K` new tokens (default 8), `--t` prompt tokens (default
@@ -373,17 +390,41 @@ pub fn full_client(args: &[String]) -> Result<(), String> {
     println!("calibration: {}", calib.as_ref().map(|f| f.display().to_string()).unwrap_or("none (layer 0 sites)".into()));
     let run = generate(&dir, threads, nlayers, calib.as_deref(), prompt, n_new, tamper, weaken.as_deref())?;
     println!("tokens {:?}; MACs {:?}; step ms {:?}", run.tokens, run.mac_ok, run.step_ms);
+    if !run.debug.is_empty() {
+        // Diagnostics: the prefill step's openings against the cleartext forward of the same layers.
+        let m = super::model_full::FullModel::<PackedTernary>::load_as(&dir, nlayers)?;
+        let x0 = m.embed(prompt)?;
+        let mut cache = super::model_full::Cache::new(&m);
+        let o = super::model_full::forward_chunk(&m, &mut cache, &x0, tp, tp - 1, true, None);
+        let last = |v: &[f32]| v[(tp - 1) * D..tp * D].to_vec();
+        for (tag, val) in &run.debug {
+            let rf: Option<Vec<f32>> = if let Some(i) = tag.strip_prefix("res").and_then(|s| s.parse::<usize>().ok()) {
+                o.residuals.get(i).map(|r| last(r))
+            } else if tag == "normed" {
+                Some(last(&o.normed))
+            } else if tag == "logits" {
+                Some(o.logits.clone())
+            } else {
+                None
+            };
+            if let Some(rf) = rf {
+                let me = val.iter().zip(&rf).fold(0f64, |a, (&x, &y)| a.max((x as f64 - y as f64).abs()));
+                let am = |v: &[f32]| v.iter().enumerate().fold((0usize, f32::MIN), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0;
+                println!("  debug {tag:>7}: cos {:.6} max|err| {me:.3e} max|ref| {:.3e} argmax mpc {} ref {}", cosine(val, &rf), rf.iter().fold(0f32, |a, &x| a.max(x.abs())), am(val), am(&rf));
+            }
+        }
+    }
     let agree = reference.as_ref().map(|g| g.ids.iter().zip(&run.tokens).take_while(|(a, b)| a == b).count());
     if let (Some(g), Some(a)) = (&reference, agree) {
         println!("token agreement with the cleartext reference: {a} of {} (reference {:?})", run.tokens.len(), g.ids);
     }
     let json = format!(
-        "{{\n\"benchmark\":\"bonsai27b_full_model_3proc\",\n\"layers\":{nlayers},\n\"prompt_ids\":{:?},\n\"tokens\":{:?},\n\"reference_tokens\":{:?},\n\"reference_margins\":{:?},\n\"agreeing_prefix\":{:?},\n\"client_mac_ok\":{:?},\n\"client_step_ms\":{:?},\n\"wall_ms\":{:.1},\n\"threads\":{threads},\n\"deviation\":{:?},\n\"custodians\":[{}]\n}}\n",
+        "{{\n\"benchmark\":\"bonsai27b_full_model_3proc\",\n\"layers\":{nlayers},\n\"prompt_ids\":{:?},\n\"tokens\":{:?},\n\"reference_tokens\":{},\n\"reference_margins\":{},\n\"agreeing_prefix\":{},\n\"client_mac_ok\":{:?},\n\"client_step_ms\":{:?},\n\"wall_ms\":{:.1},\n\"threads\":{threads},\n\"deviation\":{:?},\n\"custodians\":[{}]\n}}\n",
         prompt,
         run.tokens,
-        reference.as_ref().map(|g| g.ids.clone()),
-        reference.as_ref().map(|g| g.margins.clone()),
-        agree,
+        reference.as_ref().map(|g| format!("{:?}", g.ids)).unwrap_or("null".into()),
+        reference.as_ref().map(|g| format!("{:?}", g.margins)).unwrap_or("null".into()),
+        agree.map(|a| a.to_string()).unwrap_or("null".into()),
         run.mac_ok,
         run.step_ms,
         run.wall_ms,
