@@ -766,6 +766,179 @@ impl Toy {
     }
 }
 
+
+// ---------------------------------------------------------------------------------------------------------
+// Stage 4: Galois maps and the slot linear maps (CoeffToSlot, W-decode, SlotToCoeff).
+
+/// Galois element `(h, j)`: `X -> X^h` (`h` odd modulo `2n`) and `eta_w -> eta_(w + j)` (`sigma^j`,
+/// `zeta -> zeta^(3^j)`). The group `(Z/2n)^* x C_18` has order `18 n` and acts simply transitively on slots.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Gal {
+    pub h: usize,
+    pub j: usize,
+}
+
+/// All `18 n` elements, identity first.
+pub fn galois_group(n: usize) -> Vec<Gal> {
+    (1..2 * n).step_by(2).flat_map(|h| (0..NW).map(move |j| Gal { h, j })).collect()
+}
+
+/// Slot permutation of `g`: `sigma_g(v)[l n + k] = v[src[l n + k]]`, `src = ((l + j) mod 18) n + k'` with
+/// `2k' + 1 = h (2k + 1) (mod 2n)`, because `sigma_g(x)` evaluated at `(l, k)` is `x` at
+/// `(eta_w -> omega_(l + j + w), X -> psi_k^h)`.
+pub fn galois_src(g: Gal, n: usize) -> Vec<usize> {
+    let mut src = vec![0usize; NW * n];
+    for l in 0..NW {
+        for k in 0..n {
+            let kk = (g.h * (2 * k + 1)) % (2 * n);
+            src[l * n + k] = ((l + g.j) % NW) * n + (kk - 1) / 2;
+        }
+    }
+    src
+}
+
+/// `sigma_g` on coefficients modulo `m`: `eta_w X^i -> eta_(w + j) X^(h i)` with the negacyclic sign. The
+/// reference [`galois_src`] is checked against.
+pub fn galois_coeffs(a: &[u64], g: Gal, n: usize, m: u64) -> Vec<u64> {
+    let mut out = vec![0u64; NW * n];
+    for w in 0..NW {
+        for i in 0..n {
+            let e = (g.h * i) % (2 * n);
+            let (deg, neg) = (e % n, e >= n);
+            let v = a[w * n + i];
+            out[((w + g.j) % NW) * n + deg] = if neg { submod(0, v, m) } else { v };
+        }
+    }
+    out
+}
+
+/// Key-switching keys for every non-identity Galois element.
+pub struct GaloisKeys {
+    pub group: Vec<Gal>,
+    pub src: Vec<Vec<usize>>,
+    keys: Vec<Option<KsKey>>,
+}
+
+impl Toy {
+    pub fn galois_keys(&self, rng: &mut ToyRng) -> GaloisKeys {
+        let group = galois_group(self.n);
+        let src: Vec<Vec<usize>> = group.iter().map(|&g| galois_src(g, self.n)).collect();
+        let keys = group
+            .iter()
+            .zip(&src)
+            .map(|(&g, sr)| {
+                (g != Gal { h: 1, j: 0 }).then(|| {
+                    let target: Rns = self.s_eval.iter().map(|v| sr.iter().map(|&x| v[x]).collect()).collect();
+                    self.ks_keygen(&target, rng)
+                })
+            })
+            .collect();
+        GaloisKeys { group, src, keys }
+    }
+
+    /// `sigma_g(ct)` for group element index `gi`, switched back to `s`. No level is consumed.
+    pub fn apply_galois(&self, ct: &Ct, gk: &GaloisKeys, gi: usize) -> Ct {
+        let digits = self.digits(&ct.a, ct.lvl);
+        self.galois_from_digits(ct, &digits, gk, gi, gi)
+    }
+
+    /// `sigma_g(ct)` with the key of element `key_gi` (equal to `gi` except in a corruption test).
+    fn galois_from_digits(&self, ct: &Ct, digits: &[Rns], gk: &GaloisKeys, gi: usize, key_gi: usize) -> Ct {
+        let src = &gk.src[gi];
+        let perm = |v: &Vec<u64>| -> Vec<u64> { src.iter().map(|&x| v[x]).collect() };
+        let Some(key) = &gk.keys[key_gi] else {
+            return ct.clone();
+        };
+        let (u0, u1) = self.ks_apply(digits, key, ct.lvl, ct.t, Some(src));
+        let b = (0..=ct.lvl)
+            .map(|j| {
+                let pb = perm(&ct.b[j]);
+                pb.iter().zip(&u0[j]).map(|(&x, &y)| addmod(x, y, self.q[j])).collect()
+            })
+            .collect();
+        Ct { lvl: ct.lvl, t: ct.t, b, a: u1 }
+    }
+
+    /// `sum_g diag_g * sigma_g(ct)` (slot vectors modulo `ct.t`), hoisted: the digits of `a` are extended once
+    /// and permuted per element. One level.
+    pub fn linear_map(&self, ct: &Ct, diags: &[Vec<u64>], gk: &GaloisKeys) -> Ct {
+        assert_eq!(diags.len(), gk.group.len());
+        let tr = self.plain_tr(ct.t);
+        let digits = self.digits(&ct.a, ct.lvl);
+        let mut acc: Option<Ct> = None;
+        for (gi, d) in diags.iter().enumerate() {
+            if d.iter().all(|&v| v == 0) {
+                continue;
+            }
+            let rot = self.galois_from_digits(ct, &digits, gk, gi, gi);
+            let term = self.mul_plain(&rot, &tr.inverse(d));
+            acc = Some(match acc {
+                None => term,
+                Some(a) => self.add(&a, &term),
+            });
+        }
+        let mut out = acc.expect("linear map with all-zero diagonals");
+        self.mod_switch(&mut out);
+        out
+    }
+}
+
+/// Generalized diagonals of a slot matrix: `diag_g[s] = mat[s][src_g[s]]`, so that
+/// `sum_g diag_g * sigma_g(v) = mat v` (the group acts simply transitively on slots).
+pub fn matrix_diagonals(mat: &[Vec<u64>], gk_src: &[Vec<usize>]) -> Vec<Vec<u64>> {
+    gk_src.iter().map(|src| (0..mat.len()).map(|s| mat[s][src[s]]).collect()).collect()
+}
+
+/// CoeffToSlot modulo `tr.m`: slot `w n + i` receives the coefficient of `eta_w X^i`. The matrix sends the slot
+/// vector of `x` to the coefficient vector of `x`, i.e. the inverse slot transform.
+pub fn coeff_to_slot_matrix(tr: &SlotTr) -> Vec<Vec<u64>> {
+    let (n, m) = (tr.n, tr.m);
+    let mut mat = vec![vec![0u64; NW * n]; NW * n];
+    for w in 0..NW {
+        for i in 0..n {
+            for l in 0..NW {
+                for k in 0..n {
+                    mat[w * n + i][l * n + k] = mulmod(tr.wi[w][l], tr.xi[i][k], m);
+                }
+            }
+        }
+    }
+    mat
+}
+
+/// `W`-decode on coefficient slots: slot `l n + i` receives `sum_w omega_(l + w) a[w][i]`, the C127 value.
+pub fn w_decode_matrix(tr: &SlotTr) -> Vec<Vec<u64>> {
+    let n = tr.n;
+    let mut mat = vec![vec![0u64; NW * n]; NW * n];
+    for l in 0..NW {
+        for i in 0..n {
+            for w in 0..NW {
+                mat[l * n + i][w * n + i] = tr.wf[l][w];
+            }
+        }
+    }
+    mat
+}
+
+/// `W`-encode followed by SlotToCoeff: from value slots `y[l n + i]` to the ciphertext whose plaintext has C127
+/// values `y`. Its slots are `forward(encode_values(y))[l n + k] = sum_i psi_k^i y[l n + i]` (`wf wi = 1`).
+pub fn values_to_plaintext_matrix(tr: &SlotTr) -> Vec<Vec<u64>> {
+    let n = tr.n;
+    let mut mat = vec![vec![0u64; NW * n]; NW * n];
+    for l in 0..NW {
+        for k in 0..n {
+            for i in 0..n {
+                mat[l * n + k][l * n + i] = tr.xf[k][i];
+            }
+        }
+    }
+    mat
+}
+
+pub fn mat_vec(mat: &[Vec<u64>], v: &[u64], m: u64) -> Vec<u64> {
+    mat.iter().map(|row| row.iter().zip(v).fold(0u64, |acc, (&a, &b)| addmod(acc, mulmod(a, b, m), m))).collect()
+}
+
 /// Signed coefficients modulo `q`.
 fn lift(v: &[i64], q: u64) -> Vec<u64> {
     v.iter().map(|&x| from_i128(x as i128, q)).collect()
@@ -1047,5 +1220,87 @@ mod tests {
         assert_eq!(toy.decrypt(&toy.neg(&c1)).0, neg);
         let tripled: Vec<u64> = m1.iter().map(|&a| mulmod(a, 3, t)).collect();
         assert_eq!(toy.decrypt(&toy.mul_int(&c1, 3)).0, tripled);
+    }
+
+    // ----- stage 4 -----
+
+    #[test]
+    fn galois_slot_permutation_is_the_coefficient_automorphism_and_simply_transitive() {
+        let tr = SlotTr::new(TOY_P, 3, TOY_N);
+        let mut rng = Rng(20);
+        let a: Vec<u64> = (0..tr.len()).map(|_| rng.below(tr.m)).collect();
+        let fa = tr.forward(&a);
+        let group = galois_group(TOY_N);
+        assert_eq!(group.len(), NW * TOY_N);
+        for &g in &group {
+            let src = galois_src(g, TOY_N);
+            let permuted: Vec<u64> = src.iter().map(|&x| fa[x]).collect();
+            assert_eq!(tr.forward(&galois_coeffs(&a, g, TOY_N, tr.m)), permuted, "{g:?}");
+        }
+        for s in 0..tr.len() {
+            let mut seen: Vec<usize> = group.iter().map(|&g| galois_src(g, TOY_N)[s]).collect();
+            seen.sort_unstable();
+            assert_eq!(seen, (0..tr.len()).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn homomorphic_galois_maps_decrypt_to_the_automorphism() {
+        let (toy, mut rng) = toy(3, 21);
+        let gk = toy.galois_keys(&mut rng);
+        let t = TOY_P.pow(3);
+        let m = rand_plain(&mut rng, toy.len(), t);
+        let ct = toy.encrypt(&m, t, 2, &mut rng);
+        for (gi, &g) in gk.group.iter().enumerate() {
+            assert_eq!(toy.decrypt(&toy.apply_galois(&ct, &gk, gi)).0, galois_coeffs(&m, g, TOY_N, t), "{g:?}");
+        }
+        // The key of another element switches to the wrong secret.
+        let digits = toy.digits(&ct.a, ct.lvl);
+        let wrong = toy.galois_from_digits(&ct, &digits, &gk, 5, 6);
+        assert_ne!(toy.decrypt(&wrong).0, galois_coeffs(&m, gk.group[5], TOY_N, t));
+    }
+
+    #[test]
+    fn linear_maps_decrypt_to_the_matrix_product_on_slots() {
+        let (toy, mut rng) = toy(3, 22);
+        let gk = toy.galois_keys(&mut rng);
+        for e in [2u32, 3] {
+            let t = TOY_P.pow(e);
+            let tr = toy.plain_tr(t).clone();
+            let m = rand_plain(&mut rng, toy.len(), t);
+            let ct = toy.encrypt(&m, t, 2, &mut rng);
+            let v = tr.forward(&m);
+            let random: Vec<Vec<u64>> = (0..toy.len()).map(|_| rand_plain(&mut rng, toy.len(), t)).collect();
+            for (name, mat) in [
+                ("random", random),
+                ("coeff_to_slot", coeff_to_slot_matrix(&tr)),
+                ("w_decode", w_decode_matrix(&tr)),
+                ("values_to_plaintext", values_to_plaintext_matrix(&tr)),
+            ] {
+                let out = toy.linear_map(&ct, &matrix_diagonals(&mat, &gk.src), &gk);
+                assert_eq!(tr.forward(&toy.decrypt(&out).0), mat_vec(&mat, &v, t), "{name}, e = {e}");
+            }
+            // CoeffToSlot puts the coefficients in the slots; W-decode then gives the C127 values; the last map
+            // returns a plaintext whose C127 values are the slot values.
+            let cts = toy.linear_map(&ct, &matrix_diagonals(&coeff_to_slot_matrix(&tr), &gk.src), &gk);
+            assert_eq!(tr.forward(&toy.decrypt(&cts).0), m);
+            let vals = toy.linear_map(&cts, &matrix_diagonals(&w_decode_matrix(&tr), &gk.src), &gk);
+            assert_eq!(tr.forward(&toy.decrypt(&vals).0), tr.decode_values(&m));
+            let back = toy.linear_map(&vals, &matrix_diagonals(&values_to_plaintext_matrix(&tr), &gk.src), &gk);
+            assert_eq!(toy.decrypt(&back).0, m);
+        }
+    }
+
+    #[test]
+    fn a_perturbed_coeff_to_slot_diagonal_gives_wrong_slots() {
+        let (toy, mut rng) = toy(2, 23);
+        let gk = toy.galois_keys(&mut rng);
+        let t = TOY_P.pow(3);
+        let tr = toy.plain_tr(t).clone();
+        let m = rand_plain(&mut rng, toy.len(), t);
+        let ct = toy.encrypt(&m, t, 1, &mut rng);
+        let mut diags = matrix_diagonals(&coeff_to_slot_matrix(&tr), &gk.src);
+        diags[7][11] = addmod(diags[7][11], 1, t);
+        assert_ne!(tr.forward(&toy.decrypt(&toy.linear_map(&ct, &diags, &gk)).0), m);
     }
 }
