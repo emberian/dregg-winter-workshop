@@ -18,6 +18,7 @@
 #![deny(warnings)]
 
 pub mod atl_tropical;
+pub mod buchi_progress;
 pub mod datalog;
 pub mod delta_spine;
 pub mod farkas_circuit;

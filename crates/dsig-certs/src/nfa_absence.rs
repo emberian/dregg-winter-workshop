@@ -1,4 +1,5 @@
-//! `w ∉ L(A)` for an NFA `A` without determinising it.
+//! `w ∉ L(A)` for an NFA `A` without determinising it, cryptographically bound to a hiding
+//! width-16 `Poseidon2` commitment over `Fp61`.
 //!
 //! **Certificate** (`Dsig.Automata.checkNfaUpperSubset`, sound by
 //! `nfaUpperSubset_implies_absent`): state sets `start, rows[0], .., rows[|w|-1]` with
@@ -6,16 +7,193 @@
 //! upper-closed over-approximation of the reachable sets is a valid certificate; the exact
 //! reachable sets are the one [`synthesize`] returns.
 //!
-//! **Proof** ([`NfaAbsenceCircuit`]): the Lean generator `Dsig.Emit.Certs.compileNfaAbsenceDescriptor`
-//! compiles this certificate for a fixed `A` into a `dsig-piop` descriptor with one row per letter
-//! (`O(|w| · (|Q| + |Σ| + |E|))` constraint work, no `2^|Q|` subset table), loaded here under its
-//! pin and proved with the HVZK `dsig-whir` backend. The word, the state sets, and the word length
-//! (up to the padded row count) stay private.
+//! **Bound Proof** ([`NfaAbsenceCircuit`]): the Lean generator
+//! `Dsig.Emit.Certs.compileNfaAbsenceDescriptor` compiles both the subset-absence certificate and
+//! an in-circuit width-16 `Poseidon2` commitment (`Dsig.Emit.Certs.nfaWordCommit`) to the private
+//! word `w` blinded with 4 random `Fp61` salt limbs (`244` bits). The verifier checks the proof
+//! against the public [`WordCommitment`] (`[Fp; 4]`), rejecting empty-word or alternate-word
+//! forgeries while keeping the word, its length (up to [`NfaAbsenceCircuit::capacity`]), and the
+//! NFA state sets zero-knowledge.
 
+use crate::pinned;
+use dsig_field::fp::P;
 use dsig_field::rng::XofRng;
 use dsig_field::{Fp, Transcript};
-use crate::pinned;
 use dsig_piop::{PiopDescriptor, PublicInputs, Witness, ZkPiopProof, ZkVerifyError, prove_zk, verify_zk_closed};
+use std::sync::OnceLock;
+
+/// A 4-limb (`244`-bit) hiding + binding width-16 `Poseidon2` word commitment.
+pub type WordCommitment = [Fp; 4];
+
+/// Four blinding `Fp61` salt limbs (`244` bits of zero-knowledge hiding).
+pub type WordSalt = [Fp; 4];
+
+// --- Width-16 Poseidon2 over Fp61 (matches `Dsig.Emit.Guardrail.permuteNat` bit-for-bit) ---
+
+const P2_WIDTH: usize = 16;
+const P2_RATE: usize = 12;
+const P2_RF_HALF: usize = 4;
+const P2_RP: usize = 22;
+const P2_SBOXES: usize = 2 * P2_RF_HALF * P2_WIDTH + P2_RP;
+
+struct RoundConsts {
+    ext_init: [[Fp; P2_WIDTH]; P2_RF_HALF],
+    internal: [Fp; P2_RP],
+    ext_term: [[Fp; P2_WIDTH]; P2_RF_HALF],
+}
+
+fn p2_consts() -> &'static RoundConsts {
+    static RC: OnceLock<RoundConsts> = OnceLock::new();
+    RC.get_or_init(|| {
+        let mut rng = XofRng::from_seed(*b"dsig-dark-coord/poseidon2-rc-v2!");
+        RoundConsts {
+            ext_init: core::array::from_fn(|_| core::array::from_fn(|_| rng.fp())),
+            internal: core::array::from_fn(|_| rng.fp()),
+            ext_term: core::array::from_fn(|_| core::array::from_fn(|_| rng.fp())),
+        }
+    })
+}
+
+#[inline]
+fn mds4(x: &mut [Fp; 4]) {
+    let t0 = x[0] + x[1];
+    let t1 = x[2] + x[3];
+    let t2 = x[1] + x[1] + t1;
+    let t3 = x[3] + x[3] + t0;
+    let t4 = t1 + t1;
+    let t4 = t4 + t4 + t3;
+    let t5 = t0 + t0;
+    let t5 = t5 + t5 + t2;
+    let t6 = t3 + t5;
+    let t7 = t2 + t4;
+    x[0] = t6;
+    x[1] = t5;
+    x[2] = t7;
+    x[3] = t4;
+}
+
+fn mat_external(s: &mut [Fp; P2_WIDTH]) {
+    for chunk in s.chunks_exact_mut(4) {
+        let mut b = [chunk[0], chunk[1], chunk[2], chunk[3]];
+        mds4(&mut b);
+        chunk.copy_from_slice(&b);
+    }
+    let sums: [Fp; 4] = core::array::from_fn(|j| s[j] + s[4 + j] + s[8 + j] + s[12 + j]);
+    for i in 0..P2_WIDTH {
+        s[i] += sums[i % 4];
+    }
+}
+
+fn mat_internal(s: &mut [Fp; P2_WIDTH]) {
+    let sum: Fp = s.iter().copied().sum();
+    s[0] = sum - s[0] - s[0];
+    for (i, slot) in s.iter_mut().enumerate().skip(1) {
+        *slot = sum + *slot * Fp::new(1u64 << (i - 1));
+    }
+}
+
+/// Width-16 `Poseidon2` permutation matching `Dsig.Emit.Guardrail.permuteNat`.
+pub fn poseidon2_permute(s: &mut [Fp; P2_WIDTH]) {
+    let rc = p2_consts();
+    mat_external(s);
+    for r in 0..P2_RF_HALF {
+        for i in 0..P2_WIDTH {
+            let x = s[i] + rc.ext_init[r][i];
+            s[i] = x * x * x;
+        }
+        mat_external(s);
+    }
+    for r in 0..P2_RP {
+        let x = s[0] + rc.internal[r];
+        s[0] = x * x * x;
+        mat_internal(s);
+    }
+    for r in 0..P2_RF_HALF {
+        for i in 0..P2_WIDTH {
+            let x = s[i] + rc.ext_term[r][i];
+            s[i] = x * x * x;
+        }
+        mat_external(s);
+    }
+}
+
+fn poseidon2_permute_traced(s: &mut [Fp; P2_WIDTH], sboxes: &mut Vec<Fp>) {
+    let rc = p2_consts();
+    mat_external(s);
+    for r in 0..P2_RF_HALF {
+        for i in 0..P2_WIDTH {
+            let x = s[i] + rc.ext_init[r][i];
+            s[i] = x * x * x;
+            sboxes.push(s[i]);
+        }
+        mat_external(s);
+    }
+    for r in 0..P2_RP {
+        let x = s[0] + rc.internal[r];
+        s[0] = x * x * x;
+        sboxes.push(s[0]);
+        mat_internal(s);
+    }
+    for r in 0..P2_RF_HALF {
+        for i in 0..P2_WIDTH {
+            let x = s[i] + rc.ext_term[r][i];
+            s[i] = x * x * x;
+            sboxes.push(s[i]);
+        }
+        mat_external(s);
+    }
+}
+
+/// 12-to-4 compression matching `Dsig.Emit.Certs.poseidon2Compress`.
+pub fn poseidon2_compress(ins: &[Fp; P2_RATE]) -> WordCommitment {
+    let mut s = [Fp::ZERO; P2_WIDTH];
+    s[..P2_RATE].copy_from_slice(ins);
+    poseidon2_permute(&mut s);
+    [s[0], s[1], s[2], s[3]]
+}
+
+fn sbox_columns() -> &'static [String] {
+    static COLS: OnceLock<Vec<String>> = OnceLock::new();
+    COLS.get_or_init(|| {
+        let mut names = Vec::with_capacity(P2_SBOXES);
+        for r in 0..P2_RF_HALF {
+            for i in 0..P2_WIDTH {
+                names.push(format!("f{r}_{i}"));
+            }
+        }
+        for r in 0..P2_RP {
+            names.push(format!("p{r}"));
+        }
+        for r in 0..P2_RF_HALF {
+            for i in 0..P2_WIDTH {
+                names.push(format!("g{r}_{i}"));
+            }
+        }
+        names
+    })
+}
+
+/// Mirrors `Dsig.Emit.Certs.nfaChunkWidth`.
+pub fn chunk_width(sigma: usize) -> usize {
+    let base = (sigma as u128) + 1;
+    let fits = |k: u32| base.checked_pow(k).is_some_and(|v| v < P as u128);
+    if fits(16) {
+        16
+    } else if fits(8) {
+        8
+    } else if fits(4) {
+        4
+    } else if fits(2) {
+        2
+    } else {
+        1
+    }
+}
+
+/// Mirrors `Dsig.Emit.Certs.nfaChunkSize`.
+pub fn chunk_size(sigma: usize, rows: usize) -> usize {
+    rows.min(chunk_width(sigma))
+}
 
 /// A state set over `n` states.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -69,7 +247,13 @@ pub struct Nfa {
 }
 
 impl Nfa {
-    pub fn new(n: usize, sigma: usize, init: impl Fn(usize) -> bool, accept: impl Fn(usize) -> bool, edge: impl Fn(usize, usize, usize) -> bool) -> Self {
+    pub fn new(
+        n: usize,
+        sigma: usize,
+        init: impl Fn(usize) -> bool,
+        accept: impl Fn(usize) -> bool,
+        edge: impl Fn(usize, usize, usize) -> bool,
+    ) -> Self {
         let mut i = StateSet::empty(n);
         let mut a = StateSet::empty(n);
         for q in 0..n {
@@ -143,9 +327,7 @@ impl Nfa {
         }
         Some(seen.len())
     }
-}
 
-impl Nfa {
     /// The `dsig-emit nfa` spec of this automaton (`Dsig.Emit.Certs.parseNfaSpec`).
     pub fn to_spec(&self, log_rows: usize) -> String {
         let mut s = String::from("nfa v1\n");
@@ -168,8 +350,7 @@ impl Nfa {
     }
 }
 
-/// Mirrors `Dsig.Automata.checkNfaPath` (sound by `checkNfaPath_sound`): `path` is a run of
-/// `|w| + 1` states from an initial to an accepting state.
+/// Mirrors `Dsig.Automata.checkNfaPath` (sound by `checkNfaPath_sound`).
 pub fn check_nfa_path(a: &Nfa, w: &[usize], path: &[usize]) -> bool {
     let Some((&q0, rest)) = path.split_first() else { return false };
     if q0 >= a.n || !a.init.contains(q0) || rest.len() != w.len() || w.iter().any(|&x| x >= a.sigma) {
@@ -185,8 +366,7 @@ pub fn check_nfa_path(a: &Nfa, w: &[usize], path: &[usize]) -> bool {
     a.accept.contains(q)
 }
 
-/// Mirrors `Dsig.Automata.checkNfaUpperSubset` (`checkMasks`: `covers a.init start` and
-/// `subsetRows a covers start w rows`).
+/// Mirrors `Dsig.Automata.checkNfaUpperSubset`.
 pub fn check_nfa_upper_subset(a: &Nfa, w: &[usize], start: &StateSet, rows: &[StateSet]) -> bool {
     if start.n != a.n || rows.iter().any(|r| r.n != a.n) || w.iter().any(|&x| x >= a.sigma) {
         return false;
@@ -267,6 +447,10 @@ pub struct NfaAbsenceCircuit {
     desc: PiopDescriptor,
     nfa: Nfa,
     rows: usize,
+    chunk_sz: usize,
+    num_limbs: usize,
+    num_blocks: usize,
+    perm_rows: usize,
 }
 
 /// The state-set rows a prover commits: `cur[i]`, `nxt[i]` for every padded row.
@@ -295,11 +479,17 @@ impl NfaAbsenceCircuit {
 
     fn load(desc: PiopDescriptor, nfa: Nfa) -> Self {
         let (_, step) = desc.table("step").expect("step table");
+        let (_, perm) = desc.table("perm").expect("perm table");
         let rows = step.rows();
+        let perm_rows = perm.rows();
+        let chunk_sz = chunk_size(nfa.sigma, rows);
+        let num_limbs = rows / chunk_sz;
+        let num_blocks = num_limbs.div_ceil(8);
         let sel = (0..=nfa.sigma).all(|x| step.column(&format!("s{x}")).is_some());
         let states = (0..nfa.n).all(|q| step.column(&format!("c{q}")).is_some() && step.column(&format!("n{q}")).is_some());
-        assert!(sel && states && step.columns().len() == 3 + nfa.sigma + 1 + 2 * nfa.n, "descriptor shape matches NFA");
-        Self { desc, nfa, rows }
+        assert!(sel && states && step.columns().len() == 7 + (nfa.sigma + 1) + 2 * nfa.n + 3, "descriptor shape matches NFA");
+        assert!(perm_rows >= num_blocks && (0..4).all(|k| perm.column(&format!("h{k}")).is_some()), "perm table shape matches");
+        Self { desc, nfa, rows, chunk_sz, num_limbs, num_blocks, perm_rows }
     }
 
     pub fn nfa(&self) -> &Nfa {
@@ -315,7 +505,44 @@ impl NfaAbsenceCircuit {
         self.rows
     }
 
-    /// The honest trace: exact reachable sets, padded with the identity letter. `None` when
+    /// Mirrors `Dsig.Emit.Certs.packWordLimbs`: Horner base-`(σ + 1)` packed field limbs of `w`
+    /// (`x + 1` for real letters, `0` for trailing padding).
+    pub fn pack_word_limbs(&self, w: &[usize]) -> Vec<Fp> {
+        assert!(w.len() <= self.rows, "word length {} exceeds capacity {}", w.len(), self.rows);
+        assert!(w.iter().all(|&x| x < self.nfa.sigma), "symbol out of range");
+        let base = Fp::new((self.nfa.sigma + 1) as u64);
+        (0..self.num_limbs)
+            .map(|j| {
+                let mut acc = Fp::ZERO;
+                for o in 0..self.chunk_sz {
+                    let r = j * self.chunk_sz + o;
+                    let code = w.get(r).map_or(0, |&x| (x + 1) as u64);
+                    acc = acc * base + Fp::new(code);
+                }
+                acc
+            })
+            .collect()
+    }
+
+    /// Mirrors `Dsig.Emit.Certs.nfaWordCommit` bit-for-bit: hiding + binding width-16 `Poseidon2`
+    /// commitment to `w` blinded with 4 random `Fp61` `salt` limbs (`244` bits).
+    pub fn commit_word(&self, w: &[usize], salt: &WordSalt) -> WordCommitment {
+        let limbs = self.pack_word_limbs(w);
+        let mut chain = *salt;
+        for b in 0..self.num_blocks {
+            let mut ins = [Fp::ZERO; P2_RATE];
+            for lane in 0..8 {
+                if let Some(&v) = limbs.get(8 * b + lane) {
+                    ins[lane] = v;
+                }
+            }
+            ins[8..12].copy_from_slice(&chain);
+            chain = poseidon2_compress(&ins);
+        }
+        chain
+    }
+
+    /// The honest trace: exact reachable sets, padded with trailing identity letters. `None` when
     /// `w ∈ L(A)`, a letter is out of range, or `w` is longer than [`Self::capacity`].
     pub fn trace(&self, w: &[usize]) -> Option<Trace> {
         if w.len() > self.rows || w.iter().any(|&x| x >= self.nfa.sigma) || self.nfa.accepts(w) {
@@ -342,8 +569,46 @@ impl NfaAbsenceCircuit {
             .collect()
     }
 
-    /// Fill the descriptor's committed columns from `tr` (which need not be honest).
-    pub fn witness(&self, tr: &Trace) -> Witness<'_> {
+    fn trace_acc_and_perm(&self, tr: &Trace, salt: &WordSalt) -> (Vec<Fp>, Vec<Fp>, Vec<[Fp; P2_RATE]>, WordCommitment) {
+        let base = Fp::new((self.nfa.sigma + 1) as u64);
+        let mut acc_in = Vec::with_capacity(self.rows);
+        let mut acc_out = Vec::with_capacity(self.rows);
+        let mut prev = Fp::ZERO;
+        for r in 0..self.rows {
+            acc_in.push(prev);
+            let sym_val = if tr.sym[r] < self.nfa.sigma { Fp::new((tr.sym[r] + 1) as u64) } else { Fp::ZERO };
+            let cur = if r % self.chunk_sz == 0 { sym_val } else { prev * base + sym_val };
+            acc_out.push(cur);
+            prev = cur;
+        }
+        let mut perm_inputs = vec![[Fp::ZERO; P2_RATE]; self.perm_rows];
+        let mut chain = *salt;
+        for b in 0..self.num_blocks {
+            let mut ins = [Fp::ZERO; P2_RATE];
+            for lane in 0..8 {
+                let j = 8 * b + lane;
+                if j < self.num_limbs {
+                    ins[lane] = acc_out[j * self.chunk_sz + (self.chunk_sz - 1)];
+                }
+            }
+            ins[8..12].copy_from_slice(&chain);
+            perm_inputs[b] = ins;
+            chain = poseidon2_compress(&ins);
+        }
+        (acc_in, acc_out, perm_inputs, chain)
+    }
+
+    fn public_commit_cols(&self, commitment: &WordCommitment) -> [Vec<Fp>; 4] {
+        core::array::from_fn(|k| {
+            let mut col = vec![Fp::ZERO; self.perm_rows];
+            col[self.num_blocks - 1] = commitment[k];
+            col
+        })
+    }
+
+    /// Fill every public and committed column from `tr`, `salt`, and claimed `commitment`
+    /// (which need not be honest).
+    pub fn witness(&self, tr: &Trace, salt: &WordSalt, commitment: &WordCommitment) -> Witness<'_> {
         let mut w = Witness::new(&self.desc);
         let col = |f: &dyn Fn(usize) -> bool| -> Vec<Fp> { (0..self.rows).map(|i| Fp::new(f(i) as u64)).collect() };
         let mut put = |table: &str, name: String, v: Vec<Fp>| w.set(table, &name, v).expect("column");
@@ -354,21 +619,99 @@ impl NfaAbsenceCircuit {
             put("step", format!("c{q}"), col(&|i| tr.cur[i].contains(q)));
             put("step", format!("n{q}"), col(&|i| tr.nxt[i].contains(q)));
         }
+        let pad = self.nfa.sigma;
+        let prev_pad: Vec<Fp> =
+            (0..self.rows).map(|r| if r == 0 { Fp::ZERO } else { Fp::from(tr.sym[r - 1] == pad) }).collect();
+        let (acc_in, acc_out, perm_inputs, _) = self.trace_acc_and_perm(tr, salt);
+        put("step", "prev_pad".into(), prev_pad);
+        put("step", "acc_in".into(), acc_in);
+        put("step", "acc_out".into(), acc_out.clone());
+
         let (first, last) = (self.limbs(&tr.cur[0]), self.limbs(&tr.nxt[self.rows - 1]));
         for k in 0..first.len() {
             put("bnd", format!("limb{k}"), vec![Fp::new(first[k]), Fp::new(last[k])]);
         }
+        put("bnd", "bnd_pad".into(), vec![Fp::ZERO, Fp::from(tr.sym[self.rows - 1] == pad)]);
+        put("bnd", "bnd_acc".into(), vec![Fp::ZERO, acc_out[self.rows - 1]]);
+
+        for (k, hcol) in self.public_commit_cols(commitment).into_iter().enumerate() {
+            put("perm", format!("h{k}"), hcol);
+        }
+        for i in 0..P2_RATE {
+            put("perm", format!("in_{i}"), perm_inputs.iter().map(|row| row[i]).collect());
+        }
+        let mut sboxes: Vec<Vec<Fp>> = (0..P2_SBOXES).map(|_| Vec::with_capacity(self.perm_rows)).collect();
+        let mut trace = Vec::with_capacity(P2_SBOXES);
+        for row in &perm_inputs {
+            let mut s = [Fp::ZERO; P2_WIDTH];
+            s[..P2_RATE].copy_from_slice(row);
+            trace.clear();
+            poseidon2_permute_traced(&mut s, &mut trace);
+            for (scol, &v) in sboxes.iter_mut().zip(&trace) {
+                scol.push(v);
+            }
+        }
+        for (name, scol) in sbox_columns().iter().zip(sboxes) {
+            put("perm", name.clone(), scol);
+        }
         w
     }
 
-    /// HVZK proof that the prover knows a word of length `<= capacity` outside `L(A)`.
-    pub fn prove(&self, tr: &Trace, rng: &mut XofRng) -> ZkPiopProof {
-        let (proof, keccak) = prove_zk(&self.witness(tr), rng, &mut Transcript::new(PROTOCOL)).expect("complete witness");
+    /// HVZK proof binding `tr`'s private word (blinded with `salt`) to the returned
+    /// [`WordCommitment`] and proving that word is outside `L(A)`.
+    pub fn prove(&self, tr: &Trace, salt: &WordSalt, rng: &mut XofRng) -> (WordCommitment, ZkPiopProof) {
+        let (_, _, _, commitment) = self.trace_acc_and_perm(tr, salt);
+        let proof = self.prove_against(tr, salt, &commitment, rng);
+        (commitment, proof)
+    }
+
+    /// Prove `tr` against an explicit `commitment` (used to test forgery rejection when
+    /// `commitment` does not match `tr`).
+    pub fn prove_against(
+        &self,
+        tr: &Trace,
+        salt: &WordSalt,
+        commitment: &WordCommitment,
+        rng: &mut XofRng,
+    ) -> ZkPiopProof {
+        let (proof, keccak) =
+            prove_zk(&self.witness(tr, salt, commitment), rng, &mut Transcript::new(PROTOCOL)).expect("complete witness");
         debug_assert!(keccak.is_empty());
         proof
     }
 
-    pub fn verify(&self, proof: &ZkPiopProof) -> Result<(), ZkVerifyError> {
-        verify_zk_closed(&PublicInputs::new(&self.desc), proof, &mut Transcript::new(PROTOCOL))
+    /// Verify that `proof` certifies `w ∉ L(A)` for the word committed in `commitment`.
+    pub fn verify(&self, commitment: &WordCommitment, proof: &ZkPiopProof) -> Result<(), ZkVerifyError> {
+        let mut public = PublicInputs::new(&self.desc);
+        for (k, hcol) in self.public_commit_cols(commitment).into_iter().enumerate() {
+            public.set("perm", &format!("h{k}"), hcol).map_err(ZkVerifyError::PublicInputs)?;
+        }
+        verify_zk_closed(&public, proof, &mut Transcript::new(PROTOCOL))
     }
+}
+
+fn akia_circuit() -> &'static NfaAbsenceCircuit {
+    static AKIA: OnceLock<NfaAbsenceCircuit> = OnceLock::new();
+    AKIA.get_or_init(NfaAbsenceCircuit::akia)
+}
+
+/// Commit raw payload bytes (`<= 128` bytes) under [`NfaAbsenceCircuit::akia`]'s 5-class alphabet.
+pub fn commit_akia_bytes(bytes: &[u8], salt: &WordSalt) -> WordCommitment {
+    let w: Vec<usize> = bytes.iter().map(|&b| akia_class(b)).collect();
+    akia_circuit().commit_word(&w, salt)
+}
+
+/// Prove that raw payload bytes (`<= 128` bytes) contain no `AKIA[A-Z0-9]{4}` access key pattern,
+/// returning `(commitment, proof)` bound to `bytes` under `salt`, or `None` if a key matches or
+/// `bytes.len() > 128`.
+pub fn prove_akia_absent(bytes: &[u8], salt: &WordSalt, rng: &mut XofRng) -> Option<(WordCommitment, ZkPiopProof)> {
+    let c = akia_circuit();
+    let w: Vec<usize> = bytes.iter().map(|&b| akia_class(b)).collect();
+    let tr = c.trace(&w)?;
+    Some(c.prove(&tr, salt, rng))
+}
+
+/// Verify an AKIA absence proof against its public [`WordCommitment`].
+pub fn verify_akia_absent(commitment: &WordCommitment, proof: &ZkPiopProof) -> Result<(), ZkVerifyError> {
+    akia_circuit().verify(commitment, proof)
 }
