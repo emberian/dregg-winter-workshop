@@ -266,3 +266,51 @@ The proposal claims about 764 B per one-tick ReLU or degree-0 `exp` gate against
 - *Degree-0 payload*: the key size scales with the payload length `l`; a one-tick table now uses `l = 1` whatever its degree (only the constant column is read), and the keys have one slot per leaf: `8 + 16 k + 32 l` bytes per evaluator.
 - *Bit squares and zero tests batched across the layer* (one coin-combined zero test per call, the bits checked with one sacrificed inner-product relation instead of one square each): the zero tests are batched per call (one element per call, so batching across calls would save nothing more), the squares are batched into one dealt term with one MAC word per value; the inner-product relation would open two masked vectors and is not built (section 7, *Batched checks*). Built and measured: `quad256` gates `5,408 -> 2,560` bytes, `exp` `4,832 -> 2,304`, one-tick `2,432 -> 832` (section 7).
 - *764 B per one-tick gate*: the one-tick gate now measures `832` B, of which `464` are the two evaluators' keys for a 4,096-bucket domain and `80` the input opening.
+## 10. Plaintext comparator
+
+`validation/results/bonsai27b_plaintext_baseline.json`. The same model in cleartext: `Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf` (sha256 `e0fc5f3d...a431`) under stock llama.cpp from the fork the earlier figures used (`llama-dark-pouw` `f1222757e`, no hook, `-march=native`). The prompt is the 48 ids that `bonsai27b_full_layer0_3proc` feeds (`model.rs` `PROMPT` through `chat_render(None, ..)`, no BOS; llama.cpp's tokenizer gives the same ids). Prefill is one 48-token batch. Decode is the 31 single-token steps after it, plain greedy (`validation/llama_greedy_ids.cpp`: argmax over the logit row, no sampler, 3 repetitions after a warm-up). `llama-completion` and `llama-bench` agree with it within 3%. MTP is `llama-speculative-simple --spec-type draft-mtp --spec-draft-n-max 3`, the earlier figure's setting. All wall times come from reserved-core dispatcher timing jobs.
+
+### What the 470x and 250x measured
+
+`notes/bonsai27b-mtp-dark-gpu.md` section 4, lines 96-101 and 115-116; `validation/results/bonsai27b_mtp_dark_gpu.json` (`stock_ar_vk`, `stock_mtp_vk`, `dark_mtp_pad16`).
+- **Dark system.** The Dark-PoUW mul_mat hook delegates only the `PTQ1_0` matmuls. Norms, attention, Gated-DeltaNet recurrences, the MTP block and sampling ran in cleartext llama.cpp CPU ops at the client (`-ngl 0 -t 16`).
+- **Comparator.** Stock llama.cpp with every layer on the RX 6750 XT (`-ngl 99 -dev Vulkan0`) on the same i9-12900 box: 69.7 ms/token plain over 63 runs, and 67 tokens in 4.19 s with MTP.
+- **Conditions.** The prompt was the raw 14-token Fibonacci line (`-no-cnv`). The run used the default thread count under `taskset -c 0-15`, detached rather than in a reserved-core job, with `VK_DRIVER_FILES` unset.
+- **What the ratio compares.** It sets a CPU-plus-GPU system with a cleartext client against a GPU-resident plaintext run.
+- **Same-box CPU ratio.** The same note has stock CPU on that box at 399.9 ms/token (`-t 16`), so the hook path was 82x the same box's CPU plaintext.
+
+### Measured
+
+| Box, cores | Configuration | Prefill, 48 tokens | Decode, plain | Decode, MTP | MTP acceptance |
+|---|---|---:|---:|---:|---:|
+| EPYC-Milan, 8 reserved cores | CPU, 8 threads | 8.24 s | 246 ms/token | 308 ms/token | 59% |
+| EPYC-Milan, 14 reserved cores (the per-job maximum) | CPU, 14 threads | 4.81 s | 179 ms/token | 194 ms/token | 59% |
+| i9-12900 + RX 6750 XT | Vulkan, Mesa RADV, `-ngl 99` | 0.61 s | 26.3 ms/token | 26.5 ms/token | 59% |
+| i9-12900 + RX 6750 XT | Vulkan, AMDVLK (the default ICD), `-ngl 99` | 0.61 s | 69.3 ms/token | 74.8 ms/token | 59% |
+
+- **Greedy reference.** The continuation's 32 ids are the same in every row and repetition: `760, 1156, 369, 9859, 883, 264, 11316, 421, ...` ("The user is asking about a sentence that is split into three "shares" ..."). They are in the result file.
+- **The ids come from the GGUF.** The dark binary loads the MLX 2-bit safetensors of the same model, so the first argmax should agree, and later near-ties may part.
+- **MTP does not pay in plaintext here.** At 59% acceptance on this chat prompt, three drafts per step, the host-loop schedule is slower than plain decode on the CPU and level on the GPU.
+  - MTP numbers are medians over the undisturbed runs: 4 at 14 cores, 3 of 4 at 8 cores. The fourth 8-core run had a 20 s prefill and is listed in the file, not used.
+  - `LLAMA_MTP_CHAIN=1` aborts in this build (`qwen35.cpp:974`).
+  - The dark path's MTP gain (2.09x in the note) comes from its per-call fixed cost, which plaintext does not have.
+- **16 threads on 14 cores is invalid.** That run was oversubscribed: 344 ms/token. It is in the file as invalid.
+- **No i9 CPU numbers.** The dispatcher's timing-core picker gives that box one core: it keeps only the top-MHz cores, and only P-cores 4 and 5 report 5100 MHz. So there are no reserved-core i9 CPU numbers. Its 8-thread job ran on one core (1.14 s/token) and is kept as not a result. The GPU rows ran with one reserved CPU core under a box load of 12. With every layer on the GPU, that core only drives the graph.
+
+### Which ratio to quote
+
+- **For the fully dark model, the honest ratio is against the EPYC 8-core CPU row.**
+  - The fully dark model is all three custodians and every operation under MPC, on the box the dark runs use.
+  - That row is the same box and the same 8 reserved cores as the dark timing jobs: three custodian processes with `--threads 8` share those 8 cores. The comparison is at equal hardware; threads beyond the core count add no compute.
+  - Both sides compute on the CPU, with the same model weights and the same 48-token prompt.
+  - Prefill: dark wall for 48 tokens over 8.24 s. Decode: dark seconds per token over 246 ms.
+  - The 14-core row is the box's best plaintext. Use it when the dark run is given 14 cores.
+- **GPU rows: only the earlier style of comparison.** They answer what the earlier figure answered: how far the dark system is from the fastest stock inference available on the hardware. They do not measure the cost of darkness, because the dark side does not use that GPU for the same work.
+  - The two drivers differ by 2.6x in decode on the same card.
+  - The 470x comparator's 69.7 ms/token sits at the AMDVLK speed, which is the default ICD when `VK_DRIVER_FILES` is unset, even though the note's machine line says Mesa RADV.
+  - Against RADV the same arithmetic would be 32.8 s / 26.3 ms, about 1,250x, but on a different prompt. The Fibonacci-prompt run under each driver is queued (open item).
+- **Where the fully dark model stands today, as a projection only.**
+  - Layer 0's two-plane 48-token block is 68.5 s of wall (section 8, 8 reserved cores).
+  - The plaintext model's whole 64-layer prefill on the same cores is 8.24 s, about 0.13 s per layer if the layers cost alike.
+  - That is about 530x per layer for prefill.
+  - This is arithmetic on two measurements, not an end-to-end ratio. The 16 attention layers, the embeddings, the head and the token loop are not in it. No dark decode step has been measured.
