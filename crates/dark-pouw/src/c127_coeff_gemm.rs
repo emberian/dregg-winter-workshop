@@ -23,7 +23,8 @@
 //!
 //! `lean/Hfhss/C127CoeffGemm.lean` proves the decryption statement and the arithmetic of the GPU kernel.
 
-use crate::c127_ctct_lora::{C127CtCt, RVecCt, DEG_W, L, RNS_PRIMES};
+use crate::c127_ctct_lora::{mod_gemm_abt, C127CtCt, LoraShape, RVecCt, DEG_W, L, RNS_PRIMES};
+use crate::par::par_map;
 use crate::limb_gemm::gemm_at_w;
 use crate::par::par_chunks_mut;
 use crate::xof::SeedSource;
@@ -144,6 +145,79 @@ impl C127CtCt<'_> {
     }
 }
 
+/// The comparison path: `X W` with the operations the `ct x ct` pass already has. `X` is slot-packed
+/// ([`C127CtCt::encode_x`]: `T <= n` tokens on `X`, channel `l k_1 + kk` in `W`-slot `l` of ciphertext `kk`) and
+/// `W` enters as a plaintext right operand in the `encode_a` layout (row `l k_1 + kk` in slot `l` of operand
+/// `kk`, column `z` at `Z^z`, `z < r <= n`). Per `(prime, slot)` the product is the `(2n x K_1) (K_1 x r)` GEMM
+/// of [`C127CtCt::tensor_rank`]'s `c_0, c_1` columns (with no `a_v` there are no `c_2, c_3`), which leaves slot
+/// `l` holding the partial product over that slot's channels; the trace over `W` (three hoisted key-switch
+/// passes, [`C127CtCt::trace_w_rvec`]) sums the 18 partials. Output ciphertext `z` holds column `z` of `X W`
+/// in every slot, tokens on `X`.
+impl C127CtCt<'_> {
+    /// `W` (`k_in x r`, row-major) as the right operand of [`Self::matmul_plain_slots`]: per prime, the
+    /// `encode_a` slots lifted through the normal basis and slot-evaluated, `Z` left in coefficients
+    /// (`[kk * 18 n + l n + z]`). Weights are fixed, so this is precomputed once.
+    pub fn encode_plain_right(&self, w: &[i8], k_in: usize, r: usize) -> Vec<Vec<u64>> {
+        let (n, rl) = (self.ring.n, self.ring.rlen());
+        let sh = LoraShape::new(n, n, k_in, r, n);
+        let slots = self.encode_a(w, &sh);
+        let coeffs: Vec<Vec<i64>> = par_map(sh.k1, |kk| self.tm.encode(&slots[kk * rl..(kk + 1) * rl], n));
+        (0..L)
+            .map(|j| {
+                let pr = &self.ring.pr[j];
+                let mut v: Vec<u64> = coeffs.iter().flatten().map(|&c| pr.from_i64(c)).collect();
+                for blk in v.chunks_exact_mut(rl) {
+                    pr.slot_apply(false, blk, n);
+                }
+                v
+            })
+            .collect()
+    }
+
+    /// The `c_0, c_1` part of `left (x) W` for a plaintext right operand from [`Self::encode_plain_right`]: `r`
+    /// `R`-ciphertexts under `s_X`, slot `l` of ciphertext `z` holding `sum_kk x_{l k_1 + kk} W[l k_1 + kk][z]`.
+    pub fn tensor_plain_rank(&self, left: &RVecCt, wz: &[Vec<u64>], r: usize) -> RVecCt {
+        let ring = self.ring;
+        let (n, rl, kdim) = (ring.n, ring.rlen(), left.k);
+        assert!(r <= n && wz.iter().all(|v| v.len() == kdim * rl));
+        let (n2, rp) = (2 * n, r.next_multiple_of(4));
+        let planes = par_map(L * DEG_W, |jl| {
+            let (j, l) = (jl / DEG_W, jl % DEG_W);
+            let mut lm = vec![0u64; n2 * kdim];
+            let mut rm = vec![0u64; rp * kdim];
+            for kk in 0..kdim {
+                let off = kk * rl + l * n;
+                for x in 0..n {
+                    lm[x * kdim + kk] = left.b[j][off + x];
+                    lm[(n + x) * kdim + kk] = left.a[j][off + x];
+                }
+                for zz in 0..r {
+                    rm[zz * kdim + kk] = wz[j][off + zz];
+                }
+            }
+            let mut out = vec![0u64; n2 * rp];
+            mod_gemm_abt(&ring.pr[j], &lm, &rm, n2, rp, kdim, &mut out);
+            (j, l, out)
+        });
+        let mut c: [Vec<Vec<u64>>; 2] = std::array::from_fn(|_| vec![vec![0u64; r * rl]; L]);
+        for (j, l, out) in planes {
+            for xp in 0..n2 {
+                let (hx, x) = (xp / n, xp % n);
+                for (zz, &v) in out[xp * rp..xp * rp + r].iter().enumerate() {
+                    c[hx][j][zz * rl + l * n + x] = v;
+                }
+            }
+        }
+        let [b, a] = c;
+        RVecCt { k: r, b, a, seed_a: None }
+    }
+
+    /// [`Self::tensor_plain_rank`] followed by the trace over `W`: `r <= n` columns of `X W`.
+    pub fn matmul_plain_slots(&self, ct_x: &RVecCt, wz: &[Vec<u64>], r: usize) -> RVecCt {
+        self.trace_w_rvec(&self.tensor_plain_rank(ct_x, wz, r))
+    }
+}
+
 /// Positions per channel ciphertext at ring degree `n`.
 pub fn tokens_per_ct(n: usize) -> usize {
     DEG_W * n
@@ -213,6 +287,32 @@ mod tests {
             })
             .collect();
         assert_eq!(crt_t(&dec[0], &dec[1]), want);
+    }
+
+    /// The comparison path decrypts to the same product (slot-packed input, `T <= n`), in every slot.
+    #[test]
+    fn matmul_plain_slots_decrypts_to_the_product_in_every_slot() {
+        let ring = C127Ring::new(16);
+        let (n, rl) = (ring.n, ring.rlen());
+        let (t_tok, k_in, r) = (n, 54, 9);
+        let sh = LoraShape::new(n, t_tok, k_in, r, n);
+        let mut s = 0x51075u64;
+        let x: Vec<i8> = (0..t_tok * k_in).map(|_| rnd(&mut s, 127) as i8).collect();
+        let w: Vec<i8> = (0..k_in * r).map(|_| rnd(&mut s, 127) as i8).collect();
+        let want = clear_matmul(&x, &w, t_tok, k_in, r);
+        let seeds = SeedSource::FixedForBenchmark(b"c127-coeff-gemm-slots");
+        let fhe = C127CtCt::keygen(&ring, T_PRIMES[0], RelinMode::HybridR2, &seeds);
+        let tt = fhe.t() as i64;
+        let ct_x = fhe.encrypt(&fhe.encode_x(&x, &sh), sh.k1, &seeds);
+        let y = fhe.matmul_plain_slots(&ct_x, &fhe.encode_plain_right(&w, k_in, r), r);
+        let (d, _) = fhe.decrypt_rvec(&y);
+        for z in 0..r {
+            for l in 0..DEG_W {
+                for tok in 0..t_tok {
+                    assert_eq!((d[z * rl + l * n + tok] - want[tok * r + z]).rem_euclid(tt), 0, "col {z} slot {l} tok {tok}");
+                }
+            }
+        }
     }
 
     /// A weight column with `||W_j||_1 1.5 t >= Q / 2` would decrypt to garbage; the call must refuse it.
