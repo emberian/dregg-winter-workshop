@@ -37,6 +37,10 @@
 mod layer;
 #[path = "bonsai27b_full_layer0_3proc/argmax.rs"]
 mod argmax;
+#[path = "bonsai27b_full_layer0_3proc/full_run.rs"]
+mod full_run;
+#[path = "bonsai27b_full_layer0_3proc/model_rns.rs"]
+mod model_rns;
 #[path = "bonsai27b_full_layer0_3proc/layer_rns.rs"]
 mod layer_rns;
 #[path = "bonsai27b_full_layer0_3proc/model.rs"]
@@ -154,6 +158,11 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     }
     if let Some(spec) = arg(args, "--lora") {
         return lora_custodian(p, threads, &spec, t_off);
+    }
+    if args.iter().any(|a| a == "--full-model") {
+        let nl: usize = arg(args, "--layers").map(|s| s.parse().map_err(|_| "bad --layers")).transpose()?.unwrap_or(64);
+        dark_pouw::par::set_num_threads(threads);
+        return full_run::full_custodian(p, &model_dir(), nl);
     }
     let block = block_kind(args, &[arg(args, "--mode").as_deref().unwrap_or("a")])?;
     let m = if secret { Layer0::load_public(&model_dir())? } else { Layer0::load(&model_dir())? };
@@ -1108,6 +1117,9 @@ fn suite_main(args: &[String], threads: usize, x0: &[f32], r: &RefOut, t: usize)
 }
 
 fn client_main(args: &[String]) -> Result<(), String> {
+    if args.iter().any(|a| a == "--full-model") {
+        return full_run::full_client(args);
+    }
     let modes: Vec<&str> = match arg(args, "--mode").as_deref() {
         Some("a") => vec!["a"],
         Some("b") => vec!["b"],
