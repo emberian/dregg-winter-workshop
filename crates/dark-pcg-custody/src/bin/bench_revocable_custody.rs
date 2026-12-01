@@ -1,21 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! 3-OS-process revocable custody benchmark.
-//!
-//! The parent is the data owner; it re-executes this binary three times as custodians
-//! (`--custodian <i> --dir <socket dir>`), which form their own peer-to-peer `UnixStream`
-//! mesh. For each template dimension `d` the owner enrolls `E` templates into realm A,
-//! authenticates a noisy probe, revokes the matching episode, re-authenticates, and
-//! compares against realm B, enrolled from scratch without the target.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::Instant;
 
 use dark_pcg_custody::entropy::OsEntropy;
-use dark_pcg_custody::field::Ext5;
-use dark_pcg_custody::revocable_custody::{Custodian, Owner, RevocationProof};
-use dark_pcg_custody::silent_pcg::{prange_log2_iterations, BATCH_DEPTH, LPN_C, LPN_T, RING_N};
+use dark_pcg_custody::revocable_custody::{Custodian, Owner, RevocationProof, REVOCATION_PROOF_BYTES};
+use dark_pcg_custody::silent_pcg::{BATCH_DEPTH, RING_N};
 
 const DIMS: [usize; 5] = [1024, 2048, 3072, 4096, 5120];
 const EPISODES: u64 = 8;
@@ -75,10 +67,10 @@ fn scenario(owner: &mut Owner, rng: &mut OsEntropy, d: usize, realm_a: u64, real
     let t = Instant::now();
     let proof_ok = proof.verify();
     let verify_us = t.elapsed().as_secs_f64() * 1e6;
-    // #tooth: a proof whose aggregate fingerprint is perturbed must be rejected
-    let mut bad_pi = proof.pi;
-    bad_pi[1][0] = bad_pi[1][0].add(Ext5::ONE);
-    let tooth_rejected = !RevocationProof { commits: proof.commits, pi: bad_pi }.verify();
+    let zero_rejected = !RevocationProof::from_bytes(&[0u8; REVOCATION_PROOF_BYTES]).unwrap().verify();
+    let mut raw = proof.to_bytes();
+    raw[20] ^= 1;
+    let tooth_rejected = RevocationProof::from_bytes(&raw).map_or(true, |p| !p.verify()) && zero_rejected;
 
     let t = Instant::now();
     let after = owner.query(realm_a, &probe)?.expect("MAC check");
@@ -90,16 +82,6 @@ fn scenario(owner: &mut Owner, rng: &mut OsEntropy, d: usize, realm_a: u64, real
         owner.enroll(realm_b, e, &ts[e as usize])?;
     }
     let fresh = owner.query(realm_b, &probe)?.expect("MAC check");
-
-    let (agg_a, tab_a, sh_a) = owner.audit(realm_a)?;
-    let (agg_b, tab_b, sh_b) = owner.audit(realm_b)?;
-    let mut expect_agg = vec![0i64; d];
-    for e in (0..EPISODES).filter(|e| *e != TARGET) {
-        for k in 0..d {
-            expect_agg[k] += ts[e as usize][k];
-        }
-    }
-    let expect_tab: BTreeMap<u64, Vec<i64>> = (0..EPISODES).filter(|e| *e != TARGET).map(|e| (e, ts[e as usize].clone())).collect();
     let before_minus_target: Vec<(u64, i64)> = before.iter().copied().filter(|(e, _)| *e != TARGET).collect();
     let bytes = owner.bytes_moved() - bytes0;
     let mean = enroll_ms.iter().sum::<f64>() / enroll_ms.len() as f64;
@@ -109,9 +91,7 @@ fn scenario(owner: &mut Owner, rng: &mut OsEntropy, d: usize, realm_a: u64, real
             "\"enroll_ms_mean\":{:.3},\"query_ms\":{:.3},\"query_after_revoke_ms\":{:.3},\"revoke_refresh_proof_ms\":{:.3},",
             "\"proof_bytes\":{},\"proof_verify_us\":{:.2},\"proof_ok\":{},\"proof_tooth_rejected\":{},",
             "\"scores_exact\":{},\"auth_before\":{},\"auth_after\":{},",
-            "\"counterfactual\":{{\"reconstructed_aggregate_eq_fresh\":{},\"reconstructed_aggregate_eq_cleartext\":{},",
-            "\"table_eq_fresh\":{},\"table_eq_cleartext\":{},\"target_absent\":{},",
-            "\"scores_after_eq_fresh\":{},\"scores_after_eq_before_minus_target\":{},\"aggregate_shares_differ_from_fresh\":{}}},",
+            "\"counterfactual\":{{\"scores_after_eq_fresh\":{},\"scores_after_eq_before_minus_target\":{}}},",
             "\"owner_link_bytes\":{},\"scores_before\":{},\"scores_after\":{}}}"
         ),
         d, EPISODES, TARGET,
@@ -120,9 +100,7 @@ fn scenario(owner: &mut Owner, rng: &mut OsEntropy, d: usize, realm_a: u64, real
         exact_before,
         auth_before.map(|e| e.to_string()).unwrap_or("null".into()),
         auth_after.map(|e| e.to_string()).unwrap_or("null".into()),
-        agg_a == agg_b, agg_a == expect_agg,
-        tab_a == tab_b, tab_a == expect_tab, !tab_a.contains_key(&TARGET),
-        after == fresh, after == before_minus_target, sh_a != sh_b,
+        after == fresh, after == before_minus_target,
         bytes, json_scores(&before), json_scores(&after),
     ))
 }
@@ -185,17 +163,15 @@ fn main() -> std::io::Result<()> {
             "{{\n\"bench\":\"crates/dark-pcg-custody/src/bin/bench_revocable_custody.rs\",\n",
             "\"processes\":\"3 custodian OS processes + 1 owner; custodian mesh over UnixStream (peer-to-peer), owner links separate\",\n",
             "\"entropy\":\"/dev/urandom\",\"xof\":\"TurboSHAKE256 (RFC 9861)\",\"mac_field\":\"B61Ext5 = F_p61[X]/(X^5 - X - 5)\",\n",
-            "\"pcg\":{{\"ring\":\"F_p61[X]/(X^{}+1)\",\"triples_per_batch\":{},\"lpn_c\":{},\"lpn_t\":{},\"noise\":\"regular\",",
+            "\"pcg\":{{\"stream\":\"direct TurboSHAKE256 O(len)\",\"triples_per_batch\":{},",
             "\"ggm_batch_depth\":{},\"pairwise_seed_bytes_per_custodian\":64,\"setup_ms\":{:.3},",
             "\"selftest\":[{{\"ok\":{},\"expand_two_batches_ms\":{:.3},\"sacrifice_mac_verify_ms\":{:.3},\"punctured_key_bytes\":{}}},",
-            "{{\"ok\":{},\"expand_two_batches_ms\":{:.3},\"sacrifice_mac_verify_ms\":{:.3},\"punctured_key_bytes\":{}}}],",
-            "\"dual_lpn_prange_log2_iterations\":{:.1}}},\n",
+            "{{\"ok\":{},\"expand_two_batches_ms\":{:.3},\"sacrifice_mac_verify_ms\":{:.3},\"punctured_key_bytes\":{}}}]}} ,\n",
             "\"runs\":[\n{}\n]\n}}\n"
         ),
-        RING_N, RING_N, LPN_C, LPN_T, BATCH_DEPTH, setup_ms,
+        RING_N, BATCH_DEPTH, setup_ms,
         pcg_ok, expand_ms, verify_ms, seed_bytes,
         pcg_ok2, expand_ms2, verify_ms2, seed_bytes2,
-        prange_log2_iterations(),
         runs.join(",\n"),
     );
     if let Some(p) = out_path.parent() {

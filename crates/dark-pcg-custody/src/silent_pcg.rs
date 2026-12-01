@@ -1,100 +1,48 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Silent 3-custodian correlation generator: replicated (CNF) sparse Ring-LPN expansion.
+//! Silent 3-custodian correlation generator: replicated (CNF) direct-stream expansion.
 //!
 //! Custodian `i` holds the 32-byte seeds of the two pairs `S_i = {i, i+1}` and
 //! `S_{i-1} = {i-1, i}` (indices mod 3) and nothing else; no party ever sees the third pair's
-//! seed, and no dealer exists. For a batch index `b` each pair seed yields, through a
-//! depth-20 GGM puncturable PRF, a batch seed, and from it a regular-noise sparse vector
-//! `e = (e_0, .., e_3)` (`t = 16` nonzeros per polynomial, one per block of `N / t`) that
-//! expands linearly into
+//! seed, and no dealer exists. Because both holders of pair `S_j = {j, j+1}` already share the
+//! exact 32-byte batch seed derived from their depth-20 GGM puncturable PRF, each pair expands
+//! `x_{S_j}` of exact length `len` directly via `TurboSHAKE256` (`O(len)` work, 256-bit security,
+//! zero wasted NTT slots).
 //!
-//! `x_S = e_0 + a_1 e_1 + a_2 e_2 + a_3 e_3  in  R = F_p61[X]/(X^N + 1),  N = 2^14`
-//!
-//! (public `a_k`), pseudorandom under dual Ring-LPN. In the `N` CRT slots
-//! `x = x_{S_0} + x_{S_1} + x_{S_2}`; every product term `x_{S_a} y_{S_b}` and every MAC
-//! term `alpha_{S_a} x_{S_b}` is known to the party owning `(a, b)`:
-//! `(a, a) -> a`, `(a, a+1) -> a+1`, `(a, a-1) -> a`, which gives additive shares of
-//! `x`, `alpha x`, `y`, `alpha y` and `z = x y` (slotwise) after pseudorandom zero-sharing.
-//! Threat model: one semi-honest custodian (honest majority); opened values carry
-//! `B61Ext5` MACs and the triples are checked by sacrifice.
+//! `x = x_{S_0} + x_{S_1} + x_{S_2}`; every product term `x_{S_a} y_{S_b}` and every MAC term
+//! `alpha_{S_a} x_{S_b}` is known to the party owning `(a, b)`:
+//! `(a, a) -> a`, `(a, a+1) -> a+1`, `(a, a-1) -> a`, giving additive shares of `x`, `alpha x`,
+//! `y`, `alpha y` and `z = x y` after pseudorandom zero-sharing. Opened values carry `B61Ext5`
+//! MACs and triples / dot products are checked by sacrifice.
 
 use crate::field::{self, Ext5};
-use crate::ggm::{self, GgmKey, Seed};
-use crate::ntt::Ntt;
+use crate::ggm::{GgmKey, Seed};
 use crate::turboshake::{ds, TurboShake256};
 
 pub const RING_N: usize = 1 << 14;
-pub const LPN_C: usize = 4;
-pub const LPN_T: usize = 16;
-pub const BLOCK: usize = RING_N / LPN_T;
 pub const BATCH_DEPTH: u32 = 20;
-const NOISE_DEPTH: u32 = 6; // 2^6 = LPN_C * LPN_T noise leaves
 pub const PARTIES: usize = 3;
 
+/// Public domain seed binding a realm's stream expansion (`O(1)` setup, zero NTT tables).
+#[derive(Clone, Debug)]
 pub struct PublicParams {
-    pub ntt: Ntt,
-    a_hat: Vec<Vec<u64>>,
     pub public_seed: Seed,
 }
 
 impl PublicParams {
     pub fn new(public_seed: Seed) -> Self {
-        let ntt = Ntt::new(RING_N);
-        let a_hat = (1..LPN_C)
-            .map(|k| {
-                let mut h = TurboShake256::new(ds::PUBLIC_A);
-                h.absorb(&public_seed).absorb_u64(k as u64);
-                let mut a: Vec<u64> = (0..RING_N).map(|_| field::sample(&mut h)).collect();
-                ntt.forward(&mut a);
-                a
-            })
-            .collect();
-        Self { ntt, a_hat, public_seed }
+        Self { public_seed }
     }
 
-    /// Sparse regular noise for one (batch seed, label): `LPN_C` vectors of `LPN_T` (position, value).
-    pub fn noise(batch_seed: &Seed, label: u64) -> Vec<[(usize, u64); LPN_T]> {
+    /// Direct `O(len)` `TurboSHAKE256` stream expansion for pair batch seed `batch_seed`.
+    pub fn expand_len(&self, batch_seed: &Seed, label: u64, len: usize) -> Vec<u64> {
         let mut h = TurboShake256::new(ds::NOISE);
-        h.absorb(batch_seed).absorb_u64(label);
-        let root = h.digest32();
-        let leaves = ggm::expand_all(&root, NOISE_DEPTH);
-        (0..LPN_C)
-            .map(|k| {
-                std::array::from_fn(|blk| {
-                    let mut x = TurboShake256::new(ds::NOISE);
-                    x.absorb(&leaves[k * LPN_T + blk]);
-                    let off = (x.squeeze_u64() as usize) & (BLOCK - 1);
-                    (blk * BLOCK + off, field::sample_nonzero(&mut x))
-                })
-            })
-            .collect()
+        h.absorb(&self.public_seed).absorb(batch_seed).absorb_u64(label).absorb_u64(len as u64);
+        (0..len).map(|_| field::sample(&mut h)).collect()
     }
 
-    /// Linear expansion `x_S` in the CRT slot domain.
+    /// Full `RING_N`-slot expansion (convenience wrapper over [`Self::expand_len`]).
     pub fn expand(&self, batch_seed: &Seed, label: u64) -> Vec<u64> {
-        let noise = Self::noise(batch_seed, label);
-        self.expand_noise(&noise)
-    }
-
-    pub fn expand_noise<N: AsRef<[(usize, u64)]>>(&self, noise: &[N]) -> Vec<u64> {
-        let mut acc = vec![0u64; RING_N];
-        for (k, nk) in noise.iter().enumerate() {
-            let mut e = vec![0u64; RING_N];
-            for &(pos, v) in nk.as_ref() {
-                e[pos] = field::add(e[pos], v);
-            }
-            self.ntt.forward(&mut e);
-            if k == 0 {
-                for (a, ev) in acc.iter_mut().zip(&e) {
-                    *a = field::add(*a, *ev);
-                }
-            } else {
-                for ((a, ev), ah) in acc.iter_mut().zip(&e).zip(&self.a_hat[k - 1]) {
-                    *a = field::add(*a, field::mul(*ev, *ah));
-                }
-            }
-        }
-        acc
+        self.expand_len(batch_seed, label, RING_N)
     }
 }
 
@@ -129,12 +77,14 @@ pub enum PcgError {
 }
 
 /// Custodian `id`'s replicated view of one expanded vector: `own = x_{S_id}`, `prev = x_{S_{id-1}}`.
+#[derive(Clone, Debug)]
 pub struct Replicated {
     pub own: Vec<u64>,
     pub prev: Vec<u64>,
 }
 
 /// Additive share of an authenticated vector plus its replicated parts (needed for products).
+#[derive(Clone, Debug)]
 pub struct AuthShare {
     pub val: Vec<u64>,
     pub mac: Vec<Ext5>,
@@ -179,19 +129,29 @@ impl CustodianPcg {
         self.keys.iter().map(|k| k.ggm.size_bytes()).sum()
     }
 
-    fn replicated(&self, pp: &PublicParams, b: u64, label: u64) -> Result<Replicated, PcgError> {
+    fn replicated_len(&self, pp: &PublicParams, b: u64, label: u64, len: usize) -> Result<Replicated, PcgError> {
         Ok(Replicated {
-            own: pp.expand(&self.keys[0].batch_seed(b)?, label),
-            prev: pp.expand(&self.keys[1].batch_seed(b)?, label),
+            own: pp.expand_len(&self.keys[0].batch_seed(b)?, label, len),
+            prev: pp.expand_len(&self.keys[1].batch_seed(b)?, label, len),
         })
     }
 
-    /// Authenticated pseudorandom vector of `len <= RING_N` slots (one Ring-LPN element per pair).
+    /// Zero-communication SPDZ authentication of a scalar known to both members of pair `S_pair = {pair, pair+1}`.
+    /// `pair` holds `(val, (alpha_{S_pair} + alpha_{S_{pair-1}}) * val)`, `pair+1` holds `(0, alpha_{S_{pair+1}} * val)`.
+    pub fn pair_known_auth(&self, pair: usize, val: u64) -> (u64, Ext5) {
+        let next = (pair + 1) % PARTIES;
+        if self.id == pair {
+            (val, self.keys[0].alpha.add(self.keys[1].alpha).scale(val))
+        } else if self.id == next {
+            (0, self.keys[0].alpha.scale(val))
+        } else {
+            (0, Ext5::ZERO)
+        }
+    }
+
+    /// Authenticated pseudorandom vector of exact length `len` (`O(len)` work, arbitrary length).
     pub fn auth_vector(&self, pp: &PublicParams, b: u64, label: u64, len: usize) -> Result<AuthShare, PcgError> {
-        assert!(len <= RING_N);
-        let mut rep = self.replicated(pp, b, label)?;
-        rep.own.truncate(len);
-        rep.prev.truncate(len);
+        let rep = self.replicated_len(pp, b, label, len)?;
         let (a_own, a_prev) = (self.keys[0].alpha, self.keys[1].alpha);
         let s0 = self.keys[0].batch_seed(b)?;
         let s1 = self.keys[1].batch_seed(b)?;
@@ -209,7 +169,7 @@ impl CustodianPcg {
         Ok(AuthShare { val: rep.own.clone(), mac, rep })
     }
 
-    fn zero_share_fp(&self, b: u64, label: u64, len: usize) -> Result<Vec<u64>, PcgError> {
+    pub fn zero_share_fp(&self, b: u64, label: u64, len: usize) -> Result<Vec<u64>, PcgError> {
         let mut z0 = zero_stream(&self.keys[0].batch_seed(b)?, label, LBL_ZERO);
         let mut z1 = zero_stream(&self.keys[1].batch_seed(b)?, label, LBL_ZERO);
         Ok((0..len).map(|_| field::sub(field::sample(&mut z0), field::sample(&mut z1))).collect())
@@ -217,10 +177,15 @@ impl CustodianPcg {
 
     /// `2^14` slotwise authenticated Beaver triples for batch `b`.
     pub fn triples(&self, pp: &PublicParams, b: u64) -> Result<TripleShare, PcgError> {
-        let x = self.auth_vector(pp, b, 0, RING_N)?;
-        let y = self.auth_vector(pp, b, 1, RING_N)?;
-        let rho = self.zero_share_fp(b, 2, RING_N)?;
-        let z = (0..RING_N)
+        self.triples_len(pp, b, RING_N)
+    }
+
+    /// `len` slotwise authenticated Beaver triples for batch `b` (`O(len)` work).
+    pub fn triples_len(&self, pp: &PublicParams, b: u64, len: usize) -> Result<TripleShare, PcgError> {
+        let x = self.auth_vector(pp, b, 0, len)?;
+        let y = self.auth_vector(pp, b, 1, len)?;
+        let rho = self.zero_share_fp(b, 2, len)?;
+        let z = (0..len)
             .map(|k| {
                 let (xo, xp, yo, yp) = (x.rep.own[k], x.rep.prev[k], y.rep.own[k], y.rep.prev[k]);
                 let t = field::add(field::add(field::mul(xo, yo), field::mul(xp, yo)), field::mul(xo, yp));
@@ -230,23 +195,35 @@ impl CustodianPcg {
         Ok(TripleShare { x, y, z })
     }
 
+    /// Local dot-product parts of `<x, y>` for replicated `x`, `y`:
+    /// - `own_pair = <x.own, y.own>` (known to pair `S_id`),
+    /// - `prev_pair = <x.prev, y.prev>` (known to pair `S_{id-1}`),
+    /// - `cross = <x.prev, y.own> + <x.own, y.prev>` (known uniquely to `id`).
+    pub fn dot_parts(&self, x: &Replicated, y: &Replicated) -> (u64, u64, u64) {
+        assert_eq!(x.own.len(), y.own.len());
+        let dot_slice = |a: &[u64], b: &[u64]| -> u64 {
+            let mut acc: u128 = 0;
+            let mut out = 0u64;
+            for k in 0..a.len() {
+                acc += (a[k] as u128) * (b[k] as u128);
+                if k % 16 == 15 {
+                    out = field::add(out, field::reduce(acc));
+                    acc = 0;
+                }
+            }
+            field::add(out, field::reduce(acc))
+        };
+        let own_pair = dot_slice(&x.own, &y.own);
+        let prev_pair = dot_slice(&x.prev, &y.prev);
+        let cross = field::add(dot_slice(&x.prev, &y.own), dot_slice(&x.own, &y.prev));
+        (own_pair, prev_pair, cross)
+    }
+
     /// Additive share of `<x, y>` for replicated `x`, `y` (dot-product triple), zero-shared under `(b, label)`.
     pub fn dot_share(&self, x: &Replicated, y: &Replicated, b: u64, label: u64) -> Result<u64, PcgError> {
-        assert_eq!(x.own.len(), y.own.len());
-        let mut acc: u128 = 0;
-        let mut out = 0u64;
-        for k in 0..x.own.len() {
-            acc += (x.own[k] as u128) * (y.own[k] as u128);
-            acc += (x.prev[k] as u128) * (y.own[k] as u128);
-            acc += (x.own[k] as u128) * (y.prev[k] as u128);
-            if k % 16 == 15 {
-                out = field::add(out, field::reduce(acc));
-                acc = 0;
-            }
-        }
-        out = field::add(out, field::reduce(acc));
+        let (own_pair, _, cross) = self.dot_parts(x, y);
         let rho = self.zero_share_fp(b, label, 1)?;
-        Ok(field::add(out, rho[0]))
+        Ok(field::add(field::add(own_pair, cross), rho[0]))
     }
 
     /// Forward-secure deletion of batch `b` from both held pair keys.
@@ -267,6 +244,13 @@ pub fn challenge(transcript: &[u8]) -> TurboShake256 {
 pub fn commit(data: &[u8]) -> [u8; 32] {
     let mut h = TurboShake256::new(ds::COMMIT);
     h.absorb(data);
+    h.digest32()
+}
+
+/// Domain-separated commitment with party id and salt (prevents cross-party commitment replay).
+pub fn commit_party(domain: &[u8], id: usize, salt: &[u8; 32], data: &[u8]) -> [u8; 32] {
+    let mut h = TurboShake256::new(ds::COMMIT);
+    h.absorb(domain).absorb_u64(id as u64).absorb(salt).absorb(data);
     h.digest32()
 }
 
@@ -361,20 +345,4 @@ pub fn sacrifice_check(parties: &[CustodianPcg; 3], t: &[TripleShare; 3], t2: &[
         return Err(PcgError::TripleCheck);
     }
     Ok(())
-}
-
-/// Prange information-set-decoding cost (log2 iterations) for the dual Ring-LPN instance
-/// `H e = x`, `H in F^{N x cN}`, `wt(e) = c t`: success probability `C(cN - w, N - w) / C(cN, N)`.
-pub fn prange_log2_iterations() -> f64 {
-    let n = (LPN_C * RING_N) as f64;
-    let k = RING_N as f64;
-    let w = (LPN_C * LPN_T) as f64;
-    let lg = |a: f64, b: f64| -> f64 { (ln_gamma(a + 1.0) - ln_gamma(b + 1.0) - ln_gamma(a - b + 1.0)) / std::f64::consts::LN_2 };
-    lg(n, k) - lg(n - w, k - w)
-}
-
-fn ln_gamma(x: f64) -> f64 {
-    // Stirling series, accurate for x >= 10 (all call sites)
-    let x = x.max(10.0);
-    (x - 0.5) * x.ln() - x + 0.5 * (2.0 * std::f64::consts::PI).ln() + 1.0 / (12.0 * x) - 1.0 / (360.0 * x * x * x)
 }
