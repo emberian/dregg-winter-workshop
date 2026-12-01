@@ -110,6 +110,7 @@ impl KeccakPending {
 
     /// Take the obligations; the caller is now responsible for checking them. A caller that
     /// forwards them should keep them in a `KeccakPending` rather than a bare `Vec`.
+    #[must_use = "returned Keccak obligations must be discharged or explicitly rejected"]
     pub fn into_obligations(mut self) -> Vec<KeccakObligation> {
         std::mem::take(&mut self.obligations)
     }

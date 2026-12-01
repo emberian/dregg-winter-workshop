@@ -350,10 +350,10 @@ pub struct TreeOpening {
 pub struct BinPcsProof {
     /// Per claim, the 64 Ring-Switching lane evaluations `s_u = m~(u, z_hi)`.
     pub lane_evals: Vec<[BinExt; 64]>,
-    /// `(c1, c2)` per round of the `(n - 6)`-round Ring-Switching sumcheck `sum_y P(y) W(y) = sigma`.
+    /// `(c0, c2)` per round of the `(n - 6)`-round Ring-Switching sumcheck `sum_y P(y) W(y) = sigma`.
     pub ring_sumcheck: Vec<[BinExt; 2]>,
     pub p_eval: BinExt,
-    /// `(c1, c2)` per round of the BaseFold sumcheck `sum_y P(y) eq(r'', y) = p_eval`.
+    /// `(c0, c2)` per round of the BaseFold sumcheck `sum_y P(y) eq(r'', y) = p_eval`.
     pub fold_sumcheck: Vec<[BinExt; 2]>,
     pub inner_roots: Vec<Digest>,
     pub final_coeffs: Vec<BinExt>,
@@ -371,14 +371,14 @@ impl BinPcsProof {
             }
         }
         put_u32(&mut out, self.ring_sumcheck.len());
-        for [c1, c2] in &self.ring_sumcheck {
-            out.extend_from_slice(&c1.to_bytes());
+        for [c0, c2] in &self.ring_sumcheck {
+            out.extend_from_slice(&c0.to_bytes());
             out.extend_from_slice(&c2.to_bytes());
         }
         out.extend_from_slice(&self.p_eval.to_bytes());
         put_u32(&mut out, self.fold_sumcheck.len());
-        for [c1, c2] in &self.fold_sumcheck {
-            out.extend_from_slice(&c1.to_bytes());
+        for [c0, c2] in &self.fold_sumcheck {
+            out.extend_from_slice(&c0.to_bytes());
             out.extend_from_slice(&c2.to_bytes());
         }
         put_u32(&mut out, self.inner_roots.len());
@@ -633,10 +633,11 @@ fn bind_pcs_statement(
     Ok(())
 }
 
-/// Prove degree-2 sumcheck `sum_y A(y) * B(y) = claim` in characteristic 2 (`q(X) = c0 + c1 X + c2 X^2`,
-/// `q(0) + q(1) = c1 + c2 = claim` because `c0 ^ c0 = 0`!! Wait: `q(0) = c0`, `q(1) = c0 ^ c1 ^ c2`,
-/// SO `q(0) ^ q(1) = c1 ^ c2 = claim`!! Therefore `c0` IS FREE, `c2 = sum dA * dB`, and `c1 = claim ^ c2` —
-/// Wait: we MUST send `[c0, c2]` so `c0 = q(0)` is checked, and the verifier derives `c1 = claim ^ c2`!!).
+/// Prove degree-2 sumcheck `sum_y A(y) * B(y) = claim` in characteristic 2.
+///
+/// For `q(X) = c0 + c1 X + c2 X^2`, `q(0) = c0` and `q(1) = c0 ^ c1 ^ c2`, so
+/// `q(0) ^ q(1) = c1 ^ c2 = claim`. The prover sends `[c0, c2]` and the verifier derives
+/// `c1 = claim ^ c2`.
 fn prove_product_sumcheck_gf64(
     p_words: &[GF2_64],
     mut w_table: Vec<BinExt>,
