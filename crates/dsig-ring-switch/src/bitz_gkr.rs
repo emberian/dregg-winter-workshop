@@ -49,8 +49,175 @@ fn halve(v: &[BinExt]) -> Vec<BinExt> {
     par::map_range(v.len() / 2, 1 << 12, |y| v[2 * y] * v[2 * y + 1])
 }
 
-fn fold(v: &[BinExt], r: BinExt) -> Vec<BinExt> {
-    dsig_binfield::poly::fold(v, r)
+/// Fold `v` in-place (for small buffers) or into a half-sized buffer (for large parallel buffers),
+/// avoiding allocating a full-sized copy alongside the original.
+pub(crate) fn fold_in_place(v: &mut Vec<BinExt>, r: BinExt) {
+    let half = v.len() / 2;
+    if half <= (1 << 13) {
+        for j in 0..half {
+            let lo = v[2 * j];
+            let hi = v[2 * j + 1];
+            v[j] = lo ^ (r * (lo ^ hi));
+        }
+        v.truncate(half);
+    } else {
+        let next = par::map_range(half, 1 << 12, |j| {
+            let lo = v[2 * j];
+            lo ^ (r * (lo ^ v[2 * j + 1]))
+        });
+        *v = next;
+    }
+}
+
+/// Split `v` into even (`a[y] = v[2y]`) and odd (`b[y] = v[2y+1]`), reusing `v`'s allocation for
+/// `a` so peak memory is `1.5 * |v|` instead of `2 * |v|`.
+fn split_even_odd(mut v: Vec<BinExt>) -> (Vec<BinExt>, Vec<BinExt>) {
+    let half = v.len() / 2;
+    let b = par::map_range(half, 1 << 12, |y| v[2 * y + 1]);
+    for y in 0..half {
+        v[y] = v[2 * y];
+    }
+    v.truncate(half);
+    v.shrink_to_fit();
+    (v, b)
+}
+
+/// Characteristic-2 single-variable equality polynomial `eq(z, x) = (1 + z)(1 + x) + z x = 1 + z + x`.
+#[inline(always)]
+pub(crate) fn eq1(z: BinExt, x: BinExt) -> BinExt {
+    BinExt::ONE ^ z ^ x
+}
+
+/// Product sumcheck oracle for one GKR layer: computes the cubic round polynomial of
+/// `sum_{y in {0,1}^vars} eq(point, y) A(y) B(y)`.
+pub(crate) trait LayerProdOracle {
+    fn vars(&self) -> usize;
+    /// `[P(0), P(1), c2, c3]` of `P(X) = c0 + c1 X + c2 X^2 + c3 X^3` for the current round.
+    fn round_cubic(&mut self) -> [BinExt; 4];
+    fn bind(&mut self, r: BinExt);
+    /// Available only on the final round (`remaining_vars == 1`): `(e[0..2], a[0..2], b[0..2])`.
+    fn last_round_pairs(&self) -> ([BinExt; 2], [BinExt; 2], [BinExt; 2]);
+    /// Available after all `vars` rounds are bound: `[a[0], b[0]]`.
+    fn final_children(&self) -> [BinExt; 2];
+}
+
+/// Dense in-memory [`LayerProdOracle`] over `(e, a, b)` with in-place folding.
+pub(crate) struct DenseOracle {
+    pub(crate) e: Vec<BinExt>,
+    pub(crate) a: Vec<BinExt>,
+    pub(crate) b: Vec<BinExt>,
+    vars: usize,
+}
+
+impl DenseOracle {
+    pub(crate) fn new(e: Vec<BinExt>, a: Vec<BinExt>, b: Vec<BinExt>) -> Self {
+        let len = e.len();
+        debug_assert!(len.is_power_of_two() && a.len() == len && b.len() == len);
+        let vars = len.trailing_zeros() as usize;
+        Self { e, a, b, vars }
+    }
+}
+
+/// Combine one pair `(e0, e1, a0, a1, b0, b1)` into `[c0, eval1, c2, c3]` using 7 multiplications.
+#[inline(always)]
+pub(crate) fn pair_cubic(
+    e0: BinExt,
+    e1: BinExt,
+    a0: BinExt,
+    a1: BinExt,
+    b0: BinExt,
+    b1: BinExt,
+) -> [BinExt; 4] {
+    let (de, da, db) = (e0 ^ e1, a0 ^ a1, b0 ^ b1);
+    let ea = de * da;
+    let c0 = e0 * a0 * b0;
+    let eval1 = e1 * a1 * b1;
+    let c3 = ea * db;
+    let c2 = (ea * b0) ^ (((de * a0) ^ (e0 * da)) * db);
+    [c0, eval1, c2, c3]
+}
+
+impl LayerProdOracle for DenseOracle {
+    fn vars(&self) -> usize {
+        self.vars
+    }
+
+    fn round_cubic(&mut self) -> [BinExt; 4] {
+        par::fold_range(
+            self.e.len() / 2,
+            1 << 11,
+            || [BinExt::ZERO; 4],
+            |acc, j| {
+                let p = pair_cubic(
+                    self.e[2 * j],
+                    self.e[2 * j + 1],
+                    self.a[2 * j],
+                    self.a[2 * j + 1],
+                    self.b[2 * j],
+                    self.b[2 * j + 1],
+                );
+                [acc[0] ^ p[0], acc[1] ^ p[1], acc[2] ^ p[2], acc[3] ^ p[3]]
+            },
+            |p, q| [p[0] ^ q[0], p[1] ^ q[1], p[2] ^ q[2], p[3] ^ q[3]],
+        )
+    }
+
+    fn bind(&mut self, r: BinExt) {
+        fold_in_place(&mut self.e, r);
+        fold_in_place(&mut self.a, r);
+        fold_in_place(&mut self.b, r);
+    }
+
+    fn last_round_pairs(&self) -> ([BinExt; 2], [BinExt; 2], [BinExt; 2]) {
+        debug_assert_eq!(self.e.len(), 2);
+        ([self.e[0], self.e[1]], [self.a[0], self.a[1]], [self.b[0], self.b[1]])
+    }
+
+    fn final_children(&self) -> [BinExt; 2] {
+        debug_assert_eq!(self.a.len(), 1);
+        [self.a[0], self.b[0]]
+    }
+}
+
+/// Drive plain GKR across layers `m = 1..=prod_vars` using caller-supplied layer oracles.
+pub(crate) fn prove_plain_from_layers<O: LayerProdOracle>(
+    outputs: Vec<BinExt>,
+    batch_vars: usize,
+    prod_vars: usize,
+    label: &[u8],
+    t: &mut BinTranscript,
+    mut make_layer: impl FnMut(usize, &[BinExt]) -> O,
+) -> (Vec<BinExt>, GrandProductProof, (Vec<BinExt>, BinExt)) {
+    assert_eq!(outputs.len(), 1 << batch_vars);
+    t.absorb(label, &[batch_vars as u8, prod_vars as u8]);
+    t.absorb_ext(b"bitz-gkr/outputs", &outputs);
+    let mut point = t.challenge_exts(batch_vars);
+    let mut claim = mle_eval(&outputs, &point);
+    let mut layers = Vec::with_capacity(prod_vars);
+    for m in 1..=prod_vars {
+        let mut oracle = make_layer(m, &point);
+        let n = point.len();
+        debug_assert_eq!(oracle.vars(), n);
+        let mut rounds = Vec::with_capacity(n);
+        let mut y_star = Vec::with_capacity(n);
+        for _ in 0..n {
+            let [c0, _eval1, c2, c3] = oracle.round_cubic();
+            let msg = [c0, c2, c3];
+            t.absorb_ext(b"bitz-gkr/round", &msg);
+            let r = t.challenge_ext();
+            claim = next_claim(claim, msg, r);
+            rounds.push(msg);
+            y_star.push(r);
+            oracle.bind(r);
+        }
+        let children = oracle.final_children();
+        t.absorb_ext(b"bitz-gkr/children", &children);
+        let lambda = t.challenge_ext();
+        claim = children[0] ^ (lambda * (children[0] ^ children[1]));
+        point = std::iter::once(lambda).chain(y_star).collect();
+        layers.push(GpLayer { rounds, children });
+    }
+    (outputs, GrandProductProof { layers }, (point, claim))
 }
 
 /// Prove the products of `leaves` (`2^(batch_vars + prod_vars)` entries). Returns the outputs
@@ -76,54 +243,11 @@ pub fn prove(
     }
     let actual = layers_v.pop().expect("outputs");
     let outputs = published.unwrap_or(actual);
-    assert_eq!(outputs.len(), 1 << batch_vars);
-    t.absorb(label, &[batch_vars as u8, prod_vars as u8]);
-    t.absorb_ext(b"bitz-gkr/outputs", &outputs);
-    let mut point = t.challenge_exts(batch_vars);
-    let mut claim = mle_eval(&outputs, &point);
-    let mut layers = Vec::with_capacity(prod_vars);
-    while let Some(v) = layers_v.pop() {
-        // v = V_m with `point.len() + 1` variables; children tables A(y) = v[2y], B(y) = v[2y+1].
-        let mut a: Vec<BinExt> = par::map_range(v.len() / 2, 1 << 12, |y| v[2 * y]);
-        let mut b: Vec<BinExt> = par::map_range(v.len() / 2, 1 << 12, |y| v[2 * y + 1]);
-        drop(v);
-        let mut e = eq_table(&point);
-        let mut rounds = Vec::with_capacity(point.len());
-        let mut y_star = Vec::with_capacity(point.len());
-        for _ in 0..point.len() {
-            let (c0, c2, c3) = par::fold_range(
-                e.len() / 2,
-                1 << 11,
-                || (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO),
-                |(mut c0, mut c2, mut c3), j| {
-                    let (e0, a0, b0) = (e[2 * j], a[2 * j], b[2 * j]);
-                    let (de, da, db) = (e0 ^ e[2 * j + 1], a0 ^ a[2 * j + 1], b0 ^ b[2 * j + 1]);
-                    let ea = de * da;
-                    c0 ^= e0 * a0 * b0;
-                    c3 ^= ea * db;
-                    c2 ^= (ea * b0) ^ (((de * a0) ^ (e0 * da)) * db);
-                    (c0, c2, c3)
-                },
-                |p, q| (p.0 ^ q.0, p.1 ^ q.1, p.2 ^ q.2),
-            );
-            let msg = [c0, c2, c3];
-            t.absorb_ext(b"bitz-gkr/round", &msg);
-            let r = t.challenge_ext();
-            claim = next_claim(claim, msg, r);
-            rounds.push(msg);
-            y_star.push(r);
-            e = fold(&e, r);
-            a = fold(&a, r);
-            b = fold(&b, r);
-        }
-        let children = [a[0], b[0]];
-        t.absorb_ext(b"bitz-gkr/children", &children);
-        let lambda = t.challenge_ext();
-        claim = children[0] ^ (lambda * (children[0] ^ children[1]));
-        point = std::iter::once(lambda).chain(y_star).collect();
-        layers.push(GpLayer { rounds, children });
-    }
-    (outputs, GrandProductProof { layers }, (point, claim))
+    prove_plain_from_layers(outputs, batch_vars, prod_vars, label, t, |_m, point| {
+        let v = layers_v.pop().expect("layer");
+        let (a, b) = split_even_odd(v);
+        DenseOracle::new(eq_table(point), a, b)
+    })
 }
 
 /// Verify the products `outputs` (`2^batch_vars` entries) against `proof`; returns the leaf claim
@@ -309,47 +433,97 @@ pub struct ZkGkrQueries {
     pub lde: Vec<(usize, BinExt, BinExt, BinExt)>,
 }
 
-/// Witness side of layer `m`'s sumcheck.
-struct LayerOracle {
-    e: Vec<BinExt>,
-    a0: Vec<BinExt>,
-    a1: Vec<BinExt>,
-    /// `kappa_{m-1} R_{m-1}(y_0, y_1)` as a multilinear table (zero on the first layer).
-    rt: Vec<BinExt>,
+/// Witness side of layer `m`'s zero-knowledge sumcheck over any [`LayerProdOracle`].
+///
+/// The previous-layer mask term `kappa_{m-1} R_{m-1}(y_0, y_1)` depends only on `(y_0, y_1)`, so
+/// its contribution to every round is computed analytically in `O(1)` without allocating a
+/// `2^vars` table.
+struct ZkLayerOracle<'a, O: LayerProdOracle> {
+    prod: O,
+    point: &'a [BinExt],
+    prev_kappa: BinExt,
+    prev_lde: Option<[BinExt; 3]>,
     lde: [BinExt; 3],
     vars: usize,
     k: usize,
+    eq_prefix: BinExt,
     r0: BinExt,
+    r1: BinExt,
 }
 
-impl RoundOracle for LayerOracle {
+impl<'a, O: LayerProdOracle> ZkLayerOracle<'a, O> {
+    fn new(
+        prod: O,
+        point: &'a [BinExt],
+        prev_kappa: BinExt,
+        prev_lde: Option<[BinExt; 3]>,
+        lde: [BinExt; 3],
+    ) -> Self {
+        let vars = point.len();
+        debug_assert_eq!(prod.vars(), vars);
+        Self {
+            prod,
+            point,
+            prev_kappa,
+            prev_lde,
+            lde,
+            vars,
+            k: 0,
+            eq_prefix: BinExt::ONE,
+            r0: BinExt::ZERO,
+            r1: BinExt::ZERO,
+        }
+    }
+
+    #[inline]
+    fn prev_term(&self, x: BinExt) -> BinExt {
+        let Some(prev) = self.prev_lde else {
+            return BinExt::ZERO;
+        };
+        let t_at = |u: BinExt, v: BinExt| self.prev_kappa * lde_mask_eval(prev, u, v);
+        if self.k == 0 {
+            let z1 = self.point[1];
+            let s1 = ((BinExt::ONE ^ z1) * t_at(x, BinExt::ZERO)) ^ (z1 * t_at(x, BinExt::ONE));
+            eq1(self.point[0], x) * s1
+        } else if self.k == 1 {
+            self.eq_prefix * eq1(self.point[1], x) * t_at(self.r0, x)
+        } else {
+            self.eq_prefix * eq1(self.point[self.k], x) * t_at(self.r0, self.r1)
+        }
+    }
+
+    #[inline]
+    fn prev_rt_at_last(&self, x: BinExt) -> BinExt {
+        let Some(prev) = self.prev_lde else {
+            return BinExt::ZERO;
+        };
+        if self.vars == 2 {
+            // `k == 1` is the last round: `y_1 = x`.
+            self.prev_kappa * lde_mask_eval(prev, self.r0, x)
+        } else {
+            self.prev_kappa * lde_mask_eval(prev, self.r0, self.r1)
+        }
+    }
+}
+
+impl<O: LayerProdOracle> RoundOracle for ZkLayerOracle<'_, O> {
     fn round_evals(&mut self, degree: usize) -> Vec<BinExt> {
         let node = |x: usize| <BinExt as dsig_field::Field>::domain_node(x as u64);
         if self.k + 1 < self.vars {
             debug_assert_eq!(degree, 3);
-            let nodes: [BinExt; 4] = core::array::from_fn(node);
-            let acc = par::fold_range(
-                self.e.len() / 2,
-                1 << 11,
-                || [BinExt::ZERO; 4],
-                |mut acc, j| {
-                    let (e0, de) = (self.e[2 * j], self.e[2 * j] ^ self.e[2 * j + 1]);
-                    let (p0, dp) = (self.a0[2 * j], self.a0[2 * j] ^ self.a0[2 * j + 1]);
-                    let (q0, dq) = (self.a1[2 * j], self.a1[2 * j] ^ self.a1[2 * j + 1]);
-                    let (t0, dt) = (self.rt[2 * j], self.rt[2 * j] ^ self.rt[2 * j + 1]);
-                    for (slot, &x) in acc.iter_mut().zip(&nodes) {
-                        let ex = e0 ^ (x * de);
-                        *slot ^= ex * (((p0 ^ (x * dp)) * (q0 ^ (x * dq))) ^ t0 ^ (x * dt));
-                    }
-                    acc
-                },
-                |a, b| core::array::from_fn(|i| a[i] ^ b[i]),
-            );
-            acc.to_vec()
+            let [c0, eval1, c2, c3] = self.prod.round_cubic();
+            let c1 = c0 ^ eval1 ^ c2 ^ c3;
+            let eval_prod = |x: BinExt| c0 ^ (x * (c1 ^ (x * (c2 ^ (x * c3)))));
+            vec![
+                c0 ^ self.prev_term(BinExt::ZERO),
+                eval1 ^ self.prev_term(BinExt::ONE),
+                eval_prod(node(2)) ^ self.prev_term(node(2)),
+                eval_prod(node(3)) ^ self.prev_term(node(3)),
+            ]
         } else {
             debug_assert_eq!(degree, 5);
-            debug_assert_eq!(self.e.len(), 2);
-            let lin = |t: &[BinExt], x: BinExt| t[0] ^ (x * (t[0] ^ t[1]));
+            let (e, a0, a1) = self.prod.last_round_pairs();
+            let lin = |t: [BinExt; 2], x: BinExt| t[0] ^ (x * (t[0] ^ t[1]));
             let [a, b, c] = self.lde;
             let rho0 = a ^ (c * self.r0);
             let rho1 = rho0 ^ b;
@@ -357,7 +531,7 @@ impl RoundOracle for LayerOracle {
                 .map(|i| {
                     let x = node(i);
                     let z = vanish(x);
-                    lin(&self.e, x) * (((lin(&self.a0, x) ^ (z * rho0)) * (lin(&self.a1, x) ^ (z * rho1))) ^ lin(&self.rt, x))
+                    lin(e, x) * (((lin(a0, x) ^ (z * rho0)) * (lin(a1, x) ^ (z * rho1))) ^ self.prev_rt_at_last(x))
                 })
                 .collect()
         }
@@ -366,20 +540,61 @@ impl RoundOracle for LayerOracle {
     fn bind(&mut self, r: BinExt) {
         if self.k == 0 {
             self.r0 = r;
+        } else if self.k == 1 {
+            self.r1 = r;
         }
-        self.e = fold(&self.e, r);
-        self.a0 = fold(&self.a0, r);
-        self.a1 = fold(&self.a1, r);
-        self.rt = fold(&self.rt, r);
+        self.eq_prefix *= eq1(self.point[self.k], r);
+        self.prod.bind(r);
         self.k += 1;
     }
 }
 
-/// `kappa R(y_0, y_1)` on the cube of `vars >= 2` variables.
-fn lde_table(kappa: BinExt, lde: [BinExt; 3], vars: usize) -> Vec<BinExt> {
-    par::map_range(1 << vars, 1 << 12, |y| {
-        kappa * lde_mask_eval(lde, BinExt::from_bit(y & 1 == 1), BinExt::from_bit(y & 2 == 2))
-    })
+/// Drive zero-knowledge GKR across layers `m = 1..=prod_vars` using caller-supplied layer oracles.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prove_zk_from_layers<O: LayerProdOracle>(
+    outputs: Vec<BinExt>,
+    batch_vars: usize,
+    prod_vars: usize,
+    masks: &ZkGkrMasks,
+    label: &[u8],
+    t: &mut BinTranscript,
+    mut make_layer: impl FnMut(usize, &[BinExt]) -> O,
+) -> (Vec<BinExt>, ZkGrandProductProof, ZkLeafClaim) {
+    assert!(batch_vars >= 2, "the layer masks need two y variables");
+    assert_eq!(outputs.len(), 1 << batch_vars);
+    assert_eq!((masks.sumcheck.len(), masks.lde.len()), (prod_vars, prod_vars));
+    t.absorb(b"bitz-gkr-zk", label);
+    t.absorb(label, &[batch_vars as u8, prod_vars as u8]);
+    t.absorb_ext(b"bitz-gkr/outputs", &outputs);
+    let mut point = t.challenge_exts(batch_vars);
+    let mut claim = mle_eval(&outputs, &point);
+    let mut kappa_prev = BinExt::ZERO;
+    let mut layers = Vec::with_capacity(prod_vars);
+    for m in 0..prod_vars {
+        let vars = point.len();
+        let prod = make_layer(m + 1, &point);
+        let prev_lde_coefs = (m > 0).then(|| masks.lde[m - 1]);
+        let mut oracle = ZkLayerOracle::new(prod, &point, kappa_prev, prev_lde_coefs, masks.lde[m]);
+        let degrees = zk_layer_degrees(batch_vars, m + 1);
+        let (sumcheck, y_star) = zk_sumcheck::prove(claim, &mut oracle, &degrees, &masks.sumcheck[m], b"bitz-gkr-zk/round", t);
+        let kappa = vanish(y_star[vars - 1]);
+        let [a, b, c] = masks.lde[m];
+        let [raw0, raw1] = oracle.prod.final_children();
+        let child0 = raw0 ^ (kappa * (a ^ (c * y_star[0])));
+        let child1 = raw1 ^ (kappa * (a ^ b ^ (c * y_star[0])));
+        let children = [child0, child1];
+        let prev_lde = (m > 0).then(|| lde_mask_eval(masks.lde[m - 1], y_star[0], y_star[1]));
+        t.absorb_ext(b"bitz-gkr/children", &children);
+        if let Some(c) = prev_lde {
+            t.absorb_ext(b"bitz-gkr-zk/prev-lde", &[c]);
+        }
+        let lambda = t.challenge_ext();
+        claim = child0 ^ (lambda * (child0 ^ child1));
+        point = std::iter::once(lambda).chain(y_star).collect();
+        kappa_prev = kappa;
+        layers.push(ZkGpLayer { sumcheck, children, prev_lde });
+    }
+    (outputs, ZkGrandProductProof { layers }, ZkLeafClaim { point, value: claim, kappa: kappa_prev })
 }
 
 /// Zero-knowledge [`prove`]: the same products with masked layers. `batch_vars >= 2`.
@@ -403,42 +618,11 @@ pub fn prove_zk(
     }
     let actual = layers_v.pop().expect("outputs");
     let outputs = published.unwrap_or(actual);
-    assert_eq!(outputs.len(), 1 << batch_vars);
-    t.absorb(b"bitz-gkr-zk", label);
-    t.absorb(label, &[batch_vars as u8, prod_vars as u8]);
-    t.absorb_ext(b"bitz-gkr/outputs", &outputs);
-    let mut point = t.challenge_exts(batch_vars);
-    let mut claim = mle_eval(&outputs, &point);
-    let mut kappa_prev = BinExt::ZERO;
-    let mut layers = Vec::with_capacity(prod_vars);
-    let mut m = 0usize;
-    while let Some(v) = layers_v.pop() {
-        let vars = point.len();
-        let a0: Vec<BinExt> = par::map_range(v.len() / 2, 1 << 12, |y| v[2 * y]);
-        let a1: Vec<BinExt> = par::map_range(v.len() / 2, 1 << 12, |y| v[2 * y + 1]);
-        drop(v);
-        let rt = if m == 0 { vec![BinExt::ZERO; 1 << vars] } else { lde_table(kappa_prev, masks.lde[m - 1], vars) };
-        let mut oracle = LayerOracle { e: eq_table(&point), a0, a1, rt, lde: masks.lde[m], vars, k: 0, r0: BinExt::ZERO };
-        let degrees = zk_layer_degrees(batch_vars, m + 1);
-        let (sumcheck, y_star) = zk_sumcheck::prove(claim, &mut oracle, &degrees, &masks.sumcheck[m], b"bitz-gkr-zk/round", t);
-        let kappa = vanish(y_star[vars - 1]);
-        let [a, b, c] = masks.lde[m];
-        let child0 = oracle.a0[0] ^ (kappa * (a ^ (c * y_star[0])));
-        let child1 = oracle.a1[0] ^ (kappa * (a ^ b ^ (c * y_star[0])));
-        let children = [child0, child1];
-        let prev_lde = (m > 0).then(|| lde_mask_eval(masks.lde[m - 1], y_star[0], y_star[1]));
-        t.absorb_ext(b"bitz-gkr/children", &children);
-        if let Some(c) = prev_lde {
-            t.absorb_ext(b"bitz-gkr-zk/prev-lde", &[c]);
-        }
-        let lambda = t.challenge_ext();
-        claim = child0 ^ (lambda * (child0 ^ child1));
-        point = std::iter::once(lambda).chain(y_star).collect();
-        kappa_prev = kappa;
-        layers.push(ZkGpLayer { sumcheck, children, prev_lde });
-        m += 1;
-    }
-    (outputs, ZkGrandProductProof { layers }, ZkLeafClaim { point, value: claim, kappa: kappa_prev })
+    prove_zk_from_layers(outputs, batch_vars, prod_vars, masks, label, t, |_m, point| {
+        let v = layers_v.pop().expect("layer");
+        let (a, b) = split_even_odd(v);
+        DenseOracle::new(eq_table(point), a, b)
+    })
 }
 
 /// The witness side of every layer of [`prove_zk`] at fixed coins, for simulator tests: per layer
@@ -464,10 +648,10 @@ pub(crate) fn zk_layer_witness(
     let mut m = 0usize;
     while let Some(v) = layers_v.pop() {
         let vars = z[m].len();
-        let a0: Vec<BinExt> = (0..v.len() / 2).map(|y| v[2 * y]).collect();
-        let a1: Vec<BinExt> = (0..v.len() / 2).map(|y| v[2 * y + 1]).collect();
-        let rt = if m == 0 { vec![BinExt::ZERO; 1 << vars] } else { lde_table(kappa_prev, masks.lde[m - 1], vars) };
-        let mut oracle = LayerOracle { e: eq_table(&z[m]), a0, a1, rt, lde: masks.lde[m], vars, k: 0, r0: BinExt::ZERO };
+        let (a0, a1) = split_even_odd(v);
+        let prod = DenseOracle::new(eq_table(&z[m]), a0, a1);
+        let prev_lde_coefs = (m > 0).then(|| masks.lde[m - 1]);
+        let mut oracle = ZkLayerOracle::new(prod, &z[m], kappa_prev, prev_lde_coefs, masks.lde[m]);
         let rounds = zk_layer_degrees(batch_vars, m + 1)
             .iter()
             .zip(&ystar[m])
@@ -477,7 +661,7 @@ pub(crate) fn zk_layer_witness(
                 e
             })
             .collect();
-        out.push((rounds, [oracle.a0[0], oracle.a1[0]]));
+        out.push((rounds, oracle.prod.final_children()));
         kappa_prev = vanish(ystar[m][vars - 1]);
         m += 1;
     }

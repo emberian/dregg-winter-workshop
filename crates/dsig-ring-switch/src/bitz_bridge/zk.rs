@@ -82,11 +82,14 @@ use dsig_field::fp::P;
 use dsig_field::rng::XofRng;
 use dsig_field::Ext5;
 
+use super::sparse_gkr;
 use super::zk_leaf::{self, LeafClaims, LeafShape, LeafWitness, ZkLeafError, ZkLeafProof};
 use super::{
-    BitzParams, COORDS, K_VARS, Public, T_VARS, U256, absorb_integers, bind, correction_leaves, correction_outputs,
-    g_pow_u64, hat_leaves, hat_outputs, integer_round_value, mask_words, masked_round_with, sigma_powers,
+    BitzParams, COORDS, K_VARS, Public, T_VARS, U256, absorb_integers, bind, correction_outputs, g_pow_u64,
+    hat_outputs, integer_round_value, mask_words, masked_round_with, sigma_powers,
 };
+#[cfg(test)]
+use super::{correction_leaves, hat_leaves};
 use crate::bitz_gkr::{self, ZkGkrLayout, ZkGkrMasks, ZkGrandProductProof, lde_query, zk_gkr_layout, zk_gkr_queries};
 
 const ZK_PROTOCOL: &[u8] = b"dsig-rs/bitz-zk-opening/v1";
@@ -384,28 +387,19 @@ fn prove_inner(
     t.absorb_digest(b"bitz-zk/root", cheat.root.as_ref().unwrap_or(&commitment.root));
     absorb_integers(&mut t, &round.hat, &round.correction);
 
-    // 3. The two zero-knowledge GKRs. The prover replays each on a copy of the transcript to get
-    // the mask queries the verifier will ask.
+    // 3. The two zero-knowledge GKRs (sparse streaming: never materializes dense leaf tables).
     let (hb, hp) = layout.hat_vars;
     let mut tq = t.clone();
     let hat_out = hat_outputs(params, &round.hat);
-    let (_, hat_gkr, hat_claim) =
-        bitz_gkr::prove_zk(hat_leaves(params, &public, words, &mwords), Some(hat_out.clone()), hb, hp, hat_masks, b"bitz/hat-gkr", &mut t);
+    let (_, hat_gkr, hat_claim) = sparse_gkr::prove_hat_gkr_zk(params, &public, words, &mwords, hat_out.clone(), hat_masks, &mut t);
     let (_, hat_q) = bitz_gkr::verify_zk(&hat_out, hb, hp, b"bitz/hat-gkr", &hat_gkr, &mut tq).ok_or(ZkBitzError::HatProducts)?;
     let (cb, cp) = layout.corr_vars;
-    let bases = public.correction_bases(params);
+    let g_m = sparse_gkr::corr_base_roots(&public);
     let sigma_gp = sigma_powers(g_pow_u64(P), 1 << T_VARS);
     let corr_out = correction_outputs(&round.correction);
     let mut tq = t.clone();
-    let (_, correction_gkr, corr_claim) = bitz_gkr::prove_zk(
-        correction_leaves(params, &bases, &sigma_gp, &mwords),
-        Some(corr_out.clone()),
-        cb,
-        cp,
-        corr_masks,
-        b"bitz/correction-gkr",
-        &mut t,
-    );
+    let (_, correction_gkr, corr_claim) =
+        sparse_gkr::prove_corr_gkr_zk(params, &g_m, &sigma_gp, &mwords, corr_out.clone(), corr_masks, &mut t);
     let (_, corr_q) =
         bitz_gkr::verify_zk(&corr_out, cb, cp, b"bitz/correction-gkr", &correction_gkr, &mut tq).ok_or(ZkBitzError::CorrectionProducts)?;
 
