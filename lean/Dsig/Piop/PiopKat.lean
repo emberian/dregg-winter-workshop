@@ -27,15 +27,16 @@ def render (d : CanonicalDescriptor) : Except Err (List (Claim Ext5)) → String
       s!";{c.table}.{c.column}={hexStr (extBytes c.value)}"))
   | .error e =>
     let tn := fun (ti : Nat) => (d.tables.getD ti ⟨"", 0, []⟩).name
-    let bn := fun (bi : Nat) => (busNames d).getD bi ""
     match e with
     | .deferred => "deferred"
     | .parse w => s!"parse:{w}"
     | .zerocheck ti => s!"zerocheck:{tn ti}"
     | .gkrLayer ti m => s!"gkrlayer:{tn ti}:{m}"
     | .gkrLeaf ti => s!"gkrleaf:{tn ti}"
-    | .zeroDen bi => s!"zeroden:{bn bi}"
-    | .unbalanced bs => "unbalanced:" ++ ",".intercalate (bs.map bn)
+    | .zeroDen => "zeroden"
+    | .unbalanced => "unbalanced"
+    | .evalSumcheck ti => s!"evalsumcheck:{tn ti}"
+    | .evalCheck => "evalcheck"
 
 /-- `ti.ci,ti.ci,…` (or `-`) as the deferred list; `none` on any other token. -/
 def parseDeferred (s : String) : Option (List (Nat × Nat)) :=
@@ -77,7 +78,7 @@ def verdicts : List String := katLines.map (fun l => (runCase l).2.2)
 #guard verdicts.any (·.startsWith "zerocheck:")
 #guard verdicts.any (·.startsWith "gkrlayer:")
 #guard verdicts.any (·.startsWith "gkrleaf:")
-#guard verdicts.any (·.startsWith "unbalanced:")
+#guard verdicts.any (· == "unbalanced")
 #guard verdicts.any (·.startsWith "parse:")
 
 end Dsig.Piop.PiopKat

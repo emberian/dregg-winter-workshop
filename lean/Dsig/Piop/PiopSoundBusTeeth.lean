@@ -9,7 +9,7 @@ with the preprocessed index `v` and a committed multiplicity `m`, and the LogUp 
   `m = [1, 1]` satisfies it, `m = [1, 0]` does not.
 * `toyBus_honest_runGood`: the honest prover's run on the satisfying tables is counted by
   `piop_sound` (it accepts and every claim holds), so the counted event is inhabited.
-* `toyBus_piopErr`: the error numerator is `5`.
+* `toyBus_piopErr`: the error numerator is `9`.
 * `tooth_gkr_leaf`: on the unsatisfying tables, a prover whose top messages give balanced
   roots `(0, 1)` and whose claims are true passes a verifier without the GKR leaf check; the
   real verifier rejects it at the leaf check of table `s`. This is the check `gkrV_sound`'s
@@ -66,14 +66,14 @@ def fakeTopP (xs ms : List Nat) (topS topR : List Fp61) : List Fp61 → Nat → 
 
 def busU : List Fp61 := [f 11, f 12, f 13, f 14]
 
-theorem toyBus_numChallenges : numChallenges toyBus = 4 := by decide
+theorem toyBus_numChallenges : numChallenges toyBus = 4 := by decide +kernel
 
 theorem toyBus_honest_runGood :
     RunGood (id : Fp61 → Fp61) (busP [0, 1] [1, 1]) toyBus (colX []) (asg [0, 1] [1, 1]) [] busU
       = true := by
   decide +kernel
 
-theorem toyBus_piopErr : piopErr toyBus = 5 := by decide
+theorem toyBus_piopErr : piopErr toyBus = 9 := by decide +kernel
 
 /-! ## Weakened verifiers -/
 
@@ -83,41 +83,41 @@ variable {F : Type} [LawfulField F] [DecidableEq F] (ι : Fp61 → F) {σ : Type
 
 /-- `gkrV` without the leaf check. -/
 def gkrVNoLeaf (d : CanonicalDescriptor) (pub : TableAssignment) (deferred : List (Nat × Nat))
-    (_alpha : F) (_bp : List F) (ti : Nat) (s : σ) :
-    Except Err ((List ((Nat × Nat) × (F × F)) × List (Claim F)) × σ) := do
+    (_alpha _busPow : F) (_bp : List F) (ti : Nat) (s : σ) :
+    Except Err (((F × F) × List (Claim F)) × σ) := do
   let t := d.tables.getD ti ⟨"", 0, []⟩
   let tms := termsOf d ti
-  let K := tms.length
-  let (top, s) ← ch.recv s labelTop (4 * K)
+  let tv := termVars tms.length
+  let (top, s) ← ch.recv s labelTop 4
   let (mu, s) ← ch.draw s
-  let ((_, pt), s) ← gkrLayers ι ch ti K (t.logRows - 1) 1 (line top mu K) [mu] s
+  let ((_, pt), s) ← gkrLayers ι ch ti 1 (t.logRows + tv - 1) 1 (line top mu 1) [mu] s
+  let rowPt := pt.take t.logRows
   let refs := refsOf t (tms.flatMap (fun bk => termNames (termAt d bk)))
-  let ((_, cls), s) ← readEvals ι ch d pub deferred ti refs pt s
-  .ok ((tms.zip (roots top K), cls), s)
+  let ((_, cls), s) ← readEvals ι ch d pub deferred ti refs rowPt s
+  .ok (((roots top 1).getD 0 (zero, zero), cls), s)
 
 /-- `verify` with its GKR step replaced by `g` and its balance check optional. -/
 def verifyWith
-    (g : CanonicalDescriptor → TableAssignment → List (Nat × Nat) → F → List F → Nat → σ →
-      Except Err ((List ((Nat × Nat) × (F × F)) × List (Claim F)) × σ))
+    (g : CanonicalDescriptor → TableAssignment → List (Nat × Nat) → F → F → List F → Nat → σ →
+      Except Err (((F × F) × List (Claim F)) × σ))
     (bal : Bool) (d : CanonicalDescriptor) (pub : TableAssignment) (deferred : List (Nat × Nat))
     (s : σ) : Except Err (List (Claim F)) := do
   if !deferredOk d deferred then throw .deferred
+  if (buses d).length > maxBuses then throw (.parse "buses")
   let s ← blobs ch (commitTables d) s
   let (alpha, s) ← ch.draw s
   let (beta, s) ← ch.draw s
   let bp := powers beta (maxArity d)
+  let busPow := ringPow beta (maxArity d)
   let (zcl, s) ← mapM' (zerocheckV ι ch d pub deferred) (zcTables d) s
   let (gk, s) ← mapM' (fun ti s => do
-      let ((rs, cls), s) ← g d pub deferred alpha bp ti s
-      .ok ([(rs, cls)], s)) (gkrTables d) s
+      let ((r, cls), s) ← g d pub deferred alpha busPow bp ti s
+      .ok ([(r, cls)], s)) (gkrTables d) s
+  let ((total, ecl), s) ← evalPhaseV ι ch d pub deferred s
   ch.finish s
-  let rts := gk.flatMap Prod.fst
-  let rootOf : Nat → Nat → F × F := fun bi k =>
-    match rts.find? (fun (bk, _) => bk == (bi, k)) with
-    | some (_, r) => r
-    | none => (zero, zero)
-  if bal then balance rootOf (buses d)
-  .ok (zcl ++ gk.flatMap Prod.snd)
+  evalTotalOk total
+  if bal then balance (fracFold (gk.map Prod.fst))
+  .ok (zcl ++ gk.flatMap Prod.snd ++ ecl)
 
 end Weak
 
@@ -147,24 +147,21 @@ theorem tooth_gkr_leaf :
   constructor <;> decide +kernel
 
 /-- **Balance tooth.** The honest GKR on the unsatisfying tables (true roots, true claims)
-passes the verifier without the balance check; the real verifier rejects bus `0` as
-unbalanced. -/
+passes the verifier without the balance check; the real verifier rejects it as unbalanced. -/
 theorem tooth_balance :
     accGood (verifyWith id (interactive (busP [0, 1] [1, 0]))
         (gkrV id (interactive (busP [0, 1] [1, 0]))) false toyBus (colX []) [] ⟨[], busU, 0⟩)
       (asg [0, 1] [1, 0]) = true ∧
     (match verify id (interactive (busP [0, 1] [1, 0])) toyBus (colX []) [] ⟨[], busU, 0⟩ with
-      | .error (.unbalanced [0]) => true
+      | .error .unbalanced => true
       | _ => false) = true := by
   constructor <;> decide +kernel
 
-/-- The balance check's zero-denominator branch, which the differential KAT cannot reach
-(an honest or tampered proof reaches the balance check with true roots, and those vanish only if
-`alpha` hits a compressed tuple): a zero root makes bus `0` fail with `zeroDen`, before any
-numerator is looked at. -/
+/-- The balance check's zero-denominator branch, which the differential KAT cannot reach:
+a zero denominator fails with `zeroDen`, before any numerator is looked at. -/
 theorem balance_zero_root :
-    (match balance (fun _ k => if k = 0 then ((zero : Fp61), zero) else (one, one)) (buses toyBus) with
-      | .error (.zeroDen 0) => true
+    (match balance ((zero : Fp61), zero) with
+      | .error .zeroDen => true
       | _ => false) = true := by
   decide
 

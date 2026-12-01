@@ -26,7 +26,7 @@ fn box_omitted_world_attack_rejected_by_out_deg_pin() {
     // every presented edge is a real edge, and only the out_deg multiplicity pin is violated.
     let desc = load(KRIPKE_BOX_CBOR, KRIPKE_BOX_PIN);
     let edges: Vec<(u64, u64)> = BOX_EDGES.iter().copied().filter(|e| *e != (3, 5)).collect();
-    assert_rejected_by(run(&box_witness(&desc, &edges, &[3])), &["box_degree"]);
+    assert_rejected_by(&box_witness(&desc, &edges, &[3]), &["box_degree"]);
 }
 
 #[test]
@@ -34,7 +34,7 @@ fn box_substituted_edge_attack_rejected_by_relation_pull() {
     // Keep the degree right by replacing (3, 5) with the non-edge (3, 6), p(6) = 1.
     let desc = load(KRIPKE_BOX_CBOR, KRIPKE_BOX_PIN);
     let edges: Vec<(u64, u64)> = BOX_EDGES.iter().map(|e| if *e == (3, 5) { (3, 6) } else { *e }).collect();
-    assert_rejected_by(run(&box_witness(&desc, &edges, &[3])), &["edge_in_rel"]);
+    assert_rejected_by(&box_witness(&desc, &edges, &[3]), &["edge_in_rel"]);
 }
 
 #[test]
@@ -60,7 +60,7 @@ fn dia_witness_along_a_non_edge_rejected_by_relation_pull() {
     let desc = load(KRIPKE_BOX_CBOR, KRIPKE_BOX_PIN);
     let mut dia = honest_dia();
     dia.wit[0] = Some(4);
-    assert_rejected_by(run(&box_dia_witness(&desc, &BOX_EDGES, &[], &dia, &[0])), &["dia_witness_edge"]);
+    assert_rejected_by(&box_dia_witness(&desc, &BOX_EDGES, &[], &dia, &[0]), &["dia_witness_edge"]);
 }
 
 #[test]
@@ -69,7 +69,7 @@ fn dia_witness_outside_q_rejected_by_valuation_pull() {
     let desc = load(KRIPKE_BOX_CBOR, KRIPKE_BOX_PIN);
     let mut dia = honest_dia();
     dia.wit[0] = Some(1);
-    assert_rejected_by(run(&box_dia_witness(&desc, &BOX_EDGES, &[], &dia, &[0])), &["dia_witness_val_q"]);
+    assert_rejected_by(&box_dia_witness(&desc, &BOX_EDGES, &[], &dia, &[0]), &["dia_witness_val_q"]);
 }
 
 /// The frame of `kripke_mu.json`: `p` holds at 3 and 10; 5 and 6 form a cycle with no exit.
@@ -176,7 +176,7 @@ fn mu_unfounded_cycle_rejected_by_rank_descent() {
         r.sup[6] = Some(5);
         r.tau[5] = t5;
         r.tau[6] = t6;
-        assert_rejected_by(run(&mu_witness(&desc, &r, &[5])), &["descent"]);
+        assert_rejected_by(&mu_witness(&desc, &r, &[5]), &["descent"]);
     }
 }
 
@@ -188,5 +188,5 @@ fn mu_support_along_a_non_edge_rejected() {
     r.x[9] = 1;
     r.sup[9] = Some(10);
     r.tau[9] = 1;
-    assert_rejected_by(run(&mu_witness(&desc, &r, &[9])), &["support_edge"]);
+    assert_rejected_by(&mu_witness(&desc, &r, &[9]), &["support_edge"]);
 }

@@ -401,3 +401,26 @@ pub(crate) fn leaf_base(term: &BusTerm, alpha: Ext5, bpows: &[Ext5], col: impl F
 pub(crate) fn max_arity(desc: &PiopDescriptor) -> usize {
     desc.buses().iter().flat_map(|b| b.terms()).map(|t| t.tuple().len()).max().unwrap_or(0)
 }
+
+/// The tuple challenges of the term-folded fractional sum: `beta^0 .. beta^{A-1}` for a tuple's
+/// entries (`A` = [`max_arity`]) and `beta^A`, which multiplies the bus index ([`bus_alpha`]).
+pub(crate) fn bus_powers(desc: &PiopDescriptor, beta: Ext5) -> (Vec<Ext5>, Ext5) {
+    let arity = max_arity(desc);
+    let mut bpows = powers(beta, arity + 1);
+    let bus_pow = bpows.pop().unwrap();
+    (bpows, bus_pow)
+}
+
+/// The leaf offset of bus `b`: `alpha - beta^A b`. A leaf denominator `alpha - beta^A b -
+/// sum_k beta^k t_k` is the tuple `t` padded with zeros to `A` entries and extended by `b`,
+/// compressed at `beta`; tuples of different buses differ in that entry, so one fractional sum
+/// over every bus is zero only if each bus balances (up to the count of `piop_sound`).
+pub(crate) fn bus_alpha(alpha: Ext5, bus_pow: Ext5, b: usize) -> Ext5 {
+    alpha - bus_pow * Ext5::from_base(Fp::new(b as u64))
+}
+
+/// The term variables of a table with `k` bus terms: `ceil(log2 k)`. Its fractional-sum tree
+/// has `log_rows + term_vars(k)` variables, term `i`'s row `x` at leaf `i 2^log_rows + x`.
+pub(crate) fn term_vars(k: usize) -> usize {
+    k.next_power_of_two().trailing_zeros() as usize
+}

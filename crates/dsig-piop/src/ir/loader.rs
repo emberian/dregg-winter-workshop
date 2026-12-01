@@ -32,6 +32,9 @@ const MAX_BUS_TERMS: usize = 64;
 /// `4096 * 2^24 = 2^36 < p`, so a tuple's source count never wraps.
 const MAX_PULL_SOURCES: usize = 4096;
 const MAX_EVAL_TERMS: usize = 4096;
+/// Most buses (Lean `maxBuses`): the term-folded fractional sum tells bus `b` apart by the entry
+/// `b` of its leaves' tuples, which needs distinct bus indices in `Fp`.
+const MAX_BUSES: usize = 1 << 20;
 /// Largest degree of an eval check (`Dsig.Ir.evalDegreeMax`).
 pub const MAX_EVAL_DEGREE: u64 = 1 << 24;
 
@@ -397,6 +400,9 @@ fn build_with(v: &Value, pin: [u8; 32], unit_numerators: bool) -> R<PiopDescript
         d.before.push(BeforeBound { name, table, range_table, range_bits, bus: d.buses.len() - 1 });
     }
     unique(d.buses.iter().map(|b| b.name.as_str()), "buses")?;
+    if d.buses.len() > MAX_BUSES {
+        return schema("buses", format_args!("more than {MAX_BUSES} LogUp pulls, LinMem buses and Before bounds"));
+    }
 
     for (i, k) in array(keccak, "keccak_gkr_calls")?.iter().enumerate() {
         let path = format!("keccak_gkr_calls[{i}]");

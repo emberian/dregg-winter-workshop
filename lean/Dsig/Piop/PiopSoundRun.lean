@@ -156,17 +156,17 @@ theorem gkrLayers_adv (ti K : Nat) : ∀ (left m : Nat) (cl : List (F × F)) (pt
       exact adv_eq this (by simp only [gkrLC]; omega) (by simp only [gkrLM]; omega)
     · dsimp only at h; rw [ite_eq_right_of_eq_false _ _ (eq_false hc)] at h; cases h
 
-/-- Challenges and messages of table `ti`'s GKR. -/
+/-- Challenges and messages of table `ti`'s term-folded GKR (`log_rows + termVars K` variables). -/
 def gkrC (d : CanonicalDescriptor) (ti : Nat) : Nat :=
-  1 + gkrLC ((d.tables.getD ti ⟨"", 0, []⟩).logRows - 1) 1
+  1 + gkrLC ((d.tables.getD ti ⟨"", 0, []⟩).logRows + termVars (termsOf d ti).length - 1) 1
 
 def gkrM (d : CanonicalDescriptor) (ti : Nat) : Nat :=
-  1 + gkrLM ((d.tables.getD ti ⟨"", 0, []⟩).logRows - 1) 1 + 1
+  1 + gkrLM ((d.tables.getD ti ⟨"", 0, []⟩).logRows + termVars (termsOf d ti).length - 1) 1 + 1
 
 theorem gkrV_adv (d : CanonicalDescriptor) (pub : TableAssignment) (deferred : List (Nat × Nat))
-    (alpha : F) (bp : List F) (ti : Nat) {s s' : ISt F}
-    {o : List ((Nat × Nat) × (F × F)) × List (Claim F)}
-    (h : gkrV ι (interactive P) d pub deferred alpha bp ti s = .ok (o, s')) :
+    (alpha busPow : F) (bp : List F) (ti : Nat) {s s' : ISt F}
+    {o : (F × F) × List (Claim F)}
+    (h : gkrV ι (interactive P) d pub deferred alpha busPow bp ti s = .ok (o, s')) :
     Adv (gkrC d ti) (gkrM d ti) s s' := by
   unfold gkrV at h
   obtain ⟨⟨top, s1⟩, h1, h⟩ := bind_ok h
@@ -181,6 +181,30 @@ theorem gkrV_adv (d : CanonicalDescriptor) (pub : TableAssignment) (deferred : L
     have := adv_trans (adv_trans (adv_trans (recv_adv P h1) (draw_adv P h2).1)
       (gkrLayers_adv ι P _ _ _ _ _ _ _ _ _ h3)) (readEvals_adv ι P d pub deferred ti _ _ h4)
     exact adv_eq this (by unfold gkrC; omega) (by unfold gkrM; omega)
+  · cases h
+
+/-- Challenges and messages of table `ti`'s eval sum-check: `n` and `n + 2` (the sum, the rounds,
+the column values). -/
+def evC (d : CanonicalDescriptor) (ti : Nat) : Nat := (d.tables.getD ti ⟨"", 0, []⟩).logRows
+
+def evM (d : CanonicalDescriptor) (ti : Nat) : Nat := (d.tables.getD ti ⟨"", 0, []⟩).logRows + 2
+
+theorem evalTableV_adv (d : CanonicalDescriptor) (pub : TableAssignment) (deferred : List (Nat × Nat))
+    (rho : F) (cw : List F) (ti : Nat) {s s' : ISt F} {o : List (F × List (Claim F))}
+    (h : evalTableV ι (interactive P) d pub deferred rho cw ti s = .ok (o, s')) :
+    Adv (evC d ti) (evM d ti) s s' := by
+  unfold evalTableV at h
+  obtain ⟨⟨sm, s1⟩, h1, h⟩ := bind_ok h
+  obtain ⟨⟨⟨pt, red⟩, s2⟩, h2, h⟩ := bind_ok h
+  obtain ⟨⟨⟨value, cls'⟩, s3⟩, h3, h⟩ := bind_ok h
+  dsimp only at h
+  split at h
+  · injection h with h
+    injection h with _ h
+    subst h
+    have := adv_trans (adv_trans (recv_adv P h1) (sumcheckV_adv ι P _ _ _ _ _ _ _ h2))
+      (readEvals_adv ι P d pub deferred ti _ _ h3)
+    exact adv_eq this (by unfold evC; omega) (by unfold evM; omega)
   · cases h
 
 /-- `mapM'` of phases with static counts: the counts add. -/
@@ -220,6 +244,34 @@ theorem mapM'_mid {α β : Type} (f : α → ISt F → Except Err (List β × IS
     refine ⟨t1, t2, ox, adv_eq (adv_trans (hf z s s1 a h1) hadv) (by simp) (by simp), hx,
       fun y hy => List.mem_append_right _ (hsub y hy)⟩
 
+/-- Challenges and messages of the eval phase: none without an eval table, else `rho`, `λ` and
+each eval table's. -/
+def evalC (d : CanonicalDescriptor) : Nat :=
+  if evalTables d = [] then 0 else 2 + ((evalTables d).map (evC d)).sum
+
+def evalM (d : CanonicalDescriptor) : Nat :=
+  if evalTables d = [] then 0 else ((evalTables d).map (evM d)).sum
+
+theorem evalPhaseV_adv (d : CanonicalDescriptor) (pub : TableAssignment) (deferred : List (Nat × Nat))
+    {s s' : ISt F} {o : F × List (Claim F)}
+    (h : evalPhaseV ι (interactive P) d pub deferred s = .ok (o, s')) :
+    Adv (evalC d) (evalM d) s s' := by
+  unfold evalPhaseV at h
+  unfold evalC evalM
+  by_cases he : evalTables d = []
+  · simp only [he, ↓reduceIte] at h ⊢
+    cases h
+    exact adv_refl s
+  · simp only [he, ↓reduceIte] at h ⊢
+    obtain ⟨⟨rho, s1⟩, h1, h⟩ := bind_ok h
+    obtain ⟨⟨lam, s2⟩, h2, h⟩ := bind_ok h
+    obtain ⟨⟨es, s3⟩, h3, h⟩ := bind_ok h
+    cases h
+    have := adv_trans (adv_trans (draw_adv P h1).1 (draw_adv P h2).1)
+      (mapM'_adv (evalTableV ι (interactive P) d pub deferred rho (powers lam d.evalChecks.length))
+        (evC d) (evM d) (fun x s s' o h => evalTableV_adv ι P d pub deferred _ _ x h) _ _ _ _ h3)
+    exact adv_eq this (by omega) (by omega)
+
 end Static
 
 /-! ## 2. The run of `verify` -/
@@ -232,9 +284,14 @@ theorem blobs_interactive : ∀ (l : List Nat) (s : ISt F), blobs (interactive P
   | [], _ => rfl
   | _ :: l, s => blobs_interactive l s
 
-/-- The challenges of a whole run: `alpha`, `beta`, the zerochecks, the GKRs. -/
+/-- The challenges of a whole run: `alpha`, `beta`, the zerochecks, the GKRs, the eval phase. -/
 def numChallenges (d : CanonicalDescriptor) : Nat :=
-  2 + ((zcTables d).map (zcC d)).sum + ((gkrTables d).map (gkrC d)).sum
+  2 + ((zcTables d).map (zcC d)).sum + ((gkrTables d).map (gkrC d)).sum + evalC d
+
+/-- Without eval checks the run's challenges are `alpha`, `beta`, the zerochecks and the GKRs. -/
+theorem numChallenges_of_evalChecks_nil (d : CanonicalDescriptor) (h : d.evalChecks = []) :
+    numChallenges d = 2 + ((zcTables d).map (zcC d)).sum + ((gkrTables d).map (gkrC d)).sum := by
+  simp [numChallenges, evalC, evalTables_nil d h]
 
 variable (d : CanonicalDescriptor) (pub C : TableAssignment) (deferred : List (Nat × Nat))
 
@@ -262,6 +319,8 @@ theorem runGood_zc (u : List F) (l1 l2 : List Nat) (ti : Nat) (hz : zcTables d =
   dsimp only at hv
   split at hv
   · obtain ⟨_, h, _⟩ := bind_ok hv; cases h
+  split at hv
+  · obtain ⟨_, h, _⟩ := bind_ok hv; cases h
   obtain ⟨s0, h0, hv⟩ := bind_ok hv
   rw [blobs_interactive] at h0
   cases h0
@@ -270,6 +329,8 @@ theorem runGood_zc (u : List F) (l1 l2 : List Nat) (ti : Nat) (hz : zcTables d =
   dsimp only at hv
   obtain ⟨⟨zcl, s3⟩, h3, hv⟩ := bind_ok hv
   obtain ⟨⟨gk, s4⟩, h4, hv⟩ := bind_ok hv
+  obtain ⟨⟨⟨_, _⟩, _⟩, _, hv⟩ := bind_ok hv
+  obtain ⟨_, _, hv⟩ := bind_ok hv
   obtain ⟨_, _, hv⟩ := bind_ok hv
   obtain ⟨_, _, hv⟩ := bind_ok hv
   cases hv
@@ -290,7 +351,7 @@ theorem runGood_zc (u : List F) (l1 l2 : List Nat) (ti : Nat) (hz : zcTables d =
   rw [esplit]
   simp only [Nat.zero_add, List.nil_append] at hx
   rw [hx]
-  exact decide_eq_true (fun c hc => hcl c (List.mem_append_left _ (hsub c hc)))
+  exact decide_eq_true (fun c hc => hcl c (List.mem_append_left _ (List.mem_append_left _ (hsub c hc))))
 
 end Run
 
