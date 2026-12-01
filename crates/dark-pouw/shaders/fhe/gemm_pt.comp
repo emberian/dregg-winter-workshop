@@ -9,7 +9,7 @@
 //   sum_k w_k c_k = sum_u 2^(8u) D_u - 128 S,   D_u = sum_k w'_k c_u[k],   S = sum_k c_k,
 // and every inner sum over 4 consecutive k is one v_dot4_u32_u8. D_u < 2^32 for up to 66,051 contraction steps
 // (66,051 * 255^2 < 2^32), so the saturating accumulate never saturates; the diagonals are folded into a
-// residue (one Montgomery reduction, hi < 2^15 < p) every 65,536 steps and at the end. Per output and per 4 steps:
+// residue (one Montgomery reduction, hi < 2^17 < p) every 65,536 steps and at the end. Per output and per 4 steps:
 // 7 dot products (the ct x ct GEMM gemm_i8.comp needs 49).
 //
 // mode 0: S128[i] = 128 S mod p, one invocation per point, 256 points per workgroup (grid x only).
@@ -102,6 +102,8 @@ void main() {
             dacc[q][u] = 0u;
         }
     }
+    // Steps accumulated since the last fold: a fold runs before the next chunk could pass KFOLD, whatever KC is.
+    uint since = 0u;
     for (uint k0 = 0u; k0 < K; k0 += KC) {
         // Residues: e -> (point rr fastest, kq), so a wave reads consecutive points of one k.
         for (uint e = lid; e < TR * KQ; e += 256u) {
@@ -144,7 +146,9 @@ void main() {
                 }
             }
         }
-        if ((k0 + KC) % KFOLD == 0u || k0 + KC >= K) {
+        since += KC;
+        if (since + KC > KFOLD || k0 + KC >= K) {
+            since = 0u;
             [[unroll]] for (uint q = 0u; q < NB; q++) {
                 fold(res[q], dacc[q], p, mu);
                 [[unroll]] for (uint u = 0u; u < NBYTE; u++) {

@@ -1138,9 +1138,18 @@ impl Toy {
     /// and divide by `p` (modulus `p^2`); `W`-decode to the values `u = v M`; subtract the lowest digit of `u` and
     /// divide by `p` (modulus `p`, slots `round(u / p) mod p`); reinterpret modulo `p^2` (BGV: the top digit is
     /// the old noise modulo `p`) and lift; `W`-encode and SlotToCoeff.
-    pub fn refresh(&self, ct: &Ct, mult: i64, kit: &RefreshKit, mutation: RefreshMutation) -> Ct {
+    ///
+    /// `input_bound` is the caller's worst-case bound on the centered `|b + a s|` of `ct` at level 0 (the
+    /// decrypted integer `m + t e` modulo `q_0`). ModRaise's noise digit stays inside [`Toy::noise_digit_bound`]
+    /// only while `p |M| input_bound < q_0` (the rounding term `|p (b + a s) M| / q_0` must stay below 1); a call
+    /// that cannot certify that is refused rather than run to a wrong plaintext.
+    pub fn refresh(&self, ct: &Ct, mult: i64, input_bound: u128, kit: &RefreshKit, mutation: RefreshMutation) -> Result<Ct, String> {
         let p = self.p;
         assert_eq!(ct.t, p * p, "the refresh input has plaintext modulus p^2");
+        let need = (p as u128).checked_mul(mult.unsigned_abs() as u128).and_then(|v| v.checked_mul(input_bound));
+        if !matches!(need, Some(v) if v < self.q[0] as u128) {
+            return Err(format!("p |M| input_bound = {p} x {} x {input_bound} does not stay below q_0 = {}", mult.unsigned_abs(), self.q[0]));
+        }
         let mut x = ct.clone();
         self.mod_switch_to(&mut x, 0);
         let x = self.mul_int(&x, mult);
@@ -1167,7 +1176,7 @@ impl Toy {
         let mut y = self.div_p(&self.add(&u, &self.neg(&u0)));
         y.t = p * p;
         let y = self.eval_poly(&y, &kit.lift_poly);
-        self.linear_map(&y, &kit.stc_diags, &kit.gk)
+        Ok(self.linear_map(&y, &kit.stc_diags, &kit.gk))
     }
 
     /// The client refresh the server-side one must reproduce: decrypt, `round(v M / p)` on the C127 values,
@@ -1330,8 +1339,9 @@ mod tests {
 
     #[test]
     fn noise_digit_polynomial_at_the_toy_prime_on_all_digits_and_sampled_upper_digits() {
-        // `Z / p^3` has 2.8e10 elements, too many to sweep; every digit `|a| <= 505` with 64 upper parts each.
-        let (e, bound) = (3u32, 505u64);
+        // `Z / p^3` has 2.8e10 elements, too many to sweep; every digit up to the refresh's own bound, with 64
+        // upper parts each.
+        let (e, bound) = (3u32, refresh_setup().0.noise_digit_bound());
         let m = TOY_P.pow(e);
         let f = digit_retain_poly(TOY_P, e, bound);
         let mut rng = Rng(4);
@@ -1627,6 +1637,26 @@ mod tests {
         }
     }
 
+    /// The test harness holds the key, so it certifies the input bound by decrypting.
+    fn measured_bound(toy: &Toy, ct: &Ct) -> u128 {
+        let mut c = ct.clone();
+        toy.mod_switch_to(&mut c, 0);
+        2f64.powf(toy.decrypt(&c).1).ceil() as u128 + 1
+    }
+
+    /// An input whose `p |M| bound` reaches `q_0` would push ModRaise's noise digit past the noise polynomial's
+    /// range; the refresh must refuse it.
+    #[test]
+    fn refresh_refuses_an_input_bound_that_breaks_mod_raise() {
+        let (toy, kit) = refresh_setup();
+        let mut rng = Rng(56);
+        let ct = encrypt_values(toy, &vec![0i64; toy.len()], 0, &mut rng);
+        let bound = measured_bound(toy, &ct);
+        let m_bad = (toy.q[0] as u128 / (toy.p as u128 * bound) + 1) as i64;
+        assert!(toy.refresh(&ct, m_bad, bound, kit, RefreshMutation::None).is_err());
+        assert!(toy.refresh(&ct, 1, u128::MAX, kit, RefreshMutation::None).is_err(), "an overflowing bound");
+    }
+
     #[test]
     fn refresh_is_bit_exact_against_decrypt_round_reencrypt() {
         let (toy, kit) = refresh_setup();
@@ -1634,7 +1664,7 @@ mod tests {
         for mult in [1i64, 7] {
             let v = refresh_values(&mut rng, toy.len(), mult);
             let ct = encrypt_values(toy, &v, 0, &mut rng);
-            let out = toy.refresh(&ct, mult, kit, RefreshMutation::None);
+            let out = toy.refresh(&ct, mult, measured_bound(toy, &ct), kit, RefreshMutation::None).expect("fits");
             assert!(out.lvl >= 1, "level {} left after the refresh", out.lvl);
             eprintln!("refresh M = {mult}: noise digit bound B = {}, output level {}", toy.noise_digit_bound(), out.lvl);
             let client = toy.client_refresh(&ct, mult, out.lvl, &mut rng);
@@ -1651,7 +1681,7 @@ mod tests {
         let mut v = refresh_values(&mut rng, toy.len(), 1);
         let mut ct = encrypt_values(toy, &v, 0, &mut rng);
         for round in 0..3 {
-            ct = toy.refresh(&ct, 1, kit, RefreshMutation::None);
+            ct = toy.refresh(&ct, 1, measured_bound(toy, &ct), kit, RefreshMutation::None).expect("fits");
             v = rounded(&v, 1);
             assert_eq!(decrypt_values(toy, &ct), v, "round {round}");
             // A plaintext product that brings the values back up: `|y| <= 64` times 3,000 stays below the bound.
@@ -1666,7 +1696,7 @@ mod tests {
         let mut rng = Rng(55);
         let v = refresh_values(&mut rng, toy.len(), 1);
         let ct = encrypt_values(toy, &v, 0, &mut rng);
-        (decrypt_values(toy, &toy.refresh(&ct, 1, kit, mutation)), rounded(&v, 1))
+        (decrypt_values(toy, &toy.refresh(&ct, 1, measured_bound(toy, &ct), kit, mutation).expect("fits")), rounded(&v, 1))
     }
 
     #[test]

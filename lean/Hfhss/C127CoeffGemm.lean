@@ -6,7 +6,14 @@ import Hfhss.RnsBconvBytes
 `crates/dark-pouw/src/c127_coeff_gemm.rs` (`C127CtCt::matmul_plain`) and the GPU kernel
 `shaders/fhe/gemm_pt.comp` compute, for a public integer matrix `W` and `K` ciphertexts `(b_k, a_k)`,
 the pair `(sum_k W_kj b_k, sum_k W_kj a_k)` residue by residue modulo each RNS prime. This file proves
-that the result decrypts to the matrix product, and the arithmetic the kernel rests on.
+that the result decrypts to the matrix product, and the arithmetic facts the kernel rests on.
+
+Scope. `Coords` is an abstract additive, integer-homogeneous coordinate map; no instance is built here for
+`Z[X, W] / (X^n + 1, O_W)` and its basis `omega_w X^x`, so the link from the theorem's coordinates to the
+Rust's (`inv_r`, then the normal-basis coefficients that `TMod` decodes) is by that basis, not by a proof. The
+CRT across the two plaintext primes is not covered. Section 5 states arithmetic facts (identities and numeric
+bounds); it does not model the kernel's fold schedule, its 128-bit carry, the column-sum pass, or its
+indexing and packing. Those, and the Rust indexing, are checked word for word by the device gate.
 
 1. `gemm_relation`: in any commutative ring, if `b_k + a_k s = m_k + t e_k + Q u_k`, then the weighted sums
    satisfy the same relation with `sum W m`, `sum W e` and `sum W u`. This covers

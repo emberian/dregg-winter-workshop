@@ -439,7 +439,7 @@ Tests that would refute it:
 - **Bit-exactness.** For random `x` in all 72 slot positions with `|x M| < p^2 / 2`: decrypting the refreshed
   ciphertext equals `round(x M / p)` computed by the client path (decrypt, round, re-encrypt), and the refreshed
   ciphertext survives a `ct x pt` multiply followed by a second and a third refresh.
-- **Teeth.** Each of these must give a wrong plaintext: one coefficient of `G` off by one; the noise-digit step
+- **Negative tests.** Each of these must give a wrong plaintext: one coefficient of `G` off by one; the noise-digit step
   skipped; the `W`-decode step skipped (truncating normal-basis coefficients instead of slot values); one
   diagonal of CoeffToSlot off by one; the lift skipped (output read modulo `p^2` without cleaning the top digit).
 - **Refusals.** The driver refuses `|x M| >= p^2 / 2` and an output bound above `B_y`.

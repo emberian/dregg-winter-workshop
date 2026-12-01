@@ -185,6 +185,8 @@ pub struct DevRVec {
 pub struct DevWeights {
     pub k: usize,
     pub n_out: usize,
+    /// `max_j sum_k |w_kj|`, the factor [`GpuFhe::matmul_plain`] multiplies the noise bound by.
+    pub max_col_l1: u64,
     k4: usize,
     buf: DVec,
 }
@@ -1180,7 +1182,8 @@ impl GpuFhe<'_> {
             }
         }
         let packed: Vec<u64> = words.chunks(2).map(|c| c[0] as u64 | (c.get(1).copied().unwrap_or(0) as u64) << 32).collect();
-        Ok(DevWeights { k, n_out, k4, buf: self.upload(&packed)? })
+        let max_col_l1 = crate::c127_coeff_gemm::max_col_l1(w, k, n_out);
+        Ok(DevWeights { k, n_out, max_col_l1, k4, buf: self.upload(&packed)? })
     }
 
     pub fn free_weights(&mut self, w: DevWeights) {
@@ -1191,7 +1194,13 @@ impl GpuFhe<'_> {
     /// then the GEMM), the device form of `c127_coeff_gemm::coeff_gemm_residues`.
     pub fn gemm_pt(&mut self, j: usize, src: &DVec, rows: usize, w: &DevWeights, out: &DVec) -> Result<(), String> {
         let pipe = self.p_gemm_pt.ok_or("gemm_pt needs shaderIntegerDotProduct")?;
-        assert!(src.len == w.k * rows && out.len == w.n_out * rows);
+        if src.len != w.k * rows || out.len != w.n_out * rows {
+            return Err(format!("gemm_pt: buffers of {} and {} words for K = {}, n_out = {}, {rows} points", src.len, out.len, w.k, w.n_out));
+        }
+        // The kernel indexes in u32: k rows + i, j rows + i, j k4 + k / 4.
+        if [w.k * rows, w.n_out * rows, w.n_out * w.k4].iter().any(|&v| v >= 1 << 32) {
+            return Err(format!("gemm_pt: K = {}, n_out = {}, {rows} points overflow the kernel's 32-bit indices", w.k, w.n_out));
+        }
         let s = self.alloc(rows)?;
         let pb = self.pb(j);
         let (tr, tc) = self.gemm_pt_tile;
@@ -1209,9 +1218,17 @@ impl GpuFhe<'_> {
     }
 
     /// `C127CtCt::matmul_plain` on the device: output ciphertext `j` is `sum_k W_kj ct_k`, per prime and
-    /// component. The caller certifies the noise bound (the CPU function computes it).
-    pub fn matmul_plain(&mut self, x: &DevRVec, w: &DevWeights) -> Result<DevRVec, String> {
-        assert_eq!(x.k, w.k);
+    /// component. `coeff_bound` is the input's worst-case decrypted coefficient (as in `ChannelOperand`); the call
+    /// is refused when `max_j ||W_j||_1` times it does not stay below `Q / 2`, and returns the output's bound.
+    pub fn matmul_plain(&mut self, x: &DevRVec, w: &DevWeights, coeff_bound: f64) -> Result<(DevRVec, f64), String> {
+        if x.k != w.k {
+            return Err(format!("matmul_plain: {} ciphertexts against K = {}", x.k, w.k));
+        }
+        let out_bound = w.max_col_l1 as f64 * coeff_bound;
+        let lq = (self.ring.q_data() as f64).log2();
+        if !(coeff_bound >= 0.0 && out_bound.log2() < lq - 1.0) {
+            return Err(format!("matmul_plain: output bound 2^{:.1} does not fit Q / 2", out_bound.log2()));
+        }
         let rl = self.ring.rlen();
         let (mut b, mut a) = (Vec::with_capacity(L), Vec::with_capacity(L));
         for j in 0..L {
@@ -1221,7 +1238,7 @@ impl GpuFhe<'_> {
                 dst.push(o);
             }
         }
-        Ok(DevRVec { k: w.n_out, b, a })
+        Ok((DevRVec { k: w.n_out, b, a }, out_bound))
     }
 
     /// `C127CtCt::tensor_plain_rank` on the device: the `c_0, c_1` columns of the stage tensor for a plaintext
@@ -2163,6 +2180,7 @@ pub mod gate {
     /// runs the kernel's fold path at the edge of its u32 bound. Mutation it must detect: one weight off by one.
     pub fn coeff_gemm(g: &mut GpuFhe, fx: &Fixture, rep: &mut Report) -> Result<(), String> {
         if !g.has_int_dot() {
+            eprintln!("coefficient GEMM gate SKIPPED: the device has no packed int8 dot products");
             return Ok(());
         }
         let before = g.prof.0.get("gemm_pt").map_or(0, |e| e.1);
@@ -2191,16 +2209,17 @@ pub mod gate {
         let cpu = fhe.matmul_plain(&xo, &w, n_out).map_err(|e| format!("gate operand: {e}"))?;
         let dx = g.upload_rvec(&xo.ct)?;
         let dw = g.upload_weights(&w, k, n_out)?;
-        let y = g.matmul_plain(&dx, &dw)?;
+        let (y, yb) = g.matmul_plain(&dx, &dw, xo.coeff_bound)?;
+        rep.checks.push(Check { name: "matmul_plain bound equals the CPU's".into(), len: 1, mismatches: (yb != cpu.coeff_bound) as usize });
         check_rvec(g, rep, "matmul_plain (gemm_pt)", &y, &cpu.ct)?;
         g.free_rvec(y);
-        let y = g.batched(|g| g.matmul_plain(&dx, &dw))?;
+        let (y, _) = g.batched(|g| g.matmul_plain(&dx, &dw, xo.coeff_bound))?;
         check_rvec(g, rep, "matmul_plain (gemm_pt), one batch", &y, &cpu.ct)?;
         g.free_rvec(y);
         let mut wbad = w.clone();
         wbad[5 * n_out + 3] = if wbad[5 * n_out + 3] == 127 { 126 } else { wbad[5 * n_out + 3] + 1 };
         let dwb = g.upload_weights(&wbad, k, n_out)?;
-        let y = g.matmul_plain(&dx, &dwb)?;
+        let (y, _) = g.matmul_plain(&dx, &dwb, xo.coeff_bound)?;
         let mut mism = 0;
         for j in 0..L {
             mism += diff(&g.download(&y.b[j])?, &cpu.ct.b[j]) + diff(&g.download(&y.a[j])?, &cpu.ct.a[j]);
@@ -2210,8 +2229,8 @@ pub mod gate {
         g.free_rvec(dx);
         g.free_weights(dw);
         g.free_weights(dwb);
-        // The fold path: every word p - 1 (bytes 0, 3, 4 and 5 are 255) against w = 127 (offset byte 255) makes
-        // diagonal 0 grow by 255^2 per step. K = 131,172 crosses two folds (every 65,536 steps); without them the
+        // The fold path: every word p - 1 (0x3FFFFFFFD84000: bytes 3, 4 and 5 are 255) against w = 127 (offset
+        // byte 255) makes diagonals 3, 4 and 5 grow by 255^2 per step. K = 131,172 crosses two folds (every 65,536 steps); without them the
         // diagonal would pass 66,051 steps, the most a u32 holds, and saturate. Column 1 is w = -128 (byte 0).
         let (rows, kbig) = (64usize, 131_172usize);
         let pr = &ring.pr[0];
@@ -2720,7 +2739,7 @@ pub mod bench {
         let dx = g.upload_rvec(&xo.ct)?;
         let dw = g.upload_weights(&w, k, n_out)?;
         let (d_coef, kern_c) = best_gpu(g, reps, |g| {
-            let y = g.batched(|g| g.matmul_plain(&dx, &dw))?;
+            let (y, _) = g.batched(|g| g.matmul_plain(&dx, &dw, xo.coeff_bound))?;
             g.free_rvec(y);
             Ok(())
         })?;
