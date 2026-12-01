@@ -515,8 +515,13 @@ impl Party {
             self.dealer_deviations(&mut el, &av, &bv, fb, kb);
             // `tamper_onehot` is the driver's built-in malicious-dealer test (`--mode a` runs it on four tokens): the
             // first key of this custodian's first dealt spline call has support on two points.
-            let live_two = (self.tamper.as_deref() == Some("rs_two_point") && !self.tamper_fired) || self.tamper_onehot;
-            if live_two && !self.tamper_onehot {
+            // On one-slot keys a blend of two slots of a leaf does not exist; `rs_blend` (the driver's two-plane
+            // malicious-dealer test) is then the two-point key, its one-slot counterpart.
+            let blend_as_two = lbits == 0 && self.tamper.as_deref() == Some("rs_blend") && !self.tamper_fired;
+            let live_two = (self.tamper.as_deref() == Some("rs_two_point") && !self.tamper_fired) || blend_as_two || self.tamper_onehot;
+            if blend_as_two {
+                self.fire("rs_blend");
+            } else if live_two && !self.tamper_onehot {
                 self.fire("rs_two_point");
             }
             self.tamper_onehot = false;
