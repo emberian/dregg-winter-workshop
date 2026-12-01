@@ -77,7 +77,7 @@
 use std::sync::OnceLock;
 
 use dsig_binfield::pcs::{self, BinCommitment, BinPcsError, BinPcsParams, BinPcsProof};
-use dsig_binfield::poly::{eq_table, fold, mle_eval};
+use dsig_binfield::poly::{eq_table, mle_eval};
 use dsig_binfield::{BinExt, BinTranscript, GF2_64};
 use dsig_field::fp::P;
 use dsig_field::rng::XofRng;
@@ -86,6 +86,7 @@ use dsig_field::{Ext5, Fp, par};
 
 use crate::bitz_gkr::{self, GrandProductProof};
 
+mod sparse_gkr;
 pub mod zk;
 pub mod zk_leaf;
 
@@ -449,6 +450,7 @@ impl Public {
     }
 
     /// `g^(M[c][k] * 2^t)` for `t < kb` at `((c * l2 + j) * 5 + k) * kb + t`.
+    #[cfg(test)]
     fn correction_bases(&self, params: &BitzParams) -> Vec<BinExt> {
         let kb = params.kb;
         let rows = self.m_int.len();
@@ -468,7 +470,7 @@ impl Public {
 
 /// Run `f(first_row, rows)` over contiguous whole rows (`width` entries each) of `data` in
 /// parallel; at least `min_rows` rows per worker.
-fn for_each_rows_mut<T: Send>(data: &mut [T], width: usize, min_rows: usize, f: impl Fn(usize, &mut [T]) + Sync) {
+pub(super) fn for_each_rows_mut<T: Send>(data: &mut [T], width: usize, min_rows: usize, f: impl Fn(usize, &mut [T]) + Sync) {
     let rows = data.len() / width;
     let workers = par::threads().min(rows.div_ceil(min_rows.max(1))).max(1);
     if workers == 1 {
@@ -529,7 +531,8 @@ fn correction_outputs(correction: &[U256; COORDS]) -> Vec<BinExt> {
     (0..1 << K_VARS).map(|c| if c < COORDS { g_pow(&correction[c]) } else { BinExt::ONE }).collect()
 }
 
-/// Degree-2 round message `(c0, c2)` of `sum_x w(x) v(x)` (`c1` implied by the claim).
+/// Degree-2 round message `(c0, c2)` of `sum_x w(x) v(x)` (`c1` implied by the claim), folding
+/// in-place to minimize peak memory.
 fn prove_sumcheck(mut w: Vec<BinExt>, mut v: Vec<BinExt>, label: &[u8], t: &mut BinTranscript) -> (Vec<[BinExt; 2]>, Vec<BinExt>, BinExt) {
     let n = w.len().trailing_zeros() as usize;
     let mut rounds = Vec::with_capacity(n);
@@ -540,10 +543,58 @@ fn prove_sumcheck(mut w: Vec<BinExt>, mut v: Vec<BinExt>, label: &[u8], t: &mut 
         let r = t.challenge_ext();
         rounds.push(msg);
         point.push(r);
-        w = fold(&w, r);
-        v = fold(&v, r);
+        bitz_gkr::fold_in_place(&mut w, r);
+        bitz_gkr::fold_in_place(&mut v, r);
     }
     (rounds, point, v[0])
+}
+
+/// [`prove_sumcheck`] when `v` is a packed bit array (`2^n` bits), avoiding materializing a
+/// `2^n`-element `Vec<BinExt>` for Round 0.
+fn prove_sumcheck_bits(mut w: Vec<BinExt>, bits: &[u64], label: &[u8], t: &mut BinTranscript) -> (Vec<[BinExt; 2]>, Vec<BinExt>, BinExt) {
+    let n = w.len().trailing_zeros() as usize;
+    debug_assert_eq!(bits.len() * 64, 1 << n);
+    let half = w.len() / 2;
+    let (c0, c2) = par::fold_range(
+        half,
+        1 << 12,
+        || (BinExt::ZERO, BinExt::ZERO),
+        |(mut a0, mut a2), j| {
+            let b0 = word_bit(bits, 2 * j);
+            let b1 = word_bit(bits, 2 * j + 1);
+            if b0 {
+                a0 ^= w[2 * j];
+            }
+            if b0 ^ b1 {
+                a2 ^= w[2 * j] ^ w[2 * j + 1];
+            }
+            (a0, a2)
+        },
+        |(x0, x2), (y0, y2)| (x0 ^ y0, x2 ^ y2),
+    );
+    let msg0 = [c0, c2];
+    t.absorb_ext(label, &msg0);
+    let r0 = t.challenge_ext();
+    let one_plus_r0 = BinExt::ONE ^ r0;
+    let v_next = par::map_range(half, 1 << 12, |j| {
+        let b0 = word_bit(bits, 2 * j);
+        let b1 = word_bit(bits, 2 * j + 1);
+        match (b0, b1) {
+            (false, false) => BinExt::ZERO,
+            (true, false) => one_plus_r0,
+            (false, true) => r0,
+            (true, true) => BinExt::ONE,
+        }
+    });
+    bitz_gkr::fold_in_place(&mut w, r0);
+    let (mut rest_rounds, mut rest_point, eval) = prove_sumcheck(w, v_next, label, t);
+    let mut rounds = Vec::with_capacity(n);
+    rounds.push(msg0);
+    rounds.append(&mut rest_rounds);
+    let mut point = Vec::with_capacity(n);
+    point.push(r0);
+    point.append(&mut rest_point);
+    (rounds, point, eval)
 }
 
 fn verify_sumcheck(mut claim: BinExt, rounds: &[[BinExt; 2]], vars: usize, label: &[u8], t: &mut BinTranscript) -> Option<(Vec<BinExt>, BinExt)> {
@@ -608,25 +659,44 @@ fn split_corr_point<'a>(params: &BitzParams, rho: &'a [BinExt]) -> CorrPoint<'a>
     CorrPoint { t, k, j, c }
 }
 
-/// Dense mask-table weight `wB(t, k, j) = eq(rho, (t, k, j)) sum_{c < 5} eq(rho_c, c) (base_c(t, k, j) - 1)`.
-fn correction_weight(params: &BitzParams, bases: &[BinExt], sigma_gp: &[BinExt], cp: &CorrPoint) -> Vec<BinExt> {
+/// Dense mask-table weight `wB(t, k, j) = eq(rho, (t, k, j)) sum_{c < 5} eq(rho_c, c) (base_c(t, k, j) - 1)`,
+/// computed directly from `g_m = g^(M[c, j, k])` (`250 KiB`) without materializing the `38 MiB` `bases` table.
+fn correction_weight_from_roots(params: &BitzParams, g_m: &[BinExt], sigma_gp: &[BinExt], cp: &CorrPoint) -> Vec<BinExt> {
     let (eq_t, eq_k, eq_j, eq_c) = (eq_table(cp.t), eq_table(cp.k), eq_table(cp.j), eq_table(cp.c));
     let (l2, kb) = (params.l2(), params.kb);
-    par::map_range(1 << params.mask_vars(), 1024, |x| {
-        let (t, k, j) = (x & 0xFF, (x >> T_VARS) & 7, x >> (T_VARS + K_VARS));
-        let mut s = BinExt::ZERO;
-        for (c, &ec) in eq_c.iter().enumerate().take(COORDS) {
-            let base = if k < COORDS {
-                (t < kb).then(|| bases[((c * l2 + j) * COORDS + k) * kb + t])
+    let mut out = vec![BinExt::ZERO; 1 << params.mask_vars()];
+    for_each_rows_mut(&mut out, 1 << T_VARS, 8, |first_blk, part| {
+        for (db, block) in part.chunks_exact_mut(1 << T_VARS).enumerate() {
+            let blk = first_blk + db;
+            let (k, j) = (blk & 7, blk >> K_VARS);
+            let w_kj = eq_k[k] * eq_j[j];
+            if k < COORDS {
+                let mut ys: [BinExt; COORDS] = core::array::from_fn(|c| g_m[(c * l2 + j) * COORDS + k]);
+                for t in 0..kb {
+                    let mut s = BinExt::ZERO;
+                    for c in 0..COORDS {
+                        s ^= eq_c[c] * (ys[c] ^ BinExt::ONE);
+                        ys[c] = ys[c].square();
+                    }
+                    block[t] = eq_t[t] * w_kj * s;
+                }
             } else {
-                (params.eps_slot(c) == (k, j) && t < params.ke).then(|| sigma_gp[t])
-            };
-            if let Some(b) = base {
-                s ^= ec * (b ^ BinExt::ONE);
+                let mut ec_sum = BinExt::ZERO;
+                for (c, &ec) in eq_c.iter().enumerate().take(COORDS) {
+                    if params.eps_slot(c) == (k, j) {
+                        ec_sum ^= ec;
+                    }
+                }
+                if ec_sum != BinExt::ZERO {
+                    let scale = w_kj * ec_sum;
+                    for t in 0..params.ke {
+                        block[t] = eq_t[t] * scale * (sigma_gp[t] ^ BinExt::ONE);
+                    }
+                }
             }
         }
-        eq_t[t] * eq_k[k] * eq_j[j] * s
-    })
+    });
+    out
 }
 
 /// `wB~(r)` from the public data in `O(25 l2 kb)`.
@@ -824,6 +894,7 @@ pub fn prove(
 
 /// Hat-product leaves `(i, c, k, j)`, `i` low: `g^U1[i][k]` where the data bit `(i, j)` is set
 /// (`c = 0`), `g^(2^i)` where the mask bit `(i, k, j)` is set (`c = 1`, `i < kb`), else 1.
+#[cfg(test)]
 fn hat_leaves(params: &BitzParams, public: &Public, words: &[u64], mwords: &[u64]) -> Vec<BinExt> {
     let (l1, kb) = (params.l1(), params.kb);
     let vars = params.l1_vars + 1 + K_VARS + params.l2_vars;
@@ -845,6 +916,7 @@ fn hat_leaves(params: &BitzParams, public: &Public, words: &[u64], mwords: &[u64
 
 /// Correction-product leaves `(t, k, j, c)`, `t` low: the base of `(c, t, k, j)` where the mask
 /// bit `(t, k, j)` is set, else 1.
+#[cfg(test)]
 fn correction_leaves(params: &BitzParams, bases: &[BinExt], sigma_gp: &[BinExt], mwords: &[u64]) -> Vec<BinExt> {
     let (l2, kb, mvars) = (params.l2(), params.kb, params.mask_vars());
     par::map_range(1 << (mvars + K_VARS), 1 << 12, |x| {
@@ -880,21 +952,15 @@ fn prove_round(
     t.absorb_digest(b"bitz/mask-root", &mask_commitment.root);
     absorb_integers(t, &round.hat, &round.correction);
 
-    // Hat products: leaves (i, c, k, j), i low.
-    let hat_prod_vars = params.l1_vars + 1;
-    let hat_batch_vars = K_VARS + params.l2_vars;
-    let leaves = hat_leaves(params, public, words, &mwords);
-    // The asserted products are recomputed from the published integers, as the verifier does.
+    // Hat products (sparse streaming GKR: never materializes the `2^(l1 + 4 + l2)` leaf table).
     let claimed = hat_outputs(params, &round.hat);
-    let (_, hat_gkr, (rho_a, _)) = bitz_gkr::prove(leaves, Some(claimed), hat_batch_vars, hat_prod_vars, b"bitz/hat-gkr", t);
+    let (_, hat_gkr, (rho_a, _)) = sparse_gkr::prove_hat_gkr_plain(params, public, words, &mwords, claimed, t);
 
-    // Correction products: leaves (t, k, j, c), t low.
-    let bases = public.correction_bases(params);
+    // Correction products (sparse streaming GKR: never materializes `bases` or `correction_leaves`).
+    let g_m = sparse_gkr::corr_base_roots(public);
     let sigma_gp = sigma_powers(g_pow_u64(P), 1 << T_VARS);
-    let mvars = params.mask_vars();
-    let cleaves = correction_leaves(params, &bases, &sigma_gp, &mwords);
     let claimed = correction_outputs(&round.correction);
-    let (_, correction_gkr, (rho_b, _)) = bitz_gkr::prove(cleaves, Some(claimed), K_VARS, mvars, b"bitz/correction-gkr", t);
+    let (_, correction_gkr, (rho_b, _)) = sparse_gkr::prove_corr_gkr_plain(params, &g_m, &sigma_gp, &mwords, claimed, t);
 
     // Split the hat leaf claim into its data and blind halves.
     let hp = split_hat_point(params, &rho_a);
@@ -912,9 +978,27 @@ fn prove_round(
     }
     let data_half = h.iter().zip(&b_rho).fold(BinExt::ONE, |a, (&x, &y)| a ^ (x * y));
     let (fa, fb, fc) = blind_factors(params, public, &hp);
-    let mask_bits: Vec<BinExt> = (0..1 << mvars).map(|m| BinExt::from_bit(word_bit(&mwords, m))).collect();
-    let blind_w: Vec<BinExt> = (0..1 << mvars).map(|m| fa[m & 0xFF] * fb[(m >> T_VARS) & 7] * fc[m >> (T_VARS + K_VARS)]).collect();
-    let blind_half = blind_w.iter().zip(&mask_bits).fold(BinExt::ONE, |a, (&x, &y)| a ^ (x * y));
+    let blind_half = par::fold_range(
+        params.l2(),
+        4,
+        || BinExt::ZERO,
+        |mut acc, j| {
+            let cj = fc[j];
+            for (k, &bk) in fb.iter().enumerate().take(COORDS) {
+                let bkcj = bk * cj;
+                let base = (k << T_VARS) + (j << (T_VARS + K_VARS));
+                let mut sum_t = BinExt::ZERO;
+                for (tt, &at) in fa.iter().enumerate().take(params.kb) {
+                    if word_bit(&mwords, base + tt) {
+                        sum_t ^= at;
+                    }
+                }
+                acc ^= bkcj * sum_t;
+            }
+            acc
+        },
+        |a, b| a ^ b,
+    ) ^ BinExt::ONE;
     let split = [data_half, blind_half];
     t.absorb_ext(b"bitz/split", &split);
 
@@ -922,12 +1006,21 @@ fn prove_round(
     let (data_rounds, r_i, bits_eval) = prove_sumcheck(h, b_rho, b"bitz/data-round", t);
     t.absorb_ext(b"bitz/bits-eval", &[bits_eval]);
 
-    // Blind half and correction leaves -> one claim on the mask table.
+    // Blind half and correction leaves -> one claim on the mask table (fused weight + bit-packed Round 0).
     let alpha = t.challenge_ext();
     let cp = split_corr_point(params, &rho_b);
-    let wb = correction_weight(params, &bases, &sigma_gp, &cp);
-    let weight: Vec<BinExt> = blind_w.iter().zip(&wb).map(|(&x, &y)| (alpha * x) ^ y).collect();
-    let (mask_rounds, r_m, mask_eval) = prove_sumcheck(weight, mask_bits, b"bitz/mask-round", t);
+    let mut weight = correction_weight_from_roots(params, &g_m, &sigma_gp, &cp);
+    for (j, &cj) in fc.iter().enumerate() {
+        let acj = alpha * cj;
+        for (k, &bk) in fb.iter().enumerate().take(COORDS) {
+            let scale = acj * bk;
+            let base = (k << T_VARS) + (j << (T_VARS + K_VARS));
+            for (tt, &at) in fa.iter().enumerate().take(params.kb) {
+                weight[base + tt] ^= scale * at;
+            }
+        }
+    }
+    let (mask_rounds, r_m, mask_eval) = prove_sumcheck_bits(weight, &mwords, b"bitz/mask-round", t);
     t.absorb_ext(b"bitz/mask-eval", &[mask_eval]);
     let mask_opening = pcs::open(&params.mask_pcs, &mask_state, &[(r_m, mask_eval)], t)?;
 
@@ -1286,5 +1379,150 @@ mod tests {
         let mu1 = column_sums(&params, &public, &w1);
         assert!(mu0.iter().all(|&m| m == 0));
         assert!(mu1.iter().any(|&m| m != 0));
+    }
+
+    /// Sparse streaming GKR provers (`hat` and `correction`, plain and ZK) match the dense
+    /// reference byte-for-byte across multiple memory caps (exercising `t = 0, 1, 2, >= 3`,
+    /// streaming rounds, and compact small-layer caches).
+    #[test]
+    fn sparse_gkr_matches_dense_bit_for_bit() {
+        use crate::bitz_gkr::ZkGkrMasks;
+        for log_n in [13usize, 14] {
+            let params = BitzParams::new(log_n).unwrap();
+            let words = random_words(log_n, log_n as u8);
+            let r_p = point(log_n, (log_n + 3) as u8);
+            let public = Public::new(&params, &r_p);
+            let mut rng = XofRng::from_seed([log_n as u8 + 11; 32]);
+            let round = masked_round(&params, &words, &r_p, &mut rng);
+            let mwords = mask_words(&params, &round.masks, &round.eps);
+
+            // Plain + ZK hat GKR.
+            let hat_bv = K_VARS + params.l2_vars;
+            let hat_pv = params.l1_vars + 1;
+            let hat_out = hat_outputs(&params, &round.hat);
+            let dense_hat_leaves = hat_leaves(&params, &public, &words, &mwords);
+            let (d_out, d_proof, d_claim) = bitz_gkr::prove(
+                dense_hat_leaves.clone(),
+                Some(hat_out.clone()),
+                hat_bv,
+                hat_pv,
+                b"bitz/hat-gkr",
+                &mut BinTranscript::new(b"eq-hat"),
+            );
+            let mut m_rng = XofRng::from_seed([55; 32]);
+            let hat_masks = ZkGkrMasks::random(hat_bv, hat_pv, || BinExt([(); 5].map(|_| GF2_64(m_rng.next_u64()))));
+            let (dz_out, dz_proof, dz_claim) = bitz_gkr::prove_zk(
+                dense_hat_leaves,
+                Some(hat_out.clone()),
+                hat_bv,
+                hat_pv,
+                &hat_masks,
+                b"bitz/hat-gkr",
+                &mut BinTranscript::new(b"eq-hat-zk"),
+            );
+
+            // Force tiny caps so `m_small` ranges from 2 up to `hat_pv`, exercising all streaming paths.
+            for cap in [80usize, 320, 2048, sparse_gkr::DEFAULT_SMALL_ELEMS] {
+                let (s_out, s_proof, s_claim) = sparse_gkr::prove_hat_gkr_plain_with_cap(
+                    &params,
+                    &public,
+                    &words,
+                    &mwords,
+                    hat_out.clone(),
+                    cap,
+                    &mut BinTranscript::new(b"eq-hat"),
+                );
+                assert_eq!((s_out, s_proof, s_claim), (d_out.clone(), d_proof.clone(), d_claim.clone()), "plain hat log_n={log_n} cap={cap}");
+
+                let (sz_out, sz_proof, sz_claim) = sparse_gkr::prove_hat_gkr_zk_with_cap(
+                    &params,
+                    &public,
+                    &words,
+                    &mwords,
+                    hat_out.clone(),
+                    &hat_masks,
+                    cap,
+                    &mut BinTranscript::new(b"eq-hat-zk"),
+                );
+                assert_eq!((sz_out, sz_proof, sz_claim), (dz_out.clone(), dz_proof.clone(), dz_claim.clone()), "zk hat log_n={log_n} cap={cap}");
+            }
+
+            // Plain + ZK correction GKR.
+            let mvars = params.mask_vars();
+            let bases = public.correction_bases(&params);
+            let g_m = sparse_gkr::corr_base_roots(&public);
+            let sigma_gp = sigma_powers(g_pow_u64(P), 1 << T_VARS);
+            let corr_out = correction_outputs(&round.correction);
+            let dense_corr_leaves = correction_leaves(&params, &bases, &sigma_gp, &mwords);
+            let (dc_out, dc_proof, dc_claim) = bitz_gkr::prove(
+                dense_corr_leaves.clone(),
+                Some(corr_out.clone()),
+                K_VARS,
+                mvars,
+                b"bitz/correction-gkr",
+                &mut BinTranscript::new(b"eq-corr"),
+            );
+            let corr_masks = ZkGkrMasks::random(K_VARS, mvars, || BinExt([(); 5].map(|_| GF2_64(m_rng.next_u64()))));
+            let (dcz_out, dcz_proof, dcz_claim) = bitz_gkr::prove_zk(
+                dense_corr_leaves,
+                Some(corr_out.clone()),
+                K_VARS,
+                mvars,
+                &corr_masks,
+                b"bitz/correction-gkr",
+                &mut BinTranscript::new(b"eq-corr-zk"),
+            );
+
+            for cap in [128usize, 4096, 65536, sparse_gkr::DEFAULT_SMALL_ELEMS] {
+                let (sc_out, sc_proof, sc_claim) = sparse_gkr::prove_corr_gkr_plain_with_cap(
+                    &params,
+                    &g_m,
+                    &sigma_gp,
+                    &mwords,
+                    corr_out.clone(),
+                    cap,
+                    &mut BinTranscript::new(b"eq-corr"),
+                );
+                assert_eq!((sc_out, sc_proof, sc_claim), (dc_out.clone(), dc_proof.clone(), dc_claim.clone()), "plain corr log_n={log_n} cap={cap}");
+
+                let (scz_out, scz_proof, scz_claim) = sparse_gkr::prove_corr_gkr_zk_with_cap(
+                    &params,
+                    &g_m,
+                    &sigma_gp,
+                    &mwords,
+                    corr_out.clone(),
+                    &corr_masks,
+                    cap,
+                    &mut BinTranscript::new(b"eq-corr-zk"),
+                );
+                assert_eq!((scz_out, scz_proof, scz_claim), (dcz_out.clone(), dcz_proof.clone(), dcz_claim.clone()), "zk corr log_n={log_n} cap={cap}");
+            }
+        }
+    }
+
+    /// Measure `BitzBridge` prove/verify speed and peak RSS at `log_n = 23` (1 MiB of bits).
+    /// Run with `cargo test --release -p dsig-ring-switch --lib bitz_bridge::tests::bitz_bridge_log23_rss -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "large log_n = 23 RSS benchmark"]
+    fn bitz_bridge_log23_rss() {
+        let log_n = 23;
+        let params = BitzParams::new(log_n).unwrap();
+        let words = random_words(log_n, 42);
+        let r_p = point(log_n, 43);
+        let mut rng = XofRng::from_seed([44; 32]);
+        let mut tp = BinTranscript::new(b"rss-bench");
+        let t0 = std::time::Instant::now();
+        let (v_p, proof, claim) = prove(&params, &words, &r_p, &mut rng, &mut tp).unwrap();
+        let prove_time = t0.elapsed();
+        let t1 = std::time::Instant::now();
+        let mut tv = BinTranscript::new(b"rss-bench");
+        let vclaim = verify(&params, &r_p, v_p, &proof, &mut tv).unwrap();
+        let verify_time = t1.elapsed();
+        assert_eq!(vclaim, claim);
+        assert_eq!(v_p, ext5_eval(&params, &words, &r_p));
+        println!(
+            "BitzBridge log_n=23: proof={} B, prove={prove_time:?}, verify={verify_time:?}",
+            proof_bytes(&proof)
+        );
     }
 }

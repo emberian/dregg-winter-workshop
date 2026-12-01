@@ -32,9 +32,9 @@
 //! the same bits, which is not wired up here.
 
 use dsig_binfield::BinTranscript;
-use dsig_field::poly::{eq_table, mle_eval_base};
+use dsig_field::poly::eq_table;
 use dsig_field::rng::XofRng;
-use dsig_field::{Ext5, Fp};
+use dsig_field::{Ext5, Fp, par};
 use dsig_piop::ir::ColumnKind;
 use dsig_piop::{EvalClaim, Oracle, PiopDescriptor, Proof, PublicInputs, VerifyError, Witness, WitnessError};
 use dsig_ring_switch::bitz_bridge::{self, BitzError, BitzProof};
@@ -365,13 +365,30 @@ impl CoProver for PiopProver<'_, '_> {
         for g in groups(&claims.evals) {
             let tm = self.map.table(g.table).ok_or(PiopSpineError::Shape)?;
             let seg = self.map.seg(table.layout, tm)?;
-            let mut bit_evals = Vec::new();
-            for c in tm.columns.iter().filter(|c| implied(c, &g).is_none()) {
-                let values = self.witness.get(&tm.name, &c.name).ok_or(PiopSpineError::Shape)?;
-                for b in 0..c.width {
-                    let bits: Vec<Fp> = values.iter().map(|v| Fp::new((v.value() >> b) & 1)).collect();
-                    bit_evals.push(mle_eval_base(&bits, &g.point));
+            let eq_pt = eq_table(&g.point);
+            let cols: Vec<(&[Fp], usize)> = tm
+                .columns
+                .iter()
+                .filter(|c| implied(c, &g).is_none())
+                .map(|c| self.witness.get(&tm.name, &c.name).ok_or(PiopSpineError::Shape).map(|v| (v, c.width)))
+                .collect::<Result<_, _>>()?;
+            let per_col: Vec<([Ext5; MAX_WIDTH], usize)> = par::map_range(cols.len(), 1, |idx| {
+                let (values, width) = cols[idx];
+                let mut acc = [Ext5::ZERO; MAX_WIDTH];
+                for (v, &e) in values.iter().zip(&eq_pt) {
+                    let mut bits = v.value();
+                    while bits != 0 {
+                        let b = bits.trailing_zeros() as usize;
+                        acc[b] += e;
+                        bits &= bits - 1;
+                    }
                 }
+                (acc, width)
+            });
+            let total_bits: usize = cols.iter().map(|(_, w)| *w).sum();
+            let mut bit_evals = Vec::with_capacity(total_bits);
+            for (acc, width) in per_col {
+                bit_evals.extend_from_slice(&acc[..width]);
             }
             t.inner_mut().absorb_ext(LABEL_BITS, &bit_evals);
             let r_c = t.inner_mut().challenge_exts(tm.col_vars);
