@@ -46,32 +46,32 @@ fn shared_pull_accepts_the_honest_witness() {
 #[test]
 fn shared_pull_rejects_source_value_absent_from_target() {
     let d = load(SHARED_CBOR, SHARED_PIN);
-    assert_rejected_by(run(&witness(&d, &[1, 8, 7, 9], &A_S, &B_Y, &M)), &["range_3"]);
+    assert_rejected_by(&witness(&d, &[1, 8, 7, 9], &A_S, &B_Y, &M), &["range_3"]);
 }
 
 #[test]
 fn shared_pull_rejects_term_from_second_table_out_of_range() {
     let d = load(SHARED_CBOR, SHARED_PIN);
-    assert_rejected_by(run(&witness(&d, &A_X, &A_S, &[8, 5, 3, 7], &M)), &["range_3"]);
+    assert_rejected_by(&witness(&d, &A_X, &A_S, &[8, 5, 3, 7], &M), &["range_3"]);
 }
 
 #[test]
 fn shared_pull_rejects_multiplicity_off_by_one() {
     let d = load(SHARED_CBOR, SHARED_PIN);
-    assert_rejected_by(run(&witness(&d, &A_X, &A_S, &B_Y, &[1, 1, 0, 1, 0, 1, 0, 2])), &["range_3"]);
-    assert_rejected_by(run(&witness(&d, &A_X, &A_S, &B_Y, &[1, 1, 0, 2, 0, 2, 0, 2])), &["range_3"]);
+    assert_rejected_by(&witness(&d, &A_X, &A_S, &B_Y, &[1, 1, 0, 1, 0, 1, 0, 2]), &["range_3"]);
+    assert_rejected_by(&witness(&d, &A_X, &A_S, &B_Y, &[1, 1, 0, 2, 0, 2, 0, 2]), &["range_3"]);
 }
 
 #[test]
 fn shared_pull_rejects_multiplicities_that_count_one_table_only() {
     let d = load(SHARED_CBOR, SHARED_PIN);
-    assert_rejected_by(run(&witness(&d, &A_X, &A_S, &B_Y, &[0, 1, 0, 0, 0, 1, 0, 1])), &["range_3"]);
+    assert_rejected_by(&witness(&d, &A_X, &A_S, &B_Y, &[0, 1, 0, 0, 0, 1, 0, 1]), &["range_3"]);
 }
 
 #[test]
 fn shared_pull_rejects_selecting_the_out_of_range_row() {
     let d = load(SHARED_CBOR, SHARED_PIN);
-    assert_rejected_by(run(&witness(&d, &A_X, &[1, 1, 1, 1], &B_Y, &M)), &["range_3"]);
+    assert_rejected_by(&witness(&d, &A_X, &[1, 1, 1, 1], &B_Y, &M), &["range_3"]);
 }
 
 #[test]

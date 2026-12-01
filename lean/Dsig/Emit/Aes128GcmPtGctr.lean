@@ -219,7 +219,8 @@ theorem aes128GcmPtDescriptor_sound_key (m n : Nat) (hm1 : 1 ≤ m) (hm : m ≤ 
   exact disclosed_byte hsat hn hiv hciv hivb hct hctb hdl hcx hd hv (hdb b v hv)
 
 /-- **Soundness as decryption.** Under the same hypotheses the committed key opens
-`(iv, aad, ct, tag)` under SP 800-38D §7.2 to the committed plaintext. -/
+`(iv, aad, ct, tag)` under SP 800-38D §7.2 to the committed plaintext, whose disclosed bytes are
+the public ones, at positions of the ciphertext. -/
 theorem aes128GcmPtDescriptor_sound_open_key (m n : Nat) (hm1 : 1 ≤ m) (hm : m ≤ 2 ^ 20) (hn : n ≤ 2 ^ 20)
     (pub w : TableAssignment) (iv aad ct tag : List Nat) (disc : List (Option Nat))
     (hlen : (ghashInput aad ct).length = 16 * m) (hct : ct.length ≤ 16 * n) (hdl : disc.length ≤ 16 * n)
@@ -228,10 +229,11 @@ theorem aes128GcmPtDescriptor_sound_open_key (m n : Nat) (hm1 : 1 ≤ m) (hm : m
     (hiv : IvEncoded pub iv) (hxb : XbEncoded m pub (ghashInput aad ct)) (htg : TagEncoded pub tag)
     (hciv : CtrIvEncoded n pub iv) (hcx : CtEncoded n pub ct) (hd : DiscEncoded n pub disc)
     (hsat : Sat (aes128GcmPtDescriptor m n) pub w) :
-    aes128GcmOpen (keyOf m pub w) iv aad ct tag = some (ptOf m n pub w ct.length) := by
-  obtain ⟨ht, hp, -⟩ := aes128GcmPtDescriptor_sound_key m n hm1 hm hn pub w iv aad ct tag disc hlen hct hdl
-    hivb hctb htag htagb hdb hiv hxb htg hciv hcx hd hsat
-  simp [aes128GcmOpen, ht, hp]
+    aes128GcmOpen (keyOf m pub w) iv aad ct tag = some (ptOf m n pub w ct.length) ∧
+      ∀ b v, disc.getD b none = some v → b < ct.length ∧ (ptOf m n pub w ct.length).getD b 0 = v := by
+  obtain ⟨ht, hp, hdisc⟩ := aes128GcmPtDescriptor_sound_key m n hm1 hm hn pub w iv aad ct tag disc hlen hct
+    hdl hivb hctb htag htagb hdb hiv hxb htg hciv hcx hd hsat
+  exact ⟨by simp [aes128GcmOpen, ht, hp], hdisc⟩
 
 /-- The existential form: some key opens `(iv, aad, ct, tag)` to a plaintext whose disclosed bytes
 are the public ones, all inside the ciphertext. -/
@@ -246,10 +248,8 @@ theorem aes128GcmPtDescriptor_sound (m n : Nat) (hm1 : 1 ≤ m) (hm : m ≤ 2 ^ 
     ∃ key pt : List Nat, key.length = 16 ∧ (∀ b ∈ key, b < 256) ∧
       aes128GcmOpen key iv aad ct tag = some pt ∧
       ∀ b v, disc.getD b none = some v → b < ct.length ∧ pt.getD b 0 = v := by
-  obtain ⟨_, _, hdisc⟩ := aes128GcmPtDescriptor_sound_key m n hm1 hm hn pub w iv aad ct tag disc hlen hct hdl
-    hivb hctb htag htagb hdb hiv hxb htg hciv hcx hd hsat
-  exact ⟨keyOf m pub w, ptOf m n pub w ct.length, keyOf_length m pub w, keyOf_lt m pub w,
-    aes128GcmPtDescriptor_sound_open_key m n hm1 hm hn pub w iv aad ct tag disc hlen hct hdl hivb hctb htag
-      htagb hdb hiv hxb htg hciv hcx hd hsat, hdisc⟩
+  obtain ⟨hopen, hdisc⟩ := aes128GcmPtDescriptor_sound_open_key m n hm1 hm hn pub w iv aad ct tag disc hlen
+    hct hdl hivb hctb htag htagb hdb hiv hxb htg hciv hcx hd hsat
+  exact ⟨keyOf m pub w, ptOf m n pub w ct.length, keyOf_length m pub w, keyOf_lt m pub w, hopen, hdisc⟩
 
 end Dsig.Emit.Aes128Gcm

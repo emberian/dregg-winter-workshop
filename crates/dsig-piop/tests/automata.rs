@@ -96,7 +96,7 @@ fn detvpa_mismatched_sort_rejected_by_stack_bus() {
     // `[` closed by `}`: every transition exists and the depths match; only the stack sorts differ.
     let desc = load(DETVPA_CBOR, DETVPA_PIN);
     let bad = DOC.replacen("}]", "}}", 1);
-    assert_rejected_by(run(&vpa_witness(&desc, &bad, 0..0, false)), &["stack"]);
+    assert_rejected_by(&vpa_witness(&desc, &bad, 0..0, false), &["stack"]);
 }
 
 #[test]
@@ -105,7 +105,7 @@ fn detvpa_redaction_breakout_rejected_by_transition_pull() {
     // string has no confinement transition, so the attacker's run leaves one tuple unmatched.
     let desc = load(DETVPA_CBOR, DETVPA_PIN);
     let at = DOC.find(r#"z"}"#).unwrap();
-    assert_rejected_by(run(&vpa_witness(&desc, DOC, at..at + 2, true)), &["delta"]);
+    assert_rejected_by(&vpa_witness(&desc, DOC, at..at + 2, true), &["delta"]);
 }
 
 #[test]
@@ -132,7 +132,7 @@ fn detvpa_crossed_mates_rejected_by_before_bound() {
     m_range[2] = 1; // row 3 minus mate 0 minus 1
     set(&mut w, "tok", "mate", &mate);
     set(&mut w, "range", "m", &m_range);
-    assert_rejected_by(run(&w), &["mate_order"]);
+    assert_rejected_by(&w, &["mate_order"]);
 }
 
 /// Boolean trees: labels 1 AND, 2 OR, 3 TRUE, 4 FALSE; `(label, parent)`, parents first.
@@ -201,5 +201,5 @@ fn treeaut_tampered_child_label_rejected_by_label_bus() {
     // The root AND consumes "true" for its FALSE child: the root now accepts, every transition
     // is in its table and the horizontal run is consistent; the child never produced that label.
     let desc = load(TREEAUT_CBOR, TREEAUT_PIN);
-    assert_rejected_by(run(&tree_witness(&desc, &FALSE_TREE, Some(2))), &["child_label"]);
+    assert_rejected_by(&tree_witness(&desc, &FALSE_TREE, Some(2)), &["child_label"]);
 }

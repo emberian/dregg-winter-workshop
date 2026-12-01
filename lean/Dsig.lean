@@ -38,6 +38,7 @@ import Dsig.Piop.PiopSoundGkr
 import Dsig.Piop.PiopSoundBus
 import Dsig.Piop.PiopSoundBal
 import Dsig.Piop.PiopSoundSat
+import Dsig.Piop.PiopSoundEval
 import Dsig.Piop.PiopSoundPhase2
 import Dsig.Piop.PiopSoundBusTeeth
 import Dsig.Piop.TwistFirstCycle
@@ -171,6 +172,7 @@ import Dsig.Emit.MlDsa.KeccakF
 import Dsig.Emit.MlDsa.KeccakFSound
 import Dsig.Emit.MlDsa65KSound
 import Dsig.Emit.MlDsa65Teeth
+import Dsig.Emit.MlDsa.ResidueCoeff
 import Dsig.Emit.MlDsa.Kat
 import Dsig.Emit.Relations
 import Dsig.Emit.WotsMerkleWiring

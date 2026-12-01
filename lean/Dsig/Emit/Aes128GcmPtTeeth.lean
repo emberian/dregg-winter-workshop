@@ -25,14 +25,16 @@ open Dsig.Ir Dsig.Piop Dsig.Emit.RealCrypto Dsig.Emit.Aes128Gcm Dsig.Emit.Aes128
 set_option autoImplicit false
 
 /-- Deviations in `ctr`: the counter encrypted for block `c`; the round key of a row; an S-box
-output `(block, round, byte)`; the state leaving a row; the state a row reads; the plaintext block;
-and single cells overwritten at the end. -/
+output `(block, round, byte)`; the state leaving a row; the state a row reads; a delta added to the
+`ed` bytes of a row, with the row's output following from it; the plaintext block; and single
+cells overwritten at the end. -/
 structure PtTamper where
   counter : Nat → Nat := fun c => c + 2
   key : Nat → Nat → List Nat → List Nat := fun _ _ k => k
   sbox : Nat → Nat → Nat → Nat → Nat := fun _ _ _ y => y
   state : Nat → Nat → List Nat → List Nat := fun _ _ s => s
   stateIn : Nat → Nat → List Nat → List Nat := fun _ _ s => s
+  dDelta : Nat → Nat → List Nat := fun _ _ => zeroBlock
   pt : Nat → List Nat → List Nat := fun _ p => p
   cells : List (String × String × Nat × Nat) := []
 
@@ -58,9 +60,11 @@ def ptColumns (m n : Nat) (key iv xs ct : List Nat) (disc : List (Option Nat)) (
       c := setBytes c ctrT "es" T R sIn
       c := setBits c ctrT "et" T R 128 (leBit t)
       let a := fun i q tt => leBit t (8 * srIdx (colPos i q) + tt)
-      c := setBits c ctrT "ed" T R 128 fun k => (a (k / 8) 0 (k % 8) + a (k / 8) 1 (k % 8)) % 2
+      let dd := pp.dDelta blk r
+      c := setBits c ctrT "ed" T R 128 fun k => (a (k / 8) 0 (k % 8) + a (k / 8) 1 (k % 8) + leBit dd k) % 2
       let sr := shiftRows t
-      s := pp.state blk r (xorBlock (if r == 10 then sr else mixColumns sr) (keyAt r))
+      let mixed := xorBlock (mixColumns sr) (mkBlock fun i => xtime (dd.getD i 0))
+      s := pp.state blk r (xorBlock (if r == 10 then sr else mixed) (keyAt r))
       c := setBits c ctrT "k" T R 128 (leBit (keyAt r))
       c := setBits c ctrT "eo" T R 128 (leBit s)
     let R := base + 10

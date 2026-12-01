@@ -1,7 +1,10 @@
 //! Shared fixture loading and the prove / verify / discharge pipeline.
 #![allow(dead_code)]
 
+use std::collections::BTreeMap;
+
 use dsig_field::{Fp, Transcript};
+use dsig_piop::ir::ColumnKind;
 use dsig_piop::{Claims, IdealOracle, OracleError, PiopDescriptor, VerifyError, Witness, prove, verify};
 
 pub const KRIPKE_BOX_CBOR: &[u8] = include_bytes!("../../descriptors/kripke_box.dsig.cbor");
@@ -73,12 +76,43 @@ pub fn run(w: &Witness) -> Result<Claims, Rejected> {
     Ok(claims)
 }
 
-pub fn unbalanced(names: &[&str]) -> Result<Claims, Rejected> {
-    Err(Rejected::Verify(VerifyError::Unbalanced { buses: names.iter().map(|s| s.to_string()).collect() }))
+/// The buses that do not balance on `w`'s columns, in bus order: those with a tuple whose
+/// numerators, over every term and row, do not sum to zero in `Fp`. Read off the witness
+/// directly, not through the protocol: the verifier checks one fractional sum over every bus
+/// and so cannot say which bus failed.
+pub fn unbalanced_buses(w: &Witness) -> Vec<String> {
+    let desc = w.descriptor();
+    let values = |ti: usize| -> Vec<Vec<Fp>> {
+        let t = &desc.tables()[ti];
+        (0..t.columns().len())
+            .map(|c| match t.columns()[c].kind() {
+                ColumnKind::Preprocessed => t.preprocessed_values(c).unwrap(),
+                _ => w.get(t.name(), t.columns()[c].name()).expect("column set").to_vec(),
+            })
+            .collect()
+    };
+    let mut out = Vec::new();
+    for bus in desc.buses() {
+        let mut weight: BTreeMap<Vec<u64>, Fp> = BTreeMap::new();
+        for term in bus.terms() {
+            let cols = values(term.table());
+            for x in 0..desc.tables()[term.table()].rows() {
+                let tuple = term.tuple().iter().map(|e| e.eval(|c| cols[c][x]).value()).collect();
+                *weight.entry(tuple).or_insert(Fp::ZERO) += term.numerator().eval(|c| cols[c][x]);
+            }
+        }
+        if weight.values().any(|v| *v != Fp::ZERO) {
+            out.push(bus.name().to_string());
+        }
+    }
+    out
 }
 
-pub fn assert_rejected_by(r: Result<Claims, Rejected>, buses: &[&str]) {
-    assert_eq!(r.map(|_| ()), unbalanced(buses).map(|_| ()));
+/// The verifier rejects `w`'s proof at the balance check, and on `w` exactly the buses `buses`
+/// do not balance.
+pub fn assert_rejected_by(w: &Witness, buses: &[&str]) {
+    assert_eq!(run(w).map(|_| ()), Err(Rejected::Verify(VerifyError::Unbalanced)));
+    assert_eq!(unbalanced_buses(w), buses);
 }
 
 /// The Kripke frame of the `kripke_box` tests: valuations of `p` and `q`, and the edges of `R_a`.

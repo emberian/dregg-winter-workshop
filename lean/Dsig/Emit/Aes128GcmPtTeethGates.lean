@@ -3,9 +3,13 @@ import Dsig.Emit.Aes128GcmPtTeeth
 /-!
 # Teeth of the round gates, booleanity and key pulls of the plaintext descriptor
 
-Five more tampered witnesses for `aes128GcmPtDescriptor 2 1` (see `Dsig.Emit.Aes128GcmPtTeeth`):
-the MixColumns, last-round and `a_0 ⊕ a_1` gates of `ctr`, the booleanity of a `ctr` bit column,
-and the pull that puts the key of `aes` into row `0` of `rk`. Nothing is disclosed.
+More tampered witnesses for `aes128GcmPtDescriptor 2 1` (see `Dsig.Emit.Aes128GcmPtTeeth`): the
+MixColumns, last-round and `a_0 ⊕ a_1` gates of `ctr`, the IV branch of its counter gate, the
+booleanity of the plaintext bits, and the two pulls that fill `rk` from `aes`. Nothing is
+disclosed. Each leaves the extracted plaintext other than GCTR of the ciphertext.
+
+The booleanity of `k`, `et`, `ed` and `eo` has no tooth of its own: a non-bit value there also
+breaks an XOR gate that reads it as a bit, so it cannot be isolated.
 -/
 
 namespace Dsig.Emit.Aes128Gcm.PtTeeth
@@ -20,15 +24,26 @@ MixColumns gate `e_mc0` (row 4) fails. -/
 last-round gate `e_fr0` (row 10) fails. -/
 #guard toothOk [] { state := fun _ r s => if r == 10 then flip0 s 0 else s } (ptWithoutGate "e_fr0") ptWrong
 
-/- The column `ed0` holds `1` on the padding row `12`, where the S-box outputs are `0`. Only the
-gate `e_d0`, which holds on every row, fails. -/
-#guard toothOk [] { cells := [(ctrT, bitCol "ed" 0, 12, 1)] } (ptWithoutGate "e_d0")
-  fun a => !ptWrong a && (a ctrT (bitCol "ed" 0) 12).val == 1
+/- Round 3 adds `1` to the `ed` byte 0 (`a_0 ⊕ a_1` of output byte 0), and its output follows
+MixColumns with that `ed`; later rounds continue from it. Only the gate `e_d0` (row 3) fails. -/
+#guard toothOk [] { dDelta := fun _ r => if r == 3 then flip0 zeroBlock 0 else zeroBlock }
+  (ptWithoutGate "e_d0") ptWrong
 
-/- The column `pt0` holds `2` on the padding row `14`, where no other constraint reads it. Only its
-booleanity gate `cb_pt0` fails; the extracted plaintext is GCTR of the ciphertext. -/
-#guard toothOk [] { cells := [(ctrT, bitCol "pt" 0, 14, 2)] } (ptWithoutGate "cb_pt0")
-  fun a => !ptWrong a && (a ctrT (bitCol "pt" 0) 14).val == 2
+/-- The keystream block and a plaintext byte `i` whose bit 0 and keystream bit 0 are `0` and whose
+ciphertext bit 1 is `1`. -/
+def ksBlk : List Nat := aesEncrypt pKey (ctrBlock pIv 2)
+def cbIdx : Nat := ((List.range 13).find? fun i =>
+  !(pPt.getD i 0).testBit 0 && !(ksBlk.getD i 0).testBit 0 && (pCt.getD i 0).testBit 1).getD 99
+
+#guard cbIdx < 13
+
+/- Plaintext byte `cbIdx` carries `2` in bit 0 and bit 1 flipped: `2 · 1 + 0 · 2` replaces
+`0 · 1 + 1 · 2` in `c_ct`, so the ciphertext gate holds. Only the booleanity gate of bit 0 fails,
+and the extracted plaintext (which reads `2` as bit `0`) differs from GCTR in bit 1. -/
+#guard toothOk []
+  { cells := [(ctrT, bitCol "pt" (8 * cbIdx), 10, 2),
+              (ctrT, bitCol "pt" (8 * cbIdx + 1), 10, leBit pPt (8 * cbIdx + 1) ^^^ 1)] }
+  (ptWithoutGate s!"cb_pt{8 * cbIdx}") ptWrong
 
 /- Row `0` of `rk`, and the key of row `0` of `ctr`, hold the key with bit 0 flipped; the block is
 encrypted under it. Only the pull `rk_r0` (the key of `aes` into `rk`) fails. -/
@@ -36,5 +51,22 @@ encrypted under it. Only the pull `rk_r0` (the key of `aes` into `rk`) fails. -/
   { key := fun _ r k => if r == 0 then flip0 k 0 else k
     cells := [(rkT, bitCol "rk" 0, 0, pKey.getD 0 0 ^^^ 1)] }
   (ptWithoutPull "rk_r0") ptWrong
+
+/- Row `5` of `rk`, and the key of row `5` of `ctr`, hold round key `5` with bit 0 flipped; the
+block is encrypted under it. Only the pull `rk_rnd` (round keys `1 .. 10` of `aes` into `rk`)
+fails. -/
+#guard toothOk []
+  { key := fun _ r k => if r == 5 then flip0 k 0 else k
+    cells := [(rkT, bitCol "rk" 0, 5, (roundKey pKey 5).getD 0 0 ^^^ 1)] }
+  (ptWithoutPull "rk_rnd") ptWrong
+
+/-- The IV with bit 0 of byte 0 flipped. -/
+def pIvFlip : List Nat := flip0 pIv 0
+
+/- The public IV of `ctr` has bit 0 flipped while the block encrypts the IV of `aes`. Only the IV
+branch of the counter gate, `c_in0`, fails; on the weakened descriptor the statement with the
+flipped IV in `ctr` is accepted and the extracted plaintext is not GCTR under that IV. -/
+#guard toothOk [] { cells := [(ctrT, bitCol "iv" 0, 0, leBit pIvFlip 0)] } (ptWithoutGate "c_in0")
+  fun a => leBit pIvFlip 0 != leBit pIv 0 && ptOf 2 1 a a pCt.length != gctr (keyOf 2 a a) pIvFlip pCt
 
 end Dsig.Emit.Aes128Gcm.PtTeeth

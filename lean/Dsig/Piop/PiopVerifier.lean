@@ -24,6 +24,7 @@ as zeros through `getD`. The KAT (`PiopKat.lean`) is the evidence on real descri
 soundness content.
 -/
 import Dsig.Piop.TwistInterp
+import Dsig.Piop.TwistZeroCheck
 import Dsig.Ir.UnifiedSatAndDcbor
 
 namespace Dsig.Piop.Verifier
@@ -98,6 +99,12 @@ def termNames (tm : Term) : List String := exprNames tm.num ++ exprListNames tm.
 def maxArity (d : CanonicalDescriptor) : Nat :=
   ((buses d).flatten.map (fun tm => tm.tuple.length)).foldr max 0
 
+/-- Most buses (`ir/loader.rs::MAX_BUSES`): distinct bus indices in `Fp61`. -/
+def maxBuses : Nat := 2 ^ 20
+
+/-- The term variables of a table with `k` bus terms (`protocol::term_vars`): `ceil(log2 k)`. -/
+def termVars (k : Nat) : Nat := Nat.log2 k.nextPowerOfTwo
+
 def isCommittedCol : EmitColumn → Bool
   | .committed _ => true
   | _ => false
@@ -106,8 +113,49 @@ def isPubCol : EmitColumn → Bool
   | .pubCol _ => true
   | _ => false
 
-/-- `protocol::deferred_ok`: strictly increasing public columns. -/
+/-! ### Eval checks (`protocol::Schedule::evals`) -/
+
+/-- Every eval term with its check's index, in check then term order. -/
+def evalTermsAll (d : CanonicalDescriptor) : List (Nat × EmitEvalTerm) :=
+  d.evalChecks.zipIdx.flatMap (fun (c, ci) => c.terms.map (fun tm => (ci, tm)))
+
+/-- The eval terms whose polynomial `V` lives on table `ti`, in check then term order
+(`EvalTable::groups` without the grouping by value expression: the verifier's final value is the
+same sum, regrouped). -/
+def evalTermsOf (d : CanonicalDescriptor) (ti : Nat) : List (Nat × EmitEvalTerm) :=
+  (evalTermsAll d).filter (fun ct => tableIdx d ct.2.poly.table == ti)
+
+/-- The tables with an eval term, in table order. -/
+def evalTables (d : CanonicalDescriptor) : List Nat :=
+  (List.range d.tables.length).filter (fun ti => !(evalTermsOf d ti).isEmpty)
+
+/-- The table an eval polynomial reads. -/
+def evalTable (d : CanonicalDescriptor) (p : EmitEvalPoly) : EmitTable :=
+  d.tables.getD (tableIdx d p.table) ⟨"", 0, []⟩
+
+/-- Column `name` of `t` (a missing name reads as a committed column, which the fixed reading
+below reads as zero). -/
+def colOf (t : EmitTable) (name : String) : EmitColumn :=
+  t.columns.getD (colIdx t name) (.committed "")
+
+/-- A preprocessed column's entry at row `j` as a natural number (`Fp::value`): the exponent an
+eval polynomial's row carries. -/
+def fixedNat : EmitColumn → Nat → Nat
+  | .preprocessedIndex _ => fun j => (Fp61.ofNat j).val
+  | .preprocessedValues _ vs => fun j => (Fp61.ofNat (vs.getD j 0)).val
+  | _ => fun _ => 0
+
+/-- `protocol::factor_reads_deferred`: some eval term's factor reads a deferred column. -/
+def factorReadsDeferred (d : CanonicalDescriptor) (deferred : List (Nat × Nat)) : Bool :=
+  (evalTermsAll d).any (fun ct => match ct.2.factor with
+    | none => false
+    | some f => (exprNames f.value).any (fun n =>
+        deferred.contains (tableIdx d f.table, colIdx (evalTable d f) n)))
+
+/-- `protocol::deferred_ok`: strictly increasing public columns, none read by an eval term's
+factor. -/
 def deferredOk (d : CanonicalDescriptor) (deferred : List (Nat × Nat)) : Bool :=
+  !factorReadsDeferred d deferred &&
   (deferred.zip deferred.tail).all (fun (a, b) => decide (a.1 < b.1 ∨ (a.1 = b.1 ∧ a.2 < b.2))) &&
   deferred.all (fun (ti, ci) => match d.tables[ti]? with
     | some t => match t.columns[ci]? with
@@ -161,6 +209,10 @@ def eqPt : List F → List F → F
 def gateComb (gs : List EmitPolyGate) (gp : List F) (env : String → F) : F :=
   ((gs.zip gp).map (fun (g, p) => mul p (evalF ι env g.expr))).foldr add zero
 
+/-- `protocol::bus_alpha`: `alpha - bus_pow * b`, separating buses by index `b`. -/
+def busAlpha (alpha busPow : F) (b : Nat) : F :=
+  sub alpha (mul busPow (ι (Fp61.ofNat b)))
+
 /-- `protocol::leaf`: `(numerator, alpha - sum_k beta^k tuple_k)`. -/
 def leaf (tm : Term) (alpha : F) (bp : List F) (env : String → F) : F × F :=
   (evalF ι env tm.num,
@@ -173,6 +225,29 @@ def fixedTable (pub : TableAssignment) (t : EmitTable) : EmitColumn → Nat → 
   | .preprocessedValues _ vs => fun j => ι (Fp61.ofNat (vs.getD j 0))
   | .pubCol n => fun j => ι (pub t.name n j)
   | .committed _ => fun _ => zero
+
+/-- `eval_poly_at`: `Σ_rows weight · value · rho^exponent` of a factor polynomial, read from the
+public and preprocessed columns. -/
+def factorAt (pub : TableAssignment) (d : CanonicalDescriptor) (p : EmitEvalPoly) (rho : F) : F :=
+  let t := evalTable d p
+  sumTo (fun j => mul (mul (fixedTable ι pub t (colOf t p.weight) j)
+      (evalF ι (fun n => fixedTable ι pub t (colOf t n) j) p.value))
+    (ringPow rho (fixedNat (colOf t p.exponent) j))) (2 ^ t.logRows)
+
+/-- A term's factor at `rho`: `1` when it has none. -/
+def factorOpt (pub : TableAssignment) (d : CanonicalDescriptor) : Option EmitEvalPoly → F → F
+  | none, _ => one
+  | some p, rho => factorAt ι pub d p rho
+
+/-- `protocol::eval_weights` for one term `(c, tm)`: row `j` weighs
+`cw[c] · F(rho) · rho^shift · coeff · rho^exponent(j) · weight(j)`. -/
+def evalWeight (pub : TableAssignment) (d : CanonicalDescriptor) (rho : F) (cw : List F)
+    (ct : Nat × EmitEvalTerm) : Nat → F :=
+  let t := evalTable d ct.2.poly
+  fun j => mul (mul (mul (cw.getD ct.1 zero) (factorOpt ι pub d ct.2.factor rho))
+      (mul (ringPow rho ct.2.shift) (ι (Fp61.ofNat ct.2.coeff))))
+    (mul (ringPow rho (fixedNat (colOf t ct.2.poly.exponent) j))
+      (fixedTable ι pub t (colOf t ct.2.poly.weight) j))
 
 /-- `logup.rs::layer_sum` over 4-tuples `(a, b, c, d)`. -/
 def layerSum (vals : List F) (pw : List F) : Nat → F
@@ -219,8 +294,10 @@ inductive Err where
   | zerocheck (table : Nat)
   | gkrLayer (table layer : Nat)
   | gkrLeaf (table : Nat)
-  | zeroDen (bus : Nat)
-  | unbalanced (buses : List Nat)
+  | zeroDen
+  | unbalanced
+  | evalSumcheck (table : Nat)
+  | evalCheck
   deriving DecidableEq, Repr
 
 /-- A source of prover messages and challenges. `recv σ label n` delivers `n` field elements
@@ -262,6 +339,7 @@ def labelSumcheck : List UInt8 := "dsig-piop/sumcheck".toUTF8.toList
 def labelEvals : List UInt8 := "dsig-piop/evals".toUTF8.toList
 def labelTop : List UInt8 := "dsig-piop/gkr/top".toUTF8.toList
 def labelLayer : List UInt8 := "dsig-piop/gkr/layer".toUTF8.toList
+def labelEvalSum : List UInt8 := "dsig-piop/eval-check-sum".toUTF8.toList
 
 section Verifier
 
@@ -333,21 +411,28 @@ def gkrLayers (ti K : Nat) : Nat → Nat → List (F × F) → List F → σ →
       gkrLayers ti K left (m + 1) (line vals mu K) (mu :: sp) s
     else .error (.gkrLayer ti m)
 
-/-- One table's GKR and leaf check: the roots of its terms, and the claims. -/
+/-- One table's term-folded GKR and leaf check: the single root of its folded tree, and the claims. -/
 def gkrV (d : CanonicalDescriptor) (pub : TableAssignment) (deferred : List (Nat × Nat))
-    (alpha : F) (bp : List F) (ti : Nat) (s : σ) :
-    Except Err ((List ((Nat × Nat) × (F × F)) × List (Claim F)) × σ) := do
+    (alpha busPow : F) (bp : List F) (ti : Nat) (s : σ) :
+    Except Err (((F × F) × List (Claim F)) × σ) := do
   let t := d.tables.getD ti ⟨"", 0, []⟩
   let tms := termsOf d ti
-  let K := tms.length
-  let (top, s) ← ch.recv s labelTop (4 * K)
+  let tv := termVars tms.length
+  let (top, s) ← ch.recv s labelTop 4
   let (mu, s) ← ch.draw s
-  let ((leaves, pt), s) ← gkrLayers ι ch ti K (t.logRows - 1) 1 (line top mu K) [mu] s
+  let ((leaves, pt), s) ← gkrLayers ι ch ti 1 (t.logRows + tv - 1) 1 (line top mu 1) [mu] s
+  let rowPt := pt.take t.logRows
+  let termPt := pt.drop t.logRows
   let refs := refsOf t (tms.flatMap (fun bk => termNames (termAt d bk)))
-  let ((value, cls), s) ← readEvals ι ch d pub deferred ti refs pt s
-  if (tms.zipIdx.all (fun (bk, i) =>
-      decide (leaf ι (termAt d bk) alpha bp (envOf t value) = leaves.getD i (zero, zero)))) then
-    .ok ((tms.zip (roots top K), cls), s)
+  let ((value, cls), s) ← readEvals ι ch d pub deferred ti refs rowPt s
+  let leafAt : Nat → F × F := fun i =>
+    match tms[i]? with
+    | some bk => leaf ι (termAt d bk) (busAlpha ι alpha busPow bk.1) bp (envOf t value)
+    | none => (zero, one)
+  let lp := sumTo (fun i => mul (eqTab termPt i) (leafAt i).1) (2 ^ tv)
+  let lq := sumTo (fun i => mul (eqTab termPt i) (leafAt i).2) (2 ^ tv)
+  if (lp, lq) = leaves.getD 0 (zero, zero) then
+    .ok (((roots top 1).getD 0 (zero, zero), cls), s)
   else .error (.gkrLeaf ti)
 
 /-- Run `f` over `xs`, collecting outputs. -/
@@ -373,36 +458,116 @@ def blobs : List Nat → σ → Except Err σ
   | [], s => .ok s
   | _ :: ts, s => do let s ← ch.blob s; blobs ts s
 
-/-- Bus balance: the first bus with a zero denominator, else every bus whose numerator is
-nonzero. -/
-def balance (rootOf : Nat → Nat → F × F) (bs : List (List Term)) : Except Err Unit :=
-  let fr := bs.zipIdx.map (fun (b, bi) => (bi, fracFold ((List.range b.length).map (rootOf bi))))
-  match fr.find? (fun (_, f) => f.2 = zero) with
-  | some (bi, _) => .error (.zeroDen bi)
-  | none =>
-    let ub := (fr.filter (fun (_, f) => f.1 ≠ zero)).map Prod.fst
-    if ub.isEmpty then .ok () else .error (.unbalanced ub)
+/-- The eval sum-check's expected final value on table `ti`: `Σ_terms W~(pt) · value(vals)`. -/
+def evalExpected (d : CanonicalDescriptor) (pub : TableAssignment) (rho : F) (cw : List F)
+    (ti : Nat) (pt : List F) (value : Nat → F) : F :=
+  ((evalTermsOf d ti).map (fun ct => mul (mle (evalWeight ι pub d rho cw ct) pt)
+    (evalF ι (envOf (d.tables.getD ti ⟨"", 0, []⟩) value) ct.2.poly.value))).foldr add zero
+
+/-- One eval table: the prover's sum, a degree-2 sum-check from it, the column values at its
+point, and the final check. Returns the sum and the claims. -/
+def evalTableV (d : CanonicalDescriptor) (pub : TableAssignment) (deferred : List (Nat × Nat))
+    (rho : F) (cw : List F) (ti : Nat) (s : σ) : Except Err (List (F × List (Claim F)) × σ) := do
+  let t := d.tables.getD ti ⟨"", 0, []⟩
+  let (sm, s) ← ch.recv s labelEvalSum 1
+  let sum := sm.getD 0 zero
+  let ((pt, red), s) ← sumcheckV ι ch 2 t.logRows sum [] s
+  let refs := refsOf t ((evalTermsOf d ti).flatMap (fun ct => exprNames ct.2.poly.value))
+  let ((value, cls), s) ← readEvals ι ch d pub deferred ti refs pt s
+  if red = evalExpected ι d pub rho cw ti pt value then .ok ([(sum, cls)], s)
+  else .error (.evalSumcheck ti)
+
+/-- The eval phase, after every GKR: nothing when no table has an eval term; else `rho`, the
+check weights `1, λ, λ², …` and each eval table. Returns the sum of the prover's sums and the
+claims. -/
+def evalPhaseV (d : CanonicalDescriptor) (pub : TableAssignment) (deferred : List (Nat × Nat))
+    (s : σ) : Except Err ((F × List (Claim F)) × σ) :=
+  if evalTables d = [] then .ok ((zero, []), s) else do
+    let (rho, s) ← ch.draw s
+    let (lam, s) ← ch.draw s
+    let cw := powers lam d.evalChecks.length
+    let (es, s) ← mapM' (evalTableV ι ch d pub deferred rho cw) (evalTables d) s
+    .ok (((es.map Prod.fst).foldr add zero, es.flatMap Prod.snd), s)
+
+/-- The eval checks hold at the challenge: the prover's sums add to zero. -/
+def evalTotalOk (total : F) : Except Err Unit :=
+  if total = zero then .ok () else .error .evalCheck
+
+/-- Bus balance over all tables' folded roots: nonzero denominator and zero numerator. -/
+def balance (tot : F × F) : Except Err Unit :=
+  if tot.2 = zero then .error .zeroDen
+  else if tot.1 ≠ zero then .error .unbalanced
+  else .ok ()
 
 /-- **`verify_deferring`.** On success, the evaluation claims left for the commitment scheme. -/
 def verify (d : CanonicalDescriptor) (pub : TableAssignment) (deferred : List (Nat × Nat))
     (s : σ) : Except Err (List (Claim F)) := do
   if !deferredOk d deferred then throw .deferred
+  if (buses d).length > maxBuses then throw (.parse "buses")
   let s ← blobs ch (commitTables d) s
   let (alpha, s) ← ch.draw s
   let (beta, s) ← ch.draw s
   let bp := powers beta (maxArity d)
+  let busPow := ringPow beta (maxArity d)
   let (zcl, s) ← mapM' (zerocheckV ι ch d pub deferred) (zcTables d) s
   let (gk, s) ← mapM' (fun ti s => do
-      let ((rs, cls), s) ← gkrV ι ch d pub deferred alpha bp ti s
-      .ok ([(rs, cls)], s)) (gkrTables d) s
+      let ((r, cls), s) ← gkrV ι ch d pub deferred alpha busPow bp ti s
+      .ok ([(r, cls)], s)) (gkrTables d) s
+  let ((total, ecl), s) ← evalPhaseV ι ch d pub deferred s
   ch.finish s
-  let rts := gk.flatMap Prod.fst
-  let rootOf : Nat → Nat → F × F := fun bi k =>
-    match rts.find? (fun (bk, _) => bk == (bi, k)) with
-    | some (_, r) => r
-    | none => (zero, zero)
-  balance rootOf (buses d)
-  .ok (zcl ++ gk.flatMap Prod.snd)
+  evalTotalOk total
+  balance (fracFold (gk.map Prod.fst))
+  .ok (zcl ++ gk.flatMap Prod.snd ++ ecl)
+
+/-! ## 5. Without eval checks the verifier is the one before them -/
+
+theorem evalTables_nil (d : CanonicalDescriptor) (h : d.evalChecks = []) : evalTables d = [] := by
+  simp [evalTables, evalTermsOf, evalTermsAll, h]
+
+theorem factorReadsDeferred_nil (d : CanonicalDescriptor) (deferred : List (Nat × Nat))
+    (h : d.evalChecks = []) : factorReadsDeferred d deferred = false := by
+  simp [factorReadsDeferred, evalTermsAll, h]
+
+/-- Without eval checks, `deferredOk` is `deferred_ok` before them. -/
+theorem deferredOk_of_evalChecks_nil (d : CanonicalDescriptor) (deferred : List (Nat × Nat))
+    (h : d.evalChecks = []) :
+    deferredOk d deferred =
+      ((deferred.zip deferred.tail).all (fun (a, b) => decide (a.1 < b.1 ∨ (a.1 = b.1 ∧ a.2 < b.2))) &&
+      deferred.all (fun (ti, ci) => match d.tables[ti]? with
+        | some t => match t.columns[ci]? with
+          | some c => isPubCol c
+          | none => false
+        | none => false)) := by
+  simp only [deferredOk, factorReadsDeferred_nil d deferred h, Bool.not_false, Bool.true_and]
+
+theorem evalPhaseV_nil (d : CanonicalDescriptor) (pub : TableAssignment)
+    (deferred : List (Nat × Nat)) (s : σ) (h : d.evalChecks = []) :
+    evalPhaseV ι ch d pub deferred s = .ok ((zero, []), s) := by
+  simp [evalPhaseV, evalTables_nil d h]
+
+/-- **Without eval checks the verifier is unchanged**: no challenge is drawn and no message read
+after the GKRs, and the claims are the zerochecks' and the GKRs'. -/
+theorem verify_of_evalChecks_nil (d : CanonicalDescriptor) (pub : TableAssignment)
+    (deferred : List (Nat × Nat)) (s : σ) (h : d.evalChecks = []) :
+    verify ι ch d pub deferred s = (do
+      if !deferredOk d deferred then throw .deferred
+      if (buses d).length > maxBuses then throw (.parse "buses")
+      let s ← blobs ch (commitTables d) s
+      let (alpha, s) ← ch.draw s
+      let (beta, s) ← ch.draw s
+      let bp := powers beta (maxArity d)
+      let busPow := ringPow beta (maxArity d)
+      let (zcl, s) ← mapM' (zerocheckV ι ch d pub deferred) (zcTables d) s
+      let (gk, s) ← mapM' (fun ti s => do
+          let ((r, cls), s) ← gkrV ι ch d pub deferred alpha busPow bp ti s
+          .ok ([(r, cls)], s)) (gkrTables d) s
+      ch.finish s
+      balance (fracFold (gk.map Prod.fst))
+      .ok (zcl ++ gk.flatMap Prod.snd)) := by
+  have ok_bind : ∀ {α β : Type} (a : α) (f : α → Except Err β), (Except.ok a >>= f) = f a :=
+    fun _ _ => rfl
+  simp only [verify, evalPhaseV_nil ι ch d pub deferred _ h, evalTotalOk, ok_bind,
+    ite_true, List.append_nil]
 
 end Verifier
 

@@ -59,7 +59,7 @@ pub fn prove_deferring(
     }
 
     let alpha = t.challenge_ext();
-    let bpows = protocol::powers(t.challenge_ext(), protocol::max_arity(desc));
+    let (bpows, bus_pow) = protocol::bus_powers(desc, t.challenge_ext());
 
     for zc in &plan.zerochecks {
         let table = &desc.tables()[zc.table];
@@ -73,18 +73,29 @@ pub fn prove_deferring(
         emit_evals(desc, deferred, zc.table, &zc.refs, &finals[1..], point, &mut w, t, &mut claims);
     }
 
+    // One fractional sum per table over all its bus terms: term `i`'s row `x` is leaf
+    // `i rows + x`, padded to a power of two of terms with `0 / 1`. The tree's low variables are
+    // the rows and its high ones the term index, so the proof has one fraction per layer
+    // whatever the number of terms; buses are told apart by `bus_alpha`.
     for g in &plan.gkrs {
-        let rows = desc.tables()[g.table].rows();
+        let table = &desc.tables()[g.table];
+        let rows = table.rows();
         let tc = &cols[g.table];
-        let leaves = g
-            .terms
-            .iter()
-            .map(|&(b, k)| {
-                let term = &desc.buses()[b].terms()[k];
-                (0..rows).map(|x| protocol::leaf_base(term, alpha, &bpows, |c| tc[c][x])).unzip()
-            })
-            .collect();
-        let point = logup::prove(leaves, &mut w, t);
+        let leaves_len = rows << protocol::term_vars(g.terms.len());
+        let (mut p, mut q) = (Vec::with_capacity(leaves_len), Vec::with_capacity(leaves_len));
+        for &(b, k) in &g.terms {
+            let term = &desc.buses()[b].terms()[k];
+            let alpha_b = protocol::bus_alpha(alpha, bus_pow, b);
+            for x in 0..rows {
+                let (n, d) = protocol::leaf_base(term, alpha_b, &bpows, |c| tc[c][x]);
+                p.push(n);
+                q.push(d);
+            }
+        }
+        p.resize(leaves_len, Ext5::ZERO);
+        q.resize(leaves_len, Ext5::ONE);
+        let mut point = logup::prove(vec![(p, q)], &mut w, t);
+        point.truncate(table.log_rows());
         let finals: Vec<Ext5> = g.refs.iter().map(|&c| poly::mle_eval_base(&tc[c], &point)).collect();
         emit_evals(desc, deferred, g.table, &g.refs, &finals, point, &mut w, t, &mut claims);
     }

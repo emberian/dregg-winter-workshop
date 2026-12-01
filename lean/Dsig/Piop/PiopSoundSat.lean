@@ -264,6 +264,41 @@ theorem Admissible.affine {d : CanonicalDescriptor} (ha : Admissible d) :
       subst he
       simp [exprDegree]
 
+theorem tableIdx_lt_of_findTable {d : CanonicalDescriptor} {nm : String} {t : EmitTable}
+    (h : findTable d nm = some t) : tableIdx d nm < d.tables.length := by
+  unfold findTable at h
+  rw [List.find?_eq_getElem?_findIdx] at h
+  unfold tableIdx
+  exact Nat.lt_of_not_le (fun hge => by rw [List.getElem?_eq_none hge] at h; cases h)
+
+theorem Admissible.termTableLt_flatten {d : CanonicalDescriptor} (ha : Admissible d) :
+    ∀ tm ∈ (buses d).flatten, tm.table < d.tables.length := by
+  intro tm htm
+  simp only [buses, List.flatten_append, List.mem_append, List.mem_flatten, List.mem_map] at htm
+  rcases htm with (⟨_, ⟨p, hp, rfl⟩, htm⟩ | ⟨_, ⟨b, hb, rfl⟩, htm⟩) | ⟨_, ⟨bb, hbb, rfl⟩, htm⟩
+  · obtain ⟨src, tgt, hsrc, htgt, _, _, _, _, _, _, hex⟩ := ha.logup p hp
+    simp only [pullTerms, EmitLogUpPull.sources, List.map_cons, List.cons_append, List.mem_cons,
+      List.mem_append, List.mem_map, List.mem_nil_iff, or_false] at htm
+    rcases htm with rfl | ⟨x, hx, rfl⟩ | rfl
+    · exact tableIdx_lt_of_findTable hsrc
+    · obtain ⟨st, hst, _⟩ := hex x hx
+      exact tableIdx_lt_of_findTable hst
+    · exact tableIdx_lt_of_findTable htgt
+  · obtain ⟨_, first, rest, _, hall⟩ := ha.linmem b hb
+    obtain ⟨tm0, htm0, rfl⟩ := List.mem_map.mp htm
+    obtain ⟨_, t, ht, _⟩ := hall tm0 htm0
+    exact tableIdx_lt_of_findTable ht
+  · obtain ⟨t, rt, ht, hrt, _⟩ := ha.before bb hbb
+    simp only [List.mem_cons, List.mem_nil_iff, or_false] at htm
+    rcases htm with rfl | rfl
+    · exact tableIdx_lt_of_findTable ht
+    · exact tableIdx_lt_of_findTable hrt
+
+theorem Admissible.termTableLt {d : CanonicalDescriptor} (ha : Admissible d) (bi k : Nat)
+    (hbi : bi < (buses d).length) (hk : k < ((buses d).getD bi []).length) :
+    (termAt d (bi, k)).table < d.tables.length :=
+  ha.termTableLt_flatten _ (termAt_mem d bi k hbi hk)
+
 theorem Admissible.termAffine {d : CanonicalDescriptor} (ha : Admissible d) (bk : Nat × Nat) :
     TermAffine (termAt d bk) := by
   obtain ⟨bi, k⟩ := bk
@@ -1209,36 +1244,18 @@ variable {F : Type} [LawfulField F] [DecidableEq F] (ι : Fp61 → F) (P : List 
 def gateErr (ti : Nat) : Nat :=
   (gatesOf d ti).length - 1 + (zcTable d ti).logRows + (zcTable d ti).logRows * zcDeg d ti
 
-/-- The rows of bus `bi`: `Σ_terms 2^n`. -/
-def busN (bi : Nat) : Nat :=
-  ((List.range ((buses d).getD bi []).length).map (fun k =>
-    2 ^ (d.tables.getD (termAt d (bi, k)).table ⟨"", 0, []⟩).logRows)).sum
+/-- The error of the term-folded bus phase: all tables' GKRs plus the tagged LogUp count. -/
+def allBusErr : Nat :=
+  allBusGkrErr d + (allBusN d * maxArity d + (allBusN d - 1))
 
-/-- The arity of bus `bi` (its first term's). -/
-def busArity (bi : Nat) : Nat := (termAt d (bi, 0)).tuple.length
-
-/-- The error of bus `bi`: its GKRs' and the LogUp count's. -/
-def busErr (bi : Nat) : Nat :=
-  busGkrErr d bi + (busN d bi * (busArity d bi - 1) + (busN d bi - 1))
-
-/-- **The error numerator of `piop_sound`**: the larger of the worst zerocheck and the worst
-bus. -/
+/-- **The error numerator of `piop_sound`**: the larger of the worst zerocheck and the bus phase. -/
 def piopErr : Nat :=
   max (((zcTables d).map (gateErr d)).foldr max 0)
-    (((List.range (buses d).length).map (busErr d)).foldr max 0)
-
-theorem busRows_length (deferred : List (Nat × Nat)) (bi : Nat) :
-    (busRows ι d pub C deferred bi).length = busN d bi := by
-  unfold busRows busN
-  rw [List.length_flatMap]
-  congr 1
-  apply List.map_congr_left
-  intro k _
-  simp
+    (if (buses d).isEmpty then 0 else allBusErr d)
 
 theorem arity_eq (deferred : List (Nat × Nat)) (bi : Nat) (A : Nat)
     (hA : ∀ r ∈ busRows ι d pub C deferred bi, r.2.length = A)
-    (hpos : 0 < ((buses d).getD bi []).length) : A = busArity d bi := by
+    (hpos : 0 < ((buses d).getD bi []).length) : A = (termAt d (bi, 0)).tuple.length := by
   have hmem : (evalF ι (rowEnv ι d pub C deferred (termAt d (bi, 0)).table 0) (termAt d (bi, 0)).num,
       (termAt d (bi, 0)).tuple.map (evalF ι (rowEnv ι d pub C deferred (termAt d (bi, 0)).table 0)))
       ∈ busRows ι d pub C deferred bi := by
@@ -1261,12 +1278,20 @@ theorem bus_le_piopErr (deferred : List (Nat × Nat)) (hι : FpHom ι) (ha : Adm
     (t : List F) (ht : t.length = A) (hW : tupleW (busRows ι d pub C deferred bi) t ≠ zero) :
     ((tuples S (numChallenges d)).filter (RunGood ι P d pub C deferred)).length * S.length
       ≤ piopErr d * S.length ^ numChallenges d := by
-  have h := verify_bus_sound ι P d pub C deferred hι.toNodeEmb S hS bi hbi ha.hN
-    (fun _ _ bk _ => ha.termAffine bk) A hA t ht hW
-  rw [busRows_length, arity_eq ι d pub C deferred bi A hA hpos] at h
+  have hAle : A ≤ maxArity d := by
+    rw [arity_eq ι d pub C deferred bi A hA hpos]
+    exact tuple_le_maxArity d bi 0 hbi hpos
+  have h := verify_bus_sound ι P d pub C deferred hι S hS bi hbi
+    (fun k hk => ha.termTableLt bi k hbi hk) ha.hN
+    (fun _ _ bk _ => ha.termAffine bk) A hA hAle t ht hW
   refine Nat.le_trans h (Nat.mul_le_mul_right _ ?_)
-  exact Nat.le_trans (le_foldr_max' (busErr d) (List.mem_range.mpr hbi) _ (Nat.le_refl _))
-    (Nat.le_max_right _ _)
+  have hne : (buses d).isEmpty = false := by
+    cases hb : buses d with
+    | nil => rw [hb] at hbi; simp at hbi
+    | cons _ _ => rfl
+  unfold piopErr allBusErr
+  rw [hne]
+  exact Nat.le_max_right _ _
 
 theorem buses_length : (buses d).length
     = d.logupPulls.length + d.linmemBuses.length + d.beforeBounds.length := by

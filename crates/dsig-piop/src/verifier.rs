@@ -1,7 +1,7 @@
 //! The verifier. Public and preprocessed columns are evaluated directly; committed columns
 //! become evaluation claims, returned for the commitment scheme to discharge. Bus balance is
-//! checked inverse-free: `sum_t P_t / Q_t = 0` as `N = 0, D != 0` for the running fraction
-//! `N / D`.
+//! checked inverse-free over every bus at once: `sum_t P_t / Q_t = 0`, one root per table, as
+//! `N = 0, D != 0` for the running fraction `N / D`.
 
 use crate::ir::{ColumnKind, PiopDescriptor};
 use crate::logup;
@@ -27,10 +27,10 @@ pub enum VerifyError {
     GkrLayer { table: String, layer: usize },
     /// The GKR's leaf claim disagrees with the column evaluations.
     GkrLeaf { table: String },
-    /// A bus has a zero denominator.
-    ZeroDenominator { bus: String },
-    /// These buses' fractional sums are nonzero.
-    Unbalanced { buses: Vec<String> },
+    /// The fractional sum over every bus has a zero denominator.
+    ZeroDenominator,
+    /// The fractional sum over every bus is nonzero: some bus does not balance.
+    Unbalanced,
     /// An eval-check sumcheck's final claim disagrees with the column evaluations.
     EvalSumcheck { table: String },
     /// The eval checks, combined at the verifier's challenge, are nonzero.
@@ -72,7 +72,7 @@ pub fn verify_deferring(
     }
 
     let alpha = t.challenge_ext();
-    let bpows = protocol::powers(t.challenge_ext(), protocol::max_arity(desc));
+    let (bpows, bus_pow) = protocol::bus_powers(desc, t.challenge_ext());
 
     for zc in &plan.zerochecks {
         let table = &desc.tables()[zc.table];
@@ -87,20 +87,30 @@ pub fn verify_deferring(
         }
     }
 
-    let mut roots: Vec<Vec<(Ext5, Ext5)>> =
-        desc.buses().iter().map(|b| vec![(Ext5::ZERO, Ext5::ZERO); b.terms().len()]).collect();
+    // One fractional sum per table over all its bus terms (see the prover). Its leaf claim at
+    // `(row_point, term_point)` is `sum_i eq(term_point, i) leaf_i(row_point)`, with `0 / 1` on
+    // the padding terms; its root joins the running fraction of every bus.
+    let mut total = (Ext5::ZERO, Ext5::ONE);
     for g in &plan.gkrs {
         let table = &desc.tables()[g.table];
-        let out = logup::verify(g.terms.len(), table.log_rows(), table.name(), &mut r, t)?;
-        let vals = read_evals(desc, cols, deferred, g.table, &g.refs, &out.point, &mut r, t, &mut claims)?;
+        let out = logup::verify(1, table.log_rows() + protocol::term_vars(g.terms.len()), table.name(), &mut r, t)?;
+        let (row_point, term_point) = out.point.split_at(table.log_rows());
+        let vals = read_evals(desc, cols, deferred, g.table, &g.refs, row_point, &mut r, t, &mut claims)?;
         let slot = protocol::slots(table, &g.refs);
+        let eq_terms = poly::eq_table(term_point);
+        let (mut lp, mut lq) = (Ext5::ZERO, Ext5::ZERO);
         for (i, &(b, k)) in g.terms.iter().enumerate() {
             let term = &desc.buses()[b].terms()[k];
-            if protocol::leaf(term, alpha, &bpows, |c| vals[slot[c]]) != out.leaves[i] {
-                return Err(VerifyError::GkrLeaf { table: table.name().into() });
-            }
-            roots[b][k] = out.roots[i];
+            let (n, d) = protocol::leaf(term, protocol::bus_alpha(alpha, bus_pow, b), &bpows, |c| vals[slot[c]]);
+            lp += eq_terms[i] * n;
+            lq += eq_terms[i] * d;
         }
+        lq += eq_terms[g.terms.len()..].iter().copied().sum::<Ext5>();
+        if (lp, lq) != out.leaves[0] {
+            return Err(VerifyError::GkrLeaf { table: table.name().into() });
+        }
+        let (p, q) = out.roots[0];
+        total = (total.0 * q + p * total.1, total.1 * q);
     }
     let mut eval_total = Ext5::ZERO;
     if !plan.evals.is_empty() {
@@ -130,18 +140,11 @@ pub fn verify_deferring(
         return Err(VerifyError::EvalCheck);
     }
 
-    let mut unbalanced = Vec::new();
-    for (bus, fractions) in desc.buses().iter().zip(&roots) {
-        let (num, den) = fractions.iter().fold((Ext5::ZERO, Ext5::ONE), |(n, d), (p, q)| (n * *q + *p * d, d * *q));
-        if den == Ext5::ZERO {
-            return Err(VerifyError::ZeroDenominator { bus: bus.name().into() });
-        }
-        if num != Ext5::ZERO {
-            unbalanced.push(bus.name().to_string());
-        }
+    if total.1 == Ext5::ZERO {
+        return Err(VerifyError::ZeroDenominator);
     }
-    if !unbalanced.is_empty() {
-        return Err(VerifyError::Unbalanced { buses: unbalanced });
+    if total.0 != Ext5::ZERO {
+        return Err(VerifyError::Unbalanced);
     }
     Ok(claims)
 }
