@@ -19,59 +19,65 @@
 //! | value | scale | how |
 //! |---|---|---|
 //! | `x0` | `2^24` | input |
-//! | `x20` | `2^20` | `trunc_rns`, then `square`, row sums: `\|x\|^2 + D eps` at `2^40` |
-//! | `y_in` | `2^24` | [`rsqrt_wide_r`] (spline seed + Newton steps) |
-//! | `xn` | `2^16` | `mul_rows(x20, y_in)`, `ln_in sqrt(D)` at `2^8` (local), `trunc_rns` by 36 |
-//! | `q`, `gate`, `k`, `v` | `2^37` | rotation and ternary GEMM (local, as `layer_rns`) |
+//! | `xs` | `2^fxn` | `trunc_rns`; `square`, row sums: `\|x\|^2 + D eps` at `2^(2 fxn)` (`fxn` the largest scale whose sum fits 58 bits over the window) |
+//! | `y_in` | `2^fy` | [`rsqrt_wide_r`] (spline seed + Newton steps) |
+//! | `xn` | `2^16` | `mul_rows(xs, y_in)` (`\|x y\| <= 1`), `ln_in sqrt(D)` at `2^8` (local), `trunc_rns` |
+//! | `q`, `gate`, `k`, `v` | `2^37` | rotation and ternary GEMM on the packed codes (local, as `layer_rns`) |
 //! | `q16`, `k16`, `v16` | `2^16` | one `trunc_rns` by 21 |
-//! | `y_qk` | `2^20` | `square`, row sums over 256 (`+ 256 eps`), [`rsqrt_wide_r`] |
-//! | `qn`, `kn` | `2^16` | `mul_rows(q16, y_qk)` (`2^36`), RoPE with `16 * norm weight` folded into its public coefficients at `2^12` (local), `trunc_rns` by 32 |
+//! | `y_qk` | `2^fy` | `square`, row sums over 256 (`+ 256 eps`), [`rsqrt_wide_r`] |
+//! | `qn`, `kn` | `2^16` | `mul_rows(q16, y_qk)` (`\|q_i y\| <= 1`), RoPE with `16 * norm weight` folded into its public coefficients at `2^fc` (local), `trunc_rns` |
 //! | `z = q.k` | `2^32`, i.e. the score `s = z / 16` at `2^36` | `matmul_pair` against the cache |
 //! | `m` (row max) | `2^36` | tournament of `max(a, b) = b + relu(a - b)`, relu by `spline_to_v2` to `2^20` (scaled by `2^16` locally) |
-//! | `e = exp(s - m)` | `2^20` | `spline_to_v2` of `exp(u)`, `u = (s - m) / 2^j`, then `j` squarings |
+//! | `e = exp(s - m)` | `2^20` | `spline_to_v2` of `exp(u)`, `u = (s - m) / 2^j`, then `j` squarings (`j = 0` on layer 3) |
 //! | `S = sum_j e_j` | `2^20` | local |
-//! | `r = 1 / S` | `2^24` | [`rsqrt_wide_r`], `square`, `trunc_rns` |
-//! | `o' = E V` | `2^36` -> `2^20` | `matmul_pair` of the unnormalized weights and the cached values, `trunc_rns` |
-//! | `g' = sigmoid(gate) r` | `2^20` | `spline_to_v2` (`2^20`), `mul_rows` with `r`, `trunc_rns` |
-//! | `o = o' g'` | `2^20` | product, `trunc_rns` |
+//! | `r = 1 / S` | `2^34` | [`RecipSite`]: seed spline, Newton steps `r (2 - S r)` |
+//! | `o' = E V` | `2^36` -> `2^16` | `matmul_pair` of the unnormalized weights and the cached values, `trunc_rns` |
+//! | `g' = sigmoid(gate) r` | `2^32` | `spline_to_v2` (`2^20`), `mul_rows` with `r`, `trunc_rns` |
+//! | `o = o' g'` | `2^48` -> `2^20` | product, `trunc_rns` |
 //! | `attn` | `2^41` -> `2^24` | rotation and `o_proj` GEMM, `trunc_rns` by 17 |
+//!
+//! `g'` and `o'` are kept apart from `r` and `S` at these scales because a long row has a small `r` and a large `o'`:
+//! the earlier form (`r` at `2^24` as the square of an `rsqrt`) lost relative precision as `2^-23 / r`.
 //!
 //! ## Softmax: a secret row maximum
 //! The exponent needs a shift `m` with `s_j - m` inside the exp table's window for every key and the largest term not
 //! underflowing. A public shift (the max-free softmax of `dark_attention_3proc`, `c = B` from the score bound) gives
-//! `e^(max_j s_j - B)` for the largest term, and on this model `B` is far above the typical row maximum (measured in
-//! `attn_rns_calibration`), so every weight of such a row underflows. The shift here is a secret approximate row
-//! maximum: a tournament over the row's scores, each node `max(a, b) = b + relu(a - b)` with `relu` read from a
-//! `spline_v2` table, all nodes of a tree level in one call (`ceil(log2 n)` levels for an `n`-key row). Softmax is
-//! exactly invariant under the shift, so the tournament's error does not reach the weights: it only moves the window.
-//! Each node errs by at most `eps_relu` (the table's interpolation error around the kink plus the output truncation's
-//! two units), so `|m - max_j s_j| <= L eps_relu` with `L = ceil(log2 max_ctx)`; [`AttnPlan::new`] asserts
-//! `L eps_relu <= 1`.
+//! `e^(max_j s_j - B)` for the largest term. On layer 3 `B = 41.9` and the row maxima of the prompt lie in
+//! `[1.9, 19.5]` (`attn_rns_calibration`), so the largest term of a row would be as small as `e^-40`: every weight of
+//! such a row underflows. The shift here is a secret approximate row maximum: a tournament over the row's scores, each
+//! node `max(a, b) = b + relu(a - b)` with `relu` read from a `spline_v2` table, all nodes of a tree level in one call
+//! (`ceil(log2 n)` levels for an `n`-key row). Softmax is exactly invariant under the shift, so the tournament's error
+//! does not reach the weights: it only moves the window. Each node errs by at most `eps_relu` (the table's
+//! interpolation error around the kink plus the output truncation's two units), so `|m - max_j s_j| <= L eps_relu`
+//! with `L = ceil(log2 max_ctx)`; [`AttnPlan::new`] asserts `L eps_relu <= 1` (`0.081` on layer 3).
 //!
-//! Windows (no range check is needed, because each is implied by a public bound on honest values; a corrupt custodian
-//! cannot move an authenticated value without failing a MAC check):
-//! - Scores. `qn_h = RoPE(16 y q_h * w_q)` with `y <= 1 / sqrt(|q_h|^2 + 256 eps)` (the Newton iteration approaches
-//!   `w^-1/2` from below, `RsqrtSite`), so `|qn_h|_2 <= 16 max|w_q| (1 + rho)` (RoPE is a rotation; `rho` covers its
-//!   coefficients' rounding at `2^-12` and the truncations), and likewise `kn`. Hence `|s| <= B = 16 max|w_q| max|w_k|
-//!   (1 + rho)^2` for every honest score, whatever the input: [`AttnPlan::score_bound`].
-//! - relu input `a - b` (two scores or running maxima): `|a - b| <= 2 B + L eps_relu`, inside `[-2^kw, 2^kw - h)`.
-//! - exp input `s - m`: in `[-(2 B + L eps_relu), L eps_relu]`, inside the window `[2 - 2^ke, 2)` (scaled by `2^-j`).
-//! - `S`: at least the largest term `e^(max - m) >= e^(-L eps_relu) > 1/4`, at most `max_ctx e^(L eps_relu)`; the
-//!   reciprocal's table covers `[1/4, W_s)`.
-//! - `sigmoid(gate)`: `|gate_j| <= |W_j|_2 |xn|_2 <= |W_j|_2 sqrt(D) max|ln_in|` (the rotation is orthonormal, the
-//!   RMSNorm output has norm `sqrt(D)` before its weights): [`AttnPlan::gate_bound`], public.
-//! - `y_qk`: `|q_h|^2 <= |W_h|_F^2 |xn|^2`, again public ([`AttnPlan::qk_ss_bound`]); the Newton steps are counted for
-//!   the calibrated lower end, below which `y` is under-converged (from below: the score bound still holds).
-//! - `y_in`: `|x0|^2` has no public bound (the residual stream); its window is a calibration precondition, as every
-//!   activation table of `layer_rns` ("nothing in the gate enforces the window"), with the margin stated in
-//!   [`AttnPlan::new`]. Outside it `spline_v2` reads a wrapped bucket, without an abort.
+//! ## Windows
+//! A corrupt custodian cannot move an authenticated value without failing a MAC check, so a window that holds for every
+//! honest value needs no range check. Two kinds:
+//! - Public bounds. Scores: `qn_h = RoPE(16 y q_h * w_q)`, and after at least one Newton step
+//!   `y <= 1 / sqrt(|q_h|^2 + 256 eps)` (the step `y (3 - w y^2) / 2` is at most `w^-1/2` for every `y >= 0`) as long as
+//!   the seed is below `sqrt(3 / w)`, which holds inside the site's window; so `|qn_h|_2 <= 16 max|w_q| (1 + rho)`
+//!   (RoPE is a rotation; `rho` covers its coefficients' rounding and the truncations), likewise `kn`, and
+//!   `|s| <= B = 16 max|w_q| max|w_k| (1 + rho)^2` ([`AttnPlan::score_bound`]; `lean/Hfhss/MaxFreeSoftmax.lean`,
+//!   `score_in_table`, is this bound for the fixed-point integers). From it: the relu input `a - b` (two scores or
+//!   running maxima) lies in `[-(2 B + L eps_relu), 2 B + L eps_relu]`, inside `[-2^kw, 2^kw - h)`; the exp input
+//!   `s - m` in `[-(2 B + L eps_relu), L eps_relu]`, inside `[2 - 2^ke, 2)` (scaled by `2^-j`); `S` at least the largest
+//!   term `e^(max - m) >= e^(-L eps_relu) > 1/4` and at most `max_ctx e^(L eps_relu)`, inside the reciprocal's table.
+//! - Calibrated ([`AttnCalib`], measured by `attn_rns_calibration` and widened, then the plan's margins): `|x0|^2` (the
+//!   residual stream has no public bound), `|q_h|^2` (the public bound `|W_h|_F^2 |xn|^2`, `5.6e6` on layer 3, would put
+//!   the typical head six orders of magnitude under the table's resolution) and `|gate|` (the public bound
+//!   `max_j |W_j|_2 sqrt(D) max|ln_in|` is `321` on layer 3, measured `9.3`; a sigmoid table that wide errs by about
+//!   `6e-4`). These are calibration preconditions as every activation table of `layer_rns` ("nothing in the gate
+//!   enforces the window"): outside them `spline_v2` reads a wrapped bucket, without an abort. Enforcing them would
+//!   abort on honest data past the calibration, an abort that depends on the data.
 //!
 //! ## Error of the attention weights
 //! With `e_j = e^(s_j - m)`, `w_j = e_j / S`, the computed `e^_j` (`|e^_j - e_j| <= eps_e`: table interpolation and
-//! truncations, amplified `2^j`-fold by the squarings), `S^ = sum_j e^_j` (exact, local) and `r^` with
-//! `|r^ S^ - 1| <= eps_r` (Newton residual plus truncations), the weights the output uses are `w^_j = e^_j r^`, and
-//! `sum_j |w^_j - w_j| <= (1 + eps_r) 2 n eps_e / S^ + eps_r` (`lean/Hfhss/RnsAttention.lean`,
-//! `softmax_weight_l1`), with `S^ >= e^(-L eps_relu) - n eps_e`. [`AttnPlan::weight_l1_bound`] evaluates it.
+//! truncations, amplified by the squarings), `S^ = sum_j e^_j` (exact, local) and `r` with `|r S^ - U| <= rho`
+//! (`U = 2^54`; Newton residual plus truncations), the weights the output uses are `e^_j r / U`, and
+//! `sum_j |e^_j r / U - w_j| <= rho / U + 2 n eps_e / S^` (`lean/Hfhss/RnsAttention.lean`, `softmax_weight_l1`), with
+//! `S^ >= e^(-L eps_relu) - n eps_e`. [`AttnPlan::weight_l1_bound`] evaluates it, and the layer-3 test checks the
+//! measured weights of every row against it.
 //!
 //! ## Cache and matrix products
 //! [`KvCache2`] keeps `kn` (after norm and RoPE) and `v16` per KV head, authenticated in both planes and pair-held by
