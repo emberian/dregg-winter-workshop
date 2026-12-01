@@ -134,6 +134,29 @@ pub mod b64 {
     }
 }
 
+/// serde adapter: `Option<Vec<u8>>` as optional standard base64.
+pub mod b64_opt {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(v: &Option<Vec<u8>>, s: S) -> Result<S::Ok, S::Error> {
+        match v {
+            Some(bytes) => s.serialize_str(&STANDARD.encode(bytes)),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<u8>>, D::Error> {
+        let opt = Option::<String>::deserialize(d)?;
+        opt.map(|s| {
+            STANDARD
+                .decode(s.as_bytes())
+                .map_err(serde::de::Error::custom)
+        })
+        .transpose()
+    }
+}
+
 /// serde adapter: `[u8; N]` as lowercase hex.
 pub mod hexser {
     use serde::{Deserialize, Deserializer, Serializer};

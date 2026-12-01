@@ -45,6 +45,9 @@ use tokio::sync::{mpsc, watch, Semaphore};
 const TOKEN_HEADERS: &[&str] = &["authorization", "x-api-key", "x-goog-api-key"];
 const IDEMPOTENCY_KEY: &str = "idempotency-key";
 const KEYGATE_REQUEST_ID: &str = "x-keygate-request-id";
+/// Base64-encoded guardrail verification receipt. Consumed by keygate at
+/// admission and never forwarded upstream.
+pub const KEYGATE_GUARDRAIL_RECEIPT: &str = "x-keygate-guardrail-receipt";
 /// Largest request head (request line and headers) the gateway reads.
 const MAX_HEAD_BYTES: usize = 128 << 10;
 
@@ -168,6 +171,7 @@ async fn route(
 
     let mut headers = Vec::new();
     let mut request_id = None;
+    let mut guardrail_receipt = None;
     let last_event_id = parts
         .headers
         .get("last-event-id")
@@ -180,6 +184,31 @@ async fn route(
     for (name, value) in &parts.headers {
         if TOKEN_HEADERS.contains(&name.as_str()) || name.as_str() == "last-event-id" {
             // The macaroon never travels upstream.
+            continue;
+        }
+        if name.as_str() == KEYGATE_GUARDRAIL_RECEIPT {
+            use base64::Engine;
+            if guardrail_receipt.is_some() {
+                return Err(Refusal::new(
+                    Code::BadRequest,
+                    "duplicate x-keygate-guardrail-receipt header",
+                ));
+            }
+            let text = value.to_str().map_err(|_| {
+                Refusal::new(
+                    Code::BadRequest,
+                    "invalid x-keygate-guardrail-receipt header",
+                )
+            })?;
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(text.trim().as_bytes())
+                .map_err(|_| {
+                    Refusal::new(
+                        Code::BadRequest,
+                        "invalid base64 in x-keygate-guardrail-receipt",
+                    )
+                })?;
+            guardrail_receipt = Some(decoded);
             continue;
         }
         let Ok(value) = value.to_str() else { continue };
@@ -235,6 +264,7 @@ async fn route(
         body: body.to_vec(),
         request_id,
         last_event_id,
+        guardrail_receipt,
     };
 
     match kind {
@@ -435,5 +465,184 @@ mod tests {
         assert_eq!(bearer(&headers).unwrap(), "kgm_abc");
         headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer kgm_xyz"));
         assert_eq!(bearer(&headers).unwrap(), "kgm_xyz");
+    }
+
+    /// #tooth: the HTTP gateway decodes `x-keygate-guardrail-receipt`, rejects
+    /// invalid/duplicate headers and bad receipts before touching upstream, and
+    /// strips the receipt header so it never travels upstream.
+    #[tokio::test]
+    async fn tooth_gateway_extracts_and_strips_guardrail_receipt_header() {
+        use crate::engine::BrokerOptions;
+        use crate::guardrail::GuardrailVerifier;
+        use base64::Engine;
+        use keygate_core::config::Config;
+        use keygate_core::macaroon::{Caveat, GuardrailPolicy};
+        use keygate_core::secret::SecretBytes;
+        use std::sync::Mutex;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct ExactReceiptVerifier(Vec<u8>);
+        impl GuardrailVerifier for ExactReceiptVerifier {
+            fn verify(
+                &self,
+                _policy: &GuardrailPolicy,
+                body: &[u8],
+                receipt: &[u8],
+            ) -> Result<(), String> {
+                if body == b"safe-payload" && receipt == self.0.as_slice() {
+                    Ok(())
+                } else {
+                    Err("receipt mismatch".into())
+                }
+            }
+        }
+
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let seen_heads = Arc::new(Mutex::new(Vec::<String>::new()));
+        let heads_bg = seen_heads.clone();
+        let upstream_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = upstream.accept().await else {
+                    return;
+                };
+                let mut head = Vec::new();
+                let mut b = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    if sock.read_exact(&mut b).await.is_err() {
+                        break;
+                    }
+                    head.push(b[0]);
+                }
+                heads_bg
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&head).to_ascii_lowercase());
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        Broker::init_state(dir.path()).unwrap();
+        let cfg = Config::parse(&format!(
+            "[broker]\ndeployment = \"development\"\n[services.api]\norigin = \"http://{upstream_addr}\"\nmethods = [\"POST\"]\nbuffered_paths = [\"/\"]\n"
+        ))
+        .unwrap();
+        let receipt_bytes = b"pq-guardrail-receipt-ok".to_vec();
+        let broker = Broker::open(
+            dir.path(),
+            cfg,
+            BrokerOptions {
+                guardrail_verifier: Some(Arc::new(ExactReceiptVerifier(receipt_bytes.clone()))),
+                ..BrokerOptions::default()
+            },
+        )
+        .unwrap();
+        let op = Caller { uid: None };
+        broker
+            .set(
+                Namespace::Service,
+                "api",
+                SecretBytes::new(b"gateway-guardrail-secret".to_vec()),
+                false,
+                false,
+                op,
+            )
+            .unwrap();
+        let policy = GuardrailPolicy {
+            policy_id: [1u8; 32],
+            descriptor_pin: [2u8; 32],
+            verifier_pk: [3u8; 32],
+        };
+        let token = broker
+            .mint("seat", None, vec![Caveat::GuardrailPolicy(policy)], op)
+            .unwrap();
+
+        let gw_listener = bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let gw_addr = gw_listener.local_addr().unwrap();
+        let gw_task = tokio::spawn(serve(broker, gw_listener));
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://{gw_addr}/v1/service/api/run");
+
+        // 1. Missing receipt -> 403 Denied
+        let r = client
+            .post(&url)
+            .bearer_auth(&token)
+            .body("safe-payload")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403);
+
+        // 2. Malformed base64 receipt -> 400 BadRequest
+        let r = client
+            .post(&url)
+            .bearer_auth(&token)
+            .header(KEYGATE_GUARDRAIL_RECEIPT, "!!!not-base64!!!")
+            .body("safe-payload")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400);
+
+        // 3. Duplicate receipt headers -> 400 BadRequest
+        let valid_b64 = base64::engine::general_purpose::STANDARD.encode(&receipt_bytes);
+        let r = client
+            .post(&url)
+            .bearer_auth(&token)
+            .header(KEYGATE_GUARDRAIL_RECEIPT, &valid_b64)
+            .header(KEYGATE_GUARDRAIL_RECEIPT, &valid_b64)
+            .body("safe-payload")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400);
+
+        // 4. Wrong receipt -> 403 Denied
+        let r = client
+            .post(&url)
+            .bearer_auth(&token)
+            .header(
+                KEYGATE_GUARDRAIL_RECEIPT,
+                base64::engine::general_purpose::STANDARD.encode(b"wrong"),
+            )
+            .body("safe-payload")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403);
+        assert!(seen_heads.lock().unwrap().is_empty());
+
+        // 5. Valid receipt -> 200 OK, and receipt header is stripped from upstream.
+        let r = client
+            .post(&url)
+            .bearer_auth(&token)
+            .header(KEYGATE_GUARDRAIL_RECEIPT, &valid_b64)
+            .body("safe-payload")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.text().await.unwrap(), "ok");
+        let heads = seen_heads.lock().unwrap();
+        assert_eq!(heads.len(), 1);
+        assert!(
+            !heads[0].contains(KEYGATE_GUARDRAIL_RECEIPT),
+            "{}",
+            heads[0]
+        );
+        assert!(
+            !heads[0].contains(&valid_b64.to_ascii_lowercase()),
+            "{}",
+            heads[0]
+        );
+
+        gw_task.abort();
+        upstream_task.abort();
     }
 }

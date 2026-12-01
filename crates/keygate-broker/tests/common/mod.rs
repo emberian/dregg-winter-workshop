@@ -401,6 +401,7 @@ pub fn call(token: &str, row: &str, method: &str, path: &str, body: &[u8]) -> Ca
         body: body.to_vec(),
         request_id: None,
         last_event_id: None,
+        guardrail_receipt: None,
     }
 }
 
