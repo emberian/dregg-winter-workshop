@@ -465,6 +465,7 @@ pub struct ChunkOut {
 pub fn forward_chunk<P: Proj>(m: &FullModel<P>, cache: &mut Cache, x0: &[f32], t: usize, logits_from: usize, keep_residuals: bool, mut rec: Option<&mut Recorder>) -> ChunkOut {
     assert_eq!(x0.len(), t * D);
     assert!(logits_from <= t);
+    assert_eq!(cache.layers.len(), m.layers.len(), "cache built for a different number of layers");
     if let Some(r) = rec.as_deref_mut() {
         r.layers.resize(m.layers.len(), Sites::default());
     }
@@ -944,13 +945,21 @@ mod tests {
         assert_eq!(Calib::from_json(&public.to_json()).unwrap(), public);
     }
 
+    /// The baseline's greedy ids: `greedy.ids` (schema bonsai27b-plaintext-baseline/v1), else the first `greedy_ids`.
     fn find_greedy_ids(j: &Json) -> Option<Vec<u32>> {
+        if let Some(a) = j.get("greedy").and_then(|g| g.get("ids")).and_then(Json::as_arr) {
+            return a.iter().map(|v| v.as_u64().map(|x| x as u32)).collect();
+        }
+        find_greedy_ids_key(j)
+    }
+
+    fn find_greedy_ids_key(j: &Json) -> Option<Vec<u32>> {
         if let Some(a) = j.get("greedy_ids").and_then(Json::as_arr) {
             return a.iter().map(|v| v.as_u64().map(|x| x as u32)).collect();
         }
         match j {
-            Json::Obj(kv) => kv.iter().find_map(|(_, v)| find_greedy_ids(v)),
-            Json::Arr(a) => a.iter().find_map(find_greedy_ids),
+            Json::Obj(kv) => kv.iter().find_map(|(_, v)| find_greedy_ids_key(v)),
+            Json::Arr(a) => a.iter().find_map(find_greedy_ids_key),
             _ => None,
         }
     }
