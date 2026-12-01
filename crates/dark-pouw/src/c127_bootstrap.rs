@@ -1514,13 +1514,13 @@ mod tests {
 
     #[test]
     fn linear_maps_decrypt_to_the_matrix_product_on_slots() {
-        let (toy, mut rng) = toy(3, 22);
+        let (toy, mut rng) = toy(5, 22);
         let gk = toy.galois_keys(&mut rng);
         for e in [2u32, 3] {
             let t = TOY_P.pow(e);
             let tr = toy.plain_tr(t).clone();
             let m = rand_plain(&mut rng, toy.len(), t);
-            let ct = toy.encrypt(&m, t, 2, &mut rng);
+            let ct = toy.encrypt(&m, t, 4, &mut rng);
             let v = tr.forward(&m);
             let random: Vec<Vec<u64>> = (0..toy.len()).map(|_| rand_plain(&mut rng, toy.len(), t)).collect();
             for (name, mat) in [
@@ -1636,6 +1636,7 @@ mod tests {
             let ct = encrypt_values(toy, &v, 0, &mut rng);
             let out = toy.refresh(&ct, mult, kit, RefreshMutation::None);
             assert!(out.lvl >= 1, "level {} left after the refresh", out.lvl);
+            eprintln!("refresh M = {mult}: noise digit bound B = {}, output level {}", toy.noise_digit_bound(), out.lvl);
             let client = toy.client_refresh(&ct, mult, out.lvl, &mut rng);
             let got = decrypt_values(toy, &out);
             assert_eq!(got, rounded(&v, mult), "M = {mult}");
