@@ -10,6 +10,8 @@ pub enum Pinned {
     NfaAbsenceKth20,
     /// `compileNfaAbsenceDescriptor akiaNfa 7`.
     NfaAbsenceAkia,
+    /// `compileBuchiProgressDescriptor 4 5 6`.
+    BuchiProgress,
     /// `compileTropicalDualDescriptor 4 3 10` (`Dsig.Emit.Certs.lpEmittedDescriptors`).
     TropicalDualE16V8,
     /// `compileFarkasDescriptor 3 3 10` (`Dsig.Emit.Certs.lpEmittedDescriptors`).
@@ -27,9 +29,10 @@ pub enum Pinned {
 }
 
 impl Pinned {
-    pub const ALL: [Pinned; 9] = [
+    pub const ALL: [Pinned; 10] = [
         Pinned::NfaAbsenceKth20,
         Pinned::NfaAbsenceAkia,
+        Pinned::BuchiProgress,
         Pinned::TropicalDualE16V8,
         Pinned::FarkasR8V3,
         Pinned::LpBoundR16V3,
@@ -43,6 +46,7 @@ impl Pinned {
         match self {
             Pinned::NfaAbsenceKth20 => "nfa_absence_kth20",
             Pinned::NfaAbsenceAkia => "nfa_absence_akia",
+            Pinned::BuchiProgress => "buchi_progress",
             Pinned::TropicalDualE16V8 => "tropical_dual_e16_v8",
             Pinned::FarkasR8V3 => "farkas_r8_v3",
             Pinned::LpBoundR16V3 => "lp_bound_r16_v3",
@@ -58,11 +62,15 @@ impl Pinned {
         match self {
             Pinned::NfaAbsenceKth20 => (
                 include_bytes!("../descriptors/nfa_absence_kth20.dsig.cbor"),
-                "9193f6b1efa83f6c3a34b442ada3cb0b21193e04889c9b6d7cb1af7760dda0e3",
+                "f8e45a3c4ebdf50bb98e9cc5dcad1b3fc40e303fc75d5556de65f09da9784d45",
             ),
             Pinned::NfaAbsenceAkia => (
                 include_bytes!("../descriptors/nfa_absence_akia.dsig.cbor"),
-                "5589a77da1c95ef080dcd7a5b768501c99da38d47d2015fed0afc85854ad0330",
+                "4c96e225acbe0b416d53b2f46426a7731a638a13f300c50ad213febe99441c89",
+            ),
+            Pinned::BuchiProgress => (
+                include_bytes!("../descriptors/buchi_progress.dsig.cbor"),
+                "d66a3810ca1a1d6aba7538dbe721b4c4e975c7543a1ca0d5929fb7363eff2d8b",
             ),
             Pinned::TropicalDualE16V8 => (
                 include_bytes!("../descriptors/tropical_dual_e16_v8.dsig.cbor"),

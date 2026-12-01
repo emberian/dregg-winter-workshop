@@ -1,13 +1,19 @@
 //! `regex`: agreement with Python `re.search`, and the user-NFA pipeline
-//! regex -> spec -> `dsig-emit nfa` -> pinned descriptor -> HVZK absence proof.
+//! regex -> spec -> `dsig-emit nfa` -> pinned descriptor -> bound HVZK absence proof.
 
-use dsig_certs::nfa_absence::NfaAbsenceCircuit;
+use dsig_certs::nfa_absence::{NfaAbsenceCircuit, WordSalt};
 use dsig_certs::regex::compile_search;
+use dsig_field::Fp;
 use dsig_field::rng::XofRng;
 use dsig_piop::ZkVerifyError;
 
 fn unhex(s: &str) -> Vec<u8> {
     (0..s.len() / 2).map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).expect("hex")).collect()
+}
+
+fn salt(seed: [u8; 32]) -> WordSalt {
+    let mut rng = XofRng::from_seed(seed);
+    core::array::from_fn(|_| rng.fp())
 }
 
 #[test]
@@ -40,7 +46,7 @@ fn malformed_patterns_rejected() {
 
 const AWS_SPEC: &str = include_str!("kat/aws_access_key.nfa");
 const AWS_CBOR: &[u8] = include_bytes!("kat/aws_access_key.dsig.cbor");
-const AWS_PIN: &str = "e86ad86f2757fbe6332c44e5d411895c116c814f6dac3618afdcce74d168a8ab";
+const AWS_PIN: &str = "f5f65a28762bc0af408801eed41d9d23c5810dae5e625698be9e1d13f678585c";
 
 fn aws() -> (NfaAbsenceCircuit, dsig_certs::regex::ByteClasses) {
     let (nfa, classes) = compile_search("AKIA[A-Z0-9]{16}").expect("regex");
@@ -56,7 +62,14 @@ fn user_regex_descriptor_proves_clean_config() {
     assert!(doc.len() <= c.capacity());
     let w = classes.classify(doc);
     let tr = c.trace(&w).expect("no access key in this document");
-    c.verify(&c.prove(&tr, &mut XofRng::from_seed([1; 32]))).expect("verifies");
+    let s = salt([42; 32]);
+    let (commit, proof) = c.prove(&tr, &s, &mut XofRng::from_seed([1; 32]));
+    assert_eq!(commit, c.commit_word(&w, &s));
+    c.verify(&commit, &proof).expect("verifies");
+
+    let mut bad = commit;
+    bad[3] += Fp::ONE;
+    assert!(c.verify(&bad, &proof).is_err(), "wrong commitment must fail");
 }
 
 #[test]
@@ -66,22 +79,32 @@ fn tooth_user_regex_leak_cannot_be_hidden() {
     let w = classes.classify(doc);
     assert!(c.nfa().accepts(&w));
     assert!(c.trace(&w).is_none());
-    // Drop the accepting state from every honest reachable set.
+    let s = salt([43; 32]);
+    let leak_commit = c.commit_word(&w, &s);
+
+    // Forgery A: empty word against leak commitment must fail.
+    let empty_tr = c.trace(&[]).expect("empty absent");
+    let (_, empty_proof) = c.prove(&empty_tr, &s, &mut XofRng::from_seed([2; 32]));
+    assert!(c.verify(&leak_commit, &empty_proof).is_err());
+
+    // Forgery B: drop the accepting state from every honest reachable set.
     let a = c.nfa();
     let pad = a.alphabet();
     let acc = a.accept().iter().next().expect("one accepting state");
     let mut tr = dsig_certs::nfa_absence::Trace { sym: vec![], cur: vec![], nxt: vec![] };
-    let mut s = a.init().clone();
+    let mut st = a.init().clone();
     for i in 0..c.capacity() {
         let x = w.get(i).copied().unwrap_or(pad);
-        let mut t = if x == pad { s.clone() } else { a.step_set(&s, x) };
+        let mut t = if x == pad { st.clone() } else { a.step_set(&st, x) };
         t.remove(acc);
         tr.sym.push(x);
-        tr.cur.push(s);
+        tr.cur.push(st);
         tr.nxt.push(t.clone());
-        s = t;
+        st = t;
     }
-    assert!(matches!(c.verify(&c.prove(&tr, &mut XofRng::from_seed([2; 32]))), Err(ZkVerifyError::Zerocheck { .. })));
+    let (fc, fp) = c.prove(&tr, &s, &mut XofRng::from_seed([2; 32]));
+    assert_eq!(fc, leak_commit);
+    assert!(matches!(c.verify(&fc, &fp), Err(ZkVerifyError::Zerocheck { .. })));
 }
 
 #[test]
