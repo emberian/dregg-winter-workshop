@@ -304,7 +304,7 @@ pub(super) fn gate_bytes(t: &VecSplineTable, n: usize) -> Vec<(&'static str, u64
     let nbit = dealt_bits(t.frac_bits) as u64;
     let nsq = squared_per_elem(t) as u64;
     vec![
-        ("keys", 2 * (Vdpf2Key::key_bytes(t.k_bits, 2 * l, 2 * l) as u64 - 16) * n),
+        ("keys", 2 * (Vdpf2Key::key_bytes(t.k_bits, spline_leaf_bits(), 2 * l, 2 * l) as u64 - 16) * n),
         ("dealt", 8 * 4 * nbit * n + 8 * 4),
         ("opening", 80 * n),
         ("mac_half", 8 * 4),
@@ -334,6 +334,19 @@ fn decompose(a: u64, b: u64, fb: usize, kb: usize, hint: bool) -> DealtElem {
 thread_local! {
     /// Test only: every batch coin is `1` (a fixed combination), for the deviations aimed at the batching.
     pub(super) static FIXED_COINS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test only: keys with eight slots per leaf (the `aes_ggm` layout), for the deviations that need slots in a leaf.
+    pub(super) static LEAF8: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Slots per key leaf, as `log2`: one slot (`0`). A leaf correction costs `8 S (4 l)` bytes and a tree level `16`, so
+/// with the spline's `4 l`-word payload one slot per leaf is the smallest key (eight slots cost `64 (4 l) - 48` more
+/// bytes per evaluator: `1,248` per gate at `l = 3`). With one slot the two planes' points cannot differ inside one key.
+fn spline_leaf_bits() -> usize {
+    #[cfg(test)]
+    if LEAF8.with(|f| f.get()) {
+        return 3;
+    }
+    0
 }
 
 /// `n` coins per plane from a stream (uniform `Fp61`, uniform `m61`).
@@ -487,7 +500,8 @@ impl Party {
         let pv_top = self.pair_value(d, a, &ints(&av, &topf)).add(&self.pair_value(d, b, &ints(&bv, &topf)));
         let pv_low = self.pair_value(d, a, &ints(&av, &lowf)).add(&self.pair_value(d, b, &ints(&bv, &lowf)));
 
-        let kb_cw = Vdpf2Key::key_bytes(kbits, 2 * l, 2 * l) - 16;
+        let lbits = spline_leaf_bits();
+        let kb_cw = Vdpf2Key::key_bytes(kbits, lbits, 2 * l, 2 * l) - 16;
         const CH: usize = 256;
         let chunks = n.div_ceil(CH);
         // Plane-`q` table columns: the integer coefficients (centered lift of the `Fp61` ones) modulo `m61`.
@@ -499,7 +513,11 @@ impl Party {
         let (y, dealt, sc, chp, chq) = if me == d {
             let mut el: Vec<DealtElem> = (0..n).map(|i| decompose(av[i], bv[i], fb, kb, hint)).collect();
             self.dealer_deviations(&mut el, &av, &bv, fb, kb);
-            let live_blend = self.tamper.as_deref() == Some("rs_blend") && !self.tamper_fired;
+            let live_two = self.tamper.as_deref() == Some("rs_two_point") && !self.tamper_fired;
+            if live_two {
+                self.fire("rs_two_point");
+            }
+            let live_blend = lbits == 3 && self.tamper.as_deref() == Some("rs_blend") && !self.tamper_fired;
             if live_blend {
                 self.fire("rs_blend");
             }
@@ -532,7 +550,14 @@ impl Party {
                         // The MAC half only (plane `p`): the value half is honest.
                         bp[l] = FP::add(bp[l], 1);
                     }
-                    let (mut ka, _kb) = vdpf2_gen_split(g, kbits, e.alpha, e.alpha_q, &bp, &bq, seed_a, seed_b);
+                    let (mut ka, _kb) = vdpf2_gen_split(g, kbits, lbits, e.alpha, e.alpha_q, &bp, &bq, seed_a, seed_b);
+                    if live_two && i == 0 {
+                        // Flip the last level's control-bit correction on the side away from `alpha`: `alpha`'s sibling
+                        // leaf then also takes the leaf correction, a key with support on two points.
+                        let lvl = kbits - lbits - 1;
+                        let side = 1 - ((e.alpha >> lbits) & 1);
+                        ka.t_cw_packed ^= 1u64 << (2 * lvl + side);
+                    }
                     if live_blend && i == 0 {
                         // `e_alpha + delta e_j - delta e_(j+1)` on plane `p`'s value component 0 (`j = alpha mod 8`); the
                         // vector still sums to one, and the MAC half is left as it was.
@@ -626,7 +651,7 @@ impl Party {
                         let ti = tab(i);
                         let mut root = roots[i];
                         root[0] &= 0xfe;
-                        let key = Vdpf2Key::from_cw_bytes(kbits, 2 * l, 2 * l, party_bit, root, &cws[i * kb_cw..(i + 1) * kb_cw]).expect("malformed spline key");
+                        let key = Vdpf2Key::from_cw_bytes(kbits, lbits, 2 * l, 2 * l, party_bit, root, &cws[i * kb_cw..(i + 1) * kb_cw]).expect("malformed spline key");
                         vdpf2_eval_full_into(g, &key, &mut fp_, &mut fq_, &mut scr);
                         let hat = hats[i];
                         let top = (hat >> fb) as usize;
@@ -800,7 +825,7 @@ impl Party {
                 let c = (s >> fb) as i128;
                 let rp = ((av[i] >> fb) + (bv[i] >> fb)) as i128 + (1 - c);
                 let alpha_w = (kb as i128 - rp.rem_euclid(kb as i128)).rem_euclid(kb as i128) as usize;
-                planes.0 || alpha_w >> 3 == el[i].alpha >> 3
+                planes.0 || (alpha_w >> spline_leaf_bits() == el[i].alpha >> spline_leaf_bits() && alpha_w != el[i].alpha)
             });
             let Some(i) = pick else { continue };
             self.fire(cls);
@@ -1163,6 +1188,8 @@ mod tests {
         cubic: bool,
         /// Every batch coin `1`: the weakened checker for deviations aimed at the batching.
         fixed_coins: bool,
+        /// Keys with eight slots per leaf (deviations that move a point inside a leaf).
+        leaf8: bool,
     }
 
     /// An owned `SplineSpec`, with `spline_to_v2`'s `(out_frac, out_int_bits)` when the output is truncated.
@@ -1238,6 +1265,7 @@ mod tests {
                     p.checks.mac = !cfg.weaken_mac;
                     p.checks.bits = !cfg.weaken_bits;
                     FIXED_COINS.with(|f| f.set(cfg.fixed_coins));
+                    LEAF8.with(|f| f.set(cfg.leaf8));
                     if let Some((class, who)) = cfg.tamper {
                         if who == id || who == 3 {
                             p.tamper = Some(class.into());
@@ -1540,14 +1568,18 @@ mod tests {
             ("rs_payload", bind, false, true),
             // The MAC half + 1 (plane p): the MAC-half check, and every MAC check of the key output's forms.
             ("rs_mac", bind_mac, true, false),
-            // A blended key (plane p value half): the one-hot check, and the MAC checks (the MAC half is unchanged).
-            ("rs_blend", bind_mac, false, true),
+            // A blended key (plane p value half, two slots of alpha's leaf; eight-slot keys): the one-hot check, and the
+            // MAC checks (the MAC half is unchanged).
+            ("rs_blend", Cfg { leaf8: true, ..bind_mac }, false, true),
+            // A key with support on two points (alpha's sibling leaf takes the leaf correction too): the one-hot check.
+            ("rs_two_point", bind_mac, false, true),
             // The dealer keys and authenticates with q_da + 2^F: the pair-value MAC and the point check.
             ("rs_dealer_q", bind_mac, false, true),
             // An evaluator shifts by q_ab + 2^F: its key share is read one bucket off; the output's MAC check.
             ("rs_eval_q", mac, false, true),
-            // Plane-mixed carry: plane q deals the wrong carry (key, payload, bits of that plane follow it).
-            ("rs_carry_q", bits, false, true),
+            // Plane-mixed carry: plane q deals the wrong carry (key, payload, bits of that plane follow it; the plane-q point
+            // moves inside alpha's leaf, so eight-slot keys).
+            ("rs_carry_q", Cfg { leaf8: true, ..bits }, false, true),
             // Plane-mixed payload: plane q reads r_low + 1.
             ("rs_payload_q", bind, false, true),
             // Aimed at the batch: two elements deal the bits (and payloads) of S + 1 and S - 1, errors that cancel in a
