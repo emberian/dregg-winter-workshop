@@ -36,7 +36,7 @@ url = "2"
 zeroize = "1"
 
 [workspace.lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "deny"
 
 [profile.release]
 panic = "abort"
