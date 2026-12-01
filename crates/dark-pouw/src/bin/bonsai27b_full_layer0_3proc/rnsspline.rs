@@ -1589,7 +1589,7 @@ mod tests {
             for (first, x0) in [("steep", X_STEEP), ("flat", X_FLAT)] {
                 let tag = format!("dev-{class}-{first}");
                 let ts = trials(x0);
-                let real = run(&tag, Cfg { tamper: Some((class, 3)), ..Default::default() }, &spec, &ts);
+                let real = run(&tag, Cfg { tamper: Some((class, 3)), leaf8: weak.leaf8, ..Default::default() }, &spec, &ts);
                 assert!(real.iter().all(|o| *o == Outcome::Abort), "{class} ({first} first): the real checker did not abort: {real:?}");
                 let w = run(&tag, Cfg { tamper: Some((class, 3)), ..weak }, &spec, &ts);
                 let mut out_of_band = 0;
