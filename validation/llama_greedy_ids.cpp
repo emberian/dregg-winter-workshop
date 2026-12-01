@@ -3,6 +3,7 @@
 //
 //   llama_greedy_ids <model.gguf> <threads> <n_gpu_layers> <n_gen> <reps> <id,id,...>
 //
+// n_gpu_layers = 0 runs on the CPU alone (no device list, no op offload); > 0 uses the default devices.
 // Greedy is argmax over the full logit row (first index on a tie), no sampler. One untimed warm-up pass over the
 // prompt, then `reps` timed repetitions from an empty context; the ids of every repetition must agree.
 // Build against a llama.cpp tree: g++ -O2 -std=c++17 llama_greedy_ids.cpp -I<tree>/include -I<tree>/ggml/include
@@ -51,6 +52,9 @@ int main(int argc, char ** argv) {
     llama_backend_init();
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = ngl;
+    // n_gpu_layers = 0 means CPU only: no GPU device at all, so a GPU build does not offload batch ops either
+    ggml_backend_dev_t no_devices[1] = { nullptr };
+    if (ngl == 0) mp.devices = no_devices;
     llama_model * model = llama_model_load_from_file(path, mp);
     if (!model) { fprintf(stderr, "cannot load %s\n", path); return 2; }
     const llama_vocab * vocab = llama_model_get_vocab(model);
@@ -65,6 +69,7 @@ int main(int argc, char ** argv) {
     cp.n_ubatch = 512;
     cp.n_threads = threads;
     cp.n_threads_batch = threads;
+    if (ngl == 0) cp.op_offload = false;
     llama_context * ctx = llama_init_from_model(model, cp);
     if (!ctx) { fprintf(stderr, "cannot create context\n"); return 2; }
 
