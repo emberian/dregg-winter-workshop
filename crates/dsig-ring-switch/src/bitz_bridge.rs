@@ -63,16 +63,14 @@
 //! * `correction_gkr`, `split[1]`, `mask_rounds`, `mask_eval`, `mask_opening`: functions of the
 //!   mask bits, which are tied to the witness through `hat = mu + b`.
 //!
-//! Closing this is designed in [`crate::bitz_zk`], whose status table says which parts exist:
-//! the characteristic-2 masked sumcheck (`dsig_binfield::zk_sumcheck`), the masked GKR layers
-//! ([`crate::bitz_gkr::prove_zk`]) and a hiding commitment for `GF(2^320)`-valued masks
-//! (`dsig_binfield::zk_pcs`, `dsig_binfield::zk_masks`), the leaf reduction with blinding cells
-//! ([`zk_leaf`]) and the hiding bit-table opening (`dsig_binfield::zk_bitpcs`) exist with tests
-//! and per-component Lean simulators at fixed coins. The composed `prove`/`verify` does not
-//! exist, no composed zero-knowledge theorem exists, and this bridge uses none of them. The
-//! route designed to be zero knowledge for this claim is [`crate::prove_ring_switch`], which
-//! commits every bit as an `Fp61` element. It is zero knowledge by construction; its composition
-//! is not mechanised either.
+//! Closing this is implemented in [`crate::bitz_bridge::zk`] (designed in [`crate::bitz_zk`]):
+//! [`crate::bitz_bridge::zk::commit_and_open_zk`] and [`crate::bitz_bridge::zk::verify_opening_zk`]
+//! compose the masked integer round, both zero-knowledge grand-product GKRs
+//! ([`crate::bitz_gkr::prove_zk`]), the blinded leaf reduction ([`zk_leaf`]), and one shared hiding
+//! opening over [`dsig_binfield::zk_pcs`] + [`dsig_binfield::zk_bitpcs`]. Its composed HVZK bound
+//! is mechanised in Lean (`Dsig.Crypto.BitzZkHvzk.bridge_hvzk`, interactive model with ideal
+//! commitments and named hypotheses listed there). The alternative route over `Fp61` commitments is
+//! [`crate::prove_ring_switch`].
 
 use std::sync::OnceLock;
 

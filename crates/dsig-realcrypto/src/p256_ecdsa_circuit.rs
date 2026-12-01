@@ -535,6 +535,18 @@ impl Fill {
         }
     }
 
+    /// Populate all committed/public columns of `table_name` in `desc` by column name (handles
+    /// descriptors with shifted preprocessed columns or changed Public/Committed interface kinds).
+    pub(crate) fn fill_witness_by_name(&self, table_name: &str, desc: &PiopDescriptor, wit: &mut Witness<'_>) {
+        let (_, t) = desc.table(table_name).expect("table");
+        for c in t.columns() {
+            if matches!(c.kind(), ColumnKind::Committed | ColumnKind::Public) {
+                let src = self.col(c.name());
+                wit.set(t.name(), c.name(), self.cols[src].clone()).expect("column");
+            }
+        }
+    }
+
     fn fill_public(&self, desc: &PiopDescriptor, p: &mut PublicInputs<'_>) {
         let t = &desc.tables()[self.table];
         for (i, c) in t.columns().iter().enumerate() {
@@ -592,6 +604,15 @@ pub struct Assignment {
 impl Assignment {
     fn gated(&self) -> [(&'static str, &Fill); 3] {
         [("ec", &self.ec), ("fin", &self.fin), ("key", &self.key)]
+    }
+
+    pub(crate) fn fill_into_by_name(&self, desc: &PiopDescriptor, wit: &mut Witness<'_>) {
+        self.ec.fill_witness_by_name("ec", desc, wit);
+        self.fin.fill_witness_by_name("fin", desc, wit);
+        self.key.fill_witness_by_name("key", desc, wit);
+        if let Some(rng) = &self.rng {
+            rng.fill_witness_by_name("rng", desc, wit);
+        }
     }
 }
 

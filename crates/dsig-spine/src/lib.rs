@@ -39,3 +39,11 @@ pub mod zk;
 
 pub use layout::{Layout, LayoutError, SegId, Segment};
 pub use spine::{Claim, CoProver, CoVerifier, SpineError, SpineOpening, SpineProver, SpineVerifier, Bits};
+pub use zk::{
+    Blinding, ZkBits, ZkClaim, ZkCoProver, ZkCoVerifier, ZkOpening, ZkProved, ZkSpineError, ZkSpineProver,
+    ZkSpineVerifier,
+};
+/// Salted, hiding binary-table spine prover over [`dsig_binfield::zk_bitpcs`] and [`dsig_binfield::zk_pcs`].
+pub type HidingSpineProver = ZkSpineProver;
+/// Verifier corresponding to [`HidingSpineProver`].
+pub type HidingSpineVerifier = ZkSpineVerifier;

@@ -38,12 +38,13 @@
 //!
 //! The salted Merkle layer and Fiat–Shamir are not modelled.
 
-use dsig_binfield::poly::{eq_eval, eq_table, fold};
+use dsig_binfield::poly::{eq_at_index, eq_eval, eq_table, fold};
 use dsig_binfield::zk_bitpcs::{self, LANE_VARS, ZkBitCommitment, ZkBitParams, ZkBitProof, ZkBitState};
 use dsig_binfield::zk_masks::{MaskBank, MaskLayout, dense_queries, sumcheck_queries};
 use dsig_binfield::zk_pcs::{self, ZkCommitment, ZkPcsParams, ZkPcsProof, ZkProverState};
 use dsig_binfield::zk_sumcheck::{self, Char2Mask, MaskQueries, RoundOracle, ZkSumcheckProof};
 use dsig_binfield::{BinExt, BinTranscript, GF2_64};
+use dsig_field::par;
 use dsig_field::rng::XofRng;
 
 use crate::layout::Layout;
@@ -139,32 +140,73 @@ pub enum ZkSpineError<E> {
     Coprocessor(E),
 }
 
-/// `GF(2)`-rank of a list of vectors of `width` field elements each, as `320 width`-bit vectors.
-pub fn gf2_rank_wide(vectors: &[Vec<BinExt>], width: usize) -> usize {
-    let words = 5 * width;
-    let bits = 320 * width;
-    let mut basis: Vec<(Vec<u64>, usize)> = Vec::new();
-    for v in vectors {
-        let mut x: Vec<u64> = v.iter().flat_map(|e| e.0.iter().map(|g| g.0)).collect();
-        debug_assert_eq!(x.len(), words);
-        for (b, p) in &basis {
-            if (x[p / 64] >> (p % 64)) & 1 == 1 {
-                x.iter_mut().zip(b).for_each(|(a, c)| *a ^= c);
+fn gf2_insert_wide(basis: &mut Vec<(Vec<u64>, usize)>, v: &[BinExt], bits: usize) -> bool {
+    let mut x: Vec<u64> = v.iter().flat_map(|e| e.0.iter().map(|g| g.0)).collect();
+    for (b, p) in basis.iter() {
+        if (x[p / 64] >> (p % 64)) & 1 == 1 {
+            x.iter_mut().zip(b).for_each(|(a, c)| *a ^= c);
+        }
+    }
+    if let Some(p) = (0..bits).find(|&p| (x[p / 64] >> (p % 64)) & 1 == 1) {
+        for (b, _) in basis.iter_mut() {
+            if (b[p / 64] >> (p % 64)) & 1 == 1 {
+                b.iter_mut().zip(&x).for_each(|(a, c)| *a ^= c);
             }
         }
-        if let Some(p) = (0..bits).find(|&p| (x[p / 64] >> (p % 64)) & 1 == 1) {
-            for (b, _) in basis.iter_mut() {
-                if (b[p / 64] >> (p % 64)) & 1 == 1 {
-                    b.iter_mut().zip(&x).for_each(|(a, c)| *a ^= c);
-                }
-            }
-            basis.push((x, p));
-            if basis.len() == bits {
-                break;
-            }
+        basis.push((x, p));
+    }
+    basis.len() == bits
+}
+
+/// `GF(2)`-rank of a list of vectors of `width` field elements each, as `320 width`-bit vectors.
+pub fn gf2_rank_wide(vectors: &[Vec<BinExt>], width: usize) -> usize {
+    let bits = 320 * width;
+    let mut basis: Vec<(Vec<u64>, usize)> = Vec::with_capacity(bits);
+    for v in vectors {
+        debug_assert_eq!(v.len(), width);
+        if gf2_insert_wide(&mut basis, v, bits) {
+            break;
         }
     }
     basis.len()
+}
+
+/// Prefix-first streaming joint `GF(2)`-rank check for stacked `{ (eq(z_0, y), ..., eq(z_{t-1}, y)) }_y`:
+/// avoids allocating a `2^m` `eq_table` for large `m` while preserving exact rank equivalence.
+fn eq_joint_spans_gf320(points: &[&[BinExt]]) -> bool {
+    if points.is_empty() {
+        return true;
+    }
+    let m = points[0].len();
+    if points.iter().any(|p| p.len() != m) {
+        return false;
+    }
+    let width = points.len();
+    let target_bits = 320 * width;
+    if m < 63 && (1usize << m) < target_bits {
+        return false;
+    }
+    let prefix_vars = m.min((target_bits.next_power_of_two().trailing_zeros() as usize + 1).max(10));
+    let lo_tables: Vec<Vec<BinExt>> = points.iter().map(|z| eq_table(&z[..prefix_vars])).collect();
+    let hi_vars = m - prefix_vars;
+    let max_slices: usize = if hi_vars >= 20 { 1 << 20 } else { 1usize << hi_vars };
+    let mut basis: Vec<(Vec<u64>, usize)> = Vec::with_capacity(target_bits);
+    let mut row = vec![BinExt::ZERO; width];
+    for y_hi in 0..max_slices {
+        let scales: Vec<BinExt> = points.iter().map(|z| eq_at_index(&z[prefix_vars..], y_hi)).collect();
+        if scales.iter().all(|&s| s == BinExt::ZERO) {
+            continue;
+        }
+        for y_lo in 0..(1usize << prefix_vars) {
+            for (slot, (t, &sc)) in row.iter_mut().zip(lo_tables.iter().zip(&scales)) {
+                *slot = t[y_lo] * sc;
+            }
+            if gf2_insert_wide(&mut basis, &row, target_bits) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// A segment-blinded claim's condition.
@@ -173,7 +215,7 @@ pub fn segment_blinding_holds(point: &[BinExt], coord: usize, span: &core::ops::
         && span.end <= point.len()
         && !span.contains(&coord)
         && point[coord] != BinExt::ZERO
-        && gf2_rank_wide(&eq_table(&point[span.clone()]).into_iter().map(|e| vec![e]).collect::<Vec<_>>(), 1) == 320
+        && zk_bitpcs::eq_spans_gf320(&point[span.clone()])
 }
 
 /// The joint condition for the table-blinded claims at `points` and the lanes of the final
@@ -195,11 +237,10 @@ pub fn table_blinding_holds(points: &[&[BinExt]], rho: &[BinExt]) -> bool {
             return false;
         }
     }
-    let rows_rho = eq_table(&rho[LANE_VARS..n - 1]);
-    let rows: Vec<Vec<BinExt>> = points.iter().map(|z| eq_table(&z[LANE_VARS..n - 1])).collect();
-    let vectors: Vec<Vec<BinExt>> =
-        (0..rows_rho.len()).map(|y| core::iter::once(rows_rho[y]).chain(rows.iter().map(|r| r[y])).collect()).collect();
-    gf2_rank_wide(&vectors, points.len() + 1) == 320 * (points.len() + 1)
+    let mut spans: Vec<&[BinExt]> = Vec::with_capacity(points.len() + 1);
+    spans.push(&rho[LANE_VARS..n - 1]);
+    spans.extend(points.iter().map(|z| &z[LANE_VARS..n - 1]));
+    eq_joint_spans_gf320(&spans)
 }
 
 /// The blinding region a segment-blinded claim reads, as a sub-cube: every coordinate outside
@@ -288,12 +329,8 @@ pub fn group_blinding_holds(points: &[Vec<BinExt>]) -> bool {
     if points.len() == 1 {
         return true;
     }
-    let tables: Vec<Vec<BinExt>> = points.iter().map(|z| eq_table(z)).collect();
-    if tables.iter().any(|t| t.len() != tables[0].len()) {
-        return false;
-    }
-    let vectors: Vec<Vec<BinExt>> = (0..tables[0].len()).map(|y| tables.iter().map(|t| t[y]).collect()).collect();
-    gf2_rank_wide(&vectors, points.len()) == 320 * points.len()
+    let slices: Vec<&[BinExt]> = points.iter().map(Vec::as_slice).collect();
+    eq_joint_spans_gf320(&slices)
 }
 
 fn check_claims<E>(claims: &[ZkClaim], table_vars: usize) -> Result<(), ZkSpineError<E>> {
@@ -310,28 +347,90 @@ fn check_claims<E>(claims: &[ZkClaim], table_vars: usize) -> Result<(), ZkSpineE
     Ok(())
 }
 
-/// The masked batching sumcheck's witness: `m · W` over the table.
-struct BatchOracle {
-    m: Vec<BinExt>,
+/// The masked batching sumcheck's witness: `m · W` over the table. Round 0 reads packed bit words
+/// directly without allocating a `2^n`-element `Vec<BinExt>` for `m`.
+enum BatchM<'a> {
+    Bits(&'a [u64]),
+    Folded(Vec<BinExt>),
+}
+
+struct BatchOracle<'a> {
+    m: BatchM<'a>,
     w: Vec<BinExt>,
 }
 
-impl RoundOracle for BatchOracle {
+impl RoundOracle for BatchOracle<'_> {
     fn round_evals(&mut self, degree: usize) -> Vec<BinExt> {
         assert_eq!(degree, 2);
-        let (mut e0, mut e1, mut e2) = (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO);
         let x2 = <BinExt as dsig_field::Field>::domain_node(2);
-        for j in 0..self.m.len() / 2 {
-            let (m0, m1, w0, w1) = (self.m[2 * j], self.m[2 * j + 1], self.w[2 * j], self.w[2 * j + 1]);
-            e0 += m0 * w0;
-            e1 += m1 * w1;
-            e2 += (m0 + x2 * (m1 + m0)) * (w0 + x2 * (w1 + w0));
-        }
+        let one_plus_x2 = BinExt::ONE ^ x2;
+        let half = self.w.len() / 2;
+        let (e0, e1, e2) = match &self.m {
+            BatchM::Bits(words) => par::fold_range(
+                half,
+                1 << 12,
+                || (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO),
+                |(mut a0, mut a1, mut a2), j| {
+                    let b0 = (words[j / 32] >> (2 * (j % 32))) & 1 == 1;
+                    let b1 = (words[j / 32] >> (2 * (j % 32) + 1)) & 1 == 1;
+                    let (w0, w1) = (self.w[2 * j], self.w[2 * j + 1]);
+                    if b0 {
+                        a0 += w0;
+                    }
+                    if b1 {
+                        a1 += w1;
+                    }
+                    let m2 = match (b0, b1) {
+                        (false, false) => BinExt::ZERO,
+                        (true, false) => one_plus_x2,
+                        (false, true) => x2,
+                        (true, true) => BinExt::ONE,
+                    };
+                    if m2 != BinExt::ZERO {
+                        a2 += m2 * (w0 + x2 * (w1 + w0));
+                    }
+                    (a0, a1, a2)
+                },
+                |(x0, x1, x2), (y0, y1, y2)| (x0 + y0, x1 + y1, x2 + y2),
+            ),
+            BatchM::Folded(m) => par::fold_range(
+                half,
+                1 << 12,
+                || (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO),
+                |(mut a0, mut a1, mut a2), j| {
+                    let (m0, m1, w0, w1) = (m[2 * j], m[2 * j + 1], self.w[2 * j], self.w[2 * j + 1]);
+                    a0 += m0 * w0;
+                    a1 += m1 * w1;
+                    a2 += (m0 + x2 * (m1 + m0)) * (w0 + x2 * (w1 + w0));
+                    (a0, a1, a2)
+                },
+                |(x0, x1, x2), (y0, y1, y2)| (x0 + y0, x1 + y1, x2 + y2),
+            ),
+        };
         vec![e0, e1, e2]
     }
 
     fn bind(&mut self, r: BinExt) {
-        self.m = fold(&self.m, r);
+        let half = self.w.len() / 2;
+        match &mut self.m {
+            BatchM::Bits(words) => {
+                let one_plus_r = BinExt::ONE ^ r;
+                let next = par::map_range(half, 1 << 12, |j| {
+                    let b0 = (words[j / 32] >> (2 * (j % 32))) & 1 == 1;
+                    let b1 = (words[j / 32] >> (2 * (j % 32) + 1)) & 1 == 1;
+                    match (b0, b1) {
+                        (false, false) => BinExt::ZERO,
+                        (true, false) => one_plus_r,
+                        (false, true) => r,
+                        (true, true) => BinExt::ONE,
+                    }
+                });
+                self.m = BatchM::Folded(next);
+            }
+            BatchM::Folded(m) => {
+                *m = fold(m, r);
+            }
+        }
         self.w = fold(&self.w, r);
     }
 }
@@ -483,10 +582,12 @@ impl ZkSpineProver {
         let n = self.layout.bit_vars() + 1;
         let eta = t.challenge_ext();
         let (w, h) = batch_weights(&self.claims, eta);
-        let m: Vec<BinExt> = (0..1usize << n).map(|x| BinExt::from_bit((self.words[x / 64] >> (x % 64)) & 1 == 1)).collect();
-        let mut oracle = BatchOracle { m, w };
+        let mut oracle = BatchOracle { m: BatchM::Bits(&self.words), w };
         let (batch, rho) = zk_sumcheck::prove(h, &mut oracle, &vec![2; n], &self.batch_mask.0, LABEL_BATCH, t);
-        let mu = oracle.m[0];
+        let BatchM::Folded(m_final) = oracle.m else {
+            unreachable!("batch sumcheck runs at least one round");
+        };
+        let mu = m_final[0];
         t.absorb_ext(LABEL_MU, &[mu]);
         let table_points: Vec<&[BinExt]> =
             self.claims.iter().filter(|c| c.blind == Blinding::Table).map(|c| c.point.as_slice()).collect();

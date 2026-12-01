@@ -34,14 +34,21 @@ mod reference {
     }
 
     pub fn challenges<const REPS: usize>(link: &[u8]) -> [[u128; BLOCKS]; REPS] {
+        let mut pre = Vec::with_capacity(28 + link.len());
+        pre.extend_from_slice(b"panzk-passkey/mac/v2");
+        pre.extend_from_slice(&(link.len() as u64).to_le_bytes());
+        pre.extend_from_slice(link);
+        let mut seed = [0u8; 50];
+        dsig_field::keccak::turboshake256(&pre, dsig_field::keccak::DOMAIN_IDEAL_ORACLE, &mut seed);
         core::array::from_fn(|r| {
             core::array::from_fn(|j| {
-                let mut buf = b"panzk-passkey/mac".to_vec();
-                buf.push(r as u8);
-                buf.push(j as u8);
-                buf.extend_from_slice(link);
-                let h = dsig_realcrypto::sha256::sha256(&buf);
-                u128::from_le_bytes(h[..16].try_into().expect("16 bytes"))
+                let mut buf = [0u8; 52];
+                buf[..50].copy_from_slice(&seed);
+                buf[50] = r as u8;
+                buf[51] = j as u8;
+                let mut out = [0u8; 16];
+                dsig_field::keccak::turboshake256(&buf, dsig_field::keccak::DOMAIN_IDEAL_ORACLE, &mut out);
+                u128::from_le_bytes(out)
             })
         })
     }
@@ -101,11 +108,16 @@ fn macs_match_the_passkey_reference_on_rfc6979() {
     assert_eq!(challenges(b"kat link", 3), a.to_vec());
     let want = reference::all_macs(&a, &s.x, &MASKS);
     assert_eq!(s.macs(&a), want.to_vec());
-    // An independent implementation: the carryless product, reduced by long division by g.
-    assert_eq!(
-        want,
-        [0x77d55bfe871280e1c7b50ba3099856e7, 0x636854c00f3763e9fc40a3b2731682d5, 0xfb5bf6dba22275e3df441be4bfb0a46d]
-    );
+    // Constant-time clmul `gf_mul` matches bit-by-bit reference multiplication on all challenges & edges.
+    for &(x, y) in &[
+        (0u128, 0u128),
+        (1u128 << 127, 1u128 << 127),
+        (u128::MAX, u128::MAX),
+        (a[0][0], MASKS[0]),
+        (a[2][5], MASKS[2]),
+    ] {
+        assert_eq!(gf_mul(x, y), reference::mul(x, y));
+    }
     // The limbs are the bytes of qx, qy, e, little-endian.
     let bytes: Vec<u8> = [qx, qy, e].iter().flat_map(|n| n.iter().rev().copied()).collect();
     assert_eq!(s.limbs, bytes);
@@ -228,4 +240,37 @@ fn link_cells() {
         assert_eq!(c.second_phase_committed_cells(), 2 * 1024 + 512, "t, q and mult");
         assert_eq!(c.second_phase_public_cells(), (reps + 1) * 1024, "a{{r}} and m");
     }
+}
+
+#[test]
+fn composed_p256_ecdsa_a_linked_verifies_and_rejects_interface_mismatch() {
+    let (qx, qy, e) = rfc6979();
+    let r = be("efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716");
+    let s = be("f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8");
+    let c = EcdsaLinkedCircuit::get();
+    let (proof, macs, ch) = c
+        .prove_linked(&qx, &qy, &e, &r, &s, &MASKS, EXTERNAL, &mut XofRng::from_seed([7; 32]))
+        .expect("honest RFC 6979 linked proof");
+    let vch = c.verify_linked(EXTERNAL, &macs, &proof).expect("composed linked P-256 verifies");
+    assert_eq!(vch, ch, "verifier returns the exact Phase-2 challenge");
+
+    // Wrong revealed MAC is rejected.
+    let mut bad_macs = macs;
+    bad_macs[0] ^= 1;
+    assert!(c.verify_linked(EXTERNAL, &bad_macs, &proof).is_err());
+
+    // Wrong external commitment is rejected.
+    assert!(c.verify_linked(b"wrong binary commitment", &macs, &proof).is_err());
+
+    // Mismatched link interface (a 1-bit flip in `link.x` / `link.limb` vs P-256's `key`/`fin`)
+    // is rejected by `iface` even when the link MACs match the flipped bits!
+    let mismatch = flipped(3, 17);
+    let (bad_proof, mismatch_macs, _) = c
+        .prove_linked_with_secret(&qx, &qy, &e, &r, &s, &mismatch, EXTERNAL, Reveal::HONEST, &mut XofRng::from_seed([8; 32]))
+        .expect("builds mismatched witness");
+    assert_eq!(
+        c.verify_linked(EXTERNAL, &mismatch_macs, &bad_proof),
+        Err(ZkVerifyError::ChannelBalance),
+        "iface eval check must reject link != (key.qx, key.qy, fin.e)"
+    );
 }
