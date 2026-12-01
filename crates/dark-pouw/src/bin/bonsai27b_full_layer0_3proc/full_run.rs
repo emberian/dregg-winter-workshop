@@ -42,21 +42,43 @@ fn mlp_of(m: Mlp<PackedTernary>) -> MlpR {
 
 /// The first `nlayers` decoder layers, the final norm and the LM head from the pack's `model.safetensors`, codes packed
 /// (two bits per weight) in memory.
-pub fn load_model(dir: &Path, nlayers: usize, attn: &mut dyn FnMut(&SafetensorsShard, usize) -> Result<Box<dyn super::model_rns::AttnMixer>, String>) -> Result<(ModelR, Vec<Box<dyn super::model_rns::AttnMixer>>), String> {
+pub fn load_model(dir: &Path, nlayers: usize, cal: Option<&super::model_full::Calib>, attn: &mut dyn FnMut(&SafetensorsShard, usize, Option<&super::model_full::LayerCalib>) -> Result<Box<dyn super::model_rns::AttnMixer>, String>) -> Result<(ModelR, Vec<Box<dyn super::model_rns::AttnMixer>>), String> {
     let sh = SafetensorsShard::open(&dir.join("model.safetensors"))?;
     let mut layers = Vec::with_capacity(nlayers);
     let mut mixers = Vec::new();
+    let gmax = |w: &[f32]| w.iter().fold(0f64, |m, &v| m.max((v as f64).abs()));
+    let lcal = |i: usize| -> Result<Option<&super::model_full::LayerCalib>, String> {
+        match cal {
+            None => Ok(None),
+            Some(c) => c.layers.iter().find(|l| l.layer == i).map(Some).ok_or(format!("the calibration has no layer {i}")),
+        }
+    };
     for i in 0..nlayers {
+        let lc = lcal(i)?;
         if is_full_attention(i) {
-            let mlp = Mlp::<PackedTernary>::load_as(&sh, i)?;
-            mixers.push(attn(&sh, i)?);
-            layers.push(LayerR::Attn { mlp: mlp_of(mlp), slot: mixers.len() - 1 });
+            let m = Mlp::<PackedTernary>::load_as(&sh, i)?;
+            let gp = gmax(&m.ln_post);
+            let mut mlp = mlp_of(m);
+            if let Some(lc) = lc {
+                apply_mlp_sites(&mut mlp, &layer_sites(lc, 0.0, gp));
+            }
+            mixers.push(attn(&sh, i, lc)?);
+            layers.push(LayerR::Attn { mlp, slot: mixers.len() - 1 });
         } else {
             let m = Layer0::<PackedTernary>::load_layer_as(&sh, i)?;
-            let plan = Plan::from_layer(&m, |p: &PackedTernary| IntProj { codes: Vec::new(), q: Vec::new(), signs: p.signs.clone(), n: p.rows, k: p.cols });
+            let mut plan = Plan::from_layer(&m, |p: &PackedTernary| IntProj { codes: Vec::new(), q: Vec::new(), signs: p.signs.clone(), n: p.rows, k: p.cols });
+            let (gi, gp) = (gmax(&m.ln_in), gmax(&m.ln_post));
+            let ls = lc.map(|lc| layer_sites(lc, gi, gp));
+            let mut sites = Sites::layer0();
+            if let Some(ls) = &ls {
+                apply_gdn_sites(&mut plan, &mut sites, ls, &m.a_log, &m.dt_bias);
+            }
             let Layer0 { qkv, z, out, gate, up, down, ln_post, .. } = m;
-            let mlp = mlp_of(Mlp { ln_post, gate, up, down });
-            let pr = PlanR::from_parts(&plan, proj_of(qkv), proj_of(z), proj_of(out), mlp, Sites::layer0());
+            let mut mlp = mlp_of(Mlp { ln_post, gate, up, down });
+            if let Some(ls) = &ls {
+                apply_mlp_sites(&mut mlp, ls);
+            }
+            let pr = PlanR::from_parts(&plan, proj_of(qkv), proj_of(z), proj_of(out), mlp, sites);
             layers.push(LayerR::Gdn { plan, pr });
         }
     }
@@ -66,15 +88,52 @@ pub fn load_model(dir: &Path, nlayers: usize, attn: &mut dyn FnMut(&SafetensorsS
     }
     let norm_w = norm.iter().map(|&w| (w as f64 * (D as f64).sqrt() * (1u64 << layer::FNW) as f64).round() as i128).collect();
     let lm = proj_of(PackedTernary::load_named(&sh, "language_model.lm_head", VOCAB, D)?);
-    let head = HeadR { rs: layer::rs_post_site(), site: NormSite { pre: 4, vb_x: 30, vb_out: 55 }, norm_w, lm, logit_shift: 37 - 12, logit_vb: 37 + 7 };
+    // The final norm's site from the rows entering it, and the comparison scale 2^LS from the last position's logits:
+    // every pairwise difference below 2^18 at that scale (inside greater's 2^19 - 2^9) for logits below 2^(18 - LS - 1).
+    let (rs, site, lmax) = match cal {
+        Some(c) => {
+            let ss = c.fin.get("final_ss").map(|r| r.hi).ok_or("calibration: no final_ss")?;
+            let lmax = c.fin.get("logits_last").map(|r| r.abs()).ok_or("calibration: no logits_last")?;
+            let (rs, site) = norm_site(ss, gmax(&norm), 2);
+            (rs, site, lmax)
+        }
+        None => (layer::rs_post_site(), NormSite { pre: 4, vb_x: 30, vb_out: 55 }, 64.0),
+    };
+    let lb = clog2(2.0 * lmax).max(1) as u32;
+    let ls = 18 - lb - 1;
+    let head = HeadR { rs, site, norm_w, lm, logit_shift: 37 - ls, logit_vb: 37 + lb };
     Ok((ModelR { layers, head }, mixers))
 }
 
-/// Custodian side of `--full-model`.
-pub fn full_custodian(mut p: Party, dir: &Path, nlayers: usize) -> Result<(), String> {
+/// The attention mixer's calibration windows from the layer's calibrated sites (each widened by 2, as
+/// [`super::attn_rns::AttnCalib::default`] is).
+fn attn_calib(lc: &super::model_full::LayerCalib) -> super::attn_rns::AttnCalib {
+    let r = |n: &str| lc.sites.get(n);
+    let mut c = super::attn_rns::AttnCalib::default();
+    if let Some(x) = r("x_ss") {
+        c.x_ss = (x.lo / 2.0, x.hi * 2.0);
+    }
+    if let (Some(q), Some(k)) = (r("q_ss"), r("k_ss")) {
+        c.qk_ss = (q.lo.min(k.lo) / 2.0, q.hi.max(k.hi) * 2.0);
+    }
+    if let Some(g) = r("q_gate") {
+        c.gate = 2.0 * g.abs();
+    }
+    c
+}
+
+/// Custodian side of `--full-model`; `calib`: the per-layer calibration (`model_full::Calib` JSON).
+pub fn full_custodian(mut p: Party, dir: &Path, nlayers: usize, calib: Option<&Path>) -> Result<(), String> {
     let t_load = Instant::now();
-    let mut attn_loader = |sh: &SafetensorsShard, i: usize| -> Result<Box<dyn super::model_rns::AttnMixer>, String> { Ok(Box::new(AttnRns { w: super::attn_rns::AttnLayer::load(sh, i)?, cache: super::attn_rns::KvCache2::new() })) };
-    let (model, attn) = load_model(dir, nlayers, &mut attn_loader)?;
+    let cal = match calib {
+        Some(f) => Some(super::model_full::Calib::from_json(&std::fs::read_to_string(f).map_err(|e| format!("calibration {}: {e}", f.display()))?)?),
+        None => None,
+    };
+    let mut attn_loader = |sh: &SafetensorsShard, i: usize, lc: Option<&super::model_full::LayerCalib>| -> Result<Box<dyn super::model_rns::AttnMixer>, String> {
+        let c = lc.map(attn_calib).unwrap_or_default();
+        Ok(Box::new(AttnRns { w: super::attn_rns::AttnLayer::load_with(sh, i, super::attn_rns::DEFAULT_MAX_CTX, c)?, cache: super::attn_rns::KvCache2::new() }))
+    };
+    let (model, attn) = load_model(dir, nlayers, cal.as_ref(), &mut attn_loader)?;
     let load_ms = t_load.elapsed().as_secs_f64() * 1e3;
     let tabs = CmpTables::new();
     let mut st = ModelState { gdn: Vec::new(), attn, tokens: 0 };
@@ -169,7 +228,7 @@ pub struct GenRun {
 
 /// Spawn three custodians with `--full-model`, run a prefill of `prompt` (its embedding rows) and `n_new - 1` decode
 /// steps, and collect the tokens. `tamper`: `(class, custodian)` (`3`: all); `weaken`: checks off at every custodian.
-pub fn generate(dir: &Path, threads: usize, nlayers: usize, prompt: &[u32], n_new: usize, tamper: Option<(&str, usize)>, weaken: Option<&str>) -> Result<GenRun, String> {
+pub fn generate(dir: &Path, threads: usize, nlayers: usize, calib: Option<&Path>, prompt: &[u32], n_new: usize, tamper: Option<(&str, usize)>, weaken: Option<&str>) -> Result<GenRun, String> {
     use std::os::unix::net::UnixListener;
     use std::process::Command;
     let rd = std::env::temp_dir().join(format!("b3pfull-{}-{}", std::process::id(), super::urandom32()[..6].iter().map(|b| format!("{b:02x}")).collect::<String>()));
@@ -185,6 +244,9 @@ pub fn generate(dir: &Path, threads: usize, nlayers: usize, prompt: &[u32], n_ne
             if who == i || who == 3 {
                 c.args(["--tamper", class]);
             }
+        }
+        if let Some(f) = calib {
+            c.arg("--calib").arg(f);
         }
         if let Some(w) = weaken {
             c.args(["--weaken", w]);
@@ -282,7 +344,22 @@ pub fn full_client(args: &[String]) -> Result<(), String> {
     } else {
         None
     };
-    let run = generate(&dir, threads, nlayers, prompt, n_new, tamper, weaken.as_deref())?;
+    // Per-layer sites need the calibration (model_full.rs); without it every layer would use layer 0's windows.
+    let calib = match super::arg(args, "--calib") {
+        Some(f) => Some(std::path::PathBuf::from(f)),
+        None => {
+            let f = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../validation/results/bonsai27b_full_model_calibration.json");
+            if f.exists() {
+                Some(f)
+            } else if nlayers <= 1 || args.iter().any(|a| a == "--no-calib") {
+                None
+            } else {
+                return Err(format!("no calibration at {}: pass --calib PATH, or --no-calib to run every layer on layer 0's sites", f.display()));
+            }
+        }
+    };
+    println!("calibration: {}", calib.as_ref().map(|f| f.display().to_string()).unwrap_or("none (layer 0 sites)".into()));
+    let run = generate(&dir, threads, nlayers, calib.as_deref(), prompt, n_new, tamper, weaken.as_deref())?;
     println!("tokens {:?}; MACs {:?}; step ms {:?}", run.tokens, run.mac_ok, run.step_ms);
     let agree = reference.as_ref().map(|g| g.ids.iter().zip(&run.tokens).take_while(|(a, b)| a == b).count());
     if let (Some(g), Some(a)) = (&reference, agree) {
@@ -367,5 +444,107 @@ impl super::model_rns::AttnMixer for AttnRns {
         let pos0 = self.cache.len();
         let y = super::attn_rns::run_attn_mixer_rns(p, &self.w, &x0.to_au2(), &mut self.cache, pos0);
         (&y).into()
+    }
+}
+
+/// Per-layer sites from the calibration (`model_full::Calib`, real units over the calibration texts, margin 2 in the
+/// mappings): the input and post norms' scales and `rsqrt` tables ([`norm_site`]), the SiLU, sigmoid and gate
+/// tables' windows widened to the observed inputs ([`silu_k`]), the q/k and gated-norm `rsqrt` table tops. A site whose
+/// layer-0 window already covers its inputs keeps layer 0's table (so layer 0 is `layer.rs`'s plan exactly).
+pub struct LayerSites {
+    pub norm_in: Option<(super::layer::RsqrtSite, NormSite)>,
+    pub norm_post: Option<(super::layer::RsqrtSite, NormSite)>,
+    /// `k` of the SiLU table over `[-2^k, 2^k)` read by the conv output and by `z` (layer 0: 6), of the MLP's SiLU
+    /// (layer 0: 4), of the sigmoid and gate tables (layer 0: 5).
+    pub k_silu: u32,
+    pub k_gate: u32,
+    pub k_ab: u32,
+    pub rs_qk: Option<super::layer::RsqrtSite>,
+    pub rs_g: Option<super::layer::RsqrtSite>,
+}
+
+fn site_hi(lc: &super::model_full::LayerCalib, name: &str) -> Option<f64> {
+    lc.sites.get(name).map(|r| r.hi)
+}
+
+fn site_abs(lc: &super::model_full::LayerCalib, name: &str) -> Option<f64> {
+    lc.sites.get(name).map(|r| r.abs())
+}
+
+/// The sites of layer `lc.layer` with norm weights of largest size `gin` (input norm) and `gpost` (post norm).
+pub fn layer_sites(lc: &super::model_full::LayerCalib, gin: f64, gpost: f64) -> LayerSites {
+    let ss_in = site_hi(lc, "x_ss").unwrap_or(0.0);
+    let ss_post = site_hi(lc, "h1_ss").unwrap_or(0.0);
+    // layer 0's input norm covers ss < 4 (table top), its post norm ss < 2048
+    let norm_in = (2.0 * ss_in >= 4.0 - 4.0 / 64.0).then(|| norm_site(ss_in, gin, 2));
+    let norm_post = (2.0 * ss_post >= 2048.0 - 32.0).then(|| norm_site(ss_post, gpost, 2));
+    let k_silu = silu_k(site_abs(lc, "conv").unwrap_or(0.0).max(site_abs(lc, "z").unwrap_or(0.0)), 6);
+    let k_gate = silu_k(site_abs(lc, "gate").unwrap_or(0.0), 4);
+    let k_ab = silu_k(site_abs(lc, "a").unwrap_or(0.0).max(site_abs(lc, "b").unwrap_or(0.0)), 5);
+    let qk = site_hi(lc, "q_ss").unwrap_or(0.0).max(site_hi(lc, "k_ss").unwrap_or(0.0));
+    let rs_qk = (2.0 * qk >= 4096.0 - 64.0).then(|| {
+        let lw = clog2(2.0 * qk) as u32;
+        super::layer::RsqrtSite::new((1u64 << lw) as f64, 32, lw + 33, 20, 4, 16, 30)
+    });
+    let core = site_hi(lc, "core_ss").unwrap_or(0.0);
+    let rs_g = (2.0 * core >= 128.0 - 2.0).then(|| {
+        let lw = clog2(2.0 * core) as u32;
+        assert!(lw + 45 <= 58, "layer {}: core sum of squares {core} needs a core pre-shift", lc.layer);
+        super::layer::RsqrtSite::new((1u64 << lw) as f64, 44, lw + 45, 20, 7, 16, 36)
+    });
+    LayerSites { norm_in, norm_post, k_silu, k_gate, k_ab, rs_qk, rs_g }
+}
+
+/// Apply `ls` to a GDN layer's plan and its plane-wise sites.
+pub fn apply_gdn_sites(plan: &mut Plan, sites: &mut Sites, ls: &LayerSites, a_log: &[f32], dt_bias: &[f32]) {
+    use dark_nonlin::vec_spline3pc::VecSplineTable;
+    if let Some((rs, ns)) = &ls.norm_in {
+        plan.rs_in = rs.clone();
+        sites.norm_in = *ns;
+    }
+    if let Some(rs) = &ls.rs_qk {
+        plan.rs_qk = rs.clone();
+    }
+    if let Some(rs) = &ls.rs_g {
+        plan.rs_g = rs.clone();
+    }
+    let cfrac = layer::FN + layer::FROT + layer::FQ + layer::FCW;
+    if ls.k_silu > 6 {
+        let w = (1u64 << ls.k_silu) as f64;
+        plan.silu64 = VecSplineTable::quad256(-w, 2.0 * w, silu);
+        sites.conv_vb = cfrac + ls.k_silu;
+        sites.z_vb = layer::FN + layer::FROT + layer::FQ + ls.k_silu;
+        sites.conv_out = ls.k_silu + 1;
+        sites.z_out = ls.k_silu + 1;
+    }
+    if ls.k_ab > 5 {
+        let w = (1u64 << ls.k_ab) as f64;
+        plan.sigmoid = VecSplineTable::quad256(-w, 2.0 * w, sigmoid);
+        plan.gtabs = a_log
+            .iter()
+            .zip(dt_bias)
+            .map(|(&al, &dt)| {
+                let (al, dt) = (al as f64, dt as f64);
+                VecSplineTable::quad256(-w, 2.0 * w, move |a| -al.exp() * softplus(a + dt))
+            })
+            .collect();
+        sites.ab_vb = layer::FN + layer::FDW + ls.k_ab;
+        // |g| <= exp(A) softplus(w + dt) < exp(A) (w + |dt| + 1)
+        let gmax = a_log.iter().zip(dt_bias).map(|(&al, &dt)| (al as f64).exp() * (w + (dt as f64).abs() + 1.0)).fold(0f64, f64::max);
+        sites.g_out = (clog2(gmax) + 1).max(6) as u32;
+    }
+}
+
+/// Apply `ls` to a layer's MLP (both layer kinds).
+pub fn apply_mlp_sites(m: &mut MlpR, ls: &LayerSites) {
+    if let Some((rs, ns)) = &ls.norm_post {
+        m.rs_post = rs.clone();
+        m.norm_post = *ns;
+    }
+    if ls.k_gate > 4 {
+        let w = (1u64 << ls.k_gate) as f64;
+        m.silu16 = dark_nonlin::vec_spline3pc::VecSplineTable::quad256(-w, 2.0 * w, silu);
+        m.gate_vb = layer::FN + layer::FROT + layer::FQ + ls.k_gate;
+        m.gate_out = ls.k_gate + 1;
     }
 }

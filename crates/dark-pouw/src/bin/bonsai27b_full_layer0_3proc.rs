@@ -165,7 +165,8 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     if args.iter().any(|a| a == "--full-model") {
         let nl: usize = arg(args, "--layers").map(|s| s.parse().map_err(|_| "bad --layers")).transpose()?.unwrap_or(64);
         dark_pouw::par::set_num_threads(threads);
-        return full_run::full_custodian(p, &model_dir(), nl);
+        let calib = arg(args, "--calib").map(PathBuf::from);
+        return full_run::full_custodian(p, &model_dir(), nl, calib.as_deref());
     }
     let block = block_kind(args, &[arg(args, "--mode").as_deref().unwrap_or("a")])?;
     let m = if secret { Layer0::load_public(&model_dir())? } else { Layer0::load(&model_dir())? };
