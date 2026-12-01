@@ -129,7 +129,13 @@ impl Party {
 
     /// [`Party::input_mask_share`] in ring `R`.
     pub fn input_mask_share_r<R: Ring>(&self, n: usize) -> Vec<E<R>> {
-        R::rands(&mut Stream::new(&self.own, "client-input/rho", u64::MAX), n)
+        self.input_mask_share_at_r::<R>(n, 0)
+    }
+
+    /// The input-mask contribution of generation step `step` (a fresh `rho` per step; step 0 is
+    /// [`Party::input_mask_share_r`]'s).
+    pub fn input_mask_share_at_r<R: Ring>(&self, n: usize, step: u64) -> Vec<E<R>> {
+        R::rands(&mut Stream::new(&self.own, "client-input/rho", u64::MAX - step), n)
     }
 
     /// [`Party::add_public_vec`] in ring `R`.

@@ -203,6 +203,13 @@ impl PlanR {
         r
     }
 
+    /// From the GDN projections and the MLP built elsewhere (the full model's packed loader); `plan` supplies the norm
+    /// weights.
+    pub fn from_parts(plan: &Plan, qkv: ProjR, z: ProjR, out: ProjR, mlp: MlpR, sites: Sites) -> Self {
+        let ints = |v: &[u64]| -> Vec<i128> { v.iter().map(|&x| fp_signed(x)).collect() };
+        Self { qkv, z, out, mlp, ln_in: ints(&plan.ln_in), norm_w: ints(&plan.norm_w), sites }
+    }
+
     fn build(plan: &Plan, ps: [ProjR; 6]) -> Self {
         let ints = |v: &[u64]| -> Vec<i128> { v.iter().map(|&x| fp_signed(x)).collect() };
         let [qkv, z, out, gate, up, down] = ps;
@@ -211,11 +218,11 @@ impl PlanR {
     }
 }
 
-fn rotate_r<R: Ring>(x: &Aw<R>, t: usize, signs: &[i8]) -> Aw<R> {
+pub fn rotate_r<R: Ring>(x: &Aw<R>, t: usize, signs: &[i8]) -> Aw<R> {
     x.lin(|v| linear::rotate::<Fp61>(v, t, signs, HADAMARD_BLOCK), |v| linear::rotate::<Fm61>(v, t, signs, HADAMARD_BLOCK))
 }
 
-fn gemm_r<R: Ring>(proj: &ProjR, x: &Aw<R>, t: usize) -> Aw<R> {
+pub fn gemm_r<R: Ring>(proj: &ProjR, x: &Aw<R>, t: usize) -> Aw<R> {
     x.lin(|v| linear::gemm::<Fp61>(&proj.codes, &proj.q, proj.n, proj.k, v, t), |v| linear::gemm::<Fm61>(&proj.codes, &proj.q, proj.n, proj.k, v, t))
 }
 
@@ -322,7 +329,7 @@ fn spline_to<R: BlockRing>(p: &mut Party, spec: &SplineSpec, x: &Aw<R>, out_frac
 }
 
 /// `layer.rs`'s `tv`: verified truncation ([`Ring::trunc`]), nothing for `s = 0`.
-fn tv<R: Ring>(p: &mut Party, x: &Aw<R>, vb: u32, s: u32) -> Aw<R> {
+pub fn tv<R: Ring>(p: &mut Party, x: &Aw<R>, vb: u32, s: u32) -> Aw<R> {
     tvd(p, x, vb, s, None)
 }
 
@@ -365,7 +372,7 @@ fn trc<R: BlockRing>(p: &mut Party, trace: bool, name: &str, frac: u32, v: &Aw<R
 
 /// A token RMSNorm (`layer.rs`'s input and post norms): `x` at `2^24` (`t x D`), weights `g` at `2^FNW`, output at
 /// `2^FN` ([`NormSite`]).
-fn rmsnorm_r<R: BlockRing>(p: &mut Party, rs: &RsqrtSite, site: &NormSite, x: &Aw<R>, g: &[i128]) -> Aw<R> {
+pub fn rmsnorm_r<R: BlockRing>(p: &mut Party, rs: &RsqrtSite, site: &NormSite, x: &Aw<R>, g: &[i128]) -> Aw<R> {
     let fx = FX - site.pre;
     assert_eq!(rs.fw, 2 * fx, "rsqrt site reads the squares at 2^{} but the norm makes them at 2^{}", rs.fw, 2 * fx);
     let xs = tv(p, x, site.vb_x, site.pre);
