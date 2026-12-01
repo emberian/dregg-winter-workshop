@@ -34,4 +34,6 @@ pub use proof::{Commitment, Opening, RoundProof, WhirError, WhirProof};
 pub use prover::{ProverState, commit, commit_os, open};
 pub use schedule::{Config, Regime, Schedule, ScheduleError};
 pub use stack::{column_vars, stack_columns, stacked_point};
-pub use verifier::verify;
+pub use verifier::{
+    verify, verify_claims_and_rounds_with_round0, verify_rounds_with_round0,
+};

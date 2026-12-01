@@ -12,6 +12,7 @@ opcount = []
 memstat = []
 
 [dependencies]
+rayon = "1.11"
 
 [lints]
 workspace = true

@@ -9,7 +9,7 @@ use core::fmt;
 use core::ops::{Add, AddAssign, BitXor, BitXorAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 use std::sync::OnceLock;
 
-use crate::clmul::clmul_u64;
+use crate::clmul::{SimdLevel, clmul_u64, clmul_window, simd_level};
 use crate::gf64::{GF2_64, reduce128};
 
 /// Encoded byte width of a [`BinExt`] element (`5 * 8 = 40` bytes).
@@ -41,17 +41,17 @@ fn fold_y5_unreduced(c: [u128; 9]) -> [u128; 5] {
 }
 
 #[inline(always)]
-fn mul_unreduced(a: &[GF2_64; 5], b: &[GF2_64; 5]) -> [u128; 5] {
+fn mul_unreduced_portable(a: &[GF2_64; 5], b: &[GF2_64; 5]) -> [u128; 5] {
     let a = [a[0].0, a[1].0, a[2].0, a[3].0, a[4].0];
     let b = [b[0].0, b[1].0, b[2].0, b[3].0, b[4].0];
     let d = [
-        clmul_u64(a[0], b[0]),
-        clmul_u64(a[1], b[1]),
-        clmul_u64(a[2], b[2]),
-        clmul_u64(a[3], b[3]),
-        clmul_u64(a[4], b[4]),
+        clmul_window(a[0], b[0]),
+        clmul_window(a[1], b[1]),
+        clmul_window(a[2], b[2]),
+        clmul_window(a[3], b[3]),
+        clmul_window(a[4], b[4]),
     ];
-    let k = |i: usize, j: usize| clmul_u64(a[i] ^ a[j], b[i] ^ b[j]) ^ d[i] ^ d[j];
+    let k = |i: usize, j: usize| clmul_window(a[i] ^ a[j], b[i] ^ b[j]) ^ d[i] ^ d[j];
     let c = [
         d[0],
         k(0, 1),
@@ -64,6 +64,496 @@ fn mul_unreduced(a: &[GF2_64; 5], b: &[GF2_64; 5]) -> [u128; 5] {
         d[4],
     ];
     fold_y5_unreduced(c)
+}
+
+// ================================================================================================
+// Whole-function / whole-loop SIMD kernels (`vpclmulqdq+avx2`, `pclmulqdq`, `aarch64 pmull`)
+// ================================================================================================
+
+#[cfg(target_arch = "x86_64")]
+mod x86_simd {
+    use core::arch::x86_64::*;
+
+    use super::{BinExt, GF2_64};
+    use crate::gf64::MOD_POLY_LOW;
+
+    #[inline]
+    #[target_feature(enable = "pclmulqdq")]
+    fn reduce_xmm(x: __m128i, poly: __m128i) -> GF2_64 {
+        let t1 = _mm_clmulepi64_si128::<0x01>(x, poly);
+        let t2 = _mm_clmulepi64_si128::<0x01>(t1, poly);
+        GF2_64(_mm_cvtsi128_si64(_mm_xor_si128(_mm_xor_si128(x, t1), t2)) as u64)
+    }
+
+    /// 15-mul Karatsuba over `GF(2^64)[Y]/(Y^5+Y^2+1)` entirely in XMM registers.
+    #[inline]
+    #[target_feature(enable = "pclmulqdq")]
+    fn mul_unreduced_xmm(a: &[GF2_64; 5], b: &[GF2_64; 5]) -> [__m128i; 5] {
+        let a01 = _mm_set_epi64x(a[1].0 as i64, a[0].0 as i64);
+        let a23 = _mm_set_epi64x(a[3].0 as i64, a[2].0 as i64);
+        let a4 = _mm_set_epi64x(0, a[4].0 as i64);
+        let b01 = _mm_set_epi64x(b[1].0 as i64, b[0].0 as i64);
+        let b23 = _mm_set_epi64x(b[3].0 as i64, b[2].0 as i64);
+        let b4 = _mm_set_epi64x(0, b[4].0 as i64);
+
+        let d0 = _mm_clmulepi64_si128::<0x00>(a01, b01);
+        let d1 = _mm_clmulepi64_si128::<0x11>(a01, b01);
+        let d2 = _mm_clmulepi64_si128::<0x00>(a23, b23);
+        let d3 = _mm_clmulepi64_si128::<0x11>(a23, b23);
+        let d4 = _mm_clmulepi64_si128::<0x00>(a4, b4);
+
+        let ax01 = _mm_set_epi64x((a[0].0 ^ a[2].0) as i64, (a[0].0 ^ a[1].0) as i64);
+        let bx01 = _mm_set_epi64x((b[0].0 ^ b[2].0) as i64, (b[0].0 ^ b[1].0) as i64);
+        let ax23 = _mm_set_epi64x((a[0].0 ^ a[4].0) as i64, (a[0].0 ^ a[3].0) as i64);
+        let bx23 = _mm_set_epi64x((b[0].0 ^ b[4].0) as i64, (b[0].0 ^ b[3].0) as i64);
+        let ax45 = _mm_set_epi64x((a[1].0 ^ a[3].0) as i64, (a[1].0 ^ a[2].0) as i64);
+        let bx45 = _mm_set_epi64x((b[1].0 ^ b[3].0) as i64, (b[1].0 ^ b[2].0) as i64);
+        let ax67 = _mm_set_epi64x((a[2].0 ^ a[3].0) as i64, (a[1].0 ^ a[4].0) as i64);
+        let bx67 = _mm_set_epi64x((b[2].0 ^ b[3].0) as i64, (b[1].0 ^ b[4].0) as i64);
+        let ax89 = _mm_set_epi64x((a[3].0 ^ a[4].0) as i64, (a[2].0 ^ a[4].0) as i64);
+        let bx89 = _mm_set_epi64x((b[3].0 ^ b[4].0) as i64, (b[2].0 ^ b[4].0) as i64);
+
+        let k01 = _mm_xor_si128(_mm_clmulepi64_si128::<0x00>(ax01, bx01), _mm_xor_si128(d0, d1));
+        let k02 = _mm_xor_si128(_mm_clmulepi64_si128::<0x11>(ax01, bx01), _mm_xor_si128(d0, d2));
+        let k03 = _mm_xor_si128(_mm_clmulepi64_si128::<0x00>(ax23, bx23), _mm_xor_si128(d0, d3));
+        let k04 = _mm_xor_si128(_mm_clmulepi64_si128::<0x11>(ax23, bx23), _mm_xor_si128(d0, d4));
+        let k12 = _mm_xor_si128(_mm_clmulepi64_si128::<0x00>(ax45, bx45), _mm_xor_si128(d1, d2));
+        let k13 = _mm_xor_si128(_mm_clmulepi64_si128::<0x11>(ax45, bx45), _mm_xor_si128(d1, d3));
+        let k14 = _mm_xor_si128(_mm_clmulepi64_si128::<0x00>(ax67, bx67), _mm_xor_si128(d1, d4));
+        let k23 = _mm_xor_si128(_mm_clmulepi64_si128::<0x11>(ax67, bx67), _mm_xor_si128(d2, d3));
+        let k24 = _mm_xor_si128(_mm_clmulepi64_si128::<0x00>(ax89, bx89), _mm_xor_si128(d2, d4));
+        let k34 = _mm_xor_si128(_mm_clmulepi64_si128::<0x11>(ax89, bx89), _mm_xor_si128(d3, d4));
+
+        let c0 = d0;
+        let c1 = k01;
+        let c2 = _mm_xor_si128(k02, d1);
+        let c3 = _mm_xor_si128(k03, k12);
+        let c4 = _mm_xor_si128(_mm_xor_si128(k04, k13), d2);
+        let c5 = _mm_xor_si128(k14, k23);
+        let c6 = _mm_xor_si128(k24, d3);
+        let c7 = k34;
+        let c8 = d4;
+
+        let c58 = _mm_xor_si128(c5, c8);
+        [
+            _mm_xor_si128(c0, c58),
+            _mm_xor_si128(c1, c6),
+            _mm_xor_si128(_mm_xor_si128(c2, c58), c7),
+            _mm_xor_si128(_mm_xor_si128(c3, c6), c8),
+            _mm_xor_si128(c4, c7),
+        ]
+    }
+
+    #[target_feature(enable = "pclmulqdq")]
+    pub unsafe fn mul_pclmul(a: BinExt, b: BinExt) -> BinExt {
+        let u = mul_unreduced_xmm(&a.0, &b.0);
+        let poly = _mm_set_epi64x(0, MOD_POLY_LOW as i64);
+        BinExt([
+            reduce_xmm(u[0], poly),
+            reduce_xmm(u[1], poly),
+            reduce_xmm(u[2], poly),
+            reduce_xmm(u[3], poly),
+            reduce_xmm(u[4], poly),
+        ])
+    }
+
+    #[target_feature(enable = "pclmulqdq")]
+    pub unsafe fn square_pclmul(a: BinExt) -> BinExt {
+        let a01 = _mm_set_epi64x(a.0[1].0 as i64, a.0[0].0 as i64);
+        let a23 = _mm_set_epi64x(a.0[3].0 as i64, a.0[2].0 as i64);
+        let a4 = _mm_set_epi64x(0, a.0[4].0 as i64);
+        let s0 = _mm_clmulepi64_si128::<0x00>(a01, a01);
+        let s1 = _mm_clmulepi64_si128::<0x11>(a01, a01);
+        let s2 = _mm_clmulepi64_si128::<0x00>(a23, a23);
+        let s3 = _mm_clmulepi64_si128::<0x11>(a23, a23);
+        let s4 = _mm_clmulepi64_si128::<0x00>(a4, a4);
+        let poly = _mm_set_epi64x(0, MOD_POLY_LOW as i64);
+        BinExt([
+            reduce_xmm(_mm_xor_si128(s0, s4), poly),
+            reduce_xmm(s3, poly),
+            reduce_xmm(_mm_xor_si128(s1, s4), poly),
+            reduce_xmm(_mm_xor_si128(s3, s4), poly),
+            reduce_xmm(s2, poly),
+        ])
+    }
+
+    #[target_feature(enable = "pclmulqdq")]
+    pub unsafe fn mul_gf64_pclmul(a: BinExt, s: GF2_64) -> BinExt {
+        let vs = _mm_set_epi64x(s.0 as i64, s.0 as i64);
+        let a01 = _mm_set_epi64x(a.0[1].0 as i64, a.0[0].0 as i64);
+        let a23 = _mm_set_epi64x(a.0[3].0 as i64, a.0[2].0 as i64);
+        let a4 = _mm_set_epi64x(0, a.0[4].0 as i64);
+        let poly = _mm_set_epi64x(0, MOD_POLY_LOW as i64);
+        BinExt([
+            reduce_xmm(_mm_clmulepi64_si128::<0x00>(a01, vs), poly),
+            reduce_xmm(_mm_clmulepi64_si128::<0x11>(a01, vs), poly),
+            reduce_xmm(_mm_clmulepi64_si128::<0x00>(a23, vs), poly),
+            reduce_xmm(_mm_clmulepi64_si128::<0x11>(a23, vs), poly),
+            reduce_xmm(_mm_clmulepi64_si128::<0x00>(a4, vs), poly),
+        ])
+    }
+
+    #[target_feature(enable = "pclmulqdq")]
+    pub unsafe fn dot_pclmul(a: &[BinExt], b: &[BinExt]) -> BinExt {
+        let mut acc = [_mm_setzero_si128(); 5];
+        for (x, y) in a.iter().zip(b) {
+            let u = mul_unreduced_xmm(&x.0, &y.0);
+            for k in 0..5 {
+                acc[k] = _mm_xor_si128(acc[k], u[k]);
+            }
+        }
+        let poly = _mm_set_epi64x(0, MOD_POLY_LOW as i64);
+        BinExt([
+            reduce_xmm(acc[0], poly),
+            reduce_xmm(acc[1], poly),
+            reduce_xmm(acc[2], poly),
+            reduce_xmm(acc[3], poly),
+            reduce_xmm(acc[4], poly),
+        ])
+    }
+
+    #[target_feature(enable = "pclmulqdq")]
+    pub unsafe fn dot_gf64_pclmul(a: &[BinExt], b: &[GF2_64]) -> BinExt {
+        let mut acc = [_mm_setzero_si128(); 5];
+        for (x, y) in a.iter().zip(b) {
+            let vy = _mm_set_epi64x(y.0 as i64, y.0 as i64);
+            let x01 = _mm_set_epi64x(x.0[1].0 as i64, x.0[0].0 as i64);
+            let x23 = _mm_set_epi64x(x.0[3].0 as i64, x.0[2].0 as i64);
+            let x4 = _mm_set_epi64x(0, x.0[4].0 as i64);
+            acc[0] = _mm_xor_si128(acc[0], _mm_clmulepi64_si128::<0x00>(x01, vy));
+            acc[1] = _mm_xor_si128(acc[1], _mm_clmulepi64_si128::<0x11>(x01, vy));
+            acc[2] = _mm_xor_si128(acc[2], _mm_clmulepi64_si128::<0x00>(x23, vy));
+            acc[3] = _mm_xor_si128(acc[3], _mm_clmulepi64_si128::<0x11>(x23, vy));
+            acc[4] = _mm_xor_si128(acc[4], _mm_clmulepi64_si128::<0x00>(x4, vy));
+        }
+        let poly = _mm_set_epi64x(0, MOD_POLY_LOW as i64);
+        BinExt([
+            reduce_xmm(acc[0], poly),
+            reduce_xmm(acc[1], poly),
+            reduce_xmm(acc[2], poly),
+            reduce_xmm(acc[3], poly),
+            reduce_xmm(acc[4], poly),
+        ])
+    }
+
+    #[target_feature(enable = "pclmulqdq")]
+    pub unsafe fn fold_slice_pclmul(src: &[BinExt], r: BinExt, dst: &mut [BinExt]) {
+        let poly = _mm_set_epi64x(0, MOD_POLY_LOW as i64);
+        for (j, out) in dst.iter_mut().enumerate() {
+            let lo = src[2 * j];
+            let hi = src[2 * j + 1];
+            let diff = BinExt([
+                GF2_64(lo.0[0].0 ^ hi.0[0].0),
+                GF2_64(lo.0[1].0 ^ hi.0[1].0),
+                GF2_64(lo.0[2].0 ^ hi.0[2].0),
+                GF2_64(lo.0[3].0 ^ hi.0[3].0),
+                GF2_64(lo.0[4].0 ^ hi.0[4].0),
+            ]);
+            let u = mul_unreduced_xmm(&r.0, &diff.0);
+            *out = BinExt([
+                GF2_64(lo.0[0].0 ^ reduce_xmm(u[0], poly).0),
+                GF2_64(lo.0[1].0 ^ reduce_xmm(u[1], poly).0),
+                GF2_64(lo.0[2].0 ^ reduce_xmm(u[2], poly).0),
+                GF2_64(lo.0[3].0 ^ reduce_xmm(u[3], poly).0),
+                GF2_64(lo.0[4].0 ^ reduce_xmm(u[4], poly).0),
+            ]);
+        }
+    }
+
+    // ---- 256-bit VPCLMULQDQ + AVX2 kernels (2 carryless muls per instruction!) ----
+
+    #[inline]
+    #[target_feature(enable = "vpclmulqdq,avx2")]
+    fn reduce_ymm(v: __m256i, poly2: __m256i) -> (GF2_64, GF2_64) {
+        let t1 = _mm256_clmulepi64_epi128::<0x01>(v, poly2);
+        let t2 = _mm256_clmulepi64_epi128::<0x01>(t1, poly2);
+        let red = _mm256_xor_si256(_mm256_xor_si256(v, t1), t2);
+        (GF2_64(_mm256_extract_epi64::<0>(red) as u64), GF2_64(_mm256_extract_epi64::<2>(red) as u64))
+    }
+
+    #[inline]
+    #[target_feature(enable = "vpclmulqdq,avx2")]
+    fn mul_unreduced_ymm(a: &[GF2_64; 5], b: &[GF2_64; 5]) -> (__m256i, __m256i, __m128i) {
+        let (a0, a1, a2, a3, a4) = (a[0].0 as i64, a[1].0 as i64, a[2].0 as i64, a[3].0 as i64, a[4].0 as i64);
+        let (b0, b1, b2, b3, b4) = (b[0].0 as i64, b[1].0 as i64, b[2].0 as i64, b[3].0 as i64, b[4].0 as i64);
+
+        let d01 = _mm256_clmulepi64_epi128::<0x00>(_mm256_set_epi64x(0, a1, 0, a0), _mm256_set_epi64x(0, b1, 0, b0));
+        let d23 = _mm256_clmulepi64_epi128::<0x00>(_mm256_set_epi64x(0, a3, 0, a2), _mm256_set_epi64x(0, b3, 0, b2));
+        let d4_p01 = _mm256_clmulepi64_epi128::<0x00>(
+            _mm256_set_epi64x(0, a0 ^ a1, 0, a4),
+            _mm256_set_epi64x(0, b0 ^ b1, 0, b4),
+        );
+        let p02_03 = _mm256_clmulepi64_epi128::<0x00>(
+            _mm256_set_epi64x(0, a0 ^ a3, 0, a0 ^ a2),
+            _mm256_set_epi64x(0, b0 ^ b3, 0, b0 ^ b2),
+        );
+        let p04_12 = _mm256_clmulepi64_epi128::<0x00>(
+            _mm256_set_epi64x(0, a1 ^ a2, 0, a0 ^ a4),
+            _mm256_set_epi64x(0, b1 ^ b2, 0, b0 ^ b4),
+        );
+        let p13_14 = _mm256_clmulepi64_epi128::<0x00>(
+            _mm256_set_epi64x(0, a1 ^ a4, 0, a1 ^ a3),
+            _mm256_set_epi64x(0, b1 ^ b4, 0, b1 ^ b3),
+        );
+        let p23_24 = _mm256_clmulepi64_epi128::<0x00>(
+            _mm256_set_epi64x(0, a2 ^ a4, 0, a2 ^ a3),
+            _mm256_set_epi64x(0, b2 ^ b4, 0, b2 ^ b3),
+        );
+        let p34 = _mm_clmulepi64_si128::<0x00>(_mm_set_epi64x(0, a3 ^ a4), _mm_set_epi64x(0, b3 ^ b4));
+
+        let d0 = _mm256_castsi256_si128(d01);
+        let d1 = _mm256_extracti128_si256::<1>(d01);
+        let d2 = _mm256_castsi256_si128(d23);
+        let d3 = _mm256_extracti128_si256::<1>(d23);
+        let d4 = _mm256_castsi256_si128(d4_p01);
+        let k01 = _mm_xor_si128(_mm256_extracti128_si256::<1>(d4_p01), _mm_xor_si128(d0, d1));
+        let k02 = _mm_xor_si128(_mm256_castsi256_si128(p02_03), _mm_xor_si128(d0, d2));
+        let k03 = _mm_xor_si128(_mm256_extracti128_si256::<1>(p02_03), _mm_xor_si128(d0, d3));
+        let k04 = _mm_xor_si128(_mm256_castsi256_si128(p04_12), _mm_xor_si128(d0, d4));
+        let k12 = _mm_xor_si128(_mm256_extracti128_si256::<1>(p04_12), _mm_xor_si128(d1, d2));
+        let k13 = _mm_xor_si128(_mm256_castsi256_si128(p13_14), _mm_xor_si128(d1, d3));
+        let k14 = _mm_xor_si128(_mm256_extracti128_si256::<1>(p13_14), _mm_xor_si128(d1, d4));
+        let k23 = _mm_xor_si128(_mm256_castsi256_si128(p23_24), _mm_xor_si128(d2, d3));
+        let k24 = _mm_xor_si128(_mm256_extracti128_si256::<1>(p23_24), _mm_xor_si128(d2, d4));
+        let k34 = _mm_xor_si128(p34, _mm_xor_si128(d3, d4));
+
+        let c5 = _mm_xor_si128(k14, k23);
+        let c6 = _mm_xor_si128(k24, d3);
+        let c58 = _mm_xor_si128(c5, d4);
+
+        let u0 = _mm_xor_si128(d0, c58);
+        let u1 = _mm_xor_si128(k01, c6);
+        let u2 = _mm_xor_si128(_mm_xor_si128(_mm_xor_si128(k02, d1), c58), k34);
+        let u3 = _mm_xor_si128(_mm_xor_si128(_mm_xor_si128(k03, k12), c6), d4);
+        let u4 = _mm_xor_si128(_mm_xor_si128(_mm_xor_si128(k04, k13), d2), k34);
+        (_mm256_set_m128i(u1, u0), _mm256_set_m128i(u3, u2), u4)
+    }
+
+    #[target_feature(enable = "vpclmulqdq,avx2")]
+    pub unsafe fn mul_vpclmul(a: BinExt, b: BinExt) -> BinExt {
+        let (u01, u23, u4) = mul_unreduced_ymm(&a.0, &b.0);
+        let poly2 = _mm256_set_epi64x(0, MOD_POLY_LOW as i64, 0, MOD_POLY_LOW as i64);
+        let poly = _mm256_castsi256_si128(poly2);
+        let (r0, r1) = reduce_ymm(u01, poly2);
+        let (r2, r3) = reduce_ymm(u23, poly2);
+        let r4 = reduce_xmm(u4, poly);
+        BinExt([r0, r1, r2, r3, r4])
+    }
+
+    #[target_feature(enable = "vpclmulqdq,avx2")]
+    pub unsafe fn square_vpclmul(a: BinExt) -> BinExt {
+        let v01 = _mm256_set_epi64x(0, a.0[1].0 as i64, 0, a.0[0].0 as i64);
+        let v23 = _mm256_set_epi64x(0, a.0[3].0 as i64, 0, a.0[2].0 as i64);
+        let s01 = _mm256_clmulepi64_epi128::<0x00>(v01, v01);
+        let s23 = _mm256_clmulepi64_epi128::<0x00>(v23, v23);
+        let a4 = _mm_set_epi64x(0, a.0[4].0 as i64);
+        let s4 = _mm_clmulepi64_si128::<0x00>(a4, a4);
+        let s0 = _mm256_castsi256_si128(s01);
+        let s1 = _mm256_extracti128_si256::<1>(s01);
+        let s2 = _mm256_castsi256_si128(s23);
+        let s3 = _mm256_extracti128_si256::<1>(s23);
+        let u01 = _mm256_set_m128i(s3, _mm_xor_si128(s0, s4));
+        let u23 = _mm256_set_m128i(_mm_xor_si128(s3, s4), _mm_xor_si128(s1, s4));
+        let poly2 = _mm256_set_epi64x(0, MOD_POLY_LOW as i64, 0, MOD_POLY_LOW as i64);
+        let poly = _mm256_castsi256_si128(poly2);
+        let (r0, r1) = reduce_ymm(u01, poly2);
+        let (r2, r3) = reduce_ymm(u23, poly2);
+        let r4 = reduce_xmm(s2, poly);
+        BinExt([r0, r1, r2, r3, r4])
+    }
+
+    #[target_feature(enable = "vpclmulqdq,avx2")]
+    pub unsafe fn mul_gf64_vpclmul(a: BinExt, s: GF2_64) -> BinExt {
+        let sv = _mm256_set_epi64x(0, s.0 as i64, 0, s.0 as i64);
+        let p01 = _mm256_clmulepi64_epi128::<0x00>(_mm256_set_epi64x(0, a.0[1].0 as i64, 0, a.0[0].0 as i64), sv);
+        let p23 = _mm256_clmulepi64_epi128::<0x00>(_mm256_set_epi64x(0, a.0[3].0 as i64, 0, a.0[2].0 as i64), sv);
+        let p4 = _mm_clmulepi64_si128::<0x00>(_mm_set_epi64x(0, a.0[4].0 as i64), _mm256_castsi256_si128(sv));
+        let poly2 = _mm256_set_epi64x(0, MOD_POLY_LOW as i64, 0, MOD_POLY_LOW as i64);
+        let poly = _mm256_castsi256_si128(poly2);
+        let (r0, r1) = reduce_ymm(p01, poly2);
+        let (r2, r3) = reduce_ymm(p23, poly2);
+        let r4 = reduce_xmm(p4, poly);
+        BinExt([r0, r1, r2, r3, r4])
+    }
+
+    #[target_feature(enable = "vpclmulqdq,avx2")]
+    pub unsafe fn dot_vpclmul(a: &[BinExt], b: &[BinExt]) -> BinExt {
+        let mut acc01 = _mm256_setzero_si256();
+        let mut acc23 = _mm256_setzero_si256();
+        let mut acc4 = _mm_setzero_si128();
+        for (x, y) in a.iter().zip(b) {
+            let (u01, u23, u4) = mul_unreduced_ymm(&x.0, &y.0);
+            acc01 = _mm256_xor_si256(acc01, u01);
+            acc23 = _mm256_xor_si256(acc23, u23);
+            acc4 = _mm_xor_si128(acc4, u4);
+        }
+        let poly2 = _mm256_set_epi64x(0, MOD_POLY_LOW as i64, 0, MOD_POLY_LOW as i64);
+        let poly = _mm256_castsi256_si128(poly2);
+        let (r0, r1) = reduce_ymm(acc01, poly2);
+        let (r2, r3) = reduce_ymm(acc23, poly2);
+        let r4 = reduce_xmm(acc4, poly);
+        BinExt([r0, r1, r2, r3, r4])
+    }
+
+    #[target_feature(enable = "vpclmulqdq,avx2")]
+    pub unsafe fn dot_gf64_vpclmul(a: &[BinExt], b: &[GF2_64]) -> BinExt {
+        let mut acc01 = _mm256_setzero_si256();
+        let mut acc23 = _mm256_setzero_si256();
+        let mut acc4 = _mm_setzero_si128();
+        for (x, y) in a.iter().zip(b) {
+            let yv = _mm256_set_epi64x(0, y.0 as i64, 0, y.0 as i64);
+            acc01 = _mm256_xor_si256(
+                acc01,
+                _mm256_clmulepi64_epi128::<0x00>(_mm256_set_epi64x(0, x.0[1].0 as i64, 0, x.0[0].0 as i64), yv),
+            );
+            acc23 = _mm256_xor_si256(
+                acc23,
+                _mm256_clmulepi64_epi128::<0x00>(_mm256_set_epi64x(0, x.0[3].0 as i64, 0, x.0[2].0 as i64), yv),
+            );
+            acc4 = _mm_xor_si128(
+                acc4,
+                _mm_clmulepi64_si128::<0x00>(_mm_set_epi64x(0, x.0[4].0 as i64), _mm256_castsi256_si128(yv)),
+            );
+        }
+        let poly2 = _mm256_set_epi64x(0, MOD_POLY_LOW as i64, 0, MOD_POLY_LOW as i64);
+        let poly = _mm256_castsi256_si128(poly2);
+        let (r0, r1) = reduce_ymm(acc01, poly2);
+        let (r2, r3) = reduce_ymm(acc23, poly2);
+        let r4 = reduce_xmm(acc4, poly);
+        BinExt([r0, r1, r2, r3, r4])
+    }
+
+    #[target_feature(enable = "vpclmulqdq,avx2")]
+    pub unsafe fn fold_slice_vpclmul(src: &[BinExt], r: BinExt, dst: &mut [BinExt]) {
+        let poly2 = _mm256_set_epi64x(0, MOD_POLY_LOW as i64, 0, MOD_POLY_LOW as i64);
+        let poly = _mm256_castsi256_si128(poly2);
+        for (j, out) in dst.iter_mut().enumerate() {
+            let lo = src[2 * j];
+            let hi = src[2 * j + 1];
+            let diff = BinExt([
+                GF2_64(lo.0[0].0 ^ hi.0[0].0),
+                GF2_64(lo.0[1].0 ^ hi.0[1].0),
+                GF2_64(lo.0[2].0 ^ hi.0[2].0),
+                GF2_64(lo.0[3].0 ^ hi.0[3].0),
+                GF2_64(lo.0[4].0 ^ hi.0[4].0),
+            ]);
+            let (u01, u23, u4) = mul_unreduced_ymm(&r.0, &diff.0);
+            let (r0, r1) = reduce_ymm(u01, poly2);
+            let (r2, r3) = reduce_ymm(u23, poly2);
+            let r4 = reduce_xmm(u4, poly);
+            *out = BinExt([
+                GF2_64(lo.0[0].0 ^ r0.0),
+                GF2_64(lo.0[1].0 ^ r1.0),
+                GF2_64(lo.0[2].0 ^ r2.0),
+                GF2_64(lo.0[3].0 ^ r3.0),
+                GF2_64(lo.0[4].0 ^ r4.0),
+            ]);
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+mod arm_simd {
+    use core::arch::aarch64::vmull_p64;
+
+    use super::{BinExt, GF2_64, fold_y5_unreduced};
+    use crate::gf64::reduce128;
+
+    #[inline(always)]
+    unsafe fn mul_unreduced_arm(a: &[GF2_64; 5], b: &[GF2_64; 5]) -> [u128; 5] {
+        let a = [a[0].0, a[1].0, a[2].0, a[3].0, a[4].0];
+        let b = [b[0].0, b[1].0, b[2].0, b[3].0, b[4].0];
+        unsafe {
+            let d = [
+                vmull_p64(a[0], b[0]),
+                vmull_p64(a[1], b[1]),
+                vmull_p64(a[2], b[2]),
+                vmull_p64(a[3], b[3]),
+                vmull_p64(a[4], b[4]),
+            ];
+            let k = |i: usize, j: usize| vmull_p64(a[i] ^ a[j], b[i] ^ b[j]) ^ d[i] ^ d[j];
+            fold_y5_unreduced([
+                d[0],
+                k(0, 1),
+                k(0, 2) ^ d[1],
+                k(0, 3) ^ k(1, 2),
+                k(0, 4) ^ k(1, 3) ^ d[2],
+                k(1, 4) ^ k(2, 3),
+                k(2, 4) ^ d[3],
+                k(3, 4),
+                d[4],
+            ])
+        }
+    }
+
+    #[target_feature(enable = "aes")]
+    pub unsafe fn mul_arm(a: BinExt, b: BinExt) -> BinExt {
+        let u = unsafe { mul_unreduced_arm(&a.0, &b.0) };
+        BinExt(u.map(|v| GF2_64(reduce128(v))))
+    }
+
+    #[target_feature(enable = "aes")]
+    pub unsafe fn square_arm(a: BinExt) -> BinExt {
+        let s0 = vmull_p64(a.0[0].0, a.0[0].0);
+        let s1 = vmull_p64(a.0[1].0, a.0[1].0);
+        let s2 = vmull_p64(a.0[2].0, a.0[2].0);
+        let s3 = vmull_p64(a.0[3].0, a.0[3].0);
+        let s4 = vmull_p64(a.0[4].0, a.0[4].0);
+        BinExt([s0 ^ s4, s3, s1 ^ s4, s3 ^ s4, s2].map(|v| GF2_64(reduce128(v))))
+    }
+
+    #[target_feature(enable = "aes")]
+    pub unsafe fn mul_gf64_arm(a: BinExt, s: GF2_64) -> BinExt {
+        let sr = s.0;
+        BinExt(a.0.map(|c| GF2_64(reduce128(vmull_p64(c.0, sr)))))
+    }
+
+    #[target_feature(enable = "aes")]
+    pub unsafe fn dot_arm(a: &[BinExt], b: &[BinExt]) -> BinExt {
+        let mut acc = [0u128; 5];
+        for (x, y) in a.iter().zip(b) {
+            let u = unsafe { mul_unreduced_arm(&x.0, &y.0) };
+            for k in 0..5 {
+                acc[k] ^= u[k];
+            }
+        }
+        BinExt(acc.map(|v| GF2_64(reduce128(v))))
+    }
+
+    #[target_feature(enable = "aes")]
+    pub unsafe fn dot_gf64_arm(a: &[BinExt], b: &[GF2_64]) -> BinExt {
+        let mut acc = [0u128; 5];
+        for (x, y) in a.iter().zip(b) {
+            let yr = y.0;
+            for k in 0..5 {
+                acc[k] ^= vmull_p64(x.0[k].0, yr);
+            }
+        }
+        BinExt(acc.map(|v| GF2_64(reduce128(v))))
+    }
+
+    #[target_feature(enable = "aes")]
+    pub unsafe fn fold_slice_arm(src: &[BinExt], r: BinExt, dst: &mut [BinExt]) {
+        for (j, out) in dst.iter_mut().enumerate() {
+            let lo = src[2 * j];
+            let hi = src[2 * j + 1];
+            let diff = BinExt([
+                GF2_64(lo.0[0].0 ^ hi.0[0].0),
+                GF2_64(lo.0[1].0 ^ hi.0[1].0),
+                GF2_64(lo.0[2].0 ^ hi.0[2].0),
+                GF2_64(lo.0[3].0 ^ hi.0[3].0),
+                GF2_64(lo.0[4].0 ^ hi.0[4].0),
+            ]);
+            let u = unsafe { mul_unreduced_arm(&r.0, &diff.0) };
+            *out = BinExt([
+                GF2_64(lo.0[0].0 ^ reduce128(u[0])),
+                GF2_64(lo.0[1].0 ^ reduce128(u[1])),
+                GF2_64(lo.0[2].0 ^ reduce128(u[2])),
+                GF2_64(lo.0[3].0 ^ reduce128(u[3])),
+                GF2_64(lo.0[4].0 ^ reduce128(u[4])),
+            ]);
+        }
+    }
 }
 
 impl BinExt {
@@ -93,23 +583,44 @@ impl BinExt {
         if bit { Self::ONE } else { Self::ZERO }
     }
 
-    /// Multiply by a `GF(2^64)` scalar (5 carryless muls).
+    /// Multiply by a `GF(2^64)` scalar (5 carryless muls, whole-function SIMD).
     #[inline(always)]
     pub fn mul_gf64(self, s: GF2_64) -> Self {
         dsig_field::opcount::count(dsig_field::opcount::Op::ExtScalarMul, 1);
+        dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 5);
+        #[cfg(target_arch = "x86_64")]
+        match simd_level() {
+            SimdLevel::VpclmulAvx2 => return unsafe { x86_simd::mul_gf64_vpclmul(self, s) },
+            SimdLevel::PclmulAvx2 | SimdLevel::Pclmul => return unsafe { x86_simd::mul_gf64_pclmul(self, s) },
+            SimdLevel::Portable => {}
+        }
+        #[cfg(target_arch = "aarch64")]
+        if simd_level() == SimdLevel::ArmPmull {
+            return unsafe { arm_simd::mul_gf64_arm(self, s) };
+        }
         let sr = s.0;
-        Self(self.0.map(|c| GF2_64(reduce128(clmul_u64(c.0, sr)))))
+        Self(self.0.map(|c| GF2_64(reduce128(clmul_window(c.0, sr)))))
     }
 
     #[inline(always)]
     pub fn square(self) -> Self {
         dsig_field::opcount::count(dsig_field::opcount::Op::ExtSquare, 1);
-        // In characteristic 2, (sum a_i Y^i)^2 = a_0^2 + a_1^2 Y^2 + a_2^2 Y^4 + a_3^2 Y^6 + a_4^2 Y^8.
-        let s0 = clmul_u64(self.0[0].0, self.0[0].0);
-        let s1 = clmul_u64(self.0[1].0, self.0[1].0);
-        let s2 = clmul_u64(self.0[2].0, self.0[2].0);
-        let s3 = clmul_u64(self.0[3].0, self.0[3].0);
-        let s4 = clmul_u64(self.0[4].0, self.0[4].0);
+        dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 5);
+        #[cfg(target_arch = "x86_64")]
+        match simd_level() {
+            SimdLevel::VpclmulAvx2 => return unsafe { x86_simd::square_vpclmul(self) },
+            SimdLevel::PclmulAvx2 | SimdLevel::Pclmul => return unsafe { x86_simd::square_pclmul(self) },
+            SimdLevel::Portable => {}
+        }
+        #[cfg(target_arch = "aarch64")]
+        if simd_level() == SimdLevel::ArmPmull {
+            return unsafe { arm_simd::square_arm(self) };
+        }
+        let s0 = clmul_window(self.0[0].0, self.0[0].0);
+        let s1 = clmul_window(self.0[1].0, self.0[1].0);
+        let s2 = clmul_window(self.0[2].0, self.0[2].0);
+        let s3 = clmul_window(self.0[3].0, self.0[3].0);
+        let s4 = clmul_window(self.0[4].0, self.0[4].0);
         let c = [s0 ^ s4, s3, s1 ^ s4, s3 ^ s4, s2];
         Self(c.map(|v| GF2_64(reduce128(v))))
     }
@@ -245,7 +756,18 @@ impl Mul for BinExt {
     #[inline(always)]
     fn mul(self, rhs: Self) -> Self {
         dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, 1);
-        Self(mul_unreduced(&self.0, &rhs.0).map(|v| GF2_64(reduce128(v))))
+        dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 15);
+        #[cfg(target_arch = "x86_64")]
+        match simd_level() {
+            SimdLevel::VpclmulAvx2 => return unsafe { x86_simd::mul_vpclmul(self, rhs) },
+            SimdLevel::PclmulAvx2 | SimdLevel::Pclmul => return unsafe { x86_simd::mul_pclmul(self, rhs) },
+            SimdLevel::Portable => {}
+        }
+        #[cfg(target_arch = "aarch64")]
+        if simd_level() == SimdLevel::ArmPmull {
+            return unsafe { arm_simd::mul_arm(self, rhs) };
+        }
+        Self(mul_unreduced_portable(&self.0, &rhs.0).map(|v| GF2_64(reduce128(v))))
     }
 }
 
@@ -319,6 +841,11 @@ impl dsig_field::Field for BinExt {
     fn append_bytes(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.to_bytes());
     }
+
+    #[inline(always)]
+    fn absorb_bytes(&self, sponge: &mut dsig_field::keccak::Sponge) {
+        sponge.absorb(&self.to_bytes());
+    }
 }
 
 impl dsig_field::FromXof for BinExt {
@@ -328,13 +855,24 @@ impl dsig_field::FromXof for BinExt {
     }
 }
 
-/// Lazy-reduced dot product `sum_i a_i * b_i` in `BinExt`: accumulates unreduced `u128` XORs
-/// across the entire slice and reduces modulo `X^64 + X^4 + X^3 + X + 1` once at the end.
+/// Lazy-reduced dot product `sum_i a_i * b_i` in `BinExt`: keeps unreduced SIMD accumulators in
+/// registers across the entire slice and reduces modulo `X^64 + X^4 + X^3 + X + 1` once at the end.
 pub fn dot(a: &[BinExt], b: &[BinExt]) -> BinExt {
     assert_eq!(a.len(), b.len());
+    dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 15 * a.len() as u64);
+    #[cfg(target_arch = "x86_64")]
+    match simd_level() {
+        SimdLevel::VpclmulAvx2 => return unsafe { x86_simd::dot_vpclmul(a, b) },
+        SimdLevel::PclmulAvx2 | SimdLevel::Pclmul => return unsafe { x86_simd::dot_pclmul(a, b) },
+        SimdLevel::Portable => {}
+    }
+    #[cfg(target_arch = "aarch64")]
+    if simd_level() == SimdLevel::ArmPmull {
+        return unsafe { arm_simd::dot_arm(a, b) };
+    }
     let mut acc = [0u128; 5];
     for (x, y) in a.iter().zip(b) {
-        let u = mul_unreduced(&x.0, &y.0);
+        let u = mul_unreduced_portable(&x.0, &y.0);
         for k in 0..5 {
             acc[k] ^= u[k];
         }
@@ -342,18 +880,59 @@ pub fn dot(a: &[BinExt], b: &[BinExt]) -> BinExt {
     BinExt(acc.map(|v| GF2_64(reduce128(v))))
 }
 
-/// Lazy-reduced dot product `sum_i a_i * b_i` with `GF2_64` scalars `b_i`: only 5 `clmul`s per
-/// element and 5 reductions total at the end.
+/// Lazy-reduced dot product `sum_i a_i * b_i` with `GF2_64` scalars `b_i`: whole-loop SIMD with
+/// 5 carryless muls per element and 5 reductions total at the end.
 pub fn dot_gf64(a: &[BinExt], b: &[GF2_64]) -> BinExt {
     assert_eq!(a.len(), b.len());
+    dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 5 * a.len() as u64);
+    #[cfg(target_arch = "x86_64")]
+    match simd_level() {
+        SimdLevel::VpclmulAvx2 => return unsafe { x86_simd::dot_gf64_vpclmul(a, b) },
+        SimdLevel::PclmulAvx2 | SimdLevel::Pclmul => return unsafe { x86_simd::dot_gf64_pclmul(a, b) },
+        SimdLevel::Portable => {}
+    }
+    #[cfg(target_arch = "aarch64")]
+    if simd_level() == SimdLevel::ArmPmull {
+        return unsafe { arm_simd::dot_gf64_arm(a, b) };
+    }
     let mut acc = [0u128; 5];
     for (x, y) in a.iter().zip(b) {
         let yr = y.0;
         for k in 0..5 {
-            acc[k] ^= clmul_u64(x.0[k].0, yr);
+            acc[k] ^= clmul_window(x.0[k].0, yr);
         }
     }
     BinExt(acc.map(|v| GF2_64(reduce128(v))))
+}
+
+/// Whole-loop SIMD multilinear fold `dst[j] = src[2j] ^ r * (src[2j] ^ src[2j + 1])`.
+pub fn fold_slice(src: &[BinExt], r: BinExt, dst: &mut [BinExt]) {
+    assert_eq!(src.len(), 2 * dst.len());
+    dsig_field::opcount::count(dsig_field::opcount::Op::ExtMul, dst.len() as u64);
+    dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, 15 * dst.len() as u64);
+    #[cfg(target_arch = "x86_64")]
+    match simd_level() {
+        SimdLevel::VpclmulAvx2 => {
+            unsafe { x86_simd::fold_slice_vpclmul(src, r, dst) };
+            return;
+        }
+        SimdLevel::PclmulAvx2 | SimdLevel::Pclmul => {
+            unsafe { x86_simd::fold_slice_pclmul(src, r, dst) };
+            return;
+        }
+        SimdLevel::Portable => {}
+    }
+    #[cfg(target_arch = "aarch64")]
+    if simd_level() == SimdLevel::ArmPmull {
+        unsafe { arm_simd::fold_slice_arm(src, r, dst) };
+        return;
+    }
+    for (j, out) in dst.iter_mut().enumerate() {
+        let lo = src[2 * j];
+        let hi = src[2 * j + 1];
+        let u = mul_unreduced_portable(&r.0, &(lo ^ hi).0);
+        *out = lo ^ BinExt(u.map(|v| GF2_64(reduce128(v))));
+    }
 }
 
 #[cfg(test)]
@@ -406,6 +985,13 @@ mod tests {
         let gs: Vec<GF2_64> = (0..129).map(|_| GF2_64(rng.next_u64())).collect();
         assert_eq!(dot(&xs, &ys), xs.iter().zip(&ys).map(|(x, y)| *x * *y).sum());
         assert_eq!(dot_gf64(&xs, &gs), xs.iter().zip(&gs).map(|(x, g)| x.mul_gf64(*g)).sum());
+        let src: Vec<BinExt> = (0..128).map(|_| rand_ext(&mut rng)).collect();
+        let r = rand_ext(&mut rng);
+        let mut folded = vec![BinExt::ZERO; 64];
+        fold_slice(&src, r, &mut folded);
+        for j in 0..64 {
+            assert_eq!(folded[j], src[2 * j] + r * (src[2 * j] + src[2 * j + 1]));
+        }
     }
 
     /// The generic sumcheck engine walks a line by repeated addition only when

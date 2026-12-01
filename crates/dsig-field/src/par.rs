@@ -1,21 +1,65 @@
-//! Scoped-thread data parallelism on `std` alone.
+//! Persistent `rayon` thread-pool data parallelism.
+//!
+//! Honors `DSIG_THREADS` first, then `RAYON_NUM_THREADS`, then `std::thread::available_parallelism`.
 
 use std::sync::OnceLock;
 
-/// Worker threads: `DSIG_THREADS` if set, else the available parallelism.
+use rayon::prelude::*;
+
+/// Worker thread count: `DSIG_THREADS` if set and > 0, else `RAYON_NUM_THREADS` if set and > 0,
+/// else the system's available parallelism (at least 1).
 pub fn threads() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| {
         std::env::var("DSIG_THREADS")
             .ok()
-            .and_then(|s| s.parse().ok())
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .or_else(|| {
+                std::env::var("RAYON_NUM_THREADS")
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .filter(|&n| n > 0)
+            })
             .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
             .max(1)
     })
 }
 
+/// Shared persistent thread pool sized to [`threads`].
+pub fn pool() -> &'static rayon::ThreadPool {
+    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads())
+            .thread_name(|i| format!("dsig-worker-{i}"))
+            .build()
+            .expect("failed to build dsig rayon thread pool")
+    })
+}
+
+/// Execute `op` inside the shared persistent thread pool.
+#[inline]
+pub fn install<R: Send>(op: impl FnOnce() -> R + Send) -> R {
+    if threads() <= 1 {
+        op()
+    } else {
+        pool().install(op)
+    }
+}
+
+/// Run two closures concurrently on the shared persistent thread pool.
+#[inline]
+pub fn join<A: Send, B: Send>(a: impl FnOnce() -> A + Send, b: impl FnOnce() -> B + Send) -> (A, B) {
+    if threads() <= 1 {
+        (a(), b())
+    } else {
+        pool().join(a, b)
+    }
+}
+
 /// Run `f(offset, chunk)` over contiguous chunks of `data` in parallel; chunks are at least
-/// `min_chunk` long, so small inputs stay on the calling thread.
+/// `min_chunk` long, so small inputs stay on the calling thread without pool dispatch overhead.
 pub fn for_each_chunk_mut<T: Send>(data: &mut [T], min_chunk: usize, f: impl Fn(usize, &mut [T]) + Sync) {
     let n = data.len();
     let workers = threads().min(n.div_ceil(min_chunk.max(1))).max(1);
@@ -24,11 +68,10 @@ pub fn for_each_chunk_mut<T: Send>(data: &mut [T], min_chunk: usize, f: impl Fn(
         return;
     }
     let chunk = n.div_ceil(workers);
-    std::thread::scope(|s| {
-        for (k, part) in data.chunks_mut(chunk).enumerate() {
-            let f = &f;
-            s.spawn(move || f(k * chunk, part));
-        }
+    pool().install(|| {
+        data.par_chunks_mut(chunk).enumerate().for_each(|(k, part)| {
+            f(k * chunk, part);
+        });
     });
 }
 
@@ -63,14 +106,53 @@ pub fn fold_range<R: Send>(
         return (0..n).fold(init(), &f);
     }
     let chunk = n.div_ceil(workers);
-    let parts: Vec<R> = std::thread::scope(|s| {
-        let handles: Vec<_> = (0..workers)
-            .map(|w| {
-                let (f, init) = (&f, &init);
-                s.spawn(move || (w * chunk..((w + 1) * chunk).min(n)).fold(init(), f))
-            })
-            .collect();
-        handles.into_iter().map(|h| h.join().expect("worker panicked")).collect()
+    let parts: Vec<R> = pool().install(|| {
+        (0..workers)
+            .into_par_iter()
+            .map(|w| (w * chunk..((w + 1) * chunk).min(n)).fold(init(), &f))
+            .collect()
     });
     parts.into_iter().reduce(combine).unwrap_or_else(init)
+}
+
+/// Run `f(worker_idx)` across `workers` tasks concurrently on the persistent pool.
+pub fn for_each_worker(workers: usize, f: impl Fn(usize) + Sync) {
+    let w = workers.max(1);
+    if w == 1 {
+        f(0);
+        return;
+    }
+    pool().install(|| {
+        (0..w).into_par_iter().for_each(|i| f(i));
+    });
+}
+
+/// Parallelize jointly across `(block, butterfly_segment)` for radix-2 DIF/DIT stages where each
+/// `block_len`-element block splits into `(lo, hi)` halves of length `block_len / 2`.
+pub fn for_each_block_pair_mut<T: Send>(
+    data: &mut [T],
+    block_len: usize,
+    min_butterflies: usize,
+    f: impl Fn(usize, &mut [T], &mut [T]) + Sync,
+) {
+    let half = block_len / 2;
+    let total_butterflies = data.len() / 2;
+    let workers = threads().min(total_butterflies.div_ceil(min_butterflies.max(1))).max(1);
+    if workers == 1 {
+        for block in data.chunks_exact_mut(block_len) {
+            let (lo, hi) = block.split_at_mut(half);
+            f(0, lo, hi);
+        }
+        return;
+    }
+    let seg = total_butterflies.div_ceil(workers).min(half).max(1);
+    pool().install(|| {
+        data.par_chunks_exact_mut(block_len).for_each(|block| {
+            let (lo, hi) = block.split_at_mut(half);
+            lo.par_chunks_mut(seg)
+                .zip(hi.par_chunks_mut(seg))
+                .enumerate()
+                .for_each(|(k, (lp, hp))| f(k * seg, lp, hp));
+        });
+    });
 }

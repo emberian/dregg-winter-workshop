@@ -65,6 +65,15 @@ pub trait Field:
 
     /// Append the canonical little-endian byte representation of `self` to `out`.
     fn append_bytes(&self, out: &mut Vec<u8>);
+
+    /// Absorb the canonical little-endian byte representation of `self` straight into a Keccak
+    /// sponge without heap allocation.
+    #[inline]
+    fn absorb_bytes(&self, sponge: &mut crate::keccak::Sponge) {
+        let mut tmp = Vec::with_capacity(40);
+        self.append_bytes(&mut tmp);
+        sponge.absorb(&tmp);
+    }
 }
 
 /// A challenge value squeezable uniformly from a Fiat–Shamir [`Transcript`].
@@ -91,6 +100,11 @@ impl Field for Fp {
     #[inline(always)]
     fn append_bytes(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.to_bytes());
+    }
+
+    #[inline(always)]
+    fn absorb_bytes(&self, sponge: &mut crate::keccak::Sponge) {
+        sponge.absorb(&self.to_bytes());
     }
 }
 
@@ -125,6 +139,11 @@ impl Field for Ext5 {
     #[inline(always)]
     fn append_bytes(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.to_bytes());
+    }
+
+    #[inline(always)]
+    fn absorb_bytes(&self, sponge: &mut crate::keccak::Sponge) {
+        sponge.absorb(&self.to_bytes());
     }
 }
 

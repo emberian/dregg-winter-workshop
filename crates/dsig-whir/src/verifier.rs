@@ -81,10 +81,9 @@ pub(crate) fn check_grinding(t: &mut Transcript, spec: &RoundSpec, nonce: Option
     }
 }
 
-/// The smallest nonce passing [`check_grinding`] from transcript state `t`, searched on
-/// `RAYON_NUM_THREADS` (else all available) threads, so the result does not depend on the thread
-/// count; `None` without grinding. Expected work: `2^grind_bits` squeezes. The thread count only
-/// sets the speed, so an unparsable `RAYON_NUM_THREADS` is ignored.
+/// The smallest nonce passing [`check_grinding`] from transcript state `t`, searched via
+/// multi-way SIMD Keccak on the shared persistent `dsig_field::par` thread pool; `None` without
+/// grinding.
 pub(crate) fn find_grinding_nonce(t: &Transcript, spec: &RoundSpec) -> Option<u64> {
     let g = spec.grind_bits;
     if g == 0 {
@@ -95,38 +94,7 @@ pub(crate) fn find_grinding_nonce(t: &Transcript, spec: &RoundSpec) -> Option<u6
     if grind_hooks::unground() {
         return Some(0);
     }
-    let mask = (1u64 << g) - 1;
-    let threads = std::env::var("RAYON_NUM_THREADS")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
-    // Chunk `c` holds nonces `c * CHUNK ..`; thread `j` scans chunks `j, j + threads, ...` in
-    // order and stops once its next chunk lies past the lowest chunk with a hit found so far, so
-    // every chunk below the answer's is fully scanned and the answer is the smallest nonce.
-    const CHUNK: u64 = 1 << 12;
-    let best = std::sync::atomic::AtomicU64::new(u64::MAX);
-    std::thread::scope(|sc| {
-        for j in 0..threads as u64 {
-            let best = &best;
-            sc.spawn(move || {
-                let mut c = j;
-                while c * CHUNK < best.load(std::sync::atomic::Ordering::Relaxed) {
-                    let hit = (c * CHUNK..(c + 1) * CHUNK).find(|&n| {
-                        let mut x = t.clone();
-                        x.absorb(b"whir/pow", &n.to_le_bytes());
-                        x.next_u64() & mask == 0
-                    });
-                    if let Some(n) = hit {
-                        best.fetch_min(n, std::sync::atomic::Ordering::Relaxed);
-                        return;
-                    }
-                    c += threads as u64;
-                }
-            });
-        }
-    });
-    Some(best.into_inner())
+    Some(t.find_pow_nonce(b"whir/pow", g as u32, None))
 }
 
 pub(crate) fn sample_queries(t: &mut Transcript, spec: &RoundSpec) -> Vec<usize> {
@@ -218,10 +186,64 @@ pub fn verify(
     if params.schedule != canonical {
         return Err(WhirError::Shape);
     }
-    let t = transcript;
-    bind_statement(params, commitment, claims, t)?;
-    let s = &params.schedule;
-    let (m, zk) = (s.vars, params.zk());
+    bind_statement(params, commitment, claims, transcript)?;
+    let nonce0 = commitment.tree_nonce.as_ref();
+    verify_rounds_with_round0(
+        &params.schedule,
+        params.zk(),
+        commitment.root,
+        claims,
+        proof,
+        transcript,
+        |_spec, opening, queries, r, beta, root| {
+            folded_values(params, 0, root, nonce0, opening, queries, r, beta)
+        },
+    )
+}
+
+/// Verify the WHIR protocol rounds after the caller has absorbed the statement/schedule descriptor
+/// and initial commitment root, absorbing `whir/claims` onward.
+///
+/// `round0_fold` handles round 0's Merkle opening and fiber folding (used by standard single-party
+/// [`verify`] as well as multi-party collaborative WHIR openings).
+pub fn verify_rounds_with_round0(
+    s: &crate::schedule::Schedule,
+    zk: bool,
+    root0: Digest,
+    claims: &[(Vec<Ext5>, Ext5)],
+    proof: &WhirProof,
+    transcript: &mut Transcript,
+    mut round0_fold: impl FnMut(&RoundSpec, &Opening, &[usize], &[Ext5], Option<Ext5>, &Digest) -> Result<Vec<Ext5>, WhirError>,
+) -> Result<(), WhirError> {
+    verify_rounds_with_round0_inner(s, zk, root0, claims, proof, transcript, false, &mut round0_fold)
+}
+
+/// Like [`verify_rounds_with_round0`], when `claims` are NOT yet absorbed by the caller (used by
+/// protocols that bind their own schedule/root header before calling WHIR claims absorption).
+pub fn verify_claims_and_rounds_with_round0(
+    s: &crate::schedule::Schedule,
+    zk: bool,
+    root0: Digest,
+    claims: &[(Vec<Ext5>, Ext5)],
+    proof: &WhirProof,
+    transcript: &mut Transcript,
+    mut round0_fold: impl FnMut(&RoundSpec, &Opening, &[usize], &[Ext5], Option<Ext5>, &Digest) -> Result<Vec<Ext5>, WhirError>,
+) -> Result<(), WhirError> {
+    verify_rounds_with_round0_inner(s, zk, root0, claims, proof, transcript, true, &mut round0_fold)
+}
+
+fn verify_rounds_with_round0_inner(
+    s: &crate::schedule::Schedule,
+    zk: bool,
+    root0: Digest,
+    claims: &[(Vec<Ext5>, Ext5)],
+    proof: &WhirProof,
+    t: &mut Transcript,
+    absorb_claims: bool,
+    round0_fold: &mut impl FnMut(&RoundSpec, &Opening, &[usize], &[Ext5], Option<Ext5>, &Digest) -> Result<Vec<Ext5>, WhirError>,
+) -> Result<(), WhirError> {
+    let m = s.vars;
+    let grind = s.rounds.first().map_or(0, |r| r.grind_bits);
     let nonces = if grind > 0 { s.rounds.len() } else { 0 };
     if proof.ood.len() != s.ood0
         || proof.rounds.len() != s.rounds.len()
@@ -229,6 +251,13 @@ pub fn verify(
         || proof.pow_nonces.len() != nonces
     {
         return Err(WhirError::Shape);
+    }
+    if absorb_claims {
+        t.absorb(b"whir/claims", &(claims.len() as u64).to_le_bytes());
+        for (z, v) in claims {
+            t.absorb_ext(b"whir/claim-point", z);
+            t.absorb_ext(b"whir/claim-value", &[*v]);
+        }
     }
     let omegas = t.challenge_exts(s.ood0);
     t.absorb_ext(b"whir/ood", &proof.ood);
@@ -246,8 +275,9 @@ pub fn verify(
     }
 
     let mut r_all = Vec::with_capacity(m);
-    let mut root = commitment.root;
+    let mut root = root0;
     let last = s.rounds.len() - 1;
+    let fake_params = WhirParams { schedule: s.clone() };
     for (i, (spec, rp)) in s.rounds.iter().zip(&proof.rounds).enumerate() {
         if rp.sumcheck.len() != spec.fold_vars
             || rp.mask_claim.is_some() != (zk && i == 0)
@@ -269,7 +299,13 @@ pub fn verify(
             sigma += beta * mu;
             beta
         });
-        let nonce = commitment.tree_nonce.as_ref().filter(|_| i == 0);
+        let fold_cur = |queries: &[usize], r: &[Ext5], root: &Digest, round0_fold: &mut dyn FnMut(&RoundSpec, &Opening, &[usize], &[Ext5], Option<Ext5>, &Digest) -> Result<Vec<Ext5>, WhirError>| -> Result<Vec<Ext5>, WhirError> {
+            if i == 0 {
+                round0_fold(spec, &rp.opening, queries, r, beta, root)
+            } else {
+                folded_values(&fake_params, i, root, None, &rp.opening, queries, r, beta)
+            }
+        };
         if i < last {
             let next_root = rp.next_root.expect("shape checked");
             t.absorb_digest(b"whir/root", &next_root);
@@ -277,7 +313,7 @@ pub fn verify(
             t.absorb_ext(b"whir/ood", &rp.next_ood);
             check_grinding(t, spec, proof.pow_nonces.get(i).copied(), i)?;
             let queries = sample_queries(t, spec);
-            let shift = folded_values(params, i, &root, nonce, &rp.opening, &queries, &r, beta)?;
+            let shift = fold_cur(&queries, &r, &root, round0_fold)?;
             let gamma = t.challenge_ext();
             let cs = powers_from_one(gamma, omegas.len() + queries.len());
             let offset = r_all.len();
@@ -291,7 +327,7 @@ pub fn verify(
             t.absorb_ext(b"whir/final", &proof.final_poly);
             check_grinding(t, spec, proof.pow_nonces.get(i).copied(), i)?;
             let queries = sample_queries(t, spec);
-            let folded = folded_values(params, i, &root, nonce, &rp.opening, &queries, &r, beta)?;
+            let folded = fold_cur(&queries, &r, &root, round0_fold)?;
             for (&q, v) in queries.iter().zip(&folded) {
                 let y = Ext5::from_base(fiber_point(spec.log_domain, spec.fold_vars, q));
                 if horner(&proof.final_poly, y) != *v {
@@ -452,12 +488,14 @@ mod grinding_tests {
             check_grinding(&mut x, &spec, Some(n), 0).is_ok()
         };
         let smallest = (0..).find(|&n| passes(n)).unwrap();
-        for threads in ["1", "3", "8"] {
-            // SAFETY of the test: the variable is read by this thread only.
-            unsafe { std::env::set_var("RAYON_NUM_THREADS", threads) };
-            assert_eq!(super::find_grinding_nonce(&t, &spec), Some(smallest), "{threads} threads");
+        assert_eq!(super::find_grinding_nonce(&t, &spec), Some(smallest));
+        for threads in [1usize, 3, 8] {
+            assert_eq!(
+                t.find_pow_nonce(b"whir/pow", spec.grind_bits as u32, Some(threads)),
+                smallest,
+                "{threads} threads"
+            );
         }
-        unsafe { std::env::remove_var("RAYON_NUM_THREADS") };
         let mut over = spec;
         over.grind_bits = crate::schedule::MAX_GRIND_BITS + 1;
         assert_eq!(check_grinding(&mut t.clone(), &over, Some(0), 0), Err(WhirError::Shape));

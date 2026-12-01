@@ -25,8 +25,7 @@ use dsig_whir::merkle::{MerkleTree, hash_leaf0, hash_leaf_ext, hash_leaves, root
 use dsig_whir::proof::{Opening, RoundProof, WhirProof};
 use dsig_whir::schedule::{Regime, RoundSpec, Schedule};
 use dsig_whir::sumcheck::{
-    Term, add_base_pow_terms, add_ext_term, final_weighted_sum, fold_coeffs, inner, powers_from_one,
-    sumcheck_step,
+    add_base_pow_terms, add_ext_term, fold_coeffs, inner, powers_from_one, sumcheck_step,
 };
 use dsig_whir::zk::Blinding;
 use std::array;
@@ -558,153 +557,61 @@ fn verify_collab_whir(
 ) -> Result<(), Error> {
     let wp = WhirProof::from_bytes(&p.whir_bytes).map_err(|_| Error::Encoding)?;
     let parties = p.parties as usize;
-    let m = s.vars;
-    // This verifier has no proof-of-work step: a grinding schedule or a proof carrying nonces is
-    // refused rather than accepted with the nonces unchecked.
-    if wp.ood.len() != s.ood0
-        || wp.rounds.len() != s.rounds.len()
-        || wp.final_poly.len() != s.final_dim
-        || !wp.pow_nonces.is_empty()
-        || s.rounds.iter().any(|r| r.grind_bits != 0)
-    {
+    if !wp.pow_nonces.is_empty() || s.rounds.iter().any(|r| r.grind_bits != 0) {
         return Err(Error::Shape);
     }
-    t.absorb(b"whir/claims", &(claims.len() as u64).to_le_bytes());
-    for (z, v) in claims {
-        t.absorb_ext(b"whir/claim-point", z);
-        t.absorb_ext(b"whir/claim-value", &[*v]);
-    }
-    let omegas = t.challenge_exts(s.ood0);
-    t.absorb_ext(b"whir/ood", &wp.ood);
-    let gamma = t.challenge_ext();
-    let mut sigma = Ext5::ZERO;
-    let mut coef = Ext5::ONE;
-    let mut terms = Vec::with_capacity(claims.len() + omegas.len());
-    for (mut pt, val) in claims
-        .iter()
-        .map(|(z, v)| (z.clone(), *v))
-        .chain(omegas.iter().zip(&wp.ood).map(|(w, v)| (pow_point(*w, m), *v)))
-    {
-        pt.resize(m, Ext5::ZERO);
-        sigma += coef * val;
-        terms.push(Term { coef, offset: 0, point: pt });
-        coef *= gamma;
-    }
-    let mut r_all = Vec::with_capacity(m);
-    let mut root = p.root0;
-    let last = s.rounds.len() - 1;
-    for (i, (spec, rp)) in s.rounds.iter().zip(&wp.rounds).enumerate() {
-        if rp.sumcheck.len() != spec.fold_vars
-            || rp.mask_claim.is_some() != (i == 0)
-            || rp.next_root.is_some() != (i < last)
-            || rp.next_ood.len() != spec.ood_next
-        {
-            return Err(Error::Shape);
-        }
-        let mut r = Vec::with_capacity(spec.fold_vars);
-        for msg in &rp.sumcheck {
-            let (ri, next) = sumcheck_step(t, sigma, *msg);
-            sigma = next;
-            r.push(ri);
-        }
-        r_all.extend_from_slice(&r);
-        let beta = rp.mask_claim.map(|mu| {
-            t.absorb_ext(b"whir/mask", &[mu]);
-            let b = t.challenge_ext();
-            sigma += b * mu;
-            b
-        });
-        let fold_round = |queries: &[usize]| -> Result<Vec<Ext5>, Error> {
+    dsig_whir::verify_claims_and_rounds_with_round0(
+        s,
+        true,
+        p.root0,
+        claims,
+        &wp,
+        t,
+        |spec, o0, queries, r, beta, root| {
             let d = queries.len();
             let width = 1usize << spec.fold_vars;
-            let o0 = &rp.opening;
-            if i == 0 {
-                if o0.base.len() != d * width || o0.ext.len() != d || o0.salts.len() != d {
-                    return Err(Error::Shape);
+            if o0.base.len() != d * width || o0.ext.len() != d || o0.salts.len() != d {
+                return Err(dsig_whir::WhirError::Shape);
+            }
+            for ex in &p.extra_r0 {
+                if ex.base.len() != d * width || ex.ext.len() != d || ex.salts.len() != d {
+                    return Err(dsig_whir::WhirError::Shape);
                 }
-                for ex in &p.extra_r0 {
-                    if ex.base.len() != d * width || ex.ext.len() != d || ex.salts.len() != d {
-                        return Err(Error::Shape);
+            }
+            let b_chal = beta.ok_or(dsig_whir::WhirError::Shape)?;
+            let mut leaves = Vec::with_capacity(d);
+            let mut values = Vec::with_capacity(d);
+            for (qi, &q) in queries.iter().enumerate() {
+                let mut ds = Vec::with_capacity(parties);
+                let mut sum_base = vec![Ext5::ZERO; width];
+                let mut sum_mask = Ext5::ZERO;
+                for party in 0..parties {
+                    let (bs, ex, sl) = if party == 0 {
+                        (&o0.base[qi * width..(qi + 1) * width], o0.ext[qi], &o0.salts[qi])
+                    } else {
+                        let e = &p.extra_r0[party - 1];
+                        (&e.base[qi * width..(qi + 1) * width], e.ext[qi], &e.salts[qi])
+                    };
+                    ds.push(hash_leaf0(Some(&p.nonces[party]), Some(sl), bs, Some(ex)));
+                    for (acc, &v) in sum_base.iter_mut().zip(bs) {
+                        *acc += Ext5::from_base(v);
                     }
+                    sum_mask += ex;
                 }
-                let b_chal = beta.ok_or(Error::Certificate)?;
-                let mut leaves = Vec::with_capacity(d);
-                let mut values = Vec::with_capacity(d);
-                for (qi, &q) in queries.iter().enumerate() {
-                    let mut ds = Vec::with_capacity(parties);
-                    let mut sum_base = vec![Ext5::ZERO; width];
-                    let mut sum_mask = Ext5::ZERO;
-                    for party in 0..parties {
-                        let (bs, ex, sl) = if party == 0 {
-                            (&o0.base[qi * width..(qi + 1) * width], o0.ext[qi], &o0.salts[qi])
-                        } else {
-                            let e = &p.extra_r0[party - 1];
-                            (&e.base[qi * width..(qi + 1) * width], e.ext[qi], &e.salts[qi])
-                        };
-                        ds.push(hash_leaf0(Some(&p.nonces[party]), Some(sl), bs, Some(ex)));
-                        for (acc, &v) in sum_base.iter_mut().zip(bs) {
-                            *acc += Ext5::from_base(v);
-                        }
-                        sum_mask += ex;
-                    }
-                    leaves.push((q, combine_leaf_digests(&ds)));
-                    let (x0, zt) = fiber_base(spec.log_domain, spec.fold_vars, q);
-                    values.push(fold_fiber(&sum_base, x0, zt, &r) + b_chal * sum_mask);
-                }
-                if root_from_opening(spec.log_domain - spec.fold_vars, &leaves, &o0.siblings).as_ref() != Some(&root) {
-                    return Err(Error::Certificate);
-                }
-                Ok(values)
-            } else {
-                if !o0.base.is_empty() || o0.ext.len() != d * width || !o0.salts.is_empty() {
-                    return Err(Error::Shape);
-                }
-                let mut leaves = Vec::with_capacity(d);
-                let mut values = Vec::with_capacity(d);
-                for (qi, &q) in queries.iter().enumerate() {
-                    let fib = &o0.ext[qi * width..(qi + 1) * width];
-                    leaves.push((q, hash_leaf_ext(fib)));
-                    let (x0, zt) = fiber_base(spec.log_domain, spec.fold_vars, q);
-                    values.push(fold_fiber(fib, x0, zt, &r));
-                }
-                if root_from_opening(spec.log_domain - spec.fold_vars, &leaves, &o0.siblings).as_ref() != Some(&root) {
-                    return Err(Error::Certificate);
-                }
-                Ok(values)
+                leaves.push((q, combine_leaf_digests(&ds)));
+                let (x0, zt) = fiber_base(spec.log_domain, spec.fold_vars, q);
+                values.push(fold_fiber(&sum_base, x0, zt, r) + b_chal * sum_mask);
             }
-        };
-        if i < last {
-            let next_root = rp.next_root.ok_or(Error::Shape)?;
-            t.absorb_digest(b"whir/root", &next_root);
-            let omegas_i = t.challenge_exts(spec.ood_next);
-            t.absorb_ext(b"whir/ood", &rp.next_ood);
-            let queries = sample_whir_queries(t, spec);
-            let shift = fold_round(&queries)?;
-            let gamma_i = t.challenge_ext();
-            let cs = powers_from_one(gamma_i, omegas_i.len() + queries.len());
-            let offset = r_all.len();
-            let ys = queries.iter().map(|&q| Ext5::from_base(fiber_point(spec.log_domain, spec.fold_vars, q)));
-            for ((c, v), y) in cs.iter().zip(rp.next_ood.iter().chain(&shift)).zip(omegas_i.into_iter().chain(ys)) {
-                sigma += *c * *v;
-                terms.push(Term { coef: *c, offset, point: pow_point(y, m - offset) });
+            if root_from_opening(spec.log_domain - spec.fold_vars, &leaves, &o0.siblings).as_ref() != Some(root) {
+                return Err(dsig_whir::WhirError::Merkle { round: 0 });
             }
-            root = next_root;
-        } else {
-            t.absorb_ext(b"whir/final", &wp.final_poly);
-            let queries = sample_whir_queries(t, spec);
-            let folded = fold_round(&queries)?;
-            for (&q, v) in queries.iter().zip(&folded) {
-                let y = Ext5::from_base(fiber_point(spec.log_domain, spec.fold_vars, q));
-                if horner(&wp.final_poly, y) != *v {
-                    return Err(Error::Certificate);
-                }
-            }
-        }
-    }
-    if final_weighted_sum(&terms, &r_all, &wp.final_poly, s.final_vars) != sigma {
-        return Err(Error::Certificate);
-    }
-    Ok(())
+            Ok(values)
+        },
+    )
+    .map_err(|e| match e {
+        dsig_whir::WhirError::Shape => Error::Shape,
+        _ => Error::Certificate,
+    })
 }
 
 pub(crate) fn verify(rel: &impl Relation, p: &Proof) -> Result<(), Error> {
