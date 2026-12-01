@@ -143,6 +143,8 @@ pub struct Sites {
     pub norm_in: NormSite,
     /// Bits dropped from the core (at `2^22`) before the gated norm.
     pub core_pre: u32,
+    /// Declared bound (bits) of out_proj's output at `2^41`.
+    pub vb_attn: u32,
 }
 
 impl Sites {
@@ -158,6 +160,7 @@ impl Sites {
             z_out: 7,
             norm_in: NormSite { pre: 0, vb_x: 0, vb_out: 58 },
             core_pre: 0,
+            vb_attn: 47,
         }
     }
 }
@@ -174,6 +177,11 @@ pub struct MlpR {
     pub norm_post: NormSite,
     pub gate_vb: u32,
     pub gate_out: u32,
+    /// Declared bounds (bits, at their scales) of `up` (`2^37`), `act` (`2^44`) and `down` (`2^41`): `vb` of their
+    /// truncations (at `Zm` the privacy bound's size, at `Fp61` `trunc_v`'s range).
+    pub vb_up: u32,
+    pub vb_act: u32,
+    pub vb_down: u32,
 }
 
 /// The plan's projections and field constants in plane-wise form, and its sites.
@@ -213,7 +221,7 @@ impl PlanR {
     fn build(plan: &Plan, ps: [ProjR; 6]) -> Self {
         let ints = |v: &[u64]| -> Vec<i128> { v.iter().map(|&x| fp_signed(x)).collect() };
         let [qkv, z, out, gate, up, down] = ps;
-        let mlp = MlpR { gate, up, down, ln_post: ints(&plan.ln_post), rs_post: plan.rs_post.clone(), silu16: plan.silu16.clone(), norm_post: NormSite { pre: 4, vb_x: 30, vb_out: 55 }, gate_vb: FN + FROT + FQ + 4, gate_out: 5 };
+        let mlp = MlpR { gate, up, down, ln_post: ints(&plan.ln_post), rs_post: plan.rs_post.clone(), silu16: plan.silu16.clone(), norm_post: NormSite { pre: 4, vb_x: 30, vb_out: 55 }, gate_vb: FN + FROT + FQ + 4, gate_out: 5, vb_up: 37 + 5, vb_act: 49, vb_down: 47 };
         Self { qkv, z, out, mlp, ln_in: ints(&plan.ln_in), norm_w: ints(&plan.norm_w), sites: Sites::layer0() }
     }
 }
@@ -496,7 +504,7 @@ fn gdn_back_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, core: &Aw<R>
     p.stage("out_proj");
     let gr = rotate_r(&gated, t, &pr.out.signs); // 2^25
     let attn = gemm_r(&pr.out, &gr, t); // 2^41
-    let attn24 = tv(p, &attn, 47, 17);
+    let attn24 = tv(p, &attn, st.vb_attn, 17);
     let h1 = x0.add(&attn24);
     trc(p, trace, "attn", 24, &attn24);
     trc(p, trace, "h1", 24, &h1);
@@ -520,15 +528,15 @@ pub fn mlp_r<R: BlockRing>(p: &mut Party, m: &MlpR, h1: &Aw<R>, t: usize, trace:
     p.stage("silu_mlp");
     let t16 = [m.silu16.clone()];
     let sg = spline_to(p, &SplineSpec { tables: &t16, tab_of: None, in_frac: FN + FROT + FQ, val_bits: st.gate_vb }, &gt, 20, st.gate_out);
-    let up24 = tv(p, &upv, 37 + 5, 13);
+    let up24 = tv(p, &upv, st.vb_up, 13);
     let act = mul(p, &sg, &up24); // 2^44
-    let act = tv(p, &act, 49, 24); // 2^20
+    let act = tv(p, &act, st.vb_act, 24); // 2^20
     trc(p, trace, "act", 20, &act);
     p.stage("linear_mlp_down");
     let ar = rotate_r(&act, t, &m.down.signs); // 2^25
     let dn = gemm_r(&m.down, &ar, t); // 2^41
     p.stage("residual_out");
-    let dn24 = tv(p, &dn, 47, 17);
+    let dn24 = tv(p, &dn, st.vb_down, 17);
     trc(p, trace, "down", 24, &dn24);
     let y = h1.add(&dn24);
     p.stage("done");
