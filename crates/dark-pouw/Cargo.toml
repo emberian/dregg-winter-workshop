@@ -9,6 +9,7 @@ description = "Dark Proofs of Useful Work: Prime-Ozaki-II Matrix-FHE x Low-Rank 
 [dependencies]
 ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }
 hfhss-benches = { path = "../../benches" }
+dark-3pc-core = { path = "../dark-3pc-core" }
 dark-nonlin = { path = "../dark-nonlin" }
 dark-pcg-custody = { path = "../dark-pcg-custody" }
 matrixmultiply = { version = "0.3", features = ["threading"] }
@@ -20,10 +21,10 @@ rand_core = { version = "0.6", features = ["getrandom"] }
 
 [features]
 default = []
-fault-injection = []
+fault-injection = ["dark-3pc-core/fault-injection"]
 # Measurement-only stubs for the dealer-free study's Amdahl gate (bonsai27b_full_layer0_3proc, env
 # BONSAI3P_STUBS). Insecure; never enabled by default.
-measure_stubs = []
+measure_stubs = ["dark-3pc-core/measure_stubs"]
 
 [[bin]]
 name = "stacked_cheater_binding"

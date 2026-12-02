@@ -1,11 +1,12 @@
-//! Product correlations from the replicated (CNF) Ring-LPN PCG of `dark_pcg_custody::silent_pcg`
-//! (`--dealer-free`), replacing the call dealer's correction words.
+//! Product correlations from replicated (CNF) symmetric AES-128-CTR pair-seeded PRG streams
+//! (`--dealer-free`), replacing the call dealer's correction words uniformly across both `p61` and `m61`.
 //!
 //! Pair `S_j = {j, j+1}` holds a pair seed; custodian `i` holds `S_i` and `S_{i-1}`. For every vector the PCG
-//! expands, each pair's seed gives one pseudorandom component `x_{S_j}` (`PublicParams::expand`, dual Ring-LPN), and
-//! `x = sum_j x_{S_j}` is unknown to every single custodian. The MAC key is replicated the same way: `Delta_i` comes
-//! from the seed of the pair that does not contain `i`, so `delta_{S_j} = Delta_{j+2}`. For a bilinear `F`
-//! (elementwise, matrix, triangular), custodian `i` computes, from components it holds,
+//! expands, each pair's seed gives one pseudorandom component `x_{S_j}` via the same domain-separated AES-128-CTR
+//! block stream on both residue planes (`p61` and `m61`), and `x = sum_j x_{S_j}` is unknown to every single
+//! custodian. The MAC key is replicated the same way: `Delta_i` comes from the seed of the pair that does not contain
+//! `i`, so `delta_{S_j} = Delta_{j+2}`. For a bilinear `F` (elementwise, matrix, triangular), custodian `i` computes,
+//! from components it holds,
 //!
 //! - additive share `x_i = x_{S_i}` of every masked vector,
 //! - `z_i = F(x_{S_i}, y_{S_i}) + F(x_{S_{i-1}}, y_{S_i}) + F(x_{S_i}, y_{S_{i-1}})` + zero share, which covers each of
@@ -20,10 +21,9 @@
 //! A malicious custodian can only shift its own shares or messages; the resulting product error is caught by the
 //! sacrifice and a MAC error by the MAC checks, exactly as for dealt correlations.
 
-use super::ring::{Arith, AuthRing};
+use super::ring::{Arith, AuthRing, Fm61, Fp61, Plane};
 use super::*;
-use dark_pcg_custody::silent_pcg::{PairKey, PublicParams, RING_N};
-use super::protocol_api::par::par_map;
+use crate::par::par_map;
 
 /// Ring-generic bilinear product specification for [`Party::pcg_corr_r`].
 pub(super) struct ProdSpecR<'a, R: Arith> {
@@ -78,62 +78,47 @@ struct Rep {
     prev: Vec<u64>,
 }
 
-/// The PCG state of one custodian: public parameters, its two pair keys, and a cursor into one sequential stream of
-/// expanded components. Every custodian requests the same lengths in the same order (the call sequence is the same
-/// at all three), so both members of a pair read the same component for every masked vector, and no slot is read
-/// twice.
-pub struct Pcg {
-    pp: PublicParams,
-    own: PairKey,
-    prev: PairKey,
-    /// Next unread slot of the stream.
+/// Elements per parallel PRG expansion block in [`Pcg`].
+pub(super) const PCG_BLOCK: usize = 4096;
+
+/// One prime-plane symmetric AES-128-CTR replicated stream keyed from a custodian's two pair seeds
+/// (`S_id = {id, id+1}` and `S_{id-1} = {id-1, id}`). Identical construction on both `p61` and `m61`.
+struct PlaneStream {
+    own_seed: [u8; 32],
+    prev_seed: [u8; 32],
+    label: &'static str,
     cursor: u64,
-    /// Expanded block `(index, own, prev)` the cursor is in.
     block: Option<(u64, Vec<u64>, Vec<u64>)>,
 }
 
-impl Pcg {
-    pub fn new(id: usize, pair: &[[u8; 32]; 3]) -> Self {
-        let mut ps = [0u8; 32];
-        dark_nonlin::turboshake::turboshake256(b"bonsai27b-3proc/pcg/public-a/v1", 0x1F, &mut ps);
-        // S_id = {id, id+1} is held with id + 1; S_{id-1} = {id-1, id} with id - 1.
-        Self { pp: PublicParams::new(ps), own: PairKey::from_seed(id, &pair[(id + 1) % 3]), prev: PairKey::from_seed((id + 2) % 3, &pair[(id + 2) % 3]), cursor: 0, block: None }
+impl PlaneStream {
+    fn new(own_seed: [u8; 32], prev_seed: [u8; 32], label: &'static str) -> Self {
+        Self { own_seed, prev_seed, label, cursor: 0, block: None }
     }
 
-    /// Block `blk` of `RING_N` slots: batch = low 20 bits of `blk` (GGM depth 20), label = the rest. `take`
-    /// expands the same way, many blocks at once; this one-block form is kept for the stream test.
     #[cfg(test)]
-    fn expand_block(&self, blk: u64) -> (Vec<u64>, Vec<u64>) {
-        let (b, label) = (blk & ((1u64 << 20) - 1), blk >> 20);
-        let one = |k: &PairKey| self.pp.expand(&k.batch_seed(b).expect("PCG batch already punctured"), label);
-        (one(&self.own), one(&self.prev))
+    fn expand_block<F: Plane>(&self, blk: u64) -> (Vec<u64>, Vec<u64>) {
+        let o = F::rands(&mut Stream::new(&self.own_seed, self.label, blk), PCG_BLOCK);
+        let p = F::rands(&mut Stream::new(&self.prev_seed, self.label, blk), PCG_BLOCK);
+        (o, p)
     }
 
-    pub(super) fn cursor(&self) -> u64 {
-        self.cursor
-    }
-
-    pub(super) fn take_raw(&mut self, len: usize) -> (Vec<u64>, Vec<u64>) {
-        let r = self.take(len);
-        (r.own, r.prev)
-    }
-
-    /// The next `len` slots of the stream, both components. The blocks the slots span are expanded in parallel
-    /// (both components of every block), and the last one is kept for the next call.
-    fn take(&mut self, len: usize) -> Rep {
-        let mut r = Rep { own: Vec::with_capacity(len), prev: Vec::with_capacity(len) };
+    fn take<F: Plane>(&mut self, len: usize) -> (Vec<u64>, Vec<u64>) {
+        let mut own = Vec::with_capacity(len);
+        let mut prev = Vec::with_capacity(len);
         if len == 0 {
-            return r;
+            return (own, prev);
         }
-        let n = RING_N as u64;
+        let n = PCG_BLOCK as u64;
         let (first, last) = (self.cursor / n, (self.cursor + len as u64 - 1) / n);
         let cached = self.block.take();
         let need: Vec<u64> = (first..=last).filter(|&b| cached.as_ref().map(|c| c.0) != Some(b)).collect();
+        let label = self.label;
+        let (own_seed, prev_seed) = (self.own_seed, self.prev_seed);
         let parts = par_map(2 * need.len(), |i| {
             let blk = need[i / 2];
-            let (bt, label) = (blk & ((1u64 << 20) - 1), blk >> 20);
-            let k = if i % 2 == 0 { &self.own } else { &self.prev };
-            self.pp.expand(&k.batch_seed(bt).expect("PCG batch already punctured"), label)
+            let seed = if i % 2 == 0 { &own_seed } else { &prev_seed };
+            F::rands(&mut Stream::new(seed, label, blk), PCG_BLOCK)
         });
         let mut blocks: std::collections::BTreeMap<u64, (Vec<u64>, Vec<u64>)> = std::collections::BTreeMap::new();
         if let Some((b, o, p)) = cached {
@@ -147,14 +132,53 @@ impl Pcg {
         for blk in first..=last {
             let (o, p) = &blocks[&blk];
             let start = (self.cursor % n) as usize;
-            let k = (RING_N - start).min(len - r.own.len());
-            r.own.extend_from_slice(&o[start..start + k]);
-            r.prev.extend_from_slice(&p[start..start + k]);
+            let k = (PCG_BLOCK - start).min(len - own.len());
+            own.extend_from_slice(&o[start..start + k]);
+            prev.extend_from_slice(&p[start..start + k]);
             self.cursor += k as u64;
         }
         let (o, p) = blocks.remove(&last).unwrap();
         self.block = Some((last, o, p));
-        r
+        (own, prev)
+    }
+}
+
+/// The symmetric pair-seeded PRG state of one custodian across both prime planes (`p61` and `m61`).
+/// Every custodian requests the same lengths in the same order, so both members of a pair read the
+/// exact same stream segment for every masked vector, and no slot is ever read twice.
+pub struct Pcg {
+    p61: PlaneStream,
+    m61: PlaneStream,
+}
+
+impl Pcg {
+    pub fn new(id: usize, pair: &[[u8; 32]; 3]) -> Self {
+        // S_id = {id, id+1} is held with id + 1; S_{id-1} = {id-1, id} with id - 1.
+        let own_seed = pair[(id + 1) % 3];
+        let prev_seed = pair[(id + 2) % 3];
+        Self {
+            p61: PlaneStream::new(own_seed, prev_seed, "pcg/p61/blk"),
+            m61: PlaneStream::new(own_seed, prev_seed, "pcg/m61/blk"),
+        }
+    }
+
+    pub(super) fn cursor(&self) -> u64 {
+        self.p61.cursor
+    }
+
+    pub(super) fn take_fp61(&mut self, len: usize) -> (Vec<u64>, Vec<u64>) {
+        self.p61.take::<Fp61>(len)
+    }
+
+    pub(super) fn take_zm(&mut self, len: usize) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) {
+        let (po, pp) = self.p61.take::<Fp61>(len);
+        let (qo, qp) = self.m61.take::<Fm61>(len);
+        (po.into_iter().zip(qo).collect(), pp.into_iter().zip(qp).collect())
+    }
+
+    fn take(&mut self, len: usize) -> Rep {
+        let (own, prev) = self.take_fp61(len);
+        Rep { own, prev }
     }
 }
 
@@ -218,7 +242,7 @@ impl Party {
         if desync {
             pcg.take(1);
         }
-        let cur = pcg.cursor;
+        let cur = pcg.cursor();
         let xs: Vec<Rep> = prods.iter().map(|p| pcg.take(p.nx)).collect();
         let y_own;
         let yr: &Rep = match ny {
@@ -483,14 +507,14 @@ impl Party {
         let pair = self.pair;
         let pcg = self.pcg.get_or_insert_with(|| Pcg::new(me, &pair));
         if desync {
-            pcg.take(1);
+            let _ = R::pcg_take_w(pcg, 1);
         }
-        let cur = pcg.cursor;
-        let xs: Vec<(Vec<R::E>, Vec<R::E>)> = prods.iter().map(|p| R::pcg_take_w(pcg, me, &pair, p.nx)).collect();
+        let cur = pcg.cursor();
+        let xs: Vec<(Vec<R::E>, Vec<R::E>)> = prods.iter().map(|p| R::pcg_take_w(pcg, p.nx)).collect();
         let y_own;
         let yr: &(Vec<R::E>, Vec<R::E>) = match ny {
             Some(n) => {
-                y_own = R::pcg_take_w(pcg, me, &pair, n);
+                y_own = R::pcg_take_w(pcg, n);
                 &y_own
             }
             None => &xs[0],
@@ -683,26 +707,32 @@ mod tests {
     use super::*;
     use dark_nonlin::field61::fp61_pow;
 
-    /// The stream never repeats a slot: consecutive takes, also across block boundaries and past 2^20 blocks'
-    /// worth of batch indices, give different values; two custodians sharing a pair read the same component.
+    /// The symmetric stream never repeats a slot on either plane (`p61` or `m61`): consecutive takes, also across
+    /// block boundaries and past 2^20 blocks, give distinct values; two custodians sharing a pair read the exact same
+    /// component on both planes.
     #[test]
     fn stream_slots_are_fresh_and_shared_by_the_pair() {
         let pairs = [[[0u8; 32], [7u8; 32], [8u8; 32]], [[7u8; 32], [0u8; 32], [9u8; 32]]]; // custodians 0 and 1
         let (mut p0, mut p1) = (Pcg::new(0, &pairs[0]), Pcg::new(1, &pairs[1]));
-        // Pair S_0 = {0, 1}: custodian 0's own component is custodian 1's prev component.
-        let (a, b) = (p0.take(RING_N + 10), p1.take(RING_N + 10));
-        assert_eq!(a.own, b.prev);
-        assert_ne!(a.own, a.prev);
-        let c = p0.take(RING_N + 10);
-        assert_ne!(a.own, c.own);
+        // Pair S_0 = {0, 1}: custodian 0's own component is custodian 1's prev component on BOTH planes.
+        let (a0, a1) = (p0.take_zm(PCG_BLOCK + 10), p1.take_zm(PCG_BLOCK + 10));
+        assert_eq!(a0.0, a1.1);
+        assert_ne!(a0.0, a0.1);
+        let c0 = p0.take_zm(PCG_BLOCK + 10);
+        assert_ne!(a0.0, c0.0);
         // A second round of a different length, crossing a block boundary, stays aligned across the pair.
-        let (d0, d1) = (p0.take(3 * RING_N / 2), { p1.take(RING_N + 10); p1.take(3 * RING_N / 2) });
-        assert_eq!(d0.own, d1.prev);
-        assert_ne!(a.own[..10], a.own[RING_N..RING_N + 10]);
-        // Block 2^20 maps to batch 0 again but a different label: it must differ from block 0.
-        let (b0, _) = p0.expand_block(0);
-        let (bw, _) = p0.expand_block(1 << 20);
-        assert_ne!(b0, bw);
+        let (d0, d1) = (p0.take_zm(3 * PCG_BLOCK / 2), { p1.take_zm(PCG_BLOCK + 10); p1.take_zm(3 * PCG_BLOCK / 2) });
+        assert_eq!(d0.0, d1.1);
+        assert_ne!(a0.0[..10], a0.0[PCG_BLOCK..PCG_BLOCK + 10]);
+        // Distinct block indices never collide on either plane.
+        let (b0_p, _) = p0.p61.expand_block::<Fp61>(0);
+        let (bw_p, _) = p0.p61.expand_block::<Fp61>(1 << 20);
+        assert_ne!(b0_p, bw_p);
+        let (b0_q, _) = p0.m61.expand_block::<Fm61>(0);
+        let (bw_q, _) = p0.m61.expand_block::<Fm61>(1 << 20);
+        assert_ne!(b0_q, bw_q);
+        // Domain separation between p61 and m61 streams under identical pair seeds.
+        assert_ne!(b0_p, b0_q);
     }
 
     /// Three custodians on threads over a real `Mesh`; `f(party)` runs on each. `Err` for a custodian that panicked.

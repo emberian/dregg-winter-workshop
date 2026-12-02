@@ -38,6 +38,44 @@ pub mod ext2 {
     /// Product-ring `Ext2(p61) x Ext2(m61)` MAC tag stored as `(real_zm, imag_zm) = ((m_p0, m_q0), (m_p1, m_q1))`.
     pub type ZmExt2Mac = ((u64, u64), (u64, u64));
 
+    /// Typed quadratic extension element `a0 + a1 * u` in `GF(p61)[u] / (u^2 - 3)`.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct Ext2P61(pub u64, pub u64);
+
+    impl Ext2P61 {
+        pub const ZERO: Self = Self(0, 0);
+        #[inline(always)]
+        pub fn add(self, o: Self) -> Self { let r = p61_add((self.0, self.1), (o.0, o.1)); Self(r.0, r.1) }
+        #[inline(always)]
+        pub fn sub(self, o: Self) -> Self { let r = p61_sub((self.0, self.1), (o.0, o.1)); Self(r.0, r.1) }
+        #[inline(always)]
+        pub fn neg(self) -> Self { let r = p61_neg((self.0, self.1)); Self(r.0, r.1) }
+        #[inline(always)]
+        pub fn scale(self, s: u64) -> Self { let r = p61_scale(s, (self.0, self.1)); Self(r.0, r.1) }
+        #[inline(always)]
+        pub fn mul(self, o: Self) -> Self { let r = p61_mul((self.0, self.1), (o.0, o.1)); Self(r.0, r.1) }
+        pub fn inv(self) -> Option<Self> { p61_inv((self.0, self.1)).map(|r| Self(r.0, r.1)) }
+    }
+
+    /// Typed quadratic extension element `b0 + b1 * i` in `GF(m61)[i] / (i^2 + 1)`.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct Ext2M61(pub u64, pub u64);
+
+    impl Ext2M61 {
+        pub const ZERO: Self = Self(0, 0);
+        #[inline(always)]
+        pub fn add(self, o: Self) -> Self { let r = m61_e2_add((self.0, self.1), (o.0, o.1)); Self(r.0, r.1) }
+        #[inline(always)]
+        pub fn sub(self, o: Self) -> Self { let r = m61_e2_sub((self.0, self.1), (o.0, o.1)); Self(r.0, r.1) }
+        #[inline(always)]
+        pub fn neg(self) -> Self { let r = m61_e2_neg((self.0, self.1)); Self(r.0, r.1) }
+        #[inline(always)]
+        pub fn scale(self, s: u64) -> Self { let r = m61_e2_scale(s, (self.0, self.1)); Self(r.0, r.1) }
+        #[inline(always)]
+        pub fn mul(self, o: Self) -> Self { let r = m61_e2_mul((self.0, self.1), (o.0, o.1)); Self(r.0, r.1) }
+        pub fn inv(self) -> Option<Self> { m61_e2_inv((self.0, self.1)).map(|r| Self(r.0, r.1)) }
+    }
+
     #[inline]
     pub fn m61_pow(mut base: u64, mut exp: u64) -> u64 {
         let mut acc = 1u64;
@@ -379,8 +417,8 @@ pub trait Ring: Arith {
     fn ternary_gemm(codes: &linear::Codes, q: &[i128], n: usize, k: usize, x: &Aw<Self>, t: usize) -> Aw<Self>;
     /// Multithreaded cache-blocked matrix product `X (m x k) * Y` (`Y` is `k x n`, or `n x k` if `ytrans`).
     fn matmul_fast(x: &[Self::E], y: &[Self::E], m: usize, k: usize, n: usize, ytrans: bool) -> Vec<Self::E>;
-    /// Expand `len` replicated CNF PCG components `(own, prev)` for custodian `id` from `pcg` and pairwise seeds.
-    fn pcg_take(pcg: &mut super::pcgcorr::Pcg, id: usize, pair: &[[u8; 32]; 3], len: usize) -> (Vec<Self::E>, Vec<Self::E>);
+    /// Expand `len` replicated CNF PCG components `(own, prev)` from the symmetric pair-seeded stream PRG.
+    fn pcg_take(pcg: &mut super::pcgcorr::Pcg, len: usize) -> (Vec<Self::E>, Vec<Self::E>);
 }
 
 impl Ring for Fp61 {
@@ -416,8 +454,8 @@ impl Ring for Fp61 {
     fn matmul_fast(x: &[u64], y: &[u64], m: usize, k: usize, n: usize, ytrans: bool) -> Vec<u64> {
         linear::matmul_plane::<Fp61>(x, y, m, k, n, ytrans)
     }
-    fn pcg_take(pcg: &mut super::pcgcorr::Pcg, _id: usize, _pair: &[[u8; 32]; 3], len: usize) -> (Vec<u64>, Vec<u64>) {
-        pcg.take_raw(len)
+    fn pcg_take(pcg: &mut super::pcgcorr::Pcg, len: usize) -> (Vec<u64>, Vec<u64>) {
+        pcg.take_fp61(len)
     }
 }
 
@@ -483,14 +521,8 @@ impl Ring for Zm {
         let rq = linear::matmul_plane::<Fm61>(&xq, &yq, m, k, n, ytrans);
         rp.into_iter().zip(rq).collect()
     }
-    fn pcg_take(pcg: &mut super::pcgcorr::Pcg, id: usize, pair: &[[u8; 32]; 3], len: usize) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) {
-        let cur = pcg.cursor();
-        let (po, pp) = pcg.take_raw(len);
-        // Plane `q` (`m61`) CNF replicated components from the same pair seeds `S_id = {id, id+1}` and `S_{id-1} = {id-1, id}`,
-        // bound to `cur` so every slot is fresh and party `i`'s `own` matches party `i + 1`'s `prev`.
-        let qo = Fm61::rands(&mut Stream::new(&pair[(id + 1) % 3], "pcg/m61/rep", cur), len);
-        let qp = Fm61::rands(&mut Stream::new(&pair[(id + 2) % 3], "pcg/m61/rep", cur), len);
-        (po.into_iter().zip(qo).collect(), pp.into_iter().zip(qp).collect())
+    fn pcg_take(pcg: &mut super::pcgcorr::Pcg, len: usize) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) {
+        pcg.take_zm(len)
     }
 }
 
@@ -719,7 +751,7 @@ pub trait AuthRing: Arith {
     fn matmul_fast_w(x: &[Self::E], y: &[Self::E], m: usize, k: usize, n: usize, ytrans: bool) -> Vec<Self::E>;
     fn mac_matmul_right(x: &[Self::E], my: &[Self::Mac], m: usize, k: usize, n: usize, ytrans: bool) -> Vec<Self::Mac>;
     fn mac_matmul_left(mx: &[Self::Mac], y: &[Self::E], m: usize, k: usize, n: usize, ytrans: bool) -> Vec<Self::Mac>;
-    fn pcg_take_w(pcg: &mut super::pcgcorr::Pcg, id: usize, pair: &[[u8; 32]; 3], len: usize) -> (Vec<Self::E>, Vec<Self::E>);
+    fn pcg_take_w(pcg: &mut super::pcgcorr::Pcg, len: usize) -> (Vec<Self::E>, Vec<Self::E>);
 }
 
 impl<R: Ring> AuthRing for R {
@@ -834,8 +866,8 @@ impl<R: Ring> AuthRing for R {
     fn mac_matmul_left(mx: &[Self::Mac], y: &[Self::E], m: usize, k: usize, n: usize, ytrans: bool) -> Vec<Self::Mac> {
         <R as Ring>::matmul_fast(mx, y, m, k, n, ytrans)
     }
-    fn pcg_take_w(pcg: &mut super::pcgcorr::Pcg, id: usize, pair: &[[u8; 32]; 3], len: usize) -> (Vec<Self::E>, Vec<Self::E>) {
-        <R as Ring>::pcg_take(pcg, id, pair, len)
+    fn pcg_take_w(pcg: &mut super::pcgcorr::Pcg, len: usize) -> (Vec<Self::E>, Vec<Self::E>) {
+        <R as Ring>::pcg_take(pcg, len)
     }
 }
 
@@ -965,8 +997,8 @@ impl AuthRing for ZmExt2 {
         let r1 = <Zm as Ring>::matmul_fast(&mx1, y, m, k, n, ytrans);
         r0.into_iter().zip(r1).collect()
     }
-    fn pcg_take_w(pcg: &mut super::pcgcorr::Pcg, id: usize, pair: &[[u8; 32]; 3], len: usize) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) {
-        <Zm as Ring>::pcg_take(pcg, id, pair, len)
+    fn pcg_take_w(pcg: &mut super::pcgcorr::Pcg, len: usize) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) {
+        <Zm as Ring>::pcg_take(pcg, len)
     }
 }
 
@@ -974,7 +1006,8 @@ impl AuthRing for ZmExt2 {
 /// `F = Fp61`.
 pub mod linear {
     use super::*;
-    use super::super::protocol_api::bonsai_ternary_pouw::GROUP;
+    /// Quantization scale group size (`g128`).
+    pub const GROUP: usize = 128;
 
     /// [`dark_pouw::bonsai_ternary_pouw::signed_fwht_fp61`] over the plane `F`: `x <- H_block (signs * x)` per block.
     pub fn signed_fwht<F: Plane>(x: &mut [u64], signs: &[i8], block: usize) {
@@ -1432,7 +1465,7 @@ pub mod linear {
         if m == 0 || n == 0 || k == 0 {
             return vec![0u64; m * n];
         }
-        let nth = super::super::protocol_api::par::num_threads().max(1);
+        let nth = crate::par::num_threads().max(1);
         if m * n <= 256 && k >= 512 && nth > 1 {
             let chunks = nth.min(k / 256).max(1);
             let step = k.div_ceil(chunks);
@@ -1635,7 +1668,7 @@ mod tests {
     fn ternary_gemm_single_unpack_matches_four_plane_gemms() {
         let mut st = Stream::new(&[0x42; 32], "ring/tgemm-test", 0);
         let (n, k, t) = (37usize, 256usize, 3usize);
-        let g = k / super::super::protocol_api::bonsai_ternary_pouw::GROUP;
+        let g = k / linear::GROUP;
         let raw_codes: Vec<i8> = (0..n * k).map(|_| (st.below(3) as i8) - 1).collect();
         let q: Vec<i128> = (0..n * g).map(|_| st.below(1 << 20) as i128 - (1 << 19)).collect();
         let x = Aw::<Zm> { v: Zm::rands(&mut st, t * k), m: Zm::rands(&mut st, t * k) };
@@ -1725,7 +1758,7 @@ mod tests {
 
         // Single-unpack 6-stream ternary GEMM over ZmExt2 matches plane-wise AwExt2::lin.
         let (n, k, t) = (37usize, 256usize, 3usize);
-        let g = k / super::super::protocol_api::bonsai_ternary_pouw::GROUP;
+        let g = k / linear::GROUP;
         let raw_codes: Vec<i8> = (0..n * k).map(|_| (st.below(3) as i8) - 1).collect();
         let q: Vec<i128> = (0..n * g).map(|_| st.below(1 << 20) as i128 - (1 << 19)).collect();
         let x = AwExt2 {

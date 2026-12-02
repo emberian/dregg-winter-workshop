@@ -109,8 +109,7 @@ call. Hoisting it into a preprocessing phase would take it off the latency path 
 
 ## 4. Worst-case decryption noise (`lean/Hfhss/ThreeCustodianNoise.lean`)
 
-The joint rounding `JointRoundParams::round_entry` is modelled in two exact steps. Both are proved for every dealer
-pad:
+The joint rounding parameters (`JointRoundParams`, now executed via zero-dealer networked 3-custodian `NetworkedExt2Custodian` / `networked_round_phase_shares_3pc`, replacing the legacy semi-honest `round_entry`) are modelled in two exact steps. Both are proved for every dealer/pair mask:
 - `unwrap_exact`: the `Z_Q -> Z` unwrap is exact on `[0, h)`.
 - `lowstep_exact`: the masked low-part step is exact when the top bit of `X mod Delta` is clear.
 
@@ -137,9 +136,9 @@ Switching to them would shrink the message window by 2× (gate/up) and 8× (down
 message bound today, so the switch is not made here.
 
 Rust side (`cargo test -p dark-pouw --lib worstcase_noise_tests`): `dec_worstcase_max_k` and the windows are pinned to
-the Lean constants. The real `round_entry` with noise `+-3 * 127 * K` rounds exactly for 256 dealer pads at each
-bound. One term past each bound, the pads that land in the overshoot window round wrong for both signs, at the
-predicted rate `over / (Delta / 2)`.
+the Lean constants. The live networked 3-custodian `NetworkedExt2Custodian` rounding with noise `+-3 * 127 * K` rounds
+exactly across every edge message at each bound, and produces rounding errors past the `|e| <= Delta / 4` exact band for
+both signs.
 
 ## 5. Preprocessing and the malicious helper (round 2)
 

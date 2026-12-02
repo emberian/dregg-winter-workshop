@@ -28,14 +28,19 @@
 //! pair-known value of step 5 shows up as a MAC error in the masked opening of the wrap decode, and the MAC streams
 //! are compared right after it, before the exact decryption of `modeb.rs` starts.
 
-use super::*;
-use super::protocol_api::bonsai_ternary_pouw::{settle_q5_lift, Dec5Plan, IntWeight, H5, Q5, SAMPLE_CAP5};
-use super::protocol_api::coheld5::fp::{self as cf, next, prev, BatchCtx, BodyShare, DecCtx, Fingerprint, FpKey, HeldKey, PartialDec};
-use super::protocol_api::coheld5::gate::{strict_or_weakened, Checked, Policy, Reject};
-use super::protocol_api::coheld5::zq;
-use super::protocol_api::proof_freivalds::{signed_operand_digest, weight_digest_i8, Settled};
-use super::protocol_api::subring_ct_pt::JointRoundParams;
-use super::protocol_api::xof::Digest;
+use dark_3pc_core::mpc::rnsgates::Au2Ext;
+use dark_3pc_core::mpc::rnsspline::PointCheck;
+use dark_3pc_core::mpc::ring::{Arith, AwExt2, ZmExt2};
+use dark_3pc_core::mpc::{interp_coeffs, vsub, Au, Party, SplineSpec};
+use dark_3pc_core::net::*;
+use dark_nonlin::field61::{fp61_mul, fp61_sub};
+use dark_pouw::bonsai_ternary_pouw::{settle_q5_lift, Dec5Plan, IntWeight, H5, Q5, SAMPLE_CAP5};
+use dark_pouw::coheld5::fp::{self as cf, next, prev, BatchCtx, BodyShare, DecCtx, Fingerprint, FpKey, HeldKey, PartialDec};
+use dark_pouw::coheld5::gate::{strict_or_weakened, Checked, Policy, Reject};
+use dark_pouw::coheld5::zq;
+use dark_pouw::proof_freivalds::{signed_operand_digest, weight_digest_i8, Settled};
+use dark_pouw::subring_ct_pt::JointRoundParams;
+use dark_pouw::xof::Digest;
 
 /// Scale and public shift of the wrap decode: `y = floor((z + WRAP_SHIFT) / 2^WRAP_SCALE) + c` lies in
 /// `[3 w, 3 w + 2]` for every `P < Q5 / 2 + 2 Delta` and carry `c in {0, 1}` (`Hfhss.ActiveFhe.wrap_decode_window`),
@@ -67,7 +72,7 @@ pub fn active_plan(w: &IntWeight, entries: usize) -> Dec5Plan {
     for db in 4..=36u32 {
         let tau = ((1u64 << db) / 4 - 1) as f64;
         let fail = cf::noise_tail_log2(w.col_l2sq_max, w.wmax, tau) + (entries.max(1) as f64).log2();
-        if fail <= super::protocol_api::bonsai_ternary_pouw::DEC5_FAIL_LOG2_MAX {
+        if fail <= dark_pouw::bonsai_ternary_pouw::DEC5_FAIL_LOG2_MAX {
             let delta = 1u64 << db;
             let window = (H5 - delta / 2) / delta;
             let jr = JointRoundParams::new(Q5, db, window / 2);
@@ -80,38 +85,8 @@ pub fn active_plan(w: &IntWeight, entries: usize) -> Dec5Plan {
     panic!("no Delta <= 2^36 meets the 2^-64 decryption failure budget for {}", w.name);
 }
 
-impl Party {
-    /// Authenticated sharing of a value both `holders` know, without communication: `holders[0]` takes the value
-    /// as its share with MAC share `(Delta_j + Delta_k) v`, `holders[1]` takes MAC share `Delta_i v`, the third
-    /// custodian zero. A holder that uses another value leaves a MAC error carrying the key part it does not know
-    /// (`Hfhss.ActiveFhe.known_auth_mac_sum`, `known_auth_forgery_le_one`).
-    pub fn auth_known(&self, holders: [usize; 2], v: Option<&[u64]>, n: usize) -> Au {
-        let (i, j) = (holders[0], holders[1]);
-        assert!(i != j && i < 3 && j < 3);
-        let k = 3 - i - j;
-        let me = self.id;
-        assert_eq!(v.is_some(), me != k, "custodian {me}: pair-known value held by the wrong custodians");
-        if me == k {
-            return Au::zeros(n);
-        }
-        let v = v.unwrap();
-        assert_eq!(v.len(), n);
-        if me == i {
-            let kij = fp61_add(self.dk[j], self.dk[k]);
-            Au { v: v.to_vec(), m: v.iter().map(|&x| fp61_mul(kij, x)).collect() }
-        } else {
-            Au { v: vec![0; n], m: v.iter().map(|&x| fp61_mul(self.dk[i], x)).collect() }
-        }
-    }
-
-    fn pair_seed(&self, j: usize) -> Digest {
-        assert_ne!(j, self.id);
-        self.pair[j]
-    }
-
-    fn reject(&self, stage: &str, r: Reject) -> ! {
-        panic!("custodian {}: {stage} rejected ({r:?})", self.id)
-    }
+fn reject_party(p: &Party, stage: &str, r: Reject) -> ! {
+    panic!("custodian {}: {stage} rejected ({r:?})", p.id)
 }
 
 fn policy(p: &Party) -> Policy {
@@ -133,14 +108,14 @@ pub struct ModeBActive {
     pub fingerprint_bytes: usize,
     /// Batches issued under this key: every batch gets fresh noise, pads, masks and `A`.
     batches: u64,
-    rows_used: std::sync::Arc<super::protocol_api::xof::RowLedger>,
+    rows_used: std::sync::Arc<dark_pouw::xof::RowLedger>,
 }
 
 impl ModeBActive {
     pub fn new(p: &mut Party, w: &IntWeight, layer: u64) -> Self {
         let (me, k, n) = (p.id, w.k, w.n);
         let w_digest = weight_digest_i8(&w.w, k, n);
-        let mut key = super::protocol_api::xof::Ts::new(super::protocol_api::xof::ds::KEYGEN);
+        let mut key = dark_pouw::xof::Ts::new(dark_pouw::xof::ds::KEYGEN);
         key.absorb(b"bonsai27b-3proc/mode-b/key/v2").absorb_u64(layer).absorb(&w_digest);
         let key_id = key.digest();
         let mut s = cf::key_share(&cf::key_component(&p.pair_seed(next(me)), me, &key_id, k), &cf::key_component(&p.pair_seed(prev(me)), me, &key_id, k));
@@ -159,7 +134,7 @@ impl ModeBActive {
             fingerprint_bytes += fp.bytes();
             fps[owner] = Some((fp, key));
         }
-        let rows_used = super::protocol_api::xof::key_row_budget("coheld-bonsai", &[p.pair_seed(next(me)), p.pair_seed(prev(me)), key_id], false);
+        let rows_used = dark_pouw::xof::key_row_budget("coheld-bonsai", &[p.pair_seed(next(me)), p.pair_seed(prev(me)), key_id], false);
         Self { me, k, n, key_id, w_digest, s, hint, fps, fingerprint_bytes, batches: 0, rows_used }
     }
 
@@ -171,7 +146,7 @@ impl ModeBActive {
     /// two encryptions reuse them.
     pub fn next_batch(&mut self, p: &Party, t_rows: usize, seed_a: &Digest) -> BatchCtx {
         // Every batch is `t_rows` Matrix-LWE samples under this key: charge them before any work.
-        self.rows_used.charge(t_rows as u64, SAMPLE_CAP5).unwrap_or_else(|_| p.reject("mode-b sample budget", Reject::SampleBudget));
+        self.rows_used.charge(t_rows as u64, SAMPLE_CAP5).unwrap_or_else(|_| reject_party(p, "mode-b sample budget", Reject::SampleBudget));
         let batch = self.batches;
         self.batches += 1;
         BatchCtx { key_id: self.key_id, seed_a: *seed_a, batch, t: t_rows }
@@ -194,7 +169,7 @@ impl ModeBActive {
         let held = dec_w(&p.net.exchange(vec![(next(me), enc_w(&mine, 5))], &[prev(me)], Traffic::Online).pop().unwrap(), 5);
         assert_eq!(held.len(), len);
         if held.iter().any(|&v| v >= Q5) {
-            p.reject("mode-b message component", Reject::Range);
+            reject_party(p, "mode-b message component", Reject::Range);
         }
         // Authenticate X_{01}, X_{12}, X_{20} (X_{i,i+1} is known to i and i + 1).
         let mut sum = Au::zeros(len);
@@ -205,7 +180,7 @@ impl ModeBActive {
         if p.checks.msg {
             let d = Au { v: vsub(&sum.v, &x.v), m: vsub(&sum.m, &x.m) };
             let q = Q5 as i64;
-            let dealer = (p.call % 3) as usize;
+            let dealer = (p.call_counter() % 3) as usize;
             p.poly_check(&d, &[0, q, 2 * q, 3 * q], dealer, true, "msg_tuple");
             // The check only records MAC residuals; compare the streams now, before any body share is formed.
             p.flush();
@@ -215,8 +190,7 @@ impl ModeBActive {
 
     /// Two-plane (`Zm`) version of [`Self::message_components`]: checks `sum X_ij - X in {0, Q5, 2 Q5, 3 Q5}` in both
     /// planes via [`Party::poly_check2`] before any body share exists.
-    pub fn message_components_zm(&self, p: &mut Party, ctx: &BatchCtx, x: &super::rnsgates::Au2Ext, xq: &[u64]) -> (Vec<u64>, Vec<u64>) {
-        use super::ring::AwExt2;
+    pub fn message_components_zm(&self, p: &mut Party, ctx: &BatchCtx, x: &Au2Ext, xq: &[u64]) -> (Vec<u64>, Vec<u64>) {
         let (me, len) = (self.me, xq.len());
         assert_eq!(x.len(), len);
         let out_pad = cf::pair_pad(&p.pair_seed(next(me)), ctx, &[b'x', me as u8], len);
@@ -228,9 +202,9 @@ impl ModeBActive {
         let held = dec_w(&p.net.exchange(vec![(next(me), enc_w(&mine, 5))], &[prev(me)], Traffic::Online).pop().unwrap(), 5);
         assert_eq!(held.len(), len);
         if held.iter().any(|&v| v >= Q5) {
-            p.reject("mode-b message component", Reject::Range);
+            reject_party(p, "mode-b message component", Reject::Range);
         }
-        let mut sum = super::rnsgates::Au2Ext::zeros(len);
+        let mut sum = Au2Ext::zeros(len);
         let zeros = vec![0i128; len];
         let mine_i: Vec<i128> = mine.iter().map(|&v| v as i128).collect();
         let held_i: Vec<i128> = held.iter().map(|&v| v as i128).collect();
@@ -241,7 +215,7 @@ impl ModeBActive {
         if p.checks.msg {
             let d = AwExt2::from(&sum).sub(&AwExt2::from(x)).to_au2_ext();
             let q = Q5 as i64;
-            let dealer = (p.call % 3) as usize;
+            let dealer = (p.call_counter() % 3) as usize;
             p.poly_check2_ext2(&d, &[0, q, 2 * q, 3 * q], dealer, "msg_tuple", true);
             p.flush();
         }
@@ -283,10 +257,10 @@ impl ModeBActive {
             let key = &self.fp(m.owner).1;
             match cf::verify_body(&pol, ctx, ctx, m, key, mine, &dec_w(&peer, 5)) {
                 Ok(c) => checked.push(c),
-                Err(e) => p.reject("mode-b body share", e),
+                Err(e) => reject_party(p, "mode-b body share", e),
             }
         }
-        strict_or_weakened(&pol, &checked.iter().collect::<Vec<_>>()).unwrap_or_else(|e| p.reject("mode-b body share", e));
+        strict_or_weakened(&pol, &checked.iter().collect::<Vec<_>>()).unwrap_or_else(|e| reject_party(p, "mode-b body share", e));
         let mut b_body = own.body.clone();
         for c in &checked {
             b_body = zq::add_vec(&b_body, &c.value().body);
@@ -297,7 +271,7 @@ impl ModeBActive {
         let reply = miner.recv().expect("miner recv");
         let (y5, z, root) = decode_settle_claim(&reply, t, w.n);
         let settled = if p.checks.settle {
-            Some(settle_q5_lift(&b_c, w, &y5, &z, t, &root).unwrap_or_else(|| p.reject("mode-b miner product", Reject::Settlement)))
+            Some(settle_q5_lift(&b_c, w, &y5, &z, t, &root).unwrap_or_else(|| reject_party(p, "mode-b miner product", Reject::Settlement)))
         } else {
             None
         };
@@ -315,7 +289,7 @@ impl ModeBActive {
             Some(s) => {
                 let st = s.statement();
                 if st.a_digest != dctx.ct_digest || st.w_digest != dctx.w_digest || st.m != t || st.n != n {
-                    p.reject("mode-b settlement statement", Reject::Settlement);
+                    reject_party(p, "mode-b settlement statement", Reject::Settlement);
                 }
                 s.value()
             }
@@ -357,10 +331,10 @@ impl ModeBActive {
             let (fp, key) = self.fp(m.owner);
             match cf::verify_partial(&pol, &dctx, &dctx, m, fp, key, mine, &dec_w(&peer, 5)) {
                 Ok(c) => checked.push(c),
-                Err(e) => p.reject("mode-b partial decryption", e),
+                Err(e) => reject_party(p, "mode-b partial decryption", e),
             }
         }
-        strict_or_weakened(&pol, &checked.iter().collect::<Vec<_>>()).unwrap_or_else(|e| p.reject("mode-b partial decryption", e));
+        strict_or_weakened(&pol, &checked.iter().collect::<Vec<_>>()).unwrap_or_else(|e| reject_party(p, "mode-b partial decryption", e));
         // Public V = Y5 + offset + sum_p d_p (mod Q5).
         let off = jr.offset() % Q5;
         let v_pub: Vec<u64> = (0..t * n)
@@ -385,8 +359,8 @@ impl ModeBActive {
         let z = Au { v: (0..len).map(|i| fp61_sub(fp61_sub(a1.v[i], a2.v[i]), a3.v[i])).collect(), m: (0..len).map(|i| fp61_sub(fp61_sub(a1.m[i], a2.m[i]), a3.m[i])).collect() };
         let z = p.add_const(&z, 2 * Q5);
         let y = p.trunc_v(&p.add_const(&z, WRAP_SHIFT), WRAP_VB, WRAP_SCALE, false, None);
-        let wpoly = super::vgates::interp_coeffs(&(0..9).map(|v| (v, v / 3)).collect::<Vec<_>>());
-        let dealer = (p.call % 3) as usize;
+        let wpoly = interp_coeffs(&(0..9).map(|v| (v, v / 3)).collect::<Vec<_>>());
+        let dealer = (p.call_counter() % 3) as usize;
         let wrap = p.poly_core(&y, &wpoly, dealer, true, "wrap_tuple");
         // A holder that lied about a pair-known value left a MAC error in the opening of `z + WRAP_SHIFT`; compare
         // the MAC streams now rather than at the next stage boundary.
@@ -397,9 +371,7 @@ impl ModeBActive {
     /// Two-plane (`Zm`) version of [`Self::decrypt_phase`]: authenticates the pair-known `Q5` masks in both planes
     /// and decodes the wrap quotient `w in {0, 1, 2}` via a 64-bucket `F = 0` [`Party::spline_rns`] step table
     /// (`Q5 / 2^36 = 11.23`, `H5 / 2^36 = 5.61`, leaving >= 3-bucket margins between `w = 0, 1, 2`).
-    pub fn decrypt_phase_zm(&self, p: &mut Party, ctx: &BatchCtx, a: &[u64], prod: &MinerProduct, jr: &JointRoundParams) -> super::rnsgates::Au2Ext {
-        use super::ring::{Arith, AwExt2, ZmExt2};
-        use super::rnsspline::PointCheck;
+    pub fn decrypt_phase_zm(&self, p: &mut Party, ctx: &BatchCtx, a: &[u64], prod: &MinerProduct, jr: &JointRoundParams) -> Au2Ext {
         use dark_nonlin::vec_spline3pc::VecSplineTable;
         let (me, n) = (self.me, self.n);
         let t = ctx.t;
@@ -408,7 +380,7 @@ impl ModeBActive {
             Some(s) => {
                 let st = s.statement();
                 if st.a_digest != dctx.ct_digest || st.w_digest != dctx.w_digest || st.m != t || st.n != n {
-                    p.reject("mode-b settlement statement", Reject::Settlement);
+                    reject_party(p, "mode-b settlement statement", Reject::Settlement);
                 }
                 s.value()
             }
@@ -447,10 +419,10 @@ impl ModeBActive {
             let (fp, key) = self.fp(m.owner);
             match cf::verify_partial(&pol, &dctx, &dctx, m, fp, key, mine, &dec_w(&peer, 5)) {
                 Ok(c) => checked.push(c),
-                Err(e) => p.reject("mode-b partial decryption", e),
+                Err(e) => reject_party(p, "mode-b partial decryption", e),
             }
         }
-        strict_or_weakened(&pol, &checked.iter().collect::<Vec<_>>()).unwrap_or_else(|e| p.reject("mode-b partial decryption", e));
+        strict_or_weakened(&pol, &checked.iter().collect::<Vec<_>>()).unwrap_or_else(|e| reject_party(p, "mode-b partial decryption", e));
         let off = jr.offset() % Q5;
         let v_pub: Vec<u64> = (0..t * n)
             .map(|i| {

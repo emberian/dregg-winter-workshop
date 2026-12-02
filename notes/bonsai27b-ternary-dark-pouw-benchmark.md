@@ -25,7 +25,7 @@ them valid. The `post_attention_layernorm` weights lie in `[0, 1.003]`, so they 
 2. Each custodian applies signed `H_1024` to its own `Fp61` share (`signed_fwht_fp61`). This costs 0 bytes and
    no multiplications.
 3. Exact rescale to integers (`convert::rescale_fp61_to_i128_3pc`).
-4. Matrix-LWE over `Q5 = 251*241*239*233*229` (2^39.49), `d_LWE = 2048`. `seed_a`, the noise seeds and the dealer
+4. Matrix-LWE over `Q5 = 251*241*239*233*229` (2^39.49), `D_LWE5 = 2560` (historical measurements below were taken at `d_LWE = 2048`). `seed_a`, the noise seeds and the dealer
    seeds come from `/dev/urandom`, with a per-key batch counter and a sample cap of 2^16 rows.
 5. One stacked `[W_gate | W_up]` job (`5120 x 34816`) on 5 byte planes: commitment, mining with `TurboSHAKE256`
    tickets, and a winning-tile proof that is proved and verified.

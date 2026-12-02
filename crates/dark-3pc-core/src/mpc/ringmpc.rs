@@ -288,10 +288,6 @@ impl Party {
         R::mac_words(&v, &mut self.sig[other]);
     }
 
-    pub(super) fn record_test_r<R: AuthRing>(&mut self, d: usize, mw: &[M<R>]) {
-        self.record_test_a::<R>(d, mw);
-    }
-
     /// [`Party::record_zero`] in `AuthRing` `R`: this side's share of a sacrifice residual.
     fn record_zero_a<R: AuthRing>(&mut self, d: usize, z: E<R>) {
         self.sacrificed += 1;
@@ -2657,14 +2653,29 @@ mod tests {
     /// `signed_fwht_fp61` on random field vectors.
     #[test]
     fn plane_fwht_at_fp61_is_signed_fwht_fp61() {
-        use super::super::protocol_api::bonsai_ternary_pouw::signed_fwht_fp61;
         let mut s = Stream::new(&[9u8; 32], "test/fwht", 0);
         let k = 256;
         let signs: Vec<i8> = (0..k).map(|_| if s.below(2) == 0 { -1 } else { 1 }).collect();
         let mut x = s.fps(k);
         x[3] = 0;
         let mut y = x.clone();
-        signed_fwht_fp61(&mut x, &signs, 128);
+        // Direct Sylvester FWHT reference over Fp61.
+        for (v, &sg) in x.iter_mut().zip(&signs) {
+            if sg < 0 && *v != 0 { *v = P61 - *v; }
+        }
+        for blk in x.chunks_exact_mut(128) {
+            let mut h = 1;
+            while h < 128 {
+                for base in (0..128).step_by(2 * h) {
+                    for i in base..base + h {
+                        let (a, b) = (blk[i], blk[i + h]);
+                        blk[i] = fp61_add(a, b);
+                        blk[i + h] = fp61_sub(a, b);
+                    }
+                }
+                h *= 2;
+            }
+        }
         linear::signed_fwht::<Fp61>(&mut y, &signs, 128);
         assert_eq!(x, y);
         // In m61 the same integer vector maps to the same integer result (small inputs, no reduction).
