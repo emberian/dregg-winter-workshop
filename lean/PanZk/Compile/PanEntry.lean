@@ -148,4 +148,173 @@ theorem res_rel_return {ctxt : Context} {t t1 : CrepState} {s1 : PanState}
         simp only [Option.some.injEq, CrepResult.Return.injEq, WordLab.Word.injEq] at e
         exact e
 
+/-- The entry function's body as a procedure body, using per-loop bounds. -/
+def panEntryWith (code : List (Name × Pan.Function)) (start : Name) (bounds : List Nat)
+    (defaultBound : Nat) : Option Stmt :=
+  (panEntryProg code start).bind (Stmt.ofCrepWith bounds defaultBound)
+
+theorem panEntryWith_code {code : List (Name × Pan.Function)} {start : Name}
+    {bounds : List Nat} {defaultBound : Nat} {body : Stmt}
+    (h : panEntryWith code start bounds defaultBound = some body) :
+    lookup start (compileToCrep code) = some ⟨[], body.toCrep⟩ := by
+  unfold panEntryWith panEntryProg at h
+  cases hl : lookup start (compileToCrep code) with
+  | none => rw [hl] at h; cases h
+  | some fn =>
+    rw [hl] at h
+    by_cases hp : fn.params = []
+    · simp only [hp, ↓reduceIte, Option.bind_some] at h
+      have e := Stmt.toCrep_ofCrepWith bounds defaultBound fn.body body h
+      cases fn
+      simp only at hp e
+      rw [hp, e]
+    · simp [hp] at h
+
+theorem panEntryWith_boundsWord {code : List (Name × Pan.Function)} {start : Name}
+    {bounds : List Nat} {defaultBound : Nat} {body : Stmt}
+    (h : panEntryWith code start bounds defaultBound = some body)
+    (hbs : ∀ b ∈ bounds, b < 2 ^ 64) (hd : defaultBound < 2 ^ 64) :
+    body.BoundsWord := by
+  unfold panEntryWith at h
+  cases hp : panEntryProg code start with
+  | none => rw [hp] at h; cases h
+  | some prog =>
+    rw [hp, Option.bind_some] at h
+    simp only [Stmt.ofCrepWith, Option.map_eq_some_iff] at h
+    obtain ⟨⟨f', idx'⟩, hf, rfl⟩ := h
+    refine Stmt.boundsWord_ofCrepAt (fun i => bounds.getD i defaultBound) (fun i => ?_) prog 0 f' idx' hf
+    by_cases hi : i < bounds.length
+    · rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hi, Option.getD_some]
+      exact hbs _ (List.getElem_mem hi)
+    · rw [List.getD_eq_getElem?_getD, List.getElem?_eq_none (by omega), Option.getD_none]
+      exact hd
+
+/-! ## Parameterized entry functions (`fn.params != []`) -/
+
+/-- The translated entry function's parameter slots and body (allowing non-empty parameter lists). -/
+def panEntryProgParams (code : List (Name × Pan.Function)) (start : Name) :
+    Option (List Nat × Crep.Prog) :=
+  match lookup start (compileToCrep code) with
+  | some fn => some (fn.params, fn.body)
+  | none => none
+
+/-- The entry function's parameters and body as a procedure body (uniform bound). -/
+def panEntryParams (code : List (Name × Pan.Function)) (start : Name) (bound : Nat) :
+    Option (List Nat × Stmt) :=
+  match panEntryProgParams code start with
+  | some (params, prog) => (Stmt.ofCrep bound prog).map fun body => (params, body)
+  | none => none
+
+/-- The entry function's parameters and body as a procedure body (per-loop bounds). -/
+def panEntryParamsWith (code : List (Name × Pan.Function)) (start : Name) (bounds : List Nat)
+    (defaultBound : Nat) : Option (List Nat × Stmt) :=
+  match panEntryProgParams code start with
+  | some (params, prog) =>
+    (Stmt.ofCrepWith bounds defaultBound prog).map fun body => (params, body)
+  | none => none
+
+private theorem lookup_compileToCrep_params_nodup (code : List (Name × Pan.Function))
+    (start : Name) (fn : Crep.Function)
+    (h : lookup start (compileToCrep code) = some fn) : fn.params.Nodup := by
+  have key : ∀ (funcs : List (Name × List Pan.Param)) (eids : List (Name × Word))
+      (c : List (Name × Pan.Function)),
+      lookup start (c.map (compileFunction funcs eids)) = some fn → fn.params.Nodup := by
+    intro funcs eids c
+    induction c with
+    | nil => intro hl; simp [lookup] at hl
+    | cons hd tl ih =>
+      intro hl
+      simp only [List.map_cons, compileFunction, lookup] at hl
+      split at hl
+      · simp only [Option.some.injEq] at hl
+        subst hl
+        exact nodup_genList _ _
+      · exact ih hl
+  exact key _ _ code h
+
+theorem panEntryParams_code {code : List (Name × Pan.Function)} {start : Name} {bound : Nat}
+    {params : List Nat} {body : Stmt}
+    (h : panEntryParams code start bound = some (params, body)) :
+    lookup start (compileToCrep code) = some ⟨params, body.toCrep⟩ := by
+  unfold panEntryParams panEntryProgParams at h
+  cases hl : lookup start (compileToCrep code) with
+  | none => simp [hl] at h
+  | some fn =>
+    simp only [hl, Option.map_eq_some_iff, Prod.mk.injEq] at h
+    obtain ⟨b, hb, hp, rfl⟩ := h
+    have e := Stmt.toCrep_ofCrep bound fn.body b hb
+    cases fn
+    simp only at hp e
+    rw [hp, e]
+
+theorem panEntryParams_nodup {code : List (Name × Pan.Function)} {start : Name} {bound : Nat}
+    {params : List Nat} {body : Stmt}
+    (h : panEntryParams code start bound = some (params, body)) : params.Nodup :=
+  lookup_compileToCrep_params_nodup code start ⟨params, body.toCrep⟩ (panEntryParams_code h)
+
+theorem panEntryParams_fits {code : List (Name × Pan.Function)} {start : Name} {bound k : Nat}
+    {params : List Nat} {body : Stmt}
+    (h : panEntryParams code start bound = some (params, body)) (hk : k ≤ bound) :
+    body.Fits k := by
+  unfold panEntryParams panEntryProgParams at h
+  cases hl : lookup start (compileToCrep code) with
+  | none => simp [hl] at h
+  | some fn =>
+    simp only [hl, Option.map_eq_some_iff, Prod.mk.injEq] at h
+    obtain ⟨b, hb, _, rfl⟩ := h
+    exact Stmt.fits_ofCrep bound k hk fn.body b hb
+
+theorem panEntryParams_boundsWord {code : List (Name × Pan.Function)} {start : Name} {bound : Nat}
+    {params : List Nat} {body : Stmt}
+    (h : panEntryParams code start bound = some (params, body)) (hb : bound < 2 ^ 64) :
+    body.BoundsWord := by
+  unfold panEntryParams panEntryProgParams at h
+  cases hl : lookup start (compileToCrep code) with
+  | none => simp [hl] at h
+  | some fn =>
+    simp only [hl, Option.map_eq_some_iff, Prod.mk.injEq] at h
+    obtain ⟨b, hof, _, rfl⟩ := h
+    exact Stmt.boundsWord_ofCrep bound hb fn.body b hof
+
+theorem panEntryParamsWith_code {code : List (Name × Pan.Function)} {start : Name}
+    {bounds : List Nat} {defaultBound : Nat} {params : List Nat} {body : Stmt}
+    (h : panEntryParamsWith code start bounds defaultBound = some (params, body)) :
+    lookup start (compileToCrep code) = some ⟨params, body.toCrep⟩ := by
+  unfold panEntryParamsWith panEntryProgParams at h
+  cases hl : lookup start (compileToCrep code) with
+  | none => simp [hl] at h
+  | some fn =>
+    simp only [hl, Option.map_eq_some_iff, Prod.mk.injEq] at h
+    obtain ⟨b, hb, hp, rfl⟩ := h
+    have e := Stmt.toCrep_ofCrepWith bounds defaultBound fn.body b hb
+    cases fn
+    simp only at hp e
+    rw [hp, e]
+
+theorem panEntryParamsWith_nodup {code : List (Name × Pan.Function)} {start : Name}
+    {bounds : List Nat} {defaultBound : Nat} {params : List Nat} {body : Stmt}
+    (h : panEntryParamsWith code start bounds defaultBound = some (params, body)) :
+    params.Nodup :=
+  lookup_compileToCrep_params_nodup code start ⟨params, body.toCrep⟩ (panEntryParamsWith_code h)
+
+theorem panEntryParamsWith_boundsWord {code : List (Name × Pan.Function)} {start : Name}
+    {bounds : List Nat} {defaultBound : Nat} {params : List Nat} {body : Stmt}
+    (h : panEntryParamsWith code start bounds defaultBound = some (params, body))
+    (hbs : ∀ b ∈ bounds, b < 2 ^ 64) (hd : defaultBound < 2 ^ 64) :
+    body.BoundsWord := by
+  unfold panEntryParamsWith panEntryProgParams at h
+  cases hl : lookup start (compileToCrep code) with
+  | none => simp [hl] at h
+  | some fn =>
+    simp only [hl, Option.map_eq_some_iff, Prod.mk.injEq] at h
+    obtain ⟨b, hof, _, rfl⟩ := h
+    simp only [Stmt.ofCrepWith, Option.map_eq_some_iff] at hof
+    obtain ⟨⟨f', idx'⟩, hf, rfl⟩ := hof
+    refine Stmt.boundsWord_ofCrepAt (fun i => bounds.getD i defaultBound) (fun i => ?_) fn.body 0 f' idx' hf
+    by_cases hi : i < bounds.length
+    · rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hi, Option.getD_some]
+      exact hbs _ (List.getElem_mem hi)
+    · rw [List.getD_eq_getElem?_getD, List.getElem?_eq_none (by omega), Option.getD_none]
+      exact hd
+
 end PanZk.Compile.Proc

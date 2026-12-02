@@ -64,15 +64,13 @@ use dsig_twist::{ColumnId, Cycle, Init, TwistProof, TwistWitness};
 use panzk_xorand::{Circuit as XorAndCircuit, XorAndCo, XorAndProof};
 
 pub mod program;
+pub mod target_a;
 pub mod zk;
 
 use program::*;
 
 const PROTOCOL: &[u8] = b"panzk-zkvm/sha-msg/v1";
 const TARGET: BinTarget = BinTarget::Qrom128;
-
-/// The columns of a `.wit` file written by `panzk-emit`, in order.
-const WIT_COLUMNS: [&str; 6] = ["pub", "o", "x", "y", "mx", "my"];
 
 /// The public statement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,44 +106,6 @@ impl Message {
 pub fn le_words(bytes: &[u8]) -> Vec<u64> {
     assert!(bytes.len().is_multiple_of(8), "whole words");
     bytes.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect()
-}
-
-/// The columns of a `.wit` file written by the Lean emitter.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Columns {
-    pub rows: usize,
-    pub gates: usize,
-    pub inputs: usize,
-    pub outputs: usize,
-    /// `pub`, then `o, x, y, mx, my`.
-    pub columns: Vec<Vec<u64>>,
-}
-
-/// Parse a `.wit` file: `rows N gates G inputs I outputs O`, then one line per column.
-pub fn parse_columns(text: &str) -> Result<Columns, String> {
-    let mut lines = text.lines();
-    let count = |v: &str| v.parse::<usize>().map_err(|e| e.to_string());
-    let (rows, gates, inputs, outputs) = match lines.next().map(|l| l.split_whitespace().collect::<Vec<_>>()).as_deref() {
-        Some(["rows", n, "gates", g, "inputs", i, "outputs", o]) => (count(n)?, count(g)?, count(i)?, count(o)?),
-        _ => return Err("the first line must be `rows N gates G inputs I outputs O`".into()),
-    };
-    if gates > rows || inputs + outputs > gates {
-        return Err("inconsistent header counts".into());
-    }
-    let mut columns = Vec::new();
-    for name in WIT_COLUMNS {
-        let line = lines.next().ok_or_else(|| format!("missing column {name}"))?;
-        let mut fields = line.split_whitespace();
-        if fields.next() != Some(name) {
-            return Err(format!("expected column {name}"));
-        }
-        let values = fields.map(|v| v.parse::<u64>().map_err(|e| e.to_string())).collect::<Result<Vec<_>, _>>()?;
-        if values.len() != rows {
-            return Err(format!("column {name} has {} values, expected {rows}", values.len()));
-        }
-        columns.push(values);
-    }
-    Ok(Columns { rows, gates, inputs, outputs, columns })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -338,13 +298,6 @@ impl System {
             _ => return Err(SliceError::Artifact(format!("no embedded gate table for k = {k}"))),
         };
         Self::new(Shape::new(k), gates, backend, (backend == Backend::XorAnd).then_some(lowered))
-    }
-
-    /// The columns `panzk-emit` wrote for the embedded run with `k = 4`: the honest run that the
-    /// `F_p` descriptor of the same program is proved with. The tests compare them with
-    /// [`System::wires`].
-    pub fn embedded_columns() -> Result<Columns, SliceError> {
-        parse_columns(include_str!("../artifacts/sha_msg.wit")).map_err(SliceError::Artifact)
     }
 
     /// The system of a gate table emitted by `panzk-zkvm-emit gates` for `shape`. Under

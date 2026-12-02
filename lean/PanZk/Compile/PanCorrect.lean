@@ -171,4 +171,137 @@ theorem pan_valid (L : Layout) (body : Stmt) (hwf : body.WF L []) (hb : body.Bou
     validateDescriptor (panDescriptor L body) = .ok () :=
   compileRegion_valid (entryRegion L body) (entryRegion_isWord L body hwf hb) hcost
 
+/-! ## Parameterized entry functions (`fn.params != []`) -/
+
+private theorem compile_args_consts (ctxt : Context) :
+    ∀ (args : List Word),
+      ((args.map Pan.Exp.Const).map (compileExp ctxt)).foldr (fun item rest => item.1 ++ rest) [] =
+        args.map Crep.Exp.Const
+  | [] => rfl
+  | w :: ws => by
+    simp only [List.map_cons, List.foldr_cons, compileExp, List.singleton_append]
+    exact congrArg (Crep.Exp.Const w :: ·) (compile_args_consts ctxt ws)
+
+theorem compile_call_consts (ctxt : Context) (start : Name) (args : List Word) :
+    compile ctxt (.Call none start (args.map .Const)) = .Call none start (args.map .Const) := by
+  rw [compile]
+  exact congrArg (Crep.Prog.Call none start) (compile_args_consts ctxt args)
+
+private theorem localisedExps_consts : ∀ (args : List Word),
+    localisedExps (args.map Pan.Exp.Const) = true
+  | [] => rfl
+  | _ :: ws => by simp [localisedExps, localisedExp, localisedExps_consts ws]
+
+/-- Whole-program translation correctness for a parameterized entry call
+`.Call none start (args.map .Const)`. -/
+theorem compile_prog_correct_params (code : List (Name × Pan.Function)) (start : Name)
+    (args : List Word) (s : PanState) (t : CrepState) (res : Option PanResult) (s1 : PanState)
+    (hs : state_rel s t) (hsc : s.code = code) (htc : t.code = compileToCrep code)
+    (hsl : s.locals = [])
+    (hloc : ∀ item ∈ code, localisedProg item.2.body = true)
+    (hsize : (progEvents code).length < 2 ^ 64)
+    (hdom : ∀ e, (lookup e s.eshapes).isSome ↔ (lookup e (progEids code)).isSome)
+    (hev : Pan.evaluate (.Call none start (args.map .Const)) s = .ok (res, s1))
+    (hres : res ≠ some .Error) :
+    ∃ res1 t1, Crep.evaluate (.Call none start (args.map .Const)) t = .ok (res1, t1) ∧
+      state_rel s1 t1 ∧ res_rel (progCtxt code) t s1 t1 res res1 := by
+  have hcomp := compile_call_consts (progCtxt code) start args
+  obtain ⟨res1, t1, h1, h2, _, _, h5⟩ := pc_compile_correct (.Call none start (args.map .Const)) s t
+    (progCtxt code) res s1 hev hres hs
+    (by rw [hsc, htc]; exact code_rel_progCtxt code hloc)
+    (excp_rel_progEids code s.eshapes hsize hdom)
+    (by rw [hsl]; exact locals_rel_progCtxt code t.locals)
+    (by simp [localisedProg, localisedExps_consts])
+  rw [hcomp] at h1
+  exact ⟨res1, t1, h1, h2, h5⟩
+
+/-- The panLang state `s` holds the memory and clock of `sIn`, and `sIn`'s parameter slots hold
+the argument words `args`. -/
+def HoldsParams (L : Layout) (params : List Nat) (args : List Word) (sIn : St)
+    (s : PanState) : Prop :=
+  Holds L sIn s ∧ params.length = args.length ∧
+    ∀ k (hk : k < params.length), sIn.m.vars.getD params[k] 0 = args.getD k 0
+
+/-- **Soundness from panLang for parameterized entry functions.** -/
+theorem pan_params_sound (code : List (Name × Pan.Function)) (start : Name) (bound : Nat)
+    (params : List Nat) (body : Stmt)
+    (hentry : panEntryParams code start bound = some (params, body)) (hbound : bound < 2 ^ 64)
+    (L : Layout) (hwf : body.WF L params) (hcost : regionCost (entryRegion L body) ≤ 2 ^ 24)
+    (args : List Word) (sIn sOut : St) (hin : sIn.m.Shaped L) (hrun : sIn.run = true)
+    (hout : sOut.m.Shaped L) (hok : sOut.m.ok = true)
+    (wit : TableAssignment) (hsat : Sat (panDescriptor L body) (panStatement L body sIn sOut) wit)
+    (s : PanState) (hready : PanReady code s) (hholds : HoldsParams L params args sIn s)
+    (res : Option PanResult) (s1 : PanState)
+    (hev : Pan.evaluate (.Call none start (args.map .Const)) s = .ok (res, s1))
+    (hres : res ≠ some .Error) :
+    ∃ v, res = some (.Return v) ∧
+      ((Pan.flatten v).head? = some (.Word sOut.rv) ∨
+        (Pan.sizeOfShape (Pan.shapeOf v) ≠ 1 ∧ sOut.rv = 0)) ∧
+      s1.memaddrs = addrsFrom L.base sOut.m.mem.length ∧ s1.memory = memFrom L.base sOut.m.mem ∧
+      s1.clock = sOut.m.clock.toNat := by
+  have hb := panEntryParams_boundsWord hentry hbound
+  have hreg := compileRegion_sound (entryRegion L body)
+    (entryRegion_isWord_scope L params body hwf hb) hcost
+    (encodeP L sIn) (encodeP_lt L sIn) (encodeP L sOut) (encodeP_lt L sOut) wit hsat
+  rw [entryRegion_eval_scope L params body sIn hin hwf hb] at hreg
+  have heq : sOut = execEntry L body sIn := encodeP_inj hout (execEntry_shaped L body sIn hin) hreg
+  subst heq
+  obtain ⟨cs', hcrep, _, hret⟩ := execEntry_params_sound L start params args body sIn (crepOf s code)
+    hwf hin hrun hholds.1 (by simpa [crepOf] using panEntryParams_code hentry)
+    (panEntryParams_nodup hentry) hholds.2.1 hholds.2.2 hok
+  obtain ⟨res1, t1, hcrep', hrel1, hres1⟩ := compile_prog_correct_params code start args s
+    (crepOf s code) res s1 (crepOf_state_rel s code) hready.hcode rfl hready.hlocals
+    hready.localised hready.events hready.eshapes hev hres
+  rw [hcrep] at hcrep'
+  injection hcrep' with e
+  obtain ⟨e1, e2⟩ := Prod.mk.inj e
+  subst e1 e2
+  obtain ⟨v, hv, hw⟩ := res_rel_return hres1
+  obtain ⟨m1, m2, _, m4, _⟩ := hrel1
+  exact ⟨v, hv, hw, m2.trans hret.2.1, m1.trans hret.2.2.1, m4.trans hret.2.2.2⟩
+
+/-- **Completeness from panLang for parameterized entry functions.** -/
+theorem pan_params_complete (code : List (Name × Pan.Function)) (start : Name) (bound : Nat)
+    (params : List Nat) (body : Stmt)
+    (hentry : panEntryParams code start bound = some (params, body)) (hbound : bound < 2 ^ 64)
+    (L : Layout) (hwf : body.WF L params) (hcost : regionCost (entryRegion L body) ≤ 2 ^ 24)
+    (args : List Word) (sIn : St) (hin : sIn.m.Shaped L) (hrun : sIn.run = true)
+    (hokIn : sIn.m.ok = true) (hclock : sIn.m.clock.toNat ≤ bound)
+    (s : PanState) (hready : PanReady code s) (hholds : HoldsParams L params args sIn s)
+    (v : Pan.Value) (s1 : PanState)
+    (hev : Pan.evaluate (.Call none start (args.map .Const)) s = .ok (some (.Return v), s1)) :
+    ∃ sOut : St, sOut.m.Shaped L ∧ sOut.m.ok = true ∧
+      Sat (panDescriptor L body) (panStatement L body sIn sOut)
+        (regionWitness (entryRegion L body) (encodeP L sIn)) ∧
+      ((Pan.flatten v).head? = some (.Word sOut.rv) ∨
+        (Pan.sizeOfShape (Pan.shapeOf v) ≠ 1 ∧ sOut.rv = 0)) ∧
+      s1.memaddrs = addrsFrom L.base sOut.m.mem.length ∧ s1.memory = memFrom L.base sOut.m.mem ∧
+      s1.clock = sOut.m.clock.toNat := by
+  have hb := panEntryParams_boundsWord hentry hbound
+  obtain ⟨res1, t1, hcrep, _, hres1⟩ := compile_prog_correct_params code start args s
+    (crepOf s code) _ s1 (crepOf_state_rel s code) hready.hcode rfl hready.hlocals
+    hready.localised hready.events hready.eshapes hev (by simp)
+  obtain ⟨hne, hnt⟩ := res_rel_return_not hres1
+  rcases execEntry_params_classify L start params args body sIn (crepOf s code) t1 res1 hwf hin hrun
+      hokIn hholds.1 (by simpa [crepOf] using panEntryParams_code hentry)
+      (panEntryParams_nodup hentry) hholds.2.1 hholds.2.2
+      (panEntryParams_fits hentry hclock) hcrep with ⟨hok, _⟩ | he | ht
+  · have hc := compileRegion_complete (entryRegion L body)
+      (entryRegion_isWord_scope L params body hwf hb) hcost
+      (encodeP L sIn) (encodeP_lt L sIn)
+    rw [entryRegion_eval_scope L params body sIn hin hwf hb] at hc
+    obtain ⟨v', hv', hw, hm⟩ := pan_params_sound code start bound params body hentry hbound L hwf
+      hcost args sIn (execEntry L body sIn) hin hrun (execEntry_shaped L body sIn hin) hok _ hc s
+      hready hholds _ s1 hev (by simp)
+    cases hv'
+    exact ⟨execEntry L body sIn, execEntry_shaped L body sIn hin, hok, hc, hw, hm⟩
+  · exact absurd he hne
+  · exact absurd ht hnt
+
+/-- **Validity** for a parameterized entry function. -/
+theorem pan_params_valid (L : Layout) (params : List Nat) (body : Stmt) (hwf : body.WF L params)
+    (hb : body.BoundsWord) (hcost : regionCost (entryRegion L body) ≤ 2 ^ 24) :
+    validateDescriptor (panDescriptor L body) = .ok () :=
+  compileRegion_valid (entryRegion L body) (entryRegion_isWord_scope L params body hwf hb) hcost
+
 end PanZk.Compile.Proc

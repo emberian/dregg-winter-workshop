@@ -83,7 +83,10 @@ def run (check : Bool) (outDir : String) (files : List String) : IO UInt32 := do
           unless ← emitOne check outDir name (buildArtifact name prog initial result final) do
             failed := true
         | .ok (.panEval name prog initial result final) =>
-          unless ← emitOne check outDir name (buildPanArtifact name prog initial result final) do
+          let art := match prog with
+            | .Call none _ [] => buildPanArtifact name prog initial result final
+            | _ => buildPanParamsArtifact name prog initial result final
+          unless ← emitOne check outDir name art do
             failed := true
         | .ok (.panToCrep name _ _) => IO.println s!"SKIP {name}: a translation vector, not a run"
         | .error e =>
