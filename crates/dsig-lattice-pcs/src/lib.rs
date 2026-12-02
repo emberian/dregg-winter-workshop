@@ -11,23 +11,18 @@ pub mod ajtai_int8;
 pub mod commit;
 pub mod fold_rel;
 pub mod fold_ring71;
-pub mod lab;
+#[cfg(feature = "vulkan")]
+pub mod gpu;
+pub mod jl;
 pub mod outer_lab;
 pub mod params;
 pub mod prover;
 pub mod ring71;
 pub mod sumcheck;
-pub mod tail;
 pub mod ternary_bonsai;
 pub mod verifier;
 pub mod wire;
 
-#[cfg(test)]
-#[allow(dead_code)]
-mod challenge;
-#[cfg(test)]
-#[allow(dead_code)]
-mod lab_ring64;
 #[cfg(test)]
 mod pcs_tests;
 #[cfg(test)]

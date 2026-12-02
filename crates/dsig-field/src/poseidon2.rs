@@ -86,6 +86,41 @@ pub fn permute_fp_traced(s: &mut [Fp; WIDTH], sboxes: &mut Vec<Fp>) {
     permute(s, |v| sboxes.push(v));
 }
 
+/// Width-16 `Poseidon2` 12-to-4 compression with 4 zero capacity limbs.
+pub fn compress(input: &[Fp; RATE]) -> [Fp; 4] {
+    let mut s = [Fp::ZERO; WIDTH];
+    s[..RATE].copy_from_slice(input);
+    permute_fp(&mut s);
+    [s[0], s[1], s[2], s[3]]
+}
+
+/// All `SBOXES` round constants in application order (`ext_init`, `internal`, `ext_term`).
+pub fn round_constants() -> Vec<Fp> {
+    let rc = consts();
+    let mut out = Vec::with_capacity(SBOXES);
+    out.extend(rc.ext_init.iter().flatten());
+    out.extend(rc.internal.iter());
+    out.extend(rc.ext_term.iter().flatten());
+    out
+}
+
+/// Trace a batch of zero-capacity rate inputs (`[Fp; RATE]` per row) into `SBOXES` transposed
+/// column vectors aligned with [`sbox_columns`].
+pub fn trace_sbox_columns(inputs: &[[Fp; RATE]]) -> Vec<Vec<Fp>> {
+    let mut cols: Vec<Vec<Fp>> = (0..SBOXES).map(|_| Vec::with_capacity(inputs.len())).collect();
+    let mut trace = Vec::with_capacity(SBOXES);
+    for input in inputs {
+        let mut s = [Fp::ZERO; WIDTH];
+        s[..RATE].copy_from_slice(input);
+        trace.clear();
+        permute_fp_traced(&mut s, &mut trace);
+        for (col, &v) in cols.iter_mut().zip(&trace) {
+            col.push(v);
+        }
+    }
+    cols
+}
+
 fn permute(s: &mut [Fp; WIDTH], mut record: impl FnMut(Fp)) {
     let rc = consts();
     mat_external(s);
@@ -132,4 +167,24 @@ pub fn sbox_columns() -> &'static [String] {
         }
         names
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compress_and_trace_match_known_answer_vector() {
+        let input: [Fp; RATE] = core::array::from_fn(|i| Fp::new(i as u64 + 1));
+        let digest = compress(&input);
+        assert_eq!(
+            digest.map(Fp::value),
+            [906882944078304346, 485323831055847716, 2135443702795363075, 887161628451085632]
+        );
+        let cols = trace_sbox_columns(&[input, [Fp::ZERO; RATE]]);
+        assert_eq!(cols.len(), SBOXES);
+        assert_eq!(sbox_columns().len(), SBOXES);
+        assert_eq!(round_constants().len(), SBOXES);
+        assert!(cols.iter().all(|c| c.len() == 2));
+    }
 }

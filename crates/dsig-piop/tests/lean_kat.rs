@@ -8,7 +8,7 @@ use common::{DESCRIPTORS, load, pin, run};
 use dsig_field::Fp;
 use dsig_field::keccak::turboshake256;
 use dsig_piop::Witness;
-use dsig_piop::dcbor::{self, Cbor};
+use dsig_field::dcbor::{self, Cbor};
 
 const KAT: &str = include_str!("kat/lean_kat.txt");
 

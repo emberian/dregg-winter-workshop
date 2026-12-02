@@ -1,4 +1,3 @@
-import Dsig.Crypto.AkitaLatticePcs
 import Dsig.Spine.Batch
 import Dsig.Piop.Ext5Field
 import Dsig.BinField.BinExt
@@ -62,12 +61,47 @@ and `tooth_without_the_extractor_every_triple_can_be_accepted`, which instantiat
 
 namespace Dsig.Crypto.OuterWrap
 
-open Dsig.Crypto.AkitaLatticePcs
 open Dsig.Piop Dsig.Category Dsig.Spine CommRingOps LawfulCommRing
 
 set_option autoImplicit false
 
 /-! ## 1. Counts and parities -/
+
+def b2n : Bool → Nat
+  | false => 0
+  | true => 1
+
+/-- Boolean inner product over `Nat`. -/
+def natBitDot : List Bool → List Bool → Nat
+  | [], _ => 0
+  | _, [] => 0
+  | e :: es, b :: bs => b2n (e && b) + natBitDot es bs
+
+/-- Boolean inner product over `GF(2)`. -/
+def gf2BitDot : List Bool → List Bool → Bool
+  | [], _ => false
+  | _, [] => false
+  | e :: es, b :: bs => xor (e && b) (gf2BitDot es bs)
+
+theorem natBitDot_le_length : ∀ (es bs : List Bool), natBitDot es bs ≤ es.length
+  | [], _ => Nat.zero_le 0
+  | _ :: es, [] => Nat.zero_le (es.length + 1)
+  | e :: es, b :: bs => by
+    simp only [natBitDot, List.length_cons]
+    have ih := natBitDot_le_length es bs
+    cases e <;> cases b <;> simp [b2n] <;> omega
+
+private theorem add_b2n_mod2 (u v : Bool) (k : Nat) (hk : k % 2 = b2n v) :
+    (b2n u + k) % 2 = b2n (xor u v) := by
+  cases u <;> cases v <;> simp [b2n] at hk ⊢ <;> omega
+
+theorem natBitDot_mod2_eq_gf2 : ∀ (es bs : List Bool),
+    natBitDot es bs % 2 = b2n (gf2BitDot es bs)
+  | [], _ => rfl
+  | _ :: _, [] => rfl
+  | e :: es, b :: bs => by
+    simp only [natBitDot, gf2BitDot]
+    exact add_b2n_mod2 (e && b) (gf2BitDot es bs) (natBitDot es bs) (natBitDot_mod2_eq_gf2 es bs)
 
 /-- The parity of the integer inner product of two bit lists is their `GF(2)` inner product. -/
 theorem parity_of_count (es bs : List Bool) (c : Nat) (h : natBitDot es bs = c) :

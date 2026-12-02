@@ -14,7 +14,7 @@ use crate::{Digest, Error, Proof};
 use dsig_field::Fp;
 use dsig_field::keccak::{hash_leaf, turboshake256};
 use dsig_field::rng::XofRng;
-use dsig_piop::dcbor::{self, Cbor as CborItem};
+use dsig_field::dcbor::{self, Cbor as CborItem};
 use std::sync::OnceLock;
 
 /// Canonical Lean-emitted `64`-tick, `8`-order batch-clearing R1CS tape (`lake exe dsig-emit`).
@@ -599,15 +599,15 @@ mod place {
 pub(crate) use place::{assemble, out_forms, place};
 
 #[cfg(test)]
-fn enc_lin(l: &crate::proof::Lin) -> dsig_piop::dcbor::Cbor {
-    use dsig_piop::dcbor::Cbor as C;
+fn enc_lin(l: &crate::proof::Lin) -> dsig_field::dcbor::Cbor {
+    use dsig_field::dcbor::Cbor as C;
     let terms = l.terms.iter().map(|&(i, c)| C::Array(vec![C::Uint(u64::from(i)), C::Uint(c.value())])).collect();
     C::Map(vec![(C::Text(b"c0".to_vec()), C::Uint(l.c0.value())), (C::Text(b"terms".to_vec()), C::Array(terms))])
 }
 /// `Dsig.DarkCoord.encodeR1csTape`, for comparing a Rust-built tape with a Lean pin.
 #[cfg(test)]
 pub(crate) fn tape_pin(t: &crate::proof::Tape, num_ticks: usize, num_orders: usize) -> [u8; 32] {
-    use dsig_piop::dcbor::Cbor as C;
+    use dsig_field::dcbor::Cbor as C;
     let txt = |s: &str| C::Text(s.as_bytes().to_vec());
     let nats = |xs: Vec<u64>| C::Array(xs.into_iter().map(C::Uint).collect());
     let muls = t.muls.iter().map(|m| C::Map(vec![(txt("a"), enc_lin(&m.a)), (txt("b"), enc_lin(&m.b)),
@@ -625,7 +625,7 @@ pub(crate) fn tape_pin(t: &crate::proof::Tape, num_ticks: usize, num_orders: usi
         (txt("wire_depth"), nats(t.wire_depth.iter().map(|&d| u64::from(d)).collect())),
     ]);
     let mut bytes = Vec::new();
-    dsig_piop::dcbor::encode(&root, &mut bytes);
+    dsig_field::dcbor::encode(&root, &mut bytes);
     let mut pin = [0u8; 32];
     dsig_field::keccak::turboshake256(&bytes, 0x21, &mut pin);
     pin

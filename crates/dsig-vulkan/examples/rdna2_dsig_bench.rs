@@ -18,8 +18,8 @@ use dsig_field::fp::{Fp, P};
 use dsig_field::keccak::State;
 use dsig_field::rng::SplitMix64;
 use dsig_keccak_gkr::Variant;
-use dsig_lattice_pcs::params::AkitaParams;
-use dsig_lattice_pcs::ring71::DEG71;
+use dsig_lattice_pcs::params::{AkitaParams, GENERAL_LIMBS};
+use dsig_lattice_pcs::ring71::{CRT71_LEN, DEG71, Ring71Acc, Ring71Coeff};
 use dsig_vulkan::{Device, cpu, gkr};
 
 fn median(mut v: Vec<f64>) -> f64 {
@@ -181,18 +181,35 @@ fn main() {
     // (c) Ring71 Akita tier-1 commitment of a general Fp column using VRAM-cached `GpuCrs`.
     for nv in pick(&[16, 18, 20], &[12]) {
         let params = AkitaParams::setup(nv, [7; 32]).unwrap();
-        let crs = dev.upload_akita_crs(&params).unwrap();
+        let s = params.shape;
+        let cols = GENERAL_LIMBS * s.n_col;
+        let mut mat = Vec::with_capacity(s.kappa_1 * cols * CRT71_LEN);
+        for r in 0..s.kappa_1 {
+            for c in 0..cols {
+                mat.extend_from_slice(&params.a_ntt[r][c].0.map(Fp::value));
+            }
+        }
+        let crs = dev.upload_akita_crs_raw(s.m_rows, s.n_col, s.kappa_1, &mat).unwrap();
         let mut rng = SplitMix64::new(nv as u64);
         let evals: Vec<Fp> = (0..1usize << nv).map(|_| rng.fp()).collect();
-        let (gpu_ms, g) = time(reps, || dev.akita_tier1_with_crs(&crs, &evals).unwrap());
+        let reduce = |words: &[u64]| -> Vec<Vec<Ring71Coeff>> {
+            (0..s.m_rows)
+                .map(|row| {
+                    (0..s.kappa_1)
+                        .map(|r| {
+                            let base = (row * s.kappa_1 + r) * CRT71_LEN;
+                            Ring71Acc(core::array::from_fn(|k| Fp::from_canonical(words[base + k]).unwrap())).reduce()
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+        let (gpu_ms, g) = time(reps, || reduce(&dev.akita_tier1_crt_fp(&crs, &evals).unwrap()));
         let gk = kernel_ms(&dev, reps, || {
-            dev.akita_tier1_with_crs(&crs, &evals).unwrap();
+            let _ = dev.akita_tier1_crt_fp(&crs, &evals).unwrap();
         });
-        let (cpu_ms, c) = time(cpu_reps, || cpu::akita_tier1(&params, &evals).unwrap());
-        let mut matched = g == c;
-        if nv <= 16 {
-            matched &= g == dsig_lattice_pcs::commit::commit_fp(&params, &evals, [1; 32]).tier1;
-        }
+        let (cpu_ms, c) = time(cpu_reps, || dsig_lattice_pcs::commit::commit_fp(&params, &evals, [1; 32]).tier1);
+        let matched = g == c;
         rows.push(Row { kernel: "ring71_akita_tier1_commit_fp", size_label: "num_vars", size: nv, gpu_ms, gpu_kernel_ms: gk, cpu_ms, matched });
     }
 

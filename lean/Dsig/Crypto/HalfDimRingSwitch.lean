@@ -1,4 +1,5 @@
 import Dsig.Tooth
+import Dsig.Piop.Core
 
 /-!
 # `Dsig.Crypto.HalfDimRingSwitch`
@@ -39,8 +40,10 @@ modelled, and nothing here covers the hiding of the polynomial commitment itself
 
 namespace Dsig.Crypto.HalfDimRingSwitch
 
-/-- The base prime `p61 = 2^61 - 2^54 + 1 = 127 * 2^54 + 1`. -/
-abbrev p61 : Nat := 2 ^ 61 - 2 ^ 54 + 1
+open Dsig.Piop (RatProb)
+
+/-- The base prime `p61 = 2^61 - 2^54 + 1 = 127 * 2^54 + 1`, aliased to `Dsig.Piop.p61`. -/
+abbrev p61 : Nat := Dsig.Piop.p61
 
 /-- Cardinality of the quintic challenge extension `Ext5 = F_p61[X]/(X^5 - X - 5)`. -/
 abbrev ext5Card : Nat := p61 ^ 5
@@ -336,23 +339,6 @@ theorem two_stage_ring_switch_sound
   rw [sumFin_mul_left, Nat.mul_mod (b u v), ← hTensor u v s, ← Nat.mul_mod]
 
 /-! ## 4. `lambda_s` combiner uniqueness, two-value affine bridge, budget arithmetic -/
-
-/-- Exact non-negative rational probability / soundness-error bound `num / den`. -/
-structure RatProb where
-  num : Nat
-  den : Nat
-  den_pos : 0 < den
-
-/-- Exact cross-multiplied comparison `a.num / a.den <= b.num / b.den`. -/
-def RatProb.le (a b : RatProb) : Prop :=
-  a.num * b.den ≤ b.num * a.den
-
-instance (a b : RatProb) : Decidable (a.le b) :=
-  inferInstanceAs (Decidable (a.num * b.den ≤ b.num * a.den))
-
-/-- Exact rational union-bound addition. -/
-def RatProb.add (a b : RatProb) : RatProb :=
-  ⟨a.num * b.den + b.num * a.den, a.den * b.den, Nat.mul_pos a.den_pos b.den_pos⟩
 
 /-- Linear equation uniqueness over `Z / qZ`: if `d` has modular inverse `invD`, then for any
 fixed suffix sum `rest`, at most one challenge `l0 < q` satisfies `(l0 * d + rest) % q = target % q`. -/

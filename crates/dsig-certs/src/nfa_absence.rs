@@ -30,19 +30,8 @@ pub type WordSalt = [Fp; 4];
 
 // --- Width-16 Poseidon2 over Fp61 (matches `Dsig.Emit.Guardrail.permuteNat` bit-for-bit) ---
 
-pub use dsig_field::poseidon2::permute_fp as poseidon2_permute;
-use dsig_field::poseidon2::{
-    permute_fp_traced as poseidon2_permute_traced, sbox_columns, RATE as P2_RATE,
-    SBOXES as P2_SBOXES, WIDTH as P2_WIDTH,
-};
-
-/// 12-to-4 compression matching `Dsig.Emit.Certs.poseidon2Compress`.
-pub fn poseidon2_compress(ins: &[Fp; P2_RATE]) -> WordCommitment {
-    let mut s = [Fp::ZERO; P2_WIDTH];
-    s[..P2_RATE].copy_from_slice(ins);
-    poseidon2_permute(&mut s);
-    [s[0], s[1], s[2], s[3]]
-}
+pub use dsig_field::poseidon2::{compress as poseidon2_compress, permute_fp as poseidon2_permute};
+use dsig_field::poseidon2::{RATE as P2_RATE, sbox_columns, trace_sbox_columns};
 
 /// Mirrors `Dsig.Emit.Certs.nfaChunkWidth`.
 pub fn chunk_width(sigma: usize) -> usize {
@@ -511,18 +500,7 @@ impl NfaAbsenceCircuit {
         for i in 0..P2_RATE {
             put("perm", format!("in_{i}"), perm_inputs.iter().map(|row| row[i]).collect());
         }
-        let mut sboxes: Vec<Vec<Fp>> = (0..P2_SBOXES).map(|_| Vec::with_capacity(self.perm_rows)).collect();
-        let mut trace = Vec::with_capacity(P2_SBOXES);
-        for row in &perm_inputs {
-            let mut s = [Fp::ZERO; P2_WIDTH];
-            s[..P2_RATE].copy_from_slice(row);
-            trace.clear();
-            poseidon2_permute_traced(&mut s, &mut trace);
-            for (scol, &v) in sboxes.iter_mut().zip(&trace) {
-                scol.push(v);
-            }
-        }
-        for (name, scol) in sbox_columns().iter().zip(sboxes) {
+        for (name, scol) in sbox_columns().iter().zip(trace_sbox_columns(&perm_inputs)) {
             put("perm", name.clone(), scol);
         }
         w

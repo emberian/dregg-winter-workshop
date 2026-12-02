@@ -14,7 +14,7 @@ use crate::ring71::{
     CHAL71_L1, DEG71, IDX71, RING71_WIRE_BYTES, Ring71Coeff, Ring71Ntt, exact_decomp_params,
     sis_rank_ring71,
 };
-use crate::tail::{ceil_sqrt, jl_proven_sq};
+use crate::jl::{ceil_sqrt, jl_proven_sq};
 
 /// Balanced base-`2^11` digits (`[-1023, 1024]`) used for decomposing `GeneralFp` leaves.
 pub const DECOMP_BITS: u32 = 11;

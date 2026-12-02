@@ -105,8 +105,6 @@ import Dsig.DarkCoord.DispatchBalance
 import Dsig.DarkCoord.DispatchLocal
 import Dsig.DarkCoord.DispatchLocalSound
 import Dsig.DarkCoord.CircuitsEmit
-import Dsig.Crypto.StraightLineExtractor
-import Dsig.Crypto.AkitaLatticePcs
 import Dsig.Crypto.HalfDimRingSwitch
 import Dsig.Crypto.BitzMaskedRound
 import Dsig.Crypto.ZkSumcheckChar2
@@ -116,7 +114,6 @@ import Dsig.Crypto.BitzZkLeaf
 import Dsig.Crypto.OuterWrap
 import Dsig.Crypto.Phi71Chal
 import Dsig.Crypto.Phi71Field
-import Dsig.Attacks.PaperAttacksAndDefenses
 import Dsig.Ir.LogUpBridge
 import Dsig.Ir.IntReflect
 import Dsig.Ir.UnifiedSatAndDcbor

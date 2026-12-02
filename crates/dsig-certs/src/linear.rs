@@ -20,7 +20,7 @@ use crate::pinned::load_user;
 use dsig_field::keccak::turboshake256;
 use dsig_field::rng::XofRng;
 use dsig_field::{Fp, Transcript};
-use dsig_piop::dcbor::{self, Cbor};
+use dsig_field::dcbor::{self, Cbor};
 use std::collections::{HashMap, HashSet};
 use dsig_piop::{PiopDescriptor, PublicInputs, Witness, ZkPiopProof, ZkVerifyError, prove_zk, verify_zk_closed};
 

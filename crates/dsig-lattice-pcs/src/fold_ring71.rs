@@ -43,7 +43,7 @@ use crate::ring71::{
     add_mul_deg2_acc, dot71, dot71_acc, fp_from_signed, mul_deg2_71, sample_chal71_28_9,
     sample_deg2_71, sample_uniform71, sis_rank_ring71,
 };
-use crate::tail::{
+use crate::jl::{
     JL_COPIES, JL_ROWS, JlMatrix, ProveError, TailError, WIDE_MAX_BITS, ceil_sqrt, jl_proven_sq,
     norm_sq_i128, pack_wide, unpack_wide,
 };

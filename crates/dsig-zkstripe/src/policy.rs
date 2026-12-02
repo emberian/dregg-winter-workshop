@@ -10,7 +10,7 @@
 
 use dsig_field::Fp;
 use dsig_field::keccak::turboshake256;
-use dsig_piop::dcbor::{self, Cbor};
+use dsig_field::dcbor::{self, Cbor};
 use dsig_piop::{PiopDescriptor, Witness, WitnessError};
 
 use crate::{ZKSTRIPE_DOMAIN, fixed};

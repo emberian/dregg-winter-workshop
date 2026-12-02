@@ -111,11 +111,141 @@ pub fn mobius_gf64(values: &mut [GF2_64]) {
     }
 }
 
+/// In-place binary Möbius / XOR transform over `{0, 1}^k` for `BinExt` (involution over `GF(2)`),
+/// parallelized across worker threads.
+pub fn xor_transform_ext(values: &mut [BinExt]) {
+    let n = values.len();
+    assert!(n.is_power_of_two());
+    let mut half = 1;
+    while half < n {
+        let step = half << 1;
+        for_each_block_mut(values, step, 1 << 12, |chunk| {
+            for blk in chunk.chunks_exact_mut(step) {
+                let (lo, hi) = blk.split_at_mut(half);
+                for (a, b) in lo.iter().zip(hi.iter_mut()) {
+                    *b ^= *a;
+                }
+            }
+        });
+        half = step;
+    }
+}
+
+/// Streaming factored representation of `eq(point, ·)` over `{0, 1}^k` using at most `80 KiB`
+/// (`<= 2^10` low + `<= 2^10` mid `BinExt` entries) regardless of `k`.
+///
+/// Any hypercube index `idx = (block << lo_vars) | low` satisfies
+/// `eq(point, idx) = eq_lo[low] * block_scale(block)`, allowing parallel chunked evaluation and
+/// accumulation without ever allocating a `2^k` `eq_table`.
+pub struct StreamingEq {
+    lo_vars: usize,
+    mid_vars: usize,
+    eq_lo: Vec<BinExt>,
+    eq_mid: Vec<BinExt>,
+    top: Vec<BinExt>,
+}
+
+impl StreamingEq {
+    pub fn new(point: &[BinExt]) -> Self {
+        let lo_vars = point.len().min(10);
+        let mid_vars = (point.len() - lo_vars).min(10);
+        let eq_lo = eq_table(&point[..lo_vars]);
+        let eq_mid = eq_table(&point[lo_vars..lo_vars + mid_vars]);
+        let top = point[lo_vars + mid_vars..].to_vec();
+        Self { lo_vars, mid_vars, eq_lo, eq_mid, top }
+    }
+
+    #[inline(always)]
+    pub fn lo_vars(&self) -> usize {
+        self.lo_vars
+    }
+
+    #[inline(always)]
+    pub fn lo_len(&self) -> usize {
+        self.eq_lo.len()
+    }
+
+    #[inline(always)]
+    pub fn lo_table(&self) -> &[BinExt] {
+        &self.eq_lo
+    }
+
+    #[inline(always)]
+    pub fn total_len(&self) -> usize {
+        1usize << (self.lo_vars + self.mid_vars + self.top.len())
+    }
+
+    /// High factor `eq(point[lo_vars..], block_idx)` for `block_idx = idx >> lo_vars`.
+    #[inline(always)]
+    pub fn block_scale(&self, block_idx: usize) -> BinExt {
+        if self.top.is_empty() {
+            self.eq_mid[block_idx]
+        } else {
+            let mid_mask = (1usize << self.mid_vars) - 1;
+            self.eq_mid[block_idx & mid_mask] * eq_at_index(&self.top, block_idx >> self.mid_vars)
+        }
+    }
+
+    /// Evaluate `eq(point, idx)` in `O(1)` for `point.len() <= 20` (and `O(point.len() - 20)` above).
+    #[inline(always)]
+    pub fn eval_at(&self, idx: usize) -> BinExt {
+        let lo_mask = self.eq_lo.len() - 1;
+        self.eq_lo[idx & lo_mask] * self.block_scale(idx >> self.lo_vars)
+    }
+
+    /// Parallel accumulation `dst[i] ^= scale * eq(point, i)` over `dst.len() == 2^point.len()`.
+    pub fn accumulate_scaled(&self, dst: &mut [BinExt], scale: BinExt) {
+        assert_eq!(dst.len(), self.total_len());
+        if scale == BinExt::ZERO {
+            return;
+        }
+        let lo_len = self.eq_lo.len();
+        let lo_vars = self.lo_vars;
+        par::for_each_aligned_chunk_mut(dst, lo_len, 4, |start, chunk| {
+            for (sub_idx, sub) in chunk.chunks_exact_mut(lo_len).enumerate() {
+                let blk = (start >> lo_vars) + sub_idx;
+                let s = scale * self.block_scale(blk);
+                if s == BinExt::ZERO {
+                    continue;
+                }
+                for (a, &e) in sub.iter_mut().zip(&self.eq_lo) {
+                    *a ^= s * e;
+                }
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use dsig_field::Field;
     use dsig_field::rng::SplitMix64;
+
+    #[test]
+    fn streaming_eq_matches_full_eq_table_across_widths() {
+        let mut rng = SplitMix64::new(707);
+        for k in [0usize, 1, 5, 10, 11, 14] {
+            let pt: Vec<BinExt> = (0..k).map(|_| BinExt([(); 5].map(|_| GF2_64(rng.next_u64())))).collect();
+            let scale = BinExt([(); 5].map(|_| GF2_64(rng.next_u64())));
+            let full = eq_table(&pt);
+            let stream = StreamingEq::new(&pt);
+            for (i, &want) in full.iter().enumerate() {
+                assert_eq!(stream.eval_at(i), want, "eval_at mismatch at k={k}, i={i}");
+            }
+            let mut acc = vec![BinExt::ONE; 1 << k];
+            stream.accumulate_scaled(&mut acc, scale);
+            for (i, &want) in full.iter().enumerate() {
+                assert_eq!(acc[i], BinExt::ONE ^ (scale * want), "accumulate mismatch at k={k}, i={i}");
+            }
+        }
+        // Verify top-tier (> 20 vars) spot checks without allocating a 2^23 table.
+        let pt23: Vec<BinExt> = (0..23).map(|_| BinExt([(); 5].map(|_| GF2_64(rng.next_u64())))).collect();
+        let stream23 = StreamingEq::new(&pt23);
+        for idx in [0usize, 1, 1023, 1024, (1 << 20) + 77, (1 << 23) - 1] {
+            assert_eq!(stream23.eval_at(idx), eq_at_index(&pt23, idx));
+        }
+    }
 
     #[test]
     fn eq_eval_in_char2_and_mle_bits_match_direct_sum() {

@@ -1167,10 +1167,10 @@ mod tests {
         assert_eq!(crate::tape_loader::tape_pin(&t, c.shape[0], c.shape[1]), inst("dispatch_balance_2"));
         // The encoder reproduces the pinned template itself (it is the Lean encoder).
         let (_, _, _, bytes, _) = crate::tape_loader::CIRCUITS[0];
-        let root = dsig_piop::dcbor::decode(bytes).unwrap();
-        let dsig_piop::dcbor::Cbor::Map(kv) = root else { panic!() };
+        let root = dsig_field::dcbor::decode(bytes).unwrap();
+        let dsig_field::dcbor::Cbor::Map(kv) = root else { panic!() };
         let mut tape_bytes = Vec::new();
-        dsig_piop::dcbor::encode(&kv[1].1, &mut tape_bytes);
+        dsig_field::dcbor::encode(&kv[1].1, &mut tape_bytes);
         let mut want = [0u8; 32];
         dsig_field::keccak::turboshake256(&tape_bytes, 0x21, &mut want);
         assert_eq!(crate::tape_loader::tape_pin(&c.tape, c.shape[0], c.shape[1]), want);
