@@ -171,12 +171,14 @@ solana -C "${SOLANA_CFG}" config set \
     --keypair "${AUTH_KP}" \
     --commitment confirmed >/dev/null
 
-echo "[smoke] Booting solana-test-validator --reset --ledger ${LEDGER_DIR} on ${RPC_URL}..."
+FAUCET_PORT=$((RPC_PORT + 1001))
+echo "[smoke] Booting solana-test-validator --reset --ledger ${LEDGER_DIR} on ${RPC_URL} (faucet=${FAUCET_PORT})..."
 rm -rf "${LEDGER_DIR}"
 solana-test-validator \
     --reset \
     --ledger "${LEDGER_DIR}" \
     --rpc-port "${RPC_PORT}" \
+    --faucet-port "${FAUCET_PORT}" \
     --quiet >"${WORK_DIR}/logs/validator.log" 2>&1 &
 VAL_PID=$!
 echo "${VAL_PID}" > "${VALIDATOR_PID_FILE}"
@@ -319,9 +321,16 @@ if [[ "${RUN_NODE_E2E}" -eq 1 ]]; then
         --min-bond 1000000000 \
         --max-bond-cap 100000000000
 
+    MODEL_ROOT_HEX="abababababababababababababababababababababababababababababababab"
+    if [[ -f "${ROOT_DIR}/tests/fixtures/winning_tile_ptq1_r128.bin" ]]; then
+        MODEL_ROOT_HEX="$(head -c 32 "${ROOT_DIR}/tests/fixtures/winning_tile_ptq1_r128.bin" | od -An -tx1 | tr -d ' \n')"
+    fi
+    echo "[smoke] Registering verified PTQ1_0 model #1 (root=${MODEL_ROOT_HEX})..."
+
     "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" register-model \
         --keypair "${AUTH_KP}" \
         --model-id 1 \
+        --merkle-root-hex "${MODEL_ROOT_HEX}" \
         --creator "${TREASURY_PK}" \
         --royalty-bps 0
 
@@ -332,21 +341,29 @@ if [[ "${RUN_NODE_E2E}" -eq 1 ]]; then
     "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" bond \
         --keypair "${C2_KP}" --dregg-mint "${DREGG_MINT}" --operator-ata "${C2_ATA}" --amount 50000000000
 
+    PEER_URLS="http://127.0.0.1:19100,http://127.0.0.1:19101,http://127.0.0.1:19102,http://127.0.0.1:19103"
+    echo "[smoke] Starting 3 custodian + 1 worker daemons over HTTP/TCP peer mesh (${PEER_URLS})..."
     for idx in 0 1 2; do
         kp_var="C${idx}_KP"
+        port=$((19100 + idx))
         "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" custodian \
             --keypair "${!kp_var}" \
-            --peer-dir "${WORK_DIR}/peer-bus" \
+            --listen "127.0.0.1:${port}" \
+            --peer-urls "${PEER_URLS}" \
+            --allow-model "1:${MODEL_ROOT_HEX}" \
             --poll-ms 300 >"${WORK_DIR}/logs/custodian-${idx}.log" 2>&1 &
         echo $! > "${WORK_DIR}/pids/custodian-${idx}.pid"
     done
 
     "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" worker \
         --keypair "${WORKER_KP}" \
-        --peer-dir "${WORK_DIR}/peer-bus" \
+        --listen "127.0.0.1:19103" \
+        --peer-urls "${PEER_URLS}" \
+        --allow-model "1:${MODEL_ROOT_HEX}" \
         --backend ptq1 \
         --poll-ms 300 >"${WORK_DIR}/logs/worker.log" 2>&1 &
     echo $! > "${WORK_DIR}/pids/worker.pid"
+    sleep 1
 
     "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" user submit \
         --keypair "${USER_KP}" \
