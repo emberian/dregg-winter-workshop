@@ -1,0 +1,639 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Client SDK for `dreggference-program`: PDA derivation, deterministic instruction builders,
+//! proof chunking helpers, and compute budget wrappers.
+
+use dreggference_wire::protocol::{
+    ix, seeds, BondOperatorArgs, InitConfigArgs, PostResponseArgs, ProofKind, RegisterModelArgs,
+    SubmitPromptArgs, DREGG_MINT, MAX_PROOF_CHUNK, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID,
+};
+use solana_address::Address;
+use solana_compute_budget_interface::ComputeBudgetInstruction;
+use solana_instruction::{AccountMeta, Instruction};
+use solana_system_interface::program as system_program;
+
+pub fn dregg_mint_address() -> Address {
+    Address::new_from_array(DREGG_MINT)
+}
+
+pub fn token_2022_program_address() -> Address {
+    Address::new_from_array(TOKEN_2022_PROGRAM_ID)
+}
+
+pub fn token_program_address() -> Address {
+    Address::new_from_array(TOKEN_PROGRAM_ID)
+}
+
+pub fn config_pda(program_id: &Address) -> (Address, u8) {
+    Address::find_program_address(&[seeds::CONFIG], program_id)
+}
+
+pub fn registry_pda(program_id: &Address) -> (Address, u8) {
+    Address::find_program_address(&[seeds::REGISTRY], program_id)
+}
+
+pub fn model_pda(program_id: &Address, model_id: u64) -> (Address, u8) {
+    Address::find_program_address(&[seeds::MODEL, &model_id.to_le_bytes()], program_id)
+}
+
+pub fn operator_bond_pda(program_id: &Address, operator: &Address) -> (Address, u8) {
+    Address::find_program_address(&[seeds::OPERATOR, operator.as_ref()], program_id)
+}
+
+pub fn operator_vault_pda(program_id: &Address, operator: &Address) -> (Address, u8) {
+    Address::find_program_address(&[seeds::OPERATOR_VAULT, operator.as_ref()], program_id)
+}
+
+pub fn job_pda(program_id: &Address, job_id: u64) -> (Address, u8) {
+    Address::find_program_address(&[seeds::JOB, &job_id.to_le_bytes()], program_id)
+}
+
+pub fn job_escrow_pda(program_id: &Address, job_id: u64) -> (Address, u8) {
+    Address::find_program_address(&[seeds::JOB_ESCROW, &job_id.to_le_bytes()], program_id)
+}
+
+pub fn proof_buffer_pda(program_id: &Address, job_id: u64, uploader: &Address) -> (Address, u8) {
+    Address::find_program_address(
+        &[seeds::PROOF_BUF, &job_id.to_le_bytes(), uploader.as_ref()],
+        program_id,
+    )
+}
+
+pub fn verify_state_pda(program_id: &Address, job_id: u64, uploader: &Address) -> (Address, u8) {
+    Address::find_program_address(
+        &[
+            seeds::VERIFY_STATE,
+            &job_id.to_le_bytes(),
+            uploader.as_ref(),
+        ],
+        program_id,
+    )
+}
+
+/// Standard compute budget instructions for heavy SBF verification transactions
+/// (256 KiB heap + up to 1.4M CU cap).
+pub fn compute_budget_ixs(cu_limit: u32, heap_bytes: u32) -> [Instruction; 2] {
+    [
+        ComputeBudgetInstruction::request_heap_frame(heap_bytes),
+        ComputeBudgetInstruction::set_compute_unit_limit(cu_limit),
+    ]
+}
+
+pub fn ix_init_config(
+    program_id: &Address,
+    authority: &Address,
+    args: &InitConfigArgs,
+) -> Instruction {
+    let (cfg, _) = config_pda(program_id);
+    let (reg, _) = registry_pda(program_id);
+    Instruction {
+        program_id: *program_id,
+        accounts: vec![
+            AccountMeta::new(*authority, true),
+            AccountMeta::new(cfg, false),
+            AccountMeta::new(reg, false),
+            AccountMeta::new_readonly(system_program::ID, false),
+        ],
+        data: args.encode(),
+    }
+}
+
+pub fn ix_register_model(
+    program_id: &Address,
+    registrar: &Address,
+    args: &RegisterModelArgs,
+) -> Instruction {
+    let (cfg, _) = config_pda(program_id);
+    let (model, _) = model_pda(program_id, args.model_id);
+    Instruction {
+        program_id: *program_id,
+        accounts: vec![
+            AccountMeta::new(*registrar, true),
+            AccountMeta::new_readonly(cfg, false),
+            AccountMeta::new(model, false),
+            AccountMeta::new_readonly(system_program::ID, false),
+        ],
+        data: args.encode(),
+    }
+}
+
+pub fn ix_bond_operator(
+    program_id: &Address,
+    operator: &Address,
+    operator_dregg_ata: &Address,
+    dregg_mint: &Address,
+    amount: u64,
+    auto_compound: bool,
+) -> Instruction {
+    let (cfg, _) = config_pda(program_id);
+    let (reg, _) = registry_pda(program_id);
+    let (bond, _) = operator_bond_pda(program_id, operator);
+    let (vault, _) = operator_vault_pda(program_id, operator);
+    Instruction {
+        program_id: *program_id,
+        accounts: vec![
+            AccountMeta::new(*operator, true),
+            AccountMeta::new(cfg, false),
+            AccountMeta::new(reg, false),
+            AccountMeta::new(bond, false),
+            AccountMeta::new(vault, false),
+            AccountMeta::new(*operator_dregg_ata, false),
+            AccountMeta::new_readonly(*dregg_mint, false),
+            AccountMeta::new_readonly(token_2022_program_address(), false),
+            AccountMeta::new_readonly(system_program::ID, false),
+        ],
+        data: BondOperatorArgs {
+            amount,
+            auto_compound: u8::from(auto_compound),
+        }
+        .encode(),
+    }
+}
+
+pub fn ix_request_unbond(program_id: &Address, operator: &Address, amount: u64) -> Instruction {
+    let (cfg, _) = config_pda(program_id);
+    let (reg, _) = registry_pda(program_id);
+    let (bond, _) = operator_bond_pda(program_id, operator);
+    let mut data = Vec::with_capacity(9);
+    data.push(ix::REQUEST_UNBOND);
+    data.extend_from_slice(&amount.to_le_bytes());
+    Instruction {
+        program_id: *program_id,
+        accounts: vec![
+            AccountMeta::new_readonly(*operator, true),
+            AccountMeta::new(cfg, false),
+            AccountMeta::new(reg, false),
+            AccountMeta::new(bond, false),
+        ],
+        data,
+    }
+}
+
+pub fn ix_withdraw_unbond(
+    program_id: &Address,
+    operator: &Address,
+    operator_dregg_ata: &Address,
+    dregg_mint: &Address,
+) -> Instruction {
+    let (cfg, _) = config_pda(program_id);
+    let (bond, _) = operator_bond_pda(program_id, operator);
+    let (vault, _) = operator_vault_pda(program_id, operator);
+    Instruction {
+        program_id: *program_id,
+        accounts: vec![
+            AccountMeta::new_readonly(*operator, true),
+            AccountMeta::new_readonly(cfg, false),
+            AccountMeta::new(bond, false),
+            AccountMeta::new(vault, false),
+            AccountMeta::new(*operator_dregg_ata, false),
+            AccountMeta::new_readonly(*dregg_mint, false),
+            AccountMeta::new_readonly(token_2022_program_address(), false),
+        ],
+        data: vec![ix::WITHDRAW_UNBOND],
+    }
+}
+
+pub fn ix_advance_operator_epoch(
+    program_id: &Address,
+    authority: &Address,
+    operator: &Address,
+    delta_epochs: u64,
+) -> Instruction {
+    let (cfg, _) = config_pda(program_id);
+    let (bond, _) = operator_bond_pda(program_id, operator);
+    let mut data = Vec::with_capacity(9);
+    data.push(ix::ADVANCE_OPERATOR_EPOCH);
+    data.extend_from_slice(&delta_epochs.to_le_bytes());
+    Instruction {
+        program_id: *program_id,
+        accounts: vec![
+            AccountMeta::new_readonly(*authority, true),
+            AccountMeta::new_readonly(cfg, false),
+            AccountMeta::new(bond, false),
+        ],
+        data,
+    }
+}
+
+pub fn ix_submit_prompt_sol(
+    program_id: &Address,
+    user: &Address,
+    job_id: u64,
+    args: &SubmitPromptArgs,
+) -> Instruction {
+    let (cfg, _) = config_pda(program_id);
+    let (reg, _) = registry_pda(program_id);
+    let (model, _) = model_pda(program_id, args.model_id);
+    let (job, _) = job_pda(program_id, job_id);
+    Instruction {
+        program_id: *program_id,
+        accounts: vec![
+            AccountMeta::new(*user, true),
+            AccountMeta::new(cfg, false),
+            AccountMeta::new_readonly(reg, false),
+            AccountMeta::new_readonly(model, false),
+            AccountMeta::new(job, false),
+            AccountMeta::new_readonly(system_program::ID, false),
+        ],
+        data: args.encode(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn ix_submit_prompt_token(
+    program_id: &Address,
+    user: &Address,
+    job_id: u64,
+    user_token_account: &Address,
+    payment_mint: &Address,
+    token_program: &Address,
+    args: &SubmitPromptArgs,
+) -> Instruction {
+    let (cfg, _) = config_pda(program_id);
+    let (reg, _) = registry_pda(program_id);
+    let (model, _) = model_pda(program_id, args.model_id);
+    let (job, _) = job_pda(program_id, job_id);
+    let (escrow, _) = job_escrow_pda(program_id, job_id);
+    Instruction {
+        program_id: *program_id,
+        accounts: vec![
+            AccountMeta::new(*user, true),
+            AccountMeta::new(cfg, false),
+            AccountMeta::new_readonly(reg, false),
+            AccountMeta::new_readonly(model, false),
+            AccountMeta::new(job, false),
+            AccountMeta::new_readonly(system_program::ID, false),
+            AccountMeta::new(escrow, false),
+            AccountMeta::new(*user_token_account, false),
+            AccountMeta::new_readonly(*payment_mint, false),
+            AccountMeta::new_readonly(*token_program, false),
+        ],
+        data: args.encode(),
+    }
+}
+
+pub fn ix_post_response(
+    program_id: &Address,
+    committee_member: &Address,
+    args: &PostResponseArgs,
+) -> Instruction {
+    let (cfg, _) = config_pda(program_id);
+    let (job, _) = job_pda(program_id, args.job_id);
+    let (bond, _) = operator_bond_pda(program_id, committee_member);
+    Instruction {
+        program_id: *program_id,
+        accounts: vec![
+            AccountMeta::new_readonly(*committee_member, true),
+            AccountMeta::new_readonly(cfg, false),
+            AccountMeta::new(job, false),
+            AccountMeta::new_readonly(bond, false),
+        ],
+        data: args.encode(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn ix_settle_job_sol(
+    program_id: &Address,
+    model_id: u64,
+    job_id: u64,
+    gpu_worker: &Address,
+    committee: &[Address; 3],
+    builder_treasury: &Address,
+    creator_royalty: &Address,
+) -> Instruction {
+    let (cfg, _) = config_pda(program_id);
+    let (model, _) = model_pda(program_id, model_id);
+    let (job, _) = job_pda(program_id, job_id);
+    let b0 = operator_bond_pda(program_id, &committee[0]).0;
+    let b1 = operator_bond_pda(program_id, &committee[1]).0;
+    let b2 = operator_bond_pda(program_id, &committee[2]).0;
+    let mut data = Vec::with_capacity(9);
+    data.push(ix::SETTLE_JOB);
+    data.extend_from_slice(&job_id.to_le_bytes());
+    Instruction {
+        program_id: *program_id,
+        accounts: vec![
+            AccountMeta::new_readonly(cfg, false),
+            AccountMeta::new_readonly(model, false),
+            AccountMeta::new(job, false),
+            AccountMeta::new(*gpu_worker, false),
+            AccountMeta::new(committee[0], false),
+            AccountMeta::new(committee[1], false),
+            AccountMeta::new(committee[2], false),
+            AccountMeta::new(*builder_treasury, false),
+            AccountMeta::new(*creator_royalty, false),
+            AccountMeta::new(b0, false),
+            AccountMeta::new(b1, false),
+            AccountMeta::new(b2, false),
+        ],
+        data,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn ix_settle_job_token(
+    program_id: &Address,
+    model_id: u64,
+    job_id: u64,
+    gpu_payout_ta: &Address,
+    custodian_payout_tas: &[Address; 3],
+    treasury_payout_ta: &Address,
+    creator_payout_ta: &Address,
+    committee: &[Address; 3],
+    payment_mint: &Address,
+    token_program: &Address,
+) -> Instruction {
+    let (cfg, _) = config_pda(program_id);
+    let (model, _) = model_pda(program_id, model_id);
+    let (job, _) = job_pda(program_id, job_id);
+    let (escrow, _) = job_escrow_pda(program_id, job_id);
+    let b0 = operator_bond_pda(program_id, &committee[0]).0;
+    let b1 = operator_bond_pda(program_id, &committee[1]).0;
+    let b2 = operator_bond_pda(program_id, &committee[2]).0;
+    let mut data = Vec::with_capacity(9);
+    data.push(ix::SETTLE_JOB);
+    data.extend_from_slice(&job_id.to_le_bytes());
+    Instruction {
+        program_id: *program_id,
+        accounts: vec![
+            AccountMeta::new_readonly(cfg, false),
+            AccountMeta::new_readonly(model, false),
+            AccountMeta::new(job, false),
+            AccountMeta::new(*gpu_payout_ta, false),
+            AccountMeta::new(custodian_payout_tas[0], false),
+            AccountMeta::new(custodian_payout_tas[1], false),
+            AccountMeta::new(custodian_payout_tas[2], false),
+            AccountMeta::new(*treasury_payout_ta, false),
+            AccountMeta::new(*creator_payout_ta, false),
+            AccountMeta::new(b0, false),
+            AccountMeta::new(b1, false),
+            AccountMeta::new(b2, false),
+            AccountMeta::new(escrow, false),
+            AccountMeta::new_readonly(*payment_mint, false),
+            AccountMeta::new_readonly(*token_program, false),
+        ],
+        data,
+    }
+}
+
+pub fn ix_init_proof_buffer(
+    program_id: &Address,
+    uploader: &Address,
+    job_id: u64,
+    kind: ProofKind,
+    total_len: u32,
+) -> Instruction {
+    let (job, _) = job_pda(program_id, job_id);
+    let (buf, _) = proof_buffer_pda(program_id, job_id, uploader);
+    let mut data = Vec::with_capacity(14);
+    data.push(ix::INIT_PROOF_BUFFER);
+    data.extend_from_slice(&job_id.to_le_bytes());
+    data.push(kind as u8);
+    data.extend_from_slice(&total_len.to_le_bytes());
+    Instruction {
+        program_id: *program_id,
+        accounts: vec![
+            AccountMeta::new(*uploader, true),
+            AccountMeta::new_readonly(job, false),
+            AccountMeta::new(buf, false),
+            AccountMeta::new_readonly(system_program::ID, false),
+        ],
+        data,
+    }
+}
+
+pub fn ix_append_proof_chunk(
+    program_id: &Address,
+    uploader: &Address,
+    job_id: u64,
+    offset: u32,
+    chunk: &[u8],
+) -> Instruction {
+    assert!(chunk.len() <= MAX_PROOF_CHUNK);
+    let (buf, _) = proof_buffer_pda(program_id, job_id, uploader);
+    let mut data = Vec::with_capacity(13 + chunk.len());
+    data.push(ix::APPEND_PROOF_CHUNK);
+    data.extend_from_slice(&job_id.to_le_bytes());
+    data.extend_from_slice(&offset.to_le_bytes());
+    data.extend_from_slice(chunk);
+    Instruction {
+        program_id: *program_id,
+        accounts: vec![
+            AccountMeta::new(*uploader, true),
+            AccountMeta::new(buf, false),
+            AccountMeta::new_readonly(system_program::ID, false),
+        ],
+        data,
+    }
+}
+
+/// Build the full sequence of `InitProofBuffer` + `AppendProofChunk` instructions (`<= 960 B` each).
+pub fn build_proof_upload_ixs(
+    program_id: &Address,
+    uploader: &Address,
+    job_id: u64,
+    kind: ProofKind,
+    payload: &[u8],
+) -> Vec<Instruction> {
+    let mut ixs = Vec::with_capacity(1 + payload.len().div_ceil(MAX_PROOF_CHUNK));
+    ixs.push(ix_init_proof_buffer(
+        program_id,
+        uploader,
+        job_id,
+        kind,
+        payload.len() as u32,
+    ));
+    let mut off = 0usize;
+    for chunk in payload.chunks(MAX_PROOF_CHUNK) {
+        ixs.push(ix_append_proof_chunk(
+            program_id,
+            uploader,
+            job_id,
+            off as u32,
+            chunk,
+        ));
+        off += chunk.len();
+    }
+    ixs
+}
+
+pub fn ix_verify_ring71_step(
+    program_id: &Address,
+    uploader: &Address,
+    job_id: u64,
+    work_budget: u8,
+) -> Instruction {
+    let (job, _) = job_pda(program_id, job_id);
+    let (buf, _) = proof_buffer_pda(program_id, job_id, uploader);
+    let (st, _) = verify_state_pda(program_id, job_id, uploader);
+    let mut data = Vec::with_capacity(10);
+    data.push(ix::VERIFY_RING71_STEP);
+    data.extend_from_slice(&job_id.to_le_bytes());
+    data.push(work_budget);
+    Instruction {
+        program_id: *program_id,
+        accounts: vec![
+            AccountMeta::new(*uploader, true),
+            AccountMeta::new(job, false),
+            AccountMeta::new_readonly(buf, false),
+            AccountMeta::new(st, false),
+            AccountMeta::new_readonly(system_program::ID, false),
+        ],
+        data,
+    }
+}
+
+pub fn ix_close_proof_buffer(
+    program_id: &Address,
+    uploader: &Address,
+    job_id: u64,
+    include_verify_state: bool,
+) -> Instruction {
+    let (buf, _) = proof_buffer_pda(program_id, job_id, uploader);
+    let mut accounts = vec![
+        AccountMeta::new(*uploader, true),
+        AccountMeta::new(buf, false),
+    ];
+    if include_verify_state {
+        let (st, _) = verify_state_pda(program_id, job_id, uploader);
+        accounts.push(AccountMeta::new(st, false));
+    }
+    let mut data = Vec::with_capacity(9);
+    data.push(ix::CLOSE_PROOF_BUFFER);
+    data.extend_from_slice(&job_id.to_le_bytes());
+    Instruction {
+        program_id: *program_id,
+        accounts,
+        data,
+    }
+}
+
+pub fn ix_challenge_erasure(
+    program_id: &Address,
+    challenger: &Address,
+    job_id: u64,
+    target_operator: &Address,
+    realm: u64,
+    target_episode: u64,
+) -> Instruction {
+    let (cfg, _) = config_pda(program_id);
+    let (job, _) = job_pda(program_id, job_id);
+    let mut data = Vec::with_capacity(57);
+    data.push(ix::CHALLENGE_ERASURE);
+    data.extend_from_slice(&job_id.to_le_bytes());
+    data.extend_from_slice(target_operator.as_ref());
+    data.extend_from_slice(&realm.to_le_bytes());
+    data.extend_from_slice(&target_episode.to_le_bytes());
+    Instruction {
+        program_id: *program_id,
+        accounts: vec![
+            AccountMeta::new_readonly(*challenger, true),
+            AccountMeta::new_readonly(cfg, false),
+            AccountMeta::new(job, false),
+        ],
+        data,
+    }
+}
+
+pub fn ix_submit_erasure_receipt(
+    program_id: &Address,
+    responder: &Address,
+    job_id: u64,
+    receipt_bytes: &[u8],
+) -> Instruction {
+    let (job, _) = job_pda(program_id, job_id);
+    let mut data = Vec::with_capacity(9 + receipt_bytes.len());
+    data.push(ix::SUBMIT_ERASURE_RECEIPT);
+    data.extend_from_slice(&job_id.to_le_bytes());
+    data.extend_from_slice(receipt_bytes);
+    Instruction {
+        program_id: *program_id,
+        accounts: vec![
+            AccountMeta::new_readonly(*responder, true),
+            AccountMeta::new(job, false),
+        ],
+        data,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn ix_slash_erasure_timeout(
+    program_id: &Address,
+    challenger: &Address,
+    job_id: u64,
+    offender: &Address,
+    challenger_dregg_ata: &Address,
+    treasury_dregg_ata: &Address,
+    dregg_mint: &Address,
+) -> Instruction {
+    let (cfg, _) = config_pda(program_id);
+    let (reg, _) = registry_pda(program_id);
+    let (job, _) = job_pda(program_id, job_id);
+    let (bond, _) = operator_bond_pda(program_id, offender);
+    let (vault, _) = operator_vault_pda(program_id, offender);
+    let mut data = Vec::with_capacity(9);
+    data.push(ix::SLASH_ERASURE_TIMEOUT);
+    data.extend_from_slice(&job_id.to_le_bytes());
+    Instruction {
+        program_id: *program_id,
+        accounts: vec![
+            AccountMeta::new_readonly(*challenger, true),
+            AccountMeta::new(cfg, false),
+            AccountMeta::new(reg, false),
+            AccountMeta::new(job, false),
+            AccountMeta::new(bond, false),
+            AccountMeta::new(vault, false),
+            AccountMeta::new(*challenger_dregg_ata, false),
+            AccountMeta::new(*treasury_dregg_ata, false),
+            AccountMeta::new_readonly(*dregg_mint, false),
+            AccountMeta::new_readonly(token_2022_program_address(), false),
+        ],
+        data,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn ix_dispute_winning_tile(
+    program_id: &Address,
+    submitter: &Address,
+    model_id: u64,
+    job_id: u64,
+    offender: &Address,
+    slash_accounts: Option<(&Address, &Address, &Address)>,
+) -> Instruction {
+    let (cfg, _) = config_pda(program_id);
+    let (reg, _) = registry_pda(program_id);
+    let (model, _) = model_pda(program_id, model_id);
+    let (job, _) = job_pda(program_id, job_id);
+    let (buf, _) = proof_buffer_pda(program_id, job_id, submitter);
+    let mut accounts = vec![
+        AccountMeta::new_readonly(*submitter, true),
+        AccountMeta::new(cfg, false),
+        AccountMeta::new(reg, false),
+        AccountMeta::new_readonly(model, false),
+        AccountMeta::new(job, false),
+        AccountMeta::new_readonly(buf, false),
+    ];
+    if let Some((challenger_dregg_ata, treasury_dregg_ata, dregg_mint)) = slash_accounts {
+        let (bond, _) = operator_bond_pda(program_id, offender);
+        let (vault, _) = operator_vault_pda(program_id, offender);
+        accounts.push(AccountMeta::new(bond, false));
+        accounts.push(AccountMeta::new(vault, false));
+        accounts.push(AccountMeta::new(*challenger_dregg_ata, false));
+        accounts.push(AccountMeta::new(*treasury_dregg_ata, false));
+        accounts.push(AccountMeta::new_readonly(*dregg_mint, false));
+        accounts.push(AccountMeta::new_readonly(
+            token_2022_program_address(),
+            false,
+        ));
+    }
+    let mut data = Vec::with_capacity(41);
+    data.push(ix::DISPUTE_WINNING_TILE);
+    data.extend_from_slice(&job_id.to_le_bytes());
+    data.extend_from_slice(offender.as_ref());
+    Instruction {
+        program_id: *program_id,
+        accounts,
+        data,
+    }
+}
