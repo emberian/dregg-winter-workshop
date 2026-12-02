@@ -39,7 +39,7 @@ use crate::dcbor::{self, Cbor};
 use crate::entropy::OsEntropy;
 use crate::field::{self, Ext5, P61};
 use crate::ggm::Seed;
-use crate::revocable_custody::{fingerprint, fingerprint_ext, proof_transcript};
+
 use crate::silent_pcg::{
     challenge, commit, commit_party, fp_bytes, mac_check_term, AuthShare, CustodianPcg, PublicParams,
 };
@@ -446,16 +446,22 @@ impl Mesh {
     }
 
     fn pair_seed_round(&mut self, own: &Seed) -> io::Result<Seed> {
-        let (n, p) = (self.next(), self.prev());
-        let mut to_next = self.peers.remove(&n).ok_or_else(|| invalid("successor"))?;
-        let got = std::thread::scope(|sc| -> io::Result<Vec<u8>> {
-            let h = sc.spawn(|| to_next.1.send(own));
-            let got = self.peers.get_mut(&p).ok_or_else(|| invalid("predecessor"))?.0.recv();
-            h.join().map_err(|_| invalid("writer panicked"))??;
-            got
-        });
-        self.peers.insert(n, to_next);
-        got?.as_slice().try_into().map_err(|_| invalid("seed length"))
+        // All roles agree on the commitments before any pair seed leaves its contributor.
+        // Only the successor receives the opening, preserving the third role's missing seed.
+        let domain = b"hfhss/private-pair-seed/v1";
+        let commitment = |id, seed: &Seed| commit_party(domain, id, &[0; 32], seed);
+        let commitments = self.exchange(&commitment(self.id, own))?;
+        let digest = commit(&commitments.concat());
+        if commitments.iter().any(|c| c.len() != 32)
+            || self.exchange(&digest)?.iter().any(|echo| echo.as_slice() != digest) {
+            return Err(invalid("pair seed commitments disagree"));
+        }
+        let (_, opening) = self.exchange_directed(own, &[])?;
+        let seed: Seed = opening.as_slice().try_into().map_err(|_| invalid("seed length"))?;
+        if commitments[self.prev()].as_slice() != commitment(self.prev(), &seed) {
+            return Err(invalid("pair seed opening mismatch"));
+        }
+        Ok(seed)
     }
 }
 
@@ -727,14 +733,31 @@ impl EpisodeUpdateReceipt {
     }
 }
 
+/// `phi_chi(v) = sum_k chi_k v_k in B61Ext5` (fresh `chi_k` from the challenge stream).
+fn fingerprint(chi: &mut TurboShake256, v: &[u64]) -> Ext5 {
+    let mut acc = Ext5::ZERO;
+    for &x in v {
+        acc = acc.add(Ext5::sample(chi).scale(x));
+    }
+    acc
+}
+
+fn fingerprint_ext(chi: &mut TurboShake256, v: &[Ext5]) -> Ext5 {
+    let mut acc = Ext5::ZERO;
+    for x in v {
+        acc = acc.add(Ext5::sample(chi).mul(*x));
+    }
+    acc
+}
+
 /// Transcript binding tag for custodian `id` over EVERY field of [`ErasureReceipt`].
-pub fn erasure_transcript_tag(id: usize, realm: u64, target: u64, commits: &[[u8; 32]; 3], pi: &[[Ext5; 4]; 3]) -> [u8; 32] {
+pub fn erasure_transcript_tag(id: usize, realm: u64, target: u64, prev_commits: &[[u8; 32]; 3], commits: &[[u8; 32]; 3], pi: &[[Ext5; 4]; 3]) -> [u8; 32] {
     let mut h = TurboShake256::new(ds::COMMIT);
-    h.absorb(b"hfhss/plastic-memory/erasure-tag/v2")
+    h.absorb(b"hfhss/plastic-memory/erasure-tag/v3")
         .absorb_u64(id as u64)
         .absorb_u64(realm)
         .absorb_u64(target);
-    for c in commits {
+    for c in prev_commits.iter().chain(commits) {
         h.absorb(c);
     }
     for row in pi {
@@ -792,17 +815,9 @@ fn encode_erasure_core(
 /// Custodian-attested erasure receipt (`1,072 B` binary = `688 B` algebraic core +
 /// `prev_commits` state chain + 3 custodian Ed25519 pubkeys + 3 strict Ed25519 signatures).
 ///
-/// # Threat Model (No Magical Thinking)
-///
-/// No cryptographic proof can stop a single malicious custodian from copying its own RAM share to
-/// disk before zeroizing. Under 3-of-3 additive secret sharing, an attested `ErasureReceipt`
-/// proves two concrete guarantees:
-/// 1. **Live-state unlearning consistency:** No lazy custodian can leave `target` inside the live
-///    shared weights without breaking the live-state `B61Ext5` SPDZ MAC check (`sum(pi[*][3]) = 0`).
-/// 2. **Information-theoretic unrecoverability under >= 1 honest custodian:** If at least one of
-///    the three custodians honestly deletes its share of `target` and refreshes with fresh pairwise
-///    zero-shares `rho`, then `target` is information-theoretically unrecoverable even if the other
-///    two custodians snapshotted their RAM before erasure.
+/// The receipt attests to the live-state transition under an honest majority (at most one
+/// corrupt custodian). Replicated pair seeds give two colluding pre-erasure snapshots every
+/// episode mask and MAC key component. Physical deletion relies on the honest operators.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ErasureReceipt {
     pub realm: u64,
@@ -860,7 +875,7 @@ impl ErasureReceipt {
             return Err(ErasureReject::TranscriptBinding);
         }
         for i in 0..3 {
-            if self.transcript_tags[i] != erasure_transcript_tag(i, self.realm, self.target, &self.commits, &self.pi) {
+            if self.transcript_tags[i] != erasure_transcript_tag(i, self.realm, self.target, &self.prev_commits, &self.commits, &self.pi) {
                 return Err(ErasureReject::TranscriptBinding);
             }
         }
@@ -961,8 +976,23 @@ impl ErasureReceipt {
         if b.len() != ERASURE_RECEIPT_BYTES {
             return Err(field::DecodeError::InvalidLength);
         }
-        let core = crate::revocable_custody::RevocationProof::try_from_bytes(&b[..ERASURE_RECEIPT_CORE_BYTES])?;
-        let mut off = ERASURE_RECEIPT_CORE_BYTES;
+        let realm = u64::from_le_bytes(b[0..8].try_into()?);
+        let target = u64::from_le_bytes(b[8..16].try_into()?);
+        let mut commits = [[0u8; 32]; 3];
+        let mut pi = [[Ext5::ZERO; 4]; 3];
+        let mut transcript_tags = [[0u8; 32]; 3];
+        let mut off = 16;
+        for i in 0..3 {
+            commits[i] = b[off..off + 32].try_into()?;
+            off += 32;
+            for k in 0..4 {
+                let raw = &b[off..off + 40];
+                pi[i][k] = Ext5::from_bytes(raw)?;
+                off += 40;
+            }
+            transcript_tags[i] = b[off..off + 32].try_into()?;
+            off += 32;
+        }
         let mut prev_commits = [[0u8; 32]; 3];
         for c in &mut prev_commits {
             *c = b[off..off + 32].try_into()?;
@@ -980,8 +1010,7 @@ impl ErasureReceipt {
         }
         debug_assert_eq!(off, ERASURE_RECEIPT_BYTES);
         Ok(Self {
-            realm: core.realm, target: core.target, commits: core.commits, pi: core.pi,
-            transcript_tags: core.transcript_tags, prev_commits, custodian_pks, signatures,
+            realm, target, commits, pi, transcript_tags, prev_commits, custodian_pks, signatures,
         })
     }
 
@@ -1913,8 +1942,11 @@ impl PlasticCustodian {
 
             let c_i = rm.state_head();
             let commits = self.mesh.state_heads(&mut self.rng, b"pm/revoke-c", &c_i)?;
-            let mut ptr = proof_transcript(realm, target, &commits);
-            ptr.extend_from_slice(b"hfhss/plastic-memory/erasure/v2");
+            let mut ptr = W::default().u64(realm).u64(target).0;
+            ptr.extend_from_slice(b"hfhss/plastic-memory/erasure/v3");
+            for head in prev_commits.iter().chain(&commits) {
+                ptr.extend_from_slice(head);
+            }
             let mut chi = challenge(&ptr);
             let pi_val = fingerprint(&mut chi, &val_delta);
             let pi_mac = fingerprint_ext(&mut chi, &mac_delta);
@@ -1965,7 +1997,7 @@ impl PlasticCustodian {
                 && pi[0][0].add(pi[1][0]).add(pi[2][0]) == Ext5::ZERO
                 && pi[0][1].add(pi[1][1]).add(pi[2][1]) == Ext5::ZERO;
             let all_tags: [[u8; 32]; 3] =
-                std::array::from_fn(|j| erasure_transcript_tag(j, realm, target, &commits, &pi));
+                std::array::from_fn(|j| erasure_transcript_tag(j, realm, target, &prev_commits, &commits, &pi));
             let tag_i = all_tags[self.mesh.id];
             let core_bytes = encode_erasure_core(realm, target, &commits, &pi, &all_tags);
             let attest_digest = erasure_attestation_digest(realm, target, &prev_commits, &commits, &core_bytes);
