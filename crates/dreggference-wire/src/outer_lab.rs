@@ -144,7 +144,7 @@ fn eval_schedule(
 
     for (idx, &(arity, commit_t, commit_h, digit_bits)) in spec.iter().enumerate() {
         let is_last = idx + 1 == spec.len();
-        if arity < 2 || (is_last && (commit_t || commit_h)) {
+        if !(2..=16).contains(&arity) || (is_last && (commit_t || commit_h)) {
             return None;
         }
         let bw = n.div_ceil(arity);
@@ -155,6 +155,7 @@ fn eval_schedule(
         }
         let num_h = arity * (arity + 1) / 2 - 1;
         let (digits, coeff_sq_1) = if commit_t || commit_h {
+            if !(2..=32).contains(&digit_bits) { return None; }
             exact_decomp_params(digit_bits)
         } else {
             (0, 0)
@@ -388,8 +389,8 @@ impl OuterLabPlan {
             let arity = take_u32(cur)? as usize;
             let bw = take_u32(cur)? as usize;
             let rank_a = take_u32(cur)? as usize;
-            let commit_t = take_u8(cur)? != 0;
-            let commit_h = take_u8(cur)? != 0;
+            let commit_t = take_bool(cur)?;
+            let commit_h = take_bool(cur)?;
             let rank_o = take_u32(cur)? as usize;
             let digit_bits = take_u32(cur)?;
             let digits = take_u32(cur)? as usize;
@@ -638,33 +639,32 @@ fn jl_combine_quad_range(
     betas: &[[Fp; JL_ROWS]; JL_COPIES],
     out_ws: &mut [[Fp; JL_COPIES]; JL_BLOCK_COEFFS],
 ) {
-    let sgn = |code: usize, v: Fp| match code {
-        0 => v,
-        1 => -v,
-        _ => Fp::ZERO,
-    };
-    let mut lo = [[Fp::ZERO; JL_COPIES]; 16];
-    let mut hi = [[Fp::ZERO; JL_COPIES]; 16];
-    for q in q_start..q_end {
-        for b1 in 0..4 {
-            for b0 in 0..4 {
-                let idx = b0 | (b1 << 2);
-                for c in 0..JL_COPIES {
-                    lo[idx][c] = sgn(b0, betas[c][4 * q]) + sgn(b1, betas[c][4 * q + 1]);
-                    hi[idx][c] = sgn(b0, betas[c][4 * q + 2]) + sgn(b1, betas[c][4 * q + 3]);
-                }
+    // Each byte selects one signed contribution from each of four rows.
+    // Both table entries are canonical, so dst + lo + hi < 3P fits u64.
+    let pair_table = |row: usize| {
+        let mut table = [[Fp::ZERO; JL_COPIES]; 16];
+        for (c, beta) in betas.iter().enumerate() {
+            let a = [beta[row], -beta[row], Fp::ZERO, Fp::ZERO];
+            let b = [beta[row + 1], -beta[row + 1], Fp::ZERO, Fp::ZERO];
+            for (nibble, entry) in table.iter_mut().enumerate() {
+                entry[c] = a[nibble & 3] + b[nibble >> 2];
             }
         }
+        table
+    };
+    for q in q_start..q_end {
+        let lo = pair_table(4 * q);
+        let hi = pair_table(4 * q + 2);
         let mut st = jl_quad_state(seed, blk, q);
         keccak_p12(&mut st);
-        for k in 0..n_coeffs {
-            let byte = ((st[k / 8] >> (8 * (k % 8))) & 0xff) as usize;
-            let l = &lo[byte & 0x0f];
-            let h = &hi[byte >> 4];
-            let dst = &mut out_ws[k];
-            dst[0] += l[0] + h[0];
-            dst[1] += l[1] + h[1];
-            dst[2] += l[2] + h[2];
+        for (rows, &word) in out_ws[..n_coeffs].chunks_mut(8).zip(&st) {
+            for (dst, byte) in rows.iter_mut().zip(word.to_le_bytes()) {
+                let l = &lo[(byte & 15) as usize];
+                let h = &hi[(byte >> 4) as usize];
+                for c in 0..JL_COPIES {
+                    dst[c] = Fp::new(dst[c].value().wrapping_add(l[c].value()).wrapping_add(h[c].value()));
+                }
+            }
         }
     }
 }
@@ -1045,9 +1045,8 @@ impl OuterLabVerifyState {
         let mut dual_tmp = Box::new(Ring71Coeff::ZERO);
         let mut acc = Box::new([0u128; DEG71]);
 
-        // Process up to `budget * 16` quads per step (`budget = 1` => 16 quads, `~400k CU` in SBF;
-        // `budget = 4` => 64 quads = 1 full block for fast host execution).
-        let mut quads_left = budget * 16;
+        // A budget of two processes one complete 64-quad JL block.
+        let mut quads_left = budget.saturating_mul(32);
         while quads_left > 0 && st.next_blk < total_blks {
             let blk = st.next_blk;
             let c_start = blk * JL_BLOCK_COEFFS;
@@ -1432,7 +1431,15 @@ impl OuterLabVerifyState {
         let mut tmp_ntt = Box::new(Ring71Ntt::ZERO);
         let mut tmp_coeff = Box::new(Ring71Coeff::ZERO);
 
-        let run_cols = (budget / 2).max(1).min(bw - st.next_col);
+        // The last column also runs the inverse CRTs. Leave it its own step.
+        let remaining = bw
+            .checked_sub(st.next_col)
+            .ok_or(OuterLabError::CorruptState)?;
+        let run_cols = if remaining <= 1 {
+            remaining
+        } else {
+            budget.min(remaining - 1)
+        };
         for _ in 0..run_cols {
             let j = st.next_col;
             // Fold `lf[j] = lane[j] + sum_{b>=1} cs[b] * lane[b*bw + j]` with zero-NTT sparse products!
@@ -1606,6 +1613,9 @@ impl OuterLabVerifyState {
             7 => VerifyPhase::Verified,
             _ => return Err(OuterLabError::CorruptState),
         };
+        if !cur.is_empty() {
+            return Err(OuterLabError::CorruptState);
+        }
         Ok(Box::new(Self {
             round,
             transcript,
@@ -1822,6 +1832,9 @@ fn read_final_cols(cur: &mut &[u8]) -> Result<Box<FinalColsState>, OuterLabError
     let mut lane_acc = Box::new(Ring71Acc::ZERO);
     read_acc_into(cur, &mut lane_acc).ok_or(OuterLabError::CorruptState)?;
     let n_acc = take_u32(cur).ok_or(OuterLabError::CorruptState)? as usize;
+    if n_acc > cur.len() / (NTT71_LEN * 8) {
+        return Err(OuterLabError::CorruptState);
+    }
     let mut a_acc = vec![Ring71Acc::ZERO; n_acc];
     for slot in &mut a_acc {
         read_acc_into(cur, slot).ok_or(OuterLabError::CorruptState)?;
@@ -1958,6 +1971,14 @@ fn take_u8(cur: &mut &[u8]) -> Option<u8> {
     Some(take_slice(cur, 1)?[0])
 }
 
+fn take_bool(cur: &mut &[u8]) -> Option<bool> {
+    match take_u8(cur)? {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
 fn take_u16(cur: &mut &[u8]) -> Option<u16> {
     Some(u16::from_le_bytes(take_slice(cur, 2)?.try_into().ok()?))
 }
@@ -1982,9 +2003,11 @@ fn take_fp(cur: &mut &[u8]) -> Option<Fp> {
 #[inline(never)]
 fn write_ring_vec(out: &mut Vec<u8>, v: &[Ring71Coeff]) {
     out.extend_from_slice(&(v.len() as u32).to_le_bytes());
-    for e in v {
-        for &c in &e.0 {
-            out.extend_from_slice(&c.to_bytes());
+    let start = out.len();
+    out.resize(start + v.len() * DEG71 * 8, 0);
+    for (ring_bytes, ring) in out[start..].chunks_exact_mut(DEG71 * 8).zip(v) {
+        for (bytes, coeff) in ring_bytes.chunks_exact_mut(8).zip(&ring.0) {
+            bytes.copy_from_slice(&coeff.to_bytes());
         }
     }
 }
@@ -1992,13 +2015,14 @@ fn write_ring_vec(out: &mut Vec<u8>, v: &[Ring71Coeff]) {
 #[inline(never)]
 fn read_ring_vec(cur: &mut &[u8]) -> Option<Vec<Ring71Coeff>> {
     let n = take_u32(cur)? as usize;
+    let bytes = take_slice(cur, n.checked_mul(DEG71 * 8)?)?;
     let mut out = Vec::with_capacity(n);
-    for _ in 0..n {
-        let mut coeffs = [Fp::ZERO; DEG71];
-        for slot in &mut coeffs {
-            *slot = take_fp(cur)?;
+    for ring_bytes in bytes.chunks_exact(DEG71 * 8) {
+        let mut ring = Ring71Coeff::ZERO;
+        for (dst, bytes) in ring.0.iter_mut().zip(ring_bytes.chunks_exact(8)) {
+            *dst = Fp::from_bytes(bytes.try_into().ok()?)?;
         }
-        out.push(Ring71Coeff(coeffs));
+        out.push(ring);
     }
     Some(out)
 }
@@ -2014,6 +2038,9 @@ fn write_xof_vec(out: &mut Vec<u8>, v: &[XofRng]) {
 #[inline(never)]
 fn read_xof_vec(cur: &mut &[u8]) -> Option<Vec<XofRng>> {
     let n = take_u32(cur)? as usize;
+    if n > cur.len() / (XofRng::SERIALIZED_LEN) {
+        return None;
+    }
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
         let b: &[u8; XofRng::SERIALIZED_LEN] =

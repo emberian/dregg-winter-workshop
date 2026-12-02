@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+use dreggference_wire::{
+    codec::{unpack_l2_witness, unpack_wide},
+    fp::{reduce122, reduce128, Fp, P},
+    outer_lab::{OuterLabPlan, OuterLabStatement, OuterLabVerifyState},
+    pouw::{
+        check_block_inadmissible_fast, decode_ptq1_block_mod_p, ptq1_inadmissible_minor,
+        tile_arith_fits, Prime, PRIMES18, PTQ1_BLOCK_BYTES, TILE,
+    },
+    protocol::compute_settlement_split,
+    ring71::{Ring71Coeff, DEG71, RING71_WIRE_BYTES},
+};
+
+#[test]
+fn reductions_match_integer_remainder_at_word_and_modulus_boundaries() {
+    let p = u128::from(P);
+    for x in [
+        0,
+        1,
+        p - 1,
+        p,
+        p + 1,
+        p * p - 1,
+        p * p,
+        1u128 << 64,
+        (1u128 << 122) - 1,
+        1u128 << 122,
+        u128::MAX,
+    ] {
+        assert_eq!(u128::from(reduce128(x)), x % p);
+        if x < (1u128 << 122) {
+            assert_eq!(u128::from(reduce122(x)), x % p);
+        }
+    }
+}
+
+#[test]
+fn ring_encoding_rejects_noncanonical_limbs_and_padding() {
+    let r = Ring71Coeff(core::array::from_fn(|i| Fp::new(P - i as u64 - 1)));
+    let mut bytes = r.to_wire_bytes();
+    assert_eq!(Ring71Coeff::from_wire_bytes(&bytes), Some(r));
+    bytes[RING71_WIRE_BYTES - 1] |= 0x80;
+    assert!(Ring71Coeff::from_wire_bytes(&bytes).is_none());
+    let mut bytes = [0; RING71_WIRE_BYTES];
+    bytes[..8].copy_from_slice(&P.to_le_bytes());
+    assert!(Ring71Coeff::from_wire_bytes(&bytes).is_none());
+    let c = Ring71Coeff::from_signed(&core::array::from_fn::<_, DEG71, _>(|i| i as i64 % 5 - 2));
+    assert_eq!(r.mul(&c), r.mul_short_chal(&c));
+}
+
+#[test]
+fn compressed_ptq1_minors_match_expanded_matrix_for_all_selectors() {
+    let mut seed = 71u32;
+    let mut byte = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 24) as u8
+    };
+    let blocks: Vec<_> = (0..TILE * PTQ1_BLOCK_BYTES).map(|_| byte()).collect();
+    let mut scales: Vec<_> = (0..TILE).map(|_| byte() as i8).collect();
+    scales[0] = -128;
+    for &p in &PRIMES18 {
+        let f = Prime::new(p);
+        for scales in [&scales[..], &[0; TILE][..]] {
+            let expanded = decode_ptq1_block_mod_p(&blocks, scales, &f);
+            for selector in 0..12 {
+                assert_eq!(
+                    ptq1_inadmissible_minor(&blocks, scales, &f, selector),
+                    check_block_inadmissible_fast(&expanded, TILE, &f, selector)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn tile_bound_matches_native_accumulator_width() {
+    let max_r = (u32::MAX - 250) / (250 * 250);
+    assert!(tile_arith_fits(251, max_r as usize));
+    assert!(!tile_arith_fits(251, max_r as usize + 1));
+    assert!(!tile_arith_fits(0, TILE));
+}
+
+#[test]
+fn codecs_reject_counts_exceeding_the_payload() {
+    assert!(unpack_wide(&[64], usize::MAX).is_none());
+    assert!(unpack_l2_witness(&[4], usize::MAX).is_none());
+}
+
+#[test]
+fn plan_and_checkpoint_require_canonical_encodings() {
+    let fixture = include_bytes!("../../../tests/fixtures/ring71_outer_lab_r1.bin");
+    let (stmt, _) = OuterLabStatement::parse_prefix(fixture).unwrap();
+    let mut bytes = Vec::new();
+    stmt.plan.write_to(&mut bytes);
+    let first_round = 4 + 16 + 1;
+    bytes[first_round + 16] = 2;
+    assert!(OuterLabPlan::read_from(&mut &bytes[..]).is_none());
+    let mut state = OuterLabVerifyState::init(fixture).unwrap().to_bytes();
+    state.push(0);
+    assert!(OuterLabVerifyState::from_bytes(&state).is_err());
+}
+
+#[test]
+fn settlement_conserves_each_atomic_unit_including_odd_remainders() {
+    for total in [0, 1, 2, 3, 7, 99, 101, u64::MAX] {
+        for royalty in [0, 1, 2_500] {
+            for native_token in [false, true] {
+                let s =
+                    compute_settlement_split(total, native_token, 1_500, 1_500, royalty).unwrap();
+                assert_eq!(
+                    s.creator_royalty
+                        + s.treasury_payout
+                        + s.gpu_payout
+                        + s.custodian_payouts.iter().sum::<u64>(),
+                    total
+                );
+            }
+        }
+    }
+}
