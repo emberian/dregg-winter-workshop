@@ -858,3 +858,135 @@ fn reassociated_honest_miner_equals_honest_bit_for_bit() {
         }
     }
 }
+
+/// Real multi-process restart test: every encryption key struct (`Pt6SecretKey`, `Pt6CustodianKeys`,
+/// `CompactMlweKey`, `Mlwe5Key`, `FlexBaseKey`, `c127_ctct_lora::SecretKey`, `ring_fhe::SecretKey`,
+/// `TmClientKey`) persists its on-disk `RowLedger` across an actual OS process restart, so restarting
+/// never resets `SAMPLE_CAP`.
+#[test]
+fn all_key_structs_persist_sample_cap_across_process_restart() {
+    use dark_pouw::bonsai_ternary_pouw::{IntWeight, Mlwe5Key, Dec5Plan, SAMPLE_CAP5};
+    use dark_pouw::c127_ctct_lora::{C127Ring, Chain, SecretKey as C127Sk, C127_SAMPLE_CAP};
+    use dark_pouw::private_finetune::{plan_base_round, FlexBaseKey, SecurityProfile};
+    use dark_pouw::ring_fhe::{keygen_filtered, RingCtx, SeededActCt, RLWE_SAMPLE_CAP};
+    use dark_pouw::subring_ct_pt::{
+        keygen_pt6, keygen_pt6_3custodian, keygen_pt6_share, PT6_JOINT_KEY_ROW_CAP, PT6_SINGLE_KEY_ROW_CAP,
+    };
+    use hfhss_benches::row_ledger::set_state_dir;
+    use hfhss_benches::{TmHssHeadState, TmRng, GDN_DIM, TM_SECRET_ROW_CAP};
+
+    const TEST: &str = "all_key_structs_persist_sample_cap_across_process_restart";
+    const PHASE: &str = "HFHSS_ALL_KEYS_LEDGER_PHASE";
+    const DIR_ENV: &str = "HFHSS_ALL_KEYS_LEDGER_DIR";
+
+    if let Ok(phase) = std::env::var(PHASE) {
+        let dir = std::path::PathBuf::from(std::env::var(DIR_ENV).expect("ledger dir env"));
+        set_state_dir(&dir).expect("set_state_dir");
+        let fixed = SeedSource::FixedForBenchmark(b"restart-persistence-all-keys-v1");
+
+        // 1 & 2. Pt6SecretKey (single + share) & Pt6CustodianKeys
+        let pt6_ctx = SubringPt6Ctx::new();
+        let pt6_single = keygen_pt6(&pt6_ctx, &fixed);
+        let pt6_share = keygen_pt6_share(&pt6_ctx, 1, &[0x33u8; 32]);
+        let pt6_joint = keygen_pt6_3custodian(&pt6_ctx, &fixed);
+        assert!(pt6_single.is_durable() && pt6_share.is_durable() && pt6_joint.is_durable());
+
+        // 3. CompactMlweKey
+        let cmlwe = CompactMlweKey::keygen_3custodian(4, &fixed);
+        assert!(cmlwe.is_durable());
+
+        // 4. Mlwe5Key
+        let mlwe5 = Mlwe5Key::keygen_3custodian(4, &fixed);
+        assert!(mlwe5.is_durable());
+
+        // 5. FlexBaseKey
+        let fparams = SecurityProfile::Everyday80.base_params(1);
+        let flex = FlexBaseKey::keygen_3custodian(4, fparams, &fixed);
+        assert!(flex.is_durable());
+
+        // 6. c127_ctct_lora::SecretKey
+        let ring = C127Ring::with_chain(64, &Chain::rns30(64, 2, 1));
+        let c127 = C127Sk::keygen_with_tag(&ring, 7, &fixed);
+        assert!(c127.is_durable());
+
+        // 7. ring_fhe::SecretKey
+        let rctx = RingCtx::new();
+        let rfhe = keygen_filtered(&rctx, &fixed);
+        assert!(rfhe.is_durable());
+
+        // 8. TmClientKey (benches)
+        let s0 = vec![0i64; GDN_DIM * GDN_DIM];
+        let (tm_key, _) = TmHssHeadState::enroll(&s0, &mut TmRng::from_secret_seed([0x7au8; 32]));
+        assert!(tm_key.is_durable());
+
+        let msg_i8 = vec![1i8; 8];
+        let msg_sh = vec![[1i64, 0, 0]; 8];
+        let msg_sh128 = vec![[1i128, 0, 0]; 8];
+        let w = IntWeight::from_ternary("t", &[1i8; 4 * 128], &[1.0f32; 4], 4, 128, 1);
+        let plan5 = Dec5Plan::for_weight(&w, 8);
+        let mut w4 = IntWeight::from_ternary("t4", &[1i8; 4 * 128], &[1.0f32; 4], 4, 128, 1);
+        w4.k = 4;
+        w4.n = 4;
+        w4.w = vec![1i8; 16];
+        w4.col_l1_max = 4;
+        w4.col_l2sq_max = 4;
+        let plan_flex = plan_base_round(&fparams, &w4, 8).unwrap();
+
+        match phase.as_str() {
+            "first" => {
+                SeededPt6ActCt::encrypt(&pt6_ctx, &pt6_single, &msg_i8, 2, 4, &OS).unwrap();
+                SeededPt6ActCt::encrypt(&pt6_ctx, &pt6_share, &msg_i8, 2, 4, &OS).unwrap();
+                SeededPt6ActCt::encrypt_3custodian_shares(&pt6_ctx, &pt6_joint, &msg_sh, 2, 4, &OS).unwrap();
+                cmlwe.encrypt_3custodian_shares(&msg_sh, 2, &OS).unwrap();
+                mlwe5.encrypt_3custodian_shares(&msg_sh128, 2, &plan5.jr, &OS).unwrap();
+                flex.encrypt_3custodian(&msg_i8, 2, &plan_flex, &OS).unwrap();
+                c127.charge_samples(C127_SAMPLE_CAP).unwrap();
+                SeededActCt::try_encrypt(&rctx, &rfhe, &[1i64; 8], 2, 4, 1 << 20, &OS).unwrap();
+                let mut trng = TmRng::from_os_entropy();
+                tm_key.encrypt(&[1i64; GDN_DIM], &mut trng).unwrap();
+                assert_eq!(pt6_single.rows_used(), 8);
+                assert_eq!(pt6_share.rows_used(), 8);
+                assert_eq!(pt6_joint.rows_used(), 8);
+                assert_eq!(cmlwe.rows_used(), 2);
+                assert_eq!(mlwe5.rows_used(), 2);
+                assert_eq!(flex.rows_used(), 2);
+                assert_eq!(c127.samples_used(), C127_SAMPLE_CAP);
+                assert_eq!(rfhe.rows_used(), 8);
+                assert_eq!(tm_key.rows_used(), GDN_DIM as u64);
+                assert!(PT6_SINGLE_KEY_ROW_CAP > 8 && PT6_JOINT_KEY_ROW_CAP > 8);
+                assert!(SAMPLE_CAP > 2 && SAMPLE_CAP5 > 2 && RLWE_SAMPLE_CAP > 8 && TM_SECRET_ROW_CAP > GDN_DIM as u64);
+            }
+            "second" => {
+                // After OS process restart, EVERY key struct reads back its exact persisted count (never reset to 0)!
+                assert_eq!(pt6_single.rows_used(), 8, "Pt6SecretKey reset across restart");
+                assert_eq!(pt6_share.rows_used(), 8, "Pt6SecretKey share reset across restart");
+                assert_eq!(pt6_joint.rows_used(), 8, "Pt6CustodianKeys reset across restart");
+                assert_eq!(cmlwe.rows_used(), 2, "CompactMlweKey reset across restart");
+                assert_eq!(mlwe5.rows_used(), 2, "Mlwe5Key reset across restart");
+                assert_eq!(flex.rows_used(), 2, "FlexBaseKey reset across restart");
+                assert_eq!(c127.samples_used(), C127_SAMPLE_CAP, "c127 SecretKey reset across restart");
+                assert!(c127.charge_samples(1).is_err(), "exhausted c127 SecretKey must refuse after restart");
+                assert_eq!(rfhe.rows_used(), 8, "ring_fhe SecretKey reset across restart");
+                assert_eq!(tm_key.rows_used(), GDN_DIM as u64, "TmClientKey reset across restart");
+            }
+            _ => panic!("unknown phase"),
+        }
+        return;
+    }
+
+    let suffix = u64::from_le_bytes(dark_pouw::xof::from_os_rng()[..8].try_into().unwrap());
+    let dir = std::env::temp_dir().join(format!("all-keys-ledger-{suffix:x}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let run = |phase: &str| {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST])
+            .env(DIR_ENV, &dir)
+            .env(PHASE, phase)
+            .status()
+            .unwrap()
+            .success()
+    };
+    let ok = run("first") && run("second");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(ok, "all key structs must persist RowLedger sample counts across OS process restarts");
+}

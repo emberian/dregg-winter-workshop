@@ -1,11 +1,5 @@
 //! Cached secret adapter products. Each role keeps its own preprocessing, keys and call counter.
-use crate as protocol_api;
-#[allow(dead_code, unused_imports)]
-#[path = "bin/bonsai27b_full_layer0_3proc/mpc.rs"]
-mod mpc;
-#[allow(dead_code)]
-#[path = "bin/bonsai27b_full_layer0_3proc/net.rs"]
-mod net;
+use dark_3pc_core::{mpc, net};
 
 use super::{ds, BatchCounter, SeedSource, Ts};
 use mpc::ring::{Arith, AuthRing, ZmExt2};

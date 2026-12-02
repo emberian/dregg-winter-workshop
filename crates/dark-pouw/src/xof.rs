@@ -72,11 +72,7 @@ pub fn key_row_budget(label: &str, derivation: &[Digest], benchmark: bool) -> st
     let id = h.digest();
     if let Some(dir) = state_dir() { return RowLedger::shared_at(dir, label, &id); }
     if benchmark { return RowLedger::ephemeral_for_test(label, &id); }
-    let dir = std::env::var_os("XDG_STATE_HOME").map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/state")))
-        .expect("configure the sample ledger state directory").join("hfhss/rows");
-    std::fs::create_dir_all(&dir).expect("create sample ledger directory");
-    RowLedger::shared_at(&dir, label, &id)
+    RowLedger::shared_default_durable(label, &id)
 }
 
 impl SeedSource<'_> {

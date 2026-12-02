@@ -1827,10 +1827,9 @@ fn tm_secret_id(slots: &[[Q27P61; GDN_NY]; C127_DEG]) -> [u8; 32] {
 }
 
 /// Row counter of one client secret, shared by every [`TmClientKey`] holding it: keyed by a SHA3-256 digest of
-/// the secret, so a key re-derived from the same seed charges the same count, in this process and, with a
-/// [`row_ledger::set_state_dir`] directory, across restarts.
+/// the secret and persisted on disk in [`row_ledger::state_dir`] or `$XDG_STATE_HOME/hfhss/rows` across restarts.
 fn tm_row_ledger(slots: &[[Q27P61; GDN_NY]; C127_DEG]) -> std::sync::Arc<row_ledger::RowLedger> {
-    row_ledger::RowLedger::shared("tmhss", &tm_secret_id(slots))
+    row_ledger::RowLedger::shared_default_durable("tmhss", &tm_secret_id(slots))
 }
 
 /// The client's TM-HSS secret `s_conj` (`18 x 256` slots), from [`TmHssHeadState::enroll`]. Not `Clone`; the slots
@@ -3145,8 +3144,15 @@ mod tests {
     fn tm_client_key_stops_at_the_row_cap_and_rederived_keys_share_the_count() {
         let s0 = vec![0i64; GDN_DIM * GDN_DIM];
         let q = [1i64; GDN_DIM];
-        let seed = [0xc4; 32];
+        let mut os_rng = TmRng::from_os_entropy();
+        let mut seed = [0u8; 32];
+        let mut other_seed = [0u8; 32];
+        for (a, b) in seed.chunks_exact_mut(8).zip(other_seed.chunks_exact_mut(8)) {
+            a.copy_from_slice(&os_rng.next_u64().to_le_bytes());
+            b.copy_from_slice(&os_rng.next_u64().to_le_bytes());
+        }
         let (key, _st) = TmHssHeadState::enroll(&s0, &mut TmRng::from_secret_seed(seed));
+        assert!(key.is_durable(), "TmClientKey must be backed by a durable on-disk RowLedger");
         let req = GDN_DIM as u64;
         key.rows_used.charge(TM_SECRET_ROW_CAP - req - key.rows_used(), TM_SECRET_ROW_CAP).unwrap();
         let mut r = TmRng::from_os_entropy();
@@ -3163,9 +3169,14 @@ mod tests {
         assert_eq!(again.rows_used(), TM_SECRET_ROW_CAP);
         assert!(again.encrypt(&q, &mut r).is_err());
 
-        let (other, _st) = TmHssHeadState::enroll(&s0, &mut TmRng::from_secret_seed([0xc5; 32]));
+        let (other, _st) = TmHssHeadState::enroll(&s0, &mut TmRng::from_secret_seed(other_seed));
         assert_eq!(other.rows_used(), 0);
         assert!(other.encrypt(&q, &mut r).is_ok());
+        for k in [&key, &other] {
+            if let Some(p) = k.rows_used.path() {
+                let _ = std::fs::remove_file(p);
+            }
+        }
     }
 
     #[test]

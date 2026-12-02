@@ -325,6 +325,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "dark-3pc-core"
+version = "0.1.0"
+dependencies = [
+ "dark-nonlin",
+]
+
+[[package]]
 name = "dark-fhe-active"
 version = "0.1.0"
 dependencies = [
@@ -349,6 +356,7 @@ name = "dark-pouw"
 version = "0.1.0"
 dependencies = [
  "aes-gcm-siv",
+ "dark-3pc-core",
  "dark-nonlin",
  "dark-pcg-custody",
  "ed25519-dalek",

@@ -11,9 +11,8 @@
 //   3. 68-bit lazy guard-band accumulator (`psum_e_out[67:0]`) absorbs up to 128 MACs
 //      (either stationary in-PE accumulation or West->East 68-bit systolic psum chaining)
 //      with zero modular reduction on the 0..126 normal path, plus hardware guard-band
-//      saturation protection (`ovf == 7'd127 -> 127*2^61 == p61 - 128 mod p61` pre-fold
-//      and a live 7-bit MAC counter `mac_guard_cnt_q`) so stationary K > 128 or
-//      mixed chain schedules never wrap modulo 2^68.
+//      saturation protection (`ovf == 7'd127 -> 127*2^61 == p61 - 128 mod p61` pre-fold)
+//      so stationary K > 128 or mixed chain schedules never wrap modulo 2^68.
 //   4. Strictly registered North->South and West->East ports (zero global broadcast fanout).
 
 `default_nettype none
@@ -185,31 +184,22 @@ module p61_systolic_pe (
                          : ((folded_s >= $signed(TWO_P61)) ? f_minus_2p_61
                          : ((folded_s >= $signed(P61))     ? f_minus_p_61 : folded_s[60:0]));
 
-    // Stage 3: 68-bit lazy guard-band MAC with live 7-bit MAC counter (`mac_guard_cnt_q`)
-    // AND hardware `ovf == 127` pre-fold (`127 * 2^61 == P61 - 128 mod P61`), enforcing the
-    // 128-MAC guard band in hardware across both stationary K > 128 and mixed W->E chain schedules.
+    // Stage 3: 68-bit lazy guard-band MAC with hardware `ovf == 127` pre-fold
+    // (`127 * 2^61 == P61 - 128 mod P61`), enforcing the 128-MAC guard band in hardware
+    // across both stationary K > 128 and mixed W->E chain schedules.
     localparam [67:0] OVF127_FOLD = {7'd0, P61[60:0] - 61'd128};
 
-    reg  [6:0]  mac_guard_cnt_q;
-    wire        cnt_fold  = !chain_s2_q && !clr_s2_q && (mac_guard_cnt_q == 7'd127);
     wire [67:0] base_acc  = chain_s2_q ? psum_w_s2_q : (clr_s2_q ? 68'd0 : psum_e_out);
     wire        guard_sat = &base_acc[67:61];
-    wire [67:0] safe_base = cnt_fold  ? {7'd0, canon_acc_out}
-                          : (guard_sat ? ({7'd0, base_acc[60:0]} + OVF127_FOLD) : base_acc);
+    wire [67:0] safe_base = guard_sat ? ({7'd0, base_acc[60:0]} + OVF127_FOLD) : base_acc;
     wire [67:0] next_acc  = v_s2_q ? (safe_base + {7'd0, prod_red_s2_q})
                                    : (clr_s2_q ? 68'd0 : psum_e_out);
 
     always @(posedge clk) begin
         if (!rst_n) begin
-            psum_e_out      <= 68'd0;
-            mac_guard_cnt_q <= 7'd0;
+            psum_e_out <= 68'd0;
         end else begin
             psum_e_out <= next_acc;
-            if (clr_s2_q || chain_s2_q) begin
-                mac_guard_cnt_q <= v_s2_q ? 7'd1 : 7'd0;
-            end else if (v_s2_q) begin
-                mac_guard_cnt_q <= (cnt_fold || guard_sat) ? 7'd1 : (mac_guard_cnt_q + 7'd1);
-            end
         end
     end
 endmodule

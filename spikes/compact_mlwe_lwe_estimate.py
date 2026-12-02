@@ -54,7 +54,7 @@ import argparse
 import math
 
 Q_PT6 = 251 * 241 * 239 * 233 * 229 * 227
-Q5 = 251 * 241 * 239 * 233 * 229  # `bonsai_ternary_pouw::Q5` (5 planes, `D_LWE5 = 2048`)
+Q5 = 251 * 241 * 239 * 233 * 229  # `bonsai_ternary_pouw::Q5` (5 planes, `D_LWE5 = 2560`)
 SIGMA_S = math.sqrt(3 * (1 / 6 + 1 / 6))  # 1.0, joint view
 SIGMA_E = math.sqrt(3 * (1 / 4))           # 0.8660, joint view
 SAMPLE_CAP_DEFAULT = 1 << 16               # must equal `compact_mlwe::SAMPLE_CAP`

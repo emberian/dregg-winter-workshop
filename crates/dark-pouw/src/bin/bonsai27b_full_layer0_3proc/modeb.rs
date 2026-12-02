@@ -12,7 +12,7 @@
 //!    into `Fp61` shares of `X W_int`, then the public per-column scale.
 
 use super::model::TernaryProj;
-use super::mpc::coheld5::{active_plan, encode_settle_claim, ModeBActive};
+use super::coheld5::{active_plan, encode_settle_claim, ModeBActive};
 use super::mpc::*;
 use super::net::*;
 use dark_nonlin::field61::{fp61_add, fp61_mul, fp61_sub, P61};

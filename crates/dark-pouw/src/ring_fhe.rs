@@ -121,10 +121,24 @@ impl RingCtx {
     }
 }
 
+/// Maximum RLWE ciphertext entries (`b_tok * k`) a single [`SecretKey`] may ever emit (persisted via [`RowLedger`]).
+pub const RLWE_SAMPLE_CAP: u64 = 1 << 24;
+
 pub struct SecretKey {
     pub s: EvalElem,
     pub l1_norm: usize,
     pub batches: BatchCounter,
+    rows_used: std::sync::Arc<crate::xof::RowLedger>,
+}
+
+impl SecretKey {
+    pub fn rows_used(&self) -> u64 {
+        self.rows_used.used()
+    }
+
+    pub fn is_durable(&self) -> bool {
+        self.rows_used.is_durable()
+    }
 }
 
 pub fn keygen_filtered(ctx: &RingCtx, seeds: &SeedSource) -> SecretKey {
@@ -148,7 +162,13 @@ pub fn keygen_filtered(ctx: &RingCtx, seeds: &SeedSource) -> SecretKey {
             })
             .collect();
         if l1 <= KEYGEN_MAX_L1 {
-            return SecretKey { s: ctx.eval(&s), l1_norm: l1, batches: BatchCounter::default() };
+            let mut kh = Ts::new(ds::KEYGEN);
+            kh.absorb(b"ring-fhe/sk-id/v1");
+            for &v in &s {
+                kh.absorb_u64(v);
+            }
+            let rows_used = crate::xof::key_row_budget("ring-fhe", &[kh.digest()], seeds.is_fixed_for_benchmark());
+            return SecretKey { s: ctx.eval(&s), l1_norm: l1, batches: BatchCounter::default(), rows_used };
         }
     }
     unreachable!()
@@ -198,7 +218,25 @@ impl SeededActCt {
         delta: u64,
         seeds: &SeedSource,
     ) -> Self {
+        Self::try_encrypt(ctx, sk, m_act, b_tok, k, delta, seeds).expect("ring_fhe sample cap exceeded")
+    }
+
+    pub fn try_encrypt(
+        ctx: &RingCtx,
+        sk: &SecretKey,
+        m_act: &[i64],
+        b_tok: usize,
+        k: usize,
+        delta: u64,
+        seeds: &SeedSource,
+    ) -> Result<Self, crate::compact_mlwe::SampleCapExceeded> {
         assert!(b_tok <= RING_N && m_act.len() == b_tok * k);
+        let req = (b_tok * k) as u64;
+        sk.rows_used.charge(req, RLWE_SAMPLE_CAP).map_err(|rows_used| crate::compact_mlwe::SampleCapExceeded {
+            requested_rows: req,
+            rows_used,
+            cap: RLWE_SAMPLE_CAP,
+        })?;
         let (seed_a, seed_e, batch) = (seeds.draw(b"rlwe/seed_a"), seeds.draw(b"rlwe/seed_e"), sk.batches.next());
         let cols = par_map(k, |col| {
             let sa = ctx.mul(&sk.s, &expand_a_col(&seed_a, batch, col));
@@ -219,7 +257,7 @@ impl SeededActCt {
                 b_body[row * k + col] = bcol[row];
             }
         }
-        Self { b_tok, k, delta, seed_a, batch, b_body }
+        Ok(Self { b_tok, k, delta, seed_a, batch, b_body })
     }
 
     /// Miner-side expansion into stacked `rows_pad x K` (`rows_pad = (B_tok + RING_N)` rounded up to `r`).

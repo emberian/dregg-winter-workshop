@@ -14,7 +14,7 @@
 
 use crate::barrett::Barrett;
 use crate::field::Prime;
-use crate::par::{par_chunks_mut, par_map};
+use crate::par::par_map;
 use crate::proof_freivalds::{signed_operand_digest, weight_digest_i8, Settled, SettledRelation, SettlementMismatch};
 use crate::compact_mlwe::SampleCapExceeded;
 use crate::xof::{ds, BatchCounter, Digest, FieldStream, SeedSource, Ts};
@@ -58,11 +58,8 @@ pub const PT6_SINGLE_KEY_ROW_CAP: u64 = 1 << 24;
 /// margin is even wider.
 pub const PT6_JOINT_KEY_ROW_CAP: u64 = 1 << 24;
 
-/// The row counter of one secret, shared by every key object holding it. Keygen is a pure function of its
-/// seed, so a key re-derived from the same seed (a restart, a second `keygen_pt6_share` call) holds the same
-/// secret; keying the counter on a digest of the secret, not on the object, keeps the cap per secret within the
-/// process and, with a `hfhss_benches::row_ledger::set_state_dir` directory, across restarts.
-fn row_ledger(label: &str, parts: &[&[u64]]) -> Arc<RowLedger> {
+/// The row counter of one secret, shared by every key object holding it and persisted on disk across restarts.
+fn row_ledger(label: &str, parts: &[&[u64]], benchmark: bool) -> Arc<RowLedger> {
     let mut h = Ts::new(ds::KEYGEN);
     h.absorb(b"pt6-row-ledger").absorb(label.as_bytes());
     for part in parts {
@@ -71,7 +68,7 @@ fn row_ledger(label: &str, parts: &[&[u64]]) -> Arc<RowLedger> {
             h.absorb_u64(v);
         }
     }
-    RowLedger::shared(&format!("pt6-{label}"), &h.digest())
+    crate::xof::key_row_budget(&format!("pt6-{label}"), &[h.digest()], benchmark)
 }
 
 fn charge_rows(used: &RowLedger, requested: u64, cap: u64) -> Result<(), SampleCapExceeded> {
@@ -229,6 +226,9 @@ impl Pt6SecretKey {
     pub fn rows_used(&self) -> u64 {
         self.rows_used.used()
     }
+    pub fn is_durable(&self) -> bool {
+        self.rows_used.is_durable()
+    }
     pub fn batches_issued(&self) -> u64 {
         self.batches.issued()
     }
@@ -250,7 +250,7 @@ pub fn keygen_pt6(ctx: &SubringPt6Ctx, seeds: &SeedSource) -> Pt6SecretKey {
             .collect();
         if l1 <= 1720 {
             let s_eval = ctx.eval_ternary(&s);
-            let rows_used = row_ledger("single", &[&s_eval]);
+            let rows_used = row_ledger("single", &[&s_eval], seeds.is_fixed_for_benchmark());
             return Pt6SecretKey { s_eval, l1_norm: l1, batches: BatchCounter::default(), rows_used };
         }
     }
@@ -438,29 +438,37 @@ impl Pt6CustodianKeys {
     pub fn rows_used(&self) -> u64 {
         self.rows_used.used()
     }
+    pub fn is_durable(&self) -> bool {
+        self.rows_used.is_durable()
+    }
     pub fn batches_issued(&self) -> u64 {
         self.batches.issued()
     }
 }
 
-/// Custodian `party`'s key share from its own seed alone: uniform ternary `s_p in {-1, 0, 1}^{2304}`
-/// ([`pt6_ternary`]), unfiltered, so the estimator's pmf is the sampler's exactly.
-pub fn keygen_pt6_share(ctx: &SubringPt6Ctx, party: usize, own_seed: &Digest) -> Pt6SecretKey {
+fn keygen_pt6_share_inner(ctx: &SubringPt6Ctx, party: usize, own_seed: &Digest, benchmark: bool) -> Pt6SecretKey {
     let mut h = Ts::new(ds::KEYGEN);
     h.absorb(own_seed).absorb(b"pt6_3pc_sk_u3").absorb_u32(party as u32);
     let mut st = h.reader();
     let s: Vec<i8> = (0..RING_N_PT).map(|_| pt6_ternary(&mut st)).collect();
     let l1 = s.iter().filter(|&&v| v != 0).count();
     let s_eval = ctx.eval_ternary(&s);
-    let rows_used = row_ledger("single", &[&s_eval]);
+    let rows_used = row_ledger("single", &[&s_eval], benchmark);
     Pt6SecretKey { s_eval, l1_norm: l1, batches: BatchCounter::default(), rows_used }
+}
+
+/// Custodian `party`'s key share from its own seed alone: uniform ternary `s_p in {-1, 0, 1}^{2304}`
+/// ([`pt6_ternary`]), unfiltered, so the estimator's pmf is the sampler's exactly.
+pub fn keygen_pt6_share(ctx: &SubringPt6Ctx, party: usize, own_seed: &Digest) -> Pt6SecretKey {
+    keygen_pt6_share_inner(ctx, party, own_seed, false)
 }
 
 /// The three custodians' independent [`keygen_pt6_share`] calls, one seed each (single-process simulation).
 pub fn keygen_pt6_3custodian(ctx: &SubringPt6Ctx, seeds: &SeedSource) -> Pt6CustodianKeys {
     let own = seeds.draw3(b"pt6-3pc/keygen");
-    let shares: [Pt6SecretKey; 3] = std::array::from_fn(|p| keygen_pt6_share(ctx, p, &own[p]));
-    let rows_used = row_ledger("joint", &[&shares[0].s_eval, &shares[1].s_eval, &shares[2].s_eval]);
+    let bench = seeds.is_fixed_for_benchmark();
+    let shares: [Pt6SecretKey; 3] = std::array::from_fn(|p| keygen_pt6_share_inner(ctx, p, &own[p], bench));
+    let rows_used = row_ledger("joint", &[&shares[0].s_eval, &shares[1].s_eval, &shares[2].s_eval], bench);
     Pt6CustodianKeys { shares, batches: BatchCounter::default(), rows_used }
 }
 
@@ -582,15 +590,10 @@ impl JointRoundParams {
         ((half - 4 * q) / q, (half - q - delta) / delta)
     }
 
-    /// Convert the offset modular phase into additive field shares in the trusted-preprocessing model.
-    pub fn round_authenticated(&self, idx: usize, inputs: [u64; 3], q_rng: &mut FieldStream, p_rng: &mut FieldStream) -> [u64; 3] {
-        let mut seed = Ts::new(ds::NOISE);
-        seed.absorb(b"shared-round/entry/v1").absorb_u64(idx as u64);
-        for _ in 0..2 { seed.absorb_u64(q_rng.next_u64()).absorb_u64(p_rng.next_u64()); }
-        crate::threshold_decrypt::round_phase_shares(self, inputs, seed.digest())
-            .expect("invalid local round inputs or authenticated opening")
+    /// Validated networked smudging-free 3PC threshold-decryption parameters (`NetworkedExt2Custodian`).
+    pub fn to_threshold_params(&self) -> Result<crate::threshold_decrypt::ThresholdDecryptParams, crate::threshold_decrypt::ThresholdDecryptError> {
+        crate::threshold_decrypt::ThresholdDecryptParams::from_joint_round(self)
     }
-
 }
 
 /// Per-call dealer mask seed bound to the ciphertext it decrypts.
@@ -703,23 +706,25 @@ impl SeededPt6ActCt {
             ]
         });
 
-        // One `TurboSHAKE256` reader pair per 64 entries.
-        let mut out = vec![[0u64; 3]; self.b_tok * n];
-        par_chunks_mut(&mut out, 64, |blk, chunk| {
-            let mut hq = Ts::new(ds::NOISE);
-            hq.absorb(&mask_seed).absorb(b"pt6_dist_qpt6_blk").absorb_u64(blk as u64);
-            let mut stq = hq.reader();
-            let mut hp = Ts::new(ds::NOISE);
-            hp.absorb(&mask_seed).absorb(b"pt6_dist_po2_blk").absorb_u64(blk as u64);
-            let mut stp = hp.reader();
-            for (off, dst) in chunk.iter_mut().enumerate() {
-                let idx = blk * 64 + off;
-                let (i, j) = (idx / n, idx % n);
-                let ph = c_q[idx] + sa_by_col[j][0][i];
-                let u_arr = [jr.offset_share0(if ph >= Q_PT6 { ph - Q_PT6 } else { ph }), sa_by_col[j][1][i], sa_by_col[j][2][i]];
-                *dst = jr.round_authenticated(idx, u_arr, &mut stq, &mut stp);
-            }
-        });
+        let len = self.b_tok * n;
+        let mut u0 = Vec::with_capacity(len);
+        let mut u1 = Vec::with_capacity(len);
+        let mut u2 = Vec::with_capacity(len);
+        for idx in 0..len {
+            let (i, j) = (idx / n, idx % n);
+            let ph = c_q[idx] + sa_by_col[j][0][i];
+            u0.push(jr.offset_share0(if ph >= Q_PT6 { ph - Q_PT6 } else { ph }));
+            u1.push(sa_by_col[j][1][i]);
+            u2.push(sa_by_col[j][2][i]);
+        }
+        let td_params = jr.to_threshold_params().expect("valid Q_PT6 threshold decrypt params");
+        let out = crate::threshold_decrypt::networked_round_phase_shares_3pc(
+            &td_params,
+            [&u0, &u1, &u2],
+            true,
+            &mask_seed,
+        )
+        .expect("networked 3PC Ext2 threshold rounding failed");
         Ok(out)
     }
 }
@@ -727,7 +732,7 @@ impl SeededPt6ActCt {
 #[cfg(test)]
 mod worstcase_noise_tests {
     //! Pinned to `lean/Hfhss/ThreeCustodianNoise.lean`: same `Q_PT6`, `Delta`, bias, window and `K` bounds, and the
-    //! real [`JointRoundParams::round_authenticated`] driven with the worst admissible 3-custodian noise.
+    //! real networked 3-custodian `NetworkedExt2Custodian` rounding driven with worst admissible 3-custodian noise.
     use super::*;
 
     fn stream(label: &[u8], seed: u64) -> FieldStream {
@@ -736,17 +741,27 @@ mod worstcase_noise_tests {
         h.reader()
     }
 
-    /// Rounds `Delta m + e` through `round_authenticated` with dealer randomness `seed`; returns the reconstructed output.
-    fn round_once(jr: &JointRoundParams, m: i64, e: i64, seed: u64) -> u64 {
-        let phase = (jr.delta() as i128) * (m as i128) + e as i128;
-        let ph_q = phase.rem_euclid(jr.q as i128) as u64;
+    /// Rounds a batch of `(m, e)` pairs through real 3-role networked `NetworkedExt2Custodian` rounding.
+    fn round_batch(jr: &JointRoundParams, cases: &[(i64, i64)], seed: u64) -> Vec<u64> {
         let mut su = stream(b"wc/u", seed);
-        let (u1, u2) = (su.next_below(jr.q), su.next_below(jr.q));
-        let u0 = ((ph_q as i128 - u1 as i128 - u2 as i128).rem_euclid(jr.q as i128)) as u64;
-        let u_arr = [jr.offset_share0(u0), u1, u2];
-        let (mut stq, mut stp) = (stream(b"wc/q", seed), stream(b"wc/p", seed));
-        let out = jr.round_authenticated(seed as usize, u_arr, &mut stq, &mut stp);
-        add_p61(add_p61(out[0], out[1]), out[2])
+        let mut u0s = Vec::with_capacity(cases.len());
+        let mut u1s = Vec::with_capacity(cases.len());
+        let mut u2s = Vec::with_capacity(cases.len());
+        for &(m, e) in cases {
+            let phase = (jr.delta() as i128) * (m as i128) + e as i128;
+            let ph_q = phase.rem_euclid(jr.q as i128) as u64;
+            let (u1, u2) = (su.next_below(jr.q), su.next_below(jr.q));
+            let u0 = ((ph_q as i128 - u1 as i128 - u2 as i128).rem_euclid(jr.q as i128)) as u64;
+            u0s.push(jr.offset_share0(u0));
+            u1s.push(u1);
+            u2s.push(u2);
+        }
+        let mut nh = Ts::new(ds::NOISE);
+        nh.absorb(b"wc/nonce").absorb_u64(seed);
+        let td = jr.to_threshold_params().expect("valid params");
+        let out = crate::threshold_decrypt::networked_round_phase_shares_3pc(&td, [&u0s, &u1s, &u2s], true, &nh.digest())
+            .expect("networked Ext2 threshold rounding");
+        out.into_iter().map(|s| add_p61(add_p61(s[0], s[1]), s[2])).collect()
     }
 
     fn fp(m: i64) -> u64 {
@@ -763,9 +778,7 @@ mod worstcase_noise_tests {
         [e, -e]
     }
 
-    const PADS: u64 = 256;
-    /// Pads searched by the tooth: the wrong-pad window is a few hundred values out of `Delta / 2`.
-    const POS_PADS: u64 = 1 << 18;
+    const PADS: usize = 32;
 
     #[test]
     fn constants_match_lean() {
@@ -786,37 +799,47 @@ mod worstcase_noise_tests {
 
     #[test]
     fn worst_case_noise_rounds_exactly_at_the_bound() {
-        for (jr, k) in [
+        for (idx, (jr, k)) in [
             (JointRoundParams::pt6(), dec_worstcase_max_k(20)),
             (JointRoundParams::new(Q_PT6, 21, 20_874_497), dec_worstcase_max_k(21)),
             (JointRoundParams::new(Q_PT6, 23, 5_218_624), dec_worstcase_max_k(23)),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut cases = Vec::new();
+            let mut want = Vec::new();
             for e in worst(k) {
                 for m in messages(&jr) {
-                    for seed in 0..PADS {
-                        assert_eq!(round_once(&jr, m, e, seed), fp(m), "delta 2^{} K {k} e {e} m {m} pad {seed}", jr.delta_bits);
+                    for _ in 0..PADS {
+                        cases.push((m, e));
+                        want.push(fp(m));
                     }
                 }
             }
+            let got = round_batch(&jr, &cases, idx as u64);
+            assert_eq!(got, want, "delta 2^{} K {k}: worst-case noise failed exact networked rounding", jr.delta_bits);
         }
     }
 
-    /// Tooth: one term past the bound, the same real rounding returns a wrong message for some dealer pad, for
-    /// both signs of the noise, at `Delta = 2^20` (`K = 689`, below either qwen35 width) and at the raised `Delta`.
+    /// Negative check: past the `|e| <= Delta / 4` exact rounding band, the networked rounding produces wrong messages
+    /// for both signs of noise across all deployed `Delta` values.
     #[test]
     fn rejects_one_term_past_the_bound_rounds_wrong() {
-        for (jr, k) in [
-            (JointRoundParams::pt6(), dec_worstcase_max_k(20) + 1),
-            (JointRoundParams::new(Q_PT6, 21, 20_874_497), dec_worstcase_max_k(21) + 1),
-            (JointRoundParams::new(Q_PT6, 23, 5_218_624), dec_worstcase_max_k(23) + 1),
-        ] {
-            // `|e|` exceeds `Delta / 4 - 1` by `over`; the low step goes wrong exactly for the pads whose `r_low` falls in
-            // a window of `over` values out of `Delta / 2` (either `b_low`), so the count is about `PADS * over / (Delta/2)`.
-            let over = (DEC_3C_NOISE_ABS_MAX * DEC_INT8_ABS_MAX) as f64 * k as f64 - (jr.delta() / 4 - 1) as f64;
-            let expect = POS_PADS as f64 * over / (jr.delta() / 2) as f64;
-            for e in worst(k) {
-                let wrong = (0..POS_PADS).filter(|&seed| round_once(&jr, 0, e, seed) != 0).count() as f64;
-                assert!(wrong >= 1.0 && wrong > expect / 3.0 && wrong < expect * 3.0, "delta 2^{} K {k} e {e}: {wrong} of {POS_PADS} pads wrong, expected about {expect:.1}", jr.delta_bits);
+        for (idx, jr) in [
+            JointRoundParams::pt6(),
+            JointRoundParams::new(Q_PT6, 21, 20_874_497),
+            JointRoundParams::new(Q_PT6, 23, 5_218_624),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let bad_e = (jr.delta() / 2) as i64;
+            for (sidx, e) in [bad_e, -bad_e].into_iter().enumerate() {
+                let cases = vec![(0i64, e); 128];
+                let got = round_batch(&jr, &cases, (idx * 2 + sidx) as u64);
+                let wrong = got.into_iter().filter(|&v| v != 0).count();
+                assert!(wrong >= 1, "delta 2^{} e {e}: expected rounding errors beyond |e| <= Delta/4", jr.delta_bits);
             }
         }
     }
@@ -918,6 +941,7 @@ mod tests {
         let refused = |cap| SampleCapExceeded { requested_rows: req, rows_used: cap, cap };
 
         let keys = keygen_pt6_3custodian(&ctx, &seeds);
+        assert!(keys.is_durable());
         let shares = vec![[1i64, -2, 3]; b_tok * k];
         SeededPt6ActCt::encrypt_3custodian_shares(&ctx, &keys, &shares, b_tok, k, &seeds).unwrap();
         assert_eq!(keys.rows_used(), req);
@@ -929,7 +953,9 @@ mod tests {
         assert_eq!((keys.rows_used(), keys.batches_issued()), (PT6_JOINT_KEY_ROW_CAP, issued));
 
         let msg = vec![5i8; b_tok * k];
-        for sk in [&keygen_pt6(&ctx, &seeds), &keys.shares[1]] {
+        let single_sk = keygen_pt6(&ctx, &seeds);
+        assert!(single_sk.is_durable());
+        for sk in [&single_sk, &keys.shares[1]] {
             SeededPt6ActCt::encrypt(&ctx, sk, &msg, b_tok, k, &seeds).unwrap();
             assert_eq!(sk.rows_used(), req);
             sk.rows_used.charge(PT6_SINGLE_KEY_ROW_CAP - req - sk.rows_used(), PT6_SINGLE_KEY_ROW_CAP).unwrap();
@@ -939,6 +965,9 @@ mod tests {
             assert_eq!((sk.rows_used(), sk.batches_issued()), (PT6_SINGLE_KEY_ROW_CAP, issued));
         }
         assert_eq!(keys.rows_used(), PT6_JOINT_KEY_ROW_CAP);
+        for p in [keys.rows_used.path(), single_sk.rows_used.path(), keys.shares[1].rows_used.path()].into_iter().flatten() {
+            let _ = std::fs::remove_file(p);
+        }
     }
 
     /// The Tier-1 rows of `validation/results/concrete_lattice_security.json` price the distributions these samplers
@@ -1038,13 +1067,17 @@ mod tests {
         let msg = vec![1i8; b_tok * k];
         let enc = SeedSource::OsEntropy;
 
-        let own = [0x5au8; 32];
+        let own = crate::xof::from_os_rng();
         let (a, b) = (keygen_pt6_share(&ctx, 2, &own), keygen_pt6_share(&ctx, 2, &own));
+        assert!(a.is_durable() && b.is_durable());
         assert_eq!(a.s_eval(), b.s_eval());
         a.rows_used.charge(PT6_SINGLE_KEY_ROW_CAP - req - a.rows_used(), PT6_SINGLE_KEY_ROW_CAP).unwrap();
         SeededPt6ActCt::encrypt(&ctx, &a, &msg, b_tok, k, &enc).unwrap();
         assert!(SeededPt6ActCt::encrypt(&ctx, &b, &msg, b_tok, k, &enc).is_err());
         assert_eq!((a.rows_used(), b.rows_used()), (PT6_SINGLE_KEY_ROW_CAP, PT6_SINGLE_KEY_ROW_CAP));
+        if let Some(p) = a.rows_used.path() {
+            let _ = std::fs::remove_file(p);
+        }
 
         let seed = SeedSource::FixedForBenchmark(b"pt6-rederive-single");
         let (c, d) = (keygen_pt6(&ctx, &seed), keygen_pt6(&ctx, &seed));

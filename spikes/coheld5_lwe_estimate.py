@@ -31,7 +31,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import compact_mlwe_lwe_estimate as est  # noqa: E402
 
-D_LWE5 = 2048
+D_LWE5 = 2560
 
 
 def main():
@@ -62,7 +62,7 @@ def main():
           f"primal {p['classical']:.1f}  dual {d['classical']:.1f}  hybrid not run | "
           f"primal/dual min {cl:.1f} b classical, {qu:.1f} b quantum; by reduction >= {one['classical']:.1f} / {one['quantum']:.1f}")
     print(f"\nsecurity of the Q5 path: min over views = one-corrupt, {one['classical']:.1f} b classical, {one['quantum']:.1f} b quantum")
-    assert round(one["classical"], 1) == 139.7 and round(one["quantum"], 1) == 125.9, "one-corrupt view moved"
+    assert round(one["classical"], 1) == 187.6 and round(one["quantum"], 1) == 168.6, "one-corrupt view moved"
 
 
 if __name__ == "__main__":

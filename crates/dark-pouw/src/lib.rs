@@ -10,7 +10,7 @@
 //!     Deterministic CBOR (`RFC 8949 §4.2`), and key-free integer GEMM settlement (range check + Freivalds
 //!     modulo `p61` and `M61`) (`proof_freivalds`, `cbor`),
 //!   - Compact Matrix-LWE activations with offline key-weight hints and an enforced per-key sample cap (`compact_mlwe`).
-//!   - Five-plane `Q5` Matrix-LWE (`d_LWE = 2048`) for ternary-basis (`Ternary Bonsai` g128) weights: local signed
+//!   - Five-plane `Q5` Matrix-LWE (`d_LWE = 2560`) for ternary-basis (`Ternary Bonsai` g128) weights: local signed
 //!     `H_1024` on shares, stacked projections, quotient-lift dual-prime settlement (`bonsai_ternary_pouw`).
 //!   - Actively secure share encryption and partial decryption for `Q5`: pair-derived key shares, co-held
 //!     components and fingerprint checks taken before decryption (`coheld5`).
@@ -40,7 +40,7 @@ pub mod limb_gemm;
 pub mod lpn_digits;
 pub mod lpn_mask;
 pub mod lpn_pouw;
-pub mod par;
+pub use dark_3pc_core::par;
 pub mod pouw;
 pub mod pouw_receipt;
 pub mod private_finetune;

@@ -9,9 +9,9 @@ Where each part stands: Part 1 (RTL) is *measured*: the Verilator, Yosys, fanout
 Source artifacts:
 - **Synthesizable RTL & Verification (`rtl/`)**:
   - `rtl/p61_wire_reducer.v` — 122-bit multiplier-free constant-time wire-concatenation / suffix-sum reducer modulo $p_{61} = 2^{61} - 2^{54} + 1$.
-  - `rtl/p61_systolic_pe.v` — 3-stage pipelined nearest-neighbor Processing Element (`3x4` balanced unsigned partial-product decomposition $\to$ `12` `DSP48E2` slices, `p61_wire_reducer`, 68-bit lazy guard-band accumulator with live 7-bit MAC guard counter `mac_guard_cnt_q` and `ovf == 127` hardware saturation pre-fold).
+  - `rtl/p61_systolic_pe.v` — 3-stage pipelined nearest-neighbor Processing Element (`3x4` balanced unsigned partial-product decomposition $\to$ `12` `DSP48E2` slices, `p61_wire_reducer`, 68-bit lazy guard-band accumulator with hardware `ovf == 127` saturation pre-fold).
   - `rtl/p61_systolic_tile_4x4.v` — `4x4` planar N$\to$S / W$\to$E nearest-neighbor systolic tile (`16` PEs, `192` `DSP48E2`s, 3-cycle-per-column W$\to$E systolic skew contract).
-  - `rtl/tb_p61_pe.cpp` — C++17 Verilator differential cosimulation testbench against `__uint128_t` reference arithmetic.
+  - `rtl/tb_p61_pe.cpp` & `rtl/tb_p61_tile.cpp` — C++17 Verilator differential cosimulation testbenches for the reducer, single PE, and full `4x4` systolic tile against `__uint128_t` reference arithmetic.
   - `rtl/synth_check.ys` — Automated Yosys synthesis & pre-P&R architectural invariant gate.
 - **Compiled Rust 2021 Benchmark Crate (`benches/`)**:
   - `benches/Cargo.toml`, `benches/src/lib.rs`, `benches/src/bin/bench_hfhss.rs` (`rustc 1.99`, `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, zero `clippy` warnings, deterministic pre-benchmark algebraic and protocol self-tests).
@@ -27,8 +27,9 @@ Compiled under `Verilator 5.054` with `-Wall` (**0 warnings** across `p61_wire_r
 | Verification Target | Test Vector Coverage | Reference Oracle | Mismatches |
 | :--- | :--- | :--- | :---: |
 | `p61_wire_reducer` (full `[0, 2^122 - 1]`) | **110,661** vectors: `0`, `1`, `p61-1`, `p61`, `2*p61`, $\pm 2048$ neighborhoods around `(p61-1)^2`, `2^122 - 1`, max-subtraction `x_lo = 0` stress, all $2^k \pm 1$ ($k \in [0,122)$), all base-127 suffix boundaries $s_0 \in [0, 1047]$, + **100,000** random 122-bit & $a \cdot b$ vectors | `(uint64_t)(x % P61)` | **0** |
-| `p61_systolic_pe` (stationary lazy MAC + guard counter) | **65** bursts (**4,860** MACs) across lengths `1..128` **plus `K = 512` at max norm `(p61 - 1)^2`**, verifying hardware 128-MAC counter fold & `ovf == 127` saturation pre-fold without modulo-$2^{68}$ wraparound | `sum((a_t * b) % P61) % P61` | **0** |
+| `p61_systolic_pe` (stationary lazy MAC + `ovf == 127` guard) | **65** bursts (**4,860** MACs) across lengths `1..128` **plus `K = 512` at max norm `(p61 - 1)^2`**, verifying hardware `ovf == 127` saturation pre-fold without modulo-$2^{68}$ wraparound | `sum((a_t * b) % P61) % P61` | **0** |
 | `p61_systolic_pe` (W$\to$E systolic chain) | **1,000** streaming 68-bit incoming lazy partial sums including saturated `ovf == 127` (`(127 << 61) | (2^61 - 1)`) chained West$\to$East | `(w_psum + (a * b) % P61) % P61` | **0** |
+| `p61_systolic_tile_4x4` (`rtl/tb_p61_tile.cpp`) | **2,048** W$\to$E systolic chain outputs (`512` beats $\times 4$ rows, incl. `ovf == 127` west saturation) + **2,048** N$\to$S border checks + `4 x 512` stationary max-norm MACs + `acc_clear` | `(west + sum_c a_c * w_c) % P61` | **0** |
 
 ### 1.2 Yosys `0.70` Generic & Xilinx Virtex UltraScale+ (`xcup` / AWS F2 `VU47P`) Synthesis
 
@@ -37,22 +38,22 @@ Compiled under `Verilator 5.054` with `-Wall` (**0 warnings** across `p61_wire_r
 | Module *(synthesized)* | Word `$mul` in Reducer | `xcup` `DSP48E2` Count | `xcup` `FDRE` Flip-Flops | `xcup` `CARRY4` Chains | `xcup` LUT2..LUT6 (+ INV) | `xcup` Est. Logic Cells (LCs) | Generic Gate / Cell Count (`synth`) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | `p61_wire_reducer` (`122b -> 61b`) | **0** *(asserted)* | **0** *(asserted)* | **0** | 96 | 333 (+ 61 INV) | **219** | **1,526** gates |
-| `p61_systolic_pe` (`1` PE, incl. reducer & 7b guard counter) | **0** | **12** *(asserted)* | **889** | 226 | 1,338 (+ 171 INV) | **1,000** | 28,455 cells (if DSP-less) |
-| `p61_systolic_tile_4x4` (`16` PEs) | **0** | **192** *(asserted)* | **14,224** | 3,616 | 21,376 (+ 2,736 INV) | **15,952** | Hierarchical `16 x PE` |
-| **Modeled `640`-PE Array (`40` `4x4` tiles on 1 `VU47P`)** | **0** | **7,680 (`85.1%` of `9,024`)** | **568,960 (`21.8%` of `2.61M`)** | 144,640 | 855,040 (`65.6%` raw LUTs) | **638,080 (`48.9%` of `1.30M`)** | Fits 1 `VU47P` w/ `>51%` LC slack *(modeled)* |
+| `p61_systolic_pe` (`1` PE, incl. reducer & `ovf == 127` fold) | **0** | **12** *(asserted)* | **882** | 224 | 1,270 (+ 170 INV) | **955** | 28,332 cells (if DSP-less) |
+| `p61_systolic_tile_4x4` (`16` PEs) | **0** | **192** *(asserted)* | **14,112** | 3,584 | 20,192 (+ 2,720 INV) | **15,008** | Hierarchical `16 x PE` |
+| **Modeled `640`-PE Array (`40` `4x4` tiles on 1 `VU47P`)** | **0** | **7,680 (`85.1%` of `9,024`)** | **564,480 (`21.6%` of `2.61M`)** | 143,360 | 807,680 (`62.0%` raw LUTs) | **600,320 (`46.0%` of `1.30M`)** | Fits 1 `VU47P` w/ `>54%` LC slack *(modeled)* |
 
 ### 1.3 Pre-P&R Architectural Wire & Routing Invariant Audit (`p61_systolic_tile_4x4`)
 
-Extracted from the Yosys netlist of `p61_systolic_tile_4x4`. *Measured*: `validation/results/rtl_synth_check.log` (DSP, latch and multiplier assertions, port bits), `validation/results/rtl_tile_fanout.log` (net-bit fanout of the un-flattened tile, with the script that computes it), `validation/results/rtl_guard_tooth.log` (`rtl/check_guard_tooth.sh`):
+Extracted from the Yosys netlist of `p61_systolic_tile_4x4`. *Measured*: `validation/results/rtl_synth_check.log` (DSP, latch and multiplier assertions, port bits), `validation/results/rtl_tile_fanout.log` (net-bit fanout of the un-flattened tile, with the script that computes it), `validation/results/rtl_guard_mutants.log` (`rtl/check_guard_mutants.sh`):
 
 | Pre-P&R Invariant | Rejection Threshold | Synthesized `p61_systolic_tile_4x4` Value | Status |
 | :--- | :--- | :--- | :---: |
 | Reducer word/DSP multipliers (`t:$mul`, `t:DSP48E2`) | `== 0` | **`0` `$mul`, `0` `DSP48E2`** (`d_even` and `d_odd` are wire concatenations; suffix sums + 65b fold use `219` LCs) | **PASS** |
 | PE DSP inference (`t:DSP48E2` per PE) | `== 12` (`21/20/20 x 16/15/15/15`) | **`12` `DSP48E2`s / PE**, **`192` `DSP48E2`s / `4x4` tile** (`0` overflow into LUT multipliers) | **PASS** |
-| Hardware 68-bit MAC guard enforcement | Live counter + saturation fold | **7-bit `mac_guard_cnt_q` (`7` `FDRE`s/PE) + `ovf == 127` pre-fold**, cosim clean at `K = 512` max norm. Tooth: disabling the pre-fold (`nosat`) fails the cosim. Disabling the counter fold (`nocnt`) still passes, because the pre-fold alone keeps the 68-bit accumulator wrap-free, so the counter fold has no tooth of its own. Target: a vector that the counter fold alone must catch | **PASS** (pre-fold toothed) |
+| Hardware 68-bit MAC guard enforcement | Saturation fold (`ovf == 127`) | **Hardware `ovf == 127` pre-fold** (redundant `mac_guard_cnt_q`/`cnt_fold` removed), cosim clean at `K = 512` max norm on both PE and `4x4` tile. Mutant check (`rtl/check_guard_mutants.sh`): disabling `guard_sat` (`nosat`) fails both PE and `4x4` tile cosimulations | **PASS** |
 | Inter-PE data-net fanout (`max_fanout`) | `<= 16` | **`1`** across all `2,328` inter-PE mesh bits (strictly point-to-point N$\to$S and W$\to$E); the only fanout-16 bits are `clk` and `rst_n` | **PASS** |
 | Tile boundary I/O perimeter | $O(M)$ perimeter | **`1,798` bits** (`778` in + `1,020` out; tile perimeter scales linearly with side $M$) | **PASS** |
-| Level-sensitive latches (`$_DLATCH_*`, `LDCE`) | `== 0` (`set_max_time_borrow 0.0`) | **`0` latches** (`889` edge-triggered `FDRE` registers per PE) | **PASS** |
+| Level-sensitive latches (`$_DLATCH_*`, `LDCE`) | `== 0` (`set_max_time_borrow 0.0`) | **`0` latches** (`882` edge-triggered `FDRE` registers per PE) | **PASS** |
 
 ---
 

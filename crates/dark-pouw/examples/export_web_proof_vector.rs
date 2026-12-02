@@ -39,7 +39,7 @@ use dark_pouw::weight_binding::{
     block_admissible, decode_ptq1_block_mod_p, kronecker_unfold_rank, min_off_diag_sub_rank,
     rank_mod_p, verify_winning_tile_ptq1, Ptq1WeightOpening, Ptq1WeightTree, RegisteredPtq1Weight,
 };
-use dark_pouw::xof::{ds, from_os_rng, Digest, FieldStream, SeedSource, Ts};
+use dark_pouw::xof::{ds, from_os_rng, Digest, SeedSource, Ts};
 use hfhss_benches::qwen35_bridge::{QwenBpeTokenizer, SafetensorsShard};
 use hfhss_benches::{add_p61, P61};
 use std::fmt::Write as _;
@@ -584,21 +584,20 @@ fn main() -> Result<(), String> {
         h.absorb(&base).absorb(b"mlwe5/dec-mask").absorb(&ct.seed_a).absorb_u64(ct.batch);
         h.digest()
     };
-    let mut dec_shares = vec![[0u64; 3]; active_full];
-    par_chunks_mut(&mut dec_shares, 64, |blk, chunk| {
-        let mut hq = Ts::new(ds::NOISE);
-        hq.absorb(&mask_seed).absorb(b"mlwe5_dist_q_blk").absorb_u64(blk as u64);
-        let mut stq: FieldStream = hq.reader();
-        let mut hp = Ts::new(ds::NOISE);
-        hp.absorb(&mask_seed).absorb(b"mlwe5_dist_po2_blk").absorb_u64(blk as u64);
-        let mut stp = hp.reader();
-        for (off, dst) in chunk.iter_mut().enumerate() {
-            let idx = blk * 64 + off;
+    let u0_full: Vec<u64> = (0..active_full)
+        .map(|idx| {
             let y = if y5_full[idx] < 0 { (y5_full[idx] + Q5 as i64) as u64 } else { y5_full[idx] as u64 };
-            let u_arr = [plan.jr.offset_share0(add_q5(y, neg_au_full[0][idx])), neg_au_full[1][idx], neg_au_full[2][idx]];
-            *dst = plan.jr.round_authenticated(idx, u_arr, &mut stq, &mut stp);
-        }
-    });
+            plan.jr.offset_share0(add_q5(y, neg_au_full[0][idx]))
+        })
+        .collect();
+    let td_params = plan.jr.to_threshold_params().expect("valid Q5 threshold decrypt params");
+    let dec_shares = dark_pouw::threshold_decrypt::networked_round_phase_shares_3pc(
+        &td_params,
+        [&u0_full, &neg_au_full[1], &neg_au_full[2]],
+        true,
+        &mask_seed,
+    )
+    .expect("networked 3PC Ext2 threshold rounding");
     let dec_mismatches: usize = par_map(active_full, |idx| {
         let (t, j) = (idx / N_FULL, idx % N_FULL);
         let want: i64 = (0..D).map(|kk| x[t * D + kk] * w.w[kk * N_FULL + j] as i64).sum();

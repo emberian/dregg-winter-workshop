@@ -22,16 +22,7 @@
 //! `--selftest [--weaken C] [--tamper CLASS:CUSTODIAN]` runs the client side here: random inputs in the op windows,
 //! all seven ops, outputs against an `f64` reference.
 
-use dark_pouw as protocol_api;
-#[allow(dead_code, unused_imports)]
-#[path = "bonsai27b_full_layer0_3proc/mpc.rs"]
-mod mpc;
-#[allow(dead_code)]
-#[path = "bonsai27b_full_layer0_3proc/net.rs"]
-mod net;
-#[allow(dead_code)]
-#[path = "dark_custodiand/ops.rs"]
-mod ops;
+use dark_3pc_core::{mpc, net, ops};
 
 use dark_nonlin::field61::{fp61_add, fp61_mul, P61};
 use mpc::*;
@@ -50,17 +41,6 @@ pub const OP_RMS_SCALE: u8 = 5;
 pub const OP_GEGLU: u8 = 6;
 pub const OP_SOFT_MAX_TREE: u8 = 7;
 const OP_NAMES: [&str; 8] = ["quit", "rms_norm", "silu", "swiglu", "soft_max", "rms_scale", "geglu", "soft_max_tree"];
-
-fn arg(args: &[String], k: &str) -> Option<String> {
-    args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned()
-}
-
-fn urandom32() -> [u8; 32] {
-    use std::io::Read;
-    let mut b = [0u8; 32];
-    std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).expect("urandom");
-    b
-}
 
 struct Reader<'a> {
     b: &'a [u8],
@@ -108,17 +88,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     { p.tamper = arg(args, "--tamper"); }
     #[cfg(feature = "fault-injection")]
     if let Some(ws) = arg(args, "--weaken") {
-        for w in ws.split(',') {
-            match w {
-                "mac" => p.checks.mac = false,
-                "sacrifice" => p.checks.sacrifice = false,
-                "dual" => p.checks.dual = false,
-                "range" => p.checks.range = false,
-                "bind" => p.checks.bind = false,
-                "bits" => p.checks.bits = false,
-                _ => return Err(format!("unknown --weaken {w}")),
-            }
-        }
+        net::apply_weaken_flags(&mut p.checks, &ws)?;
     }
     p.net.client.send(b"READY").map_err(|e| e.to_string())?;
     let allow_legacy = args.iter().any(|a| a == "--allow-legacy-dnl");

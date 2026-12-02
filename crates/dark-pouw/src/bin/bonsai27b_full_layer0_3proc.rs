@@ -53,15 +53,11 @@ mod layer_rns;
 mod model;
 #[path = "bonsai27b_full_layer0_3proc/model_full.rs"]
 mod model_full;
+#[path = "bonsai27b_full_layer0_3proc/coheld5.rs"]
+mod coheld5;
 #[path = "bonsai27b_full_layer0_3proc/modeb.rs"]
 mod modeb;
-use dark_pouw as protocol_api;
-#[path = "bonsai27b_full_layer0_3proc/mpc.rs"]
-#[allow(dead_code)]
-mod mpc;
-#[path = "bonsai27b_full_layer0_3proc/net.rs"]
-#[allow(dead_code)]
-mod net;
+use dark_3pc_core::{mpc, net};
 
 use dark_nonlin::field61::{fp61_add, fp61_sub, P61};
 use dark_pouw::bonsai_ternary_pouw::{signed_fwht_f32, IntWeight, HADAMARD_BLOCK};
@@ -77,19 +73,8 @@ use std::time::Instant;
 
 const CALIB: &str = "Calibration text for public activation bounds: The quick brown fox jumps over the lazy dog while a committee of engineers reviews quarterly budgets, renewable energy contracts, and the maintenance schedule for regional rail lines, then drafts a memo summarizing risks, open questions, and next steps for each department.";
 
-fn urandom32() -> [u8; 32] {
-    use std::io::Read;
-    let mut b = [0u8; 32];
-    std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).expect("urandom");
-    b
-}
-
 fn model_dir() -> PathBuf {
     std::env::var("BONSAI27B_DIR").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("hfhss/models/Ternary-Bonsai-2.5-27B"))
-}
-
-fn arg(args: &[String], k: &str) -> Option<String> {
-    args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned()
 }
 
 // ------------------------------------------------------------------------------------------------------
@@ -139,23 +124,8 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
         return Err(format!("--tamper {} targets the old two-dealer truncation: add --trunc-dual", p.tamper.as_deref().unwrap()));
     }
     #[cfg(feature = "fault-injection")]
-    for w in arg(args, "--weaken").iter().flat_map(|w| w.split(',')) {
-        match w {
-            "mac" => p.checks.mac = false,
-            "sacrifice" => p.checks.sacrifice = false,
-            "dual" => p.checks.dual = false,
-            "bits" => p.checks.bits = false,
-            "bind" => p.checks.bind = false,
-            "range" => p.checks.range = false,
-            "digest" => p.checks.digest_labels = false,
-            "freivalds" => p.checks.freivalds = false,
-            "fingerprint" => p.checks.fingerprint = false,
-            "settle" => p.checks.settle = false,
-            "msg" => p.checks.msg = false,
-            "pcg_verify" => p.checks.pcg_verify = false,
-            "pcg_order" => p.checks.pcg_order = false,
-            _ => return Err(format!("unknown --weaken {w}")),
-        }
+    if let Some(ws) = arg(args, "--weaken") {
+        net::apply_weaken_flags(&mut p.checks, &ws)?;
     }
     if let Some(spec) = arg(args, "--lora") {
         let two_plane = !args.iter().any(|a| a == "--trunc-bits");
@@ -1148,7 +1118,7 @@ fn client_main(args: &[String]) -> Result<(), String> {
         }
     };
     let wout = IntWeight::from_ternary("out_proj", &m.out.codes, &m.out.scales, m.out.rows, m.out.cols, modeb::LQ);
-    let plan_b = mpc::coheld5::active_plan(&wout, 2 * t * D);
+    let plan_b = coheld5::active_plan(&wout, 2 * t * D);
     let mut gr = rc.gated.clone();
     for row in gr.chunks_exact_mut(VAL_DIM) {
         signed_fwht_f32(row, &m.out.signs, HADAMARD_BLOCK);

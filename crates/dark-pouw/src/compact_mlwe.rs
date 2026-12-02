@@ -98,6 +98,10 @@ impl CompactMlweKey {
         self.rows_used.used()
     }
 
+    pub fn is_durable(&self) -> bool {
+        self.rows_used.is_durable()
+    }
+
     /// 3-custodian encryption of additive message shares (`sum_p m_shares[idx][p] = X[idx]`). Draws a fresh
     /// `seed_a` and three noise seeds from `seeds`, takes the next batch index and charges `t_tok` rows against
     /// `SAMPLE_CAP` before doing any work.
@@ -346,22 +350,17 @@ impl CompactMlweActCt {
             out
         });
 
-        // One `TurboSHAKE256` reader pair per 64 entries.
-        let mut out = vec![[0u64; 3]; active_len];
-        par_chunks_mut(&mut out, 64, |blk, chunk| {
-            let start = blk * 64;
-            let mut hq = Ts::new(ds::NOISE);
-            hq.absorb(&mask_seed).absorb(b"cmlwe_dist_qpt6_blk").absorb_u64(blk as u64);
-            let mut stq = hq.reader();
-            let mut hp = Ts::new(ds::NOISE);
-            hp.absorb(&mask_seed).absorb(b"cmlwe_dist_po2_blk").absorb_u64(blk as u64);
-            let mut stp = hp.reader();
-            for (off, dst) in chunk.iter_mut().enumerate() {
-                let idx = start + off;
-                let u_arr = [jr.offset_share0((y_q[idx] + neg_au[0][idx]) % Q_PT6), neg_au[1][idx], neg_au[2][idx]];
-                *dst = jr.round_authenticated(idx, u_arr, &mut stq, &mut stp);
-            }
-        });
+        let u0: Vec<u64> = (0..active_len)
+            .map(|idx| jr.offset_share0((y_q[idx] + neg_au[0][idx]) % Q_PT6))
+            .collect();
+        let td_params = jr.to_threshold_params().expect("valid Q_PT6 threshold decrypt params");
+        let out = crate::threshold_decrypt::networked_round_phase_shares_3pc(
+            &td_params,
+            [&u0, &neg_au[1], &neg_au[2]],
+            true,
+            &mask_seed,
+        )
+        .expect("networked 3PC Ext2 threshold rounding failed");
         Ok(out)
     }
 }

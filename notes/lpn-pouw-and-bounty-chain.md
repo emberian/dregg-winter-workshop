@@ -52,7 +52,7 @@ GPU outputs (`C'` and `MineStats` — best ticket, coordinates, winners, subtile
 
 ## 4. End-to-End Benchmarks: 5-Plane MLWE `PTQ1_0` vs. 1-Plane `LPN-PoUW`
 
-All rows verified exact against cleartext `X * W` (`exact: true`) and all `PTQ1_0` blocks passed `Q5` and `GF(M31)` admissibility (`full >= 127`, `off32 >= 24`, `kron16 >= 12`). `MLWE5` uses `d_LWE = 2048` (`Q5 = 2^39.49`); `LPN-PoUW` uses deployed `n1 = 1024`, `t = 437` (`K = 5120`) and `t = 1681` (`K = 17408`), `-130.0` dual bits.
+All rows verified exact against cleartext `X * W` (`exact: true`) and all `PTQ1_0` blocks passed `Q5` and `GF(M31)` admissibility (`full >= 127`, `off32 >= 24`, `kron16 >= 12`). Historical benchmark rows below measured `MLWE5` at `d_LWE = 2048` (`Q5 = 2^39.49`; current deployed `D_LWE5 = 2560` clears 168.6b quantum); `LPN-PoUW` uses deployed `n1 = 1024`, `t = 437` (`K = 5120`) and `t = 1681` (`K = 17408`), `-130.0` dual bits.
 
 ### 4.1 AMD Radeon RX 6750 XT (Mesa RADV, real Ternary-Bonsai-2.5-27B weights)
 

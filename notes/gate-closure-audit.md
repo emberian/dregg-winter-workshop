@@ -153,12 +153,11 @@ the spike only; `validation/` runs `C = 1` with `α_t = 1`.
   asserted when the tables are built (`benches/src/lib.rs:365`).
 - `H_max = 511` (`63205b1`): `spikes/ozaki_subring_matrix_boot_spike.py` asserts `h_i32_m256 == 511` and that
   `H = 512` overflows `int32`; `notes/crosspollinated-ozaki-subring-matrix-fhe.md` states `H_max = 511`.
-- Lazy-MAC guard (`63205b1`): `rtl/p61_systolic_pe.v` has the `ovf == 127` pre-fold (`guard_sat`) and a 7-bit MAC
-  counter (`cnt_fold`). `rtl/check_guard_mutants.sh` (`4d1f9b0`, log `validation/results/rtl_guard_mutants.log`):
-  the committed PE passes the Verilator cosimulation, and with the pre-fold tied off it fails. With only the counter
-  tied off it still passes. The pre-fold alone keeps the 68-bit accumulator wrap-free for any `K` (if `ovf ≤ 126`,
-  base plus product `< 2^68`), so the counter costs area and changes no output. Removing it would change the
-  synthesized figures in `paper2/`, so it stays until the RTL is re-synthesized.
+- Lazy-MAC guard (`63205b1`, cleaned up): `rtl/p61_systolic_pe.v` enforces the 68-bit lazy guard band solely via the
+  hardware `ovf == 127` pre-fold (`guard_sat`). The redundant 7-bit `mac_guard_cnt_q` / `cnt_fold` counter has been
+  removed (`889 -> 882` `FDRE`s/PE, `1,000 -> 955` LCs/PE; `14,224 -> 14,112` `FDRE`s and `15,952 -> 15,008` LCs per
+  `4x4` tile under `rtl/synth_check.ys`), and `rtl/check_guard_mutants.sh` verifies both `rtl/tb_p61_pe.cpp` and the
+  functional 4x4 tile testbench `rtl/tb_p61_tile.cpp` pass on `real` and fail on `nosat` (`validation/results/rtl_guard_mutants.log`).
 
 ## Open items (2026-11-30)
 
@@ -169,5 +168,6 @@ the spike only; `validation/` runs `C = 1` with `α_t = 1`.
 - **G1b.** Mechanize, or test, that `Z[ζ_{2 n_Y}] ⊗ O_M` admits no public splitting.
 - **G3b.** A simulation proof of one corrupted custodian's whole lift view; the PCG pads' uniformity is assumed.
 - **G4.** The connector-noise identity is tested on sampled noise (`connector_readout_noise_is_the_row_times_the_client_noise`), not mechanized.
-- **RTL.** The 7-bit MAC counter in `rtl/p61_systolic_pe.v` is redundant next to the `ovf == 127` pre-fold; removing
-  it needs the RTL re-synthesized and the `paper2/` area figures updated.
+- **RTL (closed).** Removed redundant `mac_guard_cnt_q` / `cnt_fold` from `rtl/p61_systolic_pe.v`, added full
+  `rtl/tb_p61_tile.cpp` Verilator cosimulation + `nosat` mutation checks across both PE and 4x4 tile, and re-synthesized
+  (`validation/results/rtl_synth_check.log`, `validation/results/rtl_guard_mutants.log`).

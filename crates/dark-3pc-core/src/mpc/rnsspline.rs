@@ -327,12 +327,14 @@ pub(super) fn payload_len(t: &VecSplineTable) -> usize {
 }
 
 /// Dealt bits per element: the `F + 1` bits of `S` (none for `F = 0`, where `S = 0`), then the hint `c2`.
+#[cfg(test)]
 fn dealt_bits(fb: usize) -> usize {
     if fb == 0 { 1 } else { fb + 2 }
 }
 
 /// Squared values per element in the batched check: the bits, `A_0`, `C_lambda +- A_0` (payload length above 1),
 /// and `s r_low` (degree 2). The point check `I + r_top = K_dpf (1 - u_0[0])` is linear, saving one square per element.
+#[cfg(test)]
 fn squared_per_elem(t: &VecSplineTable) -> usize {
     let l = payload_len(t);
     dealt_bits(t.frac_bits) + 1 + if l > 1 { 2 } else { 0 } + (l == 3) as usize
@@ -344,6 +346,7 @@ fn squared_per_elem(t: &VecSplineTable) -> usize {
 /// the square tuples' MAC corrections (per squared value) and the combined `alpha^2` term (per call); the squares'
 /// openings (6 words for a dealt bit, whose share at the square dealer the key dealer computes, 10 for the others) with
 /// the coin seed riding in that round (per call); the single-element zero test's hand-over (per call).
+#[cfg(test)]
 pub(super) fn gate_bytes(t: &VecSplineTable, n: usize) -> Vec<(&'static str, u64)> {
     let l = payload_len(t);
     let n = n as u64;

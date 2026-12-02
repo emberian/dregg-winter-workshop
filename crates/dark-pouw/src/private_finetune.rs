@@ -393,7 +393,7 @@ pub fn plan_base_round(params: &BaseSecurityParams, w: &IntWeight, entries: usiz
     let var_e = 0.75 * (w.col_l2sq_max.max(1) as f64);
     let b_e = 3.0 * (w.wmax.max(1) as f64);
     let wc_e = 3.0 * (w.col_l1_max.max(1) as f64);
-    let mut db = 2u32;
+    let mut db = 4u32;
     while db <= 36 {
         let tau = ((1u64 << db) / 4) as f64 - 1.0;
         if tau > wc_e || (tau > 0.0 && bernstein_log2(var_e, b_e, tau) <= target_log2) {
@@ -456,6 +456,14 @@ impl FlexBaseKey {
             s
         });
         Self { identity: Arc::new(()), k, params, shares, batches: BatchCounter::default(), rows_used: crate::xof::key_row_budget("flex-mlwe", &own, seeds.is_fixed_for_benchmark()) }
+    }
+
+    pub fn rows_used(&self) -> u64 {
+        self.rows_used.used()
+    }
+
+    pub fn is_durable(&self) -> bool {
+        self.rows_used.is_durable()
     }
 
     pub fn precompute_hints(&self, w: &IntWeight) -> [FlexBaseHint; 3] {
@@ -827,20 +835,14 @@ pub fn decrypt_base_settled_3pc(
     let mut mask = Ts::new(ds::NOISE);
     mask.absorb(&seeds.draw(b"flex_base/round_mask")).absorb(&ct.seed_a).absorb_u64(ct.batch);
     let mask_seed = mask.digest();
-    let blocks = par_map(len.div_ceil(64), |blk| {
-        let mut hq = Ts::new(ds::NOISE);
-        hq.absorb(&mask_seed).absorb(b"cmlwe_dist_qpt6_blk").absorb_u64(blk as u64);
-        let mut stq = hq.reader();
-        let mut hp = Ts::new(ds::NOISE);
-        hp.absorb(&mask_seed).absorb(b"cmlwe_dist_po2_blk").absorb_u64(blk as u64);
-        let mut stp = hp.reader();
-        let start = blk * 64;
-        let end = (start + 64).min(len);
-        (start..end)
-            .map(|idx| jr.round_authenticated(idx, [u_shares[0][idx], u_shares[1][idx], u_shares[2][idx]], &mut stq, &mut stp))
-            .collect::<Vec<[u64; 3]>>()
-    });
-    let shares: Vec<[u64; 3]> = blocks.into_iter().flatten().collect();
+    let td_params = jr.to_threshold_params().map_err(|e| format!("threshold decrypt params: {e:?}"))?;
+    let shares = crate::threshold_decrypt::networked_round_phase_shares_3pc(
+        &td_params,
+        [&u_shares[0], &u_shares[1], &u_shares[2]],
+        true,
+        &mask_seed,
+    )
+    .map_err(|e| format!("networked 3PC Ext2 threshold rounding failed: {e:?}"))?;
     let round_ms = t1.elapsed().as_secs_f64() * 1e3;
     Ok((shares, custodian_ms, round_ms))
 }

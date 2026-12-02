@@ -54,6 +54,23 @@ impl RowLedger {
             .clone()
     }
 
+    /// Durable file-backed counter of secret `id` under `label`, stored in [`state_dir`] if configured,
+    /// otherwise `$XDG_STATE_HOME/hfhss/rows` or `$HOME/.local/state/hfhss/rows` (created if missing).
+    /// Never silently falls back to process memory.
+    pub fn shared_default_durable(label: &str, id: &[u8; 32]) -> Arc<Self> {
+        if let Some(dir) = state_dir() {
+            return Self::shared_at(dir, label, id);
+        }
+        let dir = std::env::var_os("XDG_STATE_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
+            .expect("configure the sample ledger state directory (set_state_dir or XDG_STATE_HOME/HOME)")
+            .join("hfhss/rows");
+        std::fs::create_dir_all(&dir).expect("create sample ledger directory");
+        Self::shared_at(&dir, label, id)
+    }
+
     /// Durable file-backed counter of secret `id` under `label` in the configured [`state_dir`].
     /// Refuses to fall back to process memory when [`set_state_dir`] has not been called.
     pub fn shared_durable(label: &str, id: &[u8; 32]) -> std::io::Result<Arc<Self>> {
