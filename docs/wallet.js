@@ -68,12 +68,11 @@
         const chains = account.chains || w.chains || [];
         const want = preferredChain || "solana:devnet";
         chain =
-          chains.find((c) => c === want) ||
+          chains.find((c) => c === want && ["solana:devnet","solana:testnet","solana:localnet"].includes(c)) ||
           chains.find((c) => c === "solana:devnet") ||
           chains.find((c) => c === "solana:testnet") ||
-          chains.find((c) => String(c).startsWith("solana:") && c !== "solana:mainnet") ||
-          chains.find((c) => String(c).startsWith("solana:")) ||
-          "solana:devnet";
+          chains.find((c) => c === "solana:localnet");
+        if (!chain) throw new Error("Wallet requires a development cluster account");
         this.publicKeyBytes = toPubkeyBytes(account.publicKey || account.address);
         this.publicKeyBase58 = root.dreggCrypto.bytesToBase58(this.publicKeyBytes);
         this.chain = chain;

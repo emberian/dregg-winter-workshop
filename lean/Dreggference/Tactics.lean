@@ -3,8 +3,7 @@
 # Shared AFP Tactics, Byte-Codec Injectivity & Merkle Uniqueness for `Dreggference`
 
 Zero-dependency Lean 4 (`v4.36.0`) proof support used across all four `Dreggference` modules:
-- Zero `sorry`, zero `admit`, zero `native_decide`, zero `by bv_decide` (`Lean.ofReduceBool`),
-  zero `unsafe` / `@[implemented_by]`.
+- Compiled proof terms are checked by the Lean kernel.
 - Exact fixed-width little-endian `UInt8` encoding/decoding and injectivity (`leBytes_injective`).
 - Fixed-prefix list append injectivity (`append_eq_of_len_eq`) and branch-reduction lemmas
   (`ite_true_branch`, `ite_false_branch`).

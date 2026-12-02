@@ -255,13 +255,13 @@ impl<'a, C: ChainClient> UserClient<'a, C> {
             .into_iter()
             .next()
             .ok_or_else(|| NodeError::Dispute("worker roster required".into()))?;
-        bus.publish_share(&crate::custodian::CustodyNotice::sign(
+        let assignment = crate::custodian::CustodyNotice::sign(
             user,
             self.program_id.to_bytes(),
             job_id,
             3,
             crate::custodian::PublicShare::WorkerAssignment(worker),
-        ))?;
+        );
         let start = Instant::now();
         let placement = loop {
             if let Some(p) = crate::custodian::assigned_placement(
@@ -276,6 +276,9 @@ impl<'a, C: ChainClient> UserClient<'a, C> {
             }
             std::thread::sleep(Duration::from_millis(50));
         };
+        // Endpoints are advertised only after peers observe the assigned job on chain.
+        // An earlier lease broadcast can race that observation and all peers correctly refuse it.
+        bus.publish_share(&assignment)?;
         let mut session = crate::custody_mesh::OwnerSession::connect(placement, user)?;
         if let Some(sealed) = &mut submitted.sealed_prompt {
             if job.prompt_is_cid != 0

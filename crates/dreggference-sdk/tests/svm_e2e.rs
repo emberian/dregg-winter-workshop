@@ -3843,12 +3843,10 @@ fn consumes_matching_column_court_verdict_once() {
         wrong.accounts[11].pubkey = fake;
         send_tx_err(&mut env.svm, &[wrong], &user, &[&user]);
     }
-    send_tx(
-        &mut env.svm,
-        std::slice::from_ref(&consume),
-        &user,
-        &[&user],
-    );
+    // A third party can relay the verdict; the opener retains both deposit and bounty.
+    let mut relayed = consume.clone();
+    relayed.accounts[0].pubkey = env.authority.pubkey();
+    send_tx(&mut env.svm, &[relayed], &env.authority, &[&env.authority]);
     assert_eq!(read_job(&env, 0).status, JobStatus::Slashed as u8);
     assert!(job.committee.iter().all(|pk| {
         let b = read_member(&env, pk);
