@@ -57,6 +57,25 @@ class DarkFba(unittest.TestCase):
         self.assertEqual(self.client.vm.get_balance(recipient), before + rent)
         self.assertIsNone(self.client.vm.get_account(state.pubkey()))
 
+    def test_settled_batch_observation_period(self):
+        batch, ticket = Keypair(), Keypair()
+        recipient = self.client.payer.pubkey()
+        self.client.allocate(batch, 77, self.client.program)
+        self.client.allocate(ticket, 44, self.client.program)
+        book = encode([(True, 40, 1), (False, 20, 1)])
+        rows = struct.pack("<H", 2)
+        digest = hashlib.sha256(BOOK + bytes(batch.pubkey()) + rows + book).digest()
+        state = meta(batch.pubkey(), True, True)
+        self.client.call(bytes([0]) + rows + digest, [state], signers=[batch])
+        self.clear((batch.pubkey(), self.client.upload(book)), 20, 20, [1, 1])
+        self.client.call(bytes([4]), [state, meta(ticket.pubkey(), True, True)], signers=[batch, ticket])
+        close = [state, meta(recipient, True), meta(ticket.pubkey(), True)]
+        self.client.call(bytes([3]), close, signers=[batch], error="InvalidInstructionData")
+        self.client.vm.warp_to_slot(self.client.vm.get_clock().slot + 1500)
+        self.client.call(bytes([3]), close, signers=[batch])
+        self.assertIsNone(self.client.vm.get_account(batch.pubkey()))
+        self.assertIsNone(self.client.vm.get_account(ticket.pubkey()))
+
     def freeze(self, orders, fills=None, upload=True):
         key = Keypair()
         book = encode(orders)

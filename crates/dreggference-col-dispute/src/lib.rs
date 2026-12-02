@@ -20,7 +20,7 @@ const GROUPS: usize = K / GROUP;
 const BLOCK: usize = 28;
 const TILE_BYTES: usize = GROUP * (BLOCK + 1);
 pub const CACHE_SIZE: usize = 45 + GROUPS * (BLOCK + 1);
-pub const JOB_SIZE: usize = 166;
+pub const JOB_SIZE: usize = 198;
 pub const ROW_DOMAIN: &[u8] = b"dreggference/Bc-i40/v1";
 const CACHE: &[u8] = b"PTC1";
 const JOB: &[u8] = b"PTJ1";
@@ -217,16 +217,72 @@ fn process(id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramRe
     if !state.owned_by(id) || !state.is_writable() {
         return Err(ProgramError::InvalidAccountOwner);
     }
+    // Initialization requires the state keypair. Its signature also authorizes rent recovery.
+    if *tag == 5 {
+        let (recipient, source_accounts) = rest.split_first_mut().ok_or(BAD)?;
+        {
+            let data = state.try_borrow()?;
+            if data.len() == JOB_SIZE && &data[..4] == JOB && data[166..198] != [0; 32] {
+                let [source] = source_accounts else {
+                    return Err(BAD);
+                };
+                if source.address().as_ref() != &data[166..198] {
+                    return Err(BAD);
+                }
+                let job = source.try_borrow()?;
+                // The versioned payment job stores (case, opener, deadline) in its final 72 bytes.
+                if !job.is_empty()
+                    && (job.get(..8) != Some(b"DRGJOB02")
+                        || job.len() < 72
+                        || &job[job.len() - 72..job.len() - 40] == state.address().as_ref())
+                {
+                    return Err(BAD);
+                }
+            } else if !source_accounts.is_empty() {
+                return Err(BAD);
+            }
+        }
+        if !args.is_empty()
+            || !state.is_signer()
+            || !recipient.is_writable()
+            || recipient.address() == state.address()
+        {
+            return Err(BAD);
+        }
+        let balance = recipient
+            .lamports()
+            .checked_add(state.lamports())
+            .ok_or(BAD)?;
+        recipient.set_lamports(balance);
+        return state.close();
+    }
     let signer = state.is_signer();
     let mut dst = state.try_borrow_mut()?;
     match (tag, rest) {
         // Freeze model root, N, M, input-row tree and claimant before signing any output.
-        (0, []) if args.len() == 104 && signer => {
+        (0, []) if args.len() == 136 && signer => {
             let n = u32le(&args[32..36]);
             if n == 0 || n % GROUP as u32 != 0 || u32le(&args[36..40]) == 0 {
                 return Err(BAD);
             }
-            initialize(&mut dst, JOB, JOB_SIZE, args)
+            initialize(&mut dst, JOB, JOB_SIZE, &args[..104])?;
+            dst[166..198].copy_from_slice(&args[104..]);
+            Ok(())
+        }
+        // The escrow job PDA authenticates the response already attested on chain.
+        // Consumers must match the source job address as well as both roots.
+        (6, [job]) if args.len() == 136 && signer && job.is_signer() => {
+            if u32le(&args[32..36]) == 0
+                || u32le(&args[32..36]) % 128 != 0
+                || u32le(&args[36..40]) == 0
+            {
+                return Err(BAD);
+            }
+            initialize(&mut dst, JOB, JOB_SIZE, &args[..104])?;
+            dst[108..140].copy_from_slice(&args[104..]);
+            dst[140] = 1;
+            dst[166..198].copy_from_slice(job.address().as_ref());
+            Ok(())
         }
         (1, [claimant]) if args.len() == 32 => {
             if dst.len() != JOB_SIZE || &dst[..4] != JOB || dst[140] != 0 {

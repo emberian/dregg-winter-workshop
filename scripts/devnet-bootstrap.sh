@@ -16,7 +16,7 @@ export PATH="${HOME}/.local/share/solana/install/active_release/bin:${PATH}"
 CLUSTER="localnet"
 RPC_URL=""
 WORK_DIR=""
-PROMPT_TEXT="Confidential prompt: summarize confidential risk posture without exposing inputs."
+PROMPT_FILE=/dev/stdin
 MODE="optimistic"
 CHALLENGE_ERASURE=0
 KEEP_RUNNING=0
@@ -32,7 +32,7 @@ Options:
   --rpc-url <URL>               Override RPC URL (default: http://127.0.0.1:8899 or https://api.devnet.solana.com)
   --work-dir <DIR>              Directory for generated keypairs, logs, PID files, and peer bus
   --authority <KEYPAIR.json>    Use an existing funded authority keypair (recommended for devnet)
-  --prompt <TEXT>               Confidential prompt plaintext to encrypt and submit
+  --prompt-file <PATH>          Private input file (default: stdin)
   --mode <optimistic|eager-pq-vfhe>
                                 Job mode (default: optimistic)
   --challenge-erasure           Issue a live ErasureChallenge and verify the 1,072 B 3-custodian
@@ -49,7 +49,7 @@ while [[ $# -gt 0 ]]; do
         --rpc-url) RPC_URL="$2"; shift 2 ;;
         --work-dir) WORK_DIR="$2"; shift 2 ;;
         --authority) AUTHORITY_KEYPAIR="$2"; shift 2 ;;
-        --prompt) PROMPT_TEXT="$2"; shift 2 ;;
+        --prompt-file) PROMPT_FILE="$2"; shift 2 ;;
         --mode) MODE="$2"; shift 2 ;;
         --challenge-erasure) CHALLENGE_ERASURE=1; shift ;;
         --no-start-validator) START_VALIDATOR=0; shift ;;
@@ -89,6 +89,7 @@ done
 if [[ -z "${WORK_DIR}" ]]; then
     WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/dreggference-${CLUSTER}.XXXXXX")"
 else
+    if [[ -e "${WORK_DIR}" && -n "$(ls -A "${WORK_DIR}")" ]]; then echo "Choose a fresh work directory" >&2; exit 2; fi
     mkdir -p "${WORK_DIR}"
 fi
 mkdir -p "${WORK_DIR}/keys" "${WORK_DIR}/pids" "${WORK_DIR}/logs" "${WORK_DIR}/peer-bus"
@@ -115,20 +116,11 @@ cleanup() {
 trap cleanup EXIT
 
 SO_PATH="${ROOT_DIR}/target/deploy/dreggference_program.so"
-if [[ ! -f "${SO_PATH}" ]]; then
-    echo "[bootstrap] Building SBF program (${SO_PATH})..."
-    (cd "${ROOT_DIR}" && cargo-build-sbf --manifest-path crates/dreggference-program/Cargo.toml --sbf-out-dir target/deploy)
-fi
-
+for crate in dreggference-program dreggference-col-dispute; do
+    (cd "${ROOT_DIR}" && cargo-build-sbf --manifest-path "crates/${crate}/Cargo.toml" --sbf-out-dir target/deploy)
+done
+(cd "${ROOT_DIR}" && cargo build --release -p dreggference-node)
 NODE_BIN="${ROOT_DIR}/target/release/dreggference-node"
-if [[ ! -x "${NODE_BIN}" ]]; then
-    NODE_BIN="${ROOT_DIR}/target/debug/dreggference-node"
-fi
-if [[ ! -x "${NODE_BIN}" ]]; then
-    echo "[bootstrap] Building dreggference-node binary..."
-    (cd "${ROOT_DIR}" && cargo build -p dreggference-node --bin dreggference-node)
-    NODE_BIN="${ROOT_DIR}/target/debug/dreggference-node"
-fi
 
 gen_kp() {
     local dst="$1"
@@ -144,6 +136,7 @@ else
     gen_kp "${AUTH_KP}"
 fi
 PROG_KP="${WORK_DIR}/keys/program.json"
+COURT_KP="${WORK_DIR}/keys/court.json"
 TREASURY_KP="${WORK_DIR}/keys/treasury.json"
 USER_KP="${WORK_DIR}/keys/user.json"
 WORKER_KP="${WORK_DIR}/keys/worker.json"
@@ -152,7 +145,7 @@ C0_KP="${WORK_DIR}/keys/custodian-0.json"
 C1_KP="${WORK_DIR}/keys/custodian-1.json"
 C2_KP="${WORK_DIR}/keys/custodian-2.json"
 
-for kp in "${PROG_KP}" "${TREASURY_KP}" "${USER_KP}" "${WORKER_KP}" "${MINT_KP}" "${C0_KP}" "${C1_KP}" "${C2_KP}"; do
+for kp in "${COURT_KP}" "${PROG_KP}" "${TREASURY_KP}" "${USER_KP}" "${WORKER_KP}" "${MINT_KP}" "${C0_KP}" "${C1_KP}" "${C2_KP}"; do
     gen_kp "${kp}"
 done
 
@@ -167,7 +160,6 @@ AUTH_PK="$(solana-keygen pubkey "${AUTH_KP}")"
 if [[ "${CLUSTER}" == "localnet" && "${START_VALIDATOR}" -eq 1 ]]; then
     echo "[bootstrap] Starting solana-test-validator (ledger: ${WORK_DIR}/ledger)..."
     solana-test-validator \
-        --reset \
         --ledger "${WORK_DIR}/ledger" \
         --rpc-port 8899 \
         --quiet >"${WORK_DIR}/logs/validator.log" 2>&1 &
@@ -182,6 +174,10 @@ if [[ "${CLUSTER}" == "localnet" && "${START_VALIDATOR}" -eq 1 ]]; then
     solana -C "${SOLANA_CFG}" --url "${RPC_URL}" slot >/dev/null
 fi
 
+GENESIS="$(solana -C "${SOLANA_CFG}" --url "${RPC_URL}" genesis-hash)"
+if [[ -z "${GENESIS}" || "${GENESIS}" == 5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d ]]; then
+    echo "Unsupported genesis hash" >&2; exit 1
+fi
 if [[ "${CLUSTER}" == "localnet" ]]; then
     for attempt in 1 2 3 4 5; do
         if solana -C "${SOLANA_CFG}" --url "${RPC_URL}" airdrop 50 "${AUTH_PK}" --commitment confirmed >/dev/null 2>&1; then
@@ -216,6 +212,9 @@ solana -C "${SOLANA_CFG}" --url "${RPC_URL}" -k "${AUTH_KP}" program deploy "${S
     --program-id "${PROG_KP}" \
     --commitment confirmed
 
+solana -C "${SOLANA_CFG}" --url "${RPC_URL}" -k "${AUTH_KP}" program deploy "${ROOT_DIR}/target/deploy/dreggference_col_dispute.so" --program-id "${COURT_KP}" --commitment confirmed
+COURT_ID="$(solana-keygen pubkey "${COURT_KP}")"
+MODEL1_ROOT_HEX="$(head -c 32 "${ROOT_DIR}/tests/fixtures/winning_tile_ptq1_r128.bin" | od -An -tx1 | tr -d ' \n')"
 PROGRAM_ID="$(solana-keygen pubkey "${PROG_KP}")"
 TREASURY_PK="$(solana-keygen pubkey "${TREASURY_KP}")"
 TOKEN_2022_ID="TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
@@ -261,6 +260,7 @@ echo "[bootstrap] Initializing ProtocolConfig & Model #1..."
     --keypair "${AUTH_KP}" \
     --dregg-mint "${DREGG_MINT}" \
     --treasury "${TREASURY_PK}" \
+    --col-dispute-program "${COURT_ID}" \
     --challenge-window-slots 16 \
     --erasure-window-slots 30 \
     --unbond-slots 100 \
@@ -270,6 +270,7 @@ echo "[bootstrap] Initializing ProtocolConfig & Model #1..."
 "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${PROGRAM_ID}" register-model \
     --keypair "${AUTH_KP}" \
     --model-id 1 \
+    --merkle-root-hex "${MODEL1_ROOT_HEX}" \
     --creator "${TREASURY_PK}" \
     --royalty-bps 0
 
@@ -282,13 +283,12 @@ echo "[bootstrap] Bonding 3 Token-2022 \$DREGG custodians..."
     --keypair "${C2_KP}" --dregg-mint "${DREGG_MINT}" --operator-ata "${C2_ATA}" --amount 50000000000
 
 echo "[bootstrap] Starting 3 custodian daemons + 1 permissionless worker daemon over HTTP peer mesh (127.0.0.1:9100..9102)..."
-MODEL1_ROOT_HEX="abababababababababababababababababababababababababababababababab"
 PEER_BASE_PORT="${DREGG_PEER_BASE_PORT:-9100}"
 P0="http://127.0.0.1:${PEER_BASE_PORT}"
 P1="http://127.0.0.1:$((PEER_BASE_PORT + 1))"
 P2="http://127.0.0.1:$((PEER_BASE_PORT + 2))"
 
-"${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${PROGRAM_ID}" custodian \
+"${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${PROGRAM_ID}" custodian --state-dir "${WORK_DIR}/custody-0" \
     --keypair "${C0_KP}" \
     --listen "127.0.0.1:${PEER_BASE_PORT}" \
     --peer-urls "${P1},${P2}" \
@@ -296,7 +296,7 @@ P2="http://127.0.0.1:$((PEER_BASE_PORT + 2))"
     --poll-ms 300 >"${WORK_DIR}/logs/custodian-0.log" 2>&1 &
 echo $! > "${WORK_DIR}/pids/custodian-0.pid"
 
-"${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${PROGRAM_ID}" custodian \
+"${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${PROGRAM_ID}" custodian --state-dir "${WORK_DIR}/custody-1" \
     --keypair "${C1_KP}" \
     --listen "127.0.0.1:$((PEER_BASE_PORT + 1))" \
     --peer-urls "${P0},${P2}" \
@@ -304,7 +304,7 @@ echo $! > "${WORK_DIR}/pids/custodian-0.pid"
     --poll-ms 300 >"${WORK_DIR}/logs/custodian-1.log" 2>&1 &
 echo $! > "${WORK_DIR}/pids/custodian-1.pid"
 
-"${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${PROGRAM_ID}" custodian \
+"${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${PROGRAM_ID}" custodian --state-dir "${WORK_DIR}/custody-2" \
     --keypair "${C2_KP}" \
     --listen "127.0.0.1:$((PEER_BASE_PORT + 2))" \
     --peer-urls "${P0},${P1}" \
@@ -312,16 +312,7 @@ echo $! > "${WORK_DIR}/pids/custodian-1.pid"
     --poll-ms 300 >"${WORK_DIR}/logs/custodian-2.log" 2>&1 &
 echo $! > "${WORK_DIR}/pids/custodian-2.pid"
 
-WORKER_EXTRA=()
-if [[ -n "${DREGG_LLAMA_BIN:-}" && -n "${DREGG_LLAMA_MODEL:-}" ]]; then
-    WORKER_EXTRA+=(--backend llama-dark-pouw --backend-cmd "${DREGG_LLAMA_BIN}" --model-path "${DREGG_LLAMA_MODEL}")
-    if [[ -n "${DREGG_DARK_POUW_HOOK:-}" ]]; then
-        WORKER_EXTRA+=(--dark-pouw-hook "${DREGG_DARK_POUW_HOOK}")
-    fi
-else
-    echo "[bootstrap] NOTE: DREGG_LLAMA_BIN/DREGG_LLAMA_MODEL unset; launching non-LLM CI harness (--backend mock-echo --allow-mock-echo)"
-    WORKER_EXTRA+=(--backend mock-echo --allow-mock-echo)
-fi
+WORKER_EXTRA=(--backend mock-echo --allow-mock-echo)
 if [[ "${MODE}" == "eager-pq-vfhe" ]]; then
     WORKER_EXTRA+=(--vfhe-proof "${ROOT_DIR}/tests/fixtures/ring71_outer_lab_r1.bin")
 fi
@@ -335,8 +326,9 @@ fi
 echo $! > "${WORK_DIR}/pids/worker.pid"
 
 USER_EXTRA=()
+if [[ "${MODE}" == "optimistic" ]]; then USER_EXTRA+=(--settle); fi
 if [[ "${CHALLENGE_ERASURE}" -eq 1 && "${MODE}" == "optimistic" ]]; then
-    USER_EXTRA+=(--challenge-erasure --erasure-realm 42 --erasure-episode 0)
+    USER_EXTRA+=(--challenge-erasure)
 fi
 
 echo "[bootstrap] Submitting live encrypted prompt (mode=${MODE}, challenge_erasure=${CHALLENGE_ERASURE}) and awaiting decrypted response + settlement..."
@@ -344,7 +336,7 @@ echo "[bootstrap] Submitting live encrypted prompt (mode=${MODE}, challenge_eras
     --keypair "${USER_KP}" \
     --model-id 1 \
     --mode "${MODE}" \
-    --prompt "${PROMPT_TEXT}" \
+    --known-worker "$(solana-keygen pubkey "${WORKER_KP}")" --prompt-file "${PROMPT_FILE}" --peer-urls "${P0},${P1},${P2}" \
     --payment-mint "${DREGG_MINT}" \
     --payment-ata "${USER_ATA}" \
     --token-program "${TOKEN_2022_ID}" \
@@ -352,7 +344,6 @@ echo "[bootstrap] Submitting live encrypted prompt (mode=${MODE}, challenge_eras
     --decimals 6 \
     --wait \
     "${USER_EXTRA[@]}" \
-    --settle \
     --poll-ms 300 \
     --timeout-secs 90
 

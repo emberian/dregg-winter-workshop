@@ -76,6 +76,16 @@ pub struct ProgramAccount {
 /// Chain client interface shared identically by `UserClient`, `CustodianNode`, and `WorkerNode`.
 pub trait ChainClient {
     fn get_slot(&self) -> Result<u64, ChainError>;
+    fn wait_for_slot(&mut self, target: u64) -> Result<(), ChainError> {
+        let start = std::time::Instant::now();
+        while self.get_slot()? < target {
+            if start.elapsed() > std::time::Duration::from_secs(60) {
+                return Err(ChainError::Rpc("slot did not advance".into()));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        Ok(())
+    }
     fn get_account_data(&self, address: &Address) -> Result<Option<Vec<u8>>, ChainError>;
     fn get_lamports(&self, address: &Address) -> Result<u64, ChainError>;
     fn get_program_accounts(
@@ -149,7 +159,11 @@ pub trait ChainClient {
             .ok_or_else(|| ChainError::Decode(format!("failed to unpack OperatorBond {operator}")))
     }
 
-    fn fetch_job(&self, program_id: &Address, job_id: u64) -> Result<Option<PromptJob>, ChainError> {
+    fn fetch_job(
+        &self,
+        program_id: &Address,
+        job_id: u64,
+    ) -> Result<Option<PromptJob>, ChainError> {
         let (pda, _) = job_pda(program_id, job_id);
         match self.get_account_data(&pda)? {
             None => Ok(None),
@@ -189,7 +203,9 @@ fn verify_ed25519_precompile_data(data: &[u8]) -> Result<(), ()> {
     if num_sigs == 0 || data[1] != 0 {
         return Err(());
     }
-    let header_end = 2usize.checked_add(num_sigs.checked_mul(14).ok_or(())?).ok_or(())?;
+    let header_end = 2usize
+        .checked_add(num_sigs.checked_mul(14).ok_or(())?)
+        .ok_or(())?;
     if data.len() < header_end {
         return Err(());
     }
@@ -287,7 +303,10 @@ impl LiteSvmChainClient {
         data: Vec<u8>,
         owner: Address,
     ) -> Result<(), ChainError> {
-        let lamports = self.svm.minimum_balance_for_rent_exemption(data.len()).max(1);
+        let lamports = self
+            .svm
+            .minimum_balance_for_rent_exemption(data.len())
+            .max(1);
         let acc = Account {
             lamports,
             data,
@@ -390,6 +409,10 @@ impl Default for LiteSvmChainClient {
 }
 
 impl ChainClient for LiteSvmChainClient {
+    fn wait_for_slot(&mut self, target: u64) -> Result<(), ChainError> {
+        self.svm.warp_to_slot(target);
+        Ok(())
+    }
     fn get_slot(&self) -> Result<u64, ChainError> {
         Ok(self.svm.get_sysvar::<Clock>().slot)
     }
@@ -399,7 +422,11 @@ impl ChainClient for LiteSvmChainClient {
     }
 
     fn get_lamports(&self, address: &Address) -> Result<u64, ChainError> {
-        Ok(self.svm.get_account(address).map(|a| a.lamports).unwrap_or(0))
+        Ok(self
+            .svm
+            .get_account(address)
+            .map(|a| a.lamports)
+            .unwrap_or(0))
     }
 
     fn get_program_accounts(
@@ -435,10 +462,13 @@ impl ChainClient for LiteSvmChainClient {
         let bh = self.svm.latest_blockhash();
         let msg = Message::new_with_blockhash(ixs, Some(&payer.pubkey()), &bh);
         let tx = Transaction::new(signers, msg, bh);
-        let meta = self.svm.send_transaction(tx).map_err(|e| ChainError::TransactionFailed {
-            message: format!("{:?}", e.err),
-            logs: e.meta.logs.join("\n"),
-        })?;
+        let meta = self
+            .svm
+            .send_transaction(tx)
+            .map_err(|e| ChainError::TransactionFailed {
+                message: format!("{:?}", e.err),
+                logs: e.meta.logs.join("\n"),
+            })?;
         for ix in ixs {
             for acc in &ix.accounts {
                 if acc.is_writable {
@@ -541,10 +571,7 @@ impl RpcChainClient {
     }
 
     pub fn get_latest_blockhash(&self) -> Result<Hash, ChainError> {
-        let res = self.rpc_call(
-            "getLatestBlockhash",
-            json!([{"commitment": "confirmed"}]),
-        )?;
+        let res = self.rpc_call("getLatestBlockhash", json!([{"commitment": "confirmed"}]))?;
         let bh_str = res
             .pointer("/value/blockhash")
             .and_then(|v| v.as_str())
@@ -778,9 +805,8 @@ impl ChainClient for RpcChainClient {
 
 /// Derive the canonical Associated Token Account address for `(owner, mint, token_program)`.
 pub fn derive_ata(owner: &Address, mint: &Address, token_program: &Address) -> Address {
-    let ata_prog = Address::new_from_array(
-        spl_associated_token_account_interface::program::ID.to_bytes(),
-    );
+    let ata_prog =
+        Address::new_from_array(spl_associated_token_account_interface::program::ID.to_bytes());
     Address::find_program_address(
         &[owner.as_ref(), token_program.as_ref(), mint.as_ref()],
         &ata_prog,
