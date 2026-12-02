@@ -3,6 +3,8 @@
 //! Every count is fixed by the public parameters and [`ColumnKind`], so [`AkitaProof::from_bytes`]
 //! rejects any string with wrong length, non-canonical field elements, or malformed encodings.
 
+use alloc::vec::Vec;
+
 use dsig_field::ext5::{EXT_BYTES, Ext5};
 
 use crate::outer_lab::OuterLabProof;

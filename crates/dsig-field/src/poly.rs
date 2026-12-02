@@ -6,6 +6,10 @@
 //! `(v[2j], v[2j+1])`.
 
 use crate::ext5::Ext5;
+#[cfg(feature = "alloc")]
+use alloc::vec;
+#[cfg(feature = "alloc")]
+use alloc::vec::Vec;
 use crate::field::Field;
 use crate::fp::Fp;
 use crate::par;

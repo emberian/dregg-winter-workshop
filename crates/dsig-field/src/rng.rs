@@ -55,6 +55,7 @@ impl XofRng {
     }
 
     /// Seeded from `/dev/urandom`.
+    #[cfg(feature = "std")]
     pub fn from_os() -> std::io::Result<Self> {
         use std::io::Read;
         let mut seed = [0u8; 32];
