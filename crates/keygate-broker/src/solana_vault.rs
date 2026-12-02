@@ -19,8 +19,8 @@
 use keygate_core::audit::{AuditEvent, AuditLog};
 use keygate_core::secret::SecretBytes;
 use keygate_solana_policy::{
-    broker_action_signing_digest, AgentVaultAction, EvaluationContext, PolicyAdmissionReceipt,
-    PolicyEngine, PolicyError, PolytopeWitness, SchemaError, SignedVaultPolicy,
+    AgentVaultAction, EvaluationContext, ExecuteTypedActionWire, PolicyAdmissionReceipt,
+    PolicyEngine, PolicyError, PolytopeWitness, SchemaError, SignedVaultPolicy, MAX_ASSETS,
 };
 use ring::signature::{self, Ed25519KeyPair, KeyPair};
 use std::fmt;
@@ -51,33 +51,58 @@ pub enum SolanaVaultError {
 }
 
 /// Output of a successful broker admission & non-possession Ed25519 signature.
+///
+/// `instruction_data` holds the exact `dreggference-agent-vault`
+/// `ExecuteTypedActionArgs` instruction bytes (leading `IX_EXECUTE_TYPED_ACTION`
+/// opcode + canonical action fields + oracle context + primal slacks & Farkas
+/// dual witness), and `signature` is the broker's Ed25519 signature directly
+/// over `instruction_data`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignedVaultAction {
     pub vault_id: [u8; 32],
     pub broker_pubkey: [u8; 32],
     pub action: AgentVaultAction,
     pub pool_id: Option<[u8; 32]>,
+    pub pre_balances: [u64; MAX_ASSETS],
+    pub oracle_prices: [u64; MAX_ASSETS],
+    pub executed_amount_out: u64,
     pub witness: PolytopeWitness,
     pub receipt: PolicyAdmissionReceipt,
+    /// Exact `dreggference-agent-vault` `ExecuteTypedActionArgs` instruction wire bytes.
+    pub instruction_data: Vec<u8>,
+    /// Canonical BLAKE3 digest of `instruction_data`.
     pub signing_digest: [u8; 32],
+    /// Broker Ed25519 signature over the exact `instruction_data` bytes.
     pub signature: [u8; 64],
 }
 
 impl SignedVaultAction {
-    /// Independently recompute the domain-separated signing digest and verify
-    /// the broker's Ed25519 signature.
+    /// Independently reconstruct the canonical `ExecuteTypedActionArgs` wire
+    /// payload, verify exact byte equality with `self.instruction_data` and
+    /// `self.signing_digest`, and verify the broker's Ed25519 signature over
+    /// `self.instruction_data`.
     pub fn verify_signature(&self) -> Result<(), SolanaVaultError> {
-        let expected_digest = broker_action_signing_digest(
-            &self.vault_id,
-            &self.action,
-            &self.witness,
-            &self.receipt,
+        let expected_wire = ExecuteTypedActionWire::from_action_parts(
+            self.action,
+            self.pool_id,
+            self.pre_balances,
+            self.oracle_prices,
+            self.executed_amount_out,
+            self.witness.slacks.clone(),
+            self.witness.dual_weights.clone(),
+            self.witness.dual_dot_b_minus_s,
+            self.witness.dual_dot_at_y_x,
         );
+        let expected_bytes = expected_wire.encode()?;
+        if expected_bytes != self.instruction_data {
+            return Err(SolanaVaultError::InvalidBrokerSignature);
+        }
+        let expected_digest = *blake3::hash(&self.instruction_data).as_bytes();
         if expected_digest != self.signing_digest {
             return Err(SolanaVaultError::InvalidBrokerSignature);
         }
         let pk = signature::UnparsedPublicKey::new(&signature::ED25519, &self.broker_pubkey);
-        pk.verify(&expected_digest, &self.signature)
+        pk.verify(&self.instruction_data, &self.signature)
             .map_err(|_| SolanaVaultError::InvalidBrokerSignature)
     }
 }
@@ -226,18 +251,23 @@ impl SolanaVaultSigner {
     ) -> Result<SignedVaultAction, SolanaVaultError> {
         let mut engine = self.engine.lock().unwrap_or_else(|e| e.into_inner());
         let prepared = engine.prepare(action, ctx)?;
+        let instruction_data = prepared.to_execute_typed_action_wire().encode()?;
+        let signing_digest = *blake3::hash(&instruction_data).as_bytes();
 
         // Audit-before-effect: persist durable audit record BEFORE committing
         // state or producing any Ed25519 signature.
         if let Some((log, uid)) = audit {
             let target = hex::encode(self.vault_id);
             let detail = format!(
-                "tag={} nonce={} slot={} notional_usd={} post_nav_usd={} receipt={}",
+                "tag={} nonce={} slot={} policy_version={} notional_usd={} post_nav_usd={} wire_bytes={} wire_digest={} receipt={}",
                 prepared.action.tag(),
                 prepared.receipt.nonce,
                 prepared.receipt.slot,
+                prepared.policy_version,
                 prepared.receipt.notional_usd,
                 prepared.receipt.post_nav_usd,
+                instruction_data.len(),
+                hex::encode(signing_digest),
                 hex::encode(prepared.receipt.receipt_digest),
             );
             log.append(&AuditEvent::Admin {
@@ -250,16 +280,10 @@ impl SolanaVaultSigner {
             .map_err(|e| SolanaVaultError::AuditFailed(e.to_string()))?;
         }
 
-        let signing_digest = broker_action_signing_digest(
-            &self.vault_id,
-            &prepared.action,
-            &prepared.witness,
-            &prepared.receipt,
-        );
         let kp = Ed25519KeyPair::from_seed_unchecked(self.broker_seed.expose())
             .map_err(|_| SolanaVaultError::CryptoFailure)?;
         let sig_bytes: [u8; 64] = kp
-            .sign(&signing_digest)
+            .sign(&instruction_data)
             .as_ref()
             .try_into()
             .map_err(|_| SolanaVaultError::CryptoFailure)?;
@@ -271,8 +295,12 @@ impl SolanaVaultSigner {
             broker_pubkey: self.broker_pubkey,
             action: prepared.action,
             pool_id: prepared.pool_id,
+            pre_balances: prepared.pre_balances,
+            oracle_prices: prepared.oracle_prices,
+            executed_amount_out: prepared.executed_amount_out,
             witness: prepared.witness,
             receipt: prepared.receipt,
+            instruction_data,
             signing_digest,
             signature: sig_bytes,
         })
