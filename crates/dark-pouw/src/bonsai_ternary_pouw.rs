@@ -674,46 +674,55 @@ fn sub_mod(a: u64, b: u64, p: u64) -> u64 {
     if a >= b { a - b } else { a + p - b }
 }
 
-/// `W * v` over `B61Ext5` (`v` length `N`) for signed `W` (`K x N`): positive and negative parts accumulate
-/// separately in `u128` limbs, 64 terms at a time.
+/// Residue in `[0, p)` of a signed accumulator: `-r` maps to `p - r` (with `0` fixed), matching
+/// `sub_mod(reduce(pos), reduce(neg), p)` on the split accumulators this replaced.
+#[inline]
+fn res_signed_mod(x: i128, p: u64, reduce: impl Fn(u128) -> u64) -> u64 {
+    let r = reduce(x.unsigned_abs());
+    if x < 0 && r != 0 { p - r } else { r }
+}
+
+/// `W * v` over `B61Ext5` (`v` length `N`) for signed `W` (`K x N`): one branchless sign-extended `i128`
+/// accumulator per limb, 64 terms at a time (akapug dpw-settle-lazy-fold: the per-term positive/negative
+/// accumulator select was a data-dependent branch on every ternary weight; `|sum| <= 64 * 127 * (P61 - 1)
+/// < 2^74` stays far inside `i128`, and the folded result is the identical residue).
 fn w_times_ext5(w: &IntWeight, v: &[B61Ext5]) -> Vec<B61Ext5> {
     let n = w.n;
     par_map(w.k, |kk| {
         let row = &w.w[kk * n..(kk + 1) * n];
         let mut tot = [0u64; 5];
         for (rc, vc) in row.chunks(64).zip(v.chunks(64)) {
-            let (mut pos, mut neg) = ([0u128; 5], [0u128; 5]);
+            let mut acc = [0i128; 5];
             for (&s, vx) in rc.iter().zip(vc) {
-                let a = s.unsigned_abs() as u128;
-                let acc = if s >= 0 { &mut pos } else { &mut neg };
+                let sv = s as i128;
                 for (dst, &limb) in acc.iter_mut().zip(&vx.0) {
-                    *dst += a * limb as u128;
+                    *dst = dst.wrapping_add(sv * limb as i128);
                 }
             }
             for l in 0..5 {
-                tot[l] = add_p61(tot[l], sub_mod(reduce_p61_u128(pos[l]), reduce_p61_u128(neg[l]), P61));
+                tot[l] = add_p61(tot[l], res_signed_mod(acc[l], P61, reduce_p61_u128));
             }
         }
         B61Ext5(tot)
     })
 }
 
+/// Same branchless signed fold over `GF(M61)^3` probe columns (`|sum| < 2^74` in `i128`).
 fn w_times_m61x3(w: &IntWeight, v: &[[u64; 3]]) -> Vec<[u64; 3]> {
     let n = w.n;
     par_map(w.k, |kk| {
         let row = &w.w[kk * n..(kk + 1) * n];
         let mut tot = [0u64; 3];
         for (rc, vc) in row.chunks(64).zip(v.chunks(64)) {
-            let (mut pos, mut neg) = ([0u128; 3], [0u128; 3]);
+            let mut acc = [0i128; 3];
             for (&s, vx) in rc.iter().zip(vc) {
-                let a = s.unsigned_abs() as u128;
-                let acc = if s >= 0 { &mut pos } else { &mut neg };
+                let sv = s as i128;
                 for (dst, &limb) in acc.iter_mut().zip(vx) {
-                    *dst += a * limb as u128;
+                    *dst = dst.wrapping_add(sv * limb as i128);
                 }
             }
             for l in 0..3 {
-                tot[l] = add_m61(tot[l], sub_mod(reduce_m61_u128(pos[l]), reduce_m61_u128(neg[l]), M61));
+                tot[l] = add_m61(tot[l], res_signed_mod(acc[l], M61, reduce_m61_u128));
             }
         }
         tot
@@ -788,22 +797,54 @@ pub fn settle_q5_lift(
 
     let wv_p = w_times_ext5(w, &v_p);
     let wv_m = w_times_m61x3(w, &v_m);
+    // Lazy multi-term folds (akapug dpw-settle-lazy-fold): both sides accumulate raw products in `u128`
+    // limbs -- each `< 2^83`, 64 of them `< 2^89` -- and reduce once per 64-term chunk, instead of one
+    // modular add per term. Same residues, bit for bit.
     let rows_ok = par_map(t_tok, |t| {
         let (mut lhs_p, mut rhs_p) = (B61Ext5::ZERO, B61Ext5::ZERO);
         let (mut lhs_m, mut rhs_m) = ([0u64; 3], [0u64; 3]);
-        for (kk, &b) in b_c[t * k..(t + 1) * k].iter().enumerate() {
-            lhs_p = lhs_p.add(wv_p[kk].scale_base(small_res(b, P61)));
-            let bm = small_res(b, M61) as u128;
+        for ((bc, wc), mc) in b_c[t * k..(t + 1) * k].chunks(64).zip(wv_p.chunks(64)).zip(wv_m.chunks(64)) {
+            let (mut ap, mut am) = ([0u128; 5], [0u128; 3]);
+            for ((&b, wp), wm_ch) in bc.iter().zip(wc).zip(mc) {
+                let bp = small_res(b, P61) as u128;
+                let bm = small_res(b, M61) as u128;
+                for l in 0..5 {
+                    ap[l] += bp * wp.0[l] as u128;
+                }
+                for l in 0..3 {
+                    am[l] += bm * wm_ch[l] as u128;
+                }
+            }
+            for l in 0..5 {
+                lhs_p.0[l] = add_p61(lhs_p.0[l], reduce_p61_u128(ap[l]));
+            }
             for l in 0..3 {
-                lhs_m[l] = add_m61(lhs_m[l], reduce_m61_u128(bm * wv_m[kk][l] as u128));
+                lhs_m[l] = add_m61(lhs_m[l], reduce_m61_u128(am[l]));
             }
         }
-        for j in 0..n {
-            let x = y5[t * n + j] as i128 + (Q5 as i128) * (z[t * n + j] as i128);
-            rhs_p = rhs_p.add(v_p[j].scale_base(res_i128_p61(x)));
-            let xm = res_i128_m61(x) as u128;
+        for (((yc, zc), vc), mc) in y5[t * n..(t + 1) * n]
+            .chunks(64)
+            .zip(z[t * n..(t + 1) * n].chunks(64))
+            .zip(v_p.chunks(64))
+            .zip(v_m.chunks(64))
+        {
+            let (mut rp, mut rm) = ([0u128; 5], [0u128; 3]);
+            for (((&yv, &zv), vx), mx) in yc.iter().zip(zc).zip(vc).zip(mc) {
+                let x = yv as i128 + (Q5 as i128) * (zv as i128);
+                let xp = res_i128_p61(x) as u128;
+                let xm = res_i128_m61(x) as u128;
+                for l in 0..5 {
+                    rp[l] += xp * vx.0[l] as u128;
+                }
+                for l in 0..3 {
+                    rm[l] += xm * mx[l] as u128;
+                }
+            }
+            for l in 0..5 {
+                rhs_p.0[l] = add_p61(rhs_p.0[l], reduce_p61_u128(rp[l]));
+            }
             for l in 0..3 {
-                rhs_m[l] = add_m61(rhs_m[l], reduce_m61_u128(xm * v_m[j][l] as u128));
+                rhs_m[l] = add_m61(rhs_m[l], reduce_m61_u128(rm[l]));
             }
         }
         lhs_p == rhs_p && lhs_m == rhs_m
@@ -975,6 +1016,66 @@ mod tests {
         let codes: Vec<i8> = (0..n * k).map(|_| (next() % 3) as i8 - 1).collect();
         let scales: Vec<f32> = (0..n * k / GROUP).map(|_| 0.01 * (0.85 + 0.3 * (next() % 1000) as f32 / 1000.0)).collect();
         IntWeight::from_ternary("toy", &codes, &scales, n, k, lq)
+    }
+
+    /// The branchless signed lazy folds replaced the split positive/negative `u128` accumulators:
+    /// pin that both probe products are bit-identical to the retired reference on a mixed-sign weight.
+    #[test]
+    fn branchless_w_times_matches_split_reference() {
+        use hfhss_benches::{reduce_p61_u128, sub_p61};
+        let (k, n) = (256usize, 129usize); // K a multiple of GROUP; crosses the 64-term chunk boundary both ways
+        let w = toy_weight(k, n, 12, 0xC0FFEE); // toy_weight(k, n) matches `IntWeight{k, n}`
+        let mut s = 0xF00D_u64;
+        let mut next = || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            s
+        };
+        let v_p: Vec<B61Ext5> = (0..n).map(|_| B61Ext5(std::array::from_fn(|_| next() % P61))).collect();
+        let v_m: Vec<[u64; 3]> = (0..n).map(|_| std::array::from_fn(|_| next() % M61)).collect();
+        let ref_times_ext5 = |v: &[B61Ext5]| -> Vec<B61Ext5> {
+            (0..k)
+                .map(|kk| {
+                    let mut tot = [0u64; 5];
+                    for (rc, vc) in w.w[kk * n..(kk + 1) * n].chunks(64).zip(v.chunks(64)) {
+                        let (mut pos, mut neg) = ([0u128; 5], [0u128; 5]);
+                        for (&sv, vx) in rc.iter().zip(vc) {
+                            let a = sv.unsigned_abs() as u128;
+                            let acc = if sv >= 0 { &mut pos } else { &mut neg };
+                            for (dst, &limb) in acc.iter_mut().zip(&vx.0) {
+                                *dst += a * limb as u128;
+                            }
+                        }
+                        for l in 0..5 {
+                            tot[l] = add_p61(tot[l], sub_p61(reduce_p61_u128(pos[l]), reduce_p61_u128(neg[l])));
+                        }
+                    }
+                    B61Ext5(tot)
+                })
+                .collect()
+        };
+        let ref_times_m61x3 = |v: &[[u64; 3]]| -> Vec<[u64; 3]> {
+            (0..k)
+                .map(|kk| {
+                    let mut tot = [0u64; 3];
+                    for (rc, vc) in w.w[kk * n..(kk + 1) * n].chunks(64).zip(v.chunks(64)) {
+                        let (mut pos, mut neg) = ([0u128; 3], [0u128; 3]);
+                        for (&sv, vx) in rc.iter().zip(vc) {
+                            let a = sv.unsigned_abs() as u128;
+                            let acc = if sv >= 0 { &mut pos } else { &mut neg };
+                            for (dst, &limb) in acc.iter_mut().zip(vx) {
+                                *dst += a * limb as u128;
+                            }
+                        }
+                        for l in 0..3 {
+                            tot[l] = add_m61(tot[l], sub_mod(reduce_m61_u128(pos[l]), reduce_m61_u128(neg[l]), M61));
+                        }
+                    }
+                    tot
+                })
+                .collect()
+        };
+        assert_eq!(w_times_ext5(&w, &v_p), ref_times_ext5(&v_p));
+        assert_eq!(w_times_m61x3(&w, &v_m), ref_times_m61x3(&v_m));
     }
 
     #[test]
