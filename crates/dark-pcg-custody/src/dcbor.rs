@@ -121,7 +121,11 @@ fn dec(r: &mut &[u8], depth: usize) -> Option<Cbor> {
         0 => Cbor::Uint(n),
         1 => Cbor::Nint(n),
         2 => Cbor::Bytes(take(r, usize::try_from(n).ok()?)?.to_vec()),
-        3 => Cbor::Text(take(r, usize::try_from(n).ok()?)?.to_vec()),
+        3 => {
+            let bytes = take(r, usize::try_from(n).ok()?)?;
+            std::str::from_utf8(bytes).ok()?;
+            Cbor::Text(bytes.to_vec())
+        }
         4 => {
             let count = usize::try_from(n).ok()?;
             if count > r.len() {
