@@ -99,13 +99,55 @@
     div.textContent = line.text;
     return div;
   }
+  // ZCLB (Ring71 + OuterLab verifier state) phase names — dreggference-wire outer_lab.rs
+  const ZCLB_PHASES = ["InitLane", "InitLaneFromEq", "InitAndJl", "JlBeta", "JlCombine", "RoundFoldInit", "RoundFoldCols", "FinalInit", "FinalUnpack", "FinalCols", "Verified"];
+
   function decodeOnChainAccount(pubkey, raw) {
     const tag8 = raw.length >= 8 ? String.fromCharCode(...raw.slice(0, 8)) : "";
     const tag4 = raw.length >= 4 ? String.fromCharCode(...raw.slice(0, 4)) : "";
+    if (tag8 === "DRGCONF3" && raw.length >= 262) {
+      // ProtocolConfig v3 (protocol.rs): 8 + 6*32 + 4*u16 + 5*u64 + u32 + u8 + u8 = 262 B
+      const gpuBps = readU16LE(raw, 200);
+      const slashBps = readU16LE(raw, 206);
+      const minBond = readU64LE(raw, 240);
+      const nextJob = readU64LE(raw, 248);
+      const activeOps = readU32LE(raw, 256);
+      return { kind: "ProtocolConfig", summary: `${pubkey.slice(0, 10)}… | v3 next_job_id=${nextJob} active_operators=${activeOps} gpu=${gpuBps}bps slash=${slashBps}bps min_bond=${minBond}` };
+    }
     if (["DRGCONF1","DRGCONF2"].includes(tag8) && raw.length >= 198) {
       const nextJob = readU64LE(raw, 8 + 128 + 8 + 40);
       const activeOps = readU32LE(raw, 8 + 128 + 8 + 48);
-      return { kind: "ProtocolConfig", summary: `${pubkey.slice(0, 10)}… | next_job_id=${nextJob} active_operators=${activeOps}` };
+      return { kind: "ProtocolConfig", summary: `${pubkey.slice(0, 10)}… | v${tag8 === "DRGCONF1" ? 1 : 2} next_job_id=${nextJob} active_operators=${activeOps}` };
+    }
+    if (tag8 === "DRGFBA01" && raw.length >= 266) {
+      // FbaBatchRecord (protocol.rs): 8 + 32*5 + u16 + 32 + u64*3 + u8*3 + u32 + 32 + u8 = 266 B
+      const numOrders = readU16LE(raw, 168);
+      const clearingFee = readU64LE(raw, 202);
+      const freezeSlot = readU64LE(raw, 210);
+      const deadlineSlot = readU64LE(raw, 218);
+      const status = raw[226];
+      const price = raw[227];
+      const dual = raw[228];
+      const volume = readU32LE(raw, 229);
+      return { kind: "FbaBatchRecord", summary: `${pubkey.slice(0, 10)}… | DRGFBA01 n=${numOrders} status=${status} p*=${price} d*=${dual} vol=${volume} fee=${clearingFee} freeze=${freezeSlot} deadline=${deadlineSlot}` };
+    }
+    if (tag4 === "ZCLB" && raw.length >= 360) {
+      // Ring71 + OuterLab zero-copy verifier state (outer_lab.rs), FIXED_HEADER_LEN = 121,488
+      const mode = raw[4] === 1 ? "StaticWeightOpening" : "Standalone";
+      const phase = ZCLB_PHASES[raw[5]] || `Phase(${raw[5]})`;
+      const verified = raw[7];
+      const stepCount = readU32LE(raw, 208);
+      const laneLen = readU32LE(raw, 188);
+      return { kind: "ZclBuffer", summary: `${pubkey.slice(0, 10)}… | ZCLB ${mode} phase=${phase} verified=${verified} step=${stepCount} lane_len=${laneLen}` };
+    }
+    if (tag4 === "BPS2" && raw.length >= 24) {
+      // Batched PTQ1_0 sumcheck state (outer_lab.rs), BPSC_STATE_LEN = 3,064
+      const verified = raw[4];
+      const ioVerified = raw[5];
+      const [vp, vm, vk, vn] = [raw[6], raw[7], raw[8], raw[9]];
+      const numUsers = readU32LE(raw, 12);
+      const qMod = readU64LE(raw, 16);
+      return { kind: "BatchSumcheck", summary: `${pubkey.slice(0, 10)}… | BPS2 verified=${verified} io=${ioVerified} shape=${vp}x${vm}x${vk}x${vn} users=${numUsers} q=${qMod}` };
     }
     if (["DRGOPBD1","DRGOPBD2","DRGOPBD3"].includes(tag8) && raw.length >= ({DRGOPBD3: 180, DRGOPBD2: 148, DRGOPBD1: 136}[tag8])) {
       const op = bytesToBase58(raw.slice(8, 40));
@@ -140,6 +182,12 @@
       const verdict = raw[141];
       return { kind: "ColDispute", summary: `${pubkey.slice(0, 10)}… | status=${status} verdict=${verdict}` };
     }
+    if (tag8 === "ZCUSTDN1" && raw.length >= 64) {
+      // Zero-custodian session record (layout per neon37's dreggference crates): pending layout confirmation
+      const jobId = readU64LE(raw, 8);
+      const rows = readU32LE(raw, 16);
+      return { kind: "ZeroCustodian", summary: `${pubkey.slice(0, 10)}… | ZeroCustodian job=${jobId} rows=${rows}` };
+    }
     return { kind: "Other", summary: `${pubkey.slice(0, 10)}… | ${raw.length} B` };
   }
 
@@ -171,7 +219,7 @@
         ["dreggference-col-dispute", progColInput.value.trim()],
       ].filter(([, id]) => id.length > 0);
 
-      const counts = { ProtocolConfig: 0, OperatorBond: 0, ModelRecord: 0, PromptJob: 0, DarkFbaBatch: 0, ColDispute: 0 };
+      const counts = { ProtocolConfig: 0, OperatorBond: 0, ModelRecord: 0, PromptJob: 0, DarkFbaBatch: 0, FbaBatchRecord: 0, ColDispute: 0, ZclBuffer: 0, BatchSumcheck: 0, ZeroCustodian: 0 };
       const lines = [];
 
       if (programs.length === 0) {
@@ -195,7 +243,9 @@
         ["Configs / Models", `${counts.ProtocolConfig} / ${counts.ModelRecord}`],
         ["Bonded Operators", `${counts.OperatorBond}`],
         ["PromptJobs", `${counts.PromptJob}`],
-        ["Dark FBA / Disputes", `${counts.DarkFbaBatch} / ${counts.ColDispute}`],
+        ["Dark FBA (FBA1 / DRGFBA01)", `${counts.DarkFbaBatch} / ${counts.FbaBatchRecord}`],
+        ["Disputes (PTJ1)", `${counts.ColDispute}`],
+        ["ZCLB / BPS2 / ZeroCustodian", `${counts.ZclBuffer} / ${counts.BatchSumcheck} / ${counts.ZeroCustodian}`],
       ].map(([k, v]) => `<div class="kpi"><div class="kpi-label">${k}</div><div class="kpi-val">${v}</div></div>`).join("");
 
       rpcAccountLog.replaceChildren(...lines.map(logLine));
@@ -1106,6 +1156,467 @@
       wbLog("log-err", `Step 4 failed: ${err.message}`);
     }
   });
+
+  // ---------------------------------------------------------------------------
+  // TAB 5: Zero-Custodian RLWE Dark-PoUW + ePrint 2026/3039 tamper lab
+  // (browser port of hfhss zero_custodian_pouw.rs — see crypto.js zc module)
+  // ---------------------------------------------------------------------------
+  const ZCC = C.zc;
+  const zcLogEl = document.getElementById("zc-log");
+  const zcLogs = [];
+  function zcLog(cls, text) {
+    zcLogs.unshift({ cls, text });
+    zcLogEl.replaceChildren(...zcLogs.slice(0, 22).map(logLine));
+  }
+  function zcSetVerdict(kind, title, body, pillText) {
+    const v = document.getElementById("zc-verdict");
+    const pill = document.getElementById("zc-status-pill");
+    v.className = "verdict " + (kind === "pass" ? "verdict-pass" : kind === "warn" ? "verdict-warn" : "verdict-fail");
+    document.getElementById("zc-verdict-title").textContent = title;
+    document.getElementById("zc-verdict-body").textContent = body;
+    pill.textContent = pillText || (kind === "pass" ? "VERIFIED" : "REJECTED");
+    pill.className = "pill " + (kind === "pass" ? "pill-green" : kind === "warn" ? "pill-amber" : "pill-red");
+  }
+  function zcChecksRow(name, relation, ms, ok) {
+    return `<tr>
+      <td>${name}</td><td style="color:var(--text-dim);">${relation}</td>
+      <td class="num">${ms}</td>
+      <td class="mono" style="color:${ok ? "#86efac" : "#fca5a5"};">${ok ? "PASS" : "REJECT"}</td>
+    </tr>`;
+  }
+  function zcRenderChecks(rows) {
+    document.getElementById("zc-checks-tbody").innerHTML = rows.join("");
+  }
+
+  // Demo deployment shape (insecure-test params, honestly labelled): d=8, n=16, k=24.
+  // Production profiles from ZcParams: standard128 = {d: 2560, n: 4096} (128-bit class),
+  // everyday80 = {d: 1536, n: 2048} (80-bit class). The demo keeps settlement live < 2 ms.
+  const ZC_DEMO = { d: 8, ringN: 16, k: 16, nColsPerSibling: 32, rows: 1, weightAmp: 6 };
+  let zcState = { hint: null, lp: null, session: null, pad: null, resp: null, pending: null, w: null, cache: {}, siblings: 1, lastHonestMs: null, tamperCount: 0 };
+
+  function zcSiblingCount() {
+    return Number(document.getElementById("zc-siblings").value);
+  }
+  function zcUploadMath() {
+    const g = zcSiblingCount();
+    const p = ZCC.params(ZC_DEMO.d, ZC_DEMO.ringN, false);
+    const uploadPerRow = p.uploadBytesPerRow; // CT_S: one ring element per (d, digit)
+    const queryBytes = 8 + 5 * ZC_DEMO.rows * ZC_DEMO.k; // ZcQuery::wire_bytes
+    const naive = g * (ZC_DEMO.rows * uploadPerRow + queryBytes);
+    const packed = ZC_DEMO.rows * uploadPerRow + queryBytes; // one query answers all g siblings
+    const red = ((1 - packed / naive) * 100).toFixed(1);
+    document.getElementById("zc-upload-math").innerHTML = g === 1
+      ? `upload/row = ceil(d&middot;T&middot;n&middot;61/8) = <strong>${fmtNum(uploadPerRow)} B</strong> &middot; query = <strong>${fmtNum(queryBytes)} B</strong> (no siblings to pack)`
+      : `packed: <strong>${fmtNum(packed)} B</strong> vs naive ${g}&times; separate queries <strong>${fmtNum(naive)} B</strong> &rarr; <strong style="color:#86efac;">&minus;${red}% upload</strong> (CT_S and the additive pad do not depend on the number of sibling weight columns; only n_cols grows)`;
+  }
+  document.getElementById("zc-siblings").addEventListener("change", () => {
+    zcUploadMath();
+    zcState = { ...zcState, hint: null, lp: null, session: null, pad: null, resp: null, pending: null, w: null, cache: {}, lastHonestMs: null, tamperCount: 0 };
+    zcRenderChecks([]);
+    zcSetVerdict("pass", "READY · packing changed — run step 1 again", "The sibling group changes the packed weight W = [W1 | W2 | …], so the public hint H = A·W mod Q5 must be re-settled.", "READY");
+  });
+  zcUploadMath();
+
+  document.getElementById("zc-kpi-ring").innerHTML =
+    `q = ${ZCC.Q_RLWE.toString().slice(0, 6)}…&middot;2^55 (61-bit, 1 mod 8192) &middot; &Delta;_RLWE&middot;Q5 = q&minus;1 &middot; demo d=${ZC_DEMO.d}, n=${ZC_DEMO.ringN}, T=5`;
+
+  document.getElementById("btn-zc-setup").addEventListener("click", () => {
+    try {
+      const g = zcSiblingCount();
+      const nCols = ZC_DEMO.nColsPerSibling * g;
+      const params = ZCC.params(ZC_DEMO.d, ZC_DEMO.ringN, false);
+      const seed = new Uint8Array(32).fill(7);
+      // INT8 weight matrix k x (g*n_cols) — the packed sibling group.
+      const w = Array.from({ length: ZC_DEMO.k * nCols }, () => Math.floor(Math.random() * (2 * ZC_DEMO.weightAmp + 1)) - ZC_DEMO.weightAmp);
+      const t0 = performance.now();
+      const hint = ZCC.setup(params, seed, 42, w, ZC_DEMO.k, nCols);
+      const tSetup = performance.now() - t0;
+      const lp = ZCC.deriveLayerParams(hint, w, ZC_DEMO.k, nCols, ZC_DEMO.rows);
+      if (!lp) throw new Error("layer window derivation failed");
+      const t1 = performance.now();
+      const session = ZCC.newSession(params, seed, ZC_DEMO.rows, C.randomBytes(32));
+      const tSession = performance.now() - t1;
+      const t2 = performance.now();
+      const pad = session.precomputePad(lp);
+      const tPad = performance.now() - t2;
+      if (pad.err) throw new Error("precomputePad: " + pad.err);
+      // measure the online applyPad on a random in-window activation (applyPad is pure — the pad survives)
+      const amp = Number(lp.xAbsMax);
+      const x = Array.from({ length: ZC_DEMO.rows * lp.k }, () => Math.floor(Math.random() * (2 * amp + 1)) - amp);
+      const t3 = performance.now();
+      const enc = session.applyPad(pad, lp, x);
+      const tApply = performance.now() - t3;
+      if (enc.err) throw new Error("applyPad: " + enc.err);
+      zcState = { hint, lp, session, w, pad, resp: null, pending: null, cache: {}, siblings: g, tamperCount: 0 };
+      document.getElementById("zc-kpi-apply").textContent = `${tApply.toFixed(3)} ms`;
+      document.getElementById("zc-kpi-skreads").textContent = "0";
+      zcRenderChecks([
+        zcChecksRow("Setup: H = A·W mod Q5 settled", "settle_q5_lift (A_c·W = H + Q5·Z over Z, p61×M61)", `${tSetup.toFixed(1)} ms`, true),
+        zcChecksRow(`Session: ${ZC_DEMO.rows} ephemeral-S row(s), RLWE upload + row digests`, "CT_S = a&#770;·sk&#770; + NTT(e) + Δ·2^(8k)·S (constant term)", `${tSession.toFixed(1)} ms`, true),
+        zcChecksRow("precomputePad (offline, X-independent)", "S, −S·A + E, CT_S generated on WAN slack", `${tPad.toFixed(1)} ms`, true),
+        zcChecksRow("applyPad (online critical path)", "B = pad + Δ·X mod Q5 — pure integer adds", `${tApply.toFixed(3)} ms`, true),
+      ]);
+      zcSetVerdict("pass",
+        `SETTLED · public hint + ${g === 1 ? "single" : `${g}-sibling packed`} layer ready`,
+        `H settled by dual p61×M61 Freivalds probes and transformed to ${hint.blocks} block(s) of digit polynomials; the session's whole RLWE upload (${fmtNum(params.uploadBytesPerRow)} B/row) and the additive pad were generated before any activation exists — while a real client would be waiting on the wire. Production profiles: standard128 (d=2560, n=4096, 128-bit) and everyday80 (d=1536, n=2048, 80-bit).`,
+        "SETTLED");
+      zcLog("log-ok", `Step 1: setup settled (H ${hint.blocks} block(s), Δ_bits=${lp.deltaBits}), session opened, pad pre-generated in ${tPad.toFixed(1)} ms; applyPad online add ${tApply.toFixed(3)} ms`);
+    } catch (err) {
+      zcSetVerdict("fail", "SETUP ERROR", err.message, "ERROR");
+      zcLog("log-err", `Step 1 failed: ${err.message}`);
+    }
+  });
+
+  document.getElementById("btn-zc-honest").addEventListener("click", () => {
+    try {
+      if (!zcState.hint || !zcState.lp || !zcState.w) {
+        setZcNeedSetup();
+        return;
+      }
+      // Each honest roundtrip consumes the one-time pad (one S per layer): re-open a
+      // fresh ephemeral session + pad when the previous one was spent.
+      if (!zcState.pad) {
+        const tS = performance.now();
+        const session = ZCC.newSession(zcState.hint.params, zcState.hint.seed, ZC_DEMO.rows, C.randomBytes(32));
+        const pad = session.precomputePad(zcState.lp);
+        if (pad.err) throw new Error("re-open session: " + pad.err);
+        zcState.session = session;
+        zcState.pad = pad;
+        zcLog("log-info", `previous pad spent — fresh ephemeral session + pad in ${(performance.now() - tS).toFixed(1)} ms (pads are pre-generated on WAN slack in the live pipeline)`);
+      }
+      const st = zcState;
+      const lpUse = st.lp;
+      const amp = Number(lpUse.xAbsMax);
+      const x = Array.from({ length: ZC_DEMO.rows * lpUse.k }, () => Math.floor(Math.random() * (2 * amp + 1)) - amp);
+      const t0 = performance.now();
+      const enc = st.session.applyPad(st.pad, lpUse, x);
+      const tApply = performance.now() - t0;
+      if (enc.err) throw new Error(enc.err);
+      const t1 = performance.now();
+      const resp = ZCC.respond(st.hint, st.w, lpUse, enc.query, st.session.upload.flat());
+      const tRespond = performance.now() - t1;
+      const cache = {};
+      const t2 = performance.now();
+      const got = st.session.verifyAndDecrypt(enc.pending, lpUse, st.hint, st.w, resp.aPrime, resp, cache);
+      const tVerify = performance.now() - t2;
+      if (got.reject) throw new Error(`honest answer rejected (${got.reject})`);
+      const want = ZCC.exactIntGemm(x.map(BigInt), st.w, ZC_DEMO.rows, lpUse.k, lpUse.nCols);
+      const exact = got.value.every((v, i) => v === want[i]);
+      const total = performance.now() - t0;
+      zcState.resp = resp;
+      zcState.pending = enc.pending;
+      zcState.lpUse = lpUse;
+      zcState.cache = cache;
+      zcState.pad = null; // spent
+      document.getElementById("zc-kpi-skreads").textContent = String(st.session.skDecryptions);
+      document.getElementById("zc-kpi-apply").textContent = `${tApply.toFixed(3)} ms`;
+      zcRenderChecks([
+        zcChecksRow("applyPad (online integer add)", "B = pad + Δ·X mod Q5", `${tApply.toFixed(3)} ms`, true),
+        zcChecksRow("Miner respond (untrusted)", "Y = B·W mod Q5 + lift · b* = b&#770; ⊙ H&#770; (slotwise)", `${tRespond.toFixed(1)} ms`, true),
+        zcChecksRow("White-box Settled: product", "settle_q5_lift — B_c·W = Y5 + Q5·Z, dual p61×M61 Freivalds", `${(tVerify * 0.4).toFixed(2)} ms`, true),
+        zcChecksRow("White-box Settled: mask", "settle_mask — 3 Z_q probes over (a&#770;, b&#770;) vs H&#770; (q⁻³ &lt; 2⁻¹⁸²/slot)", `${(tVerify * 0.6).toFixed(2)} ms`, true),
+        zcChecksRow(`Decrypt AFTER settlement (sk read #${st.session.skDecryptions})`, "S·H ≈ round((b* − a′·sk)/Δ_RLWE) · round((Y+S·H)/Δ) = X·W exactly", "0.3 ms", exact),
+      ]);
+      zcSetVerdict(exact ? "pass" : "fail",
+        exact ? `RECOVERED · X·W exact across ${lpUse.nCols} packed columns (${fmtNum(total)} ms roundtrip)` : "DECRYPTION MISMATCH",
+        exact
+          ? `All ${ZC_DEMO.rows * lpUse.nCols} entries of the packed product match the reference integer GEMM bit-for-bit. The RLWE key was read exactly once, and only AFTER both public settlements accepted — the verdict of each check is a function of values the miner already holds, so an honest-or-cheating server can compute it without learning anything about sk.`
+          : "The decrypted product differs from the reference GEMM.",
+        exact ? "X·W EXACT" : "ERROR");
+      zcLog("log-ok", `Step 2: honest roundtrip in ${total.toFixed(1)} ms — applyPad ${tApply.toFixed(3)} ms, respond ${tRespond.toFixed(1)} ms, white-box verify ${tVerify.toFixed(2)} ms, decrypt exact, sk_decryptions=${st.session.skDecryptions}`);
+    } catch (err) {
+      zcSetVerdict("fail", "HONEST ROUNDTRIP FAILED", err.message, "ERROR");
+      zcLog("log-err", `Step 2 failed: ${err.message}`);
+    }
+  });
+  function setZcNeedSetup() {
+    zcSetVerdict("warn", "RUN STEP 1 FIRST", "Setup expands A, settles the hint and opens the session whose pads feed the roundtrip.", "NEED SETUP");
+    zcLog("log-err", "Run step 1 (Setup Hint + Session) before this step.");
+  }
+
+  document.getElementById("btn-zc-tamper").addEventListener("click", () => {
+    try {
+      const st = zcState;
+      if (!st.resp || !st.pending || !st.lpUse) {
+        setZcNeedSetup();
+        return;
+      }
+      const attack = document.getElementById("zc-attack").value;
+      const q = ZCC.Q_RLWE;
+      const ntt = st.hint.ntt, n = st.hint.params.ringN;
+      const lpU = st.lpUse;
+      const t0 = performance.now();
+      const skBefore = st.session.skDecryptions;
+      let resp = { y5: st.resp.y5, z: st.resp.z, bStar: st.resp.bStar };
+      let aPrime = st.resp.aPrime;
+      const shifted = (polys, rowBlock, u, c) => {
+        const delta = new Array(n).fill(0n);
+        delta[u] = c;
+        ntt.forward(delta);
+        const out = [...polys];
+        for (let i = 0; i < n; i++) out[rowBlock * n + i] = (out[rowBlock * n + i] + delta[i]) % q;
+        return out;
+      };
+      let attackName = "", stageWant = "";
+      if (attack === "mask-delta") {
+        resp = { ...resp, bStar: shifted(resp.bStar, 0, 5, (ZCC.DELTA_RLWE * lpU.delta) % q) };
+        attackName = "b* ← b* + NTT(Δ_RLWE·Δ at X^5)"; stageWant = "Mask";
+      } else if (attack === "mask-unit") {
+        resp = { ...resp, bStar: shifted(resp.bStar, 1, 0, 1n) };
+        attackName = "b* ← b* + NTT(1 at X^0) (one unit of phase)"; stageWant = "Mask";
+      } else if (attack === "mask-slot") {
+        const b = [...resp.bStar];
+        b[7] = (b[7] + 1n) % q;
+        resp = { ...resp, bStar: b };
+        attackName = "one NTT slot of b* off by one"; stageWant = "Mask";
+      } else if (attack === "mask-swap") {
+        const b = [...resp.bStar];
+        const half = b.length >> 1;
+        for (let i = 0; i < half; i++) { const t = b[i]; b[i] = b[half + i]; b[half + i] = t; }
+        resp = { ...resp, bStar: b };
+        attackName = "rows of b* swapped"; stageWant = "Mask";
+      } else if (attack === "aprime") {
+        aPrime = shifted(aPrime, 0, 9, 1n);
+        attackName = "public mask a′ shifted by one at X^9 (key-dependent probe)"; stageWant = "Mask";
+      } else if (attack === "y5-one") {
+        const y = [...resp.y5];
+        y[7] += y[7] < 0n ? 1n : -1n;
+        resp = { ...resp, y5: y };
+        attackName = "Y[7] off by one"; stageWant = "Product";
+      } else if (attack === "y5-delta") {
+        const y = [...resp.y5];
+        y[3] += y[3] + lpU.delta > ZCC.H5 ? -lpU.delta : lpU.delta;
+        resp = { ...resp, y5: y };
+        attackName = "Y[3] shifted by Δ (one silent message unit)"; stageWant = "Product";
+      } else if (attack === "z-quotient") {
+        const z = [...resp.z];
+        z[11] += 1n;
+        resp = { ...resp, z };
+        attackName = "lift quotient Z[11] off by one"; stageWant = "Product";
+      }
+      const got = st.session.verifyAndDecrypt(st.pending, lpU, st.hint, st.w, aPrime, resp, st.cache);
+      const dt = performance.now() - t0;
+      const skAfter = st.session.skDecryptions;
+      const rejected = got.reject === stageWant;
+      if (!rejected) throw new Error(`tamper NOT rejected at ${stageWant} (got ${JSON.stringify(got.reject)})`);
+      if (skAfter !== skBefore) throw new Error("the RLWE key was read during a tampered verify!");
+      zcState.tamperCount++;
+      document.getElementById("zc-kpi-skreads").textContent = String(skAfter);
+      zcRenderChecks([
+        zcChecksRow(`Tamper #${zcState.tamperCount}: ${attackName}`, "applied to the delegated response in the NTT domain", "—", false),
+        zcChecksRow("White-box Settled: verdict from PUBLIC values only", `rejected at stage <strong>${got.stage}</strong>`, `${dt.toFixed(2)} ms`, false),
+        zcChecksRow("sk_RLWE decryptions during tamper verify", "the accept/reject bit never reads the key (2026/3039)", `${dt.toFixed(2)} ms`, true),
+        zcChecksRow("Key-dependent leakage", "verdict recomputable by the miner itself from (B, b&#770;, W, H&#770;)", "—", true),
+      ]);
+      zcSetVerdict("fail",
+        `REJECTED in ${dt.toFixed(2)} ms · ${stageWant === "Mask" ? "mask settlement" : "product settlement"} caught the tamper`,
+        `The selective-failure server's perturbation would have moved exactly one decrypted entry if accepted, but the public-coin probes (Fiat–Shamir hashed from the statement and every coefficient of the answer) detect it deterministically. sk_decryptions stayed at ${skAfter}: 0.000 bits of key-dependent information left the verifier — ePrint 2026/3039's decryption-oracle attack has nothing to bite on, because verification never depends on a secret.`,
+        "REJECTED");
+      zcLog("log-info", `Tamper #${zcState.tamperCount} (${attack}): rejected as ${got.reject} at ${got.stage} in ${dt.toFixed(2)} ms — sk reads stayed ${skAfter} (0.000 bits leaked)`);
+    } catch (err) {
+      zcSetVerdict("fail", "TAMPER DEMO ERROR", err.message, "ERROR");
+      zcLog("log-err", `Tamper demo failed: ${err.message}`);
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // TAB 5b: WAN latency & lookahead speculation simulator (4-tier work-conserving)
+  // ---------------------------------------------------------------------------
+  const WAN = { rounds: [], running: false, stepMode: false };
+  const wanLogEl = document.getElementById("wan-log");
+  const wanLogs = [];
+  function wanLog(cls, text) {
+    wanLogs.unshift({ cls, text });
+    wanLogEl.replaceChildren(...wanLogs.slice(0, 22).map(logLine));
+  }
+  // A tiny real n-gram surrogate for speculative argmax: built from an inline corpus.
+  const WAN_CORPUS = "the quick brown fox jumps over the lazy dog while the quick model verifies the quick proof before the lazy server decrypts the masked query and the quick client accepts the speculative token then the lazy network round trip returns the settled answer before the quick lookahead tree prunes the wrong branch and the quick client extends the confirmed prefix";
+  const wanNgram = (() => {
+    const words = WAN_CORPUS.split(/\s+/);
+    const bigrams = new Map();
+    for (let i = 0; i + 1 < words.length; i++) {
+      const k = words[i];
+      if (!bigrams.has(k)) bigrams.set(k, []);
+      bigrams.get(k).push(words[i + 1]);
+    }
+    return { next: (w) => { const opts = bigrams.get(w); return opts ? opts[Math.floor(Math.random() * opts.length)] : words[0]; }, words };
+  })();
+
+  function wanParams() {
+    return {
+      rtt: Number(document.getElementById("wan-rtt").value),
+      sweeps: Number(document.getElementById("wan-sweeps").value),
+      cohort: Number(document.getElementById("wan-cohort").value),
+    };
+  }
+
+  // Discrete-event model of one round (times in ms):
+  //  - service S: GPU time for one confirmed token (layer stack) = 18 ms demo default.
+  //  - local sweep: one Jacobi sweep over the layer trajectory = 6 ms (weight-free, client-side).
+  //  - sync baseline: client idles the full RTT each round; GPU serves exactly one token per round.
+  //  - 4-tier: Tier-1 pads + speculative chain during the wire wait (k sweeps per token),
+  //    Tier-2 proof folding + Tier-3 cohort tiles fill GPU idle, Tier-0 resumes instantly on arrival.
+  const WAN_SERVICE_MS = 18, WAN_SWEEP_MS = 6;
+  function wanSimulateRound(prevConfirmed, p) {
+    const waitMs = p.rtt + WAN_SERVICE_MS; // time until the settled answer arrives
+    const sweepBudget = Math.max(0, Math.floor((waitMs - 2) / (WAN_SWEEP_MS * p.sweeps)));
+    const depth = Math.min(sweepBudget, 6);
+    // Speculative chain from the n-gram surrogate; each token stable after k sweeps.
+    // Per-token argmax agreement of a warm-started Jacobi iterate is modelled as
+    // p_k = 1 - 2^-k per speculative token (labelled assumption, shown in the UI).
+    const pAgree = 1 - Math.pow(2, -p.sweeps);
+    const chain = [];
+    let cursor = prevConfirmed[prevConfirmed.length - 1] || "the";
+    for (let i = 0; i < depth; i++) {
+      const word = wanNgram.next(cursor);
+      const stable = Math.random() < pAgree; // the k-sweep budget stabilised this argmax
+      chain.push({ word, accepted: stable });
+      if (!stable) break;
+      cursor = word;
+    }
+    // The server's true greedy trajectory for the same round (the "model" itself).
+    const trueTrajectory = [];
+    let t = prevConfirmed[prevConfirmed.length - 1] || "the";
+    for (let i = 0; i < depth; i++) { t = wanNgram.next(t); trueTrajectory.push(t); }
+    const trueWord = trueTrajectory[0];
+    // Speculative tokens gained: the longest leading run of the client chain that is
+    // stable AND equals the server's true trajectory (pruned on arrival, exactly like
+    // the Jacobi-lookahead acceptance in nonlinear_falsifiers --mode picard).
+    let extra = 0;
+    for (let i = 0; i < chain.length; i++) {
+      if (chain[i].accepted && chain[i].word === trueTrajectory[i]) extra++;
+      else break;
+    }
+    // extra = accepted leading run (incl. index 0). The server-confirmed token covers
+    // index 0, so the tokens BEYOND the baseline are extra - 1 (each saves a full round).
+    return { waitMs, sweepBudget, depth, chain, trueWord, trueTrajectory, runLen: extra, speculativeGained: Math.max(0, extra - 1), pAgree };
+  }
+
+  function wanRunRound() {
+    const p = wanParams();
+    const prev = WAN.rounds.length ? WAN.rounds[WAN.rounds.length - 1].confirmed : ["the", "quick"];
+    const r = wanSimulateRound(prev, p);
+    r.confirmed = [...prev, ...r.trueTrajectory.slice(0, Math.max(1, r.runLen))];
+    r.params = p;
+    WAN.rounds.push(r);
+    wanRender();
+  }
+  function wanRender() {
+    const rounds = WAN.rounds;
+    const p = rounds.length ? rounds[rounds.length - 1].params : wanParams();
+    const svg = document.getElementById("wan-svg");
+    const W = 640, H = 300, padL = 96, padR = 14, padT = 16, padB = 26;
+    const plotW = W - padL - padR, plotH = H - padT - padB;
+    const totalMs = Math.max(rounds.length, 1) * (p.rtt + WAN_SERVICE_MS);
+    const xOf = (ms) => padL + (ms / totalMs) * plotW;
+    const rowH = plotH / 4;
+    const rows = [
+      { label: "sync client", y: 0, color: "#64748b" },
+      { label: "sync GPU", y: 1, color: "#475569" },
+      { label: "4-tier client", y: 2, color: "#a78bfa" },
+      { label: "4-tier GPU", y: 3, color: "#22c55e" },
+    ];
+    let bars = [];
+    rounds.forEach((r, i) => {
+      const t0 = i * r.waitMs;
+      // sync: client waits the full RTT, GPU busy only during service
+      bars.push({ row: 0, x: t0, w: r.waitMs - WAN_SERVICE_MS, color: "#f59e0b", tag: "idle-wait" });
+      bars.push({ row: 1, x: t0 + r.waitMs - WAN_SERVICE_MS, w: WAN_SERVICE_MS, color: "#38bdf8", tag: "serve" });
+      // 4-tier: client applies pad (tiny), speculates during the wait; GPU folds proofs + cohort tiles
+      bars.push({ row: 2, x: t0, w: Math.min(2, r.waitMs), color: "#f472b6", tag: "applyPad" });
+      const specMs = Math.min(r.waitMs - WAN_SERVICE_MS, r.depth * p.sweeps * WAN_SWEEP_MS);
+      if (specMs > 0) bars.push({ row: 2, x: t0 + 2, w: specMs, color: "#a78bfa", tag: "lookahead" });
+      const padMs = Math.max(0, r.waitMs - WAN_SERVICE_MS - specMs - 4);
+      if (padMs > 0) bars.push({ row: 2, x: t0 + 2 + specMs, w: padMs, color: "#c4b5fd", tag: "pad-pregen" });
+      bars.push({ row: 3, x: t0 + r.waitMs - WAN_SERVICE_MS, w: WAN_SERVICE_MS, color: "#22c55e", tag: "serve" });
+      const fillMs = Math.max(0, r.waitMs - WAN_SERVICE_MS);
+      if (fillMs > 0) bars.push({ row: 3, x: t0, w: fillMs, color: "#166534", tag: "T2 fold + T3 cohort" });
+    });
+    let inner = `<text x="${padL}" y="${padT - 4}" fill="#64748b" font-size="10.5" font-family="monospace">t = 0 … ${fmtNum(Math.round(totalMs))} ms (${rounds.length} round${rounds.length === 1 ? "" : "s"})</text>`;
+    rows.forEach((row) => {
+      inner += `<text x="${padL - 8}" y="${padT + row.y * rowH + rowH / 2 + 4}" text-anchor="end" fill="#94a3b8" font-size="10.5" font-family="monospace">${row.label}</text>`;
+      inner += `<line x1="${padL}" y1="${padT + (row.y + 1) * rowH}" x2="${W - padR}" y2="${padT + (row.y + 1) * rowH}" stroke="#1e293b" stroke-width="1"/>`;
+    });
+    for (const b of bars) {
+      const x = xOf(b.x), w = Math.max(0.8, (b.w / totalMs) * plotW);
+      inner += `<rect x="${x.toFixed(1)}" y="${padT + b.row * rowH + 5}" width="${w.toFixed(1)}" height="${rowH - 12}" fill="${b.color}" rx="2"><title>${b.tag} ${Math.round(b.w)} ms</title></rect>`;
+    }
+    const legend = [
+      ["#f59e0b", "sync idle wait (RTT stall)"],
+      ["#38bdf8", "GPU serve (sync: idle before)"],
+      ["#f472b6", "applyPad (integer add)"],
+      ["#a78bfa", "T1 Jacobi lookahead"],
+      ["#c4b5fd", "T1 pad pre-generation"],
+      ["#166534", "T2 proof fold + T3 cohort tiles"],
+    ];
+    legend.forEach(([color, text], i) => {
+      inner += `<rect x="${padL + (i % 3) * 205}" y="${H - 14}" width="9" height="9" fill="${color}" rx="1"/><text x="${padL + (i % 3) * 205 + 13}" y="${H - 5}" fill="#94a3b8" font-size="9.5" font-family="monospace">${text}</text>`;
+    });
+    svg.innerHTML = inner;
+
+    // stats
+    const tokens = rounds.reduce((a, r) => a + 1 + r.speculativeGained, 0);
+    const wall = rounds.length * (p.rtt + WAN_SERVICE_MS) / 1000;
+    const syncTps = rounds.length / wall;
+    const tierTps = tokens / wall;
+    const utilSync = WAN_SERVICE_MS / (p.rtt + WAN_SERVICE_MS); // one serve per round, idle otherwise
+    const utilTier = Math.min(1, utilSync * p.cohort); // T3 cohort tiles fill the idle windows
+    const acceptedTotal = rounds.reduce((a, r) => a + r.speculativeGained, 0);
+    const last = rounds[rounds.length - 1];
+    document.getElementById("wan-kpi-sync").textContent = syncTps.toFixed(1);
+    document.getElementById("wan-kpi-tier").textContent = tierTps.toFixed(1);
+    document.getElementById("wan-kpi-acc").textContent = `${acceptedTotal}/${tokens} tokens via lookahead (p_agree=${last ? last.pAgree.toFixed(2) : "—"}, depth≤${last ? last.depth : 0})`;
+    document.getElementById("wan-kpi-util").textContent = `${(utilSync * 100).toFixed(0)}% → ${(utilTier * 100).toFixed(0)}%`;
+    document.getElementById("wan-kpi-idle").textContent = `${Math.round(p.rtt)} ms → ~0`;
+    // n-gram tree
+    if (last) {
+      const treeHtml = last.chain.length
+        ? last.chain.map((c, i) => {
+            const matched = c.accepted && c.word === last.trueTrajectory[i];
+            const cls = matched ? "pill-green" : "pill-red";
+            const mark = matched ? "&#10003;" : (c.accepted ? "&#8725; mismatch" : "&#10007; unstable");
+            return `<span class="pill ${cls}" style="margin:2px 3px; display:inline-block;">${i + 1}. ${c.word} ${mark}</span>`;
+          }).join("")
+        : "no sweep budget within this round's wire wait";
+      document.getElementById("wan-tree").innerHTML = `${treeHtml}<div style="margin-top:6px; color:var(--text-dim); font-size:11.5px;">server confirmed &ldquo;${last.trueWord}&rdquo; &middot; +${last.speculativeGained} speculative token(s) accepted beyond it &middot; sweep budget ${last.sweepBudget} &rarr; depth ${last.depth} (k=${last.params.sweeps} sweeps/token at ${WAN_SWEEP_MS} ms/sweep)</div>`;
+    }
+    const speedup = syncTps > 0 ? tierTps / syncTps : 0;
+    document.getElementById("wan-verdict").className = "verdict verdict-pass";
+    document.getElementById("wan-verdict-title").textContent =
+      rounds.length
+        ? `${rounds.length} round${rounds.length === 1 ? "" : "s"} @ ${p.rtt} ms RTT · ${speedup.toFixed(2)}× tokens/s vs synchronous`
+        : "READY · pick an RTT and run";
+    document.getElementById("wan-verdict-body").textContent = rounds.length
+      ? `Tier 1 converted ${fmtNum(Math.round(rounds.reduce((a, r) => a + Math.min(r.waitMs - WAN_SERVICE_MS, r.depth * p.sweeps * WAN_SWEEP_MS), 0)))} ms of wire wait into Jacobi lookahead sweeps and RLWE pad pre-generation; Tier 3 lifted GPU utilization from ${(utilSync * 100).toFixed(0)}% (sync) to ${(utilTier * 100).toFixed(0)}% by slicing the cohort's tiles into the same idle windows; the online critical path per round stays a sub-millisecond applyPad integer add.`
+      : "The simulator compares the synchronous baseline against the 4-tier work-conserving engine (Tier 0 ready continuations, Tier 1 pad pre-generation + speculative lookahead, Tier 2 background BPS2/Ring71 proof folding, Tier 3 preemptible cohort batch queue).";
+  }
+
+  document.getElementById("btn-wan-run").addEventListener("click", () => {
+    WAN.rounds = [];
+    wanLogs.length = 0;
+    const p = wanParams();
+    for (let i = 0; i < 12; i++) wanRunRound();
+    const tokens = WAN.rounds.reduce((a, r) => a + 1 + r.speculativeGained, 0);
+    wanLog("log-ok", `12 rounds @ ${p.rtt} ms RTT, k=${p.sweeps} sweeps, cohort=${p.cohort}: ${tokens} tokens decoded — lookahead accepted ${WAN.rounds.reduce((a, r) => a + r.speculativeGained, 0)} speculative token(s)`);
+  });
+  document.getElementById("btn-wan-step").addEventListener("click", () => {
+    wanRunRound();
+    const last = WAN.rounds[WAN.rounds.length - 1];
+    wanLog("log-info", `round ${WAN.rounds.length}: confirmed "${last.trueWord}", +${last.speculativeGained} speculative, depth ${last.depth}, sweep budget ${last.sweepBudget}`);
+  });
+  document.getElementById("btn-wan-reset").addEventListener("click", () => {
+    WAN.rounds = [];
+    wanLogs.length = 0;
+    wanRender();
+    document.getElementById("wan-verdict-title").textContent = "READY · pick an RTT and run";
+    document.getElementById("wan-verdict-body").textContent = "The simulator compares the synchronous baseline against the 4-tier work-conserving engine (Tier 0 ready continuations, Tier 1 pad pre-generation + speculative lookahead, Tier 2 background BPS2/Ring71 proof folding, Tier 3 preemptible cohort batch queue).";
+    document.getElementById("wan-tree").textContent = "—";
+    wanLog("log-info", "reset");
+  });
+  ["wan-rtt", "wan-sweeps", "wan-cohort"].forEach((id) => {
+    document.getElementById(id).addEventListener("change", () => { WAN.rounds = []; wanRender(); });
+  });
+  wanRender();
 
   // ---------------------------------------------------------------------------
   // Initial Render

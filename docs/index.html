@@ -59,7 +59,7 @@
       </div>
 
       <div class="rpc-status-row">
-        <span id="rpc-status-text">Ready to inspect the recorded SBF trace and verify the auction and receipt fixtures. Select Devnet or Localnet and click Query Live Accounts to inspect on-chain PDAs (DRGCONF2, DRGOPBD2, DRGMODL1, DRGJOB02, FBA1, PTJ1).</span>
+        <span id="rpc-status-text">Ready to inspect the recorded SBF trace and verify the auction and receipt fixtures. Select Devnet or Localnet and click Query Live Accounts to inspect on-chain PDAs (DRGCONF3, DRGOPBD3, DRGJOB03, DRGFBA01, FBA1, PTJ1, ZCLB, BPS2).</span>
         <span class="mono" id="rpc-slot-text">slot: —</span>
       </div>
 
@@ -99,6 +99,10 @@
       <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="tab-workbench">
         <span>4. Offline Envelope Workbench</span>
         <span class="pill pill-green">DFCT / DFRS</span>
+      </button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="tab-zc">
+        <span>5. Zero-Custodian RLWE Dark-PoUW + WAN Lookahead</span>
+        <span class="pill pill-violet">0 custodians</span>
       </button>
     </nav>
 
@@ -462,6 +466,176 @@
               Under <strong>3-of-3 additive secret sharing</strong>, if even <strong>1 of 3 custodians</strong> honestly deletes and refreshes, any <strong>2 colluding RAM snapshots</strong> are statistically independent of the erased episode. If <strong>all 3 collude and snapshot RAM</strong>, offline reconstruction is possible — defense rests on independent bonded operators.
             </div>
           </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 5: Zero-Custodian RLWE Dark-PoUW + ePrint 2026/3039 verify-before-decrypt + WAN lookahead -->
+    <section id="tab-zc" class="tab-panel" role="tabpanel">
+      <div class="grid-4">
+        <div class="kpi">
+          <div class="kpi-label">RLWE Ring (100% Real BigInt Arithmetic)</div>
+          <div class="kpi-val" style="font-size:15px;">R_q = Z_q[X]/(X^n+1)</div>
+          <div class="kpi-sub" id="zc-kpi-ring">q = 61-bit NTT prime · n &middot; d &middot; T=5</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Dual White-Box Settlement</div>
+          <div class="kpi-val">p61 &times; M61 Freivalds</div>
+          <div class="kpi-sub">Q5-lift product + 3&times;Z_q mask probes &lt; 2<sup>-182</sup>/slot</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">sk_RLWE Decryptions (Tamper Path)</div>
+          <div class="kpi-val" id="zc-kpi-skreads">0</div>
+          <div class="kpi-sub" id="zc-kpi-leak">0.000 bits leaked &middot; verify-before-decrypt</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Online Critical Path (applyPad)</div>
+          <div class="kpi-val" id="zc-kpi-apply">&mdash;</div>
+          <div class="kpi-sub">integer add &middot; pads pre-generated on WAN slack</div>
+        </div>
+      </div>
+
+      <div class="grid-2 section-gap">
+        <div class="card">
+          <h2>
+            <span>Zero-Custodian RLWE-Unmasked Dark-PoUW</span>
+            <span class="pill pill-violet" id="zc-status-pill">READY</span>
+          </h2>
+          <p class="subtitle">
+            Exact browser port of <span class="mono">hfhss/crates/dark-pouw/src/zero_custodian_pouw.rs</span> (zero dependencies, pure <span class="mono">BigInt</span>):
+            one client, one untrusted miner, <strong>no committee and no client-side hint</strong>. The public matrix <span class="mono">A</span> is fixed per registered weight,
+            the hint <span class="mono">H = A&middot;W mod Q5</span> is public, and the client's secret <span class="mono">S</span> is ephemeral. Each scalar
+            <span class="mono">S[m,d]</span> rides as a <strong>constant-term RLWE ciphertext</strong> of <span class="mono">R_q</span> (no automorphisms, no key switching):
+            a constant times <span class="mono">h(X)</span> scales coefficient-by-coefficient with no negacyclic wrap, so the miner's whole mask evaluation is one
+            slotwise product against digit-decomposed hint polynomials.
+          </p>
+
+          <div class="field" style="margin-bottom:10px;">
+            <label for="zc-siblings">Sibling-Group Single-Query Packing (matmuls sharing one input &mdash; cf. @akapug PR&nbsp;#6 grouping)</label>
+            <select id="zc-siblings">
+              <option value="1" selected>1 sibling (single weight matrix)</option>
+              <option value="2">2 siblings &mdash; MLP (gate | up) SwiGLU</option>
+              <option value="3">3 siblings &mdash; Attention (Q | K | V)</option>
+              <option value="6">6 siblings &mdash; full layer (Q|K|V + o) &amp; (gate|up) packed</option>
+            </select>
+          </div>
+
+          <div class="kpi" style="margin-bottom:10px;">
+            <div class="kpi-label">Upload per row of S (b&#770; at 61 bits/coefficient + query B at 5 B/entry)</div>
+            <div style="font-size:12.5px; margin-top:4px;" id="zc-upload-math">&mdash;</div>
+          </div>
+
+          <div class="btn-row" style="margin-bottom: 12px;">
+            <button type="button" class="btn btn-primary" id="btn-zc-setup">1. Setup Hint + Session (precompute pads)</button>
+            <button type="button" class="btn btn-good" id="btn-zc-honest">2. Honest Roundtrip &rarr; X&middot;W exact</button>
+          </div>
+          <div class="btn-row" style="margin-bottom: 12px;">
+            <select id="zc-attack" style="max-width:min(340px, 100%); flex:1 1 240px;">
+              <option value="mask-delta" selected>b* shifted by DELTA_RLWE&middot;&Delta; @coeff 5 (one silent message unit)</option>
+              <option value="mask-unit">b* shifted by one unit of phase</option>
+              <option value="mask-slot">one NTT slot of b* off by one</option>
+              <option value="mask-swap">rows of b* swapped</option>
+              <option value="aprime">public mask a&prime; shifted by one (key-dependent probe)</option>
+              <option value="y5-one">Y off by one (product leg)</option>
+              <option value="y5-delta">Y shifted by &Delta; (one message unit)</option>
+              <option value="z-quotient">lift quotient Z off by one</option>
+            </select>
+            <button type="button" class="btn btn-danger" id="btn-zc-tamper" style="white-space:normal; min-height:34px; flex:1 1 100%;">Simulate ePrint 2026/3039 Selective-Failure Server Tamper</button>
+          </div>
+
+          <div class="verdict verdict-pass" id="zc-verdict">
+            <div class="verdict-title" id="zc-verdict-title">READY &middot; one client, one untrusted miner, zero custodians</div>
+            <div id="zc-verdict-body">Run step 1 to expand the public A, settle H = A&middot;W mod Q5 as digit polynomials, and open an ephemeral-S session whose RLWE upload is generated before any activation exists.</div>
+          </div>
+
+          <h3>Live Settlement Ledger</h3>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>Check (all public values)</th><th>Relation</th><th class="num">Time</th><th>Result</th></tr>
+              </thead>
+              <tbody id="zc-checks-tbody"></tbody>
+            </table>
+          </div>
+
+          <h3 style="margin-top: 14px;">Zero-Custodian Transcript</h3>
+          <div class="log-box" id="zc-log"></div>
+        </div>
+
+        <div class="card">
+          <h2>
+            <span>WAN Latency &amp; Lookahead Speculation Simulator</span>
+            <span class="pill pill-amber" id="wan-status-pill">4-tier work-conserving</span>
+          </h2>
+          <p class="subtitle">
+            A delay-tolerant continuation engine over the live Zero-Custodian pipeline: while a masked query is <em>on the wire</em> for arbitrary
+            50&nbsp;ms&ndash;3,000&nbsp;ms Tor/mixnet RTT, the client pre-generates the next one-time RLWE pads (<span class="mono">S, &minus;S&middot;A+E, CT_S</span> are 100% input-independent!),
+            the GPU worker pre-evaluates the X-independent mask products <span class="mono">CT_S &odot; H&#770;</span>, and weight-free Jacobi lookahead speculation
+            (warm-started sweeps over the layer trajectory, cf. <span class="mono">nonlinear_falsifiers --mode picard</span>) builds an n-gram token tree that is
+            pruned against the settled answer the moment it arrives.
+          </p>
+
+          <div class="grid-3" style="margin-bottom:10px;">
+            <div class="field">
+              <label for="wan-rtt">WAN Round-Trip Time (ms)</label>
+              <select id="wan-rtt">
+                <option value="50" selected>50 ms (datacenter WAN)</option>
+                <option value="120">120 ms (coast-to-coast)</option>
+                <option value="500">500 ms (Tor 1-hop)</option>
+                <option value="1200">1,200 ms (mixnet)</option>
+                <option value="2000">2,000 ms (high-delay mixnet)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="wan-sweeps">Jacobi sweeps to stable argmax (k)</label>
+              <select id="wan-sweeps">
+                <option value="1">1 sweep (warm start, easy layer)</option>
+                <option value="2" selected>2 sweeps (typical warm-started row)</option>
+                <option value="3">3 sweeps</option>
+                <option value="5">5 sweeps (cold start)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="wan-cohort">CohortBatcher cohort size (users/round)</label>
+              <select id="wan-cohort">
+                <option value="1">1 (dedicated)</option>
+                <option value="4" selected>4</option>
+                <option value="16">16</option>
+                <option value="64">64</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="btn-row" style="margin-bottom: 12px;">
+            <button type="button" class="btn btn-primary" id="btn-wan-run">Run 12-Round Simulation</button>
+            <button type="button" class="btn" id="btn-wan-step">Step 1 Round</button>
+            <button type="button" class="btn" id="btn-wan-reset">Reset</button>
+          </div>
+
+          <div class="verdict verdict-pass" id="wan-verdict">
+            <div class="verdict-title" id="wan-verdict-title">READY &middot; pick an RTT and run</div>
+            <div id="wan-verdict-body">The simulator compares the synchronous baseline against the 4-tier work-conserving engine (Tier&nbsp;0 ready continuations, Tier&nbsp;1 pad pre-generation + speculative lookahead, Tier&nbsp;2 background BPS2/Ring71 proof folding, Tier&nbsp;3 preemptible cohort batch queue).</div>
+          </div>
+
+          <div class="chart-box" style="margin-top:10px;">
+            <svg id="wan-svg" viewBox="0 0 640 300" role="img" aria-label="WAN pipeline timeline, synchronous baseline versus 4-tier work-conserving engine"></svg>
+          </div>
+
+          <div class="grid-4" style="margin-top:10px;">
+            <div class="kpi"><div class="kpi-label">Tokens/s &mdash; synchronous</div><div class="kpi-val" id="wan-kpi-sync">&mdash;</div><div class="kpi-sub">1 token per RTT + service</div></div>
+            <div class="kpi"><div class="kpi-label">Tokens/s &mdash; 4-tier + lookahead</div><div class="kpi-val" id="wan-kpi-tier">&mdash;</div><div class="kpi-sub" id="wan-kpi-acc">&mdash;</div></div>
+            <div class="kpi"><div class="kpi-label">GPU worker utilization</div><div class="kpi-val" id="wan-kpi-util">&mdash;</div><div class="kpi-sub">Tier 3 cohort queue + Tier 2 folding</div></div>
+            <div class="kpi"><div class="kpi-label">Idle stall (client critical path)</div><div class="kpi-val" id="wan-kpi-idle">&mdash;</div><div class="kpi-sub">applyPad integer-add online</div></div>
+          </div>
+
+          <h3 style="margin-top: 14px;">Speculative n-Gram Tree (latest round)</h3>
+          <div class="kpi">
+            <div class="kpi-label">Confirmed (&#10003;) vs pruned (&#10007;) speculative tokens &mdash; Jacobi-stable argmax chain</div>
+            <div style="font-size:13px; margin-top:6px; word-break:break-word;" id="wan-tree">&mdash;</div>
+          </div>
+
+          <h3 style="margin-top: 14px;">WAN Pipeline Transcript</h3>
+          <div class="log-box" id="wan-log"></div>
         </div>
       </div>
     </section>
