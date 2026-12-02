@@ -848,7 +848,10 @@ impl OuterLabVerifyState {
         let _ = index_proof_rounds(&stmt.plan, raw_proof)?;
         let rp0 = stmt.plan.rounds[0];
         let total_lane = rp0.arity.checked_mul(rp0.bw).ok_or(OuterLabError::Shape)?;
-        let lane = vec![Ring71Coeff::ZERO; total_lane];
+        let mut lane = Vec::new();
+        lane.try_reserve_exact(total_lane)
+            .map_err(|_| OuterLabError::Shape)?;
+        lane.resize(total_lane, Ring71Coeff::ZERO);
         Ok(Box::new(Self {
             round: 0,
             transcript: Box::new(Transcript::new(&stmt.protocol)),

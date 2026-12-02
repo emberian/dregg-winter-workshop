@@ -778,6 +778,7 @@ fn e2e_eager_pq_vfhe_real_ring71_outer_lab_proof_in_sbf() {
             break;
         }
     }
+    assert!(step_cus.len() <= 22);
     let max_step_cu = *step_cus.iter().max().unwrap();
     let total_verify_cu: u64 = step_cus.iter().sum();
     println!(
@@ -1026,6 +1027,19 @@ fn e2e_erasure_receipt_verification_and_timeout_slashing() {
     assert_eq!(bond_after.bonded_amount, bond_before.bonded_amount - expected_slash);
     assert_eq!(bond_after.slashed_count, 1);
     assert_eq!(bond_after.epochs_clean, 0);
+    let before = token_balance(&env.svm, &user_usdc);
+    let refund = dreggference_sdk::ix_refund_slashed_job(
+        &env.program_id,
+        &user.pubkey(),
+        1,
+        Some((&user_usdc, &env.usdc_mint, &token_program_address())),
+    );
+    send_tx(&mut env.svm, std::slice::from_ref(&refund), &user, &[&user]);
+    assert_eq!(
+        token_balance(&env.svm, &user_usdc) - before,
+        job1.escrow_amount
+    );
+    send_tx_err(&mut env.svm, &[refund], &user, &[&user]);
 }
 
 #[test]
@@ -1153,13 +1167,10 @@ fn e2e_winning_tile_r32_verification_and_ptq1_stacked_h_slashing() {
     );
     send_tx(
         &mut env.svm,
-        &[ix_submit_prompt_token(
+        &[ix_submit_prompt_sol(
             &env.program_id,
             &user.pubkey(),
             1,
-            &user_usdc,
-            &env.usdc_mint,
-            &token_program_address(),
             &SubmitPromptArgs {
                 model_id: 11,
                 mode: JobMode::Optimistic as u8,
@@ -1220,11 +1231,19 @@ fn e2e_winning_tile_r32_verification_and_ptq1_stacked_h_slashing() {
     ));
     let fraud_cu = send_tx(&mut env.svm, &fraud_ixs, &challenger, &[&challenger]);
     println!("[CU] dispute_winning_tile (PTQ1_0 r=128 Walsh-Hadamard H_128 Kronecker fraud slash): {fraud_cu}");
+    assert!(fraud_cu < 1_000_000);
     assert!(token_balance(&env.svm, &challenger_dregg) > 0);
     let job1_after =
         PromptJob::unpack(&env.svm.get_account(&job_pda(&env.program_id, 1).0).unwrap().data)
             .unwrap();
     assert_eq!(job1_after.status, JobStatus::Slashed as u8);
+    let before = env.svm.get_balance(&user.pubkey()).unwrap();
+    let refund = dreggference_sdk::ix_refund_slashed_job(&env.program_id, &user.pubkey(), 1, None);
+    send_tx(&mut env.svm, &[refund], &challenger, &[&challenger, &user]);
+    assert_eq!(
+        env.svm.get_balance(&user.pubkey()).unwrap() - before,
+        job1_after.escrow_amount
+    );
 }
 
 // ===============================================================================================
@@ -2447,6 +2466,15 @@ fn rejects_toctou_buffer_mutation_and_cross_job_replay() {
     let buf_hdr =
         ProofBufferHeader::unpack(&env.svm.get_account(&buf_addr).unwrap().data).unwrap();
     assert_eq!(buf_hdr.frozen, 1);
+
+    let sealed = env.svm.get_account(&buf_addr).unwrap();
+    let mut legacy = sealed.clone();
+    legacy
+        .data
+        .truncate(ProofBufferHeader::HEADER_LEN + buf_hdr.total_len as usize);
+    env.svm.set_account(buf_addr, legacy).unwrap();
+    send_tx(&mut env.svm, &step_ixs, &user, &[&user]);
+    env.svm.set_account(buf_addr, sealed).unwrap();
 
     // 2a. Appending to a frozen ProofBuffer MUST fail!
     let append_frozen = ix_append_proof_chunk(&env.program_id, &user.pubkey(), 1, 0, &[0xAA]);

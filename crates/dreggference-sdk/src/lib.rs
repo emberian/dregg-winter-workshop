@@ -301,6 +301,35 @@ pub fn ix_post_response(
     }
 }
 
+/// Recover the prompt user's escrow after a terminal slash. For token jobs pass
+/// the user's destination token account, payment mint and token program, in that order.
+pub fn ix_refund_slashed_job(
+    program_id: &Address,
+    user: &Address,
+    job_id: u64,
+    token: Option<(&Address, &Address, &Address)>,
+) -> Instruction {
+    let mut accounts = vec![
+        AccountMeta::new(*user, true),
+        AccountMeta::new(job_pda(program_id, job_id).0, false),
+    ];
+    if let Some((destination, mint, program)) = token {
+        accounts.extend([
+            AccountMeta::new(job_escrow_pda(program_id, job_id).0, false),
+            AccountMeta::new(*destination, false),
+            AccountMeta::new_readonly(*mint, false),
+            AccountMeta::new_readonly(*program, false),
+        ]);
+    }
+    let mut data = vec![ix::REFUND_SLASHED_JOB];
+    data.extend_from_slice(&job_id.to_le_bytes());
+    Instruction {
+        program_id: *program_id,
+        accounts,
+        data,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn ix_settle_job_sol(
     program_id: &Address,

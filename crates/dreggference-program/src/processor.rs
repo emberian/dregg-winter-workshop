@@ -67,6 +67,7 @@ pub fn process_instruction(
         ix::ADVANCE_OPERATOR_EPOCH => handle_advance_operator_epoch(program_id, accounts, body),
         ix::SUBMIT_PROMPT => handle_submit_prompt(program_id, accounts, body),
         ix::POST_RESPONSE => handle_post_response(program_id, accounts, body),
+        ix::REFUND_SLASHED_JOB => handle_refund_slashed_job(program_id, accounts, body),
         ix::SETTLE_JOB => handle_settle_job(program_id, accounts, body),
         ix::INIT_PROOF_BUFFER => handle_init_proof_buffer(program_id, accounts, body),
         ix::APPEND_PROOF_CHUNK => handle_append_proof_chunk(program_id, accounts, body),
@@ -868,6 +869,78 @@ fn handle_post_response(
     Ok(())
 }
 
+/// Return the recorded principal to the original user. Preserve the slashing verdict.
+#[inline(never)]
+fn handle_refund_slashed_job(
+    program_id: &Address,
+    accounts: &mut [AccountView],
+    body: &[u8],
+) -> ProgramResult {
+    let id_bytes: [u8; 8] = body
+        .try_into()
+        .map_err(|_| err(DreggError::InvalidInstruction))?;
+    if accounts.len() != 2 && accounts.len() != 6 {
+        return Err(err(DreggError::InvalidInstruction));
+    }
+    let mut job = load_job(&accounts[1], program_id)?;
+    if job.job_id != u64::from_le_bytes(id_bytes)
+        || job.status != JobStatus::Slashed as u8
+        || job.escrow_amount == 0
+    {
+        return Err(err(DreggError::InvalidJobStatus));
+    }
+    if !accounts[0].is_signer() || accounts[0].address().as_array() != &job.user {
+        return Err(err(DreggError::Unauthorized));
+    }
+    if job.payment_mint == NATIVE_SOL_MINT {
+        if accounts.len() != 2 {
+            return Err(err(DreggError::InvalidInstruction));
+        }
+        transfer_pda_lamports_indexed(accounts, 1, 0, job.escrow_amount)?;
+    } else {
+        if accounts.len() != 6 || accounts[4].address().as_array() != &job.payment_mint {
+            return Err(err(DreggError::MintMismatch));
+        }
+        check_bump(
+            &accounts[2],
+            program_id,
+            &[seeds::JOB_ESCROW, &id_bytes],
+            job.escrow_bump,
+        )?;
+        verify_token_account(
+            &accounts[2],
+            accounts[5].address(),
+            &job.payment_mint,
+            accounts[1].address().as_array(),
+        )?;
+        verify_token_account(
+            &accounts[3],
+            accounts[5].address(),
+            &job.payment_mint,
+            &job.user,
+        )?;
+        let bump = [job.bump];
+        let seeds = [
+            Seed::from(seeds::JOB),
+            Seed::from(&id_bytes),
+            Seed::from(&bump),
+        ];
+        token_transfer_checked(
+            &accounts[5],
+            &accounts[2],
+            &accounts[4],
+            &accounts[3],
+            &accounts[1],
+            job.escrow_amount,
+            job.payment_decimals,
+            &[Signer::from(&seeds)],
+        )?;
+    }
+    job.escrow_amount = 0;
+    job.pack(&mut crate::cpi::writable_data(&mut accounts[1])?)
+        .ok_or(err(DreggError::InvalidAccountData))
+}
+
 #[inline(never)]
 fn handle_settle_job(
     program_id: &Address,
@@ -878,9 +951,6 @@ fn handle_settle_job(
         return Err(err(DreggError::InvalidInstruction));
     }
     let job_id = u64::from_le_bytes(body.try_into().unwrap());
-    for idx in 9..12 {
-        require_program_owned(&accounts[idx], program_id)?;
-    }
 
     let cfg = load_config(&accounts[0], program_id)?;
     let model = load_model(&accounts[1], program_id)?;
@@ -1238,7 +1308,6 @@ fn handle_verify_ring71_step(
     if !uploader.is_signer() {
         return Err(ProgramError::MissingRequiredSignature);
     }
-    require_program_owned(job_acc, program_id)?;
     require_program_owned(buf_acc, program_id)?;
 
     let mut job = load_job(job_acc, program_id)?;
@@ -1288,11 +1357,6 @@ fn handle_verify_ring71_step(
     }
 
     let id_bytes = job_id.to_le_bytes();
-    let _ = verify_pda(
-        buf_acc.address(),
-        &[seeds::PROOF_BUF, &id_bytes, &up_pk],
-        program_id,
-    )?;
     let st_bump = verify_pda(
         state_acc.address(),
         &[seeds::VERIFY_STATE, &id_bytes, &up_pk],
@@ -1316,16 +1380,9 @@ fn handle_verify_ring71_step(
         let st_data = state_acc.try_borrow()?;
         let st_hdr =
             VerifyStateHeader::unpack(&st_data).ok_or(err(DreggError::InvalidAccountData))?;
-        check_bump(
-            state_acc,
-            program_id,
-            &[
-                seeds::VERIFY_STATE,
-                &st_hdr.job_id.to_le_bytes(),
-                &st_hdr.uploader,
-            ],
-            st_hdr.bump,
-        )?;
+        if st_hdr.bump != st_bump {
+            return Err(err(DreggError::InvalidPda));
+        }
         if st_hdr.job_id != job_id || st_hdr.uploader != up_pk {
             return Err(err(DreggError::Unauthorized));
         }

@@ -200,6 +200,11 @@ pub fn compute_settlement_split(
     treasury_bps: u16,
     royalty_bps: u16,
 ) -> Option<SettlementSplit> {
+    if u64::from(royalty_bps) > BPS_DENOM
+        || u64::from(treasury_bps) + u64::from(custodian_bps) > BPS_DENOM
+    {
+        return None;
+    }
     let creator_royalty =
         ((total_amount as u128) * (royalty_bps as u128) / (BPS_DENOM as u128)) as u64;
     let net = total_amount.checked_sub(creator_royalty)?;
@@ -233,6 +238,11 @@ pub fn select_committee(
 ) -> Option<[[u8; 32]; 3]> {
     let n = operators.len();
     if n < 3 {
+        return None;
+    }
+    let first = &operators[0];
+    let second = operators.iter().find(|pk| *pk != first)?;
+    if !operators.iter().any(|pk| pk != first && pk != second) {
         return None;
     }
     let mut h = TurboShake256::new(0x31);
@@ -357,6 +367,11 @@ pub fn verify_ed25519_batch3_ix_data(
         if sig_slice != &expected_signatures[i][..]
             || pk_slice != &expected_custodians[i][..]
             || msg_slice != &expected_msg[..]
+        {
+            return false;
+        }
+        if !crate::ed25519_strict::strict_point(&expected_custodians[i])
+            || !crate::ed25519_strict::strict_point(expected_signatures[i][..32].try_into().unwrap())
         {
             return false;
         }
@@ -1059,6 +1074,7 @@ pub mod ix {
     pub const SUBMIT_ERASURE_RECEIPT: u8 = 14;
     pub const SLASH_ERASURE_TIMEOUT: u8 = 15;
     pub const DISPUTE_WINNING_TILE: u8 = 16;
+    pub const REFUND_SLASHED_JOB: u8 = 17;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
