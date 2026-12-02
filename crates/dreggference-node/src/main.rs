@@ -153,6 +153,7 @@ fn run() -> Result<(), String> {
             .map_err(|_| "invalid columns")?;
         let path = PathBuf::from(p.take_val("thin-client hint path")?);
         let mut lwe_dim = dreggference_node::inference::DEFAULT_THIN_LWE_DIM;
+        let mut allow_insecure_test_dim = false;
         while let Some(flag) = p.next() {
             match flag.as_str() {
                 "--lwe-dim" => {
@@ -161,15 +162,93 @@ fn run() -> Result<(), String> {
                         .parse()
                         .map_err(|_| "invalid --lwe-dim")?;
                 }
+                "--allow-insecure-test-dim" => allow_insecure_test_dim = true,
                 other => return Err(format!("unexpected hint option '{other}'")),
             }
         }
         let worker = Ptq1MatrixWorker::new(1, cols)
             .and_then(|w| w.with_weight_tiles(weights))
             .map_err(|e| e.to_string())?;
-        return dreggference_node::inference::ThinClientHint::precompute(&worker, lwe_dim)
-            .and_then(|hint| hint.write_file(&path))
-            .map_err(|e| e.to_string());
+        return dreggference_node::inference::ThinClientHint::precompute_with_policy(
+            &worker,
+            lwe_dim,
+            allow_insecure_test_dim,
+        )
+        .and_then(|hint| hint.write_file(&path))
+        .map_err(|e| e.to_string());
+    }
+    if sub == "wan-bench" {
+        let weights = std::fs::read(p.take_val("weights")?).map_err(|e| e.to_string())?;
+        let cols: u32 = p
+            .take_val("columns")?
+            .parse()
+            .map_err(|_| "invalid columns")?;
+        let mut rtt_ms: u64 = 50;
+        let mut delay_tolerant = false;
+        while let Some(flag) = p.next() {
+            match flag.as_str() {
+                "--rtt-ms" => {
+                    rtt_ms = p
+                        .take_val("--rtt-ms")?
+                        .parse()
+                        .map_err(|_| "invalid --rtt-ms")?;
+                }
+                "--delay-tolerant" => delay_tolerant = true,
+                other => return Err(format!("unexpected wan-bench option '{other}'")),
+            }
+        }
+        if delay_tolerant {
+            let mut engine = dreggference_node::wan_pipeline::DelayTolerantEngine::new(
+                weights,
+                cols,
+                std::time::Duration::from_millis(rtt_ms),
+            )
+            .map_err(|e| e.to_string())?;
+            let row = vec![0u8; 5 * dreggference_node::inference::PTJ1_K];
+            let now = std::time::Instant::now();
+            for tid in 0..2u32 {
+                engine.submit_continuation(dreggference_node::wan_pipeline::ContinuationCapsule {
+                    job_id: 100 + tid as u64,
+                    tenant_id: tid,
+                    round: 0,
+                    max_rounds: 2,
+                    token_rows: 1,
+                    ready_at: now,
+                    public_b_i40: row.clone(),
+                    precomp_mask_id: None,
+                    context_tokens: vec![10, 20, 30, 40, 50, 60],
+                });
+            }
+            let m = engine
+                .run_work_conserving(None, 0, &row)
+                .map_err(|e| e.to_string())?;
+            println!(
+                "Delay-tolerant {}ms RTT | wall={}ms | util={:.2}% | idle={}ms | T0={} conts (max_preempt={:.2}ms) | T1_spec={} | T2_folds={} | T3_tiles={} ({} batches)",
+                m.link_rtt_ms,
+                m.wall_time.as_millis(),
+                m.worker_utilization_pct,
+                m.idle_time.as_millis(),
+                m.tier0_continuations_completed,
+                m.tier0_max_preempt_latency_ms,
+                m.tier1_speculative_branches,
+                m.tier2_proof_fold_steps,
+                m.tier3_tile_slices_executed,
+                m.tier3_batch_jobs_completed,
+            );
+            return Ok(());
+        }
+        let s = dreggference_node::wan_pipeline::run_wan_latency_benchmark(weights, cols, rtt_ms)
+            .map_err(|e| e.to_string())?;
+        println!(
+            "WAN {}ms benchmark | single={:.1} tok/s | cohort+lookahead={:.1} tok/s ({:.1}x) | gpu_util={:.1}% | lookahead={:.2} tok/RTT",
+            s.wan_rtt_ms,
+            s.single_stream_tok_per_sec,
+            s.batched_lookahead_tok_per_sec,
+            s.throughput_speedup,
+            s.batched_lookahead_gpu_util_pct,
+            s.lookahead_tokens_per_rtt,
+        );
+        return Ok(());
     }
     if sub == "prepare-custodian-probes" {
         let weights = std::fs::read(p.take_val("weights")?).map_err(|e| e.to_string())?;
@@ -345,9 +424,10 @@ fn cmd_register_model(
     let mut keypair_path: Option<PathBuf> = None;
     let mut model_id: u64 = 1;
     let mut merkle_root = [0xABu8; 32];
+    let mut batch_sumcheck_root = [0u8; 32];
     let mut dim_m: u32 = 128;
-    let mut dim_k: u32 = 256;
-    let mut dim_n: u32 = 256;
+    let mut dim_k: u32 = 5120;
+    let mut dim_n: u32 = 128;
     let mut dim_r: u32 = 128;
     let mut creator: Option<Address> = None;
     let mut royalty_bps: u16 = 0;
@@ -363,6 +443,12 @@ fn cmd_register_model(
             }
             "--merkle-root-hex" => {
                 merkle_root = parse_hex32(&p.take_val("--merkle-root-hex")?, "merkle-root-hex")?
+            }
+            "--batch-sumcheck-root-hex" => {
+                batch_sumcheck_root = parse_hex32(
+                    &p.take_val("--batch-sumcheck-root-hex")?,
+                    "batch-sumcheck-root-hex",
+                )?
             }
             "--dim-m" => dim_m = p.take_val("--dim-m")?.parse().map_err(|e| format!("{e}"))?,
             "--dim-k" => dim_k = p.take_val("--dim-k")?.parse().map_err(|e| format!("{e}"))?,
@@ -388,6 +474,7 @@ fn cmd_register_model(
         &RegisterModelArgs {
             model_id,
             ptq1_merkle_root: merkle_root,
+            batch_sumcheck_weight_root: batch_sumcheck_root,
             dim_m,
             dim_k,
             dim_n,
@@ -475,6 +562,7 @@ fn cmd_user_submit(
     let mut model_id: u64 = 1;
     let mut mode = JobMode::Optimistic;
     let mut precomputed_hint = false;
+    let mut allow_insecure_test_dim = false;
     let mut matrix_files: Option<(PathBuf, PathBuf, PathBuf)> = None;
     let mut prompt_file = PathBuf::from("-");
     let mut peer_urls: Vec<String> = Vec::new();
@@ -505,13 +593,15 @@ fn cmd_user_submit(
                 mode = match p.take_val("--mode")?.as_str() {
                     "optimistic" => JobMode::Optimistic,
                     "eager-pq-vfhe" | "eager" => JobMode::EagerPqVfhe,
+                    "zero-custodian" | "direct" => JobMode::ZeroCustodian,
                     other => {
                         return Err(format!(
-                            "invalid --mode '{other}' (optimistic|eager-pq-vfhe)"
+                            "invalid --mode '{other}' (optimistic|eager-pq-vfhe|zero-custodian)"
                         ))
                     }
                 };
             }
+            "--allow-insecure-test-dim" => allow_insecure_test_dim = true,
             "--known-worker" => workers.push(parse_addr(&p.take_val(&flag)?, &flag)?.to_bytes()),
             option @ ("--masked-matrix" | "--masked-matrix-hint") => {
                 precomputed_hint = option == "--masked-matrix-hint";
@@ -579,10 +669,10 @@ fn cmd_user_submit(
 
     let kp = load_keypair_file(keypair_path.as_deref().ok_or("missing --keypair")?)
         .map_err(|e| e.to_string())?;
-    if workers.is_empty() {
+    if workers.is_empty() && mode != JobMode::ZeroCustodian {
         return Err("provide --known-worker PUBKEY for the paid worker roster".into());
     }
-    if challenge_erasure && mode == JobMode::EagerPqVfhe {
+    if challenge_erasure && mode != JobMode::Optimistic {
         return Err("erasure challenges require optimistic mode".into());
     }
     if mode == JobMode::EagerPqVfhe && (lamports.unwrap_or(0) != 0 || token_amount.unwrap_or(0) != 0) {
@@ -629,8 +719,8 @@ fn cmd_user_submit(
     let mut client = UserClient::new(rpc, program_id);
     let mut recovery = None;
     let mut submitted = if let Some((hint_or_weights, dir, out)) = matrix_files {
-        if mode != JobMode::Optimistic {
-            return Err("matrix jobs require optimistic mode".into());
+        if !matches!(mode, JobMode::Optimistic | JobMode::ZeroCustodian) {
+            return Err("matrix jobs require optimistic or zero-custodian mode".into());
         }
         let model = client
             .chain
@@ -645,12 +735,21 @@ fn cmd_user_submit(
         }
         use dreggference_node::inference::{ThinClientHint, DEFAULT_THIN_LWE_DIM};
         let mut hint = if precomputed_hint {
-            ThinClientHint::load_file(&hint_or_weights, model.dim_n, model.ptq1_merkle_root)
+            ThinClientHint::load_file_with_policy(
+                &hint_or_weights,
+                model.dim_n,
+                model.ptq1_merkle_root,
+                allow_insecure_test_dim,
+            )
         } else {
             let worker = Ptq1MatrixWorker::new(model.dim_m, model.dim_n)
                 .and_then(|w| w.with_weight_tiles(std::fs::read(&hint_or_weights)?))
                 .map_err(|e| e.to_string())?;
-            ThinClientHint::precompute(&worker, DEFAULT_THIN_LWE_DIM)
+            ThinClientHint::precompute_with_policy(
+                &worker,
+                DEFAULT_THIN_LWE_DIM,
+                allow_insecure_test_dim,
+            )
         }
         .map_err(|e| e.to_string())?;
         let x_i8: Vec<i8> = prompt.iter().map(|&b| b as i8).collect();
@@ -662,12 +761,21 @@ fn cmd_user_submit(
                 .map_err(|e| e.to_string())?;
         }
         wait = true;
-        let job = client
-            .submit_masked_matrix(&kp, model_id, payment, &rows, &dir)
-            .map_err(|e| e.to_string())?;
-        recovery = Some((hint, handle, dir, out));
+        let job = if mode == JobMode::ZeroCustodian {
+            client
+                .submit_zero_custodian_matrix(&kp, model_id, payment, &rows, &dir)
+                .map_err(|e| e.to_string())?
+        } else {
+            client
+                .submit_masked_matrix(&kp, model_id, payment, &rows, &dir)
+                .map_err(|e| e.to_string())?
+        };
+        recovery = Some((hint, handle, dir, out, model.ptq1_merkle_root));
         job
     } else {
+        if mode == JobMode::ZeroCustodian {
+            return Err("zero-custodian mode requires --masked-matrix or --masked-matrix-hint".into());
+        }
         client
             .submit_encrypted_prompt(&kp, model_id, mode, payment, &prompt)
             .map_err(|e| e.to_string())?
@@ -694,27 +802,32 @@ fn cmd_user_submit(
             println!("Detached prompt ciphertext stored in {}", dir.display());
         }
     }
-    let mut custody = client
-        .ingest_private_episode(
-            &kp,
-            &mut submitted,
-            &prompt,
-            &workers,
-            &bus,
-            Duration::from_secs(timeout_secs),
-        )
-        .map_err(|e| e.to_string())?;
-    client
-        .retire_completed_episode(
-            &kp,
-            &mut submitted,
-            &mut custody,
-            &bus,
-            Duration::from_secs(timeout_secs),
-        )
-        .map_err(|e| e.to_string())?;
+    let mut custody = if mode == JobMode::ZeroCustodian {
+        None
+    } else {
+        let mut c = client
+            .ingest_private_episode(
+                &kp,
+                &mut submitted,
+                &prompt,
+                &workers,
+                &bus,
+                Duration::from_secs(timeout_secs),
+            )
+            .map_err(|e| e.to_string())?;
+        client
+            .retire_completed_episode(
+                &kp,
+                &mut submitted,
+                &mut c,
+                &bus,
+                Duration::from_secs(timeout_secs),
+            )
+            .map_err(|e| e.to_string())?;
+        Some(c)
+    };
     if wait {
-        let resp = if let Some((hint, handle, dir, out)) = recovery {
+        let resp = if let Some((hint, handle, dir, out, model_root)) = recovery {
             let start = std::time::Instant::now();
             let job = loop {
                 let job = client
@@ -740,9 +853,14 @@ fn cmd_user_submit(
                 .chunks_exact(8)
                 .map(|v| u64::from_le_bytes(v.try_into().unwrap()))
                 .collect::<Vec<_>>();
-            let clear = hint
-                .unmask(&handle, root, &vals)
-                .map_err(|e| e.to_string())?;
+            let cert = dreggference_node::inference::SettledOutputCert::from_onchain_job(
+                &job,
+                model_root,
+                handle.n_cols,
+                &vals,
+            )
+            .map_err(|e| e.to_string())?;
+            let clear = hint.unmask(&handle, &cert).map_err(|e| e.to_string())?;
             let mut file = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -782,6 +900,8 @@ fn cmd_user_submit(
                 .request_erasure_challenge(&kp, submitted.job_id)
                 .map_err(|e| e.to_string())?;
             let receipt = custody
+                .as_mut()
+                .ok_or("erasure challenge requires optimistic custody session")?
                 .settlement_receipt(&bus, resp.settled_root)
                 .map_err(|e| e.to_string())?;
             let relay =
@@ -813,7 +933,7 @@ fn cmd_user_submit(
                 }
                 let cur_slot = client.chain.get_slot().map_err(|e| e.to_string())?;
                 let ready = match mode {
-                    JobMode::Optimistic => {
+                    JobMode::Optimistic | JobMode::ZeroCustodian => {
                         job.status == JobStatus::Responded as u8
                             && cur_slot
                                 >= job.response_slot.saturating_add(cfg.challenge_window_slots)
@@ -832,44 +952,19 @@ fn cmd_user_submit(
                             job.job_id, stx.signature, stx.slot, stx.compute_units
                         );
                     } else {
-                        let tp = token_program.unwrap_or_else(token_2022_program_address);
-                        let mint = Address::new_from_array(job.payment_mint);
-                        let model = client
+                        let payouts = client
                             .chain
-                            .fetch_model(&program_id, job.model_id)
+                            .resolve_token_payouts(&program_id, &job)
                             .map_err(|e| e.to_string())?;
-                        let gpu_ta =
-                            derive_ata(&Address::new_from_array(job.gpu_worker), &mint, &tp);
-                        let treas_ta =
-                            derive_ata(&Address::new_from_array(cfg.builder_treasury), &mint, &tp);
-                        let creator_ta = derive_ata(
-                            &Address::new_from_array(model.creator_royalty_pubkey),
-                            &mint,
-                            &tp,
-                        );
-                        let is_dregg = job.payment_mint == cfg.dregg_mint;
-                        let mut cust_tas = [Address::default(); 3];
-                        for i in 0..3 {
-                            let c_addr = Address::new_from_array(job.committee[i]);
-                            let bond = client
-                                .chain
-                                .fetch_operator_bond(&program_id, &c_addr)
-                                .map_err(|e| e.to_string())?;
-                            cust_tas[i] = if is_dregg && bond.can_compound() {
-                                Address::new_from_array(bond.vault)
-                            } else {
-                                derive_ata(&c_addr, &mint, &tp)
-                            };
-                        }
                         let stx = client
                             .settle_token_job(
                                 &kp,
                                 &job,
-                                &gpu_ta,
-                                &cust_tas,
-                                &treas_ta,
-                                &creator_ta,
-                                &tp,
+                                &payouts.gpu,
+                                &payouts.custodians,
+                                &payouts.treasury,
+                                &payouts.creator,
+                                &payouts.token_program,
                             )
                             .map_err(|e| e.to_string())?;
                         println!(
@@ -915,6 +1010,8 @@ fn cmd_user_submit(
                             .saturating_add(cfg.erasure_window_slots) =>
                 {
                     let receipt = custody
+                        .as_mut()
+                        .ok_or("erasure challenge requires optimistic custody session")?
                         .settlement_receipt(&bus, job.settled_root)
                         .map_err(|e| e.to_string())?;
                     let relay = CustodianNode::new(
@@ -932,7 +1029,9 @@ fn cmd_user_submit(
             std::thread::sleep(Duration::from_millis(poll_ms));
         }
     }
-    custody.shutdown().map_err(|e| e.to_string())?;
+    if let Some(c) = custody {
+        c.shutdown().map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 
@@ -1446,15 +1545,15 @@ fn cmd_worker(
         }
         "ptq1" => {
             return Err(
-                "--backend ptq1 was removed; use --backend llama-dark-pouw (real LLM), \
-                 --backend ptq1-matrix (real K=5120 PTQ1_0 matmul + PTJ1 witness), \
-                 or --backend mock-echo --allow-mock-echo (CI/localnet test harness)"
+                "--backend ptq1 was removed; use --backend ptq1-matrix (real K=5120 PTQ1_0 \
+                 matmul + PTJ1 witness), --backend mock-echo --allow-mock-echo (CI/localnet \
+                 test harness), or run dreggference-owner-llama on the prompt owner's host"
                     .to_string(),
             );
         }
         other => {
             return Err(format!(
-                "unknown --backend '{other}' (llama-dark-pouw|subprocess|ptq1-matrix|mock-echo)"
+                "unknown --backend '{other}' (ptq1-matrix|mock-echo; tokenizing frontends run on the owner's host via dreggference-owner-llama)"
             ))
         }
     };

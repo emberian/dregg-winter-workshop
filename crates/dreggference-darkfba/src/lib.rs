@@ -13,12 +13,19 @@ pinocchio::no_allocator!();
 
 const REGISTRY_DISC: &[u8] = b"DRGREG02";
 const OPERATOR_DISC: &[u8] = b"DRGOPBD3";
+const FBA_RECORD_DISC: &[u8] = b"DRGFBA01";
+const FBA_RECORD_MIN_LEN: usize = 266;
+const FBA_RECORD_OFF_STATUS: usize = 226;
 const MAX_ACTIVE_OPERATORS: usize = 64;
 const REGISTRY_MIN_LEN: usize = 8 + 4 + 1 + 48 * MAX_ACTIVE_OPERATORS;
 const OPERATOR_BOND_LEN: usize = 180;
 const UNAUTHORIZED_OPERATOR: ProgramError = ProgramError::Custom(7);
 
 pub const STATE_SIZE: usize = 77;
+pub const BONDED_STATE_SIZE: usize = 142;
+const OFF_REQUIRE_BONDED: usize = 77;
+const OFF_BOND_PROGRAM: usize = 78;
+const OFF_SOURCE_RECORD: usize = 110;
 pub const MAX_ORDERS: usize = 2000;
 pub const BOOK_DOMAIN: &[u8] = b"dreggference/fba/book/v1";
 pub const FILL_DOMAIN: &[u8] = b"dreggference/fba/fills/v1";
@@ -167,14 +174,17 @@ fn settle_single_packet(
 }
 
 /// Verify that `operator` is an active `$DREGG`-bonded custodian registered in
-/// `dreggference-program`'s `OperatorRegistry` (`DRGREG02`) and `OperatorBond` (`DRGOPBD3`) PDAs.
+/// the pinned `expected_bond_program`'s `OperatorRegistry` (`DRGREG02`) and `OperatorBond` (`DRGOPBD3`) PDAs.
 fn verify_active_bonded_operator(
+    expected_bond_program: &[u8; 32],
     operator: &AccountView,
     operator_bond: &AccountView,
     registry: &AccountView,
     bond_program: &AccountView,
 ) -> ProgramResult {
-    if !operator.is_signer()
+    if *expected_bond_program == [0; 32]
+        || bond_program.address().as_ref() != expected_bond_program
+        || !operator.is_signer()
         || !bond_program.executable()
         || !operator_bond.owned_by(bond_program.address())
         || !registry.owned_by(bond_program.address())
@@ -226,6 +236,37 @@ fn verify_active_bonded_operator(
     Ok(())
 }
 
+/// Verify that a `$DREGG`-bonded `FBA1` batch's linked `FbaBatchRecord` is no longer `Frozen`
+/// (`status != 0` or closed) before allowing a close ticket or account closure.
+fn verify_bonded_batch_closable(state: &[u8], source_record: &AccountView) -> ProgramResult {
+    let bond_prog: [u8; 32] = state[OFF_BOND_PROGRAM..OFF_BOND_PROGRAM + 32]
+        .try_into()
+        .unwrap();
+    let expected_rec: [u8; 32] = state[OFF_SOURCE_RECORD..OFF_SOURCE_RECORD + 32]
+        .try_into()
+        .unwrap();
+    if bond_prog == [0; 32]
+        || expected_rec == [0; 32]
+        || source_record.address().as_ref() != &expected_rec
+    {
+        return Err(UNAUTHORIZED_OPERATOR);
+    }
+    if source_record.lamports() == 0 {
+        return Ok(());
+    }
+    if !source_record.owned_by(&Address::new_from_array(bond_prog)) {
+        return Err(UNAUTHORIZED_OPERATOR);
+    }
+    let rec = source_record.try_borrow()?;
+    if rec.len() < FBA_RECORD_MIN_LEN
+        || &rec[..8] != FBA_RECORD_DISC
+        || rec[FBA_RECORD_OFF_STATUS] == 0
+    {
+        return Err(UNAUTHORIZED_OPERATOR);
+    }
+    Ok(())
+}
+
 fn process(id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let (tag, args) = data.split_first().ok_or(BAD)?;
     let (batch, rest) = accounts
@@ -234,10 +275,16 @@ fn process(id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramRe
     if !batch.owned_by(id) || !batch.is_writable() {
         return Err(ProgramError::InvalidAccountOwner);
     }
-    // Keep the canonical 77-byte batch intact while downstream observers consume it.
+    // Keep the canonical batch intact while downstream observers consume it.
     // An independent 44-byte account records the batch address, state digest and request time.
+    // Bonded batches (`BONDED_STATE_SIZE`, `require_bonded == 1`) additionally require proving
+    // that the linked `FbaBatchRecord` is no longer `Frozen` before queuing closure.
     if *tag == 4 {
-        let [ticket] = rest else { return Err(BAD) };
+        let (ticket, source_opt) = match rest {
+            [ticket] => (ticket, None),
+            [ticket, source_record] => (ticket, Some(&*source_record)),
+            _ => return Err(BAD),
+        };
         if !args.is_empty()
             || !batch.is_signer()
             || !ticket.is_signer()
@@ -247,12 +294,21 @@ fn process(id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramRe
             return Err(BAD);
         }
         let state = batch.try_borrow()?;
+        let is_unbonded = state.len() == STATE_SIZE && &state[..4] == MAGIC;
+        let is_bonded = state.len() == BONDED_STATE_SIZE
+            && &state[..4] == MAGIC
+            && state[OFF_REQUIRE_BONDED] == 1;
+        if !is_unbonded && !is_bonded {
+            return Err(BAD);
+        }
+        if is_bonded {
+            let source_record = source_opt.ok_or(UNAUTHORIZED_OPERATOR)?;
+            verify_bonded_batch_closable(&state, source_record)?;
+        } else if source_opt.is_some() {
+            return Err(BAD);
+        }
         let mut data = ticket.try_borrow_mut()?;
-        if state.len() != STATE_SIZE
-            || &state[..4] != MAGIC
-            || data.len() != 44
-            || &data[..4] != [0; 4]
-        {
+        if data.len() != 44 || &data[..4] != [0; 4] {
             return Err(BAD);
         }
         data[..4].copy_from_slice(b"FBC1");
@@ -279,8 +335,23 @@ fn process(id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramRe
         let mut refund = batch.lamports();
         {
             let state = batch.try_borrow()?;
-            if state.len() == STATE_SIZE && &state[..4] == MAGIC {
-                let [ticket] = extra else { return Err(BAD) };
+            let is_unbonded = state.len() == STATE_SIZE && &state[..4] == MAGIC;
+            let is_bonded = state.len() == BONDED_STATE_SIZE
+                && &state[..4] == MAGIC
+                && state[OFF_REQUIRE_BONDED] == 1;
+            if is_unbonded || is_bonded {
+                let (ticket, source_opt) = if is_bonded {
+                    let [ticket, source_record] = extra else {
+                        return Err(UNAUTHORIZED_OPERATOR);
+                    };
+                    (ticket, Some(&*source_record))
+                } else {
+                    let [ticket] = extra else { return Err(BAD) };
+                    (ticket, None)
+                };
+                if let Some(source_record) = source_opt {
+                    verify_bonded_batch_closable(&state, source_record)?;
+                }
                 if !ticket.owned_by(id)
                     || !ticket.is_writable()
                     || ticket.address() == recipient.address()
@@ -309,7 +380,8 @@ fn process(id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramRe
                 ticket.close()?;
             } else if !extra.is_empty()
                 || !(state.len() == 44 && &state[..4] == b"FBC1"
-                    || state.len() == STATE_SIZE && state[..4] == [0; 4])
+                    || (state.len() == STATE_SIZE || state.len() == BONDED_STATE_SIZE)
+                        && state[..4] == [0; 4])
             {
                 return Err(BAD);
             }
@@ -320,11 +392,11 @@ fn process(id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramRe
     let signer = batch.is_signer();
     let address = batch.address().clone();
     let mut state = batch.try_borrow_mut()?;
-    if state.len() != STATE_SIZE {
+    if state.len() != STATE_SIZE && state.len() != BONDED_STATE_SIZE {
         return Err(ProgramError::InvalidAccountData);
     }
     match (tag, rest) {
-        (0, []) if args.len() == 34 && signer => {
+        (0, []) if args.len() == 34 && signer && state.len() == STATE_SIZE => {
             let n = u16::from_le_bytes([args[0], args[1]]) as usize;
             if &state[..4] != [0; 4] || !(1..=MAX_ORDERS).contains(&n) {
                 return Err(BAD);
@@ -333,7 +405,31 @@ fn process(id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramRe
             state[4..38].copy_from_slice(args);
             Ok(())
         }
+        // Opcode 6: Freeze a `$DREGG`-bonded `FBA1` batch via PDA-signed CPI from `bond_program`,
+        // pinning `require_bonded = 1`, `bond_program`, and `source_record` inside the batch state.
+        (6, [source_record]) if args.len() == 66 && signer && state.len() == BONDED_STATE_SIZE => {
+            let n = u16::from_le_bytes([args[0], args[1]]) as usize;
+            let bond_prog: [u8; 32] = args[34..66].try_into().unwrap();
+            if &state[..4] != [0; 4]
+                || !(1..=MAX_ORDERS).contains(&n)
+                || bond_prog == [0; 32]
+                || !source_record.is_signer()
+                || !source_record.owned_by(&Address::new_from_array(bond_prog))
+            {
+                return Err(UNAUTHORIZED_OPERATOR);
+            }
+            state[..4].copy_from_slice(MAGIC);
+            state[4..38].copy_from_slice(&args[..34]);
+            state[OFF_REQUIRE_BONDED] = 1;
+            state[OFF_BOND_PROGRAM..OFF_BOND_PROGRAM + 32].copy_from_slice(&bond_prog);
+            state[OFF_SOURCE_RECORD..OFF_SOURCE_RECORD + 32]
+                .copy_from_slice(source_record.address().as_ref());
+            Ok(())
+        }
         (1, [witness]) if args.len() >= 6 => {
+            if state.len() != STATE_SIZE {
+                return Err(UNAUTHORIZED_OPERATOR);
+            }
             if &state[..4] != MAGIC || state[38] != 0 {
                 return Err(ProgramError::InvalidAccountData);
             }
@@ -353,11 +449,31 @@ fn process(id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramRe
             };
             settle(&mut state, &address, book, args[4], args[5], fills)
         }
-        (2, []) if args.len() >= 42 => settle_single_packet(&mut state, &address, args),
+        (2, []) if args.len() >= 42 => {
+            if state.len() != STATE_SIZE {
+                return Err(UNAUTHORIZED_OPERATOR);
+            }
+            settle_single_packet(&mut state, &address, args)
+        }
         // Opcode 5: Single-packet Farkas settlement gated on an active `$DREGG`-bonded
-        // operator verified directly against `dreggference-program`'s OperatorRegistry & Bond PDAs.
+        // operator verified directly against the pinned `bond_program`'s OperatorRegistry & Bond PDAs.
         (5, [operator, operator_bond, registry, bond_program]) if args.len() >= 42 => {
-            verify_active_bonded_operator(operator, operator_bond, registry, bond_program)?;
+            if state.len() != BONDED_STATE_SIZE
+                || &state[..4] != MAGIC
+                || state[OFF_REQUIRE_BONDED] != 1
+            {
+                return Err(UNAUTHORIZED_OPERATOR);
+            }
+            let expected_bond_program: [u8; 32] = state[OFF_BOND_PROGRAM..OFF_BOND_PROGRAM + 32]
+                .try_into()
+                .unwrap();
+            verify_active_bonded_operator(
+                &expected_bond_program,
+                operator,
+                operator_bond,
+                registry,
+                bond_program,
+            )?;
             settle_single_packet(&mut state, &address, args)
         }
         _ => Err(BAD),

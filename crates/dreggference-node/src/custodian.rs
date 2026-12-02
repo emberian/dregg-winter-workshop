@@ -720,6 +720,12 @@ fn verifies_worker_output(
         return diagnostic_response(job, model.ptq1_merkle_root)
             .is_ok_and(|expected| expected == packet.response_payload);
     }
+    if job.mode == JobMode::EagerPqVfhe as u8 {
+        // Paid batch jobs are not checked by recomputation here: escrow is released only by
+        // `SETTLE_FROM_BATCH_SUMCHECK`, which requires a verified `BPS2` whose `batch_y_root`
+        // equals this response. A wrong root leaves the job unpaid until the expiry refund.
+        return job.prompt_len == 32 && packet.response_payload.len() == 32;
+    }
     let Some((probe, dir)) = verifier else {
         return false;
     };
@@ -984,8 +990,14 @@ impl<B: PeerShareBus> CustodianNode<B> {
                         response_is_cid: job.prompt_is_cid,
                         response_payload: pkt.response_payload,
                         settled_root: match mode {
-                            JobMode::Optimistic => receipt.attestation_digest(self.program_id.as_array(), job.job_id),
-                            JobMode::EagerPqVfhe => pkt.settled_root,
+                            JobMode::Optimistic => {
+                                receipt.attestation_digest(self.program_id.as_array(), job.job_id)
+                            }
+                            JobMode::EagerPqVfhe | JobMode::ZeroCustodian => pkt.settled_root,
+                        },
+                        custody_heads: match mode {
+                            JobMode::Optimistic => heads,
+                            JobMode::EagerPqVfhe | JobMode::ZeroCustodian => [[0; 32]; 3],
                         },
                         realm: job.job_id,
                         target_episode: job.job_id,

@@ -207,14 +207,16 @@ const TOKEN_2022_ACCOUNT_TYPE_MINT: u8 = 1;
 /// extensions do not change these units or grant authority over vault balances.
 /// Parses the 82-byte base SPL Mint and optional Token-2022 TLV extension header directly
 /// without pulling `spl-token-2022-interface` (and its legacy `pinocchio 0.11`) into SBF.
-fn validate_transfer_mint(data: &[u8], decimals: u8) -> ProgramResult {
+pub(crate) fn validate_transfer_mint(data: &[u8], decimals: u8) -> ProgramResult {
     if data.len() < SPL_MINT_LEN {
         return Err(err(DreggError::InvalidAccountData));
     }
     // Base Mint layout: mint_authority(36) | supply(8) | decimals(1) | is_initialized(1) | freeze_authority(36).
+    // Strictly reject mints with an active freeze_authority (`freeze_auth_tag != 0`) so no third party
+    // can freeze operator bond vaults or job escrows to DoS slashing or refunds.
     let mint_auth_tag = u32::from_le_bytes(data[0..4].try_into().unwrap());
     let freeze_auth_tag = u32::from_le_bytes(data[46..50].try_into().unwrap());
-    if mint_auth_tag > 1 || freeze_auth_tag > 1 || data[45] != 1 {
+    if mint_auth_tag > 1 || freeze_auth_tag != 0 || data[45] != 1 {
         return Err(err(DreggError::InvalidAccountData));
     }
     if data[44] != decimals {
@@ -343,6 +345,12 @@ mod tests {
         data[45] = 1;
         assert!(validate_transfer_mint(&data, 6).is_ok());
         assert!(validate_transfer_mint(&data, 9).is_err());
+        let mut frozen = data.clone();
+        frozen[46..50].copy_from_slice(&1u32.to_le_bytes());
+        assert!(
+            validate_transfer_mint(&frozen, 6).is_err(),
+            "mints with a freeze_authority must be rejected"
+        );
         for (kind, len, allowed) in [
             (ExtensionType::TransferFeeConfig, 108, false),
             (ExtensionType::PermanentDelegate, 32, false),

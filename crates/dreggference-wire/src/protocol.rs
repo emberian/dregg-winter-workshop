@@ -120,6 +120,12 @@ pub enum DreggError {
 pub enum JobMode {
     Optimistic = 0,
     EagerPqVfhe = 1,
+    /// Direct zero-custodian sovereign mode: skips `ASSIGN_COMMITTEE` (0 slot-beacon wait,
+    /// 0 custodian collusion surface), lets any active `$DREGG`-bonded GPU operator execute
+    /// and post the settled response with a single tx signer while locking its own `$DREGG`
+    /// bond for `challenge_window_slots`, routes the 15% custodian share to the GPU worker
+    /// (85/15 in SOL/SPL, 100/0 in `$DREGG`), and slashes that worker's bond 50/50 via `PTJ1`.
+    ZeroCustodian = 2,
 }
 
 impl JobMode {
@@ -127,6 +133,7 @@ impl JobMode {
         match v {
             0 => Some(Self::Optimistic),
             1 => Some(Self::EagerPqVfhe),
+            2 => Some(Self::ZeroCustodian),
             _ => None,
         }
     }
@@ -263,6 +270,15 @@ pub fn compute_settlement_split(
         custodian_payouts,
         treasury_payout,
     })
+}
+
+pub fn compute_zero_custodian_split(
+    total_amount: u64,
+    is_dregg_payment: bool,
+    treasury_bps: u16,
+    royalty_bps: u16,
+) -> Option<SettlementSplit> {
+    compute_settlement_split(total_amount, is_dregg_payment, 0, treasury_bps, royalty_bps)
 }
 
 /// Sample without replacement from the stake snapshot committed at submission.
@@ -409,6 +425,11 @@ pub fn verify_ed25519_batch3_ix_data(
 pub const COLUMN_BOND_LAMPORTS: u64 = 10_000_000;
 pub const COLUMN_REVIEW_SLOTS: u64 = 1500;
 pub const JOB_EXPIRY_SLOTS: u64 = 1500;
+/// Maximum slots after `submit_slot` during which `ATTACH_PROMPT` is accepted.
+pub const ATTACH_WINDOW_SLOTS: u64 = 300;
+/// Maximum slots after `response_slot` during which an `EagerPqVfhe` worker may finalize
+/// `BPS2 + ZCLB` settlement before `CANCEL_EXPIRED_JOB` refunds the user.
+pub const VFHE_PROOF_WINDOW_SLOTS: u64 = 1500;
 pub const COMMITTEE_DELAY_SLOTS: u64 = 2;
 pub const LOADER_ID: [u8; 32] = [
     2, 168, 246, 145, 78, 136, 161, 176, 226, 16, 21, 62, 247, 99, 174, 43, 0, 194, 185, 61, 22,
@@ -419,7 +440,29 @@ pub const SLOT_HASHES_ID: [u8; 32] = [
     208, 190, 59, 19, 110, 45, 0, 85, 32, 0, 0, 0,
 ];
 
-/// One attestation domain per deployed program. Lengths and encoding flags bind inline/CID semantics.
+/// Canonical 32-byte attestation digest signed by all 3 custodians before freezing a
+/// `$DREGG`-bonded Dark FBA batch via `FREEZE_BONDED_FBA_BATCH` (`op = 28`).
+pub fn fba_freeze_digest(
+    program_id: &[u8; 32],
+    fba_batch: &[u8; 32],
+    num_orders: u16,
+    book_root: &[u8; 32],
+    clearing_fee: u64,
+    deadline_slot: u64,
+) -> [u8; 32] {
+    let mut h = TurboShake256::new(0x36);
+    h.absorb(b"dreggference/fba-freeze/v2")
+        .absorb(program_id)
+        .absorb(fba_batch)
+        .absorb(&num_orders.to_le_bytes())
+        .absorb(book_root)
+        .absorb_u64(clearing_fee)
+        .absorb_u64(deadline_slot);
+    h.digest32()
+}
+
+/// One attestation domain per deployed program. Lengths and encoding flags bind inline/CID semantics,
+/// operator rolling checkpoints (`heads`), and pre-erasure realm custody heads (`args.custody_heads`).
 pub fn response_digest(
     program: &[u8; 32],
     job: &PromptJob,
@@ -432,7 +475,7 @@ pub fn response_digest(
         h.digest32()
     };
     let mut h = TurboShake256::new(0x35);
-    h.absorb(b"dreggference/response/v3")
+    h.absorb(b"dreggference/response/v4")
         .absorb(program)
         .absorb_u64(job.job_id)
         .absorb_u64(job.model_id)
@@ -446,6 +489,9 @@ pub fn response_digest(
         .absorb(&args.gpu_worker);
     for head in heads {
         h.absorb(head);
+    }
+    for ch in &args.custody_heads {
+        h.absorb(ch);
     }
     h.digest32()
 }
@@ -668,6 +714,10 @@ pub struct ModelRecord {
     pub model_id: u64,
     pub registrar: [u8; 32],
     pub ptq1_merkle_root: [u8; 32],
+    /// Separate succinct `Ring71 + OuterLab` static Ajtai commitment root (`WOPN` v3,
+    /// zero-padded power-of-2 dimensions e.g. `K = 5120 -> 8192`) for `SETTLE_FROM_BATCH_SUMCHECK`,
+    /// or `[0; 32]` when batch-sumcheck settlement is not enabled for this model.
+    pub batch_sumcheck_weight_root: [u8; 32],
     pub dim_m: u32,
     pub dim_k: u32,
     pub dim_n: u32,
@@ -679,7 +729,7 @@ pub struct ModelRecord {
 }
 
 impl ModelRecord {
-    pub const LEN: usize = 8 + 8 + 32 * 3 + 4 * 4 + 1 + 2 + 1;
+    pub const LEN: usize = 8 + 8 + 32 * 4 + 4 * 4 + 1 + 2 + 1;
 
     pub fn pack(&self, dst: &mut [u8]) -> Option<()> {
         if dst.len() < Self::LEN {
@@ -699,6 +749,8 @@ impl ModelRecord {
         write_bytes(dst, &mut o, &self.creator_royalty_pubkey);
         write_u16(dst, &mut o, self.royalty_bps);
         dst[o] = self.bump;
+        o += 1;
+        write_bytes(dst, &mut o, &self.batch_sumcheck_weight_root);
         Some(())
     }
 
@@ -719,10 +771,13 @@ impl ModelRecord {
         let creator_royalty_pubkey = read_32(src, &mut o);
         let royalty_bps = read_u16(src, &mut o);
         let bump = src[o];
+        o += 1;
+        let batch_sumcheck_weight_root = read_32(src, &mut o);
         Some(Self {
             model_id,
             registrar,
             ptq1_merkle_root,
+            batch_sumcheck_weight_root,
             dim_m,
             dim_k,
             dim_n,
@@ -848,9 +903,16 @@ pub struct PromptJob {
     pub column_opener: [u8; 32],
     pub column_deadline: u64,
     pub slashed_mask: u8,
+    /// Anchored pre-erasure 3-custodian state commitments persisted at `POST_RESPONSE` and
+    /// enforced by `POST_LIVENESS` and `SUBMIT_ERASURE_RECEIPT` (eliminates self-comparing `prev_commits`).
+    pub custody_heads: [[u8; 32]; 3],
 }
 
 impl PromptJob {
+    pub fn is_zero_custodian(&self) -> bool {
+        self.mode == JobMode::ZeroCustodian as u8
+    }
+
     pub const LEN: usize = 8
         + 8
         + 32
@@ -870,7 +932,8 @@ impl PromptJob {
         + 1
         + (1 + 2 + MAX_INLINE_PAYLOAD) * 2
         + 2
-        + 73;
+        + 73
+        + 96;
 
     pub fn pack(&self, dst: &mut [u8]) -> Option<()> {
         if dst.len() < Self::LEN {
@@ -922,6 +985,10 @@ impl PromptJob {
         write_bytes(dst, &mut o, &self.column_opener);
         write_u64(dst, &mut o, self.column_deadline);
         dst[o] = self.slashed_mask;
+        o += 1;
+        for ch in &self.custody_heads {
+            write_bytes(dst, &mut o, ch);
+        }
         Some(())
     }
 
@@ -961,6 +1028,7 @@ impl PromptJob {
             column_opener: [0; 32],
             column_deadline: 0,
             slashed_mask: 0,
+            custody_heads: [[0; 32]; 3],
         })
     }
 
@@ -1019,6 +1087,8 @@ impl PromptJob {
         job.column_opener = read_32(src, &mut o);
         job.column_deadline = read_u64(src, &mut o);
         job.slashed_mask = src[o];
+        o += 1;
+        job.custody_heads = core::array::from_fn(|_| read_32(src, &mut o));
         Some(job)
     }
 
@@ -1298,21 +1368,24 @@ pub struct FreezeBondedFbaArgs {
     pub book_root: [u8; 32],
     pub clearing_fee: u64,
     pub beacon_slot: u64,
+    /// Explicit clearing deadline slot signed by all 3 custodians in `fba_freeze_digest`.
+    pub deadline_slot: u64,
 }
 
 impl FreezeBondedFbaArgs {
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(1 + 2 + 32 + 8 + 8);
+        let mut out = Vec::with_capacity(1 + 2 + 32 + 8 + 8 + 8);
         out.push(ix::FREEZE_BONDED_FBA_BATCH);
         out.extend_from_slice(&self.num_orders.to_le_bytes());
         out.extend_from_slice(&self.book_root);
         out.extend_from_slice(&self.clearing_fee.to_le_bytes());
         out.extend_from_slice(&self.beacon_slot.to_le_bytes());
+        out.extend_from_slice(&self.deadline_slot.to_le_bytes());
         out
     }
 
     pub fn decode(body: &[u8]) -> Option<Self> {
-        if body.len() != 2 + 32 + 8 + 8 {
+        if body.len() != 2 + 32 + 8 + 8 + 8 {
             return None;
         }
         let mut o = 0;
@@ -1321,6 +1394,7 @@ impl FreezeBondedFbaArgs {
             book_root: read_32(body, &mut o),
             clearing_fee: read_u64(body, &mut o),
             beacon_slot: read_u64(body, &mut o),
+            deadline_slot: read_u64(body, &mut o),
         })
     }
 }
@@ -1329,6 +1403,8 @@ impl FreezeBondedFbaArgs {
 pub struct RegisterModelArgs {
     pub model_id: u64,
     pub ptq1_merkle_root: [u8; 32],
+    /// Optional separate succinct `Ring71 + OuterLab` static Ajtai commitment root (`[0; 32]` if unused).
+    pub batch_sumcheck_weight_root: [u8; 32],
     pub dim_m: u32,
     pub dim_k: u32,
     pub dim_n: u32,
@@ -1340,7 +1416,7 @@ pub struct RegisterModelArgs {
 
 impl RegisterModelArgs {
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(1 + 8 + 32 + 16 + 1 + 32 + 2);
+        let mut out = Vec::with_capacity(1 + 8 + 32 + 16 + 1 + 32 + 2 + 32);
         out.push(ix::REGISTER_MODEL);
         out.extend_from_slice(&self.model_id.to_le_bytes());
         out.extend_from_slice(&self.ptq1_merkle_root);
@@ -1351,11 +1427,13 @@ impl RegisterModelArgs {
         out.push(self.block_admissible_flag);
         out.extend_from_slice(&self.creator_royalty_pubkey);
         out.extend_from_slice(&self.royalty_bps.to_le_bytes());
+        out.extend_from_slice(&self.batch_sumcheck_weight_root);
         out
     }
 
     pub fn decode(body: &[u8]) -> Option<Self> {
-        if body.len() != 8 + 32 + 16 + 1 + 32 + 2 {
+        let base_len = 8 + 32 + 16 + 1 + 32 + 2;
+        if body.len() != base_len && body.len() != base_len + 32 {
             return None;
         }
         let mut o = 0;
@@ -1369,9 +1447,15 @@ impl RegisterModelArgs {
         o += 1;
         let creator_royalty_pubkey = read_32(body, &mut o);
         let royalty_bps = read_u16(body, &mut o);
+        let batch_sumcheck_weight_root = if body.len() == base_len + 32 {
+            read_32(body, &mut o)
+        } else {
+            [0; 32]
+        };
         Some(Self {
             model_id,
             ptq1_merkle_root,
+            batch_sumcheck_weight_root,
             dim_m,
             dim_k,
             dim_n,
@@ -1472,19 +1556,25 @@ pub struct PostResponseArgs {
     pub job_id: u64,
     pub gpu_worker: [u8; 32],
     pub settled_root: [u8; 32],
+    /// Pre-erasure 3-custodian realm commitments anchored into `PromptJob.custody_heads`
+    /// (`[[0; 32]; 3]` for `ZeroCustodian` and `EagerPqVfhe` modes).
+    pub custody_heads: [[u8; 32]; 3],
     pub response_is_cid: u8,
     pub response_payload: Vec<u8>,
 }
 
 impl PostResponseArgs {
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(1 + 8 + 64 + 1 + 2 + self.response_payload.len());
+        let mut out = Vec::with_capacity(1 + 24 + 64 + 96 + 1 + 2 + self.response_payload.len());
         out.push(ix::POST_RESPONSE);
         out.extend_from_slice(&self.realm.to_le_bytes());
         out.extend_from_slice(&self.target_episode.to_le_bytes());
         out.extend_from_slice(&self.job_id.to_le_bytes());
         out.extend_from_slice(&self.gpu_worker);
         out.extend_from_slice(&self.settled_root);
+        for ch in &self.custody_heads {
+            out.extend_from_slice(ch);
+        }
         out.push(self.response_is_cid);
         out.extend_from_slice(&(self.response_payload.len() as u16).to_le_bytes());
         out.extend_from_slice(&self.response_payload);
@@ -1492,7 +1582,7 @@ impl PostResponseArgs {
     }
 
     pub fn decode(body: &[u8]) -> Option<Self> {
-        if body.len() < 24 + 64 + 1 + 2 {
+        if body.len() < 24 + 64 + 96 + 1 + 2 {
             return None;
         }
         let mut o = 0;
@@ -1501,6 +1591,7 @@ impl PostResponseArgs {
         let job_id = read_u64(body, &mut o);
         let gpu_worker = read_32(body, &mut o);
         let settled_root = read_32(body, &mut o);
+        let custody_heads = core::array::from_fn(|_| read_32(body, &mut o));
         let response_is_cid = body[o];
         o += 1;
         let len = read_u16(body, &mut o) as usize;
@@ -1516,6 +1607,7 @@ impl PostResponseArgs {
             job_id,
             gpu_worker,
             settled_root,
+            custody_heads,
             response_is_cid,
             response_payload: body[o..o + len].to_vec(),
         })

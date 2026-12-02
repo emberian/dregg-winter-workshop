@@ -55,6 +55,7 @@
   // ---------------------------------------------------------------------------
   const rpcUrlInput = document.getElementById("rpc-url");
   const progCoreInput = document.getElementById("prog-core");
+  const progBatchInput = document.getElementById("prog-batch");
   const progFbaInput = document.getElementById("prog-fba");
   const progColInput = document.getElementById("prog-col");
   const btnDevnet = document.getElementById("btn-preset-devnet");
@@ -159,34 +160,31 @@
     if (tag8 === "DRGMODL1" && raw.length >= 132) {
       const modelId = readU64LE(raw, 8);
       const royalty = readU16LE(raw, 129);
-      return { kind: "ModelRecord", summary: `model_id=${modelId} | royalty_bps=${royalty}` };
+      const batchRootNote = raw.length >= 164 ? " | batch_root=pinned" : "";
+      return { kind: "ModelRecord", summary: `model_id=${modelId} | royalty_bps=${royalty}${batchRootNote}` };
     }
     if (["DRGJOB01","DRGJOB02","DRGJOB03"].includes(tag8) && raw.length >= ({DRGJOB03: 1742, DRGJOB02: 1741, DRGJOB01: 1605}[tag8])) {
       const jobId = readU64LE(raw, 8);
-      const mode = raw[56] === 1 ? "EagerPqVfhe" : "Optimistic";
+      const mode = raw[56] === 2 ? "ZeroCustodian" : raw[56] === 1 ? "EagerPqVfhe" : "Optimistic";
       const statuses = ["Open", "Responded", "Settled", "Challenged", "Slashed", "Cancelled"];
       const status = statuses[raw[57]] || `Unknown(${raw[57]})`;
       const escrow = readU64LE(raw, 91);
-      return { kind: "PromptJob", summary: `job #${jobId} | ${mode} | ${status} | escrow=${escrow}` };
+      const kind = raw[56] === 2 ? "ZeroCustodian" : "PromptJob";
+      return { kind, summary: `job #${jobId} | ${mode} | ${status} | escrow=${escrow}${raw.length >= 1838 ? " | custody_heads=anchored" : ""}` };
     }
-    if (tag4 === "FBA1" && raw.length === 77) {
+    if (tag4 === "FBA1" && (raw.length === 77 || raw.length === 142)) {
       const n = readU16LE(raw, 4);
       const settled = raw[38];
       const price = raw[39];
       const dual = raw[40];
       const vol = readU32LE(raw, 41);
-      return { kind: "DarkFbaBatch", summary: `${pubkey.slice(0, 10)}… | n=${n} settled=${settled} p*=${price} d*=${dual} vol=${vol}` };
+      const bondedTag = raw.length === 142 && raw[77] === 1 ? " | bonded(142B,op5/6)" : " | unbonded(77B)";
+      return { kind: "DarkFbaBatch", summary: `${pubkey.slice(0, 10)}… | n=${n} settled=${settled} p*=${price} d*=${dual} vol=${vol}${bondedTag}` };
     }
     if (tag4 === "PTJ1" && raw.length >= 166) {
       const status = raw[140];
       const verdict = raw[141];
       return { kind: "ColDispute", summary: `${pubkey.slice(0, 10)}… | status=${status} verdict=${verdict}` };
-    }
-    if (tag8 === "ZCUSTDN1" && raw.length >= 64) {
-      // Zero-custodian session record (layout per neon37's dreggference crates): pending layout confirmation
-      const jobId = readU64LE(raw, 8);
-      const rows = readU32LE(raw, 16);
-      return { kind: "ZeroCustodian", summary: `${pubkey.slice(0, 10)}… | ZeroCustodian job=${jobId} rows=${rows}` };
     }
     return { kind: "Other", summary: `${pubkey.slice(0, 10)}… | ${raw.length} B` };
   }
@@ -215,6 +213,7 @@
 
       const programs = [
         ["dreggference-program", progCoreInput.value.trim()],
+        ["dreggference-batch-sumcheck", progBatchInput ? progBatchInput.value.trim() : ""],
         ["dreggference-darkfba", progFbaInput.value.trim()],
         ["dreggference-col-dispute", progColInput.value.trim()],
       ].filter(([, id]) => id.length > 0);
@@ -361,10 +360,12 @@
     renderRing71();
   });
 
-  // Fee Split Calculator (exact BigInt port of compute_settlement_split)
+  // Fee Split Calculator (exact BigInt port of compute_settlement_split & compute_zero_custodian_split)
   let payInDregg = true;
+  let zeroCustodianMode = false;
   const btnPayDregg = document.getElementById("btn-pay-dregg");
   const btnPayUsdc = document.getElementById("btn-pay-usdc");
+  const btnPayZc = document.getElementById("btn-pay-zc");
   const escrowInput = document.getElementById("escrow-amount");
   const royaltySlider = document.getElementById("royalty-bps");
   const royaltyLabel = document.getElementById("royalty-label");
@@ -378,7 +379,7 @@
     const creator = (rawTotal * royaltyBps) / 10_000n;
     const net = rawTotal - creator;
     const treasury = payInDregg ? 0n : (net * 1_500n) / 10_000n;
-    const custTotal = (net * 1_500n) / 10_000n;
+    const custTotal = zeroCustodianMode ? 0n : (net * 1_500n) / 10_000n;
     const gpu = net - treasury - custTotal;
     const each = custTotal / 3n;
     const rem = custTotal % 3n;
@@ -388,11 +389,14 @@
     const conserved = creator + gpu + c0 + c1 + c2 + treasury === rawTotal;
 
     const pct = (x) => `${((Number(x) / Number(rawTotal)) * 100).toFixed(2)}%`;
+    const gpuRule = zeroCustodianMode
+      ? (payInDregg ? "100% of net (0% surcharge, 0 custodians)" : "85% of net (0 custodians)")
+      : (payInDregg ? "85% of net (0% surcharge)" : "70% of net");
     const rows = [
-      ["GPU Worker", payInDregg ? "85% of net (0% surcharge)" : "70% of net", gpu.toString(), pct(gpu)],
-      ["Custodian #0 (+rem)", "5% of net + mod-3 rem", c0.toString(), pct(c0)],
-      ["Custodian #1", "5% of net", c1.toString(), pct(c1)],
-      ["Custodian #2", "5% of net", c2.toString(), pct(c2)],
+      ["GPU Worker", gpuRule, gpu.toString(), pct(gpu)],
+      ["Custodian #0 (+rem)", zeroCustodianMode ? "0% (ZeroCustodian)" : "5% of net + mod-3 rem", c0.toString(), pct(c0)],
+      ["Custodian #1", zeroCustodianMode ? "0% (ZeroCustodian)" : "5% of net", c1.toString(), pct(c1)],
+      ["Custodian #2", zeroCustodianMode ? "0% (ZeroCustodian)" : "5% of net", c2.toString(), pct(c2)],
       ["Builder Treasury", payInDregg ? "0% ($DREGG waiver)" : "15% of net", treasury.toString(), pct(treasury)],
       ["Private-LoRA Creator", `${royaltyBps} bps off top`, creator.toString(), pct(creator)],
       ["Total Conservation", conserved ? "EXACT SUM == ESCROW ✓" : "ERROR", rawTotal.toString(), "100.00%"],
@@ -416,6 +420,13 @@
     btnPayDregg.classList.remove("btn-active");
     renderSplit();
   });
+  if (btnPayZc) {
+    btnPayZc.addEventListener("click", () => {
+      zeroCustodianMode = !zeroCustodianMode;
+      btnPayZc.classList.toggle("btn-active", zeroCustodianMode);
+      renderSplit();
+    });
+  }
   escrowInput.addEventListener("input", renderSplit);
   royaltySlider.addEventListener("input", renderSplit);
 

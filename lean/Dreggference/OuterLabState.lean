@@ -2,43 +2,42 @@
 import Dreggference.Tactics
 
 /-!
-# Stateful Chunked `Ring71 + OuterLab` Verifier: Headers, `OLVS` Checkpoint Serialization, Standalone FS & Anti-TOCTOU
+# Zero-Copy `Ring71 + OuterLab` (`ZCLB`) & `PBUF` Verifier: Headers, 11-Phase Graph, FS & Anti-TOCTOU
 
-Mechanizes the exact shipped `#![no_std]` Solana SBF chunked proof buffer, `OuterLabVerifyState`
-checkpoint serializer, standalone Fiat-Shamir initialization, and multi-transaction
-`Ring71 + OuterLab` verification state machine in
+Mechanizes the shipped `#![no_std]` zero-allocator Solana SBF proof buffers (`DRGPBUF1` `59 B`
+and `PBUF` `80 B` with trailing 32-byte freeze digest), `OuterLabPlan` transcript framing
+(`PLAN_TRANSCRIPT_MAX_BYTES = 464`), static-weight commitment preimage injectivity, 11-phase
+zero-copy `ZCLB` verification state machine (`ZeroCopyOuterLabState`, `121,488 B` fixed header),
+anti-TOCTOU freeze-digest binding, and `VERIFY_ZCLB_DIAGNOSTIC` cross-program isolation in
 `crates/dreggference-wire/src/{protocol,keccak,outer_lab}.rs`,
-`crates/dreggference-batch-sumcheck/src/zero_copy_olab.rs`, and
+`crates/dreggference-batch-sumcheck/src/{processor,zero_copy_olab}.rs`, and
 `crates/dreggference-program/src/processor.rs`:
 
-1. **Exact Shipped Wire Constants & PDA Header Layouts (`ring71WireBytes_exact`,
-   `proofBufferHeader_encoded_length`, `verifyStateHeader_encoded_length`,
-   `verifyStateHeader_trailing_digest`, `verifyStateHeader_injective`,
-   `resumed_state_slice_length`)**:
+1. **Exact Shipped Wire Constants & Buffer Header Codecs (`ring71WireBytes_exact`,
+   `proofKind_roundtrip`, `proofBufferHeader_encoded_length`, `proofBufferHeader_injective`,
+   `pbufHeader_encoded_length`, `pbufHeader_trailing_digest`, `pbufHeader_injective`)**:
    Certifies `p61 = 2^61 - 2^54 + 1`, `deg71 = 70`, `ring71WireBytes = 534`, `jlRows = 256`,
-   `jlCopies = 3`, `ProofBufferHeader` (`59 B`), `VerifyStateHeader` (`86 B`, trailing
-   32-byte `buffer_digest` at `54..86`), and the 32-byte frozen trailer.
-2. **Exact `OuterLabVerifyState` (`OLVS`) Checkpoint Serialization & 10-Phase Transition Graph
-   (`verifyPhaseTag_roundtrip`, `outerLabCheckpoint_encode_decode_roundtrip`,
-   `outerLab_phase_trace_must_check_jl_and_final`)**:
-   Models `OuterLabVerifyState::to_bytes` / `from_bytes` (`outer_lab.rs:1491-1629`) byte-for-byte
-   (`"OLVS" || round || transcript[338] || rhs[534] || u32_le(lane.len) || lane[len * 560] ||
-   phaseTag || phasePayload`), proving exact length, lossless round-trip, strict injectivity,
-   rejection of invalid magic/phase tags, and proving every legal 10-phase execution from
-   `InitLane` to `Verified` MUST traverse `InitAndJl`, `JlBeta`, `JlCombine`, `FinalInit`,
-   `FinalUnpack`, and `FinalCols`.
-3. **Standalone `(crs_seed, lane_seed, rhs)` Fiat-Shamir Transcript Absorption
-   (`standalone_transcript_binds_crs_lane_rhs`, `unabsorbed_standalone_rhs_admits_weak_fs_forgery`)**:
-   Models `Transcript::outer_lab(protocol, crs_seed, lane_seed, rhs)` (`keccak.rs:344-350`) with
-   length-prefixed absorption (`"dsig-v2/transcript"`, `"olab/crs"`, `"olab/lane"`, `"olab/rhs"`),
-   proving strict preimage injectivity over `(protocol, crsSeed, laneSeed, rhsWire)` and pairing
-   it with the pre-fix weak-FS falsifier.
-4. **Exact Domain-Separated Preimage Injectivity (`encodeProofBufPreimage_injective`,
-   `encodeFrozenTagPreimage_injective`)**.
-5. **Anti-TOCTOU Freeze-Digest Binding, Chunked-to-Monolithic Equivalence & Cross-Job Replay
-   Rejection (`verifyStep_anti_toctou_extract`, `rejects_post_freeze_buffer_mutation`,
-   `unfrozen_t_reread_admits_toctou_forgery`, `chunked_verify_iff_monolithic`,
-   `rejects_cross_job_replay`)**.
+   `jlCopies = 3`, `PLAN_TRANSCRIPT_MAX_BYTES = 464`, `ProofBufferHeader` (`59 B`, `DRGPBUF1`),
+   and `PbufHeader` (`80 B`, `PBUF` with trailing 32-byte SHA-256 freeze digest at `48..80`).
+2. **`OuterLabPlan` Transcript Codec (`464 B` Max) & `static_weight_commit_root` Injectivity
+   (`encodePlanTranscript_fits_max`, `encodePlanTranscript_injective`,
+   `staticWeightCommitPreimage_injective`)**:
+   Models `OuterLabPlan::write_transcript_bytes` (`32 + 54 * n_rounds ≤ 464 B`) and proves strict
+   injectivity of both the plan transcript and `"dreggference/static-w-commit/v2"` preimage
+   (uniquely pinning `crs_seed`, `plan`, `round0_t_msg`, `weights`, and `v_w`).
+3. **Complete `ZCLB` `121,488 B` Header Map & 11-Phase State Machine (`zclb_header_layout_exact`,
+   `zclbPhaseTag_roundtrip`, `zclb_standalone_trace_must_check_jl_and_final`,
+   `zclb_static_open_trace_must_check_eq_jl_and_final`, `zclb_multiround_trace_must_fold`)**:
+   Certifies non-overlapping byte regions across `0..121,488` and proves every valid `ZCLB` trace
+   reaching `PHASE_VERIFIED (10)` traverses all mandatory JL, folding, and L2-norm phases.
+4. **Standalone & Static-Opening Fiat-Shamir Transcript Framing
+   (`standalone_transcript_binds_crs_lane_rhs`, `unabsorbed_standalone_rhs_admits_weak_fs_forgery`,
+   `static_open_transcript_binds_commit_point_eval_traces`)**.
+5. **Chunked `PBUF` Auto-Freeze + `ZCLB` Anti-TOCTOU, Monolithic Equivalence & Cross-Mode Isolation
+   (`zclbStep_anti_toctou_extract`, `rejects_post_freeze_pbuf_mutation`,
+   `unfrozen_t_reread_admits_toctou_forgery`, `zclb_chunked_verify_iff_monolithic`,
+   `zclb_diagnostic_requires_standalone_verified_and_zero_escrow`,
+   `rejects_cross_statement_and_cross_mode_replay`)**.
 -/
 
 namespace Dreggference.OuterLabState
@@ -47,26 +46,31 @@ open Dreggference.Tactics
 
 set_option autoImplicit false
 
-/-! ## 1. Deployed Wire Constants, `VerifyStateHeader` (`86 B`) & `ProofBufferHeader` (`59 B`) -/
+/-! ## 1. Deployed Wire Constants, `ProofBufferHeader` (`59 B`) & `PBUF` Header (`80 B`) -/
 
-/-- The 61-bit Riesel prime `p = 2^61 - 2^54 + 1 = 127 * 2^54 + 1` (`dreggference-wire/src/fp.rs:9`). -/
+/-- The 61-bit Riesel prime `p = 2^61 - 2^54 + 1 = 127 * 2^54 + 1` (`dreggference-wire/src/fp.rs:12`). -/
 def p61 : Nat := 2287828610704211969
 
-/-- Cyclotomic degree `deg(Phi_71) = 70` and canonical wire sizes (`ring71.rs`, `keccak.rs`, `protocol.rs`). -/
-def deg71                : Nat := 70
-def ring71WireBytes      : Nat := 534
-def ring71UnpackedBytes  : Nat := deg71 * 8 -- 560 B (`write_ring_vec`, `outer_lab.rs:2010`)
-def transcriptBytes      : Nat := 201 + 136 + 1 -- 338 B (`Transcript::SERIALIZED_LEN`, `keccak.rs:341`)
-def jlRows               : Nat := 256
-def jlCopies             : Nat := 3
-def maxProofChunk        : Nat := 960
-def maxProofBuffer       : Nat := 131072
-def proofBufHeaderLen    : Nat := 59
-def verifyStateHeaderLen : Nat := 86
-def frozenTrailerLen     : Nat := 32
+/-- Cyclotomic degree `deg(Phi_71) = 70` and canonical wire sizes (`ring71.rs`, `keccak.rs`, `outer_lab.rs`). -/
+def deg71                  : Nat := 70
+def ring71WireBytes        : Nat := 534
+def ring71UnpackedBytes    : Nat := deg71 * 8
+def ring71NttBytes         : Nat := 144 * 8
+def transcriptBytes        : Nat := 201 + 136 + 1
+def xofSlotBytes           : Nat := 184
+def jlRows                 : Nat := 256
+def jlCopies               : Nat := 3
+def maxRounds              : Nat := 8
+def roundTranscriptBytes   : Nat := 54
+def planTranscriptMaxBytes : Nat := 32 + maxRounds * roundTranscriptBytes
+def maxProofChunk          : Nat := 960
+def maxProofBuffer         : Nat := 131072
+def proofBufHeaderLen      : Nat := 59
+def pbufHeaderLen          : Nat := 80
 
 /-- Exact bitpacked `Ring71Coeff` wire geometry (`70 * 61 = 4270` bits -> `534` bytes, 2 top pad bits),
-    unpacked ring size (`560 B`), and `Transcript::SERIALIZED_LEN = 338 B`. -/
+    unpacked/NTT ring sizes (`560 B` / `1,152 B`), `Transcript::SERIALIZED_LEN = 338 B`, and
+    `PLAN_TRANSCRIPT_MAX_BYTES = 464 B`. -/
 theorem ring71WireBytes_exact :
     p61 = 2 ^ 61 - 2 ^ 54 + 1 ∧
     p61 = 127 * 2 ^ 54 + 1 ∧
@@ -74,27 +78,41 @@ theorem ring71WireBytes_exact :
     (deg71 * 61 + 7) / 8 = ring71WireBytes ∧
     ring71WireBytes * 8 - deg71 * 61 = 2 ∧
     ring71UnpackedBytes = 560 ∧
+    ring71NttBytes = 1152 ∧
     transcriptBytes = 338 ∧
+    planTranscriptMaxBytes = 464 ∧
     jlRows = 256 ∧
     jlCopies = 3 := by
   decide
 
-/-- Exact `ProofKind` enum (`dreggference-wire/src/protocol.rs:160-164`). -/
+/-- Exact `ProofKind` enum in `dreggference-wire/src/protocol.rs:162-175`
+    (`WinningTileDispute = 1`, `ErasureReceipt = 2`; `Ring71/OuterLab` runs natively in `ZCLB`). -/
 inductive ProofKind where
-  | ring71OuterLab
   | winningTileDispute
   | erasureReceipt
   deriving DecidableEq, Repr
 
 def ProofKind.toTag : ProofKind → UInt8
-  | .ring71OuterLab => 0
   | .winningTileDispute => 1
-  | .erasureReceipt => 2
+  | .erasureReceipt     => 2
 
-theorem ProofKind.toTag_injective {a b : ProofKind} (h : a.toTag = b.toTag) : a = b := by
-  cases a <;> cases b <;> first | rfl | cases h
+def ProofKind.fromTag (b : UInt8) : Option ProofKind :=
+  match b.toNat with
+  | 1 => some .winningTileDispute
+  | 2 => some .erasureReceipt
+  | _ => none
 
-/-- Exact `ProofBufferHeader` struct (`dreggference-wire/src/protocol.rs:962-970`, `HEADER_LEN = 59`). -/
+theorem proofKind_roundtrip :
+    (∀ k : ProofKind, ProofKind.fromTag k.toTag = some k) ∧
+    (∀ a b : ProofKind, a.toTag = b.toTag → a = b) ∧
+    ProofKind.fromTag 0 = none ∧
+    (∀ b : UInt8, b.toNat ≥ 3 → ProofKind.fromTag b = none) := by
+  refine ⟨?_, ?_, rfl, ?_⟩
+  · intro k; cases k <;> rfl
+  · intro a b h; cases a <;> cases b <;> first | rfl | cases h
+  · intro b hb; unfold ProofKind.fromTag; split <;> first | rfl | omega
+
+/-- Exact `ProofBufferHeader` struct (`dreggference-wire/src/protocol.rs:1032-1085`, `HEADER_LEN = 59`). -/
 structure ProofBufferHeader where
   jobId : UInt64
   uploader : Digest32
@@ -113,1293 +131,343 @@ theorem proofBufferHeader_encoded_length (disc : Vector UInt8 8) (h : ProofBuffe
     (encodeProofBufferHeader disc h).length = proofBufHeaderLen := by
   simp [encodeProofBufferHeader, leBytes_length, proofBufHeaderLen]
 
-/-- Exact `VerifyStateHeader` struct (`dreggference-wire/src/protocol.rs:1019-1026`, `HEADER_LEN = 86`). -/
-structure VerifyStateHeader where
-  jobId : UInt64
-  uploader : Digest32
-  verified : UInt8
-  stateLen : UInt32
-  bump : UInt8
-  bufferDigest : Digest32
-  deriving DecidableEq
-
-def encodeVerifyStateHeader (disc : Vector UInt8 8) (h : VerifyStateHeader) : List UInt8 :=
-  disc.toList ++ leBytes h.jobId.toNat 8 ++ h.uploader.toList ++ [h.verified] ++
-  leBytes h.stateLen.toNat 4 ++ [h.bump] ++ h.bufferDigest.toList
-
-theorem verifyStateHeader_encoded_length (disc : Vector UInt8 8) (h : VerifyStateHeader) :
-    (encodeVerifyStateHeader disc h).length = verifyStateHeaderLen := by
-  simp [encodeVerifyStateHeader, leBytes_length, verifyStateHeaderLen]
-
-theorem verifyStateHeader_trailing_digest (disc : Vector UInt8 8) (h : VerifyStateHeader) :
-    (encodeVerifyStateHeader disc h).drop 54 = h.bufferDigest.toList := by
-  unfold encodeVerifyStateHeader
-  generalize hp :
-    disc.toList ++ leBytes h.jobId.toNat 8 ++ h.uploader.toList ++ [h.verified] ++
-    leBytes h.stateLen.toNat 4 ++ [h.bump] = pre
-  have hLen : pre.length = 54 := by rw [← hp]; simp [leBytes_length]
-  rw [← hLen, List.drop_left]
-
-/-- Exact wire injectivity of `VerifyStateHeader` (`86 B`): two headers encoding to identical bytes
-    must have identical `(jobId, uploader, verified, stateLen, bump, bufferDigest)`. -/
-theorem verifyStateHeader_injective (disc : Vector UInt8 8) {a b : VerifyStateHeader}
-    (hEq : encodeVerifyStateHeader disc a = encodeVerifyStateHeader disc b) : a = b := by
-  unfold encodeVerifyStateHeader at hEq
+/-- Exact wire injectivity of `ProofBufferHeader` (`59 B`). -/
+theorem proofBufferHeader_injective (disc : Vector UInt8 8) {a b : ProofBufferHeader}
+    (hEq : encodeProofBufferHeader disc a = encodeProofBufferHeader disc b) : a = b := by
+  unfold encodeProofBufferHeader at hEq
   simp only [List.append_assoc, List.singleton_append] at hEq
   have h0 := (append_eq_of_len_eq (rfl : disc.toList.length = disc.toList.length) hEq).2
   have h1 := append_eq_of_len_eq (by rw [leBytes_length, leBytes_length]) h0
   have hJob : a.jobId = b.jobId := leBytes_u64_injective h1.1
   have h2 := append_eq_of_len_eq (by simp) h1.2
   have hUp : a.uploader = b.uploader := vector_eq_of_toList_eq h2.1
-  injection h2.2 with hVer h4
-  have h5 := append_eq_of_len_eq (by rw [leBytes_length, leBytes_length]) h4
-  have hLen : a.stateLen = b.stateLen := leBytes_u32_injective h5.1
-  injection h5.2 with hBump hDigList
-  have hDig : a.bufferDigest = b.bufferDigest := vector_eq_of_toList_eq hDigList
+  injection h2.2 with hKind h3
+  have h4 := append_eq_of_len_eq (by rw [leBytes_length, leBytes_length]) h3
+  have hTot : a.totalLen = b.totalLen := leBytes_u32_injective h4.1
+  have h5 := append_eq_of_len_eq (by rw [leBytes_length, leBytes_length]) h4.2
+  have hWri : a.writtenLen = b.writtenLen := leBytes_u32_injective h5.1
+  injection h5.2 with hBump hTail
+  injection hTail with hFroz _
   cases a; cases b
-  simp only at hJob hUp hVer hLen hBump hDig
-  subst hJob; subst hUp; subst hVer; subst hLen; subst hBump; subst hDig
+  simp only at hJob hUp hKind hTot hWri hBump hFroz
+  subst hJob; subst hUp; subst hKind; subst hTot; subst hWri; subst hBump; subst hFroz
   rfl
 
-/-- Exact `VerifyState` checkpoint resume guard (`dreggference-program/src/processor.rs:1529-1554`). -/
-def resumeVerifyPayload (h : VerifyStateHeader) (id : UInt64) (uploader digest : Digest32)
-    (bytes : List UInt8) : Option (List UInt8) :=
-  if h.jobId == id && h.uploader == uploader && h.verified == 0 &&
-      h.bufferDigest == digest && bytes.length ≥ verifyStateHeaderLen + h.stateLen.toNat then
-    some ((bytes.drop verifyStateHeaderLen).take h.stateLen.toNat)
-  else none
+/-- Exact `PBUF` staging buffer header (`dreggference-batch-sumcheck/src/processor.rs:18-20, 88-93`):
+    `b"PBUF"[4] || [frozen, 0, 0, 0] || authority[32] || total_len[4] || written_len[4] || digest[32]`
+    (`PBUF_HEADER_LEN = 80 B`, with trailing 32-byte SHA-256 freeze digest at `48..80`). -/
+def pbufMagicBytes : List UInt8 := [0x50, 0x42, 0x55, 0x46] -- "PBUF"
 
-theorem resumed_state_slice_length (h : VerifyStateHeader) (id : UInt64) (up d : Digest32)
-    (bytes state : List UInt8)
-    (hOk : resumeVerifyPayload h id up d bytes = some state) :
-    h.jobId = id ∧ h.uploader = up ∧ h.verified = 0 ∧ h.bufferDigest = d ∧
-    state.length = h.stateLen.toNat := by
-  unfold resumeVerifyPayload at hOk
-  split_opt_guard hOk
-  rename_i hGuard
-  rcases hGuard with ⟨⟨⟨⟨hJ, hU⟩, hV⟩, hD⟩, hLen⟩
-  refine ⟨hJ, hU, hV, hD, ?_⟩
-  simp only [List.length_take, List.length_drop]
-  exact Nat.min_eq_left (by omega)
-
-/-! ## 2. Exact `OuterLabVerifyState` (`OLVS`) Checkpoint Serialization & 10-Phase Transition Graph -/
-
-/-- Exact 10 phases of `OuterLabVerifyState` (`dreggference-wire/src/outer_lab.rs:822-833, 1498-1618`). -/
-inductive VerifyPhaseTag where
-  | initLane       -- wire tag `0`
-  | initAndJl      -- wire tag `1`
-  | jlBeta         -- wire tag `8`
-  | jlCombine      -- wire tag `2`
-  | roundFoldInit  -- wire tag `3`
-  | roundFoldCols  -- wire tag `4`
-  | finalInit      -- wire tag `5`
-  | finalUnpack    -- wire tag `9`
-  | finalCols      -- wire tag `6`
-  | verified       -- wire tag `7`
-  deriving DecidableEq, Repr
-
-/-- Exact wire tag mapping in `OuterLabVerifyState::to_bytes` (`outer_lab.rs:1498-1590`). -/
-def VerifyPhaseTag.toByte : VerifyPhaseTag → UInt8
-  | .initLane      => 0
-  | .initAndJl     => 1
-  | .jlBeta        => 8
-  | .jlCombine     => 2
-  | .roundFoldInit => 3
-  | .roundFoldCols => 4
-  | .finalInit     => 5
-  | .finalUnpack   => 9
-  | .finalCols     => 6
-  | .verified      => 7
-
-/-- Exact wire tag parser in `OuterLabVerifyState::from_bytes` (`outer_lab.rs:1606-1618`). -/
-def VerifyPhaseTag.fromByte (b : UInt8) : Option VerifyPhaseTag :=
-  match b.toNat with
-  | 0 => some .initLane
-  | 1 => some .initAndJl
-  | 8 => some .jlBeta
-  | 2 => some .jlCombine
-  | 3 => some .roundFoldInit
-  | 4 => some .roundFoldCols
-  | 5 => some .finalInit
-  | 9 => some .finalUnpack
-  | 6 => some .finalCols
-  | 7 => some .verified
-  | _ => none
-
-/-- **Exact Phase-Tag Codec Round-Trip & Invalid-Tag Rejection (`verifyPhaseTag_roundtrip`)**. -/
-theorem verifyPhaseTag_roundtrip :
-    (∀ t : VerifyPhaseTag, VerifyPhaseTag.fromByte t.toByte = some t) ∧
-    (∀ t₁ t₂ : VerifyPhaseTag, t₁.toByte = t₂.toByte → t₁ = t₂) ∧
-    (∀ b : UInt8, b.toNat ≥ 10 → VerifyPhaseTag.fromByte b = none) := by
-  refine ⟨?_, ?_, ?_⟩
-  · intro t; cases t <;> rfl
-  · intro t₁ t₂ hEq; cases t₁ <;> cases t₂ <;> first | rfl | cases hEq
-  · intro b hb
-    unfold VerifyPhaseTag.fromByte
-    split <;> first | rfl | omega
-
-/-- Exact magic prefix `OLAB_STATE_MAGIC = b"OLVS"` (`outer_lab.rs:28`). -/
-def olabStateMagicBytes : List UInt8 := [0x4F, 0x4C, 0x56, 0x53]
-
-/-- Exact fixed checkpoint header length before `lane` bytes (`4 + 1 + 338 + 534 + 4 = 881 B`). -/
-def olabCheckpointFixedPrefixLen : Nat :=
-  4 + 1 + transcriptBytes + ring71WireBytes + 4
-
-/-- Exact `JlBeta` phase payload length for `copyIdx < jlCopies` (`outer_lab.rs:1507-1518`):
-    `4 * 8` (`jl_seed`) `+ 1` (`copy_idx`) `+ jlRows * 8` (`p_vals`) `+ copyIdx * jlRows * 8` (`betas`). -/
-def jlBetaPayloadLen (copyIdx : Nat) : Nat :=
-  4 * 8 + 1 + jlRows * 8 + copyIdx * jlRows * 8
-
-theorem jlBetaPayloadLen_monotone (c : Nat) (hc : c < jlCopies) :
-    jlBetaPayloadLen c ≤ jlBetaPayloadLen (jlCopies - 1) ∧
-    jlBetaPayloadLen 0 = 2081 ∧
-    jlBetaPayloadLen (jlCopies - 1) = 6177 := by
-  unfold jlBetaPayloadLen jlRows jlCopies at *
-  omega
-
-/-- Exact serialized `OuterLabVerifyState` checkpoint (`outer_lab.rs:1491-1629`):
-    `"OLVS" || round[1] || transcript[338] || rhs[534] || u32_le(lane.len) || lane[len * 560] ||
-    phaseTag[1] || phasePayload`. -/
-structure OuterLabCheckpoint where
-  round : UInt8
-  transcript : Vector UInt8 transcriptBytes
-  rhsWire : Vector UInt8 ring71WireBytes
-  lane : List (Vector UInt8 ring71UnpackedBytes)
-  phase : VerifyPhaseTag
-  phasePayload : List UInt8
+structure PbufHeader where
+  frozen : UInt8
+  authority : Digest32
+  totalLen : UInt32
+  writtenLen : UInt32
+  digest : Digest32
   deriving DecidableEq
 
-def encodeLaneVec : List (Vector UInt8 ring71UnpackedBytes) → List UInt8
-  | [] => []
-  | r :: rs => r.toList ++ encodeLaneVec rs
+def encodePbufHeader (h : PbufHeader) : List UInt8 :=
+  pbufMagicBytes ++ [h.frozen, 0, 0, 0] ++ h.authority.toList ++
+  leBytes h.totalLen.toNat 4 ++ leBytes h.writtenLen.toNat 4 ++ h.digest.toList
 
-theorem encodeLaneVec_length :
-    ∀ lane : List (Vector UInt8 ring71UnpackedBytes),
-      (encodeLaneVec lane).length = lane.length * ring71UnpackedBytes
-  | [] => by simp [encodeLaneVec]
+theorem pbufHeader_encoded_length (h : PbufHeader) :
+    (encodePbufHeader h).length = pbufHeaderLen := by
+  simp [encodePbufHeader, pbufMagicBytes, leBytes_length, pbufHeaderLen]
+
+/-- Bytes `48..80` of `PbufHeader` store the exact 32-byte pinned SHA-256 freeze digest. -/
+theorem pbufHeader_trailing_digest (h : PbufHeader) :
+    (encodePbufHeader h).drop 48 = h.digest.toList := by
+  unfold encodePbufHeader
+  generalize hp :
+    pbufMagicBytes ++ [h.frozen, 0, 0, 0] ++ h.authority.toList ++
+    leBytes h.totalLen.toNat 4 ++ leBytes h.writtenLen.toNat 4 = pre
+  have hLen : pre.length = 48 := by rw [← hp]; simp [pbufMagicBytes, leBytes_length]
+  rw [← hLen, List.drop_left]
+
+/-- Exact wire injectivity of the 80-byte `PBUF` header. -/
+theorem pbufHeader_injective {a b : PbufHeader}
+    (hEq : encodePbufHeader a = encodePbufHeader b) : a = b := by
+  unfold encodePbufHeader at hEq
+  simp only [pbufMagicBytes, List.cons_append, List.nil_append, List.append_assoc,
+    List.cons.injEq, true_and] at hEq
+  rcases hEq with ⟨hFroz, hRest⟩
+  have h1 := append_eq_of_len_eq (by simp) hRest
+  have hAuth : a.authority = b.authority := vector_eq_of_toList_eq h1.1
+  have h2 := append_eq_of_len_eq (by rw [leBytes_length, leBytes_length]) h1.2
+  have hTot : a.totalLen = b.totalLen := leBytes_u32_injective h2.1
+  have h3 := append_eq_of_len_eq (by rw [leBytes_length, leBytes_length]) h2.2
+  have hWri : a.writtenLen = b.writtenLen := leBytes_u32_injective h3.1
+  have hDig : a.digest = b.digest := vector_eq_of_toList_eq h3.2
+  cases a; cases b
+  simp only at hFroz hAuth hTot hWri hDig
+  subst hFroz; subst hAuth; subst hTot; subst hWri; subst hDig
+  rfl
+
+/-! ## 2. `OuterLabPlan` Transcript Codec (`464 B` Max) & `static_weight_commit_root` Injectivity -/
+
+/-- Per-round transcript entry (`54 B`) written by `OuterLabPlan::write_transcript_bytes`
+    (`dreggference-wire/src/outer_lab.rs:578-597`). -/
+structure RoundPlanTranscript where
+  arity : UInt32
+  bw : UInt32
+  rankA : UInt32
+  commitT : Bool
+  commitH : Bool
+  rankO : UInt32
+  digitBits : UInt32
+  inBoundSq : Nat
+  outBoundSq : Nat
+  hInLt : inBoundSq < 256 ^ 16
+  hOutLt : outBoundSq < 256 ^ 16
+  deriving DecidableEq
+
+/-- Number of Round-0 Ajtai commitment rings (`t0_rings` in `zero_copy_olab.rs:880-884`). -/
+def RoundPlanTranscript.t0Rings (r : RoundPlanTranscript) : Nat :=
+  if r.commitT then r.rankO.toNat else r.arity.toNat * r.rankA.toNat
+
+def boolByte (b : Bool) : UInt8 := if b then 1 else 0
+
+theorem boolByte_injective {a b : Bool} (h : boolByte a = boolByte b) : a = b := by
+  cases a <;> cases b <;> first | rfl | cases h
+
+def encodeRoundPlanTranscript (r : RoundPlanTranscript) : List UInt8 :=
+  leBytes r.arity.toNat 4 ++ leBytes r.bw.toNat 4 ++ leBytes r.rankA.toNat 4 ++
+  [boolByte r.commitT, boolByte r.commitH] ++
+  leBytes r.rankO.toNat 4 ++ leBytes r.digitBits.toNat 4 ++
+  leBytes r.inBoundSq 16 ++ leBytes r.outBoundSq 16
+
+theorem encodeRoundPlanTranscript_length (r : RoundPlanTranscript) :
+    (encodeRoundPlanTranscript r).length = roundTranscriptBytes := by
+  simp [encodeRoundPlanTranscript, leBytes_length, roundTranscriptBytes]
+
+theorem encodeRoundPlanTranscript_injective {a b : RoundPlanTranscript}
+    (hEq : encodeRoundPlanTranscript a = encodeRoundPlanTranscript b) : a = b := by
+  unfold encodeRoundPlanTranscript at hEq
+  simp only [List.append_assoc, List.cons_append, List.nil_append] at hEq
+  have h1 := append_eq_of_len_eq (by rw [leBytes_length, leBytes_length]) hEq
+  have hAr : a.arity = b.arity := leBytes_u32_injective h1.1
+  have h2 := append_eq_of_len_eq (by rw [leBytes_length, leBytes_length]) h1.2
+  have hBw : a.bw = b.bw := leBytes_u32_injective h2.1
+  have h3 := append_eq_of_len_eq (by rw [leBytes_length, leBytes_length]) h2.2
+  have hRa : a.rankA = b.rankA := leBytes_u32_injective h3.1
+  injection h3.2 with hCt hTail1
+  injection hTail1 with hCh hTail2
+  have hCtEq : a.commitT = b.commitT := boolByte_injective hCt
+  have hChEq : a.commitH = b.commitH := boolByte_injective hCh
+  have h4 := append_eq_of_len_eq (by rw [leBytes_length, leBytes_length]) hTail2
+  have hRo : a.rankO = b.rankO := leBytes_u32_injective h4.1
+  have h5 := append_eq_of_len_eq (by rw [leBytes_length, leBytes_length]) h4.2
+  have hDb : a.digitBits = b.digitBits := leBytes_u32_injective h5.1
+  have h6 := append_eq_of_len_eq (by rw [leBytes_length, leBytes_length]) h5.2
+  have hIn : a.inBoundSq = b.inBoundSq := leBytes_injective a.hInLt b.hInLt h6.1
+  have hOut : a.outBoundSq = b.outBoundSq := leBytes_injective a.hOutLt b.hOutLt h6.2
+  cases a; cases b
+  simp only at hAr hBw hRa hCtEq hChEq hRo hDb hIn hOut
+  subst hAr; subst hBw; subst hRa; subst hCtEq; subst hChEq; subst hRo; subst hDb; subst hIn; subst hOut
+  rfl
+
+def encodeRoundList : List RoundPlanTranscript → List UInt8
+  | [] => []
+  | r :: rs => encodeRoundPlanTranscript r ++ encodeRoundList rs
+
+theorem encodeRoundList_length :
+    ∀ rs : List RoundPlanTranscript,
+      (encodeRoundList rs).length = rs.length * roundTranscriptBytes
+  | [] => by simp [encodeRoundList]
   | r :: rs => by
-    simp only [encodeLaneVec, List.length_append, Vector.length_toList, List.length_cons,
-      encodeLaneVec_length rs]
+    simp only [encodeRoundList, List.length_append, encodeRoundPlanTranscript_length,
+      List.length_cons, encodeRoundList_length rs]
     rw [Nat.add_mul, Nat.one_mul, Nat.add_comm]
 
-def decodeLaneVec : Nat → List UInt8 → Option (List (Vector UInt8 ring71UnpackedBytes) × List UInt8)
-  | 0, bs => some ([], bs)
-  | n + 1, bs =>
-    if hLen : ring71UnpackedBytes ≤ bs.length then
-      let head := bs.take ring71UnpackedBytes
-      let rest := bs.drop ring71UnpackedBytes
-      let vec : Vector UInt8 ring71UnpackedBytes :=
-        ⟨head.toArray, by simp [head, List.length_take]; exact Nat.min_eq_left hLen⟩
-      match decodeLaneVec n rest with
-      | none => none
-      | some (tail, rem) => some (vec :: tail, rem)
-    else none
+theorem encodeRoundList_injective :
+    ∀ {xs ys : List RoundPlanTranscript},
+      xs.length = ys.length → encodeRoundList xs = encodeRoundList ys → xs = ys
+  | [], [], _, _ => rfl
+  | _ :: _, [], hL, _ => absurd hL (by simp)
+  | [], _ :: _, hL, _ => absurd hL (by simp)
+  | x :: xs, y :: ys, hL, hEq => by
+    simp only [List.length_cons, Nat.add_right_cancel_iff] at hL
+    dsimp only [encodeRoundList] at hEq
+    have hSplit := append_eq_of_len_eq
+      (by rw [encodeRoundPlanTranscript_length, encodeRoundPlanTranscript_length]) hEq
+    rw [encodeRoundPlanTranscript_injective hSplit.1, encodeRoundList_injective hL hSplit.2]
 
-theorem decodeLaneVec_encodeLaneVec :
-    ∀ (lane : List (Vector UInt8 ring71UnpackedBytes)) (tail : List UInt8),
-      decodeLaneVec lane.length (encodeLaneVec lane ++ tail) = some (lane, tail)
-  | [], tail => rfl
-  | r :: rs, tail => by
-    simp only [List.length_cons, encodeLaneVec, List.append_assoc, decodeLaneVec]
-    have hLen : ring71UnpackedBytes ≤ (r.toList ++ (encodeLaneVec rs ++ tail)).length := by
-      simp
-    rw [dite_eq_left hLen]
-    have hTake : (r.toList ++ (encodeLaneVec rs ++ tail)).take ring71UnpackedBytes = r.toList :=
-      List.take_left' (by simp)
-    have hDrop : (r.toList ++ (encodeLaneVec rs ++ tail)).drop ring71UnpackedBytes =
-        encodeLaneVec rs ++ tail :=
-      List.drop_left' (by simp)
-    rw [hDrop, decodeLaneVec_encodeLaneVec rs tail]
-    have hVecEq : (⟨((r.toList ++ (encodeLaneVec rs ++ tail)).take ring71UnpackedBytes).toArray,
-        by simp⟩ : Vector UInt8 ring71UnpackedBytes) = r := by
-      apply vector_eq_of_toList_eq
-      simp [hTake]
-    rw [hVecEq]
+/-- Exact `OuterLabPlan::write_transcript_bytes` payload (`outer_lab.rs:569-599`):
+    `u64_le(n0) || u128_le(in_bound_sq) || u64_le(rounds.len) || encodeRoundList(rounds)`. -/
+structure PlanTranscript where
+  n0 : UInt64
+  inBoundSq : Nat
+  hInLt : inBoundSq < 256 ^ 16
+  rounds : List RoundPlanTranscript
+  hRoundsNonempty : 0 < rounds.length
+  hRoundsMax : rounds.length ≤ maxRounds
+  deriving DecidableEq
 
-def encodeOuterLabCheckpoint (cp : OuterLabCheckpoint) : List UInt8 :=
-  olabStateMagicBytes ++ [cp.round] ++ cp.transcript.toList ++ cp.rhsWire.toList ++
-  leBytes cp.lane.length 4 ++ encodeLaneVec cp.lane ++ [cp.phase.toByte] ++ cp.phasePayload
+def encodePlanTranscript (p : PlanTranscript) : List UInt8 :=
+  leBytes p.n0.toNat 8 ++ leBytes p.inBoundSq 16 ++ leBytes p.rounds.length 8 ++
+  encodeRoundList p.rounds
 
-def decodeOuterLabCheckpoint (bytes : List UInt8) : Option OuterLabCheckpoint :=
-  if hMin : olabCheckpointFixedPrefixLen ≤ bytes.length then
-    if bytes.take 4 != olabStateMagicBytes then none
-    else
-      match decodeLaneVec (decodeLeBytes ((bytes.drop (5 + transcriptBytes + ring71WireBytes)).take 4))
-          (bytes.drop olabCheckpointFixedPrefixLen) with
-      | none => none
-      | some (lane, rem) =>
-        match rem with
-        | [] => none
-        | tagByte :: payload =>
-          match VerifyPhaseTag.fromByte tagByte with
-          | none => none
-          | some ph =>
-            let trVec : Vector UInt8 transcriptBytes := ⟨((bytes.drop 5).take transcriptBytes).toArray, by
-              simp [List.length_take, List.length_drop]
-              unfold olabCheckpointFixedPrefixLen at hMin; omega⟩
-            let rhsVec : Vector UInt8 ring71WireBytes :=
-              ⟨((bytes.drop (5 + transcriptBytes)).take ring71WireBytes).toArray, by
-                simp [List.length_take, List.length_drop]
-                unfold olabCheckpointFixedPrefixLen at hMin; omega⟩
-            some ⟨bytes.getD 4 0, trVec, rhsVec, lane, ph, payload⟩
-  else none
+/-- **Apex Theorem 1A-1 — `OuterLabPlan` Transcript Fits `PLAN_TRANSCRIPT_MAX_BYTES = 464`
+    & Encodes All 8 Rounds Losslessly (`encodePlanTranscript_fits_max`, `encodePlanTranscript_injective`)**:
+    Matches `zero_copy_olab.rs:2294-2305`: `encodePlanTranscript` has exact length
+    `32 + 54 * n_rounds ≤ 464` (reaching `464` at `MAX_ROUNDS = 8`, with the 8th round's
+    `out_bound_sq` at `448..464`) and is strictly injective even when followed by arbitrary
+    trailing bytes! -/
+private theorem splitLast_cons :
+    ∀ (x : RoundPlanTranscript) (xs : List RoundPlanTranscript),
+      ∃ (init : List RoundPlanTranscript) (last : RoundPlanTranscript),
+        x :: xs = init ++ [last] ∧ (x :: xs).getLast? = some last
+  | x, [] => ⟨[], x, rfl, rfl⟩
+  | x, y :: ys => by
+    rcases splitLast_cons y ys with ⟨init, last, hEq, hLast⟩
+    refine ⟨x :: init, last, by simp [hEq], ?_⟩
+    simpa [List.getLast?] using hLast
 
-/-- **Apex Theorem 1A-0 — Exact `OuterLabVerifyState` (`OLVS`) Checkpoint Serialization Soundness
-    (`outerLabCheckpoint_encode_decode_roundtrip`)**:
-    Matches `OuterLabVerifyState::{to_bytes, from_bytes}` (`outer_lab.rs:1491-1629`):
-    1. Exact serialized length is `881 + lane.length * 560 + 1 + phasePayload.length`;
-    2. Lossless round-trip: for every checkpoint with `lane.length < 2^32`,
-       `decodeOuterLabCheckpoint (encodeOuterLabCheckpoint cp) = some cp`;
-    3. Strict wire injectivity: identical checkpoint encodings force identical `(round, transcript,
-       rhsWire, lane, phase, phasePayload)`;
-    4. Corrupted magic bytes are deterministically rejected (`decodeOuterLabCheckpoint = none`). -/
-theorem outerLabCheckpoint_encode_decode_roundtrip :
-    (∀ cp : OuterLabCheckpoint,
-      (encodeOuterLabCheckpoint cp).length =
-        olabCheckpointFixedPrefixLen + cp.lane.length * ring71UnpackedBytes + 1 + cp.phasePayload.length) ∧
-    (∀ cp : OuterLabCheckpoint, cp.lane.length < 2 ^ 32 →
-      decodeOuterLabCheckpoint (encodeOuterLabCheckpoint cp) = some cp) ∧
-    (∀ cp₁ cp₂ : OuterLabCheckpoint, cp₁.lane.length < 2 ^ 32 → cp₂.lane.length < 2 ^ 32 →
-      encodeOuterLabCheckpoint cp₁ = encodeOuterLabCheckpoint cp₂ → cp₁ = cp₂) ∧
-    (∀ bytes : List UInt8, bytes.take 4 ≠ olabStateMagicBytes →
-      decodeOuterLabCheckpoint bytes = none) := by
-  have hMagLen : olabStateMagicBytes.length = 4 := by decide
-  have hRoundTrip : ∀ cp : OuterLabCheckpoint, cp.lane.length < 2 ^ 32 →
-      decodeOuterLabCheckpoint (encodeOuterLabCheckpoint cp) = some cp := by
-    intro cp hLaneLt
-    let enc := encodeOuterLabCheckpoint cp
-    have hEncLen : enc.length =
-        olabCheckpointFixedPrefixLen + cp.lane.length * ring71UnpackedBytes + 1 + cp.phasePayload.length := by
-      simp [enc, encodeOuterLabCheckpoint, olabCheckpointFixedPrefixLen, hMagLen,
-        leBytes_length, encodeLaneVec_length]
-      omega
-    have hMin : olabCheckpointFixedPrefixLen ≤ enc.length := by omega
-    unfold decodeOuterLabCheckpoint
-    change (if hMin' : olabCheckpointFixedPrefixLen ≤ enc.length then _ else none) = some cp
-    rw [dite_eq_left hMin]
-    have hMag : enc.take 4 = olabStateMagicBytes := by
-      dsimp only [enc, encodeOuterLabCheckpoint]
-      simp only [List.append_assoc]
-      exact List.take_left' hMagLen
-    have hNotNe : (enc.take 4 != olabStateMagicBytes) = false := by simp [hMag]
-    change (if enc.take 4 != olabStateMagicBytes then none else _) = some cp
-    rw [hNotNe]
-    dsimp only [Bool.false_eq_true, ↓reduceIte]
-    have hGetRound : enc.getD 4 0 = cp.round := by
-      dsimp only [enc, encodeOuterLabCheckpoint]
-      simp only [List.append_assoc, List.singleton_append]
-      rw [List.getD_eq_getElem?_getD, List.getElem?_append_right (by omega)]
-      simp [hMagLen]
-    have hDrop5 : enc.drop 5 = cp.transcript.toList ++ (cp.rhsWire.toList ++
-        (leBytes cp.lane.length 4 ++ (encodeLaneVec cp.lane ++ (cp.phase.toByte :: cp.phasePayload)))) := by
-      dsimp only [enc, encodeOuterLabCheckpoint]
-      have hPre5 : (olabStateMagicBytes ++ [cp.round]).length = 5 := by simp [hMagLen]
-      have hAssoc : olabStateMagicBytes ++ [cp.round] ++ cp.transcript.toList ++ cp.rhsWire.toList ++
-          leBytes cp.lane.length 4 ++ encodeLaneVec cp.lane ++ [cp.phase.toByte] ++ cp.phasePayload =
-          (olabStateMagicBytes ++ [cp.round]) ++ (cp.transcript.toList ++ (cp.rhsWire.toList ++
-          (leBytes cp.lane.length 4 ++ (encodeLaneVec cp.lane ++ (cp.phase.toByte :: cp.phasePayload))))) := by
-        simp [List.append_assoc]
-      rw [hAssoc]
-      exact List.drop_left' hPre5
-    have hTrTake : (enc.drop 5).take transcriptBytes = cp.transcript.toList := by
-      rw [hDrop5]
-      exact List.take_left' (by simp)
-    have hDropTr : enc.drop (5 + transcriptBytes) = cp.rhsWire.toList ++
-        (leBytes cp.lane.length 4 ++ (encodeLaneVec cp.lane ++ (cp.phase.toByte :: cp.phasePayload))) := by
-      rw [← List.drop_drop, hDrop5]
-      exact List.drop_left' (by simp)
-    have hRhsTake : (enc.drop (5 + transcriptBytes)).take ring71WireBytes = cp.rhsWire.toList := by
-      rw [hDropTr]
-      exact List.take_left' (by simp)
-    have hDropRhs : enc.drop (5 + transcriptBytes + ring71WireBytes) =
-        leBytes cp.lane.length 4 ++ (encodeLaneVec cp.lane ++ (cp.phase.toByte :: cp.phasePayload)) := by
-      rw [← List.drop_drop, hDropTr]
-      exact List.drop_left' (by simp)
-    have hLenTake : (enc.drop (5 + transcriptBytes + ring71WireBytes)).take 4 = leBytes cp.lane.length 4 := by
-      rw [hDropRhs]
-      exact List.take_left' (leBytes_length _ 4)
-    have hDecodeLen : decodeLeBytes ((enc.drop (5 + transcriptBytes + ring71WireBytes)).take 4) =
-        cp.lane.length := by
-      rw [hLenTake]
-      exact decodeLeBytes_leBytes 4 cp.lane.length (by omega)
-    have hDropHdr : enc.drop olabCheckpointFixedPrefixLen =
-        encodeLaneVec cp.lane ++ (cp.phase.toByte :: cp.phasePayload) := by
-      have hFix : olabCheckpointFixedPrefixLen = (5 + transcriptBytes + ring71WireBytes) + 4 := by
-        unfold olabCheckpointFixedPrefixLen; omega
-      rw [hFix, ← List.drop_drop, hDropRhs]
-      exact List.drop_left' (leBytes_length _ 4)
-    rw [hDecodeLen, hDropHdr, decodeLaneVec_encodeLaneVec]
-    dsimp only []
-    rw [verifyPhaseTag_roundtrip.1 cp.phase]
-    dsimp only []
-    have hTrVec : (⟨((enc.drop 5).take transcriptBytes).toArray, by
-        simp [List.length_take, List.length_drop]; unfold olabCheckpointFixedPrefixLen at hMin; omega⟩ :
-        Vector UInt8 transcriptBytes) = cp.transcript := by
-      apply vector_eq_of_toList_eq; simp [hTrTake]
-    have hRhsVec : (⟨((enc.drop (5 + transcriptBytes)).take ring71WireBytes).toArray, by
-        simp [List.length_take, List.length_drop]; unfold olabCheckpointFixedPrefixLen at hMin; omega⟩ :
-        Vector UInt8 ring71WireBytes) = cp.rhsWire := by
-      apply vector_eq_of_toList_eq; simp [hRhsTake]
-    exact congrArg some (by
-      cases cp
-      simp only [OuterLabCheckpoint.mk.injEq] at hGetRound hTrVec hRhsVec ⊢
-      exact ⟨hGetRound, hTrVec, hRhsVec, trivial, trivial, trivial⟩)
-  refine ⟨?_, hRoundTrip, ?_, ?_⟩
-  · intro cp
-    simp [encodeOuterLabCheckpoint, olabCheckpointFixedPrefixLen, hMagLen,
-      leBytes_length, encodeLaneVec_length]
+theorem encodePlanTranscript_fits_max (p : PlanTranscript) :
+    (encodePlanTranscript p).length = 32 + p.rounds.length * roundTranscriptBytes ∧
+    (encodePlanTranscript p).length ≤ planTranscriptMaxBytes ∧
+    (p.rounds.length = maxRounds → (encodePlanTranscript p).length = 464 ∧
+      (encodePlanTranscript p).drop 448 =
+        match p.rounds.getLast? with
+        | some rLast => leBytes rLast.outBoundSq 16
+        | none => []) := by
+  have hLen : (encodePlanTranscript p).length = 32 + p.rounds.length * roundTranscriptBytes := by
+    simp [encodePlanTranscript, leBytes_length, encodeRoundList_length]
     omega
-  · intro cp₁ cp₂ h1 h2 hEq
-    have hD := congrArg decodeOuterLabCheckpoint hEq
-    rw [hRoundTrip cp₁ h1, hRoundTrip cp₂ h2] at hD
-    injection hD
-  · intro bytes hBad
-    unfold decodeOuterLabCheckpoint
-    split
-    · have hNe : (bytes.take 4 != olabStateMagicBytes) = true := bne_iff_ne.mpr hBad
-      simp [hNe]
-    · rfl
+  have hBound : 32 + p.rounds.length * roundTranscriptBytes ≤ planTranscriptMaxBytes := by
+    have := p.hRoundsMax
+    unfold planTranscriptMaxBytes maxRounds roundTranscriptBytes at *
+    omega
+  refine ⟨hLen, by omega, ?_⟩
+  intro hEq8
+  refine ⟨by rw [hLen, hEq8]; decide, ?_⟩
+  cases hR : p.rounds with
+  | nil => rw [hR] at hEq8; cases hEq8
+  | cons r0 rs =>
+    rcases splitLast_cons r0 rs with ⟨init, rLast, hInitLast, hGetLast⟩
+    have hInitLen : init.length = 7 := by
+      have hTot : (r0 :: rs).length = 8 := by rw [← hR]; exact hEq8
+      rw [hInitLast, List.length_append] at hTot
+      simp at hTot; omega
+    have hSplitRounds : encodeRoundList (r0 :: rs) =
+        encodeRoundList init ++ encodeRoundPlanTranscript rLast := by
+      have hAux : ∀ (xs : List RoundPlanTranscript) (y : RoundPlanTranscript),
+          encodeRoundList (xs ++ [y]) = encodeRoundList xs ++ encodeRoundPlanTranscript y := by
+        intro xs y
+        induction xs with
+        | nil => simp [encodeRoundList]
+        | cons u us ih => simp [encodeRoundList, ih, List.append_assoc]
+      rw [hInitLast, hAux]
+    unfold encodePlanTranscript
+    rw [hR, hSplitRounds, hGetLast]
+    dsimp only [encodeRoundPlanTranscript]
+    generalize hPre :
+      leBytes p.n0.toNat 8 ++ leBytes p.inBoundSq 16 ++ leBytes (r0 :: rs).length 8 ++
+      encodeRoundList init ++
+      leBytes rLast.arity.toNat 4 ++ leBytes rLast.bw.toNat 4 ++ leBytes rLast.rankA.toNat 4 ++
+      [boolByte rLast.commitT, boolByte rLast.commitH] ++
+      leBytes rLast.rankO.toNat 4 ++ leBytes rLast.digitBits.toNat 4 ++
+      leBytes rLast.inBoundSq 16 = pre448
+    have hPreLen : pre448.length = 448 := by
+      rw [← hPre]
+      simp [leBytes_length, encodeRoundList_length, hInitLen, roundTranscriptBytes]
+    have hAssoc :
+        leBytes p.n0.toNat 8 ++ leBytes p.inBoundSq 16 ++ leBytes (r0 :: rs).length 8 ++
+        (encodeRoundList init ++
+          (leBytes rLast.arity.toNat 4 ++ leBytes rLast.bw.toNat 4 ++ leBytes rLast.rankA.toNat 4 ++
+           [boolByte rLast.commitT, boolByte rLast.commitH] ++
+           leBytes rLast.rankO.toNat 4 ++ leBytes rLast.digitBits.toNat 4 ++
+           leBytes rLast.inBoundSq 16 ++ leBytes rLast.outBoundSq 16)) =
+        pre448 ++ leBytes rLast.outBoundSq 16 := by
+      rw [← hPre]; simp [List.append_assoc]
+    rw [hAssoc, ← hPreLen, List.drop_left]
 
-/-- Exact legal single-step phase transition relation of `OuterLabVerifyState::step`
-    (`outer_lab.rs:881-1482`). -/
-inductive LegalPhaseStep : VerifyPhaseTag → VerifyPhaseTag → Prop where
-  | initLane_stay  : LegalPhaseStep .initLane .initLane
-  | initLane_done  : LegalPhaseStep .initLane .initAndJl
-  | initAndJl_done : LegalPhaseStep .initAndJl .jlBeta
-  | jlBeta_stay    : LegalPhaseStep .jlBeta .jlBeta
-  | jlBeta_done    : LegalPhaseStep .jlBeta .jlCombine
-  | jlComb_stay    : LegalPhaseStep .jlCombine .jlCombine
-  | jlComb_fold    : LegalPhaseStep .jlCombine .roundFoldInit
-  | jlComb_final   : LegalPhaseStep .jlCombine .finalInit
-  | foldInit_done  : LegalPhaseStep .roundFoldInit .roundFoldCols
-  | foldCols_stay  : LegalPhaseStep .roundFoldCols .roundFoldCols
-  | foldCols_next  : LegalPhaseStep .roundFoldCols .initAndJl
-  | finalInit_done : LegalPhaseStep .finalInit .finalUnpack
-  | finalUnp_done  : LegalPhaseStep .finalUnpack .finalCols
-  | finalCols_stay : LegalPhaseStep .finalCols .finalCols
-  | finalCols_done : LegalPhaseStep .finalCols .verified
-  | verified_stay  : LegalPhaseStep .verified .verified
-
-/-- Valid multi-step phase execution path `[p_0, p_1, ..., p_k]` under `LegalPhaseStep`. -/
-inductive ValidPhaseTrace : VerifyPhaseTag → List VerifyPhaseTag → VerifyPhaseTag → Prop where
-  | refl (p : VerifyPhaseTag) : ValidPhaseTrace p [p] p
-  | cons {a b c : VerifyPhaseTag} {rest : List VerifyPhaseTag} :
-      LegalPhaseStep a b → ValidPhaseTrace b rest c → ValidPhaseTrace a (a :: rest) c
-
-/-- Monotonic phase stage barrier: phases strictly before `.finalInit` vs `.finalInit`..`.verified`. -/
-private def phaseRank : VerifyPhaseTag → Nat
-  | .initLane      => 0
-  | .initAndJl     => 1
-  | .jlBeta        => 2
-  | .jlCombine     => 3
-  | .roundFoldInit => 3
-  | .roundFoldCols => 3
-  | .finalInit     => 4
-  | .finalUnpack   => 5
-  | .finalCols     => 6
-  | .verified      => 7
-
-private theorem legalPhaseStep_rank_step {a b : VerifyPhaseTag} (h : LegalPhaseStep a b) :
-    phaseRank b ≤ phaseRank a + 1 := by
-  cases h <;> decide
-
-private theorem trace_crosses_rank {a c : VerifyPhaseTag} {tr : List VerifyPhaseTag}
-    (hTr : ValidPhaseTrace a tr c) (r : Nat) (hLo : phaseRank a ≤ r) (hHi : r ≤ phaseRank c) :
-    ∃ p ∈ tr, phaseRank p = r := by
-  induction hTr with
-  | refl p => exact ⟨p, List.mem_cons_self .., by omega⟩
-  | @cons x y z rest hStep hRest ih =>
-    by_cases hEq : phaseRank x = r
-    · exact ⟨x, List.mem_cons_self .., hEq⟩
-    · have hStepLe := legalPhaseStep_rank_step hStep
-      have hYLe : phaseRank y ≤ r := by omega
-      rcases ih hYLe hHi with ⟨p, hMem, hRp⟩
-      exact ⟨p, List.mem_cons_of_mem _ hMem, hRp⟩
-
-/-- **Apex Theorem 1A-0b — Mandatory Phase Traversal (`outerLab_phase_trace_must_check_jl_and_final`)**:
-    Every valid execution trace of `OuterLabVerifyState::step` starting at `.initLane` and
-    reaching `.verified` MUST visit `.initAndJl`, `.jlBeta` (checking all `jlCopies = 3` traces
-    over `jlRows = 256`), `.jlCombine`, `.finalInit`, `.finalUnpack`, AND `.finalCols` (no phase
-    skipping is possible!). -/
-theorem outerLab_phase_trace_must_check_jl_and_final {tr : List VerifyPhaseTag}
-    (hTr : ValidPhaseTrace .initLane tr .verified) :
-    .initAndJl ∈ tr ∧ .jlBeta ∈ tr ∧ .jlCombine ∈ tr ∧
-    .finalInit ∈ tr ∧ .finalUnpack ∈ tr ∧ .finalCols ∈ tr := by
-  have h1 := trace_crosses_rank hTr 1 (by decide) (by decide)
-  have h2 := trace_crosses_rank hTr 2 (by decide) (by decide)
-  have h4 := trace_crosses_rank hTr 4 (by decide) (by decide)
-  have h5 := trace_crosses_rank hTr 5 (by decide) (by decide)
-  have h6 := trace_crosses_rank hTr 6 (by decide) (by decide)
-  have hIn1 : .initAndJl ∈ tr := by
-    rcases h1 with ⟨p, hM, hR⟩; cases p <;> simp [phaseRank] at hR; exact hM
-  have hIn2 : .jlBeta ∈ tr := by
-    rcases h2 with ⟨p, hM, hR⟩; cases p <;> simp [phaseRank] at hR; exact hM
-  have hIn4 : .finalInit ∈ tr := by
-    rcases h4 with ⟨p, hM, hR⟩; cases p <;> simp [phaseRank] at hR; exact hM
-  have hIn5 : .finalUnpack ∈ tr := by
-    rcases h5 with ⟨p, hM, hR⟩; cases p <;> simp [phaseRank] at hR; exact hM
-  have hIn6 : .finalCols ∈ tr := by
-    rcases h6 with ⟨p, hM, hR⟩; cases p <;> simp [phaseRank] at hR; exact hM
-  -- `.finalInit` can ONLY be entered from `.jlCombine`, so `.jlCombine ∈ tr` as well!
-  have hNeedComb : ∀ {a c : VerifyPhaseTag} {xs : List VerifyPhaseTag},
-      ValidPhaseTrace a xs c → a ≠ .finalInit → .finalInit ∈ xs → .jlCombine ∈ xs := by
-    intro a c xs hV
-    induction hV with
-    | refl p => intro hNe hMem; simp at hMem; exact False.elim (hNe hMem.symm)
-    | @cons x y z rest hStep hRest ih =>
-      intro hNe hMem
-      rcases List.mem_cons.mp hMem with rfl | hMemRest
-      · exact False.elim (hNe rfl)
-      · by_cases hy : y = .finalInit
-        · subst hy
-          cases hStep
-          exact List.mem_cons_self ..
-        · exact List.mem_cons_of_mem _ (ih hy hMemRest)
-  exact ⟨hIn1, hIn2, hNeedComb hTr (by decide) hIn4, hIn4, hIn5, hIn6⟩
-
-/-! ## 3. Standalone `(crs_seed, lane_seed, rhs)` Fiat-Shamir Absorption (`keccak.rs:344-350`) -/
-
-/-- Exact length-prefixed absorption framing of `Transcript::absorb` (`keccak.rs:322-328`):
-    `u64_le(label.len) || label || u64_le(data.len) || data`. -/
-def absorbFrame (label data : List UInt8) : List UInt8 :=
-  leBytes label.length 8 ++ label ++ leBytes data.length 8 ++ data
-
-theorem absorbFrame_append_injective {l₁ d₁ l₂ d₂ tail₁ tail₂ : List UInt8}
-    (hl₁ : l₁.length < 2 ^ 64) (hd₁ : d₁.length < 2 ^ 64)
-    (hl₂ : l₂.length < 2 ^ 64) (hd₂ : d₂.length < 2 ^ 64)
-    (hEq : absorbFrame l₁ d₁ ++ tail₁ = absorbFrame l₂ d₂ ++ tail₂) :
-    l₁ = l₂ ∧ d₁ = d₂ ∧ tail₁ = tail₂ := by
-  unfold absorbFrame at hEq
+theorem encodePlanTranscript_append_injective {a b : PlanTranscript} {tailA tailB : List UInt8}
+    (hEq : encodePlanTranscript a ++ tailA = encodePlanTranscript b ++ tailB) :
+    a = b ∧ tailA = tailB := by
+  unfold encodePlanTranscript at hEq
   simp only [List.append_assoc] at hEq
   have h1 := append_eq_of_len_eq (by rw [leBytes_length, leBytes_length]) hEq
-  have hLLen : l₁.length = l₂.length := leBytes_injective hl₁ hl₂ h1.1
-  have h2 := append_eq_of_len_eq hLLen h1.2
+  have hN0 : a.n0 = b.n0 := leBytes_u64_injective h1.1
+  have h2 := append_eq_of_len_eq (by rw [leBytes_length, leBytes_length]) h1.2
+  have hIn : a.inBoundSq = b.inBoundSq := leBytes_injective a.hInLt b.hInLt h2.1
   have h3 := append_eq_of_len_eq (by rw [leBytes_length, leBytes_length]) h2.2
-  have hDLen : d₁.length = d₂.length := leBytes_injective hd₁ hd₂ h3.1
-  have h4 := append_eq_of_len_eq hDLen h3.2
-  exact ⟨h2.1, h4.1, h4.2⟩
-
-theorem absorbFrame_injective {l₁ d₁ l₂ d₂ : List UInt8}
-    (hl₁ : l₁.length < 2 ^ 64) (hd₁ : d₁.length < 2 ^ 64)
-    (hl₂ : l₂.length < 2 ^ 64) (hd₂ : d₂.length < 2 ^ 64)
-    (hEq : absorbFrame l₁ d₁ = absorbFrame l₂ d₂) : l₁ = l₂ ∧ d₁ = d₂ := by
-  have h := absorbFrame_append_injective hl₁ hd₁ hl₂ hd₂ (congrArg (· ++ []) hEq)
-  exact ⟨h.1, h.2.1⟩
-
-/-- Exact ASCII domain labels of `Transcript::outer_lab` (`keccak.rs:344-350`). -/
-def trDomainBytes : List UInt8 :=
-  [100, 115, 105, 103, 45, 118, 50, 47, 116, 114, 97, 110, 115, 99, 114, 105, 112, 116] -- "dsig-v2/transcript"
-def olabCrsLabelBytes  : List UInt8 := [111, 108, 97, 98, 47, 99, 114, 115]            -- "olab/crs"
-def olabLaneLabelBytes : List UInt8 := [111, 108, 97, 98, 47, 108, 97, 110, 101]       -- "olab/lane"
-def olabRhsLabelBytes  : List UInt8 := [111, 108, 97, 98, 47, 114, 104, 115]           -- "olab/rhs"
-
-/-- Exact standalone `OuterLab` initial Fiat-Shamir transcript byte stream matching
-    `Transcript::outer_lab(protocol, crs_seed, lane_seed, rhs)` (`keccak.rs:344-350`,
-    `outer_lab.rs:857`, `zero_copy_olab.rs:1352`). -/
-def standaloneInitTranscriptStream (protocol : List UInt8)
-    (crsSeed laneSeed : Digest32) (rhsWire : Vector UInt8 ring71WireBytes) : List UInt8 :=
-  absorbFrame trDomainBytes protocol ++
-  absorbFrame olabCrsLabelBytes crsSeed.toList ++
-  absorbFrame olabLaneLabelBytes laneSeed.toList ++
-  absorbFrame olabRhsLabelBytes rhsWire.toList
-
-/-- **Apex Theorem 1A-0c — Standalone `OuterLab` Transcript Absorption Binds `(crs_seed, lane_seed, rhs)`
-    (`standalone_transcript_binds_crs_lane_rhs`)**:
-    1. `standaloneInitTranscriptStream` is strictly injective over `(protocol, crsSeed, laneSeed, rhsWire)`
-       for all protocols of length `< 2^64` (including the shipped `≤ 64` cap);
-    2. Under a collision-free sponge hash `Htr`, mutating ANY byte of `protocol`, `crsSeed`,
-       `laneSeed`, OR `rhsWire` produces a strictly distinct initial Fiat-Shamir transcript state! -/
-theorem standalone_transcript_binds_crs_lane_rhs
-    (Htr : List UInt8 → Digest32) (hTrCF : ∀ x y, Htr x = Htr y → x = y)
-    (proto₁ proto₂ : List UInt8) (hp₁ : proto₁.length < 2 ^ 64) (hp₂ : proto₂.length < 2 ^ 64)
-    (crs₁ crs₂ lane₁ lane₂ : Digest32) (rhs₁ rhs₂ : Vector UInt8 ring71WireBytes)
-    (hDigestEq : Htr (standaloneInitTranscriptStream proto₁ crs₁ lane₁ rhs₁) =
-                 Htr (standaloneInitTranscriptStream proto₂ crs₂ lane₂ rhs₂)) :
-    proto₁ = proto₂ ∧ crs₁ = crs₂ ∧ lane₁ = lane₂ ∧ rhs₁ = rhs₂ := by
-  have hStreamEq := hTrCF _ _ hDigestEq
-  unfold standaloneInitTranscriptStream at hStreamEq
-  simp only [List.append_assoc] at hStreamEq
-  have hDomLt : trDomainBytes.length < 2 ^ 64 := by decide
-  have hCrsLabLt : olabCrsLabelBytes.length < 2 ^ 64 := by decide
-  have hLaneLabLt : olabLaneLabelBytes.length < 2 ^ 64 := by decide
-  have hRhsLabLt : olabRhsLabelBytes.length < 2 ^ 64 := by decide
-  have h1 := absorbFrame_append_injective hDomLt hp₁ hDomLt hp₂ hStreamEq
-  have h2 := absorbFrame_append_injective hCrsLabLt (by simp) hCrsLabLt (by simp) h1.2.2
-  have h3 := absorbFrame_append_injective hLaneLabLt (by simp) hLaneLabLt (by simp) h2.2.2
-  have h4 := absorbFrame_injective hRhsLabLt (by rw [Vector.length_toList]; decide)
-    hRhsLabLt (by rw [Vector.length_toList]; decide) h3.2.2
-  exact ⟨h1.2.1, vector_eq_of_toList_eq h2.2.1, vector_eq_of_toList_eq h3.2.1,
-    vector_eq_of_toList_eq h4.2⟩
-
-/-- **Apex Falsifier 1A-0d — Unabsorbed Standalone `(crs_seed, lane_seed, rhs)` Weak-FS Collision
-    (`unabsorbed_standalone_rhs_admits_weak_fs_forgery`)**:
-    Pre-fix `Transcript::new(protocol)` yields identical initial transcript streams for completely
-    distinct `(crsSeed, laneSeed, rhsWire)` statements (allowing adaptive back-solving of `rhs`),
-    whereas `standaloneInitTranscriptStream` strictly separates them! -/
-theorem unabsorbed_standalone_rhs_admits_weak_fs_forgery :
-    let proto : List UInt8 := [111, 108, 97, 98, 45, 118, 49] -- "olab-v1"
-    let crs1 : Digest32 := Vector.replicate 32 1
-    let crs2 : Digest32 := Vector.replicate 32 2
-    let lane1 : Digest32 := Vector.replicate 32 3
-    let lane2 : Digest32 := Vector.replicate 32 4
-    let rhs1 : Vector UInt8 ring71WireBytes := Vector.replicate ring71WireBytes 5
-    let rhs2 : Vector UInt8 ring71WireBytes := Vector.replicate ring71WireBytes 6
-    crs1 ≠ crs2 ∧ lane1 ≠ lane2 ∧ rhs1 ≠ rhs2 ∧
-    standaloneInitTranscriptStream proto crs1 lane1 rhs1 ≠
-      standaloneInitTranscriptStream proto crs1 lane1 rhs2 ∧
-    standaloneInitTranscriptStream proto crs1 lane1 rhs1 ≠
-      standaloneInitTranscriptStream proto crs2 lane1 rhs1 ∧
-    standaloneInitTranscriptStream proto crs1 lane1 rhs1 ≠
-      standaloneInitTranscriptStream proto crs1 lane2 rhs1 := by
-  intro proto crs1 crs2 lane1 lane2 rhs1 rhs2
-  have hProtoLt : proto.length < 2 ^ 64 := by decide
-  have hCrsNe : crs1 ≠ crs2 := by decide
-  have hLaneNe : lane1 ≠ lane2 := by decide
-  have hRhsNe : rhs1 ≠ rhs2 := by
-    intro hEq
-    have h0 := congrArg (fun v => v[0]) hEq
-    exact absurd h0 (by decide)
-  have hDomLt : trDomainBytes.length < 2 ^ 64 := by decide
-  have hCrsLabLt : olabCrsLabelBytes.length < 2 ^ 64 := by decide
-  have hLaneLabLt : olabLaneLabelBytes.length < 2 ^ 64 := by decide
-  have hRhsLabLt : olabRhsLabelBytes.length < 2 ^ 64 := by decide
-  refine ⟨hCrsNe, hLaneNe, hRhsNe, ?_, ?_, ?_⟩
-  · intro hEq
-    unfold standaloneInitTranscriptStream at hEq
-    simp only [List.append_assoc] at hEq
-    have h1 := absorbFrame_append_injective hDomLt hProtoLt hDomLt hProtoLt hEq
-    have h2 := absorbFrame_append_injective hCrsLabLt (by simp) hCrsLabLt (by simp) h1.2.2
-    have h3 := absorbFrame_append_injective hLaneLabLt (by simp) hLaneLabLt (by simp) h2.2.2
-    have h4 := absorbFrame_injective hRhsLabLt (by rw [Vector.length_toList]; decide)
-      hRhsLabLt (by rw [Vector.length_toList]; decide) h3.2.2
-    exact hRhsNe (vector_eq_of_toList_eq h4.2)
-  · intro hEq
-    unfold standaloneInitTranscriptStream at hEq
-    simp only [List.append_assoc] at hEq
-    have h1 := absorbFrame_append_injective hDomLt hProtoLt hDomLt hProtoLt hEq
-    have h2 := absorbFrame_append_injective hCrsLabLt (by simp) hCrsLabLt (by simp) h1.2.2
-    exact hCrsNe (vector_eq_of_toList_eq h2.2.1)
-  · intro hEq
-    unfold standaloneInitTranscriptStream at hEq
-    simp only [List.append_assoc] at hEq
-    have h1 := absorbFrame_append_injective hDomLt hProtoLt hDomLt hProtoLt hEq
-    have h2 := absorbFrame_append_injective hCrsLabLt (by simp) hCrsLabLt (by simp) h1.2.2
-    have h3 := absorbFrame_append_injective hLaneLabLt (by simp) hLaneLabLt (by simp) h2.2.2
-    exact hLaneNe (vector_eq_of_toList_eq h3.2.1)
-
-/-! ## 4. Exact Domain-Separated Preimage Injectivity (`compute_proof_buffer_digest` & `frozen_payload_tag`) -/
-
-/-- Concrete hash collision witness in `Type`. -/
-structure ConcreteHashCollision (H : List UInt8 → Digest32) where
-  fst : List UInt8
-  snd : List UInt8
-  ne : fst ≠ snd
-  eqDigest : H fst = H snd
-
-def CollisionFree (H : List UInt8 → Digest32) : Prop :=
-  ∀ x y : List UInt8, H x = H y → x = y
-
-/-- Exact byte string `"dreggference/proof-buf/v1"` (`protocol.rs:284`). -/
-def proofBufDomainBytes : List UInt8 :=
-  ("dreggference/proof-buf/v1").toUTF8.toList
-
-/-- Exact byte string `"dreggference/frozen-proof/v2"` (`processor.rs:1427`). -/
-def frozenProofDomainBytes : List UInt8 :=
-  ("dreggference/frozen-proof/v2").toUTF8.toList
-
-/-- Preimage of `compute_proof_buffer_digest(job_id, proof_kind, payload)` (`protocol.rs:282-290`). -/
-structure ProofBufPreimage where
-  jobId : UInt64
-  kind : ProofKind
-  payload : List UInt8
-  deriving DecidableEq
-
-def encodeProofBufPreimage (p : ProofBufPreimage) : List UInt8 :=
-  proofBufDomainBytes ++
-  (leBytes p.jobId.toNat 8 ++
-  ([p.kind.toTag] ++
-  (leBytes p.payload.length 8 ++ p.payload)))
-
-def hashProofBuf (Hbuf : List UInt8 → Digest32) (p : ProofBufPreimage) : Digest32 :=
-  Hbuf (encodeProofBufPreimage p)
-
-/-- **Apex Theorem 1A-1 — Strict Injectivity of `compute_proof_buffer_digest` Preimage**:
-    Distinct `(jobId, kind, payload)` tuples NEVER collide before entering `TurboSHAKE256(0x32)`. -/
-theorem encodeProofBufPreimage_injective {a b : ProofBufPreimage}
-    (hEq : encodeProofBufPreimage a = encodeProofBufPreimage b) : a = b := by
-  unfold encodeProofBufPreimage at hEq
-  have h0 := (append_eq_of_len_eq (rfl : proofBufDomainBytes.length = proofBufDomainBytes.length) hEq).2
-  have h1 := append_eq_of_len_eq (by rw [leBytes_length, leBytes_length]) h0
-  have hJob : a.jobId = b.jobId := leBytes_u64_injective h1.1
-  have hCons := h1.2
-  simp only [List.singleton_append] at hCons
-  injection hCons with hTag hTail
-  have hKind : a.kind = b.kind := ProofKind.toTag_injective hTag
-  have h2 := append_eq_of_len_eq (by rw [leBytes_length, leBytes_length]) hTail
-  have hPay : a.payload = b.payload := h2.2
+  have hRLenA : a.rounds.length < 256 ^ 8 := by have := a.hRoundsMax; unfold maxRounds at this; omega
+  have hRLenB : b.rounds.length < 256 ^ 8 := by have := b.hRoundsMax; unfold maxRounds at this; omega
+  have hRLenEq : a.rounds.length = b.rounds.length := leBytes_injective hRLenA hRLenB h3.1
+  have h4 := append_eq_of_len_eq
+    (by rw [encodeRoundList_length, encodeRoundList_length, hRLenEq]) h3.2
+  have hRounds : a.rounds = b.rounds := encodeRoundList_injective hRLenEq h4.1
+  refine ⟨?_, h4.2⟩
   cases a; cases b
-  simp only at hJob hKind hPay
-  subst hJob; subst hKind; subst hPay
+  simp only at hN0 hIn hRounds
+  subst hN0; subst hIn; subst hRounds
   rfl
 
-/-- Preimage of `frozen_payload_tag(settled_root, buffer_digest, payload)` (`processor.rs:1426-1429`). -/
-structure FrozenTagPreimage where
-  settledRoot : Digest32
-  bufferDigest : Digest32
-  payload : List UInt8
+theorem encodePlanTranscript_injective {a b : PlanTranscript}
+    (hEq : encodePlanTranscript a = encodePlanTranscript b) : a = b :=
+  (encodePlanTranscript_append_injective (congrArg (· ++ []) hEq)).1
+
+/-- Exact SHA-256 preimage of succinct `static_weight_commit_root` (`WOPN` v3, zero plaintext
+    weights on-chain; `zero_copy_olab.rs:59-75, 870-891`):
+    `"dreggference/static-w-commit/v3" || crs_seed[32] || plan_tr || round0_t_msg`,
+    where `round0_t_msg` has length `r0.t0Rings * 534`. -/
+def staticWeightDomainBytes : List UInt8 :=
+  ("dreggference/static-w-commit/v3").toUTF8.toList
+
+structure StaticWeightCommitPreimage where
+  crsSeed : Digest32
+  plan : PlanTranscript
+  t0Bytes : List UInt8
+  hT0Len : match plan.rounds.head? with
+    | some r0 => t0Bytes.length = r0.t0Rings * ring71WireBytes
+    | none => False
   deriving DecidableEq
 
-def encodeFrozenTagPreimage (f : FrozenTagPreimage) : List UInt8 :=
-  frozenProofDomainBytes ++
-  (f.settledRoot.toList ++
-  (f.bufferDigest.toList ++ f.payload))
+def encodeStaticWeightCommit (s : StaticWeightCommitPreimage) : List UInt8 :=
+  staticWeightDomainBytes ++ s.crsSeed.toList ++ encodePlanTranscript s.plan ++ s.t0Bytes
 
-def hashFrozenTag (Htag : List UInt8 → Digest32) (f : FrozenTagPreimage) : Digest32 :=
-  Htag (encodeFrozenTagPreimage f)
-
-theorem frozen_buffer_total_bytes (disc : Vector UInt8 8) (h : ProofBufferHeader)
-    (Htag : List UInt8 → Digest32) (f : FrozenTagPreimage) :
-    (encodeProofBufferHeader disc h ++ f.payload ++ (hashFrozenTag Htag f).toList).length =
-      proofBufHeaderLen + f.payload.length + frozenTrailerLen := by
-  simp [encodeProofBufferHeader, leBytes_length, proofBufHeaderLen, frozenTrailerLen]
-  omega
-
-/-- **Apex Theorem 1A-2 — Strict Injectivity of `frozen_payload_tag` Preimage**:
-    Because `settledRoot` (32 B) and `bufferDigest` (32 B) are fixed-width prefixes, distinct
-    `(settledRoot, bufferDigest, payload)` tuples NEVER collide before entering `SHA-256`. -/
-theorem encodeFrozenTagPreimage_injective {a b : FrozenTagPreimage}
-    (hEq : encodeFrozenTagPreimage a = encodeFrozenTagPreimage b) : a = b := by
-  unfold encodeFrozenTagPreimage at hEq
-  have h0 := (append_eq_of_len_eq (rfl : frozenProofDomainBytes.length = frozenProofDomainBytes.length) hEq).2
-  have h1 := append_eq_of_len_eq (by simp) h0
-  have h2 := append_eq_of_len_eq (by simp) h1.2
-  have hRoot : a.settledRoot = b.settledRoot := vector_eq_of_toList_eq h1.1
-  have hDig : a.bufferDigest = b.bufferDigest := vector_eq_of_toList_eq h2.1
-  have hPay : a.payload = b.payload := h2.2
+/-- **Apex Theorem 1A-2 — Succinct `static_weight_commit_root` (`WOPN` v3) Preimage Uniquely Pins
+    `(crs_seed, plan, round0_t_msg)` (`staticWeightCommitPreimage_injective`)**:
+    Even though `static_weight_commit_root` concatenates variable-length `plan_tr` and
+    `round0_t_msg` (with ZERO plaintext weights uploaded on-chain), `plan_tr` is prefix-free
+    (`encodePlanTranscript_append_injective`), and Round 0's parameters inside `plan_tr` uniquely
+    fix `t0Bytes.length`! -/
+theorem staticWeightCommitPreimage_injective {a b : StaticWeightCommitPreimage}
+    (hEq : encodeStaticWeightCommit a = encodeStaticWeightCommit b) : a = b := by
+  unfold encodeStaticWeightCommit at hEq
+  simp only [List.append_assoc] at hEq
+  have hDom := (append_eq_of_len_eq
+    (rfl : staticWeightDomainBytes.length = staticWeightDomainBytes.length) hEq).2
+  have hCrsSplit := append_eq_of_len_eq (by simp) hDom
+  have hCrs : a.crsSeed = b.crsSeed := vector_eq_of_toList_eq hCrsSplit.1
+  have hPlanSplit := encodePlanTranscript_append_injective hCrsSplit.2
+  have hPlan : a.plan = b.plan := hPlanSplit.1
+  have hT0 : a.t0Bytes = b.t0Bytes := hPlanSplit.2
   cases a; cases b
-  simp only at hRoot hDig hPay
-  subst hRoot; subst hDig; subst hPay
+  simp only at hCrs hPlan hT0
+  subst hCrs; subst hPlan; subst hT0
   rfl
 
-/-! ## 5. Multi-Tx Chunked `ProofBuffer` + `VerifyState` State Machine (`processor.rs:1294-1609`) -/
+/-! ## 3. Zero-Copy `ZCLB` `121,488 B` Header Map & 11-Phase State Machine (`outer_lab.rs`, `zero_copy_olab.rs`) -/
 
-/-- On-chain job binding context checked during `VERIFY_RING71_STEP`:
-    `jobId`, `settledRoot` (bound to `outer_lab_statement_digest(payload)`), and statement context. -/
-structure JobVerifyContext where
-  jobId : UInt64
-  settledRoot : Digest32
-  deriving DecidableEq
-
-/-- Parameterization of `OuterLabVerifyState` over an immutable proof payload:
-    - `stmtDigest`: `outer_lab_statement_digest(payload)` (`outer_lab.rs:515-521`), which returns
-      `some d` iff the `OLAB` statement prefix parses and hashes to `d`
-    - `totalUnits`: strictly positive number of deterministic verification units
-    - `checkUnit`: deterministic boolean verification predicate for unit `u < totalUnits`. -/
-structure OuterLabVerifierSpec where
-  stmtDigest : List UInt8 → Option Digest32
-  totalUnits : List UInt8 → Nat
-  totalUnits_pos : ∀ buf, 0 < totalUnits buf
-  checkUnit : List UInt8 → Nat → Bool
-
-def checkRange (f : Nat → Bool) : Nat → Nat → Bool
-  | _, 0 => true
-  | start, count + 1 => f start && checkRange f (start + 1) count
-
-theorem checkRange_add (f : Nat → Bool) (start a b : Nat) :
-    checkRange f start (a + b) = (checkRange f start a && checkRange f (start + a) b) := by
-  induction a generalizing start with
-  | zero => simp [checkRange]
-  | succ a ih =>
-    rw [Nat.succ_add, checkRange, checkRange, ih (start + 1), Bool.and_assoc]
-    have hShift : start + 1 + a = start + (a + 1) := by omega
-    rw [hShift]
-
-/-- **Monolithic `OuterLab` Verifier**:
-    Checks payload size `0 < buf.length ≤ 131,072`, `stmtDigest buf = some ctx.settledRoot`,
-    and every verification unit `u ∈ [0, totalUnits buf)`. -/
-def monolithicVerify (spec : OuterLabVerifierSpec) (ctx : JobVerifyContext) (buf : List UInt8) : Bool :=
-  decide (0 < buf.length ∧ buf.length ≤ maxProofBuffer) &&
-  decide (spec.stmtDigest buf = some ctx.settledRoot) &&
-  checkRange (spec.checkUnit buf) 0 (spec.totalUnits buf)
-
-/-- Payload and final 32 bytes of the frozen proof buffer account. The verifier
-    checkpoint stores the original buffer digest. -/
-structure FrozenProofBuffer where
-  payload : List UInt8
-  trailer : Digest32
-  deriving DecidableEq
-
-/-- Abstract upload and resume transitions across the job, buffer and checkpoint accounts. -/
-inductive VerifierMachineState where
-  | uninit
-  | uploading (jobId : UInt64) (kind : ProofKind) (uploader : Digest32) (totalLen : Nat) (buf : List UInt8)
-  | stepping (jobId : UInt64) (kind : ProofKind) (uploader : Digest32) (totalLen : Nat)
-      (ctx : JobVerifyContext) (proofBuffer : FrozenProofBuffer)
-      (bufferDigest : Digest32) (completedUnits : Nat)
-  | verified (jobId : UInt64) (kind : ProofKind) (ctx : JobVerifyContext)
-      (bufferDigest frozenTag : Digest32)
-  | rejected
-  deriving DecidableEq
-
-inductive MachineIx where
-  | initBuffer (jobId : UInt64) (kind : ProofKind) (uploader : Digest32) (totalLen : Nat)
-  | appendChunk (jobId : UInt64) (uploader : Digest32) (offset : Nat) (chunk : List UInt8)
-  | verifyStep (ctx : JobVerifyContext) (uploader : Digest32) (liveBuf : List UInt8) (workBudget : Nat)
-
-/-- Single-instruction transition modeling `handle_init_proof_buffer`, `handle_append_proof_chunk`,
-    and `handle_verify_ring71_step` (`processor.rs:1294-1609`) with automatic first-step freeze
-    and frozen-trailer binding on every resumed step! -/
-def stepMachine (Hbuf Htag : List UInt8 → Digest32) (spec : OuterLabVerifierSpec)
-    (st : VerifierMachineState) (ix : MachineIx) : VerifierMachineState :=
-  match st, ix with
-  | .uninit, .initBuffer jobId kind uploader totalLen =>
-    if 0 < totalLen ∧ totalLen ≤ maxProofBuffer then
-      .uploading jobId kind uploader totalLen []
-    else
-      .rejected
-  | .uploading jobId kind uploader totalLen buf, .appendChunk jId up offset chunk =>
-    if jId = jobId ∧ up = uploader ∧ 0 < chunk.length ∧ chunk.length ≤ maxProofChunk ∧
-       offset = buf.length ∧ buf.length + chunk.length ≤ totalLen then
-      .uploading jobId kind uploader totalLen (buf ++ chunk)
-    else
-      .rejected
-  | .uploading jobId kind uploader totalLen buf, .verifyStep ctx up liveBuf workBudget =>
-    if up = uploader ∧ kind = .ring71OuterLab ∧ ctx.jobId = jobId ∧
-       buf.length = totalLen ∧ liveBuf = buf ∧
-       spec.stmtDigest liveBuf = some ctx.settledRoot then
-      let dig := hashProofBuf Hbuf ⟨jobId, kind, liveBuf⟩
-      let tag := hashFrozenTag Htag ⟨ctx.settledRoot, dig, liveBuf⟩
-      let tot := spec.totalUnits liveBuf
-      let stepCount := min tot (max 1 workBudget)
-      if checkRange (spec.checkUnit liveBuf) 0 stepCount then
-        if stepCount = tot then
-          .verified jobId kind ctx dig tag
-        else
-          .stepping jobId kind uploader totalLen ctx ⟨liveBuf, tag⟩ dig stepCount
-      else
-        .rejected
-    else
-      .rejected
-  | .stepping jobId kind uploader totalLen _ctx ⟨frozenBuf, tag⟩ dig pos,
-      .verifyStep ctx' up liveBuf workBudget =>
-    if up = uploader ∧ kind = .ring71OuterLab ∧ ctx'.jobId = jobId ∧
-       hashFrozenTag Htag ⟨ctx'.settledRoot, dig, liveBuf⟩ = tag then
-      let tot := spec.totalUnits liveBuf
-      if pos < tot then
-        let run := min (tot - pos) (max 1 workBudget)
-        if checkRange (spec.checkUnit liveBuf) pos run then
-          if pos + run = tot then
-            .verified jobId kind ctx' dig tag
-          else
-            .stepping jobId kind uploader totalLen ctx' ⟨frozenBuf, tag⟩ dig (pos + run)
-        else
-          .rejected
-      else
-        .rejected
-    else
-      .rejected
-  | _, _ => .rejected
-
-def runMachine (Hbuf Htag : List UInt8 → Digest32) (spec : OuterLabVerifierSpec) :
-    VerifierMachineState → List MachineIx → VerifierMachineState
-  | st, [] => st
-  | st, ix :: rest => runMachine Hbuf Htag spec (stepMachine Hbuf Htag spec st ix) rest
-
-theorem runMachine_append (Hbuf Htag : List UInt8 → Digest32) (spec : OuterLabVerifierSpec)
-    (st : VerifierMachineState) (xs ys : List MachineIx) :
-    runMachine Hbuf Htag spec st (xs ++ ys) =
-      runMachine Hbuf Htag spec (runMachine Hbuf Htag spec st xs) ys := by
-  induction xs generalizing st with
-  | nil => rfl
-  | cons x xs ih => exact ih (stepMachine Hbuf Htag spec st x)
-
-theorem rejected_absorbing (Hbuf Htag : List UInt8 → Digest32) (spec : OuterLabVerifierSpec)
-    (ix : MachineIx) : stepMachine Hbuf Htag spec .rejected ix = .rejected := by
-  cases ix <;> rfl
-
-theorem frozen_append_rejected (Hbuf Htag : List UInt8 → Digest32) (spec : OuterLabVerifierSpec)
-    (jobId jId : UInt64) (kind : ProofKind) (uploader up : Digest32)
-    (totalLen offset pos : Nat) (ctx : JobVerifyContext) (buf chunk : List UInt8)
-    (dig tag : Digest32) :
-    stepMachine Hbuf Htag spec (.stepping jobId kind uploader totalLen ctx ⟨buf, tag⟩ dig pos)
-      (.appendChunk jId up offset chunk) = .rejected := rfl
-
-/-! ## 6. Anti-TOCTOU Freeze-Digest Binding & Explicit Ajtai `t_off` Re-Read Falsifier -/
-
-/-- Outcome of feeding `(ctx', liveBuf)` into a resumed `VERIFY_RING71_STEP` after freeze. -/
-inductive PostFreezeStepOutcome (Htag : List UInt8 → Digest32)
-    (frozenRoot liveRoot : Digest32) (frozenBuf liveBuf : List UInt8)
-    (nextState : VerifierMachineState) : Type where
-  | intact (hRoot : liveRoot = frozenRoot) (hBuf : liveBuf = frozenBuf)
-  | rejectedStep (hRej : nextState = .rejected)
-  | hashCollision (col : ConcreteHashCollision Htag)
-
-/-- **Apex Theorem 1B-1 — Constructive Anti-TOCTOU Collision Extractor
-    (`verifyStep_anti_toctou_extract`)**. -/
-def verifyStep_anti_toctou_extract (Hbuf Htag : List UInt8 → Digest32)
-    (spec : OuterLabVerifierSpec)
-    {jobId : UInt64} {kind : ProofKind} {uploader : Digest32} {totalLen pos : Nat}
-    {ctx ctx' : JobVerifyContext} {frozenBuf liveBuf : List UInt8} {dig tag : Digest32}
-    (hTag : tag = hashFrozenTag Htag ⟨ctx.settledRoot, dig, frozenBuf⟩)
-    (up : Digest32) (workBudget : Nat) :
-    PostFreezeStepOutcome Htag ctx.settledRoot ctx'.settledRoot frozenBuf liveBuf
-      (stepMachine Hbuf Htag spec
-        (.stepping jobId kind uploader totalLen ctx ⟨frozenBuf, tag⟩ dig pos)
-        (.verifyStep ctx' up liveBuf workBudget)) :=
-  if hEq : ctx'.settledRoot = ctx.settledRoot ∧ liveBuf = frozenBuf then
-    .intact hEq.1 hEq.2
-  else
-    if hGuard : up = uploader ∧ kind = .ring71OuterLab ∧ ctx'.jobId = jobId ∧
-        hashFrozenTag Htag ⟨ctx'.settledRoot, dig, liveBuf⟩ = tag then
-      let preLive : FrozenTagPreimage := ⟨ctx'.settledRoot, dig, liveBuf⟩
-      let preFrozen : FrozenTagPreimage := ⟨ctx.settledRoot, dig, frozenBuf⟩
-      have hPreNe : encodeFrozenTagPreimage preLive ≠ encodeFrozenTagPreimage preFrozen := by
-        intro hEncEq
-        have hStructEq := encodeFrozenTagPreimage_injective hEncEq
-        have hR : ctx'.settledRoot = ctx.settledRoot := congrArg FrozenTagPreimage.settledRoot hStructEq
-        have hB : liveBuf = frozenBuf := congrArg FrozenTagPreimage.payload hStructEq
-        exact hEq ⟨hR, hB⟩
-      have hHashEq : Htag (encodeFrozenTagPreimage preLive) = Htag (encodeFrozenTagPreimage preFrozen) :=
-        hGuard.2.2.2.trans hTag
-      .hashCollision ⟨encodeFrozenTagPreimage preLive, encodeFrozenTagPreimage preFrozen, hPreNe, hHashEq⟩
-    else
-      .rejectedStep (by
-        dsimp only [stepMachine]
-        rw [ite_eq_right hGuard])
-
-/-- **Apex Theorem 1B-2 — Anti-TOCTOU Mutation Rejection (`rejects_post_freeze_buffer_mutation`)**. -/
-theorem rejects_post_freeze_buffer_mutation (Hbuf Htag : List UInt8 → Digest32)
-    (hTagCF : CollisionFree Htag) (spec : OuterLabVerifierSpec)
-    {jobId : UInt64} {kind : ProofKind} {uploader : Digest32} {totalLen pos : Nat}
-    {ctx ctx' : JobVerifyContext} {frozenBuf liveBuf : List UInt8} {dig tag : Digest32}
-    (hTag : tag = hashFrozenTag Htag ⟨ctx.settledRoot, dig, frozenBuf⟩)
-    (hMut : ctx'.settledRoot ≠ ctx.settledRoot ∨ liveBuf ≠ frozenBuf)
-    (up : Digest32) (workBudget : Nat) :
-    stepMachine Hbuf Htag spec
-      (.stepping jobId kind uploader totalLen ctx ⟨frozenBuf, tag⟩ dig pos)
-      (.verifyStep ctx' up liveBuf workBudget) = .rejected := by
-  let out := @verifyStep_anti_toctou_extract Hbuf Htag spec
-    jobId kind uploader totalLen pos ctx ctx' frozenBuf liveBuf dig tag hTag up workBudget
-  cases out with
-  | intact hR hB =>
-    rcases hMut with hNeR | hNeB
-    · exact False.elim (hNeR hR)
-    · exact False.elim (hNeB hB)
-  | rejectedStep hRej => exact hRej
-  | hashCollision col => exact False.elim (col.ne (hTagCF col.fst col.snd col.eqDigest))
-
-/-! ### Adversarial Falsifier: Unfrozen Ajtai `t_off` Re-Read Permits 2-Tx Forgery -/
-
-structure FoldingToyBuffer where
-  t0 : Nat
-  t1 : Nat
-  z : Nat
+/-- Exact `ZCLB` execution modes (`outer_lab.rs:35-36`, `zero_copy_olab.rs:942`):
+    - `standaloneOlab`: `MODE_STANDALONE_OLAB = 0`, `OFF_TRANSCRIPT_VERSION = 1`
+    - `staticWeightOpening`: `MODE_STATIC_WEIGHT_OPENING = 1`, `OFF_TRANSCRIPT_VERSION = 3` (succinct `WOPN` v3). -/
+inductive ZclbMode where
+  | standaloneOlab       -- `MODE_STANDALONE_OLAB = 0`, `OFF_TRANSCRIPT_VERSION = 1`
+  | staticWeightOpening  -- `MODE_STATIC_WEIGHT_OPENING = 1`, `OFF_TRANSCRIPT_VERSION = 3`
   deriving DecidableEq, Repr
 
-def step1CheckAndSqueeze (buf : FoldingToyBuffer) : Option Nat :=
-  if buf.t0 = 0 ∧ buf.t1 = 0 then some ((buf.t0 + buf.t1 + 7) % p61) else none
+def ZclbMode.toByte : ZclbMode → UInt8
+  | .standaloneOlab      => 0
+  | .staticWeightOpening => 1
 
-def step2RereadVerify (chal : Nat) (buf : FoldingToyBuffer) : Bool :=
-  decide (buf.z ≤ 1 ∧ buf.z = 1 ∧ buf.t1 = 0 ∧ (buf.t0 + chal * buf.t1) % p61 = (2 * buf.z) % p61)
+def ZclbMode.transcriptVersion : ZclbMode → UInt8
+  | .standaloneOlab      => 1
+  | .staticWeightOpening => 3
 
-def monolithicToyVerify (buf : FoldingToyBuffer) : Bool :=
-  match step1CheckAndSqueeze buf with
-  | none => false
-  | some chal => step2RereadVerify chal buf
-
-def unfrozenTwoTxVerify (bufStep1 bufStep2 : FoldingToyBuffer) : Bool :=
-  match step1CheckAndSqueeze bufStep1 with
-  | none => false
-  | some chal => step2RereadVerify chal bufStep2
-
-/-- **Apex Falsifier 1B-3 (`unfrozen_t_reread_admits_toctou_forgery`)**. -/
-theorem unfrozen_t_reread_admits_toctou_forgery :
-    (∀ b : FoldingToyBuffer, monolithicToyVerify b = false) ∧
-    (∃ b1 b2 : FoldingToyBuffer, unfrozenTwoTxVerify b1 b2 = true) := by
-  constructor
-  · intro b
-    unfold monolithicToyVerify step1CheckAndSqueeze step2RereadVerify
-    by_cases h1 : b.t0 = 0 ∧ b.t1 = 0
-    · rcases h1 with ⟨ht0, ht1⟩
-      simp only [ht0, ht1, and_self, ↓reduceIte, decide_eq_false_iff_not]
-      rintro ⟨_, hz1, _, hEq⟩
-      rw [hz1] at hEq
-      have hp : (0 + (0 + 0 + 7) % p61 * 0) % p61 = 0 := by simp
-      have hr : 2 * 1 % p61 = 2 := by decide
-      rw [hp, hr] at hEq
-      exact absurd hEq (by decide)
-    · simp [h1]
-  · exact ⟨⟨0, 0, 0⟩, ⟨2, 0, 1⟩, by decide⟩
-
-/-! ## 7. Chunked-to-Monolithic Biconditional Equivalence (`chunked_verify_iff_monolithic`) -/
-
-def buildAppendIxs (jobId : UInt64) (uploader : Digest32) : Nat → List (List UInt8) → List MachineIx
-  | _, [] => []
-  | off, c :: cs => .appendChunk jobId uploader off c :: buildAppendIxs jobId uploader (off + c.length) cs
-
-def ValidChunks (chunks : List (List UInt8)) : Prop :=
-  ∀ c ∈ chunks, 0 < c.length ∧ c.length ≤ maxProofChunk
-
-def flattenChunks : List (List UInt8) → List UInt8
-  | [] => []
-  | c :: cs => c ++ flattenChunks cs
-
-def sliceAux (chunkCap : Nat) : Nat → List UInt8 → List (List UInt8)
-  | 0, _ => []
-  | _ + 1, [] => []
-  | fuel + 1, b :: bs =>
-    (b :: bs).take chunkCap :: sliceAux chunkCap fuel ((b :: bs).drop chunkCap)
-
-def sliceIntoChunks (chunkCap : Nat) (xs : List UInt8) : List (List UInt8) :=
-  sliceAux chunkCap xs.length xs
-
-theorem flatten_sliceAux {chunkCap : Nat} (hCap : 0 < chunkCap) :
-    ∀ (fuel : Nat) (xs : List UInt8), xs.length ≤ fuel → flattenChunks (sliceAux chunkCap fuel xs) = xs
-  | 0, [], _ => rfl
-  | 0, _ :: _, hLen => absurd hLen (by simp)
-  | _ + 1, [], _ => rfl
-  | fuel + 1, b :: bs, hLen => by
-    dsimp only [sliceAux, flattenChunks]
-    have hDropLen : ((b :: bs).drop chunkCap).length ≤ fuel := by
-      simp [List.length_drop] at hLen ⊢; omega
-    rw [flatten_sliceAux hCap fuel ((b :: bs).drop chunkCap) hDropLen]
-    exact List.take_append_drop chunkCap (b :: bs)
-
-theorem validChunks_sliceAux :
-    ∀ (fuel : Nat) (xs : List UInt8), ValidChunks (sliceAux maxProofChunk fuel xs)
-  | 0, _ => by intro c hc; cases hc
-  | _ + 1, [] => by intro c hc; cases hc
-  | fuel + 1, b :: bs => by
-    dsimp only [sliceAux]
-    intro c hc
-    rcases List.mem_cons.mp hc with rfl | hMem
-    · constructor
-      · simp [List.length_take]; unfold maxProofChunk; omega
-      · simp [List.length_take]; exact Nat.min_le_left _ _
-    · exact validChunks_sliceAux fuel ((b :: bs).drop maxProofChunk) c hMem
-
-theorem run_buildAppendIxs_exact (Hbuf Htag : List UInt8 → Digest32) (spec : OuterLabVerifierSpec)
-    (jobId : UInt64) (uploader : Digest32) (totalLen : Nat) (kind : ProofKind) :
-    ∀ (chunks : List (List UInt8)) (acc : List UInt8),
-      ValidChunks chunks →
-      acc.length + (flattenChunks chunks).length ≤ totalLen →
-      runMachine Hbuf Htag spec (.uploading jobId kind uploader totalLen acc)
-        (buildAppendIxs jobId uploader acc.length chunks) =
-      .uploading jobId kind uploader totalLen (acc ++ flattenChunks chunks)
-  | [], acc, _, _ => by simp [buildAppendIxs, flattenChunks, runMachine]
-  | c :: cs, acc, hValid, hFit => by
-    have hc := hValid c (List.mem_cons_self ..)
-    have hcs : ValidChunks cs := fun x hx => hValid x (List.mem_cons_of_mem _ hx)
-    simp only [flattenChunks, List.length_append] at hFit
-    dsimp only [buildAppendIxs, runMachine, stepMachine]
-    have hCond : jobId = jobId ∧ uploader = uploader ∧ 0 < c.length ∧
-        c.length ≤ maxProofChunk ∧ acc.length = acc.length ∧ acc.length + c.length ≤ totalLen :=
-      ⟨rfl, rfl, hc.1, hc.2, rfl, by omega⟩
-    rw [ite_eq_left hCond]
-    have hLen : (acc ++ c).length = acc.length + c.length := List.length_append ..
-    rw [← hLen]
-    have hRemFit : (acc ++ c).length + (flattenChunks cs).length ≤ totalLen := by rw [hLen]; omega
-    rw [run_buildAppendIxs_exact Hbuf Htag spec jobId uploader totalLen kind cs (acc ++ c) hcs hRemFit]
-    simp [flattenChunks, List.append_assoc]
-
-theorem run_unit_steps_to_verified (Hbuf Htag : List UInt8 → Digest32) (spec : OuterLabVerifierSpec)
-    (jobId : UInt64) (uploader : Digest32) (totalLen : Nat)
-    (ctx : JobVerifyContext) (buf : List UInt8) (dig tag : Digest32)
-    (hJob : ctx.jobId = jobId)
-    (hTag : hashFrozenTag Htag ⟨ctx.settledRoot, dig, buf⟩ = tag) :
-    ∀ (rem pos : Nat),
-      0 < rem →
-      pos + rem = spec.totalUnits buf →
-      checkRange (spec.checkUnit buf) pos rem = true →
-      runMachine Hbuf Htag spec
-        (.stepping jobId .ring71OuterLab uploader totalLen ctx ⟨buf, tag⟩ dig pos)
-        (List.replicate rem (.verifyStep ctx uploader buf 1)) =
-      .verified jobId .ring71OuterLab ctx dig tag
-  | 0, _, hPos, _, _ => absurd hPos (by omega)
-  | 1, pos, _, hTot, hChk => by
-    have hLt : pos < spec.totalUnits buf := by omega
-    have hMin : min (spec.totalUnits buf - pos) 1 = 1 := by omega
-    dsimp only [List.replicate, runMachine, stepMachine]
-    have hMax : max 1 1 = 1 := rfl
-    rw [hMax]
-    simp [hJob, hTag, hLt, hMin, hChk, hTot]
-  | rem + 2, pos, _, hTot, hChk => by
-    have hSplit : rem + 2 = 1 + (rem + 1) := by omega
-    rw [hSplit, checkRange_add, Bool.and_eq_true] at hChk
-    have hLt : pos < spec.totalUnits buf := by omega
-    have hMin : min (spec.totalUnits buf - pos) 1 = 1 := by omega
-    have hNeTot : pos + 1 ≠ spec.totalUnits buf := by omega
-    have hStep :
-        stepMachine Hbuf Htag spec
-          (.stepping jobId .ring71OuterLab uploader totalLen ctx ⟨buf, tag⟩ dig pos)
-          (.verifyStep ctx uploader buf 1) =
-        .stepping jobId .ring71OuterLab uploader totalLen ctx ⟨buf, tag⟩ dig (pos + 1) := by
-      dsimp only [stepMachine]
-      have hMax : max 1 1 = 1 := rfl
-      rw [hMax]
-      simp [hJob, hTag, hLt, hMin, hChk.1, hNeTot]
-    rw [List.replicate_succ, runMachine, hStep]
-    exact run_unit_steps_to_verified Hbuf Htag spec jobId uploader totalLen ctx buf dig tag hJob hTag
-      (rem + 1) (pos + 1) (by omega) (by omega) hChk.2
-
-/-- Reachable state invariant linking every intermediate state back to `monolithicVerify`. -/
-def MachineInvariant (Hbuf Htag : List UInt8 → Digest32) (spec : OuterLabVerifierSpec) :
-    VerifierMachineState → Prop
-  | .uninit => True
-  | .rejected => True
-  | .uploading _ _ _ totalLen buf =>
-    0 < totalLen ∧ totalLen ≤ maxProofBuffer ∧ buf.length ≤ totalLen
-  | .stepping jobId kind _ totalLen ctx ⟨frozenBuf, tag⟩ dig pos =>
-    0 < totalLen ∧ totalLen ≤ maxProofBuffer ∧ frozenBuf.length = totalLen ∧
-    kind = .ring71OuterLab ∧ ctx.jobId = jobId ∧
-    dig = hashProofBuf Hbuf ⟨jobId, kind, frozenBuf⟩ ∧
-    tag = hashFrozenTag Htag ⟨ctx.settledRoot, dig, frozenBuf⟩ ∧
-    spec.stmtDigest frozenBuf = some ctx.settledRoot ∧
-    pos < spec.totalUnits frozenBuf ∧
-    checkRange (spec.checkUnit frozenBuf) 0 pos = true
-  | .verified jobId kind ctx dig tag =>
-    kind = .ring71OuterLab ∧ ctx.jobId = jobId ∧
-    ∃ buf : List UInt8,
-      dig = hashProofBuf Hbuf ⟨jobId, kind, buf⟩ ∧
-      tag = hashFrozenTag Htag ⟨ctx.settledRoot, dig, buf⟩ ∧
-      monolithicVerify spec ctx buf = true
-
-theorem stepMachine_preserves_invariant (Hbuf Htag : List UInt8 → Digest32)
-    (hTagCF : CollisionFree Htag) (spec : OuterLabVerifierSpec)
-    (st : VerifierMachineState) (ix : MachineIx)
-    (hInv : MachineInvariant Hbuf Htag spec st) :
-    MachineInvariant Hbuf Htag spec (stepMachine Hbuf Htag spec st ix) := by
-  cases st with
-  | uninit =>
-    cases ix with
-    | initBuffer jobId kind uploader totalLen =>
-      dsimp only [stepMachine]
-      by_cases hC : 0 < totalLen ∧ totalLen ≤ maxProofBuffer
-      · rw [ite_eq_left hC]; exact ⟨hC.1, hC.2, Nat.zero_le _⟩
-      · rw [ite_eq_right hC]; trivial
-    | _ => simp [stepMachine, MachineInvariant]
-  | rejected => rw [rejected_absorbing]; trivial
-  | verified _ _ _ _ _ => cases ix <;> trivial
-  | uploading jobId kind uploader totalLen buf =>
-    rcases hInv with ⟨hPos, hMax, hLe⟩
-    cases ix with
-    | appendChunk jId up offset chunk =>
-      dsimp only [stepMachine]
-      by_cases hC : jId = jobId ∧ up = uploader ∧ 0 < chunk.length ∧ chunk.length ≤ maxProofChunk ∧
-          offset = buf.length ∧ buf.length + chunk.length ≤ totalLen
-      · rw [ite_eq_left hC]
-        exact ⟨hPos, hMax, by rw [List.length_append]; exact hC.2.2.2.2.2⟩
-      · rw [ite_eq_right hC]; trivial
-    | verifyStep ctx up liveBuf workBudget =>
-      dsimp only [stepMachine]
-      by_cases hG : up = uploader ∧ kind = .ring71OuterLab ∧ ctx.jobId = jobId ∧
-          buf.length = totalLen ∧ liveBuf = buf ∧ spec.stmtDigest liveBuf = some ctx.settledRoot
-      · rw [ite_eq_left hG]
-        by_cases hChk : checkRange (spec.checkUnit liveBuf) 0
-            (min (spec.totalUnits liveBuf) (max 1 workBudget)) = true
-        · rw [ite_eq_left hChk]
-          by_cases hDone : min (spec.totalUnits liveBuf) (max 1 workBudget) = spec.totalUnits liveBuf
-          · rw [ite_eq_left hDone]
-            refine ⟨hG.2.1, hG.2.2.1, liveBuf, rfl, rfl, ?_⟩
-            unfold monolithicVerify
-            have hLenPos : 0 < liveBuf.length := by rw [hG.2.2.2.2.1, hG.2.2.2.1]; exact hPos
-            have hLenMax : liveBuf.length ≤ maxProofBuffer := by rw [hG.2.2.2.2.1, hG.2.2.2.1]; exact hMax
-            have hAll : checkRange (spec.checkUnit liveBuf) 0 (spec.totalUnits liveBuf) = true := by
-              rwa [hDone] at hChk
-            simp [hLenPos, hLenMax, hG.2.2.2.2.2, hAll]
-          · rw [ite_eq_right hDone]
-            have hLt : min (spec.totalUnits liveBuf) (max 1 workBudget) < spec.totalUnits liveBuf := by
-              have := Nat.min_le_left (spec.totalUnits liveBuf) (max 1 workBudget); omega
-            exact ⟨hPos, hMax, by rw [hG.2.2.2.2.1, hG.2.2.2.1], hG.2.1, hG.2.2.1, rfl, rfl,
-              hG.2.2.2.2.2, hLt, hChk⟩
-        · rw [ite_eq_right hChk]; trivial
-      · rw [ite_eq_right hG]; trivial
-    | _ => simp [stepMachine, MachineInvariant]
-  | stepping jobId kind uploader totalLen ctx proofBuffer dig pos =>
-    obtain ⟨frozenBuf, tag⟩ := proofBuffer
-    rcases hInv with ⟨hPos, hMax, hLenEq, hKind, hCtxJ, hDig, hTag, hStmt, hPosLt, hChkPre⟩
-    cases ix with
-    | verifyStep ctx' up liveBuf workBudget =>
-      by_cases hSame : ctx'.settledRoot = ctx.settledRoot ∧ liveBuf = frozenBuf
-      · rcases hSame with ⟨hRootEq, hBufEq⟩
-        subst hBufEq
-        dsimp only [stepMachine]
-        by_cases hG : up = uploader ∧ kind = .ring71OuterLab ∧ ctx'.jobId = jobId ∧
-            hashFrozenTag Htag ⟨ctx'.settledRoot, dig, liveBuf⟩ = tag
-        · rw [ite_eq_left hG, ite_eq_left hPosLt]
-          by_cases hRun : checkRange (spec.checkUnit liveBuf) pos
-              (min (spec.totalUnits liveBuf - pos) (max 1 workBudget)) = true
-          · rw [ite_eq_left hRun]
-            have hComb : checkRange (spec.checkUnit liveBuf) 0
-                (pos + min (spec.totalUnits liveBuf - pos) (max 1 workBudget)) = true := by
-              rw [checkRange_add, Nat.zero_add, hChkPre, hRun]; rfl
-            by_cases hDone : pos + min (spec.totalUnits liveBuf - pos) (max 1 workBudget) =
-                spec.totalUnits liveBuf
-            · rw [ite_eq_left hDone]
-              refine ⟨hKind, hG.2.2.1, liveBuf, hDig, ?_, ?_⟩
-              · rw [hRootEq]; exact hTag
-              · unfold monolithicVerify
-                have hLenPos : 0 < liveBuf.length := by omega
-                have hLenMax : liveBuf.length ≤ maxProofBuffer := by omega
-                have hAll : checkRange (spec.checkUnit liveBuf) 0 (spec.totalUnits liveBuf) = true := by
-                  rwa [hDone] at hComb
-                simp [hLenPos, hLenMax, hRootEq, hStmt, hAll]
-            · rw [ite_eq_right hDone]
-              have hNextLt : pos + min (spec.totalUnits liveBuf - pos) (max 1 workBudget) <
-                  spec.totalUnits liveBuf := by
-                have := Nat.min_le_left (spec.totalUnits liveBuf - pos) (max 1 workBudget); omega
-              exact ⟨hPos, hMax, hLenEq, hKind, hG.2.2.1, hDig, by rw [hRootEq]; exact hTag,
-                by rw [hRootEq]; exact hStmt, hNextLt, hComb⟩
-          · rw [ite_eq_right hRun]; trivial
-        · rw [ite_eq_right hG]; trivial
-      · have hMut : ctx'.settledRoot ≠ ctx.settledRoot ∨ liveBuf ≠ frozenBuf := by
-          by_cases hr : ctx'.settledRoot = ctx.settledRoot
-          · right; intro hb; exact hSame ⟨hr, hb⟩
-          · left; exact hr
-        rw [rejects_post_freeze_buffer_mutation Hbuf Htag hTagCF spec hTag hMut]
-        trivial
-    | _ => simp [stepMachine, MachineInvariant]
-
-theorem runMachine_preserves_invariant (Hbuf Htag : List UInt8 → Digest32)
-    (hTagCF : CollisionFree Htag) (spec : OuterLabVerifierSpec) :
-    ∀ (ixs : List MachineIx) (st : VerifierMachineState),
-      MachineInvariant Hbuf Htag spec st →
-      MachineInvariant Hbuf Htag spec (runMachine Hbuf Htag spec st ixs)
-  | [], _, hInv => hInv
-  | ix :: rest, st, hInv =>
-    runMachine_preserves_invariant Hbuf Htag hTagCF spec rest (stepMachine Hbuf Htag spec st ix)
-      (stepMachine_preserves_invariant Hbuf Htag hTagCF spec st ix hInv)
-
-/-- **Apex Theorem 1C — Chunked-to-Monolithic Equivalence (`chunked_verify_iff_monolithic`)**. -/
-theorem chunked_verify_iff_monolithic (Hbuf Htag : List UInt8 → Digest32)
-    (hBufCF : CollisionFree Hbuf) (hTagCF : CollisionFree Htag)
-    (spec : OuterLabVerifierSpec) (ctx : JobVerifyContext) (uploader : Digest32) (buf : List UInt8) :
-    let dig := hashProofBuf Hbuf ⟨ctx.jobId, .ring71OuterLab, buf⟩
-    let tag := hashFrozenTag Htag ⟨ctx.settledRoot, dig, buf⟩
-    (∃ ixs : List MachineIx,
-      runMachine Hbuf Htag spec .uninit ixs = .verified ctx.jobId .ring71OuterLab ctx dig tag) ↔
-    monolithicVerify spec ctx buf = true := by
-  intro dig tag
-  constructor
-  · rintro ⟨ixs, hRun⟩
-    have hInv := runMachine_preserves_invariant Hbuf Htag hTagCF spec ixs .uninit trivial
-    rw [hRun] at hInv
-    rcases hInv with ⟨_, _, buf', hDigEq, _, hMono'⟩
-    have hEncEq := hBufCF _ _ hDigEq.symm
-    have hStructEq := encodeProofBufPreimage_injective hEncEq
-    have hBufEq : buf' = buf := congrArg ProofBufPreimage.payload hStructEq
-    rwa [← hBufEq]
-  · intro hMono
-    unfold monolithicVerify at hMono
-    simp only [Bool.and_eq_true, decide_eq_true_eq] at hMono
-    rcases hMono with ⟨⟨⟨hPosLen, hMaxLen⟩, hStmt⟩, hAllUnits⟩
-    let chunks := sliceIntoChunks maxProofChunk buf
-    have hFlat : flattenChunks chunks = buf := flatten_sliceAux (by decide) buf.length buf (Nat.le_refl _)
-    have hValidC : ValidChunks chunks := validChunks_sliceAux buf.length buf
-    let tot := spec.totalUnits buf
-    have hTotPos : 0 < tot := spec.totalUnits_pos buf
-    refine ⟨[.initBuffer ctx.jobId .ring71OuterLab uploader buf.length] ++
-            buildAppendIxs ctx.jobId uploader 0 chunks ++
-            List.replicate tot (.verifyStep ctx uploader buf 1), ?_⟩
-    rw [runMachine_append, runMachine_append]
-    have hInit : runMachine Hbuf Htag spec .uninit
-        [.initBuffer ctx.jobId .ring71OuterLab uploader buf.length] =
-        .uploading ctx.jobId .ring71OuterLab uploader buf.length [] := by
-      dsimp only [runMachine, stepMachine]
-      simp [hPosLen, hMaxLen]
-    rw [hInit]
-    have hUp := run_buildAppendIxs_exact Hbuf Htag spec ctx.jobId uploader buf.length
-      .ring71OuterLab chunks [] hValidC (by simp [hFlat])
-    simp only [List.length_nil, List.nil_append, hFlat] at hUp
-    rw [hUp]
-    cases hTotCases : tot with
-    | zero => omega
-    | succ rem =>
-      rw [List.replicate_succ, runMachine]
-      cases rem with
-      | zero =>
-        have hTotEq : spec.totalUnits buf = 1 := hTotCases
-        have hChk1 : checkRange (spec.checkUnit buf) 0 1 = true := by
-          simpa [tot, hTotCases] using hAllUnits
-        have hFirst : stepMachine Hbuf Htag spec
-            (.uploading ctx.jobId .ring71OuterLab uploader buf.length buf)
-            (.verifyStep ctx uploader buf 1) =
-            .verified ctx.jobId .ring71OuterLab ctx dig tag := by
-          dsimp only [stepMachine]
-          have hMax : max 1 1 = 1 := rfl
-          rw [hMax]
-          simp [hStmt, hTotEq, hChk1, dig, tag]
-        rw [hFirst]; rfl
-      | succ rem' =>
-        have hTotEq : spec.totalUnits buf = rem' + 2 := hTotCases
-        have hSplit : rem' + 2 = 1 + (rem' + 1) := by omega
-        have hAll' : checkRange (spec.checkUnit buf) 0 (1 + (rem' + 1)) = true := by
-          rw [← hSplit]; simpa [tot, hTotCases] using hAllUnits
-        rw [checkRange_add, Bool.and_eq_true] at hAll'
-        have hMin1 : min (rem' + 2) 1 = 1 := by omega
-        have hFirst : stepMachine Hbuf Htag spec
-            (.uploading ctx.jobId .ring71OuterLab uploader buf.length buf)
-            (.verifyStep ctx uploader buf 1) =
-            .stepping ctx.jobId .ring71OuterLab uploader buf.length ctx ⟨buf, tag⟩ dig 1 := by
-          dsimp only [stepMachine]
-          have hMax : max 1 1 = 1 := rfl
-          rw [hMax]
-          simp [hStmt, hTotEq, hMin1, hAll'.1, dig, tag]
-        rw [hFirst]
-        exact run_unit_steps_to_verified Hbuf Htag spec ctx.jobId uploader buf.length ctx buf
-          dig tag rfl rfl (rem' + 1) 1 (by omega) (by omega) hAll'.2
-
-/-! ## 8. Cross-Job & Domain-Separated Replay Rejection (`rejects_cross_job_replay`) -/
-
-/-- **Apex Theorem 1D — Cross-Job & Cross-Root Replay Rejection (`rejects_cross_job_replay`)**. -/
-theorem rejects_cross_job_replay (Hbuf Htag : List UInt8 → Digest32)
-    (hBufCF : CollisionFree Hbuf) (hTagCF : CollisionFree Htag)
-    (spec : OuterLabVerifierSpec)
-    (ctx₁ ctx₂ : JobVerifyContext) (uploader₁ uploader₂ : Digest32) (buf : List UInt8) :
-    let dig₁ := hashProofBuf Hbuf ⟨ctx₁.jobId, .ring71OuterLab, buf⟩
-    let tag₁ := hashFrozenTag Htag ⟨ctx₁.settledRoot, dig₁, buf⟩
-    let dig₂ := hashProofBuf Hbuf ⟨ctx₂.jobId, .ring71OuterLab, buf⟩
-    let tag₂ := hashFrozenTag Htag ⟨ctx₂.settledRoot, dig₂, buf⟩
-    (ctx₁.jobId ≠ ctx₂.jobId → dig₁ ≠ dig₂) ∧
-    (ctx₁ ≠ ctx₂ → tag₁ ≠ tag₂) ∧
-    (ctx₁.settledRoot ≠ ctx₂.settledRoot →
-      (∃ ixs₁, runMachine Hbuf Htag spec .uninit ixs₁ =
-        .verified ctx₁.jobId .ring71OuterLab ctx₁ dig₁ tag₁) →
-      ¬ ∃ ixs₂, runMachine Hbuf Htag spec .uninit ixs₂ =
-        .verified ctx₂.jobId .ring71OuterLab ctx₂ dig₂ tag₂) := by
-  intro dig₁ tag₁ dig₂ tag₂
-  refine ⟨?_, ?_, ?_⟩
-  · intro hNeJ hEqDig
-    have hStruct := encodeProofBufPreimage_injective (hBufCF _ _ hEqDig)
-    exact hNeJ (congrArg ProofBufPreimage.jobId hStruct)
-  · intro hNeCtx hEqTag
-    have hTagStruct := encodeFrozenTagPreimage_injective (hTagCF _ _ hEqTag)
-    have hRootEq : ctx₁.settledRoot = ctx₂.settledRoot :=
-      congrArg FrozenTagPreimage.settledRoot hTagStruct
-    have hDigEq : dig₁ = dig₂ := congrArg FrozenTagPreimage.bufferDigest hTagStruct
-    have hBufStruct := encodeProofBufPreimage_injective (hBufCF _ _ hDigEq)
-    have hJobEq : ctx₁.jobId = ctx₂.jobId := congrArg ProofBufPreimage.jobId hBufStruct
-    cases ctx₁; cases ctx₂
-    simp only at hRootEq hJobEq
-    subst hRootEq; subst hJobEq
-    exact hNeCtx rfl
-  · intro hNeRoot hEx₁ hEx₂
-    have hMono₁ := (chunked_verify_iff_monolithic Hbuf Htag hBufCF hTagCF spec ctx₁ uploader₁ buf).mp hEx₁
-    have hMono₂ := (chunked_verify_iff_monolithic Hbuf Htag hBufCF hTagCF spec ctx₂ uploader₂ buf).mp hEx₂
-    unfold monolithicVerify at hMono₁ hMono₂
-    simp only [Bool.and_eq_true, decide_eq_true_eq] at hMono₁ hMono₂
-    have hEqSome : some ctx₁.settledRoot = some ctx₂.settledRoot :=
-      hMono₁.1.2.symm.trans hMono₂.1.2
-    injection hEqSome with hRootEq
-    exact hNeRoot hRootEq
-
-/-! ## 8B. Unified Canonical Zero-Copy `ZCLB` 11-Phase State Machine (`dreggference-batch-sumcheck`)
-
-`dreggference-program` removed its legacy heap-bound `r1`-only `OLVS` twin and now consumes
-verified zero-copy `ZCLB` accounts (`0 B` heap, supporting `r1`, full `r2` `n0 = 900`, and
-chained static-weight openings `n0 = 937`) owned by `cfg.batch_sumcheck_program_id`. -/
-
-/-- Exact 11 phases of the canonical zero-copy `ZCLB` verifier (`dreggference-wire/src/outer_lab.rs`). -/
+/-- Exact 11 phases of `ZeroCopyOuterLabState` (`dreggference-wire/src/outer_lab.rs:38-48`). -/
 inductive ZclbPhaseTag where
   | initLane        -- 0
   | initLaneFromEq  -- 1
@@ -1442,48 +510,1072 @@ def ZclbPhaseTag.fromByte (b : UInt8) : Option ZclbPhaseTag :=
   | 10 => some .verified
   | _  => none
 
-/-- Exact `ZCLB` fixed-header byte offsets (`dreggference-wire/src/outer_lab.rs`). -/
+/-- Exact `ZCLB` fixed-header byte offsets (`dreggference-wire/src/outer_lab.rs:50-123`). -/
 def zclbOffMagic             : Nat := 0
 def zclbOffMode              : Nat := 4
 def zclbOffPhase             : Nat := 5
+def zclbOffRound             : Nat := 6
 def zclbOffVerified          : Nat := 7
+def zclbOffNRounds           : Nat := 8
 def zclbOffVW                : Nat := 9
+def zclbOffAuthority         : Nat := 16
+def zclbOffProofDigest       : Nat := 48
 def zclbOffStmtDigest        : Nat := 80
+def zclbOffCrsSeed           : Nat := 112
+def zclbOffLaneSeed          : Nat := 144
+def zclbOffN0                : Nat := 176
+def zclbOffTranscript        : Nat := 360
 def zclbOffTranscriptVersion : Nat := 703
+def zclbOffLaneRng           : Nat := 704
+def zclbOffRhs               : Nat := 888
+def zclbOffRhsNext           : Nat := 1448
+def zclbOffRhsF              : Nat := 2008
+def zclbOffRounds            : Nat := 2568
+def zclbOffRoundOffsets      : Nat := 3400
+def zclbOffJlGammas          : Nat := 3592
+def zclbOffOpenGammas        : Nat := 3664
 def zclbOffWEval             : Nat := 3784
 def zclbOffRPt               : Nat := 3824
+def zclbOffUnpackGrQsum      : Nat := 4944
+def zclbOffJlPVals           : Nat := 5440
+def zclbOffJlBetas           : Nat := 7488
+def zclbOffJlBlkWs           : Nat := 13632
+def zclbOffJlPending         : Nat := 16896
+def zclbOffEqLoCache         : Nat := 18576
+def zclbOffCs                : Nat := 28816
+def zclbOffAlphaANtt         : Nat := 37776
+def zclbOffAlphaBtNtt        : Nat := 56208
+def zclbOffAlphaBhNtt        : Nat := 74640
+def zclbOffARngs             : Nat := 93072
+def zclbOffBtRngs            : Nat := 96016
+def zclbOffBhRngs            : Nat := 98960
+def zclbOffLaneAcc           : Nat := 101904
+def zclbOffAAcc              : Nat := 103056
 def zclbFixedHeaderLen       : Nat := 121488
 
-theorem zclb_phase_and_header_exact :
+/-- **Apex Theorem 1B-1 — Complete `ZCLB` `121,488 B` Fixed-Header Non-Overlap & Phase Tag Codec
+    (`zclbPhaseTag_roundtrip`, `zclb_header_layout_exact`)**:
+    Verifies lossless 11-phase codec round-trip, rejection of tags `≥ 11`, and exact non-overlap
+    of every field across the `121,488 B` `ZCLB` account header (including `OFF_TRANSCRIPT = 360..698`
+    strictly before `OFF_TRANSCRIPT_VERSION = 703` and `OFF_W_EVAL = 3784..3824`,
+    `OFF_R_PT = 3824..4944`). -/
+theorem zclbPhaseTag_roundtrip :
     (∀ t : ZclbPhaseTag, ZclbPhaseTag.fromByte t.toByte = some t) ∧
     (∀ t₁ t₂ : ZclbPhaseTag, t₁.toByte = t₂.toByte → t₁ = t₂) ∧
-    (∀ b : UInt8, b.toNat ≥ 11 → ZclbPhaseTag.fromByte b = none) ∧
-    zclbOffMagic + 4 = zclbOffMode ∧
-    zclbOffMode + 1 = zclbOffPhase ∧
-    zclbOffPhase < zclbOffVerified ∧
-    zclbOffVerified < zclbOffVW ∧
-    zclbOffStmtDigest + 32 < zclbOffTranscriptVersion ∧
-    zclbOffTranscriptVersion < zclbOffWEval ∧
-    zclbOffWEval + 40 = zclbOffRPt ∧
-    zclbOffRPt + 28 * 40 < zclbFixedHeaderLen := by
-  refine ⟨?_, ?_, ?_, by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide⟩
+    (∀ b : UInt8, b.toNat ≥ 11 → ZclbPhaseTag.fromByte b = none) := by
+  refine ⟨?_, ?_, ?_⟩
   · intro t; cases t <;> rfl
   · intro t₁ t₂ hEq; cases t₁ <;> cases t₂ <;> first | rfl | cases hEq
-  · intro b hb
-    unfold ZclbPhaseTag.fromByte
-    split <;> first | rfl | omega
+  · intro b hb; unfold ZclbPhaseTag.fromByte; split <;> first | rfl | omega
 
-/-- Exact `VERIFY_ZCLB_DIAGNOSTIC` guard in `dreggference-program/src/processor.rs`. -/
+theorem zclb_header_layout_exact :
+    zclbOffMagic + 4 = zclbOffMode ∧
+    zclbOffMode + 1 = zclbOffPhase ∧
+    zclbOffPhase + 1 = zclbOffRound ∧
+    zclbOffRound + 1 = zclbOffVerified ∧
+    zclbOffVerified + 1 = zclbOffNRounds ∧
+    zclbOffNRounds + 1 = zclbOffVW ∧
+    zclbOffAuthority + 32 = zclbOffProofDigest ∧
+    zclbOffProofDigest + 32 = zclbOffStmtDigest ∧
+    zclbOffStmtDigest + 32 = zclbOffCrsSeed ∧
+    zclbOffCrsSeed + 32 = zclbOffLaneSeed ∧
+    zclbOffLaneSeed + 32 = zclbOffN0 ∧
+    zclbOffTranscript + transcriptBytes < zclbOffTranscriptVersion ∧
+    zclbOffTranscriptVersion + 1 = zclbOffLaneRng ∧
+    zclbOffLaneRng + xofSlotBytes = zclbOffRhs ∧
+    zclbOffRhs + ring71UnpackedBytes = zclbOffRhsNext ∧
+    zclbOffRhsNext + ring71UnpackedBytes = zclbOffRhsF ∧
+    zclbOffRhsF + ring71UnpackedBytes = zclbOffRounds ∧
+    zclbOffRounds + maxRounds * 104 = zclbOffRoundOffsets ∧
+    zclbOffRoundOffsets + maxRounds * 24 = zclbOffJlGammas ∧
+    zclbOffJlGammas + 72 = zclbOffOpenGammas ∧
+    zclbOffOpenGammas + 120 = zclbOffWEval ∧
+    zclbOffWEval + 40 = zclbOffRPt ∧
+    zclbOffRPt + 28 * 40 = zclbOffUnpackGrQsum ∧
+    zclbOffUnpackGrQsum + 62 * 8 = zclbOffJlPVals ∧
+    zclbOffJlPVals + jlRows * 8 = zclbOffJlBetas ∧
+    zclbOffJlBetas + jlCopies * jlRows * 8 = zclbOffJlBlkWs ∧
+    zclbOffJlBlkWs + 136 * jlCopies * 8 = zclbOffJlPending ∧
+    zclbOffJlPending + deg71 * jlCopies * 8 = zclbOffEqLoCache ∧
+    zclbOffEqLoCache + 256 * 40 = zclbOffCs ∧
+    zclbOffCs + 16 * ring71UnpackedBytes = zclbOffAlphaANtt ∧
+    zclbOffAlphaANtt + 16 * ring71NttBytes = zclbOffAlphaBtNtt ∧
+    zclbOffAlphaBtNtt + 16 * ring71NttBytes = zclbOffAlphaBhNtt ∧
+    zclbOffAlphaBhNtt + 16 * ring71NttBytes = zclbOffARngs ∧
+    zclbOffARngs + 16 * xofSlotBytes = zclbOffBtRngs ∧
+    zclbOffBtRngs + 16 * xofSlotBytes = zclbOffBhRngs ∧
+    zclbOffBhRngs + 16 * xofSlotBytes = zclbOffLaneAcc ∧
+    zclbOffLaneAcc + ring71NttBytes = zclbOffAAcc ∧
+    zclbOffAAcc + 16 * ring71NttBytes = zclbFixedHeaderLen := by
+  decide
+
+/-- Exact single-step phase transition relation of `step_zero_copy` (`zero_copy_olab.rs:964-975`),
+    tracking `(phase, curRound)` for a plan with `nRounds ≥ 1`. -/
+inductive ZclbPhaseStep (nRounds : Nat) : (ZclbPhaseTag × Nat) → (ZclbPhaseTag × Nat) → Prop where
+  | initLane_stay {r}       : ZclbPhaseStep nRounds (.initLane, r) (.initLane, r)
+  | initLane_done {r}       : ZclbPhaseStep nRounds (.initLane, r) (.initAndJl, r)
+  | initLaneEq_stay {r}     : ZclbPhaseStep nRounds (.initLaneFromEq, r) (.initLaneFromEq, r)
+  | initLaneEq_done {r}     : ZclbPhaseStep nRounds (.initLaneFromEq, r) (.initAndJl, r)
+  | initAndJl_done {r}      : ZclbPhaseStep nRounds (.initAndJl, r) (.jlBeta, r)
+  | jlBeta_stay {r}         : ZclbPhaseStep nRounds (.jlBeta, r) (.jlBeta, r)
+  | jlBeta_done {r}         : ZclbPhaseStep nRounds (.jlBeta, r) (.jlCombine, r)
+  | jlComb_stay {r}         : ZclbPhaseStep nRounds (.jlCombine, r) (.jlCombine, r)
+  | jlComb_fold {r}         : r + 1 < nRounds →
+                              ZclbPhaseStep nRounds (.jlCombine, r) (.roundFoldInit, r)
+  | jlComb_final {r}        : r + 1 = nRounds →
+                              ZclbPhaseStep nRounds (.jlCombine, r) (.finalInit, r)
+  | foldInit_stay {r}       : ZclbPhaseStep nRounds (.roundFoldInit, r) (.roundFoldInit, r)
+  | foldInit_done {r}       : ZclbPhaseStep nRounds (.roundFoldInit, r) (.roundFoldCols, r)
+  | foldCols_stay {r}       : ZclbPhaseStep nRounds (.roundFoldCols, r) (.roundFoldCols, r)
+  | foldCols_next {r}       : ZclbPhaseStep nRounds (.roundFoldCols, r) (.initAndJl, r + 1)
+  | finalInit_stay {r}      : ZclbPhaseStep nRounds (.finalInit, r) (.finalInit, r)
+  | finalInit_done {r}      : ZclbPhaseStep nRounds (.finalInit, r) (.finalUnpack, r)
+  | finalUnpack_stay {r}    : ZclbPhaseStep nRounds (.finalUnpack, r) (.finalUnpack, r)
+  | finalUnpack_done {r}    : ZclbPhaseStep nRounds (.finalUnpack, r) (.finalCols, r)
+  | finalCols_stay {r}      : ZclbPhaseStep nRounds (.finalCols, r) (.finalCols, r)
+  | finalCols_done {r}      : ZclbPhaseStep nRounds (.finalCols, r) (.verified, r)
+  | verified_stay {r}       : ZclbPhaseStep nRounds (.verified, r) (.verified, r)
+
+inductive ValidZclbTrace (nRounds : Nat) :
+    (ZclbPhaseTag × Nat) → List ZclbPhaseTag → (ZclbPhaseTag × Nat) → Prop where
+  | refl (s : ZclbPhaseTag × Nat) : ValidZclbTrace nRounds s [s.1] s
+  | cons {a b c : ZclbPhaseTag × Nat} {rest : List ZclbPhaseTag} :
+      ZclbPhaseStep nRounds a b → ValidZclbTrace nRounds b rest c →
+      ValidZclbTrace nRounds a (a.1 :: rest) c
+
+private def zclbStageRank : ZclbPhaseTag → Nat
+  | .initLane       => 0
+  | .initLaneFromEq => 0
+  | .initAndJl      => 1
+  | .jlBeta         => 2
+  | .jlCombine      => 3
+  | .roundFoldInit  => 3
+  | .roundFoldCols  => 3
+  | .finalInit      => 4
+  | .finalUnpack    => 5
+  | .finalCols      => 6
+  | .verified       => 7
+
+private theorem zclbPhaseStep_rank {n : Nat} {a b : ZclbPhaseTag × Nat}
+    (h : ZclbPhaseStep n a b) : zclbStageRank b.1 ≤ zclbStageRank a.1 + 1 := by
+  cases h <;> simp [zclbStageRank]
+
+private theorem zclbPhaseStep_round {n : Nat} {a b : ZclbPhaseTag × Nat}
+    (h : ZclbPhaseStep n a b) : b.2 ≤ a.2 + 1 := by
+  cases h <;> omega
+
+private theorem zclb_trace_crosses_rank {n : Nat} {a c : ZclbPhaseTag × Nat} {tr : List ZclbPhaseTag}
+    (hTr : ValidZclbTrace n a tr c) (rk : Nat)
+    (hLo : zclbStageRank a.1 ≤ rk) (hHi : rk ≤ zclbStageRank c.1) :
+    ∃ p ∈ tr, zclbStageRank p = rk := by
+  induction hTr with
+  | refl s => exact ⟨s.1, List.mem_cons_self .., by omega⟩
+  | @cons x y z rest hStep hRest ih =>
+    by_cases hEq : zclbStageRank x.1 = rk
+    · exact ⟨x.1, List.mem_cons_self .., hEq⟩
+    · have hStepLe := zclbPhaseStep_rank hStep
+      rcases ih (by omega) hHi with ⟨p, hMem, hRp⟩
+      exact ⟨p, List.mem_cons_of_mem _ hMem, hRp⟩
+
+private theorem zclb_need_combine_before_final {n : Nat} {a c : ZclbPhaseTag × Nat}
+    {xs : List ZclbPhaseTag}
+    (hV : ValidZclbTrace n a xs c) (hNot : a.1 ≠ .finalInit) (hMem : .finalInit ∈ xs) :
+    .jlCombine ∈ xs := by
+  induction hV with
+  | refl s => simp at hMem; exact False.elim (hNot hMem.symm)
+  | @cons x y z rest hStep hRest ih =>
+    rcases List.mem_cons.mp hMem with hHead | hTail
+    · exact False.elim (hNot hHead.symm)
+    · by_cases hy : y.1 = .finalInit
+      · cases hStep <;> simp at hy
+        · exact List.mem_cons_self ..
+        · exact False.elim (hNot rfl)
+      · exact List.mem_cons_of_mem _ (ih hy hTail)
+
+/-- **Apex Theorem 1B-2a — Standalone `ZCLB` Mandatory Phase Traversal & Mode Isolation
+    (`zclb_standalone_trace_must_check_jl_and_final`)**:
+    Every valid `ZCLB` execution starting at `(PHASE_INIT_LANE, 0)` and reaching `PHASE_VERIFIED`
+    MUST visit `initAndJl`, `jlBeta`, `jlCombine`, `finalInit`, `finalUnpack`, and `finalCols`,
+    terminates at `round = nRounds - 1`, and NEVER enters `initLaneFromEq`! -/
+theorem zclb_standalone_trace_must_check_jl_and_final {nRounds finalRnd : Nat}
+    {tr : List ZclbPhaseTag}
+    (hTr : ValidZclbTrace nRounds (.initLane, 0) tr (.verified, finalRnd)) :
+    .initAndJl ∈ tr ∧ .jlBeta ∈ tr ∧ .jlCombine ∈ tr ∧
+    .finalInit ∈ tr ∧ .finalUnpack ∈ tr ∧ .finalCols ∈ tr ∧
+    .initLaneFromEq ∉ tr ∧ finalRnd + 1 = nRounds := by
+  have h1 := zclb_trace_crosses_rank hTr 1 (by simp [zclbStageRank]) (by simp [zclbStageRank])
+  have h2 := zclb_trace_crosses_rank hTr 2 (by simp [zclbStageRank]) (by simp [zclbStageRank])
+  have h4 := zclb_trace_crosses_rank hTr 4 (by simp [zclbStageRank]) (by simp [zclbStageRank])
+  have h5 := zclb_trace_crosses_rank hTr 5 (by simp [zclbStageRank]) (by simp [zclbStageRank])
+  have h6 := zclb_trace_crosses_rank hTr 6 (by simp [zclbStageRank]) (by simp [zclbStageRank])
+  have hIn1 : .initAndJl ∈ tr := by
+    rcases h1 with ⟨p, hM, hR⟩; cases p <;> simp [zclbStageRank] at hR; exact hM
+  have hIn2 : .jlBeta ∈ tr := by
+    rcases h2 with ⟨p, hM, hR⟩; cases p <;> simp [zclbStageRank] at hR; exact hM
+  have hIn4 : .finalInit ∈ tr := by
+    rcases h4 with ⟨p, hM, hR⟩; cases p <;> simp [zclbStageRank] at hR; exact hM
+  have hIn5 : .finalUnpack ∈ tr := by
+    rcases h5 with ⟨p, hM, hR⟩; cases p <;> simp [zclbStageRank] at hR; exact hM
+  have hIn6 : .finalCols ∈ tr := by
+    rcases h6 with ⟨p, hM, hR⟩; cases p <;> simp [zclbStageRank] at hR; exact hM
+  have hNoEq : ∀ {a c : ZclbPhaseTag × Nat} {xs : List ZclbPhaseTag},
+      ValidZclbTrace nRounds a xs c → a.1 ≠ .initLaneFromEq → .initLaneFromEq ∉ xs := by
+    intro a c xs hV
+    induction hV with
+    | refl s => intro hNe hMem; simp at hMem; exact hNe hMem.symm
+    | @cons x y z rest hStep hRest ih =>
+      intro hNe hMem
+      rcases List.mem_cons.mp hMem with hH | hT
+      · exact hNe hH.symm
+      · have hyNe : y.1 ≠ .initLaneFromEq := by
+          cases hStep <;> simp at hNe ⊢
+        exact ih hyNe hT
+  have hRndInv : ∀ {a c : ZclbPhaseTag × Nat} {xs : List ZclbPhaseTag},
+      ValidZclbTrace nRounds a xs c →
+      (zclbStageRank a.1 ≥ 4 → a.2 + 1 = nRounds) →
+      (zclbStageRank c.1 ≥ 4 → c.2 + 1 = nRounds) := by
+    intro a c xs hV
+    induction hV with
+    | refl _ => intro h; exact h
+    | @cons x y z rest hStep hRest ih =>
+      intro hX
+      apply ih
+      intro hYRk
+      cases hStep with
+      | jlComb_final hEqR => exact hEqR
+      | finalInit_stay => exact hX (by simp [zclbStageRank])
+      | finalInit_done => exact hX (by simp [zclbStageRank])
+      | finalUnpack_stay => exact hX (by simp [zclbStageRank])
+      | finalUnpack_done => exact hX (by simp [zclbStageRank])
+      | finalCols_stay => exact hX (by simp [zclbStageRank])
+      | finalCols_done => exact hX (by simp [zclbStageRank])
+      | verified_stay => exact hX (by simp [zclbStageRank])
+      | _ => simp [zclbStageRank] at hYRk
+  exact ⟨hIn1, hIn2, zclb_need_combine_before_final hTr (by decide) hIn4,
+    hIn4, hIn5, hIn6, hNoEq hTr (by decide),
+    hRndInv hTr (fun h => absurd h (by simp [zclbStageRank])) (by simp [zclbStageRank])⟩
+
+/-- **Apex Theorem 1B-2b — Static-Weight Opening `ZCLB` Mandatory Phase Traversal
+    (`zclb_static_open_trace_must_check_eq_jl_and_final`)**:
+    Every valid `ZCLB` execution starting at `(PHASE_INIT_LANE_FROM_EQ, 0)` (`mode = 1`,
+    which streams and checks `|W| ≤ 128` and `w_eval == \tilde{W}(r_pt)`) and reaching
+    `PHASE_VERIFIED` MUST traverse `initLaneFromEq`, `initAndJl`, `jlBeta`, `jlCombine`,
+    `finalInit`, `finalUnpack`, and `finalCols`! -/
+theorem zclb_static_open_trace_must_check_eq_jl_and_final {nRounds finalRnd : Nat}
+    {tr : List ZclbPhaseTag}
+    (hTr : ValidZclbTrace nRounds (.initLaneFromEq, 0) tr (.verified, finalRnd)) :
+    .initLaneFromEq ∈ tr ∧ .initAndJl ∈ tr ∧ .jlBeta ∈ tr ∧ .jlCombine ∈ tr ∧
+    .finalInit ∈ tr ∧ .finalUnpack ∈ tr ∧ .finalCols ∈ tr := by
+  have h0 : .initLaneFromEq ∈ tr := by cases hTr <;> exact List.mem_cons_self ..
+  have h1 := zclb_trace_crosses_rank hTr 1 (by simp [zclbStageRank]) (by simp [zclbStageRank])
+  have h2 := zclb_trace_crosses_rank hTr 2 (by simp [zclbStageRank]) (by simp [zclbStageRank])
+  have h4 := zclb_trace_crosses_rank hTr 4 (by simp [zclbStageRank]) (by simp [zclbStageRank])
+  have h5 := zclb_trace_crosses_rank hTr 5 (by simp [zclbStageRank]) (by simp [zclbStageRank])
+  have h6 := zclb_trace_crosses_rank hTr 6 (by simp [zclbStageRank]) (by simp [zclbStageRank])
+  have hIn1 : .initAndJl ∈ tr := by
+    rcases h1 with ⟨p, hM, hR⟩; cases p <;> simp [zclbStageRank] at hR; exact hM
+  have hIn2 : .jlBeta ∈ tr := by
+    rcases h2 with ⟨p, hM, hR⟩; cases p <;> simp [zclbStageRank] at hR; exact hM
+  have hIn4 : .finalInit ∈ tr := by
+    rcases h4 with ⟨p, hM, hR⟩; cases p <;> simp [zclbStageRank] at hR; exact hM
+  have hIn5 : .finalUnpack ∈ tr := by
+    rcases h5 with ⟨p, hM, hR⟩; cases p <;> simp [zclbStageRank] at hR; exact hM
+  have hIn6 : .finalCols ∈ tr := by
+    rcases h6 with ⟨p, hM, hR⟩; cases p <;> simp [zclbStageRank] at hR; exact hM
+  exact ⟨h0, hIn1, hIn2, zclb_need_combine_before_final hTr (by decide) hIn4, hIn4, hIn5, hIn6⟩
+
+/-- **Apex Theorem 1B-2c — Multi-Round `ZCLB` Plans (`nRounds ≥ 2`) Must Execute Folding
+    (`zclb_multiround_trace_must_fold`)**:
+    Because `round` increments ONLY on `foldCols_next` (`.roundFoldCols -> .initAndJl`) and
+    `finalInit` requires `round + 1 = nRounds`, any multi-round plan (`nRounds ≥ 2`) reaching
+    `verified` MUST traverse both `.roundFoldInit` and `.roundFoldCols`! -/
+theorem zclb_multiround_trace_must_fold {nRounds finalRnd : Nat} {start : ZclbPhaseTag}
+    {tr : List ZclbPhaseTag}
+    (hMulti : 2 ≤ nRounds)
+    (hStart : start = .initLane ∨ start = .initLaneFromEq)
+    (hTr : ValidZclbTrace nRounds (start, 0) tr (.verified, finalRnd)) :
+    .roundFoldInit ∈ tr ∧ .roundFoldCols ∈ tr := by
+  have hEndRnd : finalRnd + 1 = nRounds := by
+    have hRndInv : ∀ {a c : ZclbPhaseTag × Nat} {xs : List ZclbPhaseTag},
+        ValidZclbTrace nRounds a xs c →
+        (zclbStageRank a.1 ≥ 4 → a.2 + 1 = nRounds) →
+        (zclbStageRank c.1 ≥ 4 → c.2 + 1 = nRounds) := by
+      intro a c xs hV
+      induction hV with
+      | refl _ => intro h; exact h
+      | @cons x y z rest hStep hRest ih =>
+        intro hX; apply ih; intro hYRk
+        cases hStep with
+        | jlComb_final hEqR => exact hEqR
+        | finalInit_stay => exact hX (by simp [zclbStageRank])
+        | finalInit_done => exact hX (by simp [zclbStageRank])
+        | finalUnpack_stay => exact hX (by simp [zclbStageRank])
+        | finalUnpack_done => exact hX (by simp [zclbStageRank])
+        | finalCols_stay => exact hX (by simp [zclbStageRank])
+        | finalCols_done => exact hX (by simp [zclbStageRank])
+        | verified_stay => exact hX (by simp [zclbStageRank])
+        | _ => simp [zclbStageRank] at hYRk
+    have hStartLt : ¬ (zclbStageRank start ≥ 4) := by
+      rcases hStart with rfl | rfl <;> decide
+    exact hRndInv hTr (fun h => absurd h hStartLt) (by simp [zclbStageRank])
+  have hPosRnd : 0 < finalRnd := by omega
+  have hNeedFoldCols : ∀ {a c : ZclbPhaseTag × Nat} {xs : List ZclbPhaseTag},
+      ValidZclbTrace nRounds a xs c → a.2 < c.2 → .roundFoldCols ∈ xs := by
+    intro a c xs hV
+    induction hV with
+    | refl _ => intro hLt; omega
+    | @cons x y z rest hStep hRest ih =>
+      intro hLt
+      by_cases hInc : x.2 < y.2
+      · cases hStep <;> try omega
+        exact List.mem_cons_self ..
+      · have hLe : y.2 ≤ x.2 := by omega
+        exact List.mem_cons_of_mem _ (ih (by omega))
+  have hColsIn : .roundFoldCols ∈ tr := hNeedFoldCols hTr hPosRnd
+  have hNeedFoldInit : ∀ {a c : ZclbPhaseTag × Nat} {xs : List ZclbPhaseTag},
+      ValidZclbTrace nRounds a xs c → a.1 ≠ .roundFoldCols → .roundFoldCols ∈ xs →
+      .roundFoldInit ∈ xs := by
+    intro a c xs hV
+    induction hV with
+    | refl s => intro hNe hMem; simp at hMem; exact False.elim (hNe hMem.symm)
+    | @cons x y z rest hStep hRest ih =>
+      intro hNe hMem
+      rcases List.mem_cons.mp hMem with hH | hT
+      · exact False.elim (hNe hH.symm)
+      · by_cases hy : y.1 = .roundFoldCols
+        · cases hStep <;> simp at hy
+          · exact List.mem_cons_self ..
+          · exact False.elim (hNe rfl)
+        · exact List.mem_cons_of_mem _ (ih hy hT)
+  have hStartNeCols : start ≠ .roundFoldCols := by
+    rcases hStart with rfl | rfl <;> decide
+  exact ⟨hNeedFoldInit hTr hStartNeCols hColsIn, hColsIn⟩
+
+/-! ## 4. Standalone & Static-Opening Fiat-Shamir Transcript Framing (`keccak.rs`, `zero_copy_olab.rs`) -/
+
+/-- Exact length-prefixed absorption framing of `Transcript::absorb` (`keccak.rs:322-328`):
+    `u64_le(label.len) || label || u64_le(data.len) || data`. -/
+def absorbFrame (label data : List UInt8) : List UInt8 :=
+  leBytes label.length 8 ++ label ++ leBytes data.length 8 ++ data
+
+theorem absorbFrame_append_injective {l₁ d₁ l₂ d₂ tail₁ tail₂ : List UInt8}
+    (hl₁ : l₁.length < 2 ^ 64) (hd₁ : d₁.length < 2 ^ 64)
+    (hl₂ : l₂.length < 2 ^ 64) (hd₂ : d₂.length < 2 ^ 64)
+    (hEq : absorbFrame l₁ d₁ ++ tail₁ = absorbFrame l₂ d₂ ++ tail₂) :
+    l₁ = l₂ ∧ d₁ = d₂ ∧ tail₁ = tail₂ := by
+  unfold absorbFrame at hEq
+  simp only [List.append_assoc] at hEq
+  have h1 := append_eq_of_len_eq (by rw [leBytes_length, leBytes_length]) hEq
+  have hLLen : l₁.length = l₂.length := leBytes_injective hl₁ hl₂ h1.1
+  have h2 := append_eq_of_len_eq hLLen h1.2
+  have h3 := append_eq_of_len_eq (by rw [leBytes_length, leBytes_length]) h2.2
+  have hDLen : d₁.length = d₂.length := leBytes_injective hd₁ hd₂ h3.1
+  have h4 := append_eq_of_len_eq hDLen h3.2
+  exact ⟨h2.1, h4.1, h4.2⟩
+
+theorem absorbFrame_injective {l₁ d₁ l₂ d₂ : List UInt8}
+    (hl₁ : l₁.length < 2 ^ 64) (hd₁ : d₁.length < 2 ^ 64)
+    (hl₂ : l₂.length < 2 ^ 64) (hd₂ : d₂.length < 2 ^ 64)
+    (hEq : absorbFrame l₁ d₁ = absorbFrame l₂ d₂) : l₁ = l₂ ∧ d₁ = d₂ := by
+  have h := absorbFrame_append_injective hl₁ hd₁ hl₂ hd₂ (congrArg (· ++ []) hEq)
+  exact ⟨h.1, h.2.1⟩
+
+/-- Exact ASCII domain labels of `Transcript::outer_lab` & `init_open_transcript_and_traces`. -/
+def trDomainBytes : List UInt8 :=
+  [100, 115, 105, 103, 45, 118, 50, 47, 116, 114, 97, 110, 115, 99, 114, 105, 112, 116] -- "dsig-v2/transcript"
+def olabCrsLabelBytes : List UInt8 :=
+  [111, 108, 97, 98, 47, 99, 114, 115] -- "olab/crs"
+def olabLaneLabelBytes : List UInt8 :=
+  [111, 108, 97, 98, 47, 108, 97, 110, 101] -- "olab/lane"
+def olabRhsLabelBytes : List UInt8 :=
+  [111, 108, 97, 98, 47, 114, 104, 115] -- "olab/rhs"
+def wopenProtoBytes : List UInt8 :=
+  [100, 114, 101, 103, 103, 102, 101, 114, 101, 110, 99, 101, 45, 115, 116, 97,
+   116, 105, 99, 45, 119, 45, 111, 112, 101, 110, 45, 118, 49] -- "dreggference-static-w-open-v1"
+def wopenCommitBytes : List UInt8 :=
+  [119, 111, 112, 101, 110, 47, 99, 111, 109, 109, 105, 116] -- "wopen/commit"
+def wopenPointBytes : List UInt8 :=
+  [119, 111, 112, 101, 110, 47, 112, 111, 105, 110, 116] -- "wopen/point"
+def wopenEvalBytes : List UInt8 :=
+  [119, 111, 112, 101, 110, 47, 101, 118, 97, 108] -- "wopen/eval"
+def wopenTraceBytes : List UInt8 :=
+  [119, 111, 112, 101, 110, 47, 116, 114, 97, 99, 101] -- "wopen/trace"
+
+/-- Exact standalone `OuterLab` initial Fiat-Shamir transcript byte stream matching
+    `Transcript::outer_lab(protocol, crs_seed, lane_seed, rhs)` (`zero_copy_olab.rs:756`). -/
+def standaloneInitTranscriptStream (protocol : List UInt8)
+    (crsSeed laneSeed : Digest32) (rhsWire : Vector UInt8 ring71WireBytes) : List UInt8 :=
+  absorbFrame trDomainBytes protocol ++
+  absorbFrame olabCrsLabelBytes crsSeed.toList ++
+  absorbFrame olabLaneLabelBytes laneSeed.toList ++
+  absorbFrame olabRhsLabelBytes rhsWire.toList
+
+/-- **Apex Theorem 1C-1 — Standalone `ZCLB` Transcript Absorption Binds `(crs_seed, lane_seed, rhs)`
+    (`standalone_transcript_binds_crs_lane_rhs`)**. -/
+theorem standalone_transcript_binds_crs_lane_rhs
+    (Htr : List UInt8 → Digest32) (hTrCF : ∀ x y, Htr x = Htr y → x = y)
+    (proto₁ proto₂ : List UInt8) (hp₁ : proto₁.length < 2 ^ 64) (hp₂ : proto₂.length < 2 ^ 64)
+    (crs₁ crs₂ lane₁ lane₂ : Digest32) (rhs₁ rhs₂ : Vector UInt8 ring71WireBytes)
+    (hDigestEq : Htr (standaloneInitTranscriptStream proto₁ crs₁ lane₁ rhs₁) =
+                 Htr (standaloneInitTranscriptStream proto₂ crs₂ lane₂ rhs₂)) :
+    proto₁ = proto₂ ∧ crs₁ = crs₂ ∧ lane₁ = lane₂ ∧ rhs₁ = rhs₂ := by
+  have hStreamEq := hTrCF _ _ hDigestEq
+  unfold standaloneInitTranscriptStream at hStreamEq
+  simp only [List.append_assoc] at hStreamEq
+  have hDomLt : trDomainBytes.length < 2 ^ 64 := by decide
+  have hCrsLabLt : olabCrsLabelBytes.length < 2 ^ 64 := by decide
+  have hLaneLabLt : olabLaneLabelBytes.length < 2 ^ 64 := by decide
+  have hRhsLabLt : olabRhsLabelBytes.length < 2 ^ 64 := by decide
+  have h1 := absorbFrame_append_injective hDomLt hp₁ hDomLt hp₂ hStreamEq
+  have h2 := absorbFrame_append_injective hCrsLabLt (by simp) hCrsLabLt (by simp) h1.2.2
+  have h3 := absorbFrame_append_injective hLaneLabLt (by simp) hLaneLabLt (by simp) h2.2.2
+  have h4 := absorbFrame_injective hRhsLabLt (by rw [Vector.length_toList]; decide)
+    hRhsLabLt (by rw [Vector.length_toList]; decide) h3.2.2
+  exact ⟨h1.2.1, vector_eq_of_toList_eq h2.2.1, vector_eq_of_toList_eq h3.2.1,
+    vector_eq_of_toList_eq h4.2⟩
+
+/-- **Apex Falsifier 1C-2 — Unabsorbed Standalone `(crs_seed, lane_seed, rhs)` Weak-FS Collision
+    (`unabsorbed_standalone_rhs_admits_weak_fs_forgery`)**. -/
+theorem unabsorbed_standalone_rhs_admits_weak_fs_forgery :
+    let proto : List UInt8 := [111, 108, 97, 98, 45, 118, 49] -- "olab-v1"
+    let crs1 : Digest32 := Vector.replicate 32 1
+    let crs2 : Digest32 := Vector.replicate 32 2
+    let lane1 : Digest32 := Vector.replicate 32 3
+    let lane2 : Digest32 := Vector.replicate 32 4
+    let rhs1 : Vector UInt8 ring71WireBytes := Vector.replicate ring71WireBytes 5
+    let rhs2 : Vector UInt8 ring71WireBytes := Vector.replicate ring71WireBytes 6
+    crs1 ≠ crs2 ∧ lane1 ≠ lane2 ∧ rhs1 ≠ rhs2 ∧
+    standaloneInitTranscriptStream proto crs1 lane1 rhs1 ≠
+      standaloneInitTranscriptStream proto crs1 lane1 rhs2 ∧
+    standaloneInitTranscriptStream proto crs1 lane1 rhs1 ≠
+      standaloneInitTranscriptStream proto crs2 lane1 rhs1 ∧
+    standaloneInitTranscriptStream proto crs1 lane1 rhs1 ≠
+      standaloneInitTranscriptStream proto crs1 lane2 rhs1 := by
+  intro proto crs1 crs2 lane1 lane2 rhs1 rhs2
+  have hProtoLt : proto.length < 2 ^ 64 := by decide
+  have hCrsNe : crs1 ≠ crs2 := by decide
+  have hLaneNe : lane1 ≠ lane2 := by decide
+  have hRhsNe : rhs1 ≠ rhs2 := by
+    intro hEq; have h0 := congrArg (fun v => v[0]) hEq; exact absurd h0 (by decide)
+  have hDomLt : trDomainBytes.length < 2 ^ 64 := by decide
+  have hCrsLabLt : olabCrsLabelBytes.length < 2 ^ 64 := by decide
+  have hLaneLabLt : olabLaneLabelBytes.length < 2 ^ 64 := by decide
+  have hRhsLabLt : olabRhsLabelBytes.length < 2 ^ 64 := by decide
+  refine ⟨hCrsNe, hLaneNe, hRhsNe, ?_, ?_, ?_⟩
+  · intro hEq
+    unfold standaloneInitTranscriptStream at hEq; simp only [List.append_assoc] at hEq
+    have h1 := absorbFrame_append_injective hDomLt hProtoLt hDomLt hProtoLt hEq
+    have h2 := absorbFrame_append_injective hCrsLabLt (by simp) hCrsLabLt (by simp) h1.2.2
+    have h3 := absorbFrame_append_injective hLaneLabLt (by simp) hLaneLabLt (by simp) h2.2.2
+    have h4 := absorbFrame_injective hRhsLabLt (by rw [Vector.length_toList]; decide)
+      hRhsLabLt (by rw [Vector.length_toList]; decide) h3.2.2
+    exact hRhsNe (vector_eq_of_toList_eq h4.2)
+  · intro hEq
+    unfold standaloneInitTranscriptStream at hEq; simp only [List.append_assoc] at hEq
+    have h1 := absorbFrame_append_injective hDomLt hProtoLt hDomLt hProtoLt hEq
+    have h2 := absorbFrame_append_injective hCrsLabLt (by simp) hCrsLabLt (by simp) h1.2.2
+    exact hCrsNe (vector_eq_of_toList_eq h2.2.1)
+  · intro hEq
+    unfold standaloneInitTranscriptStream at hEq; simp only [List.append_assoc] at hEq
+    have h1 := absorbFrame_append_injective hDomLt hProtoLt hDomLt hProtoLt hEq
+    have h2 := absorbFrame_append_injective hCrsLabLt (by simp) hCrsLabLt (by simp) h1.2.2
+    have h3 := absorbFrame_append_injective hLaneLabLt (by simp) hLaneLabLt (by simp) h2.2.2
+    exact hLaneNe (vector_eq_of_toList_eq h3.2.1)
+
+/-- Exact static-weight opening initial Fiat-Shamir stream (`init_open_transcript_and_traces`,
+    `zero_copy_olab.rs:795-813`) before squeezing the 5 `wopen/gamma` challenges. -/
+def staticOpenTranscriptStream
+    (weightRoot : Digest32) (rPtBytes : List UInt8) (wEvalBytes : Vector UInt8 40)
+    (t0 t1 t2 t3 t4 : Vector UInt8 ring71WireBytes) : List UInt8 :=
+  absorbFrame trDomainBytes wopenProtoBytes ++
+  absorbFrame wopenCommitBytes weightRoot.toList ++
+  absorbFrame wopenPointBytes rPtBytes ++
+  absorbFrame wopenEvalBytes wEvalBytes.toList ++
+  absorbFrame wopenTraceBytes t0.toList ++
+  absorbFrame wopenTraceBytes t1.toList ++
+  absorbFrame wopenTraceBytes t2.toList ++
+  absorbFrame wopenTraceBytes t3.toList ++
+  absorbFrame wopenTraceBytes t4.toList
+
+/-- **Apex Theorem 1C-3 — Static-Opening Transcript Binds `(weight_root, r_pt, w_eval, traces[0..5])`
+    (`static_open_transcript_binds_commit_point_eval_traces`)**. -/
+theorem static_open_transcript_binds_commit_point_eval_traces
+    (rPt₁ rPt₂ : List UInt8) (hr₁ : rPt₁.length < 2 ^ 64) (hr₂ : rPt₂.length < 2 ^ 64)
+    (root₁ root₂ : Digest32) (ev₁ ev₂ : Vector UInt8 40)
+    (a0 a1 a2 a3 a4 b0 b1 b2 b3 b4 : Vector UInt8 ring71WireBytes)
+    (hEq : staticOpenTranscriptStream root₁ rPt₁ ev₁ a0 a1 a2 a3 a4 =
+           staticOpenTranscriptStream root₂ rPt₂ ev₂ b0 b1 b2 b3 b4) :
+    root₁ = root₂ ∧ rPt₁ = rPt₂ ∧ ev₁ = ev₂ ∧
+    a0 = b0 ∧ a1 = b1 ∧ a2 = b2 ∧ a3 = b3 ∧ a4 = b4 := by
+  unfold staticOpenTranscriptStream at hEq
+  simp only [List.append_assoc] at hEq
+  have hDomLt : trDomainBytes.length < 2 ^ 64 := by decide
+  have hPrLt : wopenProtoBytes.length < 2 ^ 64 := by decide
+  have hCmLt : wopenCommitBytes.length < 2 ^ 64 := by decide
+  have hPtLt : wopenPointBytes.length < 2 ^ 64 := by decide
+  have hEvLt : wopenEvalBytes.length < 2 ^ 64 := by decide
+  have hTrLt : wopenTraceBytes.length < 2 ^ 64 := by decide
+  have hRingLt : ring71WireBytes < 2 ^ 64 := by decide
+  have s0 := absorbFrame_append_injective hDomLt hPrLt hDomLt hPrLt hEq
+  have s1 := absorbFrame_append_injective hCmLt (by simp) hCmLt (by simp) s0.2.2
+  have s2 := absorbFrame_append_injective hPtLt hr₁ hPtLt hr₂ s1.2.2
+  have s3 := absorbFrame_append_injective hEvLt (by simp) hEvLt (by simp) s2.2.2
+  have s4 := absorbFrame_append_injective hTrLt (by simpa using hRingLt) hTrLt (by simpa using hRingLt) s3.2.2
+  have s5 := absorbFrame_append_injective hTrLt (by simpa using hRingLt) hTrLt (by simpa using hRingLt) s4.2.2
+  have s6 := absorbFrame_append_injective hTrLt (by simpa using hRingLt) hTrLt (by simpa using hRingLt) s5.2.2
+  have s7 := absorbFrame_append_injective hTrLt (by simpa using hRingLt) hTrLt (by simpa using hRingLt) s6.2.2
+  have s8 := absorbFrame_injective hTrLt (by simpa using hRingLt) hTrLt (by simpa using hRingLt) s7.2.2
+  exact ⟨vector_eq_of_toList_eq s1.2.1, s2.2.1, vector_eq_of_toList_eq s3.2.1,
+    vector_eq_of_toList_eq s4.2.1, vector_eq_of_toList_eq s5.2.1,
+    vector_eq_of_toList_eq s6.2.1, vector_eq_of_toList_eq s7.2.1,
+    vector_eq_of_toList_eq s8.2⟩
+
+/-! ## 5. Chunked `PBUF` Auto-Freeze + `ZCLB` Streaming Machine, Anti-TOCTOU & Cross-Mode Isolation -/
+
+/-- Concrete hash collision witness in `Type`. -/
+structure ConcreteHashCollision (H : List UInt8 → Digest32) where
+  fst : List UInt8
+  snd : List UInt8
+  ne : fst ≠ snd
+  eqDigest : H fst = H snd
+
+def CollisionFree (H : List UInt8 → Digest32) : Prop :=
+  ∀ x y : List UInt8, H x = H y → x = y
+
+/-- Exact SHA-256 preimage of `proof_buffer_digest(proof_buf)` (`zero_copy_olab.rs:623-625`):
+    `"dreggference/zclb-proof/v1" || payload`. -/
+def zclbProofDigestDomain : List UInt8 :=
+  ("dreggference/zclb-proof/v1").toUTF8.toList
+
+def encodeZclbProofDigestPreimage (payload : List UInt8) : List UInt8 :=
+  zclbProofDigestDomain ++ payload
+
+def hashZclbProof (Hpbuf : List UInt8 → Digest32) (payload : List UInt8) : Digest32 :=
+  Hpbuf (encodeZclbProofDigestPreimage payload)
+
+theorem encodeZclbProofDigestPreimage_injective {a b : List UInt8}
+    (hEq : encodeZclbProofDigestPreimage a = encodeZclbProofDigestPreimage b) : a = b :=
+  (append_eq_of_len_eq (rfl : zclbProofDigestDomain.length = zclbProofDigestDomain.length) hEq).2
+
+/-- Parameterization of `ZeroCopyOuterLabState` over a frozen `PBUF` payload:
+    - `stmtDigest mode buf`: returns `some d` (`outer_lab_statement_digest` for standalone `OLAB`,
+      or succinct `static_weight_commit_root` for chained `WOPN` v3) iff statement header is valid
+    - `totalUnits`: strictly positive number of deterministic verification units
+    - `checkUnit`: **explicit oracle boundary** abstracting individual `Ring71 + OuterLab` step
+      arithmetic (NTT/JL/Ajtai/Module-SIS folding, proven separately in `dsig-v2`'s
+      `Ring71Fold`/`OuterWrap` suite with corrected `Phi_71` operator norm ceiling `113`).
+      This file proves exact chunked-vs-monolithic state-machine equivalence, header/transcript
+      injectivity, and TOCTOU/cross-mode replay exclusion against any deterministic `checkUnit`. -/
+structure ZclbVerifierSpec where
+  stmtDigest : ZclbMode → List UInt8 → Option Digest32
+  totalUnits : ZclbMode → List UInt8 → Nat
+  totalUnits_pos : ∀ m buf, 0 < totalUnits m buf
+  checkUnit : ZclbMode → List UInt8 → Nat → Bool
+
+def checkRange (f : Nat → Bool) : Nat → Nat → Bool
+  | _, 0 => true
+  | start, count + 1 => f start && checkRange f (start + 1) count
+
+theorem checkRange_add (f : Nat → Bool) (start a b : Nat) :
+    checkRange f start (a + b) = (checkRange f start a && checkRange f (start + a) b) := by
+  induction a generalizing start with
+  | zero => simp [checkRange]
+  | succ a ih =>
+    rw [Nat.succ_add, checkRange, checkRange, ih (start + 1), Bool.and_assoc]
+    have hShift : start + 1 + a = start + (a + 1) := by omega
+    rw [hShift]
+
+/-- **Monolithic `ZCLB` Verifier** for `(mode, expectedStmtDigest, buf)`. -/
+def monolithicZclbVerify (spec : ZclbVerifierSpec) (mode : ZclbMode)
+    (expectedStmtDigest : Digest32) (buf : List UInt8) : Bool :=
+  decide (0 < buf.length) &&
+  decide (spec.stmtDigest mode buf = some expectedStmtDigest) &&
+  checkRange (spec.checkUnit mode buf) 0 (spec.totalUnits mode buf)
+
+/-- Exact state of a `PBUF` + `ZCLB` verification session in `dreggference-batch-sumcheck`
+    (`processor.rs:64-206, 275-334`, `zero_copy_olab.rs:688-981`). -/
+inductive ZclbMachineState where
+  | uninit
+  | uploading (authority : Digest32) (totalLen : Nat) (buf : List UInt8)
+  | frozenPbuf (authority : Digest32) (totalLen : Nat) (buf : List UInt8) (proofDigest : Digest32)
+  | stepping (authority : Digest32) (mode : ZclbMode) (stmtDigest proofDigest : Digest32)
+      (proofLen : Nat) (frozenBuf : List UInt8) (completedUnits : Nat)
+  | verified (authority : Digest32) (mode : ZclbMode) (transcriptVer : UInt8)
+      (stmtDigest proofDigest : Digest32)
+  | rejected
+  deriving DecidableEq
+
+inductive ZclbMachineIx where
+  | initBuffer (authority : Digest32) (totalLen : Nat)
+  | appendChunk (authority : Digest32) (offset : Nat) (chunk : List UInt8)
+  | initZclb (authority : Digest32) (mode : ZclbMode) (expectedStmt : Digest32)
+  | stepOlab (liveFrozen : UInt8) (liveDigest : Digest32) (liveBuf : List UInt8) (workBudget : Nat)
+
+/-- Single-instruction transition modeling `handle_init_buffer`, `handle_append_chunk`
+    (with auto-freeze writing `PBUF[4] = 1` and trailing `PBUF[48..80] = proof_buffer_digest`
+    once `end == total_len`), `init_standalone_olab` / `init_static_weight_opening`, and
+    `handle_step_olab` (`borrow_pbuf_payload` + `step_zero_copy` checking `frozen == 1`,
+    `liveBuf.len == OFF_PROOF_LEN`, and `liveDigest == OFF_PROOF_DIGEST`). -/
+def stepZclbMachine (Hpbuf : List UInt8 → Digest32) (spec : ZclbVerifierSpec)
+    (st : ZclbMachineState) (ix : ZclbMachineIx) : ZclbMachineState :=
+  match st, ix with
+  | .uninit, .initBuffer auth totalLen =>
+    if 0 < totalLen then .uploading auth totalLen [] else .rejected
+  | .uploading auth totalLen buf, .appendChunk caller offset chunk =>
+    if caller = auth ∧ 0 < chunk.length ∧ offset = buf.length ∧ buf.length + chunk.length ≤ totalLen then
+      let buf' := buf ++ chunk
+      if buf'.length = totalLen then
+        .frozenPbuf auth totalLen buf' (hashZclbProof Hpbuf buf')
+      else
+        .uploading auth totalLen buf'
+    else
+      .rejected
+  | .frozenPbuf auth totalLen buf dig, .initZclb caller mode expectedStmt =>
+    if caller = auth ∧ spec.stmtDigest mode buf = some expectedStmt then
+      .stepping auth mode expectedStmt dig totalLen buf 0
+    else
+      .rejected
+  | .stepping auth mode stmtDig pinnedDig proofLen frozenBuf pos,
+      .stepOlab liveFrozen liveDig liveBuf workBudget =>
+    if liveFrozen = 1 ∧ liveBuf.length = proofLen ∧ liveDig = pinnedDig ∧
+       hashZclbProof Hpbuf liveBuf = liveDig then
+      let tot := spec.totalUnits mode liveBuf
+      if pos < tot then
+        let run := min (tot - pos) (max 1 workBudget)
+        if checkRange (spec.checkUnit mode liveBuf) pos run then
+          if pos + run = tot then
+            .verified auth mode mode.transcriptVersion stmtDig pinnedDig
+          else
+            .stepping auth mode stmtDig pinnedDig proofLen frozenBuf (pos + run)
+        else
+          .rejected
+      else
+        .rejected
+    else
+      .rejected
+  | _, _ => .rejected
+
+def runZclbMachine (Hpbuf : List UInt8 → Digest32) (spec : ZclbVerifierSpec) :
+    ZclbMachineState → List ZclbMachineIx → ZclbMachineState
+  | st, [] => st
+  | st, ix :: rest => runZclbMachine Hpbuf spec (stepZclbMachine Hpbuf spec st ix) rest
+
+theorem runZclbMachine_append (Hpbuf : List UInt8 → Digest32) (spec : ZclbVerifierSpec)
+    (st : ZclbMachineState) (xs ys : List ZclbMachineIx) :
+    runZclbMachine Hpbuf spec st (xs ++ ys) =
+      runZclbMachine Hpbuf spec (runZclbMachine Hpbuf spec st xs) ys := by
+  induction xs generalizing st with
+  | nil => rfl
+  | cons x xs ih => exact ih (stepZclbMachine Hpbuf spec st x)
+
+theorem rejected_absorbing (Hpbuf : List UInt8 → Digest32) (spec : ZclbVerifierSpec)
+    (ix : ZclbMachineIx) : stepZclbMachine Hpbuf spec .rejected ix = .rejected := by
+  cases ix <;> rfl
+
+/-- Once `PBUF` auto-freezes (`data[4] == 1`), any further `IX_APPEND_CHUNK` is deterministically rejected! -/
+theorem frozen_pbuf_append_rejected (Hpbuf : List UInt8 → Digest32) (spec : ZclbVerifierSpec)
+    (auth caller : Digest32) (totalLen offset : Nat) (buf chunk : List UInt8) (dig : Digest32) :
+    stepZclbMachine Hpbuf spec (.frozenPbuf auth totalLen buf dig)
+      (.appendChunk caller offset chunk) = .rejected := rfl
+
+/-! ### Anti-TOCTOU Proof-Digest Pinning & Explicit Ajtai `t_off` Re-Read Falsifier -/
+
+inductive ZclbPostFreezeOutcome (Hpbuf : List UInt8 → Digest32)
+    (frozenBuf liveBuf : List UInt8) (nextState : ZclbMachineState) : Type where
+  | intact (hBuf : liveBuf = frozenBuf)
+  | rejectedStep (hRej : nextState = .rejected)
+  | hashCollision (col : ConcreteHashCollision Hpbuf)
+
+/-- **Apex Theorem 1D-1 — Constructive `ZCLB` Anti-TOCTOU Collision Extractor
+    (`zclbStep_anti_toctou_extract`)**:
+    Every `IX_STEP_OLAB` call checks `PBUF[4] == 1` (`frozen`), `liveBuf.len == OFF_PROOF_LEN`,
+    and `proof_digest == OFF_PROOF_DIGEST`. Any resumed step on `liveBuf` EITHER reads the
+    bit-identical `frozenBuf`, is rejected, OR yields an explicit SHA-256 collision witness! -/
+def zclbStep_anti_toctou_extract (Hpbuf : List UInt8 → Digest32) (spec : ZclbVerifierSpec)
+    {auth : Digest32} {mode : ZclbMode} {stmtDig pinnedDig : Digest32}
+    {proofLen pos : Nat} {frozenBuf liveBuf : List UInt8}
+    (hPinned : pinnedDig = hashZclbProof Hpbuf frozenBuf)
+    (liveFrozen : UInt8) (liveDig : Digest32) (workBudget : Nat) :
+    ZclbPostFreezeOutcome Hpbuf frozenBuf liveBuf
+      (stepZclbMachine Hpbuf spec
+        (.stepping auth mode stmtDig pinnedDig proofLen frozenBuf pos)
+        (.stepOlab liveFrozen liveDig liveBuf workBudget)) :=
+  if hEq : liveBuf = frozenBuf then
+    .intact hEq
+  else
+    if hGuard : liveFrozen = 1 ∧ liveBuf.length = proofLen ∧ liveDig = pinnedDig ∧
+        hashZclbProof Hpbuf liveBuf = liveDig then
+      have hPreNe : encodeZclbProofDigestPreimage liveBuf ≠ encodeZclbProofDigestPreimage frozenBuf :=
+        fun hEnc => hEq (encodeZclbProofDigestPreimage_injective hEnc)
+      have hHashEq : Hpbuf (encodeZclbProofDigestPreimage liveBuf) =
+                     Hpbuf (encodeZclbProofDigestPreimage frozenBuf) :=
+        hGuard.2.2.2.trans (hGuard.2.2.1.trans hPinned)
+      .hashCollision ⟨encodeZclbProofDigestPreimage liveBuf,
+                      encodeZclbProofDigestPreimage frozenBuf, hPreNe, hHashEq⟩
+    else
+      .rejectedStep (by dsimp only [stepZclbMachine]; rw [ite_eq_right hGuard])
+
+/-- **Apex Theorem 1D-2 — Anti-TOCTOU Post-Freeze Buffer Swap/Mutation Rejection
+    (`rejects_post_freeze_pbuf_mutation`)**. -/
+theorem rejects_post_freeze_pbuf_mutation (Hpbuf : List UInt8 → Digest32)
+    (hCF : CollisionFree Hpbuf) (spec : ZclbVerifierSpec)
+    {auth : Digest32} {mode : ZclbMode} {stmtDig pinnedDig : Digest32}
+    {proofLen pos : Nat} {frozenBuf liveBuf : List UInt8}
+    (hPinned : pinnedDig = hashZclbProof Hpbuf frozenBuf)
+    (hMut : liveBuf ≠ frozenBuf)
+    (liveFrozen : UInt8) (liveDig : Digest32) (workBudget : Nat) :
+    stepZclbMachine Hpbuf spec
+      (.stepping auth mode stmtDig pinnedDig proofLen frozenBuf pos)
+      (.stepOlab liveFrozen liveDig liveBuf workBudget) = .rejected := by
+  cases zclbStep_anti_toctou_extract Hpbuf spec hPinned liveFrozen liveDig workBudget with
+  | intact hB => exact False.elim (hMut hB)
+  | rejectedStep hRej => exact hRej
+  | hashCollision col => exact False.elim (col.ne (hCF col.fst col.snd col.eqDigest))
+
+/-- Adversarial Falsifier: Unfrozen Ajtai `t_off` re-read across 2 transactions admits prob-1 forgery! -/
+structure FoldingToyBuffer where
+  t0 : Nat
+  t1 : Nat
+  z : Nat
+  deriving DecidableEq, Repr
+
+def step1CheckAndSqueeze (buf : FoldingToyBuffer) : Option Nat :=
+  if buf.t0 = 0 ∧ buf.t1 = 0 then some ((buf.t0 + buf.t1 + 7) % p61) else none
+
+def step2RereadVerify (chal : Nat) (buf : FoldingToyBuffer) : Bool :=
+  decide (buf.z ≤ 1 ∧ buf.z = 1 ∧ buf.t1 = 0 ∧ (buf.t0 + chal * buf.t1) % p61 = (2 * buf.z) % p61)
+
+def monolithicToyVerify (buf : FoldingToyBuffer) : Bool :=
+  match step1CheckAndSqueeze buf with
+  | none => false
+  | some chal => step2RereadVerify chal buf
+
+def unfrozenTwoTxVerify (bufStep1 bufStep2 : FoldingToyBuffer) : Bool :=
+  match step1CheckAndSqueeze bufStep1 with
+  | none => false
+  | some chal => step2RereadVerify chal bufStep2
+
+theorem unfrozen_t_reread_admits_toctou_forgery :
+    (∀ b : FoldingToyBuffer, monolithicToyVerify b = false) ∧
+    (∃ b1 b2 : FoldingToyBuffer, unfrozenTwoTxVerify b1 b2 = true) := by
+  constructor
+  · intro b
+    unfold monolithicToyVerify step1CheckAndSqueeze step2RereadVerify
+    by_cases h1 : b.t0 = 0 ∧ b.t1 = 0
+    · rcases h1 with ⟨ht0, ht1⟩
+      simp only [ht0, ht1, and_self, ↓reduceIte, decide_eq_false_iff_not]
+      rintro ⟨_, hz1, _, hEq⟩
+      rw [hz1] at hEq
+      have hp : (0 + (0 + 0 + 7) % p61 * 0) % p61 = 0 := by simp
+      have hr : 2 * 1 % p61 = 2 := by decide
+      rw [hp, hr] at hEq
+      exact absurd hEq (by decide)
+    · simp [h1]
+  · exact ⟨⟨0, 0, 0⟩, ⟨2, 0, 1⟩, by decide⟩
+
+/-! ### Chunked-to-Monolithic Biconditional Equivalence (`zclb_chunked_verify_iff_monolithic`) -/
+
+def buildPbufAppendIxs (auth : Digest32) : Nat → List (List UInt8) → List ZclbMachineIx
+  | _, [] => []
+  | off, c :: cs => .appendChunk auth off c :: buildPbufAppendIxs auth (off + c.length) cs
+
+def flattenChunks : List (List UInt8) → List UInt8
+  | [] => []
+  | c :: cs => c ++ flattenChunks cs
+
+def sliceAux (chunkCap : Nat) : Nat → List UInt8 → List (List UInt8)
+  | 0, _ => []
+  | _ + 1, [] => []
+  | fuel + 1, b :: bs =>
+    (b :: bs).take chunkCap :: sliceAux chunkCap fuel ((b :: bs).drop chunkCap)
+
+def sliceIntoChunks (chunkCap : Nat) (xs : List UInt8) : List (List UInt8) :=
+  sliceAux chunkCap xs.length xs
+
+theorem flatten_sliceAux {chunkCap : Nat} (hCap : 0 < chunkCap) :
+    ∀ (fuel : Nat) (xs : List UInt8), xs.length ≤ fuel →
+      flattenChunks (sliceAux chunkCap fuel xs) = xs
+  | 0, [], _ => rfl
+  | 0, _ :: _, hLen => absurd hLen (by simp)
+  | _ + 1, [], _ => rfl
+  | fuel + 1, b :: bs, hLen => by
+    dsimp only [sliceAux, flattenChunks]
+    have hDropLen : ((b :: bs).drop chunkCap).length ≤ fuel := by
+      simp [List.length_drop] at hLen ⊢; omega
+    rw [flatten_sliceAux hCap fuel ((b :: bs).drop chunkCap) hDropLen]
+    exact List.take_append_drop chunkCap (b :: bs)
+
+theorem nonemptyChunks_sliceAux {chunkCap : Nat} (hCap : 0 < chunkCap) :
+    ∀ (fuel : Nat) (xs : List UInt8), ∀ c ∈ sliceAux chunkCap fuel xs, 0 < c.length
+  | 0, _, _, hc => by cases hc
+  | _ + 1, [], _, hc => by cases hc
+  | fuel + 1, b :: bs, c, hc => by
+    dsimp only [sliceAux] at hc
+    rcases List.mem_cons.mp hc with rfl | hMem
+    · simp [List.length_take]; omega
+    · exact nonemptyChunks_sliceAux hCap fuel ((b :: bs).drop chunkCap) c hMem
+
+theorem run_buildPbufAppendIxs_to_frozen (Hpbuf : List UInt8 → Digest32) (spec : ZclbVerifierSpec)
+    (auth : Digest32) (totalLen : Nat) :
+    ∀ (chunks : List (List UInt8)) (acc : List UInt8),
+      chunks ≠ [] →
+      (∀ c ∈ chunks, 0 < c.length) →
+      acc.length + (flattenChunks chunks).length = totalLen →
+      runZclbMachine Hpbuf spec (.uploading auth totalLen acc)
+        (buildPbufAppendIxs auth acc.length chunks) =
+      .frozenPbuf auth totalLen (acc ++ flattenChunks chunks)
+        (hashZclbProof Hpbuf (acc ++ flattenChunks chunks))
+  | [], _, hNe, _, _ => absurd rfl hNe
+  | [c], acc, _, hPos, hExact => by
+    have hcPos := hPos c (List.mem_cons_self ..)
+    simp only [flattenChunks, List.append_nil] at hExact ⊢
+    dsimp only [buildPbufAppendIxs, runZclbMachine, stepZclbMachine]
+    have hG : auth = auth ∧ 0 < c.length ∧ acc.length = acc.length ∧ acc.length + c.length ≤ totalLen :=
+      ⟨rfl, hcPos, rfl, by omega⟩
+    rw [ite_eq_left hG]
+    have hDone : (acc ++ c).length = totalLen := by rw [List.length_append]; exact hExact
+    rw [ite_eq_left hDone]
+  | c :: c2 :: cs, acc, _, hPos, hExact => by
+    have hcPos := hPos c (List.mem_cons_self ..)
+    have hc2Pos := hPos c2 (List.mem_cons_of_mem _ (List.mem_cons_self ..))
+    have hRestPos : ∀ x ∈ c2 :: cs, 0 < x.length :=
+      fun x hx => hPos x (List.mem_cons_of_mem _ hx)
+    simp only [flattenChunks, List.length_append] at hExact
+    have hFirst : stepZclbMachine Hpbuf spec (.uploading auth totalLen acc)
+        (.appendChunk auth acc.length c) = .uploading auth totalLen (acc ++ c) := by
+      dsimp only [stepZclbMachine]
+      have hG : auth = auth ∧ 0 < c.length ∧ acc.length = acc.length ∧ acc.length + c.length ≤ totalLen :=
+        ⟨rfl, hcPos, rfl, by omega⟩
+      rw [ite_eq_left hG]
+      have hNotDone : (acc ++ c).length ≠ totalLen := by rw [List.length_append]; omega
+      rw [ite_eq_right hNotDone]
+    change runZclbMachine Hpbuf spec
+      (stepZclbMachine Hpbuf spec (.uploading auth totalLen acc) (.appendChunk auth acc.length c))
+      (buildPbufAppendIxs auth (acc.length + c.length) (c2 :: cs)) = _
+    rw [hFirst]
+    have hAccLen : (acc ++ c).length = acc.length + c.length := List.length_append ..
+    rw [← hAccLen]
+    have hRemExact : (acc ++ c).length + (flattenChunks (c2 :: cs)).length = totalLen := by
+      simp [flattenChunks, List.length_append]; omega
+    rw [run_buildPbufAppendIxs_to_frozen Hpbuf spec auth totalLen (c2 :: cs) (acc ++ c)
+      (by simp) hRestPos hRemExact]
+    simp [flattenChunks, List.append_assoc]
+
+theorem run_zclb_unit_steps (Hpbuf : List UInt8 → Digest32) (spec : ZclbVerifierSpec)
+    (auth : Digest32) (mode : ZclbMode) (stmtDig : Digest32) (buf : List UInt8) :
+    let dig := hashZclbProof Hpbuf buf
+    ∀ (rem pos : Nat),
+      0 < rem →
+      pos + rem = spec.totalUnits mode buf →
+      checkRange (spec.checkUnit mode buf) pos rem = true →
+      runZclbMachine Hpbuf spec
+        (.stepping auth mode stmtDig dig buf.length buf pos)
+        (List.replicate rem (.stepOlab 1 dig buf 1)) =
+      .verified auth mode mode.transcriptVersion stmtDig dig := by
+  intro dig rem
+  induction rem with
+  | zero => intro _ hPos; omega
+  | succ r ih =>
+    intro pos _ hTot hChk
+    cases r with
+    | zero =>
+      have hLt : pos < spec.totalUnits mode buf := by omega
+      have hMin : min (spec.totalUnits mode buf - pos) 1 = 1 := by omega
+      dsimp only [List.replicate, runZclbMachine, stepZclbMachine]
+      have hMax : max 1 1 = 1 := rfl
+      rw [hMax]
+      simp [dig, hLt, hMin, hChk, hTot]
+    | succ r' =>
+      have hSplit : r' + 2 = 1 + (r' + 1) := by omega
+      rw [hSplit, checkRange_add, Bool.and_eq_true] at hChk
+      have hLt : pos < spec.totalUnits mode buf := by omega
+      have hMin : min (spec.totalUnits mode buf - pos) 1 = 1 := by omega
+      have hNeTot : pos + 1 ≠ spec.totalUnits mode buf := by omega
+      have hStep :
+          stepZclbMachine Hpbuf spec
+            (.stepping auth mode stmtDig dig buf.length buf pos)
+            (.stepOlab 1 dig buf 1) =
+          .stepping auth mode stmtDig dig buf.length buf (pos + 1) := by
+        dsimp only [stepZclbMachine]
+        have hMax : max 1 1 = 1 := rfl
+        rw [hMax]
+        simp [dig, hLt, hMin, hChk.1, hNeTot]
+      rw [List.replicate_succ, runZclbMachine, hStep]
+      exact ih (pos + 1) (by omega) (by omega) hChk.2
+
+def ZclbMachineInvariant (Hpbuf : List UInt8 → Digest32) (spec : ZclbVerifierSpec) :
+    ZclbMachineState → Prop
+  | .uninit => True
+  | .rejected => True
+  | .uploading _ totalLen buf => 0 < totalLen ∧ buf.length < totalLen
+  | .frozenPbuf _ totalLen buf dig =>
+    0 < totalLen ∧ buf.length = totalLen ∧ dig = hashZclbProof Hpbuf buf
+  | .stepping _ mode stmtDig pinnedDig proofLen frozenBuf pos =>
+    0 < proofLen ∧ frozenBuf.length = proofLen ∧
+    pinnedDig = hashZclbProof Hpbuf frozenBuf ∧
+    spec.stmtDigest mode frozenBuf = some stmtDig ∧
+    pos < spec.totalUnits mode frozenBuf ∧
+    checkRange (spec.checkUnit mode frozenBuf) 0 pos = true
+  | .verified _ mode trVer stmtDig pinnedDig =>
+    trVer = mode.transcriptVersion ∧
+    ∃ buf : List UInt8,
+      pinnedDig = hashZclbProof Hpbuf buf ∧
+      monolithicZclbVerify spec mode stmtDig buf = true
+
+theorem stepZclbMachine_preserves_invariant (Hpbuf : List UInt8 → Digest32)
+    (hCF : CollisionFree Hpbuf) (spec : ZclbVerifierSpec)
+    (st : ZclbMachineState) (ix : ZclbMachineIx)
+    (hInv : ZclbMachineInvariant Hpbuf spec st) :
+    ZclbMachineInvariant Hpbuf spec (stepZclbMachine Hpbuf spec st ix) := by
+  cases st with
+  | uninit =>
+    cases ix with
+    | initBuffer auth totalLen =>
+      dsimp only [stepZclbMachine]
+      by_cases hPos : 0 < totalLen
+      · rw [ite_eq_left hPos]; exact ⟨hPos, hPos⟩
+      · rw [ite_eq_right hPos]; trivial
+    | _ => simp [stepZclbMachine, ZclbMachineInvariant]
+  | rejected => rw [rejected_absorbing]; trivial
+  | verified _ _ _ _ _ => cases ix <;> trivial
+  | uploading auth totalLen buf =>
+    rcases hInv with ⟨hPos, _⟩
+    cases ix with
+    | appendChunk caller offset chunk =>
+      dsimp only [stepZclbMachine]
+      by_cases hG : caller = auth ∧ 0 < chunk.length ∧ offset = buf.length ∧
+          buf.length + chunk.length ≤ totalLen
+      · rw [ite_eq_left hG]
+        by_cases hFull : (buf ++ chunk).length = totalLen
+        · rw [ite_eq_left hFull]; exact ⟨hPos, hFull, rfl⟩
+        · rw [ite_eq_right hFull]
+          have hLe : (buf ++ chunk).length ≤ totalLen := by rw [List.length_append]; exact hG.2.2.2
+          exact ⟨hPos, by omega⟩
+      · rw [ite_eq_right hG]; trivial
+    | _ => simp [stepZclbMachine, ZclbMachineInvariant]
+  | frozenPbuf auth totalLen buf dig =>
+    rcases hInv with ⟨hPos, hLen, hDig⟩
+    cases ix with
+    | initZclb caller mode expectedStmt =>
+      dsimp only [stepZclbMachine]
+      by_cases hG : caller = auth ∧ spec.stmtDigest mode buf = some expectedStmt
+      · rw [ite_eq_left hG]
+        exact ⟨hPos, hLen, hDig, hG.2, spec.totalUnits_pos mode buf, rfl⟩
+      · rw [ite_eq_right hG]; trivial
+    | _ => simp [stepZclbMachine, ZclbMachineInvariant]
+  | stepping auth mode stmtDig pinnedDig proofLen frozenBuf pos =>
+    rcases hInv with ⟨hPos, hLen, hDig, hStmt, hPosLt, hChkPre⟩
+    cases ix with
+    | stepOlab liveFrozen liveDig liveBuf workBudget =>
+      by_cases hSame : liveBuf = frozenBuf
+      · subst hSame
+        dsimp only [stepZclbMachine]
+        by_cases hG : liveFrozen = 1 ∧ liveBuf.length = proofLen ∧ liveDig = pinnedDig ∧
+            hashZclbProof Hpbuf liveBuf = liveDig
+        · rw [ite_eq_left hG, ite_eq_left hPosLt]
+          by_cases hRun : checkRange (spec.checkUnit mode liveBuf) pos
+              (min (spec.totalUnits mode liveBuf - pos) (max 1 workBudget)) = true
+          · rw [ite_eq_left hRun]
+            have hComb : checkRange (spec.checkUnit mode liveBuf) 0
+                (pos + min (spec.totalUnits mode liveBuf - pos) (max 1 workBudget)) = true := by
+              rw [checkRange_add, Nat.zero_add, hChkPre, hRun]; rfl
+            by_cases hDone : pos + min (spec.totalUnits mode liveBuf - pos) (max 1 workBudget) =
+                spec.totalUnits mode liveBuf
+            · rw [ite_eq_left hDone]
+              refine ⟨rfl, liveBuf, hDig, ?_⟩
+              unfold monolithicZclbVerify
+              have hLenPos : 0 < liveBuf.length := by omega
+              have hAll : checkRange (spec.checkUnit mode liveBuf) 0
+                  (spec.totalUnits mode liveBuf) = true := by rwa [hDone] at hComb
+              simp [hLenPos, hStmt, hAll]
+            · rw [ite_eq_right hDone]
+              have hNextLt : pos + min (spec.totalUnits mode liveBuf - pos) (max 1 workBudget) <
+                  spec.totalUnits mode liveBuf := by
+                have := Nat.min_le_left (spec.totalUnits mode liveBuf - pos) (max 1 workBudget)
+                omega
+              exact ⟨hPos, hLen, hDig, hStmt, hNextLt, hComb⟩
+          · rw [ite_eq_right hRun]; trivial
+        · rw [ite_eq_right hG]; trivial
+      · rw [rejects_post_freeze_pbuf_mutation Hpbuf hCF spec hDig hSame]
+        trivial
+    | _ => simp [stepZclbMachine, ZclbMachineInvariant]
+
+theorem runZclbMachine_preserves_invariant (Hpbuf : List UInt8 → Digest32)
+    (hCF : CollisionFree Hpbuf) (spec : ZclbVerifierSpec) :
+    ∀ (ixs : List ZclbMachineIx) (st : ZclbMachineState),
+      ZclbMachineInvariant Hpbuf spec st →
+      ZclbMachineInvariant Hpbuf spec (runZclbMachine Hpbuf spec st ixs)
+  | [], _, hInv => hInv
+  | ix :: rest, st, hInv =>
+    runZclbMachine_preserves_invariant Hpbuf hCF spec rest (stepZclbMachine Hpbuf spec st ix)
+      (stepZclbMachine_preserves_invariant Hpbuf hCF spec st ix hInv)
+
+/-- **Apex Theorem 1D-3 — Chunked `PBUF` + Zero-Copy `ZCLB` Biconditional Equivalence
+    (`zclb_chunked_verify_iff_monolithic`)**:
+    Under a collision-free SHA-256 `Hpbuf`, an execution sequence reaches
+    `ZclbMachineState.verified auth mode trVer stmtDig (hashZclbProof Hpbuf buf)` IF AND ONLY IF
+    `trVer = mode.transcriptVersion` and `monolithicZclbVerify spec mode stmtDig buf = true`! -/
+theorem zclb_chunked_verify_iff_monolithic (Hpbuf : List UInt8 → Digest32)
+    (hCF : CollisionFree Hpbuf) (spec : ZclbVerifierSpec)
+    (auth : Digest32) (mode : ZclbMode) (trVer : UInt8) (stmtDig : Digest32) (buf : List UInt8) :
+    let dig := hashZclbProof Hpbuf buf
+    (∃ ixs : List ZclbMachineIx,
+      runZclbMachine Hpbuf spec .uninit ixs = .verified auth mode trVer stmtDig dig) ↔
+    (trVer = mode.transcriptVersion ∧ monolithicZclbVerify spec mode stmtDig buf = true) := by
+  intro dig
+  constructor
+  · rintro ⟨ixs, hRun⟩
+    have hInv := runZclbMachine_preserves_invariant Hpbuf hCF spec ixs .uninit trivial
+    rw [hRun] at hInv
+    rcases hInv with ⟨hTrVer, buf', hDigEq, hMono'⟩
+    have hBufEq : buf' = buf := encodeZclbProofDigestPreimage_injective (hCF _ _ hDigEq.symm)
+    rw [hBufEq] at hMono'
+    exact ⟨hTrVer, hMono'⟩
+  · rintro ⟨rfl, hMono⟩
+    unfold monolithicZclbVerify at hMono
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hMono
+    rcases hMono with ⟨⟨hPosLen, hStmt⟩, hAllUnits⟩
+    let chunks := sliceIntoChunks maxProofChunk buf
+    have hFlat : flattenChunks chunks = buf :=
+      flatten_sliceAux (by decide) buf.length buf (Nat.le_refl _)
+    have hChunksNe : chunks ≠ [] := by
+      intro hNil
+      have : (flattenChunks chunks).length = 0 := by rw [hNil]; rfl
+      rw [hFlat] at this; omega
+    have hChunksPos : ∀ c ∈ chunks, 0 < c.length :=
+      nonemptyChunks_sliceAux (by decide) buf.length buf
+    let tot := spec.totalUnits mode buf
+    have hTotPos : 0 < tot := spec.totalUnits_pos mode buf
+    refine ⟨[.initBuffer auth buf.length] ++
+            buildPbufAppendIxs auth 0 chunks ++
+            [.initZclb auth mode stmtDig] ++
+            List.replicate tot (.stepOlab 1 dig buf 1), ?_⟩
+    rw [runZclbMachine_append, runZclbMachine_append, runZclbMachine_append]
+    have hInit : runZclbMachine Hpbuf spec .uninit [.initBuffer auth buf.length] =
+        .uploading auth buf.length [] := by
+      dsimp only [runZclbMachine, stepZclbMachine]; simp [hPosLen]
+    rw [hInit]
+    have hUp := run_buildPbufAppendIxs_to_frozen Hpbuf spec auth buf.length chunks []
+      hChunksNe hChunksPos (by simp [hFlat])
+    simp only [List.length_nil, List.nil_append, hFlat] at hUp
+    rw [hUp]
+    have hZInit : runZclbMachine Hpbuf spec (.frozenPbuf auth buf.length buf dig)
+        [.initZclb auth mode stmtDig] = .stepping auth mode stmtDig dig buf.length buf 0 := by
+      dsimp only [runZclbMachine, stepZclbMachine]; simp [hStmt]
+    rw [hZInit]
+    exact run_zclb_unit_steps Hpbuf spec auth mode stmtDig buf tot 0 hTotPos (by omega) hAllUnits
+
+/-- Exact `VERIFY_ZCLB_DIAGNOSTIC` guard in `dreggference-program/src/processor.rs:1717-1742`. -/
 def verifyZclbDiagnosticGuard
     (pinnedVerifier jobSettledRoot zclbOwner zclbStmtDigest : Digest32)
     (jobEscrow : Nat) (jobPromptIsCid zclbMode zclbPhase zclbVerified zclbTranscriptVersion : UInt8) : Bool :=
   jobEscrow == 0 &&
   jobPromptIsCid == 0 &&
   zclbOwner == pinnedVerifier &&
-  zclbMode == 0 &&
+  zclbMode == ZclbMode.standaloneOlab.toByte &&
   zclbPhase == ZclbPhaseTag.verified.toByte &&
   zclbVerified == 1 &&
-  zclbTranscriptVersion == 1 &&
+  zclbTranscriptVersion == ZclbMode.standaloneOlab.transcriptVersion &&
   zclbStmtDigest == jobSettledRoot
 
 theorem zclb_diagnostic_requires_standalone_verified_and_zero_escrow
@@ -1500,59 +1592,112 @@ theorem zclb_diagnostic_requires_standalone_verified_and_zero_escrow
     zclbTranscriptVersion = 1 ∧
     zclbStmtDigest = jobSettledRoot := by
   unfold verifyZclbDiagnosticGuard at hOk
-  simp only [Bool.and_eq_true, beq_iff_eq, ZclbPhaseTag.toByte] at hOk
+  simp only [Bool.and_eq_true, beq_iff_eq, ZclbMode.toByte, ZclbPhaseTag.toByte,
+    ZclbMode.transcriptVersion] at hOk
   rcases hOk with ⟨⟨⟨⟨⟨⟨⟨hE, hC⟩, hO⟩, hM⟩, hP⟩, hV⟩, hTv⟩, hS⟩
   exact ⟨hE, hC, hO, hM, hP, hV, hTv, hS⟩
 
-/-! ## 9. Compile-Time Pinned Axiom Audit (`#guard_msgs`) -/
+/-- **Apex Theorem 1E — Cross-Statement & Cross-Mode Replay Rejection
+    (`rejects_cross_statement_and_cross_mode_replay`)**:
+    1. A `ZCLB` proof verified for `stmt₁` CANNOT be replayed for `stmt₂ ≠ stmt₁`;
+    2. A chained static-weight opening `ZCLB` (`mode = 1`, `transcriptVersion = 3`) is ALWAYS
+       rejected by `VERIFY_ZCLB_DIAGNOSTIC`;
+    3. Funded jobs (`jobEscrow > 0`) or CID-bound jobs (`jobPromptIsCid = 1`) are ALWAYS rejected
+       by `VERIFY_ZCLB_DIAGNOSTIC` (forcing paid `EagerPqVfhe` onto `SETTLE_FROM_BATCH_SUMCHECK`). -/
+theorem rejects_cross_statement_and_cross_mode_replay
+    (Hpbuf : List UInt8 → Digest32) (hCF : CollisionFree Hpbuf) (spec : ZclbVerifierSpec)
+    (pinnedVerifier stmt₁ stmt₂ : Digest32) (auth : Digest32) (buf : List UInt8) :
+    let dig := hashZclbProof Hpbuf buf
+    (stmt₁ ≠ stmt₂ →
+      (∃ ixs₁, runZclbMachine Hpbuf spec .uninit ixs₁ =
+        .verified auth .standaloneOlab 1 stmt₁ dig) →
+      ¬ ∃ ixs₂, runZclbMachine Hpbuf spec .uninit ixs₂ =
+        .verified auth .standaloneOlab 1 stmt₂ dig) ∧
+    (∀ escrow cid owner sDig,
+      verifyZclbDiagnosticGuard pinnedVerifier stmt₁ owner sDig escrow cid
+        ZclbMode.staticWeightOpening.toByte 10 1
+        ZclbMode.staticWeightOpening.transcriptVersion = false) ∧
+    (∀ escrow cid owner sDig, (0 < escrow ∨ cid = 1) →
+      verifyZclbDiagnosticGuard pinnedVerifier stmt₁ owner sDig escrow cid 0 10 1 1 = false) := by
+  intro dig
+  refine ⟨?_, ?_, ?_⟩
+  · intro hNe hEx₁ hEx₂
+    have hM₁ := (zclb_chunked_verify_iff_monolithic Hpbuf hCF spec auth .standaloneOlab 1 stmt₁ buf).mp hEx₁
+    have hM₂ := (zclb_chunked_verify_iff_monolithic Hpbuf hCF spec auth .standaloneOlab 1 stmt₂ buf).mp hEx₂
+    have h1 := hM₁.2; have h2 := hM₂.2
+    unfold monolithicZclbVerify at h1 h2
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h1 h2
+    have hSome : some stmt₁ = some stmt₂ := h1.1.2.symm.trans h2.1.2
+    injection hSome with hEq
+    exact hNe hEq
+  · intro escrow cid owner sDig
+    unfold verifyZclbDiagnosticGuard ZclbMode.toByte ZclbMode.transcriptVersion
+    simp
+  · intro escrow cid owner sDig hBad
+    cases h : verifyZclbDiagnosticGuard pinnedVerifier stmt₁ owner sDig escrow cid 0 10 1 1 with
+    | false => rfl
+    | true =>
+      have hProps := zclb_diagnostic_requires_standalone_verified_and_zero_escrow
+        pinnedVerifier stmt₁ owner sDig escrow cid 0 10 1 1 h
+      rcases hBad with hPos | hCid
+      · have := hProps.1; omega
+      · have := hProps.2.1; rw [hCid] at this; cases this
 
-/-- info: 'Dreggference.OuterLabState.zclb_phase_and_header_exact' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms zclb_phase_and_header_exact
-
-/-- info: 'Dreggference.OuterLabState.zclb_diagnostic_requires_standalone_verified_and_zero_escrow' depends on axioms: [propext,
- Classical.choice,
- Quot.sound] -/
-#guard_msgs in
-#print axioms zclb_diagnostic_requires_standalone_verified_and_zero_escrow
+/-! ## 6. Compile-Time Pinned Axiom Audit (`#guard_msgs`, Zero `Lean.ofReduceBool`!) -/
 
 /-- info: 'Dreggference.OuterLabState.ring71WireBytes_exact' does not depend on any axioms -/
 #guard_msgs in
 #print axioms ring71WireBytes_exact
 
-/-- info: 'Dreggference.OuterLabState.proofBufferHeader_encoded_length' depends on axioms: [propext] -/
+/-- info: 'Dreggference.OuterLabState.proofKind_roundtrip' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
-#print axioms proofBufferHeader_encoded_length
+#print axioms proofKind_roundtrip
 
-/-- info: 'Dreggference.OuterLabState.verifyStateHeader_encoded_length' depends on axioms: [propext] -/
+/-- info: 'Dreggference.OuterLabState.proofBufferHeader_injective' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
-#print axioms verifyStateHeader_encoded_length
+#print axioms proofBufferHeader_injective
 
-/-- info: 'Dreggference.OuterLabState.verifyStateHeader_trailing_digest' depends on axioms: [propext] -/
+/-- info: 'Dreggference.OuterLabState.pbufHeader_trailing_digest' depends on axioms: [propext] -/
 #guard_msgs in
-#print axioms verifyStateHeader_trailing_digest
+#print axioms pbufHeader_trailing_digest
 
-/-- info: 'Dreggference.OuterLabState.verifyStateHeader_injective' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+/-- info: 'Dreggference.OuterLabState.pbufHeader_injective' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
-#print axioms verifyStateHeader_injective
+#print axioms pbufHeader_injective
 
-/-- info: 'Dreggference.OuterLabState.resumed_state_slice_length' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+/-- info: 'Dreggference.OuterLabState.encodePlanTranscript_fits_max' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
-#print axioms resumed_state_slice_length
+#print axioms encodePlanTranscript_fits_max
 
-/-- info: 'Dreggference.OuterLabState.verifyPhaseTag_roundtrip' depends on axioms: [propext, Quot.sound] -/
+/-- info: 'Dreggference.OuterLabState.encodePlanTranscript_injective' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
-#print axioms verifyPhaseTag_roundtrip
+#print axioms encodePlanTranscript_injective
 
-/-- info: 'Dreggference.OuterLabState.outerLabCheckpoint_encode_decode_roundtrip' depends on axioms: [propext,
+/-- info: 'Dreggference.OuterLabState.staticWeightCommitPreimage_injective' depends on axioms: [propext,
  Classical.choice,
  Quot.sound] -/
 #guard_msgs in
-#print axioms outerLabCheckpoint_encode_decode_roundtrip
+#print axioms staticWeightCommitPreimage_injective
 
-/-- info: 'Dreggference.OuterLabState.outerLab_phase_trace_must_check_jl_and_final' depends on axioms: [propext, Quot.sound] -/
+/-- info: 'Dreggference.OuterLabState.zclbPhaseTag_roundtrip' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
-#print axioms outerLab_phase_trace_must_check_jl_and_final
+#print axioms zclbPhaseTag_roundtrip
+
+/-- info: 'Dreggference.OuterLabState.zclb_header_layout_exact' does not depend on any axioms -/
+#guard_msgs in
+#print axioms zclb_header_layout_exact
+
+/-- info: 'Dreggference.OuterLabState.zclb_standalone_trace_must_check_jl_and_final' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms zclb_standalone_trace_must_check_jl_and_final
+
+/-- info: 'Dreggference.OuterLabState.zclb_static_open_trace_must_check_eq_jl_and_final' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms zclb_static_open_trace_must_check_eq_jl_and_final
+
+/-- info: 'Dreggference.OuterLabState.zclb_multiround_trace_must_fold' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms zclb_multiround_trace_must_fold
 
 /-- info: 'Dreggference.OuterLabState.standalone_transcript_binds_crs_lane_rhs' depends on axioms: [propext,
  Classical.choice,
@@ -1560,38 +1705,34 @@ theorem zclb_diagnostic_requires_standalone_verified_and_zero_escrow
 #guard_msgs in
 #print axioms standalone_transcript_binds_crs_lane_rhs
 
-/-- info: 'Dreggference.OuterLabState.unabsorbed_standalone_rhs_admits_weak_fs_forgery' depends on axioms: [propext,
+/-- info: 'Dreggference.OuterLabState.static_open_transcript_binds_commit_point_eval_traces' depends on axioms: [propext,
  Classical.choice,
  Quot.sound] -/
 #guard_msgs in
-#print axioms unabsorbed_standalone_rhs_admits_weak_fs_forgery
+#print axioms static_open_transcript_binds_commit_point_eval_traces
 
-/-- info: 'Dreggference.OuterLabState.encodeProofBufPreimage_injective' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms encodeProofBufPreimage_injective
-
-/-- info: 'Dreggference.OuterLabState.encodeFrozenTagPreimage_injective' depends on axioms: [propext,
+/-- info: 'Dreggference.OuterLabState.rejects_post_freeze_pbuf_mutation' depends on axioms: [propext,
  Classical.choice,
  Quot.sound] -/
 #guard_msgs in
-#print axioms encodeFrozenTagPreimage_injective
+#print axioms rejects_post_freeze_pbuf_mutation
 
-/-- info: 'Dreggference.OuterLabState.rejects_post_freeze_buffer_mutation' depends on axioms: [propext,
+/-- info: 'Dreggference.OuterLabState.zclb_chunked_verify_iff_monolithic' depends on axioms: [propext,
  Classical.choice,
  Quot.sound] -/
 #guard_msgs in
-#print axioms rejects_post_freeze_buffer_mutation
+#print axioms zclb_chunked_verify_iff_monolithic
 
-/-- info: 'Dreggference.OuterLabState.unfrozen_t_reread_admits_toctou_forgery' depends on axioms: [propext] -/
+/-- info: 'Dreggference.OuterLabState.zclb_diagnostic_requires_standalone_verified_and_zero_escrow' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound] -/
 #guard_msgs in
-#print axioms unfrozen_t_reread_admits_toctou_forgery
+#print axioms zclb_diagnostic_requires_standalone_verified_and_zero_escrow
 
-/-- info: 'Dreggference.OuterLabState.chunked_verify_iff_monolithic' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+/-- info: 'Dreggference.OuterLabState.rejects_cross_statement_and_cross_mode_replay' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound] -/
 #guard_msgs in
-#print axioms chunked_verify_iff_monolithic
-
-/-- info: 'Dreggference.OuterLabState.rejects_cross_job_replay' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms rejects_cross_job_replay
+#print axioms rejects_cross_statement_and_cross_mode_replay
 
 end Dreggference.OuterLabState

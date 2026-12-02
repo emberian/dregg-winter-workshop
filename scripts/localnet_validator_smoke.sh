@@ -348,7 +348,7 @@ if [[ "${RUN_NODE_E2E}" -eq 1 ]]; then
     for idx in 0 1 2; do
         "${NODE_BIN}" prepare-custodian-probes "${MATRIX_WEIGHTS}" "${MATRIX_ROWS}" 128 "${WORK_DIR}/custodian-${idx}.cpv1"
     done
-    "${NODE_BIN}" prepare-matrix-hint "${MATRIX_WEIGHTS}" 128 "${WORK_DIR}/owner.tch1" --lwe-dim 256
+    "${NODE_BIN}" prepare-matrix-hint "${MATRIX_WEIGHTS}" 128 "${WORK_DIR}/owner.tch1"
 
     echo "[smoke] Starting 3 zero-weight custodian + 1 worker daemons over HTTP/TCP peer mesh (${PEER_URLS})..."
     for idx in 0 1 2; do

@@ -1006,7 +1006,24 @@ theorem omitting_dual_nonnegativity_allows_mev_underfill :
       dsimp only [canonicalDualWitness] at hFill
       omega
 
-/-! ## 6B. Bonded `$DREGG` Custodian Verification (`dreggference-darkfba` Opcode 5) -/
+/-! ## 6B. Hardened Bonded `$DREGG` Dark FBA (`142 B` `FBA1`, Pinned `bondProgram`, Opcode Separation & Non-Closability) -/
+
+def zeroDigest32 : Digest32 := Vector.replicate 32 0
+
+/-- Exact `142 B` bonded `FBA1` account length (`77 B` canonical state + `require_bonded: u8` +
+    `bond_program: [u8; 32]` + `source_record: [u8; 32]`, `dreggference-darkfba/src/lib.rs`). -/
+def fbaBondedStateSize : Nat := 77 + 1 + 32 + 32
+
+theorem fbaBondedStateSize_exact : fbaBondedStateSize = 142 := by decide
+
+/-- On-chain `FBA1` account header distinguishing unbonded (`77 B`, `requireBonded = 0`)
+    from `$DREGG`-bonded (`142 B`, `requireBonded = 1`, pinned `bondProgram` & `sourceRecord`). -/
+structure FbaBatchHeader where
+  stateLen : Nat
+  requireBonded : UInt8
+  bondProgram : Digest32
+  sourceRecord : Digest32
+  deriving DecidableEq
 
 /-- Minimal view of `OperatorBond` (`180 B`) + `OperatorRegistry` (`3,085 B`) checked in
     `dreggference-darkfba::verify_active_bonded_operator` (`opcode 5`, zero-alloc SBF). -/
@@ -1024,8 +1041,12 @@ structure BondedOperatorWitness where
   activeRegistry : List Digest32
   deriving DecidableEq
 
-/-- Exact zero-alloc active-operator check matching `dreggference-darkfba/src/lib.rs` opcode 5. -/
-def verifyActiveBondedOperator (w : BondedOperatorWitness) : Bool :=
+/-- Exact zero-alloc active-operator check matching hardened `dreggference-darkfba/src/lib.rs`:
+    strictly pins `w.bondProgram == expectedBondProgram` (read from `FBA1[78..110]`, nonzero) so
+    no attacker can pass a fake executable `bond_program` owning forged `DRGOPBD3`/`DRGREG02` PDAs! -/
+def verifyActiveBondedOperator (expectedBondProgram : Digest32) (w : BondedOperatorWitness) : Bool :=
+  expectedBondProgram != zeroDigest32 &&
+  w.bondProgram == expectedBondProgram &&
   w.operatorIsSigner &&
   w.bondProgramExecutable &&
   w.bondAccountOwner == w.bondProgram &&
@@ -1037,23 +1058,82 @@ def verifyActiveBondedOperator (w : BondedOperatorWitness) : Bool :=
   w.activeRegistry.length ≤ 64 &&
   w.activeRegistry.contains w.operator
 
-/-- **Apex Theorem 3H — Bonded Dark FBA Opcode 5 Soundness & Farkas Optimality
-    (`opcode5_bonded_settle_requires_active_operator_and_farkas`)**:
-    Any `opcode 5` single-packet settlement accepted by `dreggference-darkfba` simultaneously:
-    1. Proves `w.operator` is a signing, active (`bondActive = 1`) `$DREGG`-bonded operator
-       present in `bondProgram`'s authenticated `OperatorRegistry` PDA (`≤ 64` active slots);
-    2. Certifies global Farkas LP surplus optimality (`ValidFarkasClearing`) over the frozen book
-       via `shipped_darkfba_farkas_optimal`! -/
-theorem opcode5_bonded_settle_requires_active_operator_and_farkas
-    (w : BondedOperatorWitness) (book : List FbaOrder) (fills : List UInt16) (price dual : Nat)
-    (hOp : verifyActiveBondedOperator w = true)
+/-- Exact settlement opcode dispatch guard in `dreggference-darkfba`:
+    - Opcodes `1` and `2` strictly require unbonded `77 B` accounts (`requireBonded = 0`);
+    - Opcode `5` strictly requires bonded `142 B` accounts (`requireBonded = 1`) AND
+      `verifyActiveBondedOperator fba.bondProgram w = true`. -/
+def darkFbaSettleOpcodeGuard (opcode : UInt8) (fba : FbaBatchHeader)
+    (w : BondedOperatorWitness) : Bool :=
+  if opcode == 1 || opcode == 2 then
+    fba.stateLen == 77 && fba.requireBonded == 0
+  else if opcode == 5 then
+    fba.stateLen == fbaBondedStateSize && fba.requireBonded == 1 &&
+    verifyActiveBondedOperator fba.bondProgram w
+  else false
+
+/-- Exact `verify_bonded_batch_closable` guard for `dreggference-darkfba` tags `3` and `4`
+    on bonded (`142 B`, `requireBonded = 1`) batches (`recStatus = 0` means `Frozen`). -/
+def darkFbaBondedCloseGuard (fba : FbaBatchHeader) (recAddr recOwner : Digest32)
+    (recLamports : Nat) (recStatus : UInt8) : Bool :=
+  fba.bondProgram != zeroDigest32 &&
+  fba.sourceRecord != zeroDigest32 &&
+  recAddr == fba.sourceRecord &&
+  (recLamports == 0 || (recOwner == fba.bondProgram && recStatus != 0))
+
+/-- **Exploit-Exclusion Theorem 3H-1 (`bonded_batch_rejects_unbonded_op1_op2`)**:
+    Opcodes `1` and `2` STRICTLY REJECT any `$DREGG`-bonded `FBA1` batch (`requireBonded = 1`),
+    blocking permissionless bypass of `verify_active_bonded_operator`. -/
+theorem bonded_batch_rejects_unbonded_op1_op2
+    (fba : FbaBatchHeader) (w : BondedOperatorWitness)
+    (hBonded : fba.requireBonded = 1) :
+    darkFbaSettleOpcodeGuard 1 fba w = false ∧
+    darkFbaSettleOpcodeGuard 2 fba w = false := by
+  unfold darkFbaSettleOpcodeGuard
+  simp [hBonded]
+
+/-- **Exploit-Exclusion Theorem 3H-2 (`bonded_op5_rejects_impersonated_bond_program`)**:
+    Any attacker supplying a fake executable `w.bondProgram ≠ fba.bondProgram` (even with valid
+    forged PDAs and `bondActive = 1`) is STRICTLY REJECTED by `dreggference-darkfba` opcode 5! -/
+theorem bonded_op5_rejects_impersonated_bond_program
+    (fba : FbaBatchHeader) (w : BondedOperatorWitness)
+    (hImpersonate : w.bondProgram ≠ fba.bondProgram) :
+    darkFbaSettleOpcodeGuard 5 fba w = false := by
+  unfold darkFbaSettleOpcodeGuard verifyActiveBondedOperator
+  simp [hImpersonate]
+
+/-- **Exploit-Exclusion Theorem 3H-3 (`frozen_bonded_batch_rejects_close_brick`)**:
+    While the linked `FbaBatchRecord` is live (`recLamports > 0`) and `Frozen` (`recStatus = 0`),
+    `dreggference-darkfba` tags `3` and `4` STRICTLY REJECT closing the bonded `FBA1` account,
+    preventing permanent operator bond-bricking! -/
+theorem frozen_bonded_batch_rejects_close_brick
+    (fba : FbaBatchHeader) (recAddr recOwner : Digest32) (recLamports : Nat)
+    (hLive : 0 < recLamports) :
+    darkFbaBondedCloseGuard fba recAddr recOwner recLamports 0 = false := by
+  unfold darkFbaBondedCloseGuard
+  have hNe : recLamports ≠ 0 := Nat.ne_of_gt hLive
+  simp [hNe]
+
+/-- **Apex Theorem 3H-4 — Hardened Bonded Dark FBA Opcode 5 Soundness & Farkas Optimality
+    (`opcode5_bonded_settle_requires_pinned_operator_and_farkas`)**:
+    Any `opcode 5` single-packet settlement accepted on a bonded `142 B` `FBA1` batch
+    simultaneously binds `w.bondProgram = fba.bondProgram` (non-zero, pinned in `FBA1`),
+    verifies `w.operator` is a signing active operator in that pinned registry, AND certifies
+    global Farkas LP surplus optimality (`ValidFarkasClearing`) over the frozen book! -/
+theorem opcode5_bonded_settle_requires_pinned_operator_and_farkas
+    (fba : FbaBatchHeader) (w : BondedOperatorWitness)
+    (book : List FbaOrder) (fills : List UInt16) (price dual : Nat)
+    (hOp : darkFbaSettleOpcodeGuard 5 fba w = true)
     (hShip : verifyShippedClearing book fills price dual) :
     let sealed := book.map FbaOrder.toSealed
     let fillInts := fills.map (fun f => (f.toNat : Int))
     let witnesses := canonicalDualWitnesses dual book fills
+    fba.stateLen = 142 ∧
+    fba.requireBonded = 1 ∧
+    fba.bondProgram ≠ zeroDigest32 ∧
+    w.bondProgram = fba.bondProgram ∧
+    w.bondAccountOwner = fba.bondProgram ∧
+    w.registryOwner = fba.bondProgram ∧
     w.operatorIsSigner = true ∧
-    w.bondAccountOwner = w.bondProgram ∧
-    w.registryOwner = w.bondProgram ∧
     w.bondActive = 1 ∧
     w.operator ∈ w.activeRegistry ∧
     ValidFarkasClearing sealed (dual : Int) witnesses ∧
@@ -1062,19 +1142,37 @@ theorem opcode5_bonded_settle_requires_active_operator_and_farkas
     (∀ altFills : List Int,
       PrimalFeasible sealed altFills →
       totalSurplus sealed altFills ≤ totalSurplus sealed fillInts) := by
-  unfold verifyActiveBondedOperator at hOp
-  simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, List.contains_eq_mem] at hOp
-  rcases hOp with ⟨⟨⟨⟨⟨⟨⟨⟨⟨hSig, _⟩, hBo⟩, hRo⟩, _⟩, _⟩, _⟩, hAct⟩, _⟩, hxMem⟩
+  simp [darkFbaSettleOpcodeGuard, verifyActiveBondedOperator, fbaBondedStateSize, and_assoc] at hOp
+  rcases hOp with ⟨hLen, hReq, hProgNz, hPin, hSig, _, hBo, hRo, _, _, _, hAct, _, hxMem⟩
   have hFarkas := shipped_darkfba_farkas_optimal book fills price dual hShip
-  exact ⟨hSig, hBo, hRo, hAct, hxMem, hFarkas.1, hFarkas.2.1, hFarkas.2.2.1, hFarkas.2.2.2.2⟩
+  refine ⟨hLen, hReq, hProgNz, hPin, hBo.trans hPin, hRo.trans hPin, hSig, hAct, hxMem,
+    hFarkas.1, hFarkas.2.1, hFarkas.2.2.1, hFarkas.2.2.2.2⟩
 
 /-! ## 7. Compile-Time Pinned Axiom Audit (`#guard_msgs`) -/
 
-/-- info: 'Dreggference.DarkFbaFarkas.opcode5_bonded_settle_requires_active_operator_and_farkas' depends on axioms: [propext,
+/-- info: 'Dreggference.DarkFbaFarkas.bonded_batch_rejects_unbonded_op1_op2' depends on axioms: [propext,
  Classical.choice,
  Quot.sound] -/
 #guard_msgs in
-#print axioms opcode5_bonded_settle_requires_active_operator_and_farkas
+#print axioms bonded_batch_rejects_unbonded_op1_op2
+
+/-- info: 'Dreggference.DarkFbaFarkas.bonded_op5_rejects_impersonated_bond_program' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound] -/
+#guard_msgs in
+#print axioms bonded_op5_rejects_impersonated_bond_program
+
+/-- info: 'Dreggference.DarkFbaFarkas.frozen_bonded_batch_rejects_close_brick' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound] -/
+#guard_msgs in
+#print axioms frozen_bonded_batch_rejects_close_brick
+
+/-- info: 'Dreggference.DarkFbaFarkas.opcode5_bonded_settle_requires_pinned_operator_and_farkas' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound] -/
+#guard_msgs in
+#print axioms opcode5_bonded_settle_requires_pinned_operator_and_farkas
 
 /-- info: 'Dreggference.DarkFbaFarkas.fbaState_encoded_length' depends on axioms: [propext] -/
 #guard_msgs in

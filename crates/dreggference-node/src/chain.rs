@@ -63,7 +63,21 @@ pub struct TxReceipt {
     pub signature: String,
     pub slot: u64,
     pub compute_units: u64,
+    /// Lamports charged to the fee payer (signature + priority fees).
+    pub fee_lamports: u64,
     pub logs: Vec<String>,
+}
+
+/// Payout destinations for a token-denominated job settlement (see
+/// [`ChainClient::resolve_token_payouts`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TokenPayoutAccounts {
+    pub gpu: Address,
+    pub custodians: [Address; 3],
+    pub treasury: Address,
+    pub creator: Address,
+    pub mint: Address,
+    pub token_program: Address,
 }
 
 #[derive(Clone, Debug)]
@@ -87,6 +101,8 @@ pub trait ChainClient {
         Ok(())
     }
     fn get_account_data(&self, address: &Address) -> Result<Option<Vec<u8>>, ChainError>;
+    /// Owning program of `address`, or `None` when the account does not exist.
+    fn get_account_owner(&self, address: &Address) -> Result<Option<Address>, ChainError>;
     fn get_lamports(&self, address: &Address) -> Result<u64, ChainError>;
     fn get_program_accounts(
         &self,
@@ -176,6 +192,64 @@ pub trait ChainClient {
 
     fn minimum_balance_for_rent_exemption(&self, space: usize) -> Result<u64, ChainError> {
         Ok((space as u64 + 128).saturating_mul(6960))
+    }
+
+    /// Resolve the canonical SPL / Token-2022 payout accounts for settling `job`: associated
+    /// token accounts of the GPU worker, builder treasury and model creator, and for each
+    /// committee member either its auto-compounding bond vault (`$DREGG` only) or its ATA.
+    /// The token program is the on-chain owner of `job.payment_mint`.
+    fn resolve_token_payouts(
+        &self,
+        program_id: &Address,
+        job: &PromptJob,
+    ) -> Result<TokenPayoutAccounts, ChainError> {
+        let mint = Address::new_from_array(job.payment_mint);
+        let token_program = self
+            .get_account_owner(&mint)?
+            .ok_or_else(|| ChainError::AccountNotFound(mint.to_string()))?;
+        if token_program != dreggference_sdk::token_program_address()
+            && token_program != dreggference_sdk::token_2022_program_address()
+        {
+            return Err(ChainError::Decode(format!(
+                "payment mint {mint} is owned by {token_program}, not a token program"
+            )));
+        }
+        let cfg = self.fetch_config(program_id)?;
+        let model = self.fetch_model(program_id, job.model_id)?;
+        let is_dregg = job.payment_mint == cfg.dregg_mint;
+        let gpu_addr = Address::new_from_array(job.gpu_worker);
+        let mut custodians = [Address::default(); 3];
+        let gpu = if job.is_zero_custodian() {
+            let bond = self.fetch_operator_bond(program_id, &gpu_addr)?;
+            if is_dregg && bond.can_compound() {
+                Address::new_from_array(bond.vault)
+            } else {
+                derive_ata(&gpu_addr, &mint, &token_program)
+            }
+        } else {
+            for (slot, member) in custodians.iter_mut().zip(job.committee) {
+                let member = Address::new_from_array(member);
+                let bond = self.fetch_operator_bond(program_id, &member)?;
+                *slot = if is_dregg && bond.can_compound() {
+                    Address::new_from_array(bond.vault)
+                } else {
+                    derive_ata(&member, &mint, &token_program)
+                };
+            }
+            derive_ata(&gpu_addr, &mint, &token_program)
+        };
+        Ok(TokenPayoutAccounts {
+            gpu,
+            custodians,
+            treasury: derive_ata(&Address::new_from_array(cfg.builder_treasury), &mint, &token_program),
+            creator: derive_ata(
+                &Address::new_from_array(model.creator_royalty_pubkey),
+                &mint,
+                &token_program,
+            ),
+            mint,
+            token_program,
+        })
     }
 
     fn fetch_fba_batch(
@@ -424,6 +498,10 @@ impl ChainClient for LiteSvmChainClient {
         Ok(self.svm.get_account(address).map(|a| a.data))
     }
 
+    fn get_account_owner(&self, address: &Address) -> Result<Option<Address>, ChainError> {
+        Ok(self.svm.get_account(address).map(|a| a.owner))
+    }
+
     fn get_lamports(&self, address: &Address) -> Result<u64, ChainError> {
         Ok(self
             .svm
@@ -483,6 +561,7 @@ impl ChainClient for LiteSvmChainClient {
             signature: meta.signature.to_string(),
             slot: self.get_slot()?,
             compute_units: meta.compute_units_consumed,
+            fee_lamports: meta.fee,
             logs: meta.logs,
         })
     }
@@ -623,7 +702,7 @@ impl RpcChainClient {
         ))
     }
 
-    fn fetch_tx_meta(&self, sig: &str) -> (u64, Vec<String>) {
+    fn fetch_tx_meta(&self, sig: &str) -> Result<(u64, u64, Vec<String>), ChainError> {
         let res = self.rpc_call(
             "getTransaction",
             json!([
@@ -635,13 +714,15 @@ impl RpcChainClient {
                 }
             ]),
         );
-        let Ok(val) = res else {
-            return (0, Vec::new());
-        };
+        let val = res?;
         let cu = val
             .pointer("/meta/computeUnitsConsumed")
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
+        let fee = val
+            .pointer("/meta/fee")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| ChainError::Decode(format!("getTransaction {sig}: missing meta.fee")))?;
         let logs = val
             .pointer("/meta/logMessages")
             .and_then(|v| v.as_array())
@@ -651,7 +732,7 @@ impl RpcChainClient {
                     .collect()
             })
             .unwrap_or_default();
-        (cu, logs)
+        Ok((cu, fee, logs))
     }
 }
 
@@ -679,6 +760,25 @@ impl ChainClient for RpcChainClient {
             .decode(b64)
             .map_err(|e| ChainError::Decode(format!("base64 decode: {e}")))?;
         Ok(Some(bytes))
+    }
+
+    fn get_account_owner(&self, address: &Address) -> Result<Option<Address>, ChainError> {
+        let res = self.rpc_call(
+            "getAccountInfo",
+            json!([address.to_string(), {"encoding": "base64", "commitment": "confirmed"}]),
+        )?;
+        let val = res.get("value").unwrap_or(&Value::Null);
+        if val.is_null() {
+            return Ok(None);
+        }
+        let owner = val
+            .get("owner")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| ChainError::Decode(format!("missing owner: {val}")))?;
+        owner
+            .parse()
+            .map(Some)
+            .map_err(|e| ChainError::Decode(format!("parse owner {owner}: {e}")))
     }
 
     fn get_lamports(&self, address: &Address) -> Result<u64, ChainError> {
@@ -776,11 +876,12 @@ impl ChainClient for RpcChainClient {
             .ok_or_else(|| ChainError::Rpc(format!("sendTransaction missing sig: {res}")))?
             .to_string();
         let slot = self.wait_confirmation(&sig)?;
-        let (compute_units, logs) = self.fetch_tx_meta(&sig);
+        let (compute_units, fee_lamports, logs) = self.fetch_tx_meta(&sig)?;
         Ok(TxReceipt {
             signature: sig,
             slot,
             compute_units,
+            fee_lamports,
             logs,
         })
     }

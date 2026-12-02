@@ -81,7 +81,7 @@
     badge("LEAN 4 MECHANIZED", accent: c-amber),
   ),
   title: [On-Chain Solana SBF Flows — Zero Central Infrastructure],
-  subtitle: [Three unified Solana SBF flows on Pinocchio 0.12.0: Confidential AI + PTJ1 Slashing, Bonded Dark FBA (`op 5`), and Zero-Copy `BPS2 + ZCLB` Batch Settlement.],
+  subtitle: [Three unified Solana SBF flows on Pinocchio 0.12.0: Zero-Custodian & 3-Custodian AI + PTJ1, Hardened Bonded Dark FBA (`142 B` `op 5/6`), and Succinct `BPS2 + ZCLB` v3.],
   right-box: box(
     width: 470pt, height: 90pt,
     radius: 10pt,
@@ -161,12 +161,12 @@
   ])
 })
 
-#step-box(1152pt, 182pt, 398pt, 116pt, "SettleJob Auto-Split & Payout", accent: c-emerald, bg: c-emerald-bg, tag: "70/15/15 · 85/15/0", {
+#step-box(1152pt, 182pt, 398pt, 116pt, "SettleJob Auto-Split & Payout", accent: c-emerald, bg: c-emerald-bg, tag: "70/15/15 · 85/15 · 100/0", {
   text(size: 9.7pt, fill: c-body, [
-    Exact #mono("u64", size: 8.6pt, fill: c-emerald-hi) escrow conservation: #strong[70%] GPU / #strong[15%] Custodians / #strong[15%] Treasury (or #strong[85/15/0] in #mono("$DREGG", size: 8.6pt, fill: c-amber-hi) with opt-in auto-compound).
+    Exact #mono("u64", size: 8.6pt, fill: c-emerald-hi) conservation: 3-Custodian #strong[70/15/15] (#strong[85/15/0] \$DREGG) OR #strong[Zero-Custodian Direct] (`31.9k CU`, 0 beacon wait, #strong[85/15] SOL / #strong[100% GPU] in #mono("$DREGG", size: 8.6pt, fill: c-amber-hi)).
   ])
   v(4pt)
-  text(size: 9.1pt, fill: c-emerald-hi, [#strong[Measured in a local-validator token settlement.]])
+  text(size: 9.1pt, fill: c-emerald-hi, [#strong[Measured on localnet validator & LiteSVM (`Standard128` d=2560).]])
 })
 
 // Row A2: Objective Dispute / Erasure Slash Branch (y: 308..382pt, h = 74pt)
@@ -175,7 +175,7 @@
     columns: (1.12fr, 0.96fr, 0.92fr),
     column-gutter: 9pt,
     text(size: 9.2pt, fill: c-body, [#mono("PTJ1", size: 8.5pt, fill: c-coral-hi) #strong[Single-Col Slash (`133,576 CU`):] Checks `dot(row, col) mod Q5` against real #mono("4x34816", size: 8.4pt, fill: c-ink) Bonsai Merkle roots (`1,205 B` cache).]),
-    text(size: 9.2pt, fill: c-body, [#mono("DPWT", size: 8.5pt, fill: c-coral-hi) #strong[Inadmissible Block (`985,835 CU`):] Rejects low-rank shortcut `128x128` tiles (e.g., `H_128`).]),
+    text(size: 9.2pt, fill: c-body, [#mono("DPWT", size: 8.5pt, fill: c-coral-hi) #strong[Inadmissible Block (`985,835 CU`):] Deactivates bad low-rank models (`H_128`) & refunds without slashing honest responders.]),
     text(size: 9.2pt, fill: c-body, [#mono("1,072 B", size: 8.5pt, fill: c-coral-hi) #strong[Erasure Timeout:] Only missing signatures incur timeout penalties.]),
   )
 })
@@ -201,14 +201,14 @@
   406pt, 170pt,
   "FLOW B · BONDED FBA",
   "Bonded Sealed-Bid Dark FBA",
-  [Linked to `$DREGG` `OperatorRegistry`; 1-tx Farkas (`31k CU`, `0 B` heap) & timeout slash.],
-  ("dreggference-darkfba", "25 KiB · op 5 bonded"),
+  [3-of-3 consent + `142 B` bonded `FBA1` (`op 5/6`); 1-tx Farkas (`31.1k CU`, `0 B` heap) & timeout slash.],
+  ("dreggference-darkfba", "27 KiB · 142 B op 5/6"),
   accent: c-violet,
 )
 
-#step-box(222pt, 416pt, 238pt, 150pt, "Bonded Freeze (CPI op 0)", accent: c-cyan, tag: "42,357 CU · 3 BONDS", {
+#step-box(222pt, 416pt, 238pt, 150pt, "Consented Freeze (CPI op 6)", accent: c-cyan, tag: "75,693 CU · 3-OF-3 SIG", {
   text(size: 9.7pt, fill: c-body, [
-    #mono("FREEZE_BONDED_FBA_BATCH", size: 8.2pt, fill: c-cyan-hi) draws 3 `$DREGG` custodians from `OperatorRegistry` via `SlotHashes`, locks their bonds, escrows the clearing fee, and CPI-freezes `FBA1`.
+    #mono("FREEZE_BONDED_FBA_BATCH", size: 8.2pt, fill: c-cyan-hi) checks 3-of-3 Ed25519 committee consent & `fee > 0`, locks 3 bonds, and PDA-CPI freezes `142 B` `FBA1` (`op 6`, pinning `bond_program` & `source_record`).
   ])
 })
 
@@ -218,15 +218,15 @@
   ])
 })
 
-#step-box(780pt, 416pt, 348pt, 150pt, "Bonded Farkas Settle (op 5)", accent: c-violet, tag: "31,060 CU · 0 B HEAP", {
+#step-box(780pt, 416pt, 348pt, 150pt, "Bonded Farkas Settle (op 5)", accent: c-violet, tag: "31,091 CU · 0 B HEAP", {
   text(size: 9.7pt, fill: c-body, [
-    #mono("opcode 5", size: 8.6pt, fill: c-violet-hi) verifies active #mono("$DREGG", size: 8.5pt, fill: c-amber-hi) #mono("OperatorRegistry", size: 8.3pt, fill: c-ink) + #mono("OperatorBond", size: 8.3pt, fill: c-ink) PDAs and settles #strong[256 orders in 1 tx] (`31,060 CU`; `op 1` up to `2,000` in `167,424 CU`). A 1-byte Farkas dual certifies #strong[zero duality gap].
+    #mono("opcode 5", size: 8.6pt, fill: c-violet-hi) enforces pinned #mono("bond_program", size: 8.3pt, fill: c-ink) (`op 1/2` reject `142 B` bonded batches; tags `3/4` block close while `Frozen`), verifies #mono("OperatorRegistry", size: 8.3pt, fill: c-ink), and settles #strong[256 orders in 1 tx] (`31,091 CU`; `op 1` `2,000` in `167,429 CU`).
   ])
 })
 
-#step-box(1152pt, 416pt, 398pt, 150pt, "85/15 Fee Split or 50/50 Slash", accent: c-emerald, bg: c-lane, tag: "20,983 CU SETTLE", {
+#step-box(1152pt, 416pt, 398pt, 150pt, "85/15 Fee Split or 50/50 Slash", accent: c-emerald, bg: c-lane, tag: "24,011 CU SETTLE", {
   text(size: 9.6pt, fill: c-body, [
-    #mono("SETTLE_BONDED_FBA_BATCH", size: 8.2pt, fill: c-emerald-hi) (`20,983 CU`) checks `FBA1.settled == 1`, releases all 3 bond locks, and splits fees (`85%` custodians / `15%` treasury). Missed deadlines slash all 3 bonds `50/50` (`76,293 CU`) and refund creator.
+    #mono("SETTLE_BONDED_FBA_BATCH", size: 8.2pt, fill: c-emerald-hi) (`24,011 CU`) checks `FBA1.settled == 1`, releases all 3 bond locks, and splits fees (`85%` custodians / `15%` treasury). Missed deadlines slash all 3 bonds `50/50` (`97,314 CU`) and refund creator.
   ])
   v(4pt)
   text(size: 9.1pt, fill: c-coral-hi, [
@@ -251,15 +251,15 @@
   accent: c-amber,
 )
 
-#step-box(222pt, 600pt, 238pt, 150pt, "BPS2 Sumcheck + Range IO", accent: c-cyan, tag: "< 150k CU · MOD Q5", {
+#step-box(222pt, 600pt, 238pt, 150pt, "BPS2 Sumcheck + Range IO", accent: c-cyan, tag: "S_3 ⊂ EXT5 · K=5120→8192", {
   text(size: 9.6pt, fill: c-body, [
-    #mono("BPS2", size: 8.5pt, fill: c-cyan-hi) verifies dense mod-#mono("Q5", size: 8.5pt, fill: c-ink) batch matmul sumcheck (`20` rounds `< 150k CU`) and range-checks `(B_c, Y_c, Z_wrap)` (`|Z| <= Z_MAX`), preventing mod-`p61` lift wraparound.
+    #mono("BPS2", size: 8.5pt, fill: c-cyan-hi) verifies dense mod-#mono("Q5", size: 8.5pt, fill: c-ink) batch matmul sumcheck over `S_3 ⊂ Ext5` (`|S_3| > 2^182`, Lean-proved), supporting zero-padded `K = 5120 → 8192`, and range-checks `(B_c, Y_c, Z_wrap)`.
   ])
 })
 
-#step-box(484pt, 600pt, 272pt, 150pt, "0 B Heap Zero-Copy ZCLB", accent: c-amber, tag: "NO_ALLOCATOR · R2 N0=900", {
+#step-box(484pt, 600pt, 272pt, 150pt, "Succinct Zero-Copy ZCLB v3", accent: c-amber, tag: "WOPN V3 · OP2_CEIL=113", {
   text(size: 9.6pt, fill: c-body, [
-    Replaces legacy heap-bound `r1`-only verifier twin. Streams directly in-place on Solana accounts (`0 B` SBF heap): `r1` (`31` steps, `727k CU` peak), full `r2` (`n0 = 900`, `50 KiB`), and `n0 = 937` static weight openings `< 1.0M CU/tx`.
+    Zero plaintext weights uploaded (`OFF_TRANSCRIPT_VERSION = 3`, `PHASE_VERIFIED = 10`, `0 B` SBF heap): `r1` (`8,786 B`, `30` steps, `727k CU` peak), full `r2` (`n0 = 900`, `50 KiB`), and `n0 = 937` static openings `< 1.0M CU/tx`.
   ])
 })
 
@@ -298,32 +298,32 @@
       columns: (1fr, 1fr, 1fr, 1fr),
       column-gutter: 11pt,
       box(width: 100%, height: 68pt, inset: (x: 11pt, y: 7pt), radius: 7pt, fill: c-card, stroke: 0.9pt + c-cyan.transparentize(45%), {
-        text(font: font-mono, size: 8.7pt, weight: "bold", fill: c-cyan-hi, "OPTIMISTIC AI + ERASURE")
+        text(font: font-mono, size: 8.7pt, weight: "bold", fill: c-cyan-hi, "ZERO-CUSTODIAN & OPTIMISTIC AI")
         v(3pt)
-        text(size: 13pt, weight: "bold", fill: c-ink, [58,863 CU to settle])
+        text(size: 13pt, weight: "bold", fill: c-ink, [31.9k / 58.9k CU settle])
         v(2pt)
-        text(size: 8.9pt, fill: c-dim, [Full in-SBF receipt verification used 398,693 CU.])
+        text(size: 8.9pt, fill: c-dim, [ZeroCustodian direct 1-signer · Erasure verify 398,693 CU.])
       }),
       box(width: 100%, height: 68pt, inset: (x: 11pt, y: 7pt), radius: 7pt, fill: c-card, stroke: 0.9pt + c-coral.transparentize(45%), {
         text(font: font-mono, size: 8.7pt, weight: "bold", fill: c-coral-hi, "PTJ1 & DPWT SLASHING")
         v(3pt)
         text(size: 13pt, weight: "bold", fill: c-ink, [133,576 CU per cell dispute])
         v(2pt)
-        text(size: 8.9pt, fill: c-dim, [H_128 inadmissible-block slash used 985,835 CU.])
+        text(size: 8.9pt, fill: c-dim, [H_128 bad-model deactivate 985,835 CU (no honest slash).])
       }),
       box(width: 100%, height: 68pt, inset: (x: 11pt, y: 7pt), radius: 7pt, fill: c-card, stroke: 0.9pt + c-violet.transparentize(45%), {
         text(font: font-mono, size: 8.7pt, weight: "bold", fill: c-violet-hi, "BONDED 256-ORDER DARK FBA")
         v(3pt)
-        text(size: 13pt, weight: "bold", fill: c-ink, [1 tx · 31,060 CU (op 5)])
+        text(size: 13pt, weight: "bold", fill: c-ink, [1 tx · 31,091 CU (op 5)])
         v(2pt)
-        text(size: 8.9pt, fill: c-dim, [\$DREGG registry + Farkas · 2,000 staged 167,424 CU])
+        text(size: 8.9pt, fill: c-dim, [142 B pinned registry · op 2 30,322 · 2,000 op 1 167,429 CU])
       }),
       box(width: 100%, height: 68pt, inset: (x: 11pt, y: 7pt), radius: 7pt, fill: c-card, stroke: 0.9pt + c-amber.transparentize(45%), {
-        text(font: font-mono, size: 8.7pt, weight: "bold", fill: c-amber-hi, "UNIFIED ZCLB + BPS2 SETTLE")
+        text(font: font-mono, size: 8.7pt, weight: "bold", fill: c-amber-hi, "SUCCINCT ZCLB V3 + BPS2")
         v(3pt)
         text(size: 13pt, weight: "bold", fill: c-ink, [60,440 CU atomic settle])
         v(2pt)
-        text(size: 8.9pt, fill: c-dim, [0 B heap · r1 727k peak · full r2 n0 = 900])
+        text(size: 8.9pt, fill: c-dim, [0 B heap · r1 30 txs 727k peak · full r2 n0 = 900])
       }),
     )
     v(8pt)

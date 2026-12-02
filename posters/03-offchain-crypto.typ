@@ -109,8 +109,8 @@
       #strong[Compact-MLWE (`Dark-PoUW`)] across 4–6 RNS planes, AND #strong[Single-Plane Exact `M31` `LPN-PoUW`] over `GF(2^31 - 1)` with exact sparse-noise cancellation.
     ]
     v(4pt)
-    bullet-item(accent: c-emerald, lead: [`DPW_NONLIN=0` Thin-Client / Sovereign Mode:])[
-      Reusable `TCH1` thin-client hints (`U = S W`, `0 B` weights online) unmask in `O(M · d · N)`; custodians check `0 B`-weight `TAU = 17` Freivalds probes (`< 2^-133`) -- killing 5x redundant matmuls.
+    bullet-item(accent: c-emerald, lead: [`DPW_NONLIN=0` Thin-Client & Delay-Tolerant WAN:])[
+      `Standard128` (`d = 2560`) `TCH1` + split RLWE pads (`15 us` online add; server pre-evals `ct_mask = CT_S ⊙ H_hat`); 4-tier `DelayTolerantEngine` + `LookaheadNgramDrafter` sustain `> 99.6%` GPU util at `2,000 ms` RTT!
     ]
   })
 )
@@ -181,7 +181,7 @@
   pad-y: 9pt,
   crypto-body({
     bullet-item(accent: c-amber, lead: [Mod-`Q` & `M31` Precomputed Weight Hints (`U = S W`):])[
-      Owner holds reusable `U = S W` (`Q5`, `0 B` weights online) or exact `M31` `LPN-PoUW` (`U = L^T W`, `n1 = 1024, t = 445`); custodians check `0 B`-weight Freivalds probes (`< 2^-133` / `< 2^-123`) with fail-closed retirement.
+      Owner holds `Standard128` (`d = 2560`) `TCH1` (`0 B` weights online; experimental `M31` `LPN` prototype `n1 = 1024, t = 437`); custodians check `0 B`-weight `CPV1` Freivalds probes (`< 2^-133`) with durable `fsync` retirement.
     ]
     v(4pt)
     bullet-item(accent: c-amber, lead: [Active-Malicious `Ext2` / `Ext5` 3PC:])[
@@ -221,17 +221,17 @@
 #card(
   x: 554pt, y: 628pt, w: 492pt, h: 136pt,
   title: "Honest Trust Boundary — 3 Custodians & RAM",
-  tag: "AT MOST ONE CORRUPT",
+  tag: "1-OF-3 HONEST WIPE (2-CORRUPT)",
   accent: c-coral,
   bg: c-coral-bg,
   pad-y: 8pt,
   crypto-body({
-    bullet-item(accent: c-emerald, lead: [One custodian snapshot])[
-      One member holds two of the three pair keys. Privacy requires the other two members to keep the missing key secret and carry out retirement.
+    bullet-item(accent: c-emerald, lead: [Up to 2 Colluding Snapshots (3-of-3 Additive):])[
+      Under 3-of-3 additive sharing, if even #strong[1 of 3 custodians] honestly deletes & refreshes, any 2 pre-erasure RAM snapshots remain statistically independent of the erased episode.
     ]
     v(4pt)
-    bullet-item(accent: c-coral, lead: [Two custodian snapshots])[
-      #strong[2-of-3] collusion exposes every pair seed and the MAC key. Combined with the ingestion transcript, two pre-erasure dumps can recover the episode after retirement.
+    bullet-item(accent: c-coral, lead: [3-of-3 Collusion / Out-of-Band Copies:])[
+      If #strong[all 3 custodians] collude and snapshot RAM before wiping, offline reconstruction is possible — or use #strong[Zero-Custodian] RLWE mode for 0 committee collusion surface.
     ]
   })
 )
@@ -291,7 +291,7 @@
     ]
     v(4pt)
     bullet-item(accent: c-cyan, lead: [Ephemeral Session Keys & `RowLedger` Caps:])[
-      Mandatory per-session key rotation, hard per-key sample caps (`<= 2^24`), and pre-decrypt `settle_gemm_mod_p61` checks prevent adaptive oracle reuse.
+      Mandatory per-session key rotation, hard per-key sample caps (`<= 2^25`), and pre-decrypt `settle_gemm_mod_p61` checks prevent adaptive oracle reuse.
     ]
   })
 )

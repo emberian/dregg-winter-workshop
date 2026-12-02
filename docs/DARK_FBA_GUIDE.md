@@ -11,19 +11,19 @@ This guide documents the architecture, binary wire format (`FBA1`), off-chain 3-
 
 Continuous transparent order books (CLOBs) on high-throughput chains expose every resting limit order and crossing market order to latency races, sandwich attacks, and adverse-selection sniping. Existing dishonest-majority MPC dark pools on Solana trade away market structure to survive high communication complexity: they typically restrict matching to **one buy order against one sell order** at a fixed midpoint, with **no partial fills**, **no multi-level book crossing**, and **no compact on-chain proof of global surplus optimality**.
 
-`dreggference-darkfba` + `dsig-dark-coord` solves both problems simultaneously by splitting **sealed batch clearing** (3-custodian honest-majority actively-secure `Ext5` `304`-bit SPDZ MPC off-chain) from **unconditional public optimality verification** (a `25 KiB`, `#![no_std]`, zero-allocator `pinocchio 0.12.0` Solana SBF program on-chain, linked directly to `dreggference-program`'s active `$DREGG` `OperatorRegistry` via `opcode 5` and `op 28..30`):
+`dreggference-darkfba` + `dsig-dark-coord` solves both problems simultaneously by splitting **sealed batch clearing** (3-custodian honest-majority actively-secure `Ext5` `304`-bit SPDZ MPC off-chain) from **unconditional public optimality verification** (a `27 KiB`, `#![no_std]`, zero-allocator `pinocchio 0.12.0` Solana SBF program on-chain, linked directly to `dreggference-program`'s active `$DREGG` `OperatorRegistry` via two-tier `142 B` bonded `FBA1`, PDA-signed `opcode 6` CPI, `opcode 5`, and committee-consented `op 28..30`):
 
 | Settlement Mode | Orders (`N`) | On-Chain Payload / Signed Tx | Measured SBF CU | Staging Account Required? |
 | --- | ---: | ---: | ---: | :---: |
-| **Single-Packet Settle (`opcode 2`)** | **256** | `811 B` ix data / **`1,014 B` signed tx** (`<= 1,232 B` MTU) | **`30,320 CU`** (`2.2%` of 1.4M cap) | **No** (1 tx total!) |
-| **Bonded `$DREGG` Operator Settle (`opcode 5`)** | **256** | `811 B` ix data + active operator/bond/registry accounts | **`31,060 CU`** (`0 B` heap) | **No** (1 tx total!) |
-| **Inline-Fill Witness Settle (`opcode 1`)** | **256** | `519 B` ix data / **`755 B` signed tx** | **`24,354 CU`** | Yes (`800 B` witness buffer) |
-| **Staged-Fill Witness Settle (`opcode 1`)** | **256** | `7 B` ix data / **`242 B` signed tx** | **`24,354 CU`** | Yes (`1,312 B` witness buffer) |
-| **Large Batch Staged Settle (`opcode 1`)** | **2,000** | `7 B` ix data / **`242 B` signed tx** | **`167,424 CU`** (`12.0%` of 1.4M cap) | Yes (`10,032 B` witness buffer) |
+| **Single-Packet Settle (`opcode 2`, unbonded `77 B`)** | **256** | `811 B` ix data / **`1,014 B` signed tx** (`<= 1,232 B` MTU) | **`30,322 CU`** (`2.2%` of 1.4M cap) | **No** (1 tx total!) |
+| **Bonded `$DREGG` Operator Settle (`opcode 5`, bonded `142 B`)** | **256** | `811 B` ix data + pinned `bond_program` + active operator/bond/registry | **`31,091 CU`** (`0 B` heap) | **No** (1 tx total!) |
+| **Inline-Fill Witness Settle (`opcode 1`, unbonded `77 B`)** | **256** | `519 B` ix data / **`755 B` signed tx** | **`24,359 CU`** | Yes (`800 B` witness buffer) |
+| **Staged-Fill Witness Settle (`opcode 1`, unbonded `77 B`)** | **256** | `7 B` ix data / **`242 B` signed tx** | **`24,359 CU`** | Yes (`1,312 B` witness buffer) |
+| **Large Batch Staged Settle (`opcode 1`, unbonded `77 B`)** | **2,000** | `7 B` ix data / **`242 B` signed tx** | **`167,429 CU`** (`12.0%` of 1.4M cap) | Yes (`10,032 B` witness buffer) |
 
 > [!WARNING]
 > **Post-Clear Book Revelation (Read Before Integrating):**
-> Sealed confidentiality holds **only until batch freeze / settlement**. To verify `book_root` and exact Farkas surplus optimality on Solana SBF in `24,999–31,178 CU` without a heavy ZK proof, both `opcode 1` and `opcode 2` **reveal the entire anonymized plaintext order book — including every unfilled resting limit order's side, tick, and lot quantity — on-chain at settlement time**. The `3 B` order rows contain **zero** trader public keys or wallet addresses, so order-to-identity linkage stays off-chain, but any observer reading the settlement transaction sees the full post-clear order histogram (filled and unfilled). Venues requiring permanent secrecy of unfilled resting orders after clearing must wrap clearing in a zero-knowledge proof instead of direct `FBA1` book opening.
+> Sealed confidentiality holds **only until batch freeze / settlement**. To verify `book_root` and exact Farkas surplus optimality on Solana SBF in `24,359–31,091 CU` without a heavy ZK proof, opcodes `1`, `2`, and `5` **reveal the entire anonymized plaintext order book — including every unfilled resting limit order's side, tick, and lot quantity — on-chain at settlement time**. The `3 B` order rows contain **zero** trader public keys or wallet addresses, so order-to-identity linkage stays off-chain, but any observer reading the settlement transaction sees the full post-clear order histogram (filled and unfilled). Venues requiring permanent secrecy of unfilled resting orders after clearing must wrap clearing in a zero-knowledge proof instead of direct `FBA1` book opening.
 
 Key properties verified natively in Solana SBF (`crates/dreggference-darkfba/src/lib.rs`) and formally proved in Lean 4 (`lean/Dreggference/DarkFbaFarkas.lean`):
 - **Full multi-level partial fills** across a 64-tick discrete price grid (`tick in 0..=63`, `qty in 0..=65,535`).
@@ -41,7 +41,7 @@ Every offset and constant below is taken directly from `crates/dreggference-dark
 | Constant | Value | Meaning |
 | --- | --- | --- |
 | `MAGIC` | `b"FBA1"` (`0x46 42 41 31`) | 4-byte account discriminator |
-| `STATE_SIZE` | `77` bytes | Fixed batch state account length |
+| `STATE_SIZE` | `77` B (unbonded) / `142` B (bonded) | Two-tier batch state length (`142 B` appends `require_bonded: u8` + `bond_program: [u8; 32]` + `source_record: [u8; 32]`) |
 | `MAX_ORDERS` | `2000` | Maximum orders per batch (`1 <= n <= 2000`; `opcode 2` caps at `n <= 256`) |
 | `EMPTY` | `64` (`0x40`) | Sentinel payment tick emitted when cleared volume is `0` |
 | `BOOK_DOMAIN` | `b"dreggference/fba/book/v1"` | `SHA-256` domain tag for frozen order-book commitment |
@@ -114,15 +114,21 @@ Freeze and settlement instructions require account `0` (`batch`) to be **writabl
 - **How 2 `u32` Totals Reconstruct All 256 Fills**:
   Because complementary slackness uniquely determines every non-marginal fill (`tick != dual` -> `qty` if strictly in-the-money, `0` if strictly out-of-the-money) and marginal orders at `tick == dual` fill greedily in earliest frozen slot order, `ask_marginal_lots` and `buy_marginal_lots` reconstruct the entire `512 B` `fills` vector on-chain in one pass. If `remaining != [0, 0]` after scanning all orders, the program rejects with `Custom(3)` (`BALANCE`). Otherwise it hands the reconstructed `fills` directly into `settle(...)` and verifies `book_root`, `price`, `dual`, balance, limit rationality, slackness, and computes `fill_root`.
 
-#### Opcode `5` — `$DREGG`-Bonded Single-Packet Reveal + Settle (`43 + 3*n B`, `1 <= n <= 256`, `31,060 CU`)
+#### Opcode `5` — `$DREGG`-Bonded Single-Packet Reveal + Settle (`43 + 3*n B`, `1 <= n <= 256`, `31,091 CU`)
 - **Accounts**:
-  0. `batch` (`writable`) — `77 B` `FBA1` account owned by `dreggference-darkfba`
+  0. `batch` (`writable`) — **`142 B`** bonded `FBA1` account (`state[77] == 1`) owned by `dreggference-darkfba`
   1. `operator` (`signer`) — active `$DREGG`-bonded custodian submitting settlement
-  2. `operator_bond` (`readonly`) — `OperatorBond` PDA (`["operator", operator]`, `DRGOPBD3`, `active == 1`, owned by `bond_program`)
-  3. `registry` (`readonly`) — `OperatorRegistry` PDA (`["registry"]`, `DRGREG02`, containing `operator`, owned by `bond_program`)
-  4. `bond_program` (`readonly`, `executable`) — `dreggference-program`
+  2. `operator_bond` (`readonly`) — `OperatorBond` PDA (`["operator", operator]`, `DRGOPBD3`, `active == 1`, owned by pinned `bond_program`)
+  3. `registry` (`readonly`) — `OperatorRegistry` PDA (`["registry"]`, `DRGREG02`, containing `operator`, owned by pinned `bond_program`)
+  4. `bond_program` (`readonly`, `executable`) — MUST match `batch[78..110]` (`dreggference-program`)
 - **Instruction Data**: Same `42 + 3*n` byte payload as `opcode 2` preceded by tag byte `[5u8]`.
-- **Checks**: Verifies exact SHA-256 PDA derivations of `operator_bond` and `registry` (`0 B` heap), checks `operator.is_signer()`, `bond[137] == 1`, and active membership in `OperatorRegistry` (otherwise returns `Custom(7)` `UNAUTHORIZED_OPERATOR`), then runs the identical single-packet Farkas optimality verifier. Paired with `dreggference-program` `FREEZE_BONDED_FBA_BATCH` (`op 28`, `42,357 CU`), `SETTLE_BONDED_FBA_BATCH` (`op 29`, `20,983 CU`), and `SLASH_BONDED_FBA_TIMEOUT` (`op 30`, `76,293 CU`) for full shared-security `$DREGG` bond locking, 85/15 clearing-fee settlement, and 50/50 timeout slashing.
+- **Checks**: Strictly requires `batch.len() == 142 && batch[77] == 1` and `bond_program.address() == &batch[78..110]` (blocking fake executable `bond_program` impersonation!); opcodes `1` and `2` strictly reject bonded `142 B` batches. Verifies exact SHA-256 PDA derivations of `operator_bond` and `registry` (`0 B` heap), `operator.is_signer()`, `bond[137] == 1`, and active membership in `OperatorRegistry` (otherwise returns `Custom(7)` `UNAUTHORIZED_OPERATOR`), then runs the identical single-packet Farkas optimality verifier.
+
+#### Opcode `6` — Freeze Bonded Batch (`35 B`, PDA-signed CPI from `dreggference-program`)
+- **Accounts**:
+  0. `batch` (`writable`, `signer`) — zeroed **`142 B`** account owned by `dreggference-darkfba`
+  1. `source_record` (`readonly`, `signer`) — `FbaBatchRecord` (`DRGFBA01`) PDA owned by `bond_program` (`dreggference-program`)
+- **Checks**: Writes `FBA1`, `n`, `book_root`, `require_bonded = 1` (`[77]`), `bond_program = source_record.owner()` (`[78..110]`), and `source_record.address()` (`[110..142]`). Paired with `dreggference-program` `FREEZE_BONDED_FBA_BATCH` (`op 28`, `75,693 CU`, requiring **3-of-3 Ed25519 committee consent** + `clearing_fee > 0`), `SETTLE_BONDED_FBA_BATCH` (`op 29`, `24,011 CU`), and `SLASH_BONDED_FBA_TIMEOUT` (`op 30`, `97,314 CU`). Tags `3` and `4` require passing `source_record` for `142 B` bonded batches and strictly reject closing while `source_record` is live and `Frozen` (`status == 0`).
 
 ### 2.5 Exact On-Chain Verification & Custom Error Codes
 
@@ -183,20 +189,19 @@ The 3 custodians execute `clear_ext5_fba(&custodians, batch_address, salt)` insi
 - On success, the engine emits a self-verifying `DarkFbaClearingCert` (`DFB1` archive format, `148 + 5*N B`), verifies the LRAT/Farkas UNSAT optimality lock (`cert.verify_farkas_unsat()`), and exports byte-exact Solana instructions:
 
 ```bash
-# Run the real 3-custodian Ext5 Dark FBA benchmark (N = 16, 64, 256)
-cargo run --release -p dsig-dark-coord --example bench_dark_fba_ext5 -- 16 64 256
+# Reproduce all 12 compiled-SBF Dark FBA LiteSVM tests in this repo
+cargo-build-sbf --manifest-path crates/dreggference-darkfba/Cargo.toml --sbf-out-dir target/deploy
+uv run --no-project --python 3.12 --with solders==0.29.0 python -B crates/dreggference-darkfba/tests/test_sbf.py
 
-# Emit byte-exact Solana instructions for a 256-order batch bound to <BATCH_ADDR_HEX>
-cargo run --release -p dsig-dark-coord --example bench_dark_fba_ext5 -- \
-  --emit 256 03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8 37
+# Upstream 3-custodian Ext5 MPC coordinator lives in sibling repo `emberian/dsig-v2` (`crates/dsig-dark-coord`).
 ```
 
 Emitted fields match `crates/dreggference-darkfba/tests/fixtures/ext5_256.txt` (`price = 31`, `dual = 31`, `volume = 1045`, `surplus = 26835`):
 - `init_ix` (`35 B`): `opcode 0`
-- `settle_single_pkt_ix` (`811 B`): `opcode 2` (complete signed tx = `1,014 B`, `31,178 CU`)
-- `settle_inline_ix` (`519 B`): `opcode 1` with inline fills (`755 B` signed tx, `24,999 CU`)
-- `settle_staged_ix` (`7 B`): `opcode 1` with staged fills in witness buffer (`242 B` signed tx, `24,999 CU`)
-- `expected_state` (`77 B`): exact post-settlement `FBA1` account bytes
+- `settle_single_pkt_ix` (`811 B`): `opcode 2` (complete signed tx = `1,014 B`, `30,322 CU`)
+- `settle_inline_ix` (`519 B`): `opcode 1` with inline fills (`755 B` signed tx, `24,359 CU`)
+- `settle_staged_ix` (`7 B`): `opcode 1` with staged fills in witness buffer (`242 B` signed tx, `24,359 CU`)
+- `expected_state` (`77 B` unbonded / `142 B` bonded): exact post-settlement `FBA1` account bytes
 
 ### 4.3 Solana Integrators & Market Makers: Freezing, Settling & Composing
 
@@ -221,6 +226,6 @@ We state exact boundaries without magical thinking:
 | **Pre-Clearing Confidentiality** | **Honest-majority 2-of-3** (`<= 1` corrupt custodian learns zero information about uncrossed order prices, sides, or sizes during the sealed window). | If **2 of 3** custodians collude *before* batch clearing, they can reconstruct sealed orders. Mitigate via operational, jurisdictional, and economic `$DREGG` bond separation across custodians. |
 | **Off-Chain Clearing Integrity** | **1-of-3 active security** via `304`-bit `Ext5` SPDZ MACs + Beaver-triple sacrifice (`< 2^-304` forgery probability per check; aborts and identifies single cheater). | Does not guarantee liveness if a corrupt custodian aborts (the batch falls back to timeout / committee rotation). |
 | **On-Chain Optimality & Anti-MEV** | **0-of-3 (unconditional public verification)**: Once `book_root` is frozen on-chain (`opcode 0`), **even 3-of-3 colluding custodians cannot settle** a suboptimal price, unbalanced fill, limit violation, or MEV underfill. | Relies on `book_root` being committed before clearing outputs are disclosed and on all traders verifying their order's inclusion in the frozen batch. |
-| **Post-Settlement Book Visibility** | `3 B` order rows carry **no trader pubkeys** (only `qty`, `tick`, `side`). | Settlement reveals the anonymized `3 B/order` book (`salt || packed_orders`) on-chain to verify `book_root` in `24,999–31,178 CU` without a ZK proof. If full post-settlement order-histogram secrecy is required, pair with a `Ring71 + OuterLab` or ZK wrapper proof. |
+| **Post-Settlement Book Visibility** | `3 B` order rows carry **no trader pubkeys** (only `qty`, `tick`, `side`). | Settlement reveals the anonymized `3 B/order` book (`salt || packed_orders`) on-chain to verify `book_root` in `24,359–31,091 CU` without a ZK proof. If full post-settlement order-histogram secrecy is required, pair with a `Ring71 + OuterLab` or ZK wrapper proof. |
 | **Price Grid & Marginal Tie-Break** | `64` discrete ticks (`0..=63`), `16`-bit lot quantities (`0..=65,535`), up to `2,000` orders per batch (`256` single-tx). | At `tick == dual`, marginal partial fills use **deterministic frozen admission-slot priority** (enforced by `Custom(6)`), NOT fractional pro-rata splitting — this avoids rounding dust and lets two `u32` marginal totals encode all 256 fills inside one `1,014 B` packet. Slot ordering should therefore be randomized or committed fairly before opening so early-slot placement cannot be gamed. |
 | **Token Escrow Custody & Shared `$DREGG` Security** | `dreggference-darkfba` is a pure `25 KiB` settlement & optimality oracle (`0 B` heap), and `dreggference-program` provides `op 28..30` bonded committee locking, 85/15 clearing-fee payout, and 50/50 timeout slashing. | Trade-asset token escrow & post-settlement order fill transfers remain in the calling venue / escrow contract reading the finalized `FBA1` `fill_root`. |

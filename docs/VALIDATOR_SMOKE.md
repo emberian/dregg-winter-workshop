@@ -25,7 +25,7 @@ The final local rebuild (all 4 programs unified on `pinocchio 0.12.0` and zero-a
 
 | Program | Bytes | SHA-256 |
 | --- | ---: | --- |
-| `dreggference_batch_sumcheck.so` | 296,288 | `77f97dd6af79a8adb1af3a55b479d4a30f4f327bca929ca141776d05033a0401` |
-| `dreggference_program.so` | 322,656 | `6d0fbf5247d834422403dc117279222137a02b657004d703a3267dc82049f5ff` |
-| `dreggference_darkfba.so` | 25,328 | `31e7e7fb65720418f817f9fc729ff7dbd8a786bfd053790047f793d16d36a328` |
+| `dreggference_batch_sumcheck.so` | 293,760 | `8eb76e3f42fefabf753dce142b8395ebb9c3f534635e7493fdb072d1bc386052` |
+| `dreggference_program.so` | 339,728 | `0f57442dc12efbd8f33f65d4a8f80669d97212e3f90a9ea93b1395d7f53fcbdd` |
+| `dreggference_darkfba.so` | 27,720 | `baf666739a7868909300e2375b809b9f62218cb4e597fc452c687e235d66be15` |
 | `dreggference_col_dispute.so` | 34,952 | `b3cff58c40d385eddbd0577f66609cbf8b4aef4cb87d4cf57d7200661bb037f6` |

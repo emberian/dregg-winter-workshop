@@ -363,7 +363,7 @@ fn handle_close_account(
             &data[8..40]
         } else if magic == ZCLB_STATE_MAGIC && data.len() >= FIXED_HEADER_LEN {
             &data[OFF_AUTHORITY..OFF_AUTHORITY + 32]
-        } else if (magic == BPSC_STATE_MAGIC || magic == *b"BPSC") && data.len() >= BPSC_STATE_LEN {
+        } else if magic == BPSC_STATE_MAGIC && data.len() >= BPSC_STATE_LEN {
             &data[SC_OFF_AUTHORITY..SC_OFF_AUTHORITY + 32]
         } else {
             return Err(ProgramError::InvalidAccountData);

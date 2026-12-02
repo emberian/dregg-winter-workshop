@@ -12,6 +12,7 @@ pub mod hrw;
 pub mod inference;
 pub mod peer_net;
 pub mod user;
+pub mod wan_pipeline;
 pub mod worker;
 
 use thiserror::Error;
