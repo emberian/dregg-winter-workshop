@@ -74,6 +74,72 @@ impl ZkPasskeyProof {
         let mac_bytes = 16 * mac::REPS;
         Ok(ZkPasskeySize { vole_bytes, p256_bytes, mac_bytes, total_bytes: vole_bytes + p256_bytes + mac_bytes })
     }
+
+    /// Canonical wire encoding (`vole || macs || p256`) matching [`ZkPasskeyProof::size_breakdown`].
+    pub fn to_bytes(
+        &self,
+        sys: &ZkPasskeySystem,
+        stmt: &Statement,
+        params: &panzk_voleith::Params,
+    ) -> Result<Vec<u8>, PasskeyError> {
+        sys.vole.check_statement(stmt)?;
+        params.check_linked(LINK_RBR_BITS).map_err(|e| PasskeyError::Prove(format!("{e:?}")))?;
+        let shape = sys.vole.shape(stmt, params)?;
+        let vole_bytes = self.vole.to_bytes(&shape, params).map_err(|e| PasskeyError::Prove(format!("{e:?}")))?;
+        let p256_bytes = self.p256.to_bytes();
+        let mut out = Vec::with_capacity(vole_bytes.len() + 16 * mac::REPS + p256_bytes.len());
+        out.extend_from_slice(&vole_bytes);
+        for &m in &self.macs {
+            out.extend_from_slice(&m.to_le_bytes());
+        }
+        out.extend_from_slice(&p256_bytes);
+        Ok(out)
+    }
+
+    /// Strict canonical deserialization inverse to [`ZkPasskeyProof::to_bytes`], rejecting
+    /// truncation, trailing bytes, non-canonical field limbs, and non-zero padding bits.
+    pub fn from_bytes(
+        bytes: &[u8],
+        sys: &ZkPasskeySystem,
+        stmt: &Statement,
+        params: &panzk_voleith::Params,
+    ) -> Result<Self, PasskeyError> {
+        sys.vole.check_statement(stmt)?;
+        params
+            .check_linked(LINK_RBR_BITS)
+            .map_err(|e| PasskeyError::Rejected { coprocessor: "vole", reason: format!("{e:?}") })?;
+        let shape = sys
+            .vole
+            .shape(stmt, params)
+            .map_err(|e| PasskeyError::Rejected { coprocessor: "vole", reason: format!("{e:?}") })?;
+        let open_bytes: usize = params
+            .k
+            .iter()
+            .map(|&k| params.seed.bytes() * k + panzk_voleith::ro::DIGEST_BYTES)
+            .sum();
+        let vole_len = 16
+            + panzk_voleith::ro::DIGEST_BYTES
+            + (params.tau() - 1) * shape.lhat.div_ceil(8)
+            + 40 * params.hash_rows
+            + panzk_voleith::ro::DIGEST_BYTES
+            + shape.ell.div_ceil(8)
+            + 80
+            + 4
+            + open_bytes;
+        let mac_len = 16 * mac::REPS;
+        if bytes.len() <= vole_len + mac_len {
+            return Err(PasskeyError::Rejected { coprocessor: "codec", reason: "truncated ZkPasskeyProof".into() });
+        }
+        let vole = panzk_voleith::Proof::from_bytes(&bytes[..vole_len], &shape, params)
+            .map_err(|e| PasskeyError::Rejected { coprocessor: "vole", reason: format!("{e:?}") })?;
+        let mac_slice = &bytes[vole_len..vole_len + mac_len];
+        let macs: [u128; mac::REPS] = core::array::from_fn(|r| {
+            u128::from_le_bytes(mac_slice[16 * r..16 * (r + 1)].try_into().unwrap())
+        });
+        let p256 = ZkPiopProof::from_bytes(&bytes[vole_len + mac_len..])
+            .map_err(|e| PasskeyError::Rejected { coprocessor: "p256-link", reason: format!("{e:?}") })?;
+        Ok(Self { vole, p256, macs })
+    }
 }
 
 /// Zero-knowledge passkey proof system for one WebAuthn statement shape (`cdj_len`, `prefix_len`).
@@ -137,19 +203,58 @@ impl ZkPasskeySystem {
         }));
         let mut whir_rng = XofRng::from_seed(*whir_seed);
 
-        // 1. Commit the binary half (including the 768 shared interface bits and 384 MAC mask bits).
-        let vole_linked = self.vole.commit_linked(stmt, assertion, params, *vole_seed, *masks)?;
-        let vole_com = vole_linked.commitment();
-
-        // 2. Commit P-256 + MAC link over F_p, absorb `vole_com`, squeeze the joint Phase-2
-        //    challenge `ch_p256`, and finish the hiding WHIR proof.
-        let (p256_proof, p256_macs, ch_p256) = EcdsaLinkedCircuit::get()
-            .prove_linked(&qx, &qy, &e, &assertion.sig_r, &assertion.sig_s, &*masks, &vole_com, &mut whir_rng)
+        // 1. Concurrently commit the binary VOLE half and the P-256 hiding WHIR first phase.
+        let p256_circuit = EcdsaLinkedCircuit::get();
+        let (vole_res, p256_opt) = if dsig_field::par::threads() <= 1 {
+            let v = self.vole.commit_linked(stmt, assertion, params, *vole_seed, *masks);
+            let p = p256_circuit.commit_linked(
+                &qx,
+                &qy,
+                &e,
+                &assertion.sig_r,
+                &assertion.sig_s,
+                &*masks,
+                &mut whir_rng,
+            );
+            (v, p)
+        } else {
+            std::thread::scope(|s| {
+                let vh = s.spawn(|| self.vole.commit_linked(stmt, assertion, params, *vole_seed, *masks));
+                let p = p256_circuit.commit_linked(
+                    &qx,
+                    &qy,
+                    &e,
+                    &assertion.sig_r,
+                    &assertion.sig_s,
+                    &*masks,
+                    &mut whir_rng,
+                );
+                (vh.join().expect("vole commit thread"), p)
+            })
+        };
+        let vole_linked = vole_res?;
+        let p256_committed = p256_opt
             .ok_or_else(|| PasskeyError::Witness("P-256 signature failed FIPS 186-5 verification".into()))?;
 
-        // 3. Finish the binary VOLE proof under the exact same joint Phase-2 challenge `ch_p256`.
-        let ch_bytes = link_bytes(ch_p256);
-        let (vole_proof, vole_macs) = vole_linked.finish_with_mac_link(&ch_bytes)?;
+        // 2. Bind `vole_com` into the P-256 transcript and squeeze the joint Phase-2 challenge `ch_p256`.
+        let vole_com = vole_linked.commitment();
+        let p256_p2 = p256_committed.draw_phase2(&vole_com);
+        let p256_macs = *p256_p2.macs();
+        let ch_bytes = link_bytes(p256_p2.challenge());
+
+        // 3. Concurrently finish the binary VOLE proof and the P-256 hiding WHIR opening.
+        let (vole_fin, p256_proof) = if dsig_field::par::threads() <= 1 {
+            let v = vole_linked.finish_with_mac_link(&ch_bytes);
+            let p = p256_p2.finish_linked(&mut whir_rng);
+            (v, p)
+        } else {
+            std::thread::scope(|s| {
+                let vh = s.spawn(|| vole_linked.finish_with_mac_link(&ch_bytes));
+                let p = p256_p2.finish_linked(&mut whir_rng);
+                (vh.join().expect("vole finish thread"), p)
+            })
+        };
+        let (vole_proof, vole_macs) = vole_fin?;
         if vole_macs != p256_macs {
             return Err(PasskeyError::Prove("MAC link mismatch between binary VOLE and P-256 halves".into()));
         }

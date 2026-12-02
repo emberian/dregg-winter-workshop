@@ -147,10 +147,20 @@ pub fn expand_heap(root: &Seed, len: SeedLen, iv: &[u8; 16], tree: u32, k: usize
     let n = 1usize << k;
     let mut heap = vec![[0u8; 32]; 2 * n];
     heap[1] = *root;
-    for node in 1..n {
-        let (l, r) = children(&heap[node], len, iv, tree, node as u32);
-        heap[2 * node] = l;
-        heap[2 * node + 1] = r;
+    for d in 0..k {
+        let start = 1usize << d;
+        let (head, tail) = heap.split_at_mut(2 * start);
+        let parents = &head[start..2 * start];
+        let kids = &mut tail[..2 * start];
+        dsig_field::par::for_each_aligned_chunk_mut(kids, 2, 1024, |off, part| {
+            let p0 = off / 2;
+            for (idx, pair) in part.chunks_exact_mut(2).enumerate() {
+                let p = p0 + idx;
+                let (l, r) = children(&parents[p], len, iv, tree, (start + p) as u32);
+                pair[0] = l;
+                pair[1] = r;
+            }
+        });
     }
     heap
 }
@@ -166,12 +176,22 @@ pub fn reconstruct(siblings: &[Seed], len: SeedLen, iv: &[u8; 16], tree: u32, k:
         heap[node ^ 1] = Some(*s);
         node >>= 1;
     }
-    for node in 1..n {
-        if let Some(s) = heap[node] {
-            let (l, r) = children(&s, len, iv, tree, node as u32);
-            heap[2 * node] = Some(l);
-            heap[2 * node + 1] = Some(r);
-        }
+    for d in 0..k {
+        let start = 1usize << d;
+        let (head, tail) = heap.split_at_mut(2 * start);
+        let parents = &head[start..2 * start];
+        let kids = &mut tail[..2 * start];
+        dsig_field::par::for_each_aligned_chunk_mut(kids, 2, 1024, |off, part| {
+            let p0 = off / 2;
+            for (idx, pair) in part.chunks_exact_mut(2).enumerate() {
+                let p = p0 + idx;
+                if let Some(s) = parents[p] {
+                    let (l, r) = children(&s, len, iv, tree, (start + p) as u32);
+                    pair[0] = Some(l);
+                    pair[1] = Some(r);
+                }
+            }
+        });
     }
     heap.split_off(n)
 }
@@ -219,9 +239,36 @@ pub fn convert(k: usize, nw: usize, mut fill: impl FnMut(usize, &mut [u64])) -> 
     (cur, cols)
 }
 
+fn convert_par(k: usize, nw: usize, fill: impl Fn(usize, &mut [u64]) + Sync) -> (Vec<u64>, Vec<Vec<u64>>) {
+    if k < 10 || dsig_field::par::threads() <= 1 {
+        return convert(k, nw, |j, r| fill(j, r));
+    }
+    let split = 4usize;
+    let k_lo = k - split;
+    let mut parts = dsig_field::par::map_range(1 << split, 1, |c| {
+        convert(k_lo, nw, |j_lo, r| fill((c << k_lo) | j_lo, r))
+    });
+    let mut total = vec![0u64; nw];
+    let mut cols = vec![vec![0u64; nw]; k];
+    for (c, (u_c, cols_c)) in parts.iter_mut().enumerate() {
+        xor_into(&mut total, u_c);
+        for (b, col_b) in cols_c.iter_mut().enumerate() {
+            xor_into(&mut cols[b], col_b);
+            col_b.zeroize();
+        }
+        for d in 0..split {
+            if (c >> d) & 1 == 1 {
+                xor_into(&mut cols[k_lo + d], u_c);
+            }
+        }
+        u_c.zeroize();
+    }
+    (total, cols)
+}
+
 /// The prover's small VOLE of one tree: `(u_i, V_i[0..k])` from the leaf seeds.
 pub fn small_vole_prover(seeds: &[Seed], len: SeedLen, iv: &[u8; 16], tree: u32, lhat: usize, k: usize) -> (Vec<u64>, Vec<Vec<u64>>) {
-    convert(k, words(lhat), |j, r| {
+    convert_par(k, words(lhat), |j, r| {
         prg(&seeds[j], len, iv, tree, r);
         mask_tail(r, lhat);
     })
@@ -232,7 +279,7 @@ pub fn small_vole_prover(seeds: &[Seed], len: SeedLen, iv: &[u8; 16], tree: u32,
 /// `j_b + h_b`), the hidden leaf (at `j' = 0`) being zero.
 #[allow(clippy::too_many_arguments)]
 pub fn small_vole_verifier(seeds: &[Option<Seed>], len: SeedLen, iv: &[u8; 16], tree: u32, lhat: usize, k: usize, hidden: usize) -> Vec<Vec<u64>> {
-    convert(k, words(lhat), |j, r| match &seeds[j ^ hidden] {
+    convert_par(k, words(lhat), |j, r| match &seeds[j ^ hidden] {
         Some(sd) => {
             prg(sd, len, iv, tree, r);
             mask_tail(r, lhat);
@@ -242,26 +289,67 @@ pub fn small_vole_verifier(seeds: &[Option<Seed>], len: SeedLen, iv: &[u8; 16], 
     .1
 }
 
+/// In-register 64×64 bit matrix transpose (`m'[b]` bit `a` = `m[a]` bit `b`).
+#[inline]
+fn transpose64(m: &mut [u64; 64]) {
+    const MASKS: [u64; 6] = [
+        0x5555_5555_5555_5555,
+        0x3333_3333_3333_3333,
+        0x0f0f_0f0f_0f0f_0f0f,
+        0x00ff_00ff_00ff_00ff,
+        0x0000_ffff_0000_ffff,
+        0x0000_0000_ffff_ffff,
+    ];
+    for (stage, &mask) in MASKS.iter().enumerate() {
+        let shift = 1usize << stage;
+        let mut base = 0;
+        while base < 64 {
+            for i in base..base + shift {
+                let j = i + shift;
+                let t = ((m[i] >> shift) ^ m[j]) & mask;
+                m[i] ^= t << shift;
+                m[j] ^= t;
+            }
+            base += 2 * shift;
+        }
+    }
+}
+
 /// Transpose `cols` (column `c` a vector of `lhat` bits) into `lhat` field elements, element
 /// `t` having basis coordinate `c` equal to bit `t` of column `c`.
 pub fn transpose(cols: &[&[u64]], lhat: usize) -> Vec<Gf> {
     assert!(cols.len() <= FIELD_BITS);
-    let mut out = vec![[0u64; FIELD_WORDS]; lhat];
-    for (c, col) in cols.iter().enumerate() {
-        let (limb, bit) = (c / 64, c % 64);
-        for (wi, &word) in col.iter().enumerate() {
-            let mut x = word;
-            while x != 0 {
-                let b = x.trailing_zeros() as usize;
-                let t = 64 * wi + b;
-                if t < lhat {
-                    out[t][limb] |= 1u64 << bit;
+    let mut out = vec![Gf::ZERO; lhat];
+    if lhat == 0 || cols.is_empty() {
+        return out;
+    }
+    dsig_field::par::for_each_aligned_chunk_mut(&mut out, 64, 8, |row_off, part| {
+        let wi0 = row_off / 64;
+        for (bi, row_chunk) in part.chunks_mut(64).enumerate() {
+            let wi = wi0 + bi;
+            let mut words_blk = [[0u64; FIELD_WORDS]; 64];
+            for limb in 0..FIELD_WORDS {
+                let c_start = 64 * limb;
+                if c_start >= cols.len() {
+                    break;
                 }
-                x &= x - 1;
+                let c_cnt = (cols.len() - c_start).min(64);
+                let mut m = [0u64; 64];
+                for bit in 0..c_cnt {
+                    m[bit] = cols[c_start + bit].get(wi).copied().unwrap_or(0);
+                }
+                transpose64(&mut m);
+                for (r, &w) in m[..row_chunk.len()].iter().enumerate() {
+                    words_blk[r][limb] = w;
+                }
+            }
+            let r_cnt = row_chunk.len();
+            for (dst, w) in row_chunk.iter_mut().zip(&words_blk[..r_cnt]) {
+                *dst = from_words(w);
             }
         }
-    }
-    out.iter().map(|w| from_words(w)).collect()
+    });
+    out
 }
 
 /// The consistency hash with `r` rows: `H(x) = (sum_i alpha_{j,i} y_i)_{j < r} + x1`, where
@@ -302,22 +390,37 @@ impl VoleHash {
         self.alpha.len()
     }
 
+    pub fn blocks(&self) -> usize {
+        self.blocks
+    }
+
     /// `alpha[j][i]`: row `j`'s key for block `i` of `x0`.
     pub fn alpha(&self) -> &[Vec<Gf>] {
         &self.alpha
     }
 
-    /// The `5 r` words of `H(x)`.
-    pub fn hash(&self, x: &[u64]) -> Vec<u64> {
-        let y: Vec<Gf> = (0..self.blocks).map(|i| from_words(&x[FIELD_WORDS * i..])).collect();
+    /// Write the `5 r` words of `H(x)` into `out` using caller-supplied `y_buf` (`self.blocks` elements).
+    pub fn hash_into(&self, x: &[u64], y_buf: &mut [Gf], out: &mut [u64]) {
+        assert_eq!(y_buf.len(), self.blocks);
+        assert_eq!(out.len(), FIELD_WORDS * self.rows());
+        for (i, slot) in y_buf.iter_mut().enumerate() {
+            *slot = from_words(&x[FIELD_WORDS * i..]);
+        }
         let x1 = FIELD_WORDS * self.blocks;
-        let mut out = Vec::with_capacity(FIELD_WORDS * self.rows());
         for (j, a) in self.alpha.iter().enumerate() {
-            let h = dot(a, &y);
+            let h = dot(a, y_buf);
+            let dst = &mut out[FIELD_WORDS * j..FIELD_WORDS * (j + 1)];
             for (k, c) in h.0.iter().enumerate() {
-                out.push(c.0 ^ x[x1 + FIELD_WORDS * j + k]);
+                dst[k] = c.0 ^ x[x1 + FIELD_WORDS * j + k];
             }
         }
+    }
+
+    /// The `5 r` words of `H(x)`.
+    pub fn hash(&self, x: &[u64]) -> Vec<u64> {
+        let mut y_buf = vec![Gf::ZERO; self.blocks];
+        let mut out = vec![0u64; FIELD_WORDS * self.rows()];
+        self.hash_into(x, &mut y_buf, &mut out);
         out
     }
 }
@@ -421,5 +524,35 @@ mod tests {
         x3[15] ^= 1 << 9;
         let h3 = h.hash(&x3);
         assert_eq!(h3[0] ^ hx[0], 1 << 9);
+    }
+
+    #[test]
+    fn block_transpose_matches_bitwise_definition() {
+        for ncols in [0usize, 1, 63, 64, 65, 121, 250, 320] {
+            for lhat in [0usize, 1, 63, 64, 65, 199, 320] {
+                let nw = words(lhat);
+                let cols_owned: Vec<Vec<u64>> = (0..ncols)
+                    .map(|c| {
+                        let mut v: Vec<u64> = (0..nw as u64)
+                            .map(|w| (c as u64 * 0x9e37_79b9 + w + 1).wrapping_mul(0xbf58_476d_1ce4_e5b9))
+                            .collect();
+                        mask_tail(&mut v, lhat);
+                        v
+                    })
+                    .collect();
+                let refs: Vec<&[u64]> = cols_owned.iter().map(Vec::as_slice).collect();
+                let got = transpose(&refs, lhat);
+                assert_eq!(got.len(), lhat);
+                for (t, g) in got.iter().enumerate() {
+                    let mut want = [0u64; FIELD_WORDS];
+                    for (c, col) in cols_owned.iter().enumerate() {
+                        if (col[t / 64] >> (t % 64)) & 1 == 1 {
+                            want[c / 64] |= 1u64 << (c % 64);
+                        }
+                    }
+                    assert_eq!(*g, from_words(&want), "ncols={ncols} lhat={lhat} row={t}");
+                }
+            }
+        }
     }
 }

@@ -22,9 +22,8 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use dsig_realcrypto::sha256::{H0, compress, pad, sha256 as native_sha256};
-use panzk_xorand::{Circuit, Lin, Row, sha256, sha256_block_wire, sha256_hin_wire, sha256_inputs_words};
+use panzk_xorand::{Circuit, Lin, Row, sha256, sha256_block_wire, sha256_hin_wire};
 
-use crate::cdj_xorand;
 use crate::schedule::{Event, Schedule};
 use crate::statement::{AUTH_DATA_LEN, Assertion, COSE_KEY_LEN, Statement, le_words};
 use crate::PasskeyError;
@@ -33,6 +32,9 @@ use crate::statement::{COSE_CONSTANTS, COSE_X, COSE_Y};
 
 const MSG_LEN: usize = AUTH_DATA_LEN + 32;
 const KEY_LEN: usize = COSE_KEY_LEN + 32;
+
+/// Statement-dependent 64-bit glue input words (`base`, `key_commitment[0..4]`, `stored_sign_count`, `require_uv`).
+const STMT_INPUT_WORDS: usize = 7;
 
 /// Bits of each number P-256 shares with this half.
 pub const SHARED_NUMBER_BITS: usize = 256;
@@ -63,44 +65,63 @@ fn konst(b: bool) -> Lin {
     Lin { c: b, ws: vec![] }
 }
 
-/// The claim `a = b`.
-fn eq(a: &Lin, b: &Lin) -> (Lin, bool) {
-    (Lin { c: a.c ^ b.c, ws: a.ws.iter().chain(&b.ws).copied().collect() }, false)
+fn dedup_lin(mut l: Lin) -> Lin {
+    if l.ws.len() > 1 {
+        l.ws.sort_unstable();
+        let mut out = Vec::with_capacity(l.ws.len());
+        let mut i = 0;
+        while i < l.ws.len() {
+            if i + 1 < l.ws.len() && l.ws[i] == l.ws[i + 1] {
+                i += 2;
+            } else {
+                out.push(l.ws[i]);
+                i += 1;
+            }
+        }
+        l.ws = out;
+    }
+    l
 }
 
-fn remap(l: &Lin, f: impl Fn(usize) -> usize) -> Lin {
-    Lin { c: l.c, ws: l.ws.iter().map(|&w| f(w as usize) as u32).collect() }
+fn subst_lin(l: &Lin, map_wire: impl Fn(usize) -> Lin) -> Lin {
+    let mut c = l.c;
+    let mut ws = Vec::with_capacity(l.ws.len());
+    for &w in &l.ws {
+        let rep = map_wire(w as usize);
+        c ^= rep.c;
+        ws.extend_from_slice(&rep.ws);
+    }
+    dedup_lin(Lin { c, ws })
 }
 
 /// A 64-bit word as forms, bit `i` first.
 type Word = Vec<Lin>;
-
-/// The three hashed messages: `(call, length)`.
-const HASHED: [(usize, usize); 3] = [(CALL_SHA_CDJ, 0), (CALL_SHA_MSG, MSG_LEN), (CALL_SHA_KEY, KEY_LEN)];
 
 /// The binary half for one statement shape, public prefix, and RP ID hash.
 pub struct VoleSystem {
     sched: Schedule,
     prefix: Vec<u8>,
     rp_id_hash: [u8; 32],
-    cdj_skip_blocks: usize,
-    cdj_init_h: [u32; 8],
     prog: &'static Circuit,
-    cdj: Circuit,
     circuit: Circuit,
-    /// First wire of each part of the merged circuit's inputs.
+    /// First wire of `mem0` in the deduplicated circuit's inputs.
     mem0: usize,
-    s0: usize,
-    d0: usize,
     /// The MAC mask's input wires.
     b0: usize,
     inputs: usize,
-    /// First active block of each hashed message, and its active block count.
-    blocks: [(usize, usize); 3],
+    /// First row output wire of `prog` inside `self.circuit`.
+    prog_row0: usize,
+    /// Shared `(qx, qy, e)` forms (`768` bits, LSB-first per 32-byte big-endian number).
+    shared: Vec<Lin>,
+    /// Public prefix / constant memory reads checked in `claims`.
+    const_claims: Vec<(Lin, bool)>,
 }
 
 impl VoleSystem {
-    /// Build the compact zero-knowledge binary half for `stmt`.
+    /// Build the compact zero-knowledge binary half for `stmt`, deduplicating redundant input wires
+    /// (`s0` SHA-256 block/chaining wires, `d0` suffix DFA input wires, and `prog` load-response /
+    /// constant input words) directly to `mem0` and upstream coprocessor outputs before constant
+    /// propagation.
     pub fn new(stmt: &Statement) -> Result<Self, PasskeyError> {
         let art = |s: &str| PasskeyError::Artifact(s.into());
         let prefix = stmt.prefix();
@@ -112,7 +133,8 @@ impl VoleSystem {
         let cdj = crate::glue_gen::build_cdj_xorand_after_prefix(crate::artifacts::cdj_dfa(), &prefix, stmt.cdj_len)
             .map_err(PasskeyError::Artifact)?;
         let sh = sched.shape;
-        if prog.inputs() != 64 * (sh.nvars + 2) {
+        let io = sh.nvars + 2;
+        if prog.inputs() != 64 * io {
             return Err(art("the lowered glue's inputs are not the program's state"));
         }
 
@@ -124,93 +146,287 @@ impl VoleSystem {
             compress(&mut cdj_init_h, &block);
         }
 
-        let sha = sha256();
-        let lens = [sh.cdj_len, MSG_LEN, KEY_LEN];
-        let mut blocks = [(0, 0); 3];
-        let mut nb = 0;
-        for (k, &len) in lens.iter().enumerate() {
-            let total_n = pad(&vec![0u8; len]).len();
-            let active_n = if k == 0 { total_n - cdj_skip_blocks } else { total_n };
-            blocks[k] = (nb, active_n);
-            nb += active_n;
+        let mem0 = 64 * STMT_INPUT_WORDS;
+        let b0 = mem0 + 64 * sh.input_cells;
+        let inputs = b0 + MASK_BITS;
+
+        let log_cells = (sh.cells_used + 1).next_power_of_two().trailing_zeros() as usize;
+        let n_cells = 1usize << log_cells;
+        let mut mem: Vec<Word> = vec![vec![konst(false); 64]; n_cells];
+        for (c, cell) in mem.iter_mut().enumerate().take(sh.input_cells) {
+            *cell = (0..64).map(|b| wire(mem0 + 64 * c + b)).collect();
         }
 
-        let p_in = prog.inputs();
-        let mem0 = p_in;
-        let s0 = mem0 + 64 * sh.input_cells;
-        let d0 = s0 + 768 * nb;
-        let b0 = d0 + cdj.inputs();
-        let inputs = b0 + MASK_BITS;
-        let (p_rows, s_rows) = (prog.rows().len(), sha.rows().len());
-        let pw = |w: usize| if w < p_in { w } else { inputs + (w - p_in) };
-        let sw = |b: usize, w: usize| if w < 768 { s0 + 768 * b + w } else { inputs + p_rows + s_rows * b + (w - 768) };
-        let dw = |w: usize| if w < cdj.inputs() { d0 + w } else { inputs + p_rows + s_rows * nb + (w - cdj.inputs()) };
-        let rows = p_rows + s_rows * nb + cdj.rows().len();
-        let mut combined = Vec::with_capacity(rows);
-        let mut row = |out: usize, a, b, c| combined.push(Row { out: out as u32, a, b, c });
-        for r in prog.rows() {
-            row(pw(r.out as usize), remap(&r.a, pw), remap(&r.b, pw), remap(&r.c, pw));
-        }
-        for b in 0..nb {
-            for r in sha.rows() {
-                let f = |w| sw(b, w);
-                row(f(r.out as usize), remap(&r.a, f), remap(&r.b, f), remap(&r.c, f));
+        let sha = sha256();
+        let s_rows = sha.rows().len();
+        let mut combined: Vec<Row> = Vec::new();
+
+        let emit_sha_call = |f: usize,
+                             msg_len: usize,
+                             reads_f: &[Word],
+                             combined: &mut Vec<Row>|
+         -> Vec<Word> {
+            let skip = if f == CALL_SHA_CDJ { cdj_skip_blocks } else { 0 };
+            let init_h = if f == CALL_SHA_CDJ { cdj_init_h } else { H0 };
+            let padded_blocks = pad(&vec![0u8; msg_len]);
+            let padded: Vec<u8> = padded_blocks.concat();
+            let active_n = padded_blocks.len() - skip;
+            let mut prev_out: Option<Vec<Lin>> = None;
+            for b in 0..active_n {
+                let mut in_forms = vec![konst(false); 768];
+                for t in 0..16 {
+                    for j in 0..32 {
+                        let p = sha256_block_wire(t, j);
+                        let d = 64 * (skip + b) + 4 * t + 3 - j / 8;
+                        in_forms[p] = if d >= msg_len {
+                            konst((padded[d] >> (j % 8)) & 1 == 1)
+                        } else {
+                            Self::read_bit(reads_f, d, j % 8).clone()
+                        };
+                    }
+                }
+                for i in 0..8 {
+                    for j in 0..32 {
+                        let hin = sha256_hin_wire(i, j);
+                        in_forms[hin] = match &prev_out {
+                            None => konst((init_h[i] >> j) & 1 == 1),
+                            Some(out_bits) => out_bits[32 * i + j].clone(),
+                        };
+                    }
+                }
+                let blk_row0 = inputs + combined.len();
+                let map_sw = |w: usize| -> Lin {
+                    if w < 768 { in_forms[w].clone() } else { wire(blk_row0 + (w - 768)) }
+                };
+                for r in sha.rows() {
+                    combined.push(Row {
+                        out: (blk_row0 + (r.out as usize - 768)) as u32,
+                        a: subst_lin(&r.a, &map_sw),
+                        b: subst_lin(&r.b, &map_sw),
+                        c: subst_lin(&r.c, &map_sw),
+                    });
+                }
+                debug_assert_eq!(inputs + combined.len(), blk_row0 + s_rows);
+                prev_out = Some(sha.outputs().iter().map(|o| subst_lin(o, &map_sw)).collect());
+            }
+            let final_bits = prev_out.expect("at least one active SHA-256 block");
+            (0..4)
+                .map(|word| {
+                    (0..64)
+                        .map(|bit| {
+                            let d = 8 * word + bit / 8;
+                            let (i, j) = (d / 4, 8 * (3 - d % 4) + bit % 8);
+                            final_bits[32 * i + j].clone()
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+
+        // Guard: verify no Load reads a cell written by Store or CALL_SHA_MSG, so DAG order
+        // `(CALL_SHA_CDJ, CALL_SHA_KEY) -> prog -> CALL_SHA_MSG -> cdj` is exact.
+        let mut late_cells = vec![false; n_cells];
+        for e in &sched.events {
+            match *e {
+                Event::Store { cell, .. } => late_cells[cell] = true,
+                Event::Write { f: CALL_SHA_MSG, cell, .. } => late_cells[cell] = true,
+                Event::Load { cell, .. } if late_cells[cell] => {
+                    return Err(art("schedule loads from a cell written by Store or CALL_SHA_MSG"));
+                }
+                _ => {}
             }
         }
-        for r in cdj.rows() {
-            row(dw(r.out as usize), remap(&r.a, dw), remap(&r.b, dw), remap(&r.c, dw));
+
+        // 1. Emit `CALL_SHA_CDJ` and `CALL_SHA_KEY` directly from `mem0`, and write coprocessor
+        //    constants `1` for `CALL_P256` and `CALL_JSON`.
+        let reads_cdj: Vec<Word> = sched.reads(CALL_SHA_CDJ).into_iter().map(|(_, e)| mem[e.cell()].clone()).collect();
+        let digest_cdj = emit_sha_call(CALL_SHA_CDJ, sh.cdj_len, &reads_cdj, &mut combined);
+        for (_, e) in sched.writes(CALL_SHA_CDJ) {
+            if let Event::Write { cell, word, .. } = e {
+                mem[cell] = digest_cdj[word].clone();
+            }
         }
-        let raw_circuit = Circuit::from_rows(inputs, combined, Vec::new()).map_err(|e| PasskeyError::Artifact(format!("{e:?}")))?;
+
+        let reads_key: Vec<Word> = sched.reads(CALL_SHA_KEY).into_iter().map(|(_, e)| mem[e.cell()].clone()).collect();
+        let digest_key = emit_sha_call(CALL_SHA_KEY, KEY_LEN, &reads_key, &mut combined);
+        for (_, e) in sched.writes(CALL_SHA_KEY) {
+            if let Event::Write { cell, word, .. } = e {
+                mem[cell] = digest_key[word].clone();
+            }
+        }
+
+        for f in [CALL_P256, CALL_JSON] {
+            for (_, e) in sched.writes(f) {
+                mem[e.cell()] = (0..64).map(|b| konst(b == 0)).collect();
+            }
+        }
+
+        // 2. Build `prog`'s input forms (wiring loads directly to `mem[cell]` and constants directly)
+        //    and emit `prog.rows()`.
+        let p_in = prog.inputs();
+        let mut prog_in = vec![konst(false); p_in];
+        let mut set_word_wires = |word: usize, in_slot: usize| {
+            for b in 0..64 {
+                prog_in[64 * word + b] = wire(64 * in_slot + b);
+            }
+        };
+        let v = sched.vars;
+        set_word_wires(v.base, 0);
+        for i in 0..4 {
+            set_word_wires(v.key_commitment + i, 1 + i);
+        }
+        set_word_wires(v.stored, 5);
+        set_word_wires(v.require_uv, 6);
+
+        let set_word_const = |prog_in: &mut [Lin], word: usize, val: u64| {
+            for b in 0..64 {
+                prog_in[64 * word + b] = konst((val >> b) & 1 == 1);
+            }
+        };
+        for (i, &val) in le_words(&rp_id_hash, 4).iter().enumerate() {
+            set_word_const(&mut prog_in, v.rp_id_hash + i, val);
+        }
+        for (i, &val) in le_words(&prefix, sh.pw).iter().enumerate() {
+            set_word_const(&mut prog_in, v.prefix + i, val);
+        }
+        set_word_const(&mut prog_in, sh.nvars + 1, 1);
+
+        for e in &sched.events {
+            if let Event::Load { r, cell, .. } = *e {
+                for b in 0..64 {
+                    prog_in[64 * r + b] = mem[cell][b].clone();
+                }
+            }
+        }
+
+        let prog_row0 = inputs + combined.len();
+        let map_pw = |w: usize| -> Lin {
+            if w < p_in { prog_in[w].clone() } else { wire(prog_row0 + (w - p_in)) }
+        };
+        for r in prog.rows() {
+            combined.push(Row {
+                out: (prog_row0 + (r.out as usize - p_in)) as u32,
+                a: subst_lin(&r.a, &map_pw),
+                b: subst_lin(&r.b, &map_pw),
+                c: subst_lin(&r.c, &map_pw),
+            });
+        }
+        let prog_out_first = prog.wires() - p_in - 64 * io;
+        for e in &sched.events {
+            if let Event::Store { qv, cell, .. } = *e {
+                mem[cell] = (0..64).map(|b| wire(prog_row0 + prog_out_first + 64 * qv + b)).collect();
+            }
+        }
+
+        // 3. Emit `CALL_SHA_MSG` (`authData || SHA-256(clientDataJSON)`).
+        let reads_msg: Vec<Word> = sched.reads(CALL_SHA_MSG).into_iter().map(|(_, e)| mem[e.cell()].clone()).collect();
+        let digest_msg = emit_sha_call(CALL_SHA_MSG, MSG_LEN, &reads_msg, &mut combined);
+        for (_, e) in sched.writes(CALL_SHA_MSG) {
+            if let Event::Write { cell, word, .. } = e {
+                mem[cell] = digest_msg[word].clone();
+            }
+        }
+
+        // 4. Emit `cdj` suffix automaton directly over `CALL_JSON` suffix bytes.
+        let reads_json: Vec<Word> = sched.reads(CALL_JSON).into_iter().map(|(_, e)| mem[e.cell()].clone()).collect();
+        let cdj_in_len = cdj.inputs();
+        let mut cdj_in = Vec::with_capacity(cdj_in_len);
+        for d in sh.prefix_len..sh.cdj_len {
+            for j in 0..8 {
+                cdj_in.push(Self::read_bit(&reads_json, d, j).clone());
+            }
+        }
+        debug_assert_eq!(cdj_in.len(), cdj_in_len);
+        let cdj_row0 = inputs + combined.len();
+        let map_dw = |w: usize| -> Lin {
+            if w < cdj_in_len { cdj_in[w].clone() } else { wire(cdj_row0 + (w - cdj_in_len)) }
+        };
+        for r in cdj.rows() {
+            combined.push(Row {
+                out: (cdj_row0 + (r.out as usize - cdj_in_len)) as u32,
+                a: subst_lin(&r.a, &map_dw),
+                b: subst_lin(&r.b, &map_dw),
+                c: subst_lin(&r.c, &map_dw),
+            });
+        }
+        let cdj_accept = subst_lin(&cdj.outputs()[0], &map_dw);
+
+        // 5. Collect constant claims and P-256 shared `(qx, qy, e)` forms.
+        let reads_p256: Vec<Word> = sched.reads(CALL_P256).into_iter().map(|(_, e)| mem[e.cell()].clone()).collect();
+        let mut const_claims = Vec::new();
+        for d in 0..(64 * cdj_skip_blocks) {
+            let byte = prefix[d];
+            for j in 0..8 {
+                const_claims.push((Self::read_bit(&reads_cdj, d, j).clone(), (byte >> j) & 1 == 1));
+            }
+        }
+        for d in 0..sh.prefix_len {
+            let byte = prefix[d];
+            for j in 0..8 {
+                const_claims.push((Self::read_bit(&reads_json, d, j).clone(), (byte >> j) & 1 == 1));
+            }
+        }
+        for (off, byte) in COSE_CONSTANTS {
+            for j in 0..8 {
+                const_claims.push((Self::read_bit(&reads_p256, off, j).clone(), (byte >> j) & 1 == 1));
+            }
+        }
+        let number = |first: usize| -> Vec<Lin> {
+            (0..SHARED_NUMBER_BITS).map(|k| Self::read_bit(&reads_p256, first + 31 - k / 8, k % 8).clone()).collect()
+        };
+        let mut shared = number(COSE_X);
+        shared.extend(number(COSE_Y));
+        shared.extend(number(80));
+
+        let raw_circuit = Circuit::from_rows(inputs, combined, vec![cdj_accept])
+            .map_err(|e| PasskeyError::Artifact(format!("{e:?}")))?;
 
         let mut sys = Self {
             sched,
             prefix,
             rp_id_hash,
-            cdj_skip_blocks,
-            cdj_init_h,
             prog,
-            cdj,
             circuit: raw_circuit,
             mem0,
-            s0,
-            d0,
             b0,
             inputs,
-            blocks,
+            prog_row0,
+            shared,
+            const_claims,
         };
-        let inv_fixed = sys.invariant_fixed();
-        sys.circuit = crate::glue_gen::simplify_circuit_with_fixed(&sys.circuit, &inv_fixed);
+        let mut simp_fixed = sys.invariant_fixed();
+        for b in 0..(3 + sys.log_cells()) {
+            simp_fixed.push((b as u32, false));
+        }
+        let mut live_roots = Vec::new();
+        for b in 0..64 {
+            live_roots.push(sys.out_bit(sys.sched.vars.result, b));
+            live_roots.push(sys.out_bit(sh.nvars + 1, b));
+        }
+        for e in &sys.sched.events {
+            for b in 0..64 {
+                live_roots.push(sys.out_bit(e.request(), b));
+            }
+        }
+        live_roots.extend(sys.const_claims.iter().map(|(l, _)| l.clone()));
+        live_roots.extend(sys.shared.iter().cloned());
+        sys.circuit = crate::glue_gen::simplify_circuit_with_fixed_and_roots(&sys.circuit, &simp_fixed, &live_roots);
         Ok(sys)
     }
 
-    /// Input wires that are unconditionally fixed for every statement matching this system's
-    /// `(shape, prefix, rp_id_hash)`: SHA-256 initial states, SHA-256 padding bytes, public
-    /// `prefix` tail bytes, `rpIdHash` bytes in `msg` block 0, `COSE_CONSTANTS` in `key` block 0,
-    /// and constant glue inputs (`v_r`, `v_p`, `ok_in = 1`, zero non-load variables).
+    /// Input wires of `mem0` unconditionally fixed for every valid assertion matching this system's
+    /// `(shape, prefix, rp_id_hash)`: `authData[0..32]` (`rpIdHash`), `clientDataJSON[0..prefix_len]`
+    /// (`self.prefix`), `COSE_CONSTANTS`, and zero word-alignment padding bytes of `le_words`.
     fn invariant_fixed(&self) -> Vec<(u32, bool)> {
         let sh = self.sched.shape;
         let mut fixed = Vec::new();
-        let fix_word = |fixed: &mut Vec<(u32, bool)>, at: usize, v: u64| {
-            (0..64).for_each(|i| fixed.push(((at + i) as u32, (v >> i) & 1 == 1)))
-        };
-
-        // Glue inputs independent of `(base, key_commitment, stored_sign_count, require_uv)`.
-        let r_words = le_words(&self.rp_id_hash, 4);
-        let p_words = le_words(&self.prefix, sh.pw);
-        for (i, &val) in r_words.iter().enumerate() {
-            fix_word(&mut fixed, 64 * (self.sched.vars.rp_id_hash + i), val);
-        }
-        for (i, &val) in p_words.iter().enumerate() {
-            fix_word(&mut fixed, 64 * (self.sched.vars.prefix + i), val);
-        }
-        fix_word(&mut fixed, 64 * (sh.nvars + 1), 1);
-
-        // Public bytes of `mem0`: `authData[0..32]` (`rpIdHash`), `clientDataJSON[0..prefix_len]`
-        // (`self.prefix`), and the 13 ES256 `COSE_CONSTANTS` bytes in `cose_key`.
         for (d, &byte) in self.rp_id_hash.iter().enumerate() {
             for j in 0..8 {
                 fixed.push(((self.mem0 + 8 * d + j) as u32, (byte >> j) & 1 == 1));
             }
+        }
+        for bit in (8 * AUTH_DATA_LEN)..(64 * 5) {
+            fixed.push(((self.mem0 + bit) as u32, false));
         }
         let cdj_mem_base = self.mem0 + 64 * 5;
         for (d, &byte) in self.prefix.iter().enumerate() {
@@ -218,55 +434,19 @@ impl VoleSystem {
                 fixed.push(((cdj_mem_base + 8 * d + j) as u32, (byte >> j) & 1 == 1));
             }
         }
+        for bit in (8 * sh.cdj_len)..(64 * sh.cdj_cells) {
+            fixed.push(((cdj_mem_base + bit) as u32, false));
+        }
         let key_mem_base = self.mem0 + 64 * (5 + sh.cdj_cells);
         for &(off, byte) in &COSE_CONSTANTS {
             for j in 0..8 {
                 fixed.push(((key_mem_base + 8 * off + j) as u32, (byte >> j) & 1 == 1));
             }
         }
-
-        // SHA-256 fixed IVs, public bytes, and padding bytes.
-        for (k, &(f, base_len)) in HASHED.iter().enumerate() {
-            let len = if f == CALL_SHA_CDJ { sh.cdj_len } else { base_len };
-            let padded: Vec<u8> = pad(&vec![0u8; len]).concat();
-            let (b0, n) = self.blocks[k];
-            let skip = if f == CALL_SHA_CDJ { self.cdj_skip_blocks } else { 0 };
-            let init_h = if f == CALL_SHA_CDJ { self.cdj_init_h } else { H0 };
-            for b in 0..n {
-                for t in 0..16 {
-                    for j in 0..32 {
-                        let p = self.sw(b0 + b, sha256_block_wire(t, j));
-                        let d = 64 * (skip + b) + 4 * t + 3 - j / 8;
-                        if let Some(byte) = self.fixed_sha_byte(f, len, &padded, d) {
-                            fixed.push((p as u32, (byte >> (j % 8)) & 1 == 1));
-                        }
-                    }
-                }
-                if b == 0 {
-                    for i in 0..8 {
-                        for j in 0..32 {
-                            let hin = self.sw(b0, sha256_hin_wire(i, j));
-                            fixed.push((hin as u32, (init_h[i] >> j) & 1 == 1));
-                        }
-                    }
-                }
-            }
+        for bit in (8 * KEY_LEN)..(64 * 14) {
+            fixed.push(((key_mem_base + bit) as u32, false));
         }
         fixed
-    }
-
-    /// Returns the public constant byte at message offset `d` of hash call `f`, if unconditionally
-    /// fixed by `(shape, prefix, rp_id_hash)` or SHA-256 padding / ES256 COSE constants.
-    fn fixed_sha_byte(&self, f: usize, len: usize, padded: &[u8], d: usize) -> Option<u8> {
-        if d >= len {
-            return Some(padded[d]);
-        }
-        match f {
-            CALL_SHA_CDJ if d < self.prefix.len() => Some(self.prefix[d]),
-            CALL_SHA_MSG if d < 32 => Some(self.rp_id_hash[d]),
-            CALL_SHA_KEY => COSE_CONSTANTS.iter().find(|&&(off, _)| off == d).map(|&(_, b)| b),
-            _ => None,
-        }
     }
 
     pub fn circuit(&self) -> &Circuit {
@@ -319,69 +499,11 @@ impl VoleSystem {
         self.circuit.sat(w) && fixed.iter().all(|&(i, b)| w[i as usize] == b) && claims.iter().all(|(l, b)| l.eval(w) == *b)
     }
 
-    fn pw(&self, w: usize) -> usize {
-        let p_in = self.prog.inputs();
-        if w < p_in { w } else { self.inputs + (w - p_in) }
-    }
-
-    fn sw(&self, b: usize, w: usize) -> usize {
-        let p_rows = self.prog.rows().len();
-        if w < 768 { self.s0 + 768 * b + w } else { self.inputs + p_rows + sha256().rows().len() * b + (w - 768) }
-    }
-
-    fn dw(&self, w: usize) -> usize {
-        let nb: usize = self.blocks.iter().map(|b| b.1).sum();
-        let base = self.inputs + self.prog.rows().len() + sha256().rows().len() * nb;
-        if w < self.cdj.inputs() { self.d0 + w } else { base + (w - self.cdj.inputs()) }
-    }
-
     /// Bit `bit` of the program's output word `word`.
     fn out_bit(&self, word: usize, bit: usize) -> Lin {
-        let first = self.prog.wires() - 64 * self.io();
-        wire(self.pw(first + 64 * word + bit))
-    }
-
-    /// The output of the last block of hashed message `k`, as the 4 words the call writes.
-    fn digest_words(&self, k: usize) -> Vec<Word> {
-        let sha = sha256();
-        let (b0, n) = self.blocks[k];
-        let last = b0 + n - 1;
-        (0..4)
-            .map(|word| {
-                (0..64)
-                    .map(|bit| {
-                        let d = 8 * word + bit / 8;
-                        let (i, j) = (d / 4, 8 * (3 - d % 4) + bit % 8);
-                        remap(&sha.outputs()[32 * i + j], |w| self.sw(last, w))
-                    })
-                    .collect()
-            })
-            .collect()
-    }
-
-    /// Replay the schedule over forms: each load's response and each call's reads, in order.
-    fn replay(&self) -> (Vec<Option<Word>>, [Vec<Word>; 5]) {
-        let sh = self.sched.shape;
-        let mut mem: Vec<Word> = vec![vec![konst(false); 64]; self.cells()];
-        for (c, cell) in mem.iter_mut().enumerate().take(sh.input_cells) {
-            *cell = (0..64).map(|b| wire(self.mem0 + 64 * c + b)).collect();
-        }
-        let mut loads = vec![None; self.sched.events.len()];
-        let mut reads: [Vec<Word>; 5] = Default::default();
-        for (i, e) in self.sched.events.iter().enumerate() {
-            match *e {
-                Event::Load { cell, .. } => loads[i] = Some(mem[cell].clone()),
-                Event::Store { qv, cell, .. } => mem[cell] = (0..64).map(|b| self.out_bit(qv, b)).collect(),
-                Event::Read { f, cell, .. } => reads[f].push(mem[cell].clone()),
-                Event::Write { f, cell, word, .. } => {
-                    mem[cell] = match f {
-                        CALL_SHA_CDJ | CALL_SHA_MSG | CALL_SHA_KEY => self.digest_words(f)[word].clone(),
-                        _ => (0..64).map(|b| konst(b == 0)).collect(),
-                    }
-                }
-            }
-        }
-        (loads, reads)
+        let p_in = self.prog.inputs();
+        let first = self.prog.wires() - p_in - 64 * self.io();
+        wire(self.prog_row0 + first + 64 * word + bit)
     }
 
     /// Byte `d` bit `j` of what call `f` reads.
@@ -389,52 +511,37 @@ impl VoleSystem {
         &reads[d / 8][8 * (d % 8) + j]
     }
 
+    /// Statement-dependent input words in slot order `[base, kc0, kc1, kc2, kc3, stored, require_uv]`.
+    fn stmt_input_words(&self, stmt: &Statement) -> [u64; STMT_INPUT_WORDS] {
+        let pub_map = public_words(&self.sched, stmt);
+        let lookup = |var: usize| -> u64 {
+            pub_map.iter().find(|&&(v, _)| v == var).expect("public variable").1
+        };
+        let v = self.sched.vars;
+        [
+            lookup(v.base),
+            lookup(v.key_commitment),
+            lookup(v.key_commitment + 1),
+            lookup(v.key_commitment + 2),
+            lookup(v.key_commitment + 3),
+            lookup(v.stored),
+            lookup(v.require_uv),
+        ]
+    }
+
     /// The fixed wires and claims of `stmt`, and the forms of the bits shared with P-256:
     /// `x`, `y`, `e`, each [`SHARED_NUMBER_BITS`] bits, least significant first.
     pub fn instance(&self, stmt: &Statement) -> (Vec<(u32, bool)>, Vec<(Lin, bool)>, Vec<Lin>) {
         let sh = self.sched.shape;
-        let mut fixed = Vec::new();
-        let mut claims = Vec::new();
-        let fix_word = |fixed: &mut Vec<(u32, bool)>, at: usize, v: u64| {
-            (0..64).for_each(|i| fixed.push(((at + i) as u32, (v >> i) & 1 == 1)))
-        };
-        let (loads, reads) = self.replay();
+        let mut fixed = Vec::with_capacity(64 * STMT_INPUT_WORDS + 2048);
+        for (slot, val) in self.stmt_input_words(stmt).into_iter().enumerate() {
+            for i in 0..64 {
+                fixed.push(((64 * slot + i) as u32, (val >> i) & 1 == 1));
+            }
+        }
+        fixed.extend(self.invariant_fixed());
 
-        // The program's input state.
-        let public = public_words(&self.sched, stmt);
-        for word in 0..self.io() {
-            if let Some(&(_, value)) = public.iter().find(|(v, _)| *v == word) {
-                fix_word(&mut fixed, 64 * word, value);
-            } else if word == sh.nvars + 1 {
-                fix_word(&mut fixed, 64 * word, 1);
-            } else if let Some(i) = self.sched.events.iter().position(|e| matches!(e, Event::Load { r, .. } if *r == word)) {
-                let v = loads[i].as_ref().expect("a load reads");
-                (0..64).for_each(|b| claims.push(eq(&wire(64 * word + b), &v[b])));
-            } else {
-                fix_word(&mut fixed, 64 * word, 0);
-            }
-        }
-
-        // Public bytes of `mem0` (`rpIdHash`, `self.prefix`, ES256 `COSE_CONSTANTS`), matching
-        // `invariant_fixed` so `VoleSystem::instance` strictly extends `invariant_fixed`.
-        for (d, &byte) in self.rp_id_hash.iter().enumerate() {
-            for j in 0..8 {
-                fixed.push(((self.mem0 + 8 * d + j) as u32, (byte >> j) & 1 == 1));
-            }
-        }
-        let cdj_mem_base = self.mem0 + 64 * 5;
-        for (d, &byte) in self.prefix.iter().enumerate() {
-            for j in 0..8 {
-                fixed.push(((cdj_mem_base + 8 * d + j) as u32, (byte >> j) & 1 == 1));
-            }
-        }
-        let key_mem_base = self.mem0 + 64 * (5 + sh.cdj_cells);
-        for &(off, byte) in &COSE_CONSTANTS {
-            for j in 0..8 {
-                fixed.push(((key_mem_base + 8 * off + j) as u32, (byte >> j) & 1 == 1));
-            }
-        }
-
+        let mut claims = Vec::with_capacity(128 + 64 * self.sched.events.len() + self.const_claims.len() + 1);
         // The program's output state: result 0, ok 1.
         for b in 0..64 {
             claims.push((self.out_bit(self.sched.vars.result, b), false));
@@ -448,80 +555,10 @@ impl VoleSystem {
             (0..64).for_each(|b| claims.push((self.out_bit(e.request(), b), (addr >> b) & 1 == 1)));
         }
 
-        // Explicitly bind the skipped public prefix blocks of `CALL_SHA_CDJ` to `self.prefix`.
-        for d in 0..(64 * self.cdj_skip_blocks) {
-            let byte = self.prefix[d];
-            for j in 0..8 {
-                claims.push((Self::read_bit(&reads[CALL_SHA_CDJ], d, j).clone(), (byte >> j) & 1 == 1));
-            }
-        }
+        claims.extend(self.const_claims.iter().cloned());
+        claims.push((self.circuit.outputs()[0].clone(), true));
 
-        // Active SHA-256 blocks.
-        let sha = sha256();
-        for (k, &(f, base_len)) in HASHED.iter().enumerate() {
-            let len = if f == CALL_SHA_CDJ { sh.cdj_len } else { base_len };
-            let padded: Vec<u8> = pad(&vec![0u8; len]).concat();
-            let (b0, n) = self.blocks[k];
-            let skip = if f == CALL_SHA_CDJ { self.cdj_skip_blocks } else { 0 };
-            let init_h = if f == CALL_SHA_CDJ { self.cdj_init_h } else { H0 };
-            for b in 0..n {
-                for t in 0..16 {
-                    for j in 0..32 {
-                        let p = self.sw(b0 + b, sha256_block_wire(t, j));
-                        let d = 64 * (skip + b) + 4 * t + 3 - j / 8;
-                        if let Some(byte) = self.fixed_sha_byte(f, len, &padded, d) {
-                            fixed.push((p as u32, (byte >> (j % 8)) & 1 == 1));
-                            if d < len {
-                                claims.push(eq(&wire(p), Self::read_bit(&reads[f], d, j % 8)));
-                            }
-                        } else {
-                            claims.push(eq(&wire(p), Self::read_bit(&reads[f], d, j % 8)));
-                        }
-                    }
-                }
-                for i in 0..8 {
-                    for j in 0..32 {
-                        let hin = self.sw(b0 + b, sha256_hin_wire(i, j));
-                        if b == 0 {
-                            fixed.push((hin as u32, (init_h[i] >> j) & 1 == 1));
-                        } else {
-                            claims.push(eq(&wire(hin), &remap(&sha.outputs()[32 * i + j], |w| self.sw(b0 + b - 1, w))));
-                        }
-                    }
-                }
-            }
-        }
-
-        // The automaton reads `prefix || suffix` and accepts.
-        for d in 0..sh.prefix_len {
-            let byte = self.prefix[d];
-            for j in 0..8 {
-                claims.push((Self::read_bit(&reads[CALL_JSON], d, j).clone(), (byte >> j) & 1 == 1));
-            }
-        }
-        for d in sh.prefix_len..sh.cdj_len {
-            for j in 0..8 {
-                claims.push(eq(
-                    &wire(self.d0 + 8 * (d - sh.prefix_len) + j),
-                    Self::read_bit(&reads[CALL_JSON], d, j),
-                ));
-            }
-        }
-        claims.push((remap(&self.cdj.outputs()[0], |w| self.dw(w)), true));
-
-        // P-256 reads a COSE_Key that decodes as ES256 (`es256Key_iff`), then `e`.
-        for (off, byte) in COSE_CONSTANTS {
-            for j in 0..8 {
-                claims.push((Self::read_bit(&reads[CALL_P256], off, j).clone(), (byte >> j) & 1 == 1));
-            }
-        }
-        let number = |first: usize| -> Vec<Lin> {
-            (0..SHARED_NUMBER_BITS).map(|k| Self::read_bit(&reads[CALL_P256], first + 31 - k / 8, k % 8).clone()).collect()
-        };
-        let mut shared = number(COSE_X);
-        shared.extend(number(COSE_Y));
-        shared.extend(number(80));
-        (fixed, claims, shared)
+        (fixed, claims, self.shared.clone())
     }
 
     /// The secret input words: authenticator data, clientDataJSON, COSE_Key and blinding bytes.
@@ -532,45 +569,6 @@ impl VoleSystem {
         words.extend(le_words(&a.client_data_json, self.sched.shape.cdj_cells));
         words.extend(le_words(&key, 14));
         words
-    }
-
-    /// The program's input state and the bytes each call reads, by running the memory on values.
-    fn run_values(&self, stmt: &Statement, a: &Assertion, stores: &[u64]) -> (Vec<u64>, [Vec<u8>; 5]) {
-        let sh = self.sched.shape;
-        let mut mem = vec![0u64; self.cells()];
-        for (c, v) in self.input_words(a).into_iter().enumerate() {
-            mem[c] = v;
-        }
-        let mut state = vec![0u64; self.io()];
-        for (v, value) in public_words(&self.sched, stmt) {
-            state[v] = value;
-        }
-        state[sh.nvars + 1] = 1;
-        let mut stores = stores.iter();
-        let mut reads: [Vec<u8>; 5] = Default::default();
-        let lens = [sh.cdj_len, MSG_LEN, KEY_LEN];
-        for e in &self.sched.events {
-            match *e {
-                Event::Load { r, cell, .. } => state[r] = mem[cell],
-                Event::Store { cell, .. } => mem[cell] = stores.next().copied().unwrap_or(0),
-                Event::Read { f, cell, .. } => reads[f].extend(mem[cell].to_le_bytes()),
-                Event::Write { f, cell, word, .. } => {
-                    mem[cell] = match f {
-                        CALL_SHA_CDJ | CALL_SHA_MSG | CALL_SHA_KEY => {
-                            let bytes = &reads[f][..lens[f]];
-                            le_words(&native_sha256(bytes), 4)[word]
-                        }
-                        _ => 1,
-                    }
-                }
-            }
-        }
-        (state, reads)
-    }
-
-    /// The program's wires on an input state.
-    fn prog_wires(&self, state: &[u64]) -> Vec<bool> {
-        self.prog.eval(&(0..64 * state.len()).map(|i| (state[i / 64] >> (i % 64)) & 1 == 1).collect::<Vec<_>>())
     }
 
     /// The forms of the MAC mask's bits.
@@ -589,33 +587,11 @@ impl VoleSystem {
         if a.auth_data.len() != AUTH_DATA_LEN || a.cose_key.len() != COSE_KEY_LEN || a.client_data_json.len() != sh.cdj_len {
             return Err(PasskeyError::Witness("the assertion does not have the program's shape".into()));
         }
-        let stores_of = |state: &[u64]| -> Vec<u64> {
-            let w = self.prog_wires(state);
-            let first = self.prog.wires() - 64 * self.io();
-            let out = |v: usize| (0..64).fold(0u64, |acc, b| acc | ((w[first + 64 * v + b] as u64) << b));
-            self.sched.events.iter().filter_map(|e| if let Event::Store { qv, .. } = *e { Some(out(qv)) } else { None }).collect()
-        };
-        let n_stores = self.sched.events.iter().filter(|e| matches!(e, Event::Store { .. })).count();
-        let (state0, _) = self.run_values(stmt, a, &vec![0; n_stores]);
-        let stores = stores_of(&state0);
-        let (state, reads) = self.run_values(stmt, a, &stores);
-        if stores_of(&state) != stores {
-            return Err(PasskeyError::Witness("the program's stores depend on what it stores".into()));
-        }
-        let mut pin: Vec<bool> = (0..64 * state.len()).map(|i| (state[i / 64] >> (i % 64)) & 1 == 1).collect();
-        let words = self.input_words(a);
-        pin.extend((0..64 * sh.input_cells).map(|i| (words[i / 64] >> (i % 64)) & 1 == 1));
-        let lens = [sh.cdj_len, MSG_LEN, KEY_LEN];
-        for (k, &(f, _)) in HASHED.iter().enumerate() {
-            let skip = if f == CALL_SHA_CDJ { self.cdj_skip_blocks } else { 0 };
-            let mut h = if f == CALL_SHA_CDJ { self.cdj_init_h } else { H0 };
-            for blk in pad(&reads[f][..lens[k]]).into_iter().skip(skip) {
-                let m: [u32; 16] = core::array::from_fn(|t| u32::from_be_bytes(blk[4 * t..4 * t + 4].try_into().unwrap()));
-                pin.extend(sha256_inputs_words(&h, &m));
-                compress(&mut h, &blk);
-            }
-        }
-        pin.extend(cdj_xorand::inputs(&reads[CALL_JSON][sh.prefix_len..sh.cdj_len]));
+        let stmt_words = self.stmt_input_words(stmt);
+        let mut pin = Vec::with_capacity(self.inputs);
+        pin.extend((0..64 * STMT_INPUT_WORDS).map(|i| (stmt_words[i / 64] >> (i % 64)) & 1 == 1));
+        let mem_words = self.input_words(a);
+        pin.extend((0..64 * sh.input_cells).map(|i| (mem_words[i / 64] >> (i % 64)) & 1 == 1));
         pin.extend((0..MASK_BITS).map(|i| (b[i / 128] >> (i % 128)) & 1 == 1));
         debug_assert_eq!(pin.len(), self.inputs);
         Ok(self.circuit.eval(&pin))

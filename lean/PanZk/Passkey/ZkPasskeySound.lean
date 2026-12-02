@@ -905,6 +905,70 @@ theorem zk_passkey_joint_3752663_rbr_sound
     st hno C hord claims q0 v0 w0 qstar vstar ustar hcorr hstar sh base mem resp k wGlue wDfa
     qxVole qyVole eVole qxFp qyFp eFp r s hbinExtract hfpOrStack bsVole bsFp hbV hbF
 
+open Classical in
+/-- **Composed `ZkPasskeySystem` deployed `< 500 KB` hybrid WHIR Round-0 (400-bit Merkle) +
+`Ring71`/OuterLab tail RBR & QROM-128 soundness (`zk_passkey_ring71_tail_rbr_sound`).**
+
+Unifies `zk_passkey_rbr_sound_qromS` (`VoleQsRbr.qromS`: `nΔ = 250, w = 16, r = 4, B = 265`,
+`3 × GF(2^128)` interface MAC link) with `whirR0Ring71TailCheck_sound p256LinkedRing71TailSchedule_ok`
+(`A: 20/26/5/85`, `B: 17/25/3/64`, `Rem: 13/23/3/51`, single `grind = 26`, `252,030 ≤ 2^18` `Fp61`
+limbs in the `Ring71` tail, 400-bit Merkle `[CDHZ25]` QROM `≤ 2^-128` at `2^64` quantum queries). -/
+theorem zk_passkey_ring71_tail_rbr_sound
+    {Fmac : Type} [Lean.Grind.Field Fmac] [Lean.Grind.IsCharP Fmac 2] [DecidableEq Fmac]
+    (univMac : List Fmac) (hndMac : univMac.Nodup) (hcardMac : univMac.length = 2 ^ 128)
+    (pack128 : (Nat → Bool) → Fmac)
+    (hpack : ∀ f g : Nat → Bool, pack128 f = pack128 g → ∀ k < 128, f k = g k)
+    (st : Statement) (hno : ¬ Relation st)
+    (C : XorAnd.Circuit) (hord : Ordered C.inputs C.rows) (claims : List (Lin × Bool))
+    (q0 : BinExt320 → Nat → BinExt320) (v0 : Nat → BinExt320) (w0 : Nat → Bool)
+    (qstar : BinExt320 → BinExt320) (vstar ustar : BinExt320)
+    (hcorr : ∀ Δ j, j ∉ derivedOuts C.rows → Corr (q0 Δ) v0 w0 Δ j)
+    (hstar : ∀ Δ, qstar Δ = vstar + ustar * Δ)
+    (sh : Shape) (base : Pancake.Word) (mem : List Pancake.Word) (resp : List Pancake.Word) (k : Nat)
+    (wGlue wDfa : Nat → Bool) (qxVole qyVole eVole qxFp qyFp eFp : List UInt8) (r s : Nat)
+    (hbinExtract : Sat C (bits C.rows w0) → (∀ cl ∈ claims, cl.1.val (bits C.rows w0) = cl.2) →
+      BinaryHalfHolds sh st base mem resp k wGlue wDfa qxVole qyVole eVole)
+    (hfp : PrimeHalfHolds qxFp qyFp eFp r s)
+    (bsVole bsFp : List Fmac) (hbV : bsVole.length = 3) (hbF : bsFp.length = 3) :
+    -- 1. Certified 400-bit Merkle WHIR Round-0 + Ring71 tail schedule (capacity, RBR ≤ 2^-264, QROM ≤ 2^-128)
+    (p256LinkedRing71TailSchedule.tailFpCells ≤ 2 ^ p256LinkedRing71TailSchedule.tailVars ∧
+     (∀ t ∈ whirR0Ring71TailTerms p256LinkedRing71TailSchedule,
+       t ≤ budget p256LinkedRing71TailSchedule.challengeRounds) ∧
+     budget p256LinkedRing71TailSchedule.challengeRounds ≤ Frac.twoNeg 264 ∧
+     qromEnvelope logQueryBudget p256LinkedRing71TailSchedule.challengeRounds
+       (budget p256LinkedRing71TailSchedule.challengeRounds) ≤ Frac.twoNeg targetBits) ∧
+    -- 2. VOLE Round-1 KOS consistency over `BinExt320`
+    (∀ (blocks : Nat) (S : List (BinExt320 × (Nat → BinExt320))),
+      S.length ≤ 2 ^ qromS.nΔ →
+      (∀ a ∈ S, ∀ i, 320 * (blocks + qromS.r) ≤ i → a.2 i = 0) →
+      ((voleHashKeys blocks qromS.r).filter fun α =>
+        decide (Bad (voleHashExt blocks qromS.r α) S)).length * 2 ^ qromS.B ≤
+        (voleHashKeys blocks qromS.r).length) ∧
+    -- 3. Binary VOLE fails (≤ 2^-265) ∨ 768-bit interface MAC link fails (≤ 2^-384 ≤ 2^-265)
+    ((∃ j,
+        (∀ χ : Nat → BinExt320,
+          (BinExt320.elems.filter fun x =>
+            decide (bsum (upd χ j x) (fun c => bit (c.defect (bits C.rows w0))) 0
+              (constraints C claims) = 0)).length * 2 ^ qromS.B ≤ BinExt320.elems.length) ∧
+        (∀ (χ : Nat → BinExt320) (at' bt : BinExt320),
+          bsum χ (fun c => bit (c.defect (bits C.rows w0))) 0 (constraints C claims) ≠ 0 →
+          ((List.range (2 ^ (qromS.nΔ + qromS.w))).filter fun c => grindOk qromS c &&
+            decide (Accepts (keys (embBinExt320 c) C.rows (q0 (embBinExt320 c)))
+              (qstar (embBinExt320 c)) (embBinExt320 c) χ (constraints C claims) at' bt)).length *
+            2 ^ qromS.B ≤ 2 ^ (qromS.nΔ + qromS.w))) ∨
+     (((prodN (prodN univMac MacLink.BLOCKS) 3).filter fun A =>
+        decide (macTuple A (blocksOf768 pack128 (interfaceBits qxVole qyVole eVole)) bsVole =
+          macTuple A (blocksOf768 pack128 (interfaceBits qxFp qyFp eFp)) bsFp)).length ≤
+        univMac.length ^ (3 * 5) ∧
+      ((prodN (prodN univMac MacLink.BLOCKS) 3).filter fun A =>
+        decide (macTuple A (blocksOf768 pack128 (interfaceBits qxVole qyVole eVole)) bsVole =
+          macTuple A (blocksOf768 pack128 (interfaceBits qxFp qyFp eFp)) bsFp)).length *
+        2 ^ qromS.B ≤ (prodN (prodN univMac MacLink.BLOCKS) 3).length)) :=
+  ⟨whirR0Ring71TailCheck_sound p256LinkedRing71TailSchedule_ok,
+   zk_passkey_rbr_sound_qromS univMac hndMac hcardMac pack128 hpack
+     st hno C hord claims q0 v0 w0 qstar vstar ustar hcorr hstar sh base mem resp k wGlue wDfa
+     qxVole qyVole eVole qxFp qyFp eFp r s hbinExtract hfp bsVole bsFp hbV hbF⟩
+
 /-! ## 9. Axiom Verification Pins -/
 
 /-- info: 'PanZk.Passkey.ZkPasskeySound.zk_passkey_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
@@ -933,5 +997,12 @@ info: 'PanZk.Passkey.ZkPasskeySound.zk_passkey_compressed_staggered_rbr_sound' d
  Quot.sound]
 -/
 #guard_msgs in #print axioms zk_passkey_compressed_staggered_rbr_sound
+
+/--
+info: 'PanZk.Passkey.ZkPasskeySound.zk_passkey_ring71_tail_rbr_sound' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in #print axioms zk_passkey_ring71_tail_rbr_sound
 
 end PanZk.Passkey.ZkPasskeySound
