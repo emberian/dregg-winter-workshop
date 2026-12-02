@@ -5,23 +5,22 @@
 //!
 //! During inference, `Ternary-Bonsai-2.5-27B` verifies 100% of its 401 routed matmuls off-chain
 //! via pre-decrypt `Settled` (`p61 * M61` / `M31` Freivalds), three-custodian `Ext2` `MAC2`
-//! checks, and `PTQ1_0`-bound `WinningTileProof`s, while `dreggference` verifies `< 64 KiB`
-//! `Ring71 + OuterLab` proofs, `DPWT` tile disputes, `dreggference-col-dispute` single-column
-//! `PTQ1_0` verdicts, and `ErasureReceipt`s natively on Solana SBF.
+//! checks, and `PTQ1_0`-bound `WinningTileProof`s, while `dreggference` verifies `DPWT` tile
+//! disputes, `dreggference-col-dispute` `PTJ1` / `PTC1` single-column `PTQ1_0` verdicts, and
+//! `ErasureReceipt`s natively on Solana SBF.
 //!
-//! This module binds a session's seven commitments
+//! This module binds a session's eight commitments
 //! `(model_ptq1_root, prompt_commitment, response_commitment, winning_tile_digest,
-//! settled_digest, mac2_root, erasure_receipt_digest)` into a deterministic [`BonsaiAuditStatement`]
-//! and emits:
+//! settled_digest, mac2_root, erasure_receipt_digest, col_dispute_job_digest)` into a
+//! deterministic [`BonsaiAuditStatement`] and emits directly-verified, byte-exact SBF artifacts
+//! (with zero synthetic outer-SNARK wrapper theater):
 //! 1. Byte-exact `dreggference-wire` `DPWT` (`WinningTileProof` + `Ptq1WeightOpening`) bytes.
 //! 2. Byte-exact `dreggference-wire` `ErasureReceipt` (`688 B` algebraic core + `1,072 B`
-//!    `prev_commits`-chained, 3-of-3 Ed25519 custodian-attested receipt).
-//! 3. Byte-exact `dreggference-col-dispute` [`SingleColumnPtq1Proof`] (`1,160 B = 1.13 KiB`
-//!    single-column `K = 5120` cache authenticated against [`Ptq1WeightTree`] + `signed_i40`
-//!    `Q5` dot-product verdict).
-//! 4. Under feature `outer_lab_receipt` (enabled by default via `dsig-v2` public git rev
-//!    `23f1f45`), a `< 64 KiB` `Ring71 + OuterLab` `OLAB` proof buffer whose `(crs_seed, lane_seed)`
-//!    are cryptographically derived from `BonsaiAuditStatement::transcript_digest()`.
+//!    `prev_commits`-chained, 3-of-3 strict Ed25519 custodian-attested receipt).
+//! 3. Byte-exact `dreggference-col-dispute` **`PTJ1`** (`166 B` job, `104 B` ix-0 args
+//!    `root || n || m || row_tree_root || claimant`, `32 B` ix-1 `output_tree_root`, `1,205 B`
+//!    `PTC1` cache holding the `1,160 B` `40`-tile `K = 5120` column opening, and ix-4 `resolve`
+//!    witness `row_i40 || claimed || row_path || output_path`).
 
 use crate::bonsai_ternary_pouw::Q5;
 use crate::field::{Prime, PRIMES18};
@@ -29,7 +28,8 @@ use crate::pouw::{DigestMode, Dims, Header};
 use crate::proof_freivalds::{SettledRelation, SettledStatement, WinningTileProof};
 use crate::vulkan_miner::{ptq1_0_trit, PTQ1_BLOCK_BYTES, TILE};
 use crate::weight_binding::{
-    ptq1_block_leaf_hash, verify_winning_tile_ptq1, Ptq1WeightOpening, Ptq1WeightTree, RegisteredPtq1Weight,
+    ptq1_block_leaf_hash, verify_winning_tile_ptq1, Ptq1WeightOpening, Ptq1WeightTree,
+    RegisteredPtq1Weight,
 };
 use crate::xof::{ds, merkle_verify, Digest, Ts};
 use dark_pcg_custody::verifiable_unlearn::{
@@ -37,57 +37,60 @@ use dark_pcg_custody::verifiable_unlearn::{
 };
 use sha2::{Digest as Sha2Digest, Sha256};
 
-#[cfg(feature = "outer_lab_receipt")]
-use dsig_field::rng::XofRng;
-#[cfg(feature = "outer_lab_receipt")]
-use dsig_field::transcript::Transcript;
-#[cfg(feature = "outer_lab_receipt")]
-use dsig_lattice_pcs::outer_lab::{
-    prove_outer_lab, verify_outer_lab, OuterLabCrs, OuterLabPlan, OuterLabProof, OuterRoundPlan,
-};
-#[cfg(feature = "outer_lab_receipt")]
-use dsig_lattice_pcs::ring71::{dot71, Ring71Coeff, Ring71Ntt, DEG71, RING71_WIRE_BYTES};
-
 /// Magic prefix matching `dreggference-wire::pouw::TILE_BUNDLE_MAGIC`.
 pub const TILE_BUNDLE_MAGIC: [u8; 4] = *b"DPWT";
-/// Magic prefix matching `dreggference-wire::outer_lab::OLAB_STMT_MAGIC`.
-pub const OLAB_STMT_MAGIC: [u8; 4] = *b"OLAB";
 /// Account tag matching `dreggference-col-dispute::CACHE`.
 pub const COL_DISPUTE_CACHE_TAG: [u8; 4] = *b"PTC1";
-/// Account tag matching `dreggference-col-dispute::CASE`.
-pub const COL_DISPUTE_CASE_TAG: [u8; 4] = *b"PTD1";
-/// Row commitment domain matching `dreggference-col-dispute::ROW_DOMAIN`.
+/// Account tag matching `dreggference-col-dispute::JOB`.
+pub const COL_DISPUTE_JOB_TAG: [u8; 4] = *b"PTJ1";
+/// Exact `PTJ1` job account size in bytes matching `dreggference-col-dispute::JOB_SIZE`.
+pub const COL_DISPUTE_JOB_SIZE: usize = 166;
+/// Exact ix-0 job-init argument length (`root || n || m || row_tree_root || claimant`).
+pub const COL_DISPUTE_IX0_ARGS_LEN: usize = 104;
+/// Exact ix-1 output-root claim argument length (`output_tree_root`).
+pub const COL_DISPUTE_IX1_ARGS_LEN: usize = 32;
+/// Exact ix-2 column-cache init argument length (`root || n || j`).
+pub const COL_DISPUTE_IX2_ARGS_LEN: usize = 40;
+/// Row leaf domain matching `dreggference-col-dispute::ROW_DOMAIN`.
 pub const COL_DISPUTE_ROW_DOMAIN: &[u8] = b"dreggference/Bc-i40/v1";
-/// Protocol label embedded in the `OuterLabStatement` (`<= 64 B`).
-pub const BONSAI_AUDIT_OLAB_PROTOCOL: &[u8] = b"dreggference/bonsai27b-audit/v1";
-/// Hard Solana SBF proof buffer ceiling (`64 KiB`).
-pub const MAX_OUTER_LAB_RECEIPT_BYTES: usize = 65_536;
+/// Output cell leaf domain matching `dreggference-col-dispute::OUTPUT_DOMAIN`.
+pub const COL_DISPUTE_OUTPUT_DOMAIN: &[u8] = b"dreggference/Yq5/v1";
+/// Matrix Merkle internal node domain matching `dreggference-col-dispute::NODE_DOMAIN`.
+pub const COL_DISPUTE_NODE_DOMAIN: &[u8] = b"dreggference/matrix-node/v1";
+/// Exact `K` dimension fixed by the deployed `dreggference-col-dispute` SBF program (`K = 5120`).
+pub const COL_DISPUTE_SBF_K: usize = 5120;
+/// Exact number of `K = 128` tile groups in the deployed `dreggference-col-dispute` SBF program (`40`).
+pub const COL_DISPUTE_SBF_GROUPS: usize = COL_DISPUTE_SBF_K / TILE;
 /// Bytes per `K = 128` group in a single-column `PTQ1_0` opening (`28 B` trits + `1 B` scale).
 pub const COL_GROUP_BYTES: usize = PTQ1_BLOCK_BYTES + 1;
 /// Exact single-column opening payload for Bonsai `K = 5120` (`40 * 29 = 1,160 B = 1.13 KiB`).
-pub const BONSAI_K5120_COL_BYTES: usize = (5120 / TILE) * COL_GROUP_BYTES;
+pub const BONSAI_K5120_COL_BYTES: usize = COL_DISPUTE_SBF_GROUPS * COL_GROUP_BYTES;
+/// Exact `PTC1` column cache account size for Bonsai `K = 5120` (`45 + 1,160 = 1,205 B`).
+pub const BONSAI_K5120_CACHE_SIZE: usize = 45 + BONSAI_K5120_COL_BYTES;
 
 const DS_AUDIT: u8 = 0x31;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AuditReceiptError {
     MalformedWire(&'static str),
+    StatementMismatch,
     ModelRootMismatch,
+    TileHeaderMismatch,
+    PowTargetMismatch,
+    DisputeCoordinateMismatch,
     WinningTileRejected,
     WinningTileDigestMismatch,
     SettledDigestMismatch,
     ErasureDigestMismatch,
+    ColDisputeJobDigestMismatch,
     ErasureRejected(ErasureReject),
     RowOutOfI40Range,
-    RowCommitmentMismatch,
+    RowTreeProofMismatch,
+    OutputTreeProofMismatch,
     ColumnTileAuthFailed(usize),
     ColumnSliceMismatch(usize),
     ForgedColumnDot { claimed: u64, actual: u64 },
-    OuterLabProofTooLarge(usize),
-    OuterLabStatementMismatch,
-    OuterLabPlanRejected,
-    OuterLabProveFailed(&'static str),
-    OuterLabVerifyFailed(&'static str),
+    UnsupportedSbfDimensions { k: u32, n: u32, m: u32 },
 }
 
 /// Deterministic commitment to one verified [`SettledStatement`].
@@ -125,7 +128,7 @@ pub fn erasure_receipt_digest(rc: &ErasureReceipt) -> Digest {
     rc.attestation_digest()
 }
 
-/// Session-level Bonsai-27B audit statement binding all seven cryptographic commitments.
+/// Session-level Bonsai-27B audit statement binding all eight cryptographic commitments.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BonsaiAuditStatement {
     pub model_ptq1_root: Digest,
@@ -135,10 +138,11 @@ pub struct BonsaiAuditStatement {
     pub settled_digest: Digest,
     pub mac2_root: Digest,
     pub erasure_receipt_digest: Digest,
+    pub col_dispute_job_digest: Digest,
 }
 
 impl BonsaiAuditStatement {
-    pub const WIRE_BYTES: usize = 7 * 32;
+    pub const WIRE_BYTES: usize = 8 * 32;
 
     pub fn to_bytes(&self) -> [u8; Self::WIRE_BYTES] {
         let mut out = [0u8; Self::WIRE_BYTES];
@@ -149,6 +153,7 @@ impl BonsaiAuditStatement {
         out[128..160].copy_from_slice(&self.settled_digest);
         out[160..192].copy_from_slice(&self.mac2_root);
         out[192..224].copy_from_slice(&self.erasure_receipt_digest);
+        out[224..256].copy_from_slice(&self.col_dispute_job_digest);
         out
     }
 
@@ -164,13 +169,14 @@ impl BonsaiAuditStatement {
             settled_digest: b[128..160].try_into().ok()?,
             mac2_root: b[160..192].try_into().ok()?,
             erasure_receipt_digest: b[192..224].try_into().ok()?,
+            col_dispute_job_digest: b[224..256].try_into().ok()?,
         })
     }
 
     /// Canonical domain-separated transcript digest binding every field of the statement.
     pub fn transcript_digest(&self) -> Digest {
         let mut h = Ts::new(DS_AUDIT);
-        h.absorb(b"hfhss/bonsai-audit/statement/v1").absorb(&self.to_bytes());
+        h.absorb(b"hfhss/bonsai-audit/statement/v2").absorb(&self.to_bytes());
         h.digest()
     }
 }
@@ -209,7 +215,9 @@ pub fn encode_tile_dispute_bundle_ptq1(
     let dm_byte = match digest_mode {
         DigestMode::TurboShake256 => 0u8,
         DigestMode::NhUniversalTurboShake => 2u8,
-        DigestMode::ArxFold => return Err(AuditReceiptError::MalformedWire("ArxFold not valid on dreggference-wire")),
+        DigestMode::ArxFold => {
+            return Err(AuditReceiptError::MalformedWire("ArxFold not valid on dreggference-wire"));
+        }
     };
     let mut out = Vec::with_capacity(512 + pf.a_strip.len() + pf.b_strip.len() + opening.blocks.len());
     out.extend_from_slice(&TILE_BUNDLE_MAGIC);
@@ -342,7 +350,7 @@ pub fn decode_tile_dispute_bundle_ptq1(bytes: &[u8]) -> Option<DecodedPtq1TileBu
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// 2. Exact `dreggference-col-dispute` Single-Column `PTQ1_0` Opening (`1,160 B` at `K = 5120`)
+// 2. Exact `dreggference-col-dispute` `PTJ1` / `PTC1` Single-Column `PTQ1_0` Opening
 // ---------------------------------------------------------------------------------------------------------
 
 /// Encode a centered `Q5` ciphertext row (`|v| < 2^39`) into `dreggference-col-dispute` 5-byte
@@ -368,14 +376,81 @@ fn decode_signed_i40(b: &[u8]) -> i64 {
         | ((b[4] as i8 as i64) << 32)
 }
 
-/// SHA-256 row commitment matching `dreggference-col-dispute`:
+/// Exact binary Merkle depth matching `dreggference-col-dispute::tree_depth`.
+#[inline]
+pub fn col_dispute_tree_depth(count: u64) -> usize {
+    assert!(count > 0, "matrix tree count must be > 0");
+    (u64::BITS - (count - 1).leading_zeros()) as usize
+}
+
+/// SHA-256 input-row leaf matching `dreggference-col-dispute`:
 /// `SHA-256("dreggference/Bc-i40/v1" || u32_le(row_t) || row_i40)`.
-pub fn col_dispute_row_commitment(row_t: u32, row_i40: &[u8]) -> Digest {
+pub fn col_dispute_row_leaf(row_t: u32, row_i40: &[u8]) -> Digest {
     let mut hasher = Sha256::new();
     hasher.update(COL_DISPUTE_ROW_DOMAIN);
     hasher.update(row_t.to_le_bytes());
     hasher.update(row_i40);
     hasher.finalize().into()
+}
+
+/// SHA-256 output-cell leaf matching `dreggference-col-dispute`:
+/// `SHA-256("dreggference/Yq5/v1" || u32_le(row_t) || u32_le(col_j) || u64_le(val_mod_q5))`.
+pub fn col_dispute_output_leaf(row_t: u32, col_j: u32, val_mod_q5: u64) -> Digest {
+    let mut hasher = Sha256::new();
+    hasher.update(COL_DISPUTE_OUTPUT_DOMAIN);
+    hasher.update(row_t.to_le_bytes());
+    hasher.update(col_j.to_le_bytes());
+    hasher.update(val_mod_q5.to_le_bytes());
+    hasher.finalize().into()
+}
+
+/// SHA-256 matrix Merkle internal node matching `dreggference-col-dispute`:
+/// `SHA-256("dreggference/matrix-node/v1" || left || right)`.
+pub fn col_dispute_matrix_node(left: &Digest, right: &Digest) -> Digest {
+    let mut hasher = Sha256::new();
+    hasher.update(COL_DISPUTE_NODE_DOMAIN);
+    hasher.update(left);
+    hasher.update(right);
+    hasher.finalize().into()
+}
+
+/// Fold a leaf and Merkle sibling path to the root, matching `dreggference-col-dispute::matrix_root`.
+pub fn col_dispute_matrix_root(mut leaf: Digest, mut index: u64, path: &[Digest]) -> Digest {
+    for sibling in path {
+        leaf = if index & 1 == 0 {
+            col_dispute_matrix_node(&leaf, sibling)
+        } else {
+            col_dispute_matrix_node(sibling, &leaf)
+        };
+        index >>= 1;
+    }
+    leaf
+}
+
+/// Build a zero-padded power-of-2 SHA-256 matrix Merkle tree and return `(root, path(index))`,
+/// byte-exact with `dreggference-col-dispute/tests/make_fixture.py`.
+pub fn build_col_dispute_matrix_tree(leaves: &[Digest], index: usize) -> Option<(Digest, Vec<Digest>)> {
+    if leaves.is_empty() || index >= leaves.len() {
+        return None;
+    }
+    let width = leaves.len().next_power_of_two();
+    let mut level = Vec::with_capacity(width);
+    level.extend_from_slice(leaves);
+    level.resize(width, [0u8; 32]);
+
+    let depth = col_dispute_tree_depth(leaves.len() as u64);
+    let mut path = Vec::with_capacity(depth);
+    let mut cur_idx = index;
+    while level.len() > 1 {
+        path.push(level[cur_idx ^ 1]);
+        let mut next = Vec::with_capacity(level.len() / 2);
+        for pair in level.chunks_exact(2) {
+            next.push(col_dispute_matrix_node(&pair[0], &pair[1]));
+        }
+        level = next;
+        cur_idx >>= 1;
+    }
+    Some((level[0], path))
 }
 
 /// Exact single-column `PTQ1_0` dot product modulo `Q5` matching `dreggference-col-dispute::dot`.
@@ -396,15 +471,26 @@ pub fn dot_ptq1_column_mod_q5(row_i40: &[u8], column_bytes: &[u8]) -> u64 {
 }
 
 /// Single-column `PTQ1_0` dispute proof (`1,160 B` column payload at `K = 5120`), authenticated
-/// against a canonical [`Ptq1WeightTree`] root and byte-exact with `dreggference-col-dispute`.
+/// against a canonical [`Ptq1WeightTree`] root and byte-exact with `dreggference-col-dispute`
+/// **`PTJ1`** (`166 B` job, `104 B` ix-0, `32 B` ix-1, `1,205 B` `PTC1` cache, ix-4 witness).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SingleColumnPtq1Proof {
     pub model_ptq1_root: Digest,
     pub k: u32,
     pub n: u32,
+    /// Number of ciphertext rows `M` committed in `row_tree_root` and `output_tree_root`.
+    pub m: u32,
     pub col_j: u32,
     pub row_t: u32,
-    pub row_commitment: Digest,
+    /// Root of the `M`-leaf `dreggference/Bc-i40/v1` input-row SHA-256 Merkle tree (ix-0).
+    pub row_tree_root: Digest,
+    /// Sibling hashes opening `row_t` to `row_tree_root` (`tree_depth(m)` hashes).
+    pub row_merkle_path: Vec<Digest>,
+    /// Root of the `M * N`-leaf `dreggference/Yq5/v1` output-matrix SHA-256 Merkle tree (ix-1).
+    pub output_tree_root: Digest,
+    /// Sibling hashes opening `(row_t, col_j)` to `output_tree_root` (`tree_depth(m * n)` hashes).
+    pub output_merkle_path: Vec<Digest>,
+    /// Claimed output value `Y5[row_t, col_j] mod Q5` committed at leaf `row_t * n + col_j`.
     pub claimed_dot_mod_q5: u64,
     /// Compact single-column opening: `(K / 128) * 29` bytes (`1,160 B = 1.13 KiB` at `K = 5120`).
     pub column_bytes: Vec<u8>,
@@ -414,21 +500,54 @@ pub struct SingleColumnPtq1Proof {
 }
 
 impl SingleColumnPtq1Proof {
-    /// Open column `col_j` of `tree` against row `row_t` (`bc_row` of length `K`).
+    /// Open column `col_j` of `tree` against row `row_t` of an `m x k` centered ciphertext matrix
+    /// `bc_rows` and an `m x n` claimed output matrix `y5_mod_q5` (each entry in `[0, Q5)`).
     pub fn open(
         tree: &Ptq1WeightTree,
+        bc_rows: &[i64],
+        y5_mod_q5: &[u64],
+        m: usize,
         col_j: usize,
         row_t: u32,
-        bc_row: &[i64],
     ) -> Result<Self, AuditReceiptError> {
         let (k, n) = (tree.record.k, tree.record.n);
-        if k == 0 || n == 0 || k % TILE != 0 || n % TILE != 0 || col_j >= n || bc_row.len() != k {
-            return Err(AuditReceiptError::MalformedWire("invalid column opening dims"));
+        if m == 0
+            || k == 0
+            || n == 0
+            || k % TILE != 0
+            || n % TILE != 0
+            || col_j >= n
+            || (row_t as usize) >= m
+            || bc_rows.len() != m * k
+            || y5_mod_q5.len() != m * n
+        {
+            return Err(AuditReceiptError::MalformedWire("invalid PTJ1 column opening dims"));
         }
-        let row_i40 = encode_bc_row_i40(bc_row).ok_or(AuditReceiptError::RowOutOfI40Range)?;
-        let row_commitment = col_dispute_row_commitment(row_t, &row_i40);
+        let mut row_leaves = Vec::with_capacity(m);
+        for t in 0..m {
+            let row_i40 =
+                encode_bc_row_i40(&bc_rows[t * k..(t + 1) * k]).ok_or(AuditReceiptError::RowOutOfI40Range)?;
+            row_leaves.push(col_dispute_row_leaf(t as u32, &row_i40));
+        }
+        let (row_tree_root, row_merkle_path) = build_col_dispute_matrix_tree(&row_leaves, row_t as usize)
+            .ok_or(AuditReceiptError::MalformedWire("empty row tree"))?;
+
+        let mut out_leaves = Vec::with_capacity(m * n);
+        for t in 0..m {
+            for c in 0..n {
+                let val = y5_mod_q5[t * n + c];
+                if val >= Q5 {
+                    return Err(AuditReceiptError::MalformedWire("output cell >= Q5"));
+                }
+                out_leaves.push(col_dispute_output_leaf(t as u32, c as u32, val));
+            }
+        }
+        let cell_idx = (row_t as usize) * n + col_j;
+        let (output_tree_root, output_merkle_path) = build_col_dispute_matrix_tree(&out_leaves, cell_idx)
+            .ok_or(AuditReceiptError::MalformedWire("empty output tree"))?;
+        let claimed_dot_mod_q5 = y5_mod_q5[cell_idx];
+
         let column_bytes = tree.extract_column_bytes(col_j);
-        let claimed_dot_mod_q5 = dot_ptq1_column_mod_q5(&row_i40, &column_bytes);
         let groups = k / TILE;
         let bj = col_j / TILE;
         let tile_openings = (0..groups).map(|bl| tree.open_tile(bl, bj)).collect();
@@ -436,13 +555,34 @@ impl SingleColumnPtq1Proof {
             model_ptq1_root: tree.record.root,
             k: k as u32,
             n: n as u32,
+            m: m as u32,
             col_j: col_j as u32,
             row_t,
-            row_commitment,
+            row_tree_root,
+            row_merkle_path,
+            output_tree_root,
+            output_merkle_path,
             claimed_dot_mod_q5,
             column_bytes,
             tile_openings,
         })
+    }
+
+    /// Deterministic statement digest binding the `PTJ1` job parameters, roots, and coordinate.
+    pub fn job_statement_digest(&self) -> Digest {
+        let mut h = Ts::new(DS_AUDIT);
+        h.absorb(b"hfhss/bonsai-audit/ptj1-job/v1")
+            .absorb(&COL_DISPUTE_JOB_TAG)
+            .absorb(&self.model_ptq1_root)
+            .absorb_u64(self.k as u64)
+            .absorb_u64(self.n as u64)
+            .absorb_u64(self.m as u64)
+            .absorb_u64(self.col_j as u64)
+            .absorb_u64(self.row_t as u64)
+            .absorb(&self.row_tree_root)
+            .absorb(&self.output_tree_root)
+            .absorb_u64(self.claimed_dot_mod_q5);
+        h.digest()
     }
 
     /// Compact single-column payload (`1,160 B = 1.13 KiB` at `K = 5120`).
@@ -450,31 +590,128 @@ impl SingleColumnPtq1Proof {
         &self.column_bytes
     }
 
-    /// Exact `PTC1` cache account bytes (`45 + (K / 128) * 29 = 1,205 B` at `K = 5120`) matching
-    /// `dreggference-col-dispute` after all `GROUPS` tile authentications complete.
-    pub fn to_col_dispute_cache_bytes(&self) -> Vec<u8> {
-        let groups = (self.k as usize) / TILE;
-        let mut out = Vec::with_capacity(45 + self.column_bytes.len());
+    /// Enforce the deployed `dreggference-col-dispute` SBF geometry (`K = 5120`, `GROUPS = 40`,
+    /// `N > 0`, `N % 128 == 0`, `M > 0`, `col_j < N`, `row_t < M`, `column_bytes == 1,160 B`).
+    pub fn check_sbf_deployed_shape(&self) -> Result<(), AuditReceiptError> {
+        if self.k as usize != COL_DISPUTE_SBF_K
+            || self.n == 0
+            || (self.n as usize) % TILE != 0
+            || self.m == 0
+            || self.col_j >= self.n
+            || self.row_t >= self.m
+            || self.column_bytes.len() != BONSAI_K5120_COL_BYTES
+            || self.tile_openings.len() != COL_DISPUTE_SBF_GROUPS
+        {
+            return Err(AuditReceiptError::UnsupportedSbfDimensions {
+                k: self.k,
+                n: self.n,
+                m: self.m,
+            });
+        }
+        Ok(())
+    }
+
+    /// Exact `PTC1` cache account bytes (`45 + 40 * 29 = 1,205 B`) matching
+    /// `dreggference-col-dispute` (`K = 5120`) after all `40` tile authentications complete.
+    pub fn to_col_dispute_cache_bytes(&self) -> Result<Vec<u8>, AuditReceiptError> {
+        self.check_sbf_deployed_shape()?;
+        let mut out = Vec::with_capacity(BONSAI_K5120_CACHE_SIZE);
         out.extend_from_slice(&COL_DISPUTE_CACHE_TAG);
         out.extend_from_slice(&self.model_ptq1_root);
         out.extend_from_slice(&self.n.to_le_bytes());
         out.extend_from_slice(&self.col_j.to_le_bytes());
-        out.push(groups as u8);
+        out.push(COL_DISPUTE_SBF_GROUPS as u8);
         out.extend_from_slice(&self.column_bytes);
-        out
+        Ok(out)
     }
 
-    /// Exact 108-byte instruction-0 `CASE` statement payload for `dreggference-col-dispute`:
-    /// `root (32) || n (4) || j (4) || t (4) || row_commitment (32) || claimant (32)`.
-    pub fn to_col_dispute_case_args(&self, claimant: &[u8; 32]) -> [u8; 108] {
-        let mut out = [0u8; 108];
+    /// Exact 104-byte instruction-0 `PTJ1` job-init argument payload for `dreggference-col-dispute`:
+    /// `root (32) || n (4) || m (4) || row_tree_root (32) || claimant (32)`.
+    pub fn to_col_dispute_job_ix0_args(
+        &self,
+        claimant: &[u8; 32],
+    ) -> Result<[u8; COL_DISPUTE_IX0_ARGS_LEN], AuditReceiptError> {
+        self.check_sbf_deployed_shape()?;
+        let mut out = [0u8; COL_DISPUTE_IX0_ARGS_LEN];
         out[0..32].copy_from_slice(&self.model_ptq1_root);
         out[32..36].copy_from_slice(&self.n.to_le_bytes());
-        out[36..40].copy_from_slice(&self.col_j.to_le_bytes());
-        out[40..44].copy_from_slice(&self.row_t.to_le_bytes());
-        out[44..76].copy_from_slice(&self.row_commitment);
-        out[76..108].copy_from_slice(claimant);
-        out
+        out[36..40].copy_from_slice(&self.m.to_le_bytes());
+        out[40..72].copy_from_slice(&self.row_tree_root);
+        out[72..104].copy_from_slice(claimant);
+        Ok(out)
+    }
+
+    /// Exact 105-byte instruction-0 data (`0u8 || ix0_args`) for `dreggference-col-dispute`.
+    pub fn to_col_dispute_job_ix0_instruction(
+        &self,
+        claimant: &[u8; 32],
+    ) -> Result<[u8; 1 + COL_DISPUTE_IX0_ARGS_LEN], AuditReceiptError> {
+        let args = self.to_col_dispute_job_ix0_args(claimant)?;
+        let mut out = [0u8; 1 + COL_DISPUTE_IX0_ARGS_LEN];
+        out[0] = 0u8;
+        out[1..].copy_from_slice(&args);
+        Ok(out)
+    }
+
+    /// Exact 33-byte instruction-1 data (`1u8 || output_tree_root`) for `dreggference-col-dispute`.
+    pub fn to_col_dispute_claim_ix1_instruction(
+        &self,
+    ) -> Result<[u8; 1 + COL_DISPUTE_IX1_ARGS_LEN], AuditReceiptError> {
+        self.check_sbf_deployed_shape()?;
+        let mut out = [0u8; 1 + COL_DISPUTE_IX1_ARGS_LEN];
+        out[0] = 1u8;
+        out[1..].copy_from_slice(&self.output_tree_root);
+        Ok(out)
+    }
+
+    /// Exact 41-byte instruction-2 data (`2u8 || root || n || col_j`) for `dreggference-col-dispute`.
+    pub fn to_col_dispute_cache_ix2_instruction(
+        &self,
+    ) -> Result<[u8; 1 + COL_DISPUTE_IX2_ARGS_LEN], AuditReceiptError> {
+        self.check_sbf_deployed_shape()?;
+        let mut out = [0u8; 1 + COL_DISPUTE_IX2_ARGS_LEN];
+        out[0] = 2u8;
+        out[1..33].copy_from_slice(&self.model_ptq1_root);
+        out[33..37].copy_from_slice(&self.n.to_le_bytes());
+        out[37..41].copy_from_slice(&self.col_j.to_le_bytes());
+        Ok(out)
+    }
+
+    /// Exact 166-byte `PTJ1` job account state matching `dreggference-col-dispute` (`JOB_SIZE = 166`).
+    ///
+    /// When `actual_dot` is `None`, returns the post-ix-1 committed state (`status = 1, verdict = 0`).
+    /// When `actual_dot` is `Some(actual)`, returns the post-ix-4 resolved state
+    /// (`honest => status = 1, verdict = 2`; `fraud => status = 2, verdict = 3`).
+    pub fn to_col_dispute_job_account_bytes(
+        &self,
+        claimant: &[u8; 32],
+        actual_dot: Option<u64>,
+    ) -> Result<[u8; COL_DISPUTE_JOB_SIZE], AuditReceiptError> {
+        let ix0_args = self.to_col_dispute_job_ix0_args(claimant)?;
+        let mut out = [0u8; COL_DISPUTE_JOB_SIZE];
+        out[0..4].copy_from_slice(&COL_DISPUTE_JOB_TAG);
+        out[4..108].copy_from_slice(&ix0_args);
+        out[108..140].copy_from_slice(&self.output_tree_root);
+        match actual_dot {
+            None => {
+                out[140] = 1;
+                out[141] = 0;
+            }
+            Some(actual) => {
+                if actual == self.claimed_dot_mod_q5 {
+                    out[140] = 1;
+                    out[141] = 2;
+                } else {
+                    out[140] = 2;
+                    out[141] = 3;
+                }
+                out[142..146].copy_from_slice(&self.row_t.to_le_bytes());
+                out[146..150].copy_from_slice(&self.col_j.to_le_bytes());
+                out[150..158].copy_from_slice(&self.claimed_dot_mod_q5.to_le_bytes());
+                out[158..166].copy_from_slice(&actual.to_le_bytes());
+            }
+        }
+        Ok(out)
     }
 
     /// Exact witness bytes for `dreggference-col-dispute` instruction 3 (`authenticate_next`)
@@ -492,31 +729,75 @@ impl SingleColumnPtq1Proof {
         Some(out)
     }
 
-    /// Compact serialized header + `1.1 KB` column bytes (excluding full tile witnesses),
+    /// Concatenated ix-3 tile witness stream across all `40` groups of `K = 5120`.
+    pub fn all_tile_witness_bytes(&self) -> Result<Vec<u8>, AuditReceiptError> {
+        self.check_sbf_deployed_shape()?;
+        let mut out = Vec::new();
+        for bl in 0..COL_DISPUTE_SBF_GROUPS {
+            let w = self
+                .tile_witness_bytes(bl)
+                .ok_or(AuditReceiptError::ColumnTileAuthFailed(bl))?;
+            out.extend_from_slice(&w);
+        }
+        Ok(out)
+    }
+
+    /// Exact witness bytes for `dreggference-col-dispute` instruction 4 (`resolve`):
+    /// `row_i40 (5 * 5120 B) || claimed_dot_mod_q5 (8 B LE) || row_merkle_path || output_merkle_path`.
+    pub fn to_col_dispute_resolve_witness(&self, bc_row: &[i64]) -> Result<Vec<u8>, AuditReceiptError> {
+        self.check_sbf_deployed_shape()?;
+        if bc_row.len() != COL_DISPUTE_SBF_K {
+            return Err(AuditReceiptError::MalformedWire("bc_row length mismatch"));
+        }
+        let row_i40 = encode_bc_row_i40(bc_row).ok_or(AuditReceiptError::RowOutOfI40Range)?;
+        let mut out = Vec::with_capacity(
+            row_i40.len() + 8 + 32 * (self.row_merkle_path.len() + self.output_merkle_path.len()),
+        );
+        out.extend_from_slice(&row_i40);
+        out.extend_from_slice(&self.claimed_dot_mod_q5.to_le_bytes());
+        for sib in &self.row_merkle_path {
+            out.extend_from_slice(sib);
+        }
+        for sib in &self.output_merkle_path {
+            out.extend_from_slice(sib);
+        }
+        Ok(out)
+    }
+
+    /// Compact serialized header + `1.13 KiB` column bytes (excluding full tile witnesses),
     /// useful when the `PTC1` column cache has already been authenticated on-chain.
     pub fn to_compact_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(88 + self.column_bytes.len());
-        out.extend_from_slice(b"SCP1");
+        let mut out = Vec::with_capacity(124 + self.column_bytes.len());
+        out.extend_from_slice(b"SCP2");
         out.extend_from_slice(&self.model_ptq1_root);
         out.extend_from_slice(&self.k.to_le_bytes());
         out.extend_from_slice(&self.n.to_le_bytes());
+        out.extend_from_slice(&self.m.to_le_bytes());
         out.extend_from_slice(&self.col_j.to_le_bytes());
         out.extend_from_slice(&self.row_t.to_le_bytes());
-        out.extend_from_slice(&self.row_commitment);
+        out.extend_from_slice(&self.row_tree_root);
+        out.extend_from_slice(&self.output_tree_root);
         out.extend_from_slice(&self.claimed_dot_mod_q5.to_le_bytes());
         out.extend_from_slice(&self.column_bytes);
         out
     }
 
-    /// Verify every tile Merkle opening against `expected_model_root`, verify column slice
-    /// extraction, verify the `SHA-256` `i40` row commitment, and verify the exact `Q5` dot product.
+    /// Verify every `PTQ1_0` tile Merkle opening against `expected_model_root`, verify column slice
+    /// extraction, verify both `PTJ1` SHA-256 matrix Merkle paths (`row_tree_root` and
+    /// `output_tree_root`), and verify the exact `Q5` dot product.
     pub fn verify(&self, expected_model_root: &Digest, bc_row: &[i64]) -> Result<(), AuditReceiptError> {
         if self.model_ptq1_root != *expected_model_root {
             return Err(AuditReceiptError::ModelRootMismatch);
         }
-        let (k, n, j) = (self.k as usize, self.n as usize, self.col_j as usize);
-        if k == 0 || n == 0 || k % TILE != 0 || n % TILE != 0 || j >= n || bc_row.len() != k {
-            return Err(AuditReceiptError::MalformedWire("invalid column proof dims"));
+        let (k, n, m, j, t) = (
+            self.k as usize,
+            self.n as usize,
+            self.m as usize,
+            self.col_j as usize,
+            self.row_t as usize,
+        );
+        if m == 0 || k == 0 || n == 0 || k % TILE != 0 || n % TILE != 0 || j >= n || t >= m || bc_row.len() != k {
+            return Err(AuditReceiptError::MalformedWire("invalid PTJ1 column proof dims"));
         }
         if self.claimed_dot_mod_q5 >= Q5 {
             return Err(AuditReceiptError::MalformedWire("claimed dot >= Q5"));
@@ -525,11 +806,24 @@ impl SingleColumnPtq1Proof {
         if self.column_bytes.len() != groups * COL_GROUP_BYTES || self.tile_openings.len() != groups {
             return Err(AuditReceiptError::MalformedWire("column proof length mismatch"));
         }
+        if self.row_merkle_path.len() != col_dispute_tree_depth(m as u64) {
+            return Err(AuditReceiptError::RowTreeProofMismatch);
+        }
+        if self.output_merkle_path.len() != col_dispute_tree_depth((m as u64) * (n as u64)) {
+            return Err(AuditReceiptError::OutputTreeProofMismatch);
+        }
         let bj = j / TILE;
         let col = j % TILE;
         let tile_cols = n / TILE;
+        let expected_model_depth = (groups * tile_cols)
+            .checked_next_power_of_two()
+            .ok_or(AuditReceiptError::MalformedWire("model tree size overflow"))?
+            .trailing_zeros() as usize;
         for (bl, op) in self.tile_openings.iter().enumerate() {
-            if op.blocks.len() != TILE * PTQ1_BLOCK_BYTES || op.q.len() != TILE {
+            if op.blocks.len() != TILE * PTQ1_BLOCK_BYTES
+                || op.q.len() != TILE
+                || op.path.len() != expected_model_depth
+            {
                 return Err(AuditReceiptError::ColumnTileAuthFailed(bl));
             }
             let leaf = ptq1_block_leaf_hash(bl, bj, &op.blocks, &op.q);
@@ -544,8 +838,14 @@ impl SingleColumnPtq1Proof {
             }
         }
         let row_i40 = encode_bc_row_i40(bc_row).ok_or(AuditReceiptError::RowOutOfI40Range)?;
-        if col_dispute_row_commitment(self.row_t, &row_i40) != self.row_commitment {
-            return Err(AuditReceiptError::RowCommitmentMismatch);
+        let row_leaf = col_dispute_row_leaf(self.row_t, &row_i40);
+        if col_dispute_matrix_root(row_leaf, self.row_t as u64, &self.row_merkle_path) != self.row_tree_root {
+            return Err(AuditReceiptError::RowTreeProofMismatch);
+        }
+        let out_leaf = col_dispute_output_leaf(self.row_t, self.col_j, self.claimed_dot_mod_q5);
+        let cell_idx = (self.row_t as u64) * (self.n as u64) + (self.col_j as u64);
+        if col_dispute_matrix_root(out_leaf, cell_idx, &self.output_merkle_path) != self.output_tree_root {
+            return Err(AuditReceiptError::OutputTreeProofMismatch);
         }
         let actual = dot_ptq1_column_mod_q5(&row_i40, &self.column_bytes);
         if actual != self.claimed_dot_mod_q5 {
@@ -559,242 +859,30 @@ impl SingleColumnPtq1Proof {
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// 3. `< 64 KiB` `Ring71 + OuterLab` Bonsai Audit Proof (`dsig-v2 @ 23f1f45`, `dreggference-wire` `OLAB`)
+// 3. Unified Honest `BonsaiAuditReceipt` (Zero Lattice-Crypto Theater)
 // ---------------------------------------------------------------------------------------------------------
 
-/// Deterministically derive `(crs_seed, lane_seed)` from a [`BonsaiAuditStatement`].
-pub fn derive_audit_olab_seeds(stmt: &BonsaiAuditStatement) -> ([u8; 32], [u8; 32]) {
-    let d = stmt.transcript_digest();
-    let mut hc = Ts::new(DS_AUDIT);
-    hc.absorb(b"hfhss/bonsai-audit/olab-crs/v1").absorb(&d);
-    let mut hl = Ts::new(DS_AUDIT);
-    hl.absorb(b"hfhss/bonsai-audit/olab-lane/v1").absorb(&d);
-    (hc.digest(), hl.digest())
+/// Verifier-owned session & dispute expectations enforced by [`BonsaiAuditReceipt::verify`].
+///
+/// Prevents a prover from substituting an unrelated statement, relaxing `target`, swapping
+/// the `DPWT` tile header `(sigma, eta, root)`, or opening an unchallenged `(row_t, col_j)`
+/// or foreign `PTJ1` row/output Merkle tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuditVerifyExpectation {
+    pub expected_statement: BonsaiAuditStatement,
+    pub expected_tile_header: Header,
+    pub expected_pow_target: u64,
+    pub expected_row_tree_root: Digest,
+    pub expected_output_tree_root: Digest,
+    pub expected_row_t: u32,
+    pub expected_col_j: u32,
+    pub expected_custodians: [[u8; 32]; 3],
+    pub expected_prev_commits: [[u8; 32]; 3],
 }
 
-/// Build the canonical witness payload bytes committed inside the `Ring71 + OuterLab` proof.
-pub fn assemble_audit_witness_payload(
-    stmt: &BonsaiAuditStatement,
-    pf: &WinningTileProof,
-    col_proof: &SingleColumnPtq1Proof,
-    erasure_core_bytes: &[u8],
-) -> Vec<u8> {
-    let mut out = Vec::with_capacity(
-        BonsaiAuditStatement::WIRE_BYTES
-            + pf.m_sub.len()
-            + pf.a_strip.len()
-            + pf.b_strip.len()
-            + col_proof.column_bytes.len()
-            + erasure_core_bytes.len(),
-    );
-    out.extend_from_slice(&stmt.to_bytes());
-    out.extend_from_slice(&pf.m_sub);
-    out.extend_from_slice(&pf.a_strip);
-    out.extend_from_slice(&pf.b_strip);
-    out.extend_from_slice(&col_proof.column_bytes);
-    out.extend_from_slice(erasure_core_bytes);
-    out
-}
-
-#[cfg(feature = "outer_lab_receipt")]
-fn encode_payload_as_ring71_witness(payload: &[u8]) -> (Vec<Ring71Coeff>, u128) {
-    // Balanced 2-bit limbs: each byte -> 4 signed limbs in {-1, 0, 1, 2} (max limb^2 = 4).
-    let n_coeffs = payload.len() * 4;
-    let n0 = n_coeffs.div_ceil(DEG71).max(16);
-    let mut witness = Vec::with_capacity(n0);
-    let mut norm_sq = 0u128;
-    let mut limb_idx = 0usize;
-    for _ in 0..n0 {
-        let mut coeffs = [0i64; DEG71];
-        for slot in &mut coeffs {
-            let byte_idx = limb_idx / 4;
-            let shift = (limb_idx % 4) * 2;
-            let val = if byte_idx < payload.len() {
-                (((payload[byte_idx] >> shift) & 0x03) as i64) - 1
-            } else {
-                0
-            };
-            *slot = val;
-            norm_sq += (val * val) as u128;
-            limb_idx += 1;
-        }
-        witness.push(Ring71Coeff::from_signed(&coeffs));
-    }
-    // Use the exact honest squared norm (at least 1) with tight headroom for JL.
-    let in_bound_sq = norm_sq.max(1);
-    (witness, in_bound_sq)
-}
-
-#[cfg(feature = "outer_lab_receipt")]
-fn write_olab_plan(plan: &OuterLabPlan, out: &mut Vec<u8>) {
-    out.extend_from_slice(&(plan.n0 as u32).to_le_bytes());
-    out.extend_from_slice(&plan.in_bound_sq.to_le_bytes());
-    out.push(plan.rounds.len() as u8);
-    for rp in &plan.rounds {
-        out.extend_from_slice(&(rp.n_in as u32).to_le_bytes());
-        out.extend_from_slice(&(rp.arity as u32).to_le_bytes());
-        out.extend_from_slice(&(rp.bw as u32).to_le_bytes());
-        out.extend_from_slice(&(rp.rank_a as u32).to_le_bytes());
-        out.push(rp.commit_t as u8);
-        out.push(rp.commit_h as u8);
-        out.extend_from_slice(&(rp.rank_o as u32).to_le_bytes());
-        out.extend_from_slice(&rp.digit_bits.to_le_bytes());
-        out.extend_from_slice(&(rp.digits as u32).to_le_bytes());
-        out.extend_from_slice(&rp.in_bound_sq.to_le_bytes());
-        out.extend_from_slice(&rp.out_bound_sq.to_le_bytes());
-        out.extend_from_slice(&rp.beta_a_sq.to_le_bytes());
-        out.extend_from_slice(&rp.beta_o_sq.to_le_bytes());
-    }
-}
-
-#[cfg(feature = "outer_lab_receipt")]
-fn read_olab_plan(cur: &mut &[u8]) -> Option<OuterLabPlan> {
-    let n0 = u32::from_le_bytes(take_slice(cur, 4)?.try_into().ok()?) as usize;
-    let in_bound_sq = u128::from_le_bytes(take_slice(cur, 16)?.try_into().ok()?);
-    let n_rounds = take_slice(cur, 1)?[0] as usize;
-    if n_rounds == 0 || n_rounds > 8 {
-        return None;
-    }
-    let mut rounds = Vec::with_capacity(n_rounds);
-    for _ in 0..n_rounds {
-        let n_in = u32::from_le_bytes(take_slice(cur, 4)?.try_into().ok()?) as usize;
-        let arity = u32::from_le_bytes(take_slice(cur, 4)?.try_into().ok()?) as usize;
-        let bw = u32::from_le_bytes(take_slice(cur, 4)?.try_into().ok()?) as usize;
-        let rank_a = u32::from_le_bytes(take_slice(cur, 4)?.try_into().ok()?) as usize;
-        let commit_t = take_slice(cur, 1)?[0] != 0;
-        let commit_h = take_slice(cur, 1)?[0] != 0;
-        let rank_o = u32::from_le_bytes(take_slice(cur, 4)?.try_into().ok()?) as usize;
-        let digit_bits = u32::from_le_bytes(take_slice(cur, 4)?.try_into().ok()?);
-        let digits = u32::from_le_bytes(take_slice(cur, 4)?.try_into().ok()?) as usize;
-        let r_in = u128::from_le_bytes(take_slice(cur, 16)?.try_into().ok()?);
-        let r_out = u128::from_le_bytes(take_slice(cur, 16)?.try_into().ok()?);
-        let beta_a_sq = u128::from_le_bytes(take_slice(cur, 16)?.try_into().ok()?);
-        let beta_o_sq = u128::from_le_bytes(take_slice(cur, 16)?.try_into().ok()?);
-        rounds.push(OuterRoundPlan {
-            n_in,
-            arity,
-            bw,
-            rank_a,
-            commit_t,
-            commit_h,
-            rank_o,
-            digit_bits,
-            digits,
-            in_bound_sq: r_in,
-            out_bound_sq: r_out,
-            beta_a_sq,
-            beta_o_sq,
-        });
-    }
-    let candidate = OuterLabPlan { n0, in_bound_sq, rounds };
-    // Enforce that the plan matches the canonical delta_0 <= 1.0045 schedule for (n0, in_bound_sq).
-    let canonical = OuterLabPlan::build(n0, in_bound_sq)?;
-    (candidate == canonical).then_some(candidate)
-}
-
-#[cfg(feature = "outer_lab_receipt")]
-fn expand_ring71_lane(lane_seed: [u8; 32], n0: usize) -> Vec<Ring71Ntt> {
-    let mut rng = XofRng::from_seed(lane_seed);
-    (0..n0)
-        .map(|_| Ring71Coeff(core::array::from_fn(|_| rng.fp())).to_ntt())
-        .collect()
-}
-
-/// Produce a `< 64 KiB` `Ring71 + OuterLab` `OLAB` proof buffer byte-exact with
-/// `dreggference-wire::outer_lab::OuterLabStatement::pack_with_proof` (Solana SBF verifier).
-#[cfg(feature = "outer_lab_receipt")]
-pub fn prove_bonsai_audit_outer_lab(
-    stmt: &BonsaiAuditStatement,
-    witness_payload: &[u8],
-) -> Result<Vec<u8>, AuditReceiptError> {
-    let (crs_seed, lane_seed) = derive_audit_olab_seeds(stmt);
-    let (witness, in_bound_sq) = encode_payload_as_ring71_witness(witness_payload);
-    let n0 = witness.len();
-    let plan = OuterLabPlan::build(n0, in_bound_sq).ok_or(AuditReceiptError::OuterLabPlanRejected)?;
-    let crs = OuterLabCrs::setup(&plan, crs_seed);
-    let lane = expand_ring71_lane(lane_seed, n0);
-    let witness_ntt: Vec<Ring71Ntt> = witness.iter().map(Ring71Coeff::to_ntt).collect();
-    let rhs = dot71(&lane, &witness_ntt);
-
-    let mut tr = Transcript::new(BONSAI_AUDIT_OLAB_PROTOCOL);
-    let proof = prove_outer_lab(&crs, &plan, &mut tr, witness, lane, rhs)
-        .map_err(|_| AuditReceiptError::OuterLabProveFailed("prove_outer_lab failed"))?;
-    let raw_proof = proof.to_bytes();
-
-    // Pack exact `dreggference-wire` OLAB header || raw proof bytes.
-    let mut buf = Vec::with_capacity(
-        4 + 32 + 32 + 2 + BONSAI_AUDIT_OLAB_PROTOCOL.len() + RING71_WIRE_BYTES + 256 + raw_proof.len(),
-    );
-    buf.extend_from_slice(&OLAB_STMT_MAGIC);
-    buf.extend_from_slice(&crs_seed);
-    buf.extend_from_slice(&lane_seed);
-    buf.extend_from_slice(&(BONSAI_AUDIT_OLAB_PROTOCOL.len() as u16).to_le_bytes());
-    buf.extend_from_slice(BONSAI_AUDIT_OLAB_PROTOCOL);
-    buf.extend_from_slice(&rhs.to_wire_bytes());
-    write_olab_plan(&plan, &mut buf);
-    buf.extend_from_slice(&raw_proof);
-
-    if buf.len() >= MAX_OUTER_LAB_RECEIPT_BYTES {
-        return Err(AuditReceiptError::OuterLabProofTooLarge(buf.len()));
-    }
-    Ok(buf)
-}
-
-/// Verify a `< 64 KiB` `OLAB` proof buffer against a [`BonsaiAuditStatement`].
-#[cfg(feature = "outer_lab_receipt")]
-pub fn verify_bonsai_audit_outer_lab(
-    stmt: &BonsaiAuditStatement,
-    olab_proof_buffer: &[u8],
-) -> Result<(), AuditReceiptError> {
-    if olab_proof_buffer.len() >= MAX_OUTER_LAB_RECEIPT_BYTES {
-        return Err(AuditReceiptError::OuterLabProofTooLarge(olab_proof_buffer.len()));
-    }
-    let mut cur = olab_proof_buffer;
-    if take_slice(&mut cur, 4).ok_or(AuditReceiptError::MalformedWire("OLAB magic"))? != OLAB_STMT_MAGIC {
-        return Err(AuditReceiptError::MalformedWire("OLAB magic"));
-    }
-    let crs_seed: [u8; 32] = take_slice(&mut cur, 32)
-        .ok_or(AuditReceiptError::MalformedWire("crs_seed"))?
-        .try_into()
-        .unwrap();
-    let lane_seed: [u8; 32] = take_slice(&mut cur, 32)
-        .ok_or(AuditReceiptError::MalformedWire("lane_seed"))?
-        .try_into()
-        .unwrap();
-    let proto_len = u16::from_le_bytes(
-        take_slice(&mut cur, 2)
-            .ok_or(AuditReceiptError::MalformedWire("proto_len"))?
-            .try_into()
-            .unwrap(),
-    ) as usize;
-    let protocol = take_slice(&mut cur, proto_len).ok_or(AuditReceiptError::MalformedWire("protocol"))?;
-    let rhs_bytes: &[u8; RING71_WIRE_BYTES] = take_slice(&mut cur, RING71_WIRE_BYTES)
-        .ok_or(AuditReceiptError::MalformedWire("rhs"))?
-        .try_into()
-        .unwrap();
-    let rhs = Ring71Coeff::from_wire_bytes(rhs_bytes).ok_or(AuditReceiptError::MalformedWire("non-canonical rhs"))?;
-    let plan = read_olab_plan(&mut cur).ok_or(AuditReceiptError::OuterLabPlanRejected)?;
-
-    // Re-derive statement-bound seeds and reject any mismatch (prevents unbound proof replay).
-    let (expected_crs, expected_lane) = derive_audit_olab_seeds(stmt);
-    if protocol != BONSAI_AUDIT_OLAB_PROTOCOL || crs_seed != expected_crs || lane_seed != expected_lane {
-        return Err(AuditReceiptError::OuterLabStatementMismatch);
-    }
-    let proof = OuterLabProof::from_bytes(&plan, cur)
-        .ok_or(AuditReceiptError::MalformedWire("invalid OuterLabProof bytes"))?;
-    let crs = OuterLabCrs::setup(&plan, crs_seed);
-    let lane = expand_ring71_lane(lane_seed, plan.n0);
-    let mut tr = Transcript::new(protocol);
-    verify_outer_lab(&crs, &plan, &mut tr, lane, rhs, &proof)
-        .map_err(|_| AuditReceiptError::OuterLabVerifyFailed("verify_outer_lab rejected"))
-}
-
-// ---------------------------------------------------------------------------------------------------------
-// 4. Unified `BonsaiAuditReceipt`
-// ---------------------------------------------------------------------------------------------------------
-
-/// Self-contained Bonsai-27B audit receipt bridging `hfhss` inference sessions to `dreggference`
-/// Solana SBF verifiers (`DPWT`, `ErasureReceipt`, `dreggference-col-dispute`, and `< 64 KiB` `OLAB`).
+/// Self-contained, directly verified Bonsai-27B audit receipt bridging `hfhss` inference sessions
+/// to `dreggference` Solana SBF verifiers (`DPWT`, `1,072 B` attested `ErasureReceipt`, `PTJ1` /
+/// `PTC1` single-column `PTQ1_0` dispute witness, and `Settled` / `MAC2` commitments).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BonsaiAuditReceipt {
     pub statement: BonsaiAuditStatement,
@@ -802,17 +890,14 @@ pub struct BonsaiAuditReceipt {
     pub tile_dispute_bundle_bytes: Vec<u8>,
     /// Exact `688 B` algebraic core bytes matching `dreggference-wire::erasure::ErasureReceipt`.
     pub erasure_core_bytes: Vec<u8>,
-    /// Full `1,072 B` `prev_commits`-chained, 3-of-3 Ed25519 custodian-attested [`ErasureReceipt`].
+    /// Full `1,072 B` `prev_commits`-chained, 3-of-3 strict Ed25519 custodian-attested [`ErasureReceipt`].
     pub erasure_attested_bytes: Vec<u8>,
-    /// Single-column `PTQ1_0` opening (`1,160 B` at `K = 5120`) matching `dreggference-col-dispute`.
+    /// Byte-exact `dreggference-col-dispute` `PTJ1` / `PTC1` (`1,160 B` column cache at `K = 5120`).
     pub single_column_proof: SingleColumnPtq1Proof,
-    /// `< 64 KiB` `Ring71 + OuterLab` `OLAB` proof buffer verifiable on Solana SBF.
-    #[cfg(feature = "outer_lab_receipt")]
-    pub outer_lab_proof_buffer: Vec<u8>,
 }
 
 impl BonsaiAuditReceipt {
-    /// Assemble and prove a complete [`BonsaiAuditReceipt`] from real session artifacts.
+    /// Assemble a complete [`BonsaiAuditReceipt`] from real session artifacts.
     #[allow(clippy::too_many_arguments)]
     pub fn build(
         tree: &Ptq1WeightTree,
@@ -827,9 +912,11 @@ impl BonsaiAuditReceipt {
         response_commitment: Digest,
         mac2_root: Digest,
         erasure_receipt: &ErasureReceipt,
+        bc_rows: &[i64],
+        y5_mod_q5: &[u64],
+        dispute_m: usize,
         dispute_col_j: usize,
         dispute_row_t: u32,
-        dispute_bc_row: &[i64],
     ) -> Result<Self, AuditReceiptError> {
         let opening = tree.open(winning_tile);
         let tile_dispute_bundle_bytes =
@@ -838,7 +925,8 @@ impl BonsaiAuditReceipt {
         let erasure_attested_bytes = erasure_receipt.to_bytes();
         debug_assert_eq!(erasure_core_bytes.len(), ERASURE_RECEIPT_CORE_BYTES);
         debug_assert_eq!(erasure_attested_bytes.len(), ERASURE_RECEIPT_BYTES);
-        let single_column_proof = SingleColumnPtq1Proof::open(tree, dispute_col_j, dispute_row_t, dispute_bc_row)?;
+        let single_column_proof =
+            SingleColumnPtq1Proof::open(tree, bc_rows, y5_mod_q5, dispute_m, dispute_col_j, dispute_row_t)?;
 
         let statement = BonsaiAuditStatement {
             model_ptq1_root: tree.record.root,
@@ -848,13 +936,7 @@ impl BonsaiAuditReceipt {
             settled_digest: settled_statement_digest(settled_statement),
             mac2_root,
             erasure_receipt_digest: erasure_receipt_digest(erasure_receipt),
-        };
-
-        #[cfg(feature = "outer_lab_receipt")]
-        let outer_lab_proof_buffer = {
-            let payload =
-                assemble_audit_witness_payload(&statement, winning_tile, &single_column_proof, &erasure_core_bytes);
-            prove_bonsai_audit_outer_lab(&statement, &payload)?
+            col_dispute_job_digest: single_column_proof.job_statement_digest(),
         };
 
         Ok(Self {
@@ -863,42 +945,61 @@ impl BonsaiAuditReceipt {
             erasure_core_bytes,
             erasure_attested_bytes,
             single_column_proof,
-            #[cfg(feature = "outer_lab_receipt")]
-            outer_lab_proof_buffer,
         })
     }
 
-    /// Fail-closed verification of every layer in the audit receipt:
-    /// 1. Statement model root & settled statement digest match expected session commitments.
-    /// 2. `DPWT` tile dispute bundle decodes, hashes to `winning_tile_digest`, and passes full
+    /// Fail-closed direct verification of every layer in the audit receipt against a verifier-owned
+    /// [`AuditVerifyExpectation`]:
+    /// 1. All eight statement fields and `transcript_digest()` match `exp.expected_statement`.
+    /// 2. `DPWT` tile dispute bundle decodes, hashes to `winning_tile_digest`, matches the verifier's
+    ///    `expected_tile_header`, `expected_pow_target`, and `(k, n)` dimensions, and passes full
     ///    `verify_winning_tile_ptq1` (Merkle + `GL_128` noise + `block_admissible` ranks).
     /// 3. Attested `ErasureReceipt` (`1,072 B`) matches `688 B` core, hashes to
     ///    `erasure_receipt_digest`, and passes `prev_commits` + 3-of-3 strict Ed25519 verification.
-    /// 4. `SingleColumnPtq1Proof` authenticates every `PTQ1_0` tile against `expected_model_root`
+    /// 4. `SingleColumnPtq1Proof` matches the verifier's `expected_row_tree_root`,
+    ///    `expected_output_tree_root`, and challenged `(expected_row_t, expected_col_j)`, authenticates
+    ///    all `PTQ1_0` tiles with exact model-tree path depth (`1,160 B` column cache at `K = 5120`),
     ///    and verifies exact `dot(bc_row, col_j) mod Q5`.
-    /// 5. `< 64 KiB` `Ring71 + OuterLab` `OLAB` proof verifies against the statement-derived
-    ///    `(crs_seed, lane_seed)`.
     pub fn verify(
         &self,
-        expected_model_root: &Digest,
-        expected_settled_digest: &Digest,
-        expected_custodians: &[[u8; 32]; 3],
-        expected_prev_commits: &[[u8; 32]; 3],
+        exp: &AuditVerifyExpectation,
         dispute_bc_row: &[i64],
     ) -> Result<(), AuditReceiptError> {
+        let expected_model_root = &exp.expected_statement.model_ptq1_root;
         if self.statement.model_ptq1_root != *expected_model_root {
             return Err(AuditReceiptError::ModelRootMismatch);
         }
-        if self.statement.settled_digest != *expected_settled_digest {
+        if self.statement.settled_digest != exp.expected_statement.settled_digest {
             return Err(AuditReceiptError::SettledDigestMismatch);
         }
+        if self.statement != exp.expected_statement
+            || self.statement.transcript_digest() != exp.expected_statement.transcript_digest()
+        {
+            return Err(AuditReceiptError::StatementMismatch);
+        }
+        if self.single_column_proof.job_statement_digest() != exp.expected_statement.col_dispute_job_digest {
+            return Err(AuditReceiptError::ColDisputeJobDigestMismatch);
+        }
 
-        // 1. Verify DPWT WinningTileProof + Ptq1WeightOpening.
-        if winning_tile_bundle_digest(&self.tile_dispute_bundle_bytes) != self.statement.winning_tile_digest {
+        // 1. Verify DPWT WinningTileProof + Ptq1WeightOpening against verifier header & PoW target.
+        if winning_tile_bundle_digest(&self.tile_dispute_bundle_bytes)
+            != exp.expected_statement.winning_tile_digest
+        {
             return Err(AuditReceiptError::WinningTileDigestMismatch);
         }
         let bundle = decode_tile_dispute_bundle_ptq1(&self.tile_dispute_bundle_bytes)
             .ok_or(AuditReceiptError::MalformedWire("invalid DPWT bundle"))?;
+        if bundle.header != exp.expected_tile_header {
+            return Err(AuditReceiptError::TileHeaderMismatch);
+        }
+        if bundle.target != exp.expected_pow_target {
+            return Err(AuditReceiptError::PowTargetMismatch);
+        }
+        if bundle.dims.k != self.single_column_proof.k as usize
+            || bundle.dims.n != self.single_column_proof.n as usize
+        {
+            return Err(AuditReceiptError::DisputeCoordinateMismatch);
+        }
         let primes: Vec<Prime> = PRIMES18[..bundle.num_primes as usize].iter().map(|&p| Prime::new(p)).collect();
         let reg = RegisteredPtq1Weight {
             k: bundle.dims.k,
@@ -924,18 +1025,21 @@ impl BonsaiAuditReceipt {
         if self.erasure_core_bytes != rc.to_core_bytes() {
             return Err(AuditReceiptError::MalformedWire("688 B erasure core mismatch"));
         }
-        if erasure_receipt_digest(&rc) != self.statement.erasure_receipt_digest {
+        if erasure_receipt_digest(&rc) != exp.expected_statement.erasure_receipt_digest {
             return Err(AuditReceiptError::ErasureDigestMismatch);
         }
-        rc.verify(expected_custodians, expected_prev_commits)
+        rc.verify(&exp.expected_custodians, &exp.expected_prev_commits)
             .map_err(AuditReceiptError::ErasureRejected)?;
 
-        // 3. Verify 1.1 KB single-column PTQ1_0 opening + Q5 dot product.
+        // 3. Verify PTJ1 / PTC1 single-column PTQ1_0 opening against verifier roots & challenged coord.
+        if self.single_column_proof.row_tree_root != exp.expected_row_tree_root
+            || self.single_column_proof.output_tree_root != exp.expected_output_tree_root
+            || self.single_column_proof.row_t != exp.expected_row_t
+            || self.single_column_proof.col_j != exp.expected_col_j
+        {
+            return Err(AuditReceiptError::DisputeCoordinateMismatch);
+        }
         self.single_column_proof.verify(expected_model_root, dispute_bc_row)?;
-
-        // 4. Verify < 64 KiB Ring71 + OuterLab proof bound to the statement transcript.
-        #[cfg(feature = "outer_lab_receipt")]
-        verify_bonsai_audit_outer_lab(&self.statement, &self.outer_lab_proof_buffer)?;
 
         Ok(())
     }
@@ -957,10 +1061,11 @@ mod tests {
 
     struct TestSession {
         receipt: BonsaiAuditReceipt,
-        model_root: Digest,
-        settled_digest: Digest,
-        custodians: [[u8; 32]; 3],
-        prev_commits: [[u8; 32]; 3],
+        expectation: AuditVerifyExpectation,
+        ptree: Ptq1WeightTree,
+        bc_rows: Vec<i64>,
+        y5_mod_q5: Vec<u64>,
+        t_tok: usize,
         bc_row: Vec<i64>,
     }
 
@@ -1060,6 +1165,7 @@ mod tests {
                 crt.reconstruct_centered(&res)
             })
             .collect();
+        let y5_mod_q5: Vec<u64> = y5.iter().map(|&v| v.rem_euclid(Q5 as i64) as u64).collect();
         let z_wrap = lift_quotient(&bc, t_tok, &iw, &y5);
         let settled = settle_q5_lift(&bc, &iw, &y5, &z_wrap, t_tok, &header.root)
             .expect("honest Q5 lift settles");
@@ -1116,110 +1222,368 @@ mod tests {
             response_commitment,
             mac2_root,
             &erasure_receipt,
+            &bc,
+            &y5_mod_q5,
+            t_tok,
             dispute_col_j,
             dispute_row_t,
-            &bc_row,
         )
         .expect("build BonsaiAuditReceipt");
 
-        // Sanity-check the single-column dot matches Y5[row_t, col_j] mod Q5!
-        let y5_mod_q5 = y5[dispute_row_t as usize * n + dispute_col_j].rem_euclid(Q5 as i64) as u64;
-        assert_eq!(receipt.single_column_proof.claimed_dot_mod_q5, y5_mod_q5);
+        let y5_cell = y5_mod_q5[dispute_row_t as usize * n + dispute_col_j];
+        assert_eq!(receipt.single_column_proof.claimed_dot_mod_q5, y5_cell);
 
+        let expectation = AuditVerifyExpectation {
+            expected_statement: receipt.statement.clone(),
+            expected_tile_header: header,
+            expected_pow_target: u64::MAX,
+            expected_row_tree_root: receipt.single_column_proof.row_tree_root,
+            expected_output_tree_root: receipt.single_column_proof.output_tree_root,
+            expected_row_t: dispute_row_t,
+            expected_col_j: dispute_col_j as u32,
+            expected_custodians: custodians,
+            expected_prev_commits: prev_commits,
+        };
         TestSession {
             receipt,
-            model_root: ptree.record.root,
-            settled_digest: settled_statement_digest(&settled_statement),
-            custodians,
-            prev_commits,
+            expectation,
+            ptree,
+            bc_rows: bc,
+            y5_mod_q5,
+            t_tok,
             bc_row,
         }
     }
 
+    /// Exact mirror of `dreggference-col-dispute/src/lib.rs` state transitions (ix-0..ix-4)
+    /// executing directly over raw exported instruction and witness byte buffers.
+    fn execute_ptj1_sbf_machine(
+        ix0: &[u8],
+        ix1: &[u8],
+        ix2: &[u8],
+        tile_stream: &[u8],
+        resolve_witness: &[u8],
+        row_t: u32,
+        claimant: &[u8; 32],
+    ) -> Result<([u8; COL_DISPUTE_JOB_SIZE], Vec<u8>), &'static str> {
+        // ix-0: init PTJ1 job (166 B) from 1 + 104 B instruction.
+        if ix0.len() != 1 + COL_DISPUTE_IX0_ARGS_LEN || ix0[0] != 0 {
+            return Err("bad ix0");
+        }
+        let args0 = &ix0[1..];
+        let n = u32::from_le_bytes(args0[32..36].try_into().unwrap()) as usize;
+        let m = u32::from_le_bytes(args0[36..40].try_into().unwrap()) as usize;
+        if n == 0 || n % TILE != 0 || m == 0 {
+            return Err("bad dims");
+        }
+        let mut job = [0u8; COL_DISPUTE_JOB_SIZE];
+        job[0..4].copy_from_slice(&COL_DISPUTE_JOB_TAG);
+        job[4..108].copy_from_slice(args0);
+
+        // ix-1: claimant posts 32 B output_tree_root.
+        if ix1.len() != 1 + COL_DISPUTE_IX1_ARGS_LEN || ix1[0] != 1 {
+            return Err("bad ix1");
+        }
+        if &job[76..108] != claimant || job[140] != 0 {
+            return Err("bad claimant");
+        }
+        job[108..140].copy_from_slice(&ix1[1..33]);
+        job[140] = 1;
+
+        // ix-2: init PTC1 column cache (1,205 B) from 1 + 40 B instruction.
+        if ix2.len() != 1 + COL_DISPUTE_IX2_ARGS_LEN || ix2[0] != 2 {
+            return Err("bad ix2");
+        }
+        let mut cache = vec![0u8; BONSAI_K5120_CACHE_SIZE];
+        cache[0..4].copy_from_slice(&COL_DISPUTE_CACHE_TAG);
+        cache[4..44].copy_from_slice(&ix2[1..41]);
+        let j = u32::from_le_bytes(cache[40..44].try_into().unwrap()) as usize;
+        if j >= n {
+            return Err("bad j");
+        }
+
+        // ix-3: authenticate all 40 groups of K = 5120 into the 1,160 B column cache.
+        let groups = 5120 / TILE;
+        let tile_cols = n / TILE;
+        let depth = (groups * tile_cols).next_power_of_two().trailing_zeros() as usize;
+        let tile_bytes = TILE * COL_GROUP_BYTES;
+        let stride = tile_bytes + 32 * depth;
+        if tile_stream.len() != groups * stride {
+            return Err("bad tile_stream len");
+        }
+        let bj = j / TILE;
+        let col = j % TILE;
+        for bl in 0..groups {
+            let chunk = &tile_stream[bl * stride..(bl + 1) * stride];
+            let (tile, path_bytes) = chunk.split_at(tile_bytes);
+            let mut ts = Ts::new(0x10);
+            ts.absorb(b"P")
+                .absorb(&(bl as u32).to_le_bytes())
+                .absorb(&(bj as u32).to_le_bytes())
+                .absorb(tile);
+            let mut h = ts.digest();
+            let mut idx = bl * tile_cols + bj;
+            for sib in path_bytes.chunks_exact(32) {
+                let mut hn = Ts::new(0x11);
+                if idx & 1 == 0 {
+                    hn.absorb(&h).absorb(sib);
+                } else {
+                    hn.absorb(sib).absorb(&h);
+                }
+                h = hn.digest();
+                idx >>= 1;
+            }
+            if h != cache[4..36] {
+                return Err("tile merkle mismatch");
+            }
+            let at = 45 + bl * COL_GROUP_BYTES;
+            cache[at..at + PTQ1_BLOCK_BYTES]
+                .copy_from_slice(&tile[col * PTQ1_BLOCK_BYTES..(col + 1) * PTQ1_BLOCK_BYTES]);
+            cache[at + PTQ1_BLOCK_BYTES] = tile[TILE * PTQ1_BLOCK_BYTES + col];
+            cache[44] += 1;
+        }
+
+        // ix-4: resolve(job, cache, resolve_witness, row_t).
+        if &cache[4..40] != &job[4..40] || cache[44] as usize != groups || (row_t as usize) >= m {
+            return Err("bad resolve header");
+        }
+        let row_depth = col_dispute_tree_depth(m as u64);
+        let out_depth = col_dispute_tree_depth((m as u64) * (n as u64));
+        let expected_len = 5 * 5120 + 8 + 32 * (row_depth + out_depth);
+        if resolve_witness.len() != expected_len {
+            return Err("bad resolve witness len");
+        }
+        let (row_i40, tail) = resolve_witness.split_at(5 * 5120);
+        let (claimed_bytes, paths) = tail.split_at(8);
+        let (row_path_bytes, out_path_bytes) = paths.split_at(32 * row_depth);
+        let row_path: Vec<Digest> = row_path_bytes
+            .chunks_exact(32)
+            .map(|c| c.try_into().unwrap())
+            .collect();
+        let out_path: Vec<Digest> = out_path_bytes
+            .chunks_exact(32)
+            .map(|c| c.try_into().unwrap())
+            .collect();
+
+        let row_leaf = col_dispute_row_leaf(row_t, row_i40);
+        if col_dispute_matrix_root(row_leaf, row_t as u64, &row_path) != job[44..76] {
+            return Err("row tree mismatch");
+        }
+        let claimed = u64::from_le_bytes(claimed_bytes.try_into().unwrap());
+        let out_leaf = col_dispute_output_leaf(row_t, j as u32, claimed);
+        if col_dispute_matrix_root(out_leaf, (row_t as u64) * (n as u64) + j as u64, &out_path)
+            != job[108..140]
+        {
+            return Err("output tree mismatch");
+        }
+        let actual = dot_ptq1_column_mod_q5(row_i40, &cache[45..]);
+        if actual == claimed {
+            job[141] = 2;
+        } else {
+            job[140] = 2;
+            job[141] = 3;
+        }
+        job[142..146].copy_from_slice(&row_t.to_le_bytes());
+        job[146..150].copy_from_slice(&(j as u32).to_le_bytes());
+        job[150..158].copy_from_slice(&claimed.to_le_bytes());
+        job[158..166].copy_from_slice(&actual.to_le_bytes());
+        Ok((job, cache))
+    }
+
     #[test]
-    fn bonsai_k5120_end_to_end_audit_receipt_under_64kib() {
+    fn bonsai_k5120_end_to_end_audit_receipt_and_ptj1_parity() {
         let s = build_real_k5120_session();
-        assert_eq!(s.receipt.single_column_proof.column_data_bytes().len(), BONSAI_K5120_COL_BYTES);
-        assert_eq!(s.receipt.single_column_proof.column_data_bytes().len(), 1_160);
-        assert_eq!(s.receipt.single_column_proof.to_col_dispute_cache_bytes().len(), 1_205);
+        let scp = &s.receipt.single_column_proof;
+        assert_eq!(scp.column_data_bytes().len(), BONSAI_K5120_COL_BYTES);
+        assert_eq!(scp.column_data_bytes().len(), 1_160);
+        let expected_cache = scp.to_col_dispute_cache_bytes().expect("K=5120 cache bytes");
+        assert_eq!(expected_cache.len(), BONSAI_K5120_CACHE_SIZE);
+        assert_eq!(expected_cache.len(), 1_205);
         assert_eq!(s.receipt.erasure_core_bytes.len(), ERASURE_RECEIPT_CORE_BYTES);
         assert_eq!(s.receipt.erasure_attested_bytes.len(), ERASURE_RECEIPT_BYTES);
-        #[cfg(feature = "outer_lab_receipt")]
-        {
-            assert!(
-                s.receipt.outer_lab_proof_buffer.len() < MAX_OUTER_LAB_RECEIPT_BYTES,
-                "OuterLab proof buffer {} bytes >= 64 KiB",
-                s.receipt.outer_lab_proof_buffer.len()
-            );
-            assert_eq!(&s.receipt.outer_lab_proof_buffer[..4], &OLAB_STMT_MAGIC);
-        }
+        assert_eq!(s.receipt.verify(&s.expectation, &s.bc_row), Ok(()));
+
+        // Cross-format verification against exact dreggference-col-dispute PTJ1 (166 B) / PTC1 (1,205 B) machine!
+        let claimant = [0xA5u8; 32];
+        let ix0 = scp.to_col_dispute_job_ix0_instruction(&claimant).unwrap();
+        let ix1 = scp.to_col_dispute_claim_ix1_instruction().unwrap();
+        let ix2 = scp.to_col_dispute_cache_ix2_instruction().unwrap();
+        let tiles = scp.all_tile_witness_bytes().unwrap();
+        let resolve_w = scp.to_col_dispute_resolve_witness(&s.bc_row).unwrap();
+        assert_eq!(ix0.len(), 105);
+        assert_eq!(ix1.len(), 33);
+        assert_eq!(ix2.len(), 41);
+
+        let (job, cache) =
+            execute_ptj1_sbf_machine(&ix0, &ix1, &ix2, &tiles, &resolve_w, scp.row_t, &claimant)
+                .expect("honest PTJ1 dispute resolves");
+        assert_eq!(&job[..4], &COL_DISPUTE_JOB_TAG);
+        assert_eq!(job.len(), COL_DISPUTE_JOB_SIZE);
+        assert_eq!(job[140], 1); // status = output committed (still open to further coords)
+        assert_eq!(job[141], 2); // verdict = honest opening
+        assert_eq!(cache, expected_cache);
         assert_eq!(
-            s.receipt.verify(&s.model_root, &s.settled_digest, &s.custodians, &s.prev_commits, &s.bc_row),
-            Ok(())
+            job,
+            scp.to_col_dispute_job_account_bytes(&claimant, Some(scp.claimed_dot_mod_q5))
+                .unwrap()
         );
+
+        // Forged output matrix (+1 mod Q5 at disputed coordinate): PTJ1 machine MUST slash (status=2, verdict=3)!
+        let mut forged_y5 = s.y5_mod_q5.clone();
+        let cell_idx = (scp.row_t as usize) * (scp.n as usize) + (scp.col_j as usize);
+        let honest_dot = forged_y5[cell_idx];
+        let forged_dot = (honest_dot + 1) % Q5;
+        forged_y5[cell_idx] = forged_dot;
+        let forged_scp = SingleColumnPtq1Proof::open(
+            &s.ptree,
+            &s.bc_rows,
+            &forged_y5,
+            s.t_tok,
+            scp.col_j as usize,
+            scp.row_t,
+        )
+        .expect("build forged-claim PTJ1 proof");
+        let (forged_job, _) = execute_ptj1_sbf_machine(
+            &forged_scp.to_col_dispute_job_ix0_instruction(&claimant).unwrap(),
+            &forged_scp.to_col_dispute_claim_ix1_instruction().unwrap(),
+            &forged_scp.to_col_dispute_cache_ix2_instruction().unwrap(),
+            &forged_scp.all_tile_witness_bytes().unwrap(),
+            &forged_scp.to_col_dispute_resolve_witness(&s.bc_row).unwrap(),
+            forged_scp.row_t,
+            &claimant,
+        )
+        .expect("forged PTJ1 dispute executes and emits slash verdict");
+        assert_eq!(forged_job[140], 2); // status = slashed
+        assert_eq!(forged_job[141], 3); // verdict = fraud
+        assert_eq!(u64::from_le_bytes(forged_job[150..158].try_into().unwrap()), forged_dot);
+        assert_eq!(u64::from_le_bytes(forged_job[158..166].try_into().unwrap()), honest_dot);
+        assert_eq!(
+            forged_job,
+            forged_scp
+                .to_col_dispute_job_account_bytes(&claimant, Some(honest_dot))
+                .unwrap()
+        );
+
+        // Deployed SBF shape guard rejects non-5120 K before emitting PTJ1 wire bytes.
+        let mut wrong_k = scp.clone();
+        wrong_k.k = 256;
+        assert!(matches!(
+            wrong_k.to_col_dispute_job_ix0_args(&claimant),
+            Err(AuditReceiptError::UnsupportedSbfDimensions { k: 256, .. })
+        ));
     }
 
     #[test]
-    fn rejects_corrupted_settled_digest() {
+    fn rejects_corrupted_settled_digest_and_mismatched_verifier_expectation() {
         let s = build_real_k5120_session();
-        // Case A: corrupted expected settled_digest fails statement check.
-        let mut wrong_expected = s.settled_digest;
-        wrong_expected[0] ^= 1;
+
+        // 1. Corrupted settled_digest fails closed.
+        let mut wrong_settled = s.expectation.clone();
+        wrong_settled.expected_statement.settled_digest[0] ^= 1;
         assert_eq!(
-            s.receipt.verify(&s.model_root, &wrong_expected, &s.custodians, &s.prev_commits, &s.bc_row),
+            s.receipt.verify(&wrong_settled, &s.bc_row),
             Err(AuditReceiptError::SettledDigestMismatch)
         );
-        // Case B: attacker mutates statement.settled_digest to match a different settlement without re-proving OuterLab.
-        #[cfg(feature = "outer_lab_receipt")]
-        {
-            let mut mutated = s.receipt.clone();
-            mutated.statement.settled_digest = wrong_expected;
-            assert_eq!(
-                mutated.verify(&s.model_root, &wrong_expected, &s.custodians, &s.prev_commits, &s.bc_row),
-                Err(AuditReceiptError::OuterLabStatementMismatch)
-            );
-        }
+
+        // 2. Relaxed PoW target mismatch against verifier expectation fails closed.
+        let mut strict_target = s.expectation.clone();
+        strict_target.expected_pow_target = 1;
+        assert_eq!(
+            s.receipt.verify(&strict_target, &s.bc_row),
+            Err(AuditReceiptError::PowTargetMismatch)
+        );
+
+        // 3. Swapped tile header sigma fails closed.
+        let mut wrong_header = s.expectation.clone();
+        wrong_header.expected_tile_header.sigma[0] ^= 0xFF;
+        assert_eq!(
+            s.receipt.verify(&wrong_header, &s.bc_row),
+            Err(AuditReceiptError::TileHeaderMismatch)
+        );
+
+        // 4. Unchallenged dispute coordinate `(row_t, col_j)` fails closed.
+        let mut wrong_coord = s.expectation.clone();
+        wrong_coord.expected_col_j = (wrong_coord.expected_col_j + 1) % s.receipt.single_column_proof.n;
+        assert_eq!(
+            s.receipt.verify(&wrong_coord, &s.bc_row),
+            Err(AuditReceiptError::DisputeCoordinateMismatch)
+        );
     }
 
     #[test]
-    fn rejects_forged_column_dot() {
+    fn rejects_forged_column_dot_and_forged_ptj1_paths() {
         let s = build_real_k5120_session();
+
+        // 1. Mutating claimed_dot without updating output_tree_root rejects on output Merkle proof.
         let mut forged = s.receipt.clone();
         forged.single_column_proof.claimed_dot_mod_q5 =
             (forged.single_column_proof.claimed_dot_mod_q5 + 1) % Q5;
+        forged.statement.col_dispute_job_digest = forged.single_column_proof.job_statement_digest();
+        let mut exp_forged = s.expectation.clone();
+        exp_forged.expected_statement = forged.statement.clone();
+        assert_eq!(
+            forged.verify(&exp_forged, &s.bc_row),
+            Err(AuditReceiptError::OutputTreeProofMismatch)
+        );
+
+        // 2. Re-committing a forged output value into output_tree_root still rejects on exact Q5 dot check!
+        let mut forged_y5 = s.y5_mod_q5.clone();
+        let scp = &s.receipt.single_column_proof;
+        let idx = (scp.row_t as usize) * (scp.n as usize) + (scp.col_j as usize);
+        forged_y5[idx] = (forged_y5[idx] + 1) % Q5;
+        let forged_scp = SingleColumnPtq1Proof::open(
+            &s.ptree,
+            &s.bc_rows,
+            &forged_y5,
+            s.t_tok,
+            scp.col_j as usize,
+            scp.row_t,
+        )
+        .unwrap();
+        let mut forged_rcpt = s.receipt.clone();
+        forged_rcpt.statement.col_dispute_job_digest = forged_scp.job_statement_digest();
+        let mut exp_forged2 = s.expectation.clone();
+        exp_forged2.expected_statement = forged_rcpt.statement.clone();
+        exp_forged2.expected_output_tree_root = forged_scp.output_tree_root;
+        forged_rcpt.single_column_proof = forged_scp;
         assert!(matches!(
-            forged.verify(&s.model_root, &s.settled_digest, &s.custodians, &s.prev_commits, &s.bc_row),
+            forged_rcpt.verify(&exp_forged2, &s.bc_row),
             Err(AuditReceiptError::ForgedColumnDot { .. })
         ));
+
+        // 3. Flipping a row Merkle path byte rejects on row tree verification.
+        let mut bad_row_path = s.receipt.clone();
+        bad_row_path.single_column_proof.row_merkle_path[0][0] ^= 1;
+        assert_eq!(
+            bad_row_path.verify(&s.expectation, &s.bc_row),
+            Err(AuditReceiptError::RowTreeProofMismatch)
+        );
+
+        // 4. Truncating model PTQ1 tile Merkle path rejects on exact path-depth check.
+        let mut bad_tile_depth = s.receipt.clone();
+        bad_tile_depth.single_column_proof.tile_openings[0].path.pop();
+        assert_eq!(
+            bad_tile_depth.verify(&s.expectation, &s.bc_row),
+            Err(AuditReceiptError::ColumnTileAuthFailed(0))
+        );
     }
 
     #[test]
     fn rejects_mismatched_model_root() {
         let s = build_real_k5120_session();
-        let mut wrong_root = s.model_root;
-        wrong_root[31] ^= 0x80;
+        let mut wrong_exp = s.expectation.clone();
+        wrong_exp.expected_statement.model_ptq1_root[31] ^= 0x80;
         assert_eq!(
-            s.receipt.verify(&wrong_root, &s.settled_digest, &s.custodians, &s.prev_commits, &s.bc_row),
+            s.receipt.verify(&wrong_exp, &s.bc_row),
             Err(AuditReceiptError::ModelRootMismatch)
         );
-        // Even if attacker overwrites statement.model_ptq1_root, DPWT PTQ1_0 Merkle opening rejects!
+        // Even if attacker overwrites statement.model_ptq1_root to match a spoofed expectation,
+        // DPWT PTQ1_0 Merkle opening rejects!
         let mut spoofed = s.receipt.clone();
-        spoofed.statement.model_ptq1_root = wrong_root;
+        spoofed.statement.model_ptq1_root = wrong_exp.expected_statement.model_ptq1_root;
         assert_eq!(
-            spoofed.verify(&wrong_root, &s.settled_digest, &s.custodians, &s.prev_commits, &s.bc_row),
+            spoofed.verify(&wrong_exp, &s.bc_row),
             Err(AuditReceiptError::WinningTileRejected)
         );
-    }
-
-    #[cfg(feature = "outer_lab_receipt")]
-    #[test]
-    fn rejects_corrupted_outer_lab_proof_byte() {
-        let s = build_real_k5120_session();
-        let mut bad = s.receipt.clone();
-        let last = bad.outer_lab_proof_buffer.len() - 1;
-        bad.outer_lab_proof_buffer[last] ^= 1;
-        assert!(bad
-            .verify(&s.model_root, &s.settled_digest, &s.custodians, &s.prev_commits, &s.bc_row)
-            .is_err());
     }
 }
