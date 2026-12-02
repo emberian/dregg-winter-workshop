@@ -122,9 +122,11 @@ Using `down` (`17408 × 5120`, `T = 16`, `TM = 16`, NH fast mode) alternating 1-
 ## 7. Reproduction
 
 ```bash
-# 1. Compile SPIR-V variants (TM in {16, 32, 64, 128}, Vulkan 1.3 dot4)
+# 1. Compile SPIR-V variants (dpw_mine TM in {16, 32, 64, 128}; lpn_pouw TM in {16, 32, 64}, Vulkan 1.3 dot4)
 for tm in 16 32 64 128; do
   glslangValidator -V --target-env vulkan1.3 -DDPW_DOT4 -DTM=$tm crates/dark-pouw/shaders/dpw_mine.comp -o /tmp/spv/dpw_mine_tm${tm}_dot4.spv
+done
+for tm in 16 32 64; do
   glslangValidator -V --target-env vulkan1.3 -DDPW_DOT4 -DTM=$tm crates/dark-pouw/shaders/lpn_pouw.comp -o /tmp/spv/lpn_pouw_tm${tm}_dot4.spv
 done
 

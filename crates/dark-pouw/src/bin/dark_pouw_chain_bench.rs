@@ -29,6 +29,7 @@ use dark_pouw::lpn_mask::{
 use dark_pouw::lpn_pouw::{
     add31, all_ptq1_blocks_admissible_m31, denoise_lpn_short_cpu, mine_lpn_cpu, prepare_lpn_plane,
     prepare_lpn_plane_zero_a, prove_lpn_winning_tile, verify_lpn_winning_tile, LpnJob, LpnVulkanMiner,
+    LPN_TM_VARIANTS,
 };
 use dark_pouw::par::{num_threads, par_map};
 use dark_pouw::pouw::{DigestMode, Dims, Header, Job, TranscriptMode, SUB_R};
@@ -139,10 +140,10 @@ fn load_weights(bonsai_dir: Option<&Path>, lq: u32) -> Result<(Vec<(String, Stri
     ))
 }
 
-fn load_spv_variants(dir: &Path, stem: &str, dot4: bool) -> Result<Vec<(usize, Vec<u8>)>, String> {
+fn load_spv_variants(dir: &Path, stem: &str, tms: &[usize], dot4: bool) -> Result<Vec<(usize, Vec<u8>)>, String> {
     let suffix = if dot4 { "_dot4.spv" } else { ".spv" };
     let mut out = Vec::new();
-    for &tm in &TM_VARIANTS {
+    for &tm in tms {
         let p = dir.join(format!("{stem}_tm{tm}{suffix}"));
         let bytes = std::fs::read(&p).map_err(|e| format!("read {}: {e}", p.display()))?;
         out.push((tm, bytes));
@@ -203,12 +204,33 @@ fn exact_cleartext_sample_ok(x: &[i8], w: &IntWeight, t_tok: usize, got: &[i64],
     true
 }
 
+/// Kronecker-structured `±H_128` weight with distinct tiles across output columns (`+H_128`, `-H_128`, ...)
+/// so it passes `Ptq1WeightTree::try_commit` duplicate-tile screening and exercises proof-time Kronecker rejection.
+fn distinct_hadamard_ptq1_weight(k: usize, n: usize) -> Ptq1Weight {
+    assert!(k % TILE == 0 && n % TILE == 0);
+    let mut w = vec![0i8; k * n];
+    for bl in 0..k / TILE {
+        for bj in 0..n / TILE {
+            let scale = if bj % 2 == 0 { 1i8 } else { -1i8 };
+            let shift = (bj / 2) % TILE;
+            for r in 0..TILE {
+                let rr = (r + shift) % TILE;
+                for c in 0..TILE {
+                    let h = if (rr & c).count_ones() & 1 == 0 { 1i8 } else { -1i8 };
+                    w[(bl * TILE + r) * n + bj * TILE + c] = h * scale;
+                }
+            }
+        }
+    }
+    Ptq1Weight::from_int_weight(&w, k, n).unwrap()
+}
+
 fn permutation_ptq1_weight(k: usize, n: usize) -> Ptq1Weight {
     let mut w = vec![0i8; k * n];
     for bl in 0..k / TILE {
         for bj in 0..n / TILE {
             for r in 0..TILE {
-                let c = (r * 37 + 13) % TILE;
+                let c = (r * 37 + 13 + bj * 17) % TILE;
                 w[(bl * TILE + r) * n + bj * TILE + c] = 1;
             }
         }
@@ -223,10 +245,22 @@ fn lowrank_ptq1_weight(k: usize, n: usize) -> Ptq1Weight {
             for r in 0..TILE {
                 let src = r % 32; // rank <= 32 < 127
                 for c in 0..TILE {
-                    let v = (((src * 17 + c * 31 + 5) % 3) as i8) - 1;
+                    let v = (((src * 17 + c * 31 + 5 + bj * 7) % 3) as i8) - 1;
                     w[(bl * TILE + r) * n + bj * TILE + c] = v;
                 }
             }
+        }
+    }
+    Ptq1Weight::from_int_weight(&w, k, n).unwrap()
+}
+
+/// Zero tile at `bj = 0` (opened by `prove_winning_tile(..., j=0)`) with distinct sparse non-zero tiles at `bj > 0`
+/// so registration succeeds and proof-time admissibility rejects the all-zero tile.
+fn distinct_zero_tile_ptq1_weight(k: usize, n: usize) -> Ptq1Weight {
+    let mut w = vec![0i8; k * n];
+    for bl in 0..k / TILE {
+        for bj in 1..n / TILE {
+            w[(bl * TILE) * n + bj * TILE + (bj % TILE)] = 1;
         }
     }
     Ptq1Weight::from_int_weight(&w, k, n).unwrap()
@@ -284,8 +318,8 @@ fn main() -> Result<(), String> {
     let mut vulkan_ver = "none".to_string();
     if use_gpu {
         let spv_dir = PathBuf::from(arg(&args, "--spv-dir").ok_or("--spv-dir PATH is required for --mode gpu")?);
-        let dpw_spvs = load_spv_variants(&spv_dir, "dpw_mine", dot4)?;
-        let lpn_spvs = load_spv_variants(&spv_dir, "lpn_pouw", dot4)?;
+        let dpw_spvs = load_spv_variants(&spv_dir, "dpw_mine", &TM_VARIANTS, dot4)?;
+        let lpn_spvs = load_spv_variants(&spv_dir, "lpn_pouw", &LPN_TM_VARIANTS, dot4)?;
         let dpw_refs: Vec<(usize, &[u8])> = dpw_spvs.iter().map(|(tm, b)| (*tm, b.as_slice())).collect();
         let lpn_refs: Vec<(usize, &[u8])> = lpn_spvs.iter().map(|(tm, b)| (*tm, b.as_slice())).collect();
         let m5 = VulkanMiner::new_with_variants(&dpw_refs, dot4)?;
@@ -293,7 +327,10 @@ fn main() -> Result<(), String> {
         gpu_device = m5.device_name().to_string();
         let (a, b, c) = m5.api_version();
         vulkan_ver = format!("{a}.{b}.{c}");
-        eprintln!("[bench] Vulkan device: {gpu_device} (Vulkan {vulkan_ver}), loaded TM variants {:?}", TM_VARIANTS);
+        eprintln!(
+            "[bench] Vulkan device: {gpu_device} (Vulkan {vulkan_ver}), loaded MLWE TM {:?}, LPN TM {:?}",
+            TM_VARIANTS, LPN_TM_VARIANTS
+        );
         vk_mlwe = Some(m5);
         vk_lpn = Some(ml);
     }
@@ -874,10 +911,13 @@ speedup online={speedup_online:.2}x full_kernel={speedup_mine_full:.2}x nh_kerne
             let ok_l_hon = verify_lpn_winning_tile(&hl_hon, &d, &pfl_hon, DigestMode::TurboShake256, u64::MAX, &wtree.record);
             let ok_l_za = verify_lpn_winning_tile(&hl_za, &d, &pfl_za, DigestMode::TurboShake256, u64::MAX, &wtree.record);
 
-            // Inadmissible structured PTQ1_0 weights (tested at 128 x 128 / 256 x 256 block level through verify_ptq1_block & verify_lpn_block!):
+            // Inadmissible structured PTQ1_0 weights (tested at 128 x 128 / 256 x 256 block level through
+            // both registration-time `try_commit()` and proof-time `verify_ptq1_block` / `verify_lpn_block`!):
             let d_s = Dims { m: 16, k: 256, n: 256, r: 128 };
-            let test_inadm = |bad_w: Ptq1Weight| -> (bool, bool) {
-                let bad_tree = Ptq1WeightTree::commit(&bad_w);
+            let test_inadm = |bad_w: Ptq1Weight| -> (bool, bool, bool) {
+                let Ok(bad_tree) = Ptq1WeightTree::try_commit(&bad_w) else {
+                    return (false, false, false);
+                };
                 let bad_planes: Vec<Vec<u8>> = primes.iter().map(|f| bad_w.residue_plane(f)).collect();
                 let a_s = vec![vec![1u8; 16 * 256]; 5];
                 let jb = Job::commit(d_s, primes.clone(), a_s, bad_planes);
@@ -892,14 +932,19 @@ speedup online={speedup_online:.2}x full_kernel={speedup_mine_full:.2}x nh_kerne
                 let pfl = prove_lpn_winning_tile(&jl, &bad_tree, &hbl, 0, 0, 0, 0, 0);
                 let blkl = LpnBlock { template: tmpl, timestamp_ms: 1, eta: 1, root: jl.root(), proof: pfl };
                 let accl = verify_lpn_block(&GENESIS_PARENT, None, u64::MAX, &blkl, &d_s, DigestMode::TurboShake256, &bad_tree.record);
-                (acc5, accl)
+                (true, acc5, accl)
             };
-            let (acc5_kron, accl_kron) = test_inadm(hadamard_ptq1_weight(256, 256));
-            let (acc5_perm, accl_perm) = test_inadm(permutation_ptq1_weight(256, 256));
-            let (acc5_lowr, accl_lowr) = test_inadm(lowrank_ptq1_weight(256, 256));
-            let (acc5_zero, accl_zero) = test_inadm(Ptq1Weight::from_int_weight(&vec![0i8; 256 * 256], 256, 256).unwrap());
+            // 1) Duplicate-tile Hadamard matrix must be rejected at registration time (`try_commit` -> Err).
+            let (reg_dup_kron, acc5_dup_kron, accl_dup_kron) = test_inadm(hadamard_ptq1_weight(256, 256));
+            assert!(!reg_dup_kron && !acc5_dup_kron && !accl_dup_kron, "duplicate-tile Hadamard must be rejected at registration");
+            // 2) Distinct-tile inadmissible weights pass registration and must be rejected at proof time.
+            let (reg_kron, acc5_kron, accl_kron) = test_inadm(distinct_hadamard_ptq1_weight(256, 256));
+            let (reg_perm, acc5_perm, accl_perm) = test_inadm(permutation_ptq1_weight(256, 256));
+            let (reg_lowr, acc5_lowr, accl_lowr) = test_inadm(lowrank_ptq1_weight(256, 256));
+            let (reg_zero, acc5_zero, accl_zero) = test_inadm(distinct_zero_tile_ptq1_weight(256, 256));
 
             assert!(ok5_hon && ok5_za && !ok5_stk && ok_l_hon && ok_l_za);
+            assert!(reg_kron && reg_perm && reg_lowr && reg_zero, "distinct-tile inadmissible weights must pass registration to exercise proof-time verification");
             assert!(!acc5_kron && !accl_kron && !acc5_perm && !accl_perm && !acc5_lowr && !accl_lowr && !acc5_zero && !accl_zero);
 
             let m5_hk = median(m5_hon_kern);

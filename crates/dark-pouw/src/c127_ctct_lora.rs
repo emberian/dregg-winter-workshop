@@ -1222,9 +1222,16 @@ impl TMod {
     }
 }
 
-/// Maximum RLWE/LWE ciphertext coordinates (`k * 18n`) one `SecretKey` may emit (`<= 2^24`), bounding
-/// Arora-Ge / XL algebraic attacks over `CBD(1)` noise (`D = 3`). Persisted via [`RowLedger`] when durable.
-pub const C127_SAMPLE_CAP: u64 = 1 << 24;
+/// Maximum RLWE/LWE ciphertext coordinates (`k * 18n`) one `SecretKey` may emit (`<= 2^25`), bounding
+/// Arora-Ge / XL algebraic attacks over `CBD(1)` noise (`D = 3`).
+///
+/// At `N_SECURE = 512` (`N = 9,216`), `RelinMode::HybridR2` evaluation keys (`2` `R2` keys + `5` `R` keys, `l = 2`)
+/// emit `18,966,528` coordinates and `Rns30LoraInstance` (`l = 3`) emits `28,449,792` coordinates, leaving
+/// `14,587,904` / `5,104,640` coordinates for ciphertexts under `2^25 = 33,554,432`. Concrete lattice bounds
+/// (primal uSVP, dual, ordered dual hybrid) quantify over all `m : Nat` (`0`-bit change), while degree-3 Arora-Ge
+/// linearisation needs `C(9219, 3) = 130.55B` (`3,890x` above `2^25`) at `N = 9,216` and `C(4611, 3) = 16.33B`
+/// (`486x` above `2^25`) at `N = 4,608`. Persisted via [`RowLedger`] when durable.
+pub const C127_SAMPLE_CAP: u64 = 1 << 25;
 
 #[inline(never)]
 pub(crate) fn zeroize_slice<T: Copy>(buf: &mut [T], zero: T) {
@@ -4682,5 +4689,27 @@ mod tests {
         let mut secret_buf = vec![1i8, -1, 1, -1, 1];
         zeroize_slice(&mut secret_buf, 0i8);
         assert!(secret_buf.iter().all(|&v| v == 0));
+    }
+
+    #[test]
+    fn hybrid_r2_and_galois_eval_key_budgets_fit_under_c127_sample_cap() {
+        let rl = (DEG_W * N_SECURE) as u64;
+        let r2 = rl * (N_SECURE as u64);
+        let b5 = GaloisKeys::split(N_SECURE).min(N_SECURE / 2) as u64;
+        let hybrid_eval = (2 * r2 + TRACE_STEPS.len() as u64 * rl) * 2;
+        let galois_eval = (r2 + (TRACE_STEPS.len() as u64 + 2 * b5 + (N_SECURE as u64) / (2 * b5) - 1) * rl) * 2;
+        let rns30_eval = (2 * r2 + TRACE_STEPS.len() as u64 * rl) * 3;
+        assert_eq!(hybrid_eval, 18_966_528);
+        assert_eq!(galois_eval, 10_395_648);
+        assert_eq!(rns30_eval, 28_449_792);
+        // All three production evaluation-key families fit under C127_SAMPLE_CAP with room for ciphertexts.
+        assert!(hybrid_eval + 1_024 * rl <= C127_SAMPLE_CAP);
+        assert!(galois_eval + 2_048 * rl <= C127_SAMPLE_CAP);
+        assert!(rns30_eval + 512 * rl <= C127_SAMPLE_CAP);
+        // Arora-Ge degree-3 monomial count C(N + 3, 3) stays hundreds/thousands of times above C127_SAMPLE_CAP.
+        let ag_4608: u128 = 4611u128 * 4610 * 4609 / 6;
+        let ag_9216: u128 = 9219u128 * 9218 * 9217 / 6;
+        assert!((C127_SAMPLE_CAP as u128) * 400 < ag_4608);
+        assert!((C127_SAMPLE_CAP as u128) * 3_000 < ag_9216);
     }
 }
