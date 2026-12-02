@@ -331,11 +331,11 @@ theorem spline_point_check (α r K : Int) (_hK : 0 < K) (hα0 : 0 ≤ α) (hα :
       rw [this, Int.mul_zero]
 
 /-- The point check is load-bearing: a key one bucket off (`K = 4`, `r_top = 1`, `α = 0` instead of `3`) fails it. -/
-theorem spline_point_check_tooth : (0 + 1) * (0 + 1 - 4 : Int) ≠ 0 ∧ (3 + 1) * (3 + 1 - 4 : Int) = 0 := by
+theorem spline_point_check_falsifier : (0 + 1) * (0 + 1 - 4 : Int) ≠ 0 ∧ (3 + 1) * (3 + 1 - 4 : Int) = 0 := by
   decide
 
 #falsifier_vg BitTruncation.spline_point_check
-#falsifier_vg BitTruncation.spline_point_check_tooth
+#falsifier_vg BitTruncation.spline_point_check_falsifier
 #falsifier_vg BitTruncation.bit_unwrap
 #falsifier_vg BitTruncation.bit_floor_error
 #falsifier_vg BitTruncation.bit_trunc_exact
@@ -352,8 +352,22 @@ theorem spline_point_check_tooth : (0 + 1) * (0 + 1 - 4 : Int) ≠ 0 ∧ (3 + 1)
 end BitTruncation
 end Hfhss
 
+/-- info: 'Hfhss.BitTruncation.bit_trunc_exact' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
 #print axioms Hfhss.BitTruncation.bit_trunc_exact
+
+/-- info: 'Hfhss.BitTruncation.bit_range_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
 #print axioms Hfhss.BitTruncation.bit_range_sound
+
+/-- info: 'Hfhss.BitTruncation.bit_range_complete' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
 #print axioms Hfhss.BitTruncation.bit_range_complete
+
+/-- info: 'Hfhss.BitTruncation.bit_check_residual' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
 #print axioms Hfhss.BitTruncation.bit_check_residual
+
+/-- info: 'Hfhss.BitTruncation.carry_classes_bits' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
 #print axioms Hfhss.BitTruncation.carry_classes_bits

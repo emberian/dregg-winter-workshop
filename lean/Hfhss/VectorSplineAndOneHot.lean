@@ -25,17 +25,24 @@ Models `crates/dark-nonlin/src/vec_spline3pc.rs`.
 
 namespace Hfhss
 
-/-- Elaboration-time audit gate (same check as `#falsifier` in `VerifiableDcfSpline.lean`):
-    the declaration exists, does not contain `sorryAx`, and its type is not `True`. -/
+/-- Elaboration-time audit gate (same transitive check as `#falsifier` in `VerifiableDcfSpline.lean`):
+    verifies a theorem exists, depends ONLY on standard Lean kernel axioms transitively (rejecting
+    transitive `sorryAx`, `Lean.ofReduceBool`, `Lean.trustCompiler`, and custom axioms), and is
+    non-trivial (not `True` or reflexive `a = a`). -/
 elab "#falsifier_vs " id:ident : command => do
   let declName ← Lean.Elab.Command.liftCoreM (Lean.Elab.realizeGlobalConstNoOverloadWithInfo id)
   let env ← Lean.getEnv
   let some ci := env.find? declName
     | throwError "unknown declaration '{declName}'"
-  if ci.hasValue && ci.value!.hasSorry then
-    throwError "#falsifier_vs audit failed: '{declName}' contains sorryAx"
+  let axioms ← Lean.collectAxioms declName
+  for ax in axioms do
+    unless [``propext, ``Quot.sound, ``Classical.choice].contains ax do
+      throwError "#falsifier_vs audit failed: '{declName}' depends on disallowed axiom '{ax}'"
   if ci.type.isConstOf ``True then
     throwError "#falsifier_vs audit failed: '{declName}' has trivial type True"
+  if let some (a, b) := ci.type.eqOrIff? then
+    if a == b then
+      throwError "#falsifier_vs audit failed: '{declName}' has reflexive type"
 
 instance instNeZeroP61VectorSpline : NeZero p61 := ⟨by decide⟩
 
@@ -530,31 +537,31 @@ theorem fp61_two_ne_zero : fp61Field.add fp61Field.one fp61Field.one ≠ fp61Fie
   decide
 
 /-- `u = [1 - δ, δ]`, `δ = 5`, as `Fp61` elements: `[p61 - 4, 5]`. -/
-def toothU : List Fp61 := [⟨p61 - 4, by decide⟩, ⟨5, by decide⟩]
+def blendedUnitCounterexample : List Fp61 := [⟨p61 - 4, by decide⟩, ⟨5, by decide⟩]
 
 /-- **Falsifier for the old `unit_sum == 1` check**: `u = [1 - 5, 5]` over `Fp61` sums to `1`,
     has two nonzero entries, is not `c * e_α` for any `c, α`, and the new sketch at `χ = 2`
     (`A(2)^2 - (∑ u) * A(4) = 6^2 - 1 * 16 = 20`) is nonzero, so the dealer is caught. -/
 theorem rejects_unit_sum_is_not_one_hot :
-    toothU.foldr fp61Field.add fp61Field.zero = fp61Field.one ∧
-    toothU.getD 0 fp61Field.zero ≠ fp61Field.zero ∧
-    toothU.getD 1 fp61Field.zero ≠ fp61Field.zero ∧
-    (∀ (c : Fp61) (α : Nat), toothU ≠ oneHot fp61Field 2 α c) ∧
+    blendedUnitCounterexample.foldr fp61Field.add fp61Field.zero = fp61Field.one ∧
+    blendedUnitCounterexample.getD 0 fp61Field.zero ≠ fp61Field.zero ∧
+    blendedUnitCounterexample.getD 1 fp61Field.zero ≠ fp61Field.zero ∧
+    (∀ (c : Fp61) (α : Nat), blendedUnitCounterexample ≠ oneHot fp61Field 2 α c) ∧
     fp61Field.sub
-        (fp61Field.mul (evalPoly fp61Field toothU ⟨2, by decide⟩)
-          (evalPoly fp61Field toothU ⟨2, by decide⟩))
-        (fp61Field.mul (toothU.foldr fp61Field.add fp61Field.zero)
-          (evalPoly fp61Field toothU (fp61Field.mul ⟨2, by decide⟩ ⟨2, by decide⟩)))
+        (fp61Field.mul (evalPoly fp61Field blendedUnitCounterexample ⟨2, by decide⟩)
+          (evalPoly fp61Field blendedUnitCounterexample ⟨2, by decide⟩))
+        (fp61Field.mul (blendedUnitCounterexample.foldr fp61Field.add fp61Field.zero)
+          (evalPoly fp61Field blendedUnitCounterexample (fp61Field.mul ⟨2, by decide⟩ ⟨2, by decide⟩)))
       = ⟨20, by decide⟩ := by
   refine ⟨by decide, by decide, by decide, ?_, by decide⟩
   intro c α h
   cases α with
   | zero =>
-    have h1 : toothU.getD 1 fp61Field.zero = fp61Field.zero :=
+    have h1 : blendedUnitCounterexample.getD 1 fp61Field.zero = fp61Field.zero :=
       congrArg (fun l => l.getD 1 fp61Field.zero) h
     exact absurd h1 (by decide)
   | succ n =>
-    have h0 : toothU.getD 0 fp61Field.zero = fp61Field.zero :=
+    have h0 : blendedUnitCounterexample.getD 0 fp61Field.zero = fp61Field.zero :=
       congrArg (fun l => l.getD 0 fp61Field.zero) h
     exact absurd h0 (by decide)
 
@@ -593,12 +600,38 @@ end VectorSpline
 
 end Hfhss
 
+/-- info: 'Hfhss.VectorSpline.vector_payload_spline_deg2' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
 #print axioms Hfhss.VectorSpline.vector_payload_spline_deg2
+
+/-- info: 'Hfhss.VectorSpline.vector_payload_spline_deg3' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
 #print axioms Hfhss.VectorSpline.vector_payload_spline_deg3
+
+/-- info: 'Hfhss.VectorSpline.vector_payload_recombine_additive' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
 #print axioms Hfhss.VectorSpline.vector_payload_recombine_additive
+
+/-- info: 'Hfhss.VectorSpline.recombine_deg2_eq_spline' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
 #print axioms Hfhss.VectorSpline.recombine_deg2_eq_spline
+
+/-- info: 'Hfhss.VectorSpline.recombine_deg3_eq_spline' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
 #print axioms Hfhss.VectorSpline.recombine_deg3_eq_spline
+
+/-- info: 'Hfhss.VectorSpline.rejects_unit_sum_is_not_one_hot' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
 #print axioms Hfhss.VectorSpline.rejects_unit_sum_is_not_one_hot
+
+/-- info: 'Hfhss.FinFieldSpec.one_hot_sketch_complete' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
 #print axioms Hfhss.FinFieldSpec.one_hot_sketch_complete
+
+/-- info: 'Hfhss.FinFieldSpec.one_hot_sketch_soundness' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
 #print axioms Hfhss.FinFieldSpec.one_hot_sketch_soundness
+
+/-- info: 'Hfhss.VectorSpline.one_hot_sketch_soundness_fp61' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
 #print axioms Hfhss.VectorSpline.one_hot_sketch_soundness_fp61

@@ -35,10 +35,15 @@ elab "#falsifier_as " id:ident : command => do
   let env ← Lean.getEnv
   let some ci := env.find? declName
     | throwError "unknown declaration '{declName}'"
-  if ci.hasValue && ci.value!.hasSorry then
-    throwError "#falsifier_as audit failed: '{declName}' contains sorryAx"
+  let axioms ← Lean.collectAxioms declName
+  for ax in axioms do
+    unless [``propext, ``Quot.sound, ``Classical.choice].contains ax do
+      throwError "#falsifier_as audit failed: '{declName}' depends on disallowed axiom '{ax}'"
   if ci.type.isConstOf ``True then
     throwError "#falsifier_as audit failed: '{declName}' has trivial type True"
+  if let some (a, b) := ci.type.eqOrIff? then
+    if a == b then
+      throwError "#falsifier_as audit failed: '{declName}' has reflexive type"
 
 namespace AuthShares
 
@@ -186,7 +191,7 @@ theorem mac_stream_forgery_le_one (K : E) (errs : List (E × E)) (p : E × E) (h
           simpa using hmem _ hi
       _ ≤ 1 := mac_forgery_le_one F K p.1 p.2 h1
 
-/-- **Tooth: the unknown key part is load-bearing.** A custodian that knows `D` sets `ε' = (K + D) ε` and
+/-- **Counterexample: the unknown key part is load-bearing.** A custodian that knows `D` sets `ε' = (K + D) ε` and
     passes for every `ε`. -/
 theorem forgery_with_known_key (K ε D : E) :
     macResidual F K ε (F.mul (F.add K D) ε) D = F.zero := by
@@ -233,7 +238,7 @@ theorem mac_stream_forgery_fp61 (K : Fp61) (errs : List (Fp61 × Fp61)) (p : Fp6
   show _ * p61 ≤ 1 * p61
   exact Nat.mul_le_mul_right _ hc'
 
-/-- **Tooth over `Fp61`**: the check is not vacuous: with `K = 0`, `ε = 1`, `ε' = 5`, the key part `D = 5`
+/-- **Counterexample over `Fp61`**: the check is not vacuous: with `K = 0`, `ε = 1`, `ε' = 5`, the key part `D = 5`
     is the forgery and `D = 0` is rejected. -/
 theorem rejects_mac_check_discriminates :
     FinFieldSpec.macResidual fp61Field 0 1 5 5 = fp61Field.zero ∧
@@ -259,7 +264,18 @@ end AuthShares
 
 end Hfhss
 
+/-- info: 'Hfhss.FinFieldSpec.mac_stream_forgery_le_one' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
 #print axioms Hfhss.FinFieldSpec.mac_stream_forgery_le_one
+
+/-- info: 'Hfhss.AuthShares.mac_stream_forgery_fp61' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
 #print axioms Hfhss.AuthShares.mac_stream_forgery_fp61
+
+/-- info: 'Hfhss.AuthShares.auth_pair_mac_sum' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
 #print axioms Hfhss.AuthShares.auth_pair_mac_sum
+
+/-- info: 'Hfhss.AuthShares.rejects_mac_check_discriminates' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
 #print axioms Hfhss.AuthShares.rejects_mac_check_discriminates

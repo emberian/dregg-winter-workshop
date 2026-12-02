@@ -355,14 +355,6 @@ and zero custom `axiom` declarations.
 #guard_msgs in
 #print axioms Hfhss.c127_head_selector_extracts_exact_dot
 
-/-- info: 'Hfhss.divisible_modulus_kills_cks26_bias' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.divisible_modulus_kills_cks26_bias
-
-/-- info: 'Hfhss.rejects_indivisible_u64_has_cks26_bias' does not depend on any axioms -/
-#guard_msgs in
-#print axioms Hfhss.rejects_indivisible_u64_has_cks26_bias
-
 /-- info: 'Hfhss.FinFieldSpec.pow_card_sub_one_eq_one' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms Hfhss.FinFieldSpec.pow_card_sub_one_eq_one
@@ -434,6 +426,22 @@ and zero custom `axiom` declarations.
 /-- info: 'Hfhss.ovf127_prefold_sound_and_no_wrap' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms Hfhss.ovf127_prefold_sound_and_no_wrap
+
+/-- info: 'Hfhss.epoch_replay_binds_claim' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.epoch_replay_binds_claim
+
+/-- info: 'Hfhss.sumcheck_complete' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms Hfhss.sumcheck_complete
+
+/-- info: 'Hfhss.sumcheck_quadratic_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.sumcheck_quadratic_sound
+
+/-- info: 'Hfhss.fp61Sq_sumcheck_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.fp61Sq_sumcheck_sound
 
 -- C127OutputSwitch: q_0 -> q_out switch algebra and the exact worst-case output chain
 /-- info: 'Hfhss.C127OutputSwitch.switch_decrypts' depends on axioms: [propext, Classical.choice, Quot.sound] -/
@@ -813,7 +821,7 @@ and zero custom `axiom` declarations.
 #guard_msgs in
 #print axioms Hfhss.ActiveFhe.uniform_shift_count
 
--- Review follow-ups: general two-prime settlement, the Q5 lift instance, the nu-term tooth
+-- Review follow-ups: general two-prime settlement, the Q5 lift instance, the nu-term counterexample
 
 /-- info: 'Hfhss.DarkPouw.Settlement.two_prime_settlement_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
@@ -838,61 +846,55 @@ and zero custom `axiom` declarations.
 #guard_msgs in
 #print axioms Hfhss.ThreeCustodianNoise.rejects_pt6_3c_qwen35_counterexamples
 
--- WeightRandomizer: W S is distributed like S for invertible W; GF(3) enumeration; teeth
-
-/-- info: 'Hfhss.DarkPouw.WeightRandomizer.randomizer_left_mul_bijection' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.DarkPouw.WeightRandomizer.randomizer_left_mul_bijection
-
-/-- info: 'Hfhss.DarkPouw.WeightRandomizer.randomizer_preserves_units' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.DarkPouw.WeightRandomizer.randomizer_preserves_units
-
-/-- info: 'Hfhss.DarkPouw.WeightRandomizer.mul2_eq_mat_mul' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.DarkPouw.WeightRandomizer.mul2_eq_mat_mul
-
-/-- info: 'Hfhss.DarkPouw.WeightRandomizer.randomized_permutation_block_is_gatherable_no_more_often_than_random' depends on axioms: [propext,
- Classical.choice,
- Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.DarkPouw.WeightRandomizer.randomized_permutation_block_is_gatherable_no_more_often_than_random
-
-/-- info: 'Hfhss.DarkPouw.WeightRandomizer.rejects_unrandomized_permutation_is_gatherable' depends on axioms: [propext,
- Classical.choice,
- Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.DarkPouw.WeightRandomizer.rejects_unrandomized_permutation_is_gatherable
-
-/-- info: 'Hfhss.DarkPouw.WeightRandomizer.rejects_zero_block_not_rescued' depends on axioms: [Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.DarkPouw.WeightRandomizer.rejects_zero_block_not_rescued
-
--- WeightRandomizer: uniformity of W S on GL_r (general and the GF(3) instance)
+-- WeightRandomizer: PTQ1_0-native matrix-rank admissibility & counting bijection
 
 /-- info: 'Hfhss.DarkPouw.WeightRandomizer.countP_comp_bijection' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms Hfhss.DarkPouw.WeightRandomizer.countP_comp_bijection
 
-/-- info: 'Hfhss.DarkPouw.WeightRandomizer.randomized_block_uniform_on_units' depends on axioms: [propext,
+/-- info: 'Hfhss.DarkPouw.WeightRandomizer.pigeonhole_12_offdiag_perm' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.WeightRandomizer.pigeonhole_12_offdiag_perm
+
+/--
+info: 'Hfhss.DarkPouw.WeightRandomizer.perm_total_offdiag_nnz_le_128' depends on axioms: [propext,
  Classical.choice,
- Quot.sound] -/
+ Quot.sound]
+-/
 #guard_msgs in
-#print axioms Hfhss.DarkPouw.WeightRandomizer.randomized_block_uniform_on_units
+#print axioms Hfhss.DarkPouw.WeightRandomizer.perm_total_offdiag_nnz_le_128
 
-/-- info: 'Hfhss.DarkPouw.WeightRandomizer.randomized_swap_block_uniform_gf3' depends on axioms: [propext,
+/--
+info: 'Hfhss.DarkPouw.WeightRandomizer.perm_offdiag_block_hasRankLe_10' depends on axioms: [propext,
  Classical.choice,
- Quot.sound] -/
+ Quot.sound]
+-/
 #guard_msgs in
-#print axioms Hfhss.DarkPouw.WeightRandomizer.randomized_swap_block_uniform_gf3
+#print axioms Hfhss.DarkPouw.WeightRandomizer.perm_offdiag_block_hasRankLe_10
 
-/-- info: 'Hfhss.DarkPouw.WeightRandomizer.allM2_complete' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+/-- info: 'Hfhss.DarkPouw.WeightRandomizer.rejects_diag_plus_rank1_offdiag' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
-#print axioms Hfhss.DarkPouw.WeightRandomizer.allM2_complete
+#print axioms Hfhss.DarkPouw.WeightRandomizer.rejects_diag_plus_rank1_offdiag
 
-/-- info: 'Hfhss.DarkPouw.WeightRandomizer.unitB_iff' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+/-- info: 'Hfhss.DarkPouw.WeightRandomizer.diag_plus_rank1_offdiag_hasRankLe_one' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
-#print axioms Hfhss.DarkPouw.WeightRandomizer.unitB_iff
+#print axioms Hfhss.DarkPouw.WeightRandomizer.diag_plus_rank1_offdiag_hasRankLe_one
+
+/-- info: 'Hfhss.DarkPouw.WeightRandomizer.rejects_kronecker_unfolding_rank_one' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.WeightRandomizer.rejects_kronecker_unfolding_rank_one
+
+/-- info: 'Hfhss.DarkPouw.WeightRandomizer.kronecker_unfolding_hasRankLe_one' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.WeightRandomizer.kronecker_unfolding_hasRankLe_one
+
+/--
+info: 'Hfhss.DarkPouw.WeightRandomizer.disjoint_halves_13_edits_rank_le_seven' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.WeightRandomizer.disjoint_halves_13_edits_rank_le_seven
 
 
 -- PcgSacrifice: the post-commitment sacrifice of PCG products (pcgcorr.rs)
@@ -1347,3 +1349,152 @@ and zero custom `axiom` declarations.
  Quot.sound] -/
 #guard_msgs in
 #print axioms Hfhss.DarkPouw.LpnPouw.zero_base_fee_permits_free_wash_mining
+
+-- GdnChunk & GdnForest: chunk-parallel GDN unrolling and forest recurrence
+/-- info: 'Hfhss.GdnChunk.state_unrolled' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.GdnChunk.state_unrolled
+
+/-- info: 'Hfhss.GdnChunk.u_unrolled' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.GdnChunk.u_unrolled
+
+/-- info: 'Hfhss.GdnChunk.decay_needed_before_contraction' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms Hfhss.GdnChunk.decay_needed_before_contraction
+
+/-- info: 'Hfhss.GdnForest.state_unrolled' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.GdnForest.state_unrolled
+
+/-- info: 'Hfhss.GdnForest.u_unrolled' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.GdnForest.u_unrolled
+
+/-- info: 'Hfhss.GdnForest.sibling_term_changes_u' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.GdnForest.sibling_term_changes_u
+
+-- LpnDigits & LpnMask: digit-stacked LPN masking & epoch fold soundness
+/-- info: 'Hfhss.DarkPouw.LpnDigits.lpn_digits_output_exact' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.LpnDigits.lpn_digits_output_exact
+
+/-- info: 'Hfhss.DarkPouw.LpnDigits.lpn_digits_wrong_output_rare' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.LpnDigits.lpn_digits_wrong_output_rare
+
+/-- info: 'Hfhss.DarkPouw.LpnMask.lpn_wrong_output_rare' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.LpnMask.lpn_wrong_output_rare
+
+/-- info: 'Hfhss.DarkPouw.LpnMask.deployed_dual_ok' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.LpnMask.deployed_dual_ok
+
+/-- info: 'Hfhss.DarkPouw.LpnMask.deployed_t_minimal' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.LpnMask.deployed_t_minimal
+
+/-- info: 'Hfhss.DarkPouw.LpnMask.epoch_fold_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.LpnMask.epoch_fold_sound
+
+-- MaxFreeSoftmax: RoPE norm preservation and score-domain bounds
+/-- info: 'Hfhss.MaxFreeSoftmax.cauchy_schwarz' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.MaxFreeSoftmax.cauchy_schwarz
+
+/-- info: 'Hfhss.MaxFreeSoftmax.score_in_table' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.MaxFreeSoftmax.score_in_table
+
+/-- info: 'Hfhss.MaxFreeSoftmax.projection_in_table' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.MaxFreeSoftmax.projection_in_table
+
+/-- info: 'Hfhss.MaxFreeSoftmax.score_out_of_table_without_norm_bound' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms Hfhss.MaxFreeSoftmax.score_out_of_table_without_norm_bound
+
+/-- info: 'Hfhss.MaxFreeSoftmax.rope_norm_grows_with_unnormalized_coefficients' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms Hfhss.MaxFreeSoftmax.rope_norm_grows_with_unnormalized_coefficients
+
+-- VerifiableDcfSpline, VectorSplineAndOneHot, AuthenticatedShares, VerifiedGates, BitTruncation
+/-- info: 'Hfhss.VerifiableDcfSpline.mask_bijection_unique' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.VerifiableDcfSpline.mask_bijection_unique
+
+/-- info: 'Hfhss.VerifiableDcfSpline.cyclic_dpf_shifted_lut_identity' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.VerifiableDcfSpline.cyclic_dpf_shifted_lut_identity
+
+/-- info: 'Hfhss.VerifiableDcfSpline.b61Ext5_spdz_mac_forgery_bound' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.VerifiableDcfSpline.b61Ext5_spdz_mac_forgery_bound
+
+/-- info: 'Hfhss.VectorSpline.one_hot_sketch_soundness_fp61' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.VectorSpline.one_hot_sketch_soundness_fp61
+
+/-- info: 'Hfhss.AuthShares.mac_stream_forgery_fp61' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.AuthShares.mac_stream_forgery_fp61
+
+/-- info: 'Hfhss.VerifiedGates.range_check_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.VerifiedGates.range_check_sound
+
+/-- info: 'Hfhss.BitTruncation.bit_trunc_exact' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.BitTruncation.bit_trunc_exact
+
+/-- info: 'Hfhss.BitTruncation.bit_range_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.BitTruncation.bit_range_sound
+
+-- IndCpaDAndVerifyBeforeDecrypt & ErasureHonestModel
+/--
+info: 'Hfhss.IndCpaDAndVerifyBeforeDecrypt.verify_before_decrypt_blocks_malformed_ct_oracle' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms Hfhss.IndCpaDAndVerifyBeforeDecrypt.verify_before_decrypt_blocks_malformed_ct_oracle
+
+/--
+info: 'Hfhss.IndCpaDAndVerifyBeforeDecrypt.c127_approx_requires_rounding_or_flooding' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms Hfhss.IndCpaDAndVerifyBeforeDecrypt.c127_approx_requires_rounding_or_flooding
+
+/--
+info: 'Hfhss.ErasureHonestModel.uniform_zero_sum_refresh_hides_target_share' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms Hfhss.ErasureHonestModel.uniform_zero_sum_refresh_hides_target_share
+
+/--
+info: 'Hfhss.ErasureHonestModel.signed_chained_erasure_blocks_lazy_and_stale' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms Hfhss.ErasureHonestModel.signed_chained_erasure_blocks_lazy_and_stale
+
+/--
+info: 'Hfhss.ErasureHonestModel.fp61Ext5_epoch_soundness_lt_2_pow_neg304' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms Hfhss.ErasureHonestModel.fp61Ext5_epoch_soundness_lt_2_pow_neg304
+
+/-- info: 'Hfhss.ErasureHonestModel.fp61Ext5_sumcheck_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ErasureHonestModel.fp61Ext5_sumcheck_sound

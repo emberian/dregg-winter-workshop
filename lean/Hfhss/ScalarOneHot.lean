@@ -206,8 +206,9 @@ theorem scalar_one_hot_sound_fp61_k4096 (u : List Fp61) (hlen : u.length = 4096)
 /-- **#falsifier**: the blended key `[1 - 5, 5]` of `rejects_unit_sum_is_not_one_hot` sums to one, is not a unit vector,
     and has residual `20 ≠ 0` at `(χ, ν) = (2, 0)`. -/
 theorem rejects_scalar_residual_blend :
-    toothU.foldr fp61Field.add fp61Field.zero = fp61Field.one ∧ ¬ IsUnitVec fp61Field toothU 2 ∧
-    scalarResidual fp61Field toothU ⟨2, by decide⟩ fp61Field.zero = ⟨20, by decide⟩ := by
+    blendedUnitCounterexample.foldr fp61Field.add fp61Field.zero = fp61Field.one ∧
+    ¬ IsUnitVec fp61Field blendedUnitCounterexample 2 ∧
+    scalarResidual fp61Field blendedUnitCounterexample ⟨2, by decide⟩ fp61Field.zero = ⟨20, by decide⟩ := by
   refine ⟨by decide, ?_, by decide⟩
   rintro ⟨α, hα, h1, hz⟩
   have : α = 0 ∨ α = 1 := by omega

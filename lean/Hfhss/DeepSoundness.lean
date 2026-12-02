@@ -19,36 +19,38 @@ zero `Lean.ofReduceBool`, zero custom `axiom` declarations) of:
      proving coset-trace equivalence, multi-head selector orthogonality (`127 * ⟨u^{(h)}, q⟩`),
      and `RLWE × HSS` contraction cancellation.
 
-2. **`CKS26` (`ACM CCS 2026`, `ePrint 2026/2546`) Exact-Divisible Modulus Defense**:
-   - `divisible_modulus_kills_cks26_bias`: for `q = Δ * t` (`t = p61`, `Δ = 2^k`), the
-     `ct × ct` imperfect-scaling bias seed `ν(q, t, μ) = q μ - t ⌊q/t⌋ μ` vanishes identically,
-     paired with a `#falsifier` falsifier for indivisible `q = 2^64`.
-
-3. **`RatProb` Adaptive Reverse-Time Adjoint Soundness (`Fp61Ext5` / `Fp61Sq`)**:
+2. **`RatProb` Adaptive Reverse-Time Adjoint Soundness (`Fp61Sq`, with `Fp61Ext5` Certificates)**:
    - Constructive `RatProb` rational probability and `finCount` uniform measure (`0` floats,
      `0` `CommitCollision` disjuncts).
    - Constructive Lucas primality proof of `p61 = 2^61 - 2^54 + 1` (`p61_is_prime`),
-     constructive finite-field instances `Fp61` (`|E| = p61`), `Fp61Sq = GF(p61)[U]/(U^2 - 3)`
-     (`|E| = p61^2 > 2^121`), and `Fp61Ext5 = GF(p61)[X]/(X^5 - X - 5)` (`|E| = p61^5 > 2^304`,
-     proved irreducible via Fermat-Lagrange permutation product + Rabin-Bezout certificates).
-   - The projection experiment below checks a fixed witness directly. The Rust epoch verifier
-     instead batches reverse-time adjoint factors and checks a quadratic sumcheck. Its arithmetic
-     uses the five-limb product related to the reducer below.
-   - Post-commitment soundness of projected epoch verification across `(S_0..S_T, k_t, u_t, p_t, q_t, y_t)`:
-     - Uniform random vector `r ∈ E^d`: soundness error `≤ 1 / |E|` (`< 2^{-304}` over `Fp61Ext5`,
-       `< 2^{-121}` over `Fp61Sq`), independent of `d` and `T`.
+     constructive finite-field instances `Fp61` (`|E| = p61`) and `Fp61Sq = GF(p61)[U]/(U^2 - 3)`
+     (`|E| = p61^2 > 2^121`), plus Rabin-Bezout irreducibility certificates for
+     `Fp61Ext5 = GF(p61)[X]/(X^5 - X - 5)` (`|E| = p61^5 > 2^304`; its full `FinFieldSpec Fp61Ext5`
+     instance `fp61Ext5Field` is constructed downstream in `Hfhss.ErasureHonestModel` via
+     `Hfhss.SilentPcg.x5_x_5_irreducible_fp61`).
+   - `verifyEpochProj` models a direct projected-witness check across `(S_0..S_T, k_t, u_t, p_t, q_t, y_t)`:
+     - Uniform random vector `r ∈ E^d`: soundness error `≤ 1 / |E|` (`< 2^{-121}` over `Fp61Sq`
+       in this module; instantiated to `< 2^{-304}` over `fp61Ext5Field` in `ErasureHonestModel`),
+       independent of `d` and `T`.
      - Univariate Vandermonde power vector `(1, ρ, ..., ρ^{d-1})` / `(ρ^1, ..., ρ^d)`: soundness
        error `≤ (d - 1) / |E|` (resp. `≤ d / |E|`), plus constructive separation showing a
        degree-2 polynomial witness fools `2` Vandermonde points (`2 / |E| > 1 / |E|`).
      - `#falsifier` pre-commitment `r`-leakage falsifier: rank-1 orthogonal forgery `ΔS(r) = e_0 ⊗ r_⊥`
        breaks transition soundness while passing verification with exact `RatProb = 1/1`.
 
-4. **Exact Series-Quotient Riesel-61 Reducer (`reduce_p61_lt_2p61sq`), `u128` Guard & `ovf == 127` Fold**:
+3. **Exact Series-Quotient Riesel-61 Reducer (`reduce_p61_lt_2p61sq`), `u128` Guard, `ovf == 127` Fold,
+   & Full-Chain Quadratic `ProductSum` Sumcheck (`epochReplay`, `epoch_replay_binds_claim`, `sumcheck_quadratic_sound`)**:
    - Bit-accurate `u64`-wrapping model of Rust's shift-cascade `reduce_p61_lt_2p61sq`, proving
      the exact sharp threshold `rieselSeriesExactMax = 2 * p61^2 + (2^54 - 1) * p61 - 1`
      (strictly exceeding `2 * p61^2 - p61 - 1`), paired with `#falsifier` failure at `rieselSeriesExactMax`,
      `u128` pre-fold soundness across `[0, 2^128)`, `37 * p61^2 < 2^128` (`c127_mul_period_y`),
      sharp `64`-MAC vs `65`-MAC `u128` ceiling, and `ovf == 127` hardware pre-fold soundness.
+   - Five-limb Rust convolution equivalence (`epoch_product_agrees`), exact Lagrange quadratic
+     interpolation (`epochRound_next_eval_quadratic`), full-chain `epochReplay` induction binding
+     initial claim, every intermediate `p.next`, and `terminal` (`epoch_replay_binds_claim`), and
+     interactive `k`-round quadratic sumcheck completeness and Schwartz-Zippel soundness
+     (`sumcheck_quadratic_sound`: error `≤ 2k / |E|` over any `FinFieldSpec` with `2 ≠ 0`,
+     instantiated at `Fp61Sq` here and at `Fp61Ext5` directly on `epochReplay` in `ErasureHonestModel`).
 -/
 
 namespace Hfhss
@@ -592,41 +594,7 @@ theorem c127_head_selector_extracts_exact_dot {n : Nat} (hn : 0 < n)
   rw [hpair]
   omega
 
-/-! ## 2. `CKS26` (`ACM CCS 2026`, `ePrint 2026/2546`) Exact-Divisible Modulus Defense -/
-
-/-- Choe–Kang–Stehlé (`ePrint 2026/2546`, Eq. 14) `ct × ct` imperfect-scaling bias seed
-    `ν(q, t, μ) = q * μ - t * ⌊q / t⌋ * μ` responsible for `IND-CPA-D` Attack 3. -/
-def cks26BiasSeed (q t : Nat) (μ : Int) : Int :=
-  (q : Int) * μ - (t : Int) * ((q / t : Nat) : Int) * μ
-
-/-- **Theorem (`divisible_modulus_kills_cks26_bias`)**:
-    Under exact divisible modulus `q = Δ * t` (specifically `q = 2^k * p61` with `t = p61`),
-    `q % t = 0` and the `CKS26` Attack-3 deterministic message bias `ν(q, t, μ)` is identically `0`! -/
-theorem divisible_modulus_kills_cks26_bias (Δ t : Nat) (ht : 0 < t) (μ : Int) :
-    (Δ * t) % t = 0 ∧
-    (Δ * t) / t = Δ ∧
-    cks26BiasSeed (Δ * t) t μ = 0 := by
-  have hmod : (Δ * t) % t = 0 := Nat.mul_mod_left Δ t
-  have hdiv : (Δ * t) / t = Δ := Nat.mul_div_cancel Δ ht
-  refine ⟨hmod, hdiv, ?_⟩
-  unfold cks26BiasSeed
-  rw [hdiv]
-  have hmul : ((Δ * t : Nat) : Int) = (t : Int) * (Δ : Int) := by
-    rw [Int.natCast_mul, Int.mul_comm]
-  rw [hmul]
-  omega
-
-/-- **`#falsifier` Falsifier (`rejects_indivisible_u64_has_cks26_bias`)**:
-    Under indivisible power-of-two ciphertext modulus `q = 2^64` and `t = p61`,
-    `cks26BiasSeed (2^64) p61 1 ≠ 0` (`r_t(q) = 2^64 % p61 = 144115188075855864` survives!). -/
-theorem rejects_indivisible_u64_has_cks26_bias :
-    cks26BiasSeed (2 ^ 64) p61 1 = 144115188075855864 ∧
-    cks26BiasSeed (2 ^ 64) p61 1 ≠ 0 := by
-  refine ⟨rfl, fun h => ?_⟩
-  have h1 : (144115188075855864 : Int) = 0 := h
-  cases h1
-
-/-! ## 3. `RatProb` Adaptive Reverse-Time Adjoint Soundness (`Fp61Ext5` / `Fp61Sq`) -/
+/-! ## 2. `RatProb` Adaptive Reverse-Time Adjoint Soundness (`Fp61Sq` / generic `FinFieldSpec`) -/
 
 /-- Exact nonnegative rational probability `num / den` (`0 < den`), zero floating-point arithmetic. -/
 structure RatProb where
@@ -4001,8 +3969,8 @@ structure EpochRound where
 def EpochRound.next (p : EpochRound) : Fp61Ext5 :=
   let diff := subFp61Ext5 p.atTwo (addFp61Ext5 p.atOne p.atOne)
   let twice := addFp61Ext5 diff p.atZero
-  let half : Fp61 := ⟨(p61 + 1) / 2, by hfhss_bound [p61_eq_dec]⟩
-  let scale := fp61Field.mul half
+  let halfVal : Nat := (p61 + 1) / 2
+  let scale : Fp61 → Fp61 := fun x => ⟨(halfVal * x.val) % p61, Nat.mod_lt _ p61_pos⟩
   let second := Fp61Ext5.mk (scale twice.c0) (scale twice.c1) (scale twice.c2)
     (scale twice.c3) (scale twice.c4)
   let linear := subFp61Ext5 p.atOne p.atZero
@@ -4015,20 +3983,850 @@ def epochReplay (terminal : Fp61Ext5) : List EpochRound → Fp61Ext5 → Bool
   | [], claim => decide (claim = terminal)
   | p :: ps, claim => decide (addFp61Ext5 p.atZero p.atOne = claim) && epochReplay terminal ps p.next
 
-/-- The same transcript can certify at most one initial adjoint claim, including
-the zero-round path when the factor table already has one entry. -/
-theorem epoch_replay_binds_claim (terminal x y : Fp61Ext5) (rounds : List EpochRound)
-    (hx : epochReplay terminal rounds x = true) (hy : epochReplay terminal rounds y = true) : x = y := by
-  cases rounds with
-  | nil => exact (of_decide_eq_true hx).trans (of_decide_eq_true hy).symm
-  | cons p ps =>
-    exact (of_decide_eq_true (Bool.and_eq_true_iff.mp hx).1).symm.trans
-      (of_decide_eq_true (Bool.and_eq_true_iff.mp hy).1)
+/-- Exact full-chain characterization of `epochReplay`: walks every `p.next` through `ps` all the
+    way down to `terminal`. -/
+def epochReplayChain (terminal : Fp61Ext5) : List EpochRound → Fp61Ext5 → Prop
+  | [], claim => claim = terminal
+  | p :: ps, claim => addFp61Ext5 p.atZero p.atOne = claim ∧ epochReplayChain terminal ps p.next
+
+/-- Full-chain induction: `epochReplay` uniquely pins `terminal` by walking every intermediate
+    `p.next` through `ps` all the way to the base `[]` comparison. -/
+theorem epochReplay_terminal_unique (t1 t2 : Fp61Ext5) (rounds : List EpochRound) :
+    ∀ (claim : Fp61Ext5),
+      epochReplay t1 rounds claim = true →
+      epochReplay t2 rounds claim = true →
+      t1 = t2 := by
+  induction rounds with
+  | nil =>
+    intro claim h1 h2
+    exact (of_decide_eq_true h1).symm.trans (of_decide_eq_true h2)
+  | cons p ps ih =>
+    intro claim h1 h2
+    exact ih p.next (Bool.and_eq_true_iff.mp h1).2 (Bool.and_eq_true_iff.mp h2).2
+
+private theorem fp61_two_mul_half_raw (a : Fp61) :
+    ⟨(((p61 + 1) / 2) * ((a.val + a.val) % p61)) % p61, Nat.mod_lt _ p61_pos⟩ = a := by
+  apply Fin.ext
+  dsimp only
+  have hp : p61 = 2287828610704211969 := rfl
+  have ha := a.isLt
+  have h1 : (((p61 + 1) / 2) * ((a.val + a.val) % p61)) % p61
+      = (((p61 + 1) / 2) * (a.val + a.val)) % p61 := by
+    rw [Nat.mul_mod, Nat.mod_mod, ← Nat.mul_mod]
+  rw [h1]
+  have h2 : ∀ v : Nat, ((p61 + 1) / 2) * (v + v) = v + p61 * v := by
+    intro v; rw [hp]; omega
+  rw [h2 a.val, Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt ha]
+
+private theorem ext5_add_comm (a b : Fp61Ext5) : addFp61Ext5 a b = addFp61Ext5 b a := by
+  cases a; cases b; simp [addFp61Ext5, fp61Field.add_comm]
+
+private theorem ext5_add_assoc (a b c : Fp61Ext5) :
+    addFp61Ext5 (addFp61Ext5 a b) c = addFp61Ext5 a (addFp61Ext5 b c) := by
+  cases a; cases b; cases c; simp [addFp61Ext5, fp61Field.add_assoc]
+
+private theorem ext5_add_zero (a : Fp61Ext5) : addFp61Ext5 a zeroFp61Ext5 = a := by
+  cases a; unfold addFp61Ext5 zeroFp61Ext5; dsimp only; congr 1 <;> exact fp61Field.add_zero _
+
+private theorem ext5_add_neg (a : Fp61Ext5) : addFp61Ext5 a (negFp61Ext5 a) = zeroFp61Ext5 := by
+  cases a; unfold addFp61Ext5 negFp61Ext5 zeroFp61Ext5; dsimp only; congr 1 <;> exact fp61Field.add_neg _
+
+private theorem ext5_neg_add (a b : Fp61Ext5) :
+    negFp61Ext5 (addFp61Ext5 a b) = addFp61Ext5 (negFp61Ext5 a) (negFp61Ext5 b) := by
+  have h : addFp61Ext5 (addFp61Ext5 a b) (addFp61Ext5 (negFp61Ext5 a) (negFp61Ext5 b)) = zeroFp61Ext5 := by
+    rw [ext5_add_assoc, ← ext5_add_assoc b (negFp61Ext5 a), ext5_add_comm b (negFp61Ext5 a),
+        ext5_add_assoc (negFp61Ext5 a), ext5_add_neg, ext5_add_zero, ext5_add_neg]
+  have h2 := congrArg (addFp61Ext5 (negFp61Ext5 (addFp61Ext5 a b))) h
+  rw [← ext5_add_assoc, ext5_add_comm (negFp61Ext5 (addFp61Ext5 a b)), ext5_add_neg,
+      ext5_add_comm zeroFp61Ext5, ext5_add_zero, ext5_add_zero] at h2
+  exact h2.symm
+
+private theorem ext5_mul_zero (a : Fp61Ext5) : mulFp61Ext5 a zeroFp61Ext5 = zeroFp61Ext5 := by
+  unfold mulFp61Ext5 zeroFp61Ext5; dsimp only; congr 1 <;> apply Fin.ext <;> simp
+
+private theorem ext5_zero_mul (a : Fp61Ext5) : mulFp61Ext5 zeroFp61Ext5 a = zeroFp61Ext5 := by
+  rw [mulFp61Ext5_comm, ext5_mul_zero]
+
+private theorem ext5_one_mul (a : Fp61Ext5) : mulFp61Ext5 oneFp61Ext5 a = a := by
+  rw [mulFp61Ext5_comm, mulFp61Ext5_one]
+
+private theorem ext5_right_distrib (a b c : Fp61Ext5) :
+    mulFp61Ext5 (addFp61Ext5 a b) c = addFp61Ext5 (mulFp61Ext5 a c) (mulFp61Ext5 b c) := by
+  rw [mulFp61Ext5_comm, mulFp61Ext5_left_distrib, mulFp61Ext5_comm c a, mulFp61Ext5_comm c b]
+
+private theorem ext5_mul_neg_left (a b : Fp61Ext5) :
+    mulFp61Ext5 (negFp61Ext5 a) b = negFp61Ext5 (mulFp61Ext5 a b) := by
+  have h : addFp61Ext5 (mulFp61Ext5 a b) (mulFp61Ext5 (negFp61Ext5 a) b) = zeroFp61Ext5 := by
+    rw [← ext5_right_distrib, ext5_add_neg, ext5_zero_mul]
+  have h2 := congrArg (addFp61Ext5 (negFp61Ext5 (mulFp61Ext5 a b))) h
+  rw [← ext5_add_assoc, ext5_add_comm (negFp61Ext5 (mulFp61Ext5 a b)), ext5_add_neg,
+      ext5_add_comm zeroFp61Ext5, ext5_add_zero, ext5_add_zero] at h2
+  exact h2
+
+/-- Exact quadratic Lagrange interpolation for `EpochRound.next`:
+    for ANY degree-`≤ 2` polynomial `g(x) = c0 + c1 * x + c2 * x^2` over `Fp61Ext5`, evaluating
+    `EpochRound.next` on `(g(0), g(1), g(2), r)` recovers `g(r)` identically! -/
+theorem epochRound_next_eval_quadratic (c0 c1 c2 r : Fp61Ext5) :
+    let g := fun x : Fp61Ext5 =>
+      addFp61Ext5 c0 (mulFp61Ext5 x (addFp61Ext5 c1 (mulFp61Ext5 x c2)))
+    let two : Fp61Ext5 := addFp61Ext5 oneFp61Ext5 oneFp61Ext5
+    (EpochRound.mk (g zeroFp61Ext5) (g oneFp61Ext5) (g two) r).next = g r := by
+  intro g two
+  have hscale : ∀ (x : Fp61Ext5),
+      let halfVal : Nat := (p61 + 1) / 2
+      let sc : Fp61 → Fp61 := fun y => ⟨(halfVal * y.val) % p61, Nat.mod_lt _ p61_pos⟩
+      Fp61Ext5.mk (sc (addFp61Ext5 x x).c0) (sc (addFp61Ext5 x x).c1)
+        (sc (addFp61Ext5 x x).c2) (sc (addFp61Ext5 x x).c3) (sc (addFp61Ext5 x x).c4) = x := by
+    intro x; cases x
+    unfold addFp61Ext5 fp61Field mkPrimeFieldSpec
+    dsimp only
+    congr 1 <;> exact fp61_two_mul_half_raw _
+  have hg0 : g zeroFp61Ext5 = c0 := by
+    dsimp only [g]; rw [ext5_zero_mul, ext5_add_zero]
+  have hg1 : g oneFp61Ext5 = addFp61Ext5 c0 (addFp61Ext5 c1 c2) := by
+    dsimp only [g]; rw [ext5_one_mul, ext5_one_mul]
+  have hmul2 : ∀ x : Fp61Ext5, mulFp61Ext5 two x = addFp61Ext5 x x := fun x => by
+    dsimp only [two]; rw [ext5_right_distrib, ext5_one_mul]
+  have hg2 : g two = addFp61Ext5 c0 (addFp61Ext5 (addFp61Ext5 c1 c1) (addFp61Ext5 (addFp61Ext5 c2 c2) (addFp61Ext5 c2 c2))) := by
+    dsimp only [g]
+    rw [hmul2 c2, hmul2 (addFp61Ext5 c1 (addFp61Ext5 c2 c2)),
+        ext5_add_assoc c1 (addFp61Ext5 c2 c2), ← ext5_add_assoc (addFp61Ext5 c2 c2) c1,
+        ext5_add_comm (addFp61Ext5 c2 c2) c1, ext5_add_assoc c1, ← ext5_add_assoc c1 c1]
+  have htwice :
+      addFp61Ext5 (subFp61Ext5 (g two) (addFp61Ext5 (g oneFp61Ext5) (g oneFp61Ext5))) (g zeroFp61Ext5) =
+      addFp61Ext5 c2 c2 := by
+    rw [hg0, hg1, hg2]
+    have h4 : ∀ w x y z : Fp61Ext5,
+        addFp61Ext5 (addFp61Ext5 w x) (addFp61Ext5 y z) = addFp61Ext5 (addFp61Ext5 w y) (addFp61Ext5 x z) := by
+      intro w x y z; rw [ext5_add_assoc, ← ext5_add_assoc x, ext5_add_comm x y, ext5_add_assoc, ← ext5_add_assoc]
+    have h2g1 : addFp61Ext5 (addFp61Ext5 c0 (addFp61Ext5 c1 c2)) (addFp61Ext5 c0 (addFp61Ext5 c1 c2)) =
+        addFp61Ext5 (addFp61Ext5 c0 c0) (addFp61Ext5 (addFp61Ext5 c1 c1) (addFp61Ext5 c2 c2)) := by
+      rw [h4 c0 _ c0 _, h4 c1 c2 c1 c2]
+    unfold subFp61Ext5
+    rw [h2g1, ext5_neg_add, ext5_neg_add, ext5_neg_add]
+    have hstep1 :
+        addFp61Ext5 (addFp61Ext5 c0 (addFp61Ext5 (addFp61Ext5 c1 c1) (addFp61Ext5 (addFp61Ext5 c2 c2) (addFp61Ext5 c2 c2))))
+                    (addFp61Ext5 (addFp61Ext5 (negFp61Ext5 c0) (negFp61Ext5 c0))
+                                 (addFp61Ext5 (negFp61Ext5 (addFp61Ext5 c1 c1)) (negFp61Ext5 (addFp61Ext5 c2 c2))))
+      = addFp61Ext5 (addFp61Ext5 c0 (addFp61Ext5 (negFp61Ext5 c0) (negFp61Ext5 c0)))
+                    (addFp61Ext5 (addFp61Ext5 (addFp61Ext5 c1 c1) (addFp61Ext5 (addFp61Ext5 c2 c2) (addFp61Ext5 c2 c2)))
+                                 (addFp61Ext5 (negFp61Ext5 (addFp61Ext5 c1 c1)) (negFp61Ext5 (addFp61Ext5 c2 c2)))) :=
+      h4 _ _ _ _
+    rw [hstep1]
+    have hc0' : addFp61Ext5 c0 (addFp61Ext5 (negFp61Ext5 c0) (negFp61Ext5 c0)) = negFp61Ext5 c0 := by
+      rw [← ext5_add_assoc, ext5_add_neg, ext5_add_comm zeroFp61Ext5, ext5_add_zero]
+    have hrest :
+        addFp61Ext5 (addFp61Ext5 (addFp61Ext5 c1 c1) (addFp61Ext5 (addFp61Ext5 c2 c2) (addFp61Ext5 c2 c2)))
+                    (addFp61Ext5 (negFp61Ext5 (addFp61Ext5 c1 c1)) (negFp61Ext5 (addFp61Ext5 c2 c2)))
+      = addFp61Ext5 c2 c2 := by
+      rw [h4, ext5_add_neg, ext5_add_comm zeroFp61Ext5, ext5_add_zero,
+          ext5_add_assoc, ext5_add_neg, ext5_add_zero]
+    rw [hc0', hrest, ext5_add_comm (negFp61Ext5 c0), ext5_add_assoc, ext5_add_comm (negFp61Ext5 c0),
+        ext5_add_neg, ext5_add_zero]
+  have hlin : subFp61Ext5 (g oneFp61Ext5) (g zeroFp61Ext5) = addFp61Ext5 c1 c2 := by
+    rw [hg0, hg1]
+    unfold subFp61Ext5
+    rw [ext5_add_comm c0, ext5_add_assoc, ext5_add_neg, ext5_add_zero]
+  unfold EpochRound.next
+  dsimp only
+  rw [htwice, hscale, hlin, hg0]
+  dsimp only [g]
+  congr 1; congr 1
+  unfold subFp61Ext5
+  rw [ext5_right_distrib, ext5_mul_neg_left, ext5_one_mul, ext5_add_comm (mulFp61Ext5 r c2),
+      ← ext5_add_assoc, ext5_add_assoc c1 c2, ext5_add_neg, ext5_add_zero]
+
+/-! ### Interactive `k`-Round Quadratic `ProductSum` Sumcheck Soundness (`≤ 2k / |E|`) -/
+
+section QuadraticSumcheck
+
+variable {E : Type} [DecidableEq E] (F : FinFieldSpec E)
+
+/-- Binary-tree multilinear table of `2^k` entries over `E`. -/
+def TableE (E : Type) : Nat → Type
+  | 0 => E
+  | k + 1 => TableE E k × TableE E k
+
+/-- Entrywise linear combination `c0 * x + c1 * y` of two `2^k`-entry tables. -/
+def linCombTableE (c0 c1 : E) : ∀ {k : Nat}, TableE E k → TableE E k → TableE E k
+  | 0, x, y => F.add (F.mul c0 x) (F.mul c1 y)
+  | _ + 1, (x0, x1), (y0, y1) => (linCombTableE c0 c1 x0 y0, linCombTableE c0 c1 x1 y1)
+
+/-- Fold the leading hypercube variable at challenge `r`: `(1 - r) * f0 + r * f1`. -/
+def foldTableE {k : Nat} (r : E) (f : TableE E (k + 1)) : TableE E k :=
+  linCombTableE F (F.sub F.one r) r f.1 f.2
+
+/-- Multilinear evaluation of a `2^k`-entry table at challenge vector `rs : Fin k → E`. -/
+def evalTableE : ∀ {k : Nat}, TableE E k → (Fin k → E) → E
+  | 0, f, _ => f
+  | k + 1, f, rs =>
+      evalTableE (foldTableE F (rs ⟨0, Nat.zero_lt_succ k⟩) f)
+        (fun i => rs ⟨i.val + 1, Nat.succ_lt_succ i.isLt⟩)
+
+/-- Boolean-hypercube product sum `∑_{b ∈ {0,1}^k} f(b) * g(b)`. -/
+def productSumE : ∀ {k : Nat}, TableE E k → TableE E k → E
+  | 0, f, g => F.mul f g
+  | _ + 1, (f0, f1), (g0, g1) => F.add (productSumE f0 g0) (productSumE f1 g1)
+
+/-- Quadratic Lagrange interpolation matching `EpochRound.next` over any `FinFieldSpec` with `2 ≠ 0`. -/
+def quadInterpF (a0 a1 a2 r : E) : E :=
+  let two := F.add F.one F.one
+  let half := F.inv two
+  let diff := F.sub a2 (F.add a1 a1)
+  let twice := F.add diff a0
+  let second := F.mul half twice
+  let linear := F.sub a1 a0
+  let shift := F.sub r F.one
+  F.add a0 (F.mul r (F.add linear (F.mul shift second)))
+
+/-- Explicit coefficient list `[c0, c1, c2]` of the quadratic interpolated by `quadInterpF`. -/
+def quadInterpCoeffs (a0 a1 a2 : E) : List E :=
+  let two := F.add F.one F.one
+  let half := F.inv two
+  let second := F.mul half (F.add (F.sub a2 (F.add a1 a1)) a0)
+  [a0, F.sub (F.sub a1 a0) second, second]
+
+/-- Exact coefficients `[s0, s1, s2]` of the true degree-`≤ 2` round polynomial
+    `r ↦ productSumE (fold r f) (fold r g)`. -/
+def trueRoundCoeffs {k : Nat} (f g : TableE E (k + 1)) : List E :=
+  let s00 := productSumE F f.1 g.1
+  let s10 := productSumE F f.2 g.1
+  let s01 := productSumE F f.1 g.2
+  let s11 := productSumE F f.2 g.2
+  let cross := F.add s10 s01
+  [s00, F.sub cross (F.add s00 s00), F.sub (F.add s00 s11) cross]
+
+private theorem finField_add_sub_comm (a b c : E) :
+    F.sub (F.add a b) c = F.add a (F.sub b c) := by
+  rw [F.sub_eq_add_neg, F.sub_eq_add_neg, F.add_assoc]
+
+private theorem finField_sub_add_cancel (a b : E) :
+    F.add (F.sub a b) b = a := by
+  rw [F.sub_eq_add_neg, F.add_assoc, F.add_comm (F.neg b), F.add_neg, F.add_zero]
+
+private theorem finField_add_sub_cancel (a b : E) :
+    F.sub (F.add a b) b = a := by
+  rw [F.sub_eq_add_neg, F.add_assoc, F.add_neg, F.add_zero]
+
+private theorem finField_mul_sub (a b c : E) :
+    F.mul a (F.sub b c) = F.sub (F.mul a b) (F.mul a c) := by
+  rw [F.sub_eq_add_neg, F.sub_eq_add_neg, F.left_distrib, FinFieldSpec.mul_neg]
+
+private theorem finField_sub_mul (a b c : E) :
+    F.mul (F.sub a b) c = F.sub (F.mul a c) (F.mul b c) := by
+  rw [F.mul_comm (F.sub a b), finField_mul_sub, F.mul_comm c a, F.mul_comm c b]
+
+private theorem finField_right_distrib (a b c : E) :
+    F.mul (F.add a b) c = F.add (F.mul a c) (F.mul b c) := by
+  rw [F.mul_comm (F.add a b), F.left_distrib, F.mul_comm c a, F.mul_comm c b]
+
+private theorem finField_neg_add (a b : E) :
+    F.neg (F.add a b) = F.add (F.neg a) (F.neg b) := by
+  have h : F.add (F.add a b) (F.add (F.neg a) (F.neg b)) = F.zero := by
+    rw [F.add_assoc, ← F.add_assoc b (F.neg a), F.add_comm b (F.neg a), F.add_assoc (F.neg a),
+        F.add_neg, F.add_zero, F.add_neg]
+  have h2 := congrArg (F.add (F.neg (F.add a b))) h
+  rw [← F.add_assoc, F.add_comm (F.neg (F.add a b)), F.add_neg, F.add_comm F.zero,
+      F.add_zero, F.add_zero] at h2
+  exact h2.symm
+
+private theorem finField_sub_add_sub (a b c d : E) :
+    F.add (F.sub a b) (F.sub c d) = F.sub (F.add a c) (F.add b d) := by
+  rw [F.sub_eq_add_neg, F.sub_eq_add_neg, F.sub_eq_add_neg, finField_neg_add]
+  rw [F.add_assoc, ← F.add_assoc (F.neg b) c, F.add_comm (F.neg b) c,
+      F.add_assoc c (F.neg b), ← F.add_assoc]
+
+private theorem finField_neg_neg (a : E) : F.neg (F.neg a) = a := by
+  have h1 : F.add (F.neg a) (F.neg (F.neg a)) = F.add (F.neg a) a := by
+    rw [F.add_neg, FinFieldSpec.neg_add]
+  exact FinFieldSpec.add_left_cancel F h1
+
+private theorem finField_sub_sub_sub (a b c d : E) :
+    F.sub (F.sub a b) (F.sub c d) = F.add (F.sub a c) (F.sub d b) := by
+  rw [F.sub_eq_add_neg, F.sub_eq_add_neg, F.sub_eq_add_neg, finField_neg_add,
+      finField_neg_neg, F.sub_eq_add_neg, F.sub_eq_add_neg]
+  rw [F.add_assoc, ← F.add_assoc (F.neg b) (F.neg c), F.add_comm (F.neg b) (F.neg c),
+      F.add_assoc (F.neg c) (F.neg b), F.add_comm (F.neg b) d, ← F.add_assoc]
+
+private theorem evalPoly3 (c0 c1 c2 r : E) :
+    FinFieldSpec.evalPoly F [c0, c1, c2] r = F.add c0 (F.mul r (F.add c1 (F.mul r c2))) := by
+  simp only [FinFieldSpec.evalPoly, FinFieldSpec.mul_zero, F.add_zero]
+
+private theorem evalPoly3_add (a0 a1 a2 b0 b1 b2 r : E) :
+    FinFieldSpec.evalPoly F [F.add a0 b0, F.add a1 b1, F.add a2 b2] r =
+      F.add (FinFieldSpec.evalPoly F [a0, a1, a2] r) (FinFieldSpec.evalPoly F [b0, b1, b2] r) := by
+  rw [evalPoly3, evalPoly3, evalPoly3]
+  have h1 : F.add (F.add a1 b1) (F.mul r (F.add a2 b2)) =
+      F.add (F.add a1 (F.mul r a2)) (F.add b1 (F.mul r b2)) := by
+    rw [F.left_distrib, F.add_assoc, ← F.add_assoc b1, F.add_comm b1 (F.mul r a2),
+        F.add_assoc, ← F.add_assoc]
+  rw [h1, F.left_distrib]
+  rw [F.add_assoc, ← F.add_assoc b0, F.add_comm b0 (F.mul r (F.add a1 (F.mul r a2))),
+      F.add_assoc, ← F.add_assoc]
+
+private theorem evalPoly3_sub (a0 a1 a2 b0 b1 b2 r : E) :
+    FinFieldSpec.evalPoly F [F.sub a0 b0, F.sub a1 b1, F.sub a2 b2] r =
+      F.sub (FinFieldSpec.evalPoly F [a0, a1, a2] r) (FinFieldSpec.evalPoly F [b0, b1, b2] r) := by
+  rw [evalPoly3, evalPoly3, evalPoly3, finField_mul_sub, finField_sub_add_sub,
+      finField_mul_sub, finField_sub_add_sub]
+
+/-- `quadInterpF` equals `evalPoly F (quadInterpCoeffs F a0 a1 a2) r` identically. -/
+theorem quadInterpF_eq_evalPoly (a0 a1 a2 r : E) :
+    quadInterpF F a0 a1 a2 r = FinFieldSpec.evalPoly F (quadInterpCoeffs F a0 a1 a2) r := by
+  unfold quadInterpF quadInterpCoeffs
+  rw [evalPoly3]
+  dsimp only
+  congr 1; congr 1
+  rw [finField_sub_mul, F.mul_comm F.one, F.mul_one, F.sub_eq_add_neg, F.sub_eq_add_neg,
+      F.add_comm (F.mul r _), ← F.add_assoc, ← F.sub_eq_add_neg]
+
+/-- `quadInterpCoeffs` matches `a0` at `0` and `a1` at `1` (so `p(0) + p(1) = a0 + a1`). -/
+theorem quadInterpCoeffs_at_zero_one (a0 a1 a2 : E) :
+    FinFieldSpec.evalPoly F (quadInterpCoeffs F a0 a1 a2) F.zero = a0 ∧
+    FinFieldSpec.evalPoly F (quadInterpCoeffs F a0 a1 a2) F.one = a1 := by
+  unfold quadInterpCoeffs
+  dsimp only
+  rw [evalPoly3, evalPoly3]
+  refine ⟨?_, ?_⟩
+  · rw [FinFieldSpec.zero_mul, F.add_zero]
+  · rw [F.mul_comm F.one, F.mul_one, F.mul_comm F.one, F.mul_one,
+        finField_sub_add_cancel, F.add_comm a0, finField_sub_add_cancel]
+
+/-- Exact base-case quadratic expansion of `((1 - r) f0 + r f1) * ((1 - r) g0 + r g1)`. -/
+private theorem fold_mul_quadratic (f0 f1 g0 g1 r : E) :
+    F.mul (F.add (F.mul (F.sub F.one r) f0) (F.mul r f1))
+          (F.add (F.mul (F.sub F.one r) g0) (F.mul r g1)) =
+      FinFieldSpec.evalPoly F
+        [F.mul f0 g0,
+         F.sub (F.add (F.mul f1 g0) (F.mul f0 g1)) (F.add (F.mul f0 g0) (F.mul f0 g0)),
+         F.sub (F.add (F.mul f0 g0) (F.mul f1 g1)) (F.add (F.mul f1 g0) (F.mul f0 g1))] r := by
+  have hlin : ∀ x y : E,
+      F.add (F.mul (F.sub F.one r) x) (F.mul r y) = F.add x (F.mul r (F.sub y x)) := by
+    intro x y
+    rw [finField_sub_mul, F.mul_comm F.one, F.mul_one, finField_mul_sub,
+        F.sub_eq_add_neg, F.sub_eq_add_neg, F.add_assoc, F.add_comm (F.neg (F.mul r x))]
+  rw [hlin f0 f1, hlin g0 g1, evalPoly3]
+  let df := F.sub f1 f0
+  let dg := F.sub g1 g0
+  have hlhs : F.mul (F.add f0 (F.mul r df)) (F.add g0 (F.mul r dg)) =
+      F.add (F.mul f0 g0) (F.mul r (F.add (F.add (F.mul f0 dg) (F.mul df g0)) (F.mul r (F.mul df dg)))) := by
+    rw [F.left_distrib, finField_right_distrib, finField_right_distrib]
+    have h2 : F.mul f0 (F.mul r dg) = F.mul r (F.mul f0 dg) := by
+      rw [← F.mul_assoc, F.mul_comm f0 r, F.mul_assoc]
+    have h3 : F.mul (F.mul r df) g0 = F.mul r (F.mul df g0) := F.mul_assoc r df g0
+    have h4 : F.mul (F.mul r df) (F.mul r dg) = F.mul r (F.mul r (F.mul df dg)) := by
+      rw [F.mul_assoc r df, ← F.mul_assoc df r, F.mul_comm df r, F.mul_assoc r df dg]
+    rw [h2, h3, h4, F.add_assoc, ← F.left_distrib, ← F.left_distrib, ← F.add_assoc,
+        F.add_comm (F.mul df g0) (F.mul f0 dg)]
+  rw [hlhs]
+  congr 1; congr 1
+  have hc1 : F.add (F.mul f0 dg) (F.mul df g0) =
+      F.sub (F.add (F.mul f1 g0) (F.mul f0 g1)) (F.add (F.mul f0 g0) (F.mul f0 g0)) := by
+    dsimp only [df, dg]
+    rw [finField_mul_sub, finField_sub_mul, finField_sub_add_sub, F.add_comm (F.mul f0 g1)]
+  have hc2 : F.mul df dg =
+      F.sub (F.add (F.mul f0 g0) (F.mul f1 g1)) (F.add (F.mul f1 g0) (F.mul f0 g1)) := by
+    dsimp only [df, dg]
+    rw [finField_sub_mul, finField_mul_sub, finField_mul_sub, finField_sub_sub_sub,
+        F.add_comm (F.sub (F.mul f1 g1) _), finField_sub_add_sub]
+  rw [hc1, hc2]
+
+/-- Inductive quadratic identity for `productSumE` under folding:
+    `productSumE (fold r f) (fold r g) = evalPoly (trueRoundCoeffs f g) r` for EVERY `k` and `r`. -/
+theorem productSumE_fold : ∀ {k : Nat} (f g : TableE E (k + 1)) (r : E),
+    productSumE F (foldTableE F r f) (foldTableE F r g) =
+      FinFieldSpec.evalPoly F (trueRoundCoeffs F f g) r
+  | 0, (f0, f1), (g0, g1), r => fold_mul_quadratic F f0 f1 g0 g1 r
+  | k + 1, ((f00, f01), (f10, f11)), ((g00, g01), (g10, g11)), r => by
+    show F.add (productSumE F (foldTableE F r (f00, f10)) (foldTableE F r (g00, g10)))
+               (productSumE F (foldTableE F r (f01, f11)) (foldTableE F r (g01, g11))) = _
+    rw [productSumE_fold (f00, f10) (g00, g10) r, productSumE_fold (f01, f11) (g01, g11) r]
+    unfold trueRoundCoeffs
+    dsimp only [productSumE]
+    rw [← evalPoly3_add]
+    have hadd4 : ∀ w x y z : E, F.add (F.add w x) (F.add y z) = F.add (F.add w y) (F.add x z) := by
+      intro w x y z
+      rw [F.add_assoc, ← F.add_assoc x, F.add_comm x y, F.add_assoc, ← F.add_assoc]
+    congr 1
+    simp only [List.cons.injEq, true_and, and_true]
+    refine ⟨?_, ?_⟩
+    · rw [finField_sub_add_sub]; congr 1
+      · exact hadd4 _ _ _ _
+      · exact hadd4 _ _ _ _
+    · rw [finField_sub_add_sub]; congr 1
+      · exact hadd4 _ _ _ _
+      · exact hadd4 _ _ _ _
+
+/-- `trueRoundCoeffs` evaluates to `productSumE f.1 g.1` at `0`, `productSumE f.2 g.2` at `1`,
+    and sums to `productSumE f g` over `{0, 1}`. -/
+theorem trueRoundCoeffs_at_zero_one {k : Nat} (f g : TableE E (k + 1)) :
+    FinFieldSpec.evalPoly F (trueRoundCoeffs F f g) F.zero = productSumE F f.1 g.1 ∧
+    FinFieldSpec.evalPoly F (trueRoundCoeffs F f g) F.one = productSumE F f.2 g.2 ∧
+    F.add (FinFieldSpec.evalPoly F (trueRoundCoeffs F f g) F.zero)
+          (FinFieldSpec.evalPoly F (trueRoundCoeffs F f g) F.one) = productSumE F f g := by
+  rcases f with ⟨f0, f1⟩
+  rcases g with ⟨g0, g1⟩
+  have h0 : FinFieldSpec.evalPoly F (trueRoundCoeffs F (f0, f1) (g0, g1)) F.zero = productSumE F f0 g0 := by
+    unfold trueRoundCoeffs; rw [evalPoly3, FinFieldSpec.zero_mul, F.add_zero]
+  have h1 : FinFieldSpec.evalPoly F (trueRoundCoeffs F (f0, f1) (g0, g1)) F.one = productSumE F f1 g1 := by
+    unfold trueRoundCoeffs; rw [evalPoly3]
+    dsimp only
+    rw [F.mul_comm F.one, F.mul_one, F.mul_comm F.one, F.mul_one, finField_sub_add_sub]
+    let s00 := productSumE F f0 g0
+    let s11 := productSumE F f1 g1
+    let cr  := F.add (productSumE F f1 g0) (productSumE F f0 g1)
+    change F.add s00 (F.sub (F.add cr (F.add s00 s11)) (F.add (F.add s00 s00) cr)) = s11
+    rw [F.add_comm cr (F.add s00 s11), F.sub_eq_add_neg, finField_neg_add, finField_neg_add,
+        F.add_assoc (F.add s00 s11), ← F.add_assoc cr, F.add_comm cr (F.add (F.neg s00) (F.neg s00)),
+        F.add_assoc _ cr, F.add_neg, F.add_zero]
+    rw [← F.add_assoc s00 (F.add s00 s11), F.add_comm s00 s11, ← F.add_assoc s00 s11 s00,
+        F.add_comm s00 s11, F.add_assoc s11, F.add_assoc s11 (F.add s00 s00),
+        ← finField_neg_add, F.add_neg, F.add_zero]
+  refine ⟨h0, h1, ?_⟩
+  rw [h0, h1]
+  rfl
+
+/-- If two degree-`≤ 2` polynomials disagree on `p(0) + p(1)`, they agree on at most `2` points of `E`! -/
+theorem quad_disagree_sum01_roots_le_two (a0 a1 a2 b0 b1 b2 : E)
+    (hne : F.add (FinFieldSpec.evalPoly F [a0, a1, a2] F.zero) (FinFieldSpec.evalPoly F [a0, a1, a2] F.one) ≠
+           F.add (FinFieldSpec.evalPoly F [b0, b1, b2] F.zero) (FinFieldSpec.evalPoly F [b0, b1, b2] F.one)) :
+    finCount F.card (fun i =>
+      FinFieldSpec.evalPoly F [a0, a1, a2] (F.ofFin i) ==
+      FinFieldSpec.evalPoly F [b0, b1, b2] (F.ofFin i)) ≤ 2 := by
+  let diff := [F.sub a0 b0, F.sub a1 b1, F.sub a2 b2]
+  have hnz : ∃ c ∈ diff, c ≠ F.zero := by
+    by_cases h0 : F.sub a0 b0 ≠ F.zero
+    · exact ⟨F.sub a0 b0, by simp [diff], h0⟩
+    · by_cases h1 : F.sub a1 b1 ≠ F.zero
+      · exact ⟨F.sub a1 b1, by simp [diff], h1⟩
+      · by_cases h2 : F.sub a2 b2 ≠ F.zero
+        · exact ⟨F.sub a2 b2, by simp [diff], h2⟩
+        · exfalso
+          have e0 : a0 = b0 := FinFieldSpec.eq_of_sub_eq_zero F (by by_cases h : F.sub a0 b0 = F.zero; exact h; exact False.elim (h0 h))
+          have e1 : a1 = b1 := FinFieldSpec.eq_of_sub_eq_zero F (by by_cases h : F.sub a1 b1 = F.zero; exact h; exact False.elim (h1 h))
+          have e2 : a2 = b2 := FinFieldSpec.eq_of_sub_eq_zero F (by by_cases h : F.sub a2 b2 = F.zero; exact h; exact False.elim (h2 h))
+          subst e0; subst e1; subst e2
+          exact hne rfl
+  have hcnt := FinFieldSpec.poly_roots_count_le_deg F 2 diff (by simp [diff]) hnz
+  refine Nat.le_trans (finCount_mono ?_) hcnt
+  intro i hi
+  have heq : FinFieldSpec.evalPoly F [a0, a1, a2] (F.ofFin i) =
+             FinFieldSpec.evalPoly F [b0, b1, b2] (F.ofFin i) := of_decide_eq_true hi
+  dsimp only [diff]
+  rw [evalPoly3_sub, heq, FinFieldSpec.sub_self]
+  exact beq_self_eq_true _
+
+/-- Interactive `k`-round quadratic sumcheck prover (causality enforced by type: round messages
+    `(atZero, atOne, atTwo)` are fixed BEFORE seeing round challenge `r`). -/
+inductive SumcheckProver (E : Type) : Nat → Type
+  | done : SumcheckProver E 0
+  | round {k : Nat} (atZero atOne atTwo : E) (next : E → SumcheckProver E k) : SumcheckProver E (k + 1)
+
+/-- Verifier acceptance predicate for `k`-round quadratic `ProductSum` sumcheck. -/
+def sumcheckAccepts :
+    ∀ {k : Nat}, TableE E k → TableE E k → SumcheckProver E k → E → (Fin k → E) → Bool
+  | 0, f, g, .done, claim, _ => decide (claim = F.mul f g)
+  | k + 1, f, g, .round a0 a1 a2 nextP, claim, rs =>
+      let r := rs ⟨0, Nat.zero_lt_succ k⟩
+      let rsTail := fun i : Fin k => rs ⟨i.val + 1, Nat.succ_lt_succ i.isLt⟩
+      decide (F.add a0 a1 = claim) &&
+      sumcheckAccepts (foldTableE F r f) (foldTableE F r g) (nextP r) (quadInterpF F a0 a1 a2 r) rsTail
+
+/-- Honest `k`-round quadratic `ProductSum` prover matching Rust `ProductSum::polynomial`. -/
+def honestSumcheckProver : ∀ {k : Nat}, TableE E k → TableE E k → SumcheckProver E k
+  | 0, _, _ => .done
+  | _ + 1, f, g =>
+      let two := F.add F.one F.one
+      let a0 := productSumE F f.1 g.1
+      let a1 := productSumE F f.2 g.2
+      let a2 := productSumE F (foldTableE F two f) (foldTableE F two g)
+      .round a0 a1 a2 (fun r => honestSumcheckProver (foldTableE F r f) (foldTableE F r g))
+
+/-- Quadratic Lagrange interpolation over `F` recovers any `evalPoly [c0, c1, c2] r` when `2 ≠ 0`. -/
+theorem quadInterpF_eval_poly (h2 : F.add F.one F.one ≠ F.zero) (c0 c1 c2 r : E) :
+    let g := FinFieldSpec.evalPoly F [c0, c1, c2]
+    let two := F.add F.one F.one
+    quadInterpF F (g F.zero) (g F.one) (g two) r = g r := by
+  intro g two
+  have hg0 : g F.zero = c0 := by dsimp [g]; rw [evalPoly3, FinFieldSpec.zero_mul, F.add_zero]
+  have hg1 : g F.one = F.add c0 (F.add c1 c2) := by
+    dsimp [g]; rw [evalPoly3, F.mul_comm F.one, F.mul_one, F.mul_comm F.one, F.mul_one]
+  have hg2 : g two = F.add c0 (F.add (F.add c1 c1) (F.add (F.add c2 c2) (F.add c2 c2))) := by
+    dsimp [g]; rw [evalPoly3]
+    have hmul2 : ∀ x : E, F.mul two x = F.add x x := fun x => by
+      dsimp [two]; rw [finField_right_distrib, F.mul_comm F.one, F.mul_one]
+    rw [hmul2 c2, hmul2 (F.add c1 (F.add c2 c2)),
+        F.add_assoc c1 (F.add c2 c2), ← F.add_assoc (F.add c2 c2) c1,
+        F.add_comm (F.add c2 c2) c1, F.add_assoc c1, ← F.add_assoc c1 c1]
+  have htwice : F.add (F.sub (g two) (F.add (g F.one) (g F.one))) (g F.zero) = F.add c2 c2 := by
+    rw [hg0, hg1, hg2]
+    have h2g1 : F.add (F.add c0 (F.add c1 c2)) (F.add c0 (F.add c1 c2)) =
+        F.add (F.add c0 c0) (F.add (F.add c1 c1) (F.add c2 c2)) := by
+      have h4 : ∀ w x y z : E, F.add (F.add w x) (F.add y z) = F.add (F.add w y) (F.add x z) := by
+        intro w x y z; rw [F.add_assoc, ← F.add_assoc x, F.add_comm x y, F.add_assoc, ← F.add_assoc]
+      rw [h4 c0 _ c0 _, h4 c1 c2 c1 c2]
+    rw [h2g1, F.sub_eq_add_neg, finField_neg_add, finField_neg_add, finField_neg_add]
+    -- Rearrange `(c0 + ((c1+c1) + ((c2+c2) + (c2+c2)))) + ((-c0 + -c0) + (-(c1+c1) + -(c2+c2))) + c0`
+    have hcancel_c0 : F.add (F.add c0 (F.add (F.add c1 c1) (F.add (F.add c2 c2) (F.add c2 c2))))
+                            (F.add (F.add (F.neg c0) (F.neg c0))
+                                   (F.add (F.neg (F.add c1 c1)) (F.neg (F.add c2 c2))))
+                    = F.add (F.neg c0) (F.add c2 c2) := by
+      have hstep1 :
+          F.add (F.add c0 (F.add (F.add c1 c1) (F.add (F.add c2 c2) (F.add c2 c2))))
+                (F.add (F.add (F.neg c0) (F.neg c0))
+                       (F.add (F.neg (F.add c1 c1)) (F.neg (F.add c2 c2))))
+        = F.add (F.add c0 (F.add (F.neg c0) (F.neg c0)))
+                (F.add (F.add (F.add c1 c1) (F.add (F.add c2 c2) (F.add c2 c2)))
+                       (F.add (F.neg (F.add c1 c1)) (F.neg (F.add c2 c2)))) := by
+        rw [F.add_assoc, ← F.add_assoc (F.add (F.add c1 c1) _),
+            F.add_comm (F.add (F.add c1 c1) _) (F.add (F.neg c0) (F.neg c0)),
+            F.add_assoc, ← F.add_assoc]
+      rw [hstep1]
+      have hc0' : F.add c0 (F.add (F.neg c0) (F.neg c0)) = F.neg c0 := by
+        rw [← F.add_assoc, F.add_neg, F.add_comm F.zero, F.add_zero]
+      have hrest :
+          F.add (F.add (F.add c1 c1) (F.add (F.add c2 c2) (F.add c2 c2)))
+                (F.add (F.neg (F.add c1 c1)) (F.neg (F.add c2 c2)))
+        = F.add c2 c2 := by
+        have h4 : ∀ w x y z : E, F.add (F.add w x) (F.add y z) = F.add (F.add w y) (F.add x z) := by
+          intro w x y z; rw [F.add_assoc, ← F.add_assoc x, F.add_comm x y, F.add_assoc, ← F.add_assoc]
+        rw [h4, F.add_neg, F.add_comm F.zero, F.add_zero, F.add_assoc, F.add_neg, F.add_zero]
+      rw [hc0', hrest]
+    rw [hcancel_c0, F.add_comm (F.neg c0), F.add_assoc, F.add_comm (F.neg c0), F.add_neg, F.add_zero]
+  have hsec : F.mul (F.inv two) (F.add c2 c2) = c2 := by
+    have h2c2 : F.add c2 c2 = F.mul two c2 := by
+      dsimp [two]; rw [finField_right_distrib, F.mul_comm F.one, F.mul_one]
+    rw [h2c2, ← F.mul_assoc, F.mul_comm (F.inv two), F.mul_inv_cancel two h2, F.mul_comm F.one, F.mul_one]
+  unfold quadInterpF
+  dsimp only
+  change F.add (g F.zero) (F.mul r (F.add (F.sub (g F.one) (g F.zero))
+      (F.mul (F.sub r F.one) (F.mul (F.inv two) (F.add (F.sub (g two) (F.add (g F.one) (g F.one))) (g F.zero)))))) = g r
+  rw [htwice, hsec, hg0, hg1]
+  have hlin' : F.sub (F.add c0 (F.add c1 c2)) c0 = F.add c1 c2 := by
+    rw [F.add_comm c0 (F.add c1 c2), finField_add_sub_cancel]
+  rw [hlin', finField_sub_mul, F.mul_comm F.one, F.mul_one, F.sub_eq_add_neg,
+      F.add_comm (F.mul r c2), ← F.add_assoc, F.add_assoc c1 c2, F.add_neg, F.add_zero]
+  dsimp [g]; rw [evalPoly3]
+
+/-- **Completeness of `k`-Round Quadratic `ProductSum` Sumcheck (`sumcheck_complete`)**:
+    For ANY `k`, ANY tables `f g : TableE E k`, and ANY challenges `rs`, the honest prover passes
+    `sumcheckAccepts` on `claim = productSumE F f g`. -/
+theorem sumcheck_complete (h2 : F.add F.one F.one ≠ F.zero) :
+    ∀ {k : Nat} (f g : TableE E k) (rs : Fin k → E),
+      sumcheckAccepts F f g (honestSumcheckProver F f g) (productSumE F f g) rs = true
+  | 0, f, g, _ => by simp [sumcheckAccepts, honestSumcheckProver, productSumE]
+  | k + 1, (f0, f1), (g0, g1), rs => by
+    let r := rs ⟨0, Nat.zero_lt_succ k⟩
+    let two := F.add F.one F.one
+    let f' : TableE E (k + 1) := (f0, f1)
+    let g' : TableE E (k + 1) := (g0, g1)
+    change (decide (F.add (productSumE F f0 g0) (productSumE F f1 g1) = productSumE F f' g') &&
+      sumcheckAccepts F (foldTableE F r f') (foldTableE F r g')
+        (honestSumcheckProver F (foldTableE F r f') (foldTableE F r g'))
+        (quadInterpF F (productSumE F f0 g0) (productSumE F f1 g1)
+          (productSumE F (foldTableE F two f') (foldTableE F two g')) r)
+        (fun i => rs ⟨i.val + 1, Nat.succ_lt_succ i.isLt⟩)) = true
+    rw [Bool.and_eq_true]
+    refine ⟨by simp [f', g', productSumE], ?_⟩
+    have htrue := trueRoundCoeffs_at_zero_one F f' g'
+    have h2ev := productSumE_fold F f' g' two
+    have hrev := productSumE_fold F f' g' r
+    have hq : quadInterpF F (productSumE F f0 g0) (productSumE F f1 g1)
+        (productSumE F (foldTableE F two f') (foldTableE F two g')) r =
+        productSumE F (foldTableE F r f') (foldTableE F r g') := by
+      rw [← htrue.1, ← htrue.2.1, h2ev, hrev]
+      unfold trueRoundCoeffs
+      exact quadInterpF_eval_poly F h2 _ _ _ r
+    rw [hq]
+    exact sumcheck_complete h2 (foldTableE F r f') (foldTableE F r g') _
+
+private def finSumNat : (n : Nat) → (Fin n → Nat) → Nat
+  | 0, _ => 0
+  | n + 1, f => finSumNat n (fun i => f ⟨i.val, Nat.lt_succ_of_lt i.isLt⟩) + f ⟨n, Nat.lt_succ_self n⟩
+
+private theorem finSumNat_le : ∀ (n : Nat) (f g : Fin n → Nat),
+    (∀ i, f i ≤ g i) → finSumNat n f ≤ finSumNat n g
+  | 0, _, _, _ => Nat.le_refl 0
+  | n + 1, _, _, h =>
+    Nat.add_le_add (finSumNat_le n _ _ (fun i => h ⟨i.val, Nat.lt_succ_of_lt i.isLt⟩))
+      (h ⟨n, Nat.lt_succ_self n⟩)
+
+private theorem finSumNat_const (c : Nat) : ∀ n : Nat, finSumNat n (fun _ => c) = n * c
+  | 0 => by simp [finSumNat]
+  | n + 1 => by
+    simp only [finSumNat, finSumNat_const c n, Nat.succ_mul]
+
+private theorem finSumNat_add_fn : ∀ (n : Nat) (f g : Fin n → Nat),
+    finSumNat n (fun i => f i + g i) = finSumNat n f + finSumNat n g
+  | 0, _, _ => rfl
+  | n + 1, f, g => by
+    simp only [finSumNat]
+    rw [finSumNat_add_fn n]
+    omega
+
+private theorem finSumNat_mul_right (c : Nat) : ∀ (n : Nat) (f : Fin n → Nat),
+    finSumNat n (fun i => f i * c) = finSumNat n f * c
+  | 0, _ => by simp [finSumNat]
+  | n + 1, f => by
+    simp only [finSumNat]
+    rw [finSumNat_mul_right c n, Nat.add_mul]
+
+private theorem finSumNat_ite_const (B : Nat) : ∀ (n : Nat) (P : Fin n → Bool),
+    finSumNat n (fun i => if P i = true then B else 0) = finCount n P * B
+  | 0, _ => by simp [finSumNat, finCount]
+  | n + 1, P => by
+    simp only [finSumNat, finCount, finSumNat_ite_const B n, Nat.add_mul]
+    cases P ⟨n, Nat.lt_succ_self n⟩ <;> simp
+
+private def vecConsE {k : Nat} (x : E) (xs : Fin k → E) : Fin (k + 1) → E :=
+  fun i => if h : i.val = 0 then x else xs ⟨i.val - 1, by omega⟩
+
+/-- Exact count of accepting challenge tuples `rs ∈ E^k` for a `k`-round sumcheck predicate. -/
+def fieldTupleCount : (k : Nat) → ((Fin k → E) → Bool) → Nat
+  | 0, P => if P (fun i => Fin.elim0 i) = true then 1 else 0
+  | k + 1, P => finSumNat F.card fun i => fieldTupleCount k (fun rs => P (vecConsE (F.ofFin i) rs))
+
+theorem fieldTupleCount_le_card_pow : ∀ (k : Nat) (P : (Fin k → E) → Bool),
+    fieldTupleCount F k P ≤ F.card ^ k
+  | 0, P => by unfold fieldTupleCount; cases P (fun i => Fin.elim0 i) <;> simp
+  | k + 1, P => by
+    unfold fieldTupleCount
+    calc
+      finSumNat F.card (fun i => fieldTupleCount F k (fun rs => P (vecConsE (F.ofFin i) rs)))
+        ≤ finSumNat F.card (fun _ => F.card ^ k) :=
+          finSumNat_le F.card _ _ (fun i => fieldTupleCount_le_card_pow k _)
+      _ = F.card * F.card ^ k := finSumNat_const (F.card ^ k) F.card
+      _ = F.card ^ (k + 1) := by rw [Nat.pow_succ, Nat.mul_comm]
+
+private theorem fieldTupleCount_false : ∀ k : Nat, fieldTupleCount F k (fun _ => false) = 0
+  | 0 => rfl
+  | k + 1 => by
+    unfold fieldTupleCount
+    have hz : (fun _ : Fin F.card => fieldTupleCount F k (fun _ => false)) = fun _ => 0 := by
+      funext _; exact fieldTupleCount_false k
+    rw [hz, finSumNat_const, Nat.mul_zero]
+
+/-- **Interactive `k`-Round Quadratic `ProductSum` Sumcheck Soundness (`sumcheck_quadratic_sound`)**:
+    Over ANY finite field `FinFieldSpec E` (`card > 1`, `2 ≠ 0`), for ANY `k`, ANY multilinear tables
+    `f g : TableE E k`, ANY adaptive interactive prover `P : SumcheckProver E k`, and ANY FALSE claim
+    `claim ≠ productSumE F f g`:
+    `fieldTupleCount F k (sumcheckAccepts F f g P claim) * F.card ≤ 2 * k * F.card ^ k`,
+    i.e., soundness error is strictly `≤ 2k / |E|`! -/
+theorem sumcheck_quadratic_sound :
+    ∀ {k : Nat} (f g : TableE E k) (P : SumcheckProver E k) (claim : E),
+      claim ≠ productSumE F f g →
+      fieldTupleCount F k (sumcheckAccepts F f g P claim) * F.card ≤ 2 * k * F.card ^ k
+  | 0, f, g, .done, claim, hne => by
+    unfold fieldTupleCount sumcheckAccepts
+    have hdec : decide (claim = F.mul f g) = false := by
+      simp [show claim ≠ F.mul f g from hne]
+    rw [hdec]; simp
+  | k + 1, f, g, .round a0 a1 a2 nextP, claim, hne => by
+    by_cases hsum : F.add a0 a1 = claim
+    · -- Round 0 sum matches `claim ≠ productSumE f g`, so `quadInterpCoeffs` ≠ `trueRoundCoeffs`.
+      let pC := quadInterpCoeffs F a0 a1 a2
+      let qC := trueRoundCoeffs F f g
+      let bad : Fin F.card → Bool := fun i =>
+        quadInterpF F a0 a1 a2 (F.ofFin i) ==
+        productSumE F (foldTableE F (F.ofFin i) f) (foldTableE F (F.ofFin i) g)
+      have hbad_le2 : finCount F.card bad ≤ 2 := by
+        have hp01 := quadInterpCoeffs_at_zero_one F a0 a1 a2
+        have hq01 := trueRoundCoeffs_at_zero_one F f g
+        have hne01 :
+            F.add (FinFieldSpec.evalPoly F pC F.zero) (FinFieldSpec.evalPoly F pC F.one) ≠
+            F.add (FinFieldSpec.evalPoly F qC F.zero) (FinFieldSpec.evalPoly F qC F.one) := by
+          rw [hp01.1, hp01.2, hq01.2.2, hsum]; exact hne
+        have hroots := quad_disagree_sum01_roots_le_two F _ _ _ _ _ _ hne01
+        refine Nat.le_trans (finCount_mono ?_) hroots
+        intro i hi
+        dsimp only [bad] at hi
+        rw [quadInterpF_eq_evalPoly, productSumE_fold] at hi
+        exact hi
+      have hstep :
+          fieldTupleCount F (k + 1) (sumcheckAccepts F f g (.round a0 a1 a2 nextP) claim) =
+          finSumNat F.card (fun i =>
+            fieldTupleCount F k (sumcheckAccepts F (foldTableE F (F.ofFin i) f)
+              (foldTableE F (F.ofFin i) g) (nextP (F.ofFin i)) (quadInterpF F a0 a1 a2 (F.ofFin i)))) := by
+        show finSumNat F.card (fun i => fieldTupleCount F k (fun rs =>
+            sumcheckAccepts F f g (.round a0 a1 a2 nextP) claim (vecConsE (F.ofFin i) rs))) = _
+        congr 1; funext i; congr 1; funext rs
+        show (decide (F.add a0 a1 = claim) &&
+          sumcheckAccepts F (foldTableE F (vecConsE (F.ofFin i) rs ⟨0, Nat.zero_lt_succ k⟩) f)
+            (foldTableE F (vecConsE (F.ofFin i) rs ⟨0, Nat.zero_lt_succ k⟩) g)
+            (nextP (vecConsE (F.ofFin i) rs ⟨0, Nat.zero_lt_succ k⟩))
+            (quadInterpF F a0 a1 a2 (vecConsE (F.ofFin i) rs ⟨0, Nat.zero_lt_succ k⟩))
+            (fun j => vecConsE (F.ofFin i) rs ⟨j.val + 1, Nat.succ_lt_succ j.isLt⟩)) = _
+        have h0 : vecConsE (F.ofFin i) rs ⟨0, Nat.zero_lt_succ k⟩ = F.ofFin i := rfl
+        have htl : (fun j : Fin k => vecConsE (F.ofFin i) rs ⟨j.val + 1, Nat.succ_lt_succ j.isLt⟩) = rs := by
+          funext j; simp [vecConsE]
+        simp only [h0, htl, hsum, decide_true, Bool.true_and]
+      rw [hstep, ← finSumNat_mul_right]
+      have hfib : ∀ i : Fin F.card,
+          fieldTupleCount F k (sumcheckAccepts F (foldTableE F (F.ofFin i) f)
+            (foldTableE F (F.ofFin i) g) (nextP (F.ofFin i)) (quadInterpF F a0 a1 a2 (F.ofFin i))) * F.card
+          ≤ (if bad i = true then F.card ^ (k + 1) else 0) + 2 * k * F.card ^ k := by
+        intro i
+        cases hb : bad i
+        · simp only [Bool.false_eq_true, ↓reduceIte, Nat.zero_add]
+          have hne_i : quadInterpF F a0 a1 a2 (F.ofFin i) ≠
+              productSumE F (foldTableE F (F.ofFin i) f) (foldTableE F (F.ofFin i) g) := by
+            intro heq
+            dsimp only [bad] at hb
+            rw [heq, beq_self_eq_true] at hb
+            cases hb
+          exact sumcheck_quadratic_sound (foldTableE F (F.ofFin i) f) (foldTableE F (F.ofFin i) g)
+            (nextP (F.ofFin i)) (quadInterpF F a0 a1 a2 (F.ofFin i)) hne_i
+        · simp only [↓reduceIte]
+          have hle := Nat.mul_le_mul_right F.card (fieldTupleCount_le_card_pow F k
+            (sumcheckAccepts F (foldTableE F (F.ofFin i) f) (foldTableE F (F.ofFin i) g)
+              (nextP (F.ofFin i)) (quadInterpF F a0 a1 a2 (F.ofFin i))))
+          rw [← Nat.pow_succ] at hle
+          exact Nat.le_trans hle (Nat.le_add_right _ _)
+      calc
+        finSumNat F.card (fun i =>
+            fieldTupleCount F k (sumcheckAccepts F (foldTableE F (F.ofFin i) f)
+              (foldTableE F (F.ofFin i) g) (nextP (F.ofFin i)) (quadInterpF F a0 a1 a2 (F.ofFin i))) * F.card)
+          ≤ finSumNat F.card (fun i =>
+              (if bad i = true then F.card ^ (k + 1) else 0) + 2 * k * F.card ^ k) :=
+            finSumNat_le F.card _ _ hfib
+        _ = finSumNat F.card (fun i => if bad i = true then F.card ^ (k + 1) else 0) +
+            finSumNat F.card (fun _ => 2 * k * F.card ^ k) :=
+            finSumNat_add_fn F.card _ _
+        _ = finCount F.card bad * F.card ^ (k + 1) + F.card * (2 * k * F.card ^ k) := by
+            rw [finSumNat_ite_const, finSumNat_const]
+        _ ≤ 2 * F.card ^ (k + 1) + F.card * (2 * k * F.card ^ k) :=
+            Nat.add_le_add_right (Nat.mul_le_mul_right _ hbad_le2) _
+        _ = 2 * (k + 1) * F.card ^ (k + 1) := by
+            rw [Nat.pow_succ F.card k]; grind
+    · -- Round 0 sumcheck guard immediately rejects (`a0 + a1 ≠ claim`).
+      have h0 : fieldTupleCount F (k + 1) (sumcheckAccepts F f g (.round a0 a1 a2 nextP) claim) = 0 := by
+        have hfn : sumcheckAccepts F f g (.round a0 a1 a2 nextP) claim = fun _ => false := by
+          funext rs
+          unfold sumcheckAccepts
+          simp [hsum]
+        rw [hfn, fieldTupleCount_false]
+      rw [h0, Nat.zero_mul]
+      exact Nat.zero_le _
+
+/-- Extract the concrete `List EpochRound` transcript from a `SumcheckProver Fp61Ext5 k` on `rs`. -/
+def proverToEpochRounds : ∀ {k : Nat}, SumcheckProver Fp61Ext5 k → (Fin k → Fp61Ext5) → List EpochRound
+  | 0, .done, _ => []
+  | k + 1, .round a0 a1 a2 nextP, rs =>
+      let r := rs ⟨0, Nat.zero_lt_succ k⟩
+      let rsTail := fun i : Fin k => rs ⟨i.val + 1, Nat.succ_lt_succ i.isLt⟩
+      EpochRound.mk a0 a1 a2 r :: proverToEpochRounds (nextP r) rsTail
+
+end QuadraticSumcheck
+
+/-- Concrete `Fp61Sq` (`|E| = p61^2 > 2^121`) quadratic sumcheck soundness instantiation:
+    any false claim passes on at most `2 * k / p61^2 < 2 * k / 2^121` of challenge tuples. -/
+theorem fp61Sq_sumcheck_sound {k : Nat} (f g : TableE QuadFp61 k)
+    (P : SumcheckProver QuadFp61 k) (claim : QuadFp61)
+    (hne : claim ≠ productSumE fp61SqField f g) :
+    fieldTupleCount fp61SqField k (sumcheckAccepts fp61SqField f g P claim) * fp61SqField.card
+      ≤ 2 * k * fp61SqField.card ^ k ∧
+    (0 < k →
+      fieldTupleCount fp61SqField k (sumcheckAccepts fp61SqField f g P claim) * 2 ^ 121
+        < 2 * k * fp61SqField.card ^ k) := by
+  have h := sumcheck_quadratic_sound fp61SqField f g P claim hne
+  refine ⟨h, fun hk => ?_⟩
+  have hgt := fp61Sq_card_gt_2_pow_121
+  have hpos_pow : 0 < fp61SqField.card ^ k :=
+    Nat.pow_pos (by have := fp61SqField.card_gt_one; omega)
+  rcases Nat.eq_zero_or_pos (fieldTupleCount fp61SqField k (sumcheckAccepts fp61SqField f g P claim)) with h0 | hc
+  · rw [h0, Nat.zero_mul]
+    exact Nat.mul_pos (by omega) hpos_pow
+  · exact Nat.lt_of_lt_of_le (Nat.mul_lt_mul_of_pos_left hgt hc) h
+
+/-- **Full-Chain Epoch Sumcheck Binding & Soundness (`epoch_replay_binds_claim`)**:
+    1. **Full-chain claim AND terminal binding** (inducting over the entire `rounds` list through
+       every `p.next`, `ps`, and `terminal`):
+       - Given `epochReplay t1 rounds c1 = true` and `epochReplay t2 rounds c2 = true`:
+         `t1 = t2 → c1 = c2`, `c1 = c2 → t1 = t2`, and whenever `rounds ≠ []` BOTH `c1 = c2 ∧ t1 = t2`;
+       - Mutating `terminal` to any `t' ≠ t1` deterministically causes `epochReplay t' rounds c1 = false`;
+       - Every step enforces `addFp61Ext5 p.atZero p.atOne = c1 ∧ epochReplay t1 ps p.next = true`
+         (`epochReplayChain t1 rounds c1`).
+    2. **Exact quadratic Lagrange interpolation (`EpochRound.next`)**: on any degree-`≤ 2` polynomial
+       `g(x) = c0 + c1 * x + c2 * x^2` over `Fp61Ext5`, `EpochRound.next ⟨g(0), g(1), g(2), r⟩ = g(r)`.
+    3. **Interactive `k`-round quadratic `ProductSum` sumcheck soundness (`≤ 2k / |E|`)**:
+       for any `FinFieldSpec E`, any `k`, any tables `f g`, any adaptive prover `P`, and any false
+       claim `claim ≠ productSumE F f g`,
+       `fieldTupleCount F k (sumcheckAccepts F f g P claim) * F.card ≤ 2 * k * F.card ^ k`! -/
+theorem epoch_replay_binds_claim :
+    (∀ (t1 t2 c1 c2 : Fp61Ext5) (rounds : List EpochRound),
+      epochReplay t1 rounds c1 = true →
+      epochReplay t2 rounds c2 = true →
+      epochReplayChain t1 rounds c1 ∧
+      (t1 = t2 → c1 = c2) ∧
+      (c1 = c2 → t1 = t2) ∧
+      (rounds ≠ [] → c1 = c2 ∧ t1 = t2) ∧
+      (∀ t' : Fp61Ext5, t' ≠ t1 → epochReplay t' rounds c1 = false)) ∧
+    (∀ (c0 c1 c2 r : Fp61Ext5),
+      let g := fun x : Fp61Ext5 =>
+        addFp61Ext5 c0 (mulFp61Ext5 x (addFp61Ext5 c1 (mulFp61Ext5 x c2)))
+      let two : Fp61Ext5 := addFp61Ext5 oneFp61Ext5 oneFp61Ext5
+      (EpochRound.mk (g zeroFp61Ext5) (g oneFp61Ext5) (g two) r).next = g r) ∧
+    (∀ {E : Type} [DecidableEq E] (F : FinFieldSpec E) {k : Nat}
+       (f g : TableE E k) (P : SumcheckProver E k) (claim : E),
+      claim ≠ productSumE F f g →
+      fieldTupleCount F k (sumcheckAccepts F f g P claim) * F.card ≤ 2 * k * F.card ^ k) := by
+  have hchain : ∀ (t : Fp61Ext5) (rounds : List EpochRound) (c : Fp61Ext5),
+      epochReplay t rounds c = true → epochReplayChain t rounds c := by
+    intro t rounds
+    induction rounds with
+    | nil =>
+      intro c h
+      show c = t
+      exact of_decide_eq_true h
+    | cons p ps ih =>
+      intro c h
+      have hpair := Bool.and_eq_true_iff.mp h
+      exact ⟨of_decide_eq_true hpair.1, ih p.next hpair.2⟩
+  refine ⟨?_, epochRound_next_eval_quadratic, fun {E} _ F {k} f g P claim hne => sumcheck_quadratic_sound F f g P claim hne⟩
+  intro t1 t2 c1 c2 rounds h1 h2
+  refine ⟨hchain t1 rounds c1 h1, ?_, ?_, ?_, ?_⟩
+  · intro hteq
+    cases rounds with
+    | nil =>
+      have e1 : c1 = t1 := of_decide_eq_true h1
+      have e2 : c2 = t2 := of_decide_eq_true h2
+      rw [e1, e2, hteq]
+    | cons p ps =>
+      exact (of_decide_eq_true (Bool.and_eq_true_iff.mp h1).1).symm.trans
+        (of_decide_eq_true (Bool.and_eq_true_iff.mp h2).1)
+  · intro hceq
+    subst hceq
+    exact epochReplay_terminal_unique t1 t2 rounds c1 h1 h2
+  · intro hne
+    cases rounds with
+    | nil => exact False.elim (hne rfl)
+    | cons p ps =>
+      have hceq : c1 = c2 :=
+        (of_decide_eq_true (Bool.and_eq_true_iff.mp h1).1).symm.trans
+          (of_decide_eq_true (Bool.and_eq_true_iff.mp h2).1)
+      subst hceq
+      exact ⟨rfl, epochReplay_terminal_unique t1 t2 (p :: ps) c1 h1 h2⟩
+  · intro t' hne
+    cases hr : epochReplay t' rounds c1
+    · rfl
+    · exact False.elim (hne (epochReplay_terminal_unique t' t1 rounds c1 hr h1))
 
 #audit_hfhss_theorem epoch_replay_binds_claim
+#audit_hfhss_theorem sumcheck_complete
+#audit_hfhss_theorem sumcheck_quadratic_sound
+#audit_hfhss_theorem fp61Sq_sumcheck_sound
 /-- info: 'Hfhss.epoch_replay_binds_claim' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms epoch_replay_binds_claim
+/-- info: 'Hfhss.sumcheck_complete' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms sumcheck_complete
+/-- info: 'Hfhss.sumcheck_quadratic_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms sumcheck_quadratic_sound
+/-- info: 'Hfhss.fp61Sq_sumcheck_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms fp61Sq_sumcheck_sound
 #audit_hfhss_theorem epoch_diagonal_reduce_exact
 #audit_hfhss_theorem epoch_product_agrees
 /-- info: 'Hfhss.epoch_diagonal_reduce_exact' depends on axioms: [propext, Classical.choice, Quot.sound] -/
