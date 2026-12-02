@@ -47,7 +47,9 @@ pub fn pack_wide(z: &[i64]) -> Option<Vec<u8>> {
 pub fn unpack_wide(bytes: &[u8], count: usize) -> Option<Vec<i64>> {
     let (&width, body) = bytes.split_first()?;
     let width = width as u32;
-    if !(2..=WIDE_MAX_BITS).contains(&width) || body.len() != (count * width as usize).div_ceil(8) {
+    if !(2..=WIDE_MAX_BITS).contains(&width)
+        || body.len() != count.checked_mul(width as usize)?.div_ceil(8)
+    {
         return None;
     }
     let mask = (1u128 << width) - 1;
@@ -191,6 +193,9 @@ pub fn unpack_l2_witness(bytes: &[u8], count: usize) -> Option<Vec<i64>> {
     let k = mode as u32;
     let mask = if k == 0 { 0 } else { (1u128 << k) - 1 };
     let max_q = (1u64 << (63 - k)) - 1;
+    if count.checked_mul(k as usize + 1)?.div_ceil(8) > body.len() {
+        return None;
+    }
     let mut us = Vec::with_capacity(count);
     let mut src = body.iter();
     let (mut acc, mut n) = (0u128, 0u32);
