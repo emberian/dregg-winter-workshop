@@ -10,20 +10,26 @@
 * `Dsig.Piop.PiopZkFs.zfsChan`: the Fiat-Shamir channel over the proof bytes, used by the
   differential KAT (`PiopZkKat.lean`) against `zk::verify_zk_unopened`.
 
-The protocol (`zk.rs`, module doc): every committed column `C` is extended to a blinded
-`C^` on `n + 2` variables (`C^(x, 0, 0) = C(x)`), and every sum-check is Libra-masked. After the
+The protocol (`zk.rs`, module doc): every committed column `C` on `n` row variables is extended
+to a blinded `C^` on `max(n, 3) + 2 = max(n + 2, 5)` variables (`C^(x, 0, ..., 0) = C(x)`,
+giving at least 24 base-field blinders for up to three extension-field openings even on small
+tables `n ≤ 2`), and every sum-check is Libra-masked. The row selector `sliceMask n pt` is
+`Π_{i ≥ n} (1 - pt[i])`, which collapses to `(1 - z0)(1 - z1)` for `n ≥ 3` and additionally
+zero-selects the padding coordinates `n .. 2` for `n ≤ 2`. After the
 batch commitment, `alpha` and `beta` are drawn and the blinded inverses `psi^` are committed: the
 bus terms of each table are cut into consecutive groups of at most `K` (`groupsOf`, Rust's
-`PsiGroups`), and group `j` has one `psi_j^` with `psi_j^(x, 0, 0) = 1 / D_j(x)`,
+`PsiGroups`), and group `j` has one `psi_j^` with `psi_j^(x, 0, ..., 0) = 1 / D_j(x)`,
 `D_j = Π_{i ∈ j} den_i`. Then, in order:
 
-1. per table with a gate: a masked zerocheck of `eq(tau, ·) (1 - z0)(1 - z1) Σ_j gamma^j gate_j(C^)`;
-2. per table with a bus term: the inverse check, a masked zerocheck of
-   `eq(tau, ·) (1 - z0)(1 - z1) Σ_j iota^j (D_j psi_j - 1)` over its groups, of degree
-   `3 + max |group|`;
-3. the channel check: one masked sum-check over `n_max + 2` variables of
-   `(1 - z0)(1 - z1) Σ_groups 2^-(n_max - n_t) N_j psi_j` against `0`, with
-   `N_j = Σ_{i ∈ j} lambda^bus_i num_i Π_{i' ∈ j, i' ≠ i} den_i'` (`groupFrac`), of degree
+1. per table with a gate: a masked zerocheck over `m_t = max(n_t, 3) + 2` variables of
+   `eq(tau, ·) · sliceMask(n_t, ·) · Σ_j gamma^j gate_j(C^)`;
+2. per table with a bus term: the inverse check over `m_t = max(n_t, 3) + 2` variables, a masked
+   zerocheck of `eq(tau, ·) · sliceMask(n_t, ·) · Σ_j iota^j (D_j psi_j - 1)` over its groups, of
+   degree `3 + max |group|`;
+3. the channel check: one masked sum-check over `n_max + 2` variables (`n_max = max(max_t n_t, 3)`)
+   of `Σ_groups sliceMask(n_t, sub_pt) · 2^-(n_max - max(n_t, 3)) · N_j · psi_j` (plus the
+   corresponding `evalChecks` terms) against `0`, with `sub_pt = (pt_bus[..max(n_t, 3)], zeta)`
+   and `N_j = Σ_{i ∈ j} lambda^bus_i num_i Π_{i' ∈ j, i' ≠ i} den_i'` (`groupFrac`), of degree
    `2 + max |group|`. With `K = 1` every group is one term and `N_j = lambda^bus num`.
 
 A masked sum-check (`replay_masked_sumcheck`) receives `S_G`, draws `rho`, runs the rounds from
@@ -39,11 +45,12 @@ challenge `c`, the second-phase public columns `pub2 c` (computed by the verifie
 received), and the commitment to the second-phase committed columns. Every later step reads the
 public columns `phaseMerge d pub (pub2 c)`.
 
-Scope: descriptors without eval checks. On a descriptor with eval checks Rust's channel check has
-more terms and draws (`eval_channel_weights`); the model refuses it with `.unmodelled`. The WHIR
-schedule lookup (`whir_plan`, a `Shape` error for sizes without a shipped schedule) and the
-openings are the commitment scheme's and are not modelled. As in `PiopVerifier`, the model is
-total where the Rust is not on descriptors `validateDescriptor` rejects.
+Scope: `verifyZk` models bus-balance (`gkrTables`), `evalChecks` (`evalTables`, drawing `rho` and
+`eps` / `eval_channel_weights` inside `channelZ`), two-phase descriptors (`phase2Z`), and
+small-table blinding (`max(n, 3) + 2 = max(n + 2, 5)` matching `zk.rs::blinded_column_vars`).
+The WHIR schedule lookup (`whir_plan`, a `Shape` error for sizes without a shipped schedule),
+the WHIR openings, and `keccakCalls` are outside this model. As in `PiopVerifier`, the model is
+total where Rust is not on descriptors `validateDescriptor` or `validateEvalChecks` reject.
 -/
 import Dsig.Piop.PiopVerifier
 import Dsig.Ir.SecondPhase
@@ -153,12 +160,23 @@ def ellOf (rawDeg : Nat) : Nat := Nat.log2 (rawDeg + 1).nextPowerOfTwo
 /-- `d_zk = 2^ell - 1`, the masked round degree. -/
 def dzkOf (rawDeg : Nat) : Nat := 2 ^ ellOf rawDeg - 1
 
-/-- The largest `log_rows` (`1` without tables, as `unwrap_or(1)`). -/
-def nMax (d : CanonicalDescriptor) : Nat :=
-  if d.tables.isEmpty then 1 else (d.tables.map (·.logRows)).foldr max 0
+/-- Minimum padded row width (`MIN_BLINDED_ROW_VARS` in `zk.rs`), guaranteeing at least 24 base-field
+blinders (`3 * 2^3`) for up to three extension-field openings per column. -/
+def minBlindedRowVars : Nat := 3
 
-/-- The number of sum-check rounds of the zerocheck or inverse check of table `ti`. -/
-def mOf (d : CanonicalDescriptor) (ti : Nat) : Nat := (d.tables.getD ti ⟨"", 0, []⟩).logRows + 2
+/-- Padded row-variable width of a table with `logRows` rows (`log_rows.max(MIN_BLINDED_ROW_VARS)`). -/
+def rowVars (logRows : Nat) : Nat := max logRows minBlindedRowVars
+
+/-- The largest padded row width (`max(max_t log_rows, 3)`, matching `zk.rs`). -/
+def nMax (d : CanonicalDescriptor) : Nat :=
+  max (if d.tables.isEmpty then 0 else (d.tables.map (·.logRows)).foldr max 0) minBlindedRowVars
+
+/-- Padded row-variable width of table `ti`. -/
+def rOf (d : CanonicalDescriptor) (ti : Nat) : Nat := rowVars (d.tables.getD ti ⟨"", 0, []⟩).logRows
+
+/-- The number of sum-check rounds of the zerocheck or inverse check of table `ti`
+(`blinded_column_vars(log_rows) = max(log_rows, 3) + 2 = max(log_rows + 2, 5)`). -/
+def mOf (d : CanonicalDescriptor) (ti : Nat) : Nat := rOf d ti + 2
 
 /-- `xs` cut into consecutive runs of `K` (the last one shorter); `K = 0` is read as `1`
 (Rust refuses it before any proof is made or read). -/
@@ -212,9 +230,10 @@ def maskedSc (rounds rawDeg slot0 : Nat) (s : σ) :
   let lc := (pt.zip ge).zipIdx.map (fun ((r, g), i) => (⟨slot0 + i, ellOf rawDeg, r, g⟩ : LibraClaim F))
   .ok (((pt, sub red (mul rho (sumF ge))), lc), s)
 
-/-- `(1 - z0)(1 - z1)` at the two coordinates after the first `n`. -/
+/-- Multilinear selector of the original rows inside a blinded column:
+`Π_{i ≥ n} (1 - pt[i])` (`row_selector` in `zk.rs`). -/
 def sliceMask (n : Nat) (pt : List F) : F :=
-  mul (sub one (pt.getD n zero)) (sub one (pt.getD (n + 1) zero))
+  (pt.drop n).foldl (fun acc z => mul acc (sub one z)) one
 
 /-- `eval_col_ext` over `refs`: committed columns' values are received (and become claims on
 `C^`); public and preprocessed ones are their multilinear extension times `(1 - z0)(1 - z1)`. -/
@@ -235,12 +254,13 @@ def readZ (d : CanonicalDescriptor) (pub : TableAssignment) (ti : Nat) (refs : L
 def zcZ (d : CanonicalDescriptor) (pub : TableAssignment) (ti slot0 : Nat) (s : σ) :
     Except ZErr (ZClaims F × σ) := do
   let t := d.tables.getD ti ⟨"", 0, []⟩
+  let m := mOf d ti
   let gs := gatesOf d ti
   let (g, s) ← ch.draw s
   let gp := powers g gs.length
-  let (tau, s) ← drawN ch (t.logRows + 2) s
+  let (tau, s) ← drawN ch m s
   let rawDeg := (gs.map (fun g => exprDegree g.expr)).foldr max 0 + 2
-  let (((pt, f), lc), s) ← maskedSc ι ch (t.logRows + 2) rawDeg slot0 s
+  let (((pt, f), lc), s) ← maskedSc ι ch m rawDeg slot0 s
   let refs := refsOf t (gs.flatMap (fun g => exprNames g.expr))
   let ((value, cls), s) ← readZ ι ch d pub ti refs pt labelZcEvals s
   if f = mul (mul (eqPt tau pt) (sliceMask t.logRows pt)) (gateComb ι gs gp (envOf t value)) then
@@ -274,12 +294,13 @@ def groupFrac (d : CanonicalDescriptor) (lp : List F) (alpha : F) (bp : List F) 
 def invZ (d : CanonicalDescriptor) (pub : TableAssignment) (K : Nat) (alpha : F) (bp : List F)
     (ti slot0 group0 : Nat) (s : σ) : Except ZErr (ZClaims F × σ) := do
   let t := d.tables.getD ti ⟨"", 0, []⟩
+  let m := mOf d ti
   let tms := termsOf d ti
   let gs := groupsAt d K ti
   let (io, s) ← ch.draw s
   let ip := powers io gs.length
-  let (tau, s) ← drawN ch (t.logRows + 2) s
-  let (((pt, f), lc), s) ← maskedSc ι ch (t.logRows + 2) (3 + maxGroup d K ti) slot0 s
+  let (tau, s) ← drawN ch m s
+  let (((pt, f), lc), s) ← maskedSc ι ch m (3 + maxGroup d K ti) slot0 s
   let refs := refsOf t (tms.flatMap (fun bk => termNames (termAt d bk)))
   let ((value, cls), s) ← readZ ι ch d pub ti refs pt labelInvCol s
   let ((psi, pcl), s) ← readPsi limb ch gs.length group0 pt labelInvPsi s
@@ -309,20 +330,22 @@ def mapZ {α : Type} (f : α → σ → Except ZErr (ZClaims F × σ)) :
     .ok (a.app b, s)
 
 /-- One table's part of the channel check at the bus point `ptb`: its column and `psi` values
-at `(ptb[..n_t], zeta)`, and `Σ_j 2^-(n_max - n_t) N_j psi_j` over its groups. -/
+at `(ptb[..r_t], zeta)`, and `Σ_j sliceMask(n_t, sub') · 2^-(n_max - r_t) · N_j · psi_j` over its groups. -/
 def chanTable (d : CanonicalDescriptor) (pub : TableAssignment) (K : Nat) (lp : List F) (alpha : F)
     (bp : List F) (ptb : List F) (tt : Nat × Nat) (s : σ) : Except ZErr ((F × ZClaims F) × σ) := do
   let (ti, group0) := tt
   let t := d.tables.getD ti ⟨"", 0, []⟩
+  let rt := rOf d ti
   let tms := termsOf d ti
   let gs := groupsAt d K ti
-  let sub' := ptb.take t.logRows ++ (ptb.drop (nMax d)).take 2
+  let sub' := ptb.take rt ++ (ptb.drop (nMax d)).take 2
   let refs := refsOf t (tms.flatMap (fun bk => termNames (termAt d bk)))
   let ((value, cls), s) ← readZ ι ch d pub ti refs sub' labelBusCol s
   let ((psi, pcl), s) ← readPsi limb ch gs.length group0 sub' labelBusPsi s
-  let invRep := LawfulField.inv (ringPow (ι (Fp61.ofNat 2)) (nMax d - t.logRows))
+  let invRep := LawfulField.inv (ringPow (ι (Fp61.ofNat 2)) (nMax d - rt))
+  let maskVal := sliceMask t.logRows sub'
   let tot := sumF ((gs.zipIdx).map (fun (g, j) =>
-    mul (mul invRep (groupFrac ι d lp alpha bp (envOf t value) g).1) (psi.getD j zero)))
+    mul (mul (mul maskVal invRep) (groupFrac ι d lp alpha bp (envOf t value) g).1) (psi.getD j zero)))
   .ok ((tot, ⟨cls, [], pcl⟩), s)
 
 def chanTables (d : CanonicalDescriptor) (pub : TableAssignment) (K : Nat) (lp : List F) (alpha : F)
@@ -334,19 +357,20 @@ def chanTables (d : CanonicalDescriptor) (pub : TableAssignment) (K : Nat) (lp :
     .ok ((add a b, ca.app cb), s)
 
 /-- One eval table's part of the channel check at the bus point `ptb`: its column values at
-`(ptb[..n_t], zeta)`, an empty `psi` list check (`ch.count 0`), and
-`Σ_terms 2^-(n_max - n_t) · value(vals) · (W~(ptb[..n_t]) · sliceMask)`. -/
+`(ptb[..r_t], zeta)`, an empty `psi` list check (`ch.count 0`), and
+`Σ_terms sliceMask(n_t, sub') · 2^-(n_max - r_t) · value(vals) · (W~(ptb[..n_t]) · sliceMask(n_t, sub'))`. -/
 def chanEvalTable (d : CanonicalDescriptor) (pub : TableAssignment) (rho : F) (cw : List F)
     (ptb : List F) (ti : Nat) (s : σ) : Except ZErr ((F × ZClaims F) × σ) := do
   let t := d.tables.getD ti ⟨"", 0, []⟩
-  let sub' := ptb.take t.logRows ++ (ptb.drop (nMax d)).take 2
+  let rt := rOf d ti
+  let sub' := ptb.take rt ++ (ptb.drop (nMax d)).take 2
   let refs := refsOf t ((evalTermsOf d ti).flatMap (fun ct => exprNames ct.2.poly.value))
   let ((value, cls), s) ← readZ ι ch d pub ti refs sub' labelEvalCol s
   let s ← ch.count s 0
-  let invRep := LawfulField.inv (ringPow (ι (Fp61.ofNat 2)) (nMax d - t.logRows))
-  let maskVal := sliceMask (nMax d) ptb
+  let invRep := LawfulField.inv (ringPow (ι (Fp61.ofNat 2)) (nMax d - rt))
+  let maskVal := sliceMask t.logRows sub'
   let tot := sumF ((evalTermsOf d ti).map (fun ct =>
-    mul (mul invRep (evalF ι (envOf t value) ct.2.poly.value))
+    mul (mul (mul maskVal invRep) (evalF ι (envOf t value) ct.2.poly.value))
       (mul (mle (evalWeight ι pub d rho cw ct) (ptb.take t.logRows)) maskVal)))
   .ok ((tot, ⟨cls, [], []⟩), s)
 
@@ -376,7 +400,7 @@ def channelZ (d : CanonicalDescriptor) (pub : TableAssignment) (K : Nat) (alpha 
   let (((ptb, f), lc), s) ← maskedSc ι ch (nMax d + 2) (chanDeg d K) slot0 s
   let ((totB, clsB), s) ← chanTables ι limb ch d pub K lp alpha bp ptb (groupOffsets d K (gkrTables d) 0) s
   let ((totE, clsE), s) ← chanEvalTables ι ch d pub rho cw ptb (evalTables d) s
-  if f = mul (sliceMask (nMax d) ptb) (add totB totE) then
+  if f = add totB totE then
     .ok (⟨clsB.cols ++ clsE.cols, lc, clsB.psi ++ clsE.psi⟩, s)
   else .error .channel
 

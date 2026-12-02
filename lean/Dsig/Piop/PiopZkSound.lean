@@ -451,32 +451,44 @@ variable {F : Type} [LawfulField F] [DecidableEq F] (ι : Fp61 → F)
 /-- `f` on the `z = 0` slice of `n + 2` variables, zero on the three other copies. -/
 def sliceExt (n : Nat) (f : Nat → F) : Nat → F := fun j => if j < 2 ^ n then f j else zero
 
-theorem mle_two_first (w : Nat → F) (z0 z1 : F) (hw : ∀ h, h ≠ 0 → w h = zero) :
-    mle w [z0, z1] = mul (mul (sub one z0) (sub one z1)) (w 0) := by
-  show foldLow (foldLow w z0) z1 0 = _
-  have h1 : foldLow w z0 1 = zero := by
-    show add (w 2) (mul z0 (sub (w 3) (w 2))) = zero
-    rw [hw 2 (by decide), hw 3 (by decide), sub_self, mul_zero, add_zero]
-  have h0 : foldLow w z0 0 = mul (sub one z0) (w 0) := by
-    show add (w 0) (mul z0 (sub (w 1) (w 0))) = _
-    rw [hw 1 (by decide), zero_sub, mul_neg, sub_mul, one_mul, sub_eq_add_neg]
-  show add (foldLow w z0 0) (mul z1 (sub (foldLow w z0 1) (foldLow w z0 0))) = _
-  rw [h1, h0, zero_sub, mul_neg, ← sub_eq_add_neg, mul_comm (sub one z0) (sub one z1), mul_assoc,
-    sub_mul one z1 (mul (sub one z0) (w 0)), one_mul (mul (sub one z0) (w 0))]
+theorem foldl_mul_scale (a : F) : ∀ (zs : List F),
+    zs.foldl (fun acc z => mul acc (sub one z)) a =
+      mul a (zs.foldl (fun acc z => mul acc (sub one z)) one)
+  | [] => by simp [mul_one]
+  | z :: zs => by
+    simp only [List.foldl_cons, one_mul]
+    rw [foldl_mul_scale (mul a (sub one z)) zs, foldl_mul_scale (sub one z) zs, mul_assoc]
+
+theorem mle_tail_first (w : Nat → F) (hw : ∀ h, h ≠ 0 → w h = zero) :
+    ∀ (zs : List F), mle w zs = mul (zs.foldl (fun acc z => mul acc (sub one z)) one) (w 0)
+  | [] => by simp [mle, foldAll, one_mul]
+  | z :: zs => by
+    have hfold : ∀ h, h ≠ 0 → foldLow w z h = zero := fun h hh => by
+      show add (w (2 * h)) (mul z (sub (w (2 * h + 1)) (w (2 * h)))) = zero
+      rw [hw (2 * h) (by omega), hw (2 * h + 1) (by omega), sub_self, mul_zero, add_zero]
+    have h0 : foldLow w z 0 = mul (sub one z) (w 0) := by
+      show add (w 0) (mul z (sub (w 1) (w 0))) = _
+      rw [hw 1 (by decide), zero_sub, mul_neg, sub_mul, one_mul, sub_eq_add_neg]
+    show mle (foldLow w z) zs =
+      mul (zs.foldl (fun acc x => mul acc (sub one x)) (mul one (sub one z))) (w 0)
+    rw [mle_tail_first (foldLow w z) hfold zs, h0, one_mul, ← mul_assoc,
+      foldl_mul_scale (sub one z) zs, mul_comm (sub one z)]
 
 /-- `sliceMask` on a point `xs ++ [z0, z1]` with `|xs| = n`. -/
 theorem sliceMask_split (n : Nat) (xs : List F) (z0 z1 : F) (hxs : xs.length = n) :
     sliceMask n (xs ++ [z0, z1]) = mul (sub one z0) (sub one z1) := by
   unfold sliceMask
   subst hxs
-  simp [List.getD_eq_getElem?_getD]
+  simp [one_mul]
 
-/-- **The verifier's value of a column that is zero off the slice.** -/
-theorem mle_sliceExt (n : Nat) (f : Nat → F) (xs : List F) (z0 z1 : F) (hxs : xs.length = n) :
-    mle (sliceExt n f) (xs ++ [z0, z1]) = mul (mul (sub one z0) (sub one z1)) (mle f xs) := by
+/-- **The verifier's value of a column that is zero off the slice** (for any blinded width `≥ n`). -/
+theorem mle_sliceExt_gen (n : Nat) (f : Nat → F) (pt : List F) (hpt : n ≤ pt.length) :
+    mle (sliceExt n f) pt = mul (sliceMask n pt) (mle f (pt.take n)) := by
+  have hxs : (pt.take n).length = n := by simp [List.length_take]; omega
+  conv => lhs; rw [← List.take_append_drop n pt]
   rw [mle_append, hxs]
-  have hin : (fun hi => mle (fun lo => sliceExt n f (lo + 2 ^ n * hi)) xs)
-      = fun hi => if hi = 0 then mle f xs else zero := by
+  have hin : (fun hi => mle (fun lo => sliceExt n f (lo + 2 ^ n * hi)) (pt.take n))
+      = fun hi => if hi = 0 then mle f (pt.take n) else zero := by
     funext hi
     by_cases h0 : hi = 0
     · rw [ite_eq_left h0]
@@ -484,18 +496,30 @@ theorem mle_sliceExt (n : Nat) (f : Nat → F) (xs : List F) (z0 z1 : F) (hxs : 
       intro x hx
       rw [hxs] at hx
       simp [sliceExt, h0, hx]
-    · rw [ite_eq_right h0, ← mle_const zero xs]
+    · rw [ite_eq_right h0, ← mle_const zero (pt.take n)]
       apply mle_congr
       intro x _
       have : ¬ (x + 2 ^ n * hi < 2 ^ n) := by
         have : 2 ^ n ≤ 2 ^ n * hi := Nat.le_mul_of_pos_right _ (Nat.pos_of_ne_zero h0)
         omega
       simp [sliceExt, this]
-  rw [hin, mle_two_first _ _ _ (fun h hh => ite_eq_right hh)]
+  rw [hin, mle_tail_first _ (fun h hh => ite_eq_right hh)]
   rfl
 
-/-- The slice indicator, `(1 - z0)(1 - z1)` on the cube. -/
+/-- **The verifier's value of a column that is zero off the slice.** -/
+theorem mle_sliceExt (n : Nat) (f : Nat → F) (xs : List F) (z0 z1 : F) (hxs : xs.length = n) :
+    mle (sliceExt n f) (xs ++ [z0, z1]) = mul (mul (sub one z0) (sub one z1)) (mle f xs) := by
+  have htake : (xs ++ [z0, z1]).take n = xs := by
+    rw [List.take_append_of_le_length (by omega), List.take_of_length_le (by omega)]
+  rw [mle_sliceExt_gen n f (xs ++ [z0, z1]) (by simp; omega), sliceMask_split n xs z0 z1 hxs, htake]
+
+/-- The slice indicator, `Π_{i ≥ n} (1 - z_i)` on the cube. -/
 def sliceTab (n : Nat) : Nat → F := sliceExt n (fun _ => one)
+
+theorem mle_sliceTab_gen (n : Nat) (pt : List F) (hpt : n ≤ pt.length) :
+    mle (sliceTab n) pt = sliceMask n pt := by
+  unfold sliceTab
+  rw [mle_sliceExt_gen n _ pt hpt, mle_const, mul_one]
 
 theorem mle_sliceTab (n : Nat) (xs : List F) (z0 z1 : F) (hxs : xs.length = n) :
     mle (sliceTab n) (xs ++ [z0, z1]) = mul (sub one z0) (sub one z1) := by
@@ -693,13 +717,13 @@ theorem zipIdx_zip_map {α : Type} (rs ge : List F) (h : rs.length = ge.length) 
       List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by omega)]
     simp only [Option.getD_some, Nat.zero_add]
 
-theorem readZ_true (refs : List Nat) (xs : List F) (z0 z1 : F)
-    (hxs : xs.length = (zkTable d ti).logRows) (label : List UInt8) (s s' : ISt F)
+theorem readZ_true (refs : List Nat) (pt : List F)
+    (hpt : (zkTable d ti).logRows ≤ pt.length) (label : List UInt8) (s s' : ISt F)
     (value : Nat → F) (cls : List (ColClaim F))
-    (h : readZ ι (zInteractive P) d pub ti refs (xs ++ [z0, z1]) label s = .ok ((value, cls), s'))
+    (h : readZ ι (zInteractive P) d pub ti refs pt label s = .ok ((value, cls), s'))
     (hcl : ∀ cl ∈ cls, cl.value = mle (hatTab ι d pub Chat cl.table cl.column) cl.point) (c : Nat)
     (hc : c ∈ refs ∨ (zkTable d ti).columns.length ≤ c) :
-    value c = mle (hatTab ι d pub Chat ti c) (xs ++ [z0, z1]) ∧ s' = ⟨s.pre, s.rest, s.k + 1⟩ := by
+    value c = mle (hatTab ι d pub Chat ti c) pt ∧ s' = ⟨s.pre, s.rest, s.k + 1⟩ := by
   unfold readZ at h
   simp only [zInteractive_recv] at h
   by_cases hl : (P s.pre s.k).length
@@ -710,7 +734,7 @@ theorem readZ_true (refs : List Nat) (xs : List F) (z0 z1 : F)
     subst hv
     dsimp only
     unfold hatTab
-    unfold zkTable at hxs hc
+    unfold zkTable at hpt hc
     generalize ht : d.tables.getD ti ⟨"", 0, []⟩ = t at *
     by_cases hsent : isSent t [] ti c = true
     · rw [ite_eq_left hsent]
@@ -720,7 +744,7 @@ theorem readZ_true (refs : List Nat) (xs : List F) (z0 z1 : F)
         · exfalso
           have : t.columns[c]? = none := List.getElem?_eq_none hc
           simp [isSent, this] at hsent
-      have hmem : (⟨ti, c, xs ++ [z0, z1], (P s.pre s.k).getD
+      have hmem : (⟨ti, c, pt, (P s.pre s.k).getD
           ((refs.filter (fun c => isSent t [] ti c)).idxOf c) zero⟩ : ColClaim F) ∈ cls := by
         rw [← hcls]
         exact List.mem_map.mpr ⟨c, List.mem_filter.mpr ⟨hin, hsent⟩, rfl⟩
@@ -729,23 +753,18 @@ theorem readZ_true (refs : List Nat) (xs : List F) (z0 z1 : F)
       rw [ht] at this
       exact this
     · rw [ite_eq_right hsent]
-      have hmask : sliceMask t.logRows (xs ++ [z0, z1]) = mul (sub one z0) (sub one z1) :=
-        sliceMask_split t.logRows xs z0 z1 hxs
-      have htake : (xs ++ [z0, z1]).take t.logRows = xs := by
-        rw [List.take_append_of_le_length (by omega), List.take_of_length_le (by omega)]
-      rw [hmask, htake]
       cases hcol : t.columns[c]? with
       | none =>
         simp only [List.getD_eq_getElem?_getD, hcol, Option.getD_none]
-        show mul _ (mle (fun _ => zero) xs) = mle (fun _ => zero) _
+        show mul _ (mle (fun _ => zero) (pt.take t.logRows)) = mle (fun _ => zero) _
         rw [mle_const, mle_const, mul_zero]
       | some col =>
         simp only [List.getD_eq_getElem?_getD, hcol, Option.getD_some]
         cases col with
         | committed nm => simp [isSent, hcol] at hsent
-        | pubCol nm => exact (mle_sliceExt t.logRows _ xs z0 z1 hxs).symm
-        | preprocessedIndex nm => exact (mle_sliceExt t.logRows _ xs z0 z1 hxs).symm
-        | preprocessedValues nm vs => exact (mle_sliceExt t.logRows _ xs z0 z1 hxs).symm
+        | pubCol nm => exact (mle_sliceExt_gen t.logRows _ pt hpt).symm
+        | preprocessedIndex nm => exact (mle_sliceExt_gen t.logRows _ pt hpt).symm
+        | preprocessedValues nm vs => exact (mle_sliceExt_gen t.logRows _ pt hpt).symm
   · simp only [hl, ite_false, bind, Except.bind] at h
     cases h
 
@@ -774,15 +793,23 @@ theorem list_eq_range_getD (l : List F) : l = (List.range l.length).map (fun i =
   · intro i h1 h2
     simp [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem h1]
 
+theorem logRows_le_rOf (d : CanonicalDescriptor) (ti : Nat) :
+    (zkTable d ti).logRows ≤ rOf d ti := by
+  unfold rOf rowVars zkTable; omega
+
+theorem logRows_le_mOf (d : CanonicalDescriptor) (ti : Nat) :
+    (zkTable d ti).logRows ≤ mOf d ti := by
+  unfold mOf rOf rowVars zkTable; omega
+
 /-- **A good masked zerocheck run is a good masked sum-check run** of `zkTerms` with the masks
 of its slots, the mask message sent after `tau` and the rounds after `rho`. -/
 theorem zcZGood_masked (slot0 : Nat) (pre0 : List F) (k0 : Nat) (more : List F) (g : F)
-    (tau : List F) (rho : F) (rs : List F) (htau : tau.length = (zkTable d ti).logRows + 2)
-    (hrs : rs.length = (zkTable d ti).logRows + 2)
+    (tau : List F) (rho : F) (rs : List F) (htau : tau.length = mOf d ti)
+    (hrs : rs.length = mOf d ti)
     (h : ZcZGood ι limb d pub Chat Gc Psi P ti slot0 pre0 k0 more (g :: (tau ++ rho :: rs)) = true) :
     MaskedGood (node ι) (dzkOf (zkRaw d ti))
       (zkTerms ι d pub Chat ti tau (powers g (gatesOf d ti).length))
-      (zkMasks ι limb Gc slot0 ((zkTable d ti).logRows + 2) (ellOf (zkRaw d ti)))
+      (zkMasks ι limb Gc slot0 (mOf d ti) (ellOf (zkRaw d ti)))
       ((P (pre0 ++ [g] ++ tau) k0).getD 0 zero)
       (fun rho q => P (pre0 ++ [g] ++ tau ++ [rho] ++ q) (k0 + 1 + q.length)) (rho :: rs) = true := by
   have hD : 0 < dzkOf (zkRaw d ti) := by
@@ -827,7 +854,7 @@ theorem zcZGood_masked (slot0 : Nat) (pre0 : List F) (k0 : Nat) (more : List F) 
             have hcl : ZkClaimsOk ι limb d pub Chat Gc Psi _ := of_decide_eq_true h
             apply decide_eq_true
             -- the mask values are the masks at the round challenges
-            have hmask : maskVal (zkMasks ι limb Gc slot0 ((zkTable d ti).logRows + 2)
+            have hmask : maskVal (zkMasks ι limb Gc slot0 (mOf d ti)
                 (ellOf (zkRaw d ti))) 0 rs = Dsig.Piop.ZkVerifier.sumF ge := by
               unfold zkMasks
               rw [List.range_eq_range', maskVal_range', list_eq_range_getD ge, h2, hrs,
@@ -844,18 +871,18 @@ theorem zcZGood_masked (slot0 : Nat) (pre0 : List F) (k0 : Nat) (more : List F) 
               have hmem' : ge.getD i zero
                   = libraEval ι limb Gc (slot0 + i) (ellOf (zkRaw d ti)) (rs.getD i zero) := hmem
               rw [hmem', libraEval_eq]
-            obtain ⟨xs, z0, z1, rfl, hxs⟩ := split_two rs _ hrs
+            have hle : (zkTable d ti).logRows ≤ rs.length := by rw [hrs]; exact logRows_le_mOf d ti
             rw [hmask, hchk]
             unfold zkTerms
             rw [evalMle_prependF, evalMle_zcTerms ι tau _ (by rw [htau, hrs])]
-            show _ = mul (mle (sliceTab (zkTable d ti).logRows) (xs ++ [z0, z1])) _
-            rw [mle_sliceTab _ xs z0 z1 hxs, sliceMask_split _ xs z0 z1 hxs, eqPt_eq,
-              mul_comm (eqPoints tau _) (mul (sub one z0) (sub one z1)), mul_assoc]
+            show _ = mul (mle (sliceTab (zkTable d ti).logRows) rs) _
+            rw [mle_sliceTab_gen _ rs hle, eqPt_eq,
+              mul_comm (eqPoints tau rs) (sliceMask (zkTable d ti).logRows rs), mul_assoc]
             congr 2
             apply gateComb_congr
             intro gt hgt nm hnm
             show value (colIdx _ nm) = _
-            apply (readZ_true ι d pub Chat P ti _ xs z0 z1 hxs _ _ _ value cls hre hcl.1 _ _).1
+            apply (readZ_true ι d pub Chat P ti _ rs hle _ _ _ value cls hre hcl.1 _ _).1
             by_cases hlt : colIdx (zkTable d ti) nm < (zkTable d ti).columns.length
             · left
               simp only [refsOf, List.mem_filter, List.mem_range, hlt, true_and, List.contains_iff_mem,
@@ -870,28 +897,29 @@ theorem zcZGood_masked (slot0 : Nat) (pre0 : List F) (k0 : Nat) (more : List F) 
     simp at h
 
 /-- **Masked zerocheck soundness.** If some gate of table `ti` is nonzero on some row of the
-committed columns' slice (`C = C^(·, 0, 0)`), then for any prover, prefix and Libra slot, the
-`1 + m + 1 + m` challenges `(gamma, tau, rho, rounds)` of the masked zerocheck (`m = n + 2`) on
+committed columns' slice (`C = C^(·, 0, …, 0)`), then for any prover, prefix and Libra slot, the
+`1 + m + 1 + m` challenges `(gamma, tau, rho, rounds)` of the masked zerocheck (`m = mOf d ti`) on
 which it accepts with every claim holding on `Chat` and `Gc` number at most
 `(G - 1) + m + (1 + m · d_zk)` of `|S|`. -/
 theorem zk_zerocheck_sound (hι : NodeEmb ι) (S : List F) (hS : S.Nodup) (slot0 : Nat)
     (pre0 : List F) (k0 : Nat) (more : List F) (hdeg : dzkOf (zkRaw d ti) + 1 ≤ p61)
     (hbad : ∃ g ∈ gatesOf d ti, ∃ x, x < 2 ^ (zkTable d ti).logRows ∧
       evalF ι (fun nm => zkHat ι d pub Chat ti nm x) g.expr ≠ zero) :
-    ((tuples S (1 + ((zkTable d ti).logRows + 2) + (1 + ((zkTable d ti).logRows + 2)))).filter
+    ((tuples S (1 + mOf d ti + (1 + mOf d ti))).filter
         (ZcZGood ι limb d pub Chat Gc Psi P ti slot0 pre0 k0 more)).length * S.length
-      ≤ ((gatesOf d ti).length - 1 + ((zkTable d ti).logRows + 2)
-          + (1 + ((zkTable d ti).logRows + 2) * dzkOf (zkRaw d ti)))
-        * S.length ^ (1 + ((zkTable d ti).logRows + 2) + (1 + ((zkTable d ti).logRows + 2))) := by
+      ≤ ((gatesOf d ti).length - 1 + mOf d ti
+          + (1 + mOf d ti * dzkOf (zkRaw d ti)))
+        * S.length ^ (1 + mOf d ti + (1 + mOf d ti)) := by
   obtain ⟨g0, hg0, x0, hx0, hne⟩ := hbad
   have hm : ∀ x, x < 2 ^ (zkTable d ti).logRows → sliceTab (F := F) (zkTable d ti).logRows x = one :=
     fun x hx => by
       show (if x < 2 ^ (zkTable d ti).logRows then (one : F) else zero) = one
       rw [ite_eq_left hx]
   have hslice := hm x0 hx0
-  generalize hn : (zkTable d ti).logRows + 2 = m at hx0 ⊢
+  have hle : (zkTable d ti).logRows ≤ mOf d ti := logRows_le_mOf d ti
+  generalize hn : mOf d ti = m at hle ⊢
   have hx0m : x0 < 2 ^ m := by
-    have : 2 ^ (zkTable d ti).logRows ≤ 2 ^ m := Nat.pow_le_pow_right (by decide) (by omega)
+    have : 2 ^ (zkTable d ti).logRows ≤ 2 ^ m := Nat.pow_le_pow_right (by decide) hle
     omega
   let tab := zkHat ι d pub Chat ti
   let gs := gatesOf d ti

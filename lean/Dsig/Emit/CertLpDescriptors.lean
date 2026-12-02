@@ -184,11 +184,11 @@ def compileFarkasDescriptor (logRows vars logRange : Nat) : CanonicalDescriptor 
       js.map (fun j => windowBound s!"a{j}_range" "row" s!"a{j}" half s!"m_a{j}")
     keccakCalls := [] }
 
-/-! ## `lp_bound`: a lower bound on a linear objective over a committed right-hand side
+/-! ## `lp_bound`: a lower bound on a linear objective over a public right-hand side
 
 `compileLpBoundDescriptor logRows vars logRange` proves `L ≤ c · x` for every rational `x` with
 `A x ≤ b`, where the constraint matrix `A` (`2^logRows` rows over `vars` variables), the
-objective `c` and the claimed bound `L` are public and the right-hand side `b` is committed.
+objective `c` and the claimed bound `L` are public and the right-hand side `b` is public.
 The certificate is a scaled dual solution: committed multipliers `y ≥ 0` for the rows and
 `y0 ≥ 1` for the objective, with `yᵀA + y0 c = 0` and `yᵀb + y0 L ≤ 0`, so that `-(y / y0)` is a
 dual feasible point of value at least `L`. An optimal dual point certifies the optimum itself.
@@ -200,7 +200,7 @@ Use: in a dispatch problem the network (`A`) and the cost (`c`) are public, the 
 (`b`) are private, and the claim is that every dispatch meeting them costs at least `L`.
 
 Layout:
-* table `row` (`2^logRows` rows): public `a{j}`, committed `b`, `y`, and the running sums
+* table `row` (`2^logRows` rows): public `a{j}` and `b`, committed `y`, and the running sums
   `s{j}, sb` (before the row) and `t{j}, tb` (after it), gates `t_j = s_j + y · a_j`,
   `tb = sb + y · b` as in `farkas`.
 * table `bnd` (two rows): row `0` holds the public objective `c{j}`, the claim `L` (column
@@ -224,7 +224,7 @@ def compileLpBoundDescriptor (logRows vars logRange : Nat) : CanonicalDescriptor
   { tables := [
       { name := "row"
         logRows := logRows
-        columns := [.preprocessedIndex "i", .committed "b", .committed "y", .committed "sb",
+        columns := [.preprocessedIndex "i", .pubCol "b", .committed "y", .committed "sb",
           .committed "tb"] ++ js.map (fun j => .pubCol s!"a{j}") ++
           js.map (fun j => .committed s!"s{j}") ++ js.map (fun j => .committed s!"t{j}") },
       { name := "bnd"
@@ -397,7 +397,7 @@ def lpGuardSystem : List (List Int × Int) := [([2, -1], 0), ([-1, 1], -1), ([-1
 #guard !farkasSmallSat [([1], 1), ([-1], 1)] [1, 1]
 
 /-- Public and committed columns for `compileLpBoundDescriptor`: constraint rows `a` (padded
-with zero rows), committed right-hand side `b` (padded with `0`), objective `c`, claim `L`, row
+with zero rows), public right-hand side `b` (padded with `0`), objective `c`, claim `L`, row
 multipliers `y` (padded with `0`) and objective multiplier `y0`. -/
 def lpBoundAssign (logRows vars logRange : Nat) (a : List (List Int)) (b c : List Int) (L : Int)
     (y : List Int) (y0 : Int) : FinAssign :=
@@ -454,7 +454,7 @@ def lpBoundGuardB : List Int := [-1, -2]
 #guard !lpBoundSmallSat lpBoundGuardA lpBoundGuardB [1, 1] (-3) [-1, -1] (-1)
 -- No multipliers at all: `y = 0`, `y0 = 0` satisfies every other check for any claim.
 #guard !lpBoundSmallSat lpBoundGuardA lpBoundGuardB [1, 1] 100 [0, 0] 0
--- A different committed right-hand side: with `b = (-1, -1)` the minimum is `2`, so the claim `3`
+-- A different public right-hand side: with `b = (-1, -1)` the minimum is `2`, so the claim `3`
 -- needs `yᵀb + 3 ≤ 0` and the honest multipliers give `1`.
 #guard !lpBoundSmallSat lpBoundGuardA [-1, -1] [1, 1] 3 [1, 1] 1
 -- Against that `b`, the claim `2` with the same multipliers passes: the proof is about the
@@ -484,7 +484,7 @@ def lpBoundKatY0 : Int := 1
 
 def lpBoundKatLines : List String :=
   let fa := lpBoundAssign 4 3 10 lpBoundKatA lpBoundKatB lpBoundKatC lpBoundKatClaim lpBoundKatY lpBoundKatY0
-  let isPub (t c : String) : Bool := (t == "row" && c.startsWith "a") || (t == "bnd" && c.startsWith "c")
+  let isPub (t c : String) : Bool := (t == "row" && (c == "b" || c.startsWith "a")) || (t == "bnd" && c.startsWith "c")
   let ints (tag : String) (xs : List Int) : String := " ".intercalate (tag :: xs.map toString)
   (lpBoundKatA.zip lpBoundKatB).map (fun (a, b) => ints "row" (a ++ [b])) ++
     [ints "objective" lpBoundKatC, ints "claim" [lpBoundKatClaim], ints "y" lpBoundKatY,
