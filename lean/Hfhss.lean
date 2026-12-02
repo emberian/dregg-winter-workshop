@@ -41,3 +41,5 @@ import Hfhss.BernsteinAndEveryday80
 import Hfhss.C127Rescale30
 import Hfhss.C127LeveledChain30
 import Hfhss.TwoPlane3pcSound
+import Hfhss.IndCpaDAndVerifyBeforeDecrypt
+import Hfhss.ErasureHonestModel
