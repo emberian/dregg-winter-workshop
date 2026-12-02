@@ -2905,3 +2905,121 @@ async fn tooth_upstream_failures_record_a_fixed_error_class() {
         ]
     );
 }
+
+/// #tooth: connect, timeout, and mid-body buffered failures populate their
+/// fixed `error_class` on `failed` audit events and never leak the upstream
+/// origin URL or query into audit records or refusal messages.
+#[tokio::test]
+async fn tooth_transport_failure_classes_cover_connect_body_timeout_and_never_leak_urls() {
+    // 1. Connect failure (buffered and stream): nothing listens on the port.
+    let dead_addr = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let dead_origin = format!("http://{dead_addr}");
+    let rig_dead = Rig::new(&config(&dead_origin));
+    let tok_dead = rig_dead.token("seat-a");
+    let mut c_buf = call(&tok_dead, "api", "GET", "/repos", b"");
+    c_buf.query = Some("canary=secret-query-token-buf".into());
+    let err_buf = rig_dead.forward(S, c_buf).await.unwrap_err();
+    assert_eq!(err_buf.code, Code::UpstreamFailed);
+    assert!(!err_buf.message.contains(&dead_origin), "{err_buf}");
+    assert!(!err_buf.message.contains("secret-query-token"), "{err_buf}");
+
+    let mut c_str = call(
+        &tok_dead,
+        "llm",
+        "POST",
+        "/v1/messages",
+        &llm("m-small", 50, true),
+    );
+    c_str.query = Some("canary=secret-query-token-str".into());
+    let err_str = match rig_dead.stream(P, c_str).await {
+        Err(e) => e,
+        Ok(_) => panic!("dead upstream must fail connect"),
+    };
+    assert_eq!(err_str.code, Code::UpstreamFailed);
+    assert!(!err_str.message.contains(&dead_origin), "{err_str}");
+    assert!(!err_str.message.contains("secret-query-token"), "{err_str}");
+
+    let dead_audit = std::fs::read_to_string(rig_dead.state().join("audit.log")).unwrap();
+    assert!(!dead_audit.contains(&dead_origin), "{dead_audit}");
+    assert!(!dead_audit.contains("secret-query-token"), "{dead_audit}");
+    let dead_failed: Vec<Option<serde_json::Value>> = dead_audit
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .filter(|r| r["event"] == "failed")
+        .map(|r| r.get("error_class").cloned())
+        .collect();
+    assert_eq!(
+        dead_failed,
+        [
+            Some(serde_json::json!("connect")),
+            Some(serde_json::json!("connect"))
+        ]
+    );
+
+    // 2. Buffered mid-body truncation (`closed`) and buffered deadline (`timeout`).
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let live_origin = format!("http://{}", listener.local_addr().unwrap());
+    let cfg = config(&live_origin).replace("[broker]", "[broker]\nbuffered_timeout_ms = 120");
+    let rig = Rig::new(&cfg);
+    let token = rig.token("seat-a");
+    let server = tokio::spawn(async move {
+        // First request: 200 OK with truncated chunked body (no terminating 0 chunk).
+        let (mut s1, _) = listener.accept().await.unwrap();
+        let mut head = Vec::new();
+        let mut b = [0u8];
+        while !head.ends_with(b"\r\n\r\n") {
+            s1.read_exact(&mut b).await.unwrap();
+            head.push(b[0]);
+        }
+        s1.write_all(
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n",
+        )
+        .await
+        .unwrap();
+        s1.shutdown().await.unwrap();
+
+        // Second request: accept and hold past buffered_timeout_ms.
+        let (_s2, _) = listener.accept().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    });
+
+    let mut mid_body = call(&token, "api", "GET", "/repos", b"");
+    mid_body.request_id = Some("mid-body".into());
+    mid_body.query = Some("canary=secret-query-mid".into());
+    let err_mid = rig.forward(S, mid_body).await.unwrap_err();
+    assert_eq!(err_mid.code, Code::UpstreamFailed);
+    assert!(!err_mid.message.contains(&live_origin), "{err_mid}");
+    assert!(!err_mid.message.contains("secret-query-mid"), "{err_mid}");
+
+    let mut slow = call(&token, "api", "GET", "/repos", b"");
+    slow.request_id = Some("slow".into());
+    slow.query = Some("canary=secret-query-slow".into());
+    let err_slow = rig.forward(S, slow).await.unwrap_err();
+    assert_eq!(err_slow.code, Code::UpstreamFailed);
+    assert!(!err_slow.message.contains(&live_origin), "{err_slow}");
+    assert!(
+        !err_slow.message.contains("secret-query-slow"),
+        "{err_slow}"
+    );
+    server.abort();
+
+    let audit = std::fs::read_to_string(rig.state().join("audit.log")).unwrap();
+    assert!(!audit.contains(&live_origin), "{audit}");
+    assert!(!audit.contains("secret-query-"), "{audit}");
+    let failed: Vec<Option<serde_json::Value>> = audit
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .filter(|r| r["event"] == "failed")
+        .map(|r| r.get("error_class").cloned())
+        .collect();
+    assert_eq!(
+        failed,
+        [
+            Some(serde_json::json!("closed")),
+            Some(serde_json::json!("timeout"))
+        ]
+    );
+}

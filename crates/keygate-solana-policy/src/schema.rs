@@ -65,10 +65,7 @@ pub enum AgentVaultAction {
     },
     /// Halt trading on the vault until the owner explicitly unpauses via
     /// owner-signed policy update.
-    EmergencyPause {
-        deadline_slot: u64,
-        nonce: u64,
-    },
+    EmergencyPause { deadline_slot: u64, nonce: u64 },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
@@ -84,7 +81,11 @@ pub enum SchemaError {
     #[error("unknown action tag {0}")]
     UnknownActionTag(u64),
     #[error("invalid arity {got} for action tag {tag} (expected {expected})")]
-    InvalidArity { tag: u8, expected: usize, got: usize },
+    InvalidArity {
+        tag: u8,
+        expected: usize,
+        got: usize,
+    },
     #[error("field '{field}' value {value} exceeds closed bound {max}")]
     BoundExceeded {
         field: &'static str,
@@ -138,9 +139,7 @@ impl DcborTreeAut {
                         TreeState::ActionRoot(_) => return Err(SchemaError::UnexpectedNodeKind),
                     }
                 }
-                let (&tag_u64, rest) = vals
-                    .split_first()
-                    .ok_or(SchemaError::UnexpectedNodeKind)?;
+                let (&tag_u64, rest) = vals.split_first().ok_or(SchemaError::UnexpectedNodeKind)?;
                 match tag_u64 {
                     0 | 1 => {
                         let tag = tag_u64 as u8;

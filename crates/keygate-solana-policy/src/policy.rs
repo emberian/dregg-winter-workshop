@@ -275,7 +275,9 @@ pub enum PolicyError {
     StalePolicyVersion { got: u64, current: u64 },
     #[error("policy update changed immutable vault_id or owner_pubkey")]
     PolicyIdentityMismatch,
-    #[error("prepared action bound to stale policy v{prepared_version} (current v{current_version})")]
+    #[error(
+        "prepared action bound to stale policy v{prepared_version} (current v{current_version})"
+    )]
     PreparedPolicyMismatch {
         prepared_version: u64,
         current_version: u64,
@@ -284,8 +286,13 @@ pub enum PolicyError {
     VaultPaused,
     #[error("stale or out-of-order nonce: got {got}, expected {expected}")]
     StaleNonce { got: u64, expected: u64 },
-    #[error("action deadline expired: current_slot {current_slot} > deadline_slot {deadline_slot}")]
-    DeadlineExpired { current_slot: u64, deadline_slot: u64 },
+    #[error(
+        "action deadline expired: current_slot {current_slot} > deadline_slot {deadline_slot}"
+    )]
+    DeadlineExpired {
+        current_slot: u64,
+        deadline_slot: u64,
+    },
     #[error("slot regression: current_slot {current_slot} < last_slot {last_slot}")]
     SlotRegression { current_slot: u64, last_slot: u64 },
     #[error("unpinned pool index {pool_idx} (registry has {num_pools} pools)")]
@@ -297,7 +304,10 @@ pub enum PolicyError {
     #[error("insufficient balance in asset {asset}: need {need}, have {have}")]
     InsufficientBalance { asset: u8, need: u64, have: u64 },
     #[error("requested slippage {requested_bps} bps exceeds pinned pool cap {pool_max_bps} bps")]
-    SlippageCapExceeded { requested_bps: u16, pool_max_bps: u16 },
+    SlippageCapExceeded {
+        requested_bps: u16,
+        pool_max_bps: u16,
+    },
     #[error("min_amount_out violates exact oracle slippage floor")]
     OracleSlippageFloorBreached,
     #[error("action notional {notional_usd} exceeds per-action cap {cap_usd}")]
@@ -552,14 +562,12 @@ impl PolicyEngine {
                 max_slippage_bps,
                 ..
             } => {
-
-                let pool = policy
-                    .pinned_pools
-                    .get(pool_idx as usize)
-                    .ok_or(PolicyError::UnpinnedPoolIndex {
+                let pool = policy.pinned_pools.get(pool_idx as usize).ok_or(
+                    PolicyError::UnpinnedPoolIndex {
                         pool_idx,
                         num_pools: policy.pinned_pools.len(),
-                    })?;
+                    },
+                )?;
 
                 if pool.in_asset != in_asset
                     || pool.out_asset != out_asset
@@ -570,9 +578,7 @@ impl PolicyEngine {
                     return Err(PolicyError::PoolAssetMismatch { pool_idx });
                 }
 
-                if amount_in == 0
-                    || min_amount_out == 0
-                    || ctx.executed_amount_out < min_amount_out
+                if amount_in == 0 || min_amount_out == 0 || ctx.executed_amount_out < min_amount_out
                 {
                     return Err(PolicyError::InvalidTradeAmounts);
                 }
