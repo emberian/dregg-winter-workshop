@@ -8,17 +8,14 @@ Bounds that are statements about natural numbers, with no real-number model.
 1. **Binomials.** `choose` by Pascal's rule; `choose_mul_descFact`:
    `C(n, k) · k (k-1) ⋯ (k-w+1) = C(n-w, k-w) · n (n-1) ⋯ (n-w+1)`, which lets ratios of binomials
    that are far too large to evaluate be compared through two short products.
-2. **Prange ISD on the dual Ring-LPN instance** of `dark-pcg-custody` (`silent_pcg.rs`:
-   `RING_N = 2^14`, `LPN_C = 4`, `LPN_T = 16`). Cost model `prangeSuccess`: one iteration picks an
-   information set of `k` of the `n = c N` positions and succeeds iff it avoids the `w = c t` error
-   positions, for an error uniform among weight-`w` vectors: probability `C(n-w, k-w) / C(n, k)`.
-   `prange_iterations`: that probability is at most `2^-128`.
-3. **Arora–Ge sample count** for the Compact Matrix-LWE rows: linearisation over an error support of
-   size `D` has `C(n + D, D)` monomials and needs as many samples; the key releases at most
-   `SAMPLE_CAP = 2^16`.
-4. **MAC checks**: a list of `Q` deviating streams is accepted by at most `Q` of the `p61` values of
+2. **Arora–Ge sample count** for the Compact Matrix-LWE (`Standard128` `d_lwe = 2560` and
+   `Everyday80` `d_lwe ∈ {1216, 1472, 1792}`) and `C127^(7)` / `SingleServerProfile` rows:
+   linearisation over an error support of size `D` has `C(n + D, D)` monomials and needs as many
+   samples; the keys enforce `SAMPLE_CAP = 2^16` (Compact-MLWE), `C127_SAMPLE_CAP = 2^25` (`C127^(7)` LoRA),
+   and `2^24` (`PT6_JOINT_KEY_ROW_CAP` / `SingleServerProfile`).
+3. **MAC checks**: a list of `Q` deviating streams is accepted by at most `Q` of the `p61` values of
    the unknown key part (`mac_many_streams`), from `mac_stream_forgery_le_one`.
-5. **One-hot sketch**: `510 / p61 ≤ 2^-51` (`one_hot_sketch_bits`), from
+4. **One-hot sketch**: `510 / p61 ≤ 2^-51` (`one_hot_sketch_bits`), from
    `one_hot_sketch_soundness_fp61`.
 -/
 
@@ -86,92 +83,7 @@ theorem choose_mul_descFact : ∀ (w n k : Nat), w ≤ k → k ≤ n →
   | w + 1, 0, k + 1, _, hk => by omega
   | w + 1, n, 0, hw, _ => by omega
 
-/-! ## 2. Prange ISD on the dual Ring-LPN instance -/
-
-/-- `dark-pcg-custody::silent_pcg`: `RING_N`, `LPN_C`, `LPN_T`. -/
-structure LpnParams where
-  ringN : Nat
-  c : Nat
-  t : Nat
-  deriving Repr, DecidableEq
-
-/-- Code length `n = c N`. -/
-def LpnParams.len (L : LpnParams) : Nat := L.c * L.ringN
-/-- Information-set size `k = N` (the dual instance `H e = x`, `H ∈ F^{N × cN}`). -/
-def LpnParams.dim (L : LpnParams) : Nat := L.ringN
-/-- Error weight `w = c t`. -/
-def LpnParams.weight (L : LpnParams) : Nat := L.c * L.t
-
-/-- **Prange cost model.** One iteration succeeds with probability `C(n-w, k-w) / C(n, k)`: this
-    states that the fraction is at most `2^-bits`. -/
-def PrangeSuccessLe (L : LpnParams) (bits : Nat) : Prop :=
-  choose (L.len - L.weight) (L.dim - L.weight) * 2 ^ bits ≤ choose L.len L.dim
-
-/-- The product comparison that decides `PrangeSuccessLe`. -/
-def prangeCheck (L : LpnParams) (bits : Nat) : Bool :=
-  decide (L.weight ≤ L.dim) && decide (L.dim ≤ L.len) &&
-    decide (2 ^ bits * descFact L.dim L.weight ≤ descFact L.len L.weight)
-
-theorem descFact_pos : ∀ (w n : Nat), w ≤ n → 0 < descFact n w
-  | 0, _, _ => Nat.one_pos
-  | w + 1, n + 1, h => Nat.mul_pos (Nat.succ_pos n) (descFact_pos w n (by omega))
-  | w + 1, 0, h => by omega
-
-theorem prangeCheck_sound {L : LpnParams} {bits : Nat} (h : prangeCheck L bits = true) :
-    PrangeSuccessLe L bits := by
-  simp only [prangeCheck, Bool.and_eq_true, decide_eq_true_eq] at h
-  obtain ⟨⟨hw, hk⟩, hc⟩ := h
-  have hid := choose_mul_descFact L.weight L.len L.dim hw hk
-  unfold PrangeSuccessLe
-  apply Nat.le_of_mul_le_mul_right _ (descFact_pos L.weight L.dim hw)
-  calc choose (L.len - L.weight) (L.dim - L.weight) * 2 ^ bits * descFact L.dim L.weight
-      = choose (L.len - L.weight) (L.dim - L.weight) * (2 ^ bits * descFact L.dim L.weight) := by ac_rfl
-    _ ≤ choose (L.len - L.weight) (L.dim - L.weight) * descFact L.len L.weight := Nat.mul_le_mul_left _ hc
-    _ = choose L.len L.dim * descFact L.dim L.weight := hid.symm
-
-/-- The converse, for teeth: if the product comparison fails, so does the bound. -/
-theorem prangeCheck_complete {L : LpnParams} {bits : Nat} (hw : L.weight ≤ L.dim) (hk : L.dim ≤ L.len)
-    (h : PrangeSuccessLe L bits) : 2 ^ bits * descFact L.dim L.weight ≤ descFact L.len L.weight := by
-  have hid := choose_mul_descFact L.weight L.len L.dim hw hk
-  unfold PrangeSuccessLe at h
-  have hpos : 0 < choose (L.len - L.weight) (L.dim - L.weight) := choose_pos _ _ (by omega)
-  apply Nat.le_of_mul_le_mul_left _ hpos
-  calc choose (L.len - L.weight) (L.dim - L.weight) * (2 ^ bits * descFact L.dim L.weight)
-      = choose (L.len - L.weight) (L.dim - L.weight) * 2 ^ bits * descFact L.dim L.weight := by ac_rfl
-    _ ≤ choose L.len L.dim * descFact L.dim L.weight := Nat.mul_le_mul_right _ h
-    _ = choose (L.len - L.weight) (L.dim - L.weight) * descFact L.len L.weight := hid
-
-/-- The shipped parameters: `N = 2^14`, `c = 4`, `t = 16`. -/
-def pcgLpn : LpnParams := ⟨2 ^ 14, 4, 16⟩
-
-/-- **Prange on the shipped dual Ring-LPN instance** (`n = 65536`, `k = 16384`, `w = 64`): one
-    iteration succeeds with probability at most `2^-128`. -/
-theorem prange_iterations : PrangeSuccessLe pcgLpn 128 := prangeCheck_sound (by decide +kernel)
-
-/-- Tooth: `2^-129` is false; the level is `128` to the bit. -/
-theorem rejects_prange_not_129 : ¬ PrangeSuccessLe pcgLpn 129 := by
-  intro h
-  have := prangeCheck_complete (by decide) (by decide) h
-  exact absurd this (by decide +kernel)
-
-/-- Tooth: with `t = 15` nonzeros per polynomial the same bound fails. -/
-theorem rejects_prange_t15 : ¬ PrangeSuccessLe ⟨2 ^ 14, 4, 15⟩ 128 := by
-  intro h
-  have := prangeCheck_complete (by decide) (by decide) h
-  exact absurd this (by decide +kernel)
-
-/-- With every one of the `N` cyclic shifts of the target credited as a separate target (a factor
-    `N = 2^14` on the success probability, the most a decoding-one-out-of-many argument on a
-    quasi-cyclic code can claim), the per-iteration success is still at most `2^-114`. -/
-theorem prange_iterations_with_shift_credit :
-    choose (pcgLpn.len - pcgLpn.weight) (pcgLpn.dim - pcgLpn.weight) * pcgLpn.ringN * 2 ^ 114
-      ≤ choose pcgLpn.len pcgLpn.dim := by
-  have h := prange_iterations
-  unfold PrangeSuccessLe at h
-  have e : pcgLpn.ringN * 2 ^ 114 = 2 ^ 128 := by decide
-  rw [Nat.mul_assoc, e]; exact h
-
-/-! ## 3. Arora–Ge sample count -/
+/-! ## 2. Arora–Ge sample count -/
 
 /-- `compact_mlwe::SAMPLE_CAP`: rows ever encrypted under one key. -/
 def sampleCap : Nat := 2 ^ 16
@@ -204,12 +116,31 @@ theorem aroraGe_cap_2560_two_corrupt : sampleCap < aroraGeMonomials 2560 3 :=
 theorem aroraGe_cap_2560_joint : sampleCap < aroraGeMonomials 2560 7 :=
   aroraGe_needs_more_samples (by decide +kernel)
 
-/-- `Q5`, `d_lwe = 2048`, the three views. -/
-theorem aroraGe_cap_2048 :
-    sampleCap < aroraGeMonomials 2048 5 ∧ sampleCap < aroraGeMonomials 2048 3 ∧
-      sampleCap < aroraGeMonomials 2048 7 :=
+/-- **Everyday80 Compact Matrix-LWE** (`d_lwe ∈ {1216, 1472, 1792}`): `SAMPLE_CAP = 2^16` blocks
+    Arora–Ge linearisation across one-corrupt (`D = 5`), two-corrupt (`D = 3`), and joint (`D = 7`). -/
+theorem aroraGe_cap_everyday80 :
+    sampleCap < aroraGeMonomials 1216 3 ∧ sampleCap < aroraGeMonomials 1216 5 ∧ sampleCap < aroraGeMonomials 1216 7 ∧
+    sampleCap < aroraGeMonomials 1472 3 ∧ sampleCap < aroraGeMonomials 1472 5 ∧ sampleCap < aroraGeMonomials 1472 7 ∧
+    sampleCap < aroraGeMonomials 1792 3 ∧ sampleCap < aroraGeMonomials 1792 5 ∧ sampleCap < aroraGeMonomials 1792 7 :=
   ⟨aroraGe_needs_more_samples (by decide +kernel), aroraGe_needs_more_samples (by decide +kernel),
-    aroraGe_needs_more_samples (by decide +kernel)⟩
+   aroraGe_needs_more_samples (by decide +kernel), aroraGe_needs_more_samples (by decide +kernel),
+   aroraGe_needs_more_samples (by decide +kernel), aroraGe_needs_more_samples (by decide +kernel),
+   aroraGe_needs_more_samples (by decide +kernel), aroraGe_needs_more_samples (by decide +kernel),
+   aroraGe_needs_more_samples (by decide +kernel)⟩
+
+/-- `subring_ct_pt::PT6_JOINT_KEY_ROW_CAP` and `SingleServerProfile`: `2^24` rows. -/
+def pt6JointCap : Nat := 2 ^ 24
+
+/-- `c127_ctct_lora::C127_SAMPLE_CAP` (covering `HybridR2` and `Rns30LoraInstance` keygen + ciphertexts): `2^25` rows. -/
+def c127SampleCap : Nat := 2 ^ 25
+
+/-- **`C127^(7)` LoRA (`N ∈ {4608, 9216}`, cap `2^25`) and `SingleServerProfile` (`N ∈ {18432, 36864}`, cap `2^24`)**:
+    the enforced sample caps block degree-3 (`cbd1` support `{-1, 0, 1}`) Arora–Ge linearisation. -/
+theorem aroraGe_cap_c127_and_single_server :
+    c127SampleCap < aroraGeMonomials 4608 3 ∧ c127SampleCap < aroraGeMonomials 9216 3 ∧
+      pt6JointCap < aroraGeMonomials 18432 3 ∧ pt6JointCap < aroraGeMonomials 36864 3 :=
+  ⟨aroraGe_needs_more_samples (by decide +kernel), aroraGe_needs_more_samples (by decide +kernel),
+   aroraGe_needs_more_samples (by decide +kernel), aroraGe_needs_more_samples (by decide +kernel)⟩
 
 set_option exponentiation.threshold 20000 in
 /-- Tooth: the cap is what stops the attack. Given `C(n + D, D)` samples, linear algebra at exponent
@@ -227,9 +158,6 @@ theorem rejects_aroraGe_cap_2_50 : ¬ (2 ^ 50 < aroraGeMonomials 2560 5) := by
   have : 2 ^ 50 * descFact 5 5 < descFact (2560 + 5) 5 := by
     rw [← h2]; exact Nat.mul_lt_mul_of_pos_right h (by decide)
   exact absurd this (by decide +kernel)
-
-/-- `subring_ct_pt::PT6_JOINT_KEY_ROW_CAP` and `c127_ctct_lora::C127_SAMPLE_CAP`: `2^24` rows. -/
-def pt6JointCap : Nat := 2 ^ 24
 
 /-- **Tier-1 `n = 2304` tightened cap (`2^24`)**: blocks Arora–Ge linearisation even against two corrupt
     custodians (`D = 3`, `C(2307, 3) = 2^30.9`) as well as one corrupt custodian (`D = 5`). -/

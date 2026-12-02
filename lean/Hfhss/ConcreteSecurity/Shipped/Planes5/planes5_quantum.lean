@@ -19,170 +19,209 @@ open Hfhss.ConcreteSecurity
 
 
 def planes5.quantum.blocks0 : List Block :=
-  [mkBlock planes5.weights 0 2047 428 [],
-   mkBlock planes5.weights 2 2045 428 [],
-   mkBlock planes5.weights 4 2043 428 [],
-   mkBlock planes5.weights 6 2041 428 [],
-   mkBlock planes5.weights 8 2039 428 [],
-   mkBlock planes5.weights 10 2037 428 [],
-   mkBlock planes5.weights 12 2035 428 [],
-   mkBlock planes5.weights 14 2033 428 [],
-   mkBlock planes5.weights 16 2031 428 []]
+  [mkBlock planes5.weights 0 2559 574 [],
+   mkBlock planes5.weights 2 2557 574 [],
+   mkBlock planes5.weights 4 2555 574 [],
+   mkBlock planes5.weights 6 2553 574 [],
+   mkBlock planes5.weights 8 2551 574 [],
+   mkBlock planes5.weights 10 2549 574 [],
+   mkBlock planes5.weights 12 2547 574 []]
 
 def planes5.quantum.blocks1 : List Block :=
-  [mkBlock planes5.weights 18 2029 428 [],
-   mkBlock planes5.weights 20 2027 428 [],
-   mkBlock planes5.weights 22 2025 428 [],
-   mkBlock planes5.weights 24 2023 428 [],
-   mkBlock planes5.weights 26 2021 428 [],
-   mkBlock planes5.weights 28 2019 428 [],
-   mkBlock planes5.weights 30 2017 428 [],
-   mkBlock planes5.weights 32 2015 428 [],
-   mkBlock planes5.weights 34 2013 428 []]
+  [mkBlock planes5.weights 14 2545 574 [],
+   mkBlock planes5.weights 16 2543 574 [],
+   mkBlock planes5.weights 18 2541 574 [],
+   mkBlock planes5.weights 20 2539 574 [],
+   mkBlock planes5.weights 22 2537 574 [],
+   mkBlock planes5.weights 24 2535 574 [],
+   mkBlock planes5.weights 26 2533 574 []]
 
 def planes5.quantum.blocks2 : List Block :=
-  [mkBlock planes5.weights 36 2011 428 [],
-   mkBlock planes5.weights 38 2009 428 [],
-   mkBlock planes5.weights 40 2007 428 [],
-   mkBlock planes5.weights 42 2005 428 [],
-   mkBlock planes5.weights 44 2003 428 [],
-   mkBlock planes5.weights 46 2001 428 [],
-   mkBlock planes5.weights 48 1999 428 [],
-   mkBlock planes5.weights 50 1997 428 [],
-   mkBlock planes5.weights 52 1995 428 []]
+  [mkBlock planes5.weights 28 2531 574 [],
+   mkBlock planes5.weights 30 2529 574 [],
+   mkBlock planes5.weights 32 2527 574 [],
+   mkBlock planes5.weights 34 2525 574 [],
+   mkBlock planes5.weights 36 2523 574 [],
+   mkBlock planes5.weights 38 2521 574 [],
+   mkBlock planes5.weights 40 2519 574 []]
 
 def planes5.quantum.blocks3 : List Block :=
-  [mkBlock planes5.weights 54 1993 428 [],
-   mkBlock planes5.weights 56 1991 428 [82],
-   mkBlock planes5.weights 58 1989 428 [85],
-   mkBlock planes5.weights 60 1987 428 [88],
-   mkBlock planes5.weights 62 1985 428 [90],
-   mkBlock planes5.weights 64 1983 428 [93],
-   mkBlock planes5.weights 66 1981 428 [96],
-   mkBlock planes5.weights 68 1979 428 [98],
-   mkBlock planes5.weights 70 1977 428 [101]]
+  [mkBlock planes5.weights 42 2517 574 [],
+   mkBlock planes5.weights 44 2515 574 [],
+   mkBlock planes5.weights 46 2513 574 [],
+   mkBlock planes5.weights 48 2511 574 [],
+   mkBlock planes5.weights 50 2509 574 [],
+   mkBlock planes5.weights 52 2507 574 [],
+   mkBlock planes5.weights 54 2505 574 []]
 
 def planes5.quantum.blocks4 : List Block :=
-  [mkBlock planes5.weights 72 1975 428 [104],
-   mkBlock planes5.weights 74 1973 428 [106],
-   mkBlock planes5.weights 76 1971 428 [109],
-   mkBlock planes5.weights 78 1969 428 [112],
-   mkBlock planes5.weights 80 1967 428 [115],
-   mkBlock planes5.weights 82 1965 428 [117, 119],
-   mkBlock planes5.weights 84 1963 428 [120, 122],
-   mkBlock planes5.weights 86 1961 428 [123, 127]]
+  [mkBlock planes5.weights 56 2503 574 [],
+   mkBlock planes5.weights 58 2501 574 [],
+   mkBlock planes5.weights 60 2499 574 [],
+   mkBlock planes5.weights 62 2497 574 [],
+   mkBlock planes5.weights 64 2495 574 [],
+   mkBlock planes5.weights 66 2493 574 [],
+   mkBlock planes5.weights 68 2491 574 []]
 
 def planes5.quantum.blocks5 : List Block :=
-  [mkBlock planes5.weights 88 1959 428 [125, 129],
-   mkBlock planes5.weights 90 1957 428 [128, 132],
-   mkBlock planes5.weights 92 1955 428 [131, 136],
-   mkBlock planes5.weights 94 1953 428 [133, 139],
-   mkBlock planes5.weights 96 1951 428 [136, 142],
-   mkBlock planes5.weights 98 1949 428 [139, 145, 146],
-   mkBlock planes5.weights 100 1947 428 [141, 148, 149],
-   mkBlock planes5.weights 102 1945 428 [144, 151, 152]]
+  [mkBlock planes5.weights 70 2489 574 [],
+   mkBlock planes5.weights 72 2487 574 [],
+   mkBlock planes5.weights 74 2485 574 [],
+   mkBlock planes5.weights 76 2483 574 [],
+   mkBlock planes5.weights 78 2481 574 [],
+   mkBlock planes5.weights 80 2479 574 [],
+   mkBlock planes5.weights 82 2477 574 []]
 
 def planes5.quantum.blocks6 : List Block :=
-  [mkBlock planes5.weights 104 1943 428 [147, 154, 155],
-   mkBlock planes5.weights 106 1941 428 [149, 157],
-   mkBlock planes5.weights 108 1939 428 [152, 160],
-   mkBlock planes5.weights 110 1937 428 [155, 163],
-   mkBlock planes5.weights 112 1935 428 [158, 165],
-   mkBlock planes5.weights 114 1933 428 [160, 168],
-   mkBlock planes5.weights 116 1931 428 [163, 170],
-   mkBlock planes5.weights 118 1929 428 [166, 170, 176]]
+  [mkBlock planes5.weights 84 2475 574 [124],
+   mkBlock planes5.weights 86 2473 574 [127],
+   mkBlock planes5.weights 88 2471 574 [130],
+   mkBlock planes5.weights 90 2469 574 [132],
+   mkBlock planes5.weights 92 2467 574 [135],
+   mkBlock planes5.weights 94 2465 574 [138],
+   mkBlock planes5.weights 96 2463 574 [140]]
 
 def planes5.quantum.blocks7 : List Block :=
-  [mkBlock planes5.weights 120 1927 428 [168, 177],
-   mkBlock planes5.weights 122 1925 428 [171, 180],
-   mkBlock planes5.weights 124 1923 428 [174, 183],
-   mkBlock planes5.weights 126 1921 428 [176, 186],
-   mkBlock planes5.weights 128 1913 428 [178, 189, 190],
-   mkBlock planes5.weights 136 1905 428 [189, 200],
-   mkBlock planes5.weights 144 1897 428 [200, 205],
-   mkBlock planes5.weights 152 1889 428 [210]]
+  [mkBlock planes5.weights 98 2461 574 [143],
+   mkBlock planes5.weights 100 2459 574 [146],
+   mkBlock planes5.weights 102 2457 574 [149],
+   mkBlock planes5.weights 104 2455 574 [151],
+   mkBlock planes5.weights 106 2453 574 [154],
+   mkBlock planes5.weights 108 2451 574 [157],
+   mkBlock planes5.weights 110 2449 574 [159]]
 
 def planes5.quantum.blocks8 : List Block :=
-  [mkBlock planes5.weights 160 1881 428 [221],
-   mkBlock planes5.weights 168 1880 428 [233]]
+  [mkBlock planes5.weights 112 2447 574 [162],
+   mkBlock planes5.weights 114 2445 574 [165],
+   mkBlock planes5.weights 116 2443 574 [167],
+   mkBlock planes5.weights 118 2441 574 [170],
+   mkBlock planes5.weights 120 2439 574 [173],
+   mkBlock planes5.weights 122 2437 574 [175],
+   mkBlock planes5.weights 124 2435 574 [178]]
 
-def planes5.quantum.blocks9.b : Block :=
-  mkBlock planes5.weights 169 0 50 [33, 34, 41, 43, 50, 52, 59, 61, 68, 70, 77, 79, 86, 88, 95, 97, 104, 106, 113, 115, 122, 124, 131, 133, 140, 142, 149, 151, 158, 160, 167, 169, 176, 178, 185, 187, 194, 196, 203, 205, 212, 214, 221, 223, 230, 232, 239, 241, 248]
+def planes5.quantum.blocks9 : List Block :=
+  [mkBlock planes5.weights 126 2433 574 [181],
+   mkBlock planes5.weights 128 2425 574 [182, 188],
+   mkBlock planes5.weights 136 2417 574 [193, 201],
+   mkBlock planes5.weights 144 2409 574 [204, 213],
+   mkBlock planes5.weights 152 2401 574 [214, 226],
+   mkBlock planes5.weights 160 2393 574 [225, 231, 239]]
 
-def planes5.quantum.blocks9 : List Block := [planes5.quantum.blocks9.b]
+def planes5.quantum.blocks10 : List Block :=
+  [mkBlock planes5.weights 168 2385 574 [236, 250],
+   mkBlock planes5.weights 176 2377 574 [246, 263],
+   mkBlock planes5.weights 184 2369 574 [257, 275],
+   mkBlock planes5.weights 192 2361 574 [268],
+   mkBlock planes5.weights 200 2353 574 [278],
+   mkBlock planes5.weights 208 2345 574 [290],
+   mkBlock planes5.weights 216 2337 574 [300]]
+
+def planes5.quantum.blocks11.b : Block :=
+  mkBlock planes5.weights 224 0 50 [33, 35, 41, 45, 52, 55, 61, 65, 72, 75, 81, 85, 92, 95, 101, 105, 112, 115, 121, 125, 132, 135, 141, 145, 152, 155, 161, 165, 172, 175, 181, 185, 192, 195, 201, 205, 212, 215, 221, 225, 232, 235, 241, 245, 252, 255, 261, 265, 272, 275, 281, 285, 292, 295, 301, 305, 312, 315, 321, 328, 330]
+
+def planes5.quantum.blocks11 : List Block := [planes5.quantum.blocks11.b]
 
 def planes5.quantum.blocks : List Block :=
-  planes5.quantum.blocks0 ++ (planes5.quantum.blocks1 ++ (planes5.quantum.blocks2 ++ (planes5.quantum.blocks3 ++ (planes5.quantum.blocks4 ++ (planes5.quantum.blocks5 ++ (planes5.quantum.blocks6 ++ (planes5.quantum.blocks7 ++ (planes5.quantum.blocks8 ++ (planes5.quantum.blocks9)))))))))
+  planes5.quantum.blocks0 ++ (planes5.quantum.blocks1 ++ (planes5.quantum.blocks2 ++ (planes5.quantum.blocks3 ++ (planes5.quantum.blocks4 ++ (planes5.quantum.blocks5 ++ (planes5.quantum.blocks6 ++ (planes5.quantum.blocks7 ++ (planes5.quantum.blocks8 ++ (planes5.quantum.blocks9 ++ (planes5.quantum.blocks10 ++ (planes5.quantum.blocks11)))))))))))
 
 theorem planes5.quantum.hyb0 :
-    hybridChunkOK planes5.params spikeQuantum 0 1233 10 planes5.weights 466 1880 428 planes5.quantum.blocks0 = true := by decide +kernel
+    hybridChunkOK planes5.params spikeQuantum 0 824 5 planes5.weights 622 2337 574 planes5.quantum.blocks0 = true :=
+  hybridChunkOK_of_from (s := 574) (by decide +kernel)
 
 theorem planes5.quantum.hyb1 :
-    hybridChunkOK planes5.params spikeQuantum 0 1233 10 planes5.weights 466 1880 428 planes5.quantum.blocks1 = true := by decide +kernel
+    hybridChunkOK planes5.params spikeQuantum 0 824 5 planes5.weights 622 2337 574 planes5.quantum.blocks1 = true :=
+  hybridChunkOK_of_from (s := 574) (by decide +kernel)
 
 theorem planes5.quantum.hyb2 :
-    hybridChunkOK planes5.params spikeQuantum 0 1233 10 planes5.weights 466 1880 428 planes5.quantum.blocks2 = true := by decide +kernel
+    hybridChunkOK planes5.params spikeQuantum 0 824 5 planes5.weights 622 2337 574 planes5.quantum.blocks2 = true :=
+  hybridChunkOK_of_from (s := 574) (by decide +kernel)
 
 theorem planes5.quantum.hyb3 :
-    hybridChunkOK planes5.params spikeQuantum 0 1233 10 planes5.weights 466 1880 428 planes5.quantum.blocks3 = true := by decide +kernel
+    hybridChunkOK planes5.params spikeQuantum 0 824 5 planes5.weights 622 2337 574 planes5.quantum.blocks3 = true :=
+  hybridChunkOK_of_from (s := 574) (by decide +kernel)
 
 theorem planes5.quantum.hyb4 :
-    hybridChunkOK planes5.params spikeQuantum 0 1233 10 planes5.weights 466 1880 428 planes5.quantum.blocks4 = true := by decide +kernel
+    hybridChunkOK planes5.params spikeQuantum 0 824 5 planes5.weights 622 2337 574 planes5.quantum.blocks4 = true :=
+  hybridChunkOK_of_from (s := 574) (by decide +kernel)
 
 theorem planes5.quantum.hyb5 :
-    hybridChunkOK planes5.params spikeQuantum 0 1233 10 planes5.weights 466 1880 428 planes5.quantum.blocks5 = true := by decide +kernel
+    hybridChunkOK planes5.params spikeQuantum 0 824 5 planes5.weights 622 2337 574 planes5.quantum.blocks5 = true :=
+  hybridChunkOK_of_from (s := 574) (by decide +kernel)
 
 theorem planes5.quantum.hyb6 :
-    hybridChunkOK planes5.params spikeQuantum 0 1233 10 planes5.weights 466 1880 428 planes5.quantum.blocks6 = true := by decide +kernel
+    hybridChunkOK planes5.params spikeQuantum 0 824 5 planes5.weights 622 2337 574 planes5.quantum.blocks6 = true :=
+  hybridChunkOK_of_from (s := 574) (by decide +kernel)
 
 theorem planes5.quantum.hyb7 :
-    hybridChunkOK planes5.params spikeQuantum 0 1233 10 planes5.weights 466 1880 428 planes5.quantum.blocks7 = true := by decide +kernel
+    hybridChunkOK planes5.params spikeQuantum 0 824 5 planes5.weights 622 2337 574 planes5.quantum.blocks7 = true :=
+  hybridChunkOK_of_from (s := 574) (by decide +kernel)
 
 theorem planes5.quantum.hyb8 :
-    hybridChunkOK planes5.params spikeQuantum 0 1233 10 planes5.weights 466 1880 428 planes5.quantum.blocks8 = true := by decide +kernel
-
-theorem planes5.quantum.hyb9.s0 :
-    blockSliceOK planes5.params spikeQuantum 0 1233 10 planes5.weights planes5.quantum.blocks9.b 50 104 = true := by decide +kernel
-
-theorem planes5.quantum.hyb9.s1 :
-    blockSliceOK planes5.params spikeQuantum 0 1233 10 planes5.weights planes5.quantum.blocks9.b 154 104 = true := by decide +kernel
-
-theorem planes5.quantum.hyb9.s2 :
-    blockSliceOK planes5.params spikeQuantum 0 1233 10 planes5.weights planes5.quantum.blocks9.b 258 104 = true := by decide +kernel
-
-theorem planes5.quantum.hyb9.s3 :
-    blockSliceOK planes5.params spikeQuantum 0 1233 10 planes5.weights planes5.quantum.blocks9.b 362 104 = true := by decide +kernel
+    hybridChunkOK planes5.params spikeQuantum 0 824 5 planes5.weights 622 2337 574 planes5.quantum.blocks8 = true :=
+  hybridChunkOK_of_from (s := 574) (by decide +kernel)
 
 theorem planes5.quantum.hyb9 :
-    hybridChunkOK planes5.params spikeQuantum 0 1233 10 planes5.weights 466 1880 428 planes5.quantum.blocks9 = true :=
+    hybridChunkOK planes5.params spikeQuantum 0 824 5 planes5.weights 622 2337 574 planes5.quantum.blocks9 = true :=
+  hybridChunkOK_of_from (s := 574) (by decide +kernel)
+
+theorem planes5.quantum.hyb10 :
+    hybridChunkOK planes5.params spikeQuantum 0 824 5 planes5.weights 622 2337 574 planes5.quantum.blocks10 = true :=
+  hybridChunkOK_of_from (s := 574) (by decide +kernel)
+
+theorem planes5.quantum.hyb11.s0 :
+    blockSliceOK planes5.params spikeQuantum 0 824 5 planes5.weights planes5.quantum.blocks11.b 50 95 = true := by decide +kernel
+
+theorem planes5.quantum.hyb11.s1 :
+    blockSliceOK planes5.params spikeQuantum 0 824 5 planes5.weights planes5.quantum.blocks11.b 145 95 = true := by decide +kernel
+
+theorem planes5.quantum.hyb11.s2 :
+    blockSliceOK planes5.params spikeQuantum 0 824 5 planes5.weights planes5.quantum.blocks11.b 240 96 = true := by decide +kernel
+
+theorem planes5.quantum.hyb11.s3 :
+    blockSliceOK planes5.params spikeQuantum 0 824 5 planes5.weights planes5.quantum.blocks11.b 336 95 = true := by decide +kernel
+
+theorem planes5.quantum.hyb11.s4 :
+    blockSliceOK planes5.params spikeQuantum 0 824 5 planes5.weights planes5.quantum.blocks11.b 431 95 = true := by decide +kernel
+
+theorem planes5.quantum.hyb11.s5 :
+    blockSliceOK planes5.params spikeQuantum 0 824 5 planes5.weights planes5.quantum.blocks11.b 526 96 = true := by decide +kernel
+
+theorem planes5.quantum.hyb11 :
+    hybridChunkOK planes5.params spikeQuantum 0 824 5 planes5.weights 622 2337 574 planes5.quantum.blocks11 = true :=
   hybridChunkOK_singleton (blockOK_of_slice (by decide)
-    (blockSliceOK_join (s' := 154) (k₂ := 312) (k := 416)
-      planes5.quantum.hyb9.s0 (blockSliceOK_join (s' := 258) (k₂ := 208) (k := 312)
-      planes5.quantum.hyb9.s1 (blockSliceOK_join (s' := 362) (k₂ := 104) (k := 208)
-      planes5.quantum.hyb9.s2 planes5.quantum.hyb9.s3 rfl rfl) rfl rfl) rfl rfl))
+    (blockSliceOK_join (s' := 145) (k₂ := 477) (k := 572)
+      planes5.quantum.hyb11.s0 (blockSliceOK_join (s' := 240) (k₂ := 382) (k := 477)
+      planes5.quantum.hyb11.s1 (blockSliceOK_join (s' := 336) (k₂ := 286) (k := 382)
+      planes5.quantum.hyb11.s2 (blockSliceOK_join (s' := 431) (k₂ := 191) (k := 286)
+      planes5.quantum.hyb11.s3 (blockSliceOK_join (s' := 526) (k₂ := 96) (k := 191)
+      planes5.quantum.hyb11.s4 planes5.quantum.hyb11.s5 rfl rfl) rfl rfl) rfl rfl) rfl rfl) rfl rfl))
 
 theorem planes5.quantum.hybPre :
-    hybridPreOK planes5.params spikeQuantum 1233 10 planes5.weights 466 1880 428 planes5.quantum.blocks = true := by decide +kernel
+    hybridPreOK planes5.params spikeQuantum 824 5 planes5.weights 622 2337 574 planes5.quantum.blocks = true := by decide +kernel
 
-/-- `planes5`, quantum: primal `β ≥ 485` (128.5 bits), dual `≥ 127.9`, hybrid `≥ 123.3` bits. -/
+/-- `planes5`, quantum: primal `β ≥ 652` (172.8 bits), dual `≥ 172.2`, hybrid `≥ 164.8` bits. -/
 theorem planes5.quantum :
-    RowBound planes5.params spikeQuantum planes5.weights 485 (1279, 10) (1233, 10) :=
-  rowBound_of_parts (βd := 483) (βh := 466) (nr0 := 1880) (β0 := 428)
-    (blocks := planes5.quantum.blocks) (by decide) (by decide +kernel) (by decide) (by decide)
-    (by decide +kernel) (by exact planes5.quantum.hybPre)
-    (by exact (hybridChunkOK_append (a := planes5.quantum.blocks0) (b := planes5.quantum.blocks1 ++ (planes5.quantum.blocks2 ++ (planes5.quantum.blocks3 ++ (planes5.quantum.blocks4 ++ (planes5.quantum.blocks5 ++ (planes5.quantum.blocks6 ++ (planes5.quantum.blocks7 ++ (planes5.quantum.blocks8 ++ (planes5.quantum.blocks9)))))))))
-      planes5.quantum.hyb0 (hybridChunkOK_append (a := planes5.quantum.blocks1) (b := planes5.quantum.blocks2 ++ (planes5.quantum.blocks3 ++ (planes5.quantum.blocks4 ++ (planes5.quantum.blocks5 ++ (planes5.quantum.blocks6 ++ (planes5.quantum.blocks7 ++ (planes5.quantum.blocks8 ++ (planes5.quantum.blocks9))))))))
-      planes5.quantum.hyb1 (hybridChunkOK_append (a := planes5.quantum.blocks2) (b := planes5.quantum.blocks3 ++ (planes5.quantum.blocks4 ++ (planes5.quantum.blocks5 ++ (planes5.quantum.blocks6 ++ (planes5.quantum.blocks7 ++ (planes5.quantum.blocks8 ++ (planes5.quantum.blocks9)))))))
-      planes5.quantum.hyb2 (hybridChunkOK_append (a := planes5.quantum.blocks3) (b := planes5.quantum.blocks4 ++ (planes5.quantum.blocks5 ++ (planes5.quantum.blocks6 ++ (planes5.quantum.blocks7 ++ (planes5.quantum.blocks8 ++ (planes5.quantum.blocks9))))))
-      planes5.quantum.hyb3 (hybridChunkOK_append (a := planes5.quantum.blocks4) (b := planes5.quantum.blocks5 ++ (planes5.quantum.blocks6 ++ (planes5.quantum.blocks7 ++ (planes5.quantum.blocks8 ++ (planes5.quantum.blocks9)))))
-      planes5.quantum.hyb4 (hybridChunkOK_append (a := planes5.quantum.blocks5) (b := planes5.quantum.blocks6 ++ (planes5.quantum.blocks7 ++ (planes5.quantum.blocks8 ++ (planes5.quantum.blocks9))))
-      planes5.quantum.hyb5 (hybridChunkOK_append (a := planes5.quantum.blocks6) (b := planes5.quantum.blocks7 ++ (planes5.quantum.blocks8 ++ (planes5.quantum.blocks9)))
-      planes5.quantum.hyb6 (hybridChunkOK_append (a := planes5.quantum.blocks7) (b := planes5.quantum.blocks8 ++ (planes5.quantum.blocks9))
-      planes5.quantum.hyb7 (hybridChunkOK_append (a := planes5.quantum.blocks8) (b := planes5.quantum.blocks9)
-      planes5.quantum.hyb8 planes5.quantum.hyb9))))))))))
+    RowBound planes5.params spikeQuantum planes5.weights 652 (861, 5) (824, 5) :=
+  @rowBound_of_fast_parts planes5.params spikeQuantum planes5.weights 652 (861, 5) (824, 5) 650 622 2337 574 planes5.quantum.blocks
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) planes5.quantum.hybPre
+    ((hybridChunkOK_append (a := planes5.quantum.blocks0) (b := planes5.quantum.blocks1 ++ (planes5.quantum.blocks2 ++ (planes5.quantum.blocks3 ++ (planes5.quantum.blocks4 ++ (planes5.quantum.blocks5 ++ (planes5.quantum.blocks6 ++ (planes5.quantum.blocks7 ++ (planes5.quantum.blocks8 ++ (planes5.quantum.blocks9 ++ (planes5.quantum.blocks10 ++ (planes5.quantum.blocks11)))))))))))
+      planes5.quantum.hyb0 (hybridChunkOK_append (a := planes5.quantum.blocks1) (b := planes5.quantum.blocks2 ++ (planes5.quantum.blocks3 ++ (planes5.quantum.blocks4 ++ (planes5.quantum.blocks5 ++ (planes5.quantum.blocks6 ++ (planes5.quantum.blocks7 ++ (planes5.quantum.blocks8 ++ (planes5.quantum.blocks9 ++ (planes5.quantum.blocks10 ++ (planes5.quantum.blocks11))))))))))
+      planes5.quantum.hyb1 (hybridChunkOK_append (a := planes5.quantum.blocks2) (b := planes5.quantum.blocks3 ++ (planes5.quantum.blocks4 ++ (planes5.quantum.blocks5 ++ (planes5.quantum.blocks6 ++ (planes5.quantum.blocks7 ++ (planes5.quantum.blocks8 ++ (planes5.quantum.blocks9 ++ (planes5.quantum.blocks10 ++ (planes5.quantum.blocks11)))))))))
+      planes5.quantum.hyb2 (hybridChunkOK_append (a := planes5.quantum.blocks3) (b := planes5.quantum.blocks4 ++ (planes5.quantum.blocks5 ++ (planes5.quantum.blocks6 ++ (planes5.quantum.blocks7 ++ (planes5.quantum.blocks8 ++ (planes5.quantum.blocks9 ++ (planes5.quantum.blocks10 ++ (planes5.quantum.blocks11))))))))
+      planes5.quantum.hyb3 (hybridChunkOK_append (a := planes5.quantum.blocks4) (b := planes5.quantum.blocks5 ++ (planes5.quantum.blocks6 ++ (planes5.quantum.blocks7 ++ (planes5.quantum.blocks8 ++ (planes5.quantum.blocks9 ++ (planes5.quantum.blocks10 ++ (planes5.quantum.blocks11)))))))
+      planes5.quantum.hyb4 (hybridChunkOK_append (a := planes5.quantum.blocks5) (b := planes5.quantum.blocks6 ++ (planes5.quantum.blocks7 ++ (planes5.quantum.blocks8 ++ (planes5.quantum.blocks9 ++ (planes5.quantum.blocks10 ++ (planes5.quantum.blocks11))))))
+      planes5.quantum.hyb5 (hybridChunkOK_append (a := planes5.quantum.blocks6) (b := planes5.quantum.blocks7 ++ (planes5.quantum.blocks8 ++ (planes5.quantum.blocks9 ++ (planes5.quantum.blocks10 ++ (planes5.quantum.blocks11)))))
+      planes5.quantum.hyb6 (hybridChunkOK_append (a := planes5.quantum.blocks7) (b := planes5.quantum.blocks8 ++ (planes5.quantum.blocks9 ++ (planes5.quantum.blocks10 ++ (planes5.quantum.blocks11))))
+      planes5.quantum.hyb7 (hybridChunkOK_append (a := planes5.quantum.blocks8) (b := planes5.quantum.blocks9 ++ (planes5.quantum.blocks10 ++ (planes5.quantum.blocks11)))
+      planes5.quantum.hyb8 (hybridChunkOK_append (a := planes5.quantum.blocks9) (b := planes5.quantum.blocks10 ++ (planes5.quantum.blocks11))
+      planes5.quantum.hyb9 (hybridChunkOK_append (a := planes5.quantum.blocks10) (b := planes5.quantum.blocks11)
+      planes5.quantum.hyb10 planes5.quantum.hyb11))))))))))))
 
-/-- The dual check does not pass at `128.0` bits. -/
+/-- The dual check does not pass at `172.3` bits. -/
 theorem planes5.quantum.dual_check_fails_above :
-    allFrom (dualOK planes5.params spikeQuantum 2048 128 1) 50 (484 - 50) = false := by decide +kernel
+    allFrom (dualOK planes5.params spikeQuantum 2560 1723 10) 50 (651 - 50) = false :=
+  (dualScanFast_eq planes5.params spikeQuantum 2560 1723 10 50 (651 - 50)).symm ▸
+    (by decide +kernel : dualScanFast planes5.params spikeQuantum 2560 1723 10 50 (651 - 50) = false)
 
 end Hfhss.ConcreteSecurity.Shipped

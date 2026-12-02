@@ -141,55 +141,72 @@ def bonsai4Plane.quantum.blocks : List Block :=
   bonsai4Plane.quantum.blocks0 ++ (bonsai4Plane.quantum.blocks1 ++ (bonsai4Plane.quantum.blocks2 ++ (bonsai4Plane.quantum.blocks3 ++ (bonsai4Plane.quantum.blocks4 ++ (bonsai4Plane.quantum.blocks5 ++ (bonsai4Plane.quantum.blocks6 ++ (bonsai4Plane.quantum.blocks7 ++ (bonsai4Plane.quantum.blocks8 ++ (bonsai4Plane.quantum.blocks9 ++ (bonsai4Plane.quantum.blocks10 ++ (bonsai4Plane.quantum.blocks11 ++ (bonsai4Plane.quantum.blocks12 ++ (bonsai4Plane.quantum.blocks13 ++ (bonsai4Plane.quantum.blocks14 ++ (bonsai4Plane.quantum.blocks15 ++ (bonsai4Plane.quantum.blocks16 ++ (bonsai4Plane.quantum.blocks17)))))))))))))))))
 
 theorem bonsai4Plane.quantum.hyb0 :
-    hybridChunkOK bonsai4Plane.params validationQuantum (log2Hi 2304) 911 5 bonsai4Plane.weights 709 2055 641 bonsai4Plane.quantum.blocks0 = true := by decide +kernel
+    hybridChunkOK bonsai4Plane.params validationQuantum (log2Hi 2304) 911 5 bonsai4Plane.weights 709 2055 641 bonsai4Plane.quantum.blocks0 = true :=
+  hybridChunkOK_of_from (s := 641) (by decide +kernel)
 
 theorem bonsai4Plane.quantum.hyb1 :
-    hybridChunkOK bonsai4Plane.params validationQuantum (log2Hi 2304) 911 5 bonsai4Plane.weights 709 2055 641 bonsai4Plane.quantum.blocks1 = true := by decide +kernel
+    hybridChunkOK bonsai4Plane.params validationQuantum (log2Hi 2304) 911 5 bonsai4Plane.weights 709 2055 641 bonsai4Plane.quantum.blocks1 = true :=
+  hybridChunkOK_of_from (s := 641) (by decide +kernel)
 
 theorem bonsai4Plane.quantum.hyb2 :
-    hybridChunkOK bonsai4Plane.params validationQuantum (log2Hi 2304) 911 5 bonsai4Plane.weights 709 2055 641 bonsai4Plane.quantum.blocks2 = true := by decide +kernel
+    hybridChunkOK bonsai4Plane.params validationQuantum (log2Hi 2304) 911 5 bonsai4Plane.weights 709 2055 641 bonsai4Plane.quantum.blocks2 = true :=
+  hybridChunkOK_of_from (s := 641) (by decide +kernel)
 
 theorem bonsai4Plane.quantum.hyb3 :
-    hybridChunkOK bonsai4Plane.params validationQuantum (log2Hi 2304) 911 5 bonsai4Plane.weights 709 2055 641 bonsai4Plane.quantum.blocks3 = true := by decide +kernel
+    hybridChunkOK bonsai4Plane.params validationQuantum (log2Hi 2304) 911 5 bonsai4Plane.weights 709 2055 641 bonsai4Plane.quantum.blocks3 = true :=
+  hybridChunkOK_of_from (s := 641) (by decide +kernel)
 
 theorem bonsai4Plane.quantum.hyb4 :
-    hybridChunkOK bonsai4Plane.params validationQuantum (log2Hi 2304) 911 5 bonsai4Plane.weights 709 2055 641 bonsai4Plane.quantum.blocks4 = true := by decide +kernel
+    hybridChunkOK bonsai4Plane.params validationQuantum (log2Hi 2304) 911 5 bonsai4Plane.weights 709 2055 641 bonsai4Plane.quantum.blocks4 = true :=
+  hybridChunkOK_of_from (s := 641) (by decide +kernel)
 
 theorem bonsai4Plane.quantum.hyb5 :
-    hybridChunkOK bonsai4Plane.params validationQuantum (log2Hi 2304) 911 5 bonsai4Plane.weights 709 2055 641 bonsai4Plane.quantum.blocks5 = true := by decide +kernel
+    hybridChunkOK bonsai4Plane.params validationQuantum (log2Hi 2304) 911 5 bonsai4Plane.weights 709 2055 641 bonsai4Plane.quantum.blocks5 = true :=
+  hybridChunkOK_of_from (s := 641) (by decide +kernel)
 
 theorem bonsai4Plane.quantum.hyb6 :
-    hybridChunkOK bonsai4Plane.params validationQuantum (log2Hi 2304) 911 5 bonsai4Plane.weights 709 2055 641 bonsai4Plane.quantum.blocks6 = true := by decide +kernel
+    hybridChunkOK bonsai4Plane.params validationQuantum (log2Hi 2304) 911 5 bonsai4Plane.weights 709 2055 641 bonsai4Plane.quantum.blocks6 = true :=
+  hybridChunkOK_of_from (s := 641) (by decide +kernel)
 
 theorem bonsai4Plane.quantum.hyb7 :
-    hybridChunkOK bonsai4Plane.params validationQuantum (log2Hi 2304) 911 5 bonsai4Plane.weights 709 2055 641 bonsai4Plane.quantum.blocks7 = true := by decide +kernel
+    hybridChunkOK bonsai4Plane.params validationQuantum (log2Hi 2304) 911 5 bonsai4Plane.weights 709 2055 641 bonsai4Plane.quantum.blocks7 = true :=
+  hybridChunkOK_of_from (s := 641) (by decide +kernel)
 
 theorem bonsai4Plane.quantum.hyb8 :
-    hybridChunkOK bonsai4Plane.params validationQuantum (log2Hi 2304) 911 5 bonsai4Plane.weights 709 2055 641 bonsai4Plane.quantum.blocks8 = true := by decide +kernel
+    hybridChunkOK bonsai4Plane.params validationQuantum (log2Hi 2304) 911 5 bonsai4Plane.weights 709 2055 641 bonsai4Plane.quantum.blocks8 = true :=
+  hybridChunkOK_of_from (s := 641) (by decide +kernel)
 
 theorem bonsai4Plane.quantum.hyb9 :
-    hybridChunkOK bonsai4Plane.params validationQuantum (log2Hi 2304) 911 5 bonsai4Plane.weights 709 2055 641 bonsai4Plane.quantum.blocks9 = true := by decide +kernel
+    hybridChunkOK bonsai4Plane.params validationQuantum (log2Hi 2304) 911 5 bonsai4Plane.weights 709 2055 641 bonsai4Plane.quantum.blocks9 = true :=
+  hybridChunkOK_of_from (s := 641) (by decide +kernel)
 
 theorem bonsai4Plane.quantum.hyb10 :
-    hybridChunkOK bonsai4Plane.params validationQuantum (log2Hi 2304) 911 5 bonsai4Plane.weights 709 2055 641 bonsai4Plane.quantum.blocks10 = true := by decide +kernel
+    hybridChunkOK bonsai4Plane.params validationQuantum (log2Hi 2304) 911 5 bonsai4Plane.weights 709 2055 641 bonsai4Plane.quantum.blocks10 = true :=
+  hybridChunkOK_of_from (s := 641) (by decide +kernel)
 
 theorem bonsai4Plane.quantum.hyb11 :
-    hybridChunkOK bonsai4Plane.params validationQuantum (log2Hi 2304) 911 5 bonsai4Plane.weights 709 2055 641 bonsai4Plane.quantum.blocks11 = true := by decide +kernel
+    hybridChunkOK bonsai4Plane.params validationQuantum (log2Hi 2304) 911 5 bonsai4Plane.weights 709 2055 641 bonsai4Plane.quantum.blocks11 = true :=
+  hybridChunkOK_of_from (s := 641) (by decide +kernel)
 
 theorem bonsai4Plane.quantum.hyb12 :
-    hybridChunkOK bonsai4Plane.params validationQuantum (log2Hi 2304) 911 5 bonsai4Plane.weights 709 2055 641 bonsai4Plane.quantum.blocks12 = true := by decide +kernel
+    hybridChunkOK bonsai4Plane.params validationQuantum (log2Hi 2304) 911 5 bonsai4Plane.weights 709 2055 641 bonsai4Plane.quantum.blocks12 = true :=
+  hybridChunkOK_of_from (s := 641) (by decide +kernel)
 
 theorem bonsai4Plane.quantum.hyb13 :
-    hybridChunkOK bonsai4Plane.params validationQuantum (log2Hi 2304) 911 5 bonsai4Plane.weights 709 2055 641 bonsai4Plane.quantum.blocks13 = true := by decide +kernel
+    hybridChunkOK bonsai4Plane.params validationQuantum (log2Hi 2304) 911 5 bonsai4Plane.weights 709 2055 641 bonsai4Plane.quantum.blocks13 = true :=
+  hybridChunkOK_of_from (s := 641) (by decide +kernel)
 
 theorem bonsai4Plane.quantum.hyb14 :
-    hybridChunkOK bonsai4Plane.params validationQuantum (log2Hi 2304) 911 5 bonsai4Plane.weights 709 2055 641 bonsai4Plane.quantum.blocks14 = true := by decide +kernel
+    hybridChunkOK bonsai4Plane.params validationQuantum (log2Hi 2304) 911 5 bonsai4Plane.weights 709 2055 641 bonsai4Plane.quantum.blocks14 = true :=
+  hybridChunkOK_of_from (s := 641) (by decide +kernel)
 
 theorem bonsai4Plane.quantum.hyb15 :
-    hybridChunkOK bonsai4Plane.params validationQuantum (log2Hi 2304) 911 5 bonsai4Plane.weights 709 2055 641 bonsai4Plane.quantum.blocks15 = true := by decide +kernel
+    hybridChunkOK bonsai4Plane.params validationQuantum (log2Hi 2304) 911 5 bonsai4Plane.weights 709 2055 641 bonsai4Plane.quantum.blocks15 = true :=
+  hybridChunkOK_of_from (s := 641) (by decide +kernel)
 
 theorem bonsai4Plane.quantum.hyb16 :
-    hybridChunkOK bonsai4Plane.params validationQuantum (log2Hi 2304) 911 5 bonsai4Plane.weights 709 2055 641 bonsai4Plane.quantum.blocks16 = true := by decide +kernel
+    hybridChunkOK bonsai4Plane.params validationQuantum (log2Hi 2304) 911 5 bonsai4Plane.weights 709 2055 641 bonsai4Plane.quantum.blocks16 = true :=
+  hybridChunkOK_of_from (s := 641) (by decide +kernel)
 
 theorem bonsai4Plane.quantum.hyb17.s0 :
     blockSliceOK bonsai4Plane.params validationQuantum (log2Hi 2304) 911 5 bonsai4Plane.weights bonsai4Plane.quantum.blocks17.b 50 94 = true := by decide +kernel
@@ -229,10 +246,10 @@ theorem bonsai4Plane.quantum.hybPre :
 /-- `bonsai4Plane`, quantum: primal `β ≥ 749` (192.5 bits), dual `≥ 191.9`, hybrid `≥ 182.2` bits. -/
 theorem bonsai4Plane.quantum :
     RowBoundAut bonsai4Plane.params validationQuantum 2304 bonsai4Plane.weights 749 (1919, 10) (911, 5) :=
-  rowBoundAut_of_parts (βd := 747) (βh := 709) (nr0 := 2055) (β0 := 641)
-    (blocks := bonsai4Plane.quantum.blocks) (by decide) (by decide) (by decide +kernel) (by decide) (by decide)
-    (by decide +kernel) (by exact bonsai4Plane.quantum.hybPre)
-    (by exact (hybridChunkOK_append (a := bonsai4Plane.quantum.blocks0) (b := bonsai4Plane.quantum.blocks1 ++ (bonsai4Plane.quantum.blocks2 ++ (bonsai4Plane.quantum.blocks3 ++ (bonsai4Plane.quantum.blocks4 ++ (bonsai4Plane.quantum.blocks5 ++ (bonsai4Plane.quantum.blocks6 ++ (bonsai4Plane.quantum.blocks7 ++ (bonsai4Plane.quantum.blocks8 ++ (bonsai4Plane.quantum.blocks9 ++ (bonsai4Plane.quantum.blocks10 ++ (bonsai4Plane.quantum.blocks11 ++ (bonsai4Plane.quantum.blocks12 ++ (bonsai4Plane.quantum.blocks13 ++ (bonsai4Plane.quantum.blocks14 ++ (bonsai4Plane.quantum.blocks15 ++ (bonsai4Plane.quantum.blocks16 ++ (bonsai4Plane.quantum.blocks17)))))))))))))))))
+  @rowBoundAut_of_fast_parts bonsai4Plane.params validationQuantum 2304 bonsai4Plane.weights 749 (1919, 10) (911, 5) 747 709 2055 641 bonsai4Plane.quantum.blocks
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) bonsai4Plane.quantum.hybPre
+    ((hybridChunkOK_append (a := bonsai4Plane.quantum.blocks0) (b := bonsai4Plane.quantum.blocks1 ++ (bonsai4Plane.quantum.blocks2 ++ (bonsai4Plane.quantum.blocks3 ++ (bonsai4Plane.quantum.blocks4 ++ (bonsai4Plane.quantum.blocks5 ++ (bonsai4Plane.quantum.blocks6 ++ (bonsai4Plane.quantum.blocks7 ++ (bonsai4Plane.quantum.blocks8 ++ (bonsai4Plane.quantum.blocks9 ++ (bonsai4Plane.quantum.blocks10 ++ (bonsai4Plane.quantum.blocks11 ++ (bonsai4Plane.quantum.blocks12 ++ (bonsai4Plane.quantum.blocks13 ++ (bonsai4Plane.quantum.blocks14 ++ (bonsai4Plane.quantum.blocks15 ++ (bonsai4Plane.quantum.blocks16 ++ (bonsai4Plane.quantum.blocks17)))))))))))))))))
       bonsai4Plane.quantum.hyb0 (hybridChunkOK_append (a := bonsai4Plane.quantum.blocks1) (b := bonsai4Plane.quantum.blocks2 ++ (bonsai4Plane.quantum.blocks3 ++ (bonsai4Plane.quantum.blocks4 ++ (bonsai4Plane.quantum.blocks5 ++ (bonsai4Plane.quantum.blocks6 ++ (bonsai4Plane.quantum.blocks7 ++ (bonsai4Plane.quantum.blocks8 ++ (bonsai4Plane.quantum.blocks9 ++ (bonsai4Plane.quantum.blocks10 ++ (bonsai4Plane.quantum.blocks11 ++ (bonsai4Plane.quantum.blocks12 ++ (bonsai4Plane.quantum.blocks13 ++ (bonsai4Plane.quantum.blocks14 ++ (bonsai4Plane.quantum.blocks15 ++ (bonsai4Plane.quantum.blocks16 ++ (bonsai4Plane.quantum.blocks17))))))))))))))))
       bonsai4Plane.quantum.hyb1 (hybridChunkOK_append (a := bonsai4Plane.quantum.blocks2) (b := bonsai4Plane.quantum.blocks3 ++ (bonsai4Plane.quantum.blocks4 ++ (bonsai4Plane.quantum.blocks5 ++ (bonsai4Plane.quantum.blocks6 ++ (bonsai4Plane.quantum.blocks7 ++ (bonsai4Plane.quantum.blocks8 ++ (bonsai4Plane.quantum.blocks9 ++ (bonsai4Plane.quantum.blocks10 ++ (bonsai4Plane.quantum.blocks11 ++ (bonsai4Plane.quantum.blocks12 ++ (bonsai4Plane.quantum.blocks13 ++ (bonsai4Plane.quantum.blocks14 ++ (bonsai4Plane.quantum.blocks15 ++ (bonsai4Plane.quantum.blocks16 ++ (bonsai4Plane.quantum.blocks17)))))))))))))))
       bonsai4Plane.quantum.hyb2 (hybridChunkOK_append (a := bonsai4Plane.quantum.blocks3) (b := bonsai4Plane.quantum.blocks4 ++ (bonsai4Plane.quantum.blocks5 ++ (bonsai4Plane.quantum.blocks6 ++ (bonsai4Plane.quantum.blocks7 ++ (bonsai4Plane.quantum.blocks8 ++ (bonsai4Plane.quantum.blocks9 ++ (bonsai4Plane.quantum.blocks10 ++ (bonsai4Plane.quantum.blocks11 ++ (bonsai4Plane.quantum.blocks12 ++ (bonsai4Plane.quantum.blocks13 ++ (bonsai4Plane.quantum.blocks14 ++ (bonsai4Plane.quantum.blocks15 ++ (bonsai4Plane.quantum.blocks16 ++ (bonsai4Plane.quantum.blocks17))))))))))))))

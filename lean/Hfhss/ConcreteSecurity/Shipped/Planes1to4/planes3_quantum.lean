@@ -19,23 +19,23 @@ open Hfhss.ConcreteSecurity
 
 
 def planes3.quantum.blocks0 : List Block :=
-  [mkBlock planes3.weights 0 2033 725 [],
-   mkBlock planes3.weights 16 2017 725 [],
-   mkBlock planes3.weights 32 2001 725 [],
-   mkBlock planes3.weights 48 1985 725 [],
-   mkBlock planes3.weights 64 1969 725 [],
-   mkBlock planes3.weights 80 1953 725 [],
-   mkBlock planes3.weights 96 1937 725 [],
-   mkBlock planes3.weights 112 1921 725 [],
-   mkBlock planes3.weights 128 1905 725 [],
-   mkBlock planes3.weights 144 1889 725 [],
-   mkBlock planes3.weights 160 1873 725 [],
-   mkBlock planes3.weights 176 1857 725 [],
-   mkBlock planes3.weights 192 1841 725 [],
-   mkBlock planes3.weights 208 1825 725 [],
-   mkBlock planes3.weights 224 1809 725 [],
-   mkBlock planes3.weights 240 1793 725 [],
-   mkBlock planes3.weights 256 1789 725 []]
+  [mkBlock planes3.weights 0 2545 725 [],
+   mkBlock planes3.weights 16 2529 725 [],
+   mkBlock planes3.weights 32 2513 725 [],
+   mkBlock planes3.weights 48 2497 725 [],
+   mkBlock planes3.weights 64 2481 725 [],
+   mkBlock planes3.weights 80 2465 725 [],
+   mkBlock planes3.weights 96 2449 725 [],
+   mkBlock planes3.weights 112 2433 725 [],
+   mkBlock planes3.weights 128 2417 725 [],
+   mkBlock planes3.weights 144 2401 725 [],
+   mkBlock planes3.weights 160 2385 725 [],
+   mkBlock planes3.weights 176 2369 725 [],
+   mkBlock planes3.weights 192 2353 725 [],
+   mkBlock planes3.weights 208 2337 725 [],
+   mkBlock planes3.weights 224 2321 725 [],
+   mkBlock planes3.weights 240 2305 725 [],
+   mkBlock planes3.weights 256 2301 725 []]
 
 def planes3.quantum.blocks1.b : Block :=
   mkBlock planes3.weights 260 0 50 [33, 36, 43, 48, 55, 60, 67, 72, 79, 84, 91, 96, 103, 108, 115, 120, 127, 132, 139, 144, 151, 156, 163, 168, 175, 180, 187, 192, 199, 204, 211, 216, 223, 228, 235, 240, 247, 252, 259, 264, 271, 276, 283, 288, 295, 300, 307, 312, 319, 324, 331, 336, 343, 348, 355, 360, 367, 372, 379, 384]
@@ -46,7 +46,8 @@ def planes3.quantum.blocks : List Block :=
   planes3.quantum.blocks0 ++ (planes3.quantum.blocks1)
 
 theorem planes3.quantum.hyb0 :
-    hybridChunkOK planes3.params spikeQuantum 0 192 1 planes3.weights 725 1789 725 planes3.quantum.blocks0 = true := by decide +kernel
+    hybridChunkOK planes3.params spikeQuantum 0 192 1 planes3.weights 725 2301 725 planes3.quantum.blocks0 = true :=
+  hybridChunkOK_of_from (s := 725) (by decide +kernel)
 
 theorem planes3.quantum.hyb1.s0 :
     blockSliceOK planes3.params spikeQuantum 0 192 1 planes3.weights planes3.quantum.blocks1.b 50 96 = true := by decide +kernel
@@ -70,7 +71,7 @@ theorem planes3.quantum.hyb1.s6 :
     blockSliceOK planes3.params spikeQuantum 0 192 1 planes3.weights planes3.quantum.blocks1.b 628 97 = true := by decide +kernel
 
 theorem planes3.quantum.hyb1 :
-    hybridChunkOK planes3.params spikeQuantum 0 192 1 planes3.weights 725 1789 725 planes3.quantum.blocks1 = true :=
+    hybridChunkOK planes3.params spikeQuantum 0 192 1 planes3.weights 725 2301 725 planes3.quantum.blocks1 = true :=
   hybridChunkOK_singleton (blockOK_of_slice (by decide)
     (blockSliceOK_join (s' := 146) (k₂ := 579) (k := 675)
       planes3.quantum.hyb1.s0 (blockSliceOK_join (s' := 242) (k₂ := 483) (k := 579)
@@ -81,15 +82,15 @@ theorem planes3.quantum.hyb1 :
       planes3.quantum.hyb1.s5 planes3.quantum.hyb1.s6 rfl rfl) rfl rfl) rfl rfl) rfl rfl) rfl rfl) rfl rfl))
 
 theorem planes3.quantum.hybPre :
-    hybridPreOK planes3.params spikeQuantum 192 1 planes3.weights 725 1789 725 planes3.quantum.blocks = true := by decide +kernel
+    hybridPreOK planes3.params spikeQuantum 192 1 planes3.weights 725 2301 725 planes3.quantum.blocks = true := by decide +kernel
 
 /-- `planes3`, quantum: primal `β ≥ 725` (192.1 bits), dual `≥ 192.0`, hybrid `≥ 192.0` bits. -/
 theorem planes3.quantum :
     RowBound planes3.params spikeQuantum planes3.weights 725 (192, 1) (192, 1) :=
-  rowBound_of_parts (βd := 725) (βh := 725) (nr0 := 1789) (β0 := 725)
-    (blocks := planes3.quantum.blocks) (by decide) (by decide +kernel) (by decide) (by decide)
-    (by decide +kernel) (by exact planes3.quantum.hybPre)
-    (by exact (hybridChunkOK_append (a := planes3.quantum.blocks0) (b := planes3.quantum.blocks1)
+  @rowBound_of_fast_parts planes3.params spikeQuantum planes3.weights 725 (192, 1) (192, 1) 725 725 2301 725 planes3.quantum.blocks
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) planes3.quantum.hybPre
+    ((hybridChunkOK_append (a := planes3.quantum.blocks0) (b := planes3.quantum.blocks1)
       planes3.quantum.hyb0 planes3.quantum.hyb1))
 
 end Hfhss.ConcreteSecurity.Shipped

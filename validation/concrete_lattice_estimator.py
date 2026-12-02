@@ -242,13 +242,55 @@ def param_sets() -> list[dict]:
         plaintext=dict(t=None, delta=None), threshold_decryption=True,
         note="planes chosen as the four largest primes <= 257 whose product reaches 2^31.8",
     ))
-    # Compact Matrix-LWE (`compact_mlwe.rs`, D_LWE = 2560 deployed, 2304 the previous value) and the
-    # 5-plane Bonsai key (`bonsai_ternary_pouw.rs`, Q5, D_LWE5 = 2048): share P(+-1) = 1/6 each,
-    # noise P(+-1) = 1/8 per party, at most 2^16 samples per key.
+    # SingleServerProfile (`single_server_fhe.rs`, 30-bit NTT RNS chains over C_127^(7)[Y]/(Y^ring_n + 1))
+    # and C127CtCt LoRA (`c127_ctct_lora.rs`, `private_finetune.rs`).
+    def _rns30(ring_n: int, count: int) -> int:
+        step = 254 * ring_n
+        cand = ((1 << 30) - 1) // step * step + 1
+        ps = []
+        while len(ps) < count:
+            if all(cand % i for i in range(3, math.isqrt(cand) + 1, 2)):
+                ps.append(cand)
+            cand -= step
+        return math.prod(ps)
+
+    for label, ring_n, q_val, src, note in (
+        ("single_server_n1024_p11", 1024, _rns30(1024, 11),
+         "crates/dark-pouw/src/single_server_fhe.rs (SingleServerProfile::is_production_secure, ring_n = 1024, 11 primes)",
+         "ring_n = 1024, 11 x 30-bit NTT primes (production cap)"),
+        ("single_server_n1024_p13", 1024, _rns30(1024, 13),
+         "crates/dark-pouw/src/single_server_fhe.rs (standard128_4layer_ffn / standard128_2layer_attn_ffn / standard128_2layer_flooded60)",
+         "ring_n = 1024, 13 x 30-bit NTT primes"),
+        ("single_server_n2048_p21", 2048, _rns30(2048, 21),
+         "crates/dark-pouw/src/single_server_fhe.rs (standard128_4layer_flooded60, ring_n = 2048, 21 primes)",
+         "ring_n = 2048, 21 x 30-bit NTT primes"),
+        ("c127_lora54_n512", 512, 18_014_398_506_876_929 * 18_014_398_492_311_553 * 18_014_398_489_710_593,
+         "crates/dark-pouw/src/c127_ctct_lora.rs (RNS_PRIMES, fhe54_lora_params)",
+         "Standard128 54-bit RNS C127 LoRA"),
+        ("c127_lora30_n512", 512, _rns30(512, 4),
+         "crates/dark-pouw/src/private_finetune.rs (fhe30_lora_params Standard128)",
+         "Standard128 30-bit RNS C127 LoRA"),
+        ("c127_lora30_n256_ev80", 256, _rns30(256, 4),
+         "crates/dark-pouw/src/private_finetune.rs (fhe30_lora_params Everyday80)",
+         "Everyday80 30-bit RNS C127 LoRA (>= 80b opt-in)"),
+    ):
+        sets.append(dict(
+            name=f"darkpouw_{label}",
+            source=src,
+            ring=f"C_127^(7)[Y]/(Y^{ring_n}+1)", ny=ring_n, n=18 * ring_n, q=q_val,
+            secret=dict(kind="uniform_ternary", var=2.0 / 3.0, p_nonzero=2.0 / 3.0, pmf=UNIFORM_TERNARY_PMF),
+            error=dict(kind="cbd1", var=0.5, support=3),
+            plaintext=dict(t=None, delta=None), threshold_decryption=False, sample_cap=1 << 24,
+            note=note,
+        ))
+    # Compact Matrix-LWE (`compact_mlwe.rs`, D_LWE = 2560), 5-plane Bonsai (`bonsai_ternary_pouw.rs`,
+    # Q5, D_LWE5 = 2560), 4-plane Standard128 (`private_finetune.rs`, Q4, D_LWE = 2560), and Everyday80
+    # (`D = 1216, 1472, 1792`): share P(+-1) = 1/6 each, noise P(+-1) = 1/8 per party, <= 2^16 samples/key.
+    q4 = 251 * 241 * 239 * 233
     for label, q, n, src in (
-        ("compact_mlwe_pt6_n2304", Q_PT6, 2304, "crates/dark-pouw/src/compact_mlwe.rs (previous D_LWE = 2304)"),
         ("compact_mlwe_pt6_n2560", Q_PT6, 2560, "crates/dark-pouw/src/compact_mlwe.rs (D_LWE = 2560, keygen_3custodian, sample_noise)"),
-        ("bonsai_q5_n2048", Q5, 2048, "crates/dark-pouw/src/bonsai_ternary_pouw.rs (Q5, D_LWE5 = 2048)"),
+        ("bonsai_q5_n2560", Q5, 2560, "crates/dark-pouw/src/bonsai_ternary_pouw.rs (Q5, D_LWE5 = 2560)"),
+        ("finetune_q4_n2560", q4, 2560, "crates/dark-pouw/src/private_finetune.rs (Standard128, Q4, d_lwe = 2560)"),
     ):
         for honest, view in ((3, "joint"), (2, "one_corrupt"), (1, "two_corrupt")):
             sec_pmf = share_sum_pmf(CMLWE_SHARE_PMF, honest)
@@ -262,6 +304,22 @@ def param_sets() -> list[dict]:
                 plaintext=dict(t=None, delta=1 << 20), threshold_decryption=True,
                 note=VIEW_NOTES[view],
             ))
+    for label, q, n in (
+        ("ev80_q4_n1216", q4, 1216),
+        ("ev80_q5_n1472", Q5, 1472),
+        ("ev80_q6_n1792", Q_PT6, 1792),
+    ):
+        sec_pmf = share_sum_pmf(CMLWE_SHARE_PMF, 2)
+        sets.append(dict(
+            name=f"darkpouw_{label}_one_corrupt",
+            source="crates/dark-pouw/src/private_finetune.rs (Everyday80)",
+            ring="Z (plain LWE, A uniform)", ny=None, n=n, q=q, sample_cap=CMLWE_SAMPLE_CAP,
+            secret=dict(kind="sum_of_2_ternary_p1/3", var=2.0 / 3.0,
+                        p_nonzero=1 - sec_pmf[0], pmf=sec_pmf),
+            error=dict(kind="sum_of_2_quarter_ternary", var=0.5, support=5),
+            plaintext=dict(t=None, delta=1 << 16), threshold_decryption=True,
+            note="Everyday80 one-corrupt threat model (>= 80b opt-in)",
+        ))
     return sets
 
 
@@ -361,7 +419,10 @@ def dual_attack(n: int, logq: float, sigma_s: float, sigma_e: float, coeff: floa
         d_opt = max(n + 1, int(math.sqrt(a / ld)))
         for d in (d_opt, max(n + 1, int(d_opt * 0.9)), int(d_opt * 1.1)):
             log_l = d * ld + a / d
-            x = sigma_e * math.exp(log_l) / math.exp(logq)
+            log_x = math.log(sigma_e) + (log_l - logq)
+            if log_x > 300.0:
+                continue
+            x = math.exp(log_x)
             log2_inv_eps2 = (4 * math.pi ** 2 * x * x) / LN2  # -2 log2 eps
             reps = max(0.0, log2_inv_eps2 - SIEVE_VECTORS * beta)
             cost = coeff * beta + reps
@@ -472,7 +533,10 @@ def ordered_dual_hybrid(n: int, logq: float, sec: dict, sigma_e: float, coeff: f
             d = max(nr + 1, int(math.sqrt(a / ld)))
             if sample_cap is not None:
                 d = min(d, nr + sample_cap)
-            x = sigma_e * math.exp(d * ld + a / d) / math.exp(logq)
+            log_x = math.log(sigma_e) + (d * ld + a / d - logq)
+            if log_x > 300.0:
+                continue
+            x = math.exp(log_x)
             log2_inv_eps2 = (4 * math.pi ** 2 * x * x) / LN2
             if g_best is not None and coeff * beta > g_best["bits"]:
                 break

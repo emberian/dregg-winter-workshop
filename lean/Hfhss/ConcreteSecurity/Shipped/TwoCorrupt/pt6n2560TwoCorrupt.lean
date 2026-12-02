@@ -18,7 +18,7 @@ namespace Hfhss.ConcreteSecurity.Shipped
 open Hfhss.ConcreteSecurity
 
 
-/-! ## `pt6n2560TwoCorrupt`: `compact_mlwe`, two custodians corrupt
+/-! ## `pt6n2560TwoCorrupt`: `compact_mlwe`, `D_LWE = 2560`, two custodians corrupt
 
 `q = 175107974924611`, `n = 2560`, twoCorrupt view (1 honest shares). -/
 

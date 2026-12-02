@@ -126,31 +126,40 @@ def pt6n2560TwoCorrupt.quantum.blocks : List Block :=
   pt6n2560TwoCorrupt.quantum.blocks0 ++ (pt6n2560TwoCorrupt.quantum.blocks1 ++ (pt6n2560TwoCorrupt.quantum.blocks2 ++ (pt6n2560TwoCorrupt.quantum.blocks3 ++ (pt6n2560TwoCorrupt.quantum.blocks4 ++ (pt6n2560TwoCorrupt.quantum.blocks5 ++ (pt6n2560TwoCorrupt.quantum.blocks6 ++ (pt6n2560TwoCorrupt.quantum.blocks7 ++ (pt6n2560TwoCorrupt.quantum.blocks8 ++ (pt6n2560TwoCorrupt.quantum.blocks9)))))))))
 
 theorem pt6n2560TwoCorrupt.quantum.hyb0 :
-    hybridChunkOK pt6n2560TwoCorrupt.params spikeQuantum 0 249 2 pt6n2560TwoCorrupt.weights 470 2303 433 pt6n2560TwoCorrupt.quantum.blocks0 = true := by decide +kernel
+    hybridChunkOK pt6n2560TwoCorrupt.params spikeQuantum 0 249 2 pt6n2560TwoCorrupt.weights 470 2303 433 pt6n2560TwoCorrupt.quantum.blocks0 = true :=
+  hybridChunkOK_of_from (s := 433) (by decide +kernel)
 
 theorem pt6n2560TwoCorrupt.quantum.hyb1 :
-    hybridChunkOK pt6n2560TwoCorrupt.params spikeQuantum 0 249 2 pt6n2560TwoCorrupt.weights 470 2303 433 pt6n2560TwoCorrupt.quantum.blocks1 = true := by decide +kernel
+    hybridChunkOK pt6n2560TwoCorrupt.params spikeQuantum 0 249 2 pt6n2560TwoCorrupt.weights 470 2303 433 pt6n2560TwoCorrupt.quantum.blocks1 = true :=
+  hybridChunkOK_of_from (s := 433) (by decide +kernel)
 
 theorem pt6n2560TwoCorrupt.quantum.hyb2 :
-    hybridChunkOK pt6n2560TwoCorrupt.params spikeQuantum 0 249 2 pt6n2560TwoCorrupt.weights 470 2303 433 pt6n2560TwoCorrupt.quantum.blocks2 = true := by decide +kernel
+    hybridChunkOK pt6n2560TwoCorrupt.params spikeQuantum 0 249 2 pt6n2560TwoCorrupt.weights 470 2303 433 pt6n2560TwoCorrupt.quantum.blocks2 = true :=
+  hybridChunkOK_of_from (s := 433) (by decide +kernel)
 
 theorem pt6n2560TwoCorrupt.quantum.hyb3 :
-    hybridChunkOK pt6n2560TwoCorrupt.params spikeQuantum 0 249 2 pt6n2560TwoCorrupt.weights 470 2303 433 pt6n2560TwoCorrupt.quantum.blocks3 = true := by decide +kernel
+    hybridChunkOK pt6n2560TwoCorrupt.params spikeQuantum 0 249 2 pt6n2560TwoCorrupt.weights 470 2303 433 pt6n2560TwoCorrupt.quantum.blocks3 = true :=
+  hybridChunkOK_of_from (s := 433) (by decide +kernel)
 
 theorem pt6n2560TwoCorrupt.quantum.hyb4 :
-    hybridChunkOK pt6n2560TwoCorrupt.params spikeQuantum 0 249 2 pt6n2560TwoCorrupt.weights 470 2303 433 pt6n2560TwoCorrupt.quantum.blocks4 = true := by decide +kernel
+    hybridChunkOK pt6n2560TwoCorrupt.params spikeQuantum 0 249 2 pt6n2560TwoCorrupt.weights 470 2303 433 pt6n2560TwoCorrupt.quantum.blocks4 = true :=
+  hybridChunkOK_of_from (s := 433) (by decide +kernel)
 
 theorem pt6n2560TwoCorrupt.quantum.hyb5 :
-    hybridChunkOK pt6n2560TwoCorrupt.params spikeQuantum 0 249 2 pt6n2560TwoCorrupt.weights 470 2303 433 pt6n2560TwoCorrupt.quantum.blocks5 = true := by decide +kernel
+    hybridChunkOK pt6n2560TwoCorrupt.params spikeQuantum 0 249 2 pt6n2560TwoCorrupt.weights 470 2303 433 pt6n2560TwoCorrupt.quantum.blocks5 = true :=
+  hybridChunkOK_of_from (s := 433) (by decide +kernel)
 
 theorem pt6n2560TwoCorrupt.quantum.hyb6 :
-    hybridChunkOK pt6n2560TwoCorrupt.params spikeQuantum 0 249 2 pt6n2560TwoCorrupt.weights 470 2303 433 pt6n2560TwoCorrupt.quantum.blocks6 = true := by decide +kernel
+    hybridChunkOK pt6n2560TwoCorrupt.params spikeQuantum 0 249 2 pt6n2560TwoCorrupt.weights 470 2303 433 pt6n2560TwoCorrupt.quantum.blocks6 = true :=
+  hybridChunkOK_of_from (s := 433) (by decide +kernel)
 
 theorem pt6n2560TwoCorrupt.quantum.hyb7 :
-    hybridChunkOK pt6n2560TwoCorrupt.params spikeQuantum 0 249 2 pt6n2560TwoCorrupt.weights 470 2303 433 pt6n2560TwoCorrupt.quantum.blocks7 = true := by decide +kernel
+    hybridChunkOK pt6n2560TwoCorrupt.params spikeQuantum 0 249 2 pt6n2560TwoCorrupt.weights 470 2303 433 pt6n2560TwoCorrupt.quantum.blocks7 = true :=
+  hybridChunkOK_of_from (s := 433) (by decide +kernel)
 
 theorem pt6n2560TwoCorrupt.quantum.hyb8 :
-    hybridChunkOK pt6n2560TwoCorrupt.params spikeQuantum 0 249 2 pt6n2560TwoCorrupt.weights 470 2303 433 pt6n2560TwoCorrupt.quantum.blocks8 = true := by decide +kernel
+    hybridChunkOK pt6n2560TwoCorrupt.params spikeQuantum 0 249 2 pt6n2560TwoCorrupt.weights 470 2303 433 pt6n2560TwoCorrupt.quantum.blocks8 = true :=
+  hybridChunkOK_of_from (s := 433) (by decide +kernel)
 
 theorem pt6n2560TwoCorrupt.quantum.hyb9.s0 :
     blockSliceOK pt6n2560TwoCorrupt.params spikeQuantum 0 249 2 pt6n2560TwoCorrupt.weights pt6n2560TwoCorrupt.quantum.blocks9.b 50 140 = true := by decide +kernel
@@ -174,10 +183,10 @@ theorem pt6n2560TwoCorrupt.quantum.hybPre :
 /-- `pt6n2560TwoCorrupt`, quantum: primal `β ≥ 504` (133.6 bits), dual `≥ 133.0`, hybrid `≥ 124.5` bits. -/
 theorem pt6n2560TwoCorrupt.quantum :
     RowBound pt6n2560TwoCorrupt.params spikeQuantum pt6n2560TwoCorrupt.weights 504 (133, 1) (249, 2) :=
-  rowBound_of_parts (βd := 502) (βh := 470) (nr0 := 2303) (β0 := 433)
-    (blocks := pt6n2560TwoCorrupt.quantum.blocks) (by decide) (by decide +kernel) (by decide) (by decide)
-    (by decide +kernel) (by exact pt6n2560TwoCorrupt.quantum.hybPre)
-    (by exact (hybridChunkOK_append (a := pt6n2560TwoCorrupt.quantum.blocks0) (b := pt6n2560TwoCorrupt.quantum.blocks1 ++ (pt6n2560TwoCorrupt.quantum.blocks2 ++ (pt6n2560TwoCorrupt.quantum.blocks3 ++ (pt6n2560TwoCorrupt.quantum.blocks4 ++ (pt6n2560TwoCorrupt.quantum.blocks5 ++ (pt6n2560TwoCorrupt.quantum.blocks6 ++ (pt6n2560TwoCorrupt.quantum.blocks7 ++ (pt6n2560TwoCorrupt.quantum.blocks8 ++ (pt6n2560TwoCorrupt.quantum.blocks9)))))))))
+  @rowBound_of_fast_parts pt6n2560TwoCorrupt.params spikeQuantum pt6n2560TwoCorrupt.weights 504 (133, 1) (249, 2) 502 470 2303 433 pt6n2560TwoCorrupt.quantum.blocks
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) pt6n2560TwoCorrupt.quantum.hybPre
+    ((hybridChunkOK_append (a := pt6n2560TwoCorrupt.quantum.blocks0) (b := pt6n2560TwoCorrupt.quantum.blocks1 ++ (pt6n2560TwoCorrupt.quantum.blocks2 ++ (pt6n2560TwoCorrupt.quantum.blocks3 ++ (pt6n2560TwoCorrupt.quantum.blocks4 ++ (pt6n2560TwoCorrupt.quantum.blocks5 ++ (pt6n2560TwoCorrupt.quantum.blocks6 ++ (pt6n2560TwoCorrupt.quantum.blocks7 ++ (pt6n2560TwoCorrupt.quantum.blocks8 ++ (pt6n2560TwoCorrupt.quantum.blocks9)))))))))
       pt6n2560TwoCorrupt.quantum.hyb0 (hybridChunkOK_append (a := pt6n2560TwoCorrupt.quantum.blocks1) (b := pt6n2560TwoCorrupt.quantum.blocks2 ++ (pt6n2560TwoCorrupt.quantum.blocks3 ++ (pt6n2560TwoCorrupt.quantum.blocks4 ++ (pt6n2560TwoCorrupt.quantum.blocks5 ++ (pt6n2560TwoCorrupt.quantum.blocks6 ++ (pt6n2560TwoCorrupt.quantum.blocks7 ++ (pt6n2560TwoCorrupt.quantum.blocks8 ++ (pt6n2560TwoCorrupt.quantum.blocks9))))))))
       pt6n2560TwoCorrupt.quantum.hyb1 (hybridChunkOK_append (a := pt6n2560TwoCorrupt.quantum.blocks2) (b := pt6n2560TwoCorrupt.quantum.blocks3 ++ (pt6n2560TwoCorrupt.quantum.blocks4 ++ (pt6n2560TwoCorrupt.quantum.blocks5 ++ (pt6n2560TwoCorrupt.quantum.blocks6 ++ (pt6n2560TwoCorrupt.quantum.blocks7 ++ (pt6n2560TwoCorrupt.quantum.blocks8 ++ (pt6n2560TwoCorrupt.quantum.blocks9)))))))
       pt6n2560TwoCorrupt.quantum.hyb2 (hybridChunkOK_append (a := pt6n2560TwoCorrupt.quantum.blocks3) (b := pt6n2560TwoCorrupt.quantum.blocks4 ++ (pt6n2560TwoCorrupt.quantum.blocks5 ++ (pt6n2560TwoCorrupt.quantum.blocks6 ++ (pt6n2560TwoCorrupt.quantum.blocks7 ++ (pt6n2560TwoCorrupt.quantum.blocks8 ++ (pt6n2560TwoCorrupt.quantum.blocks9))))))
@@ -190,6 +199,8 @@ theorem pt6n2560TwoCorrupt.quantum :
 
 /-- The dual check does not pass at `133.1` bits. -/
 theorem pt6n2560TwoCorrupt.quantum.dual_check_fails_above :
-    allFrom (dualOK pt6n2560TwoCorrupt.params spikeQuantum 2560 1331 10) 50 (503 - 50) = false := by decide +kernel
+    allFrom (dualOK pt6n2560TwoCorrupt.params spikeQuantum 2560 1331 10) 50 (503 - 50) = false :=
+  (dualScanFast_eq pt6n2560TwoCorrupt.params spikeQuantum 2560 1331 10 50 (503 - 50)).symm ▸
+    (by decide +kernel : dualScanFast pt6n2560TwoCorrupt.params spikeQuantum 2560 1331 10 50 (503 - 50) = false)
 
 end Hfhss.ConcreteSecurity.Shipped

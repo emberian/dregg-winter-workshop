@@ -18,11 +18,11 @@ namespace Hfhss.ConcreteSecurity.Shipped
 open Hfhss.ConcreteSecurity
 
 
-/-! ## `planes3`: `min_secure_d_lwe(3)`
+/-! ## `planes3`: `min_secure_d_lwe(Standard128, 3) = 2560`
 
-`q = 14457349`, `n = 2048`, oneCorrupt view (2 honest shares). -/
+`q = 14457349`, `n = 2560`, oneCorrupt view (2 honest shares). -/
 
-def planes3.params : LweParams := ⟨2048, 14457349, 2, 3, 1, 2⟩
+def planes3.params : LweParams := ⟨2560, 14457349, 2, 3, 1, 2⟩
 def planes3.weights : List Nat := [1, 8, 18, 8, 1]
 
 theorem planes3.view : Views.ViewOK planes3.params planes3.weights 2 := by decide

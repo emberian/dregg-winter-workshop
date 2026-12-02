@@ -92,16 +92,20 @@ def tier1Joint.quantum.blocks : List Block :=
   tier1Joint.quantum.blocks0 ++ (tier1Joint.quantum.blocks1 ++ (tier1Joint.quantum.blocks2 ++ (tier1Joint.quantum.blocks3 ++ (tier1Joint.quantum.blocks4))))
 
 theorem tier1Joint.quantum.hyb0 :
-    hybridChunkOK tier1Joint.params validationQuantum (log2Hi 2304) 1189 10 tier1Joint.weights 463 2191 440 tier1Joint.quantum.blocks0 = true := by decide +kernel
+    hybridChunkOK tier1Joint.params validationQuantum (log2Hi 2304) 1189 10 tier1Joint.weights 463 2191 440 tier1Joint.quantum.blocks0 = true :=
+  hybridChunkOK_of_from (s := 440) (by decide +kernel)
 
 theorem tier1Joint.quantum.hyb1 :
-    hybridChunkOK tier1Joint.params validationQuantum (log2Hi 2304) 1189 10 tier1Joint.weights 463 2191 440 tier1Joint.quantum.blocks1 = true := by decide +kernel
+    hybridChunkOK tier1Joint.params validationQuantum (log2Hi 2304) 1189 10 tier1Joint.weights 463 2191 440 tier1Joint.quantum.blocks1 = true :=
+  hybridChunkOK_of_from (s := 440) (by decide +kernel)
 
 theorem tier1Joint.quantum.hyb2 :
-    hybridChunkOK tier1Joint.params validationQuantum (log2Hi 2304) 1189 10 tier1Joint.weights 463 2191 440 tier1Joint.quantum.blocks2 = true := by decide +kernel
+    hybridChunkOK tier1Joint.params validationQuantum (log2Hi 2304) 1189 10 tier1Joint.weights 463 2191 440 tier1Joint.quantum.blocks2 = true :=
+  hybridChunkOK_of_from (s := 440) (by decide +kernel)
 
 theorem tier1Joint.quantum.hyb3 :
-    hybridChunkOK tier1Joint.params validationQuantum (log2Hi 2304) 1189 10 tier1Joint.weights 463 2191 440 tier1Joint.quantum.blocks3 = true := by decide +kernel
+    hybridChunkOK tier1Joint.params validationQuantum (log2Hi 2304) 1189 10 tier1Joint.weights 463 2191 440 tier1Joint.quantum.blocks3 = true :=
+  hybridChunkOK_of_from (s := 440) (by decide +kernel)
 
 theorem tier1Joint.quantum.hyb4.s0 :
     blockSliceOK tier1Joint.params validationQuantum (log2Hi 2304) 1189 10 tier1Joint.weights tier1Joint.quantum.blocks4.b 50 137 = true := by decide +kernel
@@ -125,10 +129,10 @@ theorem tier1Joint.quantum.hybPre :
 /-- `tier1Joint`, quantum: primal `β ≥ 473` (121.6 bits), dual `≥ 121.3`, hybrid `≥ 118.9` bits. -/
 theorem tier1Joint.quantum :
     RowBoundAut tier1Joint.params validationQuantum 2304 tier1Joint.weights 473 (1213, 10) (1189, 10) :=
-  rowBoundAut_of_parts (βd := 472) (βh := 463) (nr0 := 2191) (β0 := 440)
-    (blocks := tier1Joint.quantum.blocks) (by decide) (by decide) (by decide +kernel) (by decide) (by decide)
-    (by decide +kernel) (by exact tier1Joint.quantum.hybPre)
-    (by exact (hybridChunkOK_append (a := tier1Joint.quantum.blocks0) (b := tier1Joint.quantum.blocks1 ++ (tier1Joint.quantum.blocks2 ++ (tier1Joint.quantum.blocks3 ++ (tier1Joint.quantum.blocks4))))
+  @rowBoundAut_of_fast_parts tier1Joint.params validationQuantum 2304 tier1Joint.weights 473 (1213, 10) (1189, 10) 472 463 2191 440 tier1Joint.quantum.blocks
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) tier1Joint.quantum.hybPre
+    ((hybridChunkOK_append (a := tier1Joint.quantum.blocks0) (b := tier1Joint.quantum.blocks1 ++ (tier1Joint.quantum.blocks2 ++ (tier1Joint.quantum.blocks3 ++ (tier1Joint.quantum.blocks4))))
       tier1Joint.quantum.hyb0 (hybridChunkOK_append (a := tier1Joint.quantum.blocks1) (b := tier1Joint.quantum.blocks2 ++ (tier1Joint.quantum.blocks3 ++ (tier1Joint.quantum.blocks4)))
       tier1Joint.quantum.hyb1 (hybridChunkOK_append (a := tier1Joint.quantum.blocks2) (b := tier1Joint.quantum.blocks3 ++ (tier1Joint.quantum.blocks4))
       tier1Joint.quantum.hyb2 (hybridChunkOK_append (a := tier1Joint.quantum.blocks3) (b := tier1Joint.quantum.blocks4)

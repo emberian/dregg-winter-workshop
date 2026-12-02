@@ -116,31 +116,40 @@ def tier1TwoCorrupt.classical.blocks : List Block :=
   tier1TwoCorrupt.classical.blocks0 ++ (tier1TwoCorrupt.classical.blocks1 ++ (tier1TwoCorrupt.classical.blocks2 ++ (tier1TwoCorrupt.classical.blocks3 ++ (tier1TwoCorrupt.classical.blocks4 ++ (tier1TwoCorrupt.classical.blocks5 ++ (tier1TwoCorrupt.classical.blocks6 ++ (tier1TwoCorrupt.classical.blocks7 ++ (tier1TwoCorrupt.classical.blocks8 ++ (tier1TwoCorrupt.classical.blocks9)))))))))
 
 theorem tier1TwoCorrupt.classical.hyb0 :
-    hybridChunkOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 129 1 tier1TwoCorrupt.weights 442 2123 401 tier1TwoCorrupt.classical.blocks0 = true := by decide +kernel
+    hybridChunkOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 129 1 tier1TwoCorrupt.weights 442 2123 401 tier1TwoCorrupt.classical.blocks0 = true :=
+  hybridChunkOK_of_from (s := 401) (by decide +kernel)
 
 theorem tier1TwoCorrupt.classical.hyb1 :
-    hybridChunkOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 129 1 tier1TwoCorrupt.weights 442 2123 401 tier1TwoCorrupt.classical.blocks1 = true := by decide +kernel
+    hybridChunkOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 129 1 tier1TwoCorrupt.weights 442 2123 401 tier1TwoCorrupt.classical.blocks1 = true :=
+  hybridChunkOK_of_from (s := 401) (by decide +kernel)
 
 theorem tier1TwoCorrupt.classical.hyb2 :
-    hybridChunkOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 129 1 tier1TwoCorrupt.weights 442 2123 401 tier1TwoCorrupt.classical.blocks2 = true := by decide +kernel
+    hybridChunkOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 129 1 tier1TwoCorrupt.weights 442 2123 401 tier1TwoCorrupt.classical.blocks2 = true :=
+  hybridChunkOK_of_from (s := 401) (by decide +kernel)
 
 theorem tier1TwoCorrupt.classical.hyb3 :
-    hybridChunkOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 129 1 tier1TwoCorrupt.weights 442 2123 401 tier1TwoCorrupt.classical.blocks3 = true := by decide +kernel
+    hybridChunkOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 129 1 tier1TwoCorrupt.weights 442 2123 401 tier1TwoCorrupt.classical.blocks3 = true :=
+  hybridChunkOK_of_from (s := 401) (by decide +kernel)
 
 theorem tier1TwoCorrupt.classical.hyb4 :
-    hybridChunkOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 129 1 tier1TwoCorrupt.weights 442 2123 401 tier1TwoCorrupt.classical.blocks4 = true := by decide +kernel
+    hybridChunkOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 129 1 tier1TwoCorrupt.weights 442 2123 401 tier1TwoCorrupt.classical.blocks4 = true :=
+  hybridChunkOK_of_from (s := 401) (by decide +kernel)
 
 theorem tier1TwoCorrupt.classical.hyb5 :
-    hybridChunkOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 129 1 tier1TwoCorrupt.weights 442 2123 401 tier1TwoCorrupt.classical.blocks5 = true := by decide +kernel
+    hybridChunkOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 129 1 tier1TwoCorrupt.weights 442 2123 401 tier1TwoCorrupt.classical.blocks5 = true :=
+  hybridChunkOK_of_from (s := 401) (by decide +kernel)
 
 theorem tier1TwoCorrupt.classical.hyb6 :
-    hybridChunkOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 129 1 tier1TwoCorrupt.weights 442 2123 401 tier1TwoCorrupt.classical.blocks6 = true := by decide +kernel
+    hybridChunkOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 129 1 tier1TwoCorrupt.weights 442 2123 401 tier1TwoCorrupt.classical.blocks6 = true :=
+  hybridChunkOK_of_from (s := 401) (by decide +kernel)
 
 theorem tier1TwoCorrupt.classical.hyb7 :
-    hybridChunkOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 129 1 tier1TwoCorrupt.weights 442 2123 401 tier1TwoCorrupt.classical.blocks7 = true := by decide +kernel
+    hybridChunkOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 129 1 tier1TwoCorrupt.weights 442 2123 401 tier1TwoCorrupt.classical.blocks7 = true :=
+  hybridChunkOK_of_from (s := 401) (by decide +kernel)
 
 theorem tier1TwoCorrupt.classical.hyb8 :
-    hybridChunkOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 129 1 tier1TwoCorrupt.weights 442 2123 401 tier1TwoCorrupt.classical.blocks8 = true := by decide +kernel
+    hybridChunkOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 129 1 tier1TwoCorrupt.weights 442 2123 401 tier1TwoCorrupt.classical.blocks8 = true :=
+  hybridChunkOK_of_from (s := 401) (by decide +kernel)
 
 theorem tier1TwoCorrupt.classical.hyb9.s0 :
     blockSliceOK tier1TwoCorrupt.params validationClassical (log2Hi 2304) 129 1 tier1TwoCorrupt.weights tier1TwoCorrupt.classical.blocks9.b 50 196 = true := by decide +kernel
@@ -160,10 +169,10 @@ theorem tier1TwoCorrupt.classical.hybPre :
 /-- `tier1TwoCorrupt`, classical: primal `β ≥ 452` (132.0 bits), dual `≥ 131.6`, hybrid `≥ 129.0` bits. -/
 theorem tier1TwoCorrupt.classical :
     RowBoundAut tier1TwoCorrupt.params validationClassical 2304 tier1TwoCorrupt.weights 452 (658, 5) (129, 1) :=
-  rowBoundAut_of_parts (βd := 451) (βh := 442) (nr0 := 2123) (β0 := 401)
-    (blocks := tier1TwoCorrupt.classical.blocks) (by decide) (by decide) (by decide +kernel) (by decide) (by decide)
-    (by decide +kernel) (by exact tier1TwoCorrupt.classical.hybPre)
-    (by exact (hybridChunkOK_append (a := tier1TwoCorrupt.classical.blocks0) (b := tier1TwoCorrupt.classical.blocks1 ++ (tier1TwoCorrupt.classical.blocks2 ++ (tier1TwoCorrupt.classical.blocks3 ++ (tier1TwoCorrupt.classical.blocks4 ++ (tier1TwoCorrupt.classical.blocks5 ++ (tier1TwoCorrupt.classical.blocks6 ++ (tier1TwoCorrupt.classical.blocks7 ++ (tier1TwoCorrupt.classical.blocks8 ++ (tier1TwoCorrupt.classical.blocks9)))))))))
+  @rowBoundAut_of_fast_parts tier1TwoCorrupt.params validationClassical 2304 tier1TwoCorrupt.weights 452 (658, 5) (129, 1) 451 442 2123 401 tier1TwoCorrupt.classical.blocks
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) tier1TwoCorrupt.classical.hybPre
+    ((hybridChunkOK_append (a := tier1TwoCorrupt.classical.blocks0) (b := tier1TwoCorrupt.classical.blocks1 ++ (tier1TwoCorrupt.classical.blocks2 ++ (tier1TwoCorrupt.classical.blocks3 ++ (tier1TwoCorrupt.classical.blocks4 ++ (tier1TwoCorrupt.classical.blocks5 ++ (tier1TwoCorrupt.classical.blocks6 ++ (tier1TwoCorrupt.classical.blocks7 ++ (tier1TwoCorrupt.classical.blocks8 ++ (tier1TwoCorrupt.classical.blocks9)))))))))
       tier1TwoCorrupt.classical.hyb0 (hybridChunkOK_append (a := tier1TwoCorrupt.classical.blocks1) (b := tier1TwoCorrupt.classical.blocks2 ++ (tier1TwoCorrupt.classical.blocks3 ++ (tier1TwoCorrupt.classical.blocks4 ++ (tier1TwoCorrupt.classical.blocks5 ++ (tier1TwoCorrupt.classical.blocks6 ++ (tier1TwoCorrupt.classical.blocks7 ++ (tier1TwoCorrupt.classical.blocks8 ++ (tier1TwoCorrupt.classical.blocks9))))))))
       tier1TwoCorrupt.classical.hyb1 (hybridChunkOK_append (a := tier1TwoCorrupt.classical.blocks2) (b := tier1TwoCorrupt.classical.blocks3 ++ (tier1TwoCorrupt.classical.blocks4 ++ (tier1TwoCorrupt.classical.blocks5 ++ (tier1TwoCorrupt.classical.blocks6 ++ (tier1TwoCorrupt.classical.blocks7 ++ (tier1TwoCorrupt.classical.blocks8 ++ (tier1TwoCorrupt.classical.blocks9)))))))
       tier1TwoCorrupt.classical.hyb2 (hybridChunkOK_append (a := tier1TwoCorrupt.classical.blocks3) (b := tier1TwoCorrupt.classical.blocks4 ++ (tier1TwoCorrupt.classical.blocks5 ++ (tier1TwoCorrupt.classical.blocks6 ++ (tier1TwoCorrupt.classical.blocks7 ++ (tier1TwoCorrupt.classical.blocks8 ++ (tier1TwoCorrupt.classical.blocks9))))))
@@ -176,6 +185,6 @@ theorem tier1TwoCorrupt.classical :
 
 /-- The primal block size `452` is attained with `m = 2096` samples. -/
 theorem tier1TwoCorrupt.primalAttained : PrimalAttainedAt tier1TwoCorrupt.params validationClassical 2096 452 :=
-  primalAttainedAt_of_witness (by decide) 2096 452 (by decide) (by decide +kernel)
+  @primalAttainedAt_of_witness tier1TwoCorrupt.params validationClassical (by decide +kernel) 2096 452 (by decide +kernel) (by decide +kernel)
 
 end Hfhss.ConcreteSecurity.Shipped

@@ -18,11 +18,11 @@ namespace Hfhss.ConcreteSecurity.Shipped
 open Hfhss.ConcreteSecurity
 
 
-/-! ## `planes5`: `min_secure_d_lwe(5)`; also `bonsai_ternary_pouw::Q5`, `D_LWE5 = 2048`
+/-! ## `planes5`: `bonsai_ternary_pouw::Q5`, `D_LWE5 = 2560`; `private_finetune.rs` `Standard128` (`lq > 1`)
 
-`q = 771400770593`, `n = 2048`, oneCorrupt view (2 honest shares). -/
+`q = 771400770593`, `n = 2560`, oneCorrupt view (2 honest shares). -/
 
-def planes5.params : LweParams := ⟨2048, 771400770593, 2, 3, 1, 2⟩
+def planes5.params : LweParams := ⟨2560, 771400770593, 2, 3, 1, 2⟩
 def planes5.weights : List Nat := [1, 8, 18, 8, 1]
 
 theorem planes5.view : Views.ViewOK planes5.params planes5.weights 2 := by decide
