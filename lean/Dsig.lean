@@ -228,3 +228,4 @@ import Dsig.Logic.TuAndSos
 import Dsig.Crypto.OuterLabSound
 import Dsig.DarkCoord.CceSound
 import Dsig.DarkCoord.CollabProverPrivacy
+import Dsig.DarkCoord.DarkFbaSound

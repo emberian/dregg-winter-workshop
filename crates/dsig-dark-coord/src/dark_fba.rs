@@ -2,25 +2,39 @@
 //! maximum volume. Allocation maximizes surplus and ranks marginal orders by
 //! frozen slot. The canonical LP price is private and may differ from the tick.
 use crate::active::Checked;
-use crate::circuit::{Bits, Circuit, Clear, Replicated, Shares, share_word};
+use crate::circuit::{Bits, Circuit, Clear, RandTape, Replicated, Shares, share_word};
 use crate::committee::{Channels, Physical, Role};
 use crate::poseidon2;
 use crate::proof::{self, Relation};
 use crate::tape_loader::{PinnedBatch, PinnedFba};
 use crate::witness::Fill;
 use crate::{Digest, Error, Proof};
+use dsig_certs::lrat_farkas::{Inequality, check_farkas_unsat};
 use dsig_field::{Ext5, Fp, Transcript, fp::P, keccak::hash_leaf, rng::XofRng};
+use sha2::{Digest as Sha2Digest, Sha256};
 use std::array;
 
 pub const K: usize = 64;
 pub const MAX_SLOTS: usize = 65535;
+/// Wire state size in bytes for the on-chain Solana SBF verifier (`dreggference-darkfba`).
+pub const DREGGFERENCE_FBA_STATE_SIZE: usize = 77;
+/// Maximum batch size accepted by the on-chain Solana SBF verifier (`dreggference-darkfba`).
+pub const DREGGFERENCE_FBA_MAX_ORDERS: usize = 2000;
+/// SHA-256 domain tag for the frozen salted order-book commitment (`dreggference-darkfba`).
+pub const DREGGFERENCE_FBA_BOOK_DOMAIN: &[u8] = b"dreggference/fba/book/v1";
+/// SHA-256 domain tag for the settled fills commitment (`dreggference-darkfba`).
+pub const DREGGFERENCE_FBA_FILL_DOMAIN: &[u8] = b"dreggference/fba/fills/v1";
+/// 4-byte account-state magic header (`dreggference-darkfba`).
+pub const DREGGFERENCE_FBA_MAGIC: &[u8] = b"FBA1";
+/// Sentinel payment tick emitted when cleared volume is zero (`K = 64`).
+pub const DREGGFERENCE_FBA_EMPTY_TICK: u8 = K as u8;
 const CELLS: usize = 2 * K;
 const WORDS: usize = 6;
 const ORDER_TAG: u64 = 0x46424101;
 type W = Shares<u64>;
 pub type Epoch = [u64; 2];
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Order {
     pub buy: bool,
     pub tick: u8,
@@ -32,6 +46,31 @@ impl Order {
             return Err(Error::Admission);
         }
         Ok(u64::from(self.quantity) | (u64::from(self.tick) << 16) | (u64::from(self.buy) << 22))
+    }
+
+    /// Encode this order into the exact 3-byte little-endian wire layout verified by
+    /// `dreggference-darkfba` (`[qty_lo, qty_hi, (tick & 63) | (buy << 6)]`).
+    pub fn to_wire_bytes(self) -> Result<[u8; 3], Error> {
+        let packed = self.pack()?;
+        let le = packed.to_le_bytes();
+        Ok([le[0], le[1], le[2]])
+    }
+
+    /// Decode a 3-byte wire order from `dreggference-darkfba` format, rejecting invalid
+    /// side bits or non-canonical zero-quantity padding.
+    pub fn from_wire_bytes(bytes: [u8; 3]) -> Result<Self, Error> {
+        let quantity = u16::from_le_bytes([bytes[0], bytes[1]]);
+        let flags = bytes[2];
+        let tick = flags & 63;
+        let side = flags >> 6;
+        if side > 1 || (quantity == 0 && flags != 0) {
+            return Err(Error::Encoding);
+        }
+        Ok(Self {
+            buy: side == 1,
+            tick,
+            quantity,
+        })
     }
 }
 #[derive(Clone)]
@@ -980,6 +1019,2302 @@ pub fn verify_encoded(
     verify_deliveries(&rel, &rows)?;
     proof::read_checked(&PinnedFba(&rel), r, false).map(|_| ())
 }
+
+// ============================================================================
+// 3-Custodian Actively-Secure Ext5 (304-bit SPDZ MAC) Sealed Dark FBA Engine
+// & Byte-Exact `dreggference-darkfba` Farkas Clearing Certificate
+// ============================================================================
+
+const DARK_FBA_CERT_MAGIC: &[u8; 4] = b"DFB1";
+const VOLUME_BITS: usize = 28;
+const TRIPLE_CHUNK: usize = 16_384;
+
+/// Errors from the actively-secure `Ext5` 3-custodian Dark FBA engine and Farkas
+/// clearing certificate verifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DarkFbaError {
+    InvalidBatchSize,
+    InvalidOrder { slot: usize },
+    InvalidPrice { price: u8, dual: u8 },
+    FillExceedsQuantity { slot: usize, fill: u16, quantity: u16 },
+    UnbalancedFills { buy_filled: u32, sell_filled: u32 },
+    IndividualRationalityViolation { slot: usize },
+    ComplementarySlacknessViolation { slot: usize },
+    MarginalPriorityViolation { slot: usize },
+    NonOptimalClearing {
+        claimed_price: u8,
+        claimed_dual: u8,
+        claimed_volume: u32,
+    },
+    SurplusDualityGap { realized: u64, dual_bound: u64 },
+    BookRootMismatch,
+    FillRootMismatch,
+    FarkasLockFailed,
+    Encoding,
+    /// Active-malicious 3PC `Ext5` MAC or replicated-share verification aborted and
+    /// uniquely identified the deviating custodian (`0`, `1`, or `2`).
+    TamperedCustodian { custodian: usize, phase: TamperPhase },
+    /// Multiple custodians deviated simultaneously (outside the 1-of-3 honest-majority bound).
+    MultiCustodianDeviation { phase: TamperPhase },
+}
+
+/// Protocol phase in which an active-malicious custodian deviation was caught.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TamperPhase {
+    AdmissionShare,
+    SpdzMacCheck,
+    BeaverTripleSacrifice,
+    ClearingReveal,
+}
+
+/// Compute the exact `dreggference-darkfba` frozen salted book SHA-256 commitment:
+/// `SHA256("dreggference/fba/book/v1" || batch_address || (n as u16).to_le_bytes() || salt || packed_orders)`.
+pub fn compute_book_root(
+    batch_address: &[u8; 32],
+    n: u16,
+    salt: &[u8; 32],
+    packed_orders: &[u8],
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(DREGGFERENCE_FBA_BOOK_DOMAIN);
+    h.update(batch_address);
+    h.update(n.to_le_bytes());
+    h.update(salt);
+    h.update(packed_orders);
+    h.finalize().into()
+}
+
+/// Compute the exact `dreggference-darkfba` settled fills SHA-256 commitment:
+/// `SHA256("dreggference/fba/fills/v1" || batch_address || book_root || price || dual || volume_le || packed_fills)`.
+pub fn compute_fill_root(
+    batch_address: &[u8; 32],
+    book_root: &[u8; 32],
+    price: u8,
+    dual: u8,
+    volume: u32,
+    packed_fills: &[u8],
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(DREGGFERENCE_FBA_FILL_DOMAIN);
+    h.update(batch_address);
+    h.update(book_root);
+    h.update([price, dual]);
+    h.update(volume.to_le_bytes());
+    h.update(packed_fills);
+    h.finalize().into()
+}
+
+/// Compact primal-dual / Farkas optimality certificate for a uniform-price Frequent Batch
+/// Auction (`N = 1..=2000`). Wire encodings match `dreggference-darkfba` byte-for-byte.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DarkFbaClearingCert {
+    /// Solana batch state account address bound into `book_root` and `fill_root`.
+    pub batch_address: [u8; 32],
+    /// 32-byte salt prepended to the frozen order book before committing `book_root`.
+    pub salt: [u8; 32],
+    /// Frozen limit orders in admission order (3 bytes per order on the wire).
+    pub orders: Vec<Order>,
+    /// Cleared fill quantities `f_i in [0, Q_i]` in admission order (2 bytes per order).
+    pub fills: Vec<u16>,
+    /// Uniform payment tick `p*` (lowest maximum-volume tick, or `64` when `volume == 0`).
+    pub price: u8,
+    /// Canonical Farkas / LP dual price `d* in 0..64` (first tick where cumulative supply
+    /// covers strictly higher demand). Compresses the `2N`-vector of box multipliers into 1 byte.
+    pub dual: u8,
+    /// Exact cleared volume `V* = sum_{buy} f_i = sum_{sell} f_i = max_t min(supply(t), demand(t))`.
+    pub volume: u32,
+    /// Exact realized trade surplus `sum_{buy} tick_i * f_i - sum_{sell} tick_i * f_i`, equal to
+    /// the closed-form Farkas dual upper bound `sum_i lambda_i(d*) * Q_i`.
+    pub surplus: u64,
+    /// `SHA-256` book commitment matching `dreggference-darkfba::BOOK_DOMAIN`.
+    pub book_root: [u8; 32],
+    /// `SHA-256` settled fills commitment matching `dreggference-darkfba::FILL_DOMAIN`.
+    pub fill_root: [u8; 32],
+}
+
+impl DarkFbaClearingCert {
+    /// Non-negative dual upper-bound multiplier `lambda_i >= 0` for `f_i <= Q_i` at dual `d`.
+    #[inline]
+    pub fn dual_lambda(dual: u8, order: Order) -> u64 {
+        if order.buy {
+            u64::from(order.tick.saturating_sub(dual))
+        } else {
+            u64::from(dual.saturating_sub(order.tick))
+        }
+    }
+
+    /// Non-negative dual lower-bound multiplier `mu_i >= 0` for `-f_i <= 0` at dual `d`.
+    #[inline]
+    pub fn dual_mu(dual: u8, order: Order) -> u64 {
+        if order.buy {
+            u64::from(dual.saturating_sub(order.tick))
+        } else {
+            u64::from(order.tick.saturating_sub(dual))
+        }
+    }
+
+    /// Dual LP upper bound `D(d) = sum_i lambda_i(d) * Q_i`.
+    pub fn dual_upper_bound(dual: u8, orders: &[Order]) -> u64 {
+        orders
+            .iter()
+            .map(|&o| Self::dual_lambda(dual, o) * u64::from(o.quantity))
+            .sum()
+    }
+
+    /// Realized signed primal surplus `sum_{buy} tick_i * f_i - sum_{sell} tick_i * f_i`.
+    pub fn realized_surplus(orders: &[Order], fills: &[u16]) -> i128 {
+        orders
+            .iter()
+            .zip(fills)
+            .map(|(o, &f)| {
+                let term = i128::from(o.tick) * i128::from(f);
+                if o.buy { term } else { -term }
+            })
+            .sum()
+    }
+
+    /// Construct and self-verify a `DarkFbaClearingCert` from cleared batch data.
+    pub fn from_cleared_book(
+        batch_address: [u8; 32],
+        salt: [u8; 32],
+        orders: Vec<Order>,
+        fills: Vec<u16>,
+        price: u8,
+        dual: u8,
+        volume: u32,
+    ) -> Result<Self, DarkFbaError> {
+        let n = orders.len();
+        if n == 0 || n > DREGGFERENCE_FBA_MAX_ORDERS || fills.len() != n {
+            return Err(DarkFbaError::InvalidBatchSize);
+        }
+        let mut packed_orders = Vec::with_capacity(3 * n);
+        for (slot, &o) in orders.iter().enumerate() {
+            let b = o
+                .to_wire_bytes()
+                .map_err(|_| DarkFbaError::InvalidOrder { slot })?;
+            packed_orders.extend_from_slice(&b);
+        }
+        let mut packed_fills = Vec::with_capacity(2 * n);
+        for &f in &fills {
+            packed_fills.extend_from_slice(&f.to_le_bytes());
+        }
+        let book_root = compute_book_root(&batch_address, n as u16, &salt, &packed_orders);
+        let fill_root = compute_fill_root(
+            &batch_address,
+            &book_root,
+            price,
+            dual,
+            volume,
+            &packed_fills,
+        );
+        let realized = Self::realized_surplus(&orders, &fills);
+        let surplus = u64::try_from(realized).map_err(|_| DarkFbaError::SurplusDualityGap {
+            realized: 0,
+            dual_bound: Self::dual_upper_bound(dual, &orders),
+        })?;
+        let cert = Self {
+            batch_address,
+            salt,
+            orders,
+            fills,
+            price,
+            dual,
+            volume,
+            surplus,
+            book_root,
+            fill_root,
+        };
+        cert.verify()?;
+        Ok(cert)
+    }
+
+    /// Verify all primal-dual / Farkas optimality, individual rationality, volume conservation,
+    /// marginal slot-priority, and SHA-256 wire commitment invariants.
+    pub fn verify(&self) -> Result<(), DarkFbaError> {
+        let n = self.orders.len();
+        if n == 0 || n > DREGGFERENCE_FBA_MAX_ORDERS || self.fills.len() != n {
+            return Err(DarkFbaError::InvalidBatchSize);
+        }
+        if self.price > DREGGFERENCE_FBA_EMPTY_TICK || self.dual >= DREGGFERENCE_FBA_EMPTY_TICK {
+            return Err(DarkFbaError::InvalidPrice {
+                price: self.price,
+                dual: self.dual,
+            });
+        }
+
+        let mut bids = [0u32; K];
+        let mut asks = [0u32; K];
+        let mut demand = 0u32;
+        let mut filled = [0u32; 2];
+        let mut marginal_closed = [false; 2];
+        let mut packed_orders = Vec::with_capacity(3 * n);
+        let mut packed_fills = Vec::with_capacity(2 * n);
+
+        for (slot, (&order, &fill)) in self.orders.iter().zip(&self.fills).enumerate() {
+            let wire = order
+                .to_wire_bytes()
+                .map_err(|_| DarkFbaError::InvalidOrder { slot })?;
+            packed_orders.extend_from_slice(&wire);
+            packed_fills.extend_from_slice(&fill.to_le_bytes());
+            if fill > order.quantity {
+                return Err(DarkFbaError::FillExceedsQuantity {
+                    slot,
+                    fill,
+                    quantity: order.quantity,
+                });
+            }
+            let side = usize::from(order.buy);
+            if order.buy {
+                bids[usize::from(order.tick)] += u32::from(order.quantity);
+                demand += u32::from(order.quantity);
+            } else {
+                asks[usize::from(order.tick)] += u32::from(order.quantity);
+            }
+            filled[side] += u32::from(fill);
+
+            // (ii) Individual rationality at uniform clearing price `p*`.
+            if fill != 0
+                && (self.price == DREGGFERENCE_FBA_EMPTY_TICK
+                    || (order.buy && order.tick < self.price)
+                    || (!order.buy && order.tick > self.price))
+            {
+                return Err(DarkFbaError::IndividualRationalityViolation { slot });
+            }
+
+            // (iii) Complementary slackness at Farkas dual `d*` + marginal slot-priority.
+            if order.tick == self.dual {
+                if marginal_closed[side] && fill != 0 {
+                    return Err(DarkFbaError::MarginalPriorityViolation { slot });
+                }
+                marginal_closed[side] |= fill < order.quantity;
+            } else {
+                let expected = if (order.tick > self.dual) == order.buy {
+                    order.quantity
+                } else {
+                    0
+                };
+                if fill != expected {
+                    return Err(DarkFbaError::ComplementarySlacknessViolation { slot });
+                }
+            }
+        }
+
+        // (i) Exact volume conservation: sum buy_fills == sum sell_fills.
+        if filled[0] != filled[1] {
+            return Err(DarkFbaError::UnbalancedFills {
+                buy_filled: filled[1],
+                sell_filled: filled[0],
+            });
+        }
+
+        // Clearing tick & volume optimality (ties-low max volume, lowest dual crossing).
+        let mut supply = 0u32;
+        let mut best_volume = 0u32;
+        let mut first_best = DREGGFERENCE_FBA_EMPTY_TICK;
+        let mut first_cross = DREGGFERENCE_FBA_EMPTY_TICK;
+        for t in 0..K {
+            supply += asks[t];
+            let vol = supply.min(demand);
+            if vol > best_volume {
+                best_volume = vol;
+                first_best = t as u8;
+            }
+            demand -= bids[t];
+            if first_cross == DREGGFERENCE_FBA_EMPTY_TICK && supply >= demand {
+                first_cross = t as u8;
+            }
+        }
+        if first_best != self.price
+            || first_cross != self.dual
+            || best_volume != filled[0]
+            || best_volume != self.volume
+        {
+            return Err(DarkFbaError::NonOptimalClearing {
+                claimed_price: self.price,
+                claimed_dual: self.dual,
+                claimed_volume: self.volume,
+            });
+        }
+
+        // Exact strong duality: realized primal surplus == closed-form Farkas dual bound.
+        let dual_bound = Self::dual_upper_bound(self.dual, &self.orders);
+        let realized_signed = Self::realized_surplus(&self.orders, &self.fills);
+        let realized = u64::try_from(realized_signed).map_err(|_| DarkFbaError::SurplusDualityGap {
+            realized: 0,
+            dual_bound,
+        })?;
+        if realized != dual_bound || realized != self.surplus {
+            return Err(DarkFbaError::SurplusDualityGap {
+                realized,
+                dual_bound,
+            });
+        }
+
+        let expected_book = compute_book_root(
+            &self.batch_address,
+            n as u16,
+            &self.salt,
+            &packed_orders,
+        );
+        if expected_book != self.book_root {
+            return Err(DarkFbaError::BookRootMismatch);
+        }
+        let expected_fill = compute_fill_root(
+            &self.batch_address,
+            &self.book_root,
+            self.price,
+            self.dual,
+            self.volume,
+            &packed_fills,
+        );
+        if expected_fill != self.fill_root {
+            return Err(DarkFbaError::FillRootMismatch);
+        }
+        Ok(())
+    }
+
+    /// Materialize the exact integer Farkas infeasibility proof (`rows`, `multipliers`) showing
+    /// that NO rational (or integer) feasible fill vector `f in [0, Q]` with balanced buys/sells
+    /// can achieve strictly greater surplus `>= surplus + 1`.
+    pub fn farkas_unsat_proof(&self) -> (Vec<Inequality>, Vec<i128>) {
+        let n = self.orders.len();
+        let mut rows = Vec::with_capacity(2 * n + 3);
+        let mut mults = Vec::with_capacity(2 * n + 3);
+        // Box upper bounds: f_i <= Q_i with multiplier lambda_i >= 0.
+        for (i, &o) in self.orders.iter().enumerate() {
+            let mut coeff = vec![0i128; n];
+            coeff[i] = 1;
+            rows.push(Inequality {
+                coeff,
+                bound: i128::from(o.quantity),
+            });
+            mults.push(i128::from(Self::dual_lambda(self.dual, o)));
+        }
+        // Box lower bounds: -f_i <= 0 with multiplier mu_i >= 0.
+        for (i, &o) in self.orders.iter().enumerate() {
+            let mut coeff = vec![0i128; n];
+            coeff[i] = -1;
+            rows.push(Inequality { coeff, bound: 0 });
+            mults.push(i128::from(Self::dual_mu(self.dual, o)));
+        }
+        // Volume conservation: sum_buy f_i - sum_sell f_i <= 0 (multiplier d* >= 0).
+        let bal_pos: Vec<i128> = self
+            .orders
+            .iter()
+            .map(|o| if o.buy { 1 } else { -1 })
+            .collect();
+        let bal_neg: Vec<i128> = bal_pos.iter().map(|&c| -c).collect();
+        rows.push(Inequality {
+            coeff: bal_pos,
+            bound: 0,
+        });
+        mults.push(i128::from(self.dual));
+        rows.push(Inequality {
+            coeff: bal_neg,
+            bound: 0,
+        });
+        mults.push(0);
+        // Strict-improvement cutoff: -Surplus(f) <= -(surplus + 1) (multiplier 1).
+        let neg_surplus: Vec<i128> = self
+            .orders
+            .iter()
+            .map(|o| {
+                let t = i128::from(o.tick);
+                if o.buy { -t } else { t }
+            })
+            .collect();
+        rows.push(Inequality {
+            coeff: neg_surplus,
+            bound: -(i128::from(self.surplus) + 1),
+        });
+        mults.push(1);
+        (rows, mults)
+    }
+
+    /// Check the explicit integer Farkas infeasibility proof via `dsig_certs::lrat_farkas`.
+    pub fn verify_farkas_unsat(&self) -> bool {
+        let (rows, mults) = self.farkas_unsat_proof();
+        check_farkas_unsat(&rows, &mults)
+    }
+
+    /// Encode the salted book witness bytes (`32 + 3 * N` bytes) expected by `dreggference-darkfba`.
+    pub fn encode_book_bytes(&self) -> Result<Vec<u8>, DarkFbaError> {
+        let mut out = Vec::with_capacity(32 + 3 * self.orders.len());
+        out.extend_from_slice(&self.salt);
+        for (slot, &o) in self.orders.iter().enumerate() {
+            let wire = o
+                .to_wire_bytes()
+                .map_err(|_| DarkFbaError::InvalidOrder { slot })?;
+            out.extend_from_slice(&wire);
+        }
+        Ok(out)
+    }
+
+    /// Encode the cleared fills bytes (`2 * N` bytes) expected by `dreggference-darkfba`.
+    pub fn encode_fills_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(2 * self.fills.len());
+        for &f in &self.fills {
+            out.extend_from_slice(&f.to_le_bytes());
+        }
+        out
+    }
+
+    /// Build a witness account buffer starting with `offset` zero prefix bytes, followed by
+    /// `salt || packed_orders` and (when `staged_fills == true`) `packed_fills`.
+    pub fn encode_witness_account(
+        &self,
+        offset: u32,
+        staged_fills: bool,
+    ) -> Result<Vec<u8>, DarkFbaError> {
+        let book = self.encode_book_bytes()?;
+        let fills = if staged_fills {
+            self.encode_fills_bytes()
+        } else {
+            Vec::new()
+        };
+        let mut out = vec![0u8; offset as usize];
+        out.extend_from_slice(&book);
+        out.extend_from_slice(&fills);
+        Ok(out)
+    }
+
+    /// Encode `dreggference-darkfba` instruction `tag = 0` (`init`, 35 bytes).
+    pub fn encode_init_ix(&self) -> Result<[u8; 35], DarkFbaError> {
+        let n = u16::try_from(self.orders.len()).map_err(|_| DarkFbaError::InvalidBatchSize)?;
+        if n == 0 || usize::from(n) > DREGGFERENCE_FBA_MAX_ORDERS {
+            return Err(DarkFbaError::InvalidBatchSize);
+        }
+        let mut out = [0u8; 35];
+        out[0] = 0;
+        out[1..3].copy_from_slice(&n.to_le_bytes());
+        out[3..35].copy_from_slice(&self.book_root);
+        Ok(out)
+    }
+
+    /// Encode `dreggference-darkfba` instruction `tag = 1` (`settle` with staged fills, 7 bytes).
+    pub fn encode_settle_ix_staged(&self, offset: u32) -> [u8; 7] {
+        let mut out = [0u8; 7];
+        out[0] = 1;
+        out[1..5].copy_from_slice(&offset.to_le_bytes());
+        out[5] = self.price;
+        out[6] = self.dual;
+        out
+    }
+
+    /// Encode `dreggference-darkfba` instruction `tag = 1` (`settle` with inline fills, `7 + 2 * N` bytes).
+    pub fn encode_settle_ix_inline(&self, offset: u32) -> Vec<u8> {
+        let mut out = Vec::with_capacity(7 + 2 * self.fills.len());
+        out.extend_from_slice(&self.encode_settle_ix_staged(offset));
+        for &f in &self.fills {
+            out.extend_from_slice(&f.to_le_bytes());
+        }
+        out
+    }
+
+    /// Marginal lots filled at the dual tick `dual`: `(ask_marginal_lots, buy_marginal_lots)`.
+    pub fn marginal_lots(&self) -> (u32, u32) {
+        let mut ask = 0u32;
+        let mut buy = 0u32;
+        for (&o, &f) in self.orders.iter().zip(&self.fills) {
+            if o.tick == self.dual {
+                if o.buy {
+                    buy += u32::from(f);
+                } else {
+                    ask += u32::from(f);
+                }
+            }
+        }
+        (ask, buy)
+    }
+
+    /// Encode `dreggference-darkfba` instruction `tag = 2` (single-packet book reveal + settle for
+    /// `N <= 256`, `43 + 3 * N` bytes = `811 B` at `N = 256`):
+    /// `[2, price, dual] || ask_marginal_lots:u32LE || buy_marginal_lots:u32LE || salt[32] || packed_orders[3*N]`.
+    pub fn encode_settle_ix_single_packet(&self) -> Result<Vec<u8>, DarkFbaError> {
+        if self.orders.is_empty() || self.orders.len() > 256 {
+            return Err(DarkFbaError::InvalidBatchSize);
+        }
+        let (ask_marginal, buy_marginal) = self.marginal_lots();
+        let book = self.encode_book_bytes()?;
+        let mut out = Vec::with_capacity(11 + book.len());
+        out.push(2);
+        out.push(self.price);
+        out.push(self.dual);
+        out.extend_from_slice(&ask_marginal.to_le_bytes());
+        out.extend_from_slice(&buy_marginal.to_le_bytes());
+        out.extend_from_slice(&book);
+        Ok(out)
+    }
+
+    /// Compute the exact 77-byte settled batch account state written by `dreggference-darkfba`.
+    pub fn expected_settled_state(&self) -> [u8; DREGGFERENCE_FBA_STATE_SIZE] {
+        let mut state = [0u8; DREGGFERENCE_FBA_STATE_SIZE];
+        state[0..4].copy_from_slice(DREGGFERENCE_FBA_MAGIC);
+        state[4..6].copy_from_slice(&(self.orders.len() as u16).to_le_bytes());
+        state[6..38].copy_from_slice(&self.book_root);
+        state[38] = 1;
+        state[39] = self.price;
+        state[40] = self.dual;
+        state[41..45].copy_from_slice(&self.volume.to_le_bytes());
+        state[45..77].copy_from_slice(&self.fill_root);
+        state
+    }
+
+    /// Compact archival binary encoding (`148 + 5 * N` bytes).
+    pub fn to_bytes(&self) -> Result<Vec<u8>, DarkFbaError> {
+        let n = u16::try_from(self.orders.len()).map_err(|_| DarkFbaError::InvalidBatchSize)?;
+        let mut out = Vec::with_capacity(148 + 5 * self.orders.len());
+        out.extend_from_slice(DARK_FBA_CERT_MAGIC);
+        out.extend_from_slice(&self.batch_address);
+        out.extend_from_slice(&self.salt);
+        out.extend_from_slice(&n.to_le_bytes());
+        out.push(self.price);
+        out.push(self.dual);
+        out.extend_from_slice(&self.volume.to_le_bytes());
+        out.extend_from_slice(&self.surplus.to_le_bytes());
+        out.extend_from_slice(&self.book_root);
+        out.extend_from_slice(&self.fill_root);
+        for (slot, &o) in self.orders.iter().enumerate() {
+            let wire = o
+                .to_wire_bytes()
+                .map_err(|_| DarkFbaError::InvalidOrder { slot })?;
+            out.extend_from_slice(&wire);
+        }
+        for &f in &self.fills {
+            out.extend_from_slice(&f.to_le_bytes());
+        }
+        Ok(out)
+    }
+
+    /// Decode a compact archival `DarkFbaClearingCert` and verify all invariants.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, DarkFbaError> {
+        if bytes.len() < 148 || &bytes[0..4] != DARK_FBA_CERT_MAGIC {
+            return Err(DarkFbaError::Encoding);
+        }
+        let mut batch_address = [0u8; 32];
+        batch_address.copy_from_slice(&bytes[4..36]);
+        let mut salt = [0u8; 32];
+        salt.copy_from_slice(&bytes[36..68]);
+        let n = u16::from_le_bytes([bytes[68], bytes[69]]) as usize;
+        if n == 0 || n > DREGGFERENCE_FBA_MAX_ORDERS || bytes.len() != 148 + 5 * n {
+            return Err(DarkFbaError::Encoding);
+        }
+        let price = bytes[70];
+        let dual = bytes[71];
+        let volume = u32::from_le_bytes(bytes[72..76].try_into().expect("4 bytes"));
+        let surplus = u64::from_le_bytes(bytes[76..84].try_into().expect("8 bytes"));
+        let mut book_root = [0u8; 32];
+        book_root.copy_from_slice(&bytes[84..116]);
+        let mut fill_root = [0u8; 32];
+        fill_root.copy_from_slice(&bytes[116..148]);
+        let orders_slice = &bytes[148..148 + 3 * n];
+        let fills_slice = &bytes[148 + 3 * n..];
+        let mut orders = Vec::with_capacity(n);
+        for (slot, chunk) in orders_slice.chunks_exact(3).enumerate() {
+            let o = Order::from_wire_bytes([chunk[0], chunk[1], chunk[2]])
+                .map_err(|_| DarkFbaError::InvalidOrder { slot })?;
+            orders.push(o);
+        }
+        let fills: Vec<u16> = fills_slice
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let cert = Self {
+            batch_address,
+            salt,
+            orders,
+            fills,
+            price,
+            dual,
+            volume,
+            surplus,
+            book_root,
+            fill_root,
+        };
+        cert.verify()?;
+        Ok(cert)
+    }
+}
+
+/// One custodian's local replicated view `(own = i, next = (i + 1) % 3)` of an `Fp61` wire
+/// authenticated with a `304`-bit `Ext5` SPDZ MAC (`m = alpha * x`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AuthFpLocal {
+    val_own: Fp,
+    val_next: Fp,
+    mac_own: Ext5,
+    mac_next: Ext5,
+}
+
+impl AuthFpLocal {
+    const ZERO: Self = Self {
+        val_own: Fp::ZERO,
+        val_next: Fp::ZERO,
+        mac_own: Ext5::ZERO,
+        mac_next: Ext5::ZERO,
+    };
+
+    #[inline]
+    fn add(self, rhs: Self) -> Self {
+        Self {
+            val_own: self.val_own + rhs.val_own,
+            val_next: self.val_next + rhs.val_next,
+            mac_own: self.mac_own + rhs.mac_own,
+            mac_next: self.mac_next + rhs.mac_next,
+        }
+    }
+
+    #[inline]
+    fn sub(self, rhs: Self) -> Self {
+        Self {
+            val_own: self.val_own - rhs.val_own,
+            val_next: self.val_next - rhs.val_next,
+            mac_own: self.mac_own - rhs.mac_own,
+            mac_next: self.mac_next - rhs.mac_next,
+        }
+    }
+
+    #[inline]
+    fn scale(self, c: Fp) -> Self {
+        Self {
+            val_own: self.val_own * c,
+            val_next: self.val_next * c,
+            mac_own: self.mac_own.mul_base(c),
+            mac_next: self.mac_next.mul_base(c),
+        }
+    }
+}
+
+/// Custodian `i`'s replicated share `(alpha_i, alpha_{(i+1)%3})` of the global `304`-bit `Ext5`
+/// SPDZ MAC key `alpha = alpha_0 + alpha_1 + alpha_2`. No single custodian ever learns `alpha`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ext5MacKeyLocal {
+    alpha_own: Ext5,
+    alpha_next: Ext5,
+}
+
+/// Custodian `i`'s local sealed share of one submitted order slot (bit-decomposed order fields
+/// plus 128-cell one-hot histogram, all authenticated under `Ext5` SPDZ MACs).
+#[derive(Clone)]
+pub struct Ext5OrderShare {
+    qty_bits: [AuthFpLocal; 16],
+    tick_bits: [AuthFpLocal; 6],
+    buy_bit: AuthFpLocal,
+    qty: AuthFpLocal,
+    tick: AuthFpLocal,
+    cells: Box<[AuthFpLocal; CELLS]>,
+    packet_digest: [u8; 32],
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TripleFault {
+    triple_idx: usize,
+    delta_val: Fp,
+    delta_mac: Ext5,
+}
+
+/// One independent custodian holding strictly its own replicated shares `(i, (i+1)%3)` of the
+/// global `Ext5` SPDZ MAC key, pairwise PRG seeds, and all admitted sealed orders.
+#[derive(Clone)]
+pub struct Ext5Custodian {
+    index: usize,
+    epoch: Epoch,
+    mac_key: Ext5MacKeyLocal,
+    unit: AuthFpLocal,
+    orders: Vec<Ext5OrderShare>,
+    tape_own_seed: [u8; 32],
+    tape_next_seed: [u8; 32],
+    triple_fault: Option<TripleFault>,
+}
+
+impl Ext5Custodian {
+    pub fn index(&self) -> usize {
+        self.index
+    }
+
+    pub fn epoch(&self) -> Epoch {
+        self.epoch
+    }
+
+    pub fn order_count(&self) -> usize {
+        self.orders.len()
+    }
+
+    /// Return the per-slot SHA-256 admission packet digest committed by this custodian.
+    pub fn packet_digest(&self, slot: usize) -> Option<[u8; 32]> {
+        self.orders.get(slot).map(|o| o.packet_digest)
+    }
+
+    /// Adversarial helper: tamper with this custodian's `own` `Ext5` MAC share on `orders[slot].qty`.
+    pub fn tamper_order_mac(&mut self, slot: usize, delta: Ext5) {
+        self.orders[slot].qty.mac_own += delta;
+    }
+
+    /// Adversarial helper: tamper with BOTH `own` value and `own` `Ext5` MAC shares on `orders[slot].qty`.
+    pub fn tamper_order_value_and_mac(&mut self, slot: usize, delta_val: Fp, delta_mac: Ext5) {
+        self.orders[slot].qty.val_own += delta_val;
+        self.orders[slot].qty.mac_own += delta_mac;
+    }
+
+    /// Adversarial helper: tamper with this custodian's `own` `Ext5` MAC share on a histogram cell.
+    pub fn tamper_cell_mac(&mut self, slot: usize, cell: usize, delta: Ext5) {
+        self.orders[slot].cells[cell].mac_own += delta;
+    }
+
+    /// Adversarial helper: tamper with this custodian's `own` global `Ext5` SPDZ MAC key share.
+    pub fn tamper_mac_key(&mut self, delta: Ext5) {
+        self.mac_key.alpha_own += delta;
+    }
+
+    /// Adversarial helper: instruct this custodian to inject `(delta_val, delta_mac)` during
+    /// generation of the `triple_idx`-th Beaver triple in `clear_ext5_fba`.
+    pub fn inject_triple_fault(&mut self, triple_idx: usize, delta_val: Fp, delta_mac: Ext5) {
+        self.triple_fault = Some(TripleFault {
+            triple_idx,
+            delta_val,
+            delta_mac,
+        });
+    }
+}
+
+/// Statistics returned alongside a verified `DarkFbaClearingCert`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DarkFbaClearStats {
+    pub num_orders: usize,
+    pub authenticated_muls: usize,
+    pub triples_verified: usize,
+    pub spdz_mac_openings: usize,
+    pub cert_bytes: usize,
+    pub settle_ix_staged_bytes: usize,
+    pub settle_ix_inline_bytes: usize,
+    pub witness_book_bytes: usize,
+}
+
+/// Output of the 3-custodian `Ext5` actively-secure sealed Dark FBA clearing protocol.
+#[derive(Clone, Debug)]
+pub struct DarkFbaClearOutput {
+    pub cert: DarkFbaClearingCert,
+    pub stats: DarkFbaClearStats,
+}
+
+type AuthWire = [AuthFpLocal; 3];
+
+/// Initialize three independent custodians with pairwise PRG seeds and a replicated `304`-bit
+/// `Ext5` SPDZ MAC key `alpha = alpha_0 + alpha_1 + alpha_2` (no single custodian learns `alpha`).
+pub fn setup_ext5_committee(epoch: Epoch, rng: &mut XofRng) -> [Ext5Custodian; 3] {
+    let tape_seeds: [[u8; 32]; 3] = array::from_fn(|_| {
+        let mut s = [0u8; 32];
+        rng.fill(&mut s);
+        s
+    });
+    let alpha_shares: [Ext5; 3] = array::from_fn(|i| {
+        let mut t = RandTape::from_seed(tape_seeds[i]);
+        t.ext5()
+    });
+    let unit_vals = [Fp::ONE, Fp::ZERO, Fp::ZERO];
+    array::from_fn(|i| {
+        let next = (i + 1) % 3;
+        Ext5Custodian {
+            index: i,
+            epoch,
+            mac_key: Ext5MacKeyLocal {
+                alpha_own: alpha_shares[i],
+                alpha_next: alpha_shares[next],
+            },
+            unit: AuthFpLocal {
+                val_own: unit_vals[i],
+                val_next: unit_vals[next],
+                mac_own: alpha_shares[i],
+                mac_next: alpha_shares[next],
+            },
+            orders: Vec::new(),
+            tape_own_seed: tape_seeds[i],
+            tape_next_seed: tape_seeds[next],
+            triple_fault: None,
+        }
+    })
+}
+
+/// Authenticate a 3-party replicated `Fp61` value under the custodians' replicated `Ext5` MAC
+/// key `alpha` via a single replicated 3PC multiplication round (zero trusted dealer: neither the
+/// trader nor any single custodian learns `alpha`).
+fn authenticate_replicated_fp(
+    keys: &[Ext5MacKeyLocal; 3],
+    tapes: &mut [[RandTape; 2]; 3],
+    val_shares: [Fp; 3],
+) -> AuthWire {
+    let mut m_own = [Ext5::ZERO; 3];
+    for i in 0..3 {
+        let j = (i + 1) % 3;
+        let r_own = tapes[i][0].ext5();
+        let r_next = tapes[i][1].ext5();
+        m_own[i] = keys[i].alpha_own.mul_base(val_shares[i] + val_shares[j])
+            + keys[i].alpha_next.mul_base(val_shares[i])
+            + (r_own - r_next);
+    }
+    array::from_fn(|i| {
+        let j = (i + 1) % 3;
+        AuthFpLocal {
+            val_own: val_shares[i],
+            val_next: val_shares[j],
+            mac_own: m_own[i],
+            mac_next: m_own[j],
+        }
+    })
+}
+
+fn split_fp_shares(v: Fp, rng: &mut XofRng) -> [Fp; 3] {
+    let s0 = rng.fp();
+    let s1 = rng.fp();
+    [s0, s1, v - s0 - s1]
+}
+
+fn derive_sub_seed(base: &[u8; 32], domain: &[u8], tag: u64) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(domain);
+    h.update(base);
+    h.update(tag.to_le_bytes());
+    h.finalize().into()
+}
+
+fn compute_ext5_packet_digest(
+    epoch: Epoch,
+    slot: usize,
+    party: usize,
+    qty: AuthFpLocal,
+    tick: AuthFpLocal,
+    buy_bit: AuthFpLocal,
+    cells: &[AuthFpLocal; CELLS],
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"dsig/dark-fba/ext5-packet/v1");
+    h.update(epoch[0].to_le_bytes());
+    h.update(epoch[1].to_le_bytes());
+    h.update((slot as u64).to_le_bytes());
+    h.update((party as u64).to_le_bytes());
+    for w in [qty, tick, buy_bit] {
+        h.update(w.val_own.to_bytes());
+        h.update(w.val_next.to_bytes());
+        h.update(w.mac_own.to_bytes());
+        h.update(w.mac_next.to_bytes());
+    }
+    for c in cells {
+        h.update(c.val_own.to_bytes());
+        h.update(c.mac_own.to_bytes());
+    }
+    h.finalize().into()
+}
+
+/// Submit one sealed limit order to the 3-custodian committee: the trader splits its order bits
+/// and 128-cell one-hot histogram into additive `Fp61` shares, and the 3 custodians authenticate
+/// every share under their replicated `304`-bit `Ext5` SPDZ MAC key.
+pub fn ingest_sealed_order(
+    custodians: &mut [Ext5Custodian; 3],
+    order: Order,
+    rng: &mut XofRng,
+) -> Result<(), DarkFbaError> {
+    let slot = custodians[0].orders.len();
+    if slot >= DREGGFERENCE_FBA_MAX_ORDERS
+        || custodians.iter().enumerate().any(|(i, c)| {
+            c.index != i || c.orders.len() != slot || c.epoch != custodians[0].epoch
+        })
+    {
+        return Err(DarkFbaError::InvalidBatchSize);
+    }
+    order
+        .to_wire_bytes()
+        .map_err(|_| DarkFbaError::InvalidOrder { slot })?;
+
+    let keys: [Ext5MacKeyLocal; 3] = array::from_fn(|i| custodians[i].mac_key);
+    let mut tapes: [[RandTape; 2]; 3] = array::from_fn(|i| {
+        [
+            RandTape::from_seed(derive_sub_seed(
+                &custodians[i].tape_own_seed,
+                b"dsig/dark-fba/ingest/v1",
+                slot as u64,
+            )),
+            RandTape::from_seed(derive_sub_seed(
+                &custodians[i].tape_next_seed,
+                b"dsig/dark-fba/ingest/v1",
+                slot as u64,
+            )),
+        ]
+    });
+
+    let qty_bits_w: [AuthWire; 16] = array::from_fn(|b| {
+        let bit = Fp::new(u64::from((order.quantity >> b) & 1));
+        authenticate_replicated_fp(&keys, &mut tapes, split_fp_shares(bit, rng))
+    });
+    let tick_bits_w: [AuthWire; 6] = array::from_fn(|b| {
+        let bit = Fp::new(u64::from((order.tick >> b) & 1));
+        authenticate_replicated_fp(&keys, &mut tapes, split_fp_shares(bit, rng))
+    });
+    let buy_bit_w = authenticate_replicated_fp(
+        &keys,
+        &mut tapes,
+        split_fp_shares(Fp::new(u64::from(order.buy)), rng),
+    );
+    let qty_w = authenticate_replicated_fp(
+        &keys,
+        &mut tapes,
+        split_fp_shares(Fp::new(u64::from(order.quantity)), rng),
+    );
+    let tick_w = authenticate_replicated_fp(
+        &keys,
+        &mut tapes,
+        split_fp_shares(Fp::new(u64::from(order.tick)), rng),
+    );
+
+    let active_cell = usize::from(order.buy) * K + usize::from(order.tick);
+    let mut cells_by_party: [Box<[AuthFpLocal; CELLS]>; 3] =
+        array::from_fn(|_| Box::new([AuthFpLocal::ZERO; CELLS]));
+    for cell in 0..CELLS {
+        let v = if cell == active_cell {
+            Fp::new(u64::from(order.quantity))
+        } else {
+            Fp::ZERO
+        };
+        let w = authenticate_replicated_fp(&keys, &mut tapes, split_fp_shares(v, rng));
+        for i in 0..3 {
+            cells_by_party[i][cell] = w[i];
+        }
+    }
+
+    let epoch = custodians[0].epoch;
+    let [c0, c1, c2] = cells_by_party;
+    for (i, cells) in [c0, c1, c2].into_iter().enumerate() {
+        let digest = compute_ext5_packet_digest(
+            epoch,
+            slot,
+            i,
+            qty_w[i],
+            tick_w[i],
+            buy_bit_w[i],
+            &cells,
+        );
+        custodians[i].orders.push(Ext5OrderShare {
+            qty_bits: array::from_fn(|b| qty_bits_w[b][i]),
+            tick_bits: array::from_fn(|b| tick_bits_w[b][i]),
+            buy_bit: buy_bit_w[i],
+            qty: qty_w[i],
+            tick: tick_w[i],
+            cells,
+            packet_digest: digest,
+        });
+    }
+    Ok(())
+}
+
+/// Active-malicious 3-custodian `Ext5` (`304`-bit SPDZ MAC) MPC session.
+struct Ext5Session {
+    keys: [Ext5MacKeyLocal; 3],
+    unit: AuthWire,
+    tapes: [[RandTape; 2]; 3],
+    faults: [Option<TripleFault>; 3],
+    triples: Vec<(AuthWire, AuthWire, AuthWire)>,
+    triple_cursor: usize,
+    total_triples_generated: usize,
+    authenticated_muls: usize,
+    open_seq: u64,
+    /// Deferred masked Beaver openings `(eps, del)` awaiting batched `304`-bit `Ext5` SPDZ MAC flush.
+    pending_mac: Vec<AuthWire>,
+}
+
+impl Ext5Session {
+    fn new(custodians: &[Ext5Custodian; 3], batch_address: &[u8; 32], salt: &[u8; 32]) -> Self {
+        let mut session_tag_h = Sha256::new();
+        session_tag_h.update(b"dsig/dark-fba/ext5-session/v1");
+        session_tag_h.update(batch_address);
+        session_tag_h.update(salt);
+        let tag_bytes: [u8; 32] = session_tag_h.finalize().into();
+        let tag = u64::from_le_bytes(tag_bytes[0..8].try_into().expect("8 bytes"));
+        let tapes = array::from_fn(|i| {
+            [
+                RandTape::from_seed(derive_sub_seed(
+                    &custodians[i].tape_own_seed,
+                    b"dsig/dark-fba/session/v1",
+                    tag,
+                )),
+                RandTape::from_seed(derive_sub_seed(
+                    &custodians[i].tape_next_seed,
+                    b"dsig/dark-fba/session/v1",
+                    tag,
+                )),
+            ]
+        });
+        Self {
+            keys: array::from_fn(|i| custodians[i].mac_key),
+            unit: array::from_fn(|i| custodians[i].unit),
+            tapes,
+            faults: array::from_fn(|i| custodians[i].triple_fault),
+            triples: Vec::new(),
+            triple_cursor: 0,
+            total_triples_generated: 0,
+            authenticated_muls: 0,
+            open_seq: 0,
+            pending_mac: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn zero_wire(&self) -> AuthWire {
+        [AuthFpLocal::ZERO; 3]
+    }
+
+    #[inline]
+    fn public_wire(&self, c: Fp) -> AuthWire {
+        self.scale_wire(self.unit, c)
+    }
+
+    #[inline]
+    fn add_wire(&self, a: AuthWire, b: AuthWire) -> AuthWire {
+        array::from_fn(|i| a[i].add(b[i]))
+    }
+
+    #[inline]
+    fn sub_wire(&self, a: AuthWire, b: AuthWire) -> AuthWire {
+        array::from_fn(|i| a[i].sub(b[i]))
+    }
+
+    #[inline]
+    fn scale_wire(&self, a: AuthWire, c: Fp) -> AuthWire {
+        array::from_fn(|i| a[i].scale(c))
+    }
+
+    #[inline]
+    fn add_public(&self, a: AuthWire, c: Fp) -> AuthWire {
+        self.add_wire(a, self.public_wire(c))
+    }
+
+    #[inline]
+    fn not_bit(&self, b: AuthWire) -> AuthWire {
+        self.sub_wire(self.unit, b)
+    }
+
+    /// Replicated 3-party random `Ext5` coin drawn from pairwise tapes (no single custodian
+    /// predicts it, and all 3 pairs agree on its value).
+    fn joint_ext5_coin(&mut self) -> Ext5 {
+        let mut own = [Ext5::ZERO; 3];
+        for i in 0..3 {
+            own[i] = self.tapes[i][0].ext5();
+            let _next = self.tapes[i][1].ext5();
+        }
+        own[0] + own[1] + own[2]
+    }
+
+    /// Open masked intermediate Beaver differences `(eps, del)`: immediately enforces 3-pair
+    /// replicated overlap on every wire and queues the wires for the next batched `304`-bit
+    /// `Ext5` SPDZ MAC flush (or flushes immediately if any overlap fails or the chunk reaches
+    /// `65_536` wires). Mirrors standard SPDZ postponed MAC verification (`spdz_batch_mac_check_sound`).
+    fn open_masked_and_defer(
+        &mut self,
+        wires: &[AuthWire],
+        phase: TamperPhase,
+    ) -> Result<Vec<Fp>, DarkFbaError> {
+        let keys_ok = (0..3).all(|i| self.keys[i].alpha_next == self.keys[(i + 1) % 3].alpha_own);
+        let wires_ok = keys_ok
+            && wires.iter().all(|w| {
+                w[0].val_next == w[1].val_own
+                    && w[1].val_next == w[2].val_own
+                    && w[2].val_next == w[0].val_own
+                    && w[0].mac_next == w[1].mac_own
+                    && w[1].mac_next == w[2].mac_own
+                    && w[2].mac_next == w[0].mac_own
+            });
+        if !wires_ok || self.pending_mac.len() + wires.len() >= 65_536 {
+            return self.open_batch_and_verify(wires, phase);
+        }
+        self.pending_mac.extend_from_slice(wires);
+        Ok(wires
+            .iter()
+            .map(|w| w[0].val_own + w[1].val_own + w[2].val_own)
+            .collect())
+    }
+
+    /// Open a batch of authenticated `Fp61` wires together with all pending deferred Beaver
+    /// openings, running full 3-pair replicated consistency AND zero-`alpha`-leakage `304`-bit
+    /// `Ext5` SPDZ MAC verification. Aborts and uniquely identifies any deviating custodian `c in 0..3`.
+    fn open_batch_and_verify(
+        &mut self,
+        wires: &[AuthWire],
+        phase: TamperPhase,
+    ) -> Result<Vec<Fp>, DarkFbaError> {
+        self.open_seq += 1;
+        let seq = self.open_seq;
+        let r_coin = self.joint_ext5_coin();
+        let pending = std::mem::take(&mut self.pending_mac);
+        let pending_len = pending.len();
+        let total_len = 1 + pending_len + wires.len();
+
+        let mut pair_vals: [Option<Vec<Fp>>; 3] = [None, None, None];
+        for excluded in 0..3 {
+            let p1 = (excluded + 1) % 3;
+            let p2 = (excluded + 2) % 3;
+            if self.keys[p1].alpha_next != self.keys[p2].alpha_own {
+                continue;
+            }
+            let mut overlap_ok = true;
+            let mut vals = Vec::with_capacity(total_len);
+            let mut b3 = blake3::Hasher::new();
+            for k in 0..total_len {
+                let w = if k == 0 {
+                    &self.unit
+                } else if k <= pending_len {
+                    &pending[k - 1]
+                } else {
+                    &wires[k - 1 - pending_len]
+                };
+                if w[p1].val_next != w[p2].val_own || w[p1].mac_next != w[p2].mac_own {
+                    overlap_ok = false;
+                    break;
+                }
+                let v = w[p1].val_own + w[p2].val_own + w[p2].val_next;
+                b3.update(&v.to_bytes());
+                vals.push(v);
+            }
+            if !overlap_ok || vals[0] != Fp::ONE {
+                continue;
+            }
+
+            let mut fs = Transcript::new(b"dsig/dark-fba/spdz-mac/v1");
+            fs.absorb(b"seq", &seq.to_le_bytes());
+            fs.absorb(b"coin", &r_coin.to_bytes());
+            fs.absorb(b"vals_b3", b3.finalize().as_bytes());
+            let chi = fs.challenge_ext();
+
+            // Compute replicated MAC check shares WITHOUT ever reconstructing `alpha`:
+            // chk = sum_k chi^k * (mac_k - alpha * v_k).
+            let mut chk_p1_own = Ext5::ZERO;
+            let mut chk_p1_next = Ext5::ZERO;
+            let mut chk_p2_own = Ext5::ZERO;
+            let mut chk_p2_next = Ext5::ZERO;
+            let mut pow = Ext5::ONE;
+            for k in 0..total_len {
+                let w = if k == 0 {
+                    &self.unit
+                } else if k <= pending_len {
+                    &pending[k - 1]
+                } else {
+                    &wires[k - 1 - pending_len]
+                };
+                let vk = vals[k];
+                let d_p1_own = w[p1].mac_own - self.keys[p1].alpha_own.mul_base(vk);
+                let d_p1_next = w[p1].mac_next - self.keys[p1].alpha_next.mul_base(vk);
+                let d_p2_own = w[p2].mac_own - self.keys[p2].alpha_own.mul_base(vk);
+                let d_p2_next = w[p2].mac_next - self.keys[p2].alpha_next.mul_base(vk);
+                chk_p1_own += pow * d_p1_own;
+                chk_p1_next += pow * d_p1_next;
+                chk_p2_own += pow * d_p2_own;
+                chk_p2_next += pow * d_p2_next;
+                pow *= chi;
+            }
+            if chk_p1_next != chk_p2_own {
+                continue;
+            }
+            if chk_p1_own + chk_p2_own + chk_p2_next == Ext5::ZERO {
+                pair_vals[excluded] = Some(vals[1 + pending_len..].to_vec());
+            }
+        }
+
+        let passing: Vec<usize> = (0..3).filter(|&e| pair_vals[e].is_some()).collect();
+        match passing.as_slice() {
+            [0, 1, 2] => {
+                let v0 = pair_vals[0].take().expect("present");
+                let v1 = pair_vals[1].as_ref().expect("present");
+                let v2 = pair_vals[2].as_ref().expect("present");
+                if &v0 == v1 && v1 == v2 {
+                    Ok(v0)
+                } else if v1 == v2 {
+                    Err(DarkFbaError::TamperedCustodian { custodian: 0, phase })
+                } else if &v0 == v2 {
+                    Err(DarkFbaError::TamperedCustodian { custodian: 1, phase })
+                } else if &v0 == v1 {
+                    Err(DarkFbaError::TamperedCustodian { custodian: 2, phase })
+                } else {
+                    Err(DarkFbaError::MultiCustodianDeviation { phase })
+                }
+            }
+            &[corrupt] => Err(DarkFbaError::TamperedCustodian {
+                custodian: corrupt,
+                phase,
+            }),
+            _ => Err(DarkFbaError::MultiCustodianDeviation { phase }),
+        }
+    }
+
+    /// Generate and `304`-bit `Ext5`-sacrifice-verify a chunk of authenticated Beaver triples
+    /// `([a], [b], [c = a * b])`. On any deviation, runs the zero-leakage random-triple dispute
+    /// resolver to pinpoint the exact cheating custodian `c in 0..3`.
+    fn refill_triples(&mut self, min_needed: usize) -> Result<(), DarkFbaError> {
+        let count = min_needed.max(TRIPLE_CHUNK);
+        let base_idx = self.total_triples_generated;
+
+        let mut a_sh = Vec::with_capacity(count);
+        let mut b_sh = Vec::with_capacity(count);
+        let mut c_sh = Vec::with_capacity(count);
+        let mut r_prod = Vec::with_capacity(count);
+        let mut r_mac_a = Vec::with_capacity(count);
+        let mut r_mac_b = Vec::with_capacity(count);
+        let mut r_mac_c = Vec::with_capacity(count);
+        let mut triples = Vec::with_capacity(count);
+
+        for k in 0..count {
+            let global_k = base_idx + k;
+            let a_own: [Fp; 3] = array::from_fn(|i| {
+                let v = self.tapes[i][0].fp();
+                let _ = self.tapes[i][1].fp();
+                v
+            });
+            let b_own: [Fp; 3] = array::from_fn(|i| {
+                let v = self.tapes[i][0].fp();
+                let _ = self.tapes[i][1].fp();
+                v
+            });
+            let rp_own: [Fp; 3] = array::from_fn(|i| {
+                let v = self.tapes[i][0].fp();
+                let _ = self.tapes[i][1].fp();
+                v
+            });
+            let mut c_own: [Fp; 3] = array::from_fn(|i| {
+                let j = (i + 1) % 3;
+                a_own[i] * (b_own[i] + b_own[j]) + a_own[j] * b_own[i] + (rp_own[i] - rp_own[j])
+            });
+            for i in 0..3 {
+                if let Some(f) = self.faults[i]
+                    && f.triple_idx == global_k
+                {
+                    c_own[i] += f.delta_val;
+                }
+            }
+
+            let draw_ext_mask = |tapes: &mut [[RandTape; 2]; 3]| -> [Ext5; 3] {
+                array::from_fn(|i| {
+                    let v = tapes[i][0].ext5();
+                    let _ = tapes[i][1].ext5();
+                    v
+                })
+            };
+            let ra = draw_ext_mask(&mut self.tapes);
+            let rb = draw_ext_mask(&mut self.tapes);
+            let rc = draw_ext_mask(&mut self.tapes);
+
+            let make_mac = |vals: [Fp; 3], masks: [Ext5; 3], keys: &[Ext5MacKeyLocal; 3]| -> [Ext5; 3] {
+                array::from_fn(|i| {
+                    let j = (i + 1) % 3;
+                    keys[i].alpha_own.mul_base(vals[i] + vals[j])
+                        + keys[i].alpha_next.mul_base(vals[i])
+                        + (masks[i] - masks[j])
+                })
+            };
+            let ma = make_mac(a_own, ra, &self.keys);
+            let mb = make_mac(b_own, rb, &self.keys);
+            let mut mc = make_mac(c_own, rc, &self.keys);
+            for i in 0..3 {
+                if let Some(f) = self.faults[i]
+                    && f.triple_idx == global_k
+                {
+                    mc[i] += f.delta_mac;
+                }
+            }
+
+            let pack = |vs: [Fp; 3], ms: [Ext5; 3]| -> AuthWire {
+                array::from_fn(|i| {
+                    let j = (i + 1) % 3;
+                    AuthFpLocal {
+                        val_own: vs[i],
+                        val_next: vs[j],
+                        mac_own: ms[i],
+                        mac_next: ms[j],
+                    }
+                })
+            };
+            a_sh.push(a_own);
+            b_sh.push(b_own);
+            c_sh.push(c_own);
+            r_prod.push(rp_own);
+            r_mac_a.push(ra);
+            r_mac_b.push(rb);
+            r_mac_c.push(rc);
+            triples.push((pack(a_own, ma), pack(b_own, mb), pack(c_own, mc)));
+        }
+
+        // Step 1: 304-bit Ext5 batched Beaver-triple sacrifice check:
+        //   w = sum_k u_k * b_k,  d_k = chi^{k+1} * a_k + u_k,
+        //   check = sum_k chi^{k+1} * c_k + w - sum_k d_k * b_k == 0.
+        let mut u_sh = Vec::with_capacity(count);
+        let mut w_own = [Ext5::ZERO; 3];
+        for k in 0..count {
+            let u_own: [Ext5; 3] = array::from_fn(|i| {
+                let v = self.tapes[i][0].ext5();
+                let _ = self.tapes[i][1].ext5();
+                v
+            });
+            for i in 0..3 {
+                let j = (i + 1) % 3;
+                w_own[i] += u_own[i].mul_base(b_sh[k][i] + b_sh[k][j])
+                    + u_own[j].mul_base(b_sh[k][i]);
+            }
+            u_sh.push(u_own);
+        }
+        let rw: [Ext5; 3] = array::from_fn(|i| {
+            let v = self.tapes[i][0].ext5();
+            let _ = self.tapes[i][1].ext5();
+            v
+        });
+        for i in 0..3 {
+            w_own[i] += rw[i] - rw[(i + 1) % 3];
+        }
+
+        let chi = self.joint_ext5_coin();
+        let mut check_own = w_own;
+        // Also batch-verify every triple's Ext5 MAC WITHOUT opening `alpha` or `(a, b, c)`
+        // by masking linear combinations with fresh authenticated random Ext5 elements.
+        let mask_val: [Ext5; 3] = array::from_fn(|i| {
+            let v = self.tapes[i][0].ext5();
+            let _ = self.tapes[i][1].ext5();
+            v
+        });
+        let mask_r: [Ext5; 3] = array::from_fn(|i| {
+            let v = self.tapes[i][0].ext5();
+            let _ = self.tapes[i][1].ext5();
+            v
+        });
+        let mask_mac: [Ext5; 3] = array::from_fn(|i| {
+            let j = (i + 1) % 3;
+            self.keys[i].alpha_own * (mask_val[i] + mask_val[j])
+                + self.keys[i].alpha_next * mask_val[i]
+                + (mask_r[i] - mask_r[j])
+        });
+        let mut comb_val_own = mask_val;
+        let mut comb_mac_own = mask_mac;
+        let gamma_b = chi.square();
+        let gamma_c = gamma_b * chi;
+
+        let mut pow = chi;
+        for k in 0..count {
+            let d_pub = pow.mul_base(a_sh[k][0] + a_sh[k][1] + a_sh[k][2])
+                + (u_sh[k][0] + u_sh[k][1] + u_sh[k][2]);
+            for i in 0..3 {
+                check_own[i] += pow.mul_base(c_sh[k][i]) - d_pub.mul_base(b_sh[k][i]);
+                let (wa, wb, wc) = (&triples[k].0[i], &triples[k].1[i], &triples[k].2[i]);
+                let p_b = pow * gamma_b;
+                let p_c = pow * gamma_c;
+                comb_val_own[i] +=
+                    pow.mul_base(wa.val_own) + p_b.mul_base(wb.val_own) + p_c.mul_base(wc.val_own);
+                comb_mac_own[i] += pow * wa.mac_own + p_b * wb.mac_own + p_c * wc.mac_own;
+            }
+            pow *= chi;
+        }
+
+        let sacrifice_ok = (check_own[0] + check_own[1] + check_own[2]) == Ext5::ZERO;
+        let comb_val_pub = comb_val_own[0] + comb_val_own[1] + comb_val_own[2];
+        // Zero-alpha-leakage batched MAC check across all 3 custodian pairs:
+        let mut mac_pair_ok = [false; 3];
+        for excluded in 0..3 {
+            let p1 = (excluded + 1) % 3;
+            let p2 = (excluded + 2) % 3;
+            if self.keys[p1].alpha_next != self.keys[p2].alpha_own {
+                continue;
+            }
+            let r_p1 = comb_mac_own[p1] - self.keys[p1].alpha_own * comb_val_pub;
+            let r_p2 = comb_mac_own[p2] - self.keys[p2].alpha_own * comb_val_pub;
+            let r_ex = comb_mac_own[excluded] - self.keys[p2].alpha_next * comb_val_pub;
+            mac_pair_ok[excluded] = (r_p1 + r_p2 + r_ex) == Ext5::ZERO;
+        }
+        let mac_ok = mac_pair_ok.iter().all(|&ok| ok);
+
+        if !sacrifice_ok || !mac_ok {
+            // Zero-leakage random-triple dispute resolution: opening the random Beaver triples'
+            // pairwise inputs leaks zero bits of any secret order and pinpoints the cheater.
+            let mut blamed = [false; 3];
+            for k in 0..count {
+                for i in 0..3 {
+                    let j = (i + 1) % 3;
+                    let exp_c = a_sh[k][i] * (b_sh[k][i] + b_sh[k][j])
+                        + a_sh[k][j] * b_sh[k][i]
+                        + (r_prod[k][i] - r_prod[k][j]);
+                    if c_sh[k][i] != exp_c {
+                        blamed[i] = true;
+                    }
+                    let exp_mc = self.keys[i].alpha_own.mul_base(exp_c + c_sh[k][j])
+                        + self.keys[i].alpha_next.mul_base(exp_c)
+                        + (r_mac_c[k][i] - r_mac_c[k][j]);
+                    if triples[k].2[i].mac_own != exp_mc {
+                        blamed[i] = true;
+                    }
+                    let exp_ma = self.keys[i].alpha_own.mul_base(a_sh[k][i] + a_sh[k][j])
+                        + self.keys[i].alpha_next.mul_base(a_sh[k][i])
+                        + (r_mac_a[k][i] - r_mac_a[k][j]);
+                    if triples[k].0[i].mac_own != exp_ma {
+                        blamed[i] = true;
+                    }
+                    let exp_mb = self.keys[i].alpha_own.mul_base(b_sh[k][i] + b_sh[k][j])
+                        + self.keys[i].alpha_next.mul_base(b_sh[k][i])
+                        + (r_mac_b[k][i] - r_mac_b[k][j]);
+                    if triples[k].1[i].mac_own != exp_mb {
+                        blamed[i] = true;
+                    }
+                }
+            }
+            let accused: Vec<usize> = (0..3).filter(|&i| blamed[i]).collect();
+            if accused.len() == 1 {
+                return Err(DarkFbaError::TamperedCustodian {
+                    custodian: accused[0],
+                    phase: TamperPhase::BeaverTripleSacrifice,
+                });
+            }
+            // Fallback to key-pair check if a custodian corrupted `mac_key` directly.
+            let passing: Vec<usize> = (0..3).filter(|&e| mac_pair_ok[e]).collect();
+            if passing.len() == 1 {
+                return Err(DarkFbaError::TamperedCustodian {
+                    custodian: passing[0],
+                    phase: TamperPhase::SpdzMacCheck,
+                });
+            }
+            return Err(DarkFbaError::MultiCustodianDeviation {
+                phase: TamperPhase::BeaverTripleSacrifice,
+            });
+        }
+
+        self.total_triples_generated += count;
+        self.triples = triples;
+        self.triple_cursor = 0;
+        Ok(())
+    }
+
+    fn take_triples(&mut self, n: usize) -> Result<Vec<(AuthWire, AuthWire, AuthWire)>, DarkFbaError> {
+        let mut out = Vec::with_capacity(n);
+        while out.len() < n {
+            if self.triple_cursor == self.triples.len() {
+                self.refill_triples(n - out.len())?;
+            }
+            let take = (self.triples.len() - self.triple_cursor).min(n - out.len());
+            out.extend_from_slice(&self.triples[self.triple_cursor..self.triple_cursor + take]);
+            self.triple_cursor += take;
+        }
+        Ok(out)
+    }
+
+    /// Batched actively-secure authenticated multiplication over `Fp61` with `Ext5` SPDZ MACs.
+    fn mul_batch(&mut self, xs: &[AuthWire], ys: &[AuthWire]) -> Result<Vec<AuthWire>, DarkFbaError> {
+        debug_assert_eq!(xs.len(), ys.len());
+        let n = xs.len();
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let triples = self.take_triples(n)?;
+        let mut to_open = Vec::with_capacity(2 * n);
+        for k in 0..n {
+            to_open.push(self.sub_wire(xs[k], triples[k].0));
+            to_open.push(self.sub_wire(ys[k], triples[k].1));
+        }
+        let opened = self.open_masked_and_defer(&to_open, TamperPhase::SpdzMacCheck)?;
+        self.authenticated_muls += n;
+
+        let mut out = Vec::with_capacity(n);
+        for k in 0..n {
+            let eps = opened[2 * k];
+            let del = opened[2 * k + 1];
+            let (a, b, c) = triples[k];
+            let z = self.add_wire(
+                self.add_wire(c, self.scale_wire(b, eps)),
+                self.add_public(self.scale_wire(a, del), eps * del),
+            );
+            out.push(z);
+        }
+        Ok(out)
+    }
+
+    fn mul_one(&mut self, x: AuthWire, y: AuthWire) -> Result<AuthWire, DarkFbaError> {
+        Ok(self.mul_batch(&[x], &[y])?[0])
+    }
+
+    /// Vectorized `select` on equal-length bit vectors (1 batched multiplication round!).
+    fn select_bits(
+        &mut self,
+        cond: AuthWire,
+        yes: &[AuthWire],
+        no: &[AuthWire],
+    ) -> Result<Vec<AuthWire>, DarkFbaError> {
+        let k = yes.len();
+        let conds = vec![cond; k];
+        let diffs: Vec<AuthWire> = (0..k).map(|j| self.sub_wire(yes[j], no[j])).collect();
+        let prods = self.mul_batch(&conds, &diffs)?;
+        Ok((0..k).map(|j| self.add_wire(no[j], prods[j])).collect())
+    }
+
+    /// Authenticate a single custodian-owned bit `bit_val in {0, 1}` held exclusively by
+    /// custodians `owner` and `(owner + 2) % 3` (custodian `(owner + 1) % 3` sees zero!).
+    fn auth_owner_bit(&mut self, owner: usize, bit_val: u64) -> AuthWire {
+        let mut vals = [Fp::ZERO; 3];
+        vals[owner] = Fp::new(bit_val);
+        authenticate_replicated_fp(&self.keys, &mut self.tapes, vals)
+    }
+
+    /// Batched subtraction of a public constant `c` from `m` lanes of `width`-bit authenticated
+    /// vectors (`width = a_lanes[0].len()`), returning `(diff_lanes, borrow_out_per_lane)`.
+    /// Uses only 1 authenticated multiplication per bit per lane because `c`'s bits are public.
+    fn sub_pub_const_batch(
+        &mut self,
+        a_lanes: &[Vec<AuthWire>],
+        c: u64,
+    ) -> Result<(Vec<Vec<AuthWire>>, Vec<AuthWire>), DarkFbaError> {
+        let m = a_lanes.len();
+        let width = a_lanes[0].len();
+        let two = Fp::new(2);
+        let mut diffs = vec![vec![self.zero_wire(); width]; m];
+        let mut bw = vec![self.zero_wire(); m];
+        for j in 0..width {
+            let pj = ((c >> j) & 1) == 1;
+            if j == 0 {
+                for idx in 0..m {
+                    let a = a_lanes[idx][0];
+                    if pj {
+                        let not_a = self.not_bit(a);
+                        diffs[idx][0] = not_a;
+                        bw[idx] = not_a;
+                    } else {
+                        diffs[idx][0] = a;
+                        bw[idx] = self.zero_wire();
+                    }
+                }
+            } else {
+                let eq_col: Vec<AuthWire> = (0..m)
+                    .map(|idx| {
+                        let a = a_lanes[idx][j];
+                        if pj { a } else { self.not_bit(a) }
+                    })
+                    .collect();
+                let eb = self.mul_batch(&eq_col, &bw)?;
+                for idx in 0..m {
+                    let eq = eq_col[idx];
+                    let b_in = bw[idx];
+                    diffs[idx][j] = self.add_wire(
+                        self.sub_wire(self.sub_wire(self.unit, eq), b_in),
+                        self.scale_wire(eb[idx], two),
+                    );
+                    bw[idx] = if pj {
+                        self.add_wire(self.not_bit(a_lanes[idx][j]), eb[idx])
+                    } else {
+                        eb[idx]
+                    };
+                }
+            }
+        }
+        Ok((diffs, bw))
+    }
+
+    /// Vectorized `select` across `m` independent lanes of `width`-bit vectors in 1 batched round.
+    fn select_bits_batch(
+        &mut self,
+        conds: &[AuthWire],
+        yes_lanes: &[Vec<AuthWire>],
+        no_lanes: &[Vec<AuthWire>],
+    ) -> Result<Vec<Vec<AuthWire>>, DarkFbaError> {
+        let m = conds.len();
+        let width = yes_lanes[0].len();
+        let mut c_flat = Vec::with_capacity(m * width);
+        let mut d_flat = Vec::with_capacity(m * width);
+        for idx in 0..m {
+            for j in 0..width {
+                c_flat.push(conds[idx]);
+                d_flat.push(self.sub_wire(yes_lanes[idx][j], no_lanes[idx][j]));
+            }
+        }
+        let prods = self.mul_batch(&c_flat, &d_flat)?;
+        let mut out = Vec::with_capacity(m);
+        for idx in 0..m {
+            let mut row = Vec::with_capacity(width);
+            for j in 0..width {
+                row.push(self.add_wire(no_lanes[idx][j], prods[idx * width + j]));
+            }
+            out.push(row);
+        }
+        Ok(out)
+    }
+
+    /// Exact zero-leakage `Fp61` (`P = 2^61 - 2^54 + 1`) bit decomposition of a batch of
+    /// `AuthWire` values known to lie in `[0, 2^VOLUME_BITS)`. Sums the 3 canonical shares in
+    /// 63-bit binary (`CSA + ripple`) and conditionally subtracts `P` twice, mirroring
+    /// `dark_fba::field_value` completely inside `Ext5`-MAC authenticated MPC!
+    fn fp61_to_bits_batch(
+        &mut self,
+        xs: &[AuthWire],
+    ) -> Result<Vec<[AuthWire; VOLUME_BITS]>, DarkFbaError> {
+        let m = xs.len();
+        if m == 0 {
+            return Ok(Vec::new());
+        }
+        let mut share_bits: Vec<[[AuthWire; 61]; 3]> = Vec::with_capacity(m);
+        let mut all_bits = Vec::with_capacity(m * 3 * 61);
+        let mut recomp_diffs = Vec::with_capacity(m);
+
+        let mut input_overlap_ok = [true; 3];
+        for excluded in 0..3 {
+            let p1 = (excluded + 1) % 3;
+            let p2 = (excluded + 2) % 3;
+            for w in xs {
+                if w[p1].val_next != w[p2].val_own || w[p1].mac_next != w[p2].mac_own {
+                    input_overlap_ok[excluded] = false;
+                    break;
+                }
+            }
+        }
+        if !input_overlap_ok.iter().all(|&ok| ok) {
+            let masks: Vec<AuthWire> = (0..m)
+                .map(|_| {
+                    let s: [Fp; 3] = array::from_fn(|i| {
+                        let v = self.tapes[i][0].fp();
+                        let _ = self.tapes[i][1].fp();
+                        v
+                    });
+                    authenticate_replicated_fp(&self.keys, &mut self.tapes, s)
+                })
+                .collect();
+            let masked: Vec<AuthWire> = (0..m).map(|idx| self.add_wire(xs[idx], masks[idx])).collect();
+            let _ = self.open_batch_and_verify(&masked, TamperPhase::SpdzMacCheck)?;
+            return Err(DarkFbaError::MultiCustodianDeviation {
+                phase: TamperPhase::SpdzMacCheck,
+            });
+        }
+
+        for w in xs {
+            let mut sum_fp = self.zero_wire();
+            let party_bits: [[AuthWire; 61]; 3] = array::from_fn(|owner| {
+                let raw = w[owner].val_own.value();
+                array::from_fn(|j| {
+                    let bw = self.auth_owner_bit(owner, (raw >> j) & 1);
+                    all_bits.push(bw);
+                    sum_fp = self.add_wire(sum_fp, self.scale_wire(bw, Fp::new(1u64 << j)));
+                    bw
+                })
+            });
+            recomp_diffs.push(self.sub_wire(sum_fp, *w));
+            share_bits.push(party_bits);
+        }
+
+        // Verify every extracted bit satisfies `b * (1 - b) == 0` AND `sum 2^j b_{i,j} == x`.
+        let one_minus: Vec<AuthWire> = all_bits.iter().map(|&b| self.not_bit(b)).collect();
+        let bit_errs = self.mul_batch(&all_bits, &one_minus)?;
+        let mut checks = bit_errs;
+        checks.extend(recomp_diffs);
+        let opened = self.open_batch_and_verify(&checks, TamperPhase::SpdzMacCheck)?;
+        if opened.iter().any(|&v| v != Fp::ZERO) {
+            return Err(DarkFbaError::MultiCustodianDeviation {
+                phase: TamperPhase::SpdzMacCheck,
+            });
+        }
+
+        // Step 1: Carry-Save Adder (CSA) reducing `x0 + x1 + x2` to two 62-bit integers `(A, B)`.
+        let total_pos = m * 61;
+        let mut p_vec = Vec::with_capacity(total_pos);
+        let mut q_vec = Vec::with_capacity(total_pos);
+        let mut r_vec = Vec::with_capacity(total_pos);
+        for sb in &share_bits {
+            for j in 0..61 {
+                p_vec.push(sb[0][j]);
+                q_vec.push(sb[1][j]);
+                r_vec.push(sb[2][j]);
+            }
+        }
+        let mut lhs1 = Vec::with_capacity(3 * total_pos);
+        let mut rhs1 = Vec::with_capacity(3 * total_pos);
+        lhs1.extend_from_slice(&p_vec);
+        rhs1.extend_from_slice(&q_vec);
+        lhs1.extend_from_slice(&q_vec);
+        rhs1.extend_from_slice(&r_vec);
+        lhs1.extend_from_slice(&p_vec);
+        rhs1.extend_from_slice(&r_vec);
+        let prod1 = self.mul_batch(&lhs1, &rhs1)?;
+        let (pq, rest) = prod1.split_at(total_pos);
+        let (qr, pr) = rest.split_at(total_pos);
+        let pqr = self.mul_batch(pq, &r_vec)?;
+
+        let two = Fp::new(2);
+        let four = Fp::new(4);
+        let mut a_bits = vec![[self.zero_wire(); 62]; m];
+        let mut b_bits = vec![[self.zero_wire(); 62]; m];
+        for idx in 0..m {
+            for j in 0..61 {
+                let k = idx * 61 + j;
+                let pair_sum = self.add_wire(self.add_wire(pq[k], qr[k]), pr[k]);
+                let p_q_r = self.add_wire(self.add_wire(p_vec[k], q_vec[k]), r_vec[k]);
+                let s_bit = self.add_wire(
+                    self.sub_wire(p_q_r, self.scale_wire(pair_sum, two)),
+                    self.scale_wire(pqr[k], four),
+                );
+                let c_bit = self.sub_wire(pair_sum, self.scale_wire(pqr[k], two));
+                a_bits[idx][j] = s_bit;
+                b_bits[idx][j + 1] = c_bit;
+            }
+        }
+
+        // Step 2: 63-bit parallel ripple-carry addition `S = A + B in [0, 3*P - 3] < 2^63`.
+        let total62 = m * 62;
+        let mut a_flat = Vec::with_capacity(total62);
+        let mut b_flat = Vec::with_capacity(total62);
+        for idx in 0..m {
+            a_flat.extend_from_slice(&a_bits[idx]);
+            b_flat.extend_from_slice(&b_bits[idx]);
+        }
+        let ab_flat = self.mul_batch(&a_flat, &b_flat)?;
+        let mut sum_bits = vec![vec![self.zero_wire(); 63]; m];
+        let mut carry = vec![self.zero_wire(); m];
+        for j in 0..62 {
+            if j == 0 {
+                // `b_bits[idx][0]` is identically zero, so `sum[0] = a[0]` and `carry = 0`.
+                for idx in 0..m {
+                    sum_bits[idx][0] = a_bits[idx][0];
+                    carry[idx] = self.zero_wire();
+                }
+            } else {
+                let xor_ab: Vec<AuthWire> = (0..m)
+                    .map(|idx| {
+                        let ab = ab_flat[idx * 62 + j];
+                        self.sub_wire(
+                            self.add_wire(a_bits[idx][j], b_bits[idx][j]),
+                            self.scale_wire(ab, two),
+                        )
+                    })
+                    .collect();
+                let xc = self.mul_batch(&xor_ab, &carry)?;
+                for idx in 0..m {
+                    let ab = ab_flat[idx * 62 + j];
+                    sum_bits[idx][j] = self.sub_wire(
+                        self.add_wire(xor_ab[idx], carry[idx]),
+                        self.scale_wire(xc[idx], two),
+                    );
+                    carry[idx] = self.add_wire(ab, xc[idx]);
+                }
+            }
+        }
+        for idx in 0..m {
+            sum_bits[idx][62] = carry[idx];
+        }
+
+        // Step 3: Two conditional subtractions of public modulus `P` (`S -> S % P in [0, P)`).
+        let mut reduced = sum_bits;
+        for _ in 0..2 {
+            let (cand, borrow) = self.sub_pub_const_batch(&reduced, P)?;
+            reduced = self.select_bits_batch(&borrow, &reduced, &cand)?;
+        }
+
+        // Step 4: Verify upper bits `VOLUME_BITS..63` are zero and return low `VOLUME_BITS` bits.
+        let mut high_sums = Vec::with_capacity(m);
+        let mut out = Vec::with_capacity(m);
+        for idx in 0..m {
+            let mut hi = self.zero_wire();
+            for &b in &reduced[idx][VOLUME_BITS..63] {
+                hi = self.add_wire(hi, b);
+            }
+            high_sums.push(hi);
+            out.push(array::from_fn(|j| reduced[idx][j]));
+        }
+        let hi_open = self.open_batch_and_verify(&high_sums, TamperPhase::SpdzMacCheck)?;
+        if hi_open.iter().any(|&v| v != Fp::ZERO) {
+            return Err(DarkFbaError::InvalidBatchSize);
+        }
+        Ok(out)
+    }
+
+    /// Add two `B`-bit authenticated bit vectors (discarding carry-out; caller guarantees no wrap).
+    fn add_bits(&mut self, a: &[AuthWire], b: &[AuthWire]) -> Result<Vec<AuthWire>, DarkFbaError> {
+        let width = a.len();
+        debug_assert_eq!(width, b.len());
+        let two = Fp::new(2);
+        let ab = self.mul_batch(a, b)?;
+        let mut out = Vec::with_capacity(width);
+        let mut carry = self.zero_wire();
+        for j in 0..width {
+            let xor_ab = self.sub_wire(self.add_wire(a[j], b[j]), self.scale_wire(ab[j], two));
+            if j == 0 {
+                out.push(xor_ab);
+                carry = ab[0];
+            } else {
+                let xc = self.mul_one(xor_ab, carry)?;
+                out.push(self.sub_wire(self.add_wire(xor_ab, carry), self.scale_wire(xc, two)));
+                carry = self.add_wire(ab[j], xc);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Subtract two `B`-bit authenticated bit vectors, returning `(diff_bits, borrow_out)` where
+    /// `borrow_out == 1` iff `a < b`.
+    fn sub_bits_with_borrow(
+        &mut self,
+        a: &[AuthWire],
+        b: &[AuthWire],
+    ) -> Result<(Vec<AuthWire>, AuthWire), DarkFbaError> {
+        let width = a.len();
+        debug_assert_eq!(width, b.len());
+        let two = Fp::new(2);
+        let ab = self.mul_batch(a, b)?;
+        let mut diff = Vec::with_capacity(width);
+        let mut bw = self.zero_wire();
+        for j in 0..width {
+            // nb = (1 - a) * b = b - ab; eq = 1 - a - b + 2*ab.
+            let nb = self.sub_wire(b[j], ab[j]);
+            let eq = self.add_wire(
+                self.sub_wire(self.sub_wire(self.unit, a[j]), b[j]),
+                self.scale_wire(ab[j], two),
+            );
+            if j == 0 {
+                diff.push(self.not_bit(eq));
+                bw = nb;
+            } else {
+                let eb = self.mul_one(eq, bw)?;
+                let d = self.add_wire(
+                    self.sub_wire(self.sub_wire(self.unit, eq), bw),
+                    self.scale_wire(eb, two),
+                );
+                diff.push(d);
+                bw = self.add_wire(nb, eb);
+            }
+        }
+        Ok((diff, bw))
+    }
+
+    /// Batched `a < b` comparison over `lanes` independent pairs of `width`-bit vectors.
+    fn lt_bits_batch(
+        &mut self,
+        a_lanes: &[&[AuthWire]],
+        b_lanes: &[&[AuthWire]],
+    ) -> Result<Vec<AuthWire>, DarkFbaError> {
+        let m = a_lanes.len();
+        if m == 0 {
+            return Ok(Vec::new());
+        }
+        let width = a_lanes[0].len();
+        let two = Fp::new(2);
+        let mut a_flat = Vec::with_capacity(m * width);
+        let mut b_flat = Vec::with_capacity(m * width);
+        for idx in 0..m {
+            a_flat.extend_from_slice(a_lanes[idx]);
+            b_flat.extend_from_slice(b_lanes[idx]);
+        }
+        let ab_flat = self.mul_batch(&a_flat, &b_flat)?;
+        let mut bw = vec![self.zero_wire(); m];
+        for j in 0..width {
+            if j == 0 {
+                for idx in 0..m {
+                    bw[idx] = self.sub_wire(b_lanes[idx][0], ab_flat[idx * width]);
+                }
+            } else {
+                let eq_col: Vec<AuthWire> = (0..m)
+                    .map(|idx| {
+                        let ab = ab_flat[idx * width + j];
+                        self.add_wire(
+                            self.sub_wire(
+                                self.sub_wire(self.unit, a_lanes[idx][j]),
+                                b_lanes[idx][j],
+                            ),
+                            self.scale_wire(ab, two),
+                        )
+                    })
+                    .collect();
+                let eb = self.mul_batch(&eq_col, &bw)?;
+                for idx in 0..m {
+                    let nb = self.sub_wire(b_lanes[idx][j], ab_flat[idx * width + j]);
+                    bw[idx] = self.add_wire(nb, eb[idx]);
+                }
+            }
+        }
+        Ok(bw)
+    }
+
+    fn pub_bits(&self, value: u64, width: usize) -> Vec<AuthWire> {
+        (0..width)
+            .map(|j| {
+                if (value >> j) & 1 == 1 {
+                    self.unit
+                } else {
+                    self.zero_wire()
+                }
+            })
+            .collect()
+    }
+
+    fn bits_to_fp(&self, bits: &[AuthWire]) -> AuthWire {
+        let mut acc = self.zero_wire();
+        for (j, &b) in bits.iter().enumerate() {
+            acc = self.add_wire(acc, self.scale_wire(b, Fp::new(1u64 << j)));
+        }
+        acc
+    }
+}
+
+/// Run the full 3-custodian actively-secure `Ext5` (`304`-bit SPDZ MAC) sealed Dark FBA clearing
+/// protocol across `N = 1..=2000` limit orders and emit a byte-exact `DarkFbaClearingCert`.
+///
+/// Every admission check, histogram aggregation, 64-tick crossing (`p*`, `d*`, `V*`), and
+/// price-priority / slot-priority partial fill allocation runs inside `Fp61` secret-shared MPC
+/// authenticated with `304`-bit `Ext5` SPDZ MACs. Any deviating custodian is aborted and uniquely
+/// identified BEFORE any clearing outcome is released.
+pub fn clear_ext5_fba(
+    custodians: &[Ext5Custodian; 3],
+    batch_address: [u8; 32],
+    salt: [u8; 32],
+) -> Result<DarkFbaClearOutput, DarkFbaError> {
+    let n = custodians[0].orders.len();
+    if n == 0
+        || n > DREGGFERENCE_FBA_MAX_ORDERS
+        || custodians.iter().enumerate().any(|(i, c)| {
+            c.index != i || c.orders.len() != n || c.epoch != custodians[0].epoch
+        })
+    {
+        return Err(DarkFbaError::InvalidBatchSize);
+    }
+
+    let mut s = Ext5Session::new(custodians, &batch_address, &salt);
+    // Verify global replicated `Ext5` MAC key & authenticated unit consistency across all
+    // three custodian pairs before any Beaver triple generation or admission opening.
+    let _ = s.open_batch_and_verify(&[], TamperPhase::SpdzMacCheck)?;
+
+    // ------------------------------------------------------------------------
+    // Phase 1: Actively-Secure Admission Verification (bits, canonical padding,
+    // moments, and 3-sketch one-hot histogram binding — all under Ext5 MACs).
+    // ------------------------------------------------------------------------
+    let mut bit_wires = Vec::with_capacity(n * 23);
+    let mut linear_zero_checks = Vec::with_capacity(n * 3);
+    let mut qty_wires = Vec::with_capacity(n);
+    let mut tick_wires = Vec::with_capacity(n);
+    let mut buy_wires = Vec::with_capacity(n);
+    let mut index_wires = Vec::with_capacity(n);
+    let mut first_moments = Vec::with_capacity(n);
+
+    // Random public sketch coefficients drawn from joint 3-party coins after admission closed.
+    let sketch_seed = s.joint_ext5_coin().to_bytes();
+    let mut sketch_rng = XofRng::from_seed(sketch_seed[..32].try_into().expect("32 bytes"));
+    let sketch_r: [[Fp; CELLS]; SKETCHES] =
+        array::from_fn(|_| array::from_fn(|_| sketch_rng.fp()));
+    let sketch_r2: [[Fp; CELLS]; SKETCHES] = sketch_r.map(|row| row.map(|v| v * v));
+
+    let mut sketch_z = Vec::with_capacity(n * SKETCHES);
+    let mut sketch_s = Vec::with_capacity(n * SKETCHES);
+    let mut sketch_t = Vec::with_capacity(n * SKETCHES);
+
+    let mut asks_fp = [s.zero_wire(); K];
+    let mut bids_fp = [s.zero_wire(); K];
+
+    for slot in 0..n {
+        let qty: AuthWire = array::from_fn(|i| custodians[i].orders[slot].qty);
+        let tick: AuthWire = array::from_fn(|i| custodians[i].orders[slot].tick);
+        let buy: AuthWire = array::from_fn(|i| custodians[i].orders[slot].buy_bit);
+        let qbits: [AuthWire; 16] = array::from_fn(|b| array::from_fn(|i| custodians[i].orders[slot].qty_bits[b]));
+        let tbits: [AuthWire; 6] = array::from_fn(|b| array::from_fn(|i| custodians[i].orders[slot].tick_bits[b]));
+
+        bit_wires.extend_from_slice(&qbits);
+        bit_wires.extend_from_slice(&tbits);
+        bit_wires.push(buy);
+
+        linear_zero_checks.push(s.sub_wire(s.bits_to_fp(&qbits), qty));
+        linear_zero_checks.push(s.sub_wire(s.bits_to_fp(&tbits), tick));
+
+        let idx = s.add_wire(tick, s.scale_wire(buy, Fp::new(K as u64)));
+        qty_wires.push(qty);
+        tick_wires.push(tick);
+        buy_wires.push(buy);
+        index_wires.push(idx);
+
+        let mut total_cells = s.zero_wire();
+        let mut moment1 = s.zero_wire();
+        let mut sk_s_slot = [s.zero_wire(); SKETCHES];
+        let mut sk_t_slot = [s.zero_wire(); SKETCHES];
+        for c in 0..CELLS {
+            let cell_w: AuthWire = array::from_fn(|i| custodians[i].orders[slot].cells[c]);
+            total_cells = s.add_wire(total_cells, cell_w);
+            if c > 0 {
+                moment1 = s.add_wire(moment1, s.scale_wire(cell_w, Fp::new(c as u64)));
+            }
+            for j in 0..SKETCHES {
+                sk_s_slot[j] = s.add_wire(sk_s_slot[j], s.scale_wire(cell_w, sketch_r[j][c]));
+                sk_t_slot[j] = s.add_wire(sk_t_slot[j], s.scale_wire(cell_w, sketch_r2[j][c]));
+            }
+            if c < K {
+                asks_fp[c] = s.add_wire(asks_fp[c], cell_w);
+            } else {
+                bids_fp[c - K] = s.add_wire(bids_fp[c - K], cell_w);
+            }
+        }
+        linear_zero_checks.push(s.sub_wire(total_cells, qty));
+        first_moments.push(moment1);
+        for j in 0..SKETCHES {
+            sketch_z.push(total_cells);
+            sketch_s.push(sk_s_slot[j]);
+            sketch_t.push(sk_t_slot[j]);
+        }
+    }
+
+    // Batch 1: bit booleanness `b * (1 - b) == 0`, moment binding `qty * idx == moment1`,
+    // and one-hot sketches `s_j^2 - z * t_j == 0`.
+    let not_bits: Vec<AuthWire> = bit_wires.iter().map(|&b| s.not_bit(b)).collect();
+    let mut mul_l = Vec::with_capacity(bit_wires.len() + n + 2 * sketch_s.len());
+    let mut mul_r = Vec::with_capacity(mul_l.capacity());
+    mul_l.extend_from_slice(&bit_wires);
+    mul_r.extend_from_slice(&not_bits);
+    mul_l.extend_from_slice(&qty_wires);
+    mul_r.extend_from_slice(&index_wires);
+    mul_l.extend_from_slice(&sketch_s);
+    mul_r.extend_from_slice(&sketch_s);
+    mul_l.extend_from_slice(&sketch_z);
+    mul_r.extend_from_slice(&sketch_t);
+    let mul_out = s.mul_batch(&mul_l, &mul_r)?;
+
+    let (bit_errs, rest) = mul_out.split_at(bit_wires.len());
+    let (qty_idx, rest) = rest.split_at(n);
+    let (s_sq, z_t) = rest.split_at(sketch_s.len());
+
+    let mut admit_zeros = Vec::with_capacity(
+        linear_zero_checks.len() + bit_errs.len() + n + sketch_s.len(),
+    );
+    admit_zeros.extend_from_slice(&linear_zero_checks);
+    admit_zeros.extend_from_slice(bit_errs);
+    for slot in 0..n {
+        admit_zeros.push(s.sub_wire(first_moments[slot], qty_idx[slot]));
+    }
+    // Mask each one-hot sketch residual by a fresh random replicated `Fp` factor before opening,
+    // so honest slots open 0 and a malformed slot opens a uniform field element.
+    let sketch_errs: Vec<AuthWire> = (0..sketch_s.len())
+        .map(|k| s.sub_wire(s_sq[k], z_t[k]))
+        .collect();
+    let sketch_masks: Vec<AuthWire> = (0..sketch_s.len())
+        .map(|_| {
+            let sh: [Fp; 3] = array::from_fn(|i| {
+                let v = s.tapes[i][0].fp();
+                let _ = s.tapes[i][1].fp();
+                v
+            });
+            authenticate_replicated_fp(&s.keys, &mut s.tapes, sh)
+        })
+        .collect();
+    let masked_sketches = s.mul_batch(&sketch_errs, &sketch_masks)?;
+    admit_zeros.extend_from_slice(&masked_sketches);
+
+    // Also verify canonical empty-order padding: `qty == 0 => tick == 0 && buy == 0`.
+    let zero16 = vec![s.zero_wire(); 16];
+    let qbits_storage: Vec<[AuthWire; 16]> = (0..n)
+        .map(|slot| array::from_fn(|b| array::from_fn(|i| custodians[i].orders[slot].qty_bits[b])))
+        .collect();
+    let z_refs: Vec<&[AuthWire]> = (0..n).map(|_| zero16.as_slice()).collect();
+    let q_refs: Vec<&[AuthWire]> = qbits_storage.iter().map(|b| b.as_slice()).collect();
+    let qty_pos = s.lt_bits_batch(&z_refs, &q_refs)?;
+    let qty_zero: Vec<AuthWire> = qty_pos.iter().map(|&p| s.not_bit(p)).collect();
+    let pad_errs = s.mul_batch(&qty_zero, &index_wires)?;
+    admit_zeros.extend_from_slice(&pad_errs);
+
+    let admit_opened = s.open_batch_and_verify(&admit_zeros, TamperPhase::SpdzMacCheck)?;
+    if admit_opened.iter().any(|&v| v != Fp::ZERO) {
+        return Err(DarkFbaError::InvalidOrder { slot: 0 });
+    }
+
+    // ------------------------------------------------------------------------
+    // Phase 2: Exact Mersenne-61 Bit Decomposition of Aggregated Curve &
+    // Oblivious 64-Tick Crossing (`price p*`, `dual d*`, `volume V*`).
+    // ------------------------------------------------------------------------
+    let mut curve_fp = Vec::with_capacity(2 * K);
+    curve_fp.extend_from_slice(&asks_fp);
+    curve_fp.extend_from_slice(&bids_fp);
+    let curve_bits = s.fp61_to_bits_batch(&curve_fp)?;
+    let (asks_bits, bids_bits) = curve_bits.split_at(K);
+
+    // Cumulative supply[t] = sum_{j <= t} asks[j] and demand[t] = sum_{j >= t} bids[j].
+    let mut supply_bits: Vec<Vec<AuthWire>> = Vec::with_capacity(K);
+    for t in 0..K {
+        if t == 0 {
+            supply_bits.push(asks_bits[0].to_vec());
+        } else {
+            let next = s.add_bits(&supply_bits[t - 1], &asks_bits[t])?;
+            supply_bits.push(next);
+        }
+    }
+    let mut demand_bits: Vec<Vec<AuthWire>> = vec![Vec::new(); K];
+    for t in (0..K).rev() {
+        if t == K - 1 {
+            demand_bits[t] = bids_bits[t].to_vec();
+        } else {
+            demand_bits[t] = s.add_bits(&demand_bits[t + 1], &bids_bits[t])?;
+        }
+    }
+    let zero_vol = vec![s.zero_wire(); VOLUME_BITS];
+
+    // Precompute `supply[t] < demand[t]` and `supply[t] < strict_demand[t]` across ALL 64 ticks
+    // in a SINGLE batched comparison!
+    let mut cmp_a: Vec<&[AuthWire]> = Vec::with_capacity(2 * K);
+    let mut cmp_b: Vec<&[AuthWire]> = Vec::with_capacity(2 * K);
+    for t in 0..K {
+        cmp_a.push(&supply_bits[t]);
+        cmp_b.push(&demand_bits[t]);
+    }
+    for t in 0..K {
+        cmp_a.push(&supply_bits[t]);
+        if t + 1 < K {
+            cmp_b.push(&demand_bits[t + 1]);
+        } else {
+            cmp_b.push(&zero_vol);
+        }
+    }
+    let cmp_res = s.lt_bits_batch(&cmp_a, &cmp_b)?;
+    let (s_lt_d, s_lt_sd) = cmp_res.split_at(K);
+
+    let mut best_vol = zero_vol.clone();
+    let mut best_price = s.pub_bits(DREGGFERENCE_FBA_EMPTY_TICK as u64, 7);
+    let mut dual_bits = s.pub_bits(DREGGFERENCE_FBA_EMPTY_TICK as u64, 7);
+    let mut found = s.zero_wire();
+
+    for t in 0..K {
+        let vol_t = s.select_bits(s_lt_d[t], &supply_bits[t], &demand_bits[t])?;
+        let better = s.lt_bits_batch(&[&best_vol], &[&vol_t])?[0];
+        best_vol = s.select_bits(better, &vol_t, &best_vol)?;
+        let t_bits = s.pub_bits(t as u64, 7);
+        best_price = s.select_bits(better, &t_bits, &best_price)?;
+
+        let crossed = s.not_bit(s_lt_sd[t]);
+        let not_found = s.not_bit(found);
+        let first = s.mul_one(crossed, not_found)?;
+        dual_bits = s.select_bits(first, &t_bits, &dual_bits)?;
+        found = s.add_wire(found, first);
+    }
+
+    // ------------------------------------------------------------------------
+    // Phase 3: Oblivious Price-Priority + Frozen-Slot Marginal Fill Allocation.
+    // ------------------------------------------------------------------------
+    let tbits_storage: Vec<[AuthWire; 6]> = (0..n)
+        .map(|slot| array::from_fn(|b| array::from_fn(|i| custodians[i].orders[slot].tick_bits[b])))
+        .collect();
+    let dual6 = &dual_bits[0..6];
+    let mut elig_a: Vec<&[AuthWire]> = Vec::with_capacity(2 * n);
+    let mut elig_b: Vec<&[AuthWire]> = Vec::with_capacity(2 * n);
+    for slot in 0..n {
+        elig_a.push(dual6);
+        elig_b.push(&tbits_storage[slot]);
+    }
+    for slot in 0..n {
+        elig_a.push(&tbits_storage[slot]);
+        elig_b.push(dual6);
+    }
+    let elig_res = s.lt_bits_batch(&elig_a, &elig_b)?;
+    let (higher, lower) = elig_res.split_at(n);
+
+    // strict_i = buy_i ? higher_i : lower_i = lower_i + buy_i * (higher_i - lower_i).
+    // at_i = 1 - higher_i - lower_i (disjoint).
+    let diff_hl: Vec<AuthWire> = (0..n).map(|i| s.sub_wire(higher[i], lower[i])).collect();
+    let b_diff = s.mul_batch(&buy_wires, &diff_hl)?;
+    let strict_wires: Vec<AuthWire> = (0..n).map(|i| s.add_wire(lower[i], b_diff[i])).collect();
+    let at_wires: Vec<AuthWire> = (0..n)
+        .map(|i| s.sub_wire(s.sub_wire(s.unit, higher[i]), lower[i]))
+        .collect();
+
+    // Pass 1 (batched): strictly in-the-money full fills & total strict buy/sell volume.
+    let buy_strict = s.mul_batch(&buy_wires, &strict_wires)?;
+    let sell_strict: Vec<AuthWire> = (0..n)
+        .map(|i| s.sub_wire(strict_wires[i], buy_strict[i]))
+        .collect();
+    let mut full_l = Vec::with_capacity(2 * n);
+    let mut full_r = Vec::with_capacity(2 * n);
+    full_l.extend_from_slice(&buy_strict);
+    full_r.extend_from_slice(&qty_wires);
+    full_l.extend_from_slice(&sell_strict);
+    full_r.extend_from_slice(&qty_wires);
+    let full_prods = s.mul_batch(&full_l, &full_r)?;
+    let (full_buy, full_sell) = full_prods.split_at(n);
+    let full_wires: Vec<AuthWire> = (0..n).map(|i| s.add_wire(full_buy[i], full_sell[i])).collect();
+
+    let mut strict_buy_fp = s.zero_wire();
+    let mut strict_sell_fp = s.zero_wire();
+    for i in 0..n {
+        strict_buy_fp = s.add_wire(strict_buy_fp, full_buy[i]);
+        strict_sell_fp = s.add_wire(strict_sell_fp, full_sell[i]);
+    }
+    let strict_totals_bits = s.fp61_to_bits_batch(&[strict_buy_fp, strict_sell_fp])?;
+    let (mut rem_buy, _) = s.sub_bits_with_borrow(&best_vol, &strict_totals_bits[0])?;
+    let (mut rem_sell, _) = s.sub_bits_with_borrow(&best_vol, &strict_totals_bits[1])?;
+
+    // Pass 2: marginal slot-priority partial fills (`min(qty_i, rem_side)` when `tick_i == dual`).
+    let zero16_vec = vec![s.zero_wire(); 16];
+    let mut fill_wires = Vec::with_capacity(n);
+    for slot in 0..n {
+        let buy_i = buy_wires[slot];
+        let at_i = at_wires[slot];
+        let rem = s.select_bits(buy_i, &rem_buy, &rem_sell)?;
+        let mut qty28 = vec![s.zero_wire(); VOLUME_BITS];
+        qty28[..16].copy_from_slice(&qbits_storage[slot]);
+        let (diff, rem_lt_qty) = s.sub_bits_with_borrow(&rem, &qty28)?;
+        // Since `allowed = min(qty, rem) <= qty < 2^16`, only low 16 bits are nonzero.
+        let allowed16 = s.select_bits(rem_lt_qty, &rem[..16], &qbits_storage[slot])?;
+        let marginal16 = s.select_bits(at_i, &allowed16, &zero16_vec)?;
+        let rem_if_at = s.select_bits(rem_lt_qty, &zero_vol, &diff)?;
+        let rem_after = s.select_bits(at_i, &rem_if_at, &rem)?;
+        rem_buy = s.select_bits(buy_i, &rem_after, &rem_buy)?;
+        rem_sell = s.select_bits(buy_i, &rem_sell, &rem_after)?;
+
+        let marginal_fp = s.bits_to_fp(&marginal16);
+        fill_wires.push(s.add_wire(full_wires[slot], marginal_fp));
+    }
+
+    // ------------------------------------------------------------------------
+    // Phase 4: Final Active-Malicious Ext5 SPDZ MAC Verification & Reveal ->
+    // Emit Byte-Exact `DarkFbaClearingCert`.
+    // ------------------------------------------------------------------------
+    let price_fp = s.bits_to_fp(&best_price);
+    let dual_fp = s.bits_to_fp(&dual_bits);
+    let volume_fp = s.bits_to_fp(&best_vol);
+
+    let mut reveal_wires = Vec::with_capacity(3 + 4 * n);
+    reveal_wires.push(price_fp);
+    reveal_wires.push(dual_fp);
+    reveal_wires.push(volume_fp);
+    reveal_wires.extend_from_slice(&buy_wires);
+    reveal_wires.extend_from_slice(&tick_wires);
+    reveal_wires.extend_from_slice(&qty_wires);
+    reveal_wires.extend_from_slice(&fill_wires);
+
+    let opened = s.open_batch_and_verify(&reveal_wires, TamperPhase::ClearingReveal)?;
+    let price = u8::try_from(opened[0].value()).map_err(|_| DarkFbaError::Encoding)?;
+    let dual = u8::try_from(opened[1].value()).map_err(|_| DarkFbaError::Encoding)?;
+    let volume = u32::try_from(opened[2].value()).map_err(|_| DarkFbaError::Encoding)?;
+
+    let mut orders = Vec::with_capacity(n);
+    let mut fills = Vec::with_capacity(n);
+    for slot in 0..n {
+        let buy_v = opened[3 + slot].value();
+        let tick_v = opened[3 + n + slot].value();
+        let qty_v = opened[3 + 2 * n + slot].value();
+        let fill_v = opened[3 + 3 * n + slot].value();
+        if buy_v > 1 || tick_v >= K as u64 || qty_v > u64::from(u16::MAX) || fill_v > u64::from(u16::MAX) {
+            return Err(DarkFbaError::InvalidOrder { slot });
+        }
+        orders.push(Order {
+            buy: buy_v == 1,
+            tick: tick_v as u8,
+            quantity: qty_v as u16,
+        });
+        fills.push(fill_v as u16);
+    }
+
+    let cert = DarkFbaClearingCert::from_cleared_book(
+        batch_address,
+        salt,
+        orders,
+        fills,
+        price,
+        dual,
+        volume,
+    )?;
+    let cert_bytes = cert.to_bytes()?.len();
+    let stats = DarkFbaClearStats {
+        num_orders: n,
+        authenticated_muls: s.authenticated_muls,
+        triples_verified: s.total_triples_generated,
+        spdz_mac_openings: s.open_seq as usize,
+        cert_bytes,
+        settle_ix_staged_bytes: 7,
+        settle_ix_inline_bytes: 7 + 2 * n,
+        witness_book_bytes: 32 + 3 * n,
+    };
+    Ok(DarkFbaClearOutput { cert, stats })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1863,5 +4198,401 @@ mod isolated_roles {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod ext5_clearing_tests {
+    use super::*;
+
+    fn reference_clear(orders: &[Order]) -> (u8, u8, u32, Vec<u16>) {
+        let mut bids = [0u32; K];
+        let mut asks = [0u32; K];
+        let mut demand = 0u32;
+        for o in orders {
+            if o.buy {
+                bids[usize::from(o.tick)] += u32::from(o.quantity);
+                demand += u32::from(o.quantity);
+            } else {
+                asks[usize::from(o.tick)] += u32::from(o.quantity);
+            }
+        }
+        let mut supply = 0u32;
+        let mut best_vol = 0u32;
+        let mut first_best = DREGGFERENCE_FBA_EMPTY_TICK;
+        let mut first_cross = DREGGFERENCE_FBA_EMPTY_TICK;
+        for t in 0..K {
+            supply += asks[t];
+            let vol = supply.min(demand);
+            if vol > best_vol {
+                best_vol = vol;
+                first_best = t as u8;
+            }
+            demand -= bids[t];
+            if first_cross == DREGGFERENCE_FBA_EMPTY_TICK && supply >= demand {
+                first_cross = t as u8;
+            }
+        }
+        let mut fills = vec![0u16; orders.len()];
+        let mut rem = [best_vol; 2];
+        for (i, o) in orders.iter().enumerate() {
+            let strict = if o.buy {
+                o.tick > first_cross
+            } else {
+                o.tick < first_cross
+            };
+            if strict {
+                fills[i] = o.quantity;
+                rem[usize::from(o.buy)] -= u32::from(o.quantity);
+            }
+        }
+        for (i, o) in orders.iter().enumerate() {
+            if o.tick == first_cross {
+                let side = usize::from(o.buy);
+                let f = rem[side].min(u32::from(o.quantity)) as u16;
+                fills[i] = f;
+                rem[side] -= u32::from(f);
+            }
+        }
+        assert_eq!(rem, [0, 0]);
+        (first_best, first_cross, best_vol, fills)
+    }
+
+    fn sample_book(n: usize) -> Vec<Order> {
+        (0..n)
+            .map(|i| Order {
+                buy: i % 2 == 0,
+                tick: ((i * 19 + 7) % K) as u8,
+                quantity: (1 + (i * 13 + 3) % 47) as u16,
+            })
+            .collect()
+    }
+
+    fn build_committee(orders: &[Order], seed: u8) -> [Ext5Custodian; 3] {
+        let mut rng = XofRng::from_seed([seed; 32]);
+        let mut custodians = setup_ext5_committee([2026, orders.len() as u64], &mut rng);
+        for &o in orders {
+            ingest_sealed_order(&mut custodians, o, &mut rng).unwrap();
+        }
+        custodians
+    }
+
+    #[test]
+    fn clears_16_64_and_256_orders_matching_reference_oracle_and_farkas_lock() {
+        let batch_addr = [0x42u8; 32];
+        let salt = [0xA5u8; 32];
+        for &n in &[16usize, 64, 256] {
+            let orders = sample_book(n);
+            let custodians = build_committee(&orders, n as u8);
+            let out = clear_ext5_fba(&custodians, batch_addr, salt).unwrap();
+            let cert = &out.cert;
+
+            let (exp_price, exp_dual, exp_vol, exp_fills) = reference_clear(&orders);
+            assert_eq!(cert.price, exp_price, "N={n} price");
+            assert_eq!(cert.dual, exp_dual, "N={n} dual");
+            assert_eq!(cert.volume, exp_vol, "N={n} volume");
+            assert_eq!(cert.fills, exp_fills, "N={n} fills");
+            assert_eq!(cert.orders, orders, "N={n} orders");
+            cert.verify().unwrap();
+            assert!(cert.verify_farkas_unsat(), "N={n} Farkas UNSAT lock");
+
+            // Check compact archival roundtrip and dreggference-darkfba wire encodings.
+            let raw = cert.to_bytes().unwrap();
+            assert_eq!(raw.len(), 148 + 5 * n);
+            let decoded = DarkFbaClearingCert::from_bytes(&raw).unwrap();
+            assert_eq!(&decoded, cert);
+
+            let init_ix = cert.encode_init_ix().unwrap();
+            assert_eq!(init_ix[0], 0);
+            assert_eq!(u16::from_le_bytes([init_ix[1], init_ix[2]]) as usize, n);
+            assert_eq!(&init_ix[3..35], &cert.book_root);
+
+            let staged_ix = cert.encode_settle_ix_staged(16);
+            assert_eq!(staged_ix[0], 1);
+            assert_eq!(staged_ix[5], cert.price);
+            assert_eq!(staged_ix[6], cert.dual);
+
+            let inline_ix = cert.encode_settle_ix_inline(16);
+            assert_eq!(inline_ix.len(), 7 + 2 * n);
+            assert_eq!(&inline_ix[7..], cert.encode_fills_bytes().as_slice());
+
+            let single_pkt_ix = cert.encode_settle_ix_single_packet().unwrap();
+            assert_eq!(single_pkt_ix.len(), 43 + 3 * n);
+            assert_eq!(single_pkt_ix[0], 2);
+            assert_eq!(single_pkt_ix[1], cert.price);
+            assert_eq!(single_pkt_ix[2], cert.dual);
+            assert_eq!(&single_pkt_ix[11..], cert.encode_book_bytes().unwrap().as_slice());
+
+            let witness_staged = cert.encode_witness_account(16, true).unwrap();
+            assert_eq!(witness_staged.len(), 16 + 32 + 3 * n + 2 * n);
+
+            let state = cert.expected_settled_state();
+            assert_eq!(&state[0..4], DREGGFERENCE_FBA_MAGIC);
+            assert_eq!(state[38], 1);
+            assert_eq!(state[39], cert.price);
+            assert_eq!(state[40], cert.dual);
+            assert_eq!(u32::from_le_bytes(state[41..45].try_into().unwrap()), cert.volume);
+            assert_eq!(&state[45..77], &cert.fill_root);
+        }
+    }
+
+    #[test]
+    fn rejects_tampered_custodian_mac() {
+        let orders = sample_book(16);
+        let batch_addr = [0x11u8; 32];
+        let salt = [0x22u8; 32];
+        let base = build_committee(&orders, 9);
+        // Honest baseline succeeds.
+        clear_ext5_fba(&base, batch_addr, salt).unwrap();
+
+        let delta_ext = Ext5([Fp::new(13), Fp::new(29), Fp::ZERO, Fp::new(7), Fp::ONE]);
+
+        for corrupt in 0..3 {
+            // 1. Corrupt custodian's Ext5 MAC share on an order quantity.
+            let mut c_mac = base.clone();
+            c_mac[corrupt].tamper_order_mac(5, delta_ext);
+            assert_eq!(
+                clear_ext5_fba(&c_mac, batch_addr, salt).unwrap_err(),
+                DarkFbaError::TamperedCustodian {
+                    custodian: corrupt,
+                    phase: TamperPhase::SpdzMacCheck,
+                },
+                "custodian {corrupt} order MAC tamper"
+            );
+
+            // 2. Corrupt BOTH value share and forged MAC share on an order quantity.
+            let mut c_both = base.clone();
+            c_both[corrupt].tamper_order_value_and_mac(3, Fp::new(42), delta_ext);
+            assert_eq!(
+                clear_ext5_fba(&c_both, batch_addr, salt).unwrap_err(),
+                DarkFbaError::TamperedCustodian {
+                    custodian: corrupt,
+                    phase: TamperPhase::SpdzMacCheck,
+                },
+                "custodian {corrupt} simultaneous value+MAC forgery"
+            );
+
+            // 3. Corrupt an Ext5 MAC share on a histogram cell.
+            let mut c_cell = base.clone();
+            c_cell[corrupt].tamper_cell_mac(2, usize::from(orders[2].buy) * K + usize::from(orders[2].tick), delta_ext);
+            assert_eq!(
+                clear_ext5_fba(&c_cell, batch_addr, salt).unwrap_err(),
+                DarkFbaError::TamperedCustodian {
+                    custodian: corrupt,
+                    phase: TamperPhase::SpdzMacCheck,
+                },
+                "custodian {corrupt} histogram cell MAC tamper"
+            );
+
+            // 4. Corrupt custodian's global Ext5 MAC key share `alpha_own`.
+            let mut c_key = base.clone();
+            c_key[corrupt].tamper_mac_key(delta_ext);
+            assert_eq!(
+                clear_ext5_fba(&c_key, batch_addr, salt).unwrap_err(),
+                DarkFbaError::TamperedCustodian {
+                    custodian: corrupt,
+                    phase: TamperPhase::SpdzMacCheck,
+                },
+                "custodian {corrupt} MAC key tamper"
+            );
+
+            // 5. Inject a value deviation into a mid-circuit Beaver triple (caught by Ext5 sacrifice).
+            let mut c_triple_val = base.clone();
+            c_triple_val[corrupt].inject_triple_fault(17, Fp::ONE, Ext5::ZERO);
+            assert_eq!(
+                clear_ext5_fba(&c_triple_val, batch_addr, salt).unwrap_err(),
+                DarkFbaError::TamperedCustodian {
+                    custodian: corrupt,
+                    phase: TamperPhase::BeaverTripleSacrifice,
+                },
+                "custodian {corrupt} Beaver triple value deviation"
+            );
+
+            // 6. Inject a MAC deviation into a mid-circuit Beaver triple.
+            let mut c_triple_mac = base.clone();
+            c_triple_mac[corrupt].inject_triple_fault(23, Fp::ZERO, delta_ext);
+            assert_eq!(
+                clear_ext5_fba(&c_triple_mac, batch_addr, salt).unwrap_err(),
+                DarkFbaError::TamperedCustodian {
+                    custodian: corrupt,
+                    phase: TamperPhase::BeaverTripleSacrifice,
+                },
+                "custodian {corrupt} Beaver triple MAC deviation"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_mev_underfill_of_in_the_money_order() {
+        // Crossed book with strictly in-the-money buy (tick 50) and sell (tick 10),
+        // plus marginal orders at tick 30.
+        let orders = vec![
+            Order { buy: true, tick: 50, quantity: 10 },
+            Order { buy: true, tick: 30, quantity: 5 },
+            Order { buy: false, tick: 10, quantity: 10 },
+            Order { buy: false, tick: 30, quantity: 5 },
+        ];
+        let custodians = build_committee(&orders, 31);
+        let honest = clear_ext5_fba(&custodians, [0x33; 32], [0x44; 32]).unwrap().cert;
+        assert_eq!(honest.volume, 15);
+        assert_eq!(honest.fills, vec![10, 5, 10, 5]);
+        assert!(honest.verify_farkas_unsat());
+
+        // MEV attack: underfill the strictly in-the-money buy (slot 0: 10 -> 9) and matching
+        // sell (slot 2: 10 -> 9) to skim surplus, keeping fills balanced and individually rational.
+        let mut forged = honest.clone();
+        forged.fills[0] = 9;
+        forged.fills[2] = 9;
+        forged.volume = 14;
+        forged.surplus = DarkFbaClearingCert::realized_surplus(&forged.orders, &forged.fills) as u64;
+        forged.fill_root = compute_fill_root(
+            &forged.batch_address,
+            &forged.book_root,
+            forged.price,
+            forged.dual,
+            forged.volume,
+            &forged.encode_fills_bytes(),
+        );
+        assert!(
+            forged.surplus < DarkFbaClearingCert::dual_upper_bound(forged.dual, &forged.orders),
+            "MEV underfill creates strict positive duality gap"
+        );
+        assert_eq!(
+            forged.verify(),
+            Err(DarkFbaError::ComplementarySlacknessViolation { slot: 0 })
+        );
+
+        // MEV attack on strictly in-the-money sell (slot 2: 10 -> 9) while shifting buy fill to marginal slot.
+        let mut forged_sell = honest.clone();
+        forged_sell.fills[2] = 9;
+        forged_sell.fills[1] = 4;
+        forged_sell.volume = 14;
+        forged_sell.surplus =
+            DarkFbaClearingCert::realized_surplus(&forged_sell.orders, &forged_sell.fills) as u64;
+        forged_sell.fill_root = compute_fill_root(
+            &forged_sell.batch_address,
+            &forged_sell.book_root,
+            forged_sell.price,
+            forged_sell.dual,
+            forged_sell.volume,
+            &forged_sell.encode_fills_bytes(),
+        );
+        assert_eq!(
+            forged_sell.verify(),
+            Err(DarkFbaError::ComplementarySlacknessViolation { slot: 2 })
+        );
+    }
+
+    #[test]
+    fn rejects_unbalanced_fills() {
+        let orders = vec![
+            Order { buy: true, tick: 40, quantity: 10 },
+            Order { buy: true, tick: 25, quantity: 8 },
+            Order { buy: false, tick: 15, quantity: 10 },
+            Order { buy: false, tick: 25, quantity: 6 },
+        ];
+        let custodians = build_committee(&orders, 55);
+        let honest = clear_ext5_fba(&custodians, [0x55; 32], [0x66; 32]).unwrap().cert;
+        assert_eq!(honest.dual, 25);
+        assert_eq!(honest.volume, 16);
+        assert_eq!(honest.fills, vec![10, 6, 10, 6]);
+
+        // Unbalanced buy > sell (inflate marginal buy fill from 6 -> 7, keeping 0 <= f <= Q and IR).
+        let mut more_buys = honest.clone();
+        more_buys.fills[1] = 7;
+        more_buys.fill_root = compute_fill_root(
+            &more_buys.batch_address,
+            &more_buys.book_root,
+            more_buys.price,
+            more_buys.dual,
+            more_buys.volume,
+            &more_buys.encode_fills_bytes(),
+        );
+        assert_eq!(
+            more_buys.verify(),
+            Err(DarkFbaError::UnbalancedFills {
+                buy_filled: 17,
+                sell_filled: 16,
+            })
+        );
+
+        // Unbalanced sell > buy (deflate marginal buy fill from 6 -> 5).
+        let mut more_sells = honest.clone();
+        more_sells.fills[1] = 5;
+        more_sells.fill_root = compute_fill_root(
+            &more_sells.batch_address,
+            &more_sells.book_root,
+            more_sells.price,
+            more_sells.dual,
+            more_sells.volume,
+            &more_sells.encode_fills_bytes(),
+        );
+        assert_eq!(
+            more_sells.verify(),
+            Err(DarkFbaError::UnbalancedFills {
+                buy_filled: 15,
+                sell_filled: 16,
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_individual_rationality_marginal_priority_and_root_forgeries() {
+        // Two marginal sells at tick 20 competing for remaining buy volume 3.
+        let orders = vec![
+            Order { buy: true, tick: 20, quantity: 3 },
+            Order { buy: false, tick: 20, quantity: 2 },
+            Order { buy: false, tick: 20, quantity: 2 },
+        ];
+        let custodians = build_committee(&orders, 77);
+        let honest = clear_ext5_fba(&custodians, [0x77; 32], [0x88; 32]).unwrap().cert;
+        assert_eq!(honest.fills, vec![3, 2, 1]);
+
+        // Marginal slot-priority violation: give slot 1 fill=1 and slot 2 fill=2.
+        let mut bad_prio = honest.clone();
+        bad_prio.fills = vec![3, 1, 2];
+        assert_eq!(
+            bad_prio.verify(),
+            Err(DarkFbaError::MarginalPriorityViolation { slot: 2 })
+        );
+
+        // Individual rationality violation: bump uniform payment price above buyer limit (20 -> 21).
+        let mut bad_ir = honest.clone();
+        bad_ir.price = 21;
+        assert_eq!(
+            bad_ir.verify(),
+            Err(DarkFbaError::IndividualRationalityViolation { slot: 0 })
+        );
+
+        // Forged book_root & fill_root & truncated encoding.
+        let mut bad_book = honest.clone();
+        bad_book.book_root[0] ^= 1;
+        assert_eq!(bad_book.verify(), Err(DarkFbaError::BookRootMismatch));
+
+        let mut bad_fill = honest.clone();
+        bad_fill.fill_root[31] ^= 1;
+        assert_eq!(bad_fill.verify(), Err(DarkFbaError::FillRootMismatch));
+
+        let mut raw = honest.to_bytes().unwrap();
+        raw.pop();
+        assert_eq!(DarkFbaClearingCert::from_bytes(&raw), Err(DarkFbaError::Encoding));
+    }
+
+    #[test]
+    fn handles_no_trade_and_zero_quantity_padding_orders() {
+        let orders = vec![
+            Order { buy: true, tick: 10, quantity: 5 },
+            Order { buy: false, tick: 20, quantity: 7 },
+            Order { buy: false, tick: 0, quantity: 0 },
+            Order { buy: true, tick: 12, quantity: 3 },
+        ];
+        let custodians = build_committee(&orders, 88);
+        let cert = clear_ext5_fba(&custodians, [0x99; 32], [0xAA; 32]).unwrap().cert;
+        assert_eq!(cert.price, DREGGFERENCE_FBA_EMPTY_TICK);
+        assert_eq!(cert.volume, 0);
+        assert_eq!(cert.surplus, 0);
+        assert_eq!(cert.fills, vec![0, 0, 0, 0]);
+        cert.verify().unwrap();
+        assert!(cert.verify_farkas_unsat());
     }
 }
