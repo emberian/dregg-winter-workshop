@@ -26,7 +26,7 @@ An untrusted or prompt-injected AI agent **never possesses raw API keys or Ed255
   - Monotonically ratcheted high-water-mark cumulative drawdown floor (blocks slow-bleed drains).
   - Per-action notional cap, sliding-window slot velocity cap, epoch spend cap, and per-asset position/concentration limits checked in overflow-safe `i128` arithmetic.
   - Policy-update lock: `PreparedAction` binds `policy_version`, `policy_hash`, `pre_balances`, `oracle_prices`, and `executed_amount_out`, so `PolicyEngine::commit()` refuses stale prepared actions whenever the owner rotates limits (`rejects_stale_prepared_action_after_policy_update`).
-- **Audit-before-effect signing (`SolanaVaultSigner`)**: persists an `fdatasync`ed `AuditEvent::Begin` to the `0600` audit log *before* committing policy state or signing the canonical action payload with the isolated Ed25519 key in `SecretBytes`.
+- **Audit-before-effect signing (`SolanaVaultSigner`)**: persists an `fdatasync`ed audit record to the `0600` audit log *before* committing policy state or signing the canonical action payload with the isolated Ed25519 key in `SecretBytes`.
 
 ### 2. `< 30 ms` Post-Quantum Guardrail Admission (`keygate-broker::guardrail`)
 - **`Caveat::GuardrailPolicy`** (macaroon binary tag 12, canonical 97 B) binds `(policy_id, descriptor_pin, verifier_pk)` to any attenuated token (`--guardrail-policy`, `--guardrail-descriptor-pin`, `--guardrail-pk`).

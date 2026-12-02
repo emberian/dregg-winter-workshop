@@ -1,19 +1,19 @@
 //! Owner-signed `VaultPolicy` and deterministic `PolicyEngine` enforcing:
-//! - Pinned pool registry (no unpinned/honeypot pools),
+//! - Pinned pool allowlist (no unpinned/honeypot pools),
 //! - Per-action notional cap and exact oracle slippage floor,
 //! - Sliding-window slot velocity cap and per-epoch cumulative spend cap,
-//! - Cumulative drawdown cap from monotonically ratcheted high-water mark,
-//! - Convex risk polytope `A x' <= b` with explicit slack & Farkas dual witness,
+//! - Cumulative drawdown floor from a monotonically ratcheted high-water mark,
+//! - Linear portfolio/position guardrails (`A x' <= b`),
 //! - Monotonic nonces, slot deadlines, and two-phase validate-then-commit so
 //!   broker signing can perform audit-before-effect atomically.
 
-use crate::polytope::{
-    check_slippage_floor, compute_nav_usd, compute_notional_usd, min_allowed_nav, PolytopeError,
-    PolytopeWitness, RiskPolytope,
+use crate::limits::{
+    check_slippage_floor, compute_nav_usd, compute_notional_usd, min_allowed_nav, LimitError,
+    PositionCheckResult, PositionLimits,
 };
 use crate::schema::{
     AgentVaultAction, ExecuteTypedActionWire, BPS_DENOM, MAX_ASSETS, MAX_PINNED_POOLS,
-    MAX_POLYTOPE_ROWS,
+    MAX_POSITION_LIMITS,
 };
 use ring::signature::{self, Ed25519KeyPair, KeyPair};
 use serde::{Deserialize, Serialize};
@@ -60,7 +60,7 @@ pub struct VaultPolicy {
     pub sliding_window_slots: u64,
     pub sliding_window_cap_usd: u64,
     pub pinned_pools: Vec<PinnedPool>,
-    pub risk_polytope: RiskPolytope,
+    pub position_limits: PositionLimits,
 }
 
 impl VaultPolicy {
@@ -78,11 +78,11 @@ impl VaultPolicy {
         if self.pinned_pools.len() > MAX_PINNED_POOLS {
             return Err(PolicyError::InvalidPolicy("too many pinned pools"));
         }
-        if self.risk_polytope.rows.len() > MAX_POLYTOPE_ROWS {
-            return Err(PolicyError::InvalidPolicy("too many polytope rows"));
+        if self.position_limits.limits.len() > MAX_POSITION_LIMITS {
+            return Err(PolicyError::InvalidPolicy("too many position limits"));
         }
-        self.risk_polytope.validate_shape()?;
-        let n_assets = self.risk_polytope.num_assets;
+        self.position_limits.validate_shape()?;
+        let n_assets = self.position_limits.num_assets;
         for pool in &self.pinned_pools {
             if pool.pool_id == [0u8; 32] {
                 return Err(PolicyError::InvalidPolicy("zero pool_id in pinned_pools"));
@@ -120,9 +120,9 @@ impl VaultPolicy {
         for pool in &self.pinned_pools {
             pool.write_wire(&mut out);
         }
-        out.push(self.risk_polytope.num_assets);
-        out.push(self.risk_polytope.rows.len() as u8);
-        for row in &self.risk_polytope.rows {
+        out.push(self.position_limits.num_assets);
+        out.push(self.position_limits.limits.len() as u8);
+        for row in &self.position_limits.limits {
             row.write_wire(&mut out);
         }
         out
@@ -183,19 +183,17 @@ pub struct EvaluationContext {
     pub oracle_prices: [u64; MAX_ASSETS],
     /// Realized/quoted output amount from the pinned pool (must be `>= min_amount_out`).
     pub executed_amount_out: u64,
-    /// Optional explicit non-negative dual weights `y_i` for the Farkas check.
-    pub dual_weights: Option<Vec<u64>>,
 }
 
 /// Cryptographic admission receipt emitted by [`PolicyEngine`] binding the
-/// verified policy, closed action, polytope witness, and updated risk telemetry.
+/// verified policy, closed action, position check, and updated risk telemetry.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolicyAdmissionReceipt {
     pub vault_id: [u8; 32],
     pub policy_hash: [u8; 32],
     pub policy_version: u64,
     pub action_hash: [u8; 32],
-    pub witness_hash: [u8; 32],
+    pub position_check_hash: [u8; 32],
     pub slot: u64,
     pub epoch: u64,
     pub nonce: u64,
@@ -212,7 +210,7 @@ impl PolicyAdmissionReceipt {
         policy_hash: [u8; 32],
         policy_version: u64,
         action_hash: [u8; 32],
-        witness_hash: [u8; 32],
+        position_check_hash: [u8; 32],
         slot: u64,
         epoch: u64,
         nonce: u64,
@@ -226,7 +224,7 @@ impl PolicyAdmissionReceipt {
         h.update(&policy_hash);
         h.update(&policy_version.to_le_bytes());
         h.update(&action_hash);
-        h.update(&witness_hash);
+        h.update(&position_check_hash);
         h.update(&slot.to_le_bytes());
         h.update(&epoch.to_le_bytes());
         h.update(&nonce.to_le_bytes());
@@ -239,7 +237,7 @@ impl PolicyAdmissionReceipt {
             policy_hash,
             policy_version,
             action_hash,
-            witness_hash,
+            position_check_hash,
             slot,
             epoch,
             nonce,
@@ -252,17 +250,17 @@ impl PolicyAdmissionReceipt {
 }
 
 /// Canonical domain-separated 32-byte digest signed by the broker Ed25519 key
-/// over an admitted action + witness + receipt.
+/// over an admitted action, position check, and receipt.
 pub fn broker_action_signing_digest(
     vault_id: &[u8; 32],
     action: &AgentVaultAction,
-    witness: &PolytopeWitness,
+    position_check: &PositionCheckResult,
     receipt: &PolicyAdmissionReceipt,
 ) -> [u8; 32] {
     let mut buf = Vec::with_capacity(32 + 64 + 32 + 32);
     buf.extend_from_slice(vault_id);
     buf.extend_from_slice(&action.to_wire_bytes());
-    buf.extend_from_slice(&witness.digest());
+    buf.extend_from_slice(&position_check.digest());
     buf.extend_from_slice(&receipt.receipt_digest);
     blake3::derive_key(ACTION_SIGN_DOMAIN, &buf)
 }
@@ -323,7 +321,7 @@ pub enum PolicyError {
     #[error("arithmetic overflow during policy evaluation")]
     ArithmeticOverflow,
     #[error(transparent)]
-    Polytope(#[from] PolytopeError),
+    PositionLimit(#[from] LimitError),
 }
 
 /// Snapshot of pending state transition produced by [`PolicyEngine::prepare`].
@@ -332,7 +330,7 @@ pub enum PolicyError {
 #[derive(Clone, Debug)]
 pub struct PreparedAction {
     pub action: AgentVaultAction,
-    pub witness: PolytopeWitness,
+    pub position_check: PositionCheckResult,
     pub receipt: PolicyAdmissionReceipt,
     pub pool_id: Option<[u8; 32]>,
     pub policy_version: u64,
@@ -350,8 +348,7 @@ pub struct PreparedAction {
 }
 
 impl PreparedAction {
-    /// Materialize the exact `dreggference-agent-vault::wire::ExecuteTypedActionArgs`
-    /// instruction payload for this prepared action.
+    /// Materialize the canonical signed wire payload for this prepared action.
     pub fn to_execute_typed_action_wire(&self) -> ExecuteTypedActionWire {
         ExecuteTypedActionWire::from_action_parts(
             self.action,
@@ -359,17 +356,14 @@ impl PreparedAction {
             self.pre_balances,
             self.oracle_prices,
             self.executed_amount_out,
-            self.witness.slacks.clone(),
-            self.witness.dual_weights.clone(),
-            self.witness.dual_dot_b_minus_s,
-            self.witness.dual_dot_at_y_x,
+            self.position_check.headrooms.clone(),
         )
     }
 }
 
 /// Deterministic off-chain policy engine enforcing owner-signed `VaultPolicy`,
-/// cumulative drawdown, sliding-window & epoch velocity caps, and convex risk
-/// polytope witnesses.
+/// cumulative drawdown, sliding-window & epoch velocity caps, and linear
+/// portfolio/position limits.
 #[derive(Clone, Debug)]
 pub struct PolicyEngine {
     signed_policy: SignedVaultPolicy,
@@ -458,8 +452,8 @@ impl PolicyEngine {
     }
 
     /// Phase 1 (pure, non-mutating): validate `action` against every policy rule,
-    /// velocity cap, cumulative drawdown bound, and convex risk polytope row,
-    /// returning a [`PreparedAction`] carrying the slack/Farkas witness and
+    /// velocity cap, cumulative drawdown floor, and linear position limit,
+    /// returning a [`PreparedAction`] carrying the post-trade headrooms and
     /// `keygate` admission receipt.
     pub fn prepare(
         &self,
@@ -496,22 +490,19 @@ impl PolicyEngine {
             });
         }
 
-        let n_assets = policy.risk_polytope.num_assets as usize;
+        let n_assets = policy.position_limits.num_assets as usize;
 
         match action {
             AgentVaultAction::EmergencyPause { .. } => {
                 let nav = compute_nav_usd(&ctx.pre_balances, &ctx.oracle_prices, n_assets)
                     .ok_or(PolicyError::InvalidOraclePrice)?;
-                let witness =
-                    policy
-                        .risk_polytope
-                        .prove_feasible(ctx.pre_balances, None, false)?;
+                let position_check = policy.position_limits.check(ctx.pre_balances)?;
                 let receipt = PolicyAdmissionReceipt::build(
                     policy.vault_id,
                     self.policy_hash,
                     policy.policy_version,
                     action.action_digest(),
-                    witness.digest(),
+                    position_check.digest(),
                     ctx.current_slot,
                     ctx.current_epoch,
                     expected_nonce,
@@ -526,7 +517,7 @@ impl PolicyEngine {
                 };
                 Ok(PreparedAction {
                     action,
-                    witness,
+                    position_check,
                     receipt,
                     pool_id: None,
                     policy_version: policy.policy_version,
@@ -552,7 +543,7 @@ impl PolicyEngine {
                 max_slippage_bps,
                 ..
             }
-            | AgentVaultAction::RebalancePolytope {
+            | AgentVaultAction::Rebalance {
                 pool_idx,
                 in_asset,
                 out_asset,
@@ -561,8 +552,6 @@ impl PolicyEngine {
                 max_slippage_bps,
                 ..
             } => {
-                let require_active_dual =
-                    matches!(action, AgentVaultAction::RebalancePolytope { .. });
 
                 let pool = policy
                     .pinned_pools
@@ -688,19 +677,15 @@ impl PolicyEngine {
                 }
                 let next_hwm_usd = self.high_water_mark_usd.max(post_nav_usd);
 
-                // Convex risk polytope A x' <= b + explicit slack & Farkas dual witness.
-                let witness = policy.risk_polytope.prove_feasible(
-                    post_balances,
-                    ctx.dual_weights.clone(),
-                    require_active_dual,
-                )?;
+                // Deterministic linear portfolio/position limits (`A x' <= b`).
+                let position_check = policy.position_limits.check(post_balances)?;
 
                 let receipt = PolicyAdmissionReceipt::build(
                     policy.vault_id,
                     self.policy_hash,
                     policy.policy_version,
                     action.action_digest(),
-                    witness.digest(),
+                    position_check.digest(),
                     ctx.current_slot,
                     ctx.current_epoch,
                     expected_nonce,
@@ -711,7 +696,7 @@ impl PolicyEngine {
 
                 Ok(PreparedAction {
                     action,
-                    witness,
+                    position_check,
                     receipt,
                     pool_id: Some(pool.pool_id),
                     policy_version: policy.policy_version,

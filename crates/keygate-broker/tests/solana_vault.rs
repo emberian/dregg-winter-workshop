@@ -1,5 +1,5 @@
 //! Integration and adversarial tests for the `keygate-broker` non-possession
-//! Solana AI agent vault signing boundary (`SolanaVaultSigner` + `Broker`).
+//! Solana signing boundary (`SolanaVaultSigner` + `Broker`).
 
 use dsig_field::dcbor::{self, Cbor};
 use keygate_broker::{
@@ -9,9 +9,9 @@ use keygate_core::audit::AuditFaults;
 use keygate_core::config::Config;
 use keygate_core::secret::SecretBytes;
 use keygate_solana_policy::{
-    compute_nav_usd, AgentVaultAction, EvaluationContext, ExecuteTypedActionWire, PinnedPool,
-    PolicyError, PolytopeError, PolytopeRow, RiskPolytope, SchemaError, SignedVaultPolicy,
-    VaultPolicy, IX_EXECUTE_TYPED_ACTION, MAX_ASSETS, TAG_EMERGENCY_PAUSE, TAG_REBALANCE_POLYTOPE,
+    compute_nav_usd, AgentVaultAction, EvaluationContext, ExecuteTypedActionWire, LimitError,
+    PinnedPool, PolicyError, PositionLimit, PositionLimits, SchemaError, SignedVaultPolicy,
+    VaultPolicy, IX_EXECUTE_TYPED_ACTION, MAX_ASSETS, TAG_EMERGENCY_PAUSE, TAG_REBALANCE,
     TAG_SWAP_PINNED,
 };
 use ring::signature::{self, Ed25519KeyPair, KeyPair};
@@ -87,13 +87,13 @@ fn build_fixture() -> (
                 max_slippage_bps: 100,
             },
         ],
-        risk_polytope: RiskPolytope {
+        position_limits: PositionLimits {
             num_assets: 3,
-            rows: vec![
+            limits: vec![
                 // Min stablecoin floor: USDC >= 20,000
-                PolytopeRow::new([-1, 0, 0, 0, 0, 0, 0, 0], -20_000_000_000),
+                PositionLimit::new([-1, 0, 0, 0, 0, 0, 0, 0], -20_000_000_000),
                 // Max SOL cap: SOL <= 500
-                PolytopeRow::new([0, 1, 0, 0, 0, 0, 0, 0], 500_000_000),
+                PositionLimit::new([0, 1, 0, 0, 0, 0, 0, 0], 500_000_000),
             ],
         },
     };
@@ -124,7 +124,7 @@ fn broker_signs_admitted_dcbor_action_and_redacts_secret_material() {
     let broker_pk = signer.public_key();
     broker.register_solana_vault(signer).unwrap();
 
-    let action = AgentVaultAction::RebalancePolytope {
+    let action = AgentVaultAction::Rebalance {
         pool_idx: 0,
         in_asset: 0,
         out_asset: 1,
@@ -141,7 +141,6 @@ fn broker_signs_admitted_dcbor_action_and_redacts_secret_material() {
         pre_balances: balances,
         oracle_prices: prices,
         executed_amount_out: 100_000_000,
-        dual_weights: Some(vec![1, 1]),
     };
 
     let signed = broker
@@ -149,8 +148,8 @@ fn broker_signs_admitted_dcbor_action_and_redacts_secret_material() {
         .expect("admitted action signs");
     assert_eq!(signed.broker_pubkey, broker_pk);
     assert_eq!(signed.pool_id, Some([0xA1; 32]));
-    assert_eq!(signed.witness.post_balances[0], 50_000_000_000);
-    assert_eq!(signed.witness.post_balances[1], 400_000_000);
+    assert_eq!(signed.position_check.post_balances[0], 50_000_000_000);
+    assert_eq!(signed.position_check.post_balances[1], 400_000_000);
     signed.verify_signature().expect("real Ed25519 sig verifies");
 
     // Verify durable audit record was appended.
@@ -183,7 +182,6 @@ fn audit_before_effect_fails_closed_without_signing_or_mutating_nonce() {
         pre_balances: balances,
         oracle_prices: prices,
         executed_amount_out: 50_000_000,
-        dual_weights: None,
     };
 
     // Inject audit fdatasync failure: broker MUST refuse to sign and MUST NOT advance nonce!
@@ -211,7 +209,6 @@ fn broker_refuses_compromised_agent_attacks_without_signing() {
         pre_balances: balances,
         oracle_prices: prices,
         executed_amount_out: 250_000_000,
-        dual_weights: None,
     };
 
     // 1. Free-text dCBOR injection refused before policy engine.
@@ -226,7 +223,7 @@ fn broker_refuses_compromised_agent_attacks_without_signing() {
         SolanaVaultError::Schema(SchemaError::FreeTextOrBytesForbidden)
     ));
 
-    // 2. Polytope concentration breach refused (buying 250 SOL puts SOL at 550 > 500 cap).
+    // 2. Position limit concentration breach refused (buying 250 SOL puts SOL at 550 > 500 cap).
     let breach_action = AgentVaultAction::SwapPinned {
         pool_idx: 0,
         in_asset: 0,
@@ -246,7 +243,7 @@ fn broker_refuses_compromised_agent_attacks_without_signing() {
                 &ctx
             )
             .unwrap_err(),
-        SolanaVaultError::Policy(PolicyError::Polytope(PolytopeError::RowBreached {
+        SolanaVaultError::Policy(PolicyError::PositionLimit(LimitError::LimitBreached {
             row: 1,
             ..
         }))
@@ -281,14 +278,14 @@ fn broker_refuses_compromised_agent_attacks_without_signing() {
 }
 
 #[test]
-fn signed_wire_bytes_match_dreggference_agent_vault_execute_typed_action_args() {
+fn signed_wire_bytes_roundtrip_and_reject_tamper() {
     let (_dir, broker) = open_test_broker(None);
     let (signer, _owner, vault_id, balances, prices) = build_fixture();
     let broker_pk = signer.public_key();
     broker.register_solana_vault(signer).unwrap();
 
-    // 1. RebalancePolytope with explicit Farkas dual weights -> exact ExecuteTypedActionArgs bytes.
-    let rebal = AgentVaultAction::RebalancePolytope {
+    // 1. Rebalance -> canonical ExecuteTypedActionWire bytes.
+    let rebal = AgentVaultAction::Rebalance {
         pool_idx: 0,
         in_asset: 0,
         out_asset: 1,
@@ -304,7 +301,6 @@ fn signed_wire_bytes_match_dreggference_agent_vault_execute_typed_action_args() 
         pre_balances: balances,
         oracle_prices: prices,
         executed_amount_out: 100_000_000,
-        dual_weights: Some(vec![3, 5]),
     };
     let signed1 = broker
         .sign_solana_vault_action(
@@ -316,17 +312,16 @@ fn signed_wire_bytes_match_dreggference_agent_vault_execute_typed_action_args() 
         .expect("rebalance signs");
     signed1.verify_signature().expect("verify_signature passes");
 
-    // Verify broker Ed25519 signature directly over the exact Solana instruction_data bytes.
+    // Verify broker Ed25519 signature directly over the canonical wire bytes.
     let raw = &signed1.instruction_data;
     signature::UnparsedPublicKey::new(&signature::ED25519, &broker_pk)
         .verify(raw, &signed1.signature)
-        .expect("Ed25519 verifies directly over ExecuteTypedActionArgs wire bytes");
+        .expect("Ed25519 verifies directly over signed wire bytes");
 
-    // Exact byte-offset layout check matching `dreggference-agent-vault::wire::ExecuteTypedActionArgs`:
-    // 240 + 24 * num_rows (2 rows => 288 bytes).
-    assert_eq!(raw.len(), 240 + 24 * 2);
+    // Exact byte-offset layout check: 208 + 16 * num_limits (2 limits => 240 bytes).
+    assert_eq!(raw.len(), 208 + 16 * 2);
     assert_eq!(raw[0], IX_EXECUTE_TYPED_ACTION);
-    assert_eq!(raw[1], TAG_REBALANCE_POLYTOPE);
+    assert_eq!(raw[1], TAG_REBALANCE);
     assert_eq!(raw[2], 0); // pool_idx
     assert_eq!(raw[3], 0); // in_asset
     assert_eq!(raw[4], 1); // out_asset
@@ -346,21 +341,17 @@ fn signed_wire_bytes_match_dreggference_agent_vault_execute_typed_action_args() 
     assert_eq!(u64::from_le_bytes(raw[31..39].try_into().unwrap()), 100);
     assert_eq!(u64::from_le_bytes(raw[39..47].try_into().unwrap()), 1);
     assert_eq!(&raw[47..79], &[0xA1u8; 32]);
-    assert_eq!(raw[207], 2); // num_rows
+    assert_eq!(raw[207], 2); // num_limits
 
-    // Decode via strict ExecuteTypedActionWire decoder (mirrors dreggference-agent-vault::wire::decode).
+    // Decode via strict ExecuteTypedActionWire decoder.
     let decoded = ExecuteTypedActionWire::decode_instruction(raw).expect("decodes cleanly");
-    assert_eq!(decoded.action_kind, TAG_REBALANCE_POLYTOPE);
+    assert_eq!(decoded.action_kind, TAG_REBALANCE);
     assert_eq!(decoded.pool_id, [0xA1u8; 32]);
     assert_eq!(decoded.pre_balances, balances);
     assert_eq!(decoded.oracle_prices, prices);
     assert_eq!(decoded.executed_amount_out, 100_000_000);
-    // Post balances: USDC = 50_000_000_000 (slack0 = -20B - (-50B) = 30B), SOL = 400_000_000 (slack1 = 500M - 400M = 100M).
-    assert_eq!(decoded.slacks, vec![30_000_000_000i128, 100_000_000i128]);
-    assert_eq!(decoded.dual_weights, vec![3u64, 5u64]);
-    // Dual check: 3 * (-50_000_000_000) + 5 * (400_000_000) = -148_000_000_000
-    assert_eq!(decoded.dual_dot_b_minus_s, -148_000_000_000i128);
-    assert_eq!(decoded.dual_dot_at_y_x, -148_000_000_000i128);
+    // Post balances: USDC = 50_000_000_000 (headroom0 = 30B), SOL = 400_000_000 (headroom1 = 100M).
+    assert_eq!(decoded.headrooms, vec![30_000_000_000i128, 100_000_000i128]);
     assert_eq!(decoded.encode().unwrap(), *raw);
 
     // Tampering any signed wire byte MUST fail verification.
@@ -372,7 +363,7 @@ fn signed_wire_bytes_match_dreggference_agent_vault_execute_typed_action_args() 
     ));
 
     // 2. SwapPinned and EmergencyPause also encode byte-exact opcodes & payloads.
-    let post1 = signed1.witness.post_balances;
+    let post1 = signed1.position_check.post_balances;
     let swap = AgentVaultAction::SwapPinned {
         pool_idx: 1,
         in_asset: 1,
@@ -389,7 +380,6 @@ fn signed_wire_bytes_match_dreggference_agent_vault_execute_typed_action_args() 
         pre_balances: post1,
         oracle_prices: prices,
         executed_amount_out: 5_000_000_000,
-        dual_weights: None,
     };
     let signed2 = broker
         .sign_solana_vault_action(
@@ -411,10 +401,9 @@ fn signed_wire_bytes_match_dreggference_agent_vault_execute_typed_action_args() 
     let ctx3 = EvaluationContext {
         current_slot: 70,
         current_epoch: 1,
-        pre_balances: signed2.witness.post_balances,
+        pre_balances: signed2.position_check.post_balances,
         oracle_prices: prices,
         executed_amount_out: 0,
-        dual_weights: None,
     };
     let signed3 = broker
         .sign_solana_vault_action(

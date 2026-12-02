@@ -1,26 +1,26 @@
-//! Non-possession Solana AI agent vault signing boundary inside `keygate-broker`.
+//! Non-possession Solana signing boundary inside `keygate-broker`.
 //!
 //! The sandboxed agent process NEVER sees Solana private key material and NEVER
 //! submits raw Solana transactions or arbitrary instruction bytes. It submits
 //! only canonical dCBOR bytes validated by [`keygate_solana_policy::DcborTreeAut`].
 //!
 //! Inside the broker boundary:
-//! 1. Raw dCBOR bytes are strictly decoded by the closed action tree automaton.
+//! 1. Raw dCBOR bytes are strictly decoded by the closed action schema.
 //! 2. [`PolicyEngine::prepare`] verifies owner-signed policy invariants, pinned
-//!    pool registry, exact oracle slippage floor, sliding-window & epoch
-//!    velocity caps, cumulative drawdown from high-water mark, and the convex
-//!    risk polytope `A x' <= b` with explicit primal slack & Farkas dual witness.
+//!    pool allowlists, exact oracle slippage floor, sliding-window & epoch
+//!    spend caps, cumulative drawdown floor from high-water mark, and linear
+//!    portfolio/position limits (`A x' <= b`).
 //! 3. If an [`AuditLog`] is attached, a durable `fdatasync`ed audit entry is
 //!    appended *before* committing policy state or producing an Ed25519
 //!    signature (audit-before-effect; fails closed on I/O failure).
 //! 4. Policy state commits atomically and the isolated Ed25519 key stored in
-//!    [`SecretBytes`] signs the canonical domain-separated action digest.
+//!    [`SecretBytes`] signs the canonical action wire payload.
 
 use keygate_core::audit::{AuditEvent, AuditLog};
 use keygate_core::secret::SecretBytes;
 use keygate_solana_policy::{
     AgentVaultAction, EvaluationContext, ExecuteTypedActionWire, PolicyAdmissionReceipt,
-    PolicyEngine, PolicyError, PolytopeWitness, SchemaError, SignedVaultPolicy, MAX_ASSETS,
+    PolicyEngine, PolicyError, PositionCheckResult, SchemaError, SignedVaultPolicy, MAX_ASSETS,
 };
 use ring::signature::{self, Ed25519KeyPair, KeyPair};
 use std::fmt;
@@ -52,11 +52,10 @@ pub enum SolanaVaultError {
 
 /// Output of a successful broker admission & non-possession Ed25519 signature.
 ///
-/// `instruction_data` holds the exact `dreggference-agent-vault`
-/// `ExecuteTypedActionArgs` instruction bytes (leading `IX_EXECUTE_TYPED_ACTION`
-/// opcode + canonical action fields + oracle context + primal slacks & Farkas
-/// dual witness), and `signature` is the broker's Ed25519 signature directly
-/// over `instruction_data`.
+/// `instruction_data` holds the canonical `ExecuteTypedActionWire` bytes
+/// (leading `IX_EXECUTE_TYPED_ACTION` opcode + typed action fields + market
+/// snapshot + position-limit headrooms), and `signature` is the broker's
+/// Ed25519 signature directly over `instruction_data`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignedVaultAction {
     pub vault_id: [u8; 32],
@@ -66,9 +65,9 @@ pub struct SignedVaultAction {
     pub pre_balances: [u64; MAX_ASSETS],
     pub oracle_prices: [u64; MAX_ASSETS],
     pub executed_amount_out: u64,
-    pub witness: PolytopeWitness,
+    pub position_check: PositionCheckResult,
     pub receipt: PolicyAdmissionReceipt,
-    /// Exact `dreggference-agent-vault` `ExecuteTypedActionArgs` instruction wire bytes.
+    /// Canonical `ExecuteTypedActionWire` bytes signed by the broker.
     pub instruction_data: Vec<u8>,
     /// Canonical BLAKE3 digest of `instruction_data`.
     pub signing_digest: [u8; 32],
@@ -77,7 +76,7 @@ pub struct SignedVaultAction {
 }
 
 impl SignedVaultAction {
-    /// Independently reconstruct the canonical `ExecuteTypedActionArgs` wire
+    /// Independently reconstruct the canonical `ExecuteTypedActionWire`
     /// payload, verify exact byte equality with `self.instruction_data` and
     /// `self.signing_digest`, and verify the broker's Ed25519 signature over
     /// `self.instruction_data`.
@@ -88,10 +87,7 @@ impl SignedVaultAction {
             self.pre_balances,
             self.oracle_prices,
             self.executed_amount_out,
-            self.witness.slacks.clone(),
-            self.witness.dual_weights.clone(),
-            self.witness.dual_dot_b_minus_s,
-            self.witness.dual_dot_at_y_x,
+            self.position_check.headrooms.clone(),
         );
         let expected_bytes = expected_wire.encode()?;
         if expected_bytes != self.instruction_data {
@@ -229,7 +225,7 @@ impl SolanaVaultSigner {
     }
 
     /// Validate raw untrusted dCBOR bytes through [`keygate_solana_policy::DcborTreeAut`],
-    /// enforce the full deterministic risk policy + polytope witness, append a
+    /// enforce the full deterministic spending/drawdown/position policy, append a
     /// durable audit record before effect (when `audit` is provided), commit state,
     /// and sign with the isolated broker Ed25519 key.
     pub fn admit_and_sign_dcbor(
@@ -298,7 +294,7 @@ impl SolanaVaultSigner {
             pre_balances: prepared.pre_balances,
             oracle_prices: prepared.oracle_prices,
             executed_amount_out: prepared.executed_amount_out,
-            witness: prepared.witness,
+            position_check: prepared.position_check,
             receipt: prepared.receipt,
             instruction_data,
             signing_digest,
