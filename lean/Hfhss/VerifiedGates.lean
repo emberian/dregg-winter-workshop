@@ -15,7 +15,7 @@ Models `crates/dark-pouw/src/bin/bonsai27b_full_layer0_3proc/vgates.rs`.
    (`range_out_of_domain_hi`, `range_out_of_domain_lo`).
 3. **Polynomial checks** (`Party::poly_check`): over any field, `∏ (x - r) = 0` forces `x` to be a root
    (`root_poly_zero`); the carry check uses roots `{-1, 0, 1}`, the range check `{0, 1, 2}`.
-4. **Power-tuple algebra and the sacrifice tooth.** The public-coefficient expansion of `x³` and `x²` from
+4. **Power-tuple algebra and the sacrifice counterexample.** The public-coefficient expansion of `x³` and `x²` from
    `e = x - α` (`cube_expansion`, `square_expansion`), the sacrifice identity (`power_sacrifice_eq`), and a concrete
    `Fp61` instance in which a dealer's bad cube term makes the range polynomial vanish at the out-of-range value
    `x = 7` while the sacrifice relation does not (`rejects_range_tuple_sacrifice`).
@@ -28,10 +28,15 @@ elab "#falsifier_vg " id:ident : command => do
   let env ← Lean.getEnv
   let some ci := env.find? declName
     | throwError "unknown declaration '{declName}'"
-  if ci.hasValue && ci.value!.hasSorry then
-    throwError "#falsifier_vg audit failed: '{declName}' contains sorryAx"
+  let axioms ← Lean.collectAxioms declName
+  for ax in axioms do
+    unless [``propext, ``Quot.sound, ``Classical.choice].contains ax do
+      throwError "#falsifier_vg audit failed: '{declName}' depends on disallowed axiom '{ax}'"
   if ci.type.isConstOf ``True then
     throwError "#falsifier_vg audit failed: '{declName}' has trivial type True"
+  if let some (a, b) := ci.type.eqOrIff? then
+    if a == b then
+      throwError "#falsifier_vg audit failed: '{declName}' has reflexive type"
 
 namespace VerifiedGates
 
@@ -232,7 +237,7 @@ def rangeResidual (e α α2 α3 : Fp61) : Fp61 :=
 def cubeSacrifice (t α α' α3 : Fp61) : Fp61 :=
   t ^ 3 * α3 - ((t * α - α') ^ 3 + 3 * (t * α - α') ^ 2 * α' + 3 * (t * α - α') * α' ^ 2 + α' ^ 3)
 
-/-- **Tooth: the range-tuple sacrifice is load-bearing.** The out-of-range value `x = 7` (`e = 4`, `α = 3`) makes the
+/-- **Counterexample: the range-tuple sacrifice is load-bearing.** The out-of-range value `x = 7` (`e = 4`, `α = 3`) makes the
     honest residual `7 · 6 · 5 = 210`; a dealer who replaces `α³ = 27` by `27 - 210` makes the range check accept,
     and the sacrifice relation (`t = 2`, `α' = 1`) rejects it. -/
 theorem rejects_range_tuple_sacrifice :
@@ -258,10 +263,30 @@ end VerifiedGates
 
 end Hfhss
 
+/-- info: 'Hfhss.VerifiedGates.trunc_lin_exact' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
 #print axioms Hfhss.VerifiedGates.trunc_lin_exact
+
+/-- info: 'Hfhss.VerifiedGates.range_check_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
 #print axioms Hfhss.VerifiedGates.range_check_sound
+
+/-- info: 'Hfhss.VerifiedGates.range_out_of_domain_hi' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
 #print axioms Hfhss.VerifiedGates.range_out_of_domain_hi
+
+/-- info: 'Hfhss.VerifiedGates.range_out_of_domain_lo' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
 #print axioms Hfhss.VerifiedGates.range_out_of_domain_lo
+
+/-- info: 'Hfhss.VerifiedGates.carry_classes' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
 #print axioms Hfhss.VerifiedGates.carry_classes
+
+/-- info: 'Hfhss.FinFieldSpec.root_poly_zero' depends on axioms: [propext] -/
+#guard_msgs in
 #print axioms Hfhss.FinFieldSpec.root_poly_zero
+
+/-- info: 'Hfhss.VerifiedGates.rejects_range_tuple_sacrifice' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
 #print axioms Hfhss.VerifiedGates.rejects_range_tuple_sacrifice

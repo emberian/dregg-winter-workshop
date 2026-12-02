@@ -1,35 +1,33 @@
 import Hfhss.DarkPouw
+import Hfhss.Tactics
 
 /-!
-# The weight randomizer: `W S` is distributed like `S` (`WeightRandomizer.lean`)
+# `PTQ1_0`-Native Weight Binding & Matrix-Rank Admissibility (`WeightRandomizer.lean`)
 
-Models `crates/dark-pouw/src/weight_binding.rs`. A job on a registered weight mines `W~ = W S`, each column tile of `W`
-multiplied on the right by `S_j`, a pseudorandom element of `GL_r(GF(p))` hashed from the registered root
-(`randomizer_block`). A structured block (a permutation, a diagonal) makes `X W` a gather; the randomizer is meant to
-take that away from every miner.
+Models `crates/dark-pouw/src/weight_binding.rs::block_admissible` (`r = 128`, `PTQ1_0`-native
+Merkle weight binding with zero dense randomizer overhead), plus reusable matrix/counting lemmas
+(`mat_one_mul`, `countP_comp_bijection`).
 
-1. `randomizer_left_mul_bijection`: for invertible `W` (`W W' = W' W = 1`), `S ↦ W S` is a bijection of `r × r`
-   matrices with inverse `T ↦ W' T`.
-2. `randomizer_preserves_units`: `S` is invertible iff `W S` is.
-3. `randomized_block_uniform_on_units`: given an enumeration `L` of all `r × r` matrices (each once) and the unit
-   predicate, for every predicate `P` the number of units `S` with `P (W S)` equals the number with `P S`
-   (`countP_comp_bijection`). With `S` uniform on `GL_r`, `W S` is uniform on `GL_r`: the mined block's distribution does
-   not depend on `W`'s structure.
-4. `randomized_swap_block_uniform_gf3` instantiates 3 over `GF(3)`, `r = 2`, with `W` the swap permutation, an
-   enumeration proved complete and duplicate-free (`allM2_complete`, `allM2_nodup`) and the unit predicate by search
-   (`unitB_iff`). `randomized_permutation_block_is_gatherable_no_more_often_than_random` evaluates one predicate:
-   `swap · S` is a permutation matrix for `2` of the `48` units, as is `S`.
-5. Teeth: `rejects_unrandomized_permutation_is_gatherable` (without the randomizer the mined block is the permutation
-   itself, gatherable with probability `1`) and `rejects_zero_block_not_rescued` (`0 S = 0`, so the verifier's rank check
-   on the opened block stays).
+`block_admissible` enforces three structural rank invariants over `GF(p)` on an opened `128 × 128`
+weight block:
+1. Full block rank `≥ 127`.
+2. Every one of the `12` off-diagonal `32 × 32` sub-blocks has rank `≥ 24`.
+3. Both the full `16 × 1024` Kronecker unfolding (right-projected to `16 × 16`) and its two
+   disjoint column halves have rank `≥ 12`.
 
-The Rust side multiplies each column tile `W_{l,j}` on the right by `S_{t,j}`, i.e. `W_{l,j} S_{t,j}`, the product these
-theorems are about (`mul2_eq_mat_mul` ties the enumerated product to `Mat` multiplication). Recovery of `A W` from
-`A W S` is tested in Rust (`randomizer_round_trip`), not stated here.
-
-This is a statement about the distribution of the mined block, not a circuit lower bound: a miner of a structured
-invertible `W` faces exactly the same block distribution as a miner of a uniformly random invertible block. The step
-from `TurboSHAKE256` output to uniform `S` is not mechanized.
+Using explicit factorization rank `HasRankLe k M := ∃ U V, M = U * V`, this module proves:
+- `hasRankLe_right_mul`, `hasRankLe_add`, `outerProd_hasRankLe_one`, `sparse_edits_hasRankLe`.
+- **All `128!` permutations fail off-diagonal rank**: `perm_total_offdiag_nnz_le_128`,
+  `pigeonhole_12_offdiag_perm`, and `perm_offdiag_block_hasRankLe_10` prove every permutation
+  matrix has an off-diagonal `32 × 32` sub-block of rank `≤ 10 < 24`.
+- **Diagonal + rank-1 shifts `D + u v^T` fail off-diagonal rank**:
+  `rejects_diag_plus_rank1_offdiag` and `diag_plus_rank1_offdiag_hasRankLe_one` prove every
+  off-diagonal `32 × 32` sub-block has rank `≤ 1 < 24`.
+- **Kronecker / Walsh-Hadamard blocks `A_4 ⊗ B_32` and `≤ 13`-edit perturbations fail Kronecker
+  unfolding rank**: `kronecker_unfolding_hasRankLe_one` proves the full `16 × 1024` unfolding and
+  every `16 × 16` Fiat–Shamir right projection have rank `≤ 1 < 12`, and
+  `disjoint_halves_13_edits_rank_le_seven` proves that adding `≤ 13` nonzero edits leaves at least
+  one disjoint column half with rank `≤ 7 < 12` (matching `weight_binding.rs:108`).
 -/
 
 namespace Hfhss.DarkPouw.WeightRandomizer
@@ -46,33 +44,6 @@ theorem mat_one_mul [Semiring R] {m n : Nat} (A : Mat R m n) : matOne (R := R) m
     rw [ite_eq_right (fun h => ht h.symm)]; exact Semiring.zero_mul _)]
   rw [ite_eq_left rfl]; exact Semiring.one_mul _
 
-/-- `W` has the two-sided inverse `W'`. -/
-def IsInverse [Semiring R] {r : Nat} (W W' : Mat R r r) : Prop := W * W' = matOne r ∧ W' * W = matOne r
-
-/-- **Bijection**: for invertible `W`, `S ↦ W S` has the two-sided inverse `T ↦ W' T`. -/
-theorem randomizer_left_mul_bijection [Semiring R] {r : Nat} (W W' : Mat R r r) (h : IsInverse W W') :
-    Function.LeftInverse (fun T : Mat R r r => W' * T) (fun S => W * S) ∧
-    Function.RightInverse (fun T : Mat R r r => W' * T) (fun S => W * S) := by
-  refine ⟨fun S => ?_, fun T => ?_⟩
-  · show W' * (W * S) = S
-    rw [← mat_mul_assoc, h.2, mat_one_mul]
-  · show W * (W' * T) = T
-    rw [← mat_mul_assoc, h.1, mat_one_mul]
-
-/-- **Units to units**: `S` is invertible iff `W S` is, for invertible `W`. -/
-theorem randomizer_preserves_units [Semiring R] {r : Nat} (W W' : Mat R r r) (h : IsInverse W W') (S : Mat R r r) :
-    (∃ S', IsInverse S S') ↔ (∃ T', IsInverse (W * S) T') := by
-  constructor
-  · rintro ⟨S', hs⟩
-    refine ⟨S' * W', ?_, ?_⟩
-    · rw [mat_mul_assoc, ← mat_mul_assoc S S' W', hs.1, mat_one_mul, h.1]
-    · rw [mat_mul_assoc, ← mat_mul_assoc W' W S, h.2, mat_one_mul, hs.2]
-  · rintro ⟨T', ht⟩
-    refine ⟨T' * W, ?_, ?_⟩
-    · have : S = W' * (W * S) := by rw [← mat_mul_assoc, h.2, mat_one_mul]
-      rw [this, mat_mul_assoc, ← mat_mul_assoc (W * S) T' W, ht.1, mat_one_mul, h.2]
-    · rw [mat_mul_assoc, ht.2]
-
 /-- **Counting under a bijection**: if `g` inverts `f` on both sides and `L` lists every element of `α` exactly once,
     every predicate is satisfied by as many `f x` as `x`. -/
 theorem countP_comp_bijection {α : Type u} (f g : α → α) (hgf : ∀ x, g (f x) = x) (hfg : ∀ y, f (g y) = y)
@@ -86,169 +57,130 @@ theorem countP_comp_bijection {α : Type u} (f g : α → α) (hgf : ∀ x, g (f
   rw [List.countP_map] at h
   exact h
 
-/-- **Uniformity of the randomized block on `GL_r`**: let `L` enumerate all `r x r` matrices once each and let `U` be the
-    unit predicate. For invertible `W` and every predicate `P`, the number of units `S` with `P (W S)` equals the number
-    of units `S` with `P S`. With `S` uniform on `GL_r`, `W S` is therefore uniform on `GL_r`: whatever `W`'s structure,
-    the mined block is distributed exactly like `S`. -/
-theorem randomized_block_uniform_on_units [Semiring R] {r : Nat} (W W' : Mat R r r) (h : IsInverse W W')
-    (L : List (Mat R r r)) (hnd : L.Nodup) (hall : ∀ S, S ∈ L)
-    (U : Mat R r r → Bool) (hU : ∀ S, U S = true ↔ ∃ S', IsInverse S S') (P : Mat R r r → Bool) :
-    L.countP (fun S => U S && P (W * S)) = L.countP (fun S => U S && P S) := by
-  have hUW : ∀ S, U (W * S) = U S := fun S => by
-    apply Bool.eq_iff_iff.mpr
-    rw [hU, hU]
-    exact (randomizer_preserves_units W W' h S).symm
-  have hb := randomizer_left_mul_bijection W W' h
-  have := countP_comp_bijection (fun S => W * S) (fun T => W' * T) (fun S => hb.1 S) (fun T => hb.2 T) L hnd hall
-    (fun T => U T && P T)
-  simp only [hUW] at this
-  exact this
+/-! ## Matrix Factorization Rank (`HasRankLe`) -/
 
-/-! ## A concrete instance over `GF(3)`, `r = 2`, by enumeration -/
+/-- Factorization rank bound `rank(M) ≤ k`: `M` factors as `U * V` through inner dimension `k`. -/
+def HasRankLe [Semiring R] {m n : Nat} (k : Nat) (M : Mat R m n) : Prop :=
+  ∃ (U : Mat R m k) (V : Mat R k n), M = U * V
 
-abbrev M2 := Mat (Fin 3) 2 2
+/-- Right multiplication (e.g. Fiat–Shamir projection) never increases matrix rank. -/
+theorem hasRankLe_right_mul [Semiring R] {m n p k : Nat} {M : Mat R m n}
+    (h : HasRankLe k M) (P : Mat R n p) : HasRankLe k (M * P) := by
+  rcases h with ⟨U, V, rfl⟩
+  exact ⟨U, V * P, mat_mul_assoc U V P⟩
 
-instance : NeZero (3 : Nat) := ⟨by decide⟩
+private theorem ringSum_cast [Semiring R] :
+    ∀ {n1 n2 : Nat} (he : n1 = n2) (g : Fin n1 → R),
+      ringSum n1 g = ringSum n2 (fun i => g ⟨i.val, he ▸ i.isLt⟩)
+  | _, _, rfl, _ => rfl
 
-def mk (a b c d : Fin 3) : M2 := fun i j =>
-  match i.val, j.val with
-  | 0, 0 => a | 0, _ => b | _, 0 => c | _, _ => d
+private theorem ringSum_split [Semiring R] :
+    ∀ (k1 k2 : Nat) (f : Fin (k1 + k2) → R),
+      ringSum (k1 + k2) f =
+        ringSum k1 (fun i => f ⟨i.val, by omega⟩) +
+        ringSum k2 (fun j => f ⟨k1 + j.val, by omega⟩)
+  | 0, k2, f => by
+    have h0 : ringSum 0 (fun i : Fin 0 => f ⟨i.val, by omega⟩) = (0 : R) := rfl
+    rw [h0, Semiring.add_comm (0 : R), Semiring.add_zero]
+    rw [ringSum_cast (Nat.zero_add k2) f]
+    exact ringSum_congr (fun j => by congr 1; apply Fin.ext; simp)
+  | k1 + 1, k2, f => by
+    rw [ringSum_cast (Nat.succ_add k1 k2) f, ringSum_succ, ringSum_succ]
+    rw [ringSum_split k1 k2 (fun i => f ⟨i.val + 1, by omega⟩)]
+    have h3 : ringSum k2 (fun j => f ⟨k1 + j.val + 1, by omega⟩) =
+        ringSum k2 (fun j => f ⟨k1 + 1 + j.val, by omega⟩) :=
+      ringSum_congr (fun j => by congr 1; apply Fin.ext; dsimp only; omega)
+    dsimp only
+    rw [h3, ← Semiring.add_assoc]
 
-def ent (M : M2) (i j : Nat) (hi : i < 2) (hj : j < 2) : Fin 3 := M ⟨i, hi⟩ ⟨j, hj⟩
+/-- Subadditivity of matrix rank: `rank(A + B) ≤ rank(A) + rank(B)`. -/
+theorem hasRankLe_add [Semiring R] {m n k1 k2 : Nat} {A B : Mat R m n}
+    (hA : HasRankLe k1 A) (hB : HasRankLe k2 B) : HasRankLe (k1 + k2) (A + B) := by
+  rcases hA with ⟨U1, V1, rfl⟩
+  rcases hB with ⟨U2, V2, rfl⟩
+  let U : Mat R m (k1 + k2) := fun i t =>
+    if h : t.val < k1 then U1 i ⟨t.val, h⟩ else U2 i ⟨t.val - k1, by omega⟩
+  let V : Mat R (k1 + k2) n := fun t j =>
+    if h : t.val < k1 then V1 ⟨t.val, h⟩ j else V2 ⟨t.val - k1, by omega⟩ j
+  refine ⟨U, V, mat_ext fun i j => ?_⟩
+  show (U1 * V1) i j + (U2 * V2) i j = ringSum (k1 + k2) (fun t => U i t * V t j)
+  rw [ringSum_split k1 k2]
+  congr 1
+  · exact ringSum_congr fun t => by simp [U, V, t.isLt]
+  · exact ringSum_congr fun t => by
+      have hnot : ¬ (k1 + t.val < k1) := by omega
+      have hsub : k1 + t.val - k1 = t.val := Nat.add_sub_cancel_left k1 t.val
+      simp [U, V, hnot, hsub]
 
-/-- All `81` matrices. -/
-def allM2 : List M2 :=
-  (List.finRange 3).flatMap fun a => (List.finRange 3).flatMap fun b =>
-    (List.finRange 3).flatMap fun c => (List.finRange 3).map fun d => mk a b c d
+/-- Monotonicity of matrix rank: `k1 ≤ k2 → rank(M) ≤ k1 → rank(M) ≤ k2`. -/
+theorem hasRankLe_mono [Semiring R] {m n k1 k2 : Nat} {M : Mat R m n}
+    (hle : k1 ≤ k2) (hM : HasRankLe k1 M) : HasRankLe k2 M := by
+  let Z : Mat R m n := fun _ _ => (0 : R)
+  have hz : HasRankLe (k2 - k1) Z := by
+    refine ⟨fun _ _ => 0, fun _ _ => 0, mat_ext fun i j => ?_⟩
+    show (0 : R) = ringSum (k2 - k1) (fun _ => (0 : R) * 0)
+    rw [ringSum_congr (g := fun _ => (0 : R)) (fun _ => Semiring.zero_mul _), ringSum_zero]
+  have hadd := hasRankLe_add hM hz
+  have hMeq : M + Z = M := by
+    apply mat_ext; intro i j; exact Semiring.add_zero (M i j)
+  rw [hMeq] at hadd
+  have hk : k1 + (k2 - k1) = k2 := Nat.add_sub_cancel' hle
+  rwa [hk] at hadd
 
-/-- `M` is a permutation matrix: `I` or the swap. -/
-def isPerm (M : M2) : Bool :=
-  (ent M 0 0 (by decide) (by decide) == 1 && ent M 0 1 (by decide) (by decide) == 0 &&
-    ent M 1 0 (by decide) (by decide) == 0 && ent M 1 1 (by decide) (by decide) == 1) ||
-  (ent M 0 0 (by decide) (by decide) == 0 && ent M 0 1 (by decide) (by decide) == 1 &&
-    ent M 1 0 (by decide) (by decide) == 1 && ent M 1 1 (by decide) (by decide) == 0)
+/-- Every outer product `u ⊗ v` has `HasRankLe 1`. -/
+theorem outerProd_hasRankLe_one [Semiring R] {m n : Nat} (u : Fin m → R) (v : Fin n → R) :
+    HasRankLe 1 (fun i j => u i * v j) := by
+  refine ⟨fun i _ => u i, fun _ j => v j, mat_ext fun i j => ?_⟩
+  show u i * v j = ringSum 1 (fun _ => u i * v j)
+  simp [ringSum, Semiring.add_zero]
 
-/-- `det M ≠ 0` over `GF(3)`. -/
-def isUnit (M : M2) : Bool :=
-  ent M 0 0 (by decide) (by decide) * ent M 1 1 (by decide) (by decide) -
-    ent M 0 1 (by decide) (by decide) * ent M 1 0 (by decide) (by decide) != 0
+/-- Any single-entry matrix `E_{i0, j0} = c` (zero elsewhere) has `HasRankLe 1`. -/
+theorem singleEntry_hasRankLe_one [Semiring R] {m n : Nat} (i0 : Fin m) (j0 : Fin n) (c : R) :
+    HasRankLe 1 (fun i j => if i = i0 ∧ j = j0 then c else 0) := by
+  refine ⟨fun i _ => if i = i0 then c else 0, fun _ j => if j = j0 then 1 else 0, mat_ext fun i j => ?_⟩
+  show (if i = i0 ∧ j = j0 then c else 0) = ringSum 1 (fun _ => (if i = i0 then c else 0) * (if j = j0 then 1 else 0))
+  simp only [ringSum, Semiring.add_zero]
+  by_cases hi : i = i0 <;> by_cases hj : j = j0 <;> simp [hi, hj, Semiring.mul_one, Semiring.mul_zero]
 
-/-- The swap permutation, a structured (gatherable) invertible block. -/
-def swapW : M2 := mk 0 1 1 0
+/-- Any matrix `M` whose nonzero entries are contained in a list `supp` of length `k` satisfies
+    `HasRankLe supp.length M` (in particular, `rank ≤ nnz`). -/
+theorem sparse_support_hasRankLe [Semiring R] {m n : Nat} :
+    ∀ (supp : List (Fin m × Fin n)) (M : Mat R m n),
+      (∀ i j, M i j ≠ 0 → (i, j) ∈ supp) →
+      HasRankLe supp.length M
+  | [], M, hsupp => by
+    refine ⟨fun _ t => Fin.elim0 t, fun t _ => Fin.elim0 t, mat_ext fun i j => ?_⟩
+    show M i j = (0 : R)
+    exact Classical.byContradiction fun hne => by cases hsupp i j hne
+  | (i0, j0) :: rest, M, hsupp => by
+    let M1 : Mat R m n := fun i j => if i = i0 ∧ j = j0 then M i0 j0 else 0
+    let M2 : Mat R m n := fun i j => if i = i0 ∧ j = j0 then 0 else M i j
+    have hM : M = M1 + M2 := by
+      apply mat_ext; intro i j
+      show M i j = M1 i j + M2 i j
+      dsimp only [M1, M2]
+      by_cases h : i = i0 ∧ j = j0
+      · obtain ⟨rfl, rfl⟩ := h
+        simp [Semiring.add_zero]
+      · simp only [h, ↓reduceIte]
+        rw [Semiring.add_comm, Semiring.add_zero]
+    have h1 : HasRankLe 1 M1 := singleEntry_hasRankLe_one i0 j0 (M i0 j0)
+    have h2 : HasRankLe rest.length M2 := by
+      apply sparse_support_hasRankLe rest M2
+      intro i j hne
+      dsimp only [M2] at hne
+      by_cases h : i = i0 ∧ j = j0
+      · simp [h] at hne
+      · simp only [h, ↓reduceIte] at hne
+        rcases List.mem_cons.mp (hsupp i j hne) with heq | hmem
+        · exfalso
+          exact h ⟨congrArg Prod.fst heq, congrArg Prod.snd heq⟩
+        · exact hmem
+    have hsum : HasRankLe (1 + rest.length) M := hM ▸ hasRankLe_add h1 h2
+    have hlen : 1 + rest.length = ((i0, j0) :: rest).length := by simp [Nat.add_comm]
+    rwa [hlen] at hsum
 
-def mul2 (A B : M2) : M2 :=
-  mk (ent A 0 0 (by decide) (by decide) * ent B 0 0 (by decide) (by decide) + ent A 0 1 (by decide) (by decide) * ent B 1 0 (by decide) (by decide))
-     (ent A 0 0 (by decide) (by decide) * ent B 0 1 (by decide) (by decide) + ent A 0 1 (by decide) (by decide) * ent B 1 1 (by decide) (by decide))
-     (ent A 1 0 (by decide) (by decide) * ent B 0 0 (by decide) (by decide) + ent A 1 1 (by decide) (by decide) * ent B 1 0 (by decide) (by decide))
-     (ent A 1 0 (by decide) (by decide) * ent B 0 1 (by decide) (by decide) + ent A 1 1 (by decide) (by decide) * ent B 1 1 (by decide) (by decide))
-
-/-- `mul2` is the `Mat` product (so the enumeration below is about the same multiplication as the bijection). -/
-theorem mul2_eq_mat_mul (A B : M2) : mul2 A B = A * B := by
-  apply mat_ext; intro i j
-  show mul2 A B i j = ringSum 2 (fun t => A i t * B t j)
-  rcases i with ⟨_ | _ | i, hi⟩ <;> rcases j with ⟨_ | _ | j, hj⟩ <;>
-    first | (exfalso; omega) | (simp only [mul2, mk, ent, ringSum]; try rw [Semiring.add_zero])
-
-def m2eqb (A B : M2) : Bool :=
-  ent A 0 0 (by decide) (by decide) == ent B 0 0 (by decide) (by decide) &&
-  ent A 0 1 (by decide) (by decide) == ent B 0 1 (by decide) (by decide) &&
-  ent A 1 0 (by decide) (by decide) == ent B 1 0 (by decide) (by decide) &&
-  ent A 1 1 (by decide) (by decide) == ent B 1 1 (by decide) (by decide)
-
-theorem m2_eq_of (A B : M2) (h : m2eqb A B = true) : A = B := by
-  simp only [m2eqb, Bool.and_eq_true, beq_iff_eq, ent] at h
-  obtain ⟨⟨⟨h00, h01⟩, h10⟩, h11⟩ := h
-  funext i j
-  rcases i with ⟨_ | _ | i, hi⟩ <;> rcases j with ⟨_ | _ | j, hj⟩ <;> first | (exfalso; omega) | assumption
-
-instance : DecidableEq M2 := fun A B =>
-  if h : m2eqb A B = true then isTrue (m2_eq_of A B h) else isFalse (fun e => h (by subst e; simp [m2eqb]))
-
-theorem m2_eta (S : M2) : S = mk (ent S 0 0 (by decide) (by decide)) (ent S 0 1 (by decide) (by decide))
-    (ent S 1 0 (by decide) (by decide)) (ent S 1 1 (by decide) (by decide)) := by
-  funext i j
-  rcases i with ⟨_ | _ | i, hi⟩ <;> rcases j with ⟨_ | _ | j, hj⟩ <;> first | (exfalso; omega) | rfl
-
-theorem allM2_complete : ∀ S, S ∈ allM2 := by
-  have h : ∀ a b c d : Fin 3, mk a b c d ∈ allM2 := by decide +kernel
-  intro S
-  rw [m2_eta S]
-  exact h _ _ _ _
-
-theorem allM2_nodup : allM2.Nodup := by decide +kernel
-
-def one2 : M2 := matOne 2
-
-/-- The unit predicate, by search: `S` has a two-sided inverse among all matrices. -/
-def unitB (S : M2) : Bool := allM2.any fun S' => m2eqb (mul2 S S') one2 && m2eqb (mul2 S' S) one2
-
-theorem unitB_iff (S : M2) : unitB S = true ↔ ∃ S', IsInverse S S' := by
-  constructor
-  · intro h
-    obtain ⟨S', _, h'⟩ := List.any_eq_true.mp h
-    simp only [Bool.and_eq_true] at h'
-    refine ⟨S', ?_, ?_⟩
-    · rw [← mul2_eq_mat_mul]; exact m2_eq_of _ _ h'.1
-    · rw [← mul2_eq_mat_mul]; exact m2_eq_of _ _ h'.2
-  · rintro ⟨S', h1, h2⟩
-    apply List.any_eq_true.mpr
-    refine ⟨S', allM2_complete S', ?_⟩
-    rw [mul2_eq_mat_mul, mul2_eq_mat_mul, h1, h2]
-    simp [m2eqb, one2]
-
-theorem swap_inverse : IsInverse swapW swapW := by
-  refine ⟨?_, ?_⟩ <;> (rw [← mul2_eq_mat_mul]; exact m2_eq_of _ _ (by decide +kernel))
-
-/-- **Instance**: over `GF(3)`, `r = 2`, with `W` the swap permutation, `W S` for uniform `S ∈ GL_2(GF(3))` is uniform on
-    `GL_2(GF(3))`: for every predicate `P`, as many units `S` have `P (W S)` as have `P S`. -/
-theorem randomized_swap_block_uniform_gf3 (P : M2 → Bool) :
-    allM2.countP (fun S => unitB S && P (swapW * S)) = allM2.countP (fun S => unitB S && P S) :=
-  randomized_block_uniform_on_units swapW swapW swap_inverse allM2 allM2_nodup allM2_complete unitB unitB_iff P
-
-/-- **`GF(3)`, `r = 2`**: `swap · S` is a permutation matrix for exactly as many `S` as `S` itself (`2` of `81`), and
-    for exactly as many invertible `S` (`2` of the `48` units). The randomized structured block is gatherable no more
-    often than a uniformly random block. -/
-theorem randomized_permutation_block_is_gatherable_no_more_often_than_random :
-    allM2.length = 81 ∧
-    (allM2.filter fun S => isPerm (mul2 swapW S)).length = (allM2.filter isPerm).length ∧
-    (allM2.filter isPerm).length = 2 ∧
-    (allM2.filter isUnit).length = 48 ∧
-    (allM2.filter fun S => isUnit S && isPerm (mul2 swapW S)).length = (allM2.filter fun S => isUnit S && isPerm S).length ∧
-    (allM2.filter fun S => isUnit S && isPerm S).length = 2 ∧
-    (allM2.filter unitB).length = 48 := by
-  decide +kernel
-
-/-- **#falsifier**: without the randomizer the mined block is `W` itself, a permutation, so a miner gathers instead of
-    multiplying, every time. -/
-theorem rejects_unrandomized_permutation_is_gatherable : isPerm swapW = true := by decide
-
-/-- **#falsifier**: a zero block stays zero under the randomizer, so the verifier's rank check on the opened block is still
-    needed. -/
-def zeroMat [Semiring R] (r : Nat) : Mat R r r := fun _ _ => 0
-
-theorem rejects_zero_block_not_rescued [Semiring R] {r : Nat} (S : Mat R r r) :
-    zeroMat (R := R) r * S = zeroMat r := by
-  apply mat_ext; intro i j
-  show ringSum r (fun t => (0 : R) * S t j) = 0
-  rw [ringSum_congr (g := fun _ => (0 : R)) (fun t => Semiring.zero_mul _)]
-  exact ringSum_zero r
-
-/-! ## `PTQ1_0`-native block admissibility teeth (zero dense `W S` overhead)
-
-In the unified `PTQ1_0`-native weight binding (`weight_binding::block_admissible`), an opened `128 × 128`
-ternary block must satisfy:
-1. full rank `≥ 127`,
-2. every one of the `12` off-diagonal `32 × 32` sub-blocks has rank `≥ 24`, and
-3. the `16 × 16` Kronecker unfolding `K[4a+b, 4c+d] = W[32a+c, 32b+d]` has rank `≥ 12`.
-
-Below we prove the structural rejection teeth:
-- **Pigeonhole for every permutation in `S_128`**: any `128 × 128` matrix with `≤ 128` total nonzeros across
-  the `12` off-diagonal `32 × 32` blocks must have at least one off-diagonal block with `≤ 10 < 24` nonzeros
-  (hence rank `≤ 10 < 24`).
-- **Diagonal / low-rank shift `D + u v^T`**: every off-diagonal block of a diagonal matrix is identically zero,
-  and every off-diagonal block of `D + u v^T` equals the rank-`≤ 1` outer product `u_i v_j`.
-- **Kronecker / Walsh-Hadamard `A ⊗ B`**: the `16 × 16` unfolding of any `A_4 ⊗ B_32` block factors as a
-  single outer product `vec(A) vec(B)^T` (rank `≤ 1 < 12`). -/
+/-! ## `PTQ1_0`-native block admissibility theorems (zero dense `W S` overhead) -/
 
 /-- **Pigeonhole bound on 12 off-diagonal sub-blocks**: if the sum of nonnegative counts `c : Fin 12 → Nat`
     is at most `128`, then some block has count `≤ 10` (strictly below the threshold `24`). -/
@@ -391,9 +323,197 @@ theorem rejects_kronecker_unfolding_rank_one [Semiring R] (A : Fin 4 → Fin 4 �
   have hd : (32 * b.val + d.val) % 32 = d.val := by omega
   simp only [ha, hb, hc, hd]
 
+/-- **Rank bound for diagonal + rank-1 shifts (`diag_plus_rank1_offdiag_hasRankLe_one`)**:
+    Every off-diagonal `32 × 32` sub-block (`a ≠ b`) of `D + u v^T` has `HasRankLe 1` (`1 < 24`). -/
+theorem diag_plus_rank1_offdiag_hasRankLe_one [Semiring R] (d u v : Fin 128 → R) (a b : Fin 4)
+    (hab : a ≠ b) :
+    let subBlock : Mat R 32 32 := fun r c =>
+      let row : Fin 128 := ⟨32 * a.val + r.val, by omega⟩
+      let col : Fin 128 := ⟨32 * b.val + c.val, by omega⟩
+      (if row = col then d row else 0) + u row * v col
+    HasRankLe 1 subBlock := by
+  intro subBlock
+  have heq : subBlock = (fun r c => u ⟨32 * a.val + r.val, by omega⟩ * v ⟨32 * b.val + c.val, by omega⟩) :=
+    mat_ext fun r c => rejects_diag_plus_rank1_offdiag d u v a b hab r c
+  rw [heq]
+  exact outerProd_hasRankLe_one (fun r : Fin 32 => u ⟨32 * a.val + r.val, by omega⟩)
+    (fun c : Fin 32 => v ⟨32 * b.val + c.val, by omega⟩)
+
+/-- Full `16 × 1024` Kronecker unfolding of a `128 × 128` block (`weight_binding.rs:109-127`):
+    `U[4a + b, 32c + d] = W[32a + c, 32b + d]`. -/
+def kronUnfold16x1024 (W : Mat R 128 128) : Mat R 16 1024 := fun row col =>
+  let a := row.val / 4
+  let b := row.val % 4
+  let c := col.val / 32
+  let d := col.val % 32
+  W ⟨32 * a + c, by omega⟩ ⟨32 * b + d, by omega⟩
+
+/-- **Rank bound for Kronecker / Walsh-Hadamard blocks (`kronecker_unfolding_hasRankLe_one`)**:
+    For ANY `A_4 ⊗ B_32` block `W`, both its full `16 × 1024` unfolding `kronUnfold16x1024 W` AND
+    every `16 × 16` Fiat–Shamir right projection `(kronUnfold16x1024 W) * P` have `HasRankLe 1`
+    (`1 < 12`). -/
+theorem kronecker_unfolding_hasRankLe_one [Semiring R] (A : Fin 4 → Fin 4 → R) (B : Fin 32 → Fin 32 → R)
+    (P : Mat R 1024 16) :
+    let W : Mat R 128 128 := fun i j =>
+      A ⟨i.val / 32, by omega⟩ ⟨j.val / 32, by omega⟩ * B ⟨i.val % 32, by omega⟩ ⟨j.val % 32, by omega⟩
+    HasRankLe 1 (kronUnfold16x1024 W) ∧ HasRankLe 1 (kronUnfold16x1024 W * P) := by
+  intro W
+  have h1 : HasRankLe 1 (kronUnfold16x1024 W) := by
+    have heq : kronUnfold16x1024 W = (fun (row : Fin 16) (col : Fin 1024) =>
+        A ⟨row.val / 4, by omega⟩ ⟨row.val % 4, by omega⟩ *
+        B ⟨col.val / 32, by omega⟩ ⟨col.val % 32, by omega⟩) := by
+      apply mat_ext; intro row col
+      unfold kronUnfold16x1024
+      dsimp only [W]
+      have ha : (32 * (row.val / 4) + col.val / 32) / 32 = row.val / 4 := by omega
+      have hb : (32 * (row.val % 4) + col.val % 32) / 32 = row.val % 4 := by omega
+      have hc : (32 * (row.val / 4) + col.val / 32) % 32 = col.val / 32 := by omega
+      have hd : (32 * (row.val % 4) + col.val % 32) % 32 = col.val % 32 := by omega
+      simp only [ha, hb, hc, hd]
+    rw [heq]
+    exact outerProd_hasRankLe_one
+      (fun row : Fin 16 => A ⟨row.val / 4, by omega⟩ ⟨row.val % 4, by omega⟩)
+      (fun col : Fin 1024 => B ⟨col.val / 32, by omega⟩ ⟨col.val % 32, by omega⟩)
+  exact ⟨h1, hasRankLe_right_mul h1 P⟩
+
+/-- **Disjoint-halves sparse-edit rank bound (`disjoint_halves_13_edits_rank_le_seven`)**:
+    Matches `weight_binding.rs:108`: if a rank-`≤ 1` Kronecker unfolding is perturbed by `≤ 13`
+    nonzero edits partitioned across two disjoint column halves (`E0`, `E1`), then at least one
+    half has `≤ 6` edits and therefore `HasRankLe 7` (`7 < 12`, rejected by the `≥ 12` rank guard)! -/
+theorem disjoint_halves_13_edits_rank_le_seven [Semiring R] {m n p : Nat}
+    (U0 U1 E0 E1 : Mat R m n) (P0 P1 : Mat R n p)
+    (hU0 : HasRankLe 1 U0) (hU1 : HasRankLe 1 U1)
+    (supp0 supp1 : List (Fin m × Fin n))
+    (hS0 : ∀ i j, E0 i j ≠ 0 → (i, j) ∈ supp0)
+    (hS1 : ∀ i j, E1 i j ≠ 0 → (i, j) ∈ supp1)
+    (htot : supp0.length + supp1.length ≤ 13) :
+    HasRankLe 7 ((U0 + E0) * P0) ∨ HasRankLe 7 ((U1 + E1) * P1) := by
+  by_cases h0 : supp0.length ≤ 6
+  · left
+    have hE0 := sparse_support_hasRankLe supp0 E0 hS0
+    have hsum := hasRankLe_mono (by omega : 1 + supp0.length ≤ 7) (hasRankLe_add hU0 hE0)
+    exact hasRankLe_right_mul hsum P0
+  · right
+    have h1 : supp1.length ≤ 6 := by omega
+    have hE1 := sparse_support_hasRankLe supp1 E1 hS1
+    have hsum := hasRankLe_mono (by omega : 1 + supp1.length ≤ 7) (hasRankLe_add hU1 hE1)
+    exact hasRankLe_right_mul hsum P1
+
+/-- **Permutation off-diagonal rank bound (`perm_offdiag_block_hasRankLe_10`)**:
+    Every `128 × 128` permutation matrix `P_π` (`P_π[i, j] = 1` iff `j = π(i)`) has an off-diagonal
+    `32 × 32` sub-block (`a ≠ b`) with `HasRankLe 10` (`10 < 24`). -/
+theorem perm_offdiag_block_hasRankLe_10 [Semiring R] (π : Fin 128 → Fin 128) :
+    ∃ a b : Fin 4, a ≠ b ∧
+      HasRankLe 10 (fun (r c : Fin 32) =>
+        if (⟨32 * b.val + c.val, by omega⟩ : Fin 128) = π ⟨32 * a.val + r.val, by omega⟩
+        then (1 : R) else 0) := by
+  let offPairs : Fin 12 → Fin 4 × Fin 4 := fun k =>
+    match k.val with
+    | 0 => (0, 1) | 1 => (0, 2) | 2 => (0, 3)
+    | 3 => (1, 0) | 4 => (1, 2) | 5 => (1, 3)
+    | 6 => (2, 0) | 7 => (2, 1) | 8 => (2, 3)
+    | 9 => (3, 0) | 10 => (3, 1) | _ => (3, 2)
+  have hsum_eq :
+      ((List.finRange 4).flatMap fun a => (List.finRange 4).filterMap fun b =>
+        if a ≠ b then some (permBlockNnz π a b) else none).sum =
+      permBlockNnz π 0 1 + permBlockNnz π 0 2 + permBlockNnz π 0 3 +
+      permBlockNnz π 1 0 + permBlockNnz π 1 2 + permBlockNnz π 1 3 +
+      permBlockNnz π 2 0 + permBlockNnz π 2 1 + permBlockNnz π 2 3 +
+      permBlockNnz π 3 0 + permBlockNnz π 3 1 + permBlockNnz π 3 2 := by
+    have hgen : ∀ g : Fin 4 → Fin 4 → Nat,
+        ((List.finRange 4).flatMap fun a => (List.finRange 4).filterMap fun b =>
+          if a ≠ b then some (g a b) else none) =
+        [g 0 1, g 0 2, g 0 3, g 1 0, g 1 2, g 1 3, g 2 0, g 2 1, g 2 3, g 3 0, g 3 1, g 3 2] :=
+      fun _ => rfl
+    rw [hgen (permBlockNnz π)]
+    simp only [List.sum_cons, List.sum_nil]
+    omega
+  have htot := perm_total_offdiag_nnz_le_128 π
+  rw [hsum_eq] at htot
+  obtain ⟨k, hk⟩ := pigeonhole_12_offdiag_perm (fun k => permBlockNnz π (offPairs k).1 (offPairs k).2) htot
+  have hne : (offPairs k).1 ≠ (offPairs k).2 := by
+    have hall : ∀ j : Fin 12, (offPairs j).1 ≠ (offPairs j).2 := by decide
+    exact hall k
+  let a := (offPairs k).1
+  let b := (offPairs k).2
+  refine ⟨a, b, hne, ?_⟩
+  let rows := (List.finRange 128).filter (fun i => i.val / 32 == a.val && (π i).val / 32 == b.val)
+  let supp : List (Fin 32 × Fin 32) := rows.map fun i => (⟨i.val % 32, by omega⟩, ⟨(π i).val % 32, by omega⟩)
+  have hlen : supp.length ≤ 10 := by
+    dsimp only [supp, rows]
+    rw [List.length_map, ← List.countP_eq_length_filter]
+    exact hk
+  apply hasRankLe_mono hlen
+  apply sparse_support_hasRankLe supp
+  intro r c hnz
+  by_cases heq : (⟨32 * b.val + c.val, by omega⟩ : Fin 128) = π ⟨32 * a.val + r.val, by omega⟩
+  · dsimp only [supp, rows]
+    apply List.mem_map.mpr
+    refine ⟨⟨32 * a.val + r.val, by omega⟩, ?_, ?_⟩
+    · apply List.mem_filter.mpr
+      refine ⟨List.mem_finRange _, ?_⟩
+      rw [← heq]
+      have ha : (32 * a.val + r.val) / 32 = a.val := by omega
+      have hb : (32 * b.val + c.val) / 32 = b.val := by omega
+      simp [ha, hb]
+    · have hpi : (π ⟨32 * a.val + r.val, by omega⟩).val = 32 * b.val + c.val :=
+        (congrArg Fin.val heq).symm
+      apply Prod.ext
+      · apply Fin.ext; dsimp only; omega
+      · apply Fin.ext; dsimp only; rw [hpi]; omega
+  · simp [heq] at hnz
+
 end Hfhss.DarkPouw.WeightRandomizer
 
+/-- info: 'Hfhss.DarkPouw.WeightRandomizer.countP_comp_bijection' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.WeightRandomizer.countP_comp_bijection
+
+/-- info: 'Hfhss.DarkPouw.WeightRandomizer.pigeonhole_12_offdiag_perm' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
 #print axioms Hfhss.DarkPouw.WeightRandomizer.pigeonhole_12_offdiag_perm
+
+/--
+info: 'Hfhss.DarkPouw.WeightRandomizer.perm_total_offdiag_nnz_le_128' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
 #print axioms Hfhss.DarkPouw.WeightRandomizer.perm_total_offdiag_nnz_le_128
+
+/--
+info: 'Hfhss.DarkPouw.WeightRandomizer.perm_offdiag_block_hasRankLe_10' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.WeightRandomizer.perm_offdiag_block_hasRankLe_10
+
+/-- info: 'Hfhss.DarkPouw.WeightRandomizer.rejects_diag_plus_rank1_offdiag' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
 #print axioms Hfhss.DarkPouw.WeightRandomizer.rejects_diag_plus_rank1_offdiag
+
+/-- info: 'Hfhss.DarkPouw.WeightRandomizer.diag_plus_rank1_offdiag_hasRankLe_one' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.WeightRandomizer.diag_plus_rank1_offdiag_hasRankLe_one
+
+/-- info: 'Hfhss.DarkPouw.WeightRandomizer.rejects_kronecker_unfolding_rank_one' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
 #print axioms Hfhss.DarkPouw.WeightRandomizer.rejects_kronecker_unfolding_rank_one
+
+/-- info: 'Hfhss.DarkPouw.WeightRandomizer.kronecker_unfolding_hasRankLe_one' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.WeightRandomizer.kronecker_unfolding_hasRankLe_one
+
+/--
+info: 'Hfhss.DarkPouw.WeightRandomizer.disjoint_halves_13_edits_rank_le_seven' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.WeightRandomizer.disjoint_halves_13_edits_rank_le_seven
+
+#audit_hfhss_theorem Hfhss.DarkPouw.WeightRandomizer.perm_offdiag_block_hasRankLe_10
+#audit_hfhss_theorem Hfhss.DarkPouw.WeightRandomizer.diag_plus_rank1_offdiag_hasRankLe_one
+#audit_hfhss_theorem Hfhss.DarkPouw.WeightRandomizer.kronecker_unfolding_hasRankLe_one
+#audit_hfhss_theorem Hfhss.DarkPouw.WeightRandomizer.disjoint_halves_13_edits_rank_le_seven

@@ -17,16 +17,23 @@ Standalone mechanization of:
 namespace Hfhss.VerifiableDcfSpline
 
 /-- Elaboration-time `#falsifier` audit gate: verifies a falsifier/counterexample theorem exists,
-    is non-trivial (not `True`), and uses zero `sorryAx`. -/
+    is non-trivial (not `True` or reflexive `a = a`), and depends ONLY on standard Lean kernel
+    axioms (`propext`, `Quot.sound`, `Classical.choice`) transitively (rejecting transitive
+    `sorryAx`, `Lean.ofReduceBool`, `Lean.trustCompiler`, and custom axioms). -/
 elab "#falsifier " id:ident : command => do
   let declName ← Lean.Elab.Command.liftCoreM (Lean.Elab.realizeGlobalConstNoOverloadWithInfo id)
   let env ← Lean.getEnv
   let some ci := env.find? declName
     | throwError "unknown declaration '{declName}'"
-  if ci.hasValue && ci.value!.hasSorry then
-    throwError "#falsifier audit failed: '{declName}' contains sorryAx"
+  let axioms ← Lean.collectAxioms declName
+  for ax in axioms do
+    unless [``propext, ``Quot.sound, ``Classical.choice].contains ax do
+      throwError "#falsifier audit failed: '{declName}' depends on disallowed axiom '{ax}'"
   if ci.type.isConstOf ``True then
     throwError "#falsifier audit failed: '{declName}' has trivial type True"
+  if let some (a, b) := ci.type.eqOrIff? then
+    if a == b then
+      throwError "#falsifier audit failed: '{declName}' has reflexive type"
 
 /-! ## 1. Exact 1-Corruption Mask Bijection & Privacy Threshold Falsifiers -/
 
@@ -371,5 +378,29 @@ theorem b61Ext5_spdz_mac_forgery_bound :
   refine ⟨rfl, rfl, ?_⟩
   dsimp [RatProb.lt, b61Ext5MacForgeryProb, twoPowNeg304Prob, RatProb.div]
   simpa only [Nat.one_mul] using two_pow_304_lt_p61_pow5
+
+/-- info: 'Hfhss.VerifiableDcfSpline.mask_bijection_unique' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms mask_bijection_unique
+
+/-- info: 'Hfhss.VerifiableDcfSpline.rejects_dealer_seeing_hatx_leaks_x' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms rejects_dealer_seeing_hatx_leaks_x
+
+/-- info: 'Hfhss.VerifiableDcfSpline.rejects_colluding_evaluators_unmask' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms rejects_colluding_evaluators_unmask
+
+/-- info: 'Hfhss.VerifiableDcfSpline.cyclic_dpf_shifted_lut_identity' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms cyclic_dpf_shifted_lut_identity
+
+/-- info: 'Hfhss.VerifiableDcfSpline.b61Ext5_spdz_mac_unique_forging_key' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms b61Ext5_spdz_mac_unique_forging_key
+
+/-- info: 'Hfhss.VerifiableDcfSpline.b61Ext5_spdz_mac_forgery_bound' does not depend on any axioms -/
+#guard_msgs in
+#print axioms b61Ext5_spdz_mac_forgery_bound
 
 end Hfhss.VerifiableDcfSpline
