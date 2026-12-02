@@ -455,7 +455,8 @@ fn verify(stmt: &IvcSubtreeStatement, p: &HighArityProof) -> Option<()> {
     let mut ch = start(p.profile, &shape, stmt, &p.roster, &p.nonce, &p.root);
     let t = ch.point(b"INSTANCE_POINT", g.instances);
     let tau = ch.point(b"ROW_POINT", shape.log_rows);
-    let (rx, claim) = fold::check_rounds(&mut ch, b"ROW", shape.log_rows, 8, &p.row, E::ZERO)?;
+    let (rx, claim) =
+        fold::check_rounds(&mut ch, b"ROW", shape.log_rows, params::ROW_DEGREE, &p.row, E::ZERO)?;
     let u = p.fold.check(
         &mut ch,
         &t,
@@ -465,7 +466,8 @@ fn verify(stmt: &IvcSubtreeStatement, p: &HighArityProof) -> Option<()> {
     )?;
     let prefix = public_prefix(stmt, &p.roster, &protocol::eq_table(&u));
     let col = column(&mut ch, &shape, &g, &rx, prefix, p.fold.abc);
-    let (y, end) = fold::check_rounds(&mut ch, b"COLUMN", g.columns, 2, &p.col, col.claim)?;
+    let (y, end) =
+        fold::check_rounds(&mut ch, b"COLUMN", g.columns, params::COL_DEGREE, &p.col, col.claim)?;
     let m = protocol::eq_table(&y)
         .into_iter()
         .zip(col.matrix)
