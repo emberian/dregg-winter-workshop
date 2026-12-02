@@ -25,15 +25,18 @@
 //!   two other masks, each an LPN sample `h L^T + s` with fresh `h` and `s` per row. Under decisional LPN over
 //!   `F_p` (dimension `n1`, `K` samples, `t` errors, public `L` shared by all rows: a hybrid over rows), `X'` is
 //!   indistinguishable from uniform whatever `X` is.
-//! * Custodian `c`: its share `x_c` (uniform), its own `H_c, S_c`, `Y` (hence `X'` when `W` is injective), and the
-//!   shares it holds. `X'` minus its own mask is masked by the other two custodians' masks.
-//! * Integrity against a malicious miner: [`LPN_PROBES`] secret probes, at most `p^-4 < 2^-123` per accepted
-//!   wrong product (`lpn_settlement_sound` and `lpn_wrong_output_rare` in `lean/Hfhss/LpnMask.lean`). The bound is
-//!   for a product fixed before the probes are used. A key that rejects once is retired ([`LpnReject::Retired`])
-//!   and settlements under one key are serialized, so the miner gets one wrong attempt per key and the chance that
-//!   any wrong product is ever accepted is at most `p^-4` per key generated. Integrity is against the miner alone:
-//!   the custodians hold `r` (a custodian that hands `r` or `W r` to the miner lets it forge), and their shares carry
-//!   no MACs, as in the hook's 3-party combine. Privacy holds against the miner plus one deviating custodian.
+//! * Custodian `c`: its share `x_c` (uniform), its own `H_c, S_c`, and the shares it holds. Before Custodian 0 sees
+//!   the settled product `Y`, pair `{1, 2}` masks it as `Y + m_{12} mod p` (and Custodian 1 subtracts `m_{12}` from its
+//!   correction share), so even on full-row-rank `N >= K` projections (`gate|up`) Custodian 0 never sees raw `Y` and
+//!   cannot right-invert `W` to recover `X'`.
+//! * Integrity against the miner plus at most one corrupt custodian: each of the three custodian pairs
+//!   `S_p = {p, (p + 1) % 3}` co-holds [`LPN_PROBES`] secret probes `r^{(p)}_l` (and `W r^{(p)}_l`) that the third
+//!   custodian `(p + 2) % 3` never sees. Any forged `Y` must pass all three pair probe sets; even if the miner
+//!   colludes with corrupt custodian `c` and chooses `dY` in the nullspace of all `2 * LPN_PROBES` probes known to `c`,
+//!   the honest pair `S_{(c+1)%3}` rejects it except with probability `<= p^-4 < 2^-123` (`lpn_settlement_sound` and
+//!   `lpn_wrong_output_rare` in `lean/Hfhss/LpnMask.lean`). A key that rejects once is retired ([`LpnReject::Retired`])
+//!   and settlements under one key are serialized, so the adversary gets one wrong attempt per key. Privacy holds
+//!   against the miner plus one deviating custodian.
 //!
 //! ## Parameters
 //! `n1 = 1024`; `t` is the least weight for which every dual word of `L^T` that plausibly exists misses the noise
@@ -439,10 +442,17 @@ pub struct SharedInput {
     pub shares: [Vec<u32>; 3],
 }
 
-/// Additive shares mod `p` of an `int8` matrix: `x_1, x_2` from a seed drawn here, `x_0 = X - x_1 - x_2`, and a call
-/// identifier. Every call under [`SeedSource::OsEntropy`] draws a fresh seed; a fixed benchmark source repeats them.
+/// Additive shares mod `p` of an `int8` matrix: `x_1, x_2` from a fresh seed mixed with a monotone counter,
+/// `x_0 = X - x_1 - x_2`, and a strictly distinct call identifier on every call (even under a fixed benchmark seed).
 pub fn share_input(x: &[i8], seeds: &SeedSource) -> SharedInput {
-    let seed = seeds.draw(b"lpn_mask/input_share_seed");
+    static SHARE_CTR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let ctr = SHARE_CTR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let base = seeds.draw(b"lpn_mask/input_share_seed");
+    let seed = {
+        let mut h = Ts::new(ds::NOISE);
+        h.absorb(&base).absorb(b"lpn_mask/ctr").absorb_u64(ctr);
+        h.digest()
+    };
     let call = {
         let mut h = Ts::new(ds::NOISE);
         h.absorb(&seed).absorb(b"lpn_mask/call");
@@ -475,8 +485,9 @@ pub fn miner_product(msgs: [&[u32]; 3], t_tok: usize, w: &IntWeight) -> Vec<u32>
     c.into_iter().map(|v| red31_i64(v) as u32).collect()
 }
 
-/// A product the custodians' probes accepted, bound to its weight and to each custodian's batch; the only input
-/// [`LpnCorrection::unmask`] takes.
+/// A product the custodians' pair-coheld probes accepted, bound to its weight and to each custodian's batch.
+/// `y_masked_0 = (Y + m_{12}) mod p` masks `Y` with a fresh pair-`{1,2}` mask before Custodian 0 ever sees it,
+/// preventing full-row-rank `W` (`N >= K`) from exposing `X'` to Custodian 0.
 pub struct SettledLpn {
     pub t_tok: usize,
     pub n: usize,
@@ -484,28 +495,52 @@ pub struct SettledLpn {
     w_digest: Digest,
     /// `batches[c]` is the batch of custodian `c`'s message this product was settled against.
     pub batches: [u64; 3],
-    y: Vec<u32>,
+    /// Masked miner output `Y + m_{12} mod p` delivered to Custodian 0 (uniformly random to Custodian 0).
+    y_masked_0: Vec<u32>,
+    /// Per-call seed for `m_{12}` (known only to pair `{1, 2}`, never to Custodian 0).
+    mask12_seed: Digest,
 }
 
-/// Custodian `party`'s probe partials `(x_c + M_c) (W r_l) mod p` (`T x LPN_PROBES`), computed from the message it
-/// sent itself.
+impl SettledLpn {
+    /// Custodian 0's masked view `Y + m_{12} mod p` (never raw `Y`).
+    pub fn masked_y_for_party0(&self) -> &[u32] {
+        &self.y_masked_0
+    }
+}
+
+/// Expand the pair-`{1, 2}` output mask `m_{12} in F_p^{len}` (unknown to Custodian 0).
+fn expand_mask12(seed: &Digest, len: usize) -> Vec<u32> {
+    let mut h = Ts::new(ds::NOISE);
+    h.absorb(seed).absorb(b"lpn_mask/y_mask_12");
+    let mut st = h.reader();
+    (0..len).map(|_| st.next_below(P31) as u32).collect()
+}
+
+/// Custodian `party`'s probe partials `(x_c + M_c) (W r^{(pair)}_l) mod p` (`T x LPN_PROBES` per pair `S_0, S_1, S_2`).
+/// For the pair `p = (party + 1) % 3` that excludes `party`, this partial is evaluated by honest pair `S_p` from
+/// `party`'s broadcast message `m`, never by `party` itself (which does not know `r^{(p)}` or `W r^{(p)}`).
 pub struct ProbePartial {
     pub party: usize,
     pub batch: u64,
     pub call: Digest,
     pub t_tok: usize,
-    dots: Vec<u64>,
+    w_digest: Digest,
+    pair_dots: [Vec<u64>; 3],
 }
 
-/// Secret probes `r_l in F_p^N` and `W r_l` (`K` entries each), held by the custodians, never by the miner. Retired
-/// after its first rejection; settlements under one key run one at a time, so no second product is checked while a
-/// rejection is pending.
+/// Pair-coheld secret probes `r^{(pair)}_l in F_p^N` and `W r^{(pair)}_l` (`pair in 0..3`, where pair `S_j = {j, j+1}`
+/// holds `pair_r[j]` and custodian `(j + 2) % 3` never sees it). Even if the Miner colludes with any 1 corrupt
+/// custodian `c`, the honest pair `S_{(c+1)%3}` holds `LPN_PROBES` independent hidden probes rejecting any forged `Y`
+/// with probability `>= 1 - p^-LPN_PROBES`. Retired after its first rejection.
 pub struct LpnSettleKey {
     pub k: usize,
     pub n: usize,
     w_digest: Digest,
-    r: Vec<Vec<u32>>,
-    wr: Vec<Vec<u32>>,
+    /// `pair_r[j]` is held ONLY by custodian pair `S_j = {j, (j+1)%3}`.
+    pair_r: [Vec<Vec<u32>>; 3],
+    pair_wr: [Vec<Vec<u32>>; 3],
+    /// Pair `{1, 2}` secret key for masking `Y` before Custodian 0 sees it.
+    mask12_key: Digest,
     retired: Mutex<bool>,
 }
 
@@ -523,25 +558,47 @@ impl LpnSettleKey {
     fn generate_with_probes(hint: &LpnWeightHint, seeds: &SeedSource, probes: usize) -> Self {
         let w = &*hint.w;
         let (k, n) = (w.k, w.n);
-        let seed = seeds.draw(b"lpn_mask/settle_probes");
-        let r: Vec<Vec<u32>> = (0..probes)
-            .map(|l| {
-                let mut h = Ts::new(ds::FREIVALDS);
-                h.absorb(&seed).absorb(b"lpn_mask/probe").absorb_u32(l as u32);
-                let mut st = h.reader();
-                (0..n).map(|_| st.next_below(P31) as u32).collect()
-            })
-            .collect();
-        // `|sum_j w r_j| < N * 128 * 2^31 < 2^63` for `N < 2^24`.
         assert!((n as u128) * 128 * (P31 as u128) < 1u128 << 63);
-        let wr = r
-            .iter()
-            .map(|rl| par_map(k, |kk| red31_i64(w.w[kk * n..(kk + 1) * n].iter().zip(rl).map(|(&wv, &rv)| wv as i64 * rv as i64).sum()) as u32))
-            .collect();
-        Self { k, n, w_digest: hint.w_digest, r, wr, retired: Mutex::new(false) }
+        let pair_seeds: [Digest; 3] = [
+            seeds.draw(b"lpn_mask/settle_pair_01"),
+            seeds.draw(b"lpn_mask/settle_pair_12"),
+            seeds.draw(b"lpn_mask/settle_pair_20"),
+        ];
+        let mut pair_r: [Vec<Vec<u32>>; 3] = Default::default();
+        let mut pair_wr: [Vec<Vec<u32>>; 3] = Default::default();
+        for p in 0..3 {
+            let r: Vec<Vec<u32>> = (0..probes)
+                .map(|l| {
+                    let mut h = Ts::new(ds::FREIVALDS);
+                    h.absorb(&pair_seeds[p]).absorb(b"lpn_mask/pair_probe").absorb_u32(p as u32).absorb_u32(l as u32);
+                    let mut st = h.reader();
+                    (0..n).map(|_| st.next_below(P31) as u32).collect()
+                })
+                .collect();
+            let wr = r
+                .iter()
+                .map(|rl| par_map(k, |kk| red31_i64(w.w[kk * n..(kk + 1) * n].iter().zip(rl).map(|(&wv, &rv)| wv as i64 * rv as i64).sum()) as u32))
+                .collect();
+            pair_r[p] = r;
+            pair_wr[p] = wr;
+        }
+        let mask12_key = {
+            let mut h = Ts::new(ds::NOISE);
+            h.absorb(&pair_seeds[1]).absorb(b"lpn_mask/mask12_key");
+            h.digest()
+        };
+        Self { k, n, w_digest: hint.w_digest, pair_r, pair_wr, mask12_key, retired: Mutex::new(false) }
     }
 
-    /// Custodian `m.party`'s partials from its own message.
+    /// The ONLY probes known to `corrupt_party` (its two pairs `S_c` and `S_{c-1}`); the honest pair `S_{c+1}` is hidden.
+    pub fn corrupt_party_known_probes(&self, corrupt_party: usize) -> Vec<&[u32]> {
+        assert!(corrupt_party < 3);
+        let p_own = corrupt_party;
+        let p_prev = (corrupt_party + 2) % 3;
+        self.pair_r[p_own].iter().chain(&self.pair_r[p_prev]).map(|v| v.as_slice()).collect()
+    }
+
+    /// Probe partials for message `m` across the three pair-coheld probe sets.
     pub fn partial(&self, m: &MaskedMsg) -> Result<ProbePartial, LpnReject> {
         let k = self.k;
         if m.data.len() % k != 0 {
@@ -551,15 +608,68 @@ impl LpnSettleKey {
             return Err(LpnReject::Range);
         }
         let t_tok = m.data.len() / k;
-        let dots = par_map(t_tok, |i| {
-            self.wr.iter().map(|wrl| (m.data[i * k..(i + 1) * k].iter().zip(wrl).map(|(&a, &b)| a as u128 * b as u128).sum::<u128>() % P31 as u128) as u64).collect::<Vec<u64>>()
-        })
-        .concat();
-        Ok(ProbePartial { party: m.party, batch: m.batch, call: m.call, t_tok, dots })
+        let pair_dots: [Vec<u64>; 3] = std::array::from_fn(|p| {
+            par_map(t_tok, |i| {
+                self.pair_wr[p]
+                    .iter()
+                    .map(|wrl| (m.data[i * k..(i + 1) * k].iter().zip(wrl).map(|(&a, &b)| a as u128 * b as u128).sum::<u128>() % P31 as u128) as u64)
+                    .collect::<Vec<u64>>()
+            })
+            .concat()
+        });
+        Ok(ProbePartial { party: m.party, batch: m.batch, call: m.call, t_tok, w_digest: self.w_digest, pair_dots })
     }
 
-    /// Accepts `Y` iff `Y r_l = sum_c partial_c[l] mod p` for every row and probe, with one partial from each custodian
-    /// `0, 1, 2` in order. A failed probe retires the key.
+    /// Independent verification by custodian pair `S_pair = {pair, (pair + 1) % 3}` using ONLY `pair_r[pair]` and
+    /// `pair_wr[pair]` (never revealed to custodian `(pair + 2) % 3`).
+    pub fn verify_pair(&self, pair: usize, msgs: [&MaskedMsg; 3], y: &[u32], t_tok: usize) -> Result<(), LpnReject> {
+        assert!(pair < 3);
+        let (k, n) = (self.k, self.n);
+        if msgs.iter().enumerate().any(|(c, m)| m.party != c) {
+            return Err(LpnReject::Parties);
+        }
+        if msgs.iter().any(|m| m.call != msgs[0].call) {
+            return Err(LpnReject::Call);
+        }
+        if y.len() != t_tok * n || msgs.iter().any(|m| m.data.len() != t_tok * k) {
+            return Err(LpnReject::Shape);
+        }
+        if y.iter().any(|&v| v as u64 >= P31) || msgs.iter().any(|m| m.data.iter().any(|&v| v as u64 >= P31)) {
+            return Err(LpnReject::Range);
+        }
+        let probes = self.pair_r[pair].len();
+        for i in 0..t_tok {
+            for (l, (rl, wrl)) in self.pair_r[pair].iter().zip(&self.pair_wr[pair]).enumerate() {
+                let lhs = (y[i * n..(i + 1) * n].iter().zip(rl).map(|(&a, &b)| a as u128 * b as u128).sum::<u128>() % P31 as u128) as u64;
+                let rhs = msgs.iter().fold(0u64, |acc, m| {
+                    let d = (m.data[i * k..(i + 1) * k].iter().zip(wrl).map(|(&a, &b)| a as u128 * b as u128).sum::<u128>() % P31 as u128) as u64;
+                    add31(acc, d)
+                });
+                if lhs != rhs {
+                    return Err(LpnReject::Probe { row: i, probe: pair * probes + l });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn mask_y_for_party0(&self, call: &Digest, batches: [u64; 3], y: &[u32]) -> (Vec<u32>, Digest) {
+        let mut h = Ts::new(ds::NOISE);
+        h.absorb(&self.mask12_key)
+            .absorb(call)
+            .absorb(&self.w_digest)
+            .absorb_u64(batches[0])
+            .absorb_u64(batches[1])
+            .absorb_u64(batches[2]);
+        let seed = h.digest();
+        let m12 = expand_mask12(&seed, y.len());
+        let ym = y.iter().zip(&m12).map(|(&yv, &mv)| add31(yv as u64, mv as u64) as u32).collect();
+        (ym, seed)
+    }
+
+    /// Accepts `Y` iff `Y r^{(p)}_l = sum_c partial_c^{(p)}[l] mod p` for EVERY pair `p in 0..3`, row, and probe.
+    /// A failed probe retires the key. Returns a [`SettledLpn`] whose `Y` is masked with pair `{1,2}`'s `m_{12}` before
+    /// Custodian 0 sees it.
     pub fn settle(&self, partials: [&ProbePartial; 3], y: Vec<u32>, t_tok: usize) -> Result<SettledLpn, LpnReject> {
         SETTLE_CALLS.with(|c| c.set(c.get() + 1));
         let mut retired = self.retired.lock().expect("settle key lock poisoned");
@@ -567,17 +677,18 @@ impl LpnSettleKey {
             return Err(LpnReject::Retired);
         }
         let res = self.residuals(partials, &y, t_tok)?;
-        let probes = self.r.len();
+        let probes = self.pair_r[0].len();
+        let per_row = 3 * probes;
         if let Some(pos) = res.iter().position(|&e| e != 0) {
             *retired = true;
-            return Err(LpnReject::Probe { row: pos / probes, probe: pos % probes });
+            return Err(LpnReject::Probe { row: pos / per_row, probe: pos % per_row });
         }
         let batches = [partials[0].batch, partials[1].batch, partials[2].batch];
-        Ok(SettledLpn { t_tok, n: self.n, call: partials[0].call, w_digest: self.w_digest, batches, y })
+        let (y_masked_0, mask12_seed) = self.mask_y_for_party0(&partials[0].call, batches, &y);
+        Ok(SettledLpn { t_tok, n: self.n, call: partials[0].call, w_digest: self.w_digest, batches, y_masked_0, mask12_seed })
     }
 
-    /// The probe residuals `Y r_l - sum_c partial_c[l] mod p` (`T x LPN_PROBES`, row-major) after the shape, party,
-    /// call and range checks; all zero for an honest product.
+    /// The probe residuals `Y r^{(p)}_l - sum_c partial_c^{(p)}[l] mod p` (`T x (3 * LPN_PROBES)`, row-major).
     fn residuals(&self, partials: [&ProbePartial; 3], y: &[u32], t_tok: usize) -> Result<Vec<u64>, LpnReject> {
         let n = self.n;
         if partials.iter().enumerate().any(|(c, q)| q.party != c) {
@@ -586,43 +697,49 @@ impl LpnSettleKey {
         if partials.iter().any(|q| q.call != partials[0].call) {
             return Err(LpnReject::Call);
         }
-        let probes = self.r.len();
-        if y.len() != t_tok * n || partials.iter().any(|q| q.t_tok != t_tok || q.dots.len() != t_tok * probes) {
+        if partials.iter().any(|q| q.w_digest != self.w_digest) {
+            return Err(LpnReject::Weight);
+        }
+        let probes = self.pair_r[0].len();
+        if y.len() != t_tok * n
+            || partials.iter().any(|q| q.t_tok != t_tok || q.pair_dots.iter().any(|d| d.len() != t_tok * probes))
+        {
             return Err(LpnReject::Shape);
         }
         if y.iter().any(|&v| v as u64 >= P31) {
             return Err(LpnReject::Range);
         }
         Ok(par_map(t_tok, |i| {
-            self.r
-                .iter()
-                .enumerate()
-                .map(|(l, rl)| {
+            let mut row_res = Vec::with_capacity(3 * probes);
+            for p in 0..3 {
+                for (l, rl) in self.pair_r[p].iter().enumerate() {
                     let lhs = (y[i * n..(i + 1) * n].iter().zip(rl).map(|(&a, &b)| a as u128 * b as u128).sum::<u128>() % P31 as u128) as u64;
-                    let rhs = partials.iter().fold(0u64, |acc, q| add31(acc, q.dots[i * probes + l]));
-                    sub31(lhs, rhs)
-                })
-                .collect::<Vec<u64>>()
+                    let rhs = partials.iter().fold(0u64, |acc, q| add31(acc, q.pair_dots[p][i * probes + l]));
+                    row_res.push(sub31(lhs, rhs));
+                }
+            }
+            row_res
         })
         .concat())
     }
 
-    /// Optimistic settlement for an epoch ([`crate::epoch_pouw`]): the token for unmasking now, and the residuals the
-    /// epoch folds into one check before anything is released. Refuses a retired key.
+    /// Optimistic settlement for an epoch ([`crate::epoch_pouw`]): the token for unmasking into secret shares now, and
+    /// the residuals across all 3 pair-coheld probe sets folded before anything is released. Refuses a retired key.
     pub(crate) fn optimistic(&self, partials: [&ProbePartial; 3], y: Vec<u32>, t_tok: usize) -> Result<(SettledLpn, Vec<u64>), LpnReject> {
         if *self.retired.lock().expect("settle key lock poisoned") {
             return Err(LpnReject::Retired);
         }
         let res = self.residuals(partials, &y, t_tok)?;
         let batches = [partials[0].batch, partials[1].batch, partials[2].batch];
-        Ok((SettledLpn { t_tok, n: self.n, call: partials[0].call, w_digest: self.w_digest, batches, y }, res))
+        let (y_masked_0, mask12_seed) = self.mask_y_for_party0(&partials[0].call, batches, &y);
+        Ok((SettledLpn { t_tok, n: self.n, call: partials[0].call, w_digest: self.w_digest, batches, y_masked_0, mask12_seed }, res))
     }
 
     pub fn is_retired(&self) -> bool {
         *self.retired.lock().expect("settle key lock poisoned")
     }
 
-    /// Retires the key (an epoch whose folded check failed used it).
+    /// Retires the key (an epoch whose folded check failed or aborted mid-epoch used it).
     pub(crate) fn retire(&self) {
         *self.retired.lock().expect("settle key lock poisoned") = true;
     }
@@ -638,7 +755,11 @@ pub fn settle_calls() -> u64 {
 }
 
 impl LpnCorrection {
-    /// Custodian `c`'s share of `X W mod p`: `Y - C_0` for `c = 0`, `-C_c` otherwise.
+    /// Custodian `c`'s share of `X W mod p`:
+    /// - `c == 0`: `(Y + m_{12}) - C_0 mod p` (never sees raw `Y`),
+    /// - `c == 1`: `-C_1 - m_{12} mod p`,
+    /// - `c == 2`: `-C_2 mod p`.
+    /// Their sum equals `Y - C_0 - C_1 - C_2 = X W mod p` identically.
     pub fn unmask(self, s: &SettledLpn) -> Result<Vec<u32>, LpnReject> {
         if s.t_tok != self.t_tok || s.n != self.n {
             return Err(LpnReject::Shape);
@@ -652,10 +773,13 @@ impl LpnCorrection {
         if s.batches[self.party] != self.batch {
             return Err(LpnReject::Batch);
         }
-        Ok(if self.party == 0 {
-            s.y.iter().zip(&self.corr).map(|(&y, &c)| sub31(y as u64, c as u64) as u32).collect()
-        } else {
-            self.corr.iter().map(|&c| sub31(0, c as u64) as u32).collect()
+        Ok(match self.party {
+            0 => s.y_masked_0.iter().zip(&self.corr).map(|(&y, &c)| sub31(y as u64, c as u64) as u32).collect(),
+            1 => {
+                let m12 = expand_mask12(&s.mask12_seed, self.corr.len());
+                self.corr.iter().zip(&m12).map(|(&c, &m)| sub31(sub31(0, c as u64), m as u64) as u32).collect()
+            }
+            _ => self.corr.iter().map(|&c| sub31(0, c as u64) as u32).collect(),
         })
     }
 }
@@ -831,8 +955,8 @@ mod tests {
         let hint = LpnWeightHint::precompute(&pubm, toy_weight(k, n, 8)).unwrap();
         let key = LpnSettleKey::generate(&hint, &seeds);
         let cust: Vec<LpnCustodian> = (0..3).map(|c| LpnCustodian::new(c, &seeds)).collect();
+        let si = share_input(&x, &seeds);
         let call = || {
-            let si = share_input(&x, &seeds);
             let (msgs, corr): (Vec<MaskedMsg>, Vec<LpnCorrection>) =
                 cust.iter().zip(&si.shares).map(|(c, xc)| c.offline(&pubm, &hint, t_tok).unwrap().mask(&si.call, xc)).unzip();
             let msgs: [MaskedMsg; 3] = msgs.try_into().ok().unwrap();
@@ -842,7 +966,7 @@ mod tests {
         let (s0, _) = call();
         let (s1, c1) = call();
         assert_eq!((s0.batches, s1.batches), ([0, 0, 0], [1, 1, 1]));
-        // The fixed benchmark source repeats the call id, so this isolates the batch check.
+        // Reuse the same `SharedInput` explicitly so `s0.call == s1.call` isolates the batch check.
         assert_eq!(s0.call, s1.call);
         for c in c1 {
             assert_eq!(c.unmask(&s0).err(), Some(LpnReject::Batch));
@@ -1060,5 +1184,136 @@ mod tests {
         let (m2, _) = c.offline(&pubm, &hint, 1).unwrap().mask(&[0u8; 32], &x);
         assert_eq!((m1.batch, m2.batch), (0, 1));
         assert!(m1.data.iter().zip(&m2.data).filter(|(a, b)| a == b).count() <= 1);
+    }
+
+    /// Solve for a nonzero `dY in F_p^n` orthogonal to every probe vector `r in probes` (`m = probes.len() < n`).
+    fn nullspace_forgery(probes: &[&[u32]], n: usize) -> Vec<u64> {
+        let m = probes.len();
+        assert!(m < n);
+        // Pick columns `0..m` as pivot block and set `dY[m] = 1`, rest 0: solve `sum_{j < m} dY[j] r_i[j] = -r_i[m]`.
+        // `solve_left(a, rhs, m)` solves `sum_i h[i] a[i * m + j] = rhs[j]`, so put `a[col * m + row] = probes[row][col]`.
+        let a: Vec<u64> = (0..m).flat_map(|col| (0..m).map(move |row| probes[row][col] as u64)).collect();
+        let rhs: Vec<u64> = (0..m).map(|row| sub31(0, probes[row][m] as u64)).collect();
+        let head = solve_left(&a, &rhs, m).expect("random m x m probe submatrix is invertible");
+        let mut dy = vec![0u64; n];
+        dy[..m].copy_from_slice(&head);
+        dy[m] = 1;
+        for r in probes {
+            let dot = (0..n).fold(0u64, |acc, j| add31(acc, red31(dy[j] * r[j] as u64)));
+            assert_eq!(dot, 0);
+        }
+        dy
+    }
+
+    /// #tooth (a): Miner + 1 corrupt custodian `c` know all `2 * LPN_PROBES = 8` probes of pairs `S_c` and `S_{c-1}`
+    /// and construct a nonzero forgery `dY` in their common nullspace. A weakened checker checking only `c`'s pairs
+    /// accepts `Y + dY` with 100% probability and corrupts the reconstructed output; the real pair-coheld `settle`
+    /// rejects `Y + dY` at the honest pair `S_{(c+1)%3}` and immediately retires the key.
+    #[test]
+    fn miner_plus_corrupt_custodian_cannot_forge_settle_tooth() {
+        let (k, n, t_tok) = (256, 64, 2);
+        let w = toy_weight(k, n, 41);
+        let x = toy_x(t_tok, k, 42);
+        let seeds = SeedSource::FixedForBenchmark(b"lpn-tooth-a");
+        for corrupt in 0..3 {
+            let r = run(LpnParams { k, n1: 32, t: 24 }, w.clone(), &x, t_tok, &seeds);
+            let key = LpnSettleKey::generate(&r.hint, &seeds);
+            let known = key.corrupt_party_known_probes(corrupt);
+            assert_eq!(known.len(), 2 * LPN_PROBES);
+            let dy = nullspace_forgery(&known, n);
+            let mut y_forged = r.y.clone();
+            for j in 0..n {
+                y_forged[j] = add31(y_forged[j] as u64, dy[j]) as u32;
+            }
+            // Weakened check: BOTH pairs containing `corrupt` accept `y_forged`!
+            let p_own = corrupt;
+            let p_prev = (corrupt + 2) % 3;
+            let p_honest = (corrupt + 1) % 3;
+            assert!(key.verify_pair(p_own, [&r.msgs[0], &r.msgs[1], &r.msgs[2]], &y_forged, t_tok).is_ok());
+            assert!(key.verify_pair(p_prev, [&r.msgs[0], &r.msgs[1], &r.msgs[2]], &y_forged, t_tok).is_ok());
+            // Honest pair rejects `y_forged` directly:
+            assert!(matches!(
+                key.verify_pair(p_honest, [&r.msgs[0], &r.msgs[1], &r.msgs[2]], &y_forged, t_tok),
+                Err(LpnReject::Probe { row: 0, probe }) if probe / LPN_PROBES == p_honest
+            ));
+            // Real `settle` rejects at the honest pair and retires `key`:
+            let err = settle(&key, &r.msgs, y_forged.clone(), t_tok).err();
+            assert!(
+                matches!(err, Some(LpnReject::Probe { row: 0, probe }) if probe / LPN_PROBES == p_honest),
+                "corrupt={corrupt}: expected honest pair {p_honest} rejection, got {err:?}"
+            );
+            assert!(key.is_retired());
+            assert_eq!(settle(&key, &r.msgs, r.y.clone(), t_tok).err(), Some(LpnReject::Retired));
+            // Confirm `y_forged` would genuinely corrupt the output if accepted (weakened 0-probe key):
+            let weak = LpnSettleKey::generate_weakened(&r.hint, &seeds, 0);
+            let s_weak = settle(&weak, &r.msgs, y_forged, t_tok).unwrap();
+            let shares: Vec<Vec<u32>> = r.corr.into_iter().map(|c| c.unmask(&s_weak).unwrap()).collect();
+            assert_ne!(reconstruct([&shares[0], &shares[1], &shares[2]]), exact_xw(&x, t_tok, &w));
+        }
+    }
+
+    /// #tooth (c): On a full-row-rank `W` with `N >= K` (`gate|up` shape), raw `Y = X' W mod p` lets Custodian 0
+    /// right-invert `W` to recover 100% of `X'`. With pair `{1,2}`'s `m_{12}` masking, `s.masked_y_for_party0()` is
+    /// uniform to Custodian 0 (right-inversion completely fails), two batches of the same call get independent masks,
+    /// and the three unmasked shares still reconstruct `X W` identically.
+    #[test]
+    fn custodian0_cannot_invert_full_row_rank_y_tooth() {
+        let (k, n, t_tok) = (128, 192, 1); // N >= K (`gate|up` regime)
+        let w = toy_weight(k, n, 77);
+        let x = toy_x(t_tok, k, 88);
+        let seeds = SeedSource::FixedForBenchmark(b"lpn-tooth-c");
+        let params = LpnParams { k, n1: 16, t: 16 };
+        let pubm = LpnPublic::generate(params, &[11u8; 32]);
+        let hint = LpnWeightHint::precompute(&pubm, w.clone()).unwrap();
+        let key = LpnSettleKey::generate(&hint, &seeds);
+        let cust: Vec<LpnCustodian> = (0..3).map(|c| LpnCustodian::new(c, &seeds)).collect();
+        let si = share_input(&x, &seeds);
+        let (msgs, corr): (Vec<MaskedMsg>, Vec<LpnCorrection>) =
+            cust.iter().zip(&si.shares).map(|(c, xc)| c.offline(&pubm, &hint, t_tok).unwrap().mask(&si.call, xc)).unzip();
+        let msgs: [MaskedMsg; 3] = msgs.try_into().ok().unwrap();
+        let x_prime: Vec<u64> = (0..k).map(|c| add31(add31(msgs[0].data[c] as u64, msgs[1].data[c] as u64), msgs[2].data[c] as u64)).collect();
+        let y_raw = miner_product([&msgs[0].data, &msgs[1].data, &msgs[2].data], t_tok, &hint.w);
+        // Extract K x K leading submatrix of W (row-major k x k) and verify raw Y inverts to X' exactly:
+        let w_ref = &w.w;
+        let w_sq: Vec<u64> = (0..k).flat_map(|r| (0..k).map(move |c| red31_i64(w_ref[r * n + c] as i64))).collect();
+        let y_raw_head: Vec<u64> = y_raw[..k].iter().map(|&v| v as u64).collect();
+        let recovered_from_raw = solve_left(&w_sq, &y_raw_head, k).expect("full-row-rank W leading KxK invertible");
+        assert_eq!(recovered_from_raw, x_prime, "raw Y exposes 100% of X' on N >= K");
+        // Now settle: Custodian 0 sees only `s.masked_y_for_party0() = Y + m_{12} mod p`.
+        let s = settle(&key, &msgs, y_raw.clone(), t_tok).unwrap();
+        let y_c0_head: Vec<u64> = s.masked_y_for_party0()[..k].iter().map(|&v| v as u64).collect();
+        let recovered_from_masked = solve_left(&w_sq, &y_c0_head, k).unwrap();
+        let matches = recovered_from_masked.iter().zip(&x_prime).filter(|(a, b)| a == b).count();
+        assert!(matches <= 2, "masked Y leaked {matches}/{k} entries of X' to Custodian 0");
+        // Verify exact reconstruction despite masking:
+        let shares: Vec<Vec<u32>> = corr.into_iter().map(|c| c.unmask(&s).unwrap()).collect();
+        assert_eq!(reconstruct([&shares[0], &shares[1], &shares[2]]), exact_xw(&x, t_tok, &w));
+        // Even reusing the exact same `SharedInput` on a second batch gets a fresh `m_{12}` (batches mixed into seed):
+        let (msgs2, _): (Vec<MaskedMsg>, Vec<LpnCorrection>) =
+            cust.iter().zip(&si.shares).map(|(c, xc)| c.offline(&pubm, &hint, t_tok).unwrap().mask(&si.call, xc)).unzip();
+        let msgs2: [MaskedMsg; 3] = msgs2.try_into().ok().unwrap();
+        let y_raw2 = miner_product([&msgs2[0].data, &msgs2[1].data, &msgs2[2].data], t_tok, &hint.w);
+        let s2 = settle(&key, &msgs2, y_raw2.clone(), t_tok).unwrap();
+        let diff_masked: Vec<u64> = s.masked_y_for_party0()[..k].iter().zip(&s2.masked_y_for_party0()[..k]).map(|(&a, &b)| sub31(a as u64, b as u64)).collect();
+        let diff_raw: Vec<u64> = y_raw[..k].iter().zip(&y_raw2[..k]).map(|(&a, &b)| sub31(a as u64, b as u64)).collect();
+        assert_ne!(diff_masked, diff_raw, "m12 must not cancel across batches of the same call");
+    }
+
+    /// #tooth (d): `share_input` mixes a monotone counter so consecutive calls under the exact same
+    /// `SeedSource::FixedForBenchmark` produce strictly distinct `call` IDs and distinct additive shares, while still
+    /// reconstructing `X` identically.
+    #[test]
+    fn share_input_monotone_counter_distinct_under_fixed_seed_tooth() {
+        let x = toy_x(2, 64, 99);
+        let seeds = SeedSource::FixedForBenchmark(b"lpn-tooth-d-fixed");
+        let a = share_input(&x, &seeds);
+        let b = share_input(&x, &seeds);
+        assert_ne!(a.call, b.call, "monotone counter must prevent repeated call IDs under fixed benchmark seed");
+        for c in 0..3 {
+            assert_ne!(a.shares[c], b.shares[c], "share {c} repeated under fixed benchmark seed");
+        }
+        let want: Vec<i64> = x.iter().map(|&v| v as i64).collect();
+        assert_eq!(reconstruct([&a.shares[0], &a.shares[1], &a.shares[2]]), want);
+        assert_eq!(reconstruct([&b.shares[0], &b.shares[1], &b.shares[2]]), want);
     }
 }

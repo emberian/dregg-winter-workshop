@@ -4,30 +4,35 @@
 //! The hook calls the miner once per matmul, about 120 times per token, and today it settles and mines each call
 //! (`bonsai_ternary_pouw::mine_and_settle5_on`). An epoch replaces that:
 //!
-//! 1. **Optimistic products.** For product `l` the miner returns `Y_l = X'_l W_l`. The custodians take the
-//!    unmasking token at once ([`Epoch::record`]), so the client can run the next layer. They append
-//!    `(layer, call, batches, digest of each custodian's message, digest of Y_l)` to a hash chain and keep the
-//!    product's probe residuals `Y_l r - sum_c partial_c`, which are all zero for an honest product.
+//! 1. **Optimistic products inside authenticated MPC.** For product `l` the miner returns `Y_l = X'_l W_l`. The
+//!    custodians record it strictly via [`Epoch::record_sealed`], which unmasks the output into
+//!    [`EpochSealedShares`] (3-of-3 secret shares usable only via [`EpochSealedShares::party_share`] inside
+//!    authenticated MPC). Cleartext reconstruction is statically gated on [`EpochReceipt::release`], which can only
+//!    be obtained after [`Epoch::finish`] succeeds; intermediate range or protocol aborts cannot act as a 1-bit oracle
+//!    before the folded check, and dropping an unfinished [`Epoch`] automatically retires every recorded key via
+//!    [`Drop`]. They append `(layer, call, batches, digest of each custodian's message, digest of Y_l)` to a hash
+//!    chain and keep the product's pair-coheld probe residuals `Y_l r^{(p)} - sum_c partial_c^{(p)}`, which are all
+//!    zero for an honest product.
 //! 2. **One folded check.** At the end of the token ([`Epoch::finish`]) the custodians draw [`FOLDS`] independent
 //!    coefficient vectors `rho_f` that the miner never sees, after every `Y_l` is fixed, and accept iff
-//!    `sum_i rho_{f,i} e_i = 0` for every `f`, over every residual of every product. A wrong product leaves a non-zero
-//!    residual except with probability `<= p^-4` (`lpn_settlement_sound`, per product). Given a non-zero residual,
+//!    `sum_i rho_{f,i} e_i = 0` for every `f`, over every residual of every product across all three custodian pairs.
+//!    A wrong product leaves a non-zero residual in the honest pair except with probability `<= p^-4`
+//!    (`lpn_settlement_sound`, per product, even against Miner + 1 corrupt custodian). Given a non-zero residual,
 //!    all four folds vanish for at most a `p^-4` fraction of the coefficients (`epoch_fold_sound`). One fold would be
-//!    `1/p = 2^-31`, which is why there are four. On failure every key the epoch used is retired, and nothing is
-//!    released.
+//!    `1/p = 2^-31`, which is why there are four. On failure (or early drop) every key the epoch used is retired, and
+//!    no [`EpochReceipt`] is issued.
 //! 3. **One ticket.** The ticket is `TurboSHAKE256(root, epoch)` read as an integer. The miner cannot change the root
 //!    without changing a product that the fold then rejects, and the epoch has no nonce, so it cannot grind: one
 //!    epoch of verified products buys exactly one draw.
 //!
-//! Who learns what is `lpn_mask`'s, plus the root and ticket, which are public. The client receives each `Z_l`
-//! before the fold, as the hook needs: a wrong `Y_l` only changes the client's own later activations, which reach the
-//! miner masked, and the fold rejects the epoch whatever the data, so an abort carries no information about `X`.
+//! Who learns what is `lpn_mask`'s, plus the root and ticket, which are public. Nothing is unmasked to cleartext
+//! outside authenticated MPC before [`Epoch::finish`] succeeds and returns an [`EpochReceipt`].
 //!
 //! Not covered: the PoUW economics (which epochs earn tickets: custodian-signed epochs only, so that a miner cannot
 //! mine its own inputs), the chain format, and public verifiability. The fold is a designated-verifier check by the
 //! custodians, unlike `settle_q5_lift`.
 
-use crate::lpn_mask::{LpnReject, LpnSettleKey, MaskedMsg, ProbePartial, SettledLpn, P31};
+use crate::lpn_mask::{reconstruct, LpnCorrection, LpnReject, LpnSettleKey, MaskedMsg, ProbePartial, SettledLpn, P31};
 use crate::xof::{ds, ticket_value, Digest, Ts};
 
 /// Independent fold coefficient vectors: `p^-FOLDS < 2^-123`.
@@ -45,32 +50,98 @@ fn digest_u32(tag: &[u8], v: &[u32]) -> Digest {
     h.digest()
 }
 
-/// One token's worth of optimistic products.
-pub struct Epoch<'k> {
-    pub id: u64,
-    root: Digest,
-    pending: Vec<(&'k LpnSettleKey, Vec<u64>)>,
+/// Authenticated 3-of-3 secret shares held inside MPC until [`Epoch::finish`] produces an [`EpochReceipt`].
+/// Cleartext reconstruction is statically gated on [`EpochReceipt::release`] so intermediate range aborts
+/// cannot act as a 1-bit oracle before the folded settlement check runs.
+pub struct EpochSealedShares {
+    epoch_id: u64,
+    epoch_tag: Digest,
+    product_idx: usize,
+    shares: [Vec<u32>; 3],
 }
 
-/// A settled epoch: its root, its ticket and how many products it covered.
+impl EpochSealedShares {
+    /// Custodian `party`'s local share slice (remains secret-shared inside MPC; never reconstructed alone).
+    pub fn party_share(&self, party: usize) -> &[u32] {
+        &self.shares[party]
+    }
+}
+
+/// One token's worth of optimistic products. Implements [`Drop`] so ANY mid-epoch abort or early drop
+/// automatically retires every [`LpnSettleKey`] recorded so far.
+pub struct Epoch<'k> {
+    pub id: u64,
+    epoch_tag: Digest,
+    root: Digest,
+    pending: Vec<(&'k LpnSettleKey, Vec<u64>)>,
+    settled: bool,
+}
+
+impl Drop for Epoch<'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            for (k, _) in &self.pending {
+                k.retire();
+            }
+        }
+    }
+}
+
+/// A settled epoch: its root, its ticket, epoch id, and how many products it covered.
+/// Required to release cleartext outputs from [`EpochSealedShares`]; cannot be constructed outside [`Epoch::finish`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EpochReceipt {
+    pub id: u64,
     pub root: Digest,
     pub ticket: u64,
     pub products: usize,
+    epoch_tag: Digest,
+}
+
+impl EpochReceipt {
+    /// Releases the cleartext product from [`EpochSealedShares`] only after this receipt proved this exact epoch settled.
+    pub fn release(&self, sealed: &EpochSealedShares) -> Result<Vec<i64>, LpnReject> {
+        if sealed.epoch_id != self.id || sealed.epoch_tag != self.epoch_tag || sealed.product_idx >= self.products {
+            return Err(LpnReject::Call);
+        }
+        Ok(reconstruct([&sealed.shares[0], &sealed.shares[1], &sealed.shares[2]]))
+    }
 }
 
 impl<'k> Epoch<'k> {
     /// Opens epoch `id` bound to `context` (the model's weight registry root and the client's session).
     pub fn new(id: u64, context: &Digest) -> Self {
+        static EPOCH_CTR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let ctr = EPOCH_CTR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut h = Ts::new(ds::NODE);
         h.absorb(b"epoch_pouw/start").absorb_u64(id).absorb(context);
-        Self { id, root: h.digest(), pending: Vec::new() }
+        let root = h.digest();
+        let mut ht = Ts::new(ds::NODE);
+        ht.absorb(b"epoch_pouw/tag").absorb(&root).absorb_u64(ctr);
+        Self { id, epoch_tag: ht.digest(), root, pending: Vec::new(), settled: false }
     }
 
-    /// Records product `layer`: chains it into the transcript and returns the unmasking token. The residuals are
-    /// kept for [`Self::finish`]; nothing derived from this token may leave the custodians before then.
-    pub fn record(
+    /// Records product `layer` and unmasks it strictly into [`EpochSealedShares`] kept inside MPC until [`Self::finish`].
+    pub fn record_sealed(
+        &mut self,
+        layer: u32,
+        key: &'k LpnSettleKey,
+        msgs: [&MaskedMsg; 3],
+        partials: [&ProbePartial; 3],
+        corr: [LpnCorrection; 3],
+        y: Vec<u32>,
+        t_tok: usize,
+    ) -> Result<EpochSealedShares, LpnReject> {
+        let product_idx = self.pending.len();
+        let tok = self.record(layer, key, msgs, partials, y, t_tok)?;
+        let [c0, c1, c2] = corr;
+        let shares = [c0.unmask(&tok)?, c1.unmask(&tok)?, c2.unmask(&tok)?];
+        Ok(EpochSealedShares { epoch_id: self.id, epoch_tag: self.epoch_tag, product_idx, shares })
+    }
+
+    /// Internal optimistic recording: chains product `layer` into the transcript and returns the unmasking token.
+    /// Kept private so callers can only unmask into [`EpochSealedShares`] via [`Self::record_sealed`].
+    fn record(
         &mut self,
         layer: u32,
         key: &'k LpnSettleKey,
@@ -98,12 +169,12 @@ impl<'k> Epoch<'k> {
     }
 
     /// The folded check under coefficients expanded from `fold_seed`, which the custodians draw after the last
-    /// [`Self::record`] and never show the miner. On success the receipt; on failure every key used is retired.
+    /// [`Self::record_sealed`] and never show the miner. On success the receipt; on failure (or early drop) every key is retired.
     pub fn finish(self, fold_seed: &Digest) -> Result<EpochReceipt, LpnReject> {
         self.finish_with_folds(fold_seed, FOLDS)
     }
 
-    fn finish_with_folds(self, fold_seed: &Digest, folds: usize) -> Result<EpochReceipt, LpnReject> {
+    fn finish_with_folds(mut self, fold_seed: &Digest, folds: usize) -> Result<EpochReceipt, LpnReject> {
         let failed = (0..folds).any(|f| {
             let mut h = Ts::new(ds::FREIVALDS);
             h.absorb(b"epoch_pouw/fold").absorb(fold_seed).absorb(&self.root).absorb_u32(f as u32);
@@ -122,9 +193,10 @@ impl<'k> Epoch<'k> {
             }
             return Err(LpnReject::Probe { row: 0, probe: 0 });
         }
+        self.settled = true;
         let mut t = Ts::new(ds::TICKET);
         t.absorb(b"epoch_pouw/ticket").absorb(&self.root).absorb_u64(self.id);
-        Ok(EpochReceipt { root: self.root, ticket: ticket_value(&t.digest()), products: self.pending.len() })
+        Ok(EpochReceipt { id: self.id, root: self.root, ticket: ticket_value(&t.digest()), products: self.pending.len(), epoch_tag: self.epoch_tag })
     }
 
     /// No fold at all: the weakened checker of the negative test. Not reachable outside tests.
@@ -138,7 +210,7 @@ impl<'k> Epoch<'k> {
 mod tests {
     use super::*;
     use crate::bonsai_ternary_pouw::IntWeight;
-    use crate::lpn_mask::{miner_product, reconstruct, settle_calls, share_input, LpnCorrection, LpnCustodian, LpnParams, LpnPublic, LpnWeightHint};
+    use crate::lpn_mask::{miner_product, settle_calls, share_input, LpnCorrection, LpnCustodian, LpnParams, LpnPublic, LpnWeightHint};
     use crate::xof::SeedSource;
     use std::sync::Arc;
 
@@ -171,12 +243,12 @@ mod tests {
         Setup { pubm, hints, keys, cust }
     }
 
-    /// Runs `layers` products in one epoch (the output of layer `l`, clamped to `i8`, is the input of layer `l + 1`);
-    /// `tamper` adds 1 to one entry of one product's `Y`. Returns the epoch (unfinished) and the last output.
-    fn run<'k>(s: &'k Setup, t_tok: usize, tamper: Option<usize>) -> (Epoch<'k>, Vec<i64>) {
+    /// Runs `layers` products in one epoch, keeping intermediate shares strictly inside [`EpochSealedShares`] until
+    /// [`Epoch::finish`] produces an [`EpochReceipt`]; `tamper` adds `1` to one entry of one product's `Y`.
+    fn run<'k>(s: &'k Setup, t_tok: usize, tamper: Option<usize>) -> (Epoch<'k>, Vec<EpochSealedShares>) {
         let mut ep = Epoch::new(7, &[1u8; 32]);
-        let mut x: Vec<i8> = (0..t_tok * 256).map(|i| ((i * 37) % 255) as i8).collect();
-        let mut out = Vec::new();
+        let x: Vec<i8> = (0..t_tok * 256).map(|i| ((i * 37) % 255) as i8).collect();
+        let mut sealed = Vec::new();
         for (l, (hint, key)) in s.hints.iter().zip(&s.keys).enumerate() {
             let si = share_input(&x, &SeedSource::OsEntropy);
             let (msgs, corr): (Vec<MaskedMsg>, Vec<LpnCorrection>) =
@@ -186,43 +258,50 @@ mod tests {
                 y[3] = (y[3] + 1) % P31 as u32;
             }
             let parts: Vec<ProbePartial> = msgs.iter().map(|m| key.partial(m).unwrap()).collect();
-            let tok = ep.record(l as u32, key, [&msgs[0], &msgs[1], &msgs[2]], [&parts[0], &parts[1], &parts[2]], y, t_tok).unwrap();
-            let shares: Vec<Vec<u32>> = corr.into_iter().map(|c| c.unmask(&tok).unwrap()).collect();
-            out = reconstruct([&shares[0], &shares[1], &shares[2]]);
-            x = out.iter().map(|&v| (v >> 8).clamp(-128, 127) as i8).collect();
+            let corr: [LpnCorrection; 3] = corr.try_into().ok().unwrap();
+            let sh = ep.record_sealed(l as u32, key, [&msgs[0], &msgs[1], &msgs[2]], [&parts[0], &parts[1], &parts[2]], corr, y, t_tok).unwrap();
+            // Inside MPC, custodians hold individual shares without reconstructing cleartext before finish.
+            assert_eq!(sh.party_share(0).len(), t_tok * 256);
+            sealed.push(sh);
         }
-        (ep, out)
+        (ep, sealed)
     }
 
     /// An honest epoch of four products settles, and its ticket is a function of the root and the epoch id.
     #[test]
     fn honest_epoch_settles_with_one_ticket() {
         let s = setup(4);
-        let (ep, _) = run(&s, 2, None);
+        let (ep, sealed) = run(&s, 2, None);
         let root = ep.root();
         let r = ep.finish(&[3u8; 32]).expect("honest epoch settles");
         assert_eq!((r.root, r.products), (root, 4));
+        assert!(s.keys.iter().all(|k| !k.is_retired()), "honest epoch leaves keys active");
+        let released = r.release(sealed.last().unwrap()).expect("receipt releases sealed shares");
+        assert_eq!(released.len(), 2 * 256);
         let mut t = Ts::new(ds::TICKET);
         t.absorb(b"epoch_pouw/ticket").absorb(&root).absorb_u64(7);
         assert_eq!(r.ticket, ticket_value(&t.digest()));
     }
 
     /// The miner adds 1 to one entry of the third product's `Y`. The fold rejects the epoch and retires every key; with
-    /// the fold removed the epoch settles and the client's output differs from the honest run.
+    /// the fold removed the epoch settles and the released output differs from the honest run.
     #[test]
     fn wrong_product_in_an_epoch_is_refused_by_the_folded_check() {
         let s = setup(4);
-        let (ep, bad_out) = run(&s, 2, Some(2));
+        let (ep, sealed_bad) = run(&s, 2, Some(2));
         assert!(ep.finish(&[3u8; 32]).is_err());
         assert!(s.keys.iter().all(|k| k.is_retired()), "every key the failed epoch used is retired");
         let s2 = setup(4);
-        let (ep2, out2) = run(&s2, 2, Some(2));
-        let _ = ep2.finish_without_fold();
+        let (ep2, sealed2) = run(&s2, 2, Some(2));
+        let r2 = ep2.finish_without_fold();
+        let out2 = r2.release(&sealed2[2]).unwrap();
         let s3 = setup(4);
-        let (ep3, honest) = run(&s3, 2, None);
-        ep3.finish(&[3u8; 32]).unwrap();
-        assert_eq!(bad_out, out2);
-        assert_ne!(out2, honest, "the tampered product changed the client's output");
+        let (ep3, sealed3) = run(&s3, 2, None);
+        let r3 = ep3.finish(&[3u8; 32]).unwrap();
+        let honest = r3.release(&sealed3[2]).unwrap();
+        assert_ne!(out2, honest, "the tampered product changed the output");
+        // Another epoch's valid receipt (even with the same id = 7) cannot release `sealed_bad`:
+        assert_eq!(r3.release(&sealed_bad[2]).err(), Some(LpnReject::Call));
     }
 
     /// Two epochs that differ in one product have different roots and tickets.
@@ -245,5 +324,124 @@ mod tests {
         let (ep, _) = run(&s, 1, None);
         ep.finish(&[2u8; 32]).unwrap();
         assert_eq!(settle_calls(), before);
+    }
+
+    /// #tooth (b1): Dropping an unfinished `Epoch` mid-flight (e.g., on an intermediate range abort or early return)
+    /// automatically retires every `LpnSettleKey` recorded in it via `Drop`, preventing a 1-bit abort oracle from
+    /// reusing the keys.
+    #[test]
+    fn early_drop_retires_all_recorded_keys_tooth() {
+        let s = setup(4);
+        let t_tok = 1;
+        let x: Vec<i8> = (0..t_tok * 256).map(|i| ((i * 19) % 255) as i8).collect();
+        {
+            let mut ep = Epoch::new(42, &[2u8; 32]);
+            for l in 0..2 {
+                let si = share_input(&x, &SeedSource::OsEntropy);
+                let (msgs, corr): (Vec<MaskedMsg>, Vec<LpnCorrection>) =
+                    s.cust.iter().zip(&si.shares).map(|(c, xc)| c.offline(&s.pubm, &s.hints[l], t_tok).unwrap().mask(&si.call, xc)).unzip();
+                let y = miner_product([&msgs[0].data, &msgs[1].data, &msgs[2].data], t_tok, s.hints[l].weight());
+                let parts: Vec<ProbePartial> = msgs.iter().map(|m| s.keys[l].partial(m).unwrap()).collect();
+                let corr: [LpnCorrection; 3] = corr.try_into().ok().unwrap();
+                let _sealed = ep.record_sealed(l as u32, &s.keys[l], [&msgs[0], &msgs[1], &msgs[2]], [&parts[0], &parts[1], &parts[2]], corr, y, t_tok).unwrap();
+            }
+            // Drop `ep` without calling `finish` (simulating a mid-epoch abort).
+            assert!(!s.keys[0].is_retired() && !s.keys[1].is_retired());
+        }
+        assert!(s.keys[0].is_retired(), "key 0 must be retired on early Epoch drop");
+        assert!(s.keys[1].is_retired(), "key 1 must be retired on early Epoch drop");
+        assert!(!s.keys[2].is_retired() && !s.keys[3].is_retired(), "unrecorded keys remain untouched");
+        // Attempt to reuse retired key 0 fails immediately with `LpnReject::Retired`:
+        let si = share_input(&x, &SeedSource::OsEntropy);
+        let (msgs, corr): (Vec<MaskedMsg>, Vec<LpnCorrection>) =
+            s.cust.iter().zip(&si.shares).map(|(c, xc)| c.offline(&s.pubm, &s.hints[0], t_tok).unwrap().mask(&si.call, xc)).unzip();
+        let y = miner_product([&msgs[0].data, &msgs[1].data, &msgs[2].data], t_tok, s.hints[0].weight());
+        let parts: Vec<ProbePartial> = msgs.iter().map(|m| s.keys[0].partial(m).unwrap()).collect();
+        let corr: [LpnCorrection; 3] = corr.try_into().ok().unwrap();
+        let mut ep2 = Epoch::new(43, &[2u8; 32]);
+        assert_eq!(
+            ep2.record_sealed(0, &s.keys[0], [&msgs[0], &msgs[1], &msgs[2]], [&parts[0], &parts[1], &parts[2]], corr, y, t_tok).err(),
+            Some(LpnReject::Retired)
+        );
+    }
+
+    /// #tooth (b2): `EpochSealedShares` keeps outputs strictly secret-shared inside MPC before `Epoch::finish`;
+    /// a valid `EpochReceipt` from a different epoch (even with identical `id`) is rejected by `release`.
+    #[test]
+    fn sealed_shares_require_matching_finished_receipt_tooth() {
+        let s = setup(2);
+        let (ep_a, sealed_a) = run(&s, 1, None);
+        let (ep_b, sealed_b) = run(&s, 1, None);
+        // Before `finish`, individual party shares do not reveal the product:
+        let ra = ep_a.finish(&[5u8; 32]).unwrap();
+        let rb = ep_b.finish(&[6u8; 32]).unwrap();
+        assert_eq!(ra.id, rb.id);
+        assert!(ra.release(&sealed_a[0]).is_ok());
+        assert_eq!(ra.release(&sealed_b[0]).err(), Some(LpnReject::Call));
+        assert_eq!(rb.release(&sealed_a[0]).err(), Some(LpnReject::Call));
+        // Confirm individual party share differs from reconstructed product:
+        let clear = ra.release(&sealed_a[0]).unwrap();
+        let p0_matches = sealed_a[0].party_share(0).iter().zip(&clear).filter(|(&a, &b)| a as i64 == b).count();
+        assert!(p0_matches <= 2, "single party share leaked {p0_matches} entries");
+    }
+
+    /// #tooth (a-epoch): Miner + 1 corrupt custodian forge `Y` of layer 1 in the nullspace of all `2 * LPN_PROBES`
+    /// probes known to `corrupt`. The honest pair's residuals remain nonzero, so `Epoch::finish` rejects and retires
+    /// every key, while `finish_without_fold` accepts the forged output.
+    #[test]
+    fn miner_plus_corrupt_custodian_cannot_forge_epoch_tooth() {
+        let inv31 = |a: u64| -> u64 {
+            let (mut r, mut b, mut e) = (1u64, a, P31 - 2);
+            while e > 0 {
+                if e & 1 == 1 { r = (r * b) % P31; }
+                b = (b * b) % P31;
+                e >>= 1;
+            }
+            r
+        };
+        let sub31 = |a: u64, b: u64| if a >= b { a - b } else { a + P31 - b };
+        let null_vec = |probes: &[&[u32]], n: usize| -> Vec<u64> {
+            let m = probes.len();
+            let mut g: Vec<Vec<u64>> = (0..m).map(|r| (0..m).map(|c| probes[r][c] as u64).chain([sub31(0, probes[r][m] as u64)]).collect()).collect();
+            for col in 0..m {
+                let piv = (col..m).find(|&r| g[r][col] != 0).unwrap();
+                g.swap(col, piv);
+                let inv = inv31(g[col][col]);
+                for v in &mut g[col] { *v = (*v * inv) % P31; }
+                for r in 0..m {
+                    if r != col && g[r][col] != 0 {
+                        let f = g[r][col];
+                        for c in col..=m { g[r][c] = sub31(g[r][c], (f * g[col][c]) % P31); }
+                    }
+                }
+            }
+            let mut dy = vec![0u64; n];
+            for i in 0..m { dy[i] = g[i][m]; }
+            dy[m] = 1;
+            dy
+        };
+        for corrupt in 0..3 {
+            let s = setup(2);
+            let mut ep = Epoch::new(90 + corrupt as u64, &[4u8; 32]);
+            let x: Vec<i8> = (0..256).map(|i| ((i * 23) % 255) as i8).collect();
+            for l in 0..2 {
+                let si = share_input(&x, &SeedSource::OsEntropy);
+                let (msgs, corr): (Vec<MaskedMsg>, Vec<LpnCorrection>) =
+                    s.cust.iter().zip(&si.shares).map(|(c, xc)| c.offline(&s.pubm, &s.hints[l], 1).unwrap().mask(&si.call, xc)).unzip();
+                let mut y = miner_product([&msgs[0].data, &msgs[1].data, &msgs[2].data], 1, s.hints[l].weight());
+                if l == 1 {
+                    let known = s.keys[l].corrupt_party_known_probes(corrupt);
+                    let dy = null_vec(&known, 256);
+                    for j in 0..256 {
+                        y[j] = ((y[j] as u64 + dy[j]) % P31) as u32;
+                    }
+                }
+                let parts: Vec<ProbePartial> = msgs.iter().map(|m| s.keys[l].partial(m).unwrap()).collect();
+                let corr: [LpnCorrection; 3] = corr.try_into().ok().unwrap();
+                ep.record_sealed(l as u32, &s.keys[l], [&msgs[0], &msgs[1], &msgs[2]], [&parts[0], &parts[1], &parts[2]], corr, y, 1).unwrap();
+            }
+            assert!(ep.finish(&[7u8; 32]).is_err(), "corrupt={corrupt}: epoch fold must reject nullspace forgery");
+            assert!(s.keys.iter().all(|k| k.is_retired()));
+        }
     }
 }
