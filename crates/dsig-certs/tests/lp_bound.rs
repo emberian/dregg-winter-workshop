@@ -48,7 +48,10 @@ fn lp_bound_honest_dispatch_verifies() {
     assert_eq!((c.row_capacity(), c.var_capacity(), c.half()), (16, 3, 512));
     let (s, w) = dispatch();
     assert!(c.statement_fits(&s) && c.witness_fits(&s, &w));
-    prove_verify(&c, &s, &w, 40).expect("honest proof verifies at the optimum");
+    let proof = c.prove(&s, &w, &mut XofRng::from_seed([40; 32]));
+    c.verify(&s, &proof).expect("honest proof verifies at the optimum");
+    let oversized = LpBoundStatement { claim: i128::MAX, ..s.clone() };
+    assert_eq!(c.verify(&oversized, &proof), Err(ZkVerifyError::Shape));
     let low = LpBoundStatement { claim: 21, ..s.clone() };
     prove_verify(&c, &low, &w, 41).expect("a lower claim verifies");
 }
@@ -138,4 +141,27 @@ fn kat_lp_bound_witness_matches_lean() {
             wit.get(t, col).unwrap_or_else(|| panic!("column {t}.{col}")).iter().map(|v| v.value()).collect();
         assert_eq!(&ours, lean, "column {t}.{col}");
     }
+}
+
+#[test]
+fn rejects_i128_wrapping_lp_bound() {
+    let mut s = LpBoundStatement { a: vec![], c: vec![], claim: i128::MAX };
+    let mut w = LpBoundWitness { b: vec![], y: vec![], y0: 2 };
+    assert!(!check_lp_bound(&s, &w));
+    w.y0 = 1;
+    w.y.push(1);
+    w.b.push(1);
+    assert!(!check_lp_bound(&s, &w));
+    s.claim = 0;
+    s.c = vec![i128::MIN];
+    w.y0 = 2;
+    assert!(!check_lp_bound(&s, &w));
+}
+
+#[test]
+fn rejects_positive_fb_witness() {
+    let c = LpBoundCircuit::r16_v3();
+    let (mut s, w) = dispatch();
+    s.claim += 1;
+    assert!(!c.witness_fits(&s, &w));
 }

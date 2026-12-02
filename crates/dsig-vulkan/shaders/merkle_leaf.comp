@@ -8,7 +8,10 @@
 // dsig_field::merkle::hash_field_leaf. Digests are written as 7 u64 words (bytes 50..56 zero)
 // into the heap-ordered node array at node index `leaves + j`.
 //
-// Fast path: when `leaf_words <= 16` and the 64-leaf workgroup is full, all 64 threads load
+// TREE_SALTED selects the 32-byte tree defined by dsig_field::merkle::SaltedMerkleTree.
+// Its leaf preimage includes the tree salt and leaf index before the row words.
+//
+// Fast path for the 50-byte tree: when `leaf_words <= 16` and the 64-leaf workgroup is full, all 64 threads load
 // `rows` at unit stride into conflict-free shared memory (`sh_rows[64 * 17]`), assemble the
 // single-block rate state directly, and execute one 12-round permutation.
 
@@ -26,9 +29,14 @@ layout(push_constant) uniform Push {
     uint pad;
 } pc;
 
+#ifndef TREE_SALTED
 shared uint64_t sh_rows[64 * 17];
+#endif
 
 void main() {
+#ifdef TREE_SALTED
+    uint j = gl_GlobalInvocationID.x;
+#else
     uint t = gl_LocalInvocationID.x;
     uint wg = gl_WorkGroupID.x;
     uint j = wg * 64u + t;
@@ -65,6 +73,7 @@ void main() {
         return;
     }
 
+#endif
     if (j >= pc.leaves) {
         return;
     }
@@ -72,8 +81,18 @@ void main() {
     [[unroll]] for (uint w = 0u; w < 25u; ++w) {
         a[w] = 0ul;
     }
+#ifdef TREE_SALTED
+    a[0] = nodes[0];
+    a[1] = nodes[1];
+    a[2] = nodes[2];
+    a[3] = nodes[3];
+    a[4] = uint64_t(j);
+    uint pos = 5u;
+    uint base = j * pc.leaf_words;
+#else
     uint base = j * pc.leaf_words;
     uint pos = 0u;
+#endif
     for (uint k = 0u; k < pc.leaf_words; ++k) {
         uint64_t v = rows[base + k];
         [[unroll]] for (uint w = 0u; w < 17u; ++w) {
@@ -94,9 +113,16 @@ void main() {
     }
     a[16] ^= 0x8000000000000000ul;
     keccak_p(a, 12u);
+#ifdef TREE_SALTED
+    uint out_base = (pc.leaves + j) * 4u;
+    [[unroll]] for (uint w = 0u; w < 4u; ++w) {
+        nodes[out_base + w] = a[w];
+    }
+#else
     uint out_base = (pc.leaves + j) * 7u;
     [[unroll]] for (uint w = 0u; w < 6u; ++w) {
         nodes[out_base + w] = a[w];
     }
     nodes[out_base + 6u] = a[6] & 0xFFFFul;
+#endif
 }

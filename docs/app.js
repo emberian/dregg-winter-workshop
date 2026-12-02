@@ -180,7 +180,7 @@
     },
     gpu: {
       title: "dsig-vulkan & dsig-hypergraph — GPU Kernels & Tensor Programs",
-      body: "Accelerates Keccak traces, GKR chi rounds, TurboSHAKE256 Merkle trees, Ring64 NTT, and Akita tier-1 commitments in Vulkan compute shaders, verified differentially against CPU. dsig-hypergraph proves open-hypergraph tensor programs (Ternary Bonsai 27B Hadamard layers and LoRA training steps) via reverse-mode sumcheck and Shout lookups.",
+      body: "Accelerates Keccak traces, GKR chi rounds, TurboSHAKE256 Merkle trees, Ring71 NTT, and Akita tier-1 commitments in Vulkan compute shaders, verified differentially against CPU. dsig-hypergraph proves open-hypergraph tensor programs (Ternary Bonsai 27B Hadamard layers and LoRA training steps) via reverse-mode sumcheck and Shout lookups.",
       badges: ["Vulkan SPIR-V", "tests/differential.rs", "Shout lookups", "Pancake-Catena weld"],
       boundary: "Boundary: Catena lowering covers 30 of 2,495 corpus definitions in Rust with soundness open; earlier RX 6750 XT Vulkan JSON predates CPU refactors.",
     },

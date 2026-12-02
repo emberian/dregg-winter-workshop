@@ -88,6 +88,7 @@ impl TropicalDualCircuit {
     /// which change no walk cost. `None` when the graph does not fit.
     pub fn padded_graph(&self, s: &TropicalStatement) -> Option<Vec<Edge>> {
         let fits = s.graph.len() <= self.edges
+            && self.in_window(s.cost)
             && s.src < self.nodes
             && s.goal < self.nodes
             && s.graph.iter().all(|e| e.src < self.nodes && e.dst < self.nodes && self.in_window(e.weight));
@@ -133,8 +134,7 @@ impl TropicalDualCircuit {
         fits.then_some(TropicalAssignment { potential, on })
     }
 
-    fn public_columns(&self, s: &TropicalStatement) -> Vec<(&'static str, &'static str, Vec<Fp>)> {
-        let g = self.padded_graph(s).expect("statement fits the descriptor");
+    fn public_columns(&self, s: &TropicalStatement, g: &[Edge]) -> Vec<(&'static str, &'static str, Vec<Fp>)> {
         vec![
             ("edge", "src", g.iter().map(|e| Fp::new(e.src as u64)).collect()),
             ("edge", "dst", g.iter().map(|e| Fp::new(e.dst as u64)).collect()),
@@ -149,7 +149,7 @@ impl TropicalDualCircuit {
     pub fn witness(&self, s: &TropicalStatement, a: &TropicalAssignment) -> Witness<'_> {
         let g = self.padded_graph(s).expect("statement fits the descriptor");
         let mut w = Witness::new(&self.desc);
-        for (t, c, v) in self.public_columns(s) {
+        for (t, c, v) in self.public_columns(s, &g) {
             w.set(t, c, v).expect("public column");
         }
         let pot = |v: usize| a.potential[v];
@@ -203,8 +203,9 @@ impl TropicalDualCircuit {
     }
 
     pub fn verify(&self, s: &TropicalStatement, proof: &ZkPiopProof) -> Result<(), ZkVerifyError> {
+        let g = self.padded_graph(s).ok_or(ZkVerifyError::Shape)?;
         let mut p = PublicInputs::new(&self.desc);
-        for (t, c, v) in self.public_columns(s) {
+        for (t, c, v) in self.public_columns(s, &g) {
             p.set(t, c, v).map_err(ZkVerifyError::PublicInputs)?;
         }
         verify_zk_closed(&p, proof, &mut Transcript::new(PROTOCOL))

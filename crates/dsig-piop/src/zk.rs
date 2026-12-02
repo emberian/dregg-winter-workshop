@@ -1,12 +1,12 @@
 //! The hiding mode of the PIOP for any [`PiopDescriptor`]: `Libra` univariate-sum sumcheck masking,
-//! 2-bit hypercube column blinding and the hiding mode of `dsig-whir`. It is designed to be
+//! hypercube column blinding and the hiding mode of `dsig-whir`. It is designed to be
 //! honest-verifier zero-knowledge; **no composed zero-knowledge theorem exists**.
 //!
 //! What is proved, per component:
 //! * The Libra-masked sumcheck (the algebra is [`dsig_field::libra`]): Lean has a simulator
 //!   bijection at fixed coins, relative to a shared final value
 //!   (`Dsig.Crypto.HalfDimRingSwitch.libra_masked_sumcheck_simulator_bijection`).
-//! * The 2-bit column blinding and the blinded denominator inverses of the fractional sum: no
+//! * The column blinding and the blinded denominator inverses of the fractional sum: no
 //!   theorem.
 //! * The hiding of `dsig-whir`: not stated in Lean.
 //! * The composition of these into one simulator for the whole transcript: not proved.
@@ -22,11 +22,11 @@
 //!
 //! # The construction (`prove_zk` / `verify_zk`)
 //!
-//! 1. **2-Bit Hypercube Column Blinding**: Every committed column `C : {0,1}^n -> F_p` is extended
-//!    to `C_hat : {0,1}^(n+2) -> F_p` (`(x, z_0, z_1)`), with `C_hat(x, 0, 0) = C(x)` and three
-//!    independent uniformly random hypercube copies on `(1, 0), (0, 1), (1, 1)`, committed via
-//!    [`dsig_whir::commit`] (`zk = true`). Evaluating `C_hat` at up to three distinct challenge
-//!    points outside `z_0 = z_1 = 0` yields independent uniform `Ext5` values.
+//! 1. **Hypercube column blinding** extends an `n`-variable column to
+//!    `m = max(n + 2, 5)` variables. Its first `2^n` cells contain the witness. Each
+//!    remaining cell is independently uniform in the base field. This reserves at least
+//!    24 base-field blinders for up to three extension-field openings (15 scalar equations).
+//!    The prover checks full base-field row rank on the actual joint opening points before release.
 //! 2. **Committed Libra Univariate-Sum Masks (`[XZZPS19]`)**: For every sumcheck of `m` rounds and
 //!    padded degree `d_zk = 2^ell - 1`, a random univariate-sum mask `G(X_0, ..., X_{m-1}) =
 //!    sum_{i=0..m-1} g_i(X_i)` is committed in Round 1 inside a single hiding WHIR oracle via
@@ -35,10 +35,10 @@
 //!    witness-independent. The proof then carries one `E` value `g_i(r_i)` per round, and each is
 //!    bound to the commitment by a single WHIR claim (see [`libra_claim`]).
 //! 3. **Zero-Leakage Cross-Table Fractional Sum**: After `(alpha, beta)` are drawn, the prover
-//!    commits blinded denominator inverses `psi_hat(x, z_0, z_1)` (`psi_hat(x, 0, 0) = q(x)^-1`,
-//!    random on `(z_0, z_1) != (0, 0)`), one per group of at most [`psi_group_size`] bus terms of a
+//!    commits blinded denominator inverses `psi_hat(x, z)` (`psi_hat(x, 0) = q(x)^-1`,
+//!    random off that face), one per group of at most [`psi_group_size`] bus terms of a
 //!    table, `q` the product of the group's denominators ([`PsiGroups`]), checks
-//!    `(1 - z_0)(1 - z_1)(q * psi_hat - 1) = 0` per table (enforcing both `q(x) != 0` and exact
+//!    `row_selector(z) (q * psi_hat - 1) = 0` per table (enforcing both `q(x) != 0` and exact
 //!    inversion), and runs **one** Libra-masked global
 //!    sumcheck over `{0,1}^(n_max + 2)` across all fractional channels simultaneously, revealing
 //!    zero per-table sums and zero intermediate GKR tree layers.
@@ -47,14 +47,14 @@
 //!    the caller supplies (another proof's commitment), draws the second-phase challenge `c`,
 //!    absorbs the second-phase public columns (the verifier's caller computes them from `c`; they
 //!    are never read from the proof) and a second hiding commitment to the second-phase committed
-//!    columns, blinded like the batch. Everything from `(alpha, beta)` on then runs over all
-//!    columns, and the second commitment is opened by its own WHIR proof. The prover is resumable
+//!    columns, blinded like the batch. The descriptor selects a joint or separate WHIR opening
+//!    for the second commitment. The prover is resumable
 //!    ([`commit_zk`], [`ZkCommitted::draw_phase2`], [`ZkPhase2::finish`]); the verifier is
-//!    [`verify_zk2_closed`]. A descriptor without a second phase gives the same bytes and
-//!    transcript as before second phases existed. The interactive statement is
+//!    [`verify_zk2_closed`]. The interactive statement is
 //!    `Dsig.Piop.Verifier.piop_sound_phase2` (for the plain PIOP's run structure: first-phase
 //!    columns fixed before `c`, second-phase ones any function of it); the transcript order is the
-//!    Lean model's (`Dsig.Piop.ZkVerifier.phase2Z`), checked by the differential KAT.
+//!    Lean model's (`Dsig.Piop.ZkVerifier.phase2Z`). That model uses `n + 2` variables per
+//!    column, so its table geometry corresponds to this implementation for `n >= 3`.
 
 use dsig_field::libra::{self, LIMB_SLOT_VARS, LibraRounds, LimbMaskBank, limb_mask_opening_point, power_mask_degree};
 use dsig_field::rng::XofRng;
@@ -69,6 +69,75 @@ use crate::protocol::{self, Schedule};
 use crate::witness::{Phase2Public, PublicInputs, Witness, WitnessError};
 
 const MIN_WHIR_VARS: usize = 10;
+const MIN_BLINDED_ROW_VARS: usize = 3;
+
+/// Number of variables in a committed witness column or inverse limb, including its blinding face.
+pub fn blinded_column_vars(log_rows: usize) -> usize {
+    log_rows.max(MIN_BLINDED_ROW_VARS) + 2
+}
+
+/// Check a sufficient minor of the joint evaluation map at the actual challenges.
+/// Each of the three nonzero top-bit faces contributes eight independent base
+/// cells (low three bits free, intermediate coordinates zero). Rank on these
+/// cells alone suffices to hide an arbitrary change to all original rows.
+fn opening_masks_span(points: &[Vec<Ext5>]) -> bool {
+    const SCALARS: usize = 5;
+    const MAX_POINTS: usize = 3;
+    const CELLS: usize = 24;
+    if points.len() > MAX_POINTS {
+        return false;
+    }
+    let equations = SCALARS * points.len();
+    let mut matrix = [[Fp::ZERO; CELLS]; MAX_POINTS * SCALARS];
+    for (i, pt) in points.iter().enumerate() {
+        if pt.len() < 5 {
+            return false;
+        }
+        let high = pt.len() - 2;
+        let low_weights = poly::eq_table(&pt[..3]);
+        let fixed = pt[3..high].iter().fold(Ext5::ONE, |w, &x| w * (Ext5::ONE - x));
+        for (face, w) in poly::eq_table(&pt[high..]).into_iter().skip(1).enumerate() {
+            for (x, &lo) in low_weights.iter().enumerate() {
+                let coeff = fixed * w * lo;
+                for l in 0..SCALARS {
+                    matrix[i * SCALARS + l][face * 8 + x] = coeff.0[l];
+                }
+            }
+        }
+    }
+    let mut rank = 0;
+    for col in 0..CELLS {
+        if rank == equations {
+            break;
+        }
+        if let Some(pivot) = (rank..equations).find(|&i| matrix[i][col] != Fp::ZERO) {
+            matrix.swap(rank, pivot);
+            let pivot = matrix[rank];
+            let inv = pivot[col].inverse();
+            for row in &mut matrix[rank + 1..equations] {
+                let factor = row[col] * inv;
+                for (v, &p) in row[col..].iter_mut().zip(&pivot[col..]) {
+                    *v -= factor * p;
+                }
+            }
+            rank += 1;
+        }
+    }
+    rank == equations
+}
+
+/// Project a global channel challenge onto a table. The gap between its low
+/// coordinates and the common top two coordinates is replicated in the sum.
+fn channel_point(log_rows: usize, global: &[Ext5]) -> Vec<Ext5> {
+    let mut point = global[..log_rows.max(MIN_BLINDED_ROW_VARS)].to_vec();
+    point.extend_from_slice(&global[global.len() - 2..]);
+    point
+}
+
+/// Multilinear selector of the original rows inside a blinded column.
+fn row_selector(log_rows: usize, point: &[Ext5]) -> Ext5 {
+    point[log_rows..].iter().fold(Ext5::ONE, |acc, &z| acc * (Ext5::ONE - z))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ZkVerifyError {
@@ -629,7 +698,7 @@ fn batch_inverse(values: &mut [Ext5]) {
 }
 
 /// The batched commitment's layout: block `b` holds `2^width` cells from `offset`, inside
-/// `2^vars` cells. Every committed column `C_hat` (`4 rows` cells) is one block, in table and
+/// `2^vars` cells. Every blinded column `C_hat` is one block, in table and
 /// column order, and the last block is the Libra masks.
 ///
 /// The blocks are packed largest first (stably, in block order), so every offset is a multiple
@@ -694,7 +763,7 @@ fn first_phase_block_widths(desc: &crate::ir::PiopDescriptor, total_sc_rounds: u
                 .iter()
                 .map(|c| {
                     (c.kind() == ColumnKind::Committed && !c.second_phase()).then(|| {
-                        widths.push(table.log_rows() + 2);
+                        widths.push(blinded_column_vars(table.log_rows()));
                         widths.len() - 1
                     })
                 })
@@ -842,9 +911,9 @@ pub fn psi_group_size(desc: &crate::ir::PiopDescriptor) -> usize {
 /// The rounds of every masked sum-check (zerochecks, inverse checks, the channel check): the
 /// Libra mask bank's slots.
 fn total_sc_rounds(desc: &crate::ir::PiopDescriptor, plan: &Schedule) -> usize {
-    let zc_rounds: usize = plan.zerochecks.iter().map(|zc| desc.tables()[zc.table].log_rows() + 2).sum();
-    let inv_rounds: usize = plan.gkrs.iter().map(|g| desc.tables()[g.table].log_rows() + 2).sum();
-    let n_max = desc.tables().iter().map(|tb| tb.log_rows()).max().unwrap_or(1);
+    let zc_rounds: usize = plan.zerochecks.iter().map(|zc| blinded_column_vars(desc.tables()[zc.table].log_rows())).sum();
+    let inv_rounds: usize = plan.gkrs.iter().map(|g| blinded_column_vars(desc.tables()[g.table].log_rows())).sum();
+    let n_max = desc.tables().iter().map(|tb| tb.log_rows()).max().unwrap_or(0).max(MIN_BLINDED_ROW_VARS);
     let bus_rounds = if plan.gkrs.is_empty() && plan.evals.is_empty() { 0 } else { n_max + 2 };
     zc_rounds + inv_rounds + bus_rounds
 }
@@ -905,14 +974,14 @@ impl PsiGroups {
 }
 
 /// The `psi` commitment's layout: one block per group of bus terms ([`PsiGroups`], in
-/// `plan.gkrs` order) and limb, of its table's `n_t + 2` variables, packed like [`BatchLayout`].
+/// `plan.gkrs` order) and limb, with its table's [`blinded_column_vars`] variables, packed like [`BatchLayout`].
 /// `None` without bus terms.
 fn psi_layout(desc: &crate::ir::PiopDescriptor, plan: &Schedule, groups: &PsiGroups) -> Option<BatchLayout> {
     let widths: Vec<usize> = plan
         .gkrs
         .iter()
         .zip(&groups.tables)
-        .flat_map(|(g, gs)| core::iter::repeat_n(desc.tables()[g.table].log_rows() + 2, 5 * gs.len()))
+        .flat_map(|(g, gs)| core::iter::repeat_n(blinded_column_vars(desc.tables()[g.table].log_rows()), 5 * gs.len()))
         .collect();
     (!widths.is_empty()).then(|| BatchLayout::new(&widths))
 }
@@ -1047,11 +1116,11 @@ impl ColClaims {
     }
 }
 
-/// The second-phase commitment's layout: one block of `log_rows + 2` variables per second-phase
+/// The second-phase commitment's layout: one block of [`blinded_column_vars`] variables per second-phase
 /// committed column, in table and column order, packed like [`BatchLayout`]. `None` when the
 /// second phase has no committed column.
 fn late_layout(desc: &crate::ir::PiopDescriptor) -> Option<BatchLayout> {
-    let widths: Vec<usize> = late_columns(desc).map(|(ti, _)| desc.tables()[ti].log_rows() + 2).collect();
+    let widths: Vec<usize> = late_columns(desc).map(|(ti, _)| blinded_column_vars(desc.tables()[ti].log_rows())).collect();
     (!widths.is_empty()).then(|| BatchLayout::new(&widths))
 }
 
@@ -1095,8 +1164,7 @@ fn late_claims(layout: &BatchLayout, #[cfg_attr(not(test), allow(unused_mut))] m
 }
 
 /// The blinded columns `C_hat` of every table: committed columns are their blocks of the batch or
-/// of the second-phase commitment, the others are `C_hat(x, 0, 0) = raw(x)` and zero on the three
-/// blinding copies.
+/// of the second-phase commitment, the others equal the raw values on the original face and zero elsewhere.
 struct ColumnHats<'a> {
     batch: &'a [Fp],
     batch_rem: Option<&'a [Fp]>,
@@ -1108,7 +1176,7 @@ struct ColumnHats<'a> {
 }
 
 impl ColumnHats<'_> {
-    /// The `4 rows` cells of committed column `ci` of table `ti`.
+    /// All cells of blinded column `ci` of table `ti`.
     fn committed(&self, ti: usize, ci: usize) -> Option<&[Fp]> {
         match self.blocks.of(ti, ci)? {
             Block::Batch(b) => Some(self.layout.slice(self.batch, self.batch_rem, b)),
@@ -1119,7 +1187,7 @@ impl ColumnHats<'_> {
         }
     }
 
-    /// `C_hat[i]` for `i < 4 rows`.
+    /// Cell `i` of the blinded extension.
     fn get(&self, ti: usize, ci: usize, i: usize) -> Fp {
         match self.committed(ti, ci) {
             Some(hat) => hat[i],
@@ -1129,7 +1197,7 @@ impl ColumnHats<'_> {
 
     /// `C_hat` as a sumcheck table, read in place.
     fn table(&self, ti: usize, ci: usize) -> SumTable<'_> {
-        let len = 4 * self.raw[ti][ci].len();
+        let len = 1 << blinded_column_vars(self.raw[ti][ci].len().ilog2() as usize);
         SumTable::plain(Cells::Base { vals: self.committed(ti, ci).unwrap_or(&self.raw[ti][ci]), len })
     }
 }
@@ -1659,7 +1727,7 @@ struct Late {
 }
 
 /// Commit the second-phase committed columns (each its own block, blinded like the batch: the raw
-/// values on `z_0 = z_1 = 0`, fresh randomness on the three other copies) and absorb the
+/// values on `z = 0`, fresh randomness elsewhere) and absorb the
 /// commitment. `None` when the second phase has no committed column.
 fn commit_late(
     desc: &crate::ir::PiopDescriptor,
@@ -1716,9 +1784,9 @@ fn zk_commit<'d>(witness: &Witness<'d>, k: usize, rng: &mut XofRng, t: &mut Tran
     let total_sc_rounds = total_sc_rounds(desc, &plan);
 
     // 1. One batched table holds every first-phase committed column `C_hat` and the Libra masks,
-    // one block each ([`BatchLayout`]). A committed column's block is its `4 rows` cells: the raw
-    // values on `z_0 = z_1 = 0` and fresh blinding on the other three copies. A public or
-    // preprocessed column is zero off `z_0 = z_1 = 0` and is read from `raw_cols` through
+    // one block each ([`BatchLayout`]). A committed column's block holds its raw
+    // values on `z = 0` and fresh blinding elsewhere. A public or
+    // preprocessed column is zero off `z = 0` and is read from `raw_cols` through
     // [`ColumnHats`]. The blinding is drawn table by table and column by column, then the Libra
     // masks, then the commitment's own. Second-phase committed columns are committed after the
     // second-phase challenge ([`commit_late`]).
@@ -1836,7 +1904,7 @@ fn zk_finish(
         batch_rem_state,
         public_digest: _,
     } = committed;
-    let n_max = desc.tables().iter().map(|tb| tb.log_rows()).max().unwrap_or(1);
+    let n_max = desc.tables().iter().map(|tb| tb.log_rows()).max().unwrap_or(0).max(MIN_BLINDED_ROW_VARS);
     let libra_block = layout.num_blocks() - 1;
     let libra_wvars = layout.block_width(libra_block);
     let batch_params = whir_plan.batch();
@@ -1861,8 +1929,8 @@ fn zk_finish(
     }
 
     // `psi`: for each `g` in `plan.gkrs` and each of its groups ([`PsiGroups`]), the inverse of
-    // the product of the group's denominators on the `rows_g` rows and blinding on the other
-    // `3 rows_g` cells: an `E` table committed as its 5 base-field limb columns. Every limb column
+    // the product of the group's denominators on the `rows_g` rows and blinding on all other
+    // cells: an `E` table committed as its 5 base-field limb columns. Every limb column
     // is one block of the `psi` commitment at its own table's size ([`psi_layout`]), packed
     // largest first like the batch. A zero denominator on a row has no inverse: refused.
     let mut psi_stack: Vec<Fp> = Vec::new();
@@ -1874,7 +1942,7 @@ fn zk_finish(
             let rows = desc.tables()[g.table].rows();
             let tc = &raw_cols[g.table];
             for r in gs {
-                let mut psi = vec![Ext5::ONE; 4 * rows];
+                let mut psi = vec![Ext5::ONE; 1 << blinded_column_vars(desc.tables()[g.table].log_rows())];
                 for &(b, k) in &g.terms[r.clone()] {
                     let term = &desc.buses()[b].terms()[k];
                     for (x, d) in psi[..rows].iter_mut().enumerate() {
@@ -1923,24 +1991,27 @@ fn zk_finish(
         Cells::Limbs { stack: &psi_stack, starts: core::array::from_fn(|l| lay.range(5 * j + l).start), len: 1 << lay.blocks[5 * j].0 }
     };
 
+    // All committed columns and inverse limbs of a table draw independent masks.
+    // Checking the union of their points also covers every subset of openings.
+    let mut table_points = vec![Vec::new(); desc.tables().len()];
     let mut claims = ColClaims::new(&layout, late.as_ref().map(|l| &l.layout));
     let mut libra_whir_claims: Vec<(Vec<Ext5>, Ext5)> = Vec::new();
     let mut psi_whir_claims: Vec<(usize, Vec<Ext5>, Ext5)> = Vec::new();
 
 
-    // 3. Zerocheck sumchecks on `(x, z_0, z_1)`.
+    // 3. Zerocheck sumchecks on `(x, z)`.
     let mut zerochecks = Vec::with_capacity(plan.zerochecks.len());
     for zc in &plan.zerochecks {
         let table = &desc.tables()[zc.table];
-        let m = table.log_rows() + 2;
+        let m = blinded_column_vars(table.log_rows());
         let gpows = protocol::powers(t.challenge_ext(), zc.gates.len());
         let tau = t.challenge_exts(m);
         let slot = protocol::slots(table, &zc.refs);
         let rows = table.rows();
         let ones = vec![Fp::ONE; rows];
-        let mut tables = vec![SumTable::plain(Cells::Owned(poly::eq_table(&tau))), SumTable::plain(Cells::Base { vals: &ones, len: 4 * rows })];
+        let mut tables = vec![SumTable::plain(Cells::Owned(poly::eq_table(&tau))), SumTable::plain(Cells::Base { vals: &ones, len: 1 << m })];
         tables.extend(zc.refs.iter().map(|&c| hats.table(zc.table, c)));
-        let raw_deg = zc.degree + 1; // +1 for `mask_z01` (degree 2 in `(z_0, z_1)`, individual degree 1 each!)
+        let raw_deg = zc.degree + 1; // The row selector is multilinear.
         let (point, finals, sc) = prove_masked_sumcheck(
             tables,
             raw_deg,
@@ -1951,6 +2022,7 @@ fn zk_finish(
             t,
         );
 
+        table_points[zc.table].push(point.clone());
         let mut committed_evals = Vec::new();
         for (&c, &val) in zc.refs.iter().zip(&finals[2..]) {
             if table.columns()[c].kind() == ColumnKind::Committed {
@@ -1964,12 +2036,12 @@ fn zk_finish(
     memstat::phase("zk/zerochecks");
 
     // 4. Round-2 denominator-inverse checks & global cross-table fractional sumcheck. Per table, a
-    // masked zerocheck of `eq(tau, ·) (1 - z0)(1 - z1) sum_j iota^j (D_j psi_j - 1)` over its
+    // masked zerocheck of `eq(tau, ·) row_selector(z) sum_j iota^j (D_j psi_j - 1)` over its
     // groups `j`, `D_j` the product of group `j`'s denominators.
     let mut inv_checks = Vec::with_capacity(plan.gkrs.len());
     for (gi, g) in plan.gkrs.iter().enumerate() {
         let table = &desc.tables()[g.table];
-        let m = table.log_rows() + 2;
+        let m = blinded_column_vars(table.log_rows());
         let rows = table.rows();
         let (gs, first) = (&groups.tables[gi], groups.first[gi]);
         let ipows = protocol::powers(t.challenge_ext(), gs.len());
@@ -1977,7 +2049,7 @@ fn zk_finish(
         let slot = protocol::slots(table, &g.refs);
 
         let ones = vec![Fp::ONE; rows];
-        let mut tables = vec![SumTable::plain(Cells::Owned(poly::eq_table(&tau))), SumTable::plain(Cells::Base { vals: &ones, len: 4 * rows })];
+        let mut tables = vec![SumTable::plain(Cells::Owned(poly::eq_table(&tau))), SumTable::plain(Cells::Base { vals: &ones, len: 1 << m })];
         tables.extend(g.refs.iter().map(|&c| hats.table(g.table, c)));
         let psi_start_in_tabs = tables.len();
         for j in 0..gs.len() {
@@ -2014,6 +2086,7 @@ fn zk_finish(
             t,
         );
 
+        table_points[g.table].push(point.clone());
         let mut committed_evals = Vec::new();
         for (&c, &val) in g.refs.iter().zip(&finals[2..psi_start_in_tabs]) {
             if table.columns()[c].kind() == ColumnKind::Committed {
@@ -2040,24 +2113,17 @@ fn zk_finish(
     memstat::phase("zk/inverse-checks");
 
     // Global cross-table fractional sumcheck over `{0,1}^(n_max + 2)`:
-    // Place `z_0, z_1` in the TOP two variables `(n_max, n_max + 1)` and `x_0..x_{n_max-1}` in the
-    // LOW `n_max` variables! Why? Because for a smaller table of `n_t <= n_max` row variables,
-    // `C_hat(x_0..x_{n_t-1}, z_0, z_1)` simply ignores `x_{n_t}..x_{n_max-1}` (replicated `2^(n_max - n_t)`
-    // times along `x_{n_t..n_max}`), so at `(r_x[0..n_max], zeta_0, zeta_1)` its evaluation is
-    // **EXACTLY `C_hat~(r_x[0..n_t], zeta_0, zeta_1)`**!!
-    //
-    // Eval checks join the same sum: after `rho` and `eps`, each group `g` on table `t` adds
-    // `mask_z01 * value_g * W_g` (`W_g` zero off `z_0 = z_1 = 0`), whose sum over the hypercube is
-    // `sum_rows W_g value_g`. The check weights are `eps, eps^2, ..`, so no eval check can cancel
-    // a bus (whose weights are `1, l, l^2, ..`).
+    // The two highest coordinates are common to all tables. For short tables the
+    // remaining blinding coordinates sit directly above the original row coordinates.
+    // Replicate over the unused gap and divide each term by its replication count.
+    // The row selector of each table removes every blinding cell before summation.
     let channel_check = if !plan.gkrs.is_empty() || !plan.evals.is_empty() {
         let lpows = if plan.gkrs.is_empty() { Vec::new() } else { protocol::powers(t.challenge_ext(), desc.buses().len()) };
         let eval_w = eval_channel_weights(desc, raw_cols, &plan, t);
         let max_rows = 1usize << n_max;
         let ones = vec![Fp::ONE; max_rows];
 
-        // The summand is `mask_z01 * sum_parts`, each part over tables at its own table's
-        // `4 rows_t` cells lifted to `4 max_rows` by [`SumTable::lifted`]:
+        // Each masked term uses its table's blinded cells, lifted by [`SumTable::lifted`]:
         // * a group of one term: `w num psi`, `num` precomputed (it is affine in the columns, so
         //   its extension is the same affine form of theirs);
         // * a larger group: `psi sum_i w_i n_i prod_{j != i} d_j` ([`group_fraction`]) over the
@@ -2069,33 +2135,46 @@ fn zk_finish(
             for r in gs {
                 if let [(b, k)] = g.terms[r.clone()] {
                     let term = &desc.buses()[b].terms()[k];
-                    nums.push((0..4 * desc.tables()[g.table].rows()).map(|i| term.numerator().eval(|c| hats.get(g.table, c, i))).collect());
+                    let cells = 1 << blinded_column_vars(desc.tables()[g.table].log_rows());
+                    nums.push((0..cells).map(|i| term.numerator().eval(|c| hats.get(g.table, c, i))).collect());
                 }
             }
         }
         let mut eval_vals: Vec<(Vec<Fp>, usize)> = Vec::new();
         let mut eval_ws: Vec<Vec<Ext5>> = Vec::new();
         for (et, ws) in plan.evals.iter().zip(eval_w) {
-            let rows_t = desc.tables()[et.table].rows();
+            let cells = 1 << blinded_column_vars(desc.tables()[et.table].log_rows());
             for (g, mut wg) in et.groups.iter().zip(ws) {
                 let value = protocol::eval_value(desc, g[0]);
-                eval_vals.push(((0..4 * rows_t).map(|i| value.eval(|c| hats.get(et.table, c, i))).collect(), et.table));
-                wg.resize(4 * rows_t, Ext5::ZERO);
+                eval_vals.push(((0..cells).map(|i| value.eval(|c| hats.get(et.table, c, i))).collect(), et.table));
+                wg.resize(cells, Ext5::ZERO);
                 eval_ws.push(wg);
             }
         }
         let lift = |ti: usize| {
-            let n_t = desc.tables()[ti].log_rows();
+            let n_t = desc.tables()[ti].log_rows().max(MIN_BLINDED_ROW_VARS);
             (1usize << n_t, 1usize << (n_max - n_t), Ext5::from_base(Fp::TWO.pow((n_max - n_t) as u64).inverse()))
         };
 
         let mut tables = vec![SumTable::plain(Cells::Base { vals: &ones, len: 4 * max_rows })];
-        let mut parts: Vec<ChanPart> = Vec::new();
+        // Small tables use some low coordinates between their rows and the common top two
+        // coordinates as additional blinding bits. Only their original rows contribute.
+        let mut masks = [0; MIN_BLINDED_ROW_VARS + 1];
+        for (n, mask) in masks[..MIN_BLINDED_ROW_VARS].iter_mut().enumerate() {
+            if desc.tables().iter().any(|table| table.log_rows() == n) {
+                *mask = tables.len();
+                let padded_rows = 1 << MIN_BLINDED_ROW_VARS;
+                let selector = Cells::Base { vals: &ones[..1 << n], len: 4 * padded_rows };
+                tables.push(SumTable::lifted(selector, padded_rows, max_rows / padded_rows));
+            }
+        }
+        let mut parts: [Vec<ChanPart>; MIN_BLINDED_ROW_VARS + 1] = core::array::from_fn(|_| Vec::new());
         let mut next_num = nums.iter();
         for (gi, g) in plan.gkrs.iter().enumerate() {
             let table = &desc.tables()[g.table];
             let (rows_t, rep, inv_rep) = lift(g.table);
             let gs = &groups.tables[gi];
+            let group_parts = &mut parts[table.log_rows().min(MIN_BLINDED_ROW_VARS)];
             let refs_at = gs.iter().any(|r| r.len() > 1).then(|| {
                 let at = tables.len();
                 for &c in &g.refs {
@@ -2109,18 +2188,19 @@ fn zk_finish(
                 tables.push(SumTable::lifted(psi_cells(groups.first[gi] + j), rows_t, rep));
                 if let [(b, _)] = g.terms[r.clone()] {
                     let num = next_num.next().expect("one numerator per one-term group");
-                    parts.push(ChanPart::Pair { w: lpows[b] * inv_rep, a: tables.len(), b: psi_at });
+                    group_parts.push(ChanPart::Pair { w: lpows[b] * inv_rep, a: tables.len(), b: psi_at });
                     tables.push(SumTable::lifted(Cells::Base { vals: num, len: num.len() }, rows_t, rep));
                 } else {
                     let terms = g.terms[r.clone()].iter().map(|&(b, k)| (&desc.buses()[b].terms()[k], lpows[b] * inv_rep)).collect();
                     let slot = protocol::slots(table, &g.refs);
-                    parts.push(ChanPart::Group { terms, slot, refs_at: refs_at.expect("a larger group reads its table's columns"), psi_at });
+                    group_parts.push(ChanPart::Group { terms, slot, refs_at: refs_at.expect("a larger group reads its table's columns"), psi_at });
                 }
             }
         }
         for ((vals, ti), wg) in eval_vals.iter().zip(eval_ws) {
             let (rows_t, rep, inv_rep) = lift(*ti);
-            parts.push(ChanPart::Pair { w: inv_rep, a: tables.len(), b: tables.len() + 1 });
+            let group_parts = &mut parts[desc.tables()[*ti].log_rows().min(MIN_BLINDED_ROW_VARS)];
+            group_parts.push(ChanPart::Pair { w: inv_rep, a: tables.len(), b: tables.len() + 1 });
             tables.push(SumTable::lifted(Cells::Base { vals, len: vals.len() }, rows_t, rep));
             tables.push(SumTable::lifted(Cells::Owned(wg), rows_t, rep));
         }
@@ -2134,10 +2214,9 @@ fn zk_finish(
                     lo,
                     step,
                     degree,
-                    |v| {
-                        let s: Ext5 = parts.iter().map(|p| p.eval(v, alpha, &bpows)).sum();
-                        v[0] * s
-                    },
+                    |v| parts.iter().zip(masks).filter(|(ps, _)| !ps.is_empty()).map(|(ps, mask)| {
+                        v[mask] * ps.iter().map(|p| p.eval(v, alpha, &bpows)).sum::<Ext5>()
+                    }).sum(),
                     out,
                     work,
                 )
@@ -2148,14 +2227,13 @@ fn zk_finish(
             t,
         );
 
-        let zeta = &pt_bus[n_max..n_max + 2];
         let mut table_evals = Vec::with_capacity(plan.gkrs.len() + plan.evals.len());
         for (gi, g) in plan.gkrs.iter().enumerate() {
             let lay = psi_lay.as_ref().expect("a bus term has a psi block");
             let table = &desc.tables()[g.table];
             let n_t = table.log_rows();
-            let mut sub_pt = pt_bus[..n_t].to_vec();
-            sub_pt.extend_from_slice(zeta);
+            let sub_pt = channel_point(n_t, &pt_bus);
+            table_points[g.table].push(sub_pt.clone());
 
             let mut comm_evals = Vec::new();
             for &c in &g.refs {
@@ -2181,8 +2259,8 @@ fn zk_finish(
         }
         for et in &plan.evals {
             let table = &desc.tables()[et.table];
-            let mut sub_pt = pt_bus[..table.log_rows()].to_vec();
-            sub_pt.extend_from_slice(zeta);
+            let sub_pt = channel_point(table.log_rows(), &pt_bus);
+            table_points[et.table].push(sub_pt.clone());
             let mut comm_evals = Vec::new();
             for &c in &et.refs {
                 if table.columns()[c].kind() == ColumnKind::Committed {
@@ -2201,6 +2279,13 @@ fn zk_finish(
     memstat::phase("zk/channel-check");
 
     // 5. Open the batched commitment(s) and the `psi` commitment.
+    for (ti, points) in table_points.iter_mut().enumerate() {
+        // The bus and eval checks use the same channel point on a shared table.
+        points.dedup();
+        if !opening_masks_span(points) {
+            return Err(WitnessError::DegenerateOpening { table: desc.tables()[ti].name().into() });
+        }
+    }
     let (mut batch_claims, hi_anchor, mut rem_claims, rem_anchor) = batched_claims(&layout, claims.batch, libra_whir_claims);
     let anchor_eval = hi_anchor.map(|(z, cell)| {
         let v = Ext5::from_base(batch[cell]);
@@ -2311,7 +2396,7 @@ fn zk_finish(
 /// returning any remaining `KeccakObligation`s. Crate-private: callers use [`verify_zk_closed`] or
 /// [`verify_zk_open`], so the obligations cannot be dropped silently.
 /// A claim the PIOP half of [`verify_zk`] leaves on committed column `column` of table `table`:
-/// its blinded extension `C_hat` (`n_t + 2` variables) has `value` at `point`.
+/// its blinded extension `C_hat` ([`blinded_column_vars`] variables) has `value` at `point`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ZkColumnClaim {
     pub table: usize,
@@ -2354,7 +2439,7 @@ pub struct ZkClaims {
 /// The PIOP half of [`verify_zk`] (steps 1-4: shape, transcript, the masked sumchecks and their
 /// final checks) and the claims it leaves, **without the WHIR openings**: an `Ok` here does not
 /// verify a proof. It exists for the differential KAT against the Lean model
-/// (`Dsig.Piop.PiopZkVerifier`), whose claims are these.
+/// (`Dsig.Piop.PiopZkVerifier`). Short tables have the wider blinding faces described above.
 #[doc(hidden)]
 pub fn verify_zk_unopened(public: &PublicInputs, proof: &ZkPiopProof, t: &mut Transcript) -> Result<ZkClaims, ZkVerifyError> {
     verify_zk_piop(public, proof, psi_group_size(public.descriptor()), None, t).map(|half| half.claims)
@@ -2441,7 +2526,8 @@ fn verify_zk<'d>(
             let comm = proof.psi_commit.as_ref().ok_or(ZkVerifyError::Shape)?;
             let pclaims = psi_claims(psi_whir_claims);
             let mut branch = t.clone();
-            let rem_ver = if let Some((_, p2, claims)) = &late && p2.proof.is_none() {
+            let rem_ver = if public.descriptor().supports_joint_phase2_opening() {
+                let (_, p2, claims) = late.as_ref().ok_or(ZkVerifyError::Shape)?;
                 branch.absorb(LABEL_OPEN_PAIR_PHASE2, &[]);
                 Some((&p2.commit, claims.as_slice()))
             } else {
@@ -2475,7 +2561,8 @@ fn verify_zk<'d>(
         }
         _ => return Err(ZkVerifyError::Shape),
     }
-    if let Some((vars, p2, claims)) = late && let Some(opening) = &p2.proof {
+    if let Some((vars, p2, claims)) = late && !public.descriptor().supports_joint_phase2_opening() {
+        let opening = p2.proof.as_ref().ok_or(ZkVerifyError::Shape)?;
         let params = WhirParams::new(vars, true).map_err(|_| ZkVerifyError::Shape)?;
         let mut branch = t.clone();
         branch.absorb(LABEL_OPEN_PHASE2, &[]);
@@ -2524,12 +2611,7 @@ fn verify_zk_piop<'d>(
         return Err(ZkVerifyError::SecondPhase);
     }
     let plan = Schedule::new(desc);
-    // The original joint-phase-two format split the first batch and opened phase two separately.
-    // Each format has a fixed verifier-selected group size and commitment layout.
-    let supports_joint_late = desc.supports_joint_phase2_opening();
-    let legacy_linked = supports_joint_late && proof.batch_rem_commit.is_some();
-    let k = if legacy_linked { PSI_GROUP_SIZES[0] } else { k };
-    let joint_late = supports_joint_late && !legacy_linked;
+    let joint_late = desc.supports_joint_phase2_opening();
     if proof.phase2.as_ref().is_some_and(|p| p.proof.is_none()) != joint_late {
         return Err(ZkVerifyError::Shape);
     }
@@ -2547,7 +2629,7 @@ fn verify_zk_piop<'d>(
         return Err(ZkVerifyError::Shape);
     }
 
-    let n_max = desc.tables().iter().map(|tb| tb.log_rows()).max().unwrap_or(1);
+    let n_max = desc.tables().iter().map(|tb| tb.log_rows()).max().unwrap_or(0).max(MIN_BLINDED_ROW_VARS);
     let total_sc_rounds = total_sc_rounds(desc, &plan);
     let slot_vars = total_sc_rounds.max(1).next_power_of_two().trailing_zeros() as usize;
     let (layout, col_block, whir_plan) =
@@ -2624,7 +2706,7 @@ fn verify_zk_piop<'d>(
      -> Result<Ext5, ZkVerifyError> {
         let table = &desc.tables()[ti];
         let n_t = table.log_rows();
-        let z01_scale = (Ext5::ONE - pt[n_t]) * (Ext5::ONE - pt[n_t + 1]);
+        let row_scale = row_selector(n_t, pt);
         Ok(match table.columns()[c].kind() {
             ColumnKind::Committed => {
                 let val = *sent_iter.next().ok_or(ZkVerifyError::Shape)?;
@@ -2632,8 +2714,8 @@ fn verify_zk_piop<'d>(
                 claims.columns.push(ZkColumnClaim { table: ti, column: c, point: pt.to_vec(), value: val });
                 val
             }
-            ColumnKind::Public => z01_scale * poly::mle_eval_base(&pub_cols[ti][c], &pt[..n_t]),
-            ColumnKind::Preprocessed => z01_scale * table.preprocessed_eval(c, &pt[..n_t]).unwrap(),
+            ColumnKind::Public => row_scale * poly::mle_eval_base(&pub_cols[ti][c], &pt[..n_t]),
+            ColumnKind::Preprocessed => row_scale * table.preprocessed_eval(c, &pt[..n_t]).unwrap(),
         })
     };
 
@@ -2641,7 +2723,7 @@ fn verify_zk_piop<'d>(
     for (zc, zp) in plan.zerochecks.iter().zip(&proof.zerochecks) {
         let table = &desc.tables()[zc.table];
         let n_t = table.log_rows();
-        let m = n_t + 2;
+        let m = blinded_column_vars(n_t);
         let gpows = protocol::powers(t.challenge_ext(), zc.gates.len());
         let tau = t.challenge_exts(m);
         let raw_deg = zc.degree + 1;
@@ -2670,7 +2752,7 @@ fn verify_zk_piop<'d>(
         t.absorb_ext(b"dsig-piop/zk/zc-evals", &zp.committed_evals);
 
         let slot = protocol::slots(table, &zc.refs);
-        let mask_val = (Ext5::ONE - point[n_t]) * (Ext5::ONE - point[n_t + 1]);
+        let mask_val = row_selector(n_t, &point);
         let g = protocol::gate_combination(desc, &zc.gates, &gpows, |c| vals[slot[c]]);
         if reduced_f != poly::eq_eval(&tau, &point) * mask_val * g {
             return Err(ZkVerifyError::Zerocheck { table: table.name().into() });
@@ -2681,7 +2763,7 @@ fn verify_zk_piop<'d>(
     for (gi, (g, ic)) in plan.gkrs.iter().zip(&proof.inv_checks).enumerate() {
         let table = &desc.tables()[g.table];
         let n_t = table.log_rows();
-        let m = n_t + 2;
+        let m = blinded_column_vars(n_t);
         let (gs, first) = (&groups.tables[gi], groups.first[gi]);
         let ipows = protocol::powers(t.challenge_ext(), gs.len());
         let tau = t.challenge_exts(m);
@@ -2713,7 +2795,7 @@ fn verify_zk_piop<'d>(
 
         let (_, lay) = psi_info.as_ref().ok_or(ZkVerifyError::Shape)?;
         let slot = protocol::slots(table, &g.refs);
-        let mask_val = (Ext5::ONE - point[n_t]) * (Ext5::ONE - point[n_t + 1]);
+        let mask_val = row_selector(n_t, &point);
         let mut sum_groups = Ext5::ZERO;
         for (j, r) in gs.iter().enumerate() {
             let psi_v = read_psi(ic.psi_evals[5 * j..5 * j + 5].try_into().expect("five limbs"), first + j, &point, lay, &mut psi_whir_claims, &mut claims);
@@ -2749,17 +2831,15 @@ fn verify_zk_piop<'d>(
         )?;
 
         record_libra(&mut claims, slot0, raw_deg, &pt_bus, &cc.sumcheck.mask_evals);
-        let zeta = &pt_bus[n_max..n_max + 2];
-        let mask_val = (Ext5::ONE - zeta[0]) * (Ext5::ONE - zeta[1]);
 
         let mut expected_sum = Ext5::ZERO;
         for (gi, (g, (comm_evals, psi_evals))) in plan.gkrs.iter().zip(&cc.table_evals).enumerate() {
             let (_, lay) = psi_info.as_ref().ok_or(ZkVerifyError::Shape)?;
             let table = &desc.tables()[g.table];
             let n_t = table.log_rows();
-            let inv_rep = Ext5::from_base(Fp::TWO.pow((n_max - n_t) as u64).inverse());
-            let mut sub_pt = pt_bus[..n_t].to_vec();
-            sub_pt.extend_from_slice(zeta);
+            let inv_rep = Ext5::from_base(Fp::TWO.pow((n_max - n_t.max(MIN_BLINDED_ROW_VARS)) as u64).inverse());
+            let sub_pt = channel_point(n_t, &pt_bus);
+            let mask_val = row_selector(n_t, &sub_pt);
             let (gs, first) = (&groups.tables[gi], groups.first[gi]);
 
             let n_comm_refs = g.refs.iter().filter(|&&c| table.columns()[c].kind() == ColumnKind::Committed).count();
@@ -2780,16 +2860,16 @@ fn verify_zk_piop<'d>(
                 let leaves = g.terms[r.clone()]
                     .iter()
                     .map(|&(b, k)| (lpows[b], protocol::leaf(&desc.buses()[b].terms()[k], alpha, &bpows, |c| vals[slot[c]])));
-                expected_sum += inv_rep * group_fraction(leaves).0 * psi_v;
+                expected_sum += mask_val * inv_rep * group_fraction(leaves).0 * psi_v;
             }
         }
-        // Eval groups: `mask * value * W`, with `W~(x, zeta) = W~(x) (1 - zeta_0)(1 - zeta_1)`.
+        // Both the summand selector and the zero-extended eval weights vanish off the original rows.
         for ((et, (comm_evals, psi_evals)), ws) in plan.evals.iter().zip(&cc.table_evals[plan.gkrs.len()..]).zip(&eval_w) {
             let table = &desc.tables()[et.table];
             let n_t = table.log_rows();
-            let inv_rep = Ext5::from_base(Fp::TWO.pow((n_max - n_t) as u64).inverse());
-            let mut sub_pt = pt_bus[..n_t].to_vec();
-            sub_pt.extend_from_slice(zeta);
+            let inv_rep = Ext5::from_base(Fp::TWO.pow((n_max - n_t.max(MIN_BLINDED_ROW_VARS)) as u64).inverse());
+            let sub_pt = channel_point(n_t, &pt_bus);
+            let mask_val = row_selector(n_t, &sub_pt);
             let n_comm_refs = et.refs.iter().filter(|&&c| table.columns()[c].kind() == ColumnKind::Committed).count();
             if comm_evals.len() != n_comm_refs || !psi_evals.is_empty() {
                 return Err(ZkVerifyError::Shape);
@@ -2804,10 +2884,10 @@ fn verify_zk_piop<'d>(
             for (g, wg) in et.groups.iter().zip(ws) {
                 let w_v = poly::mle_eval(wg, &pt_bus[..n_t]) * mask_val;
                 let value_v = protocol::eval_value(desc, g[0]).eval(|c| vals[slot[c]]);
-                expected_sum += inv_rep * value_v * w_v;
+                expected_sum += mask_val * inv_rep * value_v * w_v;
             }
         }
-        if reduced_f != mask_val * expected_sum {
+        if reduced_f != expected_sum {
             return Err(ZkVerifyError::ChannelBalance);
         }
     }
@@ -2895,6 +2975,17 @@ mod teeth {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn opening_rank_guard_refuses_degenerate_challenges() {
+        let points = vec![vec![Ext5::ZERO; 5]];
+        assert!(!opening_masks_span(&points));
+        let mut rng = XofRng::from_seed([74; 32]);
+        for vars in [5, 8, 16] {
+            let points: Vec<Vec<_>> = (0..3).map(|_| (0..vars).map(|_| rng.ext5()).collect()).collect();
+            assert!(opening_masks_span(&points));
+        }
+    }
+
     /// Whenever `psi` is present, `whir_plan` always selects staggered single-tree `Pair` (equal
     /// size, unequal size in either direction, or three-commitment split batch), and uses `Separate`
     /// only when there is no `psi` commitment.

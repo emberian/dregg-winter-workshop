@@ -254,6 +254,10 @@ fn composed_p256_ecdsa_a_linked_verifies_and_rejects_interface_mismatch() {
     let vch = c.verify_linked(EXTERNAL, &macs, &proof).expect("composed linked P-256 verifies");
     assert_eq!(vch, ch, "verifier returns the exact Phase-2 challenge");
 
+    let mut wrong_layout = proof.clone();
+    wrong_layout.batch_rem_commit = Some(proof.batch_commit.clone());
+    assert_eq!(c.verify_linked(EXTERNAL, &macs, &wrong_layout), Err(ZkVerifyError::Shape));
+
     // Wrong revealed MAC is rejected.
     let mut bad_macs = macs;
     bad_macs[0] ^= 1;

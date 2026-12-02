@@ -145,7 +145,7 @@ fn merkle_tree_matches_cpu_and_openings_verify() {
     tampered[999] ^= 1;
     assert_ne!(dev.merkle_tree_words(&tampered, 5).unwrap().root(), cpu::merkle_tree_words(&words, 5).unwrap().root());
     assert!(matches!(dev.merkle_tree_words(&words[..15], 5), Err(Error::Shape(_))));
-    // 32-byte tree-salted, index-tweaked Merkle trees (used by shipped dsig-whir).
+    // The standalone 32-byte tree-salted API must agree with the field implementation.
     let tree_salt = [0x3Cu8; 32];
     for leaf_words in [1usize, 8, 16, 20] {
         for leaves in [2usize, 64, 4096] {

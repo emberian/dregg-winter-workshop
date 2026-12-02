@@ -11,7 +11,8 @@
 //! against `w_G(b, x) = (1 - b) w_A(x) + b xi w_B(x)`. The prover commits the stacked oracle
 //! `G(b, x) = (1 - b) f_A(x) + b g_B(x)` using 50-byte (`400`-bit) `TurboSHAKE256` Merkle trees, answers
 //! `G`'s out-of-domain samples, and opens `A`'s last prefix tree and `B`'s round-0 tree under a
-//! single PoW-ground query squeeze.
+//! single PoW-ground query squeeze. At each unequal-degree merge the verifier batches the
+//! smaller projection's excess coefficients as zero claims using the same combination challenge.
 //!
 //! When an optional third split-batch remainder commitment `rem` is configured at `merge_g_round`,
 //! after `g_rounds[merge_g_round - 1]` folds `G` down to `m_rem` variables, `rem` runs its round 0
@@ -19,6 +20,9 @@
 //! via a fresh challenge `xi_rem`, opening the previous `G` tree and `rem`'s round-0 tree together.
 //! The final round of `G` uses leaf syndrome compression (`Fold(leaf) = final_poly(y)` omits 1 `Ext5`
 //! = 40 B per queried leaf).
+
+mod degree_cap;
+use degree_cap::{DegreeCap, final_cap_sum};
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -35,7 +39,7 @@ use crate::proof::{
     read_sumcheck, write_opening, write_round, write_sumcheck,
 };
 use crate::prover::{Oracle, ProverState, Round0, Streamed, round0};
-use crate::schedule::{Config, DEFAULT_GRIND_BITS, PairSchedule, ScheduleError};
+use crate::schedule::{Config, DEFAULT_GRIND_BITS, PairSchedule, RoundSpec, ScheduleError};
 use crate::sumcheck::{
     Term, add_base_pow_terms, add_ext_term, final_weighted_sum, fold_coeffs, powers_from_one,
     sumcheck_step,
@@ -537,6 +541,9 @@ pub fn open_pair_with_rem(
     }
     let gamma = t.challenge_ext();
     let cs = powers_from_one(gamma, omegas.len() + shift_a.len() + shift_b.len());
+    if let Some(cap) = DegreeCap::new(a_last, b0, gamma, cs.len()) {
+        cap.add_weights(&mut w);
+    }
     sigma += cs
         .iter()
         .zip(g_ood.iter().chain(&shift_a).chain(&shift_b))
@@ -626,6 +633,9 @@ pub fn open_pair_with_rem(
 
                 let gamma = t.challenge_ext();
                 let cs = powers_from_one(gamma, omegas.len() + shift_g.len() + shift_r.len());
+                if let Some(cap) = DegreeCap::new(*spec, rem0, gamma, cs.len()) {
+                    cap.add_weights(&mut w);
+                }
                 sigma += cs
                     .iter()
                     .zip(rp.next_ood.iter().chain(&shift_g).chain(&shift_r))
@@ -772,6 +782,12 @@ pub fn verify_pair_with_rem(
     transcript: &mut Transcript,
 ) -> Result<(), WhirError> {
     let ps = &params.schedule;
+    if ps.prefix_rounds == 0 || ps.prefix_rounds > ps.single.rounds.len()
+        || ps.single.rounds.len() > dsig_field::fp::TWO_ADICITY || ps.b_single.rounds.is_empty()
+        || ps.g_rounds.len() > dsig_field::fp::TWO_ADICITY || ps.rem.as_ref().is_some_and(|rm| rm.single.rounds.is_empty())
+    {
+        return Err(WhirError::Shape);
+    }
     let a_pre_doms: Vec<usize> = ps.single.rounds[..ps.prefix_rounds].iter().map(|r| r.log_domain).collect();
     let a_pre_folds: Vec<usize> = ps.single.rounds[..ps.prefix_rounds].iter().map(|r| r.fold_vars).collect();
     let b0 = ps.b_single.rounds[0];
@@ -905,6 +921,7 @@ pub fn verify_pair_with_rem(
     }
 
     // 3. Verify `G` root/OOD and merge openings of `A` and `B`.
+    let mut caps = Vec::with_capacity(2);
     let mut cur_vars = (ps.single.vars - a_pre_folds) + 1;
     t.absorb_digest(b"whir/root", &proof.g_root);
     let omegas = t.challenge_exts(ps.g_ood);
@@ -941,6 +958,7 @@ pub fn verify_pair_with_rem(
 
     let gamma = t.challenge_ext();
     let cs = powers_from_one(gamma, omegas.len() + shift_a.len() + shift_b.len());
+    caps.extend(DegreeCap::new(a_last, b0, gamma, cs.len()));
     for ((c, v), w) in cs.iter().zip(proof.g_ood.iter()).zip(&omegas) {
         sigma += *c * *v;
         terms.push(Term { coef: *c, offset: 0, point: pow_point(*w, cur_vars) });
@@ -1022,6 +1040,9 @@ pub fn verify_pair_with_rem(
                 }
                 terms = new_terms;
                 cur_vars = (cur_vars - folded_len) + 1;
+                for cap in &mut caps {
+                    cap.stack_on_left(&r_all);
+                }
                 r_all.clear();
 
                 let next_root = rp.next_root.expect("shape checked");
@@ -1040,6 +1061,7 @@ pub fn verify_pair_with_rem(
 
                 let gamma = t.challenge_ext();
                 let cs = powers_from_one(gamma, omegas.len() + shift_g.len() + shift_r.len());
+                caps.extend(DegreeCap::new(*spec, rem0, gamma, cs.len()));
                 for ((c, v), w) in cs.iter().zip(rp.next_ood.iter()).zip(&omegas) {
                     sigma += *c * *v;
                     terms.push(Term { coef: *c, offset: 0, point: pow_point(*w, cur_vars) });
@@ -1088,7 +1110,8 @@ pub fn verify_pair_with_rem(
             verify_compressed_final(*spec, round_idx, &root, &rp.opening, &queries, &r, &proof.final_poly)?;
         }
     }
-    if final_weighted_sum(&terms, &r_all, &proof.final_poly, ps.final_vars) != sigma {
+    let cap_sum = final_cap_sum(&caps, &r_all, &proof.final_poly, ps.final_vars);
+    if final_weighted_sum(&terms, &r_all, &proof.final_poly, ps.final_vars) + cap_sum != sigma {
         return Err(WhirError::FinalClaim);
     }
     Ok(())
