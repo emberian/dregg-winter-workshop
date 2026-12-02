@@ -5,6 +5,9 @@ use core::fmt::Debug;
 use core::iter::{Product, Sum};
 use core::ops::{Add, AddAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 
+#[cfg(feature = "alloc")]
+use alloc::vec::Vec;
+
 use crate::ext5::Ext5;
 use crate::fp::Fp;
 use crate::transcript::Transcript;
@@ -64,16 +67,23 @@ pub trait Field:
     }
 
     /// Append the canonical little-endian byte representation of `self` to `out`.
+    #[cfg(feature = "alloc")]
     fn append_bytes(&self, out: &mut Vec<u8>);
 
     /// Absorb the canonical little-endian byte representation of `self` straight into a Keccak
     /// sponge without heap allocation.
+    #[cfg(feature = "alloc")]
     #[inline]
     fn absorb_bytes(&self, sponge: &mut crate::keccak::Sponge) {
         let mut tmp = Vec::with_capacity(40);
         self.append_bytes(&mut tmp);
         sponge.absorb(&tmp);
     }
+
+    /// Absorb the canonical little-endian byte representation of `self` straight into a Keccak
+    /// sponge without heap allocation. Required (allocation-free) in zero-allocator builds.
+    #[cfg(not(feature = "alloc"))]
+    fn absorb_bytes(&self, sponge: &mut crate::keccak::Sponge);
 }
 
 /// A challenge value squeezable uniformly from a Fiat–Shamir [`Transcript`].
@@ -97,6 +107,7 @@ impl Field for Fp {
 
     const INTEGER_NODES: bool = true;
 
+    #[cfg(feature = "alloc")]
     #[inline(always)]
     fn append_bytes(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.to_bytes());
@@ -136,6 +147,7 @@ impl Field for Ext5 {
 
     const INTEGER_NODES: bool = true;
 
+    #[cfg(feature = "alloc")]
     #[inline(always)]
     fn append_bytes(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.to_bytes());

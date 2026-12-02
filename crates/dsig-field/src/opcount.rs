@@ -23,13 +23,14 @@ pub enum Op {
 pub const OPS: [Op; 7] = [Op::ExtMul, Op::ExtScalarMul, Op::ExtSquare, Op::BaseMul, Op::Clmul, Op::Permutation12, Op::Permutation24];
 
 #[cfg(feature = "opcount")]
-static COUNTERS: [std::sync::atomic::AtomicU64; OPS.len()] = [const { std::sync::atomic::AtomicU64::new(0) }; OPS.len()];
+static COUNTERS: [core::sync::atomic::AtomicU64; OPS.len()] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; OPS.len()];
 
 /// Record `n` operations `op`.
 #[inline(always)]
 pub fn count(op: Op, n: u64) {
     #[cfg(feature = "opcount")]
-    COUNTERS[op as usize].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    COUNTERS[op as usize].fetch_add(n, core::sync::atomic::Ordering::Relaxed);
     #[cfg(not(feature = "opcount"))]
     let _ = (op, n);
 }
@@ -37,7 +38,7 @@ pub fn count(op: Op, n: u64) {
 /// The counts so far, in the order of [`OPS`].
 pub fn snapshot() -> [u64; OPS.len()] {
     #[cfg(feature = "opcount")]
-    return core::array::from_fn(|i| COUNTERS[i].load(std::sync::atomic::Ordering::Relaxed));
+    return core::array::from_fn(|i| COUNTERS[i].load(core::sync::atomic::Ordering::Relaxed));
     #[cfg(not(feature = "opcount"))]
     [0; OPS.len()]
 }

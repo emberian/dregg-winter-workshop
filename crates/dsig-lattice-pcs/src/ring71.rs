@@ -23,8 +23,14 @@
 //! inputs is `Dsig.Crypto.Ring71Crt.crt71_mul`, checked by the kernel on the data of
 //! `lean/Dsig/Crypto/Ring71CrtData.lean`, which `tests::crt_certificate_is_the_lean_data` pins
 //! to these two maps.
+//!
+//! Zero-allocator throughout: every table is a compile-time constant and every buffer a fixed
+//! array; only [`Ring71Coeff::inverse`] (extended Euclid) and [`decompose_balanced71`] need `alloc`.
 
-use std::sync::OnceLock;
+#[cfg(feature = "alloc")]
+use alloc::vec;
+#[cfg(feature = "alloc")]
+use alloc::vec::Vec;
 
 use dsig_field::fp::{Fp, P};
 use dsig_field::transcript::Transcript;
@@ -114,6 +120,7 @@ pub fn decompose_balanced71_into(elem: &Ring71Coeff, bits: u32, out: &mut [Ring7
 }
 
 /// Decompose a `Ring71Coeff` into `limbs` balanced base-`2^bits` digits.
+#[cfg(feature = "alloc")]
 pub fn decompose_balanced71(elem: &Ring71Coeff, bits: u32, limbs: usize) -> Vec<Ring71Coeff> {
     let mut out = vec![Ring71Coeff::ZERO; limbs];
     decompose_balanced71_into(elem, bits, &mut out);
@@ -164,32 +171,60 @@ struct Tables {
     bitrev16: [u8; CRT71_HI],
 }
 
-fn tables() -> &'static Tables {
-    static TAB: OnceLock<Tables> = OnceLock::new();
-    TAB.get_or_init(|| {
-        let make = |inverse: bool| -> ([[u64; 64]; 7], [[u64; 64]; 7]) {
-            let mut out = [[1u64; 64]; 7];
-            let mut shoup = [[shoup_precomp(1); 64]; 7];
-            for s in 0..7 {
-                let w = Fp::two_adic_generator(s + 1);
-                let w = if inverse { w.inverse() } else { w };
-                let mut cur = Fp::ONE;
-                for j in 0..(1usize << s) {
-                    let v = cur.value();
-                    out[s][j] = v;
-                    shoup[s][j] = shoup_precomp(v);
-                    cur *= w;
-                }
-            }
-            (out, shoup)
-        };
-        let (stages, stages_shoup) = make(false);
-        let (inv_stages, inv_stages_shoup) = make(true);
-        let bitrev128 = core::array::from_fn(|i| (i.reverse_bits() >> (usize::BITS - 7)) as u8);
-        let bitrev16 = core::array::from_fn(|i| (i.reverse_bits() >> (usize::BITS - 4)) as u8);
-        Tables { stages, stages_shoup, inv_stages, inv_stages_shoup, bitrev128, bitrev16 }
-    })
+/// Stage twiddles and their Shoup precomputations, forward (`inverse = false`) or inverse.
+const fn make_stages(inverse: bool) -> ([[u64; 64]; 7], [[u64; 64]; 7]) {
+    let mut out = [[1u64; 64]; 7];
+    let mut shoup = [[shoup_precomp(1); 64]; 7];
+    let mut s = 0;
+    while s < 7 {
+        let w = Fp::two_adic_generator(s + 1);
+        let w = if inverse { w.inverse() } else { w };
+        let mut cur = Fp::ONE;
+        let mut j = 0;
+        while j < (1usize << s) {
+            let v = cur.value();
+            out[s][j] = v;
+            shoup[s][j] = shoup_precomp(v);
+            cur = cur.mul_c(w);
+            j += 1;
+        }
+        s += 1;
+    }
+    (out, shoup)
 }
+
+const STAGES: ([[u64; 64]; 7], [[u64; 64]; 7]) = make_stages(false);
+const INV_STAGES: ([[u64; 64]; 7], [[u64; 64]; 7]) = make_stages(true);
+
+const BITREV128: [u8; CRT71_LO] = {
+    let mut t = [0u8; CRT71_LO];
+    let mut i = 0;
+    while i < CRT71_LO {
+        t[i] = (i.reverse_bits() >> (usize::BITS - 7)) as u8;
+        i += 1;
+    }
+    t
+};
+
+const BITREV16: [u8; CRT71_HI] = {
+    let mut t = [0u8; CRT71_HI];
+    let mut i = 0;
+    while i < CRT71_HI {
+        t[i] = (i.reverse_bits() >> (usize::BITS - 4)) as u8;
+        i += 1;
+    }
+    t
+};
+
+/// The NTT tables, computed at compile time.
+const TABLES: Tables = Tables {
+    stages: STAGES.0,
+    stages_shoup: STAGES.1,
+    inv_stages: INV_STAGES.0,
+    inv_stages_shoup: INV_STAGES.1,
+    bitrev128: BITREV128,
+    bitrev16: BITREV16,
+};
 
 impl Ring71Coeff {
     pub const ZERO: Self = Self([Fp::ZERO; DEG71]);
@@ -251,6 +286,7 @@ impl Ring71Coeff {
 
     /// The inverse in the field `F_{p61}[X] / Phi_71`, by the extended Euclidean algorithm over
     /// `F_{p61}[X]`; `None` for zero.
+    #[cfg(feature = "alloc")]
     pub fn inverse(&self) -> Option<Self> {
         if self.is_zero() {
             return None;
@@ -263,8 +299,8 @@ impl Ring71Coeff {
         while !r1.is_empty() {
             let (q, r) = poly_divmod(&r0, &r1);
             let s2 = poly_sub(&s0, &poly_mul(&q, &s1));
-            r0 = std::mem::replace(&mut r1, r);
-            s0 = std::mem::replace(&mut s1, s2);
+            r0 = core::mem::replace(&mut r1, r);
+            s0 = core::mem::replace(&mut s1, s2);
         }
         // `r0` is a nonzero constant because `Phi_71` is irreducible and `a != 0`.
         if r0.len() != 1 {
@@ -384,13 +420,15 @@ impl Ring71Coeff {
     }
 }
 
+/// `(71^-1 mod p61, shoup_precomp(71^-1))`, computed at compile time.
+const INV71_SHOUP: (u64, u64) = {
+    let v = Fp::new(71).inverse().value();
+    (v, shoup_precomp(v))
+};
+
 #[inline(always)]
 fn inv71_shoup() -> (u64, u64) {
-    static INV71: OnceLock<(u64, u64)> = OnceLock::new();
-    *INV71.get_or_init(|| {
-        let v = Fp::new(71).inverse().value();
-        (v, shoup_precomp(v))
-    })
+    INV71_SHOUP
 }
 
 /// Slots of the CRT evaluation domain on the subgroup of order 128.
@@ -422,33 +460,49 @@ struct CrtTables {
     inv_c8m1_shoup: u64,
 }
 
-fn crt_tables() -> &'static CrtTables {
-    static TAB: OnceLock<CrtTables> = OnceLock::new();
-    TAB.get_or_init(|| {
-        let g = Fp::two_adic_generator(11);
-        let c = g.pow(CRT71_HI as u64);
-        let c8m1 = c.pow(8) - Fp::ONE;
-        assert_ne!(c8m1, Fp::ZERO, "X^128 - 1 and X^16 - C must be coprime");
-        let inv_c8m1 = c8m1.inverse();
-        let ginv = g.inverse();
-        let inv_hi = Fp::new(CRT71_HI as u64).inverse();
-        let g_pow = core::array::from_fn(|j| g.pow(j as u64).value());
-        let g_inv_pow = core::array::from_fn(|j| (ginv.pow(j as u64) * inv_hi * inv_c8m1).value());
-        let inv_lo = Fp::new(CRT71_LO as u64).inverse().value();
-        let inv_c8m1_v = inv_c8m1.value();
-        CrtTables {
-            g_pow,
-            g_pow_shoup: g_pow.map(shoup_precomp),
-            g_inv_pow,
-            g_inv_pow_shoup: g_inv_pow.map(shoup_precomp),
-            c_pow: core::array::from_fn(|k| c.pow(k as u64)),
-            inv_lo,
-            inv_lo_shoup: shoup_precomp(inv_lo),
-            inv_c8m1: inv_c8m1_v,
-            inv_c8m1_shoup: shoup_precomp(inv_c8m1_v),
-        }
-    })
-}
+/// The CRT tables, computed at compile time.
+const CRT_TABLES: CrtTables = {
+    let g = Fp::two_adic_generator(11);
+    let c = g.pow(CRT71_HI as u64);
+    let c8m1 = c.pow(8).sub_c(Fp::ONE);
+    assert!(c8m1.value() != 0, "X^128 - 1 and X^16 - C must be coprime");
+    let inv_c8m1 = c8m1.inverse();
+    let ginv = g.inverse();
+    let inv_hi = Fp::new(CRT71_HI as u64).inverse();
+    let mut g_pow = [0u64; CRT71_HI];
+    let mut g_pow_shoup = [0u64; CRT71_HI];
+    let mut g_inv_pow = [0u64; CRT71_HI];
+    let mut g_inv_pow_shoup = [0u64; CRT71_HI];
+    let mut j = 0;
+    while j < CRT71_HI {
+        let gp = g.pow(j as u64).value();
+        g_pow[j] = gp;
+        g_pow_shoup[j] = shoup_precomp(gp);
+        let gip = ginv.pow(j as u64).mul_c(inv_hi).mul_c(inv_c8m1).value();
+        g_inv_pow[j] = gip;
+        g_inv_pow_shoup[j] = shoup_precomp(gip);
+        j += 1;
+    }
+    let mut c_pow = [Fp::ONE; 8];
+    let mut k = 1;
+    while k < 8 {
+        c_pow[k] = c_pow[k - 1].mul_c(c);
+        k += 1;
+    }
+    let inv_lo = Fp::new(CRT71_LO as u64).inverse().value();
+    let inv_c8m1_v = inv_c8m1.value();
+    CrtTables {
+        g_pow,
+        g_pow_shoup,
+        g_inv_pow,
+        g_inv_pow_shoup,
+        c_pow,
+        inv_lo,
+        inv_lo_shoup: shoup_precomp(inv_lo),
+        inv_c8m1: inv_c8m1_v,
+        inv_c8m1_shoup: shoup_precomp(inv_c8m1_v),
+    }
+};
 
 /// Harvey lazy radix-2 NTT on `128` pre-bit-reversed elements in `[0, P)`.
 /// Leaves every output in `[0, 4 * P) < 2^63` (exact modulo `P`).
@@ -547,8 +601,8 @@ const fn canon_4p(mut x: u64) -> Fp {
 /// The evaluation of a reduced element on the CRT domain: slots `0..128` are `a(w_128^i)`,
 /// slots `128..144` are `a(G w_16^i)`.
 pub fn crt_forward(a: &[Fp; DEG71]) -> [Fp; CRT71_LEN] {
-    let t = tables();
-    let ct = crt_tables();
+    let t = &TABLES;
+    let ct = &CRT_TABLES;
     // Place only the 70 nonzero coefficients directly into bit-reversed positions (zero swaps).
     let mut lo = [0u64; CRT71_LO];
     for i in 0..DEG71 {
@@ -600,8 +654,8 @@ pub fn crt_forward(a: &[Fp; DEG71]) -> [Fp; CRT71_LEN] {
 /// `X^128 = C^8` modulo `X^16 - C`, `h = r1 + (X^128 - 1) t` with
 /// `t = (r2 - (r1 mod (X^16 - C))) / (C^8 - 1)`.
 pub fn crt_reduce(v: &[Fp; CRT71_LEN]) -> Ring71Coeff {
-    let tb = tables();
-    let ct = crt_tables();
+    let tb = &TABLES;
+    let ct = &CRT_TABLES;
     let mut r1_raw = [0u64; CRT71_LO];
     for i in 0..CRT71_LO {
         r1_raw[tb.bitrev128[i] as usize] = v[i].value();
@@ -651,6 +705,7 @@ pub(crate) fn reduce_cyclic(h: &[Fp; IDX71]) -> Ring71Coeff {
     Ring71Coeff(core::array::from_fn(|i| h[i] - top))
 }
 
+#[cfg(feature = "alloc")]
 fn trim(mut v: Vec<Fp>) -> Vec<Fp> {
     while v.last() == Some(&Fp::ZERO) {
         v.pop();
@@ -658,6 +713,7 @@ fn trim(mut v: Vec<Fp>) -> Vec<Fp> {
     v
 }
 
+#[cfg(feature = "alloc")]
 fn poly_mul(a: &[Fp], b: &[Fp]) -> Vec<Fp> {
     if a.is_empty() || b.is_empty() {
         return Vec::new();
@@ -671,12 +727,14 @@ fn poly_mul(a: &[Fp], b: &[Fp]) -> Vec<Fp> {
     trim(out)
 }
 
+#[cfg(feature = "alloc")]
 fn poly_sub(a: &[Fp], b: &[Fp]) -> Vec<Fp> {
     let n = a.len().max(b.len());
     trim((0..n).map(|i| a.get(i).copied().unwrap_or(Fp::ZERO) - b.get(i).copied().unwrap_or(Fp::ZERO)).collect())
 }
 
 /// `a = q b + r` with `deg r < deg b`; `b` nonzero and trimmed.
+#[cfg(feature = "alloc")]
 fn poly_divmod(a: &[Fp], b: &[Fp]) -> (Vec<Fp>, Vec<Fp>) {
     let mut r = trim(a.to_vec());
     let lead_inv = b.last().expect("nonzero divisor").inverse();
@@ -846,6 +904,7 @@ pub fn sample_chal71_28_9(tr: &mut Transcript, domain: &[u8], label: &[u8]) -> R
 }
 
 /// `log2(C(70, t1) * C(70 - t1, t2) * 2^(t1 + t2))`.
+#[cfg(feature = "std")]
 pub fn chal71_split_set_log2(t1: usize, t2: usize) -> f64 {
     let binom = |n: usize, k: usize| -> f64 {
         let mut c = 1.0f64;
@@ -903,6 +962,7 @@ pub fn mul_deg2_71(c: &Ring71Coeff, g: &[Fp; 3]) -> Ring71Coeff {
 }
 
 /// `log2 (C(70, w) 4^w)`: the size of the challenge set of weight `w`.
+#[cfg(feature = "std")]
 pub fn challenge_set_log2(weight: usize) -> f64 {
     let mut c = 1.0f64;
     for i in 0..weight {
@@ -977,6 +1037,7 @@ pub const fn sis_rank_ring71(beta_sq: u128, min_rank: usize) -> usize {
 
 /// Exact floating-point root-Hermite factor `delta_0` for `Phi_71` at lift norm `sqrt(beta_sq)`
 /// and Module-SIS rank `kappa` (including the `71^(1/140)` canonical-embedding geometry factor).
+#[cfg(feature = "std")]
 pub fn root_hermite_delta0_ring71(beta_sq: u128, kappa: usize) -> f64 {
     let geo = 71.0f64.powf(1.0 / 140.0);
     let beta = (beta_sq as f64).sqrt() * geo;
@@ -986,7 +1047,7 @@ pub fn root_hermite_delta0_ring71(beta_sq: u128, kappa: usize) -> f64 {
 
 const _: () = assert!(P % IDX71 as u64 != 1);
 
-#[cfg(test)]
+#[cfg(all(test, feature = "alloc"))]
 mod tests {
     use dsig_field::rng::SplitMix64;
 

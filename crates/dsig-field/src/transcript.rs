@@ -6,10 +6,17 @@
 //! then absorbed back, so every later challenge depends on every earlier one.
 
 use crate::ext5::Ext5;
-use crate::field::{Field, FromXof};
+#[cfg(feature = "alloc")]
+use crate::field::Field;
+use crate::field::FromXof;
 use crate::fp::{Fp, P};
-use crate::keccak::{DOMAIN_TRANSCRIPT, Digest, Digest32, Sponge, keccak_p12_batch};
+use crate::keccak::{DOMAIN_TRANSCRIPT, Digest, Digest32, Sponge};
+#[cfg(feature = "std")]
+use crate::keccak::keccak_p12_batch;
+#[cfg(feature = "std")]
 use crate::par;
+#[cfg(feature = "alloc")]
+use alloc::vec::Vec;
 
 #[derive(Clone)]
 pub struct Transcript {
@@ -39,6 +46,7 @@ impl Transcript {
         self.used = self.buffer.len();
     }
 
+    #[cfg(feature = "alloc")]
     pub fn absorb_field<F: Field>(&mut self, label: &[u8], values: &[F]) {
         let mut bytes = Vec::with_capacity(8 * values.len());
         for v in values {
@@ -47,10 +55,12 @@ impl Transcript {
         self.absorb(label, &bytes);
     }
 
+    #[cfg(feature = "alloc")]
     pub fn absorb_fp(&mut self, label: &[u8], values: &[Fp]) {
         self.absorb_field(label, values);
     }
 
+    #[cfg(feature = "alloc")]
     pub fn absorb_ext(&mut self, label: &[u8], values: &[Ext5]) {
         self.absorb_field(label, values);
     }
@@ -98,6 +108,7 @@ impl Transcript {
     }
 
     /// Squeeze `n` generic challenges implementing [`FromXof`].
+    #[cfg(feature = "alloc")]
     pub fn challenges<C: FromXof>(&mut self, n: usize) -> Vec<C> {
         (0..n).map(|_| self.challenge()).collect()
     }
@@ -117,6 +128,7 @@ impl Transcript {
         Ext5([(); 5].map(|_| self.challenge_fp()))
     }
 
+    #[cfg(feature = "alloc")]
     pub fn challenge_exts(&mut self, n: usize) -> Vec<Ext5> {
         self.challenges(n)
     }
@@ -127,6 +139,7 @@ impl Transcript {
     ///
     /// Pass `workers_override = Some(w)` in tests to verify thread-count invariance without
     /// mutating process-wide environment variables.
+    #[cfg(feature = "std")]
     pub fn find_pow_nonce(&self, label: &[u8], bits: u32, workers_override: Option<usize>) -> u64 {
         assert!((1..=63).contains(&bits));
         let mask = (1u64 << bits) - 1;

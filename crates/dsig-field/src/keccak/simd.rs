@@ -4,7 +4,12 @@
 //! - `aarch64` SHA3 (ARMv8.2-SHA3): 2-way (`uint64x2_t` with `veor3q_u64`/`vrax1q_u64`/`vxarq_u64`/`vbcaxq_u64`)
 //! - `aarch64` NEON: 2-way (`uint64x2_t`)
 //! - Portable fallback: scalar `keccak_p(&mut s, 12)`.
+//!
+//! Under `std` the best backend is detected at runtime and cached; without it the backend is
+//! chosen at compile time from `target_feature`s (NEON is baseline on `aarch64`, everything
+//! else falls to scalar).
 
+#[cfg(feature = "std")]
 use std::sync::OnceLock;
 
 use super::{DIGEST_BYTES, DOMAIN_NODE, DOMAIN_SALTED_NODE, Digest, Digest32, RATE, RC, State, keccak_p, round};
@@ -20,6 +25,7 @@ pub enum KeccakBackend {
 }
 
 /// Detect and cache the best SIMD backend on this CPU.
+#[cfg(feature = "std")]
 #[inline]
 pub fn backend() -> KeccakBackend {
     static B: OnceLock<KeccakBackend> = OnceLock::new();
@@ -45,6 +51,37 @@ pub fn backend() -> KeccakBackend {
     })
 }
 
+/// Compile-time SIMD backend for no-`std` builds: `target_feature`s only, no runtime probing.
+#[cfg(not(feature = "std"))]
+#[inline]
+pub const fn backend() -> KeccakBackend {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+    return KeccakBackend::Avx512x8;
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx512f"), target_feature = "avx2"))]
+    return KeccakBackend::Avx2x4;
+    #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+    return KeccakBackend::ArmSha3x2;
+    #[cfg(all(target_arch = "aarch64", not(target_feature = "sha3")))]
+    return KeccakBackend::ArmNeonx2;
+    #[allow(unreachable_code)]
+    KeccakBackend::Scalar
+}
+
+/// AVX2 availability for the 4-way tail of an 8-way batch (AVX-512F implies it on real silicon,
+/// but probe rather than assume).
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn has_avx2() -> bool {
+    #[cfg(feature = "std")]
+    {
+        std::arch::is_x86_feature_detected!("avx2")
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        cfg!(target_feature = "avx2")
+    }
+}
+
 /// Native SIMD batch width (8, 4, 2, or 1).
 #[inline]
 pub fn width() -> usize {
@@ -62,8 +99,12 @@ pub fn keccak_p12_batch(states: &mut [State]) {
         return;
     }
     crate::opcount::count(crate::opcount::Op::Permutation12, states.len() as u64);
-    let mut i = 0;
+    // `n` feeds only the SIMD dispatch blocks; `i` is mutated only there (the scalar tail just
+    // reads it), so bare-metal targets see neither.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     let n = states.len();
+    #[allow(unused_mut)]
+    let mut i = 0;
     #[cfg(target_arch = "x86_64")]
     match backend() {
         KeccakBackend::Avx512x8 => {
@@ -74,7 +115,7 @@ pub fn keccak_p12_batch(states: &mut [State]) {
             }
             if i + 4 <= n {
                 // SAFETY: AVX-512F implies AVX2 on x86_64 CPUs; check avx2 to be certain.
-                if std::arch::is_x86_feature_detected!("avx2") {
+                if has_avx2() {
                     unsafe { keccak_p12_x4_avx2(&mut states[i..i + 4]) };
                     i += 4;
                 }

@@ -4,6 +4,8 @@
 //! witness hot paths). Enforces shortest-form integer heads, rejects indefinite lengths and
 //! reserved additional-info tags, and requires strictly ascending lexicographic encoded map keys.
 
+#[cfg(feature = "alloc")]
+use alloc::vec::Vec;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Cbor {
     Uint(u64),

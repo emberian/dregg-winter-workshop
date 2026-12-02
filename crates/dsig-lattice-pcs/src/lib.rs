@@ -4,32 +4,55 @@
 //! Binding rests on Module-SIS over `Z_{p61}[X] / Phi_71(X)` with every tier and every folding
 //! round sized to `delta_0 <= 1.0045` (`>= 128`-bit Module-SIS security); the retired split ring
 //! `X^64 + 1` is kept only under `#[cfg(test)]` for historical zero-divisor regression tests.
+//!
+//! `#![no_std]`-compatible: with `default-features = false` only the zero-allocator
+//! [`ring71`] core ([`ring71::Ring71Coeff`], [`ring71::Ring71Ntt`], [`ring71::CHAL71_OP2_CEIL`])
+//! and the [`golomb_rice`] witness codec compile — no heap, no threads, suitable for Solana SBF
+//! verifiers; `alloc` adds the `OuterLab` prover/verifier surfaces, `std` (the default) adds
+//! thread-pool parallelism.
 
+#![cfg_attr(not(feature = "std"), no_std)]
 #![deny(warnings)]
 
+#[cfg(feature = "alloc")]
+extern crate alloc;
+
+#[cfg(feature = "alloc")]
 pub mod ajtai_int8;
+#[cfg(feature = "alloc")]
 pub mod commit;
+#[cfg(feature = "alloc")]
 pub mod fold_rel;
+#[cfg(feature = "alloc")]
 pub mod fold_ring71;
 #[cfg(feature = "vulkan")]
 pub mod gpu;
+pub mod golomb_rice;
+#[cfg(feature = "alloc")]
 pub mod jl;
+#[cfg(feature = "alloc")]
 pub mod outer_lab;
+#[cfg(feature = "alloc")]
 pub mod params;
+#[cfg(feature = "alloc")]
 pub mod prover;
 pub mod ring71;
+#[cfg(feature = "alloc")]
 pub mod sumcheck;
+#[cfg(feature = "alloc")]
 pub mod ternary_bonsai;
+#[cfg(feature = "alloc")]
 pub mod verifier;
+#[cfg(feature = "alloc")]
 pub mod wire;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "alloc"))]
 mod pcs_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "alloc"))]
 #[allow(dead_code)]
 mod ring64;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "alloc"))]
 mod ring_tests {
     use dsig_field::fp::Fp;
     use dsig_field::rng::SplitMix64;

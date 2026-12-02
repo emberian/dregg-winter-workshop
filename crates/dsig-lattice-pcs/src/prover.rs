@@ -1,5 +1,8 @@
 //! 2-tier `Ring71` + Outer-Committed `LaBRADOR` + Exact-`l_2` Tail PCS prover (`prover.rs`).
 
+use alloc::vec;
+use alloc::vec::Vec;
+
 use dsig_field::ext5::{EXT_BYTES, Ext5};
 use dsig_field::fp::Fp;
 use dsig_field::par;

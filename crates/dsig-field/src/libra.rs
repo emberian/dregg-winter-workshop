@@ -15,6 +15,10 @@
 //! [`RoundMask`] is the `ell = 2` case with `E` cells; [`LimbMaskBank`] packs many rounds of
 //! `ell <= LIMB_SLOT_VARS` masks as five base-field limb columns.
 
+#[cfg(feature = "alloc")]
+use alloc::vec;
+#[cfg(feature = "alloc")]
+use alloc::vec::Vec;
 use crate::ext5::{Ext5, dot_base, limb_kronecker_point};
 use crate::field::Field;
 use crate::fp::Fp;

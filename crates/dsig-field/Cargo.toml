@@ -6,13 +6,20 @@ license.workspace = true
 publish.workspace = true
 
 [features]
+default = ["std"]
+# OS threads, environment access, `/dev/urandom`, the rayon pool, and the counting allocator.
+std = ["alloc", "dep:rayon"]
+# Heap-allocated helpers (`Vec` tables, Merkle trees, dCBOR, multilinear/sumcheck engines).
+# Without it the crate is zero-allocator: `Fp`, `Ext5`, TurboSHAKE256, `XofRng`, the
+# fixed-buffer `Transcript`, and the bitstream reader all run on the stack alone.
+alloc = []
 # Count field multiplications and permutations (`opcount` module), for cost models.
 opcount = []
 # Count live heap bytes per prover phase (`memstat` module) with a counting global allocator.
-memstat = []
+memstat = ["std"]
 
 [dependencies]
-rayon = "1.11"
+rayon = { version = "1.11", optional = true }
 
 [lints]
 workspace = true
