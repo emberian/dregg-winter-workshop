@@ -1,5 +1,58 @@
 # Solana PQ treasury custody
 
+The Agave SBF treasury pays native SOL from a reusable program-derived address (PDA). Each payment requires a JortsPoseidon2 approval under the enrolled quorum key and a Compact1122 signature under the one-use key named in that approval. LiteSVM executed two payments from the same vault using different 2-of-3 signer subsets. [Program source](../crates/qsag-solana-sbf/src/treasury.rs) · [Compiled SBF program](../crates/qsag-solana-sbf/artifacts/qsag_solana_sbf.so) · [Integration tests](../crates/qsag-solana-sbf/tests/svm_pq_treasury.rs)
+
+## Two payments on Agave SBF
+
+The fixture funds the treasury with 100,000,000 spendable lamports above its rent reserve. Measurements include opening the stage, uploading both signatures, advancing both verifiers, settling the payment and refunding the stage. The one-time treasury initialization costs another 51,291 CU and 5,000 lamports. Funding and program loading are separate.
+
+| Authenticated leaf | Payment | Vault left to spend | Transactions | Total CU | Peak CU/tx | Fees paid |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 12,000,000 lamports | 88,000,000 | 198 | 128,309,637 | 1,297,130 | 990,000 lamports |
+| 1 | 23,000,000 lamports | 65,000,000 | 197 | 128,133,230 | 1,356,194 | 985,000 lamports |
+
+| Phase | Leaf 0 transactions | Leaf 0 CU/tx | Leaf 1 transactions | Leaf 1 CU/tx |
+| --- | ---: | ---: | ---: | ---: |
+| Open stage and append six chunks | 7 | 287–4,692 | 7 | 287–4,692 |
+| Initialize Jorts cursor | 1 | 1,022,851 | 1 | 1,022,865 |
+| Verify Jorts chains and Merkle path | 33 | 727,605–1,297,130 | 33 | 784,860–1,356,194 |
+| Initialize Compact1122 cursor | 1 | 373,626 | 1 | 371,770 |
+| Verify Compact1122 chains and root | 155 | 187,395–1,154,229 | 154 | 454,188–1,006,522 |
+| Burn leaf, pay recipient and close stage | 1 | 28,768 | 1 | 28,913 |
+
+The test requests 1,400,000 CU per transaction, uses a single fee-payer signature, and pays zero priority fee. Each transaction costs 5,000 lamports in LiteSVM metadata. The 360-byte vault retains 2,479,040 lamports in rent reserve. The 6,289-byte stage returns all 32,598,360 lamports on each close. Rent and priority fees depend on the runtime and transaction settings. [Solana transaction fees](https://solana.com/docs/core/fees)
+
+The stripped program is **137,696 bytes**, SHA-256 `5d34ff66fbd8e2bb03ff6499d4ba1e3b12cdbda5333dc615f5618b849961e14f`. It uses Pinocchio's allocation-denying global allocator. The largest compiler-reported SBF stack frame is **1,344 bytes**. The release build emitted zero stack-frame diagnostics. Enabling LLVM stack-size metadata produced a byte-identical stripped ELF.
+
+```sh
+cd crates/qsag-solana-sbf
+cargo-build-sbf -- --locked --ignore-rust-version
+cmp target/deploy/qsag_solana_sbf.so artifacts/qsag_solana_sbf.so
+cargo test --locked --test svm_pq_treasury -- --nocapture
+```
+
+The recorded build used `cargo-build-sbf 4.0.0`, platform-tools v1.53 and the default v0 architecture. The SBF compiler is Rust 1.89. The Cargo override applies to the shared crates' host Rust 1.99.1 version declaration. The host tests use LiteSVM 0.18.3 with Agave 4.3.2. To run against the published ELF directly, set `QSAG_TREASURY_SO=artifacts/qsag_solana_sbf.so` in the crate directory. To inspect frame sizes, build with `CARGO_TARGET_SBPF_SOLANA_SOLANA_RUSTFLAGS=-Zemit-stack-sizes` and run the platform-tools `llvm-readelf --stack-sizes` on the unstripped `target/sbpf-solana-solana/release/qsag_solana_sbf.so`.
+
+## Instruction and account contract
+
+All integers below use little-endian encoding. Both PDAs use the canonical bump. The creator signs enrollment of a fixed 65-byte committee public key. Fund the resulting vault with a System Program transfer. Each initialized vault can settle up to 64 tree leaves, subject to the number provisioned by the quorum. The signer-side journal remains necessary to protect unreleased and abandoned signing attempts.
+
+| Instruction | Data after one-byte opcode | Accounts in order |
+| --- | --- | --- |
+| 0 · `InitPqTreasury` | 32-byte chain genesis identifier, canonical Jorts public key | Creator (signer, writable), vault (writable), System Program |
+| 1 · `OpenPqStage` | 32-byte recipient address | Writer (signer, writable), vault, stage (writable), System Program |
+| 2 · `StagePqPayloadChunk` | Current offset (u16), 1–960 bytes | Writer (signer), stage (writable) |
+| 3 · `VerifyAndAuthorizeSpend` | Work budget (u8, 1–32) | Vault, stage (writable), recipient, rent refund address |
+| 4 · `ClosePqStage` | Empty | Original writer (signer, writable), stage (writable) |
+
+The vault seeds are `["pq-treasury", creator, genesis]`. Anyone can relay a signed spend using a stage derived from `["pq-stage", vault, writer]`. Its refund address is the writer who opened it. The stage accepts only contiguous appends by that writer. The final byte of the 5,522-byte payload automatically freezes the buffer. With the writer as fee payer and a compute-budget instruction, five 960-byte chunks produce five 1,207-byte signed transactions. The final 722-byte chunk produces a 969-byte transaction. A different account or signature set changes the packet overhead.
+
+The spend digest uses the same tagged SHA-256 transcript as the host example below. It commits to the migration domain (genesis, program ID and vault), vault, committee public key, recipient, amount, authenticated Jorts leaf and Compact1122 public key. The stage stores the 272-byte Jorts cursor and then the 628-byte Compact1122 cursor in the same program-owned space. Each verification call advances the stored phase. Budget 32 allows up to two Jorts chain pairs or 32 Compact1122 work units. Step costs vary with the signature. A relayer can retry a compute-limited step with a smaller budget.
+
+Settlement requires the vault, recipient and refund address to be writable as well. It reloads `BeltLatchFixedState`, binds the verified leaf and digest, preserves the vault rent reserve, pays the bound recipient, and closes the stage in one instruction. The monotonic cursor permanently consumes all indices through the settled leaf. If two relayers finish verification for one leaf, only one can settle. The writer can close an incomplete, rejected or superseded stage for a full rent refund. [Wire layout and opcode constants](../crates/qsag-solana-sbf/src/wire.rs)
+
+## Host migration example
+
 The example migrates a fresh Ed25519 wallet to a PQ committee, then pays two recipients from the same vault. It runs once with a 2-of-3 committee and once with a 3-of-4 committee. Each starts with 100 lamports, pays 12 and 23, and finishes with 65. The vault address and committee public key stay fixed across both spends.
 
 ```sh
@@ -16,9 +69,9 @@ Run on a host with OpenSSL 3 or later on `PATH`. OpenSSL generates a real Ed2551
 3. The coordinator binds the digest and leaf in a file-backed `BeltLatch` before signing. `HemDynamicShamirQuorum` also certifies and burns that leaf across the shares. Each transfer uses exactly the threshold number of signing shares. The separate latch acknowledgment quorum uses all three or all four custodians in these examples. The Compact1122 signer has its own file-backed one-use journal.
 4. After both checks succeed, the ledger debits the vault, credits the bound recipient and advances its minimum acceptable leaf. Replaying the same authorization fails without debiting again. A higher authenticated index can skip a leaf burned by the signers. Each fixture provisions two leaves. A real deployment must plan for the finite key capacity.
 
-The example stages fresh shares in one process and discards the keys after each run. Long-lived signers need persistent shares, serialized vault access and rollback protection. The existing `qsag quorum` vault commands implement a reserve–persist–sign sequence for Hem Jorts custody. The local migration registry and balance ledger illustrate application behavior. Executing transfers on a cluster also requires a deployed program, initialized accounts, runtime verification and an on-chain replay record.
+The example stages fresh shares in one process and discards the keys after each run. Long-lived signers need persistent shares, serialized vault access and rollback protection. The existing `qsag quorum` vault commands implement a reserve–persist–sign sequence for Hem Jorts custody. The local migration registry and balance ledger illustrate application behavior. The SBF program above takes its initial committee key from the signed enrollment instruction. Verification of the legacy ownership proof takes place in this host example.
 
-## What fits in a transaction
+### Host example packet layout
 
 A Compact1122 vote plus a 96-byte consensus header occupies 1,218 bytes. Solana applies its 1,232-byte limit to the entire signed transaction. The payer signature vector, message header, payer key with its count, and recent blockhash alone consume 133 bytes. Even a minimal legacy instruction with just the payer and program keys would require 1,292 bytes to inline a bare Compact1122 signature. The example uses a payer, vault, recipient, staging account and program. [Solana transaction structure](https://solana.com/docs/core/transactions/transaction-structure)
 
@@ -32,7 +85,7 @@ A Compact1122 vote plus a 96-byte consensus header occupies 1,218 bytes. Solana 
 
 The writer uses a three-byte instruction header (append/final flag and 16-bit offset). Five signed transactions carry 959 payload bytes each and occupy **1,231 bytes each**. The final signed transaction carries 727 payload bytes and occupies **999 bytes**. The receiver bounds the assembled size, checks the offset and accepts the final flag only at exactly 5,522 bytes. The example verifies the assembled authorization before moving funds. In the two-committee run, the Solana SDK via `solders` independently decoded, sanitized, reserialized and verified the fee-payer signature for all 24 staged packets. The migration proof is verified separately at enrollment and is hundreds of kilobytes.
 
-## Verification cost
+### Host verifier measurements
 
 The `solana_pq_treasury` verifier path runs in **`0` bytes of heap** via `verify_hem_jorts_signature_wire`, `verify_compact1122_wire` (and single-lane `verify_compact1122_wire_sbf`), and `BeltLatchFixedState` (`49..=253` bytes in `QSAGBLT1` wire format). In `FrontierDpTable::build(Compact1122)`, `2,714,880` of the `2,730,000` heap bytes (`99.45%`) stored dense polynomial coefficients `dec_counts[k][u] = [x^u](1 + x + ... + x^{95})^k` and `15,120` bytes stored `sub_counts[t][ell]`. `qsag-fts::streaming` replaces `dec_counts` with exact 17-term Euler inclusion-exclusion in 4-limb `U256` updated by a 32-bit half-limb downward recurrence, moves the `t < 8` `Compact1122` subtree counts (`< 2^48`) into `2,240` bytes of `.rodata`, and pre-absorbs the 136-byte rate-aligned `TAG_CHAIN` and `TAG_MERGE` prefixes to cut `Compact1122` `Keccak-f[1600]` calls from `14,070` to **`4,722`** (`2.98x`). `crates/qsag-fts/tests/zero_heap_streaming.rs` enforces `(0 allocations, 0 B peak heap)` under a counting `#[global_allocator]`.
 
@@ -45,14 +98,9 @@ Both verifiers build with `cargo check --workspace --no-default-features`. Size-
 | `verify_compact1122_wire_sbf` standalone | **9,782** | **2,864** |
 | `verify_hem_jorts_signature_wire` + `verify_compact1122_wire_sbf` + `BeltLatchFixedState` | **29,846** | **4,024** |
 
-Eliminating the `2,730,000`-byte table removes Solana's `262,144`-byte SBF heap obstacle (`0 B` heap, `< 1.8 KiB` stack per frame inside the `4,096`-byte SBF frame limit). On unmodified Agave SBF (`sbf-solana-solana` with `pinocchio::no_allocator!()` executed in `LiteSVM`), pure BPF lacks hardware 64×64→128 multiplication, a Poseidon2 syscall, and customizable-padding `Keccak-f[1600]` (`sol_keccak256` hardcodes `0x01` SHA-3 padding rather than `0x04` `cSHAKE256`). One width-12 `poseidon2_perm12` costs **`57,501 CU`**, so neither signature fits inside a single `1,400,000 CU` transaction without runtime syscalls. Instead, resumable cursors (`HemJortsVerifyCursor`, `272` bytes; `Compact1122VerifyCursor`, `628` bytes) partition verification across bounded transactions inside a program-owned staging account (such as a PDA; cursors carry an unkeyed SHA-256 `session_bind` over `(pk, msg, sig)` checked on every step and must never be deserialized from untrusted instruction bytes):
+### Isolated SBF cursor measurements
 
-| On-chain SBF stage (`LiteSVM`, `0 B` heap) | State (B) | `init` (CU) | Steps | Per-step CU (`min–max`) | Total CU |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `HemJortsVerifyCursor` + `BeltLatchFixedState` (`2` chain pairs/step) | 272 + 253 | 958,859 | 33 | 784,986–1,311,490 | **34,699,831** |
-| `Compact1122VerifyCursor` (budget `32` units/step) | 628 | 385,024 | 154 | 494,233–1,138,436 | **93,555,411** |
-
-Every `init` and `step` instruction executes under Solana's `1,400,000 CU` per-transaction limit, and `BeltLatchFixedState` deterministically rejects replayed leaves on-chain (`BeltLatchError::EpochConsumed`). Collapsing verification into a single transaction requires runtime syscalls for width-12 Goldilocks Poseidon2 and `Keccak-f[1600]` / `cSHAKE256`. [Solana compute budget](https://solana.com/docs/core/fees/compute-budget)
+An earlier LiteSVM benchmark measured one width-12 Goldilocks Poseidon2 permutation at 57,501 CU. Its Jorts cursor with BeltLatch used 958,859 CU to initialize and 784,986–1,311,490 CU per step across 33 steps (34,699,831 CU total). Its Compact1122 cursor used 385,024 CU to initialize and 494,233–1,138,436 CU per step across 154 steps (93,555,411 CU total). The end-to-end table above includes the treasury instructions and both signed payments.
 
 ## Public Vulkan kernels
 

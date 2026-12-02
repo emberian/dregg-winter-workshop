@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-exclude = ["aeneas/qsag-verified", "aeneas/qsag-whir-verified"]
+exclude = ["aeneas/qsag-verified", "aeneas/qsag-whir-verified", "crates/qsag-solana-sbf"]
 members = [
     "crates/qsag-core",
     "crates/qsag-asm",

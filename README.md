@@ -15,7 +15,7 @@
 
 1. **Quantum-safe signatures are huge, and naïve threshold hash-based signing is slow.** **Cut-the-Hash** evaluates only the four secret hash-oracle families inside MPC (depth 16 hashes for FIPS 205 SLH-DSA, 4 for Jorts/Baggy/Corduroy), opens the boundary digests, and constructs the public Merkle layers in the clear—delivering **0.87 ms** 3-of-4 BFT Shamir Jorts threshold signing (`4,172 B`) and **1.0 ms** 2-of-3 prepared signing in memory.
 2. **Consensus committees (Ethereum Beam, rollups, validator sets) need millisecond post-quantum aggregate verification.** **HemQuintic128** (`QSAGHQM2` / `QSAGHEM\x04`) and high-arity **QSAGIVC2** prove committee verification with sumcheck + Johnson-radius WHIR over $\mathbb{F}_{p^5}$ ($p = 2^{64} - 2^{32} + 1$), verifying 128-signer Beam hierarchies in **4.02 ms** (`< 8.0 ms` target) and packing up to **131,072** `(shard, signer)` leaves into one commitment.
-3. **Existing Solana, Bitcoin, Ethereum, and Zcash treasuries need a safe migration bridge to PQ custody.** `qsag-migrate` proves classical key ownership inside `QSAGZKH2` / collaborative `QSAGZKS2` zero-knowledge proofs across 19 statement kinds, and `solana_pq_treasury` demonstrates Ed25519 → 2-of-3 / 3-of-4 PQ custody with **6-tx Solana packet staging** (`5 × 1,231 B + 1 × 999 B = 5,522 B` dual Jorts + Compact1122 authorization).
+3. **Existing Solana, Bitcoin, Ethereum, and Zcash treasuries need a safe migration bridge to PQ custody.** `qsag-migrate` proves classical key ownership inside `QSAGZKH2` / collaborative `QSAGZKS2` zero-knowledge proofs across 19 statement kinds, and the Solana host example demonstrates Ed25519 migration to 2-of-3 and 3-of-4 committees. The Agave SBF treasury verifies both approvals and pays native SOL from a reusable PDA. [Custody protocol and benchmarks](docs/SOLANA_PQ_CUSTODY.md)
 
 ---
 
@@ -41,7 +41,7 @@
 
 ### 3. Solana PQ Treasury Custody & 19-Chain Key Migration (`qsag-migrate`, `qsag-hd`, `qsag-policy`, `qsag-cred`)
 - **19 migration statement kinds**: Bitcoin/Taproot/Ethereum `secp256k1`, Solana `Ed25519`, `BLS12-381`, and Zcash NU7 Sapling, Orchard, ZIP-2005 Ironwood, and ZIP-2007 Transparent (`QSHEMOW2` / `QSAGZKH2` / `QSAGZKS2`).
-- **Solana PQ Treasury Custody (`docs/SOLANA_PQ_CUSTODY.md`)**: migrates an Ed25519 wallet to a 2-of-3 or 3-of-4 PQ committee and executes dual-authorized spends (`4,328 B` JortsPoseidon2 + `1,122 B` one-use Compact1122 = `5,522 B`) staged across **6 Solana transactions** (`5 × 1,231 B + 1 × 999 B`) within Solana's `1,232 B` packet limit—all 24 staged packets independently decoded and fee-payer-verified via `solders`.
+- **Solana PQ treasury**. A 137,696-byte SBF program verifies a 4,328-byte JortsPoseidon2 quorum signature and a 1,122-byte Compact1122 signature over the same payment. Six appends freeze the 5,522-byte authorization. Resumable verification uses zero heap and a maximum 1,344-byte stack frame. Settlement burns the leaf, pays the recipient and refunds staging rent atomically. [Compiled program](crates/qsag-solana-sbf/artifacts/qsag_solana_sbf.so)
 - **Wallets, capabilities & blind credentials**: `PiHdCommitInventory` HD wallets, stateful velocity/allowlist `qsag-policy`, `SpongeMacaroon` / `PqBiscuit` / unlinkable `QSAGCAU1`, Shamir-SPDZ Poseidon2 TOPRF, threshold ML-DSA-44/65/87, and BlindVC.
 
 ---
@@ -57,7 +57,7 @@
 | **3-of-4 BFT Shamir Jorts signing** | `i9-12900` (2.44 ms Zen 5) | **`0.87 ms`** | `4,172 B` |
 | **2-of-3 Prepared Jorts signing** | Zen 5 / simulated WAN | **`1.0 ms`** mem / `81 ms` WAN | `4,328 B` |
 | **Compact1122 batch verify (`1,200` votes)** | 8 threads (1.23 s 1-core) | **`158–187 ms`** | `1,122 B` / vote |
-| **Solana Treasury dual-auth off-chain verify** | AMD EPYC Milan release | `12.9–20.5 ms` Compact1122 · `1.76–2.97 ms` Jorts | `5,522 B` (6 txs: `5×1,231 B + 999 B`) |
+| **Solana SBF treasury, two consecutive payments** | LiteSVM / Agave, same 2-of-3 vault | 198 / 197 transactions · peak **1,297,130 / 1,356,194 CU/tx** | 990,000 / 985,000 lamports in fees |
 | **RX 6750 XT VRAM `coset_lde -> canopy` fusion** | Mesa RADV Wave32 (`0` spills) | **`1.06×–1.29×`** fused (`1` submit, `0` PCIe RT) | `2.39×` 1-signer `Poseidon2Gl24` prove |
 | **RX 6750 XT Poseidon2-12 Merkle (`2^20` leaves)** | Mesa RADV vs `i9-12900` CPU | **`39.29 ms`** vs `2,940.28 ms` (**`74.8×`**) | `10/10` planted faults caught |
 
@@ -92,7 +92,7 @@ QSAG_VK_DEVICE=0 cargo test -p qsag-agg --features vulkan --lib vulkan_wire_pari
 
 `qsag` is a research prototype with no external audit. Read [`ASSURANCE.md`](ASSURANCE.md) and [`crates/qsag-agg/SECURITY.md`](crates/qsag-agg/SECURITY.md) for per-claim boundaries:
 
-1. **Solana Compact1122 SBF heap ceiling (off-chain verification today):** `Compact1122` compiles `no_std` (`12,333 B` `.text`, `212 B` `.rodata`), and 6-tx staging cleanly solves Solana's `1,232 B` transaction-size cap. However, its two `U384` verifier table vectors require **`2,730,000 B` (`2.73 MB`)**, which exceeds Solana's **`262,144 B` (`256 KiB`) SBF heap limit**. Verification runs off-chain today; on-chain SBF execution requires a compact/account-backed table design and measured SBF CU budget.
+1. **Solana verification cost.** Two LiteSVM payments consumed 128,309,637 and 128,133,230 CU across multiple transactions. Each returned the full 32,598,360-lamport staging deposit. The fixed quorum root supports up to 64 leaves. The legacy migration proof runs in the host example. [Per-phase costs and reproduction commands](docs/SOLANA_PQ_CUSTODY.md)
 2. **Rust AIR vs. Lean model:** The Hem row AIR (`hem_quintic/rows.rs`) and committee leaf relation (`recursive_ivc/leaf.rs`) are currently written in Rust and modeled in Lean rather than emitted from Lean descriptors.
 3. **Cryptographic & extractor assumptions:** `zk-Hem v2` succinct QROM reductions remain conditional on Merkle root consistency, Merkle collision bounds, extractor bridging, and ideal-hash assumptions. `QSAGIVC2` has checked QROM error accounting (`< 2^-128`) without a mechanized Lean extractor yet.
 4. **Hardware GPU coverage:** Bit-exact Vulkan parity is verified on **AMD Radeon RX 6750 XT (RADV)**, **Apple M2 Max (MoltenVK, subgroup 32)**, and Linux **`llvmpipe` (subgroup 8)**. Physical Wave64, NVIDIA, and Intel GPUs still need parity test runs.

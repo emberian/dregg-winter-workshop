@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>qsag — Post-Quantum Threshold Custody, &lt; 4.1 ms Beam Aggregation &amp; Solana PQ Migration</title>
-<meta name="description" content="Post-quantum Cut-the-Hash threshold signing (0.87 ms 3-of-4 Jorts), HemQuintic128 / QSAGIVC2 aggregation (4.02 ms Ethereum Beam verify), 19-chain PQ migration, Solana 6-tx staged custody, MoltenVK & RADV Vulkan provers, and 6/6 paranoid Lean kernel checks.">
+<meta name="description" content="Post-quantum Cut-the-Hash threshold signing (0.87 ms 3-of-4 Jorts), HemQuintic128 / QSAGIVC2 aggregation (4.02 ms Ethereum Beam verify), 19-chain PQ migration, reusable Solana SBF treasury custody, MoltenVK & RADV Vulkan provers, and 6/6 paranoid Lean kernel checks.">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -52,7 +52,7 @@
     </div>
 
     <div class="cta-row">
-      <a class="btn primary" href="#solana">Inspect Solana 6-Tx PQ Staging</a>
+      <a class="btn primary" href="#solana">Explore Solana treasury payments</a>
       <a class="btn" href="https://github.com/emberian/qsag">GitHub Repository</a>
       <a class="btn" href="https://github.com/emberian/qsag/blob/main/ASSURANCE.md">Assurance Matrix</a>
     </div>
@@ -86,10 +86,10 @@
     <div class="section-head">
       <div>
         <div class="eyebrow">Interactive Solana Packet Anatomy</div>
-        <h2>Solana PQ Treasury Custody: Why 6-Tx Staging Exists</h2>
+        <h2>Six uploads stage one treasury payment</h2>
       </div>
       <p class="section-note">
-        Step through the exact <code>5,522 B</code> dual-authorization bundle (<code>4,328 B</code> JortsPoseidon2 + <code>1,122 B</code> Compact1122) staged across Solana's <code>1,232 B</code> transaction ceiling—verified byte-for-byte via <code>solders</code>.
+        The vault accepts a payment after verifying both signatures in Agave SBF. Select an upload to inspect how the <code>5,522 B</code> authorization fits into signed Solana transactions.
       </p>
     </div>
 
@@ -102,16 +102,19 @@
           </div>
         </div>
         <div class="compare-card ok">
-          <div class="c-head"><span>qsag Staged 6-Tx Layout (Full 5,522 B Dual-Auth Bundle)</span><strong>5 × 1,231 B + 1 × 999 B</strong></div>
+          <div class="c-head"><span>qsag Staged 6-Tx Layout (Full 5,522 B Dual-Auth Bundle)</span><strong>5 × 1,207 B + 1 × 969 B</strong></div>
           <div class="tx-grid" id="tx-grid" role="group" aria-label="Solana staged transactions"></div>
         </div>
       </div>
 
       <div class="tx-detail" id="tx-detail"></div>
 
-      <div class="callout warn">
-        <strong>Honest SBF Heap Boundary (Off-Chain Verification Today):</strong>
-        <code>Compact1122</code> builds cleanly with <code>--no-default-features</code> (<code>12,333 B</code> ELF <code>.text</code>, <code>212 B</code> <code>.rodata</code>), and 6-tx staging solves Solana's <code>1,232 B</code> transport cap. However, its two precomputed <code>U384</code> verifier tables occupy <strong><code>2,730,000 B</code> (<code>2.73 MB</code>)</strong>—exceeding Solana's <strong><code>262,144 B</code> (<code>256 KiB</code>)</strong> SBF heap frame. Today verification runs off-chain (<code>12.9–20.5 ms</code> Compact1122, <code>1.76–2.97 ms</code> Jorts on EPYC Milan); on-chain SBF verification requires a new table-storage architecture and measured CU budget.
+      <div class="callout">
+        <strong>Two payments from one SBF treasury.</strong>
+        LiteSVM executed the <strong>137,696-byte</strong> program with zero heap and a largest stack frame of 1,344 bytes.
+        The payments took 198 and 197 transactions, peaked at 1,297,130 and 1,356,194 CU per transaction, and cost 990,000 and 985,000 lamports in fees.
+        Each returned the full 32,598,360-lamport staging deposit.
+        <a href="https://github.com/emberian/qsag/blob/main/docs/SOLANA_PQ_CUSTODY.md">Per-phase measurements and build instructions</a>
       </div>
     </div>
   </section>
@@ -235,7 +238,7 @@
         <ul class="plain-list">
           <li><strong>No external audit yet:</strong> Applications supply their own on-chain settlement and consensus rules.</li>
           <li><strong>Rust-authored AIRs:</strong> <code>hem_quintic/rows.rs</code> and <code>recursive_ivc/leaf.rs</code> are written in Rust and modeled in Lean (not yet emitted from Lean descriptors); <code>QSAGIVC2</code> has QROM error checks without a Lean extractor.</li>
-          <li><strong>Solana on-chain verification:</strong> 6-tx staging fits Solana MTU, while <code>2.73 MB</code> Compact1122 verifier tables exceed SBF's <code>256 KiB</code> heap.</li>
+          <li><strong>Solana treasury capacity.</strong> The fixed quorum root supports up to 64 leaves. Each settled leaf permanently advances the replay cursor.</li>
           <li><strong>Portable Vulkan scope:</strong> <code>try_new_portability()</code> is for public aggregation only; physical NVIDIA/Intel/Wave64 runs remain open.</li>
         </ul>
       </article>
