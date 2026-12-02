@@ -355,13 +355,27 @@ pub fn full_client(args: &[String]) -> Result<(), String> {
             (Some((f[0], f.get(1).and_then(|w| w.parse().ok()).ok_or("--deviate CLASS:WHO[:WEAKEN]")?, layer)), f.get(2).map(|w| w.to_string()))
         }
     };
-    println!("full model: {nlayers} layers, prompt {tp} tokens, {n_new} new, {threads} threads");
+    let ref_threads: usize = super::arg(args, "--ref-threads")
+        .map(|s| s.parse().unwrap())
+        .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(threads));
+    println!("full model: {nlayers} layers, prompt {tp} tokens, {n_new} new, custodian_threads={threads}, ref_threads={ref_threads}");
     // The cleartext greedy tokens of the same layers (f64/f32 reference, model_full.rs), with each step's top-2 margin.
     let reference = if args.iter().any(|a| a == "--ref") {
+        dark_pouw::par::set_num_threads(ref_threads);
         let t0 = Instant::now();
         let m = super::model_full::FullModel::<PackedTernary>::load_as(&dir, nlayers)?;
         let g = super::model_full::greedy_with(&m, prompt, n_new)?;
-        println!("reference: tokens {:?}, margins {:?} ({:.0} ms)", g.ids, g.margins, t0.elapsed().as_secs_f64() * 1e3);
+        let dec_mean_ms = if g.decode_s.is_empty() { 0.0 } else { g.decode_s.iter().sum::<f64>() * 1e3 / g.decode_s.len() as f64 };
+        println!(
+            "reference: tokens {:?}, margins {:?}, prefill {:.1} ms ({:.3} s/tok), decode mean {:.1} ms ({:.3} s/tok) (total {:.0} ms)",
+            g.ids,
+            g.margins,
+            g.prefill_s * 1e3,
+            g.prefill_s / tp as f64,
+            dec_mean_ms,
+            dec_mean_ms / 1e3,
+            t0.elapsed().as_secs_f64() * 1e3
+        );
         Some(g)
     } else {
         None
@@ -383,8 +397,13 @@ pub fn full_client(args: &[String]) -> Result<(), String> {
     println!("calibration: {}", calib.as_ref().map(|f| f.display().to_string()).unwrap_or("none (layer 0 sites)".into()));
     let run = generate(&dir, threads, nlayers, calib.as_deref(), prompt, n_new, tamper, weaken.as_deref())?;
     println!("tokens {:?}; MACs {:?}; step ms {:?}", run.tokens, run.mac_ok, run.step_ms);
+    let mut debug_logits_max_err: Option<f64> = None;
+    let mut debug_logits_cos: Option<f64> = None;
+    let mut debug_logits_argmax: Option<(usize, usize)> = None;
+    let mut debug_layer_errs: Vec<String> = Vec::new();
     if !run.debug.is_empty() {
         // Diagnostics: the prefill step's openings against the cleartext forward of the same layers.
+        dark_pouw::par::set_num_threads(ref_threads);
         let m = super::model_full::FullModel::<PackedTernary>::load_as(&dir, nlayers)?;
         let x0 = m.embed(prompt)?;
         let mut cache = super::model_full::Cache::new(&m);
@@ -402,26 +421,70 @@ pub fn full_client(args: &[String]) -> Result<(), String> {
             };
             if let Some(rf) = rf {
                 let me = val.iter().zip(&rf).fold(0f64, |a, (&x, &y)| a.max((x as f64 - y as f64).abs()));
+                let cos = cosine(val, &rf);
                 let am = |v: &[f32]| v.iter().enumerate().fold((0usize, f32::MIN), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0;
-                println!("  debug {tag:>7}: cos {:.6} max|err| {me:.3e} max|ref| {:.3e} argmax mpc {} ref {}", cosine(val, &rf), rf.iter().fold(0f32, |a, &x| a.max(x.abs())), am(val), am(&rf));
+                let (am_mpc, am_ref) = (am(val), am(&rf));
+                let max_ref = rf.iter().fold(0f32, |a, &x| a.max(x.abs()));
+                println!("  debug {tag:>7}: cos {cos:.6} max|err| {me:.3e} max|ref| {max_ref:.3e} argmax mpc {am_mpc} ref {am_ref}");
+                if tag == "logits" {
+                    debug_logits_max_err = Some(me);
+                    debug_logits_cos = Some(cos);
+                    debug_logits_argmax = Some((am_mpc, am_ref));
+                } else {
+                    debug_layer_errs.push(format!("{{\"tag\":{tag:?},\"cos\":{cos:.7},\"max_abs_err\":{me:.6e},\"max_abs_ref\":{max_ref:.6e}}}"));
+                }
             }
         }
     }
     let agree = reference.as_ref().map(|g| g.ids.iter().zip(&run.tokens).take_while(|(a, b)| a == b).count());
-    if let (Some(g), Some(a)) = (&reference, agree) {
-        println!("token agreement with the cleartext reference: {a} of {} (reference {:?})", run.tokens.len(), g.ids);
+    let mismatches = reference.as_ref().map(|g| g.ids.iter().zip(&run.tokens).filter(|(a, b)| a != b).count());
+    if let (Some(g), Some(a), Some(mm)) = (&reference, agree, mismatches) {
+        println!("token agreement with the cleartext reference: {a} of {} (mismatches {mm}, reference {:?})", run.tokens.len(), g.ids);
     }
+    let mpc_prefill_ms = run.step_ms.first().copied().unwrap_or(0.0);
+    let mpc_prefill_s_per_tok = mpc_prefill_ms / 1e3 / tp as f64;
+    let mpc_decode_ms: Vec<f64> = run.step_ms.iter().skip(1).copied().collect();
+    let mpc_decode_s_per_tok = if mpc_decode_ms.is_empty() {
+        None
+    } else {
+        Some(mpc_decode_ms.iter().sum::<f64>() / 1e3 / mpc_decode_ms.len() as f64)
+    };
+    let ref_prefill_ms = reference.as_ref().map(|g| g.prefill_s * 1e3);
+    let ref_prefill_s_per_tok = reference.as_ref().map(|g| g.prefill_s / tp as f64);
+    let ref_decode_ms: Option<Vec<f64>> = reference.as_ref().map(|g| g.decode_s.iter().map(|&s| s * 1e3).collect());
+    let ref_decode_s_per_tok = reference.as_ref().and_then(|g| {
+        if g.decode_s.is_empty() { None } else { Some(g.decode_s.iter().sum::<f64>() / g.decode_s.len() as f64) }
+    });
+    let prefill_ratio = ref_prefill_s_per_tok.filter(|&r| r > 0.0).map(|r| mpc_prefill_s_per_tok / r);
+    let decode_ratio = match (mpc_decode_s_per_tok, ref_decode_s_per_tok) {
+        (Some(m), Some(r)) if r > 0.0 => Some(m / r),
+        _ => None,
+    };
+    let opt_f = |v: Option<f64>| v.map(|x| format!("{x:.6}")).unwrap_or_else(|| "null".into());
     let json = format!(
-        "{{\n\"benchmark\":\"bonsai27b_full_model_3proc\",\n\"layers\":{nlayers},\n\"prompt_ids\":{:?},\n\"tokens\":{:?},\n\"reference_tokens\":{},\n\"reference_margins\":{},\n\"agreeing_prefix\":{},\n\"client_mac_ok\":{:?},\n\"client_step_ms\":{:?},\n\"wall_ms\":{:.1},\n\"threads\":{threads},\n\"deviation\":{:?},\n\"custodians\":[{}]\n}}\n",
+        "{{\n\"benchmark\":\"bonsai27b_full_model_3proc\",\n\"layers\":{nlayers},\n\"prompt_tokens\":{tp},\n\"generated_tokens\":{n_new},\n\"prompt_ids\":{:?},\n\"tokens\":{:?},\n\"reference_tokens\":{},\n\"reference_margins\":{},\n\"agreeing_prefix\":{},\n\"token_mismatch_count\":{},\n\"prefill_max_logit_gap\":{},\n\"prefill_logit_cosine\":{},\n\"prefill_argmax_mpc\":{},\n\"prefill_argmax_ref\":{},\n\"client_mac_ok\":{:?},\n\"client_step_ms\":{:?},\n\"mpc_prefill_ms\":{mpc_prefill_ms:.1},\n\"mpc_prefill_s_per_tok\":{mpc_prefill_s_per_tok:.6},\n\"mpc_decode_ms\":{mpc_decode_ms:?},\n\"mpc_decode_s_per_tok_mean\":{},\n\"reference_prefill_ms\":{},\n\"reference_prefill_s_per_tok\":{},\n\"reference_decode_ms\":{},\n\"reference_decode_s_per_tok_mean\":{},\n\"prefill_slowdown_ratio\":{},\n\"decode_slowdown_ratio\":{},\n\"wall_ms\":{:.1},\n\"threads\":{threads},\n\"ref_threads\":{ref_threads},\n\"deviation\":{:?},\n\"debug_layers\":[{}],\n\"custodians\":[{}]\n}}\n",
         prompt,
         run.tokens,
         reference.as_ref().map(|g| format!("{:?}", g.ids)).unwrap_or("null".into()),
         reference.as_ref().map(|g| format!("{:?}", g.margins)).unwrap_or("null".into()),
         agree.map(|a| a.to_string()).unwrap_or("null".into()),
+        mismatches.map(|m| m.to_string()).unwrap_or("null".into()),
+        debug_logits_max_err.map(|e| format!("{e:.6e}")).unwrap_or("null".into()),
+        debug_logits_cos.map(|c| format!("{c:.7}")).unwrap_or("null".into()),
+        debug_logits_argmax.map(|(a, _)| a.to_string()).unwrap_or("null".into()),
+        debug_logits_argmax.map(|(_, b)| b.to_string()).unwrap_or("null".into()),
         run.mac_ok,
         run.step_ms,
+        opt_f(mpc_decode_s_per_tok),
+        opt_f(ref_prefill_ms),
+        opt_f(ref_prefill_s_per_tok),
+        ref_decode_ms.map(|v| format!("{v:?}")).unwrap_or("null".into()),
+        opt_f(ref_decode_s_per_tok),
+        opt_f(prefill_ratio),
+        opt_f(decode_ratio),
         run.wall_ms,
         dev.unwrap_or_default(),
+        debug_layer_errs.join(","),
         run.custodians.join(",")
     );
     if let Some(p) = super::arg(args, "--json") {
