@@ -1029,7 +1029,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let r = if net::fault_flags_disabled(&args) {
         Err("diagnostic flags require the fault-injection feature".into())
-    } else if args.iter().any(|a| a == "--threshold-q5" || a == "--threshold-client") {
+    } else if dark_pouw::threshold_service::handles(&args) {
         dark_pouw::threshold_service::run(&args)
     } else if args.iter().any(|a| a == "--custodian") {
         run_wire_session(|| custodian_main(&args))
@@ -1052,7 +1052,7 @@ fn main() {
     } else if args.iter().any(|a| a == "--bench") {
         bench_main(&args)
     } else {
-        Err("usage: dark_custodiand --custodian I --dir D [--threads N] | --selftest [--threads N] [--ops LIST] [--json PATH] | --bench gemma3-270m|gemma3-12b [--b 1,8,64] [--cached T] [--tree chain|tree:W] [--norm full|deferred] [--reps N] [--json PATH]".into())
+        Err("usage: dark_custodiand --threshold-identity PATH | --threshold-q5 --config PATH [--threads N] | --threshold-client --config PATH --job PATH --product PATH [--out PATH] | --custodian I --dir D [--threads N] | --selftest [--threads N] [--ops LIST] [--json PATH] | --bench gemma3-270m|gemma3-12b [--b 1,8,64] [--cached T] [--tree chain|tree:W] [--norm full|deferred] [--reps N] [--json PATH]".into())
     };
     if let Err(e) = r {
         eprintln!("dark_custodiand: {e}");

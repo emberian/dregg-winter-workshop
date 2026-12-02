@@ -356,6 +356,7 @@ name = "dark-pouw"
 version = "0.1.0"
 dependencies = [
  "aes-gcm-siv",
+ "curve25519-dalek",
  "dark-3pc-core",
  "dark-nonlin",
  "dark-pcg-custody",

@@ -8,6 +8,7 @@ description = "Dark Proofs of Useful Work: Prime-Ozaki-II Matrix-FHE x Low-Rank 
 
 [dependencies]
 ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }
+curve25519-dalek = { version = "4", default-features = false }
 hfhss-benches = { path = "../../benches" }
 dark-3pc-core = { path = "../dark-3pc-core" }
 dark-nonlin = { path = "../dark-nonlin" }

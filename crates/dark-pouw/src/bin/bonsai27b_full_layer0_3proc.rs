@@ -1616,7 +1616,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let res = if net::fault_flags_disabled(&args) {
         Err("diagnostic flags require the fault-injection feature".into())
-    } else if args.iter().any(|a| a == "--threshold-q5" || a == "--threshold-client") {
+    } else if dark_pouw::threshold_service::handles(&args) {
         dark_pouw::threshold_service::run(&args)
     } else if args.iter().any(|a| a == "--custodian") {
         run_wire_session(|| custodian_main(&args))

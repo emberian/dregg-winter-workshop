@@ -147,10 +147,45 @@ Build `dark-pouw` with `--features fault-injection` to run the daemon or Bonsai 
 
 ### Settled Q5 terminal service
 
-Use a fresh mode-0700 Unix socket directory for each invocation. The owner provisions a trusted JSON job at each custodian with fields `job`, `key_id` and `nonce` (32-byte arrays), `rows`, `k`, `n`, `delta_bits`, `m_bias`, and row-major integer arrays `a_pub`, `bc` and `weights`. Use the key identifier, pair keys, scale and ciphertext body from the co-held Q5 encryption batch. Supply its public LWE mask as centered residues with 2560 columns. The miner supplies a separate product file. The binary format starts with ASCII `Q5P1` followed by exactly `rows * n` row-major pairs, each a little-endian signed 64-bit centered value and a little-endian signed 32-bit quotient. The service also accepts the previous JSON arrays `y` and `z`. Provision each custodian with only its two independent high-entropy pair keys in a three-entry JSON array, indexed by peer id with the self slot zero. Protect these key files and each custodian’s persistent state from other roles and rollback.
+`crates/dark-pouw/src/threshold_service.rs` runs terminal decryption as three custodian daemons and one owner client. The processes can sit on separate hosts and talk over TCP, or on one host over Unix sockets in an owner-private directory. The same handshake and framing apply to both.
+
+**What each process holds.**
+
+| Process | Holds | Never holds |
+| --- | --- | --- |
+| Custodian `i` | Its Ed25519 identity, its two pair keys, the hints `U_{i,j} = S_{i,j} W` it derives from them, its per-session `Ext2` MAC key shares, its journal and row ledger | The third pair key, another custodian's hints or MAC key shares |
+| Owner client | The owner identity, the ciphertext `(A, B_c)`, the miner's product, the released plaintext | Any pair key, hint or MAC key share |
+| Miner | `B_c`, `W`, its product `(Y, Z)` | Any key material, any plaintext |
+
+The three custodians learn the released plaintext, as before: this is a terminal service. No single process, including the client, holds enough to decrypt alone.
+
+**Channels.** Every connection starts with an ephemeral X25519 exchange. Both ends sign the transcript with Ed25519 identities that the other end pins in its configuration, and the directional AES-256-GCM-SIV frame keys come from the shared secret and the transcript. The transcript names both roles. Between two custodians it also names the session, and the pair key enters the key derivation, so a link is bound to one session and to the pair that owns it. When a session starts, the pair links are rekeyed from the handshake key, the pair key and the session nonce. A frame read before authentication is capped at 256 bytes. A daemon serves at most 32 connections at once and gives a handshake ten seconds.
+
+This handshake is assembled in this repository from `curve25519-dalek`, `ed25519-dalek` and `aes-gcm-siv`. It is not the Noise framework, it has no external review, and it hides neither the roles nor the session identifier from a network observer.
+
+**Wire format.** The job header is 124 bytes: `Q5J1`, the job identifier, key identifier and nonce (32 bytes each), `rows`, `k`, `n` and `delta_bits` as `u32`, and `m_bias` as `u64`, little-endian. A custodian checks the header against its provisioned key and shape and against the cap `rows * (2560 + k + 2 n) <= 2^23` before it allocates anything for the body. That cap admits 197 rows per session at `5120 x 17408` and 108 rows at `5120 x 34816`. The body follows in frames of at most 1 MiB, each with the single length the header implies: `A` (`rows x 2560`) and `B_c` (`rows x k`) as little-endian signed 40-bit residues, then `rows * n` product entries of a signed 64-bit `Y` and a signed 32-bit `Z`. A frame of any other length ends the session. The service parses no JSON from the network. Job files are the header followed by `A` and `B_c`; product files are `Q5P1` followed by the entries; weight files are `Q5W1`, `k`, `n`, the `PTQ1_0` blocks and one scale byte per block.
+
+**Order of checks.** Each custodian settles the lift (`settle_q5_lift`) on the bytes it received and reads its remaining row budget. The three then connect for this session, exchange their verdicts and compare a digest of the settled statement. Only after all three agree does a custodian reserve the nonce, charge the rows and read its hints. A rejected product, a mismatched statement or an exhausted budget therefore leaves the nonce unused and the ledger unchanged at every custodian. Rounding runs in batches of at most `2^15` outputs on the one session, which keeps the largest protocol frame (816 bytes per output) under half of the 64 MiB frame cap, and every batch is MAC-checked before its plaintext is opened.
+
+**Durable state.** A custodian's state directory holds, per set of pair keys, one file per used nonce, an in-flight marker and the count of rows charged against the 65,536-row limit. All three survive a daemon restart. An abort or crash after reservation leaves the marker in place: that key then refuses every later session and needs replacement pair keys and hints. Protect each custodian's configuration, identity and state from the other roles and from rollback. A restored older state directory would accept a used nonce again.
+
+**Running it.** Create each identity on its own host, exchange the printed verifying keys, and give each custodian a mode-0600 configuration:
 
 ```sh
-bonsai27b_full_layer0_3proc --threshold-client --dir "$socket_dir" --job "$job"
+dark_custodiand --threshold-identity identity.json        # prints the verifying key
+dark_custodiand --threshold-q5 --config custodian.json    # prints READY once it listens
+bonsai27b_full_layer0_3proc --threshold-client --config client.json \
+  --job job.q5j --product product.q5p --out plaintext.bin
+```
+
+A custodian configuration has `custodian` (0, 1 or 2), `listen` and `peers` (`tcp://host:port` or `unix:/path`), `identity` (path), `custodian_keys` and `owner_key` (verifying keys), `pair_keys` (by peer, own entry zero), `key_id`, `weights` (path) and `state_dir`. A client configuration has `custodians`, `identity` and `custodian_keys`. Both binaries provide all three entry points.
+
+**What is tested.** `crates/dark-pouw/tests/threshold_service_tcp.rs` and `validation/threshold_service.py` start three daemon processes on loopback TCP with a `5120 x 384` `PTQ1_0` weight and six-row jobs. They check the exact integer result against the cleartext `X W` (also for a `256 x 8448` weight whose output spans two rounding batches), rejection of a changed `Y` or `Z` entry and of two conflicting statements with nothing spent, refusal of unauthenticated bytes and of an unpinned client identity, replay rejection and the row cap across daemon restarts, and, in a `fault-injection` build, abort on a custodian that corrupts a hint share, one MAC plane, a Beaver triple or its final share.
+
+`python3 validation/threshold_service.py target/release --shape 8 5120 17408` runs the same checks at the Bonsai width `5120 x 17408`; one eight-row release took 21.6 s with all three daemons and the client on one laptop.
+
+**What remains open.** The tests run all processes on one machine; no measurement on separate hosts or under packet loss exists. The `5120 x 34816` width has not been run. Sessions on one key run one at a time, and a daemon that fails mid-session locks its key. There is no key rotation or re-provisioning protocol: pair keys and identities are placed by the operator. The privacy bounds assume at most one corrupt custodian, honest owner inputs, an admissible message and absolute noise at most one quarter of the scale. A corrupt custodian can always force an abort. There is no UC proof for this implementation.
+
 # Run once for each id, concurrently with the collector.
 dark_custodiand --threshold-q5 --custodian "$id" --dir "$socket_dir" --job "$job" \
   --product "$product" --pair-keys "$local_keys" --state-dir "$persistent_state"
