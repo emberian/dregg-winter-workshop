@@ -662,6 +662,9 @@ pub fn build_post_liveness(
 ) -> Vec<Instruction> {
     let mut data = vec![ix::POST_LIVENESS];
     data.extend(receipt.to_core_bytes());
+    for head in &receipt.prev_commits {
+        data.extend_from_slice(head);
+    }
     data.extend_from_slice(&receipt.signatures[member_index]);
     vec![
         solana_compute_budget_interface::ComputeBudgetInstruction::set_compute_unit_limit(450_000),
@@ -857,7 +860,7 @@ pub fn ix_dispute_winning_tile(
         AccountMeta::new_readonly(*submitter, true),
         AccountMeta::new(cfg, false),
         AccountMeta::new(reg, false),
-        AccountMeta::new_readonly(model, false),
+        AccountMeta::new(model, false),
         AccountMeta::new(job, false),
         AccountMeta::new_readonly(buf, false),
     ];

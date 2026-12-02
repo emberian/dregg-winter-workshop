@@ -880,3 +880,32 @@ fn enforces_integer_ranges_before_accepting_io() {
     verify_staged_io_matrices(&mut state, &batch.pack_io_bytes()).unwrap();
     assert_eq!(state[SC_OFF_IO_VERIFIED], 1);
 }
+
+#[test]
+fn contiguous_upload_and_signed_uninitialized_rent_recovery() {
+    use dreggference_batch_sumcheck::client::{
+        ix_append_chunk, ix_close_uninitialized_account, ix_init_buffer,
+    };
+    let mut h = SvmHarness::new();
+    let pk = h.payer.pubkey();
+    let program = h.program_id;
+    let (buf, _, _) = h.alloc_session("ordered", buffer_account_size(3));
+    h.send_tx(&[ix_init_buffer(&program, &buf, &pk, 3)]);
+    let before = h.svm.get_account(&buf).unwrap();
+    for (off, bytes) in [(0, &[][..]), (2, &[9][..])] {
+        h.send_tx_err(&[ix_append_chunk(&program, &buf, &pk, off, bytes)]);
+        assert_eq!(h.svm.get_account(&buf).unwrap(), before);
+    }
+    h.send_tx(&[ix_append_chunk(&program, &buf, &pk, 0, &[1, 2])]);
+    h.send_tx(&[ix_append_chunk(&program, &buf, &pk, 2, &[3])]);
+    assert!(h.svm.get_account(&buf).unwrap().data.ends_with(&[1, 2, 3]));
+    let (pending, rent, _) = h.alloc_session("uninitialized", 512);
+    let dest = Keypair::new().pubkey();
+    h.svm.airdrop(&dest, 1_000_000).unwrap();
+    let initial = h.svm.get_balance(&dest).unwrap();
+    h.send_tx_err(&[ix_close_account(&program, &pending, &pk, &dest)]);
+    h.send_tx(&[ix_close_uninitialized_account(
+        &program, &pending, &pk, &dest,
+    )]);
+    assert_eq!(h.svm.get_balance(&dest).unwrap(), initial + rent);
+}

@@ -130,7 +130,7 @@ fn handle_http_conn(mut stream: TcpStream, bus: &InMemoryShareBus) -> std::io::R
     let method = parts.next().unwrap_or("");
     let path = parts.next().unwrap_or("");
 
-    let mut content_len: usize = 0;
+    let mut content_len = None;
     loop {
         let mut line = String::new();
         let n = header.read_line(&mut line)?;
@@ -139,13 +139,19 @@ fn handle_http_conn(mut stream: TcpStream, bus: &InMemoryShareBus) -> std::io::R
         }
         if let Some((k, v)) = line.split_once(':') {
             if k.trim().eq_ignore_ascii_case("content-length") {
-                content_len = v.trim().parse().unwrap_or(0);
+                let Ok(len) = v.trim().parse::<usize>() else {
+                    return write_http_response(&mut stream, "400 Bad Request", b"{}");
+                };
+                if content_len.replace(len).is_some() {
+                    return write_http_response(&mut stream, "400 Bad Request", b"{}");
+                }
             }
         }
     }
     if header.limit() == 0 {
         return write_http_response(&mut stream, "431 Request Header Fields Too Large", b"{}");
     }
+    let content_len = content_len.unwrap_or(0);
     if content_len > MAX_HTTP_BODY {
         return write_http_response(
             &mut stream,
@@ -375,7 +381,9 @@ impl PeerShareBus for HttpPeerBus {
             {
                 if let Ok(list) = resp.into_json::<Vec<ErasureAttestationShare>>() {
                     for s in list {
-                        if s.job_id == job_id && s.verify().is_ok() {
+                        if s.job_id == job_id && s.verify().is_ok() && self.local.permits(job_id, |job| {
+                            job.program == s.program && job.committee.get(s.committee_idx as usize) == Some(&s.custodian_pk)
+                        }).is_ok() {
                             by_idx.entry((s.custodian_pk, s.attestation_digest)).or_insert(s);
                         }
                     }

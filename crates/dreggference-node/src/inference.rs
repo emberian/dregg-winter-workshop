@@ -991,27 +991,37 @@ pub struct MaskedRows {
 }
 impl MaskedRows {
     pub fn new(rows: &[u8]) -> Result<Self, InferenceError> {
+        Self::from_pad(rows, Self::sample_pad(rows.len()))
+    }
+    fn sample_pad(len: usize) -> zeroize::Zeroizing<Vec<u8>> {
         use rand_core::{OsRng, RngCore};
-        if rows.is_empty() || rows.len() % (5 * PTJ1_K) != 0 {
-            return Err(InferenceError::InvalidMatrixDims(
-                "expected complete i40 rows".into(),
-            ));
-        }
-        let mut public = Vec::with_capacity(rows.len());
-        let mut pad = Vec::with_capacity(rows.len());
+        let mut pad = zeroize::Zeroizing::new(Vec::with_capacity(len));
         let q = PTJ1_Q5 as u64;
         let threshold = q.wrapping_neg() % q;
-        let center = |x: i64| if x > PTJ1_Q5 / 2 { x - PTJ1_Q5 } else { x };
-        for chunk in rows.chunks_exact(5) {
+        for _ in 0..len / 5 {
             let r = loop {
                 let sample = OsRng.next_u64();
                 if sample >= threshold {
                     break (sample % q) as i64;
                 }
             };
-            let masked = center((signed_i40(chunk) + r).rem_euclid(PTJ1_Q5));
-            public.extend_from_slice(&masked.to_le_bytes()[..5]);
-            pad.extend_from_slice(&center(r).to_le_bytes()[..5]);
+            let centered = if r > PTJ1_Q5 / 2 { r - PTJ1_Q5 } else { r };
+            pad.extend_from_slice(&centered.to_le_bytes()[..5]);
+        }
+        pad
+    }
+
+    fn from_pad(rows: &[u8], pad: zeroize::Zeroizing<Vec<u8>>) -> Result<Self, InferenceError> {
+        if rows.is_empty() || rows.len() % (5 * PTJ1_K) != 0 || rows.len() != pad.len() {
+            return Err(InferenceError::InvalidMatrixDims(
+                "expected complete i40 rows and matching pad".into(),
+            ));
+        }
+        let mut public = Vec::with_capacity(rows.len());
+        for (input, mask) in rows.chunks_exact(5).zip(pad.chunks_exact(5)) {
+            let v = (signed_i40(input) + signed_i40(mask)).rem_euclid(PTJ1_Q5);
+            let centered = if v > PTJ1_Q5 / 2 { v - PTJ1_Q5 } else { v };
+            public.extend_from_slice(&centered.to_le_bytes()[..5]);
         }
         let leaves: Vec<_> = public
             .chunks_exact(5 * PTJ1_K)
@@ -1024,7 +1034,7 @@ impl MaskedRows {
         Ok(Self {
             public,
             input_root: root,
-            private_pad: zeroize::Zeroizing::new(pad),
+            private_pad: pad,
         })
     }
     pub fn recover(
@@ -1034,14 +1044,174 @@ impl MaskedRows {
         output_root: [u8; 32],
         masked: &[u64],
     ) -> Result<Vec<u64>, InferenceError> {
+        MatrixCorrection::prepare(worker, model_root, &self.private_pad)?
+            .recover(output_root, masked)
+    }
+}
+
+/// Offline one-time additive mask and its product with the registered weights.
+pub struct MatrixHint {
+    pad: zeroize::Zeroizing<Vec<u8>>,
+    correction: MatrixCorrection,
+    root: [u8; 32],
+}
+
+pub struct MatrixCorrection {
+    rows: u32,
+    cols: u32,
+    product: zeroize::Zeroizing<Vec<u64>>,
+}
+
+impl MatrixHint {
+    pub fn prepare(worker: &Ptq1MatrixWorker) -> Result<Self, InferenceError> {
+        let root = worker.weight_root()?;
+        let len = usize::try_from(worker.m_rows)
+            .unwrap()
+            .checked_mul(5 * PTJ1_K)
+            .ok_or_else(|| InferenceError::InvalidMatrixDims("hint dimensions overflow".into()))?;
+        let pad = MaskedRows::sample_pad(len);
+        let correction = MatrixCorrection::prepare(worker, root, &pad)?;
+        Ok(Self {
+            pad,
+            correction,
+            root,
+        })
+    }
+
+    pub fn write_new(&self, path: &std::path::Path) -> Result<(), InferenceError> {
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(std::path::Path::new("."));
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        file.write_all(b"PMH1")?;
+        file.write_all(&self.root)?;
+        file.write_all(&self.correction.rows.to_le_bytes())?;
+        file.write_all(&self.correction.cols.to_le_bytes())?;
+        file.write_all(&self.pad)?;
+        for value in self.correction.product.iter() {
+            file.write_all(&value.to_le_bytes())?;
+        }
+        file.as_file().sync_all()?;
+        file.persist_noclobber(path).map_err(|e| e.error)?;
+        Ok(())
+    }
+
+    /// Atomically consume the selected private file before publishing masked rows.
+    pub fn consume(
+        path: &std::path::Path,
+        rows: u32,
+        cols: u32,
+        root: [u8; 32],
+    ) -> Result<Self, InferenceError> {
+        use std::io::Read;
+        let invalid =
+            || InferenceError::InvalidMatrixDims("hint differs from the registered model".into());
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(std::path::Path::new("."));
+        let claim = tempfile::tempdir_in(dir)?;
+        let claimed = claim.path().join("used");
+        std::fs::rename(path, &claimed)?;
+        let mut file = std::fs::File::open(&claimed)?;
+        let mut header = [0; 44];
+        file.read_exact(&mut header)?;
+        if &header[..4] != b"PMH1"
+            || header[4..36] != root
+            || header[36..40] != rows.to_le_bytes()
+            || header[40..44] != cols.to_le_bytes()
+        {
+            return Err(invalid());
+        }
+        let pad_len = (rows as usize)
+            .checked_mul(5 * PTJ1_K)
+            .ok_or_else(invalid)?;
+        let cells = (rows as usize)
+            .checked_mul(cols as usize)
+            .ok_or_else(invalid)?;
+        let bytes = cells
+            .checked_mul(8)
+            .and_then(|n| n.checked_add(pad_len))
+            .and_then(|n| n.checked_add(44))
+            .ok_or_else(invalid)?;
+        if file.metadata()?.len() != bytes as u64 {
+            return Err(invalid());
+        }
+        let mut pad = zeroize::Zeroizing::new(vec![0; pad_len]);
+        file.read_exact(&mut pad)?;
+        let mut product = zeroize::Zeroizing::new(Vec::with_capacity(cells));
+        let mut value = [0; 8];
+        let mut reader = std::io::BufReader::new(file);
+        for _ in 0..cells {
+            reader.read_exact(&mut value)?;
+            let w = u64::from_le_bytes(value);
+            if w >= PTJ1_Q5 as u64 {
+                return Err(invalid());
+            }
+            product.push(w);
+        }
+        Ok(Self {
+            root,
+            pad,
+            correction: MatrixCorrection {
+                rows,
+                cols,
+                product,
+            },
+        })
+    }
+
+    pub fn mask(
+        self,
+        rows: &[u8],
+        root: [u8; 32],
+    ) -> Result<(MaskedRows, MatrixCorrection), InferenceError> {
+        if self.root != root {
+            return Err(InferenceError::InvalidMatrixDims(
+                "hint weight root mismatch".into(),
+            ));
+        }
+        Ok((MaskedRows::from_pad(rows, self.pad)?, self.correction))
+    }
+}
+
+impl MatrixCorrection {
+    fn prepare(
+        worker: &Ptq1MatrixWorker,
+        model_root: [u8; 32],
+        pad: &[u8],
+    ) -> Result<Self, InferenceError> {
+        let mut request = InferenceRequest {
+            job_id: 0,
+            model_id: 0,
+            mode: JobMode::Optimistic,
+            prompt: pad.to_vec(),
+            model_ptq1_root: model_root,
+        };
+        let result = worker.execute_ptj1(&request, 0, 0);
+        zeroize::Zeroize::zeroize(&mut request.prompt);
+        let result = result?;
+        Ok(Self {
+            rows: worker.m_rows,
+            cols: worker.n_cols,
+            product: zeroize::Zeroizing::new(result.masked_output),
+        })
+    }
+
+    pub fn recover(
+        &self,
+        output_root: [u8; 32],
+        masked: &[u64],
+    ) -> Result<Vec<u64>, InferenceError> {
         if masked.iter().any(|v| *v >= PTJ1_Q5 as u64) {
             return Err(InferenceError::InvalidMatrixDims(
                 "noncanonical masked output".into(),
             ));
         }
-        let n = worker.n_cols as usize;
+        let n = self.cols as usize;
         if masked.len()
-            != (worker.m_rows as usize)
+            != (self.rows as usize)
                 .checked_mul(n)
                 .ok_or_else(|| InferenceError::InvalidMatrixDims("dimensions overflow".into()))?
         {
@@ -1070,25 +1240,14 @@ impl MaskedRows {
                 "output root differs from settlement".into(),
             ));
         }
-        let correction = worker.execute_ptj1(
-            &InferenceRequest {
-                job_id: 0,
-                model_id: 0,
-                mode: JobMode::Optimistic,
-                prompt: self.private_pad.to_vec(),
-                model_ptq1_root: model_root,
-            },
-            0,
-            0,
-        )?;
-        if masked.len() != correction.masked_output.len() {
+        if masked.len() != self.product.len() {
             return Err(InferenceError::InvalidMatrixDims(
                 "output dimensions differ".into(),
             ));
         }
         Ok(masked
             .iter()
-            .zip(correction.masked_output)
+            .zip(self.product.iter())
             .map(|(v, pad)| (v + PTJ1_Q5 as u64 - pad) % PTJ1_Q5 as u64)
             .collect())
     }

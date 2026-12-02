@@ -44,15 +44,16 @@ pub fn erasure_transcript_tag(
     id: usize,
     realm: u64,
     target: u64,
+    prev_commits: &[[u8; 32]; 3],
     commits: &[[u8; 32]; 3],
     pi: &[[Ext5; 4]; 3],
-) -> [u8; 32] {
+) -> [u8; 32]{
     let mut h = TurboShake256::new(DS_COMMIT);
-    h.absorb(b"hfhss/plastic-memory/erasure-tag/v2")
+    h.absorb(b"hfhss/plastic-memory/erasure-tag/v3")
         .absorb_u64(id as u64)
         .absorb_u64(realm)
         .absorb_u64(target);
-    for c in commits {
+    for c in prev_commits.iter().chain(commits) {
         h.absorb(c);
     }
     for row in pi {
@@ -182,7 +183,7 @@ impl ErasureReceipt {
         }
         for i in 0..3 {
             if self.transcript_tags[i]
-                != erasure_transcript_tag(i, self.realm, self.target, &self.commits, &self.pi)
+                != erasure_transcript_tag(i, self.realm, self.target, &self.prev_commits, &self.commits, &self.pi)
             {
                 return Err(ErasureReject::TranscriptBinding);
             }
@@ -395,8 +396,12 @@ impl ErasureReceipt {
     }
 
     /// Decode a `688 B` algebraic core and run [`Self::verify_algebraic_core_only`].
-    pub fn verify_algebraic_core_bytes(b: &[u8]) -> Result<Box<Self>, ErasureReject> {
-        let r = Self::from_core_bytes_box(b)?;
+    pub fn verify_algebraic_core_bytes(
+        b: &[u8],
+        prev_commits: [[u8; 32]; 3],
+    ) -> Result<Box<Self>, ErasureReject> {
+        let mut r = Self::from_core_bytes_box(b)?;
+        r.prev_commits = prev_commits;
         r.verify_algebraic_core_only()?;
         Ok(r)
     }

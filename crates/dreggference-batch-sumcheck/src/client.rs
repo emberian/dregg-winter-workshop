@@ -231,3 +231,15 @@ pub fn ix_close_account(
         data: vec![IX_CLOSE_ACCOUNT],
     }
 }
+
+/// Recover a newly allocated session whose initialization never landed.
+pub fn ix_close_uninitialized_account(
+    program_id: &Address,
+    target: &Address,
+    authority: &Address,
+    recipient: &Address,
+) -> Instruction {
+    let mut ix = ix_close_account(program_id, target, authority, recipient);
+    ix.accounts[0].is_signer = true;
+    ix
+}

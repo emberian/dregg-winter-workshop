@@ -1,7 +1,7 @@
 # MEV-Immune Sealed-Bid Frequent Batch Auctions (`Dark FBA` / `dreggference-darkfba`) on Solana
 
 > **At a Glance (Exact Privacy & Settlement Model):**
-> Orders stay **sealed across 3 `$DREGG`-bonded custodians in `Ext5` (`304`-bit SPDZ MAC) MPC before clearing** — eliminating pre-trade front-running and sandwiching. At settlement, the **anonymized `3 B` order tape (zero trader pubkeys)** is published on-chain so **1 single Solana tx (`~31k CU`)** checks Farkas primal-dual optimality across `256` orders (up to `2,000` staged). Permanent hiding of unfilled orders after settlement requires wrapping the Farkas check in a ZK proof.
+> Orders stay **sealed across three custodians in `Ext5` (`304`-bit SPDZ MAC) MPC before clearing** — eliminating pre-trade front-running and sandwiching. At settlement, the **anonymized `3 B` order tape (zero trader pubkeys)** is published on-chain so **1 single Solana tx (`~31k CU`)** checks Farkas primal-dual optimality across `256` orders (up to `2,000` staged). Permanent hiding of unfilled orders after settlement requires wrapping the Farkas check in a ZK proof.
 
 This guide documents the architecture, binary wire format (`FBA1`), off-chain 3-custodian MPC clearing (`dsig-dark-coord`), on-chain Solana SBF Farkas optimality verifier (`crates/dreggference-darkfba`), and honest threat model of `dreggference` Dark Frequent Batch Auctions (`Dark FBA`).
 
@@ -75,9 +75,9 @@ Byte 2    : flags    : u8       = (tick & 0x3F) | ((buy as u8) << 6)
 - **Book witness payload (`32 + 3 * n` bytes)**: `salt[32] || order_0[3] || ... || order_{n-1}[3]`.
 - **Fill encoding (`2 * n` bytes)**: `fill_0: u16 LE || ... || fill_{n-1}: u16 LE`, with `0 <= fill_i <= quantity_i`.
 
-### 2.4 Instruction Opcodes (`0`, `1`, `2`)
+### 2.4 Instruction Opcodes (0–4)
 
-All instructions require account `0` (`batch`) to be **writable**, **owned by `dreggference-darkfba`**, and exactly **`77 B`**.
+Freeze and settlement instructions require account `0` (`batch`) to be **writable**, **owned by `dreggference-darkfba`**, and exactly **`77 B`**.
 
 #### Opcode `0` — Freeze Batch Book Commitment (`35 B`)
 - **Accounts**:
@@ -128,6 +128,14 @@ All instructions require account `0` (`batch`) to be **writable**, **owned by `d
 
 ---
 
+#### Opcode 4 — Request closure
+
+Send the single byte `04` with writable signing batch and ticket accounts owned by the auction program. The ticket must be 44 bytes with zero magic. The program writes `FBC1`, a SHA-256 digest of the domain `dreggference/fba/close/v1`, batch address and all 77 state bytes, followed by the request slot as a little-endian u64.
+
+#### Opcode 3 — Close and reclaim rent
+
+Send the single byte `03` with the writable signing batch, a distinct writable recipient and its writable ticket. The batch state must still match the ticket digest, and at least 1,500 slots must have elapsed. Both account balances go to the recipient. A signing zero-magic 77-byte batch or a signing 44-byte ticket can be closed directly with only the recipient.
+
 ## 3. Clearing at the dual tick
 
 For a uniform-price auction maximizing total trade surplus:
@@ -152,7 +160,7 @@ With one lot offered at tick 5 and two lots bid at tick 55, volume is one at eve
 ### 4.1 Traders: Submitting Sealed Limit Orders
 
 1. Encode your limit order into the discrete grid (`tick in 0..=63`, `quantity in 1..=65535`, `buy in {false, true}`).
-2. Submit your sealed order to the 3 `$DREGG`-bonded custodians using `dsig_dark_coord::dark_fba::ingest_sealed_order` (which secret-shares the order quantity, side, tick, and 128-cell one-hot histogram across the 3 custodians under their replicated `304`-bit `Ext5` SPDZ MAC key `alpha = alpha_0 + alpha_1 + alpha_2`).
+2. Submit your sealed order to the three custodians using `dsig_dark_coord::dark_fba::ingest_sealed_order` (which secret-shares the order quantity, side, tick, and 128-cell one-hot histogram across the 3 custodians under their replicated `304`-bit `Ext5` SPDZ MAC key `alpha = alpha_0 + alpha_1 + alpha_2`).
 3. Keep your local blinding handle (`OwnerKey`) if using private fill reveals prior to public settlement; once the batch window closes, the committee freezes `book_root` on-chain with `opcode 0` before revealing clearing outputs.
 
 ### 4.2 Custodians: 3-Party `Ext5` (`304`-bit SPDZ MAC) Clearing & Export

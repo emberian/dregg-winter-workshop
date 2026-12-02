@@ -9,7 +9,7 @@ Mechanizes the exact mathematical soundness boundary and on-chain account securi
 using pure Lean 4 (`v4.36.0`) kernel proofs (zero `sorry`, zero `admit`, zero `native_decide`,
 zero `bv_decide`):
 
-1. **Exact Constants, `BatchSumcheckStatement` (`144 B`) & `BPSC` Layout (`3,064 B`)
+1. **Exact Constants, `BatchSumcheckStatement` (`144 B`) & `BPS2` Layout (`3,064 B`)
    (`batch_sumcheck_constants_exact`, `batchSumcheckStatement_encoded_length`,
    `batchSumcheckStatement_injective`)**:
    Verifies `p61 = 2^61 - 2^54 + 1`, `Q5 = 251 * 241 * 239 * 233 * 229`,
@@ -37,7 +37,7 @@ zero `bv_decide`):
    (`write_once_init_prevents_account_hijack`, `chain_requires_verified_sumcheck_and_range_checked_io`,
    `unprotected_verify_sumcheck_hijacks_victim_rent`)**:
    Proves that requiring zero magic `[0; 4]` and account signer on initialization prevents hijacking
-   any existing `PBUF`/`ZCLB`/`BPSC` rent account, and requiring `SC_OFF_VERIFIED = 1`,
+   any existing `PBUF`/`ZCLB`/`BPS2` rent account, and requiring `SC_OFF_VERIFIED = 1`,
    `SC_OFF_IO_VERIFIED = 1`, and `SC_OFF_RANGE_VERSION = 1` prevents unverified-IO chaining.
 -/
 
@@ -47,7 +47,7 @@ open Dreggference.Tactics
 
 set_option autoImplicit false
 
-/-! ## 1. Exact Field/Modulus Constants & `BatchSumcheckStatement` / `BPSC` Layouts -/
+/-! ## 1. Exact Field/Modulus Constants & `BatchSumcheckStatement` / `BPS2` Layouts -/
 
 /-- The 61-bit Riesel prime `p61 = 2^61 - 2^54 + 1` (`dreggference-wire/src/fp.rs:12`). -/
 def p61 : Nat := 2287828610704211969
@@ -70,7 +70,7 @@ def q5InvModP61 : Nat := 873031392836913235
 /-- Maximum allowed `v_k` (`K = 2^v_k ≤ 16,384`) so `K * 128 * H5 < HALF_P` (`sumcheck.rs:209`). -/
 def maxVk : Nat := 14
 
-/-- Exact `BPSC` account layout sizes & offsets (`sumcheck.rs:119-144`). -/
+/-- Exact `BPS2` account layout sizes & offsets (`sumcheck.rs:119-144`). -/
 def bpscStateLen      : Nat := 3064
 def scOffMagic        : Nat := 0
 def scOffVerified     : Nat := 4
@@ -136,12 +136,6 @@ theorem batchSumcheckStatement_encoded_length (s : BatchSumcheckStatement) :
     (encodeBatchSumcheckStatement s).length = stmtWireLen := by
   simp [encodeBatchSumcheckStatement, leBytes_length, stmtWireLen]
 
-private theorem digest32_eq_of_toList_eq {a b : Digest32} (h : a.toList = b.toList) : a = b := by
-  cases a with | mk arr1 h1 =>
-  cases b with | mk arr2 h2 =>
-    have hArr : arr1 = arr2 := Array.ext' h
-    subst hArr; rfl
-
 /-- Exact byte-level injectivity of `BatchSumcheckStatement` (`144 B`) absorbed by the
     Fiat-Shamir transcript (`sumcheck.rs:354`). -/
 theorem batchSumcheckStatement_injective {a b : BatchSumcheckStatement}
@@ -149,13 +143,13 @@ theorem batchSumcheckStatement_injective {a b : BatchSumcheckStatement}
   unfold encodeBatchSumcheckStatement at hEq
   simp only [List.append_assoc] at hEq
   have h1 := append_eq_of_len_eq (by simp) hEq
-  have hW := digest32_eq_of_toList_eq h1.1
+  have hW := vector_eq_of_toList_eq h1.1
   have h2 := append_eq_of_len_eq (by simp) h1.2
-  have hB := digest32_eq_of_toList_eq h2.1
+  have hB := vector_eq_of_toList_eq h2.1
   have h3 := append_eq_of_len_eq (by simp) h2.2
-  have hY := digest32_eq_of_toList_eq h3.1
+  have hY := vector_eq_of_toList_eq h3.1
   have h4 := append_eq_of_len_eq (by simp) h3.2
-  have hZ := digest32_eq_of_toList_eq h4.1
+  have hZ := vector_eq_of_toList_eq h4.1
   have h5 := append_eq_of_len_eq (by rw [leBytes_length, leBytes_length]) h4.2
   have hQ : a.qMod = b.qMod := leBytes_u64_injective h5.1
   have h6 := append_eq_of_len_eq (by rw [leBytes_length, leBytes_length]) h5.2
@@ -181,7 +175,9 @@ def validStatement (s : BatchSumcheckStatement) : Bool :=
   s.vK.toNat ≤ maxVk &&
   0 < s.vN.toNat &&
   s.vN.toNat ≤ maxTauN &&
-  s.vP.toNat + s.vK.toNat + s.vN.toNat ≤ maxSumcheckVars
+  (s.vP.toNat + s.vK.toNat + s.vN.toNat ≤ maxSumcheckVars &&
+   s.vP.toNat + s.vM.toNat + s.vK.toNat ≤ maxSumcheckVars &&
+   s.vP.toNat + s.vM.toNat + s.vN.toNat ≤ maxSumcheckVars)
 
 /-! ## 2. Canonical `Fp61` Wire Word Range Checks (`verify_staged_io_matrices`) -/
 
@@ -227,11 +223,11 @@ theorem centeredFp61_range_exact {bound : Nat} (hBnd : bound ≤ halfP61) :
     unfold decodeCenteredFp61
     rcases hIn with hLo | ⟨hLtP, hHi⟩
     · have hLtHalf : x.toNat ≤ halfP61 := by omega
-      rw [ite_true_branch hLtHalf]
+      rw [ite_eq_left hLtHalf]
       refine ⟨by omega, by omega, ?_⟩
       exact Int.emod_eq_of_lt (by omega) (by omega)
     · have hNotHalf : ¬ (x.toNat ≤ halfP61) := by omega
-      rw [ite_false_branch hNotHalf]
+      rw [ite_eq_right hNotHalf]
       refine ⟨hLtP, by omega, ?_⟩
       have hAdd : ((x.toNat : Int) - (p61 : Int) + (p61 : Int)) = (x.toNat : Int) := by omega
       rw [← Int.add_emod_right ((x.toNat : Int) - (p61 : Int)) (p61 : Int), hAdd]
@@ -251,7 +247,7 @@ theorem centeredFp61_range_exact {bound : Nat} (hBnd : bound ≤ halfP61) :
         simp only [Bool.or_eq_true, decide_eq_true_eq]
         left; omega
       · unfold decodeCenteredFp61
-        rw [ite_true_branch (by omega : (encodeCenteredFp61 z).toNat ≤ halfP61)]
+        rw [ite_eq_left (by omega : (encodeCenteredFp61 z).toNat ≤ halfP61)]
         omega
     · have hNeg : z < 0 := by omega
       have hEqMod : z % (p61 : Int) = z + (p61 : Int) := by
@@ -264,7 +260,7 @@ theorem centeredFp61_range_exact {bound : Nat} (hBnd : bound ≤ halfP61) :
         simp only [Bool.or_eq_true, decide_eq_true_eq]
         right; omega
       · unfold decodeCenteredFp61
-        rw [ite_false_branch (by omega : ¬ (encodeCenteredFp61 z).toNat ≤ halfP61)]
+        rw [ite_eq_right (by omega : ¬ (encodeCenteredFp61 z).toNat ≤ halfP61)]
         omega
 
 /-! ## 3. Adversarial Falsifiers: Why Unbounded `Z_wrap` or Unpinned `q_mod` Gives Prob-1 Forgery -/
@@ -625,8 +621,17 @@ inductive AccountMagic where
   | uninit  -- `[0, 0, 0, 0]`
   | pbuf    -- `b"PBUF"`
   | zclb    -- `b"ZCLB"`
-  | bpsc    -- `b"BPSC"`
+  | bpsc    -- `b"BPS2"`
   deriving DecidableEq, Repr
+
+/-- The four bytes checked by the standalone session discriminator. -/
+def AccountMagic.bytes : AccountMagic → List UInt8
+  | .uninit => [0, 0, 0, 0]
+  | .pbuf => "PBUF".toUTF8.toList
+  | .zclb => "ZCLB".toUTF8.toList
+  | .bpsc => [66, 80, 83, 50]
+
+example : AccountMagic.bpsc.bytes = [66, 80, 83, 50] := by decide
 
 /-- Exact security-relevant state of a `dreggference-batch-sumcheck` program-owned account. -/
 structure BatchProgAccount where
@@ -647,7 +652,7 @@ inductive BatchIx where
   | initOlabStandalone (accIsSigner : Bool) (auth : Digest32)
   | verifySumcheck (accIsSigner : Bool) (auth : Digest32) (stmt : BatchSumcheckStatement) (proofOk : Bool)
   | verifyIoMatrices (rangesAndRootsOk : Bool)
-  | closeAccount (auth : Digest32)
+  | closeAccount (auth : Digest32) (targetSigner : Bool := false)
   deriving DecidableEq
 
 /-- Exact hardened single-account transition matching Round-3 `processor.rs` + `sumcheck.rs`:
@@ -684,8 +689,8 @@ def stepBatchAccount (acc : BatchProgAccount) (ix : BatchIx) : Option BatchProgA
        acc.vK.toNat ≤ maxVk ∧ rangesAndRootsOk = true then
       some { acc with ioVerified := 1, rangeVersion := 1 }
     else none
-  | .closeAccount auth =>
-    if acc.magic ≠ .uninit ∧ auth = acc.authority then
+  | .closeAccount auth targetSigner =>
+    if (acc.magic = .uninit ∧ targetSigner = true) ∨ (acc.magic ≠ .uninit ∧ auth = acc.authority) then
       some { acc with magic := .uninit, verified := 0, ioVerified := 0, rangeVersion := 0, lamports := 0 }
     else none
 
@@ -714,12 +719,16 @@ def AttackerOnlyTrace (victim : Digest32) (ixs : List BatchIx) : Prop :=
     | .initOlabStandalone _ auth => auth ≠ victim
     | .verifySumcheck _ auth _ _ => auth ≠ victim
     | .verifyIoMatrices _ => True
-    | .closeAccount auth => auth ≠ victim
+    | .closeAccount auth _ => auth ≠ victim
+
+theorem unsigned_buffer_initialization_fails (acc : BatchProgAccount) (authority : Digest32) (len : Nat) :
+    stepBatchAccount acc (.initBuffer false authority len) = none := by
+  simp [stepBatchAccount]
 
 /-- **Apex Theorem 5E-1 — Write-Once Init Prevents Account Hijack & Rent Theft
     (`write_once_init_prevents_account_hijack`)**:
     Once ANY program-owned account is initialized (`magic ≠ .uninit` — whether `PBUF`, `ZCLB`, or
-    `BPSC`) with `authority = victim`, NO attacker-only sequence of instructions (even with
+    `BPS2`) with `authority = victim`, NO attacker-only sequence of instructions (even with
     `accIsSigner = true`!) can ever overwrite its `magic`, change its `authority`, or drain a
     single lamport of its rent! -/
 theorem write_once_init_prevents_account_hijack
@@ -760,16 +769,17 @@ theorem write_once_init_prevents_account_hijack
           split at hSt
           · cases hSt; exact ⟨rfl, hAuth, rfl⟩
           · cases hSt
-        | closeAccount a =>
+        | closeAccount a signed =>
           dsimp only [stepBatchAccount] at hSt
           split at hSt
-          · rename_i hG; exact False.elim (hIxAtt (hG.2.trans hAuth))
+          · rename_i hG
+            exact False.elim (hG.elim (fun h => hInit h.1) (fun h => hIxAtt (h.2.trans hAuth)))
           · cases hSt
       have hNxtInit : nxt.magic ≠ .uninit := by rw [hPres.1]; exact hInit
       have hRes := ih nxt hNxtInit hPres.2.1 hRestAtt
       exact ⟨hRes.1.trans hPres.1, hRes.2.1, hRes.2.2.trans hPres.2.2⟩
 
-/-- Reachable invariant on `BPSC` accounts created from zero-initialized Solana accounts:
+/-- Reachable invariant on `BPS2` accounts created from zero-initialized Solana accounts:
     `ioVerified = 1` AND `rangeVersion = 1` hold ONLY when `qMod = Q5` and `vK ≤ 14` (`K ≤ 16384`),
     and a fresh `verifySumcheck` alone ALWAYS leaves `ioVerified = 0` and `rangeVersion = 0`. -/
 def SafeBpscInvariant (acc : BatchProgAccount) : Prop :=
@@ -812,7 +822,7 @@ theorem stepBatchAccount_preserves_safeBpsc (acc acc' : BatchProgAccount) (ix : 
     · rename_i hG; cases hStep
       exact ⟨fun _ => hInv.1 hG.1, fun _ => ⟨hG.1, hG.2.1, rfl⟩⟩
     · cases hStep
-  | closeAccount a =>
+  | closeAccount a signed =>
     dsimp only [stepBatchAccount] at hStep
     split at hStep
     · cases hStep
@@ -875,7 +885,7 @@ def buggyVerifySumcheckOverwrite (acc : BatchProgAccount) (attacker : Digest32) 
 /-- **Apex Falsifier 5E-3 — Pre-Fix `verify_sumcheck` Hijacks Victim's `4.216 SOL` `ZCLB` Account
     (`unprotected_verify_sumcheck_hijacks_victim_rent`)**:
     Omitting the write-once `state[..4] == [0; 4]` check lets an attacker overwrite a victim's
-    `ZCLB` account (`authority = victim`, `4,216,000,000` lamports) to `BPSC` (`authority = attacker`)
+    `ZCLB` account (`authority = victim`, `4,216,000,000` lamports) to `BPS2` (`authority = attacker`)
     and drain 100% of its rent via `closeAccount` in 2 steps, whereas `stepBatchAccount` rejects it! -/
 theorem unprotected_verify_sumcheck_hijacks_victim_rent :
     let victim   : Digest32 := Vector.replicate 32 1
