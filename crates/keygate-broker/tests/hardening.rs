@@ -607,33 +607,51 @@ async fn tooth_stream_is_cut_when_its_token_expires() {
     let up = Upstream::start(move |_| script.next()).await;
     let rig = Rig::new(&config(&up.origin));
     let root = rig.token("seat-a");
+    let mut lasting = rig
+        .live(S, fresh(call(&root, "api", "GET", "/events", b"")))
+        .await;
+
+    // `ExpiresAtUnixS` is an integer wall-clock second. Step to the following
+    // second when already >= 500 ms into the current second so the live window
+    // is always in (2.5 s, 3.5 s] rather than truncated down toward 1.0 s near
+    // a second boundary, and check `took` against the actual remaining duration.
     let started = Instant::now();
-    let short = attenuate(&root, Caveat::ExpiresAtUnixS(now_unix_s() + 2));
+    let wall = keygate_core::clock_from(std::time::SystemTime::now()).unwrap();
+    let expiry = wall.as_secs() + 3 + u64::from(wall.subsec_millis() >= 500);
+    let expected = Duration::from_secs(expiry) - wall;
+    let short = attenuate(&root, Caveat::ExpiresAtUnixS(expiry));
 
     let mut expiring = rig
         .live(S, fresh(call(&short, "api", "GET", "/events", b"")))
         .await;
-    let mut lasting = rig
-        .live(S, fresh(call(&root, "api", "GET", "/events", b"")))
-        .await;
-    senders[0].send(bytes("data: one\n\n")).unwrap();
+    senders[1].send(bytes("data: one\n\n")).unwrap();
     assert_eq!(next_chunk(&mut expiring).await, "data: one\n\n");
 
-    let (rest, summary) = drain(&mut expiring).await;
+    let (rest, summary) = tokio::time::timeout(expected + WAIT, drain(&mut expiring))
+        .await
+        .expect("expiring stream was not cut after token deadline");
     let took = started.elapsed();
     assert!(rest.is_empty());
     assert_eq!(summary.closed_by, ClosedBy::Expired);
+    assert_eq!(summary.error_class, None);
     assert!(!summary.complete && !summary.revoked);
     assert!(
-        took >= Duration::from_millis(900) && took < Duration::from_secs(4),
-        "cut after {took:?}"
+        took + Duration::from_millis(100) >= expected && took < expected + WAIT,
+        "cut after {took:?} (expected ~{expected:?})"
     );
-    tokio::time::timeout(WAIT, senders[0].closed())
+    tokio::time::timeout(WAIT, senders[1].closed())
         .await
         .expect("upstream stream was not aborted");
     assert!(
         matches!(rig.broker.ticket(expiring.ticket).unwrap().state, TicketState::Closed(s) if s.closed_by == ClosedBy::Expired)
     );
+    // `CutWatch` runs on the monotonic deadline bound at admission; ensure wall
+    // time has also crossed the integer second before testing fresh admission.
+    if let Some(rem) = Duration::from_secs(expiry)
+        .checked_sub(keygate_core::clock_from(std::time::SystemTime::now()).unwrap())
+    {
+        tokio::time::sleep(rem + Duration::from_millis(5)).await;
+    }
     assert_eq!(
         code(
             rig.stream(S, fresh(call(&short, "api", "GET", "/events", b"")))
@@ -643,7 +661,7 @@ async fn tooth_stream_is_cut_when_its_token_expires() {
     );
 
     // A stream on a token with no expiry is untouched.
-    senders[1].send(bytes("data: still here\n\n")).unwrap();
+    senders[0].send(bytes("data: still here\n\n")).unwrap();
     assert_eq!(next_chunk(&mut lasting).await, "data: still here\n\n");
     drop(senders);
     assert!(drain(&mut lasting).await.1.complete);
@@ -1886,7 +1904,16 @@ async fn tooth_uncertain_requests_are_never_resent_however_late_the_retry() {
     );
 
     // The contrast the retention window is for: a *completed* reply is
-    // replayed inside the window and forgotten after it.
+    // replayed inside the window and forgotten after it. Align away from the
+    // end of an integer second because `retention_s = 1` is counted in whole
+    // seconds (`expires_unix_s = now + 1`).
+    let wall = keygate_core::clock_from(std::time::SystemTime::now()).unwrap();
+    if wall.subsec_millis() >= 600 {
+        tokio::time::sleep(Duration::from_millis(
+            1010 - u64::from(wall.subsec_millis()),
+        ))
+        .await;
+    }
     assert_eq!(
         post(addr, &token, "ok", "key-2").await,
         Ok((200, String::new()))

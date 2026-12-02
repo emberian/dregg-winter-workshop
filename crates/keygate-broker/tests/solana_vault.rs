@@ -2,9 +2,7 @@
 //! Solana signing boundary (`SolanaVaultSigner` + `Broker`).
 
 use dsig_field::dcbor::{self, Cbor};
-use keygate_broker::{
-    Broker, BrokerOptions, Caller, SolanaVaultError, SolanaVaultSigner,
-};
+use keygate_broker::{Broker, BrokerOptions, Caller, SolanaVaultError, SolanaVaultSigner};
 use keygate_core::audit::AuditFaults;
 use keygate_core::config::Config;
 use keygate_core::secret::SecretBytes;
@@ -150,7 +148,9 @@ fn broker_signs_admitted_dcbor_action_and_redacts_secret_material() {
     assert_eq!(signed.pool_id, Some([0xA1; 32]));
     assert_eq!(signed.position_check.post_balances[0], 50_000_000_000);
     assert_eq!(signed.position_check.post_balances[1], 400_000_000);
-    signed.verify_signature().expect("real Ed25519 sig verifies");
+    signed
+        .verify_signature()
+        .expect("real Ed25519 sig verifies");
 
     // Verify durable audit record was appended.
     let audit_text = std::fs::read_to_string(broker.state_dir().join("audit.log")).unwrap();
