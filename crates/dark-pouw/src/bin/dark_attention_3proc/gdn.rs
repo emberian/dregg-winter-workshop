@@ -34,8 +34,10 @@
 //! `gate_bound`, which `projection_in_table` (`lean/Hfhss/MaxFreeSoftmax.lean`) proves from the projection weights and
 //! the RMSNorm's norm bound (Qwen3.5-0.8B: at most 106, printed by `attention_falsifiers`).
 
+use super::mpc::ring::{Arith, Aw, Ring, Zm};
 use super::mpc::{Au, Party, SplineSpec};
 use super::rep::{local_product, replicate, transpose, vadd, vsub, Item, Layout, ProdCheck, Rep, RepSeeds};
+use super::rep_r::{local_product_r, replicate_r, transpose as transpose_r, ItemR, ProdCheckR, RepR};
 use dark_nonlin::field61::fp61_mul;
 use dark_nonlin::vec_spline3pc::VecSplineTable;
 
@@ -405,6 +407,251 @@ pub fn custodian(p: &mut Party, seeds: &mut RepSeeds, sh: &GdnShape, inp: &Au, l
         outs.extend(&dec.step(p, seeds, sh, &tok, late_bit && step + 1 == sh.steps));
     }
     // the last gates' bit checks and sacrifices are compared only at a flush: flush before the caller opens
+    p.net.set_stage("gdn_output");
+    if final_flush {
+        p.flush();
+    }
+    Ok(outs)
+}
+
+// ------------------------------------------------------------------------------------------------------
+// Two-plane Zm chunked GDN decode (`trunc_rns` at 80 B/elem + guard-bucket `spline_v2` + 1-round muls)
+// ------------------------------------------------------------------------------------------------------
+
+fn tv_zm(p: &mut Party, x: &Aw<Zm>, vb: u32, s: u32) -> Aw<Zm> {
+    if s == 0 { x.clone() } else { Zm::trunc(p, x, vb, s, None) }
+}
+
+fn cat_zm(parts: &[&Aw<Zm>]) -> Aw<Zm> {
+    let mut a = Aw::<Zm>::default();
+    for p in parts {
+        a.extend(p);
+    }
+    a
+}
+
+fn aw_transpose(x: &Aw<Zm>, m: usize, n: usize) -> Aw<Zm> {
+    Aw { v: transpose_r(&x.v, m, n), m: transpose_r(&x.m, m, n) }
+}
+
+struct HeadChunkZm {
+    k_au: Aw<Zm>,
+    k_rep: RepR<Zm>,
+    d_au: Aw<Zm>,
+    d_rep: RepR<Zm>,
+}
+
+pub struct GdnDecoderZm {
+    s0: Vec<Aw<Zm>>,
+    s0_rep: Vec<RepR<Zm>>,
+    chunks: Vec<HeadChunkZm>,
+    e_prev: Aw<Zm>,
+    pub step: usize,
+}
+
+impl GdnDecoderZm {
+    pub fn new(p: &mut Party, seeds: &mut RepSeeds, sh: &GdnShape, s0_all: &Aw<Zm>) -> Self {
+        let (h, dk, dv) = (sh.heads, sh.dk, sh.dv);
+        assert_eq!(s0_all.len(), h * dk * dv);
+        let s0_rep_all = replicate_r(p, seeds, s0_all, "gdn_setup_forward", tamper_delta("gdn_setup_forward"));
+        let s0: Vec<Aw<Zm>> = (0..h).map(|i| s0_all.range(i * dk * dv..(i + 1) * dk * dv)).collect();
+        let s0_rep: Vec<RepR<Zm>> = (0..h).map(|i| s0_rep_all.range(i * dk * dv..(i + 1) * dk * dv)).collect();
+        let chunks = (0..h).map(|_| HeadChunkZm { k_au: Aw::zeros(0), k_rep: RepR::default(), d_au: Aw::zeros(0), d_rep: RepR::default() }).collect();
+        Self { s0, s0_rep, chunks, e_prev: Aw::zeros(0), step: 0 }
+    }
+
+    pub fn step(&mut self, p: &mut Party, seeds: &mut RepSeeds, sh: &GdnShape, tok: &Aw<Zm>, last: bool) -> Aw<Zm> {
+        let (h, dk, dv, c) = (sh.heads, sh.dk, sh.dv, sh.chunk);
+        assert_eq!(tok.len(), sh.tok_len());
+        let tables = sh.gate_tables();
+        let tab_of: Vec<u16> = (0..h).map(|i| i as u16).chain(std::iter::repeat(h as u16).take(h)).collect();
+        let spec = SplineSpec { tables: &tables, tab_of: Some(&tab_of), in_frac: FG, val_bits: sh.gate_val_bits() };
+        let one = p.add_const_r(&Aw::<Zm>::zeros(1), Zm::from_i128(1i128 << FA));
+        let GdnDecoderZm { s0, s0_rep, chunks, e_prev, step } = self;
+        let step = *step;
+        let late_bit = last;
+        let mut outs = Aw::<Zm>::default();
+        let j = step % c + 1;
+        let (o_k, o_q, o_v, o_a) = (0, h * dk, 2 * h * dk, 2 * h * dk + h * dv);
+        let kq: Vec<Aw<Zm>> = (0..h).map(|i| cat_zm(&[&tok.range(o_k + i * dk..o_k + (i + 1) * dk), &tok.range(o_q + i * dk..o_q + (i + 1) * dk)])).collect();
+        let v = tok.range(o_v..o_v + h * dv);
+        let gates: Aw<Zm> = (&p.spline_to_v2(&spec, &tok.range(o_a..o_a + 2 * h).to_au2(), FA, 1)).into();
+        let (alpha, beta) = (gates.range(0..h), gates.range(h..2 * h));
+        let mut ext = Aw::<Zm>::default();
+        for i in 0..h {
+            ext.extend(&e_prev.range(i * (j - 1)..(i + 1) * (j - 1)));
+            ext.extend(&one);
+        }
+        let e = p.mul_rows_r(&ext, &alpha, j);
+        let e = tv_zm(p, &e, 2 * FA + 1, FA);
+        let kq_all = cat_zm(&kq.iter().collect::<Vec<_>>());
+        let kq_rep_all = replicate_r(p, seeds, &kq_all, "gdn_key_forward", tamper_delta("gdn_key_forward"));
+        let kq_rep: Vec<RepR<Zm>> = (0..h).map(|i| kq_rep_all.range(i * 2 * dk..(i + 1) * 2 * dk)).collect();
+        for i in 0..h {
+            chunks[i].k_au.extend(&kq[i].range(0..dk));
+            chunks[i].k_rep.extend(&kq_rep[i].range(0..dk));
+        }
+        let mut chk_a = ProdCheckR::<Zm>::new(p, "gdn/a");
+        let mut zl = Vec::new();
+        for i in 0..h {
+            zl.extend(local_product_r(p, seeds, &kq_rep[i], &s0_rep[i], Layout::Rows, 2, dk, dv, "gdn_state_local", tamper_delta("gdn_state_local"), 0));
+            zl.extend(local_product_r(p, seeds, &kq_rep[i], &chunks[i].k_rep, Layout::Transposed, 2, dk, j, "gdn_inner_local", tamper_delta("gdn_inner_local"), j));
+        }
+        let za = p.auth3_r::<Zm>(&zl);
+        let per = 2 * dv + 2 * j;
+        let ys: Vec<Aw<Zm>> = (0..h).map(|i| za.range(i * per..i * per + 2 * dv)).collect();
+        let gs: Vec<Aw<Zm>> = (0..h).map(|i| za.range(i * per + 2 * dv..(i + 1) * per)).collect();
+        for i in 0..h {
+            chk_a.items.push(ItemR { x: &kq[i], y: &s0[i], layout: Layout::Rows, z: ys[i].clone(), m: 2, k: dk, n: dv });
+            chk_a.items.push(ItemR { x: &kq[i], y: &chunks[i].k_au, layout: Layout::Transposed, z: gs[i].clone(), m: 2, k: dk, n: j });
+        }
+        p.net.set_stage("gdn_tok_check");
+        chk_a.verify(p);
+        p.net.set_stage("gdn_tok");
+        let y = tv_zm(p, &cat_zm(&ys.iter().collect::<Vec<_>>()), FK + FS + RB + 1, FK + FS - FV);
+        let g = tv_zm(p, &cat_zm(&gs.iter().collect::<Vec<_>>()), 2 * FK + 2, 2 * FK - FA);
+        let mut ea = Aw::<Zm>::default();
+        let mut gb = Aw::<Zm>::default();
+        for i in 0..h {
+            let (gk, gq) = (g.range(i * 2 * j..i * 2 * j + j), g.range(i * 2 * j + j..(i + 1) * 2 * j));
+            let er = e.range(i * j + 1..(i + 1) * j);
+            ea.extend(&er);
+            ea.extend(&er);
+            gb.extend(&gk.range(0..j - 1));
+            gb.extend(&gq.range(0..j - 1));
+        }
+        let prod = if j > 1 {
+            let pr = p.mul_r(&ea, &gb);
+            tv_zm(p, &pr, 2 * FA + 1, FA)
+        } else {
+            Aw::zeros(0)
+        };
+        let mut c_u: Vec<Aw<Zm>> = Vec::new();
+        let mut c_o: Vec<Aw<Zm>> = Vec::new();
+        for i in 0..h {
+            let e0 = e.range(i * j..i * j + 1);
+            let pr = prod.range(i * 2 * (j - 1)..(i + 1) * 2 * (j - 1));
+            c_u.push(cat_zm(&[&e0, &pr.range(0..j - 1)]));
+            c_o.push(cat_zm(&[&e0, &pr.range(j - 1..2 * (j - 1)), &g.range(i * 2 * j + 2 * j - 1..i * 2 * j + 2 * j)]));
+        }
+        let y_rep_all = replicate_r(p, seeds, &y, "gdn_row_forward", tamper_delta("gdn_row_forward"));
+        let mut chk_u = ProdCheckR::<Zm>::new(p, "gdn/u");
+        let cu_all = cat_zm(&c_u.iter().collect::<Vec<_>>());
+        let cu_rep_all = replicate_r(p, seeds, &cu_all, "gdn_coef_forward", tamper_delta("gdn_coef_forward"));
+        let mut mu_au: Vec<Aw<Zm>> = Vec::new();
+        let mut zl = Vec::new();
+        for i in 0..h {
+            let mut rows = y_rep_all.range(i * 2 * dv..i * 2 * dv + dv);
+            rows.extend(&chunks[i].d_rep);
+            mu_au.push(cat_zm(&[&y.range(i * 2 * dv..i * 2 * dv + dv), &chunks[i].d_au]));
+            zl.extend(local_product_r(p, seeds, &cu_rep_all.range(i * j..(i + 1) * j), &rows, Layout::Rows, 1, j, dv, "gdn_sum_local", tamper_delta("gdn_sum_local"), 0));
+        }
+        let zu = p.auth3_r::<Zm>(&zl);
+        for i in 0..h {
+            chk_u.items.push(ItemR { x: &c_u[i], y: &mu_au[i], layout: Layout::Rows, z: zu.range(i * dv..(i + 1) * dv), m: 1, k: j, n: dv });
+        }
+        p.net.set_stage("gdn_tok_check");
+        chk_u.verify(p);
+        p.net.set_stage("gdn_tok");
+        let u = tv_zm(p, &zu, FA + FV + RB + 1, FA);
+        let vmu = v.sub(&u);
+        let delta = p.mul_rows_r(&vmu, &beta, dv);
+        let delta = tv_zm(p, &delta, FA + FV + RB + 1, FA);
+        let d_rep_all = replicate_r(p, seeds, &delta, "gdn_delta_forward", tamper_delta("gdn_delta_forward"));
+        for i in 0..h {
+            chunks[i].d_au.extend(&delta.range(i * dv..(i + 1) * dv));
+            chunks[i].d_rep.extend(&d_rep_all.range(i * dv..(i + 1) * dv));
+        }
+        let mut chk_o = ProdCheckR::<Zm>::new(p, "gdn/o");
+        let co_all = cat_zm(&c_o.iter().collect::<Vec<_>>());
+        let co_rep_all = replicate_r(p, seeds, &co_all, "gdn_coef_forward_o", tamper_delta("gdn_coef_forward_o"));
+        let mut mo_au: Vec<Aw<Zm>> = Vec::new();
+        let mut zl = Vec::new();
+        for i in 0..h {
+            let mut rows = y_rep_all.range(i * 2 * dv + dv..(i + 1) * 2 * dv);
+            rows.extend(&chunks[i].d_rep);
+            mo_au.push(cat_zm(&[&y.range(i * 2 * dv + dv..(i + 1) * 2 * dv), &chunks[i].d_au]));
+            zl.extend(local_product_r(p, seeds, &co_rep_all.range(i * (j + 1)..(i + 1) * (j + 1)), &rows, Layout::Rows, 1, j + 1, dv, "gdn_out_local", tamper_delta("gdn_out_local"), 0));
+        }
+        let zo = p.auth3_r::<Zm>(&zl);
+        for i in 0..h {
+            chk_o.items.push(ItemR { x: &c_o[i], y: &mo_au[i], layout: Layout::Rows, z: zo.range(i * dv..(i + 1) * dv), m: 1, k: j + 1, n: dv });
+        }
+        p.net.set_stage("gdn_tok_check");
+        chk_o.verify(p);
+        p.net.set_stage("gdn_tok");
+        if late_bit {
+            p.tamper = Some("rns_pair_mask".into());
+        }
+        outs.extend(&tv_zm(p, &zo, FA + FV + RB + 1, FA));
+        *e_prev = e;
+        if j == c {
+            p.net.set_stage("gdn_end");
+            let mut wv = Aw::<Zm>::default();
+            let mut gam = Aw::<Zm>::default();
+            let mut dall = Aw::<Zm>::default();
+            for i in 0..h {
+                wv.extend(&e_prev.range(i * c + 1..(i + 1) * c));
+                wv.extend(&one);
+                gam.extend(&e_prev.range(i * c..i * c + 1));
+                dall.extend(&chunks[i].d_au);
+            }
+            let dw = p.mul_rows_r(&dall, &wv, dv);
+            let dw = tv_zm(p, &dw, FA + FV + RB + 1, FA);
+            let dw_rep_all = replicate_r(p, seeds, &dw, "gdn_update_forward", tamper_delta("gdn_update_forward"));
+            let mut chk_s = ProdCheckR::<Zm>::new(p, "gdn/s");
+            let kt_au: Vec<Aw<Zm>> = (0..h).map(|i| aw_transpose(&chunks[i].k_au, c, dk)).collect();
+            let dw_au: Vec<Aw<Zm>> = (0..h).map(|i| dw.range(i * c * dv..(i + 1) * c * dv)).collect();
+            let mut zl = Vec::new();
+            for i in 0..h {
+                let kt_rep = chunks[i].k_rep.transpose(c, dk);
+                zl.extend(local_product_r(p, seeds, &kt_rep, &dw_rep_all.range(i * c * dv..(i + 1) * c * dv), Layout::Rows, dk, c, dv, "gdn_update_local", tamper_delta("gdn_update_local"), 0));
+            }
+            let zs = p.auth3_r::<Zm>(&zl);
+            for i in 0..h {
+                chk_s.items.push(ItemR { x: &kt_au[i], y: &dw_au[i], layout: Layout::Rows, z: zs.range(i * dk * dv..(i + 1) * dk * dv), m: dk, k: c, n: dv });
+            }
+            p.net.set_stage("gdn_end_check");
+            chk_s.verify(p);
+            p.net.set_stage("gdn_end");
+            let s_all = cat_zm(&s0.iter().collect::<Vec<_>>());
+            let gs0 = p.mul_rows_r(&s_all, &gam, dk * dv);
+            let lift = Zm::from_i128(1i128 << (FA + FS - FK - FV));
+            let kd = Aw::<Zm> {
+                v: zs.v.iter().map(|&a| Zm::mul(a, lift)).collect(),
+                m: zs.m.iter().map(|&a| Zm::mul(a, lift)).collect(),
+            };
+            let raw = gs0.add(&kd);
+            let s_new = tv_zm(p, &raw, FA + FS + SB + 1, FA);
+            let s_rep_all = replicate_r(p, seeds, &s_new, "gdn_state_forward", tamper_delta("gdn_state_forward"));
+            *s0 = (0..h).map(|i| s_new.range(i * dk * dv..(i + 1) * dk * dv)).collect();
+            *s0_rep = (0..h).map(|i| s_rep_all.range(i * dk * dv..(i + 1) * dk * dv)).collect();
+            for ch in chunks.iter_mut() {
+                *ch = HeadChunkZm { k_au: Aw::zeros(0), k_rep: RepR::default(), d_au: Aw::zeros(0), d_rep: RepR::default() };
+            }
+            *e_prev = Aw::zeros(0);
+        }
+        self.step += 1;
+        outs
+    }
+}
+
+pub fn custodian_zm(p: &mut Party, seeds: &mut RepSeeds, sh: &GdnShape, inp: &Aw<Zm>, late_bit: bool, final_flush: bool) -> Result<Aw<Zm>, String> {
+    let (h, dk, dv) = (sh.heads, sh.dk, sh.dv);
+    if inp.len() != sh.input_len() {
+        return Err(format!("gdn input has {} elements, expected {}", inp.len(), sh.input_len()));
+    }
+    p.net.set_stage("gdn_setup");
+    let s0_all = inp.range(0..h * dk * dv);
+    let mut dec = GdnDecoderZm::new(p, seeds, sh, &s0_all);
+    p.flush();
+    let mut outs = Aw::<Zm>::default();
+    let base = h * dk * dv;
+    for step in 0..sh.steps {
+        p.net.set_stage("gdn_tok");
+        let tok = inp.range(base + step * sh.tok_len()..base + (step + 1) * sh.tok_len());
+        outs.extend(&dec.step(p, seeds, sh, &tok, late_bit && step + 1 == sh.steps));
+    }
     p.net.set_stage("gdn_output");
     if final_flush {
         p.flush();

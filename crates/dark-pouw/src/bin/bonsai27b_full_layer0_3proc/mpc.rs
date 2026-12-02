@@ -1126,23 +1126,7 @@ impl Party {
             (am, bm)
         };
         let matmul = |x: &[u64], y: &[u64], ytrans: bool| -> Vec<u64> {
-            let mut out = vec![0u64; m * n];
-            for i in 0..m {
-                for j in 0..n {
-                    let mut acc = 0u128;
-                    let mut res = 0u64;
-                    for t in 0..k {
-                        let yv = if ytrans { y[j * k + t] } else { y[t * n + j] };
-                        acc += x[i * k + t] as u128 * yv as u128;
-                        if t % 32 == 31 {
-                            res = fp61_add(res, fp61_reduce128(acc));
-                            acc = 0;
-                        }
-                    }
-                    out[i * n + j] = fp61_add(res, fp61_reduce128(acc));
-                }
-            }
-            out
+            ring::linear::matmul_plane::<ring::Fp61>(x, y, m, k, n, ytrans)
         };
         // --dealer-free: (A, B, C = A B) and (A_2, A_2 B) from the PCG, flattened over heads.
         let pcg = if self.dealer_free {

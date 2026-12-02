@@ -48,11 +48,17 @@ use super::mpc::ring::{linear, Arith, Aw, Fm61, Fp61, Ring, Zm};
 use super::mpc::*;
 use dark_pouw::bonsai_ternary_pouw::HADAMARD_BLOCK;
 
-/// The two operations of the block whose construction depends on the ring beyond [`Ring`].
+/// The operations of the block whose construction depends on the ring beyond [`Ring`].
 pub trait BlockRing: Ring {
     /// Verified spline, then verified truncation of its output to `2^out_frac` (`|f| < 2^out_int_bits`):
     /// `spline_to_v` at `Fp61`, `spline_to_v2` at `Zm`.
     fn spline_to(p: &mut Party, spec: &SplineSpec, x: &Aw<Self>, out_frac: u32, out_int_bits: u32) -> Aw<Self>;
+    /// Batched `beta = sigmoid(b)` (at `2^24`) and `g = gtabs(a)` (at `2^20`), sharing one `spline_v2` + `trunc_rns`
+    /// call at `Zm`.
+    fn gates_beta_g(p: &mut Party, plan: &Plan, b: &Aw<Self>, a: &Aw<Self>, t: usize, st: &Sites) -> (Aw<Self>, Aw<Self>);
+    /// Wide-range `rsqrt(w)`: at `Zm` with `s.newton > 2`, uses the multi-scale dual-output `spline_v2` exponent seed
+    /// + 2 Newton steps (`rsqrt_exp_zm`); otherwise uses `s.table` + `s.newton` steps.
+    fn rsqrt_wide(p: &mut Party, s: &RsqrtSite, w: &Aw<Self>) -> Aw<Self>;
     /// The decay window's lower side on `dlt` at `2^20`: abort unless `dlt > -8188` (the exp table covers `dlt / 8` on
     /// `[-1023.5, 0.5)`); honest sums above `-4092` pass. `layer.rs`'s check at `Fp61`, its two-plane form at `Zm`.
     fn decay_window(p: &mut Party, dlt: &Aw<Self>);
@@ -61,6 +67,16 @@ pub trait BlockRing: Ring {
 impl BlockRing for Fp61 {
     fn spline_to(p: &mut Party, spec: &SplineSpec, x: &Aw<Self>, out_frac: u32, out_int_bits: u32) -> Aw<Self> {
         p.spline_to_v(spec, &x.to_au(), out_frac, out_int_bits).into()
+    }
+    fn gates_beta_g(p: &mut Party, plan: &Plan, b: &Aw<Self>, a: &Aw<Self>, t: usize, st: &Sites) -> (Aw<Self>, Aw<Self>) {
+        let tsg = [plan.sigmoid.clone()];
+        let beta = spline_to(p, &SplineSpec { tables: &tsg, tab_of: None, in_frac: FN + FDW, val_bits: st.ab_vb }, b, 24, st.beta_out);
+        let tab_of: Vec<u16> = (0..t * NV).map(|i| (i % NV) as u16).collect();
+        let g = spline_to(p, &SplineSpec { tables: &plan.gtabs, tab_of: Some(&tab_of), in_frac: FN + FDW, val_bits: st.ab_vb }, a, 20, st.g_out);
+        (beta, g)
+    }
+    fn rsqrt_wide(p: &mut Party, s: &RsqrtSite, w: &Aw<Self>) -> Aw<Self> {
+        rsqrt_wide_fallback(p, s, w)
     }
     fn decay_window(p: &mut Party, dlt: &Aw<Self>) {
         // layer.rs: with w = dlt 2^20 + 4092 2^20 - 1, honest dlt in (-4092, 4) gives w in [0, 2^32), and anything
@@ -74,9 +90,43 @@ impl BlockRing for Fp61 {
 
 impl BlockRing for Zm {
     /// `spline_to_v2` (rnsspline.rs): the input opened as `trunc_rns` opens it, the pair-seeded two-plane key, the output
-    /// truncated by `trunc_rns`. No input check is added: see the module doc on spline windows.
+    /// truncated by `trunc_rns`, with guard-bucket out-of-window abort.
     fn spline_to(p: &mut Party, spec: &SplineSpec, x: &Aw<Self>, out_frac: u32, out_int_bits: u32) -> Aw<Self> {
         (&p.spline_to_v2(spec, &x.to_au2(), out_frac, out_int_bits)).into()
+    }
+    fn gates_beta_g(p: &mut Party, plan: &Plan, b: &Aw<Self>, a: &Aw<Self>, t: usize, st: &Sites) -> (Aw<Self>, Aw<Self>) {
+        let n = t * NV;
+        let mut tables = Vec::with_capacity(NV + 1);
+        tables.push(plan.sigmoid.clone());
+        tables.extend(plan.gtabs.iter().cloned());
+        let mut tab_of = vec![0u16; 2 * n];
+        for i in 0..n {
+            tab_of[n + i] = (i % NV + 1) as u16;
+        }
+        let mut ba = b.clone();
+        ba.extend(a);
+        tally::<Zm>(p, "spline", 2 * n, 0);
+        let y_q = p.spline_v2(&SplineSpec { tables: &tables, tab_of: Some(&tab_of), in_frac: FN + FDW, val_bits: st.ab_vb }, &ba.to_au2());
+        let mut y_aw: Aw<Zm> = (&y_q).into();
+        // Scale `beta` (in `[0, 1]` at `Q46`) locally by `16` so both `beta -> 2^24` and `g -> 2^20` share one `>> 26` truncation.
+        let s16 = Zm::from_i128(16);
+        for i in 0..n {
+            y_aw.v[i] = Zm::mul(y_aw.v[i], s16);
+            y_aw.m[i] = Zm::mul(y_aw.m[i], s16);
+        }
+        let ob = plan.sigmoid.out_bits;
+        let vb = ob + (st.beta_out + 4).max(st.g_out);
+        let y_tr = tv(p, &y_aw, vb, ob - 20);
+        (y_tr.range(0..n), y_tr.range(n..2 * n))
+    }
+    fn rsqrt_wide(p: &mut Party, s: &RsqrtSite, w: &Aw<Self>) -> Aw<Self> {
+        if s.newton > 2 {
+            // Wide dynamic range (e.g. rs_qk, rs_g): exponent-seeded multi-scale spline_v2 + 2 Newton steps.
+            let w_min = (2f64).powi(-2 * (s.y_int_bits as i32)) * 1.01;
+            p.rsqrt_exp_zm(w, s.table.width, w_min, s.fw, s.w_val_bits, s.fy, s.y_int_bits, s.fwn)
+        } else {
+            rsqrt_wide_fallback(p, s, w)
+        }
     }
     /// `w = dlt 2^20 + 4092 2^20 - 1`, `range_check_rns_split(w, 32, 2)`: honest `dlt in (-4092, 4)` gives
     /// `w in [0, 2^32)`, accepted for every mask; anything accepted has `w > -3 2^30`, i.e. `dlt > -4092 - 3072 = -7164`,
@@ -231,7 +281,7 @@ pub fn rotate_r<R: Ring>(x: &Aw<R>, t: usize, signs: &[i8]) -> Aw<R> {
 }
 
 pub fn gemm_r<R: Ring>(proj: &ProjR, x: &Aw<R>, t: usize) -> Aw<R> {
-    x.lin(|v| linear::gemm::<Fp61>(&proj.codes, &proj.q, proj.n, proj.k, v, t), |v| linear::gemm::<Fm61>(&proj.codes, &proj.q, proj.n, proj.k, v, t))
+    R::ternary_gemm(&proj.codes, &proj.q, proj.n, proj.k, x, t)
 }
 
 fn dense_r<R: Ring>(x: &Aw<R>, t: usize, w: &[i64], rows: usize, cols: usize) -> Aw<R> {
@@ -350,8 +400,13 @@ fn tvd<R: Ring>(p: &mut Party, x: &Aw<R>, vb: u32, s: u32, d: Option<usize>) -> 
     R::trunc(p, x, vb, s, d)
 }
 
-/// `layer::rsqrt_wide`: spline initial guess, then Newton steps `y <- y (3 - w y^2) / 2`.
+/// `layer::rsqrt_wide`: spline initial guess (or exponent-seeded multi-scale `rsqrt_exp_zm` for wide sites on `Zm`),
+/// then Newton steps `y <- y (3 - w y^2) / 2`.
 pub fn rsqrt_wide_r<R: BlockRing>(p: &mut Party, s: &RsqrtSite, w: &Aw<R>) -> Aw<R> {
+    R::rsqrt_wide(p, s, w)
+}
+
+fn rsqrt_wide_fallback<R: BlockRing>(p: &mut Party, s: &RsqrtSite, w: &Aw<R>) -> Aw<R> {
     let tables = [s.table.clone()];
     let spec = SplineSpec { tables: &tables, tab_of: None, in_frac: s.fw, val_bits: s.w_val_bits };
     let mut y = spline_to(p, &spec, w, s.fy, s.y_int_bits);
@@ -451,10 +506,7 @@ fn gdn_front_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, x0: &Aw<R>,
 
     // ---- gates ----
     p.stage("gates_beta_g");
-    let tsg = [plan.sigmoid.clone()];
-    let beta = spline_to(p, &SplineSpec { tables: &tsg, tab_of: None, in_frac: FN + FDW, val_bits: st.ab_vb }, &b, 24, st.beta_out);
-    let tab_of: Vec<u16> = (0..t * NV).map(|i| (i % NV) as u16).collect();
-    let g = spline_to(p, &SplineSpec { tables: &plan.gtabs, tab_of: Some(&tab_of), in_frac: FN + FDW, val_bits: st.ab_vb }, &a, 20, st.g_out);
+    let (beta, g) = R::gates_beta_g(p, plan, &b, &a, t, st);
     trc(p, trace, "beta", 24, &beta);
     trc(p, trace, "g", 20, &g);
     GdnFront { qkv, z, qkn, v, beta, g }

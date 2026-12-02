@@ -36,7 +36,18 @@ impl<R: Arith> Clone for RepR<R> {
     }
 }
 
+impl<R: Arith> Default for RepR<R> {
+    fn default() -> Self {
+        Self { own: Vec::new(), next: Vec::new(), sum: Vec::new() }
+    }
+}
+
 impl<R: Arith> RepR<R> {
+    pub fn extend(&mut self, o: &Self) {
+        self.own.extend_from_slice(&o.own);
+        self.next.extend_from_slice(&o.next);
+        self.sum.extend_from_slice(&o.sum);
+    }
     pub fn range(&self, r: std::ops::Range<usize>) -> Self {
         Self { own: self.own[r.clone()].to_vec(), next: self.next[r.clone()].to_vec(), sum: self.sum[r].to_vec() }
     }

@@ -16,6 +16,7 @@
 //! Fixed point (fraction bits): inputs `x'` at `2^24` and `2^20`, gate at `2^17`, up at `2^18`, scores at `2^18`; every output at
 //! `2^24`.
 
+use super::mpc::ring::{Arith, Aw, Fm61, Fp61, Plane, Ring, Zm};
 use super::mpc::*;
 use dark_nonlin::field61::{fp61_add, fp61_mul, fp61_sub};
 use dark_nonlin::vec_spline3pc::VecSplineTable;
@@ -74,6 +75,7 @@ pub struct Rsqrt {
     pub fy: u32,
     pub y_int: u32,
     pub newton: usize,
+    pub log2_inv_vmin: u32,
 }
 
 impl Rsqrt {
@@ -85,7 +87,14 @@ impl Rsqrt {
         // from y_0 = 1 to within 1/3 of v^-1/2 <= 2^(log2_inv_vmin / 2): factor >= 4/3 per step while y^2 v <= 1/3...
         // conservatively log_{1.5}(2^(y_int)) steps of growth, then quadratic convergence (e <- 1.5 e^2) from e <= 1/3
         let grow = ((y_int as f64) / 1.5f64.log2()).ceil() as usize;
-        Self { fv, fy, y_int, newton: grow + 6 }
+        Self { fv, fy, y_int, newton: grow + 6, log2_inv_vmin }
+    }
+
+    /// Two-plane exponent-seeded `rsqrt(v)` over `Zm`: multi-scale `spline_v2_with_flag` seed + 2 Newton steps
+    /// (`~16-22` online rounds instead of up to 443+ rounds of unseeded Newton).
+    pub fn eval_zm(&self, p: &mut Party, v: &Aw<Zm>) -> Aw<Zm> {
+        let w_min = (2f64).powi(-(self.log2_inv_vmin as i32));
+        p.rsqrt_exp_zm(v, 1.0, w_min, self.fv, self.fv + 1, self.fy, self.y_int, 36)
     }
 
     pub fn eval(&self, p: &mut Party, v: &Au) -> Au {
@@ -237,6 +246,98 @@ pub fn soft_max(p: &mut Party, s: &Au, masked: &[bool], len: usize) -> Au {
     let inv = tv(p, &inv, 2 * rs.fy + lw + 1, 2 * rs.fy - 24 + lw); // 1 / sum, at 2^24
     let pr = p.mul_rows(&e, &inv, len); // <= 1, at 2^48
     tv(p, &pr, 49, 24)
+}
+
+// ------------------------------------------------------------------------------------------------------
+// Two-plane Zm ops (`trunc_rns` at 80 B/elem + guard-bucket `spline_v2` + 2-step exponent-seeded `rsqrt_exp_zm`)
+// ------------------------------------------------------------------------------------------------------
+
+fn tv_zm(p: &mut Party, x: &Aw<Zm>, vb: u32, s: u32) -> Aw<Zm> {
+    if s == 0 { x.clone() } else { Zm::trunc(p, x, vb, s, None) }
+}
+
+fn row_sums_p<F: Plane>(x: &[u64], group: usize) -> Vec<u64> {
+    x.chunks_exact(group).map(|c| c.iter().fold(0, |s, &v| F::add(s, v))).collect()
+}
+
+fn row_sums_zm(x: &Aw<Zm>, group: usize) -> Aw<Zm> {
+    x.lin(|v| row_sums_p::<Fp61>(v, group), |v| row_sums_p::<Fm61>(v, group))
+}
+
+fn scale_zm(x: &Aw<Zm>, c: i128) -> Aw<Zm> {
+    let cf = Zm::from_i128(c);
+    Aw { v: x.v.iter().map(|&a| Zm::mul(a, cf)).collect(), m: x.m.iter().map(|&a| Zm::mul(a, cf)).collect() }
+}
+
+/// Two-plane `RMS_SCALE` (`trunc_rns` + 2-step exponent-seeded `Rsqrt::eval_zm`).
+pub fn rms_scale_zm(p: &mut Party, x20: &Aw<Zm>, c: &Aw<Zm>, d: usize) -> Aw<Zm> {
+    let rows = x20.len() / d;
+    assert_eq!(c.len(), rows);
+    let sq = p.square_r(x20); // x'^2 <= 1, at 2^40
+    let ss = row_sums_zm(&sq, d); // <= d 2^40 <= 2^53, at 2^40
+    let ss = tv_zm(p, &ss, 54, 8); // at 2^32, c's scale
+    let w = ss.add(c);
+    let lw = (2 * d).next_power_of_two().trailing_zeros();
+    let inv_wmin_log2 = if d >= 2 { 2 } else { 3 };
+    let rs = Rsqrt::new(32 + lw, lw + inv_wmin_log2);
+    let y = rs.eval_zm(p, &w);
+    let sd = ((d as f64 / (1u64 << lw) as f64).sqrt() * (1u64 << 24) as f64).round() as i128;
+    let ys = scale_zm(&y, sd);
+    tv_zm(p, &ys, rs.y_int + rs.fy + 24 + 1, rs.fy)
+}
+
+/// Two-plane `RMS_NORM` (`trunc_rns` + 2-step exponent-seeded `Rsqrt::eval_zm`).
+pub fn rms_norm_zm(p: &mut Party, x: &Aw<Zm>, x20: &Aw<Zm>, c: &Aw<Zm>, d: usize) -> Aw<Zm> {
+    assert_eq!(x20.len(), x.len());
+    let ys = rms_scale_zm(p, x20, c, d);
+    let pr = p.mul_rows_r(x, &ys, d);
+    let ob = 48 + (((d as f64).sqrt() * 2.0).log2().ceil() as u32) + 1;
+    tv_zm(p, &pr, ob, 24)
+}
+
+/// Two-plane `SILU` (`spline_to_v2` + `trunc_rns`).
+pub fn silu_op_zm(p: &mut Party, g: &Aw<Zm>) -> Aw<Zm> {
+    let t = [silu_table()];
+    let spec = SplineSpec { tables: &t, tab_of: None, in_frac: GATE_FRAC, val_bits: GATE_FRAC + 6 };
+    (&p.spline_to_v2(&spec, &g.to_au2(), OUT_FRAC, 7)).into()
+}
+
+/// Two-plane `SWIGLU` (`spline_to_v2` + 1-round `mul_r` + `trunc_rns`).
+pub fn swiglu_op_zm(p: &mut Party, g: &Aw<Zm>, u: &Aw<Zm>) -> Aw<Zm> {
+    let s = silu_op_zm(p, g);
+    let pr = p.mul_r(&s, u);
+    tv_zm(p, &pr, 42 + 15, 42 - OUT_FRAC)
+}
+
+/// Two-plane `GEGLU` (`spline_to_v2` + 1-round `mul_r` + `trunc_rns`).
+pub fn geglu_op_zm(p: &mut Party, g: &Aw<Zm>, u: &Aw<Zm>) -> Aw<Zm> {
+    let t = [gelu_table()];
+    let spec = SplineSpec { tables: &t, tab_of: None, in_frac: GATE_FRAC, val_bits: GATE_FRAC + 6 };
+    let s: Aw<Zm> = (&p.spline_to_v2(&spec, &g.to_au2(), OUT_FRAC, 7)).into();
+    let pr = p.mul_r(&s, u);
+    tv_zm(p, &pr, 42 + 15, 42 - OUT_FRAC)
+}
+
+/// Two-plane `SOFT_MAX` (`spline_to_v2` + 2-step exponent-seeded `Rsqrt::eval_zm` + `trunc_rns`).
+pub fn soft_max_zm(p: &mut Party, s: &Aw<Zm>, masked: &[bool], len: usize) -> Aw<Zm> {
+    assert_eq!(masked.len(), s.len());
+    let t = [exp_table()];
+    let spec = SplineSpec { tables: &t, tab_of: None, in_frac: SCORE_FRAC, val_bits: SCORE_FRAC + 6 };
+    let idx: Vec<usize> = (0..s.len()).filter(|&i| !masked[i]).collect();
+    let eu: Aw<Zm> = (&p.spline_to_v2(&spec, &s.gather(&idx).to_au2(), OUT_FRAC, 2)).into();
+    let mut e = Aw::<Zm>::zeros(s.len());
+    for (k, &i) in idx.iter().enumerate() {
+        e.v[i] = eu.v[k];
+        e.m[i] = eu.m[k];
+    }
+    let sum = row_sums_zm(&e, len);
+    let lw = (2 * len).next_power_of_two().max(2).trailing_zeros();
+    let rs = Rsqrt::new(OUT_FRAC + lw, lw);
+    let y = rs.eval_zm(p, &sum);
+    let inv = p.square_r(&y);
+    let inv = tv_zm(p, &inv, 2 * rs.fy + lw + 1, 2 * rs.fy - 24 + lw);
+    let pr = p.mul_rows_r(&e, &inv, len);
+    tv_zm(p, &pr, 49, 24)
 }
 
 #[cfg(test)]

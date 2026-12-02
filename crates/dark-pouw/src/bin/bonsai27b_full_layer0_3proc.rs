@@ -160,7 +160,8 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
         }
     }
     if let Some(spec) = arg(args, "--lora") {
-        return lora_custodian(p, threads, &spec, t_off);
+        let two_plane = !args.iter().any(|a| a == "--trunc-bits");
+        return lora_custodian(p, threads, &spec, two_plane, t_off);
     }
     if args.iter().any(|a| a == "--full-model") {
         let nl: usize = arg(args, "--layers").map(|s| s.parse().map_err(|_| "bad --layers")).transpose()?.unwrap_or(64);
@@ -209,7 +210,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
         anc.leak_one_non_ancestor()?;
     }
     let t_pre = Instant::now();
-    if p.dealer_free {
+    if p.dealer_free && block == Block::Bits {
         p.net.set_stage("preprocess");
         p.preprocess_splines(&layer::spline_schedule_tree(&plan, &anc));
         // Dealer-free truncation masks per dealer (counts from an earlier run's masks_used).
@@ -292,7 +293,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
         p.tamper_fired(),
         p.dealer_free,
         block,
-        if p.trunc_dual { "dual" } else { "bits" },
+        if block == Block::TwoPlane { "rns" } else if p.trunc_dual { "dual" } else { "bits" },
         p.rns_truncated,
         p.rns_stat_dist,
         p.range_checked,
@@ -304,7 +305,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
         p.comp_ms.iter().map(|(k, v)| format!("\"{k}\":{v:.1}")).collect::<Vec<_>>().join(","),
         p.masks_used,
         p.masks_inline,
-        if p.spline_dual || p.dealer_free { "dual" } else { "bits" },
+        if block == Block::TwoPlane { "v2" } else if p.spline_dual || p.dealer_free { "dual" } else { "bits" },
         p.spline_bound,
         p.dkg_ms,
         p.ggm.backend(),
@@ -331,8 +332,10 @@ enum Block {
     TwoPlane,
 }
 
-/// Options the ring-generic block does not implement.
-const GENERIC_UNSUPPORTED: [&str; 7] = ["--dealer-free", "--fold-norm", "--norm-defer-in", "--trunc-dual", "--spline-dual", "--suite", "--suite-modeb"];
+/// Options `--fp61-generic` does not implement.
+const FP61_GENERIC_UNSUPPORTED: [&str; 7] = ["--dealer-free", "--fold-norm", "--norm-defer-in", "--trunc-dual", "--spline-dual", "--suite", "--suite-modeb"];
+/// Options the two-plane block does not implement (`--dealer-free` IS supported via `trunc_rns` + PCG `pcg_corr_r` / `poly_check2` / `batch_zero2`).
+const TWO_PLANE_UNSUPPORTED: [&str; 6] = ["--fold-norm", "--norm-defer-in", "--trunc-dual", "--spline-dual", "--suite", "--suite-modeb"];
 
 /// The block a run uses, from its arguments and modes; refuses, never falls back, on a combination the chosen block does
 /// not implement.
@@ -345,7 +348,7 @@ fn block_kind(args: &[String], modes: &[&str]) -> Result<Block, String> {
         if let Some(m) = modes.iter().find(|&&m| m != "a") {
             return Err(format!("--fp61-generic: the ring-generic block covers mode a only, not --mode {m} (pass --mode a)"));
         }
-        if let Some(o) = GENERIC_UNSUPPORTED.iter().find(|o| has(o)) {
+        if let Some(o) = FP61_GENERIC_UNSUPPORTED.iter().find(|o| has(o)) {
             return Err(format!("--fp61-generic: the ring-generic block does not implement {o}"));
         }
         return Ok(Block::Fp61Generic);
@@ -358,7 +361,7 @@ fn block_kind(args: &[String], modes: &[&str]) -> Result<Block, String> {
         let what = if modes.len() > 1 { format!("--mode {} (the default without --mode is a and b)", modes.join(",")) } else { format!("--mode {m}") };
         return Err(format!("{what}: the two-plane block (the default) covers modes a and b only; {fix}"));
     }
-    if let Some(o) = GENERIC_UNSUPPORTED.iter().find(|o| has(o)) {
+    if let Some(o) = TWO_PLANE_UNSUPPORTED.iter().find(|o| has(o)) {
         return Err(format!("{o} is not implemented by the two-plane block (the default); {fix}"));
     }
     if let Some(c) = arg(args, "--tamper").or_else(|| arg(args, "--deviate").map(|d| d.split(':').next().unwrap_or("").to_string())) {
@@ -1237,7 +1240,15 @@ fn client_main(args: &[String]) -> Result<(), String> {
         "{{\n\"benchmark\":\"bonsai27b_full_layer0_3proc\",\n\"model\":\"Ternary-Bonsai-2.5-27B layer 0 (Gated-DeltaNet + SwiGLU), real weights\",\n\"prompt\":{:?},\n\"tokens\":{t},\n\"distinct_tokens\":{},\n\"processes\":\"client + 3 custodian OS processes (self-exec) over UnixStream; mode b adds a miner process\",\n\"threads_per_process\":{threads},\n\"trace_openings_to_client\":{trace},\n\"reference\":\"f64 forward of the same weights (transformers Qwen3_5GatedDeltaNet semantics, recurrent gated delta rule)\",\n\"reference_ms\":{ref_ms:.1},\n\"spline_correlations\":\"{}\",\n\"malicious_dealer_onehot_test\":{{\"tokens\":{},\"blended_key\":\"(1-delta) e_alpha + delta e_alpha+1, unit sum preserved\",\"rejected_by_custodians\":{tamper_rejected}}},\n\"modes\":[\n{}\n]\n}}\n",
         PROMPT,
         tag_counts.len(),
-        if dealer_free { "dealer-free (dark_nonlin::dpf_dkg3; the call's dealer is the helper and deals only the one-hot check tuples)" } else { "rotating dealer" },
+        if dealer_free && two_plane {
+            "two-plane rns_trunc + dealer-free PCG correlations (pcg_corr_r / poly_check2 / batch_zero2) with rotating spline_v2 helper"
+        } else if dealer_free {
+            "dealer-free (dark_nonlin::dpf_dkg3; the call's dealer is the helper and deals only the one-hot check tuples)"
+        } else if two_plane {
+            "two-plane rns_trunc + spline_v2 (guard-bucket verified) + rotating dealer"
+        } else {
+            "rotating dealer"
+        },
         t.min(4),
         modes_json.join(",\n"),
     );
@@ -1262,50 +1273,65 @@ fn parse_lora(spec: &str) -> Result<[usize; 4], String> {
     Ok(d)
 }
 
-/// Custodian side of one private-LoRA call: receive 3-way additive shares of `X (T x K)`, `A (K x r)`,
-/// `B (r x N)`, authenticate them in one `auth3`, hand the dealer's shares to the pair, `XA = matmul_pair(X, A)`,
-/// `Y = matmul_pair(XA, B)` (dealer [`LORA_DEALER`] for both, so `XA` is already pair-held), one batched MAC
-/// check, then open `Y` and its MAC shares to the client. Nothing of the model checkpoint is loaded.
-fn lora_custodian(mut p: Party, threads: usize, spec: &str, t_off: Instant) -> Result<(), String> {
+/// Custodian side of one private-LoRA call (`Y = X A B`) over ring `R` (`Zm` default, `Fp61` with `--trunc-bits`):
+///
+/// Setup (before `READY`): receive static adapter shares `A (K x r)`, `B (r x N)` via zero-round `RHOS` masked input,
+/// hand them to `LORA_DEALER`'s pair, and (in dealt mode) pre-mask them once via [`Party::cache_right_r`] + `flush()`,
+/// so online queries move ZERO bytes for `A` or `B`.
+///
+/// Online (after `READY`): receive `X (T x K)` via `RHOS`, compute `XA = X A` (1 online round, folding `d`'s handover)
+/// and `Y = (XA) B` (1 online round) via [`Party::matmul_cached_right_r`] (or dealer-free PCG [`Party::matmul_3way_r`]
+/// when `--dealer-free`), flush MAC checks, and open `Y` with zero-`Delta`-leak `MAC2`.
+fn lora_custodian_r<R: mpc::ring::Ring>(mut p: Party, threads: usize, spec: &str, t_off: Instant) -> Result<(), String> {
     let [t, k, r, n] = parse_lora(spec)?;
     let id = p.id;
-    let setup_ms = t_off.elapsed().as_secs_f64() * 1e3;
-    p.net.client.send(b"READY").map_err(|e| e.to_string())?;
-    let msg = p.net.client.recv().map_err(|e| e.to_string())?;
-    if msg.len() < 32 {
-        return Err("lora: short client input".into());
+    let hdr_msg = p.net.client.recv().map_err(|e| e.to_string())?;
+    if hdr_msg.len() != 32 {
+        return Err("lora: bad dimension header".into());
     }
-    let hdr = dec_u64(&msg[..32]);
+    let hdr = dec_u64(&hdr_msg);
     if hdr != [t as u64, k as u64, r as u64, n as u64] {
         return Err(format!("lora: client input dims {hdr:?} do not match --lora {spec}"));
     }
     let (tk, kr, rn) = (t * k, k * r, r * n);
-    let body = dec_u64(&msg[32..]);
-    drop(msg);
-    if body.len() != tk + kr + rn {
-        return Err(format!("lora: client sent {} elements, expected {}", body.len(), tk + kr + rn));
-    }
+    p.net.set_stage("setup_adapter");
+    let ab = p.recv_masked_input_r::<R>(kr + rn, "lora/ab")?;
+    let ab_pair = p.to_pair_r(&ab, LORA_DEALER);
+    let (a_mat, b_mat) = (ab_pair.range(0..kr), ab_pair.range(kr..kr + rn));
+    let cached = if !p.dealer_free {
+        let ca = p.cache_right_r(LORA_DEALER, &a_mat, k, r);
+        let cb = p.cache_right_r(LORA_DEALER, &b_mat, r, n);
+        Some((ca, cb))
+    } else {
+        None
+    };
+    p.flush();
+    let setup_ms = t_off.elapsed().as_secs_f64() * 1e3;
+    p.net.client.send(b"READY").map_err(|e| e.to_string())?;
     let t_on = Instant::now();
-    p.net.set_stage("lora_auth3");
-    let all = p.auth3(&body);
-    drop(body);
-    p.net.set_stage("lora_to_pair");
-    let all = p.to_pair(&all, LORA_DEALER);
-    let (x, a, b) = (all.range(0..tk), all.range(tk..tk + kr), all.range(tk + kr..tk + kr + rn));
-    drop(all);
+    p.net.set_stage("lora_input");
+    let x = p.recv_masked_input_r::<R>(tk, "lora/x")?;
     p.net.set_stage("lora_xa");
-    let xa = p.matmul_pair(LORA_DEALER, &[x], &[a], t, k, r, false).pop().unwrap();
+    let xa = if let Some((ca, _)) = &cached {
+        p.matmul_cached_right_r(&x, ca, t, false)
+    } else {
+        p.matmul_3way_r(LORA_DEALER, &[x], &[a_mat], t, k, r, false, true, "mm_triple", "matmul_open", "mm_mac_corr", 0).pop().unwrap()
+    };
     p.net.set_stage("lora_xab");
-    let y = p.matmul_pair(LORA_DEALER, &[xa], &[b], t, r, n, false).pop().unwrap();
+    let y = if let Some((_, cb)) = &cached {
+        p.matmul_cached_right_r(&xa, cb, t, true)
+    } else {
+        p.matmul_3way_r(LORA_DEALER, &[xa], &[b_mat], t, r, n, true, true, "mm_triple", "matmul_open", "mm_mac_corr", 0).pop().unwrap()
+    };
     p.net.set_stage("lora_mac_check");
     p.flush();
     p.net.set_stage("lora_output");
     let mut yv = y.v.clone();
-    if p.fire("output") {
-        yv[0] = fp61_add(yv[0], TAMPER_DELTA);
+    if p.fire("output") && !yv.is_empty() {
+        yv[0] = R::add(yv[0], R::from_i128(TAMPER_DELTA as i128));
     }
-    p.open_to_client("y", 0, &yv);
-    p.send_output_macs(&y);
+    p.open_to_client_r::<R>("y", 0, &yv);
+    p.send_output_macs_r::<R>(&y);
     let online_ms = t_on.elapsed().as_secs_f64() * 1e3;
     p.net.set_stage("done");
     let lora_stages: Vec<(&String, &StageStat)> = p.net.stats.iter().filter(|(k, _)| k.starts_with("lora_")).collect();
@@ -1319,13 +1345,17 @@ fn lora_custodian(mut p: Party, threads: usize, spec: &str, t_off: Instant) -> R
         .map(|(k, s)| format!("\"{k}\":{{\"ms\":{:.1},\"online_sent\":{},\"offline_sent\":{},\"rounds\":{},\"exchanges\":{}}}", s.ms, s.online_sent, s.offline_sent, s.rounds, s.exchanges))
         .collect();
     let peer = p.net.peer_bytes();
+    let ring_name = if R::BYTES == 16 { "zm" } else { "fp61" };
     let json = format!(
-        "{{\"id\":{id},\"threads\":{threads},\"setup_ms\":{setup_ms:.1},\"online_ms\":{online_ms:.1},\"online_sent_total\":{on},\"offline_sent_total\":{off},\"rounds_total\":{rounds},\
-\"mac_checked_openings\":{},\"sacrifice_residuals\":{},\"reauthenticated_elements\":{},\"checks\":{{\"mac\":{},\"sacrifice\":{}}},\"tamper\":{:?},\"tamper_fired\":{},\
+        "{{\"id\":{id},\"ring\":\"{ring_name}\",\"cached_adapters\":{},\"dealer_free\":{},\"threads\":{threads},\"setup_ms\":{setup_ms:.1},\"online_ms\":{online_ms:.1},\"online_sent_total\":{on},\"offline_sent_total\":{off},\"rounds_total\":{rounds},\
+\"mac_checked_openings\":{},\"sacrifice_residuals\":{},\"reauthenticated_elements\":{},\"dealt_correlation_elements\":{},\"checks\":{{\"mac\":{},\"sacrifice\":{}}},\"tamper\":{:?},\"tamper_fired\":{},\
 \"peer_bytes\":[{}],\"client_bytes\":{{\"sent\":{},\"recv\":{}}},\"stages\":{{{}}}}}",
+        cached.is_some(),
+        p.dealer_free,
         p.mac_checked,
         p.sacrificed,
         p.reauthed,
+        p.dealt_elements.load(std::sync::atomic::Ordering::Relaxed),
         p.checks.mac,
         p.checks.sacrifice,
         p.tamper.clone().unwrap_or_default(),
@@ -1337,6 +1367,14 @@ fn lora_custodian(mut p: Party, threads: usize, spec: &str, t_off: Instant) -> R
     );
     p.net.client.send(format!("STATS{json}").as_bytes()).map_err(|e| e.to_string())?;
     Ok(())
+}
+
+fn lora_custodian(p: Party, threads: usize, spec: &str, two_plane: bool, t_off: Instant) -> Result<(), String> {
+    if two_plane {
+        lora_custodian_r::<mpc::ring::Zm>(p, threads, spec, t_off)
+    } else {
+        lora_custodian_r::<mpc::ring::Fp61>(p, threads, spec, t_off)
+    }
 }
 
 struct LoraRun {
@@ -1387,25 +1425,15 @@ fn lora_reference(x: &[i64], a: &[i64], b: &[i64], [t, k, r, n]: [usize; 4]) -> 
     y
 }
 
-/// One client + 3 custodian-process run of the private-LoRA call. `Err("CUSTODIAN_ABORT ...")` when a custodian
-/// aborts, `Err("CLIENT_MAC_REJECT")` when the client's output check fails and MAC checks are not weakened.
-fn lora_run(dims: [usize; 4], threads: usize, tamper: Option<(&str, usize)>, weaken: Option<&str>) -> Result<LoraRun, String> {
+/// One client + 3 custodian-process run of the private-LoRA call (`Zm` default, `Fp61` with `two_plane = false`).
+fn lora_run_r<R: mpc::ring::Ring>(dims: [usize; 4], threads: usize, dealer_free: bool, tamper: Option<(&str, usize)>, weaken: Option<&str>) -> Result<LoraRun, String> {
     let [t, k, r, n] = dims;
     assert!((k * r) as f64 * 127f64.powi(3) < (P61 / 2) as f64, "|XAB| bound exceeds the signed Fp61 range");
-    // Client inputs and their exact product (not timed).
     let mut rng = Stream::new(&urandom32(), "client/lora/values", 0);
     let (xv, av, bv) = (int8_matrix(&mut rng, t * k), int8_matrix(&mut rng, k * r), int8_matrix(&mut rng, r * n));
     let yref = lora_reference(&xv, &av, &bv, dims);
-    let mut s0 = Stream::new(&urandom32(), "client/lora/share0", 0);
-    let mut s1 = Stream::new(&urandom32(), "client/lora/share1", 0);
-    let total = t * k + k * r + r * n;
-    let mut sh: [Vec<u64>; 3] = std::array::from_fn(|_| Vec::with_capacity(total));
-    for &v in xv.iter().chain(&av).chain(&bv) {
-        let (a, b) = (s0.fp(), s1.fp());
-        sh[0].push(a);
-        sh[1].push(b);
-        sh[2].push(fp61_sub(fp61_sub(fp_from_i128(v as i128), a), b));
-    }
+    let ab_ring: Vec<R::E> = av.iter().chain(&bv).map(|&v| R::from_i128(v as i128)).collect();
+    let x_ring: Vec<R::E> = xv.iter().map(|&v| R::from_i128(v as i128)).collect();
     drop((xv, av, bv));
     let spec = format!("{t},{k},{r},{n}");
     let dir = std::env::temp_dir().join(format!("b3p-lora-{}-{}", std::process::id(), urandom32()[..6].iter().map(|b| format!("{b:02x}")).collect::<String>()));
@@ -1417,6 +1445,12 @@ fn lora_run(dims: [usize; 4], threads: usize, tamper: Option<(&str, usize)>, wea
     for i in 0..3 {
         let mut c = Command::new(&exe);
         c.args(["--custodian", &i.to_string(), "--dir"]).arg(&dir).args(["--lora", &spec, "--threads", &threads.to_string()]);
+        if R::BYTES == 8 {
+            c.arg("--trunc-bits");
+        }
+        if dealer_free {
+            c.arg("--dealer-free");
+        }
         if let Some((class, who)) = tamper {
             if who == i {
                 c.args(["--tamper", class]);
@@ -1433,7 +1467,6 @@ fn lora_run(dims: [usize; 4], threads: usize, tamper: Option<(&str, usize)>, wea
         }
         let _ = std::fs::remove_dir(dir);
     };
-    // A custodian aborted: stop the processes this client started (by their own handles) and report it.
     let abort = |children: &mut Vec<Child>, what: String| -> String {
         let mut codes = Vec::new();
         for c in children.iter_mut() {
@@ -1453,6 +1486,16 @@ fn lora_run(dims: [usize; 4], threads: usize, tamper: Option<(&str, usize)>, wea
         links[id] = Some(l);
     }
     let mut links: Vec<Link> = links.into_iter().map(Option::unwrap).collect();
+    let hdr = enc_u64(&[t as u64, k as u64, r as u64, n as u64]);
+    for l in links.iter_mut() {
+        if let Err(e) = l.send(&hdr) {
+            return Err(abort(&mut children, format!("hdr send: {e}")));
+        }
+    }
+    let ab_rho_ok = match mpc::client_masked_input_r::<R>(&mut links, &ab_ring) {
+        Ok(ok) => ok,
+        Err(e) => return Err(abort(&mut children, e)),
+    };
     for l in links.iter_mut() {
         match l.recv() {
             Ok(m) if m == b"READY" => {}
@@ -1461,31 +1504,27 @@ fn lora_run(dims: [usize; 4], threads: usize, tamper: Option<(&str, usize)>, wea
         }
     }
     let t_online = Instant::now();
-    for (i, l) in links.iter_mut().enumerate() {
-        let mut msg = enc_u64(&[t as u64, k as u64, r as u64, n as u64]);
-        msg.extend_from_slice(&enc_u64(&sh[i]));
-        if let Err(e) = l.send(&msg) {
-            return Err(abort(&mut children, format!("input send: {e}")));
-        }
-    }
-    drop(sh);
+    let x_rho_ok = match mpc::client_masked_input_r::<R>(&mut links, &x_ring) {
+        Ok(ok) => ok,
+        Err(e) => return Err(abort(&mut children, e)),
+    };
     let recv_all = |links: &mut Vec<Link>| -> Result<Vec<Vec<u8>>, String> { links.iter_mut().map(|l| l.recv().map_err(|e| e.to_string())).collect() };
     let ys = match recv_all(&mut links) {
         Ok(m) => m,
         Err(e) => return Err(abort(&mut children, format!("output: {e}"))),
     };
-    let mut y_field = vec![0u64; t * n];
+    let mut y_ring = vec![R::zero(); t * n];
     for m in &ys {
         let tl = u32::from_le_bytes(m[..4].try_into().unwrap()) as usize;
         if &m[4..4 + tl] != b"y" {
             return Err(abort(&mut children, "unexpected opening tag".into()));
         }
-        let sv = dec_u64(&m[8 + tl..]);
+        let sv = R::dec(&m[8 + tl..]);
         if sv.len() != t * n {
             return Err(abort(&mut children, format!("output share has {} elements, expected {}", sv.len(), t * n)));
         }
-        for (acc, v) in y_field.iter_mut().zip(sv) {
-            *acc = fp61_add(*acc, v);
+        for (acc, v) in y_ring.iter_mut().zip(sv) {
+            *acc = R::add(*acc, v);
         }
     }
     let macs = match recv_all(&mut links) {
@@ -1493,7 +1532,7 @@ fn lora_run(dims: [usize; 4], threads: usize, tamper: Option<(&str, usize)>, wea
         Ok(_) => return Err(abort(&mut children, "expected MAC2".into())),
         Err(e) => return Err(abort(&mut children, format!("MAC2: {e}"))),
     };
-    let client_mac_ok = client_mac_check(&y_field, &macs);
+    let client_mac_ok = ab_rho_ok && x_rho_ok && mpc::client_verify_output_macs_r::<R>(&y_ring, &macs);
     let online_ms = t_online.elapsed().as_secs_f64() * 1e3;
     let stats = match recv_all(&mut links) {
         Ok(m) if m.iter().all(|x| x.starts_with(b"STATS")) => m.iter().map(|x| String::from_utf8_lossy(&x[5..]).to_string()).collect::<Vec<_>>(),
@@ -1509,7 +1548,17 @@ fn lora_run(dims: [usize; 4], threads: usize, tamper: Option<(&str, usize)>, wea
     }
     let wall_ms = t_wall.elapsed().as_secs_f64() * 1e3;
     cleanup(&dir);
-    let mismatches = y_field.iter().zip(&yref).filter(|(&f, &e)| fp_signed(f) != e as i128).count();
+    let y_i128: Vec<i128> = if R::BYTES == 16 {
+        let mut ws = Vec::with_capacity(2 * y_ring.len());
+        R::words(&y_ring, &mut ws);
+        let pinv = dark_nonlin::rns_trunc::p61_inv_mod_m61();
+        ws.chunks_exact(2).map(|w| dark_nonlin::rns_trunc::crt_centered(w[0], w[1], pinv)).collect()
+    } else {
+        let mut ws = Vec::with_capacity(y_ring.len());
+        R::words(&y_ring, &mut ws);
+        ws.into_iter().map(fp_signed).collect()
+    };
+    let mismatches = y_i128.iter().zip(&yref).filter(|(&got, &exp)| got != exp as i128).count();
     let checked = !weaken.unwrap_or("").split(',').any(|w| w == "mac");
     if checked && !client_mac_ok {
         return Err("CLIENT_MAC_REJECT".into());
@@ -1517,10 +1566,21 @@ fn lora_run(dims: [usize; 4], threads: usize, tamper: Option<(&str, usize)>, wea
     Ok(LoraRun { online_ms, wall_ms, mismatches, client_mac_ok, custodians: stats })
 }
 
+fn lora_run(dims: [usize; 4], threads: usize, two_plane: bool, dealer_free: bool, tamper: Option<(&str, usize)>, weaken: Option<&str>) -> Result<LoraRun, String> {
+    if two_plane {
+        lora_run_r::<mpc::ring::Zm>(dims, threads, dealer_free, tamper, weaken)
+    } else {
+        lora_run_r::<mpc::ring::Fp61>(dims, threads, dealer_free, tamper, weaken)
+    }
+}
+
 /// `--lora-bench`: the private LoRA delta `Y = X A B` (all three secret) in the malicious-secure 3PC, per shape,
-/// with exact-integer correctness, the client's MAC check, per-custodian bytes and rounds, and the two teeth.
+/// with cached static adapter shares (`cache_right_r` + 1-round `matmul_cached_right_r`), `RHOS` masked input,
+/// exact-integer correctness, zero-`Delta`-leak `MAC2`, per-custodian bytes and rounds, and the `matmul_open` tooth.
 fn lora_bench_main(args: &[String]) -> Result<(), String> {
     let threads: usize = arg(args, "--threads").map(|s| s.parse().unwrap()).unwrap_or(2);
+    let two_plane = !args.iter().any(|a| a == "--trunc-bits");
+    let dealer_free = args.iter().any(|a| a == "--dealer-free");
     let json_path = arg(args, "--json").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../validation/results/lora_3pc_bench.json"));
     let configs: Vec<[usize; 4]> = match arg(args, "--lora-configs") {
         Some(s) => s.split(';').map(parse_lora).collect::<Result<_, _>>()?,
@@ -1535,22 +1595,15 @@ fn lora_bench_main(args: &[String]) -> Result<(), String> {
     println!("{:>4} {:>6} {:>3} {:>5} {:>10} {:>38} {:>38} {:>12} {:>5}", "T", "K", "r", "N", "online ms", "online sent per custodian (B)", "offline sent per custodian (B)", "rounds", "mism");
     for dims in &configs {
         let [t, k, r, n] = *dims;
-        let run = lora_run(*dims, threads, None, None)?;
+        let run = lora_run(*dims, threads, two_plane, dealer_free, None, None)?;
         assert_eq!(run.mismatches, 0, "honest LoRA run {dims:?}: reconstructed Y differs from the exact i128 product");
         assert!(run.client_mac_ok, "honest LoRA run {dims:?}: client MAC check failed");
         let (on, off, rd) = (per_cust(&run, "online_sent_total"), per_cust(&run, "offline_sent_total"), per_cust(&run, "rounds_total"));
         let f = |v: &[f64]| v.iter().map(|x| format!("{x:.0}")).collect::<Vec<_>>().join("/");
         println!("{t:>4} {k:>6} {r:>3} {n:>5} {:>10.1} {:>38} {:>38} {:>12} {:>5}", run.online_ms, f(&on), f(&off), f(&rd), run.mismatches);
-        // Computed, not measured: payload bytes per call that fixed weights would no longer move if `A` and `B`
-        // were authenticated, pair-held and Beaver-masked once (mask reused, `F_A = A - mask_A` and
-        // `F_B = B - mask_B` opened once). Frame headers are excluded.
-        let w = 8 * (k * r + r * n) as u64;
-        let save_on = [w + 2 * w, w + w, w + w]; // auth3 (each) + to_pair (dealer 0) / F openings (pair 1, 2)
-        let save_off = [w, 0, 0]; // dealer's MAC corrections for the weight masks
         rows.push(format!(
             "{{\"T\":{t},\"K\":{k},\"r\":{r},\"N\":{n},\"online_ms\":{:.1},\"wall_ms\":{:.1},\"mismatches\":{},\"client_mac_ok\":{},\
-\"online_sent_per_custodian\":[{}],\"offline_sent_per_custodian\":[{}],\"rounds_per_custodian\":[{}],\
-\"computed_weight_reuse_savings_not_measured\":{{\"online_payload_bytes_per_custodian\":[{}],\"offline_payload_bytes_per_custodian\":[{}]}},\"custodians\":[{}]}}",
+\"online_sent_per_custodian\":[{}],\"offline_sent_per_custodian\":[{}],\"rounds_per_custodian\":[{}],\"custodians\":[{}]}}",
             run.online_ms,
             run.wall_ms,
             run.mismatches,
@@ -1558,17 +1611,12 @@ fn lora_bench_main(args: &[String]) -> Result<(), String> {
             f(&on).replace('/', ","),
             f(&off).replace('/', ","),
             f(&rd).replace('/', ","),
-            save_on.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","),
-            save_off.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","),
             run.custodians.join(","),
         ));
     }
-    // Teeth: custodian 1 is the leading pair holder of dealer 0, so it opens a wrong share of `E = X - mask` in
-    // the first product. Real checks must abort; with `--weaken mac` (custodian and client MAC checks off) the
-    // run must complete with a wrong Y.
     let fired = |r: &LoraRun| r.custodians.iter().any(|c| c.contains("\"tamper_fired\":true"));
-    let strong = lora_run(tooth_dims, threads, Some(("matmul_open", 1)), None);
-    let weak = lora_run(tooth_dims, threads, Some(("matmul_open", 1)), Some("mac"));
+    let strong = lora_run(tooth_dims, threads, two_plane, dealer_free, Some(("matmul_open", 1)), None);
+    let weak = lora_run(tooth_dims, threads, two_plane, dealer_free, Some(("matmul_open", 1)), Some("mac"));
     let strong_aborts = matches!(&strong, Err(e) if e.starts_with("CUSTODIAN_ABORT"));
     let (weak_ok, weak_fired, weak_mism, weak_client_mac) = match &weak {
         Ok(w) => (true, fired(w), w.mismatches, Some(w.client_mac_ok)),
@@ -1577,13 +1625,14 @@ fn lora_bench_main(args: &[String]) -> Result<(), String> {
     let tooth = strong_aborts && weak_ok && weak_fired && weak_mism > 0;
     println!("tooth matmul_open (custodian 1) at {tooth_dims:?}: real checker {}, weakened (-mac) {} with {weak_mism} wrong Y entries (fired {weak_fired}; client MAC check, not enforced, says {weak_client_mac:?}) -> {}", match &strong { Err(e) => format!("REJECTS ({e})"), Ok(_) => "ACCEPTS".into() }, if weak_ok { "accepts" } else { "rejects" }, if tooth { "tooth" } else { "FAIL" });
     let [tt, tk, tr, tn] = tooth_dims;
+    let ring_label = if two_plane { "Zm (Fp61 x Fm61)" } else { "Fp61" };
     let json = format!(
-        "{{\n\"benchmark\":\"lora_3pc_bench\",\n\"computation\":\"Y = X A B over Fp61, X (T x K), A (K x r), B (r x N) all secret, random INT8 entries (|v| <= 127), exact integer check\",\n\
-\"protocol\":\"3 custodian OS processes over UnixStream, at most one actively malicious, abort; one auth3 of all inputs, to_pair to custodians 1,2 (dealer 0), matmul_pair(X,A) then matmul_pair(XA,B) with dealer 0 (dealt MACs, triple sacrifice), one batched MAC check, open Y and MAC shares to the client\",\n\
-\"threads_per_custodian\":{threads},\n\
-\"notes\":[\"online_ms runs from the first input byte sent to the client MAC verdict and includes the dealer generating and sending its matrix-Beaver correlations inline (matmul_pair does not preprocess them); offline_sent counts those correlation bytes\",\"bytes are bytes written by each custodian to its peers, including 8-byte frame headers; client link bytes are in custodians[].client_bytes\",\"rounds are Mesh::round() counts per custodian (one per online exchange it takes part in); on one machine over Unix sockets there is no network latency, so add rounds x RTT for a network\",\"matmul_pair masks and opens F = A - mask_A and F = B - mask_B on every call and auth3/to_pair move A and B every call; computed_weight_reuse_savings_not_measured is the payload those would no longer cost with weights authenticated and masked once (computed from the shapes, not measured)\",\"matmul_pair evaluates each single-head product on one thread (par_map over heads only), so --threads does not speed these shapes up\"],\n\
+        "{{\n\"benchmark\":\"lora_3pc_bench\",\n\"computation\":\"Y = X A B over {ring_label}, X (T x K), A (K x r), B (r x N) all secret, random INT8 entries (|v| <= 127), exact integer check\",\n\
+\"protocol\":\"3 custodian OS processes over UnixStream, at most one actively malicious, abort; adapter A, B received via RHOS and pre-masked once in setup (cache_right_r); online X via RHOS (0 custodian rounds), 1-round matmul_cached_right_r(X,A) + 1-round matmul_cached_right_r(XA,B) (0 online adapter bytes), flush + zero-Delta-leak MAC2\",\n\
+\"ring\":\"{}\",\n\"dealer_free\":{dealer_free},\n\"threads_per_custodian\":{threads},\n\
 \"runs\":[\n{}\n],\n\
 \"tooth_matmul_open\":{{\"T\":{tt},\"K\":{tk},\"r\":{tr},\"N\":{tn},\"deviating_custodian\":1,\"deviation\":\"wrong share of E = X - mask in the first matrix Beaver opening\",\"real_checker_outcome\":{:?},\"real_checker_aborts\":{strong_aborts},\"weakened_check_disabled\":\"mac\",\"weakened_accepts\":{weak_ok},\"weakened_tamper_fired\":{weak_fired},\"weakened_wrong_y_entries\":{weak_mism},\"weakened_client_mac_check_unenforced\":{},\"weakened_outcome\":{:?},\"tooth\":{tooth}}}\n}}\n",
+        if two_plane { "zm" } else { "fp61" },
         rows.join(",\n"),
         strong.as_ref().err().cloned().unwrap_or_else(|| "ACCEPTED".into()),
         weak_client_mac.map(|b| b.to_string()).unwrap_or("null".into()),
