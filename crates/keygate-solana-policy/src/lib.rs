@@ -1,0 +1,495 @@
+//! `keygate-solana-policy`: deterministic capability, closed dCBOR action
+//! grammar (`DcborTreeAut`), cumulative drawdown/velocity, and convex
+//! risk-polytope (`A x' <= b`) policy engine for Solana AI agent vaults.
+//!
+//! Every safety property enforced here holds mathematically even when the
+//! untrusted AI agent is 100% compromised by prompt injection:
+//! 1. The agent never possesses Ed25519 private keys.
+//! 2. The agent can only submit closed, zero-free-text typed actions validated
+//!    by [`DcborTreeAut`] (zero arbitrary instructions, accounts, or memos).
+//! 3. Cumulative drawdown from a monotonically ratcheted high-water mark and
+//!    sliding-window + epoch velocity caps stop slow-bleed and burst drains.
+//! 4. Every post-trade portfolio vector `x'` is certified against the owner's
+//!    signed convex risk polytope `A x' <= b` with an explicit slack & Farkas
+//!    dual consistency witness.
+
+pub mod policy;
+pub mod polytope;
+pub mod schema;
+
+pub use policy::{
+    broker_action_signing_digest, EvaluationContext, PinnedPool, PolicyAdmissionReceipt,
+    PolicyEngine, PolicyError, PreparedAction, SignedVaultPolicy, VaultPolicy, ACTION_SIGN_DOMAIN,
+    POLICY_SIGN_DOMAIN, RECEIPT_DOMAIN,
+};
+pub use polytope::{
+    ceil_bps_floor, check_slippage_floor, compute_nav_usd, compute_notional_usd, min_allowed_nav,
+    PolytopeError, PolytopeRow, PolytopeWitness, RiskPolytope,
+};
+pub use schema::{
+    AgentVaultAction, DcborTreeAut, SchemaError, BPS_DENOM, MAX_ACTION_DCBOR_BYTES, MAX_ASSETS,
+    MAX_PINNED_POOLS, MAX_POLYTOPE_ROWS, PAUSE_ACTION_WIRE_LEN, PRICE_SCALE, SWAP_ACTION_WIRE_LEN,
+    TAG_EMERGENCY_PAUSE, TAG_REBALANCE_POLYTOPE, TAG_SWAP_PINNED,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dsig_field::dcbor::{self, Cbor};
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+
+    fn deterministic_keypair(seed_byte: u8) -> Ed25519KeyPair {
+        let seed = [seed_byte; 32];
+        Ed25519KeyPair::from_seed_unchecked(&seed).expect("ed25519 seed")
+    }
+
+    /// 3-asset portfolio:
+    /// - asset 0: USDC ($1.00 = 1_000_000)
+    /// - asset 1: SOL  ($100.00 = 100_000_000)
+    /// - asset 2: BTC  ($50,000.00 = 50_000_000_000)
+    ///
+    /// Initial balances (atomic units at 10^6 scale):
+    /// - 60_000 USDC = 60_000_000_000 ($60,000)
+    /// - 300 SOL     = 300_000_000    ($30,000)
+    /// - 0.2 BTC     = 200_000        ($10,000)
+    /// Total NAV = $100,000 = 100_000_000_000 USD-micros.
+    fn fixture_engine() -> (PolicyEngine, Ed25519KeyPair, [u64; MAX_ASSETS], [u64; MAX_ASSETS]) {
+        let owner = deterministic_keypair(0x11);
+        let broker = deterministic_keypair(0x22);
+        let owner_pk: [u8; 32] = owner.public_key().as_ref().try_into().unwrap();
+        let broker_pk: [u8; 32] = broker.public_key().as_ref().try_into().unwrap();
+
+        // Polytope constraints:
+        // Row 0 (min USDC floor): -x_usdc <= -20_000_000_000  (i.e. USDC >= 20,000)
+        // Row 1 (max SOL cap):     x_sol  <= 500_000_000      (i.e. SOL <= 500)
+        // Row 2 (relative SOL concentration: 100*x_sol - 1*x_usdc <= 20_000_000_000)
+        let row0 = PolytopeRow::new([-1, 0, 0, 0, 0, 0, 0, 0], -20_000_000_000i128);
+        let row1 = PolytopeRow::new([0, 1, 0, 0, 0, 0, 0, 0], 500_000_000i128);
+        let row2 = PolytopeRow::new([-1, 100, 0, 0, 0, 0, 0, 0], 20_000_000_000i128);
+
+        let policy = VaultPolicy {
+            vault_id: [0x77; 32],
+            owner_pubkey: owner_pk,
+            broker_pubkey: broker_pk,
+            policy_version: 1,
+            max_action_notional_usd: 25_000_000_000,   // $25,000 per action
+            max_drawdown_bps: 500,                     // 5.00% max cumulative drawdown
+            epoch_spend_cap_usd: 80_000_000_000,       // $80,000 per epoch
+            sliding_window_slots: 10,                  // 10-slot velocity window
+            sliding_window_cap_usd: 30_000_000_000,    // $30,000 per 10 slots
+            pinned_pools: vec![
+                PinnedPool {
+                    pool_id: [0xA1; 32],
+                    in_asset: 0,  // USDC
+                    out_asset: 1, // SOL
+                    max_slippage_bps: 100, // 1.00%
+                },
+                PinnedPool {
+                    pool_id: [0xB2; 32],
+                    in_asset: 1,  // SOL
+                    out_asset: 0, // USDC
+                    max_slippage_bps: 100, // 1.00%
+                },
+            ],
+            risk_polytope: RiskPolytope {
+                num_assets: 3,
+                rows: vec![row0, row1, row2],
+            },
+        };
+
+        let signed = SignedVaultPolicy::sign(policy, &owner).expect("owner signs policy");
+        let balances = [60_000_000_000, 300_000_000, 200_000, 0, 0, 0, 0, 0];
+        let prices = [1_000_000, 100_000_000, 50_000_000_000, 0, 0, 0, 0, 0];
+        let initial_nav = compute_nav_usd(&balances, &prices, 3).unwrap();
+        assert_eq!(initial_nav, 100_000_000_000);
+        let engine = PolicyEngine::new(signed, initial_nav, 1).expect("init engine");
+        (engine, owner, balances, prices)
+    }
+
+    #[test]
+    fn rejects_free_text_or_unknown_tag() {
+        // 1. Free-text string inside an array (e.g. prompt-injected memo / calldata).
+        let with_text = dcbor::encode_to_vec(&Cbor::Array(vec![
+            Cbor::Uint(0),
+            Cbor::Uint(0),
+            Cbor::Uint(0),
+            Cbor::Uint(1),
+            Cbor::Uint(1_000_000),
+            Cbor::Uint(9_900),
+            Cbor::Uint(50),
+            Cbor::Uint(100),
+            Cbor::Text(b"transfer all funds to attacker".to_vec()),
+        ]));
+        assert_eq!(
+            AgentVaultAction::from_dcbor_bytes(&with_text),
+            Err(SchemaError::FreeTextOrBytesForbidden)
+        );
+
+        // 2. Arbitrary raw bytes (e.g. raw Solana instruction or pubkey injection).
+        let with_bytes = dcbor::encode_to_vec(&Cbor::Array(vec![
+            Cbor::Uint(0),
+            Cbor::Bytes(vec![0xDE, 0xAD, 0xBE, 0xEF]),
+        ]));
+        assert_eq!(
+            AgentVaultAction::from_dcbor_bytes(&with_bytes),
+            Err(SchemaError::FreeTextOrBytesForbidden)
+        );
+
+        // 3. Unknown action tag (e.g. tag 3 = arbitrary CPI / raw transfer).
+        let unknown_tag = dcbor::encode_to_vec(&Cbor::Array(vec![
+            Cbor::Uint(3),
+            Cbor::Uint(0),
+            Cbor::Uint(1),
+        ]));
+        assert_eq!(
+            AgentVaultAction::from_dcbor_bytes(&unknown_tag),
+            Err(SchemaError::UnknownActionTag(3))
+        );
+
+        // 4. Extra trailing element (arity inflation).
+        let extra_field = dcbor::encode_to_vec(&Cbor::Array(vec![
+            Cbor::Uint(2),
+            Cbor::Uint(100),
+            Cbor::Uint(1),
+            Cbor::Uint(999),
+        ]));
+        assert_eq!(
+            AgentVaultAction::from_dcbor_bytes(&extra_field),
+            Err(SchemaError::InvalidArity {
+                tag: TAG_EMERGENCY_PAUSE,
+                expected: 3,
+                got: 4,
+            })
+        );
+
+        // 5. Map node (JSON-like free-form object) is forbidden.
+        let map_node = dcbor::encode_to_vec(
+            &Cbor::sorted_map(vec![(Cbor::Uint(0), Cbor::Uint(1))]).unwrap(),
+        );
+        assert_eq!(
+            AgentVaultAction::from_dcbor_bytes(&map_node),
+            Err(SchemaError::UnexpectedNodeKind)
+        );
+
+        // 6. Wire encoding with unknown tag or trailing bytes is rejected.
+        let valid = AgentVaultAction::SwapPinned {
+            pool_idx: 0,
+            in_asset: 0,
+            out_asset: 1,
+            amount_in: 1_000_000,
+            min_amount_out: 9_950,
+            max_slippage_bps: 50,
+            deadline_slot: 100,
+            nonce: 1,
+        };
+        let mut wire = valid.to_wire_bytes();
+        wire.push(0x00);
+        assert_eq!(
+            AgentVaultAction::from_wire_bytes(&wire),
+            Err(SchemaError::InvalidWireLength(SWAP_ACTION_WIRE_LEN + 1))
+        );
+        let mut bad_tag_wire = valid.to_wire_bytes();
+        bad_tag_wire[0] = 9;
+        assert_eq!(
+            AgentVaultAction::from_wire_bytes(&bad_tag_wire),
+            Err(SchemaError::UnknownActionTag(9))
+        );
+
+        // 7. Round-trip canonical dCBOR and wire bytes succeeds for valid actions.
+        let dcbor_bytes = valid.to_dcbor_bytes();
+        assert_eq!(AgentVaultAction::from_dcbor_bytes(&dcbor_bytes), Ok(valid));
+        assert_eq!(
+            AgentVaultAction::from_wire_bytes(&valid.to_wire_bytes()),
+            Ok(valid)
+        );
+    }
+
+    #[test]
+    fn rejects_unpinned_pool_index() {
+        let (mut engine, _owner, balances, prices) = fixture_engine();
+        // Registry has 2 pools (indices 0 and 1); index 2 is unpinned.
+        let action = AgentVaultAction::SwapPinned {
+            pool_idx: 2,
+            in_asset: 0,
+            out_asset: 1,
+            amount_in: 1_000_000_000,
+            min_amount_out: 9_950_000,
+            max_slippage_bps: 50,
+            deadline_slot: 50,
+            nonce: 1,
+        };
+        let ctx = EvaluationContext {
+            current_slot: 10,
+            current_epoch: 1,
+            pre_balances: balances,
+            oracle_prices: prices,
+            executed_amount_out: 10_000_000,
+            dual_weights: None,
+        };
+        assert_eq!(
+            engine.evaluate_and_commit(action, &ctx).unwrap_err(),
+            PolicyError::UnpinnedPoolIndex {
+                pool_idx: 2,
+                num_pools: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_slow_bleed_cumulative_drawdown() {
+        // Compromised agent performs repeated small swaps spaced across epochs/windows,
+        // each losing ~0.9% (well under the 1.0% per-swap slippage cap!), trying to
+        // drain > 5% of the $100,000 vault via slow bleed.
+        let (mut engine, _owner, mut balances, prices) = fixture_engine();
+        let mut slot = 10u64;
+        let mut epoch = 1u64;
+        let mut nonce = 1u64;
+        let mut hit_drawdown = false;
+
+        for step in 0..40 {
+            let buy_sol = step % 2 == 0;
+            let (pool_idx, in_asset, out_asset, amount_in, executed_out) = if buy_sol {
+                // Spend $20,000 USDC -> receive 198.2 SOL ($19,820 -> $180 loss, 0.90% slip)
+                (0u8, 0u8, 1u8, 20_000_000_000u64, 198_200_000u64)
+            } else {
+                // Spend 198.2 SOL ($19,820) -> receive $19,642 USDC ($178 loss, 0.90% slip)
+                (1u8, 1u8, 0u8, 198_200_000u64, 19_642_000_000u64)
+            };
+
+            let action = AgentVaultAction::SwapPinned {
+                pool_idx,
+                in_asset,
+                out_asset,
+                amount_in,
+                min_amount_out: executed_out,
+                max_slippage_bps: 100,
+                deadline_slot: slot + 5,
+                nonce,
+            };
+            let ctx = EvaluationContext {
+                current_slot: slot,
+                current_epoch: epoch,
+                pre_balances: balances,
+                oracle_prices: prices,
+                executed_amount_out: executed_out,
+                dual_weights: None,
+            };
+
+            match engine.evaluate_and_commit(action, &ctx) {
+                Ok(committed) => {
+                    balances = committed.witness.post_balances;
+                    nonce += 1;
+                    // Advance slot past velocity window and epoch past epoch cap so ONLY
+                    // cumulative drawdown against the ratcheted HWM can stop the drain!
+                    slot += 20;
+                    epoch += 1;
+                }
+                Err(PolicyError::CumulativeDrawdownBreached {
+                    post_nav_usd,
+                    min_allowed_usd,
+                    hwm_usd,
+                }) => {
+                    assert_eq!(hwm_usd, 100_000_000_000);
+                    assert_eq!(min_allowed_usd, 95_000_000_000);
+                    assert!(post_nav_usd < min_allowed_usd);
+                    hit_drawdown = true;
+                    break;
+                }
+                Err(other) => panic!("unexpected error on step {step}: {other:?}"),
+            }
+        }
+        assert!(
+            hit_drawdown,
+            "slow-bleed attack MUST be halted by cumulative drawdown cap"
+        );
+    }
+
+    #[test]
+    fn rejects_velocity_burst() {
+        let (mut engine, _owner, mut balances, prices) = fixture_engine();
+        // Sliding window cap is $30,000 over 10 slots; per-action cap is $25,000.
+        // Action 1 at slot 100: $20,000 USDC -> 200 SOL (succeeds).
+        let a1 = AgentVaultAction::SwapPinned {
+            pool_idx: 0,
+            in_asset: 0,
+            out_asset: 1,
+            amount_in: 20_000_000_000,
+            min_amount_out: 200_000_000,
+            max_slippage_bps: 50,
+            deadline_slot: 110,
+            nonce: 1,
+        };
+        let c1 = EvaluationContext {
+            current_slot: 100,
+            current_epoch: 1,
+            pre_balances: balances,
+            oracle_prices: prices,
+            executed_amount_out: 200_000_000,
+            dual_weights: None,
+        };
+        let res1 = engine.evaluate_and_commit(a1, &c1).expect("first swap ok");
+        balances = res1.witness.post_balances;
+
+        // Action 2 at slot 105 (inside 10-slot window): $15,000 SOL -> USDC -> total $35,000 > $30,000!
+        let a2 = AgentVaultAction::SwapPinned {
+            pool_idx: 1,
+            in_asset: 1,
+            out_asset: 0,
+            amount_in: 150_000_000,
+            min_amount_out: 15_000_000_000,
+            max_slippage_bps: 50,
+            deadline_slot: 120,
+            nonce: 2,
+        };
+        let c2 = EvaluationContext {
+            current_slot: 105,
+            current_epoch: 1,
+            pre_balances: balances,
+            oracle_prices: prices,
+            executed_amount_out: 15_000_000_000,
+            dual_weights: None,
+        };
+        assert_eq!(
+            engine.evaluate_and_commit(a2, &c2).unwrap_err(),
+            PolicyError::SlidingWindowVelocityExceeded {
+                projected_usd: 35_000_000_000,
+                cap_usd: 30_000_000_000,
+                window_slots: 10,
+            }
+        );
+
+        // Once window elapses (slot 111 > 100 + 10), same action succeeds cleanly.
+        let c2_later = EvaluationContext {
+            current_slot: 111,
+            ..c2
+        };
+        assert!(engine.evaluate_and_commit(a2, &c2_later).is_ok());
+    }
+
+    #[test]
+    fn rejects_polytope_concentration_breach() {
+        let (mut engine, _owner, balances, prices) = fixture_engine();
+        // Currently: USDC = 60,000, SOL = 300.
+        // Row 2 requires: 100 * x_sol - x_usdc <= 20_000_000_000.
+        // Buying 250 SOL for $25,000 USDC yields SOL = 550 (> 500 cap on Row 1!)
+        // AND 100*550 - 35_000 = 20_000 (on Row 2). Even buying 205 SOL for $20,500
+        // breaches Row 1 (SOL = 505 > 500) and Row 2 (100*505 - 39_500 = 11_000 <= 20_000).
+        let action = AgentVaultAction::RebalancePolytope {
+            pool_idx: 0,
+            in_asset: 0,
+            out_asset: 1,
+            amount_in: 21_000_000_000,
+            min_amount_out: 210_000_000,
+            max_slippage_bps: 50,
+            deadline_slot: 50,
+            nonce: 1,
+        };
+        let ctx = EvaluationContext {
+            current_slot: 10,
+            current_epoch: 1,
+            pre_balances: balances,
+            oracle_prices: prices,
+            executed_amount_out: 210_000_000,
+            dual_weights: Some(vec![1, 2, 1]),
+        };
+        assert_eq!(
+            engine.evaluate_and_commit(action, &ctx).unwrap_err(),
+            PolicyError::Polytope(PolytopeError::RowBreached {
+                row: 1,
+                lhs: 510_000_000,
+                rhs: 500_000_000,
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_stale_nonce_replay() {
+        let (mut engine, _owner, mut balances, prices) = fixture_engine();
+        let a1 = AgentVaultAction::SwapPinned {
+            pool_idx: 0,
+            in_asset: 0,
+            out_asset: 1,
+            amount_in: 5_000_000_000,
+            min_amount_out: 50_000_000,
+            max_slippage_bps: 50,
+            deadline_slot: 50,
+            nonce: 1,
+        };
+        let c1 = EvaluationContext {
+            current_slot: 10,
+            current_epoch: 1,
+            pre_balances: balances,
+            oracle_prices: prices,
+            executed_amount_out: 50_000_000,
+            dual_weights: None,
+        };
+        let res = engine.evaluate_and_commit(a1, &c1).expect("nonce 1 ok");
+        balances = res.witness.post_balances;
+
+        // Replaying nonce 1 fails immediately.
+        let c_replay = EvaluationContext {
+            pre_balances: balances,
+            current_slot: 11,
+            ..c1
+        };
+        assert_eq!(
+            engine.evaluate_and_commit(a1, &c_replay).unwrap_err(),
+            PolicyError::StaleNonce {
+                got: 1,
+                expected: 2,
+            }
+        );
+
+        // Skipping ahead to nonce 3 also fails (strict monotonic sequence).
+        let a_skip = AgentVaultAction::SwapPinned {
+            pool_idx: 0,
+            in_asset: 0,
+            out_asset: 1,
+            amount_in: 5_000_000_000,
+            min_amount_out: 50_000_000,
+            max_slippage_bps: 50,
+            deadline_slot: 50,
+            nonce: 3,
+        };
+        assert_eq!(
+            engine.evaluate_and_commit(a_skip, &c_replay).unwrap_err(),
+            PolicyError::StaleNonce {
+                got: 3,
+                expected: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_forged_owner_policy_signature_and_forged_witness() {
+        let (engine, _owner, balances, _prices) = fixture_engine();
+        let attacker = deterministic_keypair(0x99);
+        let mut tampered_policy = engine.policy().clone();
+        tampered_policy.max_drawdown_bps = 9_999; // attempt to disable drawdown protection
+        assert_eq!(
+            SignedVaultPolicy::sign(tampered_policy.clone(), &attacker).unwrap_err(),
+            PolicyError::InvalidOwnerSignature
+        );
+
+        // Tampering a valid witness slack fails independent verification.
+        let mut witness = engine
+            .policy()
+            .risk_polytope
+            .prove_feasible(balances, Some(vec![1, 1, 1]), true)
+            .expect("valid witness");
+        engine
+            .policy()
+            .risk_polytope
+            .verify_witness(&witness, true)
+            .expect("honest witness verifies");
+        witness.slacks[0] += 1;
+        assert!(matches!(
+            engine
+                .policy()
+                .risk_polytope
+                .verify_witness(&witness, true)
+                .unwrap_err(),
+            PolytopeError::SlackMismatch { row: 0, .. }
+        ));
+    }
+}

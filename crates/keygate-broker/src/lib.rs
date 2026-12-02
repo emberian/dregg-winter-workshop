@@ -11,6 +11,7 @@ pub mod gateway;
 pub mod guardrail;
 pub mod harden;
 mod provider;
+pub mod solana_vault;
 pub mod unix;
 pub mod vault;
 pub mod wire;
@@ -23,6 +24,8 @@ pub use guardrail::{
     akia_descriptor_pin, xmss_pk_pin, GuardrailVerifier, PqGuardrailReceipt, PqGuardrailVerifier,
 };
 pub use keygate_core as core;
+pub use keygate_solana_policy as solana_policy;
+pub use solana_vault::{SignedVaultAction, SolanaVaultError, SolanaVaultSigner};
 pub use vault::RowEpoch;
 
 use std::net::SocketAddr;
