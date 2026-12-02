@@ -1651,9 +1651,6 @@ fn masked_ptq1_job_round_trips_only_masked_rows_through_the_worker() {
         vec![],
     );
     worker.matrix_dir = Some(public.path().into());
-    worker
-        .admissibility
-        .admit_verified_root(77, bonsai_column::ROOT);
     assert_eq!(
         worker.poll_once(&mut h.chain).unwrap().jobs_executed,
         vec![submitted.job_id]

@@ -221,19 +221,25 @@
     return body.result;
   }
 
+  function logLine(line) {
+    const div = document.createElement("div");
+    div.className = line.cls;
+    div.textContent = line.text;
+    return div;
+  }
   function decodeOnChainAccount(pubkey, raw) {
     const tag8 = raw.length >= 8 ? String.fromCharCode(...raw.slice(0, 8)) : "";
     const tag4 = raw.length >= 4 ? String.fromCharCode(...raw.slice(0, 4)) : "";
-    if (tag8 === "DRGCONF1" && raw.length >= 198) {
+    if (["DRGCONF1","DRGCONF2"].includes(tag8) && raw.length >= 198) {
       const nextJob = readU64LE(raw, 8 + 128 + 8 + 40);
       const activeOps = readU32LE(raw, 8 + 128 + 8 + 48);
       return { kind: "ProtocolConfig", summary: `${pubkey.slice(0, 10)}… | next_job_id=${nextJob} active_operators=${activeOps}` };
     }
-    if (tag8 === "DRGOPBD1" && raw.length >= 136) {
+    if (["DRGOPBD1","DRGOPBD2"].includes(tag8) && raw.length >= (tag8 === "DRGOPBD2" ? 148 : 136)) {
       const op = bytesToBase58(raw.slice(8, 40));
       const bonded = readU64LE(raw, 72);
       const clean = readU64LE(raw, 104);
-      const active = raw[133];
+      const active = raw[tag8 === "DRGOPBD2" ? 137 : 133];
       return { kind: "OperatorBond", summary: `op=${op.slice(0, 10)}… | bonded=${bonded} epochs_clean=${clean} active=${active}` };
     }
     if (tag8 === "DRGMODL1" && raw.length >= 132) {
@@ -241,10 +247,10 @@
       const royalty = readU16LE(raw, 129);
       return { kind: "ModelRecord", summary: `model_id=${modelId} | royalty_bps=${royalty}` };
     }
-    if (tag8 === "DRGJOB01" && raw.length >= 1605) {
+    if (["DRGJOB01","DRGJOB02"].includes(tag8) && raw.length >= (tag8 === "DRGJOB02" ? 1741 : 1605)) {
       const jobId = readU64LE(raw, 8);
       const mode = raw[56] === 1 ? "EagerPqVfhe" : "Optimistic";
-      const statuses = ["Open", "Responded", "Settled", "Challenged", "Slashed"];
+      const statuses = ["Open", "Responded", "Settled", "Challenged", "Slashed", "Cancelled"];
       const status = statuses[raw[57]] || `Unknown(${raw[57]})`;
       const escrow = readU64LE(raw, 91);
       return { kind: "PromptJob", summary: `job #${jobId} | ${mode} | ${status} | escrow=${escrow}` };
@@ -320,7 +326,7 @@
         ["Dark FBA / Disputes", `${counts.DarkFbaBatch} / ${counts.ColDispute}`],
       ].map(([k, v]) => `<div class="kpi"><div class="kpi-label">${k}</div><div class="kpi-val">${v}</div></div>`).join("");
 
-      rpcAccountLog.innerHTML = lines.map((l) => `<div class="${l.cls}">${l.text}</div>`).join("");
+      rpcAccountLog.replaceChildren(...lines.map(logLine));
       rpcLiveResults.style.display = "block";
       rpcStatusText.textContent = `Live RPC sync complete on ${url}.`;
     } catch (err) {
@@ -330,23 +336,21 @@
   });
 
   // ---------------------------------------------------------------------------
-  // TAB 1: Confidential AI Jobs & Ring71 + OuterLab 34-Step SBF Stepper
+  // TAB 1: Confidential AI Jobs & Ring71 + OuterLab recorded SBF trace
   // ---------------------------------------------------------------------------
   const r71 = FIXTURES.ring71;
   document.getElementById("r71-sha").textContent = `${r71.sha256.slice(0, 12)}…${r71.sha256.slice(-8)}`;
 
   const stepSchedule = [];
   for (const ph of r71.phases) {
-    const count = ph.steps[1] - ph.steps[0] + 1;
     for (let s = ph.steps[0]; s <= ph.steps[1]; s++) {
-      const frac = count === 1 ? 0 : (s - ph.steps[0]) / (count - 1);
-      const cu = Math.round(ph.cu_min + frac * (ph.cu_max - ph.cu_min));
+      const cu = r71.step_cu[s];
       stepSchedule.push({ step: s, phase: ph.name, desc: ph.desc, cu });
     }
   }
 
-  let r71Index = -1; // -1 = not started, 0..33 = completed step index
-  let r71Tampered = false;
+  let r71Index = -1; // -1 = not started, 0..21 = completed step index
+
 
   function renderRing71() {
     const badge = document.getElementById("r71-step-badge");
@@ -369,21 +373,17 @@
     const pct = Math.min(100, (curCu / 1_400_000) * 100);
     cuLabel.textContent = `${fmtNum(curCu)} / 1,400,000 CU (${pct.toFixed(1)}%)`;
     cuBar.style.width = `${pct}%`;
-    cuBar.className = "bar-fill" + (r71Tampered ? " danger" : curCu > 850_000 ? " warn" : "");
+    cuBar.className = "bar-fill" + (curCu > 850_000 ? " warn" : "");
 
     const frozen = r71Index >= 0 ? 1 : 0;
-    const verified = !r71Tampered && doneCount === r71.total_steps ? 1 : 0;
+    const verified = doneCount === r71.total_steps ? 1 : 0;
     stateFlags.textContent = `ProofBuffer.frozen = ${frozen} · job.vfhe_verified = ${verified}`;
-    totalCuEl.textContent = `Cumulative: ${fmtNum(verified ? r71.total_verify_cu : cumCu)} CU`;
+    totalCuEl.textContent = `Recorded cumulative total: ${fmtNum(cumCu)} CU`;
 
-    if (r71Tampered) {
-      verdict.className = "verdict verdict-fail";
-      vTitle.textContent = "REJECTED · DreggError::Ring71VerifyFailed (25) — AUDIT-3 TOCTOU Caught";
-      vBody.textContent = "ProofBuffer was frozen at step #0 with domain-separated buffer_digest committed in VerifyStateHeader. Mutating Ajtai t_off before FinalInit fails buffer_digest verification immediately; job.vfhe_verified remains 0.";
-    } else if (verified === 1) {
+    if (verified === 1) {
       verdict.className = "verdict verdict-pass";
-      vTitle.textContent = "VERIFIED · job.vfhe_verified = 1 (All 34 SBF Steps Passed)";
-      vBody.textContent = `Peak step 915,031 CU (<= 1.4M cap), total ${fmtNum(r71.total_verify_cu)} CU. CloseProofBuffer (591 CU) reclaims 100% of temporary rent and unlocks immediate SettleJob.`;
+      vTitle.textContent = "Recorded run completed · 22 verification steps";
+      vBody.textContent = `Peak step ${fmtNum(r71.max_step_cu)} CU (<= 1.4M cap), total ${fmtNum(r71.total_verify_cu)} CU. CloseProofBuffer (${fmtNum(r71.close_cu)} CU) reclaims 100% of temporary rent.`;
     } else if (cur) {
       verdict.className = "verdict verdict-pass";
       vTitle.textContent = `STEP #${cur.step} (${cur.phase}) · ${fmtNum(cur.cu)} CU`;
@@ -391,16 +391,13 @@
     } else {
       verdict.className = "verdict verdict-pass";
       vTitle.textContent = "READY · ProofBuffer uploaded (7,776 B), awaiting step #0";
-      vBody.textContent = "Step through all 34 on-chain SBF transactions or simulate an AUDIT-3 post-freeze TOCTOU buffer mutation.";
+      vBody.textContent = "Inspect each of the 22 recorded SBF transactions.";
     }
 
     phasesEl.innerHTML = r71.phases.map((ph) => {
       let cls = "phase-row";
       let status = `steps #${ph.steps[0]}–#${ph.steps[1]}`;
-      if (r71Tampered && r71Index >= ph.steps[0] && r71Index <= ph.steps[1]) {
-        cls += " failed";
-        status = "HALTED (digest mismatch)";
-      } else if (r71Index >= ph.steps[1]) {
+      if (r71Index >= ph.steps[1]) {
         cls += " done";
         status = "DONE ✓";
       } else if (r71Index >= ph.steps[0]) {
@@ -416,33 +413,29 @@
   }
 
   document.getElementById("btn-r71-step").addEventListener("click", () => {
-    if (r71Tampered) r71Tampered = false;
+
     if (r71Index < stepSchedule.length - 1) r71Index++;
     renderRing71();
   });
 
   document.getElementById("btn-r71-phase").addEventListener("click", () => {
-    if (r71Tampered) r71Tampered = false;
+
     const nextPhase = r71.phases.find((ph) => ph.steps[1] > r71Index);
     r71Index = nextPhase ? nextPhase.steps[1] : stepSchedule.length - 1;
     renderRing71();
   });
 
   document.getElementById("btn-r71-runall").addEventListener("click", () => {
-    r71Tampered = false;
+
     r71Index = stepSchedule.length - 1;
     renderRing71();
   });
 
-  document.getElementById("btn-r71-tamper").addEventListener("click", () => {
-    r71Index = 24; // FinalInit re-read point (AUDIT-3)
-    r71Tampered = true;
-    renderRing71();
-  });
+
 
   document.getElementById("btn-r71-reset").addEventListener("click", () => {
     r71Index = -1;
-    r71Tampered = false;
+
     renderRing71();
   });
 
@@ -622,13 +615,12 @@
       return { ok: false, code: "ProgramError::Custom(3) [BALANCE]", title: "REJECTED · Custom(3) — Unbalanced Fills", detail: `Sell filled (${filled[0]}) != Buy filled (${filled[1]}).`, bookRoot, orders, fills };
     }
 
-    // Compute exact supply/demand curves + canonical price (first_best) and dual (first_cross)
+    // Compute exact supply/demand curves + maximum volume and first crossing tick
     const cumSupply = new Uint32Array(64);
     const cumDemand = new Uint32Array(64);
     let supply = 0;
     let remDemand = demand;
     let bestVol = 0;
-    let firstBest = 64;
     let firstCross = 64;
     for (let t = 0; t < 64; t++) {
       supply += asks[t];
@@ -637,7 +629,6 @@
       const vol = Math.min(supply, remDemand);
       if (vol > bestVol) {
         bestVol = vol;
-        firstBest = t;
       }
       remDemand -= bids[t];
       if (firstCross === 64 && supply >= remDemand) {
@@ -645,12 +636,12 @@
       }
     }
 
-    if (firstBest !== price || firstCross !== dual || bestVol !== filled[0]) {
+    if ((bestVol > 0 ? dual : 64) !== price || firstCross !== dual || bestVol !== filled[0]) {
       return {
         ok: false,
         code: "ProgramError::Custom(2) [PRICE]",
         title: "REJECTED · Custom(2) — Suboptimal / Non-Canonical Clearing Tick",
-        detail: `Submitted (price=${price}, dual=${dual}, vol=${filled[0]}), but canonical optimal clearing is (first_best=${firstBest}, first_cross=${firstCross}, best_volume=${bestVol}).`,
+        detail: `Submitted (price=${price}, dual=${dual}, vol=${filled[0]}), but canonical optimal clearing is (payment=${bestVol ? firstCross : 64}, first_cross=${firstCross}, best_volume=${bestVol}).`,
         bookRoot,
         orders,
         fills,
@@ -834,101 +825,68 @@
   const erFix = FIXTURES.erasure;
   const P61 = BigInt(erFix.p61);
 
-  function sumExt5(custodians, k) {
-    const out = [0n, 0n, 0n, 0n, 0n];
-    for (let i = 0; i < 3; i++) {
-      for (let l = 0; l < 5; l++) {
-        out[l] = (out[l] + BigInt(custodians[i].pi[k][l])) % P61;
-      }
-    }
-    return out;
-  }
+  const receiptBytes = location.protocol === "file:"
+    ? Promise.resolve(Uint8Array.from(atob(erFix.bytes_base64), c => c.charCodeAt(0)).buffer)
+    : fetch("fixtures/erasure-receipt.bin").then(response => {
+    if (!response.ok) throw new Error("Receipt fixture unavailable");
+    return response.arrayBuffer();
+  });
 
-  function isExt5Zero(limbs) {
-    return limbs.every((x) => x === 0n);
-  }
-
-  function runErasureScenario(mode) {
-    const custs = erFix.custodians.map((c) => ({
-      commit: c.commit,
-      tag: c.tag,
-      pi: c.pi.map((row) => row.slice()),
-    }));
-
-    let hasAttestation = true;
-    let prevChainOk = true;
-    if (mode === "forge") {
-      // Construct an OFFLINE forged 688 B core with zero custodian keys!
-      // Pick arbitrary pi[0], pi[1] and set pi[2][k] = -(pi[0][k] + pi[1][k]) mod P61 for k in {0, 1, 3}.
-      for (const k of [0, 1, 3]) {
-        for (let l = 0; l < 5; l++) {
-          const a = BigInt(1234567 + k * 997 + l * 31);
-          const b = BigInt(7654321 + k * 503 + l * 17);
-          const c = (P61 - ((a + b) % P61)) % P61;
-          custs[0].pi[k][l] = a.toString();
-          custs[1].pi[k][l] = b.toString();
-          custs[2].pi[k][l] = c.toString();
-        }
-      }
-      hasAttestation = false;
-      prevChainOk = false;
-    } else if (mode === "lazy") {
-      // Lazy custodian retains episode -> breaks live-state SPDZ MAC sum(pi[*][3])
-      custs[2].pi[3][0] = ((BigInt(custs[2].pi[3][0]) + 1n) % P61).toString();
-      hasAttestation = false;
-    }
-
-    const s0 = sumExt5(custs, 0);
-    const s1 = sumExt5(custs, 1);
-    const s2 = sumExt5(custs, 2);
-    const s3 = sumExt5(custs, 3);
-
-    const coreOk = isExt5Zero(s0) && isExt5Zero(s1) && !isExt5Zero(s2) && isExt5Zero(s3);
-    const fullOk = coreOk && prevChainOk && hasAttestation;
-
-    const pill = document.getElementById("er-status-pill");
-    const verdict = document.getElementById("er-verdict");
-    const vTitle = document.getElementById("er-verdict-title");
-    const vBody = document.getElementById("er-verdict-body");
-
-    if (mode === "honest") {
-      pill.textContent = "1,072 B ATTESTED PASS";
-      pill.className = "pill pill-green";
-      verdict.className = "verdict verdict-pass";
-      vTitle.textContent = "VERIFIED · Real 688 B Algebraic Core + 1,072 B 3-Custodian Attestation";
-      vBody.textContent = `Exact BigInt sums mod p61 verified: sum(pi[0])=0, sum(pi[1])=0, sum(pi[2])!=0 (fingerprint ${s2[0].toString().slice(0, 12)}…), sum(pi[3])=0; prev_commits anchored to job.settled_root and 3/3 Ed25519 verify_strict valid.`;
-    } else if (mode === "forge") {
-      pill.textContent = "FORGERY REJECTED";
-      pill.className = "pill pill-red";
-      verdict.className = "verdict verdict-fail";
-      vTitle.textContent = "REJECTED · ErasureReject::InvalidSignature / PrevCommitMismatch (AUDIT-5)";
-      vBody.textContent = "Notice the danger of legacy unauthenticated checks: verify_algebraic_core_only() STILL PASSES on this forged zero-sum core (pi[2] = -(pi[0]+pi[1]) mod p61)! Requiring 1,072 B prev_commits chaining + 3/3 strict Ed25519 signatures over hfhss/plastic-memory/erasure-attest/v3 kills offline forgery completely.";
-    } else {
-      pill.textContent = "LAZY CUSTODIAN CAUGHT";
-      pill.className = "pill pill-red";
-      verdict.className = "verdict verdict-fail";
-      vTitle.textContent = "REJECTED · ErasureReject::StateMacCheck (Live-State SPDZ MAC Failed)";
-      vBody.textContent = "Custodian #2 retained the deleted episode in live shared weights, causing sum(pi[*][3]) mod p61 != 0. Honest custodians abort and refuse to sign; user can call SlashErasureTimeout for a 50/50 $DREGG slash.";
-    }
-
-    const checks = [
-      ["Value Relation (k=0)", "sum_{i=0..2} pi[i][0] == 0 mod p61", isExt5Zero(s0) ? "PASS (0)" : "FAIL (!= 0)", isExt5Zero(s0)],
-      ["MAC Relation (k=1)", "sum_{i=0..2} pi[i][1] == 0 mod p61", isExt5Zero(s1) ? "PASS (0)" : "FAIL (!= 0)", isExt5Zero(s1)],
-      ["State Fingerprint (k=2)", "sum_{i=0..2} pi[i][2] != 0 mod p61", !isExt5Zero(s2) ? "PASS (non-zero)" : "FAIL (0)", !isExt5Zero(s2)],
-      ["Live SPDZ MAC (k=3)", "sum_{i=0..2} pi[i][3] == 0 mod p61", isExt5Zero(s3) ? "PASS (0)" : "FAIL (StateMacCheck)", isExt5Zero(s3)],
-      ["Legacy 688 B Core Only", "verify_algebraic_core_only() [UNSAFE ALONE]", coreOk ? (mode === "forge" ? "BYPASSED BY FORGERY!" : "PASS") : "FAIL", coreOk && mode !== "forge"],
-      ["State Chain (96 B)", "settled_commits_root(prev) == job.settled_root & commits != prev", prevChainOk ? "PASS (chained)" : "FAIL (PrevCommitMismatch)", prevChainOk],
-      ["3/3 Ed25519 Strict (192 B)", "hfhss/plastic-memory/erasure-attest/v3 over job.committee", hasAttestation ? "PASS (3/3 verify_strict)" : "FAIL (InvalidSignature)", hasAttestation],
-      ["Final On-Chain Verdict", "dreggference-program::handle_submit_erasure_receipt", fullOk ? "ACCEPTED" : "REJECTED", fullOk],
+  function receiptChecks(bytes) {
+    if (bytes.length !== 1072) throw new Error("Expected a 1,072-byte receipt");
+    const {u64LE, turboShake256, ed25519Verify, bytesEq} = window.dreggCrypto;
+    const hash = (...parts) => turboShake256(0x23, parts, 32);
+    const indices = [0, 1, 2];
+    const field = (offset, stride, size) => indices.map(i => bytes.slice(offset+i*stride, offset+i*stride+size));
+    const commits = field(16,224,32), pi = field(48,224,160), tags = field(208,224,32);
+    const prev = field(688,32,32), keys = field(784,32,32), signatures = field(880,64,64);
+    const context = bytes.slice(0,16);
+    const canonicalSet = list => list.every(v => v.some(b => b !== 0)) && new Set(list.map(bytesToHex)).size === 3;
+    const values = pi.map(row => Array.from({length:20}, (_, i) => readU64LE(row,8*i)));
+    const sums = values[0].map((_, i) => (values[0][i]+values[1][i]+values[2][i]) % P61);
+    const zero = k => sums.slice(5*k,5*k+5).every(v => v === 0n);
+    const digest = hash(asciiBytes("hfhss/plastic-memory/erasure-attest/v3"), context,
+      ...prev, ...commits, hash(bytes.slice(0,688)));
+    return [
+      ["Job context", "Realm and target episode",readU64LE(context,0) === BigInt(erFix.realm) && readU64LE(context,8) === BigInt(erFix.target)],
+      ["Field encodings","60 canonical limbs",values.flat().every(v => v < P61)],
+      ["Value and MAC relations","Zero value, MAC and live-state residuals",zero(0) && zero(1) && zero(3)],
+      ["State fingerprint","Nonzero aggregate",!zero(2)],
+      ["Transcript tags","Three TurboSHAKE256 digests",canonicalSet(commits) && tags.every((tag,i) =>
+        bytesEq(tag, hash(asciiBytes("hfhss/plastic-memory/erasure-tag/v2"),u64LE(BigInt(i)),context,...commits,...pi)))],
+      ["State chain","Anchored previous commitments and three transitions",canonicalSet(prev) &&
+        bytesToHex(digest) === erFix.settled_root &&
+        prev.every((v,i) => !bytesEq(v,commits[i]))],
+      ["Committee","Assigned public keys",canonicalSet(keys) && keys.every((v,i) => bytesToHex(v) === erFix.committee[i])],
+      ["Attestation","Three strict Ed25519 signatures",keys.every((key,i) => ed25519Verify(key,digest,signatures[i]))],
     ];
+  }
 
-    document.getElementById("er-checks-tbody").innerHTML = checks.map(([layer, eq, res, good]) =>
-      `<tr>
-        <td style="font-weight:600;">${layer}</td>
-        <td class="mono" style="color:var(--text-dim);">${eq}</td>
-        <td><span class="pill ${good ? "pill-green" : "pill-red"}">${res}</span></td>
-      </tr>`
-    ).join("");
+  async function runErasureScenario(mode) {
+    const title = document.getElementById("er-verdict-title");
+    let checks;
+    try {
+      const bytes = new Uint8Array((await receiptBytes).slice(0));
+      if (mode === "forge") bytes[880] ^= 1;
+      if (mode === "lazy") bytes[48+2*224+120] ^= 1;
+      checks = receiptChecks(bytes);
+    } catch (error) {
+      checks = [["Receipt", error.message, false]];
+    }
+    const ok = checks.every(([, , pass]) => pass);
+    title.textContent = ok ? "VERIFIED · 1,072-byte receipt" : "REJECTED · Receipt verification failed";
+    const pill = document.getElementById("er-status-pill");
+    pill.textContent = ok ? "VERIFIED" : "REJECTED";
+    pill.className = ok ? "pill pill-green" : "pill pill-red";
+    document.getElementById("er-verdict").className = ok ? "verdict verdict-pass" : "verdict verdict-fail";
+    document.getElementById("er-verdict-body").textContent = checks.filter(([, , pass]) => !pass)
+      .map(([name]) => name).join(", ") || "The receipt matches the fixture job and its assigned committee.";
+    const table = document.getElementById("er-checks-tbody");
+    table.replaceChildren();
+    for (const [name, rule, pass] of checks) {
+      const row = table.insertRow();
+      for (const text of [name,rule,pass ? "PASS" : "FAIL"]) row.insertCell().textContent = text;
+    }
   }
 
   document.getElementById("btn-er-honest").addEventListener("click", () => runErasureScenario("honest"));
@@ -945,13 +903,13 @@
 
     if (honestCount >= 1) {
       tv.className = "verdict verdict-pass";
-      tt.textContent = `INFORMATION-THEORETICALLY UNRECOVERABLE (${honestCount} of 3 honest)`;
+      tt.textContent = `SCENARIO · ${honestCount} of 3 members wipe their local shares`;
       tb.textContent = honestCount === 3
-        ? "All 3 custodians honestly wiped their shares and refreshed zero-shares rho. Zero RAM snapshots exist."
-        : `${3 - honestCount} dishonest custodian(s) snapshotted RAM before wipe, but ${honestCount} honest custodian(s) deleted & refreshed. Under 3-of-3 additive sharing, the dishonest snapshot(s) are statistically independent of the erased episode forever.`;
+        ? "The scenario assumes all three members erase their local copies. The receipt verifies a live-state transition. It cannot observe RAM snapshots."
+        : `${3 - honestCount} dishonest custodian(s) snapshotted RAM before wipe, but ${honestCount} honest custodian(s) deleted & refreshed. Under 3-of-3 additive sharing, the dishonest snapshot(s) alone lack the missing share in this additive-sharing example.`;
     } else {
       tv.className = "verdict verdict-fail";
-      tt.textContent = "RECOVERABLE OFFLINE (0 of 3 honest — All 3 Colluded!)";
+      tt.textContent = "SCENARIO · All three shares were copied";
       tb.textContent = "All 3 custodians secretly snapshotted their pre-erasure RAM shares before wiping. Because they hold all 3 additive shares offline, they can sum them to reconstruct the episode. No cryptography prevents 3-of-3 pre-erasure RAM capture.";
     }
 
@@ -985,7 +943,7 @@
   const C = window.dreggCrypto;
   const W = window.dreggWallets;
 
-  // 3 deterministic preview custodian keypairs (used when offline; overridden by live OperatorRegistry when RPC synced)
+  // Public example keys for the offline DFCT envelope workbench.
   const previewCustodians = [
     C.ed25519KeypairFromSeed(new Uint8Array(32).fill(0x31)),
     C.ed25519KeypairFromSeed(new Uint8Array(32).fill(0x32)),
@@ -1017,7 +975,7 @@
 
   function wbLog(cls, text) {
     wbState.logs.unshift({ cls, text });
-    wbLogEl.innerHTML = wbState.logs.slice(0, 18).map((l) => `<div class="${l.cls}">${l.text}</div>`).join("");
+    wbLogEl.replaceChildren(...wbState.logs.slice(0,18).map(logLine));
   }
 
   function setWbVerdict(kind, title, body, pillText) {
@@ -1166,22 +1124,7 @@
 
       const progStr = progCoreInput.value.trim();
       const programIdBytes = progStr ? C.base58ToBytes(progStr, 32) : defaultPreviewProgramId;
-      let blockhash = C.bytesToBase58(C.sha256(C.asciiBytes("dreggference-devnet-preview-blockhash")));
-      let liveRpcBroadcast = false;
-      const rpcUrl = rpcUrlInput.value.trim();
-
-      if (progStr && rpcUrl && !/mainnet/i.test(rpcUrl)) {
-        try {
-          const bhRes = await rpcCall(rpcUrl, "getLatestBlockhash", [{ commitment: "confirmed" }]);
-          if (bhRes && bhRes.value && bhRes.value.blockhash) {
-            blockhash = bhRes.value.blockhash;
-            liveRpcBroadcast = true;
-          }
-        } catch (_) {
-          // Offline / unreachable RPC cleanly falls back to local deterministic signing preview
-        }
-      }
-
+      const blockhash = C.bytesToBase58(C.sha256(C.asciiBytes("dreggference-offline-preview")));
       const built = C.buildSubmitPromptSolIx({
         programIdBytes,
         userBytes: activeWallet.publicKeyBytes,
@@ -1189,26 +1132,20 @@
         modelId: wbState.modelId,
         mode: 0,
         escrowLamports: 1_000_000n,
-        slotEntropy32: C.randomBytes(32),
         promptPayload: wbState.encryptedPrompt.wire,
       });
 
       const unsignedTx = C.buildUnsignedLegacyTx(activeWallet.publicKeyBytes, blockhash, [built.instruction]);
       const signedBytes = await activeWallet.signTransaction(unsignedTx);
+      if (signedBytes[0] !== 1 || !C.bytesEq(signedBytes.subarray(65),unsignedTx.message) ||
+          !C.ed25519Verify(activeWallet.publicKeyBytes,unsignedTx.message,signedBytes.subarray(1,65))) {
+        throw new Error("Wallet returned an invalid signature or changed the instruction");
+      }
       const sigB58 = C.bytesToBase58(signedBytes.slice(1, 65));
       wbState.signedSubmitTx = signedBytes;
       wbState.jobPdaBase58 = built.jobPdaBase58;
 
-      let broadcastNote = "Signed locally (offline/preview mode — enter a deployed Program ID + live Devnet/Localnet RPC to broadcast).";
-      if (liveRpcBroadcast) {
-        try {
-          const txSig = await rpcCall(rpcUrl, "sendTransaction", [C.bytesToBase64(signedBytes), { encoding: "base64", skipPreflight: false }]);
-          broadcastNote = `Broadcast to ${rpcUrl} · txSig=${txSig}`;
-        } catch (rpcErr) {
-          broadcastNote = `Signed cleanly (${signedBytes.length} B), RPC send skipped/rejected: ${rpcErr.message}`;
-        }
-      }
-
+      const broadcastNote = "Offline ABI example signed over the displayed DFCT bytes. The live node uses DFC2 and selects its committee from the future slot hash.";
       document.getElementById("wb-tx-meta").textContent =
         `PromptJob PDA=${built.jobPdaBase58} | signed_tx=${signedBytes.length} B (<= 1,232 B MTU) | sig=${sigB58.slice(0, 20)}…`;
       setWbVerdict(
@@ -1238,7 +1175,7 @@
       const bucket = Number(wbPromptBucketEl.value);
       const outTok = recoveredPrompt.outputTokenBucket || Number(wbOutBucketEl.value);
       const jitter = recoveredPrompt.timingJitterMs ?? Number(wbJitterEl.value);
-      const replyText = `[DFRS verified | out_bucket=${outTok}t | jitter=${jitter}ms] Confidential completion for "${recoveredPrompt.text.slice(0, 48)}${recoveredPrompt.text.length > 48 ? "…" : ""}"`;
+      const replyText = `[DFRS verified | out_bucket=${outTok}t | jitter=${jitter}ms] Local example for "${recoveredPrompt.text.slice(0, 48)}${recoveredPrompt.text.length > 48 ? "…" : ""}"`;
       const respBucket = Math.max(bucket, 256);
       const respPadded = C.padToFixedBucket(replyText, respBucket, outTok, jitter);
       const respEnv = C.encryptResponseForUser(sessionDecryptKp.publicKey, wbState.jobId, wbState.modelId, respPadded.inner, C.randomBytes(32));
@@ -1275,20 +1212,22 @@
         programIdBytes,
         challengerBytes: activeWallet.publicKeyBytes,
         jobId: wbState.jobId,
-        targetOperatorBytes: previewCustodians[0].publicKey,
-        realm: 42,
-        targetEpisode: 7,
+        committee: previewCustodians.map(k => k.publicKey),
       });
       const unsignedTx = C.buildUnsignedLegacyTx(activeWallet.publicKeyBytes, blockhash, [instruction]);
       const signedBytes = await activeWallet.signTransaction(unsignedTx);
+      if (signedBytes[0] !== 1 || !C.bytesEq(signedBytes.subarray(65),unsignedTx.message) ||
+          !C.ed25519Verify(activeWallet.publicKeyBytes,unsignedTx.message,signedBytes.subarray(1,65))) {
+        throw new Error("Wallet returned an invalid signature or changed the instruction");
+      }
       const sigB58 = C.bytesToBase58(signedBytes.slice(1, 65));
       setWbVerdict(
         "pass",
         `SIGNED · ChallengeErasure (op 13) Signed by ${activeWallet.name} (${signedBytes.length} B)`,
-        `Signed 57 B ChallengeErasure targeting custodian C0 for realm=42, episode=7 (sig=${sigB58.slice(0, 20)}…). Open Tab 4 to inspect & verify the 1,072 B attested ErasureReceipt response!`,
-        "CHALLENGED ✓"
+        `Signed the 9-byte challenge instruction with all three example bond accounts (sig=${sigB58.slice(0, 20)}…). The receipt tab verifies an independent fixture.`,
+        "PREVIEW SIGNED"
       );
-      wbLog("log-ok", `Step 4: Signed ChallengeErasure (op 13, ${signedBytes.length} B, realm=42, target=7, sig=${sigB58.slice(0, 16)}…)`);
+      wbLog("log-ok", `Step 4: Signed ChallengeErasure (op 13, ${signedBytes.length} B, three bond accounts, sig=${sigB58.slice(0, 16)}…)`);
     } catch (err) {
       setWbVerdict("fail", "ERASURE CHALLENGE FAILED", err.message, "ERROR");
       wbLog("log-err", `Step 4 failed: ${err.message}`);

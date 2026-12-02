@@ -822,7 +822,17 @@ impl<B: PeerShareBus> CustodianNode<B> {
                         report.models_rejected.push((job.job_id, job.model_id));
                         continue;
                     };
-                    if self.admissibility.check_model(&model).is_err() {
+                    if self
+                        .admissibility
+                        .check_with_weights(
+                            &model,
+                            self.matrix_verifier
+                                .as_ref()
+                                .filter(|_| job.prompt_is_cid == 1)
+                                .map(|(w, _)| w),
+                        )
+                        .is_err()
+                    {
                         report.models_rejected.push((job.job_id, job.model_id));
                         continue;
                     }
