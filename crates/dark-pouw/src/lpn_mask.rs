@@ -533,6 +533,8 @@ pub struct ProbePartial {
 /// custodian `c`, the honest pair `S_{(c+1)%3}` holds `LPN_PROBES` independent hidden probes rejecting any forged `Y`
 /// with probability `>= 1 - p^-LPN_PROBES`. Retired after its first rejection.
 pub struct LpnSettleKey {
+    weight: Arc<IntWeight>,
+    registered_root: std::sync::OnceLock<Option<Digest>>,
     pub k: usize,
     pub n: usize,
     w_digest: Digest,
@@ -587,7 +589,14 @@ impl LpnSettleKey {
             h.absorb(&pair_seeds[1]).absorb(b"lpn_mask/mask12_key");
             h.digest()
         };
-        Self { k, n, w_digest: hint.w_digest, pair_r, pair_wr, mask12_key, retired: Mutex::new(false) }
+        Self { weight: hint.w.clone(), registered_root: Default::default(), k, n, w_digest: hint.w_digest, pair_r, pair_wr, mask12_key, retired: Mutex::new(false) }
+    }
+
+    pub(crate) fn registered_weight_root(&self) -> Option<Digest> {
+        *self.registered_root.get_or_init(|| {
+            let w = crate::vulkan_miner::Ptq1Weight::from_int_weight(&self.weight.w, self.k, self.n).ok()?;
+            Some(crate::weight_binding::Ptq1WeightTree::commit(&w).record.root)
+        })
     }
 
     /// The ONLY probes known to `corrupt_party` (its two pairs `S_c` and `S_{c-1}`); the honest pair `S_{c+1}` is hidden.

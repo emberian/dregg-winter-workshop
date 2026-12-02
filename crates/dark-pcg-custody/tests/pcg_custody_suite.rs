@@ -2,7 +2,6 @@
 use dark_pcg_custody::entropy::OsEntropy;
 use dark_pcg_custody::field::{self, Ext5, P61};
 use dark_pcg_custody::ggm::{self, GgmKey};
-use dark_pcg_custody::ntt::Ntt;
 use dark_pcg_custody::revocable_custody::{Custodian, CustodianFault, Owner, RevocationProof, REVOCATION_PROOF_BYTES};
 use dark_pcg_custody::silent_pcg::*;
 use dark_pcg_custody::turboshake::{turboshake256, TurboShake256};
@@ -73,34 +72,6 @@ fn ext5_is_a_field_on_samples() {
     assert_eq!(x.mul(x).mul(x).mul(x).mul(x), Ext5([5, 1, 0, 0, 0]));
 }
 
-#[test]
-fn ntt_negacyclic_product() {
-    let n = 64;
-    let ntt = Ntt::new(n);
-    let mut h = TurboShake256::new(0x31);
-    let a: Vec<u64> = (0..n).map(|_| field::sample(&mut h)).collect();
-    let b: Vec<u64> = (0..n).map(|_| field::sample(&mut h)).collect();
-    let mut naive = vec![0u64; n];
-    for i in 0..n {
-        for j in 0..n {
-            let p = field::mul(a[i], b[j]);
-            if i + j < n {
-                naive[i + j] = field::add(naive[i + j], p);
-            } else {
-                naive[i + j - n] = field::sub(naive[i + j - n], p);
-            }
-        }
-    }
-    let (mut ah, mut bh) = (a.clone(), b.clone());
-    ntt.forward(&mut ah);
-    ntt.forward(&mut bh);
-    let mut c: Vec<u64> = ah.iter().zip(&bh).map(|(x, y)| field::mul(*x, *y)).collect();
-    ntt.inverse(&mut c);
-    assert_eq!(c, naive);
-    let mut back = ah.clone();
-    ntt.inverse(&mut back);
-    assert_eq!(back, a);
-}
 
 #[test]
 fn ggm_puncture_hides_exactly_the_point() {
@@ -227,6 +198,7 @@ fn cleanup_rc_dir(dir: &std::path::Path) {
     let _ = std::fs::remove_dir(dir);
 }
 
+#[cfg(feature = "unsigned-diagnostics")]
 #[test]
 fn custody_mesh_revocation_is_counterfactual_and_teeth_hold() {
     let (mut owner, handles, dir) = spawn_rc_mesh([CustodianFault::Honest; 3]);
@@ -246,17 +218,17 @@ fn custody_mesh_revocation_is_counterfactual_and_teeth_hold() {
         assert_eq!(*s, ts[*j as usize].iter().zip(&q).map(|(a, b)| a * b).sum::<i64>());
     }
     let proof = owner.revoke(0, 2).unwrap();
-    assert!(proof.verify());
+    assert!(proof.check_unsigned_algebra());
     assert!(proof.wire_bytes() < 2048);
 
     // #falsifier: all-zero proof and every single-byte flip must be rejected.
-    assert!(!RevocationProof::from_bytes(&[0u8; REVOCATION_PROOF_BYTES]).unwrap().verify());
+    assert!(!RevocationProof::from_bytes(&[0u8; REVOCATION_PROOF_BYTES]).unwrap().check_unsigned_algebra());
     let raw = proof.to_bytes();
     assert_eq!(RevocationProof::from_bytes(&raw).as_ref(), Some(&proof));
     for idx in [0usize, 8, 16, 48, 88, 128, 168, 208, raw.len() - 1] {
         let mut flipped = raw.clone();
         flipped[idx] ^= 1;
-        assert!(RevocationProof::from_bytes(&flipped).map_or(true, |p| !p.verify()), "byte {idx} unverified");
+        assert!(RevocationProof::from_bytes(&flipped).map_or(true, |p| !p.check_unsigned_algebra()), "byte {idx} unverified");
     }
 
     let after = owner.query(0, &q).unwrap().unwrap();
@@ -276,6 +248,7 @@ fn custody_mesh_revocation_is_counterfactual_and_teeth_hold() {
     assert_ne!(snaps[0][&0].agg, snaps[0][&1].agg);
 }
 
+#[cfg(feature = "unsigned-diagnostics")]
 #[test]
 fn rejects_revocable_custody_rejects_lazy_unrevoked_shares() {
     let (mut owner, handles, dir) = spawn_rc_mesh([CustodianFault::Honest, CustodianFault::LazyRevocation, CustodianFault::Honest]);
@@ -286,7 +259,7 @@ fn rejects_revocable_custody_rejects_lazy_unrevoked_shares() {
         owner.enroll(0, j as u64, t).unwrap();
     }
     let proof = owner.revoke(0, 2).unwrap();
-    assert!(!proof.verify(), "lazy unrevoked share must fail StateMacCheck in RevocationProof::verify");
+    assert!(!proof.check_unsigned_algebra(), "lazy unrevoked share must fail StateMacCheck in RevocationProof::verify");
     owner.shutdown().unwrap();
     for h in handles {
         let _ = h.join().unwrap();

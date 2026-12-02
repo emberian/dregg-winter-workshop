@@ -17,8 +17,8 @@
 //! 1. Byte-exact `dreggference-wire` `DPWT` (`WinningTileProof` + `Ptq1WeightOpening`) bytes.
 //! 2. Byte-exact `dreggference-wire` `ErasureReceipt` (`688 B` algebraic core + `1,072 B`
 //!    `prev_commits`-chained, 3-of-3 strict Ed25519 custodian-attested receipt).
-//! 3. Byte-exact `dreggference-col-dispute` **`PTJ1`** (`166 B` job, `104 B` ix-0 args
-//!    `root || n || m || row_tree_root || claimant`, `32 B` ix-1 `output_tree_root`, `1,205 B`
+//! 3. Byte-exact `dreggference-col-dispute` **`PTJ1`** (`198 B` job, `136 B` ix-0 args
+//!    `root || n || m || row_tree_root || claimant || source_job`, `32 B` ix-1 `output_tree_root`, `1,205 B`
 //!    `PTC1` cache holding the `1,160 B` `40`-tile `K = 5120` column opening, and ix-4 `resolve`
 //!    witness `row_i40 || claimed || row_path || output_path`).
 
@@ -44,9 +44,9 @@ pub const COL_DISPUTE_CACHE_TAG: [u8; 4] = *b"PTC1";
 /// Account tag matching `dreggference-col-dispute::JOB`.
 pub const COL_DISPUTE_JOB_TAG: [u8; 4] = *b"PTJ1";
 /// Exact `PTJ1` job account size in bytes matching `dreggference-col-dispute::JOB_SIZE`.
-pub const COL_DISPUTE_JOB_SIZE: usize = 166;
-/// Exact ix-0 job-init argument length (`root || n || m || row_tree_root || claimant`).
-pub const COL_DISPUTE_IX0_ARGS_LEN: usize = 104;
+pub const COL_DISPUTE_JOB_SIZE: usize = 198;
+/// Exact ix-0 job-init argument length (`root || n || m || row_tree_root || claimant || source_job`).
+pub const COL_DISPUTE_IX0_ARGS_LEN: usize = 136;
 /// Exact ix-1 output-root claim argument length (`output_tree_root`).
 pub const COL_DISPUTE_IX1_ARGS_LEN: usize = 32;
 /// Exact ix-2 column-cache init argument length (`root || n || j`).
@@ -472,7 +472,7 @@ pub fn dot_ptq1_column_mod_q5(row_i40: &[u8], column_bytes: &[u8]) -> u64 {
 
 /// Single-column `PTQ1_0` dispute proof (`1,160 B` column payload at `K = 5120`), authenticated
 /// against a canonical [`Ptq1WeightTree`] root and byte-exact with `dreggference-col-dispute`
-/// **`PTJ1`** (`166 B` job, `104 B` ix-0, `32 B` ix-1, `1,205 B` `PTC1` cache, ix-4 witness).
+/// **`PTJ1`** (`198 B` job, `136 B` ix-0, `32 B` ix-1, `1,205 B` `PTC1` cache, ix-4 witness).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SingleColumnPtq1Proof {
     pub model_ptq1_root: Digest,
@@ -625,11 +625,12 @@ impl SingleColumnPtq1Proof {
         Ok(out)
     }
 
-    /// Exact 104-byte instruction-0 `PTJ1` job-init argument payload for `dreggference-col-dispute`:
-    /// `root (32) || n (4) || m (4) || row_tree_root (32) || claimant (32)`.
+    /// Exact 136-byte instruction-0 `PTJ1` job-init argument payload for `dreggference-col-dispute`:
+    /// `root (32) || n (4) || m (4) || row_tree_root (32) || claimant (32) || source_job (32)`.
     pub fn to_col_dispute_job_ix0_args(
         &self,
         claimant: &[u8; 32],
+        source_job: &[u8; 32],
     ) -> Result<[u8; COL_DISPUTE_IX0_ARGS_LEN], AuditReceiptError> {
         self.check_sbf_deployed_shape()?;
         let mut out = [0u8; COL_DISPUTE_IX0_ARGS_LEN];
@@ -638,15 +639,17 @@ impl SingleColumnPtq1Proof {
         out[36..40].copy_from_slice(&self.m.to_le_bytes());
         out[40..72].copy_from_slice(&self.row_tree_root);
         out[72..104].copy_from_slice(claimant);
+        out[104..136].copy_from_slice(source_job);
         Ok(out)
     }
 
-    /// Exact 105-byte instruction-0 data (`0u8 || ix0_args`) for `dreggference-col-dispute`.
+    /// Exact 137-byte instruction-0 data (`0u8 || ix0_args`) for `dreggference-col-dispute`.
     pub fn to_col_dispute_job_ix0_instruction(
         &self,
         claimant: &[u8; 32],
+        source_job: &[u8; 32],
     ) -> Result<[u8; 1 + COL_DISPUTE_IX0_ARGS_LEN], AuditReceiptError> {
-        let args = self.to_col_dispute_job_ix0_args(claimant)?;
+        let args = self.to_col_dispute_job_ix0_args(claimant, source_job)?;
         let mut out = [0u8; 1 + COL_DISPUTE_IX0_ARGS_LEN];
         out[0] = 0u8;
         out[1..].copy_from_slice(&args);
@@ -677,7 +680,7 @@ impl SingleColumnPtq1Proof {
         Ok(out)
     }
 
-    /// Exact 166-byte `PTJ1` job account state matching `dreggference-col-dispute` (`JOB_SIZE = 166`).
+    /// Exact 198-byte `PTJ1` job account state matching `dreggference-col-dispute` (`JOB_SIZE = 198`).
     ///
     /// When `actual_dot` is `None`, returns the post-ix-1 committed state (`status = 1, verdict = 0`).
     /// When `actual_dot` is `Some(actual)`, returns the post-ix-4 resolved state
@@ -685,12 +688,14 @@ impl SingleColumnPtq1Proof {
     pub fn to_col_dispute_job_account_bytes(
         &self,
         claimant: &[u8; 32],
+        source_job: &[u8; 32],
         actual_dot: Option<u64>,
     ) -> Result<[u8; COL_DISPUTE_JOB_SIZE], AuditReceiptError> {
-        let ix0_args = self.to_col_dispute_job_ix0_args(claimant)?;
+        let ix0_args = self.to_col_dispute_job_ix0_args(claimant, source_job)?;
         let mut out = [0u8; COL_DISPUTE_JOB_SIZE];
         out[0..4].copy_from_slice(&COL_DISPUTE_JOB_TAG);
-        out[4..108].copy_from_slice(&ix0_args);
+        out[4..108].copy_from_slice(&ix0_args[..104]);
+        out[166..198].copy_from_slice(source_job);
         out[108..140].copy_from_slice(&self.output_tree_root);
         match actual_dot {
             None => {
@@ -1266,7 +1271,7 @@ mod tests {
         row_t: u32,
         claimant: &[u8; 32],
     ) -> Result<([u8; COL_DISPUTE_JOB_SIZE], Vec<u8>), &'static str> {
-        // ix-0: init PTJ1 job (166 B) from 1 + 104 B instruction.
+        // ix-0: init PTJ1 job (198 B) from 1 + 136 B instruction.
         if ix0.len() != 1 + COL_DISPUTE_IX0_ARGS_LEN || ix0[0] != 0 {
             return Err("bad ix0");
         }
@@ -1278,7 +1283,8 @@ mod tests {
         }
         let mut job = [0u8; COL_DISPUTE_JOB_SIZE];
         job[0..4].copy_from_slice(&COL_DISPUTE_JOB_TAG);
-        job[4..108].copy_from_slice(args0);
+        job[4..108].copy_from_slice(&args0[..104]);
+        job[166..198].copy_from_slice(&args0[104..]);
 
         // ix-1: claimant posts 32 B output_tree_root.
         if ix1.len() != 1 + COL_DISPUTE_IX1_ARGS_LEN || ix1[0] != 1 {
@@ -1403,14 +1409,15 @@ mod tests {
         assert_eq!(s.receipt.erasure_attested_bytes.len(), ERASURE_RECEIPT_BYTES);
         assert_eq!(s.receipt.verify(&s.expectation, &s.bc_row), Ok(()));
 
-        // Cross-format verification against exact dreggference-col-dispute PTJ1 (166 B) / PTC1 (1,205 B) machine!
+        // Cross-format verification against exact dreggference-col-dispute PTJ1 (198 B) / PTC1 (1,205 B) machine!
         let claimant = [0xA5u8; 32];
-        let ix0 = scp.to_col_dispute_job_ix0_instruction(&claimant).unwrap();
+        let source_job = [0x6Bu8; 32];
+        let ix0 = scp.to_col_dispute_job_ix0_instruction(&claimant, &source_job).unwrap();
         let ix1 = scp.to_col_dispute_claim_ix1_instruction().unwrap();
         let ix2 = scp.to_col_dispute_cache_ix2_instruction().unwrap();
         let tiles = scp.all_tile_witness_bytes().unwrap();
         let resolve_w = scp.to_col_dispute_resolve_witness(&s.bc_row).unwrap();
-        assert_eq!(ix0.len(), 105);
+        assert_eq!(ix0.len(), 137);
         assert_eq!(ix1.len(), 33);
         assert_eq!(ix2.len(), 41);
 
@@ -1419,12 +1426,13 @@ mod tests {
                 .expect("honest PTJ1 dispute resolves");
         assert_eq!(&job[..4], &COL_DISPUTE_JOB_TAG);
         assert_eq!(job.len(), COL_DISPUTE_JOB_SIZE);
+        assert_eq!(&job[166..198], &source_job);
         assert_eq!(job[140], 1); // status = output committed (still open to further coords)
         assert_eq!(job[141], 2); // verdict = honest opening
         assert_eq!(cache, expected_cache);
         assert_eq!(
             job,
-            scp.to_col_dispute_job_account_bytes(&claimant, Some(scp.claimed_dot_mod_q5))
+            scp.to_col_dispute_job_account_bytes(&claimant, &source_job, Some(scp.claimed_dot_mod_q5))
                 .unwrap()
         );
 
@@ -1444,7 +1452,7 @@ mod tests {
         )
         .expect("build forged-claim PTJ1 proof");
         let (forged_job, _) = execute_ptj1_sbf_machine(
-            &forged_scp.to_col_dispute_job_ix0_instruction(&claimant).unwrap(),
+            &forged_scp.to_col_dispute_job_ix0_instruction(&claimant, &source_job).unwrap(),
             &forged_scp.to_col_dispute_claim_ix1_instruction().unwrap(),
             &forged_scp.to_col_dispute_cache_ix2_instruction().unwrap(),
             &forged_scp.all_tile_witness_bytes().unwrap(),
@@ -1460,7 +1468,7 @@ mod tests {
         assert_eq!(
             forged_job,
             forged_scp
-                .to_col_dispute_job_account_bytes(&claimant, Some(honest_dot))
+                .to_col_dispute_job_account_bytes(&claimant, &source_job, Some(honest_dot))
                 .unwrap()
         );
 
@@ -1468,7 +1476,7 @@ mod tests {
         let mut wrong_k = scp.clone();
         wrong_k.k = 256;
         assert!(matches!(
-            wrong_k.to_col_dispute_job_ix0_args(&claimant),
+            wrong_k.to_col_dispute_job_ix0_args(&claimant, &source_job),
             Err(AuditReceiptError::UnsupportedSbfDimensions { k: 256, .. })
         ));
     }

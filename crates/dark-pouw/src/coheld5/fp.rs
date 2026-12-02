@@ -28,7 +28,7 @@
 //! For a published `Y + e` the residual is `e key`, whatever the plaintext, the noise or the masks: the decision
 //! is taken on ciphertext-level data before anything is decrypted, so it carries no information about them.
 //! `e != 0 mod Q5` is nonzero modulo one of the five primes and survives all `TAU` key columns with probability at
-//! most `229^-TAU < 2^-62` (`Hfhss.ActiveFhe.fingerprint_tau8_forgery_zq5`, which composes `crt5_nonzero` with the prime-field bound).
+//! most `229^-TAU < 2^-128` (`Hfhss.ActiveFhe.fingerprint_tau_forgery_zq5`, which composes `crt5_nonzero` with the prime-field bound).
 
 use super::gate::{Checked, Policy, Reject};
 use super::zq::{self, D_LWE5, Q5};
@@ -38,9 +38,9 @@ use crate::proof_freivalds::weight_digest_i8;
 use crate::xof::{ds, Digest, Ts};
 
 /// Independent key columns of every fingerprint.
-pub const TAU: usize = 8;
+pub const TAU: usize = 17;
 // A deviation that is nonzero modulo the smallest prime of `Q5` passes with probability `229^-TAU`.
-const _: () = assert!(229u128.pow(TAU as u32) > 1 << 62);
+const _: () = assert!(229u128.checked_pow(TAU as u32).is_none());
 /// Largest `|e|` of a ciphertext's noise: six components of `|.| <= 1`.
 pub const NOISE_ABS_MAX: u32 = 6;
 /// Variance of a ciphertext's noise: six components of variance `1/4`.

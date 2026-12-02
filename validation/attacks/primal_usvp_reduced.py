@@ -1,28 +1,31 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0 OR MIT
-"""Primal uSVP attacks run at reduced dimension on the shipped secret and error distributions.
+"""Primal uSVP attacks at reduced dimension on current and historical distributions.
 
 For each distribution and dimension `n` (modulus `q` near `2^10`, chosen so the predicted block size lands in
 the range fplll reaches), the script samples planted LWE instances `b = A s + e (mod q)` with `s` and `e`
-drawn exactly as the shipped samplers draw them, builds the scaled Kannan embedding at the `m` that minimises
+drawn from the distributions listed below, builds the scaled Kannan embedding at the `m` that minimises
 the estimator's GSA prediction, and runs progressive BKZ 2.0 (one call of `max_loops` tours per block size,
 block sizes 3, 4, 5, ...). After each block size it checks whether `+-(e, s, 1)` is a row of the basis. The
 block size at which it first is is the measured success block size; the estimator's prediction for the same
 `(n, m, q, sigma_s, sigma_e)` is `concrete_lattice_estimator.usvp_ok_gsa`, the criterion every shipped row's
 primal number comes from.
 
-Distributions (what each view leaves the attacker; samplers in `crates/dark-pouw/src`, `validation/src`):
+The deployed Tier-1 sampler now draws unfiltered uniform ternary secret and error shares.
+Its estimates are recorded by concrete_lattice_estimator.py. Labels with historical_ reproduce the older fixtures.
+
+Distributions:
   tmhss       s uniform ternary (`sample_subring_secret`), e = bit - bit (`connector_traced`)
-  tier1_2c    s one Tier-1 share: P(+-1) = 1/9 each (`keygen_pt6_share`, `next_mod(9)`), with the L1 filter
+  historical_tier1_2c    s one retired Tier-1 share: P(+-1) = 1/9 each (former sampler), with the L1 filter
               `400 <= ||s||_1 <= 570` of 2304 mapped to the same standard-score window at dimension n;
               e one custodian's noise, P(+-1) = 1/8 each (`encrypt_3custodian_shares_with`)
-  tier1_1c    s, e sums of two such shares
-  cmlwe_2c    s one compact-MLWE share, P(+-1) = 1/6 each (`CompactMlweKeyShare::keygen`); e as tier1_2c
+  historical_tier1_1c    s, e sums of two such shares
+  cmlwe_2c    s one compact-MLWE share, P(+-1) = 1/6 each (`CompactMlweKeyShare::keygen`); e with P(+-1) = 1/8 each
   cmlwe_1c    sums of two such shares
 
 Runs on a build box (fpylll in a venv); the Mac is not the place for it.
 
-    python primal_usvp_reduced.py --dists tmhss,tier1_2c --ns 100,110,120 --trials 5 --jobs 14 --out OUT.jsonl
+    python primal_usvp_reduced.py --dists tmhss,historical_tier1_2c --ns 100,110,120 --trials 5 --jobs 14 --out OUT.jsonl
 """
 from __future__ import annotations
 
@@ -46,7 +49,7 @@ T1_SHARE = {-1: 1 / 9, 0: 7 / 9, 1: 1 / 9}
 CM_SHARE = {-1: 1 / 6, 0: 2 / 3, 1: 1 / 6}
 NOISE_P = {-1: 1 / 8, 0: 3 / 4, 1: 1 / 8}
 
-# Shipped Tier-1 share filter: ||s_p||_1 ~ Bin(2304, 2/9), kept in [400, 570].
+# Historical Tier-1 share filter: ||s_p||_1 ~ Bin(2304, 2/9), kept in [400, 570].
 _T1_MEAN = 2304 * 2 / 9
 _T1_SD = math.sqrt(2304 * (2 / 9) * (7 / 9))
 T1_Z = ((400 - _T1_MEAN) / _T1_SD, (570 - _T1_MEAN) / _T1_SD)
@@ -79,9 +82,9 @@ def add(a: list[int], b: list[int]) -> list[int]:
 def sample(dist: str, n: int, m: int, rng: random.Random) -> tuple[list[int], list[int]]:
     if dist == "tmhss":
         return [draw(TERN, rng) for _ in range(n)], [draw(BITDIFF, rng) for _ in range(m)]
-    if dist == "tier1_2c":
+    if dist == "historical_tier1_2c":
         return t1_share(n, rng), [draw(NOISE_P, rng) for _ in range(m)]
-    if dist == "tier1_1c":
+    if dist == "historical_tier1_1c":
         return add(t1_share(n, rng), t1_share(n, rng)), [draw(NOISE_P, rng) + draw(NOISE_P, rng) for _ in range(m)]
     if dist == "cmlwe_2c":
         return [draw(CM_SHARE, rng) for _ in range(n)], [draw(NOISE_P, rng) for _ in range(m)]
@@ -94,8 +97,8 @@ def sample(dist: str, n: int, m: int, rng: random.Random) -> tuple[list[int], li
 # Model variances (what the estimator charges for the shipped row).
 MODEL_VAR = {
     "tmhss": (2 / 3, 1 / 2),
-    "tier1_2c": (2 / 9, 1 / 4),
-    "tier1_1c": (4 / 9, 1 / 2),
+    "historical_tier1_2c": (2 / 9, 1 / 4),
+    "historical_tier1_1c": (4 / 9, 1 / 2),
     "cmlwe_2c": (1 / 3, 1 / 4),
     "cmlwe_1c": (2 / 3, 1 / 2),
 }
@@ -205,7 +208,7 @@ def _run_one(task: dict) -> dict:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--dists", default="tmhss,tier1_2c,tier1_1c,cmlwe_2c,cmlwe_1c")
+    ap.add_argument("--dists", default="tmhss,historical_tier1_2c,historical_tier1_1c,cmlwe_2c,cmlwe_1c")
     ap.add_argument("--ns", default="100,110,120")
     ap.add_argument("--q", type=int, default=1021)
     ap.add_argument("--trials", type=int, default=5)

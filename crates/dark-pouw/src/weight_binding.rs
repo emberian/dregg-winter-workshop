@@ -16,7 +16,7 @@
 //!    (`>= 24`), mathematically rejecting ALL `r!` permutation matrices (by pigeonhole, sum of off-diagonal ranks <= r,
 //!    so min <= floor(r/12) = 10 < 24), all diagonal/banded matrices (rank 0), and all low-rank shifts `D + U V^T`
 //!    (rank < 24).
-//! 3. The `16 x 16` Kronecker unfolding `K[4a+b, 4c+d] = W[a*sub+c, b*sub+d]` has rank `>= 12`, rejecting Walsh-Hadamard
+//! 3. The full Kronecker unfolding and both disjoint halves of its columns have projected rank `>= 12`, rejecting Walsh-Hadamard
 //!    `H_128` (`rank = 1`), all `A_4 (x) B_32` (`rank = 1`), and all `A_2 (x) B_64` (`rank <= 4`).
 //! Real Hadamard-rotated Ternary Bonsai 2.5 27B blocks measure `full >= 127`, `off32 >= 31`, `kron16 >= 15` (100% pass).
 
@@ -68,8 +68,8 @@ pub fn rank_mod_p(m: &[u8], r: usize, f: &Prime) -> usize {
             a.swap(piv * r + k, rank * r + k);
         }
         let inv = f.inv(a[rank * r + col]);
-        for row in 0..r {
-            if row != rank && a[row * r + col] != 0 {
+        for row in rank + 1..r {
+            if a[row * r + col] != 0 {
                 let c = f.mul(a[row * r + col], inv);
                 for k in col..r {
                     a[row * r + k] = f.sub(a[row * r + k], f.mul(c, a[rank * r + k]));
@@ -102,23 +102,47 @@ pub fn min_off_diag_sub_rank(block: &[u8], r: usize, f: &Prime) -> usize {
     min_rk
 }
 
-/// Rank of the `16 x 16` Kronecker unfolding `K[4a + b, 4c + d] = block[(a*sub + c)*r + (b*sub + d)]`.
-/// Equals `1` for any `A_4 (x) B_{sub}` (including Walsh-Hadamard `H_128`) and `<= 4` for any `A_2 (x) B_{2*sub}`.
-pub fn kronecker_unfold_rank(block: &[u8], r: usize, f: &Prime) -> usize {
-    assert!(r >= 16 && r % 4 == 0 && block.len() == r * r);
+/// Sketch the full 16 × (r/4)^2 unfolding. Each inner coordinate gets an
+/// independent row of the right projection, shared across the 16 sub-blocks.
+/// The two disjoint halves also test whether rank comes from a few edits.
+/// For a rank-one unfolding with at most 13 edits, one half has rank at most 7.
+pub(crate) fn unfolded_ranks<T: Copy>(
+    block: &[T], r: usize, mut draw: impl FnMut() -> u32,
+    value: impl Fn(T) -> u32, add: impl Fn(u32, u32) -> u32,
+    mul: impl Fn(u32, u32) -> u32, rank: impl Fn(&[u32]) -> usize,
+) -> (usize, usize) {
     let sub = r / 4;
-    let mut kmat = [0u8; 16 * 16];
-    for a in 0..4 {
-        for b in 0..4 {
-            let row = 4 * a + b;
-            for c in 0..4 {
-                for d in 0..4 {
-                    kmat[row * 16 + (4 * c + d)] = block[(a * sub + c) * r + (b * sub + d)];
+    let mut halves = [[0; 256]; 2];
+    for c in 0..sub {
+        for d in 0..sub {
+            let row: [u32; 16] = std::array::from_fn(|_| draw());
+            let half = &mut halves[(c * sub + d) % 2];
+            for a in 0..4 {
+                for b in 0..4 {
+                    let w = value(block[(a * sub + c) * r + b * sub + d]);
+                    let offset = (a * 4 + b) * 16;
+                    for j in 0..16 { half[offset + j] = add(half[offset + j], mul(w, row[j])); }
                 }
             }
         }
     }
-    rank_mod_p(&kmat, 16, f)
+    let full: [u32; 256] = std::array::from_fn(|i| add(halves[0][i], halves[1][i]));
+    let projected = rank(&full);
+    let supported = if sub * sub >= 32 { rank(&halves[0]).min(rank(&halves[1])) } else { projected };
+    (projected, supported)
+}
+
+fn kronecker_ranks(block: &[u8], r: usize, f: &Prime) -> (usize, usize) {
+    assert!(r >= 16 && r % 4 == 0 && block.len() == r * r);
+    let mut h = Ts::new(ds::LEAF);
+    h.absorb(b"dark-pouw/kron-projection/v1").absorb_u32(r as u32).absorb_u32(f.p).absorb(block);
+    let mut rng = h.reader();
+    unfolded_ranks(block, r, || rng.next_mod(f.p), u32::from, |a,b| f.add(a,b), |a,b| f.mul(a,b),
+        |m| rank_mod_p(&m.iter().map(|&x| x as u8).collect::<Vec<_>>(), 16, f))
+}
+
+pub fn kronecker_unfold_rank(block: &[u8], r: usize, f: &Prime) -> usize {
+    kronecker_ranks(block, r, f).0
 }
 
 /// Structural admissibility predicate on an opened `r x r` weight block over `GF(p)`:
@@ -148,7 +172,8 @@ pub fn block_admissible(block: &[u8], r: usize, f: &Prime) -> bool {
             }
         }
     }
-    kronecker_unfold_rank(block, r, f) >= KRON_UNFOLD_MIN_RANK
+    let (full, half) = kronecker_ranks(block, r, f);
+    full.min(half) >= KRON_UNFOLD_MIN_RANK
 }
 
 /// The `r x r` block `W_{l,j}` of a `K x N` plane, row-major.
@@ -516,6 +541,9 @@ mod tests {
         assert_eq!(rank_mod_p(&h128, r, &f), r);
         assert_eq!(min_off_diag_sub_rank(&h128, r, &f), 32);
         assert_eq!(kronecker_unfold_rank(&h128, r, &f), 1);
+        assert!(!block_admissible(&h128, r, &f));
+        // Every distribution of 13 sparse changes leaves one half with at most six.
+        for i in 0..13 { h128[(i / 4 * 32 + i % 4) * r + (i % 4 * 32 + i / 4)] = 0; }
         assert!(!block_admissible(&h128, r, &f));
         // 7. Random dense ternary block passes with wide margin.
         let mut rnd = lcg(0x777, 3);

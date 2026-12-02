@@ -167,8 +167,9 @@ fn ext_lincomb(c: &[u64], m: &[Ext5]) -> Ext5 {
     c.iter().zip(m).fold(Ext5::ZERO, |acc, (ci, mi)| acc.add(mi.scale(*ci)))
 }
 
-fn sum3(parts: &[Vec<u64>]) -> Vec<u64> {
-    (0..parts[0].len()).map(|k| parts.iter().fold(0, |a, p| field::add(a, p[k]))).collect()
+fn sum3(parts: &[Vec<u64>], len: usize) -> io::Result<Vec<u64>> {
+    if parts.len() != 3 || parts.iter().any(|p| p.len() != len) { return Err(invalid("share length")); }
+    Ok((0..len).map(|k| parts.iter().fold(0, |a, p| field::add(a, p[k]))).collect())
 }
 
 /// Additive share of an authenticated `F_p61` vector: value shares and `B61Ext5` MAC shares.
@@ -363,14 +364,6 @@ impl Mesh {
         (self.id + 2) % 3
     }
 
-    fn send(&mut self, j: usize, payload: &[u8]) -> io::Result<()> {
-        self.peers.get_mut(&j).ok_or_else(|| invalid("peer"))?.1.send(payload)
-    }
-
-    fn recv(&mut self, j: usize) -> io::Result<Vec<u8>> {
-        self.peers.get_mut(&j).ok_or_else(|| invalid("peer"))?.0.recv()
-    }
-
     fn exchange(&mut self, payload: &[u8]) -> io::Result<[Vec<u8>; 3]> {
         let mut out: [Vec<u8>; 3] = Default::default();
         out[self.id] = payload.to_vec();
@@ -434,6 +427,13 @@ impl Mesh {
         let salt = rng.seed32();
         let com = commit_party(domain, self.id, &salt, payload);
         let coms = self.exchange(&com)?;
+        if coms.iter().any(|c| c.len() != 32) {
+            return Err(invalid("commitment length"));
+        }
+        let digest = commit(&coms.concat());
+        if self.exchange(&digest)?.iter().any(|echo| echo.as_slice() != digest) {
+            return Err(invalid("inconsistent commitment vector"));
+        }
         let mut reveal_payload = payload.to_vec();
         if rush_tamper && !reveal_payload.is_empty() {
             reveal_payload[0] ^= 1;
@@ -1149,7 +1149,7 @@ impl PlasticCustodian {
         loop {
             let msg = self.owner.recv()?;
             let mut r = R::new(&msg);
-            let reply = match r.u8() {
+            let reply = match r.u8()? {
                 cmd::SETUP => self.setup(&mut r)?,
                 cmd::INGEST_MASK => self.ingest_mask(&mut r)?,
                 cmd::INGEST_COMMIT => self.ingest_commit(&mut r)?,
@@ -1171,20 +1171,21 @@ impl PlasticCustodian {
     }
 
     fn setup(&mut self, r: &mut R) -> io::Result<Vec<u8>> {
-        let realm = r.u64();
+        let realm = r.u64()?;
         if self.realms.contains_key(&realm) {
             return Err(invalid("realm exists"));
         }
         let own = self.rng.seed32();
         let prev = self.mesh.pair_seed_round(&own)?;
-        let public: Seed = if self.mesh.id == 0 {
-            let s = self.rng.seed32();
-            self.mesh.send(1, &s)?;
-            self.mesh.send(2, &s)?;
-            s
-        } else {
-            self.mesh.recv(0)?.as_slice().try_into().map_err(|_| invalid("public seed"))?
-        };
+        let contribution = self.rng.seed32();
+        let mut domain = b"pm/setup-public/v2".to_vec();
+        domain.extend_from_slice(&realm.to_le_bytes());
+        let contributions = self.mesh.commit_reveal(&mut self.rng, &domain, &contribution, false)?;
+        let mut public: Seed = [0; 32];
+        for bytes in contributions {
+            let seed: Seed = bytes.try_into().map_err(|_| invalid("setup contribution length"))?;
+            for (a, b) in public.iter_mut().zip(seed) { *a ^= b; }
+        }
         let pcg = CustodianPcg::new(self.mesh.id, &own, &prev);
         let mut rm = Realm {
             chain_heads: [[0; 32]; 3],
@@ -1211,7 +1212,7 @@ impl PlasticCustodian {
     }
 
     fn ingest_mask(&mut self, r: &mut R) -> io::Result<Vec<u8>> {
-        let (realm, eid) = (r.u64(), r.u64());
+        let (realm, eid) = (r.u64()?, r.u64()?);
         let rm = self.realm(realm)?;
         if rm.table.contains_key(&eid) || rm.pending.contains_key(&eid) {
             return Err(invalid("episode exists"));
@@ -1227,10 +1228,10 @@ impl PlasticCustodian {
     }
 
     fn ingest_commit(&mut self, r: &mut R) -> io::Result<Vec<u8>> {
-        let (realm, eid) = (r.u64(), r.u64());
-        let eps_u = r.fps();
-        let eps_v = r.fps();
-        let eps_b = r.fps();
+        let (realm, eid) = (r.u64()?, r.u64()?);
+        let eps_u = r.fps()?;
+        let eps_v = r.fps()?;
+        let eps_b = r.fps()?;
         if eps_u.len() != DK
             || eps_v.len() != DK
             || eps_b.len() != NBITS
@@ -1307,7 +1308,7 @@ impl PlasticCustodian {
             }
             parts.push(v);
         }
-        let opened_flat = sum3(&parts);
+        let opened_flat = sum3(&parts, flat.len())?;
         let mut opened = Vec::new();
         let mut off = 0;
         for o in &opens {
@@ -1394,7 +1395,7 @@ impl PlasticCustodian {
     }
 
     fn query_mask(&mut self, r: &mut R) -> io::Result<Vec<u8>> {
-        let realm = r.u64();
+        let realm = r.u64()?;
         let rm = self.realm(realm)?;
         let b = rm.take_batch();
         let x = rm.auth(b, L_QX, DK)?;
@@ -1660,10 +1661,11 @@ impl PlasticCustodian {
     }
 
     fn query(&mut self, r: &mut R) -> io::Result<Vec<u8>> {
-        let realm = r.u64();
-        let eps = r.fps();
-        let n_cands = r.u64() as usize;
-        let cands: Vec<Vec<u64>> = (0..n_cands).map(|_| r.fps()).collect();
+        let realm = r.u64()?;
+        let eps = r.fps()?;
+        let n_cands = r.u64()? as usize;
+        if !(1..=64).contains(&n_cands) { return Err(invalid("candidate count")); }
+        let cands: Vec<Vec<u64>> = (0..n_cands).map(|_| r.fps()).collect::<io::Result<_>>()?;
         if eps.len() != DK || n_cands == 0 || n_cands > 64 || cands.iter().any(|c| c.len() != DK) {
             return Err(invalid("query payload"));
         }
@@ -1846,7 +1848,7 @@ impl PlasticCustodian {
     }
 
     fn revoke(&mut self, r: &mut R) -> io::Result<Vec<u8>> {
-        let (realm, target) = (r.u64(), r.u64());
+        let (realm, target) = (r.u64()?, r.u64()?);
         let rm = self.realm(realm)?;
         if let Some((last_target, response)) = &rm.last_revoke {
             if *last_target == target {
@@ -2179,12 +2181,12 @@ impl PlasticOwner {
                 return Err(invalid("signed setup framing"));
             }
             let mut rr = R::new(rep);
-            let sb = rr.u64();
+            let sb = rr.u64()?;
             if i == 0 {
                 seed_bytes = sb;
             }
-            let pk: [u8; 32] = rr.bytes().try_into().map_err(|_| invalid("custodian_pk"))?;
-            let ic: [u8; 32] = rr.bytes().try_into().map_err(|_| invalid("init_commit"))?;
+            let pk: [u8; 32] = rr.bytes()?.try_into().map_err(|_| invalid("custodian_pk"))?;
+            let ic: [u8; 32] = rr.bytes()?.try_into().map_err(|_| invalid("init_commit"))?;
             if keys[i] == [0u8; 32] {
                 keys[i] = pk;
             } else if self.custodian_pks[i] != pk {
@@ -2209,12 +2211,12 @@ impl PlasticOwner {
         let prev = *self.realm_commits.get(&realm).ok_or_else(|| invalid("unknown realm head"))?;
         let r = self.broadcast(W::default().u8(cmd::INGEST_MASK).u64(realm).u64(eid).0)?;
         let mut rs: Vec<R> = r.iter().map(|b| R::new(b)).collect();
-        let mu: Vec<Vec<u64>> = rs.iter_mut().map(|x| x.fps()).collect();
-        let mv: Vec<Vec<u64>> = rs.iter_mut().map(|x| x.fps()).collect();
-        let mb: Vec<Vec<u64>> = rs.iter_mut().map(|x| x.fps()).collect();
-        let mask_u = sum3(&mu);
-        let mask_v = sum3(&mv);
-        let mask_b = sum3(&mb);
+        let mu: Vec<Vec<u64>> = rs.iter_mut().map(|x| x.fps()).collect::<io::Result<_>>()?;
+        let mv: Vec<Vec<u64>> = rs.iter_mut().map(|x| x.fps()).collect::<io::Result<_>>()?;
+        let mb: Vec<Vec<u64>> = rs.iter_mut().map(|x| x.fps()).collect::<io::Result<_>>()?;
+        let mask_u = sum3(&mu, DK)?;
+        let mask_v = sum3(&mv, DK)?;
+        let mask_b = sum3(&mb, NBITS)?;
         let eps_u: Vec<u64> = payload.u.iter().zip(&mask_u).map(|(v, m)| field::sub(*v, *m)).collect();
         let eps_v: Vec<u64> = payload.v.iter().zip(&mask_v).map(|(v, m)| field::sub(*v, *m)).collect();
         let eps_b: Vec<u64> = payload.beta.iter().zip(&mask_b).map(|(v, m)| field::sub(*v, *m)).collect();
@@ -2234,9 +2236,9 @@ impl PlasticOwner {
             if rep.len() != 273 || [(9,32), (49,32), (89,32), (129,40)].iter()
                 .any(|&(i,n)| rep[i..i+8] != u64::to_le_bytes(n)) { return Err(invalid("signed ingest framing")); }
             let mut rr = R::new(rep);
-            let reject = IngestReject::from_code(rr.u8()).ok_or_else(|| invalid("reject code"))?;
-            let b = rr.u64();
-            let ec: [u8; 32] = rr.bytes().try_into().map_err(|_| invalid("eps_commit"))?;
+            let reject = IngestReject::from_code(rr.u8()?).ok_or_else(|| invalid("reject code"))?;
+            let b = rr.u64()?;
+            let ec: [u8; 32] = rr.bytes()?.try_into().map_err(|_| invalid("eps_commit"))?;
             if i == 0 {
                 batch = b;
                 eps_commit = ec;
@@ -2244,13 +2246,13 @@ impl PlasticOwner {
                 return Err(invalid("inconsistent receipt header"));
             }
             parts.push(UpdatePart {
-                seed: rr.bytes().try_into().map_err(|_| invalid("seed"))?,
-                state_commit: rr.bytes().try_into().map_err(|_| invalid("state_commit"))?,
-                sigma: canonical_ext(rr.bytes())?,
-                zero: rr.u64(),
-                n_x: rr.u64(),
-                n_u: rr.u64(),
-                freivalds: rr.u64(),
+                seed: rr.bytes()?.try_into().map_err(|_| invalid("seed"))?,
+                state_commit: rr.bytes()?.try_into().map_err(|_| invalid("state_commit"))?,
+                sigma: canonical_ext(rr.bytes()?)?,
+                zero: rr.u64()?,
+                n_x: rr.u64()?,
+                n_u: rr.u64()?,
+                freivalds: rr.u64()?,
                 reject,
             });
         }
@@ -2277,8 +2279,8 @@ impl PlasticOwner {
     pub fn query(&mut self, realm: u64, q: &[i64], cands: &[Vec<i64>]) -> io::Result<Option<Vec<Score>>> {
         assert_eq!(q.len(), DK);
         let r = self.broadcast(W::default().u8(cmd::QUERY_MASK).u64(realm).0)?;
-        let ps: Vec<Vec<u64>> = r.iter().map(|b| R::new(b).fps()).collect();
-        let xq = sum3(&ps);
+        let ps: Vec<Vec<u64>> = r.iter().map(|b| R::new(b).fps()).collect::<io::Result<_>>()?;
+        let xq = sum3(&ps, DK)?;
         let eps: Vec<u64> = q.iter().zip(&xq).map(|(v, m)| field::sub(field::from_i64(*v), *m)).collect();
         let mut msg = W::default().u8(cmd::QUERY).u64(realm).fps(&eps).u64(cands.len() as u64);
         for c in cands {
@@ -2288,12 +2290,10 @@ impl PlasticOwner {
         }
         let r = self.broadcast(msg.0)?;
         let mut rs: Vec<R> = r.iter().map(|b| R::new(b)).collect();
-        if rs.iter_mut().any(|x| x.u8() == 0) {
-            return Ok(None);
-        }
-        let us: Vec<Vec<u64>> = rs.iter_mut().map(|x| x.fps()).collect();
-        let r_own: Vec<Vec<u64>> = rs.iter_mut().map(|x| x.fps()).collect();
-        let r_prev: Vec<Vec<u64>> = rs.iter_mut().map(|x| x.fps()).collect();
+        for reader in &mut rs { if reader.u8()? == 0 { return Ok(None); } }
+        let us: Vec<Vec<u64>> = rs.iter_mut().map(|x| x.fps()).collect::<io::Result<_>>()?;
+        let r_own: Vec<Vec<u64>> = rs.iter_mut().map(|x| x.fps()).collect::<io::Result<_>>()?;
+        let r_prev: Vec<Vec<u64>> = rs.iter_mut().map(|x| x.fps()).collect::<io::Result<_>>()?;
         let n = cands.len();
         if us[0].len() != n || us[0] != us[1] || us[1] != us[2] {
             return Ok(None);
@@ -2383,4 +2383,31 @@ mod signed_head_tests {
             assert!(verify_head(&reply, &pk, op, 7, 11, 2, &prev).is_err());
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn inconsistent_commitment_echo_aborts_before_opening() {
+    let mut peers = BTreeMap::new();
+    let mut workers = Vec::new();
+    for id in 1..3 {
+        let (rx, tx) = UnixStream::pair().unwrap();
+        let (tx_view, rx_view) = UnixStream::pair().unwrap();
+        peers.insert(id, (Link::new(rx), Link::new(tx_view)));
+        workers.push(std::thread::spawn(move || {
+            let mut receive = Link::new(rx_view);
+            let mut send = Link::new(tx);
+            assert_eq!(receive.recv().unwrap().len(), 32);
+            send.send(&[id as u8; 32]).unwrap();
+            let mut echo = receive.recv().unwrap();
+            if id == 2 { echo[0] ^= 1; }
+            send.send(&echo).unwrap();
+            assert!(receive.recv().is_err(), "an opening followed a mismatched echo");
+        }));
+    }
+    let mut mesh = Mesh { id: 0, peers };
+    let mut rng = OsEntropy::open().unwrap();
+    assert!(mesh.commit_reveal(&mut rng, b"echo", b"contribution", false).is_err());
+    drop(mesh);
+    for worker in workers { worker.join().unwrap(); }
 }

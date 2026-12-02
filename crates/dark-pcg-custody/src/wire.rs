@@ -4,6 +4,10 @@
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 
+pub const MAX_FRAME: usize = 64 << 20;
+
+fn invalid() -> io::Error { io::Error::new(io::ErrorKind::InvalidData, "invalid frame length or encoding") }
+
 pub struct Link {
     pub s: UnixStream,
     pub sent: u64,
@@ -16,6 +20,7 @@ impl Link {
     }
 
     pub fn send(&mut self, payload: &[u8]) -> io::Result<()> {
+        if payload.len() > MAX_FRAME { return Err(invalid()); }
         self.s.write_all(&(payload.len() as u32).to_le_bytes())?;
         self.s.write_all(payload)?;
         self.sent += 4 + payload.len() as u64;
@@ -26,6 +31,7 @@ impl Link {
         let mut l = [0u8; 4];
         self.s.read_exact(&mut l)?;
         let n = u32::from_le_bytes(l) as usize;
+        if n > MAX_FRAME { return Err(invalid()); }
         let mut buf = vec![0u8; n];
         self.s.read_exact(&mut buf)?;
         self.recv += 4 + n as u64;
@@ -66,22 +72,36 @@ impl<'a> R<'a> {
     pub fn new(b: &'a [u8]) -> Self {
         Self { b, off: 0 }
     }
-    pub fn u8(&mut self) -> u8 {
-        self.off += 1;
-        self.b[self.off - 1]
+    fn take(&mut self, n: usize) -> io::Result<&'a [u8]> {
+        let end = self.off.checked_add(n).ok_or_else(invalid)?;
+        let bytes = self.b.get(self.off..end).ok_or_else(invalid)?;
+        self.off = end;
+        Ok(bytes)
     }
-    pub fn u64(&mut self) -> u64 {
-        let v = u64::from_le_bytes(self.b[self.off..self.off + 8].try_into().unwrap());
-        self.off += 8;
-        v
+    pub fn u8(&mut self) -> io::Result<u8> { Ok(self.take(1)?[0]) }
+    pub fn u64(&mut self) -> io::Result<u64> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
     }
-    pub fn bytes(&mut self) -> &'a [u8] {
-        let n = self.u64() as usize;
-        let s = &self.b[self.off..self.off + n];
-        self.off += n;
-        s
+    pub fn bytes(&mut self) -> io::Result<&'a [u8]> {
+        let n = usize::try_from(self.u64()?).map_err(|_| invalid())?;
+        if n > MAX_FRAME { return Err(invalid()); }
+        self.take(n)
     }
-    pub fn fps(&mut self) -> Vec<u64> {
-        self.bytes().chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect()
+    pub fn fps(&mut self) -> io::Result<Vec<u64>> {
+        let bytes = self.bytes()?;
+        if bytes.len() % 8 != 0 { return Err(invalid()); }
+        let words: Vec<_> = bytes.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+        if words.iter().any(|&v| v >= crate::field::P61) { return Err(invalid()); }
+        Ok(words)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn rejects_invalid_lengths_before_allocating() {
+    let (mut tx, rx) = UnixStream::pair().unwrap();
+    tx.write_all(&u32::MAX.to_le_bytes()).unwrap();
+    assert!(Link::new(rx).recv().is_err());
+    assert!(R::new(&u64::MAX.to_le_bytes()).bytes().is_err());
+    assert!(R::new(&[]).u8().is_err());
 }

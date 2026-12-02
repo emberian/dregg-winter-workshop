@@ -23,6 +23,7 @@ impl Policy {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reject {
+    Retired,
     Shape,
     Range,
     /// The share is for another batch, ciphertext or weight than the current one.

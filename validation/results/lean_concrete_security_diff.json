@@ -631,14 +631,14 @@
    "log2_q": 47.315238118203624,
    "aut": 2304,
    "lean": {
-    "primal_beta": 453,
-    "dual_bits": 131.9,
-    "hybrid_bits": 129.2
+    "primal_beta": 473,
+    "dual_bits": 137.8,
+    "hybrid_bits": 136.0
    },
    "python": {
-    "primal_beta": 453,
-    "dual_bits": 131.98399999999998,
-    "hybrid_bits": 130.81059205203286
+    "primal_beta": 473,
+    "dual_bits": 137.82399999999998,
+    "hybrid_bits": 136.96411269738306
    },
    "estimator": "validation/concrete_lattice_estimator.py (GSA primal)"
   },
@@ -649,88 +649,221 @@
    "log2_q": 47.315238118203624,
    "aut": 2304,
    "lean": {
-    "primal_beta": 453,
-    "dual_bits": 116.1,
-    "hybrid_bits": 111.7
+    "primal_beta": 473,
+    "dual_bits": 121.3,
+    "hybrid_bits": 118.9
    },
    "python": {
-    "primal_beta": 453,
+    "primal_beta": 473,
+    "dual_bits": 121.304,
+    "hybrid_bits": 120.11282820772975
+   },
+   "estimator": "validation/concrete_lattice_estimator.py (GSA primal)"
+  },
+  {
+   "row": "tier1OneCorrupt",
+   "model": "classical",
+   "n": 2304,
+   "log2_q": 47.315238118203624,
+   "aut": 2304,
+   "lean": {
+    "primal_beta": 465,
+    "dual_bits": 135.4,
+    "hybrid_bits": 133.4
+   },
+   "python": {
+    "primal_beta": 465,
+    "dual_bits": 135.488,
+    "hybrid_bits": 134.33788870540346
+   },
+   "estimator": "validation/concrete_lattice_estimator.py (GSA primal)"
+  },
+  {
+   "row": "tier1OneCorrupt",
+   "model": "quantum",
+   "n": 2304,
+   "log2_q": 47.315238118203624,
+   "aut": 2304,
+   "lean": {
+    "primal_beta": 465,
+    "dual_bits": 119.2,
+    "hybrid_bits": 116.6
+   },
+   "python": {
+    "primal_beta": 465,
+    "dual_bits": 119.248,
+    "hybrid_bits": 117.74637021171877
+   },
+   "estimator": "validation/concrete_lattice_estimator.py (GSA primal)"
+  },
+  {
+   "row": "tier1TwoCorrupt",
+   "model": "classical",
+   "n": 2304,
+   "log2_q": 47.315238118203624,
+   "aut": 2304,
+   "lean": {
+    "primal_beta": 452,
+    "dual_bits": 131.6,
+    "hybrid_bits": 129.0
+   },
+   "python": {
+    "primal_beta": 452,
+    "dual_bits": 131.98399999999998,
+    "hybrid_bits": 130.0202887516623
+   },
+   "estimator": "validation/concrete_lattice_estimator.py (GSA primal)"
+  },
+  {
+   "row": "tier1TwoCorrupt",
+   "model": "quantum",
+   "n": 2304,
+   "log2_q": 47.315238118203624,
+   "aut": 2304,
+   "lean": {
+    "primal_beta": 452,
+    "dual_bits": 115.9,
+    "hybrid_bits": 112.0
+   },
+   "python": {
+    "primal_beta": 452,
     "dual_bits": 116.164,
-    "hybrid_bits": 114.28103251156902
+    "hybrid_bits": 113.181852663895
    },
    "estimator": "validation/concrete_lattice_estimator.py (GSA primal)"
-  },
+  }
+ ],
+ "primal_hybrid": [
   {
-   "row": "tier1OneCorrupt",
+   "row": "planes6",
    "model": "classical",
-   "n": 2304,
-   "log2_q": 47.315238118203624,
-   "aut": 2304,
-   "lean": {
-    "primal_beta": 445,
-    "dual_bits": 129.9,
-    "hybrid_bits": 126.1
-   },
-   "python": {
-    "primal_beta": 446,
-    "dual_bits": 130.232,
-    "hybrid_bits": 128.13715564167387
-   },
-   "estimator": "validation/concrete_lattice_estimator.py (GSA primal)"
+   "lean_bits": 150.6,
+   "python_bits": 151.256
   },
   {
-   "row": "tier1OneCorrupt",
+   "row": "planes6",
    "model": "quantum",
-   "n": 2304,
-   "log2_q": 47.315238118203624,
-   "aut": 2304,
-   "lean": {
-    "primal_beta": 445,
-    "dual_bits": 114.3,
-    "hybrid_bits": 107.6
-   },
-   "python": {
-    "primal_beta": 446,
-    "dual_bits": 114.622,
-    "hybrid_bits": 111.73156095613695
-   },
-   "estimator": "validation/concrete_lattice_estimator.py (GSA primal)"
+   "lean_bits": 136.7,
+   "python_bits": 137.27
+  }
+ ],
+ "estimated_profiles": [
+  {
+   "profile": "Everyday80",
+   "n": 1216,
+   "primes": [
+    251,
+    241,
+    239,
+    233
+   ],
+   "primal_beta": 318,
+   "certified": false
   },
   {
-   "row": "tier1TwoCorrupt",
-   "model": "classical",
-   "n": 2304,
-   "log2_q": 47.315238118203624,
-   "aut": 2304,
-   "lean": {
-    "primal_beta": 433,
-    "dual_bits": 126.1,
-    "hybrid_bits": 118.8
-   },
-   "python": {
-    "primal_beta": 433,
-    "dual_bits": 126.14399999999999,
-    "hybrid_bits": 123.68504418177628
-   },
-   "estimator": "validation/concrete_lattice_estimator.py (GSA primal)"
+   "profile": "Everyday80",
+   "n": 1472,
+   "primes": [
+    251,
+    241,
+    239,
+    233,
+    229
+   ],
+   "primal_beta": 307,
+   "certified": false
   },
   {
-   "row": "tier1TwoCorrupt",
-   "model": "quantum",
-   "n": 2304,
-   "log2_q": 47.315238118203624,
-   "aut": 2304,
-   "lean": {
-    "primal_beta": 433,
-    "dual_bits": 111.0,
-    "hybrid_bits": 98.4
-   },
-   "python": {
-    "primal_beta": 433,
-    "dual_bits": 111.024,
-    "hybrid_bits": 106.06193294449555
-   },
-   "estimator": "validation/concrete_lattice_estimator.py (GSA primal)"
+   "profile": "standard128_4layer_ffn",
+   "n": 18432,
+   "primes": [
+    1072896001,
+    1072115713,
+    1070555137,
+    1067173889,
+    1063272449,
+    1062492161,
+    1060411393,
+    1058850817,
+    1058070529,
+    1054949377,
+    1053908993,
+    1050787841,
+    1048707073
+   ],
+   "primal_beta": 447,
+   "certified": false
+  },
+  {
+   "profile": "standard128_2layer_attn_ffn",
+   "n": 18432,
+   "primes": [
+    1072896001,
+    1072115713,
+    1070555137,
+    1067173889,
+    1063272449,
+    1062492161,
+    1060411393,
+    1058850817,
+    1058070529,
+    1054949377,
+    1053908993,
+    1050787841,
+    1048707073
+   ],
+   "primal_beta": 447,
+   "certified": false
+  },
+  {
+   "profile": "standard128_2layer_flooded60",
+   "n": 18432,
+   "primes": [
+    1072896001,
+    1072115713,
+    1070555137,
+    1067173889,
+    1063272449,
+    1062492161,
+    1060411393,
+    1058850817,
+    1058070529,
+    1054949377,
+    1053908993,
+    1050787841,
+    1048707073
+   ],
+   "primal_beta": 447,
+   "certified": false
+  },
+  {
+   "profile": "standard128_4layer_flooded60",
+   "n": 36864,
+   "primes": [
+    1072115713,
+    1070555137,
+    1063272449,
+    1058070529,
+    1054949377,
+    1053908993,
+    1050787841,
+    1048707073,
+    1047146497,
+    1045585921,
+    1039863809,
+    1031540737,
+    1017495553,
+    1014374401,
+    1013334017,
+    1006571521,
+    1003450369,
+    1000329217,
+    994086913,
+    983162881,
+    972759041
+   ],
+   "primal_beta": 605,
+   "certified": false
   }
  ],
  "failures": []

@@ -137,11 +137,12 @@ pub struct ModeBActive {
 }
 
 impl ModeBActive {
-    pub fn new(p: &mut Party, w: &IntWeight) -> Self {
+    pub fn new(p: &mut Party, w: &IntWeight, layer: u64) -> Self {
         let (me, k, n) = (p.id, w.k, w.n);
-        let mut key_id = [0u8; 32];
-        dark_nonlin::turboshake::turboshake256(b"bonsai27b-3proc/mode-b/key/v1", 0x1F, &mut key_id);
         let w_digest = weight_digest_i8(&w.w, k, n);
+        let mut key = super::protocol_api::xof::Ts::new(super::protocol_api::xof::ds::KEYGEN);
+        key.absorb(b"bonsai27b-3proc/mode-b/key/v2").absorb_u64(layer).absorb(&w_digest);
+        let key_id = key.digest();
         let mut s = cf::key_share(&cf::key_component(&p.pair_seed(next(me)), me, &key_id, k), &cf::key_component(&p.pair_seed(prev(me)), me, &key_id, k));
         if p.fire("modeb_key") {
             // One coordinate off by one, used consistently in the body and the hint.

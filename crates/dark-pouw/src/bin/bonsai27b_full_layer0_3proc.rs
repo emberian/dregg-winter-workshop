@@ -232,7 +232,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     let hdr = p.net.client.recv().map_err(|e| e.to_string())?;
     let t = u64::from_le_bytes(hdr[..8].try_into().unwrap()) as usize;
     assert_eq!(t, t_pub, "client input does not match the preprocessed token count");
-    let mut mb = if mode_b { Some(modeb::ModeBCustodian::new(&mut p, &m.out, fb, t)) } else { None };
+    let mut mb = if mode_b { Some(modeb::ModeBCustodian::new(&mut p, &m.out, 0, fb, t)) } else { None };
     drop(m);
     let offline_ms = t_off.elapsed().as_secs_f64() * 1e3;
     // Self-check of the limb GEMM against the exact i128 sum on a few entries of a random share (the head of this
@@ -815,7 +815,7 @@ fn max_abs_diff(a: &[f32], b: &[f32]) -> f64 {
 }
 
 /// Malicious-custodian suite: every deviation class as a real 3-process run, once against the real checks and
-/// once with the check that targets it disabled. A class passes ("tooth") when the real run aborts and the
+/// once with the check that targets it disabled. A class passes ("falsifier") when the real run aborts and the
 /// weakened run, in which the same deviation demonstrably fired, completes. The output effect of the deviation
 /// (`max |dy|` against an honest run, next to honest run-to-run noise) is reported, not required: an error at a
 /// `2^48`-scaled intermediate can land below the output's rounding noise, and `mac_corr` corrupts a MAC only. The `gap_*` classes deviate inside a nonlinear
@@ -878,7 +878,7 @@ fn suite_main(args: &[String], threads: usize, x0: &[f32], r: &RefOut, t: usize)
         let weak_cos = weak.as_ref().map(|w| w.cos_y).unwrap_or(f64::NAN);
         println!("suite:  input_scale: real checker {}, range checks alone reject {range_alone}, spline checks alone reject {window_alone}, weakened (-range,dual) {} (cos {weak_cos:.4})", if rejected { "REJECTS" } else { "ACCEPTS" }, if weak_ok { "accepts" } else { "rejects" });
         let row = format!(
-            "{{\"class\":\"input_scale_16\",\"deviation\":\"client input scaled by 16, outside the calibrated ranges\",\"real_checker\":\"{}\",\"real_outcome\":{:?},\"rejected_with_only_range_checks\":{range_alone},\"rejected_with_only_spline_checks\":{window_alone},\"spline_window_check\":\"none in the bit-dealt spline (calibration precondition); the --spline-dual tolerance check rejects out-of-window inputs\",\"weakened_check_disabled\":\"range,dual\",\"weakened_accepts\":{weak_ok},\"weakened_cos_y\":{weak_cos:.4},\"tooth\":{}}}",
+            "{{\"class\":\"input_scale_16\",\"deviation\":\"client input scaled by 16, outside the calibrated ranges\",\"real_checker\":\"{}\",\"real_outcome\":{:?},\"rejected_with_only_range_checks\":{range_alone},\"rejected_with_only_spline_checks\":{window_alone},\"spline_window_check\":\"none in the bit-dealt spline (calibration precondition); the --spline-dual tolerance check rejects out-of-window inputs\",\"weakened_check_disabled\":\"range,dual\",\"weakened_accepts\":{weak_ok},\"weakened_cos_y\":{weak_cos:.4},\"falsifier\":{}}}",
             if rejected { "rejects" } else { "accepts" },
             strong.as_ref().err().cloned().unwrap_or_else(|| "ACCEPTED".into()),
             rejected && weak_ok
@@ -923,15 +923,15 @@ fn suite_main(args: &[String], threads: usize, x0: &[f32], r: &RefOut, t: usize)
             Ok(w) => (true, fired(w), max_abs_diff(&w.y, &h1.y)),
             Err(_) => (false, false, f64::NAN),
         };
-        let tooth = rejected && weak_ok && weak_fired;
-        all_ok &= tooth;
+        let falsifier = rejected && weak_ok && weak_fired;
+        all_ok &= falsifier;
         let why = match &strong {
             Err(e) => e.clone(),
             Ok(_) => "ACCEPTED".into(),
         };
-        println!("suite: {class:>12} (custodian {who}): real checker {}, weakened (-{weaken}) {}, max|dy| {diff:.3e} -> {}", if rejected { "REJECTS" } else { "ACCEPTS" }, if weak_ok { "accepts" } else { "rejects" }, if tooth { "tooth" } else { "FAIL" });
+        println!("suite: {class:>12} (custodian {who}): real checker {}, weakened (-{weaken}) {}, max|dy| {diff:.3e} -> {}", if rejected { "REJECTS" } else { "ACCEPTS" }, if weak_ok { "accepts" } else { "rejects" }, if falsifier { "falsifier" } else { "FAIL" });
         rows.push(format!(
-            "{{\"mode\":\"{mode}\",\"class\":\"{class}\",\"truncation\":\"{}\",\"custodian\":{who},\"deviation\":\"{what}\",\"real_checker\":\"{}\",\"real_outcome\":{:?},\"weakened_check_disabled\":\"{weaken}\",\"weakened_accepts\":{weak_ok},\"weakened_tamper_fired\":{weak_fired},\"weakened_max_abs_dy\":{},\"weakened_dy_above_honest_noise\":{},\"tooth\":{tooth}}}",
+            "{{\"mode\":\"{mode}\",\"class\":\"{class}\",\"truncation\":\"{}\",\"custodian\":{who},\"deviation\":\"{what}\",\"real_checker\":\"{}\",\"real_outcome\":{:?},\"weakened_check_disabled\":\"{weaken}\",\"weakened_accepts\":{weak_ok},\"weakened_tamper_fired\":{weak_fired},\"weakened_max_abs_dy\":{},\"weakened_dy_above_honest_noise\":{},\"falsifier\":{falsifier}}}",
             match (dual_only(class), spline_dual_only(class)) { (true, _) => "dual", (_, true) => "bits; spline dual", _ => "bits; spline bits" },
             if rejected { "rejects" } else { "accepts" },
             why,
@@ -990,11 +990,11 @@ fn suite_main(args: &[String], threads: usize, x0: &[f32], r: &RefOut, t: usize)
                 Ok(w) => (true, fired(w), max_abs_diff(&w.y, &h1.y)),
                 Err(_) => (false, false, f64::NAN),
             };
-            let tooth = rejected && weak_ok && weak_fired;
-            all_ok &= tooth;
-            println!("suite: helper {class:>11} (custodian {who}): real checker {}, weakened (-{weaken}) {}, single-check rejections {single:?}, max|dy| {diff:.3e} -> {}", if rejected { "REJECTS" } else { "ACCEPTS" }, if weak_ok { "accepts" } else { "rejects" }, if tooth { "tooth" } else { "FAIL" });
+            let falsifier = rejected && weak_ok && weak_fired;
+            all_ok &= falsifier;
+            println!("suite: helper {class:>11} (custodian {who}): real checker {}, weakened (-{weaken}) {}, single-check rejections {single:?}, max|dy| {diff:.3e} -> {}", if rejected { "REJECTS" } else { "ACCEPTS" }, if weak_ok { "accepts" } else { "rejects" }, if falsifier { "falsifier" } else { "FAIL" });
             rows.push(format!(
-                "{{\"class\":\"{class}\",\"custodian\":{who},\"deviation\":\"{what}\",\"real_checker\":\"{}\",\"weakened_check_disabled\":\"{weaken}\",\"weakened_accepts\":{weak_ok},\"weakened_tamper_fired\":{weak_fired},\"rejected_with_single_check_disabled\":{{{}}},\"weakened_max_abs_dy\":{},\"tooth\":{tooth}}}",
+                "{{\"class\":\"{class}\",\"custodian\":{who},\"deviation\":\"{what}\",\"real_checker\":\"{}\",\"weakened_check_disabled\":\"{weaken}\",\"weakened_accepts\":{weak_ok},\"weakened_tamper_fired\":{weak_fired},\"rejected_with_single_check_disabled\":{{{}}},\"weakened_max_abs_dy\":{},\"falsifier\":{falsifier}}}",
                 if rejected { "rejects" } else { "accepts" },
                 single.iter().map(|(w, rj)| format!("\"{w}\":{rj}")).collect::<Vec<_>>().join(","),
                 if diff.is_finite() { format!("{diff:.4e}") } else { "null".into() },
@@ -1016,7 +1016,7 @@ fn suite_main(args: &[String], threads: usize, x0: &[f32], r: &RefOut, t: usize)
         ));
     }
     let json = format!(
-        "{{\n\"benchmark\":\"bonsai27b_3proc_malicious_suite\",\n\"dealer_free\":{},\n\"tokens\":{t},\n\"threads_per_process\":{threads},\n\"tamper_delta\":{},\n\"honest\":{{\"wall_ms\":[{:.1},{:.1}],\"cos_y\":[{:.7},{:.7}],\"run_to_run_max_abs_dy\":{noise:.4e}}},\n\"truncation\":\"bits (trunc_x); classes marked dual run under --trunc-dual\",\n\"caught\":[\n{}\n],\n\"harmless\":[\n{}\n],\n\"not_applicable\":[{}],\n\"range_input\":{input_row},\n\"open_gaps\":[\n{}\n],\n\"all_teeth\":{all_ok}\n}}\n",
+        "{{\n\"benchmark\":\"bonsai27b_3proc_malicious_suite\",\n\"dealer_free\":{},\n\"tokens\":{t},\n\"threads_per_process\":{threads},\n\"tamper_delta\":{},\n\"honest\":{{\"wall_ms\":[{:.1},{:.1}],\"cos_y\":[{:.7},{:.7}],\"run_to_run_max_abs_dy\":{noise:.4e}}},\n\"truncation\":\"bits (trunc_x); classes marked dual run under --trunc-dual\",\n\"caught\":[\n{}\n],\n\"harmless\":[\n{}\n],\n\"not_applicable\":[{}],\n\"range_input\":{input_row},\n\"open_gaps\":[\n{}\n],\n\"all_falsifiers\":{all_ok}\n}}\n",
         SUITE_DEALER_FREE.load(std::sync::atomic::Ordering::Relaxed),
         mpc::TAMPER_DELTA,
         h1.wall_ms,
@@ -1030,7 +1030,7 @@ fn suite_main(args: &[String], threads: usize, x0: &[f32], r: &RefOut, t: usize)
     );
     std::fs::write(&json_path, json).map_err(|e| e.to_string())?;
     println!("wrote {}", json_path.display());
-    if all_ok && input_ok { Ok(()) } else { Err("malicious-custodian suite: a class lacks its tooth".into()) }
+    if all_ok && input_ok { Ok(()) } else { Err("malicious-custodian suite: a class lacks its falsifier".into()) }
 }
 
 fn client_main(args: &[String]) -> Result<(), String> {
@@ -1593,7 +1593,7 @@ fn lora_bench_main(args: &[String]) -> Result<(), String> {
         Some(s) => s.split(';').map(parse_lora).collect::<Result<_, _>>()?,
         None => vec![[1, 3584, 32, 1024], [16, 3584, 32, 1024], [128, 3584, 32, 1024], [512, 3584, 32, 1024], [1, 17408, 32, 5120], [512, 17408, 32, 5120]],
     };
-    let fault_dims = match arg(args, "--lora-fault").or_else(|| arg(args, "--lora-tooth")) {
+    let fault_dims = match arg(args, "--lora-fault").or_else(|| arg(args, "--lora-falsifier")) {
         Some(s) => parse_lora(&s)?,
         None => [16, 3584, 32, 1024],
     };
@@ -1638,7 +1638,7 @@ fn lora_bench_main(args: &[String]) -> Result<(), String> {
 \"protocol\":\"3 custodian OS processes over UnixStream, at most one actively malicious, abort; adapter A, B received via RHOS and pre-masked once in setup (cache_right_r); online X via RHOS (0 custodian rounds), 1-round matmul_cached_right_r(X,A) + 1-round matmul_cached_right_r(XA,B) (0 online adapter bytes), flush + zero-Delta-leak MAC2\",\n\
 \"ring\":\"{}\",\n\"dealer_free\":{dealer_free},\n\"threads_per_custodian\":{threads},\n\
 \"runs\":[\n{}\n],\n\
-\"rejects_matmul_open\":{{\"T\":{tt},\"K\":{tk},\"r\":{tr},\"N\":{tn},\"deviating_custodian\":1,\"deviation\":\"wrong share of E = X - mask in the first matrix Beaver opening\",\"real_checker_outcome\":{:?},\"real_checker_aborts\":{strong_aborts},\"weakened_check_disabled\":\"mac\",\"weakened_accepts\":{weak_ok},\"weakened_tamper_fired\":{weak_fired},\"weakened_wrong_y_entries\":{weak_mism},\"weakened_client_mac_check_unenforced\":{},\"weakened_outcome\":{:?},\"tooth\":{detected}}}\n}}\n",
+\"rejects_matmul_open\":{{\"T\":{tt},\"K\":{tk},\"r\":{tr},\"N\":{tn},\"deviating_custodian\":1,\"deviation\":\"wrong share of E = X - mask in the first matrix Beaver opening\",\"real_checker_outcome\":{:?},\"real_checker_aborts\":{strong_aborts},\"weakened_check_disabled\":\"mac\",\"weakened_accepts\":{weak_ok},\"weakened_tamper_fired\":{weak_fired},\"weakened_wrong_y_entries\":{weak_mism},\"weakened_client_mac_check_unenforced\":{},\"weakened_outcome\":{:?},\"falsifier\":{detected}}}\n}}\n",
         if two_plane { "zm_ext2" } else { "fp61" },
         rows.join(",\n"),
         strong.as_ref().err().cloned().unwrap_or_else(|| "ACCEPTED".into()),
@@ -1701,12 +1701,12 @@ fn suite_modeb_main(args: &[String], threads: usize, x0: &[f32], r: &RefOut, t: 
             Ok(w) => (true, fired(w), max_abs_diff(&w.y, &h1.y)),
             Err(_) => (false, false, f64::NAN),
         };
-        let tooth = rejected && weak_ok && weak_fired;
-        all_ok &= tooth;
+        let falsifier = rejected && weak_ok && weak_fired;
+        all_ok &= falsifier;
         let why = strong.as_ref().err().cloned().unwrap_or_else(|| "ACCEPTED".into());
-        println!("suite-modeb: {class:>12} ({who}): real checker {} ({why}), weakened (-{weaken}) {}, max|dy| {diff:.3e} -> {}", if rejected { "REJECTS" } else { "ACCEPTS" }, if weak_ok { "accepts" } else { "rejects" }, if tooth { "tooth" } else { "FAIL" });
+        println!("suite-modeb: {class:>12} ({who}): real checker {} ({why}), weakened (-{weaken}) {}, max|dy| {diff:.3e} -> {}", if rejected { "REJECTS" } else { "ACCEPTS" }, if weak_ok { "accepts" } else { "rejects" }, if falsifier { "falsifier" } else { "FAIL" });
         rows.push(format!(
-            "{{\"class\":\"{class}\",\"party\":{who},\"deviation\":\"{what}\",\"real_checker\":\"{}\",\"real_outcome\":{why:?},\"weakened_check_disabled\":\"{weaken}\",\"weakened_accepts\":{weak_ok},\"weakened_tamper_fired\":{weak_fired},\"weakened_max_abs_dy\":{},\"weakened_dy_above_honest_noise\":{},\"tooth\":{tooth}}}",
+            "{{\"class\":\"{class}\",\"party\":{who},\"deviation\":\"{what}\",\"real_checker\":\"{}\",\"real_outcome\":{why:?},\"weakened_check_disabled\":\"{weaken}\",\"weakened_accepts\":{weak_ok},\"weakened_tamper_fired\":{weak_fired},\"weakened_max_abs_dy\":{},\"weakened_dy_above_honest_noise\":{},\"falsifier\":{falsifier}}}",
             if rejected { "rejects" } else { "accepts" },
             if diff.is_finite() { format!("{diff:.4e}") } else { "null".into() },
             diff > noise,
@@ -1729,9 +1729,9 @@ fn suite_modeb_main(args: &[String], threads: usize, x0: &[f32], r: &RefOut, t: 
     let spread = rates.iter().max().unwrap() - rates.iter().min().unwrap();
     let probe_ok = strict_all && 2 * spread >= probes;
     all_ok &= probe_ok;
-    println!("suite-modeb: selective-failure probe: acceptance after decryption moves by {spread}/{probes} across shifts -> {}", if probe_ok { "noise-dependent, tooth" } else { "FAIL" });
+    println!("suite-modeb: selective-failure probe: acceptance after decryption moves by {spread}/{probes} across shifts -> {}", if probe_ok { "noise-dependent, falsifier" } else { "FAIL" });
     let json = format!(
-        "{{\n\"benchmark\":\"bonsai27b_3proc_modeb_active_suite\",\n\"tokens\":{t},\n\"threads_per_process\":{threads},\n\"honest\":{{\"wall_ms\":[{:.1},{:.1}],\"cos_y\":[{:.7},{:.7}],\"run_to_run_max_abs_dy\":{noise:.4e}}},\n\"caught\":[\n{}\n],\n\"selective_failure_probe\":{{\"deviation\":\"custodian adds k Delta / 8 to one entry of its partial decryption\",\"weakened_check_disabled\":\"fingerprint\",\"by_shift\":[{}],\"tooth\":{probe_ok}}},\n\"all_teeth\":{all_ok}\n}}\n",
+        "{{\n\"benchmark\":\"bonsai27b_3proc_modeb_active_suite\",\n\"tokens\":{t},\n\"threads_per_process\":{threads},\n\"honest\":{{\"wall_ms\":[{:.1},{:.1}],\"cos_y\":[{:.7},{:.7}],\"run_to_run_max_abs_dy\":{noise:.4e}}},\n\"caught\":[\n{}\n],\n\"selective_failure_probe\":{{\"deviation\":\"custodian adds k Delta / 8 to one entry of its partial decryption\",\"weakened_check_disabled\":\"fingerprint\",\"by_shift\":[{}],\"falsifier\":{probe_ok}}},\n\"all_falsifiers\":{all_ok}\n}}\n",
         h1.wall_ms,
         h2.wall_ms,
         h1.cos_y,
@@ -1741,5 +1741,5 @@ fn suite_modeb_main(args: &[String], threads: usize, x0: &[f32], r: &RefOut, t: 
     );
     std::fs::write(&json_path, json).map_err(|e| e.to_string())?;
     println!("wrote {}", json_path.display());
-    if all_ok { Ok(()) } else { Err("Mode B suite: a class lacks its tooth".into()) }
+    if all_ok { Ok(()) } else { Err("Mode B suite: a class lacks its falsifier".into()) }
 }

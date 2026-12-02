@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 license = "Apache-2.0 OR MIT"
-description = "Silent sparse Ring-LPN / GGM 3-custodian PCG and revocable secret-shared template custody"
+description = "TurboSHAKE256 stream expansion / GGM 3-custodian PCG and revocable secret-shared template custody"
 
 [dependencies]
 zeroize = "1"
@@ -13,11 +13,13 @@ ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }
 hfhss-benches = { path = "../../benches", optional = true }
 
 [features]
+unsigned-diagnostics = []
 bonsai = ["dep:hfhss-benches"]
 
 [[bin]]
 name = "bench_revocable_custody"
 path = "src/bin/bench_revocable_custody.rs"
+required-features = ["unsigned-diagnostics"]
 
 [[bin]]
 name = "sovereign_plastic_agent_demo"

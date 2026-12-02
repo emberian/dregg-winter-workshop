@@ -6,6 +6,7 @@ description = "Witness encryption to Boolean quadratic systems (Praxis, ePrint 2
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+aes-gcm-siv = "0.11"
 ark-bn254 = "0.5"
 ark-ec = { version = "0.5", features = ["parallel"] }
 ark-ff = { version = "0.5", features = ["parallel", "asm"] }

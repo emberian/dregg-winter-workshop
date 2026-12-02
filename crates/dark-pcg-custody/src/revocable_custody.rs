@@ -20,6 +20,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use zeroize::Zeroize;
 use crate::entropy::OsEntropy;
 use crate::field::{self, Ext5, P61};
 use crate::ggm::Seed;
@@ -220,14 +221,6 @@ impl Custodian {
         (self.id + 2) % 3
     }
 
-    fn send_peer(&mut self, j: usize, payload: &[u8]) -> io::Result<()> {
-        self.peers.get_mut(&j).unwrap().1.send(payload)
-    }
-    fn recv_peer(&mut self, j: usize) -> io::Result<Vec<u8>> {
-        self.peers.get_mut(&j).unwrap().0.recv()
-    }
-
-    /// Simultaneous broadcast to both peers (writer threads) and receipt from both, returning all 3 by id.
     fn exchange_all(&mut self, payload: &[u8]) -> io::Result<[Vec<u8>; 3]> {
         let mut out: [Vec<u8>; 3] = Default::default();
         out[self.id] = payload.to_vec();
@@ -277,6 +270,13 @@ impl Custodian {
         let salt = self.rng.seed32();
         let com = commit_party(domain, self.id, &salt, payload);
         let coms = self.exchange_all(&com)?;
+        if coms.iter().any(|c| c.len() != 32) {
+            return Err(invalid("commitment length"));
+        }
+        let digest = commit(&coms.concat());
+        if self.exchange_all(&digest)?.iter().any(|echo| echo.as_slice() != digest) {
+            return Err(invalid("inconsistent commitment vector"));
+        }
         let mut reveal_payload = payload.to_vec();
         if rush_tamper && !reveal_payload.is_empty() {
             reveal_payload[0] ^= 1;
@@ -329,7 +329,7 @@ impl Custodian {
         loop {
             let msg = self.owner.recv()?;
             let mut r = R::new(&msg);
-            let tag = r.u8();
+            let tag = r.u8()?;
             let reply = match tag {
                 cmd::SETUP => self.setup(&mut r)?,
                 cmd::ENROLL_MASK => self.enroll_mask(&mut r)?,
@@ -353,21 +353,22 @@ impl Custodian {
     }
 
     fn setup(&mut self, r: &mut R) -> io::Result<Vec<u8>> {
-        let realm = r.u64();
-        let d = r.u64() as usize;
-        if d == 0 {
+        let realm = r.u64()?;
+        let d = r.u64()? as usize;
+        if d == 0 || d > crate::wire::MAX_FRAME / 40 {
             return Err(invalid("zero dim"));
         }
         let own = self.rng.seed32();
         let prev = self.pair_seed_round(&own)?;
-        let public = if self.id == 0 {
-            let s = self.rng.seed32();
-            self.send_peer(1, &s)?;
-            self.send_peer(2, &s)?;
-            s
-        } else {
-            self.recv_peer(0)?.as_slice().try_into().map_err(|_| invalid("public seed"))?
-        };
+        let contribution = self.rng.seed32();
+        let mut domain = b"pm/setup-public/v2".to_vec();
+        domain.extend_from_slice(&realm.to_le_bytes());
+        let contributions = self.commit_reveal( &domain, &contribution, false)?;
+        let mut public: Seed = [0; 32];
+        for bytes in contributions {
+            let seed: Seed = bytes.try_into().map_err(|_| invalid("setup contribution length"))?;
+            for (a, b) in public.iter_mut().zip(seed) { *a ^= b; }
+        }
         let pcg = CustodianPcg::new(self.id, &own, &prev);
         let seed_bytes = 2 * 32;
         self.realms.insert(realm, Realm {
@@ -385,7 +386,7 @@ impl Custodian {
     }
 
     fn enroll_mask(&mut self, r: &mut R) -> io::Result<Vec<u8>> {
-        let (realm, eid) = (r.u64(), r.u64());
+        let (realm, eid) = (r.u64()?, r.u64()?);
         let rm = self.realm(realm)?;
         if rm.episodes.contains_key(&eid) {
             return Err(invalid("episode exists"));
@@ -399,8 +400,8 @@ impl Custodian {
     }
 
     fn enroll_commit(&mut self, r: &mut R) -> io::Result<Vec<u8>> {
-        let (realm, eid) = (r.u64(), r.u64());
-        let eps = r.fps();
+        let (realm, eid) = (r.u64()?, r.u64()?);
+        let eps = r.fps()?;
         let id = self.id;
         let rm = self.realm(realm)?;
         if eps.len() != rm.d || eps.iter().any(|&v| v >= P61) {
@@ -419,7 +420,7 @@ impl Custodian {
     }
 
     fn query_mask(&mut self, r: &mut R) -> io::Result<Vec<u8>> {
-        let realm = r.u64();
+        let realm = r.u64()?;
         let rm = self.realm(realm)?;
         let b = rm.take_batch();
         let x = rm.pcg.auth_vector(&rm.pp, b, LBL_QUERY_X, rm.d).map_err(pcg_err)?;
@@ -573,8 +574,8 @@ impl Custodian {
     }
 
     fn query(&mut self, r: &mut R) -> io::Result<Vec<u8>> {
-        let realm = r.u64();
-        let eps = r.fps();
+        let realm = r.u64()?;
+        let eps = r.fps()?;
         let id = self.id;
         let (b, x, x2, ys, out_mask, eids, alpha, del_sh, del_macs, d) = {
             let rm = self.realm(realm)?;
@@ -694,7 +695,7 @@ impl Custodian {
     }
 
     fn revoke(&mut self, r: &mut R) -> io::Result<Vec<u8>> {
-        let (realm, target) = (r.u64(), r.u64());
+        let (realm, target) = (r.u64()?, r.u64()?);
         let mut own = self.rng.seed32();
         let mut prev = self.pair_seed_round(&own)?;
         let refresh = |seed: &Seed, label: u64, k: usize| -> (Vec<u64>, Vec<Ext5>) {
@@ -742,8 +743,8 @@ impl Custodian {
             rho_tab.extend(rho);
             rho_tab_m.extend(rho_m);
         }
-        own.fill(0);
-        prev.fill(0);
+        own.zeroize();
+        prev.zeroize();
         if self.fault == CustodianFault::StaleReplay {
             rm.agg = agg_old.clone();
             rm.agg_mac = agg_mac_old.clone();
@@ -849,7 +850,7 @@ impl Custodian {
 
     /// Distributed `2^14`-triple expansion + sacrifice + MAC check over the mesh.
     fn pcg_selftest(&mut self, r: &mut R) -> io::Result<Vec<u8>> {
-        let realm = r.u64();
+        let realm = r.u64()?;
         let id = self.id;
         let t0 = Instant::now();
         let (t, t2, alpha, seed_bytes) = {
@@ -943,15 +944,15 @@ impl RevocationProof {
         let mut transcript_tags = [[0u8; 32]; 3];
         for (i, rep) in replies.iter().enumerate() {
             let mut r = R::new(rep);
-            commits[i] = r.bytes().try_into().map_err(|_| invalid("commit len"))?;
+            commits[i] = r.bytes()?.try_into().map_err(|_| invalid("commit len"))?;
             for k in 0..4 {
-                let raw = r.bytes();
+                let raw = r.bytes()?;
                 if raw.len() != 40 || raw.chunks_exact(8).any(|c| u64::from_le_bytes(c.try_into().unwrap()) >= P61) {
                     return Err(invalid("bad ext5"));
                 }
                 pi[i][k] = Ext5::from_bytes(raw);
             }
-            transcript_tags[i] = r.bytes().try_into().map_err(|_| invalid("tag len"))?;
+            transcript_tags[i] = r.bytes()?.try_into().map_err(|_| invalid("tag len"))?;
         }
         Ok(Self { realm, target, commits, pi, transcript_tags })
     }
@@ -1003,7 +1004,8 @@ impl RevocationProof {
 
     /// Strict verification over EVERY byte: non-zero distinct state commits, non-degenerate masked state,
     /// transcript binding tags, value/MAC delta relations, and live-state SPDZ MAC check.
-    pub fn verify(&self) -> bool {
+    #[cfg(feature = "unsigned-diagnostics")]
+    pub fn check_unsigned_algebra(&self) -> bool {
         if self.commits.iter().any(|c| *c == [0u8; 32]) {
             return false;
         }
@@ -1060,19 +1062,20 @@ impl Owner {
         self.call_all([msg.clone(), msg.clone(), msg])
     }
 
-    fn reconstruct(replies: &[Vec<u8>; 3]) -> Vec<u64> {
-        let parts: Vec<Vec<u64>> = replies.iter().map(|r| R::new(r).fps()).collect();
-        (0..parts[0].len()).map(|k| field::add(field::add(parts[0][k], parts[1][k]), parts[2][k])).collect()
+    fn reconstruct(replies: &[Vec<u8>; 3]) -> io::Result<Vec<u64>> {
+        let parts: Vec<Vec<u64>> = replies.iter().map(|r| R::new(r).fps()).collect::<io::Result<_>>()?;
+        if parts.iter().any(|p| p.len() != parts[0].len()) { return Err(invalid("reply length")); }
+        Ok((0..parts[0].len()).map(|k| field::add(field::add(parts[0][k], parts[1][k]), parts[2][k])).collect())
     }
 
     pub fn setup(&mut self, realm: u64, d: usize) -> io::Result<u64> {
         let r = self.broadcast(W::default().u8(cmd::SETUP).u64(realm).u64(d as u64).0)?;
-        Ok(R::new(&r[0]).u64())
+        R::new(&r[0]).u64()
     }
 
     pub fn enroll(&mut self, realm: u64, eid: u64, t: &[i64]) -> io::Result<()> {
         let r = self.broadcast(W::default().u8(cmd::ENROLL_MASK).u64(realm).u64(eid).0)?;
-        let mask = Self::reconstruct(&r);
+        let mask = Self::reconstruct(&r)?;
         let eps: Vec<u64> = t.iter().zip(&mask).map(|(v, m)| field::sub(field::from_i64(*v), *m)).collect();
         self.broadcast(W::default().u8(cmd::ENROLL_COMMIT).u64(realm).u64(eid).fps(&eps).0)?;
         Ok(())
@@ -1081,27 +1084,26 @@ impl Owner {
     /// Returns authenticated `(episode, <q, t_e>)` for every stored episode, or `None` on MAC/replicated-mask reject.
     pub fn query(&mut self, realm: u64, q: &[i64]) -> io::Result<Option<Vec<(u64, i64)>>> {
         let r = self.broadcast(W::default().u8(cmd::QUERY_MASK).u64(realm).0)?;
-        let x = Self::reconstruct(&r);
+        let x = Self::reconstruct(&r)?;
         let eps: Vec<u64> = q.iter().zip(&x).map(|(v, m)| field::sub(field::from_i64(*v), *m)).collect();
         let r = self.broadcast(W::default().u8(cmd::QUERY).u64(realm).fps(&eps).0)?;
         let mut rs: Vec<R> = r.iter().map(|b| R::new(b)).collect();
-        if rs.iter_mut().any(|x| x.u8() == 0) {
+        for reader in &mut rs { if reader.u8()? == 0 { return Ok(None); } }
+        let n = rs[0].u64()? as usize;
+        if rs[1].u64()? as usize != n || rs[2].u64()? as usize != n {
             return Ok(None);
         }
-        let n = rs[0].u64() as usize;
-        if rs[1].u64() as usize != n || rs[2].u64() as usize != n {
-            return Ok(None);
-        }
+        if n > crate::wire::MAX_FRAME / 8 { return Err(invalid("response count")); }
         if n == 0 {
             return Ok(Some(Vec::new()));
         }
-        let eids: Vec<Vec<u64>> = rs.iter_mut().map(|x| (0..n).map(|_| x.u64()).collect()).collect();
+        let eids: Vec<Vec<u64>> = rs.iter_mut().map(|x| (0..n).map(|_| x.u64()).collect::<io::Result<Vec<_>>>()).collect::<io::Result<_>>()?;
         if eids[0] != eids[1] || eids[1] != eids[2] {
             return Ok(None);
         }
-        let us: Vec<Vec<u64>> = rs.iter_mut().map(|x| x.fps()).collect();
-        let r_own: Vec<Vec<u64>> = rs.iter_mut().map(|x| x.fps()).collect();
-        let r_prev: Vec<Vec<u64>> = rs.iter_mut().map(|x| x.fps()).collect();
+        let us: Vec<Vec<u64>> = rs.iter_mut().map(|x| x.fps()).collect::<io::Result<_>>()?;
+        let r_own: Vec<Vec<u64>> = rs.iter_mut().map(|x| x.fps()).collect::<io::Result<_>>()?;
+        let r_prev: Vec<Vec<u64>> = rs.iter_mut().map(|x| x.fps()).collect::<io::Result<_>>()?;
         // Verify agreement on masked scores u and pairwise replicated mask consistency (catches any 1 corrupt custodian).
         if us[0].len() != n || us[0] != us[1] || us[1] != us[2] {
             return Ok(None);
@@ -1130,10 +1132,10 @@ impl Owner {
         let (mut e, mut v, mut sb) = (0f64, 0f64, 0u64);
         for x in &r {
             let mut rr = R::new(x);
-            ok &= rr.u8() == 1;
-            e = e.max(f64::from_bits(rr.u64()));
-            v = v.max(f64::from_bits(rr.u64()));
-            sb = sb.max(rr.u64());
+            ok &= rr.u8()? == 1;
+            e = e.max(f64::from_bits(rr.u64()?));
+            v = v.max(f64::from_bits(rr.u64()?));
+            sb = sb.max(rr.u64()?);
         }
         Ok((ok, e, v, sb))
     }

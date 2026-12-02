@@ -154,9 +154,14 @@ impl Ext5 {
 
 /// Signed embedding `Z -> F_p61` and centred lift back.
 pub fn from_i64(v: i64) -> u64 {
-    if v >= 0 { (v as u64) % P61 } else { neg(((-v) as u64) % P61) }
+    if v >= 0 { (v as u64) % P61 } else { neg(v.unsigned_abs() % P61) }
 }
 
 pub fn to_centered(v: u64) -> i64 {
     if v > P61 / 2 { -((P61 - v) as i64) } else { v as i64 }
+}
+
+#[test]
+fn signed_minimum_embeds_canonically() {
+    assert_eq!(from_i64(i64::MIN), (i64::MIN as i128).rem_euclid(P61 as i128) as u64);
 }

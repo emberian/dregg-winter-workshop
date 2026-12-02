@@ -30,8 +30,10 @@ pub(super) fn derive_pair_seed(pair_seed: &[u8; 32], domain: &[u8], ctr: u64) ->
     out
 }
 
-fn ext2_coin_commitment(call: u64, dealer: usize, sender: usize, coin: &[u8; 32]) -> [u8; 32] {
-    let mut input = b"bonsai3proc/ext2-batch-mac/coin-commit/v1".to_vec();
+const MAC_COIN: &[u8] = b"bonsai3proc/ext2-batch-mac/coin-commit/v1";
+
+pub(super) fn coin_commitment(domain: &[u8], call: u64, dealer: usize, sender: usize, coin: &[u8; 32]) -> [u8; 32] {
+    let mut input = domain.to_vec();
     input.extend(call.to_le_bytes());
     input.extend([dealer as u8, sender as u8]);
     input.extend(coin);
@@ -68,28 +70,25 @@ pub fn client_masked_input_shares<R: AuthRing>(links: &mut [Link], inputs: &[&[E
     let s02_2 = &msgs[2][12..44];
     let s02_0 = &msgs[0][44..76];
     let seeds_ok = s01_0 == s01_1 && s12_1 == s12_2 && s02_2 == s02_0;
-    let offs: Vec<E<R>> = msgs.iter().map(|m| R::dec(&m[76..])[0]).collect();
-    let offs_zero = offs.iter().all(|&o| o == R::zero());
+    // Zero has the unique all-zero canonical encoding in each supported ring.
+    let offs_zero = msgs.iter().all(|m| m[76..].iter().all(|&byte| byte == 0));
     let rho_ok = ic_ok && seeds_ok && offs_zero;
+    if !rho_ok { return Err("CUSTODIAN_ABORT: input mask agreement failed".into()); }
     let to32 = |s: &[u8]| -> [u8; 32] { s.try_into().unwrap() };
     let r01 = R::rands(&mut Stream::new(&to32(s01_0), "in/rho", ic), n);
     let r12 = R::rands(&mut Stream::new(&to32(s12_1), "in/rho", ic), n);
     let r02 = R::rands(&mut Stream::new(&to32(s02_2), "in/rho", ic), n);
-    let mut pub_in: Vec<E<R>> = (0..n)
+    let pub_in: Vec<E<R>> = (0..n)
         .map(|i| {
             let rho = R::add(R::add(r01[i], r12[i]), r02[i]);
             inputs.iter().fold(R::neg(rho), |masked, share| R::add(masked, share[i]))
         })
         .collect();
-    if n > 0 && !offs_zero {
-        let shift = R::add(R::add(offs[0], offs[1]), offs[2]);
-        pub_in[0] = R::sub(pub_in[0], shift);
-    }
     let payload = R::enc(&pub_in);
     for l in links.iter_mut() {
         l.send(&payload).map_err(|e| e.to_string())?;
     }
-    Ok(rho_ok)
+    Ok(true)
 }
 
 /// Client side of pair-seeded masked input (`RHOS`) over `Ring`.
@@ -229,12 +228,12 @@ impl Party {
         }
         let other = if me == a { b } else { a };
         let mine_coin = os_random_32();
-        let commitment = ext2_coin_commitment(self.call, d, me, &mine_coin);
+        let commitment = coin_commitment(MAC_COIN, self.call, d, me, &mine_coin);
         let peer_commit = self.net.exchange(vec![(other, commitment.to_vec())], &[other], Traffic::Online).pop().unwrap();
         assert_eq!(peer_commit.len(), 32, "malformed Ext2 coin commitment");
         let opening = self.net.exchange(vec![(other, mine_coin.to_vec())], &[other], Traffic::Online).pop().unwrap();
         let their_coin: [u8; 32] = opening.try_into().expect("malformed Ext2 coin opening");
-        assert_eq!(peer_commit.as_slice(), ext2_coin_commitment(self.call, d, other, &their_coin),
+        assert_eq!(peer_commit.as_slice(), coin_commitment(MAC_COIN, self.call, d, other, &their_coin),
                    "Ext2 coin opening does not match the peer commitment");
         let (ca, cb) = if me == a { (&mine_coin[..], &their_coin[..]) } else { (&their_coin[..], &mine_coin[..]) };
         let mut seed = [0u8; 32];
@@ -302,6 +301,17 @@ impl Party {
         let (a, b) = ((d + 1) % 3, (d + 2) % 3);
         let other = if self.id == a { b } else { a };
         R::words(&[if self.id == b { R::neg(z) } else { z }], &mut self.sig[other]);
+    }
+
+    /// Keep the scalar transcript compatible. In extension mode, check each
+    /// residual directly so an additional base-field fold cannot lose a coordinate.
+    fn record_sacrifice_a<R: AuthRing>(&mut self, d: usize, coin: &mut Stream, residuals: impl Iterator<Item = E<R>>) {
+        if R::MAC_BYTES == R::BYTES {
+            let sum = residuals.fold(R::zero(), |sum, r| R::add(sum, R::mul(R::rand(coin), r)));
+            self.record_zero_a::<R>(d, sum);
+        } else {
+            for r in residuals { self.record_zero_a::<R>(d, r); }
+        }
     }
 
     /// [`Party::mac_corr`] in `AuthRing` `R`: dealer-side shares of `(Delta_a + Delta_b) full` for `b`, given `a`'s mask `mu`.
@@ -693,6 +703,10 @@ impl Party {
         let hc = self.next_hand();
         let delta = R::from_i128(TAMPER_DELTA as i128);
         let fold = R::IS_TWO_PLANE;
+        // Multiplication by a base-field operand acts independently on each
+        // extension coordinate. Blind each opened coordinate independently.
+        let coordinates = R::MAC_BYTES / R::BYTES;
+        let auxiliary_len = n * coordinates;
         let pcg = if self.dealer_free {
             let f = |xv: &[E<R>], yv: &[E<R>]| -> Vec<E<R>> { (0..xv.len()).map(|i| R::mul(xv[i], yv[map[i] as usize])).collect() };
             let specs = [
@@ -714,9 +728,9 @@ impl Party {
                 let gam: Vec<E<R>> = (0..n).map(|i| R::mul(al[i], be[map[i] as usize])).collect();
                 let mut gb = R::vsub(&gam, &ga);
                 let mut s2a = self.ps(a, "mul/s", c);
-                let (a2a, g2a) = (R::rands(&mut s2a, n), R::rands(&mut s2a, n));
-                let a2b = R::rands(&mut self.ps(b, "mul/s", c), n);
-                let g2b: Vec<E<R>> = (0..n).map(|i| R::sub(R::mul(R::add(a2a[i], a2b[i]), be[map[i] as usize]), g2a[i])).collect();
+                let (a2a, g2a) = (R::rands(&mut s2a, auxiliary_len), R::rands(&mut s2a, auxiliary_len));
+                let a2b = R::rands(&mut self.ps(b, "mul/s", c), auxiliary_len);
+                let g2b: Vec<E<R>> = (0..auxiliary_len).map(|i| R::sub(R::mul(R::add(a2a[i], a2b[i]), be[map[i % n] as usize]), g2a[i])).collect();
                 let mut mu = self.ps(a, "mul/mac", c);
                 let mut cm = self.mac_corr_a::<R>(a, b, &al, &R::mac_rands(&mut mu, n));
                 cm.extend(self.mac_corr_a::<R>(a, b, &be, &R::mac_rands(&mut mu, m)));
@@ -771,10 +785,10 @@ impl Party {
             let mut s = self.ps(d, if lead { "mul/a" } else { "mul/b" }, c);
             let (al, be) = (R::rands(&mut s, n), R::rands(&mut s, m));
             let mut s2 = self.ps(d, "mul/s", c);
-            let a2 = R::rands(&mut s2, n);
+            let a2 = R::rands(&mut s2, auxiliary_len);
             let (ga, ua, ub, ug, g2) = if lead {
                 let ga = R::rands(&mut s, n);
-                let g2 = R::rands(&mut s2, n);
+                let g2 = R::rands(&mut s2, auxiliary_len);
                 let mut mu = self.ps(d, "mul/mac", c);
                 (ga, R::mac_rands(&mut mu, n), R::mac_rands(&mut mu, m), R::mac_rands(&mut mu, n), g2)
             } else {
@@ -782,21 +796,23 @@ impl Party {
                 let nb = n * R::BYTES;
                 let nmb = n * R::MAC_BYTES;
                 let mmb = m * R::MAC_BYTES;
-                assert_eq!(raw.len(), 2 * nb + 2 * nmb + mmb);
+                assert_eq!(raw.len(), nb + auxiliary_len * R::BYTES + 2 * nmb + mmb);
                 let mut o = 0;
                 let ga = R::dec(&raw[o..o + nb]); o += nb;
                 let ua = R::mac_dec(&raw[o..o + nmb]); o += nmb;
                 let ub = R::mac_dec(&raw[o..o + mmb]); o += mmb;
                 let ug = R::mac_dec(&raw[o..o + nmb]); o += nmb;
-                let g2 = R::dec(&raw[o..o + nb]);
+                let g2 = R::dec(&raw[o..]);
                 (ga, ua, ub, ug, g2)
             };
             let (mal, mbe, mga) = (self.mac_of_a::<R>(d, &ua, &al), self.mac_of_a::<R>(d, &ub, &be), self.mac_of_a::<R>(d, &ug, &ga));
             (al, be, ga, a2, g2, mal, mbe, mga)
         };
         let mut coin = Stream::new(&self.pair[other], "mul/coin", c);
-        let tch = R::rand(&mut coin);
-        let tau = R::rands(&mut coin, n);
+        let tch = R::rands(&mut coin, coordinates);
+        let rho_share = if sac {
+            (0..auxiliary_len).map(|j| R::sub(R::mul(tch[j / n], al[j % n]), a2[j])).collect::<Vec<_>>()
+        } else { Vec::new() };
         let (e, f, xm, ym, rho) = if fold {
             let kx = R::rands(&mut Stream::new(&self.pair[d], "mul/kx", hc), n);
             let ky = R::rands(&mut Stream::new(&self.pair[d], "mul/ky", hc), m);
@@ -807,10 +823,7 @@ impl Party {
             }
             let mut send = R::vadd(&e_mine, &kx);
             send.extend(R::vadd(&f_mine, &ky));
-            let rho_mine: Vec<E<R>> = if sac { (0..n).map(|i| R::sub(R::mul(tch, al[i]), a2[i])).collect() } else { Vec::new() };
-            if sac {
-                send.extend(&rho_mine);
-            }
+            send.extend_from_slice(&rho_share);
             let r = self.net.exchange(vec![(other, R::enc(&send))], &[d, other], Traffic::Online);
             let th = R::dec(&r[1]);
             assert_eq!(th.len(), send.len(), "mul_map: malformed opening half");
@@ -828,7 +841,7 @@ impl Party {
                 let kapy = R::mac_rands(&mut Stream::new(&self.pair[d], "mul/kapy", hc), m);
                 (R::mac_vadd(R::wire_m(x), &kapx), R::mac_vadd(R::wire_m(y), &kapy))
             };
-            let rho = if sac { (0..n).map(|i| R::add(rho_mine[i], th[n + m + i])).collect() } else { Vec::new() };
+            let rho = R::vadd(&rho_share, &th[n + m..]);
             (e, f, xm, ym, rho)
         } else {
             let (mut xv, mut xm, mut yv, mut ym) = (R::wire_v(x).to_vec(), R::wire_m(x).to_vec(), R::wire_v(y).to_vec(), R::wire_m(y).to_vec());
@@ -855,9 +868,7 @@ impl Party {
             }
             let mut ef = R::vsub(&xv, &al);
             ef.extend(R::vsub(&yv, &be));
-            if sac {
-                ef.extend((0..n).map(|i| R::sub(R::mul(tch, al[i]), a2[i])));
-            }
+            ef.extend_from_slice(&rho_share);
             if lead && n > 0 && self.fire("mul_open") {
                 ef[0] = R::add(ef[0], delta);
             }
@@ -865,18 +876,17 @@ impl Party {
             assert_eq!(th.len(), ef.len(), "mul_map: malformed opening half");
             let e: Vec<E<R>> = (0..n).map(|i| R::add(ef[i], th[i])).collect();
             let f: Vec<E<R>> = (0..m).map(|j| R::add(ef[n + j], th[n + j])).collect();
-            let rho = if sac { (0..n).map(|i| R::add(ef[n + m + i], th[n + m + i])).collect() } else { Vec::new() };
+            let rho = R::vadd(&rho_share, &th[n + m..]);
             (e, f, xm, ym, rho)
         };
         self.record_a::<R>(d, &e, &R::mac_vsub(&xm, &mal));
         self.record_a::<R>(d, &f, &R::mac_vsub(&ym, &mbe));
         if sac {
-            let mut sres = R::zero();
-            for i in 0..n {
-                let r = R::sub(R::sub(R::mul(tch, ga[i]), g2[i]), R::mul(rho[i], be[map[i] as usize]));
-                sres = R::add(sres, R::mul(tau[i], r));
-            }
-            self.record_zero_a::<R>(d, sres);
+            let residuals = rho.iter().enumerate().map(|(j, &opened)| {
+                let i = j % n;
+                R::sub(R::sub(R::mul(tch[j / n], ga[i]), g2[j]), R::mul(opened, be[map[i] as usize]))
+            });
+            self.record_sacrifice_a::<R>(d, &mut coin, residuals);
         }
         let k = self.kp_a::<R>(d);
         let mut z = Vec::with_capacity(n);
@@ -933,7 +943,9 @@ impl Party {
         let hc = self.next_hand();
         let delta = R::from_i128(TAMPER_DELTA as i128);
         let fold = R::IS_TWO_PLANE;
-        let pcg = if self.dealer_free {
+        // The checked PCG supplies independent masks for both Ext2 coordinates.
+        let use_pcg = self.dealer_free || R::MAC_BYTES > R::BYTES;
+        let pcg = if use_pcg {
             let f = |xv: &[E<R>], yv: &[E<R>]| -> Vec<E<R>> { xv.iter().zip(yv).map(|(&u, &v)| R::mul(u, v)).collect() };
             let specs = [
                 pcgcorr::ProdSpecR { nx: n, nz: n, checks: None, f: &f },
@@ -944,7 +956,7 @@ impl Party {
             None
         };
         if me == d {
-            if !self.dealer_free {
+            if !use_pcg {
                 let mut sa = self.ps(a, "sq/a", c);
                 let mut sb = self.ps(b, "sq/b", c);
                 let aa = R::rands(&mut sa, n);
@@ -1163,7 +1175,9 @@ impl Party {
             (am, bm)
         };
         let matmul = |x: &[E<R>], y: &[E<R>], ytrans: bool| -> Vec<E<R>> { R::matmul_fast_w(x, y, m, k, n, ytrans) };
-        let pcg = if self.dealer_free {
+        // The checked PCG supplies independent masks for both Ext2 coordinates.
+        let use_pcg = self.dealer_free || R::MAC_BYTES > R::BYTES;
+        let pcg = if use_pcg {
             let f = |xv: &[E<R>], yv: &[E<R>]| -> Vec<E<R>> {
                 let yk = if gram { m * k } else { k * n };
                 (0..h).flat_map(|hh| R::matmul_fast_w(&xv[hh * m * k..(hh + 1) * m * k], &yv[hh * yk..(hh + 1) * yk], m, k, n, gram)).collect()
@@ -1176,7 +1190,7 @@ impl Party {
         } else {
             None
         };
-        if me == d && self.dealer_free {
+        if me == d && use_pcg {
             assert!(xs.iter().chain(ys.iter()).all(|w| R::wire_is_zero(w)), "matmul_pair: inputs not pair-held");
             return (0..h).map(|_| R::wire_zeros(m * n)).collect();
         }
@@ -1418,7 +1432,9 @@ impl Party {
         let vb_core = fp + fd + core_int_bits;
         let sh_core = fp + fd - core_frac;
         let split_out = |o: &W<R>| -> Vec<W<R>> { (0..h).map(|hh| R::wire_range(o, hh * thd..(hh + 1) * thd)).collect() };
-        let pcg = if self.dealer_free {
+        // The checked PCG supplies independent masks for both Ext2 coordinates.
+        let use_pcg = self.dealer_free || R::MAC_BYTES > R::BYTES;
+        let pcg = if use_pcg {
             let f_lt = |x: &[E<R>], y: &[E<R>]| -> Vec<E<R>> { (0..h).flat_map(|hh| cprod(&x[hh * tt..(hh + 1) * tt], &y[hh * thd..(hh + 1) * thd], false)).collect() };
             let f_le = |x: &[E<R>], y: &[E<R>]| -> Vec<E<R>> { (0..h).flat_map(|hh| cprod(&x[hh * tt..(hh + 1) * tt], &y[hh * thd..(hh + 1) * thd], true)).collect() };
             let specs = [
@@ -1433,7 +1449,7 @@ impl Party {
         };
         if me == d {
             assert!(l.iter().chain(p).chain(bv).all(|w| R::wire_is_zero(w)), "gdn_forward_sub: inputs not pair-held");
-            if !self.dealer_free {
+            if !use_pcg {
                 let mut sa = self.ps(a, "fs/a", c);
                 let mut sb = self.ps(b, "fs/b", c);
                 let (aa, apa, ba) = gen(&mut sa);
@@ -1688,7 +1704,9 @@ impl Party {
         let delta = R::from_i128(TAMPER_DELTA as i128);
         let (mk, kn, mn) = (m * k, k * n, m * n);
         let matmul = |x: &[E<R>], y: &[E<R>]| -> Vec<E<R>> { R::matmul_fast_w(x, y, m, k, n, false) };
-        let pcg = if self.dealer_free {
+        // The checked PCG supplies independent masks for both Ext2 coordinates.
+        let use_pcg = self.dealer_free || R::MAC_BYTES > R::BYTES;
+        let pcg = if use_pcg {
             let f = |xv: &[E<R>], yv: &[E<R>]| -> Vec<E<R>> {
                 (0..h).flat_map(|hh| R::matmul_fast_w(&xv[hh * mk..(hh + 1) * mk], &yv[hh * kn..(hh + 1) * kn], m, k, n, false)).collect()
             };
@@ -1701,7 +1719,7 @@ impl Party {
             None
         };
         if me == d {
-            if !self.dealer_free {
+            if !use_pcg {
                 let mut sa = self.ps(a, "m3/a", c);
                 let mut sb = self.ps(b, "m3/b", c);
                 let aa: Vec<Vec<E<R>>> = (0..h).map(|_| R::rands(&mut sa, mk)).collect();
@@ -2286,6 +2304,7 @@ impl Party {
         let me = self.id;
         let delta = R::from_i128(TAMPER_DELTA as i128);
         let (mk, mn) = (m * k, m * n);
+        let coords = R::MAC_BYTES / R::BYTES;
         if me == d {
             if x_is_pair_held {
                 assert!(R::wire_is_zero(x), "matmul_cached_right: X not pair-held");
@@ -2298,10 +2317,10 @@ impl Party {
             let cfull = R::matmul_fast_w(&ufull, &right.v_full, m, k, n, false);
             let mut corr = R::vsub(&cfull, &ca);
             let mut s2a = self.ps(a, "mcr/s", c);
-            let (u2a, c2a) = (R::rands(&mut s2a, mk), R::rands(&mut s2a, mn));
-            let u2b = R::rands(&mut self.ps(b, "mcr/s", c), mk);
+            let (u2a, c2a) = (R::rands(&mut s2a, coords * mk), R::rands(&mut s2a, coords * mn));
+            let u2b = R::rands(&mut self.ps(b, "mcr/s", c), coords * mk);
             let u2full = R::vadd(&u2a, &u2b);
-            let c2full = R::matmul_fast_w(&u2full, &right.v_full, m, k, n, false);
+            let c2full = R::matmul_fast_w(&u2full, &right.v_full, coords * m, k, n, false);
             let sac = R::vsub(&c2full, &c2a);
             let mut mu = self.ps(a, "mcr/mac", c);
             let mut macs = self.mac_corr_a::<R>(a, b, &ufull, &R::mac_rands(&mut mu, mk));
@@ -2341,36 +2360,35 @@ impl Party {
         let mut s = self.ps(d, if lead { "mcr/a" } else { "mcr/b" }, c);
         let u_sh = R::rands(&mut s, mk);
         let mut s2 = self.ps(d, "mcr/s", c);
-        let u2_sh = R::rands(&mut s2, mk);
+        let u2_sh = R::rands(&mut s2, coords * mk);
         let (c_sh, macb, c2_sh) = if lead {
             let c_sh = R::rands(&mut s, mn);
-            let c2_sh = R::rands(&mut s2, mn);
+            let c2_sh = R::rands(&mut s2, coords * mn);
             let macb = R::mac_rands(&mut self.ps(d, "mcr/mac", c), mk + mn);
             (c_sh, macb, c2_sh)
         } else {
             let raw = self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap();
             let cb = mn * R::BYTES;
             let mb = (mk + mn) * R::MAC_BYTES;
-            assert_eq!(raw.len(), 2 * cb + mb, "matmul_cached_right: malformed offline corr");
+            assert_eq!(raw.len(), (1 + coords) * cb + mb, "matmul_cached_right: malformed offline corr");
             (R::dec(&raw[..cb]), R::mac_dec(&raw[cb..cb + mb]), R::dec(&raw[cb + mb..]))
         };
         let mu_sh = self.mac_of_a::<R>(d, &macb[..mk], &u_sh);
         let mc_sh = self.mac_of_a::<R>(d, &macb[mk..], &c_sh);
         let mut coin = Stream::new(&self.pair[other], "mcr/coin", c);
-        let tch = R::rand(&mut coin);
-        let tau = R::rands(&mut coin, mn);
+        let tch = R::rands(&mut coin, coords);
         let mut e_mine = R::vsub(R::wire_v(x), &u_sh);
         if lead && self.fire("matmul_open") {
             e_mine[0] = R::add(e_mine[0], delta);
         }
-        let rho_mine: Vec<E<R>> = (0..mk).map(|i| R::sub(R::mul(tch, u_sh[i]), u2_sh[i])).collect();
+        let rho_mine: Vec<E<R>> = (0..coords * mk).map(|i| R::sub(R::mul(tch[i / mk], u_sh[i % mk]), u2_sh[i])).collect();
         let (e, me_mac, rho) = if x_is_pair_held {
             let mut msg = e_mine;
             msg.extend(rho_mine);
             let th = R::dec(&self.net.exchange(vec![(other, R::enc(&msg))], &[other], Traffic::Online).pop().unwrap());
-            assert_eq!(th.len(), 2 * mk, "matmul_cached_right: malformed opening");
+            assert_eq!(th.len(), (1 + coords) * mk, "matmul_cached_right: malformed opening");
             let e: Vec<E<R>> = (0..mk).map(|i| R::add(msg[i], th[i])).collect();
-            let rho: Vec<E<R>> = (0..mk).map(|i| R::add(msg[mk + i], th[mk + i])).collect();
+            let rho: Vec<E<R>> = (0..coords * mk).map(|i| R::add(msg[mk + i], th[mk + i])).collect();
             (e, R::mac_vsub(R::wire_m(x), &mu_sh), rho)
         } else {
             let kp = R::rands(&mut Stream::new(&self.pair[d], "mcr/k", hc), mk);
@@ -2378,12 +2396,12 @@ impl Party {
             send.extend(&rho_mine);
             let r = self.net.exchange(vec![(other, R::enc(&send))], &[d, other], Traffic::Online);
             let th = R::dec(&r[1]);
-            assert_eq!(th.len(), 2 * mk, "matmul_cached_right: malformed opening");
+            assert_eq!(th.len(), (1 + coords) * mk, "matmul_cached_right: malformed opening");
             let (vb, mb) = (mk * R::BYTES, mk * R::MAC_BYTES);
             assert_eq!(r[0].len(), if lead { vb + mb } else { vb }, "matmul_cached_right: malformed hand-over");
             let fd_v = R::dec(&r[0][..vb]);
             let e: Vec<E<R>> = (0..mk).map(|i| R::add(R::add(e_mine[i], th[i]), fd_v[i])).collect();
-            let rho: Vec<E<R>> = (0..mk).map(|i| R::add(rho_mine[i], th[mk + i])).collect();
+            let rho: Vec<E<R>> = (0..coords * mk).map(|i| R::add(rho_mine[i], th[mk + i])).collect();
             let mx = if lead {
                 let fd_m = R::mac_dec(&r[0][vb..]);
                 R::mac_vadd(R::wire_m(x), &fd_m)
@@ -2394,13 +2412,10 @@ impl Party {
             (e, R::mac_vsub(&mx, &mu_sh), rho)
         };
         self.record_a::<R>(d, &e, &me_mac);
-        let rv = R::matmul_fast_w(&rho, &right.v_sh, m, k, n, false);
-        let mut sres = R::zero();
-        for i in 0..mn {
-            let r = R::sub(R::sub(R::mul(tch, c_sh[i]), c2_sh[i]), rv[i]);
-            sres = R::add(sres, R::mul(tau[i], r));
-        }
-        self.record_zero_a::<R>(d, sres);
+        let rv = R::matmul_fast_w(&rho, &right.v_sh, coords * m, k, n, false);
+        let residuals = (0..coords * mn).map(|i|
+            R::sub(R::sub(R::mul(tch[i / mn], c_sh[i % mn]), c2_sh[i]), rv[i]));
+        self.record_sacrifice_a::<R>(d, &mut coin, residuals);
         let kk = self.kp_a::<R>(d);
         let ev = R::matmul_fast_w(&e, &right.v_sh, m, k, n, false);
         let uf = R::matmul_fast_w(&u_sh, &right.f_pub, m, k, n, false);
@@ -2837,11 +2852,11 @@ mod tests {
     #[test]
     fn ext2_coin_commitments_bind_opening_role_and_round() {
         let coin = [42; 32];
-        let commitment = ext2_coin_commitment(4, 0, 1, &coin);
-        assert_ne!(commitment, ext2_coin_commitment(4, 0, 1, &[43; 32]));
-        assert_ne!(commitment, ext2_coin_commitment(4, 0, 2, &coin));
-        assert_ne!(commitment, ext2_coin_commitment(4, 2, 1, &coin));
-        assert_ne!(commitment, ext2_coin_commitment(5, 0, 1, &coin));
+        let commitment = coin_commitment(MAC_COIN, 4, 0, 1, &coin);
+        assert_ne!(commitment, coin_commitment(MAC_COIN, 4, 0, 1, &[43; 32]));
+        assert_ne!(commitment, coin_commitment(MAC_COIN, 4, 0, 2, &coin));
+        assert_ne!(commitment, coin_commitment(MAC_COIN, 4, 2, 1, &coin));
+        assert_ne!(commitment, coin_commitment(MAC_COIN, 5, 0, 1, &coin));
     }
 
     #[test]
@@ -3026,9 +3041,9 @@ mod tests {
 
     /// #falsifier (RHOS client input masking): honest `recv_masked_input_r` authenticates client input with zero
     /// unauthenticated shares held by any custodian; `input_auth` aborts custodian MAC check; `input_rho` is caught
-    /// by `client_masked_input_r` returning `Ok(false)`.
+    /// before the client sends any masked inputs.
     #[test]
-    fn rhos_masked_input_rejects_mauling_tooth() {
+    fn rhos_input_requires_matching_masks() {
         let run_case = |tag: &str, tamper: Option<(&'static str, usize)>| -> (bool, bool, Vec<i128>) {
             let prev = std::panic::take_hook();
             std::panic::set_hook(Box::new(move |info| {
@@ -3051,7 +3066,7 @@ mod tests {
                     links[id] = Some(l);
                 }
                 let mut links: Vec<Link> = links.into_iter().map(Option::unwrap).collect();
-                let rho_ok = client_masked_input_r::<Zm>(&mut links, &x_zm).unwrap();
+                let Ok(rho_ok) = client_masked_input_r::<Zm>(&mut links, &x_zm) else { return (false, None, None); };
                 let outs: Result<Vec<Vec<u8>>, _> = links.iter_mut().map(|l| l.recv()).collect();
                 let macs: Result<Vec<Vec<u8>>, _> = links.iter_mut().map(|l| l.recv()).collect();
                 (rho_ok, outs.ok(), macs.ok())
@@ -3070,7 +3085,7 @@ mod tests {
                             }
                         }
                         catch_unwind(AssertUnwindSafe(|| {
-                            let x = p.recv_masked_input_r::<Zm>(4, "tooth").unwrap();
+                            let x = p.recv_masked_input_r::<Zm>(4, "input").unwrap();
                             p.open_to_client_r::<Zm>("y", 0, &x.v);
                             p.send_output_macs_r::<Zm>(&x);
                             p.flush();
@@ -3079,7 +3094,7 @@ mod tests {
                     })
                 })
                 .collect();
-            let all_cust_ok = hs.into_iter().all(|h| h.join().unwrap());
+            let all_cust_ok = hs.into_iter().map(|h| h.join().unwrap()).fold(true, |acc, ok| acc & ok);
             let (rho_ok, outs, macs) = client.join().unwrap();
             let _ = std::fs::remove_dir_all(&dir);
             let _ = std::panic::take_hook();
@@ -3102,7 +3117,7 @@ mod tests {
         let (ok_auth, _, _) = run_case("input-auth", Some(("input_auth", 1)));
         assert!(!ok_auth, "input_auth mauling must abort at custodian MAC check");
         let (ok_rho, chk_rho, _) = run_case("input-rho", Some(("input_rho", 1)));
-        assert!(ok_rho && !chk_rho, "input_rho tampering must be caught by client RHOS check");
+        assert!(!ok_rho && !chk_rho, "input_rho tampering must be caught by client RHOS check");
     }
 
     /// Parallel-prefix `gdn_forward_sub_deltas_r` at `T = 48` (real Bonsai-27B sequence length) tracks the exact

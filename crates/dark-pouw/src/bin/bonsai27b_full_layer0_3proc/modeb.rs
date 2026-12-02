@@ -46,12 +46,12 @@ const FCS_TOTAL: u32 = 50;
 pub const LIMB_BITS: u32 = 4;
 
 impl ModeBCustodian {
-    pub fn new(p: &mut Party, proj: &TernaryProj, fb: u32, t: usize) -> Self {
+    pub fn new(p: &mut Party, proj: &TernaryProj, layer: u64, fb: u32, t: usize) -> Self {
         let t0 = Instant::now();
         let w = IntWeight::from_ternary("out_proj", &proj.codes, &proj.scales, proj.rows, proj.cols, LQ);
         let n = w.n;
         // Key share from the pair seeds, hint U_p = S_p W_int and the fingerprints of the two co-held components.
-        let active = ModeBActive::new(p, &w);
+        let active = ModeBActive::new(p, &w, layer);
         let plan = active_plan(&w, 2 * t * n);
         let fcs = FCS_TOTAL - fb - LIMB_BITS;
         let cs_int_i128: Vec<i128> = w.col_scale.iter().map(|&c| (c as f64 * (2f64).powi(fcs as i32)).round() as i128).collect();

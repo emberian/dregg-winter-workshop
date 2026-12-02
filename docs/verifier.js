@@ -447,14 +447,22 @@
     if (minOff < offMin) {
       return { ok: false, reason: `off-diag 32×32 (${worstPair[0]},${worstPair[1]}) rank ${minOff}/${sub} < ${offMin} (full=${full}/${r})`, full, minOff };
     }
-    const kmat = new Uint8Array(256);
-    for (let a = 0; a < 4; a++) for (let b = 0; b < 4; b++) {
-      const row = 4 * a + b;
-      for (let c = 0; c < 4; c++) for (let d = 0; d < 4; d++) kmat[row * 16 + 4 * c + d] = block[(a * sub + c) * r + (b * sub + d)];
+    const rng = new Ts(DS.LEAF).absorb(enc("dark-pouw/kron-projection/v1")).absorbU32(r).absorbU32(p).absorb(block).reader();
+    const halves = [new Uint8Array(256), new Uint8Array(256)];
+    for (let c = 0; c < sub; c++) for (let d = 0; d < sub; d++) {
+      const row = Uint8Array.from({length: 16}, () => rng.nextMod(p));
+      const half = halves[(c * sub + d) % 2];
+      for (let a = 0; a < 4; a++) for (let b = 0; b < 4; b++) {
+        const w = block[(a * sub + c) * r + b * sub + d];
+        const offset = (4 * a + b) * 16;
+        for (let j = 0; j < 16; j++) half[offset+j] = (half[offset+j] + w * row[j]) % p;
+      }
     }
+    const kmat = halves[0].map((x,i) => (x + halves[1][i]) % p);
     const kron = rankModP(kmat, 16, p);
-    if (kron < KRON_MIN_RANK) {
-      return { ok: false, reason: `Kronecker 16×16 rank ${kron}/16 < ${KRON_MIN_RANK} (full=${full}/${r}, min_off32=${minOff}/${sub})`, full, minOff, kron };
+    const supported = sub * sub >= 32 ? Math.min(...halves.map(m => rankModP(m, 16, p))) : kron;
+    if (Math.min(kron, supported) < KRON_MIN_RANK) {
+      return { ok: false, reason: `Kronecker 16×16 rank ${kron}/16 (half ${supported}) below ${KRON_MIN_RANK} (full=${full}/${r}, min_off32=${minOff}/${sub})`, full, minOff, kron };
     }
     return { ok: true, full, minOff, kron };
   }

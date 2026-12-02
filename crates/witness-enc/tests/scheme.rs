@@ -77,8 +77,8 @@ fn forced_decryption_with_a_witness_succeeds() {
     assert!(matches!(out, Outcome::Message(m) if m == b"secret"));
 }
 
-/// With the same coins, two messages give the same group elements and check value: the
-/// message enters only the masked bytes.
+/// With the same coins, two messages give the same group elements: the
+/// message enters only the authenticated payload.
 #[test]
 fn group_elements_do_not_depend_on_the_message() {
     let (s, _) = factor_statement(None);
@@ -87,7 +87,8 @@ fn group_elements_do_not_depend_on_the_message() {
     assert_eq!(c1.len(), c2.len());
     let masked = HEADER_BYTES..HEADER_BYTES + m1.len();
     assert_ne!(c1[masked.clone()], c2[masked.clone()]);
-    assert_eq!(c1[..HEADER_BYTES], c2[..HEADER_BYTES]);
+    assert_eq!(c1[..HEADER_BYTES - 24], c2[..HEADER_BYTES - 24]);
+    assert_ne!(c1[HEADER_BYTES - 24..HEADER_BYTES - 8], c2[HEADER_BYTES - 24..HEADER_BYTES - 8]);
     assert_eq!(c1[masked.end..], c2[masked.end..]);
 }
 
@@ -131,4 +132,27 @@ fn round_trip_with_forms_long_enough_for_fft_multiplication() {
         let (out, rep) = decrypt(&s, &p, &w.unwrap(), &mut &ct[..], &DecryptOptions::default()).unwrap();
         assert!(matches!(out, Outcome::Message(ref m) if m == b"fft"), "witness {ab:?}: {rep:?}");
     }
+}
+
+#[test]
+fn altered_payload_is_refused() {
+    let (s, w) = factor_statement(Some((11, 13)));
+    let mut ct = enc(&s, b"payload", 41);
+    ct[HEADER_BYTES] ^= 1;
+    let (out, _) = decrypt(&s, &Params::insecure_toy(), &w.unwrap(), &mut &ct[..], &DecryptOptions::default()).unwrap();
+    assert!(matches!(out, Outcome::Refused));
+}
+
+#[test]
+fn rejects_target_outside_the_prime_order_subgroup() {
+    use ark_bn254::Fq12;
+    use ark_serialize::CanonicalSerialize;
+    let (s, w) = factor_statement(Some((11, 13)));
+    let mut ct = enc(&s, b"subgroup", 8);
+    let mut encoded = Vec::new();
+    Fq12::from(2u64).serialize_compressed(&mut encoded).unwrap();
+    // The target element follows the version, context digest and public seed.
+    let offset = 8 + 32 + 32;
+    ct[offset..offset + encoded.len()].copy_from_slice(&encoded);
+    assert!(decrypt(&s, &Params::insecure_toy(), &w.unwrap(), &mut &ct[..], &DecryptOptions::default()).is_err());
 }

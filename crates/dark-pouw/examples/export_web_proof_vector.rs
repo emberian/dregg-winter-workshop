@@ -374,6 +374,25 @@ fn main() -> Result<(), String> {
     let reg_ms = t_reg.elapsed().as_secs_f64() * 1e3;
     eprintln!("[export] PTQ1_0 weight tree committed ({} blocks, {:.1} ms)", (D / TILE) * (N_FULL / TILE), reg_ms);
 
+    if std::env::args().nth(1).as_deref() == Some("--check-admissibility") {
+        let fields = primes5();
+        let tiles = (D / TILE) * (N_FULL / TILE);
+        if !ptree.all_blocks_admissible(&fields) {
+            return Err("registered layer-0 tensor contains an inadmissible block".into());
+        }
+        let columns = N_FULL / TILE;
+        let m31 = dark_pouw::par::par_map(tiles, |i| {
+            let opening = ptree.open_tile(i / columns, i % columns);
+            let block = dark_pouw::lpn_pouw::decode_ptq1_block_m31(&opening.blocks, &opening.q);
+            dark_pouw::lpn_pouw::block_admissible_m31(&block, TILE)
+        });
+        if let Some(i) = m31.iter().position(|ok| !ok) {
+            return Err(format!("inadmissible M31 block at ({}, {})", i / columns, i % columns));
+        }
+        println!("{tiles} registered blocks accepted over {} byte primes and M31 ({} checks)", fields.len(), tiles * (fields.len() + 1));
+        return Ok(());
+    }
+
     // 2. Real prompt token embeddings (T = 4 MTP draft-3 verify batch), rotated across all 5 H_1024 blocks.
     let ids_all = tok.encode(PROMPT)?;
     assert!(ids_all.len() >= T_TOK);

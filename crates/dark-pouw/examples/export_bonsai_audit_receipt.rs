@@ -194,7 +194,10 @@ fn main() {
     let verify_ms = tv.elapsed().as_secs_f64() * 1e3;
 
     let scp = &receipt.single_column_proof;
-    let claimant = [0xA5u8; 32];
+    // Ed25519 public key for the standalone parity fixture seed [0xA5; 32].
+    let claimant = [41, 229, 131, 58, 145, 90, 100, 41, 164, 227, 167, 148, 132, 117, 195, 56,
+                    239, 67, 110, 184, 43, 232, 156, 146, 240, 89, 112, 68, 3, 219, 157, 85];
+    let source_job = [0x6Bu8; 32]; // Standalone fixture address.
     println!("BonsaiAuditReceipt (K={k}, N={n}, M={m}) verified OK:");
     println!("  model_ptq1_root         = {}", hex(&receipt.statement.model_ptq1_root));
     println!("  statement_digest        = {}", hex(&receipt.statement.transcript_digest()));
@@ -204,7 +207,7 @@ fn main() {
     println!(
         "  ptj1_job_account_bytes  = {} B (ix0={} B, ix1={} B)",
         COL_DISPUTE_JOB_SIZE,
-        scp.to_col_dispute_job_ix0_args(&claimant).unwrap().len(),
+        scp.to_col_dispute_job_ix0_args(&claimant, &source_job).unwrap().len(),
         scp.to_col_dispute_claim_ix1_instruction().unwrap().len() - 1
     );
     println!(
@@ -224,13 +227,13 @@ fn main() {
         std::fs::write(dir.join("dpwt_bundle.bin"), &receipt.tile_dispute_bundle_bytes).unwrap();
         std::fs::write(dir.join("erasure_core_688.bin"), &receipt.erasure_core_bytes).unwrap();
         std::fs::write(dir.join("erasure_attested_1072.bin"), &receipt.erasure_attested_bytes).unwrap();
-        std::fs::write(dir.join("ptj1_ix0.bin"), scp.to_col_dispute_job_ix0_instruction(&claimant).unwrap()).unwrap();
+        std::fs::write(dir.join("ptj1_ix0.bin"), scp.to_col_dispute_job_ix0_instruction(&claimant, &source_job).unwrap()).unwrap();
         std::fs::write(dir.join("ptj1_ix1.bin"), scp.to_col_dispute_claim_ix1_instruction().unwrap()).unwrap();
         std::fs::write(dir.join("ptc1_ix2.bin"), scp.to_col_dispute_cache_ix2_instruction().unwrap()).unwrap();
         std::fs::write(dir.join("ptc1_cache_1205.bin"), scp.to_col_dispute_cache_bytes().unwrap()).unwrap();
         std::fs::write(dir.join("ptc1_tiles.bin"), scp.all_tile_witness_bytes().unwrap()).unwrap();
         std::fs::write(dir.join("ptj1_resolve_witness.bin"), scp.to_col_dispute_resolve_witness(&bc_row).unwrap()).unwrap();
-        std::fs::write(dir.join("ptj1_job_166.bin"), scp.to_col_dispute_job_account_bytes(&claimant, Some(scp.claimed_dot_mod_q5)).unwrap()).unwrap();
+        std::fs::write(dir.join("ptj1_job_198.bin"), scp.to_col_dispute_job_account_bytes(&claimant, &source_job, Some(scp.claimed_dot_mod_q5)).unwrap()).unwrap();
         println!("Wrote binary cross-check artifacts to {}", dir.display());
     }
 }
