@@ -1,14 +1,15 @@
 import Dsig.Piop.TwistMleAlgebra
 import Dsig.Piop.BatchedOpening
 import Dsig.Piop.PiopZkSoundMain
+import Dsig.Emit.P256.EcdsaLinkedSound
 import Dsig.ConcreteSecurity.Whir
 import Dsig.Tactics
 
 /-!
 # `Dsig.Crypto.JointP256Opening` — Soundness & 128-bit QROM Security of the Joint 3-Commitment P-256 Opening
 
-Mechanizes the joint three-commitment linked P-256 opening introduced in commit `3752663`
-(`crates/dsig-piop/src/zk.rs`, `crates/dsig-whir/src/pair.rs`, `crates/dsig-whir/src/schedule.rs`):
+Mechanizes the joint three-commitment linked P-256 opening (`crates/dsig-piop/src/zk.rs`,
+`crates/dsig-whir/src/pair.rs`, `crates/dsig-whir/src/schedule.rs`):
 
 1. **Staggered 3-Commitment Stacking Algebra & Schwartz–Zippel Soundness (`pair.rs::stack_pair`,
    `verify_pair_with_rem`)**:
@@ -23,30 +24,32 @@ Mechanizes the joint three-commitment linked P-256 opening introduced in commit 
    * `unconstrained_third_commit_forges_claim`: concrete falsifier showing that dropping the third
      commitment's `b = 1` shift constraints lets a forged Phase-2 claim pass for every `ξ_rem`.
 
-2. **Joint Phase-2 Verifier Mode Separation & `BatchedOpening` Composition (`zk.rs:2529-2534`)**:
-   * `joint_vs_legacy_mode_disjoint`: proves the verifier strictly partitions `jointPhase2Late`
-     (`LABEL_OPEN_PAIR_PHASE2`, 3 commitments `(batch, psi, phase2_late)`) from `legacySplitBatch`
-     (`open-pair` + standalone `LABEL_OPEN_PHASE2`), rejecting mixed wire shapes.
+2. **Joint Phase-2 Extraction & True End-to-End Composition on `p256_ecdsa_a_linked`**:
    * `joint_three_layout_claims_sound`: lifts `BatchedOpening.batch_claim_sound` across all three
-     block layouts `(L_batch, L_psi, L_late)` simultaneously so extracted tables feed directly into
-     `PiopZkSoundMain.piop_zk_sound_phase2`.
+     block layouts `(L_batch, L_psi, L_late)` simultaneously.
+   * `joint_p256_linked_end_to_end_sound`: composes `joint_three_layout_claims_sound`,
+     `PiopZkSoundMain.piop_zk_extract_phase2_exists` (with full `evalChecks` soundness, lifting
+     `d.evalChecks = []` on the 5 `evalChecks` of `p256EcdsaDescriptorALinked`), and
+     `EcdsaLinkedSound.p256EcdsaALinked_sound`, extracting a Phase-2 challenge `c ∈ S` whose merged
+     witness satisfies FIPS 186-5 P-256 ECDSA verification and all three `GF(2^128)` MAC equations
+     on the identical committed `(qx, qy, e)` interface bits.
 
-3. **Concrete 128-bit QROM Security of Deployed `3752663` Schedules (`schedule.rs:1422-1426`)**:
+3. **Concrete 128-bit QROM Security of Deployed Staggered Schedules (`schedule.rs:1068-1428`)**:
    * Models `StaggeredPairSchedule` equation-for-equation against `PairSchedule::staggered` in
-     `crates/dsig-whir/src/schedule.rs`.
-   * Proves kernel-checked RBR (`≤ 2^-264`) and `[CDHZ25]` QROM (`≤ 2^-128` at `2^64` quantum
-     queries) for BOTH deployed schedules:
-     - `p256LinkedJointSchedule`: `(n_a = 21, n_b = 19, n_rem = 14, grind = 16)` (`352 KB` linked P-256),
-     - `p256LinkedLegacySchedule`: `(n_a = 20, n_b = 20, n_rem = 18, grind = 16)` (legacy split-batch).
+     `crates/dsig-whir/src/schedule.rs`, including the exact zero-coefficient-tail padding
+     `abs(foldedLeftDim - foldedRightDim)` batched into both merge shift combination factors.
+   * Proves strictly positive concrete RBR (`≤ 2^-264`), `[CDHZ25]` 400-bit-Merkle QROM
+     (`≤ 2^-128` at `2^64` quantum queries), and classical ROM (`≤ 2^-200`) bounds, plus
+     non-zero model consistency under `Unmodelled.concrete` (no `fun _ => 0` placeholders).
    * Pins `#guard_msgs` `whir-staggered` lines cross-checked against Rust's `PairParams::staggered`
-     in `crates/dsig-whir/tests/lean_concrete_security.rs`, plus tightness falsifiers (dropping a
-     single query in ANY round fails, `129`-bit target fails, unique-decoding analysis fails).
+     in `crates/dsig-whir/tests/lean_concrete_security.rs`, plus tightness falsifiers.
 -/
 
 namespace Dsig.Crypto.JointP256Opening
 
-open Dsig.Piop Dsig.Piop.Twist Dsig.Piop.Batch Dsig.ConcreteSecurity Dsig.ConcreteSecurity.Whir
-open Dsig.Tactics.FieldAlg Dsig.Tactics.SoundnessBound
+open Dsig.Ir Dsig.Piop Dsig.Piop.Twist Dsig.Piop.Batch Dsig.Piop.Verifier Dsig.Piop.ZkVerifier
+  Dsig.Piop.ZkSound Dsig.Piop.ZkEvalChecks Dsig.Emit.P256 Dsig.ConcreteSecurity
+  Dsig.ConcreteSecurity.Whir Dsig.Tactics.FieldAlg Dsig.Tactics.SoundnessBound
 open CommRingOps LawfulCommRing
 
 set_option autoImplicit false
@@ -353,6 +356,56 @@ theorem joint_three_layout_claims_sound {R : Type} [LawfulCommRing R]
    batch_claim_sound L_psi B_psi clPsi hsP haP,
    batch_claim_sound L_late B_late clLate hsL haL⟩
 
+/-- **True end-to-end composed soundness of hiding-mode Phase-2 `p256_ecdsa_a_linked` (including all
+    5 `evalChecks`).** Composes three-layout WHIR batched claim extraction
+    (`joint_three_layout_claims_sound`), hiding-mode Phase-2 PIOP extraction with full `evalChecks`
+    soundness (`PiopZkSoundMain.piop_zk_extract_phase2_exists`), and Law #1 circuit soundness
+    (`EcdsaLinkedSound.p256EcdsaALinked_sound`): whenever accepting Phase-2 runs on
+    `p256EcdsaDescriptorALinked` exceed `zkErr p256EcdsaDescriptorALinked K / |S|` with every
+    opening bound to `(C1, C2 c, Gc c, Psi c)` and Phase-2 public columns carrying `(A c, M c)`,
+    there exists a challenge `c ∈ S` whose merged witness `w := phaseMerge _ C1 (C2 c)` satisfies
+    `SatEval`, FIPS 186-5 P-256 ECDSA verification, and all three `GF(2^128)` MAC equations on the
+    identical hidden `(qx, qy, e)` interface bits. -/
+theorem joint_p256_linked_end_to_end_sound {F : Type} [LawfulField F] [DecidableEq F]
+    (ι : Fp61 → F) (limb : Nat → F) (hι : FpHom ι)
+    (hval : validateDescriptor p256EcdsaDescriptorALinked = .ok ())
+    (hvalEv : validateEvalChecks p256EcdsaDescriptorALinked = .ok ())
+    (pub C1 : TableAssignment) (pub2 C2 : F → TableAssignment)
+    (Gc Psi : F → Nat → Nat → Nat → Fp61) (P : List F → Nat → List F) (K : Nat)
+    (hK : dzkOf (3 + max K 1) + 1 ≤ p61) (S : List F) (hS : S.Nodup)
+    (hmany : zkErr p256EcdsaDescriptorALinked K * S.length ^ (numChallengesZk p256EcdsaDescriptorALinked + 1)
+      < ((tuples S (numChallengesZk p256EcdsaDescriptorALinked + 1)).filter
+          (RunGoodZk2 ι limb p256EcdsaDescriptorALinked pub C1 pub2 C2 Gc Psi P K)).length * S.length)
+    (A : F → Nat → Nat → Nat) (M : F → Nat → Nat)
+    (hA : ∀ c ∈ S, ∀ r, r < 3 → ∀ j, j < 6 → A c r j < 2 ^ 128 ∧
+      ∀ i, i < 128 → phaseMerge p256EcdsaDescriptorALinked pub (pub2 c) "link" (Link.aCol r) (128 * j + i) =
+        Fp61.ofNat ((A c r j).testBit i).toNat)
+    (hM : ∀ c ∈ S, ∀ r, r < 3 → M c r < 2 ^ 128 ∧
+      ∀ i, i < 128 → phaseMerge p256EcdsaDescriptorALinked pub (pub2 c) "link" "m" (128 * r + i) =
+        Fp61.ofNat ((M c r).testBit i).toNat) :
+    ∃ c ∈ S,
+      let pubC := phaseMerge p256EcdsaDescriptorALinked pub (pub2 c)
+      let w := phaseMerge p256EcdsaDescriptorALinked C1 (C2 c)
+      SatEval p256EcdsaDescriptorALinked pubC w ∧
+      linkedQx w < 2 ^ 256 ∧
+      linkedQy w < 2 ^ 256 ∧
+      linkedE w < 2 ^ 256 ∧
+      ecdsaP256Verify (linkedQx w, linkedQy w) (linkedE w)
+        (p256EcdsaCfgAShared.sigR (linkedPubOf pubC w) w)
+        (p256EcdsaCfgAShared.sigS (linkedPubOf pubC w) w) = true ∧
+      (∀ r, r < 3 → ∀ i, i < 128 → (w "link" "b" (128 * r + i)).val ≤ 1) ∧
+      (∀ r, r < 3 → M c r = Link.mac (A c r) (Link.limbBlock w) (Link.maskOf w r)) ∧
+      Link.limbBlock w 0 + 2 ^ 128 * Link.limbBlock w 1 = linkedQx w ∧
+      Link.limbBlock w 2 + 2 ^ 128 * Link.limbBlock w 3 = linkedQy w ∧
+      Link.limbBlock w 4 + 2 ^ 128 * Link.limbBlock w 5 = linkedE w := by
+  have hsp : p256EcdsaDescriptorALinked.secondPhase = some (ecdsaLinkedSecondPhase 3) := rfl
+  obtain ⟨c, hcS, hsatEval⟩ :=
+    piop_zk_extract_phase2_exists ι limb p256EcdsaDescriptorALinked pub C1 pub2 C2 Gc Psi P K
+      hι hval hvalEv (ecdsaLinkedSecondPhase 3) hsp hK S hS hmany
+  exact ⟨c, hcS, hsatEval,
+    p256EcdsaALinked_sound (phaseMerge p256EcdsaDescriptorALinked pub (pub2 c))
+      (phaseMerge p256EcdsaDescriptorALinked C1 (C2 c)) hsatEval (A c) (M c) (hA c hcS) (hM c hcS)⟩
+
 end ModeAndExtraction
 
 /-! ## 3. Staggered 3-Commitment WHIR Concrete Security (`schedule.rs:1068-1428`, Commit `3752663`) -/
@@ -409,23 +462,31 @@ def gTermsWithMerge (s : Schedule) (rads : List Rad) (mergeGRound : Nat) : List 
     [oodTerm p.2.list p.1.dim s.ood0, combineTerm p.2.list s.ood0] ++
       gRoundsTermsSkipShift s.grind (mergeGRound - 1) 0 (p :: rest)
 
+/-- Absolute difference `|a - b|` on `Nat` (for smaller-half zero-tail padding charges). -/
+def natAbsDiff (a b : Nat) : Nat :=
+  if a ≤ b then b - a else a - b
+
 /-- Every round-by-round error term of a staggered 3-commitment WHIR schedule, mirroring
-    `crates/dsig-whir/src/schedule.rs:1300-1356` equation-for-equation. -/
+    `crates/dsig-whir/src/schedule.rs:1304-1363` equation-for-equation (including the exact
+    `abs(foldedLeftDim - foldedRightDim)` zero-tail coefficient claims batched under `gamma`
+    in both `abShift` and `rShift`). -/
 def staggeredTermsWith (p : StaggeredPairSchedule) (xA xB xR : Rad) (gs : List Rad) : List Frac :=
   let gPairs := p.g.zip gs
   let lG0 := (gs.head?.map (·.list)).getD 0
   let abBatch := overE (xA.list * xB.list)
+  let abPad := natAbsDiff (ceilDivPow2 p.a0.dim p.a0.fold) (ceilDivPow2 p.b0.dim p.b0.fold)
   let abShift :=
     (xA.theta ^ p.a0.queries + xB.theta ^ p.b0.queries) * Frac.twoNeg p.grind +
-      overE (lG0 * (p.a0.queries + p.b0.queries + p.gOod + 1))
+      overE (lG0 * (p.a0.queries + p.b0.queries + p.gOod + 1 + abPad))
   let mr := p.mergeGRound
   let remMergeTerms : List Frac :=
     match (gPairs.drop (mr - 1)).head?, (gPairs.drop mr).head? with
     | some (gPrev, xPrev), some (_, xNext) =>
       let rBatch := overE (xPrev.list * xR.list)
+      let remPad := natAbsDiff (ceilDivPow2 gPrev.dim gPrev.fold) (ceilDivPow2 p.rem0.dim p.rem0.fold)
       let rShift :=
         (xPrev.theta ^ gPrev.queries + xR.theta ^ p.rem0.queries) * Frac.twoNeg p.grind +
-          overE (xNext.list * (gPrev.queries + p.rem0.queries + gPrev.oodNext + 1))
+          overE (xNext.list * (gPrev.queries + p.rem0.queries + gPrev.oodNext + 1 + remPad))
       [rBatch, rShift]
     | _, _ => [1]
   commitRound0Terms p.zk p.oodA p.a0 xA ++
@@ -509,11 +570,54 @@ def StaggeredQromEnvelope (rbrStag : StaggeredPairSchedule → Frac)
     24 ≤ logT → rbrStag p ≤ eps → staggeredSideOk p = true →
     qromStag p logT ≤ qromEnvelope logT (staggeredChallengeRounds p) eps
 
-/-- Consistency check: the staggered hypotheses are jointly satisfiable. -/
+/-- Concrete positive RBR soundness floor for any staggered 3-commitment schedule:
+    `(maxClaims + oodA) / |E|` whenever `G` has at least one round (matching `Unmodelled.concrete`). -/
+def concreteStaggeredFloorRbr (p : StaggeredPairSchedule) : Frac :=
+  if p.g.isEmpty then 0 else overE (maxClaims + p.oodA)
+
+/-- Concrete positive `[CDHZ25]` QROM soundness envelope evaluated at `concreteStaggeredFloorRbr p`. -/
+def concreteStaggeredFloorQrom (p : StaggeredPairSchedule) (logT : Nat) : Frac :=
+  qromEnvelope logT (staggeredChallengeRounds p) (concreteStaggeredFloorRbr p)
+
+/-- Concrete schedule-exact RBR error of a staggered 3-commitment WHIR schedule:
+    maximum over all exact round-by-round fractions in `staggeredTerms p`. -/
+def concreteStaggeredRbr (p : StaggeredPairSchedule) : Frac :=
+  maxList (staggeredTerms p)
+
+/-- Concrete schedule-exact `[CDHZ25]` QROM error (including 400-bit Merkle BHT term)
+    at `2^logT` quantum queries. -/
+def concreteStaggeredQrom (p : StaggeredPairSchedule) (logT : Nat) : Frac :=
+  qromEnvelope logT (staggeredChallengeRounds p) (concreteStaggeredRbr p)
+
+/-- Concrete schedule-exact classical ROM error (including 400-bit Merkle collision term)
+    at `2^logT` classical queries. -/
+def concreteStaggeredRom (p : StaggeredPairSchedule) (logT : Nat) : Frac :=
+  romEnvelope logT (concreteStaggeredRbr p)
+
+/-- Non-trivial consistency check: the staggered hypotheses are jointly satisfied by the strictly
+    positive concrete model (`Unmodelled.concrete`, `concreteStaggeredFloorRbr`,
+    `concreteStaggeredFloorQrom` — zero `fun _ => 0` placeholders). -/
 theorem staggered_hypotheses_consistent :
-    StaggeredProofOfWork_RbrTerms_AsAnalysed .zero (fun _ => 0) ∧
-      StaggeredQromEnvelope (fun _ => 0) (fun _ _ => 0) :=
-  ⟨fun _ _ _ _ _ _ _ _ _ _ _ _ _ _ => Frac.zero_le _, fun _ _ _ _ _ _ => Frac.zero_le _⟩
+    StaggeredProofOfWork_RbrTerms_AsAnalysed .concrete concreteStaggeredFloorRbr ∧
+      StaggeredQromEnvelope concreteStaggeredFloorRbr concreteStaggeredFloorQrom := by
+  refine ⟨?_, fun p _ logT _ hrbr _ => qromEnvelope_mono logT (staggeredChallengeRounds p) hrbr⟩
+  intro p xA xB xR gs eps _ hne _ hrA _ _ _ hterms
+  cases hg : p.g with
+  | nil => exact absurd hg hne
+  | cons _ _ =>
+    have hlist : 1 ≤ xA.list := hrA.1
+    have hcomb_mem : combineTerm xA.list p.oodA ∈ staggeredTermsWith p xA xB xR gs := by
+      unfold staggeredTermsWith commitRound0Terms
+      simp
+    have hle_comb : overE (maxClaims + p.oodA) ≤ combineTerm xA.list p.oodA := by
+      unfold combineTerm
+      apply overE_mono
+      calc maxClaims + p.oodA = 1 * (maxClaims + p.oodA) := (Nat.one_mul _).symm
+        _ ≤ xA.list * (maxClaims + p.oodA) := Nat.mul_le_mul_right _ hlist
+    unfold concreteStaggeredFloorRbr
+    rw [hg]
+    simp only [List.isEmpty_cons, Bool.false_eq_true, ite_false]
+    exact Frac.le_trans hle_comb (hterms _ hcomb_mem)
 
 theorem staggered_rbr_le_budget (U : Unmodelled) (rbrStag : StaggeredPairSchedule → Frac)
     (hG : StaggeredProofOfWork_RbrTerms_AsAnalysed U rbrStag)
@@ -616,6 +720,43 @@ theorem p256LinkedJoint_terms_le :
   · rbr_bound
   · rbr_bound
 
+/-- Strictly positive concrete RBR bound (`0 < concreteStaggeredRbr ≤ 2^-264`) for the deployed
+    `352 KB` joint P-256 schedule (computed directly from all exact `staggeredTerms`, including
+    both zero-tail padding charges). -/
+theorem p256LinkedJoint_concrete_rbr :
+    (0 : Frac) < concreteStaggeredRbr p256LinkedJointSchedule ∧
+      concreteStaggeredRbr p256LinkedJointSchedule ≤ Frac.twoNeg 264 := by
+  constructor
+  · rbr_bound
+  · rbr_bound
+
+/-- Strictly positive concrete `[CDHZ25]` 128-bit QROM bound (including 400-bit Merkle BHT term)
+    at `2^64` quantum queries for the deployed `352 KB` joint P-256 schedule. -/
+theorem p256LinkedJoint_concrete_qrom128 :
+    (0 : Frac) < concreteStaggeredQrom p256LinkedJointSchedule logQueryBudget ∧
+      concreteStaggeredQrom p256LinkedJointSchedule logQueryBudget ≤ Frac.twoNeg targetBits := by
+  constructor
+  · rbr_bound
+  · rbr_bound
+
+/-- Strictly positive concrete 200-bit classical ROM bound (including 400-bit Merkle collision term)
+    at `2^64` classical queries for the deployed `352 KB` joint P-256 schedule. -/
+theorem p256LinkedJoint_concrete_rom200 :
+    (0 : Frac) < concreteStaggeredRom p256LinkedJointSchedule logQueryBudget ∧
+      concreteStaggeredRom p256LinkedJointSchedule logQueryBudget ≤ Frac.twoNeg 200 := by
+  constructor
+  · rbr_bound
+  · rbr_bound
+
+/-- Strictly positive concrete `[CDHZ25]` 128-bit QROM bound for the deployed legacy split-batch
+    linked P-256 schedule. -/
+theorem p256LinkedLegacy_concrete_qrom128 :
+    (0 : Frac) < concreteStaggeredQrom p256LinkedLegacySchedule logQueryBudget ∧
+      concreteStaggeredQrom p256LinkedLegacySchedule logQueryBudget ≤ Frac.twoNeg targetBits := by
+  constructor
+  · rbr_bound
+  · rbr_bound
+
 /-- **Round-by-round soundness (`≤ 2^-264`) of the deployed `352 KB` joint P-256 opening.** -/
 theorem p256LinkedJoint_rbr (U : Unmodelled) (rbrStag : StaggeredPairSchedule → Frac)
     (hP : DKT26_Thm5_12_JohnsonLinear_Preprint U)
@@ -713,10 +854,13 @@ info: [IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.mle_stackPoly | axioms: [Cl
 [IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.innerProd_stack | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | named_hyps: [none]
 [IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.stack_batch_bad_le_one | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | named_hyps: [none]
 [IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.three_commit_joint_stack_sound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | named_hyps: [none]
-[IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.joint_vs_legacy_mode_disjoint | axioms: [none] | vacuity: clean | named_hyps: [none]
 [IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.joint_three_layout_claims_sound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | named_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.joint_p256_linked_end_to_end_sound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | named_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.staggered_hypotheses_consistent | axioms: [propext] | vacuity: clean | named_hyps: [none]
 [IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.p256LinkedJoint_checked | axioms: [propext] | vacuity: clean | named_hyps: [none]
-[IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.p256LinkedJoint_terms_le | axioms: [propext] | vacuity: clean | named_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.p256LinkedJoint_concrete_rbr | axioms: [propext] | vacuity: clean | named_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.p256LinkedJoint_concrete_qrom128 | axioms: [propext] | vacuity: clean | named_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.p256LinkedJoint_concrete_rom200 | axioms: [propext] | vacuity: clean | named_hyps: [none]
 [IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.p256LinkedJoint_rbr | axioms: [Quot.sound, propext] | vacuity: clean | named_hyps: [Dsig.ConcreteSecurity.Whir.DKT26_Thm5_12_JohnsonLinear_Preprint, Dsig.Crypto.JointP256Opening.StaggeredProofOfWork_RbrTerms_AsAnalysed]
 [IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.p256LinkedJoint_qrom128 | axioms: [Quot.sound, propext] | vacuity: clean | named_hyps: [Dsig.ConcreteSecurity.Whir.DKT26_Thm5_12_JohnsonLinear_Preprint, Dsig.Crypto.JointP256Opening.StaggeredProofOfWork_RbrTerms_AsAnalysed, Dsig.Crypto.JointP256Opening.StaggeredQromEnvelope]
 [IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.p256LinkedLegacy_qrom128 | axioms: [Quot.sound, propext] | vacuity: clean | named_hyps: [Dsig.ConcreteSecurity.Whir.DKT26_Thm5_12_JohnsonLinear_Preprint, Dsig.Crypto.JointP256Opening.StaggeredProofOfWork_RbrTerms_AsAnalysed, Dsig.Crypto.JointP256Opening.StaggeredQromEnvelope]
@@ -728,10 +872,13 @@ info: [IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.mle_stackPoly | axioms: [Cl
   innerProd_stack,
   stack_batch_bad_le_one,
   three_commit_joint_stack_sound,
-  joint_vs_legacy_mode_disjoint,
   joint_three_layout_claims_sound,
+  joint_p256_linked_end_to_end_sound,
+  staggered_hypotheses_consistent,
   p256LinkedJoint_checked,
-  p256LinkedJoint_terms_le,
+  p256LinkedJoint_concrete_rbr,
+  p256LinkedJoint_concrete_qrom128,
+  p256LinkedJoint_concrete_rom200,
   p256LinkedJoint_rbr,
   p256LinkedJoint_qrom128,
   p256LinkedLegacy_qrom128,

@@ -33,8 +33,10 @@ codes, the WHIR protocol and quantum adversaries are not modelled in this develo
 * `RomEnvelope_AsStated`: the classical random-oracle analogue.
 
 Each formula is transcribed from the module documentation of `schedule.rs`, which cites the
-papers; none is checked against the papers here. `Unmodelled.zero` shows only that the hypotheses
-are jointly consistent.
+papers; none is checked against the papers here. `Unmodelled.concrete` shows that the hypotheses
+are jointly consistent under a strictly positive concrete model (unique-decoding list/MCA floor
+`1` and `2^d / |E|`, positive claim-combination RBR floor `(maxClaims + ood0) / |E|`, and the
+exact `[CDHZ25]` QROM and classical ROM envelopes).
 
 Related, not linked: `Dsig.Piop.Core` defines round-by-round errors of its own public-coin
 protocols as counts (`schwartzZippel_roots_le_deg` and the `RatProb` errors built on it), and
@@ -574,20 +576,184 @@ digests (the shape of the BCS transformation's bound; that file gives no theorem
 def RomEnvelope_AsStated (U : Unmodelled) : Prop :=
   ∀ (s : Schedule) (eps : Frac) (logT : Nat), U.rbr s ≤ eps → U.rom s logT ≤ romEnvelope logT eps
 
-/-- The all-zero interpretation. It has nothing to do with WHIR; it shows that the hypotheses
-above do not contradict each other. No interpretation tied to the protocol is constructed. -/
-def Unmodelled.zero : Unmodelled := ⟨fun _ _ _ => 0, fun _ _ _ => 0, fun _ => 0, fun _ _ => 0, fun _ _ => 0⟩
+/-- Monotonicity of multiplication on `Frac`. -/
+theorem Frac.mul_le_mul_left (c : Frac) {a b : Frac} (h : a ≤ b) : c * a ≤ c * b := by
+  rw [Frac.le_def] at *
+  show c.num * a.num * (c.den * b.den) ≤ c.num * b.num * (c.den * a.den)
+  have hm := Nat.mul_le_mul_left (c.num * c.den) h
+  calc c.num * a.num * (c.den * b.den) = c.num * c.den * (a.num * b.den) := by ac_rfl
+    _ ≤ c.num * c.den * (b.num * a.den) := hm
+    _ = c.num * b.num * (c.den * a.den) := by ac_rfl
+
+/-- `qromEnvelope` is monotone in its RBR error argument `eps`. -/
+theorem qromEnvelope_mono (logT k : Nat) {a b : Frac} (h : a ≤ b) :
+    qromEnvelope logT k a ≤ qromEnvelope logT k b :=
+  Frac.mul_le_mul_left slack
+    (Frac.add_le_add (Frac.mul_le_mul_left _ h) (Frac.le_refl _))
+
+/-- `romEnvelope` is monotone in its RBR error argument `eps`. -/
+theorem romEnvelope_mono (logT : Nat) {a b : Frac} (h : a ≤ b) :
+    romEnvelope logT a ≤ romEnvelope logT b :=
+  Frac.add_le_add (Frac.mul_le_mul_left _ h) (Frac.le_refl _)
+
+/-- Concrete positive RBR soundness floor of a WHIR schedule: `(maxClaims + ood0) / |E|` whenever
+the schedule has at least one round (the mandatory round-0 claim-combination error at list size
+`≥ 1`). -/
+def concreteFloorRbr (s : Schedule) : Frac :=
+  if s.rounds.isEmpty then 0 else overE (maxClaims + s.ood0)
+
+/-- Concrete positive `[CDHZ25]` QROM soundness bound evaluated at `concreteFloorRbr s` (including
+the 400-bit Merkle BHT term `6380 t^3 / 2^400`). -/
+def concreteFloorQrom (s : Schedule) (logT : Nat) : Frac :=
+  qromEnvelope logT (challengeRounds s) (concreteFloorRbr s)
+
+/-- Concrete positive classical ROM soundness bound evaluated at `concreteFloorRbr s` (including
+the 400-bit Merkle collision term `4 t^2 / 2^400`). -/
+def concreteFloorRom (s : Schedule) (logT : Nat) : Frac :=
+  romEnvelope logT (concreteFloorRbr s)
+
+/-- **Strictly positive concrete consistency model (`Unmodelled.concrete`).** Replaces the
+vacuous all-zero witness with real positive lower bounds across all five fields: list size `1`,
+unique-decoding MCA floor `2^d / |E|`, round-0 claim-combination RBR floor `(maxClaims + ood0) / |E|`,
+and the exact `[CDHZ25]` QROM and classical ROM envelopes. -/
+def Unmodelled.concrete : Unmodelled :=
+  ⟨fun _ _ _ => 1, fun d _ _ => udMca d, concreteFloorRbr, concreteFloorQrom, concreteFloorRom⟩
+
+theorem overE_mono {a b : Nat} (h : a ≤ b) : overE a ≤ overE b := by
+  rw [Frac.le_def]
+  exact Nat.mul_le_mul_right fieldE h
+
+theorem one_le_johnsonList (rho : Frac) (j : Nat) (h0 : 0 < rho.num) (hj : 1 ≤ j) :
+    1 ≤ johnsonList rho j := by
+  unfold johnsonList ceilDiv
+  have hden : 0 < j * rho.num := Nat.mul_pos (by omega) h0
+  have hnum : 0 < 512 * rho.den := Nat.mul_pos (by decide) rho.pos
+  have hle : j * rho.num ≤ 512 * rho.den + j * rho.num - 1 := by omega
+  exact (Nat.le_div_iff_mul_le hden).mpr (by simpa using hle)
+
+theorem udMca_le_johnsonMca (d : Nat) (rho sLo sHi : Frac) (j : Nat) (h0 : 0 < rho.num)
+    (hlo : sLo * sLo ≤ rho) (hhi : rho ≤ sHi * sHi) (hsLo : 0 < sLo.num) (hj : 1 ≤ j)
+    (hth : johnsonTheta sHi j < 1) : udMca d ≤ johnsonMca d rho sLo j := by
+  have hsHi_lt : sHi.num < sHi.den := by
+    have hth' : sHi.num * (1024 + j) * 1 < 1 * (sHi.den * 1024) := hth
+    have hle : sHi.num * 1024 ≤ sHi.num * (1024 + j) := Nat.mul_le_mul_left _ (by omega)
+    have hlt : sHi.num * 1024 < sHi.den * 1024 := by omega
+    exact Nat.lt_of_mul_lt_mul_right hlt
+  have hrho_lt : rho.num < rho.den := by
+    have hhi' : rho.num * (sHi.den * sHi.den) ≤ sHi.num * sHi.num * rho.den := hhi
+    have hsq : sHi.num * sHi.num < sHi.den * sHi.den := Nat.mul_lt_mul'' hsHi_lt hsHi_lt
+    have h1 : rho.num * (sHi.den * sHi.den) < sHi.den * sHi.den * rho.den :=
+      Nat.lt_of_le_of_lt hhi' (Nat.mul_lt_mul_of_pos_right hsq rho.pos)
+    rw [Nat.mul_comm (sHi.den * sHi.den) rho.den] at h1
+    exact Nat.lt_of_mul_lt_mul_right h1
+  have hsLo_lt : sLo.num < sLo.den := by
+    have hlo' : sLo.num * sLo.num * rho.den ≤ rho.num * (sLo.den * sLo.den) := hlo
+    have h1 : sLo.num * sLo.num * rho.den < rho.den * (sLo.den * sLo.den) :=
+      Nat.lt_of_le_of_lt hlo' (Nat.mul_lt_mul_of_pos_right hrho_lt (Nat.mul_pos sLo.pos sLo.pos))
+    rw [Nat.mul_comm rho.den (sLo.den * sLo.den)] at h1
+    have hsq : sLo.num * sLo.num < sLo.den * sLo.den := Nat.lt_of_mul_lt_mul_right h1
+    refine Nat.lt_of_not_ge (fun hge => ?_)
+    have := Nat.mul_le_mul hge hge
+    omega
+  have hden_pos : 0 < 2 ^ 7 * 3 * rho.num * sLo.num * fieldE :=
+    Nat.mul_pos (Nat.mul_pos (Nat.mul_pos (by decide : 0 < 2 ^ 7 * 3) h0) hsLo) fieldE_pos
+  unfold udMca overE johnsonMca Frac.ofDiv
+  rw [dite_eq_left hden_pos, Frac.le_def]
+  dsimp only
+  have hm : 3 ≤ johnsonM j := Nat.le_max_right _ _
+  have hpow : 7 ^ 7 ≤ (2 * johnsonM j + 1) ^ 7 := Nat.pow_le_pow_left (by omega) 7
+  have h2d : 1 ≤ 2 ^ d := Nat.one_le_two_pow
+  have hnum_le : 2 ^ 7 * 3 * rho.num * sLo.num ≤ (2 * johnsonM j + 1) ^ 7 * 2 ^ d * rho.den * sLo.den := by
+    have h1 : rho.num * sLo.num ≤ rho.den * sLo.den := Nat.mul_le_mul (Nat.le_of_lt hrho_lt) (Nat.le_of_lt hsLo_lt)
+    have h2 : 2 ^ 7 * 3 ≤ (2 * johnsonM j + 1) ^ 7 * 2 ^ d := by
+      have h7 : 2 ^ 7 * 3 ≤ 7 ^ 7 := by decide
+      calc 2 ^ 7 * 3 ≤ 7 ^ 7 := h7
+        _ ≤ (2 * johnsonM j + 1) ^ 7 := hpow
+        _ = (2 * johnsonM j + 1) ^ 7 * 1 := (Nat.mul_one _).symm
+        _ ≤ (2 * johnsonM j + 1) ^ 7 * 2 ^ d := Nat.mul_le_mul_left _ h2d
+    calc 2 ^ 7 * 3 * rho.num * sLo.num = (2 ^ 7 * 3) * (rho.num * sLo.num) := by ac_rfl
+      _ ≤ ((2 * johnsonM j + 1) ^ 7 * 2 ^ d) * (rho.den * sLo.den) := Nat.mul_le_mul h2 h1
+      _ = (2 * johnsonM j + 1) ^ 7 * 2 ^ d * rho.den * sLo.den := by ac_rfl
+  calc 2 ^ d * (2 ^ 7 * 3 * rho.num * sLo.num * fieldE)
+      = (2 ^ 7 * 3 * rho.num * sLo.num) * (2 ^ d * fieldE) := by ac_rfl
+    _ ≤ ((2 * johnsonM j + 1) ^ 7 * 2 ^ d * rho.den * sLo.den) * (2 ^ d * fieldE) :=
+        Nat.mul_le_mul_right _ hnum_le
+    _ = (2 * johnsonM j + 1) ^ 7 * (2 ^ d) ^ 2 * rho.den * sLo.den * fieldE := by
+        rw [Nat.pow_two]; ac_rfl
+
+theorem udMca_le_jlCodeMca (d k : Nat) (theta : Frac) (hcert : jlCodeCert d k theta = true) :
+    udMca d ≤ jlCodeMca d k theta := by
+  simp only [jlCodeCert, Bool.and_eq_true, decide_eq_true_eq] at hcert
+  obtain ⟨⟨⟨⟨hk2, hkd⟩, _⟩, _⟩, _⟩ := hcert
+  have hden_pos : 0 < 3 * (k - 1) * fieldE :=
+    Nat.mul_pos (Nat.mul_pos (by decide) (by omega)) fieldE_pos
+  unfold udMca overE jlCodeMca Frac.ofDiv
+  rw [dite_eq_left hden_pos, Frac.le_def]
+  dsimp only
+  have hm : 3 ≤ jlM d k theta := Nat.le_max_right _ _
+  have hpow : 7 ^ 3 ≤ (2 * jlM d k theta + 1) ^ 3 := Nat.pow_le_pow_left (by omega) 3
+  have hle : 3 * (k - 1) ≤ (2 * jlM d k theta + 1) ^ 3 * 2 ^ d := by
+    have h3 : 3 ≤ (2 * jlM d k theta + 1) ^ 3 := Nat.le_trans (by decide : 3 ≤ 7 ^ 3) hpow
+    exact Nat.mul_le_mul h3 (by omega)
+  calc 2 ^ d * (3 * (k - 1) * fieldE)
+      = (3 * (k - 1)) * (2 ^ d * fieldE) := by ac_rfl
+    _ ≤ ((2 * jlM d k theta + 1) ^ 3 * 2 ^ d) * (2 ^ d * fieldE) := Nat.mul_le_mul_right _ hle
+    _ = (2 * jlM d k theta + 1) ^ 3 * (2 ^ d) ^ 2 * fieldE := by rw [Nat.pow_two]; ac_rfl
+
+private theorem concreteFloorRbr_le_of_terms (s : Schedule) (rs : List Rad) (eps : Frac)
+    (hne : s.rounds ≠ []) (hlen : rs.length = s.rounds.length)
+    (hrad : ∀ p ∈ s.rounds.zip rs, RadOk Unmodelled.concrete p.1 p.2)
+    (hterms : ∀ t ∈ termsWith s rs, t ≤ eps) :
+    concreteFloorRbr s ≤ eps := by
+  cases hs : s.rounds with
+  | nil => exact absurd hs hne
+  | cons r0 rest =>
+    cases hrs : rs with
+    | nil => rw [hs, hrs] at hlen; simp at hlen
+    | cons x0 xrest =>
+      have hmem_zip : (r0, x0) ∈ s.rounds.zip rs := by rw [hs, hrs]; exact List.mem_cons_self
+      have hlist : 1 ≤ x0.list := (hrad (r0, x0) hmem_zip).1
+      have hcomb_mem : combineTerm x0.list s.ood0 ∈ termsWith s rs := by
+        unfold termsWith
+        rw [hs, hrs]
+        simp
+      have hle_comb : overE (maxClaims + s.ood0) ≤ combineTerm x0.list s.ood0 := by
+        unfold combineTerm
+        apply overE_mono
+        calc maxClaims + s.ood0 = 1 * (maxClaims + s.ood0) := (Nat.one_mul _).symm
+          _ ≤ x0.list * (maxClaims + s.ood0) := Nat.mul_le_mul_right _ hlist
+      unfold concreteFloorRbr
+      rw [hs]
+      simp only [List.isEmpty_cons, Bool.false_eq_true, ite_false]
+      exact Frac.le_trans hle_comb (hterms _ hcomb_mem)
+
+theorem Unmodelled.concrete_rbr_pos (s : Schedule) (hne : s.rounds ≠ []) :
+    (0 : Frac) < Unmodelled.concrete.rbr s := by
+  cases hs : s.rounds with
+  | nil => exact absurd hs hne
+  | cons _ _ =>
+    show (0 : Frac) < concreteFloorRbr s
+    unfold concreteFloorRbr overE
+    rw [hs]
+    simp only [List.isEmpty_cons, Bool.false_eq_true, ite_false, Frac.lt_def]
+    show 0 * fieldE < (maxClaims + s.ood0) * 1
+    unfold maxClaims; omega
 
 theorem hypotheses_consistent :
-    BCIKS20_Thm1_4_UniqueDecoding .zero ∧ BCIKS20_Thm1_5_Johnson .zero
-      ∧ DKT26_Thm5_12_JohnsonLinear_Preprint .zero ∧ ACFY24_Thm5_2_RbrTerms .zero
-      ∧ ProofOfWork_RbrTerms_AsAnalysed .zero
-      ∧ CDHZ25_QromEnvelope .zero ∧ RomEnvelope_AsStated .zero :=
-  ⟨⟨fun _ _ _ _ => Nat.zero_le _, fun _ _ _ _ _ _ => Frac.zero_le _⟩,
-   ⟨fun _ _ _ _ _ _ _ _ _ _ _ _ => Nat.zero_le _, fun _ _ _ _ _ _ _ _ _ _ _ _ _ _ => Frac.zero_le _⟩,
-   ⟨fun _ _ _ _ _ _ _ => Nat.zero_le _, fun _ _ _ _ => Frac.zero_le _⟩,
-   fun _ _ _ _ _ _ _ _ => Frac.zero_le _, fun _ _ _ _ _ _ _ _ => Frac.zero_le _,
-   fun _ _ _ _ _ _ => Frac.zero_le _, fun _ _ _ _ => Frac.zero_le _⟩
+    BCIKS20_Thm1_4_UniqueDecoding .concrete ∧ BCIKS20_Thm1_5_Johnson .concrete
+      ∧ DKT26_Thm5_12_JohnsonLinear_Preprint .concrete ∧ ACFY24_Thm5_2_RbrTerms .concrete
+      ∧ ProofOfWork_RbrTerms_AsAnalysed .concrete
+      ∧ CDHZ25_QromEnvelope .concrete ∧ RomEnvelope_AsStated .concrete :=
+  ⟨⟨fun _ _ _ _ => Nat.le_refl 1, fun d _ _ _ _ _ => Frac.le_refl (udMca d)⟩,
+   ⟨fun _ rho _ _ j h0 _ _ _ hj _ _ => one_le_johnsonList rho j h0 hj,
+    fun d _ rho sLo sHi j _ h0 hlo hhi hsLo hj _ hth =>
+      udMca_le_johnsonMca d rho sLo sHi j h0 hlo hhi hsLo hj hth⟩,
+   ⟨fun _ rho _ j h0 _ hj => one_le_johnsonList rho j h0 hj,
+    fun d k theta hcert => udMca_le_jlCodeMca d k theta hcert⟩,
+   fun s rs eps _ hne hlen hrad hterms => concreteFloorRbr_le_of_terms s rs eps hne hlen hrad hterms,
+   fun s rs eps _ hne hlen hrad hterms => concreteFloorRbr_le_of_terms s rs eps hne hlen hrad hterms,
+   fun s _ logT _ hrbr _ => qromEnvelope_mono logT (challengeRounds s) hrbr,
+   fun _ _ logT hrbr => romEnvelope_mono logT hrbr⟩
 
 /-! ## From the check to the bounds -/
 
@@ -939,12 +1105,45 @@ theorem pair_qrom_le (U : Unmodelled) (rbrPair : PairSchedule → Frac) (qromPai
   simp only [pairCheck, Bool.and_eq_true, decide_eq_true_eq] at h
   exact Frac.le_trans (hQ p _ logQueryBudget (by decide) hb h.1.1.2) h.2
 
-/-- The pair hypotheses are satisfiable (the all-zero interpretation, as `hypotheses_consistent`). -/
+/-- Concrete positive RBR soundness floor of a pair opening: `(maxClaims + ood0) / |E|` whenever
+`G` has at least one round. -/
+def concretePairFloorRbr (p : PairSchedule) : Frac :=
+  if p.g.isEmpty then 0 else overE (maxClaims + p.ood0)
+
+/-- Concrete positive `[CDHZ25]` QROM soundness bound of a pair opening at `concretePairFloorRbr p`. -/
+def concretePairFloorQrom (p : PairSchedule) (logT : Nat) : Frac :=
+  qromEnvelope logT (pairChallengeRounds p) (concretePairFloorRbr p)
+
+private theorem concretePairFloorRbr_le_of_terms (p : PairSchedule) (x : Rad) (gs : List Rad)
+    (eps : Frac) (hne : p.g ≠ []) (hr0 : RadOk Unmodelled.concrete p.r0 x)
+    (hterms : ∀ t ∈ pairTermsWith p x gs, t ≤ eps) :
+    concretePairFloorRbr p ≤ eps := by
+  cases hg : p.g with
+  | nil => exact absurd hg hne
+  | cons _ _ =>
+    have hlist : 1 ≤ x.list := hr0.1
+    have hcomb_mem : combineTerm x.list p.ood0 ∈ pairTermsWith p x gs := by
+      unfold pairTermsWith
+      simp
+    have hle_comb : overE (maxClaims + p.ood0) ≤ combineTerm x.list p.ood0 := by
+      unfold combineTerm
+      apply overE_mono
+      calc maxClaims + p.ood0 = 1 * (maxClaims + p.ood0) := (Nat.one_mul _).symm
+        _ ≤ x.list * (maxClaims + p.ood0) := Nat.mul_le_mul_right _ hlist
+    unfold concretePairFloorRbr
+    rw [hg]
+    simp only [List.isEmpty_cons, Bool.false_eq_true, ite_false]
+    exact Frac.le_trans hle_comb (hterms _ hcomb_mem)
+
+/-- The pair hypotheses are jointly satisfiable by the strictly positive concrete model
+(`Unmodelled.concrete`, `concretePairFloorRbr`, `concretePairFloorQrom`). -/
 theorem pair_hypotheses_consistent :
-    PairRbrTerms_AsAnalysed .zero (fun _ => 0) ∧ PairProofOfWork_RbrTerms_AsAnalysed .zero (fun _ => 0)
-      ∧ PairQromEnvelope (fun _ => 0) (fun _ _ => 0) :=
-  ⟨fun _ _ _ _ _ _ _ _ _ _ => Frac.zero_le _, fun _ _ _ _ _ _ _ _ _ _ => Frac.zero_le _,
-   fun _ _ _ _ _ _ => Frac.zero_le _⟩
+    PairRbrTerms_AsAnalysed .concrete concretePairFloorRbr
+      ∧ PairProofOfWork_RbrTerms_AsAnalysed .concrete concretePairFloorRbr
+      ∧ PairQromEnvelope concretePairFloorRbr concretePairFloorQrom :=
+  ⟨fun p x gs eps _ hne _ hr0 _ hterms => concretePairFloorRbr_le_of_terms p x gs eps hne hr0 hterms,
+   fun p x gs eps _ hne _ hr0 _ hterms => concretePairFloorRbr_le_of_terms p x gs eps hne hr0 hterms,
+   fun p _ logT _ hrbr _ => qromEnvelope_mono logT (pairChallengeRounds p) hrbr⟩
 
 /-- Pair rounds from the plan: round 0 `(k0, t0, eta0)` on `2^d0` points with the zero-knowledge
 blinding of a single schedule, then `G`'s rounds from dimension `2 ceil (D_0 / 2^k0)` on
