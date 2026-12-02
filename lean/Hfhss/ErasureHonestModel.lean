@@ -1459,10 +1459,17 @@ structure SignedChainedErasureReceipt (Commit Tag PubKey Sig : Type) where
   custodianPks : Fin 3 → PubKey
   signatures : Fin 3 → Sig
 
-/-- Verifier for `SignedChainedErasureReceipt` matching `ErasureReceipt::verify`
-    (`verifiable_unlearn.rs:828-868`). -/
+/-- Verifier for `SignedChainedErasureReceipt` matching EVERY guard of `ErasureReceipt::verify`
+    (`verifiable_unlearn.rs:828-860`):
+    1. Non-zero, pairwise-distinct `expectedCommittee` matching `r.custodianPks`;
+    2. Non-zero, pairwise-distinct `expectedPrevCommits` matching `r.prevCommits`;
+    3. Every custodian's state commitment transitions (`r.commits i ≠ r.prevCommits i`);
+    4. All 3 strict Ed25519 signatures verify on `(realm, target, prevCommits, commits, digestFn core)`;
+    5. Full algebraic core (`unsignedErasureVerify`: non-zero distinct `commits`, `sum(y) ≠ 0`,
+       `transcriptTags`, `sum(pi_val) = sum(pi_mac) = sum(sigma) = 0`). -/
 def signedChainedErasureVerify {Commit Tag PubKey Sig Digest : Type}
     (zeroCommit : Commit)
+    (zeroPubKey : PubKey)
     (tagFn : Fin 3 → Nat → Nat → (Fin 3 → Commit) → (Fin 3 → Fin 4 → Fp61Ext5) → Tag)
     (digestFn : UnsignedErasureReceipt Commit Tag → Digest)
     (sigVerify : PubKey → ErasureAttestMsg Commit Digest → Sig → Bool)
@@ -1473,10 +1480,15 @@ def signedChainedErasureVerify {Commit Tag PubKey Sig Digest : Type}
     ⟨r.realm, r.target, r.commits, r.pi, r.transcriptTags⟩
   let msg : ErasureAttestMsg Commit Digest :=
     ⟨r.realm, r.target, r.prevCommits, r.commits, digestFn core⟩
-  (∀ i : Fin 3, r.custodianPks i = expectedCommittee i) ∧
+  (∀ i : Fin 3, expectedCommittee i ≠ zeroPubKey) ∧
   (expectedCommittee 0 ≠ expectedCommittee 1 ∧
    expectedCommittee 1 ≠ expectedCommittee 2 ∧
    expectedCommittee 0 ≠ expectedCommittee 2) ∧
+  (∀ i : Fin 3, r.custodianPks i = expectedCommittee i) ∧
+  (∀ i : Fin 3, expectedPrevCommits i ≠ zeroCommit) ∧
+  (expectedPrevCommits 0 ≠ expectedPrevCommits 1 ∧
+   expectedPrevCommits 1 ≠ expectedPrevCommits 2 ∧
+   expectedPrevCommits 0 ≠ expectedPrevCommits 2) ∧
   (∀ i : Fin 3, r.prevCommits i = expectedPrevCommits i) ∧
   (∀ i : Fin 3, r.commits i ≠ r.prevCommits i) ∧
   (∀ i : Fin 3, sigVerify (expectedCommittee i) msg (r.signatures i) = true) ∧
@@ -1602,6 +1614,7 @@ theorem signed_chained_erasure_blocks_lazy_and_stale :
     (fp61Ext5Field.card = p61 ^ 5 ∧ 2 ^ 304 < p61 ^ 5) ∧
     (∀ {Commit Tag PubKey Sig Digest : Type}
        (zeroCommit : Commit)
+       (zeroPubKey : PubKey)
        (tagFn : Fin 3 → Nat → Nat → (Fin 3 → Commit) → (Fin 3 → Fin 4 → Fp61Ext5) → Tag)
        (digestFn : UnsignedErasureReceipt Commit Tag → Digest)
        (sigVerify : PubKey → ErasureAttestMsg Commit Digest → Sig → Bool)
@@ -1612,8 +1625,17 @@ theorem signed_chained_erasure_blocks_lazy_and_stale :
       (∀ (m : ErasureAttestMsg Commit Digest) (sig : Sig),
         sigVerify (expectedCommittee h) m sig = true →
         m.prevCommits = expectedPrevCommits ∧ m.commits h = honestNewCommit) →
-      signedChainedErasureVerify zeroCommit tagFn digestFn sigVerify
+      signedChainedErasureVerify zeroCommit zeroPubKey tagFn digestFn sigVerify
         expectedCommittee expectedPrevCommits r →
+      (∀ i : Fin 3, expectedCommittee i ≠ zeroPubKey) ∧
+      (expectedCommittee 0 ≠ expectedCommittee 1 ∧
+       expectedCommittee 1 ≠ expectedCommittee 2 ∧
+       expectedCommittee 0 ≠ expectedCommittee 2) ∧
+      (∀ i : Fin 3, expectedPrevCommits i ≠ zeroCommit) ∧
+      (expectedPrevCommits 0 ≠ expectedPrevCommits 1 ∧
+       expectedPrevCommits 1 ≠ expectedPrevCommits 2 ∧
+       expectedPrevCommits 0 ≠ expectedPrevCommits 2) ∧
+      r.custodianPks = expectedCommittee ∧
       r.prevCommits = expectedPrevCommits ∧
       r.commits h = honestNewCommit ∧
       r.commits h ≠ expectedPrevCommits h ∧
@@ -1646,15 +1668,17 @@ theorem signed_chained_erasure_blocks_lazy_and_stale :
   have hgt304 : 2 ^ 304 < p61 ^ 5 := p61_pow5_gt_2_pow_304.1
   have hposN : 0 < p61 ^ 5 := Nat.pow_pos p61_pos
   refine ⟨⟨hcard, hgt304⟩, ?_, ?_, ?_, ?_, ?_⟩
-  · intro Commit Tag PubKey Sig Digest zeroCommit tagFn digestFn sigVerify
+  · intro Commit Tag PubKey Sig Digest zeroCommit zeroPubKey tagFn digestFn sigVerify
           expectedCommittee expectedPrevCommits h honestNewCommit r heuf hver
-    obtain ⟨_, _, hprev_all, hneq_all, hsigs, hcore⟩ := hver
+    obtain ⟨hpk_nz, hpk_dist, hpks_all, hprev_nz, hprev_dist, hprev_all, hneq_all, hsigs, hcore⟩ := hver
     have hpol := heuf _ (r.signatures h) (hsigs h)
+    have hpks_eq : r.custodianPks = expectedCommittee := funext hpks_all
     have hprev_eq : r.prevCommits = expectedPrevCommits := funext hprev_all
     have hcom_h : r.commits h = honestNewCommit := hpol.2
     have hne_h : r.commits h ≠ expectedPrevCommits h := by
       rw [← hprev_all h]; exact hneq_all h
-    exact ⟨hprev_eq, hcom_h, hne_h, hcore.2.2.2.2.1, hcore.2.2.2.2.2.1, hcore.2.2.2.2.2.2⟩
+    exact ⟨hpk_nz, hpk_dist, hprev_nz, hprev_dist, hpks_eq, hprev_eq, hcom_h, hne_h,
+           hcore.2.2.2.2.1, hcore.2.2.2.2.2.1, hcore.2.2.2.2.2.2⟩
   · intro sOld tgt rho
     exact ⟨by grind, by grind⟩
   · intro delta rest hdelta

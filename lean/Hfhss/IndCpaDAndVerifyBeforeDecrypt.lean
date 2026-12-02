@@ -654,6 +654,23 @@ theorem verify_before_decrypt_blocks_malformed_ct_oracle {Out : Type} :
     exact ⟨dual_prime_two_probe_settlement_sound H Q zmax l1 Bc W Ys Zs hB hY hZ hW hT hne,
            settle_q5_lift_sound H Q zmax l1 Bc W Ys Zs hB hY hZ hW hT hne⟩
 
+/-- **TOCTOU Falsifier on Mutable `Settled` Evidence (`post_settle_mutation_bypasses_verify_before_decrypt`)**:
+    `verify_before_decrypt_blocks_malformed_ct_oracle` requires the decryption phase `dec` to consume
+    the EXACT immutable `Y_c` verified by `settled`. If `Settled` exposes `y_c` as a mutable field and
+    a caller mutates `y_c ↦ y_c + (half - 1)` after `settled = true`, `verifyThenDecrypt` returns
+    `some m` at `e = 0` and `some (m + 1)` at `e = 1` — restoring the 1-bit noise oracle! -/
+theorem post_settle_mutation_bypasses_verify_before_decrypt (half m : Int) (hh : 2 ≤ half) :
+    verifyThenDecrypt true (fun () =>
+      roundNearest (2 * half) ((2 * half) * m + 0 + (half - 1))) = some m ∧
+    verifyThenDecrypt true (fun () =>
+      roundNearest (2 * half) ((2 * half) * m + 1 + (half - 1))) = some (m + 1) := by
+  have h0 := (unverified_malformed_ct_leaks_noise_threshold half m 0 (half - 1)
+    hh (by omega) (by omega) (by omega) (by omega)).2.2.1
+  have h1 := (unverified_malformed_ct_leaks_noise_threshold half m 1 (half - 1)
+    hh (by omega) (by omega) (by omega) (by omega)).2.2.2
+  unfold verifyThenDecrypt
+  simp only [↓reduceIte, h0, h1, and_self]
+
 end RoundingAndVerifyBeforeDecrypt
 
 /-! ## 4. `C127` Leveled Matrix-FHE Boundary (`c127_approx_requires_rounding_or_flooding`) -/
@@ -795,6 +812,13 @@ info: 'Hfhss.IndCpaDAndVerifyBeforeDecrypt.verify_before_decrypt_blocks_malforme
 -/
 #guard_msgs in
 #print axioms verify_before_decrypt_blocks_malformed_ct_oracle
+
+/--
+info: 'Hfhss.IndCpaDAndVerifyBeforeDecrypt.post_settle_mutation_bypasses_verify_before_decrypt' depends on axioms: [propext,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms post_settle_mutation_bypasses_verify_before_decrypt
 
 /--
 info: 'Hfhss.IndCpaDAndVerifyBeforeDecrypt.c127_approx_requires_rounding_or_flooding' depends on axioms: [propext,
