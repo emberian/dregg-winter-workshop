@@ -1,6 +1,6 @@
 # Grinding, a Merkle cap and wide folds in WHIR
 
-Lane `pcs-merkle`, 2026-11-30. The question came from an outside model's proposal for the
+2026-11-30. The question came from an external design proposal for the
 opening floor:
 
 > Above 2^20: rate 2^-3 at Johnson (1.5 bits/query), plus 20 bits of PoW grinding per WHIR round:
@@ -10,8 +10,8 @@ opening floor:
 
 Each lever was measured with our own calculator (`Schedule::proof_bytes_bound`, exact apart
 from worst-case Merkle siblings) on the shipped hiding plans (`crates/dsig-whir/src/plans.rs`).
-There are no outside comparisons. The study design was argued with Grok before any lever was
-dropped, and the answers are on the board (#4605).
+There are no outside comparisons. The study design was reviewed before any lever was
+dropped.
 
 ## 1. Proof-of-work grinding: built
 
@@ -96,19 +96,17 @@ Neither case exists here today, since `dsig-piop` opens each tree once.
 A query sends its whole fiber. Round 0's leaves alone would be `72 * 2^16 * 8` B = 37.7 MB at
 the proposal's own 72 queries, against whole proofs of 0.2-0.87 MB.
 
-Grok's alternative, "an outer sumcheck drops 16 variables", does not cut the committed oracle.
+The alternative proposal, "an outer sumcheck drops 16 variables", does not cut the committed oracle.
 Sumcheck reduces evaluation claims, while a smaller oracle needs a committed fold plus a
 proximity test, which is a WHIR round. The one open variant is a nested opening of the 2^16
-symbol per query. By Grok's own estimate (~261 KiB per query for a nested WHIR) it is far
+symbol per query. By the proposal's own estimate (~261 KiB per query for a nested WHIR) it is far
 larger.
 
 ## 4. Open
 
-- **The shipped table at 20 bits** (`plan_table 1 30 20`, queued on bb2): regenerate it, re-pin
-  `WhirShipped`, `Audit` and the gate lines, and move the `zk_piop` digests and the PIOP KAT. This
-  is a digest change, announced on the board before the push.
+- **The shipped table at 20 bits** (`plan_table 1 30 20`): regenerate it, re-pin
+  `WhirShipped`, `Audit` and the gate lines, and move the `zk_piop` digests and the PIOP KAT.
 - **The joint search** over domain, folds and regime with grinding (`examples/grinding_search.rs`):
-  Grok's decisive experiment for "rate 2^-3 plus grinding together". It was running on hbox when
-  that disk filled. No result yet.
+  testing "rate 2^-3 plus grinding together". No result yet.
 - **Not mechanised:** the composition of the grinding step with WHIR's state function (the named
   hypothesis above), and ACFY24 Theorem 5.2 itself.

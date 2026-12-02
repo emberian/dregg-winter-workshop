@@ -25,6 +25,7 @@ import Dsig.Ir.EvalCheck
 import Dsig.Ir.SecondPhase
 import Dsig.Emit.MlDsa65ResidueDescriptor
 import Dsig.Emit.P256.Link
+import Dsig.Emit.IrCache
 
 open Dsig.Ir
 open Dsig.Emit
@@ -200,7 +201,12 @@ private def allArtifacts (root : System.FilePath) :
       [("mldsa65_residue", Dsig.Emit.MlDsa.mlDsa65ResidueDescriptor)] do
     let (bytes, pin) ← descriptorArtifact name desc
     files := files ++ [(realcrypto / "descriptors" / s!"{name}.dsig.cbor", bytes)]
-    report := report ++ [s!"{name}\tcbor_bytes={bytes.size}\tcbor_pin={pin}"]
+    if name == "p256_ecdsa_a_shared" || name == "p256_ecdsa_a_linked" then
+      let (irBytes, irPin) ← Dsig.Emit.descriptorIrCacheFromCborBytes desc bytes
+      files := files ++ [(realcrypto / "descriptors" / s!"{name}.ir", irBytes)]
+      report := report ++ [s!"{name}\tcbor_bytes={bytes.size}\tcbor_pin={pin}\tir_bytes={irBytes.size}\tir_pin={irPin}"]
+    else
+      report := report ++ [s!"{name}\tcbor_bytes={bytes.size}\tcbor_pin={pin}"]
   let (hgFiles, hgReport) ← Dsig.Hypergraph.hgArtifacts (root / "crates" / "dsig-hypergraph")
   files := files ++ hgFiles
   report := report ++ hgReport
@@ -340,7 +346,47 @@ private def emitPolicySpec (spec out : System.FilePath) : IO UInt32 := do
       IO.println s!"{out}\tcbor_bytes={bytes.size}\tcbor_pin={pin}\tmanifest_pin={s.manifestPin}"
       return 0
 
+/-- Emit or byte-check only the compiled `.ir` descriptor caches (`p256_ecdsa_a_shared.ir` and
+`p256_ecdsa_a_linked.ir`) with their dedicated `0x25` pins. -/
+private def emitIrCaches (args : List String) : IO UInt32 := do
+  let check := args.contains "--check"
+  let root ← resolveRoot (args.filter (· != "--check"))
+  let realcrypto := root / "crates" / "dsig-realcrypto" / "descriptors"
+  let targets := Dsig.Emit.P256.p256EmittedDescriptors.filter fun (name, _) =>
+    name == "p256_ecdsa_a_shared" || name == "p256_ecdsa_a_linked"
+  let mut stale := false
+  for (name, desc) in targets do
+    match validateDescriptor desc, validateEvalChecks desc, validateSecondPhase desc with
+    | .ok (), .ok (), .ok () => pure ()
+    | .error err, _, _ => IO.eprintln s!"dsig-emit ir: schema error in {name}: {err}"; return 1
+    | _, .error err, _ => IO.eprintln s!"dsig-emit ir: eval check error in {name}: {err}"; return 1
+    | _, _, .error err => IO.eprintln s!"dsig-emit ir: second phase error in {name}: {err}"; return 1
+    let cborPath := realcrypto / s!"{name}.dsig.cbor"
+    let irPath := realcrypto / s!"{name}.ir"
+    let (cborBytes, cborPin) := descriptorCborBytesAndPin desc
+    if check then
+      let onDiskCbor ← (some <$> IO.FS.readBinFile cborPath) <|> pure none
+      unless onDiskCbor == some cborBytes do
+        IO.eprintln s!"dsig-emit ir: {cborPath} is not the Lean-emitted artifact"
+        stale := true
+    match Dsig.Emit.descriptorIrCacheFromCborBytes desc cborBytes with
+    | .error err =>
+      IO.eprintln s!"dsig-emit ir: {name}: {err}"
+      return 1
+    | .ok (irBytes, irPin) =>
+      if check then
+        let onDisk ← (some <$> IO.FS.readBinFile irPath) <|> pure none
+        unless onDisk == some irBytes do
+          IO.eprintln s!"dsig-emit ir: {irPath} is not the Lean-emitted artifact"
+          stale := true
+      else
+        IO.FS.writeBinFile irPath irBytes
+      IO.println s!"{name}\tcbor_bytes={cborBytes.size}\tcbor_pin={cborPin}\tir_bytes={irBytes.size}\tir_pin={irPin}"
+  return if stale then 1 else 0
+
 def main (args : List String) : IO UInt32 := do
+  if let "ir" :: rest := args then
+    return ← emitIrCaches rest
   if let "nfa" :: spec :: out :: _ := args then
     return ← emitNfaSpec spec out
   if let "datalog" :: spec :: out :: _ := args then

@@ -4,7 +4,7 @@ use dsig_field::poly::horner;
 use dsig_field::{Ext5, Transcript};
 
 use crate::domain::{fiber_base, fiber_point, fold_fiber, pow_point, recover_folded_leaf};
-use crate::merkle::{Digest, derive_salt0, hash_leaf0, hash_leaf_ext, root_from_opening};
+use crate::merkle::{Digest, hash_leaf0, hash_leaf_ext, root_from_opening};
 use crate::params::WhirParams;
 use crate::proof::{Commitment, Opening, WhirError, WhirProof};
 use crate::schedule::{MAX_CLAIMS, RoundSpec};
@@ -104,14 +104,14 @@ pub(crate) fn sample_queries(t: &mut Transcript, spec: &RoundSpec) -> Vec<usize>
     q
 }
 
-/// Check an opening of round `round` against `root` (with `tree_salt`) and return the folded value
+/// Check an opening of round `round` against `root` and return the folded value
 /// of every queried fiber (plus `beta` times its mask value in the zero-knowledge initial round).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn folded_values(
     params: &WhirParams,
     round: usize,
-    tree_salt: &[u8; 32],
     root: &Digest,
+    nonce: Option<&[u8; 32]>,
     opening: &Opening,
     queries: &[usize],
     r: &[Ext5],
@@ -121,8 +121,8 @@ pub(crate) fn folded_values(
         params.schedule.rounds[round],
         round,
         round == 0 && params.zk(),
-        tree_salt,
         root,
+        nonce,
         opening,
         queries,
         r,
@@ -137,8 +137,8 @@ pub(crate) fn folded_values_at(
     spec: RoundSpec,
     round: usize,
     zk0: bool,
-    tree_salt: &[u8; 32],
     root: &Digest,
+    nonce: Option<&[u8; 32]>,
     opening: &Opening,
     queries: &[usize],
     r: &[Ext5],
@@ -161,13 +161,13 @@ pub(crate) fn folded_values_at(
             let base = &opening.base[k * width..(k + 1) * width];
             fiber = base.iter().map(|v| Ext5::from_base(*v)).collect();
             if zk0 {
-                hash_leaf0(tree_salt, q as u64, Some(&opening.salts[k]), base, Some(opening.ext[k]))
+                hash_leaf0(nonce, Some(&opening.salts[k]), base, Some(opening.ext[k]))
             } else {
-                hash_leaf0(tree_salt, q as u64, None, base, None)
+                hash_leaf0(None, None, base, None)
             }
         } else {
             fiber = opening.ext[k * width..(k + 1) * width].to_vec();
-            hash_leaf_ext(tree_salt, q as u64, &fiber)
+            hash_leaf_ext(&fiber)
         };
         leaves.push((q, digest));
         let (x0, zeta) = fiber_base(spec.log_domain, spec.fold_vars, q);
@@ -178,7 +178,7 @@ pub(crate) fn folded_values_at(
         values.push(v);
     }
     let height = spec.log_domain - spec.fold_vars;
-    if root_from_opening(tree_salt, height, &leaves, &opening.siblings).as_ref() != Some(root) {
+    if root_from_opening(height, &leaves, &opening.siblings).as_ref() != Some(root) {
         return Err(WhirError::Merkle { round });
     }
     Ok(values)
@@ -186,12 +186,11 @@ pub(crate) fn folded_values_at(
 
 /// Verify a compressed final-round (`round > 0`, `Ext5` leaves) opening where each queried leaf
 /// omits the canonical pivot entry and the verifier recovers it from `expected_ys[k] = final_poly(y_k)`
-/// before checking the salted Merkle root.
+/// before checking the 400-bit Merkle root.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn verify_compressed_final(
     spec: RoundSpec,
     round: usize,
-    tree_salt: &[u8; 32],
     root: &Digest,
     opening: &Opening,
     queries: &[usize],
@@ -210,11 +209,11 @@ pub(crate) fn verify_compressed_final(
         let expected = horner(final_poly, y);
         let (x0, zeta) = fiber_base(spec.log_domain, spec.fold_vars, q);
         let full = recover_folded_leaf(reduced, expected, x0, zeta, r);
-        let digest = hash_leaf_ext(tree_salt, q as u64, &full);
+        let digest = hash_leaf_ext(&full);
         leaves.push((q, digest));
     }
     let height = spec.log_domain - spec.fold_vars;
-    if root_from_opening(tree_salt, height, &leaves, &opening.siblings).as_ref() != Some(root) {
+    if root_from_opening(height, &leaves, &opening.siblings).as_ref() != Some(root) {
         return Err(WhirError::Merkle { round });
     }
     Ok(())
@@ -237,7 +236,7 @@ pub fn verify(
         return Err(WhirError::Shape);
     }
     bind_statement(params, commitment, claims, transcript)?;
-    let salt0 = commitment.tree_nonce.unwrap_or_else(|| derive_salt0(&params.descriptor()));
+    let nonce = commitment.tree_nonce.as_ref();
     verify_rounds_with_round0(
         &params.schedule,
         params.zk(),
@@ -246,7 +245,7 @@ pub fn verify(
         proof,
         transcript,
         |_spec, opening, queries, r, beta, root| {
-            folded_values(params, 0, &salt0, root, opening, queries, r, beta)
+            folded_values(params, 0, root, nonce, opening, queries, r, beta)
         },
     )
 }
@@ -326,7 +325,6 @@ fn verify_rounds_with_round0_inner(
 
     let mut r_all = Vec::with_capacity(m);
     let mut root = root0;
-    let mut tree_salt = [0u8; 32];
     let last = s.rounds.len() - 1;
     let fake_params = WhirParams { schedule: s.clone() };
     for (i, (spec, rp)) in s.rounds.iter().zip(&proof.rounds).enumerate() {
@@ -351,9 +349,8 @@ fn verify_rounds_with_round0_inner(
             beta
         });
         if i < last {
-            let next_salt = t.challenge_bytes32();
             let next_root = rp.next_root.expect("shape checked");
-            t.absorb_digest32(b"whir/root", &next_root);
+            t.absorb_digest(b"whir/root", &next_root);
             let omegas = t.challenge_exts(spec.ood_next);
             t.absorb_ext(b"whir/ood", &rp.next_ood);
             check_grinding(t, spec, proof.pow_nonces.get(i).copied(), i)?;
@@ -361,7 +358,7 @@ fn verify_rounds_with_round0_inner(
             let shift = if i == 0 {
                 round0_fold(spec, &rp.opening, &queries, &r, beta, &root)?
             } else {
-                folded_values(&fake_params, i, &tree_salt, &root, &rp.opening, &queries, &r, beta)?
+                folded_values(&fake_params, i, &root, None, &rp.opening, &queries, &r, beta)?
             };
             let gamma = t.challenge_ext();
             let cs = powers_from_one(gamma, omegas.len() + queries.len());
@@ -372,7 +369,6 @@ fn verify_rounds_with_round0_inner(
                 terms.push(Term { coef: *c, offset, point: pow_point(y, m - offset) });
             }
             root = next_root;
-            tree_salt = next_salt;
         } else {
             t.absorb_ext(b"whir/final", &proof.final_poly);
             check_grinding(t, spec, proof.pow_nonces.get(i).copied(), i)?;
@@ -386,7 +382,7 @@ fn verify_rounds_with_round0_inner(
                     }
                 }
             } else {
-                verify_compressed_final(*spec, i, &tree_salt, &root, &rp.opening, &queries, &r, &proof.final_poly)?;
+                verify_compressed_final(*spec, i, &root, &rp.opening, &queries, &r, &proof.final_poly)?;
             }
         }
     }

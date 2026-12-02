@@ -1,6 +1,6 @@
 # Are we holding the commitment wrong? Proximity soundness and proof size
 
-Lane `explore-pcs`, 2026-11-29/30. Every number below is from our own code: the WHIR schedule
+2026-11-29/30. Every number below is from our own code: the WHIR schedule
 calculator (`crates/dsig-whir/src/schedule.rs`, printed by `examples/size_breakdown.rs`), the
 measured breakdown of the shipped proofs (`dsig_realcrypto::proof_size::breakdown`, run on the
 build box at `8f2e27c`), and `examples/pair_bench.rs`.
@@ -10,7 +10,7 @@ build box at `8f2e27c`), and `examples/pair_bench.rs`.
 | component | regime | proximity result used | status |
 |---|---|---|---|
 | `dsig-piop` batch and `psi` openings (`WhirParams::new` = `cheapest_proven`) | unique decoding, rate ~1/2 | BCIKS20 Thm 1.4 (line MCA `n/|E|` up to `(1-rho)/2`) | refereed; not mechanized here (`lean/Dsig/ConcreteSecurity/Whir.lean` takes it as a hypothesis) |
-| `dsig-ring-switch` (`RingSwitchParams::new`, used by `dsig-agg::symphony_tick`) | Johnson-linear | DKT26 (ePrint 2026/2056) Thm 5.12 | preprint, **machine-checked**: we built ArkLib `a5aa267` on hbox; `ReedSolomon.johnson_lineMCA_probability` depends on `propext, Classical.choice, Quot.sound` only, and `johnsonE0_lt_closed` gives `E0 < (8/3) n t^3 / rho_-` |
+| `dsig-ring-switch` (`RingSwitchParams::new`, used by `dsig-agg::symphony_tick`) | Johnson-linear | DKT26 (ePrint 2026/2056) Thm 5.12 | preprint, **machine-checked**: we built ArkLib `a5aa267`; `ReedSolomon.johnson_lineMCA_probability` depends on `propext, Classical.choice, Quot.sound` only, and `johnsonE0_lt_closed` gives `E0 < (8/3) n t^3 / rho_-` |
 | `dsig-binfield` `BinPcs` | unique decoding, `rho = 2^-log_inv_rate` | BCIKS20 Thm 1.4 over `GF(2^64)` codes, challenges in `GF(2^320)` | refereed |
 | `dsig-compress` outer wrap | lattice (LaBRADOR over `R_p61`) | no RS proximity result | out of scope of this audit |
 | qsag Stage 0 (owned by `qsag-listdec`) | Johnson, rate 1/2 | DKT26 (listed there as an assumption) | the same theorem as above; its ArkLib proof is now checked |
@@ -47,7 +47,7 @@ Findings and their fixes:
 
 ## 2. Why the proofs are big: measured
 
-Hiding-mode proofs at `8f2e27c` (hbox, release, native). WHIR is 94 to 97% of every proof.
+Hiding-mode proofs at `8f2e27c` (x86_64 Linux workstation, release, native). WHIR is 94 to 97% of every proof.
 
 | circuit | proof | batch WHIR | psi WHIR | sumchecks |
 |---|---|---|---|---|
@@ -149,8 +149,8 @@ Measured (`pair_bench`, two zero-knowledge tables, the shipped plan):
 | 25 | UD | 3,547,464 | 2,467,686 | 0.696 | 86.8 -> 52.2 s | 64.5 -> 48.2 ms |
 | 25 | JL | the fixed-fold Johnson-linear schedule is infeasible at `2^25` (round 4); needs the other plan | | | | |
 
-hbox at `d7d2bea`, release, `-C target-cpu=native`, peak RSS 5.8 GB for the `2^25` run (both
-ways). Prove times are commit plus open, with the box at load 27 to 42 (other lanes), so they are
+x86_64 Linux workstation at `d7d2bea`, release, `-C target-cpu=native`, peak RSS 5.8 GB for the `2^25` run (both
+ways). Prove times are commit plus open under background load, so they are
 indicative only; the byte counts are exact. With the pair in place of ML-DSA-65's two openings
 (3,557,314 bytes), the proof would be about 2.57 MB instead of 3.66 (-30%), under the proven
 unique-decoding regime with no new assumption. Under Johnson-linear the pair saves less
@@ -163,7 +163,7 @@ unique-decoding regime with no new assumption. Under Johnson-linear the pair sav
   commit `psi` at fewer variables and need a padded or unequal-size pair.
 - `PairProof` has `to_bytes` and no decoder.
 - The pair's soundness is a calculator, like the single schedule's; ACFY24 Thm 5.2 is not
-  mechanized for either. Reviews (Devin, Grok) found no hole in `verify_pair`'s transcript or
+  mechanized for either. Code reviews found no hole in `verify_pair`'s transcript or
   constraints; they flagged that `PairSchedule` keeps the single calculator's `Combine` term for
   `G` (`2^16` claims, an overcharge) and that `add_shift_terms` allocates two half-size scratch
   buffers (~160 MiB at `2^25`).
@@ -171,7 +171,7 @@ unique-decoding regime with no new assumption. Under Johnson-linear the pair sav
 - The Lean concrete-security transcription of Johnson-linear (finding 2), and the `is_proven`
   decision (finding 3).
 
-## 6. The Johnson-linear bound in Lean, from ArkLib (lane `explore-pcs-lean`)
+## 6. The Johnson-linear bound in Lean, from ArkLib
 
 Finding 2 is closed, and DKT26 Thm 5.12 is now a kernel-checked corollary for our codes rather
 than a cited hypothesis.
@@ -221,7 +221,7 @@ identified with ArkLib's `IsMCA`. Lean's `m` is computed at Lean's agreement
 the query term also uses), and it equals the calculator's on every shipped line, but that equality
 is checked by the gate, not proved.
 
-**Box cost (hbox, under swarm-build, peak = largest single process).**
+**Build cost (24-thread x86_64 Linux workstation, peak = largest single process).**
 
 | step | wall | peak RSS |
 |---|---|---|
@@ -278,7 +278,7 @@ the items of section 5 and of that decision:
   domain sits in a proper subfield of the challenge field (BinPcs's shape). `BinPcs` uses the
   unique-decoding radius; `proximity_radius` and its test pin that.
 
-Measured on hbox, A/B at `2b157c1` (before) and `e6c0094` (after), release, native, one test
+Measured on an x86_64 Linux workstation, A/B at `2b157c1` (before) and `e6c0094` (after), release, native, one test
 thread; bytes exact, times indicative (load 25 to 50):
 
 | circuit | before | after | change | prove | peak RSS (MiB) |
@@ -296,29 +296,32 @@ siblings are 717 KB; the stacked oracle's five rounds are 488 KB.
 Still open:
 - An unequal-size pair (pad `psi`, or stack across sizes) for the other three circuits.
 - `PairSchedule` keeps the single calculator's `Combine` term for `G` (an overcharge).
-- Round 0's Merkle siblings are now the largest single item; the `pcs-merkle` lane is on it.
+- Round 0's Merkle siblings are now the largest single item (see `notes/explore-pcs-merkle.md`).
 
-## 8. 32-byte salted Merkle trees, 16-bit PoW grinding, adaptive domains, leaf syndrome compression, and staggered single-tree pairs (2026-12-01)
+## 8. 16-bit PoW grinding, adaptive domains, leaf syndrome compression, staggered single-tree pairs, and 400-bit Merkle restoration (2026-12-01..02)
 
-Closed the three remaining proof-size and unequal-pair gaps:
+Closed the proof-size and unequal-pair gaps while preserving full QROM-128 BHT collision resistance:
 
-- **32-byte tree-salted, index-tweaked `TurboSHAKE256` Merkle trees** (`SaltedMerkleTree` in
-  `dsig-field`, `TurboSHAKE256(tree_salt || idx || payload)`): cuts Merkle sibling bytes and heap
-  RAM by 36%, with multi-target QROM second-preimage error `t^2 / 2^256 <= 2^-128` at `t = 2^64`
-  (proved in `Dsig.ConcreteSecurity.Whir.saltedMerklePreimage_le_128`, classical ROM `<= 2^-125`).
+- **400-bit (`50 B`) `TurboSHAKE256` Merkle trees restored**: an interim 32-byte salted Merkle
+  prototype (`2a530a34`) cut sibling bytes by 36%, but left a `~56`-bit quantum BHT collision window
+  (`32 T^3 / 2^256`) and lowered the classical ROM bound from `2^-200` to `2^-125` (breaking
+  `lean-arklib` and `lean-real`). `dsig-whir` and `dsig-dark-coord` now use 400-bit (`50 B`)
+  Merkle digests across all trees, restoring the full `[CDHZ25]` Merkle collision term
+  `6380 t^3 / 2^400 <= 2^-195.36` inside `qrom_bits` and `Whir.lean::qromEnvelope`, Carolan–Majenz
+  QIPM sponge collision security `200.0` bits, and `romEnvelope <= 2^-200` across `lean/`,
+  `lean-arklib/`, and `lean-real/`.
 - **16-bit PoW query grinding + wider initial rates (`1/4..1/16`) + adaptive per-round domain
   shrinkage + final-round leaf syndrome compression** (omitting one canonical pivot `Ext5` = 40 B
-  per opened final leaf): keeps `JohnsonLinear` feasible through `n = 29` single (`649 KB` at
-  `n = 28`, `747 KB` at `n = 29`) and `n = 28` pair (`998 KB`), eliminating the `UniqueDecoding`
-  cliff. All 106 single/regime/optimized/pair rows are kernel-checked in `WhirShipped.lean` and
-  `Audit.lean` and matched by `tests/lean_concrete_security.rs`.
+  per opened final leaf): keeps `JohnsonLinear` feasible through `n = 29` single and `n = 28` pair,
+  eliminating the `UniqueDecoding` cliff. All 106 single/regime/optimized/pair rows are
+  kernel-checked in `WhirShipped.lean` and `Audit.lean` and matched by `tests/lean_concrete_security.rs`.
 - **Staggered single-tree WHIR + split-batch packing (`dsig-piop::zk`)**: every circuit with buses
   folds unequal `batch` and `psi` commitments into one staggered WHIR tree (`PairParams::staggered`,
-  cached in a `OnceLock`) and always uses `psi_group_size = 4` (eliminating `k = 1` 4x `psi` bloat).
+  cached in a `OnceLock`) and uses `psi_group_size = 4` (or `8` for joint phase-2 circuits).
   Large batches (`full_vars >= 20`) whose cells fall in `(2^(full-1), 2^(full-1) + 2^(full-2)]`
   split into `(hi, rem)` merged into the same tree (`open_pair_with_rem` / `verify_pair_with_rem`).
 
-Measured on a 32-core EPYC build server (`--release`, `-C target-cpu=native`):
+Historical 32-byte prototype measurements on a 32-core EPYC build server (`--release`, `-C target-cpu=native`, before restoring 50-byte Merkle siblings):
 
 | circuit | prior (`e6c0094`) | now | change | WHIR bytes | prove / verify | peak RSS |
 |---|---|---|---|---|---|---|

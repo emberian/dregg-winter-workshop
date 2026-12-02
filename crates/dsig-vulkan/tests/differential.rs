@@ -244,12 +244,11 @@ fn akita_tier1_matches_commit_fp_and_rejects_bad_witness() {
 fn whir_lde_commit_and_fold_match_cpu_and_reject_non_canonical() {
     let Some(dev) = gpu("whir_lde_fold") else { return };
     let mut rng = SplitMix64::new(41);
-    let tree_salt = [0x77u8; 32];
     // Test both shared-memory tail only (log_domain = 8) and multi-stage radix-8/4/2 global + tail (12, 14).
     for (log_coeffs, log_domain, fold_k) in [(6usize, 8usize, 3usize), (10, 12, 4), (11, 14, 4), (10, 11, 1), (10, 12, 6)] {
         let coeffs: Vec<u64> = (0..1usize << log_coeffs).map(|_| rng.next_u64() % P).collect();
-        let oracle = dev.whir_lde_commit_words(&coeffs, log_domain, fold_k, tree_salt).unwrap();
-        let (cpu_fibers, cpu_tree) = cpu::whir_lde_commit_words(&coeffs, log_domain, fold_k, tree_salt).unwrap();
+        let oracle = dev.whir_lde_commit_words(&coeffs, log_domain, fold_k).unwrap();
+        let (cpu_fibers, cpu_tree) = cpu::whir_lde_commit_words(&coeffs, log_domain, fold_k).unwrap();
         assert_eq!(oracle.root(), cpu_tree.root(), "root mismatch at ({log_coeffs}, {log_domain}, {fold_k})");
         assert_eq!(oracle.download_words(&dev).unwrap(), cpu_fibers, "LDE fibers mismatch at ({log_coeffs}, {log_domain}, {fold_k})");
 
@@ -264,9 +263,9 @@ fn whir_lde_commit_and_fold_match_cpu_and_reject_non_canonical() {
         let opened_digests: Vec<_> = dedup_q
             .iter()
             .enumerate()
-            .map(|(qi, &idx)| (idx, dsig_field::merkle::hash_salted_field_leaf(&tree_salt, idx as u64, &opened_cells[qi * width..(qi + 1) * width])))
+            .map(|(qi, &idx)| (idx, dsig_field::merkle::hash_field_leaf(&opened_cells[qi * width..(qi + 1) * width])))
             .collect();
-        assert_eq!(salted_root_from_opening(&tree_salt, log_domain - fold_k, &opened_digests, &sibs), Some(cpu_tree.root()));
+        assert_eq!(root_from_opening(log_domain - fold_k, &opened_digests, &sibs), Some(cpu_tree.root()));
 
         let r: Vec<Ext5> = (0..fold_k).map(|_| rng.ext5()).collect();
         let gpu_folded = dev.whir_fold_oracle(&oracle, &r).unwrap();
@@ -285,7 +284,7 @@ fn whir_lde_commit_and_fold_match_cpu_and_reject_non_canonical() {
 
     // Algebraic check against direct Horner evaluation on folded polynomial.
     let coeffs_fp: Vec<Fp> = (0..64).map(|_| rng.fp()).collect();
-    let oracle = dev.whir_lde_commit_fp(&coeffs_fp, 8, 3, tree_salt).unwrap();
+    let oracle = dev.whir_lde_commit_fp(&coeffs_fp, 8, 3).unwrap();
     let r: Vec<Ext5> = (0..3).map(|_| rng.ext5()).collect();
     let gpu_folded = dev.whir_fold_oracle(&oracle, &r).unwrap();
     let mut folded_coeffs: Vec<Ext5> = coeffs_fp.iter().map(|&c| Ext5::from_base(c)).collect();
@@ -297,7 +296,7 @@ fn whir_lde_commit_and_fold_match_cpu_and_reject_non_canonical() {
         assert_eq!(val, horner(&folded_coeffs, Ext5::from_base(wy.pow(j as u64))));
     }
 
-    // End-to-end check against shipped `dsig_whir::commit` (32B salted Merkle tree + Mobius + LDE).
+    // End-to-end check against shipped `dsig_whir::commit` (50B 400-bit Merkle tree + Mobius + LDE).
     let whir_params = dsig_whir::WhirParams::new(12, false).unwrap();
     let evals12: Vec<Fp> = (0..1usize << 12).map(|_| rng.fp()).collect();
     let (gpu_comm, _gpu_oracle) = dev.commit_whir_round0(&whir_params, &evals12).unwrap();
@@ -307,6 +306,6 @@ fn whir_lde_commit_and_fold_match_cpu_and_reject_non_canonical() {
     // Non-canonical input rejection.
     let mut bad: Vec<u64> = (0..256).map(|_| rng.next_u64() % P).collect();
     bad[73] = P;
-    assert_eq!(dev.whir_lde_commit_words(&bad, 10, 3, tree_salt).err(), Some(Error::NonCanonical { index: 73, count: 1 }));
+    assert_eq!(dev.whir_lde_commit_words(&bad, 10, 3).err(), Some(Error::NonCanonical { index: 73, count: 1 }));
     assert_eq!(dev.whir_fold_fp_words(&bad, 8, 3, &r).err(), Some(Error::NonCanonical { index: 73, count: 1 }));
 }

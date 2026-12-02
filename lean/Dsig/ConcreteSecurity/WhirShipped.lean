@@ -113,7 +113,7 @@ def shippedJLRegime : List (String × Schedule) :=
 
 /-- `Schedule::optimized(n, JohnsonLinear, 128, true)`, which `dsig-dark-coord` opens, `n = 11..30`. -/
 def shippedJLOptimized : List (String × Schedule) :=
-  [("optimized", buildWithDomains .johnsonLinear 11 true 2 [(3,15,163,1,4),(2,14,101,0,1)]),
+  [("optimized", buildWithDomains .johnsonLinear 11 true 2 [(5,16,175,0,5)]),
    ("optimized", buildWithDomains .johnsonLinear 12 true 2 [(3,16,147,1,6),(2,15,95,0,5)]),
    ("optimized", buildWithDomains .johnsonLinear 13 true 2 [(4,17,148,1,8),(2,16,81,0,10)]),
    ("optimized", buildWithDomains .johnsonLinear 14 true 2 [(4,18,141,1,10),(3,17,79,0,15)]),
@@ -121,15 +121,15 @@ def shippedJLOptimized : List (String × Schedule) :=
    ("optimized", buildWithDomains .johnsonLinear 16 true 2 [(5,20,138,1,16),(4,19,68,0,29)]),
    ("optimized", buildWithDomains .johnsonLinear 17 true 2 [(5,21,136,1,20),(3,20,68,1,42),(2,19,54,0,50)]),
    ("optimized", buildWithDomains .johnsonLinear 18 true 2 [(5,22,136,1,26),(3,21,68,1,51),(3,20,55,0,70)]),
-   ("optimized", buildWithDomains .johnsonLinear 19 true 2 [(5,23,136,1,32),(3,22,68,1,73),(4,21,55,0,82)]),
-   ("optimized", buildWithDomains .johnsonLinear 20 true 2 [(5,24,137,1,43),(3,23,69,1,86),(3,22,55,1,128),(2,21,46,0,169)]),
-   ("optimized", buildWithDomains .johnsonLinear 21 true 2 [(5,25,138,1,52),(3,24,70,1,128),(3,22,61,1,85),(3,19,60,0,40)]),
+   ("optimized", buildWithDomains .johnsonLinear 19 true 2 [(5,23,136,1,32),(4,22,68,1,73),(3,21,50,0,125)]),
+   ("optimized", buildWithDomains .johnsonLinear 20 true 2 [(5,24,137,1,43),(4,23,69,1,86),(4,22,51,0,169)]),
+   ("optimized", buildWithDomains .johnsonLinear 21 true 2 [(6,25,138,1,52),(4,24,62,1,171),(4,20,60,0,50)]),
    ("optimized", buildWithDomains .johnsonLinear 22 true 2 [(5,25,184,1,43),(3,24,79,1,86),(3,23,62,1,128),(4,22,51,0,167)]),
-   ("optimized", buildWithDomains .johnsonLinear 23 true 2 [(5,26,186,1,52),(3,25,80,1,128),(3,24,62,1,171),(3,21,61,1,73),(2,18,60,0,28)]),
-   ("optimized", buildWithDomains .johnsonLinear 24 true 2 [(5,27,189,1,74),(4,26,81,1,171),(3,24,62,1,171),(3,21,61,1,73),(2,18,60,0,28)]),
-   ("optimized", buildWithDomains .johnsonLinear 25 true 2 [(6,28,192,1,86),(3,26,81,1,171),(3,23,78,1,74),(3,20,77,1,32),(3,17,77,0,12)]),
-   ("optimized", buildWithDomains .johnsonLinear 26 true 2 [(4,28,294,1,74),(3,27,114,1,128),(4,26,81,1,171),(3,24,62,1,171),(3,21,61,1,73),(2,18,60,0,28)]),
-   ("optimized", buildWithDomains .johnsonLinear 27 true 2 [(4,29,300,1,86),(4,28,117,1,171),(3,26,81,1,171),(3,23,78,1,74),(3,20,77,1,32),(3,17,77,0,12)]),
+   ("optimized", buildWithDomains .johnsonLinear 23 true 2 [(5,26,186,1,52),(4,25,80,1,128),(4,23,62,1,128),(3,19,60,0,39)]),
+   ("optimized", buildWithDomains .johnsonLinear 24 true 2 [(5,27,189,1,74),(4,26,81,1,171),(4,24,62,1,171),(4,20,60,0,48)]),
+   ("optimized", buildWithDomains .johnsonLinear 25 true 2 [(6,28,192,1,86),(4,26,81,1,171),(4,22,78,1,52),(4,18,77,0,17)]),
+   ("optimized", buildWithDomains .johnsonLinear 26 true 2 [(5,28,294,1,74),(4,27,96,1,171),(4,24,79,1,86),(3,20,77,1,32),(3,17,77,0,12)]),
+   ("optimized", buildWithDomains .johnsonLinear 27 true 2 [(4,29,300,1,86),(4,28,117,1,171),(4,26,81,1,171),(4,22,78,1,51),(4,18,77,0,17)]),
    ("optimized", buildWithDomains .johnsonLinear 28 true 2 [(5,30,319,1,128),(4,28,117,1,171),(3,24,109,1,52),(3,21,108,1,26),(3,18,107,1,12),(3,15,107,0,3)]),
    ("optimized", buildWithDomains .johnsonLinear 29 true 2 [(6,31,341,1,171),(4,28,117,1,171),(3,24,109,1,52),(3,21,108,1,26),(3,18,107,1,12),(3,15,107,0,3)]),
    ("optimized", buildWithDomains .johnsonLinear 30 true 2 [(5,31,801,1,128),(4,29,149,1,171),(4,25,138,1,52),(4,21,135,1,21),(3,17,133,1,8),(3,14,133,0,1)])]
@@ -224,12 +224,12 @@ theorem shippedUD_qrom (U : Unmodelled) (hP : BCIKS20_Thm1_4_UniqueDecoding U) (
   obtain ⟨hr, hc⟩ := of_allChecked shippedUD_checked p hp
   exact qrom_le U hW hG hQ p.2 (hr ▸ radOk_uniqueDecoding hP) hc
 
-/-- `U.rom` at `2^64` classical queries is at most `2^-125` at every unique-decoding schedule
-    (256-bit Merkle birthday term `2^-126`; IOP term `2^-200`), for every `U` meeting the
+/-- `U.rom` at `2^64` classical queries is at most `2^-200` at every unique-decoding schedule
+    (400-bit Merkle digests: `t eps_RBR + 4 t^2 / 2^400 ≤ 2^-200`), for every `U` meeting the
     hypotheses (not yet tied to the compiled argument). -/
 theorem shippedUD_rom (U : Unmodelled) (hP : BCIKS20_Thm1_4_UniqueDecoding U) (hW : ACFY24_Thm5_2_RbrTerms U)
     (hG : ProofOfWork_RbrTerms_AsAnalysed U)
-    (hR : RomEnvelope_AsStated U) : ∀ p ∈ shippedUD, U.rom p.2 logQueryBudget ≤ Frac.twoNeg 125 := by
+    (hR : RomEnvelope_AsStated U) : ∀ p ∈ shippedUD, U.rom p.2 logQueryBudget ≤ Frac.twoNeg 200 := by
   intro p hp
   obtain ⟨hr, hc⟩ := of_allChecked shippedUD_checked p hp
   exact rom_le U hW hG hR p.2 (hr ▸ radOk_uniqueDecoding hP) hc
@@ -254,7 +254,7 @@ theorem shippedJL_qrom (U : Unmodelled) (hP : DKT26_Thm5_12_JohnsonLinear_Prepri
 theorem shippedJL_rom (U : Unmodelled) (hP : DKT26_Thm5_12_JohnsonLinear_Preprint U)
     (hW : ACFY24_Thm5_2_RbrTerms U)
     (hG : ProofOfWork_RbrTerms_AsAnalysed U) (hR : RomEnvelope_AsStated U) :
-    ∀ p ∈ shippedJL, U.rom p.2 logQueryBudget ≤ Frac.twoNeg 125 := by
+    ∀ p ∈ shippedJL, U.rom p.2 logQueryBudget ≤ Frac.twoNeg 200 := by
   intro p hp
   obtain ⟨hr, hc⟩ := of_allChecked shippedJL_checked p hp
   exact rom_le U hW hG hR p.2 (hr ▸ radOk_johnsonLinear hP) hc
@@ -451,7 +451,7 @@ whir regime=JL plan=regime n=20 zk=1 vars=21 blind=8976 mask=66097 ood0=2 final=
 whir regime=JL plan=regime n=21 zk=1 vars=22 blind=9008 mask=131635 ood0=2 final=6/33 k=30 rbr_sixteenths=4229 rounds=4:22:2106160:553:1:13,4:21:131635:135:1:20,4:20:8228:77:1:32,4:19:515:54:0:37
 whir regime=JL plan=regime n=22 zk=1 vars=23 blind=9056 mask=262710 ood0=2 final=6/33 k=34 rbr_sixteenths=4231 rounds=4:23:4203360:556:1:16,4:22:262710:135:1:26,4:21:16420:77:1:43,4:20:1027:54:1:66,1:19:65:42:0:111
 whir regime=JL plan=regime n=23 zk=1 vars=24 blind=9168 mask=524861 ood0=2 final=6/33 k=35 rbr_sixteenths=4229 rounds=4:24:8397776:563:1:21,4:23:524861:136:1:32,4:22:32804:78:1:51,4:21:2051:55:1:82,2:20:129:43:0:153
-whir regime=JL plan=optimized n=11 zk=1 vars=12 blind=1384 mask=429 ood0=2 final=7/108 k=13 rbr_sixteenths=4230 rounds=3:15:3432:163:1:4,2:14:429:101:0:1
+whir regime=JL plan=optimized n=11 zk=1 vars=13 blind=5920 mask=249 ood0=2 final=8/249 k=10 rbr_sixteenths=4231 rounds=5:16:7968:175:0:5
 whir regime=JL plan=optimized n=12 zk=1 vars=13 blind=1256 mask=669 ood0=2 final=8/168 k=13 rbr_sixteenths=4230 rounds=3:16:5352:147:1:6,2:15:669:95:0:5
 whir regime=JL plan=optimized n=13 zk=1 vars=14 blind=2528 mask=670 ood0=2 final=8/168 k=14 rbr_sixteenths=4234 rounds=4:17:10720:148:1:8,2:16:670:81:0:10
 whir regime=JL plan=optimized n=14 zk=1 vars=15 blind=2416 mask=1175 ood0=2 final=8/147 k=15 rbr_sixteenths=4232 rounds=4:18:18800:141:1:10,3:17:1175:79:0:15
@@ -459,15 +459,15 @@ whir regime=JL plan=optimized n=15 zk=1 vars=16 blind=4832 mask=1175 ood0=2 fina
 whir regime=JL plan=optimized n=16 zk=1 vars=17 blind=4736 mask=2196 ood0=2 final=8/138 k=17 rbr_sixteenths=4231 rounds=5:20:70272:138:1:16,4:19:2196:68:0:29
 whir regime=JL plan=optimized n=17 zk=1 vars=18 blind=4672 mask=4242 ood0=2 final=8/133 k=21 rbr_sixteenths=4230 rounds=5:21:135744:136:1:20,3:20:4242:68:1:42,2:19:531:54:0:50
 whir regime=JL plan=optimized n=18 zk=1 vars=19 blind=4672 mask=8338 ood0=2 final=8/131 k=22 rbr_sixteenths=4230 rounds=5:22:266816:136:1:26,3:21:8338:68:1:51,3:20:1043:55:0:70
-whir regime=JL plan=optimized n=19 zk=1 vars=20 blind=4672 mask=16530 ood0=2 final=8/130 k=23 rbr_sixteenths=4230 rounds=5:23:528960:136:1:32,3:22:16530:68:1:73,4:21:2067:55:0:82
-whir regime=JL plan=optimized n=20 zk=1 vars=21 blind=4704 mask=32915 ood0=2 final=8/129 k=27 rbr_sixteenths=4230 rounds=5:24:1053280:137:1:43,3:23:32915:69:1:86,3:22:4115:55:1:128,2:21:515:46:0:169
-whir regime=JL plan=optimized n=21 zk=1 vars=22 blind=4736 mask=65684 ood0=2 final=8/129 k=28 rbr_sixteenths=4229 rounds=5:25:2101888:138:1:52,3:24:65684:70:1:128,3:22:8211:61:1:85,3:19:1027:60:0:40
+whir regime=JL plan=optimized n=19 zk=1 vars=20 blind=4672 mask=16530 ood0=2 final=8/130 k=23 rbr_sixteenths=4230 rounds=5:23:528960:136:1:32,4:22:16530:68:1:73,3:21:1034:50:0:125
+whir regime=JL plan=optimized n=20 zk=1 vars=21 blind=4704 mask=32915 ood0=2 final=8/129 k=24 rbr_sixteenths=4230 rounds=5:24:1053280:137:1:43,4:23:32915:69:1:86,4:22:2058:51:0:169
+whir regime=JL plan=optimized n=21 zk=1 vars=22 blind=9472 mask=32916 ood0=2 final=8/129 k=25 rbr_sixteenths=4229 rounds=6:25:2106624:138:1:52,4:24:32916:62:1:171,4:20:2058:60:0:50
 whir regime=JL plan=optimized n=22 zk=1 vars=23 blind=6208 mask=131266 ood0=2 final=8/129 k=29 rbr_sixteenths=4230 rounds=5:25:4200512:184:1:43,3:24:131266:79:1:86,3:23:16409:62:1:128,4:22:2052:51:0:167
-whir regime=JL plan=optimized n=23 zk=1 vars=24 blind=6272 mask=262340 ood0=2 final=8/129 k=33 rbr_sixteenths=4229 rounds=5:26:8394880:186:1:52,3:25:262340:80:1:128,3:24:32793:62:1:171,3:21:4100:61:1:73,2:18:513:60:0:28
-whir regime=JL plan=optimized n=24 zk=1 vars=25 blind=6368 mask=524487 ood0=2 final=8/129 k=34 rbr_sixteenths=4230 rounds=5:27:16783584:189:1:74,4:26:524487:81:1:171,3:24:32781:62:1:171,3:21:4098:61:1:73,2:18:513:60:0:28
-whir regime=JL plan=optimized n=25 zk=1 vars=26 blind=12928 mask=524490 ood0=2 final=8/129 k=35 rbr_sixteenths=4230 rounds=6:28:33567360:192:1:86,3:26:524490:81:1:171,3:23:65562:78:1:74,3:20:8196:77:1:32,3:17:1025:77:0:12
-whir regime=JL plan=optimized n=26 zk=1 vars=27 blind=4864 mask=4194608 ood0=2 final=8/129 k=39 rbr_sixteenths=4230 rounds=4:28:67113728:294:1:74,3:27:4194608:114:1:128,4:26:524326:81:1:171,3:24:32771:62:1:171,3:21:4097:61:1:73,2:18:513:60:0:28
-whir regime=JL plan=optimized n=27 zk=1 vars=28 blind=4960 mask=8388918 ood0=2 final=8/129 k=40 rbr_sixteenths=4230 rounds=4:29:134222688:300:1:86,4:28:8388918:117:1:171,3:26:524308:81:1:171,3:23:65539:78:1:74,3:20:8193:77:1:32,3:17:1025:77:0:12
+whir regime=JL plan=optimized n=23 zk=1 vars=24 blind=6272 mask=262340 ood0=2 final=8/129 k=30 rbr_sixteenths=4229 rounds=5:26:8394880:186:1:52,4:25:262340:80:1:128,4:23:16397:62:1:128,3:19:1025:60:0:39
+whir regime=JL plan=optimized n=24 zk=1 vars=25 blind=6368 mask=524487 ood0=2 final=8/129 k=31 rbr_sixteenths=4229 rounds=5:27:16783584:189:1:74,4:26:524487:81:1:171,4:24:32781:62:1:171,4:20:2049:60:0:48
+whir regime=JL plan=optimized n=25 zk=1 vars=26 blind=12928 mask=524490 ood0=2 final=8/129 k=32 rbr_sixteenths=4229 rounds=6:28:33567360:192:1:86,4:26:524490:81:1:171,4:22:32781:78:1:52,4:18:2049:77:0:17
+whir regime=JL plan=optimized n=26 zk=1 vars=27 blind=9728 mask=2097456 ood0=2 final=8/129 k=36 rbr_sixteenths=4229 rounds=5:28:67118592:294:1:74,4:27:2097456:96:1:171,4:24:131091:79:1:86,3:20:8194:77:1:32,3:17:1025:77:0:12
+whir regime=JL plan=optimized n=27 zk=1 vars=28 blind=4960 mask=8388918 ood0=2 final=8/129 k=37 rbr_sixteenths=4229 rounds=4:29:134222688:300:1:86,4:28:8388918:117:1:171,4:26:524308:81:1:171,4:22:32770:78:1:51,4:18:2049:77:0:17
 whir regime=JL plan=optimized n=28 zk=1 vars=29 blind=10528 mask=8388937 ood0=2 final=8/129 k=41 rbr_sixteenths=4229 rounds=5:30:268445984:319:1:128,4:28:8388937:117:1:171,3:24:524309:109:1:52,3:21:65539:108:1:26,3:18:8193:107:1:12,3:15:1025:107:0:3
 whir regime=JL plan=optimized n=29 zk=1 vars=30 blind=22464 mask=8388959 ood0=2 final=8/129 k=42 rbr_sixteenths=4229 rounds=6:31:536893376:341:1:171,4:28:8388959:117:1:171,3:24:524310:109:1:52,3:21:65539:108:1:26,3:18:8193:107:1:12,3:15:1025:107:0:3
 whir regime=JL plan=optimized n=30 zk=1 vars=31 blind=25952 mask=33555243 ood0=2 final=8/129 k=43 rbr_sixteenths=4229 rounds=5:31:1073767776:801:1:128,4:29:33555243:149:1:171,4:25:2097203:138:1:52,4:21:131076:135:1:21,3:17:8193:133:1:8,3:14:1025:133:0:1

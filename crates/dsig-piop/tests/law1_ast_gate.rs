@@ -72,7 +72,12 @@
 use std::path::{Path, PathBuf};
 
 /// Where IR types live. Relative to `crates/`.
-const IR_HOME: &[&str] = &["dsig-piop/src/ir.rs", "dsig-piop/src/ir/loader.rs", "dsig-piop/src/ir/loader/tests.rs"];
+const IR_HOME: &[&str] = &[
+    "dsig-piop/src/ir.rs",
+    "dsig-piop/src/ir/cache.rs",
+    "dsig-piop/src/ir/loader.rs",
+    "dsig-piop/src/ir/loader/tests.rs",
+];
 
 /// The dark-coord R1CS tape (`Lin`, `QuadRow`, `MulStep`, `Tape`): the items that define it and
 /// prove over it, and the items of the pinned loader, its only constructor (rows only from the
@@ -277,7 +282,7 @@ const AUTHORING_ALLOWLIST: &[(&str, &[&str], &str)] = &[
     ("dsig-keccak-gkr/src/layers.rs", &["ChiGate"], "fixed FIPS 202 Keccak-f[1600] round layers of the GKR coprocessor"),
     ("dsig-piop/src/logup.rs", &["layer_sum", "verify"], "fixed fractional-sum layer (p0 q1 + p1 q0, q0 q1) of the generic LogUp GKR argument"),
     ("dsig-piop/src/protocol.rs", &["gate_combination"], "descriptor interpreter: batches descriptor gates, authors none"),
-    ("dsig-piop/src/zk.rs", &["prove_zk"], "descriptor interpreter (zero-knowledge path): evaluates the loaded descriptor's bus terms"),
+    ("dsig-piop/src/zk.rs", &["zk_finish"], "descriptor interpreter (zero-knowledge path): evaluates the loaded descriptor's bus terms"),
     ("dsig-ring-switch/src/prover.rs", &["eval_stage2_point", "prove_with_aux_columns"], "fixed relation of the ring-switching protocol"),
     ("dsig-spine/src/circuit.rs", &["row_poly"], "interpreter of the Lean-emitted binary gate table: weights the per-row selector bits of PanZk.Zkvm.BinaryCircuit.GateRow.rhs, authors no gate"),
     ("dsig-spine/src/wiring.rs", &["prove_zk"], "fixed product W(x) m(x) of the generic copy/constant wiring argument (zero-knowledge path); the pairs are public statement data"),
@@ -331,6 +336,15 @@ const AUTHORING_RULES: &[&str] = &[
 const FFI_TRANSMUTE_ALLOWLIST: &[(&str, &str)] = &[(
     "dsig-vulkan/src/ffi.rs",
     "POSIX dlsym returns a data pointer; vkGetInstanceProcAddr must be converted to its registry-declared function-pointer type",
+)];
+
+/// Functions that verify a Lean-emitted descriptor against its Lean manifest by deterministically
+/// recompiling expected canonical dCBOR bytes for byte-equality checking only (never loading IR
+/// without `from_canonical_dcbor` + pin). Waives `descriptor-json-in-rust` solely inside those functions.
+const RECOMPILE_CHECK_ALLOWLIST: &[(&str, &[&str], &str)] = &[(
+    "dsig-certs/src/linear.rs",
+    &["compile_descriptor"],
+    "verifies Lean-emitted linear Horn descriptor bytes equal compileLinearDescriptor(manifest) before loading under pin",
 )];
 
 /// This file: it holds planted violations as test data.
@@ -1654,6 +1668,7 @@ struct Exempt<'a> {
     /// `(file, Type::method)` of [`SCOPED_COLLISIONS`].
     collisions: Vec<(&'a str, &'a str)>,
     ffi_transmute: Vec<&'a str>,
+    recompile_check: Vec<(&'a str, &'a str)>,
     fixtures: Vec<&'a str>,
     values: Vec<(&'a str, &'a str)>,
 }
@@ -1673,6 +1688,7 @@ impl Exempt<'static> {
                 .collect(),
             collisions: SCOPED_COLLISIONS.iter().map(|(p, m, _)| (*p, *m)).collect(),
             ffi_transmute: FFI_TRANSMUTE_ALLOWLIST.iter().map(|(p, _)| *p).collect(),
+            recompile_check: RECOMPILE_CHECK_ALLOWLIST.iter().flat_map(|(p, fns, _)| fns.iter().map(move |f| (*p, *f))).collect(),
             fixtures: ENGINE_TEST_FIXTURES.iter().map(|(p, _)| *p).collect(),
             values: VALUE_TYPES.iter().map(|(p, n, _)| (*p, *n)).collect(),
         }
@@ -1710,9 +1726,13 @@ fn scan_with(files: &[(String, String)], ex: &Exempt) -> Vec<Violation> {
         // Line ranges where authoring rules are waived: allowlisted functions and tape-home
         // items; and, for the gate-polynomial rules only, the test modules of engine fixtures.
         let mut waived: Vec<(usize, usize)> = Vec::new();
+        let mut recompile_waived: Vec<(usize, usize)> = Vec::new();
         for (name, a, b) in fn_ranges(&toks) {
             if ex.authoring.contains(&(path.as_str(), name.as_str())) {
                 waived.push((a, b));
+            }
+            if ex.recompile_check.contains(&(path.as_str(), name.as_str())) {
+                recompile_waived.push((a, b));
             }
         }
         // The constraint-shaped types the file can name, aliases included.
@@ -1751,6 +1771,9 @@ fn scan_with(files: &[(String, String)], ex: &Exempt) -> Vec<Violation> {
         let mut flag = |line: usize, rule: &'static str| {
             let inside = |r: &[(usize, usize)]| r.iter().any(|&(a, b)| a <= line && line <= b);
             if AUTHORING_RULES.contains(&rule) && (home || inside(&waived)) {
+                return;
+            }
+            if rule == "descriptor-json-in-rust" && inside(&recompile_waived) {
                 return;
             }
             if rule.starts_with("gate-polynomial") && inside(&fixture) {
@@ -1854,7 +1877,9 @@ fn scan_with(files: &[(String, String)], ex: &Exempt) -> Vec<Violation> {
                     let decl = ["struct", "enum", "impl", "for", "union", "trait"].contains(&prev) || in_return_type;
                     let ctor = (rest.starts_with('{') || rest.starts_with('(')) && !decl;
                     let path_use = rest.starts_with("::")
-                        && !(word == "PiopDescriptor" && rest.starts_with("::from_canonical_dcbor"));
+                        && !(word == "PiopDescriptor"
+                            && (rest.starts_with("::from_canonical_dcbor")
+                                || rest.starts_with("::from_pinned_cache")));
                     if ctor || path_use {
                         flag(n, "ir-constructed-outside-loader");
                     }
@@ -1894,6 +1919,7 @@ fn scan_with(files: &[(String, String)], ex: &Exempt) -> Vec<Violation> {
                 if words_of(code).iter().any(|(_, x)| *x == "fn")
                     && t.starts_with("pub")
                     && !code.contains("fn from_canonical_dcbor")
+                    && !code.contains("fn from_pinned_cache")
                 {
                     let ret = return_type(&lines, n).unwrap_or_default();
                     let by_value = words_of(&ret).iter().any(|(p, x)| {
@@ -1940,8 +1966,10 @@ fn scan_with(files: &[(String, String)], ex: &Exempt) -> Vec<Violation> {
                         *x,
                         "PIN_DOMAIN"
                             | "DCBOR_PIN_DOMAIN"
+                            | "IR_CACHE_PIN_DOMAIN"
                             | "DOMAIN_DESCRIPTOR_PIN"
                             | "DOMAIN_DESCRIPTOR_DCBOR_PIN"
+                            | "DOMAIN_DESCRIPTOR_IR_CACHE"
                     )
                 })
             {
@@ -1957,10 +1985,10 @@ fn scan_with(files: &[(String, String)], ex: &Exempt) -> Vec<Violation> {
             }
         }
         if !home
-            && file_code.contains("from_canonical_dcbor")
+            && (file_code.contains("from_canonical_dcbor") || file_code.contains("from_pinned_cache"))
             && words_of(&file_code).iter().any(|(_, x)| {
                 let x = x.to_ascii_lowercase().replace('_', "");
-                x == "0x21" || x == "0x21u8" || x == "33u8"
+                x == "0x21" || x == "0x21u8" || x == "33u8" || x == "0x25" || x == "0x25u8" || x == "37u8"
             })
         {
             flag(0, "pin-recomputed");
@@ -2170,6 +2198,21 @@ fn allowlist_entries_exist_are_exact_and_each_is_needed() {
         let v = added(&files, &base, &ex);
         assert!(!v.is_empty(), "{removed} is on the FFI allowlist but needs no exemption");
         assert!(v.iter().all(|x| x.path == removed && x.rule == "transmute"), "{removed} exemption hides others: {v:?}");
+    }
+    let recomp_paths: Vec<&str> = RECOMPILE_CHECK_ALLOWLIST.iter().map(|(p, _, _)| *p).collect();
+    assert_sorted_exact(&recomp_paths, &files, "RECOMPILE_CHECK_ALLOWLIST");
+    for k in 0..real.recompile_check.len() {
+        let mut ex = real.clone();
+        let (path, func) = ex.recompile_check.remove(k);
+        let v = added(&files, &base, &ex);
+        assert!(!v.is_empty(), "{path}::{func} is on RECOMPILE_CHECK_ALLOWLIST but needs no exemption");
+        let (_, text) = files.iter().find(|(f, _)| f == path).unwrap();
+        let ranges: Vec<(usize, usize)> =
+            fn_ranges(&tokens(&lex(text))).into_iter().filter(|(n, _, _)| n == func).map(|(_, a, b)| (a, b)).collect();
+        assert!(
+            v.iter().all(|x| x.path == path && x.rule == "descriptor-json-in-rust" && ranges.iter().any(|&(a, b)| a < x.line && x.line <= b + 1)),
+            "{path}::{func} recompile-check exemption reaches outside the function or hides other rules: {v:?}"
+        );
     }
     // A fixture entry waives only lines inside that file's `#[cfg(test)]` modules.
     for k in 0..real.fixtures.len() {

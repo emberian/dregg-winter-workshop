@@ -854,11 +854,14 @@ impl HeapCertificate {
 
     /// The pinned fixture `horn_linear_heap` (`Dsig.Horn.Heap.heapCircuit`).
     pub fn fixture() -> Self {
+        let pins = include_str!("../tests/kat/horn_linear_heap.pins");
+        const PIN: &str = "30a47ebd015cdbcaba51d0d26b77df361312661d6584bbcc9dd2c9240237861c";
+        assert!(pins.starts_with(PIN));
         Self::new(
             LinearCircuit::load(
                 include_bytes!("../tests/kat/horn_linear_heap.dsig.cbor"),
                 include_str!("../tests/kat/horn_linear_heap.lprog"),
-                include_str!("../tests/kat/horn_linear_heap.pins"),
+                pins,
             )
             .expect("pinned horn_linear_heap"),
         )

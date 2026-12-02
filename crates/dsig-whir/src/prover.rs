@@ -10,7 +10,7 @@ use crate::domain::{
     bit_reverse, compress_folded_leaf, encode, encode_block, encode_blocks, fiber_base, fiber_point,
     into_fibers, mobius, mono_entries, mono_table, pow_point, zeta,
 };
-use crate::merkle::{DIGEST_BYTES, Digest, MerkleTree, derive_salt0, hash_leaf0, hash_leaves};
+use crate::merkle::{DIGEST_BYTES, Digest, MerkleTree, hash_leaf0, hash_leaves};
 use crate::params::WhirParams;
 use crate::proof::{Commitment, Opening, RoundProof, WhirError, WhirProof};
 use crate::sumcheck::{
@@ -69,16 +69,15 @@ pub fn commit(params: &WhirParams, evals: &[Fp], rng: &mut XofRng) -> (Commitmen
         }
         None => Vec::new(),
     };
-    let tree_salt = blinding.as_ref().map_or_else(|| derive_salt0(&params.descriptor()), |b| b.tree_nonce);
     let width = 1 << r0.fold_vars;
     let digests = hash_leaves(fibers, |j| {
         let values = &leaves[j * width..(j + 1) * width];
         match &blinding {
-            Some(b) => hash_leaf0(&tree_salt, j as u64, Some(&b.salts[j]), values, Some(mask_values[j])),
-            None => hash_leaf0(&tree_salt, j as u64, None, values, None),
+            Some(b) => hash_leaf0(Some(&b.tree_nonce), Some(&b.salts[j]), values, Some(mask_values[j])),
+            None => hash_leaf0(None, None, values, None),
         }
     });
-    let tree = MerkleTree::new(tree_salt, digests);
+    let tree = MerkleTree::new(digests);
     let commitment = Commitment { root: tree.root(), tree_nonce: blinding.as_ref().map(|b| b.tree_nonce) };
     let state = ProverState { params: params.clone(), commitment, coeffs, leaves, blinding, mask_values, tree };
     (commitment, state)
@@ -189,10 +188,9 @@ impl Streamed {
     }
 
     /// Hash every fiber, `fiber j = code[bitrev(j) 2^k + bitrev(x)]` for `x < 2^k` (the
-    /// [`crate::domain::to_fibers`] order), a few blocks of the codeword at a time, writing 32-byte
-    /// salted + index-tweaked leaf digests directly into the heap tree buffer with zero per-leaf
-    /// heap allocations.
-    pub(crate) fn new(tree_salt: [u8; 32], coef: Vec<Ext5>, log_domain: usize, fold_vars: usize) -> Self {
+    /// [`crate::domain::to_fibers`] order), a few blocks of the codeword at a time, writing 50-byte
+    /// (`400`-bit) leaf digests directly into the heap tree buffer with zero per-leaf allocations.
+    pub(crate) fn new(coef: Vec<Ext5>, log_domain: usize, fold_vars: usize) -> Self {
         let (block, s) = encode_blocks(coef.len(), log_domain);
         let width = 1usize << fold_vars;
         assert!(block % width == 0, "a block holds whole fibers");
@@ -210,7 +208,7 @@ impl Streamed {
                 let blk = encode_block(&coef, log_domain, b_start, true);
                 let out_leaf_digests = par::map_range(fibers_per_block, 256, |t| {
                     let idx = bit_reverse((b_start * block + t * width) >> fold_vars, bits);
-                    (idx, crate::merkle::hash_leaf_ext_iter(&tree_salt, idx as u64, width, |x| blk[t * width + bitrev_x[x]]))
+                    (idx, crate::merkle::hash_leaf_ext_iter(width, |x| blk[t * width + bitrev_x[x]]))
                 });
                 for (idx, d) in out_leaf_digests {
                     nodes[num_leaves + idx] = d;
@@ -221,7 +219,7 @@ impl Streamed {
                     let blk = encode_block(&coef, log_domain, b, false);
                     for t in 0..fibers_per_block {
                         let idx = bit_reverse((b * block + t * width) >> fold_vars, bits);
-                        let d = crate::merkle::hash_leaf_ext_iter(&tree_salt, idx as u64, width, |x| blk[t * width + bitrev_x[x]]);
+                        let d = crate::merkle::hash_leaf_ext_iter(width, |x| blk[t * width + bitrev_x[x]]);
                         // SAFETY: `(b, t)` maps bijectively to `idx in 0..num_leaves` across
                         // all blocks in the wave, so each worker writes strictly disjoint slots.
                         unsafe { *(leaf_base_ptr as *mut Digest).add(idx) = d };
@@ -229,7 +227,7 @@ impl Streamed {
                 });
             }
         }
-        let tree = MerkleTree::from_heap_nodes(tree_salt, nodes);
+        let tree = MerkleTree::from_heap_nodes(nodes);
         Self { coef, log_domain, fold_vars, tree }
     }
 
@@ -440,10 +438,9 @@ pub fn open(
         }
         if i + 1 < rounds.len() {
             let next = rounds[i + 1];
-            let next_salt = t.challenge_bytes32();
-            let streamed = Streamed::new(next_salt, coef.clone(), next.log_domain, next.fold_vars);
+            let streamed = Streamed::new(coef.clone(), next.log_domain, next.fold_vars);
             let root: Digest = streamed.tree.root();
-            t.absorb_digest32(b"whir/root", &root);
+            t.absorb_digest(b"whir/root", &root);
             rp.next_root = Some(root);
             let omegas = t.challenge_exts(spec.ood_next);
             rp.next_ood = omegas.iter().map(|x| horner(&coef, *x)).collect();
@@ -504,15 +501,14 @@ mod tests {
                     *v = rng.fp();
                 }
             }
-            let tree_salt = st.tree.salt();
             let digests = hash_leaves(r0.fibers(), |j| {
                 let values = &st.leaves[j * width..(j + 1) * width];
                 match &st.blinding {
-                    Some(b) => hash_leaf0(&tree_salt, j as u64, Some(&b.salts[j]), values, Some(st.mask_values[j])),
-                    None => hash_leaf0(&tree_salt, j as u64, None, values, None),
+                    Some(b) => hash_leaf0(Some(&b.tree_nonce), Some(&b.salts[j]), values, Some(st.mask_values[j])),
+                    None => hash_leaf0(None, None, values, None),
                 }
             });
-            st.tree = MerkleTree::new(tree_salt, digests);
+            st.tree = MerkleTree::new(digests);
             st.commitment.root = st.tree.root();
             let z: Vec<Ext5> = (0..10).map(|_| rng.ext5()).collect();
             let v = dsig_field::poly::mle_eval_base(&evals, &z);

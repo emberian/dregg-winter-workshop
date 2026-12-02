@@ -644,7 +644,8 @@ pub fn certify_balance(
     parties: [&DispatchCustodian; 3],
     rng: &mut XofRng,
 ) -> Result<AggregateProof, Error> {
-    let x = balance_witness(locals, parties.map(Some), &mut Replicated::new(rng))?;
+    let mut engine = Replicated::new(rng);
+    let x = balance_witness(locals, parties.map(Some), &mut crate::active::Checked::new(&mut engine))?;
     Ok(AggregateProof(proof::prove(
         &Pinned(&Balance { m, locals }),
         &x,
@@ -665,7 +666,7 @@ pub fn certify_balance_role<L: Channels>(
     let rel = Pinned(&balance);
     role.agree(&proof::to_words(&balance.statement()))?;
     role.check_replicas(&own.replica_digest(), &adjacent.replica_digest())?;
-    let x = balance_witness(locals, views, role)?;
+    let x = balance_witness(locals, views, &mut crate::active::Checked::new(role))?;
     Ok(AggregateProof(proof::prove_role(&rel, &x, role)?))
 }
 fn balance_witness(

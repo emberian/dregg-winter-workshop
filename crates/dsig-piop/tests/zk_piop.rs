@@ -151,8 +151,8 @@ fn distinct_witnesses_for_same_public_statement_produce_indistinguishable_unifor
 /// (`detvpa_json` only: the box descriptor has one table size, so its `psi` layout did not move)
 /// when each `psi` limb column became a block at its own table's size, when every committed
 /// column became its own block of the batch, when the public entry points moved to
-/// `psi_group_size` bus terms per committed inverse, and when `dsig-whir` moved to 32-byte salted
-/// Merkle trees, 16-bit PoW grinding, leaf syndrome compression, and staggered single-tree pairs.
+/// `psi_group_size` bus terms per committed inverse, and when `dsig-whir` moved to 400-bit (`50 B`)
+/// Merkle trees with 16-bit PoW grinding, leaf syndrome compression, and staggered single-tree pairs.
 fn seeded_digests(k: Option<usize>) -> [String; 2] {
     let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
     let digest = |w: &dsig_piop::Witness<'_>, seed: u8| {
@@ -188,8 +188,8 @@ fn seeded_proof_bytes_are_pinned() {
     assert_eq!(
         seeded_digests(None),
         [
-            "cce63ade7b952f6ddb1d235353c0294a063abbc079627d035ee374844c57437b",
-            "4330eee91b6c16d936967457fa6fedfa189936b5b0fbcd680b4838fe3e817115",
+            "59db1c21713cce8a9e1426f200beacd50433ffd7e86deeb5e01796d30aa71903",
+            "26ed985b0da93a6cd8a512774eef2468ebbaa66a15a90cf9f26e6e5c3bb975fe",
         ]
     );
 }
@@ -200,8 +200,8 @@ fn group_of_one_reproduces_the_per_term_proof_bytes() {
     assert_eq!(
         seeded_digests(Some(1)),
         [
-            "ad8112f6e9dd9473a08c1e49b36aa3bb3c31db719f1a610c5f96f159f02a719c",
-            "9f4c5ca110649469e30ede096b519875af387622878a3269b93e0c2f2ddfd0ca",
+            "9299734e128255160dbe184cd441a6b40ecebed98beb945c60563c1bfe33a5d6",
+            "32b50c07c46034033e8f9582525dda3b0b98e840894b3abdca5184ab75f68d8b",
         ]
     );
 }

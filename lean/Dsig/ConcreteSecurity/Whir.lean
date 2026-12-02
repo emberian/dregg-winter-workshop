@@ -371,34 +371,32 @@ def slack : Frac := ⟨slackNum, 10 ^ 6, by decide⟩
 /-- `slack ≥ 2^0.023`, as `slack^1000 ≥ 2^23`. -/
 theorem slack_pow : 2 ^ 23 * (10 ^ 6) ^ 1000 ≤ slackNum ^ 1000 := by decide +kernel
 
-/-- `2^0.023 * 320 (t + k + 1)(t + k) eps` with `t = 2^logT`, `2^0.023` rounded up to `slack`:
-the IOP round-by-round term of `[CDHZ25]` Theorems 6.10 and 8.3. Merkle commitments use 256-bit
-tree-salted, index-tweaked `TurboSHAKE256` digests, whose multi-target QROM second-preimage error
-`t^2 / 2^256` is bounded separately by `saltedMerklePreimageBound`. -/
+/-- `2^0.023 (320 (t + k + 1)(t + k) eps + 6380 t^3 / 2^400)` with `t = 2^logT`, `2^0.023`
+rounded up to `slack`: `[CDHZ25]` Theorems 6.10, 8.3, 11.3 for 400-bit (`50 B`) `TurboSHAKE256`
+Merkle trees, explicitly charging the quantum BHT Merkle collision term `6380 t^3 / 2^400`. -/
 def qromEnvelope (logT k : Nat) (eps : Frac) : Frac :=
-  slack * (((320 * ((2 ^ logT + k + 1) * (2 ^ logT + k)) : Nat) : Frac) * eps)
+  slack * (((320 * ((2 ^ logT + k + 1) * (2 ^ logT + k)) : Nat) : Frac) * eps
+    + ⟨6380 * (2 ^ logT) ^ 3, 2 ^ 400, Nat.pow_pos (by decide)⟩)
 
-/-- Multi-target QROM second-preimage error `t^2 / 2^256` of 256-bit tree-salted, index-tweaked
-Merkle trees (`TurboSHAKE256(tree_salt || node_idx || L || R)`): `2^-128` at `t = 2^64`.
-Unbounded-qRAM BHT collision search (`t^3 / 2^256`) is not bounded by 256-bit digests at
-`t = 2^64` and is reported separately by `qipm_sponge_collision_bits` in `schedule.rs`. -/
-def saltedMerklePreimageBound (logT : Nat) : Frac :=
-  ⟨(2 ^ logT) ^ 2, 2 ^ 256, Nat.pow_pos (by decide)⟩
+/-- Quantum BHT Merkle collision error `6380 t^3 / 2^400` of 400-bit (`50 B`) `TurboSHAKE256`
+Merkle trees (`≤ 2^-195` at `t = 2^64`), included directly inside `qromEnvelope`. -/
+def merkle400CollisionBound (logT : Nat) : Frac :=
+  ⟨6380 * (2 ^ logT) ^ 3, 2 ^ 400, Nat.pow_pos (by decide)⟩
 
-theorem saltedMerklePreimage_le_128 :
-    saltedMerklePreimageBound logQueryBudget ≤ Frac.twoNeg targetBits := by decide
+set_option exponentiation.threshold 512 in
+theorem merkle400Collision_le_195 :
+    merkle400CollisionBound logQueryBudget ≤ Frac.twoNeg 195 := by decide
 
-/-- `t eps + 4 t^2 / 2^256` with `t = 2^logT` for 256-bit Merkle digests (`classical_bits` in
-`schedule.rs`). At `t = 2^64` and `eps ≤ 2^-264`, the IOP term is at most `2^-200` and the
-classical birthday collision term is `2^-126`, giving `≤ 2^-125` overall. -/
+/-- `t eps + 4 t^2 / 2^400` with `t = 2^logT` for 400-bit (`50 B`) Merkle digests (`classical_bits`
+in `schedule.rs`). At `t = 2^64` and `eps ≤ 2^-264`, both terms combine to `≤ 2^-200`. -/
 def romEnvelope (logT : Nat) (eps : Frac) : Frac :=
-  ((2 ^ logT : Nat) : Frac) * eps + ⟨4 * (2 ^ logT) ^ 2, 2 ^ 256, Nat.pow_pos (by decide)⟩
+  ((2 ^ logT : Nat) : Frac) * eps + ⟨4 * (2 ^ logT) ^ 2, 2 ^ 400, Nat.pow_pos (by decide)⟩
 
 /-- The largest round-by-round error for which `qromEnvelope 64 k` is at most `2^-128`:
-`10^6 / (slackNum * 2^128 * 320 * (t + k + 1)(t + k))`, `t = 2^64`. -/
+`(10^6 2^-128 / slackNum - 6380 t^3 / 2^400) / (320 (t + k + 1)(t + k))`, `t = 2^64`. -/
 def budget (k : Nat) : Frac :=
-  ⟨10 ^ 6,
-    slackNum * 2 ^ targetBits * 320 * ((2 ^ logQueryBudget + k + 1) * (2 ^ logQueryBudget + k)),
+  ⟨10 ^ 6 * 2 ^ (400 - targetBits) - 6380 * (2 ^ logQueryBudget) ^ 3 * slackNum,
+    slackNum * 2 ^ 400 * 320 * ((2 ^ logQueryBudget + k + 1) * (2 ^ logQueryBudget + k)),
     Nat.mul_pos (Nat.mul_pos (Nat.mul_pos (by decide) (Nat.pow_pos (by decide))) (by decide))
       (Nat.mul_pos (Nat.succ_pos _) (Nat.lt_of_lt_of_le (Nat.pow_pos (by decide)) (Nat.le_add_right _ _)))⟩
 
@@ -441,7 +439,7 @@ def check (s : Schedule) : Bool :=
   !s.rounds.isEmpty && s.rounds.all (roundCert s.regime) && termsOk s && sideOk s
     && decide (budget (kBound s) ≤ Frac.twoNeg 264)
     && decide (qromEnvelope logQueryBudget (challengeRounds s) (budget (kBound s)) ≤ Frac.twoNeg targetBits)
-    && decide (romEnvelope logQueryBudget (budget (kBound s)) ≤ Frac.twoNeg 125)
+    && decide (romEnvelope logQueryBudget (budget (kBound s)) ≤ Frac.twoNeg 200)
 
 /-! ## The quantities this development does not define, and the hypotheses about them -/
 
@@ -561,20 +559,17 @@ def ProofOfWork_RbrTerms_AsAnalysed (U : Unmodelled) : Prop :=
   ∀ (s : Schedule) (rs : List Rad) (eps : Frac), 0 < s.grind → s.rounds ≠ [] → rs.length = s.rounds.length →
     (∀ p ∈ s.rounds.zip rs, RadOk U p.1 p.2) → (∀ t ∈ termsWith s rs, t ≤ eps) → U.rbr s ≤ eps
 
-/-- **Named hypothesis (not proved here).** QROM IOP round-by-round soundness envelope of the
-compiled argument: `eps_QROM_IOP(t) ≤ 2^0.023 * 320 (t + k + 1)(t + k) eps_RBR` for `k < 2^9`
-challenge rounds, at most `2^15` verifier queries plus challenge rounds, Merkle depth at most 28
-and `t ≥ 2^24`. Source: `[CDHZ25]` Theorems 6.10 and 8.3 with `2^0.023` rounded up to `slack`
-(`slack_pow`). Merkle commitments use 256-bit tree-salted, index-tweaked `TurboSHAKE256` digests,
-whose multi-target QROM second-preimage error `t^2 / 2^256 ≤ 2^-128` at `t = 2^64` is proved
-separately (`saltedMerklePreimage_le_128`); unbounded-qRAM BHT collision search (`t^3 / 2^256`) is
-not bounded at `t = 2^64` by 256-bit digests. -/
+/-- **Named hypothesis (not proved here).** QROM soundness envelope of the compiled argument:
+`eps_QROM(t) ≤ 2^0.023 * (320 (t + k + 1)(t + k) eps_RBR + 6380 t^3 / 2^400)` for 400-bit (`50 B`)
+`TurboSHAKE256` Merkle digests, `k < 2^9` challenge rounds, at most `2^15` verifier queries plus
+challenge rounds, Merkle depth at most 28 and `t ≥ 2^24`. Source: `[CDHZ25]` Theorems 6.10, 8.3,
+and 11.3 with `2^0.023` rounded up to `slack` (`slack_pow`). -/
 def CDHZ25_QromEnvelope (U : Unmodelled) : Prop :=
   ∀ (s : Schedule) (eps : Frac) (logT : Nat), 24 ≤ logT → U.rbr s ≤ eps → sideOk s = true →
     U.qrom s logT ≤ qromEnvelope logT (challengeRounds s) eps
 
 /-- **Named hypothesis (not proved here).** Classical random-oracle soundness
-`t eps_RBR + 4 t^2 / 2^256`, as `classical_bits` in `schedule.rs` states it for 256-bit Merkle
+`t eps_RBR + 4 t^2 / 2^400`, as `classical_bits` in `schedule.rs` states it for 400-bit Merkle
 digests (the shape of the BCS transformation's bound; that file gives no theorem number). -/
 def RomEnvelope_AsStated (U : Unmodelled) : Prop :=
   ∀ (s : Schedule) (eps : Frac) (logT : Nat), U.rbr s ≤ eps → U.rom s logT ≤ romEnvelope logT eps
@@ -708,7 +703,7 @@ structure Checked (s : Schedule) : Prop where
   side : sideOk s = true
   budget264 : budget (kBound s) ≤ Frac.twoNeg 264
   qrom : qromEnvelope logQueryBudget (challengeRounds s) (budget (kBound s)) ≤ Frac.twoNeg targetBits
-  rom : romEnvelope logQueryBudget (budget (kBound s)) ≤ Frac.twoNeg 125
+  rom : romEnvelope logQueryBudget (budget (kBound s)) ≤ Frac.twoNeg 200
 
 theorem checked_of_check {s : Schedule} (h : check s = true) : Checked s := by
   simp only [check, Bool.and_eq_true, decide_eq_true_eq, Bool.not_eq_true', List.isEmpty_eq_false_iff] at h
@@ -749,12 +744,11 @@ theorem qrom_le (U : Unmodelled) (hW : ACFY24_Thm5_2_RbrTerms U) (hG : ProofOfWo
   Frac.le_trans (hQ s _ logQueryBudget (by decide) (rbr_le_budget U hW hG s hP h) (checked_of_check h).side)
     (checked_of_check h).qrom
 
-/-- **Classical level.** A checked schedule has soundness error at most `2^-125` against `2^64`
-classical random-oracle queries (limited by `4 t^2 / 2^256 = 2^-126` on 256-bit Merkle digests;
-the IOP term `t eps_RBR` is at most `2^-200`). -/
+/-- **Classical level.** A checked schedule has soundness error at most `2^-200` against `2^64`
+classical random-oracle queries (`t eps_RBR + 4 t^2 / 2^400` on 400-bit Merkle digests). -/
 theorem rom_le (U : Unmodelled) (hW : ACFY24_Thm5_2_RbrTerms U) (hG : ProofOfWork_RbrTerms_AsAnalysed U)
     (hR : RomEnvelope_AsStated U) (s : Schedule) (hP : ProximityFor U s.regime) (h : check s = true) :
-    U.rom s logQueryBudget ≤ Frac.twoNeg 125 :=
+    U.rom s logQueryBudget ≤ Frac.twoNeg 200 :=
   Frac.le_trans (hR s _ logQueryBudget (rbr_le_budget U hW hG s hP h)) (checked_of_check h).rom
 
 /-! ## Building a schedule from its plan, and its descriptor line -/

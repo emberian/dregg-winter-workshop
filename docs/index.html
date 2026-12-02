@@ -35,9 +35,9 @@
         <div class="stat-sub">1,014 B single-packet signed tx · 77 B state</div>
       </div>
       <div class="stat">
-        <div class="stat-val">7,559</div>
+        <div class="stat-val">8,738</div>
         <div class="stat-lbl">Lean 4 theorems &amp; lemmas</div>
-        <div class="stat-sub">317 modules · 0 sorry · 8 Dark FBA apex thms</div>
+        <div class="stat-sub">323 modules · 0 sorry · 400-bit WHIR QROM</div>
       </div>
       <div class="stat">
         <div class="stat-val">304-bit</div>
@@ -218,10 +218,10 @@
           </tr>
           <tr>
             <td><strong>Lean 4 Proof Library</strong></td>
-            <td><code>lean/</code> + <code>lean-arklib/</code></td>
-            <td><code>317</code> modules · <code>7,559</code> thms/lemmas</td>
+            <td><code>lean/</code> + <code>lean-real/</code> + <code>lean-arklib/</code></td>
+            <td><code>323</code> modules · <code>8,738</code> thms/lemmas</td>
             <td><code>0 sorry</code></td>
-            <td><code>DarkFbaSound.lean</code> 8 apex thms pinned via <code>#print axioms</code></td>
+            <td><code>DarkFbaSound.lean</code>, <code>JointP256Opening.lean</code>, &amp; <code>WhirShipped.lean</code> pinned via <code>#guard_msgs</code></td>
           </tr>
         </tbody>
       </table>
@@ -264,7 +264,7 @@
   <section id="boundaries" class="section">
     <div class="section-head">
       <div>
-        <div class="eyebrow">No Costumes · Explicit Limits</div>
+        <div class="eyebrow">Explicit Threat Model · Verified Limits</div>
         <h2>Honest Threat Model &amp; Open Links</h2>
       </div>
     </div>
@@ -274,16 +274,16 @@
         <h3>What IS Proved &amp; Verified</h3>
         <ul class="plain-list">
           <li><strong>Dark FBA LP optimality &amp; abort:</strong> Weak/strong duality, <code>2N+3</code> integer Farkas refutation, 304-bit <code>Ext5</code> SPDZ MAC bound, and zero-false-accusation 1-of-3 identifiable abort in <code>DarkFbaSound.lean</code> (<code>0 sorry</code>).</li>
-          <li><strong>Descriptor semantics:</strong> SHA-256 compression, AES-128-GCM tag/plaintext, P-256 ECDSA verify, ML-DSA-65 (single-block challenge), and agent receipt checks proved in Lean and byte-pinned into Rust.</li>
+          <li><strong>Descriptor semantics:</strong> SHA-256 compression, AES-128-GCM tag/plaintext, P-256 ECDSA verify (incl. linked opening), ML-DSA-65 (2-block <code>SampleInBall</code> challenge), and agent receipt checks proved in Lean and byte-pinned into Rust.</li>
           <li><strong>Cross-language SAT KATs:</strong> Lean's <code>checkSatBool</code> and Rust's interpreter agree on every pinned descriptor and negative constraint mutation in <code>dsig-satkat</code>.</li>
         </ul>
       </article>
       <article class="card">
         <h3>What Remains Open</h3>
         <ul class="plain-list">
-          <li><strong>Hiding Rust PIOP verifier refinement:</strong> <code>piop_sound</code> covers the non-hiding Lean verifier; mechanized soundness of <code>verify_zk</code> and Rust-to-Lean <code>Sat</code> refinement remain open (<code>notes/theorem-chain.md</code>).</li>
+          <li><strong>Hiding Rust PIOP verifier refinement:</strong> <code>PiopZkSoundMain.lean</code> proves <code>piop_zk_sound</code> / <code>piop_zk_sound_phase2</code> on <code>d.evalChecks = []</code> descriptors (excluding eval-check circuits <code>p256_ecdsa_a_linked</code>, <code>p256_link_r3</code>, <code>mldsa65_residue</code>); Rust-to-Lean <code>Sat</code> refinement remains open (<code>notes/theorem-chain.md</code>).</li>
           <li><strong>End-to-end ZK composition:</strong> Component bijections (sumcheck, BitZ masked round) exist, but no single composed simulator covers Merkle salts + Fiat–Shamir on a shipped prover.</li>
-          <li><strong>Custodian setup &amp; remaining Rust circuits:</strong> <code>dsig-dark-coord</code> assumes caller-authenticated pairwise channels for initial tape seeds (no DKG). Catena lowering (<code>30/2,495</code> corpus) and <code>proof.rs</code> batch synthesis remain Rust-authored (<code>notes/law1-inventory.md</code>).</li>
+          <li><strong>Custodian setup &amp; remaining Rust circuits:</strong> <code>dsig-dark-coord</code> assumes caller-authenticated pairwise channels for initial tape seeds (no DKG). Only Catena lowering (<code>30/2,495</code> corpus) remains in <code>OPEN_MOVES</code> (<code>notes/law1-inventory.md</code>).</li>
         </ul>
       </article>
     </div>

@@ -79,7 +79,7 @@ Largest phase peak of the prove (MiB), peak RSS of the whole test (MiB), proof b
 | `422c7f2` | sumchecks read `psi` from its committed limb columns | 33 / 53 | 245 / 416 | 969 / 1,142 | 7,249 / 8,474 | same | = |
 | `661b844` | later WHIR rounds keep coefficients, codewords streamed by block | 27 / 38 | 206 / 297 | 739 / 759 | 4,498 / 5,464 | same | = |
 | `448a342` | streamed blocks computed in waves when small and many | 27 / 40 | 206 / 297 | 739 / 752 | 4,498 / 5,467 | same | = |
-| `e6c0094` | shipped plan table (Johnson-linear where cheaper, same initial domain) and the ML-DSA-65 batch/psi pair opening; measured A/B against `2b157c1` on hbox, see notes/explore-pcs.md section 7 | | RSS 39 -> 41 | RSS 242 -> 225 | RSS 670 -> 624 | RSS 4,890 -> 5,712 (peak phase 5,055, `zk/whir-open`) | 1,403,066 -> 701,565 / 2,368,566 -> 1,278,607 / 2,521,496 -> 1,413,917 / 4,167,880 -> 2,055,324 | new |
+| `e6c0094` | shipped plan table (Johnson-linear where cheaper, same initial domain) and the ML-DSA-65 batch/psi pair opening; measured A/B against `2b157c1` on an x86_64 Linux workstation, see notes/explore-pcs.md section 7 | | RSS 39 -> 41 | RSS 242 -> 225 | RSS 670 -> 624 | RSS 4,890 -> 5,712 (peak phase 5,055, `zk/whir-open`) | 1,403,066 -> 701,565 / 2,368,566 -> 1,278,607 / 2,521,496 -> 1,413,917 / 4,167,880 -> 2,055,324 | new |
 
 Per-phase effects that the largest-peak column hides (MiB):
 

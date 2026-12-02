@@ -1,7 +1,7 @@
 //! Commitments, proofs and their strict canonical encoding.
 //!
 //! Vectors are `u32` little-endian counts followed by their items, options a `0`/`1` flag,
-//! base elements 8 bytes, extension elements 40 bytes, digests 32 bytes, salts and nonces 32
+//! base elements 8 bytes, extension elements 40 bytes, digests 50 bytes, salts and nonces 32
 //! bytes. Decoding rejects non-canonical field encodings, flags other than `0`/`1`, truncation
 //! and trailing bytes; the verifier then checks every count against the parameters.
 

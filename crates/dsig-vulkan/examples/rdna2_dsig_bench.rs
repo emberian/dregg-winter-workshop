@@ -196,7 +196,7 @@ fn main() {
         rows.push(Row { kernel: "ring71_akita_tier1_commit_fp", size_label: "num_vars", size: nv, gpu_ms, gpu_kernel_ms: gk, cpu_ms, matched });
     }
 
-    // (d) WHIR Reed-Solomon LDE (rate 1/4, fold_k = 4) + VRAM 32B salted Merkle commitment + Octopus opening,
+    // (d) WHIR Reed-Solomon LDE (rate 1/4, fold_k = 4) + VRAM 50B 400-bit Merkle commitment + Octopus opening,
     //     followed by batched WHIR fiber folding (Fp -> Ext5).
     for log_dom in pick(&[16, 18, 20], &[12]) {
         let fold_k = 4usize;
@@ -204,17 +204,16 @@ fn main() {
         let leaves = 1usize << (log_dom - fold_k);
         let mut rng = SplitMix64::new(300 + log_dom as u64);
         let coeffs: Vec<u64> = (0..1usize << log_coeffs).map(|_| rng.next_u64() % P).collect();
-        let tree_salt = [0x99u8; 32];
         let probe = [0usize, 3, leaves / 2 + 1, leaves - 1];
         let (gpu_ms, (oracle, opened_g, sib_g)) = time(reps, || {
-            let o = dev.whir_lde_commit_words(&coeffs, log_dom, fold_k, tree_salt).unwrap();
+            let o = dev.whir_lde_commit_words(&coeffs, log_dom, fold_k).unwrap();
             let (cells, sib) = o.open_fp(&dev, &probe).unwrap();
             (o, cells, sib)
         });
         let gk = kernel_ms(&dev, reps, || {
-            let _ = dev.whir_lde_commit_words(&coeffs, log_dom, fold_k, tree_salt).unwrap();
+            let _ = dev.whir_lde_commit_words(&coeffs, log_dom, fold_k).unwrap();
         });
-        let (cpu_ms, (cpu_fibers, cpu_tree)) = time(cpu_reps, || cpu::whir_lde_commit_words(&coeffs, log_dom, fold_k, tree_salt).unwrap());
+        let (cpu_ms, (cpu_fibers, cpu_tree)) = time(cpu_reps, || cpu::whir_lde_commit_words(&coeffs, log_dom, fold_k).unwrap());
         let mut expect_cells = Vec::new();
         for &idx in &probe {
             expect_cells.extend(cpu_fibers[idx * 16..(idx + 1) * 16].iter().map(|&w| Fp::from_canonical(w).unwrap()));
@@ -223,7 +222,7 @@ fn main() {
         if log_dom <= 16 {
             matched &= oracle.download_words(&dev).unwrap() == cpu_fibers;
         }
-        rows.push(Row { kernel: "whir_lde_salted_merkle_rate4_k4", size_label: "domain", size: 1usize << log_dom, gpu_ms, gpu_kernel_ms: gk, cpu_ms, matched });
+        rows.push(Row { kernel: "whir_lde_merkle400_rate4_k4", size_label: "domain", size: 1usize << log_dom, gpu_ms, gpu_kernel_ms: gk, cpu_ms, matched });
 
         let r: Vec<Ext5> = (0..fold_k).map(|_| rng.ext5()).collect();
         let (fold_gpu_ms, g_fold) = time(reps, || dev.whir_fold_oracle(&oracle, &r).unwrap());

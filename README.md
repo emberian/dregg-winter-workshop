@@ -29,8 +29,8 @@
 - **zkTLS & WebAuthn primitives (`dsig-realcrypto`)**:
   - **SHA-256** (`Emit/Sha256CompressSound.lean`): proved `sha256Compress hin block = hout` (single compression block).
   - **AES-128-GCM** (`Emit/Aes128GcmSound.lean`, `Emit/Aes128GcmPtGctr.lean`): tag and disclosed-plaintext soundness up to `2^20` blocks.
-  - **P-256 ECDSA** (`Emit/P256EcdsaSound.lean`): `ecdsaP256Verify = true`, plus **cached validated IR images** and **joint staggered WHIR opening** (`3752663`) powering `panzk`'s `< 132 ms` cold-setup WebAuthn passkey verifier.
-  - **ML-DSA-65 (FIPS 204)** (`Emit/MlDsa65KSound.lean`): 8 Keccak-f tables pinned in descriptor; keyless forgery rejected (`attack_mldsa65_forgery.rs`). *Completeness gap*: `SampleInBall` reads one SHAKE256 block.
+  - **P-256 ECDSA** (`Emit/P256EcdsaSound.lean`): `ecdsaP256Verify = true`, plus **Lean-emitted `.ir` cached descriptor images** (`Dsig.Emit.IrCache`, domain `0x25`) and **joint staggered WHIR opening** (`3752663`) powering `panzk`'s `< 132 ms` cold-setup WebAuthn passkey verifier.
+  - **ML-DSA-65 (FIPS 204)** (`Emit/MlDsa65Sound.lean`, `Emit/MlDsa65KSound.lean`): 8 Keccak-f tables pinned in descriptor; keyless forgery rejected (`attack_mldsa65_forgery.rs`). *Completeness gap*: `verifyDecoded 2` covers 2-block `SampleInBall` challenges (not arbitrary multi-block rejection sampling).
 - **Post-quantum signature aggregation & compression (`dsig-agg`, `dsig-compress`)**: byte-exact leanSPHINCS / leanXMSS verification, Keccak-GKR aggregation, and Akita/LaBRADOR lattice wrapping over `Z_p[X]/(X^64 + 1)` and `Φ_71` CRT.
 - **Agent guardrails & certificate checkers (`dsig-certs`, `dsig-zkstripe`)**: Lean-emitted AKIA NFA-absence circuit (used by `keygate`'s `< 30 ms` PQ broker guardrail), LRAT, Farkas, tropical, Datalog/Horn, Kripke/μ-calculus, and dCBOR tree automata.
 - **Tensor hypergraphs (`dsig-hypergraph`)**: open-hypergraph programs (Ternary Bonsai 27B Hadamard layers, LoRA steps) with reverse-mode sumcheck and Shout lookups.
@@ -55,9 +55,9 @@ Measured on AMD EPYC (`--release`, commit `b559cd2`) and cross-verified 9/9 byte
 - **Joint P-256 opening** (`faest-128s` seed 0): **`353,608 B`** vs `417,784 B + 95,124 B` split opening (`788,668 B` P-256 half vs `954,283 B` prior).
 
 ### Lean 4 Formal Assurance (`0 sorry`)
-- **`317` Lean modules, `7,559` theorems & lemmas, `0 sorry`**, plus `~170` kernel-checked negative counterexamples rejecting weakened checks.
-- **`Dsig/DarkCoord/DarkFbaSound.lean`**: `0 sorry`, `0 admit`, `0 native_decide`, `#guard_msgs`-pinned `#print axioms` on all 8 apex theorems covering LP strong duality (`fba_complementary_slackness_strong_duality`), `2N+3` integer Farkas refutation, executable cert soundness (`checkDarkFbaCert_sound`), 304-bit `Ext5` SPDZ MAC forgery & Beaver sacrifice bounds, and zero-false-accusation 3-pair identifiable abort.
-- **`lean-arklib/`**: checks the WHIR Johnson-linear bound (DKT26 Thm 5.12) in Lean; `lake exe dsig-emit --check` enforces byte-exact agreement between emitted descriptors and checked-in pins.
+- **`323` Lean library modules (`lean/`, `lean-real/`, `lean-arklib/`), `8,738` theorems & lemmas, `0 sorry`**, plus `~170` kernel-checked negative counterexamples rejecting weakened checks.
+- **`Dsig/DarkCoord/DarkFbaSound.lean`**: `0 sorry`, `0 admit`, `0 native_decide`, `#guard_msgs`-pinned `#print axioms` covering LP strong duality (`fba_complementary_slackness_strong_duality`), `2N+3` integer Farkas refutation, executable cert soundness (`checkDarkFbaCert_sound`), 304-bit `Ext5` SPDZ MAC forgery, disjoint-power Beaver-triple MAC & sacrifice bounds (`spdz_triple_batch_mac_check_sound`, `beaver_triple_sacrifice_sound`), concrete 3-party replicated-share identifiable abort (`replicated_pair_identifies_corrupt_custodian`, `replicated_overlap_tamper_accuses_corrupt`), and exact `< p61` bit-decomposition canonicality (`fp61_lt_iff_top_all_ones_mul_lo_sum_eq_zero`).
+- **`lean-arklib/` & `lean-real/`**: `lean-arklib` checks the WHIR Johnson-linear bound (DKT26 Thm 5.12) and `lean-real` checks unique-decoding & Johnson list bounds over 400-bit (`50 B`) Merkle QROM/ROM envelopes; `lake exe dsig-emit --check` enforces byte-exact agreement between Lean-emitted `.dsig.cbor`/`.ir` artifacts and checked-in pins.
 - **`dsig-satkat`**: cross-language satisfaction & mutation suite confirming Lean's `checkSatBool` and Rust's interpreter agree on every pinned descriptor and break the exact named constraints on witness mutations.
 
 ---
@@ -85,9 +85,9 @@ Read [`notes/theorem-chain.md`](notes/theorem-chain.md) and [`GROUNDING.md`](GRO
 
 1. **Dark FBA post-clear book revelation (`dreggference-darkfba` opcodes 1 & 2):** Orders stay hidden from all single custodians *before* clearing, eliminating pre-trade frontrunning and censorship. However, on-chain Solana settlement (`opcode 1/2`) reveals the **plaintext order book** (including unfilled resting orders) so the SBF verifier can check Farkas strong duality in `31.2k CU` without a ZK proof. For private settlement hiding resting orders, use the collaborative Spartan + WHIR prover in `dsig-dark-coord`.
 2. **Dark FBA custodian model:** `Ext5` MPC + collaborative proving are actively secure with abort against **at most 1 of 3** corrupt custodians, assuming caller-authenticated pairwise channels for initial tape seed exchange (no DKG/PKI included). Order count, epoch, and timing remain public.
-3. **PIOP & Rust verifier refinement gap:** `piop_sound` / `piop_sound_deferred` cover the *non-hiding* Lean verifier. Mechanized soundness for the *hiding* Rust verifier (`verify_zk`), the refinement from Rust decoding/zerocheck to Lean `Dsig.Ir.Sat`, and a composed end-to-end zero-knowledge simulator remain open (`notes/piop-soundness.md`, `notes/theorem-chain.md`).
-4. **Remaining Rust-authored relations:** `dsig-catena/src/lower.rs` (30 of 2,495 corpus definitions, soundness open), hypergraph/Region translators, and the `proof.rs` batch-auction R1CS synthesizer remain Rust-authored under explicit `notes/law1-inventory.md` tracking.
-5. **Cryptographic caveats:** `P-256` proofs do not re-prove that the NIST P-256 curve order `n` has cofactor 1; `ML-DSA-65` `SampleInBall` covers single-block challenges; `dsig-lattice-pcs` is binding (not hiding); `BitZ` `bridge_hvzk` holds in an interactive model with ideal commitments (excluding Merkle trees and Fiat–Shamir).
+3. **PIOP & Rust verifier refinement gap:** `PiopZkSoundMain.lean` proves `piop_zk_sound` and `piop_zk_sound_phase2` for the hiding Lean verifier on descriptors with `d.evalChecks = []` (excluding eval-check circuits `p256_ecdsa_a_linked`, `p256_link_r3`, `mldsa65_residue`). The refinement from Rust decoding/zerocheck (`verify_zk`) to Lean `Dsig.Ir.Sat` and a composed end-to-end zero-knowledge simulator remain open (`notes/piop-soundness.md`, `notes/theorem-chain.md`).
+4. **Remaining Rust-authored relations:** Only `dsig-catena/src/lower.rs` (30 of 2,495 corpus definitions, soundness open) remains in `OPEN_MOVES` under `notes/law1-inventory.md`; the dark-coord R1CS batch/dispatch circuits now load Lean-emitted templates under `TAPE_HOME` and hypergraph/Region IRs live under typed `SCOPED_HOMES`.
+5. **Cryptographic caveats:** `P-256` proofs do not re-prove that the NIST P-256 curve order `n` has cofactor 1; `ML-DSA-65` `verifyDecoded 2` covers 2-block `SampleInBall` challenges; `dsig-lattice-pcs` is binding (not hiding); `BitZ` `bridge_hvzk` holds in an interactive model with ideal commitments (excluding Merkle trees and Fiat–Shamir).
 
 ---
 
@@ -96,7 +96,7 @@ Read [`notes/theorem-chain.md`](notes/theorem-chain.md) and [`GROUNDING.md`](GRO
 | Crate | Role |
 | --- | --- |
 | `dsig-field`, `dsig-binfield` | `Fp61` (`2^61 - 2^54 + 1`), `Ext5`, `GF(2^64)`/`GF(2^320)` carry-less towers, TurboSHAKE256, 400-bit Merkle trees, dCBOR |
-| `dsig-whir`, `dsig-piop`, `dsig-spine` | Multilinear WHIR (pinned DKT26 plans), Lean descriptor interpreter, shared bit-table commitment, Twist R/W memory (`dsig-twist`), BitZ ring-switch (`dsig-ring-switch`) |
+| `dsig-whir`, `dsig-piop`, `dsig-spine` | Multilinear WHIR (400-bit Merkle trees, 16-bit PoW grinding on shipped DKT26 plans), Lean descriptor interpreter, shared bit-table commitment, Twist R/W memory (`dsig-twist`), BitZ ring-switch (`dsig-ring-switch`) |
 | `dsig-keccak-gkr`, `dsig-lattice-pcs`, `dsig-compress` | Batched `Keccak-p[1600]` GKR over `GF(2^320)`, Akita/LaBRADOR lattice PCS (`Φ_71` CRT), lattice proof wrapping |
 | `dsig-realcrypto`, `dsig-agg`, `dsig-certs`, `dsig-zkstripe` | SHA-256, AES-128-GCM, P-256, ML-DSA-65, leanSPHINCS/XMSS, NFA absence, Farkas/LRAT/tropical certs, agent call-tree receipts |
 | `dsig-dark-coord` | 3-custodian `Ext5` Dark FBA (Solana `FBA1` parity), collaborative Spartan+WHIR prover, Dark Dispatch, Dark CCE mediator |

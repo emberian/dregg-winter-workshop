@@ -13,18 +13,23 @@ never projects a root or digest down to a single field limb.
 ## Law #1: relations are authored in Lean
 
 A constraint system is written in Lean, proved sound in Lean, and emitted by `lake exe dsig-emit`
-as a canonical RFC 8949 §4.2 dCBOR descriptor. Rust obtains IR only from those bytes, after
-checking their `0x21` TurboSHAKE256 pin (`PiopDescriptor::from_canonical_dcbor` is the only
-constructor). `lake exe dsig-emit --check` fails unless every checked-in descriptor and KAT file
-is byte-identical to the emitter's output, and the Rust KAT tests recompute every Lean-computed
-value with the Rust field, hash, codec and interpreter.
+as a canonical RFC 8949 §4.2 dCBOR descriptor (and, for large descriptors, an optional pre-lowered
+`.ir` cache image emitted by `Dsig.Emit.IrCache` under dedicated TurboSHAKE256 domain `0x25`).
+Rust obtains IR only from those Lean-emitted bytes, after checking either their `0x21` dCBOR pin
+(`PiopDescriptor::from_canonical_dcbor`) or both their `0x21` dCBOR pin and dedicated `0x25` image
+pin (`PiopDescriptor::from_pinned_cache`). `lake exe dsig-emit --check` fails unless every
+checked-in descriptor, `.ir` image, and KAT file is byte-identical to the emitter's output, and
+the Rust KAT tests recompute every Lean-computed value with the Rust field, hash, codec and
+interpreter.
 
 There are no exemptions except the functions listed in `AUTHORING_ALLOWLIST`,
+`RECOMPILE_CHECK_ALLOWLIST` (`dsig-certs/src/linear.rs::compile_descriptor`, which deterministically
+recompiles a Lean manifest to check byte equality against the pinned `.dsig.cbor`),
 `ENGINE_TEST_FIXTURES` and `VALUE_TYPES` in `crates/dsig-piop/tests/law1_ast_gate.rs`, each with
-its reason there. The gate also skips `IR_HOME` (`dsig-piop/src/ir.rs`, `ir/loader.rs`, `ir/loader/tests.rs`),
-where the IR types and their loader are defined. Its one other exemption, `FFI_TRANSMUTE_ALLOWLIST`, admits
-`transmute` in `dsig-vulkan/src/ffi.rs` only, to cast the `dlsym` result to Vulkan's
-`vkGetInstanceProcAddr` type; it covers no descriptor or IR rule. The gate is a lexical lint over the Rust sources, not a semantic proof. Rust
+its reason there. The gate also skips `IR_HOME` (`dsig-piop/src/ir.rs`, `ir/cache.rs`, `ir/loader.rs`,
+`ir/loader/tests.rs`), where the IR types and their pinned loaders are defined. Its one other
+exemption, `FFI_TRANSMUTE_ALLOWLIST`, admits `transmute` in `dsig-vulkan/src/ffi.rs` only, to cast
+the `dlsym` result to Vulkan's `vkGetInstanceProcAddr` type; it covers no descriptor or IR rule. The gate is a lexical lint over the Rust sources, not a semantic proof. Rust
 code that still builds relations outside that list is open work, tracked item by item in
 [`notes/law1-inventory.md`](notes/law1-inventory.md); a new relation is never added to it.
 
@@ -43,9 +48,10 @@ an open link in the theorem chain.
   Fiat–Shamir extraction in the classical random-oracle model
   (`Dsig.Crypto.StraightLineExtractor`, `straightLine_fs_soundness_ratProb`).
 - Computed, not mechanized: the post-quantum QROM round-by-round bounds (`[CDHZ25]` Thms 6.10,
-  8.3, 11.3 at query budget `t = 2^64`, 400-bit TurboSHAKE256 digests) are evaluated by
-  `dsig-whir::schedule`. Schedules from preprint bounds (`[DKT26]` linear-`n` Johnson) are
-  labelled as such wherever their figures appear.
+  8.3, 11.3 at query budget `t = 2^64`, 400-bit TurboSHAKE256 Merkle digests, and 16-bit
+  proof-of-work query grinding on shipped plans) are evaluated by `dsig-whir::schedule` and
+  kernel-checked in `Dsig.ConcreteSecurity.{Whir,WhirShipped}`. Schedules from preprint bounds
+  (`[DKT26]` linear-`n` Johnson) are labelled as such wherever their figures appear.
 
 A soundness claim states which of the two it rests on.
 

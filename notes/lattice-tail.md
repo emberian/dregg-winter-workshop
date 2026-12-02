@@ -1,4 +1,4 @@
-# Lane lattice-tail: the exact-l2 folding tail, and the int8 Ajtai commitment path
+# Exact-l2 folding tail and int8 Ajtai commitment path
 
 Two parts of the lattice PCS, built beside the shipped path:
 
@@ -72,8 +72,8 @@ the "slack" column of `notes/probe-lattice.md` (b). The statement is about the s
 
 ### Sizes and times
 
-`bench_lab_rings` (bb2, release, `target-cpu=native`, one thread, dispatcher timing queue at
-992d9eb; the dispatcher reported its reserved cores 28 to 96% busy, so times are upper bounds).
+`bench_lab_rings` (EPYC Milan server, release, `target-cpu=native`, one thread, timing run at
+992d9eb; the host reported cores 28 to 96% busy, so times are upper bounds).
 The witness lengths are those of a `2^20`-bit opening in each design. `R = 0` is the shipped
 schedule through `tail.rs`. Sizes are exact; the plan picks the round count.
 
@@ -96,7 +96,7 @@ three-batch projections and, for `Phi_71`, the geometry factor all charged. The 
 unproven "slack 1" model put `R = 2` at 141.6 / 113.3 KiB; the built protocol with proven bounds
 reaches 132.1 / 111.7 KiB at `R = 4`, because arity 2 keeps the loss weight at `1 + ||x||_1`.
 
-Prove and verify times after the fix: not yet measured (queued on bb2). The first run (992d9eb) had the tail at 0.7 to 1.8 s,
+Prove and verify times after the fix: not yet measured. The first run (992d9eb) had the tail at 0.7 to 1.8 s,
 against 55 and 21 ms shipped. The JL matrix decoded entry by entry; 0c4a5f4 decodes word by
 word and makes one pass for all three batches.
 
@@ -122,7 +122,7 @@ goes through an inverse NTT there, and the bench charges it to the NTT side.
 
 ### Amdahl gate and CPU timings
 
-`bench_ajtai_int8` on bb2 (EPYC Milan: no VNNI, so only the scalar reference kernels ran). The
+`bench_ajtai_int8` on EPYC Milan (no VNNI, so only the scalar reference kernels ran). The
 leaf product is the only part of `commit_fp` the int8 and int16 forms replace:
 
 | size, threads | commit_fp | of which leaf product (NTT path) | prove_open | leaf share of commit+prove | gain if the leaf were free | gain if all of commit were free |
@@ -137,10 +137,10 @@ leaf product is the only part of `commit_fp` the int8 and int16 forms replace:
 change the prover's speed, so the int8 and int16 forms stay off the CPU commit path; they are
 built, bit-exact and tested, for parts where the commitment is the critical path.
 
-The NTT path costs 29.6 ns per witness coefficient on one bb2 thread (about 100 cycles at the
-box's clock). The scalar reference kernels (27.9 us / 12.5 us per coefficient) are correctness
-references, not contenders. The VNNI kernels (persvati, Zen 5 with AVX-512 VNNI on a 256-bit
-datapath) are not yet measured (the persvati timing job is queued behind that box's load). At one 256-bit `vpdp*` per cycle the floors are 384 `vpdpbusd`
+The NTT path costs 29.6 ns per witness coefficient on one EPYC Milan thread (about 100 cycles at the
+CPU's clock). The scalar reference kernels (27.9 us / 12.5 us per coefficient) are correctness
+references, not contenders. The VNNI kernels (Zen 5 workstation with AVX-512 VNNI on a 256-bit
+datapath) are not yet measured. At one 256-bit `vpdp*` per cycle the floors are 384 `vpdpbusd`
 (int8) and 192 `vpdpwssd` (int16) cycles per coefficient, against about 100 cycles for the NTT
 path. So on that CPU both forms lose by about 2x (int16) to 4x (int8) at their roofs, before any
 memory traffic: built, loses on 256-bit VNNI because the schoolbook form needs 3,072 to 12,288

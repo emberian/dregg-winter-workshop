@@ -831,12 +831,12 @@ impl SplitBatchLayout {
 pub const PSI_GROUP_SIZES: [usize; 3] = [4, 2, 1];
 
 /// How many bus terms of one table share one committed blinded inverse ([`PsiGroups`]) in
-/// [`prove_zk`], [`commit_zk`] and the `verify_zk_*` entry points on `desc`: eight for linked P-256, otherwise four
-/// (`PSI_GROUP_SIZES[0]`). The staggered single-tree WHIR ([`whir_plan`]) folds unequal
-/// `batch` and `psi` commitments into one combined oracle without needing to bloat `psi` down to
-/// `k = 1` just to match the batch size.
+/// [`prove_zk`], [`commit_zk`] and the `verify_zk_*` entry points on `desc`, determined from
+/// [`PiopDescriptor::default_psi_group_size`] (eight for joint phase-2 circuits, otherwise four).
+/// The staggered single-tree WHIR ([`whir_plan`]) folds unequal `batch` and `psi` commitments into
+/// one combined oracle without needing to bloat `psi` down to `k = 1` just to match the batch size.
 pub fn psi_group_size(desc: &crate::ir::PiopDescriptor) -> usize {
-    if desc.is_p256_linked() { 8 } else { PSI_GROUP_SIZES[0] }
+    desc.default_psi_group_size()
 }
 
 /// The rounds of every masked sum-check (zerochecks, inverse checks, the channel check): the
@@ -1683,8 +1683,8 @@ fn commit_late(
             }
         }
     }
-    let params = if desc.is_p256_linked() {
-        plan.third().expect("linked phase-two commitment parameters")
+    let params = if desc.supports_joint_phase2_opening() {
+        plan.third().expect("joint phase-two commitment parameters")
     } else {
         WhirParams::new(layout.vars, true).map_err(|_| WitnessError::NoSchedule { vars: layout.vars })?
     };
@@ -1725,7 +1725,7 @@ fn zk_commit<'d>(witness: &Witness<'d>, k: usize, rng: &mut XofRng, t: &mut Tran
     let groups = PsiGroups::new(&plan, k);
     let psi_lay = psi_layout(desc, &plan, &groups);
     let (layout, col_block, whir_plan) =
-        SplitBatchLayout::for_descriptor_with_plan(desc, total_sc_rounds, psi_lay.as_ref().map(|l| l.vars), desc.is_p256_linked())
+        SplitBatchLayout::for_descriptor_with_plan(desc, total_sc_rounds, psi_lay.as_ref().map(|l| l.vars), desc.supports_joint_phase2_opening())
             .map_err(|vars| WitnessError::NoSchedule { vars })?;
     let mut batch = vec![Fp::ZERO; 1 << layout.hi.vars];
     let mut batch_rem = layout.rem.as_ref().map(|r| vec![Fp::ZERO; 1 << r.vars]);
@@ -2233,9 +2233,9 @@ fn zk_finish(
         (WhirPlan::Pair { params: pp, swapped }, Some((comm, _, state))) => {
             let mut branch = t.clone();
             let joint_claims;
-            let rem_open = if desc.is_p256_linked() {
+            let rem_open = if desc.supports_joint_phase2_opening() {
                 branch.absorb(LABEL_OPEN_PAIR_PHASE2, &[]);
-                let (commit, _, state, claims, anchor_eval) = late_open.take().expect("linked phase two");
+                let (commit, _, state, claims, anchor_eval) = late_open.take().expect("joint phase two");
                 joint_claims = claims;
                 joint_phase2 = Some(Phase2Opening { commit, anchor_eval, proof: None });
                 Some((state, joint_claims.as_slice()))
@@ -2524,11 +2524,12 @@ fn verify_zk_piop<'d>(
         return Err(ZkVerifyError::SecondPhase);
     }
     let plan = Schedule::new(desc);
-    // The original linked format split the first batch and opened phase two separately.
+    // The original joint-phase-two format split the first batch and opened phase two separately.
     // Each format has a fixed verifier-selected group size and commitment layout.
-    let legacy_linked = desc.is_p256_linked() && proof.batch_rem_commit.is_some();
+    let supports_joint_late = desc.supports_joint_phase2_opening();
+    let legacy_linked = supports_joint_late && proof.batch_rem_commit.is_some();
     let k = if legacy_linked { PSI_GROUP_SIZES[0] } else { k };
-    let joint_late = desc.is_p256_linked() && !legacy_linked;
+    let joint_late = supports_joint_late && !legacy_linked;
     if proof.phase2.as_ref().is_some_and(|p| p.proof.is_none()) != joint_late {
         return Err(ZkVerifyError::Shape);
     }

@@ -138,7 +138,7 @@ WHIR, unique decoding: 2^64 classical queries
   given: ProofOfWork_RbrTerms_AsAnalysed U
   given: RomEnvelope_AsStated U
   given: p ∈ shippedUD
-  proved: U.rom p.snd logQueryBudget ≤ Frac.twoNeg 125
+  proved: U.rom p.snd logQueryBudget ≤ Frac.twoNeg 200
   named hypotheses: Dsig.ConcreteSecurity.Whir.BCIKS20_Thm1_4_UniqueDecoding, Dsig.ConcreteSecurity.Whir.ACFY24_Thm5_2_RbrTerms, Dsig.ConcreteSecurity.Whir.ProofOfWork_RbrTerms_AsAnalysed, Dsig.ConcreteSecurity.Whir.RomEnvelope_AsStated
   axioms: Quot.sound, propext
 WHIR, Johnson linear-n (preprint): every round-by-round term
@@ -178,7 +178,7 @@ WHIR, Johnson linear-n (preprint): 2^64 classical queries
   given: ProofOfWork_RbrTerms_AsAnalysed U
   given: RomEnvelope_AsStated U
   given: p ∈ shippedJL
-  proved: U.rom p.snd logQueryBudget ≤ Frac.twoNeg 125
+  proved: U.rom p.snd logQueryBudget ≤ Frac.twoNeg 200
   named hypotheses: Dsig.ConcreteSecurity.Whir.DKT26_Thm5_12_JohnsonLinear_Preprint, Dsig.ConcreteSecurity.Whir.ACFY24_Thm5_2_RbrTerms, Dsig.ConcreteSecurity.Whir.ProofOfWork_RbrTerms_AsAnalysed, Dsig.ConcreteSecurity.Whir.RomEnvelope_AsStated
   axioms: Quot.sound, propext
 WHIR pairs: every pair passes the check
@@ -270,9 +270,9 @@ WHIR negative check: pairs, eta one lower in a round of G
   proved: shippedPairsJL.all pairEtaTight = true
   named hypotheses: none
   axioms: none
-WHIR: 256-bit salted Merkle QROM second-preimage bound
-  theorem: Dsig.ConcreteSecurity.Whir.saltedMerklePreimage_le_128
-  proved: saltedMerklePreimageBound logQueryBudget ≤ Frac.twoNeg targetBits
+WHIR: 400-bit Merkle QROM BHT collision bound
+  theorem: Dsig.ConcreteSecurity.Whir.merkle400Collision_le_195
+  proved: merkle400CollisionBound logQueryBudget ≤ Frac.twoNeg 195
   named hypotheses: none
   axioms: none
 WHIR negative check: 129-bit target
@@ -330,7 +330,7 @@ open Dsig.ConcreteSecurity Dsig.ConcreteSecurity.Whir in
   "WHIR: the one round with eta slack" shippedJLRegime_n23_eta_slack
   "WHIR negative check: pairs, one query fewer" shippedPairs_one_fewer_query_fails
   "WHIR negative check: pairs, eta one lower in a round of G" shippedPairsJL_smaller_eta_fails
-  "WHIR: 256-bit salted Merkle QROM second-preimage bound" saltedMerklePreimage_le_128
+  "WHIR: 400-bit Merkle QROM BHT collision bound" merkle400Collision_le_195
   "WHIR negative check: 129-bit target" shipped_envelope_fails_at_129_bits
   "WHIR negative check: pairs, 129-bit target" shippedPairs_envelope_fails_at_129_bits
   "WHIR negative check: Johnson-linear schedules under the unique-decoding analysis" shippedJL_fails_as_uniqueDecoding

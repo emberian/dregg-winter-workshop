@@ -339,10 +339,13 @@ fn horn_ctl_nu_invariants() {
 /// never holds; the same witness against the real (rank-bounded) `horn_ctl` descriptor is rejected.
 #[test]
 fn rank_free_descriptor_accepts_unfounded_eu_rank_bounded_rejects() {
+    const PIN: &str = "72d972fb4b1ec0966f07639ca84b7faea4fa091981b6eeeafe133eaa834ce978";
+    let pins = include_str!("kat/horn_ctl_lfp_rules_rank_free.pins");
+    assert!(pins.starts_with(PIN));
     let weak = load(
         include_bytes!("kat/horn_ctl_lfp_rules_rank_free.dsig.cbor"),
         include_str!("kat/horn_ctl_lfp_rules_rank_free.dlprog"),
-        include_str!("kat/horn_ctl_lfp_rules_rank_free.pins"),
+        pins,
     )
     .expect("pinned horn_ctl_lfp_rules_rank_free");
     let real = CtlCertificate::ctl_fixture();

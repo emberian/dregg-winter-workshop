@@ -30,7 +30,7 @@ Built, pinned and proved.
   `p256Ecdsa_sound`: the extracted `(sigR, sigS)` verify under FIPS 186-5. It is the generic
   `ECfg.ecdsa_sound`, now covering both layouts, with the configuration's closed side
   conditions discharged by the kernel. Axioms: `propext`, `Classical.choice`, `Quot.sound`.
-  Built on persvati (the file needs more than the Mac's 3 GB cap).
+  Built on a Linux workstation (the file needs more than a 3 GB memory cap).
 * **Rust.** `EcdsaCircuit::get_a()` with `LAYOUT_A`; the quotients come from limb polynomials
   folded by `solinas_cols`, a transcription of `solinasCols` that the slot gates check.
 * **Tests** (`crates/dsig-realcrypto/tests/p256_ecdsa_a.rs`, all passing): the extracted
@@ -62,9 +62,9 @@ Levers, not built yet:
 
 ### Timing and bytes
 
-Byte counts are deterministic. Times below were taken on persvati at load 40 to 55 (correctness
-runs) and are not timings; quiet-box numbers (three runs, `target-cpu=native`,
-`examples/p256_bench.rs`) are **pending** (queued on bb2).
+Byte counts are deterministic. Times below were taken on a loaded workstation (correctness
+runs) and are not quiet timings; dedicated quiet-server numbers (three runs, `target-cpu=native`,
+`examples/p256_bench.rs`) are **pending**.
 
 | hiding mode, `prove_zk` | proof | prove (loaded) | verify (loaded) |
 | --- | --- | --- | --- |
@@ -77,7 +77,7 @@ runs) and are not timings; quiet-box numbers (three runs, `target-cpu=native`,
 range-checked columns the source terms of one pull against one multiplicity column. The
 hiding mode now commits one blinded inverse per group of up to 4 bus terms of a table, the size
 chosen per descriptor so that psi and the batch share one WHIR opening when they can
-(`dsig_piop::zk::psi_group_size`, `00e145e`). One run each on persvati, back to back (bytes
+(`dsig_piop::zk::psi_group_size`, `00e145e`). One run each on a Linux workstation, back to back (bytes
 exact, times rough):
 
 | | committed cells | psi cells (k) | hiding proof | prove | non-hiding PIOP |

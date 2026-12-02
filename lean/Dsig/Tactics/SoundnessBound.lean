@@ -134,6 +134,7 @@ theorem qromEnvelope_mono {logT k₁ k₂ : Nat} {e₁ e₂ : Frac} (hk : k₁ �
     Whir.qromEnvelope logT k₁ e₁ ≤ Whir.qromEnvelope logT k₂ e₂ := by
   unfold Whir.qromEnvelope
   apply Frac.mul_le_mul (Frac.le_refl _)
+  apply Frac.add_le_add _ (Frac.le_refl _)
   apply Frac.mul_le_mul _ he
   rw [Frac.le_def]
   show 320 * ((2 ^ logT + k₁ + 1) * (2 ^ logT + k₁)) * 1 ≤
