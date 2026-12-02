@@ -16,7 +16,7 @@
 
 use dark_pouw::bonsai_ternary_pouw::{distributed_decrypt5, mine_and_settle5_on, primes5, BonsaiPacked, Dec5Plan, Hint5, IntWeight, Mlwe5Key};
 use dark_pouw::epoch_pouw::Epoch;
-use dark_pouw::lpn_mask::{miner_product, reconstruct, share_input, LpnCorrection, LpnCustodian, LpnParams, LpnPublic, LpnSettleKey, LpnWeightHint, MaskedMsg, ProbePartial};
+use dark_pouw::lpn_mask::{miner_product, share_input, LpnCorrection, LpnCustodian, LpnParams, LpnPublic, LpnSettleKey, LpnWeightHint, MaskedMsg, ProbePartial};
 use dark_pouw::par::{num_threads, par_map, set_num_threads};
 use dark_pouw::xof::SeedSource;
 use hfhss_benches::qwen35_bridge::SafetensorsShard;
@@ -133,6 +133,7 @@ fn main() -> Result<(), String> {
             let (mut ep_online, mut ep_offline, mut ep_finish) = (0f64, 0f64, 0f64);
             let mut ideal_macs = 0u64;
             let mut ep = Epoch::new(layers as u64, &[0u8; 32]);
+            let mut sealed_checks = Vec::with_capacity(products);
             for p in 0..products {
                 let wi = p % 2;
                 let w = &ws[wi];
@@ -150,16 +151,19 @@ fn main() -> Result<(), String> {
                 let (msgs, corr): (Vec<MaskedMsg>, Vec<LpnCorrection>) = off.into_iter().zip(&si.shares).map(|(o, xc)| o.mask(&si.call, xc)).unzip();
                 let y = miner_product([&msgs[0].data, &msgs[1].data, &msgs[2].data], t, w);
                 let parts: Vec<ProbePartial> = msgs.iter().map(|m| keys[wi].partial(m)).collect::<Result<_, _>>().map_err(|e| format!("{e:?}"))?;
-                let tok = ep.record(p as u32, &keys[wi], [&msgs[0], &msgs[1], &msgs[2]], [&parts[0], &parts[1], &parts[2]], y, t).map_err(|e| format!("{e:?}"))?;
-                let shares: Vec<Vec<u32>> = corr.into_iter().map(|c| c.unmask(&tok)).collect::<Result<_, _>>().map_err(|e| format!("{e:?}"))?;
+                let corr: [LpnCorrection; 3] = corr.try_into().ok().unwrap();
+                let sealed = ep.record_sealed(p as u32, &keys[wi], [&msgs[0], &msgs[1], &msgs[2]], [&parts[0], &parts[1], &parts[2]], corr, y, t).map_err(|e| format!("{e:?}"))?;
                 ep_online += ms(tn);
-                if reconstruct([&shares[0], &shares[1], &shares[2]]) != exact(&x, t, w) {
-                    return Err("epoch path output differs from X W".into());
-                }
+                sealed_checks.push((sealed, exact(&x, t, w)));
             }
             let tf = Instant::now();
             let rc = ep.finish(&SeedSource::OsEntropy.draw(b"epoch-bench/fold")).map_err(|e| format!("{e:?}"))?;
             ep_finish = ep_finish.max(ms(tf));
+            for (sealed, want) in sealed_checks {
+                if rc.release(&sealed).map_err(|e| format!("{e:?}"))? != want {
+                    return Err("epoch path output differs from X W".into());
+                }
+            }
             let gmacs_today = ideal_macs as f64 / (today_ms * 1e6);
             let gmacs_epoch = ideal_macs as f64 / ((ep_online + ep_finish) * 1e6);
             println!(
