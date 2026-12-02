@@ -118,3 +118,43 @@ fn settlement_conserves_each_atomic_unit_including_odd_remainders() {
         }
     }
 }
+
+#[test]
+fn committees_require_three_distinct_operators() {
+    use dreggference_wire::protocol::select_committee;
+    assert_eq!(
+        select_committee(&[[1; 32], [2; 32], [1; 32]], 5, &[7; 32], 0),
+        None
+    );
+    assert!(select_committee(&[[1; 32], [2; 32], [3; 32]], 5, &[7; 32], 0).is_some());
+}
+
+#[test]
+fn settlement_rejects_out_of_range_basis_points() {
+    assert!(compute_settlement_split(u64::MAX, false, 1, 10_000, 0).is_none());
+    assert!(compute_settlement_split(u64::MAX, false, 0, 0, 10_001).is_none());
+}
+
+#[test]
+fn native_attestation_offsets_require_canonical_non_torsion_points() {
+    use dreggference_wire::protocol::{
+        build_ed25519_batch3_ix_data, verify_ed25519_batch3_ix_data,
+    };
+    let mut base = [0x66; 32];
+    base[0] = 0x58;
+    let mut sig = [0; 64];
+    sig[..32].copy_from_slice(&base);
+    let msg = [42; 32];
+    let matches = |keys, sigs| {
+        let data = build_ed25519_batch3_ix_data(&keys, &msg, &sigs);
+        verify_ed25519_batch3_ix_data(&data, &keys, &msg, &sigs)
+    };
+    // This parser checks offsets and encodings. The precompile verifies the equation.
+    assert!(matches([base; 3], [sig; 3]));
+    for point in [[0; 32], [0xff; 32]] {
+        assert!(!matches([point; 3], [sig; 3]));
+        let mut bad_r = sig;
+        bad_r[..32].copy_from_slice(&point);
+        assert!(!matches([base; 3], [bad_r; 3]));
+    }
+}

@@ -626,6 +626,40 @@ fn shamir_mul2(s: &[u8; 32], b_pt: &ExtPoint, k: &[u8; 32], q_pt: &ExtPoint) -> 
     acc
 }
 
+/// Canonical, decompressible Edwards point outside the small-order subgroup.
+#[cfg(target_os = "solana")]
+#[inline(never)]
+pub(crate) fn strict_point(bytes: &[u8; 32]) -> bool {
+    let mut y = *bytes;
+    y[31] &= 0x7f;
+    if Fe::from_canonical_bytes(&y).is_none() {
+        return false;
+    }
+    // Both encodings of a point with x = 0 are small-order. The cofactor
+    // check also rejects their negative-zero encodings.
+    let mut cofactor = [0u8; 32];
+    cofactor[0] = 8;
+    let mut product = [0u8; 32];
+    let mut identity = [0u8; 32];
+    identity[0] = 1;
+    // SAFETY: the syscall reads two 32-byte inputs and writes one 32-byte point.
+    let rc = unsafe {
+        solana_define_syscall::definitions::sol_curve_group_op(
+            0,
+            2,
+            cofactor.as_ptr(),
+            bytes.as_ptr(),
+            product.as_mut_ptr(),
+        )
+    };
+    rc == 0 && product != identity
+}
+
+#[cfg(not(target_os = "solana"))]
+pub(crate) fn strict_point(bytes: &[u8; 32]) -> bool {
+    ExtPoint::decompress_canonical(bytes).is_some_and(|p| !p.is_small_order())
+}
+
 /// Verify an Ed25519 signature under strict `ed25519-dalek::VerifyingKey::verify_strict` rules:
 /// - Returns `Err(false)` if `pk_bytes` is not a valid non-small-order Ed25519 public key.
 /// - Returns `Err(true)` if the signature encoding, torsion check, or group equation fails.
@@ -637,67 +671,12 @@ pub fn verify_ed25519_strict(
     sig_bytes: &[u8; 64],
 ) -> Result<(), bool> {
     const CURVE25519_EDWARDS: u64 = 0;
-    const MUL: u64 = 2;
-    const IDENTITY_COMPRESSED: [u8; 32] = [
-        1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0,
-    ];
-    const NEG_ZERO_PLUS1: [u8; 32] = [
-        1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0x80,
-    ];
-    const NEG_ZERO_MINUS1: [u8; 32] = [
-        0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-        0xff, 0xff,
-    ];
-    const SCALAR_8: [u8; 32] = [
-        8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0,
-    ];
-
-    let canonical_compressed = |pt: &[u8; 32]| -> bool {
-        if *pt == NEG_ZERO_PLUS1 || *pt == NEG_ZERO_MINUS1 {
-            return false;
-        }
-        let mut y_bytes = *pt;
-        y_bytes[31] &= 0x7f;
-        Fe::from_canonical_bytes(&y_bytes).is_some()
-    };
-
-    if !canonical_compressed(pk_bytes) {
+    if !strict_point(pk_bytes) {
         return Err(false);
     }
-    let mut a8 = [0u8; 32];
-    let rc_a = unsafe {
-        solana_define_syscall::definitions::sol_curve_group_op(
-            CURVE25519_EDWARDS,
-            MUL,
-            SCALAR_8.as_ptr(),
-            pk_bytes.as_ptr(),
-            a8.as_mut_ptr(),
-        )
-    };
-    if rc_a != 0 || a8 == IDENTITY_COMPRESSED {
-        return Err(false);
-    }
-
-    let r_bytes: &[u8; 32] = sig_bytes[0..32].try_into().unwrap();
-    let s_bytes: &[u8; 32] = sig_bytes[32..64].try_into().unwrap();
-    if !scalar_is_canonical(s_bytes) || !canonical_compressed(r_bytes) {
-        return Err(true);
-    }
-    let mut r8 = [0u8; 32];
-    let rc_r = unsafe {
-        solana_define_syscall::definitions::sol_curve_group_op(
-            CURVE25519_EDWARDS,
-            MUL,
-            SCALAR_8.as_ptr(),
-            r_bytes.as_ptr(),
-            r8.as_mut_ptr(),
-        )
-    };
-    if rc_r != 0 || r8 == IDENTITY_COMPRESSED {
+    let r_bytes: &[u8; 32] = sig_bytes[..32].try_into().unwrap();
+    let s_bytes: &[u8; 32] = sig_bytes[32..].try_into().unwrap();
+    if !scalar_is_canonical(s_bytes) || !strict_point(r_bytes) {
         return Err(true);
     }
 
