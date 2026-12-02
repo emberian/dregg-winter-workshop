@@ -9,20 +9,23 @@
 //!   SHA-256 compressions, and reachability-pruned `clientDataJSON` DFA for any valid origin and
 //!   `1 <= prefix_len < cdj_len <= 256`) with the hiding WHIR P-256 ECDSA + 3-repetition
 //!   `GF(2^128)` Frigo–shelat MAC link (`p256_ecdsa_a_linked`), bridging only the 768 interface
-//!   bits `(qx, qy, e)` under fresh one-time-padded MAC masks (twin distinguisher advantage `0`).
-//! * **Legacy spine construction ([`system::System`]):** Pancake glue as a compiled gate table
-//!   with SHA-256, DFA, Twist RAM, and P-256 coprocessors on one committed bit table.
-
+//!   bits `(qx, qy, e)` under fresh one-time-padded MAC masks.
 #![deny(warnings)]
-pub mod ecdsa;
 pub mod schedule;
-pub mod sha;
 pub mod json;
 pub mod statement;
-pub mod system;
 pub mod artifacts;
 pub mod cdj_xorand;
 pub mod glue_gen;
 pub mod mac;
 pub mod vole;
 pub mod zk_passkey;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PasskeyError {
+    Artifact(String),
+    /// The assertion does not fit the statement's shape, or no honest run exists for it.
+    Witness(String),
+    Prove(String),
+    Rejected { coprocessor: &'static str, reason: String },
+}

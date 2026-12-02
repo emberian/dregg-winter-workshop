@@ -14,9 +14,8 @@
 //!    (`panzk-passkey/mac/v2`), and both halves check the exact same revealed one-time-padded
 //!    MACs `m_r = sum_j a_{r,j} X_j + b_r`.
 //!
-//! Because VOLEitH is HVZK, the WHIR PIOP is HVZK, and `m_r` is one-time-padded by fresh uniform
-//! `b_r`, the composed proof leaks zero bits of `(r, s)`, `qx`, `qy`, `auth_data`,
-//! `client_data_json`, or `blind` (twin distinguisher advantage = `0`).
+//! The interface masks have joint HVZK in `MacLink.lean`. The twin-signature regression
+//! exercises commitment replay against both valid witnesses.
 
 use dsig_field::rng::XofRng;
 use dsig_piop::ZkPiopProof;
@@ -26,7 +25,8 @@ use zeroize::Zeroizing;
 
 use crate::mac;
 use crate::statement::{AUTH_DATA_LEN, Assertion, COSE_KEY_LEN, Statement};
-use crate::system::{COSE_CONSTANTS, COSE_X, COSE_Y, PasskeyError};
+use crate::statement::{COSE_CONSTANTS, COSE_X, COSE_Y};
+use crate::PasskeyError;
 use crate::vole::VoleSystem;
 
 // Compile-time check that both sides of the MAC link run the exact same repetition count.

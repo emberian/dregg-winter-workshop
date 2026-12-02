@@ -5,6 +5,8 @@
 //! fills, which request variable holds each event's address, which response variable a load reads
 //! from the memory trace, and the cells every call reads and writes.
 
+use crate::statement::{Statement, le_words};
+
 /// The shape line: `shape CDJLEN PREFIXLEN cdjCells pw nvars firstReq firstResp cellsUsed inputCells`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShapeInfo {
@@ -161,4 +163,21 @@ impl Schedule {
     pub fn writes(&self, f: usize) -> Vec<(usize, Event)> {
         self.events.iter().copied().enumerate().filter(|(_, e)| matches!(e, Event::Write { f: g, .. } if *g == f)).collect()
     }
+}
+
+/// The coprocessor ids of `PanZk.Passkey.calls`.
+pub const CALL_SHA_CDJ: usize = 0;
+pub const CALL_SHA_MSG: usize = 1;
+pub const CALL_SHA_KEY: usize = 2;
+pub const CALL_P256: usize = 3;
+pub const CALL_JSON: usize = 4;
+
+/// The public words of the program's input state for `stmt`: `(variable, value)`.
+pub(crate) fn public_words(sched: &Schedule, stmt: &Statement) -> Vec<(usize, u64)> {
+    let v = sched.vars;
+    let mut out = vec![(v.base, stmt.base), (v.stored, stmt.stored_sign_count as u64), (v.require_uv, stmt.require_uv as u64), (v.result, 0)];
+    out.extend(le_words(&stmt.rp_id_hash(), 4).into_iter().enumerate().map(|(i, w)| (v.rp_id_hash + i, w)));
+    out.extend(le_words(&stmt.key_commitment, 4).into_iter().enumerate().map(|(i, w)| (v.key_commitment + i, w)));
+    out.extend(le_words(&stmt.prefix(), sched.shape.pw).into_iter().enumerate().map(|(i, w)| (v.prefix + i, w)));
+    out
 }
