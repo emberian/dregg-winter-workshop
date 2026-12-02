@@ -722,7 +722,7 @@ fn w_times_m61x3(w: &IntWeight, v: &[[u64; 3]]) -> Vec<[u64; 3]> {
 }
 
 /// Exact `max_n sum_k |W[k, n]|`, recomputed from the entries (the settlement does not trust the cached norm).
-fn col_l1_max_of(w: &IntWeight) -> u64 {
+pub(crate) fn col_l1_max_of(w: &IntWeight) -> u64 {
     let mut l1 = vec![0u64; w.n];
     for row in w.w.chunks_exact(w.n.max(1)) {
         for (acc, &v) in l1.iter_mut().zip(row) {

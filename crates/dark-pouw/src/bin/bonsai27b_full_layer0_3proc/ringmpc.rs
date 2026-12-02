@@ -30,6 +30,16 @@ pub(super) fn derive_pair_seed(pair_seed: &[u8; 32], domain: &[u8], ctr: u64) ->
     out
 }
 
+fn ext2_coin_commitment(call: u64, dealer: usize, sender: usize, coin: &[u8; 32]) -> [u8; 32] {
+    let mut input = b"bonsai3proc/ext2-batch-mac/coin-commit/v1".to_vec();
+    input.extend(call.to_le_bytes());
+    input.extend([dealer as u8, sender as u8]);
+    input.extend(coin);
+    let mut digest = [0; 32];
+    dark_nonlin::turboshake::turboshake256(&input, 0x1F, &mut digest);
+    digest
+}
+
 /// Client side of pair-seeded masked input (`RHOS`) over authenticated ring `R`: receives each custodian's two
 /// per-input pair seeds, verifies every pair seed agrees between its two holders and that no custodian injected an
 /// offset, and broadcasts `x - rho` (`R::BYTES` per element: `16 B` for `ZmExt2`) to all three custodians.
@@ -208,8 +218,13 @@ impl Party {
         }
         let other = if me == a { b } else { a };
         let mine_coin = os_random_32();
-        let their_coin = self.net.exchange(vec![(other, mine_coin.to_vec())], &[other], Traffic::Online).pop().unwrap();
-        assert_eq!(their_coin.len(), 32, "batch_mac_check_ext2: malformed coin");
+        let commitment = ext2_coin_commitment(self.call, d, me, &mine_coin);
+        let peer_commit = self.net.exchange(vec![(other, commitment.to_vec())], &[other], Traffic::Online).pop().unwrap();
+        assert_eq!(peer_commit.len(), 32, "malformed Ext2 coin commitment");
+        let opening = self.net.exchange(vec![(other, mine_coin.to_vec())], &[other], Traffic::Online).pop().unwrap();
+        let their_coin: [u8; 32] = opening.try_into().expect("malformed Ext2 coin opening");
+        assert_eq!(peer_commit.as_slice(), ext2_coin_commitment(self.call, d, other, &their_coin),
+                   "Ext2 coin opening does not match the peer commitment");
         let (ca, cb) = if me == a { (&mine_coin[..], &their_coin[..]) } else { (&their_coin[..], &mine_coin[..]) };
         let mut seed = [0u8; 32];
         let mut coin_in = Vec::with_capacity(96);
@@ -2816,6 +2831,16 @@ mod tests {
     /// Each primitive's deviation classes at `Zm` (bad triple, wrong opening share, wrong MAC correction, wrong hand-over
     /// or re-authentication message): the real checker aborts; the checker with the targeted check off accepts, and the
     /// value-changing deviations move the output away from the honest result.
+    #[test]
+    fn ext2_coin_commitments_bind_opening_role_and_round() {
+        let coin = [42; 32];
+        let commitment = ext2_coin_commitment(4, 0, 1, &coin);
+        assert_ne!(commitment, ext2_coin_commitment(4, 0, 1, &[43; 32]));
+        assert_ne!(commitment, ext2_coin_commitment(4, 0, 2, &coin));
+        assert_ne!(commitment, ext2_coin_commitment(4, 2, 1, &coin));
+        assert_ne!(commitment, ext2_coin_commitment(5, 0, 1, &coin));
+    }
+
     #[test]
     fn zm_rejects_deviations_that_the_weakened_checker_accepts() {
         let honest: Vec<(&str, Vec<i128>)> = ["mul", "square", "to_pair", "auth3", "matmul", "fs"].iter().map(|&pr| (pr, ints_of(deviate(&format!("h-{pr}"), "none", 9, "", pr)))).collect();

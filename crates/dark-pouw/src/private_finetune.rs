@@ -264,29 +264,34 @@ pub struct BaseRunTiming {
 }
 
 pub struct FlexBaseKey {
-    pub k: usize,
-    pub params: BaseSecurityParams,
-    pub shares: [Vec<i8>; 3], // d_lwe x k each
+    identity: Arc<()>,
+    k: usize,
+    params: BaseSecurityParams,
+    shares: [Vec<i8>; 3], // d_lwe x k each
     batches: BatchCounter,
     rows_used: Arc<AtomicU64>,
 }
 
 #[derive(Clone)]
 pub struct FlexBaseCt {
-    pub t_tok: usize,
-    pub k: usize,
-    pub params: BaseSecurityParams,
-    pub seed_a: Digest,
-    pub batch: u64,
-    pub b_body: Vec<u64>, // t_tok x k in [0, Q)
+    key: Arc<()>,
+    round: JointRoundParams,
+    t_tok: usize,
+    k: usize,
+    params: BaseSecurityParams,
+    seed_a: Digest,
+    batch: u64,
+    b_body: Vec<u64>, // t_tok x k in [0, Q)
 }
 
 #[derive(Clone)]
 pub struct FlexBaseHint {
-    pub n: usize,
-    pub d_lwe: usize,
-    pub u: Vec<i32>, // d_lwe x n
-    pub w_digest: Digest,
+    key: Arc<()>,
+    party: usize,
+    n: usize,
+    d_lwe: usize,
+    u: Vec<i32>, // d_lwe x n
+    w_digest: Digest,
 }
 
 /// Exact CRT over `n_planes` (`4` or `5`) small primes.
@@ -451,7 +456,7 @@ impl FlexBaseKey {
             });
             s
         });
-        Self { k, params, shares, batches: BatchCounter::default(), rows_used: Arc::new(AtomicU64::new(0)) }
+        Self { identity: Arc::new(()), k, params, shares, batches: BatchCounter::default(), rows_used: Arc::new(AtomicU64::new(0)) }
     }
 
     pub fn precompute_hints(&self, w: &IntWeight) -> [FlexBaseHint; 3] {
@@ -460,7 +465,7 @@ impl FlexBaseKey {
         std::array::from_fn(|p| {
             let s_t: Vec<i32> = transpose(&self.shares[p], self.params.d_lwe, self.k).into_iter().map(i32::from).collect();
             let u: Vec<i32> = gemm_at_w(&s_t, self.params.d_lwe, self.k, &w.w, w.n);
-            FlexBaseHint { n: w.n, d_lwe: self.params.d_lwe, u, w_digest }
+            FlexBaseHint { key: Arc::clone(&self.identity), party: p, n: w.n, d_lwe: self.params.d_lwe, u, w_digest }
         })
     }
 
@@ -524,7 +529,7 @@ impl FlexBaseKey {
                 }
             });
         }
-        Ok(FlexBaseCt { t_tok, k: self.k, params: self.params, seed_a, batch, b_body: body })
+        Ok(FlexBaseCt { key: Arc::clone(&self.identity), round: *jr, t_tok, k: self.k, params: self.params, seed_a, batch, b_body: body })
     }
 }
 
@@ -549,17 +554,22 @@ impl FlexBaseCt {
     }
 }
 
-/// Unforgeable pre-decrypt settlement token for the base `Dark-PoUW` projection.
+/// Verified ciphertext projection. Only settlement can construct or change its evidence.
+///
+/// ```compile_fail
+/// use dark_pouw::private_finetune::SettledBase;
+/// fn change_output(token: &mut SettledBase) { token.y_c.clear(); }
+/// ```
 pub struct SettledBase {
-    pub t_tok: usize,
-    pub k: usize,
-    pub n: usize,
-    pub q: u64,
-    pub a_digest: Digest,
-    pub w_digest: Digest,
-    pub y_c: Vec<i64>,
-    pub dual_m61: bool,
-    pub probes: usize,
+    t_tok: usize,
+    k: usize,
+    n: usize,
+    q: u64,
+    a_digest: Digest,
+    w_digest: Digest,
+    y_c: Vec<i64>,
+    dual_m61: bool,
+    probes: usize,
 }
 
 /// Lift integer wraparound quotient `Z_wrap` with `B_c * W = Y_c + Q * Z_wrap`.
@@ -611,19 +621,29 @@ pub fn settle_base_ct(
     context: &Digest,
 ) -> Option<SettledBase> {
     let q = params.q;
+    let min_probes = match params.profile {
+        SecurityProfile::Everyday80 => 2,
+        SecurityProfile::Standard128 => 3,
+    };
+    if !(min_probes..=3).contains(&params.settle_probes) || q < 3 || q % 2 == 0 || q >= 1 << 62 {
+        return None;
+    }
     let h = (q - 1) / 2;
-    if b_c.len() != t_tok * w.k || y_c.len() != t_tok * w.n || z_wrap.len() != t_tok * w.n {
+    if w.n == 0 || w.k == 0 || t_tok == 0 || w.w.len() != w.k.checked_mul(w.n)?
+        || b_c.len() != t_tok.checked_mul(w.k)? || y_c.len() != t_tok.checked_mul(w.n)? || z_wrap.len() != y_c.len() {
         return None;
     }
     if b_c.iter().any(|&v| v.unsigned_abs() > h) || y_c.iter().any(|&v| v.unsigned_abs() > h) {
         return None;
     }
-    let z_max = ((h as u128 * (w.col_l1_max as u128 + 1)) / q as u128 + 1) as u64;
+    // Derive the integer lift bound from the same weight entries bound into the transcript.
+    let max_l1 = u128::from(crate::bonsai_ternary_pouw::col_l1_max_of(w));
+    let z_max = ((h as u128 * (max_l1 + 1)) / q as u128 + 1) as u64;
     if z_wrap.iter().any(|&z| (z as i64).unsigned_abs() > z_max) {
         return None;
     }
-    let total_bound = h as u128 * w.col_l1_max as u128 + h as u128 + q as u128 * z_max as u128;
-    let use_m61 = params.settle_dual_m61 || 2 * total_bound >= P61 as u128;
+    let total_bound = h as u128 * max_l1 + h as u128 + q as u128 * z_max as u128;
+    let use_m61 = params.profile == SecurityProfile::Standard128 || params.settle_dual_m61 || 2 * total_bound >= P61 as u128;
     if use_m61 && 2 * total_bound >= (P61 as u128) * (M61 as u128) {
         return None;
     }
@@ -775,7 +795,12 @@ pub fn decrypt_base_settled_3pc(
     if settled.q != q || settled.t_tok != ct.t_tok || settled.k != ct.k || settled.a_digest != a_dig {
         return Err("settlement token does not match ciphertext".into());
     }
-    if hints.iter().any(|ht| ht.w_digest != settled.w_digest || ht.n != settled.n) {
+    if *jr != ct.round || settled.probes < ct.params.settle_probes
+        || ((ct.params.profile == SecurityProfile::Standard128 || ct.params.settle_dual_m61) && !settled.dual_m61) {
+        return Err("settlement or rounding parameters do not match encryption".into());
+    }
+    if hints.iter().enumerate().any(|(party, ht)| !Arc::ptr_eq(&ct.key, &ht.key)
+        || ht.party != party || ht.d_lwe != ct.params.d_lwe || ht.w_digest != settled.w_digest || ht.n != settled.n) {
         return Err("settlement token does not match custodian weight hints".into());
     }
 
@@ -2274,6 +2299,42 @@ mod tests {
         let (got, _) = run_base_lpn(Arc::clone(&w), &x, t_tok, &seeds, false).expect("honest LPN base");
         assert_eq!(got, want_base);
         assert!(run_base_lpn(w, &x, t_tok, &seeds, true).is_err(), "#tooth: tampered LPN base must reject");
+    }
+
+    #[test]
+    fn settlement_rejects_insufficient_or_unsupported_probe_counts() {
+        let w = synthetic_weight(128, 2, 1, 77);
+        for (profile, counts) in [(SecurityProfile::Standard128, &[0, 1, 2, 4][..]),
+                                  (SecurityProfile::Everyday80, &[0, 1, 4][..])] {
+            for &count in counts {
+                let mut params = profile.base_params(1);
+                params.settle_probes = count;
+                assert!(settle_base_ct(&[0; 128], &w, &[0; 2], &[0; 2], 1, &params, &[0; 32]).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn decrypt_rejects_changed_rounding_and_mixed_custodian_hints() {
+        let seeds = SeedSource::FixedForBenchmark(b"key-binding");
+        let w = synthetic_weight(128, 2, 1, 77);
+        let params = SecurityProfile::Everyday80.base_params(1);
+        let key = FlexBaseKey::keygen_3custodian(w.k, params, &seeds);
+        let plan = plan_base_round(&params, &w, 2).unwrap();
+        let ct = key.encrypt_3custodian(&[0; 128], 1, &plan, &seeds).unwrap();
+        let bc = ct.centered();
+        let raw: Vec<i64> = (0..2).map(|j| (0..128).map(|k| bc[k] * i64::from(w.w[k*2+j])).sum()).collect();
+        let y: Vec<_> = raw.iter().map(|v| (v + params.q as i64 / 2).rem_euclid(params.q as i64) - params.q as i64 / 2).collect();
+        let zw = lift_base_quotient(&bc, 1, &w, &y, params.q);
+        let token = settle_base_ct(&bc, &w, &y, &zw, 1, &params, &[0; 32]).unwrap();
+        let mut hints = key.precompute_hints(&w);
+        let mut wrong_round = plan.jr;
+        wrong_round.m_bias += 1;
+        assert!(decrypt_base_settled_3pc(&ct, &hints, &token, &wrong_round, &seeds).is_err());
+        hints.swap(0, 1);
+        assert!(decrypt_base_settled_3pc(&ct, &hints, &token, &plan.jr, &seeds).is_err());
+        let other = FlexBaseKey::keygen_3custodian(w.k, params, &seeds);
+        assert!(decrypt_base_settled_3pc(&ct, &other.precompute_hints(&w), &token, &plan.jr, &seeds).is_err());
     }
 
     #[test]

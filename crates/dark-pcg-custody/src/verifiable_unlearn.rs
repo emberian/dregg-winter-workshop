@@ -1752,12 +1752,13 @@ impl PlasticCustodian {
 
         let mut own = self.rng.seed32();
         let mut prev = self.mesh.pair_seed_round(&own)?;
-        let refresh = |seed: &Seed, label: u64, k: usize| -> AVec {
+        let refresh = |seed: &Seed, plane: u8, episode: Option<u64>, k: usize| -> AVec {
             let mut h = TurboShake256::new(ds::REFRESH);
-            h.absorb(seed).absorb(b"hfhss/plastic-memory/refresh/v2").absorb_u64(label);
+            h.absorb(seed).absorb(b"hfhss/plastic-memory/refresh/v3").absorb(&[plane, u8::from(episode.is_some())]);
+            if let Some(id) = episode { h.absorb_u64(id); }
             AVec { v: (0..k).map(|_| field::sample(&mut h)).collect(), m: (0..k).map(|_| Ext5::sample(&mut h)).collect() }
         };
-        let zero_share = |label: u64| -> AVec { refresh(&own, label, DK).sub(&refresh(&prev, label, DK)) };
+        let zero_share = |plane, episode| refresh(&own, plane, episode, DK).sub(&refresh(&prev, plane, episode, DK));
 
         let mut rm = self.realms.remove(&realm).ok_or_else(|| invalid("unknown realm"))?;
         let tgt = rm.table.remove(&target).expect("checked");
@@ -1765,8 +1766,8 @@ impl PlasticCustodian {
         let agg_v_old = rm.agg_v.clone();
         let table_old = rm.table.clone();
 
-        let rho_au = zero_share(u64::MAX);
-        let rho_av = zero_share(u64::MAX - 1);
+        let rho_au = zero_share(0, None);
+        let rho_av = zero_share(1, None);
         if self.fault != Fault::LazyRevocation {
             rm.agg_u.sub_assign(&tgt.u);
             rm.agg_v.sub_assign(&tgt.v);
@@ -1775,8 +1776,8 @@ impl PlasticCustodian {
         rm.agg_v.add_assign(&rho_av);
         let mut rho_tab = Vec::new();
         for (e, ep) in rm.table.iter_mut() {
-            let ru = zero_share(2 * (*e));
-            let rv = zero_share(2 * (*e) + 1);
+            let ru = zero_share(0, Some(*e));
+            let rv = zero_share(1, Some(*e));
             ep.u.add_assign(&ru);
             ep.v.add_assign(&rv);
             rho_tab.push((ru, rv));
@@ -1821,7 +1822,6 @@ impl PlasticCustodian {
             }
             (v, m)
         };
-        drop(tgt);
 
         let c_i = commit(&rm.state_bytes());
         let c_all = self.mesh.commit_reveal(&mut self.rng, b"pm/revoke-c", &c_i, false)?;
@@ -1890,6 +1890,13 @@ impl PlasticCustodian {
         } else {
             [0u8; 64]
         };
+        if !ok {
+            // Keep the last committed state while consuming this attempt's preprocessing.
+            rm.agg_u = agg_u_old;
+            rm.agg_v = agg_v_old;
+            rm.table = table_old;
+            rm.table.insert(target, tgt);
+        }
         self.realms.insert(realm, rm);
         Ok(W::default()
             .u8(ok as u8)
@@ -1994,6 +2001,16 @@ pub struct PlasticOwner {
     pub links: Vec<Link>,
     custodian_pks: [[u8; 32]; 3],
     realm_commits: HashMap<u64, [[u8; 32]; 3]>,
+}
+
+fn revoke_field<const N: usize>(input: &mut &[u8]) -> io::Result<[u8; N]> {
+    let (len, rest) = input.split_at_checked(8).ok_or_else(|| invalid("missing revocation field"))?;
+    if u64::from_le_bytes(len.try_into().unwrap()) != N as u64 {
+        return Err(invalid("unexpected revocation field size"));
+    }
+    let (field, rest) = rest.split_at_checked(N).ok_or_else(|| invalid("truncated revocation field"))?;
+    *input = rest;
+    Ok(field.try_into().unwrap())
 }
 
 impl PlasticOwner {
@@ -2153,6 +2170,7 @@ impl PlasticOwner {
     }
 
     pub fn revoke_episode(&mut self, realm: u64, target: u64) -> io::Result<RevokeOutcome> {
+        let prior = self.realm_state_commits(realm).ok_or_else(|| invalid("unknown realm chain head"))?;
         let r = self.broadcast(W::default().u8(cmd::REVOKE).u64(realm).u64(target).0)?;
         let mut custodian_ok = [false; 3];
         let mut prev_commits = [[0u8; 32]; 3];
@@ -2162,33 +2180,29 @@ impl PlasticOwner {
         let mut custodian_pks = [[0u8; 32]; 3];
         let mut signatures = [[0u8; 64]; 3];
         for (i, rep) in r.iter().enumerate() {
-            let mut rr = R::new(rep);
-            custodian_ok[i] = rr.u8() == 1;
-            prev_commits[i] = rr.bytes().try_into().map_err(|_| invalid("prev_commit"))?;
-            commits[i] = rr.bytes().try_into().map_err(|_| invalid("commit"))?;
-            for k in 0..4 {
-                pi[i][k] = Ext5::from_bytes(rr.bytes());
+            let (&status, mut fields) = rep.split_first().ok_or_else(|| invalid("missing revoke status"))?;
+            if status > 1 { return Err(invalid("invalid revoke status")); }
+            custodian_ok[i] = status == 1;
+            prev_commits[i] = revoke_field(&mut fields)?;
+            commits[i] = revoke_field(&mut fields)?;
+            for element in &mut pi[i] {
+                let raw: [u8; 40] = revoke_field(&mut fields)?;
+                if raw.chunks_exact(8).any(|c| u64::from_le_bytes(c.try_into().unwrap()) >= P61) {
+                    return Err(invalid("non-canonical erasure fingerprint"));
+                }
+                *element = Ext5::from_bytes(&raw);
             }
-            transcript_tags[i] = rr.bytes().try_into().map_err(|_| invalid("tag"))?;
-            custodian_pks[i] = rr.bytes().try_into().map_err(|_| invalid("custodian_pk"))?;
-            signatures[i] = rr.bytes().try_into().map_err(|_| invalid("signature"))?;
+            transcript_tags[i] = revoke_field(&mut fields)?;
+            custodian_pks[i] = revoke_field(&mut fields)?;
+            signatures[i] = revoke_field(&mut fields)?;
+            if !fields.is_empty() { return Err(invalid("trailing revocation data")); }
         }
+        let receipt = ErasureReceipt { realm, target, prev_commits, commits, pi, transcript_tags, custodian_pks, signatures };
         if custodian_ok.iter().all(|&b| b) {
+            receipt.verify(&self.custodian_pks, &prior).map_err(|why| invalid(&format!("invalid revocation: {why:?}")))?;
             self.realm_commits.insert(realm, commits);
         }
-        Ok(RevokeOutcome {
-            receipt: ErasureReceipt {
-                realm,
-                target,
-                prev_commits,
-                commits,
-                pi,
-                transcript_tags,
-                custodian_pks,
-                signatures,
-            },
-            custodian_ok,
-        })
+        Ok(RevokeOutcome { receipt, custodian_ok })
     }
 
     pub fn shutdown(&mut self) -> io::Result<()> {
