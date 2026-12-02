@@ -120,7 +120,7 @@ All instructions require account `0` (`batch`) to be **writable**, **owned by `d
 | `InvalidInstructionData` | Built-in | Malformed byte length, `side > 1`, non-canonical zero order (`qty == 0 && flags != 0`), `fill > qty`, `n == 0`, `n > MAX_ORDERS`, or `n > 256` on `opcode 2` |
 | `InvalidAccountData` | Built-in | Account size `!= 77`, missing `FBA1` magic, or batch already settled (`state[38] != 0`) |
 | `Custom(1)` | `1` | `SHA256("dreggference/fba/book/v1" \|\| batch_address \|\| n_le \|\| book) != book_root` |
-| `Custom(2)` (`PRICE`) | `2` | `price > 64`, `dual >= 64`, `price != first_best`, `dual != first_cross`, or `best_volume != filled_sell` |
+| `Custom(2)` (`PRICE`) | `2` | `price > 64`, `dual >= 64`, `price != (best_volume == 0 ? 64 : dual)`, `dual != first_cross`, or `best_volume != filled_sell` |
 | `Custom(3)` (`BALANCE`) | `3` | `filled_sell != filled_buy` or unconsumed `marginal_lots` on `opcode 2` |
 | `Custom(4)` (`LIMIT`) | `4` | Positive fill violates limit price (`price == 64`, `buy && tick < price`, or `!buy && tick > price`) |
 | `Custom(5)` (`SLACK`) | `5` | **MEV / complementary slackness breach**: strictly in-the-money order (`(tick > dual) == buy`) not 100% filled, or strictly out-of-the-money order filled `> 0` |
@@ -128,7 +128,7 @@ All instructions require account `0` (`batch`) to be **writable**, **owned by `d
 
 ---
 
-## 3. Farkas LP Duality: Why `price` and `dual` Can Differ
+## 3. Clearing at the dual tick
 
 For a uniform-price auction maximizing total trade surplus:
 
@@ -143,13 +143,7 @@ By Weak LP Duality, for **every** balanced feasible allocation $f'$, $\text{Surp
 - Every strictly out-of-the-money order ($\mu_i(d^*) > 0$) has $f_i = 0$.
 - Only marginal orders ($t_i = d^*$) may partially fill.
 
-**Why `price` (`first_best`) and `dual` (`first_cross`) are distinct fields:**
-Consider two orders: `Sell 1 @ tick 5` and `Buy 2 @ tick 55`.
-- Maximum volume `1` is achieved at every tick `t in 5..=55`. The canonical ties-low payment tick is `price = first_best = 5`.
-- However, at `t = 5`, cumulative supply is `1` while strictly higher demand (`tick > 5`) is `2` (`1 < 2`). The buy at `tick = 55` is **partially filled** (`1` of `2`), so it is the marginal order! Thus the unique canonical LP dual tick where cumulative supply first covers strictly higher demand (`supply >= demand_strictly_above`) is `dual = first_cross = 55`.
-- Setting `dual = 55` gives `lambda_sell = 55 - 5 = 50`, `lambda_buy = 0`, dual bound `50 * 1 = 50 == realized_surplus = 55*1 - 5*1 = 50`, whereas `price = 5` satisfies individual rationality for both filled sides (`5 <= 55` and `5 >= 5`).
-
-This separation is checked verbatim in `dreggference-darkfba::verify` and mechanized in `lean/Dreggference/DarkFbaFarkas.lean`.
+With one lot offered at tick 5 and two lots bid at tick 55, volume is one at every tick from 5 through 55. The bid receives one lot, so it is marginal. The first tick where cumulative supply covers strictly higher bids is 55. The verifier therefore requires payment and dual both equal to 55. Empty batches use payment sentinel 64.
 
 ---
 

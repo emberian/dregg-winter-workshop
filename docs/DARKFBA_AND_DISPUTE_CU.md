@@ -21,7 +21,7 @@ Each 256-order settlement paid 5,000 lamports in this VM. The figures cover the 
 
 Freeze a batch by signing with its new program-owned account. Its commitment is SHA-256 over the ASCII domain `dreggference/fba/book/v1`, the batch address, the order count as little-endian u16, a secret 32-byte salt and the ordered records. Use a fresh unpredictable salt for a live book. Each three-byte record is the coordinator's packed order in little endian, with quantity in bits 0–15, tick in bits 16–21 and buy in bit 22. Bit 23 is zero. The zero-quantity padding record is three zero bytes.
 
-For a candidate payment tick, the program enforces filled bids' and asks' limits and equal total buy and sell fills. It scans the 64 ticks to find the lowest maximum-volume tick, using 64 as the no-trade sentinel. The canonical dual is the first tick where cumulative asks cover bids strictly above that tick. The two prices can differ. For example, one ask at 5 against two lots bid at 55 gives payment tick 5 and dual 55.
+For a candidate payment tick, the program enforces filled bids' and asks' limits and equal total buy and sell fills. It scans 64 ticks for maximum executable volume and the first tick where cumulative asks cover strictly better bids. A nonempty batch pays that crossing tick. An empty batch uses payment sentinel 64.
 
 At the dual, every strictly profitable order fills to capacity and every strictly unprofitable order fills zero. Marginal lots fill in frozen slot order on each side. With balance, these conditions make the realized surplus equal to the dual upper bound `Σ quantity × max(0, limit − dual)` for buys plus `Σ quantity × max(0, dual − limit)` for sells. This proves surplus optimality under the single-good box constraints. Clearing also checks the batch's maximum executable volume.
 
@@ -32,6 +32,7 @@ The SHA-256 commitment seals the book until the opening is published. This settl
 | 0, freeze | Writable signing batch | Count u16, book digest [32] |
 | 1, clear | Writable batch, read-only witness | Book offset u32, payment tick u8, dual u8, optionally N fills as u16 |
 | 2, open and clear | Writable batch | Payment tick u8, dual u8, marginal sell lots u32, marginal buy lots u32, salt [32], N packed orders |
+| 3, close | Writable signing batch, writable rent recipient | Empty |
 
 All integers are little endian. Opcode 1 accepts 1–2,000 orders. Without inline fills it reads them immediately after the book in the witness account. Opcode 2 fits a complete 256-order book. It expands the two marginal totals into fills before running the same verifier. Success permanently seals the settlement result in the batch account. Bytes 38–44 contain the settled flag, payment tick, dual and volume u32. Bytes 45–76 contain SHA-256 of `dreggference/fba/fills/v1`, batch address, book digest, bytes 39–44 and the ordered u16 fills.
 
