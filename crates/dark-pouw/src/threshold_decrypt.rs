@@ -40,8 +40,17 @@
 //!    single-plane zero-divisor tamper, or mask tamper aborts fail-closed before any plaintext is
 //!    released, and honest decryption outputs `m` identically with **zero noise residual**.
 
+//! # Scope & Deployment Boundary
+//!
+//! `SmudgingFreeCustodianCluster` is an in-process 3-custodian protocol engine implementing the
+//! complete cryptographic rounding and `Ext2(p61) x Ext2(m61)` active MAC verification pipeline
+//! with a centralized correlated-randomness preprocessing source (masks & Beaver triples). A
+//! full UC-secure multi-host deployment must split the three custodians into separate OS
+//! processes/enclaves over the authenticated peer transport (as in `rnsgates.rs`) with
+//! distributed preprocessing so no single host holds all pair seeds or the global MAC keys.
+
 use crate::bonsai_ternary_pouw::Q5;
-use crate::proof_freivalds::Settled;
+use crate::proof_freivalds::{Settled, SettledRelation};
 use crate::subring_ct_pt::Q_PT6;
 use crate::xof::{ds, Digest, Ts};
 use dark_nonlin::field61::{fp61_add, fp61_mul, fp61_sub, P61};
@@ -173,6 +182,7 @@ pub enum ThresholdDecryptError {
 }
 
 /// Adversarial fault-injection hooks for active-malicious 3PC negative tests (`None` in honest runs).
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CustodianTamper {
     /// Corrupt custodian shifts its pair-known partial decryption `H_{ij}` by `delta_q`.
@@ -628,8 +638,9 @@ impl SmudgingFreeCustodianCluster {
         Ok(Self { params, d_lwe, n_out, pair_seeds, s_pair })
     }
 
-    /// Reconstruct the combined secret key `S = S_01 + S_12 + S_20` (for test/encryption fixture generation).
-    pub fn combined_secret_key(&self) -> Vec<i64> {
+    /// Reconstruct the combined secret key `S = S_01 + S_12 + S_20` (test fixture generation only).
+    #[cfg(test)]
+    pub(crate) fn combined_secret_key(&self) -> Vec<i64> {
         let len = self.d_lwe * self.n_out;
         (0..len)
             .map(|i| self.s_pair[0][i] as i64 + self.s_pair[1][i] as i64 + self.s_pair[2][i] as i64)
@@ -638,8 +649,9 @@ impl SmudgingFreeCustodianCluster {
 
     /// Encrypt an `m_rows x n_out` message matrix `messages` under public `m_rows x d_lwe` mask `a_pub`
     /// and caller-supplied LWE error matrix `noise` (`|noise[idx]| <= Delta / 4`):
-    /// `Y = center_Q(A * S + Delta * messages + noise)`.
-    pub fn encrypt_matrix_lwe(
+    /// `Y = center_Q(A * S + Delta * messages + noise)` (test fixture generation only).
+    #[cfg(test)]
+    pub(crate) fn encrypt_matrix_lwe(
         &self,
         a_pub: &[i64],
         messages: &[i64],
@@ -703,7 +715,8 @@ impl SmudgingFreeCustodianCluster {
     /// Insecure baseline for contrast tests: broadcasts raw partial decryptions `y_p = delta_{p,0} Y - A S_p`,
     /// returning `(rounded_messages, leaked_raw_noise)` to demonstrate why `ePrint 2024/116` / `2026/2546`
     /// recover the secret key when unrounded phases are opened without smudging.
-    pub fn insecure_raw_partial_decrypt_leaks_noise(
+    #[cfg(test)]
+    pub(crate) fn insecure_raw_partial_decrypt_leaks_noise(
         &self,
         y_pub: &[i64],
         a_pub: &[i64],
@@ -736,13 +749,175 @@ impl SmudgingFreeCustodianCluster {
         Ok((rounded, leaked_noise))
     }
 
-    /// Execute **smudging-free UC 3-custodian MPC-rounded threshold decryption (`ePrint 2025/1781`)**
-    /// over `M = p61 * m61` with `Ext2(p61) x Ext2(m61)` MACs (`< 2^-121.97`) and wrap-free
-    /// `dark_nonlin::rns_trunc` (`K = 119`).
-    ///
-    /// Never reveals raw partial decryptions or the unrounded phase `Delta * m + e`.
-    /// Aborts fail-closed BEFORE plaintext open if any custodian deviates.
-    pub fn threshold_decrypt_3pc(
+    /// Execute smudging-free MPC-rounded 3PC threshold decryption (`ePrint 2025/1781`) over a
+    /// verified [`Settled`] `Q5Lift` output `settled.value()`, enforcing exact relation, operand
+    /// digests `(expected_a_digest, expected_w_digest)`, context, and dimension binding before
+    /// touching custodian key shares.
+    pub fn threshold_decrypt_settled_q5(
+        &self,
+        settled: &Settled<Vec<i64>>,
+        expected_a_digest: &Digest,
+        expected_w_digest: &Digest,
+        expected_context: &Digest,
+        a_pub: &[i64],
+        session_nonce: &[u8; 32],
+    ) -> Result<ThresholdDecryptResult, ThresholdDecryptError> {
+        let st = settled.statement();
+        if self.params.q != Q5
+            || st.relation != SettledRelation::Q5Lift
+            || st.n != self.n_out
+            || st.m == 0
+            || st.a_digest != *expected_a_digest
+            || st.w_digest != *expected_w_digest
+            || st.context != *expected_context
+            || settled.value().len() != st.m * st.n
+        {
+            return Err(ThresholdDecryptError::SettledStatementMismatch);
+        }
+        self.threshold_decrypt_3pc_inner(settled.value(), a_pub, st.m, session_nonce)
+    }
+
+    fn threshold_decrypt_3pc_inner(
+        &self,
+        y_pub: &[i64],
+        a_pub: &[i64],
+        m_rows: usize,
+        session_nonce: &[u8; 32],
+    ) -> Result<ThresholdDecryptResult, ThresholdDecryptError> {
+        #[cfg(test)]
+        {
+            self.threshold_decrypt_3pc_with_tamper(y_pub, a_pub, m_rows, session_nonce, None)
+        }
+        #[cfg(not(test))]
+        {
+            self.threshold_decrypt_3pc_core(y_pub, a_pub, m_rows, session_nonce)
+        }
+    }
+
+    #[cfg(not(test))]
+    fn threshold_decrypt_3pc_core(
+        &self,
+        y_pub: &[i64],
+        a_pub: &[i64],
+        m_rows: usize,
+        session_nonce: &[u8; 32],
+    ) -> Result<ThresholdDecryptResult, ThresholdDecryptError> {
+        let len = m_rows * self.n_out;
+        if a_pub.len() != m_rows * self.d_lwe || y_pub.len() != len {
+            return Err(ThresholdDecryptError::DimensionMismatch);
+        }
+
+        let mut eng = TwoPlaneExt2Engine::new(self.pair_seeds, session_nonce);
+        let q = self.params.q as i128;
+        let h = self.params.h as i128;
+        let offset = self.params.offset() as i128;
+        let pinv = p61_inv_mod_m61();
+        let trunc_shift = self.params.delta_bits - 3;
+        let trunc_params = RnsTruncParams::deployed(self.params.value_bits, trunc_shift);
+        trunc_params
+            .validate()
+            .map_err(|_| ThresholdDecryptError::InvalidParams("invalid rns_trunc params"))?;
+
+        let mut pair_kq_rng: [XofStream; 3] = std::array::from_fn(|missing| {
+            XofStream::new(&self.pair_seeds[missing], b"modq-quot-pad", session_nonce)
+        });
+        let mut pair_trunc_rng: [XofStream; 3] = std::array::from_fn(|missing| {
+            XofStream::new(&self.pair_seeds[missing], b"rns-trunc-mask", session_nonce)
+        });
+
+        let partials = self.pair_partials(a_pub, m_rows);
+        let pairs = [(1usize, 2usize), (0usize, 2usize), (0usize, 1usize)];
+        let mut final_m_shares: Vec<Auth2Share> = Vec::with_capacity(len);
+
+        for idx in 0..len {
+            let mut u_off = eng.pair_auth(0, 1, y_pub[idx] as i128 + offset);
+            for (missing, &(pi, pj)) in pairs.iter().enumerate() {
+                u_off = u_off.sub(eng.pair_auth(pi, pj, partials[missing][idx] as i128));
+            }
+            let r_q = eng.dealer_rng.next_below_u64(self.params.q);
+            let (b_val, r_lo_val) = if r_q <= self.params.h {
+                (0i128, r_q as i128)
+            } else {
+                (1i128, (r_q - self.params.h - 1) as i128)
+            };
+            let sh_r_lo = eng.dealer_auth(r_lo_val);
+            let sh_b = eng.dealer_auth(b_val);
+            let sh_r_q = sh_r_lo.add(sh_b.scale_int(h + 1));
+
+            let mut kq_pad = Auth2Share::default();
+            for (missing, &(pi, pj)) in pairs.iter().enumerate() {
+                let k_ij = pair_kq_rng[missing].next_below_u128(self.params.k_q_max) as i128;
+                kq_pad = kq_pad.add(eng.pair_auth(pi, pj, k_ij * q));
+            }
+            let (u_hat_p, u_hat_q) = eng.open_and_record(u_off.add(sh_r_q).add(kq_pad))?;
+            let z_open = crt_centered(u_hat_p, u_hat_q, pinv).rem_euclid(q);
+            let k_coeff = if z_open >= h { -(h + 1) } else { h };
+            let sh_x = eng.pair_auth(0, 1, z_open).sub(sh_r_lo).add(sh_b.scale_int(k_coeff));
+
+            let mut r_trunc_sum = Auth2Share::default();
+            let mut q_trunc_sum = Auth2Share::default();
+            for (missing, &(pi, pj)) in pairs.iter().enumerate() {
+                let pm: PairMask = pair_mask(pair_trunc_rng[missing].next_u128(), &trunc_params);
+                r_trunc_sum = r_trunc_sum.add(eng.pair_auth(pi, pj, pm.r));
+                q_trunc_sum = q_trunc_sum.add(eng.pair_auth(pi, pj, pm.q));
+            }
+            let (xhat_p, xhat_q) = eng.open_and_record(sh_x.add(r_trunc_sum))?;
+            let t_pub = output_public(crt_centered(xhat_p, xhat_q, pinv), trunc_shift);
+            let sh_v = eng.add_public(eng.pair_auth(0, 1, t_pub).sub(q_trunc_sum), 4);
+
+            let b0_v = (eng.dealer_rng.next_u64() & 1) as i128;
+            let b1_v = (eng.dealer_rng.next_u64() & 1) as i128;
+            let b2_v = (eng.dealer_rng.next_u64() & 1) as i128;
+            let r_hi_v = (eng.dealer_rng.next_u128() & ((1u128 << (MASK_BITS - 3)) - 1)) as i128;
+            let sh_b0 = eng.dealer_auth(b0_v);
+            let sh_b1 = eng.dealer_auth(b1_v);
+            let sh_b2 = eng.dealer_auth(b2_v);
+            let sh_r_hi = eng.dealer_auth(r_hi_v);
+            let sh_r_mask = sh_r_hi.scale_int(8).add(sh_b0).add(sh_b1.scale_int(2)).add(sh_b2.scale_int(4));
+
+            let (vhat_p, vhat_q) = eng.open_and_record(sh_v.add(sh_r_mask))?;
+            let vhat_int = crt_centered(vhat_p, vhat_q, pinv);
+            let q_pub = vhat_int.div_euclid(8);
+            let u = vhat_int.rem_euclid(8) as u8;
+            let (u0, u1, u2) = (u & 1, (u >> 1) & 1, (u >> 2) & 1);
+
+            let sh_zero = Auth2Share::default();
+            let sh_one = eng.pair_auth(0, 1, 1);
+            let g0 = if u0 == 0 { sh_b0 } else { sh_zero };
+            let g1 = if u1 == 0 { sh_b1 } else { sh_zero };
+            let e1 = if u1 == 0 { sh_one.sub(sh_b1) } else { sh_b1 };
+            let g2 = if u2 == 0 { sh_b2 } else { sh_zero };
+            let e2 = if u2 == 0 { sh_one.sub(sh_b2) } else { sh_b2 };
+
+            let prod1 = eng.beaver_mul(e1, g0, None)?;
+            let prod2 = eng.beaver_mul(e2, g1.add(prod1), None)?;
+            let sh_carry = g2.add(prod2);
+
+            final_m_shares.push(
+                eng.pair_auth(0, 1, q_pub - (self.params.m_bias as i128 + 1))
+                    .sub(sh_r_hi)
+                    .sub(sh_carry),
+            );
+        }
+
+        eng.verify_all_macs("pre_open_mpc_round")?;
+        let mut plaintexts = Vec::with_capacity(len);
+        for sh_m in final_m_shares {
+            let (mp_open, mq_open) = eng.open_and_record(sh_m)?;
+            plaintexts.push(crt_centered(mp_open, mq_open, pinv) as i64);
+        }
+        eng.verify_all_macs("final_plaintext_open")?;
+
+        Ok(ThresholdDecryptResult {
+            plaintexts,
+            mac_checked_openings: eng.checks.len(),
+            rns_trunc_privacy_log2: self.params.rns_trunc_privacy_log2(),
+        })
+    }
+
+    /// Test-only entry point exposing explicit active-malicious fault injection hooks.
+    #[cfg(test)]
+    pub(crate) fn threshold_decrypt_3pc_with_tamper(
         &self,
         y_pub: &[i64],
         a_pub: &[i64],
@@ -957,25 +1132,6 @@ impl SmudgingFreeCustodianCluster {
             rns_trunc_privacy_log2: self.params.rns_trunc_privacy_log2(),
         })
     }
-
-    /// Verify-before-decrypt composition: accepts a type-checked [`Settled`] token from
-    /// `bonsai_ternary_pouw::settle_q5_lift` / `proof_freivalds` and checks dimension + context
-    /// binding before executing smudging-free 3PC threshold decryption.
-    pub fn threshold_decrypt_settled<T>(
-        &self,
-        settled: &Settled<T>,
-        expected_context: &Digest,
-        y_pub: &[i64],
-        a_pub: &[i64],
-        session_nonce: &[u8; 32],
-        tamper: Option<CustodianTamper>,
-    ) -> Result<ThresholdDecryptResult, ThresholdDecryptError> {
-        let st = settled.statement();
-        if st.context != *expected_context || st.n != self.n_out {
-            return Err(ThresholdDecryptError::SettledStatementMismatch);
-        }
-        self.threshold_decrypt_3pc(y_pub, a_pub, st.m, session_nonce, tamper)
-    }
 }
 
 #[cfg(test)]
@@ -1043,7 +1199,7 @@ mod tests {
             let y_pub = cluster.encrypt_matrix_lwe(&a_pub, &messages, &noise, m_rows).unwrap();
             let nonce = [0xABu8; 32];
             let res = cluster
-                .threshold_decrypt_3pc(&y_pub, &a_pub, m_rows, &nonce, None)
+                .threshold_decrypt_3pc_with_tamper(&y_pub, &a_pub, m_rows, &nonce, None)
                 .expect("honest 3PC threshold decrypt succeeds");
 
             assert_eq!(res.plaintexts, messages, "exact zero-residual recovery for Q={}", params.q);
@@ -1108,7 +1264,7 @@ mod tests {
             let mut nonce = [0u8; 32];
             nonce[..8].copy_from_slice(&trial.to_le_bytes());
             let res = cluster
-                .threshold_decrypt_3pc(&y_pub, &a_pub, m_rows, &nonce, None)
+                .threshold_decrypt_3pc_with_tamper(&y_pub, &a_pub, m_rows, &nonce, None)
                 .expect("honest smudging-free decrypt");
             assert_eq!(res.plaintexts, messages, "zero noise residual on trial {trial}");
             let max_residual = res
@@ -1137,7 +1293,7 @@ mod tests {
         // Honest baseline passes.
         assert_eq!(
             cluster
-                .threshold_decrypt_3pc(&y_pub, &a_pub, m_rows, &nonce, None)
+                .threshold_decrypt_3pc_with_tamper(&y_pub, &a_pub, m_rows, &nonce, None)
                 .unwrap()
                 .plaintexts,
             messages
@@ -1148,7 +1304,7 @@ mod tests {
         for party in 0..3 {
             for delta_q in [1i64, -1, (params.delta() / 2) as i64] {
                 let err = cluster
-                    .threshold_decrypt_3pc(
+                    .threshold_decrypt_3pc_with_tamper(
                         &y_pub,
                         &a_pub,
                         m_rows,
@@ -1169,7 +1325,7 @@ mod tests {
 
         // 2. Single-plane zero-divisor tamper on p61 ONLY (plane m61 untouched) -> caught by Ext2(p61)!
         let err_p = cluster
-            .threshold_decrypt_3pc(
+            .threshold_decrypt_3pc_with_tamper(
                 &y_pub,
                 &a_pub,
                 m_rows,
@@ -1187,7 +1343,7 @@ mod tests {
 
         // 3. Single-plane zero-divisor tamper on m61 ONLY (plane p61 untouched) -> caught by Ext2(m61)!
         let err_q = cluster
-            .threshold_decrypt_3pc(
+            .threshold_decrypt_3pc_with_tamper(
                 &y_pub,
                 &a_pub,
                 m_rows,
@@ -1205,7 +1361,7 @@ mod tests {
 
         // 4. Tampering the `rns_trunc` masked opening `xhat` -> caught before plaintext open!
         let err_trunc = cluster
-            .threshold_decrypt_3pc(
+            .threshold_decrypt_3pc_with_tamper(
                 &y_pub,
                 &a_pub,
                 m_rows,
@@ -1220,7 +1376,7 @@ mod tests {
 
         // 5. Tampering the 3-bit carry Beaver opening -> caught before plaintext open!
         let err_beaver = cluster
-            .threshold_decrypt_3pc(
+            .threshold_decrypt_3pc_with_tamper(
                 &y_pub,
                 &a_pub,
                 m_rows,
@@ -1235,7 +1391,7 @@ mod tests {
 
         // 6. Tampering the final opened plaintext share `[m]_p` -> caught at final MAC check!
         let err_final = cluster
-            .threshold_decrypt_3pc(
+            .threshold_decrypt_3pc_with_tamper(
                 &y_pub,
                 &a_pub,
                 m_rows,
@@ -1247,5 +1403,70 @@ mod tests {
             err_final,
             ThresholdDecryptError::MacCheckFailed { stage: "final_plaintext_open", .. }
         ));
+    }
+
+    #[test]
+    fn settled_q5_gate_consumes_authenticated_value_and_rejects_digest_mismatch() {
+        use crate::bonsai_ternary_pouw::{lift_quotient, settle_q5_lift, IntWeight, H5};
+
+        let params = ThresholdDecryptParams::q5(18, 500_000).unwrap();
+        let (t_tok, k, n, d_lwe) = (2usize, 128usize, 4usize, 8usize);
+        let cluster = SmudgingFreeCustodianCluster::setup(params, d_lwe, n, test_pair_seeds()).unwrap();
+        let a_pub: Vec<i64> = (0..t_tok * d_lwe).map(|i| (i as i64 * 7) - 20).collect();
+        let messages: Vec<i64> = vec![-12, 34, 0, 99, -55, 7, 1024, -2048];
+        let noise: Vec<i64> = vec![11, -13, 0, 29, -31, 5, 17, -19];
+        // Build a valid Q5Lift instance whose settled Y5 equals the encrypted ciphertext Y:
+        let y_enc = cluster.encrypt_matrix_lwe(&a_pub, &messages, &noise, t_tok).unwrap();
+        // Choose identity-like ternary W (codes_nk[col * k + col] = 1, scale = 1.0, lq = 1):
+        let mut codes_nk = vec![0i8; n * k];
+        for c in 0..n {
+            codes_nk[c * k + c] = 1;
+        }
+        let scales = vec![1.0f32; n];
+        let iw = IntWeight::from_ternary("settled_td_id", &codes_nk, &scales, n, k, 1);
+        let mut bc = vec![0i64; t_tok * k];
+        for t in 0..t_tok {
+            for c in 0..n {
+                assert!(y_enc[t * n + c].unsigned_abs() <= H5);
+                bc[t * k + c] = y_enc[t * n + c];
+            }
+        }
+        let z_wrap = lift_quotient(&bc, t_tok, &iw, &y_enc);
+        let ctx = [0x99u8; 32];
+        let settled = settle_q5_lift(&bc, &iw, &y_enc, &z_wrap, t_tok, &ctx).expect("settles");
+        let st = *settled.statement();
+
+        // Honest settled decrypt consumes settled.value() and recovers exact messages!
+        let nonce = [0x55u8; 32];
+        let res = cluster
+            .threshold_decrypt_settled_q5(&settled, &st.a_digest, &st.w_digest, &ctx, &a_pub, &nonce)
+            .expect("settled threshold decrypt succeeds");
+        assert_eq!(res.plaintexts, messages);
+
+        // Wrong a_digest, w_digest, or context MUST fail closed!
+        let mut bad_a = st.a_digest;
+        bad_a[0] ^= 1;
+        assert_eq!(
+            cluster
+                .threshold_decrypt_settled_q5(&settled, &bad_a, &st.w_digest, &ctx, &a_pub, &nonce)
+                .unwrap_err(),
+            ThresholdDecryptError::SettledStatementMismatch
+        );
+        let mut bad_w = st.w_digest;
+        bad_w[0] ^= 1;
+        assert_eq!(
+            cluster
+                .threshold_decrypt_settled_q5(&settled, &st.a_digest, &bad_w, &ctx, &a_pub, &nonce)
+                .unwrap_err(),
+            ThresholdDecryptError::SettledStatementMismatch
+        );
+        let mut bad_ctx = ctx;
+        bad_ctx[0] ^= 1;
+        assert_eq!(
+            cluster
+                .threshold_decrypt_settled_q5(&settled, &st.a_digest, &st.w_digest, &bad_ctx, &a_pub, &nonce)
+                .unwrap_err(),
+            ThresholdDecryptError::SettledStatementMismatch
+        );
     }
 }
