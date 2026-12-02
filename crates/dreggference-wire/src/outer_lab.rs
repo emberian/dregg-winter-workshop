@@ -9,8 +9,8 @@
 use crate::fp::{HALF_P, P, Q5};
 use crate::keccak::TurboShake256;
 use crate::ring71::{
-    exact_decomp_params, sis_rank_ring71, CHAL71_L1, DEG71, RING71_RAW_BYTES, RING71_WIRE_BYTES,
-    Ring71Coeff,
+    exact_decomp_params, sis_rank_ring71, CHAL71_OP2_CEIL, DEG71, RING71_RAW_BYTES,
+    RING71_WIRE_BYTES, Ring71Coeff,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -162,7 +162,11 @@ pub const BPSC_STATE_LEN: usize = 3064;
 // Sealed `Dark FBA` (`FBA1`) Constants & Account Layout Offsets
 
 pub const FBA_STATE_MAGIC: [u8; 4] = *b"FBA1";
+/// Unbonded standalone `FBA1` account size (`77 B`).
 pub const FBA_STATE_SIZE: usize = 77;
+/// `$DREGG`-bonded `FBA1` account size (`142 B`): canonical `77 B` state followed by
+/// `require_bonded (1 B) || bond_program (32 B) || source_record (32 B)`.
+pub const FBA_BONDED_STATE_SIZE: usize = 142;
 pub const FBA_EMPTY_TICK: u8 = 64;
 pub const FBA_OFF_MAGIC: usize = 0; // 4 B
 pub const FBA_OFF_NUM_ORDERS: usize = 4; // 2 B
@@ -172,6 +176,11 @@ pub const FBA_OFF_PRICE: usize = 39; // 1 B
 pub const FBA_OFF_DUAL: usize = 40; // 1 B
 pub const FBA_OFF_VOLUME: usize = 41; // 4 B
 pub const FBA_OFF_FILL_ROOT: usize = 45; // 32 B
+pub const FBA_OFF_REQUIRE_BONDED: usize = 77; // 1 B
+pub const FBA_OFF_BOND_PROGRAM: usize = 78; // 32 B
+pub const FBA_OFF_SOURCE_RECORD: usize = 110; // 32 B
+/// Exact byte offset of `FbaBatchRecord.status` inside a `DRGFBA01` account (`226`).
+pub const FBA_REC_OFF_STATUS: usize = 8 + 32 * 5 + 2 + 32 + 8 * 3;
 
 // ---------------------------------------------------------------------------------------------
 // Zero-Alloc `OuterLabPlan` & Canonical Statement Digest
@@ -281,11 +290,11 @@ pub const fn outer_lab_sis_bound_sq(
     let Some(u_in_sq) = jl_proven_sq(in_bound_sq) else {
         return None;
     };
-    let l1 = CHAL71_L1 as u128;
+    let op2 = CHAL71_OP2_CEIL as u128;
     let Some(am1) = (arity as u128).checked_sub(1) else {
         return None;
     };
-    let Some(prod) = am1.checked_mul(l1 * l1) else {
+    let Some(prod) = am1.checked_mul(op2 * op2) else {
         return None;
     };
     let Some(l_sq_sum) = 1u128.checked_add(prod) else {

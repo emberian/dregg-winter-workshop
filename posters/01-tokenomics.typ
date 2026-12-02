@@ -41,7 +41,7 @@
         mono("XkeTXo1125vz5H9svJpGiw4JvLbN8VmMu9cmMvspump", size: 10.2pt, fill: c-ink, weight: "bold"),
       )
       v(5pt)
-      text(size: 9.6pt, fill: c-dim, [Rejects fee-on-transfer, permanent-delegate & transfer-hook mints for exact escrow conservation.])
+      text(size: 9.6pt, fill: c-dim, [Rejects fee-on-transfer, freeze-authority, permanent-delegate & transfer-hook mints for exact escrow conservation.])
     }
   ),
 )
@@ -63,12 +63,12 @@
       Users & dApps pay standard settlement assets with zero mandatory token onboarding.
     ]
     v(4pt)
-    bullet-item(accent: c-amber, lead: [0%-Surcharge \$DREGG Rail:])[
-      Paying in #mono("$DREGG", size: 9.8pt, fill: c-amber-hi) waives the #strong[15%] Builder Treasury fee — routing #strong[85%] directly to GPU compute.
+    bullet-item(accent: c-amber, lead: [0%-Surcharge \$DREGG & Zero-Custodian:])[
+      Paying #mono("$DREGG", size: 9.8pt, fill: c-amber-hi) waives the #strong[15%] fee — #strong[85%] GPU (3-custodian) or #strong[100% GPU] (Zero-Custodian).
     ]
     v(4pt)
-    bullet-item(accent: c-violet, lead: [Private-LoRA Creator Royalty:])[
-      Encrypted creator finetunes earn an opt-in royalty (#mono("<= 25%", size: 9.8pt, fill: c-violet-hi)) deducted before the base split.
+    bullet-item(accent: c-violet, lead: [Private-LoRA Royalty:])[
+      Creator finetunes earn opt-in royalty (#mono("<= 25%", size: 9.8pt, fill: c-violet-hi)) off the top.
     ]
   }
 )
@@ -104,8 +104,8 @@
       (15fr, "15%", c-amber),
     ), height: 22pt)
     v(8pt)
-    text(size: 9.9pt, fill: c-dim, [
-      The program conserves escrow through integer payout splits. Optimistic payment follows the challenge window; paid `EagerPqVfhe` settles atomically via `BPS2 + ZCLB` (`60,440 CU`).
+    text(size: 9.7pt, fill: c-dim, [
+      Exact integer conservation. Zero-Custodian pays GPU #strong[85/15] SOL · #strong[100/0] \$DREGG; `BPS2+ZCLB` settles atomically (`60.4k CU`).
     ])
   }
 )
@@ -164,7 +164,7 @@
 #card(
   x: 438pt, y: 150pt, w: 618pt, h: 84pt,
   title: "Permissionless GPU Workers",
-  tag: "70% USDC/SOL  ·  85% $DREGG",
+  tag: "70–85% 3-CUST  ·  85–100% ZERO-CUST",
   accent: c-cyan,
   pad-y: 8pt,
   {
@@ -377,15 +377,15 @@
   accent: c-emerald,
   {
     bullet-item(accent: c-emerald, lead: [No Inflationary PoW Emissions:])[
-      GPU workers earn real revenue (#strong[70–85%]), not dilutive token emissions that collapse compute supply in bear markets.
+      GPU workers earn real revenue (#strong[70–100%]), not dilutive token emissions that collapse compute supply in bear markets.
     ]
     v(4pt)
     bullet-item(accent: c-amber, lead: [No Passive Rent-Burn Theater:])[
-      #mono("$DREGG", size: 9.8pt, fill: c-amber-hi) demand comes from #strong[work-bonded custodian scarcity], #strong[auto-compounding yield], and the #strong[0%-surcharge] payment rail.
+      #mono("$DREGG", size: 9.8pt, fill: c-amber-hi) demand comes from #strong[work-bonded operator scarcity], #strong[auto-compounding yield], and the #strong[0%-surcharge] payment rail.
     ]
     v(4pt)
     bullet-item(accent: c-coral, lead: [Honest Economic Boundary:])[
-      Slashing deters verifiable fraud & single-custodian deviation; #emph[two pre-retirement snapshots plus the ingestion transcript can recover the episode.]
+      Slashing deters verifiable fraud & single-operator deviation; under 3-of-3 additive sharing, #emph[all 3 colluding RAM snapshots] are required to recover an erased episode.
     ]
   }
 )
@@ -500,12 +500,12 @@
       Miners hold zero secret keys and require zero stake; forged matmuls fail verification before decryption.
     ]
     v(3.5pt)
-    bullet-item(accent: c-amber, lead: [Honest-Majority Custodians:])[
-      Bonded \$DREGG aligns 3-custodian honesty & erasure liveness; two pre-erasure snapshots expose all pair seeds.
+    bullet-item(accent: c-amber, lead: [Additive Erasure & Zero-Custodian:])[
+      1 honest wipe resists 2 colluding snapshots; Zero-Custodian mode skips committees (1 bonded GPU, `PTJ1` 50/50 slash).
     ]
-    v(3.5pt)
+    v(3pt)
     bullet-item(accent: c-violet, lead: [Research Preview Scope:])[
-      PTJ1 fraud verdicts debit all 3 signers once. Bonded Dark FBA locks committee bonds (`85/15` fee split or `50/50` timeout slash); `BPS2+ZCLB` settles paid batch sumchecks atomically.
+      Consented bonded Dark FBA (`142 B` `FBA1`, `op 5/6`) locks bonds (`85/15` or `50/50` slash); `BPS2+ZCLB` v3 settles atomically.
     ]
   }
 )

@@ -30,6 +30,11 @@ pub const CHAL71_T1: usize = 28;
 pub const CHAL71_T2: usize = 9;
 pub const CHAL71_L1: u64 = (CHAL71_T1 + 2 * CHAL71_T2) as u64;
 pub const CHAL71_L2_SQ: u64 = (CHAL71_T1 + 4 * CHAL71_T2) as u64;
+/// Proven worst-case Euclidean operator norm ceiling `ceil(46 + 8*sqrt(70)) = 113` for
+/// multiplication by `c in C_{28,9}` in the prime cyclotomic ring `Z[X] / Phi_71(X)`.
+/// Reduction mod `Phi_71(X) = sum_{k=0}^{70} X^k` subtracts the degree-70 wrap from all 70
+/// coordinates, so `||c * u||_2 <= CHAL71_OP2_CEIL * ||u||_2` (not `CHAL71_L1 * ||u||_2`).
+pub const CHAL71_OP2_CEIL: u64 = 113;
 
 #[inline(always)]
 pub const fn centered_fp(x: Fp) -> i64 {

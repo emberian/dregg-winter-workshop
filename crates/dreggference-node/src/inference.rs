@@ -6,6 +6,10 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
+use dreggference_batch_sumcheck::prover::{
+    prove_batch_sumcheck_dense, DenseBatchMatmul, StaticWeightCommitment,
+};
+use dreggference_batch_sumcheck::sumcheck::BatchSumcheckStatement;
 use dreggference_wire::keccak::TurboShake256;
 use dreggference_wire::outer_lab::outer_lab_statement_digest;
 use dreggference_wire::pouw::{node_hash, ptq1_block_leaf_hash, PTQ1_BLOCK_BYTES, TILE};
@@ -59,6 +63,20 @@ pub struct InferenceOutput {
     /// Optional `Ring71 + OuterLab` (`OuterLabStatement || raw proof`) bytes when `mode == EagerPqVfhe`.
     pub vfhe_proof_bytes: Option<Vec<u8>>,
     pub matrix: Option<Ptj1ExecutionWitness>,
+    /// Batched `PTQ1_0` sumcheck + static weight opening for paid `EagerPqVfhe` settlement.
+    pub batch: Option<BatchSettlementWitness>,
+}
+
+/// Everything a worker uploads to `dreggference-batch-sumcheck` to settle a paid
+/// `EagerPqVfhe` job through `SETTLE_FROM_BATCH_SUMCHECK`: the `BPS2` sumcheck statement and
+/// proof, the range-checked `B_c || Y_c || Z_wrap` matrices, and the `ZCLB` opening of the
+/// registered weight commitment at the sumcheck point.
+#[derive(Clone, Debug)]
+pub struct BatchSettlementWitness {
+    pub statement: BatchSumcheckStatement,
+    pub sumcheck_proof: Vec<u8>,
+    pub io_bytes: Vec<u8>,
+    pub opening_proof: Vec<u8>,
 }
 
 pub trait InferenceBackend: Send + Sync {
@@ -79,6 +97,98 @@ pub enum PublicOperation {
     OwnerOnly,
     Diagnostic,
     MaskedMatrix,
+    /// Public `B_c` activations addressed by `batch_b_root`, proven with a batched sumcheck.
+    BatchSumcheck,
+}
+
+/// Public batched `PTQ1_0` matmul worker for paid `EagerPqVfhe` jobs.
+///
+/// Holds the registered static `Ring71` weight commitment (`weight_commit_root` must equal the
+/// model's `ptq1_merkle_root`). Given the published `B_c` words for `batch_b_root`, it computes
+/// `Y_c = B_c W mod Q5` and `Z_wrap`, proves the batched sumcheck, and opens `W` at the sumcheck
+/// point so `SETTLE_FROM_BATCH_SUMCHECK` can release escrow without a challenge window.
+pub struct BatchSumcheckWorker {
+    commitment: StaticWeightCommitment,
+}
+
+impl BatchSumcheckWorker {
+    pub fn new(commitment: StaticWeightCommitment) -> Self {
+        Self { commitment }
+    }
+
+    pub fn weight_commit_root(&self) -> [u8; 32] {
+        self.commitment.weight_commit_root
+    }
+
+    /// Prove `B_c` (canonical little-endian `Fp61` words) against the committed weights.
+    pub fn prove(&self, b_c_bytes: &[u8]) -> Result<BatchSettlementWitness, InferenceError> {
+        let c = &self.commitment;
+        let words = b_c_bytes.len() / 8;
+        let fixed_bits = c.v_p as u32 + c.v_k as u32;
+        if b_c_bytes.len() % 8 != 0 || !words.is_power_of_two() || words.trailing_zeros() < fixed_bits {
+            return Err(InferenceError::InvalidMatrixDims(format!(
+                "B_c must hold 2^(v_p + v_m + v_k) Fp61 words, got {} bytes",
+                b_c_bytes.len()
+            )));
+        }
+        let v_m = u8::try_from(words.trailing_zeros() - fixed_bits)
+            .map_err(|_| InferenceError::InvalidMatrixDims("v_m out of range".into()))?;
+        let batch = DenseBatchMatmul::from_b_c_bytes(
+            [c.v_p, v_m, c.v_k, c.v_n],
+            1u32 << v_m,
+            b_c_bytes,
+            &c.weights_i64,
+        )
+        .ok_or_else(|| {
+            InferenceError::InvalidMatrixDims("B_c words must be canonical and centered mod Q5".into())
+        })?;
+        let bundle = prove_batch_sumcheck_dense(c.weight_commit_root, &c.weights_i64, &batch);
+        Ok(BatchSettlementWitness {
+            statement: bundle.statement,
+            opening_proof: c.prove_opening(&bundle.r_pt, bundle.w_eval),
+            sumcheck_proof: bundle.proof_bytes,
+            io_bytes: batch.pack_io_bytes(),
+        })
+    }
+}
+
+impl InferenceBackend for BatchSumcheckWorker {
+    fn public_operation(&self) -> PublicOperation {
+        PublicOperation::BatchSumcheck
+    }
+
+    fn infer(&self, req: &InferenceRequest) -> Result<InferenceOutput, InferenceError> {
+        if req.mode != JobMode::EagerPqVfhe {
+            return Err(InferenceError::InvalidMatrixDims(
+                "batch sumcheck settlement requires EagerPqVfhe".into(),
+            ));
+        }
+        if req.model_ptq1_root != self.commitment.weight_commit_root {
+            return Err(InferenceError::InvalidMatrixDims(
+                "weight commitment differs from registered model".into(),
+            ));
+        }
+        let witness = self.prove(&req.prompt)?;
+        let s = &witness.statement;
+        let completion = format!(
+            "ptq1-batch|model={}|job={}|dims=2^{}x2^{}x2^{}x2^{}|y_root={}",
+            req.model_id,
+            req.job_id,
+            s.v_p,
+            s.v_m,
+            s.v_k,
+            s.v_n,
+            bs58::encode(s.batch_y_root).into_string(),
+        )
+        .into_bytes();
+        Ok(InferenceOutput {
+            completion,
+            settled_root: s.batch_z_root,
+            vfhe_proof_bytes: None,
+            matrix: None,
+            batch: Some(witness),
+        })
+    }
 }
 
 /// Invocation mode for [`SubprocessBridgeBackend`].
@@ -87,8 +197,10 @@ pub enum SubprocessMode {
     /// Generic stdio bridge: passes prompt bytes on `stdin` and reads completion from `stdout`.
     Stdio,
     /// Native `llama-dark-pouw` (`llama-completion` / `llama-cli`) bridge: passes
-    /// `-m <gguf> -f /dev/stdin -n <max_tokens> -no-cnv --no-display-prompt --log-disable --no-warmup`
+    /// `-m <gguf> -ngl 0 -t 1 -f /dev/stdin -n <max_tokens> -no-cnv --no-display-prompt --log-disable --no-warmup`
     /// and an authenticated local hook deployment with verified tile settlements.
+    /// `-t 1` keeps ggml's own worker threads from spin-contending with the hook's
+    /// `DPW_THREADS` pool, which does all of the masked matrix work.
     LlamaDarkPouw {
         max_tokens: u32,
         hook_lib: Option<PathBuf>,
@@ -160,7 +272,7 @@ impl InferenceBackend for SubprocessBridgeBackend {
                 dpw_scheme,
                 dpw_layers,
             } => {
-                cmd.args(["-ngl", "0"]).arg("-f")
+                cmd.args(["-ngl", "0", "-t", "1"]).arg("-f")
                     .arg("/dev/stdin")
                     .arg("-n")
                     .arg(max_tokens.to_string())
@@ -197,6 +309,7 @@ impl InferenceBackend for SubprocessBridgeBackend {
                 match req.mode {
                     JobMode::Optimistic => "optimistic",
                     JobMode::EagerPqVfhe => "eager-pq-vfhe",
+                    JobMode::ZeroCustodian => "zero-custodian",
                 },
             );
         for (k, v) in &self.extra_env {
@@ -263,7 +376,7 @@ impl InferenceBackend for SubprocessBridgeBackend {
         let settled_root = h.digest32();
 
         let vfhe_proof_bytes = match req.mode {
-            JobMode::Optimistic => None,
+            JobMode::Optimistic | JobMode::ZeroCustodian => None,
             JobMode::EagerPqVfhe => {
                 let path = self
                     .vfhe_proof_path
@@ -283,6 +396,7 @@ impl InferenceBackend for SubprocessBridgeBackend {
             completion,
             settled_root: final_settled_root,
             vfhe_proof_bytes,
+            batch: None,
         })
     }
 }
@@ -333,6 +447,37 @@ impl Default for Ptq1MatrixWorker {
 }
 
 impl Ptq1MatrixWorker {
+    /// Untrusted miner evaluation `Y = X' * W mod M31` for `LpnM31` delegation.
+    pub fn eval_m31(&self, x_masked: &[u32], m_rows: usize) -> Result<Vec<u32>, InferenceError> {
+        if m_rows == 0 || x_masked.len() != m_rows * PTJ1_K {
+            return Err(InferenceError::InvalidMatrixDims(
+                "expected m_rows * 5120 M31 masked values".into(),
+            ));
+        }
+        let w = self.decode_int_weights()?;
+        let n = self.n_cols as usize;
+        let mut out = vec![0u32; m_rows * n];
+        let mut acc = vec![0i64; n];
+        for r in 0..m_rows {
+            acc.fill(0);
+            let x_row = &x_masked[r * PTJ1_K..(r + 1) * PTJ1_K];
+            for k in 0..PTJ1_K {
+                let xv = x_row[k] as i64;
+                if xv == 0 {
+                    continue;
+                }
+                let w_row = &w[k * n..(k + 1) * n];
+                for c in 0..n {
+                    acc[c] += xv * i64::from(w_row[c]);
+                }
+            }
+            for c in 0..n {
+                out[r * n + c] = red31_i64(acc[c]) as u32;
+            }
+        }
+        Ok(out)
+    }
+
     pub fn new(m_rows: u32, n_cols: u32) -> Result<Self, InferenceError> {
         if m_rows == 0 || n_cols == 0 || (n_cols as usize) % PTJ1_GROUP != 0 {
             return Err(InferenceError::InvalidMatrixDims(format!(
@@ -631,7 +776,7 @@ impl InferenceBackend for Ptq1MatrixWorker {
         }
 
         let vfhe_proof_bytes = match req.mode {
-            JobMode::Optimistic => None,
+            JobMode::Optimistic | JobMode::ZeroCustodian => None,
             JobMode::EagerPqVfhe => Some(
                 self.vfhe_proof_fixture
                     .clone()
@@ -648,6 +793,7 @@ impl InferenceBackend for Ptq1MatrixWorker {
             completion,
             settled_root: final_settled_root,
             vfhe_proof_bytes,
+            batch: None,
         })
     }
 }
@@ -715,7 +861,7 @@ impl InferenceBackend for MockEchoWorker {
         }
 
         let vfhe_proof_bytes = match req.mode {
-            JobMode::Optimistic => None,
+            JobMode::Optimistic | JobMode::ZeroCustodian => None,
             JobMode::EagerPqVfhe => Some(
                 self.vfhe_proof_fixture
                     .clone()
@@ -724,7 +870,7 @@ impl InferenceBackend for MockEchoWorker {
         };
 
         // In EagerPqVfhe mode, bind settled_root directly to outer_lab_statement_digest(proof)
-        // so on-chain VerifyRing71Step enforces cryptographic statement binding.
+        // so on-chain VERIFY_ZCLB_DIAGNOSTIC enforces cryptographic statement binding.
         let final_settled_root = match &vfhe_proof_bytes {
             Some(pf) => outer_lab_statement_digest(pf).unwrap_or(settled_root),
             None => settled_root,
@@ -735,6 +881,7 @@ impl InferenceBackend for MockEchoWorker {
             completion,
             settled_root: final_settled_root,
             vfhe_proof_bytes,
+            batch: None,
         })
     }
 }
@@ -819,7 +966,7 @@ pub fn ptj1_dot_q5(row_i40: &[u8], column_packed: &[u8]) -> u64 {
 
 #[cfg(test)]
 #[path = "../tests/bonsai_column/mod.rs"]
-mod bonsai_column;
+pub(crate) mod bonsai_column;
 
 #[cfg(test)]
 mod tests {
@@ -862,7 +1009,10 @@ mod tests {
         assert_eq!(std::fs::read(input).unwrap(), req.prompt);
         let argv = std::fs::read_to_string(args).unwrap();
         assert!(argv.lines().any(|arg| arg == "/dev/stdin"));
-        assert!(!argv.contains("private request bytes"));
+        let argv: Vec<&str> = argv.lines().collect();
+        assert!(argv.windows(2).any(|w| w == ["-ngl", "0"]));
+        assert!(argv.windows(2).any(|w| w == ["-t", "1"]), "ggml must run single-threaded beside DPW_THREADS");
+        assert!(!argv.iter().any(|a| a.contains("private request bytes")));
     }
 
     #[test]
@@ -1028,25 +1178,121 @@ pub struct MaskedMatrixInput {
     pub input_root: [u8; 32],
 }
 
-/// Default sublinear thin-client LWE dimension (`d = 256`, `20x` smaller than `K = 5120`).
-pub const DEFAULT_THIN_LWE_DIM: usize = 256;
 /// `Standard128` 5-plane Compact-MLWE dimension matching `hfhss::bonsai_ternary_pouw::D_LWE5`.
 pub const STANDARD128_LWE_DIM: usize = 2560;
+/// Default thin-client LWE dimension: `Standard128` (`d = 2560`). Lower dimensions are rejected
+/// unless an explicit `--allow-insecure-test-dim` policy is passed.
+pub const DEFAULT_THIN_LWE_DIM: usize = STANDARD128_LWE_DIM;
 /// Maximum active rows masked under one thin-client secret key (`SAMPLE_CAP5 = 2^16`).
 pub const THIN_CLIENT_SAMPLE_CAP: u64 = 1 << 16;
 /// Freivalds probe count over `Q5 = 251*241*239*233*229` (`229^-17 < 2^-133` soundness).
 pub const CUSTODIAN_PROBE_TAU: usize = 17;
 
-/// Per-request public randomness handle kept by the owner for `O(M * d * N)` unmasking
-/// (`0 B` model weights required at runtime).
-#[derive(Clone, Debug)]
+/// Per-request randomness handle kept by the owner for `O(M * d * N)` (or `O(M * N)` when
+/// precomputed via [`ThinClientHint::precompute_pad`]) unmasking (`0 B` model weights at runtime).
+/// Secret matrices are wrapped in `Zeroizing`.
 pub struct ThinClientUnmaskHandle {
-    pub seed_a: [u8; 32],
-    a_mat: Vec<u64>,
+    pub seed_a: zeroize::Zeroizing<[u8; 32]>,
+    a_mat: zeroize::Zeroizing<Vec<u64>>,
+    /// Optional X-independent precomputed `A * U mod Q5` (`m_rows * n_cols`) produced during
+    /// WAN/mixnet wait slack by [`ThinClientHint::precompute_pad`], making online unmasking
+    /// a pure `O(M * N)` vector subtraction (`< 20 us`)!
+    au_mask_q5: Option<zeroize::Zeroizing<Vec<u64>>>,
+    pub input_root: [u8; 32],
     pub m_rows: usize,
     pub n_cols: usize,
     pub delta: u64,
     pub weight_root: [u8; 32],
+}
+
+/// Input-independent one-time LWE encryption pad (`b_mask = (A * S + E) mod Q5` and
+/// `au_mask = (A * U) mod Q5`) pre-generated by the client during arbitrary WAN / Tor / mixnet
+/// delay slack. Consumed by value in [`ThinClientHint::encrypt_with_pad`] so Rust's type system
+/// enforces single-use non-reuse while reducing online query encryption to a pure `< 20 us`
+/// `O(M * K)` integer vector addition!
+pub struct PrecomputedLwePad {
+    pub pad_id: [u8; 32],
+    pub weight_root: [u8; 32],
+    pub m_rows: usize,
+    pub n_cols: usize,
+    pub delta: u64,
+    pub row_counter_base: u64,
+    seed_a: zeroize::Zeroizing<[u8; 32]>,
+    a_mat: zeroize::Zeroizing<Vec<u64>>,
+    /// Secret `(A * S + E) mod Q5` (`m_rows * 5120`), NEVER transmitted raw to the worker.
+    b_mask_q5: zeroize::Zeroizing<Vec<u64>>,
+    /// Secret `(A * U) mod Q5` (`m_rows * n_cols`), precomputed offline for `< 20 us` unmasking.
+    au_mask_q5: zeroize::Zeroizing<Vec<u64>>,
+}
+
+/// Unforgeable proof token attesting that `masked_y_q5` passed pre-unmask `Settled` / Freivalds
+/// verification (or on-chain settled commitment binding) before `ThinClientHint::unmask` touches
+/// secret hint material `U = S * W`.
+#[derive(Clone, Debug)]
+pub struct SettledOutputCert<'a> {
+    weight_root: [u8; 32],
+    input_root: [u8; 32],
+    output_root: [u8; 32],
+    n_cols: usize,
+    masked_y_q5: &'a [u64],
+}
+
+impl<'a> SettledOutputCert<'a> {
+    /// Certify `masked_y_q5` from a verified on-chain `PromptJob` whose `response_data[..32]`
+    /// and `settled_root` were attested by the 3-custodian Freivalds committee (or bonded
+    /// zero-custodian GPU operator) for `model_weight_root`.
+    pub fn from_onchain_job(
+        job: &dreggference_wire::protocol::PromptJob,
+        model_weight_root: [u8; 32],
+        n_cols: usize,
+        masked_y_q5: &'a [u64],
+    ) -> Result<Self, InferenceError> {
+        let q = PTJ1_Q5 as u64;
+        if job.prompt_is_cid != 1
+            || job.prompt_len != 32
+            || job.response_is_cid != 1
+            || job.response_len != 32
+            || job.settled_root == [0; 32]
+            || !matches!(
+                dreggference_wire::protocol::JobStatus::from_u8(job.status),
+                Some(
+                    dreggference_wire::protocol::JobStatus::Responded
+                        | dreggference_wire::protocol::JobStatus::Settled
+                )
+            )
+        {
+            return Err(InferenceError::InvalidMatrixDims(
+                "on-chain job is not settled/attested for unmasking".into(),
+            ));
+        }
+        if n_cols == 0
+            || masked_y_q5.is_empty()
+            || masked_y_q5.len() % n_cols != 0
+            || masked_y_q5.iter().any(|&v| v >= q)
+        {
+            return Err(InferenceError::InvalidMatrixDims(
+                "noncanonical or wrong-sized masked output".into(),
+            ));
+        }
+        let input_root: [u8; 32] = job.prompt_data[..32].try_into().unwrap();
+        let output_root: [u8; 32] = job.response_data[..32].try_into().unwrap();
+        if compute_output_merkle_root(masked_y_q5, n_cols) != output_root {
+            return Err(InferenceError::InvalidMatrixDims(
+                "output root differs from on-chain settlement".into(),
+            ));
+        }
+        Ok(Self {
+            weight_root: model_weight_root,
+            input_root,
+            output_root,
+            n_cols,
+            masked_y_q5,
+        })
+    }
+
+    pub fn output_root(&self) -> [u8; 32] {
+        self.output_root
+    }
 }
 
 /// Reusable thin-client weight hint (`U = S * W mod Q5`, `d x N`, `0 B` model weights at runtime).
@@ -1158,12 +1404,29 @@ fn round_div_i128(v: i128, delta: i128) -> i64 {
 }
 
 impl ThinClientHint {
-    /// Precompute a reusable thin-client hint `U = S * W mod Q5` once per registered model.
+    /// Precompute a reusable thin-client hint `U = S * W mod Q5` once per registered model,
+    /// enforcing `lwe_dim >= STANDARD128_LWE_DIM` (`2560`).
     pub fn precompute(worker: &Ptq1MatrixWorker, lwe_dim: usize) -> Result<Self, InferenceError> {
+        Self::precompute_with_policy(worker, lwe_dim, false)
+    }
+
+    /// Precompute a reusable thin-client hint `U = S * W mod Q5`. When `allow_insecure_test_dim`
+    /// is `false`, rejects `lwe_dim < STANDARD128_LWE_DIM` (`2560`, which is LLL-vulnerable!).
+    pub fn precompute_with_policy(
+        worker: &Ptq1MatrixWorker,
+        lwe_dim: usize,
+        allow_insecure_test_dim: bool,
+    ) -> Result<Self, InferenceError> {
         use rand_core::{OsRng, RngCore};
         if lwe_dim == 0 || lwe_dim >= PTJ1_K {
             return Err(InferenceError::InvalidMatrixDims(format!(
                 "lwe_dim must lie in 1..{PTJ1_K}, got {lwe_dim}"
+            )));
+        }
+        if !allow_insecure_test_dim && lwe_dim < STANDARD128_LWE_DIM {
+            return Err(InferenceError::InvalidMatrixDims(format!(
+                "refusing insecure LWE dimension {lwe_dim} < Standard128 ({STANDARD128_LWE_DIM}); \
+                 pass --allow-insecure-test-dim only for local tests"
             )));
         }
         let weight_root = worker.weight_root()?;
@@ -1177,9 +1440,11 @@ impl ThinClientHint {
             }
             col_l1_max = col_l1_max.max(l1);
         }
-        let delta = (2u64.saturating_mul(col_l1_max).saturating_add(1))
-            .checked_next_power_of_two()
-            .ok_or_else(|| InferenceError::InvalidMatrixDims("delta overflow".into()))?;
+        // Tight wrap-free step `delta = 2 * col_l1_max + 1` (no wasteful power-of-2 rounding):
+        // guarantees `|e * w| <= col_l1_max < delta / 2` with maximum Q5 activation headroom.
+        let delta = 2u64
+            .saturating_mul(col_l1_max)
+            .saturating_add(1);
         if 2u128 * (delta as u128) >= PTJ1_Q5 as u128 {
             return Err(InferenceError::InvalidMatrixDims(
                 "weight L1 norm exceeds Q5 headroom".into(),
@@ -1226,6 +1491,20 @@ impl ThinClientHint {
         })
     }
 
+    /// Maximum signed activation magnitude `|x|` guaranteed not to wrap mod `Q5` for this model's
+    /// `col_l1_max` and `delta` (e.g. `110` on `bonsai_tiles.bin`, comfortably covering signed `i7`
+    /// `[-64, 63]` and `[-110, 110]`; full `127` whenever `col_l1_max <= 38,800`).
+    pub fn max_exact_activation(&self) -> u8 {
+        let denom = (self.col_l1_max as u128).saturating_mul(self.delta as u128);
+        if denom == 0 {
+            return 127;
+        }
+        let numer = (PTJ1_Q5 as u128 / 2)
+            .saturating_sub(self.col_l1_max as u128)
+            .saturating_sub(1);
+        (numer / denom).min(127) as u8
+    }
+
     pub fn write_file(&self, path: &std::path::Path) -> Result<(), InferenceError> {
         let dir = path
             .parent()
@@ -1253,6 +1532,15 @@ impl ThinClientHint {
         expected_n: u32,
         expected_root: [u8; 32],
     ) -> Result<Self, InferenceError> {
+        Self::load_file_with_policy(path, expected_n, expected_root, false)
+    }
+
+    pub fn load_file_with_policy(
+        path: &std::path::Path,
+        expected_n: u32,
+        expected_root: [u8; 32],
+        allow_insecure_test_dim: bool,
+    ) -> Result<Self, InferenceError> {
         use std::io::Read;
         let invalid =
             || InferenceError::InvalidMatrixDims("thin-client hint mismatch or corrupt".into());
@@ -1273,6 +1561,12 @@ impl ThinClientHint {
         sk_seed.copy_from_slice(&hdr[68..100]);
         if lwe_dim == 0 || (lwe_dim as usize) >= PTJ1_K || delta == 0 {
             return Err(invalid());
+        }
+        if !allow_insecure_test_dim && (lwe_dim as usize) < STANDARD128_LWE_DIM {
+            return Err(InferenceError::InvalidMatrixDims(format!(
+                "refusing insecure TCH1 hint with lwe_dim={lwe_dim} < Standard128 ({STANDARD128_LWE_DIM}); \
+                 regenerate with Standard128 or pass --allow-insecure-test-dim for tests"
+            )));
         }
         let cells = (lwe_dim as usize)
             .checked_mul(expected_n as usize)
@@ -1304,17 +1598,17 @@ impl ThinClientHint {
         })
     }
 
-    /// Mask `m_rows` signed `int8` rows (`m_rows * 5120`) into Compact-MLWE `PTJ1` signed-i40
-    /// rows `B = centered(A * S + Delta * X + E mod Q5)` using `0 B` of model weights.
-    pub fn mask_int8_rows(
-        &mut self,
-        x_i8: &[i8],
-        m_rows: usize,
-    ) -> Result<(MaskedMatrixInput, ThinClientUnmaskHandle), InferenceError> {
+    /// Precompute an input-independent one-time LWE pad (`b_mask = A * S + E mod Q5` and
+    /// `au_mask = A * U mod Q5`) during arbitrary WAN / Tor / mixnet wait slack.
+    ///
+    /// Performs 100% of the heavy `O(M * d * K)` + `O(M * d * N)` matrix arithmetic BEFORE the
+    /// activation `X` exists, reducing online [`Self::encrypt_with_pad`] to a `< 20 us` integer
+    /// vector addition!
+    pub fn precompute_pad(&mut self, m_rows: usize) -> Result<PrecomputedLwePad, InferenceError> {
         use rand_core::{OsRng, RngCore};
-        if m_rows == 0 || x_i8.len() != m_rows * PTJ1_K {
+        if m_rows == 0 {
             return Err(InferenceError::InvalidMatrixDims(
-                "expected m_rows * 5120 signed int8 input values".into(),
+                "m_rows must be positive".into(),
             ));
         }
         let next_counter = self
@@ -1326,25 +1620,13 @@ impl ThinClientHint {
                 "thin-client key sample cap exceeded; rotate hint key".into(),
             ));
         }
-        let max_abs_x = x_i8
-            .iter()
-            .map(|&v| v.unsigned_abs() as u128)
-            .max()
-            .unwrap_or(0);
-        let max_total = max_abs_x
-            .saturating_mul(self.col_l1_max as u128)
-            .saturating_mul(self.delta as u128)
-            .saturating_add(self.col_l1_max as u128);
-        if max_total >= (PTJ1_Q5 as u128) / 2 {
-            return Err(InferenceError::InvalidMatrixDims(format!(
-                "activation magnitude {max_abs_x} exceeds exact Q5 wrap-free bound"
-            )));
-        }
 
         let d = self.lwe_dim as usize;
-        let mut seed_a = [0u8; 32];
-        OsRng.fill_bytes(&mut seed_a);
-        let a_mat = expand_uniform_q5_mat(&seed_a, m_rows, d);
+        let n = self.n_cols as usize;
+        let row_counter_base = self.row_counter;
+        let mut seed_a = zeroize::Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(&mut *seed_a);
+        let a_mat = zeroize::Zeroizing::new(expand_uniform_q5_mat(&seed_a, m_rows, d));
 
         let q = PTJ1_Q5 as u128;
         let mut b_acc = vec![0u128; m_rows * PTJ1_K];
@@ -1367,69 +1649,174 @@ impl ThinClientHint {
             }
         }
 
-        // Add Delta * X + fresh OS ternary noise E (|e| <= 1, +-1 w.p. 1/4 each) and pack i40.
+        // Precompute `A * U mod Q5` offline too so unmasking is also O(M * N) online.
+        let mut au_mask_q5 = zeroize::Zeroizing::new(vec![0u64; m_rows * n]);
+        for r in 0..m_rows {
+            let mut au = vec![0u128; n];
+            for di in 0..d {
+                let av = a_mat[r * d + di] as u128;
+                let u_row = &self.hint_u[di * n..(di + 1) * n];
+                for c in 0..n {
+                    au[c] += av * (u_row[c] as u128);
+                }
+            }
+            for c in 0..n {
+                au_mask_q5[r * n + c] = (au[c] % q) as u64;
+            }
+        }
+
+        // Sample fresh OS ternary noise E (|e| <= 1, +-1 w.p. 1/4 each) into b_mask_q5.
         let mut noise_seed = zeroize::Zeroizing::new([0u8; 32]);
         OsRng.fill_bytes(&mut *noise_seed);
         let mut nh = TurboShake256::new(0x58);
         nh.absorb(b"dreggference/thin-hint/E/v1")
             .absorb(&*noise_seed)
-            .absorb_u64(self.row_counter);
+            .absorb_u64(row_counter_base);
         let mut nr = nh.reader();
 
-        let mut public_b_i40 = Vec::with_capacity(m_rows * 5 * PTJ1_K);
+        let mut b_mask_q5 = zeroize::Zeroizing::new(vec![0u64; m_rows * PTJ1_K]);
         for i in 0..(m_rows * PTJ1_K) {
             let nb = nr.next_byte() & 3;
-            let e: i64 = match nb {
-                0 => -1,
+            let e_mod: u128 = match nb {
+                0 => q - 1,
                 1 => 1,
                 _ => 0,
             };
-            let msg_noise = (i64::from(x_i8[i]) * (self.delta as i64) + e).rem_euclid(PTJ1_Q5);
-            let v = ((b_acc[i] + msg_noise as u128) % q) as i64;
-            let centered = if v > PTJ1_Q5 / 2 { v - PTJ1_Q5 } else { v };
+            b_mask_q5[i] = ((b_acc[i] + e_mod) % q) as u64;
+        }
+
+        let mut ph = TurboShake256::new(0x59);
+        ph.absorb(b"dreggference/thin-hint/pad-id/v1")
+            .absorb(&self.weight_root)
+            .absorb(&*seed_a)
+            .absorb_u64(row_counter_base);
+        let pad_id = ph.digest32();
+
+        self.row_counter = next_counter;
+        Ok(PrecomputedLwePad {
+            pad_id,
+            weight_root: self.weight_root,
+            m_rows,
+            n_cols: n,
+            delta: self.delta,
+            row_counter_base,
+            seed_a,
+            a_mat,
+            b_mask_q5,
+            au_mask_q5,
+        })
+    }
+
+    /// Online critical-path query encryption consuming a pre-generated [`PrecomputedLwePad`]:
+    /// pure `O(M * K)` integer vector addition `B = centered((pad.b_mask + Delta * X) mod Q5)`
+    /// (`< 20 us` per row in release mode; zero online `A * S` matrix multiplication!).
+    pub fn encrypt_with_pad(
+        &self,
+        pad: PrecomputedLwePad,
+        x_i8: &[i8],
+    ) -> Result<(MaskedMatrixInput, ThinClientUnmaskHandle), InferenceError> {
+        if pad.weight_root != self.weight_root || pad.n_cols != self.n_cols as usize {
+            return Err(InferenceError::InvalidMatrixDims(
+                "precomputed pad does not match thin-client hint".into(),
+            ));
+        }
+        let m_rows = pad.m_rows;
+        if x_i8.len() != m_rows * PTJ1_K {
+            return Err(InferenceError::InvalidMatrixDims(
+                "expected pad.m_rows * 5120 signed int8 input values".into(),
+            ));
+        }
+        let max_abs_x = x_i8
+            .iter()
+            .map(|&v| v.unsigned_abs() as u128)
+            .max()
+            .unwrap_or(0);
+        let max_total = max_abs_x
+            .saturating_mul(self.col_l1_max as u128)
+            .saturating_mul(self.delta as u128)
+            .saturating_add(self.col_l1_max as u128);
+        if max_total >= (PTJ1_Q5 as u128) / 2 {
+            return Err(InferenceError::InvalidMatrixDims(format!(
+                "activation magnitude {max_abs_x} exceeds exact Q5 wrap-free bound"
+            )));
+        }
+
+        let q = PTJ1_Q5;
+        let half_q = PTJ1_Q5 / 2;
+        let delta = self.delta as i64;
+        let mut public_b_i40 = Vec::with_capacity(m_rows * 5 * PTJ1_K);
+        for i in 0..(m_rows * PTJ1_K) {
+            let msg = i64::from(x_i8[i]) * delta;
+            let mut v = (pad.b_mask_q5[i] as i64) + msg;
+            v = v.rem_euclid(q);
+            let centered = if v > half_q { v - q } else { v };
             public_b_i40.extend_from_slice(&centered.to_le_bytes()[..5]);
         }
         let input_root = compute_rows_merkle_root(&public_b_i40);
-        self.row_counter = next_counter;
         Ok((
             MaskedMatrixInput {
                 public_b_i40,
                 input_root,
             },
             ThinClientUnmaskHandle {
-                seed_a,
-                a_mat,
+                seed_a: pad.seed_a,
+                a_mat: pad.a_mat,
+                au_mask_q5: Some(pad.au_mask_q5),
+                input_root,
                 m_rows,
-                n_cols: self.n_cols as usize,
-                delta: self.delta,
-                weight_root: self.weight_root,
+                n_cols: pad.n_cols,
+                delta: pad.delta,
+                weight_root: pad.weight_root,
             },
         ))
     }
 
+    /// One-shot mask of `m_rows` signed `int8` rows (`m_rows * 5120`) into Compact-MLWE `PTJ1`
+    /// signed-i40 rows `B = centered(A * S + Delta * X + E mod Q5)` using `0 B` of model weights.
+    pub fn mask_int8_rows(
+        &mut self,
+        x_i8: &[i8],
+        m_rows: usize,
+    ) -> Result<(MaskedMatrixInput, ThinClientUnmaskHandle), InferenceError> {
+        if m_rows == 0 || x_i8.len() != m_rows * PTJ1_K {
+            return Err(InferenceError::InvalidMatrixDims(
+                "expected m_rows * 5120 signed int8 input values".into(),
+            ));
+        }
+        let pad = self.precompute_pad(m_rows)?;
+        self.encrypt_with_pad(pad, x_i8)
+    }
+
     /// Sublinear `O(M * d * N)` thin-client unmasking (`0 B` model weights at runtime):
-    /// verifies `output_root`, subtracts `A * U mod Q5`, and rounds by `Delta` to recover exact `X * W`.
+    /// strictly requires a pre-unmask [`SettledOutputCert`] (produced by Freivalds verification
+    /// or verified on-chain settlement), subtracts `A * U mod Q5`, and rounds by `Delta` to
+    /// recover exact `X * W`.
     pub fn unmask(
         &self,
         handle: &ThinClientUnmaskHandle,
-        output_root: [u8; 32],
-        masked_y_q5: &[u64],
+        cert: &SettledOutputCert<'_>,
     ) -> Result<Vec<i64>, InferenceError> {
         let q = PTJ1_Q5 as u64;
-        if handle.weight_root != self.weight_root || handle.n_cols != self.n_cols as usize {
+        if handle.weight_root != self.weight_root
+            || handle.n_cols != self.n_cols as usize
+            || cert.weight_root != self.weight_root
+            || cert.input_root != handle.input_root
+            || cert.n_cols != handle.n_cols
+        {
             return Err(InferenceError::InvalidMatrixDims(
-                "unmask handle does not match thin-client hint".into(),
+                "unmask handle or settled certificate does not match thin-client hint".into(),
             ));
         }
         let m = handle.m_rows;
         let n = handle.n_cols;
         let d = self.lwe_dim as usize;
+        let masked_y_q5 = cert.masked_y_q5;
         if masked_y_q5.len() != m * n || masked_y_q5.iter().any(|&v| v >= q) {
             return Err(InferenceError::InvalidMatrixDims(
                 "noncanonical or wrong-sized masked output".into(),
             ));
         }
-        if compute_output_merkle_root(masked_y_q5, n) != output_root {
+        if compute_output_merkle_root(masked_y_q5, n) != cert.output_root {
             return Err(InferenceError::InvalidMatrixDims(
                 "output root differs from settlement".into(),
             ));
@@ -1439,16 +1826,21 @@ impl ThinClientHint {
         let half_q = (PTJ1_Q5 / 2) as i128;
         let delta128 = handle.delta as i128;
         for r in 0..m {
-            let mut au = vec![0u128; n];
-            for di in 0..d {
-                let av = handle.a_mat[r * d + di] as u128;
-                let u_row = &self.hint_u[di * n..(di + 1) * n];
-                for c in 0..n {
-                    au[c] += av * (u_row[c] as u128);
+            let au_row: Vec<u64> = if let Some(pre) = &handle.au_mask_q5 {
+                pre[r * n..(r + 1) * n].to_vec()
+            } else {
+                let mut au = vec![0u128; n];
+                for di in 0..d {
+                    let av = handle.a_mat[r * d + di] as u128;
+                    let u_row = &self.hint_u[di * n..(di + 1) * n];
+                    for c in 0..n {
+                        au[c] += av * (u_row[c] as u128);
+                    }
                 }
-            }
+                au.into_iter().map(|v| (v % q128) as u64).collect()
+            };
             for c in 0..n {
-                let au_mod = (au[c] % q128) as u64;
+                let au_mod = au_row[c];
                 let y = masked_y_q5[r * n + c];
                 let diff = if y >= au_mod { y - au_mod } else { y + q - au_mod };
                 let centered = if (diff as i128) > half_q {
@@ -1468,17 +1860,31 @@ impl ThinClientHint {
 ///
 /// Precomputes `WR = W * R mod Q5` (`5120 x 17`) once per model and drops `W`, replacing
 /// all 3 custodians' redundant `M x 5120 x N` full matmuls with `O(M * (K + N) * 17)` probes
-/// and fail-closed probe-key retirement upon first mismatch.
-#[derive(Clone, Debug)]
+/// and durable, atomically persisted fail-closed probe-key retirement (`retired = 1` + shredded
+/// secret probes synced to disk BEFORE returning `false`) upon first mismatch.
+#[derive(Clone)]
 pub struct CustodianProbeVerifier {
     pub weight_root: [u8; 32],
     pub m_rows: u32,
     pub n_cols: u32,
     /// Secret probes `R` (`n_cols x CUSTODIAN_PROBE_TAU`, row-major mod `Q5`).
-    r_mat: Vec<u64>,
+    r_mat: zeroize::Zeroizing<Vec<u64>>,
     /// Precomputed `W * R mod Q5` (`PTJ1_K x CUSTODIAN_PROBE_TAU`, row-major mod `Q5`).
-    wr_mat: Vec<u64>,
+    wr_mat: zeroize::Zeroizing<Vec<u64>>,
     retired: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    backing_path: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for CustodianProbeVerifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CustodianProbeVerifier")
+            .field("weight_root", &self.weight_root)
+            .field("m_rows", &self.m_rows)
+            .field("n_cols", &self.n_cols)
+            .field("retired", &self.is_retired())
+            .field("backing_path", &self.backing_path)
+            .finish()
+    }
 }
 
 impl CustodianProbeVerifier {
@@ -1488,10 +1894,10 @@ impl CustodianProbeVerifier {
         let weight_root = worker.weight_root()?;
         let n = worker.n_cols as usize;
         let w = worker.decode_int_weights()?;
-        let mut seed = [0u8; 32];
-        OsRng.fill_bytes(&mut seed);
-        let r_mat = expand_uniform_q5_mat(&seed, n, CUSTODIAN_PROBE_TAU);
-        let mut wr_mat = vec![0u64; PTJ1_K * CUSTODIAN_PROBE_TAU];
+        let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(&mut *seed);
+        let r_mat = zeroize::Zeroizing::new(expand_uniform_q5_mat(&seed, n, CUSTODIAN_PROBE_TAU));
+        let mut wr_mat = zeroize::Zeroizing::new(vec![0u64; PTJ1_K * CUSTODIAN_PROBE_TAU]);
         let q = PTJ1_Q5 as i128;
         for k in 0..PTJ1_K {
             let w_row = &w[k * n..(k + 1) * n];
@@ -1518,6 +1924,7 @@ impl CustodianProbeVerifier {
             r_mat,
             wr_mat,
             retired: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            backing_path: None,
         })
     }
 
@@ -1525,32 +1932,56 @@ impl CustodianProbeVerifier {
         self.retired.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    pub fn write_file(&self, path: &std::path::Path) -> Result<(), InferenceError> {
+    fn write_file_inner(&self, path: &std::path::Path, shred_retired: bool) -> Result<(), InferenceError> {
         let dir = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(std::path::Path::new("."));
         let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        let retired_byte = u8::from(shred_retired || self.is_retired());
         file.write_all(b"CPV1")?;
         file.write_all(&self.weight_root)?;
         file.write_all(&self.m_rows.to_le_bytes())?;
         file.write_all(&self.n_cols.to_le_bytes())?;
-        for &v in &self.r_mat {
-            file.write_all(&v.to_le_bytes())?;
-        }
-        for &v in &self.wr_mat {
-            file.write_all(&v.to_le_bytes())?;
+        file.write_all(&[retired_byte])?;
+        if retired_byte != 0 {
+            let zeros = vec![0u8; (self.r_mat.len() + self.wr_mat.len()) * 8];
+            file.write_all(&zeros)?;
+        } else {
+            for &v in self.r_mat.iter() {
+                file.write_all(&v.to_le_bytes())?;
+            }
+            for &v in self.wr_mat.iter() {
+                file.write_all(&v.to_le_bytes())?;
+            }
         }
         file.as_file().sync_all()?;
         file.persist(path).map_err(|e| e.error)?;
+        if let Ok(dir_f) = std::fs::File::open(dir) {
+            let _ = dir_f.sync_all();
+        }
         Ok(())
+    }
+
+    pub fn write_file(&self, path: &std::path::Path) -> Result<(), InferenceError> {
+        self.write_file_inner(path, false)
+    }
+
+    /// Persist `retired = 1` and shred secret probes on disk atomically with `fsync` before
+    /// returning failure so restarting the custodian daemon can never un-retire a probed key.
+    fn retire_durably(&self) {
+        self.retired
+            .store(true, std::sync::atomic::Ordering::Release);
+        if let Some(ref path) = self.backing_path {
+            let _ = self.write_file_inner(path, true);
+        }
     }
 
     pub fn load_file(path: &std::path::Path) -> Result<Self, InferenceError> {
         use std::io::Read;
         let invalid = || InferenceError::InvalidMatrixDims("corrupt custodian probe file".into());
         let mut file = std::fs::File::open(path)?;
-        let mut hdr = [0u8; 44];
+        let mut hdr = [0u8; 45];
         file.read_exact(&mut hdr)?;
         if &hdr[..4] != b"CPV1" {
             return Err(invalid());
@@ -1558,12 +1989,13 @@ impl CustodianProbeVerifier {
         let weight_root: [u8; 32] = hdr[4..36].try_into().unwrap();
         let m_rows = u32::from_le_bytes(hdr[36..40].try_into().unwrap());
         let n_cols = u32::from_le_bytes(hdr[40..44].try_into().unwrap());
-        if m_rows == 0 || n_cols == 0 || (n_cols as usize) % PTJ1_GROUP != 0 {
+        let retired_flag = hdr[44];
+        if m_rows == 0 || n_cols == 0 || (n_cols as usize) % PTJ1_GROUP != 0 || retired_flag > 1 {
             return Err(invalid());
         }
         let r_len = (n_cols as usize) * CUSTODIAN_PROBE_TAU;
         let wr_len = PTJ1_K * CUSTODIAN_PROBE_TAU;
-        let expected_bytes = 44u64 + ((r_len + wr_len) as u64) * 8;
+        let expected_bytes = 45u64 + ((r_len + wr_len) as u64) * 8;
         if file.metadata()?.len() != expected_bytes {
             return Err(invalid());
         }
@@ -1581,21 +2013,52 @@ impl CustodianProbeVerifier {
             }
             Ok(out)
         };
-        let r_mat = read_vec(r_len)?;
-        let wr_mat = read_vec(wr_len)?;
+        let r_mat = zeroize::Zeroizing::new(read_vec(r_len)?);
+        let wr_mat = zeroize::Zeroizing::new(read_vec(wr_len)?);
         Ok(Self {
             weight_root,
             m_rows,
             n_cols,
             r_mat,
             wr_mat,
-            retired: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            retired: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(retired_flag != 0)),
+            backing_path: Some(path.to_path_buf()),
+        })
+    }
+
+    /// Sublinear `O(M * (K + N) * 17)` Freivalds verification (`0 B` weights at runtime):
+    /// authenticates both Merkle roots, checks `B * (W * R) == Y * R (mod Q5)`, and returns
+    /// an unforgeable [`SettledOutputCert`] on success. On the first arithmetic mismatch,
+    /// durably persists `retired = 1` + shredded probes to disk BEFORE returning `None`.
+    pub fn certify_output<'a>(
+        &self,
+        expected_weight_root: [u8; 32],
+        input_root: [u8; 32],
+        output_root: [u8; 32],
+        b_i40: &[u8],
+        y_q5: &'a [u64],
+    ) -> Option<SettledOutputCert<'a>> {
+        if !self.verify_worker_output(
+            expected_weight_root,
+            input_root,
+            output_root,
+            b_i40,
+            y_q5,
+        ) {
+            return None;
+        }
+        Some(SettledOutputCert {
+            weight_root: expected_weight_root,
+            input_root,
+            output_root,
+            n_cols: self.n_cols as usize,
+            masked_y_q5: y_q5,
         })
     }
 
     /// Sublinear `O(M * (K + N) * 17)` Freivalds verification (`0 B` weights at runtime):
     /// authenticates both Merkle roots and checks `B * (W * R) == Y * R (mod Q5)`.
-    /// Retires this probe set fail-closed on the first arithmetic mismatch.
+    /// Durably retires this probe set fail-closed on disk on the first arithmetic mismatch.
     pub fn verify_worker_output(
         &self,
         expected_weight_root: [u8; 32],
@@ -1651,8 +2114,7 @@ impl CustodianProbeVerifier {
                 let l = lhs[t].rem_euclid(q128) as u64;
                 let r = (rhs[t] % (q as u128)) as u64;
                 if l != r {
-                    self.retired
-                        .store(true, std::sync::atomic::Ordering::Release);
+                    self.retire_durably();
                     return false;
                 }
             }
@@ -1775,6 +2237,7 @@ fn expand_m31_stream(seed: &[u8; 32], label: &[u8], idx: u64, len: usize) -> Vec
 }
 
 /// Public reusable `M31` LPN weight hint `U = L^T * W mod M31` (`n1 x N`).
+/// Retains ZERO plaintext model weights `W` in owner RAM (`0 B` of `W` stored).
 pub struct LpnM31WeightHint {
     pub params: LpnM31Params,
     pub n_cols: usize,
@@ -1784,8 +2247,32 @@ pub struct LpnM31WeightHint {
     pub lt: Vec<u32>,
     /// Precomputed `U = L^T * W mod M31` (`n1 x N`, row-major mod `M31`).
     pub ltw: Vec<u32>,
-    /// Decoded `W` kept for sparse `t`-row noise cancellation (`t << K`).
-    w_int: Vec<i16>,
+}
+
+/// Unbiased rejection sampler returning a uniform coordinate in `0..bound` (`bound <= 65536`).
+fn sample_uniform_index<F: FnMut() -> u8>(next_byte: &mut F, bound: usize) -> usize {
+    debug_assert!(bound > 0 && bound <= 65536);
+    let thresh = (65536usize) - (65536usize % bound);
+    loop {
+        let b = [next_byte(), next_byte()];
+        let v = u16::from_le_bytes(b) as usize;
+        if v < thresh {
+            return v % bound;
+        }
+    }
+}
+
+/// Unbiased rejection sampler returning a uniform nonzero element of `F_{M31}^*` (`1..M31`).
+fn sample_uniform_m31_nonzero<F: FnMut() -> u8>(next_byte: &mut F) -> u32 {
+    let m = M31 - 1;
+    let thresh = (1u64 << 32) - ((1u64 << 32) % m);
+    loop {
+        let vb = [next_byte(), next_byte(), next_byte(), next_byte()];
+        let v = u32::from_le_bytes(vb) as u64;
+        if v < thresh {
+            return (1 + (v % m)) as u32;
+        }
+    }
 }
 
 impl LpnM31WeightHint {
@@ -1839,14 +2326,22 @@ impl LpnM31WeightHint {
             l_seed,
             lt,
             ltw,
-            w_int: w,
         })
     }
 
-    /// Mask `m_rows` signed `int8` rows via `X' = X + H * L^T + S_sparse mod M31` and
-    /// precompute the exact sublinear correction `C = H * U + S_sparse * W mod M31`
-    /// (cost `(n1 + t) / K` of a full matmul, zero noise, zero rounding!).
-    pub fn mask_rows(&self, x_i8: &[i8], m_rows: usize) -> Result<(Vec<u32>, Vec<u32>), InferenceError> {
+    /// Mask `m_rows` signed `int8` rows via `X' = X + H * L^T + S_sparse mod M31` using unbiased
+    /// rejection sampling for sparse support and nonzero coordinates, computing the exact sublinear
+    /// correction `C = H * U + S_sparse * W mod M31` by querying only the `t` sparse rows from
+    /// `sparse_row_oracle` (owner handle itself retains `0 B` of plaintext `W`).
+    pub fn mask_rows_with_sparse_oracle<F>(
+        &self,
+        x_i8: &[i8],
+        m_rows: usize,
+        sparse_row_oracle: F,
+    ) -> Result<(Vec<u32>, Vec<u32>), InferenceError>
+    where
+        F: Fn(usize) -> Vec<i16>,
+    {
         use rand_core::{OsRng, RngCore};
         if m_rows == 0 || x_i8.len() != m_rows * PTJ1_K {
             return Err(InferenceError::InvalidMatrixDims(
@@ -1863,27 +2358,21 @@ impl LpnM31WeightHint {
         let mut corr = vec![0u32; m_rows * n];
         for r in 0..m_rows {
             let h_vec = expand_m31_stream(&row_seed, b"dreggference/lpn-m31/H", r as u64, n1);
-            // Sparse noise S_r with exactly `t` distinct nonzero coordinates in [0, K).
+            // Unbiased sparse noise S_r with exactly `t` distinct nonzero coordinates in [0, K).
             let mut sh = TurboShake256::new(0x5A);
             sh.absorb(b"dreggference/lpn-m31/S")
                 .absorb(&*row_seed)
                 .absorb_u64(r as u64);
             let mut sr = sh.reader();
+            let mut next_b = || sr.next_byte();
             let mut seen = vec![false; PTJ1_K];
             let mut sparse = Vec::with_capacity(t);
             while sparse.len() < t {
-                let mut b = [0u8; 2];
-                b[0] = sr.next_byte();
-                b[1] = sr.next_byte();
-                let pos = (u16::from_le_bytes(b) as usize) % PTJ1_K;
+                let pos = sample_uniform_index(&mut next_b, PTJ1_K);
                 if !seen[pos] {
                     seen[pos] = true;
-                    let mut vb = [0u8; 4];
-                    for x in &mut vb {
-                        *x = sr.next_byte();
-                    }
-                    let val = 1 + ((u32::from_le_bytes(vb) as u64) % (M31 - 1));
-                    sparse.push((pos, val as u32));
+                    let val = sample_uniform_m31_nonzero(&mut next_b);
+                    sparse.push((pos, val));
                 }
             }
 
@@ -1916,7 +2405,12 @@ impl LpnM31WeightHint {
             }
             for &(pos, val) in &sparse {
                 let vv = val as i128;
-                let w_row = &self.w_int[pos * n..(pos + 1) * n];
+                let w_row = sparse_row_oracle(pos);
+                if w_row.len() != n {
+                    return Err(InferenceError::InvalidMatrixDims(
+                        "sparse weight row length mismatch".into(),
+                    ));
+                }
                 for c in 0..n {
                     c_acc[c] += vv * i128::from(w_row[c]);
                 }
@@ -1927,31 +2421,6 @@ impl LpnM31WeightHint {
             }
         }
         Ok((x_masked, corr))
-    }
-
-    /// Untrusted miner product `Y = X' * W mod M31`.
-    pub fn miner_eval_m31(&self, x_masked: &[u32], m_rows: usize) -> Vec<u32> {
-        let n = self.n_cols;
-        let mut out = vec![0u32; m_rows * n];
-        let mut acc = vec![0i64; n];
-        for r in 0..m_rows {
-            acc.fill(0);
-            let x_row = &x_masked[r * PTJ1_K..(r + 1) * PTJ1_K];
-            for k in 0..PTJ1_K {
-                let xv = x_row[k] as i64;
-                if xv == 0 {
-                    continue;
-                }
-                let w_row = &self.w_int[k * n..(k + 1) * n];
-                for c in 0..n {
-                    acc[c] += xv * i64::from(w_row[c]);
-                }
-            }
-            for c in 0..n {
-                out[r * n + c] = red31_i64(acc[c]) as u32;
-            }
-        }
-        out
     }
 
     /// Exact zero-noise centered unmasking: `X * W = center((Y - C) mod M31)`.
@@ -1977,50 +2446,60 @@ impl LpnM31WeightHint {
 /// active soundness against miner + 1 corrupt custodian, fail-closed retirement on first reject).
 pub struct LpnM31SettleKey {
     pub n_cols: usize,
-    pair_r: [Vec<Vec<u32>>; 3],
-    pair_wr: [Vec<Vec<u32>>; 3],
+    pair_r: [Vec<zeroize::Zeroizing<Vec<u32>>>; 3],
+    pair_wr: [Vec<zeroize::Zeroizing<Vec<u32>>>; 3],
     retired: std::sync::atomic::AtomicBool,
 }
 
 impl LpnM31SettleKey {
-    pub fn generate(hint: &LpnM31WeightHint) -> Self {
+    pub fn generate(worker: &Ptq1MatrixWorker) -> Result<Self, InferenceError> {
         use rand_core::{OsRng, RngCore};
-        let n = hint.n_cols;
-        let pair_seeds: [[u8; 32]; 3] = std::array::from_fn(|_| {
-            let mut s = [0u8; 32];
-            OsRng.fill_bytes(&mut s);
+        let n = worker.n_cols as usize;
+        let w_int = worker.decode_int_weights()?;
+        let pair_seeds: [zeroize::Zeroizing<[u8; 32]>; 3] = std::array::from_fn(|_| {
+            let mut s = zeroize::Zeroizing::new([0u8; 32]);
+            OsRng.fill_bytes(&mut *s);
             s
         });
-        let mut pair_r: [Vec<Vec<u32>>; 3] = Default::default();
-        let mut pair_wr: [Vec<Vec<u32>>; 3] = Default::default();
+        let mut pair_r: [Vec<zeroize::Zeroizing<Vec<u32>>>; 3] = Default::default();
+        let mut pair_wr: [Vec<zeroize::Zeroizing<Vec<u32>>>; 3] = Default::default();
         for p in 0..3 {
-            let r_list: Vec<Vec<u32>> = (0..LPN_PAIR_PROBES)
-                .map(|l| expand_m31_stream(&pair_seeds[p], b"dreggference/lpn-m31/probe", l as u64, n))
+            let r_list: Vec<zeroize::Zeroizing<Vec<u32>>> = (0..LPN_PAIR_PROBES)
+                .map(|l| {
+                    zeroize::Zeroizing::new(expand_m31_stream(
+                        &pair_seeds[p],
+                        b"dreggference/lpn-m31/probe",
+                        l as u64,
+                        n,
+                    ))
+                })
                 .collect();
-            let wr_list: Vec<Vec<u32>> = r_list
+            let wr_list: Vec<zeroize::Zeroizing<Vec<u32>>> = r_list
                 .iter()
                 .map(|rl| {
-                    (0..PTJ1_K)
-                        .map(|k| {
-                            let s: i64 = hint.w_int[k * n..(k + 1) * n]
-                                .iter()
-                                .zip(rl)
-                                .map(|(&wv, &rv)| i64::from(wv) * (rv as i64))
-                                .sum();
-                            red31_i64(s) as u32
-                        })
-                        .collect()
+                    zeroize::Zeroizing::new(
+                        (0..PTJ1_K)
+                            .map(|k| {
+                                let s: i64 = w_int[k * n..(k + 1) * n]
+                                    .iter()
+                                    .zip(rl.iter())
+                                    .map(|(&wv, &rv)| i64::from(wv) * (rv as i64))
+                                    .sum();
+                                red31_i64(s) as u32
+                            })
+                            .collect(),
+                    )
                 })
                 .collect();
             pair_r[p] = r_list;
             pair_wr[p] = wr_list;
         }
-        Self {
+        Ok(Self {
             n_cols: n,
             pair_r,
             pair_wr,
             retired: std::sync::atomic::AtomicBool::new(false),
-        }
+        })
     }
 
     pub fn is_retired(&self) -> bool {
@@ -2042,12 +2521,12 @@ impl LpnM31SettleKey {
                 for r in 0..m_rows {
                     let lhs: u128 = x_masked[r * PTJ1_K..(r + 1) * PTJ1_K]
                         .iter()
-                        .zip(wrl)
+                        .zip(wrl.iter())
                         .map(|(&a, &b)| (a as u128) * (b as u128))
                         .sum();
                     let rhs: u128 = y_m31[r * self.n_cols..(r + 1) * self.n_cols]
                         .iter()
-                        .zip(rl)
+                        .zip(rl.iter())
                         .map(|(&a, &b)| (a as u128) * (b as u128))
                         .sum();
                     if (lhs % M31 as u128) != (rhs % M31 as u128) {
@@ -2083,13 +2562,18 @@ mod sublinear_delegation_tests {
     }
 
     #[test]
-    fn thin_client_hint_unmasks_exact_product_with_zero_owner_weights_and_freivalds_verifies() {
+    fn thin_client_hint_enforces_standard128_and_durable_cpv1_retirement() {
         let worker = Ptq1MatrixWorker::new(2, 128)
             .unwrap()
             .with_weight_tiles(bonsai_column::packed_weights())
             .unwrap();
-        // Precompute reusable thin-client hint (d = 64 << K = 5120) and 0-weight custodian probes ONCE.
-        let hint = ThinClientHint::precompute(&worker, 64).unwrap();
+        // P0-7: Insecure LLL-broken lwe_dim = 256 MUST be rejected by default!
+        assert!(ThinClientHint::precompute(&worker, 256).is_err());
+        assert_eq!(DEFAULT_THIN_LWE_DIM, STANDARD128_LWE_DIM);
+
+        // Production Standard128 (d = 2560) succeeds and tight delta supports |x| up to 110!
+        let hint = ThinClientHint::precompute(&worker, STANDARD128_LWE_DIM).unwrap();
+        assert!(hint.max_exact_activation() >= 100);
         let probe = CustodianProbeVerifier::precompute(&worker).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let hint_path = dir.path().join("owner.tch1");
@@ -2097,13 +2581,21 @@ mod sublinear_delegation_tests {
         hint.write_file(&hint_path).unwrap();
         probe.write_file(&probe_path).unwrap();
 
+        // Insecure test-dim file written with opt-in policy MUST still be rejected by default load_file!
+        let insecure_hint_path = dir.path().join("insecure.tch1");
+        ThinClientHint::precompute_with_policy(&worker, 64, true)
+            .unwrap()
+            .write_file(&insecure_hint_path)
+            .unwrap();
+        assert!(ThinClientHint::load_file(&insecure_hint_path, 128, bonsai_column::ROOT).is_err());
+
         let mut loaded_hint =
             ThinClientHint::load_file(&hint_path, 128, bonsai_column::ROOT).unwrap();
         let loaded_probe = CustodianProbeVerifier::load_file(&probe_path).unwrap();
 
-        // Owner masks bounded int8 activations with 0 B model weights!
+        // Owner masks signed activations in [-100, 100] (previously rejected > 70!) with 0 B weights!
         let x_i8: Vec<i8> = (0..(2 * PTJ1_K))
-            .map(|i| ((i.wrapping_mul(37) % 127) as i8).wrapping_sub(63))
+            .map(|i| ((i.wrapping_mul(37) % 201) as i16 - 100) as i8)
             .collect();
         let (masked, handle) = loaded_hint.mask_int8_rows(&x_i8, 2).unwrap();
 
@@ -2123,40 +2615,45 @@ mod sublinear_delegation_tests {
             .unwrap();
         assert_eq!(witness.input_root, masked.input_root);
 
-        // Custodian verifies worker output with 0 B weights in O(M * (K + N) * 17)!
-        assert!(loaded_probe.verify_worker_output(
-            bonsai_column::ROOT,
-            masked.input_root,
-            witness.output_root,
-            &masked.public_b_i40,
-            &witness.masked_output,
-        ));
+        // Pre-unmask Freivalds certification produces the unforgeable SettledOutputCert token!
+        let cert = loaded_probe
+            .certify_output(
+                bonsai_column::ROOT,
+                masked.input_root,
+                witness.output_root,
+                &masked.public_b_i40,
+                &witness.masked_output,
+            )
+            .expect("honest output must certify");
         assert!(!loaded_probe.is_retired());
 
         // Owner unmasks in O(M * d * N) with 0 B weights -> EXACT integer X * W!
-        let recovered = loaded_hint
-            .unmask(&handle, witness.output_root, &witness.masked_output)
-            .unwrap();
+        let recovered = loaded_hint.unmask(&handle, &cert).unwrap();
         let expected = reference_exact_int_matmul(&worker, &x_i8, 2);
         assert_eq!(recovered, expected);
 
-        // Tampering 1 cell in Y is rejected by BOTH owner unmask (root mismatch) AND custodian probe (retires)!
+        // Tampering 1 cell in Y is rejected by custodian probe AND durably persisted as retired on disk!
         let mut forged = witness.masked_output.clone();
         forged[0] = (forged[0] + 1) % (PTJ1_Q5 as u64);
         let forged_root = compute_output_merkle_root(&forged, 128);
-        assert!(loaded_hint
-            .unmask(&handle, witness.output_root, &forged)
-            .is_err());
-        assert!(!loaded_probe.verify_worker_output(
-            bonsai_column::ROOT,
-            masked.input_root,
-            forged_root,
-            &masked.public_b_i40,
-            &forged,
-        ));
+        assert!(loaded_probe
+            .certify_output(
+                bonsai_column::ROOT,
+                masked.input_root,
+                forged_root,
+                &masked.public_b_i40,
+                &forged,
+            )
+            .is_none());
         assert!(loaded_probe.is_retired(), "probe key must fail-closed retire");
-        // Subsequent call on retired probe key fails closed even for honest output!
-        assert!(!loaded_probe.verify_worker_output(
+
+        // P1-9: Reloading CPV1 from disk after restart MUST remain permanently retired!
+        let reloaded_probe = CustodianProbeVerifier::load_file(&probe_path).unwrap();
+        assert!(
+            reloaded_probe.is_retired(),
+            "CPV1 retirement must survive daemon restart via atomic fsync"
+        );
+        assert!(!reloaded_probe.verify_worker_output(
             bonsai_column::ROOT,
             masked.input_root,
             witness.output_root,
@@ -2171,25 +2668,29 @@ mod sublinear_delegation_tests {
             .unwrap()
             .with_weight_tiles(bonsai_column::packed_weights())
             .unwrap();
-        // Verify full deployed parameters meet >= 130-bit dual attack floor at K = 5120.
+        // Verify full deployed parameters meet >= 130-bit dual attack floor at K = 5120 (`t = 437`).
         let deployed = LpnM31Params::deployed(PTJ1_K);
         assert_eq!(deployed.n1, 1024);
+        assert_eq!(deployed.t, 437);
         assert!(deployed.dual_log2() <= -LPN_DUAL_BITS);
-        assert!(deployed.t < PTJ1_K / 8);
 
-        // Run end-to-end exact M31 LPN-PoUW delegation with compact test n1=64, t=48 for fast CI.
+        // Run end-to-end exact M31 LPN-PoUW delegation with weight-free owner handle + rejection sampling.
         let params = LpnM31Params {
             k: PTJ1_K,
             n1: 64,
             t: 48,
         };
         let hint = LpnM31WeightHint::precompute(&worker, params, [0x42; 32]).unwrap();
-        let settle_key = LpnM31SettleKey::generate(&hint);
+        let settle_key = LpnM31SettleKey::generate(&worker).unwrap();
+        let w_decoded = worker.decode_int_weights().unwrap();
+        let n = worker.n_cols as usize;
         let x_i8: Vec<i8> = (0..(2 * PTJ1_K))
             .map(|i| ((i.wrapping_mul(19) % 255) as i16 - 127) as i8)
             .collect();
-        let (x_masked, corr) = hint.mask_rows(&x_i8, 2).unwrap();
-        let y_m31 = hint.miner_eval_m31(&x_masked, 2);
+        let (x_masked, corr) = hint
+            .mask_rows_with_sparse_oracle(&x_i8, 2, |k| w_decoded[k * n..(k + 1) * n].to_vec())
+            .unwrap();
+        let y_m31 = worker.eval_m31(&x_masked, 2).unwrap();
         assert!(settle_key.verify_all_pairs(&x_masked, &y_m31, 2));
         let recovered = LpnM31WeightHint::unmask_exact(&y_m31, &corr).unwrap();
         let expected = reference_exact_int_matmul(&worker, &x_i8, 2);

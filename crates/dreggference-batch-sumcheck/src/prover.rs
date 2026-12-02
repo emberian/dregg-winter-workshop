@@ -741,6 +741,38 @@ impl StaticWeightCommitment {
         Self::from_weights(v_p, v_k, v_n, weights_i64, crs_seed)
     }
 
+    /// Commit a real `PTQ1_0` matrix with arbitrary positive dimensions `(dim_k, dim_n)`
+    /// (for example `K = 5120`, zero-padded to `1 << v_k = 8192`) into a succinct static
+    /// `Ring71 + OuterLab` Ajtai commitment (`WOPN` v3, zero plaintext weights on-chain).
+    /// `weights_p_k_n` has shape `[p_len][dim_k][dim_n]` in `(p, k, n)` row-major order.
+    pub fn from_ptq1_padded(
+        v_p: u8,
+        dim_k: usize,
+        dim_n: usize,
+        weights_p_k_n: &[i64],
+        crs_seed: [u8; 32],
+    ) -> Self {
+        let p_len = 1usize << v_p;
+        assert!(dim_k > 0 && dim_n > 0);
+        assert_eq!(weights_p_k_n.len(), p_len * dim_k * dim_n);
+        let k_pad = dim_k.next_power_of_two();
+        let n_pad = dim_n.next_power_of_two();
+        let v_k = k_pad.trailing_zeros() as u8;
+        let v_n = n_pad.trailing_zeros() as u8;
+        let mut padded = vec![0i64; p_len * k_pad * n_pad];
+        for p in 0..p_len {
+            for k in 0..dim_k {
+                for n in 0..dim_n {
+                    let w = weights_p_k_n[(p * dim_k + k) * dim_n + n];
+                    assert!(w.unsigned_abs() <= 128, "PTQ1_0 weight must satisfy |w| <= 128");
+                    let idx = p | (k << v_p) | (n << (v_p + v_k));
+                    padded[idx] = w;
+                }
+            }
+        }
+        Self::from_weights(v_p, v_k, v_n, padded, crs_seed)
+    }
+
     /// Commit an explicit `PTQ1_0` integer weight tensor ONCE via `Ring71 + OuterLab` round 0!
     pub fn from_weights(
         v_p: u8,
@@ -799,11 +831,7 @@ impl StaticWeightCommitment {
             (TCommitMsg::Direct(blocks_t), Vec::new())
         };
         let t0_bytes = t0_msg.to_bytes();
-        let encoded: Vec<_> = weights_i64
-            .iter()
-            .flat_map(|&w| (w as i16).to_le_bytes())
-            .collect();
-        let weight_commit_root = static_weight_commit_root(&crs_seed, &plan, &t0_bytes, &encoded);
+        let weight_commit_root = static_weight_commit_root(&crs_seed, &plan, &t0_bytes);
 
         Self {
             v_p,
@@ -884,7 +912,8 @@ impl StaticWeightCommitment {
         let lane: Vec<Ring71Ntt> = lane_coeff.iter().map(|c| c.to_ntt()).collect();
 
         let raw_proof = self.prove_relation(tr, rhs, lane);
-        // Pack `WOPN || crs_seed || trace_y[0..5] || plan || signed_i16_weights || raw_proof`.
+        // Succinct `WOPN` v3 wire format (ZERO plaintext weights uploaded on-chain):
+        // `WOPN || crs_seed || trace_y[0..5] || plan || raw_proof`.
         let mut out = Vec::with_capacity(4 + 32 + 5 * RING71_WIRE_BYTES + 256 + raw_proof.len());
         out.extend_from_slice(&WOPEN_STMT_MAGIC);
         out.extend_from_slice(&self.crs.seed);
@@ -892,9 +921,6 @@ impl StaticWeightCommitment {
             out.extend_from_slice(&y.to_wire_bytes());
         }
         write_plan_to(&self.plan, &mut out);
-        for &w in &self.weights_i64 {
-            out.extend_from_slice(&i16::try_from(w).expect("bounded weight").to_le_bytes());
-        }
         out.extend_from_slice(&raw_proof);
         out
     }
@@ -1142,29 +1168,72 @@ impl DenseBatchMatmul {
         weights_i64: &[i64],
         seed: u64,
     ) -> Self {
+        let len = (1usize << v_p) * (1usize << v_m) * (1usize << v_k);
+        let mut st = seed.wrapping_add(0xD1B5_4A32_D192_ED03);
+        let half_q5 = (Q5 / 2) as i64;
+        // Centered signed ciphertext residues in `[-Q5/2, Q5/2)` matching `hfhss` `B_c`.
+        let b_i64 = (0..len)
+            .map(|_| {
+                st = st
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (st % Q5) as i64 - half_q5
+            })
+            .collect::<Vec<_>>();
+        Self::from_activations(v_p, v_m, v_k, v_n, num_users, &b_i64, weights_i64)
+            .expect("sampled activations are centered mod Q5")
+    }
+
+    /// Decode the canonical little-endian `Fp61` words of `B_c` (the `batch_b_root` preimage
+    /// that users publish) and compute the exact batch product against `weights_i64`.
+    /// Returns `None` for a wrong length, non-canonical words, or entries outside `[-Q5/2, Q5/2]`
+    /// (the bound `IX_VERIFY_IO_MATRICES` enforces on-chain).
+    pub fn from_b_c_bytes(
+        dims: [u8; 4],
+        num_users: u32,
+        b_c_bytes: &[u8],
+        weights_i64: &[i64],
+    ) -> Option<Self> {
+        let [v_p, v_m, v_k, v_n] = dims;
+        let len = 1usize
+            .checked_shl(v_p as u32 + v_m as u32 + v_k as u32)
+            .filter(|_| (v_p as usize + v_m as usize + v_k as usize) < 40)?;
+        if b_c_bytes.len() != len.checked_mul(8)? {
+            return None;
+        }
+        let b_i64 = b_c_bytes
+            .chunks_exact(8)
+            .map(|w| Fp::from_bytes(w.try_into().unwrap()).map(Fp::centered))
+            .collect::<Option<Vec<_>>>()?;
+        Self::from_activations(v_p, v_m, v_k, v_n, num_users, &b_i64, weights_i64)
+    }
+
+    /// Compute `Y_c = (B_c W) mod Q5` and `Z_wrap = floor((B_c W) / Q5)` exactly over `Z` for
+    /// centered activations `b_i64` (indexed `p | (m << v_p) | (k << (v_p + v_m))`).
+    pub fn from_activations(
+        v_p: u8,
+        v_m: u8,
+        v_k: u8,
+        v_n: u8,
+        num_users: u32,
+        b_i64: &[i64],
+        weights_i64: &[i64],
+    ) -> Option<Self> {
         let p_len = 1usize << v_p;
         let m_len = 1usize << v_m;
         let k_len = 1usize << v_k;
         let n_len = 1usize << v_n;
-        assert_eq!(weights_i64.len(), p_len * k_len * n_len);
-
-        let mut st = seed.wrapping_add(0xD1B5_4A32_D192_ED03);
-        let mut next = || -> u64 {
-            st = st
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            st
-        };
-
-        let mut b_i64 = vec![0i64; p_len * m_len * k_len];
-        let mut b_c = vec![Fp::ZERO; p_len * m_len * k_len];
         let half_q5 = (Q5 / 2) as i64;
-        for idx in 0..b_i64.len() {
-            // Centered signed ciphertext residue in `[-Q5/2, Q5/2)` matching `hfhss` `B_c`.
-            let raw = (next() % Q5) as i64 - half_q5;
-            b_i64[idx] = raw;
-            b_c[idx] = Fp::from_signed(raw);
+        if num_users == 0
+            || num_users as usize > m_len
+            || weights_i64.len() != p_len * k_len * n_len
+            || b_i64.len() != p_len * m_len * k_len
+            || b_i64.iter().any(|b| b.unsigned_abs() > half_q5 as u64)
+            || weights_i64.iter().any(|w| w.unsigned_abs() > 128)
+        {
+            return None;
         }
+        let b_c: Vec<Fp> = b_i64.iter().map(|&b| Fp::from_signed(b)).collect();
 
         let mut y_c = vec![Fp::ZERO; p_len * m_len * n_len];
         let mut z_wrap = vec![Fp::ZERO; p_len * m_len * n_len];
@@ -1184,12 +1253,12 @@ impl DenseBatchMatmul {
                     debug_assert_eq!(y + q5_128 * z, sum);
                     let out_idx = p | (m << v_p) | (n << (v_p + v_m));
                     y_c[out_idx] = Fp::new(y as u64);
-                    z_wrap[out_idx] = Fp::from_signed(i64::try_from(z).unwrap());
+                    z_wrap[out_idx] = Fp::from_signed(i64::try_from(z).ok()?);
                 }
             }
         }
 
-        Self {
+        Some(Self {
             v_p,
             v_m,
             v_k,
@@ -1198,7 +1267,7 @@ impl DenseBatchMatmul {
             b_c,
             y_c,
             z_wrap,
-        }
+        })
     }
 
     pub fn dims(&self) -> [u8; 4] {
@@ -1527,32 +1596,84 @@ pub fn standalone_fixture(n0: usize) -> Vec<u8> {
 
 #[cfg(test)]
 #[test]
-fn opening_checks_each_signed_weight_at_the_bound() {
+fn succinct_wopn_v3_verifies_honest_and_rejects_forged_eval_or_padded_k() {
     use crate::zero_copy_olab::{
         init_static_weight_opening, required_state_size_for_proof, step_zero_copy,
     };
-    for weight in [-129, -128, 128, 129] {
-        let table =
-            StaticWeightCommitment::commit_coefficients(0, 1, 0, vec![weight; 2], [23; 32], None);
-        let point = [Ext5::ONE];
-        let value = Ext5::ONE.mul_base(Fp::from_signed(weight));
-        let proof = table.prove_opening(&point, value);
-        let mut state = vec![0; required_state_size_for_proof(&proof).unwrap()];
-        let digest = [9; 32];
+    // 1. Succinct `WOPN` v3 with non-power-of-2 padded K = 5 -> 8 (`v_k = 3`, `v_n = 2`, 32 weights):
+    let weights_5x4: Vec<i64> = (0..20).map(|i| (i as i64 % 5) - 2).collect();
+    let table = StaticWeightCommitment::from_ptq1_padded(0, 5, 4, &weights_5x4, [23; 32]);
+    assert_eq!((table.v_p, table.v_k, table.v_n), (0, 3, 2));
+    let v_w = 5usize;
+    let point = [
+        Ext5::from_base(Fp::new(3)),
+        Ext5::from_base(Fp::new(7)),
+        Ext5::from_base(Fp::new(11)),
+        Ext5::from_base(Fp::new(13)),
+        Ext5::from_base(Fp::new(17)),
+    ];
+    let eq_tbl = build_eq_table(&point);
+    let mut value = Ext5::ZERO;
+    for (idx, &w) in table.weights_i64.iter().enumerate() {
+        value += eq_tbl[idx].mul_base(Fp::from_signed(w));
+    }
+    let proof = table.prove_opening(&point, value);
+    let mut state = vec![0; required_state_size_for_proof(&proof).unwrap()];
+    let digest = [9; 32];
+    init_static_weight_opening(
+        &mut state,
+        &[1; 32],
+        &table.weight_commit_root,
+        v_w,
+        &point,
+        value,
+        &digest,
+        &proof,
+    )
+    .unwrap();
+    let mut verified = false;
+    for _ in 0..128 {
+        if step_zero_copy(&mut state, &digest, &proof, 4).unwrap() {
+            verified = true;
+            break;
+        }
+    }
+    assert!(verified, "honest succinct WOPN v3 opening must verify");
+
+    // 2. Forging `w_eval` against the same static Ajtai commitment MUST fail!
+    let forged_value = value + Ext5::ONE;
+    let mut bad_state = vec![0; required_state_size_for_proof(&proof).unwrap()];
+    assert!(
         init_static_weight_opening(
-            &mut state,
+            &mut bad_state,
             &[1; 32],
             &table.weight_commit_root,
-            1,
+            v_w,
+            &point,
+            forged_value,
+            &digest,
+            &proof,
+        )
+        .is_err(),
+        "forged w_eval must be rejected by trace check"
+    );
+
+    // 3. Wrong `weight_commit_root` MUST fail!
+    let mut wrong_root = table.weight_commit_root;
+    wrong_root[0] ^= 1;
+    let mut bad_state2 = vec![0; required_state_size_for_proof(&proof).unwrap()];
+    assert!(
+        init_static_weight_opening(
+            &mut bad_state2,
+            &[1; 32],
+            &wrong_root,
+            v_w,
             &point,
             value,
             &digest,
             &proof,
         )
-        .unwrap();
-        assert_eq!(
-            step_zero_copy(&mut state, &digest, &proof, 1).is_ok(),
-            (-128..=128).contains(&weight)
-        );
-    }
+        .is_err(),
+        "mismatched static weight commitment root must be rejected"
+    );
 }

@@ -36,119 +36,118 @@ window.DREGG_FIXTURES = {
 },
   "ring71":{
   "filename": "ring71_outer_lab_r1.bin",
-  "size_bytes": 7726,
-  "sha256": "9af54b4f61ddd62183e6b2492a8a510351d1d433f6affaa096c4a87858a8cad6",
+  "size_bytes": 8786,
+  "sha256": "becfae492055187f2a7c52dd51d72d3d5197c0d13c3a7678a10f4f38f505d6e2",
   "n0": 16,
-  "delta0": "<= 1.0045",
-  "total_steps": 31,
-  "max_step_cu": 893611,
-  "total_verify_cu": 20767106,
-  "upload_chunks": 9,
-  "close_cu": 9714,
+  "delta0": "<= 1.0045 (CHAL71_OP2_CEIL = 113)",
+  "total_steps": 30,
+  "max_step_cu": 726646,
+  "total_verify_cu": 14454485,
+  "upload_chunks": 12,
+  "close_cu": 205,
   "phases": [
     {
       "name": "InitLane",
-      "desc": "XofRng lane expansion (8 rings/step) + ProofBuffer freeze & buffer_digest commit",
+      "desc": "Zero-copy ZCLB (0 B heap) XofRng lane expansion + ProofBuffer digest commit",
       "steps": [
         0,
-        1
+        0
       ],
-      "cu_min": 266207,
-      "cu_max": 688653
+      "cu_min": 470941,
+      "cu_max": 470941
     },
     {
       "name": "InitAndJl",
       "desc": "olab/plan, olab/t-rnd, JlMatrix seed, l2 norm bound ||p||_2^2 <= 256 B^2",
       "steps": [
-        2,
-        2
+        1,
+        1
       ],
-      "cu_min": 315626,
-      "cu_max": 315626
+      "cu_min": 335518,
+      "cu_max": 335518
     },
     {
       "name": "JlBeta",
       "desc": "3 copies Tr(v_t) == <beta_t, p>, non-interleaved olab/jl-tr & gammas",
       "steps": [
-        3,
-        5
+        2,
+        4
       ],
-      "cu_min": 295412,
-      "cu_max": 482928
+      "cu_min": 246199,
+      "cu_max": 427236
     },
     {
       "name": "JlCombine",
-      "desc": "One JL block per transaction.",
+      "desc": "Batched JL blocks (48 quads/tx) in zero-copy ZCLB account (0 B heap)",
       "steps": [
-        6,
-        23
+        5,
+        16
       ],
-      "cu_min": 392283,
-      "cu_max": 893611
+      "cu_min": 433099,
+      "cu_max": 726646
     },
     {
       "name": "FinalInit",
-      "desc": "olab/h-rnd, C_{28,9} fold challenges, zero-NTT eval_folded_rhs & expected_t",
+      "desc": "olab/h-rnd, C_{28,9} fold challenges (CHAL71_OP2_CEIL=113), eval_folded_rhs & expected_t",
       "steps": [
-        24,
-        24
+        17,
+        19
       ],
-      "cu_min": 427628,
-      "cu_max": 427628
+      "cu_min": 116646,
+      "cu_max": 170467
     },
     {
       "name": "FinalUnpack",
       "desc": "Canonical Golomb-Rice unpack_l2_witness + ||z||_2^2 <= out_bound_sq",
       "steps": [
-        25,
-        25
+        20,
+        20
       ],
-      "cu_min": 419671,
-      "cu_max": 419671
+      "cu_min": 372169,
+      "cu_max": 372169
     },
     {
       "name": "FinalCols",
-      "desc": "CRT reductions and final equality checks.",
+      "desc": "CRT reductions and final equality checks reaching ZCLB.phase = 10 (Verified)",
       "steps": [
-        26,
-        30
+        21,
+        29
       ],
-      "cu_min": 421496,
-      "cu_max": 778019
+      "cu_min": 227085,
+      "cu_max": 476812
     }
   ],
   "step_cu": [
-    688653,
-    266207,
-    315626,
-    300805,
-    295412,
-    482928,
-    790814,
-    841723,
-    796510,
-    893611,
-    794715,
-    893206,
-    794341,
-    892853,
-    794048,
-    892582,
-    793686,
-    892205,
-    793359,
-    891875,
-    793015,
-    891519,
-    392283,
-    430123,
-    427628,
-    419671,
-    778019,
-    759359,
-    765522,
-    421496,
-    583312
+    470941,
+    335518,
+    259338,
+    246199,
+    427236,
+    628807,
+    677250,
+    726211,
+    726646,
+    628634,
+    726072,
+    725947,
+    726583,
+    628820,
+    726521,
+    644752,
+    433099,
+    170467,
+    116646,
+    162837,
+    372169,
+    476812,
+    452078,
+    451634,
+    451966,
+    451808,
+    458380,
+    458678,
+    465351,
+    227085
   ]
 }
 };

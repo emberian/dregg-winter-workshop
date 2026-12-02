@@ -5,6 +5,7 @@ import Dreggference.ColDispute
 import Dreggference.DarkFbaFarkas
 import Dreggference.VaultInvariants
 import Dreggference.BatchSumcheckSound
+import Dreggference.Ext5Sumcheck
 
 /-!
 # Protocol models

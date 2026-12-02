@@ -195,6 +195,7 @@ struct OlabRunStats {
     phase_counts: [usize; 11],
     phase_max_cu: [u64; 11],
     phase_total_cu: [u64; 11],
+    step_cus: Vec<u64>,
 }
 
 fn drive_olab_to_completion(
@@ -210,6 +211,7 @@ fn drive_olab_to_completion(
         phase_counts: [0; 11],
         phase_max_cu: [0; 11],
         phase_total_cu: [0; 11],
+        step_cus: Vec::new(),
     };
 
     for _ in 0..max_steps {
@@ -234,6 +236,7 @@ fn drive_olab_to_completion(
         );
         stats.steps += 1;
         stats.total_cu += cu;
+        stats.step_cus.push(cu);
         if cu > stats.peak_cu {
             stats.peak_cu = cu;
         }
@@ -294,8 +297,12 @@ fn e2e_zero_copy_pda_r1_in_sbf() {
     assert!(stats.peak_cu < 1_000_000);
 
     // Verify 100% rent reclamation!
-    h.close_and_verify_rent_reclaimed(&state_addr, state_rent);
-    h.close_and_verify_rent_reclaimed(&proof_addr, proof_rent);
+    let close_state_cu = h.close_and_verify_rent_reclaimed(&state_addr, state_rent);
+    let close_proof_cu = h.close_and_verify_rent_reclaimed(&proof_addr, proof_rent);
+    println!(
+        "  r1 close_cu: state={} proof={} | step_cu={:?}",
+        close_state_cu, close_proof_cu, stats.step_cus
+    );
 }
 
 #[test]

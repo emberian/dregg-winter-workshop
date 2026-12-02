@@ -296,6 +296,7 @@ fn localnet_e2e_optimistic_happy_path_and_erasure_receipt() {
         &RegisterModelArgs {
             model_id: 1,
             ptq1_merkle_root: [0xAB; 32],
+            batch_sumcheck_weight_root: [0; 32],
             dim_m: 128,
             dim_k: 256,
             dim_n: 256,
@@ -574,6 +575,7 @@ fn run_eager_pq_vfhe_fixture(label: &str, fixture_bytes: &[u8], work_budget: u8)
         &RegisterModelArgs {
             model_id: 2,
             ptq1_merkle_root: [0x55; 32],
+            batch_sumcheck_weight_root: [0; 32],
             dim_m: 128,
             dim_k: 256,
             dim_n: 256,
@@ -680,7 +682,7 @@ fn run_eager_pq_vfhe_fixture(label: &str, fixture_bytes: &[u8], work_budget: u8)
             .is_err());
     }
 
-    // 5. Worker streams proof chunks -> steps VerifyRing71Step to Verified -> reclaims rent!
+    // 5. Worker streams proof chunks -> steps zero-copy ZCLB to Verified -> reclaims rent!
     let wrep2 = worker.poll_once(&mut h.chain).unwrap();
     assert_eq!(wrep2.vfhe_verified.len(), 1);
     let vrep = &wrep2.vfhe_verified[0];
@@ -746,6 +748,7 @@ fn localnet_e2e_rejects_corrupted_ring71_proof_and_keeps_payout_locked() {
                 &RegisterModelArgs {
                     model_id: 4,
                     ptq1_merkle_root: [0x57; 32],
+                    batch_sumcheck_weight_root: [0; 32],
                     dim_m: 128,
                     dim_k: 256,
                     dim_n: 256,
@@ -879,6 +882,7 @@ fn localnet_e2e_live_tamper_and_slash_preserves_honest_custodians() {
                 &RegisterModelArgs {
                     model_id: 11,
                     ptq1_merkle_root: bad_root,
+                    batch_sumcheck_weight_root: [0; 32],
                     dim_m: 128,
                     dim_k: 256,
                     dim_n: 256,
@@ -939,6 +943,7 @@ fn localnet_e2e_live_tamper_and_slash_preserves_honest_custodians() {
             job_id: sub0.job_id,
             gpu_worker: *gpu.pubkey().as_array(),
             settled_root: [0xDE; 32],
+            custody_heads: [[0xA1; 32], [0xA2; 32], [0xA3; 32]],
             response_is_cid: 0,
             response_payload: b"forged-inadmissible-output".to_vec(),
         },
@@ -1068,6 +1073,7 @@ fn localnet_e2e_http_peer_mesh_optimistic_end_to_end() {
                 &RegisterModelArgs {
                     model_id: 30,
                     ptq1_merkle_root: [0xCD; 32],
+                    batch_sumcheck_weight_root: [0; 32],
                     dim_m: 128,
                     dim_k: 256,
                     dim_n: 256,
@@ -1228,6 +1234,7 @@ fn localnet_e2e_honest_nodes_refuse_inadmissible_h128_model() {
     let args = RegisterModelArgs {
         model_id: 99,
         ptq1_merkle_root: bad_root,
+        batch_sumcheck_weight_root: [0; 32],
         dim_m: 128,
         dim_k: 256,
         dim_n: 256,
@@ -1503,7 +1510,9 @@ fn localnet_e2e_ptq1_matrix_worker_emits_real_ptj1_sbf_witness() {
 
 #[test]
 fn masked_ptq1_job_round_trips_only_masked_rows_through_the_worker() {
-    use dreggference_node::inference::{CustodianProbeVerifier, ThinClientHint, PTJ1_K};
+    use dreggference_node::inference::{
+        CustodianProbeVerifier, SettledOutputCert, ThinClientHint, PTJ1_K, STANDARD128_LWE_DIM,
+    };
     let mut h = setup_localnet_pool();
     let owner = Keypair::new();
     let miner = Keypair::new();
@@ -1516,6 +1525,7 @@ fn masked_ptq1_job_round_trips_only_masked_rows_through_the_worker() {
         &RegisterModelArgs {
             model_id: 77,
             ptq1_merkle_root: bonsai_column::ROOT,
+            batch_sumcheck_weight_root: [0; 32],
             dim_m: 2,
             dim_k: 5120,
             dim_n: 128,
@@ -1537,9 +1547,9 @@ fn masked_ptq1_job_round_trips_only_masked_rows_through_the_worker() {
         .unwrap();
 
     // Offline setup ONCE per model:
-    // - Owner gets a compact reusable ThinClientHint (U = S*W, d=64, 0 B model weights online!)
+    // - Owner gets a Standard128 reusable ThinClientHint (U = S*W, d=2560, 0 B model weights online!)
     // - Each custodian gets its own 0-weight Freivalds CustodianProbeVerifier (TAU=17, 0 B weights online!)
-    let mut hint = ThinClientHint::precompute(&model, 64).unwrap();
+    let mut hint = ThinClientHint::precompute(&model, STANDARD128_LWE_DIM).unwrap();
     let probes: Vec<CustodianProbeVerifier> = (0..3)
         .map(|_| CustodianProbeVerifier::precompute(&model).unwrap())
         .collect();
@@ -1644,7 +1654,7 @@ fn masked_ptq1_job_round_trips_only_masked_rows_through_the_worker() {
         .fetch_job(&h.program_id, submitted.job_id)
         .unwrap()
         .unwrap();
-    let root = job.response_data[..32].try_into().unwrap();
+    let root: [u8; 32] = job.response_data[..32].try_into().unwrap();
     assert_eq!(job.response_is_cid, 1);
     let bytes = std::fs::read(public.path().join(bs58::encode(root).into_string())).unwrap();
     let mut vals: Vec<_> = bytes
@@ -1652,8 +1662,9 @@ fn masked_ptq1_job_round_trips_only_masked_rows_through_the_worker() {
         .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
         .collect();
 
-    // Owner unmasks in O(M * d * N) with 0 B model weights!
-    let recovered = hint.unmask(&handle, root, &vals).unwrap();
+    // Owner unmasks in O(M * d * N) with 0 B model weights AFTER pre-unmask settled check!
+    let cert = SettledOutputCert::from_onchain_job(&job, bonsai_column::ROOT, 128, &vals).unwrap();
+    let recovered = hint.unmask(&handle, &cert).unwrap();
     let w_int = model.decode_int_weights().unwrap();
     let mut expected = vec![0i64; 2 * 128];
     for r in 0..2 {
@@ -1667,8 +1678,274 @@ fn masked_ptq1_job_round_trips_only_masked_rows_through_the_worker() {
     }
     assert_eq!(recovered, expected);
 
-    // Tampered output cell is rejected by owner's root check!
+    // Tampered output cell is rejected by pre-unmask settled certification!
     vals[0] ^= 1;
-    assert!(hint.unmask(&handle, root, &vals).is_err());
+    assert!(SettledOutputCert::from_onchain_job(&job, bonsai_column::ROOT, 128, &vals).is_err());
     session.shutdown().unwrap();
+}
+
+#[test]
+fn zero_custodian_direct_node_roundtrip_and_batch_sumcheck_op27_driver() {
+    use dreggference_batch_sumcheck::prover::{DenseBatchMatmul, StaticWeightCommitment};
+    use dreggference_node::inference::{
+        BatchSumcheckWorker, SettledOutputCert, ThinClientHint, PTJ1_K, STANDARD128_LWE_DIM,
+    };
+
+    let mut h = setup_localnet_pool();
+    let owner = Keypair::new();
+    h.chain
+        .request_airdrop(&owner.pubkey(), 10_000_000_000)
+        .unwrap();
+
+    // 1. Register real K = 5120 PTQ1_0 model #78 for Zero-Custodian Sovereign Mode!
+    let reg_zc = ix_register_model(
+        &h.program_id,
+        &h.authority.pubkey(),
+        &RegisterModelArgs {
+            model_id: 78,
+            ptq1_merkle_root: bonsai_column::ROOT,
+            batch_sumcheck_weight_root: [0; 32],
+            dim_m: 2,
+            dim_k: 5120,
+            dim_n: 128,
+            dim_r: 128,
+            block_admissible_flag: 1,
+            creator_royalty_pubkey: h.creator.pubkey().to_bytes(),
+            royalty_bps: 0,
+        },
+    );
+    h.chain
+        .send_and_confirm(&[reg_zc], &h.authority, &[&h.authority])
+        .unwrap();
+
+    let model = Ptq1MatrixWorker::new(2, 128)
+        .unwrap()
+        .with_weight_tiles(bonsai_column::packed_weights())
+        .unwrap();
+    let mut hint = ThinClientHint::precompute(&model, STANDARD128_LWE_DIM).unwrap();
+    let x_i8: Vec<i8> = (0..(2 * PTJ1_K))
+        .map(|i| ((i.wrapping_mul(29) % 127) as i8).wrapping_sub(63))
+        .collect();
+    let (rows, handle) = hint.mask_int8_rows(&x_i8, 2).unwrap();
+    let public = tempfile::tempdir().unwrap();
+
+    // Submit Zero-Custodian job paid in $DREGG (0 slot-beacon wait, 0 custodians, 100% GPU payout!)
+    let escrow = 2_000_000u64;
+    let dregg_mint = dregg_mint_address();
+    let owner_dregg = h
+        .chain
+        .create_token_account(
+            token_2022_program_address(),
+            dregg_mint,
+            owner.pubkey(),
+            escrow,
+        )
+        .unwrap();
+    let submit_slot_before = h.chain.get_slot().unwrap();
+    let submitted = UserClient::new(&mut h.chain, h.program_id)
+        .submit_zero_custodian_matrix(
+            &owner,
+            78,
+            PaymentSource::Token {
+                user_token_account: owner_dregg,
+                mint: dregg_mint,
+                token_program: token_2022_program_address(),
+                amount: escrow,
+                decimals: 6,
+            },
+            &rows,
+            public.path(),
+        )
+        .unwrap();
+    assert_eq!(submitted.committee, [[0; 32]; 3]);
+    assert_eq!(
+        h.chain.get_slot().unwrap(),
+        submit_slot_before,
+        "ZeroCustodian must skip ASSIGN_COMMITTEE with 0 slot-beacon wait!"
+    );
+
+    // Active bonded operator 0 runs WorkerNode directly (zero custodians polled!)
+    let bonded_gpu_kp = h.custodians[0].keypair.insecure_clone();
+    let bonded_gpu_pk = bonded_gpu_kp.pubkey();
+    let bond_before = h
+        .chain
+        .fetch_operator_bond(&h.program_id, &bonded_gpu_pk)
+        .unwrap();
+    let mut worker = WorkerNode::new(
+        bonded_gpu_kp,
+        h.program_id,
+        model.clone(),
+        h.peer_bus.clone(),
+        vec![],
+    );
+    worker.matrix_dir = Some(public.path().into());
+    worker.admissibility.admit_verified_root(78, bonsai_column::ROOT);
+    let rep = worker.poll_once(&mut h.chain).unwrap();
+    assert_eq!(rep.jobs_executed, vec![submitted.job_id]);
+
+    let job = h
+        .chain
+        .fetch_job(&h.program_id, submitted.job_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(job.status, JobStatus::Responded as u8);
+    assert_eq!(job.gpu_worker, bonded_gpu_pk.to_bytes());
+    let bond_locked = h
+        .chain
+        .fetch_operator_bond(&h.program_id, &bonded_gpu_pk)
+        .unwrap();
+    assert_eq!(bond_locked.active_challenges, bond_before.active_challenges + 1);
+
+    // Owner verifies pre-unmask SettledOutputCert and unmasks exact integer X * W!
+    let root: [u8; 32] = job.response_data[..32].try_into().unwrap();
+    let bytes = std::fs::read(public.path().join(bs58::encode(root).into_string())).unwrap();
+    let vals: Vec<u64> = bytes
+        .chunks_exact(8)
+        .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+        .collect();
+    let cert = SettledOutputCert::from_onchain_job(&job, bonsai_column::ROOT, 128, &vals).unwrap();
+    let recovered = hint.unmask(&handle, &cert).unwrap();
+    assert_eq!(recovered.len(), 2 * 128);
+
+    // Settle after challenge window: 100% of $DREGG escrow goes to GPU worker (0% surcharge)!
+    let cfg = h.chain.fetch_config(&h.program_id).unwrap();
+    h.chain
+        .wait_for_slot(job.response_slot + cfg.challenge_window_slots)
+        .unwrap();
+    let gpu_dregg_ta = h
+        .chain
+        .create_token_account(token_2022_program_address(), dregg_mint, bonded_gpu_pk, 0)
+        .unwrap();
+    let treas_dregg_ta = h
+        .chain
+        .create_token_account(
+            token_2022_program_address(),
+            dregg_mint,
+            Address::new_from_array(cfg.builder_treasury),
+            0,
+        )
+        .unwrap();
+    let creator_dregg_ta = h
+        .chain
+        .create_token_account(
+            token_2022_program_address(),
+            dregg_mint,
+            h.creator.pubkey(),
+            0,
+        )
+        .unwrap();
+    let _stx = UserClient::new(&mut h.chain, h.program_id)
+        .settle_token_job(
+            &owner,
+            &job,
+            &gpu_dregg_ta,
+            &[Address::default(); 3],
+            &treas_dregg_ta,
+            &creator_dregg_ta,
+            &token_2022_program_address(),
+        )
+        .unwrap();
+    let bond_after = h
+        .chain
+        .fetch_operator_bond(&h.program_id, &bonded_gpu_pk)
+        .unwrap();
+    assert_eq!(bond_after.active_challenges, bond_before.active_challenges);
+    assert_eq!(
+        h.chain.get_token_balance(&gpu_dregg_ta).unwrap(),
+        escrow,
+        "ZeroCustodian $DREGG job must pay 100% (0% surcharge) to GPU worker!"
+    );
+    assert_eq!(h.chain.get_token_balance(&treas_dregg_ta).unwrap(), 0);
+
+    // 2. Paid EagerPqVfhe BatchSumcheckWorker op=27 driver with separate batch_sumcheck_weight_root!
+    let (v_p, v_m, v_k, v_n) = (0u8, 1u8, 4u8, 4u8);
+    let static_w = StaticWeightCommitment::generate_ptq1(v_p, v_k, v_n, [0x71; 32], 19);
+    let batch_mm = DenseBatchMatmul::generate(v_p, v_m, v_k, v_n, 2, &static_w.weights_i64, 55);
+    let b_c_bytes: Vec<u8> = batch_mm
+        .b_c
+        .iter()
+        .flat_map(|f| f.value().to_le_bytes())
+        .collect();
+    let reg_bs = ix_register_model(
+        &h.program_id,
+        &h.authority.pubkey(),
+        &RegisterModelArgs {
+            model_id: 79,
+            ptq1_merkle_root: [0x79; 32],
+            batch_sumcheck_weight_root: static_w.weight_commit_root,
+            dim_m: 2,
+            dim_k: 16,
+            dim_n: 16,
+            dim_r: 16,
+            block_admissible_flag: 1,
+            creator_royalty_pubkey: h.creator.pubkey().to_bytes(),
+            royalty_bps: 0,
+        },
+    );
+    h.chain
+        .send_and_confirm(&[reg_bs], &h.authority, &[&h.authority])
+        .unwrap();
+    for c in &mut h.custodians {
+        c.admissibility.admit_verified_root(79, [0x79; 32]);
+    }
+    let bs_worker_kp = Keypair::new();
+    h.chain
+        .request_airdrop(&bs_worker_kp.pubkey(), 10_000_000_000)
+        .unwrap();
+    let mut bs_sub = UserClient::new(&mut h.chain, h.program_id)
+        .submit_batch_matrix(
+            &owner,
+            79,
+            PaymentSource::NativeSol {
+                lamports: 1_000_000,
+            },
+            [v_p, v_m, v_k, v_n],
+            &b_c_bytes,
+            public.path(),
+        )
+        .unwrap();
+    let mut bs_session = start_episode(
+        &mut h.chain,
+        h.program_id,
+        &mut h.custodians,
+        &h.peer_bus,
+        &owner,
+        &mut bs_sub,
+        &b_c_bytes,
+        &[bs_worker_kp.pubkey().to_bytes()],
+    );
+    let mut bs_worker = WorkerNode::new(
+        bs_worker_kp,
+        h.program_id,
+        BatchSumcheckWorker::new(static_w),
+        h.peer_bus.clone(),
+        vec![],
+    );
+    bs_worker.matrix_dir = Some(public.path().into());
+    bs_worker.admissibility.admit_verified_root(79, [0x79; 32]);
+    assert_eq!(
+        bs_worker.poll_once(&mut h.chain).unwrap().jobs_executed,
+        vec![bs_sub.job_id]
+    );
+    UserClient::new(&mut h.chain, h.program_id)
+        .retire_completed_episode(
+            &owner,
+            &mut bs_sub,
+            &mut bs_session,
+            &h.peer_bus,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+    assert_eq!(poll_members(&mut h.chain, &mut h.custodians, 5).len(), 1);
+    let bs_rep = bs_worker.poll_once(&mut h.chain).unwrap();
+    assert_eq!(bs_rep.batch_settled.len(), 1);
+    assert_eq!(bs_rep.batch_settled[0].job_id, bs_sub.job_id);
+    let settled_job = h
+        .chain
+        .fetch_job(&h.program_id, bs_sub.job_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(settled_job.status, JobStatus::Settled as u8);
+    assert_eq!(settled_job.vfhe_verified, 1);
+    bs_session.shutdown().unwrap();
 }

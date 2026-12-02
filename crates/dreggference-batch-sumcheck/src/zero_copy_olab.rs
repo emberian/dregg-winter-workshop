@@ -12,8 +12,8 @@ use crate::fp::{Ext5, Fp, P, TWO_P};
 use crate::keccak::{keccak_p12, State, Transcript, TurboShake256, XofRng, DOMAIN_RNG};
 use crate::ring71::{
     add_mul_deg2_acc, add_mul_deg2_into, crt_forward_into, crt_reduce_into, fp_from_signed,
-    ring_mul_into, sample_chal71_28_9_into, sample_deg2_71, sample_uniform71_into, DEG71,
-    NTT71_LEN, RING71_NTT_BYTES, RING71_RAW_BYTES, RING71_WIRE_BYTES, Ring71Coeff,
+    sample_chal71_28_9_into, sample_deg2_71, sample_uniform71_into, DEG71, NTT71_LEN,
+    RING71_NTT_BYTES, RING71_RAW_BYTES, RING71_WIRE_BYTES, Ring71Coeff,
 };
 pub use dreggference_wire::outer_lab::{
     estimate_outer_lab_bytes, eval_schedule, eval_schedule_into, jl_proven_sq,
@@ -53,23 +53,22 @@ pub struct RoundOffsets {
     pub h_rings: usize,
 }
 
-/// Compute the canonical 32-byte static weight commitment root for a registered `PTQ1_0` matrix:
-/// `SHA-256("dreggference/static-w-commit/v2" || crs_seed || plan_tr_bytes || round0_t_msg_bytes || signed_i16_weights)`
+/// Compute the canonical 32-byte succinct static weight commitment root for a registered `PTQ1_0`
+/// matrix (`WOPN` v3, zero plaintext weights on-chain):
+/// `SHA-256("dreggference/static-w-commit/v3" || crs_seed || plan_tr_bytes || round0_t_msg_bytes)`
 /// (native `sol_sha256` syscall on Solana SBF -> ~8.7k CU even for 16-ring Ajtai commitments!).
 pub fn static_weight_commit_root(
     crs_seed: &[u8; 32],
     plan: &OuterLabPlan,
     round0_t_msg_bytes: &[u8],
-    weights_le: &[u8],
-) -> [u8; 32]{
+) -> [u8; 32] {
     let mut plan_buf = [0u8; PLAN_TRANSCRIPT_MAX_BYTES];
     let plan_len = plan.write_transcript_bytes(&mut plan_buf);
     hashv(&[
-        b"dreggference/static-w-commit/v2",
+        b"dreggference/static-w-commit/v3",
         crs_seed,
         &plan_buf[..plan_len],
         round0_t_msg_bytes,
-        weights_le,
     ])
     .to_bytes()
 }
@@ -871,11 +870,10 @@ pub fn init_static_weight_opening(
     if plan.n0 != expected_n0 {
         return Err(OuterLabError::InvalidStatement);
     }
-    let weights = take_slice(&mut cur, 2 << v_w).ok_or(OuterLabError::Shape)?;
     let raw_proof_off = proof_buf.len() - cur.len();
     let (offsets, final_off) = index_proof_rounds(&plan, cur)?;
 
-    // Verify static weight commitment root against round 0's Ajtai commitment `t_msg`!
+    // Verify succinct static weight commitment root against round 0's Ajtai commitment `t_msg`!
     let rp0 = plan.rounds[0];
     let t0_rings = if rp0.commit_t {
         rp0.rank_o
@@ -885,7 +883,7 @@ pub fn init_static_weight_opening(
     let t0_bytes = cur
         .get(offsets[0].t_off..offsets[0].t_off + t0_rings * RING71_WIRE_BYTES)
         .ok_or(OuterLabError::Shape)?;
-    let actual_root = static_weight_commit_root(&crs_seed, &plan, t0_bytes, weights);
+    let actual_root = static_weight_commit_root(&crs_seed, &plan, t0_bytes);
     if actual_root != *expected_weight_commit_root {
         return Err(OuterLabError::WrongStaticCommitment);
     }
@@ -903,8 +901,7 @@ pub fn init_static_weight_opening(
     )?;
 
     state[OFF_MODE] = MODE_STATIC_WEIGHT_OPENING;
-    state[OFF_TRANSCRIPT_VERSION] = 2;
-    state[OFF_JL_P_VALS..OFF_JL_P_VALS + 40].fill(0);
+    state[OFF_TRANSCRIPT_VERSION] = 3;
     state[OFF_PHASE] = PHASE_INIT_LANE_FROM_EQ;
     state[OFF_V_W] = v_w as u8;
     state[OFF_STMT_DIGEST..OFF_STMT_DIGEST + 32].copy_from_slice(expected_weight_commit_root);
@@ -939,7 +936,12 @@ pub fn step_zero_copy(
 ) -> Result<bool, OuterLabError> {
     if state.len() < FIXED_HEADER_LEN
         || state[OFF_MAGIC..OFF_MAGIC + 4] != ZCLB_STATE_MAGIC
-        || state[OFF_TRANSCRIPT_VERSION] != if state[OFF_MODE] == MODE_STATIC_WEIGHT_OPENING { 2 } else { 1 }
+        || state[OFF_TRANSCRIPT_VERSION]
+            != if state[OFF_MODE] == MODE_STATIC_WEIGHT_OPENING {
+                3
+            } else {
+                1
+            }
     {
         return Err(OuterLabError::CorruptState);
     }
@@ -963,7 +965,7 @@ pub fn step_zero_copy(
 
     let done = match phase {
         PHASE_INIT_LANE => step_init_lane(state, budget)?,
-        PHASE_INIT_LANE_FROM_EQ => step_init_lane_from_eq(state, proof_buf, budget)?,
+        PHASE_INIT_LANE_FROM_EQ => step_init_lane_from_eq(state, budget)?,
         PHASE_INIT_AND_JL => step_init_and_jl(state, raw_proof)?,
         PHASE_JL_BETA => step_jl_beta(state, raw_proof)?,
         PHASE_JL_COMBINE => step_jl_combine(state, budget)?,
@@ -1059,24 +1061,15 @@ fn fold_5_limbs_from_scratch_into_lane(
     write_ring_raw(state, lane_off + ring_idx * RING71_RAW_BYTES, &dual_tmp);
 }
 
-/// Streaming `lane_0[i] = sum_{m=0..4} open_gammas[m] * coeff_dual(eq_limb_m(r_pt, 70*i..70*i+70))`.
+/// Streaming `lane_0[i] = sum_{m=0..4} open_gammas[m] * coeff_dual(eq_limb_m(r_pt, 70*i..70*i+70))`
+/// (succinct `WOPN` v3: zero plaintext weights uploaded or scanned on-chain; Ring71 + OuterLab
+/// folding proves `<lane_0, w> == rhs_0` and `||w||_2^2 <= jl_proven_sq(in_bound_sq)` against
+/// the static Ajtai commitment `t0_bytes`).
 #[inline(never)]
-fn step_init_lane_from_eq(
-    state: &mut [u8],
-    proof: &[u8],
-    budget: usize,
-) -> Result<bool, OuterLabError> {
+fn step_init_lane_from_eq(state: &mut [u8], budget: usize) -> Result<bool, OuterLabError> {
     let n0 = get_u32(state, OFF_N0) as usize;
     let v_w = state[OFF_V_W] as usize;
     let total_weights = 1usize << v_w;
-    let end = get_u32(state, OFF_RAW_PROOF_OFF) as usize;
-    let start = end
-        .checked_sub(total_weights * 2)
-        .ok_or(OuterLabError::Shape)?;
-    let weights = proof.get(start..end).ok_or(OuterLabError::Shape)?;
-    // This scratch region is reused by JL only after the entire opening lane is built.
-    let mut value = Ext5::from_canonical_bytes(&state[OFF_JL_P_VALS..OFF_JL_P_VALS + 40])
-        .ok_or(OuterLabError::CorruptState)?;
     let lo_bits = v_w.min(8);
     let lo_mask = (1usize << lo_bits) - 1;
     let lane_off = get_u32(state, OFF_LANE_OFFSET) as usize;
@@ -1115,13 +1108,6 @@ fn step_init_lane_from_eq(
             } else {
                 Ext5::ZERO
             };
-            if idx < total_weights {
-                let w = i16::from_le_bytes([weights[2 * idx], weights[2 * idx + 1]]);
-                if !(-128..=128).contains(&w) {
-                    return Err(OuterLabError::InvalidStatement);
-                }
-                value += ev.mul_base(Fp::from_signed(i64::from(w)));
-            }
             for m in 0..5 {
                 set_u64(state, OFF_JL_BLK_WS + m * RING71_RAW_BYTES + k * 8, ev.0[m].value());
             }
@@ -1131,11 +1117,7 @@ fn step_init_lane_from_eq(
     }
 
     set_u32(state, OFF_NEXT_RING, next_ring as u32);
-    state[OFF_JL_P_VALS..OFF_JL_P_VALS + 40].copy_from_slice(&value.to_bytes());
     if next_ring == n0 {
-        if state[OFF_W_EVAL..OFF_W_EVAL + 40] != value.to_bytes() {
-            return Err(OuterLabError::OpeningTraceMismatch);
-        }
         let lane_len = get_u32(state, OFF_LANE_LEN) as usize;
         if lane_len > n0 {
             let start = lane_off + n0 * RING71_RAW_BYTES;
@@ -2272,18 +2254,6 @@ fn take_slice<'a>(cur: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
 
 fn take_u16(cur: &mut &[u8]) -> Option<u16> {
     Some(u16::from_le_bytes(take_slice(cur, 2)?.try_into().ok()?))
-}
-
-/// Unused helper guard: keep `ring_mul_into` cleanly available for callers.
-#[allow(dead_code)]
-fn _keep_ring_mul(
-    a: &Ring71Coeff,
-    b: &Ring71Coeff,
-    x: &mut [Fp; NTT71_LEN],
-    y: &mut [Fp; NTT71_LEN],
-    o: &mut Ring71Coeff,
-) {
-    ring_mul_into(a, b, x, y, o);
 }
 
 #[cfg(test)]

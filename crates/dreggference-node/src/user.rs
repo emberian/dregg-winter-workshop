@@ -4,7 +4,8 @@
 use std::time::{Duration, Instant};
 
 use dreggference_sdk::{
-    ix_challenge_erasure, ix_settle_job_sol, ix_settle_job_token, ix_submit_prompt_sol,
+    ix_challenge_erasure, ix_settle_job_sol, ix_settle_job_token,
+    ix_settle_job_zero_custodian_sol, ix_settle_job_zero_custodian_token, ix_submit_prompt_sol,
     ix_submit_prompt_token,
 };
 use dreggference_wire::protocol::{
@@ -150,6 +151,47 @@ impl<'a, C: ChainClient> UserClient<'a, C> {
             rows.input_root.to_vec(),
         )
     }
+    /// Publish masked `PTJ1` rows and submit a direct `JobMode::ZeroCustodian` job:
+    /// skips `ASSIGN_COMMITTEE` (0 slot-beacon wait, 0 custodian collusion surface).
+    pub fn submit_zero_custodian_matrix(
+        &mut self,
+        user: &Keypair,
+        model_id: u64,
+        payment: PaymentSource,
+        rows: &crate::inference::MaskedMatrixInput,
+        public_dir: &std::path::Path,
+    ) -> Result<SubmittedPrompt, NodeError> {
+        crate::inference::store_matrix_blob(public_dir, &rows.input_root, &rows.public_b_i40)?;
+        self.submit_input(
+            user,
+            model_id,
+            JobMode::ZeroCustodian,
+            payment,
+            true,
+            rows.input_root.to_vec(),
+        )
+    }
+    /// Publish batched `B_c` activations (canonical little-endian `Fp61` words, `2^(v_p + v_m + v_k)`
+    /// of them for `dims = [v_p, v_m, v_k, v_n]`) under their `batch_b_root` and escrow a paid
+    /// `EagerPqVfhe` job addressed by that root. The worker settles it through
+    /// `SETTLE_FROM_BATCH_SUMCHECK` once the batched sumcheck and weight opening verify on-chain.
+    pub fn submit_batch_matrix(
+        &mut self,
+        user: &Keypair,
+        model_id: u64,
+        payment: PaymentSource,
+        dims: [u8; 4],
+        b_c_bytes: &[u8],
+        public_dir: &std::path::Path,
+    ) -> Result<SubmittedPrompt, NodeError> {
+        let root = dreggference_batch_sumcheck::sumcheck::hash_batch_matrix(
+            dreggference_batch_sumcheck::sumcheck::DOMAIN_BATCH_B,
+            dims,
+            b_c_bytes,
+        );
+        crate::inference::store_matrix_blob(public_dir, &root, b_c_bytes)?;
+        self.submit_input(user, model_id, JobMode::EagerPqVfhe, payment, true, root.to_vec())
+    }
     fn submit_input(
         &mut self,
         user: &Keypair,
@@ -212,6 +254,16 @@ impl<'a, C: ChainClient> UserClient<'a, C> {
             .chain
             .fetch_job(&self.program_id, job_id)?
             .ok_or(NodeError::JobNotFound(job_id))?;
+
+        if mode == JobMode::ZeroCustodian {
+            // Zero-Custodian Sovereign Mode skips `ASSIGN_COMMITTEE` completely (0 slot-beacon wait!).
+            return Ok(SubmittedPrompt {
+                job_id,
+                committee: [[0; 32]; 3],
+                sealed_prompt: None,
+                receipt,
+            });
+        }
 
         let beacon_slot = job.submit_slot + dreggference_wire::protocol::COMMITTEE_DELAY_SLOTS;
         self.chain.wait_for_slot(beacon_slot + 1)?;
@@ -450,24 +502,35 @@ impl<'a, C: ChainClient> UserClient<'a, C> {
         }
         let cfg = self.chain.fetch_config(&self.program_id)?;
         let model = self.chain.fetch_model(&self.program_id, job.model_id)?;
-        let committee = [
-            Address::new_from_array(job.committee[0]),
-            Address::new_from_array(job.committee[1]),
-            Address::new_from_array(job.committee[2]),
-        ];
-        let ix = ix_settle_job_sol(
-            &self.program_id,
-            job.model_id,
-            job.job_id,
-            &Address::new_from_array(job.gpu_worker),
-            &committee,
-            &Address::new_from_array(cfg.builder_treasury),
-            &Address::new_from_array(model.creator_royalty_pubkey),
-        );
+        let ix = if job.is_zero_custodian() {
+            ix_settle_job_zero_custodian_sol(
+                &self.program_id,
+                job.model_id,
+                job.job_id,
+                &Address::new_from_array(job.gpu_worker),
+                &Address::new_from_array(cfg.builder_treasury),
+                &Address::new_from_array(model.creator_royalty_pubkey),
+            )
+        } else {
+            let committee = [
+                Address::new_from_array(job.committee[0]),
+                Address::new_from_array(job.committee[1]),
+                Address::new_from_array(job.committee[2]),
+            ];
+            ix_settle_job_sol(
+                &self.program_id,
+                job.model_id,
+                job.job_id,
+                &Address::new_from_array(job.gpu_worker),
+                &committee,
+                &Address::new_from_array(cfg.builder_treasury),
+                &Address::new_from_array(model.creator_royalty_pubkey),
+            )
+        };
         Ok(self.chain.send_and_confirm(&[ix], payer, &[payer])?)
     }
 
-    /// Settle a completed SPL / Token-2022 job once ready, respecting custodian `auto_compound` vaults.
+    /// Settle a completed SPL / Token-2022 job once ready, respecting `auto_compound` vaults.
     #[allow(clippy::too_many_arguments)]
     pub fn settle_token_job(
         &mut self,
@@ -479,24 +542,38 @@ impl<'a, C: ChainClient> UserClient<'a, C> {
         creator_payout_ta: &Address,
         token_program: &Address,
     ) -> Result<TxReceipt, NodeError> {
-        let committee = [
-            Address::new_from_array(job.committee[0]),
-            Address::new_from_array(job.committee[1]),
-            Address::new_from_array(job.committee[2]),
-        ];
         let payment_mint = Address::new_from_array(job.payment_mint);
-        let ix = ix_settle_job_token(
-            &self.program_id,
-            job.model_id,
-            job.job_id,
-            gpu_payout_ta,
-            custodian_payout_tas,
-            treasury_payout_ta,
-            creator_payout_ta,
-            &committee,
-            &payment_mint,
-            token_program,
-        );
+        let ix = if job.is_zero_custodian() {
+            ix_settle_job_zero_custodian_token(
+                &self.program_id,
+                job.model_id,
+                job.job_id,
+                gpu_payout_ta,
+                treasury_payout_ta,
+                creator_payout_ta,
+                &Address::new_from_array(job.gpu_worker),
+                &payment_mint,
+                token_program,
+            )
+        } else {
+            let committee = [
+                Address::new_from_array(job.committee[0]),
+                Address::new_from_array(job.committee[1]),
+                Address::new_from_array(job.committee[2]),
+            ];
+            ix_settle_job_token(
+                &self.program_id,
+                job.model_id,
+                job.job_id,
+                gpu_payout_ta,
+                custodian_payout_tas,
+                treasury_payout_ta,
+                creator_payout_ta,
+                &committee,
+                &payment_mint,
+                token_program,
+            )
+        };
         Ok(self.chain.send_and_confirm(&[ix], payer, &[payer])?)
     }
 }
