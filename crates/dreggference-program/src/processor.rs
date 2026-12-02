@@ -3,24 +3,25 @@
 
 use alloc::vec::Vec;
 
-use dreggference_wire::erasure::ErasureReceipt;
-use dreggference_wire::outer_lab::OuterLabVerifyState;
+use dreggference_wire::erasure::{settled_commits_root, ErasureReceipt, ERASURE_RECEIPT_BYTES};
+use dreggference_wire::outer_lab::{outer_lab_statement_digest, OuterLabVerifyState};
 use dreggference_wire::pouw::{
     check_block_inadmissible_fast, decode_ptq1_block_mod_p, merkle_verify, ptq1_block_leaf_hash,
     verify_winning_tile_ptq1, verify_winning_tile_registered, Prime, TileDisputeBundle,
     TileOpeningKind, PRIMES18, TILE,
 };
 use dreggference_wire::protocol::{
-    compute_reputation_weight, compute_settlement_split, ix, seeds, select_committee,
-    BondOperatorArgs, DreggError, InitConfigArgs, JobMode, JobStatus, ModelRecord, OperatorBond,
-    OperatorRegistry, PostResponseArgs, ProofBufferHeader, ProofKind, PromptJob, ProtocolConfig,
-    RegisterModelArgs, SubmitPromptArgs, VerifyStateHeader, BPS_DENOM, MAX_PROOF_BUFFER,
-    MAX_PROOF_CHUNK, NATIVE_SOL_MINT,
+    compute_proof_buffer_digest, compute_reputation_weight, compute_settlement_split,
+    derive_committee_entropy, ix, mix_entropy_pool, seeds, select_committee,
+    verify_ed25519_batch3_ix_data, BondOperatorArgs, DreggError, InitConfigArgs, JobMode,
+    JobStatus, ModelRecord, OperatorBond, OperatorRegistry, PostResponseArgs, ProofBufferHeader,
+    ProofKind, PromptJob, ProtocolConfig, RegisterModelArgs, SubmitPromptArgs, VerifyStateHeader,
+    BPS_DENOM, ED25519_PROGRAM_ID, MAX_PROOF_BUFFER, MAX_PROOF_CHUNK, NATIVE_SOL_MINT,
 };
 use pinocchio::{
     cpi::{Seed, Signer},
     error::ProgramError,
-    sysvars::{clock::Clock, Sysvar},
+    sysvars::{clock::Clock, instructions::Instructions, Sysvar},
     AccountView, Address, ProgramResult,
 };
 use pinocchio_system::instructions::Transfer;
@@ -103,7 +104,18 @@ fn handle_init_config(
     }
     let args = InitConfigArgs::decode(body).ok_or(err(DreggError::InvalidInstruction))?;
     let total_bps = (args.gpu_bps as u64) + (args.custodian_bps as u64) + (args.treasury_bps as u64);
-    if total_bps != BPS_DENOM || (args.slash_bps as u64) > BPS_DENOM || args.max_bond_cap == 0 {
+    let min_unbond = args
+        .challenge_window_slots
+        .checked_add(args.erasure_window_slots)
+        .ok_or(err(DreggError::InvalidBpsConfig))?;
+    if total_bps != BPS_DENOM
+        || args.slash_bps == 0
+        || (args.slash_bps as u64) > BPS_DENOM
+        || args.max_bond_cap == 0
+        || args.min_operator_bond == 0
+        || args.min_operator_bond > args.max_bond_cap
+        || args.unbond_slots < min_unbond
+    {
         return Err(err(DreggError::InvalidBpsConfig));
     }
 
@@ -117,6 +129,7 @@ fn handle_init_config(
     let cfg_bump = verify_pda(accounts[1].address(), &[seeds::CONFIG], program_id)?;
     let reg_bump = verify_pda(accounts[2].address(), &[seeds::REGISTRY], program_id)?;
     let authority = *accounts[0].address().as_array();
+    let clock = Clock::get()?;
 
     let cfg_bump_s = [cfg_bump];
     create_pda_account(
@@ -135,10 +148,21 @@ fn handle_init_config(
         &[Seed::from(seeds::REGISTRY), Seed::from(&reg_bump_s)],
     )?;
 
+    let entropy_pool = mix_entropy_pool(
+        &[0u8; 32],
+        b"init_config",
+        clock.slot,
+        clock.epoch,
+        clock.unix_timestamp,
+        &authority,
+        &args.dregg_mint,
+    );
+
     let cfg = ProtocolConfig {
         authority,
         dregg_mint: args.dregg_mint,
         builder_treasury: args.builder_treasury,
+        entropy_pool,
         gpu_bps: args.gpu_bps,
         custodian_bps: args.custodian_bps,
         treasury_bps: args.treasury_bps,
@@ -249,7 +273,7 @@ fn handle_bond_operator(
 
     let mut cfg = ProtocolConfig::unpack(&accounts[1].try_borrow()?)
         .ok_or(err(DreggError::InvalidAccountData))?;
-    if accounts[6].address().as_ref() != &cfg.dregg_mint {
+    if accounts[6].address().as_ref() != cfg.dregg_mint {
         return Err(err(DreggError::MintMismatch));
     }
 
@@ -299,6 +323,7 @@ fn handle_bond_operator(
             bonded_amount: 0,
             unbonding_amount: 0,
             unbond_ready_slot: 0,
+            locked_until_slot: 0,
             epochs_clean: 0,
             reputation_weight: 0,
             slashed_count: 0,
@@ -346,6 +371,17 @@ fn handle_bond_operator(
         reg.pack(&mut reg_dst)
             .ok_or(err(DreggError::InvalidAccountData))?;
     }
+
+    let clock = Clock::get()?;
+    cfg.entropy_pool = mix_entropy_pool(
+        &cfg.entropy_pool,
+        b"bond_operator",
+        clock.slot,
+        clock.epoch,
+        clock.unix_timestamp,
+        &op_pk,
+        &bond.bonded_amount.to_le_bytes(),
+    );
 
     {
         let mut b_dst = accounts[3].try_borrow_mut()?;
@@ -408,16 +444,24 @@ fn handle_request_unbond(
             .ok_or(err(DreggError::InvalidAccountData))?;
         reg.remove(&bond.operator);
         cfg.active_operator_count = reg.count;
-        {
-            let mut reg_dst = accounts[2].try_borrow_mut()?;
-            reg.pack(&mut reg_dst)
-                .ok_or(err(DreggError::InvalidAccountData))?;
-        }
-        {
-            let mut cfg_dst = accounts[1].try_borrow_mut()?;
-            cfg.pack(&mut cfg_dst)
-                .ok_or(err(DreggError::InvalidAccountData))?;
-        }
+        let mut reg_dst = accounts[2].try_borrow_mut()?;
+        reg.pack(&mut reg_dst)
+            .ok_or(err(DreggError::InvalidAccountData))?;
+    }
+
+    cfg.entropy_pool = mix_entropy_pool(
+        &cfg.entropy_pool,
+        b"request_unbond",
+        clock.slot,
+        clock.epoch,
+        clock.unix_timestamp,
+        &op_pk,
+        &amount.to_le_bytes(),
+    );
+    {
+        let mut cfg_dst = accounts[1].try_borrow_mut()?;
+        cfg.pack(&mut cfg_dst)
+            .ok_or(err(DreggError::InvalidAccountData))?;
     }
 
     let mut b_dst = accounts[3].try_borrow_mut()?;
@@ -452,7 +496,7 @@ fn handle_withdraw_unbond(
     if bond.operator != op_pk || bond.vault != *accounts[3].address().as_array() {
         return Err(err(DreggError::Unauthorized));
     }
-    if accounts[5].address().as_ref() != &cfg.dregg_mint {
+    if accounts[5].address().as_ref() != cfg.dregg_mint {
         return Err(err(DreggError::MintMismatch));
     }
     if bond.unbonding_amount == 0 {
@@ -460,7 +504,7 @@ fn handle_withdraw_unbond(
     }
 
     let clock = Clock::get()?;
-    if clock.slot < bond.unbond_ready_slot {
+    if clock.slot < bond.unbond_ready_slot || clock.slot < bond.locked_until_slot {
         return Err(err(DreggError::UnbondCooldownActive));
     }
 
@@ -508,7 +552,7 @@ fn handle_advance_operator_epoch(
     require_program_owned(&accounts[2], program_id)?;
     let cfg = ProtocolConfig::unpack(&accounts[1].try_borrow()?)
         .ok_or(err(DreggError::InvalidAccountData))?;
-    if accounts[0].address().as_ref() != &cfg.authority {
+    if accounts[0].address().as_ref() != cfg.authority {
         return Err(err(DreggError::Unauthorized));
     }
     let mut bond = OperatorBond::unpack(&accounts[2].try_borrow()?)
@@ -564,10 +608,21 @@ fn handle_submit_prompt(
     let user_pk = *accounts[0].address().as_array();
 
     let clock = Clock::get()?;
+    let mixed_entropy = derive_committee_entropy(
+        &cfg.entropy_pool,
+        &cfg.authority,
+        &model.ptq1_merkle_root,
+        &user_pk,
+        job_id,
+        clock.slot,
+        clock.epoch,
+        clock.unix_timestamp,
+        &args.slot_entropy,
+    );
     let committee = {
         let reg = OperatorRegistry::unpack_box(&accounts[2].try_borrow()?)
             .ok_or(err(DreggError::InvalidAccountData))?;
-        select_committee(reg.active_slice(), clock.slot, &args.slot_entropy, job_id)
+        select_committee(reg.active_slice(), clock.slot, &mixed_entropy, job_id)
             .ok_or(err(DreggError::InsufficientOperators))?
     };
 
@@ -654,6 +709,7 @@ fn handle_submit_prompt(
         job.pack(&mut j_dst)
             .ok_or(err(DreggError::InvalidAccountData))?;
     }
+    cfg.entropy_pool = mixed_entropy;
     cfg.next_job_id = cfg
         .next_job_id
         .checked_add(1)
@@ -682,9 +738,9 @@ fn handle_post_response(
     require_program_owned(&accounts[3], program_id)?;
 
     let member_pk = *accounts[0].address().as_array();
-    let cfg = ProtocolConfig::unpack(&accounts[1].try_borrow()?)
+    let mut cfg = ProtocolConfig::unpack(&accounts[1].try_borrow()?)
         .ok_or(err(DreggError::InvalidAccountData))?;
-    let bond = OperatorBond::unpack(&accounts[3].try_borrow()?)
+    let mut bond = OperatorBond::unpack(&accounts[3].try_borrow()?)
         .ok_or(err(DreggError::InvalidAccountData))?;
     if bond.operator != member_pk
         || bond.active == 0
@@ -703,6 +759,23 @@ fn handle_post_response(
     }
 
     let clock = Clock::get()?;
+    let lock_until = clock
+        .slot
+        .saturating_add(cfg.challenge_window_slots)
+        .saturating_add(cfg.erasure_window_slots);
+    bond.locked_until_slot = bond.locked_until_slot.max(lock_until);
+
+    cfg.entropy_pool = mix_entropy_pool(
+        &cfg.entropy_pool,
+        b"post_response",
+        clock.slot,
+        clock.epoch,
+        clock.unix_timestamp,
+        &member_pk,
+        &args.settled_root,
+    );
+
+    job.responder = member_pk;
     job.gpu_worker = args.gpu_worker;
     job.settled_root = args.settled_root;
     job.response_slot = clock.slot;
@@ -711,6 +784,16 @@ fn handle_post_response(
     job.response_data[..args.response_payload.len()].copy_from_slice(&args.response_payload);
     job.status = JobStatus::Responded as u8;
 
+    {
+        let mut b_dst = accounts[3].try_borrow_mut()?;
+        bond.pack(&mut b_dst)
+            .ok_or(err(DreggError::InvalidAccountData))?;
+    }
+    {
+        let mut c_dst = accounts[1].try_borrow_mut()?;
+        cfg.pack(&mut c_dst)
+            .ok_or(err(DreggError::InvalidAccountData))?;
+    }
     let mut j_dst = accounts[2].try_borrow_mut()?;
     job.pack(&mut j_dst)
         .ok_or(err(DreggError::InvalidAccountData))?;
@@ -791,19 +874,19 @@ fn handle_settle_job(
     }
 
     if job.payment_mint == NATIVE_SOL_MINT {
-        if accounts[3].address().as_ref() != &job.gpu_worker {
+        if accounts[3].address().as_ref() != job.gpu_worker {
             return Err(err(DreggError::Unauthorized));
         }
-        if split.treasury_payout > 0 && accounts[7].address().as_ref() != &cfg.builder_treasury {
+        if split.treasury_payout > 0 && accounts[7].address().as_ref() != cfg.builder_treasury {
             return Err(err(DreggError::Unauthorized));
         }
         if split.creator_royalty > 0
-            && accounts[8].address().as_ref() != &model.creator_royalty_pubkey
+            && accounts[8].address().as_ref() != model.creator_royalty_pubkey
         {
             return Err(err(DreggError::Unauthorized));
         }
         for i in 0..3 {
-            if accounts[4 + i].address().as_ref() != &job.committee[i] {
+            if accounts[4 + i].address().as_ref() != job.committee[i] {
                 return Err(err(DreggError::Unauthorized));
             }
         }
@@ -820,7 +903,7 @@ fn handle_settle_job(
         if !is_valid_token_program(accounts[14].address()) {
             return Err(ProgramError::IncorrectProgramId);
         }
-        if accounts[13].address().as_ref() != &job.payment_mint {
+        if accounts[13].address().as_ref() != job.payment_mint {
             return Err(err(DreggError::MintMismatch));
         }
         let id_bytes = job_id.to_le_bytes();
@@ -853,7 +936,7 @@ fn handle_settle_job(
         }
         for i in 0..3 {
             if is_dregg && bonds[i].auto_compound != 0 {
-                if accounts[4 + i].address().as_ref() != &bonds[i].vault {
+                if accounts[4 + i].address().as_ref() != bonds[i].vault {
                     return Err(err(DreggError::Unauthorized));
                 }
             } else {
@@ -998,6 +1081,7 @@ fn handle_init_proof_buffer(
         total_len: total_len as u32,
         written_len: 0,
         bump,
+        frozen: 0,
     };
     let mut dst = accounts[2].try_borrow_mut()?;
     hdr.pack(&mut dst)
@@ -1033,6 +1117,9 @@ fn handle_append_proof_chunk(
         .ok_or(err(DreggError::InvalidAccountData))?;
     if hdr.job_id != job_id || hdr.uploader != *uploader.address().as_array() {
         return Err(err(DreggError::Unauthorized));
+    }
+    if hdr.frozen != 0 {
+        return Err(err(DreggError::ProofBufferFrozen));
     }
     if offset != hdr.written_len as usize || offset + chunk.len() > hdr.total_len as usize {
         return Err(err(DreggError::ProofBufferOverflow));
@@ -1071,7 +1158,7 @@ fn handle_verify_ring71_step(
     let (s1, rest2) = rest1.split_at_mut(1);
     let job_acc = &mut s1[0];
     let (s2, rest3) = rest2.split_at_mut(1);
-    let buf_acc = &s2[0];
+    let buf_acc = &mut s2[0];
     let state_acc = &mut rest3[0];
 
     if !uploader.is_signer() {
@@ -1080,9 +1167,19 @@ fn handle_verify_ring71_step(
     require_program_owned(job_acc, program_id)?;
     require_program_owned(buf_acc, program_id)?;
 
+    let mut job = PromptJob::unpack_box(&job_acc.try_borrow()?)
+        .ok_or(err(DreggError::InvalidAccountData))?;
+    if job.job_id != job_id
+        || job.mode != JobMode::EagerPqVfhe as u8
+        || job.status != JobStatus::Responded as u8
+        || job.vfhe_verified != 0
+    {
+        return Err(err(DreggError::InvalidJobStatus));
+    }
+
     let up_pk = *uploader.address().as_array();
     let buf_data = buf_acc.try_borrow()?;
-    let buf_hdr =
+    let mut buf_hdr =
         ProofBufferHeader::unpack(&buf_data).ok_or(err(DreggError::InvalidAccountData))?;
     if buf_hdr.job_id != job_id
         || buf_hdr.uploader != up_pk
@@ -1099,7 +1196,19 @@ fn handle_verify_ring71_step(
     }
     let payload = &buf_data[ProofBufferHeader::HEADER_LEN..payload_end];
 
+    let stmt_digest =
+        outer_lab_statement_digest(payload).ok_or(err(DreggError::Ring71VerifyFailed))?;
+    if stmt_digest != job.settled_root {
+        return Err(err(DreggError::Ring71VerifyFailed));
+    }
+    let cur_digest = compute_proof_buffer_digest(job_id, buf_hdr.proof_kind, payload);
+
     let id_bytes = job_id.to_le_bytes();
+    let _ = verify_pda(
+        buf_acc.address(),
+        &[seeds::PROOF_BUF, &id_bytes, &up_pk],
+        program_id,
+    )?;
     let st_bump = verify_pda(
         state_acc.address(),
         &[seeds::VERIFY_STATE, &id_bytes, &up_pk],
@@ -1118,6 +1227,12 @@ fn handle_verify_ring71_step(
         if st_hdr.job_id != job_id || st_hdr.uploader != up_pk {
             return Err(err(DreggError::Unauthorized));
         }
+        if st_hdr.verified != 0 {
+            return Err(err(DreggError::InvalidJobStatus));
+        }
+        if buf_hdr.frozen == 0 || st_hdr.buffer_digest != cur_digest {
+            return Err(err(DreggError::Ring71VerifyFailed));
+        }
         let end = VerifyStateHeader::HEADER_LEN + st_hdr.state_len as usize;
         if st_data.len() < end {
             return Err(err(DreggError::InvalidAccountData));
@@ -1131,6 +1246,14 @@ fn handle_verify_ring71_step(
         .step(payload, work_budget)
         .map_err(|_| err(DreggError::Ring71VerifyFailed))?;
     drop(buf_data);
+
+    if buf_hdr.frozen == 0 {
+        buf_hdr.frozen = 1;
+        let mut buf_dst = buf_acc.try_borrow_mut()?;
+        buf_hdr
+            .pack(&mut buf_dst)
+            .ok_or(err(DreggError::InvalidAccountData))?;
+    }
 
     let encoded = state.to_bytes();
     let needed = VerifyStateHeader::HEADER_LEN + encoded.len();
@@ -1159,6 +1282,7 @@ fn handle_verify_ring71_step(
             verified: if done { 1 } else { 0 },
             state_len: encoded.len() as u32,
             bump: st_bump,
+            buffer_digest: cur_digest,
         };
         let mut st_dst = state_acc.try_borrow_mut()?;
         st_hdr
@@ -1169,11 +1293,6 @@ fn handle_verify_ring71_step(
     }
 
     if done {
-        let mut job = PromptJob::unpack_box(&job_acc.try_borrow()?)
-            .ok_or(err(DreggError::InvalidAccountData))?;
-        if job.job_id != job_id {
-            return Err(err(DreggError::InvalidJobStatus));
-        }
         job.vfhe_verified = 1;
         let mut j_dst = job_acc.try_borrow_mut()?;
         job.pack(&mut j_dst)
@@ -1188,10 +1307,11 @@ fn handle_close_proof_buffer(
     accounts: &mut [AccountView],
     body: &[u8],
 ) -> ProgramResult {
-    if accounts.len() < 2 || body.len() != 8 {
+    if accounts.len() < 3 || body.len() != 8 {
         return Err(err(DreggError::InvalidInstruction));
     }
     let job_id = u64::from_le_bytes(body.try_into().unwrap());
+    let id_bytes = job_id.to_le_bytes();
     let (s0, rest) = accounts.split_at_mut(1);
     let uploader = &mut s0[0];
     if !uploader.is_signer() {
@@ -1201,6 +1321,18 @@ fn handle_close_proof_buffer(
 
     let (s1, rest2) = rest.split_at_mut(1);
     let buf_acc = &mut s1[0];
+    let state_acc = &mut rest2[0];
+    let _ = verify_pda(
+        buf_acc.address(),
+        &[seeds::PROOF_BUF, &id_bytes, &up_pk],
+        program_id,
+    )?;
+    let _ = verify_pda(
+        state_acc.address(),
+        &[seeds::VERIFY_STATE, &id_bytes, &up_pk],
+        program_id,
+    )?;
+
     require_program_owned(buf_acc, program_id)?;
     {
         let hdr = ProofBufferHeader::unpack(&buf_acc.try_borrow()?)
@@ -1211,8 +1343,7 @@ fn handle_close_proof_buffer(
     }
     close_pda_account(buf_acc, uploader)?;
 
-    if !rest2.is_empty() && rest2[0].data_len() > 0 {
-        let state_acc = &mut rest2[0];
+    if state_acc.data_len() > 0 {
         require_program_owned(state_acc, program_id)?;
         {
             let hdr = VerifyStateHeader::unpack(&state_acc.try_borrow()?)
@@ -1246,11 +1377,19 @@ fn handle_challenge_erasure(
     require_program_owned(&accounts[1], program_id)?;
     require_program_owned(&accounts[2], program_id)?;
 
+    let cfg = ProtocolConfig::unpack(&accounts[1].try_borrow()?)
+        .ok_or(err(DreggError::InvalidAccountData))?;
     let challenger_pk = *accounts[0].address().as_array();
     let mut job = PromptJob::unpack_box(&accounts[2].try_borrow()?)
         .ok_or(err(DreggError::InvalidAccountData))?;
-    if job.job_id != job_id || job.status != JobStatus::Responded as u8 {
+    if job.job_id != job_id
+        || job.mode != JobMode::Optimistic as u8
+        || job.status != JobStatus::Responded as u8
+    {
         return Err(err(DreggError::InvalidJobStatus));
+    }
+    if challenger_pk != job.user {
+        return Err(err(DreggError::Unauthorized));
     }
     if job.erasure_challenger != [0u8; 32] {
         return Err(err(DreggError::ChallengeAlreadyOpen));
@@ -1260,6 +1399,14 @@ fn handle_challenge_erasure(
     }
 
     let clock = Clock::get()?;
+    let challenge_deadline = job
+        .response_slot
+        .checked_add(cfg.challenge_window_slots)
+        .ok_or(err(DreggError::ArithmeticOverflow))?;
+    if clock.slot >= challenge_deadline {
+        return Err(err(DreggError::ChallengeWindowExpired));
+    }
+
     job.status = JobStatus::Challenged as u8;
     job.erasure_challenger = challenger_pk;
     job.erasure_target_operator = target_operator;
@@ -1280,17 +1427,18 @@ fn handle_submit_erasure_receipt(
     accounts: &mut [AccountView],
     body: &[u8],
 ) -> ProgramResult {
-    if accounts.len() < 2 || body.len() < 8 {
+    if accounts.len() < 3 || body.len() != 8 {
         return Err(err(DreggError::InvalidInstruction));
     }
     let job_id = u64::from_le_bytes(body[0..8].try_into().unwrap());
-    let receipt_bytes = &body[8..];
 
     if !accounts[0].is_signer() {
         return Err(ProgramError::MissingRequiredSignature);
     }
     require_program_owned(&accounts[1], program_id)?;
+    require_program_owned(&accounts[2], program_id)?;
 
+    let submitter_pk = *accounts[0].address().as_array();
     let mut job = PromptJob::unpack_box(&accounts[1].try_borrow()?)
         .ok_or(err(DreggError::InvalidAccountData))?;
     if job.job_id != job_id
@@ -1300,12 +1448,86 @@ fn handle_submit_erasure_receipt(
         return Err(err(DreggError::NoActiveChallenge));
     }
 
-    let receipt = ErasureReceipt::verify_bytes(receipt_bytes)
-        .map_err(|_| err(DreggError::InvalidErasureReceipt))?;
+    let receipt = {
+        let buf_data = accounts[2].try_borrow()?;
+        let hdr =
+            ProofBufferHeader::unpack(&buf_data).ok_or(err(DreggError::InvalidAccountData))?;
+        if hdr.job_id != job_id
+            || hdr.uploader != submitter_pk
+            || hdr.proof_kind != ProofKind::ErasureReceipt as u8
+        {
+            return Err(err(DreggError::Unauthorized));
+        }
+        if hdr.written_len != hdr.total_len {
+            return Err(err(DreggError::ProofBufferIncomplete));
+        }
+        if hdr.total_len as usize != ERASURE_RECEIPT_BYTES {
+            return Err(err(DreggError::InvalidErasureReceipt));
+        }
+        let end = ProofBufferHeader::HEADER_LEN + ERASURE_RECEIPT_BYTES;
+        if buf_data.len() < end {
+            return Err(err(DreggError::InvalidAccountData));
+        }
+        ErasureReceipt::from_bytes_box(&buf_data[ProofBufferHeader::HEADER_LEN..end])
+            .map_err(|_| err(DreggError::InvalidErasureReceipt))?
+    };
+
+    if settled_commits_root(&receipt.prev_commits) != job.settled_root {
+        return Err(err(DreggError::InvalidErasureReceipt));
+    }
     if receipt.realm != job.erasure_realm || receipt.target != job.erasure_target_episode {
         return Err(err(DreggError::InvalidErasureReceipt));
     }
+    // Accept EITHER Solana's native Ed25519SigVerify precompile (`accounts[3] == Instructions` sysvar,
+    // ~25k CU on live clusters) OR standalone in-SBF strict Ed25519 verification (`accounts.len() == 3`,
+    // zero precompile dependency for in-process `LiteSVM::new()`).
+    if accounts.len() >= 4 {
+        receipt
+            .verify_chained(&receipt.prev_commits)
+            .map_err(|_| err(DreggError::InvalidErasureReceipt))?;
+        if job.committee.contains(&[0u8; 32])
+            || job.committee[0] == job.committee[1]
+            || job.committee[1] == job.committee[2]
+            || job.committee[0] == job.committee[2]
+            || receipt.custodian_pks != job.committee
+        {
+            return Err(err(DreggError::InvalidErasureReceipt));
+        }
+        let expected_msg = receipt.attestation_digest();
+        let attested_ok = {
+            let ixs_sysvar = Instructions::try_from(&accounts[3])?;
+            let cur_idx = ixs_sysvar.load_current_index() as usize;
+            let total_ixs = ixs_sysvar.num_instructions();
+            let mut found = false;
+            for idx in 0..total_ixs {
+                if idx == cur_idx {
+                    continue;
+                }
+                let intro = ixs_sysvar.load_instruction_at(idx)?;
+                if intro.get_program_id().as_array() == &ED25519_PROGRAM_ID
+                    && verify_ed25519_batch3_ix_data(
+                        intro.get_instruction_data(),
+                        &job.committee,
+                        &expected_msg,
+                        &receipt.signatures,
+                    )
+                {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        if !attested_ok {
+            return Err(err(DreggError::InvalidErasureReceipt));
+        }
+    } else {
+        receipt
+            .verify(&job.committee, &receipt.prev_commits)
+            .map_err(|_| err(DreggError::InvalidErasureReceipt))?;
+    }
 
+    job.settled_root = settled_commits_root(&receipt.commits);
     job.erasure_resolved = 1;
     job.status = JobStatus::Responded as u8;
     let mut dst = accounts[1].try_borrow_mut()?;
@@ -1340,7 +1562,7 @@ fn slash_operator_bond_indexed(
 
     let mut cfg = ProtocolConfig::unpack(&accounts[config_idx].try_borrow()?)
         .ok_or(err(DreggError::InvalidAccountData))?;
-    if accounts[dregg_mint_idx].address().as_ref() != &cfg.dregg_mint {
+    if accounts[dregg_mint_idx].address().as_ref() != cfg.dregg_mint {
         return Err(err(DreggError::MintMismatch));
     }
     let challenger_pk = *accounts[challenger_idx].address().as_array();
@@ -1366,8 +1588,12 @@ fn slash_operator_bond_indexed(
         return Err(err(DreggError::Unauthorized));
     }
 
+    let total_at_risk = bond.bonded_amount.saturating_add(bond.unbonding_amount);
+    if total_at_risk == 0 {
+        return Err(err(DreggError::InsufficientBond));
+    }
     let slash_total =
-        ((bond.bonded_amount as u128) * (cfg.slash_bps as u128) / (BPS_DENOM as u128)) as u64;
+        ((total_at_risk as u128) * (cfg.slash_bps as u128) / (BPS_DENOM as u128)) as u64;
     let challenger_bounty = slash_total / 2;
     let treasury_cut = slash_total - challenger_bounty;
 
@@ -1399,7 +1625,12 @@ fn slash_operator_bond_indexed(
         &signers,
     )?;
 
-    bond.bonded_amount = bond.bonded_amount.saturating_sub(slash_total);
+    let from_bonded = slash_total.min(bond.bonded_amount);
+    bond.bonded_amount -= from_bonded;
+    bond.unbonding_amount = bond.unbonding_amount.saturating_sub(slash_total - from_bonded);
+    if bond.unbonding_amount == 0 {
+        bond.unbond_ready_slot = 0;
+    }
     bond.epochs_clean = 0;
     bond.slashed_count = bond.slashed_count.saturating_add(1);
     bond.reputation_weight =
@@ -1516,7 +1747,10 @@ fn handle_dispute_winning_tile(
         .ok_or(err(DreggError::InvalidAccountData))?;
     let mut job = PromptJob::unpack_box(&accounts[4].try_borrow()?)
         .ok_or(err(DreggError::InvalidAccountData))?;
-    if job.job_id != job_id || job.model_id != model.model_id {
+    if job.job_id != job_id
+        || job.model_id != model.model_id
+        || (job.status != JobStatus::Responded as u8 && job.status != JobStatus::Challenged as u8)
+    {
         return Err(err(DreggError::InvalidJobStatus));
     }
 
@@ -1600,10 +1834,17 @@ fn handle_dispute_winning_tile(
             if accounts.len() < 12 {
                 return Err(ProgramError::NotEnoughAccountKeys);
             }
+            if job.responder == [0u8; 32] || offender_pk != job.responder {
+                return Err(err(DreggError::Unauthorized));
+            }
             if !job.committee.contains(&offender_pk) {
                 return Err(err(DreggError::NotCommitteeMember));
             }
             if bundle.dims.r != TILE
+                || bundle.dims.k % TILE != 0
+                || bundle.dims.n % TILE != 0
+                || (*bl as usize) >= bundle.dims.k / TILE
+                || (*bj as usize) >= bundle.dims.n / TILE
                 || opening.blocks.len() != TILE * 28
                 || opening.q.len() != TILE
                 || (*prime_idx as usize) >= primes.len()
