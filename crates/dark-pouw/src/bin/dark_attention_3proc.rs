@@ -125,9 +125,14 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     }
     let mut p = Party::new(net, pair, urandom32());
     let mut seeds = RepSeeds { id, pair: kvpair, call: 0 };
-    p.tamper = arg(args, "--tamper");
+    #[cfg(feature = "fault-injection")]
+    { p.tamper = arg(args, "--tamper"); }
     // `final_flush`: the construction before the output gates were flushed (the opening follows them unchecked)
+    #[cfg(feature = "fault-injection")]
     let mut final_flush = true;
+    #[cfg(not(feature = "fault-injection"))]
+    let final_flush = true;
+    #[cfg(feature = "fault-injection")]
     for w in arg(args, "--weaken").iter().flat_map(|w| w.split(',')) {
         match w {
             "freivalds" => p.checks.freivalds = false,
@@ -489,6 +494,10 @@ fn run(sh0: &Shape, threads: usize, tamper: Option<(&str, usize)>, weaken: Optio
 /// default; pass `--trunc-bits` in `custodian_args` for legacy `Fp61`), release them (`GO`) after `READY`, receive the
 /// opening tagged `tag` (`out_len` centered signed integers), its `MAC2` and stats.
 fn run_procs(custodian_args: &[String], flat: &[i64], out_len: usize, tag: &str, threads: usize, tamper: Option<(&str, usize)>, weaken: Option<&str>) -> Result<(Vec<i128>, bool, Vec<String>, f64), String> {
+    #[cfg(not(feature = "fault-injection"))]
+    if tamper.is_some() || weaken.is_some() {
+        return Err("diagnostic flags require fault-injection".into());
+    }
     let two_plane = !custodian_args.iter().any(|a| a == "--trunc-bits");
     let dir = std::env::temp_dir().join(format!("dark3p-{}-{}", std::process::id(), urandom32()[..6].iter().map(|b| format!("{b:02x}")).collect::<String>()));
     std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
@@ -499,11 +508,13 @@ fn run_procs(custodian_args: &[String], flat: &[i64], out_len: usize, tag: &str,
     for i in 0..3 {
         let mut c = Command::new(&exe);
         c.args(["--custodian", &i.to_string(), "--dir"]).arg(&dir).args(custodian_args).args(["--threads", &threads.to_string()]);
+        #[cfg(feature = "fault-injection")]
         if let Some((class, who)) = tamper {
             if who == i {
                 c.args(["--tamper", class]);
             }
         }
+        #[cfg(feature = "fault-injection")]
         if let Some(w) = weaken {
             c.args(["--weaken", w]);
         }
@@ -891,6 +902,10 @@ fn bench_main(args: &[String]) -> Result<(), String> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if net::fault_flags_disabled(&args) {
+        eprintln!("diagnostic flags require the fault-injection feature");
+        std::process::exit(2);
+    }
     let res = if args.iter().any(|a| a == "--custodian") { custodian_main(&args) } else { bench_main(&args) };
     if let Err(e) = res {
         eprintln!("error: {e}");

@@ -121,11 +121,13 @@ pub struct BountyJob {
     pub payload_digest: Digest,
     /// Epoch beacon captured at `posted_height` so HRW primary assignment stays stable across the primary window.
     pub epoch_beacon: Digest,
+    primary: Option<Digest>,
     pub status: JobStatus,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PoolError {
+    InvalidSignature,
     InsufficientBalance { account: Digest, need: u64, have: u64 },
     InsufficientBond { miner: Digest, need: u64, have: u64 },
     InsufficientBaseFee { need: u64, have: u64 },
@@ -134,6 +136,7 @@ pub enum PoolError {
     JobNotFound(u64),
     JobNotOpen(u64),
     JobExpired { job_id: u64, height: u64, expiry: u64 },
+    NoPrimaryMinerInWindow { job_id: u64, failover_height: u64 },
     NotPrimaryMinerInWindow { job_id: u64, primary: Digest, got: Digest, failover_height: u64 },
     NonZeroEtaOnBountyJob { got: u64 },
     KindMismatch,
@@ -141,6 +144,61 @@ pub enum PoolError {
     InvalidTimestamp { prev: u64, got: u64 },
     InvalidBlock { slashed: u64 },
     SettlementRejected { slashed: u64, detail: String },
+}
+
+fn absorb_path(h: &mut Ts, path: &[Digest]) {
+    h.absorb_u64(path.len() as u64);
+    for node in path { h.absorb(node); }
+}
+
+fn absorb_opening(h: &mut Ts, opening: &crate::weight_binding::Ptq1WeightOpening) {
+    h.absorb_u64(opening.blocks.len() as u64).absorb(&opening.blocks);
+    h.absorb_u64(opening.q.len() as u64);
+    for scale in &opening.q { h.absorb(&scale.to_le_bytes()); }
+    absorb_path(h, &opening.path);
+}
+
+fn submission(chain: &Digest, job: u64, block: Digest, output: Digest) -> Digest {
+    let mut h = Ts::new(ds::LEAF);
+    h.absorb(b"dark-pouw/bounty-submission/v1").absorb(chain).absorb_u64(job)
+        .absorb(&block).absorb(&output);
+    h.digest()
+}
+
+pub fn mlwe_submission(chain: &Digest, job: u64, block: &Ptq1Block, y: &[i64], z: &[i32]) -> Digest {
+    let p = &block.proof;
+    // The consensus hash omits opening witnesses. Bind them before attributing a bad proof.
+    let mut h = Ts::new(ds::LEAF);
+    h.absorb(b"mlwe5/output-and-witness/v1").absorb_u32(p.t as u32);
+    for strip in [&p.a_strip, &p.b_strip] {
+        h.absorb_u64(strip.len() as u64).absorb(strip);
+    }
+    absorb_path(&mut h, &p.a_path);
+    absorb_path(&mut h, &p.b_path);
+    absorb_opening(&mut h, &block.opening);
+    h.absorb_u64(y.len() as u64);
+    for v in y { h.absorb(&v.to_le_bytes()); }
+    h.absorb_u64(z.len() as u64);
+    for v in z { h.absorb(&v.to_le_bytes()); }
+    submission(chain, job, ptq1_block_hash(block), h.digest())
+}
+
+pub fn lpn_submission(chain: &Digest, job: u64, block: &LpnBlock, y: &[u32]) -> Digest {
+    let p = &block.proof;
+    let mut h = Ts::new(ds::LEAF);
+    h.absorb(b"lpn/output-and-witness/v1").absorb_u64(p.a_strip.len() as u64);
+    for v in &p.a_strip { h.absorb_u32(*v); }
+    absorb_path(&mut h, &p.a_path);
+    absorb_opening(&mut h, &p.w_opening);
+    h.absorb_u64(y.len() as u64);
+    for v in y { h.absorb_u32(*v); }
+    submission(chain, job, lpn_block_hash(block), h.digest())
+}
+
+fn authenticate(miner: Digest, digest: Digest, signature: &[u8; 64]) -> Result<(), PoolError> {
+    let pk = ed25519_dalek::VerifyingKey::from_bytes(&miner).map_err(|_| PoolError::InvalidSignature)?;
+    pk.verify_strict(&digest, &ed25519_dalek::Signature::from_bytes(signature))
+        .map_err(|_| PoolError::InvalidSignature)
 }
 
 /// Highest-Random-Weight (HRW) rendezvous score over `b"dark-pouw/hrw/v1" || epoch_beacon || job_id_le || miner_pk`.
@@ -195,6 +253,9 @@ pub struct PayoutReceipt {
 
 /// Bounty escrow pool + live ASERT chain state + HRW sharding + EIP-1559 fee burn + bond slashing ledger.
 pub struct BountyPool {
+    chain_id: Digest,
+    epoch_miners: Vec<Digest>,
+    penalized: std::collections::HashSet<Digest>,
     pub chain: ChainState,
     pub block_subsidy: u64,
     pub min_miner_bond: u64,
@@ -229,9 +290,12 @@ pub struct BountyPool {
 }
 
 impl BountyPool {
-    pub fn new(chain: ChainState, block_subsidy: u64, min_miner_bond: u64, slash_amount: u64) -> Self {
+    pub fn new(chain_id: Digest, genesis_miners: Vec<Digest>, chain: ChainState, block_subsidy: u64, min_miner_bond: u64, slash_amount: u64) -> Self {
         assert!(slash_amount <= min_miner_bond, "slash_amount must not exceed min_miner_bond");
         Self {
+            chain_id,
+            epoch_miners: genesis_miners,
+            penalized: Default::default(),
             chain,
             block_subsidy,
             min_miner_bond,
@@ -340,10 +404,9 @@ impl BountyPool {
         h.digest()
     }
 
-    /// Rank-1 HRW primary miner for `job` among currently active bonded miners (using `job.epoch_beacon`).
+    /// Rank-1 HRW primary miner for `job` in the eligible roster frozen with its beacon.
     pub fn primary_miner_for_job(&self, job: &BountyJob) -> Option<Digest> {
-        let active = self.active_bonded_miners();
-        hrw_rank_miners(&job.epoch_beacon, job.job_id, &active).into_iter().next()
+        job.primary
     }
 
     pub fn escrowed_total(&self) -> u64 {
@@ -453,6 +516,7 @@ impl BountyPool {
             mining_macs,
             payload_digest,
             epoch_beacon,
+            primary: hrw_rank_miners(&epoch_beacon, job_id, &self.epoch_miners).first().copied(),
             status: JobStatus::Open,
         });
         Ok(job_id)
@@ -520,8 +584,7 @@ impl BountyPool {
     /// - Deterministic tie-break by smallest `job_id`.
     pub fn select_job_for_miner(&self, miner: &Digest) -> Option<&BountyJob> {
         let h = self.chain.next_height();
-        let active = self.active_bonded_miners();
-        if !active.is_empty() && self.bond(miner) < self.min_miner_bond {
+        if self.check_bond(*miner).is_err() {
             return None;
         }
         self.jobs
@@ -530,12 +593,9 @@ impl BountyPool {
                 if j.status != JobStatus::Open || j.expiry_height <= h {
                     return false;
                 }
-                if active.is_empty() {
-                    return true;
-                }
                 let failover_height = j.posted_height.saturating_add(self.primary_window_blocks);
                 if h < failover_height {
-                    hrw_rank_miners(&j.epoch_beacon, j.job_id, &active).first() == Some(miner)
+                    j.primary == Some(*miner)
                 } else {
                     true
                 }
@@ -585,24 +645,16 @@ impl BountyPool {
     fn check_primary_window(&self, job: &BountyJob, next_h: u64, miner: Digest) -> Result<(), PoolError> {
         let failover_height = job.posted_height.saturating_add(self.primary_window_blocks);
         if next_h < failover_height {
-            let active = self.active_bonded_miners();
-            if !active.is_empty() {
-                if let Some(&primary) = hrw_rank_miners(&job.epoch_beacon, job.job_id, &active).first() {
-                    if miner != primary {
-                        return Err(PoolError::NotPrimaryMinerInWindow {
-                            job_id: job.job_id,
-                            primary,
-                            got: miner,
-                            failover_height,
-                        });
-                    }
-                }
+            let primary = job.primary.ok_or(PoolError::NoPrimaryMinerInWindow { job_id: job.job_id, failover_height })?;
+            if miner != primary {
+                return Err(PoolError::NotPrimaryMinerInWindow { job_id: job.job_id, primary, got: miner, failover_height });
             }
         }
         Ok(())
     }
 
-    fn slash_miner(&mut self, miner: Digest) -> u64 {
+    fn slash_miner(&mut self, miner: Digest, evidence: Digest) -> u64 {
+        if !self.penalized.insert(evidence) { return 0; }
         let bond = self.bonds.entry(miner).or_insert(0);
         let penalty = (*bond).min(self.slash_amount);
         *bond -= penalty;
@@ -652,6 +704,7 @@ impl BountyPool {
     pub fn submit_and_settle_mlwe5(
         &mut self,
         job_id: u64,
+        signature: &[u8; 64],
         block: &Ptq1Block,
         b_c: &[i64],
         w: &IntWeight,
@@ -659,6 +712,11 @@ impl BountyPool {
         z: &[i32],
     ) -> Result<(PayoutReceipt, Settled<Vec<i64>>), PoolError> {
         let miner = block.template.coinbase;
+        let evidence = mlwe_submission(&self.chain_id, job_id, block, y5, z);
+        authenticate(miner, evidence, signature)?;
+        if block.template.prev_hash != self.chain.tip_hash || block.template.height != self.chain.next_height() {
+            return Err(PoolError::TxRootMismatch);
+        }
         self.check_bond(miner)?;
         if !self.chain.timestamp_valid(block.timestamp_ms) {
             return Err(PoolError::InvalidTimestamp { prev: self.chain.tip_time_ms, got: block.timestamp_ms });
@@ -696,7 +754,7 @@ impl BountyPool {
         let ptq_root = || -> Option<Digest> {
             if w.k != dims.k || w.n != dims.n || dims.k.checked_mul(dims.n) != Some(w.w.len()) { return None; }
             let ptq = crate::vulkan_miner::Ptq1Weight::from_int_weight(&w.w, w.k, w.n).ok()?;
-            Some(crate::weight_binding::Ptq1WeightTree::commit(&ptq).record.root)
+            Some(crate::weight_binding::Ptq1WeightTree::try_commit(&ptq).ok()?.record.root)
         };
         if block.root != self.jobs[idx].payload_digest || t_tok.checked_mul(dims.k) != Some(b_c.len())
             || b_c.iter().any(|v| v.unsigned_abs() > crate::bonsai_ternary_pouw::H5)
@@ -721,12 +779,12 @@ impl BountyPool {
             dm,
             &weight_rec,
         ) {
-            let slashed = self.slash_miner(miner);
+            let slashed = self.slash_miner(miner, evidence);
             return Err(PoolError::InvalidBlock { slashed });
         }
         // Gate 2: Pre-decrypt integer GEMM lift settlement (`B_c * W = Y5 + Q5 * Z` over p61 and M61).
         let Some(settled) = settle_q5_lift(b_c, w, y5, z, t_tok, &block.root) else {
-            let slashed = self.slash_miner(miner);
+            let slashed = self.slash_miner(miner, evidence);
             return Err(PoolError::SettlementRejected {
                 slashed,
                 detail: "Q5 lift Freivalds settlement rejected forged output before decryption".into(),
@@ -744,6 +802,8 @@ impl BountyPool {
         self.burned_base_fees += base_fee_burned;
         self.minted_subsidy += self.block_subsidy;
         *self.balances.entry(miner).or_insert(0) += tip_paid + self.block_subsidy;
+        self.epoch_miners = self.active_bonded_miners();
+        self.penalized.clear();
         self.chain.apply_verified_tip(bhash, next_h, block.timestamp_ms);
         self.settled_count += 1;
         self.adjust_base_fee(open_demand, false);
@@ -771,12 +831,18 @@ impl BountyPool {
     pub fn submit_and_settle_lpn(
         &mut self,
         job_id: u64,
+        signature: &[u8; 64],
         block: &LpnBlock,
         settle_key: &LpnSettleKey,
         msgs: [&MaskedMsg; 3],
         y: Vec<u32>,
     ) -> Result<(PayoutReceipt, SettledLpn), PoolError> {
         let miner = block.template.coinbase;
+        let evidence = lpn_submission(&self.chain_id, job_id, block, &y);
+        authenticate(miner, evidence, signature)?;
+        if block.template.prev_hash != self.chain.tip_hash || block.template.height != self.chain.next_height() {
+            return Err(PoolError::TxRootMismatch);
+        }
         self.check_bond(miner)?;
         if !self.chain.timestamp_valid(block.timestamp_ms) {
             return Err(PoolError::InvalidTimestamp { prev: self.chain.tip_time_ms, got: block.timestamp_ms });
@@ -826,15 +892,16 @@ impl BountyPool {
             dm,
             &weight_rec,
         ) {
-            let slashed = self.slash_miner(miner);
+            let slashed = self.slash_miner(miner, evidence);
             return Err(PoolError::InvalidBlock { slashed });
         }
         // Gate 2: Pair-coheld 3-custodian LPN settlement BEFORE Custodian 0 sees masked Y.
-        let [a, b, c] = msgs.map(|m| settle_key.partial(m));
-        let settled = match a.and_then(|a| settle_key.settle([&a, &b?, &c?], y, t_tok)) {
+        let [a, b, c] = msgs.map(|m| settle_key.partial(m).map_err(|_| PoolError::TxRootMismatch));
+        let settled = match settle_key.settle([&a?, &b?, &c?], y, t_tok) {
             Ok(s) => s,
+            Err(LpnReject::Retired) => return Err(PoolError::SettlementRejected { slashed: 0, detail: "settlement key retired".into() }),
             Err(e) => {
-                let slashed = self.slash_miner(miner);
+                let slashed = self.slash_miner(miner, evidence);
                 return Err(PoolError::SettlementRejected {
                     slashed,
                     detail: format!("pair-coheld LPN settlement rejected: {:?}", e as LpnReject),
@@ -853,6 +920,8 @@ impl BountyPool {
         self.burned_base_fees += base_fee_burned;
         self.minted_subsidy += self.block_subsidy;
         *self.balances.entry(miner).or_insert(0) += tip_paid + self.block_subsidy;
+        self.epoch_miners = self.active_bonded_miners();
+        self.penalized.clear();
         self.chain.apply_verified_tip(bhash, next_h, block.timestamp_ms);
         self.settled_count += 1;
         self.adjust_base_fee(open_demand, false);
@@ -878,12 +947,18 @@ impl BountyPool {
     /// pays `block_subsidy` only (0 tip, 0 burn), advances the chain tip, and adjusts `base_fee` downward.
     pub fn submit_idle_audit_block_lpn(
         &mut self,
+        signature: &[u8; 64],
         block: &LpnBlock,
         dims: &Dims,
         dm: DigestMode,
         weight_rec: &RegisteredPtq1Weight,
     ) -> Result<PayoutReceipt, PoolError> {
         let miner = block.template.coinbase;
+        let evidence = lpn_submission(&self.chain_id, 0, block, &[]);
+        authenticate(miner, evidence, signature)?;
+        if block.template.prev_hash != self.chain.tip_hash || block.template.height != self.chain.next_height() {
+            return Err(PoolError::TxRootMismatch);
+        }
         self.check_bond(miner)?;
         if !self.chain.timestamp_valid(block.timestamp_ms) {
             return Err(PoolError::InvalidTimestamp { prev: self.chain.tip_time_ms, got: block.timestamp_ms });
@@ -892,7 +967,8 @@ impl BountyPool {
         let idle_target = self.idle_required_target();
         let configured = self.idle_audit.as_ref().is_some_and(|(w, d, mode, root)|
             w == weight_rec && d == dims && *mode == dm && *root == block.root);
-        if !configured || self.template_for_idle_audit(miner)? != block.template || !verify_lpn_block(
+        if !configured { return Err(PoolError::TxRootMismatch); }
+        if self.template_for_idle_audit(miner)? != block.template || !verify_lpn_block(
             &self.chain.tip_hash,
             self.chain.tip_height,
             idle_target,
@@ -901,12 +977,14 @@ impl BountyPool {
             dm,
             weight_rec,
         ) {
-            let slashed = self.slash_miner(miner);
+            let slashed = self.slash_miner(miner, evidence);
             return Err(PoolError::InvalidBlock { slashed });
         }
         let bhash = lpn_block_hash(block);
         self.minted_subsidy += self.block_subsidy;
         *self.balances.entry(miner).or_insert(0) += self.block_subsidy;
+        self.epoch_miners = self.active_bonded_miners();
+        self.penalized.clear();
         self.chain.apply_verified_tip(bhash, next_h, block.timestamp_ms);
         self.idle_blocks_count += 1;
         self.adjust_base_fee(0, true);
@@ -927,6 +1005,17 @@ impl BountyPool {
 
 #[cfg(test)]
 mod tests {
+    use ed25519_dalek::{Signer, SigningKey};
+
+    const TEST_CHAIN: Digest = [37; 32];
+    fn test_key(seed: u8) -> SigningKey { SigningKey::from_bytes(&[seed; 32]) }
+    fn miner_pk(seed: u8) -> Digest { test_key(seed).verifying_key().to_bytes() }
+    fn sign_fixture(miner: Digest, message: Digest) -> [u8; 64] {
+        let key = [2, 0xA1, 0xBA, 0xA2, 0xD1, 0x11, 0x22, 0x33, 0x44, 0xA4, 0xB4]
+            .into_iter().map(test_key).find(|k| k.verifying_key().to_bytes() == miner).unwrap();
+        key.sign(&message).to_bytes()
+    }
+
     use super::*;
     use crate::bonsai_ternary_pouw::IntWeight;
     use crate::chain::{mine_block_lpn_cpu, mine_block_lpn_cpu_one_pass, AsertParams};
@@ -1013,6 +1102,32 @@ mod tests {
     }
 
     #[test]
+    fn rejects_unauthenticated_third_party_slash() {
+        let fx = LpnTestFixture::new(b"signed-idle");
+        let seeds = SeedSource::FixedForBenchmark(b"signed-idle");
+        let (_, _, _, _, job) = fx.make_job(&seeds, 0);
+        let chain = ChainState::new(u64::MAX, 0, AsertParams::new(100, 1000, 1, u64::MAX));
+        let mut pool = BountyPool::new(TEST_CHAIN, Vec::new(), chain, 20, 10, 1);
+        let miner = miner_pk(2);
+        pool.credit(miner, 40);
+        pool.deposit_bond(miner, 40).unwrap();
+        let mode = DigestMode::TurboShake256;
+        pool.configure_idle_audit(fx.wtree.record.clone(), fx.dims, mode, job.root());
+        let template = pool.template_for_idle_audit(miner).unwrap();
+        let mut block = mine_block_lpn_cpu(&template, 100, &job, &fx.ptq, &fx.iw.w, &fx.wtree, mode).block;
+        let signed = sign_fixture(miner, lpn_submission(&TEST_CHAIN, 0, &block, &[]));
+        for bad_signature in [[0; 64], sign_fixture(miner, lpn_submission(&[19; 32], 0, &block, &[]))] {
+            assert_eq!(pool.submit_idle_audit_block_lpn(&bad_signature, &block, &fx.dims, mode, &fx.wtree.record),
+                Err(PoolError::InvalidSignature));
+        }
+        block.proof.a_strip[0] ^= 1;
+        assert_eq!(pool.submit_idle_audit_block_lpn(&signed, &block, &fx.dims, mode, &fx.wtree.record),
+            Err(PoolError::InvalidSignature));
+        assert_eq!(pool.bond(&miner), 40);
+        assert_eq!(pool.slash_events, 0);
+    }
+
+    #[test]
     fn mlwe_settlement_requires_the_posted_matrix_and_weight() {
         let (w, _, tree) = test_weight(128, 128, 88);
         let dims = Dims { m: 16, k: 128, n: 128, r: 128 };
@@ -1020,8 +1135,8 @@ mod tests {
         let inputs = vec![vec![0; dims.m * dims.k]; primes.len()];
         let job = crate::pouw::Job::commit(dims, primes.clone(), inputs, w.residue_planes(&primes));
         let chain = ChainState::new(u64::MAX, 0, AsertParams::new(100, 1000, 1, u64::MAX));
-        let mut pool = BountyPool::new(chain, 20, 10, 1).with_primary_window(0);
-        let (client, miner) = ([1; 32], [2; 32]);
+        let mut pool = BountyPool::new(TEST_CHAIN, Vec::new(), chain, 20, 10, 1).with_primary_window(0);
+        let (client, miner) = ([1; 32], miner_pk(2));
         pool.credit(client, 100);
         pool.credit(miner, 100);
         pool.deposit_bond(miner, 50).unwrap();
@@ -1033,12 +1148,12 @@ mod tests {
         let (b, y, z) = (vec![0; dims.k], vec![0; dims.n], vec![0; dims.n]);
         let mut different = b.clone();
         different[0] = 1;
-        assert!(matches!(pool.submit_and_settle_mlwe5(id, &block, &different, &w, &y, &z), Err(PoolError::TxRootMismatch)));
+        assert!(matches!(pool.submit_and_settle_mlwe5(id, &sign_fixture(block.template.coinbase, mlwe_submission(&TEST_CHAIN, id, &block, &y, &z)), &block, &different, &w, &y, &z), Err(PoolError::TxRootMismatch)));
         let (other_w, _, _) = test_weight(128, 128, 89);
-        assert!(matches!(pool.submit_and_settle_mlwe5(id, &block, &b, &other_w, &y, &z), Err(PoolError::TxRootMismatch)));
+        assert!(matches!(pool.submit_and_settle_mlwe5(id, &sign_fixture(block.template.coinbase, mlwe_submission(&TEST_CHAIN, id, &block, &y, &z)), &block, &b, &other_w, &y, &z), Err(PoolError::TxRootMismatch)));
         assert_eq!(pool.chain.tip_height, None);
         assert_eq!(pool.job(id).unwrap().status, JobStatus::Open);
-        pool.submit_and_settle_mlwe5(id, &block, &b, &w, &y, &z).unwrap();
+        pool.submit_and_settle_mlwe5(id, &sign_fixture(block.template.coinbase, mlwe_submission(&TEST_CHAIN, id, &block, &y, &z)), &block, &b, &w, &y, &z).unwrap();
         assert_eq!(pool.chain.tip_height, Some(0));
     }
 
@@ -1047,8 +1162,8 @@ mod tests {
         let seeds = SeedSource::FixedForBenchmark(b"operand-binding");
         let fx = LpnTestFixture::new(b"operand-binding");
         let chain = ChainState::new(u64::MAX, 0, AsertParams::new(100, 1000, 1, u64::MAX));
-        let mut pool = BountyPool::new(chain, 20, 10, 1).with_primary_window(0);
-        let (client, miner) = ([1; 32], [2; 32]);
+        let mut pool = BountyPool::new(TEST_CHAIN, Vec::new(), chain, 20, 10, 1).with_primary_window(0);
+        let (client, miner) = ([1; 32], miner_pk(2));
         pool.credit(client, 100);
         pool.credit(miner, 100);
         pool.deposit_bond(miner, 50).unwrap();
@@ -1059,7 +1174,7 @@ mod tests {
         let mined = mine_block_lpn_cpu_one_pass(&template, 100, &job, &fx.ptq, &fx.iw.w, &fx.wtree, DigestMode::TurboShake256).unwrap();
         let settle_key = LpnSettleKey::generate(&fx.hint, &seeds);
         let submit = |pool: &mut BountyPool, block: &LpnBlock, input: &[crate::lpn_mask::MaskedMsg]| {
-            pool.submit_and_settle_lpn(id, block, &settle_key, [&input[0], &input[1], &input[2]], mined.y_denoised.clone())
+            pool.submit_and_settle_lpn(id, &sign_fixture(block.template.coinbase, lpn_submission(&TEST_CHAIN, id, block, &mined.y_denoised)), block, &settle_key, [&input[0], &input[1], &input[2]], mined.y_denoised.clone())
         };
         assert!(matches!(submit(&mut pool, &mined.block, &other), Err(PoolError::TxRootMismatch)));
         let mut mismatch = mined.block.clone();
@@ -1079,11 +1194,11 @@ mod tests {
         let idle = mine_block_lpn_cpu(&good, 100, &job, &fx.ptq, &fx.iw.w, &fx.wtree, mode).block;
         let mut wrong = fx.wtree.record.clone();
         wrong.root[0] ^= 1;
-        assert!(matches!(pool.submit_idle_audit_block_lpn(&idle, &fx.dims, mode, &wrong), Err(PoolError::InvalidBlock { .. })));
+        assert!(matches!(pool.submit_idle_audit_block_lpn(&sign_fixture(idle.template.coinbase, lpn_submission(&TEST_CHAIN, 0, &idle, &[])), &idle, &fx.dims, mode, &wrong), Err(PoolError::TxRootMismatch)));
         let mut wrong_tx = good;
         wrong_tx.tx_root[0] ^= 1;
         let mismatched = mine_block_lpn_cpu(&wrong_tx, 100, &job, &fx.ptq, &fx.iw.w, &fx.wtree, mode).block;
-        assert!(matches!(pool.submit_idle_audit_block_lpn(&mismatched, &fx.dims, mode, &fx.wtree.record), Err(PoolError::InvalidBlock { .. })));
+        assert!(matches!(pool.submit_idle_audit_block_lpn(&sign_fixture(mismatched.template.coinbase, lpn_submission(&TEST_CHAIN, 0, &mismatched, &[])), &mismatched, &fx.dims, mode, &fx.wtree.record), Err(PoolError::InvalidBlock { .. })));
         assert_eq!(pool.chain.tip_height, None);
         assert_eq!(pool.balance(&miner), 50);
         assert!(pool.conservation_holds());
@@ -1096,11 +1211,11 @@ mod tests {
 
         let asert = AsertParams::new(1_000, 4_000, 1, u64::MAX);
         let chain = ChainState::new(u64::MAX / 2, 0, asert);
-        let mut pool = BountyPool::new(chain, 50, 100, 40).with_primary_window(0);
+        let mut pool = BountyPool::new(TEST_CHAIN, Vec::new(), chain, 50, 100, 40).with_primary_window(0);
 
         let client = [0xC1; 32];
-        let honest_miner = [0xA1; 32];
-        let bad_miner = [0xBA; 32];
+        let honest_miner = miner_pk(0xA1);
+        let bad_miner = miner_pk(0xBA);
         pool.credit(client, 1_000);
         pool.credit(honest_miner, 200);
         pool.credit(bad_miner, 200);
@@ -1134,7 +1249,7 @@ mod tests {
         forged_y[0] = add31(forged_y[0], 1);
         let err = pool.submit_and_settle_lpn(
             j_high,
-            &bad_mined.block,
+            &sign_fixture(bad_mined.block.template.coinbase, lpn_submission(&TEST_CHAIN, j_high, &bad_mined.block, &forged_y)), &bad_mined.block,
             &settle_key_bad,
             [&msgs[0], &msgs[1], &msgs[2]],
             forged_y,
@@ -1152,7 +1267,7 @@ mod tests {
         let settle_key_ok = LpnSettleKey::generate(&fx.hint, &seeds);
         let err2 = pool.submit_and_settle_lpn(
             j_high,
-            &bad_block,
+            &sign_fixture(bad_block.template.coinbase, lpn_submission(&TEST_CHAIN, j_high, &bad_block, &bad_mined.y_denoised)), &bad_block,
             &settle_key_ok,
             [&msgs[0], &msgs[1], &msgs[2]],
             bad_mined.y_denoised.clone(),
@@ -1177,7 +1292,7 @@ mod tests {
         let (receipt, settled) = pool
             .submit_and_settle_lpn(
                 j_high,
-                &hon_mined.block,
+                &sign_fixture(hon_mined.block.template.coinbase, lpn_submission(&TEST_CHAIN, j_high, &hon_mined.block, &hon_mined.y_denoised)), &hon_mined.block,
                 &settle_key_ok,
                 [&msgs[0], &msgs[1], &msgs[2]],
                 hon_mined.y_denoised,
@@ -1221,7 +1336,7 @@ mod tests {
 
         // Configure block_subsidy = 100, base_fee = 60 (> subsidy / 2 = 50), idle_weight = 1 / 2.
         let base_chain = ChainState::new(u64::MAX / 2, 0, asert);
-        let mut pool = BountyPool::new(base_chain, 100, 100, 40)
+        let mut pool = BountyPool::new(TEST_CHAIN, vec![miner_pk(0xA2)], base_chain, 100, 100, 40)
             .with_fee_config(60, 1, 10_000, 4)
             .with_idle_weight(1, 2);
 
@@ -1241,7 +1356,7 @@ mod tests {
 
         // Live settlement verification: real user job vs idle audit fallback.
         let client = [0xC2; 32];
-        let miner = [0xA2; 32];
+        let miner = miner_pk(0xA2);
         pool.credit(client, 1_000);
         pool.credit(miner, 500);
         pool.deposit_bond(miner, 200).unwrap();
@@ -1262,7 +1377,7 @@ mod tests {
         .expect("real user job 1-pass mine must win");
         let sk = LpnSettleKey::generate(&fx.hint, &seeds);
         let (rec_real, _) = pool
-            .submit_and_settle_lpn(jid, &mined.block, &sk, [&msgs[0], &msgs[1], &msgs[2]], mined.y_denoised)
+            .submit_and_settle_lpn(jid, &sign_fixture(mined.block.template.coinbase, lpn_submission(&TEST_CHAIN, jid, &mined.block, &mined.y_denoised)), &mined.block, &sk, [&msgs[0], &msgs[1], &msgs[2]], mined.y_denoised)
             .unwrap();
         assert_eq!(rec_real.base_fee_burned, 60);
         assert_eq!(rec_real.tip_paid, 20);
@@ -1291,7 +1406,7 @@ mod tests {
             DigestMode::TurboShake256,
         );
         let err_idle = pool.submit_idle_audit_block_lpn(
-            &bad_idle_mined.block,
+            &sign_fixture(bad_idle_mined.block.template.coinbase, lpn_submission(&TEST_CHAIN, 0, &bad_idle_mined.block, &[])), &bad_idle_mined.block,
             &fx.dims,
             DigestMode::TurboShake256,
             &fx.wtree.record,
@@ -1316,7 +1431,7 @@ mod tests {
             DigestMode::TurboShake256,
         );
         let rec_idle = pool
-            .submit_idle_audit_block_lpn(&idle_mined.block, &fx.dims, DigestMode::TurboShake256, &fx.wtree.record)
+            .submit_idle_audit_block_lpn(&sign_fixture(idle_mined.block.template.coinbase, lpn_submission(&TEST_CHAIN, 0, &idle_mined.block, &[])), &idle_mined.block, &fx.dims, DigestMode::TurboShake256, &fx.wtree.record)
             .unwrap();
         assert_eq!(rec_idle.job_id, 0);
         assert_eq!(rec_idle.base_fee_burned, 0);
@@ -1335,10 +1450,10 @@ mod tests {
         let seeds = SeedSource::FixedForBenchmark(b"bounty-wash-loss");
         let asert = AsertParams::new(1_000, 4_000, 1, u64::MAX);
         let chain = ChainState::new(u64::MAX / 2, 0, asert);
-        let mut pool = BountyPool::new(chain, 50, 100, 40)
+        let mut pool = BountyPool::new(TEST_CHAIN, vec![miner_pk(0xD1)], chain, 50, 100, 40)
             .with_fee_config(80, 1, 10_000, 2);
 
-        let wash_miner = [0xD1; 32];
+        let wash_miner = miner_pk(0xD1);
         pool.credit(wash_miner, 2_000);
         pool.deposit_bond(wash_miner, 200).unwrap();
 
@@ -1376,7 +1491,7 @@ mod tests {
         .expect("wash job 1-pass mine must win");
         let sk = LpnSettleKey::generate(&fx.hint, &seeds);
         let (rec, _) = pool
-            .submit_and_settle_lpn(j_self, &mined.block, &sk, [&msgs[0], &msgs[1], &msgs[2]], mined.y_denoised)
+            .submit_and_settle_lpn(j_self, &sign_fixture(mined.block.template.coinbase, lpn_submission(&TEST_CHAIN, j_self, &mined.block, &mined.y_denoised)), &mined.block, &sk, [&msgs[0], &msgs[1], &msgs[2]], mined.y_denoised)
             .unwrap();
 
         // Wash miner's own tip (300) round-tripped, but base_fee (80) was permanently burned!
@@ -1400,12 +1515,13 @@ mod tests {
         let seeds = SeedSource::FixedForBenchmark(b"bounty-hrw-failover");
         let asert = AsertParams::new(1_000, 4_000, 1, u64::MAX);
         let chain = ChainState::new(u64::MAX / 2, 0, asert);
-        let mut pool = BountyPool::new(chain, 50, 100, 40)
+        let mut miners = [0x11, 0x22, 0x33, 0x44].map(miner_pk);
+        miners.sort();
+        let mut pool = BountyPool::new(TEST_CHAIN, miners.to_vec(), chain, 50, 100, 40)
             .with_primary_window(3)
             .with_fee_config(10, 1, 10_000, 4);
 
         let client = [0xC3; 32];
-        let miners: [Digest; 4] = [[0x11; 32], [0x22; 32], [0x33; 32], [0x44; 32]];
         pool.credit(client, 100_000);
         for &m in &miners {
             pool.credit(m, 500);
@@ -1441,7 +1557,7 @@ mod tests {
 
         // Now test strict primary-window enforcement and automatic failover on a fresh isolated pool.
         let chain2 = ChainState::new(u64::MAX / 2, 0, asert);
-        let mut pool2 = BountyPool::new(chain2, 50, 100, 40)
+        let mut pool2 = BountyPool::new(TEST_CHAIN, miners.to_vec(), chain2, 50, 100, 40)
             .with_primary_window(2)
             .with_fee_config(10, 1, 10_000, 4);
         pool2.credit(client, 10_000);
@@ -1455,6 +1571,12 @@ mod tests {
         let ranked = hrw_rank_miners(&job.epoch_beacon, jid, &miners);
         let primary = ranked[0];
         let backup = ranked[1];
+
+        let late = miner_pk(0xBA);
+        pool2.credit(late, 500);
+        pool2.deposit_bond(late, 150).unwrap();
+        assert_eq!(pool2.primary_miner_for_job(&job), Some(primary));
+        assert!(pool2.select_job_for_miner(&late).is_none());
 
         // At height 0 (inside primary window [0, 2)): primary sees job, backup sees None.
         assert_eq!(pool2.select_job_for_miner(&primary).map(|j| j.job_id), Some(jid));
@@ -1475,7 +1597,7 @@ mod tests {
         let sk_b = LpnSettleKey::generate(&fx.hint, &seeds);
         let err = pool2.submit_and_settle_lpn(
             jid,
-            &b_mined.block,
+            &sign_fixture(b_mined.block.template.coinbase, lpn_submission(&TEST_CHAIN, jid, &b_mined.block, &b_mined.y_denoised)), &b_mined.block,
             &sk_b,
             [&msgs[0], &msgs[1], &msgs[2]],
             b_mined.y_denoised,
@@ -1490,7 +1612,7 @@ mod tests {
         pool2.configure_idle_audit(fx.wtree.record.clone(), fx.dims, DigestMode::TurboShake256, lpn_job.root());
         let idle0 = pool2.template_for_idle_audit(primary).unwrap();
         let m_idle0 = mine_block_lpn_cpu(&idle0, 1_000, &lpn_job, &fx.ptq, &fx.iw.w, &fx.wtree, DigestMode::TurboShake256);
-        pool2.submit_idle_audit_block_lpn(&m_idle0.block, &fx.dims, DigestMode::TurboShake256, &fx.wtree.record).unwrap();
+        pool2.submit_idle_audit_block_lpn(&sign_fixture(m_idle0.block.template.coinbase, lpn_submission(&TEST_CHAIN, 0, &m_idle0.block, &[])), &m_idle0.block, &fx.dims, DigestMode::TurboShake256, &fx.wtree.record).unwrap();
         assert_eq!(pool2.chain.next_height(), 1);
         assert_eq!(pool2.select_job_for_miner(&primary).map(|j| j.job_id), Some(jid));
         assert!(pool2.select_job_for_miner(&backup).is_none(), "primary assignment must remain stable across window");
@@ -1498,7 +1620,7 @@ mod tests {
         // Advance chain 1 more block (height -> 2 == failover_height): failover opens job to backup at 1.0x target, 100% tip!
         let idle1 = pool2.template_for_idle_audit(primary).unwrap();
         let m_idle1 = mine_block_lpn_cpu(&idle1, 2_000, &lpn_job, &fx.ptq, &fx.iw.w, &fx.wtree, DigestMode::TurboShake256);
-        pool2.submit_idle_audit_block_lpn(&m_idle1.block, &fx.dims, DigestMode::TurboShake256, &fx.wtree.record).unwrap();
+        pool2.submit_idle_audit_block_lpn(&sign_fixture(m_idle1.block.template.coinbase, lpn_submission(&TEST_CHAIN, 0, &m_idle1.block, &[])), &m_idle1.block, &fx.dims, DigestMode::TurboShake256, &fx.wtree.record).unwrap();
         assert_eq!(pool2.chain.next_height(), 2);
         assert_eq!(pool2.select_job_for_miner(&backup).map(|j| j.job_id), Some(jid));
 
@@ -1517,7 +1639,7 @@ mod tests {
         let (rec, _) = pool2
             .submit_and_settle_lpn(
                 jid,
-                &b_mined2.block,
+                &sign_fixture(b_mined2.block.template.coinbase, lpn_submission(&TEST_CHAIN, jid, &b_mined2.block, &b_mined2.y_denoised)), &b_mined2.block,
                 &sk_b,
                 [&msgs[0], &msgs[1], &msgs[2]],
                 b_mined2.y_denoised,
@@ -1535,11 +1657,11 @@ mod tests {
         let seeds = SeedSource::FixedForBenchmark(b"bounty-eta-sigma");
         let asert = AsertParams::new(1_000, 4_000, 1, u64::MAX);
         let chain = ChainState::new(u64::MAX / 2, 0, asert);
-        let mut pool = BountyPool::new(chain, 50, 100, 40).with_primary_window(0);
+        let mut pool = BountyPool::new(TEST_CHAIN, Vec::new(), chain, 50, 100, 40).with_primary_window(0);
 
         let client = [0xC4; 32];
-        let miner_a = [0xA4; 32];
-        let miner_b = [0xB4; 32];
+        let miner_a = miner_pk(0xA4);
+        let miner_b = miner_pk(0xB4);
         pool.credit(client, 1_000);
         pool.credit(miner_a, 500);
         pool.credit(miner_b, 500);
@@ -1570,7 +1692,7 @@ mod tests {
         let sk = LpnSettleKey::generate(&fx.hint, &seeds);
         let err_eta = pool.submit_and_settle_lpn(
             jid,
-            &multi.block,
+            &sign_fixture(multi.block.template.coinbase, lpn_submission(&TEST_CHAIN, jid, &multi.block, &multi.y_denoised)), &multi.block,
             &sk,
             [&msgs[0], &msgs[1], &msgs[2]],
             multi.y_denoised,
@@ -1596,7 +1718,7 @@ mod tests {
         stolen_coinbase.template.coinbase = miner_b;
         let err_steal = pool.submit_and_settle_lpn(
             jid,
-            &stolen_coinbase,
+            &sign_fixture(stolen_coinbase.template.coinbase, lpn_submission(&TEST_CHAIN, jid, &stolen_coinbase, &one_pass.y_denoised)), &stolen_coinbase,
             &sk,
             [&msgs[0], &msgs[1], &msgs[2]],
             one_pass.y_denoised.clone(),
@@ -1607,7 +1729,7 @@ mod tests {
         stolen_retagged.template = tmpl_b;
         let err_retag = pool.submit_and_settle_lpn(
             jid,
-            &stolen_retagged,
+            &sign_fixture(stolen_retagged.template.coinbase, lpn_submission(&TEST_CHAIN, jid, &stolen_retagged, &one_pass.y_denoised)), &stolen_retagged,
             &sk,
             [&msgs[0], &msgs[1], &msgs[2]],
             one_pass.y_denoised.clone(),
@@ -1619,7 +1741,7 @@ mod tests {
         let (rec, _) = pool
             .submit_and_settle_lpn(
                 jid,
-                &one_pass.block,
+                &sign_fixture(one_pass.block.template.coinbase, lpn_submission(&TEST_CHAIN, jid, &one_pass.block, &one_pass.y_denoised)), &one_pass.block,
                 &sk,
                 [&msgs[0], &msgs[1], &msgs[2]],
                 one_pass.y_denoised,

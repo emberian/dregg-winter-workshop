@@ -1300,7 +1300,7 @@ impl ThresholdLink {
         Ok(buf)
     }
 
-    fn send_abort(&mut self, why: &ThresholdDecryptError) -> Result<(), ThresholdDecryptError> {
+    pub(crate) fn send_abort(&mut self, why: &ThresholdDecryptError) -> Result<(), ThresholdDecryptError> {
         let mut msg = std::process::id().to_le_bytes().to_vec();
         msg.push(0);
         msg.extend_from_slice(&why.wire_code());
@@ -1508,6 +1508,16 @@ impl ThresholdMesh {
             out.push(received[j].take().unwrap());
         }
         Ok(out)
+    }
+
+    pub(crate) fn agree_settled(&mut self, settled: &Settled<Vec<i64>>, h_bound: u64) -> Result<bool, ThresholdDecryptError> {
+        let st = settled.statement();
+        let mut h = Ts::new(ds::KEYGEN);
+        h.absorb(b"threshold/settled-view/v1").absorb(&st.context).absorb(&st.a_digest).absorb(&st.w_digest)
+            .absorb(&signed_operand_digest(settled.value(), st.m, st.n, h_bound));
+        let digest = h.digest();
+        let agrees = self.all_gather(&digest)?.iter().all(|v| v == &digest);
+        self.broadcast_ok(agrees)
     }
 
     fn all_gather(&mut self, msg: &[u8]) -> Result<[Vec<u8>; 3], ThresholdDecryptError> {
@@ -2028,7 +2038,13 @@ impl NetworkedExt2Custodian {
         // Finish mesh setup on every role before a replaying role closes its sockets.
         // This public status exchange precedes any use of nonce-derived frame keys.
         if !mesh.broadcast_ok(lease.is_ok())? {
-            let why = lease.err().unwrap_or(ThresholdDecryptError::SessionUnavailable);
+            let why = match lease {
+                Ok(unstarted) => {
+                    unstarted.finish()?;
+                    ThresholdDecryptError::SessionUnavailable
+                }
+                Err(why) => why,
+            };
             mesh.client.send_abort(&why)?;
             return Err(why);
         }
@@ -2847,12 +2863,16 @@ impl NetworkedExt2Custodian {
                 .unwrap_or(false);
         let result = (|| {
             if !self.mesh.broadcast_ok(valid)? { return Err(ThresholdDecryptError::SettledStatementMismatch); }
-            let mut h = Ts::new(ds::KEYGEN);
-            h.absorb(b"threshold/settled-view/v1").absorb(&st.context).absorb(&st.a_digest).absorb(&st.w_digest)
-                .absorb(&signed_operand_digest(settled.value(), st.m, st.n, params.h));
-            let digest = h.digest();
-            let agrees = self.mesh.all_gather(&digest)?.iter().all(|v| v == &digest);
-            if !self.mesh.broadcast_ok(agrees)? { return Err(ThresholdDecryptError::SettledStatementMismatch); }
+            if !self.mesh.agree_settled(settled, params.h)? { return Err(ThresholdDecryptError::SettledStatementMismatch); }
+            let lease = self.lease.as_ref().ok_or(ThresholdDecryptError::SessionUnavailable)?;
+            // The directory identifies the actual local pair seeds across jobs, weights and restarts.
+            let ledger = crate::xof::RowLedger::at(&lease.dir, "q5-rows", &[0; 32]);
+            let charged = ledger.charge(st.m as u64, crate::bonsai_ternary_pouw::SAMPLE_CAP5).is_ok();
+            std::fs::File::open(&lease.dir).and_then(|f| f.sync_all())
+                .map_err(|e| ThresholdDecryptError::Transport(e.to_string()))?;
+            if !self.mesh.broadcast_ok(charged)? {
+                return Err(ThresholdDecryptError::InvalidParams("Q5 row cap exceeded"));
+            }
             self.round_hints(params, key, settled.value(), a_pub, st.m)
         })();
         self.end_session(result)

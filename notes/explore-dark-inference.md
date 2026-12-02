@@ -73,7 +73,7 @@ centered lift returns the integer product.
   `q(m) = C(K - m, t) / C(K, t)` above the uniform `1/p`. The advantage per check is `q(m)`, counted over
   (row, dual vector) pairs.
 * A random `[K, K - n1]` code over `F_p` also has lighter dual words: about `C(K, w) (p - 1)^(w - 1) / p^n1` of
-  weight `w`. The first version sized `t` for weight `n1 + 1` only. An independent review (Grok) pointed out the
+  weight `w`. The first version sized `t` for weight `n1 + 1` only. Review pointed out the
   lighter words, which left `2^-109` to `2^-115` per check at the floors below.
 * `t` is now sized at the floor `m*`, below which dual words exist with probability at most `2^-40` over `L` (`m* = 913,
   905, 864` at `K = 5120, 6144, 17408`), treating the light words as free to find. That gives `t = 437, 539, 1681`

@@ -20,20 +20,20 @@ is the sum of two ternary components, one co-held with each peer (both expanded 
    fixed at most one value of `ξ_j` gives `e · ξ = c` (`fingerprint_key_unique`,
    `fingerprint_forgery_le_one`). With `τ` independent key columns each column accepts for at most one
    value (`fingerprint_tau_forgery`), and of the `|F|^τ` tuples of `j`-th coordinates at most one
-   accepts all columns (`fingerprint_tau_forgery_count`). `fingerprint_tau8_forgery_f229` instantiates
-   `τ = 8` over `GF(229)`, the smallest prime factor of `Q5`: at most one of `229^8 > 2^62` tuples.
+   accepts all columns (`fingerprint_tau_forgery_count`). `fingerprint_tau17_forgery_f229` instantiates
+   `τ = 17` over `GF(229)`, the smallest prime factor of `Q5`: at most one of `229^17 > 2^128` tuples.
    The check itself runs over `Z_Q5`; that statement is item 3.
    A key that the publisher knows gives no bound: for `ξ = [k₀, k₁]` with `k₀ ≠ 0` the nonzero
    deviation `[k₁, -k₀]` has fingerprint `0` and passes the check (`rejects_fingerprint_known_key`,
    over `GF(229)` `rejects_fingerprint_known_key_f229`).
 3. **Forgery over `Z_Q5`.** An error that is nonzero modulo `Q5` is nonzero modulo one of the
-   five primes (`crt5_nonzero`); `q5_factorisation`, `tau8_exceeds_2_pow_62`. Acceptance modulo `Q5`
+   five primes (`crt5_nonzero`); `q5_factorisation`, `tau17_exceeds_2_pow_128`. Acceptance modulo `Q5`
    implies acceptance modulo that prime `p`, which fixes `ξ_j mod p`, so if `e_j ≢ 0 (mod Q5)` at
    most `Q5 / p ≤ Q5 / 229` of the keys `ξ_j ∈ [0, Q5)` accept (`fingerprint_forgery_mod_prime`,
    `fingerprint_forgery_zq5`, which consumes `crt5_nonzero`). Of the `Q5^τ` tuples of `j`-th
    coordinates of `τ` independent columns at most `(Q5 / 229)^τ` accept
-   (`fingerprint_tau_forgery_zq5`, from the product count `finCount_tuple_le`); at `τ = 8` this is a
-   fraction `229^-8 < 2^-62` (`fingerprint_tau8_forgery_zq5`, `zq5_tau8_fraction`). The deviation
+   (`fingerprint_tau_forgery_zq5`, from the product count `finCount_tuple_le`); at `τ = 17` this is a
+   fraction `229^-17 < 2^-128` (`fingerprint_tau17_forgery_zq5`, `zq5_tau17_fraction`). The deviation
    `e = [Q5]`, nonzero but `≡ 0 (mod Q5)`, is accepted by every key
    (`rejects_fingerprint_zq5_multiple`).
 4. **Flooding.** The client rounds with `roundQ Δ q x = (x + q) / Δ`, `Δ = 4 q`, where `/` on `Int`
@@ -301,19 +301,19 @@ def f229 : FinFieldSpec (Fin 229) :=
 
 theorem f229_card : f229.card = 229 := rfl
 
-theorem tau8_exceeds_2_pow_62 : 2 ^ 62 < 229 ^ 8 := by decide
+theorem tau17_exceeds_2_pow_128 : 2 ^ 128 < 229 ^ 17 := by decide
 
-/-- **Eight key columns over `GF(229)`**: at most one of the `229^8 > 2^62` tuples of `j`-th key
-    coordinates makes all eight columns accept a deviation with `e_j ≠ 0`. This is the prime-field
+/-- **Seventeen key columns over `GF(229)`**: at most one of the `229^17 > 2^128` tuples of `j`-th key
+    coordinates makes all seventeen columns accept a deviation with `e_j ≠ 0`. This is the prime-field
     model; the statement over `Z_Q5`, where the check runs, is `fingerprint_tau_forgery_zq5`
-    (`fingerprint_tau8_forgery_zq5` at `τ = 8`), which consumes `crt5_nonzero`. -/
-theorem fingerprint_tau8_forgery_f229 (e : List (Fin 229)) (ξ : Fin 8 → List (Fin 229))
-    (c : Fin 8 → Fin 229) (j : Nat) (he : e.getD j f229.zero ≠ f229.zero)
+    (`fingerprint_tau17_forgery_zq5` at `τ = 17`), which consumes `crt5_nonzero`. -/
+theorem fingerprint_tau17_forgery_f229 (e : List (Fin 229)) (ξ : Fin 17 → List (Fin 229))
+    (c : Fin 17 → Fin 229) (j : Nat) (he : e.getD j f229.zero ≠ f229.zero)
     (hj : ∀ k, j < (ξ k).length) :
-    finCount (f229.card ^ 8) (fun idx =>
-      allFinBool 8 (fun k => dot f229 e ((ξ k).set j (decodeVecE f229 8 idx k)) == c k)) ≤ 1 ∧
-    2 ^ 62 < f229.card ^ 8 :=
-  ⟨fingerprint_tau_forgery_count f229 8 e ξ c j he hj, tau8_exceeds_2_pow_62⟩
+    finCount (f229.card ^ 17) (fun idx =>
+      allFinBool 17 (fun k => dot f229 e ((ξ k).set j (decodeVecE f229 17 idx k)) == c k)) ≤ 1 ∧
+    2 ^ 128 < f229.card ^ 17 :=
+  ⟨fingerprint_tau_forgery_count f229 17 e ξ c j he hj, tau17_exceeds_2_pow_128⟩
 
 /-- **Tooth over `GF(229)`**: the check discriminates. For the deviation `e = [1]` and target `5`, the key
     `5` accepts and the key `6` does not. -/
@@ -402,9 +402,9 @@ private theorem coheldDotU128_exact (xs ys : List (Fin 771400770593)) (acc : Nat
         Int.natCast_add, Int.natCast_mul, Int.add_assoc]
 
 /-- The kernel reduces once at the end. The Rust inner-dimension check
-`inner < 1 << 40` suffices for every one of the eight fingerprint columns. -/
+`inner < 1 << 40` suffices for every one of the seventeen fingerprint columns. -/
 theorem verify_partial_fingerprint_arithmetic {n : Nat} (hn : n < 2 ^ 40)
-    (row : Fin n → Fin 771400770593) (xi : Fin n → Fin 8 → Fin 771400770593) (j : Fin 8) :
+    (row : Fin n → Fin 771400770593) (xi : Fin n → Fin 17 → Fin 771400770593) (j : Fin 17) :
     let xs := List.ofFn row
     let ys := List.ofFn (fun i => xi i j)
     ((coheldDotU128 xs ys 0 % 771400770593 : Nat) : Int) =
@@ -652,32 +652,32 @@ theorem fingerprint_tau_forgery_zq5 (τ : Nat) (e : List Int) (ξ : Fin τ → L
     (fun k x => decide (dotInt e ((ξ k).set j (x : Int)) % 771400770593 = c k % 771400770593))
     (fun k => fingerprint_forgery_zq5 e (ξ k) j (c k) he (hj k))
 
-/-- At `τ = 8` the accepted fraction `(Q5 / 229)^8 / Q5^8` is exactly `229^-8`, below `2^-62`. -/
-theorem zq5_tau8_fraction :
-    (771400770593 / 229) ^ 8 * 229 ^ 8 = 771400770593 ^ 8 ∧
-    2 ^ 62 * (771400770593 / 229) ^ 8 < 771400770593 ^ 8 := by
+/-- At `τ = 17` the accepted fraction `(Q5 / 229)^17 / Q5^17` is exactly `229^-17`, below `2^-128`. -/
+theorem zq5_tau17_fraction :
+    (771400770593 / 229) ^ 17 * 229 ^ 17 = 771400770593 ^ 17 ∧
+    2 ^ 128 * (771400770593 / 229) ^ 17 < 771400770593 ^ 17 := by
   decide
 
-/-- **Eight key columns over `Z_Q5`**: at most `(Q5 / 229)^8` of the `Q5^8` tuples, a fraction
-    `229^-8 < 2^-62`, make all eight columns accept. -/
-theorem fingerprint_tau8_forgery_zq5 (e : List Int) (ξ : Fin 8 → List Int) (c : Fin 8 → Int)
+/-- **Seventeen key columns over `Z_Q5`**: at most `(Q5 / 229)^17` of the `Q5^17` tuples, a fraction
+    `229^-17 < 2^-128`, make all seventeen columns accept. -/
+theorem fingerprint_tau17_forgery_zq5 (e : List Int) (ξ : Fin 17 → List Int) (c : Fin 17 → Int)
     (j : Nat) (he : e.getD j 0 % 771400770593 ≠ 0) (hj : ∀ k, j < (ξ k).length) :
-    finCount (771400770593 ^ 8) (fun idx => allFinBool 8 (fun k =>
-      decide (dotInt e ((ξ k).set j (zdigit 771400770593 8 idx.val k.val : Int)) % 771400770593
+    finCount (771400770593 ^ 17) (fun idx => allFinBool 17 (fun k =>
+      decide (dotInt e ((ξ k).set j (zdigit 771400770593 17 idx.val k.val : Int)) % 771400770593
         = c k % 771400770593)))
-      ≤ (771400770593 / 229) ^ 8 ∧
-    (771400770593 / 229) ^ 8 * 229 ^ 8 = 771400770593 ^ 8 ∧
-    2 ^ 62 * (771400770593 / 229) ^ 8 < 771400770593 ^ 8 :=
-  ⟨fingerprint_tau_forgery_zq5 8 e ξ c j he hj, zq5_tau8_fraction⟩
+      ≤ (771400770593 / 229) ^ 17 ∧
+    (771400770593 / 229) ^ 17 * 229 ^ 17 = 771400770593 ^ 17 ∧
+    2 ^ 128 * (771400770593 / 229) ^ 17 < 771400770593 ^ 17 :=
+  ⟨fingerprint_tau_forgery_zq5 17 e ξ c j he hj, zq5_tau17_fraction⟩
 
-/-- The hypotheses of `fingerprint_forgery_zq5` and `fingerprint_tau8_forgery_zq5` hold for
+/-- The hypotheses of `fingerprint_forgery_zq5` and `fingerprint_tau17_forgery_zq5` hold for
     `e = [1]`, `ξ = [0]`, `j = 0`. -/
 example : finCount 771400770593 (fun x =>
       decide (dotInt [1] ([0].set 0 (x.val : Int)) % 771400770593 = 5 % 771400770593))
       ≤ 771400770593 / 229 :=
   fingerprint_forgery_zq5 [1] [0] 0 5 (by decide) (by decide)
 
-example := fingerprint_tau8_forgery_zq5 [1] (fun _ => [0]) (fun _ => 5) 0 (by decide)
+example := fingerprint_tau17_forgery_zq5 [1] (fun _ => [0]) (fun _ => 5) 0 (by decide)
   (fun _ => by decide)
 
 /-- **Tooth: the deviation must be nonzero modulo `Q5`.** `e = [Q5]` is nonzero as an integer and
@@ -1409,7 +1409,7 @@ example : finCount (2 * 2 + 1) (fun i =>
 #falsifier_as fingerprint_tau_forgery
 #falsifier_as fingerprint_tau_forgery_count
 #falsifier_as rejects_fingerprint_known_key
-#falsifier_as fingerprint_tau8_forgery_f229
+#falsifier_as fingerprint_tau17_forgery_f229
 #falsifier_as rejects_fingerprint_discriminates
 #falsifier_as rejects_fingerprint_known_key_f229
 #falsifier_as crt5_nonzero
@@ -1422,8 +1422,8 @@ example : finCount (2 * 2 + 1) (fun i =>
 #falsifier_as finCount_div_mod_mul
 #falsifier_as finCount_tuple_le
 #falsifier_as fingerprint_tau_forgery_zq5
-#falsifier_as zq5_tau8_fraction
-#falsifier_as fingerprint_tau8_forgery_zq5
+#falsifier_as zq5_tau17_fraction
+#falsifier_as fingerprint_tau17_forgery_zq5
 #falsifier_as rejects_fingerprint_zq5_multiple
 #falsifier_as roundQ_eq_fdiv
 #falsifier_as flood_round_correct

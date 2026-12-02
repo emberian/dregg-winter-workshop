@@ -2,8 +2,7 @@
 
 Verdict: **kill, at this scope**: Bonsai-shaped blocks (Qwen3.5/Bonsai GDN + SwiGLU) on the fully dark 3PC
 layer in modes a and s, the custodiand path and the llama.cpp hook. The construction's premise is already in the
-tree, and every placement of the deferred scalar we found multiplies a wider vector than today's. Reviewed by Grok
-(design review, 2026-11-30): it agreed with the kill and corrected two counts below.
+tree, and every placement of the deferred scalar we found multiplies a wider vector than today's. The counts below incorporate the November 30 design review.
 
 ## The idea
 

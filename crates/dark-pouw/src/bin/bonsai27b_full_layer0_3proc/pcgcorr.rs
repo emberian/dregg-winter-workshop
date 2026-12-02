@@ -234,7 +234,7 @@ impl Party {
         let mut out: Vec<PairProd> = Vec::with_capacity(prods.len());
         let mut reshare_to: Vec<u64> = Vec::new();
         let mut zs = Vec::with_capacity(prods.len());
-        // Exploit test (review finding, Grok P0): evaluator `a` shifts its share of the MAC'd product by `delta` before
+        // Regression test: evaluator `a` shifts its share of the MAC'd product by `delta` before
         // the re-share (so the computed MAC follows it) and its unauthenticated sacrifice share by `t delta`, with `t`
         // read from the coin seed it shares with `b`. The sacrifice residual is unchanged.
         let oracle = me == a && prods.len() >= 2 && prods[1].checks == Some(0) && self.fire("pcg_oracle");
@@ -263,7 +263,7 @@ impl Party {
         if !reshare_to.is_empty() && self.fire("pcg_reshare") {
             reshare_to[0] = fp61_add(reshare_to[0], TAMPER_DELTA);
         }
-        // Exploit test (review finding, Grok P0 on c25e107): `a` withholds its re-share, reads `b`'s coin contribution
+        // Regression test: `a` withholds its re-share, reads `b`'s coin contribution
         // first, and only then adapts its two errors to the coin and sends the re-share. Under the release ordering
         // (`checks.pcg_order`) `b` reveals nothing before `a`'s re-share has reached `d`, so waiting would stall
         // forever; the best `a` can do is commit its errors against a guessed coin, which the sacrifice rejects.

@@ -2925,7 +2925,8 @@ pub mod bench {
         // sample cap (e.g. throughput benchmark at K = 5120 -> 47M samples), generate synthetic canonical
         // residues for the matmul timing instead of bypassing the secret-key cap.
         let w = gen(k * n_out);
-        let xo = if (k * rl) as u64 <= crate::c127_ctct_lora::C127_SAMPLE_CAP - fhe.keys.sk.samples_used() {
+        let encrypted = (k * rl) as u64 <= crate::c127_ctct_lora::C127_SAMPLE_CAP - fhe.keys.sk.samples_used();
+        let xo = if encrypted {
             let x = gen(rl * k);
             fhe.encrypt_channels(&x, rl, k, &seeds)
         } else {
@@ -2970,6 +2971,7 @@ pub mod bench {
             })
         });
         let label_c = format!("pt matmul, coefficient GEMM, K = {k}, n_out = {n_out}, {rl} tokens per call");
+        let label_c = if encrypted { label_c } else { format!("{label_c} (synthetic modular GEMM, LCG residues)") };
         let label_s = format!("pt matmul, slot tensor + trace, K = {k_in}, n_out = {n_out}, {n} tokens per call ({} blocks)", blocks.len());
         let Some(g) = g.as_deref_mut() else {
             rows.push(Row { phase: label_c, cpu_ms: c_coef, gpu_ms: None, bytes: None, kernels: Vec::new() });
@@ -4024,7 +4026,7 @@ pub mod rns30_gpu {
 
         let chk_json: Vec<String> = checks.iter().map(|(nm, len, m)| format!("{{\"name\":\"{nm}\",\"len\":{len},\"mismatches\":{m}}}")).collect();
         Ok(format!(
-            "{{\"device\":\"{}\",\"n\":{n},\"l_data\":6,\"l_special\":2,\"gate_ok\":{all_ok},\"gate_checks\":[{}],\"gemm_pt32_5120x5120_9216tok_1limb_noswz_ms\":{pt32_noswz_ms:.3},\"gemm_pt32_5120x5120_9216tok_1limb_swz8_ms\":{pt32_swz8_ms:.3},\"ntt32_r2_rows_ms\":{best_ntt32_r:.3},\"slot32_r2_ms\":{best_slot32:.3},\"batch6_overlapped_ms\":{ov_ms:.3},\"batch6_overlapped_barriers\":{ov_bars},\"batch6_serialized_ms\":{ser_ms:.3},\"batch6_serialized_barriers\":{ser_bars},\"pipeline_stats\":{{{stats_str}}}}}",
+            "{{\"device\":\"{}\",\"n\":{n},\"l_data\":6,\"l_special\":2,\"gate_ok\":{all_ok},\"gate_checks\":[{}],\"gemm_pt32_input\":\"synthetic modular GEMM, LCG residues\",\"gemm_pt32_5120x5120_9216tok_1limb_noswz_ms\":{pt32_noswz_ms:.3},\"gemm_pt32_5120x5120_9216tok_1limb_swz8_ms\":{pt32_swz8_ms:.3},\"ntt32_r2_rows_ms\":{best_ntt32_r:.3},\"slot32_r2_ms\":{best_slot32:.3},\"batch6_overlapped_ms\":{ov_ms:.3},\"batch6_overlapped_barriers\":{ov_bars},\"batch6_serialized_ms\":{ser_ms:.3},\"batch6_serialized_barriers\":{ser_bars},\"pipeline_stats\":{{{stats_str}}}}}",
             g.device_name(),
             chk_json.join(",")
         ))

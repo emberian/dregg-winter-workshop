@@ -40,7 +40,7 @@ struct Loaded {
 
 pub struct Custodian {
     pub me: usize,
-    pub policy: Policy,
+    policy: Policy,
     k: usize,
     /// `seeds[c]` is the pair seed with custodian `c` (`seeds[me]` is unused).
     seeds: [Digest; 3],
@@ -86,6 +86,8 @@ macro_rules! checked_round {
 
 impl Custodian {
     pub fn new(me: usize, k: usize, seeds: [Digest; 3], key_id: Digest, policy: Policy) -> Self {
+        #[cfg(not(feature = "fault-injection"))]
+        assert!(policy.is_strict(), "diagnostic policies require fault-injection");
         let s = coheld::key_share(&coheld::key_component(&seeds[next(me)], me, &key_id, k), &coheld::key_component(&seeds[prev(me)], me, &key_id, k));
         let peer = |owner: usize| {
             Some(Peer { held: HeldKey::derive(&seeds[owner], owner, me, &key_id, k), fp_key: None, fp: None, x_comp: None, body: None, partial: None })
@@ -115,6 +117,7 @@ impl Custodian {
 
     /// Deviation hook of the malicious-custodian suite: one key coordinate off by one, used from here on in the
     /// body shares and the hint alike. Call before [`Custodian::load_weight`].
+    #[cfg(feature = "fault-injection")]
     pub fn deviate_key(&mut self) {
         self.s[0] += if self.s[0] < 2 { 1 } else { -1 };
     }
@@ -168,7 +171,7 @@ impl Custodian {
             if [&input.own, &input.held].iter().any(|v| t.checked_mul(self.k) != Some(v.len()) || v.iter().any(|&x| x >= Q5)) {
                 return Err(Reject::Shape);
             }
-            self.budget.charge(t)?;
+            self.budget.reserve_batch(batch, t)?;
             let ctx = BatchCtx { key_id: self.key_id, seed_a: seed_a_of(&self.key_id), batch, t };
             self.batch = Some(ctx);
             self.x_own = input.own;
@@ -202,6 +205,7 @@ impl Custodian {
 
     /// Deviation hook of the malicious-custodian suite: from here on this custodian treats `msg` as the body
     /// share it published, so that its own ciphertext matches what its peers assemble.
+    #[cfg(feature = "fault-injection")]
     pub fn deviate_own_body(&mut self, msg: BodyShare) {
         self.own_body = Some(msg);
     }
@@ -263,7 +267,10 @@ impl Custodian {
             let product = if self.policy.settle {
                 Product::settled(settle_q5_lift(&ct.centered(), &self.loaded()?.w, y5, z, ct.t_tok, context).ok_or(Reject::Settlement)?)
             } else {
-                Product::unsettled(y5.to_vec())
+                #[cfg(feature = "fault-injection")]
+                { Product::unsettled(y5.to_vec()) }
+                #[cfg(not(feature = "fault-injection"))]
+                return Err(Reject::Settlement);
             };
             self.product = Some(product);
             Ok(())
@@ -347,6 +354,16 @@ impl Custodian {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restarted_custodian_rejects_previously_reserved_batches() {
+        let id = dark_pouw::xof::from_os_rng();
+        let open = || Custodian::new(0, 1, [[0; 32], [1; 32], [2; 32]], id, Policy::STRICT);
+        let input = || ClientInput { own: vec![0], held: vec![0] };
+        open().begin_batch(9, 1, input()).unwrap();
+        assert!(matches!(open().begin_batch(9, 1, input()), Err(Reject::Stale)));
+        open().begin_batch(10, 1, input()).unwrap();
+    }
 
     #[test]
     fn co_holders_derive_exactly_the_components_of_the_owners_key_share() {

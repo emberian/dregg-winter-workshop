@@ -740,21 +740,23 @@ impl Party {
         Au { v: zv, m: zm }
     }
 
-    /// Zero test of an authenticated value under any sharing: the call's dealer hands its MAC share to `a`, and the
-    /// pair appends its MAC shares to the stream as an opening of `0`. No value bytes.
+    /// Open a zero MAC residual with a fresh dealer/helper pad hidden from evaluator a.
     pub fn zero_test(&mut self, w: &Au) {
-        let (_c, d, a, _b) = self.begin(None);
-        let me = self.id;
-        if me == d {
-            self.net.exchange(vec![(a, enc_u64(&w.m))], &[], Traffic::Online);
+        let (call, d, a, b) = self.begin(None);
+        if self.id == d {
+            let pad = self.ps(b, "zero/base-mac", call).fps(w.m.len());
+            self.net.exchange(vec![(a, enc_u64(&vadd(&w.m, &pad)))], &[], Traffic::Online);
             return;
         }
         let mut m = w.m.clone();
-        if me == a {
+        if self.id == a {
             let md = wire_value(dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Online).pop().unwrap()));
+            if md.len() != m.len() { wire_value(Err::<(), _>(WireError::InvalidLength)); }
             #[cfg(test)]
             self.zero_test_seen.push(md.clone());
             m = vadd(&m, &md);
+        } else {
+            m = vsub(&m, &self.ps(d, "zero/base-mac", call).fps(m.len()));
         }
         self.record_test(d, &m);
     }
@@ -1611,13 +1613,8 @@ mod tests {
         }
     }
 
-    /// The spline's MAC-only zero test hands the zero-test dealer's raw MAC shares to its successor. In the default
-    /// (single-run) spline the zero test's rotating dealer is the spline dealer `d` (three `begin`s after `d = call % 3`),
-    /// whose share of the unit test `C_0 - 1` is only the public-constant term `-kappa_d = -Delta_{d + 1}`: custodian
-    /// `a = d + 1` reads `Delta_a`, the one key part it must not know, so it holds `Delta` and can forge every MAC.
-    /// Holds on the current construction; fails once the dealer's share reaches `a` padded.
     #[test]
-    fn spline_zero_test_hands_evaluator_its_missing_mac_key_part() {
+    fn spline_zero_test_hides_the_missing_mac_key_part() {
         let tag = "zt-key";
         let dir = std::env::temp_dir().join(format!("vg-zt-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1657,8 +1654,7 @@ mod tests {
                 readers.push(r);
             }
         }
-        eprintln!("zero-test key leak: custodians that read their own missing Delta part: {readers:?}");
-        assert!(!readers.is_empty(), "no custodian read its missing MAC key part off a zero-test message");
+        assert!(readers.is_empty(), "exposed MAC key parts for {readers:?}");
     }
 
     /// Opening equivocation: a dealer that sends `b` an opening one off and pays for it in `a`'s MAC share passes the

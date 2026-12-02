@@ -7,6 +7,7 @@ license = "Apache-2.0 OR MIT"
 description = "Dark Proofs of Useful Work: Prime-Ozaki-II Matrix-FHE x Low-Rank Tile-Transcript PoUW"
 
 [dependencies]
+ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }
 hfhss-benches = { path = "../../benches" }
 dark-nonlin = { path = "../dark-nonlin" }
 dark-pcg-custody = { path = "../dark-pcg-custody" }

@@ -191,7 +191,9 @@ fn custodian_run<R: MoeRing>(args: &[String], id: usize, dir: &Path, threads: us
     }
     let mut p = Party::new(net, pair, urandom32());
     let mut seeds = RepSeeds { id, pair: rpair, call: 0 };
-    p.tamper = arg(args, "--tamper");
+    #[cfg(feature = "fault-injection")]
+    { p.tamper = arg(args, "--tamper"); }
+    #[cfg(feature = "fault-injection")]
     for wk in arg(args, "--weaken").iter().flat_map(|w| w.split(',')) {
         match wk {
             "freivalds" => p.checks.freivalds = false,
@@ -365,6 +367,10 @@ struct Outcome {
 
 /// Spawn three custodians, send each an additive share of `x`, collect the opened output, its MACs and the stats.
 fn run_procs<R: MoeRing>(cargs: &[String], x: &[i64], out_len: usize, threads: usize, tamper: Option<(&str, usize)>, weaken: Option<&str>) -> Result<Outcome, String> {
+    #[cfg(not(feature = "fault-injection"))]
+    if tamper.is_some() || weaken.is_some() {
+        return Err("diagnostic flags require fault-injection".into());
+    }
     let mut s0 = Stream::new(&urandom32(), "client/share0", 0);
     let mut s1 = Stream::new(&urandom32(), "client/share1", 0);
     let mut shares: [Vec<R::E>; 3] = std::array::from_fn(|_| Vec::with_capacity(x.len()));
@@ -383,11 +389,13 @@ fn run_procs<R: MoeRing>(cargs: &[String], x: &[i64], out_len: usize, threads: u
     for i in 0..3 {
         let mut c = Command::new(&exe);
         c.args(["--custodian", &i.to_string(), "--dir"]).arg(&dir).args(cargs).args(["--threads", &threads.to_string()]);
+        #[cfg(feature = "fault-injection")]
         if let Some((class, who)) = tamper {
             if who == i {
                 c.args(["--tamper", class]);
             }
         }
+        #[cfg(feature = "fault-injection")]
         if let Some(wk) = weaken {
             c.args(["--weaken", wk]);
         }
@@ -519,12 +527,17 @@ fn bench_main(args: &[String]) -> Result<(), String> {
     let threads: usize = arg(args, "--threads").map(|s| s.parse().unwrap()).unwrap_or(2);
     let t: usize = arg(args, "--t").unwrap_or("1".into()).parse().map_err(|_| "bad --t")?;
     let names = arg(args, "--strategy").unwrap_or("leaky,dense,dlsn,union".into());
+    #[cfg(feature = "fault-injection")]
     let tamper = arg(args, "--tamper");
+    #[cfg(feature = "fault-injection")]
     let tamper = tamper.as_deref().map(|s| {
         let (c, who) = s.split_once('@').unwrap_or((s, "0"));
         (c, who.parse::<usize>().unwrap_or(0))
     });
+    #[cfg(feature = "fault-injection")]
     let weaken = arg(args, "--weaken");
+    #[cfg(not(feature = "fault-injection"))]
+    let (tamper, weaken): (Option<(&str, usize)>, Option<String>) = (None, None);
     let t_load = Instant::now();
     let w = load_weights(args)?;
     eprintln!("weights loaded in {:.1} s", t_load.elapsed().as_secs_f64());
@@ -615,6 +628,10 @@ fn json_num(s: &str, key: &str) -> f64 {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if net::fault_flags_disabled(&args) {
+        eprintln!("diagnostic flags require the fault-injection feature");
+        std::process::exit(2);
+    }
     let res = if args.iter().any(|a| a == "--custodian") { custodian_main(&args) } else { bench_main(&args) };
     if let Err(e) = res {
         eprintln!("error: {e}");

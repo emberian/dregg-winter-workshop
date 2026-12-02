@@ -1159,17 +1159,22 @@ impl LpnVulkanMiner {
         &mut self, ops: &LpnPlaneOperands, d: &Dims, tm: TranscriptMode, dm: DigestMode, target: u64,
         do_hash: bool, n_out: usize,
     ) -> Result<LpnGpuOut, String> {
-        d.check();
+        if d.m == 0 || d.m % SUB_R != 0 || d.k == 0 || d.n == 0 || d.k % TILE != 0 || d.n % TILE != 0 {
+            return Err("invalid LPN plane dimensions".into());
+        }
         if d.r != TILE {
             return Err(format!("LPN kernel tile is {TILE}, dims ask for r = {}", d.r));
         }
         if self.weight != Some((d.k, d.n)) {
             return Err(format!("loaded weight {:?} does not match K x N = {} x {}", self.weight, d.k, d.n));
         }
-        if n_out > d.m || ops.a1.len() != d.m * d.k || ops.pl.len() != d.m * d.k || ops.fr.len() != d.r * d.n {
+        if n_out > d.m || d.m.checked_mul(d.k) != Some(ops.a1.len()) || ops.pl.len() != ops.a1.len() || d.r.checked_mul(d.n) != Some(ops.fr.len()) {
             return Err("LPN plane operand shapes do not match dims".into());
         }
         let (mt, nt) = (d.row_tiles(), d.n / TILE);
+        if mt > u16::MAX as usize || nt > u16::MAX as usize || d.k / TILE > u16::MAX as usize {
+            return Err("LPN dispatch exceeds tile coordinate limits".into());
+        }
         let (tm_used, pipe) = self.select_pipe(d.m)?;
         let flags = (if do_hash { F_HASH } else { 0 })
             | (if tm == TranscriptMode::RunningSum { F_RUNSUM } else { 0 })
@@ -1256,7 +1261,7 @@ impl LpnVulkanMiner {
 
     /// Plain `A * W mod M31` on GPU (`F_WONLY | F_Q` — Half 1 ONLY, 5 `v_dot4`s per 4 depths, zero hashing).
     pub fn mul_weight_only(&mut self, a_mat: &[u32], m_pad: usize, k: usize, n: usize, n_out: usize) -> Result<(Vec<u32>, f64), String> {
-        if m_pad == 0 || m_pad % SUB_R != 0 || a_mat.len() != m_pad * k || n_out > m_pad {
+        if m_pad == 0 || m_pad % SUB_R != 0 || m_pad.checked_mul(k) != Some(a_mat.len()) || n_out > m_pad {
             return Err("LpnVulkanMiner::mul_weight_only: invalid shapes".into());
         }
         if self.weight != Some((k, n)) {
@@ -1264,6 +1269,9 @@ impl LpnVulkanMiner {
         }
         let mt = m_pad.div_ceil(TILE);
         let nt = n / TILE;
+        if mt > u16::MAX as usize || nt > u16::MAX as usize || k / TILE > u16::MAX as usize {
+            return Err("LPN dispatch exceeds tile coordinate limits".into());
+        }
         let (_, pipe) = self.select_pipe(m_pad)?;
         self.upload(0, &u32_as_le_bytes(a_mat))?;
         for slot in [1, 4, 5] {
