@@ -1,127 +1,119 @@
-<img src="assets/qsag-mascot.png" alt="qsag mascot" width="120" align="right" />
+<img src="assets/qsag-mascot.png" alt="qsag mascot" width="110" align="right" />
 
-# qsag
+# `qsag` — Post-Quantum Threshold Custody, `< 4.1 ms` Beam Aggregation & 19-Chain PQ Migration
 
-**Post-quantum threshold signing, signature aggregation and key migration.** Custodians share a signing key, change the quorum that can use it, and compress committee signatures into one publicly verifiable proof.
+[![GitHub Pages](https://img.shields.io/badge/Overview_Page-emberian.github.io%2Fqsag-60a5fa?style=flat-square)](https://emberian.github.io/qsag/)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-fb7185?style=flat-square)](LICENSE-APACHE)
 
-**Cut-the-Hash** evaluates four secret hash-oracle families inside MPC and builds the public Merkle layers in the clear. **Hem** proves signature verification with sumcheck and Johnson-radius WHIR over the quintic Goldilocks field. A regional verifier can check each committee against a prepared policy registry. A contiguous batch of completed Jorts committees is checked by one high-arity commit-and-open proof (`QSAGIVC2`) over stacked or interleaved witness tables.
+> **Interactive overview & Solana 6-tx staging explorer:** [emberian.github.io/qsag](https://emberian.github.io/qsag/) · **Formal assurance:** [`ASSURANCE.md`](ASSURANCE.md) · **Benchmarks:** [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) · **Solana PQ custody:** [`docs/SOLANA_PQ_CUSTODY.md`](docs/SOLANA_PQ_CUSTODY.md)
 
-[Results and demos](#performance-and-scaling) · [How it works](#how-it-works) · [Try it](#quickstart) · [Cut-the-Hash](paper/cut-the-hash.typ) · [Quintic Hem](paper/quintic-hem.typ) · [Assurance boundaries](ASSURANCE.md)
+`qsag` is a zero-runtime-dependency Rust + Lean 4 post-quantum custody, threshold signing, signature aggregation, and classical-to-post-quantum key migration suite (`MIT OR Apache-2.0`). It combines **Cut-the-Hash** MPC threshold signing, pure-quintic **Hem** / **zk-Hem v2** / **QSAGIVC2** aggregation over $\mathbb{F}_{p^5}$, hardware-anchored quorum handoffs, portable public Vulkan GPU provers (Apple M2 Max MoltenVK & AMD RADV), and 19-chain PQ migration (Solana, Bitcoin/Taproot, Ethereum, Zcash NU7).
 
-QSAG is a research prototype without an external audit. Applications supply their own consensus and settlement rules. The papers and crate security specifications state the assumptions behind the cryptographic claims.
+---
 
-The target is post-quantum signature aggregation proved end to end:
-- the Hem row AIR and the committee-aggregation leaf relation written in Lean, with soundness theorems;
-- both emitted as pinned descriptors that the Rust prover loads;
-- a refinement from the Rust verifier to the Lean acceptance predicate.
+## Why `qsag` exists
 
-Today both constraint systems are written in Rust (`crates/qsag-agg/src/hem_quintic/rows.rs`, `crates/qsag-agg/src/zk_hem/recursive_ivc/leaf.rs`), and Lean has a model of the Rust AIR. [`crates/qsag-agg/SECURITY.md`](crates/qsag-agg/SECURITY.md) says which claims rest on a paper argument and Rust regressions.
+1. **Quantum-safe signatures are huge, and naïve threshold hash-based signing is slow.** **Cut-the-Hash** evaluates only the four secret hash-oracle families inside MPC (depth 16 hashes for FIPS 205 SLH-DSA, 4 for Jorts/Baggy/Corduroy), opens the boundary digests, and constructs the public Merkle layers in the clear—delivering **0.87 ms** 3-of-4 BFT Shamir Jorts threshold signing (`4,172 B`) and **1.0 ms** 2-of-3 prepared signing in memory.
+2. **Consensus committees (Ethereum Beam, rollups, validator sets) need millisecond post-quantum aggregate verification.** **HemQuintic128** (`QSAGHQM2` / `QSAGHEM\x04`) and high-arity **QSAGIVC2** prove committee verification with sumcheck + Johnson-radius WHIR over $\mathbb{F}_{p^5}$ ($p = 2^{64} - 2^{32} + 1$), verifying 128-signer Beam hierarchies in **4.02 ms** (`< 8.0 ms` target) and packing up to **131,072** `(shard, signer)` leaves into one commitment.
+3. **Existing Solana, Bitcoin, Ethereum, and Zcash treasuries need a safe migration bridge to PQ custody.** `qsag-migrate` proves classical key ownership inside `QSAGZKH2` / collaborative `QSAGZKS2` zero-knowledge proofs across 19 statement kinds, and `solana_pq_treasury` demonstrates Ed25519 → 2-of-3 / 3-of-4 PQ custody with **6-tx Solana packet staging** (`5 × 1,231 B + 1 × 999 B = 5,522 B` dual Jorts + Compact1122 authorization).
 
-## Performance and scaling
+---
 
-| Proof | Input and profile | Serialized size |
+## What actually ships today
+
+### 1. Cut-the-Hash Threshold Signing & Quorum Switching (`qsag-core`, `qsag-quorum`, `qsag-fts`)
+| Format | Role | Signature Size |
 | --- | --- | ---: |
-| Public `QSAGHQM2` | Four keys, three active, `HemQuinticProfile::TurboShake400` | 360,391 B |
-| Public `QSAGHQM2` | Same keys, bitmap and message, `HemQuinticProfile::Poseidon2Gl24` | 381,661 B |
-| High-arity `QSAGIVC2` | 2 / 16 / 64 / 256 one-signer Jorts committees, `TurboShakeJohnson400` | 350,127–761,549 B |
+| **SLH-DSA (FIPS 205)** | Standard wire format; bitsliced 2-of-3 Keccak & `IsolatedCnfParty` honest-majority CNF | Standard FIPS 205 |
+| **Baggy** | Stateless signing; cached public upper layers, pruned PORS+FP few-time tree | `≤ 71,654 B` |
+| **Jorts / JortsPoseidon2** | Stateful 1-round online threshold signing; Poseidon2 variant feeds Hem | `4,172–4,776 B` |
+| **Corduroy** | Stateless Poseidon2 hypertree for public aggregation | `76,896 B` |
+| **Compact1122 (`FrontierSumFts`)** | One-use live votes & dual-auth spend guard; SIMD batch verify | `1,122 B` (`1,194 B` epoch vote) |
 
-The two `QSAGHQM2` sizes are pinned by deterministic wire-vector tests, and the `QSAGIVC2` range comes from measured release batches in `high_arity_batch_timings` (2 shards: 350,127 B; 16 shards: 477,147 B; 64 shards: 585,707 B; 256 shards: 761,549 B). A regional aggregate includes one proof per committee. `QSAGIVC2` commits up to 131,072 distinct `(shard, signer)` leaf assignments (79,432 rows each) into one stacked or interleaved table with one Johnson-radius WHIR opening and a 42-byte public roster record per shard. Overlapping signer groups for the same shard deduplicate via bitmap union; adjacent complete shards merge with checked signer totals. [Public vectors](crates/qsag-agg/src/hem_quintic/tests.rs) · [High-arity verifier](crates/qsag-agg/src/zk_hem/recursive_ivc/high_arity_ivc.rs)
+- **Hardware anti-rollback & quorum switching**: `BeltLatch` + `HemDynamicShamirQuorum` preserve one `JortsPoseidon2` validator key across roster/threshold changes, anchored to TPM 2.0 NV counters (`Tpm2NvMonotoneAnchor`), disjoint-mount directories (`FsDirectoryMonotoneAnchor`), and VM generation guards (`VmGenIdForkGuard`).
+- **Dealerless enrollment & active Beaver sacrifice**: `run_dealerless_personal_release_dkg_over_wire` eliminates trusted dealers; `OtMesh` runs two-round echo-committed active Beaver sacrifice (`< 2^-255` per staged triple, `31 µs` online check).
 
-Signing and verification measurements reported in [Cut-the-Hash](paper/cut-the-hash.typ), which names the machine for each (AMD Zen 5 and EPYC-Milan).
+### 2. Pure-Quintic Hem Aggregation & GPU Provers (`qsag-agg`, `qsag-accel`)
+- **Public committees (`QSAGHQM2` / `QSAGHEM\x04`)**: 50-byte `TurboShake400` or 7-limb `Poseidon2Gl24` Canopy digests verified against a `PreparedPolicyRegistry`.
+- **Zero-knowledge statements (`zk-Hem v2`: `QSAGZKH2` / `QSAGZKS2`)**: tags 16–17 (`Johnson400`) and 18–19 (`RateHalfJohnson`) with constructively discharged Lean WHIR schedule certificates (`0 sorry`, `0 Classical.choice`) strictly `< 2^-128` QROM at `Q ≤ 2^64` across all 13 deployed sizes `2^16..2^28`.
+- **High-arity committee batches (`QSAGIVC2`)**: replaces retired binary `QSAGIVC1`; stacks up to `131,072` `(shard, signer)` leaf assignments (`79,432` rows each) into one WHIR opening with `42 B`/shard public rosters (`350,127 B` at 2 shards → `761,549 B` at 256 shards).
+- **Portable Public Vulkan + Audited RADV (`7929f1a5`)**: `VulkanSpirvBackend::try_new_portability()?.public_fp5_session()` achieves **100% bit-exact GPU == CPU parity** on **Apple M2 Max (MoltenVK, subgroup 32)** for fused `coset_lde -> canopy` and complete 1- and 8-signer `HemQuintic128` proofs (`TurboShake400` & `Poseidon2Gl24`), plus forced Linux `llvmpipe` parity. Audited `try_new_audited()` enforces Wave32, `0` scratch, `0` register spills, VRAM scrubbing, and keyed `ExecutionReceipt`s on **AMD Radeon RX 6750 XT (Mesa RADV)**.
 
-| Operation | Result |
-| --- | --- |
-| Prepared Jorts threshold signature, 2-of-3 | 1.0 ms in memory; 81 ms over a simulated WAN |
-| Prepared BFT Shamir Jorts signature, 3-of-4 | 0.87 ms on i9-12900 (2.44 ms on Zen 5), 4,172 B |
-| Pooled blinded MAC check (`OtMesh`, active Beaver sacrifice), 3 parties | 31 µs online; 4.04 ms amortized offline refill |
-| Compact1122, verify 1,200 votes | 1.23 s on one core; 158–187 ms on eight threads |
-| Ethereum Beam regional verify (`QSAGHEM\x04`, i9-12900, `< 8.0 ms` target) | **4.02 ms** (`4 × 32` Jorts, 128 signers); **3.57 ms** (`16` Jorts + `2` Corduroy) |
-| Radeon RX 6750 XT Vulkan VRAM-resident `coset_lde -> canopy` | **1.06×–1.29×** fused kernel speedup (`1` submit); **2.39×** 1-signer `Poseidon2Gl24` proving (`0` CPU fallbacks) |
+### 3. Solana PQ Treasury Custody & 19-Chain Key Migration (`qsag-migrate`, `qsag-hd`, `qsag-policy`, `qsag-cred`)
+- **19 migration statement kinds**: Bitcoin/Taproot/Ethereum `secp256k1`, Solana `Ed25519`, `BLS12-381`, and Zcash NU7 Sapling, Orchard, ZIP-2005 Ironwood, and ZIP-2007 Transparent (`QSHEMOW2` / `QSAGZKH2` / `QSAGZKS2`).
+- **Solana PQ Treasury Custody (`docs/SOLANA_PQ_CUSTODY.md`)**: migrates an Ed25519 wallet to a 2-of-3 or 3-of-4 PQ committee and executes dual-authorized spends (`4,328 B` JortsPoseidon2 + `1,122 B` one-use Compact1122 = `5,522 B`) staged across **6 Solana transactions** (`5 × 1,231 B + 1 × 999 B`) within Solana's `1,232 B` packet limit—all 24 staged packets independently decoded and fee-payer-verified via `solders`.
+- **Wallets, capabilities & blind credentials**: `PiHdCommitInventory` HD wallets, stateful velocity/allowlist `qsag-policy`, `SpongeMacaroon` / `PqBiscuit` / unlinkable `QSAGCAU1`, Shamir-SPDZ Poseidon2 TOPRF, threshold ML-DSA-44/65/87, and BlindVC.
 
-See [Performance and GPU benchmarks](docs/PERFORMANCE.md) for full Beam verification, `QSAGIVC2` batch scaling, and Radeon RX 6750 XT VRAM-resident Vulkan timings and reproduction commands.
+---
 
-## How it works
+## Measured Benchmarks & Formal Verification
 
-### Threshold signing: keep only the secret hashes in MPC
+### Signing, Aggregation & GPU Proving (`docs/PERFORMANCE.md`, `paper/cut-the-hash.typ`)
+| Workload | Hardware & Config | Measured Result | Wire / Size |
+| --- | --- | ---: | ---: |
+| **Ethereum Beam `4 × 32` Jorts (`QSAGHEM\x04`)** | `i9-12900` (`TurboShake400`, release) | **`4.02 ms`** verify (`16.93 ms` 1-core) | `2,072,874 B` (`0.15×` ML-DSA-44) |
+| **Ethereum Beam `16` Jorts + `2` Corduroy** | `i9-12900` (`TurboShake400`, release) | **`3.57 ms`** verify (`9.12 ms` 1-core) | `978,020 B` (`0.04×` ML-DSA-44) |
+| **High-Arity `QSAGIVC2` (2 / 16 / 64 / 256 shards)** | `TurboShakeJohnson400` | 1 WHIR opening, up to `131,072` leaves | `350,127–761,549 B` |
+| **3-of-4 BFT Shamir Jorts signing** | `i9-12900` (2.44 ms Zen 5) | **`0.87 ms`** | `4,172 B` |
+| **2-of-3 Prepared Jorts signing** | Zen 5 / simulated WAN | **`1.0 ms`** mem / `81 ms` WAN | `4,328 B` |
+| **Compact1122 batch verify (`1,200` votes)** | 8 threads (1.23 s 1-core) | **`158–187 ms`** | `1,122 B` / vote |
+| **Solana Treasury dual-auth off-chain verify** | AMD EPYC Milan release | `12.9–20.5 ms` Compact1122 · `1.76–2.97 ms` Jorts | `5,522 B` (6 txs: `5×1,231 B + 999 B`) |
+| **RX 6750 XT VRAM `coset_lde -> canopy` fusion** | Mesa RADV Wave32 (`0` spills) | **`1.06×–1.29×`** fused (`1` submit, `0` PCIe RT) | `2.39×` 1-signer `Poseidon2Gl24` prove |
+| **RX 6750 XT Poseidon2-12 Merkle (`2^20` leaves)** | Mesa RADV vs `i9-12900` CPU | **`39.29 ms`** vs `2,940.28 ms` (**`74.8×`**) | `10/10` planted faults caught |
 
-Cut-the-Hash evaluates four secret oracle families under MPC, checks the custodians' contributions, opens the boundary digests, and computes the public tree above them in the clear. Each Winternitz chain's sequential secret depth is one PRF plus at most w − 1 chain steps: 16 hashes for SLH-DSA (radix 16) and four for Jorts, Baggy and Corduroy (radix 4), independent of tree height.
+### Formal Assurance (`ASSURANCE.md` — `6/6` Paranoid Lean Kernels)
+| Package | Modules | Theorems (Decls) | Kernels | Notes |
+| --- | ---: | ---: | :---: | --- |
+| **Protocol library (`lean/`)** | `367` | **`18,187`** (`38,967`) | `6 / 6` | `0 sorry`, axioms `{propext, Quot.sound}`; all 13 `zk-Hem v2` schedule certs discharged (`0 Classical.choice`) |
+| **Custody MIR (`aeneas/lean/`)** | `46` | **`1,026`** (`2,327`) | `6 / 6` | `174 / 197` (`88.3%`) production-called Rust functions extracted |
+| **WHIR MIR (`aeneas/lean-whir/`)** | `14` | **`461`** (`707`) | `6 / 6` | `86` extracted functions anchored to spec proofs |
+| **Machine code & SPIR-V** | `28` `.rlib` syms | `3,355` instructions | ELF+SPV | DOIT/DIT secret-independent, `26/28` functional equiv, `7` `ELF ≃ Math ≃ MIR` triangles, universal `poseidon2_perm12.spv`, `0` CT-audit errors |
 
-For **SLH-DSA (FIPS 205)**, the public assembler uses the standard wire format. Lean proves byte identity for the replicated-sharing oracle model on matched key and randomness. Rust supplies bitsliced 2-of-3 Keccak and per-custodian honest-majority CNF parties. In `IsolatedCnfParty`, custodians compute the shared mask product before drawing the public coin, then open a masked sum and a blinded check value. The SPDZ cluster also implements the SLH-DSA oracles. Authenticated arithmetic over Goldilocks serves the Poseidon2 paths. Per-party protocols share a `no_std` `WireTransport` interface. A local ceremony that loads several custodian files runs within one host's trust boundary.
+---
 
-| Format | Purpose | Signature size |
-| --- | --- | --- |
-| **Baggy** | Stateless signing; cached public upper layers, pruned PORS+FP few-time tree | At most 71,654 B |
-| **Jorts** / **JortsPoseidon2** | Stateful, one online round after preprocessing; Poseidon2 variant feeds Hem | 4,328–4,776 B |
-| **Corduroy** | Stateless Poseidon2 hypertree for public aggregation | 76,896 B |
-| **FrontierSumFts** (`fts-compact-1122`) | Single-use live votes; SIMD batch verification | 1,122 B; 1,194 B as a `RotatedEpochVote`: the signature after a 72-byte header (8-byte epoch, 32-byte digest, 32-byte next root), before transport framing |
-
-### Quorum switching: share a key without reusing a leaf
-
-**BeltLatch** records the leaf and intent and syncs the reservation before share release. A TPM NV counter or a directory on disjoint storage can anchor the journal. A VM generation guard adds clone detection. **HemDynamicShamirQuorum** preserves one JortsPoseidon2 validator key across roster and threshold changes. Each detached custodian persists its own leaf floor before acknowledging. The signing subset releases after an honestly intersecting acknowledgment quorum confirms. The successor is released only after durable retirement of predecessor custody.
-
-### Hem aggregation and zero knowledge
-
-All three proof formats use $\mathbb F_{p^5} = \mathbb F_p[X]/(X^5-3)$ with $p=2^{64}-2^{32}+1$.
-
-- **Public committees.** `prove_hem_quintic_128` and `verify_hem_quintic_128` use 50-byte TurboSHAKE256 or seven-limb Poseidon2-GL-w24 Canopy digests. All 138 non-S-box trace columns are pinned to canonical zero on inactive slots. `prove_hierarchical_hem_prepared` and `verify_hierarchical_hem_prepared` compose the proofs against a `PreparedPolicyRegistry` (`QSAGHEM\x04`).
-- **Private statements.** zk-Hem v2 uses fresh Stage-0 tree nonces and leaf salts, with joint masking for LogUp lookups. Its single-prover and split-share encodings are `QSAGZKH2` and `QSAGZKS2` across wire tags 16–17 (`Johnson400`) and 18–19 (`RateHalfJohnson`). For all 13 deployed table sizes from $2^{16}$ to $2^{28}$ cells, Lean constructively inhabits full-width `SeededScheduleCert` (tags 16–17, width `10,544` bits, `ZkHemV2JohnsonCert.lean`) and `WhirScheduleCert` (tags 18–19, width `20,240` bits, `ZkHemV2RateHalfCert.lean`), discharging whole-schedule succinct QROM soundness strictly below $2^{-128}$ at $Q\le 2^{64}$ in `Top/ClosedProtocolReductions.lean` ([SECURITY.md §2.3.1](crates/qsag-agg/SECURITY.md)). Applying those theorems to the Rust verifier still carries Merkle root consistency, Merkle collision-bound, extraction-bridge, and ideal-hash assumptions.
-- **High-arity committee batches.** `prove_high_arity_tree` and `verify_high_arity_tree` (`QSAGIVC2`, replacing the retired `QSAGIVC1` binary recursive format) stack up to 131,072 distinct `(shard, signer)` leaf assignments into one table, reduce them with native row, cubic instance-power, and column sumchecks, and open one Johnson-radius WHIR proof (`Profile::CshakeJohnson400` tag 16 or `Profile::TurboShakeJohnson400` tag 17; rate-half tags 18–19 and retired `QSAGIVC1` prefixes are rejected). [High-arity committee aggregation](crates/qsag-agg/src/zk_hem/recursive_ivc/high_arity_ivc.rs)
-
-## Quickstart
-
-The workspace pins Rust `1.99.1`. It has no `crates.io` runtime dependencies today; that is not a
-design constraint, and community crates are welcome where they serve.
+## Run in 3 Commands
 
 ```sh
-# Known-answer tests and supported formats.
-cargo run --release -p qsag-cli -- kat
-cargo run --release -p qsag-cli -- info
+# 1. Run Solana PQ treasury migration + 2-of-3 / 3-of-4 dual-auth 6-tx staging demo (requires OpenSSL 3+)
+cargo run --release -p qsag-cli --no-default-features --example solana_pq_treasury
 
-# Generate an SLH-DSA key, sign a file, verify it.
-umask 077 && D=$(mktemp -d /tmp/qsag.XXXXXX) && printf 'hello\n' > "$D/msg"
-cargo run --release -p qsag-cli -- keygen --scheme slh-dsa-shake-128f \
-  --secret-out "$D/sk.json" --public-out "$D/pk.json"
-cargo run --release -p qsag-cli -- sign --secret "$D/sk.json" --in "$D/msg" \
-  --out "$D/sig.json"
-cargo run --release -p qsag-cli -- verify --public "$D/pk.json" --in "$D/msg" --sig "$D/sig.json"
+# 2. Run Ethereum Beam Chain regional verification benchmark (< 4.1 ms on multi-core x86-64)
+cargo run --locked --release -p qsag-agg --example mock_ethereum_beam
 
-# Aggregate 128 signatures. For a smaller run, append -- --signers 8.
-cargo run --release -p qsag-cli --example succinct_k_to_1_aggregation
-cargo run --release -p qsag-cli --example threshold_slh_dsa_quickstart
+# 3. Verify portable Vulkan GPU == CPU wire parity (set QSAG_ALLOW_USER_VULKAN_LOADER=1 on macOS)
+QSAG_VK_DEVICE=0 cargo test -p qsag-agg --features vulkan --lib vulkan_wire_parity_hqm2 -- --ignored --nocapture
 ```
 
-The default example aggregates 112 Jorts and 16 Corduroy signers and prints the aggregate size, the signatures' total size, and the prover and verifier times. The run recorded in [Quintic Hem](paper/quintic-hem.typ) produced a 1,238,354-byte aggregate against 1,715,072 bytes of signatures; no result file archives it. The size varies with the authenticated Merkle paths.
+*(Other quickstarts: `cargo run --release -p qsag-cli -- kat`, `cargo run --release -p qsag-cli --example threshold_slh_dsa_quickstart`, `cargo run --release -p qsag-cli --example succinct_k_to_1_aggregation -- --signers 8`.)*
 
-For a public committee proof, `qsag verify-agg --public committee.json --in message.bin --proof proof.json --min-signers 3` requires at least three authenticated signer positions. Use `--allow-any-subset` to accept any nonempty subset. The expected profile defaults to `quintic-turbo`. Select `--hem-profile quintic-gl24` for a GL24 proof. Stateful key enrollment mixes fresh OS entropy into supplied seeds by default. Reproducible test enrollment uses `--deterministic-test-only`. The HD and credential test modes conflict with anchor options.
+---
 
-## Wallets, migration, and capabilities
+## Honest Threat Model & Explicit Boundaries
 
-| Component | What it provides |
-| --- | --- |
-| `qsag-hd`, `qsag-addr` | The canonical `PiHdCommitInventory` commits an enrolled batch of child public keys. `hd derive` produces a Bech32m address and inclusion proof from the watch-only table. Custody shares are required for private recovery. |
-| `qsag-migrate` | The migration CLI supports 19 statement kinds, including Bitcoin/Taproot/Ethereum secp256k1, Solana Ed25519, BLS12-381 and Zcash NU7 Sapling, Orchard, ZIP-2005 Ironwood and ZIP-2007 Transparent. Ownership claims support local `QSAGZKH2` proofs and collaborative `QSAGZKS2` proofs. `hem::collab::Engine::new_anchored` burns `tape_id()` against an `ExternalMonotoneAnchor` before round 1 and uses nine-triple Toom-3 multiplication over `Fp5`. |
-| `qsag-policy` | Stateful velocity, allowlist, and window rules checked before custodians release shares |
-| `SpongeMacaroon`, `PqBiscuit`, `QSAGCAU1` | Shared-secret caveat verification, public offline delegation via one-use `Compact1122` signatures, and challenge-bound unlinkable zero-knowledge presentations, respectively. |
-| `qsag-cred` | Any enrolled `t` of `n` can evaluate the Shamir-SPDZ Poseidon2 TOPRF. Threshold ML-DSA-44/65/87 requires at least `2t − 1` online and keeps `w1` sealed on rejection. Blind credential issuance uses 438 repetitions of three-party Goldilocks MPC-in-the-head. Selective disclosure and private multisignatures use zk-Hem v2. |
+`qsag` is a research prototype with no external audit. Read [`ASSURANCE.md`](ASSURANCE.md) and [`crates/qsag-agg/SECURITY.md`](crates/qsag-agg/SECURITY.md) for per-claim boundaries:
 
-## Verification
+1. **Solana Compact1122 SBF heap ceiling (off-chain verification today):** `Compact1122` compiles `no_std` (`12,333 B` `.text`, `212 B` `.rodata`), and 6-tx staging cleanly solves Solana's `1,232 B` transaction-size cap. However, its two `U384` verifier table vectors require **`2,730,000 B` (`2.73 MB`)**, which exceeds Solana's **`262,144 B` (`256 KiB`) SBF heap limit**. Verification runs off-chain today; on-chain SBF execution requires a compact/account-backed table design and measured SBF CU budget.
+2. **Rust AIR vs. Lean model:** The Hem row AIR (`hem_quintic/rows.rs`) and committee leaf relation (`recursive_ivc/leaf.rs`) are currently written in Rust and modeled in Lean rather than emitted from Lean descriptors.
+3. **Cryptographic & extractor assumptions:** `zk-Hem v2` succinct QROM reductions remain conditional on Merkle root consistency, Merkle collision bounds, extractor bridging, and ideal-hash assumptions. `QSAGIVC2` has checked QROM error accounting (`< 2^-128`) without a mechanized Lean extractor yet.
+4. **Hardware GPU coverage:** Bit-exact Vulkan parity is verified on **AMD Radeon RX 6750 XT (RADV)**, **Apple M2 Max (MoltenVK, subgroup 32)**, and Linux **`llvmpipe` (subgroup 8)**. Physical Wave64, NVIDIA, and Intel GPUs still need parity test runs.
+5. **Private witness Vulkan sessions:** Portable sessions (`try_new_portability`) are strictly for **public** signature aggregation; private-witness proving requires `try_new_audited()` enforcing Wave32, `0` scratch, and `0` spills.
 
-Lean mechanizes multi-hop signing reductions conditional on `SigningPrimitiveBounds`. For `zk-Hem v2` aggregation (tags 16–19 across all 13 deployed sizes `2^16..2^28`), Lean constructively discharges the full-width WHIR schedule certificates (`SeededScheduleCert` / `WhirScheduleCert`, `0 sorry`, `0 Classical.choice`), while retaining Merkle root-consistency, collision-bound, extractor-bridge, and ideal-hash assumptions (and the legacy `nv = 24` scalar schedule reduction still takes `WhirScheduleCert` as a hypothesis). The 86 extracted definitions of `qsag-whir-verified` cover selected field, decoding, counting and proof-payload operations. The outer Rust verifier drives the transcript and authenticates Merkle openings. [Aggregation security](crates/qsag-agg/SECURITY.md) · [Migration security](crates/qsag-migrate/SECURITY.md)
+---
 
-The standalone hardware repository contains the silicon and FPGA designs and their signoff evidence. [qsag-chip](https://github.com/emberian/qsag-chip)
+## Constellation
 
-## Repository map
+| Repository | Role | Live Page |
+| --- | --- | --- |
+| [**`dreggference`**](https://github.com/emberian/dreggference) | Solana SBF confidential inference marketplace, Dark FBA (`FBA1`), `PTJ1` fraud disputes & Agent Vault | [Explorer](https://emberian.github.io/dreggference/) |
+| [**`hfhss`**](https://github.com/emberian/hfhss) | Dark-PoUW blind encrypted inference, `Ext2` 3PC nonlinearities, `1,072 B` `ErasureReceipt`s & Lean proofs | [Live Verifier](https://emberian.github.io/hfhss/) |
+| [**`llama-dark-pouw`**](https://github.com/emberian/llama-dark-pouw/tree/dark-pouw) | Metal & Vulkan GPU miner/runtime for `PTQ1_0` Matrix-LWE & `LPN-PoUW` over 27B ternary models | — |
+| [**`dsig-v2`**](https://github.com/emberian/dsig-v2) | Law #1 Lean-emitted ZK coprocessors, shared bit-table spine & 3-custodian `Ext5` Dark FBA | [Overview](https://emberian.github.io/dsig-v2/) |
+| [**`panzk`**](https://github.com/emberian/panzk) | Pancake semantic zkVM + zero-knowledge WebAuthn ES256 passkey verifier (`113–132 ms` setup) | [Overview](https://emberian.github.io/panzk/) |
+| **`qsag`** *(this repo)* | PQ threshold signing (`Cut-the-Hash`), `< 4.1 ms` Beam aggregation (`Hem` / `QSAGIVC2`) & 19-chain migration | [Overview](https://emberian.github.io/qsag/) |
+| [**`keygate`**](https://github.com/emberian/keygate) | Non-possession credential broker, Solana Agent Vault risk-polytope engine & `< 30 ms` PQ guardrails | — |
 
-| Crates / directory | Contents |
-| --- | --- |
-| `qsag-core`, `qsag-quorum`, `qsag-fts` | Hash-based signatures, MPC engines, quorum switching, hardware anchors, few-time votes |
-| `qsag-agg`, `qsag-accel`, `qsag-asm` | Hem / `HemQuintic128` / `zk-Hem v2` / `QSAGIVC2`, RX 6750 XT Vulkan measurements, SIMD and ISA-level assembly evidence |
-| `qsag-hd`, `qsag-addr`, `qsag-policy`, `qsag-cred`, `qsag-migrate` | Wallet, capability, credential, and 19-kind migration crates |
-| `qsag-cli` | CLI (`qsag`) and runnable examples; `scripts/sync_dregg_sig.py` keeps the standalone `dregg-sig` export in sync |
-| `lean/`, `aeneas/`, `validation/`, `fuzz/` | Protocol proofs; Aeneas extractions of Rust code, replayed in CI by `lake comparator` across six Lean kernels; differential tests against independent upstream crates (`fips205`, `fips204`, …) and fuzz harnesses |
-
-[Cut-the-Hash](paper/cut-the-hash.typ) · [Quintic Hem](paper/quintic-hem.typ) · [Assurance boundaries](ASSURANCE.md) · [Security and constant-time proofs](docs/SECURITY_AND_CT_PROOFS.md)
+Standalone silicon/FPGA verifier designs live in [`qsag-chip`](https://github.com/emberian/qsag-chip).
 
 ## License
 
-Authored by ember arlynx (`<ember@lunar.town>`). Licensed under either [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option.
+Authored by ember arlynx (`<ember@lunar.town>`). Dual-licensed under [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT).
