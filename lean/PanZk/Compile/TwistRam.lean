@@ -1,7 +1,7 @@
 import PanZk.Compile.Correct
 import PanZk.Zkvm.BinaryCircuit
+import PanZk.Tactics.RegionSimp
 import Dsig.Piop.Twist
-import Dsig.Tooth
 
 /-! # First-class Twist-RAM event lowering (`O(1)` per memory access)
 
@@ -36,6 +36,7 @@ namespace PanZk.Compile.TwistRam
 
 open PanZk.Pancake
 open PanZk.Compile
+open PanZk.Tactics.RegionSimp
 open Dsig.Ir
 open Dsig.Piop
 open Dsig.Compiler.PanCatenaWeld
@@ -666,34 +667,22 @@ theorem texecE_sound (L : Layout) (resps : Nat → Word) (s : TSt) (mem : List W
       exact ⟨hl.2.symm, hl.1⟩
   | .op o a b, en, off, h => by
     simp only [texecE, checkRam_append, Bool.and_eq_true] at h ⊢
-    obtain ⟨ha, hb⟩ := h
-    obtain ⟨hma, hva⟩ := texecE_sound L resps s mem a en off ha
-    rw [hma] at hb ⊢
-    obtain ⟨hmb, hvb⟩ := texecE_sound L resps s mem b en (off + a.loads) hb
-    refine ⟨hmb, fun hen => ?_⟩
-    obtain ⟨ha1, ha2⟩ := hva hen
-    obtain ⟨hb1, hb2⟩ := hvb hen
-    simp [FExp.eval, ha1, ha2, hb1, hb2]
+    obtain ⟨hma, hva⟩ := texecE_sound L resps s mem a en off h.1
+    rw [hma] at h ⊢
+    obtain ⟨hmb, hvb⟩ := texecE_sound L resps s mem b en (off + a.loads) h.2
+    exact ⟨hmb, fun hen => by simp [FExp.eval, (hva hen).1, (hva hen).2, (hvb hen).1, (hvb hen).2]⟩
   | .mul a b, en, off, h => by
     simp only [texecE, checkRam_append, Bool.and_eq_true] at h ⊢
-    obtain ⟨ha, hb⟩ := h
-    obtain ⟨hma, hva⟩ := texecE_sound L resps s mem a en off ha
-    rw [hma] at hb ⊢
-    obtain ⟨hmb, hvb⟩ := texecE_sound L resps s mem b en (off + a.loads) hb
-    refine ⟨hmb, fun hen => ?_⟩
-    obtain ⟨ha1, ha2⟩ := hva hen
-    obtain ⟨hb1, hb2⟩ := hvb hen
-    simp [FExp.eval, ha1, ha2, hb1, hb2]
+    obtain ⟨hma, hva⟩ := texecE_sound L resps s mem a en off h.1
+    rw [hma] at h ⊢
+    obtain ⟨hmb, hvb⟩ := texecE_sound L resps s mem b en (off + a.loads) h.2
+    exact ⟨hmb, fun hen => by simp [FExp.eval, (hva hen).1, (hva hen).2, (hvb hen).1, (hvb hen).2]⟩
   | .cmp c a b, en, off, h => by
     simp only [texecE, checkRam_append, Bool.and_eq_true] at h ⊢
-    obtain ⟨ha, hb⟩ := h
-    obtain ⟨hma, hva⟩ := texecE_sound L resps s mem a en off ha
-    rw [hma] at hb ⊢
-    obtain ⟨hmb, hvb⟩ := texecE_sound L resps s mem b en (off + a.loads) hb
-    refine ⟨hmb, fun hen => ?_⟩
-    obtain ⟨ha1, ha2⟩ := hva hen
-    obtain ⟨hb1, hb2⟩ := hvb hen
-    simp [FExp.eval, ha1, ha2, hb1, hb2]
+    obtain ⟨hma, hva⟩ := texecE_sound L resps s mem a en off h.1
+    rw [hma] at h ⊢
+    obtain ⟨hmb, hvb⟩ := texecE_sound L resps s mem b en (off + a.loads) h.2
+    exact ⟨hmb, fun hen => by simp [FExp.eval, (hva hen).1, (hva hen).2, (hvb hen).1, (hvb hen).2]⟩
   | .shift sh a n, en, off, h => by
     simp only [texecE] at h ⊢
     obtain ⟨hma, hva⟩ := texecE_sound L resps s mem a en off h
@@ -827,13 +816,8 @@ theorem texec_sound_mexec (L : Layout) (resps : Nat → Word) :
         rw [hs1Eq, hliveEq, hb', hr']
     exact aux n en off s mem h
 
-private theorem getD_append_left {α : Type} (d : α) (l1 l2 : List α) (i : Nat) (h : i < l1.length) :
-    (l1 ++ l2).getD i d = l1.getD i d := by
-  simp [List.getD_eq_getElem?_getD, List.getElem?_append_left h]
-
-private theorem getD_append_right {α : Type} (d : α) (l1 l2 : List α) (i : Nat) (h : l1.length ≤ i) :
-    (l1 ++ l2).getD i d = l2.getD (i - l1.length) d := by
-  simp [List.getD_eq_getElem?_getD, List.getElem?_append_right h]
+private abbrev getD_append_left := @getD_append_left_lt
+private abbrev getD_append_right := @getD_append_right_le
 
 /-! ### Completeness of `texec`: extracting honest load responses from `mexec` -/
 
@@ -879,6 +863,18 @@ def honestResps (L : Layout) : FStmt → Bool → MSt → List Word
       honestResps L e (en && !nz) (mexec L t (en && nz) s0)
   | .while n c b, en, s => honestRespsLoop L c (mexec L b) (honestResps L b) n en s
 
+private theorem honestRespsE_ok_bin (L : Layout) (s : MSt) (resps : Nat → Word) (a b : FExp)
+    (_en : Bool) (off : Nat)
+    (hresp : ∀ i, i < a.loads + b.loads → resps (off + i) = (honestRespsE L s a ++ honestRespsE L s b).getD i 0) :
+    (∀ i, i < a.loads → resps (off + i) = (honestRespsE L s a).getD i 0) ∧
+    (∀ i, i < b.loads → resps (off + a.loads + i) = (honestRespsE L s b).getD i 0) :=
+  ⟨fun i hi => by
+     rw [hresp i (by omega), getD_append_left 0 _ _ i (by rw [honestRespsE_length]; exact hi)],
+   fun i hi => by
+     rw [show off + a.loads + i = off + (a.loads + i) by omega, hresp (a.loads + i) (by omega),
+       getD_append_right 0 _ _ (a.loads + i) (by rw [honestRespsE_length]; omega),
+       honestRespsE_length, Nat.add_sub_cancel_left]⟩
+
 theorem honestRespsE_ok (L : Layout) (s : MSt) (resps : Nat → Word) :
     ∀ (e : FExp) (en : Bool) (off : Nat),
       (en = true → (e.eval L s).2 = true) →
@@ -889,9 +885,7 @@ theorem honestRespsE_ok (L : Layout) (s : MSt) (resps : Nat → Word) :
   | .var _, _, _, _, _ => ⟨rfl, fun _ => rfl⟩
   | .load a, en, off, hdef, hresp => by
     have hdefA : en = true → (a.eval L s).2 = true := fun hen => by
-      have h := hdef hen
-      simp only [FExp.eval, Bool.and_eq_true] at h
-      exact h.1
+      have h := hdef hen; simp only [FExp.eval, Bool.and_eq_true] at h; exact h.1
     have hrespA : ∀ i, i < a.loads → resps (off + i) = (honestRespsE L s a).getD i 0 := fun i hi => by
       rw [hresp i (by simp [FExp.loads]; omega)]
       exact getD_append_left 0 _ _ i (by rw [honestRespsE_length]; exact hi)
@@ -911,59 +905,26 @@ theorem honestRespsE_ok (L : Layout) (s : MSt) (resps : Nat → Word) :
       refine ⟨?_, fun _ => by simp [FExp.eval, hlast]⟩
       simp [checkRam, stepRam, hva rfl, hlast, hdef'.2]
   | .op o a b, en, off, hdef, hresp => by
-    have hdefA : en = true → (a.eval L s).2 = true := fun hen => by
-      have h := hdef hen; simp only [FExp.eval, Bool.and_eq_true] at h; exact h.1
-    have hdefB : en = true → (b.eval L s).2 = true := fun hen => by
-      have h := hdef hen; simp only [FExp.eval, Bool.and_eq_true] at h; exact h.2
-    have hrespA : ∀ i, i < a.loads → resps (off + i) = (honestRespsE L s a).getD i 0 := fun i hi => by
-      rw [hresp i (by simp [FExp.loads]; omega)]
-      exact getD_append_left 0 _ _ i (by rw [honestRespsE_length]; exact hi)
-    have hrespB : ∀ i, i < b.loads → resps (off + a.loads + i) = (honestRespsE L s b).getD i 0 := fun i hi => by
-      rw [show off + a.loads + i = off + (a.loads + i) by omega, hresp (a.loads + i) (by simp [FExp.loads]; omega),
-        honestRespsE, getD_append_right 0 _ _ (a.loads + i) (by rw [honestRespsE_length]; omega),
-        honestRespsE_length, Nat.add_sub_cancel_left]
-    obtain ⟨hca, hva⟩ := honestRespsE_ok L s resps a en off hdefA hrespA
-    obtain ⟨hcb, hvb⟩ := honestRespsE_ok L s resps b en (off + a.loads) hdefB hrespB
+    obtain ⟨hrespA, hrespB⟩ := honestRespsE_ok_bin L s resps a b en off hresp
+    obtain ⟨hca, hva⟩ := honestRespsE_ok L s resps a en off (fun hen => (Bool.and_eq_true _ _ |>.mp (hdef hen)).1) hrespA
+    obtain ⟨hcb, hvb⟩ := honestRespsE_ok L s resps b en (off + a.loads) (fun hen => (Bool.and_eq_true _ _ |>.mp (hdef hen)).2) hrespB
     have hma := (texecE_sound L resps ⟨s.vars, s.clock, s.ok⟩ s.mem a en off hca).1
-    refine ⟨by simp [texecE, checkRam_append, hca, hma, hcb], fun hen => ?_⟩
-    simp [texecE, FExp.eval, hva hen, hvb hen]
+    exact ⟨by simp [texecE, checkRam_append, hca, hma, hcb], fun hen => by simp [texecE, FExp.eval, hva hen, hvb hen]⟩
   | .mul a b, en, off, hdef, hresp => by
-    have hdefA : en = true → (a.eval L s).2 = true := fun hen => by
-      have h := hdef hen; simp only [FExp.eval, Bool.and_eq_true] at h; exact h.1
-    have hdefB : en = true → (b.eval L s).2 = true := fun hen => by
-      have h := hdef hen; simp only [FExp.eval, Bool.and_eq_true] at h; exact h.2
-    have hrespA : ∀ i, i < a.loads → resps (off + i) = (honestRespsE L s a).getD i 0 := fun i hi => by
-      rw [hresp i (by simp [FExp.loads]; omega)]
-      exact getD_append_left 0 _ _ i (by rw [honestRespsE_length]; exact hi)
-    have hrespB : ∀ i, i < b.loads → resps (off + a.loads + i) = (honestRespsE L s b).getD i 0 := fun i hi => by
-      rw [show off + a.loads + i = off + (a.loads + i) by omega, hresp (a.loads + i) (by simp [FExp.loads]; omega),
-        honestRespsE, getD_append_right 0 _ _ (a.loads + i) (by rw [honestRespsE_length]; omega),
-        honestRespsE_length, Nat.add_sub_cancel_left]
-    obtain ⟨hca, hva⟩ := honestRespsE_ok L s resps a en off hdefA hrespA
-    obtain ⟨hcb, hvb⟩ := honestRespsE_ok L s resps b en (off + a.loads) hdefB hrespB
+    obtain ⟨hrespA, hrespB⟩ := honestRespsE_ok_bin L s resps a b en off hresp
+    obtain ⟨hca, hva⟩ := honestRespsE_ok L s resps a en off (fun hen => (Bool.and_eq_true _ _ |>.mp (hdef hen)).1) hrespA
+    obtain ⟨hcb, hvb⟩ := honestRespsE_ok L s resps b en (off + a.loads) (fun hen => (Bool.and_eq_true _ _ |>.mp (hdef hen)).2) hrespB
     have hma := (texecE_sound L resps ⟨s.vars, s.clock, s.ok⟩ s.mem a en off hca).1
-    refine ⟨by simp [texecE, checkRam_append, hca, hma, hcb], fun hen => ?_⟩
-    simp [texecE, FExp.eval, hva hen, hvb hen]
+    exact ⟨by simp [texecE, checkRam_append, hca, hma, hcb], fun hen => by simp [texecE, FExp.eval, hva hen, hvb hen]⟩
   | .cmp c a b, en, off, hdef, hresp => by
-    have hdefA : en = true → (a.eval L s).2 = true := fun hen => by
-      have h := hdef hen; simp only [FExp.eval, Bool.and_eq_true] at h; exact h.1
-    have hdefB : en = true → (b.eval L s).2 = true := fun hen => by
-      have h := hdef hen; simp only [FExp.eval, Bool.and_eq_true] at h; exact h.2
-    have hrespA : ∀ i, i < a.loads → resps (off + i) = (honestRespsE L s a).getD i 0 := fun i hi => by
-      rw [hresp i (by simp [FExp.loads]; omega)]
-      exact getD_append_left 0 _ _ i (by rw [honestRespsE_length]; exact hi)
-    have hrespB : ∀ i, i < b.loads → resps (off + a.loads + i) = (honestRespsE L s b).getD i 0 := fun i hi => by
-      rw [show off + a.loads + i = off + (a.loads + i) by omega, hresp (a.loads + i) (by simp [FExp.loads]; omega),
-        honestRespsE, getD_append_right 0 _ _ (a.loads + i) (by rw [honestRespsE_length]; omega),
-        honestRespsE_length, Nat.add_sub_cancel_left]
-    obtain ⟨hca, hva⟩ := honestRespsE_ok L s resps a en off hdefA hrespA
-    obtain ⟨hcb, hvb⟩ := honestRespsE_ok L s resps b en (off + a.loads) hdefB hrespB
+    obtain ⟨hrespA, hrespB⟩ := honestRespsE_ok_bin L s resps a b en off hresp
+    obtain ⟨hca, hva⟩ := honestRespsE_ok L s resps a en off (fun hen => (Bool.and_eq_true _ _ |>.mp (hdef hen)).1) hrespA
+    obtain ⟨hcb, hvb⟩ := honestRespsE_ok L s resps b en (off + a.loads) (fun hen => (Bool.and_eq_true _ _ |>.mp (hdef hen)).2) hrespB
     have hma := (texecE_sound L resps ⟨s.vars, s.clock, s.ok⟩ s.mem a en off hca).1
-    refine ⟨by simp [texecE, checkRam_append, hca, hma, hcb], fun hen => ?_⟩
-    simp [texecE, FExp.eval, hva hen, hvb hen]
+    exact ⟨by simp [texecE, checkRam_append, hca, hma, hcb], fun hen => by simp [texecE, FExp.eval, hva hen, hvb hen]⟩
   | .shift sh a n, en, off, hdef, hresp => by
     obtain ⟨hca, hva⟩ := honestRespsE_ok L s resps a en off hdef hresp
-    refine ⟨hca, fun hen => by simp [texecE, FExp.eval, hva hen]⟩
+    exact ⟨hca, fun hen => by simp [texecE, FExp.eval, hva hen]⟩
 
 theorem honestResps_length (L : Layout) : ∀ (p : FStmt) (en : Bool) (s : MSt),
     (honestResps L p en s).length = p.ramEvents
@@ -1716,10 +1677,7 @@ theorem trT_runs (nv E m : Nat) (resps : Nat → Word) :
         have hget : (texec resps (.seq a b) en off s).2[j] = (texec resps a en off s).2[j]'(by rw [texec_length]; exact h1) := by
           simp only [texec]; exact List.getElem_append_left (by rw [texec_length]; exact h1)
         rw [hget]
-        exact ⟨by rw [fr2.1 _ (by unfold evBase; omega) (by unfold evBase; omega)]; exact hprev.1,
-          by rw [fr2.1 _ (by unfold evBase; omega) (by unfold evBase; omega)]; exact hprev.2.1,
-          by rw [fr2.1 _ (by unfold evBase; omega) (by unfold evBase; omega)]; exact hprev.2.2.1,
-          by rw [fr2.1 _ (by unfold evBase; omega) (by unfold evBase; omega)]; exact hprev.2.2.2⟩
+        twist_frame_evs fr2.1, hprev with [evBase]
       · have hget : (texec resps (.seq a b) en off s).2[j] =
             (texec resps b en (off + a.ramEvents) (texec resps a en off s).1).2[j - a.ramEvents]'(by rw [texec_length]; omega) := by
           simp only [texec]
@@ -1790,10 +1748,7 @@ theorem trT_runs (nv E m : Nat) (resps : Nat → Word) :
         have heq : ∀ x, evBase nv (off + j) ≤ x → x < evBase nv (off + c.loads) → σ4.vars x = σc.vars x := fun x hx1 hx2 => by
           rw [fr4.1 x (by unfold evBase at *; omega) (by unfold evBase at *; omega),
             fr3.1 x (by unfold evBase at *; omega) hx2, hfr2 x (by unfold nPortsT evBase at *; omega)]
-        exact ⟨by rw [heq _ (by omega) (by unfold evBase; omega)]; exact hprev.1,
-          by rw [heq _ (by omega) (by unfold evBase; omega)]; exact hprev.2.1,
-          by rw [heq _ (by omega) (by unfold evBase; omega)]; exact hprev.2.2.1,
-          by rw [heq _ (by omega) (by unfold evBase; omega)]; exact hprev.2.2.2⟩
+        twist_frame_evs heq, hprev with [evBase]
       · by_cases h2 : j < c.loads + t.ramEvents
         · have hprev := evs3 (j - c.loads) (by rw [texec_length]; omega)
           have hget : (texec resps (.ite c t e) en off s).2[j] =
@@ -1803,10 +1758,7 @@ theorem trT_runs (nv E m : Nat) (resps : Nat → Word) :
               List.getElem_append_right (by rw [texecE_length]; omega)]
             simp [texecE_length]; rfl
           rw [hget, show off + j = off + c.loads + (j - c.loads) by omega]
-          exact ⟨by rw [fr4.1 _ (by unfold evBase; omega) (by unfold evBase; omega)]; exact hprev.1,
-            by rw [fr4.1 _ (by unfold evBase; omega) (by unfold evBase; omega)]; exact hprev.2.1,
-            by rw [fr4.1 _ (by unfold evBase; omega) (by unfold evBase; omega)]; exact hprev.2.2.1,
-            by rw [fr4.1 _ (by unfold evBase; omega) (by unfold evBase; omega)]; exact hprev.2.2.2⟩
+          twist_frame_evs fr4.1, hprev with [evBase]
         · have hget : (texec resps (.ite c t e) en off s).2[j] =
               (texec resps e (en && !nz) (off + c.loads + t.ramEvents)
                 (texec resps t (en && nz) (off + c.loads) s).1).2[j - (c.loads + t.ramEvents)]'(by rw [texec_length]; omega) := by
@@ -1873,10 +1825,7 @@ theorem trT_runs (nv E m : Nat) (resps : Nat → Word) :
               fun k hk1 hk2 => by rw [f2 _ (by unfold evBase; omega)]; exact enc1.resps k hk1 hk2⟩
           · intro j hj
             have hprev := evs1 j hj
-            exact ⟨by rw [f2 _ (by unfold evBase; omega)]; exact hprev.1,
-              by rw [f2 _ (by unfold evBase; omega)]; exact hprev.2.1,
-              by rw [f2 _ (by unfold evBase; omega)]; exact hprev.2.2.1,
-              by rw [f2 _ (by unfold evBase; omega)]; exact hprev.2.2.2⟩
+            twist_frame_evs f2, hprev with [evBase]
           · exact ⟨fun x h1 h2 => by rw [f2 x (by omega), fr1 x (Or.inl h2)],
               fun x h1 _ => by rw [f2 x (by unfold evBase at *; omega), fr1 x (Or.inr h1)]⟩
       | succ n ih =>
@@ -1967,36 +1916,21 @@ theorem trT_runs (nv E m : Nat) (resps : Nat → Word) :
                 fr4.1 x (by unfold evBase at *; omega) hx2,
                 fr3 x (by unfold evBase at *; omega),
                 f2 x (by simp only [enLoop, nPortsT, evBase] at *; omega)]
-            exact ⟨by rw [heq _ (by omega) (by unfold evBase; omega)]; exact hprev.1,
-              by rw [heq _ (by omega) (by unfold evBase; omega)]; exact hprev.2.1,
-              by rw [heq _ (by omega) (by unfold evBase; omega)]; exact hprev.2.2.1,
-              by rw [heq _ (by omega) (by unfold evBase; omega)]; exact hprev.2.2.2⟩
+            twist_frame_evs heq, hprev with [evBase]
           · by_cases h2 : j < c.loads + b.ramEvents
             · have hprev := evs4 (j - c.loads) (by rw [texec_length]; omega)
               have hget : (tloop resps c (texec resps b) b.ramEvents (n + 1) en' off' s').2[j] =
-                  (texec resps b live (off' + c.loads) s1).2[j - c.loads]'(by rw [texec_length]; omega) := by
-                have key : ∀ (l1 l2 l3 : List RamEvent) (h1' : l1.length = c.loads) (h2' : l2.length = b.ramEvents)
-                    (h : j < (l1 ++ l2 ++ l3).length), (l1 ++ l2 ++ l3)[j] = l2[j - c.loads]'(by omega) := by
-                  intro l1 l2 l3 h1' h2' h
-                  rw [List.getElem_append_left (by simp [h1', h2']; omega),
-                    List.getElem_append_right (by omega)]
-                  congr 1; rw [h1']
-                exact key _ _ _ (texecE_length resps en' s' c off') (texec_length resps b live (off' + c.loads) s1) _
+                  (texec resps b live (off' + c.loads) s1).2[j - c.loads]'(by rw [texec_length]; omega) :=
+                getElem_append3_mid _ _ _ (texecE_length resps en' s' c off')
+                  (texec_length resps b live (off' + c.loads) s1) h1 h2 _
               rw [hget, show off' + j = off' + c.loads + (j - c.loads) by omega]
-              exact ⟨by rw [fr5.1 _ (by unfold evBase; omega) (by unfold evBase; omega)]; exact hprev.1,
-                by rw [fr5.1 _ (by unfold evBase; omega) (by unfold evBase; omega)]; exact hprev.2.1,
-                by rw [fr5.1 _ (by unfold evBase; omega) (by unfold evBase; omega)]; exact hprev.2.2.1,
-                by rw [fr5.1 _ (by unfold evBase; omega) (by unfold evBase; omega)]; exact hprev.2.2.2⟩
+              twist_frame_evs fr5.1, hprev with [evBase]
             · have hget : (tloop resps c (texec resps b) b.ramEvents (n + 1) en' off' s').2[j] =
                   (tloop resps c (texec resps b) b.ramEvents n live (off' + c.loads + b.ramEvents)
                     (texec resps b live (off' + c.loads) s1).1).2[j - (c.loads + b.ramEvents)]'(by
-                      rw [tloop_length resps c (texec resps b) b.ramEvents (texec_length resps b)]; omega) := by
-                have key : ∀ (l1 l2 l3 : List RamEvent) (h1' : l1.length = c.loads) (h2' : l2.length = b.ramEvents)
-                    (h : j < (l1 ++ l2 ++ l3).length), (l1 ++ l2 ++ l3)[j] = l3[j - (c.loads + b.ramEvents)]'(by simp at h; omega) := by
-                  intro l1 l2 l3 h1' h2' h
-                  rw [List.getElem_append_right (by simp [h1', h2']; omega)]
-                  congr 1; simp [h1', h2']
-                exact key _ _ _ (texecE_length resps en' s' c off') (texec_length resps b live (off' + c.loads) s1) _
+                      rw [tloop_length resps c (texec resps b) b.ramEvents (texec_length resps b)]; omega) :=
+                getElem_append3_right _ _ _ (texecE_length resps en' s' c off')
+                  (texec_length resps b live (off' + c.loads) s1) h2 _
               rw [hget, show off' + j = off' + c.loads + b.ramEvents + (j - (c.loads + b.ramEvents)) by omega]
               exact evs5 (j - (c.loads + b.ramEvents))
                 (by rw [tloop_length resps c (texec resps b) b.ramEvents (texec_length resps b)]; omega)
@@ -2319,6 +2253,62 @@ theorem wf_ignore_mem (L : Layout) : ∀ p : FStmt, p.WF L ↔ p.WF ⟨L.nvars, 
 
 /-! ## End-to-End Soundness and Completeness Theorems -/
 
+/-- Shared backend-agnostic core soundness theorem: given ANY circuit backend proving
+`(twistRegion L.nvars p).eval (encodeTwistIn ...) = outW`, together with `TwistRealizes` over the
+decoded event ports, `Crep.evaluate p.toCrep` executes cleanly from `memInit` to `memFinal`. -/
+theorem twistRam_of_region_eval (L : Layout) (amb : CrepState) (p : FStmt)
+    (sIn sOut : TSt) (resps : Nat → Word) (memInit : List Word)
+    (tr : Nat → Twist.Cycle Word) (inc : Nat → Word)
+    (hwf : p.WF L) (hinV : sIn.vars.length = L.nvars) (houtV : sOut.vars.length = L.nvars)
+    (hmemLen : memInit.length = L.ncells) (hmemLt : L.ncells < 2 ^ 61)
+    (outW : Fin (nPortsT L.nvars p.ramEvents) → Nat)
+    (hreg : (twistRegion L.nvars p).eval (encodeTwistIn L.nvars p.ramEvents { sIn with ok := true } resps) = outW)
+    (hOutVars : ∀ i (hi : i < L.nvars), outW ⟨i, by unfold nPortsT; omega⟩ = (sOut.vars.getD i 0).toNat)
+    (hOutClk : outW ⟨L.nvars, by unfold nPortsT; omega⟩ = sOut.clock.toNat)
+    (hOutOk : outW ⟨L.nvars + 1, by unfold nPortsT; omega⟩ = 1)
+    (hTwist : TwistRealizes L.base memInit (decodeEvents L.nvars p.ramEvents outW) tr inc) :
+    ∃ memFinal : List Word,
+      memFinal.length = L.ncells ∧
+      MemMatches memFinal (Twist.memAt (fun k => memInit.getD k 0) tr p.ramEvents) ∧
+      Crep.evaluate p.toCrep ((withMem { sIn with ok := true } memInit).toCrep amb L.base) =
+        .ok (none, (withMem { sOut with ok := true } memFinal).toCrep amb L.base) := by
+  have hwf0 := (wf_ignore_mem L p).mp hwf
+  rw [twistRegion_eval L.nvars p { sIn with ok := true } resps hinV hwf0] at hreg
+  have hevsEq : decodeEvents L.nvars p.ramEvents outW = (texec resps p true 0 { sIn with ok := true }).2 := by
+    rw [← hreg]
+    exact decodeEvents_encodeTwistOut L.nvars p.ramEvents _ _ (texec_length resps p true 0 _)
+  rw [hevsEq] at hTwist
+  have ⟨hcheckOk, hmemFinal⟩ := checkRam_of_twistRealizes (by omega) hTwist
+  have hmexec := texec_sound_mexec L resps p true 0 { sIn with ok := true } memInit hcheckOk
+  have hokOut : (texec resps p true 0 { sIn with ok := true }).1.ok = true := by
+    have h := congrFun hreg ⟨L.nvars + 1, by unfold nPortsT; omega⟩
+    rw [hOutOk] at h
+    simp only [encodeTwistOut, show ¬(L.nvars + 1 < L.nvars) by omega,
+      show ¬(L.nvars + 1 = L.nvars) by omega, ↓reduceIte, boolWord_toNat] at h
+    cases hk : (texec resps p true 0 { sIn with ok := true }).1.ok <;> simp [hk] at h ⊢
+  have hvarsEq : (texec resps p true 0 { sIn with ok := true }).1.vars = sOut.vars := by
+    have hlen1 : (texec resps p true 0 { sIn with ok := true }).1.vars.length = L.nvars := by
+      rw [texec_vars_length]; exact hinV
+    apply List.ext_getElem (by omega)
+    intro i h1 h2
+    have hi : i < L.nvars := by omega
+    have h := congrFun hreg ⟨i, by unfold nPortsT; omega⟩
+    rw [hOutVars i hi] at h
+    simp only [encodeTwistOut, hi, ↓reduceIte, BitVec.toNat_inj] at h
+    simpa [List.getD_eq_getElem?_getD, h1, h2] using h
+  have hclkEq : (texec resps p true 0 { sIn with ok := true }).1.clock = sOut.clock := by
+    have h := congrFun hreg ⟨L.nvars, by unfold nPortsT; omega⟩
+    rw [hOutClk] at h
+    simp only [encodeTwistOut, show ¬(L.nvars < L.nvars) by omega, ↓reduceIte, BitVec.toNat_inj] at h
+    exact h
+  have hms := mexec_sound L amb p (withMem { sIn with ok := true } memInit) hwf ⟨hinV, hmemLen⟩
+    (by rw [hmexec]; exact hokOut)
+  rw [hmexec] at hms
+  refine ⟨(checkRam L.base memInit (texec resps p true 0 { sIn with ok := true }).2).1,
+    by rw [checkRam_length]; exact hmemLen, ?_, ?_⟩
+  · simpa [texec_length] using hmemFinal
+  · simpa [withMem, MSt.toCrep, hvarsEq, hclkEq] using hms
+
 /-- **End-to-end Soundness of Twist-RAM Compilation (`F_p` descriptor path).**
 If the compiled memory-free Twist-RAM descriptor for `p` is satisfied on `(sIn, resps) ↦ (sOut, evs)`
 with `sOut.ok = true`, AND the Twist memory-consistency identities (`ReadId ∧ WriteId`) hold over
@@ -2343,45 +2333,12 @@ theorem twistRam_sound (L : Layout) (amb : CrepState) (p : FStmt)
       memFinal.length = L.ncells ∧
       MemMatches memFinal (Twist.memAt (fun k => memInit.getD k 0) tr p.ramEvents) ∧
       Crep.evaluate p.toCrep ((withMem { sIn with ok := true } memInit).toCrep amb L.base) =
-        .ok (none, (withMem { sOut with ok := true } memFinal).toCrep amb L.base) := by
-  have hwf0 := (wf_ignore_mem L p).mp hwf
-  have hreg := compileRegion_sound (twistRegion L.nvars p) (twistRegion_isWord L.nvars p hwf0) hfit
-    _ (encodeTwistIn_lt _ _ _ _) outW houtLt wit hsat
-  rw [twistRegion_eval L.nvars p { sIn with ok := true } resps hinV hwf0] at hreg
-  have hevsEq : decodeEvents L.nvars p.ramEvents outW = (texec resps p true 0 { sIn with ok := true }).2 := by
-    rw [hreg]
-    exact decodeEvents_encodeTwistOut L.nvars p.ramEvents _ _ (texec_length resps p true 0 _)
-  rw [hevsEq] at hTwist
-  have ⟨hcheckOk, hmemFinal⟩ := checkRam_of_twistRealizes (by omega) hTwist
-  have hmexec := texec_sound_mexec L resps p true 0 { sIn with ok := true } memInit hcheckOk
-  have hokOut : (texec resps p true 0 { sIn with ok := true }).1.ok = true := by
-    have h := congrFun hreg ⟨L.nvars + 1, by unfold nPortsT; omega⟩
-    rw [hOutOk] at h
-    simp only [encodeTwistOut, show ¬(L.nvars + 1 < L.nvars) by omega,
-      show ¬(L.nvars + 1 = L.nvars) by omega, ↓reduceIte, boolWord_toNat] at h
-    cases hk : (texec resps p true 0 { sIn with ok := true }).1.ok <;> simp [hk] at h ⊢
-  have hvarsEq : (texec resps p true 0 { sIn with ok := true }).1.vars = sOut.vars := by
-    have hlen1 : (texec resps p true 0 { sIn with ok := true }).1.vars.length = L.nvars := by
-      rw [texec_vars_length]; exact hinV
-    apply List.ext_getElem (by omega)
-    intro i h1 h2
-    have hi : i < L.nvars := by omega
-    have h := congrFun hreg ⟨i, by unfold nPortsT; omega⟩
-    rw [hOutVars i hi] at h
-    simp only [encodeTwistOut, hi, ↓reduceIte, BitVec.toNat_inj] at h
-    simpa [List.getD_eq_getElem?_getD, h1, h2] using h.symm
-  have hclkEq : (texec resps p true 0 { sIn with ok := true }).1.clock = sOut.clock := by
-    have h := congrFun hreg ⟨L.nvars, by unfold nPortsT; omega⟩
-    rw [hOutClk] at h
-    simp only [encodeTwistOut, show ¬(L.nvars < L.nvars) by omega, ↓reduceIte, BitVec.toNat_inj] at h
-    exact h.symm
-  have hms := mexec_sound L amb p (withMem { sIn with ok := true } memInit) hwf ⟨hinV, hmemLen⟩
-    (by rw [hmexec]; exact hokOut)
-  rw [hmexec] at hms
-  refine ⟨(checkRam L.base memInit (texec resps p true 0 { sIn with ok := true }).2).1,
-    by rw [checkRam_length]; exact hmemLen, ?_, ?_⟩
-  · simpa [texec_length] using hmemFinal
-  · simpa [withMem, MSt.toCrep, hvarsEq, hclkEq] using hms
+        .ok (none, (withMem { sOut with ok := true } memFinal).toCrep amb L.base) :=
+  twistRam_of_region_eval L amb p sIn sOut resps memInit tr inc hwf hinV houtV hmemLen hmemLt outW
+    (compileRegion_sound (twistRegion L.nvars p)
+      (twistRegion_isWord L.nvars p ((wf_ignore_mem L p).mp hwf)) hfit
+      _ (encodeTwistIn_lt _ _ _ _) outW houtLt wit hsat).symm
+    hOutVars hOutClk hOutOk hTwist
 
 /-- **End-to-end Soundness of Twist-RAM Compilation (GF(2) binary gate table path).**
 Same theorem for `PanZk.Zkvm.BinaryCircuit.RowSat`: zero `ncells` muxes, checked over GF(2)
@@ -2407,45 +2364,12 @@ theorem twistRam_binary_sound (L : Layout) (amb : CrepState) (p : FStmt)
       memFinal.length = L.ncells ∧
       MemMatches memFinal (Twist.memAt (fun k => memInit.getD k 0) tr p.ramEvents) ∧
       Crep.evaluate p.toCrep ((withMem { sIn with ok := true } memInit).toCrep amb L.base) =
-        .ok (none, (withMem { sOut with ok := true } memFinal).toCrep amb L.base) := by
-  have hwf0 := (wf_ignore_mem L p).mp hwf
-  have hreg := PanZk.Zkvm.BinaryCircuit.binary_region_sound (twistRegion L.nvars p)
-    (twistRegion_isWord L.nvars p hwf0) _ (encodeTwistIn_lt _ _ _ _) outW houtLt o x y hsat hio
-  rw [twistRegion_eval L.nvars p { sIn with ok := true } resps hinV hwf0] at hreg
-  have hevsEq : decodeEvents L.nvars p.ramEvents outW = (texec resps p true 0 { sIn with ok := true }).2 := by
-    rw [hreg]
-    exact decodeEvents_encodeTwistOut L.nvars p.ramEvents _ _ (texec_length resps p true 0 _)
-  rw [hevsEq] at hTwist
-  have ⟨hcheckOk, hmemFinal⟩ := checkRam_of_twistRealizes (by omega) hTwist
-  have hmexec := texec_sound_mexec L resps p true 0 { sIn with ok := true } memInit hcheckOk
-  have hokOut : (texec resps p true 0 { sIn with ok := true }).1.ok = true := by
-    have h := congrFun hreg ⟨L.nvars + 1, by unfold nPortsT; omega⟩
-    rw [hOutOk] at h
-    simp only [encodeTwistOut, show ¬(L.nvars + 1 < L.nvars) by omega,
-      show ¬(L.nvars + 1 = L.nvars) by omega, ↓reduceIte, boolWord_toNat] at h
-    cases hk : (texec resps p true 0 { sIn with ok := true }).1.ok <;> simp [hk] at h ⊢
-  have hvarsEq : (texec resps p true 0 { sIn with ok := true }).1.vars = sOut.vars := by
-    have hlen1 : (texec resps p true 0 { sIn with ok := true }).1.vars.length = L.nvars := by
-      rw [texec_vars_length]; exact hinV
-    apply List.ext_getElem (by omega)
-    intro i h1 h2
-    have hi : i < L.nvars := by omega
-    have h := congrFun hreg ⟨i, by unfold nPortsT; omega⟩
-    rw [hOutVars i hi] at h
-    simp only [encodeTwistOut, hi, ↓reduceIte, BitVec.toNat_inj] at h
-    simpa [List.getD_eq_getElem?_getD, h1, h2] using h.symm
-  have hclkEq : (texec resps p true 0 { sIn with ok := true }).1.clock = sOut.clock := by
-    have h := congrFun hreg ⟨L.nvars, by unfold nPortsT; omega⟩
-    rw [hOutClk] at h
-    simp only [encodeTwistOut, show ¬(L.nvars < L.nvars) by omega, ↓reduceIte, BitVec.toNat_inj] at h
-    exact h.symm
-  have hms := mexec_sound L amb p (withMem { sIn with ok := true } memInit) hwf ⟨hinV, hmemLen⟩
-    (by rw [hmexec]; exact hokOut)
-  rw [hmexec] at hms
-  refine ⟨(checkRam L.base memInit (texec resps p true 0 { sIn with ok := true }).2).1,
-    by rw [checkRam_length]; exact hmemLen, ?_, ?_⟩
-  · simpa [texec_length] using hmemFinal
-  · simpa [withMem, MSt.toCrep, hvarsEq, hclkEq] using hms
+        .ok (none, (withMem { sOut with ok := true } memFinal).toCrep amb L.base) :=
+  twistRam_of_region_eval L amb p sIn sOut resps memInit tr inc hwf hinV houtV hmemLen hmemLt outW
+    (PanZk.Zkvm.BinaryCircuit.binary_region_sound (twistRegion L.nvars p)
+      (twistRegion_isWord L.nvars p ((wf_ignore_mem L p).mp hwf))
+      _ (encodeTwistIn_lt _ _ _ _) outW houtLt o x y hsat hio).symm
+    hOutVars hOutClk hOutOk hTwist
 
 /-- **Completeness of Twist-RAM Compilation.** Any normal `Crep.evaluate` run within loop bounds
 produces honest responses, a satisfying witness of the memory-free descriptor, AND a Twist trace
@@ -2492,7 +2416,7 @@ theorem twistRam_complete (L : Layout) (amb : CrepState) (p : FStmt) (sIn : MSt)
     exact h1.trans hok
   simp [encodeTwistOut, show ¬(L.nvars + 1 < L.nvars) by omega, htok, boolWord_toNat]
 
-/-! ## Teeth and Concrete Gate-Count Win -/
+/-! ## Negative Falsifiers and Concrete Gate-Count Win -/
 
 /-- Simple 1-load program: `x0 := Load 0`. -/
 def load0Prog : FStmt := .assign 0 (.load (.const 0))
@@ -2500,9 +2424,9 @@ def load0Prog : FStmt := .assign 0 (.load (.const 0))
 /-- Conditional load program: `if x1 then x0 := Load 0 else skip`. -/
 def condLoadProg : FStmt := .ite (.var 1) (.assign 0 (.load (.const 0))) .skip
 
-/-- Tooth 1: dropping Twist memory consistency allows a forged load (`99` when cell `0` holds `7`)
-whose input/output ports STILL satisfy `twistRegion`! -/
-#tooth tooth_twist_forged_load_without_consistency :
+/-- Negative falsifier 1: dropping Twist memory consistency allows a forged load (`99` when cell
+`0` holds `7`) whose input/output ports STILL satisfy `twistRegion`! -/
+theorem twist_forged_load_accepted_without_consistency :
     let resps : Nat → Word := fun _ => 99#64
     let sIn : TSt := ⟨[0#64], 0#64, true⟩
     let outW := (twistRegion 1 load0Prog).eval (encodeTwistIn 1 load0Prog.ramEvents sIn resps)
@@ -2512,10 +2436,10 @@ whose input/output ports STILL satisfy `twistRegion`! -/
     (mexec ⟨1, 1, 0#64⟩ load0Prog true ⟨[0#64], [7#64], 0#64, true⟩).vars = [7#64] := by
   decide +kernel
 
-/-- Tooth 2: dropping the `live` guard (treating a live load event as `live = false`) makes
-`checkRam` accept a forged load (`99` when cell `0` holds `7`), whereas the real event has
+/-- Negative falsifier 2: dropping the `live` guard (treating a live load event as `live = false`)
+makes `checkRam` accept a forged load (`99` when cell `0` holds `7`), whereas the real event has
 `live = true` and is rejected by `checkRam`. -/
-#tooth tooth_twist_dropped_live_guard :
+theorem twist_dropped_live_guard_accepts_forged_load :
     let resps : Nat → Word := fun _ => 99#64
     let sIn : TSt := ⟨[0#64, 1#64], 0#64, true⟩
     let outW := (twistRegion 2 condLoadProg).eval (encodeTwistIn 2 condLoadProg.ramEvents sIn resps)
@@ -2546,3 +2470,15 @@ theorem twist_gate_count_beats_mux :
   decide +kernel
 
 end PanZk.Compile.TwistRam
+
+/-- info: 'PanZk.Compile.TwistRam.twistRam_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms PanZk.Compile.TwistRam.twistRam_sound
+
+/-- info: 'PanZk.Compile.TwistRam.twistRam_binary_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms PanZk.Compile.TwistRam.twistRam_binary_sound
+
+/-- info: 'PanZk.Compile.TwistRam.twistRam_complete' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms PanZk.Compile.TwistRam.twistRam_complete

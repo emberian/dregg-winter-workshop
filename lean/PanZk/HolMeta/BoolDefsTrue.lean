@@ -1,313 +1,135 @@
 import PanZk.HolMeta.BaseModel
 import PanZk.HolMeta.BoolDefsAx
+import PanZk.Tactics.HolMetaTac
 
 /-!
-`bool_defs`' axioms are true in the base, and so is every article that
-links with only those axioms open.
+`bool_defs`' axioms are true in the standard HOL base, and so is every constant-definition-only
+article closure that links via `linkValidate` with only those axioms open.
 
-`StdBase N` says a model reads the base constants standardly at their
-standard types. Each of the 13 open axioms of `bool_defs`, as generated
-into `BoolDefsAx.lean`, holds in every such model (`ax0_true` ..
-`ax12_true`): their denotations reduce to statements of Lean's logic,
-proved with function and propositional extensionality, excluded middle
-and `Classical.epsilon_spec`. The base's model of definitions reads the
-constants so (`stdBase_tdModel`), and so does every reindexing of a model
-that does (`StdBase.reindex`), hence `boolDefs_sat`: the axioms hold at
-every type instance and under every valuation.
-
-`linked_bool`: when the verified link check succeeds and every axiom it
-leaves open is one of these (`baseOpenB`, a computation), every export of
-every article holds in the base's model, as a sequent: its own hypotheses
-stay hypotheses, and nothing else is assumed. For a particular article the
-hypotheses of `linked_bool` are computations; `panzk-art --link` runs the
-compiled code of those same functions on the article and reports whether
-they succeed. No kernel-checked certificate of that run is produced.
+* `StdBase N` (defined in `BaseModel.lean`) says a model reads the 9 HOL base constants
+  (`T`, `F`, `~`, `/\`, `\/`, `==>`, `!`, `?`, `@`) standardly at their standard types.
+* Each of the 13 open axioms of `bool_defs.ot.art` (`BoolDefs.ax0 .. ax12`) holds in every
+  `StdBase` model (`ax0_true .. ax12_true`), proved via `PanZk.Tactics.HolMetaTac`'s
+  `derive_hol_wt` and `hol_std_denote` tactics.
+* `stdBase_tdModel` and `StdBase.reindex` give `boolDefs_sat`: the 13 axioms hold in
+  `tdModel holBase V` at every type instance and under every valuation.
+* **Exact scope & non-instance behavior**:
+  - Within an article, `constTypeOk` enforces `InstE` for every defined constant (`.def`/`.abs`/`.rep`)
+    and every `primPat` base constant, while imported `.undef` non-base constants are unconstrained
+    until linking. On any non-instance type `T`, `dval` and `holConst` explicitly fall back to an
+    arbitrary element (`DefModel.dval_eq_fallback_of_not_inst`, `BaseModel.holConst_fallback_of_none`;
+    see `DefModel.nonInstance_dval_ignores_definition`).
+  - `linked_bool` covers the **constant-definition-only syntactic relabeling** linker
+    (`LinkCheck.linkValidate` over `tdModel holBase V`, which rejects `defineTypeOp` type
+    definitions). It additionally guarantees (`InstAt (envOf L)` AND `PrimInstAt`) that every
+    defined AND primitive/base constant leaf in every exported theorem occurs at an instance of its
+    generic type, so neither `dval` nor `holConst` ever hits a non-instance fallback.
+  - For multi-article closures with `defineTypeOp` type definitions (such as the 99 Pancake
+    articles and 8 Candle articles), `panzk-art --link` runs the full provenance-blind semantic
+    linker `LinkFastSem.linkFastSem` over `linkModel (eLD Dx) V` (`LinkFastSem.linkFastSem_bool`
+    and `LinkFastSem.linkFastSem_residual_sound`), NOT `linkValidate`.
 -/
 
 namespace PanZk.HolMeta
 
-open PanZk.OpenTheory BaseTerms
+open PanZk.OpenTheory BaseTerms PanZk.Tactics.HolMetaTac
 open Classical
-
-/-- A model reads the base constants standardly, at their standard types. -/
-structure StdBase (N : Model) : Prop where
-  sT : HEq (N.const tName .undef (boolAt 0)) True
-  sF : HEq (N.const fName .undef (boolAt 0)) False
-  sNot : HEq (N.const notName .undef (arrowAt 0 (boolAt 0) (boolAt 0))) Not
-  sAnd : HEq (N.const andName .undef (arrowAt 0 (boolAt 0) (arrowAt 0 (boolAt 0) (boolAt 0)))) And
-  sOr : HEq (N.const orName .undef (arrowAt 0 (boolAt 0) (arrowAt 0 (boolAt 0) (boolAt 0)))) Or
-  sImp : HEq (N.const impName .undef (arrowAt 0 (boolAt 0) (arrowAt 0 (boolAt 0) (boolAt 0))))
-    (fun a b : Prop => a → b)
-  sAll : ∀ α, HEq (N.const allName .undef (arrowAt 0 (arrowAt 0 α (boolAt 0)) (boolAt 0)))
-    (fun P : semTy N.var N.op α → Prop => ∀ x, P x)
-  sEx : ∀ α, HEq (N.const exName .undef (arrowAt 0 (arrowAt 0 α (boolAt 0)) (boolAt 0)))
-    (fun P : semTy N.var N.op α → Prop => ∃ x, P x)
-  sSel : ∀ α, ∃ inst : Nonempty (semTy N.var N.op α),
-    HEq (N.const selName .undef (arrowAt 0 (arrowAt 0 α (boolAt 0)) α))
-      (fun P => @Classical.epsilon _ inst P)
-
-/-- The standard readings, with the constants' names written out. -/
-theorem StdBase.lit {N : Model} (h : StdBase N) :
-    (N.const ⟨["HOL4", "bool", "T"]⟩ .undef (boolAt 0) : Prop) = True ∧
-    (N.const ⟨["HOL4", "bool", "F"]⟩ .undef (boolAt 0) : Prop) = False ∧
-    (N.const ⟨["HOL4", "bool", "~"]⟩ .undef (arrowAt 0 (boolAt 0) (boolAt 0)) : Prop → Prop) = Not ∧
-    (N.const ⟨["HOL4", "bool", "/\\"]⟩ .undef (arrowAt 0 (boolAt 0) (arrowAt 0 (boolAt 0) (boolAt 0))) :
-      Prop → Prop → Prop) = And ∧
-    (N.const ⟨["HOL4", "bool", "\\/"]⟩ .undef (arrowAt 0 (boolAt 0) (arrowAt 0 (boolAt 0) (boolAt 0))) :
-      Prop → Prop → Prop) = Or ∧
-    (N.const ⟨["HOL4", "min", "==>"]⟩ .undef (arrowAt 0 (boolAt 0) (arrowAt 0 (boolAt 0) (boolAt 0))) :
-      Prop → Prop → Prop) = (fun a b => a → b) ∧
-    (∀ α, (N.const ⟨["HOL4", "bool", "!"]⟩ .undef (arrowAt 0 (arrowAt 0 α (boolAt 0)) (boolAt 0)) :
-      (semTy N.var N.op α → Prop) → Prop) = fun P => ∀ x, P x) ∧
-    (∀ α, (N.const ⟨["HOL4", "bool", "?"]⟩ .undef (arrowAt 0 (arrowAt 0 α (boolAt 0)) (boolAt 0)) :
-      (semTy N.var N.op α → Prop) → Prop) = fun P => ∃ x, P x) ∧
-    (∀ α i j k, (N.const ⟨["="]⟩ .undef (arrowAt i α (arrowAt j α (boolAt k))) :
-      semTy N.var N.op α → semTy N.var N.op α → Prop) = fun x y => x = y) :=
-  ⟨eq_of_heq h.sT, eq_of_heq h.sF, eq_of_heq h.sNot, eq_of_heq h.sAnd, eq_of_heq h.sOr,
-    eq_of_heq h.sImp, fun α => eq_of_heq (h.sAll α), fun α => eq_of_heq (h.sEx α),
-    fun α i j k => N.eqStd α i j k⟩
 
 theorem envGet_head {V : VarInterp} {O : OpInterp} {ty : HolType} {Γ : List HolType}
     (v : semTy V O ty) (ρ : Env V O Γ) (h : (ty :: Γ)[0]? = some ty) :
     envGet (ty :: Γ) (v, ρ) 0 ty h = v := rfl
 
-open BoolDefs in
-def wtAx0 : Wt [] ax0 bo := by
-  dsimp only [ax0, cn, ap, lm, bv]
-  repeat (first | exact Wt.bvar _ _ _ _ rfl | apply Wt.app | apply Wt.abs | apply Wt.const | apply Wt.fvar)
+section BoolDefsProofs
+open BoolDefs
 
-open BoolDefs in
+def wtAx0 : Wt [] ax0 bo := by derive_hol_wt [ax0]
+def wtAx1 : Wt [] ax1 bo := by derive_hol_wt [ax1]
+def wtAx2 : Wt [] ax2 bo := by derive_hol_wt [ax2]
+def wtAx3 : Wt [] ax3 bo := by derive_hol_wt [ax3]
+def wtAx4 : Wt [] ax4 bo := by derive_hol_wt [ax4]
+def wtAx5 : Wt [] ax5 bo := by derive_hol_wt [ax5]
+def wtAx6 : Wt [] ax6 bo := by derive_hol_wt [ax6]
+def wtAx7 : Wt [] ax7 bo := by derive_hol_wt [ax7]
+def wtAx8 : Wt [] ax8 bo := by derive_hol_wt [ax8]
+def wtAx9 : Wt [] ax9 bo := by derive_hol_wt [ax9]
+def wtAx10 : Wt [] ax10 bo := by derive_hol_wt [ax10]
+def wtAx11 : Wt [] ax11 bo := by derive_hol_wt [ax11]
+def wtAx12 : Wt [] ax12 bo := by derive_hol_wt [ax12]
+
 theorem ax0_true {N : Model} (h : StdBase N) : holds N wtAx0 () := by
-  unfold holds
-  obtain ⟨eT, -⟩ := h.lit
-  simp only [wtAx0, id, denote, bo]
-  simp only [eT]
+  hol_std_denote h [wtAx0]
 
-open BoolDefs in
-def wtAx1 : Wt [] ax1 bo := by
-  dsimp only [ax1, cn, ap, lm, bv]
-  repeat (first | exact Wt.bvar _ _ _ _ rfl | apply Wt.app | apply Wt.abs | apply Wt.const | apply Wt.fvar)
-
-open BoolDefs in
 theorem ax1_true {N : Model} (h : StdBase N) : holds N wtAx1 () := by
-  unfold holds
-  obtain ⟨eT, eF, eN, eA, eO, eI, eAll, eEx, eEq⟩ := h.lit
-  simp only [wtAx1, id, denote, ar, bo, tv, envWith]
-  simp only [eEq, eAll, eEx, eT, eF, eN, eA, eO, eI]
-  simp only [envGet]
+  hol_std_denote h [wtAx1]
   funext a b
-  exact propext ⟨fun f => propext ⟨And.left, fun ha => ⟨ha, f ha⟩⟩,
-    fun e ha => (cast e.symm ha).2⟩
+  exact propext ⟨fun f => propext ⟨And.left, fun ha => ⟨ha, f ha⟩⟩, fun e ha => (cast e.symm ha).2⟩
 
-open BoolDefs in
-def wtAx2 : Wt [] ax2 bo := by
-  dsimp only [ax2, cn, ap, lm, bv]
-  repeat (first | exact Wt.bvar _ _ _ _ rfl | apply Wt.app | apply Wt.abs | apply Wt.const | apply Wt.fvar)
-
-open BoolDefs in
 theorem ax2_true {N : Model} (h : StdBase N) : holds N wtAx2 () := by
-  unfold holds
-  obtain ⟨eT, eF, eN, eA, eO, eI, eAll, eEx, eEq⟩ := h.lit
-  simp only [wtAx2, id, denote, ar, bo, tv, envWith]
-  simp only [eEq, eAll, eEx, eT, eF, eN, eA, eO, eI]
-  simp only [envGet]
+  hol_std_denote h [wtAx2]
   funext P
   exact propext ⟨fun hP => funext fun x => eq_true (hP x), fun hP x => by rw [hP]; trivial⟩
 
-open BoolDefs in
-def wtAx3 : Wt [] ax3 bo := by
-  dsimp only [ax3, cn, ap, lm, bv]
-  repeat (first | exact Wt.bvar _ _ _ _ rfl | apply Wt.app | apply Wt.abs | apply Wt.const | apply Wt.fvar)
-
-open BoolDefs in
 theorem ax3_true {N : Model} (h : StdBase N) : holds N wtAx3 () := by
-  unfold holds
-  obtain ⟨eT, eF, eN, eA, eO, eI, eAll, eEx, eEq⟩ := h.lit
-  simp only [wtAx3, id, denote, ar, bo, tv, envWith]
-  simp only [eEq, eAll, eEx, eT, eF, eN, eA, eO, eI]
-  simp only [envGet]
+  hol_std_denote h [wtAx3]
   funext a b
   refine propext ⟨fun ⟨ha, hb⟩ => ?_, fun e => ?_⟩
-  · funext f
-    rw [eq_true ha, eq_true hb]
-  · have h₁ : a = True := congrFun e (fun x _ => x)
-    have h₂ : b = True := congrFun e (fun _ y => y)
-    exact ⟨of_eq_true h₁, of_eq_true h₂⟩
+  · funext f; rw [eq_true ha, eq_true hb]
+  · exact ⟨of_eq_true (congrFun e fun x _ => x), of_eq_true (congrFun e fun _ y => y)⟩
 
-open BoolDefs in
-def wtAx4 : Wt [] ax4 bo := by
-  dsimp only [ax4, cn, ap, lm, bv]
-  repeat (first | exact Wt.bvar _ _ _ _ rfl | apply Wt.app | apply Wt.abs | apply Wt.const | apply Wt.fvar)
-
-open BoolDefs in
 theorem ax4_true {N : Model} (h : StdBase N) : holds N wtAx4 () := by
-  unfold holds
-  obtain ⟨eT, eF, eN, eA, eO, eI, eAll, eEx, eEq⟩ := h.lit
-  simp only [wtAx4, id, denote, ar, bo, tv, envWith]
-  simp only [eEq, eAll, eEx, eT, eF, eN, eA, eO, eI]
-  simp only [envGet]
+  hol_std_denote h [wtAx4]
   intro f g
   exact propext ⟨fun e x => e ▸ rfl, funext⟩
 
-open BoolDefs in
-def wtAx5 : Wt [] ax5 bo := by
-  dsimp only [ax5, cn, ap, lm, bv]
-  repeat (first | exact Wt.bvar _ _ _ _ rfl | apply Wt.app | apply Wt.abs | apply Wt.const | apply Wt.fvar)
-
-open BoolDefs in
 theorem ax5_true {N : Model} (h : StdBase N) : holds N wtAx5 () := by
-  unfold holds
-  obtain ⟨eT, eF, eN, eA, eO, eI, eAll, eEx, eEq⟩ := h.lit
-  simp only [wtAx5, id, denote, ar, bo, tv, envWith]
-  simp only [eEq, eAll, eEx, eT, eF, eN, eA, eO, eI]
-  simp only [envGet]
+  hol_std_denote h [wtAx5]
   funext P
   exact propext ⟨fun ⟨x, hx⟩ q hq => hq x hx, fun hq => hq _ fun x hx => ⟨x, hx⟩⟩
 
-open BoolDefs in
-def wtAx6 : Wt [] ax6 bo := by
-  dsimp only [ax6, cn, ap, lm, bv]
-  repeat (first | exact Wt.bvar _ _ _ _ rfl | apply Wt.app | apply Wt.abs | apply Wt.const | apply Wt.fvar)
-
-open BoolDefs in
 theorem ax6_true {N : Model} (h : StdBase N) : holds N wtAx6 () := by
-  unfold holds
-  obtain ⟨eT, eF, eN, eA, eO, eI, eAll, eEx, eEq⟩ := h.lit
-  simp only [wtAx6, id, denote, ar, bo, tv, envWith]
-  simp only [eEq, eAll, eEx, eT, eF, eN, eA, eO, eI]
-  simp only [envGet]
+  hol_std_denote h [wtAx6]
   intro t
   exact propext ⟨fun e ht => cast e.symm ht, fun ht => propext ⟨False.elim, ht⟩⟩
 
-open BoolDefs in
-def wtAx7 : Wt [] ax7 bo := by
-  dsimp only [ax7, cn, ap, lm, bv]
-  repeat (first | exact Wt.bvar _ _ _ _ rfl | apply Wt.app | apply Wt.abs | apply Wt.const | apply Wt.fvar)
-
-open BoolDefs in
 theorem ax7_true {N : Model} (h : StdBase N) : holds N wtAx7 () := by
-  unfold holds
-  obtain ⟨eT, eF, eN, eA, eO, eI, eAll, eEx, eEq⟩ := h.lit
-  simp only [wtAx7, id, denote, ar, bo, tv, envWith]
-  simp only [eEq, eAll, eEx, eT, eF, eN, eA, eO, eI]
-  simp only [envGet]
+  hol_std_denote h [wtAx7]
   intro P
   exact propext ⟨fun hn x hx => hn ⟨x, hx⟩, fun hn ⟨x, hx⟩ => hn x hx⟩
 
-open BoolDefs in
-def wtAx8 : Wt [] ax8 bo := by
-  dsimp only [ax8, cn, ap, lm, bv]
-  repeat (first | exact Wt.bvar _ _ _ _ rfl | apply Wt.app | apply Wt.abs | apply Wt.const | apply Wt.fvar)
-
-open BoolDefs in
 theorem ax8_true {N : Model} (h : StdBase N) : holds N wtAx8 () := by
-  unfold holds
-  obtain ⟨eT, eF, eN, eA, eO, eI, eAll, eEx, eEq⟩ := h.lit
-  simp only [wtAx8, id, denote, ar, bo, tv, envWith]
-  simp only [eEq, eAll, eEx, eT, eF, eN, eA, eO, eI]
-  simp only [envGet]
+  hol_std_denote h [wtAx8]
   intro x y
   exact propext ⟨Eq.symm, Eq.symm⟩
 
-open BoolDefs in
-def wtAx9 : Wt [] ax9 bo := by
-  dsimp only [ax9, cn, ap, lm, bv]
-  repeat (first | exact Wt.bvar _ _ _ _ rfl | apply Wt.app | apply Wt.abs | apply Wt.const | apply Wt.fvar)
-
-open BoolDefs in
 theorem ax9_true {N : Model} (h : StdBase N) : holds N wtAx9 () := by
-  unfold holds
-  obtain ⟨eT, eF, eN, eA, eO, eI, eAll, eEx, eEq⟩ := h.lit
-  simp only [wtAx9, id, denote, ar, bo, tv, envWith]
-  simp only [eEq, eAll, eEx, eT, eF, eN, eA, eO, eI]
-  simp only [envGet]
+  hol_std_denote h [wtAx9]
   intro t
   exact propext ⟨fun e => cast e trivial, fun ht => (eq_true ht).symm⟩
 
-open BoolDefs in
-def wtAx10 : Wt [] ax10 bo := by
-  dsimp only [ax10, cn, ap, lm, bv]
-  repeat (first | exact Wt.bvar _ _ _ _ rfl | apply Wt.app | apply Wt.abs | apply Wt.const | apply Wt.fvar)
-
-open BoolDefs in
 theorem ax10_true {N : Model} (h : StdBase N) : holds N wtAx10 () := by
-  unfold holds
-  obtain ⟨eT, eF, eN, eA, eO, eI, eAll, eEx, eEq⟩ := h.lit
-  obtain ⟨inst, hs⟩ := h.sSel (tv "A")
-  have eS := eq_of_heq hs
-  simp only [selName, tv] at eS
-  simp only [wtAx10, id, denote, ar, bo, tv, envWith]
-  simp only [eEq, eAll, eEx, eT, eF, eN, eA, eO, eI, eS]
-  simp only [envGet]
+  hol_std_denote h [wtAx10]
   intro P x hx
   exact Classical.epsilon_spec ⟨x, hx⟩
 
-open BoolDefs in
-def wtAx11 : Wt [] ax11 bo := by
-  dsimp only [ax11, cn, ap, lm, bv]
-  repeat (first | exact Wt.bvar _ _ _ _ rfl | apply Wt.app | apply Wt.abs | apply Wt.const | apply Wt.fvar)
-
-open BoolDefs in
 theorem ax11_true {N : Model} (h : StdBase N) : holds N wtAx11 () := by
-  unfold holds
-  obtain ⟨eT, eF, eN, eA, eO, eI, eAll, eEx, eEq⟩ := h.lit
-  simp only [wtAx11, id, denote, ar, bo, tv, envWith]
-  simp only [eEq, eAll, eEx, eT, eF, eN, eA, eO, eI]
-  simp only [envGet]
+  hol_std_denote h [wtAx11]
   intro t
   rcases Classical.em t with ht | ht
   · exact Or.inl (eq_true ht)
   · exact Or.inr (eq_false ht)
 
-open BoolDefs in
-def wtAx12 : Wt [] ax12 bo := by
-  dsimp only [ax12, cn, ap, lm, bv]
-  repeat (first | exact Wt.bvar _ _ _ _ rfl | apply Wt.app | apply Wt.abs | apply Wt.const | apply Wt.fvar)
-
-open BoolDefs in
 theorem ax12_true {N : Model} (h : StdBase N) : holds N wtAx12 () := by
-  unfold holds
-  obtain ⟨eT, eF, eN, eA, eO, eI, eAll, eEx, eEq⟩ := h.lit
-  simp only [wtAx12, id, denote, ar, bo, tv, envWith]
-  simp only [eEq, eAll, eEx, eT, eF, eN, eA, eO, eI]
-  simp only [envGet]
+  hol_std_denote h [wtAx12]
   funext a b
   exact propext ⟨fun h r f g => h.elim f g, fun h => h _ Or.inl Or.inr⟩
 
+end BoolDefsProofs
 
 /-! ## The base's model reads the constants standardly -/
 
-theorem stdBase_tdModel (V : NeVar) : StdBase (tdModel holBase V) := by
-  let O := opOf (tdD holBase)
-  let hO := opOf_ne (tdD holBase)
-  have val : ∀ {n : OTName} {T : HolType} {v : semTy V.1 O T},
-      holAt? V.1 O (semTy_nonempty V.1 O V.2 hO) n T = some v →
-      HEq ((tdModel holBase V).const n .undef T) v :=
-    fun h => heq_of_eq (holConst_val V O hO h)
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, fun α => ?_, fun α => ?_, fun α => ?_⟩
-  · exact val (v := show semTy V.1 O (boolAt 0) from True)
-      (by rw [holAt?_T]; exact c0At?_std _ _ _ 0)
-  · exact val (v := show semTy V.1 O (boolAt 0) from False)
-      (by rw [holAt?_F]; exact c0At?_std _ _ _ 0)
-  · exact val (v := show semTy V.1 O (arrowAt 0 (boolAt 0) (boolAt 0)) from Not)
-      (by rw [holAt?_not]; exact c1At?_std _ _ _ 0 0 0)
-  · exact val (v := show semTy V.1 O (arrowAt 0 (boolAt 0) (arrowAt 0 (boolAt 0) (boolAt 0))) from And)
-      (by rw [holAt?_and]; exact c2At?_std _ _ _ 0 0 0 0 0)
-  · exact val (v := show semTy V.1 O (arrowAt 0 (boolAt 0) (arrowAt 0 (boolAt 0) (boolAt 0))) from Or)
-      (by rw [holAt?_or]; exact c2At?_std _ _ _ 0 0 0 0 0)
-  · exact val (v := show semTy V.1 O (arrowAt 0 (boolAt 0) (arrowAt 0 (boolAt 0) (boolAt 0))) from
-        fun a b : Prop => a → b)
-      (by rw [holAt?_imp]; exact c2At?_std _ _ _ 0 0 0 0 0)
-  · exact val (v := show semTy V.1 O (arrowAt 0 (arrowAt 0 α (boolAt 0)) (boolAt 0)) from
-        fun P : semTy V.1 O α → Prop => ∀ x, P x)
-      (by rw [holAt?_all]; exact cqAt?_std _ _ (fun A P => ∀ x : A, P x) _ 0 0 0 0)
-  · exact val (v := show semTy V.1 O (arrowAt 0 (arrowAt 0 α (boolAt 0)) (boolAt 0)) from
-        fun P : semTy V.1 O α → Prop => ∃ x, P x)
-      (by rw [holAt?_ex]; exact cqAt?_std _ _ (fun A P => ∃ x : A, P x) _ 0 0 0 0)
-  · exact ⟨semTy_nonempty V.1 O V.2 hO α, val
-      (v := show semTy V.1 O (arrowAt 0 (arrowAt 0 α (boolAt 0)) α) from
-        fun P => @Classical.epsilon _ (semTy_nonempty V.1 O V.2 hO α) P)
-      (by rw [holAt?_sel]; exact selAt?_std _ _ _ _ 0 0 0)⟩
+theorem stdBase_tdModel (V : NeVar) : StdBase (tdModel holBase V) :=
+  stdBase_of_holAt (tdModel holBase V) (semTy_nonempty V.1 (opOf (tdD holBase)) V.2 (opOf_ne (tdD holBase)))
+    fun _ h => heq_of_eq (holConst_val V (opOf (tdD holBase)) (opOf_ne (tdD holBase)) h)
 
 theorem heq_q' (q : (A : Type) → (A → Prop) → Prop) {A A' : Type} (h : A = A') :
     HEq (fun P : A → Prop => q A P) (fun P : A' → Prop => q A' P) := by
@@ -391,6 +213,45 @@ theorem relTm_fixed (E : DefEnv) : (t : Term) →
   | .mk _ (.abs _ x _), h => by
     simp only [relTm, relTKind, relTm_fixed E x h.2]
 
+/-- Every leaf constant (whether defined in `E` OR a primitive/base `.undef` constant OR an
+article-local `.def`/`.abs`/`.rep`) occurs at an instance of its generic type (`InstE n p ty`),
+guaranteeing that neither `dval` nor `holConst` hits a non-instance fallback on `t`. -/
+def AllConstInst (t : Term) : Prop :=
+  leafAll (fun n p ty => InstE n p ty) (fun _ _ => True) (fun _ => True) t
+
+theorem allConstInst_of_dOk : (t : Term) → DOk t → AllConstInst t
+  | .mk _ (.const _ _ _), h => h.1
+  | .mk _ (.fvar _ _), _ => trivial
+  | .mk _ (.bvar _ _), _ => trivial
+  | .mk _ (.app f a _), h => ⟨allConstInst_of_dOk f h.1, allConstInst_of_dOk a h.2⟩
+  | .mk _ (.abs _ x _), h => ⟨trivial, allConstInst_of_dOk x h⟩
+
+theorem allConstInst_relTm {E : DefEnv} :
+    (t : Term) → AllConstInst t → InstAt E (relTm E t) → AllConstInst (relTm E t)
+  | .mk _ (.const n p ty), ht, hi => by
+    simp only [relTm, relTKind, AllConstInst] at hi ⊢
+    cases hE : E n with
+    | some r =>
+      simp only [hE] at hi ⊢
+      exact hi (by simp [hE])
+    | none =>
+      simp only [hE] at hi ⊢
+      cases p with
+      | undef => exact ht
+      | «def» rhs =>
+        obtain ⟨σ, hσ⟩ := ht
+        exact ⟨σ, by show tySubst σ (relTm E rhs).typeOf = ty; rw [relTm_typeOf]; exact hσ⟩
+      | abs tn tp => exact ht
+      | rep tn tp => exact ht
+  | .mk _ (.fvar _ _), _, _ => trivial
+  | .mk _ (.bvar _ _), _, _ => trivial
+  | .mk _ (.app f a _), ht, hi => by
+    simp only [relTm, relTKind, AllConstInst, leafAll, InstAt] at ht hi ⊢
+    exact ⟨allConstInst_relTm f ht.1 hi.1, allConstInst_relTm a ht.2 hi.2⟩
+  | .mk _ (.abs _ x _), ht, hi => by
+    simp only [relTm, relTKind, AllConstInst, leafAll, InstAt] at ht hi ⊢
+    exact ⟨trivial, allConstInst_relTm x ht.2 hi.2⟩
+
 /-- Every open axiom is one of `bool_defs`' axioms, with no hypotheses, and
 no constant of those axioms is in the definition list. -/
 def baseOpenB (L : List (OTName × Term)) (U : List Ax) : Bool :=
@@ -400,12 +261,12 @@ def baseOpenB (L : List (OTName × Term)) (U : List Ax) : Bool :=
     leafAllB (fun n p _ => (match p with | .undef => true | _ => false) && !(L.any (·.1 == n)))
       (fun _ _ => true) (fun _ => true) b
 
-/-- Articles that link with only `bool_defs`' axioms open are true. Every
-export of every article, relabeled by the environment of `L`, holds in the
-base's model of definitions at every instance and under every valuation,
-each constant the environment names is the definition an export records,
-and occurs in every export at an instance of that definition's type. The
-hypotheses are all checked by computation. -/
+/-- Constant-definition-only syntactic-relabeling linking soundness when all open axioms are in
+`bool_defs`. Every export of every article, relabeled by `envOf L`, holds in `tdModel holBase V`
+at every type instance and under every valuation, each constant in `envOf L` matches a recorded
+definition, and every defined constant occurs at an instance of its definition's type (`InstAt`).
+(For full `cdef` + `tdef` closures as run by `panzk-art --link`, see `LinkFastSem.linkFastSem_bool`
+and `LinkFastSem.linkFastSem_residual_sound`.) -/
 theorem linked_bool {arts : List (String × Report)}
     (hchk : ∀ p, p ∈ arts → checkText p.1 = .ok p.2) {L : List (OTName × Term)} {U : List Ax}
     (hv : linkValidate L (arts.map Prod.snd) = some U) (hb : baseOpenB L U = true) (V : NeVar) :
@@ -434,4 +295,39 @@ theorem linked_bool {arts : List (String × Report)}
   rw [hq']
   exact sat_mem (boolDefs_sat V) (List.mem_map_of_mem (f := fun b => (([] : List Term), b)) hbm)
 
+/-- Strengthening of `linked_bool`: EVERY constant leaf (both defined constants in `envOf L` AND
+base/primitive constants from `primPat`) in every relabeled export satisfies `AllConstInst`,
+guaranteeing that `dval` and `holConst` never hit their non-instance fallback on any exported
+theorem. -/
+theorem linked_bool_no_fallback {arts : List (String × Report)}
+    (hchk : ∀ p, p ∈ arts → checkText p.1 = .ok p.2) {L : List (OTName × Term)} {U : List Ax}
+    (hv : linkValidate L (arts.map Prod.snd) = some U) (hb : baseOpenB L U = true) :
+    ∀ p, p ∈ arts → ∀ th, th ∈ p.2.exports →
+      AllConstInst (relThm (envOf L) th).2 ∧
+      ∀ h, h ∈ (relThm (envOf L) th).1 → AllConstInst h := by
+  have hInst := (linked_bool hchk hv hb ⟨fun _ => PUnit, fun _ => ⟨PUnit.unit⟩⟩).2.2
+  intro p hp th hth
+  obtain ⟨s, hs, hok⟩ := checkText_exports_ok (hchk p hp) th hth
+  obtain ⟨hIc, hIh⟩ := hInst p hp th hth
+  refine ⟨allConstInst_relTm (eraseTm th.concl)
+    (allConstInst_of_dOk _ (dOk_of_image hs _ _ (Nat.le_refl _) hok.concl)) hIc,
+    fun h hh => ?_⟩
+  simp only [relThm, List.map_map, List.mem_map, Function.comp] at hh
+  obtain ⟨h0, hh0, rfl⟩ := hh
+  exact allConstInst_relTm (eraseTm h0)
+    (allConstInst_of_dOk _ (dOk_of_image hs _ _ (Nat.le_refl _) (hok.hyps h0 hh0)))
+    (hIh _ (by simp only [relThm, List.map_map, List.mem_map, Function.comp]; exact ⟨h0, hh0, rfl⟩))
+
 end PanZk.HolMeta
+
+/-- info: 'PanZk.HolMeta.boolDefs_sat' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms PanZk.HolMeta.boolDefs_sat
+
+/-- info: 'PanZk.HolMeta.linked_bool' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms PanZk.HolMeta.linked_bool
+
+/-- info: 'PanZk.HolMeta.linked_bool_no_fallback' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms PanZk.HolMeta.linked_bool_no_fallback

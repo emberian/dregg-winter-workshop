@@ -206,6 +206,63 @@ theorem dval_spec (B : Model) {r : Term} {ty0 : HolType} (w : Wt [] r ty0)
   rw [dval, dif_pos hex]
   exact key _ _ _ (Classical.choose_spec (Classical.choose_spec hex)).2
 
+/-- On a non-instance type `T` (no `ty0` with `Wt [] r ty0` instantiates to `T`), `dval B r T`
+explicitly falls back to `B.const ⟨[]⟩ .undef T` rather than evaluating `r`. -/
+theorem dval_nonInstance_fallback (B : Model) {r : Term} {T : HolType}
+    (h : ¬ ∃ (ty0 : HolType) (σ : String → HolType), Nonempty (Wt [] r ty0) ∧ tySubst σ ty0 = T) :
+    dval B r T = B.const ⟨[]⟩ .undef T := by
+  rw [dval, dite_eq_right h]
+
+/-- If `r` has type `ty0` (`Wt [] r ty0`) and `T` is NOT a type instance of `ty0`, then
+`dval B r T` hits the arbitrary fallback `B.const ⟨[]⟩ .undef T`. -/
+theorem dval_eq_fallback_of_not_inst (B : Model) {r : Term} {ty0 T : HolType}
+    (w : Wt [] r ty0) (hnot : ∀ σ : String → HolType, tySubst σ ty0 ≠ T) :
+    dval B r T = B.const ⟨[]⟩ .undef T := by
+  apply dval_nonInstance_fallback
+  rintro ⟨ty1, σ, ⟨w1⟩, he⟩
+  have hty : ty1 = ty0 := wt_unique w1 w
+  subst hty
+  exact hnot σ he
+
+/-- Falsifier showing why `constTypeOk` / `InstAt` / `InstSigTm` checking is mathematically
+necessary: for `idBool := λx:bool. x : bool → bool`, evaluating `dval` at the non-instance type
+`bool` ignores the definition and takes arbitrary values (`True` vs `False`) depending on the
+base model's fallback constant `⟨[]⟩`. -/
+theorem nonInstance_dval_ignores_definition :
+    let idBool : Term := .mk 0 (.abs (boolAt 0) (.mk 0 (.bvar 0 (boolAt 0))) (arrowAt 0 (boolAt 0) (boolAt 0)))
+    ∃ (B₁ B₂ : Model),
+      B₁.var = B₂.var ∧ B₁.op = B₂.op ∧
+      (dval B₁ idBool (boolAt 0) : Prop) = True ∧
+      (dval B₂ idBool (boolAt 0) : Prop) = False := by
+  intro idBool
+  have wId : Wt [] idBool (arrowAt 0 (boolAt 0) (boolAt 0)) :=
+    Wt.abs [] (.mk 0 (.bvar 0 (boolAt 0))) (boolAt 0) (boolAt 0) 0 0
+      (Wt.bvar [boolAt 0] 0 (boolAt 0) 0 rfl)
+  have hnot : ∀ σ : String → HolType, tySubst σ (arrowAt 0 (boolAt 0) (boolAt 0)) ≠ boolAt 0 := by
+    intro σ h
+    simp [arrowAt, boolAt, tySubst, tySubstList, arrowName, boolName] at h
+  let mkM (P : Prop) : Model :=
+    { var := fun _ => PUnit
+      op := fun _ _ _ => PUnit
+      const := fun n p T =>
+        if h : n = ⟨[]⟩ ∧ p = .undef ∧ T = boolAt 0 then
+          cast (by rw [h.2.2]; rfl) P
+        else
+          match eqAt? (fun _ => PUnit) (fun _ _ _ => PUnit) n p T with
+          | some v => v
+          | none => Classical.choice (semTy_nonempty (fun _ => PUnit) (fun _ _ _ => PUnit)
+              (fun _ => ⟨PUnit.unit⟩) (fun _ _ _ _ => ⟨PUnit.unit⟩) T)
+      fvar := fun _ T => Classical.choice (semTy_nonempty (fun _ => PUnit) (fun _ _ _ => PUnit)
+        (fun _ => ⟨PUnit.unit⟩) (fun _ _ _ _ => ⟨PUnit.unit⟩) T)
+      eqStd := fun α i j k => by
+        have hne : eqName ≠ ⟨[]⟩ := by decide
+        simp only [hne, false_and, ↓reduceDIte, eqAt?_std]; rfl }
+  refine ⟨mkM True, mkM False, rfl, rfl, ?_, ?_⟩
+  · rw [dval_eq_fallback_of_not_inst (mkM True) wId hnot]
+    simp [mkM]; rfl
+  · rw [dval_eq_fallback_of_not_inst (mkM False) wId hnot]
+    simp [mkM]; rfl
+
 /-- The sequent of a constant definition. -/
 def cdefSeq (name : OTName) (rhs : Term) : List Term × Term :=
   ([], semEqTerm (.mk 0 (.const name (.def (eraseTm rhs)) (eraseTy rhs.typeOf)))

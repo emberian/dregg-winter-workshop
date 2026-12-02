@@ -1522,17 +1522,84 @@ def skelKey : Term → UInt64
   | .mk _ (.app f a _) => mixHash 4 (mixHash (skelKey f) (skelKey a))
   | .mk _ (.abs _ x _) => mixHash 5 (skelKey x)
 
-/-- Check whether `y` covers `a` directly by id (fast `O(1)` path) or by type instantiation
-(`tmTyMatchG`, when `y.hs = []` for zero-hypothesis exports). -/
+/-- Match one hypothesis pattern `h'` against the first matching hypothesis in `ahs`, extending `acc`. -/
+def matchHypAnyG (h' : Term) : List Term → List (String × HolType) → Option (List (String × HolType))
+  | [], _ => none
+  | h :: hs, acc =>
+    match tmTyMatchG h' h acc with
+    | some acc' => some acc'
+    | none => matchHypAnyG h' hs acc
+
+/-- Match every hypothesis pattern in `yhs` against hypotheses in `ahs`, threading one consistent
+type substitution `acc`. -/
+def matchHypsG : List Term → List Term → List (String × HolType) → Option (List (String × HolType))
+  | [], _, acc => some acc
+  | h' :: rest, ahs, acc =>
+    match matchHypAnyG h' ahs acc with
+    | some acc1 => matchHypsG rest ahs acc1
+    | none => none
+
+theorem matchHypAnyG_sound {g : Store} (hg : StoreOk g) (h' : Term) (hh'i : tmImage g h')
+    (hh'f : eraseTm h' = forgetAll h') :
+    (ahs : List Term) → (∀ h, h ∈ ahs → tmImage g h ∧ eraseTm h = forgetAll h) →
+    ∀ {acc σ : List (String × HolType)}, AccOk g acc → matchHypAnyG h' ahs acc = some σ →
+    Extends (eraseAcc acc) (eraseAcc σ) ∧ AccOk g σ ∧
+      ∃ h, h ∈ ahs ∧ ∀ σ', Extends (eraseAcc σ) σ' → tmTySubst (substOf σ') (eraseTm h') = eraseTm h
+  | [], _, _, _, _, hm => by simp [matchHypAnyG] at hm
+  | h :: hs, hahs, acc, σ, hacc, hm => by
+    simp only [matchHypAnyG] at hm
+    cases h1 : tmTyMatchG h' h acc with
+    | some acc' =>
+      simp only [h1, Option.some.injEq] at hm; subst hm
+      have hh := hahs h List.mem_cons_self
+      obtain ⟨hExt, hAcc, hSub⟩ := tmTyMatchG_sound hg h' h hh'i hh.1 hh'f hh.2 acc acc' hacc h1
+      exact ⟨hExt, hAcc, h, List.mem_cons_self, hSub⟩
+    | none =>
+      simp only [h1] at hm
+      obtain ⟨hExt, hAcc, h0, hh0, hSub⟩ :=
+        matchHypAnyG_sound hg h' hh'i hh'f hs (fun x hx => hahs x (List.mem_cons_of_mem _ hx)) hacc hm
+      exact ⟨hExt, hAcc, h0, List.mem_cons_of_mem _ hh0, hSub⟩
+
+theorem matchHypsG_sound {g : Store} (hg : StoreOk g) :
+    (yhs ahs : List Term) →
+    (∀ h', h' ∈ yhs → tmImage g h' ∧ eraseTm h' = forgetAll h') →
+    (∀ h, h ∈ ahs → tmImage g h ∧ eraseTm h = forgetAll h) →
+    ∀ {acc σ : List (String × HolType)}, AccOk g acc → matchHypsG yhs ahs acc = some σ →
+    Extends (eraseAcc acc) (eraseAcc σ) ∧ AccOk g σ ∧
+      ∀ h', h' ∈ yhs → ∃ h, h ∈ ahs ∧
+        ∀ σ', Extends (eraseAcc σ) σ' → tmTySubst (substOf σ') (eraseTm h') = eraseTm h
+  | [], _, _, _, acc, σ, hacc, hm => by
+    simp only [matchHypsG, Option.some.injEq] at hm; subst hm
+    exact ⟨Extends.refl _, hacc, fun _ h => absurd h List.not_mem_nil⟩
+  | h' :: rest, ahs, hyhs, hahs, acc, σ, hacc, hm => by
+    simp only [matchHypsG] at hm
+    cases h1 : matchHypAnyG h' ahs acc with
+    | none => simp only [h1] at hm; cases hm
+    | some acc1 =>
+      simp only [h1] at hm
+      have hh' := hyhs h' List.mem_cons_self
+      obtain ⟨hExt1, hAcc1, h0, hh0, hSub1⟩ := matchHypAnyG_sound hg h' hh'.1 hh'.2 ahs hahs hacc h1
+      obtain ⟨hExt2, hAcc2, hSubRest⟩ := matchHypsG_sound hg rest ahs
+        (fun x hx => hyhs x (List.mem_cons_of_mem _ hx)) hahs hAcc1 hm
+      refine ⟨hExt1.trans hExt2, hAcc2, fun x hx => ?_⟩
+      rcases List.mem_cons.mp hx with rfl | hx
+      · exact ⟨h0, hh0, fun σ' hσ' => hSub1 σ' (hExt2.trans hσ')⟩
+      · exact hSubRest x hx
+
+/-- Check whether `y` covers `a` directly by id (fast `O(1)` path) or by polymorphic type
+instantiation (`tmTyMatchG` + `matchHypsG`), supporting BOTH hypothesis-free and multi-hypothesis
+sequents! -/
 def coversSemF (y : XFThm) (a : XFAx) : Bool :=
   (y.c.id == a.c.id && y.hs.all fun h' => a.hs.any fun h => h'.id == h.id) ||
-  (y.hs.isEmpty && (tmTyMatchG y.c a.c []).isSome)
+  match tmTyMatchG y.c a.c [] with
+  | some acc => (matchHypsG y.hs a.hs acc).isSome
+  | none => false
 
 theorem coversSemF_sound {sy sa g : Store} (hg : StoreOk g) {y : XFThm} {a : XFAx}
     (hy : XFThmOk sy g y) (ha : XFAxOk sa g a) (hc : coversSemF y a = true) :
     CoversF (forgetThm y.th) (forgetAx a.ax) := by
   simp only [coversSemF, Bool.or_eq_true, Bool.and_eq_true] at hc
-  rcases hc with ⟨hcid, hhs⟩ | ⟨hempty, hmatch⟩
+  rcases hc with ⟨hcid, hhs⟩ | hpoly
   · -- Exact match: use `σ0`!
     refine ⟨σ0, ?_, ?_⟩
     · have he := (id_eq_iff hg hy.1 ha.1).mp (eq_of_beq hcid)
@@ -1559,29 +1626,67 @@ theorem coversSemF_sound {sy sa g : Store} (hg : StoreOk g) {y : XFThm} {a : XFA
       have he := (id_eq_iff hg hyi hai).mp hid
       rw [← hye, tmTySubst_σ0_of_erased (eraseTm_idem _), he, hae]
       exact List.mem_map_of_mem (List.getElem_mem hj')
-  · -- Type-instantiation match (when `y.hs = []`)
-    obtain ⟨σ, hσ⟩ := Option.isSome_iff_exists.mp hmatch
-    have hfP : eraseTm y.c = forgetAll y.c := by
-      calc eraseTm y.c = forgetAll y.th.concl := hy.2.1
-        _ = forgetAll (forgetAll y.th.concl) := (forgetAll_idem _).symm
-        _ = forgetAll (eraseTm y.c) := by rw [hy.2.1]
-        _ = forgetAll y.c := forgetAll_eraseTm _
-    have hfT : eraseTm a.c = forgetAll a.c := by
-      calc eraseTm a.c = forgetAll a.ax.concl := ha.2.1
-        _ = forgetAll (forgetAll a.ax.concl) := (forgetAll_idem _).symm
-        _ = forgetAll (eraseTm a.c) := by rw [ha.2.1]
-        _ = forgetAll a.c := forgetAll_eraseTm _
-    obtain ⟨_, _, hSub⟩ := tmTyMatchG_sound hg y.c a.c hy.1 ha.1 hfP hfT [] σ
-      (fun _ hm => absurd hm List.not_mem_nil) hσ
-    refine ⟨substOf (eraseAcc σ), ?_, ?_⟩
-    · show tmTySubst (substOf (eraseAcc σ)) (forgetAll y.th.concl) = forgetAll a.ax.concl
-      rw [← hy.2.1, ← ha.2.1]
-      exact hSub (eraseAcc σ) (Extends.refl _)
-    · intro h hm
-      have hnil : y.th.hyps = [] := by
-        have h1 : y.hs.length = 0 := by simp [List.isEmpty_iff.mp hempty]
-        exact List.eq_nil_of_length_eq_zero (hy.2.2.1.symm.trans h1)
-      simp [forgetThm, hnil] at hm
+  · -- Polymorphic type-instantiation match (with arbitrary hypotheses `y.hs`)
+    cases hcm : tmTyMatchG y.c a.c [] with
+    | none => simp only [hcm] at hpoly; cases hpoly
+    | some acc =>
+      simp only [hcm] at hpoly
+      obtain ⟨σ, hσ⟩ := Option.isSome_iff_exists.mp hpoly
+      have hfP : eraseTm y.c = forgetAll y.c := by
+        calc eraseTm y.c = forgetAll y.th.concl := hy.2.1
+          _ = forgetAll (forgetAll y.th.concl) := (forgetAll_idem _).symm
+          _ = forgetAll (eraseTm y.c) := by rw [hy.2.1]
+          _ = forgetAll y.c := forgetAll_eraseTm _
+      have hfT : eraseTm a.c = forgetAll a.c := by
+        calc eraseTm a.c = forgetAll a.ax.concl := ha.2.1
+          _ = forgetAll (forgetAll a.ax.concl) := (forgetAll_idem _).symm
+          _ = forgetAll (eraseTm a.c) := by rw [ha.2.1]
+          _ = forgetAll a.c := forgetAll_eraseTm _
+      obtain ⟨_, hAcc1, hSubC⟩ := tmTyMatchG_sound hg y.c a.c hy.1 ha.1 hfP hfT [] acc
+        (fun _ hm => absurd hm List.not_mem_nil) hcm
+      have hyhsOk : ∀ h', h' ∈ y.hs → tmImage g h' ∧ eraseTm h' = forgetAll h' := by
+        intro h' hh'
+        obtain ⟨k, hk, rfl⟩ := List.mem_iff_getElem.mp hh'
+        have hk' : k < y.th.hyps.length := by rw [← hy.2.2.1]; exact hk
+        have hp : (y.hs[k], y.th.hyps[k]) ∈ y.hs.zip y.th.hyps := by
+          rw [List.mem_iff_getElem]; exact ⟨k, by simp; omega, by simp⟩
+        obtain ⟨hi, he⟩ := hy.2.2.2.1 _ hp
+        exact ⟨hi, by calc eraseTm y.hs[k] = forgetAll y.th.hyps[k] := he
+          _ = forgetAll (forgetAll y.th.hyps[k]) := (forgetAll_idem _).symm
+          _ = forgetAll (eraseTm y.hs[k]) := by rw [he]
+          _ = forgetAll y.hs[k] := forgetAll_eraseTm _⟩
+      have hahsOk : ∀ h, h ∈ a.hs → tmImage g h ∧ eraseTm h = forgetAll h := by
+        intro h hh
+        obtain ⟨j, hj, rfl⟩ := List.mem_iff_getElem.mp hh
+        have hj' : j < a.ax.hyps.length := by rw [← ha.2.2.1]; exact hj
+        have hp : (a.hs[j], a.ax.hyps[j]) ∈ a.hs.zip a.ax.hyps := by
+          rw [List.mem_iff_getElem]; exact ⟨j, by simp; omega, by simp⟩
+        obtain ⟨hi, he⟩ := ha.2.2.2.1 _ hp
+        exact ⟨hi, by calc eraseTm a.hs[j] = forgetAll a.ax.hyps[j] := he
+          _ = forgetAll (forgetAll a.ax.hyps[j]) := (forgetAll_idem _).symm
+          _ = forgetAll (eraseTm a.hs[j]) := by rw [he]
+          _ = forgetAll a.hs[j] := forgetAll_eraseTm _⟩
+      obtain ⟨hExt2, _, hSubHs⟩ := matchHypsG_sound hg y.hs a.hs hyhsOk hahsOk hAcc1 hσ
+      refine ⟨substOf (eraseAcc σ), ?_, ?_⟩
+      · show tmTySubst (substOf (eraseAcc σ)) (forgetAll y.th.concl) = forgetAll a.ax.concl
+        rw [← hy.2.1, ← ha.2.1]
+        exact hSubC (eraseAcc σ) hExt2
+      · intro h hm
+        simp only [forgetThm, List.mem_map] at hm
+        obtain ⟨h0, hh0, rfl⟩ := hm
+        obtain ⟨k, hk, rfl⟩ := List.mem_iff_getElem.mp hh0
+        have hk' : k < y.hs.length := by rw [hy.2.2.1]; exact hk
+        have hp : (y.hs[k], y.th.hyps[k]) ∈ y.hs.zip y.th.hyps := by
+          rw [List.mem_iff_getElem]; exact ⟨k, by simp; omega, by simp⟩
+        obtain ⟨_, hye⟩ := hy.2.2.2.1 _ hp
+        obtain ⟨ha1, hha1, hsub⟩ := hSubHs y.hs[k] (List.getElem_mem hk')
+        obtain ⟨j, hj, rfl⟩ := List.mem_iff_getElem.mp hha1
+        have hj' : j < a.ax.hyps.length := by rw [← ha.2.2.1]; exact hj
+        have hp' : (a.hs[j], a.ax.hyps[j]) ∈ a.hs.zip a.ax.hyps := by
+          rw [List.mem_iff_getElem]; exact ⟨j, by simp; omega, by simp⟩
+        obtain ⟨_, hae⟩ := ha.2.2.2.1 _ hp'
+        rw [← hye, hsub (eraseAcc σ) (Extends.refl _), hae]
+        exact List.mem_map_of_mem (List.getElem_mem hj')
 
 /-- Check whether `a` is an equality `|- c = rhs` matching a `cdef c F` in `Dx` (up to type
 instantiation). -/
@@ -1750,11 +1855,8 @@ structure SemIdx where
 def addSemIdx (idx : SemIdx) (l : List XFThm) : SemIdx :=
   l.foldl (fun m y =>
     let byId := m.byId.insert y.c.id (y :: m.byId.getD y.c.id [])
-    let bySkel :=
-      if y.hs.isEmpty then
-        let k := skelKey y.c
-        m.bySkel.insert k (y :: m.bySkel.getD k [])
-      else m.bySkel
+    let k := skelKey y.c
+    let bySkel := m.bySkel.insert k (y :: m.bySkel.getD k [])
     { byId, bySkel }) idx
 
 def SemIdxOk (g : Store) (idx : SemIdx) (prev : List Thm) : Prop :=
@@ -1768,9 +1870,7 @@ theorem SemIdxOk.insert {s g : Store} {idx : SemIdx} {prev : List Thm} {y : XFTh
     (h : SemIdxOk g idx prev) (hy : XFThmOk s g y) :
     SemIdxOk g
       { byId := idx.byId.insert y.c.id (y :: idx.byId.getD y.c.id []),
-        bySkel := if y.hs.isEmpty then
-          idx.bySkel.insert (skelKey y.c) (y :: idx.bySkel.getD (skelKey y.c) [])
-        else idx.bySkel }
+        bySkel := idx.bySkel.insert (skelKey y.c) (y :: idx.bySkel.getD (skelKey y.c) []) }
       (prev ++ [y.th]) := by
   refine ⟨fun k y' hy' => ?_, fun k y' hy' => ?_⟩
   · rw [HashMap.getD_insert] at hy'
@@ -1781,18 +1881,13 @@ theorem SemIdxOk.insert {s g : Store} {idx : SemIdx} {prev : List Thm} {y : XFTh
         exact ⟨sy, List.mem_append_left _ hp, hok⟩
     · obtain ⟨sy, hp, hok⟩ := h.1 k y' hy'
       exact ⟨sy, List.mem_append_left _ hp, hok⟩
-  · by_cases he : y.hs.isEmpty = true
-    · simp only [he, ite_true] at hy'
-      rw [HashMap.getD_insert] at hy'
-      split at hy'
-      · rcases List.mem_cons.mp hy' with rfl | hy'
-        · exact ⟨s, List.mem_append_right _ List.mem_cons_self, hy⟩
-        · obtain ⟨sy, hp, hok⟩ := h.2 _ y' hy'
-          exact ⟨sy, List.mem_append_left _ hp, hok⟩
-      · obtain ⟨sy, hp, hok⟩ := h.2 k y' hy'
+  · rw [HashMap.getD_insert] at hy'
+    split at hy'
+    · rcases List.mem_cons.mp hy' with rfl | hy'
+      · exact ⟨s, List.mem_append_right _ List.mem_cons_self, hy⟩
+      · obtain ⟨sy, hp, hok⟩ := h.2 _ y' hy'
         exact ⟨sy, List.mem_append_left _ hp, hok⟩
-    · simp only [he] at hy'
-      obtain ⟨sy, hp, hok⟩ := h.2 k y' hy'
+    · obtain ⟨sy, hp, hok⟩ := h.2 k y' hy'
       exact ⟨sy, List.mem_append_left _ hp, hok⟩
 
 theorem addSemIdx_ok {s g : Store} : (l : List XFThm) → ∀ {idx : SemIdx} {prev : List Thm},
@@ -2207,4 +2302,226 @@ theorem linkFastSem_bool_consistent {arts : List (String × Report)}
     · exact (hsatExp p hp th hth).2
   exact ⟨hSatT, exists_derivModel_of_sat List.mem_cons_self hSatT⟩
 
+/-! ## Residual-axiom partition soundness beyond `bool_defs` (`linkFastSem_residual_sound`) -/
+
+/-- Match an erased/forgotten pattern term `pat` against an erased/forgotten target term `tgt`
+by finding a type substitution `σ` such that `tmTySubst (substOf σ) pat = tgt`. -/
+def tmTyMatchE : Term → Term → List (String × HolType) → Option (List (String × HolType))
+  | .mk 0 (.const n .undef pty), .mk 0 (.const n' .undef tty), acc =>
+    if n == n' then tyMatchE pty tty acc else none
+  | .mk 0 (.fvar n pty), .mk 0 (.fvar n' tty), acc =>
+    if n == n' then tyMatchE pty tty acc else none
+  | .mk 0 (.bvar i pty), .mk 0 (.bvar i' tty), acc =>
+    if i == i' then tyMatchE pty tty acc else none
+  | .mk 0 (.app pf pa pty), .mk 0 (.app tf ta tty), acc =>
+    match tyMatchE pty tty acc with
+    | some acc1 =>
+      match tmTyMatchE pf tf acc1 with
+      | some acc2 => tmTyMatchE pa ta acc2
+      | none => none
+    | none => none
+  | .mk 0 (.abs pb px pty), .mk 0 (.abs tb tx tty), acc =>
+    match tyMatchE pb tb acc with
+    | some acc1 =>
+      match tyMatchE pty tty acc1 with
+      | some acc2 => tmTyMatchE px tx acc2
+      | none => none
+    | none => none
+  | _, _, _ => none
+
+theorem tmTyMatchE_sound :
+    (pat tgt : Term) → (acc σ : List (String × HolType)) →
+    tmTyMatchE pat tgt acc = some σ →
+    Extends acc σ ∧ ∀ σ', Extends σ σ' → tmTySubst (substOf σ') pat = tgt
+  | .mk 0 (.const n .undef pty), .mk 0 (.const n' .undef tty), acc, σ, h => by
+    simp only [tmTyMatchE] at h
+    split at h
+    · rename_i hn
+      have hn' := eq_of_beq hn; subst hn'
+      obtain ⟨hExt, hSub⟩ := tyMatchE_sound pty tty acc σ h
+      exact ⟨hExt, fun σ' h' => by simp only [tmTySubst, hSub σ' h']⟩
+    · cases h
+  | .mk 0 (.fvar n pty), .mk 0 (.fvar n' tty), acc, σ, h => by
+    simp only [tmTyMatchE] at h
+    split at h
+    · rename_i hn
+      have hn' := eq_of_beq hn; subst hn'
+      obtain ⟨hExt, hSub⟩ := tyMatchE_sound pty tty acc σ h
+      exact ⟨hExt, fun σ' h' => by simp only [tmTySubst, hSub σ' h']⟩
+    · cases h
+  | .mk 0 (.bvar i pty), .mk 0 (.bvar i' tty), acc, σ, h => by
+    simp only [tmTyMatchE] at h
+    split at h
+    · rename_i hi
+      have hi' := eq_of_beq hi; subst hi'
+      obtain ⟨hExt, hSub⟩ := tyMatchE_sound pty tty acc σ h
+      exact ⟨hExt, fun σ' h' => by simp only [tmTySubst, hSub σ' h']⟩
+    · cases h
+  | .mk 0 (.app pf pa pty), .mk 0 (.app tf ta tty), acc, σ, h => by
+    simp only [tmTyMatchE] at h
+    cases h1 : tyMatchE pty tty acc with
+    | none => simp only [h1] at h; cases h
+    | some acc1 =>
+      simp only [h1] at h
+      obtain ⟨hExt1, hSub1⟩ := tyMatchE_sound pty tty acc acc1 h1
+      cases h2 : tmTyMatchE pf tf acc1 with
+      | none => simp only [h2] at h; cases h
+      | some acc2 =>
+        simp only [h2] at h
+        obtain ⟨hExt2, hSub2⟩ := tmTyMatchE_sound pf tf acc1 acc2 h2
+        obtain ⟨hExt3, hSub3⟩ := tmTyMatchE_sound pa ta acc2 σ h
+        exact ⟨hExt1.trans (hExt2.trans hExt3), fun σ' h' => by
+          simp only [tmTySubst, hSub1 σ' (hExt2.trans (hExt3.trans h')),
+            hSub2 σ' (hExt3.trans h'), hSub3 σ' h']⟩
+  | .mk 0 (.abs pb px pty), .mk 0 (.abs tb tx tty), acc, σ, h => by
+    simp only [tmTyMatchE] at h
+    cases h1 : tyMatchE pb tb acc with
+    | none => simp only [h1] at h; cases h
+    | some acc1 =>
+      simp only [h1] at h
+      obtain ⟨hExt1, hSub1⟩ := tyMatchE_sound pb tb acc acc1 h1
+      cases h2 : tyMatchE pty tty acc1 with
+      | none => simp only [h2] at h; cases h
+      | some acc2 =>
+        simp only [h2] at h
+        obtain ⟨hExt2, hSub2⟩ := tyMatchE_sound pty tty acc1 acc2 h2
+        obtain ⟨hExt3, hSub3⟩ := tmTyMatchE_sound px tx acc2 σ h
+        exact ⟨hExt1.trans (hExt2.trans hExt3), fun σ' h' => by
+          simp only [tmTySubst, hSub1 σ' (hExt2.trans (hExt3.trans h')),
+            hSub2 σ' (hExt3.trans h'), hSub3 σ' h']⟩
+  | .mk (_ + 1) _, _, _, _, h | _, .mk (_ + 1) _, _, _, h
+  | .mk 0 (.const _ (.def _) _), _, _, _, h | .mk 0 (.const _ (.abs _ _) _), _, _, _, h
+  | .mk 0 (.const _ (.rep _ _) _), _, _, _, h | _, .mk 0 (.const _ (.def _) _), _, _, h
+  | _, .mk 0 (.const _ (.abs _ _) _), _, _, h | _, .mk 0 (.const _ (.rep _ _) _), _, _, h
+  | .mk 0 (.const _ .undef _), .mk 0 (.fvar ..), _, _, h
+  | .mk 0 (.const _ .undef _), .mk 0 (.bvar ..), _, _, h
+  | .mk 0 (.const _ .undef _), .mk 0 (.app ..), _, _, h
+  | .mk 0 (.const _ .undef _), .mk 0 (.abs ..), _, _, h
+  | .mk 0 (.fvar ..), .mk 0 (.const _ .undef _), _, _, h
+  | .mk 0 (.fvar ..), .mk 0 (.bvar ..), _, _, h
+  | .mk 0 (.fvar ..), .mk 0 (.app ..), _, _, h
+  | .mk 0 (.fvar ..), .mk 0 (.abs ..), _, _, h
+  | .mk 0 (.bvar ..), .mk 0 (.const _ .undef _), _, _, h
+  | .mk 0 (.bvar ..), .mk 0 (.fvar ..), _, _, h
+  | .mk 0 (.bvar ..), .mk 0 (.app ..), _, _, h
+  | .mk 0 (.bvar ..), .mk 0 (.abs ..), _, _, h
+  | .mk 0 (.app ..), .mk 0 (.const _ .undef _), _, _, h
+  | .mk 0 (.app ..), .mk 0 (.fvar ..), _, _, h
+  | .mk 0 (.app ..), .mk 0 (.bvar ..), _, _, h
+  | .mk 0 (.app ..), .mk 0 (.abs ..), _, _, h
+  | .mk 0 (.abs ..), .mk 0 (.const _ .undef _), _, _, h
+  | .mk 0 (.abs ..), .mk 0 (.fvar ..), _, _, h
+  | .mk 0 (.abs ..), .mk 0 (.bvar ..), _, _, h
+  | .mk 0 (.abs ..), .mk 0 (.app ..), _, _, h => by simp [tmTyMatchE] at h
+
+/-- Decide whether an open axiom `a` is a (possibly type-instantiated, possibly weakened) instance
+of one of the 23 `StdBase`-verified axioms (`stdBaseAllAxioms`). -/
+def isStdBaseAxF (a : XFAx) : Bool :=
+  stdBaseAllAxioms.any fun b => (tmTyMatchE b (eraseTm a.c) []).isSome
+
+/-- Filter `u` down to ONLY the genuinely non-`StdBase` residual open axioms (discharging every
+`bool_defs` and `stdBaseExtraAxioms` instance whenever `noBaseRedefB Dx = true`). -/
+def residualOpenF (Dx : List LinkDefX) (u : List XFAx) : List XFAx :=
+  if noBaseRedefB Dx then u.filter fun a => !(isStdBaseAxF a) else u
+
+/-- **Residual-axiom semantic linking & `SeqTrue` soundness beyond `bool_defs`**
+(`linkFastSem_residual_sound`): for ANY multi-article closure (including all 99 Pancake articles
+and 8 Candle articles where open axioms remain beyond `bool_defs`), `linkFastSem` discharges every
+constant definition, every `defineTypeOp` type definition, every resolved (including polymorphic
+multi-hypothesis!) cross-article import, and every `StdBase` axiom instance automatically.
+Assuming ONLY `Sat` of the explicit `residualOpenF Dx u` list, EVERY exported theorem of EVERY
+article holds in `linkModel (eLD Dx) V` as `Sat` AND explicitly as `SeqTrue` (preserving every
+export's own `th.hyps` with zero silent hypotheses), and satisfies `InstSigTm (sigOf (eLD Dx))`
+so no defined or base constant ever hits a non-instance fallback. -/
+theorem linkFastSem_residual_sound {arts : List (String × Report)}
+    (hchk : ∀ p, p ∈ arts → checkText p.1 = .ok p.2)
+    {order : List (List XFThm) → List DefKey}
+    {Dx : List LinkDefX} {ls : List (List XFThm)} {u : List XFAx}
+    (h : linkFastSem (arts.map Prod.snd) order = .ok (Dx, ls, u)) (V : NeVar)
+    (hRes : Sat ((residualOpenF Dx u).map fun a => forgetAx a.ax) (linkModel (eLD Dx) V)) :
+    LinkDAGWF [] [] (eLD Dx) ∧
+    (∀ p, p ∈ arts → ∀ th, th ∈ p.2.exports →
+      Sat [(th.hyps.map eraseTm, eraseTm th.concl)] (linkModel (eLD Dx) V) ∧
+      Sat [forgetThm th] (linkModel (eLD Dx) V) ∧
+      (∀ σ φ,
+        SeqTrue (((linkModel (eLD Dx) V).reindex σ).setFvar φ) (th.hyps.map eraseTm) (eraseTm th.concl) ∧
+        SeqTrue (((linkModel (eLD Dx) V).reindex σ).setFvar φ) (th.hyps.map forgetAll) (forgetAll th.concl))) ∧
+    (∀ p, p ∈ arts → ∀ th, th ∈ p.2.exports →
+      InstSigTm (sigOf (eLD Dx)) (forgetAll th.concl) ∧
+      ∀ hyp, hyp ∈ th.hyps → InstSigTm (sigOf (eLD Dx)) (forgetAll hyp)) := by
+  have hcopy := h
+  simp only [linkFastSem] at hcopy
+  split at hcopy; · cases hcopy
+  rename_i ls' xs hx
+  simp only [linkCheckSemX] at hcopy
+  cases hdag : dagWFG {} {} (linkDefListX ls' (order ls')) with
+  | none => simp only [hdag] at hcopy; cases hcopy
+  | some sm =>
+    simp only [hdag] at hcopy
+    by_cases hinst : (!ls'.all fun l => l.all fun y => instSigTmB sm y.c && y.hs.all (instSigTmB sm)) = true
+    · simp only [hinst, ite_true] at hcopy; cases hcopy
+    simp only [hinst, Bool.false_eq_true, ite_false] at hcopy
+    cases hval : valFastSem (dagMapsOf (linkDefListX ls' (order ls'))) {} ls' with
+    | none => simp only [hval] at hcopy; cases hcopy
+    | some u' =>
+      simp only [hval, Except.ok.injEq, Prod.mk.injEq] at hcopy
+      obtain ⟨rfl, rfl, rfl⟩ := hcopy
+      have hrs : ∀ r, r ∈ arts.map Prod.snd → ∃ s, StoreOk s ∧ ∀ th, th ∈ r.exports → ThmOk s th := by
+        intro r hr
+        obtain ⟨p, hp, rfl⟩ := List.mem_map.mp hr
+        exact checkText_store (hchk p hp)
+      obtain ⟨hg, _, hok, hm⟩ := xfReports_ok _ hrs (empty_storeOk {}) hx
+      have hDxOk := linkDefListX_ok hok (order ls')
+      obtain ⟨hwf, _⟩ := dagWFG_sound _ hDxOk
+        (fun _ h' => absurd h' List.not_mem_nil) (fun _ h' => absurd h' List.not_mem_nil) hdag
+      have hOpen : Sat (u'.map fun a => forgetAx a.ax) (linkModel (eLD (linkDefListX ls' (order ls'))) V) := by
+        by_cases hnb : noBaseRedefB (linkDefListX ls' (order ls')) = true
+        · refine sat_of_singles fun q hq => ?_
+          obtain ⟨a, ha, rfl⟩ := List.mem_map.mp hq
+          by_cases hstd : isStdBaseAxF a = true
+          · obtain ⟨l, hl, y, hy, hay⟩ := valFastSem_mem ls' hval a ha
+            obtain ⟨s, _, hokl⟩ := hok l hl
+            have haok := (hokl y hy).2.2.2.2.2.2.1 a hay
+            simp only [isStdBaseAxF, List.any_eq_true, Option.isSome_iff_exists] at hstd
+            obtain ⟨b, hbm, σ, hσ⟩ := hstd
+            have hsub := (tmTyMatchE_sound b (eraseTm a.c) [] σ hσ).2 σ (Extends.refl σ)
+            have hSatB := sat_mem (stdBaseAllAxioms_sat_linkModel hwf (noBaseRedefB_sound _ hnb) V)
+              (List.mem_map_of_mem (f := fun x => (([] : List Term), x)) hbm)
+            have hStdM := stdBase_linkModel hwf (noBaseRedefB_sound _ hnb) V
+            obtain ⟨wb, _⟩ := stdBaseAll_holds hStdM b hbm
+            have hcov : CoversF ([], b) (forgetAx a.ax) :=
+              ⟨substOf σ, by show tmTySubst (substOf σ) b = forgetAll a.ax.concl; rw [← haok.2.1]; exact hsub,
+                fun _ h => absurd h List.not_mem_nil⟩
+            refine sat_coversF hSatB hcov ⟨wb⟩ (fun _ h => absurd h List.not_mem_nil) (fun x hx => ?_)
+            simp only [forgetAx, List.mem_map] at hx
+            obtain ⟨z, hz, rfl⟩ := hx
+            obtain ⟨wz⟩ := haok.2.2.2.2.2.2 (eraseTm z) (List.mem_map_of_mem hz)
+            exact ⟨by rw [← forgetAll_eraseTm]; exact forgetAllWt wz⟩
+          · have hmem : a ∈ residualOpenF (linkDefListX ls' (order ls')) u' := by
+              simp only [residualOpenF, hnb, ite_true, List.mem_filter]
+              exact ⟨ha, by simpa using hstd⟩
+            exact sat_mem hRes (List.mem_map_of_mem hmem)
+        · simp only [residualOpenF, hnb, Bool.false_eq_true, ite_false] at hRes
+          exact hRes
+      obtain ⟨hwf', hsat, hinstExp⟩ := linkFastSem_sound hchk h V hOpen
+      refine ⟨hwf', fun p hp th hth => ?_, hinstExp⟩
+      obtain ⟨hE, hF⟩ := hsat p hp th hth
+      exact ⟨hE, hF, fun σ φ => ⟨hE.2 σ φ _ List.mem_cons_self, hF.2 σ φ _ List.mem_cons_self⟩⟩
+
 end PanZk.HolMeta
+
+/-- info: 'PanZk.HolMeta.linkFastSem_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms PanZk.HolMeta.linkFastSem_sound
+
+/-- info: 'PanZk.HolMeta.linkFastSem_bool' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms PanZk.HolMeta.linkFastSem_bool
+
+/-- info: 'PanZk.HolMeta.linkFastSem_residual_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms PanZk.HolMeta.linkFastSem_residual_sound
+
+/-- info: 'PanZk.HolMeta.linkFastSem_bool_consistent' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms PanZk.HolMeta.linkFastSem_bool_consistent

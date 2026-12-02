@@ -490,6 +490,482 @@ pub fn verify_dual_target(
     })
 }
 
+// ---------------------------------------------------------------------------
+// Target A Pancake sources, C99 harnesses, and runners for AngelicCert primitives
+// ---------------------------------------------------------------------------
+
+/// Canonical Pancake source for `AngelicCert.u256RecordAddStmt` (exact 4-limb ripple-carry `u256`
+/// addition over heap words, writing computed sum at cells `13..16`, carry at cell `17`, and
+/// mismatch word at cell `18`).
+pub fn u256_add_pancake_source() -> String {
+    let mut body = String::from(
+        "\
+fun u256_add_check(1 base) {
+  var c = 0;
+  var err = 0;
+",
+    );
+    for i in 0..4 {
+        let a_off = 8 * i;
+        let b_off = 32 + 8 * i;
+        let exp_off = 64 + 8 * i;
+        let out_off = 104 + 8 * i;
+        body.push_str(&format!(
+            "\
+  var a{i} = lds 1 (base + {a_off});
+  var b{i} = lds 1 (base + {b_off});
+  var ab{i} = a{i} + b{i};
+  var c1_{i} = 0;
+  if ab{i} <+ a{i} {{ c1_{i} = 1; }}
+  var s{i} = ab{i} + c;
+  var c2_{i} = 0;
+  if s{i} <+ ab{i} {{ c2_{i} = 1; }}
+  c = c1_{i} | c2_{i};
+  st (base + {out_off}), s{i};
+  var e{i} = lds 1 (base + {exp_off});
+  err = err | (s{i} ^ e{i});
+"
+        ));
+    }
+    body.push_str(
+        "\
+  st (base + 136), c;
+  var exp_c = lds 1 (base + 96);
+  err = err | (c ^ exp_c);
+  return err;
+}
+
+fun main() {
+  var base = @base;
+  var res = u256_add_check(base);
+  st (base + 144), res;
+  return 0;
+}
+",
+    );
+    body
+}
+
+/// Canonical Pancake source for `AngelicCert.farkasCheckStmt` (angelic `@farkas_cert` linear
+/// infeasibility checker with explicit `y_i < 2^16` range guard, `y^T A = 0`, and signed
+/// `y^T b < 0`).
+pub fn farkas_cert_pancake_source(a: &[Vec<i64>], b: &[i64]) -> String {
+    let m = b.len();
+    let n = a.first().map_or(0, Vec::len);
+    let res_off = 8 * m;
+    let mut src = String::from(
+        "\
+fun farkas_check(1 base) {
+  var err = 0;
+",
+    );
+    for i in 0..m {
+        let off = 8 * i;
+        src.push_str(&format!(
+            "\
+  var y{i} = lds 1 (base + {off});
+  var ok{i} = 0;
+  if y{i} <+ 65536 {{ ok{i} = 1; }}
+  err = err | (ok{i} ^ 1);
+"
+        ));
+    }
+    for j in 0..n {
+        src.push_str(&format!("  var col{j} = 0;\n"));
+        for i in 0..m {
+            let c = a[i][j];
+            if c > 0 {
+                src.push_str(&format!("  col{j} = col{j} + (y{i} * {c});\n"));
+            } else if c < 0 {
+                let pos = -c;
+                src.push_str(&format!("  col{j} = col{j} - (y{i} * {pos});\n"));
+            }
+        }
+        src.push_str(&format!("  err = err | col{j};\n"));
+    }
+    src.push_str("  var rhs = 0;\n");
+    for i in 0..m {
+        let c = b[i];
+        if c > 0 {
+            src.push_str(&format!("  rhs = rhs + (y{i} * {c});\n"));
+        } else if c < 0 {
+            let pos = -c;
+            src.push_str(&format!("  rhs = rhs - (y{i} * {pos});\n"));
+        }
+    }
+    src.push_str(
+        "\
+  var neg = 0;
+  if rhs < 0 { neg = 1; }
+  err = err | (neg ^ 1);
+  return err;
+}
+
+fun main() {
+  var base = @base;
+  var res = farkas_check(base);
+",
+    );
+    src.push_str(&format!("  st (base + {res_off}), res;\n  return 0;\n}}\n"));
+    src
+}
+
+/// Canonical Pancake source for `AngelicCert.merkleVerifyProg (.sha256 64) depth`:
+/// branchless constant-time conditional swap + `@sha256` FFI per level + root equality check!
+pub fn merkle_verify_pancake_source(depth: usize) -> String {
+    assert!(depth >= 1, "Merkle depth must be >= 1");
+    let dir_base = 16 + 4 * depth;
+    let res_off = 8 * (16 + 5 * depth);
+    let mut src = String::from(
+        "\
+fun merkle_verify(1 base) {
+  var err = 0;
+",
+    );
+    for d in 0..depth {
+        let dir_off = 8 * (dir_base + d);
+        let sib_base = 8 * (16 + 4 * d);
+        src.push_str(&format!(
+            "\
+  var dir_{d} = lds 1 (base + {dir_off});
+  err = err | (dir_{d} >>> 1);
+  var mask_{d} = 0 - dir_{d};
+"
+        ));
+        for k in 0..4 {
+            let c_off = 8 * k;
+            let s_off = sib_base + 8 * k;
+            let l_off = 32 + 8 * k;
+            let r_off = 64 + 8 * k;
+            src.push_str(&format!(
+                "\
+  var c_{d}_{k} = lds 1 (base + {c_off});
+  var s_{d}_{k} = lds 1 (base + {s_off});
+  var m_{d}_{k} = (c_{d}_{k} ^ s_{d}_{k}) & mask_{d};
+  st (base + {l_off}), (c_{d}_{k} ^ m_{d}_{k});
+  st (base + {r_off}), (s_{d}_{k} ^ m_{d}_{k});
+"
+            ));
+        }
+        src.push_str("  @sha256(base + 32, 64, base, 32);\n");
+    }
+    for k in 0..4 {
+        let c_off = 8 * k;
+        let r_off = 96 + 8 * k;
+        src.push_str(&format!(
+            "\
+  var f_{k} = lds 1 (base + {c_off});
+  var p_{k} = lds 1 (base + {r_off});
+  err = err | (f_{k} ^ p_{k});
+"
+        ));
+    }
+    src.push_str(&format!(
+        "\
+  return err;
+}}
+
+fun main() {{
+  var base = @base;
+  var res = merkle_verify(base);
+  st (base + {res_off}), res;
+  return 0;
+}}
+"
+    ));
+    src
+}
+
+fn c_generic_heap_harness(
+    in_cells: usize,
+    res_cell: usize,
+    out_start_cell: usize,
+    out_words: usize,
+    with_sha256: bool,
+) -> String {
+    let sha_block = if with_sha256 {
+        r#"static const uint32_t SHA_K[64] = {
+  0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+  0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+  0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+  0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+  0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+  0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+  0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+  0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
+};
+static inline uint32_t rotr32(uint32_t x, unsigned n) { return (x >> n) | (x << (32 - n)); }
+static void sha256_compute(const uint8_t *msg, size_t len, uint8_t out[32]) {
+  uint32_t h[8] = {
+    0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+    0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
+  };
+  size_t padded_len = ((len + 9 + 63) / 64) * 64;
+  uint8_t *buf = (uint8_t *)calloc(padded_len, 1);
+  if (!buf) exit(97);
+  memcpy(buf, msg, len);
+  buf[len] = 0x80;
+  uint64_t bit_len = (uint64_t)len * 8;
+  for (int i = 0; i < 8; i++) buf[padded_len - 1 - i] = (uint8_t)(bit_len >> (8 * i));
+  for (size_t off = 0; off < padded_len; off += 64) {
+    uint32_t w[64];
+    for (int i = 0; i < 16; i++) {
+      w[i] = ((uint32_t)buf[off + 4*i] << 24) | ((uint32_t)buf[off + 4*i + 1] << 16) |
+             ((uint32_t)buf[off + 4*i + 2] << 8) | (uint32_t)buf[off + 4*i + 3];
+    }
+    for (int i = 16; i < 64; i++) {
+      uint32_t s0 = rotr32(w[i-15], 7) ^ rotr32(w[i-15], 18) ^ (w[i-15] >> 3);
+      uint32_t s1 = rotr32(w[i-2], 17) ^ rotr32(w[i-2], 19) ^ (w[i-2] >> 10);
+      w[i] = w[i-16] + s0 + w[i-7] + s1;
+    }
+    uint32_t a=h[0], b=h[1], c=h[2], d=h[3], e=h[4], f=h[5], g=h[6], hh=h[7];
+    for (int i = 0; i < 64; i++) {
+      uint32_t S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+      uint32_t ch = (e & f) ^ ((~e) & g);
+      uint32_t t1 = hh + S1 + ch + SHA_K[i] + w[i];
+      uint32_t S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+      uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+      uint32_t t2 = S0 + maj;
+      hh = g; g = f; f = e; e = d + t1;
+      d = c; c = b; b = a; a = t1 + t2;
+    }
+    h[0]+=a; h[1]+=b; h[2]+=c; h[3]+=d; h[4]+=e; h[5]+=f; h[6]+=g; h[7]+=hh;
+  }
+  free(buf);
+  for (int i = 0; i < 8; i++) {
+    out[4*i]   = (uint8_t)(h[i] >> 24);
+    out[4*i+1] = (uint8_t)(h[i] >> 16);
+    out[4*i+2] = (uint8_t)(h[i] >> 8);
+    out[4*i+3] = (uint8_t)(h[i]);
+  }
+}
+void ffisha256(unsigned char *c, long clen, unsigned char *a, long alen) {
+  if (clen < 0 || alen < 32) exit(99);
+  sha256_compute(c, (size_t)clen, a);
+}
+"#
+    } else {
+        ""
+    };
+    format!(
+        r#"#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+extern void cml_main(void);
+extern void *cml_heap;
+extern void *cml_stack;
+extern void *cml_stackend;
+
+{sha_block}
+
+static uint64_t *g_heap = NULL;
+void cml_clear(void) {{}}
+void cml_exit(int arg) {{
+  printf("result=0x%016lx", (unsigned long)g_heap[{res_cell}]);
+  for (size_t i = 0; i < {out_words}; i++) {{
+    printf(" out%zu=0x%016lx", i, (unsigned long)g_heap[{out_start_cell} + i]);
+  }}
+  printf("\n");
+  fflush(stdout);
+  exit(arg);
+}}
+
+int main(int argc, char **argv) {{
+  if (argc != 1 + {in_cells}) {{
+    fprintf(stderr, "expected {in_cells} hex u64 args, got %d\n", argc - 1);
+    return 2;
+  }}
+  size_t heap_sz = 1024 * 1024;
+  size_t stack_sz = 1024 * 1024;
+  uint8_t *mem = (uint8_t *)aligned_alloc(4096, heap_sz + stack_sz);
+  if (!mem) return 3;
+  memset(mem, 0, heap_sz + stack_sz);
+  g_heap = (uint64_t *)mem;
+  for (size_t i = 0; i < {in_cells}; i++) {{
+    g_heap[i] = strtoull(argv[1 + i], NULL, 16);
+  }}
+  g_heap[{res_cell}] = 0xffffffffffffffffULL;
+  cml_heap = mem;
+  cml_stack = mem + heap_sz;
+  cml_stackend = mem + heap_sz + stack_sz;
+  cml_main();
+  return 0;
+}}
+"#
+    )
+}
+
+/// Generic native Target A binary compiled from any Pancake program + word-slice heap harness.
+#[derive(Clone, Debug)]
+pub struct GenericTargetABinary {
+    pub name: String,
+    pub bin_path: PathBuf,
+    pub asm_path: PathBuf,
+    pub asm_lines: usize,
+    pub binary_bytes: u64,
+    pub cake_time: Duration,
+    pub link_time: Duration,
+    pub in_cells: usize,
+    pub out_words: usize,
+}
+
+/// Output of running a [`GenericTargetABinary`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GenericTargetAOutput {
+    pub result_word: u64,
+    pub out_words: Vec<u64>,
+    pub wall_time: Duration,
+}
+
+impl GenericTargetABinary {
+    pub fn run(&self, heap_in_words: &[u64]) -> Result<GenericTargetAOutput, TargetAError> {
+        if heap_in_words.len() != self.in_cells {
+            return Err(TargetAError::Mismatch(format!(
+                "{} expects {} input cells, got {}",
+                self.name,
+                self.in_cells,
+                heap_in_words.len()
+            )));
+        }
+        let t0 = Instant::now();
+        let mut cmd = Command::new(&self.bin_path);
+        for &w in heap_in_words {
+            cmd.arg(format!("{w:016x}"));
+        }
+        let out = cmd.output()?;
+        let wall_time = t0.elapsed();
+        if !out.status.success() {
+            return Err(TargetAError::RunFailed {
+                status: out.status.code(),
+                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            });
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let mut parts = stdout.split_whitespace();
+        let res_tok = parts
+            .next()
+            .and_then(|s| s.strip_prefix("result=0x"))
+            .ok_or_else(|| TargetAError::ParseOutput(stdout.as_ref().to_owned()))?;
+        let result_word = u64::from_str_radix(res_tok, 16)
+            .map_err(|e| TargetAError::ParseOutput(format!("bad result hex: {e}")))?;
+        let mut out_words = Vec::with_capacity(self.out_words);
+        for i in 0..self.out_words {
+            let prefix = format!("out{i}=0x");
+            let tok = parts
+                .next()
+                .and_then(|s| s.strip_prefix(&prefix))
+                .ok_or_else(|| TargetAError::ParseOutput(stdout.as_ref().to_owned()))?;
+            let w = u64::from_str_radix(tok, 16)
+                .map_err(|e| TargetAError::ParseOutput(format!("bad out{i} hex: {e}")))?;
+            out_words.push(w);
+        }
+        Ok(GenericTargetAOutput { result_word, out_words, wall_time })
+    }
+}
+
+impl TargetACompiler {
+    /// Compile an arbitrary Pancake program + word-slice C99 harness via `cake --pancake` + `cc`.
+    pub fn compile_generic(
+        &self,
+        name: &str,
+        pnk_src: &str,
+        in_cells: usize,
+        res_cell: usize,
+        out_start_cell: usize,
+        out_words: usize,
+        with_sha256: bool,
+        work_dir: &Path,
+    ) -> Result<GenericTargetABinary, TargetAError> {
+        fs::create_dir_all(work_dir)?;
+        let pnk_path = work_dir.join(format!("{name}.pnk"));
+        let asm_path = work_dir.join(format!("{name}.S"));
+        let c_path = work_dir.join(format!("{name}_harness.c"));
+        let bin_path = work_dir.join(name);
+
+        let c_src = c_generic_heap_harness(in_cells, res_cell, out_start_cell, out_words, with_sha256);
+        fs::write(&pnk_path, pnk_src)?;
+        fs::write(&c_path, &c_src)?;
+
+        let t0 = Instant::now();
+        let pnk_file = fs::File::open(&pnk_path)?;
+        let cake_out = Command::new(&self.cake_bin)
+            .arg("--pancake")
+            .arg(format!("--target={}", self.target))
+            .stdin(pnk_file)
+            .output()?;
+        if !cake_out.status.success() {
+            return Err(TargetAError::CakeFailed {
+                status: cake_out.status.code(),
+                stderr: String::from_utf8_lossy(&cake_out.stderr).into_owned(),
+            });
+        }
+        let cake_time = t0.elapsed();
+        let asm_lines = cake_out.stdout.iter().filter(|&&b| b == b'\n').count();
+        fs::write(&asm_path, &cake_out.stdout)?;
+
+        let t1 = Instant::now();
+        let cc_out = Command::new(&self.cc_bin)
+            .args(["-O2", "-no-pie", "-o"])
+            .arg(&bin_path)
+            .arg(&asm_path)
+            .arg(&c_path)
+            .output()?;
+        if !cc_out.status.success() {
+            return Err(TargetAError::CcFailed {
+                status: cc_out.status.code(),
+                stderr: String::from_utf8_lossy(&cc_out.stderr).into_owned(),
+            });
+        }
+        let link_time = t1.elapsed();
+        let binary_bytes = fs::metadata(&bin_path)?.len();
+        Ok(GenericTargetABinary {
+            name: name.to_owned(),
+            bin_path,
+            asm_path,
+            asm_lines,
+            binary_bytes,
+            cake_time,
+            link_time,
+            in_cells,
+            out_words,
+        })
+    }
+
+    /// Compile `u256_add_pancake_source()` to native machine code (`13` input cells, `5` outputs:
+    /// `sum[0..4]` + `carry`, mismatch word at cell `18`).
+    pub fn compile_u256_add(&self, work_dir: &Path) -> Result<GenericTargetABinary, TargetAError> {
+        self.compile_generic("u256_add", &u256_add_pancake_source(), 13, 18, 13, 5, false, work_dir)
+    }
+
+    /// Compile `farkas_cert_pancake_source(a, b)` to native machine code (`m` witness cells,
+    /// mismatch word at cell `m`).
+    pub fn compile_farkas_cert(
+        &self,
+        a: &[Vec<i64>],
+        b: &[i64],
+        work_dir: &Path,
+    ) -> Result<GenericTargetABinary, TargetAError> {
+        let m = b.len();
+        let src = farkas_cert_pancake_source(a, b);
+        self.compile_generic(&format!("farkas_m{m}"), &src, m, m, 0, 0, false, work_dir)
+    }
+
+    /// Compile `merkle_verify_pancake_source(depth)` with `@sha256` FFI to native machine code
+    /// (`16 + 5*depth` input cells, `4` computed root output words at cells `0..3`, mismatch word
+    /// at cell `16 + 5*depth`).
+    pub fn compile_merkle_verify(
+        &self,
+        depth: usize,
+        work_dir: &Path,
+    ) -> Result<GenericTargetABinary, TargetAError> {
+        let cells = 16 + 5 * depth;
+        let src = merkle_verify_pancake_source(depth);
+        self.compile_generic(&format!("merkle_d{depth}"), &src, cells, cells, 0, 4, true, work_dir)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
