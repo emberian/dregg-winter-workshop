@@ -2,34 +2,41 @@
 import Dreggference.Tactics
 
 /-!
-# Single-Column `PTQ1_0` Inner-Product Dispute Court (`PTJ1` / `PTC1`), Exact `i64`/`i128` Bounds & Soundness
+# Single-Column `PTQ1_0` Inner-Product Dispute Court (`i64` `K = 5120, Q5`), `dark-pouw/kron-projection/v1` Admissibility & Future `i128` Bounds
 
-Mechanizes the exact shipped `#![no_std]` Solana SBF dispute program in
-`crates/dreggference-col-dispute/src/lib.rs` (`PTJ1` `198 B`, 40-tile `PTC1` `1,205 B` cache,
-dual SHA-256 row/output trees, TurboSHAKE256 `PTQ1_0` tile tree, `signed_i40`, `strip_dot`,
-`group_dot`, `dot` mod `Q5`) together with universal `i128`/`u128` overflow freedom across all
-deployed Bonsai 2.5 27B dimensions `K ∈ {5120, 17408, 34816}` and `Everyday80` / `Standard128`
-moduli `Q4, Q5, Q6`:
+Mechanizes the exact shipped `#![no_std]` Solana SBF dispute court in
+`crates/dreggference-col-dispute/src/lib.rs` and the Round-3 full-block Kronecker admissibility
+predicate in `crates/dreggference-wire/src/pouw.rs`, clearly separating shipped `i64` SBF scope
+from planned future `i128` extensions:
 
-1. **Exact Shipped Wire Layouts (`ptj1_encoded_length`, `complete_cache_size`, `columnGroup_length`)**:
-   Proves `PTJ1 = 198 B` (including the 32-byte `sourceJob` escrow PDA binding at `166..198`),
-   `PTC1 = 45 + 40 * 29 = 1,205 B`, and `3,712 B` tile-to-`29 B` column slice extraction.
-2. **Exact `signed_i40`, `PTQ1_0` Trit & Signed `i8` Scale Semantics
-   (`signedI40Int_bounds`, `ptq1Trit_in_ternary`, `decodePtq1Column_entry_bound`)**:
-   Proves universally that every 5-byte `signed_i40` word lies in `[-2^39, 2^39 - 1]`, every
-   unpacked `PTQ1_0` trit lies in `{-1, 0, +1}`, and every scaled weight satisfies `|W[k,j]| ≤ 128`.
-3. **Exact `i64` Overflow Freedom on Shipped `strip_dot` / `group_dot` / `dot` & Universal `i128`/`u128`
-   Headroom (`dotQ5_i64_exact_no_overflow`, `col_inner_prod_zero_i128_u128_overflow`)**:
-   Directly bounds the shipped 40-group `strip_dot` / `group_dot` / `dot` accumulator over arbitrary
-   5-byte `signed_i40` words and arbitrary 29-byte packed column records (`|total| ≤ 5120 * 2^46 < 2^59 < 2^63`),
-   proving exact agreement between signed 64-bit SBF execution and exact mathematical `Int` arithmetic,
-   plus `< 2^69 << i128::MAX` across all deployed `(K ∈ {5120, 17408, 34816}, Q ∈ {Q4, Q5, Q6})`.
-4. **40-Tile `PTC1` Cache Soundness, Honest-Miner Non-Slashing & Forged-Cell Slash Completeness
-   (`importGroupSeq_unique_slices`, `honest_miner_never_slashed`, `forged_cell_admits_slash`)**:
-   Under collision-free TurboSHAKE256 tile hashing and SHA-256 row/output Merkle trees, proves
-   an honest miner matching `dotQ5` can NEVER receive verdict `(2, 3)`, while ANY forged output
-   cell `(t, j)` deterministically admits a valid 40-tile cache + dual Merkle opening producing `(2, 3)`.
-5. **Adversarial Falsifiers (`unsigned_scale_reinterpretation_frames_honest_miner`,
+1. **Shipped `i64` SBF Scope (`K = 5120, Q5`, `ptj1_encoded_length`, `complete_cache_size`,
+   `columnGroup_length`, `signedI40Int_bounds`, `ptq1Trit_in_ternary`,
+   `dotQ5_i64_exact_no_overflow`)**:
+   Models `PTJ1` (`198 B`, `sourceJob` at `166..198`), 40-tile `PTC1` (`1,205 B`), `PromptJob`
+   column-case offset `[1669..1701]` within `1,742 B`, `signed_i40`, `strip_dot`, `group_dot`,
+   and proves `|total| ≤ 40 * 2^53 < 2^59 < i64::MAX` with lossless signed 64-bit execution.
+2. **40-Tile `PTC1` Cache Soundness, Honest-Miner Non-Slashing & Forged-Cell Slash Completeness
+   (`importGroupSeq_unique_slices`, `honest_miner_never_slashed`, `forged_cell_admits_slash`)**.
+3. **Full-Block `dark-pouw/kron-projection/v1` Admissibility & Rank Soundness
+   (`kronProjPreimage_injective`, `echelon_pivots_le_factor_rank`,
+   `kron_projection_rejects_pure_kronecker`, `kron_projection_rejects_kron_2x64`,
+   `kron_projection_rejects_rank1_plus_sparse_edits`,
+   `corner_4x4_bypass_closed_by_kron_projection`)**:
+   Matches `dreggference-wire/src/pouw.rs::kronecker_ranks` and
+   `hfhss/crates/dark-pouw/src/weight_binding.rs::unfolded_ranks`:
+   - Proves strict injectivity of `"dark-pouw/kron-projection/v1" || u32_le(r) || u32_le(p) || block`;
+   - Connects factorization rank `HasRankLe p k M` to linearly independent echelon pivot count
+     `r ≤ k` over ANY prime field `GF(p)` via exact finite-field counting (`p^r ≤ p^k`);
+   - Proves pure Kronecker `A_4 ⊗ B_32` (`H_128`) has projected rank `≤ 1 < 12`, `A_2 ⊗ B_64` has
+     projected rank `≤ 4 < 12`, and ANY rank-1 Kronecker block plus `s` arbitrary edits has
+     disjoint-half rank `≤ 1 + s / 2` (`≤ 7 < 12` for `s ≤ 13`; `≤ 11 < 12` for `s ≤ 21`);
+   - Falsifier constructs a `12`-edit top-left `4×4`-corner bypass of the legacy corner check
+     that `dark-pouw/kron-projection/v1` deterministically rejects (`half rank ≤ 7 < 12`).
+4. **Separated Future `i128` Extension Scope (`FutureI128Extension`)**:
+   Explicitly isolated from the shipped `i64` SBF binary: proves `k34816_q6_exceeds_i64_requires_i128`
+   (showing why larger `K ∈ {17408, 34816}` / `Q6` configs cannot run on `i64`) alongside
+   `future_i128_col_inner_prod_no_overflow`.
+5. **Adversarial Dispute Falsifiers (`unsigned_scale_reinterpretation_frames_honest_miner`,
    `unbound_merkle_index_frames_honest_miner`)**.
 -/
 
@@ -39,33 +46,30 @@ open Dreggference.Tactics
 
 set_option autoImplicit false
 
-/-! ## 1. Deployed Compact-MLWE Moduli, Bonsai 27B Configs & Exact `PTJ1` / `PTC1` Layouts -/
+/-! ## 1. Shipped SBF `i64` Scope (`K = 5120, Q5`) & Exact `PTJ1` / `PTC1` Layouts -/
 
-def Q4 : Nat := 251 * 241 * 239 * 233
-def Q5 : Nat := Q4 * 229
-def Q6 : Nat := Q5 * 227
-
-def H4 : Nat := (Q4 - 1) / 2
+/-- Shipped 5-plane RNS modulus `Q5 = 251 * 241 * 239 * 233 * 229` (`dreggference-col-dispute/src/lib.rs:21`). -/
+def Q5 : Nat := 251 * 241 * 239 * 233 * 229
 def H5 : Nat := (Q5 - 1) / 2
-def H6 : Nat := (Q6 - 1) / 2
-
-theorem deployed_moduli_exact :
-    Q4 = 3368562317 ∧ H4 = 1684281158 ∧
-    Q5 = 771400770593 ∧ H5 = 385700385296 ∧
-    Q6 = 175107974924611 ∧ H6 = 87553987462305 := by
-  decide
 
 def ptq1GroupRows      : Nat := 128
 def ptq1GroupsK5120    : Nat := 40
+def shippedSbfK        : Nat := ptq1GroupsK5120 * ptq1GroupRows -- 5,120
 def ptq1TritBlockBytes : Nat := 28
 def ptq1ColGroupBytes  : Nat := ptq1TritBlockBytes + 1 -- 29 B
 def tileBytes          : Nat := ptq1GroupRows * ptq1ColGroupBytes -- 3,712 B
 def cacheHeaderBytes   : Nat := 45
 def cacheBytes         : Nat := cacheHeaderBytes + ptq1GroupsK5120 * ptq1ColGroupBytes -- 1,205 B
 def ptj1JobBytes       : Nat := 198
+def promptJobBytes     : Nat := 1742
+def promptJobCaseOff   : Nat := 1669 -- `col-dispute/src/lib.rs:237` (`1742 - 73`)
 
-theorem complete_cache_size :
-    tileBytes = 3712 ∧ cacheBytes = 1205 ∧ ptq1GroupsK5120 * ptq1ColGroupBytes = 1160 := by
+theorem shipped_sbf_court_constants_exact :
+    Q5 = 771400770593 ∧ H5 = 385700385296 ∧
+    shippedSbfK = 5120 ∧
+    tileBytes = 3712 ∧ cacheBytes = 1205 ∧
+    ptq1GroupsK5120 * ptq1ColGroupBytes = 1160 ∧
+    promptJobCaseOff + 32 + 32 + 8 + 1 = promptJobBytes := by
   decide
 
 /-- Exact `PTJ1` 198-byte account layout (`dreggference-col-dispute/src/lib.rs:23,164-209,241-264`). -/
@@ -117,36 +121,6 @@ theorem columnGroup_length (tile : List UInt8) (col : Fin 128) (hSize : tile.len
     hSize, tileBytes, ptq1GroupRows, ptq1ColGroupBytes, ptq1TritBlockBytes]
   omega
 
-inductive SecurityProfile where
-  | everyday80
-  | standard128
-  deriving DecidableEq, Repr
-
-structure DeployedColConfig where
-  profile : SecurityProfile
-  K : Nat
-  Q : Nat
-  deriving DecidableEq, Repr
-
-def DeployedColConfig.halfQ (c : DeployedColConfig) : Nat := (c.Q - 1) / 2
-def DeployedColConfig.numGroups (c : DeployedColConfig) : Nat := c.K / ptq1GroupRows
-def DeployedColConfig.colPayloadBytes (c : DeployedColConfig) : Nat :=
-  c.numGroups * ptq1ColGroupBytes
-def DeployedColConfig.maxAbsInnerProd (c : DeployedColConfig) : Nat :=
-  c.K * (c.halfQ * 128)
-
-def ev80_k5120_q4   : DeployedColConfig := ⟨.everyday80,  5120,  Q4⟩
-def ev80_k5120_q5   : DeployedColConfig := ⟨.everyday80,  5120,  Q5⟩
-def ev80_k17408_q5  : DeployedColConfig := ⟨.everyday80,  17408, Q5⟩
-def ev80_k34816_q6  : DeployedColConfig := ⟨.everyday80,  34816, Q6⟩
-def std128_k5120_q5 : DeployedColConfig := ⟨.standard128, 5120,  Q5⟩
-def std128_k17408_q6 : DeployedColConfig := ⟨.standard128, 17408, Q6⟩
-def std128_k34816_q6 : DeployedColConfig := ⟨.standard128, 34816, Q6⟩
-
-def allDeployedColConfigs : List DeployedColConfig :=
-  [ev80_k5120_q4, ev80_k5120_q5, ev80_k17408_q5, ev80_k34816_q6,
-   std128_k5120_q5, std128_k17408_q6, std128_k34816_q6]
-
 /-! ## 2. Exact `signed_i40`, `PTQ1_0` Trit & Signed `i8` Scale Semantics -/
 
 /-- Exact two's-complement signed `i8` decoding (`b as i8 as i64`, range `[-128, 127]`). -/
@@ -169,8 +143,6 @@ def signedI40Int (w : Vector UInt8 5) : Int :=
   (w[0].toNat : Int) + (w[1].toNat : Int) * 256 + (w[2].toNat : Int) * 65536 +
   (w[3].toNat : Int) * 16777216 + decodeSignedI8 w[4] * 4294967296
 
-/-- **Exact `signed_i40` Bounds (`signedI40Int_bounds`)**:
-    Every 5-byte word decodes strictly inside `[-2^39, 2^39 - 1]`, hence `|signedI40Int w| ≤ 2^39`. -/
 theorem signedI40Int_bounds (w : Vector UInt8 5) :
     -(2 ^ 39 : Int) ≤ signedI40Int w ∧ signedI40Int w ≤ 2 ^ 39 - 1 ∧
     (signedI40Int w).natAbs ≤ 2 ^ 39 := by
@@ -182,12 +154,10 @@ theorem signedI40Int_bounds (w : Vector UInt8 5) :
   have h4 := decodeSignedI8_bounds w[4]
   omega
 
-/-- Exact `PTQ1_0` trit decoder (`dreggference-col-dispute/src/lib.rs:124-125`):
-    `((b.wrapping_mul(power) as u16 * 3) >> 8) as i64 - 1`. -/
+/-- Exact `PTQ1_0` trit decoder (`dreggference-col-dispute/src/lib.rs:124-125`). -/
 def tritInt (b power : UInt8) : Int :=
   Int.ofNat (((b.toNat * power.toNat) % 256) * 3 / 256) - 1
 
-/-- Every unpacked `PTQ1_0` trit lies strictly in `{-1, 0, +1}` for ALL `(b, power : UInt8)`. -/
 theorem ptq1Trit_in_ternary (b power : UInt8) :
     tritInt b power = -1 ∨ tritInt b power = 0 ∨ tritInt b power = 1 := by
   dsimp only [tritInt]
@@ -203,7 +173,6 @@ theorem ptq1Trit_in_ternary (b power : UInt8) :
 theorem tritInt_natAbs_le_one (b power : UInt8) : (tritInt b power).natAbs ≤ 1 := by
   rcases ptq1Trit_in_ternary b power with h | h | h <;> rw [h] <;> decide
 
-/-- Exact `PTQ1_0` trit powers `[1, 3, 9, 27, 81]` (`lib.rs:122`). -/
 def ptq1Powers : List UInt8 := [1, 3, 9, 27, 81]
 
 def ptq1PowerFin : Fin 5 → UInt8
@@ -213,9 +182,6 @@ def ptq1PowerFin : Fin 5 → UInt8
   | ⟨3, _⟩ => 27
   | ⟨4, _⟩ => 81
 
-/-- Exact `strip_dot` inner-loop sum in `Int` (`dreggference-col-dispute/src/lib.rs:120-130`):
-    iterates over `planes` pairs `(power, planeIdx)` and zips `width` packed bytes with `width`
-    consecutive `signed_i40` words. -/
 def planeDotInt (power : UInt8) : List UInt8 → List (Vector UInt8 5) → Int
   | b :: bs, w :: ws => tritInt b power * signedI40Int w + planeDotInt power bs ws
   | _, _ => 0
@@ -224,9 +190,6 @@ def stripDotInt (width : Nat) (row : List (Vector UInt8 5)) (packed : List UInt8
   (ptq1Powers.zipIdx).foldl (fun acc (power, plane) =>
     acc + planeDotInt power (packed.take width) ((row.drop (plane * width)).take width)) 0
 
-/-- Exact `group_dot` in `Int` (`dreggference-col-dispute/src/lib.rs:139-142`):
-    `strip_dot::<16>(r[0..80], blk[0..16]) + strip_dot::<8>(r[80..120], blk[16..24])
-      + strip_dot::<2>(r[120..128], blk[24..26])`, multiplied by signed `i8` scale `blk[28]`. -/
 def groupAccInt (row : List (Vector UInt8 5)) (block : Vector UInt8 29) : Int :=
   stripDotInt 16 (row.take 80) block.toList +
   stripDotInt 8 ((row.drop 80).take 40) (block.toList.drop 16) +
@@ -235,17 +198,15 @@ def groupAccInt (row : List (Vector UInt8 5)) (block : Vector UInt8 29) : Int :=
 def groupDotInt (row : List (Vector UInt8 5)) (block : Vector UInt8 29) : Int :=
   groupAccInt row block * decodeSignedI8 block[28]
 
-/-- Exact 40-group unreduced integer dot product (`K = 5120`, `lib.rs:132-145`). -/
 def dotTotalInt (rows : Vector (Vector (Vector UInt8 5) 128) 40)
     (column : Vector (Vector UInt8 29) 40) : Int :=
   (List.finRange 40).foldl (fun acc i => acc + groupDotInt rows[i].toList column[i]) 0
 
-/-- Exact `Q5` Euclidean residue matching `total.rem_euclid(Q5) as u64` (`lib.rs:144`). -/
 def dotQ5 (rows : Vector (Vector (Vector UInt8 5) 128) 40)
     (column : Vector (Vector UInt8 29) 40) : UInt64 :=
   UInt64.ofNat ((dotTotalInt rows column).emod (Q5 : Int)).toNat
 
-/-! ## 3. Exact `i64` Overflow Freedom on Shipped `strip_dot` / `group_dot` / `dot` -/
+/-! ## 3. Exact `i64` Overflow Freedom on Shipped `dreggference-col-dispute::dot` (`K = 5120, Q5`) -/
 
 theorem planeDotInt_natAbs_le (power : UInt8) :
     ∀ (bs : List UInt8) (ws : List (Vector UInt8 5)),
@@ -308,8 +269,6 @@ theorem stripDotInt_natAbs_le (width : Nat) (row : List (Vector UInt8 5)) (packe
   simp only [Nat.add_mul] at hMulLe
   omega
 
-/-- Every 128-row group's unscaled accumulator satisfies `|groupAccInt| ≤ 128 * 2^39 = 2^46`,
-    and scaled `|groupDotInt| ≤ 128 * 2^46 = 2^53`. -/
 theorem groupDotInt_natAbs_le (row : List (Vector UInt8 5)) (block : Vector UInt8 29) :
     (groupAccInt row block).natAbs ≤ 2 ^ 46 ∧
     (groupDotInt row block).natAbs ≤ 2 ^ 53 := by
@@ -340,8 +299,6 @@ theorem groupDotInt_natAbs_le (row : List (Vector UInt8 5)) (block : Vector UInt
   have hSc := decodeSignedI8_natAbs_le_128 block[28]
   exact Nat.le_trans (Nat.mul_le_mul hAcc hSc) (by decide)
 
-/-- Every partial sum of the 40-group `Int64` accumulator stays strictly inside `[-2^59, 2^59]`
-    (`<< [-2^63, 2^63 - 1]`), guaranteeing ZERO signed `i64` overflow anywhere in `dot`! -/
 theorem foldl_groupDotInt_bound (rows : Vector (Vector (Vector UInt8 5) 128) 40)
     (column : Vector (Vector UInt8 29) 40) :
     ∀ (idxs : List (Fin 40)) (init : Int),
@@ -357,8 +314,6 @@ theorem foldl_groupDotInt_bound (rows : Vector (Vector (Vector UInt8 5) 128) 40)
       rw [Nat.add_mul, Nat.one_mul, Nat.add_comm]
     omega
 
-/-- Signed `Int64` exactness predicate: an integer `x` fits strictly in signed 64-bit two's
-    complement (`[-2^63, 2^63 - 1]`), so `(Int64.ofInt x).toInt = x` with zero wrap! -/
 theorem int64_ofInt_exact {x : Int} (hLo : -(2 ^ 63 : Int) ≤ x) (hHi : x ≤ 2 ^ 63 - 1) :
     (Int64.ofInt x).toInt = x := by
   rw [Int64.toInt_ofInt]
@@ -381,11 +336,9 @@ theorem int64_ofInt_exact {x : Int} (hLo : -(2 ^ 63 : Int) ≤ x) (hHi : x ≤ 2
 
 /-- **Apex Theorem 2A — Exact `i64` Overflow Freedom of Shipped `dreggference-col-dispute::dot`
     (`dotQ5_i64_exact_no_overflow`)**:
-    For EVERY 40×128 input row of 5-byte `signed_i40` words and EVERY 40×29-byte `PTC1` column:
-    1. `|dotTotalInt rows column| ≤ 40 * 2^53 = 5120 * 2^46 < 2^59 < 2^63 - 1 = i64::MAX`;
-    2. Signed 64-bit conversion is lossless: `(Int64.ofInt (dotTotalInt rows column)).toInt = dotTotalInt rows column`;
-    3. Every group accumulator fits in `[-2^53, 2^53]` (10 bits of headroom below `i64::MAX`);
-    4. The resulting `Q5` residue fits strictly inside `[0, Q5 - 1]`. -/
+    Covers the EXACT shipped `i64` SBF binary (`K = 5120`, 40 groups, `Q5 = 771,400,770,593`):
+    `|dotTotalInt| ≤ 40 * 2^53 = 5120 * 2^46 < 2^59 < i64::MAX`, lossless `Int64` conversion,
+    and canonical residue `< Q5`. -/
 theorem dotQ5_i64_exact_no_overflow
     (rows : Vector (Vector (Vector UInt8 5) 128) 40)
     (column : Vector (Vector UInt8 29) 40) :
@@ -414,138 +367,8 @@ theorem dotQ5_i64_exact_no_overflow
   rw [hU64]
   omega
 
-/-! ## 4. Universal `i128` / `u128` Overflow Freedom Across `K ∈ {5120, 17408, 34816}` & `Q4/Q5/Q6` -/
+/-! ## 4. Shipped 40-Tile `PTC1` Cache + Dual SHA-256 Row/Output Tree Soundness (`K = 5120, Q5`) -/
 
-def unpackBlockTrit (blk : List UInt8) (e : Nat) : Int :=
-  if e < 80 then
-    tritInt (blk.getD (e % 16) 0) (ptq1PowerFin ⟨(e / 16) % 5, Nat.mod_lt _ (by decide)⟩)
-  else if e < 120 then
-    tritInt (blk.getD (16 + (e - 80) % 8) 0) (ptq1PowerFin ⟨((e - 80) / 8) % 5, Nat.mod_lt _ (by decide)⟩)
-  else
-    tritInt (blk.getD (24 + (e - 120) % 2) 0) (ptq1PowerFin ⟨((e - 120) / 2) % 5, Nat.mod_lt _ (by decide)⟩)
-
-theorem unpackBlockTrit_natAbs_le_one (blk : List UInt8) (e : Nat) :
-    (unpackBlockTrit blk e).natAbs ≤ 1 := by
-  unfold unpackBlockTrit
-  split
-  · exact tritInt_natAbs_le_one _ _
-  · split
-    · exact tritInt_natAbs_le_one _ _
-    · exact tritInt_natAbs_le_one _ _
-
-structure Ptq1ColGroup where
-  tritBlock : List UInt8
-  scaleByte : UInt8
-  deriving DecidableEq, Repr
-
-def Ptq1ColGroup.WellFormed (g : Ptq1ColGroup) : Prop :=
-  g.tritBlock.length = ptq1TritBlockBytes
-
-instance (g : Ptq1ColGroup) : Decidable g.WellFormed := by
-  unfold Ptq1ColGroup.WellFormed; infer_instance
-
-def decodeGroupWeights (g : Ptq1ColGroup) : List Int :=
-  let sc := decodeSignedI8 g.scaleByte
-  (List.range ptq1GroupRows).map (fun e => unpackBlockTrit g.tritBlock e * sc)
-
-def decodePtq1Column : List Ptq1ColGroup → List Int
-  | [] => []
-  | g :: gs => decodeGroupWeights g ++ decodePtq1Column gs
-
-theorem decodeGroupWeights_entry_bound (g : Ptq1ColGroup) :
-    ∀ w ∈ decodeGroupWeights g, w.natAbs ≤ 128 := by
-  intro w hw
-  simp only [decodeGroupWeights, List.mem_map] at hw
-  rcases hw with ⟨e, _, rfl⟩
-  rw [Int.natAbs_mul]
-  exact Nat.le_trans (Nat.mul_le_mul (unpackBlockTrit_natAbs_le_one g.tritBlock e)
-    (decodeSignedI8_natAbs_le_128 g.scaleByte)) (by decide)
-
-theorem decodePtq1Column_entry_bound :
-    ∀ (gs : List Ptq1ColGroup) (w : Int), w ∈ decodePtq1Column gs → w.natAbs ≤ 128
-  | [], _, hw => by cases hw
-  | g :: gs, w, hw => by
-    rcases List.mem_append.mp hw with hg | hgs
-    · exact decodeGroupWeights_entry_bound g w hg
-    · exact decodePtq1Column_entry_bound gs w hgs
-
-def colInnerProd : List Int → List Int → Int
-  | bc :: bcs, w :: ws => bc * w + colInnerProd bcs ws
-  | _, _ => 0
-
-def colAbsSum : List Int → List Int → Nat
-  | bc :: bcs, w :: ws => (bc * w).natAbs + colAbsSum bcs ws
-  | _, _ => 0
-
-theorem natAbs_colInnerProd_le_colAbsSum :
-    ∀ (bcs ws : List Int), (colInnerProd bcs ws).natAbs ≤ colAbsSum bcs ws
-  | [], _ => by simp [colInnerProd, colAbsSum]
-  | _ :: _, [] => by simp [colInnerProd, colAbsSum]
-  | bc :: bcs, w :: ws => by
-    simp only [colInnerProd, colAbsSum]
-    have hTri := Int.natAbs_add_le (bc * w) (colInnerProd bcs ws)
-    have ih := natAbs_colInnerProd_le_colAbsSum bcs ws
-    omega
-
-theorem colAbsSum_bounded_by_entry_caps (bcCap wCap : Nat) :
-    ∀ (bcs ws : List Int),
-      (∀ b ∈ bcs, b.natAbs ≤ bcCap) →
-      (∀ w ∈ ws, w.natAbs ≤ wCap) →
-      colAbsSum bcs ws ≤ bcs.length * (bcCap * wCap)
-  | [], _, _, _ => by simp [colAbsSum]
-  | _ :: _, [], _, _ => by simp [colAbsSum]
-  | bc :: bcs, w :: ws, hB, hW => by
-    simp only [colAbsSum, List.length_cons]
-    have hProd : (bc * w).natAbs ≤ bcCap * wCap := by
-      rw [Int.natAbs_mul]
-      exact Nat.mul_le_mul (hB bc (List.mem_cons_self ..)) (hW w (List.mem_cons_self ..))
-    have ih := colAbsSum_bounded_by_entry_caps bcCap wCap bcs ws
-      (fun x hx => hB x (List.mem_cons_of_mem _ hx))
-      (fun y hy => hW y (List.mem_cons_of_mem _ hy))
-    have hStep : (bcs.length + 1) * (bcCap * wCap) = bcCap * wCap + bcs.length * (bcCap * wCap) := by
-      rw [Nat.add_mul, Nat.one_mul, Nat.add_comm]
-    omega
-
-def i128MaxAbs : Nat := 2 ^ 127 - 1
-def u128MaxVal : Nat := 2 ^ 128 - 1
-
-theorem all_deployed_configs_fit_in_u69_and_i128 :
-    ∀ c ∈ allDeployedColConfigs,
-      c.maxAbsInnerProd < 2 ^ 69 ∧
-      c.maxAbsInnerProd ≤ i128MaxAbs ∧
-      c.maxAbsInnerProd ≤ u128MaxVal := by
-  decide
-
-/-- **Apex Theorem 2B — Universal `i128` / `u128` Overflow Freedom Across All Deployed `(K, Q)`
-    (`col_inner_prod_zero_i128_u128_overflow`)**:
-    Across ALL 7 deployed Bonsai 27B configurations (`K ∈ {5120, 17408, 34816}`, `Q ∈ {Q4, Q5, Q6}`),
-    every column inner product stays strictly below `2^69` (leaving 58+ bits of headroom below
-    `i128::MAX` and `u128::MAX`). -/
-theorem col_inner_prod_zero_i128_u128_overflow
-    (c : DeployedColConfig) (hc : c ∈ allDeployedColConfigs)
-    (bcRow : List Int) (groups : List Ptq1ColGroup)
-    (hRowLen : bcRow.length = c.K)
-    (hRowBound : ∀ b ∈ bcRow, b.natAbs ≤ c.halfQ) :
-    let wCol := decodePtq1Column groups
-    colAbsSum bcRow wCol ≤ c.maxAbsInnerProd ∧
-    colAbsSum bcRow wCol < 2 ^ 69 ∧
-    (colInnerProd bcRow wCol).natAbs ≤ i128MaxAbs ∧
-    colAbsSum bcRow wCol ≤ u128MaxVal := by
-  intro wCol
-  have hCaps := all_deployed_configs_fit_in_u69_and_i128 c hc
-  have hAbsLe : colAbsSum bcRow wCol ≤ c.maxAbsInnerProd := by
-    have h1 := colAbsSum_bounded_by_entry_caps c.halfQ 128 bcRow wCol
-      hRowBound (decodePtq1Column_entry_bound groups)
-    rwa [hRowLen] at h1
-  have hInnerLe := natAbs_colInnerProd_le_colAbsSum bcRow wCol
-  exact ⟨hAbsLe, Nat.lt_of_le_of_lt hAbsLe hCaps.1,
-    Nat.le_trans hInnerLe (Nat.le_trans hAbsLe hCaps.2.1),
-    Nat.le_trans hAbsLe hCaps.2.2⟩
-
-/-! ## 5. 40-Tile `PTC1` Cache + Dual SHA-256 Row/Output Tree Soundness (`dreggference-col-dispute`) -/
-
-/-- TurboSHAKE256 `Ptq1WeightTree` hasher (`dreggference-col-dispute/src/lib.rs:80-96`):
-    domain `0x10` leaf `("P", bl, bj, tile)` and domain `0x11` node `(left, right)`. -/
 structure TileTreeHasher where
   leafHash : Nat → Nat → List UInt8 → Digest32
   nodeHash : Digest32 → Digest32 → Digest32
@@ -555,10 +378,6 @@ def TileTreeHasher.CollisionFree (H : TileTreeHasher) : Prop :=
       bl₁ = bl₂ ∧ bj₁ = bj₂ ∧ t₁ = t₂) ∧
   (∀ l₁ r₁ l₂ r₂, H.nodeHash l₁ r₁ = H.nodeHash l₂ r₂ → l₁ = l₂ ∧ r₁ = r₂)
 
-/-- Dual SHA-256 matrix tree hasher (`dreggference-col-dispute/src/lib.rs:151-161,188-196`):
-    - `rowLeaf t row`: `SHA-256("dreggference/Bc-i40/v1" || t_le || row)`
-    - `outputLeaf t j claimed`: `SHA-256("dreggference/Yq5/v1" || t_le || j_le || claimed_le)`
-    - `nodeHash l r`: `SHA-256("dreggference/matrix-node/v1" || l || r)`. -/
 structure ShaMatrixHasher where
   rowLeaf : Nat → Vector (Vector (Vector UInt8 5) 128) 40 → Digest32
   outputLeaf : Nat → Nat → UInt64 → Digest32
@@ -575,9 +394,6 @@ def extractColumnGroup (tile : List UInt8) (hSize : tile.length = tileBytes)
   ⟨(columnGroup tile col).toArray, by
     simpa [ptq1ColGroupBytes, ptq1TritBlockBytes] using columnGroup_length tile col hSize⟩
 
-/-- Exact model of `authenticate_next` (`dreggference-col-dispute/src/lib.rs:64-106`):
-    verifies tile `bl = stored.length`, `bj = j / 128` at index `bl * (n / 128) + bj` with depth
-    `tileDepth`, extracts the `29 B` slice for `col = j % 128`, and appends it to the `PTC1` cache. -/
 def importGroup (H : TileTreeHasher) (modelRoot : Digest32) (n j tileDepth : Nat)
     (stored : List (Vector UInt8 29)) (tile : List UInt8) (path : List Digest32) :
     Option (List (Vector UInt8 29)) :=
@@ -589,7 +405,6 @@ def importGroup (H : TileTreeHasher) (modelRoot : Digest32) (n j tileDepth : Nat
     some (stored ++ [extractColumnGroup tile hGuard.2.2.2.2.2.1 col])
   else none
 
-/-- Sequential 40-group `PTC1` cache import (`40` calls to `opcode 3`). -/
 def importGroupSeq (H : TileTreeHasher) (modelRoot : Digest32) (n j tileDepth : Nat) :
     List (Vector UInt8 29) → List (List UInt8 × List Digest32) → Option (List (Vector UInt8 29))
   | stored, [] => some stored
@@ -598,10 +413,6 @@ def importGroupSeq (H : TileTreeHasher) (modelRoot : Digest32) (n j tileDepth : 
     | none => none
     | some next => importGroupSeq H modelRoot n j tileDepth next rest
 
-/-- **Cache Soundness (`importGroupSeq_binds_every_group`)**:
-    Under a collision-free `TileTreeHasher`, if two valid `importGroupSeq` runs of equal length
-    authenticate tiles against the SAME `modelRoot` for `(n, j, tileDepth)`, EVERY stored 29-byte
-    column slice in the resulting `PTC1` cache MUST be bit-for-bit identical! -/
 theorem importGroupSeq_unique_slices (H : TileTreeHasher) (hCF : H.CollisionFree)
     (modelRoot : Digest32) (n j tileDepth : Nat) :
     ∀ (steps₁ steps₂ : List (List UInt8 × List Digest32))
@@ -646,28 +457,6 @@ theorem importGroupSeq_unique_slices (H : TileTreeHasher) (hCF : H.CollisionFree
           · cases hg₂
         · cases hg₁
 
-theorem importGroupSeq_length (H : TileTreeHasher) (modelRoot : Digest32) (n j tileDepth : Nat) :
-    ∀ (steps : List (List UInt8 × List Digest32)) (acc res : List (Vector UInt8 29)),
-      importGroupSeq H modelRoot n j tileDepth acc steps = some res →
-      res.length = acc.length + steps.length
-  | [], acc, res, h => by
-    simp only [importGroupSeq, Option.some.injEq] at h
-    subst h; simp
-  | (t, p) :: rest, acc, res, h => by
-    dsimp only [importGroupSeq] at h
-    cases hg : importGroup H modelRoot n j tileDepth acc t p with
-    | none => rw [hg] at h; cases h
-    | some nxt =>
-      rw [hg] at h
-      have hNxtLen : nxt.length = acc.length + 1 := by
-        unfold importGroup at hg
-        split_opt_guard hg
-        simp
-      have ih := importGroupSeq_length H modelRoot n j tileDepth rest nxt res h
-      simp only [List.length_cons]
-      omega
-
-/-- Full dispute witness for `opcode 3` (40 tile imports) + `opcode 4` (`resolve`). -/
 structure FullDisputeWitness where
   tileOpenings : List (List UInt8 × List Digest32)
   row : Vector (Vector (Vector UInt8 5) 128) 40
@@ -675,19 +464,13 @@ structure FullDisputeWitness where
   claimed : UInt64
   outputPath : List Digest32
 
-/-- Exact end-to-end model of `dreggference-col-dispute`:
-    1. Authenticates all 40 `PTC1` groups against `modelRoot` for `(n, j, tileDepth)`;
-    2. Verifies `t < m`, row SHA-256 Merkle opening against `inputRoot` at index `t` (`rowDepth`),
-       and output SHA-256 Merkle opening against `outputRoot` at index `t * n + j` (`outputDepth`);
-    3. Computes `actual = dotQ5 row column` and returns `some (1, 2)` (honest/dismiss) if
-       `actual = claimed`, else `some (2, 3)` (fraud/slash)! -/
 def resolveFullDispute (H : TileTreeHasher) (S : ShaMatrixHasher)
     (modelRoot inputRoot outputRoot : Digest32)
     (n m t j tileDepth rowDepth outputDepth : Nat)
     (w : FullDisputeWitness) : Option (UInt8 × UInt8) :=
   if w.tileOpenings.length = 40 ∧ t < m ∧
      w.rowPath.length = rowDepth ∧ w.outputPath.length = outputDepth then
-    match hCache : importGroupSeq H modelRoot n j tileDepth [] w.tileOpenings with
+    match importGroupSeq H modelRoot n j tileDepth [] w.tileOpenings with
     | none => none
     | some slices =>
       if hLen : slices.length = 40 then
@@ -700,11 +483,7 @@ def resolveFullDispute (H : TileTreeHasher) (S : ShaMatrixHasher)
       else none
   else none
 
-/-- **Apex Theorem 2C — Honest-Miner Non-Slashing (`honest_miner_never_slashed`)**:
-    Under collision-free TurboSHAKE256 `H` and SHA-256 `S`, suppose the committed model tiles
-    for column `j` import to `honestSlices`, the committed input row `t` is `honestRow`, and
-    the committed output cell `(t, j)` equals `honestClaim = dotQ5 honestRow honestCol`.
-    Then **NO** challenger witness `w` can EVER make `resolveFullDispute` return `some (2, 3)`! -/
+/-- **Apex Theorem 2C — Honest-Miner Non-Slashing (`honest_miner_never_slashed`)**. -/
 theorem honest_miner_never_slashed (H : TileTreeHasher) (hHCF : H.CollisionFree)
     (S : ShaMatrixHasher) (hSCF : S.CollisionFree)
     (modelRoot inputRoot outputRoot : Digest32)
@@ -760,11 +539,7 @@ theorem honest_miner_never_slashed (H : TileTreeHasher) (hHCF : H.CollisionFree)
       · cases hSlash
   · cases hSlash
 
-/-- **Apex Theorem 2D — Forged-Cell Slash Completeness (`forged_cell_admits_slash`)**:
-    Whenever the committed output cell `(t, j)` holds a forged value
-    `forgedClaim ≠ dotQ5 honestRow honestCol`, submitting the authentic 40-tile `PTC1` cache
-    openings (`1,160 B` column payload / `1,205 B` cache) together with the authentic row `t`
-    and cell `(t, j)` SHA-256 Merkle proofs deterministically produces verdict `some (2, 3)` (`slash`)! -/
+/-- **Apex Theorem 2D — Forged-Cell Slash Completeness (`forged_cell_admits_slash`)**. -/
 theorem forged_cell_admits_slash (H : TileTreeHasher) (S : ShaMatrixHasher)
     (modelRoot inputRoot outputRoot : Digest32)
     (n m t j tileDepth rowDepth outputDepth : Nat)
@@ -805,7 +580,1144 @@ theorem forged_cell_admits_slash (H : TileTreeHasher) (S : ShaMatrixHasher)
     rw [ite_false_branch hNe]
   · rename_i hNot; exact False.elim (hNot hSLen)
 
-/-! ## 6. Concrete Adversarial Falsifiers (Unsigned Scale & Unbound Column Index) -/
+/-! ## 5. Full-Block `dark-pouw/kron-projection/v1` Admissibility & Rank Soundness (`pouw.rs:555-665`) -/
+
+/-- Exact minimum projected rank threshold `KRON_UNFOLD_MIN_RANK = 12` (`pouw.rs:34`). -/
+def kronUnfoldMinRank : Nat := 12
+
+/-- Exact ASCII domain bytes `"dark-pouw/kron-projection/v1"` (`pouw.rs:565`). -/
+def kronProjDomainBytes : List UInt8 :=
+  [100, 97, 114, 107, 45, 112, 111, 117, 119, 47, 107, 114, 111, 110, 45,
+   112, 114, 111, 106, 101, 99, 116, 105, 111, 110, 47, 118, 49]
+
+/-- Exact Fiat-Shamir preimage of `kronecker_ranks` (`pouw.rs:564-565`):
+    `"dark-pouw/kron-projection/v1" || u32_le(r) || u32_le(p) || block[r*r]`. -/
+structure KronProjPreimage where
+  dimR : UInt32
+  primeP : UInt32
+  block : List UInt8
+  deriving DecidableEq
+
+def encodeKronProjPreimage (k : KronProjPreimage) : List UInt8 :=
+  kronProjDomainBytes ++ leBytes k.dimR.toNat 4 ++ leBytes k.primeP.toNat 4 ++ k.block
+
+/-- **Apex Theorem 2E-0 — Strict Injectivity of `dark-pouw/kron-projection/v1` Preimage
+    (`kronProjPreimage_injective`)**:
+    Every single byte of the `r × r` (`16,384 B` at `r = 128`) block together with `(r, p)` is
+    injectively bound before entering `TurboSHAKE256(ds::LEAF)`! -/
+theorem kronProjPreimage_injective {a b : KronProjPreimage}
+    (hEq : encodeKronProjPreimage a = encodeKronProjPreimage b) : a = b := by
+  unfold encodeKronProjPreimage at hEq
+  simp only [List.append_assoc] at hEq
+  have h0 := (append_eq_of_len_eq (rfl : kronProjDomainBytes.length = kronProjDomainBytes.length) hEq).2
+  have h1 := append_eq_of_len_eq (by rw [leBytes_length, leBytes_length]) h0
+  have hR : a.dimR = b.dimR := leBytes_u32_injective h1.1
+  have h2 := append_eq_of_len_eq (by rw [leBytes_length, leBytes_length]) h1.2
+  have hP : a.primeP = b.primeP := leBytes_u32_injective h2.1
+  have hB : a.block = b.block := h2.2
+  cases a; cases b
+  simp only at hR hP hB
+  subst hR; subst hP; subst hB
+  rfl
+
+/-! ### Self-Contained Modular Linear Algebra & Finite-Field Counting Rank Bound over `GF(p)` -/
+
+/-- Prime-field specification for `Z / pZ` (e.g., `p ∈ {251, 241, 239, 233, 229, ...}`). -/
+structure PrimeModSpec (p : Nat) : Prop where
+  ge_two : 2 ≤ p
+  integral : ∀ a b : Nat, (a * b) % p = 0 → a % p = 0 ∨ b % p = 0
+
+/-- Exact finite sum over `Fin n`. -/
+def finSum {n : Nat} (f : Fin n → Nat) : Nat :=
+  (List.finRange n).foldl (fun acc i => acc + f i) 0
+
+private theorem foldl_add_shift {α : Type} (f : α → Nat) :
+    ∀ (xs : List α) (init : Nat),
+      xs.foldl (fun acc x => acc + f x) init = init + xs.foldl (fun acc x => acc + f x) 0
+  | [], init => by simp
+  | x :: xs, init => by
+    simp only [List.foldl_cons, Nat.zero_add]
+    rw [foldl_add_shift f xs (init + f x), foldl_add_shift f xs (f x), Nat.add_assoc]
+
+private theorem foldl_add_mod {α : Type} (p : Nat) (f g : α → Nat)
+    (hEq : ∀ x, f x % p = g x % p) :
+    ∀ (xs : List α) (i1 i2 : Nat), i1 % p = i2 % p →
+      (xs.foldl (fun acc x => acc + f x) i1) % p =
+      (xs.foldl (fun acc x => acc + g x) i2) % p
+  | [], i1, i2, hi => hi
+  | x :: xs, i1, i2, hi => by
+    simp only [List.foldl_cons]
+    apply foldl_add_mod p f g hEq xs
+    rw [Nat.add_mod, hi, hEq x, ← Nat.add_mod]
+
+theorem finSum_congr_mod {n : Nat} (p : Nat) {f g : Fin n → Nat}
+    (h : ∀ i : Fin n, f i % p = g i % p) :
+    finSum f % p = finSum g % p :=
+  foldl_add_mod p f g h (List.finRange n) 0 0 rfl
+
+private theorem foldl_add_distrib {α : Type} (f g : α → Nat) :
+    ∀ (xs : List α) (a b : Nat),
+      xs.foldl (fun acc x => acc + (f x + g x)) (a + b) =
+      xs.foldl (fun acc x => acc + f x) a + xs.foldl (fun acc x => acc + g x) b
+  | [], a, b => rfl
+  | x :: xs, a, b => by
+    simp only [List.foldl_cons]
+    have hRe : a + b + (f x + g x) = (a + f x) + (b + g x) := by omega
+    rw [hRe]
+    exact foldl_add_distrib f g xs (a + f x) (b + g x)
+
+theorem finSum_add {n : Nat} (f g : Fin n → Nat) :
+    finSum (fun i => f i + g i) = finSum f + finSum g :=
+  foldl_add_distrib f g (List.finRange n) 0 0
+
+private theorem foldl_mul_left {α : Type} (c : Nat) (f : α → Nat) :
+    ∀ (xs : List α) (init : Nat),
+      xs.foldl (fun acc x => acc + c * f x) (c * init) =
+      c * xs.foldl (fun acc x => acc + f x) init
+  | [], _ => rfl
+  | x :: xs, init => by
+    simp only [List.foldl_cons, ← Nat.mul_add]
+    exact foldl_mul_left c f xs (init + f x)
+
+theorem finSum_mul_left {n : Nat} (c : Nat) (f : Fin n → Nat) :
+    finSum (fun i => c * f i) = c * finSum f := by
+  simpa [finSum] using foldl_mul_left c f (List.finRange n) 0
+
+theorem finSum_mul_right {n : Nat} (c : Nat) (f : Fin n → Nat) :
+    finSum (fun i => f i * c) = finSum f * c := by
+  have h1 : (fun i => f i * c) = (fun i => c * f i) := funext fun i => Nat.mul_comm _ _
+  rw [h1, finSum_mul_left, Nat.mul_comm]
+
+theorem finSum_zero {n : Nat} : finSum (fun _ : Fin n => 0) = 0 := by
+  have hAux : ∀ (xs : List (Fin n)) (a : Nat), xs.foldl (fun acc _ => acc + 0) a = a := by
+    intro xs; induction xs with
+    | nil => intro a; rfl
+    | cons _ rest ih => intro a; simpa using ih a
+  exact hAux (List.finRange n) 0
+
+private theorem foldl_swap {α β : Type} (f : α → β → Nat) :
+    ∀ (xs : List α) (ys : List β) (init : Nat),
+      xs.foldl (fun acc x => acc + ys.foldl (fun acc2 y => acc2 + f x y) 0) init =
+      ys.foldl (fun acc2 y => acc2 + xs.foldl (fun acc x => acc + f x y) 0) init
+  | [], ys, init => by
+    simp only [List.foldl_nil]
+    have hZ : ∀ (zs : List β) (a : Nat), zs.foldl (fun acc _ => acc + 0) a = a := by
+      intro zs; induction zs with
+      | nil => intro a; rfl
+      | cons _ r ih => intro a; simpa using ih a
+    exact (hZ ys init).symm
+  | x :: xs, ys, init => by
+    simp only [List.foldl_cons]
+    rw [foldl_swap f xs ys (init + ys.foldl (fun acc2 y => acc2 + f x y) 0)]
+    rw [foldl_add_shift (fun y => xs.foldl (fun acc a => acc + f a y) 0) ys,
+        foldl_add_shift (fun y => xs.foldl (fun acc a => acc + f a y) (0 + f x y)) ys]
+    have hEq : ys.foldl (fun acc2 y => acc2 + xs.foldl (fun acc a => acc + f a y) (0 + f x y)) 0 =
+        ys.foldl (fun acc2 y => acc2 + f x y) 0 +
+        ys.foldl (fun acc2 y => acc2 + xs.foldl (fun acc a => acc + f a y) 0) 0 := by
+      have hFun : (fun acc2 y => acc2 + xs.foldl (fun acc a => acc + f a y) (0 + f x y)) =
+          (fun acc2 y => acc2 + (f x y + xs.foldl (fun acc a => acc + f a y) 0)) :=
+        funext fun acc2 => funext fun y => by rw [Nat.zero_add, foldl_add_shift (fun a => f a y) xs (f x y)]
+      rw [hFun]
+      exact foldl_add_distrib (fun y => f x y) (fun y => xs.foldl (fun acc a => acc + f a y) 0) ys 0 0
+    rw [hEq, Nat.add_assoc]
+
+theorem finSum_comm {m n : Nat} (f : Fin m → Fin n → Nat) :
+    finSum (fun i => finSum (fun j => f i j)) = finSum (fun j => finSum (fun i => f i j)) :=
+  foldl_swap f (List.finRange m) (List.finRange n) 0
+
+/-- Matrix product modulo `p`. -/
+def matMulMod {m k n : Nat} (p : Nat) (A : Fin m → Fin k → Nat) (B : Fin k → Fin n → Nat) :
+    Fin m → Fin n → Nat :=
+  fun i j => finSum (fun t => A i t * B t j) % p
+
+/-- Matrix addition modulo `p`. -/
+def matAddMod {m n : Nat} (p : Nat) (A B : Fin m → Fin n → Nat) : Fin m → Fin n → Nat :=
+  fun i j => (A i j + B i j) % p
+
+/-- Exact matrix factorization rank bound over `GF(p)`: `M ≡ L · R (mod p)` with inner dimension `k`. -/
+def HasRankLe {m n : Nat} (p k : Nat) (M : Fin m → Fin n → Nat) : Prop :=
+  ∃ (L : Fin m → Fin k → Nat) (R : Fin k → Fin n → Nat),
+    ∀ i j, M i j % p = finSum (fun t => L i t * R t j) % p
+
+/-- **Rank Submultiplicativity (`hasRankLe_mul_right`)**:
+    Right-multiplying ANY matrix of rank `≤ k` by ANY projection matrix `G` preserves rank `≤ k`! -/
+theorem hasRankLe_mul_right {m n q : Nat} {p k : Nat} {M : Fin m → Fin n → Nat}
+    (hRk : HasRankLe p k M) (G : Fin n → Fin q → Nat) :
+    HasRankLe p k (matMulMod p M G) := by
+  rcases hRk with ⟨L, R, hFactor⟩
+  refine ⟨L, fun t col => finSum (fun j => R t j * G j col) % p, ?_⟩
+  intro i col
+  dsimp only [matMulMod]
+  rw [Nat.mod_mod_of_dvd _ (Nat.dvd_refl p)]
+  have hSub : finSum (fun j => M i j * G j col) % p =
+      finSum (fun j => finSum (fun t => L i t * (R t j * G j col))) % p := by
+    apply finSum_congr_mod p
+    intro j
+    rw [Nat.mul_mod, hFactor i j, ← Nat.mul_mod, ← finSum_mul_right]
+    have hAssoc : (fun t => L i t * R t j * G j col) = (fun t => L i t * (R t j * G j col)) :=
+      funext fun t => Nat.mul_assoc _ _ _
+    rw [hAssoc]
+  rw [hSub, finSum_comm]
+  apply finSum_congr_mod p
+  intro t
+  rw [finSum_mul_left, Nat.mul_mod, Nat.mul_mod (L i t), Nat.mod_mod_of_dvd _ (Nat.dvd_refl p)]
+
+/-- **Rank Subadditivity (`hasRankLe_add`)**:
+    Sum of a rank-`≤ k₁` matrix and a rank-`≤ k₂` matrix has rank `≤ k₁ + k₂`! -/
+theorem hasRankLe_add {m n : Nat} {p k₁ k₂ : Nat} {A B : Fin m → Fin n → Nat}
+    (hA : HasRankLe p k₁ A) (hB : HasRankLe p k₂ B) :
+    HasRankLe p (k₁ + k₂) (matAddMod p A B) := by
+  rcases hA with ⟨L₁, R₁, hF₁⟩
+  rcases hB with ⟨L₂, R₂, hF₂⟩
+  let L : Fin m → Fin (k₁ + k₂) → Nat := fun i t =>
+    if h : t.val < k₁ then L₁ i ⟨t.val, h⟩ else L₂ i ⟨t.val - k₁, by omega⟩
+  let R : Fin (k₁ + k₂) → Fin n → Nat := fun t j =>
+    if h : t.val < k₁ then R₁ ⟨t.val, h⟩ j else R₂ ⟨t.val - k₁, by omega⟩ j
+  have hSplitSum : ∀ (f : Fin (k₁ + k₂) → Nat),
+      finSum f = finSum (fun t : Fin k₁ => f ⟨t.val, by omega⟩) +
+                 finSum (fun t : Fin k₂ => f ⟨k₁ + t.val, by omega⟩) := by
+    intro f
+    have hRange : List.finRange (k₁ + k₂) =
+        (List.finRange k₁).map (fun t : Fin k₁ => (⟨t.val, by omega⟩ : Fin (k₁ + k₂))) ++
+        (List.finRange k₂).map (fun t : Fin k₂ => (⟨k₁ + t.val, by omega⟩ : Fin (k₁ + k₂))) := by
+      apply List.ext_getElem
+      · simp
+      · intro idx h1 h2
+        simp only [List.getElem_finRange, List.getElem_append, List.length_map,
+          List.length_finRange, List.getElem_map]
+        split <;> ext <;> simp <;> omega
+    unfold finSum
+    rw [hRange, List.foldl_append, foldl_add_shift, List.foldl_map, List.foldl_map]
+  refine ⟨L, R, ?_⟩
+  intro i j
+  dsimp only [matAddMod]
+  rw [Nat.mod_mod_of_dvd _ (Nat.dvd_refl p), Nat.add_mod, hF₁ i j, hF₂ i j, ← Nat.add_mod]
+  rw [hSplitSum (fun t => L i t * R t j)]
+  have hL1 : (fun t : Fin k₁ => L i ⟨t.val, by omega⟩ * R ⟨t.val, by omega⟩ j) =
+      (fun t : Fin k₁ => L₁ i t * R₁ t j) := by
+    funext t; dsimp only [L, R]; rw [dite_eq_left t.isLt, dite_eq_left t.isLt]
+  have hL2 : (fun t : Fin k₂ => L i ⟨k₁ + t.val, by omega⟩ * R ⟨k₁ + t.val, by omega⟩ j) =
+      (fun t : Fin k₂ => L₂ i t * R₂ t j) := by
+    funext t; dsimp only [L, R]
+    have hNot : ¬ (k₁ + t.val < k₁) := by omega
+    rw [dite_eq_right hNot, dite_eq_right hNot]
+    have hSub : (⟨k₁ + t.val - k₁, by omega⟩ : Fin k₂) = t := by ext; simp
+    rw [hSub]
+  rw [hL1, hL2]
+
+private theorem finSum_indicator_single {n : Nat} (idx : Fin n) (val : Nat) :
+    finSum (fun t : Fin n => if t = idx then val else 0) = val := by
+  have hAux : ∀ (xs : List (Fin n)) (init : Nat),
+      xs.Nodup →
+      xs.foldl (fun acc t => acc + if t = idx then val else 0) init =
+      init + if idx ∈ xs then val else 0 := by
+    intro xs
+    induction xs with
+    | nil => intro init _; simp
+    | cons x rest ih =>
+      intro init hNd
+      have hNdCons := List.nodup_cons.mp hNd
+      simp only [List.foldl_cons, List.mem_cons]
+      rw [ih (init + if x = idx then val else 0) hNdCons.2]
+      by_cases hx : x = idx
+      · subst hx
+        have hNotIn : x ∉ rest := hNdCons.1
+        simp [hNotIn]
+      · have hNe : idx ≠ x := Ne.symm hx
+        simp [hx, hNe]
+  have hRes := hAux (List.finRange n) 0 (List.nodup_finRange n)
+  simpa [finSum, List.mem_finRange] using hRes
+
+private theorem nodup_getElem_inj {α : Type} :
+    ∀ {xs : List α}, xs.Nodup → ∀ {i j : Nat} (hi : i < xs.length) (hj : j < xs.length),
+      xs[i] = xs[j] → i = j
+  | [], _, _, _, hi, _, _ => absurd hi (by simp)
+  | x :: rest, hNd, i, j, hi, hj, hEq => by
+    rcases List.nodup_cons.mp hNd with ⟨hNotMem, hNdR⟩
+    cases i with
+    | zero =>
+      cases j with
+      | zero => rfl
+      | succ j' =>
+        simp only [List.getElem_cons_zero, List.getElem_cons_succ] at hEq
+        exact False.elim (hNotMem (hEq ▸ List.getElem_mem (by simp at hj; omega)))
+    | succ i' =>
+      cases j with
+      | zero =>
+        simp only [List.getElem_cons_zero, List.getElem_cons_succ] at hEq
+        exact False.elim (hNotMem (hEq.symm ▸ List.getElem_mem (by simp at hi; omega)))
+      | succ j' =>
+        simp only [List.getElem_cons_succ] at hEq
+        exact congrArg Nat.succ (nodup_getElem_inj hNdR (by simp at hi; omega) (by simp at hj; omega) hEq)
+
+/-- **Column-Support Rank Bound (`hasRankLe_of_col_support`)**:
+    Any matrix `E` whose nonzero entries (mod `p`) lie in a list `cols` of column indices has
+    `HasRankLe p cols.length E`! -/
+theorem hasRankLe_of_col_support {m n : Nat} (p : Nat) (E : Fin m → Fin n → Nat)
+    (cols : List (Fin n)) (hNodup : cols.Nodup)
+    (hSupp : ∀ i j, j ∉ cols → E i j % p = 0) :
+    HasRankLe p cols.length E := by
+  let L : Fin m → Fin cols.length → Nat := fun i t => E i cols[t]
+  let R : Fin cols.length → Fin n → Nat := fun t j => if cols[t] = j then 1 else 0
+  refine ⟨L, R, ?_⟩
+  intro i j
+  by_cases hMem : j ∈ cols
+  · rcases List.getElem_of_mem hMem with ⟨idx, hIdx, rfl⟩
+    have hEq : (fun t : Fin cols.length => L i t * R t cols[idx]) =
+        (fun t : Fin cols.length => if t = ⟨idx, hIdx⟩ then E i cols[idx] else 0) := by
+      funext t
+      dsimp only [L, R]
+      by_cases ht : t = ⟨idx, hIdx⟩
+      · subst ht; simp
+      · have hNeVal : cols[t] ≠ cols[idx] := by
+          intro hColEq
+          have hIdxEq := nodup_getElem_inj hNodup t.isLt hIdx hColEq
+          exact ht (Fin.ext hIdxEq)
+        rw [ite_false_branch ht, ite_false_branch hNeVal, Nat.mul_zero]
+    rw [hEq, finSum_indicator_single ⟨idx, hIdx⟩ (E i cols[idx])]
+  · have hZero : (fun t : Fin cols.length => L i t * R t j) = (fun _ => 0) := by
+      funext t; dsimp only [L, R]
+      have hNe : cols[t] ≠ j := fun hE => hMem (hE ▸ List.getElem_mem t.isLt)
+      rw [ite_false_branch hNe, Nat.mul_zero]
+    rw [hZero, finSum_zero, hSupp i j hMem, Nat.zero_mod]
+
+/-! ### Finite Pigeonhole & Non-Vacuity: Echelon Pivot Rank `≤` Factorization Rank over `GF(p)` -/
+
+/-- Exact finite pigeonhole for `Fin`: an injective function `Fin a → Fin b` implies `a ≤ b`. -/
+private theorem fin_inj_le : ∀ {a b : Nat} (f : Fin a → Fin b), Function.Injective f → a ≤ b
+  | 0, _, _, _ => Nat.zero_le _
+  | a + 1, 0, f, _ => Fin.elim0 (f ⟨0, by omega⟩)
+  | a + 1, b + 1, f, hInj => by
+    let lastA : Fin (a + 1) := ⟨a, by omega⟩
+    let lastB : Fin (b + 1) := ⟨b, by omega⟩
+    -- Swap `f lastA` with `lastB` in `Fin (b + 1)` so `g lastA = lastB`:
+    let swap (y : Fin (b + 1)) : Fin (b + 1) :=
+      if y = f lastA then lastB else if y = lastB then f lastA else y
+    have hSwapInvol : ∀ y, swap (swap y) = y := by
+      intro y; dsimp only [swap]
+      by_cases h1 : y = f lastA
+      · subst h1
+        by_cases hFL : f lastA = lastB
+        · simp [hFL]
+        · have hNe : lastB ≠ f lastA := Ne.symm hFL
+          simp [hNe]
+      · by_cases h2 : y = lastB
+        · subst h2; simp [h1]
+        · simp [h1, h2]
+    have hSwapInj : Function.Injective swap := by
+      intro x y hxy
+      have h := congrArg swap hxy
+      rwa [hSwapInvol x, hSwapInvol y] at h
+    let g : Fin a → Fin b := fun i =>
+      let y := swap (f ⟨i.val, by omega⟩)
+      have hNeLast : y ≠ lastB := by
+        intro hEq
+        have hLast : swap (f lastA) = lastB := by dsimp only [swap]; simp
+        have hF : f ⟨i.val, by omega⟩ = f lastA := hSwapInj (hEq.trans hLast.symm)
+        have hI : (⟨i.val, by omega⟩ : Fin (a + 1)) = lastA := hInj hF
+        have hVal := congrArg Fin.val hI
+        dsimp only [lastA] at hVal
+        have hLt := i.isLt
+        omega
+      ⟨y.val, by have := y.isLt; have : y.val ≠ b := fun h => hNeLast (Fin.ext h); omega⟩
+    have hGInj : Function.Injective g := by
+      intro i j hij
+      have hVal : (swap (f ⟨i.val, by omega⟩)).val = (swap (f ⟨j.val, by omega⟩)).val := by
+        have hv := congrArg Fin.val hij; dsimp only [g] at hv; exact hv
+      have hF : f ⟨i.val, by omega⟩ = f ⟨j.val, by omega⟩ := hSwapInj (Fin.ext hVal)
+      have hIJ : (⟨i.val, by omega⟩ : Fin (a + 1)) = ⟨j.val, by omega⟩ := hInj hF
+      have hNat : (⟨i.val, by omega⟩ : Fin (a + 1)).val = (⟨j.val, by omega⟩ : Fin (a + 1)).val :=
+        congrArg Fin.val hIJ
+      exact Fin.ext hNat
+    exact Nat.succ_le_succ (fin_inj_le g hGInj)
+
+/-- Base-`p` bijection `(Fin r → Fin p) → Fin (p ^ r)`. -/
+private def vecToNat (p : Nat) : ∀ {r : Nat}, (Fin r → Fin p) → Nat
+  | 0, _ => 0
+  | r + 1, v => (v ⟨r, by omega⟩).val + p * vecToNat p (fun i : Fin r => v ⟨i.val, by omega⟩)
+
+private theorem vecToNat_lt (p : Nat) : ∀ {r : Nat} (v : Fin r → Fin p), vecToNat p v < p ^ r
+  | 0, _ => by simp [vecToNat]
+  | r + 1, v => by
+    have ih := vecToNat_lt p (fun i : Fin r => v ⟨i.val, by omega⟩)
+    have hLast := (v ⟨r, by omega⟩).isLt
+    dsimp only [vecToNat]
+    rw [Nat.pow_succ']
+    have hMul : p * vecToNat p (fun i : Fin r => v ⟨i.val, by omega⟩) + p ≤ p * p ^ r := by
+      have h1 : vecToNat p (fun i : Fin r => v ⟨i.val, by omega⟩) + 1 ≤ p ^ r := by omega
+      have h2 := Nat.mul_le_mul_left p h1
+      rw [Nat.mul_add, Nat.mul_one] at h2
+      exact h2
+    omega
+
+private theorem vecToNat_inj (p : Nat) :
+    ∀ {r : Nat} {u v : Fin r → Fin p}, vecToNat p u = vecToNat p v → u = v
+  | 0, _, _, _ => funext fun i => Fin.elim0 i
+  | r + 1, u, v, hEq => by
+    dsimp only [vecToNat] at hEq
+    have hu := (u ⟨r, by omega⟩).isLt
+    have hv := (v ⟨r, by omega⟩).isLt
+    have hHead : (u ⟨r, by omega⟩).val = (v ⟨r, by omega⟩).val := by
+      have hMod := congrArg (· % p) hEq
+      rw [Nat.add_mul_mod_self_left, Nat.add_mul_mod_self_left,
+          Nat.mod_eq_of_lt hu, Nat.mod_eq_of_lt hv] at hMod
+      exact hMod
+    have hTailEq : vecToNat p (fun i : Fin r => u ⟨i.val, by omega⟩) =
+        vecToNat p (fun i : Fin r => v ⟨i.val, by omega⟩) := by
+      have hMul : p * vecToNat p (fun i : Fin r => u ⟨i.val, by omega⟩) =
+          p * vecToNat p (fun i : Fin r => v ⟨i.val, by omega⟩) := by omega
+      exact Nat.eq_of_mul_eq_mul_left (by omega : 0 < p) hMul
+    have hTail := vecToNat_inj p hTailEq
+    funext i
+    by_cases hi : i.val < r
+    · have hApp := congrFun hTail ⟨i.val, hi⟩
+      exact hApp
+    · have hiEq : i = ⟨r, by omega⟩ := Fin.ext (by have := i.isLt; dsimp only []; omega)
+      rw [hiEq]
+      exact Fin.ext hHead
+
+private def natToVec (p : Nat) (hp : 0 < p) : ∀ (r : Nat), Nat → (Fin r → Fin p)
+  | 0, _ => fun i => Fin.elim0 i
+  | r + 1, x => fun i =>
+    if h : i.val < r then natToVec p hp r (x / p) ⟨i.val, h⟩
+    else ⟨x % p, Nat.mod_lt x hp⟩
+
+private theorem vecToNat_natToVec (p : Nat) (hp : 0 < p) :
+    ∀ (r x : Nat), x < p ^ r → vecToNat p (natToVec p hp r x) = x
+  | 0, x, hx => by simp at hx; simp [vecToNat, hx]
+  | r + 1, x, hx => by
+    dsimp only [vecToNat, natToVec]
+    have hNot : ¬ (r < r) := by omega
+    rw [dite_eq_right hNot]
+    have hSub : (fun i : Fin r => if h : i.val < r then natToVec p hp r (x / p) ⟨i.val, h⟩
+        else ⟨x % p, Nat.mod_lt x hp⟩) = natToVec p hp r (x / p) := by
+      funext i; rw [dite_eq_left i.isLt]
+    rw [hSub]
+    have hDivLt : x / p < p ^ r := by
+      rw [Nat.pow_succ'] at hx
+      exact Nat.div_lt_of_lt_mul hx
+    rw [vecToNat_natToVec p hp r (x / p) hDivLt]
+    dsimp only []
+    have hEd := Nat.div_add_mod x p
+    omega
+
+private theorem pow_le_pow_imp_le {p r k : Nat} (hp : 2 ≤ p) (h : p ^ r ≤ p ^ k) : r ≤ k := by
+  by_cases hGt : k < r
+  · have hStrict : p ^ k < p ^ r := by
+      have hStep : ∀ d : Nat, p ^ k < p ^ (k + d + 1) := by
+        intro d; induction d with
+        | zero =>
+          rw [Nat.add_zero, Nat.pow_succ]
+          have hPos : 0 < p ^ k := Nat.pow_pos (by omega)
+          have hMul : p ^ k * 2 ≤ p ^ k * p := Nat.mul_le_mul_left _ hp
+          omega
+        | succ d ih =>
+          rw [show k + (d + 1) + 1 = (k + d + 1) + 1 by omega, Nat.pow_succ]
+          have hPos : 0 < p ^ (k + d + 1) := Nat.pow_pos (by omega)
+          have hMul : p ^ (k + d + 1) * 1 ≤ p ^ (k + d + 1) * p := Nat.mul_le_mul_left _ (by omega)
+          omega
+      have hEq : r = k + (r - k - 1) + 1 := by omega
+      rw [hEq]; exact hStep (r - k - 1)
+    omega
+  · omega
+
+/-- Exact linear independence predicate over `GF(p)`: `r` rows `rows 0, ..., rows (r-1)` of `M`
+    generate distinct linear combinations over `Fin r → Fin p` (true in particular for any `r`
+    non-zero Gaussian elimination pivot rows in echelon form!). -/
+def RowsLinearlyIndependent {m n r : Nat} (p : Nat) (M : Fin m → Fin n → Nat)
+    (rows : Fin r → Fin m) : Prop :=
+  ∀ u v : Fin r → Fin p,
+    (∀ j : Fin n, finSum (fun a => (u a).val * M (rows a) j) % p =
+                  finSum (fun a => (v a).val * M (rows a) j) % p) →
+    u = v
+
+/-- Echelon-form certificate over `GF(p)`: `r` rows with nonzero diagonal pivots `M (rows a) (cols a) % p ≠ 0`
+    and zeros below the diagonal (`b > a → M (rows b) (cols a) % p = 0`) are automatically linearly independent! -/
+theorem echelon_rows_linearly_independent {m n r : Nat} {p : Nat} (hPrime : PrimeModSpec p)
+    (M : Fin m → Fin n → Nat) (rows : Fin r → Fin m) (cols : Fin r → Fin n)
+    (hPiv : ∀ a : Fin r, M (rows a) (cols a) % p ≠ 0)
+    (hBelow : ∀ a b : Fin r, a.val < b.val → M (rows b) (cols a) % p = 0) :
+    RowsLinearlyIndependent p M rows := by
+  have hpPos : 0 < p := by have := hPrime.ge_two; omega
+  intro u v hComb
+  have hStrong : ∀ (a : Nat) (ha : a < r), u ⟨a, ha⟩ = v ⟨a, ha⟩ := by
+    intro a
+    induction a using Nat.strongRecOn with
+    | ind a ih =>
+      intro ha
+      have hCol := hComb (cols ⟨a, ha⟩)
+      let prefixSum : Nat := finSum (fun b : Fin r =>
+        if b.val < a then (u b).val * M (rows b) (cols ⟨a, ha⟩) else 0)
+      have hClean : ∀ (w : Fin r → Fin p), (∀ b : Fin r, b.val < a → w b = u b) →
+          finSum (fun b => (w b).val * M (rows b) (cols ⟨a, ha⟩)) % p =
+          (prefixSum + (w ⟨a, ha⟩).val * M (rows ⟨a, ha⟩) (cols ⟨a, ha⟩)) % p := by
+        intro w hw
+        have hTermEq : ∀ b : Fin r,
+            ((w b).val * M (rows b) (cols ⟨a, ha⟩)) % p =
+            ((if b.val < a then (u b).val * M (rows b) (cols ⟨a, ha⟩) else 0) +
+             (if b = ⟨a, ha⟩ then (w ⟨a, ha⟩).val * M (rows ⟨a, ha⟩) (cols ⟨a, ha⟩) else 0)) % p := by
+          intro b
+          by_cases hLt : b.val < a
+          · have hNe : b ≠ ⟨a, ha⟩ := fun h => by have hv : b.val = a := congrArg Fin.val h; omega
+            rw [ite_true_branch hLt, ite_false_branch hNe, Nat.add_zero, hw b hLt]
+          · by_cases hEq : b = ⟨a, ha⟩
+            · subst hEq
+              rw [ite_false_branch hLt, ite_true_branch rfl, Nat.zero_add]
+            · have hGt : (⟨a, ha⟩ : Fin r).val < b.val := by
+                have hNeV : b.val ≠ a := fun h => hEq (Fin.ext h)
+                change a < b.val
+                omega
+              have hBelowB : M (rows b) (cols ⟨a, ha⟩) % p = 0 := hBelow ⟨a, ha⟩ b hGt
+              rw [ite_false_branch hLt, ite_false_branch hEq, Nat.add_zero, Nat.zero_mod,
+                  Nat.mul_mod, hBelowB, Nat.mul_zero, Nat.zero_mod]
+        rw [finSum_congr_mod p hTermEq, finSum_add, finSum_indicator_single ⟨a, ha⟩]
+      have hU := hClean u (fun _ _ => rfl)
+      have hV := hClean v (fun b hb => (ih b.val hb b.isLt).symm)
+      rw [hU, hV] at hCol
+      -- Cancel `prefixSum` modulo `p` and apply primality (`hPrime.integral`):
+      have hCancel : ∀ x y : Nat, x < p → y < p →
+          (prefixSum + x * M (rows ⟨a, ha⟩) (cols ⟨a, ha⟩)) % p =
+          (prefixSum + y * M (rows ⟨a, ha⟩) (cols ⟨a, ha⟩)) % p → x = y := by
+        intro x y hx hy hEqMod
+        -- WLOG check `x ≤ y` vs `y ≤ x`:
+        have hModEq : (x * M (rows ⟨a, ha⟩) (cols ⟨a, ha⟩)) % p =
+                      (y * M (rows ⟨a, ha⟩) (cols ⟨a, ha⟩)) % p := by
+          let pre := prefixSum % p
+          let rx := (x * M (rows ⟨a, ha⟩) (cols ⟨a, ha⟩)) % p
+          let ry := (y * M (rows ⟨a, ha⟩) (cols ⟨a, ha⟩)) % p
+          have hPreLt : pre < p := Nat.mod_lt _ hpPos
+          have hRxLt : rx < p := Nat.mod_lt _ hpPos
+          have hRyLt : ry < p := Nat.mod_lt _ hpPos
+          have hS : (pre + rx) % p = (pre + ry) % p := by
+            dsimp only [pre, rx, ry]
+            rw [← Nat.add_mod, ← Nat.add_mod]; exact hEqMod
+          by_cases hx1 : pre + rx < p <;> by_cases hy1 : pre + ry < p
+          · rw [Nat.mod_eq_of_lt hx1, Nat.mod_eq_of_lt hy1] at hS; omega
+          · rw [Nat.mod_eq_of_lt hx1, show pre + ry = (pre + ry - p) + p by omega,
+                Nat.add_mod_right, Nat.mod_eq_of_lt (by omega : pre + ry - p < p)] at hS; omega
+          · rw [show pre + rx = (pre + rx - p) + p by omega, Nat.add_mod_right,
+                Nat.mod_eq_of_lt (by omega : pre + rx - p < p), Nat.mod_eq_of_lt hy1] at hS; omega
+          · rw [show pre + rx = (pre + rx - p) + p by omega, Nat.add_mod_right,
+                Nat.mod_eq_of_lt (by omega : pre + rx - p < p),
+                show pre + ry = (pre + ry - p) + p by omega, Nat.add_mod_right,
+                Nat.mod_eq_of_lt (by omega : pre + ry - p < p)] at hS; omega
+        by_cases hLe : x ≤ y
+        · have hDiff : ((y - x) * M (rows ⟨a, ha⟩) (cols ⟨a, ha⟩)) % p = 0 := by
+            have hAdd : (x * M (rows ⟨a, ha⟩) (cols ⟨a, ha⟩) +
+                (y - x) * M (rows ⟨a, ha⟩) (cols ⟨a, ha⟩)) =
+                y * M (rows ⟨a, ha⟩) (cols ⟨a, ha⟩) := by
+              rw [← Nat.add_mul, show x + (y - x) = y by omega]
+            let r1 := (x * M (rows ⟨a, ha⟩) (cols ⟨a, ha⟩)) % p
+            let r2 := ((y - x) * M (rows ⟨a, ha⟩) (cols ⟨a, ha⟩)) % p
+            have hr1 : r1 < p := Nat.mod_lt _ hpPos
+            have hr2 : r2 < p := Nat.mod_lt _ hpPos
+            have hS : (r1 + r2) % p = r1 := by
+              dsimp only [r1, r2]; rw [← Nat.add_mod, hAdd, hModEq]
+            by_cases hLt : r1 + r2 < p
+            · rw [Nat.mod_eq_of_lt hLt] at hS; omega
+            · rw [show r1 + r2 = (r1 + r2 - p) + p by omega, Nat.add_mod_right,
+                  Nat.mod_eq_of_lt (by omega : r1 + r2 - p < p)] at hS; omega
+          rcases hPrime.integral (y - x) (M (rows ⟨a, ha⟩) (cols ⟨a, ha⟩)) hDiff with hZ | hPivZ
+          · rw [Nat.mod_eq_of_lt (by omega)] at hZ; omega
+          · exact False.elim (hPiv ⟨a, ha⟩ hPivZ)
+        · have hDiff : ((x - y) * M (rows ⟨a, ha⟩) (cols ⟨a, ha⟩)) % p = 0 := by
+            have hAdd : (y * M (rows ⟨a, ha⟩) (cols ⟨a, ha⟩) +
+                (x - y) * M (rows ⟨a, ha⟩) (cols ⟨a, ha⟩)) =
+                x * M (rows ⟨a, ha⟩) (cols ⟨a, ha⟩) := by
+              rw [← Nat.add_mul, show y + (x - y) = x by omega]
+            let r1 := (y * M (rows ⟨a, ha⟩) (cols ⟨a, ha⟩)) % p
+            let r2 := ((x - y) * M (rows ⟨a, ha⟩) (cols ⟨a, ha⟩)) % p
+            have hr1 : r1 < p := Nat.mod_lt _ hpPos
+            have hr2 : r2 < p := Nat.mod_lt _ hpPos
+            have hS : (r1 + r2) % p = r1 := by
+              dsimp only [r1, r2]; rw [← Nat.add_mod, hAdd, hModEq]
+            by_cases hLt : r1 + r2 < p
+            · rw [Nat.mod_eq_of_lt hLt] at hS; omega
+            · rw [show r1 + r2 = (r1 + r2 - p) + p by omega, Nat.add_mod_right,
+                  Nat.mod_eq_of_lt (by omega : r1 + r2 - p < p)] at hS; omega
+          rcases hPrime.integral (x - y) (M (rows ⟨a, ha⟩) (cols ⟨a, ha⟩)) hDiff with hZ | hPivZ
+          · rw [Nat.mod_eq_of_lt (by omega)] at hZ; omega
+          · exact False.elim (hPiv ⟨a, ha⟩ hPivZ)
+      exact Fin.ext (hCancel (u ⟨a, ha⟩).val (v ⟨a, ha⟩).val (u ⟨a, ha⟩).isLt (v ⟨a, ha⟩).isLt hCol)
+  funext a
+  exact hStrong a.val a.isLt
+
+/-- **Apex Theorem 2E-1 — Finite-Field Counting Rank Bound (`echelon_pivots_le_factor_rank`)**:
+    Over ANY prime field `GF(p)`, if a matrix `M` has factorization rank `HasRankLe p k M`,
+    then ANY set of `r` linearly independent rows (in particular any `r` Gaussian elimination
+    echelon pivot rows!) strictly satisfies **`r ≤ k`** (proved via exact finite-field counting
+    `p^r ≤ p^k`, zero shortcuts!). -/
+theorem echelon_pivots_le_factor_rank {m n r k p : Nat} (hPrime : PrimeModSpec p)
+    (M : Fin m → Fin n → Nat) (rows : Fin r → Fin m)
+    (hRank : HasRankLe p k M)
+    (hIndep : RowsLinearlyIndependent p M rows) :
+    r ≤ k := by
+  have hpPos : 0 < p := by have := hPrime.ge_two; omega
+  rcases hRank with ⟨L, R, hFactor⟩
+  -- Map `u : Fin r → Fin p` into the `k`-dimensional coefficient space `Fin k → Fin p`:
+  let g : (Fin r → Fin p) → (Fin k → Fin p) := fun u t =>
+    ⟨finSum (fun a => (u a).val * L (rows a) t) % p, Nat.mod_lt _ hpPos⟩
+  have hGInj : Function.Injective g := by
+    intro u v hG
+    apply hIndep u v
+    intro j
+    have hSide : ∀ w : Fin r → Fin p,
+        finSum (fun a => (w a).val * M (rows a) j) % p =
+        finSum (fun t => (g w t).val * R t j) % p := by
+      intro w
+      have h1 : finSum (fun a => (w a).val * M (rows a) j) % p =
+          finSum (fun a => finSum (fun t => (w a).val * L (rows a) t * R t j)) % p := by
+        apply finSum_congr_mod p
+        intro a
+        rw [Nat.mul_mod, hFactor (rows a) j, ← Nat.mul_mod, ← finSum_mul_left]
+        have hA : (fun t => (w a).val * (L (rows a) t * R t j)) =
+            (fun t => (w a).val * L (rows a) t * R t j) :=
+          funext fun t => (Nat.mul_assoc _ _ _).symm
+        rw [hA]
+      rw [h1, finSum_comm]
+      apply finSum_congr_mod p
+      intro t
+      dsimp only [g]
+      rw [finSum_mul_right, Nat.mul_mod, Nat.mul_mod _ (R t j), Nat.mod_mod_of_dvd _ (Nat.dvd_refl p)]
+    rw [hSide u, hSide v, hG]
+  -- Transport injectivity to `Fin (p ^ r) → Fin (p ^ k)` via base-`p` encoding:
+  let f : Fin (p ^ r) → Fin (p ^ k) := fun x =>
+    ⟨vecToNat p (g (natToVec p hpPos r x.val)), vecToNat_lt p _⟩
+  have hFInj : Function.Injective f := by
+    intro x y hxy
+    have hNat : vecToNat p (g (natToVec p hpPos r x.val)) =
+        vecToNat p (g (natToVec p hpPos r y.val)) := congrArg Fin.val hxy
+    have hVecEq : natToVec p hpPos r x.val = natToVec p hpPos r y.val :=
+      hGInj (vecToNat_inj p hNat)
+    have hBack := congrArg (vecToNat p) hVecEq
+    rw [vecToNat_natToVec p hpPos r x.val x.isLt, vecToNat_natToVec p hpPos r y.val y.isLt] at hBack
+    exact Fin.ext hBack
+  exact pow_le_pow_imp_le hPrime.ge_two (fin_inj_le f hFInj)
+
+/-! ### Exact `dark-pouw/kron-projection/v1` Unfolding, Disjoint Halves & Admissibility Proofs -/
+
+/-- Full `16 × sub²` Kronecker unfolding `U(W)` (`dreggference-wire/src/pouw.rs:573`,
+    `hfhss/crates/dark-pouw/src/weight_binding.rs:122`):
+    row `i = 4a + b` (`a, b ∈ Fin 4`), column `j = c * sub + d` (`c, d ∈ Fin sub`). -/
+def unfoldFull (sub p : Nat) (W : Nat → Nat → Nat) : Fin 16 → Fin (sub * sub) → Nat :=
+  fun i j => W ((i.val / 4) * sub + j.val / sub) ((i.val % 4) * sub + j.val % sub) % p
+
+/-- Disjoint parity mask (`h = 0`: even inner coords `j % 2 = 0`; `h = 1`: odd inner coords `j % 2 = 1`). -/
+def unfoldHalf (sub p : Nat) (h : Fin 2) (W : Nat → Nat → Nat) : Fin 16 → Fin (sub * sub) → Nat :=
+  fun i j => if j.val % 2 = h.val then unfoldFull sub p W i j else 0
+
+/-- Exact `16 × 16` projected disjoint-half matrix `H_h = U_h(W) · G mod p` (`pouw.rs:572-586`). -/
+def projHalf (sub p : Nat) (h : Fin 2) (W : Nat → Nat → Nat) (G : Fin (sub * sub) → Fin 16 → Nat) :
+    Fin 16 → Fin 16 → Nat :=
+  matMulMod p (unfoldHalf sub p h W) G
+
+/-- Exact `16 × 16` full projected matrix `P = U(W) · G mod p = (H_0 + H_1) mod p` (`pouw.rs:582`). -/
+def projFull (sub p : Nat) (W : Nat → Nat → Nat) (G : Fin (sub * sub) → Fin 16 → Nat) :
+    Fin 16 → Fin 16 → Nat :=
+  matMulMod p (unfoldFull sub p W) G
+
+theorem projFull_eq_add_halves (sub p : Nat) (W : Nat → Nat → Nat)
+    (G : Fin (sub * sub) → Fin 16 → Nat) :
+    projFull sub p W G = matAddMod p (projHalf sub p 0 W G) (projHalf sub p 1 W G) := by
+  funext i col
+  dsimp only [projFull, projHalf, matMulMod, matAddMod, unfoldHalf]
+  rw [← Nat.add_mod, ← finSum_add]
+  apply finSum_congr_mod p
+  intro j
+  by_cases hEv : j.val % 2 = 0
+  · simp [hEv]
+  · have hOdd : j.val % 2 = 1 := by omega
+    simp [hOdd]
+
+/-- Pure Kronecker block `W = A_4 ⊗ B_sub` (generalizes Walsh-Hadamard `H_128 = H_4 ⊗ H_32`). -/
+def kronBlock4 (sub : Nat) (A B : Nat → Nat → Nat) : Nat → Nat → Nat :=
+  fun row col => A (row / sub) (col / sub) * B (row % sub) (col % sub)
+
+/-- **Apex Theorem 2E-2 — Pure Kronecker Blocks Always Have Projected Rank `≤ 1 < 12`
+    (`kron_projection_rejects_pure_kronecker`)**:
+    For ANY `sub > 0`, ANY prime `p`, ANY `A_4 ⊗ B_sub` block (including `H_128`), and EVERY
+    Fiat-Shamir right-projection matrix `G`, ALL THREE `16 × 16` matrices (`projFull`, `projHalf 0`,
+    `projHalf 1`) have `HasRankLe p 1`, hence can NEVER contain `≥ 12` linearly independent rows! -/
+theorem kron_projection_rejects_pure_kronecker (sub p : Nat) (hSub : 0 < sub)
+    (hPrime : PrimeModSpec p) (A B : Nat → Nat → Nat) (G : Fin (sub * sub) → Fin 16 → Nat) :
+    HasRankLe p 1 (projFull sub p (kronBlock4 sub A B) G) ∧
+    (∀ h : Fin 2, HasRankLe p 1 (projHalf sub p h (kronBlock4 sub A B) G)) ∧
+    (∀ (rows : Fin 12 → Fin 16), ¬ RowsLinearlyIndependent p (projFull sub p (kronBlock4 sub A B) G) rows) := by
+  have hUnfold : HasRankLe p 1 (unfoldFull sub p (kronBlock4 sub A B)) := by
+    refine ⟨fun i _ => A (i.val / 4) (i.val % 4), fun _ j => B (j.val / sub) (j.val % sub), ?_⟩
+    intro i j
+    have hDivR : ((i.val / 4) * sub + j.val / sub) / sub = i.val / 4 := by
+      have hjLt : j.val / sub < sub := Nat.div_lt_of_lt_mul j.isLt
+      rw [Nat.mul_comm, Nat.mul_add_div hSub, Nat.div_eq_of_lt hjLt, Nat.add_zero]
+    have hModR : ((i.val / 4) * sub + j.val / sub) % sub = j.val / sub := by
+      have hjLt : j.val / sub < sub := Nat.div_lt_of_lt_mul j.isLt
+      rw [Nat.mul_comm, Nat.mul_add_mod, Nat.mod_eq_of_lt hjLt]
+    have hDivC : ((i.val % 4) * sub + j.val % sub) / sub = i.val % 4 := by
+      have hjLt : j.val % sub < sub := Nat.mod_lt _ hSub
+      rw [Nat.mul_comm, Nat.mul_add_div hSub, Nat.div_eq_of_lt hjLt, Nat.add_zero]
+    have hModC : ((i.val % 4) * sub + j.val % sub) % sub = j.val % sub := by
+      have hjLt : j.val % sub < sub := Nat.mod_lt _ hSub
+      rw [Nat.mul_comm, Nat.mul_add_mod, Nat.mod_eq_of_lt hjLt]
+    dsimp only [unfoldFull, kronBlock4, finSum]
+    simp only [List.finRange_succ, List.finRange_zero, List.map_nil, List.foldl_cons,
+      List.foldl_nil, Nat.zero_add, Nat.mod_mod_of_dvd _ (Nat.dvd_refl p),
+      hDivR, hModR, hDivC, hModC]
+  have hHalf : ∀ h : Fin 2, HasRankLe p 1 (unfoldHalf sub p h (kronBlock4 sub A B)) := by
+    intro h
+    rcases hUnfold with ⟨L, R, hF⟩
+    refine ⟨L, fun t j => if j.val % 2 = h.val then R t j else 0, ?_⟩
+    intro i j
+    dsimp only [unfoldHalf]
+    by_cases hP : j.val % 2 = h.val
+    · simp only [hP, ↓reduceIte]; exact hF i j
+    · simp only [hP, ↓reduceIte, Nat.zero_mod, Nat.mul_zero, finSum_zero]
+  have hProjFull := hasRankLe_mul_right hUnfold G
+  refine ⟨hProjFull, fun h => hasRankLe_mul_right (hHalf h) G, ?_⟩
+  intro rows hInd
+  have hLe := echelon_pivots_le_factor_rank hPrime _ rows hProjFull hInd
+  omega
+
+/-- Kronecker block `W = A_2 ⊗ B_{2*sub}` (`A_2 ⊗ B_64` at `r = 128`). -/
+def kronBlock2 (sub : Nat) (A B : Nat → Nat → Nat) : Nat → Nat → Nat :=
+  fun row col => A (row / (2 * sub)) (col / (2 * sub)) * B (row % (2 * sub)) (col % (2 * sub))
+
+/-- **Apex Theorem 2E-3 — `A_2 ⊗ B_64` Kronecker Blocks Always Have Projected Rank `≤ 4 < 12`
+    (`kron_projection_rejects_kron_2x64`)**. -/
+theorem kron_projection_rejects_kron_2x64 (sub p : Nat) (hSub : 0 < sub)
+    (hPrime : PrimeModSpec p) (A B : Nat → Nat → Nat) (G : Fin (sub * sub) → Fin 16 → Nat) :
+    HasRankLe p 4 (projFull sub p (kronBlock2 sub A B) G) ∧
+    (∀ (rows : Fin 12 → Fin 16), ¬ RowsLinearlyIndependent p (projFull sub p (kronBlock2 sub A B) G) rows) := by
+  have hUnfold : HasRankLe p 4 (unfoldFull sub p (kronBlock2 sub A B)) := by
+    let L : Fin 16 → Fin 4 → Nat := fun i t =>
+      if (i.val / 4) % 2 = t.val / 2 ∧ (i.val % 4) % 2 = t.val % 2 then
+        A ((i.val / 4) / 2) ((i.val % 4) / 2)
+      else 0
+    let R : Fin 4 → Fin (sub * sub) → Nat := fun t j =>
+      B ((t.val / 2) * sub + j.val / sub) ((t.val % 2) * sub + j.val % sub)
+    refine ⟨L, R, ?_⟩
+    intro i j
+    have h2Sub : 0 < 2 * sub := by omega
+    have hjDivLt : j.val / sub < sub := Nat.div_lt_of_lt_mul j.isLt
+    have hjModLt : j.val % sub < sub := Nat.mod_lt _ hSub
+    let a := i.val / 4
+    let b := i.val % 4
+    have haLt : a < 4 := by have := i.isLt; omega
+    have hbLt : b < 4 := by omega
+    have hRowDecomp : a * sub + j.val / sub = (a / 2) * (2 * sub) + ((a % 2) * sub + j.val / sub) := by
+      have h1 : a = 2 * (a / 2) + a % 2 := (Nat.div_add_mod a 2).symm
+      have h2 : a * sub = (a / 2) * (2 * sub) + (a % 2) * sub := by
+        calc a * sub = (2 * (a / 2) + a % 2) * sub := by rw [← h1]
+          _ = 2 * (a / 2) * sub + (a % 2) * sub := Nat.add_mul ..
+          _ = (a / 2) * (2 * sub) + (a % 2) * sub := by rw [Nat.mul_left_comm, Nat.mul_assoc]
+      omega
+    have hRowRemLt : (a % 2) * sub + j.val / sub < 2 * sub := by
+      have : a % 2 ≤ 1 := by omega
+      have : (a % 2) * sub ≤ 1 * sub := Nat.mul_le_mul_right sub this
+      omega
+    have hColDecomp : b * sub + j.val % sub = (b / 2) * (2 * sub) + ((b % 2) * sub + j.val % sub) := by
+      have h1 : b = 2 * (b / 2) + b % 2 := (Nat.div_add_mod b 2).symm
+      have h2 : b * sub = (b / 2) * (2 * sub) + (b % 2) * sub := by
+        calc b * sub = (2 * (b / 2) + b % 2) * sub := by rw [← h1]
+          _ = 2 * (b / 2) * sub + (b % 2) * sub := Nat.add_mul ..
+          _ = (b / 2) * (2 * sub) + (b % 2) * sub := by rw [Nat.mul_left_comm, Nat.mul_assoc]
+      omega
+    have hColRemLt : (b % 2) * sub + j.val % sub < 2 * sub := by
+      have : b % 2 ≤ 1 := by omega
+      have : (b % 2) * sub ≤ 1 * sub := Nat.mul_le_mul_right sub this
+      omega
+    have hDivR : (a * sub + j.val / sub) / (2 * sub) = a / 2 := by
+      rw [hRowDecomp, Nat.mul_comm (a / 2), Nat.mul_add_div h2Sub, Nat.div_eq_of_lt hRowRemLt, Nat.add_zero]
+    have hModR : (a * sub + j.val / sub) % (2 * sub) = (a % 2) * sub + j.val / sub := by
+      rw [hRowDecomp, Nat.mul_comm (a / 2), Nat.mul_add_mod, Nat.mod_eq_of_lt hRowRemLt]
+    have hDivC : (b * sub + j.val % sub) / (2 * sub) = b / 2 := by
+      rw [hColDecomp, Nat.mul_comm (b / 2), Nat.mul_add_div h2Sub, Nat.div_eq_of_lt hColRemLt, Nat.add_zero]
+    have hModC : (b * sub + j.val % sub) % (2 * sub) = (b % 2) * sub + j.val % sub := by
+      rw [hColDecomp, Nat.mul_comm (b / 2), Nat.mul_add_mod, Nat.mod_eq_of_lt hColRemLt]
+    let t0 : Fin 4 := ⟨2 * (a % 2) + (b % 2), by omega⟩
+    have hSingle : (fun t : Fin 4 => L i t * R t j) =
+        (fun t : Fin 4 => if t = t0 then A (a / 2) (b / 2) *
+          B ((a % 2) * sub + j.val / sub) ((b % 2) * sub + j.val % sub) else 0) := by
+      funext t
+      dsimp only [L, R]
+      by_cases ht : t = t0
+      · subst ht
+        have hC1 : t0.val / 2 = a % 2 := by dsimp only [t0]; omega
+        have hC2 : t0.val % 2 = b % 2 := by dsimp only [t0]; omega
+        rw [ite_true_branch rfl, hC1, hC2]
+        have hCond : i.val / 4 % 2 = a % 2 ∧ i.val % 4 % 2 = b % 2 := ⟨rfl, rfl⟩
+        rw [ite_true_branch hCond]
+      · have hNotC : ¬ (i.val / 4 % 2 = t.val / 2 ∧ i.val % 4 % 2 = t.val % 2) := by
+          rintro ⟨h1, h2⟩
+          apply ht; ext; dsimp only [t0, a, b] at h1 h2 ⊢; omega
+        rw [ite_false_branch ht, ite_false_branch hNotC, Nat.zero_mul]
+    rw [hSingle, finSum_indicator_single t0]
+    dsimp only [unfoldFull, kronBlock2]
+    change (A ((a * sub + j.val / sub) / (2 * sub)) ((b * sub + j.val % sub) / (2 * sub)) *
+      B ((a * sub + j.val / sub) % (2 * sub)) ((b * sub + j.val % sub) % (2 * sub))) % p % p = _
+    rw [Nat.mod_mod_of_dvd _ (Nat.dvd_refl p), hDivR, hModR, hDivC, hModC]
+  have hProj := hasRankLe_mul_right hUnfold G
+  refine ⟨hProj, ?_⟩
+  intro rows hInd
+  have hLe := echelon_pivots_le_factor_rank hPrime _ rows hProj hInd
+  omega
+
+/-- **Apex Theorem 2E-4 — Disjoint-Halves Pigeonhole Rejection of Sparse-Edited Kronecker Blocks
+    (`kron_projection_rejects_rank1_plus_sparse_edits`)**:
+    Matches `hfhss/crates/dark-pouw/src/weight_binding.rs:107-108` & `dreggference-wire/src/pouw.rs:560-593`:
+    Suppose a block `W = (A_4 ⊗ B_sub) + E (mod p)` adds an arbitrary sparse perturbation `E`
+    whose nonzero unfolding columns lie in a deduplicated list `editCols` of size `≤ s`.
+    Partitioning `editCols` into even (`j % 2 = 0`) and odd (`j % 2 = 1`) columns yields
+    `min |even| |odd| ≤ s / 2`, hence for **EVERY** right-projection matrix `G`:
+    1. There exists a disjoint half `h : Fin 2` with `HasRankLe p (1 + s / 2) (projHalf sub p h W G)`;
+    2. For the 13-edit bypass (`s ≤ 13`), at least one half has rank `≤ 7 < 12` (unconditionally rejected!);
+    3. For **EVERY `s ≤ 21`** edits anywhere in the `128 × 128` block, at least one half has rank
+       `≤ 11 < 12`, so NO `12` rows can be linearly independent over `GF(p)`! -/
+theorem kron_projection_rejects_rank1_plus_sparse_edits (sub p s : Nat) (hSub : 0 < sub)
+    (hPrime : PrimeModSpec p)
+    (A B E : Nat → Nat → Nat)
+    (editCols : List (Fin (sub * sub))) (hNodup : editCols.Nodup) (hSize : editCols.length ≤ s)
+    (hSupp : ∀ (i : Fin 16) (j : Fin (sub * sub)), j ∉ editCols → unfoldFull sub p E i j % p = 0)
+    (G : Fin (sub * sub) → Fin 16 → Nat) :
+    let W := fun row col => (kronBlock4 sub A B row col + E row col) % p
+    (∃ h : Fin 2, HasRankLe p (1 + s / 2) (projHalf sub p h W G)) ∧
+    (s ≤ 21 → ∃ h : Fin 2, ∀ rows : Fin 12 → Fin 16,
+      ¬ RowsLinearlyIndependent p (projHalf sub p h W G) rows) := by
+  intro W
+  -- Partition `editCols` into even and odd disjoint halves:
+  let evenCols := editCols.filter (fun j => decide (j.val % 2 = 0))
+  let oddCols  := editCols.filter (fun j => decide (j.val % 2 = 1))
+  have hPartSum : evenCols.length + oddCols.length = editCols.length := by
+    have hAux : ∀ xs : List (Fin (sub * sub)),
+        (xs.filter (fun j => decide (j.val % 2 = 0))).length +
+        (xs.filter (fun j => decide (j.val % 2 = 1))).length = xs.length := by
+      intro xs; induction xs with
+      | nil => rfl
+      | cons x rest ih =>
+        by_cases hEv : x.val % 2 = 0
+        · simp [hEv]; omega
+        · have hOdd : x.val % 2 = 1 := by omega
+          simp [hOdd]; omega
+    exact hAux editCols
+  have hUnfoldAdd : ∀ h : Fin 2,
+      unfoldHalf sub p h W =
+      matAddMod p (unfoldHalf sub p h (kronBlock4 sub A B)) (unfoldHalf sub p h E) := by
+    intro h; funext i j
+    dsimp only [unfoldHalf, unfoldFull, matAddMod, W]
+    by_cases hP : j.val % 2 = h.val
+    · simp only [hP, ↓reduceIte, Nat.mod_mod_of_dvd _ (Nat.dvd_refl p), Nat.add_mod]
+    · simp only [hP, ↓reduceIte, Nat.add_zero, Nat.zero_mod]
+  have hKronHalf : ∀ h : Fin 2, HasRankLe p 1 (unfoldHalf sub p h (kronBlock4 sub A B)) := by
+    intro h
+    have hK := (kron_projection_rejects_pure_kronecker sub p hSub hPrime A B G).1
+    -- Direct rank-1 witness on `unfoldHalf`:
+    refine ⟨fun i _ => A (i.val / 4) (i.val % 4),
+            fun _ j => if j.val % 2 = h.val then B (j.val / sub) (j.val % sub) else 0, ?_⟩
+    intro i j
+    dsimp only [unfoldHalf, unfoldFull, kronBlock4, finSum]
+    simp only [List.finRange_succ, List.finRange_zero, List.map_nil, List.foldl_cons,
+      List.foldl_nil, Nat.zero_add]
+    by_cases hP : j.val % 2 = h.val
+    · simp only [hP, ↓reduceIte, Nat.mod_mod_of_dvd _ (Nat.dvd_refl p)]
+      have hjDivLt : j.val / sub < sub := Nat.div_lt_of_lt_mul j.isLt
+      have hjModLt : j.val % sub < sub := Nat.mod_lt _ hSub
+      have hDR : ((i.val / 4) * sub + j.val / sub) / sub = i.val / 4 := by
+        rw [Nat.mul_comm, Nat.mul_add_div hSub, Nat.div_eq_of_lt hjDivLt, Nat.add_zero]
+      have hMR : ((i.val / 4) * sub + j.val / sub) % sub = j.val / sub := by
+        rw [Nat.mul_comm, Nat.mul_add_mod, Nat.mod_eq_of_lt hjDivLt]
+      have hDC : ((i.val % 4) * sub + j.val % sub) / sub = i.val % 4 := by
+        rw [Nat.mul_comm, Nat.mul_add_div hSub, Nat.div_eq_of_lt hjModLt, Nat.add_zero]
+      have hMC : ((i.val % 4) * sub + j.val % sub) % sub = j.val % sub := by
+        rw [Nat.mul_comm, Nat.mul_add_mod, Nat.mod_eq_of_lt hjModLt]
+      rw [hDR, hMR, hDC, hMC]
+    · simp [hP]
+  have hLift : ∀ {m n k₁ k₂ : Nat} {M : Fin m → Fin n → Nat},
+      k₁ ≤ k₂ → HasRankLe p k₁ M → HasRankLe p k₂ M := by
+    intro m n k₁ k₂ M hLe hRk
+    rcases hRk with ⟨L, R, hF⟩
+    refine ⟨fun i t => if h : t.val < k₁ then L i ⟨t.val, h⟩ else 0,
+            fun t j => if h : t.val < k₁ then R ⟨t.val, h⟩ j else 0, ?_⟩
+    intro i j
+    rw [hF i j]
+    have hEqLen : k₂ = k₁ + (k₂ - k₁) := by omega
+    have hRange : List.finRange k₂ =
+        (List.finRange k₁).map (fun t : Fin k₁ => (⟨t.val, by omega⟩ : Fin k₂)) ++
+        (List.finRange (k₂ - k₁)).map (fun t : Fin (k₂ - k₁) => (⟨k₁ + t.val, by omega⟩ : Fin k₂)) := by
+      apply List.ext_getElem
+      · simp; omega
+      · intro idx h1 h2
+        simp only [List.getElem_finRange, List.getElem_append, List.length_map,
+          List.length_finRange, List.getElem_map]
+        split <;> ext <;> simp <;> omega
+    unfold finSum
+    rw [hRange, List.foldl_append, List.foldl_map, List.foldl_map]
+    rw [foldl_add_shift (fun y : Fin (k₂ - k₁) =>
+        (if h : (⟨k₁ + y.val, by omega⟩ : Fin k₂).val < k₁ then L i ⟨(⟨k₁ + y.val, by omega⟩ : Fin k₂).val, h⟩ else 0) *
+        (if h : (⟨k₁ + y.val, by omega⟩ : Fin k₂).val < k₁ then R ⟨(⟨k₁ + y.val, by omega⟩ : Fin k₂).val, h⟩ j else 0))
+      (List.finRange (k₂ - k₁))]
+    have hPart1 : (List.finRange k₁).foldl (fun acc x =>
+        acc + (if h : x.val < k₁ then L i ⟨x.val, h⟩ else 0) *
+              (if h : x.val < k₁ then R ⟨x.val, h⟩ j else 0)) 0 =
+        (List.finRange k₁).foldl (fun acc t => acc + L i t * R t j) 0 := by
+      have hFun : (fun acc (x : Fin k₁) =>
+          acc + (if h : x.val < k₁ then L i ⟨x.val, h⟩ else 0) *
+                (if h : x.val < k₁ then R ⟨x.val, h⟩ j else 0)) =
+          (fun acc (t : Fin k₁) => acc + L i t * R t j) := by
+        funext acc t; rw [dite_eq_left t.isLt, dite_eq_left t.isLt]
+      rw [hFun]
+    have hPart2 : (List.finRange (k₂ - k₁)).foldl (fun acc (x : Fin (k₂ - k₁)) =>
+        acc + (if h : k₁ + x.val < k₁ then L i ⟨k₁ + x.val, h⟩ else 0) *
+              (if h : k₁ + x.val < k₁ then R ⟨k₁ + x.val, h⟩ j else 0)) 0 = 0 := by
+      have hFun : (fun acc (x : Fin (k₂ - k₁)) =>
+          acc + (if h : k₁ + x.val < k₁ then L i ⟨k₁ + x.val, h⟩ else 0) *
+                (if h : k₁ + x.val < k₁ then R ⟨k₁ + x.val, h⟩ j else 0)) =
+          (fun acc (_ : Fin (k₂ - k₁)) => acc + 0) := by
+        funext acc x; have hNot : ¬ (k₁ + x.val < k₁) := by omega
+        rw [dite_eq_right hNot, dite_eq_right hNot, Nat.mul_zero]
+      rw [hFun]
+      exact finSum_zero
+    have hFold1 : (List.finRange k₁).foldl (fun acc (x : Fin k₁) =>
+        acc + (if h : (⟨x.val, by omega⟩ : Fin k₂).val < k₁ then L i ⟨(⟨x.val, by omega⟩ : Fin k₂).val, h⟩ else 0) *
+              (if h : (⟨x.val, by omega⟩ : Fin k₂).val < k₁ then R ⟨(⟨x.val, by omega⟩ : Fin k₂).val, h⟩ j else 0)) 0 =
+        (List.finRange k₁).foldl (fun acc t => acc + L i t * R t j) 0 := hPart1
+    have hFold2 : (List.finRange (k₂ - k₁)).foldl (fun acc (x : Fin (k₂ - k₁)) =>
+        acc + (if h : (⟨k₁ + x.val, by omega⟩ : Fin k₂).val < k₁ then L i ⟨(⟨k₁ + x.val, by omega⟩ : Fin k₂).val, h⟩ else 0) *
+              (if h : (⟨k₁ + x.val, by omega⟩ : Fin k₂).val < k₁ then R ⟨(⟨k₁ + x.val, by omega⟩ : Fin k₂).val, h⟩ j else 0)) 0 = 0 := hPart2
+    dsimp only []
+    rw [hFold1, hFold2, Nat.add_zero]
+  have hMain : ∃ h : Fin 2, HasRankLe p (1 + s / 2) (projHalf sub p h W G) := by
+    by_cases hEvSmall : evenCols.length ≤ oddCols.length
+    · have hEvLe : evenCols.length ≤ s / 2 := by omega
+      have hErr : HasRankLe p evenCols.length (unfoldHalf sub p 0 E) := by
+        apply hasRankLe_of_col_support p _ evenCols (hNodup.filter _)
+        intro i j hNotIn
+        dsimp only [unfoldHalf]
+        by_cases hP : j.val % 2 = (0 : Fin 2).val
+        · rw [ite_true_branch hP]
+          have hP0 : j.val % 2 = 0 := hP
+          have hNotOrig : j ∉ editCols := fun hIn => hNotIn (List.mem_filter.mpr ⟨hIn, by simp [hP0]⟩)
+          exact hSupp i j hNotOrig
+        · rw [ite_false_branch hP, Nat.zero_mod]
+      have hComb := hasRankLe_add (hKronHalf 0) hErr
+      rw [← hUnfoldAdd 0] at hComb
+      exact ⟨0, hasRankLe_mul_right (hLift (by omega) hComb) G⟩
+    · have hOddLe : oddCols.length ≤ s / 2 := by omega
+      have hErr : HasRankLe p oddCols.length (unfoldHalf sub p 1 E) := by
+        apply hasRankLe_of_col_support p _ oddCols (hNodup.filter _)
+        intro i j hNotIn
+        dsimp only [unfoldHalf]
+        by_cases hP : j.val % 2 = (1 : Fin 2).val
+        · rw [ite_true_branch hP]
+          have hP1 : j.val % 2 = 1 := hP
+          have hNotOrig : j ∉ editCols := fun hIn => hNotIn (List.mem_filter.mpr ⟨hIn, by simp [hP1]⟩)
+          exact hSupp i j hNotOrig
+        · rw [ite_false_branch hP, Nat.zero_mod]
+      have hComb := hasRankLe_add (hKronHalf 1) hErr
+      rw [← hUnfoldAdd 1] at hComb
+      exact ⟨1, hasRankLe_mul_right (hLift (by omega) hComb) G⟩
+  refine ⟨hMain, ?_⟩
+  intro hs21
+  rcases hMain with ⟨h, hRk⟩
+  refine ⟨h, fun rows hInd => ?_⟩
+  have hLe := echelon_pivots_le_factor_rank hPrime _ rows hRk hInd
+  omega
+
+/-- Legacy pre-fix `dreggference-wire/src/pouw.rs:565-579` corner-only `16 × 16` unfolding:
+    reads ONLY `c, d ∈ {0, 1, 2, 3}` (`256` entries out of `16,384` at `r = 128`). -/
+def legacyCornerUnfold (sub p : Nat) (W : Nat → Nat → Nat) : Fin 16 → Fin 16 → Nat :=
+  fun i k => W ((i.val / 4) * sub + k.val / 4) ((i.val % 4) * sub + k.val % 4) % p
+
+/-- **Apex Falsifier 2E-5 — Legacy 4×4 Corner Check Bypassed by 12 Corner Edits, Closed by
+    `dark-pouw/kron-projection/v1` (`corner_4x4_bypass_closed_by_kron_projection`)**:
+    At shipped `r = 128` (`sub = 32`, `p = 251`):
+    1. Taking the zero Kronecker matrix (`0 = 0 ⊗ 0`) plus `12` diagonal-corner edits
+       `E[(k/4)*32 + (k/4), (k%4)*32 + (k%4)] = 1` for `k < 12` makes `legacyCornerUnfold` equal
+       to `I_12 ⊕ 0` (`12` linearly independent echelon pivot rows — BYPASSES the old `≥ 12` check!);
+    2. Under `dark-pouw/kron-projection/v1` (`projHalf`), for EVERY Fiat-Shamir challenge matrix `G`,
+       at least one disjoint half has `HasRankLe p 7` (`1 + 12 / 2 = 7 < 12`), so NO `12` rows
+       can be linearly independent (DETERMINISTICALLY REJECTED!);
+    3. Moreover, mutating ANY entry with `c ≥ 4 ∨ d ≥ 4` (`16,128 / 16,384 = 98.4%` of the block!)
+       leaves `legacyCornerUnfold` bit-for-bit invisible! -/
+theorem corner_4x4_bypass_closed_by_kron_projection (p : Nat) (hPrime : PrimeModSpec p)
+    (G : Fin (32 * 32) → Fin 16 → Nat) :
+    let E : Nat → Nat → Nat := fun row col =>
+      let a := row / 32; let c := row % 32
+      let b := col / 32; let d := col % 32
+      if a < 4 ∧ b < 4 ∧ c < 4 ∧ d < 4 ∧ 4 * a + b = 4 * c + d ∧ 4 * a + b < 12 then 1 else 0
+    let W := fun row col => (kronBlock4 32 (fun _ _ => 0) (fun _ _ => 0) row col + E row col) % p
+    -- (1) Legacy corner unfolding has 12 linearly independent echelon rows (bypasses old `≥ 12` check!):
+    RowsLinearlyIndependent p (legacyCornerUnfold 32 p W) (fun k : Fin 12 => ⟨k.val, by omega⟩) ∧
+    -- (2) New `dark-pouw/kron-projection/v1` forces at least one disjoint half to rank ≤ 7 < 12:
+    (∃ h : Fin 2, HasRankLe p 7 (projHalf 32 p h W G) ∧
+      ∀ rows : Fin 12 → Fin 16, ¬ RowsLinearlyIndependent p (projHalf 32 p h W G) rows) ∧
+    -- (3) Legacy corner check is 100% blind to any mutation outside `c < 4 ∧ d < 4`:
+    (∀ W' : Nat → Nat → Nat,
+      (∀ a b c d, a < 4 → b < 4 → c < 4 → d < 4 → W' (a * 32 + c) (b * 32 + d) = W (a * 32 + c) (b * 32 + d)) →
+      legacyCornerUnfold 32 p W' = legacyCornerUnfold 32 p W) := by
+  intro E W
+  have hp2 : 2 ≤ p := hPrime.ge_two
+  have h1ModP : 1 % p = 1 := Nat.mod_eq_of_lt (by omega)
+  have hWCorner : ∀ i k : Fin 16, legacyCornerUnfold 32 p W i k % p =
+      if i = k ∧ i.val < 12 then 1 else 0 := by
+    intro i k
+    dsimp only [legacyCornerUnfold, W, kronBlock4, E]
+    rw [Nat.mod_mod_of_dvd _ (Nat.dvd_refl p), Nat.mod_mod_of_dvd _ (Nat.dvd_refl p)]
+    have ha : i.val / 4 < 4 := by have := i.isLt; omega
+    have hb : i.val % 4 < 4 := by omega
+    have hc : k.val / 4 < 4 := by have := k.isLt; omega
+    have hd : k.val % 4 < 4 := by omega
+    have hDR : ((i.val / 4) * 32 + k.val / 4) / 32 = i.val / 4 := by omega
+    have hMR : ((i.val / 4) * 32 + k.val / 4) % 32 = k.val / 4 := by omega
+    have hDC : ((i.val % 4) * 32 + k.val % 4) / 32 = i.val % 4 := by omega
+    have hMC : ((i.val % 4) * 32 + k.val % 4) % 32 = k.val % 4 := by omega
+    simp only [Nat.zero_mul, Nat.zero_add, hDR, hMR, hDC, hMC]
+    have hIVal : 4 * (i.val / 4) + i.val % 4 = i.val := by omega
+    have hKVal : 4 * (k.val / 4) + k.val % 4 = k.val := by omega
+    rw [hIVal, hKVal]
+    by_cases hEq : i = k ∧ i.val < 12
+    · have hCond : i.val / 4 < 4 ∧ i.val % 4 < 4 ∧ k.val / 4 < 4 ∧ k.val % 4 < 4 ∧
+          i.val = k.val ∧ i.val < 12 := ⟨ha, hb, hc, hd, congrArg Fin.val hEq.1, hEq.2⟩
+      rw [ite_true_branch hCond, ite_true_branch hEq, h1ModP]
+    · have hNotC : ¬ (i.val / 4 < 4 ∧ i.val % 4 < 4 ∧ k.val / 4 < 4 ∧ k.val % 4 < 4 ∧
+          i.val = k.val ∧ i.val < 12) := by
+        rintro ⟨_, _, _, _, hV, hLt⟩; exact hEq ⟨Fin.ext hV, hLt⟩
+      rw [ite_false_branch hNotC, ite_false_branch hEq, Nat.zero_mod]
+  refine ⟨?_, ?_, ?_⟩
+  · apply echelon_rows_linearly_independent hPrime _ (fun k : Fin 12 => ⟨k.val, by omega⟩)
+      (fun k : Fin 12 => ⟨k.val, by omega⟩)
+    · intro a; rw [hWCorner]; simp [a.isLt]
+    · intro a b hLt; rw [hWCorner]
+      have hNe : (⟨b.val, by omega⟩ : Fin 16) ≠ ⟨a.val, by omega⟩ := fun h => by
+        have hv := congrArg Fin.val h; dsimp only [] at hv; omega
+      simp [hNe]
+  · let editCols : List (Fin (32 * 32)) :=
+      (List.finRange 12).map (fun k : Fin 12 => ⟨(k.val / 4) * 32 + k.val % 4, by have := k.isLt; omega⟩)
+    have hLen : editCols.length ≤ 12 := by simp [editCols]
+    have hNodupMap : ∀ {α β : Type} (fn : α → β) (xs : List α),
+        Function.Injective fn → xs.Nodup → (xs.map fn).Nodup := by
+      intro α β fn xs hInj
+      induction xs with
+      | nil => intro _; exact List.nodup_nil
+      | cons x rest ih =>
+        intro hNd
+        rcases List.nodup_cons.mp hNd with ⟨hNotMem, hNdR⟩
+        refine List.nodup_cons.mpr ⟨?_, ih hNdR⟩
+        intro hMem
+        rcases List.mem_map.mp hMem with ⟨y, hy, hyEq⟩
+        exact hNotMem (hInj hyEq ▸ hy)
+    have hNodup : editCols.Nodup := by
+      apply hNodupMap _ (List.finRange 12) _ (List.nodup_finRange 12)
+      intro x y hEq
+      have hV := congrArg Fin.val hEq
+      dsimp only [] at hV
+      have hx := x.isLt; have hy := y.isLt
+      exact Fin.ext (by omega)
+    have hSupp : ∀ (i : Fin 16) (j : Fin (32 * 32)), j ∉ editCols → unfoldFull 32 p E i j % p = 0 := by
+      intro i j hNotIn
+      dsimp only [unfoldFull, E]
+      rw [Nat.mod_mod_of_dvd _ (Nat.dvd_refl p)]
+      have hjLt := j.isLt
+      have hDR : ((i.val / 4) * 32 + j.val / 32) / 32 = i.val / 4 := by omega
+      have hMR : ((i.val / 4) * 32 + j.val / 32) % 32 = j.val / 32 := by omega
+      have hDC : ((i.val % 4) * 32 + j.val % 32) / 32 = i.val % 4 := by omega
+      have hMC : ((i.val % 4) * 32 + j.val % 32) % 32 = j.val % 32 := by omega
+      rw [hDR, hMR, hDC, hMC]
+      have hNotC : ¬ (i.val / 4 < 4 ∧ i.val % 4 < 4 ∧ j.val / 32 < 4 ∧ j.val % 32 < 4 ∧
+          4 * (i.val / 4) + i.val % 4 = 4 * (j.val / 32) + j.val % 32 ∧
+          4 * (i.val / 4) + i.val % 4 < 12) := by
+        rintro ⟨_, _, hc, hd, hEq, hLt⟩
+        apply hNotIn
+        apply List.mem_map.mpr
+        let k : Fin 12 := ⟨4 * (j.val / 32) + j.val % 32, by omega⟩
+        refine ⟨k, List.mem_finRange k, ?_⟩
+        ext; dsimp only [k]; omega
+      rw [ite_false_branch hNotC, Nat.zero_mod]
+    have hRej := kron_projection_rejects_rank1_plus_sparse_edits 32 p 12 (by decide) hPrime
+      (fun _ _ => 0) (fun _ _ => 0) E editCols hNodup hLen hSupp G
+    rcases hRej.1 with ⟨h, hRk7⟩
+    refine ⟨h, hRk7, fun rows hInd => ?_⟩
+    have hLe := echelon_pivots_le_factor_rank hPrime _ rows hRk7 hInd
+    omega
+  · intro W' hEqCorner
+    funext i k
+    dsimp only [legacyCornerUnfold]
+    have hi := i.isLt; have hk := k.isLt
+    rw [hEqCorner (i.val / 4) (i.val % 4) (k.val / 4) (k.val % 4) (by omega) (by omega) (by omega) (by omega)]
+
+/-! ## 6. Separated Future `i128` Extension Scope (`K ∈ {17408, 34816}`, `Q6` — NOT Shipped in `i64` SBF!) -/
+
+/-! Explicitly separated arithmetic bounds for planned future `i128` extensions (`K ∈ {17408, 34816}`,
+    `Q6`). The currently shipped `dreggference-col-dispute` SBF binary runs ONLY `(K = 5120, Q5)`
+    on signed `i64` (Sections 1–4 above). -/
+namespace FutureI128Extension
+
+def Q4 : Nat := 251 * 241 * 239 * 233
+def Q6 : Nat := Q5 * 227
+
+def H4 : Nat := (Q4 - 1) / 2
+def H6 : Nat := (Q6 - 1) / 2
+
+structure FutureColConfig where
+  K : Nat
+  Q : Nat
+  deriving DecidableEq, Repr
+
+def FutureColConfig.halfQ (c : FutureColConfig) : Nat := (c.Q - 1) / 2
+def FutureColConfig.maxAbsInnerProd (c : FutureColConfig) : Nat := c.K * (c.halfQ * 128)
+
+def futureI128Configs : List FutureColConfig :=
+  [⟨5120, Q4⟩, ⟨5120, Q5⟩, ⟨17408, Q5⟩, ⟨34816, Q6⟩, ⟨17408, Q6⟩]
+
+def i64MaxAbs  : Nat := 2 ^ 63 - 1
+def i128MaxAbs : Nat := 2 ^ 127 - 1
+def u128MaxVal : Nat := 2 ^ 128 - 1
+
+/-- Proves WHY `(K = 34816, Q6)` (and `(K = 17408, Q6)`) CANNOT run on the shipped `i64` SBF
+    accumulator (`maxAbsInnerProd > i64::MAX`), strictly requiring a future `i128` dispute binary,
+    while fitting comfortably below `2^69 << i128::MAX`! -/
+theorem k34816_q6_exceeds_i64_requires_i128 :
+    i64MaxAbs < (FutureColConfig.mk 17408 Q6).maxAbsInnerProd ∧
+    i64MaxAbs < (FutureColConfig.mk 34816 Q6).maxAbsInnerProd ∧
+    (FutureColConfig.mk 5120 Q5).maxAbsInnerProd < i64MaxAbs ∧
+    (∀ c ∈ futureI128Configs,
+      c.maxAbsInnerProd < 2 ^ 69 ∧
+      c.maxAbsInnerProd ≤ i128MaxAbs ∧
+      c.maxAbsInnerProd ≤ u128MaxVal) := by
+  decide
+
+end FutureI128Extension
+
+/-! ## 7. Concrete Adversarial Dispute Falsifiers (Unsigned Scale & Unbound Column Index) -/
+
+def unpackBlockTrit (blk : List UInt8) (e : Nat) : Int :=
+  if e < 80 then
+    tritInt (blk.getD (e % 16) 0) (ptq1PowerFin ⟨(e / 16) % 5, Nat.mod_lt _ (by decide)⟩)
+  else if e < 120 then
+    tritInt (blk.getD (16 + (e - 80) % 8) 0) (ptq1PowerFin ⟨((e - 80) / 8) % 5, Nat.mod_lt _ (by decide)⟩)
+  else
+    tritInt (blk.getD (24 + (e - 120) % 2) 0) (ptq1PowerFin ⟨((e - 120) / 2) % 5, Nat.mod_lt _ (by decide)⟩)
+
+structure Ptq1ColGroup where
+  tritBlock : List UInt8
+  scaleByte : UInt8
+  deriving DecidableEq, Repr
+
+def Ptq1ColGroup.WellFormed (g : Ptq1ColGroup) : Prop :=
+  g.tritBlock.length = ptq1TritBlockBytes
+
+instance (g : Ptq1ColGroup) : Decidable g.WellFormed := by
+  unfold Ptq1ColGroup.WellFormed; infer_instance
+
+def decodeGroupWeights (g : Ptq1ColGroup) : List Int :=
+  let sc := decodeSignedI8 g.scaleByte
+  (List.range ptq1GroupRows).map (fun e => unpackBlockTrit g.tritBlock e * sc)
+
+def decodePtq1Column : List Ptq1ColGroup → List Int
+  | [] => []
+  | g :: gs => decodeGroupWeights g ++ decodePtq1Column gs
+
+def colInnerProd : List Int → List Int → Int
+  | bc :: bcs, w :: ws => bc * w + colInnerProd bcs ws
+  | _, _ => 0
 
 theorem colInnerProd_zeros : ∀ (n : Nat) (ws : List Int),
     colInnerProd (List.replicate n 0) ws = 0
@@ -824,9 +1736,7 @@ def buggyGroupWeights (g : Ptq1ColGroup) : List Int :=
   let sc := buggyUnsignedScale g.scaleByte
   (List.range ptq1GroupRows).map (fun e => unpackBlockTrit g.tritBlock e * sc)
 
-/-- **Apex Falsifier 2E-1 (`unsigned_scale_reinterpretation_frames_honest_miner`)**:
-    Decoding `scaleByte = 0xFF` (`-1` in `i8`) as unsigned `255` flips `(-1) mod Q5 = 771,400,770,592`
-    to `255`, framing an honest miner! -/
+/-- **Apex Falsifier 2F-1 (`unsigned_scale_reinterpretation_frames_honest_miner`)**. -/
 theorem unsigned_scale_reinterpretation_frames_honest_miner :
     let blk : List UInt8 := (255 : UInt8) :: List.replicate 27 (128 : UInt8)
     let grp : Ptq1ColGroup := ⟨blk, 255⟩
@@ -857,7 +1767,6 @@ theorem unsigned_scale_reinterpretation_frames_honest_miner :
   rw [hDec, hBug, colInnerProd_basis0, colInnerProd_basis0]
   refine ⟨by decide, by decide, by decide, by decide⟩
 
-/-- Buggy column verifier omitting leaf-index binding (`openedCol = targetCol`). -/
 def buggyUnboundColVerify (nodeHash : List UInt8 → List UInt8 → List UInt8)
     (leafHash : Nat → List UInt8) (root : List UInt8)
     (bcRow : List Int) (Q : Nat) (claimedY : Int)
@@ -866,7 +1775,6 @@ def buggyUnboundColVerify (nodeHash : List UInt8 → List UInt8 → List UInt8)
     decide (claimedY ≠ (colInnerProd bcRow (decodePtq1Column openedGroups)).emod (Q : Int))
   else false
 
-/-- Hardened check binding `openedCol = targetCol`. -/
 def boundColVerify (nodeHash : List UInt8 → List UInt8 → List UInt8)
     (leafHash : Nat → List UInt8) (root : List UInt8) (targetCol : Nat)
     (bcRow : List Int) (Q : Nat) (claimedY : Int)
@@ -875,10 +1783,7 @@ def boundColVerify (nodeHash : List UInt8 → List UInt8 → List UInt8)
     decide (claimedY ≠ (colInnerProd bcRow (decodePtq1Column openedGroups)).emod (Q : Int))
   else false
 
-/-- **Apex Falsifier 2E-2 (`unbound_merkle_index_frames_honest_miner`)**:
-    In a 2-column tree `[col0 (scale +1), col1 (scale +2)]` at `K = 5120`, submitting valid
-    column `1` against an honest claim for `targetCol = 0` triggers a false slash (`true`) when
-    column-index binding is omitted, whereas `boundColVerify` rejects it (`false`)! -/
+/-- **Apex Falsifier 2F-2 (`unbound_merkle_index_frames_honest_miner`)**. -/
 theorem unbound_merkle_index_frames_honest_miner :
     let leafH : Nat → List UInt8 := fun idx => [UInt8.ofNat idx]
     let nodeH : List UInt8 → List UInt8 → List UInt8 := fun l r => l ++ r
@@ -928,7 +1833,11 @@ theorem unbound_merkle_index_frames_honest_miner :
         [UInt8.ofNat 0] ++ [UInt8.ofNat 1]) := by omega
     rw [ite_false_branch hNe]
 
-/-! ## 7. Compile-Time Pinned Axiom Audit (`#guard_msgs`) -/
+/-! ## 8. Compile-Time Pinned Axiom Audit (`#guard_msgs`) -/
+
+/-- info: 'Dreggference.ColDispute.shipped_sbf_court_constants_exact' does not depend on any axioms -/
+#guard_msgs in
+#print axioms shipped_sbf_court_constants_exact
 
 /-- info: 'Dreggference.ColDispute.ptj1_encoded_length' depends on axioms: [propext] -/
 #guard_msgs in
@@ -946,12 +1855,6 @@ theorem unbound_merkle_index_frames_honest_miner :
 #guard_msgs in
 #print axioms dotQ5_i64_exact_no_overflow
 
-/-- info: 'Dreggference.ColDispute.col_inner_prod_zero_i128_u128_overflow' depends on axioms: [propext,
- Classical.choice,
- Quot.sound] -/
-#guard_msgs in
-#print axioms col_inner_prod_zero_i128_u128_overflow
-
 /-- info: 'Dreggference.ColDispute.importGroupSeq_unique_slices' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms importGroupSeq_unique_slices
@@ -963,6 +1866,40 @@ theorem unbound_merkle_index_frames_honest_miner :
 /-- info: 'Dreggference.ColDispute.forged_cell_admits_slash' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
 #print axioms forged_cell_admits_slash
+
+/-- info: 'Dreggference.ColDispute.kronProjPreimage_injective' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms kronProjPreimage_injective
+
+/-- info: 'Dreggference.ColDispute.echelon_pivots_le_factor_rank' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms echelon_pivots_le_factor_rank
+
+/-- info: 'Dreggference.ColDispute.kron_projection_rejects_pure_kronecker' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound] -/
+#guard_msgs in
+#print axioms kron_projection_rejects_pure_kronecker
+
+/-- info: 'Dreggference.ColDispute.kron_projection_rejects_kron_2x64' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms kron_projection_rejects_kron_2x64
+
+/-- info: 'Dreggference.ColDispute.kron_projection_rejects_rank1_plus_sparse_edits' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound] -/
+#guard_msgs in
+#print axioms kron_projection_rejects_rank1_plus_sparse_edits
+
+/-- info: 'Dreggference.ColDispute.corner_4x4_bypass_closed_by_kron_projection' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound] -/
+#guard_msgs in
+#print axioms corner_4x4_bypass_closed_by_kron_projection
+
+/-- info: 'Dreggference.ColDispute.FutureI128Extension.k34816_q6_exceeds_i64_requires_i128' does not depend on any axioms -/
+#guard_msgs in
+#print axioms FutureI128Extension.k34816_q6_exceeds_i64_requires_i128
 
 /-- info: 'Dreggference.ColDispute.unsigned_scale_reinterpretation_frames_honest_miner' depends on axioms: [propext] -/
 #guard_msgs in
