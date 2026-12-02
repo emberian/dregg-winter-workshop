@@ -37,14 +37,17 @@
 #[allow(dead_code)]
 mod attn_rns;
 #[path = "bonsai27b_full_layer0_3proc/layer.rs"]
+#[allow(dead_code)]
 mod layer;
 #[path = "bonsai27b_full_layer0_3proc/argmax.rs"]
 mod argmax;
 #[path = "bonsai27b_full_layer0_3proc/full_run.rs"]
+#[allow(dead_code)]
 mod full_run;
 #[path = "bonsai27b_full_layer0_3proc/model_rns.rs"]
 mod model_rns;
 #[path = "bonsai27b_full_layer0_3proc/layer_rns.rs"]
+#[allow(dead_code)]
 mod layer_rns;
 #[path = "bonsai27b_full_layer0_3proc/model.rs"]
 mod model;
@@ -53,8 +56,10 @@ mod model_full;
 #[path = "bonsai27b_full_layer0_3proc/modeb.rs"]
 mod modeb;
 #[path = "bonsai27b_full_layer0_3proc/mpc.rs"]
+#[allow(dead_code)]
 mod mpc;
 #[path = "bonsai27b_full_layer0_3proc/net.rs"]
+#[allow(dead_code)]
 mod net;
 
 use dark_nonlin::field61::{fp61_add, fp61_sub, P61};

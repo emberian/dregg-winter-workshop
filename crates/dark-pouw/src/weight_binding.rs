@@ -221,11 +221,31 @@ impl Ptq1WeightTree {
         Self { record, tree, w: w.clone() }
     }
 
-    pub fn open(&self, pf: &WinningTileProof) -> Ptq1WeightOpening {
-        let (bl, bj) = (pf.l as usize, pf.j as usize);
+    /// Open one `128 x 128` `PTQ1_0` block `(bl, bj)` with its Merkle inclusion path.
+    pub fn open_tile(&self, bl: usize, bj: usize) -> Ptq1WeightOpening {
         let nt = self.record.n / TILE;
+        assert!(bl < self.record.k / TILE && bj < nt);
         let (blocks, q) = extract_ptq1_block(&self.w, bl, bj);
         Ptq1WeightOpening { blocks, q, path: self.tree.path(bl * nt + bj) }
+    }
+
+    pub fn open(&self, pf: &WinningTileProof) -> Ptq1WeightOpening {
+        self.open_tile(pf.l as usize, pf.j as usize)
+    }
+
+    /// Extract one full column `j` in `dreggference-col-dispute` cache layout:
+    /// `(K / 128) * 29` bytes (`1,160 B` at `K = 5120`), each group holding `28 B` packed trits + `1 B` scale `q`.
+    pub fn extract_column_bytes(&self, j: usize) -> Vec<u8> {
+        assert!(j < self.record.n);
+        let kt = self.record.k / TILE;
+        let mut out = Vec::with_capacity(kt * (PTQ1_BLOCK_BYTES + 1));
+        for bl in 0..kt {
+            let idx = j * kt + bl;
+            let off = idx * PTQ1_BLOCK_BYTES;
+            out.extend_from_slice(&self.w.blocks[off..off + PTQ1_BLOCK_BYTES]);
+            out.push(self.w.q[idx] as u8);
+        }
+        out
     }
 
     /// Registrar check: returns true iff every `128 x 128` block is admissible modulo every prime in `primes`.

@@ -43,6 +43,7 @@ impl<R: Arith> Default for RepR<R> {
 }
 
 impl<R: Arith> RepR<R> {
+    #[allow(dead_code)]
     pub fn extend(&mut self, o: &Self) {
         self.own.extend_from_slice(&o.own);
         self.next.extend_from_slice(&o.next);

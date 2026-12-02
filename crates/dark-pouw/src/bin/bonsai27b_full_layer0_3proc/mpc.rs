@@ -59,6 +59,7 @@ pub mod ring;
 #[path = "ringmpc.rs"]
 mod ringmpc;
 pub use ringmpc::{client_masked_input_r, client_verify_output_macs_r};
+#[allow(unused_imports)]
 pub(crate) use vgates::interp_coeffs;
 #[path = "pcgcorr.rs"]
 mod pcgcorr;

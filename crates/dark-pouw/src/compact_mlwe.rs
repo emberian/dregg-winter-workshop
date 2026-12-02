@@ -123,11 +123,21 @@ impl CompactMlweKey {
         let k = self.k;
         assert_eq!(m_shares.len(), t_tok * k);
         let req = t_tok as u64;
-        self.rows_used
-            .fetch_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |used| {
-                used.checked_add(req).filter(|&n| n <= SAMPLE_CAP)
-            })
-            .map_err(|used| SampleCapExceeded { requested_rows: req, rows_used: used, cap: SAMPLE_CAP })?;
+        let mut used = self.rows_used.load(std::sync::atomic::Ordering::SeqCst);
+        loop {
+            let Some(next) = used.checked_add(req).filter(|&n| n <= SAMPLE_CAP) else {
+                return Err(SampleCapExceeded { requested_rows: req, rows_used: used, cap: SAMPLE_CAP });
+            };
+            match self.rows_used.compare_exchange_weak(
+                used,
+                next,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(cur) => used = cur,
+            }
+        }
         let (seed_a, seed_e, batch) = (seeds.draw(b"cmlwe/seed_a"), seeds.draw3(b"cmlwe/seed_e"), self.batches.next());
 
         let at = a_limbs_t(&expand_a_matrix(&seed_a, batch, t_tok, D_LWE), t_tok);

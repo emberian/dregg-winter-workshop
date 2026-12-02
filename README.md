@@ -228,7 +228,10 @@ We read published constructions as specifications to test. Each row is checked i
   `rtl_tile_fanout.log`, `rtl_guard_mutants.log`).
 - `paper/`, `paper2/`, `paper-dark-pouw/`: Typst manuscripts (TM-HSS / Dark-GDN custody; Gaussian-period
   Ozaki-II matrix FHE and Riesel-61 systolic silicon; Dark-PoUW).
-- `docs/`: a static page with test vectors and a JavaScript verifier.
+- `docs/`: a static page with test vectors and a JavaScript verifier, plus
+  [`docs/SECURITY_MODEL.md`](docs/SECURITY_MODEL.md) (`IND-CPA^D` / active CCA defenses,
+  `Standard128` vs. `Everyday80`, sequence-length metadata padding recommendations, and the
+  honest 3-custodian `ErasureReceipt` & `BonsaiAuditReceipt` threat models).
 - `notes/`: one note per construction or measurement. Section 1 links the measured ones and section 1a
   the modeled designs. The rest: [`gate-closure-audit.md`](notes/gate-closure-audit.md),
   [`theorem-chain.md`](notes/theorem-chain.md),

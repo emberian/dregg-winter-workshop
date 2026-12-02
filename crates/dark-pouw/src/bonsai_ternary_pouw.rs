@@ -415,9 +415,16 @@ impl Mlwe5Key {
         assert_eq!(m_shares.len(), t_tok * k);
         assert_eq!(jr.q, Q5);
         let req = t_tok as u64;
-        self.rows_used
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |used| used.checked_add(req).filter(|&n| n <= SAMPLE_CAP5))
-            .map_err(|used| SampleCapExceeded { requested_rows: req, rows_used: used, cap: SAMPLE_CAP5 })?;
+        let mut used = self.rows_used.load(Ordering::SeqCst);
+        loop {
+            let Some(next) = used.checked_add(req).filter(|&n| n <= SAMPLE_CAP5) else {
+                return Err(SampleCapExceeded { requested_rows: req, rows_used: used, cap: SAMPLE_CAP5 });
+            };
+            match self.rows_used.compare_exchange_weak(used, next, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => break,
+                Err(cur) => used = cur,
+            }
+        }
         let (seed_a, seed_e, batch) = (seeds.draw(b"mlwe5/seed_a"), seeds.draw3(b"mlwe5/seed_e"), self.batches.next());
         let at = a5_limbs_t(&expand_a5(&seed_a, batch, t_tok), t_tok);
         let delta = jr.delta() as i128;

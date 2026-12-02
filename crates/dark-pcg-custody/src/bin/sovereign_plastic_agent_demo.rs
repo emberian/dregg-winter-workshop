@@ -142,11 +142,13 @@ fn main() -> Result<(), String> {
     let query_ms = ms(tq);
     let q3_before = o.query(REALM_A, &x[&KEPT], &cands).map_err(io)?.ok_or("MAC abort")?;
 
+    let prev_commits = o.realm_state_commits(REALM_A).ok_or("missing prev commits")?;
+    let custodians = o.custodian_pks();
     let tr = Instant::now();
     let rv = o.revoke_episode(REALM_A, TARGET).map_err(io)?;
     let revoke_ms = ms(tr);
     let tv = Instant::now();
-    let receipt_ok = rv.receipt.verify();
+    let receipt_ok = rv.receipt.verify(&custodians, &prev_commits);
     let verify_us = tv.elapsed().as_secs_f64() * 1e6;
     let rbytes = rv.receipt.to_bytes();
     let parse_ok = ErasureReceipt::from_bytes(&rbytes).as_ref() == Some(&rv.receipt);

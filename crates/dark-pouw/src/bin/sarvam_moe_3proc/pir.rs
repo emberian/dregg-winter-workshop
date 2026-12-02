@@ -34,6 +34,7 @@ use dark_nonlin::field61::{fp61_add, fp61_mul, fp61_reduce128, fp61_sub, P61};
 const H_BITS: u32 = 56;
 
 /// What a run of [`pir_lookup`] cost and checked.
+#[allow(dead_code)]
 #[derive(Default, Debug, Clone, Copy)]
 pub struct PirReport {
     pub lookups: usize,
@@ -83,6 +84,7 @@ fn rand_u64(st: &mut Stream) -> u64 {
 
 /// Rows `T[i_l]` (`L x width`, authenticated, pair-held by `d`'s evaluators) of the public table `table`
 /// (`2^n x width`, row-major) at the authenticated indices `idx` (`L` values in `[0, 2^n)`). `dealer` is `d`.
+#[allow(dead_code)]
 pub fn pir_lookup(p: &mut Party, table: &[i32], n: usize, width: usize, idx: &Au, dealer: usize, own: &mut Stream) -> (Au, PirReport) {
     assert_eq!(table.len(), (1usize << n) * width, "pir: table is not 2^n x width");
     let (u, mut report) = pir_select(p, n, idx, dealer, own);

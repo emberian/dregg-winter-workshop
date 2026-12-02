@@ -177,9 +177,12 @@ fn revoke_matches_twin_world_and_forgets_only_the_target() {
     assert_eq!(argmax(&q5_before), 4, "episode 5 target is top-1 on its trigger");
     assert_eq!(argmax(&q3_before), 2);
 
+    let prev_commits = o.realm_state_commits(10).unwrap();
+    let custodians = o.custodian_pks();
     let rv = o.revoke_episode(10, 5).unwrap();
     assert_eq!(rv.custodian_ok, [true; 3]);
-    assert_eq!(rv.receipt.verify(), Ok(()));
+    assert_eq!(rv.receipt.verify(&custodians, &prev_commits), Ok(()));
+    assert_eq!(rv.receipt.to_core_bytes().len(), ERASURE_RECEIPT_CORE_BYTES);
     let bytes = rv.receipt.to_bytes();
     assert_eq!(bytes.len(), ERASURE_RECEIPT_BYTES);
     assert_eq!(ErasureReceipt::from_bytes(&bytes).as_ref(), Some(&rv.receipt));
@@ -225,19 +228,22 @@ fn revoke_matches_twin_world_and_forgets_only_the_target() {
 }
 
 #[test]
-fn tooth_erasure_receipt_rejects_zeros_and_every_byte_flip() {
-    // #tooth: [0u8; 592] (old format) and [0u8; ERASURE_RECEIPT_BYTES] MUST BOTH be rejected.
+fn rejects_erasure_receipt_zeros_and_every_byte_flip() {
+    // Old 592 B and unattested 688 B wire blobs MUST be rejected by from_bytes, and all-zero 1072 B fails verify.
     assert!(ErasureReceipt::from_bytes(&[0u8; 592]).is_none());
+    assert!(ErasureReceipt::from_bytes(&[0u8; ERASURE_RECEIPT_CORE_BYTES]).is_none());
     let zero_rc = ErasureReceipt::from_bytes(&[0u8; ERASURE_RECEIPT_BYTES]).unwrap();
-    assert_eq!(zero_rc.verify(), Err(ErasureReject::TranscriptBinding));
+    assert_eq!(zero_rc.verify_algebraic_core_only(), Err(ErasureReject::TranscriptBinding));
 
     let ep = episodes();
     let mut m = mesh();
     ingest_all(&mut m.owner, 20, &ep, &[1, 2, 5]);
+    let prev_commits = m.owner.realm_state_commits(20).unwrap();
+    let custodians = m.owner.custodian_pks();
     let rc = m.owner.revoke_episode(20, 5).unwrap().receipt;
-    assert_eq!(rc.verify(), Ok(()));
+    assert_eq!(rc.verify(&custodians, &prev_commits), Ok(()));
 
-    // #tooth: perturbing pi (even with recomputed tags) hits ValueRelation / MacRelation / StateMacCheck.
+    // Perturbing pi (even with recomputed tags) hits ValueRelation / MacRelation / StateMacCheck.
     for (i, k, want) in [
         (0, 0, ErasureReject::ValueRelation),
         (1, 1, ErasureReject::MacRelation),
@@ -248,10 +254,10 @@ fn tooth_erasure_receipt_rejects_zeros_and_every_byte_flip() {
         for c in 0..3 {
             bad.transcript_tags[c] = erasure_transcript_tag(c, bad.realm, bad.target, &bad.commits, &bad.pi);
         }
-        assert_eq!(bad.verify(), Err(want));
+        assert_eq!(bad.verify(&custodians, &prev_commits), Err(want));
     }
 
-    // #tooth: flipping EVERY SINGLE BYTE across the entire serialized receipt MUST be rejected (zero ignored bytes!).
+    // Flipping EVERY SINGLE BYTE across all 1,072 bytes of the attested receipt MUST be rejected.
     let bytes = rc.to_bytes();
     assert!(ErasureReceipt::from_bytes(&bytes[..bytes.len() - 1]).is_none());
     for pos in 0..bytes.len() {
@@ -259,10 +265,85 @@ fn tooth_erasure_receipt_rejects_zeros_and_every_byte_flip() {
         flip[pos] ^= 1;
         let rejected = match ErasureReceipt::from_bytes(&flip) {
             None => true,
-            Some(r) => r.verify().is_err(),
+            Some(r) => r.verify(&custodians, &prev_commits).is_err(),
         };
         assert!(rejected, "byte offset {pos} of ErasureReceipt was ignored by verify()!");
     }
+    m.close();
+}
+
+#[test]
+fn rejects_offline_forged_zero_sum_erasure_receipt() {
+    use ed25519_dalek::{Signer, SigningKey};
+
+    let ep = episodes();
+    let mut m = mesh();
+    ingest_all(&mut m.owner, 25, &ep, &[1, 2, 3]);
+    let real_prev = m.owner.realm_state_commits(25).unwrap();
+    let real_custodians = m.owner.custodian_pks();
+
+    // Offline adversary without custodian signing keys fabricates pi[2] = -(pi[0] + pi[1])
+    // for k in {0, 1, 3}, non-zero pi[*][2], arbitrary distinct commits, and recomputes all tags.
+    let fake_commits = [[0x11u8; 32], [0x22u8; 32], [0x33u8; 32]];
+    let p0 = [
+        Ext5([11, 22, 33, 44, 55]),
+        Ext5([7, 8, 9, 10, 11]),
+        Ext5([1, 2, 3, 4, 5]),
+        Ext5([99, 98, 97, 96, 95]),
+    ];
+    let p1 = [
+        Ext5([101, 202, 303, 404, 505]),
+        Ext5([17, 18, 19, 20, 21]),
+        Ext5([6, 7, 8, 9, 10]),
+        Ext5([19, 29, 39, 49, 59]),
+    ];
+    let p2 = [
+        Ext5::ZERO.sub(p0[0].add(p1[0])),
+        Ext5::ZERO.sub(p0[1].add(p1[1])),
+        Ext5::ONE,
+        Ext5::ZERO.sub(p0[3].add(p1[3])),
+    ];
+    let fake_pi = [p0, p1, p2];
+    let fake_tags: [[u8; 32]; 3] =
+        std::array::from_fn(|i| erasure_transcript_tag(i, 25, 2, &fake_commits, &fake_pi));
+
+    // Attacker even signs with 3 fresh attacker-controlled Ed25519 keys.
+    let attacker_sks: [SigningKey; 3] = [
+        SigningKey::from_bytes(&[0xA1u8; 32]),
+        SigningKey::from_bytes(&[0xB2u8; 32]),
+        SigningKey::from_bytes(&[0xC3u8; 32]),
+    ];
+    let attacker_pks: [[u8; 32]; 3] = std::array::from_fn(|i| attacker_sks[i].verifying_key().to_bytes());
+    let mut forged = ErasureReceipt {
+        realm: 25,
+        target: 2,
+        prev_commits: real_prev,
+        commits: fake_commits,
+        pi: fake_pi,
+        transcript_tags: fake_tags,
+        custodian_pks: attacker_pks,
+        signatures: [[0u8; 64]; 3],
+    };
+    let digest = forged.attestation_digest();
+    for i in 0..3 {
+        forged.signatures[i] = attacker_sks[i].sign(&digest).to_bytes();
+    }
+
+    // Algebraic core alone cannot distinguish an offline zero-sum forgery!
+    assert_eq!(forged.verify_algebraic_core_only(), Ok(()));
+    // Full attested verification unconditionally rejects attacker-key forgery...
+    assert_eq!(forged.verify(&real_custodians, &real_prev), Err(ErasureReject::CustodianMismatch));
+    // ...and even when stamped with the real committee pubkeys, forged signatures fail strict Ed25519!
+    forged.custodian_pks = real_custodians;
+    assert_eq!(forged.verify(&real_custodians, &real_prev), Err(ErasureReject::InvalidSignature));
+
+    // Real revocation passes against real_prev, but replaying against wrong/stale prev_commits fails.
+    let real_rc = m.owner.revoke_episode(25, 2).unwrap().receipt;
+    assert_eq!(real_rc.verify(&real_custodians, &real_prev), Ok(()));
+    let wrong_prev = [[0xAA; 32], [0xBB; 32], [0xCC; 32]];
+    assert_eq!(real_rc.verify(&real_custodians, &wrong_prev), Err(ErasureReject::PrevCommitMismatch));
+    // Replaying with post-revocation commits as prev_commits also fails.
+    assert_eq!(real_rc.verify(&real_custodians, &real_rc.commits), Err(ErasureReject::PrevCommitMismatch));
     m.close();
 }
 
@@ -273,9 +354,13 @@ fn faulty_revocation(f: Fault) {
     let o = &mut m.owner;
     ingest_all(o, 30, &ep, &[1, 2, 3, 4]);
     assert!(o.query(30, &ep.x[&3], &cands).unwrap().is_some());
+    let prev_commits = o.realm_state_commits(30).unwrap();
+    let custodians = o.custodian_pks();
     let rv = o.revoke_episode(30, 3).unwrap();
-    // Even if the liar forges honest-looking value/MAC deltas, StateMacCheck catches it.
-    assert_eq!(rv.receipt.verify(), Err(ErasureReject::StateMacCheck), "{f:?}");
+    // Even if the liar forges honest-looking value/MAC deltas, StateMacCheck catches it (and honest custodians refuse to sign).
+    assert_eq!(rv.receipt.verify(&custodians, &prev_commits), Err(ErasureReject::StateMacCheck), "{f:?}");
+    assert_eq!(rv.receipt.signatures[0], [0u8; 64]);
+    assert_eq!(rv.receipt.signatures[2], [0u8; 64]);
     assert_eq!(rv.custodian_ok, [false; 3]);
     m.close();
 }
