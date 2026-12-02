@@ -220,10 +220,13 @@ pub fn check_slippage_floor(
     Some(out_val >= required_out_val)
 }
 
-/// Compute USD-micro notional `(amount * price) / PRICE_SCALE`, checked into `u64`.
+/// Compute USD-micro notional `ceil((amount * price) / PRICE_SCALE)`, checked into `u64`.
+///
+/// Rounds up so non-zero dust swaps cannot round down to `0` and bypass
+/// per-action, sliding-window, or epoch spend caps.
 pub fn compute_notional_usd(amount: u64, price_usd_micro: u64) -> Option<u64> {
     let prod = (amount as u128).checked_mul(price_usd_micro as u128)?;
-    u64::try_from(prod / PRICE_SCALE).ok()
+    u64::try_from(prod.div_ceil(PRICE_SCALE)).ok()
 }
 
 /// Compute total portfolio NAV in USD-micros across `0..num_assets`.

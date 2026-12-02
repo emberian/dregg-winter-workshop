@@ -544,4 +544,15 @@ mod tests {
         );
         assert_eq!(engine.last_nonce(), 0);
     }
+
+    #[test]
+    fn notional_usd_rounds_up_so_dust_swaps_cannot_bypass_spend_caps() {
+        // Exact multiples are preserved.
+        assert_eq!(compute_notional_usd(0, 1_000_000), Some(0));
+        assert_eq!(compute_notional_usd(1_000_000, 1_000_000), Some(1_000_000));
+        // Any positive sub-micro-USD product MUST round up to 1, never floor to 0.
+        assert_eq!(compute_notional_usd(1, 1), Some(1));
+        assert_eq!(compute_notional_usd(999_999, 1), Some(1));
+        assert_eq!(compute_notional_usd(1_000_001, 1), Some(2));
+    }
 }
