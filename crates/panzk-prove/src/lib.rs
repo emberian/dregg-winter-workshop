@@ -6,24 +6,12 @@
 //! Pancake semantics: what a descriptor means is the Lean theorems `compile_sound` and
 //! `compile_complete`, and the columns come from the Lean emitter.
 //!
-//! The files are generic in the layout. A `.wit` file is a header line
-//! `rows R gates G ports N`, then one line per column (`witnessText` in `PanZk.Compile.Artifact`):
-//!
-//! * `public <table> <column> v…` and `committed <table> <column> v…`: every value in row order;
-//! * `committed <table> <column> sparse <row>:<value>…`: the rows whose value is not `0`, in
-//!   strictly increasing order; every other row of the table is `0`.
-//!
-//! The columns of the range table `r` that the row index fixes, `b0..b15` and `an` (dsig's
-//! `rFixedColumns`), have no line: [`witness`] rebuilds them, `b_k` on row `j` is bit `k` of `j`
-//! and `an` is the `and` of the low and high bytes of `j`, and [`parse_columns`] refuses a file
-//! that supplies one. A column the file and the rebuild leave unassigned is refused. In Lean,
-//! `fileWitness` is this reading of the lines `witnessText` renders, `fileWitness_eq` proves it
-//! is dsig's honest witness on every cell, and `committedLines_not_fixed`,
-//! `committedLines_keys_nodup` and `sparseFrom_canonical` prove the emitted lines have no fixed
-//! column, no column twice, and canonical sparse rows. The other refusals (header counts, line
-//! lengths, rows past a table, columns the descriptor lacks or does not let a file assign) and the
-//! claim that this parser reads the rendered text back to those lines are checked by the tests on
-//! the emitted files, not proved. A `.ports` file has one line per port word,
+//! A `.wit` file carries the public and committed columns of the word-gate table and the
+//! sparse multiplicities of the byte and nibble lookups. The descriptor supplies the lookup
+//! values. Historical descriptors with a 65,536-row range table use [`fixed_value`] to
+//! reconstruct its bit columns. Loading rejects missing columns, duplicates and invalid sparse
+//! rows. In Lean, `fileWitness_eq` identifies the emitted witness with the compiler witness.
+//! A `.ports` file has one line per port word,
 //! `<in|out> <index> <name>` followed by the table, column and row of each of its cells, the low
 //! 32-bit half first (`portsText`); the Lean theorems `statementOf_input` and
 //! `statementOf_output` say the statement holds the halves of the word there.
@@ -79,7 +67,7 @@ pub struct Columns {
 /// The table whose columns [`FIXED_COLUMNS`] are.
 pub const RANGE_TABLE: &str = "r";
 
-/// The rows of [`RANGE_TABLE`].
+/// Row count of the original word descriptor’s fixed range table.
 pub const RANGE_ROWS: usize = 1 << 16;
 
 /// The columns of [`RANGE_TABLE`] that the row index fixes (dsig's `rFixedColumns`).
@@ -384,7 +372,7 @@ pub fn witness<'d>(
         }
         w.set(&c.table, &c.column, values)?;
     }
-    if let Some((_, t)) = desc.table(RANGE_TABLE) {
+    if let Some((_, t)) = desc.table(RANGE_TABLE) && t.column("b0").is_some() {
         if t.rows() != RANGE_ROWS {
             return Err(ColumnsError::RangeRows(t.rows()));
         }

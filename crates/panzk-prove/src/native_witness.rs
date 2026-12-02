@@ -64,7 +64,7 @@ pub struct NativeCircuit {
     mx: Vec<Fp>,
     my: Vec<Fp>,
     mz: Vec<Fp>,
-    has_range_table: bool,
+    legacy_lookup: bool,
 }
 
 /// Output of running [`NativeCircuit::execute`] on concrete runtime input words.
@@ -142,6 +142,44 @@ fn u64_to_fps(v: Vec<u64>) -> Vec<Fp> {
     v.into_iter().map(fp_small).collect()
 }
 
+/// Expand the word limbs according to the compiler's 256-row byte and nibble tables.
+fn fill_byte_lookups(w: &mut Witness<'_>) -> Result<(), WitnessError> {
+    fn counts(keys: impl Iterator<Item = u64>) -> Vec<Fp> {
+        let mut tally = vec![Fp::ZERO; 256];
+        for key in keys {
+            tally[key as usize] += Fp::ONE;
+        }
+        tally
+    }
+
+    for limb in ["o0", "o1", "o2", "o3", "t0", "t1", "t2", "t3", "u0", "u1", "u2", "u3", "v0", "v1"] {
+        for (suffix, shift) in [("l", 0), ("h", 8)] {
+            let bytes: Vec<_> = w.get("w", limb).expect("word limb").iter()
+                .map(|f| fp_small((f.value() >> shift) & 255)).collect();
+            let name = format!("{limb}{suffix}");
+            w.set("r", &format!("m{name}"), counts(bytes.iter().map(|v| v.value())))?;
+            if shift == 8 && matches!(limb, "u1" | "u3" | "v1") {
+                w.set("r", &format!("s{limb}"), counts(bytes.iter().map(|v| v.value() * 16)))?;
+            }
+            w.set("w", &name, bytes)?;
+        }
+    }
+    for limb in 0..4 {
+        for nibble in 0..4 {
+            let extract = |axis| w.get("w", &format!("{axis}{limb}")).expect("operand limb").iter()
+                .map(|f| fp_small((f.value() >> (4 * nibble)) & 15)).collect::<Vec<_>>();
+            let (x,y) = (extract('x'), extract('y'));
+            let pairs = || x.iter().zip(&y).map(|(x,y)| (x.value(), y.value()));
+            let suffix = format!("{limb}{nibble}");
+            w.set("n", &format!("mn{suffix}"), counts(pairs().map(|(x,y)| x + 16*y)))?;
+            w.set("w", &format!("an{suffix}"), pairs().map(|(x,y)| fp_small(x & y)).collect())?;
+            w.set("w", &format!("xn{suffix}"), x)?;
+            w.set("w", &format!("yn{suffix}"), y)?;
+        }
+    }
+    Ok(())
+}
+
 impl NativeCircuit {
     /// Extract the executable word-gate circuit from a compiled [`PiopDescriptor`].
     pub fn from_descriptor(desc: &PiopDescriptor) -> Result<Self, NativeWitnessError> {
@@ -150,13 +188,11 @@ impl NativeCircuit {
             .ok_or(NativeWitnessError::MissingTable("w"))?;
         let rows = w.rows();
 
-        let has_range_table = if let Some((_, r)) = desc.table(RANGE_TABLE) {
-            if r.rows() != RANGE_ROWS {
-                return Err(NativeWitnessError::InvalidRangeRows(r.rows()));
-            }
-            true
-        } else {
-            false
+        let legacy_lookup = match desc.table(RANGE_TABLE).map(|(_, t)| t.rows()) {
+            Some(RANGE_ROWS) => true,
+            Some(256) if desc.table("n").is_some_and(|(_, t)| t.rows() == 256) => false,
+            Some(rows) => return Err(NativeWitnessError::InvalidRangeRows(rows)),
+            None => false,
         };
 
         let xi_u = read_preproc(w, "xi")?;
@@ -277,7 +313,7 @@ impl NativeCircuit {
             mx: u64_to_fps(mx_u),
             my: u64_to_fps(my_u),
             mz: u64_to_fps(mz_u),
-            has_range_table,
+            legacy_lookup,
         })
     }
 
@@ -409,7 +445,7 @@ impl NativeCircuit {
 
         // 25 multiplicity columns of table `r`, incremented directly in `Fp` (zero double-alloc,
         // zero `reduce122` across the 1.64M mostly-zero cells).
-        let r_len = if self.has_range_table { RANGE_ROWS } else { 0 };
+        let r_len = if self.legacy_lookup { RANGE_ROWS } else { 0 };
         let mut mo0 = vec![Fp::ZERO; r_len];
         let mut mo1 = vec![Fp::ZERO; r_len];
         let mut mo2 = vec![Fp::ZERO; r_len];
@@ -564,7 +600,7 @@ impl NativeCircuit {
                 phi.push(Fp::ZERO);
             }
 
-            if self.has_range_table {
+            if self.legacy_lookup {
                 #[inline(always)]
                 fn inc(col: &mut [Fp], idx: usize) {
                     col[idx] = col[idx].add_c(Fp::ONE);
@@ -633,14 +669,18 @@ impl NativeCircuit {
         witness.set("w", "c0", c0)?;
         witness.set("w", "c1", c1)?;
         witness.set("w", "e", e)?;
-        witness.set("w", "xb0", xb0)?;
-        witness.set("w", "xb1", xb1)?;
-        witness.set("w", "xb2", xb2)?;
-        witness.set("w", "xb3", xb3)?;
-        witness.set("w", "yb0", yb0)?;
-        witness.set("w", "yb1", yb1)?;
-        witness.set("w", "yb2", yb2)?;
-        witness.set("w", "yb3", yb3)?;
+        if self.legacy_lookup || desc.table("n").is_none() {
+            witness.set("w", "xb0", xb0)?;
+            witness.set("w", "xb1", xb1)?;
+            witness.set("w", "xb2", xb2)?;
+            witness.set("w", "xb3", xb3)?;
+            witness.set("w", "yb0", yb0)?;
+            witness.set("w", "yb1", yb1)?;
+            witness.set("w", "yb2", yb2)?;
+            witness.set("w", "yb3", yb3)?;
+        } else {
+            fill_byte_lookups(&mut witness)?;
+        }
         witness.set("w", "a0", a0)?;
         witness.set("w", "a1", a1)?;
         witness.set("w", "a2", a2)?;
@@ -653,7 +693,7 @@ impl NativeCircuit {
         witness.set("w", "my", self.my.clone())?;
         witness.set("w", "mz", self.mz.clone())?;
 
-        if self.has_range_table {
+        if self.legacy_lookup {
             let fixed = fixed_range_columns();
             for (&col, vals) in FIXED_COLUMNS.iter().zip(fixed.iter()) {
                 witness.set(RANGE_TABLE, col, vals.clone())?;

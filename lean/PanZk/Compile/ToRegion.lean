@@ -35,6 +35,10 @@ set_option autoImplicit false
 
 /-- The word operation that `evalBOp` computes on the naturals of two words. -/
 def bvOp : BOp → Word → Word → Word
+  | .div, x, y => Dsig.Compiler.RegionDescriptor.wordBOp (.div) x y
+  | .rem, x, y => Dsig.Compiler.RegionDescriptor.wordBOp (.rem) x y
+  | .asr k, x, y => Dsig.Compiler.RegionDescriptor.wordBOp (.asr k) x y
+  | .notLower, x, y => Dsig.Compiler.RegionDescriptor.wordBOp (.notLower) x y
   | .add, x, y => x + y
   | .sub, x, y => x - y
   | .mul, x, y => x * y
@@ -54,9 +58,18 @@ theorem evalBOp_toNat (op : BOp) (x y : Word) :
     evalBOp op x.toNat y.toNat = (bvOp op x y).toNat := by
   have hx := x.isLt
   have hy := y.isLt
+  have newOp (o : BOp) : evalBOp o x.toNat y.toNat =
+      (Dsig.Compiler.RegionDescriptor.wordBOp o x y).toNat := by
+    have hbound : evalBOp o x.toNat y.toNat < 2 ^ 64 := evalBOp_lt _ _ _
+    simpa [Nat.mod_eq_of_lt hbound] using
+      congrArg BitVec.toNat (Dsig.Compiler.RegionDescriptor.evalBOp_word o x.toNat y.toNat hx hy)
   cases op with
   | add => simp only [evalBOp, bvOp, BitVec.toNat_add, W64]
   | sub => simp only [evalBOp, bvOp, BitVec.toNat_sub, W64]; omega
+  | div => exact newOp (.div)
+  | rem => exact newOp (.rem)
+  | asr k => exact newOp (.asr k)
+  | notLower => exact newOp (.notLower)
   | mul => simp only [evalBOp, bvOp, BitVec.toNat_mul, W64]
   | and =>
     have h := (x &&& y).isLt

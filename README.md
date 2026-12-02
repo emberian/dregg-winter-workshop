@@ -139,7 +139,7 @@ checks that the descriptor bytes decode back to the descriptor. `--check` compar
 disk with what it would write. `panzk-prove` loads each descriptor under its pin and runs
 dsig-piop's WHIR-committed prover and verifier. It authors no constraints and has no Pancake
 semantics. On dsig's word-level backend the examples take 16 to 512 rows (11 to 270 gates), plus
-one shared 65,536-row range table.
+two 256-row lookup tables for bytes and nibble pairs.
 
 The slice:
 

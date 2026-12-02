@@ -53,7 +53,7 @@ end
 
 /-- Whether a pull evaluates the column `c`: in its selector, its tuples or its multiplicity. -/
 def pullReads (c : String) (p : EmitLogUpPull) : Bool :=
-  exprReads c p.selector || exprsRead c p.sourceTuple || exprsRead c p.targetTuple ||
+  p.sources.any (fun s => exprReads c s.selector || exprsRead c s.tuple) || exprsRead c p.targetTuple ||
     p.multiplicity == c
 
 /-- Whether a memory-bus term evaluates the column `c`. -/
@@ -159,14 +159,30 @@ theorem logupPullSat_pub_congr (d : CanonicalDescriptor) (pub pub' : PublicAssig
     (p : EmitLogUpPull) (hag : ∀ c, pullReads c p = true → ∀ tbl row, pub tbl c row = pub' tbl c row) :
     logupPullSat d pub w p = logupPullSat d pub' w p := by
   unfold logupPullSat
+  have sources (ss : List EmitPullSource) (hss : ∀ s ∈ ss, s ∈ p.sources) :
+      pullSourcesEntries d pub w ss = pullSourcesEntries d pub' w ss := by
+    induction ss with
+    | nil => rfl
+    | cons s ss ih =>
+      have hmem := hss s List.mem_cons_self
+      have he : pullSourceEntries d pub w s = pullSourceEntries d pub' w s := by
+        unfold pullSourceEntries
+        congr 1
+        funext tbl
+        apply List.map_congr_left
+        intro r _
+        have allowed (c) (hc : exprReads c s.selector || exprsRead c s.tuple) :
+            pullReads c p = true := by
+          have h : p.sources.any (fun src => exprReads c src.selector || exprsRead c src.tuple) = true :=
+            List.any_eq_true.mpr ⟨s, hmem, hc⟩
+          simp [pullReads, h]
+        exact Prod.ext (evalEmitExpr_congr _ fun c hc => evalEmitColAt_congr tbl r c
+          (hag c (allowed c (by simp [hc])))) (evalEmitTuple_congr _ fun c hc =>
+          evalEmitColAt_congr tbl r c (hag c (allowed c (by simp [hc]))))
+      simp only [pullSourcesEntries_cons, he, ih (fun s hs => hss s (List.mem_cons_of_mem _ hs))]
+  rw [sources p.sources (fun _ h => h)]
   split
   · rename_i src tgt _ _
-    have hsel : ∀ r, evalEmitExpr (evalEmitColAt pub w src r) p.selector =
-        evalEmitExpr (evalEmitColAt pub' w src r) p.selector := fun r =>
-      evalEmitExpr_congr _ fun c hc => evalEmitColAt_congr src r c (hag c (by simp [pullReads, hc]))
-    have hsrc : ∀ r, evalEmitTuple (evalEmitColAt pub w src r) p.sourceTuple =
-        evalEmitTuple (evalEmitColAt pub' w src r) p.sourceTuple := fun r =>
-      evalEmitTuple_congr _ fun c hc => evalEmitColAt_congr src r c (hag c (by simp [pullReads, hc]))
     have htgt : ∀ j, evalEmitTuple (evalEmitColAt pub w tgt j) p.targetTuple =
         evalEmitTuple (evalEmitColAt pub' w tgt j) p.targetTuple := fun j =>
       evalEmitTuple_congr _ fun c hc => evalEmitColAt_congr tgt j c (hag c (by simp [pullReads, hc]))
@@ -175,7 +191,7 @@ theorem logupPullSat_pub_congr (d : CanonicalDescriptor) (pub pub' : PublicAssig
       evalEmitExpr_congr _ fun c hc => evalEmitColAt_congr tgt j c (hag c (by
         simp only [exprReads, beq_iff_eq] at hc
         simp [pullReads, hc]))
-    simp only [hsel, hsrc, htgt, hm]
+    simp only [htgt, hm]
   · rfl
 
 theorem linmemTermCollect_pub_congr (d : CanonicalDescriptor) (pub pub' : PublicAssign d)
@@ -271,7 +287,10 @@ theorem sat_mono (d d' : CanonicalDescriptor) (pub : PublicAssign d) (w : Witnes
   have eg : ∀ g, polyGateSat d' pub w g = polyGateSat d pub w g := fun g => by
     unfold polyGateSat; rw [ht]; rfl
   have ep : ∀ p, logupPullSat d' pub w p = logupPullSat d pub w p := fun p => by
-    unfold logupPullSat; rw [ht]; rfl
+    have he : pullSourceEntries d' pub w = pullSourceEntries d pub w := by
+      funext s; unfold pullSourceEntries; rw [ht]; rfl
+    unfold logupPullSat pullSourcesEntries
+    rw [ht, he]; rfl
   have et : ∀ tm, linmemTermCollect d' pub w tm = linmemTermCollect d pub w tm := fun tm => by
     unfold linmemTermCollect; rw [ht]; rfl
   have ec : ∀ op terms, collectLinMemOp d' pub w op terms = collectLinMemOp d pub w op terms := by

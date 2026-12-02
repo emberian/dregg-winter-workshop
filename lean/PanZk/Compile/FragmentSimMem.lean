@@ -192,6 +192,10 @@ theorem eval_simM (nv : Nat) (s : State) (cs : CrepState) (hrel : RelM nv s cs) 
         have h0 : Crep.eval cs (embedExp (.const 0)) = some (.Word (BitVec.ofNat 64 0)) := by
           simp [embedExp, Crep.eval]
         cases op with
+        | div | rem => exact hop.elim
+        | asr k =>
+          exact .inl ⟨evalBOp_lt _ _ _,
+            evalBin_sim cs (.asr k) a (.const 0) _ 0 hop la (by decide) ea h0⟩
         | shl k =>
           exact .inl ⟨evalBOp_lt _ _ _,
             evalBin_sim cs (.shl k) a (.const 0) _ 0 hop la (by decide) ea h0⟩
@@ -200,7 +204,7 @@ theorem eval_simM (nv : Nat) (s : State) (cs : CrepState) (hrel : RelM nv s cs) 
             evalBin_sim cs (.lsr k) a (.const 0) _ 0 hop la (by decide) ea h0⟩
         | _ =>
           exact .inr ⟨by simp [embedExp, Crep.eval, Crep.evalList, ea, eb], fun hs => nb hs.2⟩
-    · exact .inr ⟨by cases op <;> simp [embedExp, Crep.eval, Crep.evalList, ea],
+    · exact .inr ⟨by cases op <;> simp [embedExp, Crep.eval, Crep.evalList, wordOp, ea],
         fun hs => na hs.1⟩
 
 /-! ## Forward -/

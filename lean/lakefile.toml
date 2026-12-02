@@ -41,5 +41,5 @@ root = "PasskeyDfaEmit"
 [[require]]
 name = "dsig"
 git = "https://github.com/emberian/dsig-v2"
-rev = "70d27e9e229d8dc2fa126c7dd3123ad2ccbdfde9"
+rev = "23f1f45ccc3c4971b49f964b3380e672c5bc218b"
 subDir = "lean"
