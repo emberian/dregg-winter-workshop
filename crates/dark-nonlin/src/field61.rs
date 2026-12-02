@@ -8,12 +8,14 @@ pub const P61: u64 = (1u64 << 61) - (1u64 << 54) + 1;
 
 #[inline]
 pub fn fp61_add(a: u64, b: u64) -> u64 {
+    debug_assert!(a < P61 && b < P61);
     let s = a + b;
     if s >= P61 { s - P61 } else { s }
 }
 
 #[inline]
 pub fn fp61_sub(a: u64, b: u64) -> u64 {
+    debug_assert!(a < P61 && b < P61);
     if a >= b { a - b } else { a + P61 - b }
 }
 
@@ -64,6 +66,7 @@ pub fn fp61_reduce_u64(x: u64) -> u64 {
 
 #[inline(always)]
 pub fn fp61_mul(a: u64, b: u64) -> u64 {
+    debug_assert!(a < P61 && b < P61);
     reduce_p61_lt_2p61sq((a as u128) * (b as u128))
 }
 

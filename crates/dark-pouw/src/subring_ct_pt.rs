@@ -20,7 +20,9 @@ use crate::compact_mlwe::SampleCapExceeded;
 use crate::xof::{ds, BatchCounter, Digest, FieldStream, SeedSource, Ts};
 use std::sync::Arc;
 use hfhss_benches::row_ledger::RowLedger;
-use hfhss_benches::{add_p61, mul_p61, reduce_p61_u128, sub_p61, NegacyclicNtt, C127_DEG, P61};
+#[cfg(test)]
+use hfhss_benches::add_p61;
+use hfhss_benches::{mul_p61, reduce_p61_u128, NegacyclicNtt, C127_DEG, P61};
 
 pub const PRIMES6_PT: [u32; 6] = [251, 241, 239, 233, 229, 227];
 pub const Q_PT6: u64 = 251 * 241 * 239 * 233 * 229 * 227; // 175,107,974,924,611 (~2^47.315)
@@ -471,29 +473,13 @@ const DEC_OFFSET_QPT6: u64 = DEC_M_BIAS * DELTA_PT6 + (DELTA_PT6 / 4);
 /// Outside it the unwrap fails with probability growing to 1 with the distance from the window.
 pub const DEC_MSG_MIN: i64 = -(DEC_M_BIAS as i64);
 pub const DEC_MSG_MAX: i64 = ((H_QPT6 - DELTA_PT6 / 2) / DELTA_PT6) as i64 - DEC_M_BIAS as i64;
-/// Width of the integer masks splitting the dealer's `r_lo < H_QPT6` and wrap bit between custodians `a`, `b`.
-pub const DEC_RLO_MASK_BITS: u32 = 96;
-pub const DEC_BIT_MASK_BITS: u32 = 52;
 /// Largest admissible per-call decryption failure probability (`log2`, union over all entries).
 pub const DEC_FAIL_LOG2_MAX: f64 = -64.0;
 
 const _: () = {
     assert!(DEC_MSG_MAX > 0);
     assert!(DEC_OFFSET_QPT6 >= DEC_M_BIAS * DELTA_PT6 + DELTA_PT6 / 4);
-    // `x_pos_a = z_open - r_lo_a + bit_a * k_coeff` stays far inside `i128`.
-    assert!((DEC_BIT_MASK_BITS - 1) + 48 < 125 && DEC_RLO_MASK_BITS < 125);
 };
-
-const fn bit_len(x: u64) -> u32 {
-    64 - x.leading_zeros()
-}
-
-/// Every integer (non-modular) mask split in the joint rounding: `(name, mask_bits, value_bits)`.
-/// The statistical distance of the revealed share from uniform is `<= 2^(value_bits - mask_bits)`.
-pub const DEC_INTEGER_MASK_SPLITS: [(&str, u32, u32); 2] = [
-    ("r_lo", DEC_RLO_MASK_BITS, bit_len(H_QPT6 - 1)),
-    ("wrap_bit", DEC_BIT_MASK_BITS, bit_len(1)),
-];
 
 /// Hoeffding bound (`log2`) on `Pr[|sum_k w_k e_k| >= Delta/4]` for one output entry, with `K` independent
 /// zero-mean 3-custodian noise terms `|e_k| <= 3` and `INT8` weights `|w_k| <= 127`.
@@ -527,13 +513,6 @@ pub fn assert_dec_noise_budget(k: usize, entries: usize) {
     assert!(fail <= DEC_FAIL_LOG2_MAX, "3-custodian rounding failure bound 2^{fail:.1} > 2^{DEC_FAIL_LOG2_MAX} at K = {k}");
 }
 
-fn signed_mask(st: &mut FieldStream, bits: u32) -> i128 {
-    let lo = st.next_u64() as u128;
-    let hi = st.next_u64() as u128;
-    let v = ((hi << 64) | lo) & ((1u128 << bits) - 1);
-    (v as i128) - (1i128 << (bits - 1))
-}
-
 /// Public parameters of one rotating-dealer joint rounding `Z_Q -> Z -> F_{p61}` (`Q` odd, `Delta = 2^delta_bits`).
 /// Custodian shares of `phase + offset` (`offset = m_bias * Delta + Delta / 4`) become `Fp61` shares of
 /// `floor((phase + offset) / Delta) - m_bias`, exact whenever `phase = Delta * m + e` with `|e| < Delta / 4` and
@@ -554,8 +533,6 @@ impl JointRoundParams {
         let h = (q - 1) / 2;
         let delta = 1u64 << delta_bits;
         assert!(delta < h && (m_bias as u128) * (delta as u128) + (delta as u128) < h as u128, "empty message window");
-        // `x_pos_a = z_open - r_lo_a + bit_a * k_coeff` stays far inside `i128`.
-        assert!((DEC_BIT_MASK_BITS - 1) + bit_len(h) < 125 && DEC_RLO_MASK_BITS < 125 && bit_len(h) + 40 < DEC_RLO_MASK_BITS);
         let inv_delta_p61 = powmod_p61(delta, P61 - 2);
         debug_assert_eq!(mul_p61(delta, inv_delta_p61), 1);
         Self { q, h, delta_bits, m_bias, inv_delta_p61 }
@@ -598,63 +575,22 @@ impl JointRoundParams {
         ((x as u128 + self.offset() as u128) % (self.q as u128)) as u64
     }
 
-    /// One entry: custodian shares `u_arr` of `phase + offset` (each in `[0, Q)`) become `Fp61` shares of
-    /// `floor((phase + offset) / Delta) - m_bias`. `stq` and `stp` hold the dealer's correlated randomness.
-    pub fn round_entry(&self, idx: usize, u_arr: [u64; 3], stq: &mut FieldStream, stp: &mut FieldStream) -> [u64; 3] {
-        let (q, h, db) = (self.q, self.h, self.delta_bits);
-        let (lo_mask, full_mask) = ((1u64 << (db - 1)) - 1, (1u64 << db) - 1);
-        let (d, a, b) = (idx % 3, (idx + 1) % 3, (idx + 2) % 3);
-        let r_lo = stq.next_below(h);
-        let bit = stq.next_u64() & 1;
-        let pad_q = r_lo + bit * (h + 1);
-        let pad_d = stq.next_below(q);
-        let pad_a = stq.next_below(q);
-        let pad_b = ((pad_q as i128 - pad_d as i128 - pad_a as i128).rem_euclid(q as i128)) as u64;
-        let r_lo_a = signed_mask(stq, DEC_RLO_MASK_BITS);
-        let r_lo_b = (r_lo as i128) - r_lo_a;
-        let bit_a = signed_mask(stq, DEC_BIT_MASK_BITS);
-        let bit_b = (bit as i128) - bit_a;
-
-        let z_d = (u_arr[d] + pad_d) % q;
-        let z_a = (u_arr[a] + pad_a) % q;
-        let z_b = (u_arr[b] + pad_b) % q;
-        let z_open = (z_d + z_a + z_b) % q;
-        let k_coeff: i128 = if z_open >= h { -((h + 1) as i128) } else { h as i128 };
-        let x_pos_a: i128 = (z_open as i128) - r_lo_a + bit_a * k_coeff;
-        let x_pos_b: i128 = -r_lo_b + bit_b * k_coeff;
-
-        // Shares of `x mod Delta` (top bit known to be 0) through a masked opening mod `2^delta_bits`.
-        let r_low = stp.next_u64() & lo_mask;
-        let b_low = stp.next_u64() & 1;
-        let pad_low = (r_low + (b_low << (db - 1))) & full_mask;
-        let p_low_a = stp.next_u64() & full_mask;
-        let p_low_b = pad_low.wrapping_sub(p_low_a) & full_mask;
-        let ring = 1i128 << db;
-        let z_low = ((x_pos_a.rem_euclid(ring) as u64 + p_low_a) + (x_pos_b.rem_euclid(ring) as u64 + p_low_b)) & full_mask;
-        let u_low = z_low & lo_mask;
-        let z_top = (z_low >> (db - 1)) & 1;
-        let r_low_a = stp.next_below(P61);
-        let r_low_b = sub_p61(r_low, r_low_a);
-        let b_low_a = stp.next_below(P61);
-        let b_low_b = sub_p61(b_low, b_low_a);
-        let c_a = if z_top == 0 { b_low_a } else { sub_p61(1, b_low_a) };
-        let c_b = if z_top == 0 { b_low_b } else { sub_p61(0, b_low_b) };
-        let half = 1u64 << (db - 1);
-        let e_pos_a = sub_p61(add_p61(u_low, mul_p61(half, c_a)), r_low_a);
-        let e_pos_b = sub_p61(mul_p61(half, c_b), r_low_b);
-
-        let xp_a = x_pos_a.rem_euclid(P61 as i128) as u64;
-        let xp_b = x_pos_b.rem_euclid(P61 as i128) as u64;
-        let mb_a = mul_p61(sub_p61(xp_a, e_pos_a), self.inv_delta_p61);
-        let mb_b = mul_p61(sub_p61(xp_b, e_pos_b), self.inv_delta_p61);
-        let zm0 = stp.next_below(P61);
-        let zm1 = stp.next_below(P61);
-        let mut out = [0u64; 3];
-        out[a] = add_p61(sub_p61(mb_a, self.m_bias), zm0);
-        out[b] = add_p61(mb_b, zm1);
-        out[d] = sub_p61(0, add_p61(zm0, zm1));
-        out
+    /// Number of possible quotient pads in each authenticated CRT opening.
+    pub fn quotient_pad_ranges(&self) -> (u128, u128) {
+        let (q, delta) = (self.q as u128, self.delta() as u128);
+        let half = dark_nonlin::rns_trunc::MODULUS / 2;
+        ((half - 4 * q) / q, (half - q - delta) / delta)
     }
+
+    /// Convert the offset modular phase into additive field shares in the trusted-preprocessing model.
+    pub fn round_authenticated(&self, idx: usize, inputs: [u64; 3], q_rng: &mut FieldStream, p_rng: &mut FieldStream) -> [u64; 3] {
+        let mut seed = Ts::new(ds::NOISE);
+        seed.absorb(b"shared-round/entry/v1").absorb_u64(idx as u64);
+        for _ in 0..2 { seed.absorb_u64(q_rng.next_u64()).absorb_u64(p_rng.next_u64()); }
+        crate::threshold_decrypt::round_phase_shares(self, inputs, seed.digest())
+            .expect("invalid local round inputs or authenticated opening")
+    }
+
 }
 
 /// Per-call dealer mask seed bound to the ciphertext it decrypts.
@@ -781,7 +717,7 @@ impl SeededPt6ActCt {
                 let (i, j) = (idx / n, idx % n);
                 let ph = c_q[idx] + sa_by_col[j][0][i];
                 let u_arr = [jr.offset_share0(if ph >= Q_PT6 { ph - Q_PT6 } else { ph }), sa_by_col[j][1][i], sa_by_col[j][2][i]];
-                *dst = jr.round_entry(idx, u_arr, &mut stq, &mut stp);
+                *dst = jr.round_authenticated(idx, u_arr, &mut stq, &mut stp);
             }
         });
         Ok(out)
@@ -791,7 +727,7 @@ impl SeededPt6ActCt {
 #[cfg(test)]
 mod worstcase_noise_tests {
     //! Pinned to `lean/Hfhss/ThreeCustodianNoise.lean`: same `Q_PT6`, `Delta`, bias, window and `K` bounds, and the
-    //! real [`JointRoundParams::round_entry`] driven with the worst admissible 3-custodian noise.
+    //! real [`JointRoundParams::round_authenticated`] driven with the worst admissible 3-custodian noise.
     use super::*;
 
     fn stream(label: &[u8], seed: u64) -> FieldStream {
@@ -800,7 +736,7 @@ mod worstcase_noise_tests {
         h.reader()
     }
 
-    /// Rounds `Delta m + e` through `round_entry` with dealer randomness `seed`; returns the reconstructed output.
+    /// Rounds `Delta m + e` through `round_authenticated` with dealer randomness `seed`; returns the reconstructed output.
     fn round_once(jr: &JointRoundParams, m: i64, e: i64, seed: u64) -> u64 {
         let phase = (jr.delta() as i128) * (m as i128) + e as i128;
         let ph_q = phase.rem_euclid(jr.q as i128) as u64;
@@ -809,7 +745,7 @@ mod worstcase_noise_tests {
         let u0 = ((ph_q as i128 - u1 as i128 - u2 as i128).rem_euclid(jr.q as i128)) as u64;
         let u_arr = [jr.offset_share0(u0), u1, u2];
         let (mut stq, mut stp) = (stream(b"wc/q", seed), stream(b"wc/p", seed));
-        let out = jr.round_entry(seed as usize, u_arr, &mut stq, &mut stp);
+        let out = jr.round_authenticated(seed as usize, u_arr, &mut stq, &mut stp);
         add_p61(add_p61(out[0], out[1]), out[2])
     }
 

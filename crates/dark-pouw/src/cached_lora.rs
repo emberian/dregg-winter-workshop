@@ -9,7 +9,7 @@ mod net;
 
 use super::{ds, BatchCounter, SeedSource, Ts};
 use mpc::ring::{Arith, AuthRing, ZmExt2};
-use net::{Link, Mesh, Traffic};
+use net::{Link, Mesh};
 use std::time::Instant;
 
 type Residue = (u64, u64);
@@ -33,18 +33,7 @@ pub struct CachedRssLora {
 
 fn role(mesh: Mesh, k: usize, rank: usize, n: usize) -> Result<(), String> {
     let mut mesh = mesh;
-    let mut pair = [[0; 32]; 3];
-    for (peer, seed) in pair.iter_mut().enumerate() {
-        if mesh.id < peer {
-            *seed = net::os_random_32();
-            mesh.send_to(peer, seed.to_vec(), Traffic::Offline);
-        } else if mesh.id > peer {
-            *seed = mesh
-                .recv_from(peer, Traffic::Offline)
-                .try_into()
-                .map_err(|_| "pair seed length")?;
-        }
-    }
+    let pair = mesh.pair_seeds()?;
     let mut party = mpc::Party::new(mesh, pair, net::os_random_32());
     let weights = party.recv_masked_input_r::<ZmExt2>(k * rank + rank * n, "lora/adapter")?;
     let weights = party.to_pair_r(&weights, 0);
@@ -53,7 +42,7 @@ fn role(mesh: Mesh, k: usize, rank: usize, n: usize) -> Result<(), String> {
     party.flush();
     party.net.client.send(b"ready").map_err(|e| e.to_string())?;
     while let Ok(req) = party.net.client.recv() {
-        if req.len() != 9 {
+        if req.len() != 9 || req[8] > u8::from(cfg!(any(test, feature = "fault-injection"))) {
             return Err("invalid LoRA request".into());
         }
         let t = usize::try_from(u64::from_le_bytes(req[..8].try_into().unwrap()))
@@ -69,7 +58,9 @@ fn role(mesh: Mesh, k: usize, rank: usize, n: usize) -> Result<(), String> {
         let x = party
             .recv_masked_input_r::<ZmExt2>(t.checked_mul(k).ok_or("shape")?, "lora/activation")?;
         let start = Instant::now();
+        #[allow(unused_mut)]
         let mut xa = party.matmul_cached_right_r(&x, &a, t, false);
+        #[cfg(any(test, feature = "fault-injection"))]
         if req[8] == 1 && party.id == 1 {
             xa.v[0] = ZmExt2::add(xa.v[0], ZmExt2::from_i128(1));
         }
@@ -176,8 +167,8 @@ impl CachedRssLora {
             if count.checked_mul(ZmExt2::BYTES) != Some(bytes.len()) {
                 return Err("output shape".into());
             }
-            parts.push(ZmExt2::dec(&bytes));
-            let stats = net::dec_u64(&link.recv().map_err(|e| e.to_string())?);
+            parts.push(ZmExt2::dec(&bytes)?);
+            let stats = net::dec_words(&link.recv().map_err(|e| e.to_string())?)?;
             if stats.len() != 3 {
                 return Err("timing response".into());
             }

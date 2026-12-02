@@ -269,28 +269,32 @@ fn e_vector_payload_wrong_r_low_fails_binding() {
     }
 }
 
-/// One thing a corrupt key dealer can still do: change its own input share. `x_c' = x_c + j 2^F` with
-/// `r_c' = r_c - j 2^F` keeps `u_c`, and an honest deal for that mask passes every check. The gate then outputs
-/// exactly what an honest run on the substituted shares outputs: an input substitution of `c`'s own share, which this
-/// layer cannot rule out because `x_c` is a fresh input here (see `mask_bind` module docs). One instance; it does not
-/// show that nothing else remains (the scalar teeth `scalar_r_low_old_accepts_new_rejects` and `output_triple_old_accepts_new_rejects` cover what
-/// the scalar output used to leave open).
 #[test]
-fn own_share_substitution_passes_and_equals_substituted_input() {
+fn layer_input_share_substitution_rejects() {
     let l = layers();
     for kind in KINDS {
-        let (frac, ring) = kind.ring();
-        let g = 10usize;
-        let j = 3usize;
-        let (_, got) = run(&l, kind, 0x75, &FaultInjection { substitute_own_share: Some((g, j)), ..Default::default() }).unwrap();
-        let mut sh = kind.shares(&l);
-        let c = g % 3;
-        let mask = ((1u64 << ring) - 1) as u32;
-        sh[g][c] = sh[g][c].wrapping_add(((j as u64) << frac) as u32) & mask;
-        let (_, want) = run_on(&l, kind, &sh, 0x75, &FaultInjection::default()).unwrap();
-        assert_eq!(got, want, "{kind:?}");
-        let (_, honest) = run(&l, kind, 0x75, &FaultInjection::default()).unwrap();
-        assert_ne!(got[g], honest[g], "{kind:?}: the substitution must move the evaluation point");
+        let mut ctx = SpdzLayerContext::new([0x75; 16]);
+        let sh = kind.shares(&l);
+        let f = FaultInjection { substitute_own_share: Some((10, 3)), ..Default::default() };
+        match kind {
+            Kind::Linear => { eval_spline_layer_3pc(&l.lin, &sh, &mut ctx, &f).unwrap(); }
+            Kind::Quad => { eval_quad_spline_layer_3pc(&l.quad, &sh, &mut ctx, &f).unwrap(); }
+            Kind::Cubic => { eval_cubic64_spline_layer_3pc(&l.cubic, &sh, &mut ctx, &f).unwrap(); }
+            Kind::VecQuad => { eval_vec_spline_layer_3pc(&l.vq, &sh, &mut ctx, &f).unwrap(); }
+            Kind::VecCubic => { eval_vec_spline_layer_3pc(&l.vc, &sh, &mut ctx, &f).unwrap(); }
+        }
+        assert!(ctx.verify_layer_batch(b"layer-input").is_err());
+    }
+}
+
+#[test]
+fn evaluator_coefficient_is_bound_to_its_rotated_table() {
+    let l = layers();
+    for kind in [Kind::Linear, Kind::Quad, Kind::Cubic] {
+        for column in 0..2 {
+            let f = FaultInjection { coefficient_delta: Some((3, column, 1)), ..Default::default() };
+            assert!(matches!(run(&l, kind, 0x42, &f), Err(SplineError::MaskBindingFailed { gate: 3 })));
+        }
     }
 }
 

@@ -8,12 +8,14 @@ const MASK61: u64 = (1u64 << 61) - 1;
 
 #[inline(always)]
 pub fn add(a: u64, b: u64) -> u64 {
+    debug_assert!(a < P61 && b < P61);
     let s = a + b;
     if s >= P61 { s - P61 } else { s }
 }
 
 #[inline(always)]
 pub fn sub(a: u64, b: u64) -> u64 {
+    debug_assert!(a < P61 && b < P61);
     if a >= b { a - b } else { a + P61 - b }
 }
 
@@ -54,6 +56,7 @@ pub fn reduce(x: u128) -> u64 {
 
 #[inline(always)]
 pub fn mul(a: u64, b: u64) -> u64 {
+    debug_assert!(a < P61 && b < P61);
     reduce((a as u128) * (b as u128))
 }
 
@@ -91,6 +94,32 @@ pub fn sample_nonzero(xof: &mut TurboShake256) -> u64 {
             return v;
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecodeError { InvalidLength, UnreducedElement }
+
+impl From<std::array::TryFromSliceError> for DecodeError {
+    fn from(_: std::array::TryFromSliceError) -> Self { Self::InvalidLength }
+}
+
+impl From<DecodeError> for std::io::Error {
+    fn from(err: DecodeError) -> Self {
+        Self::new(std::io::ErrorKind::InvalidData, match err {
+            DecodeError::InvalidLength => "invalid field encoding length",
+            DecodeError::UnreducedElement => "unreduced field element",
+        })
+    }
+}
+
+pub fn decode_fp(bytes: &[u8]) -> Result<u64, DecodeError> {
+    let v = u64::from_le_bytes(bytes.try_into().map_err(|_| DecodeError::InvalidLength)?);
+    if v >= P61 { Err(DecodeError::UnreducedElement) } else { Ok(v) }
+}
+
+pub fn decode_fps(bytes: &[u8]) -> Result<Vec<u64>, DecodeError> {
+    if bytes.len() % 8 != 0 { return Err(DecodeError::InvalidLength); }
+    bytes.chunks_exact(8).map(decode_fp).collect()
 }
 
 /// `B61Ext5 = F_p61[X]/(X^5 - X - 5)` (irreducible: `lean/Hfhss/SilentPcgAndRevocation.lean`).
@@ -147,8 +176,11 @@ impl Ext5 {
         b
     }
 
-    pub fn from_bytes(b: &[u8]) -> Self {
-        Self(std::array::from_fn(|i| u64::from_le_bytes(b[8 * i..8 * i + 8].try_into().unwrap()) % P61))
+    pub fn from_bytes(b: &[u8]) -> Result<Self, DecodeError> {
+        if b.len() != 40 { return Err(DecodeError::InvalidLength); }
+        let mut words = [0; 5];
+        for (word, bytes) in words.iter_mut().zip(b.chunks_exact(8)) { *word = decode_fp(bytes)?; }
+        Ok(Self(words))
     }
 }
 
@@ -164,4 +196,15 @@ pub fn to_centered(v: u64) -> i64 {
 #[test]
 fn signed_minimum_embeds_canonically() {
     assert_eq!(from_i64(i64::MIN), (i64::MIN as i128).rem_euclid(P61 as i128) as u64);
+}
+
+#[test]
+fn rejects_unreduced_elements_in_every_extension_coordinate() {
+    let word = 17u64.wrapping_neg().to_le_bytes();
+    assert_eq!(decode_fp(&word), Err(DecodeError::UnreducedElement));
+    for i in 0..5 {
+        let mut frame = [0; 40];
+        frame[8*i..8*i+8].copy_from_slice(&word);
+        assert_eq!(Ext5::from_bytes(&frame), Err(DecodeError::UnreducedElement));
+    }
 }

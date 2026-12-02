@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Active security for the threshold Matrix-LWE side of the 3-custodian mesh (`Q5`, `d_LWE = 2048`), as a
+//! Active security for the threshold Matrix-LWE side of the 3-custodian mesh (`Q5`, `d_LWE = 2560`), as a
 //! standalone protocol with a client and a miner.
 //!
 //! Threat model: three custodians, at most one malicious, security with abort. The core lives in

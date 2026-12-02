@@ -20,7 +20,7 @@ Earlier exact-integer BFV/BGV explorations hit a hard wall on deep nonlinear cir
    - Causal sequence shifts `X -> X^{5^{-tau}}` execute via zero-level Galois key switches (`0` data limbs consumed).
    - Cross-channel dot products `S^{(tau)} = sum_{c=0}^{d_head - 1} Q_c ⊙ K^{(tau)}_c` and value aggregations `sum_{tau} S^{(tau)} ⊙ V^{(tau)}_c` sum in 128-bit registers across channels/offsets *before* a single hoisted relinearization + `ModDown`, requiring **zero slot rotations** for inner-product reductions (`3 * k_drop` limbs per attention sub-layer; `5 * k_drop` limbs per full Attention + Gated-FFN layer).
 4. **Non-Ping-Ponging Deterministic Canonical-Norm Budget Tracking (`CkksChannelCt`):**
-   - Using the exact Gaussian-period embedding bounds `||Phi||_inf = 42.8155` and `||Phi^{-1}||_inf = 1.04001`, plus the exact canonical norm `||tau(sk.s)||_{slot, inf}` certified at keygen, `CkksEngine` tracks `slot_err_bound` natively in canonical slot space (`tau(a * b) = tau(a) ⊙ tau(b)` with factor `1.0`) and checks `total_coeff_bound < Q_lvl / 2` before every rescale and decryption.
+   - Using the exact Gaussian-period embedding bounds `||Phi||_inf = 42.8155` and `||Phi^{-1}||_inf = 1.04001`, plus a public worst-case bound on the secret norm from the key distribution, `CkksEngine` tracks `slot_err_bound` natively in canonical slot space (`tau(a * b) = tau(a) ⊙ tau(b)` with factor `1.0`) and checks `total_coeff_bound < Q_lvl / 2` before every rescale and decryption.
 
 ---
 
@@ -34,7 +34,7 @@ Raw approximate CKKS decryption `(Delta * m + e_eval) / Delta` is **not** `IND-C
 | --- | --- | --- |
 | **`OneShotEphemeral`** | Only accepted by `EphemeralSessionClient::decrypt_once_indcpad(self, ...)` (moves `self` by value, rejects sessions that encrypted `> 1` input, and immediately volatile-zeroizes `sk.s` & `sk.s_eval` via `Drop`); statically rejected on borrowed `&SecretKey` decryptors | Single-client / single-batch private inference (`Standard128Fast30`, `Delta ~ 2^30`) where the session key is never reused |
 | **`NoiseFlooding { stat_sec_bits }`** | Uses strictly **client-computed** `ClientChannelBudget` (`compute_circuit_budget`, ignoring all server-returned ciphertext metadata), reconstructs exact 512-bit integers `c_int` via Garner CRT (`BigSigned8`), and adds exact integer Karney dyadic discrete-Gaussian noise `D_{Z, 2^m}` (`2^m >= 2^stat_sec_bits * sqrt(channels * ring_degree) * client_err_bound`) **over `Z` before `f64` conversion** (eliminating `>53`-bit IEEE-754 mantissa truncation leaks) | Multi-query / shared-key outputs (`Standard128Flooded60`, double-limb `Delta ~ 2^60` over pure 30-bit primes) |
-| **`QuantizedGrid { step }`** | Validates canonical RNS residues `< p_j` and expected `(channels, level)`, verifies `client_budget.slot_err_bound / expected_scale < 0.25 * step` purely from client circuit bounds, and rounds onto `k * step` | Discrete / quantized logit or classification outputs with certified worst-case rounding margin |
+| **`QuantizedGrid { step }`** | Validates canonical RNS residues `< p_j` and expected `(channels, level)`, verifies `client_budget.slot_err_bound / expected_scale < 0.25 * step` purely from client circuit bounds, and rounds onto `k * step` | Outputs whose ideal values lie on the specified lattice with a certified rounding margin |
 
 ---
 
@@ -47,6 +47,8 @@ Measured via `cargo run --release --example single_server_fhe_bench` on a 32-cor
 | **1. `4`-Layer Gated-FFN / Bilinear-SwiGLU** (`Standard128Fast30`, `OneShotEphemeral`) | `9,216` (`18 x 512`) | `64 / 128` | `11 -> 3` (`-8` of `11+2`) | **`9.59–11.01 s`** (**`1.04–1.19 ms/tok`**) | `47.25` / `9.43` / `27.00 MiB` | `15.61b` / **`60.80b`** (`58.43b` worst-case) | `max_err = 4.18e-4`, `rel_l2 = 3.16e-4`, **`cos = 0.999999969`** |
 | **2. `2`-Layer Causal-Attn (`W=4`) + Gated-FFN** (`Standard128Fast30`, MOAI `0`-rot dots) | `9,162` (`18 x 509`) | `32 / 64` (`d_h = 16`) | `12 -> 2` (`-10` of `12+1`) | **`13.80 s`** (**`1.51 ms/tok`**) | `25.31` / `41.13` / `9.00 MiB` | `13.35b` / **`31.40b`** (`0.25b` worst-case) | `max_err = 3.67e-4`, `rel_l2 = 3.25e-4`, **`cos = 0.999999963`** |
 | **3. Historical two-layer flooding run** (`Standard128Flooded60`, `sigma = 2^16 * B`) | `9,216` (`18 x 512`) | `64 / 128` | `11 -> 3` (`-8` of `11+2`) | **`6.32 s`** (**`0.69 ms/tok`**) | `47.25` / `9.43` / `27.00 MiB` | `13.62b` / **`31.55b`** (`29.70b` worst-case) | `max_err = 1.73e-3`, `rel_l2 = 2.10e-3`, **`cos = 0.999997806`** |
+
+The historical flooding row measures scalar noise. The joint-vector policy above uses a larger width. Precision and decryption timing for that policy require a separate measurement.
 
 Per-layer server latency shrinks monotonically as `ModDown` drops top RNS primes (e.g., Suite 1 on 32 threads: Layer 0 `3.70 s` at `lvl 11->9` -> Layer 1 `2.61 s` at `lvl 9->7` -> Layer 2 `1.88 s` at `lvl 7->5` -> Layer 3 `1.37 s` at `lvl 5->3`). Client encryption takes `74–144 ms` and client decryption takes `22–45 ms`.
 
@@ -66,6 +68,4 @@ Per-layer server latency shrinks monotonically as `ModDown` drops top RNS primes
 ### Explicit Scope & Limitations of `single_server_fhe.rs`
 1. **Leveled depth ceiling (no server-side CKKS `EvalMod` bootstrap yet):** Without server-side `CtS -> EvalMod -> StC` bootstrapping (`ePrint 2026/1870`), depth is bounded by the initial RNS chain (`4` gated FFN layers or `2` full Attention+FFN layers at `n = 1024` `Standard128`, scaling to `8+` gated FFN layers at `n = 2048`, `N = 36,864`).
 2. **Polynomial activations & variance control:** Because exact `RMSNorm` division is not evaluated inside the leveled polynomial circuit, multi-layer blocks require residual-normalized (`1 / sqrt(d)`) weights and polynomial/bilinear gating (`(X W_1 + b_1) ⊙ (X W_2 + b_2)` and quadratic attention) so cleartext activation norms remain bounded across layers.
-3. **Passive server integrity:** Unlike `Dark-PoUW` (`Settled` + `PTJ1`) and `Ext2` 3PC (`MAC2`), leveled CKKS does not by itself authenticate server computation against a malicious server; if a malicious server mauls ciphertexts, `OneShotEphemeral` prevents multi-query adaptive probing and `Standard128Flooded60` smudges noise, so deployments requiring public computational integrity should pair linear projections with `proof_freivalds` commitments.
-
-The historical flooding measurements used the scalar per-coefficient width. Joint-vector flooding uses the larger width specified above and requires a fresh precision measurement.
+3. **Server integrity.** The output policies assume an honestly evaluated circuit. An ephemeral key limits key reuse. Flooding assumes the client-derived error budget applies to the returned ciphertext. Accepting results from an actively malicious server requires independent verification of that circuit before decryption.

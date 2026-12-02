@@ -31,10 +31,3 @@ insecure-ablation = []
 [[test]]
 name = "booleanity"
 required-features = ["insecure-ablation"]
-
-[profile.release]
-codegen-units = 1
-lto = "thin"
-
-[profile.test]
-opt-level = 2

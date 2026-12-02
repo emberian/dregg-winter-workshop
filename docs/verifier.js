@@ -282,7 +282,7 @@
   const enc = (s) => new TextEncoder().encode(s);
 
   // ---------------------------------------------------------------- domain separation (xof::ds)
-  const DS = { LEAF: 0x10, NODE: 0x11, NOISE: 0x12, TICKET: 0x13, FREIVALDS: 0x14 };
+  const DS = { LEAF: 0x10, NODE: 0x11, NOISE: 0x12, TICKET: 0x13, FREIVALDS: 0x14, SEED: 0x17 };
   const SUB_R = 16;
   const KIND = { EL: 0, ER: 1, FL: 2, FR: 3 };
 
@@ -445,7 +445,7 @@
       if (rk < minOff) { minOff = rk; worstPair = [a, b]; }
     }
     if (minOff < offMin) {
-      return { ok: false, reason: `off-diag 32×32 (${worstPair[0]},${worstPair[1]}) rank ${minOff}/${sub} < ${offMin} (full=${full}/${r})`, full, minOff };
+      return { ok: false, code: "off-diagonal", reason: `off-diag 32×32 (${worstPair[0]},${worstPair[1]}) rank ${minOff}/${sub} < ${offMin} (full=${full}/${r})`, full, minOff };
     }
     const rng = new Ts(DS.LEAF).absorb(enc("dark-pouw/kron-projection/v1")).absorbU32(r).absorbU32(p).absorb(block).reader();
     const halves = [new Uint8Array(256), new Uint8Array(256)];
@@ -462,7 +462,7 @@
     const kron = rankModP(kmat, 16, p);
     const supported = sub * sub >= 32 ? Math.min(...halves.map(m => rankModP(m, 16, p))) : kron;
     if (Math.min(kron, supported) < KRON_MIN_RANK) {
-      return { ok: false, reason: `Kronecker 16×16 rank ${kron}/16 (half ${supported}) below ${KRON_MIN_RANK} (full=${full}/${r}, min_off32=${minOff}/${sub})`, full, minOff, kron };
+      return { ok: false, code: "kronecker", reason: `Kronecker 16×16 rank ${kron}/16 (half ${supported}) below ${KRON_MIN_RANK} (full=${full}/${r}, min_off32=${minOff}/${sub})`, full, minOff, kron };
     }
     return { ok: true, full, minOff, kron };
   }
@@ -478,7 +478,7 @@
     const leaf = ptq1BlockLeafHash(pf.l, pf.j, opening.blocks, opening.q);
     const { root: got, idxLeft } = merkleRoot(leaf, leafIdx, opening.path);
     if (idxLeft !== 0 || !bytesEq(got, reg.root)) {
-      return { ok: false, detail: `PTQ1_0 block (${pf.l},${pf.j}) Merkle root 0x${hex(got).slice(0, 16)}… ≠ registered root 0x${hex(reg.root).slice(0, 16)}…` };
+      return { ok: false, reason: "registered-root", detail: `PTQ1_0 block (${pf.l},${pf.j}) Merkle root 0x${hex(got).slice(0, 16)}… ≠ registered root 0x${hex(reg.root).slice(0, 16)}…` };
     }
     const block = decodePtq1BlockModP(opening.blocks, opening.q, p);
     let mismatches = 0;
@@ -489,7 +489,7 @@
       }
     }
     if (mismatches > 0) {
-      return { ok: false, detail: `decoded PTQ1_0 strip sv=${pf.sv} differs from pf.b_strip in ${mismatches}/2048 bytes (stacked-H / unbound weight!)` };
+      return { ok: false, reason: "strip-mismatch", detail: `decoded PTQ1_0 strip sv=${pf.sv} differs from pf.b_strip in ${mismatches}/2048 bytes (stacked-H / unbound weight!)` };
     }
     const bytes = opening.blocks.length + opening.q.length + 32 * opening.path.length;
     return { ok: true, block, detail: `block (${pf.l},${pf.j}) leaf #${leafIdx}, depth ${opening.path.length}, ${bytes} B opening → registered root 0x${hex(reg.root).slice(0, 16)}…; 2048/2048 strip bytes match` };
@@ -966,11 +966,11 @@
     const steps = [];
     const T0 = now();
     const perm0 = permCount;
-    const step = (name, fn) => {
+    const step = (id, name, fn) => {
       const t0 = now();
       let res;
       try { res = fn(); } catch (e) { res = { ok: false, detail: String(e.message || e) }; }
-      steps.push({ name, ok: res.ok, detail: res.detail, ms: now() - t0 });
+      steps.push({ id, reason: res.reason, name, ok: res.ok, detail: res.detail, ms: now() - t0 });
       return res.ok;
     };
     const { header: h, target, dims: d, primes } = pub;
@@ -984,7 +984,7 @@
     });
 
     if (!pf) {
-      if (!step("Decode deterministic CBOR (RFC 8949 §4.2)", () => {
+      if (!step("encoding", "Decode deterministic CBOR (RFC 8949 §4.2)", () => {
         const dec = decodeProof(pub.cbor);
         pf = dec.proof; sizes = dec.sizes;
         return { ok: true, detail: `${pub.cbor.length} B, 7 keys sorted, minimal heads, schema v2` };
@@ -995,7 +995,7 @@
     const rowTiles = Math.ceil(d?.m / r);
     const rowsInTile = (bi) => Math.min(d.m - bi * r, r);
     const stripsInTile = (bi) => rowsInTile(bi) / SUB_R;
-    if (!step("Coordinates, TM=16 short-tile bounds & residue ranges", () => {
+    if (!step("coordinates", "Coordinates, TM=16 short-tile bounds & residue ranges", () => {
       if (![d?.m, d?.k, d?.n, r, pub.t_tok].every(v => Number.isSafeInteger(v) && v > 0) ||
           r !== PTQ1_TILE || d.m % SUB_R || d.k % r || d.n % r || pub.t_tok > d.m)
         return { ok: false, detail: "invalid job dimensions" };
@@ -1011,7 +1011,7 @@
     })) return finish(false, "REJECTED: proof out of range");
     const p = primes[pf.t];
 
-    if (!step("TurboSHAKE256 ticket < difficulty target", () => {
+    if (!step("ticket", "TurboSHAKE256 ticket < difficulty target", () => {
       const ticket = ticketFrom(ticketMidstate(h), pf, pf.m_sub);
       const detail = `ticket 0x${ticket.toString(16).padStart(16, "0")} ${ticket < target ? "<" : "≥"} target 0x${target.toString(16).padStart(16, "0")}`;
       return { ok: ticket < target, detail };
@@ -1024,7 +1024,7 @@
       ["A' (ciphertext)", () => stripLeafHash(0x41, pf.t, pf.i, pf.l, pf.su, pf.a_strip), idxA, pf.a_path],
       ["W (weights)", () => stripLeafHash(0x42, pf.t, pf.l, pf.j, pf.sv, pf.b_strip), idxB, pf.b_path],
     ]) {
-      if (!step(`Merkle path, ${label} strip → header.root`, () => {
+      if (!step(label.startsWith("A") ? "ciphertext-path" : "weight-path", `Merkle path, ${label} strip → header.root`, () => {
         if (path.length !== Math.ceil(Math.log2(primes.length * (spa + spb)))) return { ok: false, detail: "strip path depth differs from job shape" };
         const { root: got, idxLeft } = merkleRoot(leafFn(), idx, path);
         const ok = idxLeft === 0 && bytesEq(got, h.root);
@@ -1034,7 +1034,7 @@
 
     let diff = 0;
     const noiseStats = { attempts: [] };
-    if (!step(`GL_${r}(F_${p}) noise replay & O(r²) 16×16 sub-tile product`, () => {
+    if (!step("noise-replay", `GL_${r}(F_${p}) noise replay & O(r²) 16×16 sub-tile product`, () => {
       const got = noisedSubtile(h, pf, r, p, pf.a_strip, pf.b_strip, noiseStats);
       for (let q = 0; q < 256; q++) if (got[q] !== pf.m_sub[q]) diff++;
       return { ok: diff === 0, detail: diff === 0 ? `256/256 entries exact; E_R, F_L ∈ GL_${r}(F_${p}) after ${noiseStats.attempts.join(" / ")} draw(s)` : `${diff}/256 entries differ from A'_strip · B'_strip mod ${p}` };
@@ -1046,18 +1046,18 @@
       return finish(false, "REJECTED: invalid settlement row count");
     {
       let decodedBlock = null;
-      if (!step("PTQ1_0 weight Merkle opening → registered root & trit decode", () => {
+      if (!step("weight-opening", "PTQ1_0 weight Merkle opening → registered root & trit decode", () => {
         const res = verifyPtq1Opening(pf, d, p, pub.registered_ptq1, pub.ptq1_opening);
         if (res.ok) decodedBlock = res.block;
         return res;
       })) return finish(false, "REJECTED: PTQ1_0 registered weight binding failed");
 
       let admRes = null;
-      if (!step("Block admissibility: full 128×128 (≥127), 12× off-diag 32×32 (≥24), Kronecker 16×16 (≥12)", () => {
+      if (!step("block-rank", "Block admissibility: full 128×128 (≥127), 12× off-diag 32×32 (≥24), Kronecker 16×16 (≥12)", () => {
         admRes = blockAdmissible(decodedBlock, PTQ1_TILE, p);
         return admRes.ok
           ? { ok: true, detail: `full=${admRes.full}/128, min_off32=${admRes.minOff}/32, kron16=${admRes.kron}/16 over GF(${p})` }
-          : { ok: false, detail: admRes.reason };
+          : { ok: false, reason: admRes.code, detail: admRes.reason };
       })) return Object.assign(finish(false, `REJECTED: inadmissible weight block (${admRes.reason})`), { adm: admRes });
     }
     headerMs = now() - T0;
@@ -1066,7 +1066,7 @@
       const colStart = pf.j * r + pf.sv * SUB_R;
       const nSettle = pub.n_settle ?? d.n;
       const wOff = pub.w_col_offset ?? (nSettle === d.n ? 0 : undefined);
-      if (!step("Opened strips match public ciphertext B_c & PTQ1_0 weight slice (mod p)", () => {
+      if (!step("strip-operands", "Opened strips match public ciphertext B_c & PTQ1_0 weight slice (mod p)", () => {
         const t = pub.t_tok, k = d.k;
         for (let u = 0; u < SUB_R; u++) {
           const row = pf.i * r + pf.su * SUB_R + u;
@@ -1092,7 +1092,7 @@
     {
       const nSettle = pub.n_settle ?? d.n;
       let sres;
-      if (!step("Settlement v2 range bounds: |B_c|, |Y5| ≤ (Q5−1)/2, |Z| ≤ z_max, 2·bound < p61·M61", () => {
+      if (!step("settlement-bounds", "Settlement v2 range bounds: |B_c|, |Y5| ≤ (Q5−1)/2, |Z| ≤ z_max, 2·bound < p61·M61", () => {
         sres = settleQ5Lift(pub.bc, pub.w, pub.y5, pub.z, pub.t_tok, d.k, nSettle, h.root);
         if (!sres.ok && sres.reason !== "Freivalds") return { ok: false, detail: sres.reason };
         return { ok: true, detail: `${pub.t_tok}×${nSettle} outputs (full K=${d.k}), max ‖W_col‖₁=${sres.colL1}, z_max=${sres.zMax}` };
@@ -1102,6 +1102,7 @@
       const legMs = tm.probes + tm.w_times_v + tm.rows;
       const both = !sres.badRows.p61.length && !sres.badRows.m61.length;
       steps.push({
+        id: "freivalds", reason: both ? undefined : "product-mismatch",
         name: "Dual-prime Freivalds (p61⁵ × M61³): B_c·(W v) ≡ (Y5 + Q5·Z)·v",
         ok: both,
         ms: legMs,
@@ -1197,48 +1198,63 @@
     };
   }
 
+  function minedHeader(tv) {
+    return { sigma: unhex(tv.header.sigma), eta: BigInt(tv.header.eta), root: unhex(tv.header.root) };
+  }
+
+  // The two structured Rust fixtures are separate one-block jobs. Reconstruct their
+  // centered ciphertexts from the same five committed planes, then settle their actual weights.
+  function structuredTamper(v, tv, seedLabel) {
+    const pub = clonePub(v);
+    const { m, k, n } = tv.dims;
+    const stream = new Ts(DS.SEED).absorb(enc("dark-pouw/web-tamper-a/" + seedLabel)).reader();
+    const bc = new Float64Array(m * k);
+    let modulus = 1;
+    for (const p of v.primes) {
+      const inv = invTable(p)[modulus % p];
+      for (let i = 0; i < bc.length; i++) {
+        const delta = (stream.nextMod(p) + p - bc[i] % p) % p;
+        bc[i] += modulus * ((delta * inv) % p);
+      }
+      modulus *= p;
+    }
+    for (let i = 0; i < bc.length; i++) if (bc[i] > Number(H5)) bc[i] -= modulus;
+    const opening = loadOpening(tv.ptq1_opening);
+    const w = decodePtq1SliceInt8(opening.blocks, opening.q, k, n);
+    const y5 = new Float64Array(m * n), z = new Int32Array(m * n);
+    for (let row = 0; row < m; row++) for (let col = 0; col < n; col++) {
+      let sum = 0;
+      for (let j = 0; j < k; j++) sum += bc[row * k + j] * w[j * n + col];
+      // Both 128-wide fixtures have unit weights, so sums and centered lifts are exact in binary64.
+      const at = row * n + col;
+      z[at] = Math.floor((sum + Number(H5)) / modulus);
+      y5[at] = sum - z[at] * modulus;
+    }
+    return { ...pub, dims: { ...tv.dims }, header: minedHeader(tv), cbor: unhex(tv.proof_cbor_hex),
+      target: BigInt(tv.target), registered_ptq1: { ...tv.registered_ptq1, root: unhex(tv.registered_ptq1.root) },
+      ptq1_opening: opening, t_tok: m, bc, w, y5, z, n_settle: n, w_col_offset: 0 };
+  }
+
   const tampers = {
-    /** Tamper 1: Stacked-H zero-weight shortcut mined on B=0; passes unbound verifier, rejected by PTQ1_0 binding. */
+    /** Tamper 1: the mined zero job has a valid zero product but opens against the Bonsai weight root. */
     stackedH(v) {
       const tv = v.raw.tamper_vectors.stacked_h;
-      const pub = {
-        dims: { ...v.dims },
-        primes: v.primes.slice(),
-        target: v.target,
-        header: { sigma: unhex(tv.header.sigma), eta: BigInt(tv.header.eta), root: unhex(tv.header.root) },
-        cbor: unhex(tv.proof_cbor_hex),
-        registered_ptq1: { ...v.registered_ptq1 },
-        ptq1_opening: loadOpening(tv.ptq1_opening),
-      };
+      const pub = clonePub(v);
+      pub.header = minedHeader(tv);
+      pub.cbor = unhex(tv.proof_cbor_hex);
+      pub.ptq1_opening = loadOpening(tv.ptq1_opening);
+      const pf = decodeProof(pub.cbor).proof;
+      pub.w_col_offset = pf.j * pub.dims.r + pf.sv * SUB_R;
+      for (const key of ["bc", "w", "y5", "z"]) pub[key] = pub[key].slice().fill(0);
       return { pub, info: { eta: tv.header.eta } };
     },
-    /** Tamper 2: Fake registered low-rank shift J_128 - I_128 (full rank 128/128, off-diag 32x32 rank 1 < 24). */
+    /** Tamper 2: the registered shift has off-diagonal rank one. */
     lowRankShift(v) {
-      const tv = v.raw.tamper_vectors.lowrank_shift;
-      const pub = {
-        dims: { ...tv.dims },
-        primes: v.primes.slice(),
-        target: BigInt(tv.target),
-        header: { sigma: unhex(tv.header.sigma), eta: BigInt(tv.header.eta), root: unhex(tv.header.root) },
-        cbor: unhex(tv.proof_cbor_hex),
-        registered_ptq1: { k: tv.registered_ptq1.k, n: tv.registered_ptq1.n, root: unhex(tv.registered_ptq1.root) },
-        ptq1_opening: loadOpening(tv.ptq1_opening),
-      };
-      return { pub, info: v.raw.rust.t2_ranks };
+      return { pub: structuredTamper(v, v.raw.tamper_vectors.lowrank_shift, "lowrank_shift"), info: v.raw.rust.t2_ranks };
     },
-    /** Tamper 3: Fake registered Walsh-Hadamard H_128 (full 128/128, off-diag 32/32, Kronecker 16x16 rank 1 < 12). */
+    /** Tamper 3: the registered Walsh-Hadamard block has unfolding rank one. */
     kroneckerH128(v) {
-      const tv = v.raw.tamper_vectors.kronecker_h128;
-      const pub = {
-        dims: { ...tv.dims },
-        primes: v.primes.slice(),
-        target: BigInt(tv.target),
-        header: { sigma: unhex(tv.header.sigma), eta: BigInt(tv.header.eta), root: unhex(tv.header.root) },
-        cbor: unhex(tv.proof_cbor_hex),
-        registered_ptq1: { k: tv.registered_ptq1.k, n: tv.registered_ptq1.n, root: unhex(tv.registered_ptq1.root) },
-        ptq1_opening: loadOpening(tv.ptq1_opening),
-      };
-      return { pub, info: v.raw.rust.t3_ranks };
+      return { pub: structuredTamper(v, v.raw.tamper_vectors.kronecker_h128, "walsh_hadamard_h128"), info: v.raw.rust.t3_ranks };
     },
     /** Tamper 4: Flip 1 ternary trit inside the opened winning PTQ1_0 block (re-encoding that 28 B block). */
     flipPtq1Trit(v) {

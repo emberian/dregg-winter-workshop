@@ -3,6 +3,16 @@ use dark_pcg_custody::entropy::OsEntropy;
 use dark_pcg_custody::field::{self, Ext5, P61};
 use dark_pcg_custody::ggm::{self, GgmKey};
 use dark_pcg_custody::revocable_custody::{Custodian, CustodianFault, Owner, RevocationProof, REVOCATION_PROOF_BYTES};
+use dark_pcg_custody::verifiable_unlearn::{ErasureReceipt, ERASURE_RECEIPT_BYTES};
+
+#[test]
+fn both_receipt_formats_reject_unreduced_coordinates() {
+    let mut bytes = [0u8; ERASURE_RECEIPT_BYTES];
+    bytes[48..56].copy_from_slice(&17u64.wrapping_neg().to_le_bytes());
+    assert_eq!(RevocationProof::try_from_bytes(&bytes[..REVOCATION_PROOF_BYTES]),
+               Err(field::DecodeError::UnreducedElement));
+    assert_eq!(ErasureReceipt::try_from_bytes(&bytes), Err(field::DecodeError::UnreducedElement));
+}
 use dark_pcg_custody::silent_pcg::*;
 use dark_pcg_custody::turboshake::{turboshake256, TurboShake256};
 

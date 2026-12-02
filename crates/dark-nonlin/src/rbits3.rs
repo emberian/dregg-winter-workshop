@@ -13,7 +13,7 @@
 //! as a correctness error of the conversion). Moduli whose half is not a power of two (`Q5`) need a secret
 //! comparison and are not covered here.
 
-use crate::dpf_dkg3::{derive_key, pack_bits, read_u128, read_u64, unpack_bits, Chan3, DkgAbort, Seeds, Xof, ROLE_A, ROLE_B, ROLE_H};
+use crate::dpf_dkg3::{agree_on_frame, derive_key, pack_bits, read_u128, read_fp, unpack_bits, Chan3, DkgAbort, Seeds, Xof, ROLE_A, ROLE_B, ROLE_H};
 use crate::field61::{fp61_add, fp61_mul, fp61_sub, P61};
 
 /// One evaluator's arithmetic shares of the bits of one value.
@@ -104,15 +104,18 @@ pub fn run_evaluator(chan: &mut impl Chan3, base: u64, n: usize, nbits: usize, s
     // B's completions (z, sz, zf, szf) per bit.
     let mut comp: Vec<[u128; 2]> = Vec::new();
     let mut compf: Vec<[u64; 2]> = Vec::new();
-    if !is_a {
+    let parsed = (|| {
+        if is_a { return Ok(()); }
         let m = chan.recv(ROLE_H);
-        assert_eq!(m.len(), helper_bytes_b(nbits) * n, "helper message length");
+        if m.len() != helper_bytes_b(nbits) * n { return Err(DkgAbort::InvalidFrame); }
         let mut off = 0;
         for _ in 0..n * nbits {
             comp.push([read_u128(&m, &mut off), read_u128(&m, &mut off)]);
-            compf.push([read_u64(&m, &mut off), read_u64(&m, &mut off)]);
+            compf.push([read_fp(&m, &mut off)?, read_fp(&m, &mut off)?]);
         }
-    }
+        Ok(())
+    })();
+    agree_on_frame(chan, peer, parsed)?;
     let mask = |g: usize, i: usize| if is_a { sa[g].u[i] } else { sbv[g][i] };
     // Challenges from the A-B seed: per bit, a challenge t and a weight w in each ring; every bit's whole residual
     // (shadow included) is weighted, so errors in different bits cannot cancel.
@@ -135,7 +138,8 @@ pub fn run_evaluator(chan: &mut impl Chan3, base: u64, n: usize, nbits: usize, s
     }
     let theirs = chan.swap(peer, msg);
     let pb = (n * nbits).div_ceil(8);
-    let other = unpack_bits(&theirs[..pb], n * nbits);
+    if theirs.len() != pb + if check && !is_a { 24 * n * nbits } else { 0 } { return Err(DkgAbort::InvalidFrame); }
+    let other = unpack_bits(&theirs[..pb], n * nbits)?;
     let (mut res_r, mut res_f) = (0u128, 0u64);
     let mut out = Vec::with_capacity(n);
     let mut off = pb;
@@ -151,7 +155,7 @@ pub fn run_evaluator(chan: &mut impl Chan3, base: u64, n: usize, nbits: usize, s
                     res_f = fp61_add(res_f, fp61_mul(wf, fp61_sub(fp61_mul(tf, zf), szf)));
                 } else {
                     let rh = read_u128(&theirs, &mut off);
-                    let rhf = read_u64(&theirs, &mut off);
+                    let rhf = read_fp(&theirs, &mut off)?;
                     let v = sbv[g][i];
                     res_r = res_r.wrapping_add(w.wrapping_mul(t.wrapping_mul(z).wrapping_sub(sz).wrapping_sub(rh.wrapping_mul(v as u128))));
                     res_f = fp61_add(res_f, fp61_mul(wf, fp61_sub(fp61_sub(fp61_mul(tf, zf), szf), fp61_mul(rhf, v as u64))));
@@ -177,10 +181,11 @@ pub fn run_evaluator(chan: &mut impl Chan3, base: u64, n: usize, nbits: usize, s
         let mut r = res_r.to_le_bytes().to_vec();
         r.extend_from_slice(&res_f.to_le_bytes());
         let t = chan.swap(peer, r);
+        if t.len() != 24 { return Err(DkgAbort::InvalidFrame); }
         let mut o = 0;
-        let (tr, tf) = (read_u128(&t, &mut o), read_u64(&t, &mut o));
+        let (tr, tf) = (read_u128(&t, &mut o), read_fp(&t, &mut o)?);
         if res_r.wrapping_add(tr) != 0 || fp61_add(res_f, tf) != 0 {
-            return Err(DkgAbort);
+            return Err(DkgAbort::SacrificeFailed);
         }
     }
     Ok(out)
@@ -275,7 +280,7 @@ mod tests {
         let off = 3 * helper_bytes_b(61) + 7 * 48;
         let mut cheat = move |m: &mut Vec<u8>| m[off] ^= 1;
         let (ra, rb, _) = run(n, 61, true, Some(&mut cheat));
-        assert_eq!((ra.err(), rb.err()), (Some(DkgAbort), Some(DkgAbort)));
+        assert_eq!((ra.err(), rb.err()), (Some(DkgAbort::SacrificeFailed), Some(DkgAbort::SacrificeFailed)));
         let mut cheat = move |m: &mut Vec<u8>| m[off] ^= 1;
         let (ra, rb, truth) = run(n, 61, false, Some(&mut cheat));
         let (ra, rb) = (ra.unwrap(), rb.unwrap());
@@ -307,7 +312,7 @@ mod tests {
                 }
             };
             let (ra, rb, _) = run(2, 61, true, Some(&mut cheat));
-            assert_eq!((ra.err(), rb.err()), (Some(DkgAbort), Some(DkgAbort)), "ring = {ring}");
+            assert_eq!((ra.err(), rb.err()), (Some(DkgAbort::SacrificeFailed), Some(DkgAbort::SacrificeFailed)), "ring = {ring}");
         }
     }
 

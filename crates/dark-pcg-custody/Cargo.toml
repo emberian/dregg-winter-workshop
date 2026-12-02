@@ -25,12 +25,3 @@ required-features = ["unsigned-diagnostics"]
 name = "sovereign_plastic_agent_demo"
 path = "src/bin/sovereign_plastic_agent_demo.rs"
 required-features = ["bonsai"]
-
-[profile.release]
-opt-level = 3
-codegen-units = 1
-
-[profile.test]
-opt-level = 3
-
-[workspace]

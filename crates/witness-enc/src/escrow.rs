@@ -131,6 +131,7 @@ pub fn levels(kind: NodeHash, leaves: &[[u8; 32]]) -> Vec<Vec<[u8; 32]>> {
 /// violates under the root at index `i` exactly when it violates under node `i >> cut` at
 /// index `i mod 2^cut` (given the nodes hash to the root and SHA-256 resists collisions).
 pub fn split(st: &Statement, cut: usize, nodes: &[[u8; 32]]) -> Result<Vec<Statement>> {
+    ensure!(st.depth < u64::BITS as usize && st.depth < usize::BITS as usize, "unsupported tree depth");
     ensure!(cut >= 1 && cut < st.depth, "cut must be strictly between the leaves and the root");
     ensure!(nodes.len() == 1 << (st.depth - cut), "need 2^(depth - cut) nodes");
     let lv = levels(st.node, nodes);
@@ -158,7 +159,7 @@ pub fn within(env: &Envelope, batch: &[Sample]) -> bool {
 
 /// Whether `ev` is a witness of `st`, natively.
 pub fn holds(st: &Statement, ev: &Evidence) -> bool {
-    if ev.batch.len() != st.samples || ev.path.len() != st.depth || ev.index >> st.depth != 0 {
+    if st.depth >= u64::BITS as usize || ev.batch.len() != st.samples || ev.path.len() != st.depth || ev.index >> st.depth != 0 {
         return false;
     }
     let mut cur = leaf_hash(&batch_bytes(st.meter_id, st.epoch, &ev.batch));
@@ -271,6 +272,17 @@ pub fn build(st: &Statement, ev: Option<&Evidence>) -> Result<(Bqs, Option<Vec<u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_paths_too_deep_for_index() {
+        for depth in [64, 65] {
+            let st = Statement { root: [0; 32], depth, node: NodeHash::Rfc6962, meter_id: 0,
+                epoch: 0, samples: 0, envelope: DEMO_ENVELOPE };
+            let ev = Evidence { index: 0, batch: vec![], path: vec![[0; 32]; depth] };
+            assert!(!holds(&st, &ev));
+            assert!(split(&st, 1, &[]).is_err());
+        }
+    }
 
     /// Every 8-bit `x` against every threshold `c`: the honest assignment satisfies the
     /// comparator and gives `[x > c]`, and no other value of the flag bit with any of the 256

@@ -466,7 +466,7 @@ fn par_chunks<T: Send>(lo: usize, hi: usize, f: impl Fn(usize, usize) -> Result<
 /// Returns the `Fp61` output shares at `Q_out` (dealer share `0`) like [`crate::spline3pc`].
 pub fn eval_vec_spline_layer_3pc(
     table: &VecSplineTable,
-    x_shares: &[[u32; 3]],
+    x_shares: &[impl crate::convert::SplineInput],
     ctx: &mut SpdzLayerContext,
     faults: &FaultInjection,
 ) -> Result<(VecLayerOutput, VecSplineStats), SplineError> {
@@ -511,9 +511,9 @@ pub fn eval_vec_spline_layer_3pc(
                 let (c, a, b) = (gate % 3, (gate + 1) % 3, (gate + 2) % 3);
                 let dm = rng.words::<2>(b"dark-nonlin/vspline/dealer-mask", g64);
                 let (r_a, r_b, r_c) = (dm[0] as u32 & mask, (dm[0] >> 32) as u32 & mask, dm[1] as u32 & mask);
-                let mut xs = *xs;
+                let (input_tags, xs) = (xs.tags(), xs.words());
                 let (x_c, r_c) = faults.own_share(gate, xs[c], r_c, table.frac_bits, table.ring_bits());
-                xs[c] = x_c;
+
                 let r_full = r_a.wrapping_add(r_b).wrapping_add(r_c) & mask;
                 let seeds = rng.bytes::<32>(b"dark-nonlin/vspline/vdpf-seeds", g64);
                 let r_top = (r_full >> table.frac_bits) as usize;
@@ -536,7 +536,7 @@ pub fn eval_vec_spline_layer_3pc(
                         k_b.leaf_cw = k_a.leaf_cw.clone();
                     }
                 }
-                let u_c = (xs[c].wrapping_add(r_c)) & mask;
+                let u_c = (x_c.wrapping_add(r_c)) & mask;
                 let u_a_honest = (xs[a].wrapping_add(r_a)) & mask;
                 let u_b = (xs[b].wrapping_add(r_b)) & mask;
                 let u_a_wire = match faults.corrupt_eval_a_u_delta {
@@ -551,7 +551,7 @@ pub fn eval_vec_spline_layer_3pc(
                     Wire { party: a, x_p: xs[a], r_p: r_a, u_w: u_a_wire, s_bl: blinds[0] },
                     Wire { party: b, x_p: xs[b], r_p: r_b, u_w: u_b, s_bl: blinds[1] },
                 ];
-                let wa = gate_wires(ctx_ro, &auth, g64, &wires, ring_bits, a, u_a_honest, faults);
+                let wa = gate_wires(ctx_ro, &auth, g64, input_tags, &wires, ring_bits, a, u_a_honest, faults);
                 let r_auth = [wa[0].r, wa[1].r, wa[2].r];
                 let carries = [wa[0].carry, wa[1].carry, wa[2].carry];
                 let bind = bind_prepare(ctx_ro, &auth, g64, &spec, gate, faults, r_auth, carries, r_sum, r_low, alpha, payload_r_low);

@@ -200,7 +200,7 @@ fn custodian_run<R: MoeRing>(args: &[String], id: usize, dir: &Path, threads: us
             _ => return Err(format!("unknown --weaken {wk}")),
         }
     }
-    let inp = R::dec(&p.net.client.recv().map_err(|e| e.to_string())?);
+    let inp = R::dec(&p.net.client.recv().map_err(|e| e.to_string())?)?;
     if inp.len() != t * w.sh.d {
         return Err(format!("input share has {} elements, expected {}", inp.len(), t * w.sh.d));
     }
@@ -281,7 +281,7 @@ fn pir_custodian(_args: &[String], id: usize, dir: &Path, threads: usize, spec: 
     }
     let mut p = Party::new(net, pair, urandom32());
     let mut own = Stream::new(&urandom32(), "pir/own", 0);
-    let inp = dec_u64(&p.net.client.recv().map_err(|e| e.to_string())?);
+    let inp = dec_u64(&p.net.client.recv().map_err(|e| e.to_string())?)?;
     if inp.len() != l {
         return Err(format!("pir bench: {} indices, expected {l}", inp.len()));
     }
@@ -455,7 +455,7 @@ fn run_procs<R: MoeRing>(cargs: &[String], x: &[i64], out_len: usize, threads: u
     let mut y = vec![R::zero(); out_len];
     for m in &outs {
         let tl = u32::from_le_bytes(m[..4].try_into().unwrap()) as usize;
-        let sv = R::dec(&m[8 + tl..]);
+        let sv = wire_value(R::dec(&m[8 + tl..]));
         if sv.len() != out_len {
             return Err(abort(&mut children, format!("output share has {} elements, expected {out_len}", sv.len())));
         }

@@ -77,7 +77,7 @@ pub fn replicate_r<R: Ring>(p: &mut Party, seeds: &mut RepSeeds, x: &Aw<R>, clas
     if p.fire(class) {
         send[0] = R::add(send[0], R::from_i128(delta as i128));
     }
-    let next = R::dec(&p.net.exchange(vec![(pv, R::enc(&send))], &[nx], Traffic::Online).pop().unwrap());
+    let next = wire_value(R::dec(&p.net.exchange(vec![(pv, R::enc(&send))], &[nx], Traffic::Online).pop().unwrap()));
     assert_eq!(next.len(), x.len(), "replicate: forwarded share has the wrong length");
     let sum = R::vadd(&own, &next);
     RepR { own, next, sum }

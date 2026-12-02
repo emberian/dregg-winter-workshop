@@ -1040,7 +1040,7 @@ pub fn run_attn_mixer_traced(p: &mut Party, w: &AttnLayer, x0: &W, cache: &mut K
             at += n;
         }
     }
-    let ou = site_tamper(p, "attn_av_triple", "mm_triple", |p| p.matmul_pair_r(DA, &es, &cache.v, GQA * t, tc, AHD, false)); // 2^36
+    let ou = site_tamper(p, "attn_av_triple", "pcg_handoff", |p| p.matmul_pair_r(DA, &es, &cache.v, GQA * t, tc, AHD, false)); // 2^36
     let mut o_idx = vec![0usize; t * OD];
     let mut oflat = W::default();
     for x in &ou {
@@ -1572,14 +1572,15 @@ mod tests {
     }
 
     /// The attention-specific sites: a wrong share in the `QK^T` opening (`matmul_open` there, by the lead evaluator), a
-    /// bad matrix triple of `E V` (`mm_triple` there, by the dealer), a wrong KV-cache share carried to the next token
+    /// bad matrix product share in the checked PCG handoff of `E V`, a wrong KV-cache share carried to the next token
     /// (an evaluator's stored key share). The real checker aborts; with the targeted check off the run completes and an
     /// opened value differs from the honest run with the same seeds.
     #[test]
     fn attn_rns_rejects_deviations_that_the_weakened_checker_accepts() {
         let honest = deviate("dev", "none", 9, "").expect("the honest run aborted");
         let split = honest.iter().position(|e| e.0 == "decode").unwrap();
-        for (class, who, weaken) in [("attn_qk_open", (DA + 1) % 3, "mac"), ("attn_av_triple", DA, "sacrifice"), ("attn_kv_cache", (DA + 1) % 3, "mac")] {
+        assert!(deviate("dev", "attn_av_triple", DA, "").is_none(), "invalid PCG product handoff accepted");
+        for (class, who, weaken) in [("attn_qk_open", (DA + 1) % 3, "mac"), ("attn_kv_cache", (DA + 1) % 3, "mac")] {
             assert!(deviate("dev", class, who, "").is_none(), "{class} by {who}: the real checker did not abort");
             let weak = deviate("dev", class, who, weaken).unwrap_or_else(|| panic!("{class}: the weakened checker ({weaken} off) aborted"));
             let moved: Vec<(usize, &str)> = honest.iter().zip(&weak).enumerate().filter(|(_, (h, w))| h.1 != w.1).map(|(i, (h, _))| (i, h.0.as_str())).collect();
@@ -1592,9 +1593,6 @@ mod tests {
             }
             if class == "attn_qk_open" {
                 assert_eq!(moved[0].1, "s");
-            }
-            if class == "attn_av_triple" {
-                assert_eq!(moved[0].1, "o_raw");
             }
         }
     }

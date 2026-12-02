@@ -36,19 +36,12 @@
 //! (`bits_tie_top_eq` and `mask_bound_key` in `lean/Hfhss/MaskBinding.lean`).
 //!
 //! ## Assumptions and what is left
-//! - `P` is honest. The evaluators run the check as written; one corruption means that when an evaluator is
-//!   corrupt the dealer is honest, and a corrupt evaluator's inputs `A_p` can only make a zero check non-zero
-//!   (abort) unless it adds exactly `0`. Its step-6 inputs, the coefficient shares `c_{j,p}` of a scalar gate, are
-//!   not checked against its `DPF` output: a corrupt evaluator can shift a scalar gate's output by misreporting
-//!   them, as it could misreport its local share in the 2PC output before. Binding those inputs is not done here.
-//! - `[r_a], [r_b]` are bound by the honest owners' wire zero-checks to the `r_a, r_b` they used. `[r_c]` is
-//!   bound by `c`'s own wire check to `u_c - x_c + 2^R carry_c` with `carry_c` bit-checked; `x_c` is a fresh
-//!   owner input here, not tied to an earlier layer, and no input is range-checked. So `c` can still move the
-//!   effective mask by changing its own input share `x_c` along with `r_c`: the gate then evaluates `f` at
-//!   `x_a + x_b + x_c'`, an input substitution of its own share
-//!   (`own_share_substitution_passes_and_equals_substituted_input` in `tests/mask_binding.rs`, one instance, not a
-//!   proof that nothing else remains). Binding `x_c` to the previous
-//!   layer's authenticated output is outside this module.
+//! - The simulation trusts the MAC preprocessor. For each scalar gate the key dealer shares two independent
+//!   secret multiples of its DPF evaluation vector between the evaluators. Each evaluator applies the same
+//!   table rotation to its tag shares as to its coefficient shares. The MAC computation verifies both products
+//!   before using the authenticated coefficients in Horner evaluation. The key dealer never needs the rotation.
+//! - Each wire check takes its input share from the caller's immutable layer input. Mask generation and the
+//!   masked broadcast cannot replace that share. Converted ring inputs carry the preceding conversion's per-owner MAC into this check.
 //! - `P` also deals the one-hot check tuples (`(x, x^2)`, vector gates `(x, x^2, y, x y)`), so the one-hot
 //!   residual is the exact one `scalar_one_hot_sound` and `one_hot_sketch_soundness` count.
 //! - Scalar gates: step 6 replaced the earlier output, where `c` dealt the `r_low` shares and the 2PC Beaver triples
@@ -313,16 +306,40 @@ fn bind_inputs(m: &mut GateMpc, prep: &BindPrep, a_shares: &[(u64, u64)], faults
 /// the key dealer).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn bind_finish_scalar_output(
-    ctx: &SpdzLayerContext, auth: &DrawRange, prep: &BindPrep, a_shares: &[(u64, u64)], coeffs: &[(u64, u64)], hat_low: u64, gate: usize,
+    ctx: &SpdzLayerContext, auth: &DrawRange, prep: &BindPrep, a_shares: &[(u64, u64)], coeffs: &[(u64, u64)], key_evaluations: (&[u64], &[u64]), columns: &[&[u64]], hat_top: usize, hat_low: u64, gate: usize,
     faults: &FaultInjection,
 ) -> (Vec<AuthShare3>, BindFlags, [u64; 3]) {
     let mut m = GateMpc { ctx, auth, k: prep.k, j: prep.j, zs: prep.zs.clone(), lie: None };
-    let flags = bind_inputs(&mut m, prep, a_shares, faults);
-    let c: Vec<AuthShare3> = coeffs.iter().map(|&(ca, cb)| {
-        let ia = m.input(ca);
-        let ib = m.input(cb);
-        ia.add(ib)
+    let mut flags = bind_inputs(&mut m, prep, a_shares, faults);
+    assert_eq!(coeffs.len(), columns.len());
+    let c: Vec<_> = coeffs.iter().enumerate().map(|(j, &(mut ca, cb))| {
+        if let Some((g, column, delta)) = faults.coefficient_delta {
+            if (g, column) == (gate, j) { ca = fp61_add(ca, crate::field61::fp61_reduce_u64(delta)); }
+        }
+        m.input(ca).add(m.input(cb))
     }).collect();
+    // The issuer can evaluate both keys at deal time. Only the two arrays of private tag shares
+    // cross to the evaluators, who separately compute their rotated dot products online.
+    let (va, vb) = key_evaluations;
+    let seed = auth.bytes::<32>(b"dark-nonlin/coefficient-tag-pads/v1", prep.k);
+    let mut pads = vec![0u8; 2 * 16 * va.len()];
+    crate::turboshake::turboshake256(&seed, 0x1f, &mut pads);
+    let horner_draw = m.j;
+    // Reserve the upper half of the subdraw space for coefficient verification.
+    assert!(m.j < (1 << 15) - 16);
+    m.j = 1 << 15;
+    for (trial, randomness) in pads.chunks_exact(16 * va.len()).enumerate() {
+        let (key_wire, key) = ctx.dealer_auth_random_at(auth, b"dark-nonlin/coefficient-tag-key/v1", prep.k, trial as u32);
+        let ta: Vec<_> = randomness.chunks_exact(16).map(|b| crate::field61::fp61_reduce128(u128::from_le_bytes(b.try_into().unwrap()))).collect();
+        let tb: Vec<_> = va.iter().zip(vb).zip(&ta).map(|((&a, &b), &pad)| fp61_sub(fp61_mul(key, fp61_add(a, b)), pad)).collect();
+        for (&coefficient, &column) in c.iter().zip(columns) {
+            let tag_a = m.input(crate::field61::fp61_dot_rot(&ta, column, hat_top));
+            let tag_b = m.input(crate::field61::fp61_dot_rot(&tb, column, hat_top));
+            let product = m.mul(key_wire, coefficient);
+            flags.binding_failed |= !m.zero_check(tag_a.add(tag_b).sub(product));
+        }
+    }
+    m.j = horner_draw;
     let dx = prep.r_low.scale(crate::field61::P61 - 1).add_public(hat_low, ctx.alpha_shares());
     let mut acc = *c.last().unwrap();
     for (t, &cj) in c.iter().rev().skip(1).enumerate() {
