@@ -42,7 +42,6 @@ extern crate self as dsig_piop;
 #[path = "../tests/common/mod.rs"]
 mod test_common;
 
-pub mod dcbor;
 pub mod ir;
 mod logup;
 mod oracle;

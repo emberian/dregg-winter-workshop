@@ -1,6 +1,6 @@
 //! Byte-level and schema checks for the Lean-emitted WOTS+C/Merkle boundary wiring.
 
-use dsig_piop::dcbor;
+use dsig_field::dcbor;
 use dsig_piop::ir::KeccakVariant;
 use dsig_piop::{DescriptorError, PiopDescriptor};
 

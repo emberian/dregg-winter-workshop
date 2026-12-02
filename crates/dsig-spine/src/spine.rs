@@ -67,8 +67,27 @@ pub struct SpineOpening {
 }
 
 impl SpineOpening {
+    const WIRE_TAG: &'static [u8; 4] = b"SPO1";
+
     pub fn byte_len(&self) -> usize {
-        50 + self.pcs.to_bytes().len()
+        Self::WIRE_TAG.len() + dsig_field::keccak::DIGEST_BYTES + self.pcs.to_bytes().len()
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let pcs = self.pcs.to_bytes();
+        let mut out = Vec::with_capacity(Self::WIRE_TAG.len() + dsig_field::keccak::DIGEST_BYTES + pcs.len());
+        out.extend_from_slice(Self::WIRE_TAG);
+        out.extend_from_slice(&self.commitment.root);
+        out.extend_from_slice(&pcs);
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let rest = bytes.strip_prefix(Self::WIRE_TAG.as_slice())?;
+        let (root_bytes, pcs_bytes) = rest.split_at_checked(dsig_field::keccak::DIGEST_BYTES)?;
+        let commitment = BinCommitment { root: root_bytes.try_into().ok()? };
+        let pcs = BinPcsProof::from_bytes(pcs_bytes)?;
+        Some(Self { commitment, pcs })
     }
 }
 

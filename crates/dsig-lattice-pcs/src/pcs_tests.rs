@@ -16,7 +16,7 @@ use crate::outer_lab::{TCommitMsg, pack_l2_witness, unpack_l2_witness};
 use crate::params::{AkitaParams, BRIDGE_MASK_MAX, ColumnKind};
 use crate::prover::{prove_open, prove_open_linear, prove_open_linear_with_mask};
 use crate::ring71::{DEG71, Ring71Coeff, fp_from_signed};
-use crate::tail::{TailError, ceil_sqrt};
+use crate::jl::{TailError, ceil_sqrt};
 use crate::verifier::{
     AkitaVerifyError, verify_open, verify_open_linear, verify_open_linear_with_mask,
 };

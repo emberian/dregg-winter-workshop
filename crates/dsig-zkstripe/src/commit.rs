@@ -9,8 +9,8 @@
 //! `zkSegmentBinding_sound`.
 
 
-use dsig_dark_coord::{POSEIDON2_SBOXES, poseidon2_permute, poseidon2_permute_traced};
 use dsig_field::Fp;
+use dsig_field::poseidon2::{compress as poseidon2_compress_ref, trace_sbox_columns};
 use dsig_piop::{PublicInputs, Witness, WitnessError};
 
 /// Bytes packed per `Fp` limb (`zkSegChunkWidth`).
@@ -62,10 +62,7 @@ pub fn pack_segment_limbs(bytes: &[u8]) -> Vec<Fp> {
 
 /// Width-16 `Poseidon2` 12-to-4 compression with 4 capacity zeros (`zkPoseidon2Compress`).
 pub fn poseidon2_compress(input: [Fp; 12]) -> WordCommitment {
-    let mut s = [Fp::ZERO; 16];
-    s[..12].copy_from_slice(&input);
-    poseidon2_permute(&mut s);
-    [s[0], s[1], s[2], s[3]]
+    poseidon2_compress_ref(&input)
 }
 
 /// Hiding + binding width-16 `Poseidon2` commitment to `bytes` blinded by `salt` (`zkSegmentCommit`).
@@ -291,18 +288,7 @@ impl CommitWitnessCols {
             w.set("perm", &indexed("in", i), self.perm_in.iter().map(|r| r[i]).collect())?;
         }
         let names = sbox_columns();
-        let mut sboxes: Vec<Vec<Fp>> = (0..POSEIDON2_SBOXES).map(|_| Vec::with_capacity(PERM_ROWS)).collect();
-        let mut trace = Vec::with_capacity(POSEIDON2_SBOXES);
-        for input in &self.perm_in {
-            let mut s = [Fp::ZERO; 16];
-            s[..12].copy_from_slice(input);
-            trace.clear();
-            poseidon2_permute_traced(&mut s, &mut trace);
-            for (col, &v) in sboxes.iter_mut().zip(&trace) {
-                col.push(v);
-            }
-        }
-        for (name, col) in names.iter().zip(sboxes) {
+        for (name, col) in names.iter().zip(trace_sbox_columns(&self.perm_in)) {
             w.set("perm", name, col)?;
         }
         Ok(())

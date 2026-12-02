@@ -5,8 +5,13 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+vulkan = ["dep:dsig-vulkan"]
+
 [dependencies]
 dsig-field = { path = "../dsig-field" }
+dsig-vulkan = { path = "../dsig-vulkan", optional = true }
 
 [lints]
 workspace = true

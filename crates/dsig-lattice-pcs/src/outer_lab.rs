@@ -33,7 +33,7 @@ use crate::ring71::{
     fp_from_signed, mul_deg2_71, sample_chal71_28_9, sample_deg2_71, sample_uniform71,
     sis_rank_ring71,
 };
-use crate::tail::{
+use crate::jl::{
     JL_COPIES, JL_ROWS, JlMatrix, ProveError, TailError, ceil_sqrt, jl_proven_sq, norm_sq_i128,
     pack_wide, unpack_wide,
 };
@@ -723,7 +723,7 @@ impl OuterLabProof {
                 TCommitMsg::Direct(cs)
             };
             let width = *bytes.first()? as usize;
-            if !(2..=crate::tail::WIDE_MAX_BITS as usize).contains(&width) {
+            if !(2..=crate::jl::WIDE_MAX_BITS as usize).contains(&width) {
                 return None;
             }
             let proj_len = 1 + (JL_ROWS * width).div_ceil(8);

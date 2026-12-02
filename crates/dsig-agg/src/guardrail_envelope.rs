@@ -39,8 +39,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
-use dsig_dark_coord::{POSEIDON2_SBOXES, poseidon2_permute, poseidon2_permute_traced};
 use dsig_field::keccak::keccak256;
+use dsig_field::poseidon2::{compress as poseidon2_compress, permute_fp as poseidon2_permute, trace_sbox_columns};
 use dsig_field::rng::XofRng;
 use dsig_field::{Ext5, Fp, Transcript};
 use dsig_piop::{PiopDescriptor, PublicInputs, Witness, WitnessError, ZkPiopProof, ZkVerifyError, prove_zk, verify_zk_closed};
@@ -102,10 +102,7 @@ pub fn genesis_descriptor() -> &'static PiopDescriptor {
 
 /// `Poseidon2` of twelve rate elements over a zero capacity, truncated to four limbs.
 pub fn hash12(input: [Fp; 12]) -> Digest4 {
-    let mut s = [Fp::ZERO; 16];
-    s[..12].copy_from_slice(&input);
-    poseidon2_permute(&mut s);
-    [s[0], s[1], s[2], s[3]]
+    poseidon2_compress(&input)
 }
 
 fn node_input(left: &Digest4, right: &Digest4) -> [Fp; 12] {
@@ -588,18 +585,8 @@ struct PermRow {
 /// Assign the permutation table: rate inputs, S-box outputs, and (with `merkle`) the path columns.
 fn set_perm_table(w: &mut Witness, rows: &[PermRow], merkle: bool) -> Result<(), WitnessError> {
     let names = sbox_columns();
-    let mut sboxes: Vec<Vec<Fp>> = (0..POSEIDON2_SBOXES).map(|_| Vec::with_capacity(rows.len())).collect();
-    let mut trace = Vec::with_capacity(POSEIDON2_SBOXES);
-    for row in rows {
-        let mut s = [Fp::ZERO; 16];
-        s[..12].copy_from_slice(&row.input);
-        trace.clear();
-        poseidon2_permute_traced(&mut s, &mut trace);
-        for (col, &v) in sboxes.iter_mut().zip(&trace) {
-            col.push(v);
-        }
-    }
-    for (name, col) in names.iter().zip(sboxes) {
+    let inputs: Vec<[Fp; 12]> = rows.iter().map(|r| r.input).collect();
+    for (name, col) in names.iter().zip(trace_sbox_columns(&inputs)) {
         w.set("perm", name, col)?;
     }
     for i in 0..12 {

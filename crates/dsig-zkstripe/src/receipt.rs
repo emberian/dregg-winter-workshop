@@ -21,7 +21,7 @@ use dsig_field::Fp;
 use dsig_field::fp::P as FP_MODULUS;
 use dsig_field::keccak::{Digest, turboshake256};
 use dsig_field::merkle::MerkleTree;
-use dsig_piop::dcbor::{self, Cbor};
+use dsig_field::dcbor::{self, Cbor};
 
 use crate::ZKSTRIPE_DOMAIN;
 use crate::commit::WordCommitment;

@@ -10,7 +10,7 @@
 use crate::Digest;
 use dsig_field::Fp;
 use dsig_field::keccak::{DOMAIN_LEAF, Sponge};
-pub(crate) use dsig_field::poseidon2::{consts, permute_fp, permute_fp_traced, RATE, RF_HALF, RP, WIDTH};
+use dsig_field::poseidon2::{consts, permute_fp, RATE, RF_HALF, RP, WIDTH};
 
 fn tail_tag(prefix48: &[u8]) -> [u8; 2] {
     let mut h = Sponge::new(12);
@@ -269,6 +269,7 @@ pub(crate) fn check_seals_mpc(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dsig_field::poseidon2::permute_fp_traced;
 
     #[test]
     fn poseidon2_digest_roundtrip_and_byte49_sensitivity() {

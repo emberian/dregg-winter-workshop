@@ -4,7 +4,7 @@ use super::{
     Bus, BusKind, BusTerm, BeforeBound, Column, ColumnKind, EvalCheck, EvalPoly, EvalTerm, Expr, Fill,
     KECCAK_BITS_PER_INSTANCE, KeccakGkrCall, KeccakVariant, Node, PiopDescriptor, PolyGate, SecondPhase, Table,
 };
-use crate::dcbor::{self, Cbor};
+use dsig_field::dcbor::{self, Cbor};
 use dsig_field::Fp;
 use dsig_field::keccak::turboshake256;
 

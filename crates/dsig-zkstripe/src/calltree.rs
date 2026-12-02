@@ -19,7 +19,7 @@ use dsig_agg::xmss::{self, XMSS_LEAVES, XmssKey, XmssPublicKey, XmssSignature};
 use dsig_field::Transcript;
 use dsig_field::keccak::{Digest, turboshake256};
 use dsig_field::rng::XofRng;
-use dsig_piop::dcbor::Cbor;
+use dsig_field::dcbor::Cbor;
 use dsig_piop::{PiopDescriptor, PublicInputs, Witness, ZkPiopProof, ZkVerifyError, prove_zk, verify_zk_closed};
 
 use crate::ZKSTRIPE_DOMAIN;

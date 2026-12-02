@@ -370,7 +370,7 @@ impl TiledBonsaiMatrix {
         Self { rows, cols, tile_vars, roots, states, total_pos_adds, total_neg_subs }
     }
 
-    pub fn prove_open_tiled(&self, params: &AkitaParams, full_point: &[Ext5], tr: &mut Transcript) -> Result<(Ext5, TiledBonsaiOpening), crate::tail::ProveError> {
+    pub fn prove_open_tiled(&self, params: &AkitaParams, full_point: &[Ext5], tr: &mut Transcript) -> Result<(Ext5, TiledBonsaiOpening), crate::jl::ProveError> {
         let top_vars = self.states.len().next_power_of_two().trailing_zeros() as usize;
         assert_eq!(full_point.len(), self.tile_vars + top_vars);
         let lo_pt = &full_point[..self.tile_vars];

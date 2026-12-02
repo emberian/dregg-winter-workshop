@@ -33,7 +33,7 @@ use dsig_field::par;
 use crate::ext::{BIN_EXT_BYTES, BIN_FIELD_BITS, BinExt};
 use crate::gf64::GF2_64;
 use crate::merkle::{MerkleTree, hash_leaf_ext, hash_leaf_gf64, hash_leaves, root_from_opening};
-use crate::poly::{eq_table, fold, fold_gf64, mobius_gf64};
+use crate::poly::{StreamingEq, eq_table, fold, fold_gf64, mobius_gf64};
 use crate::transcript::BinTranscript;
 
 pub const FINAL_VARS: usize = 6;
@@ -654,11 +654,16 @@ pub fn open(
     bind_pcs_statement(params, &state.commitment, claims, t)?;
     let n_words = 1usize << params.word_vars;
 
-    // 1. Compute `s^(i)_u = m~(u, z^(i)_hi)` for each claim `i`.
+    // 1. Compute `s^(i)_u = m~(u, z^(i)_hi)` for each claim `i` using streaming factored `eq`
+    //    (at most 80 KiB auxiliary RAM per claim instead of a full `2^(n - 6)` `eq_table`).
     let mut lane_evals = Vec::with_capacity(claims.len());
     for (z, _) in claims {
-        let eq_hi = eq_table(&z[6..]);
-        // Group 8 words at a time with a 256-entry XOR subset table of `eq_hi`.
+        let eq_hi = StreamingEq::new(&z[6..]);
+        let lo_tab = eq_hi.lo_table();
+        let lo_vars = eq_hi.lo_vars();
+        let lo_mask = eq_hi.lo_len() - 1;
+        // Group 8 words at a time with a 256-entry XOR subset table of `eq_hi` (scaled once per
+        // 8-word group when aligned within a single `lo_len` block).
         let s_vec = par::fold_range(
             n_words.div_ceil(8),
             64,
@@ -667,21 +672,46 @@ pub fn open(
                 let lo = 8 * g;
                 let hi = (lo + 8).min(n_words);
                 let mut sums = [BinExt::ZERO; 256];
-                for m in 1usize..1 << (hi - lo) {
-                    let b = m.trailing_zeros() as usize;
-                    sums[m] = sums[m & (m - 1)] ^ eq_hi[lo + b];
-                }
-                let mut words = [0u64; 8];
-                for (k, o) in words.iter_mut().take(hi - lo).enumerate() {
-                    *o = state.words[lo + k].0;
-                }
-                for u in 0..64 {
-                    let mut mask = 0usize;
-                    for k in 0..(hi - lo) {
-                        mask |= (((words[k] >> u) & 1) as usize) << k;
+                if hi - lo == 8 && lo_vars >= 3 {
+                    let blk_scale = eq_hi.block_scale(lo >> lo_vars);
+                    if blk_scale == BinExt::ZERO {
+                        return acc;
                     }
-                    if mask != 0 {
-                        acc[u] ^= sums[mask];
+                    let sub_lo = lo & lo_mask;
+                    for m in 1usize..256 {
+                        let b = m.trailing_zeros() as usize;
+                        sums[m] = sums[m & (m - 1)] ^ lo_tab[sub_lo + b];
+                    }
+                    let mut words = [0u64; 8];
+                    for (k, o) in words.iter_mut().enumerate() {
+                        *o = state.words[lo + k].0;
+                    }
+                    for u in 0..64 {
+                        let mut mask = 0usize;
+                        for k in 0..8 {
+                            mask |= (((words[k] >> u) & 1) as usize) << k;
+                        }
+                        if mask != 0 {
+                            acc[u] ^= blk_scale * sums[mask];
+                        }
+                    }
+                } else {
+                    for m in 1usize..1 << (hi - lo) {
+                        let b = m.trailing_zeros() as usize;
+                        sums[m] = sums[m & (m - 1)] ^ eq_hi.eval_at(lo + b);
+                    }
+                    let mut words = [0u64; 8];
+                    for (k, o) in words.iter_mut().take(hi - lo).enumerate() {
+                        *o = state.words[lo + k].0;
+                    }
+                    for u in 0..64 {
+                        let mut mask = 0usize;
+                        for k in 0..(hi - lo) {
+                            mask |= (((words[k] >> u) & 1) as usize) << k;
+                        }
+                        if mask != 0 {
+                            acc[u] ^= sums[mask];
+                        }
                     }
                 }
                 acc
@@ -726,16 +756,11 @@ pub fn open(
     }
 
     // `W(y) = phi_alpha(sum_i eta^i eq(z^(i)_hi, y))` for `y in 0..n_words`.
-    // The mixing challenge follows every lane opening. Regenerate one table at a
-    // time, so peak storage is independent of the number of claims.
-    let mut w_table = eq_table(&claims[0].0[6..]);
-    for ((z, _), &power) in claims[1..].iter().zip(&eta_pows[1..]) {
-        let weights = eq_table(&z[6..]);
-        par::for_each_chunk_mut(&mut w_table, 4096, |start, chunk| {
-            for (slot, &e) in chunk.iter_mut().zip(&weights[start..]) {
-                *slot ^= power * e;
-            }
-        });
+    // Stream each claim's factored `eq` table (`<= 80 KiB`) directly into the single combined
+    // `w_table`, so peak storage is strictly one `2^(n - 6)` table regardless of claim count.
+    let mut w_table = vec![BinExt::ZERO; n_words];
+    for ((z, _), &power) in claims.iter().zip(&eta_pows) {
+        StreamingEq::new(&z[6..]).accumulate_scaled(&mut w_table, power);
     }
     par::for_each_chunk_mut(&mut w_table, 4096, |_, chunk| {
         for slot in chunk {
@@ -748,11 +773,14 @@ pub fn open(
     t.absorb_ext(b"binpcs/p_eval", &[p_eval]);
 
     // 3. Lockstep BaseFold for `P~(r_prime) = p_eval`.
+    //    Round 0 streams `eq(r_prime[0], b) * eq(r_prime[1..], j)` from a half-sized `eq_hi`
+    //    (`2^(word_vars - 1)` entries) so we never allocate a full `2^word_vars` `eq_r` table.
     let d0 = params.word_vars + params.log_inv_rate;
     let subs = Subspaces::new(d0, params.word_vars);
-    let eq_r = eq_table(&r_prime);
+    let r_prime_0 = r_prime[0];
+    let one_plus_rp0 = BinExt::ONE ^ r_prime_0;
+    let mut e_hyp = eq_table(&r_prime[1..]);
     let mut p_hyp: Vec<BinExt> = Vec::new();
-    let mut e_hyp = eq_r;
     let mut code_ext: Vec<BinExt> = Vec::new();
     let mut cur_claim = p_eval;
 
@@ -764,14 +792,16 @@ pub fn open(
     for (stage_idx, &k_fold) in params.fold_schedule.iter().enumerate() {
         for _ in 0..k_fold {
             let (c0, c2) = if step == 0 {
+                // `e0 = (1 ^ r_prime_0) * e_hi[j]`, `e1 = r_prime_0 * e_hi[j]`, so `e0 ^ e1 = e_hi[j]`.
                 par::fold_range(
                     state.words.len() / 2,
                     1 << 12,
                     || (BinExt::ZERO, BinExt::ZERO),
                     |(a0, a2), j| {
                         let (p0, p1) = (state.words[2 * j], state.words[2 * j + 1]);
-                        let (e0, e1) = (e_hyp[2 * j], e_hyp[2 * j + 1]);
-                        (a0 ^ e0.mul_gf64(p0), a2 ^ (e0 ^ e1).mul_gf64(p0 ^ p1))
+                        let eh = e_hyp[j];
+                        let e0 = one_plus_rp0 * eh;
+                        (a0 ^ e0.mul_gf64(p0), a2 ^ eh.mul_gf64(p0 ^ p1))
                     },
                     |(x0, x2), (y0, y2)| (x0 ^ y0, x2 ^ y2),
                 )
@@ -797,11 +827,17 @@ pub fn open(
             if step == 0 {
                 p_hyp = fold_gf64(&state.words, r);
                 code_ext = fold_code_gf64(&state.code0, 0, r, &subs);
+                let scale0 = one_plus_rp0 ^ r;
+                par::for_each_chunk_mut(&mut e_hyp, 4096, |_, chunk| {
+                    for slot in chunk {
+                        *slot *= scale0;
+                    }
+                });
             } else {
                 p_hyp = fold(&p_hyp, r);
                 code_ext = fold_code_ext(&code_ext, step, r, &subs);
+                e_hyp = fold(&e_hyp, r);
             }
-            e_hyp = fold(&e_hyp, r);
             step += 1;
         }
         if stage_idx + 1 < params.fold_schedule.len() {

@@ -3,7 +3,7 @@
 //! prover and verifier run, and compares.
 
 use dsig_field::Fp;
-use dsig_piop::dcbor;
+use dsig_field::dcbor;
 use dsig_zkstripe::commit::{WordSalt, segment_commit};
 use dsig_zkstripe::descriptors::{EXFIL_CBOR, EXFIL_PIN, JSON_CBOR, JSON_PIN, POLICY_CBOR, POLICY_PIN};
 use dsig_zkstripe::json::byte_class;

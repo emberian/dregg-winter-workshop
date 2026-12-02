@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 
 use dsig_agg::guardrail_envelope::{Accumulator, AgentState, CallTerms, Policy, prove_turn, verify_turn};
 use dsig_field::rng::XofRng;
-use dsig_piop::{DescriptorError, PiopDescriptor, dcbor};
+use dsig_field::dcbor;
+use dsig_piop::{DescriptorError, PiopDescriptor};
 
 const TURN_CBOR: &[u8] = include_bytes!("../descriptors/guardrail_turn.dsig.cbor");
 const TURN_PIN: &str = "2944558460a846d7b442315884a6f4a48f8ffd52fc865756f608ed316e0e8d26";

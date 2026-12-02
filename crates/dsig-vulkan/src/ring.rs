@@ -1,20 +1,28 @@
 //! `Ring71 = Z_{p61}[X] / Phi_71(X)` on the GPU: batched 144-slot CRT forward transforms and
 //! Akita tier-1 leaf commitments of `commit_fp` (balanced base-`2^11` decomposition, CRT NTT,
-//! dynamic-rank `A_ntt` Ajtai accumulate), bit-identical to [`dsig_lattice_pcs::ring71`] and
-//! [`dsig_lattice_pcs::commit::commit_fp`]. Inputs are validated on the device: a word `>= p`
+//! dynamic-rank `A_ntt` Ajtai accumulate), bit-identical to `dsig_lattice_pcs::ring71` and
+//! `dsig_lattice_pcs::commit::commit_fp`. Inputs are validated on the device: a word `>= p`
 //! makes the call return [`Error::NonCanonical`].
 //!
 //! [`GpuCrs`] caches the flattened `A_ntt` Ajtai matrix in VRAM across commitments so provers
 //! never re-flatten or re-upload the CRS per witness column.
 
 use dsig_field::fp::Fp;
-use dsig_field::par;
-use dsig_lattice_pcs::params::{AkitaParams, GENERAL_LIMBS, LEAF_SCALARS_PER_RING};
-use dsig_lattice_pcs::ring71::{CRT71_HI, CRT71_LEN, DEG71, Ring71Acc, Ring71Coeff, Ring71Ntt};
 
 use crate::{
     Buffer, Device, ERR_FLAG_INIT, Error, Kernel, Step, check_err_flag, copy_bytes_to_words, words_as_bytes,
 };
+
+/// Degree of `Phi_71(X) = 1 + X + ... + X^70`.
+pub const DEG71: usize = 70;
+/// Number of CRT evaluation slots (`128 + 16 = 144`) per transformed `Ring71` element.
+pub const CRT71_LEN: usize = 144;
+/// Upper CRT lane count (`16`) per transformed `Ring71` element.
+pub const CRT71_HI: usize = 16;
+/// Balanced base-`2^11` leaf limbs for general `Fp61` Akita commitments.
+pub const GENERAL_LIMBS: usize = 6;
+/// Base-field scalars packed into one `Ring71` leaf polynomial.
+pub const LEAF_SCALARS_PER_RING: usize = 64;
 
 /// `c_pow[16] | g_pow[16] | omega_stages[7][64]`, the CRT forward tables of `ring71`.
 pub fn ntt_tables() -> Vec<u64> {
@@ -43,17 +51,6 @@ pub fn ntt_tables() -> Vec<u64> {
     out
 }
 
-pub(crate) fn check_akita_shape(params: &AkitaParams, evals: usize) -> Result<(), Error> {
-    let s = params.shape;
-    if s.leaf_limbs != GENERAL_LIMBS {
-        return Err(Error::Shape("general Fp columns need AkitaParams::setup (6 leaf limbs)".into()));
-    }
-    if evals != s.num_scalars() {
-        return Err(Error::Shape(format!("{evals} evaluations, parameters expect {}", s.num_scalars())));
-    }
-    Ok(())
-}
-
 /// Pre-uploaded `Ring71` Akita tier-1 Ajtai CRS matrix `A_ntt` resident in VRAM.
 pub struct GpuCrs {
     pub(crate) a_buf: Buffer,
@@ -63,22 +60,6 @@ pub struct GpuCrs {
     pub rings: usize,
     pub cols: usize,
     pub num_scalars: usize,
-}
-
-fn decode_tier1_rows(bytes: &[u8], m_rows: usize, kappa_1: usize) -> Vec<Vec<Ring71Coeff>> {
-    let words = copy_bytes_to_words(bytes);
-    debug_assert_eq!(words.len(), m_rows * kappa_1 * CRT71_LEN);
-    par::map_range(m_rows, 1, |row| {
-        (0..kappa_1)
-            .map(|r| {
-                let base = (row * kappa_1 + r) * CRT71_LEN;
-                let acc = Ring71Acc(core::array::from_fn(|k| {
-                    Fp::from_canonical(words[base + k]).expect("device CRT slot is canonical")
-                }));
-                acc.reduce()
-            })
-            .collect()
-    })
 }
 
 impl Device {
@@ -136,46 +117,42 @@ impl Device {
         Ok(outp)
     }
 
-    /// `Ring71Coeff::to_ntt` for every ring.
-    pub fn ring_to_ntt(&self, rings: &[Ring71Coeff]) -> Result<Vec<Ring71Ntt>, Error> {
-        let mut words = Vec::with_capacity(rings.len() * DEG71);
-        for r in rings {
-            words.extend_from_slice(&r.0.map(Fp::value));
+    /// Upload a flattened `kappa_1 x (GENERAL_LIMBS * n_col) x CRT71_LEN` `A_ntt` matrix to VRAM
+    /// once as a reusable [`GpuCrs`].
+    pub fn upload_akita_crs_raw(
+        &self,
+        m_rows: usize,
+        n_col: usize,
+        kappa_1: usize,
+        a_ntt_words: &[u64],
+    ) -> Result<GpuCrs, Error> {
+        if m_rows == 0 || n_col == 0 || kappa_1 == 0 {
+            return Err(Error::Shape("Akita CRS dimensions must be positive".into()));
         }
-        let out = self.ring_ntt_words(&words)?;
-        Ok(out
-            .chunks_exact(CRT71_LEN)
-            .map(|c| Ring71Ntt(core::array::from_fn(|i| Fp::from_canonical(c[i]).expect("device output is canonical"))))
-            .collect())
-    }
-
-    /// Upload `params.a_ntt` to VRAM once as a reusable [`GpuCrs`].
-    pub fn upload_akita_crs(&self, params: &AkitaParams) -> Result<GpuCrs, Error> {
-        let shape = params.shape;
-        if shape.leaf_limbs != GENERAL_LIMBS {
-            return Err(Error::Shape("general Fp columns need AkitaParams::setup (6 leaf limbs)".into()));
+        let rings = m_rows.checked_mul(n_col).ok_or_else(|| Error::Shape("Akita rings overflow".into()))?;
+        let cols = GENERAL_LIMBS.checked_mul(n_col).ok_or_else(|| Error::Shape("Akita cols overflow".into()))?;
+        let num_scalars = rings
+            .checked_mul(LEAF_SCALARS_PER_RING)
+            .ok_or_else(|| Error::Shape("Akita scalars overflow".into()))?;
+        let expected_words = kappa_1
+            .checked_mul(cols)
+            .and_then(|x| x.checked_mul(CRT71_LEN))
+            .ok_or_else(|| Error::Shape("Akita matrix size overflow".into()))?;
+        if a_ntt_words.len() != expected_words {
+            return Err(Error::Shape(format!(
+                "A_ntt matrix has {} words, expected {expected_words}",
+                a_ntt_words.len()
+            )));
         }
-        let num_scalars = shape.num_scalars();
-        let m_rows = shape.m_rows;
-        let n_col = shape.n_col;
-        let kappa_1 = shape.kappa_1;
-        let rings = num_scalars / LEAF_SCALARS_PER_RING;
-        let cols = GENERAL_LIMBS * n_col;
-        let mut mat = Vec::with_capacity(kappa_1 * cols * CRT71_LEN);
-        for r in 0..kappa_1 {
-            for c in 0..cols {
-                mat.extend_from_slice(&params.a_ntt[r][c].0.map(Fp::value));
-            }
-        }
-        let mat_bytes = words_as_bytes(&mat);
+        let mat_bytes = words_as_bytes(a_ntt_words);
         let a_buf = self.buffer(mat_bytes.len() as u64)?;
         self.run_with(&[Step::Upload(&a_buf, mat_bytes)], |_| ())?;
         Ok(GpuCrs { a_buf, m_rows, n_col, kappa_1, rings, cols, num_scalars })
     }
 
     /// Tier-1 leaf commitments over raw evaluation words using a VRAM-cached [`GpuCrs`],
-    /// bit-identical to `dsig_lattice_pcs::commit::commit_fp(&params, evals, ...).tier1`.
-    pub fn akita_tier1_with_crs_words(&self, crs: &GpuCrs, evals: &[u64]) -> Result<Vec<Vec<Ring71Coeff>>, Error> {
+    /// returning `m_rows * kappa_1 * CRT71_LEN` canonical CRT evaluation words (`Ring71Acc` slots).
+    pub fn akita_tier1_crt_words(&self, crs: &GpuCrs, evals: &[u64]) -> Result<Vec<u64>, Error> {
         if evals.len() != crs.num_scalars {
             return Err(Error::Shape(format!("{} evaluations, CRS expects {}", evals.len(), crs.num_scalars)));
         }
@@ -215,47 +192,20 @@ impl Device {
         ];
         self.run_with(&steps, |slices| {
             check_err_flag(slices[0])?;
-            Ok(decode_tier1_rows(slices[1], crs.m_rows, crs.kappa_1))
+            Ok(copy_bytes_to_words(slices[1]))
         })?
     }
 
-    /// Tier-1 leaf commitments of `commit_fp` using a VRAM-cached [`GpuCrs`].
-    pub fn akita_tier1_with_crs(&self, crs: &GpuCrs, evals: &[Fp]) -> Result<Vec<Vec<Ring71Coeff>>, Error> {
-        self.with_fp_words(evals, |words| self.akita_tier1_with_crs_words(crs, words))
-    }
-
-    /// Tier-1 leaf commitments of `commit_fp` over raw evaluation words (validated on device).
-    pub fn akita_tier1_words(&self, params: &AkitaParams, evals: &[u64]) -> Result<Vec<Vec<Ring71Coeff>>, Error> {
-        check_akita_shape(params, evals.len())?;
-        let crs = self.upload_akita_crs(params)?;
-        self.akita_tier1_with_crs_words(&crs, evals)
-    }
-
-    /// Tier-1 leaf commitments of `commit_fp` (`AkitaProverState::tier1`).
-    pub fn akita_tier1(&self, params: &AkitaParams, evals: &[Fp]) -> Result<Vec<Vec<Ring71Coeff>>, Error> {
-        check_akita_shape(params, evals.len())?;
-        let crs = self.upload_akita_crs(params)?;
-        self.akita_tier1_with_crs(&crs, evals)
-    }
-
-    /// End-to-end GPU-accelerated `Ring71` `commit_fp` using a VRAM-cached [`GpuCrs`], returning a
-    /// full [`dsig_lattice_pcs::commit::AkitaProverState`] ready for `prove_open` / `verify_open`.
-    pub fn commit_fp_with_crs(
-        &self,
-        crs: &GpuCrs,
-        params: &AkitaParams,
-        evals: &[Fp],
-        blinder_seed: [u8; 32],
-    ) -> Result<dsig_lattice_pcs::commit::AkitaProverState, Error> {
-        check_akita_shape(params, evals.len())?;
-        let tier1 = self.akita_tier1_with_crs(crs, evals)?;
-        Ok(dsig_lattice_pcs::commit::commit_fp_with_tier1(params, evals, tier1, blinder_seed))
+    /// [`Self::akita_tier1_crt_words`] over canonical `Fp` evaluations.
+    pub fn akita_tier1_crt_fp(&self, crs: &GpuCrs, evals: &[Fp]) -> Result<Vec<u64>, Error> {
+        self.with_fp_words(evals, |words| self.akita_tier1_crt_words(crs, words))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dsig_lattice_pcs::ring71::Ring71Coeff;
 
     #[test]
     fn tables_reproduce_ring71_crt_forward_transform() {

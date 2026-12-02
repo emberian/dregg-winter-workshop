@@ -43,9 +43,10 @@
 use crate::ext::BinExt;
 use crate::gf64::GF2_64;
 use crate::pcs::{BinPcsError, powers_alpha};
-use crate::poly::{eq_at_index, eq_table};
+use crate::poly::{StreamingEq, eq_at_index, eq_table};
 use crate::transcript::BinTranscript;
 use crate::zk_pcs::{self, ZkCommitment, ZkPcsParams, ZkPcsProof, ZkProverState};
+use dsig_field::par;
 
 /// Lane variables: 64 bits per packed word.
 pub const LANE_VARS: usize = 6;
@@ -206,26 +207,73 @@ pub enum ZkBitError {
     Pcs(BinPcsError),
 }
 
-/// The 64 lanes `s_u = m~(u, z_hi)` of the packed table at `z_hi`.
+/// The 64 lanes `s_u = m~(u, z_hi)` of the packed table at `z_hi`, computed in parallel with
+/// streaming factored `eq` (`<= 80 KiB` auxiliary RAM regardless of `z_hi.len()`).
 pub fn lanes(words: &[u64], z_hi: &[BinExt]) -> [BinExt; 64] {
-    let eq_hi = eq_table(z_hi);
-    assert_eq!(eq_hi.len(), words.len(), "one eq value per word");
-    let mut s = [BinExt::ZERO; 64];
-    for (w, e) in words.iter().zip(&eq_hi) {
-        let mut bits = *w;
-        while bits != 0 {
-            let u = bits.trailing_zeros() as usize;
-            s[u] ^= *e;
-            bits &= bits - 1;
-        }
-    }
-    s
+    let eq_hi = StreamingEq::new(z_hi);
+    assert_eq!(eq_hi.total_len(), words.len(), "one eq value per word");
+    let lo_tab = eq_hi.lo_table();
+    let lo_vars = eq_hi.lo_vars();
+    let lo_mask = eq_hi.lo_len() - 1;
+    let n_words = words.len();
+    par::fold_range(
+        n_words.div_ceil(8),
+        64,
+        || [BinExt::ZERO; 64],
+        |mut acc, g| {
+            let lo = 8 * g;
+            let hi = (lo + 8).min(n_words);
+            let mut sums = [BinExt::ZERO; 256];
+            if hi - lo == 8 && lo_vars >= 3 {
+                let blk_scale = eq_hi.block_scale(lo >> lo_vars);
+                if blk_scale == BinExt::ZERO {
+                    return acc;
+                }
+                let sub_lo = lo & lo_mask;
+                for m in 1usize..256 {
+                    let b = m.trailing_zeros() as usize;
+                    sums[m] = sums[m & (m - 1)] ^ lo_tab[sub_lo + b];
+                }
+                for u in 0..64 {
+                    let mut mask = 0usize;
+                    for k in 0..8 {
+                        mask |= (((words[lo + k] >> u) & 1) as usize) << k;
+                    }
+                    if mask != 0 {
+                        acc[u] ^= blk_scale * sums[mask];
+                    }
+                }
+            } else {
+                for m in 1usize..1 << (hi - lo) {
+                    let b = m.trailing_zeros() as usize;
+                    sums[m] = sums[m & (m - 1)] ^ eq_hi.eval_at(lo + b);
+                }
+                for u in 0..64 {
+                    let mut mask = 0usize;
+                    for k in 0..(hi - lo) {
+                        mask |= (((words[lo + k] >> u) & 1) as usize) << k;
+                    }
+                    if mask != 0 {
+                        acc[u] ^= sums[mask];
+                    }
+                }
+            }
+            acc
+        },
+        |mut a, b| {
+            for u in 0..64 {
+                a[u] ^= b[u];
+            }
+            a
+        },
+    )
 }
 
-/// The linear query on `P` that ring switching reduces the lanes to.
-fn ring_query(params: &ZkBitParams, z: &[BinExt], lanes: &[BinExt; 64], t: &mut BinTranscript) -> zk_pcs::LinearQuery {
+/// The structured ring-switch query on `P` (`Weight::Ring`: zero dense table allocation,
+/// `O(n)` verifier folding).
+fn ring_query(params: &ZkBitParams, z: &[BinExt], lanes: &[BinExt; 64], t: &mut BinTranscript) -> zk_pcs::Query<'static> {
     debug_assert_eq!(z.len(), params.bit_vars);
-    ring_query_at(z, lanes, t)
+    ring_query_weight(z, lanes, 0, t)
 }
 
 /// The ring switch's linear query for the claim point `z` (`n` variables) and its lanes,
@@ -289,7 +337,7 @@ pub fn open(state: ZkBitState, z: &[BinExt], v: BinExt, t: &mut BinTranscript) -
     let commitment = state.commitment.clone();
     bind(&params, &commitment, z, v, t);
     let query = ring_query(&params, z, &lanes, t);
-    let pcs = zk_pcs::open(state.pcs, &[query], t).map_err(ZkBitError::Pcs)?;
+    let pcs = zk_pcs::open_structured(state.pcs, &[query], t).map_err(ZkBitError::Pcs)?;
     Ok(ZkBitProof { lanes, pcs })
 }
 
@@ -313,7 +361,7 @@ pub fn verify(
         return Err(ZkBitError::Lanes);
     }
     let query = ring_query(params, z, &proof.lanes, t);
-    zk_pcs::verify(&params.pcs, &commitment.0, &[query], &proof.pcs, t).map_err(ZkBitError::Pcs)
+    zk_pcs::verify_structured(&params.pcs, &commitment.0, &[query], &proof.pcs, t).map_err(ZkBitError::Pcs)
 }
 
 #[cfg(test)]
@@ -344,7 +392,7 @@ mod tests {
         let mut t = BinTranscript::new(b"false-query");
         bind(&params, &state.commitment, &z, v, &mut t);
         let query = ring_query(&params, &z, &fake, &mut t);
-        let pcs = zk_pcs::open(state.pcs, &[query], &mut t).unwrap();
+        let pcs = zk_pcs::open_structured(state.pcs, &[query], &mut t).unwrap();
         let proof = ZkBitProof { lanes: fake, pcs };
         let r = verify(&params, &c, &z, v, &proof, &mut BinTranscript::new(b"false-query"));
         assert!(matches!(r, Err(ZkBitError::Pcs(_))), "{r:?}");

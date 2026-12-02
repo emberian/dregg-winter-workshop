@@ -16,7 +16,7 @@ use dsig_lattice_pcs::fold_rel::BridgeMaskClaim;
 use dsig_lattice_pcs::outer_lab::{TCommitMsg, pack_l2_witness, unpack_l2_witness};
 use dsig_lattice_pcs::params::{BRIDGE_MASK_MAX, ColumnKind};
 use dsig_lattice_pcs::ring71::{DEG71, Ring71Coeff};
-use dsig_lattice_pcs::tail::{TailError, ceil_sqrt};
+use dsig_lattice_pcs::jl::{TailError, ceil_sqrt};
 use dsig_lattice_pcs::verifier::AkitaVerifyError;
 
 const INSTANCES: usize = 8;

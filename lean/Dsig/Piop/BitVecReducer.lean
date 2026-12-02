@@ -43,8 +43,8 @@ namespace Dsig.Piop.BitVecReducer
 
 set_option autoImplicit false
 
-/-- The Riesel/Proth prime `2^61 - 2^54 + 1 = 127 * 2^54 + 1`. -/
-def p61 : Nat := 2 ^ 61 - 2 ^ 54 + 1
+/-- The Riesel/Proth prime `2^61 - 2^54 + 1 = 127 * 2^54 + 1`, aliased to `Dsig.Piop.p61`. -/
+abbrev p61 : Nat := Dsig.Piop.p61
 
 theorem p61_eq : p61 = 0x1fc0_0000_0000_0001 := by decide
 

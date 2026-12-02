@@ -17,7 +17,7 @@ use crate::prover::{
 };
 use crate::ring71::{sample_deg2_71, sample_uniform71};
 use crate::sumcheck::verify_opening_sumcheck;
-use crate::tail::TailError;
+use crate::jl::TailError;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AkitaVerifyError {

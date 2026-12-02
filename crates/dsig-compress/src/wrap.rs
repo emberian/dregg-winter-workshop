@@ -180,7 +180,7 @@ pub enum WrapError {
     Batch(BatchError),
     Bridge(BridgeError),
     Opening(AkitaVerifyError),
-    Proving(dsig_lattice_pcs::tail::ProveError),
+    Proving(dsig_lattice_pcs::jl::ProveError),
 }
 
 impl From<GkrError> for WrapError {

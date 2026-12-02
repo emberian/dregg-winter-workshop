@@ -10,7 +10,6 @@ publish.workspace = true
 dsig-field = { path = "../dsig-field" }
 dsig-piop = { path = "../dsig-piop" }
 dsig-agg = { path = "../dsig-agg" }
-dsig-dark-coord = { path = "../dsig-dark-coord" }
 
 [lints]
 workspace = true
