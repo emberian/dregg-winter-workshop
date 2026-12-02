@@ -48,12 +48,12 @@
   accent: c-cyan,
   pills: (
     badge("ZERO HARDWARE TEEs", accent: c-emerald),
-    badge("IND-CPA^D & ACTIVE CCA IMMUNE", accent: c-violet),
+    badge("VERIFY BEFORE DECRYPTION", accent: c-violet),
     badge("STANDARD128 DEFAULT", accent: c-amber),
     badge("LEAN 4 MECHANIZED", accent: c-cyan),
   ),
-  title: [Off-Chain Cryptography That Makes It Real (No Hardware TEEs!)],
-  subtitle: [Three explicit trust modes — 0-trust untrusted GPU mining, \$DREGG-bonded 3-custodian MPC, and 0-committee single-server Matrix-FHE.],
+  title: [Private Custody, Masked Work and Related Protocols],
+  subtitle: [The payment node runs private custody and exact masked matrix jobs. The adjacent Dark-PoUW and Matrix-FHE protocols have separate implementations and trust assumptions.],
   right-box: box(
     width: 470pt, height: 90pt,
     radius: 10pt,
@@ -110,7 +110,7 @@
     ]
     v(4pt)
     bullet-item(accent: c-emerald, lead: [`DPW_NONLIN=0` Thin-Client / Sovereign Mode:])[
-      Client runs tiny `O(d)` nonlinearities locally with #strong[0 GB model weights] — or runs #strong[0-committee sovereign mode] holding its own hints locally!
+      The payment node uses a full-size private pad product on the owner. Each assigned member verifies the public masked product with the registered weights.
     ]
   })
 )
@@ -118,7 +118,7 @@
 // L1 Stage 2 (y: 414..612pt, h = 198pt)
 #card(
   x: 40pt, y: 414pt, w: 492pt, h: 198pt,
-  title: "Verify-Before-Decrypt & IND-CPA^D Immunity",
+  title: "Verify-Before-Decrypt Protocols",
   tag: "SETTLED FREIVALDS",
   accent: c-emerald,
   bg: c-emerald-bg,
@@ -148,7 +148,7 @@
   pad-y: 8pt,
   crypto-body({
     bullet-item(accent: c-emerald, lead: [Guaranteed:])[
-      Actively malicious GPU worker holds #strong[zero secret keys], learns zero prompt/output contents, and is rejected pre-decrypt & objectively slashable (`PTJ1` / `DPWT`).
+      The worker receives masked rows. All three signing custodians are accountable to the PTJ1 column court. The owner retains the unmasking pad.
     ]
     v(4pt)
     bullet-item(accent: c-coral, lead: [Outside Cryptography:])[
@@ -181,7 +181,7 @@
   pad-y: 9pt,
   crypto-body({
     bullet-item(accent: c-amber, lead: [Mod-`Q` Precomputed Weight Hints (`U_p = S_p W`):])[
-      3 bonded custodians hold replicated shares of weight hints so mobile/browser clients run confidential inference with #strong[0 GB local weights].
+      Precomputed weight hints belong to the separate threshold-inference protocol. The payment node’s reference matrix client currently holds the registered weights.
     ]
     v(4pt)
     bullet-item(accent: c-amber, lead: [Active-Malicious `Ext2` / `Ext5` 3PC:])[
@@ -208,11 +208,11 @@
     ]
     v(4pt)
     bullet-item(accent: c-amber, lead: [`1,072 B` Chained 3-Custodian `ErasureReceipt`:])[
-      Revoking episode `e*` deletes shares, subtracts from live aggregates, refreshes surviving shares with OS-entropy zero-shares `rho`, checks `B61Ext5` MACs, and signs 3-of-3 strict Ed25519 attestations over `prev_commits`.
+      Each engine retires its share, refreshes surviving shares over authenticated channels, and signs the same transition core with the previous and new heads.
     ]
     v(4pt)
     bullet-item(accent: c-violet, lead: [Anti-Lazy-Custodian Live Consistency:])[
-      Stale custodians retaining `e*` break live SPDZ MACs (`sum(pi[*][3]) == 0`), causing honest custodians to abort and refuse to sign.
+      The program checks the live-state MAC. Each member can prove participation on-chain using its own engine signature. An operator’s private RAM snapshots remain unobservable.
     ]
   })
 )

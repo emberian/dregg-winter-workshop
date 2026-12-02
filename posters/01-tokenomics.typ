@@ -105,7 +105,7 @@
     ), height: 22pt)
     v(8pt)
     text(size: 9.9pt, fill: c-dim, [
-      Exact #mono("u64", size: 9.4pt, fill: c-emerald-hi) conservation (#mono("sum(payouts) == escrow", size: 9.4pt, fill: c-emerald-hi)). Releases after challenge window clears or stateful #mono("Ring71 + OuterLab", size: 9.2pt, fill: c-violet-hi) check passes.
+      The program conserves escrow through integer payout splits. Optimistic payment follows the challenge window. Ring71 diagnostics accept zero escrow.
     ])
   }
 )
@@ -169,7 +169,7 @@
   pad-y: 8pt,
   {
     text(size: 10.6pt, fill: c-body, [
-      Pays real electricity & GPU hardware directly. #strong[Zero \$DREGG bond required to compute] — untrusted workers are verified #strong[before decryption] (#mono("Settled", size: 9.6pt, fill: c-cyan-hi) Freivalds / exact #mono("M31", size: 9.6pt, fill: c-cyan-hi) LPN) and objectively disputable via #mono("PTJ1", size: 9.6pt, fill: c-cyan-hi).
+      The worker executes publicly masked rows and signs the result. Each committee member recomputes the product before voting. The column court accepts a challenged output cell.
     ])
   }
 )
@@ -198,7 +198,7 @@
   pad-y: 9pt,
   {
     text(size: 10.5pt, fill: c-body, [
-      Holds mod-#mono("Q", size: 9.8pt, fill: c-amber-hi) hints (#mono("U_p = S_p W", size: 9.6pt, fill: c-amber-hi)), runs active-malicious #mono("Ext2/Ext5", size: 9.6pt, fill: c-amber-hi) 3PC & smudging-free MPC-rounded decryption, and attests #mono("1,072 B", size: 9.6pt, fill: c-amber-hi) #mono("ErasureReceipt", size: 9.6pt, fill: c-amber-hi)s.
+      Each custodian holds its own private engine state. The three members retire the episode, check the transition and sign the response commitment.
     ])
     v(6pt)
     box(
@@ -235,7 +235,7 @@
         column-gutter: 10pt,
         align: (left + horizon, right + horizon),
         badge("SYBIL-CAPPED WEIGHT", accent: c-amber, size: 8.5pt),
-        mono("weight = min(bond, cap) * isqrt(epochs_clean + 1)", size: 11.1pt, fill: c-amber-hi, weight: "bold"),
+        mono("weight = min(bond, cap) * isqrt(min(epochs_clean, 15) + 1)", size: 11.1pt, fill: c-amber-hi, weight: "bold"),
       )
     )
     v(9pt)
@@ -253,7 +253,7 @@
           text(font: font-mono, size: 9.3pt, weight: "bold", fill: c-amber-hi, "TIME-LOCKED UNBOND")
           v(5pt)
           text(size: 9.9pt, fill: c-body, [
-            #strong[7–14 day] unbonding cooldown enforced strictly on-chain (#mono("unbond >= challenge + erasure", size: 8.6pt, fill: c-ink)).
+            The deployment configures the cooldown in slots. A withdrawal also requires a zero outstanding-challenge count.
           ])
           v(5pt)
           text(size: 9.7pt, fill: c-dim, [
@@ -272,7 +272,7 @@
           text(font: font-mono, size: 9.3pt, weight: "bold", fill: c-emerald-hi, "REPUTATION CAP")
           v(5pt)
           text(size: 9.9pt, fill: c-body, [
-            Hard #mono("max_bond_cap", size: 8.8pt, fill: c-ink) caps whale dominance per slot; #mono("isqrt", size: 8.8pt, fill: c-ink) rewards clean longevity sub-linearly.
+            The program caps eligible stake and limits its multiplier to 4× after 15 clean epochs.
           ])
           v(5pt)
           text(size: 9.7pt, fill: c-dim, [
@@ -295,7 +295,7 @@
           ])
           v(5pt)
           text(size: 9.7pt, fill: c-dim, [
-            Mixes rolling #mono("entropy_pool", size: 8.6pt, fill: c-ink), Solana #mono("Clock", size: 8.6pt, fill: c-ink), #mono("model_root", size: 8.6pt, fill: c-ink), #mono("job_id", size: 8.6pt, fill: c-ink) & #mono("user_entropy", size: 8.6pt, fill: c-ink) to block grinding.
+            The first produced slot at or after submission + 2 supplies the beacon. Each draw removes its winner from the frozen registry.
           ])
         }
       ),
@@ -342,7 +342,7 @@
         {
           text(font: font-mono, size: 9pt, weight: "bold", fill: c-coral-hi, "ERASURE TIMEOUT")
           v(2pt)
-          text(size: 9.4pt, fill: c-dim, [Missing or invalid #mono("1,072 B", size: 8.6pt, fill: c-ink) attested #mono("ErasureReceipt", size: 8.6pt, fill: c-ink).])
+          text(size: 9.4pt, fill: c-dim, [The court debits only members missing their own signed transition receipt at timeout.])
         }
       ),
       box(inset: (x: 9pt, y: 7pt), radius: 6pt, fill: c-bg, stroke: 0.8pt + c-coral.transparentize(48%),
@@ -482,7 +482,7 @@
         text(size: 9.3pt, fill: c-dim, [#mono("Settlement:", size: 8.8pt, fill: c-cyan-hi) \~pennies/req (ballpark)])
       ),
       box(inset: (x: 8pt, y: 5.5pt), radius: 5pt, fill: c-bg, stroke: 0.7pt + c-border-h,
-        text(size: 9.3pt, fill: c-dim, [#mono("Unbond Lock:", size: 8.8pt, fill: c-amber-hi) 7–14 days (> disputes)])
+        text(size: 9.3pt, fill: c-dim, [#mono("Unbond Lock:", size: 8.8pt, fill: c-amber-hi) Configured slot delay])
       ),
       box(inset: (x: 8pt, y: 5.5pt), radius: 5pt, fill: c-bg, stroke: 0.7pt + c-border-h,
         text(size: 9.3pt, fill: c-dim, [#mono("LoRA Royalty:", size: 8.8pt, fill: c-violet-hi) 0–25% creator opt-in])
@@ -512,7 +512,7 @@
     ]
     v(3.5pt)
     bullet-item(accent: c-violet, lead: [Research Preview Scope:])[
-      Lean 4 mechanizes vault conservation invariants; Dark FBA & PTJ1 dispute verdicts are being wired into unified CPI slashing.
+      A court-owned PTJ1 fraud verdict debits all three signers once. The auction verifies its separate clearing certificate on-chain.
     ]
   }
 )

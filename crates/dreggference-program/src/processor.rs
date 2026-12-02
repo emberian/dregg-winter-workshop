@@ -2370,7 +2370,8 @@ fn handle_col_verdict(
                 | JobStatus::Slashed
                 | JobStatus::Cancelled
         )
-    ) || job.column_case != accounts[11].address().to_bytes()
+    ) || job.column_case == [0; 32]
+        || job.column_case != accounts[11].address().to_bytes()
         || job.column_opener != accounts[16].address().to_bytes()
         || model.model_id != job.model_id
         || job.prompt_is_cid != 1
@@ -2406,7 +2407,7 @@ fn handle_col_verdict(
         slash_operator_bond_indexed(
             program,
             accounts,
-            0,
+            16, // Award the bounty to the recorded case opener, even when another signer relays it.
             1,
             2,
             bi,
@@ -2517,7 +2518,8 @@ fn handle_release_case(
     }
     let cfg = load_config(&accounts[0], program)?;
     let mut job = load_job(&accounts[1], program)?;
-    if job.column_case != accounts[2].address().to_bytes()
+    if job.column_case == [0; 32]
+        || job.column_case != accounts[2].address().to_bytes()
         || job.user != accounts[3].address().to_bytes()
         || Clock::get()?.slot < job.column_deadline
     {

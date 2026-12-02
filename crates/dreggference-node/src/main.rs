@@ -1166,6 +1166,13 @@ enum AnyBackend {
 }
 
 impl InferenceBackend for AnyBackend {
+    fn matrix_weights(&self) -> Option<&Ptq1MatrixWorker> {
+        match self {
+            AnyBackend::Ptq1Matrix(engine) => Some(engine),
+            AnyBackend::MockEcho(_) => None,
+        }
+    }
+
     fn public_operation(&self) -> dreggference_node::inference::PublicOperation {
         match self {
             AnyBackend::MockEcho(x) => x.public_operation(),

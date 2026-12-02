@@ -48,6 +48,7 @@ pub struct ModelAdmissibilityGate {
     /// Require `model_id` and its `ptq1_merkle_root` to be explicitly admitted via
     /// [`Self::verify_and_admit_ptq1_block`] or [`Self::admit_verified_root`] before responding.
     verified_models: BTreeMap<u64, [u8; 32]>,
+    audited_models: BTreeSet<(u64, [u8; 32], u32, u32)>,
     verified_tiles: BTreeMap<(u64, [u8; 32], u32, u32), BTreeSet<usize>>,
 }
 
@@ -63,6 +64,7 @@ impl ModelAdmissibilityGate {
         Self {
             verified_models: BTreeMap::new(),
             verified_tiles: BTreeMap::new(),
+            audited_models: BTreeSet::new(),
         }
     }
 
@@ -122,6 +124,7 @@ impl ModelAdmissibilityGate {
         verified.insert(idx);
         if verified.len() == k_tiles * n_tiles {
             self.verified_tiles.remove(&key);
+            self.audited_models.insert(key);
             self.verified_models
                 .insert(model.model_id, model.ptq1_merkle_root);
         }
@@ -150,6 +153,34 @@ impl ModelAdmissibilityGate {
             });
         }
         Ok(())
+    }
+
+    /// Resolve a registered root from an operator pin or audit its complete local weight file.
+    pub fn check_with_weights(
+        &mut self,
+        model: &ModelRecord,
+        weights: Option<&crate::inference::Ptq1MatrixWorker>,
+    ) -> Result<(), AdmissibilityError> {
+        let status = self.check_model(model);
+        let Some(weights) = weights else {
+            return status;
+        };
+        match status {
+            Ok(())
+                if self.audited_models.contains(&(
+                    model.model_id,
+                    model.ptq1_merkle_root,
+                    model.dim_k,
+                    model.dim_n,
+                )) =>
+            {
+                Ok(())
+            }
+            Ok(()) | Err(AdmissibilityError::UnverifiedModel(_)) => {
+                weights.verify_registered_weights(model, self)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Gate called before executing inference or signing `PostResponse` for `model`.

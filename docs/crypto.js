@@ -103,7 +103,7 @@
     if (typeof crypto !== "undefined" && crypto.getRandomValues) {
       crypto.getRandomValues(out);
     } else {
-      for (let i = 0; i < n; i++) out[i] = Math.floor(Math.random() * 256);
+      throw new Error("Secure browser randomness is unavailable");
     }
     return out;
   }
@@ -489,13 +489,13 @@
     return out;
   }
 
-  function edIsOnCurve(bytes32) {
-    if (bytes32.length !== 32) return false;
+  function decodePoint(bytes32) {
+    if (bytes32.length !== 32) return null;
     const sign = (bytes32[31] >>> 7) & 1;
     const copy = new Uint8Array(bytes32);
     copy[31] &= 0x7f;
     const y = leBytesToBigInt(copy);
-    if (y >= FP) return false;
+    if (y >= FP) return null;
     const y2 = modP(y * y);
     const u = modP(y2 - 1n);
     const v = modP(ED_D * y2 + 1n);
@@ -505,10 +505,24 @@
     const check = modP(v * x * x);
     if (check !== u) {
       if (check === modP(-u)) x = modP(x * ED_SQRT_M1);
-      else return false;
+      else return null;
     }
-    if (x === 0n && sign === 1) return false;
-    return true;
+    if (x === 0n && sign === 1) return null;
+    if (Number(x & 1n) !== sign) x = modP(-x);
+    return [x, y, 1n, modP(x*y)];
+  }
+
+  function edIsOnCurve(bytes) { return decodePoint(bytes) !== null; }
+
+  function ed25519Verify(pk, message, signature) {
+    if (signature.length !== 64) return false;
+    const rBytes = signature.slice(0, 32);
+    const r = decodePoint(rBytes), a = decodePoint(pk);
+    const scalar = leBytesToBigInt(signature.slice(32));
+    const identity = edEncode(ED_ZERO);
+    if (!r || !a || scalar >= ED_L || [r, a].some(p => bytesEq(edEncode(edScalarMul(p, 8n)), identity))) return false;
+    const challenge = leBytesToBigInt(sha512(concatBytes([rBytes, pk, message]))) % ED_L;
+    return bytesEq(edEncode(edScalarMul(ED_BASE, scalar)), edEncode(edAdd(r, edScalarMul(a, challenge))));
   }
 
   function ed25519KeypairFromSeed(seed32) {
@@ -920,7 +934,7 @@
     };
   }
 
-  function buildSubmitPromptSolIx({ programIdBytes, userBytes, jobId, modelId, mode, escrowLamports, slotEntropy32, promptPayload }) {
+  function buildSubmitPromptSolIx({ programIdBytes, userBytes, jobId, modelId, mode, escrowLamports, promptPayload }) {
     const configPda = findProgramAddress([asciiBytes("config")], programIdBytes).address;
     const registryPda = findProgramAddress([asciiBytes("registry")], programIdBytes).address;
     const modelPda = findProgramAddress([asciiBytes("model"), u64LE(modelId)], programIdBytes).address;
@@ -933,7 +947,6 @@
       u64LE(escrowLamports),
       new Uint8Array([9]), // SOL decimals
       new Uint8Array([0]), // inline payload (<= 600 B)
-      slotEntropy32,
       u16LE(promptPayload.length),
       promptPayload,
     ]);
@@ -955,15 +968,12 @@
     };
   }
 
-  function buildChallengeErasureIx({ programIdBytes, challengerBytes, jobId, targetOperatorBytes, realm, targetEpisode }) {
+  function buildChallengeErasureIx({ programIdBytes, challengerBytes, jobId, committee }) {
     const configPda = findProgramAddress([asciiBytes("config")], programIdBytes).address;
     const jobPda = findProgramAddress([asciiBytes("job"), u64LE(jobId)], programIdBytes).address;
     const data = concatBytes([
       new Uint8Array([13]), // ix::CHALLENGE_ERASURE
       u64LE(jobId),
-      targetOperatorBytes,
-      u64LE(realm),
-      u64LE(targetEpisode),
     ]);
     return {
       instruction: {
@@ -972,6 +982,10 @@
           { pubkey: challengerBytes, isSigner: true, isWritable: false },
           { pubkey: configPda, isSigner: false, isWritable: false },
           { pubkey: jobPda, isSigner: false, isWritable: true },
+          ...committee.map(key => ({
+            pubkey: findProgramAddress([asciiBytes("operator"), key], programIdBytes).address,
+            isSigner: false, isWritable: true,
+          })),
         ],
         data,
       },
@@ -983,7 +997,7 @@
     u16LE, u32LE, u64LE, readU16LE, readU64LE, randomBytes,
     bytesToBase58, base58ToBytes, bytesToBase64,
     sha256, sha512, turboShake256,
-    edIsOnCurve, ed25519KeypairFromSeed, ed25519Sign, ed25519PkToMontgomery, x25519PublicKey, x25519Mul,
+    edIsOnCurve, ed25519KeypairFromSeed, ed25519Sign, ed25519Verify, ed25519PkToMontgomery, x25519PublicKey, x25519Mul,
     canonicalCommitteeOrder, encryptPromptForCommittee, decryptPromptWith3Custodians,
     encryptResponseForUser, decryptResponseAsUser,
     padToFixedBucket, unpadFromFixedBucket,

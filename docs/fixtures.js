@@ -16,199 +16,123 @@ window.DREGG_FIXTURES = {
     "batch_address_hex": "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8"
   },
   "erasure": {
-    "core_len": 688,
-    "attested_len": 1072,
-    "sha256_core": "e6bd379dd23edcac242fb5ee78a42339beb744234c11fcccd1b70d9b29c8045a",
-    "realm": 42,
-    "target": 7,
-    "p61": "2287828610704211969",
-    "custodians": [
-      {
-        "commit": "690ba3936c6696586d3a8d53949d1f5cffef2cb2c63b452de4b20739c3efaf58",
-        "pi": [
-          [
-            "2147904639561031027",
-            "297687081522789410",
-            "639165972564898138",
-            "1955724212318527994",
-            "151222991719463769"
-          ],
-          [
-            "1626986540160299918",
-            "128794255933859278",
-            "473932161886607571",
-            "965546075465171744",
-            "1040108182764668000"
-          ],
-          [
-            "1648736963328668188",
-            "2074352358439927489",
-            "164470879057498995",
-            "678760647572361175",
-            "1868226655856807249"
-          ],
-          [
-            "350458669615956037",
-            "1365756948282343700",
-            "2213563026824911696",
-            "638649182838657139",
-            "2140584779310705678"
-          ]
-        ],
-        "tag": "edf2b84d3795a7af806a817a479909376097b5f884a8e26685c42ef8d4865f79"
-      },
-      {
-        "commit": "47295143019964d586ca692b78de9007633021e137ab5d5319f45741516af5a0",
-        "pi": [
-          [
-            "1530944262518642394",
-            "1301986358705505217",
-            "1355089126024656425",
-            "1117944008996360574",
-            "206826989937031292"
-          ],
-          [
-            "1904704441101599243",
-            "30517320535989045",
-            "2013497025809287835",
-            "2022677042240136915",
-            "2122587657212401593"
-          ],
-          [
-            "1249901554554256500",
-            "1066331875929909271",
-            "1762627335160393424",
-            "1321041788298907858",
-            "1030808687531902144"
-          ],
-          [
-            "1057812429142027439",
-            "1106493601447253334",
-            "877210455870268768",
-            "253759221716049133",
-            "1496161491941683164"
-          ]
-        ],
-        "tag": "a7382d3185700551526d56de0dcafdc0e2d79cfc2ce6b4204d29c3c08172593c"
-      },
-      {
-        "commit": "e2fff051c26743a709f880897bf440095ffae6d09460d35596d2bfd9de25ae50",
-        "pi": [
-          [
-            "896808319328750517",
-            "688155170475917342",
-            "293573512114657406",
-            "1501989000093535370",
-            "1929778629047716908"
-          ],
-          [
-            "1043966240146524777",
-            "2128517034234363646",
-            "2088228033712528532",
-            "1587434103703115279",
-            "1412961381431354345"
-          ],
-          [
-            "386522934669791667",
-            "1592617328360641194",
-            "1272596081433839992",
-            "266775146543084903",
-            "1225252385984834856"
-          ],
-          [
-            "879557511946228493",
-            "2103406671678826904",
-            "1484883738713243474",
-            "1395420206149505697",
-            "938910950156035096"
-          ]
-        ],
-        "tag": "3134536d7f610fd13a78b414bfa20768360e909319ea326df76f977a7d7f9127"
-      }
-    ]
-  },
-  "ring71": {
-    "filename": "ring71_outer_lab_r1.bin",
-    "size_bytes": 7776,
-    "sha256": "a4836519f6a29d1c97669a786495412d667d82b56fff28e4f6fd678b08ddd97b",
-    "n0": 16,
-    "delta0": "<= 1.0045",
-    "total_steps": 34,
-    "max_step_cu": 915031,
-    "total_verify_cu": 23154369,
-    "upload_chunks": 9,
-    "close_cu": 591,
-    "phases": [
-      {
-        "name": "InitLane",
-        "steps": [
-          0,
-          1
-        ],
-        "cu_min": 350054,
-        "cu_max": 353146,
-        "desc": "XofRng lane expansion (8 rings/step) + ProofBuffer freeze & buffer_digest commit"
-      },
-      {
-        "name": "InitAndJl",
-        "steps": [
-          2,
-          2
-        ],
-        "cu_min": 359635,
-        "cu_max": 359635,
-        "desc": "olab/plan, olab/t-rnd, JlMatrix seed, l2 norm bound ||p||_2^2 <= 256 B^2"
-      },
-      {
-        "name": "JlBeta",
-        "steps": [
-          3,
-          5
-        ],
-        "cu_min": 371614,
-        "cu_max": 612297,
-        "desc": "3 copies Tr(v_t) == <beta_t, p>, non-interleaved olab/jl-tr & gammas"
-      },
-      {
-        "name": "JlCombine",
-        "steps": [
-          6,
-          23
-        ],
-        "cu_min": 439289,
-        "cu_max": 915031,
-        "desc": "9 JL blocks x 2 steps/block (32 keccak_p12 quads/step + coeff_dual)"
-      },
-      {
-        "name": "FinalInit",
-        "steps": [
-          24,
-          24
-        ],
-        "cu_min": 716379,
-        "cu_max": 716379,
-        "desc": "olab/h-rnd, C_{28,9} fold challenges, zero-NTT eval_folded_rhs & expected_t"
-      },
-      {
-        "name": "FinalUnpack",
-        "steps": [
-          25,
-          25
-        ],
-        "cu_min": 470885,
-        "cu_max": 470885,
-        "desc": "Canonical Golomb-Rice unpack_l2_witness + ||z||_2^2 <= out_bound_sq"
-      },
-      {
-        "name": "FinalCols",
-        "steps": [
-          26,
-          33
-        ],
-        "cu_min": 640279,
-        "cu_max": 892749,
-        "desc": "8 columns (1 col/step) + 144-slot CRT reductions & final equality checks -> vfhe_verified = 1"
-      }
-    ]
-  }
+  "p61": "2287828610704211969",
+  "settled_root": "b5dedbde05e909ab38931567af064df046b29f301927b1f03734ecc3651f7745",
+  "bytes_base64": "AAAAAAAAAAAAAAAAAAAAAPDlU4/KbFPbKiZKVFfmB2ujReNzhX1+0tTHqHAuLf4F3JIL5JG68RJAGyGrIJRBDsuOkIN+u9gd8IA0W3FoMArHXdPqXIgLFXFHKMnCIz4GQmecmhcRaxu8ZTWj3S1OBqHcLpHmYDYeBlPOhafMigDpmtCNgXAKFk0spij9NfQTRaHt/fjQgwU5eUOJB9rJCY7ysVVGOx4bytHqRAoQMwxbpnEHHtsNHNYvF4k9KjkaJAWs16mB1BIs6OWu6SWlEfXRB6ts7Hy42syvktFc7zCDK6H0wgp11oh8CBb7k5VCfoktCDmPYb11BD6hViw25CbKuDARmBgflUGuRX2k2bW5upZ+w8beColJ1qmxMy8F4ZC8P6lp+BdkNu44aFzCF473w7dhAeoKIpgRR2vk4xbfh8yZLDllFOKyrXlP/VAVriyHQVwsNxJS5zN4xu3MHRg22Ldxi5QIbl129Yx0cRhARrD+mgSAH5u8J96FpPEBTggAiJ4Rvg3zUrEkhMW3CSZBqbCyQL0FR2JLxOxpggbFJu5einjZD2wFXFyizuoGSwn7EgJe+XIwkc5QhMAVTnfOXnR+5ZbqGsDIXfsIFAMnl+NnN3383rPUodLtp5M/sCgM/GOsKK3EpquvDP4FTmyyXZ2qfu8BOJsIqy04TwxW4LI82NquCa5I3WsmO40drapoXUF2ih9uIMbv0fedAuEQl8u7ta8PY+cc49LUIASz9kktvXISD6nF/QGSRWgBL3ovPr7p/BkxGF3f863YGACsXHHAPLsHjUbdeRNW5gIUkURcTDMlAkTbY5ZxKtUJgRjlRy/ktB3lbZ2y1WvEHhnUZcnLBdIcaRK+9HMLMAccoyO1IP/H3DsoSPb7atnCLrgGCXFySSEic7q2b2y6T1Gxq7pgFU/P1bhJ4pC/CEC86oPNvrnBnoMiDbajTVIuWuAaQcKOWtEsrdTMmrLnhcge92P8YCLKu1lpZV56U4E4W/PJfvCLIaBZs+cs+/dOi75g4ZE3qYKYC/WMFgtpfCtrioW+KUXiPuEakSXMcpCVaeNj4dUGsVHECwVddy2PgjX6a/48pBMt9WmRwdu3GZPYycEsVVfc8tfloiM+6DuIrl7sXUbHOVXyl6ZfIWNBpI8dVCv7/U/JZb2T3tqfcXTrWRobaqR/PQhO2Jz+TdTqnjQaH0uLyzgjbnNkesmWHYMlT3YZr5bgsQOKegc+TUiiUY7wYD/bBnWns3pBCgfQ2m9XZ5qe+RXLKXp+OBZzT1fljoYYw75Lb5dFnDp77BQ6zvZzs5IxUOqvDQ5ZT9QNbkTgNqB0IgbPjVMgwnkNe1Wujbg8gHO0t2diSwN5rQFkjUb/GrtML+S2RU5sbth2/Ul5WR8oTQxv9n5/e3YsdqcfMT5Zm+fF7vLDwF4zAA==",
+  "committee": [
+    "2b6b8a85be2945e23ee11a9125cc72909569e363e1d506b151c40b055d772d8f",
+    "8235fa6bfe3ca4132df56991c1dbb71993d8c9c12c5557dcf2d7e5a2233ee83b",
+    "88ae5eec5d46c73955f297a65f216341a48f1d542bfbfd4fc965bd93deda9f71"
+  ],
+  "realm": 0,
+  "target": 0
+},
+  "ring71":{
+  "filename": "ring71_outer_lab_r1.bin",
+  "size_bytes": 7776,
+  "sha256": "a4836519f6a29d1c97669a786495412d667d82b56fff28e4f6fd678b08ddd97b",
+  "n0": 16,
+  "delta0": "<= 1.0045",
+  "total_steps": 22,
+  "max_step_cu": 966125,
+  "total_verify_cu": 15185490,
+  "upload_chunks": 9,
+  "close_cu": 21715,
+  "phases": [
+    {
+      "name": "InitLane",
+      "steps": [
+        0,
+        1
+      ],
+      "cu_min": 272262,
+      "cu_max": 659896,
+      "desc": "XofRng lane expansion (8 rings/step) + ProofBuffer freeze & buffer_digest commit"
+    },
+    {
+      "name": "InitAndJl",
+      "steps": [
+        2,
+        2
+      ],
+      "cu_min": 324926,
+      "cu_max": 324926,
+      "desc": "olab/plan, olab/t-rnd, JlMatrix seed, l2 norm bound ||p||_2^2 <= 256 B^2"
+    },
+    {
+      "name": "JlBeta",
+      "steps": [
+        3,
+        5
+      ],
+      "cu_min": 298453,
+      "cu_max": 518034,
+      "desc": "3 copies Tr(v_t) == <beta_t, p>, non-interleaved olab/jl-tr & gammas"
+    },
+    {
+      "name": "JlCombine",
+      "steps": [
+        6,
+        14
+      ],
+      "cu_min": 618155,
+      "cu_max": 966125,
+      "desc": "One JL block per transaction."
+    },
+    {
+      "name": "FinalInit",
+      "steps": [
+        15,
+        15
+      ],
+      "cu_min": 436151,
+      "cu_max": 436151,
+      "desc": "olab/h-rnd, C_{28,9} fold challenges, zero-NTT eval_folded_rhs & expected_t"
+    },
+    {
+      "name": "FinalUnpack",
+      "steps": [
+        16,
+        16
+      ],
+      "cu_min": 425715,
+      "cu_max": 425715,
+      "desc": "Canonical Golomb-Rice unpack_l2_witness + ||z||_2^2 <= out_bound_sq"
+    },
+    {
+      "name": "FinalCols",
+      "steps": [
+        17,
+        21
+      ],
+      "cu_min": 471514,
+      "cu_max": 858879,
+      "desc": "CRT reductions and final equality checks."
+    }
+  ],
+  "step_cu": [
+    659896,
+    272262,
+    324926,
+    303845,
+    298453,
+    518034,
+    882963,
+    966125,
+    965769,
+    965460,
+    965111,
+    964750,
+    964429,
+    964030,
+    618155,
+    436151,
+    425715,
+    858879,
+    840022,
+    840211,
+    471514,
+    678790
+  ]
+}
 };

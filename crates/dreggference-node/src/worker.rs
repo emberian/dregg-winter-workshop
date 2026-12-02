@@ -168,7 +168,11 @@ impl<I: InferenceBackend, B: PeerShareBus> WorkerNode<I, B> {
                         _ => continue,
                     };
                     let model = chain.fetch_model(&self.program_id, job.model_id)?;
-                    if self.admissibility.check_model(&model).is_err() {
+                    if self
+                        .admissibility
+                        .check_with_weights(&model, self.backend.matrix_weights())
+                        .is_err()
+                    {
                         report.models_rejected.push((job.job_id, job.model_id));
                         continue;
                     }

@@ -62,6 +62,10 @@ pub struct InferenceOutput {
 }
 
 pub trait InferenceBackend: Send + Sync {
+    fn matrix_weights(&self) -> Option<&Ptq1MatrixWorker> {
+        None
+    }
+
     /// Only explicitly supported operations can be dispatched by an untrusted worker.
     fn public_operation(&self) -> PublicOperation {
         PublicOperation::OwnerOnly
@@ -373,6 +377,45 @@ impl Ptq1MatrixWorker {
         Ok(build_merkle_tree(&w_leaves, node_hash))
     }
 
+    /// Admit a model from the locally installed tiles using the same opening checks as a remote registry.
+    pub fn verify_registered_weights(
+        &self,
+        model: &dreggference_wire::protocol::ModelRecord,
+        gate: &mut crate::admissibility::ModelAdmissibilityGate,
+    ) -> Result<(), crate::admissibility::AdmissibilityError> {
+        use crate::admissibility::AdmissibilityError;
+        if model.dim_k as usize != PTJ1_K
+            || model.dim_r as usize != PTJ1_GROUP
+            || model.dim_n != self.n_cols
+            || model.dim_m != self.m_rows
+        {
+            return Err(AdmissibilityError::MalformedOpening);
+        }
+        let tree = self
+            .weight_tree()
+            .map_err(|_| AdmissibilityError::MalformedOpening)?;
+        if tree.last().and_then(|v| v.first()) != Some(&model.ptq1_merkle_root) {
+            return Err(AdmissibilityError::MerkleRootMismatch(model.model_id));
+        }
+        let width = self.n_cols as usize / PTJ1_GROUP;
+        for (i, tile) in self.weight_tiles.chunks_exact(PTJ1_TILE_BYTES).enumerate() {
+            let (blocks, scales) = tile.split_at(PTJ1_GROUP * PTQ1_BLOCK_BYTES);
+            let path = tree
+                .iter()
+                .take(tree.len() - 1)
+                .enumerate()
+                .map(|(depth, level)| level[(i >> depth) ^ 1])
+                .collect();
+            let opening = dreggference_wire::pouw::Ptq1WeightOpening {
+                blocks: blocks.to_vec(),
+                q: scales.iter().map(|&v| v as i8).collect(),
+                path,
+            };
+            gate.verify_and_admit_ptq1_block(model, i / width, i % width, &opening)?;
+        }
+        gate.check_model(model)
+    }
+
     pub fn weight_root(&self) -> Result<[u8; 32], InferenceError> {
         Ok(self
             .weight_tree()?
@@ -508,6 +551,10 @@ impl Ptq1MatrixWorker {
 }
 
 impl InferenceBackend for Ptq1MatrixWorker {
+    fn matrix_weights(&self) -> Option<&Ptq1MatrixWorker> {
+        Some(self)
+    }
+
     fn public_operation(&self) -> PublicOperation {
         PublicOperation::MaskedMatrix
     }
