@@ -1268,9 +1268,12 @@ impl SecretKey {
 
     /// Uniform ternary secret domain-separated by `tag` (e.g. the plaintext modulus `t`, so distinct `t`
     /// instances never share `(s, a, e)` even under `SeedSource::FixedForBenchmark`).
+    /// Backed by a durable on-disk [`RowLedger`] for non-benchmark (`OsEntropy`) keys.
     pub fn keygen_with_tag(ring: &C127Ring, tag: u64, seeds: &SeedSource) -> Self {
         let s = Self::sample_uniform_coeffs(ring, tag, seeds);
-        Self::from_coeffs(ring, s)
+        let id = secret_ledger_id(&s);
+        let ledger = crate::xof::key_row_budget("c127-sk", &[id], seeds.is_fixed_for_benchmark());
+        Self::from_coeffs_with_ledger(ring, s, ledger)
     }
 
     /// Production keygen backed by a durable locked [`RowLedger`] file in `dir`.
@@ -1317,12 +1320,14 @@ impl SecretKey {
         }
         zeroize_slice(&mut pos, 0u32);
         zeroize_slice(&mut seed, 0u8);
-        Self::from_coeffs(ring, s)
+        let id = secret_ledger_id(&s);
+        let ledger = crate::xof::key_row_budget("c127-sk", &[id], seeds.is_fixed_for_benchmark());
+        Self::from_coeffs_with_ledger(ring, s, ledger)
     }
 
     pub fn from_coeffs(ring: &C127Ring, s: Vec<i8>) -> Self {
         let id = secret_ledger_id(&s);
-        let ledger = RowLedger::shared("c127-sk", &id);
+        let ledger = crate::xof::key_row_budget("c127-sk", &[id], false);
         Self::from_coeffs_with_ledger(ring, s, ledger)
     }
 

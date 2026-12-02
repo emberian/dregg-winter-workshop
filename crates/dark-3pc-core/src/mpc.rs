@@ -39,36 +39,24 @@
 //! - [`Party::mul_map`] / [`Party::square`] / [`Party::matmul_pair`] / [`Party::gdn_forward_sub`]: dealer-triple
 //!   Beaver products with dealt MACs and sacrifice.
 
-use super::net::*;
+use crate::net::*;
+use crate::par::par_map;
 use dark_nonlin::aes_ggm::{AesGgm, VdpfKey};
 use dark_nonlin::field61::{fp61_add, fp61_mul, fp61_reduce128, fp61_sub, P61};
 use dark_nonlin::turboshake::turboshake128;
 use dark_nonlin::vec_spline3pc::{blend_adjacent_leaf_slots, VecSplineTable};
-use super::protocol_api;
-use protocol_api::par::par_map;
 
-#[path = "dealerfree.rs"]
 mod dealerfree;
-#[path = "vgates.rs"]
-mod vgates;
-#[path = "rnsgates.rs"]
+pub mod vgates;
 pub mod rnsgates;
-#[path = "rnsspline.rs"]
 pub mod rnsspline;
-#[path = "ring.rs"]
 pub mod ring;
-#[path = "ringmpc.rs"]
-pub(super) mod ringmpc;
+pub mod ringmpc;
 pub use ringmpc::{client_masked_input_r, client_verify_output_macs_r};
 #[allow(unused_imports)]
-pub(crate) use vgates::interp_coeffs;
-#[path = "pcgcorr.rs"]
+pub use vgates::interp_coeffs;
 mod pcgcorr;
-#[path = "dfgates.rs"]
 mod dfgates;
-#[path = "coheld5.rs"]
-pub mod coheld5;
-#[path = "rss.rs"]
 pub mod rss;
 
 pub const STAT_BITS: u32 = 40;
@@ -92,11 +80,11 @@ fn madd(a: u64, b: u64) -> u64 {
     fp61_add(a, b)
 }
 
-pub(super) fn vadd(a: &[u64], b: &[u64]) -> Vec<u64> {
+pub fn vadd(a: &[u64], b: &[u64]) -> Vec<u64> {
     a.iter().zip(b).map(|(&x, &y)| fp61_add(x, y)).collect()
 }
 
-pub(super) fn vsub(a: &[u64], b: &[u64]) -> Vec<u64> {
+pub fn vsub(a: &[u64], b: &[u64]) -> Vec<u64> {
     a.iter().zip(b).map(|(&x, &y)| fp61_sub(x, y)).collect()
 }
 
@@ -368,6 +356,12 @@ impl Party {
     }
 
     pub fn fire(&mut self, class: &str) -> bool {
+        #[cfg(not(any(test, feature = "fault-injection")))]
+        {
+            let _ = class;
+            false
+        }
+        #[cfg(any(test, feature = "fault-injection"))]
         if !self.tamper_fired && self.tamper.as_deref() == Some(class) {
             self.tamper_fired = true;
             eprintln!("custodian {}: TAMPER {class} (call {})", self.id, self.call);
@@ -379,6 +373,39 @@ impl Party {
 
     pub fn tamper_fired(&self) -> bool {
         self.tamper_fired
+    }
+
+    /// Current monotonic protocol call index.
+    pub fn call_counter(&self) -> u64 {
+        self.call
+    }
+
+    /// Pairwise 32-byte seed shared with custodian `j` (`j != self.id`).
+    pub fn pair_seed(&self, j: usize) -> [u8; 32] {
+        assert_ne!(j, self.id);
+        self.pair[j]
+    }
+
+    /// Authenticated sharing of a value both `holders` know, without communication: `holders[0]` takes the value
+    /// as its share with MAC share `(Delta_j + Delta_k) v`, `holders[1]` takes MAC share `Delta_i v`, the third
+    /// custodian zero.
+    pub fn auth_known(&self, holders: [usize; 2], v: Option<&[u64]>, n: usize) -> Au {
+        let (i, j) = (holders[0], holders[1]);
+        assert!(i != j && i < 3 && j < 3);
+        let k = 3 - i - j;
+        let me = self.id;
+        assert_eq!(v.is_some(), me != k, "custodian {me}: pair-known value held by the wrong custodians");
+        if me == k {
+            return Au::zeros(n);
+        }
+        let v = v.unwrap();
+        assert_eq!(v.len(), n);
+        if me == i {
+            let kij = fp61_add(self.dk[j], self.dk[k]);
+            Au { v: v.to_vec(), m: v.iter().map(|&x| fp61_mul(kij, x)).collect() }
+        } else {
+            Au { v: vec![0; n], m: v.iter().map(|&x| fp61_mul(self.dk[i], x)).collect() }
+        }
     }
 
     fn next_call(&mut self) -> u64 {

@@ -41,7 +41,7 @@ use crate::proof_freivalds::{
     SettledRelation, SettledStatement, SettlementMismatch, WinningTileProof, M61,
 };
 use crate::subring_ct_pt::JointRoundParams;
-use crate::xof::{ds, BatchCounter, Digest, FieldStream, SeedSource, Ts};
+use crate::xof::{ds, BatchCounter, Digest, SeedSource, Ts};
 use hfhss_benches::{add_p61, reduce_p61_u128, B61Ext5, P61};
 use std::time::Instant;
 
@@ -401,6 +401,10 @@ impl Mlwe5Key {
         self.rows_used.used()
     }
 
+    pub fn is_durable(&self) -> bool {
+        self.rows_used.is_durable()
+    }
+
     pub fn batches_issued(&self) -> u64 {
         self.batches.issued()
     }
@@ -607,22 +611,21 @@ pub fn distributed_decrypt5(
         h.absorb(&base).absorb(b"mlwe5/dec-mask").absorb(&ct.seed_a).absorb_u64(ct.batch);
         h.digest()
     };
-    let mut out = vec![[0u64; 3]; t_tok * n];
-    par_chunks_mut(&mut out, 64, |blk, chunk| {
-        let mut hq = Ts::new(ds::NOISE);
-        hq.absorb(&mask_seed).absorb(b"mlwe5_dist_q_blk").absorb_u64(blk as u64);
-        let mut stq: FieldStream = hq.reader();
-        let mut hp = Ts::new(ds::NOISE);
-        hp.absorb(&mask_seed).absorb(b"mlwe5_dist_po2_blk").absorb_u64(blk as u64);
-        let mut stp = hp.reader();
-        for (off, dst) in chunk.iter_mut().enumerate() {
-            let idx = blk * 64 + off;
-            // Settled `|Y5| <= H5 < Q5`.
+    let len = t_tok * n;
+    let u0: Vec<u64> = (0..len)
+        .map(|idx| {
             let y = small_res(y5_active[idx], Q5);
-            let u_arr = [jr.offset_share0(add_q5(y, neg_au[0][idx])), neg_au[1][idx], neg_au[2][idx]];
-            *dst = jr.round_authenticated(idx, u_arr, &mut stq, &mut stp);
-        }
-    });
+            jr.offset_share0(add_q5(y, neg_au[0][idx]))
+        })
+        .collect();
+    let td_params = jr.to_threshold_params().expect("valid Q5 threshold decrypt params");
+    let out = crate::threshold_decrypt::networked_round_phase_shares_3pc(
+        &td_params,
+        [&u0, &neg_au[1], &neg_au[2]],
+        true,
+        &mask_seed,
+    )
+    .expect("networked 3PC Ext2 threshold rounding failed");
     Ok((out, party_ms, tr.elapsed().as_secs_f64() * 1e3))
 }
 
@@ -1223,11 +1226,15 @@ mod tests {
         let z = lift_quotient(&b_c, t_tok, &w, &y5);
         let tok = settle_q5_lift(&b_c, &w, &y5, &z, t_tok, &[3u8; 32]).expect("honest lift settles");
         let (sh, _, _) = distributed_decrypt5(&ct, &hints, &tok, &w, &plan, &seeds).expect("own token");
-        for idx in 0..t_tok * n {
-            let (t, j) = (idx / n, idx % n);
-            let want: i64 = (0..k).map(|kk| x[t * k + kk] * w.w[kk * n + j] as i64).sum();
-            let s = sh[idx].iter().fold(0u64, |a, &v| add_p61(a, v));
-            assert_eq!(if s > P61 / 2 { -((P61 - s) as i64) } else { s as i64 }, want);
+        let (sh2, _, _) = distributed_decrypt5(&ct, &hints, &tok, &w, &plan, &seeds).expect("own token");
+        assert_ne!(sh, sh2, "networked 3PC threshold rounding must freshly re-randomize output shares per run");
+        for dec in [&sh, &sh2] {
+            for idx in 0..t_tok * n {
+                let (t, j) = (idx / n, idx % n);
+                let want: i64 = (0..k).map(|kk| x[t * k + kk] * w.w[kk * n + j] as i64).sum();
+                let s = dec[idx].iter().fold(0u64, |a, &v| add_p61(a, v));
+                assert_eq!(if s > P61 / 2 { -((P61 - s) as i64) } else { s as i64 }, want);
+            }
         }
         let got = [
             digest_words(key.shares.iter().flatten().map(|&v| v as u64)),
@@ -1235,7 +1242,6 @@ mod tests {
             digest_words(ct.b_body.iter().copied()),
             digest_words(hints.iter().flat_map(|h| h.u.iter().map(|&v| v as u64))),
             digest_words(z.iter().map(|&v| v as u64)),
-            digest_words(sh.iter().flatten().copied()),
         ];
         let want = [
             "7ecca1bbafd40767e83ee92c99e884e1703ec21f4b4d1e293afa78a4c57b3df9",
@@ -1243,7 +1249,6 @@ mod tests {
             "491509c0011671dbfc272d0a1f098d8b84204cde46682c97120b1f7c97d31468",
             "2df17686624b07cd12640f638c724279ce9954bd988f6c630a6b2b4bc7a28629",
             "ba523afc8746429d0edd5ff3f6ca9997980c15ad6b56163e2c1274f33c2de326",
-            "d1e6ce029b38dc6d5bf8e8a922899b1157454a4324155369395af09b2d36d740",
         ];
         assert_eq!(got, want);
     }

@@ -1,0 +1,17 @@
+[package]
+name = "dark-3pc-core"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "Apache-2.0 OR MIT"
+description = "Shared audited 3-party active-malicious MPC core over F_p61 and Z_{p61 * m61} with Ext2 MACs"
+
+[dependencies]
+dark-nonlin = { path = "../dark-nonlin" }
+
+[features]
+default = []
+fault-injection = []
+# Measurement-only stubs for dealer-free Amdahl gate studies (env BONSAI3P_STUBS).
+# Insecure; never enabled by default.
+measure_stubs = []

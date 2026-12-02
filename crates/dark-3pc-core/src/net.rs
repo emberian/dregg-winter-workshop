@@ -381,6 +381,55 @@ pub fn dec_u64(b: &[u8]) -> Result<Vec<u64>, WireError> {
     Ok(words)
 }
 
+/// Canonical `Fp61` wire decoder (`x < P61`).
+pub fn dec_fp61(b: &[u8]) -> Result<Vec<u64>, WireError> {
+    dec_u64(b)
+}
+
+/// Canonical `Fm61` (`M61 = 2^61 - 1`) wire decoder (`x < M61`).
+pub fn dec_m61(b: &[u8]) -> Result<Vec<u64>, WireError> {
+    let words = dec_words(b)?;
+    if words.iter().any(|&x| x >= dark_nonlin::rns_trunc::M61) { return Err(WireError::UnreducedElement); }
+    Ok(words)
+}
+
+/// Read 32 fresh bytes from `/dev/urandom`.
+pub fn urandom32() -> [u8; 32] {
+    let mut b = [0u8; 32];
+    std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).expect("urandom");
+    b
+}
+
+/// Parse `--flag VALUE` from a CLI argument slice.
+pub fn arg(args: &[String], k: &str) -> Option<String> {
+    args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned()
+}
+
+/// Apply comma-separated `--weaken` check overrides (compiled ONLY under `fault-injection`).
+#[cfg(feature = "fault-injection")]
+pub fn apply_weaken_flags(checks: &mut crate::mpc::Checks, ws: &str) -> Result<(), String> {
+    for w in ws.split(',') {
+        match w {
+            "mac" => checks.mac = false,
+            "sacrifice" => checks.sacrifice = false,
+            "dual" => checks.dual = false,
+            "range" => checks.range = false,
+            "bind" => checks.bind = false,
+            "bits" => checks.bits = false,
+            "freivalds" => checks.freivalds = false,
+            "fingerprint" => checks.fingerprint = false,
+            "settle" => checks.settle = false,
+            "msg" => checks.msg = false,
+            "digest" | "digest_labels" => checks.digest_labels = false,
+            "pcg_verify" => checks.pcg_verify = false,
+            "rss_mask" => checks.rss_mask = false,
+            "pcg_order" => checks.pcg_order = false,
+            _ => return Err(format!("unknown --weaken {w}")),
+        }
+    }
+    Ok(())
+}
+
 // The synchronous MPC primitives run in one dedicated worker per session.
 // On invalid input unwind the complete worker, dropping its channels before reporting the error.
 pub fn wire_value<T>(result: Result<T, WireError>) -> T {
@@ -530,5 +579,9 @@ mod frame_length_tests {
         assert!(run_wire_session(|| Ok(dec_w(&[], 0))).is_err());
         assert!(run_wire_session(|| Ok(dec_bits(&[0], 9))).is_err());
         assert!(run_wire_session(|| Ok(dec_bits(&[0, 0], 8))).is_err());
+        assert_eq!(dec_fp61(&dark_nonlin::field61::P61.to_le_bytes()), Err(WireError::UnreducedElement));
+        assert_eq!(dec_m61(&dark_nonlin::rns_trunc::M61.to_le_bytes()), Err(WireError::UnreducedElement));
+        assert_eq!(dec_fp61(&(dark_nonlin::field61::P61 - 1).to_le_bytes()), Ok(vec![dark_nonlin::field61::P61 - 1]));
+        assert_eq!(dec_m61(&(dark_nonlin::rns_trunc::M61 - 1).to_le_bytes()), Ok(vec![dark_nonlin::rns_trunc::M61 - 1]));
     }
 }

@@ -6,14 +6,13 @@
 //! C++ test regenerates from the same xorshift: `A` 41-bit signed integers, `B` ternary. Per plane: the `E_R` block 0
 //! head, the denoised `C = A B mod p`, best ticket and winner count for `ProductTile` and `RunningSum`, the stacked-`H`
 //! cheater's best and winners, and the winning-tile proof coordinates. The `"jr"` section holds joint-rounding vectors
-//! (`JointRoundParams::round_authenticated` over the per-64-entry dealer streams of the distributed decryption).
+//! (`NetworkedExt2Custodian` 3-party smudging-free threshold rounding over `Q`).
 
 use dark_pouw::cheater::{solve_plane_honest, solve_plane_stacked_cheater};
 use dark_pouw::field::Prime;
 use dark_pouw::pouw::{noise_block, DigestMode, Dims, Header, Job, Kind, TranscriptMode};
 use dark_pouw::proof_freivalds::{prove_winning_tile, verify_winning_tile};
 use dark_pouw::subring_ct_pt::JointRoundParams;
-use dark_pouw::xof::{ds, Ts};
 
 struct Xs(u64);
 impl Xs {
@@ -81,25 +80,25 @@ fn main() {
     }
 
     // Joint rounding: Q = 251 * 241 * 239 * 233 * 229 * 227 * 223, Delta = 2^22, m_bias = 10^6; u shares from the
-    // same xorshift continued; dealer streams per 64 entries keyed by a fixed mask seed.
+    // same xorshift continued; rounded through real 3-role networked `NetworkedExt2Custodian`.
     let q: u64 = [251u64, 241, 239, 233, 229, 227, 223].iter().product();
     let jr = JointRoundParams::new(q, 22, 1_000_000);
+    let td = jr.to_threshold_params().expect("valid 7-prime threshold params");
     let mask_seed = [0x6du8; 32];
     let entries = 192usize;
-    let mut rows = Vec::new();
-    for blk in 0..entries.div_ceil(64) {
-        let mut hq = Ts::new(ds::NOISE);
-        hq.absorb(&mask_seed).absorb(b"cmlwe_dist_qpt6_blk").absorb_u64(blk as u64);
-        let mut stq = hq.reader();
-        let mut hp = Ts::new(ds::NOISE);
-        hp.absorb(&mask_seed).absorb(b"cmlwe_dist_po2_blk").absorb_u64(blk as u64);
-        let mut stp = hp.reader();
-        for idx in blk * 64..((blk + 1) * 64).min(entries) {
-            let u = [g.next() % q, g.next() % q, g.next() % q];
-            let o = jr.round_authenticated(idx, u, &mut stq, &mut stp);
-            rows.push(format!("[{},{},{},{},{},{}]", u[0], u[1], u[2], o[0], o[1], o[2]));
-        }
+    let mut u0 = Vec::with_capacity(entries);
+    let mut u1 = Vec::with_capacity(entries);
+    let mut u2 = Vec::with_capacity(entries);
+    for _ in 0..entries {
+        u0.push(g.next() % q);
+        u1.push(g.next() % q);
+        u2.push(g.next() % q);
     }
+    let rounded = dark_pouw::threshold_decrypt::networked_round_phase_shares_3pc(&td, [&u0, &u1, &u2], true, &mask_seed)
+        .expect("networked 3PC Ext2 threshold rounding");
+    let rows: Vec<String> = (0..entries)
+        .map(|i| format!("[{},{},{},{},{},{}]", u0[i], u1[i], u2[i], rounded[i][0], rounded[i][1], rounded[i][2]))
+        .collect();
 
     let json = format!(
         "{{\"m\":{m},\"k\":{k},\"n\":{n},\"r\":128,\"root\":\"{}\",\"w_registered_root\":\"{}\",\"transcript_subtiles\":{},\"planes\":[{}],\n\"jr\":{{\"q\":{q},\"delta_bits\":22,\"m_bias\":1000000,\"mask_seed\":\"{}\",\"entries\":[{}]}}}}\n",

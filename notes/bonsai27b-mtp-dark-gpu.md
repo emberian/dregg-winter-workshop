@@ -51,11 +51,12 @@ Before: the client subtracted the three custodian partials from the miner output
 phase `Delta Z + E W`.
 
 Now (`DPW_COMBINE=3pc`, default) each custodian reduces its own partials `G_p W` by CRT to a share of the phase mod `Q`
-(custodian 0 adds the miner's `Y` and the public offset), and the rotating-dealer joint rounding of this crate
-(`JointRoundParams::round_entry`, same dealer streams and masks; the C++ port matches it on the vectors) turns the three
-shares into `F_p61` shares of `Z = X W_int`. Its exactness window is `|e W| < Delta / 4`, half the single-party
-rounding's, so the 3-party parameters double `Delta` (`Delta > 12 K L`); every Bonsai `K` still fits in 7 planes. The
-client sums the three shares because the rest of the llama.cpp forward is cleartext at the client.
+(custodian 0 adds the miner's `Y` and the public offset), and the zero-dealer 3-custodian `Ext2` smudging-free threshold
+rounding of this crate (`NetworkedExt2Custodian` / `networked_round_phase_shares_3pc`, replacing the legacy semi-honest
+`JointRoundParams::round_entry`) turns the three shares into `F_p61` shares of `Z = X W_int`. Its exactness window is
+`|e W| <= Delta / 4`, half the single-party rounding's, so the 3-party parameters double `Delta` (`Delta > 12 K L`); every
+Bonsai `K` still fits in 7 planes. The client sums the three shares because the rest of the llama.cpp forward is cleartext
+at the client.
 
 ### 2.5 Per-call CPU work around the GPU
 
@@ -76,7 +77,7 @@ residues, roots, tickets and shares; covered by the checks in section 3):
 | Check | Where | Result |
 |---|---|---|
 | C++ miner vs this crate: root, `E_R`, `C`, best ticket and coordinates, winners, sub-tiles, RunningSum, stacked cheater, proof, tampered proof | `llama-dark-pouw-test` on `dpw_cpp_vectors` at `M = 128, 48, 16` | all equal |
-| C++ joint rounding vs `JointRoundParams::round_entry` | same, 192 entries | all equal |
+| Historical C++ joint rounding vs legacy `JointRoundParams::round_entry` (superseded in Rust by `NetworkedExt2Custodian`) | same, 192 entries | all equal |
 | Cached-suffix Merkle build vs full build | same | same root and paths |
 | Vulkan transcript vs CPU miner, real `blk.0` gate and down, `T = 1, 4, 16, 64, 128` | `llama-dark-pouw-bench` on the i9-12900 + RX 6750 XT | bit-exact |
 | Short last row tile in the crate | `short_last_row_tile_transcript_product_cheater_and_proof` | passes; #falsifier: a sub-tile row past `M` is rejected |

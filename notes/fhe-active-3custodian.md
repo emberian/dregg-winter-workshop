@@ -12,7 +12,7 @@ Results:
 - `validation/results/fhe_active_malicious_suite.json` (standalone)
 - `validation/results/fhe_active_bench.json` and `fhe_active_bench_epyc_milan.json`
 
-Scheme: `Q5 = 251 * 241 * 239 * 233 * 229`, `d_LWE = 2048`, as in `dark_pouw::bonsai_ternary_pouw`. Threat model: three custodians, at most one malicious, security with abort. The miner is untrusted too.
+Scheme: `Q5 = 251 * 241 * 239 * 233 * 229`, `d_LWE = 2560` (upgraded from historical `2048`), as in `dark_pouw::bonsai_ternary_pouw`. Threat model: three custodians, at most one malicious, security with abort. The miner is untrusted too.
 
 ## 1. What the semi-honest path allowed
 
@@ -126,14 +126,14 @@ If a deployment ever needs keys that are not pair-derived (custodians outside a 
 
 ### Security estimate for the pair-derived sampler (`spikes/coheld5_lwe_estimate.py`)
 
-The driver reuses the distributions and attacks of `spikes/compact_mlwe_lwe_estimate.py` with the component counts of `coheld5`: key components `+-1` w.p. `1/6`, noise components `+-1` w.p. `1/8`. `q = Q5`, `d_LWE = 2048`, sample cap `2^16`.
+The driver reuses the distributions and attacks of `spikes/compact_mlwe_lwe_estimate.py` with the component counts of `coheld5`: key components `+-1` w.p. `1/6`, noise components `+-1` w.p. `1/8`. `q = Q5`, `d_LWE = 2560`, sample cap `2^16`.
 
 | view | components | `sigma_s^2` | `sigma_e^2` | `P(s = 0)` | primal | dual | hybrid | min classical / quantum |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| one corrupt custodian | 2 | 0.667 | 0.500 | 0.500 | 141.6 | 141.3 | 139.7 | **139.7 / 125.9** |
-| outsider (miner, ciphertext only) | 6 | 2.000 | 1.500 | 0.284 | 149.2 | 148.9 | not run | 148.9 / 135.2 (primal, dual); >= 139.7 / 125.9 by reduction |
+| one corrupt custodian | 2 | 0.667 | 0.500 | 0.500 | 190.4 | 189.8 | 187.6 | **187.6 / 168.6** |
+| outsider (miner, ciphertext only) | 6 | 2.000 | 1.500 | 0.284 | 200.3 | 199.7 | not run | 199.7 / 181.3 (primal, dual); >= 187.6 / 168.6 by reduction |
 
-The one-corrupt view is the semi-honest one exactly (same component laws), so it reproduces the pinned 139.7 / 125.9 bits of `bonsai_ternary_pouw`. The hybrid's probability-order enumeration is infeasible for the outsider's 13-point secret law, so the outsider row bounds it by a reduction instead. Adding `A S_k + E_k` for fresh samples of the four components a corrupt custodian knows maps a one-corrupt instance to an outsider instance with exactly the outsider distribution. So every outsider attack is a one-corrupt attack. The security of the path is the one-corrupt figure. Its quantum value is below 128 bits, as the module doc of `bonsai_ternary_pouw` already states; this is not new with pair derivation. Two colluding custodians know the key (section 2).
+The one-corrupt view is the semi-honest one exactly (same component laws), matching the deployed `187.6 / 168.6` bits at `D_LWE5 = 2560` (`Standard128` clears `>= 128` bits both classically and quantumly; the earlier `D_LWE5 = 2048` prototype stood at `139.7 / 125.9` bits). The hybrid's probability-order enumeration is infeasible for the outsider's 13-point secret law, so the outsider row bounds it by a reduction instead. Adding `A S_k + E_k` for fresh samples of the four components a corrupt custodian knows maps a one-corrupt instance to an outsider instance with exactly the outsider distribution. So every outsider attack is a one-corrupt attack. The security of the path is the one-corrupt figure. Two colluding custodians know the key (section 2).
 
 ## 7. Open
 

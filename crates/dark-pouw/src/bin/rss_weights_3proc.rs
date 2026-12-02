@@ -14,11 +14,7 @@
 
 #![allow(dead_code, unused_imports)]
 
-use dark_pouw as protocol_api;
-#[path = "bonsai27b_full_layer0_3proc/mpc.rs"]
-mod mpc;
-#[path = "bonsai27b_full_layer0_3proc/net.rs"]
-mod net;
+use dark_3pc_core::{mpc, net};
 
 use dark_nonlin::field61::{fp61_add, fp61_mul, fp61_sub, P61};
 use mpc::rss::{RssBatch, RssDeal, RssWeight};
@@ -28,17 +24,6 @@ use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::Instant;
-
-fn urandom32() -> [u8; 32] {
-    use std::io::Read;
-    let mut b = [0u8; 32];
-    std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).expect("urandom");
-    b
-}
-
-fn arg(args: &[String], k: &str) -> Option<String> {
-    args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned()
-}
 
 /// `T,K,N1+N2+...`
 #[derive(Clone, Debug)]
@@ -82,29 +67,13 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     dark_pouw::par::set_num_threads(threads);
     let t_setup = Instant::now();
     let mut net = Mesh::start(id, &dir, false).map_err(|e| format!("mesh: {e}"))?;
-    let mut pair = [[0u8; 32]; 3];
-    for j in 0..3 {
-        if j == id {
-            continue;
-        }
-        if id < j {
-            pair[j] = urandom32();
-            net.send_to(j, pair[j].to_vec(), Traffic::Offline);
-        } else {
-            pair[j].copy_from_slice(&net.recv_from(j, Traffic::Offline));
-        }
-    }
+    let pair = net.pair_seeds()?;
     let mut p = Party::new(net, pair, urandom32());
     #[cfg(feature = "fault-injection")]
     { p.tamper = arg(args, "--tamper"); }
     #[cfg(feature = "fault-injection")]
-    for w in arg(args, "--weaken").iter().flat_map(|w| w.split(',')) {
-        match w {
-            "freivalds" => p.checks.freivalds = false,
-            "mac" => p.checks.mac = false,
-            "rss_mask" => p.checks.rss_mask = false,
-            _ => return Err(format!("unknown --weaken {w}")),
-        }
+    if let Some(ws) = arg(args, "--weaken") {
+        net::apply_weaken_flags(&mut p.checks, &ws)?;
     }
     // Weights from the owner (setup).
     let mut weights = Vec::with_capacity(dims.ns.len());

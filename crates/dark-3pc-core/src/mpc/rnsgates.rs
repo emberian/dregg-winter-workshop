@@ -983,7 +983,7 @@ impl Party {
     }
 
     /// `Ext2(p61) x Ext2(m61)` authenticated shares of integers `vals` known to pair `{i, j}` (0 rounds, 0 bytes).
-    pub(super) fn pair_value_ext2(&self, i: usize, j: usize, vals: &[i128]) -> Au2Ext {
+    pub fn pair_value_ext2(&self, i: usize, j: usize, vals: &[i128]) -> Au2Ext {
         let (i, j) = (i.min(j), i.max(j));
         let k = 3 - i - j;
         let n = vals.len();
@@ -1313,7 +1313,7 @@ impl Party {
     }
 
     /// `prod_r (x - r) = 0` in both planes over `Au2Ext` (`Ext2(p61) x Ext2(m61)` MACs).
-    pub(super) fn poly_check2_ext2(&mut self, x: &Au2Ext, roots: &[i64], dealer: usize, tclass: &str, test: bool) {
+    pub fn poly_check2_ext2(&mut self, x: &Au2Ext, roots: &[i64], dealer: usize, tclass: &str, test: bool) {
         let n = x.len();
         if self.dealer_free {
             assert!(roots.len() >= 2, "poly_check2_ext2: degree {}", roots.len());

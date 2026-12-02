@@ -91,7 +91,7 @@ pub fn replicate(p: &mut Party, seeds: &mut RepSeeds, x: &Au, class: &str, delta
 /// `x a + x2 b` for `x`, `x2` (`m x k`) and `a`, `b` (`k x n`) row-major, over `Fp61`.
 pub fn gemm2_nn(x: &[u64], a: &[u64], x2: &[u64], b: &[u64], m: usize, k: usize, n: usize) -> Vec<u64> {
     assert!(x.len() == m * k && x2.len() == m * k && a.len() == k * n && b.len() == k * n);
-    let rows = dark_pouw::par::par_map(m, |i| {
+    let rows = crate::par::par_map(m, |i| {
         let mut acc = vec![0u128; n];
         let mut out = vec![0u64; n];
         for t in 0..k {

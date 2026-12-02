@@ -23,19 +23,7 @@
 //! Without `--sarvam` the weights are synthetic (`--shape`, default `256,64,16,4,64`). `--x-file`: `t x d` little-endian
 //! `f32` inputs (the post-attention RMSNorm output); default: Gaussian with standard deviation 0.5.
 
-use dark_pouw as protocol_api;
-#[allow(dead_code, unused_imports)]
-#[path = "bonsai27b_full_layer0_3proc/mpc.rs"]
-mod mpc;
-#[allow(dead_code)]
-#[path = "bonsai27b_full_layer0_3proc/net.rs"]
-mod net;
-#[allow(dead_code)]
-#[path = "dark_custodiand/ops.rs"]
-mod ops;
-#[allow(dead_code)]
-#[path = "dark_attention_3proc/rep.rs"]
-mod rep;
+use dark_3pc_core::{mpc, net, ops, rep, rep_r};
 #[path = "sarvam_moe_3proc/check.rs"]
 mod check;
 #[path = "sarvam_moe_3proc/gates.rs"]
@@ -50,8 +38,6 @@ mod pir;
 mod planes;
 #[path = "sarvam_moe_3proc/reference.rs"]
 mod reference;
-#[path = "sarvam_moe_3proc/rep_r.rs"]
-mod rep_r;
 #[path = "sarvam_moe_3proc/weights.rs"]
 mod weights;
 
@@ -66,17 +52,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::Instant;
 use weights::{MoeShape, MoeWeights};
-
-fn urandom32() -> [u8; 32] {
-    use std::io::Read;
-    let mut b = [0u8; 32];
-    std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).expect("urandom");
-    b
-}
-
-fn arg(args: &[String], k: &str) -> Option<String> {
-    args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned()
-}
 
 /// The strategy `name` in ring `R`; `pir` and `oram` only at `Fp61` ([`MoeRing::fp61_only_strategy`]).
 pub fn strategy<R: MoeRing>(name: &str) -> Result<Box<dyn ExpertAccess<R>>, String> {
@@ -174,33 +149,15 @@ fn custodian_run<R: MoeRing>(args: &[String], id: usize, dir: &Path, threads: us
     let b = bounds(args)?;
     let tabs = Tables::new(&b);
     let mut net = Mesh::start(id, dir, false).map_err(|e| format!("mesh: {e}"))?;
-    let (mut pair, mut rpair) = ([[0u8; 32]; 3], [[0u8; 32]; 3]);
-    for j in 0..3 {
-        if j == id {
-            continue;
-        }
-        if id < j {
-            pair[j] = urandom32();
-            rpair[j] = urandom32();
-            net.send_to(j, [pair[j], rpair[j]].concat(), Traffic::Offline);
-        } else {
-            let m = net.recv_from(j, Traffic::Offline);
-            pair[j].copy_from_slice(&m[..32]);
-            rpair[j].copy_from_slice(&m[32..64]);
-        }
-    }
+    let pair = net.pair_seeds()?;
+    let rpair = net.pair_seeds()?;
     let mut p = Party::new(net, pair, urandom32());
     let mut seeds = RepSeeds { id, pair: rpair, call: 0 };
     #[cfg(feature = "fault-injection")]
     { p.tamper = arg(args, "--tamper"); }
     #[cfg(feature = "fault-injection")]
-    for wk in arg(args, "--weaken").iter().flat_map(|w| w.split(',')) {
-        match wk {
-            "freivalds" => p.checks.freivalds = false,
-            "mac" => p.checks.mac = false,
-            "range" => p.checks.range = false,
-            _ => return Err(format!("unknown --weaken {wk}")),
-        }
+    if let Some(ws) = arg(args, "--weaken") {
+        net::apply_weaken_flags(&mut p.checks, &ws)?;
     }
     let inp = R::dec(&p.net.client.recv().map_err(|e| e.to_string())?)?;
     if inp.len() != t * w.sh.d {

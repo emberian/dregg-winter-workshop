@@ -52,22 +52,7 @@
 //! RMSNorm gains `g` and computes the bound from them; it checks the opened `o` against an `f64` evaluation of the
 //! same max-free softmax (and reports the error against exact softmax).
 
-// The framework modules are shared with other binaries, which use parts this one does not.
-use dark_pouw as protocol_api;
-#[allow(dead_code, unused_imports)]
-#[path = "bonsai27b_full_layer0_3proc/mpc.rs"]
-mod mpc;
-#[allow(dead_code)]
-#[path = "bonsai27b_full_layer0_3proc/net.rs"]
-mod net;
-#[allow(dead_code)]
-#[path = "dark_custodiand/ops.rs"]
-mod ops;
-#[path = "dark_attention_3proc/rep.rs"]
-mod rep;
-#[allow(dead_code)]
-#[path = "sarvam_moe_3proc/rep_r.rs"]
-mod rep_r;
+use dark_3pc_core::{mpc, net, ops, rep, rep_r};
 #[path = "dark_attention_3proc/gdn.rs"]
 mod gdn;
 #[path = "dark_attention_3proc/gdn_suite.rs"]
@@ -86,17 +71,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::Instant;
 
-fn urandom32() -> [u8; 32] {
-    use std::io::Read;
-    let mut b = [0u8; 32];
-    std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).expect("urandom");
-    b
-}
-
-fn arg(args: &[String], k: &str) -> Option<String> {
-    args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned()
-}
-
 fn custodian_main(args: &[String]) -> Result<(), String> {
     let id: usize = arg(args, "--custodian").unwrap().parse().map_err(|_| "bad --custodian")?;
     let dir = PathBuf::from(arg(args, "--dir").ok_or("--dir missing")?);
@@ -108,21 +82,8 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     }
     dark_pouw::par::set_num_threads(threads);
     let mut net = Mesh::start(id, &dir, false).map_err(|e| format!("mesh: {e}"))?;
-    let (mut pair, mut kvpair) = ([[0u8; 32]; 3], [[0u8; 32]; 3]);
-    for j in 0..3 {
-        if j == id {
-            continue;
-        }
-        if id < j {
-            pair[j] = urandom32();
-            kvpair[j] = urandom32();
-            net.send_to(j, [pair[j], kvpair[j]].concat(), Traffic::Offline);
-        } else {
-            let b = net.recv_from(j, Traffic::Offline);
-            pair[j].copy_from_slice(&b[..32]);
-            kvpair[j].copy_from_slice(&b[32..64]);
-        }
-    }
+    let pair = net.pair_seeds()?;
+    let kvpair = net.pair_seeds()?;
     let mut p = Party::new(net, pair, urandom32());
     let mut seeds = RepSeeds { id, pair: kvpair, call: 0 };
     #[cfg(feature = "fault-injection")]

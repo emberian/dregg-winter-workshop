@@ -165,7 +165,7 @@ fn coin_hash(seed: &[u8; 32]) -> [u8; 32] {
 }
 
 /// Coefficients over `Fp61` of the polynomial of degree `< points.len()` through `(x_i, y_i)` (distinct `x_i`).
-pub(crate) fn interp_coeffs(points: &[(i64, i64)]) -> Vec<u64> {
+pub fn interp_coeffs(points: &[(i64, i64)]) -> Vec<u64> {
     let n = points.len();
     let inv = |a: u64| -> u64 {
         let mut r = 1u64;
@@ -560,7 +560,7 @@ impl Party {
     }
 
     /// `prod_r (x - r) = 0` for every entry of `x` (any sharing), as a MAC-only zero test of [`Party::poly_core`].
-    pub(super) fn poly_check(&mut self, x: &Au, roots: &[i64], dealer: usize, sacrifice: bool, tclass: &str) {
+    pub fn poly_check(&mut self, x: &Au, roots: &[i64], dealer: usize, sacrifice: bool, tclass: &str) {
         self.poly_check_if(x, roots, dealer, sacrifice, tclass, true);
     }
 
@@ -592,7 +592,7 @@ impl Party {
 
     /// Authenticated `P(x) = sum_j coef_j x^j` (pair-held by `dealer`'s evaluators) from an authenticated power tuple
     /// of degree `K = coef.len() - 1`; with `sacrifice` the tuple is checked against a second one.
-    pub(super) fn poly_core(&mut self, x: &Au, coef: &[u64], dealer: usize, sacrifice: bool, tclass: &str) -> Au {
+    pub fn poly_core(&mut self, x: &Au, coef: &[u64], dealer: usize, sacrifice: bool, tclass: &str) -> Au {
         let n = x.len();
         let kk = coef.len() - 1;
         assert!(kk >= 2);

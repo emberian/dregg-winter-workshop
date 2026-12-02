@@ -86,7 +86,7 @@ pub fn replicate_r<R: Ring>(p: &mut Party, seeds: &mut RepSeeds, x: &Aw<R>, clas
 /// `x a + x2 b` for `x`, `x2` (`m x k`) and `a`, `b` (`k x n`) row-major, in ring `R` ([`super::rep::gemm2_nn`]).
 pub fn gemm2_nn_r<R: Arith>(x: &[E<R>], a: &[E<R>], x2: &[E<R>], b: &[E<R>], m: usize, k: usize, n: usize) -> Vec<E<R>> {
     assert!(x.len() == m * k && x2.len() == m * k && a.len() == k * n && b.len() == k * n);
-    let rows = dark_pouw::par::par_map(m, |i| {
+    let rows = crate::par::par_map(m, |i| {
         let mut acc = vec![R::Acc::default(); n];
         let mut out = vec![R::zero(); n];
         for t in 0..k {
