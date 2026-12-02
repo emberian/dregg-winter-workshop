@@ -222,3 +222,6 @@ import Dsig.Crypto.ZkSpine
 import Dsig.Crypto.RingSwitchSubfield
 import Dsig.Crypto.BitzZkBridge
 import Dsig.Crypto.BitzZkHvzk
+import Dsig.Automata.BuchiAndAfa
+import Dsig.Automata.RmfePacking
+import Dsig.Logic.TuAndSos
