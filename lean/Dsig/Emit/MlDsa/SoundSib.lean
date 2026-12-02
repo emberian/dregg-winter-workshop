@@ -1,4 +1,5 @@
 import Dsig.Emit.MlDsa.SoundHint
+import Dsig.Tactics.AxiomAudit
 
 /-! # SampleInBall in `mldsa65_verify`
 
@@ -6,9 +7,12 @@ import Dsig.Emit.MlDsa.SoundHint
 blocks (rows `0..263`, with done padding rows `264..511`): on row `t`, with `cur` the index being
 filled, the byte `B_t` is accepted iff `B_t ≤ cur ≤ 255` (`st_row`), and `cur` advances by one on
 acceptance. `sp` row `k` holds the byte `j_k` and sign `s_k` of the `k`-th accepted step, and
-`sp_byte` ties `j_k` to the unique accepted `st` row with `cur = 207 + k` (`sp_j`). `sib_fold`: the
-FIPS fold over the stream is `⟨256, sibSeq 49⟩`, where `sibSeq` applies the steps `(j_k, s_k)` of
-`sp`.
+`sp_byte` ties `j_k` to the unique accepted `st` row with `cur = 207 + k` (`sp_j`).
+
+The emitted 2-block descriptor connects `st`'s 8 byte-bit columns `b0..b7` to `kout` via the eight
+LogUp pulls `st_b0..st_b7` (`st_byte_bit`), and `sp`'s sign column `s` to `kout` via `p_sp_sign`
+(`sp_sign_bit`). `sib_fold_from_kout` closes the entire 2-block SampleInBall fold directly from
+`Sat DS pub wit` and the `kout` output bits without assuming `st`/`sp` rows match the stream.
 -/
 namespace Dsig.Emit.MlDsa
 
@@ -45,6 +49,72 @@ theorem find_sp_live : spTable.columns.find? (fun x => x.name == "live") =
 theorem find_sp_tag : spTable.columns.find? (fun x => x.name == "tag") =
     some (.preprocessedValues "tag" ((List.range 64).map fun i => if i < tau then 256 - tau + i else 0)) :=
   rfl
+
+theorem find_st_ba (b : Nat) (hb : b < 8) : stTable.columns.find? (fun x => x.name == s!"ba{b}") =
+    some (.preprocessedValues s!"ba{b}" ((List.range stRowsN).map fun t =>
+      if t < stLive then sibOutRow (64 + 8 * t + b) else 0)) := by
+  have : b = 0 ∨ b = 1 ∨ b = 2 ∨ b = 3 ∨ b = 4 ∨ b = 5 ∨ b = 6 ∨ b = 7 := by omega
+  rcases this with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rfl
+
+theorem find_sp_sa : spTable.columns.find? (fun x => x.name == "sa") =
+    some (.preprocessedValues "sa" ((List.range 64).map fun i => if i < tau then sibOutRow i else 0)) := rfl
+
+private theorem find_kout_i_sib : koutTable.columns.find? (fun x => x.name == "i") =
+    some (.preprocessedIndex "i") := rfl
+
+/-! ## Packed bits -/
+
+/-- `Σ_j 2^j [e c_j = 1]`. -/
+def packNat (e : String → Int) : List String → Nat
+  | [] => 0
+  | c :: cs => (if e c = 1 then 1 else 0) + 2 * packNat e cs
+
+theorem packFrom_eval (e : String → Int) : ∀ (cs : List String) (s : Nat),
+    (∀ c ∈ cs, e c = 0 ∨ e c = 1) → evalZAdd e (packFrom s cs) = ((2 ^ s * packNat e cs : Nat) : Int)
+  | [], s, _ => by simp [packFrom, evalZAdd, packNat]
+  | c :: cs, s, h => by
+    have ih := packFrom_eval e cs (s + 1) (fun c' hc' => h c' (List.mem_cons_of_mem _ hc'))
+    simp only [packFrom, evalZAdd, evalZ, evalZMul, Int.mul_one, ih, packNat]
+    rcases h c (List.mem_cons_self ..) with hc | hc <;> simp [hc, Nat.pow_succ] <;> push_cast <;>
+      simp only [Int.mul_add, Int.mul_assoc, Int.mul_comm, Int.mul_left_comm] <;> omega
+
+theorem packL_eval (e : String → Int) (cs : List String) (h : ∀ c ∈ cs, e c = 0 ∨ e c = 1) :
+    evalZ e (packL cs) = (packNat e cs : Int) := by
+  simp only [packL, evalZ, packFrom_eval e cs 0 h, Nat.pow_zero, Nat.one_mul]
+
+theorem packNat_testBit (e : String → Int) : ∀ (cs : List String) (j : Nat),
+    (packNat e cs).testBit j = (decide (j < cs.length) && decide (e (cs.getD j "") = 1))
+  | [], j => by simp [packNat, Nat.zero_testBit]
+  | c :: cs, j => by
+    have ih := packNat_testBit e cs
+    have e2 : packNat e (c :: cs) = 2 ^ 1 * packNat e cs + (if e c = 1 then 1 else 0) := by
+      simp only [packNat]; omega
+    rw [e2, Nat.testBit_two_pow_mul_add _ (by split <;> decide)]
+    cases j with
+    | zero => by_cases hc : e c = 1 <;> simp [hc]
+    | succ j => simp [ih]
+
+theorem eq_of_testBit_lt {a b n : Nat} (ha : a < 2 ^ n) (hb : b < 2 ^ n)
+    (h : ∀ j, j < n → a.testBit j = b.testBit j) : a = b := by
+  apply Nat.eq_of_testBit_eq
+  intro j
+  by_cases hj : j < n
+  · exact h j hj
+  · rw [Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le ha (Nat.pow_le_pow_right (by decide) (by omega))),
+      Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hb (Nat.pow_le_pow_right (by decide) (by omega)))]
+
+theorem packNat_lt (e : String → Int) : ∀ cs : List String, packNat e cs < 2 ^ cs.length
+  | [] => by simp [packNat]
+  | c :: cs => by
+    have := packNat_lt e cs
+    simp only [packNat, List.length_cons, Nat.pow_succ]
+    split <;> omega
+
+theorem stBytes_getD (j : Nat) (hj : j < 8) : stBytes.getD j "" = s!"b{j}" := by
+  have : j = 0 ∨ j = 1 ∨ j = 2 ∨ j = 3 ∨ j = 4 ∨ j = 5 ∨ j = 6 ∨ j = 7 := by omega
+  rcases this with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rfl
+
+theorem stBytes_length : stBytes.length = 8 := by decide
 
 /-- The `k`-th step of SampleInBall the prover claims: `c[207 + k] ← c[j]`, `c[j] ← ±1`. -/
 def sibApply (c : Poly) (k j : Nat) (sgn : Bool) : Poly :=
@@ -321,7 +391,7 @@ theorem sib_fold (bytes : List UInt8) (hlen : bytes.length = 264) (signs : Nat �
       intro ht
       have hs := sib_step hsat signs _ (t + 1) (by omega) (hB (t + 1) ht) hS
       rw [st_chain hsat t (by omega)] at hs
-      rw [← hs, List.take_succ, List.foldl_append, ih (by omega)]
+      rw [← hs, List.take_add_one, List.foldl_append, ih (by omega)]
       have hget : bytes[t + 1]? = some (bytes.getD (t + 1) 0) := by
         simp [List.getD, List.getElem?_eq_getElem (show t + 1 < bytes.length by omega)]
       rw [hget]
@@ -331,6 +401,135 @@ theorem sib_fold (bytes : List UInt8) (hlen : bytes.length = 264) (signs : Nat �
   rw [h263]
   rfl
 
+/-! ## Closing `SampleInBall` directly from the emitted `st_b0..7` and `p_sp_sign` pulls -/
+
+/-- Bit `b` of candidate byte `t` of `st` equals output bit `sibOutRow (64 + 8 t + b)` of `kout`,
+    enforced by the emitted LogUp pull `st_b{b}`. -/
+theorem st_byte_bit (t : Nat) (ht : t < stLive) (b : Nat) (hb : b < 8) :
+    rowZ (d := DS) pub wit stTable t s!"b{b}" =
+      rowZ (d := DS) pub wit koutTable (sibOutRow (64 + 8 * t + b)) "bit" := by
+  have ht512 : t < 512 := by unfold stLive at ht; omega
+  have hmem :
+      ({ name := s!"st_b{b}", source := "st", target := "kout", selector := .const 1,
+         multiplicity := s!"mb{b}", sourceTuple := [c s!"ba{b}", c s!"b{b}"],
+         targetTuple := [c "i", c "bit"] } : EmitLogUpPull) ∈ DS.logupPulls :=
+    stPull_mem (List.mem_append_right _ (List.mem_map.mpr ⟨b, List.mem_range.mpr hb, rfl⟩))
+  have h := pull_idx (src := stTable) (tgt := koutTable) find_st find_kout (shift_lt 9 (by decide))
+    (shift_lt 15 (by decide)) (hsat.2.1 _ hmem) find_kout_i_sib rfl rfl t ht512 rfl
+    (a := sibOutRow (64 + 8 * t + b))
+    (by
+      show rowZ (d := DS) pub wit stTable t s!"ba{b}" = _
+      rw [rowZ_pre (find_st_ba b hb) t ht512 (by
+        simp only [ht, ite_true]; unfold sibOutRow stLive p61 at *; split <;> omega)]
+      simp [ht])
+    (by unfold sibOutRow stLive at *; show _ < 32768; split <;> omega)
+  simp only [List.map_cons, List.map_nil, List.cons.injEq, and_true, ofInt_eq_iff, c, evalZ] at h
+  exact (rowZ_eq_of_ofInt h).symm
+
+/-- The sign bit of step `k` equals output bit `sibOutRow k` of `kout` (block 0 of permutation 7),
+    enforced by the emitted LogUp pull `p_sp_sign`. -/
+theorem sp_sign_bit (k : Nat) (hk : k < tau) :
+    rowZ (d := DS) pub wit spTable k "s" = rowZ (d := DS) pub wit koutTable (sibOutRow k) "bit" := by
+  have hkl : k < 64 := by unfold tau at hk; omega
+  have h := pull_idx (p := p_sp_sign) find_sp find_kout (shift_lt 6 (by decide)) (shift_lt 15 (by decide))
+    (hsat.2.1 _ (spPull_mem (by simp [spPulls]))) find_kout_i_sib rfl rfl k hkl
+    (act_of_pre find_sp_live k hkl (by simp [b2n, hk])) (a := sibOutRow k)
+    (by
+      show rowZ (d := DS) pub wit spTable k "sa" = _
+      rw [rowZ_pre find_sp_sa k hkl (by simp only [hk, ite_true]; unfold sibOutRow tau p61 at *; split <;> omega)]
+      simp [hk])
+    (by unfold sibOutRow tau at *; show _ < 32768; split <;> omega)
+  simp only [List.map_cons, List.map_nil, List.cons.injEq, and_true, ofInt_eq_iff, c, evalZ] at h
+  exact (rowZ_eq_of_ofInt h).symm
+
+/-- Candidate byte `t` of `st` equals byte `8 + t` of the 2-block SHAKE256 stream `s`, derived
+    directly from the `st_b0..7` pulls and `kout`. -/
+theorem st_byte_val (s : List UInt8)
+    (hbit : ∀ k b, k < 272 → b < 8 → ((s.getD k 0).toNat.testBit b) =
+      decide (rowZ (d := DS) pub wit koutTable (sibOutRow (8 * k + b)) "bit" = 1))
+    (t : Nat) (ht : t < 264) :
+    evalZ (rowZ (d := DS) pub wit stTable t) (packL stBytes) = (((s.drop 8).getD t 0).toNat : Int) := by
+  have hbits : ∀ c ∈ stBytes, rowZ (d := DS) pub wit stTable t c = 0 ∨
+      rowZ (d := DS) pub wit stTable t c = 1 := fun c hc =>
+    st_bit hsat (List.mem_append_left _ (List.mem_append_left _ (List.mem_append_left _ hc))) t (by omega)
+  rw [packL_eval _ _ hbits]
+  have hd : (s.drop 8).getD t 0 = s.getD (8 + t) 0 := by
+    simp only [List.getD_eq_getElem?_getD, List.getElem?_drop]
+  rw [hd]
+  have hpl := packNat_lt (rowZ (d := DS) pub wit stTable t) stBytes
+  rw [stBytes_length] at hpl
+  have heq : packNat (rowZ (d := DS) pub wit stTable t) stBytes = (s.getD (8 + t) 0).toNat := by
+    apply eq_of_testBit_lt (n := 8) hpl (UInt8.toNat_lt _)
+    intro j hj
+    rw [packNat_testBit, hbit (8 + t) j (by omega) hj, stBytes_length, stBytes_getD j hj,
+      st_byte_bit hsat t ht j hj]
+    have : sibOutRow (64 + 8 * t + j) = sibOutRow (8 * (8 + t) + j) := congrArg sibOutRow (by omega)
+    rw [this]
+    simp [hj]
+  rw [heq]
+
+/-- The sign of step `k` equals bit `k` of the 2-block SHAKE256 stream `s`, derived directly from
+    the `p_sp_sign` pull and `kout`. -/
+theorem sp_sign_val (s : List UInt8)
+    (hbit : ∀ k b, k < 272 → b < 8 → ((s.getD k 0).toNat.testBit b) =
+      decide (rowZ (d := DS) pub wit koutTable (sibOutRow (8 * k + b)) "bit" = 1))
+    (k : Nat) (hk : k < tau) : (rowZ (d := DS) pub wit spTable k "s" = 1 ↔ byteBit s k = true) := by
+  rw [sp_sign_bit hsat k hk]
+  have hk8 : k / 8 < 272 := by unfold tau at hk; omega
+  have h := hbit (k / 8) (k % 8) hk8 (Nat.mod_lt _ (by decide))
+  rw [show sibOutRow (8 * (k / 8) + k % 8) = sibOutRow k by exact congrArg sibOutRow (by omega)] at h
+  unfold byteBit
+  rw [show ((s.getD (k / 8) 0).toNat >>> (k % 8) % 2 == 1) = (s.getD (k / 8) 0).toNat.testBit (k % 8) by
+    simp only [Nat.testBit, Nat.one_and_eq_mod_two]
+    generalize (s.getD (k / 8) 0).toNat >>> (k % 8) = v
+    rcases Nat.mod_two_eq_zero_or_one v with h2 | h2 <;> simp [h2], h]
+  simp
+
+/-- **Closed 2-block `SampleInBall` fold from `kout`.** Applies the actual emitted `st_b0..7` and
+    `p_sp_sign` LogUp pulls of the 2-block ML-DSA-65 descriptor to discharge `hB` and `hS` directly
+    from `Sat DS pub wit` and the 272-byte `kout` bit stream. -/
+theorem sib_fold_from_kout (s : List UInt8) (hlen : s.length = 272)
+    (hbit : ∀ k b, k < 272 → b < 8 → ((s.getD k 0).toNat.testBit b) =
+      decide (rowZ (d := DS) pub wit koutTable (sibOutRow (8 * k + b)) "bit" = 1)) :
+    (s.drop 8).foldl (fun st b => sibStep (byteBit s) st b.toNat) ⟨256 - tau, tab fun _ => 0⟩ =
+      ⟨256, sibSeq pub wit tau⟩ := by
+  have hd : (s.drop 8).length = 264 := by rw [List.length_drop, hlen]
+  exact sib_fold hsat (s.drop 8) hd (byteBit s) (st_byte_val hsat s hbit) (sp_sign_val hsat s hbit)
+
 end
+
+/-- Concrete falsifier: flipping sign bit `0` (byte 0, bit 0) of a 2-block SHAKE256 stream flips
+    coefficient `0` of the first accepted `SampleInBall` step from `1` to `q - 1`, so omitting the
+    `p_sp_sign` pull lets a prover forge the challenge polynomial. -/
+theorem sib_omitted_sign_pull_changes_challenge :
+    let s0 : List UInt8 := List.replicate 272 0
+    let s1 : List UInt8 := (1 : UInt8) :: List.replicate 271 0
+    let r0 := sibStep (byteBit s0) ⟨256 - tau, tab fun _ => 0⟩ 0
+    let r1 := sibStep (byteBit s1) ⟨256 - tau, tab fun _ => 0⟩ 0
+    r0.1 = 256 - tau + 1 ∧ r1.1 = 256 - tau + 1 ∧ r0.2.getD 0 0 = 1 ∧ r1.2.getD 0 0 = q - 1 := by
+  have hb0 : byteBit (List.replicate 272 (0 : UInt8)) 0 = false := rfl
+  have hb1 : byteBit ((1 : UInt8) :: List.replicate 271 0) 0 = true := rfl
+  have hcond : (256 - 49 ≤ 255 ∧ 0 ≤ 256 - 49) = True := eq_true (by decide)
+  refine ⟨rfl, rfl, ?_, ?_⟩
+  · simp only [sibStep, tau, hb0, hcond, ite_true, tab_getD _ (by decide : 0 < 256)]; decide
+  · simp only [sibStep, tau, hb1, hcond, ite_true, tab_getD _ (by decide : 0 < 256)]
+
+/--
+info: [IACR-AUDIT PASS] Dsig.Emit.MlDsa.st_byte_bit | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | named_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Emit.MlDsa.sp_sign_bit | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | named_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Emit.MlDsa.st_byte_val | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | named_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Emit.MlDsa.sp_sign_val | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | named_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Emit.MlDsa.sib_fold_from_kout | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | named_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Emit.MlDsa.sib_omitted_sign_pull_changes_challenge | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | named_hyps: [none]
+-/
+#guard_msgs in
+#audit_iacr_theorems [
+  st_byte_bit,
+  sp_sign_bit,
+  st_byte_val,
+  sp_sign_val,
+  sib_fold_from_kout,
+  sib_omitted_sign_pull_changes_challenge
+]
 
 end Dsig.Emit.MlDsa

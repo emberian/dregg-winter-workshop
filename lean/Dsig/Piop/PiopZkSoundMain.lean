@@ -19,6 +19,7 @@ import Dsig.Piop.PiopZkGroup
 import Dsig.Piop.PiopSoundSat
 import Dsig.Piop.PiopSoundEval
 import Dsig.Piop.PiopSoundPhase2
+import Dsig.Tactics.FieldAlg
 
 namespace Dsig.Piop.ZkSound
 
@@ -81,13 +82,12 @@ theorem evalTerms_mulTerms (a b : List (Term F)) (x : Nat) :
       | nil => exact (mul_zero _).symm
       | cons tb bs ihb =>
         show add (mul (mul ta.1 tb.1) (prodAt (ta.2 ++ tb.2) x)) _ = mul _ (add _ _)
-        rw [prodAt_append, ihb, left_distrib]
-        congr 1
-        simp only [mul_assoc, ZkGroup.mul_left_comm']
+        rw [prodAt_append, ihb]
+        field_alg
     rw [hm b]
     show add (mul (mul ta.1 (prodAt ta.2 x)) (evalTerms b x)) (mul (evalTerms a x) (evalTerms b x))
       = mul (add (mul ta.1 (prodAt ta.2 x)) (evalTerms a x)) (evalTerms b x)
-    rw [right_distrib]
+    field_alg
 
 theorem evalMle_mulTerms (a b : List (Term F)) (rs : List F) :
     evalMle (mulTerms a b) rs = mul (evalMle a rs) (evalMle b rs) := by
@@ -104,13 +104,12 @@ theorem evalMle_mulTerms (a b : List (Term F)) (rs : List F) :
       | nil => exact (mul_zero _).symm
       | cons tb bs ihb =>
         show add (mul (mul ta.1 tb.1) (prodMle (ta.2 ++ tb.2) rs)) _ = mul _ (add _ _)
-        rw [prodMle_append, ihb, left_distrib]
-        congr 1
-        simp only [mul_assoc, ZkGroup.mul_left_comm']
+        rw [prodMle_append, ihb]
+        field_alg
     rw [hm b]
     show add (mul (mul ta.1 (prodMle ta.2 rs)) (evalMle b rs)) (mul (evalMle a rs) (evalMle b rs))
       = mul (add (mul ta.1 (prodMle ta.2 rs)) (evalMle a rs)) (evalMle b rs)
-    rw [right_distrib]
+    field_alg
 
 theorem mulTerms_valid {a b : List (Term F)} (ha : TermsValid a) (hb : TermsValid b) :
     TermsValid (mulTerms a b) := by
@@ -633,8 +632,9 @@ theorem cubeSum_invTerms (alpha : F) (bp tau ip : List F) :
   intro gj _
   obtain ⟨g, j⟩ := gj
   rw [evalTerms_scaleT, evalTerms_append', evalTerms_prependF, evalTerms_groupDenTerms]
+  dsimp only
   show mul (ip.getD j zero) (add (mul (psiTab ι limb Psi (group0 + j) x) _) (add (mul (neg one) one) zero)) = _
-  rw [mul_one, add_zero, mul_comm (psiTab ι limb Psi (group0 + j) x), ← sub_eq_add_neg]
+  field_alg
 
 theorem evalMle_invTerms (alpha : F) (bp tau ip rs : List F)
     (htau : tau.length = rs.length) :
@@ -655,8 +655,9 @@ theorem evalMle_invTerms (alpha : F) (bp tau ip rs : List F)
   intro gj _
   obtain ⟨g, j⟩ := gj
   rw [evalMle_scaleT, evalMle_append, evalMle_prependF, evalMle_groupDenTerms]
+  dsimp only
   show mul (ip.getD j zero) (add (mul (mle (psiTab ι limb Psi (group0 + j)) rs) _) (add (mul (neg one) one) zero)) = _
-  rw [mul_one, add_zero, mul_comm (mle (psiTab ι limb Psi (group0 + j)) rs), ← sub_eq_add_neg]
+  field_alg
 
 theorem invTerms_valid (alpha : F) (bp tau ip : List F) :
     TermsValid (invTerms ι limb d pub Chat Psi K ti group0 alpha bp tau ip) := by

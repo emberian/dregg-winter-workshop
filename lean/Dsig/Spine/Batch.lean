@@ -3,6 +3,7 @@ import Dsig.Piop.TwistSumcheck
 import Dsig.Crypto.RingSwitchSubfield
 import Dsig.ConcreteSecurity.Counting
 import Dsig.ConcreteSecurity.Frac
+import Dsig.Tactics
 
 /-! # `Dsig.Spine.Batch` — batched coprocessor claims and `BinPcs` / `ZkBitPcs` opening soundness
 
@@ -458,16 +459,14 @@ theorem rsum_add_fn {R : Type} [LawfulIntegralDomain R] (f g : Nat → R) :
   | 0 => (add_zero zero).symm
   | n + 1 => by
     show add (rsum n _) (add (f n) (g n)) = add (add (rsum n f) (f n)) (add (rsum n g) (g n))
-    rw [rsum_add_fn f g n, add_assoc, add_assoc]
-    congr 1
-    rw [← add_assoc (rsum n g) (f n) (g n), add_comm (rsum n g) (f n), add_assoc]
+    rw [rsum_add_fn f g n]; field_alg
 
 theorem rsum_mul_left {R : Type} [LawfulIntegralDomain R] (c : R) (f : Nat → R) :
     ∀ n : Nat, rsum n (fun i => mul c (f i)) = mul c (rsum n f)
   | 0 => (LawfulCommRing.mul_zero c).symm
   | n + 1 => by
     show add (rsum n _) (mul c (f n)) = mul c (add (rsum n f) (f n))
-    rw [rsum_mul_left c f n, left_distrib]
+    rw [rsum_mul_left c f n]; field_alg
 
 theorem rsum_congr {R : Type} [LawfulIntegralDomain R] :
     ∀ (n : Nat) (f g : Nat → R), (∀ i, i < n → f i = g i) → rsum n f = rsum n g
@@ -481,29 +480,18 @@ theorem rsum_even_odd {R : Type} [LawfulIntegralDomain R] (f : Nat → R) :
   | 0 => (add_zero zero).symm
   | N + 1 => by
     have hstep : rsum (2 * (N + 1)) f = add (add (rsum (2 * N) f) (f (2 * N))) (f (2 * N + 1)) := by
-      rw [show 2 * (N + 1) = 2 * N + 1 + 1 by omega]
-      rfl
+      rw [show 2 * (N + 1) = 2 * N + 1 + 1 by omega]; rfl
     rw [hstep, rsum_even_odd f N]
-    let E := rsum N (fun y => f (2 * y))
-    let O := rsum N (fun y => f (2 * y + 1))
-    show add (add (add E O) (f (2 * N))) (f (2 * N + 1)) =
-      add (add E (f (2 * N))) (add O (f (2 * N + 1)))
-    calc add (add (add E O) (f (2 * N))) (f (2 * N + 1))
-        = add (add E (add O (f (2 * N)))) (f (2 * N + 1)) := by rw [add_assoc E O (f (2 * N))]
-      _ = add (add E (add (f (2 * N)) O)) (f (2 * N + 1)) := by rw [add_comm O (f (2 * N))]
-      _ = add (add (add E (f (2 * N))) O) (f (2 * N + 1)) := by rw [← add_assoc E (f (2 * N)) O]
-      _ = add (add E (f (2 * N))) (add O (f (2 * N + 1))) := by
-          rw [add_assoc (add E (f (2 * N))) O (f (2 * N + 1))]
+    show add (add (add _ _) _) _ = add (add _ _) (add _ _)
+    field_alg
 
 theorem mul_sub_right_eq {R : Type} [LawfulCommRing R] (a b c : R) :
     add (mul (sub a b) c) (mul b c) = mul a c := by
-  rw [← right_distrib, sub_add_cancel]
+  field_alg
 
 theorem mle_step_eq {R : Type} [LawfulCommRing R] (r L₀ L₁ : R) :
     add L₀ (mul r (sub L₁ L₀)) = add (mul (sub one r) L₀) (mul r L₁) := by
-  apply LawfulCommRing.add_right_cancel (c := mul r L₀)
-  rw [add_assoc, ← left_distrib, sub_add_cancel,
-    add_assoc, add_comm (mul r L₁), ← add_assoc, mul_sub_right_eq, one_mul]
+  field_alg
 
 /-- Hypercube expansion of `mle`: `mle z m = Σ_{y < 2^|z|} m(lsbBits |z| y) · eqCube z (lsbBits |z| y)`. -/
 theorem mle_eq_rsum {R : Type} [LawfulIntegralDomain R] :
@@ -511,7 +499,7 @@ theorem mle_eq_rsum {R : Type} [LawfulIntegralDomain R] :
       mle z m = rsum (2 ^ z.length) (fun y => mul (m (lsbBits z.length y)) (eqCube z (lsbBits z.length y)))
   | [], m => by
     show m [] = add zero (mul (m []) one)
-    rw [mul_one, zero_add]
+    field_alg
   | r :: z, m => by
     rw [List.length_cons, mle, mle_step_eq,
       show 2 ^ (z.length + 1) = 2 * 2 ^ z.length by rw [Nat.pow_succ]; omega,
@@ -519,9 +507,9 @@ theorem mle_eq_rsum {R : Type} [LawfulIntegralDomain R] :
       mle_eq_rsum z (fun bs => m (true :: bs)), ← rsum_mul_left, ← rsum_mul_left]
     congr 1
     · refine rsum_congr (2 ^ z.length) _ _ fun y _ => ?_
-      rw [lsbBits_even, eqCube, ← mul_assoc, mul_comm (sub one r), mul_assoc]
+      rw [lsbBits_even, eqCube]; field_alg
     · refine rsum_congr (2 ^ z.length) _ _ fun y _ => ?_
-      rw [lsbBits_odd, eqCube, ← mul_assoc, mul_comm r, mul_assoc]
+      rw [lsbBits_odd, eqCube]; field_alg
 
 theorem trueLane_eq_rsum (wTable : Nat → GF2_64) (zHi : List BinExt320) (u : Nat) :
     trueLane wTable zHi u =
@@ -550,7 +538,7 @@ theorem rlc_rsum_scale {R : Type} [LawfulIntegralDomain R] (η : R) (Y : Nat) (b
     unfold rlc at ih
     rw [ih, ← rsum_mul_left η, ← rsum_add_fn]
     refine rsum_congr Y _ _ fun y _ => ?_
-    rw [← mul_assoc, mul_comm η (b y), mul_assoc, ← left_distrib]
+    field_alg
 
 /-- Bit `k < 320` (`limb = k / 64`, `off = k % 64`) of a `BinExt320` element. -/
 def extBit (a : BinExt320) (k : Nat) : Bool :=
@@ -1349,6 +1337,14 @@ theorem zkBitPcs_opening_sound (wordVars : Nat) (P : Nat → BinExt320)
   · exact absurd (hall k hk320) hrowNe
   · exact hcnt
 
+private theorem mle_const_zero {R : Type} [LawfulCommRing R] :
+    ∀ (z : List R) (m : List Bool → R), (∀ bs, m bs = zero) → mle z m = zero
+  | [], m, hm => hm []
+  | _ :: z, m, hm => by
+    simp only [mle, mle_const_zero z (fun bs => m (false :: bs)) (fun bs => hm _),
+      mle_const_zero z (fun bs => m (true :: bs)) (fun bs => hm _)]
+    field_alg
+
 /-- Concrete falsifier: a forged bit-table claim `m~(0) = 1` on the all-zero word table is
 rejected either at `laneDot` (if honest lanes `0` are sent) or at `packedRow` (if a lane is
 flipped to `1` to pass `laneDot`). -/
@@ -1358,7 +1354,20 @@ theorem forged_leaf_rejected_by_binpcs :
     mle z (committedBitTable wTable) = zero ∧
       laneDot (z.take 6) (fun _ => zero) ≠ one ∧
       packedRow (fun u => if u = 0 then one else zero) 0 ≠ packedRow (fun _ => zero) 0 := by
-  decide +kernel
+  refine ⟨?_, ?_, ?_⟩
+  · exact mle_const_zero _ _ fun bs => by
+      unfold committedBitTable
+      have ht : ((zero : GF2_64).val).testBit (bitsNat (bs.take 6)) = false := Nat.zero_testBit _
+      rw [ht]; rfl
+  · rw [laneDot, mle_const_zero _ _ (fun _ => rfl)]
+    exact LawfulIntegralDomain.zero_ne_one
+  · intro heq
+    have hbit := congrArg (fun x : GF2_64 => x.val.testBit 0) heq
+    simp only [packedRow, packBits_testBit, show (0 : Nat) < 64 by decide, decide_true,
+      Bool.true_and, ite_true, extBit_zero] at hbit
+    have h1 : extBit (one : BinExt320) 0 = true := by decide
+    rw [h1] at hbit
+    exact absurd hbit (by decide)
 
 end OpeningSound
 
@@ -1394,71 +1403,47 @@ def qromEnvelope (k : Nat) (epsRbr : Frac) : Frac :=
   slack * (⟨320 * ((t + k + 1) * (t + k)), 1, Nat.one_pos⟩ * epsRbr +
     ⟨6380 * t ^ 3, 2 ^ 400, two_pow_pos 400⟩)
 
-/-- Check every deployed `qrom_128` parameter set (`13 ≤ bitVars ≤ 59`, `numClaims ≤ 1024`). -/
-def checkAllDeployedQrom128 : Bool :=
-  (List.range 47).all fun idx =>
-    let p := deployedQrom128Spec (13 + idx)
-    let rbr := binPcsRbrError p 1024
-    decide (rbr ≤ Frac.twoNeg 264) &&
-      decide (qromEnvelope p.challengeRounds rbr ≤ Frac.twoNeg 128)
+private theorem frac_max_tree_mono (a b c q m₁ m₂ : Frac) (hm : m₁ ≤ m₂) :
+    Frac.max (Frac.max a b) (Frac.max c (q + m₁)) ≤
+      Frac.max (Frac.max a b) (Frac.max c (q + m₂)) := by
+  have hqm : q + m₁ ≤ q + m₂ := Frac.add_le_add (Frac.le_refl q) hm
+  refine Dsig.Tactics.SoundnessBound.Frac.max_le_iff.mpr ⟨Dsig.ConcreteSecurity.Whir.Frac.le_max_left _ _, ?_⟩
+  exact Frac.le_trans
+    (Dsig.Tactics.SoundnessBound.Frac.max_le_iff.mpr
+      ⟨Dsig.ConcreteSecurity.Whir.Frac.le_max_left _ _,
+       Frac.le_trans hqm (Dsig.ConcreteSecurity.Whir.Frac.le_max_right _ _)⟩)
+    (Dsig.ConcreteSecurity.Whir.Frac.le_max_right _ _)
 
-/-- Check every deployed `classical_128` parameter set (`13 ≤ bitVars ≤ 64`, `numClaims ≤ 1024`). -/
-def checkAllDeployedClassical128 : Bool :=
-  (List.range 52).all fun idx =>
-    let p := deployedClassical128Spec (13 + idx)
-    let rbr := binPcsRbrError p 1024
-    decide (rbr ≤ Frac.twoNeg 192) &&
-      decide (classicalRomEnvelope rbr ≤ Frac.twoNeg 128)
+/-- Monotonicity of `binPcsRbrError` in `bitVars` for fixed `(logInvRate, fold, queries)`. -/
+theorem binPcsRbrError_mono_bitVars {b₁ b₂ r f q K : Nat} (h : b₁ ≤ b₂) :
+    binPcsRbrError ⟨b₁, r, f, q⟩ K ≤ binPcsRbrError ⟨b₂, r, f, q⟩ K := by
+  have hd0 : (BinPcsSpec.mk b₁ r f q).d0 ≤ (BinPcsSpec.mk b₂ r f q).d0 :=
+    Nat.add_le_add_right (Nat.sub_le_sub_right h 6) r
+  have hd : (⟨2 ^ (BinPcsSpec.mk b₁ r f q).d0, binPcsFieldSize, binPcsFieldSize_pos⟩ : Frac) ≤
+      ⟨2 ^ (BinPcsSpec.mk b₂ r f q).d0, binPcsFieldSize, binPcsFieldSize_pos⟩ :=
+    Nat.mul_le_mul_right _ (Nat.pow_le_pow_right (by decide : 0 < 2) hd0)
+  exact frac_max_tree_mono _ _ _ _ _ _ hd
 
-theorem checkAllDeployedQrom128_eq : checkAllDeployedQrom128 = true := by decide +kernel
+/-- Monotonicity of `BinPcsSpec.challengeRounds` in `bitVars` for fixed `(logInvRate, fold, queries)`. -/
+theorem challengeRounds_mono_bitVars {b₁ b₂ r f q : Nat} (h : b₁ ≤ b₂) :
+    (BinPcsSpec.mk b₁ r f q).challengeRounds ≤ (BinPcsSpec.mk b₂ r f q).challengeRounds := by
+  unfold BinPcsSpec.challengeRounds BinPcsSpec.numTrees BinPcsSpec.totalFolds BinPcsSpec.wordVars
+  have hw : b₁ - 6 ≤ b₂ - 6 := Nat.sub_le_sub_right h 6
+  have ht : b₁ - 6 - 6 ≤ b₂ - 6 - 6 := Nat.sub_le_sub_right hw 6
+  have hdiv : (b₁ - 6 - 6 + f - 1) / f ≤ (b₂ - 6 - 6 + f - 1) / f :=
+    Nat.div_le_div_right (Nat.sub_le_sub_right (Nat.add_le_add_right ht f) 1)
+  exact Nat.add_le_add (Nat.add_le_add_left (Nat.mul_le_mul_left 2 hw) 4) hdiv
 
-theorem checkAllDeployedClassical128_eq : checkAllDeployedClassical128 = true := by decide +kernel
+/-- Monotonicity of `classicalRomEnvelope` in RBR error. -/
+theorem classicalRomEnvelope_mono {e₁ e₂ : Frac} (he : e₁ ≤ e₂) :
+    classicalRomEnvelope e₁ ≤ classicalRomEnvelope e₂ :=
+  Frac.add_le_add (Dsig.Tactics.SoundnessBound.Frac.mul_le_mul (Frac.le_refl _) he) (Frac.le_refl _)
 
-/-- **Deployed `BinPcsParams::qrom_128` concrete soundness (`13 ≤ bitVars ≤ 59`).**
-Every deployed `qrom_128` parameter set achieves per-round RBR error `≤ 2^-264` (for up to
-`1024` batched claims) and `[CDHZ25]` QROM soundness `≤ 2^-128` at `t = 2^64` queries. -/
-theorem deployed_binPcs_qrom128_sound (bitVars : Nat) (hlo : 13 ≤ bitVars) (hhi : bitVars ≤ 59) :
-    let p := deployedQrom128Spec bitVars
-    binPcsRbrError p 1024 ≤ Frac.twoNeg 264 ∧
-      qromEnvelope p.challengeRounds (binPcsRbrError p 1024) ≤ Frac.twoNeg 128 := by
-  have hall := List.all_eq_true.mp checkAllDeployedQrom128_eq (bitVars - 13)
-    (List.mem_range.mpr (by omega))
-  rw [show 13 + (bitVars - 13) = bitVars by omega] at hall
-  simp only [Bool.and_eq_true, decide_eq_true_eq] at hall
-  exact hall
+theorem frac_le_max_right (a b : Frac) : b ≤ Frac.max a b :=
+  Dsig.ConcreteSecurity.Whir.Frac.le_max_right a b
 
-/-- **Deployed `BinPcsParams::classical_128` concrete soundness (`13 ≤ bitVars ≤ 64`).**
-Every deployed `classical_128` parameter set achieves per-round RBR error `≤ 2^-192` and
-classical ROM soundness `≤ 2^-128` at `t = 2^64` queries. -/
-theorem deployed_binPcs_classical128_sound (bitVars : Nat) (hlo : 13 ≤ bitVars) (hhi : bitVars ≤ 64) :
-    let p := deployedClassical128Spec bitVars
-    binPcsRbrError p 1024 ≤ Frac.twoNeg 192 ∧
-      classicalRomEnvelope (binPcsRbrError p 1024) ≤ Frac.twoNeg 128 := by
-  have hall := List.all_eq_true.mp checkAllDeployedClassical128_eq (bitVars - 13)
-    (List.mem_range.mpr (by omega))
-  rw [show 13 + (bitVars - 13) = bitVars by omega] at hall
-  simp only [Bool.and_eq_true, decide_eq_true_eq] at hall
-  exact hall
-
-private theorem qrom_floor_check :
-    decide (Frac.twoNeg 128 < qromEnvelope 0 ⟨2 ^ 56, binPcsFieldSize, binPcsFieldSize_pos⟩) = true := by
-  decide +kernel
-
-set_option exponentiation.threshold 256
-
-theorem frac_le_max_right (a b : Frac) : b ≤ Frac.max a b := by
-  unfold Frac.max
-  by_cases h : a ≤ b
-  · rw [ite_eq_left h]; exact Frac.le_refl b
-  · rw [ite_eq_right h]
-    rw [Frac.le_def] at h ⊢
-    omega
-
-theorem frac_le_add_right (a b : Frac) : b ≤ a + b := by
-  rw [Frac.le_def]
-  show b.num * (a.den * b.den) ≤ (a.num * b.den + b.num * a.den) * b.den
-  rw [← Nat.mul_assoc b.num a.den b.den]
-  exact Nat.mul_le_mul_right b.den (Nat.le_add_left (b.num * a.den) (a.num * b.den))
+theorem frac_le_add_right (a b : Frac) : b ≤ a + b :=
+  Dsig.Tactics.SoundnessBound.Frac.le_add_right a b
 
 private theorem frac_le_max_tree (a b c q m : Frac) :
     m ≤ Frac.max (Frac.max a b) (Frac.max c (q + m)) :=
@@ -1470,13 +1455,8 @@ theorem le_binPcsRbrError_mca (p : BinPcsSpec) (numClaims : Nat) :
     (⟨2 ^ p.d0, binPcsFieldSize, binPcsFieldSize_pos⟩ : Frac) ≤ binPcsRbrError p numClaims :=
   frac_le_max_tree _ _ _ _ _
 
-theorem frac_mul_le_mul {a b c d : Frac} (hab : a ≤ b) (hcd : c ≤ d) : a * c ≤ b * d := by
-  rw [Frac.le_def] at hab hcd ⊢
-  show a.num * c.num * (b.den * d.den) ≤ b.num * d.num * (a.den * c.den)
-  calc a.num * c.num * (b.den * d.den)
-      = (a.num * b.den) * (c.num * d.den) := by ac_rfl
-    _ ≤ (b.num * a.den) * (d.num * c.den) := Nat.mul_le_mul hab hcd
-    _ = b.num * d.num * (a.den * c.den) := by ac_rfl
+theorem frac_mul_le_mul {a b c d : Frac} (hab : a ≤ b) (hcd : c ≤ d) : a * c ≤ b * d :=
+  Dsig.Tactics.SoundnessBound.Frac.mul_le_mul hab hcd
 
 theorem qromEnvelope_mono {k₁ k₂ : Nat} {e₁ e₂ : Frac} (hk : k₁ ≤ k₂) (he : e₁ ≤ e₂) :
     qromEnvelope k₁ e₁ ≤ qromEnvelope k₂ e₂ := by
@@ -1489,6 +1469,68 @@ theorem qromEnvelope_mono {k₁ k₂ : Nat} {e₁ e₂ : Frac} (hk : k₁ ≤ k�
   refine Nat.mul_le_mul_right 1 (Nat.mul_le_mul_left 320 (Nat.mul_le_mul ?_ ?_))
   · exact Nat.add_le_add_right (Nat.add_le_add_left hk _) 1
   · exact Nat.add_le_add_left hk _
+
+private theorem deployed_qrom128_55 :
+    binPcsRbrError (deployedQrom128Spec 55) 1024 ≤ Frac.twoNeg 264 ∧
+      qromEnvelope (deployedQrom128Spec 55).challengeRounds (binPcsRbrError (deployedQrom128Spec 55) 1024) ≤ Frac.twoNeg 128 := by
+  constructor <;> rbr_bound
+
+private theorem deployed_qrom128_58 :
+    binPcsRbrError (deployedQrom128Spec 58) 1024 ≤ Frac.twoNeg 264 ∧
+      qromEnvelope (deployedQrom128Spec 58).challengeRounds (binPcsRbrError (deployedQrom128Spec 58) 1024) ≤ Frac.twoNeg 128 := by
+  constructor <;> rbr_bound
+
+private theorem deployed_qrom128_59 :
+    binPcsRbrError (deployedQrom128Spec 59) 1024 ≤ Frac.twoNeg 264 ∧
+      qromEnvelope (deployedQrom128Spec 59).challengeRounds (binPcsRbrError (deployedQrom128Spec 59) 1024) ≤ Frac.twoNeg 128 := by
+  constructor <;> rbr_bound
+
+private theorem deployed_classical128_64 :
+    binPcsRbrError (deployedClassical128Spec 64) 1024 ≤ Frac.twoNeg 192 ∧
+      classicalRomEnvelope (binPcsRbrError (deployedClassical128Spec 64) 1024) ≤ Frac.twoNeg 128 := by
+  constructor <;> rbr_bound
+
+/-- **Deployed `BinPcsParams::qrom_128` concrete soundness (`13 ≤ bitVars ≤ 59`).**
+Every deployed `qrom_128` parameter set achieves per-round RBR error `≤ 2^-264` (for up to
+`1024` batched claims) and `[CDHZ25]` QROM soundness `≤ 2^-128` at `t = 2^64` queries.
+Proved via exact endpoint verification (`bitVars ∈ {55, 58, 59}`) and monotonicity in `bitVars`. -/
+theorem deployed_binPcs_qrom128_sound (bitVars : Nat) (_hlo : 13 ≤ bitVars) (hhi : bitVars ≤ 59) :
+    let p := deployedQrom128Spec bitVars
+    binPcsRbrError p 1024 ≤ Frac.twoNeg 264 ∧
+      qromEnvelope p.challengeRounds (binPcsRbrError p 1024) ≤ Frac.twoNeg 128 := by
+  by_cases h55 : bitVars ≤ 55
+  · have hr := binPcsRbrError_mono_bitVars (r := 2) (f := 3) (q := 390) (K := 1024) h55
+    have hk := challengeRounds_mono_bitVars (r := 2) (f := 3) (q := 390) h55
+    have hspec : deployedQrom128Spec bitVars = ⟨bitVars, 2, 3, 390⟩ := by simp [deployedQrom128Spec, h55]
+    rw [hspec]
+    exact ⟨Frac.le_trans hr deployed_qrom128_55.1,
+      Frac.le_trans (qromEnvelope_mono hk hr) deployed_qrom128_55.2⟩
+  · by_cases h58 : bitVars ≤ 58
+    · have hr := binPcsRbrError_mono_bitVars (r := 2) (f := 3) (q := 391) (K := 1024) h58
+      have hk := challengeRounds_mono_bitVars (r := 2) (f := 3) (q := 391) h58
+      have hspec : deployedQrom128Spec bitVars = ⟨bitVars, 2, 3, 391⟩ := by simp [deployedQrom128Spec, h55, h58]
+      rw [hspec]
+      exact ⟨Frac.le_trans hr deployed_qrom128_58.1,
+        Frac.le_trans (qromEnvelope_mono hk hr) deployed_qrom128_58.2⟩
+    · have h59 : bitVars = 59 := by omega
+      subst h59; exact deployed_qrom128_59
+
+/-- **Deployed `BinPcsParams::classical_128` concrete soundness (`13 ≤ bitVars ≤ 64`).**
+Every deployed `classical_128` parameter set achieves per-round RBR error `≤ 2^-192` and
+classical ROM soundness `≤ 2^-128` at `t = 2^64` queries. -/
+theorem deployed_binPcs_classical128_sound (bitVars : Nat) (_hlo : 13 ≤ bitVars) (hhi : bitVars ≤ 64) :
+    let p := deployedClassical128Spec bitVars
+    binPcsRbrError p 1024 ≤ Frac.twoNeg 192 ∧
+      classicalRomEnvelope (binPcsRbrError p 1024) ≤ Frac.twoNeg 128 := by
+  have hr := binPcsRbrError_mono_bitVars (r := 2) (f := 3) (q := 284) (K := 1024) hhi
+  exact ⟨Frac.le_trans hr deployed_classical128_64.1,
+    Frac.le_trans (classicalRomEnvelope_mono hr) deployed_classical128_64.2⟩
+
+private theorem qrom_floor_check :
+    decide (Frac.twoNeg 128 < qromEnvelope 0 ⟨2 ^ 56, binPcsFieldSize, binPcsFieldSize_pos⟩) = true := by
+  rbr_bound
+
+set_option exponentiation.threshold 256
 
 /-- **Domain boundary (`bitVars ≥ 60` is QROM-128 infeasible at `log_inv_rate = 2`).**
 When `bitVars ≥ 60`, `d0 = bitVars - 4 ≥ 56`, so the `[BCIKS20]` correlated-agreement floor
@@ -1512,6 +1554,18 @@ theorem infeasible_binPcs_qrom128_from_60 (bitVars queries : Nat) (h60 : 60 ≤ 
     qromEnvelope_mono (Nat.zero_le _) hrbrFloor
   intro hle
   exact Frac.not_le_of_lt (of_decide_eq_true qrom_floor_check) (Frac.le_trans henvFloor hle)
+
+/--
+info: [IACR-AUDIT PASS] Dsig.Spine.deployed_binPcs_qrom128_sound | axioms: [Quot.sound, propext] | vacuity: clean | named_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Spine.deployed_binPcs_classical128_sound | axioms: [Quot.sound, propext] | vacuity: clean | named_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Spine.infeasible_binPcs_qrom128_from_60 | axioms: [Quot.sound, propext] | vacuity: clean | named_hyps: [none]
+-/
+#guard_msgs in
+#audit_iacr_theorems [
+  deployed_binPcs_qrom128_sound,
+  deployed_binPcs_classical128_sound,
+  infeasible_binPcs_qrom128_from_60
+]
 
 end Deployed
 
