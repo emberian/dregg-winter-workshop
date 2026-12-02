@@ -1,20 +1,25 @@
-//! Runs every GPU kernel at a few sizes, checks GPU == CPU bit for bit, and prints one JSON
-//! document. `--require-gpu` exits non-zero when no Vulkan device can be opened; `--quick` uses
-//! the smallest sizes only.
+//! Runs every GPU kernel at prover-relevant sizes, checks GPU == CPU bit for bit, and prints one
+//! JSON document. `--require-gpu` exits non-zero when no Vulkan device can be opened; `--quick`
+//! uses the smallest sizes only.
 //!
-//! Timings: `gpu_ms` is host wall time of the GPU call (uploads, dispatches, downloads, host
-//! packing), `gpu_kernel_ms` the device timestamp span of the dispatches alone, `cpu_ms` the
-//! multithreaded CPU path (`dsig_field::par`, `DSIG_THREADS` or all cores). Medians.
+//! Timings: `gpu_ms` is end-to-end host wall time of the GPU prover operation (PCIe upload,
+//! device dispatches, and prover-required downloads: roots + opened authentication paths or
+//! reduced claims/commitments, with traces, Merkle heaps, and CRS kept VRAM-resident across
+//! stages via the persistent buffer pool), `gpu_kernel_ms` is the device timestamp span of the
+//! dispatches alone, and `cpu_ms` is the multithreaded CPU path (`dsig_field::par`,
+//! `DSIG_THREADS` or all cores). Medians.
 
 use std::time::Instant;
 
 use dsig_binfield::BinTranscript;
+use dsig_binfield::clmul::{self, Backend};
+use dsig_field::ext5::Ext5;
 use dsig_field::fp::{Fp, P};
 use dsig_field::keccak::State;
 use dsig_field::rng::SplitMix64;
 use dsig_keccak_gkr::Variant;
 use dsig_lattice_pcs::params::AkitaParams;
-use dsig_vulkan::keccak::TraceOutputs;
+use dsig_lattice_pcs::ring71::DEG71;
 use dsig_vulkan::{Device, cpu, gkr};
 
 fn median(mut v: Vec<f64>) -> f64 {
@@ -78,17 +83,18 @@ fn main() {
     let mut rows: Vec<Row> = Vec::new();
     let pick = |full: &[usize], q: &[usize]| if quick { q.to_vec() } else { full.to_vec() };
 
-    // (a) Keccak-f[1600] 24-round bitsliced trace (download included).
+    // (a) Keccak-f[1600] 24-round bitsliced trace (VRAM-resident `GpuTrace` for GKR).
     for log in pick(&[12, 14, 16], &[10]) {
         let n = 1usize << log;
         let inp = states(n, log as u64);
-        let outs = TraceOutputs { states: false, bitsliced: true };
-        let (gpu_ms, g) = time(reps, || dev.keccak_trace(Variant::Keccak24, &inp, outs).unwrap());
+        let mut trace = dev.keccak_trace_resident(Variant::Keccak24, &inp).unwrap();
+        let (gpu_ms, _) = time(reps, || dev.keccak_trace_into(Variant::Keccak24, &inp, &mut trace).unwrap());
         let gk = kernel_ms(&dev, reps, || {
-            dev.keccak_trace(Variant::Keccak24, &inp, outs).unwrap();
+            dev.keccak_trace_into(Variant::Keccak24, &inp, &mut trace).unwrap();
         });
         let (cpu_ms, c) = time(cpu_reps, || cpu::keccak_trace_bitsliced(Variant::Keccak24, &inp).unwrap());
-        rows.push(Row { kernel: "keccak24_bitsliced_trace", size_label: "instances", size: n, gpu_ms, gpu_kernel_ms: gk, cpu_ms, matched: g.bitsliced == c });
+        let matched = dev.download_trace(&trace).unwrap() == c;
+        rows.push(Row { kernel: "keccak24_bitsliced_trace", size_label: "instances", size: n, gpu_ms, gpu_kernel_ms: gk, cpu_ms, matched });
     }
 
     // (a) GKR main-sumcheck round k = 0 on the top layer table (trace resident on the GPU).
@@ -114,52 +120,130 @@ fn main() {
         rows.push(Row { kernel: "gkr_chi_round_k0", size_label: "instances", size: n, gpu_ms, gpu_kernel_ms: gk, cpu_ms, matched });
     }
 
-    // (b) TurboSHAKE256 400-bit Merkle tree, 16 Fp per leaf (full heap downloaded).
+    // (b) TurboSHAKE256 400-bit Merkle tree, 16 Fp per leaf (VRAM-resident heap + Octopus path open).
     for log in pick(&[14, 16, 18], &[10]) {
         let leaves = 1usize << log;
         let mut rng = SplitMix64::new(log as u64);
         let words: Vec<u64> = (0..leaves * 16).map(|_| rng.next_u64() % P).collect();
-        let (gpu_ms, g) = time(reps, || dev.merkle_tree_words(&words, 16).unwrap());
-        let gk = kernel_ms(&dev, reps, || {
-            dev.merkle_tree_words(&words, 16).unwrap();
-        });
-        let (cpu_ms, c) = time(cpu_reps, || cpu::merkle_tree_words(&words, 16).unwrap());
         let probe = [0usize, 5, leaves / 2 + 1, leaves - 1];
-        let matched = g.root() == c.root() && g.open(&probe) == c.open(&probe);
+        let (gpu_ms, (root_g, sib_g)) = time(reps, || {
+            let g = dev.merkle_tree_resident_words(&words, 16).unwrap();
+            let sib = g.open(&dev, &probe).unwrap();
+            (g.root(), sib)
+        });
+        let gk = kernel_ms(&dev, reps, || {
+            let _ = dev.merkle_tree_resident_words(&words, 16).unwrap();
+        });
+        let (cpu_ms, (root_c, sib_c)) = time(cpu_reps, || {
+            let c = cpu::merkle_tree_words(&words, 16).unwrap();
+            (c.root(), c.open(&probe))
+        });
+        let matched = root_g == root_c && sib_g == sib_c;
         rows.push(Row { kernel: "merkle_turboshake400_16fp_leaves", size_label: "leaves", size: leaves, gpu_ms, gpu_kernel_ms: gk, cpu_ms, matched });
     }
 
-    // (c) Ring64 forward negacyclic NTT batch.
+    // (b2) TurboSHAKE256 256-bit salted+tweaked Merkle tree, 16 Fp per leaf (shipped dsig-whir).
+    for log in pick(&[14, 16, 18], &[10]) {
+        let leaves = 1usize << log;
+        let mut rng = SplitMix64::new(200 + log as u64);
+        let words: Vec<u64> = (0..leaves * 16).map(|_| rng.next_u64() % P).collect();
+        let salt = [0x42u8; 32];
+        let probe = [0usize, 5, leaves / 2 + 1, leaves - 1];
+        let (gpu_ms, (root_g, sib_g)) = time(reps, || {
+            let g = dev.merkle_tree_salted_resident_words(&words, 16, salt).unwrap();
+            let sib = g.open(&dev, &probe).unwrap();
+            (g.root(), sib)
+        });
+        let gk = kernel_ms(&dev, reps, || {
+            let _ = dev.merkle_tree_salted_resident_words(&words, 16, salt).unwrap();
+        });
+        let (cpu_ms, (root_c, sib_c)) = time(cpu_reps, || {
+            let c = cpu::salted_merkle_tree_words(&words, 16, salt).unwrap();
+            (c.root(), c.open(&probe))
+        });
+        let matched = root_g == root_c && sib_g == sib_c;
+        rows.push(Row { kernel: "merkle_salted256_16fp_leaves", size_label: "leaves", size: leaves, gpu_ms, gpu_kernel_ms: gk, cpu_ms, matched });
+    }
+
+    // (c) Ring71 forward 144-slot CRT transform batch (upload + CRT NTT + canonical check + download).
     for log in pick(&[12, 14, 16], &[8]) {
         let rings = 1usize << log;
         let mut rng = SplitMix64::new(log as u64);
-        let words: Vec<u64> = (0..rings * 64).map(|_| rng.next_u64() % P).collect();
-        let (gpu_ms, g) = time(reps, || dev.ring_ntt_words(&words, false).unwrap());
+        let words: Vec<u64> = (0..rings * DEG71).map(|_| rng.next_u64() % P).collect();
+        let (gpu_ms, g) = time(reps, || dev.ring_ntt_words(&words).unwrap());
         let gk = kernel_ms(&dev, reps, || {
-            dev.ring_ntt_words(&words, false).unwrap();
+            dev.ring_ntt_words(&words).unwrap();
         });
-        let (cpu_ms, c) = time(cpu_reps, || cpu::ring_ntt_words(&words, false).unwrap());
-        rows.push(Row { kernel: "ring64_ntt_forward", size_label: "rings", size: rings, gpu_ms, gpu_kernel_ms: gk, cpu_ms, matched: g == c });
+        let (cpu_ms, c) = time(cpu_reps, || cpu::ring_ntt_words(&words).unwrap());
+        rows.push(Row { kernel: "ring71_crt_forward", size_label: "rings", size: rings, gpu_ms, gpu_kernel_ms: gk, cpu_ms, matched: g == c });
     }
 
-    // (c) Akita tier-1 commitment of a general Fp column (decompose + NTT + Ajtai).
+    // (c) Ring71 Akita tier-1 commitment of a general Fp column using VRAM-cached `GpuCrs`.
     for nv in pick(&[16, 18, 20], &[12]) {
         let params = AkitaParams::setup(nv, [7; 32]).unwrap();
+        let crs = dev.upload_akita_crs(&params).unwrap();
         let mut rng = SplitMix64::new(nv as u64);
         let evals: Vec<Fp> = (0..1usize << nv).map(|_| rng.fp()).collect();
-        let (gpu_ms, g) = time(reps, || dev.akita_tier1(&params, &evals).unwrap());
+        let (gpu_ms, g) = time(reps, || dev.akita_tier1_with_crs(&crs, &evals).unwrap());
         let gk = kernel_ms(&dev, reps, || {
-            dev.akita_tier1(&params, &evals).unwrap();
+            dev.akita_tier1_with_crs(&crs, &evals).unwrap();
         });
         let (cpu_ms, c) = time(cpu_reps, || cpu::akita_tier1(&params, &evals).unwrap());
         let mut matched = g == c;
         if nv <= 16 {
             matched &= g == dsig_lattice_pcs::commit::commit_fp(&params, &evals, [1; 32]).tier1;
         }
-        rows.push(Row { kernel: "akita_tier1_commit_fp", size_label: "num_vars", size: nv, gpu_ms, gpu_kernel_ms: gk, cpu_ms, matched });
+        rows.push(Row { kernel: "ring71_akita_tier1_commit_fp", size_label: "num_vars", size: nv, gpu_ms, gpu_kernel_ms: gk, cpu_ms, matched });
+    }
+
+    // (d) WHIR Reed-Solomon LDE (rate 1/4, fold_k = 4) + VRAM 32B salted Merkle commitment + Octopus opening,
+    //     followed by batched WHIR fiber folding (Fp -> Ext5).
+    for log_dom in pick(&[16, 18, 20], &[12]) {
+        let fold_k = 4usize;
+        let log_coeffs = log_dom - 2;
+        let leaves = 1usize << (log_dom - fold_k);
+        let mut rng = SplitMix64::new(300 + log_dom as u64);
+        let coeffs: Vec<u64> = (0..1usize << log_coeffs).map(|_| rng.next_u64() % P).collect();
+        let tree_salt = [0x99u8; 32];
+        let probe = [0usize, 3, leaves / 2 + 1, leaves - 1];
+        let (gpu_ms, (oracle, opened_g, sib_g)) = time(reps, || {
+            let o = dev.whir_lde_commit_words(&coeffs, log_dom, fold_k, tree_salt).unwrap();
+            let (cells, sib) = o.open_fp(&dev, &probe).unwrap();
+            (o, cells, sib)
+        });
+        let gk = kernel_ms(&dev, reps, || {
+            let _ = dev.whir_lde_commit_words(&coeffs, log_dom, fold_k, tree_salt).unwrap();
+        });
+        let (cpu_ms, (cpu_fibers, cpu_tree)) = time(cpu_reps, || cpu::whir_lde_commit_words(&coeffs, log_dom, fold_k, tree_salt).unwrap());
+        let mut expect_cells = Vec::new();
+        for &idx in &probe {
+            expect_cells.extend(cpu_fibers[idx * 16..(idx + 1) * 16].iter().map(|&w| Fp::from_canonical(w).unwrap()));
+        }
+        let mut matched = oracle.root() == cpu_tree.root() && sib_g == cpu_tree.open(&probe) && opened_g == expect_cells;
+        if log_dom <= 16 {
+            matched &= oracle.download_words(&dev).unwrap() == cpu_fibers;
+        }
+        rows.push(Row { kernel: "whir_lde_salted_merkle_rate4_k4", size_label: "domain", size: 1usize << log_dom, gpu_ms, gpu_kernel_ms: gk, cpu_ms, matched });
+
+        let r: Vec<Ext5> = (0..fold_k).map(|_| rng.ext5()).collect();
+        let (fold_gpu_ms, g_fold) = time(reps, || dev.whir_fold_oracle(&oracle, &r).unwrap());
+        let fold_gk = kernel_ms(&dev, reps, || {
+            dev.whir_fold_oracle(&oracle, &r).unwrap();
+        });
+        let (fold_cpu_ms, c_fold) = time(cpu_reps, || cpu::whir_fold_fp_words(&cpu_fibers, log_dom, fold_k, &r).unwrap());
+        rows.push(Row {
+            kernel: "whir_fold_fp_to_ext5_k4",
+            size_label: "leaves",
+            size: leaves,
+            gpu_ms: fold_gpu_ms,
+            gpu_kernel_ms: fold_gk,
+            cpu_ms: fold_cpu_ms,
+            matched: g_fold == c_fold,
+        });
     }
 
     let info = dev.info();
+    let has_clmul = clmul::backend() != Backend::Portable;
     let mut s = String::new();
     s.push_str("{\n");
     s.push_str(&format!("  \"device\": \"{}\",\n", info.name));
@@ -169,7 +253,7 @@ fn main() {
     s.push_str(&format!("  \"vendor_id\": {},\n", info.vendor_id));
     s.push_str(&format!("  \"loader\": \"{}\",\n", info.loader));
     s.push_str(&format!("  \"cpu_threads\": {},\n", dsig_field::par::threads()));
-    s.push_str(&format!("  \"cpu_pclmulqdq\": {},\n", cfg!(all(target_arch = "x86_64", target_feature = "pclmulqdq"))));
+    s.push_str(&format!("  \"cpu_pclmulqdq\": {has_clmul},\n"));
     s.push_str(&format!("  \"gpu_reps\": {reps},\n  \"cpu_reps\": {cpu_reps},\n"));
     s.push_str("  \"kernels\": [\n");
     for (i, r) in rows.iter().enumerate() {

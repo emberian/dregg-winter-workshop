@@ -3,13 +3,14 @@
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_control_flow_attributes : require
 
-// Batched width-64 negacyclic NTT over R_p = F_p[X]/(X^64 + 1), bit-identical to
-// dsig_lattice_pcs::ring64: forward = Ring64Coeff::to_ntt (psi twist, then cyclic NTT),
-// inverse = Ring64Ntt::to_coeff (cyclic NTT, reverse slots 1..64, scale by psi^-i / 64).
-// Two rings per 64-thread workgroup, one butterfly per thread per stage.
+// Batched Ring71 CRT forward transform (70 coefficients -> 144 CRT evaluation slots),
+// bit-identical to dsig_lattice_pcs::ring71::Ring71Coeff::to_ntt (`crt_forward`):
+//   slots 0..128:  a(w_128^i)     via 128-point radix-2 NTT
+//   slots 128..144: a(G w_16^i)   via fold mod (X^16 - C) + G^j twist + 16-point radix-2 NTT.
+// One 64-thread workgroup per Ring71 element (64 butterflies/stage on the 128-pt NTT).
 // Inputs >= p are counted in err[0] and the lowest offending word index is atomicMin'd into
 // err[1]; the output is then unspecified and the host must reject it.
-// Tables layout (u64): psi_pow[64] | inv_psi_scaled[64] | omega_stages[6][32].
+// Tables layout (u64): c_pow[16] (c_pow[0..5] = C^0..C^4) | g_pow[16] | omega_stages[7][64].
 
 #include "include/fp61.glsl"
 
@@ -22,66 +23,106 @@ layout(std430, set = 0, binding = 3) buffer Err { uint err[]; };
 
 layout(push_constant) uniform Push {
     uint rings;
-    uint inverse;
     uint pad0;
     uint pad1;
+    uint pad2;
 } pc;
 
-shared uint64_t a[128];
+shared uint64_t raw[70];
+shared uint64_t lo[128];
+shared uint64_t hi[16];
 
-uint rev6(uint i) {
-    return bitfieldReverse(i) >> 26;
+uint rev7(uint i) {
+    return bitfieldReverse(i) >> 25;
+}
+
+uint rev4(uint i) {
+    return bitfieldReverse(i) >> 28;
 }
 
 void main() {
     uint t = gl_LocalInvocationID.x;
-    uint half_sel = t >> 5;          // which of the two rings
-    uint b = t & 31u;                // butterfly index
-    uint ring = gl_WorkGroupID.x * 2u + half_sel;
-    bool live = ring < pc.rings;
-    uint off = half_sel * 64u;
-
-    // Each thread loads coefficients b and b + 32 of its ring.
-    [[unroll]] for (uint h = 0u; h < 2u; ++h) {
-        uint i = b + 32u * h;
-        uint64_t v = 0ul;
-        if (live) {
-            uint idx = ring * 64u + i;
-            v = inp[idx];
-            if (v >= FP_P) {
-                atomicAdd(err[0], 1u);
-                atomicMin(err[1], idx);
-                v = 0ul;
-            }
-            if (pc.inverse == 0u) {
-                v = fp_mul(v, tables[i]);
-            }
-        }
-        a[off + rev6(i)] = v;
+    uint ring = gl_WorkGroupID.x;
+    if (ring >= pc.rings) {
+        return;
     }
+
+    uint base_in = ring * 70u;
+    uint64_t v0 = inp[base_in + t];
+    if (v0 >= FP_P) {
+        atomicAdd(err[0], 1u);
+        atomicMin(err[1], base_in + t);
+        v0 = 0ul;
+    }
+    raw[t] = v0;
+    lo[rev7(t)] = v0;
+
+    uint64_t v1 = 0ul;
+    if (t < 6u) {
+        uint idx = base_in + 64u + t;
+        v1 = inp[idx];
+        if (v1 >= FP_P) {
+            atomicAdd(err[0], 1u);
+            atomicMin(err[1], idx);
+            v1 = 0ul;
+        }
+        raw[64u + t] = v1;
+    }
+    lo[rev7(64u + t)] = v1;
     barrier();
-    [[unroll]] for (uint s = 0u; s < 6u; ++s) {
+
+    // 128-point radix-2 NTT (7 stages, 64 butterflies/stage).
+    [[unroll]] for (uint s = 0u; s < 7u; ++s) {
         uint half_len = 1u << s;
         uint len = half_len << 1;
-        uint base = (b / half_len) * len;
-        uint j = b % half_len;
-        uint64_t u = a[off + base + j];
-        uint64_t v = fp_mul(a[off + base + j + half_len], tables[128u + 32u * s + j]);
+        uint base = (t / half_len) * len;
+        uint j = t % half_len;
+        uint64_t u = lo[base + j];
+        uint64_t v = fp_mul(lo[base + j + half_len], tables[32u + 64u * s + j]);
         barrier();
-        a[off + base + j] = fp_add(u, v);
-        a[off + base + j + half_len] = fp_sub(u, v);
+        lo[base + j] = fp_add(u, v);
+        lo[base + j + half_len] = fp_sub(u, v);
         barrier();
     }
-    if (live) {
-        [[unroll]] for (uint h = 0u; h < 2u; ++h) {
-            uint i = b + 32u * h;
-            uint64_t v;
-            if (pc.inverse == 0u) {
-                v = a[off + i];
-            } else {
-                v = fp_mul(a[off + ((64u - i) & 63u)], tables[64u + i]);
-            }
-            outp[ring * 64u + i] = v;
+
+    // Coset fold mod (X^16 - C) + G^j twist + 16-point radix-2 NTT.
+    if (t < 16u) {
+        uint64_t acc = raw[t];
+        acc = fp_add(acc, fp_mul(raw[16u + t], tables[1u]));
+        acc = fp_add(acc, fp_mul(raw[32u + t], tables[2u]));
+        acc = fp_add(acc, fp_mul(raw[48u + t], tables[3u]));
+        if (t < 6u) {
+            acc = fp_add(acc, fp_mul(raw[64u + t], tables[4u]));
         }
+        hi[rev4(t)] = fp_mul(acc, tables[16u + t]);
+    }
+    barrier();
+
+    [[unroll]] for (uint s = 0u; s < 4u; ++s) {
+        uint half_len = 1u << s;
+        uint len = half_len << 1;
+        uint64_t u = 0ul;
+        uint64_t v = 0ul;
+        uint base = 0u;
+        uint j = 0u;
+        if (t < 8u) {
+            base = (t / half_len) * len;
+            j = t % half_len;
+            u = hi[base + j];
+            v = fp_mul(hi[base + j + half_len], tables[32u + 64u * s + j]);
+        }
+        barrier();
+        if (t < 8u) {
+            hi[base + j] = fp_add(u, v);
+            hi[base + j + half_len] = fp_sub(u, v);
+        }
+        barrier();
+    }
+
+    uint base_out = ring * 144u;
+    outp[base_out + t] = lo[t];
+    outp[base_out + 64u + t] = lo[64u + t];
+    if (t < 16u) {
+        outp[base_out + 128u + t] = hi[t];
     }
 }

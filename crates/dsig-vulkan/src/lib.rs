@@ -1,13 +1,18 @@
 //! `dsig-vulkan`: a zero-external-dependency Vulkan compute runtime (raw `dlopen` FFI of
-//! `libvulkan.so.1`) and GPU kernels that reproduce dsig-v2 prover work bit for bit:
+//! `libvulkan.so.1`) with a persistent VRAM buffer pool, cached device CRS/tables, zero-copy
+//! little-endian host transfers, and GPU kernels that reproduce dsig-v2 prover work bit for bit:
 //!
-//! * [`keccak`]: batched `Keccak-p[1600]` traces (natural per-round states and the bitsliced
-//!   64-instance block layout the binary-field Keccak GKR prover consumes);
+//! * [`keccak`]: batched `Keccak-p[1600]` traces (natural per-round states and VRAM-resident
+//!   bitsliced 64-instance block layout for the binary-field Keccak GKR prover);
 //! * [`gkr`]: the first instance-variable round of the GKR main (`chi`) sumcheck over a full
 //!   bitsliced layer table, with `GF(2^320)` arithmetic on the device;
-//! * [`merkle`]: `TurboSHAKE256` 400-bit Merkle trees (leaf layer + every internal level);
-//! * [`ring`]: batched width-64 negacyclic NTTs over `F_p[X]/(X^64 + 1)` and the Akita tier-1
-//!   leaf commitment (balanced decomposition, NTT, Ajtai matrix accumulate).
+//! * [`merkle`]: `TurboSHAKE256` 400-bit and 256-bit tree-salted/index-tweaked Merkle trees,
+//!   including VRAM-resident [`merkle::GpuMerkleTree`] and [`merkle::GpuSaltedMerkleTree`] that
+//!   download only the root/cap on commit and gather only deduplicated Octopus siblings on open;
+//! * [`ring`]: batched `Ring71` (`Z_{p61}[X]/Phi_71(X)`) 144-slot CRT forward transforms and
+//!   Akita tier-1 commitments backed by VRAM-cached [`ring::GpuCrs`];
+//! * [`whir`]: batched GPU WHIR Reed–Solomon LDE + 32-byte salted fiber Merkle commitments and
+//!   `Ext5` fiber folding.
 //!
 //! There is no silent CPU fallback: [`Device::open`] returns a typed [`VulkanError`] when no
 //! loader or no suitable GPU exists, and the CPU reference implementations live in [`cpu`] as a
@@ -15,7 +20,7 @@
 
 #![deny(warnings)]
 
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell, RefCell};
 use std::fmt;
 use std::rc::Rc;
 
@@ -25,6 +30,7 @@ pub mod gkr;
 pub mod keccak;
 pub mod merkle;
 pub mod ring;
+pub mod whir;
 
 pub use ffi::DeviceInfo;
 use ffi::{Engine, Op, RawBuffer};
@@ -115,10 +121,14 @@ pub(crate) enum Kernel {
     RingNtt = 4,
     AkitaDecomposeNtt = 5,
     AkitaAjtai = 6,
+    WhirLde = 7,
+    WhirFold = 8,
+    SaltedMerkleLeaf = 9,
+    SaltedMerkleNode = 10,
 }
 
 /// `(SPIR-V, storage-buffer bindings)` per [`Kernel`], compiled by `tools/regenerate_spirv.sh`.
-const KERNELS: [(&[u8], usize); 7] = [
+const KERNELS: [(&[u8], usize); 11] = [
     (include_bytes!("../shaders/keccak_trace.spv"), 3),
     (include_bytes!("../shaders/merkle_leaf.spv"), 2),
     (include_bytes!("../shaders/merkle_node.spv"), 1),
@@ -126,35 +136,48 @@ const KERNELS: [(&[u8], usize); 7] = [
     (include_bytes!("../shaders/ring_ntt.spv"), 4),
     (include_bytes!("../shaders/akita_decompose_ntt.spv"), 4),
     (include_bytes!("../shaders/akita_ajtai.spv"), 3),
+    (include_bytes!("../shaders/whir_lde.spv"), 3),
+    (include_bytes!("../shaders/whir_fold.spv"), 4),
+    (include_bytes!("../shaders/salted_merkle_leaf.spv"), 2),
+    (include_bytes!("../shaders/salted_merkle_node.spv"), 1),
 ];
 
 pub(crate) fn spirv_words(bytes: &[u8]) -> Vec<u32> {
-    assert!(bytes.len().is_multiple_of(4) && bytes.len() >= 20, "SPIR-V module is word-aligned");
+    assert!(bytes.len().is_multiple_of(4) && bytes.len().ge(&20), "SPIR-V module is word-aligned");
     let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
     assert_eq!(words[0], 0x0723_0203, "SPIR-V magic");
     words
 }
 
-/// An open GPU with every kernel pipeline built. Single-threaded: jobs are synchronous.
+/// An open GPU with every kernel pipeline built and a persistent VRAM buffer pool.
+/// Single-threaded: jobs are synchronous.
 pub struct Device {
     eng: Rc<Engine>,
     last_kernel_ns: Cell<Option<f64>>,
+    ntt_tables_buf: OnceCell<Buffer>,
+    scratch_words: RefCell<Vec<u64>>,
 }
 
-/// A device-local storage buffer, freed on drop.
+/// A device-local storage buffer backed by [`Device`]'s persistent VRAM pool; returned to the
+/// pool on drop.
 pub struct Buffer {
     eng: Rc<Engine>,
     raw: RawBuffer,
+    logical_size: u64,
 }
 
 impl Drop for Buffer {
     fn drop(&mut self) {
-        self.eng.destroy_buffer(&self.raw);
+        self.eng.release_buffer(self.raw);
     }
 }
 
 impl Buffer {
     pub fn size(&self) -> u64 {
+        self.logical_size
+    }
+
+    pub fn capacity(&self) -> u64 {
         self.raw.size
     }
 }
@@ -165,6 +188,7 @@ pub(crate) enum Step<'a> {
     Zero(&'a Buffer, u64),
     Dispatch(Kernel, Vec<&'a Buffer>, [u32; 4], u32),
     Download(&'a Buffer, u64, u64),
+    DownloadGather(&'a Buffer, &'a [u64], u64),
     TimerStart,
     TimerStop,
 }
@@ -175,11 +199,21 @@ impl Device {
         let words: Vec<(Vec<u32>, usize)> = KERNELS.iter().map(|&(b, n)| (spirv_words(b), n)).collect();
         let refs: Vec<(&[u32], usize)> = words.iter().map(|(w, n)| (w.as_slice(), *n)).collect();
         let eng = Engine::open(&refs)?;
-        Ok(Self { eng: Rc::new(eng), last_kernel_ns: Cell::new(None) })
+        Ok(Self {
+            eng: Rc::new(eng),
+            last_kernel_ns: Cell::new(None),
+            ntt_tables_buf: OnceCell::new(),
+            scratch_words: RefCell::new(Vec::new()),
+        })
     }
 
     pub fn info(&self) -> &DeviceInfo {
         &self.eng.info
+    }
+
+    /// `(count, total_bytes)` of free device-local buffers currently cached in the VRAM pool.
+    pub fn pool_stats(&self) -> (usize, u64) {
+        self.eng.pool_stats()
     }
 
     /// Device time between the timer markers of the last kernel job (GPU timestamps), if the
@@ -189,11 +223,24 @@ impl Device {
     }
 
     pub(crate) fn buffer(&self, bytes: u64) -> Result<Buffer, Error> {
-        Ok(Buffer { eng: self.eng.clone(), raw: self.eng.create_buffer(bytes)? })
+        let raw = self.eng.acquire_buffer(bytes)?;
+        Ok(Buffer { eng: self.eng.clone(), raw, logical_size: bytes })
     }
 
-    /// Run `steps` as one submission and return the downloads in order.
-    pub(crate) fn run(&self, steps: &[Step<'_>]) -> Result<Vec<Vec<u8>>, Error> {
+    pub(crate) fn ntt_tables_buffer(&self) -> Result<&Buffer, Error> {
+        if let Some(b) = self.ntt_tables_buf.get() {
+            return Ok(b);
+        }
+        let tab = ring::ntt_tables();
+        let bytes = words_as_bytes(&tab);
+        let buf = self.buffer(bytes.len() as u64)?;
+        self.run_with(&[Step::Upload(&buf, bytes)], |_| ())?;
+        let _ = self.ntt_tables_buf.set(buf);
+        Ok(self.ntt_tables_buf.get().expect("just initialized"))
+    }
+
+    /// Run `steps` as one submission and pass borrowed `HOST_CACHED` staging slices directly to `f`.
+    pub(crate) fn run_with<R>(&self, steps: &[Step<'_>], f: impl FnOnce(&[&[u8]]) -> R) -> Result<R, Error> {
         let ops: Vec<Op<'_>> = steps
             .iter()
             .map(|s| match s {
@@ -207,30 +254,93 @@ impl Device {
                     Op::Dispatch { kernel: *k as usize, buffers: bufs.iter().map(|b| &b.raw).collect(), push: p, groups: *groups }
                 }
                 Step::Download(b, offset, len) => Op::Download { src: &b.raw, offset: *offset, len: *len },
+                Step::DownloadGather(b, offsets, elem_len) => Op::DownloadGather { src: &b.raw, offsets, elem_len: *elem_len },
                 Step::TimerStart => Op::TimestampBegin,
                 Step::TimerStop => Op::TimestampEnd,
             })
             .collect();
-        let out = self.eng.run(&ops)?;
-        if out.kernel_ns.is_some() {
-            self.last_kernel_ns.set(out.kernel_ns);
+        let mut ts = None;
+        let out = self.eng.run_with(&ops, |slices, kernel_ns| {
+            ts = kernel_ns;
+            f(slices)
+        })?;
+        if ts.is_some() {
+            self.last_kernel_ns.set(ts);
         }
-        Ok(out.downloads)
+        Ok(out)
+    }
+
+    pub(crate) fn with_fp_words<R>(&self, fps: &[dsig_field::fp::Fp], f: impl FnOnce(&[u64]) -> R) -> R {
+        let mut scratch = self.scratch_words.borrow_mut();
+        scratch.clear();
+        scratch.extend(fps.iter().map(|x| x.value()));
+        f(&scratch)
     }
 }
 
-/// `u64` words as little-endian bytes.
-pub(crate) fn words_to_bytes(words: &[u64]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(8 * words.len());
-    for w in words {
-        out.extend_from_slice(&w.to_le_bytes());
+/// Zero-copy view of `u64` words as little-endian bytes on little-endian targets.
+#[cfg(target_endian = "little")]
+#[inline(always)]
+pub(crate) fn words_as_bytes(words: &[u64]) -> &[u8] {
+    // SAFETY: `u64` has no padding, alignment >= 1, and target is little-endian.
+    unsafe { core::slice::from_raw_parts(words.as_ptr().cast::<u8>(), core::mem::size_of_val(words)) }
+}
+
+/// Zero-copy view of `Keccak` states (`[u64; 25]`) as little-endian bytes on little-endian targets.
+#[cfg(target_endian = "little")]
+#[inline(always)]
+pub(crate) fn states_as_bytes(states: &[dsig_field::keccak::State]) -> &[u8] {
+    // SAFETY: `[u64; 25]` is contiguous `u64`s with no padding and target is little-endian.
+    unsafe { core::slice::from_raw_parts(states.as_ptr().cast::<u8>(), core::mem::size_of_val(states)) }
+}
+
+/// Fast readback of little-endian bytes into `Vec<u64>`, parallelizing page faults and copies
+/// across the persistent worker pool when the payload is multi-megabyte.
+#[cfg(target_endian = "little")]
+#[inline]
+pub(crate) fn copy_bytes_to_words(bytes: &[u8]) -> Vec<u64> {
+    assert!(bytes.len().is_multiple_of(8));
+    let n = bytes.len() / 8;
+    let mut out: Vec<u64> = Vec::with_capacity(n);
+    if n == 0 {
+        return out;
+    }
+    if n <= (1 << 20) {
+        // SAFETY: `bytes` has `8 * n` valid initialized bytes and `out` has capacity `n`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_mut_ptr().cast::<u8>(), bytes.len());
+            out.set_len(n);
+        }
+    } else {
+        dsig_field::par::for_each_chunk_mut(&mut out.spare_capacity_mut()[..n], 1 << 18, |off, chunk| {
+            let byte_off = off * 8;
+            let byte_len = chunk.len() * 8;
+            // SAFETY: disjoint non-overlapping slices of `bytes` and `out`'s spare capacity.
+            unsafe {
+                core::ptr::copy_nonoverlapping(bytes.as_ptr().add(byte_off), chunk.as_mut_ptr().cast::<u8>(), byte_len);
+            }
+        });
+        // SAFETY: `for_each_chunk_mut` initialized every slot in `0..n`.
+        unsafe { out.set_len(n) };
     }
     out
 }
 
-/// Little-endian bytes as `u64` words.
-pub(crate) fn bytes_to_words(bytes: &[u8]) -> Vec<u64> {
-    bytes.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect()
+/// Single-`memcpy` readback of little-endian bytes into `Vec<State>` (`[u64; 25]`).
+#[cfg(target_endian = "little")]
+#[inline]
+pub(crate) fn copy_bytes_to_states(bytes: &[u8]) -> Vec<dsig_field::keccak::State> {
+    assert!(bytes.len().is_multiple_of(200));
+    let n = bytes.len() / 200;
+    let mut out: Vec<dsig_field::keccak::State> = Vec::with_capacity(n);
+    if n > 0 {
+        // SAFETY: `State = [u64; 25]` is 200 contiguous initialized bytes on little-endian.
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_mut_ptr().cast::<u8>(), bytes.len());
+            out.set_len(n);
+        }
+    }
+    out
 }
 
 /// Read the `[count, first_index]` device validation flag of an Fp kernel.
