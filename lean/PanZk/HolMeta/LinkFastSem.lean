@@ -1996,7 +1996,9 @@ def linkFastSem (rs : List Report) (order : List (List XFThm) → List DefKey) :
     | .error e => .error e
 
 /-- Soundness of `linkFastSem`: every export of every article holds in `linkModel (eLD Dx) V`
-given that the returned open axioms do. Handles both `cdef` and `tdef` (`defineTypeOp`). -/
+given that the returned open axioms do, AND every defined or primitive constant occurring in any
+export conclusion or hypothesis is a type instance of its DAG / primitive generic type
+(`InstSigTm (sigOf (eLD Dx))`). Handles both `cdef` and `tdef` (`defineTypeOp`). -/
 theorem linkFastSem_sound {arts : List (String × Report)}
     (hchk : ∀ p, p ∈ arts → checkText p.1 = .ok p.2)
     {order : List (List XFThm) → List DefKey}
@@ -2004,9 +2006,12 @@ theorem linkFastSem_sound {arts : List (String × Report)}
     (h : linkFastSem (arts.map Prod.snd) order = .ok (Dx, ls, u)) (V : NeVar)
     (hOpen : Sat (u.map fun a => forgetAx a.ax) (linkModel (eLD Dx) V)) :
     LinkDAGWF [] [] (eLD Dx) ∧
-    ∀ p, p ∈ arts → ∀ th, th ∈ p.2.exports →
+    (∀ p, p ∈ arts → ∀ th, th ∈ p.2.exports →
       Sat [(th.hyps.map eraseTm, eraseTm th.concl)] (linkModel (eLD Dx) V) ∧
-      Sat [forgetThm th] (linkModel (eLD Dx) V) := by
+      Sat [forgetThm th] (linkModel (eLD Dx) V)) ∧
+    (∀ p, p ∈ arts → ∀ th, th ∈ p.2.exports →
+      InstSigTm (sigOf (eLD Dx)) (forgetAll th.concl) ∧
+      ∀ hyp, hyp ∈ th.hyps → InstSigTm (sigOf (eLD Dx)) (forgetAll hyp)) := by
   simp only [linkFastSem] at h
   split at h; · cases h
   rename_i ls' xs hx
@@ -2029,10 +2034,14 @@ theorem linkFastSem_sound {arts : List (String × Report)}
         exact checkText_store (hchk p hp)
       obtain ⟨hg, _, hok, hm⟩ := xfReports_ok _ hrs (empty_storeOk {}) hx
       have hDxOk := linkDefListX_ok hok (order ls')
-      obtain ⟨hwf, _⟩ := dagWFG_sound _ hDxOk
+      obtain ⟨hwf, rfl⟩ := dagWFG_sound _ hDxOk
         (fun _ h' => absurd h' List.not_mem_nil) (fun _ h' => absurd h' List.not_mem_nil) hdag
       have hlink := valFastSem_sound hg hDxOk ls' (arts.map Prod.snd) (SemIdxOk.empty xs.g) hok hm hval
         (u'.map fun a => forgetAx a.ax) (fun a ha => List.mem_map_of_mem ha)
+      have hinstAll : ls'.all (fun l => l.all fun y =>
+          instSigTmB (sigMapOf (linkDefListX ls' (order ls'))) y.c &&
+          y.hs.all (instSigTmB (sigMapOf (linkDefListX ls' (order ls'))))) = true := by
+        simpa using hinst
       have haxB : ∀ p, p ∈ arts → ∀ th, th ∈ p.2.exports → ∀ a, a ∈ th.axioms →
           IsBool (eraseTm a.concl) ∧ ∀ x, x ∈ a.hyps.map eraseTm → IsBool x := by
         intro p hp th hth a ha
@@ -2047,8 +2056,35 @@ theorem linkFastSem_sound {arts : List (String × Report)}
         rw [← hy'.2.2.2.2.1] at ha
         obtain ⟨xa, hxa, rfl⟩ := List.mem_map.mp ha
         exact (hy'.2.2.2.2.2.2.1 xa hxa).2.2.2.2.2
+      have hInstExp : ∀ p, p ∈ arts → ∀ th, th ∈ p.2.exports →
+          InstSigTm (sigOf (eLD (linkDefListX ls' (order ls')))) (forgetAll th.concl) ∧
+          ∀ hyp, hyp ∈ th.hyps →
+            InstSigTm (sigOf (eLD (linkDefListX ls' (order ls')))) (forgetAll hyp) := by
+        intro p hp th hth
+        have hrMem : p.2 ∈ arts.map Prod.snd := List.mem_map_of_mem hp
+        have ⟨l, hl, hlm⟩ : ∃ l, l ∈ ls' ∧ l.map XFThm.th = p.2.exports := by
+          have : p.2.exports ∈ ls'.map (List.map XFThm.th) := hm ▸ List.mem_map_of_mem hrMem
+          exact List.mem_map.mp this
+        obtain ⟨s, _, hokl⟩ := hok l hl
+        rw [← hlm] at hth
+        obtain ⟨y, hy, rfl⟩ := List.mem_map.mp hth
+        have hy' := hokl y hy
+        have hyInst := List.all_eq_true.mp (List.all_eq_true.mp hinstAll l hl) y hy
+        simp only [Bool.and_eq_true, List.all_eq_true] at hyInst
+        refine ⟨?_, fun hyp hhyp => ?_⟩
+        · rw [← hy'.2.1]
+          exact instSigTmB_sound _ y.c (by rw [hy'.2.1, forgetAll_idem]) hyInst.1
+        · obtain ⟨k, hk, rfl⟩ := List.mem_iff_getElem.mp hhyp
+          have hk' : k < y.hs.length := by rw [hy'.2.2.1]; exact hk
+          have hzMem : (y.hs[k], y.th.hyps[k]) ∈ y.hs.zip y.th.hyps := by
+            rw [List.mem_iff_getElem]
+            exact ⟨k, by simp; omega, by simp⟩
+          obtain ⟨_, hye⟩ := hy'.2.2.2.1 _ hzMem
+          rw [← hye]
+          exact instSigTmB_sound _ y.hs[k] (by rw [hye, forgetAll_idem])
+            (hyInst.2 _ (List.getElem_mem hk'))
       exact ⟨hwf, linked_sem_sat hwf V hOpen arts [] hchk haxB
-        (fun _ h' => absurd h' List.not_mem_nil) hlink⟩
+        (fun _ h' => absurd h' List.not_mem_nil) hlink, hInstExp⟩
 
 /-- Check that `Dx` does not redefine any HOL base constant (`T, F, ~, /\, \/, ==>, !, ?, @`). -/
 def noBaseRedefB : List LinkDefX → Bool
@@ -2082,7 +2118,8 @@ def baseOpenSemF (Dx : List LinkDefX) (u : List XFAx) : Bool :=
 
 /-- Unconditional semantic linking soundness when all open axioms are in `BoolDefs.axioms`
 (or there are no open axioms at all): every export of every linked article (constant AND type
-definitions included) holds in `linkModel (eLD Dx) V` with no remaining axiom assumptions. -/
+definitions included) holds in `linkModel (eLD Dx) V` with no remaining axiom assumptions, and
+every defined/primitive constant in every export occurs at a type instance of its DAG signature. -/
 theorem linkFastSem_bool {arts : List (String × Report)}
     (hchk : ∀ p, p ∈ arts → checkText p.1 = .ok p.2)
     {order : List (List XFThm) → List DefKey}
@@ -2090,9 +2127,12 @@ theorem linkFastSem_bool {arts : List (String × Report)}
     (h : linkFastSem (arts.map Prod.snd) order = .ok (Dx, ls, u))
     (hb : baseOpenSemF Dx u = true) (V : NeVar) :
     LinkDAGWF [] [] (eLD Dx) ∧
-    ∀ p, p ∈ arts → ∀ th, th ∈ p.2.exports →
+    (∀ p, p ∈ arts → ∀ th, th ∈ p.2.exports →
       Sat [(th.hyps.map eraseTm, eraseTm th.concl)] (linkModel (eLD Dx) V) ∧
-      Sat [forgetThm th] (linkModel (eLD Dx) V) := by
+      Sat [forgetThm th] (linkModel (eLD Dx) V)) ∧
+    (∀ p, p ∈ arts → ∀ th, th ∈ p.2.exports →
+      InstSigTm (sigOf (eLD Dx)) (forgetAll th.concl) ∧
+      ∀ hyp, hyp ∈ th.hyps → InstSigTm (sigOf (eLD Dx)) (forgetAll hyp)) := by
   have hcopy := h
   simp only [linkFastSem] at hcopy
   split at hcopy; · cases hcopy
@@ -2139,5 +2179,32 @@ theorem linkFastSem_bool {arts : List (String × Report)}
         rw [hq']
         exact sat_mem (boolDefs_sat_linkModel hwf (noBaseRedefB_sound _ hnb) V)
           (List.mem_map_of_mem (f := fun b => (([] : List Term), b)) hbm)
+
+/-- **Consistency and general-model existence of a linked closure (`linkFastSem_bool_consistent`).**
+Composes `linkFastSem_bool` with `SelectModel.selectAx_sat_of_eps` and
+`SelectModel.exists_derivModel_of_sat`: whenever `linkFastSem` succeeds with only `bool_defs`
+axioms open and no base-constant redefinition (`noBaseRedefB Dx = true`), the theory formed by
+`SELECT_AX` together with every provenance-erased exported theorem of every linked article is
+satisfied by the standard model `linkModel (eLD Dx) V`, is consistent (`Consistent`), and admits a
+general Henkin model (`∃ F, DerivModel _ F`). -/
+theorem linkFastSem_bool_consistent {arts : List (String × Report)}
+    (hchk : ∀ p, p ∈ arts → checkText p.1 = .ok p.2)
+    {order : List (List XFThm) → List DefKey}
+    {Dx : List LinkDefX} {ls : List (List XFThm)} {u : List XFAx}
+    (h : linkFastSem (arts.map Prod.snd) order = .ok (Dx, ls, u))
+    (hb : baseOpenSemF Dx u = true) (hnb : noBaseRedefB Dx = true) (V : NeVar) :
+    let T := selectAx :: arts.flatMap fun p => p.2.exports.map forgetThm
+    Sat T (linkModel (eLD Dx) V) ∧ Consistent T (fun _ => False) ∧ ∃ F, DerivModel T F := by
+  intro T
+  obtain ⟨hwf, hsatExp, _⟩ := linkFastSem_bool hchk h hb V
+  have hStd : StdBase (linkModel (eLD Dx) V) := stdBase_linkModel hwf (noBaseRedefB_sound _ hnb) V
+  have hSel : Sat [selectAx] (linkModel (eLD Dx) V) := selectAx_sat_of_eps hStd.sSel
+  have hSatT : Sat T (linkModel (eLD Dx) V) := by
+    refine sat_of_singles fun q hq => ?_
+    simp only [T, List.mem_cons, List.mem_flatMap, List.mem_map] at hq
+    rcases hq with rfl | ⟨p, hp, th, hth, rfl⟩
+    · exact hSel
+    · exact (hsatExp p hp th hth).2
+  exact ⟨hSatT, exists_derivModel_of_sat List.mem_cons_self hSatT⟩
 
 end PanZk.HolMeta

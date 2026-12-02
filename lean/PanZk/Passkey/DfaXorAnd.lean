@@ -151,6 +151,10 @@ def runB (P : Plan) : List (Nat × Lin) → List (List Lin) → B (List (Nat × 
 def initState (A : FinDfa) (P : Plan) : List (Nat × Lin) :=
   P.sts.map fun q => (q, Lin.const (q == A.init))
 
+/-- The one-hot state starting from an arbitrary state `q0` (for prefix-folded suffix circuits). -/
+def initStateFrom (P : Plan) (q0 : Nat) : List (Nat × Lin) :=
+  P.sts.map fun q => (q, Lin.const (q == q0))
+
 /-- The output: the XOR of the tracked states from which `pad` zeros reach acceptance. -/
 def accForm (A : FinDfa) (P : Plan) (pad : Nat) (st : List (Nat × Lin)) : Lin :=
   xorL (P.sts.filterMap fun q =>
@@ -160,5 +164,10 @@ def accForm (A : FinDfa) (P : Plan) (pad : Nat) (st : List (Nat × Lin)) : Lin :
 def dfaCircuit (A : FinDfa) (sink n pad : Nat) : Circuit :=
   let P := plan A sink
   circuit (8 * n) (runB P (initState A P) (byteForms n)) fun st => [accForm A P pad st]
+
+/-- The circuit of `A` starting from state `q0`, on `n` input bytes followed by `pad` zeros. -/
+def dfaCircuitFrom (A : FinDfa) (sink q0 n pad : Nat) : Circuit :=
+  let P := plan A sink
+  circuit (8 * n) (runB P (initStateFrom P q0) (byteForms n)) fun st => [accForm A P pad st]
 
 end PanZk.Passkey.DfaXorAnd

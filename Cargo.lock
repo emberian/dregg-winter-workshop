@@ -850,6 +850,7 @@ dependencies = [
  "panzk-voleith",
  "panzk-xorand",
  "serde_json",
+ "zeroize",
 ]
 
 [[package]]
