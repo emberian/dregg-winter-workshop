@@ -21,14 +21,17 @@
 //! `--selftest [--weaken C] [--tamper CLASS:CUSTODIAN]` runs the client side here: random inputs in the op windows,
 //! all four ops, outputs against an `f64` reference.
 
+#[allow(dead_code)]
 #[path = "bonsai27b_full_layer0_3proc/mpc.rs"]
 mod mpc;
+#[allow(dead_code)]
 #[path = "bonsai27b_full_layer0_3proc/net.rs"]
 mod net;
+#[allow(dead_code)]
 #[path = "dark_custodiand/ops.rs"]
 mod ops;
 
-use dark_nonlin::field61::{fp61_add, fp61_mul, fp61_sub, P61};
+use dark_nonlin::field61::{fp61_add, fp61_mul, P61};
 use mpc::*;
 use net::*;
 use std::os::unix::net::UnixListener;
@@ -419,7 +422,6 @@ struct Client {
     links: Vec<Link>,
     children: Vec<Child>,
     dir: PathBuf,
-    rng: Stream,
 }
 
 fn fp_of(v: f64, frac: u32) -> u64 {
@@ -459,18 +461,7 @@ impl Client {
         }
         let check_mac = !cfg.iter().any(|(_, a)| a.windows(2).any(|w| w[0] == "--weaken" && w[1].split(',').any(|c| c == "mac")));
         let two_plane = !cfg.iter().any(|(_, a)| a.iter().any(|x| x == "--trunc-bits" || x == "--trunc-dual" || x == "--spline-dual"));
-        Ok(Self { check_mac, two_plane, links, children, dir, rng: Stream::new(&urandom32(), "selftest/share", 0) })
-    }
-
-    fn share(&mut self, x: &[u64]) -> [Vec<u64>; 3] {
-        let (mut a, mut b, mut c) = (Vec::with_capacity(x.len()), Vec::with_capacity(x.len()), Vec::with_capacity(x.len()));
-        for &v in x {
-            let (s0, s1) = (self.rng.fp(), self.rng.fp());
-            a.push(s0);
-            b.push(s1);
-            c.push(fp61_sub(fp61_sub(v, s0), s1));
-        }
-        [a, b, c]
+        Ok(Self { check_mac, two_plane, links, children, dir })
     }
 
     /// Send one op, receive the opened output and check its MAC. `Err` on a custodian abort or a MAC mismatch.

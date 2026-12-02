@@ -20,8 +20,9 @@
 //!   query scores are opened to the owner via a custodian-MAC-checked masked opening plus
 //!   replicated pair mask shares verified by the owner (no `alpha` leakage).
 //! - [`ErasureReceipt::verify`] checks every byte (distinct non-zero state commits, non-zero
-//!   masked state fingerprint, per-custodian transcript binding tags, delta fingerprints, and
-//!   live-state SPDZ MAC check).
+//!   masked state fingerprint, per-custodian transcript binding tags, delta fingerprints,
+//!   live-state SPDZ MAC check, `prev_commits` state-chain transition, and 3-of-3 strict
+//!   Ed25519 custodian attestations against the expected committee).
 //! - Production `serve()` exposes NO share-dumping audit or fault-injection wire commands.
 
 use std::collections::{BTreeMap, HashMap};
@@ -30,6 +31,8 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
+
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 
 use crate::dcbor::{self, Cbor};
 use crate::entropy::OsEntropy;
@@ -52,8 +55,14 @@ pub const STEP_DEN: u64 = 1 << 18;
 /// Dense matrix entry count (for reference comparison against compact rank-1 `2 * DK` custody).
 pub const MAT: usize = DK * DK;
 pub const NBITS: usize = 2 * BITS * DK;
-/// Bytes of the binary [`ErasureReceipt`]: realm, target, then 3 x (commit + 4 `B61Ext5` + transcript tag).
-pub const ERASURE_RECEIPT_BYTES: usize = 16 + 3 * (32 + 4 * 40 + 32);
+/// Bytes of the core algebraic [`ErasureReceipt`] (`688 B`, byte-exact with `dreggference-wire`):
+/// realm, target, then 3 x (commit + 4 `B61Ext5` + transcript tag).
+pub const ERASURE_RECEIPT_CORE_BYTES: usize = 16 + 3 * (32 + 4 * 40 + 32);
+/// Bytes of the full custodian-attested [`ErasureReceipt`] (`1,072 B`):
+/// `688 B` algebraic core + `3 * 32 B` `prev_commits` + `3 * 32 B` Ed25519 pubkeys + `3 * 64 B` Ed25519 signatures.
+pub const ERASURE_RECEIPT_BYTES: usize = ERASURE_RECEIPT_CORE_BYTES + 3 * 32 + 3 * 32 + 3 * 64;
+/// Domain separation string for the 3-custodian Ed25519 attestation digest.
+pub const ERASURE_ATTEST_DOMAIN: &[u8] = b"hfhss/plastic-memory/erasure-attest/v3";
 
 pub mod cmd {
     pub const SETUP: u8 = 1;
@@ -553,8 +562,15 @@ fn get_ext(m: &Cbor, key: &str) -> Option<Ext5> {
     }
 }
 
+fn get_b64(m: &Cbor, key: &str) -> Option<[u8; 64]> {
+    match get(m, key)? {
+        Cbor::Bytes(b) => b.as_slice().try_into().ok(),
+        _ => None,
+    }
+}
+
 pub const UPDATE_SCHEMA: &str = "hfhss/plastic-memory/episode-update/v2";
-pub const ERASURE_SCHEMA: &str = "hfhss/plastic-memory/erasure/v2";
+pub const ERASURE_SCHEMA: &str = "hfhss/plastic-memory/erasure/v3";
 
 impl EpisodeUpdateReceipt {
     fn totals(&self) -> (Ext5, u64, u64, u64, u64) {
@@ -672,15 +688,74 @@ pub fn erasure_transcript_tag(id: usize, realm: u64, target: u64, commits: &[[u8
     h.digest32()
 }
 
-/// Erasure receipt: per custodian a state commitment, four `B61Ext5` elements
-/// `[pi_val, pi_mac, y, sigma]`, and a transcript binding tag (688 bytes, zero unverified bytes).
+/// Canonical 32-byte attestation digest signed by all 3 custodians over:
+/// `(realm, target, prev_commits, commits, core_688_receipt_digest)`.
+pub fn erasure_attestation_digest(
+    realm: u64,
+    target: u64,
+    prev_commits: &[[u8; 32]; 3],
+    commits: &[[u8; 32]; 3],
+    core_receipt_bytes: &[u8],
+) -> [u8; 32] {
+    debug_assert_eq!(core_receipt_bytes.len(), ERASURE_RECEIPT_CORE_BYTES);
+    let core_digest = commit(core_receipt_bytes);
+    let mut h = TurboShake256::new(ds::COMMIT);
+    h.absorb(ERASURE_ATTEST_DOMAIN).absorb_u64(realm).absorb_u64(target);
+    for c in prev_commits {
+        h.absorb(c);
+    }
+    for c in commits {
+        h.absorb(c);
+    }
+    h.absorb(&core_digest);
+    h.digest32()
+}
+
+fn encode_erasure_core(
+    realm: u64,
+    target: u64,
+    commits: &[[u8; 32]; 3],
+    pi: &[[Ext5; 4]; 3],
+    transcript_tags: &[[u8; 32]; 3],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(ERASURE_RECEIPT_CORE_BYTES);
+    out.extend_from_slice(&realm.to_le_bytes());
+    out.extend_from_slice(&target.to_le_bytes());
+    for i in 0..3 {
+        out.extend_from_slice(&commits[i]);
+        for k in 0..4 {
+            out.extend_from_slice(&pi[i][k].to_bytes());
+        }
+        out.extend_from_slice(&transcript_tags[i]);
+    }
+    debug_assert_eq!(out.len(), ERASURE_RECEIPT_CORE_BYTES);
+    out
+}
+
+/// Custodian-attested erasure receipt (`1,072 B` binary = `688 B` algebraic core +
+/// `prev_commits` state chain + 3 custodian Ed25519 pubkeys + 3 strict Ed25519 signatures).
+///
+/// # Threat Model (No Magical Thinking)
+///
+/// No cryptographic proof can stop a single malicious custodian from copying its own RAM share to
+/// disk before zeroizing. Under 3-of-3 additive secret sharing, an attested `ErasureReceipt`
+/// proves two concrete guarantees:
+/// 1. **Live-state unlearning consistency:** No lazy custodian can leave `target` inside the live
+///    shared weights without breaking the live-state `B61Ext5` SPDZ MAC check (`sum(pi[*][3]) = 0`).
+/// 2. **Information-theoretic unrecoverability under >= 1 honest custodian:** If at least one of
+///    the three custodians honestly deletes its share of `target` and refreshes with fresh pairwise
+///    zero-shares `rho`, then `target` is information-theoretically unrecoverable even if the other
+///    two custodians snapshotted their RAM before erasure.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ErasureReceipt {
     pub realm: u64,
     pub target: u64,
+    pub prev_commits: [[u8; 32]; 3],
     pub commits: [[u8; 32]; 3],
     pub pi: [[Ext5; 4]; 3],
     pub transcript_tags: [[u8; 32]; 3],
+    pub custodian_pks: [[u8; 32]; 3],
+    pub signatures: [[u8; 64]; 3],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -693,6 +768,12 @@ pub enum ErasureReject {
     MacRelation,
     /// New state fails the live-state SPDZ MAC check.
     StateMacCheck,
+    /// Pre-revocation state commitments do not match the expected prior state (or state did not transition).
+    PrevCommitMismatch,
+    /// Custodian public-key committee is invalid, duplicate, or mismatches the expected committee.
+    CustodianMismatch,
+    /// One or more custodian Ed25519 attestations failed strict verification.
+    InvalidSignature,
 }
 
 impl ErasureReceipt {
@@ -700,10 +781,17 @@ impl ErasureReceipt {
         self.pi[0][k].add(self.pi[1][k]).add(self.pi[2][k])
     }
 
-    /// Strict verification over EVERY byte of the receipt: rejects `[0u8; ERASURE_RECEIPT_BYTES]`,
-    /// any bit flip in `realm`, `target`, `commits`, `pi[i][0..4]`, or `transcript_tags`, and any
-    /// lazy/stale/forged state relation.
-    pub fn verify(&self) -> Result<(), ErasureReject> {
+    /// Checks ONLY the unauthenticated algebraic core (`sum(pi) == 0`, distinct non-zero `commits`,
+    /// and unkeyed `transcript_tags`).
+    ///
+    /// # Security Warning
+    ///
+    /// **NOT sufficient for standalone verification!** Because the algebraic sum equations are linear
+    /// over `B61Ext5`, an offline adversary without custodian keys can fabricate a receipt passing
+    /// this check by choosing arbitrary `pi[0], pi[1]` and setting `pi[2][k] = -(pi[0][k] + pi[1][k])`
+    /// for `k in {0, 1, 3}`. Always call [`ErasureReceipt::verify`] against the expected custodian
+    /// Ed25519 committee and prior state commitments.
+    pub fn verify_algebraic_core_only(&self) -> Result<(), ErasureReject> {
         if self.commits.iter().any(|c| *c == [0u8; 32]) {
             return Err(ErasureReject::TranscriptBinding);
         }
@@ -730,20 +818,78 @@ impl ErasureReceipt {
         Ok(())
     }
 
+    /// Strict end-to-end verification over EVERY byte of the receipt:
+    /// 1. Verifies the algebraic core ([`Self::verify_algebraic_core_only`]).
+    /// 2. Enforces `prev_commits` chaining against `expected_prev_commits` and requires every
+    ///    custodian's state commitment to transition (`commits[i] != prev_commits[i]`).
+    /// 3. Enforces committee membership (`custodian_pks == expected_custodians`, all distinct non-zero).
+    /// 4. Verifies all 3 strict Ed25519 signatures (`verify_strict`, rejecting small-order/malleable
+    ///    signatures) over [`erasure_attestation_digest`].
+    pub fn verify(
+        &self,
+        expected_custodians: &[[u8; 32]; 3],
+        expected_prev_commits: &[[u8; 32]; 3],
+    ) -> Result<(), ErasureReject> {
+        self.verify_algebraic_core_only()?;
+        if expected_prev_commits.iter().any(|c| *c == [0u8; 32])
+            || expected_prev_commits[0] == expected_prev_commits[1]
+            || expected_prev_commits[1] == expected_prev_commits[2]
+            || expected_prev_commits[0] == expected_prev_commits[2]
+            || self.prev_commits != *expected_prev_commits
+        {
+            return Err(ErasureReject::PrevCommitMismatch);
+        }
+        if (0..3).any(|i| self.commits[i] == self.prev_commits[i]) {
+            return Err(ErasureReject::PrevCommitMismatch);
+        }
+        if expected_custodians.iter().any(|pk| *pk == [0u8; 32])
+            || expected_custodians[0] == expected_custodians[1]
+            || expected_custodians[1] == expected_custodians[2]
+            || expected_custodians[0] == expected_custodians[2]
+            || self.custodian_pks != *expected_custodians
+        {
+            return Err(ErasureReject::CustodianMismatch);
+        }
+        let msg = self.attestation_digest();
+        for i in 0..3 {
+            let vk = VerifyingKey::from_bytes(&expected_custodians[i]).map_err(|_| ErasureReject::CustodianMismatch)?;
+            let sig = Signature::from_bytes(&self.signatures[i]);
+            vk.verify_strict(&msg, &sig).map_err(|_| ErasureReject::InvalidSignature)?;
+        }
+        Ok(())
+    }
+
     pub fn opened_state_fingerprint(&self) -> Ext5 {
         self.sum(2)
     }
 
+    /// Exact `688 B` algebraic core bytes matching `dreggference-wire::erasure::ErasureReceipt::to_bytes`.
+    pub fn to_core_bytes(&self) -> Vec<u8> {
+        encode_erasure_core(self.realm, self.target, &self.commits, &self.pi, &self.transcript_tags)
+    }
+
+    /// `TurboSHAKE256(DS_COMMIT; core_688_bytes)` digest of the algebraic core.
+    pub fn core_digest(&self) -> [u8; 32] {
+        commit(&self.to_core_bytes())
+    }
+
+    /// Canonical 32-byte attestation digest signed by all 3 custodians.
+    pub fn attestation_digest(&self) -> [u8; 32] {
+        erasure_attestation_digest(self.realm, self.target, &self.prev_commits, &self.commits, &self.to_core_bytes())
+    }
+
+    /// Full `1,072 B` attested binary wire encoding (`688 B` core || `prev_commits` || `custodian_pks` || `signatures`).
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(ERASURE_RECEIPT_BYTES);
-        out.extend_from_slice(&self.realm.to_le_bytes());
-        out.extend_from_slice(&self.target.to_le_bytes());
-        for i in 0..3 {
-            out.extend_from_slice(&self.commits[i]);
-            for k in 0..4 {
-                out.extend_from_slice(&self.pi[i][k].to_bytes());
-            }
-            out.extend_from_slice(&self.transcript_tags[i]);
+        out.extend_from_slice(&self.to_core_bytes());
+        for c in &self.prev_commits {
+            out.extend_from_slice(c);
+        }
+        for pk in &self.custodian_pks {
+            out.extend_from_slice(pk);
+        }
+        for sig in &self.signatures {
+            out.extend_from_slice(sig);
         }
         debug_assert_eq!(out.len(), ERASURE_RECEIPT_BYTES);
         out
@@ -773,19 +919,38 @@ impl ErasureReceipt {
             transcript_tags[i] = b[off..off + 32].try_into().ok()?;
             off += 32;
         }
-        Some(Self { realm, target, commits, pi, transcript_tags })
+        let mut prev_commits = [[0u8; 32]; 3];
+        for c in &mut prev_commits {
+            *c = b[off..off + 32].try_into().ok()?;
+            off += 32;
+        }
+        let mut custodian_pks = [[0u8; 32]; 3];
+        for pk in &mut custodian_pks {
+            *pk = b[off..off + 32].try_into().ok()?;
+            off += 32;
+        }
+        let mut signatures = [[0u8; 64]; 3];
+        for sig in &mut signatures {
+            *sig = b[off..off + 64].try_into().ok()?;
+            off += 64;
+        }
+        debug_assert_eq!(off, ERASURE_RECEIPT_BYTES);
+        Some(Self { realm, target, prev_commits, commits, pi, transcript_tags, custodian_pks, signatures })
     }
 
     pub fn to_dcbor(&self) -> Vec<u8> {
         let parts = (0..3)
             .map(|i| {
                 map(vec![
+                    ("prev_state_commit", Cbor::Bytes(self.prev_commits[i].to_vec())),
                     ("state_commit", Cbor::Bytes(self.commits[i].to_vec())),
                     ("pi_value", ext_cbor(self.pi[i][0])),
                     ("pi_mac", ext_cbor(self.pi[i][1])),
                     ("masked_state", ext_cbor(self.pi[i][2])),
                     ("state_mac_check", ext_cbor(self.pi[i][3])),
                     ("transcript_tag", Cbor::Bytes(self.transcript_tags[i].to_vec())),
+                    ("custodian_pk", Cbor::Bytes(self.custodian_pks[i].to_vec())),
+                    ("signature", Cbor::Bytes(self.signatures[i].to_vec())),
                 ])
             })
             .collect();
@@ -807,17 +972,32 @@ impl ErasureReceipt {
             Cbor::Array(xs) if xs.len() == 3 => xs,
             _ => return None,
         };
+        let mut prev_commits = [[0u8; 32]; 3];
         let mut commits = [[0u8; 32]; 3];
         let mut pi = [[Ext5::ZERO; 4]; 3];
         let mut transcript_tags = [[0u8; 32]; 3];
+        let mut custodian_pks = [[0u8; 32]; 3];
+        let mut signatures = [[0u8; 64]; 3];
         for (i, p) in parts.iter().enumerate() {
+            prev_commits[i] = get_b32(p, "prev_state_commit")?;
             commits[i] = get_b32(p, "state_commit")?;
             for (k, key) in ["pi_value", "pi_mac", "masked_state", "state_mac_check"].iter().enumerate() {
                 pi[i][k] = get_ext(p, key)?;
             }
             transcript_tags[i] = get_b32(p, "transcript_tag")?;
+            custodian_pks[i] = get_b32(p, "custodian_pk")?;
+            signatures[i] = get_b64(p, "signature")?;
         }
-        Some(Self { realm: get_u64(&c, "realm")?, target: get_u64(&c, "target")?, commits, pi, transcript_tags })
+        Some(Self {
+            realm: get_u64(&c, "realm")?,
+            target: get_u64(&c, "target")?,
+            prev_commits,
+            commits,
+            pi,
+            transcript_tags,
+            custodian_pks,
+            signatures,
+        })
     }
 }
 
@@ -827,12 +1007,13 @@ fn x_pow(j: usize) -> Ext5 {
     Ext5(e)
 }
 
-/// One custodian process (or thread): mesh links, owner link, realms.
+/// One custodian process (or thread): mesh links, owner link, realms, and Ed25519 attestation key.
 pub struct PlasticCustodian {
     mesh: Mesh,
     owner: Link,
     realms: HashMap<u64, Realm>,
     rng: OsEntropy,
+    signing_key: SigningKey,
     fault: Fault,
 }
 
@@ -843,6 +1024,13 @@ impl PlasticCustodian {
 
     /// Local-only adversarial custodian constructor for tests (never reachable via wire commands).
     pub fn start_with_fault(id: usize, dir: &Path, fault: Fault) -> io::Result<Self> {
+        let mut rng = OsEntropy::open()?;
+        let sk_bytes = rng.seed32();
+        Self::start_with_key_and_fault(id, dir, SigningKey::from_bytes(&sk_bytes), fault)
+    }
+
+    /// Start a custodian bound to an explicit Ed25519 signing key (e.g. a registered on-chain key).
+    pub fn start_with_key_and_fault(id: usize, dir: &Path, signing_key: SigningKey, fault: Fault) -> io::Result<Self> {
         let peer_l = UnixListener::bind(dir.join(format!("pm-peer{id}.sock")))?;
         let owner_l = UnixListener::bind(dir.join(format!("pm-owner{id}.sock")))?;
         let mut peers = BTreeMap::new();
@@ -862,7 +1050,18 @@ impl PlasticCustodian {
             peers.insert(j, (r, Link::new(s)));
         }
         let (o, _) = owner_l.accept()?;
-        Ok(Self { mesh: Mesh { id, peers }, owner: Link::new(o), realms: HashMap::new(), rng: OsEntropy::open()?, fault })
+        Ok(Self {
+            mesh: Mesh { id, peers },
+            owner: Link::new(o),
+            realms: HashMap::new(),
+            rng: OsEntropy::open()?,
+            signing_key,
+            fault,
+        })
+    }
+
+    pub fn verifying_key_bytes(&self) -> [u8; 32] {
+        self.signing_key.verifying_key().to_bytes()
     }
 
     /// Production custodian loop (no `AUDIT` share-dump or `FAULT` wire commands).
@@ -917,20 +1116,20 @@ impl PlasticCustodian {
             self.mesh.recv(0)?.as_slice().try_into().map_err(|_| invalid("public seed"))?
         };
         let pcg = CustodianPcg::new(self.mesh.id, &own, &prev);
-        self.realms.insert(
-            realm,
-            Realm {
-                pcg,
-                pp: Arc::new(PublicParams::new(public)),
-                next_batch: 0,
-                agg_u: AVec::zeros(DK),
-                agg_v: AVec::zeros(DK),
-                table: BTreeMap::new(),
-                pending: HashMap::new(),
-                pending_query: None,
-            },
-        );
-        Ok(W::default().u64((own.len() + prev.len()) as u64).0)
+        let rm = Realm {
+            pcg,
+            pp: Arc::new(PublicParams::new(public)),
+            next_batch: 0,
+            agg_u: AVec::zeros(DK),
+            agg_v: AVec::zeros(DK),
+            table: BTreeMap::new(),
+            pending: HashMap::new(),
+            pending_query: None,
+        };
+        let init_commit = commit(&rm.state_bytes());
+        self.realms.insert(realm, rm);
+        let pk = self.verifying_key_bytes();
+        Ok(W::default().u64((own.len() + prev.len()) as u64).bytes(&pk).bytes(&init_commit).0)
     }
 
     fn ingest_mask(&mut self, r: &mut R) -> io::Result<Vec<u8>> {
@@ -1543,6 +1742,14 @@ impl PlasticCustodian {
         if !self.realm(realm)?.table.contains_key(&target) {
             return Err(invalid("unknown episode"));
         }
+        // Snapshot and commit-reveal pre-revocation state commitments before mutating shares.
+        let prev_c_i = commit(&self.realm(realm)?.state_bytes());
+        let prev_c_all = self.mesh.commit_reveal(&mut self.rng, b"pm/revoke-prev", &prev_c_i, false)?;
+        let mut prev_commits = [[0u8; 32]; 3];
+        for j in 0..3 {
+            prev_commits[j] = prev_c_all[j].as_slice().try_into().map_err(|_| invalid("prev_commit"))?;
+        }
+
         let mut own = self.rng.seed32();
         let mut prev = self.mesh.pair_seed_round(&own)?;
         let refresh = |seed: &Seed, label: u64, k: usize| -> AVec {
@@ -1671,16 +1878,30 @@ impl PlasticCustodian {
         let ok = pi[0][3].add(pi[1][3]).add(pi[2][3]) == Ext5::ZERO
             && pi[0][0].add(pi[1][0]).add(pi[2][0]) == Ext5::ZERO
             && pi[0][1].add(pi[1][1]).add(pi[2][1]) == Ext5::ZERO;
-        let tag_i = erasure_transcript_tag(self.mesh.id, realm, target, &commits, &pi);
+        let all_tags: [[u8; 32]; 3] =
+            std::array::from_fn(|j| erasure_transcript_tag(j, realm, target, &commits, &pi));
+        let tag_i = all_tags[self.mesh.id];
+        let core_bytes = encode_erasure_core(realm, target, &commits, &pi, &all_tags);
+        let attest_digest = erasure_attestation_digest(realm, target, &prev_commits, &commits, &core_bytes);
+        let pk_i = self.verifying_key_bytes();
+        // Honest custodians refuse to sign a failed revocation check.
+        let sig_i: [u8; 64] = if ok {
+            self.signing_key.sign(&attest_digest).to_bytes()
+        } else {
+            [0u8; 64]
+        };
         self.realms.insert(realm, rm);
         Ok(W::default()
             .u8(ok as u8)
+            .bytes(&prev_c_i)
             .bytes(&c_i)
             .bytes(&pi[self.mesh.id][0].to_bytes())
             .bytes(&pi[self.mesh.id][1].to_bytes())
             .bytes(&pi[self.mesh.id][2].to_bytes())
             .bytes(&pi[self.mesh.id][3].to_bytes())
             .bytes(&tag_i)
+            .bytes(&pk_i)
+            .bytes(&sig_i)
             .0)
     }
 }
@@ -1771,11 +1992,27 @@ pub struct RevokeOutcome {
 
 pub struct PlasticOwner {
     pub links: Vec<Link>,
+    custodian_pks: [[u8; 32]; 3],
+    realm_commits: HashMap<u64, [[u8; 32]; 3]>,
 }
 
 impl PlasticOwner {
     pub fn connect(dir: &Path) -> io::Result<Self> {
-        Ok(Self { links: (0..3).map(|i| Link::new(connect_retry(&dir.join(format!("pm-owner{i}.sock"))))).collect() })
+        Ok(Self {
+            links: (0..3).map(|i| Link::new(connect_retry(&dir.join(format!("pm-owner{i}.sock"))))).collect(),
+            custodian_pks: [[0u8; 32]; 3],
+            realm_commits: HashMap::new(),
+        })
+    }
+
+    /// Ed25519 verifying keys reported by the 3 custodians on setup.
+    pub fn custodian_pks(&self) -> [[u8; 32]; 3] {
+        self.custodian_pks
+    }
+
+    /// Latest tracked state commitments for `realm` (chained across setup, ingests, and revocations).
+    pub fn realm_state_commits(&self, realm: u64) -> Option<[[u8; 32]; 3]> {
+        self.realm_commits.get(&realm).copied()
     }
 
     fn call_all(&mut self, msgs: [Vec<u8>; 3]) -> io::Result<[Vec<u8>; 3]> {
@@ -1795,7 +2032,25 @@ impl PlasticOwner {
 
     pub fn setup(&mut self, realm: u64) -> io::Result<u64> {
         let r = self.broadcast(W::default().u8(cmd::SETUP).u64(realm).0)?;
-        Ok(R::new(&r[0]).u64())
+        let mut seed_bytes = 0u64;
+        let mut init_commits = [[0u8; 32]; 3];
+        for (i, rep) in r.iter().enumerate() {
+            let mut rr = R::new(rep);
+            let sb = rr.u64();
+            if i == 0 {
+                seed_bytes = sb;
+            }
+            let pk: [u8; 32] = rr.bytes().try_into().map_err(|_| invalid("custodian_pk"))?;
+            let ic: [u8; 32] = rr.bytes().try_into().map_err(|_| invalid("init_commit"))?;
+            if self.custodian_pks[i] == [0u8; 32] {
+                self.custodian_pks[i] = pk;
+            } else if self.custodian_pks[i] != pk {
+                return Err(invalid("custodian pubkey changed across realms"));
+            }
+            init_commits[i] = ic;
+        }
+        self.realm_commits.insert(realm, init_commits);
+        Ok(seed_bytes)
     }
 
     pub fn ingest(&mut self, realm: u64, eid: u64, payload: &IngestPayload) -> io::Result<IngestOutcome> {
@@ -1849,6 +2104,12 @@ impl PlasticOwner {
         }
         let receipt = EpisodeUpdateReceipt { realm, episode: eid, batch, eps_commit, parts: parts.try_into().unwrap() };
         let verdict = receipt.verify();
+        if verdict.is_ok() {
+            self.realm_commits.insert(
+                realm,
+                [receipt.parts[0].state_commit, receipt.parts[1].state_commit, receipt.parts[2].state_commit],
+            );
+        }
         let dcbor_bytes = receipt.to_dcbor().len();
         Ok(IngestOutcome { receipt, verdict, dcbor_bytes })
     }
@@ -1894,20 +2155,38 @@ impl PlasticOwner {
     pub fn revoke_episode(&mut self, realm: u64, target: u64) -> io::Result<RevokeOutcome> {
         let r = self.broadcast(W::default().u8(cmd::REVOKE).u64(realm).u64(target).0)?;
         let mut custodian_ok = [false; 3];
+        let mut prev_commits = [[0u8; 32]; 3];
         let mut commits = [[0u8; 32]; 3];
         let mut pi = [[Ext5::ZERO; 4]; 3];
         let mut transcript_tags = [[0u8; 32]; 3];
+        let mut custodian_pks = [[0u8; 32]; 3];
+        let mut signatures = [[0u8; 64]; 3];
         for (i, rep) in r.iter().enumerate() {
             let mut rr = R::new(rep);
             custodian_ok[i] = rr.u8() == 1;
+            prev_commits[i] = rr.bytes().try_into().map_err(|_| invalid("prev_commit"))?;
             commits[i] = rr.bytes().try_into().map_err(|_| invalid("commit"))?;
             for k in 0..4 {
                 pi[i][k] = Ext5::from_bytes(rr.bytes());
             }
             transcript_tags[i] = rr.bytes().try_into().map_err(|_| invalid("tag"))?;
+            custodian_pks[i] = rr.bytes().try_into().map_err(|_| invalid("custodian_pk"))?;
+            signatures[i] = rr.bytes().try_into().map_err(|_| invalid("signature"))?;
+        }
+        if custodian_ok.iter().all(|&b| b) {
+            self.realm_commits.insert(realm, commits);
         }
         Ok(RevokeOutcome {
-            receipt: ErasureReceipt { realm, target, commits, pi, transcript_tags },
+            receipt: ErasureReceipt {
+                realm,
+                target,
+                prev_commits,
+                commits,
+                pi,
+                transcript_tags,
+                custodian_pks,
+                signatures,
+            },
             custodian_ok,
         })
     }

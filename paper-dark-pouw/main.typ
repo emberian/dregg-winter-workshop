@@ -22,9 +22,9 @@
 
 #let tbl(cols, ..cells) = {
   set par(justify: false)
-  text(size: 7.3pt, table(
+  text(size: 7.2pt, table(
     columns: cols,
-    inset: (x: 2.9pt, y: 3.0pt),
+    inset: (x: 2.7pt, y: 2.8pt),
     stroke: none,
     table.hline(stroke: 0.6pt),
     ..cells.pos(),
@@ -58,7 +58,7 @@
   #align(center)[
     #set par(justify: false)
     #set text(hyphenate: false)
-    #text(size: 14.6pt, weight: "bold")[Dark Proofs of Useful Work: Full-Width Encrypted PTQ1\_0 GPU Mining, Exact M31 Delegation, and Malicious Two-Plane 3PC]
+    #text(size: 14.4pt, weight: "bold")[Dark Proofs of Useful Work: Full-Width Encrypted `PTQ1_0` GPU Mining, Single-Plane `M31` `LPN-PoUW`, Malicious `Ext2` 3PC, and `< 64 KiB` Audit Receipts]
     #v(5pt)
     #text(size: 10.5pt)[Ember Arlynx]
     #v(2pt)
@@ -67,7 +67,7 @@
   #v(6pt)
   #block(inset: (x: 10pt))[
     #set par(justify: true, leading: 0.42em)
-    *Abstract.* Permissionless Proof-of-Useful-Work (`PoUW`) faces an acute usefulness-and-privacy barrier. Empirically, Basu's 2026 audit of Pearl's `24 EH/s` (`~320,000` GPU) `cuPOW` mainnet measured *`0%` real AI inference* (`Value Destruction Ratio = 1.0`) because `10–30%` serving friction pushed rational miners to self-mine synthetic Gaussian seeds [Bas26]. Theoretically, Pass's duplex game (`Bitconia` / `Fortessia` / `Duplexia`) [Pas26] proves useful mining survives iff external fees exceed miner overhead, while Komargodski, Schen, and Weinstein (`KW25`) [KSW25] reduce fine-grained PoUW to noisy tiled matrix multiplication over finite fields—leaving inputs in cleartext, omitting per-tile hash costs, and exposing a cache-asymmetric zero-weight attack ($M_(i,ell,j) = H_(i,ell) F_(R,j)$). We present the complete *`Dark-PoUW`* architecture across `Ternary Bonsai 2.5 27B` (`5120 × 34816` `gate|up`, `17408 × 5120` `down`, 64 layers + LM head), implemented in zero-dependency Rust (`crates/dark-pouw`), Vulkan compute (`dpw_mine.comp`, 30-bit FHE shaders), a `llama.cpp` hook (`llama-dark-pouw`), and a zero-dependency browser verifier (`docs/verifier.js`), backed by `1,984` Lean `4.36.0` theorems (`254` `#guard_msgs` axiom-audited pins in `AuditAxioms.lean`). Every figure is tagged `[Measured: <file>]`, `[AOT Compiled: <file>]`, `[Reported]`, `[Mechanized]`, or `[Modeled]`. First, we unify *`PTQ1_0`-native weight binding* across Rust, Vulkan, C++, JS, and Lean (`47ed0c5`, `c4a6de745`): opening one plane-independent `128×128` `PTQ1_0` block (`3,584 B` trits + `128 B` scales + Merkle path = `4,160 B` at `5120×34816`, preserving the `5.9 GB` model with `0 B` dense randomizer bloat) and enforcing full `128×128` rank `>= 127`, all `12` off-diagonal `32×32` sub-block ranks `>= 24` (pigeonhole-eliminating all `128!` permutations and `D + u v^T` shifts), and `16×16` Kronecker unfolding rank `>= 12` (eliminating Walsh-Hadamard $H_128$). Second, a fused RDNA2 Vulkan miner (`dpw_mine.comp`, `24.25 KB` LDS, `v_dot4`, batch-aware `TM in {16, 32, 64, 128}` MTP tiles) matches CPU bit-for-bit across all five prime planes at `30–60M` tickets/s (`3.8–3.9 TMAC/s` NH at $M = 512$) on an RX 6750 XT (`[Measured: vulkan_dark_pouw_gate_m{128,512}.json]`), running all 64 layers + head of Bonsai 27B at `15.7 s/tok` with MTP speculative drafting (`2.09×` over `32.8 s/tok` plain; `[Measured: bonsai27b_mtp_dark_gpu.json]`). Third, we pair quantum-safe `d = 2560` Matrix-LWE (`187.6b` classical / `168.6b` quantum Core-SVP for `Q5`, `149.5b / 134.8b` for `Q_PT6`), exact mod-$Q$ custodian hints $U_p = S_p W$, and verify-before-decrypt `v2` dual-prime (`p61^5 × M61^3`, per-probe error `<= 2^-183`) ciphertext settlement with exact `M31` `lpn_mask` delegation (`4.7–6.4×` less miner work, `6–10×` lower online latency, pair-coheld probes `<= 2^-123`, `[Measured: lpn_delegate_bench_epyc_milan.json]`). Fourth, for nonlinear layers across three separate OS custodian processes with malicious security with abort, dealer-free two-plane `rns_trunc` (`80.1 B/elem`, 1 opening round, `< 2^-70` privacy over $p_61 dot M_61$) plus zero-$Delta$-leak `MAC2` output authentication and `RHOS` input masking (`2e7707a`) cut 48-token Bonsai 27B layer-0 (Gated-DeltaNet + SwiGLU) traffic by `16.8×` (`96.3 -> 5.74 GB`) and wall time by `7.3×` (`497 -> 68.4 s`, cosine `0.9999992` vs. `f64`, `[Measured: bonsai27b_3proc_rns_overhead_t48_spline_batched.json]`). Finally, for Tier-2 private-weight inference, a 30-bit Vulkan RNS-CKKS datapath (`1ddb707`) sustains `15.04 TOP/s` (`160.66 ms` on `5120×5120×9216` tok, `0 B` spills, `[Measured: rx6750xt_fhe30_bench.json]`), paired with a deviceless Google `libtpu` Pallas/Mosaic AOT audit achieving `0 B` HBM temp spills on `v5e`/`v6e` (`89.1%`/`80.8%` unfused XLA MXU peak, `[AOT Compiled: tpu_matrix_fhe_30bit.json]`).
+    *Abstract.* Permissionless Proof-of-Useful-Work (`PoUW`) faces an acute usefulness-and-privacy barrier. Empirically, Basu's 2026 audit of Pearl's `24 EH/s` (`~320,000` GPU) `cuPOW` mainnet measured *`0%` real AI inference* (`Value Destruction Ratio = 1.0`) because `10–30%` serving friction pushed rational miners to self-mine synthetic Gaussian seeds [Bas26]. Theoretically, Pass's duplex game (`Bitconia` / `Fortessia` / `Duplexia`) [Pas26] proves useful mining survives iff external fees exceed miner overhead, while Komargodski, Schen, and Weinstein (`KW25`) [KSW25] reduce fine-grained PoUW to noisy tiled matrix multiplication over finite fields—leaving inputs in cleartext, omitting per-tile hash costs, and exposing a cache-asymmetric zero-weight attack ($M_(i,ell,j) = H_(i,ell) F_(R,j)$). We present the Dec 2 *`Dark-PoUW`* architecture across `Ternary Bonsai 2.5 27B` (`5120 × 34816` `gate|up`, `17408 × 5120` `down`, 64 layers + LM head), implemented in Rust (`crates/dark-pouw`, `crates/dark-pcg-custody`), Vulkan/Metal compute (`dpw_mine.comp`, `lpn_pouw.comp`, 30-bit FHE shaders), a `llama.cpp` hook (`llama-dark-pouw`), and a zero-dependency browser verifier (`docs/verifier.js`), backed by `2,163` Lean `4.36.0` theorems (`2,063` in `lean/Hfhss/` + `100` Mathlib real theorems in `lean-real/HfhssReal/`, `314` `#guard_msgs` axiom-audited pins). Every figure carries a provenance tag: `[Measured: <file>]`, `[AOT Compiled: <file>]`, `[Reported]`, `[Mechanized]`, or `[Modeled]`. First, *`PTQ1_0`-native weight binding* (`47ed0c5`, `c4a6de745`) opens one plane-independent `128×128` `PTQ1_0` block (`4,160 B` at `5120×34816`, `0 B` dense randomizer bloat) and enforces full rank `>= 127`, all `12` off-diagonal `32×32` ranks `>= 24`, and `16×16` Kronecker unfolding rank `>= 12`. Second, branchless aligned Keccak absorb, 2-half CPU/GPU overlap, GPU quotient lifting (`dpw_lift.comp`), scalarized zero-spill settlement probes (`dpw_settle_probe.comp`), GPU-native hint precomputation (`20.65 ms` on a `512×256` M2 Max test tensor `[Reported]`), deterministic Cauchy–Schwarz activation bounds (retiring the `bern_m` heuristic), and opt-in `Everyday80` (`DPW_SECURITY=80`: `4pl D=1216`, `5pl D=1472`, `6pl D=1792`, `>= 88.8b` cl / `>= 80.2b` qu) push single-plane RX 6750 XT mining to `11.80 TOPS` (`61.87 ms` vs. stock `ggml` Vulkan `66.26 ms` at `T=2048`) and cut full 64-layer `Standard128` MTP (`DPW_SETTLE=1`, `3,627/3,627` matmuls settled pre-decrypt) `2.08×` from `27.44` to *`13.19 s/tok`* (`85308ff2f`, `e69f5a23f`). Third, *single-plane exact `M31` `LPN-PoUW`* (`7117f8d`, `4e64eb5`) fuses sparse-LPN masking with `GL_128(GF(M_31))` GPU mining (`9.92×` online speedup on RX 6750 XT, `max c_eff = 1.0031`, deterministic 1-pass `(job_id, miner_pk)` + HRW sharding + EIP-1559 burned `f_base` wash-dominance, `[Measured: dark_pouw_gpu_chain_and_lpn.json]`). Fourth, upgrading two-plane `Zm` 3PC MACs to `Ext2(p61) × Ext2(m61)` (`< 2^-121.97`, `6142ba2`) runs all *64 layers + `248,320`-vocab LM head* of Bonsai 27B across 3 OS processes on 32-core EPYC with *`0/4` greedy token mismatches*, `cos = 0.9999688`, `2.50B` MAC-checked openings, and `72.73×` prefill / `116.69×` decode ratio (`[Measured: bonsai27b_full64l_3pc_ratio_epyc_milan.json]`). Fifth, hybrid open-base `Dark-PoUW` + encrypted Private LoRA (`0bf1a31`, `91a02ff`) accelerates zero-trust 30-bit Matrix-FHE LoRA `3.02×`/`5.21×` at `Everyday80` (`n=256`, `95.8b/86.9b`) alongside `11.1–12.8 ms` cached 3-custodian RSS/Beaver LoRA (`[Measured: dark_bonsai_80b_and_finetune.json]`). Finally, `BonsaiAuditReceipt` (`pouw_receipt.rs`) bridges session commitments into byte-exact `dreggference` Solana SBF artifacts (`9,189 B` `DPWT`, `1,160 B` `K=5120` single-column `PTQ1_0` opening, `1,072 B` 3-custodian Ed25519-attested `prev_commits`-chained `ErasureReceipt` / `688 B` algebraic core, and a *`16.65 KiB < 64 KiB`* `Ring71 + OuterLab` `OLAB` proof verified in `144` chunked SBF steps), paired with a candid security model (`docs/SECURITY_MODEL.md`).
   ]
 ]
 
@@ -78,244 +78,230 @@ Converting Nakamoto Proof-of-Work (`PoW`) from useless SHA-256 preimage grinding
 1. *Empirical `0%` usefulness collapse (`Pearl` / `cuPOW`, `24 EH/s`).* Basu's 2026 audit of Pearl's `cuPOW` mainnet (`~320,000` GPUs, `8,012` pool workers) measured a *Value Destruction Ratio of `1.00`*—`0%` real AI inference [Bas26]. Because ingesting external customer matrices adds `10–30%` I/O and latency overhead while consensus pays any valid tensor seed equally, miners self-generated clipped Gaussian dummy weights.
 2. *Economic phase transitions (`Bitconia` / `Fortessia` / `Duplexia`).* Pass [Pas26] formalizes PoUW as a duplex game: when useful-work overhead exceeds external fee density, rational miners collapse to self-mining (`Bitconia`); Hull and Sattath [HS26] prove PoUW increases total energy use iff compute demand elasticity satisfies $gamma > 1 + R$.
 3. *Planted-trapdoor matrices defeat statistical auditing.* Vaikuntanathan and Zamir [VZ25] construct LPN-indistinguishable matrices carrying hidden trapdoors admitting $tilde(O)(n)$ evaluation. Hardness therefore requires post-commitment random masks $(E, F)$ derived after $(A, B)$ are Merkle-committed, paired with structural weight binding.
-4. *Confidentiality and reaction-oracle barriers.* Enterprise prompt owners cannot hand cleartext activations to anonymous miners, while "decrypt-and-complain" settlement exposes an `IND-CPA-D` secret-key reaction oracle [LMSS22, CKS26].
+4. *Confidentiality and `IND-CPA^D` / reaction-oracle barriers.* Enterprise prompt owners cannot hand cleartext activations to anonymous miners, while exposing noisy approximate decryptions (`IND-CPA^D` [LMSS22, CKS26]) or decrypting unverified ciphertexts exposes secret-key recovery oracles.
 
 === Architecture Overview and Evidence Discipline
 
-We build and evaluate *`Dark-PoUW`* end-to-end on real `Ternary Bonsai 2.5 27B` weights (`5120 × 34816` `gate|up`, `17408 × 5120` `down`, 64 layers + `5120 × 248320` LM head), spanning five integrated subsystems (`hfhss` + `llama-dark-pouw`), with strict provenance tags on every number: `[Measured: <file>]` (archived JSON under `validation/results/`), `[AOT Compiled: <file>]` (real deviceless Google `libtpu` compiler output, not physical TPU wall-clock), `[Reported]` (single run without archived JSON), `[Mechanized]` (Lean `4.36.0`, zero custom axioms / zero `sorryAx`), and `[Modeled]`.
+We build and evaluate *`Dark-PoUW`* end-to-end on real `Ternary Bonsai 2.5 27B` weights (`5120 × 34816` `gate|up`, `17408 × 5120` `down`, 64 layers + `5120 × 248320` LM head), spanning six integrated subsystems (`hfhss`, `llama-dark-pouw`, and the `dreggference` receipt bridge), with strict provenance tags on every number: `[Measured: <file>]` (archived JSON under `validation/results/`), `[AOT Compiled: <file>]` (deviceless Google `libtpu` compiler output, not physical TPU wall-clock), `[Reported]` (logged hardware run without archived JSON), `[Mechanized]` (Lean `4.36.0`, zero custom axioms / zero `sorryAx`), and `[Modeled]`.
 
 #figure(
   tbl(
-    (1.30fr, 0.62fr, 0.72fr, 0.76fr, 0.80fr, 0.90fr),
-    [*System / Paradigm*], [*Private Inputs*], [*Native `PTQ1_0` GPU*], [*Trapdoor & Stk-$H$ Safe*], [*`IND-CPA-D` Safe*], [*Nonlinear Layers*], table.hline(),
+    (1.26fr, 0.62fr, 0.74fr, 0.76fr, 0.80fr, 0.92fr),
+    [*System / Paradigm*], [*Private Inputs*], [*Native `PTQ1_0` GPU*], [*Trapdoor & Stk-$H$ Safe*], [*`IND-CPA^D` Safe*], [*Nonlinear Layers*], table.hline(),
     [Ball et al. (`Worst->Avg`) [BRSV17]], [No], [No], [Yes], [N/A], [Cleartext],
     [`Pearl` / `cuPOW` Mainnet [Bas26]], [No], [No], [No (self-seed)], [N/A], [None (`0%` AI)],
     [Cleartext `KW25` [KSW25]], [No], [No], [No (Stk-$H$)], [N/A], [Cleartext],
     [1D-Slot RLWE + Complaint], [Yes], [No], [Post-commit], [*Broken* (`SK` bit)], [Client ping-pong],
-    [*`Dark-PoUW` (This Work)*], [*Yes (`d=2560`)*], [*Yes (`24.25 KB` LDS)*], [*Yes (`PTQ1_0` + rank)*], [*Yes (`v2` lift)*], [*Malicious 2-plane 3PC*],
+    [*`Dark-PoUW` + `LPN-PoUW`*], [*Yes (`Std128` / `Ev80` / `M31`)*], [*Yes (`11.80 TOPS`)*], [*Yes (`PTQ1_0` + rank)*], [*Yes (`v2` + CS)*], [*Malicious `Ext2` 3PC*],
   ),
   placement: top,
-  caption: [Comparison of `Dark-PoUW` against prior PoUW constructions and naive encrypted-inference hybrids.],
+  caption: [Comparison of Dec 2 `Dark-PoUW` / `LPN-PoUW` against prior PoUW constructions and naive encrypted-inference hybrids.],
 ) <reltbl>
 
 #figure(
   kind: image, supplement: [Figure],
   placement: top, scope: "parent",
   {
-    set text(size: 7.2pt)
+    set text(size: 7.1pt)
     set par(justify: false, leading: 0.36em)
     grid(
-      columns: (1.16fr, 1.38fr, 1.24fr),
+      columns: (1.18fr, 1.34fr, 1.26fr),
       gutter: 5pt,
       panel[
-        *1. Three Custodians (Encryption & 3PC)* \
+        *1. Three Custodians (LWE / LPN & `Ext2` 3PC)* \
         #line(length: 100%, stroke: 0.35pt + luma(150))
         #v(2pt)
-        - *Tier-1 Matrix-LWE (`d = 2560`):* `Q5` (`187.6b` cl / `168.6b` qu) or `Q_PT6` (`149.5b / 134.8b`), `<= 2^16` rows/key, local $H_1024$ on shares, exact mod-$Q$ offline hints $U_p = S_p W$. \
-        - *Exact `M31` LPN Delegation:* $M_c = H_c L^T + S_c$, exact cancellation $C_c = H_c (L^T W) + S_c W$, pair-coheld probes `<= 2^-123`. \
-        - *Two-Plane Malicious 3PC:* `rns_trunc` (`80.1 B/elem`, 1 round) over $p_61 dot M_61$, zero-$Delta$-leak `MAC2` outputs, `RHOS` masked inputs (`2e7707a`).
+        - *Compact-MLWE (`Standard128` & `Everyday80`):* Per-weight 2b packed keys, deterministic Cauchy–Schwarz row bounds, GPU mod-$Q$ hints $U_p = S_p W$. \
+        - *Single-Plane Exact `M31` `LPN-PoUW`:* $M_c = H_c L^T + S_c$, zero lattice noise/rounding, pair-coheld probes `<= 2^-123`, `9.92×` online speedup. \
+        - *Malicious `Ext2(p61) × Ext2(m61)` 3PC:* `< 2^-121.97` MACs at `16 B/elem`, `RHOS` + `MAC2`, 64-layer Bonsai-27B (`0/4` mismatches, `2.50B` openings).
       ],
       panel[
-        *2. Permissionless Miner (`dpw_mine.comp`)* \
+        *2. Permissionless Miner (`dpw_mine` / `lpn_pouw`)* \
         #line(length: 100%, stroke: 0.35pt + luma(150))
         #v(2pt)
-        - *`PTQ1_0`-Native Fused K-Loop:* $[A'_ell | P_ell] [W_ell ; F_(R,j)] mod p_t$ (`24.25 KB` LDS, `v_dot4`), decoding `28 B` ternary blocks on the fly (`0 B` dense randomizer). \
-        - *Batch-Aware `TM in {16,32,64,128}`:* Short row tiles eliminate the `128`-row decode tax; MTP drafts (`T = 4`) amortize call overhead `2.09×`. \
-        - *L1 Tickets:* `16×16` sub-tiles hashed from `136 B` midstate (`TurboSHAKE256` default; `Toeplitz-NH` fast mode: `58–60M` tickets/s on RX 6750 XT).
+        - *`PTQ1_0`-Native Fused K-Loop:* Branchless aligned Keccak absorb hits `11.80 TOPS` (`61.87 ms` vs. stock `ggml` `66.26 ms` at `T=2048` on RX 6750 XT). \
+        - *Batched GPU Overlap + Lift + Probes:* `dpw_lift.comp` + zero-spill `dpw_settle_probe.comp` cut full 64L `Standard128` `DPW_SETTLE=1` MTP to `13.19 s/tok` (`2.08×`). \
+        - *Anti-Wash Economics:* 1-pass `(job_id, miner_pk)` `sigma` (`eta=0`), HRW sharding, EIP-1559 burned `f_base`, GPU `max c_eff = 1.0031`.
       ],
       panel[
-        *3. Registered Verification & Settlement* \
+        *3. Settlement & `< 64 KiB` Solana Audit Bridge* \
         #line(length: 100%, stroke: 0.35pt + luma(150))
         #v(2pt)
-        - *Compact Proof (`9.8 KB` @ `5120×34816`):* `5,612 B` dCBOR v2 + `4,160 B` `Ptq1WeightOpening` (verifies in `0.6–2 ms` Rust, `4.5 ms` in-browser JS). \
-        - *Structural Admissibility:* Full `128×128` rank `>= 127`, all `12` off-diag `32×32 >= 24`, `16×16` Kronecker `>= 12`. \
-        - *Verify-Before-Decrypt `v2`:* Range check + dual-prime `p61^5 × M61^3` Freivalds (`<= 2^-183`) issues a `Settled` token before custodians decrypt.
+        - *Verify-Before-Decrypt:* Dual-prime `p61^5 × M61^3` (`<= 2^-183`) or `Ev80` 2-probe `p61` (`<= 2^-121.9`) issues `Settled` before decryption. \
+        - *`BonsaiAuditReceipt` (`pouw_receipt.rs`):* `9,189 B` `DPWT` + `1,160 B` `K=5120` single-column `PTQ1_0` dispute + `1,072 B` Ed25519-attested `ErasureReceipt`. \
+        - *`< 64 KiB` `Ring71 + OuterLab` (`OLAB`):* `16.65 KiB` proof verified bit-exact by `dreggference-wire::OuterLabVerifyState` in `144` SBF steps.
       ],
     )
   },
-  caption: [Dec 1 `Dark-PoUW` architecture uniting `PTQ1_0`-native GPU mining, structural block admissibility, verify-before-decrypt `v2` settlement, `M31` LPN delegation, and two-plane malicious 3PC.],
+  caption: [Dec 2 `Dark-PoUW` architecture uniting `PTQ1_0`-native GPU mining (`Standard128` / `Everyday80`), single-plane exact `M31` `LPN-PoUW`, malicious `Ext2` 3PC, hybrid Private LoRA, and `< 64 KiB` `Ring71 + OuterLab` audit receipts.],
 ) <archfig>
 
-= Cryptographic Substrates: Tier-1 Blind Mining, `M31` LPN Delegation, and Tier-2 30-Bit Matrix-FHE
+= Cryptographic Substrates: `Standard128` / `Everyday80`, Exact `M31` `LPN-PoUW`, and Private LoRA
 
-A practical confidential PoUW stack separates open-weight workloads (where public weights $W$ incur `0 B` upload and block rewards subsidize blind mining) from private-weight workloads (where neither party may see both $X$ and $W$).
+A practical confidential PoUW stack separates open-weight workloads (where public `PTQ1_0` weights incur `0 B` upload and block rewards subsidize blind mining) from private-weight/LoRA workloads (where neither party sees both activations and adapters).
 
-== Tier-1 Open-Weight Matrix-LWE (`d = 2560`), Exact Mod-$Q$ Hints, & Verify-Before-Decrypt Settlement
+== Tier-1 Compact-MLWE: `Standard128` vs. `Everyday80` & Deterministic Cauchy–Schwarz Bounds
 
-For `Ternary Bonsai 2.5 27B`, each projection stores ternary codes $t in {-1, 0, 1}$ in a blockwise $H_1024$ Hadamard basis with FP16 scales per `128`-input group. Because activation-side rotation $x |-> H_1024 ("signs" dot.o x)$ is linear, each custodian applies it locally to its additive share (`signed_fwht_fp61`: zero communication). Integerizing group ratios $q = "round"(s_(n,g) slash macron(s)_n dot ell_q)$ (`lq = 12` gives `|W| <= 16..19`; `L = 127` gives full 7-bit precision) produces exact integer weights $W_"int" in [-127, 127]^(K times N)$ with per-column post-decryption float scales.
+For `Ternary Bonsai 2.5 27B`, each projection stores ternary codes $t in {-1, 0, 1}$ in a blockwise $H_1024$ Hadamard basis with FP16 scales per `128`-input group. Each custodian applies the linear rotation $x |-> H_1024 ("signs" dot.o x)$ locally on its share (`signed_fwht_fp61`, zero communication). Integerizing group ratios (`L = 1` pure ternary, `L = 16` 5-plane `Everyday80`, or `L = 127` full 7-bit) yields exact integer weights $W_"int" in [-127, 127]^(K times N)$ with per-column float scales applied post-decryption.
 
-*Quantum-safe `d = 2560` parameterization & Bernstein plane sizing (`c4a6de745`).* Activations $X in ZZ^(T times K)$ are additively shared across three custodians and encrypted as $B = A S + Delta X + E mod Q$, where $A in ZZ_Q^(T times d_"LWE")$ expands from a fresh OS-entropy `(seed_a, batch)`, $S = S_0 + S_1 + S_2$ has independent ternary custodian shares ($Pr[plus.minus 1] = 1 slash 6$), and each custodian adds independent centered noise ($|e_p| <= 1$, total $|e| <= 3$, $sigma_e^2 = 3 slash 4$). Earlier `d = 2048` prototypes fell to `125.9` bits quantum Core-SVP against one corrupt custodian; both `compact_mlwe.rs` and `llama-dark-pouw @ c4a6de745` now enforce `d >= 2560` across all `<= 6`-plane jobs (with a hard per-key sample cap `<= 2^16` rows, `spikes/compact_mlwe_lwe_estimate.py`, min over primal uSVP, dual, and ePrint 2026/2117 probability-ordered dual hybrid):
+*Dual security tables (`Standard128` default vs. opt-in `Everyday80`, `85308ff2f`).* Under one corrupt custodian ($sigma_s = sqrt(2 slash 3)$, $sigma_e = sqrt(1 slash 2)$, `<= 2^16` rows per independent per-weight 2-bit packed key, minimum over primal uSVP, dual, and ePrint 2026/2117 probability-ordered dual hybrid via `spikes/compact_mlwe_lwe_estimate.py`), `Standard128` (`DPW_SECURITY=128`, default) enforces `>= 134.8b` quantum / `>= 149.5b` classical Core-SVP, while opt-in `Everyday80` (`DPW_SECURITY=80`) selects the tightest 64-dim grid clearing `>= 88.8b` classical AND `>= 80.2b` quantum (`d - 64` drops `< 80b` quantum):
 
-- *5 planes ($Q_5 = 251 dot 241 dot 239 dot 233 dot 229 approx 2^39.49$, $d = 2560$):* *`187.6` bits classical / `168.6` bits quantum* Core-SVP against one corrupt custodian (`lq = 12`, Bonsai `gate|up` and `down`).
-- *6 planes ($Q_"PT6" = Q_5 dot 227 approx 2^47.32$, $d = 2560$):* *`149.5` bits classical / `134.8` bits quantum* Core-SVP against one corrupt custodian (`L = 127` via Bernstein tail `<= 2^-64` per batch).
-- *7 planes ($log_2 Q approx 55.12$, $d = 3072$):* *`157.0` bits classical / `141.6` bits quantum* Core-SVP (worst-case 3-party window $Delta > 12 K L$).
+#figure(
+  tbl(
+    (0.54fr, 0.62fr, 0.62fr, 0.96fr, 0.62fr, 0.96fr, 0.96fr),
+    [*Planes*], [*`log2 Q`*], [*`Std128` `D`*], [*`128b` cl / qu*], [*`Ev80` `D`*], [*`80b` cl / qu*], [*`Ev80` Hints/cust*], table.hline(),
+    [`4` (`Q_4`)], [`31.65`], [`2560`], [`>= 243.9 / 218.0`], [*`1216`*], [*`91.7 / 82.8`*], [`9.89 GiB` (`L=1`)],
+    [`5` (`Q_5`)], [`39.49`], [`2560`], [`187.6 / 168.6`], [*`1472`*], [*`88.8 / 80.2`*], [*`11.37 GiB`* (`L=16`)],
+    [`6` (`Q_6`)], [`47.32`], [`2560`], [`149.5 / 134.8`], [*`1792`*], [*`91.7 / 82.8`*], [`13.84 GiB` (`L=127`)],
+    [`7` (`Q_7`)], [`55.12`], [`3072`], [`157.0 / 141.6`], [`2048`], [`89.4 / 81.1`], [worst-case window],
+  ),
+  placement: top,
+  caption: [Verified Compact-MLWE Core-SVP tables (`spikes/compact_mlwe_lwe_estimate.py`, 1 corrupt custodian, `m <= 2^16` rows/key) and 401-weight Bonsai-27B compact `int16` hint RAM per custodian (`Standard128` `L=127` requires `19.78 GiB/cust`).],
+) <sec80tbl>
 
-*Exact mod-$Q$ custodian hints (`U_p = S_p W`).* Rather than recomputing per-plane partials `G_p W` on every call, each custodian precomputes the exact integer matrix $U_p = S_p W_"int" in ZZ^(d_"LWE" times N)$ once when the model loads (`Hint5` / `cmlwe_hints`), reducing online partial decryption to one small $T times d_"LWE" times N$ product $A U_p mod Q$ followed by rotating-dealer joint rounding (`JointRoundParams`) into $FF_(p_61)$ shares without opening any plaintext phase (`[Mechanized]` `ThreeCustodianNoise.joint_round_exact`).
+*Deterministic Cauchy–Schwarz sizing (zero `bern_m` heuristic, `e69f5a23f` & `91a02ff`).* Earlier prototypes applied a probabilistic sub-Gaussian Bernstein bound to activations `X`, which fails when deep-layer activations correlate with weight columns (observed live on `blk.59.ffn_down`). Both `llama-dark-pouw` (`choose_params_3pc_weight`, `cmlwe_row_admissible`) and `crates/dark-pouw/src/private_finetune.rs` (`BaseRoundPlan`) now apply Bernstein tails *strictly to the i.i.d. zero-mean LWE noise `E W`* (`<= 2^-80` per entry / `<= 2^-64` union for `Standard128`; `<= 2^-52` / `<= 2^-36` union for `Everyday80`, mechanized in `HfhssReal/Bernstein.lean`), while enforcing `|X_t dot W_j| <= min(||X_t||_2 ||W_j||_2, ||X_t||_inf ||W_j||_1) <= m_bias` *deterministically* on every row before encryption.
 
-*Verify-before-decrypt `v2` dual-prime settlement.* A winning tile proves one `16×16` sub-tile, not that the miner's full output $Y_5$ is honest. Decrypting an unverified $Y_5$ and broadcasting a complaint leaks secret-key half-spaces (`[Mechanized]` `tooth_reaction_bit_distinguishes_keys`). Both `crates/dark-pouw` (`settle_q5_lift`) and `llama-dark-pouw @ c4a6de745` (`settle_ct_lift`) therefore enforce *verify-before-decrypt*: the miner outputs $Y_5$ and the integer quotient lift $Z$ satisfying $B_c W = Y_5 + Q_5 Z$ over $ZZ$; any public verifier checks $|B_c|, |Y_5| <= (Q_5 - 1) slash 2$, $|Z| <= z_"max" = floor(H_5 (norm(W)_1 + 1) slash Q_5) + 1$, and $2 dot "bound" < p_61 M_61$, then derives probes $v in (GF(p_61^5))^N$ and $u in (GF(M_61)^N)^3$ from `TurboSHAKE256("dark-pouw/q5-lift-settlement/v2" || root || H(B_c) || H(W) || dims || Q_5 || z_max || (Y_5, Z))` and verifies $B_c (W v) equiv (Y_5 + Q_5 Z) v (mod p_61)$ and modulo $M_61 = 2^61 - 1$. Passing both congruences inside $p_61 M_61 slash 2$ pins the exact integer identity and issues a type-level `Settled` token (`distributed_decrypt5` refuses foreign ciphertexts, weights, or shapes; `[Mechanized]` `m61_is_prime`, `settle_q5_lift_sound`, `settle_integer_gemm_error_lt_2pow_neg182`, per-probe error `<= 1/M_61^3 < 2^-182`).
+*Per-weight 2-bit keys, GPU-native hints, & verify-before-decrypt settlement.* Each of Bonsai's `401` routed weights owns an independent 2-bit packed ternary key (`4` trits/byte, `8×` smaller than `s + st`, independent `65,536`-row cap). Offline mod-$Q$ custodian hints $U_p = S_p W$ (`int16` + sparse `int32` overflow) are computed directly on VRAM-resident `PTQ1_0` buffers via `gpu_int8_gemm` (`dpw_lift` in `<= 64 MiB` slabs, verified bit-exact against CPU; `20.65 ms` on a `512×256` `Everyday80` `D=1472` Apple M2 Max Metal test tensor `[Reported: llama-dark-pouw-test-cmlwe]`). Before custodians touch any secret share, public `v2` settlement checks $B_c W = Y_c + Q Z_"wrap"$ over $ZZ$ via hard range checks plus Freivalds probes modulo `p61^5 × M61^3` (`<= 2^-182`, `Standard128`) or `2` independent `p61` probes (`<= 2^-121.9`, `Everyday80`) whenever `2 * total_bound < p61`—automatically activating dual-prime `M61` when `2 * total_bound >= p61` (verified against the exact `Q_6 K=17408 L=127` single-prime `p61` overflow witness `Y_c=42918314169254, Z_wrap=13065`). Passing settlement issues a type-level `Settled` / `settled_ct` token, defeating `IND-CPA^D` / active CCA reaction-oracle attacks (`docs/SECURITY_MODEL.md`).
 
-== Exact `M31` LPN-Masked Delegation (`lpn_mask`, `2ae7332`)
+== Single-Plane Exact `M31` `LPN-PoUW`, 1-Pass `sigma`, HRW & Burned `f_base` (`7117f8d`, `4e64eb5`)
 
-When custodians want fast confidential delegation of open-weight matmuls without 5-plane Matrix-LWE decryption overhead, `lpn_mask.rs` + `epoch_pouw.rs` (`2ae7332`) instantiate Braverman–Newman Protocol 1 over $FF_(M_31)$ ($M_31 = 2^31 - 1$). With public $L^T in FF_(M_31)^(n_1 times K)$ ($n_1 = 1024$) and public weight hint $L^T W$, each custodian precomputes per-row masks $M_c = H_c L^T + S_c$ (exact sparse noise weight $t$ sized so dual words miss with probability `<= 2^-130`: $t = 437$ for $K = 5120$, $t = 1681$ for $K = 17408$) and *exact* cancellation corrections $C_c = H_c (L^T W) + S_c W$ (costing only $t N$ ops, zero rounding error!). Commit `2ae7332` closes four active-adversary gaps:
-1. *Pair-coheld Freivalds probes:* Each custodian pair $S_p = {p, (p+1) mod 3}$ co-holds `4` secret probes unseen by party $(p+2) mod 3$, bounding Miner + 1 corrupt custodian forgery by $M_31^(-4) < 2^(-123)$ (`[Mechanized]` `lpn_settlement_sound`, `lpn_honest_pair_sound`).
-2. *Sealed `Epoch` shares & key retirement on `Drop`:* Shares remain sealed until `Epoch::finish` verifies an unforgeable `epoch_tag`; any rejected settlement or early drop retires the key.
-3. *Pair-`{1,2}` output masking (`Y + m_12 mod M_31`):* Prevents Custodian 0 from right-inverting $W$ on full-row-rank $N >= K$ projections (`gate|up`) (`[Mechanized]` `lpn_masked_y_exact`).
-4. *Monotone counter in `share_input`:* Prevents share/mask reuse under fixed seeds.
+Fusing three-custodian sparse-LPN masking over $FF_(M_31)$ ($M_31 = 2^31 - 1$, $n_1 = 1024$, dual floor `<= 2^-130`: $t = 437$ at $K = 5120$, $t = 1681$ at $K = 17408$) with K-slab `GL_128(GF(M_31))` PoUW mining (`crates/dark-pouw/src/lpn_pouw.rs`, `shaders/lpn_pouw.comp`) runs on *one exact prime plane*: eliminating the `5×–7×` Ozaki-II residue multiplier, Garner CRT, quotient lift, 3-party rounding (`0` decryption failure budget, zero lattice noise for `IND-CPA^D`), and per-key sample caps. In Vulkan, Half 1 (`A'_l W_l`) splits `31`-bit residues into `5` unsigned `u7` limbs (`5` signed `v_dot4`s against `PTQ1_0` trits), and Half 2 (`P_l F_(R,j)`) splits both operands into `4` `u8` limbs across `7` Mersenne-wrapped diagonals (`2^31 equiv 1 mod M_31`). Pair-coheld secret probes reject forged outputs before unmasking with error `<= M_31^-4 < 2^-123`, pair-`{1,2}` output masking prevents Custodian 0 right-inversion, and `LpnSettleKey` retires on first rejection (`[Mechanized]` `LpnPouw.lean`).
 
-Measured on 16-thread AMD EPYC-Milan (`[Measured: validation/results/lpn_delegate_bench_epyc_milan.json]`, @lpntbl), `lpn_mask` cuts miner compute `4.7–6.4×` and total online latency `8.0–34.3×` vs. 5-plane Matrix-LWE (`6–10×` excluding settlement) with exact integer recovery on every run.
+To prevent duplicate-work waste and wash-mining across permissionless GPU pools, commit `4e64eb5` adds: (i) *1-pass deterministic `(job_id, miner_pk)` seed derivation* (`derive_job_miner_sigma`, enforcing `eta = 0`), (ii) *HRW rendezvous sharding* assigning each job a unique primary miner with timeout failover, and (iii) *EIP-1559 burned `f_base` + tip split* with discounted idle fallback, proving strict dominance of honest user jobs over wash-mining (`[Mechanized]` `LpnPouw.lean`, tested in `bounty_pool.rs`).
 
-== Tier-2 Private-Weight `30`-Bit Leveled Matrix-FHE (`1ddb707`)
+== Hybrid Open-Base `Dark-PoUW` + Tier-2 Encrypted Private LoRA (`0bf1a31`, `1ddb707`)
 
-When weights or LoRA adapters are themselves confidential, `Dark-PoUW` switches to bivariate Gaussian-period RLWE over $C_127^((7))[Y] slash (Y^n + 1)$ (`[Mechanized]` `tooth_pvw2_overflows_int8_k5120` refutes unstructured 2-plane PVW; `gl_pow2_phi_rlwe_projection` refutes power-of-two cyclotomic second axes). Commit `93781cc` + `1ddb707` replace the old `54`-bit CPU LoRA path (`10.1 s` over two primes) and dead degree-$2 times 10^6$ Hermite bootstrapping with *30-bit leveled RNS-CKKS* (`Chain::rns30`, $p_j < 2^30$, single-prime `ModDown` rescaling with `0` client round-trips, exact $C_127^((7))$ canonical embedding packing $9 n$ real slots, zero-`TMod` channel-scalar causal conv, and durable `RowLedger` `<= 2^24` sample caps).
-
-Crucially, decomposing 30-bit residues into unsigned 7-bit limbs $c_u in [0, 127]$ lets signed `u7 × i8` packed `dot4` multiply directly against `int8` weights `[-128, 127]` without `+128` offset or `colsum()` passes (`[Mechanized]` `C127Rescale30.u7_recompose_5`, `signed_u7_i8_fits_i32_until_fold`, `rns30_add_fits_i32`). Coupled with 2D Infinity Cache workgroup swizzling (`SWIZZLE_R = 8`) and hazard-tracked Vulkan dispatch (`c127_gpu.rs`), this saturates RDNA2 GPU dot4 throughput with `0 B` scratch spills (§5.4).
+For privately finetuned models $Y = X W_"base" + "scale" dot (X A B)$, `99.2%` of FLOPs lie in public `PTQ1_0` base weights (`Dark-PoUW` or `LPN-PoUW`, settled before decryption) while only `0.8%` lie in the creator's encrypted rank-`32` adapter $(A, B)$ (`crates/dark-pouw/src/private_finetune.rs`):
+- *Mode A (Zero-Trust Non-Interactive Matrix-FHE):* Bivariate Gaussian-period RLWE over $C_127^((7))[Y] slash (Y^n + 1)$ (`Chain::rns30`, `30`-bit RNS with unsigned `u7 × i8` `v_dot4` and single-prime `ModDown`, `0` client round-trips). Moving from `Standard128` (`n = 512`, `N = 9,216`, `249.1b cl / 225.8b qu`) to `Everyday80` (`n = 256`, `N = 4,608`, `95.8b cl / 86.9b qu`, three `15`-bit CRT plaintext primes, `26+` bits noise headroom) cuts LWE rows `2×` so `ffn_down` (`K = 17,408`) fits in *1 key* under `C127_SAMPLE_CAP = 2^24` (whereas 54-bit `n = 256` drops to `61.0b` and is rejected).
+- *Mode B (Cached-Share 3-Custodian RSS/Beaver LoRA):* Creator deals 2-of-3 shares `[A], [B]` over $FF_(p_61)$ once offline (`0 B/tok` adapter wire online), running active batched Freivalds + SPDZ MAC verification before release.
 
 = All-Prime `Ozaki-II` Planes, $GL_r$ Conditioning, and `KW25` Falsifiers
 
-Standard _Ozaki Scheme II_ [OUI25, OOY24] places composite moduli $256$ and $255$ in leading slots, which breaks PoUW security three ways: (i) $ZZ_256$ has only `28.88%` $GL_r$ density, collapsing singular tiles onto strict cosets (`[Mechanized]` `tooth_z256_tile_not_injective`), (ii) byte products mod `256` have `3/4` zero LSB parity (`tooth_composite256_lsb_bias`), and (iii) `[[128]]` escapes mod-`256` Freivalds with probability `1/2` (`tooth_freivalds_z256_half_error`).
-
-Restricting planes to the largest odd 8-bit primes $cal(P)_18 = (251, 241, dots, 157)$ ($M_18 approx 2^138.30$) restores exact field structure on native signed `INT8` MACs ($[-125, 125] subset [-127, 127]$): `5–7` native RNS planes cover Tier-1 `ct × pub W` (`[Mechanized]` `native_rns_int4_5planes_and_int8_7planes`), while `18` primes cover full mod-$p_61$ inner products up to $K = 8192$ (`prime_ozaki18_crt_injective`, `tooth_prime_ozaki17_insufficient`).
-
-Over each prime field $GF(p_t)$, post-commitment low-rank noise masks $(A' = A + E_L E_R, B' = W + F_L F_R)$ require rejection-sampled invertible blocks $E_(R,ell), F_(L,ell) <- GL_r (GF(p_t))$ (`> 99.2%` acceptance for $p_t >= 157$) so that $U |-> A_(i,ell) + U E_(R,ell)$ is an exact bijection (`[Mechanized]` `marginal_tile_uniform_bijection_mat`) and exact associative skinny denoising recovers $C_t = C'_t - A'_t (F_L F_R) - E_L (E_R B'_t + (E_R F_L) F_R)$ in $4 n^2 r$ MACs (`skinny_denoise_ring`, `skinny_denoise_exact`). Our mechanization simultaneously refutes two shortcuts in the PoUW literature:
+Standard _Ozaki Scheme II_ [OUI25, OOY24] places composite moduli `256` and `255` in leading slots, breaking PoUW security three ways: $ZZ_256$ has only `28.88%` $GL_r$ density (`tooth_z256_tile_not_injective`), byte products mod `256` have `3/4` zero LSB bias (`tooth_composite256_lsb_bias`), and `[[128]]` escapes mod-`256` Freivalds w.p. `1/2` (`tooth_freivalds_z256_half_error`). Restricting planes to odd 8-bit primes $cal(P)_18 = (251, 241, dots, 157)$ restores exact field structure on signed `INT8` MACs, while rejection-sampled $E_(R,ell), F_(L,ell) <- GL_r (GF(p_t))$ preserve exact tile bijection (`marginal_tile_uniform_bijection_mat`) and exact `4 n^2 r` associative skinny denoising (`skinny_denoise_exact`).
 
 #falsifier([Identity Units & `KW25` App. A Self-Canceling $R = H D$], src: [`[Mechanized]` `tooth_identity_units_collapse`, `tooth_selfcancel_aligned_seed_independent`])[
-  Setting $E_(R,ell) = F_(L,ell) = I_r$ preserves per-tile marginal uniformity yet makes every $ell$ emit the identical tile $E_(L,i) F_(R,j)$ at $A = B = 0$, giving $(n slash r)^3$ tickets in $(n slash r)^2$ work. Separately, in `KW25` Appendix A's denoising-free $(A H D)(D^(-1) H^(-1) B)$, whenever the tile projector $P$ aligns with block-diagonal $D$ ($D P = P D$), $(A H D) P (D^(-1) H^(-1) B) = (A H) P (H^(-1) B)$ is *completely independent of the block seed $D$*, allowing $O(1)$-GEMM nonce grinding.
+  Setting $E_(R,ell) = F_(L,ell) = I_r$ collapses every $ell$ to $E_(L,i) F_(R,j)$ at $A = B = 0$, giving $(n slash r)^3$ tickets in $(n slash r)^2$ work. Separately, in `KW25` App. A's $(A H D)(D^(-1) H^(-1) B)$, whenever projector $P$ commutes with diagonal $D$, $(A H D) P (D^(-1) H^(-1) B) = (A H) P (H^(-1) B)$ is completely independent of the block seed $D$.
 ]
 
 = Hardware-Symmetry Cryptanalysis & Unified `PTQ1_0`-Native Weight Binding
 
-Paper-level RAM complexity hides two physical asymmetries when `KW25` meets real caches and sponges: our cache-pinned stacked-$H$ zero-weight attack, and the universal AM-GM hash floor.
-
-== Stacked-$H_(i,ell)$ (`Prefix-G`) Attack & the `overhead_amgm` Floor
-
-On unbound jobs, a cheater committing $A = B = 0$ factors every product tile as $M_(i,ell,j) = (E_(L,i) (E_(R,ell) F_(L,ell))) F_(R,j) = H_(i,ell) F_(R,j)$ (and running sums via `Prefix-G`: $C'^((ell))_(i,j) = (E_(L,i) sum_(ell' <= ell) G_(ell')) F_(R,j)$). This eliminates $F_L F_R$ (`K N r` MACs) and denoising (`[Mechanized]` `stacked_cheater_strictly_beats_naive_zero`) while shrinking `PackedB` by $K slash r times$ (`2 r N` vs. `2 K N`) so it stays L1/L2-resident—giving `1.16–1.85×` unbound wall-clock advantage (`1.7–3.0×` single-core unhashed) on skinny shapes.
-
-Simultaneously, absorbing 1 tile byte into the ticket function at cost $rho$ `INT8` MAC-equivalents imposes a universal overhead floor:
+On unbound jobs, a cheater committing $A = B = 0$ factors $M_(i,ell,j) = H_(i,ell) F_(R,j)$, cutting `PackedB` by $K slash r times$ to stay L1/L2-resident (`1.16–1.85×` wall-clock advantage). Simultaneously, absorbing 1 tile byte at cost $rho$ MAC-equivalents imposes a universal floor:
 
 #theorem([Universal AM-GM Floor & Degree >= 4 S-Box Bound], src: [`[Mechanized]` `overhead_amgm`, `kernel_trick_threshold_r64`])[
-  For all $r, n, rho in NN$, $(6 r^2 + rho n)^2 >= 24 rho n r^2$, i.e. $"Overhead"(r) = 6 r slash n + rho slash r >= 2 sqrt(6 rho slash n)$ (exceeding `24.2%` at $n = 4096, rho = 10$ for every $r$). Any entrywise polynomial S-box of degree $d <= 3$ collapses via a symmetric-feature kernel trick ($binom(64 + 3 - 1, 3) = "45,760" < 64^3 = "262,144"$), whereas $d >= 4$ requires $"766,480" > 64^3$ features.
+  For all $r, n, rho in NN$, $(6 r^2 + rho n)^2 >= 24 rho n r^2$, i.e. $"Overhead"(r) >= 2 sqrt(6 rho slash n)$. Any entrywise polynomial S-box of degree $d <= 3$ collapses via a symmetric-feature kernel trick ($binom(64 + 3 - 1, 3) = "45,760" < 64^3$), whereas $d >= 4$ requires $"766,480" > 64^3$.
 ]
 
-To keep verification hardware-neutral and eliminate $(n slash r)^3$ HBM tile spills, `Dark-PoUW` hashes L1-resident `16×16` sub-tiles (`266 B < 2 × 136 B` rate, `2` `Keccak-p[1600,12]` permutations from a reused `136 B` header midstate) via `TurboSHAKE256` (consensus default), alongside a domain-separated `Toeplitz-NH` (`4 × 64`-bit universal compressor + `1` sponge call) fast mode.
+`Dark-PoUW` commits plane-independent `128×128` `PTQ1_0` blocks (`Ptq1WeightTree`: `3,584 B` trits + `128 B` scales, `4,160 B` opening at `5120×34816`, `0 B` dense randomizer bloat) and enforces three `block_admissible` rank invariants over $GF(p_t)$: (1) full `128×128` rank `>= 127`, (2) all `12` off-diagonal `32×32` sub-blocks rank `>= 24`, and (3) `16×16` Kronecker unfolding rank `>= 12` (`[Mechanized]` `pigeonhole_12_offdiag_perm`, `tooth_diag_plus_rank1_offdiag`, `tooth_kronecker_unfolding_rank_one`). Every real Bonsai-27B layer-0 block passes (`full >= 127`, `min_off32 >= 31`, `kron16 >= 15`; `[Measured: bonsai27b_layer0_registry_ranks.json]`), and our live browser verifier (`docs/verifier.js`) verifies the full `5120×34816` `PTQ1_0` proof in `~4.5 ms` while rejecting stacked-$H$, $J_128 - I_128$, $H_128$, 1-trit flips, and `Y5[0,0]+1` forgeries.
 
-== Unified `PTQ1_0`-Native Weight Binding & Structural Admissibility (`47ed0c5`, `c4a6de745`)
+= Evaluation: GPU Mining, `LPN-PoUW`, 64-Layer `Ext2` 3PC, Private LoRA, & `< 64 KiB` Audit Receipts
 
-Why does the stacked-$H$ attack work? Only because an unbound verifier accepts $B = 0$ (or low-rank blocks). An earlier prototype multiplied weights by dense per-plane `GL_128` randomizers $W S$, which would inflate a `5.9 GB` `PTQ1_0` model into `~189 GB` of dense per-plane bytes and destroy direct GPU ternary decoding.
+== Tightened RX 6750 XT Vulkan & Apple M2 Max Metal Mining (`85308ff2f`, `e69f5a23f`)
 
-Commits `47ed0c5` (`hfhss`) and `c4a6de745` (`llama-dark-pouw`) unify *`PTQ1_0`-native weight binding* across Rust (`weight_binding.rs`), Vulkan (`dpw_mine.comp`), C++ (`dark-pouw.cpp`), browser JS (`docs/verifier.js`), and Lean (`WeightRandomizer.lean`) with *`0 B` dense randomizer bloat* and *`0` extra miner MACs*:
-
-1. *Plane-independent `PTQ1_0` Merkle tree (`Ptq1WeightTree`):* Each leaf hashes one `128 × 128` `PTQ1_0` block (`128 × 28 B = 3,584 B` packed trits + `128 B` integer group scales `q`, domain `'P'`). At full `5120 × 34816` (`gate|up`, `10,880` leaves, depth `14`), `Ptq1WeightOpening` is just *`4,160 B`* (`5×–7×` smaller tree than per-plane strips!).
-2. *Three structural rank invariants (`block_admissible`) over $GF(p_t)$:* After opening block `(l, j)` against `registered_ptq1.root` and verifying that decoded strip `sv` equals `pf.b_strip`, the verifier computes three exact ranks directly on the decoded `128 × 128` block:
-   - *Full block rank `>= 127` of `128`:* kills zero and low-rank blocks (eliminating stacked-$H$).
-   - *All `12` off-diagonal `32 × 32` sub-blocks rank `>= 24`:* mathematically rejects *every* permutation in $S_128$, all diagonal/banded matrices, and all low-rank shifts $D + u v^T$.
-   - *`16 × 16` Kronecker unfolding $K[4a+b, 4c+d] = W[32a+c, 32b+d]$ rank `>= 12`:* rejects Walsh-Hadamard $H_128$ (`rank = 1`), all $A_4 times.o B_32$ (`rank = 1`), and all $A_2 times.o B_64$ (`rank <= 4`).
-
-#theorem([Structural Admissibility Teeth (`WeightRandomizer.lean`)], src: [`[Mechanized]` `pigeonhole_12_offdiag_perm`, `perm_total_offdiag_nnz_le_128`, `tooth_diag_plus_rank1_offdiag`, `tooth_kronecker_unfolding_rank_one`])[
-  (i) Any permutation $pi in S_128$ places at most `128` total nonzeros across the `12` off-diagonal `32 × 32` blocks, so by pigeonhole at least one off-diagonal block has `<= 10 < 24` nonzeros (hence rank `<= 10 < 24`). (ii) Every off-diagonal block of $D + u v^T$ equals the rank-`<= 1` outer product $u_i v_j$ (`1 < 24`). (iii) The `16 × 16` unfolding of any $A_4 times.o B_32$ factors as $"vec"(A) "vec"(B)^T$ (rank `<= 1 < 12`).
-]
-
-Every block of real `Ternary Bonsai 2.5 27B` layer 0 passes with wide margin (`full >= 127`, `min_off32 >= 31`, `kron16 >= 15`; `[Measured: validation/results/bonsai27b_layer0_registry_ranks.json]`). Our full-width `5120 × 34816` `docs/vectors/real_bonsai27b_proof.json` verifies a `5,612 B` CBOR v2 proof + `4,160 B` `Ptq1WeightOpening` (winning block `128/128`, `32/32`, `16/16`) in `0.6–2.0 ms` in Rust and `4.5 ms` live in headless Chromium (`docs/verifier.js`), while rejecting stacked-$H$, $J_128 - I_128$ (`128/128` full, `1/32` off-diag), $H_128$ (`128/128` full, `32/32` off-diag, `1/16` Kronecker), 1-trit `PTQ1_0` flips, and `Y5[0,0] + 1` settlement forgeries. On a 32-core EPYC-Milan host (`[Measured: validation/results/stacked_cheater_binding_*_c440cd7.json]`), stacked-$H$ proofs are 100% rejected while a registry-valid zero-activation miner runs at `0.96–1.06×` honest speed—giving parity with honest mining. By Theorem `honest_dominates_iff_fee_exceeds_overhead`, honest useful mining strictly dominates self-mining whenever $kappa_"fee" > (c_"eff" - 1) E_"blk"$.
-
-= Evaluation: Full-Width GPU Mining, Exact LPN, Two-Plane Malicious 3PC, & 30-Bit Matrix-FHE
-
-== Fused RDNA2 Vulkan Miner (`dpw_mine.comp`) & Full 64-Layer Bonsai 27B MTP Decode
-
-One Vulkan workgroup (`256` invocations, `24.25 KB` LDS: `4.1 KB` `sa` + `4.1 KB` `sb` + `16 KB` reduced byte tile) computes each K-slab $[A'_ell | P_ell] [W_ell ; F_(R,j)] mod p_t$ using packed `v_dot4` (`dotPacked4x8AccSatEXT`), decoding `28 B` `PTQ1_0` blocks in LDS and multiplying by scale `q` once per slab without ever materializing $B'$ or spilling tiles to VRAM. @vktbl reports median submit-to-fence times on an AMD Radeon RX 6750 XT (Mesa RADV, Vulkan 1.3.289) on real Bonsai 27B layer-0 `gate_proj` (`5120 × 17408`, 5 planes), matching the CPU miner bit-for-bit on `5/5` planes across every row.
+Replacing per-byte loops with branchless aligned `uint64_t` Keccak loads in `dpw_mine.comp` and `dark-pouw.metal` accelerates single-plane `T = 1..16` mining `1.70×–2.05×` on RX 6750 XT (Mesa RADV) and beats stock `ggml` Vulkan at `T = 2048` (`61.87 ms` / `11.80 TOPS` vs. `66.26 ms` on `ffn_gate`; `62.80 ms` / `11.63 TOPS` vs. `78.26 ms` on `ffn_down`, @vktbl). Batching multi-plane mining + full GPU denoise + GPU quotient lift (`dpw_lift.comp`) across two CPU/GPU overlapped command buffers and moving `W^T v mod {p61, M61}` onto zero-spill `dpw_settle_probe.comp` cuts `DPW_SETTLE=1` settlement `5.99×` (`84.63 -> 14.14 ms/call` `Standard128`, `9.01 ms/call` `Everyday80`).
 
 #figure(
   tbl(
-    (0.42fr, 1.18fr, 0.78fr, 0.72fr, 0.78fr, 0.74fr, 0.50fr),
-    [*`M`*], [*Ticket Mode*], [*GPU ms/pl*], [*TMAC/s*], [*M tix/s*], [*CPU ms*], [*Exact*], table.hline(),
-    [`128`], [Full `TurboSHAKE256`], [`13.1–14.0`], [`1.6–1.7`], [`25–27`], [`57–65`], [`5/5`],
-    [`128`], [`Toeplitz-NH` + TS], [`11.1–11.7`], [`2.0–2.1`], [`30–32`], [`85–211`], [`5/5`],
-    [`512`], [Full `TurboSHAKE256`], [`30.3–30.8`], [`3.0`], [`45–46`], [`241–375`], [`5/5`],
-    [`512`], [*`Toeplitz-NH` + TS*], [*`23.3–24.0`*], [*`3.8–3.9`*], [*`58–60`*], [`356–484`], [*`5/5`*],
+    (1.18fr, 0.42fr, 0.92fr, 0.72fr, 0.66fr, 0.80fr),
+    [*Tensor (`K×N`, 1 pl)*], [*`T`*], [*RADV Mine*], [*GPU Den*], [*TOPS*], [*Stock `ggml`*], table.hline(),
+    [`ffn_gate` (`5120×17408`)], [`1..16`], [*`3.56–3.59 ms`*], [`1.41–1.55`], [`1.60`], [`0.35–3.12 ms`],
+    [`ffn_gate` (`5120×17408`)], [`64`], [*`4.14 ms`*], [`2.23`], [`5.51`], [`2.82 ms`],
+    [`ffn_gate` (`5120×17408`)], [`512`], [*`15.65 ms`*], [`8.34`], [`11.66`], [`13.52 ms`],
+    [`ffn_gate` (`5120×17408`)], [`2048`], [*`61.87 ms`*], [`33.24`], [*`11.80`*], [`66.26 ms`],
+    [`ffn_down` (`17408×5120`)], [`1..16`], [*`3.91–3.97 ms`*], [`1.71–1.95`], [`1.46`], [`0.37–2.85 ms`],
+    [`ffn_down` (`17408×5120`)], [`2048`], [*`62.80 ms`*], [`36.43`], [*`11.63`*], [`78.26 ms`],
   ),
   placement: top,
-  caption: [`[Measured: validation/results/vulkan_dark_pouw_gate_m{128,512}.json]` RX 6750 XT (Mesa RADV, `v_dot4`) fused `dpw_mine.comp` on real Bonsai 27B layer-0 `gate_proj` (`5120 × 17408`, 5 planes, `lq = 12`).],
+  caption: [`[Measured: llama-dark-pouw @ 85308ff2f]` RX 6750 XT Mesa RADV (`--pad 16`, 100% bit-exact vs. CPU) single-plane fused `dpw_mine.comp` beating stock `ggml` Vulkan at `T = 2048` (`11.63–11.80 TOPS`).],
 ) <vktbl>
 
-*Batch-aware `TM in {16, 32, 64, 128}` & full 64-layer MTP decode (`bonsai27b_mtp_dark_gpu.json`).* Padding `T = 1..4` decode steps to `M = 128` imposed a `3.5–3.9×` padding tax (`168.4 s/tok` plain, `71.5 s/tok` MTP). Short row tiles `M = ceil(T / 16) * 16` (`Dims::rows_in_tile`, kernel variants `TM in {16, 32, 64, 128}`, GPU denoise on `A' - A`) drop full 64-layer + `248,320`-wide LM-head dark generation of `Ternary Bonsai 2.5 27B` on RX 6750 XT to *`32.8 s/tok` plain* and *`15.7 s/tok` with MTP speculative drafting* (`2.09×` speedup, `68.0%` acceptance, `T = 4` verify calls at `106.9 ms` vs. `83.4 ms` at `T = 1`, exact greedy token parity; all 70/70 sampled calls pass dual-prime settlement).
+*Full 64-layer Bonsai-27B `Standard128` MTP (`13.19 s/tok`, `2.08×` speedup).* On RX 6750 XT RADV (`DPW_SECURITY=128`, `DPW_VERIFY_TILES=1`, `DPW_SETTLE=1`, settling every single one of `3,627/3,627` matmuls before decryption), full-model dark MTP drops `2.08×` from `27.44 s/tok` (`0.036 tok/s`) to *`13.19 s/tok`* (`0.076 tok/s`, `20` tokens in `263.704 s`, `68.4%` MTP accept, `0.800%` mean / `1.209%` max `rel_err`, exact greedy `def fibonacci(n):`, `T=4` mean `85.02 ms/call` vs. `184.53 ms/call`)—beating even the prior `DPW_SETTLE=64` baseline (`15.29 s/tok`). On Layer-0 RX 6750 XT (load `0.76`), `Everyday80` cuts `T=4` per-call latency from `77.13 ms` (`Standard128`) to `63.82 ms` (`-17.3%`, `L=16`, `D=1472`) and `59.12 ms` (`-23.4%`, `L=1`, `D=1216`). On Apple M2 Max Metal (`96 GiB`), full 64-layer `Everyday80` (`L=16`, `5` planes, `D=1472`, *`100%` `401/401` weights cached* in `11.65 GiB/cust`) passes `2,416/2,416` calls with `0` failures, `1.848%` mean `rel_err`, and exact `def fibonacci(n):` generation (`[Measured: notes/everyday-80bit-and-private-finetunes.md]`).
 
-== Exact `M31` `lpn_mask` Delegation vs. 5-Plane Matrix-LWE
+== Single-Plane `M31` `LPN-PoUW` vs. 5-Plane MLWE5 & Live GPU Chain (`7117f8d`)
 
-@lpntbl compares 5-plane `Q5` Matrix-LWE (`d = 2048` baseline) against exact `M31` `lpn_mask` delegation (`n_1 = 1024`, dual floor `<= 2^-130`, `4` pair-coheld secret probes) on real Bonsai 27B layer-0 weights (`16` threads on AMD EPYC-Milan, median of 3 reps, exact integer recovery on every entry).
+@lpntbl compares 5-plane MLWE5 against single-plane exact `M31` `LPN-PoUW` on real Bonsai-27B layer-0 weights on RX 6750 XT (Mesa RADV, `100%` GPU/CPU bit-exact, `0` integer errors). At MTP decode batches (`T in {4, 16}`), `LPN-PoUW` delivers *`5.97×–9.92×` online speedup* (`99.8 ms` vs. `989.8 ms` at `gate_up T=4`; `8.48×–11.22×` on 32-core EPYC CPU) and `1.72×–3.40×` at prefill `T in {128, 512}`. Across all 8 GPU parity benchmarks, legal `A = 0` self-mining achieves *`max c_eff = 1.0031`* (`<= 1.02`) while `100%` of stacked-$H$, $H_128$, permutation, low-rank, and zero weights are rejected. A live 20-block RX 6750 XT GPU chain (`ASERT` + `BountyPool`) settles 20/20 jobs in `8.74 s` and slashes `4/4` injected attacks before decryption.
 
 #figure(
   tbl(
-    (1.30fr, 0.32fr, 0.56fr, 0.56fr, 0.62fr, 0.56fr, 0.58fr, 0.56fr),
-    [*Projection*], [*`T`*], [*LWE Min*], [*LPN Min*], [*LWE Onl*], [*LPN Onl*], [*LPN Off*], [*Speedup*], table.hline(),
-    [`gate|up` (`5120×34816`)], [`1`], [`47.7`], [`8.8`], [`314.3`], [*`9.2`*], [`13.4`], [*`34.3×`*],
-    [`gate|up` (`5120×34816`)], [`4`], [`77.9`], [`12.3`], [`347.1`], [*`13.7`*], [`26.7`], [*`25.4×`*],
-    [`gate|up` (`5120×34816`)], [`16`], [`187.5`], [`31.1`], [`544.2`], [*`34.5`*], [`74.5`], [*`15.8×`*],
-    [`gate|up` (`5120×34816`)], [`48`], [`502.6`], [`79.0`], [`1080.9`], [*`87.4`*], [`198.8`], [*`12.4×`*],
-    [`down` (`17408×5120`)], [`1`], [`32.7`], [`6.0`], [`162.6`], [*`6.5`*], [`11.2`], [*`25.0×`*],
-    [`down` (`17408×5120`)], [`16`], [`98.2`], [`20.2`], [`281.7`], [*`27.1`*], [`43.2`], [*`10.4×`*],
-    [`down` (`17408×5120`)], [`48`], [`232.3`], [`48.9`], [`546.8`], [*`68.2`*], [`117.0`], [*`8.0×`*],
+    (1.24fr, 0.34fr, 0.66fr, 0.66fr, 0.64fr, 0.68fr, 0.66fr),
+    [*Weight (`K×N`)*], [*`T`*], [*MLWE5 Onl*], [*LPN Onl*], [*LPN Off*], [*Speedup*], [*`c_eff` GPU*], table.hline(),
+    [`gate|up` (`5120×34816`)], [`4`], [`989.8 ms`], [*`99.8 ms`*], [`12.3 ms`], [*`9.92×`*], [`1.0005`],
+    [`gate|up` (`5120×34816`)], [`16`], [`867.1 ms`], [*`109.1 ms`*], [`25.8 ms`], [*`7.95×`*], [`0.9957`],
+    [`gate|up` (`5120×34816`)], [`128`], [`1798.9 ms`], [*`529.7 ms`*], [`288.8 ms`], [*`3.40×`*], [`1.0002`],
+    [`down` (`17408×5120`)], [`4`], [`437.4 ms`], [*`66.7 ms`*], [`7.0 ms`], [*`6.56×`*], [`0.9901`],
+    [`down` (`17408×5120`)], [`16`], [`455.8 ms`], [*`76.3 ms`*], [`13.9 ms`], [*`5.97×`*], [`0.9973`],
+    [`down` (`17408×5120`)], [`128`], [`795.1 ms`], [*`281.5 ms`*], [`93.9 ms`], [*`2.83×`*], [*`1.0031`*],
   ),
   placement: top,
-  caption: [`[Measured: validation/results/lpn_delegate_bench_epyc_milan.json]` Real Bonsai 27B layer-0 delegation (`16T` EPYC-Milan, `lq = 12`, all timings in `ms`). `LWE Min` = 5-plane GEMM + CRT + lift; `Onl` includes settlement; `100%` exact integer match.],
+  caption: [`[Measured: validation/results/dark_pouw_gpu_chain_and_lpn.json]` RX 6750 XT Mesa RADV single-plane exact `M31` `LPN-PoUW` vs. 5-plane MLWE5 (`lq = 12`, exact integer recovery; `max c_eff = 1.0031`).],
 ) <lpntbl>
 
-== Multi-Process Malicious Two-Plane `rns_trunc` 3PC (`80 B/elem`, `2e7707a`)
+== Full 64-Layer Bonsai-27B Malicious `Ext2(p61) × Ext2(m61)` 3PC (`6142ba2`, `1c7d1b9`)
 
-To execute inter-layer nonlinearities (`RMSNorm`, `SiLU`, Gated-DeltaNet) without a trusted dealer or single-process simulation, `bonsai27b_full_layer0_3proc` runs *three separate OS custodian processes* with malicious security with abort against one corrupt custodian. Previously, bit-dealt `trunc_v` consumed `9,976 B/elem` across `6` rounds (`96.3 GB` over 48 tokens).
+For inter-layer nonlinearities (`RMSNorm`, `SiLU`, Gated-DeltaNet, Full-Attention), three separate OS custodian processes maintain two-plane shares modulo $M = p_61 dot M_61 approx 2^121.99$ using dealer-free wrap-free `rns_trunc` (`80.1 B/elem`, 1 round, `< 2^-70` statistical privacy), guard-bucket `spline_v2`, 2-step exponent-seeded `rsqrt_exp_zm`, parallel-prefix `gdn_forward_sub` (`21` rounds at `T = 48`), `RHOS` input masking, and zero-$Delta$-leak `MAC2` output authentication (`b07be93`). Commit `6142ba2` closes the single-limb zero-divisor MAC gap (`(0, delta_m)` over $ZZ_(p_61) times ZZ_(m_61)$) by upgrading MACs to `Ext2(p61) × Ext2(m61)` (`< 2^-121.97` active soundness while keeping base wire elements at `16 B/elem`).
 
-Our dealer-free two-plane truncation `rns_trunc` (`crates/dark-nonlin/src/rns_trunc.rs`, `rnsgates.rs`) maintains authenticated shares modulo $M = p_61 dot M_61 approx 2^121.99$. Each custodian pair expands a `K = 119`-bit mask $w$, sets $r_(a b) = w - 2^(s-1)$ and $q_(a b) = floor(w slash 2^s)$, opens $hat(x) = x + r_01 + r_12 + r_20$ in both planes in *1 opening round* (`80.1 B/elem` measured—`124×` smaller than `trunc_v`; `320.2 B` for `mul + trunc`, `31.5×` smaller), lifts via centered CRT inside $(-M slash 2, M slash 2)$ with statistical privacy `< 2^-70` (`vb <= 48`), and outputs $floor((hat(x) + 2^(s-1)) slash 2^s) - sum q_(a b)$ (`[Mechanized]` `RnsTruncation.trunc_sound`, `opening_stat_dist_deployed`). Commit `2e7707a` further eliminates global MAC-key leakage (`MAC2`: pair-masked output openings verified under secret $Delta$ so $(Delta_0, Delta_1, Delta_2)$ never leave custodians across multi-step runs) and replaces raw-share client inputs with zero-custodian-round pair-seeded `RHOS` masks (`84–92 B/msg`). On a 32-core EPYC-Milan host (`48` tokens, full Bonsai 27B layer-0 Gated-DeltaNet + SwiGLU, 3 OS processes × 8 threads, `[Measured: validation/results/bonsai27b_3proc_rns_overhead_t48_spline_batched.json]`):
+- *Layer-0 48-token low-round benchmark (32-core EPYC-Milan, `[Measured: bonsai27b_3proc_rns_lowround_epyc_milan.json]`):* `64.8 s` loopback (`64.3 s` online), `3.19 GB` online, *`179` rounds* (`8.95 s` WAN at `50 ms/round`, down from `1,349` rounds), `cos = 0.9999992`; `--dealer-free` `91.3 s`, `203` rounds; `dark_custodiand` (`DNL4`) runs `rms_norm` in `28` rounds and `soft_max` in `26` rounds; `dark_attention_3proc` attends over `8,192` keys in `8.19 s` (`19.4 MB/cust`).
+- *Full 64-layer Bonsai-27B 3PC vs. cleartext ratio (48 Gated-DeltaNet + 16 Full-Attention + Final RMSNorm + `248,320`-vocab LM Head, 32-core EPYC-Milan, `[Measured: validation/results/bonsai27b_full64l_3pc_ratio_epyc_milan.json]`):*
+  - *Exact greedy parity:* *`0/4` greedy token mismatches* (`4/4` exact match, all `4/4` `MAC2` checks pass), `248,320`-dim prefill logit *`cos = 0.9999688`* (`max |Delta "logit"| = 0.3152`).
+  - *Full-model slowdown ratio:* *`72.73×` prefill* (`108.62` vs. `1.49 s/tok`, `T = 8`) and *`116.69×` decode* (`235.46` vs. `2.02 s/tok`, `T = 1`, 3 steps), executing *`2.50B` (`2,500,840,756`) MAC-checked openings* and `295.0M` RNS truncations within `36.3 GiB` peak RSS.
 
-- *Total traffic:* drops *`16.77×`* from `96.31 GB` (bit-dealt) to *`5.74 GB`* (two-plane `rns_trunc` + batched `spline_v2`).
-- *Wall-clock time:* drops *`7.27×`* from `496.96 s` to *`68.35 s`*, with output cosine *`0.9999992`* vs. `f64` (`max |err| = 0.0528`, client `MAC2` verified).
+== Hybrid Private-LoRA Finetunes & 30-Bit GPU / `libtpu` Matrix-FHE (`0bf1a31`, `1ddb707`)
 
-== Tier-2 `30`-Bit Leveled Matrix-FHE: RX 6750 XT Vulkan & Deviceless `libtpu` Pallas/Mosaic (`1ddb707`)
-
-@fhetbl summarizes the landed 30-bit $C_127^((7))$ Matrix-FHE GPU measurements and deviceless Google `libtpu` (`jax 0.12.1`) AOT compiler audit (`1ddb707`, `notes/fhe-30bit-gpu-tpu.md`). On RX 6750 XT, all `9/9` 30-bit GPU kernels (`1,477,158 / 1,477,158` words) and all `199` 54-bit checks (`644,367,821` words, `11/11` fault mutations detected) pass bit-exact on both AMDVLK and Mesa RADV with `0 B` scratch spills across all 6 30-bit kernels (and all 15 kernels on RADV). On TPU `v5e:1x1` and `v6e:1x1`, all `8` Pallas/Mosaic AOT compilations achieve `0 B` HBM temp spills (`< 4.5 MiB` of `128 MiB` VMEM, `0` 64-bit ops, `7/7` `interpret=True` exact), eliminating `720 MiB` of intermediate HBM traffic on `gemm_pt30`.
+@fhetbl combines our hybrid Private-LoRA head-to-head (`[Measured: validation/results/dark_bonsai_80b_and_finetune.json]`, `T = 4, r = 32`, `0` combined mismatches on real Bonsai-27B Layer-0 `gate_proj` and `down_proj`) with our RX 6750 XT 30-bit Vulkan (`15.04 TOP/s`, `0 B` spills) and deviceless Google `libtpu` AOT (`0 B` HBM spills on `v5e`/`v6e`) datapaths (`1ddb707`). At `Everyday80` (`n = 256`), zero-trust 30-bit FHE LoRA runs *`3.02×` faster on `gate_proj`* and *`5.21×` faster on `down_proj`* (fitting in 1 key!) than 30-bit `Standard128` (`n = 512`), while cached 3-custodian RSS/Beaver LoRA runs in *`11.06–12.84 ms`* online (`0 B/tok` adapter wire).
 
 #figure(
   tbl(
-    (1.42fr, 0.88fr, 0.74fr, 0.72fr, 1.04fr),
-    [*Kernel / Workload (`1ddb707`)*], [*Target / Driver*], [*Latency / Est.*], [*Spill / Exact*], [*Provenance & Gain*], table.hline(),
-    [`gemm_pt32` (`5120^2 × 9216`, `swz=8`)], [RX 6750 XT AMDVLK], [*`160.66 ms`*], [`0 B` / exact], [`[Measured]` `15.04 TOP/s` (`2.64×` IC)],
-    [`gemm_pt32` (`5120^2 × 9216`, `swz=8`)], [RX 6750 XT RADV], [`266.03 ms`], [`0 B` / exact], [`[Measured]` `3.21×` vs 54b `gemm_pt`],
-    [`ntt32` / `slot32` (`4.72M` res.)], [RX 6750 XT AMDVLK], [*`0.293 / 0.149 ms`*], [`0 B` / exact], [`[Measured]` `3.38× / 5.23×` vs 54b],
-    [`lora_forward` (54b, `K_1=8, r=8`)], [RX 6750 XT AMDVLK], [*`53.57 ms`*], [`0` mis / `644M`], [`[Measured]` `27.3×` over `24T` CPU],
-    [`gemm_pt30_pallas` (`5120^2 × 9216`)], [TPU `v5e` / `v6e` AOT], [*(Mosaic)*], [*`0 B` HBM*], [`[AOT Compiled]` `-720 MiB` HBM spill],
-    [`gemm_pt30_xla` (`5120^2 × 9216`)], [TPU `v5e` / `v6e` AOT], [`6.88 / 1.63 ms`], [`7/7` interp.], [`[AOT Compiled]` `89.1% / 80.8%` MXU],
+    (1.42fr, 0.86fr, 0.76fr, 0.72fr, 1.04fr),
+    [*Workload / Mode*], [*Target / Profile*], [*Latency*], [*Exact / Noise*], [*Provenance & Gain*], table.hline(),
+    [Cached 3PC LoRA (`gate`/`down`)], [3-Cust `F_p61` (`r=32`)], [*`12.8 / 11.1 ms`*], [`0` mism / exact], [`[Measured]` `0 B/tok` wire, MAC+Fr],
+    [30b FHE LoRA (`gate`/`down`)], [`Ev80` `n=256` (12T)], [*`3.56 / 3.60 s`*], [`0` mism / `62b`], [`[Measured]` *`3.02× / 5.21×`* vs `Std128`],
+    [30b FHE LoRA (`gate`/`down`)], [`Std128` `n=512` (12T)], [`10.76 / 18.74 s`], [`0` mism / `62b`], [`[Measured]` `249.1b / 225.8b` Core-SVP],
+    [`gemm_pt32` (`5120^2 × 9216`)], [RX 6750 XT AMDVLK], [*`160.66 ms`*], [`0 B` / exact], [`[Measured]` `15.04 TOP/s` (`3.21×` RADV)],
+    [`lora_forward` (54b, `r=8`)], [RX 6750 XT AMDVLK], [*`53.57 ms`*], [`0` mis / `644M`], [`[Measured]` `27.3×` over `24T` CPU],
+    [`gemm_pt30` Pallas / XLA], [TPU `v5e` / `v6e` AOT], [`6.88 / 1.63 ms`], [*`0 B` HBM*], [`[AOT Compiled]` `89.1% / 80.8%` MXU],
   ),
   placement: top,
-  caption: [Tier-2 30-bit Matrix-FHE benchmarks: `[Measured: validation/results/rx6750xt_fhe30_bench.json]` (idle RX 6750 XT) and `[AOT Compiled: validation/results/tpu_matrix_fhe_30bit.json]` (deviceless `libtpu` `jax 0.12.1`, not physical TPU wall-clock).],
+  caption: [Hybrid Private-LoRA (`[Measured: dark_bonsai_80b_and_finetune.json]`) and 30-bit Matrix-FHE GPU/TPU datapaths (`[Measured: rx6750xt_fhe30_bench.json]`, `[AOT Compiled: tpu_matrix_fhe_30bit.json]`).],
 ) <fhetbl>
+
+== `hfhss -> dreggference` Audit Receipt Bridge & Honest Erasure Model (`pouw_receipt.rs`)
+
+While Bonsai-27B settles all 401 matmuls via pre-decrypt `Settled` + `Ext2` `MAC2` + `WinningTileProof`, `crates/dark-pouw/src/pouw_receipt.rs` binds a session's `(model_ptq1_root, prompt_commitment, response_commitment, winning_tile_digest, settled_digest, mac2_root, erasure_receipt_digest)` into a deterministic `BonsaiAuditReceipt` cross-verified bit-exact against `dreggference-wire` and `dreggference-col-dispute`:
+- *`DPWT` tile bundle (`9,189 B` at `K=5120, N=256, M=16`):* exact `WinningTileProof` + `Ptq1WeightOpening`.
+- *Single-column `PTQ1_0` dispute (`1,160 B = 1.13 KiB` column payload, `1,205 B` `PTC1` cache):* authenticates one full `K = 5120` column (`40 × 29 B`) against `Ptq1WeightTree` and verifies exact `dot(B_c[row_t], W[:, j]) mod Q5` against `SHA-256("dreggference/Bc-i40/v1" || row_t || row_i40)`.
+- *Hardened 3-custodian `ErasureReceipt` (`verifiable_unlearn.rs`, `1,072 B` attested / `688 B` `dreggference-wire` core):* fixes standalone offline `pi[2] = -(pi[0]+pi[1])` forgery via `prev_commits` chaining + 3-of-3 strict Ed25519 custodian attestations (`verify_strict`). Honestly (`docs/SECURITY_MODEL.md`), no cryptography stops a single malicious host from copying its own RAM; 3-of-3 sharing + `ErasureReceipt` proves (i) live-state unlearning consistency (lazy custodians break SPDZ MACs) and (ii) information-theoretic unrecoverability if `>= 1` of 3 custodians honestly deletes and refreshes `rho`, even if 2 custodians snapshotted RAM.
+- *`< 64 KiB` `Ring71 + OuterLab` `OLAB` proof (`dsig-v2 @ 23f1f45`):* binds `(crs_seed, lane_seed)` deterministically to all 7 statement digests, emitting *`17,046 B` (`16.65 KiB < 64 KiB`)* verified bit-exact by `dreggference-wire::OuterLabVerifyState` in `144` bounded SBF steps (`6.7 ms` build / `4.4 ms` verify on host).
 
 = Mechanized Verification (`Lean 4.36.0`), Limitations, and Conclusion
 
-Across `123` files under `lean/Hfhss/`, the repository mechanizes *`1,984` theorems and lemmas* under `leanprover/lean4:v4.36.0`, with *`254` `#guard_msgs` axiom-footprint pins* in `AuditAxioms.lean` (`0` custom axioms, `0` `sorryAx`, `0` `Lean.ofReduceBool`). @leantbl summarizes the core theorems spanning `DarkPouw.lean`, `WeightRandomizer.lean`, `SettlementSoundness.lean`, `LpnMask.lean`, `RnsTruncation.lean`, `ActiveFhe.lean`, `C127Rescale30.lean`, and `SilentPcgAndRevocation.lean`.
+Across `128` files in `lean/Hfhss/` (`2,063` theorems/lemmas) and `4` Mathlib files in `lean-real/HfhssReal/` (`100` theorems/lemmas), the repository mechanizes *`2,163` theorems and lemmas* under `leanprover/lean4:v4.36.0`, with *`314` `#guard_msgs` axiom-footprint pins* (`306` in `AuditAxioms.lean` + `8` in `HfhssReal/Audit.lean`, `0` custom axioms, `0` `sorryAx`, `0` `Lean.ofReduceBool`). @leantbl summarizes the core modules.
 
 #figure(
   tbl(
-    (1.12fr, 2.05fr, 2.25fr),
+    (1.16fr, 2.02fr, 2.24fr),
     [*Lean Module*], [*Key `[Mechanized]` Theorems*], [*Mathematical Guarantee*], table.hline(),
-    [`DarkPouw.lean` (`100` thms)], [`skinny_denoise_ring`, `prime_ozaki18_crt_injective`, `marginal_tile_uniform_bijection_mat`, `overhead_amgm`, `kernel_trick_threshold_r64`, `honest_dominates_iff_fee_exceeds_overhead`], [Exact $4 n^2 r$ denoise; `18`-prime CRT; $GL_r$ bijection; AM-GM floor; deg `>= 4` S-box; duplex fee dominance; $ZZ_256$, PVW-2, App. A & reaction-oracle teeth],
-    [`WeightRandomizer.lean` (`20` thms)], [`pigeonhole_12_offdiag_perm`, `perm_total_offdiag_nnz_le_128`, `tooth_diag_plus_rank1_offdiag`, `tooth_kronecker_unfolding_rank_one`], [`PTQ1_0` block admissibility kills every permutation in $S_128$ (`<= 10 < 24` off-diag nnz), $D + u v^T$ (`rank <= 1`), and $A_4 times.o B_32$ / $H_128$ (`kron rank <= 1`)],
-    [`SettlementSoundness.lean` (`26` thms)], [`m61_is_prime`, `two_prime_settlement_sound`, `settle_q5_lift_sound`, `settle_integer_gemm_error_lt_2pow_neg182`], [Lucas primality of $M_61$; dual-prime `p61^5 × M61^3` integer settlement soundness (`<= 2^-182`); range-check & single-prime teeth],
-    [`LpnMask.lean` (`45` thms)], [`m31_is_prime`, `lpn_settlement_sound`, `lpn_output_exact`, `lpn_masked_y_exact`, `lpn_honest_pair_sound`, `deployed_dual_ok`], [Exact `M31` LPN sparse-noise cancellation; pair-coheld probe soundness (`<= M_31^-4 < 2^-123`); pair-`{1,2}` output masking; 8-block 64-bit witness-checked dual bounds (`<= 2^-130`, `12.7 MB` build peak)],
-    [`RnsTruncation.lean` (`23` thms)], [`trunc_sound`, `opening_determines`, `xhat_wrap_free`, `opening_stat_dist_deployed`, `range_rns_sound`], [Wrap-free dealer-free truncation over $p_61 dot M_61$ (`K = 119`, `vb <= 58`); `(-2d, 2d)` error; `< 2^-70` privacy (`vb <= 48`); CRT gap & range soundness],
-    [`ActiveFhe.lean` (`78` thms)], [`fingerprint_tau8_forgery_zq5`, `known_auth_forgery_fp61`, `wrap_decode_window_covers_plan`, `smudging_infeasible`], [Pre-decryption $ZZ_(Q_5)$ fingerprint soundness (`229^-8 < 2^-62`); zero-comm pair-known auth; wrap decoding; flooding smudging impossibility],
-    [`C127Rescale30.lean` (`12` thms)], [`rns30_add_fits_i32`, `ckks_rescale_phase_identity`, `channel_scalar_conv_bound`, `signed_u7_i8_fits_i32_until_fold`], [30-bit `int32` add safety; exact `ModDown` phase/error; zero-$gamma_W$ channel conv; exact `u7 × i8` dot4 accumulator bound (`132,104` safe steps)],
-    [`SilentPcgAndRevocation.lean` (`64` thms)], [`x5_x_5_irreducible_fp61`, silent PCG homomorphism, twin-world revocation exactness], [Rabin irreducibility of $X^5 - X - 5$ over $FF_(p_61)$; `O(len)` stream PCG linearity; counterfactual erasure exactness],
+    [`DarkPouw.lean` & `WeightRandomizer.lean`], [`skinny_denoise_ring`, `prime_ozaki18_crt_injective`, `overhead_amgm`, `pigeonhole_12_offdiag_perm`, `tooth_kronecker_unfolding_rank_one`], [Exact `4n^2 r` denoise; `18`-prime CRT; AM-GM floor; `PTQ1_0` admissibility kills all $S_128$ perms, $D + u v^T$, and $H_128$],
+    [`BernsteinAndEveryday80.lean` & `HfhssReal/Bernstein.lean`], [Two-sided Bernstein over `Real.exp`, deployed `Standard128` & `Everyday80` rows, `Q_6 K=17408` `P61` overflow falsifier, lossless `int16` hints], [Certified rational/real Bernstein enclosures for `K in {5120,6144,17408}`, single-prime `p61` settlement threshold, exact mod-$Q$ hint linearity],
+    [`SettlementSoundness.lean` & `ActiveFhe.lean`], [`m61_is_prime`, `settle_q5_lift_sound`, `settle_integer_gemm_error_lt_2pow_neg182`, `shiftMass_eq_l1_half_of_supported`], [Dual-prime `p61^5 × M61^3` (`<= 2^-182`); exact TVD smudging bounds for `RnsTruncation` (`K=119`) and `40`-bit `Q_PT6` flooding],
+    [`LpnMask.lean` & `LpnPouw.lean`], [`m31_is_prime`, `m31_slab_bijection_left`, `u7_five_limb_recompose`, `lpn_pouw_pair_coheld_sound`, HRW & burned `f_base` dominance], [Exact `M31` LPN-PoUW bijection, 5-limb `u7` / 4-limb `u8` Mersenne folding, `< 2^-123` pair-coheld soundness, 1-pass HRW + wash-mining dominance],
+    [`RnsTruncation.lean` & `TwoPlane3pcSound.lean`], [`trunc_sound`, `opening_stat_dist_deployed`, `Ext2` MAC repair (`< 2^-121`), parallel-prefix GDN associativity, 2-step Newton `rsqrt`], [Wrap-free truncation (`< 2^-70` privacy); closes `Zm` zero-divisor forgery (`1/m61 -> < 2^-121.97`); $O(log T)$ GDN depth],
+    [`C127LeveledChain30.lean` & `ReceiverRerandomisation.lean`], [`rns30_add_fits_i32`, `ckks_rescale_phase_identity`, 10 Lucas-certified 30b primes, hoisted hybrid KS, general bilinear re-randomisation], [Inductive `L`-level 30-bit RNS-CKKS phase/error invariants; exact `u7 × i8` dot4 bounds; bilinear receiver re-randomisation for TM-HSS],
+    [`SilentPcgAndRevocation.lean`], [`x5_x_5_irreducible_fp61`, silent direct-stream PCG linearity, twin-world revocation exactness], [Rabin irreducibility of $X^5 - X - 5$ over $FF_(p_61)$; `O(len)` stream PCG; counterfactual unlearning exactness],
   ),
   placement: top, scope: "parent",
-  caption: [Mechanized Lean `4.36.0` verification inventory across `Dark-PoUW` and its companion 3PC/FHE modules (`1,984` total theorems/lemmas in `lean/Hfhss/`, `254` `#guard_msgs` axiom pins in `AuditAxioms.lean`).],
+  caption: [Mechanized Lean `4.36.0` verification inventory across `lean/Hfhss/` (`2,063` theorems, `128` files) and `lean-real/HfhssReal/` (`100` theorems, `4` files): `2,163` total theorems and `314` `#guard_msgs` axiom pins (`0` `sorryAx`).],
 ) <leantbl>
 
 == Remaining Boundaries and Conclusion
 
-While the Dec 1 architecture retires earlier limitations (replacing dense `W S` bloat with `PTQ1_0`-native admissibility, single-process semi-honest simulation with 3-process malicious two-plane `rns_trunc` + `MAC2`/`RHOS`, `d = 2048` with quantum-safe `d = 2560`, and CPU-only mining/FHE with bit-exact RX 6750 XT Vulkan kernels), four genuine open boundaries remain:
+Five candid engineering and cryptographic boundaries remain (documented in full in `docs/SECURITY_MODEL.md`):
 
-1. *Average-case hardness & zero-activation parity:* As in [KSW25], fine-grained `1 + o(1)` hardness of noisy tiled GEMM over registered admissible weights remains an average-case hypothesis. While `PTQ1_0` admissibility blocks stacked-$H$, permutation, diagonal, banded, shift, and Kronecker shortcuts, zero-activation mining on a real registered weight matches honest MAC count (`0.96–1.06×`), so binding yields parity rather than a circuit lower bound, and weight registry governance sits outside the proof system.
-2. *Physical TPU hardware execution:* All `v5e`/`v6e` Matrix-FHE figures come from real deviceless Google `libtpu` AOT compilation (`tpu_matrix_fhe_30bit.json`); measuring wall-clock throughput on physical TPU silicon remains future work.
-3. *Non-colocated multi-layer WAN bandwidth:* Because untrusted miners hold no secret key to evaluate inter-layer `SiLU`/`RMSNorm` without 3PC custodians, multi-layer LLM prefill targets datacenter-colocated 3-custodian enclaves (`100–400 GbE` LAN) rather than 64-layer WAN client ping-pong (`~85 GB/query`), while 1-shot linear projections and Tier-2 leveled FHE run in one round over WAN.
-4. *Non-succinct strip proofs:* `WinningTileProof` + `Ptq1WeightOpening` are `O(r)` bytes (`9.8 KB` combined at full `5120 × 34816`) and verify in $O(r^2)$ (`0.6–2 ms` Rust, `4.5 ms` JS), trading sublinear proof asymptotics for zero SNARK prover overhead inside the mining loop.
+1. *Average-case hardness & zero-activation parity:* `PTQ1_0` admissibility kills stacked-$H$, permutation, diagonal, banded, shift, and Kronecker shortcuts, giving `max c_eff = 1.0031` parity against legal `A = 0` mining rather than an unconditional circuit lower bound; weight registry governance sits outside the proof system.
+2. *Sequence-length & token-count metadata leakage:* Encryption and 3PC hide token *values*, not prompt length `T_prompt`, generated length `T_gen`, or stop-token timing. Production deployments needing length hiding must pad prompts and responses to fixed buckets (e.g. `{64, 256, 1024, 4096}`).
+3. *Physical-RAM erasure boundary:* No cryptography prevents a single malicious host from copying RAM before zeroization; `ErasureReceipt` guarantees live-state SPDZ consistency and information-theoretic unrecoverability iff `>= 1` of 3 custodians honestly deletes and refreshes `rho`.
+4. *Audit receipt vs. full-transformer SNARK scope:* `BonsaiAuditReceipt` verifies all 401 matmuls via `Settled` + `Ext2` `MAC2` + `WinningTileProof` + `SingleColumnPtq1Proof` and anchors the session witness in a `< 64 KiB` (`16.65 KiB`) `Ring71 + OuterLab` `OLAB` proof on Solana SBF—it does not re-run 27B matmuls inside a SNARK circuit.
+5. *Physical TPU silicon & colocated 3PC bandwidth:* TPU `v5e`/`v6e` Matrix-FHE figures are real deviceless `libtpu` AOT compilations (`tpu_matrix_fhe_30bit.json`), and full 64-layer 3PC targets datacenter-colocated 3-custodian enclaves (`100–400 GbE` LAN) rather than 64-layer WAN ping-pong.
 
-Together, `PTQ1_0`-native weight binding, fused `TM = 16` RDNA2 Vulkan mining, quantum-safe `d = 2560` Matrix-LWE with verify-before-decrypt `v2` settlement, exact `M31` `lpn_mask` delegation, malicious two-plane `rns_trunc` 3PC, and 30-bit GPU/TPU Matrix-FHE establish an end-to-end, machine-checked foundation for confidential proof-of-useful-work at 27B scale.
+Together, `PTQ1_0`-native weight binding, `11.80 TOPS` Vulkan mining (`13.19 s/tok` full 64-layer `Standard128` MTP), `Everyday80` + deterministic Cauchy–Schwarz sizing, single-plane exact `M31` `LPN-PoUW`, full 64-layer malicious `Ext2` 3PC, hybrid Private LoRA, and `< 64 KiB` `Ring71 + OuterLab` audit receipts establish an end-to-end, machine-checked foundation for confidential proof-of-useful-work at 27B scale.
 
 == References
 

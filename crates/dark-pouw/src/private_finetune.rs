@@ -488,9 +488,16 @@ impl FlexBaseKey {
         }
         let req = t_tok as u64;
         let cap = self.params.sample_cap;
-        self.rows_used
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |used| used.checked_add(req).filter(|&n| n <= cap))
-            .map_err(|used| BaseEncryptError::SampleCap(SampleCapExceeded { requested_rows: req, rows_used: used, cap }))?;
+        let mut used = self.rows_used.load(Ordering::SeqCst);
+        loop {
+            let Some(next) = used.checked_add(req).filter(|&n| n <= cap) else {
+                return Err(BaseEncryptError::SampleCap(SampleCapExceeded { requested_rows: req, rows_used: used, cap }));
+            };
+            match self.rows_used.compare_exchange_weak(used, next, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => break,
+                Err(cur) => used = cur,
+            }
+        }
 
         let q = self.params.q;
         let bq = Barrett::new(q);

@@ -42,6 +42,7 @@ pub mod lpn_mask;
 pub mod lpn_pouw;
 pub mod par;
 pub mod pouw;
+pub mod pouw_receipt;
 pub mod private_finetune;
 pub mod proof_freivalds;
 pub mod qwen35_clear;

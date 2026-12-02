@@ -11,8 +11,14 @@ hfhss-benches = { path = "../../benches" }
 dark-nonlin = { path = "../dark-nonlin" }
 dark-pcg-custody = { path = "../dark-pcg-custody" }
 matrixmultiply = { version = "0.3", features = ["threading"] }
+sha2 = "0.10"
+dsig-field = { git = "https://github.com/emberian/dsig-v2.git", rev = "23f1f45ccc3c4971b49f964b3380e672c5bc218b", optional = true }
+dsig-lattice-pcs = { git = "https://github.com/emberian/dsig-v2.git", rev = "23f1f45ccc3c4971b49f964b3380e672c5bc218b", optional = true }
 
 [features]
+default = ["outer_lab_receipt"]
+# Enables < 64 KiB Ring71 + OuterLab Bonsai audit receipts verified against dreggference-wire / Solana SBF.
+outer_lab_receipt = ["dep:dsig-field", "dep:dsig-lattice-pcs"]
 # Measurement-only stubs for the dealer-free study's Amdahl gate (bonsai27b_full_layer0_3proc, env
 # BONSAI3P_STUBS). Insecure; never enabled by default.
 measure_stubs = []

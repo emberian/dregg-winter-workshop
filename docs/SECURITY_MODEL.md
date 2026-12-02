@@ -1,0 +1,132 @@
+# `hfhss` Security & Threat Model
+
+This document states—without magical thinking or marketing inflation—what `hfhss` (`Dark-PoUW`, `LPN-PoUW`, two-plane malicious 3PC, `C127^(7)` leveled Matrix-FHE, `BonsaiAuditReceipt`, and 3-custodian `ErasureReceipt`) **actually** guarantees, which attacks it defeats, and which physical or metadata boundaries remain outside cryptography.
+
+---
+
+## 1. Parties, Trust Assumptions, and Adversarial Model
+
+| Role | What It Sees | Adversarial Assumption | Failure Mode |
+|---|---|---|---|
+| **Client / Prompt Owner** | Own prompt tokens, final decrypted output (after `MAC2` / `Settled`), sequence lengths | Honest for own privacy; untrusted during episode ingest (checked via `NotBits`, `NotGradientStep`, `LossNotReduced`) | Malformed inputs rejected before mutating shared state |
+| **Untrusted GPU Miner / Worker** | Encrypted activations (`B` mod `Q` or LPN-masked `X'` mod `M31`), public `PTQ1_0` weights `W` (Tier 1) or encrypted weights `ct(W)` (Tier 2), public headers & commitments | **Actively malicious** (may forge outputs, inject crafted noise, mine shortcuts like stacked-`H` / `H_128` / permutations, or collude with up to 1 custodian) | Rejected **before decryption** (`Settled`, `WinningTileProof`, `SingleColumnPtq1Proof`) and slashed on-chain |
+| **3 Custodians (`C0, C1, C2`)** | Additive/replicated secret shares (`1`-of-`3` view = uniform random), pairwise seeds, own `S_p` & hint `U_p = S_p W` | **Malicious minority (`<= 1` corrupt custodian)** for confidentiality & active soundness; **`<= 2` corrupt custodians** for information-theoretic unrecoverability after erasure (provided `>= 1` custodian honestly deletes & refreshes) | Fail-closed abort with soundness `< 2^-121.97` (`Ext2` MACs) / `< 2^-123` (`LPN-PoUW`) / `< 2^-182` (`p61 * M61`) |
+| **Public Verifier / On-Chain Program (`dreggference`)** | Public `BonsaiAuditReceipt` (`DPWT`, `688 B` / `1,072 B` `ErasureReceipt`, `1.13 KiB` single-column `PTQ1_0` cache, `< 64 KiB` `Ring71 + OuterLab` `OLAB` proof) | Zero trusted hardware; verifies purely from registered `Ptq1WeightTree` roots, committee pubkeys, and prior state commitments | Rejects invalid receipts, forged column dots, mismatched roots, and offline receipt forgeries |
+| **Network Observer** | Packet sizes, round counts, timing, sequence/batch dimensions (`T`, `K`, `N`) | Passive or active network eavesdropper | Sees **metadata** (lengths & timing) unless fixed-bucket padding is enabled (§4) |
+
+---
+
+## 2. `IND-CPA^D` (Li–Micciancio) & Active CCA / Malformed-Ciphertext Oracles
+
+Lattice homomorphic encryption schemes are **not** `IND-CCA` secure out of the box, and exposing decrypted outputs to untrusted parties creates two distinct key-recovery channels:
+
+### 2.1 Why Unverified Approximate CKKS Fails (`IND-CPA^D`)
+
+In approximate CKKS, decryption returns `m + e` directly, where `e` is a linear function of the secret key `s` and the evaluation error polynomial (`e = c_0 + c_1 s - m`). As demonstrated by Li and Micciancio (CRYPTO 2022) and formalized further by Choe–Kang–Stehlé (ePrint 2026/2546), an adversary who learns `m + e` for honestly evaluated ciphertexts extracts noisy linear equations over `s`, recovering the secret key in minutes unless the decryption output is flooded with super-polynomial or differential-privacy noise `sigma_flood >> sigma_err`.
+
+### 2.2 Why Unverified Exact BFV / BGV / Compact-MLWE Fails Under Active CCA Probing
+
+Even when an *honest* ciphertext decrypts with zero error (`round((Delta * m + e) / Delta) = m`), an **actively malicious** server or miner can turn decryption into a **reaction / decryption-failure oracle**:
+- The server crafts a malformed ciphertext or perturbs an output residue (`Y5 + delta`, or adds a biased error `e*`) to push the phase `Delta * m + e` right onto the rounding boundary `+-Delta / 2` (or `+-Delta / 4` in 3-party rounding).
+- Observing whether the client/custodians accept, abort, or emit a shifted integer output leaks 1 bit of a half-space inequality on the secret key `s` (mechanized in `lean/Hfhss/DarkPouw.lean` as `tooth_reaction_bit_distinguishes_keys` and in `ActiveFhe.lean` as `zero_error_halfspace_leakage`). Repeating ~`O(d)` adaptive queries recovers the secret key.
+- Similarly, heuristic message bounds (such as applying a probabilistic sub-Gaussian Bernstein bound to *activations* `X`, which are structured and can align with weight columns!) allow an adversarial or deep-layer correlated input to overflow the `joint_round` window and cause silent decryption wraps.
+
+### 2.3 Exact Mitigations Across Every `hfhss` Substrate
+
+`hfhss` eliminates both attack surfaces using four concrete mechanisms tailored to each datapath:
+
+1. **Exact `M31` `LPN-PoUW` (`crates/dark-pouw/src/{lpn_mask,lpn_pouw}.rs`) — Zero Noise, Zero Rounding:**
+   - Operates over exact integers in the Mersenne prime field `GF(M31)` (`M31 = 2^31 - 1`) with **zero lattice noise and zero rounding step**. There is no decryption-failure boundary to probe.
+   - **Pre-unmask pair-coheld settlement:** Each custodian pair `S_p = {p, (p + 1) mod 3}` holds `4` secret probes unseen by the third custodian; any forged `Y` fails before unmasking with probability `>= 1 - M31^-4 > 1 - 2^-123` (`lean/Hfhss/LpnPouw.lean`).
+   - **Fail-closed key retirement & output masking:** `LpnSettleKey` permanently retires on its first rejection (`Epoch::finish` / `Drop`), and pair `{1, 2}` masks `Y + m_{12} mod M31` before Custodian 0 observes `Y` (preventing right-inversion on wide `N >= K` projections).
+
+2. **Tier-1 `Dark-PoUW` Compact-MLWE (`crates/dark-pouw/src/{bonsai_ternary_pouw,private_finetune,proof_freivalds}.rs` & `llama-dark-pouw`):**
+   - **Verify-Before-Decrypt (`Settled` / `settled_ct`):** Before custodians ever touch secret shares `S_p` or hints `U_p = S_p W`, the public verifier checks the exact integer quotient-lift identity `B_c W = Y_c + Q Z_wrap` over `Z` via hard range checks plus Fiat-Shamir Freivalds probes modulo `p61` and `M61` (`<= 2^-182` under `Standard128`; `2` probes mod `p61` `<= 2^-121.9` under `Everyday80` whenever `2 * total_bound < p61`, automatically activating `M61` when `2 * total_bound >= p61` such as `Q_6, K = 17408, L = 127`). Because `distributed_decrypt5` / `cmlwe_decrypt_3pc_settled` accepts **only** a type-checked `Settled` token bound to `(B_c, W, dims, root)`, a malicious miner **cannot inject crafted noise into the decryption input**.
+   - **Deterministic Cauchy–Schwarz / Hölder message bounds (zero `bern_m` heuristic):** `plan_base_round` (`private_finetune.rs`) and `choose_params_3pc_weight` (`llama-dark-pouw`) apply Bernstein sub-Gaussian tails **strictly to the i.i.d. zero-mean LWE noise `E W`** (`<= 2^-80` per entry / `<= 2^-64` union for `Standard128`; `<= 2^-52` / `<= 2^-36` union for `Everyday80`), while bounding `|X_t . W_j| <= min(||X_t||_2 ||W_j||_2, ||X_t||_inf ||W_j||_1) <= m_bias` **deterministically** before encryption (`cmlwe_row_admissible` / `BaseRoundPlan`). Aligned or adversarial activations that could wrap `joint_round` are refused before encryption.
+   - **Exact 3-party rounding & per-weight sample caps:** `JointRoundParams` rounds into `F_p61` shares without opening any plaintext phase, and each weight owns an independent 2-bit packed key enforcing a hard `<= 2^16`-row sample cap per tensor.
+
+3. **Tier-2 Leveled `C127^(7)` Matrix-FHE (`crates/dark-pouw/src/{c127_ctct_lora,private_finetune}.rs`):**
+   - **Exact integer CRT decoding (`54`-bit & `30`-bit RNS):** Private LoRA encodes integer activations and adapters via exact CRT primes (`[31751, 28703, 27941]` at 30-bit) with `>= 26` bits of measured noise headroom (`61.7–62.5b` max noise vs. `88.9b` ceiling at `K = 17,408, r = 32`), so honest decryption recovers the **exact integer** `(X A B)` with zero approximate CKKS error `e` exposed.
+   - **Noise flooding where approximate/threshold decryptions occur:** When approximate CKKS outputs or threshold partial decryptions must be exposed to external parties, `ActiveFhe.lean` mechanizes unconditional total-variation-distance (TVD) smudging bounds (`shiftMass_eq_l1_half_of_supported`, 40-bit uniform flooding at `Q_PT6`).
+   - **Ephemeral per-session client keys & pre-decrypt verification:** Deployments MUST rotate `C127^(7)` client keys per session (and strictly honor `C127_SAMPLE_CAP = 2^24` via `RowLedger` — never reusing a long-lived approximate CKKS key across interactive decryption oracles without flooding) and run pre-decrypt verification (`settle_gemm_mod_p61` / `OuterLab`) before sharing any decrypted result back to an untrusted worker.
+
+4. **Malicious Two-Plane 3PC (`Ext2(p61) x Ext2(m61)`):**
+   - Upgrades two-plane `Zm` MACs to `Ext2(p61) x Ext2(m61)` (`< 2^-121.97` active soundness against single-limb zero-divisor deviations `(0, delta_m)` and `(delta_p, 0)`, while keeping base wire elements at `16 B/elem`).
+   - Uses `RHOS` pair-seeded client input masking, zero-`Delta`-leak `MAC2` output authentication, guard-bucket `spline_v2`, and wrap-free `rns_trunc` (`K = 119`, `< 2^-70` statistical privacy at `vb <= 48`).
+   - **Open 3PC caveats (documented honestly):** Legacy `--trunc-bits --dealer-free` splines retain the older dual check; Mode B can leak ~1 bit through a data-dependent abort; and on values inside a range check's slack zone a corrupt dealer can still shift the threshold (`notes/bonsai27b-3proc-malicious.md`). Use default TwoPlane `Ext2` `rns_trunc` for production security.
+
+---
+
+## 3. Explicit Security Profiles: `Standard128` vs. `Everyday80`
+
+`Standard128` (`DPW_SECURITY=128`) is the **default** everywhere. `Everyday80` (`DPW_SECURITY=80`) is an **explicit opt-in** profile sized on the tightest 64-dim grid clearing `>= 88.8` classical AND `>= 80.2` quantum Core-SVP against one corrupt custodian (verified via `spikes/compact_mlwe_lwe_estimate.py` over primal uSVP, dual, and ePrint 2026/2117 probability-ordered dual hybrid, `m <= 2^16` rows/key):
+
+| Substrate / Planes | `Standard128` (`DPW_SECURITY=128`, default) | `Everyday80` (`DPW_SECURITY=80`, explicit opt-in) |
+|---|---|---|
+| **Compact-MLWE `4` planes (`Q_4 ~ 2^31.65`)** | `D = 2560` (`>= 243.9b` cl / `>= 218.0b` qu) | `D = 1216` (`91.7b` cl / `82.8b` qu; `L = 1` for `K <= 6144`) |
+| **Compact-MLWE `5` planes (`Q_5 ~ 2^39.49`)** | `D = 2560` (`187.6b` cl / `168.6b` qu; `L <= 12`) | `D = 1472` (`88.8b` cl / `80.2b` qu; `L = 16`, `11.37 GiB/cust`) |
+| **Compact-MLWE `6` planes (`Q_6 ~ 2^47.32`)** | `D = 2560` (`149.5b` cl / `134.8b` qu; `L = 127`) | `D = 1792` (`91.7b` cl / `82.8b` qu; `L = 127`, `13.84 GiB/cust`) |
+| **`C127^(7)` 30-bit Private LoRA (`QP ~ 2^120`)** | `n = 512, N = 9216` (`249.1b` cl / `225.8b` qu) | `n = 256, N = 4608` (`95.8b` cl / `86.9b` qu; 1 key at `K=17408`) |
+| **Pre-decrypt settlement** | Dual-prime `p61^5 x M61^3` (`<= 2^-182`) | 2-probe `p61` (`<= 2^-121.9`) if `2*bound < p61`, else dual `p61 x M61` |
+| **Recommended use** | High-value / long-lived confidentiality, harvest-now-decrypt-later resistance | Ephemeral low-latency interactive sessions where `>= 80b` quantum / `>= 88.8b` classical security suffices |
+
+---
+
+## 4. Metadata Leakage: Sequence Lengths, Token Counts & Padding Recommendations
+
+**Cryptographic encryption and 3PC hide prompt *content*, NOT prompt or response *lengths*.**
+
+Without traffic shaping, an untrusted miner, custodian, or passive network observer directly observes:
+1. **Prompt token count `T_prompt`** (exact prefill row count, or padded tile `M = ceil(T_prompt / TM) * TM`).
+2. **Generated token count `T_gen`** (number of decode iterations before the session closes — leaking stop-token `<eos>` position and approximate answer length).
+3. **MTP speculative acceptance cadence** (variable draft-accept lengths can correlate with output entropy/predictability).
+
+### Recommended Production Mitigations
+
+Deployments requiring resistance to length-based side channels (e.g., medical, legal, or financial queries where short vs. long answers leak a sensitive yes/no verdict) SHOULD enforce **fixed-bucket padding**:
+- **Prompt length buckets:** Pad `T_prompt` at the client to a small public set of fixed buckets—e.g. `{64, 256, 1024, 4096}` (all exact multiples of `TM = 16` and `r = 128`)—using encrypted padding tokens whose attention mask is applied inside the encrypted/3PC attention layer.
+- **Output length buckets:** Commit to a fixed output bucket `T_out in {64, 256, 512, 1024}` before starting decode. Once the client reconstructs `<eos>`, the client continues submitting dummy encrypted decode steps until `T_out` tokens are reached, preventing stop-token timing leakage.
+- **Constant-rate MTP or fixed batching:** When hiding entropy patterns matters, either run fixed-size decode batches across multiplexed sessions or disable variable-length speculative early exit.
+
+---
+
+## 5. Honest `ErasureReceipt` Threat Model (Zero Magical Thinking)
+
+**Hard physical truth:** *No cryptographic protocol can prove that a single dishonest machine did not copy its own RAM to disk, take a VM snapshot, or exfiltrate its memory over a side channel before zeroizing its buffers.* Any system claiming a "cryptographic proof that one server deleted your data" is selling theater.
+
+### 5.1 What 3-of-3 Secret Sharing + `ErasureReceipt` Actually Proves
+
+In `crates/dark-pcg-custody/src/verifiable_unlearn.rs`, episodic fast-weight memory is split across **three independent custodians** using 3-of-3 additive secret sharing with `B61Ext5` SPDZ MACs. When episode `e*` is revoked, the custodians delete `[U_{e*}], [V_{e*}]`, subtract them from the live factor aggregates `([agg_U], [agg_V])`, add fresh OS-entropy pairwise zero-shares `rho` to every surviving share (immediately zeroizing the refresh seeds), commit to the new state, run a live-state SPDZ MAC check, and emit an attested `ErasureReceipt`.
+
+This proves **two concrete, non-magical guarantees**:
+
+1. **Live-state unlearning consistency (anti-lazy-custodian guarantee):**
+   - No lazy or stale custodian can leave episode `e*` inside the live shared fast-weight adapter (or replay pre-revocation shares) without failing the live-state `B61Ext5` SPDZ MAC check (`sum(pi[*][3]) = 0`) and causing honest custodians to abort and refuse to sign.
+   - Verified post-revocation live queries are mathematically identical to a twin world in which episode `e*` was never ingested (`revoke_matches_twin_world_and_forgets_only_the_target`).
+
+2. **Information-theoretic unrecoverability if `>= 1` of 3 custodians is honest:**
+   - Suppose **two** of the three custodians are completely malicious and secretly copied their entire RAM to cold storage before executing revocation!
+   - As long as **at least one** custodian honestly deletes its share of episode `e*` and refreshes its live shares with fresh OS-entropy `rho`, the two colluding dishonest custodians hold only 2 of 3 additive shares of a uniform 3-of-3 sharing — which is **statistically independent** of episode `e*`. The revoked episode is **information-theoretically unrecoverable forever** (even against an unbounded post-quantum adversary with the two dishonest RAM dumps!).
+   - Conversely, if **all 3** custodians collude and snapshot their RAM prior to erasure, **no cryptography can prevent them from reconstructing the past state offline**; mitigation is strictly operational and jurisdictional separation across the three bonded custodian operators.
+
+### 5.2 Closing Standalone Offline `ErasureReceipt` Forgery
+
+Earlier versions checked only the unauthenticated `688 B` algebraic core (`sum(pi) == 0` plus unkeyed `TurboSHAKE256` transcript tags). Because `sum_{i=0}^2 pi[i][k] = 0` is linear, any third party with no custodian keys could fabricate a standalone receipt offline by choosing arbitrary `pi[0], pi[1]`, setting `pi[2][k] = -(pi[0][k] + pi[1][k])` for `k in {0, 1, 3}`, and recomputing the unkeyed tags.
+
+`verifiable_unlearn.rs` closes this forgery in place:
+- Every `ErasureReceipt` (`1,072 B` binary = `688 B` `dreggference-wire` algebraic core + `96 B` `prev_commits` + `96 B` Ed25519 pubkeys + `192 B` Ed25519 signatures) chains explicitly from the pre-revocation state commitments `prev_commits` to the distinct refreshed `commits` (`commits[i] != prev_commits[i]`).
+- Honest custodians **refuse to sign** if the live-state SPDZ MAC or delta check fails (`!ok => [0u8; 64]`).
+- `ErasureReceipt::verify(expected_custodians, expected_prev_commits)` enforces: (i) full algebraic core check, (ii) exact `prev_commits` chain equality and state transition, (iii) exact 3-of-3 committee match against `expected_custodians`, and (iv) strict Ed25519 verification (`verify_strict`, rejecting small-order/malleable signatures) over `TurboSHAKE256(0x23; "hfhss/plastic-memory/erasure-attest/v3" || realm || target || prev_commits || commits || H(core_688))`.
+- The unauthenticated algebraic helper is explicitly renamed `verify_algebraic_core_only()` with a security warning and tested against offline zero-sum forgery (`rejects_offline_forged_zero_sum_erasure_receipt`).
+
+---
+
+## 6. Honest Audit-Receipt Boundary (`hfhss -> dreggference`)
+
+`crates/dark-pouw/src/pouw_receipt.rs` bridges an `hfhss` inference session to `dreggference` on Solana SBF. We state the exact proof boundary cleanly:
+- **What proves all 401 Bonsai-27B matmuls:** Off-chain / 3-custodian pre-decrypt `Settled` (`p61 * M61` / `M31` Freivalds), `Ext2` `MAC2` checks across all nonlinear layers, and `PTQ1_0`-native `WinningTileProof`s (with structural admissibility: full rank `>= 127`, all 12 off-diagonal `32 x 32` ranks `>= 24`, `16 x 16` Kronecker unfolding rank `>= 12`).
+- **What `dreggference` verifies natively on Solana SBF:**
+  1. **`DPWT` (`WinningTileProof` + `Ptq1WeightOpening`):** Verifies the winning tile and rejects stacked-`H`, permutation, low-rank shift, and Kronecker-structured weight blocks against the registered `Ptq1WeightTree` root.
+  2. **`SingleColumnPtq1Proof` (`dreggference-col-dispute`, `1,160 B = 1.13 KiB` column cache at `K = 5120`):** Objective single-column fraud dispute authenticating one full `K = 5120` column against `Ptq1WeightTree` and checking exact `dot(B_c[row_t], W[:, j]) mod Q5` against a `SHA-256`-committed `i40` ciphertext row.
+  3. **`ErasureReceipt` (`688 B` algebraic core + `1,072 B` 3-custodian Ed25519-attested envelope):** Verifies live-state unlearning consistency anchored to the assigned committee and prior state commitments.
+  4. **`< 64 KiB` `Ring71 + OuterLab` `OLAB` Audit Proof (`dsig-v2 @ 23f1f45`):** Proves an `l_2`-bounded `Ring71` linear commitment over the session's witness payload with `(crs_seed, lane_seed)` deterministically bound to all seven fields of `BonsaiAuditStatement` (`model_ptq1_root`, `prompt_commitment`, `response_commitment`, `winning_tile_digest`, `settled_digest`, `mac2_root`, `erasure_receipt_digest`), with `>= 128`-bit Module-SIS soundness (`delta_0 <= 1.0045`). It does **not** re-execute 27B transformer matmuls inside a SNARK circuit; rather, it cryptographically anchors the session's settled audit transcript and dispute witnesses in `< 64 KiB` on-chain while `Settled` + `SingleColumnPtq1Proof` + `DPWT` + `Ext2 MAC2` enforce end-to-end computational integrity.

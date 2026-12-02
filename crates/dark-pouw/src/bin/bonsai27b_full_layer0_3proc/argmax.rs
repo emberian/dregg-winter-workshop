@@ -21,7 +21,9 @@
 #[allow(dead_code)]
 mod gates;
 
-pub use gates::{CmpTables, CMP_DELTA_MAX};
+pub use gates::CmpTables;
+#[cfg(test)]
+pub use gates::CMP_DELTA_MAX;
 
 /// The `mpc` module as `gates.rs` names it (`super::mpc`).
 use super::mpc;
@@ -60,7 +62,9 @@ mod planes {
 }
 
 pub use planes::MoeRing;
-use mpc::ring::{Arith, Aw};
+#[cfg(test)]
+use mpc::ring::Arith;
+use mpc::ring::Aw;
 use mpc::Party;
 
 /// Index (as an authenticated integer, one element) of the largest of the integer-valued `logits`, the lowest index
